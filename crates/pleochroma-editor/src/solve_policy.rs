@@ -1,21 +1,22 @@
 //! The solve policy every editor front end shares.
 //!
-//! When a solve runs synchronously versus in the background, when an edit schedules a
-//! debounced auto-solve, the "Solving..." and "auto-solve off" banner texts, the
-//! cancellable solve with the solver's over-plane-cap fallback, the plane-cap diagnosis,
-//! and the conversion of solved masts into viewport planes.
+//! When the browser and the phone solve synchronously rather than in the background, when
+//! an edit schedules a debounced auto-solve, the "Solving..." and "auto-solve off" banner
+//! texts, the cancellable solve with the editor's over-plane-cap fallback, the plane-cap
+//! diagnosis, and the conversion of solved masts into viewport planes.
 //!
 //! Only the decisions live here -- no threads, timers or clock. The desktop runs
 //! the solve on a worker thread and debounces with a `slint::Timer`; the web app
 //! uses a Worker and `setTimeout`. Both ask these functions what to do.
 
+use crate::depth_rule::{DepthSource, depth_source, fixes_depth};
 use pleochroma::geometry::{
     GpuFacetPlane,
     meet_solver::{
         MeetConstraint, SolveControl, SolveError, SolveStrategy, SolvedTier, solve_meet_points,
     },
 };
-use pleochroma_cut_core::{Design, DesignSolveError};
+use pleochroma_cut_core::{Design, DesignSolveError, StoneWalk};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -31,10 +32,10 @@ use std::{
 /// kept well under the worst measured design (210 planes, 5.9 s).
 pub const SYNC_SOLVE_PLANE_LIMIT: usize = 32;
 
-/// A measured solve time is a better signal than a plane-count estimate.
+/// The longest measured solve after which the browser and the phone still solve a design
+/// inline.
 ///
-/// A design whose last solve took no longer than this may still solve synchronously,
-/// however many planes it has.
+/// A design whose last solve took longer goes to the background, however small it is.
 pub const SYNC_SOLVE_TIME_LIMIT: Duration = Duration::from_millis(500);
 
 /// The most meet-derived tiers (every tier whose mast the solver has to find, as
@@ -54,33 +55,8 @@ pub const SYNC_SOLVE_MEET_TIER_LIMIT: usize = 8;
 /// edit, short enough to feel immediate.
 pub const AUTO_SOLVE_DEBOUNCE: Duration = Duration::from_millis(150);
 
-/// How long a partial ("one edit behind") preview waits for a follow-up edit before it
-/// asks for a full replan.
-///
-/// Longer than [`AUTO_SOLVE_DEBOUNCE`], because it waits for the edit stream to go quiet,
-/// not just for one burst of keystrokes.
-pub const IDLE_REPLAN_DEBOUNCE: Duration = Duration::from_millis(400);
-
 /// How often a running background solve's banner updates its elapsed time.
 pub const SOLVING_TICK_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Whether a solve for a design with `plane_count` planes should still run
-/// synchronously (the New/Load/explicit-Solve fast path) rather than in the
-/// background.
-///
-/// Uses this design's last measured solve time when there is one, since a measurement
-/// beats an estimate; `plane_count` decides only for a design that has never solved.
-///
-/// A measurement describes the design as it was when it was taken, so a fast one can
-/// outlive the edits that made the design expensive. The desktop's inline solve on its UI
-/// thread therefore asks [`should_solve_synchronously_for`] instead, where a measurement
-/// can only veto an inline solve, never grant one.
-#[must_use]
-pub fn should_solve_synchronously(plane_count: usize, last_solve: Option<Duration>) -> bool {
-    last_solve.map_or(plane_count <= SYNC_SOLVE_PLANE_LIMIT, |last| {
-        last <= SYNC_SOLVE_TIME_LIMIT
-    })
-}
 
 /// What a design will cost to solve, read off its tiers without solving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +82,8 @@ impl SolveCostEstimate {
             meet_derived_tiers: design
                 .tiers
                 .iter()
-                .filter(|t| !matches!(t.constraint, MeetConstraint::ScaleReference(_)))
+                .enumerate()
+                .filter(|(index, _)| !fixes_depth(design, *index))
                 .count(),
             has_tier_targets: !design.tier_targets.is_empty(),
         }
@@ -114,6 +91,8 @@ impl SolveCostEstimate {
 }
 
 /// Whether a design of this `cost` may be solved inline on a UI thread.
+///
+/// The browser and the phone ask this; the desktop solves every design on a worker.
 ///
 /// Conservative on purpose, because an inline solve of a slow design freezes the
 /// window (the corpus's worst case is 5.9 s). It is inline only when ALL hold:
@@ -138,10 +117,11 @@ pub fn should_solve_synchronously_for(
 
 /// Whether an edit that just landed should schedule a debounced auto-solve.
 ///
-/// `budget` `0` disables auto-solve outright. Otherwise a design with no measurement yet
-/// (`last_solve: None`, nothing solved since New or Load) is scheduled optimistically: a
-/// fresh schedule starts empty and solves near-instantly. Once a measurement exists, it
-/// alone decides.
+/// `budget` `0` disables auto-solve outright. Otherwise a design with no measurement
+/// (`last_solve: None`: nothing solved since New or Load, or its first solve has not
+/// finished or was abandoned) is scheduled optimistically: the auto-solve runs on the
+/// background worker and can be cancelled, and its time becomes the measurement. Once a
+/// measurement exists, it alone decides.
 #[must_use]
 pub const fn should_schedule_auto_solve(last_solve: Option<Duration>, budget: Duration) -> bool {
     if budget.is_zero() {
@@ -153,14 +133,43 @@ pub const fn should_schedule_auto_solve(last_solve: Option<Duration>, budget: Du
     }
 }
 
-/// The banner text shown while auto-solve is disabled FOR THIS DESIGN specifically
-/// (as opposed to a `0` budget) -- this design's own last measured solve already
-/// exceeds the configured budget.
+/// A time as a banner reads it: whole milliseconds below one second (`340 ms`), and
+/// seconds with one decimal from one second up (`1.2 s`).
+fn duration_text(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", d.as_secs_f32())
+    }
+}
+
+/// The banner text shown while auto-solve is off for this design specifically (not a
+/// `0` budget): its last measured solve exceeded the budget the user chose.
+///
+/// `last_solve` and `budget` are named in the units [`duration_text`] gives (`340 ms`,
+/// `1.2 s`), so the cause is plain, and the note names the way out with the control names
+/// on screen.
 #[must_use]
-pub fn auto_solve_off_note(last_solve: Duration) -> String {
+pub fn auto_solve_off_note(last_solve: Duration, budget: Duration) -> String {
     format!(
-        "Auto-solve off for this design: last solve took {:.1}s.",
-        last_solve.as_secs_f32()
+        "Auto-Solve is off for this design: its last solve took {}, longer than the {} you \
+         chose. Press Solve, or choose a longer Auto-Solve time.",
+        duration_text(last_solve),
+        duration_text(budget)
+    )
+}
+
+/// What the status strip reads after the cutter cancelled a solve.
+pub const SOLVE_CANCELLED_TEXT: &str = "Solve cancelled. Press Solve when you are ready.";
+
+/// What names a running solve of `tier_count` tiers: the label of its chip and the start of
+/// [`solving_banner`].
+#[must_use]
+pub fn solving_label(tier_count: usize) -> String {
+    format!(
+        "Solving... ({tier_count} tier{})",
+        if tier_count == 1 { "" } else { "s" }
     )
 }
 
@@ -169,68 +178,163 @@ pub fn auto_solve_off_note(last_solve: Duration) -> String {
 #[must_use]
 pub fn solving_banner(tier_count: usize, elapsed: Duration) -> String {
     format!(
-        "Solving... ({tier_count} tier{}) -- {:.1}s elapsed",
-        if tier_count == 1 { "" } else { "s" },
+        "{} -- {:.1}s elapsed",
+        solving_label(tier_count),
         elapsed.as_secs_f32()
     )
 }
 
+/// A target has no usable mast when the solver cannot resolve it. A numeric zero
+/// alone never signals failure, since zero can also be the actual solution.
+const TARGET_OVER_CAP: &str = "The solver cannot resolve this target above the plane limit. Reduce symmetry or split the design.";
+
+/// A whole solid requires a current mast for every tier. Check this before
+/// using even one of its measurements, including the scale of a real anchor.
+pub(crate) fn usable_geometry(design: &Design, solved: &[SolvedTier]) -> bool {
+    solved.len() == design.tiers.len()
+        && !design.exceeds_plane_cap()
+        && solved.iter().all(|tier| !failed(tier))
+}
+
+/// A walk over a usable solve. Keep the borrowed inputs together so a refresh
+/// can share the walk without attaching it to a different design or solve.
+pub struct SolvedWalk<'a> {
+    design: &'a Design,
+    solved: &'a [SolvedTier],
+    walk: StoneWalk<'a>,
+}
+
+impl<'a> SolvedWalk<'a> {
+    /// Build one walk for the verdict and the Meet Point rows. Returns `None`
+    /// if the masts cannot be used or the stone does not close.
+    #[must_use]
+    pub fn new(design: &'a Design, solved: &'a [SolvedTier]) -> Option<Self> {
+        if design.tiers.is_empty() || !usable_geometry(design, solved) {
+            return None;
+        }
+        Some(Self {
+            design,
+            solved,
+            walk: design.stone_walk(solved)?,
+        })
+    }
+
+    /// The validated walk, for another view of this same refresh.
+    #[must_use]
+    pub const fn walk(&self) -> &StoneWalk<'a> {
+        &self.walk
+    }
+
+    pub(crate) fn for_design(&self, design: &Design) -> Option<&StoneWalk<'a>> {
+        std::ptr::eq(self.design, design).then_some(&self.walk)
+    }
+
+    pub(crate) fn for_solve(
+        &self,
+        design: &Design,
+        solved: &[SolvedTier],
+    ) -> Option<&StoneWalk<'a>> {
+        self.for_design(design)
+            .filter(|_| std::ptr::eq(self.solved, solved))
+    }
+}
+
+pub(crate) const fn failed(tier: &SolvedTier) -> bool {
+    matches!(tier.strategy, SolveStrategy::Failed) || !tier.mast.is_finite()
+}
+
+/// The reason a row cannot rely on its solved depth. The caller checks the
+/// plane count once per list, independently of any translated solver text.
+pub(crate) fn mast_failure<'a>(
+    design: &Design,
+    index: usize,
+    tier: &'a SolvedTier,
+    over_cap: bool,
+) -> Option<&'a str> {
+    if !over_cap && !failed(tier) {
+        return None;
+    }
+    let source = depth_source(design, index);
+    if over_cap {
+        match source {
+            Some(DepthSource::Target(_)) => return Some(TARGET_OVER_CAP),
+            Some(DepthSource::Depth(_)) if !failed(tier) => return None,
+            _ => {}
+        }
+    }
+    if !tier.detail.trim().is_empty() && matches!(tier.strategy, SolveStrategy::Failed) {
+        return Some(&tier.detail);
+    }
+    Some(match source {
+        Some(DepthSource::Target(_)) => {
+            "The solver could not resolve this target. Check the target."
+        }
+        _ => "The solver could not place this tier. Check its depth rule.",
+    })
+}
+
 /// [`Design::solve`]'s cancellable counterpart for a background solve.
-///
-/// Applies the [`SolveError::TooManyPlanes`] fallback that [`Design::solve`] documents,
-/// since that method's own `SolveControl::default()` can never observe a cancel.
-///
-/// [`SolveError::Cancelled`] is returned as a real `Err`, not swallowed: the caller
-/// treats it exactly like any other solve error.
+/// Above the plane limit, keep the real anchors and report unresolved
+/// targets and meets in their original tier positions.
 ///
 /// # Errors
 ///
-/// Whatever [`Design::solve_with`] returns, except `TooManyPlanes` (replaced by the
-/// solver's own all-`Failed` fallback list); `Cancelled` when `cancel` is set.
+/// Returns [`SolveError::Cancelled`] when cancelled, including on entry to
+/// the fallback. Other errors from [`Design::solve_with`] pass through.
 pub fn solve_cancellably(
     design: &Design,
     cancel: &AtomicBool,
 ) -> Result<Vec<SolvedTier>, DesignSolveError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DesignSolveError::Solve(SolveError::Cancelled));
+    }
     match design.solve_with(&SolveControl::with_cancel(cancel)) {
         Err(DesignSolveError::Solve(SolveError::TooManyPlanes { .. })) => {
-            // Threads `cancel` into this fallback too: a cancel observed right as the
-            // design turns out to be over `MAX_PLANES` must still return `Cancelled`
-            // rather than silently finishing the fallback build.
-            if cancel.load(Ordering::Relaxed) {
-                return Err(DesignSolveError::Solve(SolveError::Cancelled));
-            }
-            Ok(solve_meet_points(
-                design.meta.gear_teeth_abs(),
-                &design.meet_tier_inputs(),
-            ))
+            plane_limit_fallback(design, cancel)
         }
         other => other,
     }
 }
 
-/// A cheap pre-filter for [`too_many_planes_message`], with no solve.
-///
-/// `true` when `solved` holds a `SolveStrategy::Failed` tier whose [`SolvedTier::detail`]
-/// names the plane cap, the solver's tell for its fallback on an over-`MAX_PLANES` design.
-/// Only [`too_many_planes_message`] has the numbers. This lets a caller skip its re-solve
-/// for the usual `Degenerate` and `Unbounded` results. A false negative only shows an
-/// ordinary message instead of the plane-cap one.
-#[must_use]
-pub fn likely_hit_plane_cap(solved: &[SolvedTier]) -> bool {
-    solved
-        .iter()
-        .any(|t| matches!(t.strategy, SolveStrategy::Failed) && t.detail.contains("plane cap"))
+/// Let the solver retain its own fallback for meets and explicit anchors.
+/// A target's storage constraint must never enter this pass as an anchor.
+fn plane_limit_fallback(
+    design: &Design,
+    cancel: &AtomicBool,
+) -> Result<Vec<SolvedTier>, DesignSolveError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DesignSolveError::Solve(SolveError::Cancelled));
+    }
+    let mut inputs = design.meet_tier_inputs();
+    for (index, input) in inputs.iter_mut().enumerate() {
+        if matches!(depth_source(design, index), Some(DepthSource::Target(_))) {
+            input.constraint = MeetConstraint::MeetExisting;
+        }
+    }
+    let mut solved = solve_meet_points(design.meta.gear_teeth_abs(), &inputs);
+    for (index, tier) in solved.iter_mut().enumerate() {
+        if let Some(reason) = mast_failure(design, index, tier, true) {
+            let reason = reason.to_string();
+            tier.strategy = SolveStrategy::Failed;
+            tier.detail = reason;
+        }
+    }
+    Ok(solved)
 }
 
 /// The cutter-facing message for a design over the plane cap, or `None` when the cap does
 /// not apply.
 ///
-/// [`Design::solve`] and [`solve_cancellably`] answer such a design with the solver's
-/// all-`Failed` fallback, which reads as an ordinary "Degenerate" or "Unbounded" result.
-/// This runs `Design::solve_with`, which surfaces [`SolveError::TooManyPlanes`], to tell
-/// that case apart.
+/// Both [`Design::solve`] and [`solve_cancellably`] can return a fallback row list
+/// with real anchor depths even though the solid cannot be measured.
+/// A design under the cap is answered `None` from its own plane count, with no solve
+/// ([`Design::exceeds_plane_cap`]); above it this runs `Design::solve_with`, which surfaces
+/// [`SolveError::TooManyPlanes`] with the numbers.
 #[must_use]
 pub fn too_many_planes_message(design: &Design) -> Option<String> {
+    if !design.exceeds_plane_cap() {
+        return None;
+    }
     match design.solve_with(&SolveControl::default()) {
         Err(DesignSolveError::Solve(SolveError::TooManyPlanes { planes, max })) => Some(format!(
             "This design has {planes} facet planes; the solver supports up to {max} -- reduce \
@@ -245,29 +349,73 @@ pub fn too_many_planes_message(design: &Design) -> Option<String> {
 /// It goes via [`Design::planes_from_solved`] -- the `n . x <= m` half-space convention
 /// flipped to `GpuFacetPlane`'s `n . x + d = 0` (`d = -m`).
 ///
+/// Empty for mismatched, failed, nonfinite or over-limit results.
+///
 /// See
 /// [`crate::view_model::solid_status::design_to_gpu_planes`] for the
 /// solve-internally counterpart.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the GPU plane precision; the plane offset is a small distance"
-)]
 pub fn design_to_gpu_planes_from_solved(
     design: &Design,
     solved: &[SolvedTier],
 ) -> Vec<GpuFacetPlane> {
-    design
-        .planes_from_solved(solved)
-        .into_iter()
-        .map(|(normal, offset)| GpuFacetPlane::new(normal.as_vec3(), -offset as f32))
+    if !usable_geometry(design, solved) {
+        return Vec::new();
+    }
+    let Some(masts) = pleochroma_cut_core::AlignedMasts::new(design, solved) else {
+        return Vec::new();
+    };
+    gpu_planes(&design.planes_from_aligned(&masts)).unwrap_or_default()
+}
+
+/// Convert the entire arrangement or none of it. Dropping even one invalid
+/// plane could let the tracer measure a different stone.
+pub(crate) fn gpu_planes(planes: &[(glam::DVec3, f64)]) -> Option<Vec<GpuFacetPlane>> {
+    planes
+        .iter()
+        .map(|&(normal, offset)| {
+            let normal = normal.as_vec3();
+            let distance = pleochroma::cast::f64_to_f32(-offset);
+            GpuFacetPlane::try_new(normal, distance).ok()
+        })
         .collect()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
+
+    #[test]
+    fn gpu_planes_reject_nonfinite_and_overflowing_coefficients_as_a_unit() {
+        let good = (glam::DVec3::Y, 1.0);
+        assert!(gpu_planes(&[good]).is_some());
+        for value in [f64::NAN, f64::INFINITY, f64::MAX, -f64::MAX] {
+            assert!(gpu_planes(&[good, (glam::DVec3::Y, value)]).is_none());
+            assert!(gpu_planes(&[good, (glam::DVec3::new(value, 0.0, 0.0), 1.0)]).is_none());
+        }
+    }
+
+    /// A zero normal is a typed refusal of the whole arrangement, not a plane with a NaN
+    /// normal.
+    #[test]
+    fn gpu_planes_reject_a_zero_normal_as_a_unit() {
+        let good = (glam::DVec3::Y, 1.0);
+        assert!(gpu_planes(&[good, (glam::DVec3::ZERO, 1.0)]).is_none());
+    }
+
+    #[test]
+    fn a_short_mast_list_gives_no_gpu_planes() {
+        let design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        let solved = design.solve().expect("every tier is pinned");
+        assert_ne!(design_to_gpu_planes_from_solved(&design, &solved).len(), 0);
+        let short = &solved[..solved.len() - 1];
+        assert_eq!(design_to_gpu_planes_from_solved(&design, short).len(), 0);
+    }
 
     #[test]
     fn a_zero_budget_never_schedules_and_no_measurement_schedules_optimistically() {
@@ -280,23 +428,6 @@ mod tests {
         assert!(!should_schedule_auto_solve(
             Some(Duration::from_millis(200)),
             Duration::from_millis(200)
-        ));
-    }
-
-    #[test]
-    fn a_measurement_beats_the_plane_count_estimate() {
-        assert!(should_solve_synchronously(SYNC_SOLVE_PLANE_LIMIT, None));
-        assert!(!should_solve_synchronously(
-            SYNC_SOLVE_PLANE_LIMIT + 1,
-            None
-        ));
-        assert!(should_solve_synchronously(
-            10_000,
-            Some(SYNC_SOLVE_TIME_LIMIT)
-        ));
-        assert!(!should_solve_synchronously(
-            1,
-            Some(SYNC_SOLVE_TIME_LIMIT + Duration::from_millis(1))
         ));
     }
 
@@ -317,6 +448,23 @@ mod tests {
             SMALL,
             Some(SYNC_SOLVE_TIME_LIMIT + Duration::from_millis(1))
         ));
+    }
+
+    /// The number of tiers is not the limit: a round brilliant of eight tiers has too many
+    /// facet planes to solve at once.
+    #[test]
+    fn a_round_brilliant_of_eight_tiers_solves_in_the_background() {
+        let design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        assert_eq!(design.tiers.len(), 8);
+        assert!(!should_solve_synchronously_for(
+            SolveCostEstimate::of(&design),
+            None
+        ));
+        assert!(should_solve_synchronously_for(SMALL, None));
     }
 
     #[test]
@@ -388,17 +536,214 @@ mod tests {
             "Solving... (3 tiers) -- 0.0s elapsed"
         );
         assert_eq!(
-            auto_solve_off_note(Duration::from_millis(2500)),
-            "Auto-solve off for this design: last solve took 2.5s."
+            auto_solve_off_note(Duration::from_millis(2500), Duration::from_millis(1000)),
+            "Auto-Solve is off for this design: its last solve took 2.5 s, longer than the \
+             1.0 s you chose. Press Solve, or choose a longer Auto-Solve time."
+        );
+    }
+
+    /// The chip and the banner word a running solve the same way.
+    #[test]
+    fn the_label_is_the_start_of_the_banner() {
+        assert_eq!(solving_label(0), "Solving... (0 tiers)");
+        assert_eq!(solving_label(1), "Solving... (1 tier)");
+        assert_eq!(solving_label(3), "Solving... (3 tiers)");
+        assert_eq!(
+            solving_banner(3, Duration::ZERO),
+            format!("{} -- 0.0s elapsed", solving_label(3))
+        );
+        assert_eq!(
+            SOLVE_CANCELLED_TEXT,
+            "Solve cancelled. Press Solve when you are ready."
         );
     }
 
     #[test]
-    fn a_set_cancel_flag_cancels_before_any_work() {
+    fn the_auto_solve_off_note_names_both_times_and_the_remedy() {
+        assert_eq!(
+            auto_solve_off_note(Duration::from_millis(340), Duration::from_millis(300)),
+            "Auto-Solve is off for this design: its last solve took 340 ms, longer than the \
+             300 ms you chose. Press Solve, or choose a longer Auto-Solve time."
+        );
+        assert_eq!(
+            auto_solve_off_note(Duration::from_millis(2500), Duration::from_millis(1000)),
+            "Auto-Solve is off for this design: its last solve took 2.5 s, longer than the \
+             1.0 s you chose. Press Solve, or choose a longer Auto-Solve time."
+        );
+        // One second is the switch from whole milliseconds to tenths of a second.
+        assert_eq!(
+            auto_solve_off_note(Duration::from_millis(999), Duration::from_millis(1000)),
+            "Auto-Solve is off for this design: its last solve took 999 ms, longer than the \
+             1.0 s you chose. Press Solve, or choose a longer Auto-Solve time."
+        );
+    }
+
+    #[test]
+    fn a_clear_cancel_flag_allows_an_ordinary_solve() {
         let design = crate::EditorSession::fresh().design;
         let cancel = AtomicBool::new(false);
         assert!(solve_cancellably(&design, &cancel).is_ok());
-        assert!(!likely_hit_plane_cap(&[]));
         assert_eq!(too_many_planes_message(&design), None);
+    }
+
+    #[test]
+    fn cancellation_beats_an_ordinary_solve_and_the_plane_limit() {
+        let cancel = AtomicBool::new(true);
+        for design in [crate::EditorSession::fresh().design, over_the_plane_cap()] {
+            assert!(matches!(
+                solve_cancellably(&design, &cancel),
+                Err(DesignSolveError::Solve(SolveError::Cancelled))
+            ));
+        }
+    }
+
+    #[test]
+    fn cancellation_on_entry_to_the_fallback_still_wins() {
+        assert!(matches!(
+            plane_limit_fallback(&over_the_plane_cap(), &AtomicBool::new(true)),
+            Err(DesignSolveError::Solve(SolveError::Cancelled))
+        ));
+    }
+
+    /// A target, a named meet and a real girdle anchor, with 403 planes in all.
+    pub fn over_the_plane_cap() -> Design {
+        let tier = |name: &str, angle_deg: f64, indices: Vec<f64>, constraint: MeetConstraint| {
+            ConstraintTier {
+                angle_deg,
+                name: name.to_string(),
+                indices,
+                constraint,
+                imported_meet: None,
+                original_notes: None,
+                detached: Vec::new(),
+            }
+        };
+        let mut design = Design::fresh(PreformSpec::block(2.0, 1.0, 2.0), 401, 4, 1.62);
+        design.tiers.extend([
+            tier("A", 30.0, vec![0.0], MeetConstraint::ScaleReference(0.0)),
+            tier(
+                "B",
+                45.0,
+                vec![0.0],
+                MeetConstraint::MeetNamed(vec!["A".to_string()]),
+            ),
+            tier(
+                "G",
+                90.0,
+                (0..401).map(f64::from).collect(),
+                MeetConstraint::ScaleReference(1.0),
+            ),
+        ]);
+        design.ensure_tier_ids();
+        design.girdle_diameter_mm = Some(8.0);
+        design.tier_targets.insert(
+            design.tier_ids[0],
+            pleochroma_cut_core::TierTarget::DepthMm(2.0),
+        );
+        design
+    }
+
+    #[test]
+    fn the_plane_limit_fails_targets_and_meets_but_keeps_real_anchors_in_order() {
+        let design = over_the_plane_cap();
+        let solved = solve_cancellably(&design, &AtomicBool::new(false)).unwrap();
+        assert_eq!(solved.len(), 3);
+        assert!(matches!(solved[0].strategy, SolveStrategy::Failed));
+        assert_eq!(
+            solved[0].detail,
+            "The solver cannot resolve this target above the plane limit. Reduce symmetry or split the design."
+        );
+        assert!(matches!(solved[1].strategy, SolveStrategy::Failed));
+        assert_ne!(solved[1].detail, solved[0].detail);
+        assert_eq!(solved[2].mast.to_bits(), 1.0_f64.to_bits());
+        assert!(matches!(solved[2].strategy, SolveStrategy::ScaleReference));
+        assert!(!usable_geometry(&design, &solved));
+
+        // Use the solver's count on the same facets without any target. The
+        // solver owns the count, including any planes reserved for the blank.
+        let mut plain = design.clone();
+        plain.tier_targets.clear();
+        let Err(DesignSolveError::Solve(SolveError::TooManyPlanes { planes, max })) =
+            plain.solve_with(&SolveControl::default())
+        else {
+            panic!("the same facets exceed the cap without a target");
+        };
+        assert_eq!(
+            too_many_planes_message(&design),
+            Some(format!(
+                "This design has {planes} facet planes; the solver supports up to {max} -- reduce \
+                 symmetry or split the design."
+            ))
+        );
+    }
+
+    /// FX06 seen pt 1: the plane-cap message follows the design's plane count, not the prose of
+    /// any tier's `detail`. An over-cap design keeps its message and its status sentence when
+    /// every `detail` is blank or translated; an under-cap design never gets them, whatever
+    /// its `detail` says.
+    #[test]
+    fn the_plane_cap_message_follows_the_plane_count_not_the_detail_text() {
+        use crate::view_model::solid_status::status_text_and_is_problem_from_solved;
+
+        let over = over_the_plane_cap();
+        let message = too_many_planes_message(&over).expect("the design is over the cap");
+        assert!(message.contains("facet planes"), "{message}");
+        assert!(message.contains("400"), "{message}");
+        let solved = solve_cancellably(&over, &AtomicBool::new(false)).expect("the fallback");
+        for text in ["", "translated text"] {
+            let blanked: Vec<SolvedTier> = solved
+                .iter()
+                .map(|tier| SolvedTier {
+                    detail: text.to_string(),
+                    ..tier.clone()
+                })
+                .collect();
+            assert_eq!(too_many_planes_message(&over), Some(message.clone()));
+            let (status, is_problem) = status_text_and_is_problem_from_solved(&over, &blanked);
+            assert_eq!(status, message, "detail {text:?}");
+            assert!(is_problem);
+        }
+        let (status, is_problem) =
+            crate::view_model::solid_status::status_text_and_is_problem_from_result(
+                &over,
+                &Ok(solved),
+            );
+        assert_eq!(status, message);
+        assert!(is_problem);
+
+        let under = crate::EditorSession::fresh().design;
+        let mut solved = solve_cancellably(&under, &AtomicBool::new(false)).expect("solves");
+        for tier in &mut solved {
+            tier.detail = "design has 999 planes, above the 400-plane cap".to_string();
+        }
+        assert_eq!(too_many_planes_message(&under), None);
+        let (status, _) = status_text_and_is_problem_from_solved(&under, &solved);
+        assert!(!status.contains("facet planes"), "{status}");
+    }
+
+    /// Every plane of the solved arrangement becomes the half-space the tracer and GPU use,
+    /// with the offset flipped to `GpuFacetPlane`'s sign and narrowed to `f32` bit for bit.
+    #[test]
+    fn the_gpu_planes_are_the_half_spaces_flipped() {
+        let design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        let solved = design.solve().expect("every tier is pinned");
+        let planes = design.planes_from_solved(&solved);
+        let gpu = gpu_planes(&planes).expect("the solved planes convert");
+        assert_eq!(gpu.len(), planes.len());
+        for (&(normal, offset), plane) in planes.iter().zip(&gpu) {
+            let expected = normal.as_vec3().normalize();
+            assert_eq!(
+                plane.normal.map(f32::to_bits),
+                expected.to_array().map(f32::to_bits)
+            );
+            assert_eq!(
+                plane.d.to_bits(),
+                pleochroma::cast::f64_to_f32(-offset).to_bits()
+            );
+        }
     }
 }

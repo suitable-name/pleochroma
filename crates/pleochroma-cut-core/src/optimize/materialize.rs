@@ -18,12 +18,13 @@ pub enum MaterializeError {
     Preservation(crate::meet_preservation::PreservationViolation),
 }
 impl MaterializeError {
-    /// The tier index of the failure; a geometric failure has no single tier and gives `0`.
+    /// The tier index of the failure; a geometric failure has no single tier and gives `None`,
+    /// never a made-up tier 0.
     #[must_use]
-    pub const fn index(&self) -> usize {
+    pub const fn index(&self) -> Option<usize> {
         match self {
-            Self::Edit(e) => e.index,
-            Self::Preservation(_) => 0,
+            Self::Edit(e) => Some(e.index),
+            Self::Preservation(_) => None,
         }
     }
 }
@@ -54,7 +55,8 @@ impl MaterializeError {
 ///
 /// # Errors
 /// [`MaterializeError::Edit`] for a stale or invalid parameter, and
-/// [`MaterializeError::Preservation`] when the baseline is stale or the geometry gate refuses.
+/// [`MaterializeError::Preservation`] when the baseline is stale, a changed angle leaves a
+/// tier relation without a usable result, or the geometry gate refuses.
 pub fn materialize_preserved_changes(
     design: &Design,
     angles: &[AngleChange],
@@ -121,22 +123,17 @@ pub(super) fn materialize_preflighted(
         tier.angle_deg = change.to_deg;
     }
     for change in masts {
-        if design.tier_target(change.index).is_some() {
+        if !change.is_valid_for(&trial) {
             return Err(error(change.index));
         }
-        let tier = trial
-            .tiers
-            .get_mut(change.index)
-            .ok_or_else(|| error(change.index))?;
-        let MeetConstraint::ScaleReference(mast) = tier.constraint else {
-            return Err(error(change.index));
-        };
-        if mast.to_bits() != change.from_mast.to_bits() {
-            return Err(error(change.index));
-        }
-        tier.constraint = MeetConstraint::ScaleReference(change.to_mast);
+        trial.tiers[change.index].constraint = MeetConstraint::ScaleReference(change.to_mast);
     }
-    let relations = trial.evaluate_relations().map_err(|_| error(0))?;
+    // A relation that cannot be met names no edited tier: it keeps its own diagnostic.
+    let relations = trial.evaluate_relations().map_err(|cause| {
+        MaterializeError::Preservation(crate::meet_preservation::PreservationViolation::Relation(
+            cause.to_string(),
+        ))
+    })?;
     for (index, angle) in relations {
         trial
             .tiers
@@ -188,18 +185,7 @@ pub(super) fn preflight(
         }
     }
     for change in masts {
-        let tier = design
-            .tiers
-            .get(change.index)
-            .ok_or_else(|| error(change.index))?;
-        let MeetConstraint::ScaleReference(mast) = tier.constraint else {
-            return Err(error(change.index));
-        };
-        if mast.to_bits() != change.from_mast.to_bits()
-            || !change.to_mast.is_finite()
-            || change.to_mast <= 0.0
-            || design.tier_target(change.index).is_some()
-        {
+        if !change.is_valid_for(design) {
             return Err(error(change.index));
         }
     }

@@ -10,12 +10,12 @@
 //! size and a high sample count, so it is ignored by default and takes hours:
 //!
 //! ```text
-//! cargo test -p pleochroma --release --features gpu --test lighting_gallery -- --ignored --nocapture
+//! cargo test -p pleochroma --release --features gpu,hdr --test lighting_gallery -- --ignored --nocapture
 //! ```
 //!
-//! It is resumable: every finished image is written at once, an image already on disk
-//! is kept rather than re-rendered (delete it, or set `PLEOCHROMA_GALLERY_FORCE=1`, to
-//! redo it), and a lost GPU device -- the renderer's 4 s watchdog trips when a shared
+//! It is resumable: every finished image is written at once, a complete image of the
+//! run's size already on disk is kept rather than re-rendered (delete it, or set
+//! `PLEOCHROMA_GALLERY_FORCE=1`, to redo it; a damaged one is rendered again), and a lost GPU device -- the renderer's 4 s watchdog trips when a shared
 //! integrated GPU stalls, not only on a real driver crash -- re-acquires the GPU and
 //! starts that one image over instead of failing the run.
 //!
@@ -33,12 +33,15 @@ use pleochroma::{
     optics::{
         materials::GemMaterial,
         raytracer::{
-            BACKDROP_GREY, Camera, DEFAULT_FOV_DEG, EnvironmentSource, LightingPreset,
+            BACKDROP_GREY, Camera, DEFAULT_FOV_DEG, EnvironmentSource, LightingPreset, TraceRay,
             build_plane_soa, hash_u32, trace_spectral_ray_with_finish_soa, xyz_to_srgb_gamma,
         },
     },
 };
 use std::f32::consts::FRAC_PI_2;
+
+#[cfg(feature = "hdr")]
+mod gallery_reuse;
 
 const MAX_BOUNCES: u32 = 12;
 /// The editor's own default camera distance (with [`DEFAULT_FOV_DEG`] as its field of
@@ -114,6 +117,7 @@ impl Shot {
             CAMERA_DISTANCE,
             DEFAULT_FOV_DEG,
         )
+        .expect("a fixed pose is a valid camera")
     }
 
     /// The scene's environment, with the grey card behind the stone as in the app's own
@@ -161,7 +165,8 @@ fn render_cpu(shot: &Shot, size: u32, samples_per_pixel: u32) -> Vec<u8> {
     let plane_soa = build_plane_soa(&planes);
     let material = shot.material();
     let camera = shot.camera();
-    let environment = shot.environment();
+    // The camera and the lighting of one picture, as `FrameScene::lit_for_viewer` pairs them.
+    let environment = shot.environment().for_viewer(camera.forward);
     let shot_salt = shot
         .file_name()
         .bytes()
@@ -186,21 +191,28 @@ fn render_cpu(shot: &Shot, size: u32, samples_per_pixel: u32) -> Vec<u8> {
                         for s in 0..samples_per_pixel {
                             let seed =
                                 hash_u32(shot_salt ^ hash_u32(pixel ^ hash_u32(s ^ 0x51ED_270B)));
-                            let jitter_x = hash_u32(seed ^ 0xA511_E9B3) as f32 / 4_294_967_295.0;
-                            let jitter_y = hash_u32(seed ^ 0x63D8_3595) as f32 / 4_294_967_295.0;
-                            let hero_rand = hash_u32(seed) as f32 / 4_294_967_295.0;
+                            let jitter_x = pleochroma::optics::raytracer::unit_from_u32(hash_u32(
+                                seed ^ 0xA511_E9B3,
+                            ));
+                            let jitter_y = pleochroma::optics::raytracer::unit_from_u32(hash_u32(
+                                seed ^ 0x63D8_3595,
+                            ));
+                            let hero_rand =
+                                pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed));
                             let ray = camera
                                 .generate_ray(x as f32, y as f32, dim, dim, jitter_x, jitter_y);
                             xyz += trace_spectral_ray_with_finish_soa(
-                                ray,
+                                TraceRay {
+                                    initial_ray: ray,
+                                    max_bounces: MAX_BOUNCES,
+                                    environment,
+                                    rng_seed: seed,
+                                    hero_rand,
+                                },
                                 planes,
                                 plane_soa,
                                 &[],
                                 material,
-                                MAX_BOUNCES,
-                                environment,
-                                seed,
-                                hero_rand,
                                 None,
                             );
                         }
@@ -221,80 +233,35 @@ fn render_cpu(shot: &Shot, size: u32, samples_per_pixel: u32) -> Vec<u8> {
     encode_rgb(&accum, samples_per_pixel)
 }
 
-/// Encodes tightly packed 8-bit RGB as a PNG: uncompressed (stored) deflate blocks, no
-/// filtering, so the test needs no image dependency.
-fn png_bytes(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+/// Encodes tightly packed 8-bit RGB as a PNG with the production encoder
+/// (`encode_png_with_icc`, sRGB, opaque alpha): the gallery writes the bytes the app writes.
+/// The gallery has no PNG writer of its own.
+#[cfg(feature = "hdr")]
+fn gallery_png(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
     assert_eq!(rgb.len(), (width * height * 3) as usize);
-    let mut raw = Vec::with_capacity(rgb.len() + height as usize);
-    for row in rgb.chunks_exact(width as usize * 3) {
-        raw.push(0); // filter type: none
-        raw.extend_from_slice(row);
-    }
-
-    let mut zlib = vec![0x78, 0x01];
-    let block_count = raw.len().div_ceil(65_535).max(1);
-    for (i, block) in raw.chunks(65_535).enumerate() {
-        zlib.push(u8::from(i + 1 == block_count)); // BFINAL, BTYPE = stored
-        let len = u16::try_from(block.len()).expect("a stored block holds at most 65535 bytes");
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(block);
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB, deflate, no filter, no interlace
-
-    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    push_chunk(&mut png, *b"IHDR", &ihdr);
-    push_chunk(&mut png, *b"IDAT", &zlib);
-    push_chunk(&mut png, *b"IEND", &[]);
-    png
+    let rgba: Vec<u8> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+        .collect();
+    pleochroma::render_setup::encode_png_with_icc(
+        &rgba,
+        width,
+        height,
+        pleochroma::color::ColorSpace::Srgb,
+    )
+    .expect("the production encoder takes a well-formed buffer")
 }
 
-fn push_chunk(png: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
-    png.extend_from_slice(
-        &u32::try_from(data.len())
-            .expect("a PNG chunk fits u32")
-            .to_be_bytes(),
-    );
-    let start = png.len();
-    png.extend_from_slice(&kind);
-    png.extend_from_slice(data);
-    let crc = crc32(&png[start..]);
-    png.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        c ^= u32::from(b);
-        for _ in 0..8 {
-            c = if c & 1 == 1 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-        }
-    }
-    !c
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in bytes {
-        a = (a + u32::from(byte)) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    (b << 16) | a
-}
-
-/// The GPU gallery itself: the shot list, the production frame renderer, the index.
-#[cfg(feature = "gpu")]
+/// The GPU gallery itself: the shot list, the production frame renderer, the index. It writes
+/// PNGs with the production encoder, which lives behind `hdr`.
+#[cfg(all(feature = "gpu", feature = "hdr"))]
 mod gallery {
-    use super::{MAX_BOUNCES, Shot, TOP, Vec3, View, encode_rgb, png_bytes};
+    use super::{
+        MAX_BOUNCES, Shot, TOP, Vec3, View, encode_rgb, gallery_png,
+        gallery_reuse::{Outcome, run_shots},
+    };
     use pleochroma::{
         geometry::cuts::StandardGemCuts,
         optics::raytracer::LightingPreset,
@@ -429,7 +396,8 @@ the two controls the editor exposes.
             material: &material,
             max_bounces: MAX_BOUNCES,
             environment: shot.environment(),
-        };
+        }
+        .lit_for_viewer();
         let mut accum = vec![Vec3::ZERO; (size * size) as usize];
         let mut done = 0u32;
         while done < samples_per_pixel {
@@ -520,65 +488,115 @@ the two controls the editor exposes.
         fs::create_dir_all(&dir).expect("gallery directory must be creatable");
         let mut index = String::from(INDEX_HEADER);
         let shots = gallery_shots();
-        let (mut rendered, mut kept) = (0usize, 0usize);
-        for (n, entry) in shots.iter().enumerate() {
-            let path = dir.join(image_name(entry, size, samples_per_pixel));
-            if path.exists() && !force {
-                kept += 1;
-                println!("[{}/{}] kept {}", n + 1, shots.len(), path.display());
-            } else {
+        let paths: Vec<PathBuf> = shots
+            .iter()
+            .map(|entry| dir.join(image_name(entry, size, samples_per_pixel)))
+            .collect();
+        let tally = run_shots(
+            &paths,
+            size,
+            force,
+            |n| {
                 let started = Instant::now();
-                let rgb = render_gpu_resilient(&mut gpu, entry, size, samples_per_pixel);
-                // Written under a temporary name and renamed, so an interrupted write never
-                // leaves a half-written image that a rerun would keep.
-                let partial = path.with_extension("png.partial");
-                fs::write(&partial, png_bytes(size, size, &rgb))
-                    .expect("gallery image must be writable");
-                fs::rename(&partial, &path).expect("gallery image must be renameable");
-                rendered += 1;
-                println!(
-                    "[{}/{}] wrote {} ({:.0} s)",
-                    n + 1,
-                    shots.len(),
-                    path.display(),
-                    started.elapsed().as_secs_f32()
-                );
-            }
-            index.push_str(&describe(entry, size, samples_per_pixel));
-            index.push('\n');
-            // Rewritten after every image, so an interrupted run still leaves a complete
-            // index for what is on disk.
-            fs::write(dir.join("index.txt"), &index).expect("gallery index must be writable");
-        }
+                let rgb = render_gpu_resilient(&mut gpu, &shots[n], size, samples_per_pixel);
+                println!("rendered in {:.0} s", started.elapsed().as_secs_f32());
+                gallery_png(&rgb, size, size)
+            },
+            |n, outcome| {
+                let done = match outcome {
+                    Outcome::Kept => "kept",
+                    Outcome::Rendered => "wrote",
+                };
+                println!("[{}/{}] {done} {}", n + 1, shots.len(), paths[n].display());
+                index.push_str(&describe(&shots[n], size, samples_per_pixel));
+                index.push('\n');
+                // Rewritten after every image, so an interrupted run still leaves a complete
+                // index for what is on disk.
+                fs::write(dir.join("index.txt"), &index).expect("gallery index must be writable");
+            },
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
         println!(
-            "gallery: {} ({rendered} rendered, {kept} kept from an earlier run)",
-            dir.display()
+            "gallery: {} ({} rendered, {} kept from an earlier run)",
+            dir.display(),
+            tally.rendered,
+            tally.kept
         );
     }
 }
 
-#[cfg(not(feature = "gpu"))]
+#[cfg(not(all(feature = "gpu", feature = "hdr")))]
 #[test]
-#[ignore = "PNG gallery for judging the lighting by eye; it renders on the GPU, so build with --features gpu"]
+#[ignore = "PNG gallery for judging the lighting by eye; it renders on the GPU and writes PNGs, so build with --features gpu,hdr"]
 fn render_lighting_gallery() {
     panic!(
-        "the lighting gallery renders on the GPU: cargo test -p pleochroma --release \
-         --features gpu --test lighting_gallery -- --ignored --nocapture"
+        "the lighting gallery renders on the GPU and writes PNGs: cargo test -p pleochroma \
+         --release --features gpu,hdr --test lighting_gallery -- --ignored --nocapture"
     );
 }
 
-/// The gallery pipeline end to end at postage-stamp size on the CPU: the test's own PNG
-/// writer produces a well-formed signature and end chunk (this checks the test's encoder, not
-/// the production one), and the stone of a face-up diamond in the light tent shows both dark
-/// and bright pixels.
+/// The gallery's PNG is the production encoder's: the bytes equal `encode_png_with_icc` of the
+/// same pixels, carry the PNG signature, an `IHDR` of the right size (8 bit, color type 6) and
+/// no `iCCP` chunk (sRGB is written untagged), with the image data after the header.
+/// The bytes are the app's, not a second encoder's.
+#[cfg(feature = "hdr")]
 #[test]
-fn light_tent_render_has_a_png_frame_and_stone_contrast() {
+fn light_tent_render_encodes_to_a_production_png() {
     const SIZE: u32 = 24;
     let shot = Shot::standard("Diamond", TOP, LightingPreset::LightTent);
     let rgb = render_cpu(&shot, SIZE, 2);
-    let png = png_bytes(SIZE, SIZE, &rgb);
+    let png = gallery_png(&rgb, SIZE, SIZE);
+    let rgba: Vec<u8> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+        .collect();
+    let production = pleochroma::render_setup::encode_png_with_icc(
+        &rgba,
+        SIZE,
+        SIZE,
+        pleochroma::color::ColorSpace::Srgb,
+    )
+    .expect("the production encoder takes a well-formed buffer");
+    assert_eq!(
+        png, production,
+        "the gallery PNG is the production encoder's"
+    );
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-    assert!(png.ends_with(&[b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(&png[16..20], &SIZE.to_be_bytes());
+    assert_eq!(&png[20..24], &SIZE.to_be_bytes());
+    assert_eq!((png[24], png[25]), (8, 6), "8 bit, RGBA");
+    let has = |kind: &[u8; 4]| png.windows(4).any(|w| w == kind);
+    assert!(has(b"IDAT") && has(b"IEND"), "image data and end chunk");
+    assert!(!has(b"iCCP"), "an sRGB PNG is untagged");
+}
+
+/// The gallery has no PNG encoder of its own: no `png_bytes`, `crc32` or `adler32` function
+/// (the needles are built so this file does not contain them), and the production encoder is
+/// the one named.
+#[test]
+fn the_gallery_has_no_png_encoder_of_its_own() {
+    let source = include_str!("lighting_gallery.rs");
+    for needle in [
+        concat!("fn ", "png_bytes"),
+        concat!("fn ", "crc32"),
+        concat!("fn ", "adler32"),
+        concat!("fn ", "push_chunk"),
+    ] {
+        assert!(!source.contains(needle), "the gallery defines `{needle}`");
+    }
+    assert!(source.contains("encode_png_with_icc"));
+}
+
+/// The gallery pipeline end to end at postage-stamp size on the CPU: the stone of a face-up
+/// diamond in the light tent shows both dark and bright pixels.
+#[test]
+fn light_tent_render_shows_stone_contrast() {
+    const SIZE: u32 = 24;
+    let shot = Shot::standard("Diamond", TOP, LightingPreset::LightTent);
+    let rgb = render_cpu(&shot, SIZE, 2);
 
     // Only the stone counts: the disc of 8 pixels around the centre lies inside the stone's
     // outline at this camera, away from the grey card in the corners.
@@ -603,10 +621,11 @@ fn light_tent_render_has_a_png_frame_and_stone_contrast() {
     );
 }
 
-/// With the `hdr` feature an independent decoder (the `image` crate) reads the pictures back. PNG
-/// is lossless, so the test's own encoder and the production `encode_png_with_icc` must both
-/// decode to exactly the pixels they were given: the gallery's file format is checked by more than
-/// its own signature and end chunk.
+/// An independent decoder (the `image` crate, behind the `hdr` feature the encoder needs too)
+/// reads the gallery PNG back. PNG is lossless, so it must decode to exactly the pixels it was
+/// given.
+///
+/// The production encoder is decoded by an independent decoder.
 #[cfg(feature = "hdr")]
 #[test]
 fn gallery_pngs_decode_to_the_rendered_pixels() {
@@ -620,26 +639,8 @@ fn gallery_pngs_decode_to_the_rendered_pixels() {
             .into_raw()
     };
     assert_eq!(
-        decode(&png_bytes(SIZE, SIZE, &rgb)),
+        decode(&gallery_png(&rgb, SIZE, SIZE)),
         rgb,
-        "the test's own encoder must round-trip the rendered pixels"
-    );
-    let rgba: Vec<u8> = rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
-        .collect();
-    let production = pleochroma::render_setup::encode_png_with_icc(
-        &rgba,
-        SIZE,
-        SIZE,
-        pleochroma::color::ColorSpace::Srgb,
-    )
-    .expect("the production encoder takes a well-formed buffer");
-    assert_eq!(
-        decode(&production),
-        rgb,
-        "the production encoder must round-trip the rendered pixels"
+        "the gallery PNG must round-trip the rendered pixels"
     );
 }

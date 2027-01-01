@@ -88,6 +88,29 @@ pub(super) fn failure_details(report: &ImportReport, max: usize) -> String {
     lines.join("\n")
 }
 
+/// The body of the dialog after an import that read files with problems: the files that could
+/// not be imported, then the notes the reader made about files that were stored all the same
+/// (one line per file, at most `max` of each kind, then a count of the rest).
+pub(super) fn import_details(report: &ImportReport, max: usize) -> String {
+    let mut parts = Vec::new();
+    if !report.failed.is_empty() {
+        parts.push(failure_details(report, max));
+    }
+    if !report.warnings.is_empty() {
+        let mut lines: Vec<String> = report
+            .warnings
+            .iter()
+            .take(max)
+            .map(|(name, sentence)| format!("{name}: {sentence}"))
+            .collect();
+        if report.warnings.len() > max {
+            lines.push(format!("and {} more notes.", report.warnings.len() - max));
+        }
+        parts.push(format!("Imported with notes:\n{}", lines.join("\n")));
+    }
+    parts.join("\n\n")
+}
+
 /// The busy line while an import runs.
 pub(super) fn importing_text(files: usize) -> String {
     format!("Importing {}", counted(files, "file", "files"))
@@ -95,11 +118,11 @@ pub(super) fn importing_text(files: usize) -> String {
 
 /// What a sync says while it asks the computer for its design list.
 pub(super) fn sync_contacting(computer: &str) -> String {
-    format!("Contacting {computer}\u{2026}")
+    format!("Contacting {computer}...")
 }
 
 /// What a running sync says after Stop Sync (or a pairing change) until it has stopped.
-pub(super) const SYNC_STOPPING: &str = "Stopping\u{2026}";
+pub(super) const SYNC_STOPPING: &str = "Stopping...";
 
 /// The result of a sync that a pairing change stopped.
 pub(super) const SYNC_PAIRING_CHANGED: &str =
@@ -179,6 +202,7 @@ mod tests {
             renamed: 0,
             duplicates: 1,
             failed: Vec::new(),
+            warnings: Vec::new(),
         };
         assert_eq!(import_message(&report), "Imported 3 designs, 1 duplicate");
         let report = ImportReport {
@@ -186,6 +210,7 @@ mod tests {
             renamed: 0,
             duplicates: 0,
             failed: vec![("a.asc".to_owned(), "bad".to_owned())],
+            warnings: Vec::new(),
         };
         assert_eq!(import_message(&report), "Imported 1 design, 1 failure");
         assert_eq!(
@@ -194,6 +219,7 @@ mod tests {
                 renamed: 0,
                 duplicates: 2,
                 failed: Vec::new(),
+                warnings: Vec::new(),
             }),
             "Nothing imported, 2 duplicates"
         );
@@ -203,8 +229,25 @@ mod tests {
                 renamed: 1,
                 duplicates: 0,
                 failed: Vec::new(),
+                warnings: Vec::new(),
             }),
             "Imported 2 designs, 1 stored under a new name"
+        );
+    }
+
+    /// The dialog body lists the reader's notes of a stored file beside the failures.
+    #[test]
+    fn import_details_lists_the_warnings_of_stored_files() {
+        let report = ImportReport {
+            added: 1,
+            renamed: 0,
+            duplicates: 0,
+            failed: Vec::new(),
+            warnings: vec![("a.asc".to_owned(), "line 9 was skipped".to_owned())],
+        };
+        assert_eq!(
+            import_details(&report, 5),
+            "Imported with notes:\na.asc: line 9 was skipped"
         );
     }
 
@@ -217,6 +260,7 @@ mod tests {
             failed: (0..7)
                 .map(|i| (format!("f{i}.asc"), "Not a design.".to_owned()))
                 .collect(),
+            warnings: Vec::new(),
         };
         let text = failure_details(&report, 5);
         assert_eq!(text.lines().count(), 6);
@@ -232,7 +276,7 @@ mod tests {
 
     #[test]
     fn the_sync_and_open_texts_name_the_computer() {
-        assert_eq!(sync_contacting("Studio"), "Contacting Studio\u{2026}");
+        assert_eq!(sync_contacting("Studio"), "Contacting Studio...");
         assert_eq!(
             sync_started("Studio"),
             "Copying designs from Studio. Follow along on the Library page."

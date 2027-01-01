@@ -2,6 +2,7 @@ import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { EditorModel } from "../../models/editor.slint";
 import { GuideModel } from "../../models/guide.slint";
+import { DesignSettingsModel } from "../../models/design_settings.slint";
 import { VerdictChip } from "../proportion_verdicts.slint";
 import { MaterialGuessBadge } from "../material_guess.slint";
 import { ValueSlider } from "../value_slider.slint";
@@ -11,6 +12,10 @@ import { AdvancedNote } from "../advanced_note.slint";
 import { FormRowMetrics } from "form_row.slint";
 import { KitSection, KitBadge, KitButton } from "../kit/kit.slint";
 import { R3Tile } from "../kit/r3c.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { TypedField } from "../typed_field.slint";
+import { TypedDrafts } from "../../models/typed_drafts.slint";
+import { PreformDrawingModel } from "../../models/preform_drawing.slint";
 
 // One size of the rough: its name, a slider, the typed value and its size in millimetres, on one
 // line. The ranges come from Rust (`SliderModel.preform_spec`); the parent writes the value into
@@ -31,6 +36,10 @@ component SizeRow inherits VerticalLayout {
     callback edited();
     // The slider moved: the new, already snapped value.
     callback moved(float);
+    // A slider drag starts, and was cancelled (`value` then holds its old text again).
+    callback grabbed();
+    callback cancelled();
+    property <string> value_before_drag;
 
     spacing: 2px;
     HorizontalLayout {
@@ -38,7 +47,7 @@ component SizeRow inherits VerticalLayout {
         spacing: 10px;
         Rectangle {
             width: 104px;
-            Tooltip { text: @markdown("\{root.tooltip}"); }
+            Tooltip { TooltipText { text: @markdown("\{root.tooltip}"); } }
             Text {
                 width: 100%;
                 height: 100%;
@@ -64,6 +73,14 @@ component SizeRow inherits VerticalLayout {
                 label: root.slider_label;
                 value_text: root.spec.value_text;
                 hint: root.slider_hint;
+                grabbed => {
+                    root.value_before_drag = root.value;
+                    root.grabbed();
+                }
+                cancelled => {
+                    root.value = root.value_before_drag;
+                    root.cancelled();
+                }
                 moved(v) => { root.moved(v); }
                 released(v) => { root.moved(v); }
             }
@@ -71,7 +88,6 @@ component SizeRow inherits VerticalLayout {
         Rectangle {
             // Wide enough for "1.8000" beside the focused field's clear button.
             width: 100px;
-            Tooltip { text: @markdown("\{root.tooltip}"); }
             LineEdit {
                 width: parent.width;
                 height: parent.height;
@@ -80,8 +96,8 @@ component SizeRow inherits VerticalLayout {
                 placeholder-text: root.placeholder;
                 accessible-label: root.field_label;
                 edited => { root.edited(); }
-                changed has-focus => { EditorModel.text_focus = self.has-focus; }
             }
+            Tooltip { TooltipText { text: @markdown("\{root.tooltip}"); } }
         }
         Text {
             width: 58px;
@@ -103,59 +119,11 @@ component SizeRow inherits VerticalLayout {
     }
 }
 
-// A typed number with a unit inside its box (the girdle width, the specific gravity). Enter and
-// leaving the field apply it.
-component UnitField inherits Rectangle {
-    in property <string> label;
-    in property <string> tooltip;
-    in property <string> placeholder;
-    in property <string> suffix;
-    in property <bool> enabled: true;
-    in property <length> w: 110px;
-    in-out property <string> value;
-    callback edited();
-    callback accepted();
-    callback blurred();
-    callback focused();
-
-    // The unit sits to the right of the box, so the focused field's clear button never covers it.
-    property <length> suffix_w: root.suffix == "" ? 0px : 30px;
-    width: root.w + root.suffix_w;
-    height: 32px;
-    if root.tooltip != "": Tooltip { text: @markdown("\{root.tooltip}"); }
-    LineEdit {
-        x: 0px;
-        width: root.w;
-        height: parent.height;
-        enabled: root.enabled;
-        text <=> root.value;
-        placeholder-text: root.placeholder;
-        accessible-label: root.label;
-        edited => { root.edited(); }
-        accepted => { root.accepted(); }
-        changed has-focus => {
-            EditorModel.text_focus = self.has-focus;
-            if self.has-focus {
-                root.focused();
-            } else {
-                root.blurred();
-            }
-        }
-    }
-    Text {
-        x: root.w + 8px;
-        height: parent.height;
-        text: root.suffix;
-        font-size: 11px;
-        color: Theme.text-muted;
-        vertical-alignment: center;
-    }
-}
-
 // The rough drawn in section with the stone's outline in it, the girdle line and the three measures
-// written on. The sizes follow the fields; text that is not a plain number (a typed calculation)
-// draws the last sensible size.
+// written on. It draws the sizes the design has; while typed ones are not applied (`applies` is
+// `false`) the frame says so instead.
 component PreformPicture inherits Rectangle {
+    in property <bool> applies: true;
     in property <float> hw: 1.2;
     in property <float> depth: 1.2;
     in property <int> shape: 0;
@@ -184,41 +152,56 @@ component PreformPicture inherits Rectangle {
     clip: true;
     accessible-role: AccessibleRole.image;
     accessible-label: "Preform section";
-    accessible-description: "Half-width " + root.hw_text + ", depth " + root.depth_text + ", girdle " + root.girdle_text;
+    accessible-description: root.applies
+        ? "Half-width " + root.hw_text + ", depth " + root.depth_text + ", girdle offset " + root.girdle_text
+        : "Not applied yet.";
 
     Text { x: 12px; y: 8px; text: "SECTION"; font-size: 9px; font-weight: 700; letter-spacing: 0.8px; color: Theme.text-muted; }
-    // The rough.
-    Rectangle {
-        x: root.rx;
-        y: root.ry;
-        width: root.rw;
-        height: root.rh;
-        border-radius: root.shape == 1 ? 10px : 3px;
-        border-width: 1.5px;
-        border-color: Theme.accent-cyan;
-        background: Theme.tint-cyan;
+    if !root.applies: Text {
+        width: 100%;
+        height: 100%;
+        text: "Not applied yet";
+        font-size: 12px;
+        color: Theme.text-muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
-    // The stone inside it.
-    Path {
-        x: root.cx - root.stone_w / 2;
-        y: root.stone_y;
-        width: root.stone_w;
-        height: root.stone_h;
-        viewbox-width: 200;
-        viewbox-height: 150;
-        commands: "M50 0 H150 L200 30 V38 L100 150 L0 38 V30 Z";
-        fill: Theme.tint-neutral;
-        stroke: Theme.text-secondary;
-        stroke-width: 1.2px;
+    if root.applies: Rectangle {
+        width: 100%;
+        height: 100%;
+        // The rough.
+        Rectangle {
+            x: root.rx;
+            y: root.ry;
+            width: root.rw;
+            height: root.rh;
+            border-radius: root.shape == 1 ? 10px : 3px;
+            border-width: 1.5px;
+            border-color: Theme.accent-cyan;
+            background: Theme.tint-cyan;
+        }
+        // The stone inside it.
+        Path {
+            x: root.cx - root.stone_w / 2;
+            y: root.stone_y;
+            width: root.stone_w;
+            height: root.stone_h;
+            viewbox-width: 200;
+            viewbox-height: 150;
+            commands: "M50 0 H150 L200 30 V38 L100 150 L0 38 V30 Z";
+            fill: Theme.tint-neutral;
+            stroke: Theme.text-secondary;
+            stroke-width: 1.2px;
+        }
+        // The girdle plane.
+        Rectangle { x: root.rx - 8px; y: root.girdle_y; width: root.rw + 16px; height: 1px; background: Theme.accent-amber; opacity: 0.55; }
+        Text { x: root.rx + root.rw + 12px; y: root.girdle_y - 14px; text: "girdle\n" + root.girdle_text; font-size: 10px; color: Theme.accent-amber; }
+        // Depth, on the left; half-width, under the rough.
+        Rectangle { x: root.rx - 14px; y: root.ry; width: 1px; height: root.rh; background: Theme.text-muted; }
+        Text { x: 10px; y: root.ry + root.rh / 2 - 14px; width: root.rx - 28px; text: "depth\n" + root.depth_text; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
+        Rectangle { x: root.cx; y: root.ry + root.rh + 8px; width: root.hw * root.unit; height: 1px; background: Theme.text-muted; }
+        Text { x: root.cx - 40px; y: root.ry + root.rh + 12px; text: "half-width " + root.hw_text; font-size: 10px; color: Theme.text-secondary; }
     }
-    // The girdle plane.
-    Rectangle { x: root.rx - 8px; y: root.girdle_y; width: root.rw + 16px; height: 1px; background: Theme.accent-amber; opacity: 0.55; }
-    Text { x: root.rx + root.rw + 12px; y: root.girdle_y - 7px; text: "girdle " + root.girdle_text; font-size: 10px; color: Theme.accent-amber; }
-    // Depth, on the left; half-width, under the rough.
-    Rectangle { x: root.rx - 14px; y: root.ry; width: 1px; height: root.rh; background: Theme.text-muted; }
-    Text { x: 10px; y: root.ry + root.rh / 2 - 14px; width: root.rx - 28px; text: "depth\n" + root.depth_text; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
-    Rectangle { x: root.cx; y: root.ry + root.rh + 8px; width: root.hw * root.unit; height: 1px; background: Theme.text-muted; }
-    Text { x: root.cx - 40px; y: root.ry + root.rh + 12px; text: "half-width " + root.hw_text; font-size: 10px; color: Theme.text-secondary; }
 }
 
 // The stone's profile with its measured proportions written beside it, each with its verdict.
@@ -233,7 +216,7 @@ component ProportionLine inherits HorizontalLayout {
     height: 20px;
     Rectangle {
         horizontal-stretch: 1;
-        Tooltip { text: @markdown("\{root.tooltip}"); }
+        Tooltip { TooltipText { text: @markdown("\{root.tooltip}"); } }
         Text {
             width: 100%;
             height: 100%;
@@ -258,7 +241,7 @@ component BigFigure inherits Rectangle {
     height: figure_col.preferred-height;
     accessible-role: AccessibleRole.text;
     accessible-label: root.name + " " + (root.value == "" ? "not known yet" : root.value);
-    Tooltip { text: @markdown("\{root.tooltip}"); }
+    Tooltip { TooltipText { text: @markdown("\{root.tooltip}"); } }
     figure_col := VerticalLayout {
         spacing: 0px;
         Text { text: root.value == "" ? "-" : root.value; font-size: 18px; font-weight: 700; color: root.ink; overflow: elide; }
@@ -268,13 +251,14 @@ component BigFigure inherits Rectangle {
 
 // The Inspector's "Preform" tab: the starting rough's shape and size (with a section picture),
 // the stone's proportions drawn on its profile, and the real-unit yield. The field values are
-// `EditorModel` properties. The two "not applied yet" flags (`preform_pending`, `yield_pending`)
-// live on `EditorInspector`, which clears them on every form reset (`EditorModel.form_reset_pulse`);
-// this tab mirrors them two-way.
+// `EditorModel` properties. The "not applied yet" flag `preform_pending` (mirrored two-way) and
+// `preform_y_typed` live on `EditorModel`; the flag is true exactly while a value differs from the
+// design's, and Rust ends both when the draft is applied or another design opens.
 //
 // The rough's fields still wait for "Apply Preform" (the badge and the star say so; "Revert" puts
-// the fields back to what the design has). The yield inputs apply live: Enter or leaving the field
-// applies the girdle width and the specific gravity, one undoable edit each.
+// the fields back to what the design has). The two yield fields are drafts of `TypedDrafts`:
+// Enter or leaving the field applies the girdle width and the specific gravity, one undoable edit
+// each.
 //
 // Every input and both buttons follow `unlocked` (bound by `EditorInspector` to
 // `GuideModel.allows_preform_tab()`) while the worked-example guide runs.
@@ -290,105 +274,56 @@ export component PreformTab inherits VerticalLayout {
     in property <bool> unlocked: true;
 
     in-out property <bool> preform_pending: false;
-    in-out property <bool> yield_pending: false;
+    // `preform_y_typed` when a drag of the offset slider began, for a cancelled drag.
+    property <bool> typed_before_drag;
+
+    // What the two yield fields show: the text typed and not applied, else the design's.
+    property <string> width_text: TypedDrafts.text("stone-width", EditorModel.design_girdle_diameter_text, TypedDrafts.revision);
+    property <bool> width_typed: root.width_text != EditorModel.design_girdle_diameter_text;
+    property <string> width_problem: TypedDrafts.problem("stone-width", TypedDrafts.revision);
+    property <string> gravity_text: TypedDrafts.text("specific-gravity", EditorModel.design_specific_gravity_text, TypedDrafts.revision);
+    property <string> gravity_problem: TypedDrafts.problem("specific-gravity", TypedDrafts.revision);
+    property <bool> yield_typed: root.width_typed || root.gravity_text != EditorModel.design_specific_gravity_text;
 
     property <bool> advanced: GuideModel.shows_advanced();
 
-    // What the design held when the fields were last in step with it: the target of "Revert".
-    // Written only while nothing waits to be applied, from the mirrors below, so a typed value
-    // never becomes the "applied" one. `snap_valid` is false when the tab opened with a pending
-    // edit (the original is then unknown).
-    property <int> applied_shape: EditorModel.preform_shape_index;
-    property <string> applied_hw: EditorModel.preform_half_width;
-    property <string> applied_lw: EditorModel.preform_length_over_width;
-    property <string> applied_depth: EditorModel.preform_depth;
-    property <string> applied_y: EditorModel.preform_y_offset_mm;
-    property <bool> snap_valid: false;
-    property <int> mirror_shape: EditorModel.preform_shape_index;
-    property <string> mirror_hw: EditorModel.preform_half_width;
-    property <string> mirror_lw: EditorModel.preform_length_over_width;
-    property <string> mirror_depth: EditorModel.preform_depth;
-    property <string> mirror_y: EditorModel.preform_y_offset_mm;
-    init => {
-        // Assigning here ends the binding above: from now on the snapshot moves only through
-        // `follow_design` and `mark_applied`.
-        root.applied_shape = EditorModel.preform_shape_index;
-        root.applied_hw = EditorModel.preform_half_width;
-        root.applied_lw = EditorModel.preform_length_over_width;
-        root.applied_depth = EditorModel.preform_depth;
-        root.applied_y = EditorModel.preform_y_offset_mm;
-        root.snap_valid = !root.preform_pending;
+    property <int> applied_shape: EditorModel.applied_preform_shape;
+    property <string> applied_hw: EditorModel.applied_preform_half_width;
+    property <string> applied_lw: EditorModel.applied_preform_ratio;
+    property <string> applied_depth: EditorModel.applied_preform_depth;
+    property <string> applied_y: EditorModel.applied_preform_y;
+    property <bool> geometry_changed: EditorModel.preform_geometry_differs();
+    property <bool> offset_changed: EditorModel.preform_y_typed;
+    // An offset the cutter typed or dragged: it differs from the design's, or there is no scale
+    // to show the design's in.
+    function note_offset() {
+        EditorModel.preform_y_typed = EditorModel.preform_y_offset_mm != root.applied_y || root.applied_y == "";
     }
-    function mark_applied() {
-        root.applied_shape = EditorModel.preform_shape_index;
-        root.applied_hw = EditorModel.preform_half_width;
-        root.applied_lw = EditorModel.preform_length_over_width;
-        root.applied_depth = EditorModel.preform_depth;
-        root.applied_y = EditorModel.preform_y_offset_mm;
-        root.snap_valid = true;
-    }
-    function follow_design() {
-        if !root.preform_pending {
-            root.applied_shape = root.mirror_shape;
-            root.applied_hw = root.mirror_hw;
-            root.applied_lw = root.mirror_lw;
-            root.applied_depth = root.mirror_depth;
-            root.applied_y = root.mirror_y;
-            root.snap_valid = true;
-        }
-    }
-    changed mirror_shape => { root.follow_design(); }
-    changed mirror_hw => { root.follow_design(); }
-    changed mirror_lw => { root.follow_design(); }
-    changed mirror_depth => { root.follow_design(); }
-    changed mirror_y => { root.follow_design(); }
+    // "Not applied yet" is true exactly while a value differs from the design's.
+    function mark_draft() { root.preform_pending = EditorModel.preform_differs(); }
     function revert_fields() {
         EditorModel.preform_shape_index = root.applied_shape;
         EditorModel.preform_half_width = root.applied_hw;
         EditorModel.preform_length_over_width = root.applied_lw;
         EditorModel.preform_depth = root.applied_depth;
         EditorModel.preform_y_offset_mm = root.applied_y;
+        EditorModel.preform_y_typed = false;
         root.preform_pending = false;
-    }
-
-    // The specific gravity as it was when its field took focus, so leaving it unchanged applies
-    // nothing.
-    property <string> sg_at_focus: "";
-    property <bool> yield_editing: false;
-
-    // Commits the girdle width to the design, as the Stone tab does. Rust does nothing when the
-    // text already is the design's value. The yield flag clears only while the specific gravity
-    // is not waiting too.
-    function commit_width() {
-        if root.unlocked && EditorModel.girdle_diameter_mm != EditorModel.design_girdle_diameter_text {
-            EditorModel.apply_stone_width(EditorModel.girdle_diameter_mm);
-        }
-        if EditorModel.specific_gravity_override == root.sg_at_focus || !root.yield_editing {
-            root.yield_pending = false;
-        }
-    }
-    // Commits the specific gravity (with the girdle width, which `apply_yield_inputs` takes too).
-    function commit_gravity() {
-        if root.unlocked && EditorModel.specific_gravity_override != root.sg_at_focus {
-            // The second argument is a material index that `parse_yield_form` ignores, so it is 0.
-            EditorModel.apply_yield_inputs(EditorModel.girdle_diameter_mm, 0, EditorModel.specific_gravity_override);
-            root.sg_at_focus = EditorModel.specific_gravity_override;
-        }
-        root.yield_pending = false;
-        root.yield_editing = false;
     }
 
     // The sliders under the number fields. Each follows its field (typing, Undo, a new design)
     // and fills it in when dragged, marking the tab "not applied yet" like typing does. The
     // Y-offset's range is half the Depth in millimetres, so it also reads the Depth and the
     // Girdle Width.
-    property <SliderSpec> half_width_spec: SliderModel.preform_spec("half_width", EditorModel.preform_half_width, EditorModel.preform_depth, EditorModel.girdle_diameter_mm);
-    property <SliderSpec> ratio_spec: SliderModel.preform_spec("length_over_width", EditorModel.preform_length_over_width, EditorModel.preform_depth, EditorModel.girdle_diameter_mm);
-    property <SliderSpec> depth_spec: SliderModel.preform_spec("depth", EditorModel.preform_depth, EditorModel.preform_depth, EditorModel.girdle_diameter_mm);
-    property <SliderSpec> y_offset_spec: SliderModel.preform_spec("y_offset", EditorModel.preform_y_offset_mm, EditorModel.preform_depth, EditorModel.girdle_diameter_mm);
-    // The picture's sizes: the field text as a number, the last sensible size when it is not one.
-    property <float> picture_hw: EditorModel.preform_half_width.to-float() > 0.5 ? EditorModel.preform_half_width.to-float() : 1.2;
-    property <float> picture_depth: EditorModel.preform_depth.to-float() > 0.2 ? EditorModel.preform_depth.to-float() : 1.2;
+    property <SliderSpec> half_width_spec: SliderModel.preform_spec("half_width", EditorModel.preform_half_width, EditorModel.preform_depth, root.width_text);
+    property <SliderSpec> ratio_spec: SliderModel.preform_spec("length_over_width", EditorModel.preform_length_over_width, EditorModel.preform_depth, root.width_text);
+    property <SliderSpec> depth_spec: SliderModel.preform_spec("depth", EditorModel.preform_depth, EditorModel.preform_depth, root.width_text);
+    property <SliderSpec> y_offset_spec: SliderModel.preform_spec("y_offset", EditorModel.preform_y_offset_mm, EditorModel.preform_depth, root.width_text);
+    // A planned piece (2) has no section drawing. The frame follows the design's shape, not the
+    // picked tile, so picking one never moves a row.
+    property <bool> show_schematic: root.applied_shape != 2;
+    property <bool> drawing_applies: !root.preform_pending;
+    property <bool> show_applied_measures: !root.preform_pending && !root.yield_typed;
 
     spacing: 10px;
     // The scroll bar is drawn over the right edge: keep the fields and Apply Preform clear of it.
@@ -421,7 +356,12 @@ export component PreformTab inherits VerticalLayout {
                 hint: "The rough is a rectangular block. Apply Preform makes the change final.";
                 on: EditorModel.preform_shape_index == 0;
                 enabled: root.unlocked;
-                picked => { EditorModel.preform_shape_index = 0; root.preform_pending = true; }
+                picked => {
+                    if EditorModel.preform_shape_index != 0 {
+                        EditorModel.preform_shape_index = 0;
+                        root.mark_draft();
+                    }
+                }
             }
             R3Tile {
                 horizontal-stretch: 0;
@@ -431,7 +371,12 @@ export component PreformTab inherits VerticalLayout {
                 hint: "The rough is a round rod (a cylinder). Apply Preform makes the change final.";
                 on: EditorModel.preform_shape_index == 1;
                 enabled: root.unlocked;
-                picked => { EditorModel.preform_shape_index = 1; root.preform_pending = true; }
+                picked => {
+                    if EditorModel.preform_shape_index != 1 {
+                        EditorModel.preform_shape_index = 1;
+                        root.mark_draft();
+                    }
+                }
             }
             Rectangle { horizontal-stretch: 1; }
         }
@@ -445,13 +390,20 @@ export component PreformTab inherits VerticalLayout {
         wrap: word-wrap;
         accessible-role: AccessibleRole.text;
     }
-    PreformPicture {
-        hw: root.picture_hw;
-        depth: root.picture_depth;
-        shape: EditorModel.preform_shape_index;
-        hw_text: EditorModel.preform_half_width + (EditorModel.preform_half_width_mm_text != "" ? " · " + EditorModel.preform_half_width_mm_text : "");
-        depth_text: EditorModel.preform_depth + (EditorModel.preform_depth_mm_text != "" ? " · " + EditorModel.preform_depth_mm_text : "");
-        girdle_text: (EditorModel.preform_y_offset_mm == "" ? "0" : EditorModel.preform_y_offset_mm) + " mm";
+    if root.show_schematic: Text {
+        text: root.drawing_applies ? "Schematic view. The girdle offset is listed separately." : "The drawing comes back when the sizes are applied.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        overflow: elide;
+    }
+    if root.show_schematic: PreformPicture {
+        applies: root.drawing_applies;
+        hw: root.applied_hw.to-float();
+        depth: root.applied_depth.to-float();
+        shape: root.applied_shape;
+        hw_text: PreformDrawingModel.half_width + (root.show_applied_measures && EditorModel.preform_half_width_mm_text != "" ? " · " + EditorModel.preform_half_width_mm_text : "");
+        depth_text: PreformDrawingModel.depth + (root.show_applied_measures && EditorModel.preform_depth_mm_text != "" ? " · " + EditorModel.preform_depth_mm_text : "");
+        girdle_text: PreformDrawingModel.girdle;
     }
     // Half-Width and Depth are in the design's model units (girdle half-width = 1), never
     // millimetres, so a typed 0.5 cannot be read as an absolute length. The mm text beside each is
@@ -463,11 +415,12 @@ export component PreformTab inherits VerticalLayout {
         tooltip: "Half the rough's width, in the design's own units: the\nstone's girdle half-width is 1, so the rough has to be\nwider than 1. You can type arithmetic, for example 1.2+0.1.";
         slider_hint: "Drag to set the Half-Width, 0.05 at a time (Shift:\n0.01). The field stays editable and the slider\nfollows it. Apply Preform makes it final.";
         spec: root.half_width_spec;
-        enabled: root.unlocked;
-        mm: EditorModel.preform_half_width_mm_text;
+        enabled: root.unlocked && EditorModel.preform_shape_index != 2;
+        mm: root.show_applied_measures ? EditorModel.preform_half_width_mm_text : "";
         value <=> EditorModel.preform_half_width;
-        edited => { root.preform_pending = true; }
-        moved(v) => { EditorModel.preform_half_width = SliderModel.preform_text(v); root.preform_pending = true; }
+        edited => { root.mark_draft(); }
+        cancelled => { root.mark_draft(); }
+        moved(v) => { EditorModel.preform_half_width = SliderModel.preform_text(v); root.mark_draft(); }
     }
     SizeRow {
         label: "Length / width";
@@ -476,10 +429,11 @@ export component PreformTab inherits VerticalLayout {
         tooltip: "The rough's length divided by its width. 1 is square or round;\nlarger is longer. You can type arithmetic, for example 3/2.";
         slider_hint: "Drag to set the length-to-width ratio, 0.05 at a time\n(Shift: 0.01). The field stays editable and the\nslider follows it. Apply Preform makes it final.";
         spec: root.ratio_spec;
-        enabled: root.unlocked;
+        enabled: root.unlocked && EditorModel.preform_shape_index != 2;
         value <=> EditorModel.preform_length_over_width;
-        edited => { root.preform_pending = true; }
-        moved(v) => { EditorModel.preform_length_over_width = SliderModel.preform_text(v); root.preform_pending = true; }
+        edited => { root.mark_draft(); }
+        cancelled => { root.mark_draft(); }
+        moved(v) => { EditorModel.preform_length_over_width = SliderModel.preform_text(v); root.mark_draft(); }
     }
     SizeRow {
         label: "Depth";
@@ -488,14 +442,15 @@ export component PreformTab inherits VerticalLayout {
         tooltip: "The rough's total height from table to culet, in\nthe same units as the Half-Width. You can type\narithmetic, for example 1.2+0.3. See the glossary.";
         slider_hint: "Drag to set the Depth, 0.05 at a time (Shift: 0.01). The field\nstays editable and the slider follows it. Apply Preform makes it final.";
         spec: root.depth_spec;
-        enabled: root.unlocked;
-        mm: EditorModel.preform_depth_mm_text;
+        enabled: root.unlocked && EditorModel.preform_shape_index != 2;
+        mm: root.show_applied_measures ? EditorModel.preform_depth_mm_text : "";
         value <=> EditorModel.preform_depth;
-        edited => { root.preform_pending = true; }
-        moved(v) => { EditorModel.preform_depth = SliderModel.preform_text(v); root.preform_pending = true; }
+        edited => { root.mark_draft(); }
+        cancelled => { root.mark_draft(); }
+        moved(v) => { EditorModel.preform_depth = SliderModel.preform_text(v); root.mark_draft(); }
     }
     // Unlike Half-Width and Depth, the Girdle Y-Offset is typed in millimetres: the girdle
-    // plane's offset from centre is what a cutter measures on the stone. `apply_preform_y_offset`
+    // plane's offset from centre is what a cutter measures on the stone. `commit_preform`
     // converts it through the design's mm-per-unit factor. Advanced only.
     if root.advanced: SizeRow {
         label: "Girdle offset";
@@ -507,8 +462,20 @@ export component PreformTab inherits VerticalLayout {
         enabled: root.unlocked;
         mm: "mm";
         value <=> EditorModel.preform_y_offset_mm;
-        edited => { root.preform_pending = true; }
-        moved(v) => { EditorModel.preform_y_offset_mm = SliderModel.preform_text(v); root.preform_pending = true; }
+        edited => {
+            root.note_offset();
+            root.mark_draft();
+        }
+        grabbed => { root.typed_before_drag = EditorModel.preform_y_typed; }
+        cancelled => {
+            EditorModel.preform_y_typed = root.typed_before_drag;
+            root.mark_draft();
+        }
+        moved(v) => {
+            EditorModel.preform_y_offset_mm = SliderModel.preform_text(v);
+            root.note_offset();
+            root.mark_draft();
+        }
     }
     HorizontalLayout {
         spacing: 8px;
@@ -524,24 +491,21 @@ export component PreformTab inherits VerticalLayout {
             text: "Revert";
             h: 30px;
             hint: "Put the shape and the sizes back to what the design has. Nothing in the design changes.";
-            enabled: root.unlocked && root.preform_pending && root.snap_valid;
+            enabled: root.unlocked && root.preform_pending;
             clicked => { root.revert_fields(); }
         }
         tip-button-preform-pending := TipButton {
-            enabled: root.unlocked;
+            enabled: root.unlocked && root.preform_pending;
             // Primary while a typed field is not applied yet, so a forgotten Apply is noticed.
             text: root.preform_pending ? "Apply Preform *" : "Apply Preform";
             reader_label: root.preform_pending ? "Apply Preform, changes not applied yet" : "Apply Preform";
             hint: "Make the shape and sizes above the design's rough. The\nstone's tiers stay as they are. A star on the button\nmeans you have typed something that is not applied yet.";
             primary: root.preform_pending;
             clicked => {
-                let y_offset = EditorModel.preform_y_offset_mm;
-                EditorModel.apply_preform(EditorModel.preform_shape_index, EditorModel.preform_half_width, EditorModel.preform_length_over_width, EditorModel.preform_depth);
-                if y_offset != "" {
-                    EditorModel.apply_preform_y_offset(y_offset);
-                }
-                root.preform_pending = false;
-                root.mark_applied();
+                EditorModel.commit_preform(root.geometry_changed ? EditorModel.preform_shape_index : -1,
+                    EditorModel.preform_half_width, EditorModel.preform_length_over_width,
+                    EditorModel.preform_depth, root.offset_changed
+                        ? (EditorModel.preform_y_offset_mm == "" ? "0" : EditorModel.preform_y_offset_mm) : "");
             }
         }
     }
@@ -598,8 +562,8 @@ export component PreformTab inherits VerticalLayout {
             }
             ProportionLine {
                 name: "Crown angle (main facet)";
-                value: EditorModel.proportion_verdict_crown_angle_level >= 0 ? "from schedule" : "-";
-                tooltip: "The angle of the main crown facets, read from the schedule\nand compared with the usual range for the material.";
+                value: EditorModel.proportion_verdict_crown_angle_level >= 0 ? "from the tiers" : "-";
+                tooltip: "The angle of the main crown facets, read from the cutting instructions\nand compared with the usual range for the material.";
                 level: EditorModel.proportion_verdict_crown_angle_level;
                 reason: EditorModel.proportion_verdict_crown_angle_reason;
             }
@@ -617,8 +581,8 @@ export component PreformTab inherits VerticalLayout {
             }
             ProportionLine {
                 name: "Pavilion angle (main facet)";
-                value: EditorModel.proportion_verdict_pavilion_angle_level >= 0 ? "from schedule" : "-";
-                tooltip: "The angle of the main pavilion facets, read from the schedule\nand compared with the usual range for the material.";
+                value: EditorModel.proportion_verdict_pavilion_angle_level >= 0 ? "from the tiers" : "-";
+                tooltip: "The angle of the main pavilion facets, read from the cutting instructions\nand compared with the usual range for the material.";
                 level: EditorModel.proportion_verdict_pavilion_angle_level;
                 reason: EditorModel.proportion_verdict_pavilion_angle_reason;
             }
@@ -654,7 +618,7 @@ export component PreformTab inherits VerticalLayout {
     KitSection {
         label: "YIELD";
         Rectangle { horizontal-stretch: 1; }
-        if root.yield_pending: VerticalLayout {
+        if root.yield_typed: VerticalLayout {
             alignment: center;
             Text { text: "Enter applies"; font-size: 10px; color: Theme.text-muted; }
         }
@@ -664,7 +628,7 @@ export component PreformTab inherits VerticalLayout {
     // disagree with `effective_ri_text`. Advanced only.
     if root.advanced: Rectangle {
         height: ri_line.preferred-height;
-        Tooltip { text: @markdown("What the Eff. RI chip in Design Settings is actually reading -- a\ntyped override, a custom catalog material, a built-in preset,\nor this design's legacy imported value. See the glossary."); }
+        Tooltip { TooltipText { text: @markdown("The refractive index this design is judged and drawn with, and where it comes from: a typed override, a custom\ncatalog material, a built-in material, or the value the file came with. You change it in the Stone tab. See the glossary."); } }
         ri_line := Text {
             width: 100%;
             text: "Eff. RI " + (EditorModel.effective_ri_text == "" ? "-" : EditorModel.effective_ri_text) + ": " + EditorModel.ri_source_text;
@@ -679,40 +643,40 @@ export component PreformTab inherits VerticalLayout {
     HorizontalLayout {
         spacing: 10px;
         height: 32px;
-        Text { text: "Girdle width"; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; }
-        UnitField {
-            w: 110px;
+        Text { text: "Girdle Width"; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; }
+        // One draft with the Stone tab's field, so the two tabs never disagree.
+        TypedField {
+            width: 110px;
+            draft_id: "stone-width";
+            saved: EditorModel.design_girdle_diameter_text;
             label: "Girdle Width (mm)";
-            tooltip: "Real girdle width in millimeters: the stone's width across the girdle,\nthe short side of a long outline. Used for the carat estimate and for\nthe color depth of the picture. It is the same value as Girdle Width in\nthe Stone tab. You can type arithmetic, for example 6.5+0.25.\nEnter or leaving the field applies it.";
+            hint: "Real girdle width in millimeters: the stone's width across the girdle,\nthe short side of a long outline. Used for the carat estimate and for\nthe color depth of the picture. It is the same value as Girdle Width in\nthe Stone tab. You can type arithmetic, for example 6.5+0.25.\nEnter or leaving the field applies it.";
             placeholder: "unset";
-            suffix: "mm";
             enabled: root.unlocked;
-            value <=> EditorModel.girdle_diameter_mm;
-            // Commits exactly like the Stone tab's field: Enter or leaving the field sets the
-            // design's girdle width (one undoable edit), so the two tabs never disagree.
-            edited => { root.yield_pending = true; }
-            focused => { root.yield_editing = true; root.sg_at_focus = EditorModel.specific_gravity_override; }
-            accepted => { root.commit_width(); }
-            blurred => { root.commit_width(); }
         }
+        Text { text: "mm"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
         // The design's material is chosen in Design Settings (`EditorModel.material_combo_index`).
         if root.advanced: Text { text: "SG"; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; }
-        if root.advanced: UnitField {
-            w: 150px;
+        if root.advanced: TypedField {
+            width: 150px;
+            draft_id: "specific-gravity";
+            saved: EditorModel.design_specific_gravity_text;
             label: "Specific Gravity Override";
-            tooltip: "Specific gravity for the carat estimate. Does not affect\nthe render. You can type arithmetic, for example 3.5+0.1.\nEnter or leaving the field applies it.";
+            hint: "Specific gravity for the carat estimate. Does not affect\nthe render. You can type arithmetic, for example 3.5+0.1.\nEnter or leaving the field applies it.";
             placeholder: "material default";
             enabled: root.unlocked;
-            value <=> EditorModel.specific_gravity_override;
-            edited => { root.yield_pending = true; }
-            focused => { root.yield_editing = true; root.sg_at_focus = EditorModel.specific_gravity_override; }
-            accepted => { root.commit_gravity(); }
-            blurred => { root.commit_gravity(); }
         }
         Rectangle { horizontal-stretch: 1; }
     }
+    if root.width_problem != "" || root.gravity_problem != "": Text {
+        text: root.width_problem != "" ? root.width_problem : root.gravity_problem;
+        font-size: 10px;
+        color: Theme.danger;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
     Text {
-        text: "The stone's width across the girdle, its real size. Same value as Girdle width on the Stone tab.";
+        text: "The stone's width across the girdle, its real size. Same value as Girdle Width on the Stone tab.";
         font-size: 10px;
         color: Theme.text-muted;
         wrap: word-wrap;
@@ -738,5 +702,5 @@ export component PreformTab inherits VerticalLayout {
         }
     }
     // The Simple interface hides the Y-Offset and the override: say so when either holds a value.
-    if !root.advanced && (EditorModel.preform_y_offset_mm.to-float() != 0 || EditorModel.specific_gravity_override != ""): AdvancedNote { }
+    if !root.advanced && DesignSettingsModel.preform_in_use(EditorModel.preform_y_offset_mm, EditorModel.design_specific_gravity_text): AdvancedNote { }
 }

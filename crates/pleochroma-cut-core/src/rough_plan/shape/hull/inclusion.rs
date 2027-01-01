@@ -27,12 +27,16 @@ use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
 
 use super::{
     Entry, HullError, HullShape, Parts, Recipe, SourceFrame, edited_recipe, hull_base, hull_faces,
-    hull_outline, lookup, register_planes_from, registry, shape_id, tolerance_of,
+    hull_outline, lineage::inherit_scan, lookup, register_planes_from, registry, shape_id,
+    tolerance_of,
 };
 use crate::rough_plan::shape::{
     RoughBase,
     mesh::{MeshError, RoughMesh},
 };
+
+#[cfg(test)]
+mod tests;
 
 /// Points (mm) and triangles (0-based indices into them) of one closed mesh.
 pub type MeshParts = (Vec<DVec3>, Vec<[u32; 3]>);
@@ -283,7 +287,7 @@ pub fn add_inclusion_meshes(
         return Err(HullError::TooManyInclusions);
     }
     if inclusions.is_empty() {
-        return register_unchanged(&start, extents, base);
+        return register_unchanged(&start, extents, base).map(|new| inherit_scan(new, base));
     }
     let (outer, existing) = start.outer_and_bodies()?;
     let held = meshes_of(&existing);
@@ -298,13 +302,8 @@ pub fn add_inclusion_meshes(
             .skip(held.len())
             .map(|body| Arc::new(body.clone())),
     );
-    Ok(register_edited(
-        start.parts,
-        extents,
-        outer,
-        bodies,
-        combined,
-    ))
+    let edited = register_edited(start.parts, extents, outer, bodies, combined);
+    Ok(inherit_scan(edited, base))
 }
 
 /// The mesh `outer` (without inclusions) with the inclusions `existing` (already grown) and
@@ -428,18 +427,16 @@ pub fn remove_inclusion(base: &RoughBase, index: usize) -> Result<RoughBase, Hul
             && measure_solid_with_vertices(&start.parts.planes)
                 .is_some_and(|(metrics, _)| outer.volume() >= metrics.volume * (1.0 - 1e-6));
         let mesh = (!convex_again).then_some(outer);
-        return Ok(register_root(&start.parts, extents, mesh));
+        return Ok(inherit_scan(
+            register_root(&start.parts, extents, mesh),
+            base,
+        ));
     }
     // The one build function, on the bodies that remain.
     let combined = RoughMesh::with_inclusions(&outer, &meshes_of(&bodies))
         .map_err(|_| HullError::NoInclusion)?;
-    Ok(register_edited(
-        start.parts,
-        extents,
-        outer,
-        bodies,
-        combined,
-    ))
+    let edited = register_edited(start.parts, extents, outer, bodies, combined);
+    Ok(inherit_scan(edited, base))
 }
 
 /// The rough of the mesh `points`/`tris` with `inclusions` inside it, as a saved plan reads it
@@ -474,14 +471,14 @@ pub fn import_mesh_with_inclusions(
     let outline = hull_outline(outer.vertices())?;
     register_planes_from(
         &outline.planes,
-        Some(&combined),
+        Some(Arc::new(combined)),
         outline.simplified_from,
         source.unwrap_or(SourceFrame::IDENTITY),
     )
 }
 
 #[cfg(test)]
-mod tests {
+mod mesh_id_tests {
     use super::*;
     use crate::rough_plan::shape::mesh_fixture::{CUBE_OBJ, parse_obj};
 
@@ -540,6 +537,67 @@ mod tests {
         );
         assert_ne!(id_of(with.clone()), without_marks);
         assert_ne!(id_of(with), id_of(hollow));
+    }
+
+    /// `shape_id` hashes the vertices, triangles and inclusion marks, not the
+    /// vertex-sharing flags, so a rebuild with `RoughMesh::new` of the outer vertices and
+    /// triangles of a mesh with inclusions must give the very bits (and so the very id) of the
+    /// rough's own mesh: the reload of a saved plan relies on it.
+    #[test]
+    fn the_outer_mesh_rebuilt_from_a_mesh_with_inclusions_has_the_id_of_the_outer_mesh() {
+        let (corners, tris) = parse_obj(CUBE_OBJ);
+        let base = super::super::import_hull(&corners).expect("a cube");
+        let (shape, extents) = hull_of(&base).expect("registered");
+        let outer = convex_outer_mesh(&shape.vertices).expect("the cube's mesh");
+        let (mut inner, _) = parse_obj(CUBE_OBJ);
+        for p in &mut inner {
+            *p = *p * 0.2 + DVec3::splat(8.0);
+        }
+        let body = RoughMesh::new(&inner, &tris).expect("a closed cube");
+        let with = RoughMesh::with_inclusions(&outer, &[body]).expect("it fits");
+        let rebuilt = RoughMesh::new(with.outer_vertices(), with.outer_triangles())
+            .expect("the outer mesh of a mesh with inclusions");
+        let bits = |mesh: &RoughMesh| -> Vec<u64> {
+            mesh.vertices()
+                .iter()
+                .flat_map(DVec3::to_array)
+                .map(f64::to_bits)
+                .collect()
+        };
+        assert_eq!(bits(&rebuilt), bits(&outer), "the vertices are bit-stable");
+        assert_eq!(rebuilt.triangles(), outer.triangles());
+        let id_of = |mesh: RoughMesh| {
+            let shape = HullShape {
+                planes: shape.planes.clone(),
+                vertices: shape.vertices.clone(),
+                mesh: Some(Arc::new(mesh)),
+                outline_faces: None,
+                source: SourceFrame::IDENTITY,
+            };
+            shape_id(&shape, extents)
+        };
+        assert_eq!(id_of(rebuilt), id_of(outer));
+    }
+
+    /// `convex_outer_mesh` has no `expect` in its production code: a corner
+    /// index that does not fit a `u32` is the error `TooComplex`, and the cube's hull is a
+    /// mesh of twelve triangles.
+    #[test]
+    fn convex_outer_mesh_builds_the_hull_mesh_and_refuses_flat_corners_without_expect() {
+        let (corners, _) = parse_obj(CUBE_OBJ);
+        let mesh = convex_outer_mesh(&corners).expect("the cube's mesh");
+        assert!(mesh.triangles().len() >= 12, "a triangle per half face");
+        let flat = [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::new(1.0, 1.0, 0.0)];
+        assert!(matches!(convex_outer_mesh(&flat), Err(HullError::Flat)));
+        let source = include_str!("inclusion.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the file has a production part");
+        assert!(
+            !production.contains(".expect("),
+            "production code of the inclusion module uses expect"
+        );
     }
 
     #[test]

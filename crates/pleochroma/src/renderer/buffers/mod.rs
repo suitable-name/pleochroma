@@ -21,8 +21,8 @@
 //!
 //! # Module layout
 //!
-//! [`camera`] holds the camera/geometry self-test structs (`CameraUniform`,
-//! `GpuCameraParams`, `GpuRay`, `GpuHitRecord`); [`material`] the material encoding
+//! [`camera`] holds the camera/geometry self-test structs (`GpuCameraParams`, `GpuRay`,
+//! `GpuHitRecord`); [`material`] the material encoding
 //! (`GpuGemMaterial`/`DispersionParams`/`GpuAbsorptionBand` plus their `encode`
 //! constructors); [`transport`] the megakernel's per-dispatch uniform
 //! (`GpuTransportParams`); [`girdle_finish`] the parallel per-facet finish buffer; and
@@ -30,6 +30,8 @@
 //! `renderer::buffers::X` paths resolve to them.
 
 mod camera;
+#[cfg(any(test, feature = "gpu"))]
+mod cie_tables;
 mod event_wavefront;
 mod girdle_finish;
 mod inclusions;
@@ -44,23 +46,25 @@ mod wavefront;
 pub mod whitted;
 mod zoning;
 
-pub use camera::{CameraUniform, GpuCameraParams, GpuHitRecord, GpuRay};
+pub use camera::{GpuCameraParams, GpuHitRecord, GpuRay};
+#[cfg(any(test, feature = "gpu"))]
+pub use cie_tables::cie_table_rows;
 pub use event_wavefront::*;
 pub use girdle_finish::{encode_facet_finishes, encode_facet_surfaces, facet_finish};
 pub use inclusions::{
     GpuInclusionBlock, STRUCTURE_ROWS, family_kind, structure_lattice, structure_rows,
 };
-pub(crate) use material::is_anisotropic;
 pub use material::{
     DispersionParams, GpuAbsorptionBand, GpuBiaxialCurves, GpuGemMaterial, MAX_ABSORPTION_BANDS,
-    band_shape, crystal_system, dispersion_model_type, optical_character,
+    band_shape, crystal_system, dispersion_model_type, is_anisotropic, optical_character,
 };
 pub use surface_upload::GpuSurfaceScene;
 #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use surface_upload::machine_sweep;
-pub use transport::{GpuTransportParams, studio_model, transport_env_mode};
+pub use transport::{GpuTransportParams, StudioLight, studio_model, transport_env_mode};
 pub use wavefront::GpuWavefrontParams;
 pub use zoning::{
     GPU_SOFT_SUBDIV, GpuZoneAbsorption, GpuZoneDecline, GpuZoneHeader, GpuZoneShape, GpuZoneTable,
-    ZONE_FLAG_FULL, ZONE_FLAG_WIDE, gpu_material_decline, gpu_zoning_decline,
+    ZONE_FLAG_FULL, ZONE_FLAG_WIDE, ZONE_GAUSS_POINTS, ZONE_SIDE_VECS, gpu_material_decline,
+    gpu_zoning_decline,
 };

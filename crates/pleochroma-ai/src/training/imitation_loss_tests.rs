@@ -8,8 +8,14 @@ fn the_zero_baseline_reports_the_hand_computed_zero_prediction_losses() {
     // computation: sens_mse = 0.8^2, action = half of the moving Huber (the stationary half is
     // zero), direction = tanh(0.5)^2 (bounded at norm 1), gain = 0.5 * 0.3^2.
     let labels = LabelTensors {
-        sens_target: cube(vec![0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1, 1, N_COMPONENTS]),
-        sens_mask: cube(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1, 1, N_COMPONENTS]),
+        sens_target: cube(
+            vec![0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1, 1, N_COMPONENTS],
+        ),
+        sens_mask: cube(
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1, 1, N_COMPONENTS],
+        ),
         action_target: matrix(vec![0.5_f32.tanh(), 0.0], 1, 2),
         action_mask: matrix(vec![1.0, 1.0], 1, 2),
         gain_target: matrix(vec![0.3], 1, 1),
@@ -17,7 +23,7 @@ fn the_zero_baseline_reports_the_hand_computed_zero_prediction_losses() {
         rejected: matrix(vec![0.0], 1, 1),
     };
     let config = ImitationConfig::default();
-    let zero = zero_baseline_terms(&labels, &config);
+    let zero = zero_baseline_terms(&labels, &config, None);
     let tanh_half = 0.5_f32.tanh();
     let moving = 0.5 * tanh_half * tanh_half; // Huber below the knee is half the square
     let action = 0.5 * moving; // one moving and one stationary coordinate split equally
@@ -27,10 +33,11 @@ fn the_zero_baseline_reports_the_hand_computed_zero_prediction_losses() {
     assert_close(&[host_scalar(zero.gain_loss).unwrap()], &[0.045], 1e-5);
     // The total composes the optimized per-sample sensitivity Huber (0.5 * 0.64), the bounded
     // direction, the balanced action and the gain under the default coefficients.
-    let total = 0.5 * 0.64
-        + config.cosine_coeff * direction
-        + config.action_coeff * action
-        + config.gain_coeff * 0.045;
+    let optimized = 0.5 * 0.64;
+    let cosine = config.cosine_coeff * direction;
+    let action_term = config.action_coeff * action;
+    let gain = config.gain_coeff * 0.045;
+    let total = optimized + cosine + action_term + gain;
     assert_close(&[host_scalar(zero.total).unwrap()], &[total], 1e-4);
 }
 
@@ -229,4 +236,61 @@ fn unsupported_direction_rows_and_masked_coordinates_have_no_vector_loss_weight(
         matrix(vec![1.0; 4], 1, 4),
     );
     assert_eq!(host_scalar(empty).unwrap(), 0.0);
+}
+
+/// P2-10: the zero baseline accepts an explicit logical mini-batch support; equal global counts
+/// reproduce the local path, and doubled global counts halve every reported term.
+#[test]
+fn zero_baseline_with_explicit_support_uses_the_global_divisors() {
+    let labels = LabelTensors {
+        sens_target: cube(
+            vec![0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1, 1, N_COMPONENTS],
+        ),
+        sens_mask: cube(
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1, 1, N_COMPONENTS],
+        ),
+        action_target: matrix(vec![0.5_f32.tanh(), 0.0], 1, 2),
+        action_mask: matrix(vec![1.0, 1.0], 1, 2),
+        gain_target: matrix(vec![0.3], 1, 1),
+        gain_mask: matrix(vec![1.0], 1, 1),
+        rejected: matrix(vec![0.0], 1, 1),
+    };
+    let config = ImitationConfig::default();
+    let values = |terms: LossTerms| {
+        [
+            host_scalar(terms.total).unwrap(),
+            host_scalar(terms.sens_mse).unwrap(),
+            host_scalar(terms.cosine).unwrap(),
+            host_scalar(terms.action_loss).unwrap(),
+            host_scalar(terms.gain_loss).unwrap(),
+        ]
+    };
+    let base = values(zero_baseline_terms(&labels, &config, None));
+    let one = LossSupport {
+        sens_mse: 1,
+        sens_huber: 1,
+        positive_action: 1,
+        cosine: 1,
+        direction: 1,
+        rejected_direction: 0,
+        gain: 1,
+    };
+    assert_close(
+        &values(zero_baseline_terms(&labels, &config, Some(one))),
+        &base,
+        1e-5,
+    );
+    let doubled = LossSupport {
+        sens_mse: 2,
+        sens_huber: 2,
+        positive_action: 2,
+        cosine: 2,
+        direction: 2,
+        rejected_direction: 0,
+        gain: 2,
+    };
+    let half = values(zero_baseline_terms(&labels, &config, Some(doubled)));
+    assert_close(&half, &base.map(|value| 0.5 * value), 1e-5);
 }

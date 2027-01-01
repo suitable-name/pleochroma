@@ -3,14 +3,17 @@
 //! Every figure is a pure function of the [`PatternStack`]: no tracing, no clock, no thread. The
 //! region of a cell is the one the stack recorded from table-up; "on the stone" means a region
 //! other than `0`. A cell that is [`CellState::Leak`] is never lit and never a flash: it adds
-//! nothing to `flip_pct`, `edge_pct` or the spread (guard 5 of the blueprint, section 5.4), while
+//! nothing to `flip_pct`, `edge_pct` or the spread, while
 //! it stays in the shares and in the denominators.
 
 use serde::{Deserialize, Serialize};
 
-use super::pattern::{
-    CellState, PatternPose, PatternStack, REGION_CENTER, REGION_MID, REGION_OFF_STONE, REGION_RIM,
-    narrow,
+use super::{
+    ledger::separation_deg,
+    pattern::{
+        CellState, PatternCell, PatternPose, PatternStack, REGION_CENTER, REGION_MID,
+        REGION_OFF_STONE, REGION_RIM, narrow,
+    },
 };
 
 /// The figures of one region (or of the whole face).
@@ -22,7 +25,8 @@ pub struct RegionFigures {
     pub observer_pct: f32,
     /// Share of every other state (`Unlit`, `Leak`, `Lost`) at table-up, in percent.
     pub dark_pct: f32,
-    /// Mean red, green and blue zone weights over the cells with an upward exit, in percent.
+    /// Mean red, green and blue zone weights over the cells with an upward exit (a `Lit`,
+    /// `Observer` or `Unlit` cell with a main leaf), in percent.
     pub zone_pct: [f32; 3],
     /// Entropy of the high, low, overhead-or-observer and dark shares over `ln 4`, 0 to 1.
     pub zone_evenness: f32,
@@ -144,12 +148,14 @@ const fn lit_class(state: CellState) -> Option<bool> {
     }
 }
 
-/// Whether a cell has an upward exit.
-const fn has_upward_exit(state: CellState) -> bool {
-    matches!(
-        state,
-        CellState::Lit | CellState::Observer | CellState::Unlit
-    )
+/// Whether a cell has an upward exit: a main leaf, and a class that is neither a window nor
+/// lost. A dark cell can have none, when no light comes back through the stone.
+const fn has_upward_exit(cell: &PatternCell) -> bool {
+    cell.exit.is_some()
+        && matches!(
+            cell.state,
+            CellState::Lit | CellState::Observer | CellState::Unlit
+        )
 }
 
 /// `count / of` as `f64`, 0 when `of` is 0.
@@ -247,7 +253,7 @@ fn zone_figures(members: &Members<'_>) -> ([f32; 3], f32) {
     let mut classes = [0.0_f64; 4];
     for index in members.indices() {
         let cell = &table_up.cells[index];
-        if has_upward_exit(cell.state) {
+        if has_upward_exit(cell) {
             upward += 1;
             for (sum, weight) in zone_sum.iter_mut().zip(cell.zone) {
                 *sum += f64::from(weight);
@@ -358,9 +364,11 @@ fn direction_spread_deg(members: &Members<'_>) -> f32 {
     for pose in &members.stack.poses {
         for &(first, second) in &members.pairs {
             let (a, b) = (&pose.cells[first], &pose.cells[second]);
-            if a.state == CellState::Lit && b.state == CellState::Lit {
-                let dot = a.exit[0] * b.exit[0] + a.exit[1] * b.exit[1] + a.exit[2] * b.exit[2];
-                sum += f64::from(dot.clamp(-1.0, 1.0).acos().to_degrees());
+            if a.state == CellState::Lit
+                && b.state == CellState::Lit
+                && let (Some(from), Some(to)) = (a.exit, b.exit)
+            {
+                sum += separation_deg(from.into(), to.into());
                 pairs += 1;
             }
         }
@@ -371,6 +379,7 @@ fn direction_spread_deg(members: &Members<'_>) -> f32 {
 /// The count of virtual facets at table-up and their mean area as a percentage of the face.
 ///
 /// A virtual facet is a 4-connected group of member cells with an upward exit and the same path.
+/// A cell without a path signature belongs to none.
 fn grain_figures(members: &Members<'_>) -> (u32, f32) {
     let table_up = members.table_up();
     let mut seen = vec![false; members.member.len()];
@@ -378,21 +387,23 @@ fn grain_figures(members: &Members<'_>) -> (u32, f32) {
     let mut covered = 0_usize;
     let mut open = Vec::new();
     for start in members.indices() {
-        if seen[start] || !has_upward_exit(table_up.cells[start].state) {
+        if seen[start] || !has_upward_exit(&table_up.cells[start]) {
             continue;
         }
+        let Some(path) = table_up.cells[start].path else {
+            continue;
+        };
         groups += 1;
         seen[start] = true;
         open.push(start);
-        let path = table_up.cells[start].path;
         while let Some(index) = open.pop() {
             covered += 1;
             for next in neighbours(index, members.side) {
                 let cell = &table_up.cells[next];
                 if members.member[next]
                     && !seen[next]
-                    && has_upward_exit(cell.state)
-                    && cell.path == path
+                    && has_upward_exit(cell)
+                    && cell.path == Some(path)
                 {
                     seen[next] = true;
                     open.push(next);

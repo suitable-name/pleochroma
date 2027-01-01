@@ -1,4 +1,4 @@
-//! The 3D handles of a colour zone in the Rough Planner's rough view.
+//! The 3D handles of a color zone in the Rough Planner's rough view.
 //!
 //! Window-free: this module knows zones, a camera and pixels, nothing about Slint. The planner's
 //! view (`gui::rough_plan::zoning_hooks`) draws what [`overlay`] returns, hit-tests with
@@ -10,8 +10,8 @@
 //!
 //! | shape | handles |
 //! |---|---|
-//! | half space | offset (at the plane's foot point, moves along the normal), normal arrow tip |
-//! | slab | lower and upper offset (along the normal), normal arrow tip |
+//! | half space | offset (on the plane, nearest to the middle of the rough; moves along the normal), normal arrow tip |
+//! | slab | lower and upper offset (each on its plane, nearest to the middle of the rough; along the normal), normal arrow tip |
 //! | cylinder, prism | axis point, axis arrow tip, outer radius (inner when it is not 0) |
 //! | sector | axis point, axis arrow tip, start angle and end angle |
 //! | mesh shell | none |
@@ -19,8 +19,11 @@
 //! The arrow tip is dragged freely in the plane facing the camera and sets the direction to
 //! "foot to tip"; the axis point is dragged the same way; offsets and radii move along a fixed
 //! 3D line and the pointer's travel is projected on that line's picture; an angle moves along
-//! the tangent of its circle, one radian per radius of travel. The gesture is relative to where
-//! it started, so the mapping from pixels to value is fixed for the whole drag.
+//! the tangent of its circle, one radian per radius of travel. The arrow of a half space or
+//! slab turns the plane about the foot of the arrow (`ZoneEdit::TurnPlane`), so the offsets
+//! change with the normal; it is not offered while an offset of the plane is locked. The gesture
+//! is relative to where it started, so the mapping from pixels to value is fixed for the whole
+//! drag.
 //!
 //! This repeats the pattern of the Solid viewport's handles (`gui::editor::manipulate`: a hit
 //! radius around each handle, a gesture that stays relative to its start, one undo step per
@@ -29,7 +32,7 @@
 use glam::{DVec3, Vec3};
 use pleochroma::optics::{
     raytracer::Camera,
-    zoning::{ZoneShape, ZonedAbsorption},
+    zoning::{ZoneShape, ZonedAbsorption, axis_reference},
 };
 use pleochroma_cut_core::rough_plan::colour_fit::zones::{ZoneEdit, ZoneLocks, ZoneParameter};
 use pleochroma_solid::raster::project_point;
@@ -113,6 +116,12 @@ pub enum Drag {
         /// The foot of the arrow, mm.
         foot: DVec3,
     },
+    /// The tip of the arrow of a half space or slab moves in the plane facing the camera: the
+    /// plane turns about `foot` and its normal becomes foot to tip.
+    Turn {
+        /// The foot of the arrow, a point of the plane, mm.
+        foot: DVec3,
+    },
 }
 
 /// One handle of the selected zone.
@@ -128,36 +137,34 @@ pub struct Handle {
     pub drag: Drag,
 }
 
-/// The reference direction `u` and the second direction `v = axis x u` of an axis, as the zone
-/// kernels define them.
-///
-/// `u` is the world X axis (Y when the axis is nearly along X) with its component along the axis
-/// removed, normalised.
-#[must_use]
-pub fn axis_reference(axis: DVec3) -> (DVec3, DVec3) {
-    let seed = if axis.x.abs() > 0.9 {
-        DVec3::Y
-    } else {
-        DVec3::X
-    };
-    let u = (seed - axis * seed.dot(axis)).normalize_or_zero();
-    (u, axis.cross(u))
+/// Where the rough is and how large: what the handles are placed by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoughReach {
+    /// The point the handles of a plane stand nearest to: the middle of the rough, mm.
+    pub anchor: DVec3,
+    /// The longest side of the rough, mm.
+    pub extent_mm: f64,
 }
 
-/// The handles of zone `zone` (1-based) of `zoned`, for a rough `extent_mm` across. A parameter
-/// that is locked has no handle; an unknown zone has none.
+/// The point of the plane `normal . p = offset` that is nearest to `anchor`.
+fn foot_on(anchor: DVec3, normal: DVec3, offset: f64) -> DVec3 {
+    anchor + normal * (offset - normal.dot(anchor))
+}
+
+/// The handles of zone `zone` (1-based) of `zoned`, for a rough of `reach`. A parameter that is
+/// locked has no handle; an unknown zone has none.
 #[must_use]
 pub fn handles_for(
     zoned: &ZonedAbsorption,
     locks: &ZoneLocks,
     zone: usize,
-    extent_mm: f64,
+    reach: RoughReach,
 ) -> Vec<Handle> {
     let Some(entry) = zone.checked_sub(1).and_then(|i| zoned.zones.get(i)) else {
         return Vec::new();
     };
-    let extent = if extent_mm.is_finite() && extent_mm > 0.0 {
-        extent_mm
+    let extent = if reach.extent_mm.is_finite() && reach.extent_mm > 0.0 {
+        reach.extent_mm
     } else {
         10.0
     };
@@ -174,14 +181,15 @@ pub fn handles_for(
     };
     match &entry.shape {
         ZoneShape::HalfSpace { normal, offset } => {
-            half_space_handles(&mut push, &free, *normal, *offset, arrow);
+            half_space_handles(&mut push, &free, reach.anchor, *normal, *offset, arrow);
         }
         ZoneShape::Slab {
             normal,
             offset_min,
             offset_max,
         } => {
-            slab_handles(&mut push, &free, *normal, (*offset_min, *offset_max), arrow);
+            let offsets = (*offset_min, *offset_max);
+            slab_handles(&mut push, &free, reach.anchor, *normal, offsets, arrow);
         }
         ZoneShape::CoaxialCylinder {
             axis_point,
@@ -226,11 +234,12 @@ pub fn handles_for(
 fn half_space_handles(
     push: &mut impl FnMut(HandleKind, DVec3, Drag),
     free: &impl Fn(ZoneParameter) -> bool,
+    anchor: DVec3,
     normal: DVec3,
     offset: f64,
     arrow: f64,
 ) {
-    let foot = normal * offset;
+    let foot = foot_on(anchor, normal, offset);
     if free(ZoneParameter::Offset) {
         push(
             HandleKind::Offset,
@@ -243,8 +252,8 @@ fn half_space_handles(
             },
         );
     }
-    if free(ZoneParameter::Direction) {
-        push(HandleKind::Axis, foot + normal * arrow, Drag::Tip { foot });
+    if free(ZoneParameter::Direction) && free(ZoneParameter::Offset) {
+        push(HandleKind::Axis, foot + normal * arrow, Drag::Turn { foot });
     }
 }
 
@@ -252,6 +261,7 @@ fn half_space_handles(
 fn slab_handles(
     push: &mut impl FnMut(HandleKind, DVec3, Drag),
     free: &impl Fn(ZoneParameter) -> bool,
+    anchor: DVec3,
     normal: DVec3,
     offsets: (f64, f64),
     arrow: f64,
@@ -260,7 +270,7 @@ fn slab_handles(
     if free(ZoneParameter::OffsetMin) {
         push(
             HandleKind::OffsetMin,
-            normal * offset_min,
+            foot_on(anchor, normal, offset_min),
             Drag::Along {
                 axis: normal,
                 parameter: ZoneParameter::OffsetMin,
@@ -272,7 +282,7 @@ fn slab_handles(
     if free(ZoneParameter::OffsetMax) {
         push(
             HandleKind::OffsetMax,
-            normal * offset_max,
+            foot_on(anchor, normal, offset_max),
             Drag::Along {
                 axis: normal,
                 parameter: ZoneParameter::OffsetMax,
@@ -281,9 +291,12 @@ fn slab_handles(
             },
         );
     }
-    if free(ZoneParameter::Direction) {
-        let foot = normal * offset_min.midpoint(offset_max);
-        push(HandleKind::Axis, foot + normal * arrow, Drag::Tip { foot });
+    if free(ZoneParameter::Direction)
+        && free(ZoneParameter::OffsetMin)
+        && free(ZoneParameter::OffsetMax)
+    {
+        let foot = foot_on(anchor, normal, offset_min.midpoint(offset_max));
+        push(HandleKind::Axis, foot + normal * arrow, Drag::Turn { foot });
     }
 }
 
@@ -527,6 +540,15 @@ pub fn drag_edit(
                 direction,
             })
         }
+        Drag::Turn { foot } => {
+            let moved = travel_in_plane(view, handle.position, dx, dy)?;
+            let direction = handle.position + moved - foot;
+            (direction.length() > 1e-9).then_some(ZoneEdit::TurnPlane {
+                zone: handle.zone,
+                direction,
+                about: foot,
+            })
+        }
     }
 }
 
@@ -569,7 +591,7 @@ pub fn overlay(view: &ViewMap<'_>, handles: &[Handle], lit: Option<usize>) -> Ov
         let Some(at) = view.screen(handle.position) else {
             continue;
         };
-        if let Drag::Tip { foot } = handle.drag
+        if let Drag::Tip { foot } | Drag::Turn { foot } = handle.drag
             && let Some(from) = view.screen(foot)
         {
             out.segments.push(Segment { from, to: at });
@@ -614,44 +636,56 @@ pub fn draw_overlay(
             pixel[3] = 0xff;
         }
     };
+    let (buffer_w, buffer_h) = (width as f32, height as f32);
     for segment in &overlay.segments {
         let (from, to) = (scaled(segment.from, scale), scaled(segment.to, scale));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a step count of at least 1, bounded by the overlay's pixel extent"
-        )]
-        let steps = (to.0 - from.0)
-            .abs()
-            .max((to.1 - from.1).abs())
-            .ceil()
-            .max(1.0) as i64;
+        // Only the part inside the buffer is walked: a segment that runs far outside (a point
+        // near the camera projects to a huge coordinate) costs at most the buffer's extent.
+        let Some((t0, t1)) = clip_segment(from, to, buffer_w, buffer_h) else {
+            continue;
+        };
+        // The walk runs in f64: the clip parameters of a segment millions of pixels long
+        // need more than f32's 24 bits.
+        let (from_x, from_y) = (f64::from(from.0), f64::from(from.1));
+        let (run_x, run_y) = (f64::from(to.0) - from_x, f64::from(to.1) - from_y);
+        let at = |t: f64| (run_x.mul_add(t, from_x), run_y.mul_add(t, from_y));
+        let (start, end) = (at(t0), at(t1));
+        let steps = pleochroma::cast::f64_to_i64(
+            (end.0 - start.0)
+                .abs()
+                .max((end.1 - start.1).abs())
+                .ceil()
+                .max(1.0),
+        );
         for step in 0..=steps {
-            let t = step as f32 / steps as f32;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "rounded pixel coordinate within the overlay's extent; out-of-buffer pixels are skipped"
-            )]
-            let (x, y) = (
-                (to.0 - from.0).mul_add(t, from.0).round() as i64,
-                (to.1 - from.1).mul_add(t, from.1).round() as i64,
+            let t = step as f64 / steps as f64;
+            put(
+                pleochroma::cast::f64_to_i64((end.0 - start.0).mul_add(t, start.0).round()),
+                pleochroma::cast::f64_to_i64((end.1 - start.1).mul_add(t, start.1).round()),
+                colour,
             );
-            put(x, y, colour);
         }
     }
     let radius = MARKER_RADIUS_PX * scale;
+    let reach = i64::from(pleochroma::cast::f32_to_i32(radius.ceil())) + 1;
     for marker in &overlay.markers {
         let centre = scaled(marker.at, scale);
+        // A marker whose disc cannot touch the buffer is dropped (and a saturated or non-finite
+        // centre never reaches the offset arithmetic below).
+        let reach_f = reach as f32;
+        if !(centre.0.is_finite() && centre.1.is_finite())
+            || centre.0 < -reach_f
+            || centre.1 < -reach_f
+            || centre.0 > buffer_w + reach_f
+            || centre.1 > buffer_h + reach_f
+        {
+            continue;
+        }
         let fill = if marker.lit { [255, 255, 255] } else { colour };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "marker radius is a few pixels"
-        )]
-        let reach = radius.ceil() as i64 + 1;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "rounded pixel coordinate within the overlay's extent; out-of-buffer pixels are skipped"
-        )]
-        let (centre_x, centre_y) = (centre.0.round() as i64, centre.1.round() as i64);
+        let (centre_x, centre_y) = (
+            i64::from(pleochroma::cast::f32_to_i32(centre.0.round())),
+            i64::from(pleochroma::cast::f32_to_i32(centre.1.round())),
+        );
         for dy in -reach..=reach {
             for dx in -reach..=reach {
                 let distance = (dx as f32).hypot(dy as f32);
@@ -672,411 +706,57 @@ fn scaled(point: (f32, f32), scale: f32) -> (f32, f32) {
     (point.0 * scale, point.1 * scale)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma::optics::{
-        absorption::AbsorptionTensor,
-        zoning::{Zone, ZoneAbsorption},
-    };
-    use pleochroma_cut_core::rough_plan::colour_fit::zones::{apply, apply_with_locks};
-
-    const SIZE: (u32, u32) = (800, 600);
-
-    fn clear() -> ZoneAbsorption {
-        ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(Vec::new()))
+/// The parameter range `t0..=t1` of the part of a segment inside a rectangle.
+///
+/// The range is of `from + t * (to - from)`, the rectangle is `0..=width` x `0..=height`. It is
+/// `None` when none of the segment is inside or an end is not finite:
+/// the drawing walks that part only.
+#[must_use]
+pub fn clip_segment(
+    from: (f32, f32),
+    to: (f32, f32),
+    width: f32,
+    height: f32,
+) -> Option<(f64, f64)> {
+    if ![from.0, from.1, to.0, to.1].iter().all(|v| v.is_finite()) {
+        return None;
     }
-
-    fn zoned_with(shape: ZoneShape) -> ZonedAbsorption {
-        let mut zoned = ZonedAbsorption::new(clear());
-        zoned.zones.push(Zone {
-            shape,
-            absorption: clear(),
-        });
-        zoned
-    }
-
-    fn view(camera: &Camera) -> ViewMap<'_> {
-        ViewMap {
-            camera,
-            size: SIZE,
-            centre: DVec3::ZERO,
-            scale: 0.1,
+    // In f64: at 1e9 pixels an f32 parameter near 0.5 is 119 pixels coarse, which put the
+    // clipped ends off the buffer's edges by that much.
+    let (from, to) = (
+        (f64::from(from.0), f64::from(from.1)),
+        (f64::from(to.0), f64::from(to.1)),
+    );
+    let (width, height) = (f64::from(width), f64::from(height));
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [
+        (-dx, from.0),
+        (dx, width - from.0),
+        (-dy, from.1),
+        (dy, height - from.1),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let r = q / p;
+        if p < 0.0 {
+            if r > t1 {
+                return None;
+            }
+            t0 = t0.max(r);
+        } else {
+            if r < t0 {
+                return None;
+            }
+            t1 = t1.min(r);
         }
     }
-
-    fn camera() -> Camera {
-        Camera::new(0.6, 0.45, 3.0, 42.0)
-    }
-
-    fn cylinder() -> ZonedAbsorption {
-        zoned_with(ZoneShape::CoaxialCylinder {
-            axis_point: DVec3::new(0.5, -0.5, 0.0),
-            axis_dir: DVec3::Z,
-            r_in: 0.0,
-            r_out: 3.0,
-        })
-    }
-
-    #[test]
-    fn each_shape_offers_its_handles_and_a_mesh_shell_none() {
-        let none = ZoneLocks::new();
-        let kinds = |zoned: &ZonedAbsorption| -> Vec<HandleKind> {
-            handles_for(zoned, &none, 1, 10.0)
-                .iter()
-                .map(|h| h.kind)
-                .collect()
-        };
-        assert_eq!(
-            kinds(&zoned_with(ZoneShape::HalfSpace {
-                normal: DVec3::X,
-                offset: 1.0
-            })),
-            vec![HandleKind::Offset, HandleKind::Axis]
-        );
-        assert_eq!(
-            kinds(&zoned_with(ZoneShape::Slab {
-                normal: DVec3::Y,
-                offset_min: -1.0,
-                offset_max: 1.0
-            })),
-            vec![
-                HandleKind::OffsetMin,
-                HandleKind::OffsetMax,
-                HandleKind::Axis
-            ]
-        );
-        assert_eq!(
-            kinds(&cylinder()),
-            vec![
-                HandleKind::AxisPoint,
-                HandleKind::Axis,
-                HandleKind::OuterRadius
-            ]
-        );
-        let tube = zoned_with(ZoneShape::CoaxialCylinder {
-            axis_point: DVec3::ZERO,
-            axis_dir: DVec3::Z,
-            r_in: 1.0,
-            r_out: 3.0,
-        });
-        assert_eq!(
-            kinds(&tube),
-            vec![
-                HandleKind::AxisPoint,
-                HandleKind::Axis,
-                HandleKind::OuterRadius,
-                HandleKind::InnerRadius
-            ]
-        );
-        assert_eq!(
-            kinds(&zoned_with(ZoneShape::Sector {
-                axis_point: DVec3::ZERO,
-                axis_dir: DVec3::Z,
-                angle_from: 0.0,
-                angle_to: 1.0
-            })),
-            vec![
-                HandleKind::AxisPoint,
-                HandleKind::Axis,
-                HandleKind::AngleFrom,
-                HandleKind::AngleTo
-            ]
-        );
-        let shell = zoned_with(ZoneShape::MeshShell {
-            vertices: Vec::new(),
-            triangles: Vec::new(),
-        });
-        assert_eq!(handles_for(&shell, &none, 1, 10.0), [] as [Handle; 0]);
-        assert!(
-            handles_for(&cylinder(), &none, 0, 10.0).is_empty(),
-            "the base has none"
-        );
-        assert!(
-            handles_for(&cylinder(), &none, 2, 10.0).is_empty(),
-            "no such zone"
-        );
-    }
-
-    #[test]
-    fn a_locked_parameter_shows_no_handle() {
-        let zoned = cylinder();
-        let (_, locks) = apply_with_locks(
-            &zoned,
-            &ZoneLocks::new(),
-            &ZoneEdit::Lock {
-                zone: 1,
-                parameter: ZoneParameter::ROut,
-            },
-        )
-        .unwrap();
-        let kinds: Vec<_> = handles_for(&zoned, &locks, 1, 10.0)
-            .iter()
-            .map(|h| h.kind)
-            .collect();
-        assert_eq!(kinds, vec![HandleKind::AxisPoint, HandleKind::Axis]);
-        let (_, locks) = apply_with_locks(
-            &zoned,
-            &locks,
-            &ZoneEdit::Lock {
-                zone: 1,
-                parameter: ZoneParameter::Direction,
-            },
-        )
-        .unwrap();
-        let kinds: Vec<_> = handles_for(&zoned, &locks, 1, 10.0)
-            .iter()
-            .map(|h| h.kind)
-            .collect();
-        assert_eq!(kinds, vec![HandleKind::AxisPoint]);
-    }
-
-    #[test]
-    fn handles_sit_where_the_numbers_say() {
-        let none = ZoneLocks::new();
-        let handles = handles_for(&cylinder(), &none, 1, 10.0);
-        let outer = handles
-            .iter()
-            .find(|h| h.kind == HandleKind::OuterRadius)
-            .unwrap();
-        let (u, _) = axis_reference(DVec3::Z);
-        assert!((outer.position - (DVec3::new(0.5, -0.5, 0.0) + u * 3.0)).length() < 1e-12);
-        let axis = handles.iter().find(|h| h.kind == HandleKind::Axis).unwrap();
-        assert!((axis.position - DVec3::new(0.5, -0.5, 3.0)).length() < 1e-12);
-        // The reference direction is unit and perpendicular to the axis, as the kernels define it.
-        assert!((u.length() - 1.0).abs() < 1e-12 && u.dot(DVec3::Z).abs() < 1e-12);
-        let (u_x, _) = axis_reference(DVec3::X);
-        assert!((u_x - DVec3::Y).length() < 1e-12, "a near-X axis takes Y");
-    }
-
-    #[test]
-    fn the_pointer_grabs_the_nearest_handle_in_reach_only() {
-        let camera = camera();
-        let map = view(&camera);
-        let handles = handles_for(&cylinder(), &ZoneLocks::new(), 1, 10.0);
-        let outer_index = handles
-            .iter()
-            .position(|h| h.kind == HandleKind::OuterRadius)
-            .unwrap();
-        let at = map.screen(handles[outer_index].position).unwrap();
-        assert_eq!(
-            pick_handle(&map, &handles, (at.0 + 3.0, at.1 - 2.0), HIT_RADIUS_PX),
-            Some(outer_index)
-        );
-        assert_eq!(
-            pick_handle(&map, &handles, (at.0 + 60.0, at.1), HIT_RADIUS_PX),
-            None
-        );
-    }
-
-    #[test]
-    fn dragging_the_radius_handle_along_its_line_changes_the_radius_by_the_travel() {
-        let camera = camera();
-        let map = view(&camera);
-        let zoned = cylinder();
-        let handles = handles_for(&zoned, &ZoneLocks::new(), 1, 10.0);
-        let outer = handles
-            .iter()
-            .find(|h| h.kind == HandleKind::OuterRadius)
-            .unwrap();
-        // The cursor goes where the handle would be 1 mm further out: the radius becomes 4.
-        let Drag::Along { axis, .. } = outer.drag else {
-            panic!("a radius handle moves along a line");
-        };
-        let start = map.screen(outer.position).unwrap();
-        let end = map.screen(outer.position + axis).unwrap();
-        let edit = drag_edit(&map, outer, start, end).unwrap();
-        let ZoneEdit::SetParameter {
-            zone,
-            parameter,
-            value,
-        } = edit
-        else {
-            panic!("a radius drag sets a parameter");
-        };
-        assert_eq!((zone, parameter), (1, ZoneParameter::ROut));
-        assert!((value - 4.0).abs() < 0.1, "radius {value}");
-        // Applying the edit through the same entry point the wizard uses changes the shape.
-        let applied = apply(&zoned, &edit).unwrap();
-        let ZoneShape::CoaxialCylinder { r_out, .. } = applied.zones[0].shape else {
-            panic!("still a cylinder");
-        };
-        assert_eq!(r_out, value);
-        // Dragging far the other way never makes a negative radius.
-        let back = map.screen(outer.position - axis * 50.0).unwrap();
-        let ZoneEdit::SetParameter { value, .. } = drag_edit(&map, outer, start, back).unwrap()
-        else {
-            panic!("a parameter");
-        };
-        assert!(value >= 0.0);
-    }
-
-    #[test]
-    fn dragging_an_offset_handle_moves_the_plane_along_its_normal() {
-        let camera = camera();
-        let map = view(&camera);
-        let zoned = zoned_with(ZoneShape::HalfSpace {
-            normal: DVec3::X,
-            offset: 1.0,
-        });
-        let handles = handles_for(&zoned, &ZoneLocks::new(), 1, 10.0);
-        let offset = handles
-            .iter()
-            .find(|h| h.kind == HandleKind::Offset)
-            .unwrap();
-        let start = map.screen(offset.position).unwrap();
-        let end = map.screen(offset.position + DVec3::X * 2.0).unwrap();
-        let ZoneEdit::SetParameter {
-            parameter, value, ..
-        } = drag_edit(&map, offset, start, end).unwrap()
-        else {
-            panic!("a parameter");
-        };
-        assert_eq!(parameter, ZoneParameter::Offset);
-        assert!((value - 3.0).abs() < 0.25, "offset {value}");
-        // No travel, no change.
-        let ZoneEdit::SetParameter { value, .. } = drag_edit(&map, offset, start, start).unwrap()
-        else {
-            panic!("a parameter");
-        };
-        assert!((value - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn an_angle_handle_turns_by_the_travel_over_the_radius() {
-        let camera = camera();
-        let map = view(&camera);
-        let zoned = zoned_with(ZoneShape::Sector {
-            axis_point: DVec3::ZERO,
-            axis_dir: DVec3::Z,
-            angle_from: 0.0,
-            angle_to: 1.0,
-        });
-        let handles = handles_for(&zoned, &ZoneLocks::new(), 1, 10.0);
-        let to = handles
-            .iter()
-            .find(|h| h.kind == HandleKind::AngleTo)
-            .unwrap();
-        let Drag::Along { axis, per_mm, .. } = to.drag else {
-            panic!("an angle handle moves along its tangent");
-        };
-        assert!(
-            (per_mm - 0.25).abs() < 1e-12,
-            "one radian per radius of 4 mm"
-        );
-        let start = map.screen(to.position).unwrap();
-        let end = map.screen(to.position + axis * 0.4).unwrap();
-        let ZoneEdit::SetParameter { value, .. } = drag_edit(&map, to, start, end).unwrap() else {
-            panic!("a parameter");
-        };
-        assert!((value - 1.1).abs() < 0.02, "angle {value}");
-    }
-
-    #[test]
-    fn the_axis_point_and_the_arrow_tip_follow_the_pointer_in_the_view_plane() {
-        let camera = camera();
-        let map = view(&camera);
-        let zoned = cylinder();
-        let handles = handles_for(&zoned, &ZoneLocks::new(), 1, 10.0);
-        let point = handles
-            .iter()
-            .find(|h| h.kind == HandleKind::AxisPoint)
-            .unwrap();
-        let start = map.screen(point.position).unwrap();
-        // Dragging right and up on the screen moves the point along the camera's right and up.
-        let edit = drag_edit(&map, point, start, (start.0 + 40.0, start.1 - 30.0)).unwrap();
-        let ZoneEdit::SetAxisPoint { point: moved, .. } = edit else {
-            panic!("an axis point");
-        };
-        let delta = moved - point.position;
-        let right = camera.right.as_dvec3();
-        let up = camera.up.as_dvec3();
-        assert!(delta.dot(right) > 0.0 && delta.dot(up) > 0.0);
-        assert!(
-            delta.dot(camera.forward.as_dvec3()).abs() < 1e-6,
-            "no depth change"
-        );
-        // The tip: the direction becomes foot to tip, and a drag back onto the foot is refused.
-        let tip = handles.iter().find(|h| h.kind == HandleKind::Axis).unwrap();
-        let tip_screen = map.screen(tip.position).unwrap();
-        let ZoneEdit::SetDirection { direction, .. } =
-            drag_edit(&map, tip, tip_screen, (tip_screen.0 + 25.0, tip_screen.1)).unwrap()
-        else {
-            panic!("a direction");
-        };
-        assert!(
-            direction.normalize().dot(DVec3::Z) < 1.0 - 1e-6,
-            "the axis turned"
-        );
-        let applied = apply(&zoned, &ZoneEdit::SetDirection { zone: 1, direction }).unwrap();
-        let ZoneShape::CoaxialCylinder { axis_dir, .. } = applied.zones[0].shape else {
-            panic!("a cylinder");
-        };
-        assert!((axis_dir.length() - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn a_degenerate_view_gives_no_edit() {
-        let camera = camera();
-        let map = ViewMap {
-            scale: 0.1,
-            ..view(&camera)
-        };
-        let handles = handles_for(&cylinder(), &ZoneLocks::new(), 1, 10.0);
-        // A handle behind the camera cannot be dragged.
-        let behind = Handle {
-            position: camera.origin.as_dvec3() * 20.0,
-            ..handles[0]
-        };
-        assert!(drag_edit(&map, &behind, (0.0, 0.0), (10.0, 10.0)).is_none());
-    }
-
-    #[test]
-    fn the_overlay_has_a_shaft_per_arrow_and_lights_the_hovered_marker() {
-        let camera = camera();
-        let map = view(&camera);
-        let handles = handles_for(&cylinder(), &ZoneLocks::new(), 1, 10.0);
-        let drawn = overlay(&map, &handles, Some(1));
-        assert_eq!(drawn.markers.len(), handles.len());
-        assert_eq!(drawn.segments.len(), 1, "only the axis arrow has a shaft");
-        assert_eq!(
-            drawn.markers.iter().map(|m| m.lit).collect::<Vec<_>>(),
-            vec![false, true, false]
-        );
-    }
-
-    #[test]
-    fn drawing_colours_the_marker_pixels_and_stays_inside_the_buffer() {
-        let (w, h) = (40_u32, 30_u32);
-        let mut rgba = vec![0_u8; (w * h * 4) as usize];
-        let drawn = Overlay {
-            segments: vec![Segment {
-                from: (8.0, 8.0),
-                to: (30.0, 20.0),
-            }],
-            markers: vec![
-                Marker {
-                    at: (20.0, 15.0),
-                    lit: false,
-                },
-                // Half outside the buffer: skipped without a panic.
-                Marker {
-                    at: (-2.0, 1.0),
-                    lit: true,
-                },
-            ],
-        };
-        draw_overlay(&mut rgba, w, h, &drawn, [255, 200, 0], 1.0);
-        let at = |x: usize, y: usize| &rgba[(y * w as usize + x) * 4..(y * w as usize + x) * 4 + 4];
-        assert_eq!(at(20, 15), &[255, 200, 0, 255], "marker center");
-        assert_eq!(at(8, 8), &[255, 200, 0, 255], "shaft start");
-        assert_eq!(at(39, 29), &[0, 0, 0, 0], "untouched corner");
-        // A frame drawn at twice the logical size scales the overlay.
-        let mut big = vec![0_u8; (80 * 60 * 4) as usize];
-        draw_overlay(&mut big, 80, 60, &drawn, [255, 200, 0], 2.0);
-        assert_eq!(
-            &big[(30 * 80 + 40) * 4..(30 * 80 + 40) * 4 + 4],
-            &[255, 200, 0, 255]
-        );
-    }
+    (t0 <= t1).then_some((t0, t1))
 }
+
+#[cfg(test)]
+mod tests;

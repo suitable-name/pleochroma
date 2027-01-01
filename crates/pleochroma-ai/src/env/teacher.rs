@@ -50,6 +50,7 @@
 //! [`assemble_label`] and [`OracleOutcome`] are the slope-only interfaces, without a target.
 
 use super::{
+    EvaluationCountOverflow,
     action::ContinuousTierAction,
     common::{DesignEval, EnvCore, apply_action, yield_loss_pct},
     stepping::usable_scales,
@@ -226,10 +227,23 @@ pub fn score_slopes(tiers: &[Option<TierSensitivity>]) -> Vec<Option<f32>> {
 /// produced them. The label's `evaluations` is `probe_evaluations + oracle.evaluations`.
 /// Nothing is recomputed. This slope-only assembly has no behavior target; use the
 /// environment's `teacher_label_from_probes` to keep coordinate winners and bounded rescue.
-#[must_use]
-pub const fn assemble_label(
+///
+/// # Errors
+/// Returns an error when the supplied probe and oracle counts cannot be added exactly.
+pub fn assemble_label(
     tiers: Vec<Option<TierSensitivity>>,
     probe_evaluations: usize,
+    oracle: OracleOutcome,
+) -> Result<TeacherLabel, EvaluationCountOverflow> {
+    let count = probe_evaluations
+        .checked_add(oracle.evaluations)
+        .ok_or(EvaluationCountOverflow)?;
+    Ok(label_from_total(tiers, count, oracle))
+}
+
+const fn label_from_total(
+    tiers: Vec<Option<TierSensitivity>>,
+    evaluations: usize,
     oracle: OracleOutcome,
 ) -> TeacherLabel {
     TeacherLabel {
@@ -237,7 +251,7 @@ pub const fn assemble_label(
         action_target: None,
         oracle_gain: oracle.gain,
         oracle_scale: oracle.scale,
-        evaluations: probe_evaluations + oracle.evaluations,
+        evaluations,
     }
 }
 
@@ -288,7 +302,7 @@ impl EnvCore {
     /// empty label. Identity candidates and pre-scoring refusals cost no evaluations.
     pub(crate) fn teacher_label(&self, h_deg: f64, scales: &[f64]) -> TeacherLabel {
         let mut probes = vec![TierProbe::default(); self.current_design.tiers.len()];
-        for &tier in self.space.free() {
+        for &tier in self.free_tiers() {
             probes[tier] = self.probe_tier(tier, h_deg);
         }
         self.teacher_label_from_probes_adaptive(h_deg, &probes, scales, &|| false)
@@ -313,7 +327,7 @@ impl EnvCore {
     /// when neither side is usable. Pure: nothing in the core changes, and any number of
     /// threads may probe the same environment at once.
     pub(crate) fn probe_tier(&self, tier: usize, h_deg: f64) -> TierProbe {
-        if !(h_deg.is_finite() && h_deg > 0.0) || !self.policy_coordinate(tier).mobile {
+        if !h_deg.is_finite() || h_deg <= 0.0 || !self.policy_coordinate(tier).mobile {
             return TierProbe::default();
         }
         let mut evaluations = 0;
@@ -337,39 +351,22 @@ impl EnvCore {
     /// for a `slopes` of any other length than the tier count, and when no entry is a finite
     /// slope. Pure, like [`Self::probe_tier`].
     pub(crate) fn oracle_outcome(&self, slopes: &[Option<f32>], scales: &[f64]) -> OracleOutcome {
-        self.oracle_outcome_with(slopes, scales, false)
-    }
-
-    /// [`Self::oracle_outcome`]; `parallel` has no effect. The line search is sequential: a
-    /// smaller scale is evaluated only after the larger one was rejected, so no candidate is
-    /// computed and then discarded.
-    pub(crate) fn oracle_outcome_with(
-        &self,
-        slopes: &[Option<f32>],
-        scales: &[f64],
-        parallel: bool,
-    ) -> OracleOutcome {
-        self.oracle_outcome_adaptive(slopes, scales, &|| parallel)
-    }
-
-    /// [`Self::oracle_outcome`]; the capacity check is never consulted.
-    ///
-    /// Speculative scales cost full projections on the CPU that is already the training
-    /// bottleneck, so the oracle evaluates scales strictly in order and stops at the first
-    /// accepted one, exactly like a step.
-    pub(crate) fn oracle_outcome_adaptive(
-        &self,
-        slopes: &[Option<f32>],
-        scales: &[f64],
-        _parallel: &(dyn Fn() -> bool + Sync),
-    ) -> OracleOutcome {
         let usable: Vec<f64> = usable_scales(scales).collect();
-        let has_slope = slopes.iter().flatten().any(|slope| slope.is_finite());
-        if usable.is_empty() || !has_slope || slopes.len() != self.current_design.tiers.len() {
+        if usable.is_empty() || slopes.len() != self.current_design.tiers.len() {
+            return OracleOutcome::default();
+        }
+        let slopes: Vec<_> = slopes
+            .iter()
+            .enumerate()
+            .map(|(index, slope)| {
+                slope.filter(|value| self.policy_coordinate(index).mobile && value.is_finite())
+            })
+            .collect();
+        if slopes.iter().all(Option::is_none) {
             return OracleOutcome::default();
         }
         let action =
-            action_from_direction(&direction_from_slopes(slopes), self.settings.max_step_deg);
+            action_from_direction(&direction_from_slopes(&slopes), self.settings.max_step_deg);
         let mut evaluations = 0;
         for scale in usable {
             let outcome = self.try_candidate(&action, scale);
@@ -487,25 +484,14 @@ impl EnvCore {
         }
         let old = self.current_design.tiers[tier].angle_deg;
         let represented = f64::from(old as f32);
-        let (safe_lo, safe_hi) = if old.is_sign_negative() {
-            (
-                -super::moves::MAX_SAFE_CANDIDATE_ANGLE_DEG,
-                -super::moves::MIN_SAFE_CANDIDATE_ANGLE_DEG,
-            )
-        } else {
-            (
-                super::moves::MIN_SAFE_CANDIDATE_ANGLE_DEG,
-                super::moves::MAX_SAFE_CANDIDATE_ANGLE_DEG,
-            )
-        };
-        let user_bounds = self.space.requested_bounds(tier);
+        let (physical_lo, physical_hi) = coordinate.physical;
         // Intersect true f64 authoring room with the policy's f32 represented room.
         // A target then survives both model projection and the environment's bounds.
-        let lo = (user_bounds.0.max(safe_lo) - old)
-            .max(f64::from(coordinate.min).max(safe_lo) - represented)
+        let lo = (physical_lo - old)
+            .max(f64::from(coordinate.min) - represented)
             .max(-self.settings.max_step_deg);
-        let hi = (user_bounds.1.min(safe_hi) - old)
-            .min(f64::from(coordinate.max).min(safe_hi) - represented)
+        let hi = (physical_hi - old)
+            .min(f64::from(coordinate.max) - represented)
             .min(self.settings.max_step_deg);
         if lo > 0.0 || hi < 0.0 || lo > hi {
             return 0.0;
@@ -586,7 +572,10 @@ impl EnvCore {
 }
 
 fn nonuniform_secant(center: f32, positive: f32, negative: f32, h_plus: f64, h_minus: f64) -> f32 {
-    if !(h_plus.is_finite() && h_minus.is_finite() && h_plus > 0.0 && h_minus > 0.0)
+    if !h_plus.is_finite()
+        || !h_minus.is_finite()
+        || h_plus <= 0.0
+        || h_minus <= 0.0
         || !center.is_finite()
         || !positive.is_finite()
         || !negative.is_finite()
@@ -597,7 +586,9 @@ fn nonuniform_secant(center: f32, positive: f32, negative: f32, h_plus: f64, h_m
     let f0 = f64::from(center);
     let fp = f64::from(positive);
     let fm = f64::from(negative);
-    ((h_minus / span) * ((fp - f0) / h_plus) + (h_plus / span) * ((f0 - fm) / h_minus)) as f32
+    let plus_term = (h_minus / span) * ((fp - f0) / h_plus);
+    let minus_term = (h_plus / span) * ((f0 - fm) / h_minus);
+    (plus_term + minus_term) as f32
 }
 
 #[cfg(test)]

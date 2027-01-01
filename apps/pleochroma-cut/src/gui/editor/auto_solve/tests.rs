@@ -1,31 +1,57 @@
-//! Unit tests for the scheduling decisions, the sequence-number epoch, the
-//! design/generation stash, and the cancellable-solve latency guarantee.
+//! Unit tests for the scheduling decisions, the design/generation stash, and the cancellable
+//! solve's refusal of a raised flag. What needs a window is in [`window`] and [`landing`].
+
+mod landing;
+pub(in crate::gui::editor) mod window;
 
 use super::{
-    dispatch::{
-        cancel_in_flight_solve, clear_queued_solve, is_current, queue_or_claim_solve_slot,
-        solve_cancellably, solving_banner,
-    },
-    replan::{stash_current_design, take_matching_design},
-    runtime::{PendingDispatch, RUNTIME},
+    dispatch::{dispatch_is_obsolete, solve_cancellably, solving_banner},
+    replan::{design_of_generation, stash_current_design, take_matching_design},
+    runtime::{RUNTIME, stash_editor_state},
     scheduling::{
-        auto_solve_off_note, clear_frame_pending, frame_pending, last_measured_solve_duration,
-        last_solve, preview_frame_may_push_status, record_solve_duration, reset_for_new_design,
+        auto_solve_off_note, clear_frame_pending, disarm_debounce, forget_design, frame_pending,
+        last_solve, live_request, preview_frame_may_push_status, record_solve_duration,
         should_schedule_auto_solve,
     },
 };
+use crate::{SolverState, gui::editor::state::EditorState};
 use pleochroma::geometry::meet_solver::SolveError;
-use pleochroma_cut_core::{Design, DesignSolveError};
-use pleochroma_editor::solve_policy::should_solve_synchronously;
+use pleochroma_cut_core::{Design, DesignSolveError, Edit};
 use std::{
-    collections::BTreeSet,
+    cell::RefCell,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+// --- a replaced design ---
+
+/// New, Load and Open forget the picked facet and hold the old picture back from clicks.
+#[test]
+fn a_replaced_design_has_no_picked_facet() {
+    use crate::gui::solid_preview::{
+        facet_selection,
+        preview_state::{NullSink, SolidPreviewState},
+    };
+
+    let state = SolidPreviewState::new(Arc::new(NullSink));
+    facet_selection::note_drawn_numbering(1);
+    facet_selection::note_drawn_held_over(false);
+    facet_selection::resubmit_facet_overlay(&state, |overlay| overlay.multi_selected = vec![7]);
+    facet_selection::select_clicked_facet(&state, 20, Some(2));
+
+    forget_design(0);
+
+    assert_eq!(facet_selection::selected_facet_id(), None);
+    assert_eq!(facet_selection::drawn_numbering(), Some(1));
+    assert!(facet_selection::drawn_held_over());
+    // The next frame notes its own value.
+    facet_selection::note_drawn_held_over(false);
+    assert!(!facet_selection::drawn_held_over());
+}
 
 // --- should_schedule_auto_solve ---
 
@@ -69,288 +95,99 @@ fn a_measurement_at_or_over_budget_is_not_scheduled() {
 // --- preview_frame_may_push_status ---
 
 #[test]
-fn auto_solve_off_keeps_a_stale_design_unsolved_when_the_preview_frame_lands() {
-    assert!(!preview_frame_may_push_status(0, "stale"));
-}
-
-#[test]
-fn auto_solve_off_still_lets_a_frame_follow_a_real_solve() {
-    for state in ["solved", "failed", "solving"] {
-        assert!(preview_frame_may_push_status(0, state), "{state}");
+fn a_preview_marks_a_stale_design_solved_only_with_auto_solve() {
+    for budget in [-1, 0, 1, 300] {
+        for state in [
+            SolverState::Solved,
+            SolverState::Solving,
+            SolverState::Stale,
+            SolverState::Failed,
+        ] {
+            let refused = budget <= 0 && state == SolverState::Stale;
+            assert_eq!(
+                preview_frame_may_push_status(budget, state),
+                !refused,
+                "{budget} {state:?}"
+            );
+        }
     }
 }
 
-#[test]
-fn a_timed_budget_lets_the_preview_frame_push_status_as_before() {
-    for state in ["stale", "solved", "failed", "solving"] {
-        assert!(preview_frame_may_push_status(300, state), "{state}");
-    }
-}
-
-// --- should_solve_synchronously / last_measured_solve_duration ---
+// --- last_solve ---
 
 #[test]
-fn a_fresh_design_with_few_planes_solves_synchronously() {
-    assert!(should_solve_synchronously(4, None));
-}
-
-#[test]
-fn a_fresh_design_with_many_planes_does_not_solve_synchronously() {
-    assert!(!should_solve_synchronously(210, None));
-}
-
-#[test]
-fn a_real_fast_measurement_wins_over_a_high_plane_count() {
-    // A design can have many planes yet still measure fast (or vice versa) --
-    // once a real measurement exists it alone decides, exactly like
-    // `should_schedule_auto_solve`.
-    assert!(should_solve_synchronously(
-        210,
-        Some(Duration::from_millis(50))
-    ));
-}
-
-#[test]
-fn a_real_slow_measurement_loses_even_with_few_planes() {
-    assert!(!should_solve_synchronously(4, Some(Duration::from_secs(2))));
-}
-
-#[test]
-fn last_measured_solve_duration_reflects_record_solve_duration() {
-    reset_for_new_design(0);
-    assert_eq!(last_measured_solve_duration(), None);
-    record_solve_duration(Duration::from_millis(77));
-    assert_eq!(
-        last_measured_solve_duration(),
-        Some(Duration::from_millis(77))
-    );
-    reset_for_new_design(0);
-    assert_eq!(last_measured_solve_duration(), None);
-}
-
-#[test]
-fn last_solve_is_the_production_counterpart_of_last_measured_solve_duration() {
-    // `view::refresh_all` reads this getter for
-    // every non-wholesale caller -- it must agree with the test-only window
-    // onto the same `Runtime` field at every point in the same sequence.
-    reset_for_new_design(0);
+fn last_solve_reflects_record_solve_duration() {
+    forget_design(0);
     assert_eq!(last_solve(), None);
-    record_solve_duration(Duration::from_millis(123));
-    assert_eq!(last_solve(), Some(Duration::from_millis(123)));
-    assert_eq!(last_solve(), last_measured_solve_duration());
+    record_solve_duration(Duration::from_millis(77));
+    assert_eq!(last_solve(), Some(Duration::from_millis(77)));
+    forget_design(0);
+    assert_eq!(last_solve(), None);
 }
 
-// --- is_current / the sequence-number epoch ---
+// --- what a dispatch takes of the open design ---
 
+/// The debounce holds no design: what is solved is the design open when it fires. Fails when
+/// the request keeps an older design, or waits for a held state.
 #[test]
-fn a_freshly_recorded_sequence_number_is_current() {
-    let seq = RUNTIME.with(|cell| {
-        let mut rt = cell.borrow_mut();
-        rt.current_seq += 1;
-        rt.current_seq
-    });
-    assert!(is_current(seq));
+fn the_debounced_solve_takes_the_design_of_the_moment_it_fires() {
+    let state = RefCell::new(EditorState::fresh());
+    let first = live_request(&state).expect("free");
+    let started = state.borrow().current_generation();
+    assert_eq!(first.started_generation, started);
+    assert_eq!(first.design.girdle_diameter_mm, None);
+    assert!(Arc::ptr_eq(&first.generation, &state.borrow().generation));
+    assert!(!first.asked_for);
+
+    state
+        .borrow_mut()
+        .apply(Edit::SetGirdleDiameterMm {
+            girdle_diameter_mm: Some(6.0),
+        })
+        .expect("the width applies");
+    let second = live_request(&state).expect("free");
+    assert_eq!(second.started_generation, started + 1);
+    assert_eq!(second.design.girdle_diameter_mm, Some(6.0));
+
+    let held = state.borrow_mut();
+    assert!(live_request(&state).is_none());
+    drop(held);
 }
 
-#[test]
-fn an_older_sequence_number_is_superseded_by_a_newer_dispatch() {
-    let old_seq = RUNTIME.with(|cell| {
-        let mut rt = cell.borrow_mut();
-        rt.current_seq += 1;
-        rt.current_seq
-    });
-    // A second dispatch bumps the counter again, exactly like
-    // `dispatch_background_solve` does on every call.
-    RUNTIME.with(|cell| cell.borrow_mut().current_seq += 1);
-    assert!(!is_current(old_seq));
-}
+// --- the policy and the debounce ---
 
-// --- cancel_in_flight_solve ---
-
+/// Switching to an ineligible policy during the debounce disarms the timer.
 #[test]
-fn cancel_in_flight_solve_supersedes_whatever_sequence_was_current() {
-    let seq = RUNTIME.with(|cell| {
-        let mut rt = cell.borrow_mut();
-        rt.current_seq += 1;
-        rt.current_seq
-    });
-    assert!(is_current(seq));
-    cancel_in_flight_solve();
-    assert!(
-        !is_current(seq),
-        "cancelling must supersede whatever solve was in flight, so its \
-         eventual completion is dropped as stale"
-    );
-}
-
-#[test]
-fn cancel_in_flight_solve_drops_a_queued_pending_dispatch() {
-    RUNTIME.with(|cell| {
-        cell.borrow_mut().pending_dispatch = Some(PendingDispatch {
-            design: fixture_design(),
-            started_generation: 0,
-            generation: Arc::new(AtomicU64::new(0)),
-            multi_selected: BTreeSet::new(),
-        });
-    });
-    cancel_in_flight_solve();
-    RUNTIME.with(|cell| {
+fn an_ineligible_policy_disarms_the_debounce() {
+    RUNTIME.with_mut(|rt| rt.of_design.debounce = Some(slint::Timer::default()));
+    disarm_debounce();
+    RUNTIME.with(|rt| {
         assert!(
-            cell.borrow().pending_dispatch.is_none(),
-            "a cancel must drop whatever dispatch was queued behind the \
-             cancelled solve, not replay it once the in-flight worker \
-             eventually frees the slot"
+            rt.of_design.debounce.is_none(),
+            "the old debounce must not stay armed"
         );
     });
 }
 
+/// A dispatch snapshotted before a later edit is obsolete.
 #[test]
-fn queue_or_claim_solve_slot_captures_started_generation_at_queue_time_not_live() {
-    // Replay-after-edit: a `PendingDispatch` queued behind an in-flight
-    // solve must replay its OWN `started_generation` once that solve
-    // completes -- not whatever `generation` has moved on to by the time it is
-    // replayed, or an edit that landed while the queued dispatch was still
-    // waiting would get silently applied as though it belonged to the
-    // replay's own (older) design snapshot.
-    RUNTIME.with(|cell| {
-        let mut rt = cell.borrow_mut();
-        rt.solve_in_flight = true;
-        rt.pending_dispatch = None;
-    });
-    let generation = Arc::new(AtomicU64::new(5));
-    let cancel = Arc::new(AtomicBool::new(false));
-    let design = fixture_design();
-    let multi_selected = BTreeSet::new();
-
-    let queued = queue_or_claim_solve_slot(&design, &generation, 5, &multi_selected, &cancel);
-    assert!(
-        queued,
-        "a solve already in flight must queue, not claim the slot"
-    );
-
-    // An edit lands after this dispatch queued but before it is replayed.
-    generation.store(99, Ordering::Relaxed);
-
-    RUNTIME.with(|cell| {
-        let pending_generation = cell
-            .borrow()
-            .pending_dispatch
-            .as_ref()
-            .map(|p| p.started_generation);
-        assert_eq!(
-            pending_generation,
-            Some(5),
-            "the queued dispatch must keep the generation it was snapshotted \
-             at, not read the live counter after a later edit moved it on"
-        );
-    });
-
-    // Leave `RUNTIME` as other tests on this pooled thread expect.
-    RUNTIME.with(|cell| {
-        let mut rt = cell.borrow_mut();
-        rt.solve_in_flight = false;
-        rt.pending_dispatch = None;
-        rt.current_cancel = None;
-    });
-}
-
-#[test]
-fn cancel_in_flight_solve_drops_the_pending_debounce() {
-    RUNTIME.with(|cell| cell.borrow_mut().debounce = Some(slint::Timer::default()));
-    cancel_in_flight_solve();
-    RUNTIME.with(|cell| {
-        assert!(
-            cell.borrow().debounce.is_none(),
-            "a cancel must also drop whatever debounced auto-solve was pending"
-        );
-    });
-}
-
-#[test]
-fn clear_queued_solve_drops_the_queue_and_the_debounce_but_not_the_running_solve() {
-    RUNTIME.with(|cell| {
-        let mut rt = cell.borrow_mut();
-        rt.pending_dispatch = Some(PendingDispatch {
-            design: fixture_design(),
-            started_generation: 0,
-            generation: Arc::new(AtomicU64::new(0)),
-            multi_selected: BTreeSet::new(),
-        });
-        rt.debounce = Some(slint::Timer::default());
-        rt.current_seq = 41;
-    });
-    clear_queued_solve();
-    RUNTIME.with(|cell| {
-        let rt = cell.borrow();
-        assert!(
-            rt.pending_dispatch.is_none(),
-            "a kept solve must not replay a queued dispatch, which would leave the strip on \
-             \"Solving...\""
-        );
-        assert!(rt.debounce.is_none(), "nor fire a debounced auto-solve");
-        assert_eq!(rt.current_seq, 41, "the running solve is not cancelled");
-    });
-}
-
-// --- idle_replan ---
-
-#[test]
-fn reset_for_new_design_drops_the_idle_replan_timer() {
-    RUNTIME.with(|cell| cell.borrow_mut().idle_replan = Some(slint::Timer::default()));
-    reset_for_new_design(0);
-    RUNTIME.with(|cell| {
-        assert!(
-            cell.borrow().idle_replan.is_none(),
-            "a wholesale New/Load must drop a partial-frame idle-replan timer \
-             armed for whatever design it is replacing -- otherwise that timer \
-             can fire later and resubmit the OLD design's stashed masts on top \
-             of the one just loaded"
-        );
-    });
-}
-
-#[test]
-fn cancel_in_flight_solve_drops_the_idle_replan_timer() {
-    RUNTIME.with(|cell| cell.borrow_mut().idle_replan = Some(slint::Timer::default()));
-    cancel_in_flight_solve();
-    RUNTIME.with(|cell| {
-        assert!(
-            cell.borrow().idle_replan.is_none(),
-            "cancelling a solve must also drop whatever idle-replan timer was pending"
-        );
-    });
-}
-
-#[test]
-fn cancel_in_flight_solve_leaves_the_measurement_and_design_stash_untouched() {
-    reset_for_new_design(0);
-    record_solve_duration(Duration::from_millis(250));
-    stash_current_design(3, Arc::new(fixture_design()), BTreeSet::new());
-    cancel_in_flight_solve();
-    assert_eq!(
-        last_measured_solve_duration(),
-        Some(Duration::from_millis(250)),
-        "cancelling an in-flight solve must not discard this design's own \
-         last REAL measurement -- unlike reset_for_new_design, no different \
-         design has just replaced it"
-    );
-    assert!(
-        take_matching_design(3).is_some(),
-        "cancelling an in-flight solve must not clear an unrelated stash \
-         from a concurrent edit's own submit_preview_replan"
-    );
+fn a_dispatch_behind_the_live_generation_is_obsolete() {
+    let generation = AtomicU64::new(7);
+    assert!(!dispatch_is_obsolete(&generation, 7));
+    generation.store(8, Ordering::Relaxed);
+    assert!(dispatch_is_obsolete(&generation, 7));
 }
 
 #[test]
 fn a_wholesale_load_waits_to_be_framed_until_a_claim_clears_it() {
-    reset_for_new_design(0);
+    forget_design(0);
     assert!(
         frame_pending(),
         "the first claim of the new design frames it"
     );
     clear_frame_pending();
     assert!(!frame_pending(), "later results of the same design do not");
-    reset_for_new_design(0);
+    forget_design(0);
     assert!(frame_pending(), "the next New/Load/Open frames again");
     clear_frame_pending();
 }
@@ -360,10 +197,10 @@ fn a_wholesale_load_waits_to_be_framed_until_a_claim_clears_it() {
 #[test]
 fn record_solve_duration_is_visible_to_the_next_schedule_decision() {
     record_solve_duration(Duration::from_millis(42));
-    let last = RUNTIME.with(|cell| cell.borrow().last_solve);
+    let last = RUNTIME.with(|rt| rt.of_design.last_solve);
     assert_eq!(last, Some(Duration::from_millis(42)));
-    reset_for_new_design(0);
-    let last = RUNTIME.with(|cell| cell.borrow().last_solve);
+    forget_design(0);
+    let last = RUNTIME.with(|rt| rt.of_design.last_solve);
     assert_eq!(last, None);
 }
 
@@ -377,8 +214,9 @@ fn solving_banner_pluralizes_the_tier_count() {
 
 #[test]
 fn auto_solve_off_note_reports_the_measured_seconds() {
-    let text = auto_solve_off_note(Duration::from_millis(5900));
-    assert!(text.contains("5.9s"));
+    let text = auto_solve_off_note(Duration::from_millis(5900), Duration::from_secs(3));
+    assert!(text.contains("5.9 s"), "{text}");
+    assert!(text.contains("3.0 s"), "{text}");
 }
 
 // --- stash_current_design / take_matching_design ---
@@ -397,19 +235,16 @@ fn fixture_design() -> Design {
 #[test]
 fn take_matching_design_returns_none_when_nothing_stashed() {
     // `RUNTIME` is thread-local and may hold a stash from an earlier test on this thread.
-    reset_for_new_design(0);
+    forget_design(0);
     assert!(take_matching_design(1).is_none());
 }
 
 #[test]
 fn take_matching_design_returns_the_stash_for_its_own_generation() {
-    stash_current_design(5, Arc::new(fixture_design()), BTreeSet::from([2]));
-    let (design, multi_selected) = take_matching_design(5).expect("stashed at generation 5");
-    assert!(
-        design.tiers.is_empty(),
-        "a fresh design starts with no tiers"
-    );
-    assert_eq!(multi_selected, BTreeSet::from([2]));
+    let design = Arc::new(fixture_design());
+    stash_current_design(5, Arc::clone(&design));
+    let taken = take_matching_design(5).expect("stashed at generation 5");
+    assert!(Arc::ptr_eq(&taken, &design));
 }
 
 #[test]
@@ -417,7 +252,7 @@ fn take_matching_design_only_matches_once_per_stash() {
     // A camera-drag `Reproject` frame repeats the generation of its `Replan`. A second
     // call for that generation must find nothing, or each orbit frame would rebuild the
     // tier table.
-    stash_current_design(11, Arc::new(fixture_design()), BTreeSet::new());
+    stash_current_design(11, Arc::new(fixture_design()));
     assert!(
         take_matching_design(11).is_some(),
         "the first call must match"
@@ -434,12 +269,12 @@ fn take_matching_design_only_matches_once_per_stash() {
 /// the frame as shown.
 #[test]
 fn a_second_frame_of_the_same_generation_finds_the_stash_taken() {
-    stash_current_design(9, Arc::new(fixture_design()), BTreeSet::new());
-    stash_current_design(9, Arc::new(fixture_design()), BTreeSet::from([1]));
-    let (_, multi_selected) = take_matching_design(9).expect("the first frame lands");
-    assert_eq!(
-        multi_selected,
-        BTreeSet::from([1]),
+    let later = Arc::new(fixture_design());
+    stash_current_design(9, Arc::new(fixture_design()));
+    stash_current_design(9, Arc::clone(&later));
+    let taken = take_matching_design(9).expect("the first frame lands");
+    assert!(
+        Arc::ptr_eq(&taken, &later),
         "the later stash overwrote the earlier one"
     );
     assert!(
@@ -448,14 +283,57 @@ fn a_second_frame_of_the_same_generation_finds_the_stash_taken() {
     );
 }
 
+/// The sink files a frame's masts with the design they were solved for, after the frame took
+/// the stash: the design of a generation is known before and after the take, never for another
+/// generation, and not once the editor starts a new design.
+///
+/// Fails when the design is forgotten at the take (the cache entry would then be filed without
+/// it) or is handed out for a generation it was not stashed for.
+#[test]
+fn the_design_of_a_generation_is_known_before_and_after_the_frame_takes_the_stash() {
+    forget_design(0);
+    let snapshot = Arc::new(fixture_design());
+    stash_current_design(13, Arc::clone(&snapshot));
+    let stashed = design_of_generation(13).expect("stashed at generation 13");
+    assert!(Arc::ptr_eq(&stashed, &snapshot), "the same allocation");
+    assert!(design_of_generation(14).is_none());
+
+    assert!(take_matching_design(13).is_some());
+    let taken = design_of_generation(13).expect("known after the take");
+    assert!(Arc::ptr_eq(&taken, &snapshot));
+    assert!(design_of_generation(12).is_none());
+
+    forget_design(0);
+    assert!(
+        design_of_generation(13).is_none(),
+        "a new design starts clean"
+    );
+}
+
 #[test]
 fn take_matching_design_rejects_a_superseded_generation() {
-    stash_current_design(5, Arc::new(fixture_design()), BTreeSet::new());
+    stash_current_design(5, Arc::new(fixture_design()));
     assert!(
         take_matching_design(6).is_none(),
         "a newer generation must not match an older stash -- an edit landed \
          after the frame asking for generation 6 was submitted"
     );
+}
+
+/// An edit whose solve runs in the background submits no replan, so the stash still names the
+/// design before it. Its late frame must land nowhere: it would show the old rows as solved and
+/// hand an armed Adopt notice the wrong design.
+#[test]
+fn take_matching_design_rejects_a_frame_the_live_design_has_left() {
+    let state = Rc::new(RefCell::new(EditorState::fresh()));
+    stash_editor_state(&state);
+    stash_current_design(5, Arc::new(fixture_design()));
+    state
+        .borrow()
+        .generation
+        .store(6, std::sync::atomic::Ordering::Relaxed);
+    assert!(take_matching_design(5).is_none());
+    RUNTIME.with_mut(|rt| rt.editor_state = None);
 }
 
 #[test]
@@ -464,13 +342,13 @@ fn stash_current_design_shares_the_arc_rather_than_deep_cloning() {
     // it. A strong count rising by one confirms that.
     let snapshot = Arc::new(fixture_design());
     assert_eq!(Arc::strong_count(&snapshot), 1);
-    stash_current_design(7, Arc::clone(&snapshot), BTreeSet::new());
+    stash_current_design(7, Arc::clone(&snapshot));
     assert_eq!(
         Arc::strong_count(&snapshot),
         2,
         "the stash must hold a SHARED clone of the same allocation, not a deep copy"
     );
-    let (taken, _) = take_matching_design(7).expect("stashed at generation 7");
+    let taken = take_matching_design(7).expect("stashed at generation 7");
     assert!(
         Arc::ptr_eq(&snapshot, &taken),
         "take_matching_design must hand back the SAME allocation stash_current_design \
@@ -478,89 +356,42 @@ fn stash_current_design_shares_the_arc_rather_than_deep_cloning() {
     );
 }
 
-// --- solve_cancellably / "Abandon Solve" actually stops the worker ---
+// --- solve_cancellably / Cancel actually stops the worker ---
 
-/// "PC 05.115 CrackOtto-Step" by Ottorino Invernizzi, 103 tiers -- the same
-/// real fixture `pleochroma-cut-core`'s own `resolve_dirty_speed_on_a_large_real_design`
-/// test measures a 5.9s full solve against. Read from the design library
-/// (`pleochroma_vault::test_designs`), `None` when the library or the design is missing --
-/// see `solve_service.rs`'s own identical helper for the full provenance comment.
-fn crackotto_step_asc() -> Option<String> {
-    pleochroma_vault::test_designs::asc(pleochroma_vault::test_designs::TestDesign::CrackOttoStep)
-}
-
-/// Rebuilds the "mostly implicit `MeetExisting`, one `ScaleReference` anchor
-/// per block" structure a meaningful cancellation test needs -- see
-/// `solve_service.rs`'s own `crackotto_step_with_real_meet_structure` for why a
-/// plain `Design::from_asc_schedule` (every tier pinned) solves too fast to
-/// prove anything about mid-solve cancellation.
-fn crackotto_step_with_real_meet_structure() -> Option<Design> {
-    use pleochroma::geometry::meet_solver::{Block, classify_blocks};
-
-    let text = crackotto_step_asc()?;
-    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
-    let mut design = Design::from_asc_schedule(
-        pleochroma_cut_core::PreformSpec::block(2.0, 1.0, 2.0),
-        &schedule,
-    );
-    let inputs = design.meet_tier_inputs();
-    let blocks = classify_blocks(&inputs);
-    let mut anchor_kept = [false; 3];
-    let slot = |b: Block| match b {
-        Block::Crown => 0,
-        Block::Pavilion => 1,
-        Block::Girdle => 2,
-    };
-    for (i, tier) in design.tiers.iter_mut().enumerate() {
-        let s = slot(blocks[i]);
-        if !anchor_kept[s] {
-            anchor_kept[s] = true;
-            continue;
-        }
-        if let Some(original) = tier.imported_meet.clone() {
-            tier.constraint = original;
-        }
-    }
-    Some(design)
-}
-
+/// The flag a retired solve's worker sees raised is the one `solve_cancellably` reads, so a
+/// solve asked to stop returns `Cancelled` and a free one
+/// finishes. A controlled design, no fixture, no sleep and no clock: the cancel-while-running
+/// proof on the largest real design (entered and cancelled from the solver's own progress
+/// report) is `cancel_during_a_large_real_solve_is_observed_after_the_solve_was_entered` in
+/// `solve_service`'s tests; how fast it stops is a performance probe, not a unit assertion.
 #[test]
-fn solve_cancellably_stops_within_100ms_on_the_largest_real_fixture() {
-    // "Abandon Solve" must stop the worker within 100 ms. The dispatch worker calls
-    // `solve_cancellably`, and `cancel_in_flight_solve` sets the flag it reads.
-    let Some(design) = crackotto_step_with_real_meet_structure() else {
-        return;
-    };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_for_thread = Arc::clone(&cancel);
-    let worker = thread::spawn(move || solve_cancellably(&design, &cancel_for_thread));
-
-    // Let the solve get well past the cheap missing-anchor check and into real
-    // refinement work before asking it to stop.
-    thread::sleep(Duration::from_millis(50));
-    let cancel_requested_at = Instant::now();
-    cancel.store(true, Ordering::Relaxed);
-    let result = worker.join().expect("worker thread must not panic");
-    let cancel_latency = cancel_requested_at.elapsed();
-
-    assert!(
-        cancel_latency < Duration::from_millis(100),
-        "cancel took {cancel_latency:?}, want < 100ms (full uncancelled solve is ~5.9s)"
+fn solve_cancellably_returns_cancelled_for_a_raised_flag_and_solves_without_it() {
+    use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
+    let design = Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        ScheduleMeta::standard_round_brilliant(),
+        ConstraintTier::standard_round_brilliant(),
     );
+    let raised = AtomicBool::new(true);
     assert!(
-        matches!(result, Err(DesignSolveError::Solve(SolveError::Cancelled))),
+        matches!(
+            solve_cancellably(&design, &raised),
+            Err(DesignSolveError::Solve(SolveError::Cancelled))
+        ),
         "expected a cancelled solve"
     );
+    let free = AtomicBool::new(false);
+    assert!(solve_cancellably(&design, &free).is_ok());
 }
 
 #[test]
 fn take_matching_design_drops_the_pending_debounce_on_a_match() {
-    stash_current_design(9, Arc::new(fixture_design()), BTreeSet::new());
-    RUNTIME.with(|cell| cell.borrow_mut().debounce = Some(slint::Timer::default()));
+    stash_current_design(9, Arc::new(fixture_design()));
+    RUNTIME.with_mut(|rt| rt.of_design.debounce = Some(slint::Timer::default()));
     assert!(take_matching_design(9).is_some());
-    RUNTIME.with(|cell| {
+    RUNTIME.with(|rt| {
         assert!(
-            cell.borrow().debounce.is_none(),
+            rt.of_design.debounce.is_none(),
             "a matching frame must cancel whatever debounced auto-solve was pending"
         );
     });

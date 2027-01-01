@@ -8,25 +8,27 @@
 //! the sections when the dialog's pre-fill is pushed and [`read_form`] reads them when Save runs.
 //! No database here.
 
-use super::curves::{self, CurvesForm};
-use crate::{FamilyRow, InclusionFamiliesModel, MainWindow, StructureParamsModel};
-use pleochroma::optics::{
-    inclusions::{
-        CrystalDir, Family, FamilyKind, MAX_FAMILIES,
-        bragg::{StructureKind, StructurePattern, StructureSpec},
-    },
-    materials::{GemMaterial, OpticalCharacter},
+use super::curves;
+use crate::gui::model_sync::{push_rows, tracked_rows};
+use crate::{
+    FamilyRow, InclusionFamiliesModel, MainWindow, StructureParamsModel, StructureRanges,
 };
-use pleochroma_cut_core::{
-    CrystalOrientation,
-    material::{
-        CustomStructure, PerAxisDispersion, custom_structure_from_json, custom_structure_to_json,
-        inclusion_families_from_json, inclusion_families_to_json, per_axis_dispersion_from_json,
-        per_axis_dispersion_to_json, with_custom_physics, with_custom_structure,
+use pleochroma::optics::inclusions::{
+    CrystalDir, Family, FamilyKind, MAX_FAMILIES, bragg::DEFAULT_SEED,
+};
+use pleochroma_cut_core::material::{
+    custom_structure_to_json, inclusion_families_from_json, inclusion_families_to_json,
+};
+use pleochroma_editor::{
+    material_editor::{CurvesForm, StructureForm, form::Keep},
+    structure_card::{
+        COLOR_RANGE_NM, COLOR_RANGE_STEP_NM, COVERAGE_RANGE, PATTERN_LABELS, PURITY_RANGE,
+        SIZE_RANGE, StructureControls, reseed,
     },
 };
 use pleochroma_vault::model::material::CustomMaterialRow;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::borrow::Cow;
 
 /// The `edit_family` field ids (the same numbers `inclusion_families.slint` passes).
 const FIELD_KIND: i32 = 0;
@@ -41,28 +43,9 @@ const FIELD_FORWARD: i32 = 7;
 /// The spectral exponent of each color-combo entry: Grey, Slightly Blue, Blue, Strong Blue.
 const COLOR_EXPONENTS: [u8; 4] = [0, 1, 2, 4];
 
-/// The `kind` index of a stored choice that names no kind (kept, not rendered).
-const KIND_UNAPPLIED: i32 = 2;
-
-/// The structure of Precious Opal (White), the starting point of an Opal choice (used when the
-/// built-in defaults cannot be read).
-const OPAL_FALLBACK: StructureSpec = StructureSpec {
-    pattern: StructurePattern::Harlequin,
-    seed: 12345,
-    size: None,
-    color_low_nm: 440.0,
-    color_high_nm: 680.0,
-    purity: 0.05,
-    coverage: 0.8,
-};
-
 /// A whole number of the `f32` a Slint control hands over, limited to `0..=max`.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the value is limited to a few hundred before the cast, so it fits an i32 exactly"
-)]
 fn choice(value: f32, max: i32) -> i32 {
-    (value.clamp(-1000.0, 1000.0).round() as i32).clamp(0, max)
+    pleochroma::cast::f32_to_i32(value.clamp(-1000.0, 1000.0).round()).clamp(0, max)
 }
 
 /// A family a new "Add Family" starts with: growth tubes along the crystal axis.
@@ -180,22 +163,24 @@ pub(super) fn families_of(rows: &[FamilyRow]) -> Result<Option<Vec<Family>>, Str
 /// The plain-sentence notes under the family list, one per line, for a material whose optical
 /// character combo is at `character_idx` (0 = Isotropic, 1/2 = Uniaxial, 3/4 = Biaxial).
 pub(super) fn family_notes(rows: &[FamilyRow], character_idx: i32) -> String {
-    let mut notes: Vec<&str> = Vec::new();
+    let mut notes: Vec<Cow<'static, str>> = Vec::new();
     let directed = |f: &&FamilyRow| f.kind != 2;
     if rows.iter().filter(directed).any(|f| f.dir == 2) && character_idx < 3 {
-        notes.push(
+        notes.push(Cow::Borrowed(
             "Along the Alpha Axis points along the reference direction, which only a biaxial \
              material fixes. Pick another direction for this material.",
-        );
+        ));
     }
     if character_idx == 0 && rows.iter().filter(directed).any(|f| f.dir != 0) {
-        notes.push(
+        notes.push(Cow::Borrowed(
             "An isotropic material has no crystal axis. Set its optical character to uniaxial or \
              biaxial so the directions mean something.",
-        );
+        ));
     }
     if rows.len() >= MAX_FAMILIES {
-        notes.push("A stone holds at most four families.");
+        notes.push(Cow::Owned(format!(
+            "A stone holds at most {MAX_FAMILIES} families."
+        )));
     }
     notes.join("\n")
 }
@@ -213,152 +198,15 @@ pub(super) fn rows_signature(rows: &[FamilyRow]) -> String {
         .join(";")
 }
 
-/// The Play-of-Color section as the dialog holds it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct StructureForm {
-    /// The material has a structure at all.
-    pub(super) enabled: bool,
-    /// 0 = Opal, 1 = Labradorite, 2 = a stored choice that names no kind.
-    pub(super) kind: i32,
-    /// 0 = Pinfire, 1 = Harlequin, 2 = Broad Flash.
-    pub(super) pattern: i32,
-    /// The cell size below replaces the pattern's own.
-    pub(super) use_size: bool,
-    /// The cell size, model units.
-    pub(super) size: f32,
-    /// The shortest color, nanometres.
-    pub(super) color_low: f32,
-    /// The longest color, nanometres.
-    pub(super) color_high: f32,
-    /// The relative bandwidth.
-    pub(super) purity: f32,
-    /// The fraction of domains that reflect.
-    pub(super) coverage: f32,
-    /// The seed, as the bits of an unsigned number (Slint holds whole numbers as `i32`).
-    pub(super) seed: i32,
+/// The seed as the whole number Slint holds: the bits of the unsigned seed. Text that is no
+/// seed reads as the default one.
+fn seed_to_int(seed: &str) -> i32 {
+    i32::from_ne_bytes(seed.parse().unwrap_or(DEFAULT_SEED).to_ne_bytes())
 }
 
-/// The pattern combo index of `pattern`.
-const fn pattern_index(pattern: StructurePattern) -> i32 {
-    match pattern {
-        StructurePattern::Pinfire => 0,
-        StructurePattern::Harlequin => 1,
-        StructurePattern::BroadFlash => 2,
-    }
-}
-
-/// The seed as the whole number Slint holds.
-const fn seed_to_i32(seed: u32) -> i32 {
-    i32::from_ne_bytes(seed.to_ne_bytes())
-}
-
-/// The seed from the whole number Slint holds.
-const fn seed_from_i32(seed: i32) -> u32 {
-    u32::from_ne_bytes(seed.to_ne_bytes())
-}
-
-/// The next seed after `seed`: a fixed step of a linear congruential generator, so "Reseed"
-/// always moves on to another layout.
-pub(super) const fn next_seed(seed: i32) -> i32 {
-    seed_to_i32(
-        seed_from_i32(seed)
-            .wrapping_mul(1_664_525)
-            .wrapping_add(1_013_904_223),
-    )
-}
-
-/// The default choice of `kind` (0 = Opal, 1 = Labradorite).
-fn default_spec(kind: i32) -> StructureSpec {
-    let name = if kind == 1 {
-        "Labradorite"
-    } else {
-        "Precious Opal (White)"
-    };
-    StructureSpec::default_for(name).unwrap_or(OPAL_FALLBACK)
-}
-
-impl StructureForm {
-    /// The section with the defaults of `kind` filled in, and `enabled` as given.
-    pub(super) fn with_defaults(kind: i32, enabled: bool) -> Self {
-        let spec = default_spec(kind);
-        Self::of_spec(&spec, i32::from(kind == 1), enabled)
-    }
-
-    fn of_spec(spec: &StructureSpec, kind: i32, enabled: bool) -> Self {
-        Self {
-            enabled,
-            kind,
-            pattern: pattern_index(spec.pattern),
-            use_size: spec.size.is_some(),
-            size: spec.size.unwrap_or(0.2),
-            color_low: spec.color_low_nm,
-            color_high: spec.color_high_nm,
-            purity: spec.purity,
-            coverage: spec.coverage,
-            seed: seed_to_i32(spec.seed),
-        }
-    }
-
-    /// The section as a stored row opens it: off for a row with no (or unreadable) structure.
-    pub(super) fn from_stored(text: Option<&str>) -> Self {
-        let Some(stored) = text.and_then(custom_structure_from_json) else {
-            return Self::with_defaults(0, false);
-        };
-        let kind = match stored.kind {
-            Some(StructureKind::Opal) => 0,
-            Some(StructureKind::Labradorite) => 1,
-            None => KIND_UNAPPLIED,
-        };
-        Self::of_spec(&stored.spec, kind, true)
-    }
-
-    /// The structure to store, or `None` when the section is off.
-    ///
-    /// # Errors
-    ///
-    /// The sentence for the toast when the colors cannot make a structure.
-    pub(super) fn resolve(&self) -> Result<Option<CustomStructure>, String> {
-        if !self.enabled {
-            return Ok(None);
-        }
-        let finite = [
-            self.size,
-            self.color_low,
-            self.color_high,
-            self.purity,
-            self.coverage,
-        ]
-        .iter()
-        .all(|v| v.is_finite());
-        if !finite || self.color_low <= 0.0 || self.color_high < self.color_low {
-            return Err(
-                "The Play-of-Color section needs its longest color to be at least its shortest."
-                    .to_string(),
-            );
-        }
-        let pattern = match self.pattern {
-            0 => StructurePattern::Pinfire,
-            2 => StructurePattern::BroadFlash,
-            _ => StructurePattern::Harlequin,
-        };
-        let kind = match self.kind {
-            0 => Some(StructureKind::Opal),
-            1 => Some(StructureKind::Labradorite),
-            _ => None,
-        };
-        Ok(Some(CustomStructure {
-            kind,
-            spec: StructureSpec {
-                pattern,
-                seed: seed_from_i32(self.seed),
-                size: (self.use_size && self.size > 0.0).then_some(self.size),
-                color_low_nm: self.color_low,
-                color_high_nm: self.color_high,
-                purity: self.purity.clamp(0.001, 1.0),
-                coverage: self.coverage.clamp(0.0, 1.0),
-            },
-        }))
-    }
+/// The seed text of the whole number Slint holds.
+fn seed_from_int(seed: i32) -> String {
+    u32::from_ne_bytes(seed.to_ne_bytes()).to_string()
 }
 
 /// Everything the three render-physics sections hold, as Save receives it.
@@ -366,21 +214,46 @@ impl StructureForm {
 pub(super) struct PhysicsForm {
     /// The per-axis curves.
     pub(super) curves: CurvesForm,
+    /// What the curve fields were last filled with (the stored curves or the Cauchy seed).
+    pub(super) curves_filled: CurvesForm,
     /// The inclusion family rows.
     pub(super) families: Vec<FamilyRow>,
     /// The play-of-color structure.
     pub(super) structure: StructureForm,
 }
 
-/// What a [`PhysicsForm`] stores for a material of one optical character.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct ResolvedPhysics {
-    /// The per-axis curves.
-    pub(super) per_axis: Option<PerAxisDispersion>,
-    /// The inclusion families.
-    pub(super) families: Option<Vec<Family>>,
-    /// The play-of-color structure.
-    pub(super) structure: Option<CustomStructure>,
+/// The families and structure sections as the texts the shared save stores.
+///
+/// The default keeps both stored columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SectionTexts {
+    /// The inclusion families JSON; `Set(None)` clears the column.
+    pub(super) families: Keep<Option<String>>,
+    /// The play-of-color JSON, with the kind the material imitates; `Set(None)` clears it.
+    pub(super) structure: Keep<Option<String>>,
+}
+
+impl Default for SectionTexts {
+    fn default() -> Self {
+        Self {
+            families: Keep::Stored,
+            structure: Keep::Stored,
+        }
+    }
+}
+
+/// The texts of the desktop's own sections.
+///
+/// # Errors
+///
+/// The sentence for the toast when a section holds something that cannot be stored.
+pub(super) fn section_texts(physics: &PhysicsForm) -> Result<SectionTexts, String> {
+    let families = families_of(&physics.families)?;
+    let structure = physics.structure.resolve()?;
+    Ok(SectionTexts {
+        families: Keep::Set(families.as_deref().and_then(inclusion_families_to_json)),
+        structure: Keep::Set(structure.as_ref().and_then(custom_structure_to_json)),
+    })
 }
 
 impl PhysicsForm {
@@ -390,86 +263,14 @@ impl PhysicsForm {
             .and_then(|r| r.inclusion_families_json.as_deref())
             .and_then(inclusion_families_from_json)
             .unwrap_or_default();
+        let curves =
+            CurvesForm::from_stored(row.and_then(|r| r.per_axis_dispersion_json.as_deref()));
         Self {
-            curves: CurvesForm::from_stored(
-                row.and_then(|r| r.per_axis_dispersion_json.as_deref()),
-            ),
+            curves_filled: curves.clone(),
+            curves,
             families: families.iter().map(family_to_row).collect(),
             structure: StructureForm::from_stored(row.and_then(|r| r.structure_json.as_deref())),
         }
-    }
-
-    /// The data to store for a material of `character`.
-    ///
-    /// # Errors
-    ///
-    /// The sentence for the toast when a section holds something that cannot be stored.
-    pub(super) fn resolve(&self, character: OpticalCharacter) -> Result<ResolvedPhysics, String> {
-        Ok(ResolvedPhysics {
-            per_axis: self.curves.resolve(character)?,
-            families: families_of(&self.families)?,
-            structure: self.structure.resolve()?,
-        })
-    }
-}
-
-impl ResolvedPhysics {
-    /// What a stored row already holds (a save that authored nothing keeps it).
-    pub(super) fn from_row(row: &CustomMaterialRow) -> Self {
-        Self {
-            per_axis: row
-                .per_axis_dispersion_json
-                .as_deref()
-                .and_then(per_axis_dispersion_from_json),
-            families: row
-                .inclusion_families_json
-                .as_deref()
-                .and_then(inclusion_families_from_json),
-            structure: row
-                .structure_json
-                .as_deref()
-                .and_then(custom_structure_from_json),
-        }
-    }
-
-    /// The text of the curves column; blank clears it.
-    pub(super) fn per_axis_text(&self) -> String {
-        self.per_axis
-            .as_ref()
-            .and_then(per_axis_dispersion_to_json)
-            .unwrap_or_default()
-    }
-
-    /// The text of the families column; blank clears it.
-    pub(super) fn families_text(&self) -> String {
-        self.families
-            .as_deref()
-            .and_then(inclusion_families_to_json)
-            .unwrap_or_default()
-    }
-
-    /// The text of the structure column, with the kind the material imitates; blank clears it.
-    pub(super) fn structure_text(&self) -> String {
-        self.structure
-            .as_ref()
-            .and_then(custom_structure_to_json)
-            .unwrap_or_default()
-    }
-
-    /// `material` with the data applied, the way a library row applies it when it loads: call it
-    /// after the default orientation is baked in.
-    pub(super) fn apply(
-        &self,
-        material: GemMaterial,
-        orientation: Option<CrystalOrientation>,
-    ) -> GemMaterial {
-        let material = with_custom_physics(
-            material,
-            self.per_axis,
-            self.families.as_deref(),
-            orientation,
-        );
-        with_custom_structure(material, self.structure.as_ref())
     }
 }
 
@@ -481,41 +282,44 @@ fn rows_of(ui: &MainWindow) -> Vec<FamilyRow> {
         .collect()
 }
 
-/// Replaces the family editor's rows.
+/// Brings the family editor's rows to `rows`, in the model the list shows.
 fn set_rows(ui: &MainWindow, rows: Vec<FamilyRow>) {
-    ui.global::<InclusionFamiliesModel>()
-        .set_rows(ModelRc::new(VecModel::from(rows)));
+    let model = ui.global::<InclusionFamiliesModel>();
+    push_rows(&model.get_rows(), rows, |fresh| model.set_rows(fresh));
 }
 
 /// Fills `StructureParamsModel` from `form`.
 fn push_structure(ui: &MainWindow, form: &StructureForm) {
     let model = ui.global::<StructureParamsModel>();
-    model.set_enabled(form.enabled);
+    let controls = &form.controls;
+    model.set_enabled(controls.on);
     model.set_kind(form.kind);
-    model.set_pattern(form.pattern);
-    model.set_use_size(form.use_size);
-    model.set_size(form.size);
-    model.set_color_low(form.color_low);
-    model.set_color_high(form.color_high);
-    model.set_purity(form.purity);
-    model.set_coverage(form.coverage);
-    model.set_seed(form.seed);
+    model.set_pattern(controls.pattern);
+    model.set_use_size(!controls.size_auto);
+    model.set_size(controls.size);
+    model.set_color_low(controls.low_nm);
+    model.set_color_high(controls.high_nm);
+    model.set_purity(controls.purity);
+    model.set_coverage(controls.coverage);
+    model.set_seed(seed_to_int(&controls.seed));
 }
 
 /// The Play-of-Color section as it stands.
 fn read_structure(ui: &MainWindow) -> StructureForm {
     let model = ui.global::<StructureParamsModel>();
     StructureForm {
-        enabled: model.get_enabled(),
         kind: model.get_kind(),
-        pattern: model.get_pattern(),
-        use_size: model.get_use_size(),
-        size: model.get_size(),
-        color_low: model.get_color_low(),
-        color_high: model.get_color_high(),
-        purity: model.get_purity(),
-        coverage: model.get_coverage(),
-        seed: model.get_seed(),
+        controls: StructureControls {
+            on: model.get_enabled(),
+            pattern: model.get_pattern(),
+            size_auto: !model.get_use_size(),
+            size: model.get_size(),
+            low_nm: model.get_color_low(),
+            high_nm: model.get_color_high(),
+            purity: model.get_purity(),
+            coverage: model.get_coverage(),
+            seed: seed_from_int(model.get_seed()),
+        },
     }
 }
 
@@ -532,14 +336,39 @@ pub(super) fn push_row(ui: &MainWindow, row: Option<&CustomMaterialRow>) {
 pub(super) fn read_form(ui: &MainWindow) -> PhysicsForm {
     PhysicsForm {
         curves: curves::read_form(ui),
+        curves_filled: curves::read_filled(ui),
         families: rows_of(ui),
         structure: read_structure(ui),
     }
 }
 
-/// Registers the callbacks of the family editor and of the Play-of-Color section.
+/// The ends of the Play-of-Color sliders, those of the shared card.
+const fn structure_ranges() -> StructureRanges {
+    StructureRanges {
+        size_min: SIZE_RANGE.0,
+        size_max: SIZE_RANGE.1,
+        color_min: COLOR_RANGE_NM.0,
+        color_max: COLOR_RANGE_NM.1,
+        color_step: COLOR_RANGE_STEP_NM,
+        purity_min: PURITY_RANGE.0,
+        purity_max: PURITY_RANGE.1,
+        coverage_min: COVERAGE_RANGE.0,
+        coverage_max: COVERAGE_RANGE.1,
+    }
+}
+
+/// Registers the callbacks of the family editor and of the Play-of-Color section, and sets the
+/// ranges of its sliders.
 pub(super) fn setup_callbacks(ui: &MainWindow) {
     let families = ui.global::<InclusionFamiliesModel>();
+    families.set_max_families(i32::try_from(MAX_FAMILIES).unwrap_or(i32::MAX));
+    families.set_add_hint(
+        format!(
+            "Add a family of needles, plates or random needles. A stone holds up to \
+             {MAX_FAMILIES}."
+        )
+        .into(),
+    );
     let weak = ui.as_weak();
     families.on_add_family(move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -574,16 +403,17 @@ pub(super) fn setup_callbacks(ui: &MainWindow) {
             model.set_row_data(i, row);
         }
     });
+    // `Model::iter` registers nothing with the binding that asks, so `dirty` and the notes would
+    // not follow an edit in place.
     families.on_notes(|rows, character_idx| {
-        let rows: Vec<FamilyRow> = rows.iter().collect();
-        SharedString::from(family_notes(&rows, character_idx))
+        family_notes(&tracked_rows(&rows), character_idx).into()
     });
-    families.on_signature(|rows| {
-        let rows: Vec<FamilyRow> = rows.iter().collect();
-        SharedString::from(rows_signature(&rows))
-    });
+    families.on_signature(|rows| rows_signature(&tracked_rows(&rows)).into());
 
     let structure = ui.global::<StructureParamsModel>();
+    let labels: Vec<SharedString> = PATTERN_LABELS.map(SharedString::from).to_vec();
+    structure.set_pattern_labels(ModelRc::new(VecModel::from(labels)));
+    structure.set_ranges(structure_ranges());
     let weak = ui.as_weak();
     structure.on_load_defaults(move |kind| {
         let Some(ui) = weak.upgrade() else { return };
@@ -594,8 +424,9 @@ pub(super) fn setup_callbacks(ui: &MainWindow) {
     let weak = ui.as_weak();
     structure.on_reseed(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let model = ui.global::<StructureParamsModel>();
-        model.set_seed(next_seed(model.get_seed()));
+        let mut form = read_structure(&ui);
+        reseed(&mut form.controls);
+        push_structure(&ui, &form);
     });
 }
 

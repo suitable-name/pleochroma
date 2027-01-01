@@ -121,10 +121,11 @@ impl StonePose {
         let (turn, tilt) = if e == Vec3::ZERO {
             (0.0, 0.0)
         } else {
-            let elevation = e.y.clamp(-1.0, 1.0).asin().to_degrees();
+            // The tilt is the angle from the vertical, `atan2(horizontal, y)`: `90 - asin(y)` of an
+            // eye almost straight above rounds `y` to 1 and loses the whole tilt.
             (
                 e.x.atan2(e.z).to_degrees(),
-                (90.0 - elevation).clamp(0.0, 90.0),
+                e.x.hypot(e.z).atan2(e.y).to_degrees().clamp(0.0, 90.0),
             )
         };
         Self {
@@ -147,8 +148,10 @@ impl StonePose {
         /// Below this horizontal length of the table normal the turn is read as undefined.
         const POLE: f32 = 1e-5;
         let normal = r * Vec3::Y;
-        let tilt = normal.y.clamp(-1.0, 1.0).acos();
         let horizontal = normal.x.hypot(normal.z);
+        // `atan2` of the horizontal length: `acos` of a `y` next to 1 rounds a 0.01 degree tilt
+        // (cos = 0.99999998) to exactly 0.
+        let tilt = horizontal.atan2(normal.y);
         let turn = if horizontal > POLE {
             normal.x.atan2(normal.z)
         } else {
@@ -232,14 +235,36 @@ pub fn pose_stone(
     tools: &[ToolPrimitive],
     traced: &GemMaterial,
 ) -> PosedStone {
+    let (planes, tools) = pose_geometry(pose, planes, tools);
     if pose.is_identity() {
         return PosedStone {
-            planes: planes.to_vec(),
-            tools: tools.to_vec(),
+            planes,
+            tools,
             material: traced.clone(),
             up: Vec3::Y,
             side: Vec3::X,
         };
+    }
+    let r = pose.rotation();
+    PosedStone {
+        planes,
+        tools,
+        material: rotate_material(r, traced),
+        up: r * Vec3::Y,
+        side: r * Vec3::X,
+    }
+}
+
+/// The planes and tools of the stone in `pose`, for a reader that needs no material. With
+/// [`StonePose::is_identity`] they come back unchanged.
+#[must_use]
+pub fn pose_geometry(
+    pose: StonePose,
+    planes: &[GpuFacetPlane],
+    tools: &[ToolPrimitive],
+) -> (Vec<GpuFacetPlane>, Vec<ToolPrimitive>) {
+    if pose.is_identity() {
+        return (planes.to_vec(), tools.to_vec());
     }
     let r = pose.rotation();
     let planes = planes
@@ -261,14 +286,10 @@ pub fn pose_stone(
             ..*t
         })
         .collect();
-    PosedStone {
-        planes,
-        tools,
-        material: rotate_material(r, traced),
-        up: r * Vec3::Y,
-        side: r * Vec3::X,
-    }
+    (planes, tools)
 }
 
+#[cfg(test)]
+mod precision_tests;
 #[cfg(test)]
 mod tests;

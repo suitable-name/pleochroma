@@ -9,6 +9,8 @@ export struct TierRowData {
     // tier's id is its index in the design's tiers; a concave tier's id is the number of
     // flat tiers plus its index among the concave ones (`pleochroma_web_core::rows::resolve_row`).
     index: int,
+    // The tier behind the row (design load, kind, tier id), stable while rows move.
+    identity: string,
     // The tier's code in cutting order (P1, G1, C1, T, ...), the cutting sheet's label.
     code: string,
     // A concave tier (a separate list; not edited on the web yet).
@@ -37,6 +39,9 @@ export struct TierRowData {
     strategy-is-uncertain: bool,
     strategy-detail: string,
     needs-anchor: bool,
+    // The sentence of the row's state, and whether the tier cannot be cut as it stands.
+    state-text: string,
+    problem: bool,
     imported-meet-text: string,
     orbit-status: string,
     orbit-incomplete: bool,
@@ -86,6 +91,8 @@ export global TierTableModel {
     in-out property <bool> select-mode: false;
     in-out property <bool> quick-add-open: false;
     in-out property <bool> steps-open: false;
+    // The Steps panel's Keep Linked tick: every rung after the first follows the first tier.
+    in-out property <bool> steps-linked: false;
     in-out property <bool> warnings-open: false;
 
     // -- Selection -------------------------------------------------------------------------
@@ -96,9 +103,17 @@ export global TierTableModel {
     callback warning-clicked(int);
 
     // -- Row actions -----------------------------------------------------------------------
-    callback commit-angle(int, string);
+    // An angle field's text after a step of `delta` degrees; "" for text that is no plain
+    // number (`pleochroma_editor::slider_ranges::stepped_angle_text`).
+    pure callback stepped-angle-text(string, float) -> string;
+    // The row id a tier identity has now, -1 once the tier is gone.
+    callback row-of-identity(string) -> int;
+    callback commit-angle(int, string) -> bool;
     // (row, delta in degrees)
     callback nudge(int, float);
+    // The multi-select bar's Offset box: moves every ticked tier by the typed degrees, as one
+    // Undo step of its own. True when an angle moved.
+    callback offset-selected(string) -> bool;
     callback remove-tier(int);
     callback duplicate-tier(int);
     // (row, -1 up / +1 down)
@@ -121,8 +136,8 @@ export global TierTableModel {
     callback adopt-all();
     callback adopt-selected();
     callback remove-multi();
-    // (name prefix, start angle, step angle, count, indices, anchor)
-    callback generate-steps(string, string, string, int, string, string);
+    // (name prefix, start angle, step angle, count, indices, anchor, Keep Linked)
+    callback generate-steps(string, string, string, string, string, string, bool);
     // (row, name suffix)
     callback mirror-to-other-block(int, string);
     // (angle, meets kind 0/1/2, meets text, name, indices)

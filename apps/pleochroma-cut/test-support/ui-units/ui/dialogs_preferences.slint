@@ -1,0 +1,24 @@
+import { PreferencesDialog } from "../../../ui/components/preferences_dialog.slint";
+import { PreferencesModel } from "../../../ui/models/preferences.slint";
+import { KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+
+// The Preferences dialog, mounted while `PreferencesModel.dialog_open` is set, over a window that
+// reports every key and wheel turn that gets past it.
+export component PreferencesDialogUnit inherits Window {
+    width: 900px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    callback leaked(string);
+    callback wheeled_behind();
+    KeyboardWatch { at_rest: behind.has-focus; }
+    behind := FocusScope {
+        key-pressed(event) => {
+            // Tab must stay unanswered, as in the app's `ShortcutScope`: an accepted Tab moves no focus.
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            root.leaked(event.text);
+            return accept;
+        }
+        TouchArea { scroll-event(event) => { root.wheeled_behind(); accept } }
+        if PreferencesModel.dialog_open: PreferencesDialog { width: 100%; height: 100%; layer: 430; }
+    }
+}

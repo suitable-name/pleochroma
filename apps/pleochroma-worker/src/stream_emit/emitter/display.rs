@@ -4,9 +4,10 @@
 //! # One denoiser thread per `DisplayOnly` request
 //!
 //! [`DisplayDenoiser::spawn`] starts a thread that first computes the request's guide
-//! buffers ([`generate_guide_buffers_cancellable_geom_with_index`]) from the scene's pose
-//! (`yaw`/`pitch`/`distance`/roll, at the viewer's fixed field of view), planes, tools and
-//! reference index. They are computed once per request and reused for every frame. The
+//! buffers ([`generate_guide_buffers_cancellable_geom_with_index`]) from the scene's camera
+//! (`yaw`/`pitch`/`distance`/roll, at the viewer's fixed field of view), the planes and tools
+//! of the POSED stone (the radiance is traced on the posed stone, so the guides must describe
+//! it) and the reference index. They are computed once per request and reused for every frame. The
 //! thread then turns each submitted merged sum into a picture with the viewer's pipeline
 //! (`denoise_and_tonemap_frame_with_params_into_cancellable` with default filter
 //! parameters, the same bytes as `denoise_and_tonemap_frame`). The denoise runs once per
@@ -48,10 +49,13 @@
 //! If the thread cannot be started or dies, [`DisplayUpdate::Plain`] asks the emitter for
 //! the plain tone-mapped running average instead -- a display frame is never withheld.
 
+use crate::{
+    blocks::thread_start::{SystemThreads, ThreadStarter},
+    render_core::{camera_from_pose, pose::posed_scene},
+};
 use glam::Vec3;
 use pleochroma::{
     geometry::{StoneGeometry, ToolPrimitive, plane::GpuFacetPlane},
-    optics::raytracer::{Camera, DEFAULT_FOV_DEG},
     renderer::{
         denoise::{AtrousDenoiser, AtrousParams},
         frame_denoise::{
@@ -68,12 +72,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
-    thread,
     time::Duration,
 };
 
 /// A finished display picture: the RGBA8 of a merged sum of `samples` samples.
 pub(in crate::stream_emit) struct DisplayPicture {
+    /// The generation of the job the picture was made from (see [`DisplayDenoiser::generation`]).
+    generation: u64,
     /// Samples per pixel in the sum the picture was made from.
     pub(in crate::stream_emit) samples: u32,
     /// `width * height * 4` bytes.
@@ -96,6 +101,11 @@ pub(in crate::stream_emit) enum DisplayUpdate {
 
 /// One merged sum handed to the denoise thread.
 struct Job {
+    /// Which submission this is; the picture made from it carries the same number.
+    generation: u64,
+    /// Raised when a newer picture supersedes this job: the denoise stops at its next cancel
+    /// point and the thread goes on to the next job. Also raised when the request ends.
+    abandon: Arc<AtomicBool>,
     samples: u32,
     sum: Vec<Vec3>,
 }
@@ -119,6 +129,24 @@ struct GuideInputs {
     n_d: f32,
 }
 
+impl GuideInputs {
+    /// The guide inputs of `posed`, a scene already posed (see `posed_scene`).
+    fn of(posed: &SceneState) -> Self {
+        Self {
+            width: posed.width,
+            height: posed.height,
+            yaw: posed.yaw,
+            pitch: posed.pitch,
+            distance: posed.distance,
+            camera_roll: posed.camera_roll,
+            camera_pan: posed.camera_pan,
+            planes: posed.planes.clone(),
+            tools: posed.tools.clone(),
+            n_d: posed.material.dispersion.n_d(),
+        }
+    }
+}
+
 /// One `DisplayOnly` request's denoise thread and its hand-over state (see the module
 /// doc comment).
 pub(in crate::stream_emit) struct DisplayDenoiser {
@@ -133,11 +161,22 @@ pub(in crate::stream_emit) struct DisplayDenoiser {
     gone: bool,
     /// The sum buffer of the last finished job, refilled by the next submission.
     spare_sum: Option<Vec<Vec3>>,
+    /// The number of the newest submission, or of the last abandonment (each bumps it). Only a
+    /// picture of exactly this generation is shown; one made from an older job is dropped.
+    generation: u64,
+    /// The abandon flag of the newest job.
+    abandon: Arc<AtomicBool>,
 }
 
 impl DisplayDenoiser {
     /// Starts the denoise thread for `scene` (it computes the guides first).
     pub(in crate::stream_emit) fn spawn(scene: &SceneState) -> Self {
+        Self::spawn_with(&SystemThreads, scene)
+    }
+
+    /// [`Self::spawn`] with the step that starts the denoise thread given. A refused start
+    /// leaves a denoiser that is gone: its frames go out plain, never un-sent or stuck.
+    fn spawn_with(starter: &impl ThreadStarter, scene: &SceneState) -> Self {
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (picture_tx, pictures) = mpsc::channel::<DisplayPicture>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -152,24 +191,18 @@ impl DisplayDenoiser {
                 dirty: false,
                 gone: true,
                 spare_sum: None,
+                generation: 0,
+                abandon: Arc::new(AtomicBool::new(false)),
             };
         }
-        let inputs = GuideInputs {
-            width: scene.width,
-            height: scene.height,
-            yaw: scene.yaw,
-            pitch: scene.pitch,
-            distance: scene.distance,
-            camera_roll: scene.camera_roll,
-            camera_pan: scene.camera_pan,
-            planes: scene.planes.clone(),
-            tools: scene.tools.clone(),
-            n_d: scene.material.dispersion.n_d(),
-        };
+        // The radiance is traced on the posed stone (a scene travels unposed, see
+        // `render_core::pose`), so the guides describe the same stone: the planes and tools
+        // as posed, not as designed. Built once per request, here.
+        let inputs = GuideInputs::of(&posed_scene(scene));
         let flag = Arc::clone(&cancel);
-        let spawned = thread::Builder::new()
-            .name("display-denoise".to_string())
-            .spawn(move || run(&inputs, &flag, &job_rx, &picture_tx));
+        let spawned = starter.start("display-denoise", move || {
+            run(&inputs, &flag, &job_rx, &picture_tx);
+        });
         if let Err(e) = &spawned {
             tracing::warn!(
                 "display frames go out un-denoised: could not start the denoise thread: {e}"
@@ -183,6 +216,8 @@ impl DisplayDenoiser {
             dirty: false,
             gone: spawned.is_err(),
             spare_sum: None,
+            generation: 0,
+            abandon: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -195,8 +230,19 @@ impl DisplayDenoiser {
         samples_done: u32,
         total: &[Vec3],
     ) -> DisplayUpdate {
-        self.dirty |= fresh;
         let finished = self.try_picture();
+        self.tick_with(finished, fresh, samples_done, total)
+    }
+
+    /// [`Self::tick`] with the finished picture (if any) already taken.
+    fn tick_with(
+        &mut self,
+        finished: Option<DisplayPicture>,
+        fresh: bool,
+        samples_done: u32,
+        total: &[Vec3],
+    ) -> DisplayUpdate {
+        self.dirty |= fresh;
         if self.gone {
             let plain = self.dirty && samples_done > 0;
             self.dirty = false;
@@ -212,8 +258,10 @@ impl DisplayDenoiser {
         finished.map_or(DisplayUpdate::Nothing, DisplayUpdate::Picture)
     }
 
-    /// The final picture: drops whatever is still in flight, submits `total` (`samples`
-    /// samples) and waits for it, calling `heartbeat` every `heartbeat_every` meanwhile.
+    /// The final picture: abandons whatever is still in flight (the thread stops that denoise at
+    /// its next cancel point and its picture, if it still arrives, is dropped), submits `total`
+    /// (`samples` samples) and waits for it, calling `heartbeat` every `heartbeat_every`
+    /// meanwhile.
     /// `Ok(None)` if the thread is gone (the caller sends the plain tone-map).
     ///
     /// # Errors
@@ -226,11 +274,7 @@ impl DisplayDenoiser {
         heartbeat_every: Duration,
         mut heartbeat: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<Vec<u8>>, E> {
-        while self.in_flight {
-            if self.wait(heartbeat_every, &mut heartbeat)?.is_none() {
-                return Ok(None);
-            }
-        }
+        self.abandon_in_flight();
         if samples == 0 || !self.submit(samples, total) {
             return Ok(None);
         }
@@ -244,23 +288,45 @@ impl DisplayDenoiser {
         if self.gone {
             return None;
         }
-        match self.pictures.try_recv() {
-            Ok(picture) => Some(self.receive(picture)),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                self.gone = true;
-                self.in_flight = false;
-                None
+        loop {
+            match self.pictures.try_recv() {
+                Ok(picture) => {
+                    if let Some(current) = self.receive(picture) {
+                        return Some(current);
+                    }
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.gone = true;
+                    self.in_flight = false;
+                    return None;
+                }
             }
         }
     }
 
     /// Books a received picture: no denoise is in flight any more, and its sum buffer is
-    /// kept for the next submission.
-    fn receive(&mut self, mut picture: DisplayPicture) -> DisplayPicture {
+    /// kept for the next submission. A picture of an abandoned job is dropped (`None`): its
+    /// sum buffer is still kept, but nothing else about it is booked.
+    fn receive(&mut self, mut picture: DisplayPicture) -> Option<DisplayPicture> {
+        let spare = std::mem::take(&mut picture.sum);
+        if picture.generation != self.generation {
+            self.spare_sum.get_or_insert(spare);
+            return None;
+        }
         self.in_flight = false;
-        self.spare_sum = Some(std::mem::take(&mut picture.sum));
-        picture
+        self.spare_sum = Some(spare);
+        Some(picture)
+    }
+
+    /// Gives up on the denoise in flight, if any: raises its abandon flag, so the thread stops
+    /// it at its next cancel point, and bumps the generation, so its picture is never shown.
+    fn abandon_in_flight(&mut self) {
+        if self.in_flight {
+            self.abandon.store(true, Ordering::Relaxed);
+            self.generation += 1;
+            self.in_flight = false;
+        }
     }
 
     /// Blocks for the in-flight picture, heartbeating every `every`; `None` once the
@@ -272,7 +338,11 @@ impl DisplayDenoiser {
     ) -> Result<Option<DisplayPicture>, E> {
         loop {
             match self.pictures.recv_timeout(every) {
-                Ok(picture) => return Ok(Some(self.receive(picture))),
+                Ok(picture) => {
+                    if let Some(current) = self.receive(picture) {
+                        return Ok(Some(current));
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => heartbeat()?,
                 Err(RecvTimeoutError::Disconnected) => {
                     self.gone = true;
@@ -293,7 +363,15 @@ impl DisplayDenoiser {
         let mut sum = self.spare_sum.take().unwrap_or_default();
         sum.clear();
         sum.extend_from_slice(total);
-        let job = Job { samples, sum };
+        self.generation += 1;
+        let abandon = Arc::new(AtomicBool::new(false));
+        self.abandon = Arc::clone(&abandon);
+        let job = Job {
+            generation: self.generation,
+            abandon,
+            samples,
+            sum,
+        };
         if self.jobs.send(job).is_err() {
             self.gone = true;
             return false;
@@ -307,6 +385,8 @@ impl Drop for DisplayDenoiser {
     fn drop(&mut self) {
         // The job sender drops right after this, so an idle thread's `recv` ends too.
         self.cancel.store(true, Ordering::Relaxed);
+        // A denoise already running sees only its job's flag.
+        self.abandon.store(true, Ordering::Relaxed);
     }
 }
 
@@ -318,9 +398,15 @@ fn run(
     jobs: &mpsc::Receiver<Job>,
     pictures: &mpsc::Sender<DisplayPicture>,
 ) {
-    let camera = Camera::new(inputs.yaw, inputs.pitch, inputs.distance, DEFAULT_FOV_DEG)
-        .with_roll(inputs.camera_roll)
-        .with_pan(inputs.camera_pan);
+    // A pose that makes no camera has no display picture: the thread ends, as when the guide
+    // pass is cancelled, and the stream carries on with the raw pictures.
+    let Ok(camera) = camera_from_pose(
+        (inputs.yaw, inputs.pitch, inputs.distance),
+        inputs.camera_roll,
+        inputs.camera_pan,
+    ) else {
+        return;
+    };
     let Some(guides) = generate_guide_buffers_cancellable_geom_with_index(
         inputs.width,
         inputs.height,
@@ -339,6 +425,10 @@ fn run(
     while let Ok(job) = jobs.recv() {
         if cancel.load(Ordering::Relaxed) {
             return;
+        }
+        // Superseded before it started: nothing to denoise, on to the next one.
+        if job.abandon.load(Ordering::Relaxed) {
+            continue;
         }
         let mut rgba = vec![0u8; inputs.width as usize * inputs.height as usize * 4];
         let finished = denoise_and_tonemap_frame_with_params_into_cancellable(
@@ -359,13 +449,18 @@ fn run(
             },
             &AtrousParams::default(),
             &mut rgba,
-            cancel,
+            &job.abandon,
         );
         if !finished {
-            // The request is over: nothing of a cancelled denoise is sent.
-            return;
+            // Nothing of a cancelled denoise is sent. When the request is over the thread ends;
+            // a job that was only superseded leaves the thread for the next one.
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            continue;
         }
         let picture = DisplayPicture {
+            generation: job.generation,
             samples: job.samples,
             rgba,
             sum: job.sum,
@@ -377,52 +472,22 @@ fn run(
 }
 
 #[cfg(test)]
+mod abandon_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{materials::GemMaterial, raytracer::LightingPreset},
+        optics::raytracer::{Camera, DEFAULT_FOV_DEG},
         renderer::{
             frame_denoise::denoise_and_tonemap_frame, guide_pass::generate_guide_buffers_with_index,
         },
     };
     use std::convert::Infallible;
 
-    fn scene() -> SceneState {
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width: 12,
-            height: 9,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material: GemMaterial::diamond(),
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: pleochroma_net::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: pleochroma_net::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
-    }
+    /// The frame size of these tests.
+    pub(super) const SIZE: (u32, u32) = (12, 9);
 
-    fn sum(len: usize, scale: f32) -> Vec<Vec3> {
+    pub(super) fn sum(len: usize, scale: f32) -> Vec<Vec3> {
         (0..len)
             .map(|i| Vec3::new((i % 7) as f32, (i % 5) as f32, (i % 3) as f32) * scale)
             .collect()
@@ -432,6 +497,7 @@ mod tests {
     /// the viewer's fov, then `denoise_and_tonemap_frame`.
     fn reference(scene: &SceneState, samples: u32, total: &[Vec3]) -> Vec<u8> {
         let camera = Camera::new(scene.yaw, scene.pitch, scene.distance, DEFAULT_FOV_DEG)
+            .expect("the test scene's camera is valid")
             .with_roll(scene.camera_roll)
             .with_pan(scene.camera_pan);
         let guides = generate_guide_buffers_with_index(
@@ -460,19 +526,23 @@ mod tests {
         )
     }
 
-    /// Ticks (without new samples) until a picture arrives, bounded at 5 s.
+    /// The next picture, once the thread has made it: blocks on the picture channel (no polling,
+    /// no sleeping) and then lets one tick, without new samples, take it. A wait that ends
+    /// without a picture fails the test at once.
     fn next_picture(
         denoiser: &mut DisplayDenoiser,
         samples: u32,
         total: &[Vec3],
     ) -> DisplayPicture {
-        for _ in 0..500 {
-            if let DisplayUpdate::Picture(p) = denoiser.tick(false, samples, total) {
-                return p;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        panic!("no display picture within 5 s");
+        let arrived = denoiser
+            .wait(Duration::from_secs(300), &mut || Err("no picture in 300 s"))
+            .expect("the denoise thread answers")
+            .expect("the thread is alive");
+        let update = denoiser.tick_with(Some(arrived), false, samples, total);
+        let DisplayUpdate::Picture(picture) = update else {
+            panic!("the arrived picture was not handed out");
+        };
+        picture
     }
 
     /// At most one denoise in flight: a tick with new samples while one runs submits
@@ -481,7 +551,7 @@ mod tests {
     /// pipeline for the sum it was made from.
     #[test]
     fn pictures_match_the_viewers_pipeline_and_never_overlap() {
-        let scene = scene();
+        let scene = crate::test_support::scene(SIZE.0, SIZE.1);
         let len = (scene.width * scene.height) as usize;
         let (first, second) = (sum(len, 1.0), sum(len, 3.0));
         let mut denoiser = DisplayDenoiser::spawn(&scene);
@@ -513,10 +583,45 @@ mod tests {
         assert_eq!(final_rgba, reference(&scene, 6, &second));
     }
 
+    /// The radiance is traced on the posed stone, so the guides must come from the
+    /// posed planes. A request with a stone pose gets exactly the viewer's pipeline run on the
+    /// posed scene, and not the picture the as-designed planes would give.
+    #[test]
+    fn display_guides_follow_the_posed_stone_not_the_designed_one() {
+        let mut scene = crate::test_support::scene(24, 18);
+        scene.stone_pose = [60.0, 30.0, 10.0];
+        let posed = posed_scene(&scene).into_owned();
+        let total = sum((scene.width * scene.height) as usize, 1.0);
+        let wanted = reference(&posed, 2, &total);
+        assert_ne!(
+            wanted,
+            reference(&scene, 2, &total),
+            "the pose must change the guides, or this test proves nothing"
+        );
+
+        let mut denoiser = DisplayDenoiser::spawn(&scene);
+        assert!(matches!(
+            denoiser.tick(true, 2, &total),
+            DisplayUpdate::Nothing
+        ));
+        let picture = next_picture(&mut denoiser, 2, &total);
+        assert_eq!(picture.rgba, wanted, "a tick picture uses the posed guides");
+        let final_rgba = denoiser
+            .finish(2, &total, Duration::from_millis(50), || {
+                Ok::<(), Infallible>(())
+            })
+            .unwrap()
+            .expect("the thread is alive");
+        assert_eq!(
+            final_rgba, wanted,
+            "the final picture uses the posed guides"
+        );
+    }
+
     /// Without new samples a tick submits nothing.
     #[test]
     fn a_tick_without_new_samples_submits_nothing() {
-        let scene = scene();
+        let scene = crate::test_support::scene(SIZE.0, SIZE.1);
         let total = sum((scene.width * scene.height) as usize, 1.0);
         let mut denoiser = DisplayDenoiser::spawn(&scene);
         assert!(matches!(
@@ -538,7 +643,7 @@ mod tests {
     /// "already raised" ordering is deterministic enough to assert.
     #[test]
     fn a_raised_cancel_flag_ends_the_thread_without_a_picture() {
-        let scene = scene();
+        let scene = crate::test_support::scene(SIZE.0, SIZE.1);
         let total = sum((scene.width * scene.height) as usize, 1.0);
         let mut denoiser = DisplayDenoiser::spawn(&scene);
         denoiser.cancel.store(true, Ordering::Relaxed);
@@ -547,16 +652,16 @@ mod tests {
             denoiser.tick(true, 2, &total),
             DisplayUpdate::Picture(_)
         ));
-        for _ in 0..500 {
-            assert!(
-                !matches!(denoiser.tick(false, 2, &total), DisplayUpdate::Picture(_)),
-                "a cancelled request produced a picture"
-            );
-            if denoiser.gone {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        // The thread ends without sending: its sender drops, which ends this blocking receive
+        // (a picture would come back as `Ok`).
+        assert!(
+            denoiser.pictures.recv().is_err(),
+            "a cancelled request produced a picture"
+        );
+        assert!(
+            !matches!(denoiser.tick(false, 2, &total), DisplayUpdate::Picture(_)),
+            "a cancelled request produced a picture"
+        );
         assert!(denoiser.gone, "the denoise thread exited");
         assert!(!denoiser.in_flight);
         // The final frame of a cancelled request is the plain tone-map.
@@ -578,7 +683,7 @@ mod tests {
     /// allocation instead of copying into a fresh one.
     #[test]
     fn the_sum_buffer_is_recycled_between_jobs() {
-        let scene = scene();
+        let scene = crate::test_support::scene(SIZE.0, SIZE.1);
         let len = (scene.width * scene.height) as usize;
         let (first, second) = (sum(len, 1.0), sum(len, 3.0));
         let mut denoiser = DisplayDenoiser::spawn(&scene);
@@ -618,9 +723,31 @@ mod tests {
         assert_eq!(spare.as_ptr(), allocation, "the same allocation again");
     }
 
+    /// A denoise thread the system refuses leaves the denoiser gone: fresh samples ask for the
+    /// plain tone-map, nothing is submitted or left in flight, and the final frame reports no
+    /// denoised picture at once (no wait for a thread that never ran).
+    #[test]
+    fn a_refused_denoise_thread_sends_plain_frames_and_hangs_nothing() {
+        let scene = crate::test_support::scene(SIZE.0, SIZE.1);
+        let mut display = DisplayDenoiser::spawn_with(
+            &crate::blocks::thread_start::RefusingThreads::always(),
+            &scene,
+        );
+        assert!(display.gone);
+        let sum = sum((scene.width * scene.height) as usize, 1.0);
+        assert!(matches!(display.tick(true, 4, &sum), DisplayUpdate::Plain));
+        assert!(!display.in_flight, "nothing was submitted");
+        assert_eq!(
+            display
+                .finish(4, &sum, Duration::from_millis(1), || Ok::<(), ()>(()))
+                .unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn ray_display_only_uses_plain_frames_without_starting_a_denoiser() {
-        let mut scene = scene();
+        let mut scene = crate::test_support::scene(SIZE.0, SIZE.1);
         scene.engine.engine = pleochroma::renderer::engine::RenderEngine::RayTraced;
         let mut display = DisplayDenoiser::spawn(&scene);
         assert!(display.gone);

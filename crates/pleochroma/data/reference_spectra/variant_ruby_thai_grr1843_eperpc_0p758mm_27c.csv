@@ -6,7 +6,7 @@
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/corundum/corundum1843_27C.a; downloaded 2026-10-27; wavelengths sorted ascending, duplicate wavelengths dropped, values unchanged
 # caltech_header: Corundum, GRR 1843, SE Asia - obtained in Thailand | 0.758 mm, E perp c, 27 deg C
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech
-# note: R1 color-variants research, Ruby / Thai. Range 390-1101 nm. Baseline offset ~0.05-0.07 A at 650-1100 nm (two-surface Fresnel loss alone would be ~0.07). Bands: Y 414 nm (A 1.61), U 562 nm (A 1.45), transmission minimum 474 nm. No E par c file exists on the server. The 0.787 mm room-temperature file of the same stone (offset 0.217) is caltech_ruby_grr1843_eperpc_0p787mm.csv.
+# note: R1 color-variants research, Ruby / Thai. Range 390-1101 nm. Baseline offset ~0.05-0.07 A at 650-1100 nm (two-surface Fresnel loss alone would be ~0.07). Bands: Y 414 nm (A 1.61), U 562 nm (A 1.45), local absorbance minimum at 474.20 nm (local decadic transmittance maximum). No E par c file exists on the server. The 0.787 mm room-temperature file of the same stone (offset 0.217) is caltech_ruby_grr1843_eperpc_0p787mm.csv.
 lambda_nm,A
 390.33,1.1545
 390.92,1.1554

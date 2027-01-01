@@ -1,5 +1,6 @@
 //! Tests of the run of one step: determinism, diversity, the rating range, cancel, the tried
-//! summary, the one-place rule of the final scoring and "Explore Further".
+//! summary and the one-place rule of the final scoring. "Explore Further" is tested in
+//! `further.rs`.
 //!
 //! The runs are Quick sized on the standard round brilliant, restricted to the two angle families
 //! that every run includes, with two seeds each and no refinement. A run is traced once and shared
@@ -7,23 +8,28 @@
 //! `Blocks` scope ([`probing`]); with `steps = 1` and every later-step number set it is still the
 //! run of one step. No test pins a traced number. The multi-step run is tested in `deep.rs`.
 
-use super::{brilliant, brilliant_base, diamond};
+use super::{
+    assert_adds_up, brilliant, brilliant_base, deep::deep_options, diamond,
+    golden::floating_pentalume, realized::assert_path_numbers,
+};
 use crate::explore::{
     EXPLORE_MODEL_VERSION,
-    gate::check_with,
     score::{FinalScorer, LocalScorer, ScoreFailure},
     search::{
-        ExploreRun, candidate_seed, explore_design_run, explore_design_with, explore_further_run,
-        explore_further_with, extend_chain, run_cache_key, run_cache_key_on,
+        ExploreRun, candidate_seed, explore_design_run, explore_design_with, extend_chain,
+        run_cache_key, run_cache_key_on,
     },
     sense::MeasuredFigures,
     types::{
         ExploreConfig, ExploreHooks, ExploreOptions, ExploreProgress, ExploreResult, ExploreStage,
-        GateRules, GatedStone, MoveFamily, MoveParams, NotTried, Path, PathId, PathStep,
-        RefineScope, ScoredOn,
+        GatedStone, MoveFamily, MoveParams, NotTried, Path, PathId, RefineScope, ScoredOn,
     },
 };
-use pleochroma::{color::metrics::tilt_window_means, optics::materials::GemMaterial};
+use pleochroma::{
+    color::metrics::tilt_window_means,
+    observation::{ObservationReason, ObservationStatus},
+    optics::materials::GemMaterial,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -33,7 +39,7 @@ use std::{
 };
 
 /// The Quick request of the tests: two seeds a family, no refinement, `lanes` lanes.
-fn quick_config(lanes: usize) -> ExploreConfig {
+pub(super) fn quick_config(lanes: usize) -> ExploreConfig {
     let mut config = ExploreConfig::quick(7);
     config.budget.seeds_per_family = 2;
     config.budget.keep_per_family = 1;
@@ -42,7 +48,7 @@ fn quick_config(lanes: usize) -> ExploreConfig {
 }
 
 /// Only the two angle families: M6 and M5 are controls, so they run whatever fired.
-fn quick_options() -> ExploreOptions {
+pub(super) fn quick_options() -> ExploreOptions {
     ExploreOptions {
         families: Some(BTreeSet::from([MoveFamily::Pavilion, MoveFamily::Crown])),
         ..ExploreOptions::default()
@@ -50,7 +56,7 @@ fn quick_options() -> ExploreOptions {
 }
 
 /// No family at all: a run that senses the base and stops.
-fn sensing_only() -> ExploreOptions {
+pub(super) fn sensing_only() -> ExploreOptions {
     ExploreOptions {
         families: Some(BTreeSet::new()),
         ..ExploreOptions::default()
@@ -62,6 +68,7 @@ fn run_quick(lanes: usize) -> ExploreResult {
     explore_design_with(
         &brilliant(),
         &diamond(),
+        None,
         &quick_config(lanes),
         &quick_options(),
         &[],
@@ -70,38 +77,9 @@ fn run_quick(lanes: usize) -> ExploreResult {
 }
 
 /// The shared Quick run on one lane.
-fn quick() -> &'static ExploreResult {
+pub(super) fn quick() -> &'static ExploreResult {
     static RESULT: OnceLock<ExploreResult> = OnceLock::new();
     RESULT.get_or_init(|| run_quick(1))
-}
-
-/// The tried summary of `result` adds up: every seed of a tried family is a gate failure, too
-/// sensitive, the same as an earlier stone, shown or worse, and what is shown is what the paths
-/// hold.
-pub(super) fn assert_adds_up(result: &ExploreResult) {
-    assert_eq!(result.tried.families.len(), MoveFamily::ALL.len());
-    for (entry, family) in result.tried.families.iter().zip(MoveFamily::ALL) {
-        assert_eq!(entry.family, family);
-        if entry.not_tried.is_some() {
-            assert_eq!(entry.seeds, 0, "{family:?} was not tried");
-            continue;
-        }
-        assert_eq!(
-            entry.seeds,
-            entry.gate_failure_count()
-                + entry.too_sensitive
-                + entry.same_as_earlier
-                + entry.worse
-                + entry.shown,
-            "{family:?}"
-        );
-        let held = result
-            .paths
-            .iter()
-            .filter(|path| path.family == family)
-            .count();
-        assert_eq!(entry.shown, held, "{family:?}");
-    }
 }
 
 #[test]
@@ -189,6 +167,7 @@ fn the_rating_range_reaches_the_figures() {
     let wide = explore_design_with(
         &brilliant(),
         &diamond(),
+        None,
         &config,
         &sensing_only(),
         &[],
@@ -203,8 +182,11 @@ fn the_rating_range_reaches_the_figures() {
     );
     assert_eq!(wide.paths, [] as [Path; 0]);
 
-    let narrow_key = run_cache_key(&brilliant(), &diamond(), &quick_config(1), &quick_options());
-    let wide_key = run_cache_key(&brilliant(), &diamond(), &config, &quick_options());
+    let key_of = |config: &ExploreConfig| {
+        run_cache_key(&brilliant(), &diamond(), None, config, &quick_options())
+    };
+    let narrow_key = key_of(&quick_config(1));
+    let wide_key = key_of(&config);
     assert_ne!(narrow_key, wide_key, "the two ranges are two results");
 }
 
@@ -214,25 +196,26 @@ fn the_cache_key_follows_what_changes_the_result() {
     let material = diamond();
     let config = quick_config(1);
     let options = quick_options();
-    let key = run_cache_key(&design, &material, &config, &options);
-    assert_eq!(key, run_cache_key(&design, &material, &config, &options));
+    let key_of = |config: &ExploreConfig, options: &ExploreOptions| {
+        run_cache_key(&design, &material, None, config, options)
+    };
+    let key = key_of(&config, &options);
+    assert_eq!(key, key_of(&config, &options));
     let lanes = quick_config(4);
     assert_eq!(
         key,
-        run_cache_key(&design, &material, &lanes, &options),
+        key_of(&lanes, &options),
         "the lane count changes no result"
     );
     let seeded = ExploreConfig { seed: 8, ..config };
-    assert_ne!(key, run_cache_key(&design, &material, &seeded, &options));
-    assert_ne!(
-        key,
-        run_cache_key(&design, &material, &config, &sensing_only())
-    );
+    assert_ne!(key, key_of(&seeded, &options));
+    assert_ne!(key, key_of(&config, &sensing_only()));
     assert_ne!(
         key,
         run_cache_key_on(
             &design,
             &material,
+            None,
             &config,
             &options,
             &ScoredOn::Worker("server".to_string())
@@ -260,12 +243,18 @@ fn cancelling_at_once_returns_an_empty_stopped_result() {
     let result = explore_design_with(
         &brilliant(),
         &diamond(),
+        None,
         &quick_config(1),
         &quick_options(),
         &[],
         &hooks,
     );
     assert!(result.stopped_early);
+    assert_eq!(
+        result.observations.base,
+        ObservationStatus::Cancelled(ObservationReason::CallerStopped,)
+    );
+    assert_eq!(result.observations.finalist_batches.len(), 0);
     assert_eq!(result.paths, [] as [Path; 0]);
     assert_adds_up(&result);
 }
@@ -287,6 +276,7 @@ fn cancelling_after_the_first_seed_keeps_the_invariants() {
     let result = explore_design_with(
         &brilliant(),
         &diamond(),
+        None,
         &quick_config(1),
         &quick_options(),
         &[],
@@ -318,6 +308,7 @@ fn a_cancel_after_the_final_scores_keeps_every_finished_finalist() {
     let result = explore_design_with(
         &brilliant(),
         &diamond(),
+        None,
         &quick_config(1),
         &quick_options(),
         &[],
@@ -360,7 +351,13 @@ impl FinalScorer for Offline {
 }
 
 /// A scorer that measures on this computer and says it is a render server.
-struct Server;
+enum Server {
+    Complete,
+    Partial,
+    Failed,
+    /// The first stone cannot be measured; the flag says that it was answered.
+    OneInvalid(AtomicBool),
+}
 
 impl FinalScorer for Server {
     fn measure(
@@ -370,7 +367,21 @@ impl FinalScorer for Server {
         tilt_rating_range_deg: u16,
         cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<MeasuredFigures, ScoreFailure> {
-        LocalScorer.measure(stone, material, tilt_rating_range_deg, cancel)
+        if matches!(self, Self::Failed) {
+            return Err(ScoreFailure::Observation(ObservationStatus::Failed(
+                ObservationReason::SolverFailed,
+            )));
+        }
+        if let Self::OneInvalid(answered) = self
+            && !answered.swap(true, Ordering::Relaxed)
+        {
+            return Err(ScoreFailure::InvalidStone);
+        }
+        let mut measured = LocalScorer.measure(stone, material, tilt_rating_range_deg, cancel)?;
+        if matches!(self, Self::Partial) {
+            measured.tilt.axes[0].measured = false;
+        }
+        Ok(measured)
     }
 
     fn place(&self) -> ScoredOn {
@@ -405,6 +416,7 @@ fn a_scorer_that_is_unavailable_makes_the_whole_final_stage_local() {
             extra: &[],
             hooks: &hooks,
             scorer: &offline,
+            specific_gravity: None,
         },
     );
     assert!(
@@ -413,7 +425,21 @@ fn a_scorer_that_is_unavailable_makes_the_whole_final_stage_local() {
     );
     assert_eq!(offline.gave_up.load(Ordering::Relaxed), 1, "given up once");
     assert_eq!(result.scored_on, ScoredOn::ThisComputer);
-    assert_eq!(&result, quick(), "the local stage is the local run");
+    let batches = &result.observations.finalist_batches;
+    assert_eq!(batches.len(), 2);
+    assert!(
+        batches[0]
+            .statuses
+            .contains(&ObservationStatus::Unavailable(
+                ObservationReason::ScorerUnavailable,
+            ))
+    );
+    let mut expected = quick().clone();
+    expected
+        .observations
+        .finalist_batches
+        .insert(0, batches[0].clone());
+    assert_eq!(result, expected, "the local stage is the local run");
     let restarts: Vec<usize> = log
         .lock()
         .expect("the log is not poisoned")
@@ -425,11 +451,10 @@ fn a_scorer_that_is_unavailable_makes_the_whole_final_stage_local() {
     assert_eq!(restarts[0], restarts[1], "of the same total");
 }
 
-#[test]
-fn a_scorer_that_answers_decides_where_the_run_was_scored() {
+fn run_with_server(server: &Server) -> ExploreResult {
     let config = quick_config(1);
     let options = quick_options();
-    let result = explore_design_run(
+    explore_design_run(
         &brilliant(),
         &diamond(),
         &ExploreRun {
@@ -437,131 +462,70 @@ fn a_scorer_that_answers_decides_where_the_run_was_scored() {
             options: &options,
             extra: &[],
             hooks: &ExploreHooks::none(),
-            scorer: &Server,
+            scorer: server,
+            specific_gravity: None,
         },
-    );
+    )
+}
+
+#[test]
+fn a_scorer_that_answers_decides_where_the_run_was_scored() {
     let mut expected = quick().clone();
-    expected.scored_on = ScoredOn::Worker("server".to_string());
+    expected.scored_on = Server::Complete.place();
+    for batch in &mut expected.observations.finalist_batches {
+        batch.scored_on = expected.scored_on.clone();
+    }
+    assert_eq!(run_with_server(&Server::Complete), expected);
+}
+
+#[test]
+fn an_incomplete_remote_finalist_is_reported_and_rescored_locally() {
+    let result = run_with_server(&Server::Partial);
+    let batches = &result.observations.finalist_batches;
+    assert_eq!(batches.len(), 2);
+    assert!(batches[0].statuses.contains(&ObservationStatus::Estimated(
+        ObservationReason::PartialCoverage,
+    )));
+    let mut expected = quick().clone();
+    expected
+        .observations
+        .finalist_batches
+        .insert(0, batches[0].clone());
     assert_eq!(result, expected);
 }
 
-/// A path of an earlier run: the brilliant itself, with the figures of the run's base.
-fn stored_path(earlier: &ExploreResult) -> Path {
-    let gated = check_with(
-        &brilliant_base(),
-        &brilliant(),
-        MoveFamily::Pavilion,
-        GateRules::default(),
-    )
-    .expect("a design passes the gate against itself");
-    let mut params = MoveParams::new(MoveFamily::Pavilion);
-    params.ordinal = 3;
-    Path {
-        id: PathId(7),
-        parent: None,
-        family: MoveFamily::Pavilion,
-        params: params.clone(),
-        chain: vec![params.clone()],
-        steps: vec![PathStep {
-            family: MoveFamily::Pavilion,
-            params,
-            design: brilliant(),
-            utility: 0.1,
-            full_figures: true,
-            figures: Some(earlier.base.figures.clone()),
-        }],
-        design: brilliant(),
-        addresses: crate::explore::types::WeaknessKind::ViewerReflection,
-        figures: earlier.base.figures.clone(),
-        base_figures: earlier.base.figures.clone(),
-        gated,
-        utility: 0.1,
-        costs: Vec::new(),
-    }
-}
-
 #[test]
-fn explore_further_needs_a_path_of_the_earlier_result() {
-    let earlier = quick();
-    let missing = explore_further_with(
-        earlier,
-        PathId(999),
-        &diamond(),
-        &quick_config(1),
-        &sensing_only(),
-        &[],
-        &ExploreHooks::none(),
+fn a_stone_that_cannot_be_measured_drops_out_and_the_server_stays() {
+    let result = run_with_server(&Server::OneInvalid(AtomicBool::new(false)));
+    assert_eq!(result.scored_on, ScoredOn::Worker("server".into()));
+    assert!(!result.stopped_early);
+    let batches = &result.observations.finalist_batches;
+    assert_eq!(batches.len(), 1);
+    let invalid = ObservationStatus::Failed(ObservationReason::InvalidInput);
+    let statuses = &batches[0].statuses;
+    assert_eq!(statuses.iter().filter(|status| **status == invalid).count(), 1);
+    assert!(
+        statuses
+            .iter()
+            .all(|status| *status == invalid || *status == ObservationStatus::Measured)
     );
-    assert!(missing.is_none());
 }
 
 #[test]
-fn explore_further_takes_its_weaknesses_from_the_stored_figures() {
-    let mut earlier = quick().clone();
-    let path = stored_path(&earlier);
-    earlier.paths = vec![path.clone()];
-    let result = explore_further_with(
-        &earlier,
-        path.id,
-        &diamond(),
-        &quick_config(1),
-        &sensing_only(),
-        &[],
-        &ExploreHooks::none(),
-    )
-    .expect("the path is in the earlier result");
-    assert_eq!(
-        result.base.figures, path.figures,
-        "stage 1 traces nothing the path already holds"
+fn explicitly_failed_finalists_are_reported_and_never_ranked() {
+    let result = run_with_server(&Server::Failed);
+    assert_eq!(result.paths.len(), 0);
+    assert!(!result.stopped_early);
+    assert_eq!(result.observations.base, ObservationStatus::Measured);
+    let batches = &result.observations.finalist_batches;
+    assert_eq!(batches.len(), 1);
+    let statuses = &batches[0].statuses;
+    assert_ne!(statuses.len(), 0);
+    assert!(
+        statuses.iter().all(|status| {
+            *status == ObservationStatus::Failed(ObservationReason::SolverFailed)
+        })
     );
-    assert_eq!(result.weaknesses, quick().weaknesses);
-    assert_eq!(result.tilt_rating_range_deg, 30);
-    assert_adds_up(&result);
-
-    // A wider range traces the missing profile entries; the rest of the figures stand.
-    let wide = explore_further_with(
-        &earlier,
-        path.id,
-        &diamond(),
-        &quick_config(1).with_tilt_rating_range(90),
-        &sensing_only(),
-        &[],
-        &ExploreHooks::none(),
-    )
-    .expect("the path is in the earlier result");
-    assert_eq!(wide.base.figures.tilt.max_tilt_deg, 90);
-    assert_eq!(wide.base.figures.tilt_rating_range_deg, 90);
-    assert_eq!(wide.base.figures.pattern, path.figures.pattern);
-    assert_eq!(wide.base.figures.table_up, path.figures.table_up);
-}
-
-#[test]
-fn explore_further_runs_keep_the_chain_of_their_parent() {
-    let mut earlier = quick().clone();
-    let path = stored_path(&earlier);
-    earlier.paths = vec![path.clone()];
-    let config = quick_config(1);
-    let options = quick_options();
-    let result = explore_further_run(
-        &earlier,
-        path.id,
-        &diamond(),
-        &ExploreRun {
-            config: &config,
-            options: &options,
-            extra: &[],
-            hooks: &ExploreHooks::none(),
-            scorer: &LocalScorer,
-        },
-    )
-    .expect("the path is in the earlier result");
-    assert_adds_up(&result);
-    for next in &result.paths {
-        assert_eq!(next.parent, Some(path.id));
-        assert_eq!(next.chain.len(), path.chain.len() + 1);
-        assert_eq!(next.chain[..path.chain.len()], path.chain[..]);
-        assert_eq!(next.chain.last(), Some(&next.params));
-    }
 }
 
 #[test]
@@ -594,6 +558,7 @@ fn run_probing_with(lanes: usize, hooks: &ExploreHooks<'_>) -> ExploreResult {
     explore_design_with(
         &brilliant(),
         &diamond(),
+        None,
         &probing_config(lanes),
         &quick_options(),
         &[],
@@ -610,6 +575,28 @@ fn run_probing(lanes: usize) -> ExploreResult {
 fn probing() -> &'static ExploreResult {
     static RESULT: OnceLock<ExploreResult> = OnceLock::new();
     RESULT.get_or_init(|| run_probing(1))
+}
+
+#[test]
+fn the_numbers_of_a_path_are_read_from_its_design() {
+    assert_path_numbers(&brilliant(), probing());
+    // The brilliant only tries the angle controls. Try adding a tier on the sapphire too.
+    let design = floating_pentalume();
+    let mut config = probing_config(1);
+    config.budget.seeds_per_family = ExploreConfig::quick(7).budget.seeds_per_family;
+    let result = explore_design_with(
+        &design,
+        &GemMaterial::by_name("Sapphire").expect("sapphire is built in"),
+        None,
+        &config,
+        &deep_options(),
+        &[],
+        &ExploreHooks::none(),
+    );
+    assert!(
+        assert_path_numbers(&design, &result) > 0,
+        "a culet is shown"
+    );
 }
 
 #[test]
@@ -676,6 +663,7 @@ fn a_run_of_one_step_with_probes_is_the_single_step_run() {
     let result = explore_design_with(
         &brilliant(),
         &diamond(),
+        None,
         &config,
         &quick_options(),
         &[],

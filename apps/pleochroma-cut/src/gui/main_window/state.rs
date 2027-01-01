@@ -1,18 +1,20 @@
 //! The window's shared state: the design library, the Solid viewport's handles, the
 //! persisted settings and the background render thread with its UI-thread receivers.
 
-use super::{remember_library_path, resolve_db_path};
+use super::custom_catalog::{CustomCatalog, publish_custom_catalog, read_custom_catalog};
+use crate::gui::messages::MessageKind;
+use crate::settings::persist::SaveNews;
 use crate::{
-    MainWindow, RemoteWorkerModel, SolidPreviewModel, TiltModel, ViewportModel,
-    bridge::render_thread::{GPU_PREPARING_STATUS, RenderContext, spawn_render_thread},
+    LibrarySessionModel, MainWindow, RemoteWorkerModel, ViewportModel,
+    bridge::render_thread::{
+        GPU_PREPARING_STATUS, RenderContext, ViewFigures, newest_only, spawn_render_thread,
+    },
     gui::{
-        custom_material_startup::initial_custom_materials_and_specific_gravity,
-        editor_layout,
-        optics::curve_path::tilt_curve_path,
         remote::refresh_remote_ui,
+        rough_colour::store::prune_orphans,
         show_toast,
         solid_preview::{
-            diagram_wiring::{self, DiagramFacetOwners, DiagramHoverText, DiagramPick},
+            diagram_wiring::{self, DiagramShown},
             preview_state::{
                 DEFAULT_MESH_BOUNDING_RADIUS, FacetOwners, FrameGeometry, PickBuffer,
                 SolidLastSolved, SolidPreviewState,
@@ -20,22 +22,17 @@ use crate::{
         },
         solid_sink::SlintSolidSink,
         startup_settings::{
-            apply_loaded_settings, refresh_lighting_preset_options, refresh_material_options,
+            OwnMaterialsAtStart, apply_loaded_settings, refresh_lighting_preset_options,
+            stores_fallback,
         },
     },
-    settings::{self, SettingsPersister},
+    settings::{self, SettingsPersister, model::normalization::Corrections},
 };
-use pleochroma::{
-    color::metrics::{AsetAreaShares, GemOpticalMetrics},
-    geometry::plane::GpuFacetPlane,
-};
-use pleochroma_vault::db::sqlite::{Database, LibraryTooNew};
+use pleochroma::color::metrics::{AsetAreaShares, GemOpticalMetrics};
+use pleochroma_editor::figure_limits::{EXTINCTION_FLAG_PCT, WINDOWING_FLAG_PCT};
+use pleochroma_vault::db::sqlite::Database;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use std::sync::{Arc, Mutex};
-
-/// The path tracer's or the solid worker's last-published plane arrangement, compared by
-/// `Arc` pointer identity.
-type ActivePlanes = Arc<Mutex<Option<Arc<Vec<GpuFacetPlane>>>>>;
+use std::sync::{Arc, Mutex, Weak};
 
 /// The Solid viewport's shared handles, created together by [`create_solid_view`] and
 /// handed to the callbacks that read or write them.
@@ -45,88 +42,20 @@ pub(super) struct SolidView {
     /// The most-recent-resolved-mast cache.
     pub(super) last_solved: SolidLastSolved,
     /// The Solid view's facet id -> hover-text table.
-    pub(super) hover_text: Arc<Mutex<Vec<String>>>,
+    pub(super) hover_text: Arc<Mutex<Arc<Vec<String>>>>,
     /// The Solid view's facet id -> owning flat and concave tier tables.
-    pub(super) facet_owners: Arc<Mutex<FacetOwners>>,
+    pub(super) facet_owners: Arc<Mutex<Arc<FacetOwners>>>,
     /// The frame on screen's mesh geometry, camera pose and raster size.
     pub(super) geometry: Arc<Mutex<Option<FrameGeometry>>>,
-    /// The solid worker's own last-published plane arrangement.
-    active_planes: ActivePlanes,
-    /// The path tracer's own last-published plane arrangement.
-    trace_active_planes: ActivePlanes,
     /// The current solid's own bounding radius.
     pub(super) mesh_bounding_radius: Arc<Mutex<f64>>,
     /// The Design picture's solid-inspection preview controller.
     pub(super) preview_state: Arc<SolidPreviewState>,
 }
 
-/// Opens the on-disk design library, or -- when that fails -- a throwaway in-memory one.
-///
-/// Runs on the UI thread before `show()`: the `Arc<Mutex<Database>>` it returns is a
-/// constructor argument of every callback group wired in `build_main_window`. Only the open
-/// itself (pragmas and the create-if-missing/migration pass) runs here; the library list,
-/// filter options, tags and counts load on a worker.
-///
-/// # Errors
-///
-/// Returns an error only when the in-memory fallback fails to open too.
-pub(super) fn open_design_library(ui: &MainWindow) -> anyhow::Result<Arc<Mutex<Database>>> {
-    // If the on-disk database cannot be opened (locked, corrupt, unwritable folder), fall back
-    // to an in-memory one rather than panicking: `Database::new` runs the same schema and
-    // migration chain on `:memory:`, so the library works, just unsaved. The error toast stays
-    // until dismissed, because a status-bar message could be missed.
-    let db_path = resolve_db_path();
-    // A first start creates the library, and its per-user folder may not exist yet.
-    if let Some(dir) = std::path::Path::new(&db_path)
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        && let Err(e) = std::fs::create_dir_all(dir)
-    {
-        tracing::warn!("could not create the library folder {}: {e}", dir.display());
-    }
-    let db = match Database::new(Some(&db_path)) {
-        Ok(db_inst) => {
-            // Read-only connections go to the file this handle opened, whatever the start asked for.
-            remember_library_path(db_inst.path().map(str::to_owned));
-            Arc::new(Mutex::new(db_inst))
-        }
-        Err(e) => {
-            match Database::new(Some(":memory:")) {
-                Ok(memory_db) => {
-                    // The temporary library has no file, so no read-only connection goes to the
-                    // library file: reads go through the shared handle.
-                    remember_library_path(memory_db.path().map(str::to_owned));
-                    // A library written by a newer Pleochroma is named as that, with what to do.
-                    let reason = e.downcast_ref::<LibraryTooNew>().map_or_else(
-                        || format!("Could not open the design library at {db_path} ({e})"),
-                        |too_new| format!("{too_new} ({db_path})"),
-                    );
-                    show_toast(
-                        ui,
-                        &format!(
-                            "{reason} -- running in a temporary, unsaved library for this \
-                             session."
-                        ),
-                        "error",
-                    );
-                    Arc::new(Mutex::new(memory_db))
-                }
-                Err(memory_err) => {
-                    // Both the real database AND an in-memory SQLite connection
-                    // failed to open -- SQLite itself is unusable in this process
-                    // (e.g. no SQLite support compiled in, or the process is out of
-                    // memory). There is no further degraded mode to fall back to, so
-                    // report both errors and bail out of window construction instead
-                    // of panicking.
-                    return Err(anyhow::anyhow!(
-                        "failed to open design library at {db_path:?} ({e}), and the \
-                         in-memory fallback database also failed to open ({memory_err})"
-                    ));
-                }
-            }
-        }
-    };
-    Ok(db)
+/// What background readers can reopen, taken from the handle that actually opened.
+pub(super) fn library_path_to_remember(db: &Database) -> Option<String> {
+    db.path().map(str::to_owned)
 }
 
 /// Creates the Solid viewport's shared handles and its preview controller, and wires the
@@ -144,25 +73,14 @@ pub(super) fn create_solid_view(
     // shared handles, so the sink can write them from the worker's callback.
     let solid_pick: Arc<Mutex<Option<PickBuffer>>> = Arc::new(Mutex::new(None));
     let solid_last_solved: SolidLastSolved = Arc::new(Mutex::new(None));
-    // Diagram mode's own pick buffer and hover and tier tables, kept apart from the Solid
-    // view's (see `SlintSolidSink`).
-    let diagram_pick: DiagramPick = Arc::new(Mutex::new(None));
-    // The index wheel's tooth pick buffer (see `SlintSolidSink::diagram_tooth_pick`).
-    let diagram_tooth_pick: DiagramPick = Arc::new(Mutex::new(None));
-    // Which panel painted each diagram pixel, read by the double-click that enlarges a panel.
-    let diagram_panel_pick: DiagramPick = Arc::new(Mutex::new(None));
-    let diagram_hover_text: DiagramHoverText = Arc::new(Mutex::new(None));
-    let diagram_facet_owners: DiagramFacetOwners = Arc::new(Mutex::new(None));
+    // Diagram mode's own diagram on screen (its facet, tooth and panel answers with the labels
+    // and owners of the same stone), kept apart from the Solid view's (see `SlintSolidSink`).
+    let diagram_shown: DiagramShown = Arc::new(Mutex::new(None));
     // The Solid view's facet id -> hover-text and owning-tier tables, from every frame. Read by
     // the hover and click callbacks in `gui::editor::callbacks::tier_actions::solid_picking`
     // through `SolidPickState`.
-    let solid_hover_text: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let solid_facet_owners: Arc<Mutex<FacetOwners>> = Arc::new(Mutex::new(FacetOwners::default()));
-    // The path tracer's and the solid worker's last-published plane arrangements, compared by
-    // `Arc` identity (see `planes_generations_match`). The render thread's frame-push closure
-    // also writes `trace_active_planes`.
-    let solid_active_planes: ActivePlanes = Arc::new(Mutex::new(None));
-    let trace_active_planes: ActivePlanes = Arc::new(Mutex::new(None));
+    let solid_hover_text: Arc<Mutex<Arc<Vec<String>>>> = Arc::default();
+    let solid_facet_owners: Arc<Mutex<Arc<FacetOwners>>> = Arc::default();
     // The current solid's bounding radius, written by each frame (`SlintSolidSink::apply`) and
     // read by the camera's orbit-zoom clamp and "Fit" pose. Starts at the frame fallback.
     let mesh_bounding_radius: Arc<Mutex<f64>> = Arc::new(Mutex::new(DEFAULT_MESH_BOUNDING_RADIUS));
@@ -178,169 +96,218 @@ pub(super) fn create_solid_view(
         ui: ui.as_weak(),
         pick: Arc::clone(&solid_pick),
         last_solved: Arc::clone(&solid_last_solved),
-        diagram_pick: Arc::clone(&diagram_pick),
-        diagram_tooth_pick: Arc::clone(&diagram_tooth_pick),
-        diagram_panel_pick: Arc::clone(&diagram_panel_pick),
-        diagram_hover_text: Arc::clone(&diagram_hover_text),
-        diagram_facet_owners: Arc::clone(&diagram_facet_owners),
+        diagram: Arc::clone(&diagram_shown),
         hover_text: Arc::clone(&solid_hover_text),
         facet_owners: Arc::clone(&solid_facet_owners),
         render_ctx: Arc::clone(render_ctx),
-        solid_active_planes: Arc::clone(&solid_active_planes),
-        trace_active_planes: Arc::clone(&trace_active_planes),
         mesh_bounding_radius: Arc::clone(&mesh_bounding_radius),
         geometry: Arc::clone(&solid_geometry),
     }));
     *sink_preview_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&solid_preview_state);
+    // The pointer is mapped onto the raster of the frame the sink last stored.
+    solid_preview_state.attach_frame_geometry(Arc::clone(&solid_geometry));
     // Diagram mode's hover and click callbacks. Unlike the Solid view's, they need no
     // `gui::editor` access (see `solid_preview::diagram_wiring`); they drive
     // `SolidPreviewState::request_facet_overlay`.
     diagram_wiring::setup_diagram_hover_and_click_callbacks(
         ui,
-        &diagram_pick,
-        &diagram_tooth_pick,
-        &diagram_hover_text,
-        &diagram_facet_owners,
+        &diagram_shown,
         &solid_preview_state,
     );
     // Double-click on a diagram panel: enlarge it, or go back to all three.
-    diagram_wiring::setup_diagram_double_click_callback(ui, &diagram_panel_pick);
+    diagram_wiring::setup_diagram_double_click_callback(ui, &diagram_shown);
     SolidView {
         pick: solid_pick,
         last_solved: solid_last_solved,
         hover_text: solid_hover_text,
         facet_owners: solid_facet_owners,
         geometry: solid_geometry,
-        active_planes: solid_active_planes,
-        trace_active_planes,
         mesh_bounding_radius,
         preview_state: solid_preview_state,
     }
 }
 
 /// Loads the custom gemstone materials from the library into the render context and the
-/// material picker.
+/// material picker, drops the side rows whose owner is gone, and says what could not be read.
 pub(super) fn apply_custom_materials(
     ui: &MainWindow,
     db: &Arc<Mutex<Database>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
-) {
-    // `pleochroma-vault` returns plain `CustomMaterialRow`s (it does not depend on
-    // `pleochroma`), so they are converted to `GemMaterial` here.
-    //
-    // Synchronous: `load_settings` checks the persisted material choice against
+) -> OwnMaterialsAtStart {
+    // Synchronous: `apply_loaded_settings` looks the stored material choice up in
     // `RenderContext::custom_materials`, so the rows must be in first. The library list and
     // filter options load on a worker instead (`load_filter_options_and_initial_list`).
-    let custom_material_rows = db
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_custom_materials()
-        .unwrap_or_default();
-    let (initial_custom_mats, initial_custom_sg) =
-        initial_custom_materials_and_specific_gravity(&custom_material_rows);
-    // Drop the zoning rows of owners that are gone, then put the stored zones back on the
-    // materials that have them, so every later `resolve_material` returns a zoned material. A
-    // relative-to-stone material is scaled to the stone width (`SettingsModel.stone_width_mm`,
-    // `0` = the default at start-up); `material_zones::stone_width_applied` re-scales it when
-    // the width changes.
-    let initial_custom_mats = {
-        crate::gui::rough_colour::material_zones::register_vault(db);
-        let mut materials = initial_custom_mats;
-        let width_mm = f64::from(ui.global::<crate::SettingsModel>().get_stone_width_mm());
-        let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Err(error) = crate::gui::rough_colour::store::prune_orphans(&guard) {
-            tracing::warn!("Rough colour: orphaned rows were not pruned: {error:#}");
-        }
-        let report = crate::gui::rough_colour::store::attach_zoning_reporting(
-            &guard,
-            &mut materials,
-            width_mm,
-        );
-        drop(guard);
-        // A damaged zone row leaves its material in the base colour: say so (the first one).
-        if let Some((name, sentence)) = report.skipped.first() {
-            let text = if name.is_empty() {
-                sentence.clone()
-            } else {
-                format!(
-                    "The zones of '{name}' could not be read; it renders in its base color. \
-                     ({sentence})"
-                )
-            };
-            show_toast(ui, &text, "warning");
-        }
-        materials
-    };
-    {
-        let mut ctx = RenderContext::lock(render_ctx);
-        ctx.custom_materials = Arc::new(initial_custom_mats.clone());
-        ctx.custom_material_specific_gravity = Arc::new(initial_custom_sg);
-        ctx.custom_material_gem_data = Arc::new(
-            crate::gui::custom_material_startup::initial_custom_gem_data(&custom_material_rows),
-        );
-        ctx.custom_material_physics = Arc::new(
-            crate::gui::optics::crystal_optics::custom_material_physics_from_rows(
-                &custom_material_rows,
-            ),
-        );
-        ctx.custom_material_fluorescence = Arc::new(
-            crate::gui::optics::crystal_optics::custom_material_fluorescence_from_rows(
-                &custom_material_rows,
-            ),
-        );
+    crate::gui::rough_colour::material_zones::register_vault(db);
+    // A relative-to-stone material is scaled to the width of the stone on the picture (0 at
+    // start-up: the default); publishing sizes the list for the render context's width, and
+    // `material_zones::size_relative_materials` does so again when the width changes.
+    let width_mm = f64::from(crate::gui::render::stone_width::shown_width(render_ctx));
+    let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(error) = prune_orphans(&guard) {
+        tracing::warn!("Rough color: orphaned rows were not pruned: {error:#}");
     }
-    refresh_material_options(ui, &initial_custom_mats);
+    let read = read_custom_catalog(&guard, width_mm);
+    drop(guard);
+    let (catalog, own, failure) = match read {
+        Ok(catalog) => {
+            let own = OwnMaterialsAtStart {
+                read_failed: false,
+                damaged: catalog.damaged.clone(),
+            };
+            (catalog, own, None)
+        }
+        Err(error) => {
+            tracing::warn!("The own materials could not be read: {error:#}");
+            let own = OwnMaterialsAtStart {
+                read_failed: true,
+                damaged: Vec::new(),
+            };
+            let said = format!(
+                "Your own materials could not be read: {error:#}. They are missing from the \
+                 lists until the next start."
+            );
+            // The empty catalog is published too: until then the picker holds no material.
+            (CustomCatalog::default(), own, Some(said))
+        }
+    };
+    let embedded = crate::gui::editor::native_io::embedded_material_aliases();
+    publish_custom_catalog(ui, render_ctx, &embedded, catalog);
+    if let Some(said) = failure {
+        show_toast(ui, &said, MessageKind::Error);
+    }
+    own
 }
 
-/// Loads the persisted settings, applies them to the render context and the UI, and
-/// starts the debounced background writer every settings-changing callback feeds.
-pub(super) fn load_settings(
+/// Loads the persisted settings and starts the debounced settings writer.
+pub(super) fn load_settings(ui: &MainWindow) -> anyhow::Result<Arc<SettingsPersister>> {
+    let settings_path = settings::store::default_settings_path();
+    // Copies the legacy settings only into an absent destination before classifying it.
+    settings::store::migrate_legacy_settings_if_needed(&settings_path);
+    let (settings_store, outcome, corrections) =
+        SettingsPersister::load_for_session(settings_path.clone())
+            .map_err(|error| anyhow::anyhow!("Could not start the settings writer: {error}"))?;
+    let settings_store = Arc::new(settings_store);
+    if let Some(notice) = corrections_notice(&corrections) {
+        ui.global::<crate::SettingsRecoveryModel>()
+            .set_corrections(notice.into());
+    }
+    SettingsPersister::install_for_this_thread(&settings_store);
+    // A save that fails (a read-only folder, a full disk) or holds something back is shown,
+    // not only logged.
+    let notice = super::settings_recovery::RecoveryNotice::new(settings_path);
+    let failures = ui.as_weak();
+    let told = notice.clone();
+    // Weak: the writer keeps the handler, so a strong handle would keep it alive for ever.
+    let persister = Arc::downgrade(&settings_store);
+    settings_store.set_news_handler(move |news| {
+        let notice = told.clone();
+        let persister = persister.clone();
+        let _ = failures.upgrade_in_event_loop(move |ui| {
+            show_save_news(&ui, &news, &notice, &persister);
+        });
+    });
+    super::settings_recovery::wire(ui, &settings_store, notice, outcome);
+    Ok(settings_store)
+}
+
+/// The text and kind of the message for what a save had to tell; `None` for the news that the
+/// recovery notice shows.
+fn save_news_message(news: &SaveNews) -> Option<(&str, MessageKind)> {
+    match news {
+        SaveNews::Failed(sentence) => Some((sentence, MessageKind::Error)),
+        SaveNews::NotAsAsked(sentence) => Some((sentence, MessageKind::Warning)),
+        SaveNews::Stopped => Some((
+            "Settings are no longer saved. Save your design and restart Pleochroma Cut.",
+            MessageKind::Error,
+        )),
+        SaveNews::NeedsRecovery | SaveNews::Resumed => None,
+    }
+}
+
+fn show_save_news(
+    ui: &MainWindow,
+    news: &SaveNews,
+    notice: &super::settings_recovery::RecoveryNotice,
+    settings: &Weak<SettingsPersister>,
+) {
+    match news {
+        SaveNews::NeedsRecovery => {
+            if let Some(settings) = settings.upgrade() {
+                notice.needs_recovery(ui, &settings);
+            }
+        }
+        SaveNews::Resumed => super::settings_recovery::resumed(ui),
+        SaveNews::Failed(_) | SaveNews::NotAsAsked(_) | SaveNews::Stopped => {
+            if let Some((text, kind)) = save_news_message(news) {
+                show_toast(ui, text, kind);
+            }
+        }
+    }
+}
+
+/// What the start says about the settings: the values that use their defaults, the copy of
+/// the file as it was and the adjusted values, then each further sentence on a line of its
+/// own. `None` when there is nothing to say.
+fn corrections_notice(corrections: &Corrections) -> Option<String> {
+    let mut sentences = Vec::new();
+    if !corrections.unread().is_empty() {
+        sentences.push(format!(
+            "These settings could not be read and use their defaults: {}.",
+            name_list(corrections.unread())
+        ));
+    }
+    if let Some(path) = corrections.original() {
+        sentences.push(format!("The original file is kept as {}.", path.display()));
+    }
+    if !corrections.adjusted().is_empty() {
+        sentences.push(format!(
+            "Adjusted settings: {}.",
+            name_list(corrections.adjusted())
+        ));
+    }
+    let mut lines = Vec::new();
+    if !sentences.is_empty() {
+        lines.push(sentences.join(" "));
+    }
+    lines.extend_from_slice(corrections.sentences());
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The first eight names, and how many more there are.
+fn name_list(names: &[String]) -> String {
+    let shown = names.len().min(8);
+    let mut list = names[..shown].join(", ");
+    if shown < names.len() {
+        use std::fmt::Write as _;
+        let _ = write!(list, ", and {} more", names.len() - shown);
+    }
+    list
+}
+
+pub(super) fn apply_settings(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
-) -> Arc<SettingsPersister> {
-    // Settings and lighting presets. A missing, unreadable or corrupt file yields the defaults.
-    // The values are applied to `render_ctx` and the UI before the render thread starts, then
-    // handed to the debounced background writer that every settings-changing callback feeds.
-    let settings_path = settings::store::default_settings_path();
-    // Copies a legacy settings file into place when none exists yet. Must run before
-    // `load_with_outcome` reads `settings_path` (see `migrate_legacy_settings_if_needed`).
-    settings::store::migrate_legacy_settings_if_needed(&settings_path);
-    let (loaded_settings, settings_load_outcome) =
-        settings::store::load_with_outcome(&settings_path);
-    // A corrupt settings file is renamed aside before the defaults load (see
-    // `load_with_outcome`), and this toast reports it. A warning rather than an error: the app
-    // itself started fine.
-    if let settings::store::SettingsLoadOutcome::Corrupt { renamed_to } = &settings_load_outcome {
-        show_toast(
-            ui,
-            &format!(
-                "Your settings file could not be read and was reset to defaults. The \
-                 previous file was kept at {}.",
-                renamed_to.display()
-            ),
-            "warning",
-        );
+    settings_store: &SettingsPersister,
+    own: &OwnMaterialsAtStart,
+) {
+    let loaded_settings = settings_store.snapshot();
+    let replaced = apply_loaded_settings(ui, render_ctx, &loaded_settings, own);
+    let may_exist = own.may_hold(&loaded_settings.settings.selected_material);
+    let temporary = ui.global::<LibrarySessionModel>().get_temporary();
+    if let Some(name) = replaced
+        && stores_fallback(true, may_exist, temporary)
+    {
+        settings_store.update(|file| name.clone_into(&mut file.settings.selected_material));
     }
-    apply_loaded_settings(ui, render_ctx, &loaded_settings);
-    // The side panel's Tiers width, inspector height and collapsed sections. Runs before
-    // `setup_editor_layout_callbacks` (see `editor_layout::apply_editor_layout_from_settings`).
-    editor_layout::apply_editor_layout_from_settings(ui, &loaded_settings.settings);
     refresh_lighting_preset_options(ui, &loaded_settings.presets);
     // Remote rendering: the "Remote coordinator" form and every transfer default,
     // restored from the last saved configuration (a legacy multi-worker list was already
-    // folded into the single endpoint by `load_or_default`).
+    // folded into the single endpoint by `settings::store::load_for_session`).
     refresh_remote_ui(ui, loaded_settings.settings.remote.as_ref());
     ui.global::<RemoteWorkerModel>()
-        .set_denoise_enabled(loaded_settings.settings.denoise_enabled);
-    let settings_store = Arc::new(SettingsPersister::spawn(settings_path, loaded_settings));
-    // Installed before any editor callback is wired: the recent-file list and the "don't ask
-    // again" choices are written from call sites without a settings handle. Every write must go
-    // through the persister, because `flush()` on close overwrites the file with its snapshot.
-    // See `SettingsPersister::install_for_this_thread`.
-    SettingsPersister::install_for_this_thread(&settings_store);
-    settings_store
+        .set_denoise_enabled(loaded_settings.settings.lighting_flags.denoise_enabled);
 }
 
 /// The Zones (ASET-style) bar parts of `shares` in percent: red, green, blue and dark (Leak plus
@@ -379,7 +346,7 @@ fn zone_copy_line(shares: &AsetAreaShares) -> String {
 
 /// Pushes the Contrast figure and the Zones (ASET-style) shares to `ViewportModel`; `None` (not
 /// measured) hides the Contrast row and the zones block. The shares model is replaced only when a
-/// value changed, because every displayed frame carries the same figures again.
+/// value changed, because one result after another often carries the same shares.
 fn push_zone_figures(ui: &MainWindow, shares: Option<&AsetAreaShares>) {
     let viewport = ui.global::<ViewportModel>();
     let Some(shares) = shares else {
@@ -411,73 +378,12 @@ fn push_zone_figures(ui: &MainWindow, shares: Option<&AsetAreaShares>) {
     }
 }
 
-/// The three 19-point tilt graphs (brilliance, extinction, windowing) one metrics push carries.
-type TiltGraphs = ([f32; 19], [f32; 19], [f32; 19]);
-
-/// Whether two graph triples are bit-for-bit equal (so `-0.0` and NaN payloads count as
-/// changes, never as false matches).
-fn same_graph_bits(a: &TiltGraphs, b: &TiltGraphs) -> bool {
-    let bits_equal = |x: &[f32; 19], y: &[f32; 19]| {
-        x.iter()
-            .zip(y)
-            .all(|(left, right)| left.to_bits() == right.to_bits())
-    };
-    bits_equal(&a.0, &b.0) && bits_equal(&a.1, &b.1) && bits_equal(&a.2, &b.2)
-}
-
-/// Sets the three tilt graphs and their curve paths on `TiltModel`, only when they differ
-/// (bitwise) from `last_graphs`. Each set rebuilds three `VecModel`s and three path strings,
-/// and the suspended-tab tick and every displayed frame carry the same graphs again.
-fn push_tilt_graphs(ui: &MainWindow, last_graphs: &Mutex<Option<TiltGraphs>>, graphs: TiltGraphs) {
-    let changed = {
-        let mut last = last_graphs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = last
-            .as_ref()
-            .is_none_or(|previous| !same_graph_bits(previous, &graphs));
-        if changed {
-            *last = Some(graphs);
-        }
-        changed
-    };
-    if !changed {
-        return;
-    }
-    let (graph_brilliance, graph_extinction, graph_windowing) = graphs;
-    ui.global::<TiltModel>()
-        .set_graph_brilliance(slint::ModelRc::new(slint::VecModel::from(
-            graph_brilliance.to_vec(),
-        )));
-    ui.global::<TiltModel>()
-        .set_graph_extinction(slint::ModelRc::new(slint::VecModel::from(
-            graph_extinction.to_vec(),
-        )));
-    ui.global::<TiltModel>()
-        .set_graph_windowing(slint::ModelRc::new(slint::VecModel::from(
-            graph_windowing.to_vec(),
-        )));
-    // Tilt-curve `Path::commands` strings for the performance graph dialog's line chart (see
-    // `curve_path::tilt_curve_path`'s doc comment).
-    ui.global::<TiltModel>()
-        .set_graph_brilliance_path(tilt_curve_path(&graph_brilliance).into());
-    ui.global::<TiltModel>()
-        .set_graph_extinction_path(tilt_curve_path(&graph_extinction).into());
-    ui.global::<TiltModel>()
-        .set_graph_windowing_path(tilt_curve_path(&graph_windowing).into());
-}
-
-/// Pushes one metrics update of the render thread to the UI: the figures, the zone figures, the
-/// doubling, the tilt graphs and the camera pitch.
-fn push_viewport_metrics(
-    ui: &MainWindow,
-    last_graphs: &Mutex<Option<TiltGraphs>>,
-    metrics: &GemOpticalMetrics,
-    measured_graphs: TiltGraphs,
-    cam_pitch_deg: f32,
-) {
-    // A stone with no geometry has placeholder figures, not measurements: it shows the
-    // state the window starts in (zeros, no zone figures, flat graphs).
+/// Pushes one metrics update of the render thread to the UI: the figures, the zone figures and
+/// the doubling.
+fn push_viewport_metrics(ui: &MainWindow, metrics: &GemOpticalMetrics) {
+    // A stone with no geometry has placeholder figures, not measurements: it is left in the
+    // state the window starts in (zeros, no zone figures, no Doubling). The card reads
+    // `figures_measured` (`view_card`) and prints none of the zeros.
     let measured = metrics.measured;
     let (brilliance_pct, windowing_pct, extinction_pct) = if measured {
         (
@@ -488,15 +394,16 @@ fn push_viewport_metrics(
     } else {
         (0.0, 0.0, 0.0)
     };
-    let (fire_index, scintillation_pct) = if metrics.fire_and_scintillation_measured {
-        (metrics.fire_index, metrics.scintillation_pct)
+    // Fire can be measured where Scintillation alone could not.
+    let fire_index = if metrics.fire_measured {
+        metrics.fire_index
     } else {
-        (0.0, 0.0)
+        0.0
     };
-    let graphs = if measured {
-        measured_graphs
+    let scintillation_pct = if metrics.fire_and_scintillation_measured {
+        metrics.scintillation_pct
     } else {
-        ([0.0; 19], [0.0; 19], [0.0; 19])
+        0.0
     };
     ui.global::<ViewportModel>()
         .set_brilliance_pct(brilliance_pct);
@@ -510,14 +417,44 @@ fn push_viewport_metrics(
     push_zone_figures(ui, metrics.aset.as_ref().filter(|_| measured));
     crate::gui::render::crystal_axis_ui::push_doubling(
         ui,
+        // Not a number: no Doubling row, instead of a measured-looking 0.0.
         if measured {
             metrics.doubling_arcmin
         } else {
-            0.0
+            f32::NAN
         },
     );
-    push_tilt_graphs(ui, last_graphs, graphs);
-    ui.global::<TiltModel>().set_cam_pitch_deg(cam_pitch_deg);
+}
+
+mod view_card;
+
+/// Puts one result of the view card on the window: its figures, then its words.
+fn push_view_figures(ui: &MainWindow, figures: &ViewFigures) {
+    push_viewport_metrics(ui, &figures.metrics);
+    view_card::push_card_words(ui, figures);
+}
+
+/// The window's receiver of the view card's results: both paths of the render thread reach
+/// the card through it. The card is written once for a result, and a result older than one
+/// it has taken is dropped.
+fn view_receiver() -> impl Fn(&MainWindow, ViewFigures) + Send + Clone + 'static {
+    newest_only(push_view_figures)
+}
+
+#[cfg(feature = "ui-harness")]
+mod harness_view;
+#[cfg(not(feature = "ui-harness"))]
+use self::view_receiver as render_thread_receiver;
+#[cfg(feature = "ui-harness")]
+use harness_view::render_thread_receiver;
+#[cfg(feature = "ui-harness")]
+pub use harness_view::{HarnessResult, HarnessViewReceiver, harness_push_view_metrics};
+
+/// Gives the figures card the limits above which it flags Windowing and Extinction.
+fn push_figure_flag_limits(ui: &MainWindow) {
+    let viewport = ui.global::<ViewportModel>();
+    viewport.set_windowing_flag_pct(WINDOWING_FLAG_PCT);
+    viewport.set_extinction_flag_pct(EXTINCTION_FLAG_PCT);
 }
 
 /// Spawns the background spectral ray tracer and the UI-thread closures that receive its
@@ -525,8 +462,8 @@ fn push_viewport_metrics(
 pub(super) fn spawn_viewport_render_thread(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    solid: &SolidView,
 ) {
+    push_figure_flag_limits(ui);
     crate::bridge::optical_overlay::setup(ui, render_ctx);
     // The GPU kernels compile in the background from now on, Ray-Traced first; the viewport
     // renders on the backends that build warms.
@@ -534,12 +471,7 @@ pub(super) fn spawn_viewport_render_thread(
     // Spawn Background Multi-Threaded Physically Based Spectral Raytracer
     let ui_weak_render = ui.as_weak();
     let render_ctx_frame_push = render_ctx.clone();
-    let trace_active_planes_push = Arc::clone(&solid.trace_active_planes);
-    let solid_active_planes_push = Arc::clone(&solid.active_planes);
-    // The tilt graphs last set on the UI (see the metrics closure below). An `Arc<Mutex<_>>`
-    // because the closure must be `Send + Clone`; it is only ever locked on the UI thread.
-    let last_graphs: Arc<Mutex<Option<TiltGraphs>>> = Arc::default();
-    spawn_render_thread(
+    let started = spawn_render_thread(
         ui_weak_render,
         render_ctx.clone(),
         move |ui: &MainWindow,
@@ -547,9 +479,20 @@ pub(super) fn spawn_viewport_render_thread(
               scene_generation: u64| {
             // Every frame is shown, even one whose scene generation has since moved on: during a
             // drag the generation changes faster than frames are traced, so dropping stale
-            // frames would freeze the picture. The overlay keeps its own staleness gate.
+            // frames would freeze the picture. The overlay keeps its own staleness gate. Only a
+            // frame older than one already on screen (a late callback behind a newer remote
+            // image) is dropped; the same gate records the frame as the
+            // traced picture, with the arrangement of its own scene generation.
+            if !crate::gui::solid_sink::note_traced_frame(
+                ui,
+                &render_ctx_frame_push,
+                scene_generation,
+            ) {
+                return;
+            }
             crate::bridge::optical_overlay::displayed(
                 ui,
+                &render_ctx_frame_push,
                 scene_generation,
                 img.width(),
                 img.height(),
@@ -564,38 +507,10 @@ pub(super) fn spawn_viewport_render_thread(
             ui.global::<ViewportModel>()
                 .set_render_image(crate::bridge::pixel_buffer::rgba_image(img));
             ui.global::<ViewportModel>().set_has_render(true);
-            // Remember the planes this frame was traced with (by `Arc` identity) and update
-            // `SolidPreviewModel.trace_matches_solid` against the solid worker's planes. Runs on
-            // the UI thread, like the other callbacks here that lock `render_ctx`.
-            let planes_now = render_ctx_frame_push
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .active_planes
-                .clone();
-            *trace_active_planes_push
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(planes_now);
-            ui.global::<SolidPreviewModel>().set_trace_matches_solid(
-                crate::gui::solid_sink::planes_generations_match(
-                    &trace_active_planes_push,
-                    &solid_active_planes_push,
-                ),
-            );
+            #[cfg(feature = "ui-harness")]
+            crate::harness_support::note_frame_landed();
         },
-        move |ui: &MainWindow,
-              metrics: GemOpticalMetrics,
-              graph_brilliance: [f32; 19],
-              graph_extinction: [f32; 19],
-              graph_windowing: [f32; 19],
-              cam_pitch_deg: f32| {
-            push_viewport_metrics(
-                ui,
-                &last_graphs,
-                &metrics,
-                (graph_brilliance, graph_extinction, graph_windowing),
-                cam_pitch_deg,
-            );
-        },
+        render_thread_receiver(),
         // Pushes `ViewportGpu`'s self-healing status text
         // (empty while healthy) to `ViewportModel.gpu_status_text` -- see
         // `spawn_render_thread`'s own `update_gpu_status` doc comment. Preparing the GPU
@@ -609,21 +524,138 @@ pub(super) fn spawn_viewport_render_thread(
             };
             ui.global::<ViewportModel>().set_gpu_status_text(shown);
         },
-        // Pushes `RenderContext::material_unresolved`'s cutter-facing reason (empty
-        // once resolved) to `ViewportModel.trace_refusal`.
+        // Pushes why there is no picture to `ViewportModel.trace_refusal` (`LiveLoop::publish_refusal`).
         |ui: &MainWindow, text: slint::SharedString| {
             ui.global::<ViewportModel>().set_trace_refusal(text);
         },
-        // Pushes the non-blocking trace note (the Stone Shadow's and Tray Reflection's soft
-        // notes) to `ViewportModel.trace_note` -- see `spawn_render_thread`'s `update_trace_note`.
+        // Pushes the note of a valid picture to `ViewportModel.trace_note` (`LiveLoop::publish_notes`).
         |ui: &MainWindow, text: slint::SharedString| {
             ui.global::<ViewportModel>().set_trace_note(text);
         },
     );
+    if let Err(error) = started {
+        let what = "The live render could not start";
+        let sentence = crate::gui::thread_start::refusal_sentence(what, &error);
+        // There is no picture without this thread: the line that says why nothing is traced.
+        let text = format!("{sentence} Restart the program to try again.");
+        ui.global::<ViewportModel>().set_trace_refusal(text.into());
+    }
 }
 
 #[cfg(test)]
-mod graph_tests {
+mod library_path_tests {
+    use super::*;
+
+    /// The path the start remembers is the one the opened handle reports: none for an in-memory
+    /// library.
+    #[test]
+    fn the_remembered_library_path_is_the_one_the_handle_reports() {
+        let memory = Database::new(Some(":memory:")).expect("the in-memory library opens");
+        assert_eq!(library_path_to_remember(&memory), None);
+
+        // The library is declared after its folder, so it is closed before the folder goes.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.sqlite");
+        let on_disk = Database::new(path.to_str()).expect("the on-disk library opens");
+        let remembered = library_path_to_remember(&on_disk).expect("a file handle has a path");
+        assert_eq!(Some(remembered.as_str()), on_disk.path());
+        assert!(remembered.ends_with("library.sqlite"), "{remembered}");
+    }
+
+    #[test]
+    fn opening_the_library_remembers_the_opened_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let wanted = directory.path().join("vault.sqlite");
+        let db = super::super::library_session::open_original(&wanted).unwrap();
+        super::super::remember_library_path(library_path_to_remember(&db));
+        assert_eq!(super::super::db_path().as_deref(), db.path());
+        super::super::remember_library_path(None);
+        let inaccessible = directory.path();
+        assert!(super::super::library_session::open_original(inaccessible).is_err());
+        assert_eq!(super::super::db_path(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Corrections, corrections_notice};
+    use std::path::PathBuf;
+
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn corrections(unread: &[&str], original: Option<&str>, adjusted: &[&str]) -> Corrections {
+        let mut all =
+            Corrections::from_reading(owned(unread), Vec::new(), original.map(PathBuf::from));
+        all.append(Corrections::from_reading(Vec::new(), owned(adjusted), None));
+        all
+    }
+
+    #[test]
+    fn the_notice_names_the_values_and_the_copy() {
+        let full = corrections(
+            &["settings.backdrop", "presets[8].exposure"],
+            Some("/c/s.corrupt-1"),
+            &["settings.exposure"],
+        );
+        assert_eq!(
+            corrections_notice(&full).expect("a notice"),
+            "These settings could not be read and use their defaults: settings.backdrop, \
+             presets[8].exposure. The original file is kept as /c/s.corrupt-1. \
+             Adjusted settings: settings.exposure."
+        );
+        assert_eq!(
+            full.names(),
+            ["settings.backdrop", "presets[8].exposure", "settings.exposure"]
+        );
+        assert_eq!(
+            corrections_notice(&corrections(&["settings.backdrop"], None, &[])).as_deref(),
+            Some("These settings could not be read and use their defaults: settings.backdrop.")
+        );
+        assert_eq!(
+            corrections_notice(&corrections(&[], None, &["settings.exposure"])).as_deref(),
+            Some("Adjusted settings: settings.exposure.")
+        );
+        assert_eq!(corrections_notice(&corrections(&[], None, &[])), None);
+        let names: Vec<String> = (0..10).map(|n| format!("s.k{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let ten = corrections_notice(&corrections(&names, None, &[])).expect("a notice");
+        assert!(ten.ends_with("s.k7, and 2 more."), "{ten}");
+        let eight = corrections_notice(&corrections(&names[..8], None, &[])).expect("a notice");
+        assert!(eight.ends_with("s.k7.") && !eight.contains("more"), "{eight}");
+    }
+
+    #[test]
+    fn the_notice_joins_names_and_sentences() {
+        let notice = |names: &[&str], sentences: &[&str]| {
+            let mut report = Corrections::from_reading(Vec::new(), owned(names), None);
+            for sentence in sentences {
+                report.tell((*sentence).to_owned());
+            }
+            corrections_notice(&report)
+        };
+        let one = ["settings.exposure"];
+        let adjusted = "Adjusted settings: settings.exposure.";
+        assert_eq!(notice(&[], &[]), None);
+        assert_eq!(notice(&one, &[]).as_deref(), Some(adjusted));
+        assert_eq!(notice(&[], &["S."]).as_deref(), Some("S."));
+        assert_eq!(notice(&one, &["S."]), Some(format!("{adjusted}\nS.")));
+        assert_eq!(notice(&[], &["S.", "S2."]).as_deref(), Some("S.\nS2."));
+        let names: Vec<String> = (0..10).map(|n| format!("s.k{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            notice(&names, &[]),
+            Some(format!(
+                "Adjusted settings: {}, and 2 more.",
+                names[..8].join(", ")
+            ))
+        );
+    }
+}
+
+#[cfg(test)]
+mod zone_tests {
     use super::*;
 
     fn shares(leak: f32, lost: f32) -> AsetAreaShares {
@@ -658,18 +690,51 @@ mod graph_tests {
             "Dark = Leak 9 % + Lost 12 %"
         );
     }
+}
+
+#[cfg(test)]
+mod save_news_tests {
+    use super::super::settings_recovery::{RESUMED, RecoveryNotice};
+    use super::*;
+    use crate::SettingsRecoveryModel;
+    use pleochroma_cut_ui_units::on_ui_thread;
 
     #[test]
-    fn graph_triples_compare_bitwise() {
-        let a: TiltGraphs = ([1.0; 19], [2.0; 19], [3.0; 19]);
-        assert!(same_graph_bits(&a, &a));
-        let mut b = a;
-        b.2[18] = 3.000_000_5;
-        assert!(!same_graph_bits(&a, &b));
-        let mut zero = a;
-        zero.0[0] = 0.0;
-        let mut negative_zero = a;
-        negative_zero.0[0] = -0.0;
-        assert!(!same_graph_bits(&zero, &negative_zero));
+    fn each_kind_of_save_news_has_its_message() {
+        let failed = SaveNews::Failed("x".into());
+        assert_eq!(save_news_message(&failed), Some(("x", MessageKind::Error)));
+        let held = SaveNews::NotAsAsked("y".into());
+        assert_eq!(save_news_message(&held), Some(("y", MessageKind::Warning)));
+        assert!(save_news_message(&SaveNews::NeedsRecovery).is_none());
+        assert!(save_news_message(&SaveNews::Resumed).is_none());
+    }
+
+    #[test]
+    fn the_message_of_a_dead_writer_says_what_to_do() {
+        let said = "Settings are no longer saved. Save your design and restart Pleochroma Cut.";
+        assert_eq!(
+            save_news_message(&SaveNews::Stopped),
+            Some((said, MessageKind::Error))
+        );
+    }
+
+    #[test]
+    fn a_question_without_a_writer_is_dropped() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().unwrap();
+            let model = ui.global::<SettingsRecoveryModel>();
+            let notice = RecoveryNotice::new("settings.toml".into());
+            let gone = Weak::new();
+
+            show_save_news(&ui, &SaveNews::NeedsRecovery, &notice, &gone);
+            assert!(!model.get_notice_visible());
+            assert!(!model.get_busy());
+            assert_eq!(ui.get_toast_message(), "");
+
+            model.set_notice_visible(true);
+            show_save_news(&ui, &SaveNews::Resumed, &notice, &gone);
+            assert_eq!(model.get_message(), RESUMED);
+            assert_eq!(ui.get_toast_message(), "");
+        });
     }
 }

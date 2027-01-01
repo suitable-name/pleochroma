@@ -3,13 +3,13 @@
 // queue controller (`gui::render_jobs::controller`) owns what runs, the database holds the
 // jobs, and `gui::render_jobs::rows` turns each job into the plain row below.
 //
-// Exported from `app.slint` so Rust can reach it.
+// Exported from `exports.slint` so Rust can reach it.
 
 // One job as the list shows it. Every text is computed in Rust (`rows::row_view`), so the
 // window only lays it out. `progress` is -1 for "no bar".
 export struct RenderJobRow {
+    // The job's number, as every text names it.
     id: int,
-    number_text: string,
     label: string,
     kind_text: string,
     state_word: string,
@@ -18,22 +18,17 @@ export struct RenderJobRow {
     progress: float,
     progress_text: string,
     error_text: string,
-    can_pause: bool,
-    can_resume: bool,
     can_restart: bool,
     can_cancel: bool,
     can_delete: bool,
     can_run_next: bool,
     can_move_up: bool,
     can_move_down: bool,
-    can_show: bool,
     // The row's own buttons and its "..." menu (the row layout in `components/render_jobs`).
     // The job can be edited (Edit...).
     can_edit: bool,
     // The "..." menu has at least one item.
     has_menu: bool,
-    // A still picture, not a tilt video.
-    is_still: bool,
     // Where a waiting job computes: "Local Only", "Remote Only" or "Local + Remote".
     compute_label: string,
     // The one big button: 0 none, 1 Pause, 2 Resume, 3 Show, 4 Restart.
@@ -45,13 +40,18 @@ export struct RenderJobRow {
     can_copy: bool,
     // Load Job View is possible for this job.
     can_load_view: bool,
-    // The full label, when the row shows it elided.
+    // The full label, for the tooltip.
     label_tooltip: string,
-    // The state text of the job is not one the row knows (a newer file): show it plainly.
-    unknown_state: bool,
 }
 
+// What the script export does now.
+export enum ScriptExportPhase { idle, choosing, writing }
+
 export global RenderJobsModel {
+    // Raised when a row swaps one of its buttons for another.
+    in-out property <int> keys_pulse;
+    // The job whose row button has the keyboard, or -1. The window leaves the keys with it.
+    in-out property <int> held_job: -1;
     // The Jobs window is open. Opening it refreshes the rows (the handler is in Rust).
     in-out property <bool> panel_open: false;
     in property <[RenderJobRow]> rows: [];
@@ -68,7 +68,7 @@ export global RenderJobsModel {
     in property <bool> stop_after_current: false;
     // "3 waiting · 1 done"
     in property <string> queue_status: "";
-    // The header chip shows while a job is waiting or running.
+    // The header chip shows while a job waits, runs or is paused, and while the queue is started.
     in property <bool> chip_visible: false;
     in property <string> chip_text: "";
     // -1 = no bar under the chip.
@@ -78,14 +78,16 @@ export global RenderJobsModel {
     in-out property <bool> script_open: false;
     // 0 both, 1 PowerShell, 2 shell
     in-out property <int> script_flavor_index: 0;
-    // 0 this computer, 1 this computer and the remote worker, 2 the remote worker only
+    // 0 this computer, 1 this computer and the coordinator, 2 the coordinator only
     in-out property <int> script_target_index: 0;
     in-out property <bool> script_outputs_beside: false;
-    // (Whether a remote worker is set up is `RemoteWorkerModel.availability.configured`, the one
-    // remote-availability value; this model keeps only the worker's label.)
+    // (Whether a coordinator is set up is `RemoteWorkerModel.availability.configured`; this model
+    // keeps only its address.)
     // "render-box.local:7878"
     in property <string> script_remote_label: "";
     in property <int> script_job_count: 0;
+    // What the script export does now; Rust sets it.
+    in property <ScriptExportPhase> script_phase: ScriptExportPhase.idle;
 
     // Pick mode of Load Job View: the Jobs window asks for one row to show in the live view
     // (the palette's "Load Job View..." sets it with `panel_open`).
@@ -102,10 +104,9 @@ export global RenderJobsModel {
     in property <[string]> job_view_notes: [];
     in property <bool> job_view_can_update: false;
     in property <string> job_view_update_reason: "";
-    // A remote worker is set up and reachable, so "Remote Only" and "Local + Remote" can be chosen.
+    // A coordinator is set up, so "Remote Only" and "Local + Remote" can be chosen. Whether it
+    // answers is not checked here: the job fails or falls back when the queue runs.
     in property <bool> compute_remote_enabled: false;
-    // The full "3 waiting · 1 done" line, for the tooltip of its elided form.
-    in property <string> queue_status_tooltip: "";
 
     callback refresh();
     callback start_queue();
@@ -127,8 +128,6 @@ export global RenderJobsModel {
     // nothing for a job id that no longer exists.
     callback edit_job(int);
     callback duplicate_job(int);
-    // (job id, material names): one new job per material.
-    callback copy_to_materials(int, [string]);
     // Opens the Copy to Materials dialog for the job.
     callback open_copy_dialog(int);
     callback load_job_view(int);
@@ -137,8 +136,6 @@ export global RenderJobsModel {
     callback set_waiting_compute(int);
     callback back_to_my_view();
     callback update_job_from_view();
-    // Leaves pick mode without choosing a job.
-    callback cancel_pick_view();
 
     // "Add to Queue" entry points. Same arguments as `ExportModel.start_export`
     // (ui/models/export.slint) and `TiltVideoExportModel.start_video_export`.

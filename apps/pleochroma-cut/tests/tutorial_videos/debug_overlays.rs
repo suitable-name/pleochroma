@@ -8,9 +8,10 @@
 //! ends. The table only reads flags the app already keeps; it changes nothing.
 
 use pleochroma_cut::{
-    BatchModel, CommandPaletteModel, CuttingModeModel, EditorModel, HelpModel, LibraryModel,
-    MainWindow, PreferencesModel, RawTextModel, RenderJobsModel, RetargetModel, ShortcutsModel,
-    SweepModel, TiltModel, ViewportModel,
+    BatchModel, CommandPaletteModel, CuttingModeModel, DesignSheetModel, EditorModel, ExportModel,
+    HelpModel, JobCopyModel, JobEditModel, LibraryModel, MainWindow, PathsModel, PreferencesModel,
+    RawTextModel, RemoteWorkerModel, RenderJobsModel, RetargetModel, RiBatchModel, RiChartModel,
+    RiFieldModel, ShortcutsModel, SweepModel, TiltModel, ViewportModel,
     harness_support::{self, SecondaryWindow},
 };
 use slint::ComponentHandle;
@@ -24,9 +25,9 @@ struct Probe {
     is_up: fn(&MainWindow) -> bool,
 }
 
-/// The overlays of the main window (the open flags the UI harness drives) and the secondary
-/// windows. The tutorial browser is left out on purpose: every video opens and closes it in its
-/// setup, and its steps are not what the debug folder is for.
+/// The overlays of the main window. `every_dialog_of_the_main_window_has_a_debug_picture` in
+/// `tests/rules/video_harness.rs` compares it with the dialogs the app mounts. The tutorial
+/// browser is left out on purpose: every video opens and closes it in its setup.
 const PROBES: &[Probe] = &[
     Probe {
         name: "Command Palette",
@@ -81,7 +82,7 @@ const PROBES: &[Probe] = &[
         is_up: |ui| ui.global::<ViewportModel>().get_material_editor_open(),
     },
     Probe {
-        name: "Performance Graph",
+        name: "Tilt Performance",
         is_up: |ui| ui.global::<TiltModel>().get_dialog_open(),
     },
     Probe {
@@ -97,42 +98,98 @@ const PROBES: &[Probe] = &[
         is_up: |ui| ui.global::<BatchModel>().get_tilt_visible(),
     },
     Probe {
-        name: "Help Window",
-        is_up: |_| harness_support::is_window_open(SecondaryWindow::Help),
+        name: "Export Dialog",
+        is_up: |ui| ui.global::<ExportModel>().get_is_open(),
     },
     Probe {
-        name: "Rough Planner Window",
-        is_up: |_| harness_support::is_window_open(SecondaryWindow::RoughPlanner),
+        name: "Edit Render Job",
+        is_up: |ui| ui.global::<JobEditModel>().get_open(),
     },
     Probe {
-        name: "Rough Color Wizard",
-        is_up: |_| harness_support::is_window_open(SecondaryWindow::RoughColor),
+        name: "Copy Render Job",
+        is_up: |ui| ui.global::<JobCopyModel>().get_open(),
     },
     Probe {
-        name: "Compare Window",
-        is_up: |_| harness_support::is_window_open(SecondaryWindow::Compare),
+        name: "Baseline Table",
+        is_up: |ui| ui.global::<RetargetModel>().get_compare_open(),
     },
     Probe {
-        name: "Locate Window",
-        is_up: |_| harness_support::is_window_open(SecondaryWindow::Locate),
+        name: "RI Chart",
+        is_up: |ui| ui.global::<RiChartModel>().get_open(),
     },
     Probe {
-        name: "Camera Rig Window",
-        is_up: |_| harness_support::is_window_open(SecondaryWindow::Rig),
+        name: "RI Ranges Batch",
+        is_up: |ui| ui.global::<RiBatchModel>().get_visible(),
+    },
+    // Popped out, the gallery is a secondary window and listed as one.
+    Probe {
+        name: "Design Paths",
+        is_up: |ui| {
+            let paths = ui.global::<PathsModel>();
+            paths.get_gallery_open() && !paths.get_popped_out()
+        },
     },
     Probe {
-        name: "Color Pattern Window",
-        is_up: |_| harness_support::is_window_open(SecondaryWindow::ColorPattern),
+        name: "Design Sheet",
+        is_up: |ui| ui.global::<DesignSheetModel>().get_open(),
+    },
+    Probe {
+        name: "Import Designs",
+        is_up: |ui| ui.global::<LibraryModel>().get_import_open(),
+    },
+    Probe {
+        name: "Remote Coordinator",
+        is_up: |ui| ui.global::<RemoteWorkerModel>().get_dialog_open(),
+    },
+    Probe {
+        name: "Unsaved Changes",
+        is_up: |ui| ui.global::<EditorModel>().get_unsaved_dialog_open(),
+    },
+    Probe {
+        name: "Write Confirm",
+        is_up: |ui| ui.global::<EditorModel>().get_write_confirm_open(),
+    },
+    Probe {
+        name: "Restore at Start",
+        is_up: |ui| {
+            !ui.global::<EditorModel>()
+                .get_startup_restore_path()
+                .is_empty()
+        },
+    },
+    Probe {
+        name: "Render Again",
+        is_up: |ui| ui.global::<JobEditModel>().get_requeue_question_open(),
+    },
+    Probe {
+        name: "RI Export",
+        is_up: |ui| ui.global::<RiFieldModel>().get_export_waiting(),
+    },
+    Probe {
+        name: "Use the Coordinator",
+        is_up: |ui| {
+            ui.global::<RemoteWorkerModel>()
+                .get_use_remote_prompt_open()
+        },
+    },
+    Probe {
+        name: "Close",
+        is_up: |ui| ui.get_close_confirm_open(),
     },
 ];
 
-/// The names of everything in the table that is up now, in table order.
+/// The names of everything that is up now: the table's overlays, then the secondary windows.
 #[must_use]
 pub fn up_now(ui: &MainWindow) -> Vec<&'static str> {
+    let windows = SecondaryWindow::ALL
+        .into_iter()
+        .filter(|which| harness_support::is_window_open(*which))
+        .map(SecondaryWindow::label);
     PROBES
         .iter()
         .filter(|probe| (probe.is_up)(ui))
         .map(|probe| probe.name)
+        .chain(windows)
         .collect()
 }
 

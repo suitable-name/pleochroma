@@ -13,6 +13,30 @@ use serde::{Deserialize, Serialize};
 
 use super::calibrate::CalibrationResult;
 
+#[cfg(test)]
+thread_local! {
+    /// Rotation quaternions this thread has built from a rotation vector.
+    static QUATERNION_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Camera bases this thread has built.
+    static BASIS_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_build(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>) {
+    counter.with(|count| count.set(count.get() + 1));
+}
+
+/// How many quaternions and camera bases this thread has built so far, as `(quaternions,
+/// bases)`: the mechanism a test counts, so that a trace that rebuilds the per-view
+/// constants for every path is seen.
+#[cfg(test)]
+pub(crate) fn pose_builds() -> (u64, u64) {
+    (
+        QUATERNION_BUILDS.with(std::cell::Cell::get),
+        BASIS_BUILDS.with(std::cell::Cell::get),
+    )
+}
+
 /// How a view maps the scene onto the image.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Projection {
@@ -113,6 +137,8 @@ impl ViewPose {
     /// The camera's axes (`up` is made perpendicular to `forward`).
     #[must_use]
     pub fn basis(&self) -> CameraBasis {
+        #[cfg(test)]
+        count_build(&BASIS_BUILDS);
         let forward = DVec3::from_array(self.forward).normalize();
         let raw_up = DVec3::from_array(self.up);
         let flattened = raw_up - forward * raw_up.dot(forward);
@@ -130,42 +156,80 @@ impl ViewPose {
         }
     }
 
+    /// The camera's constants built once (see [`CameraFrame`]).
+    #[must_use]
+    pub fn frame(&self) -> CameraFrame {
+        CameraFrame {
+            basis: self.basis(),
+            position: self.position_vec(),
+            principal: DVec2::from_array(self.principal_point),
+            projection: self.projection,
+        }
+    }
+
     /// The ray through `pixel` in the rig frame: its origin and unit direction. A pinhole ray
     /// starts at the camera centre; an orthographic ray starts on the camera's image plane.
     #[must_use]
     pub fn pixel_ray(&self, pixel: DVec2) -> (DVec3, DVec3) {
-        let basis = self.basis();
-        let offset = pixel - DVec2::from_array(self.principal_point);
-        let lateral = basis.right * offset.x + basis.down * offset.y;
-        match self.projection {
-            Projection::Pinhole { focal_px } => (
-                self.position_vec(),
-                (lateral + basis.forward * focal_px).normalize(),
-            ),
-            Projection::Orthographic { px_per_mm } => {
-                (self.position_vec() + lateral / px_per_mm, basis.forward)
-            }
-        }
+        self.frame().pixel_ray(pixel)
     }
 
     /// The pixel a point in the rig frame lands on in a straight line of sight (no
     /// refraction), or `None` when a pinhole camera has it behind it.
     #[must_use]
     pub fn project(&self, point: DVec3) -> Option<DVec2> {
-        let basis = self.basis();
-        let rel = point - self.position_vec();
-        let centre = DVec2::from_array(self.principal_point);
-        let lateral = DVec2::new(rel.dot(basis.right), rel.dot(basis.down));
+        self.frame().project(point)
+    }
+}
+
+/// The constants of one camera that every ray or projection needs.
+///
+/// They are its axes, centre, principal
+/// point and projection. Built once by [`ViewPose::frame`] for a trace of many pixels; it is
+/// the one owner of the pixel-ray and projection arithmetic, which [`ViewPose::pixel_ray`] and
+/// [`ViewPose::project`] run on a frame built for the single call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraFrame {
+    basis: CameraBasis,
+    position: DVec3,
+    principal: DVec2,
+    projection: Projection,
+}
+
+impl CameraFrame {
+    /// The ray through `pixel` in the rig frame: its origin and unit direction (as
+    /// [`ViewPose::pixel_ray`]).
+    #[must_use]
+    pub fn pixel_ray(&self, pixel: DVec2) -> (DVec3, DVec3) {
+        let offset = pixel - self.principal;
+        let lateral = self.basis.right * offset.x + self.basis.down * offset.y;
+        match self.projection {
+            Projection::Pinhole { focal_px } => (
+                self.position,
+                (lateral + self.basis.forward * focal_px).normalize(),
+            ),
+            Projection::Orthographic { px_per_mm } => {
+                (self.position + lateral / px_per_mm, self.basis.forward)
+            }
+        }
+    }
+
+    /// The pixel a rig-frame point lands on, `None` when a pinhole camera has it behind it (as
+    /// [`ViewPose::project`]).
+    #[must_use]
+    pub fn project(&self, point: DVec3) -> Option<DVec2> {
+        let rel = point - self.position;
+        let lateral = DVec2::new(rel.dot(self.basis.right), rel.dot(self.basis.down));
         match self.projection {
             Projection::Pinhole { focal_px } => {
-                let depth = rel.dot(basis.forward);
+                let depth = rel.dot(self.basis.forward);
                 if depth > 1e-9 {
-                    Some(centre + lateral * (focal_px / depth))
+                    Some(self.principal + lateral * (focal_px / depth))
                 } else {
                     None
                 }
             }
-            Projection::Orthographic { px_per_mm } => Some(centre + lateral * px_per_mm),
+            Projection::Orthographic { px_per_mm } => Some(self.principal + lateral * px_per_mm),
         }
     }
 }
@@ -213,31 +277,82 @@ impl Rigid {
     /// The rotation as a quaternion.
     #[must_use]
     pub fn quat(&self) -> DQuat {
+        #[cfg(test)]
+        count_build(&QUATERNION_BUILDS);
         DQuat::from_scaled_axis(DVec3::from_array(self.rotation))
+    }
+
+    /// The transform with its quaternion and the inverse built once (see [`RigidFrame`]).
+    #[must_use]
+    pub fn frame(&self) -> RigidFrame {
+        let quat = self.quat();
+        RigidFrame {
+            quat,
+            inverse: quat.inverse(),
+            translation: DVec3::from_array(self.translation),
+        }
     }
 
     /// A point of the mesh in the rig frame.
     #[must_use]
     pub fn to_rig(&self, point: DVec3) -> DVec3 {
-        self.quat() * point + DVec3::from_array(self.translation)
+        self.frame().to_rig(point)
     }
 
     /// A direction of the mesh frame in the rig frame.
     #[must_use]
     pub fn dir_to_rig(&self, dir: DVec3) -> DVec3 {
-        self.quat() * dir
+        self.frame().dir_to_rig(dir)
     }
 
     /// A point of the rig in the mesh frame.
     #[must_use]
     pub fn to_mesh(&self, point: DVec3) -> DVec3 {
-        self.quat().inverse() * (point - DVec3::from_array(self.translation))
+        self.frame().to_mesh(point)
     }
 
     /// A direction of the rig in the mesh frame.
     #[must_use]
     pub fn dir_to_mesh(&self, dir: DVec3) -> DVec3 {
-        self.quat().inverse() * dir
+        self.frame().dir_to_mesh(dir)
+    }
+}
+
+/// A [`Rigid`] with its quaternion and the inverse built once.
+///
+/// It is the one owner of the
+/// mesh-to-rig arithmetic, which the `Rigid` methods run on a frame built for the single call
+/// and a trace of many rays builds once with [`Rigid::frame`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigidFrame {
+    quat: DQuat,
+    inverse: DQuat,
+    translation: DVec3,
+}
+
+impl RigidFrame {
+    /// A point of the mesh in the rig frame.
+    #[must_use]
+    pub fn to_rig(&self, point: DVec3) -> DVec3 {
+        self.quat * point + self.translation
+    }
+
+    /// A direction of the mesh frame in the rig frame.
+    #[must_use]
+    pub fn dir_to_rig(&self, dir: DVec3) -> DVec3 {
+        self.quat * dir
+    }
+
+    /// A point of the rig in the mesh frame.
+    #[must_use]
+    pub fn to_mesh(&self, point: DVec3) -> DVec3 {
+        self.inverse * (point - self.translation)
+    }
+
+    /// A direction of the rig in the mesh frame.
+    #[must_use]
+    pub fn dir_to_mesh(&self, dir: DVec3) -> DVec3 {
+        self.inverse * dir
     }
 }
 
@@ -252,6 +367,8 @@ pub enum RigError {
     /// This view (0-based) has a zero or non-finite direction, an unusable up vector or
     /// principal point, or a bad scale or image size.
     BadView(usize),
+    /// The alignment transform of a scene has a rotation or translation that is not finite.
+    BadAlignment,
 }
 
 impl fmt::Display for RigError {
@@ -266,6 +383,7 @@ impl fmt::Display for RigError {
                 "view {} has an unusable direction, up vector, principal point, scale or image size",
                 i + 1
             ),
+            Self::BadAlignment => write!(f, "the alignment has a value that is not finite"),
         }
     }
 }

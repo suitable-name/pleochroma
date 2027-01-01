@@ -89,6 +89,7 @@ pub fn resolve_entry(entry: &MineralSpectrumEntry) -> Result<ResolvedMaterial, D
 ///
 /// # Errors
 /// As [`find_spectrum_entry`].
+#[cfg(any(feature = "gui", test))]
 pub fn resolve_material(name: &str) -> Result<ResolvedMaterial, DatasetError> {
     resolve_entry(&find_spectrum_entry(name)?)
 }

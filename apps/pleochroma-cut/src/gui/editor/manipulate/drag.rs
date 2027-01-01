@@ -1,200 +1,39 @@
 //! One handle drag, from pointer-down to release or Escape.
 //!
-//! It covers what the gesture captures, how each throttled value reaches the design, and the
-//! live feedback (the hint line and the outline on the tiers that follow).
+//! The rules of the gesture are `pleochroma_editor::manipulate`'s, shared with the web app and
+//! Android; this module is the desktop wiring around them: what the press reads from the
+//! window, how an applied value reaches the panel and the replan, and the toasts.
 
-use super::{
-    SESSION, Shared, Target, handles, kind_from_int, kind_to_int, set_hint, slice, snap_mode,
-};
+use crate::gui::messages::MessageKind;
+use super::{SESSION, Shared, Target, handles, set_hint, slice};
 use crate::{
     MainWindow, ManipulateModel,
     gui::{
         editor::{
-            callbacks::resubmit_facet_overlay,
+            callbacks::{pick_scale, resubmit_facet_overlay, settle_in_place},
             edit_intent::{EditIntent, EditIntentQueue},
-            relation_ui::{edit_error_text, with_followers},
+            relation_ui::with_followers,
             state::{EditorState, coalesce_timestamp},
             view::{refresh_editor_panel_stale, submit_preview_replan},
         },
         show_toast,
+        solid_preview::facet_selection::resubmit_facet_overlay_from_map,
     },
 };
-use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
-use pleochroma_cut_core::EditError;
 use pleochroma_editor::manipulate::{
-    DragStart, DragValue, HandleKind, IndexRotation, drag_value, moved_tiers, text,
+    ActiveDrag, DesignChange, DragValue, GestureAnchor, GestureEnd, GestureInputs, GestureUndo,
+    HandleKind, cancel_gesture_edit,
+    drag::POINTER_DEAD_ZONE_PX,
+    gesture::{apply_step, kind_from_int, kind_to_int, snap_mode},
+    text,
 };
+use pleochroma_solid::preview::numbering_of_map;
 use slint::ComponentHandle as _;
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::atomic::Ordering};
 
-/// A tier whose solved mast moved by more than this counts as following the drag.
-const MOVED_TOLERANCE: f64 = 1e-6;
-
-/// The toast after an Escape that restored the design.
-const CANCELLED_TOAST: &str = "Drag cancelled. The design is back the way it was.";
-
-/// The hint when a depth drag cannot start.
-const NEEDS_SOLVE_HINT: &str = "Solve the design first: a depth drag needs the tier's solved mast.";
-
-/// One edit a throttled drag value asks for, relative to what the gesture has already
-/// applied.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Step {
-    /// Set the tier's angle to this many degrees.
-    Angle(f64),
-    /// Pin the tier's mast at this value.
-    Mast(f64),
-    /// Turn the tier's index-wheel positions by this many MORE whole teeth.
-    Teeth(i64),
-}
-
-/// What one applied [`Step`] reported back.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct AppliedEdit {
-    /// The session generation after the edit.
-    pub(super) generation: u64,
-    /// The meet constraint a depth pin replaced (only the gesture's first pin has one).
-    pub(super) replaced_meet: Option<MeetConstraint>,
-}
-
-/// What a gesture has applied so far. The decision logic ([`drain_value`]) lives on
-/// this plain struct so it can be tested without a window.
-#[derive(Debug, Default)]
-pub(super) struct DragProgress {
-    /// The newest value handed to the apply hook (applied or found unchanged).
-    pub(super) last_value: Option<DragValue>,
-    /// Whole teeth the index handle has turned the tier by since the press.
-    pub(super) teeth_applied: i64,
-    /// Whether any edit actually reached the design.
-    pub(super) applied_any: bool,
-    /// The session generation after the newest applied edit.
-    pub(super) applied_generation: Option<u64>,
-    /// The first meet constraint a depth pin of this gesture replaced.
-    pub(super) replaced_meet: Option<MeetConstraint>,
-}
-
-impl DragProgress {
-    /// The edit `value` asks for, or `None` when it equals the last value handed out.
-    ///
-    /// For the index handle it is also `None` when no further turn is asked for. Index values
-    /// are running totals from the press, so the step is the difference to what is applied.
-    pub(super) fn plan(&mut self, value: DragValue) -> Option<Step> {
-        if self.last_value == Some(value) {
-            return None;
-        }
-        self.last_value = Some(value);
-        match value {
-            DragValue::AngleDeg(deg) => Some(Step::Angle(deg)),
-            DragValue::Mast(mast) => Some(Step::Mast(mast)),
-            DragValue::IndexTeeth(total) => {
-                let more = total - self.teeth_applied;
-                (more != 0).then_some(Step::Teeth(more))
-            }
-        }
-    }
-
-    /// Records that `step` reached the design.
-    pub(super) fn record(&mut self, step: Step, applied: AppliedEdit) {
-        self.applied_any = true;
-        self.applied_generation = Some(applied.generation);
-        if let Step::Teeth(more) = step {
-            self.teeth_applied += more;
-        }
-        if self.replaced_meet.is_none() {
-            self.replaced_meet = applied.replaced_meet;
-        }
-    }
-}
-
-/// The whole per-value decision of a drain tick: plan the edit `value` asks for, hand it to
-/// `apply` once, and record what came back.
-///
-/// Returns whether an edit reached the design. `apply` returns `None` for "nothing changed"
-/// and after reporting an error.
-pub(super) fn drain_value(
-    progress: &mut DragProgress,
-    value: DragValue,
-    apply: impl FnOnce(Step) -> Option<AppliedEdit>,
-) -> bool {
-    let Some(step) = progress.plan(value) else {
-        return false;
-    };
-    let Some(applied) = apply(step) else {
-        return false;
-    };
-    progress.record(step, applied);
-    true
-}
-
-/// A gesture in progress.
-pub(super) struct ActiveDrag {
-    pub(super) start: DragStart,
-    pub(super) tier: usize,
-    pub(super) label: String,
-    /// The solved masts at the press, to tell which tiers follow the drag.
-    pub(super) start_masts: Vec<SolvedTier>,
-    pub(super) progress: DragProgress,
-    /// The newest value the pointer asks for, applied or not yet (the release flushes it).
-    pub(super) requested: Option<DragValue>,
-    /// The tiers currently outlined as following the drag.
-    pub(super) outlined: Vec<usize>,
-    /// The clock every edit of the gesture is stamped with, so a pointer held still for
-    /// longer than the coalescing window cannot split the drag into two undo steps.
-    pub(super) gesture_now: Duration,
-    /// Whether the gesture edits the provisional slice tier (a clone kept by
-    /// [`slice`], no history entry, no toast) instead of `EditorState`.
-    pub(super) provisional: bool,
-    /// The provisional tier as it was at the press, for Escape.
-    pub(super) restore: Option<slice::Snapshot>,
-    /// The index handle's rotation about the centre of a Diagram panel. `None` for every
-    /// other handle and for the 3D views, whose index drag reads the pointer's travel along
-    /// the handle ([`drag_value`]).
-    pub(super) rotation: Option<IndexRotation>,
-}
-
-/// What a press on a handle captures from the design it will edit.
-pub(super) struct GestureInputs {
-    /// The tier's angle now.
-    pub(super) start_angle_deg: f64,
-    /// The solved masts, when they describe the design one to one.
-    pub(super) masts: Option<Vec<SolvedTier>>,
-    /// The provisional tier to restore on Escape (`None` for a committed tier, whose
-    /// gesture is undone through the history).
-    pub(super) restore: Option<slice::Snapshot>,
-}
-
-/// The value a handle has before any pointer travel.
-pub(super) const fn start_value(
-    kind: HandleKind,
-    start_angle_deg: f64,
-    start_mast: f64,
-) -> DragValue {
-    match kind {
-        HandleKind::Angle => DragValue::AngleDeg(start_angle_deg),
-        HandleKind::Depth => DragValue::Mast(start_mast),
-        HandleKind::Index => DragValue::IndexTeeth(0),
-    }
-}
-
-/// The value the hint line shows: the newest the pointer asked for.
-fn live_value(drag: &ActiveDrag) -> DragValue {
-    let untouched = start_value(
-        drag.start.kind,
-        drag.start.start_angle_deg,
-        drag.start.start_mast,
-    );
-    drag.requested
-        .or(drag.progress.last_value)
-        .unwrap_or(untouched)
-}
-
-/// The value the toast reports: the index handle's running turn, else the last value
-/// the gesture handed to the design.
-fn final_value(drag: &ActiveDrag) -> DragValue {
-    match drag.start.kind {
-        HandleKind::Index => DragValue::IndexTeeth(drag.progress.teeth_applied),
-        _ => live_value(drag),
-    }
+/// The number of design replacements `st` has seen: what tells one document from the next.
+pub(super) fn epoch_of(st: &EditorState) -> u64 {
+    st.design_epoch.load(Ordering::Relaxed)
 }
 
 /// What the gesture on `target` starts from.
@@ -202,18 +41,25 @@ fn final_value(drag: &ActiveDrag) -> DragValue {
 /// A committed tier also starts a fresh coalescing run: an earlier edit of this tier inside the
 /// window must not absorb the gesture, and the gesture must not leak into the next edit either.
 /// A provisional tier has no history at all.
-fn gesture_inputs(ctx: &Shared, target: &Target) -> Option<GestureInputs> {
+fn gesture_inputs(ctx: &Shared, target: &Target, dead_zone_px: f32) -> Option<GestureInputs> {
     if target.provisional {
-        return slice::gesture_inputs();
+        let epoch = {
+            let st = ctx.state.try_borrow().ok()?;
+            epoch_of(&st)
+        };
+        return slice::gesture_inputs(epoch, dead_zone_px);
     }
     let mut st = ctx.state.try_borrow_mut().ok()?;
     let start_angle_deg = st.design.tiers.get(target.tier)?.angle_deg;
-    let masts = handles::aligned_masts(ctx, st.design.tiers.len());
-    st.history.end_coalesce_run();
+    let anchor = GestureAnchor::new(epoch_of(&st), st.current_generation());
+    let masts = handles::masts_of_generation(ctx, st.design.tiers.len(), anchor.generation);
+    st.end_coalesce_run();
     Some(GestureInputs {
         start_angle_deg,
         masts,
+        anchor,
         restore: None,
+        dead_zone_px,
     })
 }
 
@@ -222,7 +68,12 @@ pub(super) fn begin(ui: &MainWindow, ctx: &Shared, kind: i32, x: f32, y: f32) {
     let Some(kind) = kind_from_int(kind) else {
         return;
     };
-    let Some(target) = SESSION.with(|cell| cell.borrow().target.clone()) else {
+    // A press means the handle that is drawn: when the settle step changed the design, the
+    // handles are drawn again for it and the next press takes them.
+    if !settle_in_place(ui, &ctx.state) {
+        return;
+    }
+    let Some(target) = SESSION.with(|cell| cell.target.clone()) else {
         return;
     };
     if kind == HandleKind::Index && target.frame.is_indexless() {
@@ -239,63 +90,27 @@ pub(super) fn begin(ui: &MainWindow, ctx: &Shared, kind: i32, x: f32, y: f32) {
         );
         return;
     }
-    let Some(GestureInputs {
-        start_angle_deg,
-        masts,
-        restore,
-    }) = gesture_inputs(ctx, &target)
-    else {
+    let dead_zone_px = POINTER_DEAD_ZONE_PX * pick_scale(ui);
+    let Some(inputs) = gesture_inputs(ctx, &target, dead_zone_px) else {
         return;
     };
-    if kind == HandleKind::Depth && masts.is_none() {
-        set_hint(ui, NEEDS_SOLVE_HINT);
-        return;
-    }
-    let start_masts = masts.unwrap_or_default();
-    // An unsolved design has no masts: the mast falls back to 0 (depth drags were
-    // refused above), which the angle and index drags never read.
-    let start_mast = start_masts.get(target.tier).map_or(0.0, |s| s.mast);
     let pointer = handles::pointer_to_pick(ui, x, y);
     // On a crown or pavilion panel the index handle turns the wheel about the panel centre.
-    let rotation = target
-        .diagram
-        .and_then(|placed| placed.rotation)
-        .filter(|_| kind == HandleKind::Index)
-        .map(|mut rotation| {
-            rotation.begin(pointer);
-            rotation
-        });
-    let drag = ActiveDrag {
-        start: DragStart {
-            kind,
-            start_angle_deg,
-            start_mast,
-            pointer,
-            layout: target.layout,
-        },
-        tier: target.tier,
-        label: target.label,
-        start_masts,
-        progress: DragProgress::default(),
-        requested: None,
-        outlined: Vec::new(),
-        gesture_now: coalesce_timestamp(),
-        provisional: target.provisional,
-        restore,
-        rotation,
+    let rotation = target.diagram.and_then(|placed| placed.rotation);
+    let Some(drag) = ActiveDrag::begin(
+        kind,
+        &target.handle_target(),
+        inputs,
+        pointer,
+        coalesce_timestamp(),
+    ) else {
+        set_hint(ui, text::NEEDS_SOLVE_HINT);
+        return;
     };
-    let hint = if drag.provisional {
-        slice::provisional_hint_text().unwrap_or_default()
-    } else {
-        text::drag_live_hint(
-            kind,
-            &drag.label,
-            &start_value(kind, start_angle_deg, start_mast),
-            0,
-        )
-    };
-    SESSION.with(|cell| {
-        let mut session = cell.borrow_mut();
+    let mut drag = drag.turning_about(rotation);
+    drag.gesture = SESSION.with_mut(|cell| cell.samples.press());
+    let hint = drag.opening_hint(slice::provisional_hint_text());
+    SESSION.with_mut(|session| {
         session.drag = Some(drag);
         session.hover_hint_active = false;
     });
@@ -310,15 +125,12 @@ pub(super) fn begin(ui: &MainWindow, ctx: &Shared, kind: i32, x: f32, y: f32) {
 pub(super) fn move_to(ui: &MainWindow, queue: &EditIntentQueue, x: f32, y: f32, shift: bool) {
     let snap = snap_mode(shift, ui.global::<ManipulateModel>().get_snap_off());
     let pointer = handles::pointer_to_pick(ui, x, y);
-    let posted = SESSION.with(|cell| {
-        let mut session = cell.borrow_mut();
+    let posted = SESSION.with_mut(|session| {
         let drag = session.drag.as_mut()?;
-        let value = match drag.rotation.as_mut() {
-            Some(rotation) => DragValue::IndexTeeth(rotation.teeth_at(pointer)),
-            None => drag_value(&drag.start, pointer, snap),
-        };
-        drag.requested = Some(value);
-        Some((drag.tier, value))
+        let value = drag.request(pointer, snap);
+        let (tier, gesture) = (drag.tier, drag.gesture);
+        session.samples.post(gesture);
+        Some((tier, value))
     });
     if let Some((tier, value)) = posted {
         queue.post(EditIntent::DragTier { tier, value });
@@ -332,68 +144,72 @@ pub(super) fn apply_intent(ui: &MainWindow, ctx: &Shared, intent: &EditIntent) {
     };
     // Taken out of the session while it is worked on, so nothing below can hit a
     // second borrow of it.
-    let Some(mut drag) = SESSION.with(|cell| cell.borrow_mut().drag.take()) else {
+    let Some(mut drag) = SESSION.with_mut(|cell| cell.drag.take()) else {
         return;
     };
-    if drag.tier == tier {
-        apply_value(ui, ctx, &mut drag, value);
+    let samples = SESSION.with(|cell| cell.samples);
+    // A queued sample of an earlier gesture never edits this one.
+    if samples.takes(drag.gesture, (drag.tier, drag.start.kind), tier, value) {
+        if let Err(change) = apply_value(ui, ctx, &mut drag, value) {
+            // The design moved under the gesture: it stops here and is not put back.
+            stop_gesture(ui, ctx, &drag, change);
+            return;
+        }
         refresh_feedback(ui, ctx, &mut drag);
     }
-    SESSION.with(|cell| cell.borrow_mut().drag = Some(drag));
+    SESSION.with_mut(|cell| cell.drag = Some(drag));
 }
 
-/// Performs one planned [`Step`] on `tier`.
-fn apply_step(
-    st: &mut EditorState,
-    tier: usize,
-    step: Step,
-    now: Duration,
-) -> Result<Option<AppliedEdit>, EditError> {
-    Ok(match step {
-        Step::Angle(deg) => st
-            .set_tier_angle(tier, deg, now)?
-            .map(|change| AppliedEdit {
-                generation: change.generation,
-                replaced_meet: None,
-            }),
-        Step::Mast(mast) => st.pin_tier_mast(tier, mast, now)?.map(|pin| AppliedEdit {
-            generation: pin.change.generation,
-            replaced_meet: pin.replaced_meet,
-        }),
-        Step::Teeth(more) => st
-            .rotate_tier_indices(tier, more, now)?
-            .map(|change| AppliedEdit {
-                generation: change.generation,
-                replaced_meet: None,
-            }),
-    })
+/// Ends a gesture whose design changed underneath it: clears its feedback and says so.
+fn stop_gesture(ui: &MainWindow, ctx: &Shared, drag: &ActiveDrag, change: DesignChange) {
+    if !drag.provisional
+        && let Ok(mut st) = ctx.state.try_borrow_mut()
+    {
+        st.end_coalesce_run();
+    }
+    finish_ui(ui, ctx, drag);
+    show_toast(ui, change.stopped_toast(), MessageKind::Info);
 }
 
 /// Applies `value` to the design (when it differs from the last one), then refreshes the
 /// panel and submits the live replan for the dragged tier.
-fn apply_value(ui: &MainWindow, ctx: &Shared, drag: &mut ActiveDrag, value: DragValue) {
+///
+/// Answers with the [`DesignChange`] when the design is no longer the one the gesture
+/// started on ([`DesignChange::Replaced`] or [`DesignChange::Edited`]): nothing is applied
+/// then.
+fn apply_value(
+    ui: &MainWindow,
+    ctx: &Shared,
+    drag: &mut ActiveDrag,
+    value: DragValue,
+) -> Result<(), DesignChange> {
     if drag.provisional {
+        let moved = ctx
+            .state
+            .try_borrow()
+            .ok()
+            .and_then(|st| drag.change(epoch_of(&st), st.current_generation()));
+        if let Some(change) = moved {
+            return Err(change);
+        }
         // The provisional tier lives in `slice`'s session: same throttling and
         // apply-only-on-change rule, but no `EditorState`, history or panel refresh.
-        if drain_value(&mut drag.progress, value, slice::apply_step) {
+        if drag.drain(value, |step| Ok(slice::apply_step(step))) {
             slice::resubmit(ui, ctx);
         }
-        return;
+        return Ok(());
     }
     let Ok(mut st) = ctx.state.try_borrow_mut() else {
-        return;
+        return Ok(());
     };
+    if let Some(change) = drag.change(epoch_of(&st), st.current_generation()) {
+        return Err(change);
+    }
     let (tier, now) = (drag.tier, drag.gesture_now);
-    let mut failure: Option<String> = None;
-    let applied = drain_value(&mut drag.progress, value, |step| {
-        match apply_step(&mut st, tier, step, now) {
-            Ok(edit) => edit,
-            Err(error) => {
-                // A follower that would leave 0-90 degrees refuses the drag in words.
-                failure = Some(edit_error_text(&mut st, &error));
-                None
-            }
-        }
+    // A follower that would leave 0-90 degrees refuses the drag in words, which the hint line
+    // shows until the pointer is back.
+    let applied = drag.drain(value, |step| {
+        apply_step(&mut st, tier, step, now).map_err(|error| error.to_string())
     });
     if applied {
         // The tiers that follow the dragged tier through a relation moved with it.
@@ -409,24 +225,46 @@ fn apply_value(ui: &MainWindow, ctx: &Shared, drag: &mut ActiveDrag, value: Drag
             false,
         );
     }
-    drop(st);
-    if let Some(message) = failure {
-        show_toast(ui, &message, "error");
-    }
+    Ok(())
 }
 
-/// Every facet id of the given tiers, in tier order.
-fn facets_of_tiers(ctx: &Shared, tiers: &[usize]) -> Vec<u32> {
+/// Redraws everything from a full solve after the gesture's step was undone, the same
+/// refresh the Undo button runs.
+fn redraw_restored(ui: &MainWindow, ctx: &Shared) {
     let Ok(st) = ctx.state.try_borrow() else {
-        return Vec::new();
+        return;
+    };
+    refresh_editor_panel_stale(
+        ui,
+        &ctx.render_ctx,
+        &st,
+        &(0..st.design.tiers.len()).collect(),
+    );
+    submit_preview_replan(
+        ui,
+        &ctx.render_ctx,
+        &ctx.preview_state,
+        &ctx.solid_last_solved,
+        &st,
+        BTreeSet::new(),
+        true,
+    );
+}
+
+/// Every facet id of the given tiers, in tier order, with the numbering of the facet map the
+/// ids were computed from (`None` when there is no map, and so no ids).
+fn facets_of_tiers(ctx: &Shared, tiers: &[usize]) -> (Vec<u32>, Option<u64>) {
+    let Ok(st) = ctx.state.try_borrow() else {
+        return (Vec::new(), None);
     };
     let Some(map) = handles::facet_map_for(ctx, st.current_generation(), &st.design) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    tiers
+    let ids = tiers
         .iter()
         .flat_map(|&tier| map.facets_of_tier(tier).iter().copied())
-        .collect()
+        .collect();
+    (ids, Some(numbering_of_map(&map)))
 }
 
 /// Words the live hint ("P1 -> 41.3 deg, 3 other tiers follow") and outlines the tiers
@@ -438,28 +276,36 @@ fn refresh_feedback(ui: &MainWindow, ctx: &Shared, drag: &mut ActiveDrag) {
         }
         return;
     }
-    let moved = handles::aligned_masts(ctx, drag.start_masts.len()).map_or_else(Vec::new, |now| {
-        moved_tiers(&drag.start_masts, &now, drag.tier, MOVED_TOLERANCE)
-    });
-    let hint = text::drag_live_hint(drag.start.kind, &drag.label, &live_value(drag), moved.len());
+    let now = handles::aligned_masts(ctx, drag.start_masts.len());
+    let (hint, moved) = drag.live_feedback(now.as_deref());
     set_hint(ui, &hint);
     if moved != drag.outlined {
-        let ids = facets_of_tiers(ctx, &moved);
+        let (ids, numbering) = facets_of_tiers(ctx, &moved);
         drag.outlined = moved;
-        resubmit_facet_overlay(&ctx.preview_state, |overlay| overlay.moved = ids);
+        // Stamped with the numbering of the map the ids came from: the worker draws the
+        // outline only on a stone numbered the same way.
+        match numbering {
+            Some(numbering) => {
+                resubmit_facet_overlay_from_map(&ctx.preview_state, numbering, |overlay| {
+                    overlay.moved = ids;
+                });
+            }
+            None => resubmit_facet_overlay(&ctx.preview_state, |overlay| overlay.moved = ids),
+        }
     }
 }
 
 /// A solid-preview frame landed mid-drag: its masts show which tiers follow now.
 pub(super) fn update_feedback(ui: &MainWindow, ctx: &Shared) {
-    let Some(mut drag) = SESSION.with(|cell| cell.borrow_mut().drag.take()) else {
+    let Some(mut drag) = SESSION.with_mut(|cell| cell.drag.take()) else {
         return;
     };
     refresh_feedback(ui, ctx, &mut drag);
-    SESSION.with(|cell| cell.borrow_mut().drag = Some(drag));
+    SESSION.with_mut(|cell| cell.drag = Some(drag));
 }
 
-/// Clears everything the drag showed: the outline, the hint, the lit handle.
+/// Clears everything the drag showed (the outline, the hint, the lit handle) and puts the
+/// handles on the facet as it is now.
 fn finish_ui(ui: &MainWindow, ctx: &Shared, drag: &ActiveDrag) {
     if !drag.outlined.is_empty() {
         resubmit_facet_overlay(&ctx.preview_state, |overlay| overlay.moved.clear());
@@ -467,100 +313,87 @@ fn finish_ui(ui: &MainWindow, ctx: &Shared, drag: &ActiveDrag) {
     let model = ui.global::<ManipulateModel>();
     model.set_dragging(false);
     model.set_hovered_handle(-1);
-    SESSION.with(|cell| {
-        let mut session = cell.borrow_mut();
+    SESSION.with_mut(|session| {
         session.hovered = None;
         session.hover_hint_active = false;
     });
     slice::resting_hint(ui);
+    // While the drag ran, landed frames left the handles where the press found them, and the
+    // newest frame may be on screen already: no later one has to come.
+    handles::refresh_handles(ui, ctx);
 }
 
 /// `ManipulateModel.drag_end`: flushes the newest pointer value, keeps the gesture as
-/// its one undo step and says what it did.
+/// its one undo step and says what it did. A gesture that came back to its start is
+/// reverted without a toast.
 pub(super) fn end(ui: &MainWindow, ctx: &Shared) {
-    let Some(mut drag) = SESSION.with(|cell| cell.borrow_mut().drag.take()) else {
+    let Some(mut drag) = SESSION.with_mut(|cell| cell.drag.take()) else {
         return;
     };
     if let Some(value) = drag.requested {
-        apply_value(ui, ctx, &mut drag, value);
+        // A design that moved applies nothing here and is reported by `finish`.
+        let _reported_by_finish = apply_value(ui, ctx, &mut drag, value);
     }
-    if !drag.provisional
-        && let Ok(mut st) = ctx.state.try_borrow_mut()
-    {
-        st.history.end_coalesce_run();
-    }
+    let outcome = ctx.state.try_borrow_mut().ok().map(|mut st| {
+        let epoch = epoch_of(&st);
+        drag.finish(&mut *st, epoch)
+    });
     finish_ui(ui, ctx, &drag);
-    // A provisional drag has no history entry and no toast: the hint line and the
-    // Keep button are its feedback.
-    if drag.progress.applied_any && !drag.provisional {
-        let toast = text::drag_done_toast(
-            drag.start.kind,
-            &drag.label,
-            &final_value(&drag),
-            drag.progress.replaced_meet.as_ref(),
-        );
-        show_toast(ui, &toast, "info");
+    // The end has a message of its own, which must stand alone.
+    let told = matches!(outcome, Some(Ok(GestureEnd::DesignMoved(_)) | Err(_)));
+    // The hint line is cleared now, so a drag released on a refused value tells why once. The
+    // reason goes first: it stays on screen, while the next message takes a passing one off.
+    if let Some(reason) = drag.refusal_to_tell(told) {
+        show_toast(ui, reason, MessageKind::Error);
+    }
+    match outcome {
+        Some(Ok(GestureEnd::Kept { toast })) => show_toast(ui, &toast, MessageKind::Info),
+        Some(Ok(GestureEnd::Reverted)) => redraw_restored(ui, ctx),
+        Some(Ok(GestureEnd::DesignMoved(change))) => {
+            show_toast(ui, change.stopped_toast(), MessageKind::Info);
+        }
+        Some(Err(error)) => {
+            let toast = text::drag_cancel_failed_toast(&error.to_string());
+            show_toast(ui, &toast, MessageKind::Error);
+        }
+        // A provisional drag has no history entry and no toast: the hint line and the
+        // Keep button are its feedback.
+        Some(Ok(GestureEnd::Unchanged)) | None => {}
     }
 }
 
 /// `ManipulateModel.drag_cancel`: undoes the gesture's one step, if it applied any.
 pub(super) fn cancel(ui: &MainWindow, ctx: &Shared) {
-    let Some(drag) = SESSION.with(|cell| cell.borrow_mut().drag.take()) else {
+    let Some(drag) = SESSION.with_mut(|cell| cell.drag.take()) else {
         return;
     };
     if drag.provisional {
         if let Some(tier) = drag.restore.clone() {
             slice::restore_tier(ui, ctx, tier);
         }
-    } else if drag.progress.applied_any {
-        undo_gesture(ui, ctx, &drag);
-    } else if let Ok(mut st) = ctx.state.try_borrow_mut() {
-        st.history.end_coalesce_run();
+    } else {
+        let outcome = ctx.state.try_borrow_mut().ok().map(|mut st| {
+            let epoch = epoch_of(&st);
+            cancel_gesture_edit(
+                &mut *st,
+                drag.anchor,
+                drag.progress.applied_generation,
+                epoch,
+            )
+        });
+        if let Some(outcome) = outcome {
+            if outcome == GestureUndo::Restored {
+                redraw_restored(ui, ctx);
+            }
+            if let Some(toast) = outcome.toast() {
+                let kind = if matches!(outcome, GestureUndo::Failed(_)) {
+                    MessageKind::Error
+                } else {
+                    MessageKind::Info
+                };
+                show_toast(ui, &toast, kind);
+            }
+        }
     }
     finish_ui(ui, ctx, &drag);
-}
-
-/// Undoes the gesture's coalesced step, provided it is still the newest change to the design.
-///
-/// It then redraws everything from a full solve, the same refresh the Undo button runs.
-fn undo_gesture(ui: &MainWindow, ctx: &Shared, drag: &ActiveDrag) {
-    let Ok(mut st) = ctx.state.try_borrow_mut() else {
-        return;
-    };
-    st.history.end_coalesce_run();
-    if Some(st.current_generation()) != drag.progress.applied_generation {
-        drop(st);
-        show_toast(
-            ui,
-            "Something else changed the design during the drag, so Escape left it alone. Use Undo to step back.",
-            "info",
-        );
-        return;
-    }
-    match st.undo() {
-        Ok(true) => {
-            refresh_editor_panel_stale(
-                ui,
-                &ctx.render_ctx,
-                &st,
-                &(0..st.design.tiers.len()).collect(),
-            );
-            submit_preview_replan(
-                ui,
-                &ctx.render_ctx,
-                &ctx.preview_state,
-                &ctx.solid_last_solved,
-                &st,
-                BTreeSet::new(),
-                true,
-            );
-            drop(st);
-            show_toast(ui, CANCELLED_TOAST, "info");
-        }
-        Ok(false) => {}
-        Err(error) => {
-            drop(st);
-            show_toast(ui, &format!("Could not cancel the drag: {error}"), "error");
-        }
-    }
 }

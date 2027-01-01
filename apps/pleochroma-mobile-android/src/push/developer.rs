@@ -432,7 +432,7 @@ pub fn fmt_ms(ms: u64) -> String {
     }
 }
 
-/// The title and body of a delete confirmation (blueprint 4.5 "Delete").
+/// The title and body of a delete confirmation ("Delete").
 ///
 /// `kept` names the files that stay because they are being written: (tracer, probe).
 #[must_use]
@@ -603,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_texts_follow_the_blueprint() {
+    fn delete_texts_name_the_count_and_the_kind() {
         assert_eq!(
             delete_texts(2, 0, (false, false)),
             (

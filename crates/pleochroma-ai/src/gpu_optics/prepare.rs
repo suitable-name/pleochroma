@@ -1,12 +1,14 @@
 //! Candidate packing. The d-line conventions follow metrics/{prepared,birefringent}.rs.
-use super::{OpticalError, fan::FanGeometry};
+use super::{OpticalError, capacity::MAX_BANDS_PER_AXIS, fan::FanGeometry};
+use crate::env::material_features::{
+    absorption_slots, validate_absorption, validate_absorption_samples, validate_material,
+};
 use glam::{Mat3, Vec3};
 use pleochroma::{
     color::{
         metrics::{FinishedStone, PROFILE_AZIMUTHS_DEG, camera_view_basis},
         principal_axes::PrincipalFrame,
     },
-    geometry::tool::MAX_TOOL_PRIMITIVES,
     optics::{
         materials::{CrystalSystem, GemMaterial},
         raytracer::FacetFinish,
@@ -18,48 +20,40 @@ pub(super) fn validate(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
 ) -> Result<(), OpticalError> {
-    // The shared bound: the CUDA solid enumerator needs six bounding-box planes of its own,
-    // so a design above this limit would pass the optical gate and then hard-fail on the width
-    // measurement with no CPU fallback.
-    if stone.geom.planes.len() > crate::gpu_solid::REAL_PLANE_LIMIT {
-        return Err(OpticalError::Unsupported(format!(
-            "more than {} facet planes",
-            crate::gpu_solid::REAL_PLANE_LIMIT
-        )));
-    }
-    if stone.geom.tools.len() > MAX_TOOL_PRIMITIVES {
-        return Err(OpticalError::Unsupported(format!(
-            "more than {MAX_TOOL_PRIMITIVES} tools"
-        )));
-    }
-    if stone
-        .geom
+    let geometry = stone.geometry();
+    if geometry
         .planes
         .iter()
-        .any(|p| !p.d.is_finite() || p.normal.iter().any(|v| !v.is_finite()))
+        .any(|p| !p.d.is_finite() || Vec3::from_slice(&p.normal).try_normalize().is_none())
     {
-        return Err(OpticalError::InvalidInput("non-finite facet plane".into()));
+        return Err(OpticalError::InvalidInput(
+            "zero-normal or non-finite facet plane".into(),
+        ));
     }
-    for t in stone.geom.tools {
+    for t in geometry.tools {
         t.validate()
             .map_err(|e| OpticalError::InvalidInput(e.to_string()))?;
     }
-    if !material.dispersion.evaluate(589.3).is_finite()
-        || !material.c_axis.is_finite()
-        || !material.birefringence_delta.is_finite()
+    if let Some(reason) =
+        crate::gpu_solid::geometry_limit(geometry.planes.len(), geometry.tools.len())
     {
-        return Err(OpticalError::InvalidInput(
-            "non-finite optical material".into(),
-        ));
+        return Err(OpticalError::Unsupported(reason));
     }
-    let tensor = &material.absorption;
-    if tensor.o_ray.len() > 4096
-        || tensor.e_ray.len() > 4096
-        || tensor.beta_ray.as_ref().is_some_and(|b| b.len() > 4096)
+    super::tools::validate_packed(geometry.tools)?;
+    validate_material(material).map_err(|detail| OpticalError::InvalidInput(detail.into()))?;
+    for (name, bands) in ["o_ray", "beta_ray", "e_ray"]
+        .into_iter()
+        .zip(absorption_slots(material))
     {
-        return Err(OpticalError::Unsupported(
-            "more than 4096 absorption bands per principal axis".into(),
-        ));
+        validate_absorption(bands)
+            .map_err(|detail| OpticalError::InvalidInput(format!("absorption {name}: {detail}")))?;
+        if bands.len() > MAX_BANDS_PER_AXIS {
+            return Err(OpticalError::Unsupported(format!(
+                "absorption {name} has more than {MAX_BANDS_PER_AXIS} bands"
+            )));
+        }
+        validate_absorption_samples(bands)
+            .map_err(|detail| OpticalError::InvalidInput(format!("absorption {name}: {detail}")))?;
     }
     Ok(())
 }
@@ -68,10 +62,8 @@ pub(super) fn validate(
 /// the stone's girdle half-width `fan.half_width()` (index 30), the scale of the interior
 /// ray offset.
 pub(super) fn material_params(material: &GemMaterial, fan: FanGeometry) -> Vec<f32> {
-    let no = material.dispersion.evaluate(589.3).max(1.1);
-    let ne = material
-        .extraordinary_index_at(589.3, material.dispersion.evaluate(589.3))
-        .max(1.001);
+    let no = material.dispersion.evaluate(589.3);
+    let ne = material.extraordinary_index_at(589.3, no);
     let c = material.c_axis.try_normalize().unwrap_or(Vec3::Y);
     let biaxial = material.biaxial_indicatrix(589.3);
     let anisotropic = material.crystal_system != CrystalSystem::Cubic
@@ -94,17 +86,35 @@ pub(super) fn material_params(material: &GemMaterial, fan: FanGeometry) -> Vec<f
     data.extend(frame.axes().to_cols_array());
     data.push(if principal.is_some() { 1.0 } else { 0.0 });
     data.push(if biaxial.is_some() { 2.0 } else { 1.0 });
-    data.push(material.extraordinary_index_at(589.3, no) - no);
+    data.push(ne - no);
     data.push(fan.half_width());
     data
 }
 
+pub(super) fn validate_packed_material(
+    material: &GemMaterial,
+    fan: FanGeometry,
+) -> Result<(), OpticalError> {
+    let params = material_params(material, fan);
+    if params.iter().any(|value| !value.is_finite()) {
+        return Err(OpticalError::InvalidInput(
+            "non-finite packed material or fan parameter".into(),
+        ));
+    }
+    if params[1..6].iter().any(|n| !n.powi(4).is_finite()) {
+        return Err(OpticalError::InvalidInput(
+            "principal refractive index exceeds the device arithmetic range".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn finishes(stone: FinishedStone<'_>) -> Vec<u32> {
-    if !stone.finishes.contains(&FacetFinish::Frosted) {
+    let finishes = stone.finishes();
+    if !finishes.contains(&FacetFinish::Frosted) {
         return vec![0];
     }
-    stone
-        .finishes
+    finishes
         .iter()
         .map(|f| u32::from(*f == FacetFinish::Frosted))
         .collect()
@@ -143,17 +153,15 @@ pub(super) fn pose_data(poses: &[(f32, f32)], fan: FanGeometry, faceup_first: bo
     out
 }
 
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the grid cells are written as `a * b + c`, the expressions the CPU metrics evaluate (`evaluate.rs`), so every ray origin matches bit for bit"
-)]
 pub(super) fn cells() -> Vec<f32> {
     let mut out = Vec::new();
     for ix in 0..18 {
         for iz in 0..18 {
-            let u = ((ix as f32 + 0.5) / 18.0) * 2.0 - 1.0;
-            let v = ((iz as f32 + 0.5) / 18.0) * 2.0 - 1.0;
-            if v * v + u * u <= 0.70 {
+            let u_from_zero = ((ix as f32 + 0.5) / 18.0) * 2.0;
+            let v_from_zero = ((iz as f32 + 0.5) / 18.0) * 2.0;
+            let (u, v) = (u_from_zero - 1.0, v_from_zero - 1.0);
+            let (u_squared, v_squared) = (u * u, v * v);
+            if v_squared + u_squared <= 0.70 {
                 out.extend([u, v]);
             }
         }

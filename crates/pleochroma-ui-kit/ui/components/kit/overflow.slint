@@ -1,0 +1,12 @@
+// How many entries of a row fit beside a "+3" button that lists them all.
+export global OverflowRow {
+    // An entry needs `least`, the button `more`. All of them when they fit, else at least one.
+    pure public function shown(count: int, room: length, least: length, more: length) -> int {
+        return count * least <= room ? count : Math.max(1, Math.floor((room - more) / least));
+    }
+
+    // The width each shown entry may take.
+    pure public function each(shown: int, count: int, room: length, more: length) -> length {
+        return Math.max(0px, room - (shown < count ? more : 0px)) / Math.max(1, shown);
+    }
+}

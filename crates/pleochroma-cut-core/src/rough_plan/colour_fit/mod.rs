@@ -1,4 +1,4 @@
-//! Rough colour and colour zoning from rig photos.
+//! Rough color and color zoning from rig photos.
 //!
 //! - [`forward`]: the forward path tracer of the rig. It traces every working pixel's
 //!   paths once, stores them as `(zone lengths, weight)` records, and evaluates any candidate

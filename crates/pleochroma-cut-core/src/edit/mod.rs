@@ -25,6 +25,7 @@ mod apply_settings;
 mod apply_shift;
 mod apply_surface;
 mod check;
+mod details;
 mod edit_type;
 mod history;
 mod schedule_state;

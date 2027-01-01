@@ -6,7 +6,7 @@
 //! any offset: the domain structure of opal and labradorite (`structure`, with its seed and flag
 //! in `header`) and the abraded-edge band (`edge`).
 //!
-//! # Layout (304 bytes, at offset 2800 of the material)
+//! # Layout (304 bytes, at offset 3248 of the material)
 //!
 //! | Field | Offset | Content |
 //! |---|---|---|
@@ -27,7 +27,7 @@
 use core::mem::offset_of;
 
 use crate::optics::{
-    inclusions::{FamilyKind, MAX_FAMILIES, bragg::BraggStructure},
+    inclusions::{FamilyKind, MAX_FAMILIES, NEEDLE_LOBE_FLOOR, bragg::BraggStructure},
     materials::GemMaterial,
     raytracer::scattering::hg::{clamped_asymmetry, clamped_sigma_s},
 };
@@ -106,11 +106,14 @@ pub struct GpuInclusionBlock {
     /// `[sigma, p, lobe, rho]`: the strength at 550 nm, the spectral exponent, the lobe width
     /// and the needle azimuthal forwardness.
     pub fam_params: [[f32; 4]; MAX_FAMILIES],
-    /// `[sigma_HG, g, 0, 0]`.
+    /// `[sigma_HG, g, a, b]`: the Henyey-Greenstein haze (set only with inclusions); `a` and `b`
+    /// are the machine sweep of the abraded-edge band, written by
+    /// `SurfaceUpload::apply_to_material` (zero otherwise).
     pub haze: [f32; 4],
     /// The domain structure of opal and labradorite; zero when off.
     pub structure: [[f32; 4]; STRUCTURE_ROWS],
-    /// `[width, alpha, 0, 0]`, the abraded-edge band; zero when off.
+    /// `[width, alpha, halo_rq_nm, arm_offset_deg]`, the abraded-edge band; zero when off.
+    /// [`Self::with_edge`] sets the first two; `SurfaceUpload::apply_to_material` sets all four.
     pub edge: [f32; 4],
     /// The columns of the domain map's `lattice_from_world` ([`structure_lattice`]); zero
     /// unless the structure is posed.
@@ -138,6 +141,15 @@ const _: () = {
     assert!(MAX_FAMILIES == 4);
 };
 
+/// The lobe width written for a family: a needle's is floored at [`NEEDLE_LOBE_FLOOR`] like the
+/// CPU's `needle_lobe`, because an ideal cone has no density at the direction it samples.
+pub(super) const fn encoded_lobe(kind: FamilyKind, lobe: f32) -> f32 {
+    match kind {
+        FamilyKind::Platelet => lobe,
+        FamilyKind::Needle | FamilyKind::RandomNeedle => lobe.max(NEEDLE_LOBE_FLOOR),
+    }
+}
+
 impl GpuInclusionBlock {
     /// The block of `material`: its oriented families and the haze that goes with them, all
     /// zero when the material has no active inclusions (the same gate the CPU tracer reads,
@@ -154,8 +166,11 @@ impl GpuInclusionBlock {
                 FamilyKind::Platelet => family_kind::PLATELET,
                 FamilyKind::RandomNeedle => family_kind::RANDOM_NEEDLE,
             };
+            // The CPU reads a needle's lobe through `needle_lobe` (floored); the shader has no
+            // floor of its own, so the block carries the floored width.
+            let lobe = encoded_lobe(family.kind, family.lobe);
             block.fam_dir[slot] = [family.dir.x, family.dir.y, family.dir.z, kind];
-            block.fam_params[slot] = [family.sigma, f32::from(family.p), family.lobe, family.rho];
+            block.fam_params[slot] = [family.sigma, f32::from(family.p), lobe, family.rho];
             block.header[0] += 1;
         }
         block.haze = [

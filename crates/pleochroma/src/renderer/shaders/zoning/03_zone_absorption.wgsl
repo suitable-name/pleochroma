@@ -2,7 +2,7 @@
 // Zoned absorption, unit 3 of 3: the zoned interior segment.
 //
 // WGSL twin of `optics::raytracer::zoned::segment_optical_depths` plus the exp attenuation
-// of `absorption::apply_segment_absorption`. It replaces the homogeneous
+// of `absorption::apply_segment_absorption_solved`. It replaces the homogeneous
 // `exp(-alpha * path)` of one interior segment by
 //
 //     exp(-sum_z alpha_z * len_z)        (alpha_z per channel, len_z in mm)
@@ -17,174 +17,237 @@
 //   segment: len_z = scaled * (raw_z / sum(raw)) with scaled = hit_t * absorption_path_scale,
 //   so a segment inside one zone gets exactly `scaled`, bit for bit the unzoned product.
 //
-// Per-zone alphas follow `channel_absorption_alphas_assigned` exactly: the assigned
+// Per-zone alphas follow `channel_absorption_alphas_solved` exactly: the assigned
 // eigenmode on an anisotropic host, the eigenmode midpoint on an isotropic-by-symmetry one.
-// Zone 0 (the base zone) uses the per-ray hoisted arrays, which `GpuGemMaterial::encode`
-// filled from the zoning's base tensor; zones 1..=4 evaluate their own band sets here.
+// Zone 0 (the base zone) uses the per-ray hoisted tables (`HOIST_ALPHA_*`), which `GpuGemMaterial::encode`
+// filled from the zoning's base tensor; zones 1..=4 evaluate their own band sets
+// lazily, per crossed zone, through `zone_band_sums`.
 // ---------------------------------------------------------------------------------
 
 // Per-zone path length in mm of the segment origin + dir * t, t in [0, hit_t] (model
 // units): `ZonedCache::lengths_mm` with t0 = 0.
-fn zone_lengths_mm(origin: vec3<f32>, dir: vec3<f32>, hit_t: f32, path_scale: f32) -> array<f32, 5> {
-    // Explicit zeros, as in `zone_fractions_sharp`: both early returns hand back a partly
-    // written array.
-    var out = array<f32, 5>();
+// Scratch tables of this unit (private, one writer per invocation, reset before use): the
+// per-zone lengths in mm that `zone_lengths_mm` leaves, and the per-channel optical depth that
+// `zoned_interior_absorption` accumulates.
+var<private> ZONE_MM: array<f32, ZONE_SLOTS> = array<f32, ZONE_SLOTS>();
+var<private> ZONE_ABSORB_DEPTH: array<f32, 8> = array<f32, 8>();
+
+// The five lengths are left in `ZONE_MM`.
+fn zone_lengths_mm(origin: vec3<f32>, dir: vec3<f32>, hit_t: f32, path_scale: f32) {
+    // Explicit zeros: both early returns leave a partly written table.
+    for (var i: u32 = 0u; i < ZONE_SLOTS; i = i + 1u) {
+        ZONE_MM[i] = 0.0;
+    }
     let scaled = hit_t * path_scale;
     if (!(scaled > 0.0)) {
-        return out;
+        return;
     }
     let seg_a = origin * path_scale;
     let seg_b = (origin + dir * hit_t) * path_scale;
-    let raw = zone_lengths(seg_a, seg_b);
-    let total = raw[0] + raw[1] + raw[2] + raw[3] + raw[4];
+    zone_lengths(seg_a, seg_b);
+    let total = zone_len_total();
     if (!(total > 0.0)) {
         // A degenerate kernel answer: charge the base zone rather than lose the path.
-        out[0] = scaled;
-        return out;
+        ZONE_MM[0] = scaled;
+        return;
     }
-    for (var i: u32 = 0u; i < 5u; i = i + 1u) {
+    for (var i: u32 = 0u; i < ZONE_SLOTS; i = i + 1u) {
         // WGSL division is only accurate to ~2.5 ULP, so `total / total` is not guaranteed
         // to be exactly 1.0 on every GPU. A zone holding the whole segment must get exactly
         // `scaled` (bit for bit the unzoned product), so that case skips the division.
-        if (raw[i] >= total) {
-            out[i] = scaled;
+        if (ZONE_LEN[i] >= total) {
+            ZONE_MM[i] = scaled;
         } else {
-            out[i] = scaled * (raw[i] / total);
+            ZONE_MM[i] = scaled * (ZONE_LEN[i] / total);
         }
     }
-    return out;
 }
 
-// One zone's absorption coefficient for one channel: the same three-way branch the
-// homogeneous absorption block uses (`transport_bounce_step`), parameterised by the zone's
-// own principal-direction coefficients. A biaxial stone takes the biaxial mode field whatever
-// the absorption: a zone without a beta band set passes its ordinary coefficient as
-// `alpha_beta`, which is the two-coefficient tensor.
-fn zone_channel_alpha(
-    alpha_o: f32,
-    alpha_e: f32,
-    alpha_beta: f32,
-    is_anisotropic: bool,
-    is_biaxial: bool,
-    c_axis: vec3<f32>,
-    k_hat: vec3<f32>,
-    is_extraordinary: bool,
-    n_alpha: f32,
-    n_beta: f32,
-    n_gamma: f32,
-    biax_ax0: vec3<f32>,
-    biax_ax1: vec3<f32>,
-    biax_ax2: vec3<f32>,
-    n_o_hero_seed: f32,
-    n_e_hero_seed: f32,
-    eigen_a: vec3<f32>,
-    eigen_b: vec3<f32>,
-) -> f32 {
-    if (is_anisotropic) {
-        if (is_biaxial) {
-            return assigned_mode_alpha_biaxial(
-                alpha_o, alpha_beta, alpha_e,
-                n_alpha, n_beta, n_gamma, biax_ax0, biax_ax1, biax_ax2,
-                c_axis, k_hat, is_extraordinary,
-            );
-        }
-        return assigned_mode_alpha_uniaxial(
-            alpha_o, alpha_e, c_axis, k_hat, is_extraordinary, n_o_hero_seed, n_e_hero_seed,
+// Every GPU zone tensor is expressed in the host's principal axes. At fixed wave normal and
+// mode, only the principal index triple can make the projected field depend on the wavelength.
+struct AbsorptionFrame {
+    axes: mat3x3<f32>,
+    wave: vec3<f32>,
+    anisotropic: bool,
+    biaxial: bool,
+    extraordinary: bool,
+}
+
+struct AbsorptionGeometry {
+    first: vec3<f32>,
+    second: vec3<f32>,
+}
+
+struct AbsorptionGroup {
+    channels: u32,
+    indices: vec3<f32>,
+    geometry: AbsorptionGeometry,
+}
+
+var<private> ABSORPTION_FRAME_INDICES: array<vec3<f32>, 8> = array<vec3<f32>, 8>();
+
+fn absorption_frame(rc: RayConstants, wave: vec3<f32>, extraordinary: bool) -> AbsorptionFrame {
+    if (rc.is_anisotropic && rc.is_biaxial) {
+        return AbsorptionFrame(mat3x3<f32>(rc.biax_ax0, rc.biax_ax1, rc.biax_ax2), wave, true, true, extraordinary);
+    }
+    let c = normalize_or_zero(rc.c_axis);
+    let a = stable_orthonormal_basis_t(c);
+    return AbsorptionFrame(mat3x3<f32>(a, cross(c, a), c), wave, rc.is_anisotropic, false, extraordinary);
+}
+
+fn absorption_projection(axes: mat3x3<f32>, e: vec3<f32>) -> vec3<f32> {
+    let a = axes[0];
+    let b = axes[1];
+    let c = axes[2];
+    let l0 = a.x * e.x + a.y * e.y + a.z * e.z;
+    let l1 = b.x * e.x + b.y * e.y + b.z * e.z;
+    let l2 = c.x * e.x + c.y * e.y + c.z * e.z;
+    return vec3<f32>(l0 * l0, l1 * l1, l2 * l2);
+}
+
+fn absorption_geometry(frame: AbsorptionFrame, indices: vec3<f32>, c_axis: vec3<f32>) -> AbsorptionGeometry {
+    let axes = frame.axes;
+    if (frame.biaxial) {
+        let e = biaxial_assigned_mode_e_field(
+            indices.x, indices.y, indices.z, axes[0], axes[1], axes[2], frame.wave, frame.extraordinary,
         );
+        return AbsorptionGeometry(absorption_projection(axes, e), vec3<f32>(0.0));
     }
-    return isotropic_channel_alpha(alpha_o, alpha_e, c_axis, eigen_a, eigen_b);
+    if (frame.anisotropic) {
+        let e = assigned_mode_e_field_uniaxial(frame.wave, c_axis, frame.extraordinary, indices.x, indices.z);
+        return AbsorptionGeometry(absorption_projection(axes, e), vec3<f32>(0.0));
+    }
+    let first = ordinary_eigen_polarization(frame.wave, c_axis);
+    let second = normalize_or_zero(cross(frame.wave, first));
+    return AbsorptionGeometry(absorption_projection(axes, first), absorption_projection(axes, second));
 }
 
-// Applies the zoned absorption of one interior segment to `stokes`.
-fn zoned_interior_absorption(
-    hit_t: f32,
-    seg_origin: vec3<f32>,
-    seg_dir: vec3<f32>,
-    k_hat: vec3<f32>,
-    lambdas: ptr<function, array<f32, 8>>,
-    is_anisotropic: bool,
-    is_biaxial: bool,
-    c_axis: vec3<f32>,
-    n_alpha: f32,
-    n_beta: f32,
-    n_gamma: f32,
-    biax_ax0: vec3<f32>,
-    biax_ax1: vec3<f32>,
-    biax_ax2: vec3<f32>,
-    n_o_hero_seed: f32,
-    n_e_hero_seed: f32,
-    is_extraordinary: bool,
-    alpha_o_hoisted: array<f32, 8>,
-    alpha_e_hoisted: array<f32, 8>,
-    alpha_beta_hoisted: array<f32, 8>,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-) {
-    let lens = zone_lengths_mm(seg_origin, seg_dir, hit_t, material.absorption_path_scale);
-    // The same clamp as `zone_lengths_local`: a corrupt count cannot index `lens` or the table
-    // out of range.
-    let count = min(material.zones.header.zone_count, ZONE_MAX);
+fn absorption_uses_indices(frame: AbsorptionFrame) -> bool {
+    return frame.anisotropic && (frame.biaxial || frame.extraordinary);
+}
 
-    // The isotropic-by-symmetry branch's eigen directions depend on the ray only.
-    var eigen_a = vec3<f32>(0.0, 0.0, 0.0);
-    var eigen_b = vec3<f32>(0.0, 0.0, 0.0);
-    if (!is_anisotropic) {
-        eigen_a = ordinary_eigen_polarization(k_hat, c_axis);
-        eigen_b = extraordinary_eigen_polarization(k_hat, c_axis);
-    }
-
-    // sum_z alpha_z * len_z per channel, accumulated with fma in zone order like the CPU's
-    // `optical_depths`. A zone with no path contributes alpha * 0 = 0 exactly, so it is skipped.
-    var depth = array<f32, 8>();
-    if (lens[0] > 0.0) {
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            let alpha = zone_channel_alpha(
-                alpha_o_hoisted[k], alpha_e_hoisted[k], alpha_beta_hoisted[k],
-                is_anisotropic, is_biaxial, c_axis, k_hat, is_extraordinary,
-                n_alpha, n_beta, n_gamma, biax_ax0, biax_ax1, biax_ax2,
-                n_o_hero_seed, n_e_hero_seed, eigen_a, eigen_b,
-            );
-            depth[k] = fma(alpha, lens[0], depth[k]);
+// Only the active slots are read, and only on this same segment. Crystal boundary transport
+// carries one wave normal for the compatible channels, after testing their solved directions.
+fn absorption_prepare_indices(frame: AbsorptionFrame, rc: RayConstants) {
+    if (absorption_uses_indices(frame)) {
+        for (var k = 0u; k < NUM_CHANNELS; k++) {
+            ABSORPTION_FRAME_INDICES[k] = crystal_indices(k, rc);
         }
     }
-    for (var zi: u32 = 0u; zi < count; zi = zi + 1u) {
-        let len_z = lens[zi + 1u];
-        if (!(len_z > 0.0)) {
-            continue;
-        }
-        let has_beta = is_biaxial && material.zones.absorption[zi].has_beta_ray != 0u;
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            let lambda = (*lambdas)[k];
-            let a_o = spectral_absorption(
-                material.zones.absorption[zi].o_ray_bands,
-                material.zones.absorption[zi].o_ray_band_count,
-                lambda,
-            );
-            let a_e = spectral_absorption(
-                material.zones.absorption[zi].e_ray_bands,
-                material.zones.absorption[zi].e_ray_band_count,
-                lambda,
-            );
-            var a_beta: f32 = a_o;
-            if (has_beta) {
-                a_beta = spectral_absorption(
-                    material.zones.absorption[zi].beta_ray_bands,
-                    material.zones.absorption[zi].beta_ray_band_count,
-                    lambda,
-                );
+}
+
+fn absorption_recompute_geometry() -> bool {
+    return false; // ABSORPTION_RECOMPUTE_GEOMETRY
+}
+
+fn absorption_next_group(frame: AbsorptionFrame, c_axis: vec3<f32>, remaining: u32) -> AbsorptionGroup {
+    let first = firstTrailingBit(remaining);
+    var channels = 1u << first;
+    var indices = vec3<f32>(0.0);
+    var geometry = AbsorptionGeometry();
+    if (absorption_uses_indices(frame)) {
+        indices = ABSORPTION_FRAME_INDICES[first];
+        if (!absorption_recompute_geometry()) {
+            for (var other = remaining & ~channels; other != 0u; other &= other - 1u) {
+                let k = firstTrailingBit(other);
+                if (all(bitcast<vec3<u32>>(indices) == bitcast<vec3<u32>>(ABSORPTION_FRAME_INDICES[k]))) {
+                    channels |= 1u << k;
+                }
             }
-            let alpha = zone_channel_alpha(
-                a_o, a_e, a_beta,
-                is_anisotropic, is_biaxial, c_axis, k_hat, is_extraordinary,
-                n_alpha, n_beta, n_gamma, biax_ax0, biax_ax1, biax_ax2,
-                n_o_hero_seed, n_e_hero_seed, eigen_a, eigen_b,
-            );
-            depth[k] = fma(alpha, len_z, depth[k]);
+        }
+    } else if (!absorption_recompute_geometry()) {
+        channels = remaining;
+    }
+    if (!absorption_recompute_geometry()) {
+        geometry = absorption_geometry(frame, indices, c_axis);
+    }
+    return AbsorptionGroup(channels, indices, geometry);
+}
+
+// Preserve the axis terms and the midpoint separately so geometry reuse cannot reassociate
+// the two ordinary terms or the two eigenmode forms.
+fn absorption_form(coefficients: vec3<f32>, projection: vec3<f32>) -> f32 {
+    return coefficients.x * projection.x + coefficients.y * projection.y + coefficients.z * projection.z;
+}
+
+fn absorption_group_alpha(
+    frame: AbsorptionFrame, group: AbsorptionGroup, c_axis: vec3<f32>, a_o_e_beta: vec3<f32>,
+) -> f32 {
+    var geometry = group.geometry;
+    if (absorption_recompute_geometry()) {
+        geometry = absorption_geometry(frame, group.indices, c_axis);
+    }
+    let coefficients = vec3<f32>(a_o_e_beta.x, select(a_o_e_beta.x, a_o_e_beta.z, frame.biaxial), a_o_e_beta.y);
+    let first = absorption_form(coefficients, geometry.first);
+    if (frame.anisotropic) {
+        return first;
+    }
+    return 0.5 * (first + absorption_form(coefficients, geometry.second));
+}
+
+fn base_absorption_coefficients(k: u32) -> vec3<f32> {
+    return vec3<f32>(HOIST_ALPHA_O[k], HOIST_ALPHA_E[k], HOIST_ALPHA_BETA[k]);
+}
+
+// The band sums (ordinary, extraordinary, beta) of shaped zone `zi` at `lambda`; beta is the
+// ordinary sum when the zone has no beta band set. The one place the zone band loop lives:
+// `zoned_interior_absorption` and the megakernel's `zoned_scatter_zone_alphas` both call it.
+fn zone_band_sums(zi: u32, has_beta: bool, lambda: f32) -> vec3<f32> {
+    var a_o: f32 = 0.0;
+    for (var i: u32 = 0u; i < min(material.zones.absorption[zi].o_ray_band_count, 8u); i = i + 1u) {
+        a_o = a_o + absorption_band_term(material.zones.absorption[zi].o_ray_bands[i], lambda);
+    }
+    var a_e: f32 = 0.0;
+    for (var i: u32 = 0u; i < min(material.zones.absorption[zi].e_ray_band_count, 8u); i = i + 1u) {
+        a_e = a_e + absorption_band_term(material.zones.absorption[zi].e_ray_bands[i], lambda);
+    }
+    var a_beta: f32 = a_o;
+    if (has_beta) {
+        a_beta = 0.0;
+        for (var i: u32 = 0u; i < min(material.zones.absorption[zi].beta_ray_band_count, 8u); i = i + 1u) {
+            a_beta = a_beta + absorption_band_term(material.zones.absorption[zi].beta_ray_bands[i], lambda);
         }
     }
+    return vec3<f32>(a_o, a_e, a_beta);
+}
 
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        // `exp_poly`, not the `exp()` builtin: the CPU's `apply_absorption` calls
-        // `crate::simd::exp_f32x8`.
-        (*stokes)[k] = (*stokes)[k] * exp_poly(-depth[k]);
+// Applies the zoned absorption of one interior segment to `RAY_STOKES`.
+fn zoned_interior_absorption(
+    hit_t: f32, seg_origin: vec3<f32>, seg_dir: vec3<f32>, k_hat: vec3<f32>,
+    rc: RayConstants, is_extraordinary: bool,
+) {
+    zone_lengths_mm(seg_origin, seg_dir, hit_t, material.absorption_path_scale);
+    for (var k = 0u; k < 8u; k++) {
+        ZONE_ABSORB_DEPTH[k] = 0.0;
+    }
+    if (!(hit_t * material.absorption_path_scale > 0.0)) {
+        return;
+    }
+    let count = min(material.zones.header.zone_count, ZONE_MAX);
+    let frame = absorption_frame(rc, k_hat, is_extraordinary);
+    absorption_prepare_indices(frame, rc);
+    for (var remaining = (1u << NUM_CHANNELS) - 1u; remaining != 0u;) {
+        let group = absorption_next_group(frame, rc.c_axis, remaining);
+        remaining &= ~group.channels;
+        for (var channels = group.channels; channels != 0u; channels &= channels - 1u) {
+            let k = firstTrailingBit(channels);
+            var depth = 0.0;
+            if (ZONE_MM[0] > 0.0) {
+                let alpha = absorption_group_alpha(frame, group, rc.c_axis, base_absorption_coefficients(k));
+                depth = fma(alpha, ZONE_MM[0], depth);
+            }
+            // FMA in increasing slot order, as in the CPU optical depth.
+            for (var zi = 0u; zi < count; zi++) {
+                let len_z = ZONE_MM[zi + 1u];
+                if (len_z > 0.0) {
+                    let has_beta = frame.biaxial && material.zones.absorption[zi].has_beta_ray != 0u;
+                    let coefficients = zone_band_sums(zi, has_beta, RAY_LAMBDAS[k]);
+                    let alpha = absorption_group_alpha(frame, group, rc.c_axis, coefficients);
+                    depth = fma(alpha, len_z, depth);
+                }
+            }
+            ZONE_ABSORB_DEPTH[k] = depth;
+            RAY_STOKES[k] = RAY_STOKES[k] * exp_poly(-depth);
+        }
     }
 }

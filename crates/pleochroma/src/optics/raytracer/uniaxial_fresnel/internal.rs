@@ -35,14 +35,20 @@ pub(crate) struct InternalPolarizationSolution {
     /// geo.uniaxial_frame.is_some()`) -- see that function's own doc comment for the
     /// flux-normalized-amplitude-to-Stokes derivation. Also exercised directly by this
     /// module tree's own `internal_exit_energy_conservation_holds_including_tir` test.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub t_s: Cplx,
     /// See `t_s`'s doc comment.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub t_p: Cplx,
     /// Intrinsic (amplitude-1) Poynting flux of the ordinary BACKWARD mode -- turns
     /// `r_o` into a reflected power fraction.
     pub flux_ro: f32,
     pub flux_re: f32,
+    /// The exit flux of the s transmission; read with `t_s`.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub flux_ts: f32,
+    /// The exit flux of the p transmission; read with `t_p`.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub flux_tp: f32,
     /// The incident mode's own intrinsic Poynting flux. The extraordinary flux is not
     /// `n_mode_inc * cos_i` (its Poynting vector walks off the wave normal), so callers
@@ -51,7 +57,7 @@ pub(crate) struct InternalPolarizationSolution {
     /// World-space real E-field directions of the reflected o and e modes. The bounce
     /// wirings take the next mode label from `apply_internal_mode_coupling`'s
     /// Poynting-weighted split instead, so bounce dispatch does not read these. The GPU
-    /// parity check `renderer::gpu::transport_check::p2_uniaxial_fresnel` does.
+    /// parity check `renderer::gpu::transport_check::uniaxial_fresnel` does.
     #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
     pub o_hat: Vec3,
     #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
@@ -116,16 +122,21 @@ pub(crate) fn internal_solve(
         [[rows_ord[0], rows_ext[0]], [rows_ord[1], rows_ext[1]]],
         [Cplx::ZERO.sub(rows_inc[0]), Cplx::ZERO.sub(rows_inc[1])],
     );
+    #[cfg(any(test, feature = "gpu-self-test"))]
     let flux_exit = 0.5 * q_t.re.abs();
 
     InternalPolarizationSolution {
         r_o: refl[0],
         r_e: refl[1],
+        #[cfg(any(test, feature = "gpu-self-test"))]
         t_s: inc.comps[1] + refl[0] * ord_bwd.comps[1] + refl[1] * ext_bwd.comps[1],
+        #[cfg(any(test, feature = "gpu-self-test"))]
         t_p: inc.comps[3] + refl[0] * ord_bwd.comps[3] + refl[1] * ext_bwd.comps[3],
         flux_ro: ord_bwd.flux().abs(),
         flux_re: ext_bwd.flux().abs(),
+        #[cfg(any(test, feature = "gpu-self-test"))]
         flux_ts: flux_exit,
+        #[cfg(any(test, feature = "gpu-self-test"))]
         flux_tp: flux_exit * inv_n2_sq,
         flux_inc: inc.flux().abs(),
         #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]

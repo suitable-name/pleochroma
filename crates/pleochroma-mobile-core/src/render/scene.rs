@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use pleochroma::{geometry::tool::ToolPrimitive, renderer::env_map::EnvironmentMap};
 use pleochroma_web_core::{
-    scene::{CameraSpec, CustomMaterialSpec, EffectsSpec, SceneSpec, design_effects_spec},
+    scene::{
+        CameraSpec, CustomMaterialSpec, EffectsSpec, MachineSpec, SceneSpec, design_effects_spec,
+    },
     settings::{SceneInputs, render_material, scene_spec_with_frosting},
 };
 
@@ -114,6 +116,7 @@ pub(super) fn prepare(state: &AppState, view: RenderView) -> Result<Prepared, St
     let mut spec = scene_spec_with_frosting(
         &settings,
         &SceneInputs {
+            library: &[],
             planes,
             material: &material,
             custom_materials: custom,
@@ -142,6 +145,7 @@ pub(super) fn prepare(state: &AppState, view: RenderView) -> Result<Prepared, St
         Some(material.name.as_str()),
         custom,
         Some(tiers),
+        MachineSpec::default(),
     );
     let key = SceneKey {
         engine: state.settings.render.engine_spec(),

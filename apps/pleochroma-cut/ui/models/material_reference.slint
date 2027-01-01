@@ -8,6 +8,20 @@
 //
 // Series use a palette index (`ink`): 0 cyan, 1 amber, 2 purple.
 
+// What the "Designs that work here" section shows.
+export enum DesignsState {
+    // The designs that work, in `design_rows`.
+    list,
+    // No RI range is computed yet: the section offers "Compute RI Ranges...".
+    none-computed,
+    // Ranges exist, but none of them holds this material.
+    none-work,
+    // The stored ranges could not be read.
+    read-failed,
+    // The ranges are being read.
+    looking,
+}
+
 // One row of the table, already formatted for display. `dispersion` is in the convention the
 // toggle picked.
 export struct RefRow {
@@ -24,8 +38,7 @@ export struct RefRow {
     sg: string,
     // "7.5\u{2013}8", or "\u{2014}" when not recorded.
     hardness: string,
-    // The Mohs range; -1 when not recorded. The bar fills to `hardness_hi` of 10.
-    hardness_lo: float,
+    // The upper end of the Mohs range, -1 when not recorded. The bar fills to it, of 10.
     hardness_hi: float,
     toughness: string,
     cleavage: string,
@@ -48,7 +61,6 @@ export struct RefHeader {
     swatch_day: color,
     swatch_night: color,
     chips: [RefChip],
-    color_change: bool,
     // The user's own material.
     custom: bool,
 }
@@ -91,6 +103,10 @@ export struct BandRow {
     shape: string,
 }
 
+// One ray of the Absorption Spectrum card: its curve in the 0..100 viewbox for the chosen mode,
+// its daylight color and its absorption bands.
+export struct SpectrumRay { label: string, path: string, ink: int, swatch: color, bands: [BandRow] }
+
 // One row of the Color by Direction and Light card. A clipped color fell outside sRGB before it was
 // mapped into it.
 export struct ColorRow {
@@ -104,13 +120,12 @@ export struct ColorRow {
 
 // One entry of the Color Variants card.
 export struct VariantRow {
+    // The variant's stable key.
+    key: string,
     label: string,
     swatch: color,
     source: string,
     estimated: bool,
-    selected: bool,
-    // The user's own variant.
-    user: bool,
 }
 
 // A labelled value of a card. `note` is a source disagreement (empty when there is none);
@@ -136,96 +151,107 @@ export global MaterialReferenceModel {
     // ---- table page ----
 
     // The visible rows: filtered, searched and sorted by Rust.
-    in-out property <[RefRow]> rows;
+    in property <[RefRow]> rows;
     // "40 built-in materials and 2 of your own. Click a column heading ..."
-    in-out property <string> subtitle;
+    in property <string> subtitle;
     // "42 materials, hardest first. Values are typical ..." (and a copy confirmation).
-    in-out property <string> footer;
+    in property <string> footer;
     // The sorted column: 0 Material, 1 Crystal System, 2 Optic Character, 3 RI, 4 Biref., 5 Disp.,
     // 6 SG, 7 Hardness, 8 Toughness, 9 Cleavage.
-    in-out property <int> sort_column: 0;
-    in-out property <bool> sort_descending: false;
+    in property <int> sort_column: 0;
+    in property <bool> sort_descending: false;
     // 0 All, 1 Natural, 2 Synthetic, 3 Glass, 4 My Materials.
     in-out property <int> filter: 0;
     // The count shown on each filter chip, in the order above.
-    in-out property <[int]> filter_counts;
+    in property <[int]> filter_counts;
+    // The chips' names and tooltips, in the order above.
+    in property <[string]> filter_labels;
+    in property <[string]> filter_hints;
+    // The search field's placeholder and the sentence that says what it matches.
+    in property <string> search_placeholder;
+    in property <string> search_matches;
+    // The tooltip of the Dispersion switch.
+    in property <string> dispersion_hint;
     in-out property <string> query;
     // The Dispersion toggle: B\u{2013}G (true) or F\u{2013}C (false).
     in-out property <bool> dispersion_bg: true;
-    // The chosen row of `rows`; -1 when there is none. A single click sets it.
-    in-out property <int> selected: -1;
+    // The place of the chosen row among `rows`, -1 for none. Rust owns it.
+    in property <int> selected: -1;
     // 0 the table, 1 the details page.
     in-out property <int> page: 0;
+    // The table's scroll offset; it outlives the page.
+    in-out property <length> table_offset: 0px;
+    // Rust raises it to bring the chosen row into view.
+    in property <int> reveal_request: 0;
 
     // ---- details page ----
 
-    in-out property <RefHeader> header;
+    in property <RefHeader> header;
 
     // Refractive Index card.
-    in-out property <[CurveSeries]> ri_series;
-    in-out property <[RefTick]> ri_y_ticks;
-    in-out property <[RefTick]> ri_x_ticks;
-    in-out property <[RefGuide]> ri_guides;
+    in property <[CurveSeries]> ri_series;
+    in property <[RefTick]> ri_y_ticks;
+    in property <[RefTick]> ri_x_ticks;
+    in property <[RefGuide]> ri_guides;
     // One hover card per sampled wavelength, evenly spaced across the plot.
-    in-out property <[RefHover]> ri_hover;
-    in-out property <string> ri_readout;
-    in-out property <string> ri_model_line;
+    in property <[RefHover]> ri_hover;
+    in property <string> ri_readout;
+    in property <string> ri_model_line;
 
     // Optics card.
-    in-out property <[DataRow]> optics_rows;
+    in property <[DataRow]> optics_rows;
 
-    // Absorption Spectrum card: the curves of the chosen mode, one daylight swatch per ray, and the
-    // band list of every ray.
-    in-out property <[CurveSeries]> spectrum_series;
-    in-out property <[color]> spectrum_swatches;
-    in-out property <[BandRow]> spectrum_bands;
-    in-out property <[RefTick]> spectrum_x_ticks;
-    in-out property <string> spectrum_summary;
-    in-out property <string> spectrum_provenance;
+    // Absorption Spectrum card: one entry per ray, with the curve of the chosen mode.
+    in property <[SpectrumRay]> spectrum_series;
+    in property <[RefTick]> spectrum_x_ticks;
+    in property <string> spectrum_summary;
+    in property <string> spectrum_provenance;
     // The chosen variant's name when it replaces the default spectrum; empty otherwise.
-    in-out property <string> spectrum_variant;
+    in property <string> spectrum_variant;
     // The spectrum comes from estimated data.
-    in-out property <bool> spectrum_estimated;
-    in-out property <string> spectrum_tooltip;
+    in property <bool> spectrum_estimated;
+    in property <string> spectrum_tooltip;
     // false Absorption, true Transmission.
     in-out property <bool> spectrum_transmission: false;
 
     // Color by Direction and Light card.
-    in-out property <[ColorRow]> color_rows;
-    in-out property <string> color_note;
-    in-out property <bool> color_change;
+    in property <[ColorRow]> color_rows;
+    in property <string> color_note;
 
     // Color Variants card.
-    in-out property <[VariantRow]> variant_rows;
-    in-out property <int> selected_variant: 0;
+    in property <[VariantRow]> variant_rows;
+    // The key of the shown variant.
+    in property <string> selected_variant;
+    // The shown variant is the material's own color, so there is nothing to apply.
+    in property <bool> variant_is_own_color: true;
 
     // Effects card: a one-line summary.
-    in-out property <string> effects_summary;
+    in property <string> effects_summary;
 
-    // Durability and Cutting card. The Mohs range is -1 when none is recorded.
-    in-out property <[DataRow]> durability_rows;
-    in-out property <float> mohs_lo: -1;
-    in-out property <float> mohs_hi: -1;
+    // Durability and Cutting card. `mohs_hi` is -1 when no Mohs range is recorded.
+    in property <[DataRow]> durability_rows;
+    in property <float> mohs_hi: -1;
     // Source notes that belong to no single row, one per line.
-    in-out property <string> durability_notes;
-    in-out property <string> care;
+    in property <string> durability_notes;
+    in property <string> care;
     // "Sources: GIA ... Values are typical for the species."
-    in-out property <string> sources;
-    in-out property <string> weight_line;
-    in-out property <string> weight_basis;
-    in-out property <string> weight_design;
+    in property <string> sources;
+    in property <string> weight_line;
+    in property <string> weight_basis;
+    in property <string> weight_design;
     // Sources by group (title in `label`, citations in `value`, one per line).
-    in-out property <[DataRow]> source_groups;
+    in property <[DataRow]> source_groups;
     // A design is open: "Use for Design" is offered.
-    in-out property <bool> can_use_for_design: false;
+    in property <bool> can_use_for_design: false;
 
     // Designs that work here: the library designs ("Mine" first, then the catalog) whose stored RI
-    // range holds this material's index, at most 50 (`design_more` is how many more there are). `design_state`: 0 the list,
-    // 1 no RI range is computed yet (the section offers "Compute RI Ranges..."), 2 ranges exist
-    // but none of them holds this material.
-    in-out property <[DesignRow]> design_rows;
-    in-out property <int> design_more: 0;
-    in-out property <int> design_state: 1;
+    // range holds this material's index, at most 50 (`design_more` is how many more there are).
+    // `design_state` says what the section shows.
+    in property <[DesignRow]> design_rows;
+    in property <int> design_more: 0;
+    in property <DesignsState> design_state: DesignsState.none-computed;
+    // False while the main window shows a remote library: the rows are designs of the local one.
+    in property <bool> designs_linked: true;
 
     // ---- callbacks ----
 
@@ -235,6 +261,8 @@ export global MaterialReferenceModel {
     callback query_edited(string);
     // The dispersion toggle: true for B\u{2013}G.
     callback scale_chosen(bool);
+    // A click or an arrow key chose the row at this place.
+    callback row_selected(int);
     // A row was opened (double click, Enter, Open Details).
     callback row_opened(int);
     // The details page's "All Materials" button.
@@ -247,8 +275,8 @@ export global MaterialReferenceModel {
     // Edit Material...: the name of a custom material. Opens the Material Editor on it.
     callback edit_material(string);
     // A variant row was clicked.
-    callback variant_selected(int);
-    callback use_variant(int);
+    callback variant_selected(string);
+    callback use_variant(string);
     // A design of "Designs that work here" was clicked: its library entry id.
     callback design_clicked(int);
     // The section's "Compute RI Ranges..." button.

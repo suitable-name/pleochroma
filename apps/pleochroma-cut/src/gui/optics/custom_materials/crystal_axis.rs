@@ -3,65 +3,11 @@
 //! dialog's pre-fill is pushed and [`read_form`] reads it when Save runs. No database here.
 
 use crate::{CrystalAxisEditorModel, MainWindow};
+use pleochroma::render_setup::find_material;
 use pleochroma::optics::materials::{GemMaterial, OpticalCharacter};
+use pleochroma_editor::material_editor::DefaultAxisForm;
 use pleochroma_vault::model::material::CustomMaterialRow;
 use slint::ComponentHandle;
-
-/// Largest tilt of the crystal axis from the vertical, in degrees.
-const MAX_TILT_DEG: f32 = 90.0;
-/// The azimuth range is `0..=MAX_AZIMUTH_DEG` (a full turn).
-const MAX_AZIMUTH_DEG: f32 = 360.0;
-/// The Second Axis turn range is `0..=MAX_SECOND_DEG` (a line, so half a turn).
-const MAX_SECOND_DEG: f32 = 180.0;
-
-/// The default crystal-axis orientation the dialog hands to Save, in degrees. `tilt_deg` and
-/// `azimuth_deg` are both set or both `None` (the material's built-in axis).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "the fields name their unit; the dialog and the stored row use these names"
-)]
-pub(super) struct DefaultAxisForm {
-    /// Tilt from the stone's vertical (0 to 90).
-    pub(super) tilt_deg: Option<f32>,
-    /// Azimuth around the vertical (0 to 360).
-    pub(super) azimuth_deg: Option<f32>,
-    /// Second Axis turn of a biaxial material (0 to 180).
-    pub(super) second_deg: Option<f32>,
-}
-
-impl DefaultAxisForm {
-    /// What a material of `character` may store: nothing for an isotropic one, no Second Axis
-    /// for a non-biaxial one, and every angle finite and clamped into its range. Tilt and
-    /// azimuth are kept or dropped together.
-    pub(super) fn resolved(self, character: OpticalCharacter) -> Self {
-        if character == OpticalCharacter::Isotropic {
-            return Self::default();
-        }
-        let clamp = |value: Option<f32>, max: f32| {
-            value.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, max))
-        };
-        let (Some(tilt), Some(azimuth)) = (
-            clamp(self.tilt_deg, MAX_TILT_DEG),
-            clamp(self.azimuth_deg, MAX_AZIMUTH_DEG),
-        ) else {
-            return Self::default();
-        };
-        let biaxial = matches!(
-            character,
-            OpticalCharacter::BiaxialPositive | OpticalCharacter::BiaxialNegative
-        );
-        Self {
-            tilt_deg: Some(tilt),
-            azimuth_deg: Some(azimuth),
-            second_deg: if biaxial {
-                clamp(self.second_deg, MAX_SECOND_DEG)
-            } else {
-                None
-            },
-        }
-    }
-}
 
 /// The text for a built-in material's own crystal axis, or `""` for an isotropic material (it
 /// has none).
@@ -81,12 +27,8 @@ pub(super) fn built_in_axis_text(material: &GemMaterial) -> String {
 }
 
 /// Whole degrees as the spin box shows them.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the angles are clamped to 0..=360 and rounded, so they fit an i32 exactly"
-)]
-const fn whole_degrees(value: f32) -> i32 {
-    value.round() as i32
+fn whole_degrees(value: f32) -> i32 {
+    pleochroma::cast::f32_to_i32(value.round())
 }
 
 /// Fills `CrystalAxisEditorModel` for the material the dialog is about to edit: the row's stored
@@ -117,27 +59,19 @@ pub(super) fn push_row(ui: &MainWindow, row: Option<&CustomMaterialRow>, selecte
     let text = if row.is_some() {
         String::new()
     } else {
-        GemMaterial::all_materials()
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(selected_name))
-            .map_or_default(built_in_axis_text)
+        find_material(&[], selected_name).map_or_default(built_in_axis_text)
     };
     model.set_built_in_text(text.into());
 }
 
 /// `shown` whole degrees of the spin box, or the stored value itself while the box still shows
 /// its rounding (a stored 12.5 stays 12.5 on a plain re-save).
-const fn degrees(shown: i32, stored: f32) -> f32 {
+fn degrees(shown: i32, stored: f32) -> f32 {
     if shown == whole_degrees(stored) {
         stored
     } else {
         // Whole degrees, at most 360: exact in f32.
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "the spin box holds whole degrees from 0 to 360, exact in f32"
-        )]
-        let value = shown as f32;
-        value
+        pleochroma::cast::f64_to_f32(f64::from(shown))
     }
 }
 
@@ -148,12 +82,12 @@ pub(super) fn read_form(ui: &MainWindow) -> DefaultAxisForm {
         return DefaultAxisForm::default();
     }
     DefaultAxisForm {
-        tilt_deg: Some(degrees(model.get_tilt_deg(), model.get_stored_tilt_deg())),
-        azimuth_deg: Some(degrees(
+        tilt: Some(degrees(model.get_tilt_deg(), model.get_stored_tilt_deg())),
+        azimuth: Some(degrees(
             model.get_azimuth_deg(),
             model.get_stored_azimuth_deg(),
         )),
-        second_deg: (model.get_second_mode() == 1)
+        second: (model.get_second_mode() == 1)
             .then(|| degrees(model.get_second_deg(), model.get_stored_second_deg())),
     }
 }
@@ -161,55 +95,6 @@ pub(super) fn read_form(ui: &MainWindow) -> DefaultAxisForm {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn set(tilt: f32, azimuth: f32, second: Option<f32>) -> DefaultAxisForm {
-        DefaultAxisForm {
-            tilt_deg: Some(tilt),
-            azimuth_deg: Some(azimuth),
-            second_deg: second,
-        }
-    }
-
-    #[test]
-    fn an_isotropic_material_stores_no_axis() {
-        assert_eq!(
-            set(30.0, 45.0, Some(10.0)).resolved(OpticalCharacter::Isotropic),
-            DefaultAxisForm::default()
-        );
-    }
-
-    #[test]
-    fn a_uniaxial_material_drops_the_second_axis_and_a_biaxial_one_keeps_it() {
-        let form = set(30.0, 45.0, Some(10.0));
-        assert_eq!(
-            form.resolved(OpticalCharacter::UniaxialNegative),
-            set(30.0, 45.0, None)
-        );
-        assert_eq!(
-            form.resolved(OpticalCharacter::BiaxialPositive),
-            set(30.0, 45.0, Some(10.0))
-        );
-    }
-
-    #[test]
-    fn tilt_and_azimuth_are_kept_or_dropped_together_and_clamped() {
-        let half = DefaultAxisForm {
-            tilt_deg: Some(30.0),
-            ..DefaultAxisForm::default()
-        };
-        assert_eq!(
-            half.resolved(OpticalCharacter::UniaxialPositive),
-            DefaultAxisForm::default()
-        );
-        assert_eq!(
-            set(120.0, 400.0, Some(200.0)).resolved(OpticalCharacter::BiaxialNegative),
-            set(90.0, 360.0, Some(180.0))
-        );
-        assert_eq!(
-            set(f32::NAN, 10.0, None).resolved(OpticalCharacter::UniaxialPositive),
-            DefaultAxisForm::default()
-        );
-    }
 
     #[test]
     fn a_plain_resave_keeps_a_stored_fraction() {

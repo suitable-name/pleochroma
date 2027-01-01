@@ -40,10 +40,11 @@ use std::{
     rc::Rc,
 };
 
-use pleochroma_cut_core::Design;
+use pleochroma_cut_core::{Design, native::CompatColorMemo};
 use pleochroma_editor::cutting_mode::{CuttingPlan, build_plan_with_default};
 
 pub use diagram::{DiagramJob, diagram_job, render_highlighted};
+pub use pleochroma_editor::cut_sheet::SheetPdf;
 pub use progress::ProgressStore;
 pub use rows::{CutRow, CutSummary, angle_text, index_text, instruction_rows, summary};
 pub use sheet::{
@@ -143,7 +144,7 @@ pub fn plan(state: &AppState) -> Result<Rc<CuttingPlan>, NotSolved> {
         &document::custom_catalogue(state),
         material_default_orientation(state),
     )
-    .ok_or(NotSolved)?;
+    .map_err(|_| NotSolved)?;
     let plan = Rc::new(plan);
     *state.cutting.plan_cache.borrow_mut() = Some((generation, Rc::clone(&plan)));
     Ok(plan)
@@ -165,14 +166,17 @@ pub fn sync_progress(state: &AppState) {
         id: state.document.metadata.id.clone(),
         dir: progress_dir(&state.platform().app_dirs().files),
     };
-    if state.cutting.progress.is_bound_to(&binding) {
-        return;
+    let progress = &state.cutting.progress;
+    if !progress.is_bound_to(&binding) {
+        let keys = key::progress_keys(state);
+        progress.bind(binding, &keys.primary, keys.legacy.as_deref());
     }
-    let keys = key::progress_keys(state);
-    state
-        .cutting
-        .progress
-        .bind(binding, &keys.primary, keys.legacy.as_deref());
+    // A reset or settings screen can bind before the solve arrives.
+    if progress.upgrade_pending()
+        && let Ok(plan) = plan(state)
+    {
+        progress.upgrade(&plan.steps);
+    }
 }
 
 /// The names (without `.json`) of the files `design`'s done marks can be stored in.
@@ -185,7 +189,8 @@ pub fn sync_progress(state: &AppState) {
 /// of an id-less design are not named here; [`delete_all_progress`] removes those.
 #[must_use]
 pub fn progress_file_stems(meta_id: &str, design: &Design) -> Vec<String> {
-    key::keys_of(meta_id, design).into_stems()
+    // Not the open document's design, so there is no memo to share.
+    key::keys_of(meta_id, design, &CompatColorMemo::default()).into_stems()
 }
 
 /// Deletes the done-mark files `stems` (see [`progress_file_stems`]) name from the progress

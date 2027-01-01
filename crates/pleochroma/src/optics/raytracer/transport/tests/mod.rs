@@ -7,6 +7,8 @@ mod exit_splitting_tests;
 
 mod exit_collection_tests;
 
+mod exit_collection_table_tests;
+
 mod nee_tests;
 
 /// The scene exposure scales an HDR-lit trace linearly.
@@ -21,6 +23,9 @@ mod concave_state_tests;
 mod surface_glare_tests;
 
 mod attribution_tests;
+
+/// The analytic sun's light-sampling weight applies to the sun's share of an escape only.
+mod sun_miss_tests;
 
 mod surface_plumbing_tests;
 

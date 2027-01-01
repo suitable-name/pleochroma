@@ -1,0 +1,52 @@
+import { EditorModel } from "../../models/editor.slint";
+import { GuideModel } from "../../models/guide.slint";
+import { Theme } from "../../theme.slint";
+import { SettingLabel } from "../settings_dialog/setting_label.slint";
+import { TypedField } from "../typed_field.slint";
+import { WrapNote } from "../editor_inspector/wrap_note.slint";
+
+// The refractive index override of the Stone tab's identity card. It is also the field "Custom
+// RI..." of the Material list asks with: it then takes the keyboard, and Escape keeps the material.
+export component RiOverrideRow inherits VerticalLayout {
+    // Escape ended the question; the host takes the keyboard back.
+    callback dismissed();
+    property <bool> pending: EditorModel.custom_ri_pending;
+    spacing: 3px;
+
+    // The list of the combo gives the keyboard back to the box when it closes; both handlers
+    // run in a later pass, so the field has it at the end.
+    init => { if root.pending { field.focus(); } }
+    changed pending => { if root.pending { field.focus(); } }
+
+    SettingLabel {
+        text: EditorModel.custom_ri ? "Custom RI" : "RI Override";
+        hint: "Refractive index (RI): how strongly the stone bends light.\nLeave this blank to use the material's own value, or type\nyour own (above 1, for example 1.76). It applies on Enter or when you leave the field.\nIt moves the critical angle. See the glossary.";
+    }
+    field := TypedField {
+        draft_id: "ri-override";
+        saved: EditorModel.design_ri_override_text;
+        label: "Refractive Index Override";
+        hint: "Blank uses the material's own refractive index. It applies on Enter or when you leave the field.";
+        placeholder: "auto";
+        enabled: GuideModel.allows_design_settings();
+        reason: GuideModel.locked_hint;
+        key_pressed(event) => {
+            if root.pending && event.text == Key.Escape {
+                EditorModel.custom_ri_dismissed();
+                root.dismissed();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if field.problem != "": WrapNote {
+        text: field.problem;
+        ink: Theme.danger;
+    }
+    if field.problem == "" && root.pending: WrapNote {
+        text: "Type an index above 1 and press Enter. Escape keeps the material.";
+    }
+    if field.problem == "" && !root.pending && field.unapplied: WrapNote {
+        text: "Not applied yet: press Enter or leave the field.";
+    }
+}

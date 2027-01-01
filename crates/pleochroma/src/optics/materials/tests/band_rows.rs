@@ -20,7 +20,7 @@ fn rows_with_a_non_positive_centre_are_dropped() {
             assert!(kept[0].evaluate(550.0).is_finite());
         }
     }
-    // A set that is only unusable rows is a colourless stone.
+    // A set that is only unusable rows is a colorless stone.
     let none = GemMaterial::sapphire().with_body_color_bands(&[[0.0, 2000.0, 0.2]], 1.0);
     assert_eq!(none.absorption.o_ray, [] as [AbsorptionBand; 0]);
 }

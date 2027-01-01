@@ -6,51 +6,60 @@ use crate::{
     debug_log::{self, debug_check},
     director::Film,
     pacing,
+    settle_rules::{Aim, aim_step, form_moved},
     support::app::pump,
     targets::{self, Spot},
 };
+use form_geometry::FormGeometry;
 use pleochroma_cut::{EditorModel, GuideModel};
-use slint::{ComponentHandle, LogicalPosition, platform::WindowEvent};
+use slint::{
+    ComponentHandle, LogicalPosition,
+    platform::{PointerEventButton, WindowEvent},
+};
 use std::time::Duration;
 
-/// Time held between characters when typing into a field.
-const KEY_HOLD: Duration = Duration::from_millis(55);
-/// Time held after finishing a field or toggling a control before moving to the next one.
-pub const FIELD_PAUSE: Duration = Duration::from_millis(200);
+mod form_geometry;
 
-/// Time held after one sideways wheel turn, long enough for the content to be seen moving.
-const WHEEL_ACROSS_HOLD: Duration = Duration::from_millis(120);
+/// The most passes of one search for a control in the Inspector's form.
+const MAX_FORM_TURNS: usize = 32;
 
 impl Film<'_> {
     /// Focuses the control at `spot` with a real pointer press/release and types `text`
     /// character-by-character into it.
     pub(crate) fn click_and_type(&mut self, spot: &Spot, text: &str) -> Result<(), String> {
-        let window = self.ui.window();
         if !spot.usable(self.view().size) {
             return Err("input is outside the visible window".into());
         }
         if let Some(handle) = &spot.handle
             && handle.accessible_enabled() == Some(false)
         {
-            return Err(format!("input {:?} is disabled", handle.accessible_label()));
+            return Err(self.cfg.safe_text(
+                &format!("input {:?} is disabled", handle.accessible_label()),
+                "a disabled input",
+            ));
         }
         let (cx, cy) = spot.center();
+        self.uncover((cx, cy))?;
+        let window = self.ui.window();
         debug_log::target(spot);
         self.rec.click_at(window, (cx, cy), (0.0, 0.0))?;
         self.cursor = (cx, cy);
         self.rec.press_keys(window, "Ctrl+A")?;
         self.rec.press_keys(window, "Backspace")?;
         pump(20);
-        self.rec.type_text(window, text, KEY_HOLD)?;
+        self.rec.type_text(window, text, pacing::KEY_HOLD)?;
         pump(20);
         let handle = spot
             .handle
             .as_ref()
             .ok_or("typed input has no accessible readback handle")?;
         let mut actual = handle.accessible_value().ok_or_else(|| {
-            format!(
-                "typed input {:?} has no accessible value readback",
-                handle.accessible_label()
+            self.cfg.safe_text(
+                &format!(
+                    "typed input {:?} has no accessible value readback",
+                    handle.accessible_label()
+                ),
+                "a typed input",
             )
         })?;
         if actual != text {
@@ -63,30 +72,36 @@ impl Film<'_> {
         }
         debug_check("typed input value", &text, &actual);
         if actual != text {
-            return Err(format!(
-                "typed input {:?} readback mismatch: expected {text:?}, observed {actual:?}; \
-                 clicked ({cx:.0}, {cy:.0}), element at [{:.0}, {:.0}, {:.0} x {:.0}] type={:?} \
-                 role={:?} enabled={:?}; other inputs holding the text: [{}]; elements at the \
-                 click point: [{}]",
-                handle.accessible_label(),
-                spot.x,
-                spot.y,
-                spot.w,
-                spot.h,
-                handle.type_name(),
-                handle.accessible_role(),
-                handle.accessible_enabled(),
-                self.inputs_holding(text),
-                self.describe_at((cx, cy)),
+            // The observed value, the labels and the other elements are screen text: the whole
+            // message is cleared of private text before it is returned.
+            return Err(self.cfg.safe_text(
+                &format!(
+                    "typed input {:?} readback mismatch: expected {text:?}, observed {actual:?}; \
+                     clicked ({cx:.0}, {cy:.0}), element at [{:.0}, {:.0}, {:.0} x {:.0}] type={:?} \
+                     role={:?} enabled={:?}; other inputs holding the text: [{}]; elements at the \
+                     click point: [{}]",
+                    handle.accessible_label(),
+                    spot.x,
+                    spot.y,
+                    spot.w,
+                    spot.h,
+                    handle.type_name(),
+                    handle.accessible_role(),
+                    handle.accessible_enabled(),
+                    self.inputs_holding(text),
+                    self.describe_at((cx, cy)),
+                ),
+                "the typed input readback",
             ));
         }
-        self.rec.hold(FIELD_PAUSE)
+        self.rec.hold(pacing::FIELD_PAUSE)
     }
 
     /// The labels and places of the visible text inputs whose value is exactly `text`: where
     /// typed text went when the field it was meant for stayed empty.
     fn inputs_holding(&self, text: &str) -> String {
-        self.view()
+        let held = self
+            .view()
             .root
             .query_descendants()
             .match_accessible_role(uiprobe::AccessibleRole::TextInput)
@@ -110,7 +125,8 @@ impl Film<'_> {
                 )
             })
             .collect::<Vec<_>>()
-            .join("; ")
+            .join("; ");
+        self.cfg.safe_text(&held, "the text inputs")
     }
 
     /// The smallest few elements whose rectangle holds `point`, with type, role and label: what a
@@ -144,11 +160,13 @@ impl Film<'_> {
             })
             .collect();
         hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-        hits.into_iter()
+        let described = hits
+            .into_iter()
             .take(6)
             .map(|(_, text)| text)
             .collect::<Vec<_>>()
-            .join(" | ")
+            .join(" | ");
+        self.cfg.safe_text(&described, "the elements at a point")
     }
 
     /// Role, label and enabled state of the Inspector's controls, for error messages.
@@ -162,7 +180,7 @@ impl Film<'_> {
         else {
             return "the Inspector is not on screen".into();
         };
-        inspector
+        let dump = inspector
             .query_descendants()
             .find_all()
             .into_iter()
@@ -191,7 +209,8 @@ impl Film<'_> {
                 )
             })
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", ");
+        self.cfg.safe_text(&dump, "the Inspector")
     }
 
     /// Whether the Inspector holds an element labelled exactly `label`: `None` when it does not,
@@ -221,15 +240,19 @@ impl Film<'_> {
             && handle.accessible_enabled() == Some(false)
         {
             let guide = self.ui.global::<GuideModel>();
-            return Err(format!(
-                "control {:?} is disabled; guide hint={:?}, tier table allowed={}, waiting={:?}",
-                handle.accessible_label(),
-                guide.get_locked_hint(),
-                guide.invoke_allows_tier_table(),
-                guide.get_current().waiting
+            return Err(self.cfg.safe_text(
+                &format!(
+                    "control {:?} is disabled; guide hint={:?}, tier table allowed={}, waiting={:?}",
+                    handle.accessible_label(),
+                    guide.get_locked_hint(),
+                    guide.invoke_allows_tier_table(),
+                    guide.get_current().waiting
+                ),
+                "a disabled control",
             ));
         }
         let (x, y) = spot.center();
+        self.uncover((x, y))?;
         let window = self.ui.window();
         debug_log::target(spot);
         self.rec.click_at(window, (x, y), (0.0, 0.0))?;
@@ -238,27 +261,43 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Finds the visible text input (role `TextInput`) labelled `label`.
-    /// When `inspector` is true, searches only the Inspector subtree.
-    pub(crate) fn input_spot_in(&self, label: &str, inspector: bool) -> Option<Spot> {
-        let view = self.view();
-        let window = view.size;
-        let matches = if inspector {
-            view.root
-                .query_descendants()
-                .match_inherits("EditorInspector")
-                .find_first()?
-                .query_descendants()
-                .find_all()
-        } else {
-            view.by_label(label)
+    /// Glides to the point `look` gives, looks again on arrival and follows a control that moved
+    /// meanwhile, then presses and releases there once.
+    ///
+    /// # Errors
+    ///
+    /// `look` gives nothing, or `what` still moves after the third glide.
+    pub(crate) fn click_aimed(
+        &mut self,
+        what: &str,
+        look: impl Fn(&Self) -> Option<(f32, f32)>,
+    ) -> Result<(), String> {
+        let mut point = look(self).ok_or_else(|| format!("{what} is not on screen"))?;
+        let mut glides = 0_u8;
+        let at = loop {
+            glides += 1;
+            self.uncover(point)?;
+            self.glide_to(point)?;
+            self.rec.hold(pacing::BEFORE_CLICK)?;
+            let now = look(self);
+            match aim_step(point, now, glides) {
+                Aim::Press => break now.unwrap_or(point),
+                Aim::Follow(next) => point = next,
+                Aim::Lost => return Err(format!("{what} is not on screen any more")),
+                Aim::Restless => return Err(format!("{what} still moves after three glides")),
+            }
         };
-        matches
-            .into_iter()
-            .filter(|e| e.accessible_label().is_some_and(|name| name == label))
-            .filter(|e| e.accessible_role() == Some(uiprobe::AccessibleRole::TextInput))
-            .map(|e| Spot::of(&e))
-            .find(|s| s.usable(window))
+        let window = self.ui.window();
+        debug_log::pointer("click", window, at, (0.0, 0.0), what);
+        let position = LogicalPosition::new(at.0, at.1);
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        self.cursor = at;
+        self.rec.click()?;
+        pump(60);
+        Ok(())
     }
 
     /// Turns the mouse wheel over `spot` the way a learner would: the cursor glides to the centre
@@ -268,42 +307,14 @@ impl Film<'_> {
     /// top). Routes use this instead of a direct accessible scroll, which jumps the content
     /// without a visible turn.
     pub(crate) fn wheel_over(&mut self, spot: &Spot, delta_y: f32) -> Result<(), String> {
-        let window = self.ui.window();
         let (cx, cy) = spot.center();
+        self.uncover((cx, cy))?;
+        let window = self.ui.window();
         debug_log::target(spot);
         self.rec.scroll_at(window, (cx, cy), delta_y)?;
         self.cursor = (cx, cy);
         pump(20);
         Ok(())
-    }
-
-    /// Turns the mouse wheel sideways over `spot`, once: the cursor glides to the centre of
-    /// `spot`, then the wheel turns by `delta_x` (negative moves the content to the left, so that
-    /// later columns come into view) and a short hold lets the movement show.
-    pub(crate) fn wheel_across(&mut self, spot: &Spot, delta_x: f32) -> Result<(), String> {
-        let (cx, cy) = spot.center();
-        self.glide_to((cx, cy))?;
-        debug_log::target(spot);
-        debug_log::pointer(
-            "wheel",
-            self.ui.window(),
-            (cx, cy),
-            (0.0, 0.0),
-            &format!("sideways delta {delta_x}"),
-        );
-        let position = LogicalPosition::new(cx, cy);
-        self.ui
-            .window()
-            .dispatch_event(WindowEvent::PointerMoved { position });
-        self.ui
-            .window()
-            .dispatch_event(WindowEvent::PointerScrolled {
-                position,
-                delta_x,
-                delta_y: 0.0,
-            });
-        pump(20);
-        self.rec.hold(WHEEL_ACROSS_HOLD)
     }
 
     /// Checks that the Inspector's form can be reached: an error when the Inspector's header
@@ -361,12 +372,11 @@ impl Film<'_> {
             .ok_or_else(|| {
                 let at = Spot::of(&inspector);
                 format!(
-                    "Inspector form ScrollView is missing (inspector at [{:.0}, {:.0}, {:.0} x {:.0}], DESIGN folded: {}, tab {})",
+                    "Inspector form ScrollView is missing (inspector at [{:.0}, {:.0}, {:.0} x {:.0}], tab {})",
                     at.x,
                     at.y,
                     at.w,
                     at.h,
-                    self.ui.global::<EditorModel>().get_settings_collapsed(),
                     self.ui.global::<EditorModel>().get_inspector_tab()
                 )
             })?;
@@ -419,6 +429,43 @@ impl Film<'_> {
         Ok(())
     }
 
+    /// The labelled elements of the Inspector's scrolling form (not the tab pills above it), each
+    /// as role and label with its top edge. Empty without an Inspector or a form.
+    fn form_landmarks(&self) -> Vec<(String, f32)> {
+        let Some(scroll) = self
+            .view()
+            .root
+            .query_descendants()
+            .match_inherits("EditorInspector")
+            .find_first()
+            .and_then(|inspector| {
+                inspector
+                    .query_descendants()
+                    .match_inherits("ScrollView")
+                    .find_first()
+            })
+        else {
+            return Vec::new();
+        };
+        scroll
+            .query_descendants()
+            .find_all()
+            .into_iter()
+            .filter_map(|element| {
+                let label = element.accessible_label().filter(|label| !label.is_empty())?;
+                let role = element.accessible_role();
+                Some((format!("{role:?} {label}"), Spot::of(&element).y))
+            })
+            .collect()
+    }
+
+    /// Turns the wheel over the Inspector's form and says whether anything in the form moved.
+    fn turn_form(&mut self, delta: f32) -> Result<bool, String> {
+        let before = self.form_landmarks();
+        self.scroll_inspector(delta)?;
+        Ok(form_moved(&before, &self.form_landmarks()))
+    }
+
     pub(crate) fn input_spot(&mut self, label: &str) -> Result<Option<Spot>, String> {
         self.inspector_form_control(label, uiprobe::AccessibleRole::TextInput)
     }
@@ -427,10 +474,6 @@ impl Film<'_> {
     /// fully in view. Pinned commit buttons are outside this area and must be targeted
     /// separately. Both scroll boundaries matter: an accessible child can have window
     /// coordinates while clipped by either.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one scroll-and-reveal loop step by step"
-    )]
     pub(crate) fn inspector_form_control(
         &mut self,
         label: &str,
@@ -457,109 +500,20 @@ impl Film<'_> {
         // The control is looked for where the form stands first: the cursor goes to the scroll
         // bar only when the control is not in view, as a learner reaches for it only then. A
         // control the form does not list at all yet is searched from the top down, once.
+        // A downward turn that moves nothing is the end of the form: the control is not in it.
         let mut from_top = false;
         let mut saw_control = false;
         let mut last_y: Option<f32> = None;
-        for _ in 0..32 {
+        for _ in 0..MAX_FORM_TURNS {
             let view = self.view();
-            let inspector = view
-                .root
-                .query_descendants()
-                .match_inherits("EditorInspector")
-                .find_first()
-                .ok_or("Inspector disappeared while revealing its form")?;
-            let scroll = inspector
-                .query_descendants()
-                .match_inherits("ScrollView")
-                .find_first()
-                .ok_or("Inspector form ScrollView disappeared")?;
-            let dock = targets::run(&view, &targets::Query::Id("EditorView::dock_scroll"))
-                .ok_or("editor dock scroll area is missing")?;
-            let viewport = Spot::of(&scroll)
-                .clipped_to(&dock, view.size)
-                .ok_or("inspector form is outside the editor dock")?;
-            let bars: Vec<_> = scroll
-                .query_descendants()
-                .match_inherits("ScrollBar")
-                .find_all()
-                .into_iter()
-                .map(|element| Spot::of(&element))
-                .filter(|bar| bar.w >= 2.0 && bar.h >= 2.0)
-                .collect();
-            let mut safe_right = viewport.x + viewport.w;
-            let mut safe_left = viewport.x;
-            let mut safe_bottom = viewport.y + viewport.h;
-            let mut safe_top = viewport.y;
-            let boundary_bars: Vec<_> = bars
-                .iter()
-                .filter(|bar| {
-                    if bar.h > bar.w {
-                        let right_edge = (bar.x + bar.w - (viewport.x + viewport.w)).abs() <= 18.0;
-                        let left_edge = (bar.x - viewport.x).abs() <= 18.0;
-                        bar.h >= viewport.h * 0.65
-                            && bar.y < viewport.y + viewport.h
-                            && bar.y + bar.h > viewport.y
-                            && (right_edge || left_edge)
-                    } else {
-                        let bottom_edge = (bar.y + bar.h - (viewport.y + viewport.h)).abs() <= 18.0;
-                        let top_edge = (bar.y - viewport.y).abs() <= 18.0;
-                        bar.w >= viewport.w * 0.65
-                            && bar.x < viewport.x + viewport.w
-                            && bar.x + bar.w > viewport.x
-                            && (bottom_edge || top_edge)
-                    }
-                })
-                .collect();
-            for bar in &boundary_bars {
-                if bar.h > bar.w && bar.x < safe_right && bar.x + bar.w > viewport.x {
-                    if bar.center().0 >= viewport.center().0 {
-                        safe_right = safe_right.min(bar.x);
-                    } else {
-                        safe_left = safe_left.max(bar.x + bar.w);
-                    }
-                } else if bar.w >= bar.h && bar.y < safe_bottom && bar.y + bar.h > viewport.y {
-                    if bar.center().1 >= viewport.center().1 {
-                        safe_bottom = safe_bottom.min(bar.y);
-                    } else {
-                        safe_top = safe_top.max(bar.y + bar.h);
-                    }
-                }
-            }
-            // Fluent 1.18.1 overlays 14 px ScrollBars. The form only scrolls vertically, so a
-            // bottom reserve would make the last control unreachable at the scroll end; keep
-            // the right reserve only when no vertical bar element was found.
-            let has_vertical_bar = bars.iter().any(|bar| bar.h > bar.w);
-            if !has_vertical_bar && safe_right == viewport.x + viewport.w {
-                safe_right -= 14.0;
-            }
-            let safe_click = |spot: &Spot| {
-                let (x, y) = spot.center();
-                x > safe_left
-                    && x < safe_right
-                    && y > safe_top
-                    && y < safe_bottom
-                    && !bars.iter().any(|bar| {
-                        x >= bar.x && x <= bar.x + bar.w && y >= bar.y && y <= bar.y + bar.h
-                    })
-            };
-            let horizontal_center_is_safe = |spot: &Spot| {
-                let (x, y) = spot.center();
-                x > safe_left
-                    && x < safe_right
-                    && !boundary_bars.iter().any(|bar| {
-                        bar.h > bar.w
-                            && x >= bar.x
-                            && x <= bar.x + bar.w
-                            && y >= bar.y
-                            && y <= bar.y + bar.h
-                    })
-            };
+            let form = FormGeometry::measure(&view)?;
+            let (safe_top, safe_bottom) = (form.top, form.bottom);
             // Form controls must use exact labels: a prefix such as "Facet Name" also matches
             // the Meets value field "Facet Names This Facet Meets".
             if let Some(control) = targets::role_label(&view, label, role, Some("EditorInspector"))
             {
                 saw_control = true;
-                if !horizontal_center_is_safe(&control) {
+                if !form.horizontal_center_is_safe(&control) {
                     return Err(format!(
                         "Inspector control {label:?} has no safe center point beside its scrollbar"
                     ));
@@ -571,7 +525,7 @@ impl Film<'_> {
                 let fits_vertically = (control.y >= safe_top
                     && control.y + control.h <= safe_bottom)
                     || taller_than_view;
-                let center_is_safe = safe_click(&control);
+                let center_is_safe = form.safe_click(&control);
                 if fits_vertically && center_is_safe {
                     return Ok(Some(control));
                 }
@@ -591,18 +545,21 @@ impl Film<'_> {
                 let delta = (control_center - viewport_center).clamp(-180.0, 180.0);
                 if delta.abs() >= 1.0 {
                     // Slint's wheel convention is opposite the content's motion.
-                    self.scroll_inspector(-delta)?;
+                    self.turn_form(-delta)?;
                     continue;
                 }
             } else if !from_top {
                 from_top = true;
-                self.scroll_inspector(3000.0)?;
+                // The form may stand at its top already, so this turn may move nothing.
+                self.turn_form(3000.0)?;
                 continue;
             }
             // The control may not enter the accessibility tree until it approaches the
             // viewport. Advance by a bounded fraction of the freshly measured viewport.
-            let delta = (viewport.h * 0.65).clamp(24.0, 120.0);
-            self.scroll_inspector(-delta)?;
+            let delta = (form.viewport.h * 0.65).clamp(24.0, 120.0);
+            if !self.turn_form(-delta)? && !saw_control {
+                return Ok(None);
+            }
         }
         if saw_control {
             Err(format!(

@@ -4,51 +4,39 @@
 //! remote worker receives) plus the export settings and the output location. The remote
 //! worker address, its certificates and the local CPU/GPU choice are machine settings,
 //! not render content, so they are deliberately not part of a job.
+//!
+//! The rules live in the `validate` submodule, the overlay choice of a video in `overlay`.
 
-use crate::codec::JobFileError;
+use crate::{codec::JobFileError, paths::resolve};
 use pleochroma::{
-    optics::{materials::AbsorptionUnit, zoning::ZonedAbsorption},
-    renderer::{accel::RenderAccel, adaptive::AdaptiveSettings},
+    optics::zoning::ZonedAbsorption,
+    renderer::{accel::RenderAccel, engine::RayOptions},
 };
-use pleochroma_net::SceneState;
+use pleochroma_net::{SceneState, scene::material_inclusions::MaterialInclusions};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// The newest job file format this version reads.
-pub const JOB_FORMAT_VERSION: u32 = 8;
-/// The file format version a job is written in.
-///
-/// A job whose stone stands in a pose other than the design's own needs format 8 (an older
-/// reader would render the stone unposed), a job whose camera pans the stone off-centre format 7
-/// (an older reader would render it centred), a job lit by a turned HDR map format 6, a job with color zones format 5, a job
-/// with a tray reflection format 4 and a shadowed job format 3. Other jobs take their engine's
-/// format: 2 for Ray-Traced, 1 otherwise. The map's turn counts only in an HDR-lit scene.
-///
-/// A tilt video that draws the stone shadow or the tray reflection (the video's own switches)
-/// holds them in its scene like a still does, so it takes the same format, 3 or 4: a reader older
-/// than that refuses the file, which is right, because it would draw the video without them. The
-/// video job's own fields did not change, so no format of its own is needed.
-#[must_use]
-pub const fn format_for(job: &RenderJobFile) -> u32 {
-    let pose = &job.scene.stone_pose;
-    if pose[0] != 0.0 || pose[1] != 0.0 || pose[2] != 0.0 {
-        8
-    } else if job.scene.camera_pan[0] != 0.0 || job.scene.camera_pan[1] != 0.0 {
-        7
-    } else if job.scene.hdr().is_some() && job.scene.hdr_orientation.is_turned() {
-        6
-    } else if job.zoning.is_some() {
-        5
-    } else if job.scene.tray_reflection > 0.0 {
-        4
-    } else if job.scene.stone_shadow {
-        3
-    } else if job.engine.is_ray() {
-        2
-    } else {
-        1
-    }
-}
+mod overlay;
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_accel;
+#[cfg(test)]
+mod tests_format;
+#[cfg(test)]
+mod tests_freeze;
+#[cfg(test)]
+mod tests_gate;
+#[cfg(test)]
+mod tests_pitch;
+mod validate;
+
+pub use crate::format::{JOB_FORMAT_VERSION, format_for};
+pub use overlay::{OverlayMetric, OverlaySelection};
+pub use validate::is_plain_name;
+
 /// [`RenderJobFile::scene_backdrop_model`] of a legacy file: the backdrop is a card level that
 /// only the camera ray saw.
 pub const BACKDROP_MODEL_LEGACY_CARD: u32 = 0;
@@ -82,11 +70,31 @@ pub fn legacy_backdrop_to_tray(scene: &mut SceneState) {
     scene.backdrop = choice.resolve(scene.lighting_preset, scene.light_yaw, scene.light_pitch);
 }
 
-/// The optical diagnostic model version this crate accepts in a job.
+/// The optical diagnostic model version a job names.
+///
+/// A stored job that names model 1 keeps its layer switches: [`crate::codec::from_text`]
+/// gives it this number, and the picture it draws is computed by the code that runs it. Any
+/// other number is refused.
 ///
 /// It must equal the renderer's `OPTICAL_MODEL_VERSION`. This crate cannot see the renderer,
-/// so the two are kept equal by hand.
-pub const SUPPORTED_OPTICAL_MODEL_VERSION: u32 = 1;
+/// so the two are kept equal by a test in the desktop app:
+/// `diagnostic_presentation_survives_the_job_file`
+/// (`apps/pleochroma-cut/src/gui/render_jobs/ui_tests.rs`).
+pub const SUPPORTED_OPTICAL_MODEL_VERSION: u32 = 2;
+/// The one other optical model a stored job may name; the reader re-stamps it.
+pub(crate) const LEGACY_OPTICAL_MODEL_VERSION: u32 = 1;
+/// The figure model the tilt curves of a video with an overlay must be measured with.
+///
+/// It must equal the figures' `FIGURE_MODEL_VERSION`. This crate cannot see the figures, so
+/// the two are kept equal by a test in the desktop app: `the_jobs_curve_model_is_the_figure_model`
+/// (`apps/pleochroma-cut/src/gui/render_jobs/ui_tests.rs`).
+pub const TILT_CURVES_FIGURE_MODEL: u32 = 2;
+/// The figure model of the curves of a file that does not name one.
+pub(crate) const LEGACY_CURVES_FIGURE_MODEL: u32 = 1;
+
+const fn legacy_curves_model() -> u32 {
+    LEGACY_CURVES_FIGURE_MODEL
+}
 /// The suffix of a job file name.
 pub const JOB_FILE_SUFFIX: &str = ".job.json";
 /// The smallest picture side, in pixels.
@@ -97,8 +105,18 @@ pub const MAX_DIM: u32 = 8192;
 pub const MAX_SPP: u32 = 32_768;
 /// The largest bounce limit.
 pub const MAX_BOUNCES: u32 = 128;
-/// The largest number of frames in a tilt video.
+/// The largest number of frames of one tilt axis, per axis: 180 degrees at a step of 0.01
+/// degrees, plus one. A video over several axes holds more than this in total.
 pub const MAX_FRAMES: u32 = 18_001;
+/// The finest tilt step a job may name, in degrees.
+pub const MIN_STEP_DEG: f64 = 0.01;
+/// The smallest tilt angle a video sweep may name, in degrees. The metric curves cover
+/// [`MIN_TILT_DEG`] to [`MAX_TILT_DEG`] ([`CURVE_POINTS`] values, one per degree).
+pub const MIN_TILT_DEG: f64 = -90.0;
+/// The largest tilt angle a video sweep may name, in degrees.
+pub const MAX_TILT_DEG: f64 = 90.0;
+/// The number of tilt axes the stone has: the axis table of the metric profile.
+pub const MAX_TILT_AXES: usize = pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG.len();
 /// The largest video frame rate.
 pub const MAX_FPS: u32 = 120;
 /// The number of values in each metric curve (one per degree from -90 to 90).
@@ -113,7 +131,8 @@ pub struct RenderJobFile {
         skip_serializing_if = "pleochroma::renderer::engine::EngineSpec::is_default"
     )]
     pub engine: pleochroma::renderer::engine::EngineSpec,
-    /// The job file format, the one [`format_for`] gives this job.
+    /// The job file format. Writers stamp the one [`format_for`] gives this job; a reader
+    /// accepts any from the lowest the content needs up to [`JOB_FORMAT_VERSION`].
     pub format: u32,
     /// A random token of 32 lowercase hexadecimal characters, made when the job is added.
     pub token: String,
@@ -152,9 +171,9 @@ pub struct RenderJobFile {
     pub optical_diagnostics: Option<OpticalDiagnosticOptions>,
     /// The stone's color zones. The scene's material cannot carry them (its serde leaves them
     /// out), so they travel beside it. Missing means one color throughout. Written only when
-    /// the stone has zones, and then the job is format 5, so a format 4 reader refuses it
-    /// instead of rendering the base color alone. A Ray-Traced job never carries them: that
-    /// engine renders the base color.
+    /// the stone has zones. A Path-Traced job is then format 5, so a format 4 reader refuses it
+    /// instead of rendering the base color alone; a Ray-Traced job is format 10, because
+    /// readers before that render the Ray-Traced engine without zones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoning: Option<ZonedAbsorption>,
 }
@@ -162,10 +181,15 @@ pub struct RenderJobFile {
 /// Frozen presentation for the versioned analytical model. Missing means clean output.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OpticalDiagnosticOptions {
+    /// The analytical model version; it must be [`SUPPORTED_OPTICAL_MODEL_VERSION`].
     pub model_version: u32,
+    /// Which layers are drawn: windowing, extinction, brilliance and dispersion potential.
     pub layers: [bool; 4],
+    /// How strongly the layers are drawn, from 0 to 1.
     pub opacity: f32,
+    /// Whether the layers are drawn as a map at full strength (the opacity is then ignored).
     pub map_mode: bool,
+    /// Whether the layers use the high-contrast palette. Missing reads as off.
     #[serde(default)]
     pub high_contrast: bool,
     /// The scintillation layer, a fifth channel beside `layers`. Missing reads as off, and it
@@ -314,7 +338,7 @@ impl LocalEngines {
     }
 }
 
-/// The colour space of the written picture or video frames.
+/// The color space of the written picture or video frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobColorSpace {
@@ -331,9 +355,9 @@ impl JobColorSpace {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Srgb => "sRGB",
-            Self::DisplayP3 => "Display P3",
-            Self::Rec2020 => "Rec.2020",
+            Self::Srgb => pleochroma::color::ColorSpace::Srgb.label(),
+            Self::DisplayP3 => pleochroma::color::ColorSpace::DisplayP3.label(),
+            Self::Rec2020 => pleochroma::color::ColorSpace::Rec2020.label(),
         }
     }
 }
@@ -353,7 +377,7 @@ pub enum JobKind {
 pub struct StillJob {
     /// Samples per pixel.
     pub samples_per_pixel: u32,
-    /// The colour space of the PNG.
+    /// The color space of the PNG.
     pub color_space: JobColorSpace,
     /// The lighting preset this picture was added with, if any. Informational.
     #[serde(default)]
@@ -386,7 +410,7 @@ pub struct TiltVideoJob {
     pub fps: u32,
     /// Samples per pixel for each frame.
     pub samples_per_pixel: u32,
-    /// The colour space of the frames.
+    /// The color space of the frames.
     pub color_space: JobColorSpace,
     /// Which metric overlays are drawn.
     #[serde(default)]
@@ -399,6 +423,10 @@ pub struct TiltVideoJob {
     /// present when an overlay is selected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_curves: Vec<MetricCurvesData>,
+    /// The figure model [`Self::curves`] and [`Self::more_curves`] were measured with. A file
+    /// without the key reads 1. Written with [`Self::set_curves`].
+    #[serde(default = "legacy_curves_model")]
+    pub curves_model: u32,
     /// Whether the frames stay on disk after the video is made.
     #[serde(default)]
     pub keep_frames: bool,
@@ -414,50 +442,27 @@ pub struct TiltVideoJob {
     pub keep_path_cache: bool,
 }
 
-/// Which metric overlays a tilt video draws.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the saved job file and the overlay check boxes; the fields are independent switches"
-)]
-pub struct OverlaySelection {
-    /// The brilliance curve.
-    pub brilliance: bool,
-    /// The windowing curve.
-    pub windowing: bool,
-    /// The extinction curve.
-    pub extinction: bool,
-    /// The tilt brilliance read-out.
-    pub tilt_brilliance: bool,
-    /// The angle read-out.
-    pub angle: bool,
-}
-
-impl OverlaySelection {
-    /// How many overlays are selected.
-    #[must_use]
-    pub fn count(&self) -> usize {
-        [
-            self.brilliance,
-            self.windowing,
-            self.extinction,
-            self.tilt_brilliance,
-            self.angle,
-        ]
-        .into_iter()
-        .filter(|on| *on)
-        .count()
-    }
-}
-
 impl TiltVideoJob {
     /// Every axis of the video in order: `axis_index`, then `more_axes`.
+    pub fn axes_iter(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self.axis_index).chain(self.more_axes.iter().copied())
+    }
+
+    /// Writes the curve sets of the video, one for each axis in the order of
+    /// [`Self::axes_iter`], with the figure model they were measured with. No set removes the
+    /// curves.
+    pub fn set_curves(&mut self, sets: Vec<MetricCurvesData>, model: u32) {
+        let mut sets = sets.into_iter();
+        self.curves = sets.next();
+        self.more_curves = sets.collect();
+        self.curves_model = model;
+    }
+
+    /// Whether the video draws an overlay from curves of another figure model than
+    /// [`TILT_CURVES_FIGURE_MODEL`], so that they must be measured again.
     #[must_use]
-    pub fn axes(&self) -> Vec<u32> {
-        std::iter::once(self.axis_index)
-            .chain(self.more_axes.iter().copied())
-            .collect()
+    pub fn curves_are_stale(&self) -> bool {
+        self.overlay.count() > 0 && self.curves_model != TILT_CURVES_FIGURE_MODEL
     }
 }
 
@@ -492,14 +497,97 @@ impl RenderJobFile {
     }
 
     /// Moves the color zones the scene's material carries into [`Self::zoning`], where they
-    /// survive the file. Zones already in [`Self::zoning`] win, and a Ray-Traced job keeps none
-    /// (that engine renders the base color), so either way the scene's material ends without
-    /// them. Recompute [`Self::format`] with [`format_for`] afterwards.
+    /// survive the file, for either engine. Zones already in [`Self::zoning`] win, so the
+    /// scene's material always ends without them. Recompute [`Self::format`] with
+    /// [`format_for`] afterwards.
     pub fn move_scene_zoning_to_file(&mut self) {
         let zoning = self.scene.material.zoning.take();
-        if self.zoning.is_none() && !self.engine.is_ray() {
+        if self.zoning.is_none() {
             self.zoning = zoning;
         }
+    }
+
+    /// Gives the Ray options of a Path-Traced job their one canonical value,
+    /// [`RayOptions::default`], in the job and in its scene.
+    ///
+    /// The Ray options mean nothing to a Path-Traced job, and the file cannot carry them: the
+    /// job's `engine` key is left out for a Path-Traced job, so a reader gets the default
+    /// options there, while the scene's own copy is written in full. A job that kept other
+    /// options (the export dialog's 16 taps) would not read back as written, and its two
+    /// copies would differ after the read. Every writer calls this before [`Self::validate`],
+    /// and [`crate::codec::from_text`] calls it on a file that predates it. A Ray-Traced job is
+    /// left as it is.
+    pub fn normalise_engine(&mut self) {
+        if !self.engine.is_ray() {
+            self.engine.ray = RayOptions::default();
+        }
+        if !self.scene.engine.is_ray() {
+            self.scene.engine.ray = RayOptions::default();
+        }
+    }
+
+    /// Switches off the Stone Shadow and the Tray Reflection where the job's lighting cannot
+    /// apply them, and says whether it switched one off
+    /// ([`SceneState::drop_tray_options_out_of_scope`]). A job's [`Self::format`] is computed
+    /// after it. It is for a preference that was carried into the job, not for an option that
+    /// someone asks for: that one is refused by [`Self::validate`].
+    pub fn normalise_tray_scope(&mut self) -> bool {
+        self.scene.drop_tray_options_out_of_scope()
+    }
+
+    /// Gives a stored job that names the legacy optical model the supported one. Its layer
+    /// switches keep their meaning.
+    pub(crate) const fn upgrade_optical_model(&mut self) {
+        if let Some(options) = &mut self.optical_diagnostics
+            && options.model_version == LEGACY_OPTICAL_MODEL_VERSION
+        {
+            options.model_version = SUPPORTED_OPTICAL_MODEL_VERSION;
+        }
+    }
+
+    /// Removes the legacy curves of a stored video that draws no overlay: nothing reads them.
+    pub(crate) fn drop_unused_legacy_curves(&mut self) {
+        if let JobKind::TiltVideo(video) = &mut self.kind
+            && video.overlay.count() == 0
+            && video.curves_model == LEGACY_CURVES_FIGURE_MODEL
+        {
+            video.set_curves(Vec::new(), TILT_CURVES_FIGURE_MODEL);
+        }
+    }
+
+    /// Marks the tilt curves of a video with an overlay as stale, for a writer that gives the
+    /// job another stone: they describe the one before, and the run measures them again
+    /// ([`TiltVideoJob::curves_are_stale`]). A job without such curves is left as it is.
+    pub fn outdate_curves(&mut self) {
+        if let JobKind::TiltVideo(video) = &mut self.kind
+            && video.overlay.count() > 0
+        {
+            video.curves_model = LEGACY_CURVES_FIGURE_MODEL;
+        }
+    }
+
+    /// Clears the inclusion set the scene's material itself carries, where the job is frozen.
+    ///
+    /// The material's serde leaves that set out, so it would be lost by the file without a
+    /// word. It travels in `scene.effects.material_inclusions`, which a worker applies to the
+    /// material first. For a Path-Traced job this checks that the record carries exactly the
+    /// set that is cleared; the Ray-Traced engine ignores inclusions, so its job only drops
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// [`JobFileError::Invalid`] when the material holds a set that the effects do not carry.
+    pub fn move_material_inclusions_to_effects(&mut self) -> Result<(), JobFileError> {
+        if self.scene.material.oriented_inclusions().is_some() && !self.engine.is_ray() {
+            let carried = MaterialInclusions::of_material(&self.scene.material);
+            if carried.is_none() || carried != self.scene.effects.material_inclusions {
+                return Err(validate::invalid(
+                    "The material's inclusions (silk or play-of-color) cannot be stored in the job file, so the job would be rendered without them.",
+                ));
+            }
+        }
+        self.scene.material.inclusions = None;
+        Ok(())
     }
 
     /// Converts a legacy backdrop card level to the tray radiance (see
@@ -512,266 +600,75 @@ impl RenderJobFile {
         }
     }
 
-    /// Resolves a path of the job: an absolute path stays, a relative one is joined to
-    /// `base_dir`.
+    /// The tilt video settings, or `None` for a still.
     #[must_use]
-    pub fn resolve(&self, path: &str, base_dir: &Path) -> PathBuf {
-        let path = Path::new(path);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            base_dir.join(path)
+    pub const fn video(&self) -> Option<&TiltVideoJob> {
+        match &self.kind {
+            JobKind::TiltVideo(video) => Some(video),
+            JobKind::Still(_) => None,
+        }
+    }
+
+    /// The samples per pixel of the picture, or of each frame of a video.
+    #[must_use]
+    pub const fn samples_per_pixel(&self) -> u32 {
+        match &self.kind {
+            JobKind::Still(still) => still.samples_per_pixel,
+            JobKind::TiltVideo(video) => video.samples_per_pixel,
+        }
+    }
+
+    /// Sets [`Self::samples_per_pixel`].
+    pub const fn set_samples_per_pixel(&mut self, samples: u32) {
+        match &mut self.kind {
+            JobKind::Still(still) => still.samples_per_pixel = samples,
+            JobKind::TiltVideo(video) => video.samples_per_pixel = samples,
+        }
+    }
+
+    /// The render accelerations of the picture, or of each frame of a video.
+    #[must_use]
+    pub const fn accel(&self) -> &RenderAccel {
+        match &self.kind {
+            JobKind::Still(still) => &still.accel,
+            JobKind::TiltVideo(video) => &video.accel,
+        }
+    }
+
+    /// The color space of the picture or of the frames.
+    #[must_use]
+    pub const fn color_space(&self) -> JobColorSpace {
+        match &self.kind {
+            JobKind::Still(still) => still.color_space,
+            JobKind::TiltVideo(video) => video.color_space,
+        }
+    }
+
+    /// Sets [`Self::color_space`].
+    pub const fn set_color_space(&mut self, space: JobColorSpace) {
+        match &mut self.kind {
+            JobKind::Still(still) => still.color_space = space,
+            JobKind::TiltVideo(video) => video.color_space = space,
         }
     }
 
     /// The resolved output path (a PNG, or a frame folder).
     #[must_use]
     pub fn output_path(&self, base_dir: &Path) -> PathBuf {
-        self.resolve(&self.output, base_dir)
+        resolve(&self.output, base_dir)
     }
 
     /// The resolved HDR map path, when the job has one.
     #[must_use]
     pub fn hdr_path(&self, base_dir: &Path) -> Option<PathBuf> {
-        self.hdr
-            .as_ref()
-            .map(|hdr| self.resolve(&hdr.path, base_dir))
+        self.hdr.as_ref().map(|hdr| resolve(&hdr.path, base_dir))
     }
-
-    /// Checks every rule a job must satisfy before it can be saved or rendered.
-    ///
-    /// # Errors
-    ///
-    /// [`JobFileError::Invalid`] with one plain sentence naming the first broken rule.
-    pub fn validate(&self) -> Result<(), JobFileError> {
-        // First, so that a hand-edited file with an impossible reflectance is told so rather than
-        // that its format does not match (`format_for` reads the reflectance).
-        if !(0.0..=1.0).contains(&self.scene.tray_reflection) {
-            return Err(invalid("Tray reflection must be between 0 and 100 %."));
-        }
-        self.validate_common()?;
-        if self.scene.stone_shadow && !self.scene.lit_by_studio_backdrop() {
-            return Err(invalid(
-                "Stone shadow needs a studio light with a backdrop.",
-            ));
-        }
-        if self.scene.tray_reflection > 0.0 && !self.scene.lit_by_studio_backdrop() {
-            return Err(invalid(
-                "Tray reflection needs a studio light with a backdrop.",
-            ));
-        }
-        match &self.kind {
-            JobKind::Still(still) => {
-                check_spp(still.samples_per_pixel)?;
-                check_accel(&still.accel, still.samples_per_pixel)?;
-            }
-            JobKind::TiltVideo(video) => validate_video(video)?,
-        }
-        if self.engine.is_ray() {
-            let samples = match &self.kind {
-                JobKind::Still(still) => still.samples_per_pixel,
-                JobKind::TiltVideo(video) => video.samples_per_pixel,
-            };
-            if samples != u32::from(self.engine.ray.aa_taps) {
-                return Err(invalid(
-                    "Ray-Traced samples must equal the anti-aliasing tap count.",
-                ));
-            }
-            if self.optical_diagnostics.is_some() {
-                return Err(invalid(
-                    "Optical diagnostics require Path-Traced rendering.",
-                ));
-            }
-            let adaptive = match &self.kind {
-                JobKind::Still(still) => still.accel.adaptive,
-                JobKind::TiltVideo(video) => video.accel.adaptive,
-            };
-            if adaptive.is_some() {
-                return Err(invalid("Adaptive sampling requires Path-Traced rendering."));
-            }
-        }
-        self.validate_hdr()
-    }
-
-    fn validate_common(&self) -> Result<(), JobFileError> {
-        if let Some(d) = self.optical_diagnostics
-            && (d.model_version != SUPPORTED_OPTICAL_MODEL_VERSION
-                || !d.opacity.is_finite()
-                || !(0.0..=1.0).contains(&d.opacity))
-        {
-            return Err(invalid(
-                "Unsupported optical diagnostic model or invalid opacity",
-            ));
-        }
-        if !(1..=JOB_FORMAT_VERSION).contains(&self.format) || self.format != format_for(self) {
-            return Err(invalid(format!(
-                "This job file has format {}, but this version reads format {JOB_FORMAT_VERSION}.",
-                self.format
-            )));
-        }
-        if self.scene_backdrop_model > BACKDROP_MODEL_TRAY {
-            return Err(invalid(format!(
-                "This job file has backdrop model {}, but this version reads models 0 and {BACKDROP_MODEL_TRAY}.",
-                self.scene_backdrop_model
-            )));
-        }
-        if self.engine.is_ray() && self.engine.ray != self.engine.ray.sanitized() {
-            return Err(invalid(
-                "Ray-Traced anti-aliasing must be 1, 4, 8 or 16 taps.",
-            ));
-        }
-        if !is_token(&self.token) {
-            return Err(invalid(
-                "The job token must be 32 lowercase hexadecimal characters.",
-            ));
-        }
-        if self.output.trim().is_empty() {
-            return Err(invalid("The job has no output location."));
-        }
-        let side = MIN_DIM..=MAX_DIM;
-        if !side.contains(&self.scene.width) || !side.contains(&self.scene.height) {
-            return Err(invalid(format!(
-                "The picture size must be between {MIN_DIM} and {MAX_DIM} pixels."
-            )));
-        }
-        if !(1..=MAX_BOUNCES).contains(&self.scene.max_bounces) {
-            return Err(invalid(format!(
-                "The bounce limit must be between 1 and {MAX_BOUNCES}."
-            )));
-        }
-        self.scene
-            .effects
-            .validate(self.scene.planes.len())
-            .map_err(|message| invalid(format!("The render effects are not usable: {message}")))?;
-        if let Some(zoning) = &self.zoning {
-            if self.engine.is_ray() {
-                return Err(invalid("Color zones require Path-Traced rendering."));
-            }
-            zoning
-                .validate()
-                .map_err(|error| invalid(format!("The color zones are not usable: {error}")))?;
-            if self.scene.material.absorption_unit != AbsorptionUnit::PerMm {
-                return Err(invalid(
-                    "The color zones need a material with per-millimeter absorption.",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_hdr(&self) -> Result<(), JobFileError> {
-        match (&self.hdr, self.scene.hdr()) {
-            (None, None) => Ok(()),
-            (Some(_), None) => Err(invalid(
-                "The job names an HDR map file, but its scene is not lit by an HDR map.",
-            )),
-            (None, Some(_)) => Err(invalid(
-                "The scene is lit by an HDR map, but the job does not name the map file.",
-            )),
-            (Some(source), Some(env)) => {
-                if source.sha256_hex == pleochroma_net::messages::hash_hex(&env.content_hash) {
-                    Ok(())
-                } else {
-                    Err(invalid(
-                        "The HDR map hash in the job does not match the hash in its scene.",
-                    ))
-                }
-            }
-        }
-    }
-}
-
-fn invalid(message: impl Into<String>) -> JobFileError {
-    JobFileError::Invalid(message.into())
-}
-
-fn is_token(token: &str) -> bool {
-    token.len() == 32
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn check_spp(spp: u32) -> Result<(), JobFileError> {
-    if (1..=MAX_SPP).contains(&spp) {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "The samples per pixel must be between 1 and {MAX_SPP}."
-        )))
-    }
-}
-
-/// Checks the adaptive settings of a job against the job's own sample count, which is their cap,
-/// and its beam settings against the range a worker accepts.
-fn check_accel(accel: &RenderAccel, spp: u32) -> Result<(), JobFileError> {
-    if let Some(adaptive) = accel.adaptive {
-        let capped = AdaptiveSettings {
-            max_spp: spp,
-            ..adaptive
-        };
-        capped
-            .validate()
-            .map_err(|error| invalid(format!("Adaptive sampling: {error}.")))?;
-    }
-    if let Some(beam) = &accel.beam {
-        beam.validate()
-            .map_err(|error| invalid(format!("Beam tracing: {error}.")))?;
-    }
-    Ok(())
-}
-
-fn validate_video(video: &TiltVideoJob) -> Result<(), JobFileError> {
-    check_spp(video.samples_per_pixel)?;
-    check_accel(&video.accel, video.samples_per_pixel)?;
-    if !(1..=MAX_FPS).contains(&video.fps) {
-        return Err(invalid(format!(
-            "The frame rate must be between 1 and {MAX_FPS} frames per second."
-        )));
-    }
-    if !(1..=MAX_FRAMES).contains(&video.total_frames) {
-        return Err(invalid(format!(
-            "A tilt video must have between 1 and {MAX_FRAMES} frames."
-        )));
-    }
-    if !video.start_deg.is_finite() || !video.end_deg.is_finite() {
-        return Err(invalid("The tilt start and end angles must be numbers."));
-    }
-    if !(video.step_deg.is_finite() && video.step_deg > 0.0) {
-        return Err(invalid("The tilt step must be a number above zero."));
-    }
-    let axes = video.axes();
-    if axes
-        .iter()
-        .enumerate()
-        .any(|(i, axis)| axes[..i].contains(axis))
-    {
-        return Err(invalid("A tilt video names the same axis twice."));
-    }
-    for curves in video.curves.iter().chain(&video.more_curves) {
-        let short = [&curves.brilliance, &curves.windowing, &curves.extinction]
-            .into_iter()
-            .any(|curve| curve.len() < CURVE_POINTS);
-        if short {
-            return Err(invalid(format!(
-                "Each metric curve must hold at least {CURVE_POINTS} values."
-            )));
-        }
-    }
-    if video.overlay.count() > 0
-        && (video.curves.is_none() || video.more_curves.len() != video.more_axes.len())
-    {
-        return Err(invalid(
-            "The video overlay needs the metric curves of every axis, but the job holds fewer.",
-        ));
-    }
-    Ok(())
 }
 
 /// A new random job token: 32 lowercase hexadecimal characters.
 ///
-/// Built from two per-process random hasher keys mixed with the clock, so no random
-/// number crate is needed.
+/// Built from two random hashers (`RandomState`, whose keys are random for each thread and
+/// differ for every new state) mixed with the clock, so no random number crate is needed.
 #[must_use]
 pub fn new_job_token() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -784,189 +681,3 @@ pub fn new_job_token() -> String {
     second.write_u128(nanos.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15);
     format!("{:016x}{:016x}", first.finish(), second.finish())
 }
-
-/// Test scenes and jobs shared by the tests of this crate.
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-    use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{materials::GemMaterial, raytracer::LightingPreset},
-    };
-    use pleochroma_net::scene::{HdrEnvironment, SceneEnvironment};
-
-    pub const TOKEN: &str = "9f2c4a7d1e0b48c3a65d2f71c8e4b903";
-
-    pub fn scene() -> SceneState {
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width: 64,
-            height: 48,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material: GemMaterial::diamond(),
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 22.0,
-            frosted_planes: Vec::new(),
-            effects: pleochroma_net::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
-    }
-
-    pub fn hdr_scene() -> (SceneState, HdrSource) {
-        let mut scene = scene();
-        let hash = [7_u8; 32];
-        scene.environment = SceneEnvironment::Hdr(HdrEnvironment {
-            content_hash: hash,
-            width: 64,
-            height: 32,
-        });
-        let source = HdrSource {
-            path: "assets/studio.hdr".to_string(),
-            sha256_hex: pleochroma_net::messages::hash_hex(&hash),
-        };
-        (scene, source)
-    }
-
-    pub fn still_job() -> RenderJobFile {
-        RenderJobFile {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            optical_diagnostics: None,
-            zoning: None,
-            format: 1,
-            token: TOKEN.to_string(),
-            label: "Round · Current view · 64×48".to_string(),
-            created_at: 1_791_302_580,
-            design: DesignInfo {
-                title: "Round".to_string(),
-                designer: "J. Doe".to_string(),
-                shape: "Round".to_string(),
-                ri: "2.42".to_string(),
-                material: "Diamond".to_string(),
-            },
-            scene: scene(),
-            scene_backdrop_model: BACKDROP_MODEL_TRAY,
-            hdr: None,
-            compute: JobCompute {
-                target: ComputeChoice::Both,
-                transfer: TransferChoice::FullData,
-                contribute_local: false,
-            },
-            output: "C:\\renders\\gem.png".to_string(),
-            kind: JobKind::Still(StillJob {
-                samples_per_pixel: 64,
-                color_space: JobColorSpace::Srgb,
-                preset_label: String::new(),
-                accel: RenderAccel::default(),
-            }),
-        }
-    }
-
-    pub fn curves() -> MetricCurvesData {
-        let curve = |scale: f32| {
-            (0..CURVE_POINTS)
-                .map(|index| (index as f32).mul_add(scale, 0.1))
-                .collect::<Vec<f32>>()
-        };
-        MetricCurvesData {
-            brilliance: curve(0.01),
-            windowing: curve(0.02),
-            extinction: curve(0.003),
-        }
-    }
-
-    /// A still lit by an HDR map the job turns: 0.7 radians, following the camera (format 6).
-    pub fn turned_hdr_still_job() -> RenderJobFile {
-        let (scene, source) = hdr_scene();
-        let mut job = still_job();
-        job.scene = scene;
-        job.hdr = Some(source);
-        job.scene.hdr_orientation = pleochroma::renderer::env_map::HdrOrientation {
-            yaw: 0.7,
-            follows_camera: true,
-        };
-        job.format = format_for(&job);
-        job
-    }
-
-    /// A still whose camera puts the stone off-centre (format 7).
-    pub fn panned_still_job() -> RenderJobFile {
-        let mut job = still_job();
-        job.scene.camera_pan = [0.25, -0.4];
-        job.format = format_for(&job);
-        job
-    }
-
-    /// A still whose stone stands in a pose on the tray (format 8).
-    pub fn posed_still_job() -> RenderJobFile {
-        let mut job = still_job();
-        job.scene.stone_pose = [90.0, 30.0, 0.0];
-        job.format = format_for(&job);
-        job
-    }
-
-    /// A still whose stone carries the Ametrine color zones (format 5).
-    pub fn zoned_still_job() -> RenderJobFile {
-        let mut job = still_job();
-        job.scene.material = GemMaterial::diamond();
-        job.zoning = Some(pleochroma::optics::materials::ametrine_zoning());
-        job.scene.material.absorption_unit = AbsorptionUnit::PerMm;
-        job.format = format_for(&job);
-        job
-    }
-
-    pub fn video_job() -> RenderJobFile {
-        let (scene, source) = hdr_scene();
-        RenderJobFile {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            scene,
-            hdr: Some(source),
-            output: "frames".to_string(),
-            kind: JobKind::TiltVideo(TiltVideoJob {
-                axis_index: 2,
-                more_axes: Vec::new(),
-                start_deg: -90.0,
-                end_deg: 90.0,
-                step_deg: 1.0,
-                total_frames: 181,
-                fps: 30,
-                samples_per_pixel: 8,
-                color_space: JobColorSpace::DisplayP3,
-                overlay: OverlaySelection {
-                    brilliance: true,
-                    angle: true,
-                    ..OverlaySelection::default()
-                },
-                curves: Some(curves()),
-                more_curves: Vec::new(),
-                keep_frames: true,
-                video_name: "Round tilt".to_string(),
-                accel: RenderAccel::default(),
-                keep_path_cache: false,
-            }),
-            ..still_job()
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "job_tests.rs"]
-mod tests;

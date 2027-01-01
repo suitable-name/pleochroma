@@ -6,6 +6,8 @@
 
 use super::{
     convert,
+    edit::naming::resolve_job_name,
+    job_summary::job_summary,
     tests::{hdr_job, render_png, test_dir, write_test_hdr},
 };
 use crate::bridge::{
@@ -58,6 +60,28 @@ fn an_hdr_job_keeps_its_exposure_and_is_lit_by_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_job_lit_by_a_map_says_so_in_its_line_and_its_file_name() {
+    let dir = test_dir("hdr_named");
+    let path = write_test_hdr(&dir);
+    let hash = pleochroma_net::messages::content_hash(&std::fs::read(&path).unwrap());
+    let mut job = hdr_job(&path, &hash);
+    let template = concat!("{", "lighting", "}");
+    let line = job_summary(&job);
+    assert!(line.ends_with(" \u{b7} studio.hdr"), "{line}");
+    assert_eq!(resolve_job_name(&job, template, ""), "studio.hdr.png");
+
+    job.hdr = None;
+    let rig = job.scene.lighting_preset;
+    let line = job_summary(&job);
+    assert!(line.ends_with(&format!(" \u{b7} {}", rig.title())), "{line}");
+    assert_eq!(
+        resolve_job_name(&job, template, ""),
+        format!("{}.png", rig.label())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The map's orientation travels with a job: captured from the context, written into the job
 /// file (format 6), and rebuilt into the runner's snapshot, which renders the same picture as
 /// the original. An unturned job keeps its format and writes no orientation.
@@ -71,7 +95,10 @@ fn a_turned_hdr_map_survives_the_capture_job_file_and_runner_path() {
         let ctx = RenderContext {
             env_map: Some(Arc::clone(&map)),
             hdr_yaw: yaw,
-            hdr_follows_camera: follows,
+            follows: crate::bridge::render_thread::ViewFollows {
+                hdr_follows_camera: follows,
+                ..Default::default()
+            },
             ..RenderContext::default()
         };
         let mut snapshot = SceneSnapshot::capture(&Mutex::new(ctx)).expect("the material resolves");

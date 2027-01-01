@@ -19,16 +19,15 @@
 //! reports a failure as `Err(String)` for the caller to log. Nothing here touches the
 //! autosave or the library stores.
 
-use super::idb::{
-    STORE_COLOR_VARIANTS, js_text, request_result, store, transaction, transaction_done, with_db,
+use super::{
+    LocalFuture,
+    idb::{STORE_COLOR_VARIANTS, with_db},
 };
-use js_sys::{Array, Date, Object, Reflect};
+use crate::platform::{self, Key, Mode, Value};
 use pleochroma::optics::materials::variants::ColorVariant;
 use pleochroma_web_core::design_color::{
     ColorVariantRecord, record_for, user_key, variant_from_record,
 };
-use wasm_bindgen::JsValue;
-use web_sys::IdbTransactionMode;
 
 /// What [`list`] read.
 #[derive(Debug, Clone, Default)]
@@ -40,71 +39,39 @@ pub struct SavedColors {
     pub skipped: Vec<String>,
 }
 
-/// 16 random bytes from `crypto.getRandomValues`, or `Math.random` when the page lacks it.
-/// The bytes only need to make collisions unlikely, not to be secret.
-fn random_bytes() -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    let filled = web_sys::window()
-        .and_then(|window| window.crypto().ok())
-        .is_some_and(|crypto| crypto.get_random_values_with_u8_array(&mut bytes).is_ok());
-    if !filled {
-        for byte in &mut bytes {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "random() is in [0, 1), so the product is in [0, 256) and its floor fits a u8"
-            )]
-            let value = (js_sys::Math::random() * 256.0) as u8;
-            *byte = value;
-        }
-    }
-    bytes
-}
-
 /// A fresh key for a variant that has none yet (`user.<uuid v4>`).
 #[must_use]
 pub fn fresh_key() -> String {
-    user_key(random_bytes())
+    user_key(platform::random_bytes())
 }
 
 /// A string field of a stored record.
-fn field_string(record: &JsValue, name: &str) -> Option<String> {
-    Reflect::get(record, &JsValue::from_str(name))
-        .ok()?
-        .as_string()
+fn field_string(record: &Value, name: &str) -> Option<String> {
+    record.field(name)?.as_text().map(str::to_owned)
 }
 
 /// A number field of a stored record.
-fn field_number(record: &JsValue, name: &str) -> Option<f64> {
-    Reflect::get(record, &JsValue::from_str(name))
-        .ok()?
-        .as_f64()
+fn field_number(record: &Value, name: &str) -> Option<f64> {
+    record.field(name)?.as_number()
 }
 
-/// The record as a JS object. `created_ms` is the first write's time, passed in by the caller.
-fn record_value(
-    record: &ColorVariantRecord,
-    created_ms: f64,
-    updated_ms: f64,
-) -> Result<JsValue, String> {
-    let object = Object::new();
-    let set = |name: &str, value: &JsValue| {
-        Reflect::set(&object, &JsValue::from_str(name), value)
-            .map(|_| ())
-            .map_err(|e| js_text(&e))
-    };
-    set("key", &JsValue::from_str(&record.key))?;
-    set("material_name", &JsValue::from_str(&record.material_name))?;
-    set("label", &JsValue::from_str(&record.label))?;
-    set("version", &JsValue::from_f64(f64::from(record.version)))?;
-    set("variant_json", &JsValue::from_str(&record.variant_json))?;
-    set("created_ms", &JsValue::from_f64(created_ms))?;
-    set("updated_ms", &JsValue::from_f64(updated_ms))?;
-    Ok(object.into())
+/// The record as stored. `created_ms` is the first write's time, passed in by the caller.
+fn record_value(record: &ColorVariantRecord, created_ms: f64, updated_ms: f64) -> Value {
+    let text = |name: &str, value: &str| (name.to_owned(), Value::Text(value.to_owned()));
+    let number = |name: &str, value: f64| (name.to_owned(), Value::Number(value));
+    Value::Record(vec![
+        text("key", &record.key),
+        text("material_name", &record.material_name),
+        text("label", &record.label),
+        number("version", f64::from(record.version)),
+        text("variant_json", &record.variant_json),
+        number("created_ms", created_ms),
+        number("updated_ms", updated_ms),
+    ])
 }
 
-/// The record in a stored JS object; `Err` names what is missing.
-fn record_from_value(value: &JsValue) -> Result<ColorVariantRecord, String> {
+/// The record in a stored value; `Err` names what is missing.
+fn record_from_value(value: &Value) -> Result<ColorVariantRecord, String> {
     let text = |name: &str| {
         field_string(value, name)
             .ok_or_else(|| format!("a saved color record has no '{name}' field"))
@@ -112,12 +79,7 @@ fn record_from_value(value: &JsValue) -> Result<ColorVariantRecord, String> {
     let version = field_number(value, "version")
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
         .ok_or_else(|| "a saved color record has no version".to_owned())?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "checked to be a whole-range u32 value just above"
-    )]
-    let version = version as u32;
+    let version = pleochroma::cast::f64_to_u32(version);
     Ok(ColorVariantRecord {
         key: text("key")?,
         material_name: text("material_name")?,
@@ -132,24 +94,22 @@ fn record_from_value(value: &JsValue) -> Result<ColorVariantRecord, String> {
 /// # Errors
 ///
 /// `IndexedDB` is unavailable or the read failed.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub async fn list() -> Result<SavedColors, String> {
-    let values = with_db(|db| async move {
-        let tx = transaction(&db, &[STORE_COLOR_VARIANTS], IdbTransactionMode::Readonly)?;
-        let request = store(&tx, STORE_COLOR_VARIANTS)?
-            .get_all()
-            .map_err(|e| js_text(&e))?;
-        request_result(&request).await
-    })
-    .await?;
-    let mut saved = SavedColors::default();
-    for value in Array::from(&values).iter() {
-        match record_from_value(&value).and_then(|record| variant_from_record(&record)) {
-            Ok(variant) => saved.variants.push(variant),
-            Err(sentence) => saved.skipped.push(sentence),
+pub fn list() -> LocalFuture<'static, Result<SavedColors, String>> {
+    Box::pin(async {
+        let values = with_db(|db| async move {
+            let tx = db.transaction(&[STORE_COLOR_VARIANTS], Mode::Read)?;
+            tx.store(STORE_COLOR_VARIANTS)?.get_all(None).await
+        })
+        .await?;
+        let mut saved = SavedColors::default();
+        for value in &values {
+            match record_from_value(value).and_then(|record| variant_from_record(&record)) {
+                Ok(variant) => saved.variants.push(variant),
+                Err(sentence) => saved.skipped.push(sentence),
+            }
         }
-    }
-    Ok(saved)
+        Ok(saved)
+    })
 }
 
 /// Writes `variant`, replacing the record under its key. The first write's `created_ms` is kept.
@@ -159,42 +119,22 @@ pub async fn list() -> Result<SavedColors, String> {
 /// The variant is invalid (`design_color::record_for`: a blank name, a key without the
 /// `user.` prefix, a non-finite number), `IndexedDB` is unavailable, or the write failed
 /// (quota included).
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub async fn save(variant: &ColorVariant) -> Result<(), String> {
-    let record = record_for(variant)?;
-    with_db(|db| async move {
-        let tx = transaction(&db, &[STORE_COLOR_VARIANTS], IdbTransactionMode::Readwrite)?;
-        let colors = store(&tx, STORE_COLOR_VARIANTS)?;
-        let key = JsValue::from_str(&record.key);
-        let now = Date::now();
-        let earlier = request_result(&colors.get(&key).map_err(|e| js_text(&e))?).await?;
-        let created = if earlier.is_undefined() || earlier.is_null() {
-            now
-        } else {
-            field_number(&earlier, "created_ms").unwrap_or(now)
-        };
-        colors
-            .put_with_key(&record_value(&record, created, now)?, &key)
-            .map_err(|e| js_text(&e))?;
-        transaction_done(&tx).await
+pub fn save(variant: &ColorVariant) -> LocalFuture<'_, Result<(), String>> {
+    Box::pin(async move {
+        let record = record_for(variant)?;
+        with_db(|db| async move {
+            let tx = db.transaction(&[STORE_COLOR_VARIANTS], Mode::Write)?;
+            let colors = tx.store(STORE_COLOR_VARIANTS)?;
+            let key = Key::Text(record.key.clone());
+            let now = platform::epoch_ms();
+            let created = colors
+                .get(&key)
+                .await?
+                .and_then(|earlier| field_number(&earlier, "created_ms"))
+                .unwrap_or(now);
+            colors.put(record_value(&record, created, now), &key)?;
+            tx.done().await
+        })
+        .await
     })
-    .await
-}
-
-/// Deletes the variant stored under `key` (nothing happens when there is none).
-///
-/// # Errors
-///
-/// `IndexedDB` is unavailable or the transaction failed.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub async fn delete(key: &str) -> Result<(), String> {
-    let key = key.to_owned();
-    with_db(|db| async move {
-        let tx = transaction(&db, &[STORE_COLOR_VARIANTS], IdbTransactionMode::Readwrite)?;
-        store(&tx, STORE_COLOR_VARIANTS)?
-            .delete(&JsValue::from_str(&key))
-            .map_err(|e| js_text(&e))?;
-        transaction_done(&tx).await
-    })
-    .await
 }

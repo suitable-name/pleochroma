@@ -88,8 +88,9 @@ fn a_split_apex_with_nothing_derived_is_infeasible() {
     );
 }
 
-/// A derived tier that the solver cut to another vertex than the original passes through is a
-/// branch mismatch, and pinning it at its ideal mast reproduces the original network.
+/// The one `BranchMismatch` test is not `#[ignore]`d, it runs.
+/// A derived tier that the solver cut to another vertex than the original passes through
+/// is a branch mismatch (this test runs; it is not ignored), and pinning it at its ideal mast reproduces the original network.
 ///
 /// The original is the box with its fourth facet tangent at the top corner `(1, 0.6, 1)`.
 /// Deriving that facet from the meet makes the solver take the second-highest corner level

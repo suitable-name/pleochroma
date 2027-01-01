@@ -15,7 +15,7 @@
 //! Every request carries the view generation it was issued at; a worker checks the
 //! shared `latest` generation before (and, for the tracer, between) the expensive
 //! steps and skips work that is already stale, and the UI thread checks again on
-//! delivery (`super::session::FrameBook`: a solid pair newer than the one on screen
+//! delivery (the editor crate's `FrameBook`: a solid pair newer than the one on screen
 //! still lands during a drag, a traced pair only for the current view). Finished
 //! pixels travel back as
 //! `SharedPixelBuffer`s (`Send`, unlike `slint::Image`) through the `post` function
@@ -27,30 +27,38 @@
 //! a request that asks for it ([`ViewRequest::overlay_wanted`], set while the
 //! Overlay layout is showing).
 //!
-//! The pure halves -- [`render_solid_rgba`], [`render_traced_rgba`],
-//! [`traced_size`], [`pixel_size`], [`placeholder_rgba`] -- take only the stone, pose
-//! and size, so `super::tests` exercises them without Slint or threads.
+//! The pure halves -- [`render_solid_rgba`] and [`render_traced_rgba`] -- take only the
+//! stone, pose and size, so `super::tests` exercises them without Slint or threads. The image
+//! sizes, the solid style and the placeholder are the editor crate's (`compare_view::sizes`).
 
-use super::{
-    overlay::difference_overlay,
-    session::{CompareSide, Renderer, traced_spp_for},
-};
+use super::{overlay::overlay_pixels, session::CompareSide};
 use crate::{
-    bridge::preview_render::{render_rgba_at_pose, render_rgba_at_pose_ray},
+    bridge::{
+        StopCheck,
+        preview_render::{
+            PoseRenderError, PoseScene, PreviewOptics, render_rgba_at_pose,
+            render_rgba_at_pose_ray,
+        },
+        solve_note::solve_sentence,
+    },
     gui::solid_preview::{
-        mesh_cache::MeshCache,
-        preview_state::CameraPose,
-        raster::{SolidRasterizer, SolidStyle},
-        to_pixel_buffer,
+        mesh_cache::MeshCache, preview_state::CameraPose, raster::SolidRasterizer, to_pixel_buffer,
     },
 };
 use pleochroma::{
-    geometry::stone_metrics::SolidMesh,
     optics::{
+        fluorescence::Fluorescence,
         materials::GemMaterial,
-        raytracer::{Camera, DEFAULT_FOV_DEG, DEFAULT_MAX_BOUNCES},
+        raytracer::{Camera, CameraError, DEFAULT_FOV_DEG, DEFAULT_MAX_BOUNCES, FrameSolveReport},
     },
+    render_setup::Backdrop,
 };
+use pleochroma_editor::compare_view::{
+    overlay::pair_overlay,
+    session::{Renderer, TRACED_SPP, pair_refusal, picture_unavailable_text, traced_spp_for},
+    sizes::{placeholder_rgba, solid_style, traced_size},
+};
+use pleochroma_net::scene::effects::SceneEffects;
 use pleochroma_solid::preview::StoneGeometryBuf;
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::{
@@ -62,66 +70,22 @@ use std::{
 };
 use tracing::error;
 
-/// Samples per pixel for a traced comparison: modest and fixed, enough to read brightness
-/// and windowing differences at [`TRACED_MAX_EDGE`] without a long wait.
-pub(super) const TRACED_SPP: u32 = 48;
-
-/// The traced image's longest edge, in pixels -- see [`traced_size`].
-pub(super) const TRACED_MAX_EDGE: u32 = 384;
-
 /// Bounce cap for the traced mode, the same figure the catalogue previews use
 /// (`gui::batch::preview::engine::PREVIEW_MAX_BOUNCES`): the raytracer's
 /// [`DEFAULT_MAX_BOUNCES`].
 const TRACED_MAX_BOUNCES: u32 = DEFAULT_MAX_BOUNCES;
 
-/// A solid image's longest allowed edge in pixels -- a guard against a huge
-/// high-DPI window allocating an absurd raster, far above any real window.
-const MAX_SOLID_EDGE: u32 = 4096;
-
-/// The solid raster's opaque background, `Theme.bg-input` (`#12141c`) in the normal
-/// palette. Opaque on purpose: the split view overlays the two images, and a
-/// transparent background would let the other side show through around the stone.
-///
-/// It stays this colour in high contrast, where `Theme.bg-input` is black: the colour
-/// is baked into the pixels on a worker thread, so a theme switch would not repaint the
-/// frames already delivered, and the picture is content (like the Design
-/// viewport's own backdrop). The frame the picture sits in follows the theme.
-const SOLID_BACKGROUND: [u8; 4] = [0x12, 0x14, 0x1c, 0xff];
-
-/// The placeholder hatch's two colors and stripe period (pixels), for a side with
-/// nothing honest to draw.
-const PLACEHOLDER_DARK: [u8; 4] = SOLID_BACKGROUND;
-const PLACEHOLDER_LIGHT: [u8; 4] = [0x25, 0x2b, 0x3b, 0xff];
-const PLACEHOLDER_PERIOD: u32 = 10;
-
 /// A finished frame's pixels, `Send` so they can cross back to the UI thread.
 pub(super) type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
-/// The flat grey solid style: the Design picture's Solid view defaults (Lambert + rim on
-/// a light grey base, preform planes tinted) on an opaque background, with no
-/// selection/hover overlays -- a comparison has no selection of its own.
-///
-/// With `high_contrast` (the app's theme) the palette is [`SolidStyle::high_contrast`]
-/// instead: light edges and a darker face fill. The comparison is a live viewport, so it
-/// follows the theme; the catalogue thumbnails, variants, history, rough plan and pose
-/// preview keep the default style on purpose.
-#[must_use]
-pub(super) fn solid_style(preform_planes: usize, high_contrast: bool) -> SolidStyle {
-    SolidStyle {
-        background: SOLID_BACKGROUND,
-        preform_plane_count: preform_planes,
-        ..if high_contrast {
-            SolidStyle::high_contrast()
-        } else {
-            SolidStyle::viewport()
-        }
-    }
-}
-
 /// The camera both renderers use for `pose` -- `Camera::new(.., DEFAULT_FOV_DEG)`, the
 /// exact call every viewport in this app builds, so solid and traced frames line up.
-fn camera_for(pose: CameraPose) -> Camera {
-    Camera::new(pose.yaw, pose.pitch, pose.distance, DEFAULT_FOV_DEG).with_roll(pose.roll)
+///
+/// # Errors
+///
+/// [`CameraError`] when the pose's angles or distance do not make a camera.
+fn camera_for(pose: CameraPose) -> Result<Camera, CameraError> {
+    Ok(Camera::new(pose.yaw, pose.pitch, pose.distance, DEFAULT_FOV_DEG)?.with_roll(pose.roll))
 }
 
 /// One side's solid renderer: its own mesh cache (rebuilt only when the stone
@@ -129,21 +93,41 @@ fn camera_for(pose: CameraPose) -> Camera {
 pub(super) struct SolidSideRenderer {
     cache: MeshCache,
     raster: SolidRasterizer,
+    /// The last hatch handed out, see [`Self::placeholder`].
+    placeholder: Option<Pixels>,
 }
 
 impl Default for SolidSideRenderer {
     fn default() -> Self {
         Self {
             cache: MeshCache::default(),
-            raster: SolidRasterizer::new(1, 1),
+            raster: SolidRasterizer::one_pixel(),
+            placeholder: None,
         }
     }
 }
 
 impl SolidSideRenderer {
+    /// The hatch that stands for a side without a picture, built once for each size.
+    fn placeholder(&mut self, size: (u32, u32)) -> Pixels {
+        let wanted = (size.0.max(1), size.1.max(1));
+        if let Some(kept) = &self.placeholder
+            && (kept.width(), kept.height()) == wanted
+        {
+            return kept.clone();
+        }
+        let built = rgba_to_pixels(&placeholder_rgba(wanted), wanted);
+        self.placeholder = Some(built.clone());
+        built
+    }
+
     /// Rasterizes `stone` (planes and concave tools) at `pose` into a `size` frame;
-    /// returns whether the stone closed into a solid (when not, the frame is background
-    /// only).
+    /// returns whether the stone closed into a solid (when not, or when the size is one the
+    /// rasterizer refuses, the frame is background only).
+    ///
+    /// # Errors
+    ///
+    /// [`CameraError`] when `pose` does not make a camera; nothing is drawn then.
     pub(super) fn render(
         &mut self,
         stone: &StoneGeometryBuf,
@@ -151,16 +135,20 @@ impl SolidSideRenderer {
         pose: CameraPose,
         size: (u32, u32),
         high_contrast: bool,
-    ) -> bool {
-        self.raster.resize(size.0.max(1), size.1.max(1));
-        let camera = camera_for(pose);
+    ) -> Result<bool, CameraError> {
+        if let Err(error) = self.raster.resize(size.0.max(1), size.1.max(1)) {
+            // The rasterizer is the empty one now: nothing is drawn.
+            tracing::warn!("Compare: a side is not drawn: {error}");
+            return Ok(false);
+        }
+        let camera = camera_for(pose)?;
         let style = solid_style(preform_planes, high_contrast);
         if let Some(cached) = self.cache.get_or_build_geometry(stone) {
             self.raster.render_prepared(cached, &camera, &style);
-            true
+            Ok(true)
         } else {
-            self.raster.render(&SolidMesh::default(), &camera, &style);
-            false
+            self.raster.render_empty(&camera, &style);
+            Ok(false)
         }
     }
 }
@@ -177,8 +165,10 @@ pub(super) fn render_solid_rgba(
     size: (u32, u32),
 ) -> Vec<u8> {
     let mut renderer = SolidSideRenderer::default();
-    renderer.render(stone, preform_planes, pose, size, false);
-    renderer.raster.color
+    renderer
+        .render(stone, preform_planes, pose, size, false)
+        .expect("the test pose is a valid camera");
+    renderer.raster.into_color()
 }
 
 /// [`render_solid_rgba`]'s twin for the pick buffer (`facet_id + 1` per pixel, `0`
@@ -192,95 +182,38 @@ pub(super) fn render_solid_pick(
     size: (u32, u32),
 ) -> Vec<u32> {
     let mut renderer = SolidSideRenderer::default();
-    renderer.render(stone, preform_planes, pose, size, false);
-    renderer.raster.pick
+    renderer
+        .render(stone, preform_planes, pose, size, false)
+        .expect("the test pose is a valid camera");
+    renderer.raster.into_pick()
 }
 
-/// The traced frame size for a `size` image slot: unchanged up to
-/// [`TRACED_MAX_EDGE`] on the longest edge, else scaled down to it keeping the
-/// aspect ratio -- the camera's field of view is vertical and its horizontal extent
-/// follows the aspect, so a proportional scale frames the stone exactly as the
-/// solid frame of the full slot does.
-#[must_use]
-pub(super) fn traced_size(size: (u32, u32)) -> (u32, u32) {
-    let (width, height) = (size.0.max(1), size.1.max(1));
-    let longest = width.max(height);
-    if longest <= TRACED_MAX_EDGE {
-        return (width, height);
-    }
-    let scale = f64::from(TRACED_MAX_EDGE) / f64::from(longest);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "edge * scale is a positive value no larger than TRACED_MAX_EDGE, so it fits u32"
-    )]
-    let scaled = |edge: u32| ((f64::from(edge) * scale).round() as u32).max(1);
-    (scaled(width), scaled(height))
-}
-
-/// A logical image-slot size (`CompareModel.image_width`/`image_height`) in
-/// physical pixels at `scale_factor`, each edge clamped to `[0, 4096]`.
-#[must_use]
-pub(super) fn pixel_size(width: f32, height: f32, scale_factor: f32) -> (u32, u32) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "physical is finite and positive here, and the result is clamped to MAX_SOLID_EDGE"
-    )]
-    let edge = |logical: f32| {
-        let physical = (logical * scale_factor).round();
-        if physical.is_finite() && physical > 0.0 {
-            (physical as u32).min(MAX_SOLID_EDGE)
-        } else {
-            0
-        }
-    };
-    (edge(width), edge(height))
-}
-
-/// Traces `stone` (planes and concave tools) in `material` at `pose` into a `size`
+/// Traces `scene` (planes, concave tools, material and effects) at `pose` into a `size`
 /// frame through `bridge::preview_render`'s CPU path (the catalogue previews' own
 /// lighting, backdrop and tone-mapping), at `spp` samples per pixel
-/// ([`TRACED_SPP`] unless the side is a slow concave one, see
-/// [`super::session::traced_spp_for`]).
-#[must_use]
+/// (`TRACED_SPP` unless the side is a slow concave one, see
+/// `traced_spp_for` of the editor crate).
+///
+/// # Errors
+///
+/// [`PoseRenderError`] when `pose` does not make a camera or the material cannot be prepared.
 pub(super) fn render_traced_rgba(
-    stone: &StoneGeometryBuf,
-    material: &GemMaterial,
+    scene: &PoseScene<'_>,
     pose: CameraPose,
     size: (u32, u32),
     spp: u32,
-) -> Vec<u8> {
+    optics: PreviewOptics,
+    stop: StopCheck<'_>,
+) -> Result<(Vec<u8>, FrameSolveReport), PoseRenderError> {
     render_rgba_at_pose(
-        &stone.planes,
-        &stone.tools,
-        &stone.frosted,
-        material,
+        scene,
         (pose.yaw, pose.pitch, pose.distance, pose.roll),
         size,
         spp,
         TRACED_MAX_BOUNCES,
+        optics,
+        stop,
     )
-}
-
-/// A diagonal-hatch placeholder for a side with nothing honest to draw (it does
-/// not solve, or -- traced -- its material does not resolve). The status line says
-/// which and why.
-#[must_use]
-pub(super) fn placeholder_rgba(size: (u32, u32)) -> Vec<u8> {
-    let (width, height) = (size.0.max(1), size.1.max(1));
-    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let stripe = ((x + y) / PLACEHOLDER_PERIOD).is_multiple_of(2);
-            rgba.extend_from_slice(if stripe {
-                &PLACEHOLDER_LIGHT
-            } else {
-                &PLACEHOLDER_DARK
-            });
-        }
-    }
-    rgba
 }
 
 /// Copies an RGBA8 buffer into a [`Pixels`] of `size`; a length mismatch (never
@@ -303,8 +236,12 @@ fn rgba_to_pixels(rgba: &[u8], size: (u32, u32)) -> Pixels {
 /// when the session is ready.
 #[derive(Clone)]
 pub(super) struct SideGeometry {
-    ray_fluorescent: bool,
+    physics_color: Option<Arc<Fluorescence>>,
+    effects: SceneEffects,
     stone: StoneGeometryBuf,
+    /// The design's frosted-girdle flag: the traced renders frost the girdle like the
+    /// figures and the live viewport do.
+    pub(super) girdle_frosted: bool,
     preform_planes: usize,
     material: Option<GemMaterial>,
 }
@@ -315,10 +252,25 @@ impl SideGeometry {
     #[must_use]
     pub(super) fn from_side(side: &CompareSide) -> Self {
         Self {
-            ray_fluorescent: side.ray_fluorescent,
+            physics_color: side.physics_color.clone(),
+            effects: side.effects.clone(),
             stone: side.stone.clone(),
+            girdle_frosted: side.girdle_frosted,
             preform_planes: side.preform_planes,
-            material: side.material.as_ref().ok().cloned(),
+            material: side.picture.clone(),
+        }
+    }
+
+    /// What a traced render of this side draws in `material`.
+    pub(super) fn pose_scene<'a>(&'a self, material: &'a GemMaterial) -> PoseScene<'a> {
+        PoseScene {
+            planes: &self.stone.planes,
+            tools: &self.stone.tools,
+            frosted: &self.stone.frosted,
+            girdle_frosted: self.girdle_frosted,
+            material,
+            effects: Some(&self.effects),
+            physics_color: self.physics_color.as_ref(),
         }
     }
 }
@@ -341,47 +293,51 @@ pub(super) struct ViewRequest {
     /// owed to an older generation. The traced worker never reads it.
     pub(super) overlay_wanted: bool,
     /// Whether the app's theme is high contrast when the request is issued: the solid
-    /// worker then draws with [`SolidStyle::high_contrast`]. The traced worker never
+    /// worker then draws with `SolidStyle::high_contrast`. The traced worker never
     /// reads it.
     pub(super) high_contrast: bool,
+    /// The tray of the traced pair. The solid worker never reads it.
+    pub(super) backdrop: Backdrop,
 }
 
 /// What a worker reports back.
 pub(super) enum FrameEvent {
     /// A solid pair.
     Solid {
-        /// The before side.
-        before: Pixels,
-        /// The after side.
-        after: Pixels,
+        /// The before side, `None` when there is none.
+        before: Option<Pixels>,
+        /// The after side, `None` when there is none.
+        after: Option<Pixels>,
         /// The transparent RGBA8 difference layer for the overlay comparison, four
         /// bytes per pixel of `before`'s own size; fully transparent when either
-        /// side has no solid to compare. `None` unless the request asked for it
-        /// ([`ViewRequest::overlay_wanted`]).
-        overlay: Option<Vec<u8>>,
+        /// side has no solid to compare. `None` unless both sides are there and the
+        /// request asked for it ([`ViewRequest::overlay_wanted`]).
+        overlay: Option<Pixels>,
     },
-    /// The tracer finished the before side and moved on to side `side`.
+    /// The tracer finished a side and moved on to the next one.
     TracedProgress {
-        /// The side now being traced, 1-based.
+        /// The side now being traced, 1-based among the sides that are there.
         side: u8,
     },
     /// A traced pair.
     Traced {
-        /// The before side.
-        before: Pixels,
-        /// The after side.
-        after: Pixels,
+        /// The before side, `None` when there is none.
+        before: Option<Pixels>,
+        /// The after side, `None` when there is none.
+        after: Option<Pixels>,
         /// The samples per pixel each side was traced at (before, after): below
-        /// [`TRACED_SPP`] only for a slow concave side.
+        /// [`TRACED_SPP`] only for a slow concave side, and [`TRACED_SPP`] for an
+        /// absent one.
         spp: [u32; 2],
-        /// A preparation refusal for either side; placeholder pixels remain honest.
+        /// A preparation refusal for either side (placeholder pixels remain honest), or the
+        /// note that a side's picture lost light to a failed field solve.
         refusal: Option<String>,
     },
     /// A worker panicked on a request; its thread keeps serving later views, but the
     /// request it was on produced no frame.
     WorkerFailed {
-        /// Which preview failed: `"solid"` or `"traced"`.
-        worker: &'static str,
+        /// The renderer whose picture failed.
+        renderer: Renderer,
     },
 }
 
@@ -398,13 +354,18 @@ pub(super) struct FrameMsg {
 
 pub(super) use crate::gui::latest_worker::LatestWorker;
 
-/// Tells the UI thread that `worker` panicked on a request of session `session_id`.
-/// The report carries generation 0: it is shown whatever view is current.
-fn report_worker_failure(post: fn(FrameMsg), session_id: u64, worker: &'static str) {
+/// Tells the UI thread that drawing `renderer`'s picture panicked on the view `generation` of
+/// session `session_id`. It is shown while that view is the current one.
+fn report_worker_failure(
+    post: fn(FrameMsg),
+    session_id: u64,
+    generation: u64,
+    renderer: Renderer,
+) {
     post(FrameMsg {
         session_id,
-        generation: 0,
-        event: FrameEvent::WorkerFailed { worker },
+        generation,
+        event: FrameEvent::WorkerFailed { renderer },
     });
 }
 
@@ -422,34 +383,19 @@ fn solid_side_pixels(
     request: ViewRequest,
 ) -> (Pixels, bool) {
     if side.stone.planes.is_empty() {
-        return (
-            rgba_to_pixels(&placeholder_rgba(request.size), request.size),
-            false,
-        );
+        return (renderer.placeholder(request.size), false);
     }
-    let closed = renderer.render(
+    // A pose that makes no camera draws nothing: the hatch stands for the side.
+    let Ok(closed) = renderer.render(
         &side.stone,
         side.preform_planes,
         request.pose,
         request.size,
         request.high_contrast,
-    );
+    ) else {
+        return (renderer.placeholder(request.size), false);
+    };
     (to_pixel_buffer(&renderer.raster), closed)
-}
-
-/// The difference layer for the pair just rasterized into `before` and `after`, or
-/// a fully transparent layer of `size` when either side has no solid: tinting the
-/// whole other side as "added" or "removed" would say nothing true.
-fn solid_overlay(
-    before: (&SolidSideRenderer, bool),
-    after: (&SolidSideRenderer, bool),
-    size: (u32, u32),
-) -> Vec<u8> {
-    if before.1 && after.1 {
-        difference_overlay(&before.0.raster.pick, &after.0.raster.pick, None, size)
-    } else {
-        vec![0u8; (size.0 as usize) * (size.1 as usize) * 4]
-    }
 }
 
 /// How one traced side went: the pixels, the samples per pixel it was traced at, and an
@@ -458,10 +404,24 @@ struct TracedSide {
     pixels: Pixels,
     spp: u32,
     full_estimate_secs: Option<f64>,
+    /// Why the side has no picture, or what its picture lost ([`solve_sentence`]).
     refusal: Option<String>,
 }
 
-/// One side's traced pixels at `size`, or the placeholder when there is no
+/// How one traced side is drawn: the same for both sides of a pair.
+#[derive(Clone, Copy)]
+struct TracedView {
+    /// The shared camera pose.
+    pose: CameraPose,
+    /// The picture size in pixels.
+    size: (u32, u32),
+    /// The traced renderer.
+    renderer: Renderer,
+    /// The tray both sides stand on.
+    optics: PreviewOptics,
+}
+
+/// One side's traced pixels at the view's size, or the placeholder when there is no
 /// geometry or no resolved material to trace.
 ///
 /// `last_full_estimate` is the previous frame's estimate of this side's time at full
@@ -469,11 +429,16 @@ struct TracedSide {
 /// [`traced_spp_for`]). A planar side always gets [`TRACED_SPP`].
 fn traced_side_pixels(
     side: &SideGeometry,
-    pose: CameraPose,
-    frame_size: (u32, u32),
+    view: TracedView,
     last_full_estimate: Option<f64>,
-    renderer: Renderer,
+    stop: StopCheck<'_>,
 ) -> TracedSide {
+    let TracedView {
+        pose,
+        size: frame_size,
+        renderer,
+        optics,
+    } = view;
     match &side.material {
         Some(material) if !side.stone.planes.is_empty() => {
             let started = Instant::now();
@@ -482,42 +447,42 @@ fn traced_side_pixels(
                 // settings: both sides must be compared with identical options, and
                 // the status line ("Ray-Traced (8 taps)") and the manual say so.
                 let ray = pleochroma::renderer::engine::RayOptions::default();
-                let ray_result = if side.ray_fluorescent {
-                    Err(pleochroma::renderer::whitted::WhittedDecline::Fluorescence.to_string())
-                } else {
-                    render_rgba_at_pose_ray(
-                        &side.stone.planes,
-                        &side.stone.tools,
-                        &side.stone.frosted,
-                        material,
-                        (pose.yaw, pose.pitch, pose.distance, pose.roll),
-                        frame_size,
-                        ray,
-                        TRACED_MAX_BOUNCES,
-                    )
-                    .map_err(|reason| reason.to_string())
-                };
-                (u32::from(ray.aa_taps), ray_result)
+                // The engine itself refuses a material with physics color data.
+                let ray_result = render_rgba_at_pose_ray(
+                    &side.pose_scene(material),
+                    (pose.yaw, pose.pitch, pose.distance, pose.roll),
+                    frame_size,
+                    (ray, TRACED_MAX_BOUNCES),
+                    optics,
+                    (
+                        std::thread::available_parallelism().map_or(8, std::num::NonZero::get),
+                        stop,
+                    ),
+                )
+                .map_err(|reason| reason.to_string());
+                // The Ray-Traced engine runs no field solver.
+                let traced = ray_result.map(|rgba| (rgba, FrameSolveReport::default()));
+                (u32::from(ray.aa_taps), traced)
             } else {
                 let spp =
                     traced_spp_for(TRACED_SPP, !side.stone.tools.is_empty(), last_full_estimate);
                 (
                     spp,
-                    Ok(render_traced_rgba(
-                        &side.stone,
-                        material,
+                    render_traced_rgba(
+                        &side.pose_scene(material),
                         pose,
                         frame_size,
                         spp,
-                    )),
+                        optics,
+                        stop,
+                    )
+                    .map_err(|error| picture_unavailable_text(renderer, &error.to_string())),
                 )
             };
             let (rgba, refusal) = match outcome {
-                Ok(rgba) => (rgba, None),
-                Err(reason) => (
-                    placeholder_rgba(frame_size),
-                    Some(format!("Ray-Traced unavailable: {reason}")),
-                ),
+                // A picture that lost light stays, with the note on the status line.
+                Ok((rgba, lost)) => (rgba, solve_sentence(&lost)),
+                Err(reason) => (placeholder_rgba(frame_size), Some(reason)),
             };
             let secs = started.elapsed().as_secs_f64();
             TracedSide {
@@ -537,29 +502,88 @@ fn traced_side_pixels(
     }
 }
 
-/// The solid pair for `request`, with the difference layer only when the request
-/// wants it. Both sides are always rasterized (the pick buffers are by-products of
-/// the raster); only the three-pass layer and its allocation are skipped otherwise.
+/// The solid pictures of the sides that are there for `request`, with the difference layer
+/// only when there are two and the request wants it. Every side is rasterized (the pick
+/// buffers are by-products of the raster); only the three-pass layer and its allocation
+/// are skipped otherwise.
 fn solid_frame(
     renderers: (&mut SolidSideRenderer, &mut SolidSideRenderer),
-    sides: (&SideGeometry, &SideGeometry),
+    sides: (Option<&SideGeometry>, Option<&SideGeometry>),
     request: ViewRequest,
 ) -> FrameEvent {
     let (before_renderer, after_renderer) = renderers;
-    let (before, before_solid) = solid_side_pixels(before_renderer, sides.0, request);
-    let (after, after_solid) = solid_side_pixels(after_renderer, sides.1, request);
-    let overlay = request.overlay_wanted.then(|| {
-        solid_overlay(
-            (&*before_renderer, before_solid),
-            (&*after_renderer, after_solid),
-            (before.width(), before.height()),
-        )
-    });
+    let before = sides
+        .0
+        .map(|side| solid_side_pixels(before_renderer, side, request));
+    let after = sides
+        .1
+        .map(|side| solid_side_pixels(after_renderer, side, request));
+    // The layer becomes its pixel buffer here, on the worker: the UI thread only wraps it.
+    let overlay = match (&before, &after) {
+        (Some((picture, before_solid)), Some((_, after_solid))) if request.overlay_wanted => {
+            let size = (picture.width(), picture.height());
+            overlay_pixels(
+                &pair_overlay(
+                    before_solid.then(|| before_renderer.raster.pick()),
+                    after_solid.then(|| after_renderer.raster.pick()),
+                    size,
+                ),
+                size,
+            )
+        }
+        _ => None,
+    };
     FrameEvent::Solid {
-        before,
-        after,
+        before: before.map(|(picture, _)| picture),
+        after: after.map(|(picture, _)| picture),
         overlay,
     }
+}
+
+/// Traces the sides that are there; `None` when a newer view took over.
+fn trace_sides(
+    sides: (Option<&SideGeometry>, Option<&SideGeometry>),
+    request: ViewRequest,
+    estimates: &mut [Option<f64>; 2],
+    superseded: StopCheck<'_>,
+    next_side: &mut dyn FnMut(u8),
+) -> Option<FrameEvent> {
+    // Resolved once per request: both sides stand on one tray.
+    let view = TracedView {
+        pose: request.pose,
+        size: traced_size(request.size),
+        renderer: request.renderer,
+        optics: PreviewOptics::of(request.backdrop),
+    };
+    let mut pictures: [Option<Pixels>; 2] = [None, None];
+    let mut spp = [TRACED_SPP; 2];
+    let mut refusals: [Option<String>; 2] = [None, None];
+    let mut traced = 0_u8;
+    for (index, side) in <[_; 2]>::from(sides).into_iter().enumerate() {
+        let Some(side) = side else {
+            continue;
+        };
+        if traced > 0 {
+            next_side(traced + 1);
+        }
+        let result = traced_side_pixels(side, view, estimates[index], superseded);
+        if superseded() {
+            return None;
+        }
+        // Only a whole picture's time is an estimate.
+        estimates[index] = result.full_estimate_secs.or(estimates[index]);
+        spp[index] = result.spp;
+        refusals[index] = result.refusal;
+        pictures[index] = Some(result.pixels);
+        traced += 1;
+    }
+    let [before, after] = pictures;
+    Some(FrameEvent::Traced {
+        before,
+        after,
+        spp,
+        refusal: pair_refusal(refusals),
+    })
 }
 
 /// Spawns a session's solid worker. `post` hands a finished report to the UI thread
@@ -567,22 +591,23 @@ fn solid_frame(
 #[must_use]
 pub(super) fn spawn_solid_worker(
     session_id: u64,
-    sides: (SideGeometry, SideGeometry),
+    sides: (Option<SideGeometry>, Option<SideGeometry>),
     latest: Arc<AtomicU64>,
     post: fn(FrameMsg),
 ) -> LatestWorker<ViewRequest> {
     let (before_side, after_side) = sides;
     let mut before_renderer = SolidSideRenderer::default();
     let mut after_renderer = SolidSideRenderer::default();
-    LatestWorker::spawn_with_panic_hook(
+    LatestWorker::new(
         "compare-solid",
-        move |request: ViewRequest| {
+        |request: &ViewRequest| (request.generation, request.renderer),
+        move |request: ViewRequest, _| {
             if !is_current(&latest, request.generation) {
                 return;
             }
             let event = solid_frame(
                 (&mut before_renderer, &mut after_renderer),
-                (&before_side, &after_side),
+                (before_side.as_ref(), after_side.as_ref()),
                 request,
             );
             post(FrameMsg {
@@ -591,11 +616,11 @@ pub(super) fn spawn_solid_worker(
                 event,
             });
         },
-        move || {
+        move |(generation, _), _| {
             error!(
                 "The solid comparison render of session {session_id} failed; the next view change renders again."
             );
-            report_worker_failure(post, session_id, "solid");
+            report_worker_failure(post, session_id, generation, Renderer::Solid);
         },
     )
 }
@@ -606,7 +631,7 @@ pub(super) fn spawn_solid_worker(
 #[must_use]
 pub(super) fn spawn_traced_worker(
     session_id: u64,
-    sides: (SideGeometry, SideGeometry),
+    sides: (Option<SideGeometry>, Option<SideGeometry>),
     latest: Arc<AtomicU64>,
     post: fn(FrameMsg),
 ) -> LatestWorker<ViewRequest> {
@@ -614,241 +639,41 @@ pub(super) fn spawn_traced_worker(
     // Each side's last estimate of its full-quality time, kept across requests so a slow
     // concave side stays at its reduced sample count instead of flipping back and forth.
     let mut estimates: [Option<f64>; 2] = [None, None];
-    LatestWorker::spawn_with_panic_hook(
+    LatestWorker::new(
         "compare-traced",
-        move |request: ViewRequest| {
+        |request: &ViewRequest| (request.generation, request.renderer),
+        move |request: ViewRequest, turn| {
             if !is_current(&latest, request.generation) {
                 return;
             }
-            let size = traced_size(request.size);
-            let before = traced_side_pixels(
-                &before_side,
-                request.pose,
-                size,
-                estimates[0],
-                request.renderer,
+            // A newer view, or the end of the session, ends this trace within a sample.
+            let superseded = || !is_current(&latest, request.generation) || turn.superseded();
+            let report = |event| {
+                post(FrameMsg {
+                    session_id,
+                    generation: request.generation,
+                    event,
+                });
+            };
+            let done = trace_sides(
+                (before_side.as_ref(), after_side.as_ref()),
+                request,
+                &mut estimates,
+                &superseded,
+                &mut |side| report(FrameEvent::TracedProgress { side }),
             );
-            estimates[0] = before.full_estimate_secs.or(estimates[0]);
-            if !is_current(&latest, request.generation) {
-                return;
+            if let Some(event) = done {
+                report(event);
             }
-            post(FrameMsg {
-                session_id,
-                generation: request.generation,
-                event: FrameEvent::TracedProgress { side: 2 },
-            });
-            let after = traced_side_pixels(
-                &after_side,
-                request.pose,
-                size,
-                estimates[1],
-                request.renderer,
-            );
-            estimates[1] = after.full_estimate_secs.or(estimates[1]);
-            if !is_current(&latest, request.generation) {
-                return;
-            }
-            post(FrameMsg {
-                session_id,
-                generation: request.generation,
-                event: FrameEvent::Traced {
-                    spp: [before.spp, after.spp],
-                    refusal: pair_refusal(before.refusal, after.refusal),
-                    before: before.pixels,
-                    after: after.pixels,
-                },
-            });
         },
-        move || {
+        move |(generation, renderer), _| {
             error!(
                 "The traced comparison render of session {session_id} failed; the next view change renders again."
             );
-            report_worker_failure(post, session_id, "traced");
+            report_worker_failure(post, session_id, generation, renderer);
         },
     )
 }
 
-/// The complete preparation refusal, preserving which side failed.
-fn pair_refusal(before: Option<String>, after: Option<String>) -> Option<String> {
-    let reasons: Vec<String> = [("Before", before), ("After", after)]
-        .into_iter()
-        .filter_map(|(side, reason)| reason.map(|reason| format!("{side}: {reason}")))
-        .collect();
-    (!reasons.is_empty()).then(|| reasons.join("; "))
-}
-
 #[cfg(test)]
-mod solid_frame_tests {
-    use super::*;
-
-    const POSE: CameraPose = CameraPose {
-        roll: 0.0,
-        yaw: 0.6,
-        pitch: 0.45,
-        distance: 3.5,
-        pan: [0.0, 0.0],
-    };
-
-    fn side() -> SideGeometry {
-        use super::super::session::SideInput;
-        use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta};
-        let design = Design::new(
-            PreformSpec::block(2.0, 1.0, 2.0),
-            ScheduleMeta::standard_round_brilliant(),
-            ConstraintTier::standard_round_brilliant(),
-        );
-        let material = GemMaterial::by_name("Diamond").unwrap();
-        SideGeometry::from_side(&CompareSide::build(SideInput {
-            ray_fluorescent: false,
-            design,
-            label: "side".to_string(),
-            material: Ok(material.clone()),
-            metrics_material: material,
-        }))
-    }
-
-    fn frame(sides: &(SideGeometry, SideGeometry), overlay_wanted: bool) -> FrameEvent {
-        frame_themed(sides, overlay_wanted, false)
-    }
-
-    fn frame_themed(
-        sides: &(SideGeometry, SideGeometry),
-        overlay_wanted: bool,
-        high_contrast: bool,
-    ) -> FrameEvent {
-        let request = ViewRequest {
-            generation: 1,
-            pose: POSE,
-            size: (24, 16),
-            renderer: Renderer::Solid,
-            overlay_wanted,
-            high_contrast,
-        };
-        solid_frame(
-            (
-                &mut SolidSideRenderer::default(),
-                &mut SolidSideRenderer::default(),
-            ),
-            (&sides.0, &sides.1),
-            request,
-        )
-    }
-
-    fn solid_parts(event: FrameEvent) -> (Pixels, Pixels, Option<Vec<u8>>) {
-        match event {
-            FrameEvent::Solid {
-                before,
-                after,
-                overlay,
-            } => (before, after, overlay),
-            _ => panic!("the solid worker reports a solid pair"),
-        }
-    }
-
-    /// The theme flag picks the high-contrast style, and the default keeps the default
-    /// viewport style; the two pictures differ (light edges against dark ones).
-    #[test]
-    fn the_theme_flag_selects_the_high_contrast_style() {
-        let high = solid_style(3, true);
-        assert_eq!(high.edge_color, SolidStyle::high_contrast().edge_color);
-        assert_eq!(
-            high.selected_color,
-            SolidStyle::high_contrast().selected_color
-        );
-        assert_eq!(high.background, SOLID_BACKGROUND);
-        assert_eq!(high.preform_plane_count, 3);
-        let default = solid_style(3, false);
-        assert_eq!(default.edge_color, SolidStyle::viewport().edge_color);
-        assert_eq!(default.base_color, SolidStyle::viewport().base_color);
-
-        let sides = (side(), side());
-        let (plain, _, _) = solid_parts(frame(&sides, false));
-        let (themed, _, _) = solid_parts(frame_themed(&sides, false, true));
-        assert_ne!(plain.as_bytes(), themed.as_bytes());
-    }
-
-    #[test]
-    fn no_overlay_demand_builds_no_layer() {
-        let sides = (side(), side());
-        let (_, _, overlay) = solid_parts(frame(&sides, false));
-        assert!(overlay.is_none());
-    }
-
-    #[test]
-    fn an_overlay_demand_builds_a_full_size_layer_and_leaves_the_pair_unchanged() {
-        let sides = (side(), side());
-        let (before_off, after_off, _) = solid_parts(frame(&sides, false));
-        let (before_on, after_on, overlay) = solid_parts(frame(&sides, true));
-        assert_eq!(overlay.expect("layer requested").len(), 24 * 16 * 4);
-        assert_eq!(before_on.as_bytes(), before_off.as_bytes());
-        assert_eq!(after_on.as_bytes(), after_off.as_bytes());
-    }
-
-    #[test]
-    fn a_side_without_a_solid_gets_a_transparent_layer_when_requested() {
-        let unsolved = SideGeometry {
-            ray_fluorescent: false,
-            stone: StoneGeometryBuf::default(),
-            preform_planes: 0,
-            material: None,
-        };
-        let sides = (side(), unsolved);
-        let (_, _, overlay) = solid_parts(frame(&sides, true));
-        let layer = overlay.expect("layer requested");
-        assert_eq!(layer.len(), 24 * 16 * 4);
-        assert!(layer.iter().all(|byte| *byte == 0));
-    }
-}
-
-#[cfg(test)]
-mod ray_refusal_tests {
-    use super::*;
-    #[test]
-    fn fluorescent_compare_sides_keep_a_visible_refusal_instead_of_rgb_pixels() {
-        use super::super::session::SideInput;
-        use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta};
-        let design = Design::new(
-            PreformSpec::block(2.0, 1.0, 2.0),
-            ScheduleMeta::standard_round_brilliant(),
-            ConstraintTier::standard_round_brilliant(),
-        );
-        let material = GemMaterial::by_name("Diamond").unwrap();
-        let side = CompareSide::build(SideInput {
-            ray_fluorescent: true,
-            design,
-            label: "fluorescent".to_string(),
-            material: Ok(material.clone()),
-            metrics_material: material,
-        });
-        assert_ne!(
-            side.stone.planes,
-            [] as [pleochroma::geometry::GpuFacetPlane; 0]
-        );
-        let frame = traced_side_pixels(
-            &SideGeometry::from_side(&side),
-            CameraPose {
-                roll: 0.0,
-                yaw: 0.6,
-                pitch: 0.45,
-                distance: 3.5,
-                pan: [0.0, 0.0],
-            },
-            (8, 8),
-            None,
-            Renderer::Ray,
-        );
-        // `WhittedDecline` words UV lamps and fluorescence alike ("lighting effect"), so
-        // the refusal is matched against that message, not a fluorescence keyword.
-        let expected = pleochroma::renderer::whitted::WhittedDecline::Fluorescence.message();
-        assert!(
-            frame
-                .refusal
-                .as_deref()
-                .is_some_and(|reason| reason.contains(expected)),
-            "{:?}",
-            frame.refusal
-        );
-        assert_eq!(frame.pixels.as_bytes(), placeholder_rgba((8, 8)).as_slice());
-        assert!(frame.full_estimate_secs.is_none());
-    }
-}
+mod tests;

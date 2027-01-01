@@ -1,7 +1,7 @@
 //! Routing for concave stones (a stone with tools): which scenes the GPU traces with its
 //! tool-aware kernels and why it declines the rest.
 //!
-//! Split from the plane-only [`super::scene_routes_to_gpu`] on purpose. That function, and
+//! Kept apart from the plane-only [`super::scene_routes_to_gpu`] on purpose. That function, and
 //! every [`super::GpuSceneRef`] (planes only), serves callers that cannot pass a tool list.
 //! For them a stone with tools must keep declining, or the GPU would render it without its
 //! concave facets. Callers that pass tools to [`super::GpuBackend::try_accumulate_geom`] (or
@@ -57,8 +57,10 @@ impl fmt::Display for GpuRouteDecline {
                 "The stone has {tools} concave tools; the GPU traces at most \
                  {GPU_MAX_TOOL_PRIMITIVES}"
             ),
-            Self::Fluorescence => f.write_str("Fluorescence is traced on the CPU only"),
-            Self::UvLamp => f.write_str("UV lamp lighting is traced on the CPU only"),
+            Self::Fluorescence => f.write_str(
+                "A material that glows under its own emission is traced on the CPU only",
+            ),
+            Self::UvLamp => f.write_str("Black-light lamp lighting is traced on the CPU only"),
         }
     }
 }
@@ -187,7 +189,7 @@ mod tests {
             vec![[0.5; 3]],
             TrayShadowKey(1),
         );
-        let tray = LightingPreset::IsoHemisphere
+        let tray = LightingPreset::LightTent
             .studio(1.0, 0.85, 0.95)
             .with_backdrop(0.9);
         let shadowed = tray.with_tray_shadow(Some(&map));
@@ -198,8 +200,16 @@ mod tests {
         assert_eq!(scene_decline_with_tray_shadow(shadowed, true), None);
         // No map attached.
         assert_eq!(scene_decline_with_tray_shadow(tray, false), None);
+        // Nor is one under a light that stays with the viewer.
+        for preset in [LightingPreset::IsoHemisphere, LightingPreset::Aset] {
+            let viewer = preset
+                .studio(1.0, 0.85, 0.95)
+                .with_backdrop(0.9)
+                .with_tray_shadow(Some(&map));
+            assert_eq!(scene_decline_with_tray_shadow(viewer, false), None);
+        }
         // A map on a rig without a tray is never read.
-        let as_lit = LightingPreset::IsoHemisphere
+        let as_lit = LightingPreset::LightTent
             .studio(1.0, 0.85, 0.95)
             .with_tray_shadow(Some(&map));
         assert_eq!(scene_decline_with_tray_shadow(as_lit, false), None);
@@ -218,7 +228,7 @@ mod tests {
         };
         let mirror = TrayMirror::new(-0.9, 0.04);
         assert!(mirror.is_some());
-        let tray = LightingPreset::IsoHemisphere
+        let tray = LightingPreset::LightTent
             .studio(1.0, 0.85, 0.95)
             .with_backdrop(0.9);
         let mirrored = tray.with_tray_mirror(mirror);
@@ -229,8 +239,16 @@ mod tests {
         assert_eq!(scene_decline_with_tray_mirror(mirrored, true), None);
         // No mirror attached.
         assert_eq!(scene_decline_with_tray_mirror(tray, false), None);
+        // Nor is one under a light that stays with the viewer.
+        for preset in [LightingPreset::IsoHemisphere, LightingPreset::Aset] {
+            let viewer = preset
+                .studio(1.0, 0.85, 0.95)
+                .with_backdrop(0.9)
+                .with_tray_mirror(mirror);
+            assert_eq!(scene_decline_with_tray_mirror(viewer, false), None);
+        }
         // A mirror on a rig without a tray is never read.
-        let as_lit = LightingPreset::IsoHemisphere
+        let as_lit = LightingPreset::LightTent
             .studio(1.0, 0.85, 0.95)
             .with_tray_mirror(mirror);
         assert_eq!(scene_decline_with_tray_mirror(as_lit, false), None);
@@ -365,5 +383,37 @@ mod tests {
             Fluorescence::none(),
             LightingPreset::Daylight
         ));
+    }
+
+    /// The plane-only routing is the with-tools rule plus "convex", for every preset,
+    /// fluorescence state and tool count (including more tools than the GPU takes), not for
+    /// the diamond only. It has no copy of the conditions that could drift.
+    #[test]
+    fn the_plane_only_routing_is_the_with_tools_rule_and_convexity() {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let material = GemMaterial::diamond();
+        let emitter = FluorescentEmitter {
+            excitation: vec![AbsorptionBand::new(410.0, 20.0, 1.0)],
+            emission: vec![EmissionBand::new(694.0, 2.0, 1.0)],
+            quantum_yield: 0.9,
+        };
+        let fluorescent = Fluorescence::new(vec![emitter]);
+        for count in [0, 1, GPU_MAX_TOOL_PRIMITIVES + 1] {
+            let t = tools(count);
+            let stone = StoneGeometry {
+                planes: &planes,
+                tools: &t,
+            };
+            for fluorescence in [Fluorescence::none(), &fluorescent] {
+                for preset in LightingPreset::ALL {
+                    assert_eq!(
+                        super::super::scene_routes_to_gpu(&material, stone, fluorescence, preset),
+                        scene_decline_with_tools(&material, stone, fluorescence, preset).is_none()
+                            && stone.is_convex(),
+                        "{count} tools, {preset:?}"
+                    );
+                }
+            }
+        }
     }
 }

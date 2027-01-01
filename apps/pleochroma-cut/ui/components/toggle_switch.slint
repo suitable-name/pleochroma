@@ -1,9 +1,10 @@
 import { Theme } from "../theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // A labelled on/off switch row for the Design panel: the label on the left, the
 // switch on the right. The whole row is the target (it is a wide, easy hit), Tab reaches it
 // and Space or Enter flips it. A screen reader announces it as a checkbox that is checked or
-// not, with `hint` read after the label.
+// not, with `hint` (or `reason` while it is greyed out) read after the label.
 //
 // It does not own the state: the caller binds `checked` and flips it in `toggled`.
 //
@@ -17,12 +18,14 @@ export component ToggleRow inherits Rectangle {
     in property <string> text;
     // One plain sentence: what the switch does. Shown as the tooltip.
     in property <string> hint;
+    // Why the switch is greyed out; shown in place of `hint`.
+    in property <string> reason;
     // An optional short remark after the label ("(not used with an HDR map)"), drawn dimmer and
     // read by a screen reader after the label, like `SettingLabel.note`. Empty draws nothing.
     in property <string> note;
     in property <bool> checked: false;
     in property <bool> enabled: true;
-    // The label's colour; a caller passes a dimmer one while the switch has nothing to act on.
+    // The label's color; a caller passes a dimmer one while the switch has nothing to act on.
     in property <color> label_color: Theme.text-muted;
     callback toggled();
 
@@ -30,30 +33,18 @@ export component ToggleRow inherits Rectangle {
     preferred-height: max(24px, row.preferred-height);
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.5;
-    border-width: row_focus.has-focus ? 2px : 0px;
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
 
     accessible-role: AccessibleRole.checkbox;
     accessible-label: root.note == "" ? root.text : root.text + " " + root.note;
-    accessible-description: root.hint;
+    accessible-description: press.said;
+    accessible-checkable: true;
     accessible-checked: root.checked;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.toggled();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    row_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.toggled();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -104,9 +95,10 @@ export component ToggleRow inherits Rectangle {
         }
     }
 
-    row_touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.toggled(); }
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.toggled(); }
     }
 }

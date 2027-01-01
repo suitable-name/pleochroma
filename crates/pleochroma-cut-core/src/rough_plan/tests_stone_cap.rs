@@ -312,6 +312,7 @@ fn the_chain_and_the_alternatives_keep_the_stone_cap() {
     }
 }
 
+/// The capped uniform pass equals a hand count (4 cubes of 5.6 mm), with the pose scale.
 #[test]
 fn the_capped_uniform_pass_matches_a_hand_count_of_the_cube_bar() {
     // 40 x 6 x 6 mm of cubes, kerf 0.3, allowance 0.2: the stone is limited by the 6 mm
@@ -345,6 +346,9 @@ fn the_capped_uniform_pass_matches_a_hand_count_of_the_cube_bar() {
     }
 }
 
+/// The independent closed form that `the_uniform_pass_keeps_the_stone_cap_and_finds_the_best_capped_grid`
+/// compares the uniform pass with.
+///
 /// The best total of an equal-cell layout of one design in `rough`, over every grid of at most
 /// `cells` cells, every design and every assignment: the closed form of the uniform pass.
 ///

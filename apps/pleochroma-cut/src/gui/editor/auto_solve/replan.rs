@@ -1,27 +1,16 @@
 //! The solid-preview replan handshake.
 //!
-//! It converts an already-solved mast list into viewport planes, stashing the design snapshot a
-//! matching preview frame will consume, and resubmitting a follow-up replan once a partial frame
-//! goes stale.
+//! It converts an already-solved mast list into viewport planes and stashes the design snapshot
+//! a matching preview frame will consume. A partial ("one edit behind") frame is not replanned
+//! a second time: the pipeline keeps the stone and the status until the next solvable edit.
 
 use super::runtime::RUNTIME;
-use crate::{
-    MainWindow, SolidPreviewModel,
-    bridge::render_thread::RenderContext,
-    gui::editor::view::{ReplanSource, submit_preview_replan_for},
-};
 use pleochroma::geometry::{ToolPrimitive, meet_solver::SolvedTier};
 use pleochroma_cut_core::{Design, design::ToolPlacements};
-use pleochroma_editor::solve_policy::IDLE_REPLAN_DEBOUNCE;
-use slint::ComponentHandle;
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 // The solved-masts-to-viewport-planes conversion lives in
-// `pleochroma_editor::solve_policy`, shared with the web app. `IDLE_REPLAN_DEBOUNCE` is
-// how long a "one edit behind" frame waits before [`schedule_idle_replan_if_stale`] fires.
+// `pleochroma_editor::solve_policy`, shared with the web app.
 pub(in crate::gui::editor) use pleochroma_editor::solve_policy::design_to_gpu_planes_from_solved;
 
 /// The concave tools, and each one's `(concave tier, placement)`, that go with
@@ -43,103 +32,75 @@ pub(in crate::gui::editor) fn design_to_gpu_tools_from_solved(
         .unwrap_or_default()
 }
 
-/// Records `design` and `multi_selected` with the `generation` they were snapshotted
-/// at. Called by `view::submit_preview_replan` on every replan. See
-/// [`take_matching_design`] for the reader.
-pub(in crate::gui::editor) fn stash_current_design(
-    generation: u64,
-    design: Arc<Design>,
-    multi_selected: BTreeSet<usize>,
-) {
-    RUNTIME.with(|cell| {
-        cell.borrow_mut().current_design = Some((generation, design, multi_selected));
+/// Records `design` with the `generation` it was snapshotted at. Called by
+/// `view::submit_preview_replan` on every replan. See [`take_matching_design`] for the reader.
+pub(in crate::gui::editor) fn stash_current_design(generation: u64, design: Arc<Design>) {
+    RUNTIME.with_mut(|rt| {
+        rt.of_design.current_design = Some((generation, design));
     });
 }
 
-/// Returns the `(Design, multi_selected)` that [`stash_current_design`] recorded for
-/// exactly `generation`, when a solid-preview frame naming it lands. Returns `None`
-/// when an edit has moved the design past it; the caller then changes nothing.
+/// Returns the design that [`stash_current_design`] recorded for the stone of `generation`,
+/// when a solid-preview frame naming it lands. Returns `None` when an edit has moved the
+/// design past it; the caller then changes nothing.
 ///
 /// The match is consumed (`Option::take`). Later reprojected frames repeat the same
 /// generation, and a rebuild on each would be redundant. A match also drops the pending
 /// auto-solve debounce, since it would only recompute the masts this frame already has.
 /// Background dispatches are left alone; their own generation checks still apply.
-pub(in crate::gui::editor) fn take_matching_design(
-    generation: u64,
-) -> Option<(Arc<Design>, BTreeSet<usize>)> {
-    RUNTIME.with(|cell| {
-        let mut rt = cell.borrow_mut();
+pub(in crate::gui::editor) fn take_matching_design(generation: u64) -> Option<Arc<Design>> {
+    RUNTIME.with_mut(|rt| {
+        let same_stone = rt.of_design.same_stone;
         let is_match = rt
+            .of_design
             .current_design
             .as_ref()
-            .is_some_and(|(stashed_generation, ..)| *stashed_generation == generation);
+            .is_some_and(|(stashed_generation, _)| {
+                same_stone.now(*stashed_generation) == same_stone.now(generation)
+            });
         if !is_match {
             return None;
         }
-        let (_, design, multi_selected) = rt.current_design.take()?;
-        rt.debounce = None;
-        Some((design, multi_selected))
+        // An edit whose refresh asks for no replan of its own (one solved in the background)
+        // leaves the older stash standing: its frame describes a design the editor has left.
+        let left_behind = rt
+            .editor_state
+            .as_ref()
+            .and_then(|state| Some(state.try_borrow().ok()?.current_generation()))
+            .is_some_and(|live| live > same_stone.now(generation));
+        if left_behind {
+            return None;
+        }
+        let (_, design) = rt.of_design.current_design.take()?;
+        rt.of_design.debounce = None;
+        // Kept for [`design_of_generation`]: the frame that took the stash files its masts
+        // after this call, and the cache entry names the design they were solved for.
+        rt.of_design.taken_design = Some((generation, Arc::clone(&design)));
+        Some(design)
     })
 }
 
-/// Arms a debounced full replan of `design` after a "one edit behind" (partial) preview
-/// frame, so the preview catches up once edits stop. The masts are already chained
-/// forward, so the worker only verifies them.
-///
-/// The staleness check runs at fire time, not here. `apply_matching_preview_frame`
-/// calls this before `SlintSolidSink::apply` sets this frame's `stale` flag, so reading
-/// it now would see the previous frame's value.
-///
-/// At fire time the timer checks that `current_seq` is unchanged and that no newer
-/// `current_design` was stashed. A new design, a cancel or a reset bumps `current_seq`,
-/// so a timer armed for design A cannot replan design B.
-pub(in crate::gui::editor) fn schedule_idle_replan_if_stale(
-    ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    generation: u64,
-    design: &Design,
-    multi_selected: &BTreeSet<usize>,
-) {
-    let Some((preview_state, solid_last_solved)) = RUNTIME.with(|cell| {
-        let rt = cell.borrow();
-        rt.preview_state.clone().zip(rt.solid_last_solved.clone())
-    }) else {
-        return;
-    };
-    let epoch = RUNTIME.with(|cell| cell.borrow().current_seq);
-    let ui_weak = ui.as_weak();
-    let render_ctx = Arc::clone(render_ctx);
-    let design = design.clone();
-    let multi_selected = multi_selected.clone();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::SingleShot,
-        IDLE_REPLAN_DEBOUNCE,
-        move || {
-            let Some(ui) = ui_weak.upgrade() else {
-                return;
-            };
-            let nothing_newer_since = RUNTIME.with(|cell| {
-                let rt = cell.borrow();
-                rt.current_design.is_none() && rt.current_seq == epoch
-            });
-            if !nothing_newer_since || !ui.global::<SolidPreviewModel>().get_stale() {
-                return;
-            }
-            submit_preview_replan_for(
-                &ui,
-                &render_ctx,
-                &preview_state,
-                &solid_last_solved,
-                ReplanSource {
-                    design: &design,
-                    generation,
-                    multi_selected: &multi_selected,
-                },
-                BTreeSet::new(),
-                true,
-            );
-        },
-    );
-    RUNTIME.with(|cell| cell.borrow_mut().idle_replan = Some(timer));
+/// The design the solve of `generation` ran against, while the editor still knows it: the
+/// stash [`stash_current_design`] holds for that generation, or the one
+/// [`take_matching_design`] has just taken. `None` once the editor has moved on. A cache entry
+/// filed with this design lets a replan of an edit that does not touch the solve skip the
+/// solve (`view::viewport`'s `replan_basis_for_cache`).
+pub(in crate::gui::editor) fn design_of_generation(generation: u64) -> Option<Arc<Design>> {
+    RUNTIME.with(|rt| {
+        let same_stone = rt.of_design.same_stone;
+        let wanted = same_stone.now(generation);
+        let stashed = rt
+            .of_design
+            .current_design
+            .as_ref()
+            .filter(|(stashed_generation, _)| same_stone.now(*stashed_generation) == wanted)
+            .map(|(_, design)| Arc::clone(design));
+        stashed.or_else(|| {
+            rt.of_design
+                .taken_design
+                .as_ref()
+                .filter(|(taken_generation, _)| same_stone.now(*taken_generation) == wanted)
+                .map(|(_, design)| Arc::clone(design))
+        })
+    })
 }

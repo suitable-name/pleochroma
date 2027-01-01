@@ -5,7 +5,7 @@
 use super::fixtures::{fresh_design, tier};
 use crate::{
     design::Design,
-    edit::{Edit, History, JumpError},
+    edit::{Edit, History, JumpError, check::Mode},
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use std::time::Duration;
@@ -355,6 +355,60 @@ fn design_at_refuses_a_position_past_the_last_step() {
             steps: 3
         })
     );
+}
+
+/// The undo stack holds a bounded number of steps. Past the bound the oldest step is
+/// dropped, the positions count from the oldest step still held, and undoing everything reaches
+/// the design as it stood before that step, not the first design.
+#[test]
+fn the_undo_stack_is_bounded_and_drops_the_oldest_step() {
+    let dropped = 5;
+    let total = History::MAX_UNDO_STEPS + dropped;
+    let mut design = fresh_design();
+    let mut history = History::new();
+    for step in 1..=total {
+        let y_offset = f64::from(u32::try_from(step).expect("a small count"));
+        history
+            .apply(&mut design, Edit::SetPreformYOffset { y_offset })
+            .expect("the offset applies");
+    }
+    assert_eq!(history.len_undo(), History::MAX_UNDO_STEPS);
+    assert_eq!(history.entries().len(), History::MAX_UNDO_STEPS);
+    assert_eq!(history.entries()[0].position, 1);
+
+    let mut undone = 0;
+    while history.undo(&mut design).expect("every held step undoes") {
+        undone += 1;
+    }
+    assert_eq!(undone, History::MAX_UNDO_STEPS);
+    assert_eq!(
+        design.preform_y_offset.to_bits(),
+        f64::from(u32::try_from(dropped).expect("a small count")).to_bits(),
+        "the design before the oldest step held"
+    );
+    assert_eq!(history.len_redo(), History::MAX_UNDO_STEPS);
+}
+
+/// A refused edit comes back from [`Design::apply_edit_in`] whole, with the design
+/// untouched, so a rejected undo or redo puts its step back without a copy of it.
+#[test]
+fn a_refused_edit_is_handed_back_whole() {
+    let mut design = fresh_design();
+    let before = design.clone();
+    let edit = Edit::Batch(vec![
+        Edit::SetPreformYOffset { y_offset: 1.0 },
+        Edit::RemoveTier { index: 3 },
+    ]);
+    for mode in [Mode::Forward, Mode::Restore] {
+        let rejected = design
+            .apply_edit_in(edit.clone(), mode)
+            .expect_err("there is no tier 3");
+        assert_eq!(
+            *rejected.edit, edit,
+            "{mode:?}: the edit comes back as it went in"
+        );
+        assert_eq!(design, before, "{mode:?}: the design is untouched");
+    }
 }
 
 #[test]

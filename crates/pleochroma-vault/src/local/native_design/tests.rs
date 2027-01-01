@@ -30,7 +30,7 @@ pub(in crate::local) fn design_file_of(tiers: Vec<TierTable>) -> DesignFile {
     let schedule = ScheduleTable {
         gemcad_version: "5.0".to_string(),
         gear_teeth: 96,
-        gear_reference_angle: 0.0,
+        gear_index_offset: 0.0,
         symmetry_order: 4,
         mirror: true,
         refractive_index: 1.54,
@@ -99,8 +99,9 @@ fn the_design_file_stem_drops_only_the_design_extension() {
     assert_eq!(design_file_stem("Legacy.asc"), "Legacy.asc");
 }
 
+/// A design file without an attachment the row holds is stored byte for byte.
 #[test]
-fn a_standalone_design_file_becomes_a_catalogue_row_with_itself_attached() {
+fn a_design_file_without_attachments_is_stored_byte_for_byte() {
     let text = sample_file_text();
     let imported = import_native_design("brilliant.psdd", text.as_bytes()).expect("imports");
     assert_eq!(imported.entry.title, "Stand-alone Brilliant");
@@ -178,7 +179,7 @@ fn verified_blobs_fill_the_row_of_a_plain_import() {
     let mut row =
         import_native_design("capps.psdd", sample_file_text().as_bytes()).expect("imports");
     let (file, blobs) = design::parse_verified(&text).expect("parses");
-    apply_verified_design_file_meta(&mut row, &file, blobs);
+    apply_verified_design_file_meta(&mut row, "capps.psdd", &file, &blobs);
 
     assert_eq!(row.entry.title, "Capps Brilliant");
     assert_eq!(row.detail.pdf_file.as_deref(), Some("capps.pdf"));
@@ -229,6 +230,43 @@ fn the_planner_exclusion_tags_and_ignored_mark_are_restored_on_the_saved_row() {
     assert_eq!(tags, ["a-tag", "b-tag"]);
 }
 
+/// An edge abrasion with a width that is not a number (a `.psdd` can state `nan`) is left
+/// out of the stored finish, and the import still applies the tags, the ignored mark and the
+/// planner mark that follow the finish.
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_nan_edge_abrasion_does_not_stop_the_rest_of_the_import_extras() {
+    use crate::model::surface_finish::StoredEdgeAbrasion;
+
+    let text = design::to_string(&described_file()).expect("serializes");
+    let mut imported = import_native_design("capps.psdd", text.as_bytes()).expect("imports");
+    assert!(
+        imported.extras.stated >= ExtrasStated::Design,
+        "the file states its finish, so the finish is written"
+    );
+    imported.extras.surface_finish.edge = Some(StoredEdgeAbrasion {
+        width: f64::NAN,
+        alpha: 0.3,
+        halo_rq_nm: 4.0,
+    });
+    let db = Database::new(Some(":memory:")).expect("in-memory db");
+    let id = db
+        .save_design(
+            &imported.entry,
+            &imported.detail,
+            super::super::LOCAL_SOURCE_ID,
+        )
+        .expect("saves");
+    apply_imported_extras(&db, id, &imported.extras).expect("a nan edge must not fail");
+    assert_eq!(db.diagram_surface_finish(id).expect("finish").edge, None);
+    assert_eq!(db.tags_for_entry(id).expect("tags").len(), 2, "the tags");
+    assert!(db.is_diagram_ignored(id).expect("flag"));
+    assert_eq!(
+        db.planner_excluded_ids().expect("ids"),
+        BTreeSet::from([id])
+    );
+}
+
 /// Three tiers: the first frosted as a whole, the second at two of its four facets
 /// (and at a position the tier does not have), the third polished.
 fn frosted_design_file() -> DesignFile {
@@ -252,6 +290,27 @@ fn a_design_files_frosted_tiers_and_facets_are_read_by_tier_position_and_slot() 
                 facets: vec![1, 3]
             },
         ]
+    );
+}
+
+/// A frosted facet named by the gear twin of an index (96 on a 96 gear for
+/// the zero tooth) keeps its slot.
+#[test]
+fn a_frosted_facet_at_the_gear_twin_of_an_index_is_stored() {
+    let file = design_file_of(vec![
+        sample_tier("C1", 35.0).with_frosting(false, vec![96.0]),
+    ]);
+    assert_eq!(
+        frosting_of(&file),
+        vec![StoredTierFrosting {
+            tier: 0,
+            facets: vec![0]
+        }]
+    );
+    // The pre-gear mapping dropped it.
+    assert_eq!(
+        frosting_of_with(&file, WheelMatch::Exact),
+        [] as [StoredTierFrosting; 0]
     );
 }
 
@@ -407,6 +466,8 @@ fn a_plain_schedule_reimport_keeps_the_render_state_of_the_row() {
     assert_eq!(db.diagram_frosting(id).expect("reads"), stated);
 }
 
+/// A `.psdd`'s concave tiers reach `concave_tiers` and `concave_facets` in the vault, so
+/// the "concave only" filter finds the design on every platform.
 #[test]
 fn a_design_files_concave_tiers_are_counted_on_the_row() {
     let concave = |facets: usize| pleochroma_formats::native::ConcaveTierTable {

@@ -1,7 +1,7 @@
 //! One-way safety contracts: a conservative GPU proof may avoid a CPU gate only
 //! when the original production gate also refuses. All uncertain cases pass on.
 use super::{
-    cuda::Runtime,
+    cuda::{ArrangementOutcome, ArrangementWork, ResidualLayout, Runtime},
     network::{Network, surfaces},
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
@@ -135,11 +135,19 @@ fn triple_proof_finds_missing_point_even_when_slabs_overlap() {
         probe.possible,
         "the overlapping slabs alone cannot refute this point"
     );
+    let mut work = ArrangementWork::default();
     assert_eq!(
         runtime
-            .arrangement_possible(&network, &device, &planes)
-            .expect("proof"),
-        Some(false)
+            .arrangement_proof(&network, &device, &planes, &mut work, &|| Ok(()))
+            .unwrap(),
+        ArrangementOutcome::Refuted
+    );
+    assert_eq!(
+        work,
+        ArrangementWork {
+            tiles: 1,
+            triples: 4
+        }
     );
     let mut with_witness = planes;
     with_witness[3].1 = 0.04;
@@ -196,8 +204,9 @@ fn production_simd_triple_points_remain_possible_at_their_exact_slack() {
 }
 
 #[test]
-#[ignore = "requires CUDA and NVRTC; corpus regression for imported Stardust meets"]
-fn stardust_production_accepted_probes_are_never_refuted() {
+#[ignore = "requires CUDA and NVRTC; confirms oversized imported cases submit no proof"]
+fn stardust_resolved_surfaces_exceed_the_proof_budget() {
+    let runtime = Runtime::new(0).expect("CUDA");
     for text in [
         include_str!("fixtures/stardust-41-076.psdd"),
         include_str!("fixtures/stardust-30-129.psdd"),
@@ -206,41 +215,83 @@ fn stardust_production_accepted_probes_are_never_refuted() {
             .expect("Stardust")
             .design;
         let baseline = MeetPreservationBaseline::capture(&design).expect("baseline");
+        baseline
+            .validate(&design, PreservationPolicy::OPTIMIZE)
+            .expect("accepted original");
         let network = Network::capture(&design).expect("production network");
-        let runtime = Runtime::new(0).expect("CUDA");
-        let device = runtime.prepare(&network).expect("upload");
-        let mut candidates = vec![design.clone()];
-        for tier in 0..design.tiers.len().min(8) {
-            for delta in [-2e-6, 2e-6, 2e-5] {
-                let mut candidate = design.clone();
-                if let MeetConstraint::ScaleReference(mast) = &mut candidate.tiers[tier].constraint
-                {
-                    *mast += delta * network.scale;
-                    candidates.push(candidate);
-                }
-            }
-        }
-        for candidate in candidates {
-            if baseline
-                .validate(&candidate, PreservationPolicy::OPTIMIZE)
-                .is_ok()
-            {
-                let planes = surfaces(&candidate).expect("production planes");
-                assert_ne!(
-                    runtime
-                        .arrangement_possible(&network, &device, &planes)
-                        .expect("proof"),
-                    Some(false)
-                );
-            }
-        }
+        let planes =
+            super::network::production_surfaces(&design).expect("solved production planes");
+        assert_eq!(planes.len(), network.surfaces);
+        let supports: usize = network.junctions.iter().map(|j| j.support.len() + 1).sum();
+        let n = planes.len();
+        let triples = n * (n - 1) * (n - 2) / 6;
+        assert!(
+            triples > 32_768,
+            "Stardust has {n} surfaces and {triples} triples"
+        );
+        assert!(
+            triples * supports > 1_048_576,
+            "Stardust has {supports} checks per triple"
+        );
+        let device = runtime.prepare(&network).expect("upload network");
+        let mut work = ArrangementWork::default();
+        assert_eq!(
+            runtime
+                .arrangement_proof(&network, &device, &planes, &mut work, &|| Ok(()))
+                .unwrap(),
+            ArrangementOutcome::Capacity,
+        );
+        assert_eq!(work, ArrangementWork::default());
     }
+}
+
+#[test]
+#[ignore = "requires CUDA and NVRTC; proves execution on an accepted production candidate"]
+fn distinct_in_budget_candidate_is_witnessed_by_cuda() {
+    let original = pinned();
+    let baseline = MeetPreservationBaseline::capture(&original).expect("baseline");
+    let network = Network::capture(&original).expect("network");
+    let original_planes = super::network::production_surfaces(&original).expect("original planes");
+    let planes = (0..original.tiers.len())
+        .flat_map(|tier| [1e-7, -1e-7, 5e-7, -5e-7].map(move |shift| (tier, shift)))
+        .find_map(|(tier, shift)| {
+            let mut candidate = original.clone();
+            let MeetConstraint::ScaleReference(mast) = &mut candidate.tiers[tier].constraint else {
+                return None;
+            };
+            *mast += shift * network.scale;
+            let planes = super::network::production_surfaces(&candidate)?;
+            (planes != original_planes
+                && baseline
+                    .validate(&candidate, PreservationPolicy::OPTIMIZE)
+                    .is_ok())
+            .then_some(planes)
+        })
+        .expect("the fixture must supply an accepted candidate with changed production planes");
+    let expected = network
+        .arrangement_triples_within_budget()
+        .expect("within both work limits");
+    let runtime = Runtime::new(0).expect("CUDA");
+    let device = runtime.prepare(&network).expect("upload");
+    let mut work = ArrangementWork::default();
+    assert_eq!(
+        runtime
+            .arrangement_proof(&network, &device, &planes, &mut work, &|| Ok(()))
+            .unwrap(),
+        ArrangementOutcome::Witnessed,
+    );
+    assert_eq!(
+        work,
+        ArrangementWork {
+            tiles: 1,
+            triples: expected
+        }
+    );
 }
 
 #[test]
 #[ignore = "requires CUDA and NVRTC; checks bounded proof interruption and work bypass"]
 fn arrangement_checks_after_its_bounded_tile_and_bypasses_larger_work() {
-    use super::cuda::{ArrangementOutcome, ArrangementWork};
     use glam::DVec3;
     use std::cell::Cell;
 
@@ -311,48 +362,72 @@ fn arrangement_checks_after_its_bounded_tile_and_bypasses_larger_work() {
 }
 
 #[test]
-#[ignore = "requires CUDA and NVRTC; exercises interval uncertainty and imported slack"]
-fn singular_or_large_roundoff_enclosures_are_unknown_instead_of_rejected() {
+fn malformed_residual_layouts_fail_before_device_preparation() {
+    let valid = Network::capture(&pinned()).expect("network");
+    assert!(ResidualLayout::prepare(&valid).is_ok());
+    let mut malformed = valid.clone();
+    malformed.junctions[0].basis[2] = malformed.junctions[0].basis[1];
+    assert!(ResidualLayout::prepare(&malformed).is_err());
+    let mut malformed = valid.clone();
+    malformed.junctions[0].targets.push(0.0);
+    assert!(ResidualLayout::prepare(&malformed).is_err());
+    let mut malformed = valid.clone();
+    malformed.rows -= 1;
+    assert!(ResidualLayout::prepare(&malformed).is_err());
+    let mut malformed = valid;
+    malformed.gauge.push(malformed.junctions.len());
+    assert!(ResidualLayout::prepare(&malformed).is_err());
+}
+
+#[test]
+#[ignore = "requires CUDA and NVRTC; exercises singular bases with valid residual row ownership"]
+fn singular_and_unbounded_enclosures_remain_unknown() {
     let design = pinned();
-    let mut network = Network::capture(&design).expect("network");
-    // A deliberately singular *fixed basis* says nothing about the production
-    // arrangement, which may use other supports. Its interval check must yield
-    // UNKNOWN. Turning off gauge isolates that exact uncertainty contract.
-    for junction in &mut network.junctions {
-        junction.basis[2] = junction.basis[1];
-    }
+    let network = Network::capture(&design).expect("network");
+    let normal = surfaces(&design).expect("planes");
+    let mut singular = normal.clone();
+    let [a, b, c] = network.junctions[0].basis;
+    assert!(a != b && b != c && c != a);
+    singular[c].0 = singular[b].0;
+    assert!(network.residuals(&singular).is_none());
     let runtime = Runtime::new(0).expect("CUDA");
     let device = runtime.prepare(&network).expect("uploaded network");
-    let planes = vec![surfaces(&design).expect("planes")];
-    let limits = [0.5 * network.scale];
-    let probe = runtime
-        .batch(&network, &device, &planes, Some(&limits), false, false)
-        .expect("singular interval probe")
-        .pop()
-        .expect("one probe");
-    assert!(
-        probe.possible,
-        "singular inversion cannot be an impossibility proof"
-    );
-    assert!(
-        probe.rows.is_none(),
-        "singular numeric residuals stay unusable"
-    );
+    verify_singular_precheck(&runtime, &network, &singular);
+
+    let regular = runtime
+        .inspect_rows(&network, &device, &[normal.clone()])
+        .unwrap();
+    let mixed = runtime
+        .inspect_rows(
+            &network,
+            &device,
+            &[normal.clone(), singular, normal.clone()],
+        )
+        .unwrap();
+    let width = network.rows + 1;
+    assert_eq!(&mixed[..width], regular.as_slice());
+    assert_eq!(&mixed[2 * width..], regular.as_slice());
+    assert!(mixed[width + network.junctions[0].targets.len()].is_nan());
+    // Each batch also checks a sentinel immediately after its final row.
     let probe = runtime
         .batch(
             &network,
             &device,
-            &planes,
+            &[normal],
             Some(&[f64::INFINITY]),
             false,
-            true,
+            false,
         )
         .expect("unbounded enclosure")
         .pop()
         .expect("one probe");
     assert!(
         probe.possible,
-        "non-finite enclosure must retain the authoritative CPU gate"
+        "nonfinite enclosure retains the authoritative gate"
+    );
+    assert!(
+        probe.rows.is_some(),
+        "unbounded policy does not spoil numeric rows"
     );
 }
 
@@ -377,6 +452,11 @@ fn gpu_canonical_capture_matches_the_cpu_supports_basis_and_quantized_targets() 
         assert_eq!(cpu.junctions.len(), gpu.junctions.len());
         assert!(gpu.same_proof_metadata(&cpu));
         let mut altered = gpu.clone();
+        altered.reaches[0] = Some(2.0 * cpu.scale);
+        assert!(
+            altered.same_proof_metadata(&cpu),
+            "proof parity does not cover reaches"
+        );
         altered.junctions[0].bound = f64::from_bits(altered.junctions[0].bound.to_bits() + 1);
         assert!(
             !altered.same_proof_metadata(&cpu),
@@ -390,4 +470,152 @@ fn gpu_canonical_capture_matches_the_cpu_supports_basis_and_quantized_targets() 
             assert_eq!(a.bound, b.bound);
         }
     }
+}
+
+#[test]
+#[ignore = "requires CUDA and NVRTC; witnesses in first and last tiles"]
+fn complete_tiled_scans_match_serial_witnesses_on_a_reused_stream() {
+    use glam::DVec3;
+    let mut network = Network::capture(&pinned()).expect("network");
+    network.junctions.truncate(1);
+    network.junctions[0].support = vec![0, 1, 2];
+    network.junctions[0].basis = [0, 1, 2];
+    network.junctions[0].targets.clear();
+    network.junctions[0].bound = 0.0;
+    network.surfaces = 6;
+    network.rows = 3;
+    network.gauge.clear();
+    let runtime = Runtime::new(0).expect("CUDA");
+    let device = runtime.prepare(&network).expect("upload");
+    for indices in [Some([0, 1, 2]), None, Some([3, 4, 5]), None] {
+        let mut planes = vec![(DVec3::ZERO, 0.0); 6];
+        if let Some(indices) = indices {
+            for (index, axis) in indices.into_iter().zip([DVec3::X, DVec3::Y, DVec3::Z]) {
+                planes[index].0 = axis;
+            }
+        }
+        let witness = (0..planes.len()).any(|a| {
+            (a + 1..planes.len()).any(|b| {
+                (b + 1..planes.len()).any(|c| {
+                    super::network::point(&planes, [a, b, c]).is_some_and(|point| {
+                        planes[..3]
+                            .iter()
+                            .all(|(normal, depth)| normal.dot(point) == *depth)
+                    })
+                })
+            })
+        });
+        assert_eq!(witness, indices.is_some());
+        let mut work = ArrangementWork::default();
+        assert_eq!(
+            runtime
+                .arrangement_tiles(&network, &device, &planes, &mut work, &|| Ok(()), 3)
+                .unwrap(),
+            if witness {
+                ArrangementOutcome::Witnessed
+            } else {
+                ArrangementOutcome::Refuted
+            },
+        );
+        assert_eq!(
+            work,
+            ArrangementWork {
+                tiles: 7,
+                triples: 20
+            }
+        );
+    }
+}
+
+fn verify_singular_precheck(runtime: &Runtime, full: &Network, singular: &[super::network::Plane]) {
+    let mut isolated = full.clone();
+    isolated.junctions.truncate(1);
+    isolated.gauge.clear();
+    isolated.rows = isolated.junctions[0].targets.len() + 3;
+    let device = runtime
+        .prepare(&isolated)
+        .expect("upload isolated singular contact");
+    let probe = runtime
+        .batch(
+            &isolated,
+            &device,
+            &[singular.to_vec()],
+            Some(&[0.5 * full.scale]),
+            false,
+            false,
+        )
+        .expect("singular interval probe")
+        .pop()
+        .expect("one probe");
+    assert!(
+        probe.possible,
+        "unknown preservation status must retain the gate"
+    );
+    assert!(
+        probe.rows.is_none(),
+        "singular numeric residuals are unusable"
+    );
+}
+
+#[test]
+#[ignore = "requires CUDA and NVRTC; closing a basis does not refute an alternate witness"]
+fn near_parallel_basis_large_residual_retains_alternate_support_witness() {
+    use glam::DVec3;
+    let mut network = Network::capture(&pinned()).expect("network");
+    network.junctions.truncate(1);
+    network.gauge.clear();
+    network.surfaces = 4;
+    network.rows = 4;
+    network.scale = 1.0;
+    let junction = &mut network.junctions[0];
+    junction.point = DVec3::ZERO;
+    junction.basis = [0, 1, 2];
+    junction.support = vec![0, 1, 2, 3];
+    junction.targets = vec![0.0];
+    junction.bound = 1e-6;
+    let angle = 0.1_f64.to_radians();
+    let planes = vec![
+        (DVec3::X, 0.0),
+        (DVec3::new(angle.cos(), angle.sin(), 0.0), 1e-6),
+        (DVec3::Z, 0.0),
+        (DVec3::Y, 0.0),
+    ];
+    let rows = network.residuals(&planes).expect("finite closed basis");
+    let old_limit = 2e-6 * (1.0 + 3.0 / 4.0_f64.to_radians().sin());
+    assert!(
+        rows[0].abs() > old_limit,
+        "the old determinant screen would have skipped this"
+    );
+    let alternative = super::network::point(&planes, [0, 2, 3]).unwrap();
+    assert_eq!(alternative, DVec3::ZERO);
+    let runtime = Runtime::new(0).expect("CUDA");
+    let device = runtime.prepare(&network).expect("upload");
+    let probe = runtime
+        .batch(
+            &network,
+            &device,
+            std::slice::from_ref(&planes),
+            Some(&[0.1]),
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(
+        probe[0].possible,
+        "the candidate slabs retain the alternate witness"
+    );
+    let mut work = ArrangementWork::default();
+    assert_eq!(
+        runtime
+            .arrangement_proof(&network, &device, &planes, &mut work, &|| Ok(()))
+            .unwrap(),
+        ArrangementOutcome::Witnessed,
+    );
+    assert_eq!(
+        work,
+        ArrangementWork {
+            tiles: 1,
+            triples: 4
+        }
+    );
 }

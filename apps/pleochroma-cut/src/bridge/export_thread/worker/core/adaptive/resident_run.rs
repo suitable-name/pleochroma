@@ -20,9 +20,12 @@
 
 use super::{
     super::{super::types::Accumulation, lanes::RenderJob},
-    CHECK_SCALE, stats_of,
+    CHECK_SCALE, adaptive_tick, say, send_lost_light, stats_of,
 };
-use crate::bridge::export_thread::{ExportProgress, batch::ExportCtx};
+use crate::bridge::{
+    export_thread::{ExportProgress, batch::ExportCtx},
+    progress_note::ProgressNote,
+};
 use pleochroma::renderer::{
     adaptive::{AdaptiveRun, AdaptiveSettings},
     gpu_backend::GpuAccumulate,
@@ -77,7 +80,17 @@ pub(super) fn render_resident(
         match gpu.pass(&pass, cancel) {
             GpuAccumulate::Done => {}
             GpuAccumulate::Cancelled => return ResidentOutcome::Cancelled,
-            GpuAccumulate::Declined => return ResidentOutcome::Declined(DECLINED),
+            GpuAccumulate::Declined(reason) => {
+                tracing::debug!(
+                    reason,
+                    "GPU declined a resident pass, the host path renders"
+                );
+                return ResidentOutcome::Declined(DECLINED);
+            }
+            GpuAccumulate::Refused(error) => {
+                tracing::warn!(%error, "GPU refused a resident pass, the host path renders");
+                return ResidentOutcome::Declined(DECLINED);
+            }
         }
         // One f32 per live tile crosses to the host, and only when a check is due.
         let noises = match run.pending_check() {
@@ -90,34 +103,28 @@ pub(super) fn render_resident(
         run.finish_pass_with_tile_errors(&noises);
 
         let done = run.samples_done();
-        report_progress(ExportProgress {
-            fraction: done as f32 / max_spp as f32,
-            samples_done: done,
-            samples_total: max_spp,
-            preview: None,
-            note: None,
-            #[cfg(feature = "beam")]
-            beam: None,
-        });
+        send_lost_light(ctx, report_progress);
+        report_progress(adaptive_tick(done as f32 / max_spp as f32, done, max_spp));
     }
     if cancel.load(Ordering::Relaxed) {
         return ResidentOutcome::Cancelled;
     }
 
     // The one full-image readback.
-    let Some((sum, _half_b)) = gpu.finish() else {
+    let Some((sum, _half_b, lost)) = gpu.finish() else {
         return ResidentOutcome::Declined(DECLINED);
     };
+    ctx.note_solve_failures(&lost);
     let stats = stats_of(&run, max_spp);
-    report_progress(ExportProgress {
-        fraction: 1.0,
-        samples_done: stats.samples_done,
-        samples_total: max_spp,
-        preview: None,
-        note: Some(stats.note(width, height)),
-        #[cfg(feature = "beam")]
-        beam: None,
-    });
+    send_lost_light(ctx, report_progress);
+    report_progress(adaptive_tick(1.0, stats.samples_done, max_spp));
+    say(
+        report_progress,
+        ProgressNote::joined(
+            Some(ProgressNote::new(stats.note(width, height))),
+            ctx.take_cache_note(),
+        ),
+    );
     ResidentOutcome::Done(Accumulation {
         accum: run.resolve(&sum),
         // The buffer holds means: the tone map divides by one.

@@ -33,13 +33,18 @@
 //! and `crackotto_step` tier 5, for example), so a solver fix that moves them toward the files
 //! needs the file recorded again.
 //!
-//! The record was made on Linux (x86-64), where every line must match bit for bit; on another
-//! platform a mast may differ in the last bits of the platform's `sin`, `cos` and `tan` and is
-//! compared to a relative `1e-9`.
+//! The comparison is bit for bit on Linux (x86-64) and to a relative `1e-9` on any other
+//! platform, where the platform's `sin`, `cos` and `tan` may differ in the last bits. Which
+//! platform recorded the file is not established here; the owner confirms it.
 
 use pleochroma_cut_core::{Design, PreformSpec, templates::TEMPLATES};
 use pleochroma_vault::test_designs::{self, TestDesign};
-use std::{collections::BTreeSet, fmt::Write as _, fs, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// How many fixture designs the golden covers besides the templates: seven `pinned:` and five
 /// `meet:`.
@@ -190,10 +195,10 @@ fn mast_of(line: &str) -> Option<f64> {
 
 /// Whether the solved line `got` agrees with the recorded line `want`.
 ///
-/// The record was made on Linux (x86-64). The template constructors and the solver call the
-/// platform's `sin`, `cos` and `tan`, so another platform can differ in the last bits: there the
-/// same line holds when both are masts within a relative `1e-9`, and every other column still
-/// has to be equal. On the recording platform the bits must be equal.
+/// The template constructors and the solver call the platform's `sin`, `cos` and `tan`, so
+/// another platform can differ in the last bits: off Linux (x86-64) the same line holds when
+/// both are masts within a relative `1e-9`, and every other column still has to be equal. On
+/// Linux (x86-64) the bits must be equal.
 fn line_matches(want: &str, got: &str) -> bool {
     if want == got {
         return true;
@@ -209,8 +214,63 @@ fn line_matches(want: &str, got: &str) -> bool {
         && (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
 
-/// Every golden design solves to the recorded masts, bit for bit on the platform that recorded
-/// them.
+/// The recorded text at `path`. A file that is missing, unreadable or empty is a failure, never a
+/// skipped test: a golden that cannot be read pins nothing.
+fn read_recorded(path: &Path) -> String {
+    let recorded = fs::read_to_string(path).unwrap_or_else(|error| {
+        panic!(
+            "the golden file {} cannot be read ({error}); run the ignored test \
+             `write_meet_masts_golden` once on the unchanged solver to record it",
+            path.display()
+        )
+    });
+    assert!(
+        !recorded.trim().is_empty(),
+        "the golden file {} is empty",
+        path.display()
+    );
+    recorded
+}
+
+/// A missing golden file fails the reader; it must never pass with a message on stderr.
+#[test]
+#[should_panic(expected = "cannot be read")]
+fn a_missing_golden_file_fails_the_reader() {
+    let _ = read_recorded(&golden_path().with_file_name("no_such_golden.txt"));
+}
+
+/// An empty golden file fails the reader.
+#[test]
+#[should_panic(expected = "is empty")]
+fn an_empty_golden_file_fails_the_reader() {
+    let path = std::env::temp_dir().join("pleochroma_cut_core_empty_golden.txt");
+    fs::write(&path, "  \n").expect("the temporary file can be written");
+    let _ = read_recorded(&path);
+}
+
+/// A mast that differs in its last bit equals the record only off Linux (x86-64), where
+/// the platform's `sin`, `cos` and `tan` may differ; a different mast, tier or name never equals
+/// it.
+#[test]
+fn the_platform_gate_allows_only_last_bit_differences_off_the_recording_platform() {
+    let want = format!("name\t3\t{:016x}", 0.6_f64.to_bits());
+    let last_bit = format!("name\t3\t{:016x}", 0.6_f64.to_bits() + 1);
+    let other_mast = format!("name\t3\t{:016x}", 0.61_f64.to_bits());
+    let other_tier = format!("name\t4\t{:016x}", 0.6_f64.to_bits());
+    assert!(line_matches(&want, &want));
+    assert_eq!(
+        line_matches(&want, &last_bit),
+        !cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        "the last bit is tolerated off Linux (x86-64) only"
+    );
+    assert!(!line_matches(&want, &other_mast));
+    assert!(!line_matches(&want, &other_tier));
+}
+
+/// Every golden design solves to the recorded masts, bit for bit on Linux (x86-64) and to
+/// a relative `1e-9` elsewhere. With the design library in reach every recorded design must be
+/// found and compared; without it the test reports a `skipped:` line naming the designs it
+/// could not compare.
 ///
 /// The file is a record of the solver's own output, not an independent source: it can say
 /// "unchanged", not "right". Where a fixture states its own mast (the `pinned:` lines show it), a
@@ -219,18 +279,7 @@ fn line_matches(want: &str, got: &str) -> bool {
 /// reason to record the file again, not a failure of the change.
 #[test]
 fn solved_masts_match_the_golden_bit_for_bit() {
-    let recorded = fs::read_to_string(golden_path()).unwrap_or_else(|error| {
-        panic!(
-            "the golden file {} cannot be read ({error}); run the ignored test \
-             `write_meet_masts_golden` once on the unchanged solver to record it",
-            golden_path().display()
-        )
-    });
-    assert!(
-        !recorded.trim().is_empty(),
-        "the golden file {} is empty",
-        golden_path().display()
-    );
+    let recorded = read_recorded(&golden_path());
     let current = golden_text(golden_designs());
     let current_lines: Vec<&str> = current.lines().collect();
     // A design from the design library that is missing writes no line: compare the designs that
@@ -239,6 +288,31 @@ fn solved_masts_match_the_golden_bit_for_bit() {
         .iter()
         .filter_map(|line| line.split('\t').next())
         .collect();
+    let recorded_names: BTreeSet<&str> = recorded
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    let missing: Vec<&str> = recorded_names.difference(&present).copied().collect();
+    if missing.is_empty() {
+        // The design library is in reach: every golden design was solved and is compared.
+        assert_eq!(
+            present.len(),
+            recorded_names.len(),
+            "the solved designs and the recorded designs differ: {present:?} against {recorded_names:?}"
+        );
+    } else {
+        pleochroma_vault::test_designs::report_skip(&format!(
+            "solved_masts_match_the_golden_bit_for_bit: only {} of {} designs are compared, \
+             missing: {}",
+            present.len(),
+            recorded_names.len(),
+            missing.join(", ")
+        ));
+    }
+    assert!(
+        !present.is_empty(),
+        "no golden design was solved and compared"
+    );
     let recorded_lines: Vec<&str> = recorded
         .lines()
         .filter(|line| {

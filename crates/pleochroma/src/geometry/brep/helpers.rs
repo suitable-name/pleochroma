@@ -6,86 +6,7 @@
 
 use super::{BrepError, MIN_TRIPLE_DET, MeetCandidate, WeldedVertex};
 use glam::{DVec3, Vec3};
-use std::{cmp::Ordering, collections::BTreeMap};
-
-/// Root of `i` in the union-find forest, with path halving.
-const fn find_root(parent: &mut [usize], mut i: usize) -> usize {
-    while parent[i] != i {
-        parent[i] = parent[parent[i]];
-        i = parent[i];
-    }
-    i
-}
-
-/// Welds candidates closer than `radius` into vertices (connected components, so
-/// the grouping does not depend on visiting order), then orders the vertices by
-/// incident set, ties by position.
-///
-/// The candidates are walked in order of `x`, and each is compared only with those less than
-/// `radius` further along in `x`. Candidates that share an `x` window, such as the vertices
-/// of a vertical stack, are all compared pairwise, so the worst case is quadratic in the
-/// candidate count. That count is the number of feasible plane triples, a few per vertex.
-pub(super) fn weld_candidates(candidates: &[MeetCandidate], radius: f64) -> Vec<WeldedVertex> {
-    let mut parent: Vec<usize> = (0..candidates.len()).collect();
-    let mut by_x: Vec<usize> = (0..candidates.len()).collect();
-    by_x.sort_unstable_by(|&p, &q| {
-        candidates[p]
-            .v
-            .x
-            .total_cmp(&candidates[q].v.x)
-            .then(p.cmp(&q))
-    });
-    for (k, &p) in by_x.iter().enumerate() {
-        for &q in &by_x[k + 1..] {
-            if candidates[q].v.x - candidates[p].v.x >= radius {
-                break;
-            }
-            if (candidates[q].v - candidates[p].v).length() < radius {
-                let (rp, rq) = (find_root(&mut parent, p), find_root(&mut parent, q));
-                parent[rp.max(rq)] = rp.min(rq);
-            }
-        }
-    }
-
-    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for member in 0..candidates.len() {
-        let root = find_root(&mut parent, member);
-        groups.entry(root).or_default().push(member);
-    }
-    let mut welded: Vec<WeldedVertex> = groups
-        .into_values()
-        .map(|members| weld_group(candidates, &members))
-        .collect();
-    welded.sort_by(|p, q| {
-        p.incident
-            .cmp(&q.incident)
-            .then_with(|| cmp_position(candidates[p.best].v, candidates[q.best].v))
-    });
-    welded
-}
-
-/// Builds one welded vertex from its (ascending) candidate indices. Candidates
-/// arrive in lexicographic triple order, so the strict `>` keeps the
-/// lexicographically smallest triple among equally conditioned ones.
-fn weld_group(candidates: &[MeetCandidate], members: &[usize]) -> WeldedVertex {
-    let mut incident: Vec<usize> = members.iter().flat_map(|&m| candidates[m].planes).collect();
-    incident.sort_unstable();
-    incident.dedup();
-    let mut best = members[0];
-    for &m in &members[1..] {
-        if candidates[m].det.abs() > candidates[best].det.abs() {
-            best = m;
-        }
-    }
-    WeldedVertex { incident, best }
-}
-
-/// Total order on positions: `x`, then `y`, then `z`, by `total_cmp`.
-fn cmp_position(p: DVec3, q: DVec3) -> Ordering {
-    p.x.total_cmp(&q.x)
-        .then_with(|| p.y.total_cmp(&q.y))
-        .then_with(|| p.z.total_cmp(&q.z))
-}
+use std::collections::BTreeMap;
 
 /// [`BrepError::IllConditionedTriple`] for the first vertex (in vertex order) whose
 /// best triple is below `MIN_TRIPLE_DET`.
@@ -131,24 +52,39 @@ pub(super) fn check_feasible(
     Ok(())
 }
 
+/// `n` as the `u32` a mesh index buffer stores, or a [`BrepError::ResourceLimit`] naming
+/// `phase` when the count cannot be represented.
+pub(super) fn narrow_u32(n: usize, phase: &'static str) -> Result<u32, BrepError> {
+    u32::try_from(n).map_err(|_| BrepError::ResourceLimit { phase })
+}
+
+/// `n` as an `i64`, or a [`BrepError::ResourceLimit`] naming `phase`.
+pub(super) fn widen_i64(n: usize, phase: &'static str) -> Result<i64, BrepError> {
+    i64::try_from(n).map_err(|_| BrepError::ResourceLimit { phase })
+}
+
 /// One ordered vertex ring per plane: the vertices incident to it (see
 /// [`order_ring`]); empty when fewer than three are.
+///
+/// # Errors
+///
+/// A welded vertex index that does not fit `u32` is a resource limit.
 pub(super) fn facet_rings(
     halfspaces: &[(DVec3, f64)],
     positions: &[DVec3],
     welded: &[WeldedVertex],
-) -> Vec<Vec<u32>> {
+) -> Result<Vec<Vec<u32>>, BrepError> {
     halfspaces
         .iter()
         .enumerate()
         .map(|(plane, &(normal, _))| {
-            let ring: Vec<u32> = welded
+            let ring = welded
                 .iter()
                 .enumerate()
                 .filter(|(_, w)| w.incident.binary_search(&plane).is_ok())
-                .map(|(i, _)| u32::try_from(i).expect("a welded vertex index fits u32"))
-                .collect();
-            order_ring(normal, positions, ring)
+                .map(|(i, _)| narrow_u32(i, "vertex indexing"))
+                .collect::<Result<Vec<u32>, BrepError>>()?;
+            Ok(order_ring(normal, positions, ring))
         })
         .collect()
 }
@@ -223,8 +159,8 @@ pub(super) fn check_euler(
 
     let face_count = facet_polygons.iter().filter(|p| p.len() >= 3).count();
     let edge_count = edge_counts.len();
-    let count_i64 = |n: usize| i64::try_from(n).expect("mesh element counts fit i64");
-    let euler = count_i64(vertex_count) - count_i64(edge_count) + count_i64(face_count);
+    let count_i64 = |n: usize| widen_i64(n, "Euler count");
+    let euler = count_i64(vertex_count)? - count_i64(edge_count)? + count_i64(face_count)?;
     if euler != 2 {
         return Err(BrepError::EulerFormulaFailed {
             vertices: vertex_count,

@@ -8,8 +8,9 @@
 //! [`race_deadline`] only takes effect on wasm32. Native readback bounds its own poll loop by
 //! the same deadline, never shorter than `compute::GPU_WAIT_TIMEOUT`, so there it is a plain
 //! `await`.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//!
+//! A chunk's deadline is a value ([`ReadDeadline`]) computed when the chunk is submitted and
+//! handed to the map that reads it, so no renderer can change the wait of another.
 
 use super::accumulate::CHUNK_TIMING_EMA_ALPHA;
 
@@ -41,14 +42,30 @@ pub fn chunk_deadline_ms(ema_ns_per_tuple: Option<f64>, chunk_rays: usize) -> f6
 
 /// Folds a new per-tuple measurement into the exponential moving average.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "wall-clock chunk sizing only: no result and no GPU twin depends on these bits"
-)]
 pub fn blend_ema(previous: Option<f64>, ns_per_tuple: f64) -> f64 {
     previous.map_or(ns_per_tuple, |ema| {
-        CHUNK_TIMING_EMA_ALPHA * ns_per_tuple + (1.0 - CHUNK_TIMING_EMA_ALPHA) * ema
+        let fresh = CHUNK_TIMING_EMA_ALPHA * ns_per_tuple;
+        let kept = (1.0 - CHUNK_TIMING_EMA_ALPHA) * ema;
+        fresh + kept
     })
+}
+
+/// The estimate after a chunk of `chunk_rays` rays finished in `elapsed_ns`.
+///
+/// The first chunk of a session (`first_of_session`) carries pipeline warm-up and first-use
+/// driver cost, which is not the cost of a chunk: it leaves `previous` as it was, so the sizing
+/// of the following chunks is not seeded by it. A chunk without rays does the same.
+#[must_use]
+pub fn ema_after_chunk(
+    previous: Option<f64>,
+    first_of_session: bool,
+    elapsed_ns: f64,
+    chunk_rays: usize,
+) -> Option<f64> {
+    if first_of_session || chunk_rays == 0 {
+        return previous;
+    }
+    Some(blend_ema(previous, elapsed_ns / chunk_rays as f64))
 }
 
 /// The estimate after a chunk of `chunk_rays` rays ran for `elapsed_ns` without finishing.
@@ -68,20 +85,54 @@ pub fn timeout_ema(previous: Option<f64>, elapsed_ns: f64, chunk_rays: usize) ->
     Some(previous.map_or(ns_per_tuple, |ema| ema.max(ns_per_tuple)))
 }
 
-/// Readback deadline (milliseconds, `f64` bits) the next `readback::map_read` honours.
-/// The accumulation loops set it before every chunk, because `chunk::execute_chunk` calls
-/// `map_read` without a deadline parameter.
-static READBACK_DEADLINE_MS_BITS: AtomicU64 = AtomicU64::new(FIRST_CHUNK_DEADLINE_MS.to_bits());
-
-/// Sets the deadline the next readback honours.
-pub fn set_readback_deadline_ms(ms: f64) {
-    READBACK_DEADLINE_MS_BITS.store(ms.to_bits(), Ordering::Relaxed);
+/// The estimate after a chunk failed with `error`: a [`EwError::ChunkTimeout`] folds in its wall
+/// time ([`timeout_ema`]); any other error says nothing about the cost and leaves `previous`.
+#[must_use]
+pub fn ema_after_failure(
+    previous: Option<f64>,
+    error: &super::EwError,
+    elapsed_ns: f64,
+    chunk_rays: usize,
+) -> Option<f64> {
+    if matches!(error, super::EwError::ChunkTimeout) {
+        timeout_ema(previous, elapsed_ns, chunk_rays)
+    } else {
+        previous
+    }
 }
 
-/// The deadline the next readback honours, in milliseconds.
-#[must_use]
-pub fn readback_deadline_ms() -> f64 {
-    f64::from_bits(READBACK_DEADLINE_MS_BITS.load(Ordering::Relaxed))
+/// The deadline of one chunk's readback ([`chunk_deadline_ms`] at its submission).
+#[derive(Clone)]
+pub(in crate::renderer) struct ReadDeadline {
+    /// The deadline in milliseconds.
+    pub(in crate::renderer) ms: f64,
+    /// What the maps of one test renderer report and obey.
+    #[cfg(test)]
+    pub(in crate::renderer) probe: Option<std::sync::Arc<MapProbe>>,
+}
+
+impl ReadDeadline {
+    /// A deadline of `ms` milliseconds, for a path without a timing estimate (the browser's
+    /// Ray-Traced chunk).
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(in crate::renderer) const fn new(ms: f64) -> Self {
+        Self {
+            ms,
+            #[cfg(test)]
+            probe: None,
+        }
+    }
+}
+
+/// Test seam of the native maps of one renderer.
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::renderer) struct MapProbe {
+    /// The wait each map applied, in milliseconds.
+    pub(in crate::renderer) waits_ms: std::sync::Mutex<Vec<f64>>,
+    /// Runs at the next map, between the pass's preflight and the completion; that map then
+    /// fails.
+    pub(in crate::renderer) fault: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Outcome of [`race_deadline`].
@@ -106,7 +157,7 @@ pub async fn race_deadline<F: std::future::Future>(fut: F, deadline_ms: f64) -> 
     use std::{future::Future, pin::Pin, task::Poll};
 
     let (tx, mut rx) = futures_channel::oneshot::channel::<()>();
-    let Some((timer_id, callback)) = schedule_timeout(deadline_ms, tx) else {
+    let Some(timer) = schedule_timeout(deadline_ms, tx) else {
         return Raced::Done(fut.await);
     };
     let mut fut = std::pin::pin!(fut);
@@ -120,23 +171,145 @@ pub async fn race_deadline<F: std::future::Future>(fut: F, deadline_ms: f64) -> 
         Poll::Pending
     })
     .await;
-    clear_timeout(&timer_id);
-    // The timer is cleared, so the callback never runs when the future finished first; dropping
-    // it here frees its memory in that case too.
-    drop(callback);
+    // The timer is released here when the future finished or fired; if the caller drops this
+    // future while it is pending, the guard releases it as well.
+    drop(timer);
     out
 }
 
-/// The timer id of a `setTimeout` call and the callback it fires, which the caller keeps alive
-/// until the timer is cleared or has fired.
-#[cfg(target_arch = "wasm32")]
-type Timer = (
-    wasm_bindgen::JsValue,
-    wasm_bindgen::closure::Closure<dyn FnMut()>,
-);
+/// The callbacks that are alive, by key. A key counts up and is never reused, so a key the table
+/// handed out names that callback or nothing, never a later one.
+///
+/// The table owns what a timer's callback needs to stay alive; the timer's guard holds only the
+/// key, which keeps the guard (and the future that holds it) `Send`.
+#[cfg(any(target_arch = "wasm32", test))]
+struct CallbackTable<C> {
+    next: u64,
+    slots: std::collections::BTreeMap<u64, C>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl<C> CallbackTable<C> {
+    /// An empty table.
+    const fn new() -> Self {
+        Self {
+            next: 0,
+            slots: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Stores `callback` and returns its key.
+    fn insert(&mut self, callback: C) -> u64 {
+        let key = self.next;
+        self.next += 1;
+        self.slots.insert(key, callback);
+        key
+    }
+
+    /// The callback stored under `key`.
+    fn get(&self, key: u64) -> Option<&C> {
+        self.slots.get(&key)
+    }
+
+    /// Takes the callback stored under `key` out of the table.
+    fn remove(&mut self, key: u64) -> Option<C> {
+        self.slots.remove(&key)
+    }
+
+    /// How many callbacks are stored.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+/// What a timer guard needs from the host that scheduled the timer.
+#[cfg(any(target_arch = "wasm32", test))]
+trait TimerHost {
+    /// Cancels the timer `timer_id`.
+    fn clear(timer_id: f64);
+    /// Frees the callback stored under `key`.
+    fn release(key: u64);
+}
+
+/// A scheduled timer: the key of its callback and the id of the timer. Dropping the guard clears
+/// the timer first and then frees the callback, so a callback that never ran is freed
+/// and a timer never fires into a freed callback (which wasm-bindgen reports as "closure invoked
+/// after being dropped"), whether the future finished first, the timer fired, or the future was
+/// dropped while pending. A callback that fired is freed here too, never by itself.
+///
+/// The guard holds two numbers, so it is `Send`.
+#[cfg(any(target_arch = "wasm32", test))]
+struct TimerGuard<H: TimerHost> {
+    key: u64,
+    timer_id: f64,
+    host: std::marker::PhantomData<fn() -> H>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl<H: TimerHost> TimerGuard<H> {
+    /// The guard of the timer `timer_id` whose callback is stored under `key`.
+    const fn new(key: u64, timer_id: f64) -> Self {
+        Self {
+            key,
+            timer_id,
+            host: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl<H: TimerHost> Drop for TimerGuard<H> {
+    fn drop(&mut self) {
+        H::clear(self.timer_id);
+        H::release(self.key);
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
-fn schedule_timeout(deadline_ms: f64, tx: futures_channel::oneshot::Sender<()>) -> Option<Timer> {
+thread_local! {
+    /// The JS closures of the scheduled timers. A closure is a handle to the JS side and is not
+    /// `Send`, so the table owns them and the guards name them by key.
+    static TIMER_CALLBACKS: std::cell::RefCell<
+        CallbackTable<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+    > = const { std::cell::RefCell::new(CallbackTable::new()) };
+}
+
+/// The browser's timers: `setTimeout` and `clearTimeout` of the global scope, and the closures
+/// of [`TIMER_CALLBACKS`].
+#[cfg(target_arch = "wasm32")]
+struct BrowserTimers;
+
+#[cfg(target_arch = "wasm32")]
+impl TimerHost for BrowserTimers {
+    fn clear(timer_id: f64) {
+        use wasm_bindgen::{JsCast, JsValue};
+
+        let global = js_sys::global();
+        if let Some(clear) = js_sys::Reflect::get(&global, &JsValue::from_str("clearTimeout"))
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        {
+            let _ = clear.call1(&global, &JsValue::from_f64(timer_id));
+        }
+    }
+
+    fn release(key: u64) {
+        // Taken out of the table first, so the closure drops outside the table's borrow.
+        let callback = TIMER_CALLBACKS.with(|table| table.borrow_mut().remove(key));
+        drop(callback);
+    }
+}
+
+/// Schedules the timeout: the callback sends on `tx` once. The callback lives in
+/// [`TIMER_CALLBACKS`] and the guard keeps only its key and the numeric timer id, so the future
+/// of [`race_deadline`] holds no JS handle across an await (it is `Send`). Dropping the guard
+/// clears the timer and frees the callback, whether the timer fired or not.
+#[cfg(target_arch = "wasm32")]
+fn schedule_timeout(
+    deadline_ms: f64,
+    tx: futures_channel::oneshot::Sender<()>,
+) -> Option<TimerGuard<BrowserTimers>> {
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 
     let global = js_sys::global();
@@ -147,28 +320,32 @@ fn schedule_timeout(deadline_ms: f64, tx: futures_channel::oneshot::Sender<()>) 
     let callback = Closure::once(move || {
         let _ = tx.send(());
     });
-    let timer_id = set_timeout
-        .call2(
-            &global,
-            callback.as_ref(),
-            &JsValue::from_f64(deadline_ms.max(1.0)),
-        )
-        .ok()?;
-    Some((timer_id, callback))
+    let key = TIMER_CALLBACKS.with(|table| table.borrow_mut().insert(callback));
+    let timer_id = TIMER_CALLBACKS.with(|table| {
+        let table = table.borrow();
+        let callback = table.get(key)?;
+        set_timeout
+            .call2(
+                &global,
+                callback.as_ref(),
+                &JsValue::from_f64(deadline_ms.max(1.0)),
+            )
+            .ok()?
+            .as_f64()
+    });
+    let Some(timer_id) = timer_id else {
+        BrowserTimers::release(key);
+        return None;
+    };
+    Some(TimerGuard::new(key, timer_id))
 }
 
+/// The future of [`race_deadline`] is `Send` when the raced future is.
 #[cfg(target_arch = "wasm32")]
-fn clear_timeout(timer_id: &wasm_bindgen::JsValue) {
-    use wasm_bindgen::{JsCast, JsValue};
-
-    let global = js_sys::global();
-    if let Some(clear) = js_sys::Reflect::get(&global, &JsValue::from_str("clearTimeout"))
-        .ok()
-        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
-    {
-        let _ = clear.call1(&global, timer_id);
-    }
-}
+const _: fn() = || {
+    const fn assert_send<T: Send>(_: &T) {}
+    assert_send(&race_deadline(std::future::ready(()), 1.0));
+};
 
 #[cfg(test)]
 mod tests {
@@ -187,14 +364,13 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "the expected value is written out as the blend's own formula"
-    )]
     fn ema_blend_seeds_then_smooths() {
         assert!((blend_ema(None, 50.0) - 50.0).abs() < 1e-12);
         let next = blend_ema(Some(100.0), 200.0);
-        let expected = CHUNK_TIMING_EMA_ALPHA * 200.0 + (1.0 - CHUNK_TIMING_EMA_ALPHA) * 100.0;
+        // The expected value is written out as the blend's own formula.
+        let fresh = CHUNK_TIMING_EMA_ALPHA * 200.0;
+        let kept = (1.0 - CHUNK_TIMING_EMA_ALPHA) * 100.0;
+        let expected = fresh + kept;
         assert!((next - expected).abs() < 1e-12);
     }
 
@@ -222,11 +398,157 @@ mod tests {
         assert_eq!(timeout_ema(None, f64::NAN, 10), None);
     }
 
+    /// The renderer's failure hook (`note_chunk_failure` calls this) seeds the estimate
+    /// after a timeout and leaves it alone after any other error.
     #[test]
-    fn readback_deadline_round_trips() {
-        let before = readback_deadline_ms();
-        set_readback_deadline_ms(1234.5);
-        assert!((readback_deadline_ms() - 1234.5).abs() < 1e-12);
-        set_readback_deadline_ms(before);
+    fn only_a_chunk_timeout_changes_the_estimate() {
+        use crate::renderer::gpu::event_wavefront::EwError;
+
+        let timeout = ema_after_failure(None, &EwError::ChunkTimeout, 10.0e9, 1_000_000);
+        assert_eq!(timeout, timeout_ema(None, 10.0e9, 1_000_000));
+        assert_eq!(timeout, Some(10_000.0));
+        let lost = EwError::DeviceLost("lost".to_owned());
+        assert_eq!(ema_after_failure(None, &lost, 10.0e9, 1_000_000), None);
+        assert_eq!(
+            ema_after_failure(Some(7.0), &lost, 10.0e9, 1_000_000),
+            Some(7.0)
+        );
+    }
+
+    /// The first chunk of a session never seeds the estimate; every later chunk folds in.
+    #[test]
+    fn the_first_chunk_of_a_session_does_not_seed_the_estimate() {
+        // A warm-up chunk of 1e9 ns over 1000 rays would be 1e6 ns per ray.
+        assert_eq!(ema_after_chunk(None, true, 1.0e9, 1000), None);
+        assert_eq!(ema_after_chunk(Some(7.0), true, 1.0e9, 1000), Some(7.0));
+        // The next chunk seeds with its own cost, undiluted by the warm-up.
+        assert_eq!(ema_after_chunk(None, false, 5.0e5, 1000), Some(500.0));
+        let blended = ema_after_chunk(Some(100.0), false, 2.0e5, 1000).expect("a chunk folds in");
+        assert!((blended - blend_ema(Some(100.0), 200.0)).abs() < 1e-12);
+        assert_eq!(ema_after_chunk(Some(5.0), false, 1.0, 0), Some(5.0));
+    }
+
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    /// A table frees exactly the callback that is removed, never lends a key twice, and
+    /// reports what it holds.
+    #[test]
+    fn a_callback_table_frees_exactly_the_removed_callback() {
+        let (a, b) = (Rc::new(()), Rc::new(()));
+        let mut table = CallbackTable::new();
+        let key_a = table.insert(Rc::clone(&a));
+        let key_b = table.insert(Rc::clone(&b));
+        assert_ne!(key_a, key_b);
+        assert_eq!((Rc::strong_count(&a), Rc::strong_count(&b)), (2, 2));
+        let removed = table.remove(key_a).expect("the callback is stored");
+        drop(removed);
+        assert_eq!((Rc::strong_count(&a), Rc::strong_count(&b)), (1, 2));
+        assert_eq!(table.len(), 1);
+        assert!(table.remove(key_a).is_none());
+        let key_c = table.insert(Rc::new(()));
+        assert!(key_c != key_a && key_c != key_b, "a key was lent twice");
+    }
+
+    /// A call the test host received.
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Clear(f64),
+        Release(u64),
+    }
+
+    thread_local! {
+        /// The calls the test host received, in order, and its callbacks.
+        static LOG: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+        static TABLE: RefCell<CallbackTable<Rc<Cell<u32>>>> =
+            const { RefCell::new(CallbackTable::new()) };
+    }
+
+    /// A host that records `clear` and `release` calls and frees through [`TABLE`], like the
+    /// browser's host does through its own table.
+    struct Recorded;
+
+    impl TimerHost for Recorded {
+        fn clear(timer_id: f64) {
+            LOG.with_borrow_mut(|log| log.push(Call::Clear(timer_id)));
+        }
+
+        fn release(key: u64) {
+            LOG.with_borrow_mut(|log| log.push(Call::Release(key)));
+            let freed = TABLE.with_borrow_mut(|table| table.remove(key));
+            drop(freed);
+        }
+    }
+
+    /// Arms a timer on [`Recorded`]: stores a callback and builds the guard with the constructor
+    /// the browser's scheduler uses.
+    fn armed(timer_id: f64) -> (TimerGuard<Recorded>, u64, Rc<Cell<u32>>) {
+        LOG.with_borrow_mut(Vec::clear);
+        let callback = Rc::new(Cell::new(0));
+        let key = TABLE.with_borrow_mut(|table| table.insert(Rc::clone(&callback)));
+        (TimerGuard::new(key, timer_id), key, callback)
+    }
+
+    /// A guard that is dropped, as when the caller drops the pending race future, clears
+    /// the timer first and then frees its callback; nothing is left in the table.
+    #[test]
+    fn a_dropped_timer_guard_clears_its_timer_then_frees_its_callback() {
+        let (guard, key, callback) = armed(41.0);
+        assert_eq!(Rc::strong_count(&callback), 2);
+        assert!(
+            LOG.with_borrow(Vec::is_empty),
+            "nothing happens before the drop"
+        );
+        drop(guard);
+        LOG.with_borrow(|log| assert_eq!(*log, [Call::Clear(41.0), Call::Release(key)]));
+        assert_eq!(TABLE.with_borrow(CallbackTable::len), 0);
+        assert_eq!(Rc::strong_count(&callback), 1);
+        assert_eq!(callback.get(), 0, "the callback never ran");
+    }
+
+    /// A timer that fired is freed by its guard too: the fired callback does not remove
+    /// itself from the table.
+    #[test]
+    fn a_fired_timer_is_freed_by_its_guard_too() {
+        let (guard, key, callback) = armed(7.0);
+        TABLE.with_borrow(|table| {
+            let stored = table.get(key).expect("the callback is stored");
+            stored.set(stored.get() + 1);
+        });
+        assert_eq!(callback.get(), 1, "the timer fired");
+        assert_eq!(
+            TABLE.with_borrow(CallbackTable::len),
+            1,
+            "the fired callback stays"
+        );
+        drop(guard);
+        LOG.with_borrow(|log| assert_eq!(*log, [Call::Clear(7.0), Call::Release(key)]));
+        assert_eq!(TABLE.with_borrow(CallbackTable::len), 0);
+        assert_eq!(Rc::strong_count(&callback), 1);
+    }
+
+    /// The guard holds two numbers, so the future that holds it is `Send`.
+    #[test]
+    fn a_timer_guard_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<TimerGuard<Recorded>>();
+    }
+
+    /// The browser's part of this file is not compiled by the host gate; its text keeps
+    /// the table of closures and the guard of the browser host, and has neither a closure that
+    /// frees itself after its call nor a leaked one.
+    #[test]
+    fn the_browser_timer_keeps_its_closures_in_the_table() {
+        let source = include_str!("clock.rs").replace("\r\n", "\n");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("the file has a production part");
+        assert!(production.contains("TIMER_CALLBACKS"));
+        assert!(production.contains("TimerGuard<BrowserTimers>"));
+        assert!(!production.contains("once_into_js"));
+        assert!(!production.contains(".forget()"));
     }
 }

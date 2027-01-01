@@ -2,27 +2,33 @@ import { Theme } from "../../theme.slint";
 import { RoughPlanModel } from "../../models/rough_plan.slint";
 import { KitButton } from "../kit/kit.slint";
 import { FillBar } from "parts.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The sticky Plan block under the steps. Idle it is one large Plan button (Plan Again once there
 // are layouts) with its shortcut; while a plan runs it holds the stage, Cancel, a progress bar and
-// the best layout so far; when planning is not possible the button is off and says why.
+// the best layout so far; while there is no material or a mesh is being read the button is off
+// and says why.
 export component PlanBlock inherits Rectangle {
     property <bool> busy: RoughPlanModel.running;
     property <float> fraction: Math.max(0.0, Math.min(1.0, RoughPlanModel.progress_fraction));
-    // Plan needs a material with a known specific gravity, a valid model and no mesh being read.
-    property <bool> can_plan: RoughPlanModel.materials.length > 0 && RoughPlanModel.model_error == "" && !RoughPlanModel.mesh_busy;
+    // Plan needs a material with a known specific gravity and no mesh being read. Whether the rough
+    // can be planned is decided when Plan is pressed, which says why not.
+    property <bool> can_plan: RoughPlanModel.materials.length > 0 && !RoughPlanModel.mesh_busy;
     // The short reason shown in the off button.
     property <string> reason: RoughPlanModel.materials.length == 0 ? "no material available"
-        : (RoughPlanModel.mesh_busy ? (RoughPlanModel.base_kind == 3 ? "waits for the scan" : "waits for the mesh")
-        : (RoughPlanModel.model_error != "" ? "fix the red step first" : ""));
+        : (RoughPlanModel.mesh_busy ? (RoughPlanModel.scan_reading ? "waits for the scan" : "waits for the mesh")
+        : "");
     // What the Plan button does, or why it is off.
     property <string> plan_hint: root.can_plan
         ? "Work out how to cut the stones out of the rough, and show the best layouts. Ctrl+Enter does the same."
         : (RoughPlanModel.materials.length == 0
             ? "No material with a known specific gravity is available, so the rough cannot be weighed."
-            : (RoughPlanModel.mesh_busy
-                ? "Plan is off while the mesh is being read or scaled. It is back in a moment."
-                : "Plan is off until the model is valid: see the red step on the left."));
+            : "Plan is off while the mesh is being read or scaled. It is back in a moment.");
+
+    // Plan and Cancel take each other's place: the new one takes the keyboard when the old one
+    // held it.
+    property <bool> plan_held;
+    property <bool> cancel_held;
 
     function plan_now() {
         if root.can_plan && !root.busy {
@@ -48,10 +54,22 @@ export component PlanBlock inherits Rectangle {
         accessible-enabled: root.can_plan;
         accessible-action-default => { root.plan_now(); }
 
-        Tooltip { text: @markdown("\{root.plan_hint}"); }
         plan_focus := FocusScope {
             enabled: root.can_plan;
+            init => {
+                // The flag is set here: a focus taken during creation runs no change handler.
+                // A Plan button that is off takes no focus; the window's watcher takes the keys.
+                if root.cancel_held {
+                    root.cancel_held = false;
+                    if root.can_plan {
+                        self.focus();
+                        root.plan_held = true;
+                    }
+                }
+            }
+            changed has-focus => { root.plan_held = self.has-focus; }
             key-pressed(event) => {
+                if !self.enabled { return reject; }
                 if event.text == Key.Space || event.text == Key.Return {
                     root.plan_now();
                     return accept;
@@ -83,6 +101,7 @@ export component PlanBlock inherits Rectangle {
             mouse-cursor: root.can_plan ? pointer : default;
             clicked => { root.plan_now(); }
         }
+        Tooltip { TooltipText { text: @markdown("\{root.plan_hint}"); } }
     }
 
     if root.busy: VerticalLayout {
@@ -121,6 +140,14 @@ export component PlanBlock inherits Rectangle {
                 accessible-label: "Cancel the Plan";
                 hint: "Stop the plan. The layouts found so far are dropped. Escape does the same.";
                 clicked => { RoughPlanModel.cancel(); }
+                init => {
+                    if root.plan_held {
+                        root.plan_held = false;
+                        self.focus();
+                        root.cancel_held = true;
+                    }
+                }
+                changed held => { root.cancel_held = self.held; }
             }
         }
 

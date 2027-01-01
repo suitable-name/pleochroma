@@ -337,6 +337,7 @@ fn a_modification_and_a_relation_of_two_different_tiers_keeps_the_generic_label(
     assert_eq!(unrelated.describe(&design), "2 combined edits");
 }
 
+/// Several angle changes read "Change angles of N tiers".
 #[test]
 fn angle_updates_alone_read_as_an_angle_change() {
     let design = crown_design();

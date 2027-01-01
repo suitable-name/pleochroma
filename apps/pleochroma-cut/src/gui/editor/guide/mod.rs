@@ -8,8 +8,8 @@
 //! advance) and every lock: each control ANDs a `GuideModel.allows_*()` helper into its own
 //! `enabled:`, driven by the current step's `allow` flags. This module tree is the Rust half:
 //!
-//! - `launch`: starts a guide -- arranges the design it starts from (a new one, a library
-//!   one, the open one), pushes its steps into `GuideModel` and opens the first.
+//! - `launch`: starts a guide -- arranges the design it starts from (a new one, or the open one),
+//!   pushes its steps into `GuideModel` and opens the first.
 //! - `progress`: decides, from STATE, whether the current step's goal is met and reports it
 //!   through `GuideModel.notify`. It also takes UI events (`progress::guide_event`, behind
 //!   `GuideModel.event`); other desktop code raises one with `gui::tutorial_events::raise`.
@@ -17,7 +17,9 @@
 //!   callbacks the learner's own clicks would reach, then lets `progress` judge the goal.
 //! - `browser`: the tutorial browser's list, the welcome dialog and the "finished" marks.
 //! - `build_design`: "Build this design" -- reads a library design, generates its rebuild
-//!   lesson off the UI thread, registers it ([`register_generated_guide`]) and starts it.
+//!   lesson off the UI thread, registers it ([`register_generated_guide`]) and starts it,
+//!   unless the learner has gone on in another tutorial meanwhile: then it waits in the
+//!   tutorial browser.
 //! - `runtime`: what is remembered between steps (the catalogue, the events seen, the
 //!   launch in progress).
 //!
@@ -34,15 +36,25 @@ mod runtime;
 pub(super) mod stage_nav;
 
 pub(in crate::gui::editor) use pleochroma_editor::guide::NEW_DESIGN_CREATED;
+pub(in crate::gui::editor) use perform::{
+    GuideCompare, claim_guide_compare, track_guide_compare, tracks_guide_compare,
+};
+#[cfg(test)]
+pub(in crate::gui::editor) use perform::{advance_compare_wait, guide_compare_press, guide_compare_cancel};
 pub(in crate::gui::editor) use progress::{check_design_progress, check_progress, notify};
 
-/// Whether a guide has asked for its starting design (a new one, or a library one) and is
+/// Whether a guide has asked for its new design and is
 /// still waiting for it. The design then lands for the guide, which shows its own first
 /// step's stage when it opens, so the landing itself leaves the page alone
 /// (`gui::editor::landing`).
 #[must_use]
 pub(in crate::gui::editor) fn launch_pending() -> bool {
     runtime::launch_pending()
+}
+
+/// Ends the running recipe and invalidates its outstanding work.
+pub(in crate::gui::editor) fn release_window_state() {
+    perform::release();
 }
 
 use super::state::EditorState;

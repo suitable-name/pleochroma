@@ -6,17 +6,20 @@
 //! cannot overwrite the display with invented numbers), log lines, the result of a device switch,
 //! and the worker's death notice.
 //!
-//! Conventions: optical scores are `ObjectiveWeights::score` figures, `0..=100`, LOWER is better.
-//! A figure that does not exist yet (no finished episode, no validation pass) is `None`, never
-//! `0.0`: a zero score is a perfect stone and must not be shown as a measurement.
+//! Composite scores are reported in loss points, with lower values preferred. The optical terms,
+//! measurable yield when weighted, and any configured shape penalty determine the scale. Scores
+//! can exceed 100 points. `None` marks an unavailable observation. Zero is a measured value.
+
+use std::path::PathBuf;
 
 use pleochroma_ai::model::{ModelTier, TrainingMode};
 
 use crate::{
     dataset::{
-        DatasetSplit, DbDesignRecord, MINERAL_SPECTRUM, SPLIT_TEST_PERCENT, SPLIT_TRAIN_PERCENT,
-        SPLIT_VAL_PERCENT,
+        DatasetSplit, DbDesignRecord, EntryMembership, MINERAL_SPECTRUM, SPLIT_TEST_PERCENT,
+        SPLIT_TRAIN_PERCENT, SPLIT_VAL_PERCENT,
     },
+    sampling::{CorpusScope, MaterialScope},
     stats::IterationMetricPoint,
 };
 
@@ -55,6 +58,8 @@ pub enum DesignSplit {
     Validation,
     /// Held out for the final test.
     Test,
+    /// Explicit smoke fixture shared by train, validation and test.
+    SharedSmoke,
     /// Left out at load time (unparsable, no tiers, too many tiers).
     Skipped,
 }
@@ -67,7 +72,18 @@ impl DesignSplit {
             Self::Train => "Train",
             Self::Validation => "Validation",
             Self::Test => "Test",
+            Self::SharedSmoke => "Shared smoke",
             Self::Skipped => "Skipped",
+        }
+    }
+
+    pub(crate) fn for_entry(split: &DatasetSplit, entry: usize) -> Self {
+        match split.entry_membership(entry) {
+            EntryMembership::Train => Self::Train,
+            EntryMembership::Validation => Self::Validation,
+            EntryMembership::Test => Self::Test,
+            EntryMembership::SharedSmoke => Self::SharedSmoke,
+            EntryMembership::Unassigned => Self::Skipped,
         }
     }
 }
@@ -101,21 +117,20 @@ pub struct DatasetInfo {
 }
 
 /// The picker rows for `records`: each record's split, or `Skipped` when it was not loaded.
-///
-/// A design listed in several splits (the smoke-test fixture) counts as the first of train,
-/// validation, test.
 #[must_use]
 pub fn design_infos(records: &[DbDesignRecord], split: &DatasetSplit) -> Vec<DesignInfo> {
     records
         .iter()
         .enumerate()
         .map(|(index, record)| {
-            let part = match split.by_record.get(index).copied().flatten() {
-                Some(entry) if split.train.contains(&entry) => DesignSplit::Train,
-                Some(entry) if split.val.contains(&entry) => DesignSplit::Validation,
-                Some(entry) if split.test.contains(&entry) => DesignSplit::Test,
-                _ => DesignSplit::Skipped,
-            };
+            let part = split
+                .by_record
+                .get(index)
+                .copied()
+                .flatten()
+                .map_or(DesignSplit::Skipped, |entry| {
+                    DesignSplit::for_entry(split, entry)
+                });
             DesignInfo {
                 index,
                 title: record.title.clone(),
@@ -137,17 +152,14 @@ pub struct ValidationSnapshot {
     pub brilliance: f32,
     /// Mean final windowing on the validation designs.
     pub windowing: f32,
-    /// Mean training-episode score drop minus the mean drop of the sampled validation episodes
-    /// (both sides sample their actions); `None` while no training episode has finished.
+    /// Mean score drop on the training cohort minus the mean drop on the held-out cohort,
+    /// with the same frozen policy and sampled rollout settings. `None` when a matched
+    /// observation is unavailable or the holdout cannot support that comparison.
     pub gap: Option<f32>,
 }
 
 /// A point-in-time snapshot of the training run: counters, losses, optics, validation, config.
 #[derive(Clone, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the Slint TrainingController properties; running, solid_closed and the two mode flags are independent switches"
-)]
 pub struct ProgressSnapshot {
     /// Whether the worker is training continuously right now (its `is_active` flag). The worker
     /// clears the flag itself when an error pauses it, so this is the only truthful source for
@@ -191,9 +203,9 @@ pub struct ProgressSnapshot {
     /// evaluated a design.
     pub validation: Option<ValidationSnapshot>,
     /// Whether the full train split is cycled across workers (vs one focus stone).
-    pub is_corpus_mode: bool,
+    pub corpus_scope: CorpusScope,
     /// Whether the target material is sampled from the whole spectrum (vs one fixed material).
-    pub is_universal_spectrum: bool,
+    pub material_scope: MaterialScope,
     /// Designs in the train split.
     pub train_count: usize,
     /// Designs in the validation split.
@@ -205,14 +217,16 @@ pub struct ProgressSnapshot {
     /// Title of the design the optics panel describes (worker 0's stone). In corpus mode this is
     /// not the design the user selected, so the panel captions itself with it.
     pub display_design_title: String,
+    /// Training focus used in single-stone mode, independent of the inspector selection.
+    pub training_focus_title: String,
     /// Name of the displayed stone's source material.
     pub src_material_name: String,
     /// Refractive index (sodium D) of the source material.
-    pub src_n_d: f32,
+    pub src_n_d: Option<f64>,
     /// Name of the displayed stone's target material.
     pub tgt_material_name: String,
     /// Refractive index (sodium D) of the target material.
-    pub tgt_n_d: f32,
+    pub tgt_n_d: Option<f64>,
     /// Adam learning rate in effect.
     pub learning_rate: f32,
     /// PPO clipping threshold in effect.
@@ -260,17 +274,18 @@ impl Default for ProgressSnapshot {
             baseline_extinction: 0.0,
             baseline_yield_pct: 0.0,
             validation: None,
-            is_corpus_mode: true,
-            is_universal_spectrum: true,
+            corpus_scope: CorpusScope::default(),
+            material_scope: MaterialScope::default(),
             train_count: 0,
             val_count: 0,
             test_count: 0,
             tier_count: 0,
             display_design_title: String::new(),
+            training_focus_title: String::new(),
             src_material_name: String::new(),
-            src_n_d: 0.0,
+            src_n_d: None,
             tgt_material_name: String::new(),
-            tgt_n_d: 0.0,
+            tgt_n_d: None,
             learning_rate: 0.0,
             ppo_clip: 0.0,
             gae_lambda: 0.0,
@@ -329,21 +344,46 @@ pub enum WorkerEvent {
     HyperparamsApplied,
     /// A `TrainerCommand::SetHyperparams` was refused; the text is the reason. Nothing changed.
     HyperparamsRefused(String),
-    /// Result of `TrainerCommand::LoadWeights`: `Ok(path)` of the loaded file, or `Err(reason)`.
-    WeightsLoaded(Result<String, String>),
+    /// Eligibility of the selected checkpoint, correlated with its run.
+    WeightsPrepared {
+        request: crate::trainer_worker::RunRequest,
+        result: Result<(), String>,
+    },
+    /// Completion of an approved load.
+    WeightsLoaded {
+        request: crate::trainer_worker::RunRequest,
+        result: Result<PathBuf, String>,
+    },
     /// The worker thread has ended abnormally (error or panic); the text says why.
     Died(String),
     /// The metric point of the iteration that the preceding `Metrics` snapshot describes (sent
     /// after it, once per finished iteration). Boxed like the snapshot.
     Point(Box<IterationMetricPoint>),
+    /// An update finished under its original rollout ID, including an explicit drain.
+    Update {
+        rollout: usize,
+        loss: crate::stats::observations::LossAvailability,
+    },
     /// `Some(text)` before a long command starts, `None` after it ended (and its snapshot and
     /// result events were sent).
     Busy(Option<String>),
     /// Result of `TrainerCommand::SaveWeights`: `Ok(absolute path)` or `Err(reason)`.
     WeightsSaved(Result<String, String>),
+    /// The run-control command reached its worker boundary.
+    RunControlAcknowledged(u64),
+    /// A correlated save-and-close request finished at a quiescent boundary.
+    CloseSaved {
+        request: crate::trainer_worker::RunRequest,
+        result: Result<String, String>,
+    },
+    /// A database replacement request reached its next state.
+    Database {
+        request: crate::trainer_worker::RunRequest,
+        result: Result<crate::trainer_worker::DatabaseOutcome, String>,
+    },
     /// Result of `TrainerCommand::ExportStats`: `Ok(absolute path)` or `Err(reason)`.
     StatsExported(Result<String, String>),
-    /// Result of loading the data set (at start-up and for `TrainerCommand::LoadDatabase`).
+    /// Result of loading the initial data set at start-up.
     Dataset(Result<DatasetInfo, String>),
     /// The design selected in the library changed (also sent once after a data set loaded, for
     /// its first loadable design). A design that cannot be selected (it was skipped at load time)
@@ -368,18 +408,6 @@ impl WorkerEvent {
             Ok(()) => Self::HyperparamsApplied,
             Err(e) => Self::HyperparamsRefused(e.to_string()),
         }
-    }
-
-    /// The event answering a weights load: the path on success, the reason on failure.
-    #[must_use]
-    pub fn weights_loaded_outcome<E: std::fmt::Display>(
-        result: &Result<(), E>,
-        path: &str,
-    ) -> Self {
-        Self::WeightsLoaded(match result {
-            Ok(()) => Ok(path.to_owned()),
-            Err(e) => Err(e.to_string()),
-        })
     }
 
     /// A log event.
@@ -460,13 +488,9 @@ mod tests {
 
     #[test]
     fn the_picker_rows_carry_each_designs_split() {
-        let split = DatasetSplit {
-            by_record: vec![Some(0), None, Some(1), Some(2)],
-            train: vec![0],
-            val: vec![1],
-            test: vec![2],
-            ..DatasetSplit::fixture()
-        };
+        let split = crate::runner::slot_tests::isolated_split().with_test_changes(|data| {
+            data.by_record = vec![Some(1), None, Some(2), Some(3)];
+        });
         let records = [record("a"), record("b"), record("c"), record("d")];
         let rows = design_infos(&records, &split);
         let parts: Vec<_> = rows.iter().map(|r| r.split).collect();
@@ -482,9 +506,8 @@ mod tests {
         assert_eq!(rows[2].index, 2);
         assert_eq!(rows[2].title, "c");
         assert_eq!(rows[2].filename, "c.asc");
-        // The fixture is in all three splits and counts as train.
         let fixture = design_infos(&[record("f")], &DatasetSplit::fixture());
-        assert_eq!(fixture[0].split, DesignSplit::Train);
+        assert_eq!(fixture[0].split, DesignSplit::SharedSmoke);
     }
 
     #[test]
@@ -492,6 +515,7 @@ mod tests {
         assert_eq!(DesignSplit::Train.label(), "Train");
         assert_eq!(DesignSplit::Validation.label(), "Validation");
         assert_eq!(DesignSplit::Test.label(), "Test");
+        assert_eq!(DesignSplit::SharedSmoke.label(), "Shared smoke");
         assert_eq!(DesignSplit::Skipped.label(), "Skipped");
     }
 
@@ -512,19 +536,5 @@ mod tests {
         let snapshot = ProgressSnapshot::default();
         assert!(!snapshot.weights_dirty);
         assert_eq!(snapshot.run_generation, 0);
-    }
-
-    #[test]
-    fn weights_outcome_maps_both_branches() {
-        let ok: Result<(), String> = Ok(());
-        assert!(matches!(
-            WorkerEvent::weights_loaded_outcome(&ok, "a.json"),
-            WorkerEvent::WeightsLoaded(Ok(p)) if p == "a.json"
-        ));
-        let err: Result<(), String> = Err("tier differs".to_owned());
-        assert!(matches!(
-            WorkerEvent::weights_loaded_outcome(&err, "a.json"),
-            WorkerEvent::WeightsLoaded(Err(e)) if e == "tier differs"
-        ));
     }
 }

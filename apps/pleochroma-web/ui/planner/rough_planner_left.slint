@@ -1,0 +1,134 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { RoughPlanModel } from "../models/rough_plan_model.slint";
+import { StepCard } from "step_card.slint";
+import { PlanForm } from "plan_form.slint";
+import { PlanBlock } from "plan_block.slint";
+import { RoughCard } from "rough_card.slint";
+import { CutList } from "cut_list.slint";
+import { AxisCard } from "axis_card.slint";
+import { ScrollFade } from "fields.slint";
+
+// The left column of the Rough Planner screen: the four steps over the sticky Plan block,
+// laid out like the desktop window's left column. Each header opens its step (one step is
+// open at a time). Rough holds `RoughCard`, the Crystal Axis `AxisCard`, Shape Cuts `CutList`
+// and Plan Settings `PlanForm`.
+export component RoughPlannerLeft inherits Rectangle {
+    // A step header was clicked with the pointer.
+    callback activated();
+
+    // Opens a step, or closes it when it is the open one. What is typed is applied first: a
+    // step with a text that cannot be read stays open.
+    function toggle_step(step: int) {
+        if RoughPlanModel.settle-fields() {
+            RoughPlanModel.open-step = RoughPlanModel.open-step == step ? -1 : step;
+        }
+    }
+
+    width: RoughPlanModel.narrow ? 316px : 340px;
+    background: Theme.bg-dark;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    clip: true;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+
+        // The steps scroll above the Plan block. The fade over the bottom edge shows that
+        // there is more below when a step is cut off there.
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 120px;
+            clip: true;
+
+            left_scroll := ScrollView {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                // The content is exactly as wide as the visible part: no sideways scrolling,
+                // no content centred past both edges.
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    // The scroll bar is drawn over the right edge of the content: keep the
+                    // steps clear of it.
+                    padding-right: 10px;
+
+                    StepCard {
+                        num: 1;
+                        title: "Rough";
+                        summary: RoughPlanModel.step-summary[0];
+                        error: RoughPlanModel.step-error[0];
+                        done: RoughPlanModel.step-done[0];
+                        open: RoughPlanModel.open-step == 0;
+                        activated => { root.activated(); }
+                        toggled => { root.toggle_step(0); }
+                        if RoughPlanModel.open-step == 0: RoughCard {}
+                    }
+
+                    if RoughPlanModel.axis-available: StepCard {
+                        num: 2;
+                        title: "Crystal Axis";
+                        optional: true;
+                        summary: RoughPlanModel.step-summary[1];
+                        error: RoughPlanModel.step-error[1];
+                        done: RoughPlanModel.step-done[1];
+                        open: RoughPlanModel.open-step == 1;
+                        activated => { root.activated(); }
+                        toggled => { root.toggle_step(1); }
+                        if RoughPlanModel.open-step == 1: AxisCard {}
+                    }
+
+                    StepCard {
+                        num: RoughPlanModel.axis-available ? 3 : 2;
+                        title: "Shape Cuts";
+                        optional: true;
+                        summary: RoughPlanModel.step-summary[2];
+                        error: RoughPlanModel.step-error[2];
+                        done: RoughPlanModel.step-done[2];
+                        open: RoughPlanModel.open-step == 2;
+                        activated => { root.activated(); }
+                        toggled => { root.toggle_step(2); }
+                        if RoughPlanModel.open-step == 2: CutList {}
+                    }
+
+                    StepCard {
+                        num: RoughPlanModel.axis-available ? 4 : 3;
+                        title: "Plan Settings";
+                        summary: RoughPlanModel.step-summary[3];
+                        error: RoughPlanModel.step-error[3];
+                        done: RoughPlanModel.step-done[3];
+                        open: RoughPlanModel.open-step == 3;
+                        activated => { root.activated(); }
+                        toggled => { root.toggle_step(3); }
+                        if RoughPlanModel.open-step == 3: PlanForm {}
+                    }
+                }
+            }
+
+            ScrollFade {
+                y: parent.height - self.height;
+                width: parent.width - 10px;
+                tint: Theme.bg-dark;
+                more: left_scroll.content-height + left_scroll.content-y - left_scroll.visible-height > 2px;
+            }
+        }
+
+        // The sticky Plan block: an input or run error above it.
+        if RoughPlanModel.error-text != "": Text {
+            text: RoughPlanModel.error-text;
+            font-size: 11px;
+            color: Theme.danger;
+            wrap: word-wrap;
+            overflow: elide;
+            max-height: 60px;
+        }
+
+        PlanBlock {}
+    }
+}

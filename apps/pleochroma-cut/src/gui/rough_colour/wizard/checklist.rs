@@ -2,7 +2,7 @@
 //! photometry module raises when a view's frames do not match its stone photo.
 
 use pleochroma_cut_core::rough_plan::photometry::{
-    ConsistencyReport, ConsistencyWarning, FrameRole,
+    ConsistencyOptions, ConsistencyReport, ConsistencyWarning, FrameRole,
 };
 
 /// What to do at the rig before the first photo, one line each.
@@ -26,12 +26,36 @@ pub fn frame_name(role: FrameRole) -> String {
     }
 }
 
+/// An exposure time as text.
+///
+/// A time below one second is printed as a fraction `1/n` only when it is that time: `1 / value`
+/// must lie within half of [`ConsistencyOptions::relative_tolerance`] of `n`. It is halved
+/// because a warning compares two times, and with half on each side two times that are reported
+/// as different never print the same fraction. Every other time is printed with four significant
+/// digits, since three would make two times that differ by more than the tolerance look alike.
 fn seconds(value: f64) -> String {
-    if value > 0.0 && value < 1.0 {
-        format!("1/{:.0} s", (1.0 / value).round())
-    } else {
-        format!("{value:.2} s")
+    if value <= 0.0 || !value.is_finite() {
+        return format!("{value} s");
     }
+    if value < 1.0 {
+        let n = (1.0 / value).round();
+        let tolerance = ConsistencyOptions::default().relative_tolerance / 2.0;
+        if n >= 2.0 && (1.0 / value - n).abs() <= n * tolerance {
+            return format!("1/{n:.0} s");
+        }
+    }
+    short_seconds(value)
+}
+
+/// A positive, finite time in seconds with four significant digits and no trailing zeros.
+fn short_seconds(value: f64) -> String {
+    let decimals = pleochroma::cast::f64_to_usize(3.0 - value.log10().floor());
+    let mut text = format!("{value:.decimals$}");
+    if text.contains('.') {
+        let kept = text.trim_end_matches('0').trim_end_matches('.').len();
+        text.truncate(kept);
+    }
+    format!("{text} s")
 }
 
 /// One warning as a sentence about the view `view_name`.
@@ -164,6 +188,60 @@ mod tests {
         assert!(text.contains("white frame 1"));
         assert!(text.contains("1/60 s"));
         assert!(text.contains("1/125 s"));
+    }
+
+    #[test]
+    fn exposure_times_are_printed_as_they_are() {
+        let table = [
+            (1.0 / 60.0, "1/60 s"),
+            (1.0 / 125.0, "1/125 s"),
+            (1.0 / 8000.0, "1/8000 s"),
+            (0.25, "1/4 s"),
+            (0.5, "1/2 s"),
+            (0.501, "1/2 s"),
+            (0.502, "0.502 s"),
+            (0.3, "0.3 s"),
+            (0.4, "0.4 s"),
+            (0.6, "0.6 s"),
+            (0.8, "0.8 s"),
+            (0.998, "0.998 s"),
+            (0.017, "0.017 s"),
+            (1.0, "1 s"),
+            (1.006, "1.006 s"),
+            (1.3, "1.3 s"),
+            (30.0, "30 s"),
+            (1200.0, "1200 s"),
+            (0.0, "0 s"),
+            (-1.0, "-1 s"),
+            (f64::INFINITY, "inf s"),
+        ];
+        for (value, text) in table {
+            assert_eq!(seconds(value), text, "{value}");
+        }
+    }
+
+    #[test]
+    fn two_times_that_are_reported_never_look_alike() {
+        let fixed = [
+            (0.5, 0.6),
+            (0.25, 0.24),
+            (1.0 / 60.0, 1.0 / 59.0),
+            (1.0, 1.01),
+            (1.006, 1.014),
+        ];
+        let near = (2..=2000_u32).map(|n| (1.0 / f64::from(n), 1.0052 / f64::from(n)));
+        for (a, b) in fixed.into_iter().chain(near) {
+            assert_ne!(seconds(a), seconds(b), "{a} and {b}");
+        }
+        let warning = ConsistencyWarning::ExposureMismatch {
+            frame: FrameRole::White(0),
+            stone: 0.5,
+            other: 0.6,
+        };
+        assert_eq!(
+            warning_text("V", &warning),
+            "V: the white frame 1 was exposed 0.6 s but the stone 1/2 s. Shoot all frames with the same exposure."
+        );
     }
 
     #[test]

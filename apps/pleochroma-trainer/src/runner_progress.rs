@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 #[derive(Clone)]
 pub struct TrainingProgress(Arc<Mutex<ProgressState>>);
@@ -28,6 +28,7 @@ struct ProgressState {
     last_task_completion: Option<Instant>,
     last_task_detail: Option<String>,
     active: BTreeMap<u64, ActiveTask>,
+    validation_cases: BTreeMap<u64, Arc<ValidationCaseProgress>>,
     next_task_id: u64,
     status: &'static str,
     execution: Option<Arc<pleochroma_ai::env::EnvExecution>>,
@@ -37,6 +38,55 @@ struct ActiveTask {
     detail: String,
     started: Instant,
     detail_started: Instant,
+}
+
+/// The outcome of a complete pass step, including its terminal flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ValidationPassPosition {
+    pub steps: usize,
+    pub terminal: bool,
+}
+
+/// Teacher progress against the environment before one oracle step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ValidationTeacherProgress {
+    /// One-based oracle step this teacher search serves.
+    pub step: usize,
+    /// Probes and search candidates recorded in memory, including physical refusals.
+    pub completed_units: usize,
+    /// Count in the last validated or successfully published teacher snapshot for this step.
+    pub durable_units: Option<usize>,
+}
+
+/// Completed work and the last confirmed recovery position for a single pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ValidationPassProgress {
+    /// The latest step and accounting completed in memory. Step zero is the reset state.
+    pub completed: ValidationPassPosition,
+    /// Position from a validated restore or successful journal publication. Absent without one.
+    ///
+    /// If publication reports an error, the confirmed position stays unchanged. A subsequently
+    /// reopened journal is authoritative, since an error can follow the atomic replacement.
+    pub durable: Option<ValidationPassPosition>,
+    /// Latest observed teacher search, if the pass ran one with recovery.
+    pub teacher: Option<ValidationTeacherProgress>,
+}
+
+/// Progress for a scheduled design and objective, including results already restored.
+#[derive(Clone, Debug, Serialize)]
+pub struct ValidationCaseProgress {
+    pub phase: &'static str,
+    /// One-based case index in this phase, including individual objective-sweep cases.
+    pub case: usize,
+    pub entry: usize,
+    pub active: bool,
+    /// Most recently started pass, if one was needed for this case.
+    pub current_pass: Option<&'static str>,
+    pub passes: BTreeMap<&'static str, ValidationPassProgress>,
+    /// A result or a classified design failure has been produced.
+    pub result_completed: bool,
+    /// The complete case result was validated on restore or successfully published.
+    pub result_durable: bool,
 }
 
 /// A serializable point-in-time view of the runner's progress.
@@ -61,6 +111,18 @@ pub struct ProgressSnapshot {
     pub oldest_active_task_seconds: Option<f64>,
     /// Age of the oldest task's currently reported detail, independent of task age.
     pub oldest_active_detail_seconds: Option<f64>,
+    /// Case and pass positions retained across phase changes within the iteration.
+    ///
+    /// This diagnostic snapshot can lag the journal. Only journal records drive recovery.
+    #[serde(serialize_with = "serialize_validation_cases")]
+    pub validation_cases: Vec<Arc<ValidationCaseProgress>>,
+}
+
+fn serialize_validation_cases<S: Serializer>(
+    cases: &[Arc<ValidationCaseProgress>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(cases.iter().map(Arc::as_ref))
 }
 
 impl Default for TrainingProgress {
@@ -80,6 +142,7 @@ impl Default for TrainingProgress {
             last_task_completion: None,
             last_task_detail: None,
             active: BTreeMap::new(),
+            validation_cases: BTreeMap::new(),
             next_task_id: 0,
             status: "idle",
             execution: None,
@@ -117,6 +180,7 @@ impl TrainingProgress {
         state.last_task_completion = None;
         state.last_task_detail = None;
         state.active.clear();
+        state.validation_cases.clear();
         state.status = "running";
     }
 
@@ -129,11 +193,23 @@ impl TrainingProgress {
         state.phase_started = now;
         state.total_tasks = total_tasks;
         state.completed_tasks = 0;
-        state.active.clear();
+        state.clear_active();
+    }
+
+    pub(super) fn clear_validation_cases(&self) {
+        self.lock().validation_cases.clear();
+    }
+
+    pub(super) fn validation_task(&self, detail: String, case: usize, entry: usize) -> TaskGuard {
+        self.start_task(detail, Some((case, entry)))
     }
 
     /// Marks one unit of work active until its guard is dropped.
     pub fn task(&self, detail: String) -> TaskGuard {
+        self.start_task(detail, None)
+    }
+
+    fn start_task(&self, detail: String, validation: Option<(usize, usize)>) -> TaskGuard {
         let mut state = self.lock();
         let id = state.next_task_id;
         state.next_task_id = state.next_task_id.wrapping_add(1);
@@ -146,6 +222,23 @@ impl TrainingProgress {
                 detail_started: now,
             },
         );
+        if let Some((case, entry)) = validation {
+            let phase = state.phase;
+            state.validation_cases.insert(
+                id,
+                Arc::new(ValidationCaseProgress {
+                    phase,
+                    case,
+                    entry,
+                    active: true,
+                    current_pass: None,
+                    passes: BTreeMap::new(),
+                    result_completed: false,
+                    result_durable: false,
+                }),
+            );
+        }
+        drop(state);
         TaskGuard {
             progress: self.clone(),
             id,
@@ -167,14 +260,32 @@ impl TrainingProgress {
     /// Returns a snapshot; elapsed durations are calculated here so no `Instant` is serialized.
     #[must_use]
     pub fn snapshot(&self) -> ProgressSnapshot {
+        self.read_snapshot(true)
+    }
+
+    /// Returns only the oldest active task's case positions for the console view.
+    #[must_use]
+    pub(crate) fn console_snapshot(&self) -> ProgressSnapshot {
+        self.read_snapshot(false)
+    }
+
+    fn read_snapshot(&self, include_all_cases: bool) -> ProgressSnapshot {
         let now = Instant::now();
         let state = self.lock();
-        let oldest = state.active.values().min_by_key(|task| task.started);
-        ProgressSnapshot {
-            environment: state
-                .execution
-                .as_ref()
-                .map(|execution| execution.snapshot()),
+        let oldest = state.active.iter().min_by_key(|(_, task)| task.started);
+        let validation_cases = if include_all_cases {
+            state.validation_cases.values().cloned().collect()
+        } else {
+            oldest
+                .and_then(|(id, _)| state.validation_cases.get(id))
+                .cloned()
+                .into_iter()
+                .collect()
+        };
+        let oldest = oldest.map(|(_, task)| task);
+        let execution = state.execution.as_ref().map(Arc::clone);
+        let mut snapshot = ProgressSnapshot {
+            environment: None,
             iteration: state.iteration,
             status: state.status,
             phase: state.phase,
@@ -195,7 +306,14 @@ impl TrainingProgress {
                 .map(|task| seconds(now.saturating_duration_since(task.started))),
             oldest_active_detail_seconds: oldest
                 .map(|task| seconds(now.saturating_duration_since(task.detail_started))),
-        }
+            validation_cases,
+        };
+        drop(state);
+        snapshot
+            .validation_cases
+            .sort_by_key(|case| (case.phase, case.case, case.entry));
+        snapshot.environment = execution.as_ref().map(|execution| execution.snapshot());
+        snapshot
     }
 
     /// Marks this run's current operation as complete, failed, or another caller-defined state.
@@ -205,12 +323,22 @@ impl TrainingProgress {
         if status == "completed" {
             state.phase = "finished";
             state.phase_started = Instant::now();
-            state.active.clear();
+            state.clear_active();
         }
     }
 }
 
-fn seconds(duration: Duration) -> f64 {
+impl ProgressState {
+    fn clear_active(&mut self) {
+        for id in std::mem::take(&mut self.active).keys() {
+            if let Some(case) = self.validation_cases.get_mut(id) {
+                Arc::make_mut(case).active = false;
+            }
+        }
+    }
+}
+
+const fn seconds(duration: Duration) -> f64 {
     duration.as_secs_f64()
 }
 
@@ -220,6 +348,15 @@ pub struct TaskGuard {
 }
 
 impl TaskGuard {
+    pub(super) fn update_validation(&self, update: impl FnOnce(&mut ValidationCaseProgress)) {
+        let mut state = self.progress.lock();
+        if state.active.contains_key(&self.id)
+            && let Some(case) = state.validation_cases.get_mut(&self.id)
+        {
+            update(Arc::make_mut(case));
+        }
+    }
+
     /// Updates the active substep without resetting the task's age or completion count.
     ///
     /// A guard from an earlier phase cannot alter the current phase's tasks.
@@ -238,8 +375,14 @@ impl Drop for TaskGuard {
         let now = Instant::now();
         let mut state = self.progress.lock();
         if let Some(task) = state.active.remove(&self.id) {
-            state.completed_tasks = state.completed_tasks.saturating_add(1);
-            state.last_task_completion = Some(now);
+            let completed = state.validation_cases.get_mut(&self.id).is_none_or(|case| {
+                Arc::make_mut(case).active = false;
+                case.result_completed
+            });
+            if completed {
+                state.completed_tasks = state.completed_tasks.saturating_add(1);
+                state.last_task_completion = Some(now);
+            }
             state.last_task_detail = Some(task.detail);
         }
     }
@@ -304,12 +447,12 @@ mod tests {
         {
             let mut state = progress.lock();
             state.active.get_mut(&task.id).unwrap().detail_started =
-                started - Duration::from_secs(30);
+                started.checked_sub(Duration::from_secs(30)).unwrap();
         }
         task.update_detail("case 1: oracle step 2".into());
         let detail_started = progress.lock().active[&task.id].detail_started;
         assert_eq!(progress.lock().active[&task.id].started, started);
-        assert!(detail_started > started - Duration::from_secs(30));
+        assert!(detail_started > started.checked_sub(Duration::from_secs(30)).unwrap());
         task.update_detail("case 1: oracle step 2".into());
         assert_eq!(
             progress.lock().active[&task.id].detail_started,
@@ -329,6 +472,64 @@ mod tests {
             finished.last_task_detail.as_deref(),
             Some("case 1: oracle step 2")
         );
+    }
+
+    #[test]
+    fn validation_snapshots_retain_case_positions_and_only_count_completed_results() {
+        let progress = TrainingProgress::default();
+        progress.begin(2, 0);
+        progress.phase("validation: CPU", 3);
+        let first = progress.validation_task("case 1 entry 7".into(), 1, 7);
+        let second = progress.validation_task("case 2 entry 7".into(), 2, 7);
+        let third = progress.validation_task("case 3 entry 10".into(), 3, 10);
+        first.update_validation(|case| {
+            case.passes.entry("model").or_default().completed.steps = 2;
+            case.current_pass = Some("model");
+        });
+        second.update_validation(|case| {
+            let pass = case.passes.entry("oracle").or_default();
+            pass.completed = ValidationPassPosition {
+                steps: 1,
+                terminal: true,
+            };
+            pass.durable = Some(pass.completed);
+            case.result_completed = true;
+            case.result_durable = true;
+        });
+        third.update_validation(|case| case.result_completed = true);
+
+        let previous = progress.snapshot();
+        assert_eq!(previous.validation_cases.len(), 3);
+        assert!(previous.validation_cases.iter().all(|case| case.active));
+        assert_eq!(progress.console_snapshot().validation_cases.len(), 1);
+        assert_eq!(progress.console_snapshot().validation_cases[0].case, 1);
+
+        drop(first);
+        drop(second);
+        drop(third);
+        let ended = progress.snapshot();
+        assert_eq!(ended.completed_tasks, 2);
+        assert!(ended.validation_cases.iter().all(|case| !case.active));
+        assert!(previous.validation_cases.iter().all(|case| case.active));
+        assert_eq!(ended.validation_cases[0].passes["model"].durable, None);
+        assert!(ended.validation_cases[1].result_durable);
+        assert!(ended.validation_cases[2].result_completed);
+        assert!(!ended.validation_cases[2].result_durable);
+
+        progress.phase("publish outputs", 1);
+        progress.finish("completed");
+        let terminal = serde_json::to_value(progress.snapshot()).unwrap();
+        assert_eq!(
+            terminal["validation_cases"][0]["passes"]["model"]["completed"]["steps"],
+            2
+        );
+        assert!(terminal["validation_cases"][0]["passes"]["model"]["durable"].is_null());
+        assert_eq!(
+            terminal["validation_cases"][1]["passes"]["oracle"]["durable"]["terminal"].as_bool(),
+            Some(true),
+        );
+        progress.begin(3, 0);
+        assert!(progress.snapshot().validation_cases.is_empty());
     }
 
     #[test]

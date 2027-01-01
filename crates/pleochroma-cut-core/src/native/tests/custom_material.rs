@@ -10,7 +10,7 @@ use super::fixtures::{
 use pleochroma::optics::materials::GemMaterial;
 
 use crate::{
-    design::Design,
+    design::{Design, tests::fixtures::custom_garnet},
     material::{LibraryMaterial, MaterialSelection},
     native::{
         CustomMaterialSnapshot, DesignExtras, MaterialResolution, catalogue_asc_extended,
@@ -173,19 +173,6 @@ fn catalogue_asc_extended_and_from_solved_agree_for_a_solved_design() {
     assert!(via_solved.draft_reason.is_none());
 }
 
-/// A custom [`pleochroma::optics::materials::GemMaterial`] named `"My Garnet"` with the given
-/// `n_D`.
-fn custom_garnet(n_d: f32) -> pleochroma::optics::materials::GemMaterial {
-    let mut gem = pleochroma::optics::materials::GemMaterial::diamond();
-    gem.name = "My Garnet".to_string();
-    gem.dispersion = pleochroma::optics::dispersion::DispersionModel::Cauchy {
-        a: n_d,
-        b: 0.0,
-        c: 0.0,
-    };
-    gem
-}
-
 /// A fully anchored design on the named material, no override of any kind.
 fn anchored_design_on(name: &str) -> Design {
     let mut design = fully_anchored_design();
@@ -325,15 +312,12 @@ mod physics_color {
         let mode = ruby_mode();
         let snapshot = snapshot_for(&mode);
         // What an older build does: `new_custom` from the top-level color, no recipe.
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "GemMaterial stores f32; the snapshot values are small material constants"
-        )]
+        let narrow = crate::native::convert::narrow;
         let older = GemMaterial::new_custom(
             "Physics Ruby",
-            snapshot.mean_ri as f32,
-            snapshot.dispersion_delta as f32,
-            snapshot.birefringence_delta as f32,
+            narrow(snapshot.mean_ri),
+            narrow(snapshot.dispersion_delta),
+            narrow(snapshot.birefringence_delta),
             snapshot.body_color().expect("fallback color written"),
         );
         let older_lab = body_colors(&older.absorption, 1.0, Illuminant::D65)
@@ -381,10 +365,14 @@ mod physics_color {
     }
 
     /// A material saved while fantasy is active is plain fantasy on restore.
+    ///
+    /// The test picks its color through `set_fantasy_rgb`, so the triple
+    /// counts as chosen (a direct field write leaves `fantasy_chosen` false).
     #[test]
     fn a_fantasy_active_material_restores_as_fantasy() {
         let mut mode = ruby_mode();
-        mode.fantasy_rgb = [0.3, 0.6, 1.2];
+        mode.set_fantasy_rgb([0.3, 0.6, 1.2]);
+        assert!(mode.fantasy_chosen);
         mode.switch_to_fantasy();
         assert_eq!(mode.active, ActiveColor::Fantasy);
         let snapshot = snapshot_for(&mode);
@@ -532,7 +520,7 @@ mod crystal_optics {
         assert!(tensor.beta_ray.is_some());
         recipe.resolved_bands = ResolvedBands::from_tensor(&tensor);
         let mode = ColorMode::physics(recipe, [0.0; 3]);
-        // Built the way `LibraryMaterial::snapshot` builds one.
+        // Built the way `LibraryMaterial::try_snapshot` builds one.
         let snapshot = CustomMaterialSnapshot::new(
             1.70,
             0.02,
@@ -736,6 +724,11 @@ mod crystal_optics {
 
     /// A snapshot with no delta, or a delta the optic-sign rule rejects (zero, negative, not
     /// finite, larger than the birefringence), and no names is exactly what `new_custom` infers.
+    ///
+    /// The snapshot's `with_biaxial_delta` is a plain setter that stores whatever
+    /// it is given (a file's value is data, checked where it is used, not where it is held), so
+    /// the NaN and infinite deltas reach `gem_material_from_custom_snapshot`; this test states
+    /// that dependence by asserting the stored value before the rule is applied.
     #[test]
     fn a_missing_or_unusable_delta_without_names_keeps_the_inference() {
         let inferred = GemMaterial::new_custom("Inferred", 1.609, 0.014, 0.011, [0.0; 3]);
@@ -754,6 +747,11 @@ mod crystal_optics {
         for delta in deltas {
             let snapshot = CustomMaterialSnapshot::new(1.609, 0.014, 0.011, None, "", "")
                 .with_biaxial_delta(delta);
+            let stored = snapshot.biaxial_delta_beta_alpha;
+            assert!(
+                stored.map(f64::to_bits) == delta.map(f64::to_bits),
+                "the builder keeps the delta as given: {delta:?} became {stored:?}"
+            );
             let material = gem_material_from_custom_snapshot("Inferred", &snapshot);
             assert_eq!(
                 material.crystal_system, inferred.crystal_system,
@@ -768,34 +766,4 @@ mod crystal_optics {
     }
 }
 
-/// T-C1: a library row's gem data survives a design file round trip as the snapshot's
-/// `[material.custom.gem_data]` table.
-#[test]
-fn a_library_rows_gem_data_survives_the_design_file() {
-    let mut row = per_ray_row("UniaxialNegative", TWO_RAYS_JSON);
-    row.gem_data_json =
-        Some(r#"{"mohs":[7.5,8.0],"toughness":["good","good"],"care":"Dop cool."}"#);
-    let snapshot = row.snapshot();
-    assert!(snapshot.gem_data.is_some());
-
-    let mut design = simple_design();
-    design.material.name = Some("Bespoke".to_string());
-    let (text, loaded) = save_and_open(&design, &snapshot);
-    assert!(text.contains("[material.custom.gem_data]"), "{text}");
-    let restored = loaded
-        .restorable_custom_material
-        .expect("the snapshot is restorable");
-    assert_eq!(restored.gem_data, snapshot.gem_data);
-    assert_eq!(
-        restored
-            .gem_data
-            .as_ref()
-            .and_then(pleochroma_formats::native::CustomGemDataTable::mohs_range),
-        Some((7.5, 8.0))
-    );
-
-    // A row without gem data writes no table.
-    let bare = per_ray_row("UniaxialNegative", TWO_RAYS_JSON).snapshot();
-    let (plain_text, _) = save_and_open(&design, &bare);
-    assert!(!plain_text.contains("gem_data"), "{plain_text}");
-}
+mod gem_data;

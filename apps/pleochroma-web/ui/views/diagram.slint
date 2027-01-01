@@ -4,35 +4,47 @@ import { GuideModel } from "../models/guide_model.slint";
 import { SolidModel } from "../components/solid_model.slint";
 import { DiagramToolbar } from "../components/diagram_toolbar.slint";
 import { SolidTooltip } from "../components/solid_tooltip.slint";
+import { CrystalAxisOverlay } from "../components/crystal_axis_overlay.slint";
+import { CrystalAxisModel } from "../components/crystal_axis_model.slint";
+import { ManipulateModel } from "../components/manipulate_model.slint";
+import { ManipulateHintBar } from "../components/manipulate_hint.slint";
+import { DiagramMath } from "@pleochroma-kit/shared/diagram_math.slint";
 
 // The Diagram tab: the desktop's `solid_viewport.slint` in its Diagram view mode
 // (the GemCAD-style crown/pavilion/profile diagram, `pleochroma_solid::diagram2d`).
 // `src/views/` renders it into `SolidModel.diagram-frame` at this view's size.
-// Zoom and pan are presentational only: the wheel zooms (1x..6x), a drag pans (clamped so
-// the diagram never leaves the view), and hover/click positions are mapped back to the
+// Zoom and pan are presentational only: the wheel zooms about the pointer (1x to 6x, up
+// enlarges), a drag pans (clamped so the diagram always fills the view), and hover/click
+// positions are mapped back to the
 // un-zoomed view before they reach Rust. A click picks a facet (and selects its tier) or an
 // index-wheel tooth; a double click on a panel enlarges it, and on the enlarged one restores
-// all three.
+// all three. The Crystal Axis overlay's handles (`CrystalAxisModel`) are grabbed first: a left
+// press on a handle drags the axis instead of panning, and Escape puts the axis back.
 export component DiagramView inherits Rectangle {
     // Kept for `main_area.slint`, which mounts this view with no bindings.
     in property <image> frame: SolidModel.diagram-frame;
 
     property <bool> dragging: false;
+    // True from a left press that grabbed a Crystal Axis handle until the button is released
+    // or Escape cancels it. While set, pointer moves drive the axis drag instead of the pan.
+    property <bool> axis-dragging: false;
+    // Set by a Crystal Axis press and left set until the next press elsewhere: the release
+    // after such a gesture ends in a `clicked` that must not also pick a facet.
+    property <bool> swallow-click: false;
     property <length> last-x;
     property <length> last-y;
     property <float> drag-distance: 0;
     property <float> zoom: 1.0;
     property <length> pan-x: 0px;
     property <length> pan-y: 0px;
+    // The handle hit radius shrinks with the zoom so a marker keeps its size on screen.
+    changed zoom => { CrystalAxisModel.view-zoom = root.zoom; }
 
     function unzoomed-x(mouse-x: length) -> length {
-        return (mouse-x - root.pan-x) / root.zoom;
+        return DiagramMath.unzoomed(mouse-x, root.pan-x, root.zoom);
     }
     function unzoomed-y(mouse-y: length) -> length {
-        return (mouse-y - root.pan-y) / root.zoom;
-    }
-    function clamp-pan(value: length, extent: length) -> length {
-        return max(-(extent * (root.zoom - 1)), min(extent * (root.zoom - 1), value));
+        return DiagramMath.unzoomed(mouse-y, root.pan-y, root.zoom);
     }
 
     // Below this view width the three panels' labels are too small to read and pile up, so
@@ -51,7 +63,7 @@ export component DiagramView inherits Rectangle {
         }
     }
 
-    background: #080a0f;
+    background: Theme.viewport-bg;
     border-radius: Theme.radius-md;
     // The guided lesson's outline around the picture (`solid_viewport`).
     border-width: GuideModel.highlight-target == "solid_viewport" ? 2px : 1px;
@@ -60,13 +72,18 @@ export component DiagramView inherits Rectangle {
 
     init => {
         SolidModel.view-size-changed(self.width, self.height);
+        CrystalAxisModel.view-zoom = root.zoom;
         root.apply-first-layout();
     }
     changed width => {
         SolidModel.view-size-changed(self.width, self.height);
         root.apply-first-layout();
+        root.pan-x = DiagramMath.clamp_pan(root.pan-x, root.width, root.zoom);
     }
-    changed height => { SolidModel.view-size-changed(self.width, self.height); }
+    changed height => {
+        SolidModel.view-size-changed(self.width, self.height);
+        root.pan-y = DiagramMath.clamp_pan(root.pan-y, root.height, root.zoom);
+    }
 
     if SolidModel.has-diagram: Image {
         x: root.pan-x;
@@ -94,6 +111,13 @@ export component DiagramView inherits Rectangle {
     focus := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape {
+                // A Crystal Axis handle drag in progress is cancelled first (the design goes
+                // back to how it was at the press); only a plain Escape clears the selection.
+                if CrystalAxisModel.dragging {
+                    root.axis-dragging = false;
+                    CrystalAxisModel.drag-cancel();
+                    return accept;
+                }
                 SolidModel.clear-selection();
                 return accept;
             } else if event.text == Key.DownArrow {
@@ -114,47 +138,101 @@ export component DiagramView inherits Rectangle {
 
         touch := TouchArea {
             changed has-hover => {
-                if !self.has-hover { SolidModel.pointer-left(); }
+                if !self.has-hover {
+                    SolidModel.pointer-left();
+                    if !root.axis-dragging {
+                        CrystalAxisModel.hover-left();
+                    }
+                }
             }
             pointer-event(event) => {
-                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                    root.last-x = self.mouse-x;
-                    root.last-y = self.mouse-y;
-                    root.drag-distance = 0;
-                    root.dragging = true;
+                if event.kind == PointerEventKind.move {
+                    if root.axis-dragging {
+                        CrystalAxisModel.drag-move(root.unzoomed-x(self.mouse-x), root.unzoomed-y(self.mouse-y));
+                    } else if !self.pressed && CrystalAxisModel.overlay-visible {
+                        CrystalAxisModel.hover(root.unzoomed-x(self.mouse-x), root.unzoomed-y(self.mouse-y));
+                    }
+                    // `moved` fires only while a button is held; its hover path runs from here.
+                    if !self.pressed {
+                        self.moved();
+                    }
+                } else if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    root.swallow-click = false;
+                    // The Crystal Axis handles come first; a locked press shows its hint and
+                    // falls through to the pan below.
+                    if CrystalAxisModel.overlay-visible && CrystalAxisModel.pressed(root.unzoomed-x(self.mouse-x), root.unzoomed-y(self.mouse-y)) {
+                        root.axis-dragging = true;
+                        root.swallow-click = true;
+                    } else {
+                        root.last-x = self.mouse-x;
+                        root.last-y = self.mouse-y;
+                        root.drag-distance = 0;
+                        root.dragging = true;
+                    }
                     focus.focus();
                 } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                    if root.axis-dragging {
+                        root.axis-dragging = false;
+                        if event.kind == PointerEventKind.up {
+                            CrystalAxisModel.drag-end();
+                        } else {
+                            CrystalAxisModel.drag-cancel();
+                        }
+                    }
                     root.dragging = false;
                 }
             }
             moved => {
+                if root.axis-dragging {
+                    return;
+                }
                 if root.dragging {
                     let dx = self.mouse-x - root.last-x;
                     let dy = self.mouse-y - root.last-y;
                     root.last-x = self.mouse-x;
                     root.last-y = self.mouse-y;
                     root.drag-distance += Math.abs(dx / 1px) + Math.abs(dy / 1px);
-                    root.pan-x = root.clamp-pan(root.pan-x + dx, root.width);
-                    root.pan-y = root.clamp-pan(root.pan-y + dy, root.height);
+                    root.pan-x = DiagramMath.clamp_pan(root.pan-x + dx, root.width, root.zoom);
+                    root.pan-y = DiagramMath.clamp_pan(root.pan-y + dy, root.height, root.zoom);
                 } else {
                     SolidModel.hover(root.unzoomed-x(self.mouse-x), root.unzoomed-y(self.mouse-y));
                 }
             }
             clicked => {
-                if root.drag-distance < 3 {
+                if root.drag-distance < 3 && !root.swallow-click {
                     SolidModel.click(root.unzoomed-x(self.mouse-x), root.unzoomed-y(self.mouse-y));
                 }
             }
             double-clicked => {
-                SolidModel.double-click(root.unzoomed-x(self.mouse-x), root.unzoomed-y(self.mouse-y));
+                if !root.swallow-click {
+                    SolidModel.double-click(root.unzoomed-x(self.mouse-x), root.unzoomed-y(self.mouse-y));
+                }
             }
             scroll-event(event) => {
-                root.zoom = max(1.0, min(6.0, root.zoom - (event.delta-y / 1px) * 0.003));
-                root.pan-x = root.clamp-pan(root.pan-x, root.width);
-                root.pan-y = root.clamp-pan(root.pan-y, root.height);
+                let zoom = DiagramMath.wheel_zoom(root.zoom, event.delta-y / 1px);
+                // The zoom is written last: the two pans need the old one.
+                root.pan-x = DiagramMath.pan_about(self.mouse-x, root.pan-x, root.width, root.zoom, zoom);
+                root.pan-y = DiagramMath.pan_about(self.mouse-y, root.pan-y, root.height, root.zoom, zoom);
+                root.zoom = zoom;
                 accept
             }
         }
+    }
+
+    // The Crystal Axis overlay (`CrystalAxisModel`, pushed by `src/views/axis_overlay.rs`): the
+    // axis lines and markers over the diagram. It follows the view's zoom and pan, which map
+    // the unzoomed logical positions to the screen.
+    if CrystalAxisModel.overlay-visible: CrystalAxisOverlay {
+        zoom: root.zoom;
+        pan-x: root.pan-x;
+        pan-y: root.pan-y;
+    }
+
+    // The manipulate hint line under the toolbar: the Crystal Axis handle's hint while the
+    // pointer is over it or it is dragged, and the guide's locked hint on a locked press.
+    // The Solid-only Slice and pick mode hints stay in the Solid view.
+    if ManipulateModel.hint-text != "" && !ManipulateModel.slice-mode && !ManipulateModel.pick-mode && !ManipulateModel.provisional-active: ManipulateHintBar {
+        toolbar-height: toolbar.top-height;
     }
 
     if SolidModel.diagram-hover-text != "" && touch.has-hover && !root.dragging: SolidTooltip {

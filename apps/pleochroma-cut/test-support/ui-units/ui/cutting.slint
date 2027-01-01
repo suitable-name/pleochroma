@@ -1,0 +1,15 @@
+import { CuttingModeScreen } from "../../../ui/components/cutting_mode/cutting_mode_screen.slint";
+import { CuttingModeModel } from "../../../ui/models/cutting_mode.slint";
+
+export component CuttingModeScreenUnit inherits Window {
+    in property <length> unit_width: 1400px;
+    in property <length> unit_height: 900px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    if CuttingModeModel.open: screen := CuttingModeScreen {
+        width: 100%;
+        height: 100%;
+    }
+}

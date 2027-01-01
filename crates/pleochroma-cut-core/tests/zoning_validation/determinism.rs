@@ -63,6 +63,61 @@ fn bits_of<T: std::fmt::Debug>(value: &T) -> String {
     format!("{value:?}")
 }
 
+/// The comparison is on bits: `bits_of` tells `-0.0` from `0.0` and a NaN from itself
+/// being unequal, where a derived `==` would call `-0.0` and `0.0` equal.
+#[test]
+fn the_comparison_tells_a_negative_zero_from_a_zero() {
+    let negative_zero = -std::hint::black_box(0.0_f64);
+    assert!(
+        negative_zero == 0.0,
+        "the derived comparison hides the sign"
+    );
+    assert_ne!(bits_of(&-0.0_f64), bits_of(&0.0_f64));
+    assert_ne!(bits_of(&[-0.0_f32, 1.0]), bits_of(&[0.0_f32, 1.0]));
+    assert_eq!(bits_of(&f64::NAN), bits_of(&f64::NAN));
+}
+
+/// The quick thread-count check that runs by default: the path records and the
+/// predictions (bit patterns compared with `==`) of a small scene do not change between 1 and 4
+/// threads. The fit stays in the ignored test below.
+#[test]
+fn records_and_predictions_are_bitwise_identical_for_1_and_4_threads() {
+    let trace = |threads: usize| {
+        let setup = Setup::new(&SetupSpec {
+            rough: RoughKind::PolishedWindows,
+            colour: ColourCase::Bicolour,
+            views: 3,
+            grid_px: 8,
+            samples: 16,
+            threads,
+            ..SetupSpec::default()
+        });
+        let records = setup.trace();
+        let truth = &setup.truth;
+        let alpha = |zone: usize, lambda: f64| truth.alpha(zone, lambda);
+        let predictions: Vec<Vec<[u32; 3]>> = evaluate(&records, &alpha)
+            .iter()
+            .map(|v| {
+                v.rgb
+                    .iter()
+                    .map(|px| [px[0].to_bits(), px[1].to_bits(), px[2].to_bits()])
+                    .collect()
+            })
+            .collect();
+        (bits_of(&records), predictions)
+    };
+    let (records, predictions) = trace(1);
+    let (other_records, other_predictions) = trace(4);
+    assert!(
+        records == other_records,
+        "the path records differ between 1 and 4 threads"
+    );
+    assert!(
+        predictions == other_predictions,
+        "the predictions differ between 1 and 4 threads"
+    );
+}
+
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
 fn records_and_fit_are_bitwise_identical_for_1_4_and_16_threads_and_run_to_run() {

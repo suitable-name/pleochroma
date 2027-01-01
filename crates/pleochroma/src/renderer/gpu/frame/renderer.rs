@@ -13,20 +13,22 @@ use crate::renderer::gpu::{
     WAVEFRONT_STORAGE_BUFFERS,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::bind_groups::WavefrontPipelines;
+#[cfg(not(target_arch = "wasm32"))]
+use super::tables_buffer::OpticsTablesGpu;
 use super::{
     CHUNK_BUDGET_BYTES, GpuFrameError, GpuPipelineKind, REDUCE_SHADER_SRC,
-    bind_groups::WavefrontPipelines,
+    kernel_patch::KernelPatch,
     live::LiveState,
     readback::{GpuReduceParams, PixelXyzOutput, StagingSlot, staging_needs_growth},
     scene_buffers::{FrameSceneBuffers, TransportOutputs},
-    tables_buffer::OpticsTablesGpu,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::renderer::buffers::{studio_model, transport_env_mode};
 use crate::{
-    optics::raytracer::Estimator,
-    renderer::{
-        buffers::{GpuSurfaceScene, studio_model, transport_env_mode},
-        gpu::compute,
-    },
+    optics::raytracer::{Estimator, FrameSolveReport},
+    renderer::{buffers::GpuSurfaceScene, gpu::compute},
 };
 
 /// The estimator a frame asks for, in order of precedence: the request's own (`asked`), this
@@ -57,6 +59,9 @@ pub const fn resolve_estimator(
 /// `GpuTransportParams::with_estimator` and the CPU tracer share: over an ideal surface, without
 /// a light-sampling technique (neither an HDR map nor the Daylight + Sun rig), for a convex stone
 /// (`tool_count` zero) and without a Tray Reflection (`tray_mirror`).
+///
+/// Native only: the web build runs the megakernel and the turn preparation that asks is native.
+#[cfg(not(target_arch = "wasm32"))]
 pub const fn collect_applies(
     env_mode: u32,
     studio_model: u32,
@@ -82,16 +87,24 @@ pub(super) fn empty_slots<T>(count: usize) -> Vec<Option<T>> {
     std::iter::repeat_with(|| None).take(count).collect()
 }
 
+/// Whether the most recently prepared turn used the optics lookup tables.
+///
+/// Native only: the web build prepares no turn through `prepare_tables`.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TablesUse {
+    /// The class carries no tables (or no turn was prepared yet).
+    Unused,
+    /// The turn compiled and bound the tables.
+    InUse,
+}
+
 /// A GPU-backed renderer for arbitrary scenes, owning its device and pipeline across
 /// frames.
 ///
 /// Construct once and keep it: [`GpuFrameRenderer::new`] acquires an adapter and
 /// compiles the small reduction kernel; the megakernel for a material class compiles on
 /// that class's first frame. Both take long enough to be worth doing off the frame loop.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "`poisoned`, `turn_in_progress`, `timing_inherited` and `tables_in_use` are independent state flags set and cleared at different points of the frame lifecycle; they do not form one state machine"
-)]
 pub struct GpuFrameRenderer {
     /// The GENERIC (`MATERIAL_CLASS = 0`) pipeline, compiled on first request through
     /// [`Self::pipeline_for_class`](super::specialisation): only the self-tests and the
@@ -144,6 +157,12 @@ pub struct GpuFrameRenderer {
     /// within one) -- see [`FrameSceneBuffers::ensure`]. `None` only before this
     /// renderer's very first `accumulate` call.
     pub(super) scene_buffers: Option<FrameSceneBuffers>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) stream_source: Option<std::sync::Arc<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) picture_device: std::sync::Arc<()>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) stream_pipeline_revision: u64,
     /// Reusable scratch buffers for `Self::drain_pending_chunk`'s per-chunk GPU-reduced
     /// XYZ readback, one per ring slot -- avoids a fresh `Vec` allocation every chunk (see
     /// `compute::finish_map_read_into`). Safe to reuse across chunks: the overlapped
@@ -151,10 +170,15 @@ pub struct GpuFrameRenderer {
     /// comment's "Overlapped chunk pipeline" section), and a drain only touches the scratch
     /// of its own chunk's slot, which no other queued chunk shares.
     pub(super) xyz_scratch: Vec<Vec<f32>>,
+    /// What the frames summed since the last [`Self::take_solve_report`] lost to crystal
+    /// boundary solves.
+    pub(super) lost: FrameSolveReport,
+    /// The line a test replaces in the transport kernels; empty outside tests.
+    pub(super) kernel_patch: KernelPatch,
     pub(super) chunk_budget_bytes: usize,
     /// Running exponential moving average of nanoseconds-per-(pixel,sample)-tuple,
-    /// measured from dispatch submission to readback completion in
-    /// `Self::drain_pending_chunk` -- `None` until the first chunk has drained.
+    /// measured in `Self::drain_pending_chunk` from the later of the chunk's submission and the
+    /// previous chunk's read-back to its own read-back -- `None` until the first chunk has drained.
     /// `Self::next_chunk_pixels` sizes every later chunk toward `TARGET_CHUNK_MS`
     /// from this estimate.
     pub(super) ns_per_tuple_ema: Option<f64>,
@@ -174,14 +198,29 @@ pub struct GpuFrameRenderer {
     pub(super) timing_inherited: bool,
     /// The chunk timings of the scenes this renderer served just before the current one, most
     /// recent last, so scenes that take turns keep their own estimates (see
-    /// [`Self::note_workload`]).
+    /// [`Self::note_workload`]). Native only: the web build keeps no per-scene memory.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) timing_memory: Vec<super::workload::TimingMemory>,
+    /// Books the busy time of each drained frame chunk. The next chunk was queued behind the
+    /// last one, so its GPU work cannot have started before that one's read-back: its busy time
+    /// runs from the later of its own submission and that read-back (see
+    /// `super::readback::DrainClock`), which keeps the previous chunk's run out of the estimate.
+    /// Native only: the web build drains no chunk through it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) drain_clock: super::readback::DrainClock,
+    /// Marks a chunk wait that outran the first bound, which the next timing booked answers by
+    /// forgetting the estimate; every blocking chunk wait goes through
+    /// `super::readback::wait_slow_chunk` with it. Native only: the web build never blocks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) slow_chunk: super::readback::SlowChunk,
     /// Which kernel `Self::dispatch_chunk` dispatches through --
     /// see [`GpuPipelineKind`]'s own doc comment. `Default::default()` (`Megakernel`)
     /// until [`Self::set_pipeline_kind`] is called.
     pub(super) pipeline_kind: GpuPipelineKind,
     /// Legacy wavefront pipelines, built lazily per complete material/feature key.
     /// Preparing a scene supplies the same overrides as the megakernel and event wavefront.
+    /// Native only: the web build runs no legacy wavefront.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) wavefront_pipelines: HashMap<u32, WavefrontPipelines>,
     /// Set once, permanently, by [`Self::abandon_in_flight`] -- never cleared.
     /// A `true` here means a previous chunk readback failed (or a previous turn
@@ -197,7 +236,7 @@ pub struct GpuFrameRenderer {
     /// `true` for exactly the duration of one `Self::accumulate_turn` call
     /// -- set at entry, cleared just before that call returns. Exists to catch a panic
     /// that unwinds OUT of `accumulate_turn` (a wgpu validation panic this module did
-    /// not manage to intercept via `GpuContext::validation_error_seen`, or any other
+    /// not manage to intercept via `GpuContext::failure`, or any other
     /// unexpected panic mid-chunk): the unwind skips the "clear" step, so the NEXT call
     /// into `accumulate_turn` finds this still `true`, knows the previous call never
     /// finished, and poisons the renderer via [`Self::abandon_in_flight`] before doing
@@ -214,30 +253,61 @@ pub struct GpuFrameRenderer {
     pub(super) live: LiveState,
     /// The optics lookup table buffer of the material being rendered -- empty (nothing built)
     /// until a class with `material_class::OPTICS_TABLES` is prepared, see `super::tables_buffer`.
+    /// Native only: the web build binds no table buffer through it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) optics_tables: OpticsTablesGpu,
-    /// Whether the most recently prepared turn used the optics lookup tables.
-    pub(super) tables_in_use: bool,
+    /// Whether the most recently prepared turn used the optics lookup tables. Native only.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) tables_in_use: TablesUse,
     /// Cached tray buffer of the scene (the shadow map and the mirror words), empty until a turn
-    /// with a Stone Shadow or a Tray Reflection.
+    /// with a Stone Shadow or a Tray Reflection. Native only: the web build binds no tray buffer
+    /// through it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) tray_shadow: super::tray_shadow_buffer::TrayShadowGpu,
     /// The estimator of every later frame; `None` follows the process default
     /// (`optics::raytracer::default_estimator`). See [`Self::set_estimator`].
     pub(super) estimator: Option<Estimator>,
     /// The staged megakernel's pipelines and buffers -- see `super::staged`. Empty until a chunk
     /// runs with stage ends: the default ends (except in the browser, on Android and on Apple
-    /// systems), `PLEOCHROMA_STAGED` or [`Self::set_stage_ends`].
+    /// systems), `PLEOCHROMA_STAGED` or [`Self::set_stage_ends`]. Native only: the browser runs
+    /// the single megakernel.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) staged: super::staged::StagedState,
     /// The sorted wavefront's switch, pipelines and buffers -- see `super::sorted`. Empty until a
     /// chunk runs sorted (`PLEOCHROMA_SORTED` or [`Self::set_sorted`]).
     pub(super) sorted: super::sorted::SortedState,
     /// The engines that ran out of device memory while growing their buffers, which this renderer
     /// no longer uses -- see `super::failure::EngineMemory`. A re-acquired device is a new
-    /// renderer and starts clean.
+    /// renderer and starts clean. Native only: the web build runs neither engine.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) engine_memory: super::failure::EngineMemory,
+    /// The timing counters of the request whose turn this renderer runs; `None` between turns
+    /// and while timing is off. See [`crate::renderer::gpu::timing::PassTiming`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pass_timing: Option<crate::renderer::gpu::timing::PassTiming>,
     /// How many chunks `Self::dispatch_chunk` has dispatched on this renderer, for the
     /// equivalence checks that must observe the chunking they force.
     #[cfg(any(test, feature = "gpu-self-test"))]
     pub(super) chunks_dispatched: std::sync::atomic::AtomicUsize,
+    /// Whether a frame of the browser path is open: a frame that begins while this is still set
+    /// found one whose future was dropped, and repairs its staging slots.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) async_frame: super::open_frame::OpenFrame,
+    /// Test seam: the chunk index of the next turn chunk after whose engine preparation an
+    /// out-of-memory error is recorded on the context, as the device's uncaptured-error
+    /// handler records it. Taken when it fires.
+    #[cfg(test)]
+    pub(super) test_oom_at_chunk: Option<usize>,
+    /// Test seam of the legacy wavefront: which round loop runs, and the host waits it made.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) wavefront_seam: super::dispatch_wavefront::WavefrontSeam,
+    /// Test seam: the next specialised pipeline built is followed by one invalid device call, so
+    /// the preparation it belongs to ends in a validation error; `Some` is taken once.
+    #[cfg(test)]
+    pub(super) test_invalid_call_in_preparation: Option<()>,
+    /// Test seam: the fault of an early exit of the next chunk (`super::failure::ExitFault`).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) test_exit_fault: super::failure::ExitFault,
     /// The device. Declared last on purpose: fields drop in declaration order, so every
     /// pipeline and buffer above is gone when the context's last clone tears the device down
     /// inside its lifecycle turn (`gpu::lifecycle`).
@@ -245,8 +315,8 @@ pub struct GpuFrameRenderer {
 }
 
 impl GpuFrameRenderer {
-    /// The device this renderer runs on, for the beam tracer's kernels (they share the
-    /// renderer's device, queue and lost-device handling).
+    /// The device this renderer runs on, for kernels that share the renderer's device, queue
+    /// and lost-device handling.
     #[must_use]
     pub const fn context(&self) -> &GpuContext {
         &self.ctx
@@ -302,7 +372,15 @@ impl GpuFrameRenderer {
             params_buffers: empty_slots(DEFAULT_RING),
             reduce_params_buffers: empty_slots(DEFAULT_RING),
             scene_buffers: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            stream_source: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            picture_device: std::sync::Arc::new(()),
+            #[cfg(not(target_arch = "wasm32"))]
+            stream_pipeline_revision: 0,
             xyz_scratch: vec![Vec::new(); DEFAULT_RING],
+            lost: FrameSolveReport::default(),
+            kernel_patch: KernelPatch::default(),
             chunk_budget_bytes: CHUNK_BUDGET_BYTES,
             ns_per_tuple_ema: None,
             last_scene_key: None,
@@ -310,23 +388,62 @@ impl GpuFrameRenderer {
             timing_mode: super::workload::TimingKeyMode::default(),
             timing_owner: None,
             timing_inherited: false,
+            #[cfg(not(target_arch = "wasm32"))]
             timing_memory: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            drain_clock: super::readback::DrainClock::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            slow_chunk: super::readback::SlowChunk::default(),
             pipeline_kind: GpuPipelineKind::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             wavefront_pipelines: HashMap::new(),
             poisoned: false,
             turn_in_progress: false,
             surface: GpuSurfaceScene::default(),
             live: LiveState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             optics_tables: OpticsTablesGpu::default(),
-            tables_in_use: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            tables_in_use: TablesUse::Unused,
+            #[cfg(not(target_arch = "wasm32"))]
             tray_shadow: super::tray_shadow_buffer::TrayShadowGpu::default(),
             estimator: None,
+            #[cfg(not(target_arch = "wasm32"))]
             staged: super::staged::StagedState::default(),
             sorted: super::sorted::SortedState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             engine_memory: super::failure::EngineMemory::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pass_timing: None,
             #[cfg(any(test, feature = "gpu-self-test"))]
             chunks_dispatched: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(target_arch = "wasm32")]
+            async_frame: super::open_frame::OpenFrame::default(),
+            #[cfg(test)]
+            test_oom_at_chunk: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            wavefront_seam: super::dispatch_wavefront::WavefrontSeam::default(),
+            #[cfg(test)]
+            test_invalid_call_in_preparation: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            test_exit_fault: super::failure::ExitFault::default(),
         })
+    }
+
+    /// Hands the renderer the timing counters of the request whose turn it is about to run
+    /// (`None` after the turn): every probe of the turn and every chunk it dispatches books there.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_pass_timing(
+        &mut self,
+        pass: Option<crate::renderer::gpu::timing::PassTiming>,
+    ) {
+        self.pass_timing = pass;
+    }
+
+    /// Whether a request's timing counters are on the renderer (tests only).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) const fn has_pass_timing(&self) -> bool {
+        self.pass_timing.is_some()
     }
 
     /// How many chunks the renderer has dispatched so far.
@@ -358,7 +475,7 @@ impl GpuFrameRenderer {
     /// [`Estimator::ExitCollection`] runs on the megakernel and its live, table and
     /// tray-shadow variants, for a convex stone over an ideal surface without a
     /// light-sampling technique (`GpuTransportParams::with_estimator`); every other frame, the
-    /// bounce wavefront, the path cache's passes, a beam residual pass and every frame with a
+    /// bounce wavefront, the path cache's passes and every frame with a
     /// Tray Reflection (a collected leaf cannot follow a floor bounce) run
     /// [`Estimator::Branching`].
     pub const fn set_estimator(&mut self, estimator: Option<Estimator>) {
@@ -381,6 +498,7 @@ impl GpuFrameRenderer {
 
     /// The estimator a frame asks for: the request's own (`asked`) wins over this renderer's
     /// choice, which wins over the process default; see [`resolve_estimator`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn frame_estimator_for(&self, asked: Option<Estimator>) -> Estimator {
         resolve_estimator(
             asked,
@@ -431,20 +549,35 @@ impl GpuFrameRenderer {
                 "device cannot bind enough buffers for the wavefront pipeline; staying on \
                  the megakernel"
             );
-            self.pipeline_kind = GpuPipelineKind::Megakernel;
+            self.apply_pipeline_kind(GpuPipelineKind::Megakernel);
             return;
         }
+        self.apply_pipeline_kind(kind);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_pipeline_kind(&mut self, kind: GpuPipelineKind) {
+        if self.pipeline_kind != kind {
+            self.stream_pipeline_revision = self.stream_pipeline_revision.wrapping_add(1);
+        }
+        self.pipeline_kind = kind;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    const fn apply_pipeline_kind(&mut self, kind: GpuPipelineKind) {
         self.pipeline_kind = kind;
     }
 
     /// Builds the legacy wavefront's pipelines before immutable chunk dispatch begins. The
     /// megakernels are built per chunk by [`Self::ensure_chunk_engine`], which compiles only the
     /// engine the chunk runs.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn ensure_transport_pipeline(&mut self, class: u32) {
         if self.pipeline_kind == GpuPipelineKind::Wavefront {
+            let patch = self.kernel_patch;
             self.wavefront_pipelines
                 .entry(class)
-                .or_insert_with(|| WavefrontPipelines::new(&self.ctx.device, class));
+                .or_insert_with(|| WavefrontPipelines::new(&self.ctx.device, class, patch));
         }
     }
 
@@ -468,13 +601,13 @@ impl GpuFrameRenderer {
     /// poll timeout, a `recv_timeout` failure, or a `get_mapped_range` error -- see that
     /// function's `# Errors`) is left in wgpu's `Waiting`/`Active` map state, because that
     /// function does not unmap on failure. `Buffer::unmap` is legal in both states in
-    /// wgpu-core 30: on a `Waiting` buffer it aborts the pending map (the callback gets
+    /// wgpu-core: on a `Waiting` buffer it aborts the pending map (the callback gets
     /// `MapAborted`) and on an `Active` one it unmaps; only an `Idle` buffer is an error
     /// (`NotMapped`). The next `dispatch_chunk` that reused the slot while it is still
     /// mapped would submit a write into a mapped buffer, which panics with the exact
     /// `"transport out xyz staging (persistent)" ... still mapped` text wgpu produces
     /// for a buffer still mapped when reused. This renderer drops the slots instead of
-    /// unmapping them: dropping is legal in wgpu 30 even mid-map (the pending callback
+    /// unmapping them: dropping is legal even mid-map (the pending callback
     /// is never delivered) and immediately releases the GPU allocation.
     ///
     /// Never rebuilds the dropped slots: `self.poisoned = true` here is permanent for
@@ -519,6 +652,10 @@ impl GpuFrameRenderer {
             "the chunk ring depth can only change between pictures, with nothing pending"
         );
         let ring = usize::from(ring).clamp(DEFAULT_RING, MAX_RING);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.ring != ring {
+            self.stream_source = None;
+        }
         self.outputs.resize_with(ring, || None);
         self.pixel_outputs.resize_with(ring, || None);
         self.staging.resize_with(ring, || None);

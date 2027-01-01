@@ -41,6 +41,13 @@ use super::{CrystalDir, CrystalFrame, platelet::platelet_sample};
 use crate::optics::materials::GemMaterial;
 use glam::{Mat3, Vec3};
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`BraggStructure::kappa`] ran on this thread: the delta tracker evaluates
+    /// the per-structure constant once per segment, not once per tentative collision.
+    pub(crate) static KAPPA_EVALUATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Refractive index of the silica spheres of opal.
 pub const SILICA_INDEX: f32 = 1.45;
 /// Refractive index of the matrix between the spheres (water-filled gaps, 1.33 to 1.40).
@@ -103,10 +110,6 @@ pub fn bragg_wavelength_nm(lambda_b0_nm: f32, cos_theta: f32) -> f32 {
 /// [`MIN_SECOND_ORDER_NM`]. The orders are far apart, so the value never exceeds
 /// `1 + SECOND_ORDER_STRENGTH`; [`profile_bound`] is the tight bound.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-)]
 pub fn spectral_profile(lambda_nm: f32, lambda_b_nm: f32, purity: f32) -> f32 {
     if lambda_b_nm <= 0.0 {
         return 0.0;
@@ -118,7 +121,10 @@ pub fn spectral_profile(lambda_nm: f32, lambda_b_nm: f32, purity: f32) -> f32 {
     let mut value = gaussian(lambda_b_nm);
     let half = 0.5 * lambda_b_nm;
     if half >= MIN_SECOND_ORDER_NM {
-        value += SECOND_ORDER_STRENGTH * gaussian(half);
+        // The product is named so no fused multiply-add is formed: the WGSL twin and the
+        // pinned goldens use this exact arithmetic.
+        let second = SECOND_ORDER_STRENGTH * gaussian(half);
+        value += second;
     }
     value
 }
@@ -152,10 +158,6 @@ pub fn profile_bound(purity: f32, second_order: bool) -> f32 {
 /// one vector exponential and the second order another, only when it counts. A
 /// `lambda_b_nm` of zero or less gives eight zeros.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the pre-exponential arithmetic is the WGSL twin's, operation for operation"
-)]
 pub fn spectral_profile_x8(lambdas: &[f32; 8], lambda_b_nm: f32, purity: f32) -> [f32; 8] {
     if lambda_b_nm <= 0.0 {
         return [0.0; 8];
@@ -171,7 +173,9 @@ pub fn spectral_profile_x8(lambdas: &[f32; 8], lambda_b_nm: f32, purity: f32) ->
     if half >= MIN_SECOND_ORDER_NM {
         let second = crate::simd::exp_f32x8(exponents(half));
         for (v, s) in value.iter_mut().zip(second) {
-            *v += SECOND_ORDER_STRENGTH * s;
+            // Named product: the arithmetic is the WGSL twin's, operation for operation.
+            let weighted = SECOND_ORDER_STRENGTH * s;
+            *v += weighted;
         }
     }
     value
@@ -244,38 +248,51 @@ struct BraggStructureRaw {
     normal: Vec3,
 }
 
+impl BraggStructure {
+    /// Checks the limits [`Self::new`] clamps to, the one rule a structure read from storage
+    /// or from the wire passes (the serde decoder calls it) and a sender checks before it
+    /// ships a structure. A non-finite value fails every range.
+    ///
+    /// # Errors
+    ///
+    /// The first limit the structure breaks, as a sentence.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        // `contains` is false for NaN, so a non-finite value fails every range below.
+        if !(0.01..=5.0).contains(&self.cell_size) {
+            return Err("Bragg structure: cell_size outside 0.01..=5");
+        }
+        if !(350.0..=900.0).contains(&self.lambda_low_nm)
+            || !(350.0..=900.0).contains(&self.lambda_high_nm)
+            || self.lambda_low_nm > self.lambda_high_nm
+        {
+            return Err("Bragg structure: wavelength range outside 350..=900 nm or reversed");
+        }
+        if !(0.01..=0.3).contains(&self.purity) {
+            return Err("Bragg structure: purity outside 0.01..=0.3");
+        }
+        if !(0.0..=1.0).contains(&self.coverage) {
+            return Err("Bragg structure: coverage outside 0..=1");
+        }
+        if !(0.01..=0.95).contains(&self.peak_reflectance) {
+            return Err("Bragg structure: peak_reflectance outside 0.01..=0.95");
+        }
+        if !(0.0..=0.5).contains(&self.mosaic) {
+            return Err("Bragg structure: mosaic outside 0..=0.5");
+        }
+        let normal_length_squared = self.normal.length_squared();
+        if !(normal_length_squared == 0.0 || (normal_length_squared - 1.0).abs() < 1e-3) {
+            return Err("Bragg structure: normal is neither zero nor a unit vector");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "serde")]
 impl TryFrom<BraggStructureRaw> for BraggStructure {
     type Error = &'static str;
 
     fn try_from(raw: BraggStructureRaw) -> Result<Self, Self::Error> {
-        // `contains` is false for NaN, so a non-finite value fails every range below.
-        if !(0.01..=5.0).contains(&raw.cell_size) {
-            return Err("Bragg structure: cell_size outside 0.01..=5");
-        }
-        if !(350.0..=900.0).contains(&raw.lambda_low_nm)
-            || !(350.0..=900.0).contains(&raw.lambda_high_nm)
-            || raw.lambda_low_nm > raw.lambda_high_nm
-        {
-            return Err("Bragg structure: wavelength range outside 350..=900 nm or reversed");
-        }
-        if !(0.01..=0.3).contains(&raw.purity) {
-            return Err("Bragg structure: purity outside 0.01..=0.3");
-        }
-        if !(0.0..=1.0).contains(&raw.coverage) {
-            return Err("Bragg structure: coverage outside 0..=1");
-        }
-        if !(0.01..=0.95).contains(&raw.peak_reflectance) {
-            return Err("Bragg structure: peak_reflectance outside 0.01..=0.95");
-        }
-        if !(0.0..=0.5).contains(&raw.mosaic) {
-            return Err("Bragg structure: mosaic outside 0..=0.5");
-        }
-        let normal_length_squared = raw.normal.length_squared();
-        if !(normal_length_squared == 0.0 || (normal_length_squared - 1.0).abs() < 1e-3) {
-            return Err("Bragg structure: normal is neither zero nor a unit vector");
-        }
-        Ok(Self {
+        let structure = Self {
             seed: raw.seed,
             cell_size: raw.cell_size,
             lambda_low_nm: raw.lambda_low_nm,
@@ -286,27 +303,47 @@ impl TryFrom<BraggStructureRaw> for BraggStructure {
             mosaic: raw.mosaic,
             normal: raw.normal,
             lattice_from_world: Mat3::IDENTITY,
-        })
+        };
+        structure.validate()?;
+        Ok(structure)
     }
+}
+
+/// The values [`BraggStructure::new`] limits to the range the estimator is valid for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BraggParams {
+    /// The seed of the domain map.
+    pub seed: u32,
+    /// The cell size in model units.
+    pub cell_size: f32,
+    /// The range of normal-incidence Bragg wavelengths, nanometres.
+    pub lambda_range_nm: (f32, f32),
+    /// The relative bandwidth.
+    pub purity: f32,
+    /// The fraction of domains that reflect.
+    pub coverage: f32,
+    /// The peak reflectance of a domain.
+    pub peak_reflectance: f32,
+    /// The angular spread of the lattice normals.
+    pub mosaic: f32,
+    /// The shared lattice normal (zero for random normals).
+    pub normal: Vec3,
 }
 
 impl BraggStructure {
     /// A structure with every value limited to the range the estimator is valid for.
     #[must_use]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one argument per field of the structure, which has no builder of its own"
-    )]
-    pub fn new(
-        seed: u32,
-        cell_size: f32,
-        lambda_range_nm: (f32, f32),
-        purity: f32,
-        coverage: f32,
-        peak_reflectance: f32,
-        mosaic: f32,
-        normal: Vec3,
-    ) -> Self {
+    pub fn new(params: BraggParams) -> Self {
+        let BraggParams {
+            seed,
+            cell_size,
+            lambda_range_nm,
+            purity,
+            coverage,
+            peak_reflectance,
+            mosaic,
+            normal,
+        } = params;
         let finite = |x: f32, fallback: f32| if x.is_finite() { x } else { fallback };
         let low = finite(lambda_range_nm.0, 450.0).clamp(350.0, 900.0);
         let high = finite(lambda_range_nm.1, 650.0)
@@ -374,6 +411,8 @@ impl BraggStructure {
     /// `-ln(1 - R0) / s`.
     #[must_use]
     pub fn kappa(&self) -> f32 {
+        #[cfg(test)]
+        KAPPA_EVALUATIONS.with(|count| count.set(count.get() + 1));
         -(1.0 - self.peak_reflectance).ln() / self.cell_size
     }
 
@@ -597,16 +636,16 @@ impl StructureSpec {
                     .direction(LABRADORITE_NORMAL),
             ),
         };
-        BraggStructure::new(
-            self.seed,
-            self.size.unwrap_or_else(|| self.pattern.cell_size()),
-            (self.color_low_nm, self.color_high_nm),
-            self.purity,
-            self.coverage,
+        BraggStructure::new(BraggParams {
+            seed: self.seed,
+            cell_size: self.size.unwrap_or_else(|| self.pattern.cell_size()),
+            lambda_range_nm: (self.color_low_nm, self.color_high_nm),
+            purity: self.purity,
+            coverage: self.coverage,
             peak_reflectance,
             mosaic,
             normal,
-        )
+        })
     }
 }
 

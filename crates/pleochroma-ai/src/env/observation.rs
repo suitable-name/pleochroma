@@ -155,8 +155,8 @@ pub fn objective_coefficients(
     }
 }
 
-/// Smallest margin (degrees) a pavilion facet is kept above the critical angle by the policy
-/// projection.
+/// Historical minimum critical-angle margin in degrees. The current policy uses signed
+/// tier bounds and observes the critical angle as context.
 pub const PAVILION_CRITICAL_MARGIN_DEG: f32 = 1.0;
 /// Steepest pavilion magnitude (degrees) the policy projection allows.
 pub const PAVILION_MAX_ANGLE_DEG: f32 = MAX_SAFE_CANDIDATE_ANGLE_DEG as f32;
@@ -165,7 +165,7 @@ pub const CROWN_MIN_ANGLE_DEG: f32 = 1.0;
 /// Steepest crown magnitude (degrees) the policy projection allows.
 pub const CROWN_MAX_ANGLE_DEG: f32 = MAX_SAFE_CANDIDATE_ANGLE_DEG as f32;
 
-/// The signed `(min, max)` angle envelope the policy projection keeps a tier in.
+/// The standard signed `(min, max)` interval for one block, before tier-specific bounds.
 ///
 /// `block_type` is [`TierFeature::block_type`] (crown `+1`, pavilion `-1`, girdle `0`). The
 /// critical angle is observed as context and never alters a coordinate. Crown: `(1, MAX_SAFE)`.
@@ -184,11 +184,8 @@ pub const fn angle_envelope(block_type: f32, _critical_angle_deg: f32) -> (f32, 
 /// The `(lo, hi)` bounds on the angle MAGNITUDE the policy projection keeps a tier in, or
 /// `None` when the block has no envelope (a girdle: only the step limit applies).
 ///
-/// `lo > hi` means no candidate is reachable. The critical margin is observed but never
-/// enforced. The projection ([`GemstoneSetAttentionNetwork::project_actions`]) and
-/// [`GemstoneObservation::free_tier_mask`] both read the window from here.
-///
-/// [`GemstoneSetAttentionNetwork::project_actions`]: crate::model::GemstoneSetAttentionNetwork::project_actions
+/// The bounds describe the standard block interval. Environment observations carry the
+/// actual per-tier signed bounds in [`TierFeature`].
 #[must_use]
 pub fn magnitude_window(block_type: f32, target_critical_angle_deg: f32) -> Option<(f64, f64)> {
     let (env_lo, env_hi) = angle_envelope(block_type, target_critical_angle_deg);
@@ -201,11 +198,10 @@ pub fn magnitude_window(block_type: f32, target_critical_angle_deg: f32) -> Opti
     }
 }
 
-/// Whether the policy projection overrides this tier's action instead of using the sample.
+/// Whether the tier lies outside its standard block interval.
 ///
-/// True for a tier outside its magnitude window (the projection moves it one step toward the
-/// window whatever the policy proposed) and for a tier whose window is empty (it is frozen).
-/// A tier without an envelope, or inside its window, keeps the sampled action.
+/// The policy and environment leave an out-of-window tier at rest. The actual tier
+/// bounds and mobility for an environment observation are stored on [`TierFeature`].
 #[must_use]
 pub fn projection_overrides_tier(tier: &TierFeature, target_critical_angle_deg: f32) -> bool {
     let Some((lo, hi)) = magnitude_window(tier.block_type, target_critical_angle_deg) else {
@@ -300,7 +296,13 @@ impl TierFeature {
     /// mobility at [`MOBILITY_INDEX`], orbit harmonics, live mesh descriptors and constraints.
     #[must_use]
     pub fn to_feature_vector(&self) -> Vec<f32> {
-        let mut features = vec![
+        let mut features = Vec::with_capacity(Self::FEATURE_DIM);
+        self.append_features(&mut features);
+        features
+    }
+
+    fn append_features(&self, out: &mut Vec<f32>) {
+        out.extend_from_slice(&[
             self.angle_normalized,
             self.base_angle_deg / 90.0,
             (self.orbit_count as f32) / 32.0,
@@ -327,9 +329,8 @@ impl TierFeature {
             self.constraint_kind,
             self.relation_driven,
             self.target_driven,
-        ];
-        features.extend(self.design.to_feature_vector());
-        features
+        ]);
+        self.design.append_features(out);
     }
 }
 
@@ -384,14 +385,15 @@ pub struct GlobalFeature {
     pub crown_to_pavilion_ratio: f32,
     /// Thinnest girdle band relative to the base design's (1.0 without a girdle band).
     pub min_girdle_ratio: f32,
-    /// Best optical score achieved in current episode so far (equals the current score: the
-    /// environments only accept improvements).
+    /// Best composite loss in the current episode, in points. This equals the current score
+    /// because the environments only accept improvements.
     pub best_score_so_far: f32,
     /// Normalized step progress within episode (0.0 at start, 1.0 at limit).
     pub progress_ratio: f32,
-    /// Optical score of the base design, the score at the start of the episode (0 to 100,
-    /// lower is better). With [`Self::best_score_so_far`] it tells the policy how far the
-    /// episode has come and how much room is left; scores differ widely between designs.
+    /// Composite loss of the base design at episode start, in points. Lower is better.
+    /// Optical loss, weighted measurable yield and any configured shape penalty determine
+    /// the scale. The feature vector divides this score and [`Self::best_score_so_far`]
+    /// by 100 for scale. Values above 100 produce features above 1.
     pub base_score: f32,
     /// Task kind (`0` optimizer, `1` retarget).
     pub task_kind: f32,
@@ -464,7 +466,13 @@ impl GlobalFeature {
     /// coefficients starting at [`WEIGHT_FRACTION_INDEX`].
     #[must_use]
     pub fn to_feature_vector(&self) -> Vec<f32> {
-        let mut features = vec![
+        let mut features = Vec::with_capacity(Self::FEATURE_DIM);
+        self.append_features(&mut features);
+        features
+    }
+
+    fn append_features(&self, out: &mut Vec<f32>) {
+        out.extend_from_slice(&[
             self.refractive_index,
             self.target_refractive_index,
             self.critical_angle_deg / 90.0,
@@ -506,16 +514,15 @@ impl GlobalFeature {
             self.weight_fractions[4],
             self.weight_fractions[5],
             self.weight_fractions[6],
-        ];
-        features.extend(self.design.to_feature_vector());
-        features.extend(self.source_material.to_feature_vector());
-        features.extend(self.target_material.to_feature_vector());
-        features.extend([
+        ]);
+        self.design.append_features(out);
+        out.extend_from_slice(self.source_material.normalized());
+        out.extend_from_slice(self.target_material.normalized());
+        out.extend_from_slice(&[
             self.shape_table_available,
             self.shape_ratio_available,
             self.min_girdle_keep_ratio,
         ]);
-        features
     }
 }
 
@@ -578,12 +585,10 @@ impl GemstoneObservation {
         self.global.to_feature_vector()
     }
 
-    /// Per-tier mask of the tiers whose sampled action the environment uses: `true` for a free
-    /// tier. Not free: pinned tiers, flat and vertical tiers, and tiers the projection overrides
-    /// this step because they lie outside their angle envelope (see
-    /// [`projection_overrides_tier`]). Training masks the `false` entries out of log-prob,
-    /// entropy and the action sample, as it masks zero padding. A tier re-enters the mask once
-    /// it is inside its envelope.
+    /// Per-tier mask for samples and probability reductions.
+    ///
+    /// Environment observations mark pinned, flat, and out-of-window tiers immobile.
+    /// The historical block envelope check also covers directly assembled observations.
     #[must_use]
     pub fn free_tier_mask(&self) -> Vec<bool> {
         let crit = self.global.target_critical_angle_deg;
@@ -609,26 +614,51 @@ impl GemstoneObservation {
     /// [`ObservationError`] when the observation has more than `max_tiers` tiers (it is
     /// never silently truncated here).
     pub fn try_flatten(&self, max_tiers: usize) -> Result<Vec<f32>, ObservationError> {
+        let mut out = Vec::new();
+        self.try_flatten_into(max_tiers, &mut out)?;
+        Ok(out)
+    }
+
+    /// Writes the checked flat layout to a caller-owned buffer, reusing its capacity.
+    ///
+    /// Callers may give each retained replay or in-flight observation its own buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObservationError`] if the tiers do not fit, leaving `out` unchanged.
+    pub fn try_flatten_into(
+        &self,
+        max_tiers: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), ObservationError> {
         if !self.fits(max_tiers) {
             return Err(ObservationError {
                 tiers: self.tiers.len(),
                 max_tiers,
             });
         }
-        Ok(self.flatten(max_tiers))
+        self.flatten_into(max_tiers, out);
+        Ok(())
     }
 
     /// [`Self::try_flatten`] for a caller that has already checked [`Self::fits`]: tiers
     /// beyond `max_tiers` are dropped, so check first.
     #[must_use]
     pub fn flatten(&self, max_tiers: usize) -> Vec<f32> {
-        let mut out = Vec::with_capacity(flat_len(max_tiers));
-        out.extend(self.global_token());
-        for tier in self.tiers.iter().take(max_tiers) {
-            out.extend(tier.to_feature_vector());
-        }
-        out.resize(flat_len(max_tiers), 0.0);
+        let mut out = Vec::new();
+        self.flatten_into(max_tiers, &mut out);
         out
+    }
+
+    pub(crate) fn flatten_into(&self, max_tiers: usize, out: &mut Vec<f32>) {
+        let length = flat_len(max_tiers);
+        out.clear();
+        out.reserve(length);
+        self.global.append_features(out);
+        for tier in self.tiers.iter().take(max_tiers) {
+            tier.append_features(out);
+        }
+        out.resize(length, 0.0);
     }
 }
 

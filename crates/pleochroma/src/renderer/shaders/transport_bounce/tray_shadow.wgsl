@@ -129,7 +129,7 @@ fn tm_split_blocked(hit_point: vec3<f32>, hero_dir: vec3<f32>, dir_k: vec3<f32>)
 // Twin of the CPU's floor bounce at a miss (`handle_miss`). When the ray meets the floor:
 // the MIS weight as the ordinary escape; the (1 - F) tray share is deposited through
 // `ts_environment` (the shadow included); every deposit so far (radiance plus the staged split
-// radiance) is integrated at THIS moment's `path_pdf` / `compat` into `nee_xyz` and zeroed; the
+// radiance) is integrated at THIS moment's `RAY_PATH_PDF` / `RAY_COMPAT` into `nee_xyz` and zeroed; the
 // Stokes vectors are depolarized and scaled by F; the ray restarts along the reflection,
 // `point + reflected * 1e-4`. `path_escaped` stays false and the MIS carry stays consumed (0), so
 // the next escape takes MIS weight 1. Returns false, touching nothing, when the mirror is off or
@@ -156,22 +156,23 @@ fn tm_floor_bounce(
         let tm_light_pdf = nee_light_pdf(phase_dir_this_check, rc.studio_key_dir);
         tm_mis = balance_heuristic(phase_pdf_this_check, tm_light_pdf);
     }
+    tm_mis = nee_effective_light_mis(tm_mis, (*s).dir, rc.studio_key_dir, observer);
     let tray_weight = tm_mis * (1.0 - fh.fresnel);
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        let env = ts_environment((*s).origin, (*s).dir, (*s).lambdas[k], rc.studio_key_dir, rc.studio_fill_dir, rc.studio_sin_lp, observer);
-        (*s).radiance[k] = fma(max((*s).stokes[k].x, 0.0) * tray_weight, env, (*s).radiance[k]);
+        let env = ts_environment((*s).origin, (*s).dir, RAY_LAMBDAS[k], rc.studio_key_dir, rc.studio_fill_dir, rc.studio_sin_lp, observer);
+        RAY_RADIANCE[k] = fma(max(RAY_STOKES[k].x, 0.0) * tray_weight, env, RAY_RADIANCE[k]);
     }
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        (*s).radiance[k] = (*s).radiance[k] + (*s).split_radiance[k];
+        RAY_RADIANCE[k] = RAY_RADIANCE[k] + RAY_SPLIT_RADIANCE[k];
+        INTEGRATE_IN[k] = RAY_RADIANCE[k];
     }
-    (*s).nee_xyz = (*s).nee_xyz
-        + integrate_channels_to_xyz_family((*s).radiance, (*s).lambdas, (*s).path_pdf, (*s).compat);
+    (*s).nee_xyz = (*s).nee_xyz + integrate_channels_to_xyz_family();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        (*s).radiance[k] = 0.0;
-        (*s).split_radiance[k] = 0.0;
+        RAY_RADIANCE[k] = 0.0;
+        RAY_SPLIT_RADIANCE[k] = 0.0;
     }
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        (*s).stokes[k] = vec4<f32>(max((*s).stokes[k].x, 0.0) * fh.fresnel, 0.0, 0.0, 0.0);
+        RAY_STOKES[k] = vec4<f32>(max(RAY_STOKES[k].x, 0.0) * fh.fresnel, 0.0, 0.0, 0.0);
     }
     (*s).have_prev_plane_normal = false;
     (*s).inside_gem = false;

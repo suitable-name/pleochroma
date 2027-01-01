@@ -57,7 +57,7 @@
 //! - [`cutting_sheet`]: [`design::Design::try_cutting_sheet`] builds a
 //!   [`cutting_sheet::CuttingSheet`] from a design and its already-solved masts;
 //!   [`design::Design::facet_meets`] gives the per-facet meets and
-//!   [`cutting_sheet::diff_tiers`] the before/after diff.
+//!   [`cutting_sheet::diff_concave_tiers`] the before/after concave diff.
 //! - [`crystal_axis`]: the Crystal Axis and Second Axis of a stone, and the orientation rule a
 //!   stone is planned under.
 //! - [`meet_preservation`]: the gate that keeps a design's meets through an optimization or a
@@ -85,8 +85,8 @@ pub mod crystal_axis;
 /// The cutting sheet a design prints, and its before/after diff.
 ///
 /// [`cutting_sheet::CuttingSheet`] lists every tier in cutting order, with its angle,
-/// indices, solved mast and a printable meet instruction. [`cutting_sheet::diff_tiers`]
-/// compares two such lists.
+/// indices, solved mast and a printable meet instruction. [`cutting_sheet::diff_concave_tiers`]
+/// compares two concave tier lists.
 pub mod cutting_sheet;
 /// A design's preform plus editable cutting instructions.
 ///
@@ -161,6 +161,11 @@ pub mod rough_plan;
 /// See this module's own doc comment for the `ScaleReference`-only
 /// restriction every entry follows.
 pub mod templates;
+/// The fixture design and the native-text helpers the integration tests share.
+///
+/// Available in this crate's tests and with the `test-fixtures` feature.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_support;
 /// The real-unit binding and the figures built on it.
 ///
 /// [`yield_metrics::mm_per_unit`] binds design units to millimetres; the figures are
@@ -170,24 +175,24 @@ pub mod yield_metrics;
 pub use crystal_axis::{
     AxisPreset, ColorPreset, ColorPresetId, CrystalAxis, CrystalAxisPlan, CrystalOrientation,
     OrientationRule, OrientationRuleKind, PlanRuleOrigin, PrincipalDirection, RuleStrength,
-    color_preset, color_presets, default_rule, orientation_through_table, stone_orientation,
-    width_azimuth_deg,
+    color_presets, default_rule, orientation_through_table, stone_orientation, width_azimuth_deg,
 };
 pub use cutting_sheet::{
     ConcaveRowInfo, ConcaveTierDelta, CutSheetRow, CuttingSheet, OPTIC_AXIS_WAVELENGTH_NM,
-    SHEET_NAME_WIDTH, SheetOrientation, SheetRuleCheck, TierDelta, biaxial_axes_text,
-    diff_concave_tiers, diff_tiers, format_sheet_index, format_sheet_index_on_gear,
-    format_sheet_indices, format_sheet_indices_on_gear, optic_axis_angle_deg,
-    optic_axis_angle_from_indices,
+    SHEET_NAME_WIDTH, SheetOrientation, SheetRuleCheck, biaxial_axes_text, diff_concave_tiers,
+    format_sheet_index, format_sheet_index_on_gear, format_sheet_indices,
+    format_sheet_indices_on_gear, optic_axis_angle_deg, optic_axis_angle_from_indices,
+    same_position_set, with_typed_note,
 };
 pub use design::{
-    ConcaveFrame, ConstraintTier, CutMeet, CutMeetAnchor, CutMeets, DEFAULT_SNAP_MAX_MOVE_FRACTION,
-    Design, DesignSolveError, DesignTierCodes, EdgeAbrasionEffects, FreshDesignError,
-    FreshDesignSpec, InclusionEffects, MEET_TOLERANCE_FRACTION, MeetPickBlock, MeetPickLoss,
-    MeetPickState, MeetPlace, MeetTarget, MissingAnchor, PickCorner, PickedFacet, RenderValues,
-    ScheduleMeta, SnapMove, SnapReport, SolveMismatch, StoneRenderEffects, StructureEffects,
-    SurfaceFinish, SurfaceGrade, TargetResolveError, TierFrosting, TierId, TierLabelInfo,
-    TierMeetPick, TierMeetPickMap, TierSurface, TierTarget, compute_tier_labels,
+    AlignedMasts, ConcaveFrame, ConstraintTier, CutMeet, CutMeetAnchor, CutMeets,
+    DEFAULT_SNAP_MAX_MOVE_FRACTION, Design, DesignSolveError, DesignTierCodes, EdgeAbrasionEffects,
+    FreshDesignError, FreshDesignSpec, InclusionEffects, MEET_TOLERANCE_FRACTION, MeetPickBlock,
+    MeetPickLoss, MeetPickState, MeetPlace, MeetTarget, MissingAnchor, PickCorner, PickedFacet,
+    RenderValues, ScheduleMeta, SnapMove, SnapReport, SolveMismatch, StoneRenderEffects, StoneWalk,
+    StructureEffects, SurfaceFinish, SurfaceGrade, TargetResolveError, TierFrosting, TierId,
+    TierLabelInfo, TierMeetPick, TierMeetPickMap, TierSurface, TierTarget, compute_tier_labels,
+    display_name_for,
     girdle_level::{GIRDLE_LEVEL_TOLERANCE_FRACTION, GirdleLevel},
     is_girdle_angle, is_horizontal_angle, is_legacy_123_abc, name_indicates_pavilion,
 };
@@ -217,11 +222,10 @@ pub use optimize::{
     OptimizeConfig, OptimizeOptions, OptimizeOutcome, OptimizeResult, OrderSwap, PatternGoal,
     PatternTerm, RowSearch, SearchHooks, ShapeLimitHit, ShapeLimitKind, ShapeTarget, ShareChange,
     ShareView, ToneGoal, Zone, apply_optimize_candidate, apply_optimize_outcome,
-    apply_optimize_result, display_score, evaluate_objective, evaluate_objective_finished_under,
-    evaluate_objective_finished_under_threaded, evaluate_objective_under,
-    evaluate_objective_with_tone_finished_under_threaded, free_tier_indices,
-    free_tier_indices_with, lively_pattern_term, lively_tile_term, lively_weights, optimize_design,
-    optimize_design_with,
+    apply_optimize_result, display_score, evaluate_objective, evaluate_objective_finished,
+    evaluate_objective_finished_threaded, evaluate_objective_with_observed_tone_finished_threaded,
+    free_tier_indices, free_tier_indices_with, lively_pattern_term, lively_tile_term,
+    lively_weights, optimize_design, optimize_design_with,
 };
 pub use orbit::{OrbitUnit, expected_orbit, mirror_indices, orbit_units, rotate_indices};
 pub use preform::{MAX_CYLINDER_SIDES, MIN_CYLINDER_SIDES, PlaneSet, PreformShape, PreformSpec};

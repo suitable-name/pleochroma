@@ -3,7 +3,10 @@
 //!
 //! Layout of this module:
 //! - this file: [`ViewportState`] (what the viewport remembers), [`ViewMode`], the
-//!   camera and view operations, gesture dispatch and how a finished frame lands;
+//!   the settings and display types, and the module wiring;
+//! - `state`: the operations of [`ViewportState`] (configuration, queries, the camera and
+//!   view operations, pointer input and gesture dispatch, jobs, and how a finished frame
+//!   lands);
 //! - [`gesture`]: the touch and mouse recognizer (taps, orbit, pinch, long press);
 //! - [`transform`]: pan and zoom of the picture, and the pointer to raster-pixel maps;
 //! - [`frame`]: raster jobs and the stateful worker that plans and draws them;
@@ -25,10 +28,21 @@ pub mod manip;
 pub mod render_drag;
 pub mod render_view;
 pub mod slice;
+mod state;
 pub mod transform;
 
 #[cfg(test)]
 mod camera_view_tests;
+#[cfg(test)]
+mod drag_rules_tests;
+#[cfg(test)]
+mod gesture_tests;
+#[cfg(test)]
+mod handle_slice_tests;
+#[cfg(test)]
+mod new_design_tests;
+#[cfg(test)]
+mod solve_count_tests;
 #[cfg(test)]
 mod tests;
 
@@ -38,21 +52,17 @@ use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::Design;
 use pleochroma_editor::{
     EditorSession,
-    manipulate::{
-        ActiveDrag, HandleTarget, ScreenPoint, gesture::kind_to_int,
-        provisional::PROVISIONAL_GENERATION, text,
-    },
+    manipulate::{ActiveDrag, HandleAvailability, HandleTarget},
 };
 use pleochroma_solid::preview::{
-    CameraPose, DEFAULT_MESH_BOUNDING_RADIUS,
-    camera::{self, RESET_POSE},
-    view::{ContainFit, toggle_enlarged_panel},
+    CameraPose,
+    camera::{self, OrbitDrag, RESET_POSE},
 };
 
-use frame::{DEFAULT_MAX_EDGE, FrameKind, RasterFrame, RasterJob};
-use gesture::{Button, Context, EDGE_GUARD_PX, Gesture, GestureTracker};
+use frame::{DEFAULT_MAX_EDGE, RasterFrame};
+use gesture::{Button, GestureTracker};
 use slice::SliceTool;
-use transform::{MAX_ZOOM, ViewTransform, pixel_at};
+use transform::ViewTransform;
 
 /// How large the handles are drawn and grabbed on a compact window with large handles on.
 pub const LARGE_HANDLE_SCALE_COMPACT: f32 = 1.6;
@@ -85,13 +95,14 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
-    /// The pipeline's view-mode code (`0` Solid, `3` Diagram). The Render mode has no
-    /// raster of its own and reads as Solid.
+    /// The pipeline's view mode (`Solid`, `Diagram`). The Render mode has no raster of
+    /// its own and reads as Solid.
     #[must_use]
-    pub const fn code(self) -> u8 {
+    pub const fn pipeline_mode(self) -> pleochroma_solid::preview::ViewMode {
+        use pleochroma_solid::preview::ViewMode as Pipeline;
         match self {
-            Self::Solid | Self::Render => 0,
-            Self::Diagram => 3,
+            Self::Solid | Self::Render => Pipeline::Solid,
+            Self::Diagram => Pipeline::Diagram,
         }
     }
 
@@ -336,8 +347,10 @@ pub struct HandleOverlay {
     pub depth: (f32, f32),
     /// The index handle's tip.
     pub index: (f32, f32),
-    /// Whether the index handle exists (a tier without index positions has none).
-    pub index_visible: bool,
+    /// Which of the three are drawn: a handle that can be dragged in this view, and the one
+    /// being dragged. A facet seen head on has no depth handle, a tier without index positions
+    /// no index handle.
+    pub shown: HandleAvailability,
     /// The handle being dragged: `-1` none, `0` angle, `1` depth, `2` index.
     pub active: i32,
 }
@@ -375,10 +388,20 @@ pub struct ViewportState {
     pub handles_on: bool,
     /// The newest picture that landed (its `rgba` is emptied: the UI holds the image).
     pub frame: Option<RasterFrame>,
+    /// The diagram of the frame the newest one replaced: nothing reads it any more, so the
+    /// app hands it back to the raster worker ([`Self::take_spent_diagram`]). One slot, so
+    /// it never grows: a second spent diagram before the first was taken replaces it. The
+    /// diagram on screen is never in here.
+    pub(crate) spent_diagram: Option<pleochroma_solid::diagram2d::DiagramFrame>,
+    /// The Solid pick buffer of the frame the newest one replaced, the same one-slot outbox as
+    /// `spent_diagram` ([`Self::take_spent_pick`]): the worker fills it again for its next
+    /// Solid frame.
+    pub(crate) spent_pick: Option<pleochroma_solid::preview::PickBuffer>,
     /// A line explaining why the picture is not the design's current state.
     pub status: String,
-    /// The masts of the committed design as the newest committed frame planned them.
-    pub committed_masts: Option<Vec<SolvedTier>>,
+    /// The masts of the committed design as the newest committed frame planned them, with
+    /// the generation they were solved for.
+    pub committed_masts: Option<(u64, Vec<SolvedTier>)>,
     /// The long-press text card, if one is open.
     pub info: Option<String>,
     /// The hint line (drag feedback, Slice instructions).
@@ -393,8 +416,14 @@ pub struct ViewportState {
     pub(crate) remembered_facet: Option<u32>,
     pub(crate) remembered_generation: u64,
     pub(crate) info_facet: Option<u32>,
+    /// The orbit drag in progress: which way up the picture was at its first step.
+    pub(crate) orbit_drag: Option<OrbitDrag>,
     pub(crate) edge_guard: f32,
     pub(crate) revision: u64,
+    /// Counts the wholesale design replacements (New, Open, Load, close): every job carries
+    /// it, and the raster worker forgets the stone it drew when it changes
+    /// ([`Self::design_replaced`]).
+    pub(crate) design_epoch: u64,
 }
 
 impl Default for ViewportState {
@@ -414,6 +443,8 @@ impl Default for ViewportState {
             render_live: render_drag::LiveDrag::default(),
             handles_on: true,
             frame: None,
+            spent_diagram: None,
+            spent_pick: None,
             status: String::new(),
             committed_masts: None,
             info: None,
@@ -427,14 +458,13 @@ impl Default for ViewportState {
             remembered_facet: None,
             remembered_generation: 0,
             info_facet: None,
+            orbit_drag: None,
             edge_guard: 0.0,
             revision: 0,
+            design_epoch: 0,
         }
     }
 }
-
-// Included, not a submodule, so that `state.rs` can use the private fields.
-include!("viewport/state.rs");
 
 /// A usable display scale: finite and at least 1.
 const fn sane_scale(scale_factor: f32) -> f32 {

@@ -32,19 +32,13 @@
 //! [`FittedZoneShape::leave_one_view_out_rms`] is the root mean square over the views of those
 //! residual RMS values (mm). A large value against `rms_mm` means one view drives the fit.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "small dense numerics and index-parallel arrays read better as written"
-)]
-
 use std::{f64::consts::TAU, fmt};
 
 use glam::{DQuat, DVec3};
-use pleochroma::optics::zoning::{MAX_PRISM_SIDES, MIN_PRISM_SIDES, ZoneShape};
+use pleochroma::optics::zoning::{MAX_PRISM_SIDES, MIN_PRISM_SIDES, ZoneShape, axis_reference};
 
 use super::geometry::{
-    angle_in, axis_reference, canonical_dir, centroid, extent, least_squares, pca, rms, scatter,
-    sym_eigen3,
+    angle_in, canonical_dir, centroid, extent, least_squares, pca, rms, scatter, sym_eigen3,
 };
 use crate::rough_plan::locate::{
     LocateError, LocateOptions, LocatedPolyline, Scene, ViewPolyline, locate_polyline,
@@ -270,7 +264,8 @@ fn lovo_rms(full: &[&BoundaryPoints], fit: &FitFn<'_>, rms_of: &RmsFn<'_>) -> Op
         };
         let r = rms_of(&shape, &whole);
         if r.is_finite() {
-            sum += r * r;
+            let squared = r * r;
+            sum += squared;
             count += 1;
         }
     }
@@ -488,46 +483,114 @@ fn outer(u: DVec3, v: DVec3) -> glam::DMat3 {
     glam::DMat3::from_cols(u * v.x, u * v.y, u * v.z)
 }
 
+/// The axis of a wedge from the direction in which its two edge planes meet.
+fn wedge_axis(plane_a: &PlaneFit, plane_b: &PlaneFit) -> Result<DVec3, ZoneFitError> {
+    let cross = plane_a.normal.cross(plane_b.normal);
+    if cross.length() < 1e-3 {
+        return Err(ZoneFitError::Degenerate(
+            "the two edge planes are (nearly) parallel; give the axis",
+        ));
+    }
+    Ok(canonical_dir(cross.normalize()))
+}
+
+/// A start point on (near) the axis: least squares to both planes and to the plane through
+/// the overall centroid perpendicular to the axis.
+fn wedge_start(plane_a: &PlaneFit, plane_b: &PlaneFit, dir0: DVec3, centre: DVec3) -> DVec3 {
+    let normal_matrix = outer(plane_a.normal, plane_a.normal)
+        + outer(plane_b.normal, plane_b.normal)
+        + outer(dir0, dir0);
+    let rhs =
+        plane_a.normal * plane_a.offset + plane_b.normal * plane_b.offset + dir0 * dir0.dot(centre);
+    let det = normal_matrix.determinant();
+    if det.is_finite() && det.abs() > 1e-12 {
+        normal_matrix.inverse() * rhs
+    } else {
+        centre
+    }
+}
+
+/// The frame of a fitted wedge: its axis, a point on it, the point the edge angles are measured
+/// from and the two directions `f1`, `f2` that span the plane across the axis.
+struct EdgeFrame {
+    axis_dir: DVec3,
+    axis_point: DVec3,
+    origin: DVec3,
+    f1: DVec3,
+    f2: DVec3,
+}
+
+/// The arc `(from, span)` of the wedge between the two edges, taken as the shorter one or, with a
+/// `hint` point, the one that holds the hint.
+fn sector_arc(
+    frame: &EdgeFrame,
+    angles: [f64; 2],
+    sets: [&[DVec3]; 2],
+    hint: Option<DVec3>,
+) -> Result<(f64, f64), ZoneFitError> {
+    // The directions of the two edges (towards the side where the points lie), as angles in the
+    // reference frame of the final axis.
+    let (ref_u, ref_v) = axis_reference(frame.axis_dir);
+    let edge_angle = |theta: f64, set: &[DVec3]| -> f64 {
+        let mut along = frame.f1 * theta.cos() + frame.f2 * theta.sin();
+        let mean: f64 = set
+            .iter()
+            .map(|p| along.dot(*p - frame.origin))
+            .sum::<f64>()
+            / set.len() as f64;
+        if mean < 0.0 {
+            along = -along;
+        }
+        angle_in(along, ref_u, ref_v)
+    };
+    let (theta_a, theta_b) = (
+        edge_angle(angles[0], sets[0]),
+        edge_angle(angles[1], sets[1]),
+    );
+    let span_ab = (theta_b - theta_a).rem_euclid(TAU);
+    if !(1e-6..=TAU - 1e-6).contains(&span_ab) {
+        return Err(ZoneFitError::Degenerate("the two edges coincide"));
+    }
+    let shorter_arc = if span_ab <= std::f64::consts::PI {
+        (theta_a, span_ab)
+    } else {
+        (theta_b, TAU - span_ab)
+    };
+    Ok(hint.map_or(shorter_arc, |hint_point| {
+        let rel = hint_point - frame.axis_point;
+        let theta_hint = angle_in(rel, ref_u, ref_v);
+        if (theta_hint - theta_a).rem_euclid(TAU) <= span_ab {
+            (theta_a, span_ab)
+        } else {
+            (theta_b, TAU - span_ab)
+        }
+    }))
+}
+
 fn sector_core(
-    a: &[DVec3],
-    b: &[DVec3],
+    set_a: &[DVec3],
+    set_b: &[DVec3],
     fixed_axis: Option<DVec3>,
     hint: Option<DVec3>,
 ) -> Result<SectorFit, ZoneFitError> {
-    check_points(a, 3)?;
-    check_points(b, 3)?;
+    check_points(set_a, 3)?;
+    check_points(set_b, 3)?;
     let fixed = unit_axis(fixed_axis)?;
-    if hint.is_some_and(|h| !h.is_finite()) {
+    if hint.is_some_and(|point| !point.is_finite()) {
         return Err(ZoneFitError::BadHint);
     }
-    let pa = plane_fit(a, &Orient::Canonical)?;
-    let pb = plane_fit(b, &Orient::Canonical)?;
-    let d0 = if let Some(d) = fixed {
-        d
-    } else {
-        let cross = pa.normal.cross(pb.normal);
-        if cross.length() < 1e-3 {
-            return Err(ZoneFitError::Degenerate(
-                "the two edge planes are (nearly) parallel; give the axis",
-            ));
-        }
-        canonical_dir(cross.normalize())
+    let plane_a = plane_fit(set_a, &Orient::Canonical)?;
+    let plane_b = plane_fit(set_b, &Orient::Canonical)?;
+    let dir0 = match fixed {
+        Some(dir) => dir,
+        None => wedge_axis(&plane_a, &plane_b)?,
     };
-    let all: Vec<DVec3> = a.iter().chain(b.iter()).copied().collect();
-    let g = centroid(&all);
-    // A start point on (near) the axis: least squares to both planes and to the plane through
-    // the overall centroid perpendicular to the axis.
-    let m = outer(pa.normal, pa.normal) + outer(pb.normal, pb.normal) + outer(d0, d0);
-    let rhs = pa.normal * pa.offset + pb.normal * pb.offset + d0 * d0.dot(g);
-    let det = m.determinant();
-    let c0 = if det.is_finite() && det.abs() > 1e-12 {
-        m.inverse() * rhs
-    } else {
-        g
-    };
-    let (e1, e2) = axis_reference(d0);
+    let all: Vec<DVec3> = set_a.iter().chain(set_b.iter()).copied().collect();
+    let centre = centroid(&all);
+    let start = wedge_start(&plane_a, &plane_b, dir0, centre);
+    let (e1, e2) = axis_reference(dir0);
     let angle_of = |set: &[DVec3]| {
-        let rel = centroid(set) - c0;
+        let rel = centroid(set) - start;
         rel.dot(e2).atan2(rel.dot(e1))
     };
     let scale = extent(&all).max(1e-9);
@@ -538,7 +601,7 @@ fn sector_core(
     }
     free.push(4);
     free.push(5);
-    let base = [0.0, 0.0, 0.0, 0.0, angle_of(a), angle_of(b)];
+    let base = [0.0, 0.0, 0.0, 0.0, angle_of(set_a), angle_of(set_b)];
     let x0: Vec<f64> = free.iter().map(|&i| base[i]).collect();
     let steps: Vec<f64> = free
         .iter()
@@ -550,72 +613,54 @@ fn sector_core(
             }
         })
         .collect();
-    let expand = |x: &[f64]| -> [f64; 6] {
+    let expand = |params: &[f64]| -> [f64; 6] {
         let mut full = base;
-        for (k, &i) in free.iter().enumerate() {
-            full[i] = x[k];
+        for (slot, &index) in free.iter().enumerate() {
+            full[index] = params[slot];
         }
         full
     };
     let frame = |full: &[f64; 6]| -> (DVec3, DVec3, DVec3, DVec3) {
-        let d = (d0 + e1 * full[2] + e2 * full[3]).normalize();
-        let c = c0 + e1 * full[0] + e2 * full[1];
-        let rot = DQuat::from_rotation_arc(d0, d);
-        (d, c, rot * e1, rot * e2)
+        let dir = (dir0 + e1 * full[2] + e2 * full[3]).normalize();
+        let origin = start + e1 * full[0] + e2 * full[1];
+        let rot = DQuat::from_rotation_arc(dir0, dir);
+        (dir, origin, rot * e1, rot * e2)
     };
-    let residuals = |x: &[f64], out: &mut Vec<f64>| {
+    let residuals = |params: &[f64], out: &mut Vec<f64>| {
         out.clear();
-        let full = expand(x);
-        let (_, c, f1, f2) = frame(&full);
-        let na = f2 * full[4].cos() - f1 * full[4].sin();
-        let nb = f2 * full[5].cos() - f1 * full[5].sin();
-        for p in a {
-            out.push(na.dot(*p - c));
+        let full = expand(params);
+        let (_, origin, f1, f2) = frame(&full);
+        let normal_a = f2 * full[4].cos() - f1 * full[4].sin();
+        let normal_b = f2 * full[5].cos() - f1 * full[5].sin();
+        for point in set_a {
+            out.push(normal_a.dot(*point - origin));
         }
-        for p in b {
-            out.push(nb.dot(*p - c));
+        for point in set_b {
+            out.push(normal_b.dot(*point - origin));
         }
     };
     let sol = least_squares(&x0, all.len(), &steps, 60, &residuals);
     let full = expand(&sol.x);
-    let (d, c, f1, f2) = frame(&full);
-    if !(d.is_finite() && c.is_finite()) {
+    let (dir, origin, f1, f2) = frame(&full);
+    if !(dir.is_finite() && origin.is_finite()) {
         return Err(ZoneFitError::Degenerate("the sector fit diverged"));
     }
     let mut res = Vec::with_capacity(all.len());
     residuals(&sol.x, &mut res);
-    let axis_dir = if fixed.is_some() { d } else { canonical_dir(d) };
-    let axis_point = c + d * (g - c).dot(d);
-    // The directions of the two edges (towards the side where the points lie), as angles in the
-    // reference frame of the final axis.
-    let (u, v) = axis_reference(axis_dir);
-    let edge_angle = |theta: f64, set: &[DVec3]| -> f64 {
-        let mut along = f1 * theta.cos() + f2 * theta.sin();
-        let mean: f64 = set.iter().map(|p| along.dot(*p - c)).sum::<f64>() / set.len() as f64;
-        if mean < 0.0 {
-            along = -along;
-        }
-        angle_in(along, u, v)
-    };
-    let (theta_a, theta_b) = (edge_angle(full[4], a), edge_angle(full[5], b));
-    let span_ab = (theta_b - theta_a).rem_euclid(TAU);
-    if !(1e-6..=TAU - 1e-6).contains(&span_ab) {
-        return Err(ZoneFitError::Degenerate("the two edges coincide"));
-    }
-    let shorter_arc = if span_ab <= std::f64::consts::PI {
-        (theta_a, span_ab)
+    let axis_dir = if fixed.is_some() {
+        dir
     } else {
-        (theta_b, TAU - span_ab)
+        canonical_dir(dir)
     };
-    let (from, span) = hint.map_or(shorter_arc, |h| {
-        let rel = h - axis_point;
-        let theta_h = angle_in(rel, u, v);
-        if (theta_h - theta_a).rem_euclid(TAU) <= span_ab {
-            (theta_a, span_ab)
-        } else {
-            (theta_b, TAU - span_ab)
-        }
-    });
+    let axis_point = origin + dir * (centre - origin).dot(dir);
+    let edges = EdgeFrame {
+        axis_dir,
+        axis_point,
+        origin,
+        f1,
+        f2,
+    };
+    let (from, span) = sector_arc(&edges, [full[4], full[5]], [set_a, set_b], hint)?;
     Ok(SectorFit {
         axis_point,
         axis_dir,

@@ -1,0 +1,379 @@
+// The units of the small controls of the planner and the photo windows.
+import { RigPicker } from "../../../ui/components/locate/rig_picker.slint";
+import { NoteText, RoughPill } from "../../../ui/components/rough_planner/fields.slint";
+import { MarkToolbar } from "../../../ui/components/locate/mark_toolbar.slint";
+import { Theme } from "../../../ui/theme.slint";
+import { StepStrip } from "../../../ui/components/rough_colour/step_strip.slint";
+import { StepButtons } from "../../../ui/components/rough_colour/step_buttons.slint";
+import { ZoneEditor } from "../../../ui/components/rough_colour/zone_editor.slint";
+import { MarkTools as WizardMarkTools } from "../../../ui/components/rough_colour/mark_tools.slint";
+import { PhotoFilesRow } from "../../../ui/components/rough_colour/photo_files_row.slint";
+import { ImportSlot, ZoneListRow, ParamEditRow } from "../../../ui/components/rough_colour/types.slint";
+import { SaveNameRow } from "../../../ui/components/rough_planner/save_name_row.slint";
+import { SectionHeader } from "../../../ui/components/section_header.slint";
+import { KitButton } from "../../../ui/components/kit/kit.slint";
+import { MarkTools } from "../../../ui/components/locate/mark_tools.slint";
+import { SelectRow } from "../../../ui/components/select_row.slint";
+
+// Three rows of a list where one is chosen.
+export component SelectRowUnit inherits Window {
+    in property <int> chosen: 0;
+    in property <bool> second_enabled: true;
+    callback picked(int);
+
+    width: 300px;
+    height: 140px;
+    default-font-family: "FixedTestFont";
+
+    first := SelectRow {
+        x: 0px;
+        y: 0px;
+        width: 300px;
+        title: "View 1";
+        detail: "no photo";
+        hint: "Show the photo of this view.";
+        selected: root.chosen == 0;
+        picked => { root.picked(0); }
+    }
+    second := SelectRow {
+        x: 0px;
+        y: 44px;
+        width: 300px;
+        title: "View 2";
+        detail: "b.png";
+        hint: "Show the photo of this view.";
+        reason: "Load a rig first.";
+        enabled: root.second_enabled;
+        selected: root.chosen == 1;
+        picked => { root.picked(1); }
+    }
+    third := SelectRow {
+        x: 0px;
+        y: 88px;
+        width: 300px;
+        title: "View 3";
+        hint: "Show the photo of this view.";
+        selected: root.chosen == 2;
+        picked => { root.picked(2); }
+    }
+}
+
+// The tools above the photo of the Locate window.
+export component MarkToolsUnit inherits Window {
+    in property <bool> busy;
+    in property <string> wait;
+    in property <int> mode_index;
+    in-out property <int> zoom: 1;
+    callback mode_changed(int);
+    callback undone();
+    callback cleared();
+
+    width: 900px;
+    height: 40px;
+    default-font-family: "FixedTestFont";
+
+    MarkTools {
+        x: 0px;
+        y: 0px;
+        width: 900px;
+        view_title: "Front";
+        busy: root.busy;
+        wait: root.wait;
+        mode_index: root.mode_index;
+        zoom <=> root.zoom;
+        mode_changed(tool) => { root.mode_changed(tool); }
+        undo_click => { root.undone(); }
+        clear_view => { root.cleared(); }
+    }
+}
+
+// A foldable section's header with a button in its slot, and a second header without a hint.
+export component SectionHeaderUnit inherits Window {
+    in property <string> hint: "What the inspector holds.";
+    in property <bool> collapsed;
+    callback toggled();
+    callback slot();
+
+    width: 400px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    header := SectionHeader {
+        x: 0px;
+        y: 0px;
+        width: 400px;
+        title: "INSPECTOR";
+        hint: root.hint;
+        collapsed: root.collapsed;
+        toggled => { root.toggled(); }
+        KitButton {
+            text: "Slot";
+            hint: "A control of the slot.";
+            clicked => { root.slot(); }
+        }
+    }
+
+    plain := SectionHeader {
+        x: 0px;
+        y: 30px;
+        width: 400px;
+        title: "PLAIN";
+    }
+}
+
+// The name row of a save alone.
+export component SaveNameRowUnit inherits Window {
+    width: 400px;
+    height: 160px;
+    default-font-family: "FixedTestFont";
+
+    SaveNameRow {
+        x: 0px;
+        y: 0px;
+        width: 400px;
+    }
+}
+
+export component StepStripUnit inherits Window {
+    in property <[string]> titles;
+    in property <[bool]> step_ok;
+    in property <[string]> reasons;
+    in property <int> step;
+    in property <bool> busy;
+    callback go(int);
+    callback cancel();
+
+    width: 900px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    StepStrip {
+        x: 0px;
+        y: 0px;
+        width: 900px;
+        titles: root.titles;
+        step_ok: root.step_ok;
+        reasons: root.reasons;
+        step: root.step;
+        busy: root.busy;
+        go(i) => { root.go(i); }
+        cancel => { root.cancel(); }
+    }
+}
+
+export component StepButtonsUnit inherits Window {
+    in property <int> step;
+    in property <[bool]> step_ok;
+    in property <string> next_hint;
+    in property <bool> busy;
+    callback back();
+    callback next();
+
+    width: 500px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    StepButtons {
+        x: 0px;
+        y: 0px;
+        width: 500px;
+        step: root.step;
+        step_ok: root.step_ok;
+        next_hint: root.next_hint;
+        busy: root.busy;
+        back => { root.back(); }
+        next => { root.next(); }
+    }
+}
+
+export component ZoneEditorUnit inherits Window {
+    in property <[ZoneListRow]> zone_rows;
+    in property <[ParamEditRow]> param_rows;
+    in property <[string]> shape_names;
+    in property <bool> busy;
+    in-out property <string> softness_text;
+    in-out property <string> iterations_text;
+    callback select_zone(int);
+    callback remove_zone(int);
+    callback undo_zone_edit();
+    callback add_zone(int);
+    callback param_edited(int, string);
+    callback typed_committed();
+    callback toggle_lock(int);
+
+    width: 420px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+
+    ZoneEditor {
+        x: 0px;
+        y: 0px;
+        width: 420px;
+        zone_rows: root.zone_rows;
+        param_rows: root.param_rows;
+        shape_names: root.shape_names;
+        busy: root.busy;
+        softness_text <=> root.softness_text;
+        iterations_text <=> root.iterations_text;
+        select_zone(i) => { root.select_zone(i); }
+        remove_zone(i) => { root.remove_zone(i); }
+        undo_zone_edit => { root.undo_zone_edit(); }
+        add_zone(k) => { root.add_zone(k); }
+        param_edited(r, t) => { root.param_edited(r, t); }
+        typed_committed => { root.typed_committed(); }
+        toggle_lock(r) => { root.toggle_lock(r); }
+    }
+}
+
+export component WizardMarkToolsUnit inherits Window {
+    in property <bool> busy;
+    in-out property <bool> mark_mode;
+    callback undo();
+    callback clear();
+
+    width: 400px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    WizardMarkTools {
+        x: 0px;
+        y: 0px;
+        width: 400px;
+        busy: root.busy;
+        mark_mode <=> root.mark_mode;
+        undo => { root.undo(); }
+        clear => { root.clear(); }
+    }
+}
+
+export component PhotoFilesRowUnit inherits Window {
+    in property <ImportSlot> slot;
+    in property <bool> busy;
+    in property <length> row_width: 500px;
+    out property <length> row_height: row.height;
+    callback load(int);
+    callback clear();
+    callback clear_frames(int);
+
+    width: 500px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    row := PhotoFilesRow {
+        x: 0px;
+        y: 0px;
+        width: root.row_width;
+        slot: root.slot;
+        busy: root.busy;
+        load(kind) => { root.load(kind); }
+        clear => { root.clear(); }
+        clear_frames(kind) => { root.clear_frames(kind); }
+    }
+}
+
+// A small pill alone.
+export component RoughPillUnit inherits Window {
+    in property <bool> active;
+    in property <bool> choice;
+    in property <bool> enabled: true;
+    in property <string> reason;
+    in property <bool> field_height;
+    callback clicked();
+    out property <length> pill_height: pill.height;
+
+    width: 200px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    pill := RoughPill {
+        x: 0px;
+        y: 0px;
+        width: 120px;
+        text: "Rig";
+        hint: "Edit the rig by hand.";
+        active: root.active;
+        choice: root.choice;
+        enabled: root.enabled;
+        reason: root.reason;
+        field_height: root.field_height;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The tools above the photo of the Calibrate tab.
+export component MarkToolbarUnit inherits Window {
+    in property <bool> busy;
+    in-out property <int> mode_index;
+    in-out property <int> zoom: 1;
+    callback undo();
+    callback clear();
+
+    width: 900px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    MarkToolbar {
+        x: 0px;
+        y: 0px;
+        width: 900px;
+        view_title: "Front";
+        busy: root.busy;
+        mode_index <=> root.mode_index;
+        zoom <=> root.zoom;
+        undo => { root.undo(); }
+        clear => { root.clear(); }
+    }
+}
+
+// One note of a stone row or of the axis panel.
+export component NoteTextUnit inherits Window {
+    in property <int> level;
+    in property <string> text: "Note";
+    out property <color> ink: note.ink;
+    out property <length> note_height: note.height;
+    out property <color> danger: Theme.danger;
+    out property <color> amber: Theme.accent-amber;
+    out property <color> success: Theme.success;
+    out property <color> secondary: Theme.text-secondary;
+
+    width: 300px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    note := NoteText {
+        x: 0px;
+        y: 0px;
+        width: 300px;
+        level: root.level;
+        text: root.text;
+    }
+}
+
+export component RigPickerUnit inherits Window {
+    in property <[string]> names;
+    in property <int> index: -1;
+    in property <bool> busy;
+    in property <string> hint;
+    in property <bool> editing;
+    callback picked(int);
+    callback new_rig();
+    callback delete_rig();
+
+    width: 900px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    RigPicker {
+        x: 0px;
+        y: 0px;
+        width: 900px;
+        names: root.names;
+        index: root.index;
+        busy: root.busy;
+        hint: root.hint;
+        editing: root.editing;
+        picked(i) => { root.picked(i); }
+        new_rig => { root.new_rig(); }
+        delete_rig => { root.delete_rig(); }
+    }
+}

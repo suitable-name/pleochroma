@@ -5,22 +5,36 @@
 //! oracle step, so only a share of the visited states is labelled: one in every `label_every`.
 //! The choice is pure arithmetic on counters, so a run labels the same samples every time.
 
-/// Whether rollout slot `slot` labels its step of the global pass `pass`, for a period of
-/// `every` steps (0 = never).
-///
-/// `pass` counts the passes (one step of every slot) since the start of the run, so a slot
-/// labels exactly every `every`-th of its own steps and the slots are staggered by their index:
-/// of any `every` consecutive passes a slot labels one, and within a pass every `every`-th slot
-/// labels. Over a rollout of `q` steps a slot therefore labels ⌊q/every⌋ or ⌈q/every⌉ of them
-/// whatever the slot count, and with a period of 2 or more never two steps in a row, so no slot
-/// carries a run of expensive labelled steps while another carries none. The operands are
-/// reduced first, so a wrapped pass counter cannot overflow.
-///
-/// The slot index and the pass are each reduced modulo the period before they are added: an
-/// unreduced sum moves by `n + 1` per pass with `n` slots, so when `n + 1` is a multiple of
-/// `every` (27 slots, period 2) the same slots would label every pass.
-pub(super) const fn labels_pass(every: usize, pass: usize, slot: usize) -> bool {
-    every > 0 && (pass % every + slot % every).is_multiple_of(every)
+/// Advance a slot's phase by its own committed steps. Period zero disables labels.
+pub(super) const fn advance_phase(every: usize, phase: usize, steps: usize) -> usize {
+    if every == 0 {
+        return 0;
+    }
+    let increment = steps % every;
+    let remaining = every - phase;
+    if increment >= remaining {
+        increment - remaining
+    } else {
+        phase + increment
+    }
+}
+
+/// Initial phase, or the deterministic starting phase migrated from an old scalar pass count.
+pub(super) const fn slot_phase(every: usize, legacy_pass: usize, slot: usize) -> usize {
+    if every == 0 {
+        0
+    } else {
+        advance_phase(every, legacy_pass % every, slot)
+    }
+}
+
+pub(super) const fn labels_at_phase(every: usize, phase: usize) -> bool {
+    every != 0 && phase == 0
+}
+
+#[cfg(test)]
+const fn labels_pass(every: usize, pass: usize, slot: usize) -> bool {
+    labels_at_phase(every, slot_phase(every, pass, slot))
 }
 
 #[cfg(test)]

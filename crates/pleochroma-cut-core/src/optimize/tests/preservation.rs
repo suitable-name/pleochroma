@@ -1,5 +1,8 @@
 //! Reproduction checks of the meet-preserving projection on authored states.
-use super::fixtures::{imported_rbc, rbc_445};
+use super::{
+    fixtures::{imported_rbc, rbc_445},
+    stand_ins::{imported, meet_derived, on_each},
+};
 use crate::{
     Design, OptimizeOptions,
     design::tier_hinge_points,
@@ -37,18 +40,16 @@ fn assert_unchanged_design_validates(name: &str, design: &Design) {
 
 #[test]
 fn an_unchanged_imported_pinned_design_validates_against_its_own_capture() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    assert_unchanged_design_validates("imported RBC-445", &design);
+    on_each(imported(), imported_rbc(), |design| {
+        assert_unchanged_design_validates("imported", design);
+    });
 }
 
 #[test]
 fn an_unchanged_meet_derived_design_validates_against_its_own_capture() {
-    let Some(design) = rbc_445() else {
-        return;
-    };
-    assert_unchanged_design_validates("meet-derived RBC-445", &design);
+    on_each(meet_derived(), rbc_445(), |design| {
+        assert_unchanged_design_validates("meet-derived", design);
+    });
 }
 
 fn check_representable_motion(original: &Design) {
@@ -101,16 +102,10 @@ fn check_representable_motion(original: &Design) {
 
 #[test]
 fn imported_pinned_fixture_has_useful_persistable_feasible_motion() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    check_representable_motion(&design);
+    on_each(imported(), imported_rbc(), check_representable_motion);
 }
 
 #[test]
 fn meet_derived_fixture_has_useful_persistable_feasible_motion() {
-    let Some(design) = rbc_445() else {
-        return;
-    };
-    check_representable_motion(&design);
+    on_each(meet_derived(), rbc_445(), check_representable_motion);
 }

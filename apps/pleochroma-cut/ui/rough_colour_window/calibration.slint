@@ -1,0 +1,146 @@
+import { Theme } from "../theme.slint";
+import { ComboBox } from "std-widgets.slint";
+import { RoughPill, RoughField, ElidedText } from "../components/rough_planner/fields.slint";
+import { TipBox } from "../components/tip_box.slint";
+import { ReportRow } from "../components/locate/photo_canvas.slint";
+import { StepTitle, Rows } from "../components/rough_colour/parts.slint";
+
+export component ColourCalibrationStep inherits VerticalLayout {
+    in property <bool> busy;
+    in property <string> busy_reason;
+    in property <[string]> camera_names;
+    in-out property <int> camera_index;
+    in property <string> camera_file_path;
+    in property <string> camera_file_text;
+    in property <[string]> backlight_names;
+    in-out property <int> backlight_index;
+    in property <[string]> led_names;
+    in-out property <int> led_index;
+    in property <string> backlight_file_path;
+    in property <string> backlight_file_text;
+    in-out property <string> panel_setback_text;
+    in-out property <string> panel_size_text;
+    in property <[ReportRow]> calibration_rows;
+
+    callback camera_selected(int);
+    callback pick_camera_file();
+    callback backlight_selected(int);
+    callback led_selected(int);
+    callback pick_backlight_file();
+    callback typed_committed();
+    callback apply_calibration();
+
+    spacing: 6px;
+    StepTitle { text: "CAMERA"; }
+    TipBox {
+        hint: "How the camera's color sensitivities are known. Measured curves or a reference filter set give the most certain colors; the sRGB fallback is a rough guess.";
+        reason: root.busy ? root.busy_reason : "";
+        ComboBox {
+            min-width: 0px;
+            model: root.camera_names;
+            current-index <=> root.camera_index;
+            enabled: !root.busy;
+            accessible-label: "Camera Calibration";
+            selected(value) => { root.camera_selected(root.camera_index); }
+        }
+    }
+    if root.camera_index > 0: HorizontalLayout {
+        spacing: 6px;
+        TipBox {
+            horizontal-stretch: 1;
+            hint: root.camera_file_path;
+            ElidedText {
+                text: root.camera_file_text == "" ? "No file chosen" : root.camera_file_text;
+                font_size: 10px;
+                text_color: Theme.text-secondary;
+            }
+        }
+        RoughPill {
+            text: "Choose File...";
+            hint: "A curves file (wavelength, r, g, b) or a filter set (name, r, g, b, spectrum file per line).";
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => {
+                root.pick_camera_file();
+            }
+        }
+    }
+    Rectangle { height: 6px; }
+    StepTitle { text: "BACKLIGHT"; }
+    TipBox {
+        hint: "The spectrum of the light behind the stone: found from the white frame, a CIE LED kind, or a measured file.";
+        reason: root.busy ? root.busy_reason : "";
+        ComboBox {
+            min-width: 0px;
+            model: root.backlight_names;
+            current-index <=> root.backlight_index;
+            enabled: !root.busy;
+            accessible-label: "Backlight Source";
+            selected(value) => { root.backlight_selected(root.backlight_index); }
+        }
+    }
+    if root.backlight_index == 1: TipBox {
+        hint: "The CIE 15:2018 LED illuminant that matches your backlight.";
+        reason: root.busy ? root.busy_reason : "";
+        ComboBox {
+            min-width: 0px;
+            model: root.led_names;
+            current-index <=> root.led_index;
+            enabled: !root.busy;
+            accessible-label: "LED Kind";
+            selected(value) => { root.led_selected(root.led_index); }
+        }
+    }
+    if root.backlight_index == 2: HorizontalLayout {
+        spacing: 6px;
+        TipBox {
+            horizontal-stretch: 1;
+            hint: root.backlight_file_path;
+            ElidedText {
+                text: root.backlight_file_text == "" ? "No file chosen" : root.backlight_file_text;
+                font_size: 10px;
+                text_color: Theme.text-secondary;
+            }
+        }
+        RoughPill {
+            text: "Choose File...";
+            hint: "A table of wavelength in nm and relative power.";
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => {
+                root.pick_backlight_file();
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        RoughField {
+            label: "Panel Behind Stone (mm)";
+            hint: "How far behind the stone's center the diffuse backlight panel is.";
+            editable: !root.busy;
+            reason: root.busy_reason;
+            value <=> root.panel_setback_text;
+            committed => { root.typed_committed(); }
+        }
+        RoughField {
+            label: "Panel Size (mm)";
+            hint: "The side of the square backlight panel.";
+            editable: !root.busy;
+            reason: root.busy_reason;
+            value <=> root.panel_size_text;
+            committed => { root.typed_committed(); }
+        }
+    }
+    HorizontalLayout {
+        alignment: start;
+        RoughPill {
+            text: "Apply Calibration";
+            hint: "Build the camera response and the backlight spectrum and show how well they fit.";
+            active: true;
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => { root.apply_calibration(); }
+        }
+    }
+    Rows { rows: root.calibration_rows; }
+}

@@ -15,5 +15,18 @@ publish = { workspace = true }
 readme = "README.md"
 include = ["ui/**", "src/**", "README.md"]
 
+[dependencies]
+# Only for `rows` and `keyboard`; a build script that needs the paths does not compile it.
+slint = { workspace = true, optional = true, features = ["std", "compat-1-2"] }
+
+[dev-dependencies]
+slint = { workspace = true, features = ["std", "compat-1-2"] }
+
+[features]
+# `rows`: how an app brings a list of its window up to date.
+rows = ["dep:slint"]
+# `keyboard`: what holds the keyboard in a window.
+keyboard = ["dep:slint"]
+
 [lints]
 workspace = true

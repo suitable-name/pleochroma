@@ -5,35 +5,69 @@
 //! [`pleochroma_net::enroll::EnrollResponse`] exchange. See the `crate::enroll` module doc for
 //! why this listener cannot reach `RenderRequest` handling.
 
-use super::registry::{ClaimEvent, EnrollRegistry, ZeroizeLocal};
+use super::registry::{ClaimEvent, ClaimedEnrollment, EnrollRegistry, ZeroizeLocal};
+use crate::blocks::{
+    clock::{Clock, SystemClock},
+    deadline_stream::{TimeoutWrite, write_within},
+};
 use pleochroma_net::{
     enroll::{EnrollRequest, EnrollResponse},
-    messages::PeerRole,
+    framing::FramingError,
+    messages::{NetError, PeerRole},
+    tls::Fingerprint,
 };
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
-pub(super) type EnrollTlsStream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+/// Counts, per thread, which secret-carrying paths of this module ran, so a test can show that
+/// the server uses the wiping frame read and the borrowed-key reply write.
+#[cfg(test)]
+pub(super) mod seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static REQUESTS: Cell<usize> = const { Cell::new(0) };
+        static REPLIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_request_read_zeroizing() {
+        REQUESTS.with(|n| n.set(n.get() + 1));
+    }
+
+    pub(super) fn note_claimed_reply_written_from_the_wrapper() {
+        REPLIES.with(|n| n.set(n.get() + 1));
+    }
+
+    /// Takes the two counts: request frames read zeroizing, claimed replies written from the
+    /// key's wrapper.
+    pub(in crate::enroll) fn take() -> (usize, usize) {
+        (REQUESTS.with(Cell::take), REPLIES.with(Cell::take))
+    }
+}
+
+pub(super) type EnrollTlsStream =
+    rustls::StreamOwned<rustls::ServerConnection, crate::serve::PreHelloSocket>;
 
 /// Hard cap on the encoded size of an [`EnrollRequest`], enforced by
 /// [`handle_enroll_connection`]'s [`pleochroma_net::messages::read_message_bounded`]
 /// call. An `EnrollRequest` is at most a `Claim`'s
 /// [`pleochroma_net::token::SECRET_LEN`]-byte secret plus a handful of bytes of postcard
 /// overhead -- comfortably under 4 KiB even with slack for a generously long `--name`.
-const MAX_ENROLL_REQUEST_LEN: u32 = 4096;
+pub(in crate::enroll) const MAX_ENROLL_REQUEST_LEN: u32 = 4096;
 
 /// Completes the TLS handshake for one just-accepted enrollment connection. No client
 /// certificate is checked, unlike the render listener's `crate::serve::accept_tls`.
 ///
 /// Sets `crate::serve::HANDSHAKE_TIMEOUT` on the raw socket before `complete_io`. Without it,
 /// a peer that never finishes the handshake would pin this thread, since no client
-/// certificate is required. The timeout is left in place afterwards:
-/// [`handle_enroll_connection`] handles one request and returns, so no long-lived loop is
-/// bounded by it.
+/// certificate is required. After the handshake the read timeout is shortened to
+/// [`ENROLL_REQUEST_TIMEOUT`] ([`arm_request_timeout`]): [`handle_enroll_connection`] handles one
+/// request and returns, and an honest client sends it at once.
 pub(super) fn accept_enroll_tls(
     stream: TcpStream,
     config: &Arc<rustls::ServerConfig>,
@@ -50,28 +84,106 @@ pub(super) fn accept_enroll_tls(
         );
     }
 
-    let conn = match rustls::ServerConnection::new(Arc::clone(config)) {
-        Ok(c) => c,
+    accept_enroll_tls_on(
+        crate::serve::PreHelloSocket::within(stream, crate::serve::HANDSHAKE_TIMEOUT),
+        config,
+        peer,
+    )
+}
+
+/// [`accept_enroll_tls`] over a socket that already carries its handshake deadline (and the clock
+/// it is measured on).
+pub(in crate::enroll) fn accept_enroll_tls_on(
+    socket: crate::serve::PreHelloSocket,
+    config: &Arc<rustls::ServerConfig>,
+    peer: Option<SocketAddr>,
+) -> Option<EnrollTlsStream> {
+    let mut tls_stream = match complete_enroll_handshake(socket, config) {
+        Ok(tls_stream) => tls_stream,
         Err(e) => {
-            tracing::warn!("enrollment connection {peer:?}: could not start TLS: {e}");
+            crate::serve::pre_auth_refusals().note(
+                peer,
+                "enrollment TLS handshake failed",
+                &e.to_string(),
+            );
             return None;
         }
     };
-    let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-    // One total deadline for the whole handshake, re-armed before every read (see
-    // `crate::serve::DeadlineSocket`). This listener needs it at least as much as the render
-    // listener does: it checks no client certificate, so the TLS handshake is its whole
-    // authentication.
-    let deadline = std::time::Instant::now() + crate::serve::HANDSHAKE_TIMEOUT;
-    let handshake_result = {
-        let mut io = crate::serve::DeadlineSocket::new(&tls_stream.sock, deadline);
-        tls_stream.conn.complete_io(&mut io)
-    };
-    if let Err(e) = handshake_result {
-        tracing::warn!("enrollment connection {peer:?}: TLS handshake failed: {e}");
+    // The request phase has a budget of its own, enforced under TLS like the handshake's, and
+    // measured on the socket's clock.
+    let deadline = request_deadline(tls_stream.sock.now());
+    tls_stream.sock.set_deadline(deadline);
+    if let Err(e) = arm_request_timeout(&tls_stream.sock) {
+        tracing::debug!(
+            "enrollment connection {peer:?}: failed to set the request read timeout: {e}"
+        );
         return None;
     }
     Some(tls_stream)
+}
+
+/// Runs the TLS handshake over `socket`.
+///
+/// The deadline lives in the socket under the TLS stream (see `crate::serve::PreHelloSocket`):
+/// one total deadline for the handshake, re-armed before every socket read, so a peer that
+/// trickles bytes inside one TLS record is cut off too. This listener needs it at least as much
+/// as the render listener does: it checks no client certificate, so the TLS handshake is its
+/// whole authentication.
+///
+/// # Errors
+///
+/// The failure of the handshake (a `TimedOut` kind when the deadline passed) or of starting TLS.
+pub(in crate::enroll) fn complete_enroll_handshake(
+    socket: crate::serve::PreHelloSocket,
+    config: &Arc<rustls::ServerConfig>,
+) -> std::io::Result<EnrollTlsStream> {
+    let conn = rustls::ServerConnection::new(Arc::clone(config))
+        .map_err(|e| std::io::Error::other(format!("could not start TLS: {e}")))?;
+    let mut tls_stream = rustls::StreamOwned::new(conn, socket);
+    tls_stream.conn.complete_io(&mut tls_stream.sock)?;
+    Ok(tls_stream)
+}
+
+/// How long a peer has, after the TLS handshake, to send its request. Short on purpose: the
+/// listener asks for no client certificate, so an idle peer holds a slot for nothing.
+pub(super) const ENROLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long one reply of the listener may take to write, whole. Short on purpose, like the
+/// request phase: a peer that stops reading holds a connection slot for nothing.
+pub(super) const ENROLL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Writes one reply of the listener (`write`) under one absolute deadline for the whole reply,
+/// [`ENROLL_REPLY_TIMEOUT`] from now on `clock`. A peer that takes one byte per write bound does
+/// not keep the connection alive: the write ends `TimedOut` at the deadline.
+fn write_reply<S, T>(
+    stream: &mut S,
+    clock: &dyn Clock,
+    write: impl FnOnce(&mut dyn Write) -> T,
+) -> T
+where
+    S: Write + TimeoutWrite,
+{
+    let now = clock.now();
+    let deadline = now.checked_add(ENROLL_REPLY_TIMEOUT).unwrap_or(now);
+    write_within(
+        stream,
+        deadline,
+        clock,
+        "enrollment reply",
+        ENROLL_REPLY_TIMEOUT,
+        write,
+    )
+}
+
+/// The end of the request phase of a connection whose handshake finished at `now`.
+pub(super) fn request_deadline(now: Instant) -> Instant {
+    now + ENROLL_REQUEST_TIMEOUT
+}
+
+/// Lets a read on `sock` wait at most [`ENROLL_REQUEST_TIMEOUT`] (the handshake left it at the
+/// longer handshake timeout), so a silent peer is let go at the request deadline.
+pub(super) fn arm_request_timeout(sock: &TcpStream) -> std::io::Result<()> {
+    sock.set_read_timeout(Some(ENROLL_REQUEST_TIMEOUT))
 }
 
 /// The refusal for a monitor or admin `Issue` while remote administration is off.
@@ -144,14 +256,23 @@ fn issue_response(
     pki_dir: &Path,
     peer: Option<SocketAddr>,
 ) -> EnrollResponse {
-    if !peer.is_some_and(|p| p.ip().is_loopback()) {
-        tracing::warn!("enrollment connection {peer:?}: refused Issue from a non-loopback peer");
+    // A dual-stack listener shows an IPv4 client as an IPv4-mapped IPv6 address.
+    if !peer.is_some_and(|p| p.ip().to_canonical().is_loopback()) {
+        crate::serve::pre_auth_refusals().note(
+            peer,
+            "enrollment refused Issue",
+            "from a non-loopback peer",
+        );
         return EnrollResponse::IssueRefused {
             reason: "issuing enrollment tokens is only permitted from loopback".to_string(),
         };
     }
     if !authorised {
-        tracing::warn!("enrollment connection {peer:?}: refused Issue without the operator secret");
+        crate::serve::pre_auth_refusals().note(
+            peer,
+            "enrollment refused Issue",
+            "without the operator secret",
+        );
         return EnrollResponse::IssueRefused {
             reason: format!(
                 "issuing enrollment tokens needs the operator secret ({} in the PKI directory)",
@@ -196,35 +317,118 @@ fn issue_response(
 /// operator secret, or a `Claim` that doesn't match a pending enrollment, are NOT error
 /// returns -- all are reported to the peer as a normal [`EnrollResponse`], since none
 /// means the connection is broken.
-pub(super) fn handle_enroll_connection<S: Read + Write>(
-    mut stream: S,
+pub(super) fn handle_enroll_connection<S: Read + Write + TimeoutWrite>(
+    stream: S,
     registry: &EnrollRegistry,
     pki_dir: &Path,
     allowlist_path: Option<&Path>,
     peer: Option<SocketAddr>,
 ) -> Result<(), String> {
-    // A fresh `HANDSHAKE_TIMEOUT` budget for this phase, separate from the TLS handshake's.
-    // `DeadlineIo` only needs `S: Read`, so this works for the real TLS stream and for the
-    // in-memory duplexes of this module's tests alike.
-    let deadline = std::time::Instant::now() + crate::serve::HANDSHAKE_TIMEOUT;
-    let request: EnrollRequest = {
-        let mut guarded = crate::serve::DeadlineIo::new(&mut stream, deadline);
-        pleochroma_net::messages::read_message_bounded(&mut guarded, MAX_ENROLL_REQUEST_LEN)
-            .map_err(|e| e.to_string())?
+    handle_enroll_connection_with(
+        stream,
+        registry,
+        pki_dir,
+        allowlist_path,
+        peer,
+        &append_line,
+    )
+}
+
+/// How a claimed certificate's fingerprint is added to an allowlist: the file, the fingerprint,
+/// the label and the end of the certificate (seconds since the Unix epoch). Injected so a test can
+/// make the append fail.
+pub(super) type AppendFn = dyn Fn(&Path, &Fingerprint, &str, i64) -> Result<(), String>;
+
+/// The real append: one line in the allowlist file, with the end of the certificate.
+fn append_line(
+    path: &Path,
+    fingerprint: &Fingerprint,
+    label: &str,
+    not_after: i64,
+) -> Result<(), String> {
+    pleochroma_net::tls::append_to_allowlist_until(path, fingerprint, label, Some(not_after))
+        .map_err(|e| e.to_string())
+}
+
+/// [`handle_enroll_connection`] with the allowlist append `append` chosen.
+///
+/// # Errors
+///
+/// As [`handle_enroll_connection`].
+pub(super) fn handle_enroll_connection_with<S: Read + Write + TimeoutWrite>(
+    stream: S,
+    registry: &EnrollRegistry,
+    pki_dir: &Path,
+    allowlist_path: Option<&Path>,
+    peer: Option<SocketAddr>,
+    append: &AppendFn,
+) -> Result<(), String> {
+    handle_enroll_connection_on(
+        stream,
+        registry,
+        pki_dir,
+        allowlist_path,
+        peer,
+        append,
+        &SystemClock,
+    )
+}
+
+/// [`handle_enroll_connection_with`] with the clock the request deadline is measured on (a test
+/// moves it by hand).
+///
+/// # Errors
+///
+/// As [`handle_enroll_connection`]; a request that is not complete when the deadline passes ends
+/// as a timeout.
+pub(super) fn handle_enroll_connection_on<S: Read + Write + TimeoutWrite>(
+    mut stream: S,
+    registry: &EnrollRegistry,
+    pki_dir: &Path,
+    allowlist_path: Option<&Path>,
+    peer: Option<SocketAddr>,
+    append: &AppendFn,
+    clock: &dyn Clock,
+) -> Result<(), String> {
+    // A short budget of its own for this phase: an honest client sends its roughly 40-byte
+    // request right after the handshake. `DeadlineIo` only needs `S: Read`, so this works for
+    // the real TLS stream and for the in-memory duplexes of this module's tests alike.
+    let deadline = request_deadline(clock.now());
+    // The frame may carry the claim secret or the operator secret, so it is read into a buffer
+    // that is wiped when decoding is done (the decoded secrets are wiped below).
+    let read: Result<EnrollRequest, NetError> = {
+        let mut guarded = crate::serve::DeadlineIo::with_clock(&mut stream, deadline, clock);
+        #[cfg(test)]
+        seam::note_request_read_zeroizing();
+        pleochroma_net::messages::read_message_bounded_zeroizing(
+            &mut guarded,
+            MAX_ENROLL_REQUEST_LEN,
+        )
+    };
+    let request = match read {
+        Ok(request) => request,
+        Err(error) => {
+            refuse_oversized_request(&mut stream, &error, clock);
+            return Err(error.to_string());
+        }
     };
 
     match request {
         EnrollRequest::Issue { .. } => {
-            tracing::warn!(
-                "enrollment connection {peer:?}: refused an Issue without the operator secret"
+            crate::serve::pre_auth_refusals().note(
+                peer,
+                "enrollment refused Issue",
+                "without the operator secret",
             );
             let response = EnrollResponse::IssueRefused {
                 reason: "this listener requires the operator secret to issue a token -- update \
                          `pleochroma-worker cert issue-token`"
                     .to_string(),
             };
-            pleochroma_net::messages::write_message(&mut stream, &response)
-                .map_err(|e| e.to_string())
+            write_reply(&mut stream, clock, |mut out| {
+                pleochroma_net::messages::write_message(&mut out, &response)
+            })
+            .map_err(|e| e.to_string())
         }
         EnrollRequest::IssueAuthorized {
             name,
@@ -233,103 +437,206 @@ pub(super) fn handle_enroll_connection<S: Read + Write>(
             let authorised = registry.operator_secret_matches(&operator_secret);
             operator_secret.zeroize_local();
             let response = issue_response(&name, authorised, registry, pki_dir, peer);
-            pleochroma_net::messages::write_message(&mut stream, &response)
-                .map_err(|e| e.to_string())
+            write_reply(&mut stream, clock, |mut out| {
+                pleochroma_net::messages::write_message(&mut out, &response)
+            })
+            .map_err(|e| e.to_string())
         }
         EnrollRequest::Claim { mut secret } => {
             let claimed = registry.claim(&secret);
             secret.zeroize_local();
-
-            let response = if let Some(claimed) = claimed {
-                // The registry's own role uses the listener's allowlist; a token of another
-                // role needs the path registered for that role, else it is refused.
-                let target: Result<Option<PathBuf>, String> = if claimed.role == registry.role() {
-                    Ok(allowlist_path.map(Path::to_path_buf))
-                } else {
-                    registry
-                        .allowlist_for(claimed.role)
-                        .map(Some)
-                        .ok_or_else(|| {
-                            "no allowlist is registered for this token's role".to_string()
-                        })
-                };
-                let allowlisted = target.and_then(|path| {
-                    path.map_or(Ok(()), |path| {
-                        pleochroma_net::tls::append_to_allowlist(
-                            &path,
-                            &claimed.bundle.client_fingerprint,
-                            &claimed.name,
-                        )
-                        .map_err(|e| e.to_string())
-                    })
-                });
-                match allowlisted {
-                    Ok(()) => {
-                        registry.notify_claimed(&ClaimEvent {
-                            id: claimed.id,
-                            role: claimed.role,
-                            name: claimed.name.clone(),
-                            fingerprint: claimed.bundle.client_fingerprint,
-                            peer: peer.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
-                        });
-                        EnrollResponse::Claimed {
-                            ca_pem: claimed.bundle.ca_pem,
-                            client_cert_pem: claimed.bundle.client_cert_pem,
-                            client_key_pem: claimed.bundle.client_key_pem.to_string(),
-                        }
-                    }
-                    Err(e) => {
-                        // The certificate must not be handed out without also being
-                        // allowlisted -- an unlisted cert would just fail the render
-                        // listener's check later, confusingly far from this cause.
-                        tracing::error!(
-                            "enrollment connection {peer:?}: claim succeeded but appending to the allowlist \
-                             failed, so it is being reported as a failed claim instead: {e}"
-                        );
-                        EnrollResponse::ClaimFailed
-                    }
-                }
-            } else {
-                tracing::debug!(
-                    "enrollment connection {peer:?}: claim did not match any pending enrollment (wrong \
-                     secret, already claimed, or expired)"
-                );
-                EnrollResponse::ClaimFailed
-            };
-            pleochroma_net::messages::write_message(&mut stream, &response)
-                .map_err(|e| e.to_string())
+            answer_claim(
+                &mut stream,
+                claimed,
+                registry,
+                allowlist_path,
+                peer,
+                append,
+                clock,
+            )
         }
     }
+}
+
+/// Tells a peer why its connection ends when `error` is a request frame over
+/// [`MAX_ENROLL_REQUEST_LEN`]: an `IssueRefused` (the protocol's one reply that carries text)
+/// naming the size it claimed and the limit, written before the caller closes the connection.
+/// Any other error writes nothing. The frame's bytes were never read, so the connection cannot go
+/// on after this. A failed write is only logged: the connection is closing either way.
+fn refuse_oversized_request<W: Write + TimeoutWrite>(
+    stream: &mut W,
+    error: &NetError,
+    clock: &dyn Clock,
+) {
+    let NetError::Framing(FramingError::FrameTooLarge { len, max }) = error else {
+        return;
+    };
+    let reply = EnrollResponse::IssueRefused {
+        reason: format!(
+            "the request is {len} bytes, over the {max}-byte limit of one enrollment request"
+        ),
+    };
+    if let Err(write_error) = write_reply(stream, clock, |mut out| {
+        pleochroma_net::messages::write_message(&mut out, &reply)
+    }) {
+        tracing::debug!("could not tell the peer its request was too large: {write_error}");
+    }
+}
+
+/// Where a claimed certificate is listed: the listener's allowlist for the registry's own role,
+/// the path registered for any other role (none registered: the claim is refused). `Ok(None)`
+/// when the listener keeps no allowlist (`--trust-any-client-cert`).
+fn allowlist_target(
+    claimed: &ClaimedEnrollment,
+    registry: &EnrollRegistry,
+    allowlist_path: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if claimed.role == registry.role() {
+        Ok(allowlist_path.map(Path::to_path_buf))
+    } else {
+        registry
+            .allowlist_for(claimed.role)
+            .map(Some)
+            .ok_or_else(|| "no allowlist is registered for this token's role".to_string())
+    }
+}
+
+/// Answers a `Claim` (`claimed` is what [`EnrollRegistry::claim`] returned for its secret).
+///
+/// The allowlist line is written before the reply (the device may connect at once). The pairing
+/// counts as done only when the reply was written: then the subscribers are told. When it could
+/// not be written the allowlist line is removed again and the code is put back, so the device
+/// can try again for the rest of the code's lifetime.
+fn answer_claim<S: Write + TimeoutWrite>(
+    stream: &mut S,
+    claimed: Option<ClaimedEnrollment>,
+    registry: &EnrollRegistry,
+    allowlist_path: Option<&Path>,
+    peer: Option<SocketAddr>,
+    append: &AppendFn,
+    clock: &dyn Clock,
+) -> Result<(), String> {
+    let Some(claimed) = claimed else {
+        tracing::debug!(
+            "enrollment connection {peer:?}: claim did not match any pending enrollment (wrong \
+             secret, already claimed, or expired)"
+        );
+        return write_reply(stream, clock, |mut out| {
+            pleochroma_net::messages::write_message(&mut out, &EnrollResponse::ClaimFailed)
+        })
+        .map_err(|e| e.to_string());
+    };
+    let listed_in = match allowlist_target(&claimed, registry, allowlist_path) {
+        Ok(path) => path,
+        Err(e) => return refuse_unlisted(stream, peer, &e, clock),
+    };
+    if let Some(path) = &listed_in
+        && let Err(e) = append(
+            path,
+            &claimed.bundle.client_fingerprint,
+            &claimed.name,
+            claimed.bundle.client_not_after,
+        )
+    {
+        // A failure of this server, not of the device: the code is put back and the device can
+        // claim again.
+        let _ = refuse_unlisted(stream, peer, &e, clock);
+        let name = claimed.name.clone();
+        let kept = registry.restore(claimed);
+        tracing::warn!(
+            "enrollment connection {peer:?}: the claim of {name:?} was rolled back because the allowlist could \
+             not be written{}",
+            if kept { "; the code stays valid" } else { "" }
+        );
+        return Err(format!("could not list the certificate: {e}"));
+    }
+    // The key goes from its wiping wrapper into one wiped encode buffer; no plain copy is made.
+    #[cfg(test)]
+    seam::note_claimed_reply_written_from_the_wrapper();
+    if let Err(e) = write_reply(stream, clock, |mut out| {
+        pleochroma_net::enroll::write_claimed_reply(
+            &mut out,
+            &claimed.bundle.ca_pem,
+            &claimed.bundle.client_cert_pem,
+            &claimed.bundle.client_key_pem,
+        )
+    }) {
+        roll_back_claim(
+            registry,
+            claimed,
+            listed_in.as_deref(),
+            peer,
+            &e.to_string(),
+        );
+        return Err(e.to_string());
+    }
+    registry.notify_claimed(&ClaimEvent {
+        id: claimed.id,
+        role: claimed.role,
+        name: claimed.name.clone(),
+        fingerprint: claimed.bundle.client_fingerprint,
+        peer: peer.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
+    });
+    Ok(())
+}
+
+/// The certificate must not be handed out without also being allowlisted -- an unlisted cert
+/// would just fail the render listener's check later, confusingly far from this cause.
+fn refuse_unlisted<S: Write + TimeoutWrite>(
+    stream: &mut S,
+    peer: Option<SocketAddr>,
+    reason: &str,
+    clock: &dyn Clock,
+) -> Result<(), String> {
+    tracing::error!(
+        "enrollment connection {peer:?}: claim succeeded but listing the certificate failed, so it is \
+         being reported as a failed claim instead: {reason}"
+    );
+    write_reply(stream, clock, |mut out| {
+        pleochroma_net::messages::write_message(&mut out, &EnrollResponse::ClaimFailed)
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Undoes a claim whose reply never reached the device: the allowlist line goes away again and
+/// the code becomes claimable again.
+fn roll_back_claim(
+    registry: &EnrollRegistry,
+    claimed: ClaimedEnrollment,
+    listed_in: Option<&Path>,
+    peer: Option<SocketAddr>,
+    reason: &str,
+) {
+    if let Some(path) = listed_in
+        && let Err(e) =
+            pleochroma_net::tls::Allowlist::remove(path, &claimed.bundle.client_fingerprint)
+    {
+        tracing::error!(
+            "enrollment connection {peer:?}: could not remove the allowlist line of a pairing whose reply \
+             was not delivered ({e}); remove {} by hand",
+            claimed.name
+        );
+    }
+    let name = claimed.name.clone();
+    let kept = registry.restore(claimed);
+    tracing::warn!(
+        "enrollment connection {peer:?}: the reply to the claim of {name:?} could not be written ({reason}); the \
+         pairing was rolled back{}",
+        if kept {
+            " and the code stays valid"
+        } else {
+            ""
+        }
+    );
 }
 
 #[cfg(test)]
 mod issue_authorisation_tests {
     use super::*;
+    use crate::enroll::tests::DuplexHalf;
     use pleochroma_net::messages::{read_message, write_message};
     use std::io::Cursor;
     use zeroize::Zeroizing;
-
-    /// An in-memory connection: the request is pre-loaded, the reply collects in `output`.
-    struct Duplex {
-        input: Cursor<Vec<u8>>,
-        output: Vec<u8>,
-    }
-
-    impl Read for Duplex {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.input.read(buf)
-        }
-    }
-
-    impl Write for Duplex {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.output.write(buf)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     /// Sends one loopback `Issue` carrying `secret` through `registry`'s handler and
     /// returns the reply.
@@ -343,13 +650,10 @@ mod issue_authorisation_tests {
             },
         )
         .unwrap();
-        let mut duplex = Duplex {
-            input: Cursor::new(request),
-            output: Vec::new(),
-        };
+        let mut duplex = DuplexHalf::new(request);
         let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         handle_enroll_connection(&mut duplex, registry, Path::new("."), None, Some(peer)).unwrap();
-        read_message(&mut Cursor::new(duplex.output)).unwrap()
+        read_message(&mut Cursor::new(duplex.out)).unwrap()
     }
 
     /// Loopback alone is not authority: without the operator secret the `Issue` is refused.

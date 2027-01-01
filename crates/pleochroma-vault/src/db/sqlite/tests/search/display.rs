@@ -28,6 +28,7 @@ fn search_diagrams_display_with_count_agrees_with_the_two_separate_calls() {
             &flat_tilt_curves(*windowing),
             1,
             "test-fingerprint",
+            crate::model::tilt_curves::TILT_FIGURE_MODEL,
             db.entry_updated_at(entry_id).unwrap(),
         )
         .unwrap();
@@ -137,6 +138,50 @@ fn search_indexes_exist_and_the_planner_uses_them() {
     drop(db2);
 }
 
+/// The notes subquery of the production text predicate is answerable from the partial
+/// index `idx_angle_settings_detail_notes`, so a tier without notes costs no table row. The
+/// predicate text the search builds is forced onto that index with `INDEXED BY`: SQLite
+/// refuses to prepare it ("no query solution") unless the subquery carries the
+/// `a.notes <> ''` term that implies the index's own `WHERE`. A subquery without the term
+/// would fall back to the plain `detail_id` index and read every tier row.
+#[test]
+fn the_notes_subquery_of_the_text_search_can_use_the_partial_notes_index() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let (sql, params) = crate::db::sqlite::search::build_search_predicate(
+        "polish",
+        None,
+        None,
+        &RangeFilter::default(),
+        Some(crate::db::sqlite::tilt_curves::CurveStamp::Column),
+        DisplayFilters::default(),
+    );
+    let table = "FROM angle_settings a";
+    assert_eq!(sql.matches(table).count(), 1, "one notes subquery: {sql}");
+    let forced = sql.replace(
+        table,
+        "FROM angle_settings a INDEXED BY idx_angle_settings_detail_notes",
+    );
+    let mut stmt = db
+        .conn
+        .prepare(&forced)
+        .expect("the notes subquery must be answerable from the partial notes index");
+    let bound: Vec<&dyn rusqlite::ToSql> = params.iter().map(std::convert::AsRef::as_ref).collect();
+    let rows = stmt
+        .query_map(bound.as_slice(), |row| row.get::<_, i64>(0))
+        .expect("run the forced statement")
+        .count();
+    assert_eq!(rows, 0, "an empty library has no match");
+
+    // The control: without the term the same forced statement cannot be prepared, so the
+    // check above does bite.
+    let without_term = forced.replace("AND a.notes <> ''", "");
+    assert_ne!(without_term, forced, "the subquery carries the term");
+    assert!(
+        db.conn.prepare(&without_term).is_err(),
+        "a subquery without `notes <> ''` cannot use the partial index"
+    );
+}
+
 /// `has_concave` keys off `diagram_details.concave_tiers`: `Some(true)` keeps only
 /// designs with at least one concave tier, `Some(false)` only planar ones, `None`
 /// both. The tier's tool columns also round-trip through the angle table.
@@ -206,6 +251,4 @@ fn has_concave_filter_matches_only_designs_with_concave_tiers() {
         record.angle_settings[0].tool_line.as_deref(),
         Some("depth 0.40")
     );
-
-    let _ = std::fs::remove_file(&path);
 }

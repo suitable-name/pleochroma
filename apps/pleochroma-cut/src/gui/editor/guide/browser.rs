@@ -10,20 +10,16 @@
 
 use super::{build_design, launch, perform, progress, runtime, stage_nav};
 use crate::{
-    EditorModel, GuideModel, MainWindow, OptimizeModel, PreferencesModel, TutorialRowData,
-    TutorialsModel,
+    EditorModel, GuideModel, MainWindow, PreferencesModel, TutorialRowData, TutorialsModel,
     gui::editor::state::EditorState,
     settings::{SettingsPersister, model::AppSettings},
 };
 use pleochroma_editor::guide::{
-    BrowserRow, GuideCatalog, WELCOME_TOUR_ID, browser_rows, completed_count, progress_text,
-    record_completion, start_label, steps_text,
+    BrowserRow, GuideCatalog, TUTORIALS_OPENED, WELCOME_TOUR_ID, browser_rows, completed_count,
+    progress_text, record_completion, start_label, steps_text,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
-
-/// The event the browser reports when it opens (a tutorial may wait for it).
-const TUTORIALS_OPENED: &str = "tutorials_opened";
 
 /// One [`BrowserRow`] as the Slint row the browser draws.
 fn row_data(row: &BrowserRow) -> TutorialRowData {
@@ -61,7 +57,7 @@ fn listing(
 /// The ids of the tutorials finished so far, from the saved settings.
 fn completed_tutorials() -> BTreeSet<String> {
     SettingsPersister::installed_for_this_thread()
-        .map_or_default(|store| store.snapshot().settings.tutorials_completed)
+        .map_or_default(|store| store.read(|file| file.settings.tutorials_completed.clone()))
 }
 
 /// Fills the browser's list for `query`.
@@ -80,7 +76,7 @@ fn fill_browser(ui: &MainWindow, query: &str) {
 fn apply_finished(settings: &mut AppSettings, id: &str) {
     record_completion(&mut settings.tutorials_completed, id);
     if id == WELCOME_TOUR_ID {
-        settings.first_run_tour_done = true;
+        settings.ui_flags.first_run_tour_done = true;
     }
 }
 
@@ -99,7 +95,7 @@ fn record_finished(ui: &MainWindow, id: &str) {
 /// does this, so it never comes back on its own.
 fn welcome_seen(ui: &MainWindow) {
     if let Some(store) = SettingsPersister::installed_for_this_thread() {
-        store.update(|file| file.settings.first_run_tour_done = true);
+        store.update(|file| file.settings.ui_flags.first_run_tour_done = true);
     }
     ui.global::<PreferencesModel>()
         .set_first_run_tour_pending(false);
@@ -111,35 +107,6 @@ pub(super) fn setup(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
     setup_guide_callbacks(ui);
     setup_browser_callbacks(ui);
     setup_welcome_callbacks(ui);
-}
-
-/// The id of the Optimize lesson.
-const OPTIMIZE_LESSON_ID: &str = "optimizing-optimize";
-
-/// The title of the Optimize lesson's step that tells the learner the Keep the Design's Look
-/// switch stays off.
-const OPTIMIZE_LOOK_STEP: &str = "Look at what may change";
-
-/// Turns the Optimize tab's Keep the Design's Look switch off when the Optimize lesson reaches
-/// its step "Look at what may change", whose text says the switch stays off there (a session that
-/// started in Simple mode has it on). Any other guide or step leaves the switch as it is.
-fn lesson_keeps_look_off(ui: &MainWindow) {
-    let guide = ui.global::<GuideModel>();
-    if guide.get_guide_id().as_str() != OPTIMIZE_LESSON_ID {
-        return;
-    }
-    let Ok(at) = usize::try_from(guide.get_step_index()) else {
-        return;
-    };
-    let on_step = runtime::guide(OPTIMIZE_LESSON_ID).is_some_and(|lesson| {
-        lesson
-            .steps
-            .get(at)
-            .is_some_and(|step| step.title == OPTIMIZE_LOOK_STEP)
-    });
-    if on_step {
-        ui.global::<OptimizeModel>().set_keep_look(false);
-    }
 }
 
 /// The running guide's callbacks.
@@ -170,14 +137,24 @@ fn setup_guide_callbacks(ui: &MainWindow) {
     guide.on_step_entered(move || {
         if let Some(ui) = ui_weak.upgrade() {
             let guide = ui.global::<GuideModel>();
+            // A recipe of the step before (its delayed start, its wait for a solve, its pick
+            // timer) must not act on this one.
+            perform::cancel_run();
             runtime::enter_step(
                 guide.get_guide_id().as_str(),
                 guide.get_step_index(),
                 guide.get_revisiting(),
             );
             build_design::step_entered(&ui);
-            lesson_keeps_look_off(&ui);
+            stage_nav::apply_stage_switches(&ui);
             progress::check_now(&ui);
+            stage_nav::check_stage_alignment(&ui);
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    guide.on_shown_changed(move || {
+        if let Some(ui) = ui_weak.upgrade() {
             stage_nav::check_stage_alignment(&ui);
         }
     });
@@ -301,9 +278,30 @@ fn setup_welcome_callbacks(ui: &MainWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pleochroma_cut_ui_units::{keyboard_is_held, keys, on_ui_thread, pump};
     use pleochroma_editor::guide::{
         Goal, Guide, GuideCategory, GuideStep, NEEDS_A_DESIGN, StartingState, WORKED_EXAMPLE_ID,
     };
+    use std::sync::Arc;
+
+    #[test]
+    fn escape_closes_the_tutorial_browser() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            ui.global::<PreferencesModel>()
+                .set_first_run_tour_pending(false);
+            let tutorials = ui.global::<TutorialsModel>();
+            tutorials.set_browser_open(true);
+            pump(0);
+            assert!(keyboard_is_held(&ui));
+
+            keys(&ui, "F6");
+            assert!(tutorials.get_browser_open(), "F6 closed the browser");
+
+            keys(&ui, "Escape");
+            assert!(!tutorials.get_browser_open(), "Escape left the browser open");
+        });
+    }
 
     fn needs_a_design() -> Guide {
         Guide::new(
@@ -331,6 +329,24 @@ mod tests {
     }
 
     #[test]
+    fn the_list_reads_the_finished_ids_of_the_installed_store() {
+        assert_eq!(completed_tutorials(), BTreeSet::new());
+
+        let temp = tempfile::tempdir().unwrap();
+        let (persister, _) = SettingsPersister::load(temp.path().join("settings.toml")).unwrap();
+        let store = Arc::new(persister);
+        SettingsPersister::install_for_this_thread(&store);
+        store.update(|file| apply_finished(&mut file.settings, WORKED_EXAMPLE_ID));
+        assert_eq!(
+            completed_tutorials(),
+            BTreeSet::from([WORKED_EXAMPLE_ID.to_owned()])
+        );
+
+        drop(store);
+        assert_eq!(completed_tutorials(), BTreeSet::new());
+    }
+
+    #[test]
     fn finishing_a_guide_records_its_id_once() {
         let mut settings = AppSettings::default();
         apply_finished(&mut settings, WORKED_EXAMPLE_ID);
@@ -342,16 +358,16 @@ mod tests {
     #[test]
     fn finishing_an_ordinary_guide_leaves_the_welcome_pending() {
         let mut settings = AppSettings::default();
-        assert!(!settings.first_run_tour_done);
+        assert!(!settings.ui_flags.first_run_tour_done);
         apply_finished(&mut settings, WORKED_EXAMPLE_ID);
-        assert!(!settings.first_run_tour_done);
+        assert!(!settings.ui_flags.first_run_tour_done);
     }
 
     #[test]
     fn finishing_the_welcome_tour_counts_as_having_seen_the_welcome() {
         let mut settings = AppSettings::default();
         apply_finished(&mut settings, WELCOME_TOUR_ID);
-        assert!(settings.first_run_tour_done);
+        assert!(settings.ui_flags.first_run_tour_done);
         assert!(settings.tutorials_completed.contains(WELCOME_TOUR_ID));
     }
 

@@ -3,17 +3,19 @@
 //!
 //! Tune is the hand-driven partner of Optimize. It lists the tiers in a tuning order (pavilion
 //! main, crown main, then the other crown tiers, the other pavilion tiers and the girdle tiers;
-//! Advanced can reorder them for the session), and for the picked tier it draws a mini sweep of
+//! the cutter can reorder them for the session), and for the picked tier it draws a mini sweep of
 //! the tier's angle, offers the nudge buttons, Pair With (the Angle Sweep dialog in Two Tiers
-//! mode, prefilled), Accept, Revert This Tier and Next Tier.
+//! mode, prefilled), Accept, Revert This Tier and Next Tier. The view exists in the Advanced
+//! interface only.
 //!
-//! - [`order`] -- the tier list: which tiers, in which order, what "Next Tier" picks and the
-//!   Baseline's angle of each tier. Slint-free.
-//! - [`mini_sweep`] -- the coarse one-tier sweep: its plan, the worker thread, the cache and the
-//!   reading of a drawn sweep (best, plateau, Jump to Best). Slint-free except the thread.
-//! - [`present`] -- the rows, the chart's marks and the sentences, and the pushes into
-//!   `TuneModel`.
-//! - [`simple_mode`] -- what the Simple interface hides that keeps a value.
+//! The tier list and its order, "Next Tier", the Baseline's angles, the mini sweep's plan, cache
+//! and reading, the rows, the chart's marks and the sentences are
+//! `pleochroma_editor::tune_view`'s, which the browser uses too.
+//!
+//! - [`drive`] -- what a look of the timer does with the editor and the mini sweep.
+//! - [`mini_sweep`] -- the worker thread of the coarse one-tier sweep.
+//! - [`present`] -- the pushes into `TuneModel`.
+//! - [`rules`] -- whether the view is on screen and what to do about the small sweep.
 //! - [`actions`] -- the answers to the model's callbacks: every angle change goes through the
 //!   same edit path the tier table and the Angle Sweep dialog use, one undo step each.
 //! - [`selection`] -- the shared design-tier selection, mirrored from the editor and updated
@@ -22,75 +24,79 @@
 //! # Threads and state
 //!
 //! Everything runs on the UI thread except the mini sweep's worker, which a timer polls. The
-//! state is one [`Hub`] per window in a `thread_local!`, like the Baseline's and the Trials';
+//! state is one [`Hub`] per window in a window holder, like the Baseline's and the Trials';
 //! no borrow of it is held across a call into the editor or into Slint, except the timer's own
 //! pushes, which call nothing that comes back here.
 //!
-//! The mini sweep is drawn for a [`mini_sweep::Basis`]: the design without the picked tier's own
+//! The mini sweep is drawn for a `tune_view::Basis`: the design without the picked tier's own
 //! angle. A nudge of the picked tier keeps the chart valid (its ring moves along the line); an
 //! edit of any other tier makes it stale, and it is drawn again once the design has stayed
 //! still for [`SETTLE`]. All sweeps run under the Grading tray, never the viewport's lighting.
+//! A sweep holds a job ticket while it runs and waits while another job holds the cores. While
+//! the view cannot be seen, no sweep runs.
 
 mod actions;
+pub(in crate::gui::editor) use actions::saved_angle;
+mod drive;
 mod metrics;
 mod mini_sweep;
-mod order;
 mod present;
+mod rules;
 mod selection;
-mod simple_mode;
 #[cfg(test)]
 mod tests;
 
 use self::{
-    mini_sweep::{ANGLE_EPSILON_DEG, Basis, Cache, Job, Poll, RunHandle, jump_target},
-    order::{
-        TierInfo, apply_custom_order, baseline_angles, next_untuned, tier_infos, tuning_order,
-    },
-    present::{
-        ListInput, angle_display, chart_marks, clear_chart, figure_names, readout, title_text,
-    },
+    drive::{Seen, SweepShown},
+    rules::{Place, tune_visible},
 };
 use crate::{
-    EditorModel, MainWindow, TuneModel,
+    EditorModel, MainWindow, ParametersModel, TuneModel, ViewportModel,
     bridge::render_thread::RenderContext,
     gui::{
+        background::PolledJob,
         editor::{
             callbacks::{baseline_marker, snapshot_for_compare},
-            state::EditorState,
+            state::{EditorState, flat_tier_identity},
+            trials::window_catalogue,
         },
-        show_toast,
+        long_jobs::JobTicket,
+        model_sync::set_options,
         solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
     },
 };
-use pleochroma_cut_core::Design;
+use pleochroma_cut_core::{Design, TierId};
 use pleochroma_editor::{
-    optimize_view::default_optimize_material_ri,
-    sweep::{SweepOutcome, default_worker_count, sweepable_tiers},
+    sweep::{SweepOutcome, sweepable_tiers},
+    tune_view::{
+        ANGLE_EPSILON_DEG, Basis, Cache, ListInput, NO_TUNABLE_TIER, OPEN_DESIGN, PAIR_HEADING,
+        Refusals, SETTLE_MS, TICK_MS, TierInfo, Visibility, accepted_positions, angle_display,
+        apply_custom_order, baseline_angles, figure_names, listed_tier, move_tier, next_untuned,
+        order_ids, positions_of, step_target, tier_infos, tier_row_views, title_text,
+        tuning_order,
+    },
 };
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::{
     cell::RefCell,
     collections::BTreeSet,
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 /// How often the timer looks at the editor, the Tune view and the running mini sweep.
-const TICK: Duration = Duration::from_millis(250);
+const TICK: Duration = Duration::from_millis(TICK_MS);
 
 /// How long the design must stay still before a stale mini sweep is drawn again.
-const SETTLE: Duration = Duration::from_millis(500);
+const SETTLE: Duration = Duration::from_millis(SETTLE_MS);
 
-/// `EditorModel.inspector_tab` of the Optimize tab, which hosts the Tune view.
-const OPTIMIZE_TAB: i32 = 2;
+/// How long after a refused thread the sweep is tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 
-/// The heading of the Pair With combo.
-const PAIR_HEADING: &str = "Pair With...";
-
-thread_local! {
-    /// The window's Tune state; see the module doc comment for why it is a `thread_local!`.
-    static HUB: RefCell<Hub> = RefCell::new(Hub::new());
+crate::gui::window_local::window_local! {
+    /// The window's Tune state.
+    static HUB: Hub, holds: |hub| hub.deps.is_some();
 }
 
 /// The handles the actions and the timer need.
@@ -108,7 +114,6 @@ struct ListKey {
     generation: u64,
     /// The Baseline's epoch and whether one is held.
     baseline: (u64, bool),
-    advanced: bool,
     /// The shared selection, in design order (never a position in Tune's reordered list).
     selected: i32,
 }
@@ -121,6 +126,33 @@ struct ChartKey {
     figure: usize,
     /// The tier's angle, as a bit pattern.
     angle: u64,
+}
+
+/// The mini sweep chart on screen: what it was drawn for, and whether one is drawn at all.
+#[derive(Debug, Default)]
+struct ChartOnScreen {
+    key: Option<ChartKey>,
+    drawn: bool,
+}
+
+impl ChartOnScreen {
+    /// Whether the chart of `key` must be pushed. It counts as drawn from now on.
+    fn show(&mut self, key: ChartKey) -> bool {
+        self.drawn = true;
+        self.key.replace(key) != Some(key)
+    }
+
+    /// Whether a drawn chart must be taken away. Nothing is drawn from now on.
+    fn clear(&mut self) -> bool {
+        self.key = None;
+        std::mem::take(&mut self.drawn)
+    }
+
+    /// The sweeps were dropped: the next chart is pushed whatever its key. The old one is still
+    /// on screen.
+    const fn forget_sweeps(&mut self) {
+        self.key = None;
+    }
 }
 
 /// What the window's Tune view knows.
@@ -138,37 +170,64 @@ struct Hub {
     infos: Vec<TierInfo>,
     /// Their design positions in the order they are listed.
     order: Vec<usize>,
-    /// The order the cutter gave them (empty: the tuning order), kept for the design's session.
-    custom_order: Vec<usize>,
+    /// The order the cutter gave them, by stable tier ID (empty: the tuning order), kept for the
+    /// design's session.
+    custom_order: Vec<TierId>,
     /// The Baseline's angle of every tier of the design.
     baseline: Vec<Option<f64>>,
-    /// The tiers accepted in this session.
-    accepted: BTreeSet<usize>,
-    /// The shared editor selection, when that design tier is present in the Tune list.
+    /// The tiers accepted in this session, by stable tier ID: a reorder, a rename or a removal
+    /// elsewhere never moves a tick to another tier.
+    accepted: BTreeSet<TierId>,
+    /// The design positions of [`Hub::accepted`] in the design now; refreshed by every rebuild.
+    accepted_at: BTreeSet<usize>,
+    /// The shared editor selection, when that design tier is present in the Tune list; its
+    /// position at the last look, for drawing the list.
     selected: Option<usize>,
+    /// The picked tier by stable ID: what every action acts on.
+    picked: Option<TierId>,
     /// The other tiers Pair With offers, as the combo lists them after its heading.
-    partners: Vec<usize>,
+    partners: Vec<TierId>,
     /// The list or the selected panel has to be built again.
     dirty: bool,
     list_key: Option<ListKey>,
     // --- The mini sweep ---
     cache: Cache,
+    /// The design of the last look.
+    seen: Option<Seen>,
+    /// The basis of the picked tier for the design of the last look.
+    basis: Option<Basis>,
+    /// The sweep's state as last pushed.
+    sweep_shown: Option<SweepShown>,
+    /// How often the design was copied (tests).
+    #[cfg(test)]
+    designs_taken: u32,
+    /// How often a basis was built (tests).
+    #[cfg(test)]
+    bases_built: u32,
     /// The sweep on show (possibly stale) and what it is a sweep of.
     shown: Option<(Basis, SweepOutcome)>,
     /// Counts the sweeps shown.
     shown_version: u64,
-    run: Option<(RunHandle, Basis)>,
-    /// A basis whose sweep could not run: not tried again until the design changes.
-    failed: Option<Basis>,
-    chart_key: Option<ChartKey>,
+    /// The running sweep, its basis and the ticket that says it runs (`None` in a test, which
+    /// has no window).
+    run: Option<(PolledJob<SweepOutcome>, Basis, Option<JobTicket>)>,
+    /// The sentence of the job the sweep waits for, set at the look that was refused.
+    waits_for: Option<String>,
+    /// The bases whose sweep could not run, each with why: not tried again.
+    refused: Refusals,
+    /// When a sweep whose thread was refused may be started again.
+    retry_at: Option<Instant>,
+    /// The sentence of the refused thread, until a start succeeds.
+    no_thread: Option<String>,
+    chart: ChartOnScreen,
     /// The chart row under the pointer.
     hover: Option<usize>,
     /// Presentation only: independent of the objective, sweep basis and cache.
-    visible_metrics: metrics::Visibility,
+    visible_metrics: Visibility,
 }
 
-impl Hub {
-    fn new() -> Self {
+impl Default for Hub {
+    fn default() -> Self {
         Self {
             ui: None,
             deps: None,
@@ -181,21 +240,35 @@ impl Hub {
             custom_order: Vec::new(),
             baseline: Vec::new(),
             accepted: BTreeSet::new(),
+            accepted_at: BTreeSet::new(),
             selected: None,
+            picked: None,
             partners: Vec::new(),
             dirty: true,
             list_key: None,
             cache: Cache::default(),
+            seen: None,
+            basis: None,
+            sweep_shown: None,
+            #[cfg(test)]
+            designs_taken: 0,
+            #[cfg(test)]
+            bases_built: 0,
             shown: None,
             shown_version: 0,
             run: None,
-            failed: None,
-            chart_key: None,
+            waits_for: None,
+            refused: Refusals::default(),
+            retry_at: None,
+            no_thread: None,
+            chart: ChartOnScreen::default(),
             hover: None,
-            visible_metrics: metrics::Visibility::default(),
+            visible_metrics: Visibility::default(),
         }
     }
+}
 
+impl Hub {
     /// Another design opened: nothing of the one before applies.
     fn reset_for_design(&mut self, epoch: u64) {
         self.epoch = epoch;
@@ -204,11 +277,57 @@ impl Hub {
         self.custom_order.clear();
         self.baseline.clear();
         self.accepted.clear();
+        self.accepted_at.clear();
         self.selected = None;
+        self.picked = None;
         self.partners.clear();
         self.dirty = true;
         self.list_key = None;
+        self.seen = None;
+        self.basis = None;
         self.forget_sweeps();
+    }
+
+    /// Moves the tier at design position `at` one place in the listed order and keeps the
+    /// result by ID; `false`, and nothing changed, when it cannot move.
+    fn move_in_order(&mut self, at: usize, up: bool) -> bool {
+        let mut order = self.order.clone();
+        if !move_tier(&mut order, at, up) {
+            return false;
+        }
+        self.custom_order = order_ids(&order, &self.infos);
+        self.dirty = true;
+        true
+    }
+
+    /// The identity of the listed tier at design position `tier`, `None` when it is not listed.
+    fn identity_at(&self, tier: usize) -> Option<String> {
+        let id = self.infos.iter().find(|info| info.index == tier)?.id?;
+        Some(flat_tier_identity(self.epoch, id))
+    }
+
+    /// The identity of the tier an arrow picks from the row of `identity`: the next row in
+    /// `delta`'s direction that can be tuned.
+    fn neighbour(&self, identity: &str, delta: i32) -> Option<String> {
+        let position = self
+            .order
+            .iter()
+            .position(|&tier| self.identity_at(tier).as_deref() == Some(identity))?;
+        let target = step_target(&self.order, position, delta, &|tier| {
+            is_tunable(&self.infos, tier)
+        })?;
+        self.identity_at(target)
+    }
+
+    /// Shows or hides the curve `index`; `false` when there is no such curve. Nothing else of
+    /// the view changes.
+    fn toggle_curve(&mut self, index: i32) -> bool {
+        self.visible_metrics.toggle(index)
+    }
+
+    /// The tier of Pair With's entry `index` (after the combo's heading).
+    fn partner(&self, index: i32) -> Option<TierId> {
+        self.partners.get(usize::try_from(index).ok()?).copied()
     }
 
     /// Drops every drawn sweep and the running one.
@@ -216,8 +335,9 @@ impl Hub {
         self.cache.clear();
         self.shown = None;
         self.run = None;
-        self.failed = None;
-        self.chart_key = None;
+        self.refused.clear();
+        self.chart.forget_sweeps();
+        self.sweep_shown = None;
         self.hover = None;
     }
 
@@ -229,27 +349,22 @@ impl Hub {
         let Some(deps) = self.deps.clone() else {
             return;
         };
-        let model = ui.global::<TuneModel>();
-        if !model.get_active() || !tune_showing(&ui) {
-            // Nobody looks: the worker stops, the cache stays.
-            self.run = None;
+        if !tune_showing(&ui) {
+            self.rest();
             return;
         }
-        let advanced = model.get_advanced();
-        let (epoch, generation, has_design, design) = {
+        let materials = window_catalogue().held_revision();
+        let (epoch, generation, has_design) = {
             let Ok(state) = deps.state.try_borrow() else {
                 return;
             };
+            self.look(&state, materials);
             (
                 state.design_epoch.load(Ordering::Relaxed),
                 state.current_generation(),
                 state.has_design,
-                state.design.clone(),
             )
         };
-        if epoch != self.epoch {
-            self.reset_for_design(epoch);
-        }
         if generation != self.generation {
             self.generation = generation;
             self.changed_at = now;
@@ -258,15 +373,21 @@ impl Hub {
             epoch,
             generation,
             baseline: baseline_marker(),
-            advanced,
             selected: ui.global::<EditorModel>().get_selected_tier_index(),
         };
-        if self.dirty || self.list_key != Some(key) {
+        if (self.dirty || self.list_key != Some(key))
+            && let Some(design) = self.kept_design()
+        {
             self.rebuild(&ui, &design, has_design);
             self.list_key = Some(key);
             self.dirty = false;
         }
-        self.drive_sweep(&ui, &deps, &design, advanced, now);
+        self.drive_sweep(&ui, &deps, now);
+    }
+
+    /// Nobody looks: the worker stops and gives its ticket back, the cache stays.
+    fn rest(&mut self) {
+        self.run = None;
     }
 
     /// Builds the tier list and the selected tier's panel again.
@@ -278,15 +399,15 @@ impl Hub {
             self.order.clear();
             self.selected = None;
             self.show_selection(ui, design);
-            present::push_tiers(ui, Vec::new());
-            model.set_status_text("Open a design to tune it.".into());
+            present::push_tiers(ui, self.epoch, Vec::new());
+            model.set_status_text(OPEN_DESIGN.into());
             return;
         }
         self.infos = tier_infos(design);
+        self.accepted_at = accepted_positions(&self.accepted, design);
         let default_order = tuning_order(&self.infos);
-        self.order = apply_custom_order(&default_order, &self.custom_order);
-        let order_changed = self.order != default_order;
-        let selected = selection::listed_tier(
+        self.order = apply_custom_order(&default_order, &positions_of(&self.custom_order, design));
+        let selected = listed_tier(
             &self.infos,
             ui.global::<EditorModel>().get_selected_tier_index(),
         );
@@ -300,28 +421,21 @@ impl Hub {
         );
         present::push_tiers(
             ui,
-            present::tier_rows(&ListInput {
+            self.epoch,
+            tier_row_views(&ListInput {
                 infos: &self.infos,
                 order: &self.order,
                 baseline: &self.baseline,
-                accepted: &self.accepted,
+                accepted: &self.accepted_at,
                 selected: self.selected,
-                reorderable: model.get_advanced(),
             }),
         );
         let status = if self.infos.iter().any(TierInfo::tunable) {
             ""
         } else {
-            "No tier of this design has an angle that can be tuned."
+            NO_TUNABLE_TIER
         };
         model.set_status_text(status.into());
-        model.set_hidden_in_use(
-            self.visible_metrics != metrics::Visibility::default()
-                || simple_mode::settings_in_use(
-                    order_changed,
-                    usize::try_from(model.get_figure_index()).unwrap_or(0),
-                ),
-        );
         self.show_selection(ui, design);
     }
 
@@ -339,8 +453,10 @@ impl Hub {
             model.set_can_accept(false);
             model.set_can_revert(false);
             model.set_can_next(false);
+            self.picked = None;
+            model.set_tier_id("".into());
             self.partners.clear();
-            model.set_pair_names(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+            set_options(&model.get_pair_names(), &[], |new| model.set_pair_names(new));
             return;
         };
         let angle = design
@@ -359,17 +475,26 @@ impl Hub {
                 &self.order,
                 self.selected,
                 &|tier| is_tunable(infos, tier),
-                &self.accepted,
+                &self.accepted_at,
             )
             .is_some(),
         );
         let selected = info.index;
-        self.partners = sweepable_tiers(design)
+        self.picked = design.tier_id_at(selected);
+        model.set_tier_id(
+            self.picked
+                .map_or_else(Default::default, |id| flat_tier_identity(self.epoch, id))
+                .into(),
+        );
+        // A tier without an ID is in neither list, so an entry and its partner keep one place.
+        let others: Vec<(usize, TierId)> = sweepable_tiers(design)
             .into_iter()
             .filter(|&tier| tier != selected)
+            .filter_map(|tier| Some((tier, design.tier_id_at(tier)?)))
             .collect();
+        self.partners = others.iter().map(|&(_, id)| id).collect();
         let mut names = vec![SharedString::from(PAIR_HEADING)];
-        names.extend(self.partners.iter().map(|&tier| {
+        names.extend(others.iter().map(|&(tier, _)| {
             self.infos
                 .iter()
                 .find(|other| other.index == tier)
@@ -384,167 +509,24 @@ impl Hub {
                     },
                 )
         }));
-        model.set_pair_names(ModelRc::new(VecModel::from(names)));
+        set_options(&model.get_pair_names(), &names, |new| model.set_pair_names(new));
         model.set_pair_index(0);
     }
+}
 
-    /// Polls the running mini sweep, starts one when the picked tier needs it and shows what
-    /// there is: the chart, its marks and the sweep's state.
-    fn drive_sweep(
-        &mut self,
-        ui: &MainWindow,
-        deps: &Deps,
-        design: &Design,
-        advanced: bool,
-        now: Instant,
-    ) {
-        let model = ui.global::<TuneModel>();
-        let tier = self
-            .selected
-            .filter(|&tier| advanced && is_tunable(&self.infos, tier));
-        let Some(tier) = tier else {
-            self.run = None;
-            self.shown = None;
-            model.set_sweep_state(0);
-            model.set_sweep_stale(false);
-            model.set_can_jump(false);
-            if self.chart_key.take().is_some() || !model.get_chart_commands().is_empty() {
-                clear_chart(ui, self.visible_metrics);
-            }
-            return;
-        };
-        let basis = Basis::of(design, self.epoch, tier);
-        let progress = self.poll_run(ui);
-        if self.shown.as_ref().map(|(shown, _)| shown) != Some(&basis)
-            && let Some(outcome) = self.cache.get(&basis).cloned()
-        {
-            self.shown = Some((basis.clone(), outcome));
-            self.shown_version += 1;
-        }
-        let fresh = self
-            .shown
-            .as_ref()
-            .is_some_and(|(shown, _)| *shown == basis);
-        let running = self.run.as_ref().is_some_and(|(_, run)| *run == basis);
-        if !fresh && !running && self.failed.as_ref() != Some(&basis) {
-            // A stale chart waits for the design to settle; no chart at all starts at once.
-            let waiting = self.shown.is_some() && now.duration_since(self.changed_at) < SETTLE;
-            if !waiting {
-                self.start_sweep(ui, deps, design, &basis);
-            }
-        }
-        self.show_sweep(ui, design, tier, fresh, progress);
-    }
+/// The line over the chart: why this basis has no sweep, else which run it waits for, else why
+/// no thread could be started; empty when none of these holds.
+fn note_text<'a>(
+    refused: Option<&'a str>,
+    waits_for: Option<&'a str>,
+    no_thread: Option<&'a str>,
+) -> &'a str {
+    refused.or(waits_for).or(no_thread).unwrap_or("")
+}
 
-    /// Looks at the running sweep: its progress, or its outcome, which goes to the cache. Only
-    /// a sweep of the basis now is shown; another one waits in the cache.
-    fn poll_run(&mut self, ui: &MainWindow) -> f32 {
-        let polled = self
-            .run
-            .as_mut()
-            .map(|(run, basis)| (run.poll(), basis.clone(), run.total()));
-        match polled {
-            None => 0.0,
-            Some((Poll::Running { done }, _, total)) => done as f32 / total.max(1) as f32,
-            Some((Poll::Finished(outcome), basis, _)) => {
-                self.run = None;
-                if !outcome.cancelled {
-                    self.cache.put(basis, *outcome);
-                }
-                1.0
-            }
-            Some((Poll::Died, basis, _)) => {
-                self.run = None;
-                self.failed = Some(basis);
-                show_toast(ui, "The sweep stopped unexpectedly.", "error");
-                0.0
-            }
-        }
-    }
-
-    /// Starts the mini sweep of `basis` on a worker thread.
-    fn start_sweep(&mut self, ui: &MainWindow, deps: &Deps, design: &Design, basis: &Basis) {
-        let plan = match mini_sweep::plan(design, basis.tier) {
-            Ok(plan) => plan,
-            Err(_refused) => {
-                self.failed = Some(basis.clone());
-                return;
-            }
-        };
-        let custom_materials = deps
-            .render_ctx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .custom_materials
-            .as_ref()
-            .clone();
-        // A design that names no material is scored at its own refractive index, not as
-        // diamond -- the same defaulting Optimize and the Angle Sweep do.
-        let mut material = design.material.clone();
-        let _ = default_optimize_material_ri(design, &mut material, &custom_materials);
-        let job = Job {
-            design: design.clone(),
-            plan,
-            material,
-            custom_materials,
-            // The window keeps its cores: half of what a dialog sweep takes.
-            workers: (default_worker_count() / 2).max(1),
-        };
-        match mini_sweep::start(job) {
-            Ok(handle) => self.run = Some((handle, basis.clone())),
-            Err(message) => {
-                self.failed = Some(basis.clone());
-                show_toast(ui, &message, "error");
-            }
-        }
-    }
-
-    /// Pushes the sweep's state and, when it changed, the chart.
-    fn show_sweep(
-        &mut self,
-        ui: &MainWindow,
-        design: &Design,
-        tier: usize,
-        fresh: bool,
-        progress: f32,
-    ) {
-        let model = ui.global::<TuneModel>();
-        let figure = usize::try_from(model.get_figure_index())
-            .unwrap_or(0)
-            .min(mini_sweep::FIGURES.len() - 1);
-        let current = design.tiers.get(tier).map_or(0.0, |found| found.angle_deg);
-        let Some((_, outcome)) = &self.shown else {
-            let drawing = self.run.is_some();
-            model.set_sweep_state(i32::from(drawing));
-            model.set_sweep_progress(progress);
-            model.set_sweep_stale(false);
-            model.set_can_jump(false);
-            if self.chart_key.take().is_some() || !model.get_chart_commands().is_empty() {
-                clear_chart(ui, self.visible_metrics);
-            }
-            return;
-        };
-        let valid = outcome.valid_count() > 0;
-        model.set_sweep_state(if valid { 2 } else { 3 });
-        model.set_sweep_progress(progress);
-        model.set_sweep_stale(!fresh);
-        model.set_can_jump(fresh && jump_target(&outcome.rows, figure, current).is_some());
-        let key = ChartKey {
-            version: self.shown_version,
-            figure,
-            angle: current.to_bits(),
-        };
-        if self.chart_key != Some(key) {
-            self.chart_key = Some(key);
-            self.hover = None;
-            present::push_chart(ui, &chart_marks(&outcome.rows, figure, current));
-            metrics::push(ui, &outcome.rows, self.visible_metrics);
-            model.set_hover_x(-1.0);
-            model.set_readout_text(
-                readout(&outcome.rows, figure, None, self.visible_metrics).into(),
-            );
-        }
-    }
+/// Whether a sweep may be started at `now` after the refusal that set `retry_at`.
+fn may_try_again(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_none_or(|at| now >= at)
 }
 
 /// Whether `tier` is a listed tier the cutter can tune.
@@ -554,16 +536,26 @@ fn is_tunable(infos: &[TierInfo], tier: usize) -> bool {
         .any(|info| info.index == tier && info.tunable())
 }
 
-/// Whether the Tune view is on screen: the Optimize tab is selected and not collapsed.
+/// Whether the Tune view is on screen; see [`tune_visible`].
 fn tune_showing(ui: &MainWindow) -> bool {
     let editor = ui.global::<EditorModel>();
-    editor.get_inspector_tab() == OPTIMIZE_TAB && !editor.get_inspector_collapsed()
+    let parameters = ui.global::<ParametersModel>();
+    tune_visible(Place {
+        chosen: ui.global::<TuneModel>().get_chosen(),
+        active_tab: ui.get_active_tab(),
+        pane_shown: editor.get_pane_shown(),
+        panel_open: parameters.get_open(),
+        inspector_tab: editor.get_inspector_tab(),
+        collapsed: editor.get_inspector_collapsed(),
+        panel_tab: parameters.get_panel_tab(),
+        view_owner: ui.global::<ViewportModel>().get_view_owner(),
+    })
 }
 
 /// Runs `action` on the hub; `None` when the hub is borrowed (a callback of ours pumped the
 /// event loop).
 fn with_hub<R>(action: impl FnOnce(&mut Hub) -> R) -> Option<R> {
-    HUB.with(|cell| cell.try_borrow_mut().ok().map(|mut hub| action(&mut hub)))
+    HUB.try_with_mut(action)
 }
 
 /// The timer's callback, and the actions' way to show what they changed at once.
@@ -595,7 +587,7 @@ pub(super) fn setup_tune(
     solid_last_solved: &SolidLastSolved,
 ) {
     let _ = with_hub(|hub| {
-        *hub = Hub::new();
+        *hub = Hub::default();
         hub.ui = Some(ui.as_weak());
         hub.deps = Some(Rc::new(Deps {
             state: Rc::clone(state),
@@ -606,13 +598,9 @@ pub(super) fn setup_tune(
         hub.timer.start(TimerMode::Repeated, TICK, tick_now);
     });
     let model = ui.global::<TuneModel>();
-    model.set_figure_names(ModelRc::new(VecModel::from(figure_names())));
-    metrics::push(ui, &[], metrics::Visibility::default());
+    let names: Vec<SharedString> = figure_names().into_iter().map(SharedString::from).collect();
+    model.set_figure_names(ModelRc::new(VecModel::from(names)));
+    metrics::push(ui, &[], Visibility::default());
     actions::wire(ui);
 }
 
-/// Lets go of the window's Tune state (timer, the running sweep, the cache). See
-/// `gui::window_release`.
-pub(super) fn release_window_state() {
-    let _ = with_hub(|hub| *hub = Hub::new());
-}

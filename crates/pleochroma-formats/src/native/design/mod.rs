@@ -15,30 +15,48 @@ mod base64;
 mod codec;
 mod effects_tables;
 mod meta;
+mod names;
 mod numbers;
 mod path;
 mod schema;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_attachment_names;
+#[cfg(test)]
 mod tests_effects;
 #[cfg(test)]
+mod tests_file_edges;
+#[cfg(test)]
+mod tests_index_offset;
+#[cfg(test)]
+mod tests_leaves;
+#[cfg(test)]
 mod tests_meta;
+#[cfg(test)]
+mod tests_ri_range;
+#[cfg(test)]
+mod tests_table_numbers;
 
 pub use attachment::{
-    AttachmentBlob, AttachmentProblem, AttachmentRole, AttachmentTable, AttachmentsError,
-    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS,
-    attachment_blobs, attachment_tables, is_extraction_safe_name, mime_type_for_name,
-    validate_attachments,
+    AttachmentBlob, AttachmentExtensions, AttachmentProblem, AttachmentRole, AttachmentTable,
+    AttachmentsError, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_NAME_BYTES,
+    MAX_ATTACHMENTS, MAX_DESIGN_TEXT_BYTES, attachment_blobs, attachment_tables,
+    mime_type_for_name, validate_attachments,
 };
 pub use codec::{
-    DesignFileError, FileKind, check_header, detect_kind, parse, parse_structure, parse_verified,
-    to_string, validate, validate_extras,
+    DesignFileError, FileKind, check_header, detect_kind, detect_kind_of_head, parse,
+    parse_structure, parse_verified, to_string, to_string_as_read, validate, validate_extras,
+    validate_without_attachments,
 };
 pub use effects_tables::{InclusionEffectsTable, StructureEffectsTable};
 pub use meta::{
     DesignMetadata, MAX_META_TAG_BYTES, MAX_META_TAGS, MAX_META_TEXT_BYTES, RiRangeChoice,
     is_iso8601_utc, is_uuid,
+};
+pub use names::{
+    MAX_FILE_STEM_CHARS, extraction_safe_name, is_reserved_device_name, make_names_writable,
+    portable_file_stem,
 };
 pub use path::{
     DESIGN_ACCEPT, DESIGN_EXTENSION, DESIGN_EXTENSION_DOTTED, DESIGN_FILE_DESCRIPTION,

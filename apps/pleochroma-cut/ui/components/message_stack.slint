@@ -1,0 +1,31 @@
+import { MessageModel } from "../models/messages.slint";
+import { Theme } from "../theme.slint";
+import { Toast } from "toast.slint";
+
+export component MessageStack inherits Rectangle {
+    in property <length> cap_width;
+    visible: MessageModel.visible;
+    width: root.cap_width;
+    height: stack.preferred-height;
+
+    stack := VerticalLayout {
+        spacing: 6px;
+        for row in MessageModel.rows: HorizontalLayout {
+            alignment: center;
+            Toast {
+                text: row.text;
+                toast_type: row.kind;
+                is_visible: true;
+                cap_width: root.cap_width;
+                init => { MessageModel.drawn(row.id); }
+                dismiss => { MessageModel.dismiss(row.id); }
+            }
+        }
+        if MessageModel.more > 0: Text {
+            text: MessageModel.more == 1 ? "1 more message" : "\{MessageModel.more} more messages";
+            font-size: 11px;
+            color: Theme.text-secondary;
+            horizontal-alignment: center;
+        }
+    }
+}

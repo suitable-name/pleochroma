@@ -1,5 +1,6 @@
 import { Theme } from "../../theme.slint";
 import { CmChip } from "../../models/cutting_mode.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The indices of a step as big chips, each a tick box: a click ticks the index off (or takes the
 // tick back). A ticked chip is green with a check mark.
@@ -10,9 +11,14 @@ import { CmChip } from "../../models/cutting_mode.slint";
 // (the page scrolls).
 export component CmChips inherits Rectangle {
     in property <[CmChip]> chips;
+    // The chip the screen's keyboard cycle rests on (`CuttingModeModel.focused_chip`), -1 or out
+    // of range for none: it gets a ring.
+    in property <int> focus_chip: -1;
 
     // A click on chip `i`.
     callback toggled(int);
+    // The top and the height of the row of the chip the keyboard came to.
+    callback reveal(length, length);
 
     property <length> gap: 10px;
     property <length> chip_h: 52px;
@@ -22,14 +28,20 @@ export component CmChips inherits Rectangle {
 
     height: root.rows <= 0 ? 0px : root.rows * (root.chip_h + root.gap) - root.gap;
 
+    changed focus_chip => {
+        if self.focus_chip >= 0 && self.focus_chip < self.chips.length {
+            self.reveal(Math.floor(self.focus_chip / self.cols) * (self.chip_h + self.gap), self.chip_h);
+        }
+    }
+
     for chip[i] in root.chips: rectangle-text := Rectangle {
         x: Math.mod(i, root.cols) * (root.chip_w + root.gap);
         y: Math.floor(i / root.cols) * (root.chip_h + root.gap);
         width: root.chip_w;
         height: root.chip_h;
         border-radius: Theme.radius-md;
-        border-width: chip.ticked ? 2px : 1px;
-        border-color: chip.ticked ? Theme.success : (touch.has-hover ? Theme.border-accent : Theme.border-medium);
+        border-width: chip.ticked || i == root.focus_chip ? 2px : 1px;
+        border-color: i == root.focus_chip ? Theme.accent-cyan-hover : chip.ticked ? Theme.success : (touch.has-hover ? Theme.border-accent : Theme.border-medium);
         background: chip.ticked ? Theme.badge-emerald-bg : (touch.has-hover ? Theme.bg-card-hover : Theme.surface-chip);
 
         accessible-role: AccessibleRole.checkbox;
@@ -39,12 +51,11 @@ export component CmChips inherits Rectangle {
         accessible-checked: chip.ticked;
         accessible-action-default => { root.toggled(i); }
 
-        Tooltip { text: @markdown("Tick this index off once you have cut it. Click again to take the tick back. Space or D marks the whole step done."); }
-
         touch := TouchArea {
             mouse-cursor: MouseCursor.pointer;
             clicked => { root.toggled(i); }
         }
+        Tooltip { TooltipText { text: @markdown("Tick this index off once you have cut it. Click again to take the tick back. Space or D marks the whole step done."); } }
 
         Text {
             text: chip.text;

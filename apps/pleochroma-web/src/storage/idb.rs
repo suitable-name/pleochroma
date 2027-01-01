@@ -1,14 +1,16 @@
-//! A minimal `IndexedDB` wrapper: the autosaved current design and the schema of the
-//! design library.
+//! The autosaved current design and the names of the database's stores.
 //!
-//! The autosaved current design and the schema of the design library.
-//!
-//! One database (`pleochroma`, version 3). Store `designs` holds one record under the key
-//! `"current"`: a JS object `{ bytes: Uint8Array, meta: string }` where `bytes` is the
-//! `.psdd` design file text (attachments included) and `meta` a JSON [`DesignMeta`]. The
-//! whole file is stored in one record. The library stores (`entries`, `files`, `thumbs`,
-//! `side`, `meta`; see [`super::library`]) and `color_variants` (see
-//! [`super::color_variants`]) sit beside it and the autosave never touches them.
+//! One database (`pleochroma`, version 8). Store `designs` holds one record under the key
+//! `"current"`: `{ bytes, meta }` where `bytes` is the `.psdd` design file text
+//! (attachments included) and `meta` a JSON [`DesignMeta`]. The whole file is stored in one
+//! record. The library stores (`entries`, `files`, `thumbs`, `side`, `meta`; see
+//! [`super::library`]), `color_variants` (see [`super::color_variants`]),
+//! `custom_materials` (see [`super::custom_materials`]), `pattern_presets` (see
+//! [`super::pattern_presets`]), `rough_plans` and `plan_heads` (see [`super::rough_plans`])
+//! and the still
+//! queue's `still_jobs`, `still_scenes`, `still_maps` and `still_ids` (see
+//! [`super::still_jobs`]) sit beside it and the autosave never touches them. `platform::db` creates the schema and talks to the
+//! browser.
 //!
 //! Every failure (no `IndexedDB` in private mode, a blocked open, quota, an aborted
 //! transaction) is returned as `Err(String)` for the caller to log. The text is
@@ -23,21 +25,32 @@
 //! leaves `designs/current` as it was. Each library store is created behind its own guard,
 //! so a failure there cannot stop the `designs` store from existing.
 
-use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
+use std::{future::Future, rc::Rc};
+
+pub use pleochroma_web_core::custom_material_store::stores_for_upgrade;
+/// The store of the saved plans' heads; see [`super::rough_plans`].
+pub use pleochroma_web_core::plan_heads::STORE_PLAN_HEADS;
+/// The stores of the still queue; see [`super::still_jobs`] and
+/// `pleochroma_web_core::still_queue::record`.
+pub use pleochroma_web_core::still_queue::record::{
+    STORE_STILL_IDS, STORE_STILL_JOBS, STORE_STILL_MAPS, STORE_STILL_SCENES,
+};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
-use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use wasm_bindgen_futures::JsFuture;
-use web_sys::{
-    IdbDatabase, IdbObjectStore, IdbOpenDbRequest, IdbRequest, IdbTransaction, IdbTransactionMode,
+
+use super::LocalFuture;
+use crate::platform::{
+    Key, Mode, Value,
+    db::{self, Db},
 };
 
-/// The database name.
-pub const DB_NAME: &str = "pleochroma";
 /// The schema version (bump only with an `onupgradeneeded` migration).
 ///
-/// 1: the `designs` store. 2: the library stores. 3: the `color_variants` store.
-pub const DB_VERSION: u32 = 3;
+/// 1: the `designs` store. 2: the library stores. 3: the `color_variants` store. 4: the
+/// `custom_materials` store. 5: the `pattern_presets` store. 6: the `rough_plans` store. 7:
+/// the still queue's four stores. 8: the `plan_heads` store. The version and the store list
+/// of every version live in
+/// `pleochroma_web_core::custom_material_store` (see [`stores_for_upgrade`]).
+pub const DB_VERSION: u32 = pleochroma_web_core::custom_material_store::DB_VERSION;
 /// The object store holding the autosaved design.
 pub const STORE_DESIGNS: &str = "designs";
 /// The library's summary records, keyed by design id.
@@ -46,13 +59,23 @@ pub const STORE_ENTRIES: &str = "entries";
 pub const STORE_FILES: &str = "files";
 /// The library's thumbnails (PNG bytes), keyed by design id or variant key.
 pub const STORE_THUMBS: &str = "thumbs";
-/// The library's side data (variants, cut progress, lighting), keyed `<design id>/<kind>...`.
+/// The library's side data (variants, cut progress, lighting, planner measurements), keyed
+/// `<design id>/<kind>...`.
 pub const STORE_SIDE: &str = "side";
 /// The library's counters.
 pub const STORE_META: &str = "meta";
 /// The cutter's saved color variants, keyed by variant key (`user.<uuid>`); see
 /// [`super::color_variants`].
 pub const STORE_COLOR_VARIANTS: &str = "color_variants";
+/// The cutter's custom-material library, keyed by the material's lower-cased name; see
+/// [`super::custom_materials`] and `pleochroma_web_core::custom_material_store`.
+pub const STORE_CUSTOM_MATERIALS: &str = "custom_materials";
+/// The cutter's saved Color Pattern presets, keyed by the preset's stored name, holding the
+/// `encode_pattern` text; see [`super::pattern_presets`].
+pub const STORE_PATTERN_PRESETS: &str = "pattern_presets";
+/// The saved Rough Planner plans, keyed by plan number, holding the `.psrd` text; see
+/// [`super::rough_plans`].
+pub const STORE_ROUGH_PLANS: &str = "rough_plans";
 /// The index of [`STORE_ENTRIES`] on the entry's `url`.
 pub const INDEX_ENTRIES_URL: &str = "by_url";
 /// The index of [`STORE_ENTRIES`] on `updated_ms`.
@@ -88,222 +111,28 @@ pub struct StoredDesign {
     pub meta: Option<DesignMeta>,
 }
 
-/// A JS error value as text: `"<Name>: <message>"` for a `DOMException`.
-pub(super) fn js_text(value: &JsValue) -> String {
-    if let Some(text) = value.as_string() {
-        return text;
-    }
-    let field = |key: &str| {
-        Reflect::get(value, &JsValue::from_str(key))
-            .ok()
-            .and_then(|v| v.as_string())
-    };
-    match (field("name"), field("message")) {
-        (Some(name), Some(message)) if !message.is_empty() => format!("{name}: {message}"),
-        (_, Some(message)) if !message.is_empty() => message,
-        (Some(name), _) => name,
-        _ => "unknown IndexedDB error".to_string(),
-    }
-}
-
-/// A `DOMException` as `"<Name>: <message>"`.
-fn dom_text(error: &web_sys::DomException) -> String {
-    format!("{}: {}", error.name(), error.message())
-}
-
-/// The failure text of a request that fired `error`.
-fn request_error_text(request: &IdbRequest) -> String {
-    request
-        .error()
-        .ok()
-        .flatten()
-        .map_or_else(|| "IndexedDB request failed".to_string(), |e| dom_text(&e))
-}
-
-/// Resolves with the request's result once it succeeds.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub(super) async fn request_result(request: &IdbRequest) -> Result<JsValue, String> {
-    let promise = Promise::new(&mut |resolve: js_sys::Function, reject: js_sys::Function| {
-        let ok_request = request.clone();
-        let err_request = request.clone();
-        let on_success = Closure::once_into_js(move || {
-            let value = ok_request.result().unwrap_or(JsValue::UNDEFINED);
-            let _ = resolve.call1(&JsValue::NULL, &value);
-        });
-        let on_error = Closure::once_into_js(move || {
-            let text = JsValue::from_str(&request_error_text(&err_request));
-            let _ = reject.call1(&JsValue::NULL, &text);
-        });
-        request.set_onsuccess(Some(on_success.unchecked_ref()));
-        request.set_onerror(Some(on_error.unchecked_ref()));
-    });
-    JsFuture::from(promise).await.map_err(|e| js_text(&e))
-}
-
-/// Resolves once the transaction has completed (data durable), rejects when it aborts.
-///
-/// A failed request aborts its transaction (nothing here calls `preventDefault`), so the
-/// abort carries the cause (`QuotaExceededError`, `ConstraintError`, ...) in
-/// `transaction.error`.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub(super) async fn transaction_done(tx: &IdbTransaction) -> Result<(), String> {
-    let promise = Promise::new(&mut |resolve: js_sys::Function, reject: js_sys::Function| {
-        let on_complete = Closure::once_into_js(move || {
-            let _ = resolve.call0(&JsValue::NULL);
-        });
-        let abort_tx = tx.clone();
-        let on_abort = Closure::once_into_js(move || {
-            let text = abort_tx.error().map_or_else(
-                || "IndexedDB transaction aborted".to_string(),
-                |e| dom_text(&e),
-            );
-            let _ = reject.call1(&JsValue::NULL, &JsValue::from_str(&text));
-        });
-        tx.set_oncomplete(Some(on_complete.unchecked_ref()));
-        tx.set_onabort(Some(on_abort.unchecked_ref()));
-    });
-    JsFuture::from(promise)
-        .await
-        .map(|_| ())
-        .map_err(|e| js_text(&e))
-}
-
-/// Creates every store and index of the schema that does not exist yet.
-///
-/// Runs inside the version-change transaction. A create for a store that already exists
-/// fails and is ignored, so an upgraded database keeps its records. Each library store is
-/// created behind its own guard so one failure cannot stop the others, and `designs` is
-/// created first. A step that must change existing data is keyed on the old version
-/// (`IdbVersionChangeEvent::old_version`) and goes here.
-fn create_schema(db: &IdbDatabase) {
-    let _ = db.create_object_store(STORE_DESIGNS);
-    for name in [STORE_FILES, STORE_THUMBS, STORE_META, STORE_COLOR_VARIANTS] {
-        let _ = db.create_object_store(name);
-    }
-    if let Ok(entries) = db.create_object_store(STORE_ENTRIES) {
-        let _ = entries.create_index_with_str(INDEX_ENTRIES_URL, "url");
-        let _ = entries.create_index_with_str(INDEX_ENTRIES_UPDATED, "updated_ms");
-    }
-    if let Ok(side) = db.create_object_store(STORE_SIDE) {
-        let _ = side.create_index_with_str(INDEX_SIDE_DESIGN, "design_id");
-    }
-}
-
-/// The failure text of an open that another tab's older connection holds up. It contains
-/// "blocked", which `library_record::classify_error_text` maps to `Unavailable`.
-const OPEN_BLOCKED_TEXT: &str = "blocked: another tab holds an older version of the library";
-
-/// [`request_result`] for the open request, which can also be *blocked*: an upgrade waits
-/// for every other connection to close and fires `blocked` while one stays open. The
-/// rejection stops the library screen and the autosave from waiting forever. A connection
-/// that arrives later is closed at once, since nobody is waiting for it.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-async fn open_request_result(open: &IdbOpenDbRequest) -> Result<JsValue, String> {
-    let promise = Promise::new(&mut |resolve: js_sys::Function, reject: js_sys::Function| {
-        let ok_request = open.clone();
-        let err_request = open.clone();
-        let late_request = open.clone();
-        let reject_blocked = reject.clone();
-        let on_success = Closure::once_into_js(move || {
-            let value = ok_request.result().unwrap_or(JsValue::UNDEFINED);
-            let _ = resolve.call1(&JsValue::NULL, &value);
-        });
-        let on_error = Closure::once_into_js(move || {
-            let text = JsValue::from_str(&request_error_text(&err_request));
-            let _ = reject.call1(&JsValue::NULL, &text);
-        });
-        let on_blocked = Closure::once_into_js(move || {
-            let _ = reject_blocked.call1(&JsValue::NULL, &JsValue::from_str(OPEN_BLOCKED_TEXT));
-            // Replace the success handler: a connection that arrives after the refusal is closed.
-            let close_late = Closure::once_into_js({
-                let late = late_request.clone();
-                move || {
-                    if let Ok(db) = late
-                        .result()
-                        .and_then(wasm_bindgen::JsCast::dyn_into::<IdbDatabase>)
-                    {
-                        db.close();
-                    }
-                }
-            });
-            late_request.set_onsuccess(Some(close_late.unchecked_ref()));
-        });
-        open.set_onsuccess(Some(on_success.unchecked_ref()));
-        open.set_onerror(Some(on_error.unchecked_ref()));
-        open.set_onblocked(Some(on_blocked.unchecked_ref()));
-    });
-    JsFuture::from(promise).await.map_err(|e| js_text(&e))
-}
-
-/// Opens the `pleochroma` database, creating or upgrading it as needed.
-///
-/// A tab holding an older connection blocks the upgrade. The open then fails with
-/// [`OPEN_BLOCKED_TEXT`] instead of never settling. The connection closes itself when
-/// another tab requests a newer version, so it never blocks an upgrade.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub(super) async fn open_db() -> Result<IdbDatabase, String> {
-    let factory = web_sys::window()
-        .ok_or_else(|| "no window".to_string())?
-        .indexed_db()
-        .map_err(|e| js_text(&e))?
-        .ok_or_else(|| "IndexedDB is unavailable".to_string())?;
-    let open = factory
-        .open_with_u32(DB_NAME, DB_VERSION)
-        .map_err(|e| js_text(&e))?;
-    let upgrade_request = open.clone();
-    let on_upgrade = Closure::once_into_js(move || {
-        if let Ok(result) = upgrade_request.result() {
-            create_schema(&result.unchecked_into::<IdbDatabase>());
-        }
-    });
-    open.set_onupgradeneeded(Some(on_upgrade.unchecked_ref()));
-    let result = open_request_result(&open).await?;
-    let db = result
-        .dyn_into::<IdbDatabase>()
-        .map_err(|_| "IndexedDB open returned no database".to_string())?;
-    let closing = db.clone();
-    let on_version_change = Closure::once_into_js(move || closing.close());
-    db.set_onversionchange(Some(on_version_change.unchecked_ref()));
-    Ok(db)
-}
-
 /// Opens the database, runs `work` with it and closes it again, whatever `work` returned.
 ///
 /// # Errors
 ///
 /// The open failed, or `work` did.
-pub(super) async fn with_db<T, F, Fut>(work: F) -> Result<T, String>
+pub(super) fn with_db<'a, T, F, Fut>(work: F) -> LocalFuture<'a, Result<T, String>>
 where
-    F: FnOnce(IdbDatabase) -> Fut,
-    Fut: Future<Output = Result<T, String>>,
+    T: 'a,
+    F: FnOnce(Rc<Db>) -> Fut + 'a,
+    Fut: Future<Output = Result<T, String>> + 'a,
 {
-    let db = open_db().await?;
-    let outcome = work(db.clone()).await;
-    db.close();
-    outcome
+    Box::pin(async move {
+        let db = Rc::new(db::open().await?);
+        let outcome = work(Rc::clone(&db)).await;
+        db.close();
+        outcome
+    })
 }
 
-/// A transaction over `stores` (one name or several).
-pub(super) fn transaction(
-    db: &IdbDatabase,
-    stores: &[&str],
-    mode: IdbTransactionMode,
-) -> Result<IdbTransaction, String> {
-    let opened = if let [only] = stores {
-        db.transaction_with_str_and_mode(only, mode)
-    } else {
-        let names = Array::new();
-        for name in stores {
-            names.push(&JsValue::from_str(name));
-        }
-        db.transaction_with_str_sequence_and_mode(&names, mode)
-    };
-    opened.map_err(|e| js_text(&e))
-}
-
-/// One store of a transaction.
-pub(super) fn store(tx: &IdbTransaction, name: &str) -> Result<IdbObjectStore, String> {
-    tx.object_store(name).map_err(|e| js_text(&e))
+/// The key of the autosave record.
+fn current_key() -> Key {
+    Key::Text(CURRENT_KEY.to_owned())
 }
 
 /// Writes the autosaved design, replacing the previous one.
@@ -312,23 +141,24 @@ pub(super) fn store(tx: &IdbTransaction, name: &str) -> Result<IdbObjectStore, S
 ///
 /// `IndexedDB` is unavailable, the open was blocked, the value could not be built, or the
 /// transaction failed (quota included).
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub async fn save_design(bytes: &[u8], meta: &DesignMeta) -> Result<(), String> {
-    let meta_json = serde_json::to_string(meta).map_err(|e| e.to_string())?;
-    let value = Object::new();
-    Reflect::set(&value, &"bytes".into(), &Uint8Array::from(bytes)).map_err(|e| js_text(&e))?;
-    Reflect::set(&value, &"meta".into(), &JsValue::from_str(&meta_json))
-        .map_err(|e| js_text(&e))?;
+pub fn save_design<'a>(
+    bytes: &'a [u8],
+    meta: &'a DesignMeta,
+) -> LocalFuture<'a, Result<(), String>> {
+    Box::pin(async move {
+        let meta_json = serde_json::to_string(meta).map_err(|e| e.to_string())?;
+        let value = Value::Record(vec![
+            ("bytes".to_owned(), Value::Bytes(bytes.to_vec())),
+            ("meta".to_owned(), Value::Text(meta_json)),
+        ]);
 
-    with_db(|db| async move {
-        let tx = transaction(&db, &[STORE_DESIGNS], IdbTransactionMode::Readwrite)?;
-        let designs = store(&tx, STORE_DESIGNS)?;
-        designs
-            .put_with_key(&value, &JsValue::from_str(CURRENT_KEY))
-            .map_err(|e| js_text(&e))?;
-        transaction_done(&tx).await
+        with_db(|db| async move {
+            let tx = db.transaction(&[STORE_DESIGNS], Mode::Write)?;
+            tx.store(STORE_DESIGNS)?.put(value, &current_key())?;
+            tx.done().await
+        })
+        .await
     })
-    .await
 }
 
 /// Reads the autosaved design, `Ok(None)` when there is none.
@@ -337,46 +167,26 @@ pub async fn save_design(bytes: &[u8], meta: &DesignMeta) -> Result<(), String> 
 ///
 /// `IndexedDB` is unavailable or the read failed. A record that is present but not shaped
 /// like ours is an `Err` too (the caller treats it as "no usable design").
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub async fn load_design() -> Result<Option<StoredDesign>, String> {
-    let record = with_db(|db| async move {
-        let tx = transaction(&db, &[STORE_DESIGNS], IdbTransactionMode::Readonly)?;
-        let designs = store(&tx, STORE_DESIGNS)?;
-        let request = designs
-            .get(&JsValue::from_str(CURRENT_KEY))
-            .map_err(|e| js_text(&e))?;
-        request_result(&request).await
+pub fn load_design() -> LocalFuture<'static, Result<Option<StoredDesign>, String>> {
+    Box::pin(async {
+        let record = with_db(|db| async move {
+            let tx = db.transaction(&[STORE_DESIGNS], Mode::Read)?;
+            let designs = tx.store(STORE_DESIGNS)?;
+            designs.get(&current_key()).await
+        })
+        .await?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let bytes = record
+            .field("bytes")
+            .and_then(Value::as_bytes)
+            .ok_or_else(|| "stored design has no byte array".to_string())?
+            .to_vec();
+        let meta = record
+            .field("meta")
+            .and_then(Value::as_text)
+            .and_then(|text| serde_json::from_str::<DesignMeta>(text).ok());
+        Ok(Some(StoredDesign { bytes, meta }))
     })
-    .await?;
-    if record.is_undefined() || record.is_null() {
-        return Ok(None);
-    }
-    let bytes = Reflect::get(&record, &"bytes".into())
-        .map_err(|e| js_text(&e))?
-        .dyn_into::<Uint8Array>()
-        .map_err(|_| "stored design has no byte array".to_string())?
-        .to_vec();
-    let meta = Reflect::get(&record, &"meta".into())
-        .ok()
-        .and_then(|m| m.as_string())
-        .and_then(|text| serde_json::from_str::<DesignMeta>(&text).ok());
-    Ok(Some(StoredDesign { bytes, meta }))
-}
-
-/// Deletes the autosaved design.
-///
-/// # Errors
-///
-/// `IndexedDB` is unavailable or the transaction failed.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub async fn clear_design() -> Result<(), String> {
-    with_db(|db| async move {
-        let tx = transaction(&db, &[STORE_DESIGNS], IdbTransactionMode::Readwrite)?;
-        let designs = store(&tx, STORE_DESIGNS)?;
-        designs
-            .delete(&JsValue::from_str(CURRENT_KEY))
-            .map_err(|e| js_text(&e))?;
-        transaction_done(&tx).await
-    })
-    .await
 }

@@ -11,7 +11,16 @@
 //! Every field is individually optional when parsed (`#[serde(default)]`), so a payload
 //! from an older build still loads, and the keys the first web build wrote are kept
 //! unchanged. Materials and lighting are stored by NAME, like the desktop's settings
-//! file, so a reordered list never changes what a stored setting means.
+//! file, so a reordered list never changes what a stored setting means. The Preferences
+//! dialog's choices are [`WebPreferences`] in the payload's `preferences` field, and its
+//! Faceting Machine is the payload's `faceting_machine` field
+//! ([`MachineSpec`](crate::scene::MachineSpec)).
+//!
+//! The payload's `settings_version` says which one-time steps of
+//! [`SessionPayload::migrated`] a record has been through. A camera pitch of exactly 1.48 or
+//! -1.48 rad in a record below version 2 is a stop of the orbit drag that wrote it and reads
+//! as table-up or table-down. A record from version 2 on keeps every pitch, and so does a
+//! render job or a saved view, whose record says nothing about where its angle came from.
 //!
 //! # Desktop defaults and conversions
 //!
@@ -24,31 +33,45 @@
 //! `gui::editor::view::inspector::sync_viewport_material_link`): light yaw in radians, light
 //! pitch in radians clamped to `0.15..=1.55`, the c-axis from tilt/azimuth, and -- while
 //! linked -- the design's traced material, its RI/body-color overrides and its girdle
-//! diameter as the stone width.
+//! width. The design's stone effects (inclusion haze, frosted girdle
+//! and edge rounding) apply whenever a design is open, linked or not; without a design they
+//! are off.
 
 use glam::Vec3;
-mod axis;
+pub mod axis;
 pub use axis::{render_material_biaxial_text, render_material_is_biaxial};
 mod engine;
+mod preferences;
+mod render_scene;
+mod session;
 use pleochroma::{
-    geometry::{GpuFacetPlane, facet_finishes_with_frosted},
     optics::{
         materials::GemMaterial,
-        raytracer::{DEFAULT_MAX_BOUNCES, DEFAULT_POSE, FacetFinish, LightingPreset},
+        raytracer::{DEFAULT_MAX_BOUNCES, DEFAULT_POSE, LightingPreset, camera::FACE_UP_PITCH},
     },
     render_setup::Backdrop,
 };
-use pleochroma_cut_core::{Design, StoneRenderEffects};
-use pleochroma_editor::material_lookup::traced_material_for;
+pub use preferences::{WebPreferences, keep_look_default};
+pub use render_scene::{
+    RenderMaterial, SceneInputs, render_material, scene_spec, scene_spec_with_frosting,
+};
 use serde::{Deserialize, Serialize};
+pub use session::{
+    AUTO_SOLVE_BUDGETS_MS, CURRENT_SETTINGS_VERSION, DEFAULT_AUTO_SOLVE_BUDGET_MS, SessionPayload,
+    auto_solve_budget_index,
+};
+
+#[cfg(test)]
+use crate::scene::FinishSpec;
+#[cfg(test)]
+use pleochroma_cut_core::{Design, StoneRenderEffects};
+#[cfg(test)]
+use session::sanitize_machine;
 
 use crate::{
     display::{DEFAULT_EXPORT_EDGE, MAX_EXPORT_COLOR_SPACE_INDEX, MAX_EXPORT_EDGE},
     render::{DEFAULT_LIVE_SPP, EXPORT_MAX_SPP, EXPORT_MIN_SPP, LIVE_MAX_SPP, LIVE_MIN_SPP},
-    scene::{
-        CameraSpec, DEFAULT_SURFACE_GLARE, DesignMaterialOverrides, FinishSpec, LightingSpec,
-        MaterialInclusionsSpec, MaterialOverridesSpec, MaterialSpec, SceneSpec, planes_to_data,
-    },
+    scene::{CameraSpec, DEFAULT_SURFACE_GLARE, LightingSpec, MaterialOverridesSpec},
 };
 
 #[cfg(test)]
@@ -57,6 +80,12 @@ mod tests;
 mod tests_axis;
 #[cfg(test)]
 mod tests_hdr;
+#[cfg(test)]
+mod tests_machine;
+#[cfg(test)]
+mod tests_pitch;
+#[cfg(test)]
+mod tests_preferences;
 
 /// The live sample target range on the web.
 pub const LIVE_SPP_RANGE: (u32, u32) = (LIVE_MIN_SPP, LIVE_MAX_SPP);
@@ -68,10 +97,6 @@ pub const EXPOSURE_RANGE: (f32, f32) = (0.2, 5.0);
 pub const HEAD_SHADOW_RANGE: (f32, f32) = (0.0, 30.0);
 /// Default head-shadow radius, degrees (mirrors the desktop's `DEFAULT_HEAD_SHADOW_DEG`).
 pub const DEFAULT_HEAD_SHADOW_DEG: f32 = 16.0;
-/// The desktop's inclusion-scattering clamp (`0.0..=3.0`).
-pub const INCLUSION_RANGE: (f32, f32) = (0.0, 3.0);
-/// The desktop's edge-rounding slider range (`0.0..=0.03`).
-pub const EDGE_ROUNDING_RANGE: (f32, f32) = (0.0, 0.03);
 /// The desktop's stone-size slider range, millimetres (`0.0..=20.0`).
 pub const STONE_WIDTH_RANGE: (f32, f32) = (0.0, 20.0);
 /// The desktop's light-pitch clamp in radians (`to_radians().clamp(0.15, 1.55)`).
@@ -114,13 +139,49 @@ impl Default for ExportSettings {
     }
 }
 
+/// The Crystal Axis switches. Their keys sit beside the other settings in the stored payload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AxisSwitches {
+    /// Crystal-axis override on.
+    pub c_axis_override: bool,
+    /// Second Axis set (a biaxial stone's other principal direction); only read while
+    /// [`Self::c_axis_override`] is on.
+    pub c_axis_second_on: bool,
+    /// The "Crystal Axis" overlay toggle of the Solid and Diagram toolbars and the Render tab:
+    /// show the stone's crystal axis over the picture, with a handle to turn it (the desktop's
+    /// `show_crystal_axis`, off by default, remembered per user). The Stone tab's axis edits
+    /// switch it on for the session without saving it. A payload without it loads off.
+    pub show_crystal_axis: bool,
+}
+
+/// The switches of the light in the picture. Their keys sit beside the other settings in the
+/// stored payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightSwitches {
+    /// Three refractive indices for approximate dispersion fire.
+    pub ray_fire: bool,
+    /// Light the stone with the uploaded HDR map, when one is loaded.
+    pub use_hdr: bool,
+    /// Whether the HDR map also turns with the camera ("Turns with the Camera"; default off:
+    /// the map stays fixed in the room). A payload without it loads off.
+    pub hdr_follows_camera: bool,
+}
+
+impl Default for LightSwitches {
+    fn default() -> Self {
+        Self {
+            ray_fire: true,
+            use_hdr: true,
+            hdr_follows_camera: false,
+        }
+    }
+}
+
 /// The render and view settings. See the module doc comment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the localStorage settings payload; fields are independent switches"
-)]
 pub struct RenderSettings {
     /// The render material's name (a built-in, or a restored custom material); used
     /// while [`Self::link_material`] is off.
@@ -148,52 +209,41 @@ pub struct RenderSettings {
     pub engine: i32,
     /// Fixed anti-aliasing tap count for Ray-Traced (1, 4, 8 or 16).
     pub ray_taps: i32,
-    /// Three refractive indices for approximate dispersion fire.
-    pub ray_fire: bool,
+    /// The switches of the light in the picture.
+    #[serde(flatten)]
+    pub light: LightSwitches,
     /// Live target samples per pixel.
     pub target_spp: u32,
     /// Camera yaw, radians.
     pub camera_yaw: f32,
-    /// Camera pitch, radians.
+    /// Camera pitch, radians, from table-down to table-up (`-FACE_UP_PITCH..=FACE_UP_PITCH`,
+    /// the orbit drag's stops).
     pub camera_pitch: f32,
     /// Camera distance.
     pub camera_distance: f32,
     /// The view tab: 0 Render, 1 Solid, 2 Diagram.
     pub view_tab: i32,
     /// The desktop's "Linked to design": the render uses the design's own material
-    /// (with its RI and body-color overrides) and its girdle diameter as stone width.
+    /// (with its RI and body-color overrides) and its girdle width.
     pub link_material: bool,
     /// Denoise the settled live image (the desktop's `denoise_enabled`).
     pub denoise: bool,
-    /// Frosted girdle.
-    pub frosted_girdle: bool,
-    /// Crystal-axis override on.
-    pub c_axis_override: bool,
+    /// The Crystal Axis switches.
+    #[serde(flatten)]
+    pub axis: AxisSwitches,
     /// Crystal-axis tilt from the table normal, degrees (`0..=90`).
     pub c_axis_tilt_deg: f32,
     /// Crystal-axis azimuth, degrees (`0..=360`).
     pub c_axis_azimuth_deg: f32,
-    /// Second Axis set (a biaxial stone's other principal direction); only read while
-    /// [`Self::c_axis_override`] is on.
-    pub c_axis_second_on: bool,
     /// Second Axis turn about the Crystal Axis, degrees (`0..=180`).
     pub c_axis_second_deg: f32,
-    /// Inclusion scattering `sigma_s` (`0` is off).
-    pub inclusion_sigma_s: f32,
-    /// Facet edge rounding radius (`0` is off).
-    pub edge_rounding_radius: f32,
     /// Stone width in millimetres for the absorption scale (`0` is off); used while
     /// [`Self::link_material`] is off.
     pub stone_width_mm: f32,
-    /// Light the stone with the uploaded HDR map, when one is loaded.
-    pub use_hdr: bool,
     /// The HDR map's turn about the vertical axis, degrees (`0.0..360.0`; `0.0`, the default,
     /// is the map as loaded). The panel shows it as "Map Rotation" while the map lights the
     /// scene. A payload without it loads `0.0`.
     pub hdr_yaw_deg: f32,
-    /// Whether the HDR map also turns with the camera ("Turns with the Camera"; default off:
-    /// the map stays fixed in the room). A payload without it loads off.
-    pub hdr_follows_camera: bool,
     /// Whether GPU rendering is enabled (on by default). When it is, the page tests the GPU
     /// while it loads (`gpu_startup`). A record stored before settings version 1 is switched
     /// on once by [`SessionPayload::migrated`].
@@ -216,7 +266,7 @@ impl Default for RenderSettings {
             max_bounces: DEFAULT_MAX_BOUNCES,
             engine: 0,
             ray_taps: 4,
-            ray_fire: true,
+            light: LightSwitches::default(),
             target_spp: DEFAULT_LIVE_SPP,
             camera_yaw: DEFAULT_CAMERA_YAW,
             camera_pitch: DEFAULT_CAMERA_PITCH,
@@ -224,18 +274,12 @@ impl Default for RenderSettings {
             view_tab: 0,
             link_material: true,
             denoise: true,
-            frosted_girdle: false,
-            c_axis_override: false,
+            axis: AxisSwitches::default(),
             c_axis_tilt_deg: 0.0,
             c_axis_azimuth_deg: 0.0,
-            c_axis_second_on: false,
             c_axis_second_deg: 0.0,
-            inclusion_sigma_s: 0.0,
-            edge_rounding_radius: 0.0,
             stone_width_mm: 0.0,
-            use_hdr: true,
             hdr_yaw_deg: 0.0,
-            hdr_follows_camera: false,
             // The page tests the GPU while it loads and falls back to the CPU workers,
             // saying why (`gpu_startup`).
             gpu_enabled: true,
@@ -294,7 +338,8 @@ impl RenderSettings {
         self.light_pitch_deg =
             finite_or(self.light_pitch_deg, d.light_pitch_deg).clamp(-90.0, 90.0);
         self.camera_yaw = finite_or(self.camera_yaw, d.camera_yaw);
-        self.camera_pitch = finite_or(self.camera_pitch, d.camera_pitch).clamp(-1.48, 1.48);
+        self.camera_pitch =
+            finite_or(self.camera_pitch, d.camera_pitch).clamp(-FACE_UP_PITCH, FACE_UP_PITCH);
         self.camera_distance = finite_or(self.camera_distance, d.camera_distance).clamp(1.0, 20.0);
         self.max_bounces = self.max_bounces.clamp(BOUNCE_RANGE.0, BOUNCE_RANGE.1);
         self.target_spp = self.target_spp.clamp(LIVE_SPP_RANGE.0, LIVE_SPP_RANGE.1);
@@ -306,10 +351,6 @@ impl RenderSettings {
         self.c_axis_tilt_deg = finite_or(self.c_axis_tilt_deg, 0.0).clamp(0.0, 90.0);
         self.c_axis_azimuth_deg = finite_or(self.c_axis_azimuth_deg, 0.0).clamp(0.0, 360.0);
         self.c_axis_second_deg = finite_or(self.c_axis_second_deg, 0.0).clamp(0.0, 180.0);
-        self.inclusion_sigma_s =
-            finite_or(self.inclusion_sigma_s, 0.0).clamp(INCLUSION_RANGE.0, INCLUSION_RANGE.1);
-        self.edge_rounding_radius = finite_or(self.edge_rounding_radius, 0.0)
-            .clamp(EDGE_ROUNDING_RANGE.0, EDGE_ROUNDING_RANGE.1);
         self.stone_width_mm =
             finite_or(self.stone_width_mm, 0.0).clamp(STONE_WIDTH_RANGE.0, STONE_WIDTH_RANGE.1);
         self.export.long_edge = self.export.long_edge.clamp(1, MAX_EXPORT_EDGE);
@@ -370,7 +411,7 @@ impl RenderSettings {
             self.head_shadow_deg,
         )
         .with_surface_glare(self.surface_glare)
-        .with_hdr_turn(self.hdr_yaw_deg, self.hdr_follows_camera)
+        .with_hdr_turn(self.hdr_yaw_deg, self.light.hdr_follows_camera)
     }
 
     /// The surface-glare slider's percent (`0.0..=100.0`) for these settings.
@@ -385,12 +426,12 @@ impl RenderSettings {
     /// change the switch changes nothing.
     #[must_use]
     pub fn with_hdr_follow(mut self, on: bool) -> Self {
-        if self.hdr_follows_camera != on {
+        if self.light.hdr_follows_camera != on {
             let camera = finite_or(self.camera_yaw, 0.0).to_degrees();
             let turn = finite_or(self.hdr_yaw_deg, 0.0);
             let turned = if on { turn - camera } else { turn + camera };
             self.hdr_yaw_deg = turned.rem_euclid(360.0);
-            self.hdr_follows_camera = on;
+            self.light.hdr_follows_camera = on;
         }
         self
     }
@@ -405,47 +446,45 @@ impl RenderSettings {
         }
     }
 
-    /// The render-time material controls; `stone_width_mm` is the resolved one
-    /// ([`RenderMaterial::stone_width_mm`]).
+    /// The render-time material controls of the per-user settings; `stone_width_mm` is the
+    /// resolved one ([`RenderMaterial::stone_width_mm`]). The inclusion haze and the edge
+    /// rounding are off here: they belong to the design ([`RenderMaterial::design_effects`]).
     #[must_use]
     pub fn material_overrides(&self, stone_width_mm: f32) -> MaterialOverridesSpec {
         let (c_axis_override, c_axis_second) = axis::axis_pair(
-            self.c_axis_override,
+            self.axis.c_axis_override,
             self.c_axis_tilt_deg,
             self.c_axis_azimuth_deg,
-            self.c_axis_second_on.then_some(self.c_axis_second_deg),
+            self.axis.c_axis_second_on.then_some(self.c_axis_second_deg),
         );
         MaterialOverridesSpec {
-            inclusion_sigma_s: self.inclusion_sigma_s,
+            inclusion_sigma_s: 0.0,
             c_axis_override,
-            edge_rounding_radius: self.edge_rounding_radius,
+            edge_rounding_radius: 0.0,
             stone_width_mm,
             c_axis_second,
         }
     }
 
-    /// [`Self::material_overrides`] for the resolved `material`: its stone width, and -- while
-    /// the render is linked to a design ([`RenderMaterial::linked_effects`]) -- the design's own
-    /// Crystal Axis and Second Axis instead of this per-user setting (see `axis`).
+    /// [`Self::material_overrides`] for the resolved `material`: its stone width; the design's
+    /// own inclusion haze and edge rounding while a design is open
+    /// ([`RenderMaterial::design_effects`]), linked or not; and -- while the render is linked
+    /// to the design ([`RenderMaterial::linked_effects`]) -- the design's own Crystal Axis and
+    /// Second Axis instead of this per-user setting (see `axis`).
     #[must_use]
     pub fn material_overrides_for(&self, material: &RenderMaterial) -> MaterialOverridesSpec {
         let mut overrides = self.material_overrides(material.stone_width_mm);
+        if let Some(effects) = &material.design_effects {
+            let values = axis::design_values(effects);
+            overrides.inclusion_sigma_s = values.inclusion_sigma_s;
+            overrides.edge_rounding_radius = values.edge_rounding_radius;
+        }
         if let Some(effects) = &material.linked_effects {
-            let (c_axis_override, c_axis_second) = axis::design_axis_pair(effects);
-            overrides.c_axis_override = c_axis_override;
-            overrides.c_axis_second = c_axis_second;
+            let values = axis::design_values(effects);
+            overrides.c_axis_override = values.c_axis_override;
+            overrides.c_axis_second = values.c_axis_second;
         }
         overrides
-    }
-
-    /// The facet finishes.
-    #[must_use]
-    pub const fn finish_spec(&self) -> FinishSpec {
-        if self.frosted_girdle {
-            FinishSpec::FrostedGirdle
-        } else {
-            FinishSpec::AllPolished
-        }
     }
 }
 
@@ -459,232 +498,6 @@ impl RenderSettings {
 #[must_use]
 pub fn c_axis_from_angles(tilt_deg: f32, azimuth_deg: f32) -> Vec3 {
     pleochroma_cut_core::CrystalAxis::slider_direction(tilt_deg, azimuth_deg)
-}
-
-/// The material a render traces, decided like the desktop's viewport.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RenderMaterial {
-    /// The traced material name.
-    pub name: String,
-    /// The design's overrides when linked.
-    pub linked_design: Option<DesignMaterialOverrides>,
-    /// The linked design's stone effects: its Crystal Axis and Second Axis win over the
-    /// per-user setting ([`RenderSettings::material_overrides_for`]). `None` when not linked.
-    pub linked_effects: Option<StoneRenderEffects>,
-    /// The stone width for the absorption scale (the design's girdle diameter when
-    /// linked).
-    pub stone_width_mm: f32,
-}
-
-/// The render material for `settings` and the loaded `design`.
-///
-/// While linked, the desktop's `sync_viewport_material_link` (the design's traced name from
-/// `traced_material_for`, its RI/body-color overrides and its girdle diameter);
-/// otherwise the header's material and the stone-width control.
-///
-/// # Errors
-///
-/// `traced_material_for`'s reason when a linked design's material resolves to
-/// nothing (the desktop suspends its render then).
-pub fn render_material(
-    settings: &RenderSettings,
-    design: Option<&Design>,
-    custom_materials: &[GemMaterial],
-) -> Result<RenderMaterial, String> {
-    match design {
-        Some(design) if settings.link_material => {
-            let (name, unresolved) = traced_material_for(design, custom_materials);
-            if let Some(reason) = unresolved {
-                return Err(reason);
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "f32 is the render settings' storage precision; a stone width in mm is in the normal float range"
-            )]
-            let stone_width_mm = design.girdle_diameter_mm.unwrap_or(0.0) as f32;
-            Ok(RenderMaterial {
-                name,
-                linked_design: Some(DesignMaterialOverrides::from_selection(&design.material)),
-                linked_effects: Some(design.render_effects),
-                stone_width_mm,
-            })
-        }
-        _ => Ok(RenderMaterial {
-            name: settings.material.clone(),
-            linked_design: None,
-            linked_effects: None,
-            stone_width_mm: settings.stone_width_mm,
-        }),
-    }
-}
-
-/// Everything besides the settings that a render scene needs.
-pub struct SceneInputs<'a> {
-    /// The stone's planes (the solved design's).
-    pub planes: &'a [GpuFacetPlane],
-    /// From [`render_material`].
-    pub material: &'a RenderMaterial,
-    /// The session's custom materials.
-    pub custom_materials: &'a [GemMaterial],
-    /// Frame width.
-    pub width: u32,
-    /// Frame height.
-    pub height: u32,
-    /// The loaded HDR map's id when it lights this scene.
-    pub hdr_id: Option<u64>,
-}
-
-/// The render scene for `settings` -- see the module doc comment.
-#[must_use]
-pub fn scene_spec(settings: &RenderSettings, inputs: &SceneInputs<'_>) -> SceneSpec {
-    SceneSpec {
-        planes: planes_to_data(inputs.planes),
-        finishes: settings.finish_spec(),
-        material: MaterialSpec {
-            name: inputs.material.name.clone(),
-            custom_materials: inputs.custom_materials.to_vec(),
-            linked_design: inputs.material.linked_design.clone(),
-            overrides: settings.material_overrides_for(inputs.material),
-            // The custom materials' own silk and play-of-color (`GemMaterial::inclusions` is
-            // `serde(skip)`); empty when none carries any.
-            custom_material_inclusions: MaterialInclusionsSpec::list_of(inputs.custom_materials),
-        },
-        camera: settings.camera_spec(),
-        lighting: settings.lighting_spec(),
-        max_bounces: settings.max_bounces,
-        width: inputs.width,
-        height: inputs.height,
-        hdr_id: inputs.hdr_id,
-    }
-}
-
-/// [`scene_spec`] for a design that authors frosting.
-///
-/// `frosted` lists the planes the design frosts (indices into `inputs.planes`, as
-/// `Design::frosted_planes_from_solved` gives them). They are marked frosted on top of the
-/// girdle band when the settings' frosted-girdle toggle is on. The finishes travel as
-/// [`FinishSpec::PerFacet`], which the Worker protocol already carries. An empty `frosted` is
-/// exactly [`scene_spec`].
-#[must_use]
-pub fn scene_spec_with_frosting(
-    settings: &RenderSettings,
-    inputs: &SceneInputs<'_>,
-    frosted: &[u32],
-) -> SceneSpec {
-    let mut spec = scene_spec(settings, inputs);
-    if !frosted.is_empty() {
-        let finishes = facet_finishes_with_frosted(inputs.planes, settings.frosted_girdle, frosted);
-        if !finishes.is_empty() {
-            spec.finishes = FinishSpec::PerFacet(
-                finishes
-                    .iter()
-                    .map(|finish| *finish == FacetFinish::Frosted)
-                    .collect(),
-            );
-        }
-    }
-    spec
-}
-
-/// The desktop's default auto-solve budget in milliseconds
-/// (`DEFAULT_EDITOR_AUTO_SOLVE_BUDGET_MS`).
-pub const DEFAULT_AUTO_SOLVE_BUDGET_MS: u32 = 300;
-
-/// The five budgets the dock's auto-solve combo offers, in combo order: `0` is "Off", then
-/// 150 ms, 300 ms, 1 s and 3 s (the desktop's `editor_command_bar.slint`).
-pub const AUTO_SOLVE_BUDGETS_MS: [u32; 5] = [0, 150, 300, 1000, 3000];
-
-/// The largest auto-solve budget a stored payload may carry.
-const AUTO_SOLVE_BUDGET_CAP_MS: u32 = 60_000;
-
-/// The combo index of `budget_ms`: its position in [`AUTO_SOLVE_BUDGETS_MS`], or the
-/// last entry (3 s) for a budget that is not one of the five -- the desktop's rule.
-#[must_use]
-pub fn auto_solve_budget_index(budget_ms: u32) -> usize {
-    AUTO_SOLVE_BUDGETS_MS
-        .iter()
-        .position(|&b| b == budget_ms)
-        .unwrap_or(AUTO_SOLVE_BUDGETS_MS.len() - 1)
-}
-
-/// What `localStorage["pleochroma.settings.v1"]` holds.
-///
-/// `design_name` and `design_unsaved` are legacy fields: a current build keeps them per tab
-/// ([`crate::tab_state::TabState`]) and writes them here empty, but still reads them from an
-/// older payload.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SessionPayload {
-    /// The render and view settings.
-    pub render: RenderSettings,
-    /// The design's recorded `.asc` name (`None` for a design never saved).
-    pub design_name: Option<String>,
-    /// Whether the design had unsaved changes.
-    pub design_unsaved: bool,
-    /// The dock's auto-solve budget in milliseconds, `0` for off
-    /// ([`AUTO_SOLVE_BUDGETS_MS`]). A payload from an older build has none and takes
-    /// [`DEFAULT_AUTO_SOLVE_BUDGET_MS`].
-    pub auto_solve_budget_ms: u32,
-    /// The settings migrations this record has been through ([`CURRENT_SETTINGS_VERSION`]
-    /// once [`Self::migrated`] ran). A record without the field reads `0`, and so does
-    /// [`Self::default`]: both mean not migrated yet.
-    pub settings_version: u32,
-}
-
-/// The settings version a current build writes. `1`: GPU rendering is switched on once for
-/// every stored record, after which the stored value is the user's.
-pub const CURRENT_SETTINGS_VERSION: u32 = 1;
-
-impl Default for SessionPayload {
-    fn default() -> Self {
-        Self {
-            render: RenderSettings::default(),
-            design_name: None,
-            design_unsaved: false,
-            auto_solve_budget_ms: DEFAULT_AUTO_SOLVE_BUDGET_MS,
-            settings_version: 0,
-        }
-    }
-}
-
-impl SessionPayload {
-    /// Runs the one-time migrations a stored record has not been through, and marks it as
-    /// current: a record below version 1 gets `gpu_enabled = true`. A record at the current
-    /// version (or from a newer build) is returned unchanged, so a user who switched the GPU
-    /// off afterwards stays off, and calling this again changes nothing.
-    #[must_use]
-    pub fn migrated(mut self) -> Self {
-        if self.settings_version < 1 {
-            self.render.gpu_enabled = true;
-        }
-        self.settings_version = self.settings_version.max(CURRENT_SETTINGS_VERSION);
-        self
-    }
-
-    /// The stored auto-solve budget, capped so a hand-edited payload cannot make the
-    /// dock's threshold absurd.
-    #[must_use]
-    pub fn auto_solve_budget(&self) -> u32 {
-        self.auto_solve_budget_ms.min(AUTO_SOLVE_BUDGET_CAP_MS)
-    }
-
-    /// Parses a stored payload (unsanitised; see [`RenderSettings::sanitized`]).
-    ///
-    /// # Errors
-    ///
-    /// The JSON parser's message.
-    pub fn from_json(text: &str) -> Result<Self, String> {
-        serde_json::from_str(text).map_err(|e| e.to_string())
-    }
-
-    /// The JSON to store.
-    ///
-    /// # Errors
-    ///
-    /// The serializer's message (in practice unreachable for these types).
-    pub fn to_json(&self) -> Result<String, String> {
-        serde_json::to_string(self).map_err(|e| e.to_string())
-    }
 }
 
 /// The render material combo's entries.
@@ -704,6 +517,6 @@ pub fn lighting_options() -> Vec<String> {
     LightingPreset::ALL
         .iter()
         .filter(|preset| !preset.is_uv_lamp())
-        .map(|preset| preset.label().to_string())
+        .map(|preset| preset.title().to_string())
         .collect()
 }

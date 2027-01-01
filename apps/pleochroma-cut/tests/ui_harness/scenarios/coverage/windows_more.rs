@@ -1,37 +1,41 @@
-//! Click-through passes of the secondary windows: the Rough Planner, the Rig and Locate windows,
-//! the Compare window and the Rough Colour wizard. It also registers the `states_more.rs` states.
+//! Click-through passes of the secondary windows: the Rough Planner, the Rig and Locate windows
+//! and the Compare window. It also registers the `states_more.rs` states. The Rough Color wizard
+//! states are in `windows_reach.rs`.
 //!
 //! Proves: in each state every enabled control of the window is pressed once and every field
 //! touched, without a panic, an unexpected file dialog or an error toast. The Rough Planner
 //! states are a finished plan, saved plans, the question rows, the excluded list, a mesh-like
 //! rough and a block with typed inclusions; the Rig and Locate states a stored rig (the Rig and
-//! Calibrate tabs); the Compare state the split view with the Zones (ASET-style) row; the wizard
-//! states its eight steps.
+//! Calibrate tabs); the Compare state the split view with the Zones (ASET-style) row.
 //!
-//! The engine is the overlay one with `OVERLAY_DENY`, so the destructive pills (Delete, Remove,
+//! The engine is the overlay one with `smoke::COMMON_DENY`, so the destructive pills (Delete, Remove,
 //! Replace, Discard) are pressed too: the profile is rebuilt after every visible change. A press
 //! that closes the window is the control doing its job (`scope_may_close`, views named
 //! `Window/<state>`).
 
 use super::{
-    super::{Piece, existing_install},
-    overlay_states::{OVERLAY_DENY, deny},
+    super::{Piece, existing_install, planner_runs::open_ready_planner},
+    overlay_states::{press_until, shows, strings},
     overlays, setups, state_pieces, states_more,
+    windows_reach::{WindowScope, plan_block, press_to_show, run_window, run_window_scoped, save_plan},
 };
-use crate::support::{
-    Ctx, HarnessApp, Profile, SecondaryWindow, SettingsSeed, SweepOptions, WindowView,
-    app::{pump, wait_until},
-    coverage,
-    query::is_clickable_role,
-    smoke::{self, DenyMatch, DenyRule, SmokeHost, pleochroma_smoke},
-    sweep_options,
+use crate::{
+    scenarios::compare_windows::comparison_shown,
+    support::{
+        Ctx, HarnessApp, Profile, SecondaryWindow, SettingsSeed,
+        app::{pump, wait_until},
+        driving, reach,
+        smoke::DenyRule,
+    },
 };
 use pleochroma_cut::{
-    CompareMetricRow, CompareModel, RoughFinding, RoughPlanModel, harness_support,
+    BaselineModel, CompareModel, RoughFinding, RoughPlanModel,
+    harness_effects::judges::baseline::baseline_was_set,
+    harness_routes::control::Control, harness_support,
 };
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::time::Duration;
-use uiprobe::{backend::wait_until_labeled, report::Report};
+use uiprobe::backend::wait_until_labeled;
 
 /// The pieces of this file: one `overlay:more-*:<state>` piece per main-window state and one
 /// `window:<name>:<state>` piece per secondary-window state.
@@ -81,245 +85,29 @@ pub fn pieces() -> Vec<Piece> {
         existing_install,
         compare_split,
     ));
-    for (index, label) in ROUGH_COLOUR_LABELS.iter().enumerate() {
-        all.push(Piece::new(
-            format!("window:rough-colour:{label}"),
-            existing_install,
-            move |ctx| rough_colour_pass(ctx, index),
-        ));
-    }
     all
 }
 
-// ---------------------------------------------------------------------------------------------
-// The secondary-window host with the overlay deny list
-// ---------------------------------------------------------------------------------------------
-
-/// [`SmokeHost`] for one secondary window: restore = relaunch + `prepare`; the window must be
-/// open afterwards. Its fields are touched once, on the first restore. `relaunch` is false when
-/// `prepare` launches the app itself (through `overlays::launch_library`).
-struct WindowHost<'a> {
-    which: SecondaryWindow,
-    label: &'static str,
-    relaunch: bool,
-    app: &'a mut HarnessApp,
-    profile: &'a Profile,
-    seed: &'a SettingsSeed,
-    prepare: &'a mut dyn FnMut(&mut HarnessApp),
-    report: &'a mut Report,
-    fields_done: bool,
-}
-
-impl WindowHost<'_> {
-    /// The window's view, named `<Window>/<state>` so a press that closes it is expected.
-    fn view(&self) -> Option<WindowView> {
-        let mut view = overlays::secondary_view(self.which)?;
-        view.name = format!("{}/{}", view.name, self.label);
-        Some(view)
-    }
-}
-
-impl SmokeHost for WindowHost<'_> {
-    fn restore(&mut self) -> Result<Vec<WindowView>, String> {
-        if self.relaunch {
-            self.app.relaunch(self.profile, self.seed)?;
-        }
-        (self.prepare)(self.app);
-        overlays::grow(self.which);
-        pump(100);
-        let Some(view) = self.view() else {
-            return Err(format!(
-                "the window of the state {:?} is not open after its prepare step",
-                self.label
-            ));
-        };
-        if !self.fields_done {
-            self.fields_done = true;
-            let touched = overlays::touch_fields(&view, &|_| true);
-            println!(
-                "ui-harness:   window {}: {touched} field(s) touched",
-                self.label
-            );
-            self.app.ui().set_toast_visible(false);
-        }
-        Ok(self.view().into_iter().collect())
-    }
-
-    fn views(&self) -> Vec<WindowView> {
-        self.view().into_iter().collect()
-    }
-
-    fn notice(&mut self) -> Option<(String, String)> {
-        let ui = self.app.ui();
-        ui.get_toast_visible().then(|| {
-            (
-                ui.get_toast_type().to_string(),
-                ui.get_toast_message().to_string(),
-            )
-        })
-    }
-
-    fn clear_notice(&mut self) {
-        self.app.ui().set_toast_visible(false);
-    }
-
-    fn main_alive(&self) -> bool {
-        self.app.is_open()
-    }
-
-    fn report(&mut self) -> &mut Report {
-        &mut *self.report
-    }
-
-    fn sweep_options(&self) -> SweepOptions {
-        sweep_options()
-    }
-}
-
-/// One pass over `which` in the state `prepare` builds.
-fn run_window(
-    ctx: &mut Ctx<'_>,
-    which: SecondaryWindow,
-    label: &'static str,
-    relaunch: bool,
-    extra_deny: &'static [DenyRule],
-    prepare: &mut dyn FnMut(&mut HarnessApp),
-) {
-    let mut config = pleochroma_smoke(format!("window: {label}"));
-    config.deny = OVERLAY_DENY.to_vec();
-    config.extra_deny = extra_deny.to_vec();
-    config.scope_may_close = true;
-    let stats = {
-        let mut host = WindowHost {
-            which,
-            label,
-            relaunch,
-            app: &mut *ctx.app,
-            profile: ctx.profile,
-            seed: &ctx.seed,
-            prepare,
-            report: &mut *ctx.report,
-            fields_done: false,
-        };
-        smoke::run(&mut host, &config)
-    };
-    println!(
-        "ui-harness:   smoke {}: {} control(s), {} activated, {} denied, {} gone, {} closed the window, {} restore(s)",
-        config.state,
-        stats.enumerated,
-        stats.activated,
-        stats.denied,
-        stats.gone,
-        stats.closed,
-        stats.restores
-    );
-    ctx.check_health(&config.state);
-}
-
-/// Presses the first clickable element of `which` labelled `label`, as the engine would.
-pub(super) fn press_in(which: SecondaryWindow, label: &str) -> bool {
-    let Some(view) = overlays::secondary_view(which) else {
-        return false;
-    };
-    let target = view
-        .by_label(label)
-        .into_iter()
-        .find(|e| e.accessible_role().is_some_and(is_clickable_role));
-    let Some(element) = target else {
-        return false;
-    };
-    coverage::record_activation(&element);
-    coverage::record_wrappers(&view.root, &element, false);
-    element.invoke_accessible_default_action();
-    pump(250);
-    true
-}
-
-fn strings(items: &[&str]) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(
-        items
-            .iter()
-            .map(|s| SharedString::from(*s))
-            .collect::<Vec<_>>(),
-    ))
+/// Presses `button` in the Rough Planner and waits until the control `then` is on screen.
+fn press_planner(app: &HarnessApp, button: &str, then: &str) -> Result<(), String> {
+    press_to_show(
+        app,
+        SecondaryWindow::RoughPlanner,
+        Control::named(button),
+        then,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
 // Rough Planner
 // ---------------------------------------------------------------------------------------------
 
-const DENY_PLANNER_MESH: &[DenyRule] = &[deny(
-    DenyMatch::Contains,
-    "remove",
-    "removing an inclusion needs an imported mesh with an added inclusion",
-)];
-
-/// The library, the planner open with its materials listed; `false` when it did not open.
-fn planner_ready(app: &mut HarnessApp, profile: &Profile, library: bool) -> bool {
+/// The library, then the planner open with its materials listed.
+fn planner_ready(app: &mut HarnessApp, profile: &Profile) -> Result<(), String> {
     let seed = SettingsSeed::ExistingInstall;
-    if library && let Err(message) = overlays::launch_library(app, profile, &seed) {
-        println!("ui-harness:   planner state: {message}");
-        if !app.is_open() && app.relaunch(profile, &seed).is_err() {
-            return false;
-        }
-    }
-    if !overlays::open_planner(app) {
-        return false;
-    }
-    harness_support::rough_planner_window().is_some_and(|w| {
-        let model = w.global::<RoughPlanModel>();
-        wait_until_labeled("planner-open", Duration::from_secs(10), || {
-            model.get_materials().row_count() > 0
-        })
-    })
-}
-
-/// A 40 x 30 x 25 mm block planned over the whole library; waits (up to 60 s) for the layouts.
-fn plan_block(max_designs: i32) -> bool {
-    let Some(window) = harness_support::rough_planner_window() else {
-        return false;
-    };
-    let model = window.global::<RoughPlanModel>();
-    model.invoke_set_base(0);
-    model.set_rough_x("40".into());
-    model.set_rough_y("30".into());
-    model.set_rough_z("25".into());
-    model.set_max_designs(max_designs);
-    model.set_use_filter(false);
-    model.invoke_base_field_committed();
-    pump(250);
-    model.invoke_plan();
-    let _ = wait_until_labeled("planner-plan", Duration::from_secs(60), || {
-        !model.get_running()
-            && (model.get_results().row_count() > 0 || !model.get_error_text().is_empty())
-    });
-    model.get_results().row_count() > 0
-}
-
-/// Saves every result under the suggested name; answers the replace question when it comes.
-fn save_plan() -> bool {
-    let Some(window) = harness_support::rough_planner_window() else {
-        return false;
-    };
-    let model = window.global::<RoughPlanModel>();
-    model.invoke_begin_save(false);
-    pump(150);
-    if model.get_save_name().is_empty() {
-        return false;
-    }
-    model.invoke_confirm_save();
-    let _ = wait_until_labeled("planner-save", Duration::from_secs(15), || {
-        model.get_saved_plans().row_count() > 0 || model.get_confirm_overwrite_open()
-    });
-    if model.get_confirm_overwrite_open() {
-        model.invoke_confirm_overwrite(true);
-    }
-    let _ = wait_until_labeled("planner-save", Duration::from_secs(15), || {
-        model.get_saved_plans().row_count() > 0
-            && !model.get_confirm_overwrite_open()
-            && !model.get_save_name_open()
-    });
-    model.get_saved_plans().row_count() > 0
+    overlays::launch_library(app, profile, &seed)?;
+    open_ready_planner(app)?;
+    Ok(())
 }
 
 /// The first planner step that needs no plan (see [`planner_step`]).
@@ -335,36 +123,167 @@ fn first_design_name(model: &RoughPlanModel<'_>, result: usize) -> Option<String
         .map(|group| group.name.to_string())
 }
 
-/// Presses the "..." menu button of the first saved plan, then the entry `item` of its menu (the
-/// rename row and the delete question open from there).
-fn saved_plan_menu(model: &RoughPlanModel<'_>, item: &str) {
-    if let Some(plan) = model.get_saved_plans().row_data(0) {
-        press_in(
-            SecondaryWindow::RoughPlanner,
-            &format!("Menu of {}", plan.name),
+/// The name of the first saved plan.
+fn first_saved_plan(model: &RoughPlanModel<'_>) -> Result<String, String> {
+    model
+        .get_saved_plans()
+        .row_data(0)
+        .map(|plan| plan.name.to_string())
+        .ok_or_else(|| "no saved plan is listed".to_owned())
+}
+
+/// Saves every planner result and shows the Saved Plans tab once it lists the plan.
+fn saved_plans_tab(model: &RoughPlanModel<'_>) -> Result<(), String> {
+    save_plan()?;
+    model.set_results_tab(1);
+    // The list is read back from the library on a worker after the save.
+    reach(
+        "the saved plans list shows the plan",
+        Duration::from_secs(10),
+        || model.get_saved_plans().row_count() > 0,
+    )?;
+    pump(250);
+    Ok(())
+}
+
+/// Presses the "..." menu button of the first saved plan, then the entry `entry` of its menu.
+///
+/// `then` is the control that entry brings (the rename field, the delete question). With `None`
+/// the entry opens the plan, and the opened plan's banner is waited for.
+fn saved_plan_menu(
+    app: &HarnessApp,
+    model: &RoughPlanModel<'_>,
+    entry: &str,
+    then: Option<&str>,
+) -> Result<(), String> {
+    let plan = first_saved_plan(model)?;
+    press_planner(app, &format!("Menu of {plan}"), entry)?;
+    if let Some(then) = then {
+        press_planner(app, entry, then)
+    } else {
+        let button = Control::named(entry).in_window(SecondaryWindow::RoughPlanner);
+        let credit = driving::press(app, button)?;
+        let opened = reach(
+            "the opened plan shows its banner",
+            Duration::from_secs(15),
+            || !model.get_loaded_banner().is_empty(),
         );
-        press_in(SecondaryWindow::RoughPlanner, item);
+        credit.judge(opened.is_ok());
+        opened
     }
+}
+
+/// The Plan Settings step with a mesh-like rough's "Scan Plan Time Limit" field shown (set
+/// directly: Rust pushes the flags after a mesh file dialog, which has no file here).
+fn scan_time_limit(model: &RoughPlanModel<'_>) -> Result<(), String> {
+    model.set_locate_possible(true);
+    model.set_time_limit_applies(true);
+    model.set_open_step(3);
+    reach(
+        "the Scan Plan Time Limit field is shown",
+        Duration::from_secs(5),
+        || {
+            overlays::secondary_view(SecondaryWindow::RoughPlanner)
+                .is_some_and(|view| view.has("Scan Plan Time Limit (s)"))
+        },
+    )
+}
+
+/// The planner states 10 to 13, none of which needs a plan.
+fn plan_free_step(
+    app: &HarnessApp,
+    model: &RoughPlanModel<'_>,
+    step: u8,
+) -> Result<(), String> {
+    match step {
+        10 => scan_time_limit(model),
+        // The Crystal Axis step of a sapphire block with its axis set, and the Find the Axis menu.
+        11 => {
+            super::planner_axis::axis_set(model)?;
+            model.set_open_step(1);
+            pump(250);
+            press_planner(app, "Find the Axis", "Align to Face")
+        }
+        // The Shape Cuts step with one edge cut, and the menu of the edge it sits on.
+        12 => {
+            model.invoke_set_base(0);
+            model.set_rough_x("40".into());
+            model.set_rough_y("30".into());
+            model.set_rough_z("25".into());
+            model.invoke_base_field_committed();
+            if model.get_open_step() != 2 {
+                let step = if model.get_axis_available() { "Step 3: Shape Cuts" } else { "Step 2: Shape Cuts" };
+                press_planner(app, step, "+Edge")?;
+            }
+            press_planner(app, "+Edge", "Edge of the Cut")?;
+            if model.get_selected_cut() != 0
+                || model.get_cuts().row_data(0).is_none_or(|cut| cut.kind != 0)
+            {
+                return Err("Add Edge did not select the new edge cut".to_owned());
+            }
+            let edge = model.get_edge_options().row_data(1)
+                .ok_or("the cut offers no second edge")?;
+            press_planner(app, "Edge of the Cut", &edge)
+        }
+        // A scan card with an import report (set directly: the file dialog has no file here),
+        // the layer toggles of the scan and the scan's "..." menu.
+        _ => scan_card(app, model),
+    }
+}
+
+/// Opens the rule of the design in the selected planner result.
+fn open_design_rule(app: &HarnessApp, model: &RoughPlanModel<'_>) -> Result<(), String> {
+    const DONE: &str = "Done with the Orientation Rule of This Design";
+    const KIND: &str = "Kind of Orientation Rule";
+    let name = super::planner_axis::design_selected_with_axis(model)?;
+    let entry = model.get_design_rule_entry();
+    let menu = format!("Menu of {name}");
+    press_planner(app, &menu, "Orientation Rule...")?;
+    press_planner(app, "Orientation Rule...", DONE)?;
+    press_to_show(
+        app,
+        SecondaryWindow::RoughPlanner,
+        Control::named("Set")
+            .role(uiprobe::AccessibleRole::RadioButton)
+            .inside_component("DesignRule"),
+        KIND,
+    )?;
+    if model.get_design_rule_entry() != entry || model.get_design_rule_choice() != 2 {
+        return Err(format!("the new rule does not belong to {name:?} (entry {entry})"));
+    }
+    let which = SecondaryWindow::RoughPlanner;
+    let done = driving::press(app, Control::named(DONE).inside_component("DesignRule").in_window(which))?;
+    let closed = reach("Done closes this design's rule", Duration::from_secs(5), || {
+        overlays::secondary_view(which).is_some_and(|view| !view.has(DONE))
+    });
+    done.judge(closed.is_ok());
+    closed?;
+    // The pass sees the actual open editor with its custom rule controls.
+    press_planner(app, &menu, "Orientation Rule...")?;
+    press_planner(app, "Orientation Rule...", KIND)
 }
 
 /// What `step` of the planner states does. Steps before [`PLAN_FREE_FROM`] and the saved-plan
 /// step first plan a block; the others need no plan. Folded parts of the window (a closed step, a
 /// menu) build no controls, so the states open them: a step with `open_step`, a menu with a press
 /// of its button.
-fn planner_step(app: &mut HarnessApp, profile: &Profile, step: u8) {
+fn planner_step(app: &mut HarnessApp, profile: &Profile, step: u8) -> Result<(), String> {
     let needs_plan = step < PLAN_FREE_FROM || step == SAVED_OPEN_STEP;
-    if !planner_ready(app, profile, true) || (needs_plan && !plan_block(2)) {
-        return;
+    planner_ready(app, profile)?;
+    if needs_plan {
+        plan_block(2)?;
     }
-    let Some(window) = harness_support::rough_planner_window() else {
-        return;
-    };
+    let window =
+        harness_support::rough_planner_window().ok_or("the Rough Planner window is not there")?;
     let model = window.global::<RoughPlanModel>();
     match step {
         // The result list with one layout selected (the view toggles, the legend).
         1 => {
             model.invoke_select_result(0);
             model.set_view_mode(1);
+            reach("the first layout is selected", Duration::from_secs(5), || {
+                model.get_selected_result() == 0
+            })?;
         }
         // Cuts of every kind, one undone so Redo is enabled; the Shape Cuts step is open.
         2 => {
@@ -374,21 +293,34 @@ fn planner_step(app: &mut HarnessApp, profile: &Profile, step: u8) {
                 pump(150);
             }
             model.invoke_undo_shape();
+            if !model.get_can_undo() {
+                return Err("four cuts and one Undo leave nothing to undo".to_owned());
+            }
         }
         // Planning again over results that were not saved asks whether to replace them.
-        3 => model.invoke_plan(),
+        3 => {
+            model.invoke_plan();
+            reach("the replace question opens", Duration::from_secs(10), || {
+                model.get_confirm_replace_open()
+            })?;
+        }
         // The name row of a save.
-        4 => model.invoke_begin_save(false),
+        4 => {
+            model.invoke_begin_save(false);
+            reach("the name row is open", Duration::from_secs(5), || {
+                model.get_save_name_open()
+            })?;
+        }
         // The replace-saved-plan question.
-        5 => overwrite_question(&window),
+        5 => overwrite_question(&window)?,
         // The Saved Plans tab, plain / with Rename open / with the Delete question asking.
-        6..=8 if save_plan() => {
-            model.set_results_tab(1);
-            pump(250);
+        6..=8 => {
+            saved_plans_tab(&model)?;
             if step == 7 {
-                saved_plan_menu(&model, "Rename");
+                let field = format!("New Name of {}", first_saved_plan(&model)?);
+                saved_plan_menu(app, &model, "Rename", Some(&field))?;
             } else if step == 8 {
-                saved_plan_menu(&model, "Delete");
+                saved_plan_menu(app, &model, "Delete", Some("Yes, Delete"))?;
             }
         }
         // The "..." menu of a design card: the layout is selected and its menu is open.
@@ -399,65 +331,43 @@ fn planner_step(app: &mut HarnessApp, profile: &Profile, step: u8) {
                 .set_colour_available(true);
             model.invoke_select_result(0);
             pump(300);
-            if let Some(name) = first_design_name(&model, 0) {
-                press_in(SecondaryWindow::RoughPlanner, &format!("Menu of {name}"));
-            }
+            let name = first_design_name(&model, 0)
+                .ok_or("the plan's first layout names no design")?;
+            press_planner(app, &format!("Menu of {name}"), "Orientation Rule...")?;
         }
-        // The Plan Settings step with a mesh-like rough's "Scan time limit" field shown (set
-        // directly: Rust pushes the flag after a mesh file dialog, which has no file here).
-        10 => {
-            model.set_locate_possible(true);
-            model.set_open_step(3);
-        }
-        // The Crystal Axis step of a sapphire block with its axis set, and the Find the Axis menu.
-        11 => {
-            super::planner_axis::axis_set(&model);
-            model.set_open_step(1);
-            pump(250);
-            press_in(SecondaryWindow::RoughPlanner, "Find the Axis");
-        }
-        // The Shape Cuts step with one edge cut, and the menu of the edge it sits on.
-        12 => {
-            model.set_open_step(2);
-            model.invoke_add_cut(0);
-            pump(300);
-            press_in(SecondaryWindow::RoughPlanner, "Edge of the Cut");
-        }
-        // A scan card with an import report (set directly: the file dialog has no file here),
-        // the layer toggles of the scan and the scan's "..." menu.
-        13 => scan_card(&model),
+        // The states from the Plan Settings step to the scan card need no plan.
+        10..=13 => plan_free_step(app, &model, step)?,
         // The Saved Plans tab with the "Open" entry of the first plan's menu pressed (it opens the
         // plan and brings the Layouts tab back).
-        SAVED_OPEN_STEP if save_plan() => {
-            model.set_results_tab(1);
-            pump(250);
-            saved_plan_menu(&model, "Open");
+        SAVED_OPEN_STEP => {
+            saved_plans_tab(&model)?;
+            saved_plan_menu(app, &model, "Open", None)?;
         }
         // A sapphire block planned with its axis set and a design selected: the design card
         // menu with "Orientation Rule..." enabled, pressed (the design's rule editor opens).
         DESIGN_RULE_STEP => {
-            if let Some(name) = super::planner_axis::design_selected_with_axis(&model) {
-                press_in(SecondaryWindow::RoughPlanner, &format!("Menu of {name}"));
-                if model.get_design_rule_entry() >= 0 {
-                    press_in(SecondaryWindow::RoughPlanner, "Orientation Rule...");
-                }
-            }
+            open_design_rule(app, &model)?;
         }
         _ => {}
     }
     pump(300);
+    Ok(())
 }
 
 /// A scan whose convex outline the planner works on, with a repaired hole that has a place, a
 /// problem that has none, the layer toggles of a scan and the card's menu open. Set directly,
 /// because Rust pushes these after a mesh file dialog, which has no file here.
-fn scan_card(model: &RoughPlanModel<'_>) {
+fn scan_card(app: &HarnessApp, model: &RoughPlanModel<'_>) -> Result<(), String> {
     model.set_base_kind(3);
+    model.set_scan_card_shown(true);
+    model.set_scan_can_reread(true);
     model.set_scan_file("harness_scan.stl".into());
     model.set_scan_stats("48,212 triangles \u{b7} 1 cavity".into());
     model.set_scan_size_text("30.1 \u{d7} 58.7 \u{d7} 21.4 mm".into());
     model.set_scan_verdict(1);
     model.set_scan_verdict_text("its convex outline".into());
+    model.set_scan_refusal_file("other_scan.stl".into());
+    model.set_scan_refusal_text("The file has no triangles.".into());
     model.set_scan_findings(ModelRc::new(VecModel::from(vec![
         RoughFinding {
             level: 2,
@@ -476,69 +386,81 @@ fn scan_card(model: &RoughPlanModel<'_>) {
     harness_support::queue_picker_cancel();
     harness_support::queue_picker_cancel();
     pump(300);
-    press_in(SecondaryWindow::RoughPlanner, "Scan Menu");
+    press_planner(app, "Scan Menu", "Re-read")
 }
 
 /// Saves a plan, then saves again under the same name until the replace question is open.
-fn overwrite_question(window: &pleochroma_cut::RoughPlannerWindow) {
-    if !save_plan() {
-        return;
-    }
+/// A missing saved row or a replace question that never opened is the state's failure, not a
+/// pass.
+fn overwrite_question(window: &pleochroma_cut::RoughPlannerWindow) -> Result<(), String> {
+    save_plan()?;
     let model = window.global::<RoughPlanModel>();
+    // The list is read back from the library on a worker after the save.
+    reach(
+        "the saved plans list shows the plan",
+        Duration::from_secs(10),
+        || model.get_saved_plans().row_count() > 0,
+    )?;
     let Some(taken) = model.get_saved_plans().row_data(0).map(|row| row.name) else {
-        return;
+        return Err(
+            "the plan was not saved: the saved plans list shows no row to replace".to_owned(),
+        );
     };
     model.invoke_begin_save(false);
     pump(150);
     model.set_save_name(taken);
     model.invoke_confirm_save();
-    let _ = wait_until(Duration::from_secs(10), || {
+    if !wait_until_labeled("planner-overwrite", Duration::from_secs(10), || {
         model.get_confirm_overwrite_open()
-    });
+    }) {
+        return Err(
+            "the replace question did not open within 10 s after saving under the same name"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
-/// The mesh-like rough: the controls of an imported mesh (inclusions, the scan time limit,
-/// locate), set directly because Rust pushes these flags after the mesh file dialog, which has no
-/// file here. The excluded list and the weighed cylinder are states of `windows_reach.rs`.
-fn planner_mesh(app: &mut HarnessApp, profile: &Profile) {
-    if !planner_ready(app, profile, true) {
-        return;
-    }
-    let Some(window) = harness_support::rough_planner_window() else {
-        return;
-    };
+/// A mesh-like rough without an inclusion: an inclusion there needs a mesh file.
+///
+/// The controls of an imported mesh (inclusions, the scan time limit, locate) are set directly,
+/// because Rust pushes these flags after the mesh file dialog, which has no file here. The
+/// excluded list and the weighed cylinder are states of `windows_reach.rs`.
+fn planner_mesh(app: &mut HarnessApp, profile: &Profile) -> Result<(), String> {
+    planner_ready(app, profile)?;
+    let window =
+        harness_support::rough_planner_window().ok_or("the Rough Planner window is not there")?;
     let model = window.global::<RoughPlanModel>();
     model.set_inclusions_possible(true);
     model.set_locate_possible(true);
-    model.set_inclusion_rows(strings(&["Inclusion 1: 4.0 x 4.0 x 4.0 mm, 64.0 mm3"]));
     harness_support::queue_picker_cancel();
     harness_support::queue_picker_cancel();
     pump(300);
+    Ok(())
 }
 
-/// A block that takes typed inclusions: the kind box, the position and size fields of an
-/// ellipsoid and the Add button, set directly (the flags are pushed by Rust after the first
-/// model mirror, which the harness has not waited for). The Locate controls stay hidden: a block
-/// has no mesh to trace photos through. Add with the sizes empty is refused on the error line and
-/// changes nothing; a mesh file kind would open the file dialog, which is cancelled.
-fn planner_block_inclusions(app: &mut HarnessApp, profile: &Profile) {
-    if !planner_ready(app, profile, true) {
-        return;
-    }
-    let Some(window) = harness_support::rough_planner_window() else {
-        return;
-    };
+/// A block with a sphere in it and the form open on Ellipsoid.
+///
+/// The sphere is added the way Add Inclusion does. The Locate controls stay hidden: a block has
+/// no mesh to trace photos through. Add with the Y and Z sizes empty is refused on the error line
+/// and changes nothing; a mesh file kind would open the file dialog, which is cancelled.
+fn planner_block_inclusions(app: &mut HarnessApp, profile: &Profile) -> Result<(), String> {
+    planner_ready(app, profile)?;
+    let window =
+        harness_support::rough_planner_window().ok_or("the Rough Planner window is not there")?;
     let model = window.global::<RoughPlanModel>();
-    model.set_inclusions_possible(true);
-    model.set_inclusion_placement_possible(true);
-    model.set_locate_possible(false);
+    model.invoke_set_base(0);
+    model.set_rough_x("40".into());
+    model.set_rough_y("30".into());
+    model.set_rough_z("25".into());
+    model.invoke_base_field_committed();
+    pump(250);
+    overlays::passes::add_sphere(&model)?;
     model.set_inclusion_kind_index(2);
-    model.set_inclusion_centre_text("9.2, 5.5, 4.8".into());
-    model.set_inclusion_rows(strings(&["Inclusion 1: 3.0 x 2.0 x 1.5 mm, 9.4 mm3"]));
     harness_support::queue_picker_cancel();
     pump(300);
     // The new-inclusion form (its kind box and Position X/Y/Z) folds open from this button.
-    press_in(SecondaryWindow::RoughPlanner, "Add an Inclusion");
+    press_planner(app, "Add an Inclusion", "Position X (mm)")
 }
 
 /// The planner states (`planner_step`) by step number. Steps from `PLAN_FREE_FROM` on need no
@@ -581,12 +503,18 @@ fn planner_step_pass(ctx: &mut Ctx<'_>, index: usize) {
     let profile: &Profile = ctx.profile;
     let step = u8::try_from(index).expect("the label list is far shorter than 256 entries");
     let mut prepare = |app: &mut HarnessApp| planner_step(app, profile, step);
-    run_window(
+    let scope = match step {
+        9 => WindowScope::Menu("Design Menu"),
+        13 => WindowScope::Menu("Scan Menu"),
+        _ => WindowScope::Window,
+    };
+    run_window_scoped(
         ctx,
         SecondaryWindow::RoughPlanner,
         PLANNER_STEP_LABELS[index],
         false,
         &[],
+        scope,
         &mut prepare,
     );
 }
@@ -600,7 +528,7 @@ fn planner_mesh_pass(ctx: &mut Ctx<'_>) {
         SecondaryWindow::RoughPlanner,
         PLANNER_MESH_LABEL,
         false,
-        DENY_PLANNER_MESH,
+        &[],
         &mut prepare,
     );
 }
@@ -614,7 +542,7 @@ fn planner_block_inclusions_pass(ctx: &mut Ctx<'_>) {
         SecondaryWindow::RoughPlanner,
         PLANNER_BLOCK_INCLUSIONS_LABEL,
         false,
-        DENY_PLANNER_MESH,
+        &[],
         &mut prepare,
     );
 }
@@ -624,38 +552,42 @@ fn planner_block_inclusions_pass(ctx: &mut Ctx<'_>) {
 // ---------------------------------------------------------------------------------------------
 
 /// Locate window from the planner, then the Rig window from Locate with one rig stored.
-fn rig_prepare(app: &HarnessApp, tab: i32, ortho: bool) {
-    if !overlays::open_planner(app) {
-        return;
-    }
+fn rig_prepare(app: &HarnessApp, tab: i32, ortho: bool) -> Result<(), String> {
+    overlays::open_planner(app)?;
     pump(300);
-    if let Some(window) = harness_support::rough_planner_window() {
-        window.global::<RoughPlanModel>().invoke_locate_inclusion();
-    }
+    harness_support::rough_planner_window()
+        .ok_or("the Rough Planner window is not there")?
+        .global::<RoughPlanModel>()
+        .invoke_locate_inclusion();
     if !overlays::wait_open(SecondaryWindow::Locate) {
-        return;
+        return Err("the Locate window did not open".to_owned());
     }
-    if let Some(window) = harness_support::locate_window() {
-        window.invoke_edit_rigs();
-    }
+    harness_support::locate_window()
+        .ok_or("the Locate window is not there")?
+        .invoke_edit_rigs();
     if !overlays::wait_open(SecondaryWindow::Rig) {
-        return;
+        return Err("the Rig window did not open".to_owned());
     }
-    let Some(rig) = harness_support::rig_window() else {
-        return;
-    };
+    let rig = harness_support::rig_window().ok_or("the Rig window is not there")?;
     rig.invoke_new_rig();
     pump(200);
     rig.set_name_text("Harness rig".into());
     rig.invoke_save_rig();
-    let _ = wait_until(Duration::from_secs(10), || {
+    // An earlier pass stored the rig of this name: "Replace Rig".
+    if rig.get_question_open() {
+        rig.invoke_question_no();
+    }
+    if !wait_until(Duration::from_secs(10), || {
         rig.get_rig_names().row_count() > 0
-    });
+    }) {
+        return Err("the rig was not stored within 10 s".to_owned());
+    }
     rig.set_tab(tab);
     rig.set_gen_ortho(ortho);
     harness_support::queue_picker_cancel();
     harness_support::queue_picker_cancel();
     pump(250);
+    Ok(())
 }
 
 /// The Rig / Locate passes: label, window, Rig tab, parallel projection.
@@ -685,200 +617,65 @@ fn rig_pass(ctx: &mut Ctx<'_>, index: usize) {
 fn compare_split(ctx: &mut Ctx<'_>) {
     let profile: &Profile = ctx.profile;
     let none: &'static [DenyRule] = &[];
-    let mut prepare = |app: &mut HarnessApp| {
+    let mut prepare = |app: &mut HarnessApp| -> Result<(), String> {
         let seed = SettingsSeed::ExistingInstall;
-        if overlays::launch_library(app, profile, &seed).is_err() {
-            return;
-        }
+        overlays::launch_library(app, profile, &seed)?;
         let ui = app.ui().clone_strong();
         let editor = ui.global::<pleochroma_cut::EditorModel>();
         editor.invoke_load_selected();
         if !wait_until(Duration::from_secs(10), || editor.get_has_design()) {
-            return;
+            return Err("the selected design did not load within 10 s".to_owned());
         }
-        // Waits for the snapshot to be held first: the design just loaded is snapshotted only
-        // when its background solve lands.
-        if let Err(message) = setups::snapshot_and_open_compare(&ui) {
-            println!("ui-harness:   compare split state: {message}");
-            return;
-        }
-        if let Some(window) = harness_support::compare_window() {
-            let compare = window.global::<CompareModel>();
-            // The background solve lands later and rewrites `can_keep`, the figures and the tilt
-            // flags; the properties below are set only after its figures arrived, or they would be
-            // overwritten (the strip, hence the tilt button, shows only with figure rows).
-            let landed = wait_until_labeled("compare-solved", Duration::from_secs(20), || {
-                compare.get_metric_rows().row_count() > 0
-            });
-            if !landed {
-                compare.set_metric_rows(ModelRc::new(VecModel::from(vec![CompareMetricRow {
-                    label: "Windowing".into(),
-                    before: "1.0".into(),
-                    after: "1.0".into(),
-                    change: "0.0".into(),
-                    verdict: "about the same".into(),
-                    tone: 0,
-                }])));
-            }
-            // The Zones (ASET-style) row sits under the figure rows; it holds two bars and the
-            // change, no control, and a lighting footnote joins the table with it.
-            compare.set_has_aset(true);
-            compare.set_aset_before(ModelRc::new(VecModel::from(vec![44.0, 19.0, 33.0, 4.0])));
-            compare.set_aset_after(ModelRc::new(VecModel::from(vec![44.0, 19.0, 16.0, 21.0])));
-            compare.set_aset_change("Blue -17, Dark +17".into());
-            // A snapshot comparison offers only Close; Retarget and Optimize also offer Discard
-            // and Keep After, which these two properties show and enable.
-            compare.set_show_keep_discard(true);
-            compare.set_can_keep(true);
-            compare.set_tilt_done(false);
-            compare.set_mode_index(1);
-            compare.set_reference_options(strings(&["Current design", "Harness variant"]));
-            compare.set_reference_available(true);
-            compare.set_tilt_available(true);
-            compare.set_tilt_running(true);
-            compare.set_tilt_progress(0.4);
-        }
+        setups::wait_compare_source(&ui)?;
+        let baseline = ui.global::<BaselineModel>();
+        let opened_label = baseline.get_label();
+        let set = Control::named("Set as Baseline").inside_labelled("Baseline Menu");
+        press_until(app, Control::named("Baseline"), "the Baseline menu is open", || shows(app, set))?;
+        press_until(app, set, "the baseline just set replaced the opening baseline", || {
+            let label = baseline.get_label();
+            label != opened_label && baseline_was_set(&label, editor.get_has_snapshot())
+        })?;
+        setups::open_held_comparison(&ui)
+            .map_err(|message| format!("the compare window did not open: {message}"))?;
+        let window = harness_support::compare_window().ok_or("the Compare window is not there")?;
+        let compare = window.global::<CompareModel>();
+        // The background solve lands later and rewrites `can_keep`, the figures and the tilt
+        // flags; the properties below are set only after its result is shown, or they would be
+        // overwritten (the strip, hence the tilt button, shows only with figure rows). A
+        // comparison that does not solve is a fault of the app.
+        reach("the current comparison solves both sides of the same stone", Duration::from_secs(40), || {
+            comparison_shown() && harness_support::comparison_unsettled().is_none()
+                && compare.get_before_image().to_rgba8()
+                    .zip(compare.get_after_image().to_rgba8())
+                    .is_some_and(|(before, after)| before.as_bytes() == after.as_bytes())
+        })?;
+        // The Zones (ASET-style) row sits under the figure rows; it holds two bars and the
+        // change, no control, and a lighting footnote joins the table with it.
+        compare.set_has_aset(true);
+        compare.set_aset_before(ModelRc::new(VecModel::from(vec![44.0, 19.0, 33.0, 4.0])));
+        compare.set_aset_after(ModelRc::new(VecModel::from(vec![44.0, 19.0, 16.0, 21.0])));
+        compare.set_aset_change("Blue -17, Dark +17".into());
+        // Retarget and Optimize alone offer to apply, so the reason is cleared here. The window
+        // offers only Close: the pane of the main window alone reads the property, and
+        // setting it here must add no control.
+        compare.set_keep_problem("".into());
+        compare.set_tilt_done(false);
+        compare.set_mode_index(1);
+        compare.set_reference_options(strings(&["Current design", "Harness variant"]));
+        compare.set_reference_available(true);
+        compare.set_tilt_available(true);
+        compare.set_tilt_running(true);
+        compare.set_tilt_progress(0.4);
         pump(300);
+        Ok(())
     };
     run_window(
         ctx,
         SecondaryWindow::Compare,
-        "split view, reference choice, tilt running",
+        "split view, flags of the main window, tilt running",
         false,
         none,
         &mut prepare,
     );
 }
 
-// ---------------------------------------------------------------------------------------------
-// Rough Colour wizard
-// ---------------------------------------------------------------------------------------------
-
-const DENY_ROUGH_COLOUR: &[DenyRule] = &[
-    deny(
-        DenyMatch::Contains,
-        "prepare photos",
-        "long job: loads and aligns eight backlit photos",
-    ),
-    deny(
-        DenyMatch::Contains,
-        "start fit",
-        "long job: traces light through the stone for every view",
-    ),
-    deny(
-        DenyMatch::Contains,
-        "refine geometry",
-        "long job: repeats the fit",
-    ),
-    deny(
-        DenyMatch::Contains,
-        "fit zone",
-        "long job: fits a primitive to the marks",
-    ),
-    deny(
-        DenyMatch::Contains,
-        "suggest from the photos",
-        "long job: looks for color boundaries in the photos",
-    ),
-    deny(
-        DenyMatch::Contains,
-        "export report",
-        "writes a report and pictures to a folder",
-    ),
-];
-
-/// The wizard opened from the planner, put on `step` with the lists a finished earlier step would
-/// have filled (rigs, cameras, backlights, shapes); step 5 also adds a zone so the zone list and
-/// its parameters exist. `busy` shows the Cancel pill.
-fn rough_colour_prepare(app: &HarnessApp, step: i32, busy: bool) {
-    use pleochroma_cut::{ViewRow, Zoning};
-    if !overlays::open_planner(app) {
-        return;
-    }
-    pump(300);
-    if let Some(window) = harness_support::rough_planner_window() {
-        window.global::<Zoning>().invoke_open_rough_colour();
-    }
-    if !overlays::wait_open(SecondaryWindow::RoughColor) {
-        return;
-    }
-    let Some(w) = harness_support::rough_color_window() else {
-        return;
-    };
-    w.set_step_titles(strings(&[
-        "Checklist",
-        "Photos",
-        "Calibration",
-        "Masks",
-        "Surfaces",
-        "Fit",
-        "Compare",
-        "Accept",
-    ]));
-    w.set_step_ok(ModelRc::new(VecModel::from(vec![true; 8])));
-    w.set_rig_names(strings(&["Harness rig"]));
-    w.set_camera_names(strings(&["Harness camera"]));
-    w.set_backlight_names(strings(&["Harness panel"]));
-    w.set_led_names(strings(&["White LED"]));
-    w.set_host_names(strings(&["Unknown", "Quartz"]));
-    w.set_show_host_picker(true);
-    w.set_shape_names(strings(&["Plane", "Sphere", "Box", "Prism"]));
-    w.set_view_rows(ModelRc::new(VecModel::from(vec![
-        ViewRow {
-            name: "+X".into(),
-            status: "found".into(),
-            active: true,
-        },
-        ViewRow {
-            name: "-X".into(),
-            status: "found".into(),
-            active: false,
-        },
-    ])));
-    harness_support::queue_picker_cancel();
-    harness_support::queue_picker_cancel();
-    // `add_zone` ends in `push_steps`, which writes the wizard's own step back (0): the zone is
-    // added before the step is set.
-    if step == 5 {
-        w.invoke_add_zone(0);
-        pump(400);
-    }
-    w.set_step(step);
-    if busy {
-        w.set_busy(true);
-        w.set_busy_text("Working...".into());
-    }
-    pump(300);
-}
-
-/// The eight wizard steps, then the busy state (the last entry).
-const ROUGH_COLOUR_LABELS: [&str; 9] = [
-    "step 1, checklist",
-    "step 2, photos",
-    "step 3, calibration",
-    "step 4, masks",
-    "step 5, surfaces",
-    "step 6, fit with a zone",
-    "step 7, compare",
-    "step 8, accept",
-    "a step running",
-];
-
-/// The pass of `ROUGH_COLOUR_LABELS[index]`.
-fn rough_colour_pass(ctx: &mut Ctx<'_>, index: usize) {
-    let busy = index >= 8;
-    let step = if busy {
-        0
-    } else {
-        i32::try_from(index).expect("the label list is far shorter than i32::MAX entries")
-    };
-    let mut prepare = |app: &mut HarnessApp| rough_colour_prepare(app, step, busy);
-    run_window(
-        ctx,
-        SecondaryWindow::RoughColor,
-        ROUGH_COLOUR_LABELS[index],
-        true,
-        DENY_ROUGH_COLOUR,
-        &mut prepare,
-    );
-}

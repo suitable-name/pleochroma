@@ -3,7 +3,10 @@
 #[path = "optical_throughput_support/mod.rs"]
 mod support;
 
-use pleochroma_ai::gpu_optics::{CUDA_OPTICAL_PROVENANCE, CudaOpticalScorer};
+use pleochroma_ai::{
+    env::CUDA_ENVIRONMENT_MATH,
+    gpu_optics::{CUDA_OPTICAL_PROVENANCE, CudaOpticalScorer},
+};
 use serde_json::json;
 use std::{process::ExitCode, time::Instant};
 use support::{CaseSpec, Config, Fixture, Score, Sink, run_case};
@@ -83,6 +86,7 @@ fn header(config: &Config, sink: &mut Sink) -> Result<(), String> {
         "schema_version": 1, "benchmark": "optical_throughput",
         "crate_version": env!("CARGO_PKG_VERSION"),
         "cuda_optical_provenance": CUDA_OPTICAL_PROVENANCE,
+        "cuda_environment_math": CUDA_ENVIRONMENT_MATH,
         "process_id": std::process::id(), "config": config,
         "origin_unix_ms": sink.origin_unix_ms(),
         "fidelity": "Fast", "lighting": "IsoHemisphere",

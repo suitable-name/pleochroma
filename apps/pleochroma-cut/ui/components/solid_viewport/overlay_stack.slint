@@ -1,4 +1,3 @@
-import { Theme } from "../../theme.slint";
 import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { ExportModel } from "../../models/export.slint";
@@ -11,6 +10,7 @@ import { SurfaceModel } from "../../models/surface.slint";
 import { OpticalPanel } from "../gem_viewport/optical_panel.slint";
 import { LiveFigures } from "../gem_viewport/live_figures.slint";
 import { ManipulateOverlay, SliceLineOverlay } from "manipulate_overlay.slint";
+import { ShowState } from "show_menu.slint";
 import { ManipulateHintBar } from "hint_bar.slint";
 import { MeetPickOverlay } from "meet_pick_overlay.slint";
 import { EditFigures } from "edit_figures.slint";
@@ -46,22 +46,54 @@ export component DesignOverlays inherits Rectangle {
     // The toolbar's rows' bottom edge, and the room its Cut To scrubber takes at the bottom.
     in property <length> top_height: 48px;
     in property <length> bottom_inset: 0px;
+    in property <length> bottom_row_top: 0px;
+    in property <length> toolbar_controls_right: root.width;
+    in property <bool> toolbar_tight: false;
 
     property <bool> view_only: ViewportModel.view_only;
     // No design is open and the picture is the placeholder: the start cards (`EditorViewportOverlay`)
     // lie over the picture, and a figures card has nothing to show there.
     property <bool> start_cards_shown: EditorModel.enabled && !EditorModel.has_design && ViewportModel.view_owner == 0;
-    property <bool> hint_on: !root.view_only && (ManipulateModel.hint_text != "" || ManipulateModel.provisional_active || root.pick_on);
+    property <bool> hint_on: !root.view_only && (ManipulateModel.hint_text != "" || root.pick_on || (ManipulateModel.provisional_active && ShowState.tools));
     // The hint line is one or two lines (24 or 38 px) and 8 px of gap; the room is the larger.
     property <length> hint_room: root.hint_on ? 46px : 0px;
-    // The top of the editor's figures card, and whether the view leaves it room above the bottom
-    // row. The folded card is 36px tall: with the Cut To slider mounted and less room than that,
-    // the card would lie over the slider, so it is not mounted (a short view of the narrow stack).
-    property <length> edit_figures_y: root.top_height + 8px + banners.room + root.hint_room;
-    property <bool> edit_figures_fit: root.bottom_inset == 0px || root.height - 64px - root.edit_figures_y >= 36px;
-    property <bool> edit_figures_on: SolidPreviewModel.view_mode != 3 && !root.view_only && root.edit_figures_fit;
+    property <length> stack_y: banners.y + banners.room;
+    property <length> edit_figures_y: root.stack_y + root.hint_room;
+    property <length> folded_figures_height: 36px;
+    property <length> edit_figures_limit: root.stack_limit;
+    property <length> stack_room: max(0px, root.edit_figures_limit - root.stack_y);
+    // An open PleoFigures card needs its header and one row (64px on the desktop).
+    // Reserve room for hover hints only once that much actual room is available.
+    // Keep the card mounted during a hover or resize so both framing and the fold choice survive.
+    property <length> open_figures_minimum: 64px;
+    property <length> edit_figures_room: min(root.stack_room,
+        max(root.open_figures_minimum, root.stack_room - 46px));
+    out property <bool> edit_figures_fit: root.stack_room >= root.folded_figures_height;
+    property <bool> edit_figures_on: SolidPreviewModel.view_mode != 3 && !root.view_only;
+    property <bool> edit_figures_shown: root.edit_figures_on && root.edit_figures_fit
+        && root.edit_figures_y + root.figures_height <= root.edit_figures_limit;
     // The height of the editor's figures card while it is mounted (the card reports it).
     property <length> figures_height: 0px;
+    property <bool> live_figures_on: SolidPreviewModel.view_mode != 3 && root.view_only && !root.start_cards_shown;
+    // The same of the cards over a picture that is not the editor's design.
+    property <length> live_figures_height: 0px;
+    property <bool> live_figures_shown: root.live_figures_on && (!(root.reserve_controls || root.reserve_legend)
+        || root.stack_y + root.live_figures_height <= root.stack_limit);
+    // The bottom edge of the figures card that is mounted: the toolbar's mouse button and status
+    // line, at the same left edge, show only below it.
+    out property <length> figures_bottom: root.edit_figures_shown ? root.edit_figures_y + root.figures_height
+        : (root.live_figures_shown ? root.stack_y + root.live_figures_height : 0px);
+    // The zero-tier callout sits below the visible stack, with the same gap under the figures.
+    out property <length> callout_clearance: max(
+        banners.height > 0px || root.hint_on ? root.stack_y + root.hint_room : 0px,
+        root.figures_bottom > 0px ? root.figures_bottom + 8px : 0px);
+    // Its right edge: the gestures card of the mouse button opens beside it.
+    property <length> figures_width: 0px;
+    property <length> live_figures_width: 0px;
+    out property <length> figures_right: root.edit_figures_shown ? 12px + root.figures_width
+        : (root.live_figures_shown ? 12px + root.live_figures_width : 0px);
+    // What the figures card leaves free above the bottom row, so that the mouse button always shows.
+    property <length> figures_gap: 4px;
 
     // What the overlays cover of the picture, for the framing of the stone (`SolidPreviewModel.frame_top_cover`
     // and `frame_bottom_cover`, read by `gui::render::fit_view`): at the top the toolbar rows, the banners,
@@ -69,8 +101,93 @@ export component DesignOverlays inherits Rectangle {
     // bottom row (the mouse button, the status line and the render's pill: 48px).
     // The hint line's room is always counted, shown or not: the line comes and goes with a hover
     // (a handle, the crystal axis) and with Pick mode, and the stone must not move under the pointer.
-    property <length> top_cover: root.top_height + 8px + banners.room + 46px + (root.edit_figures_on ? root.figures_height + 8px : 0px);
+    property <length> top_cover: root.stack_y + 46px
+        + (root.edit_figures_on && root.edit_figures_fit ? root.figures_height + 8px : 0px);
     property <length> bottom_cover: root.bottom_inset + 48px;
+    // The diagnostics panel and its legend, above the bottom controls.
+    property <bool> panel_on: SolidPreviewModel.path_selected && OpticalModel.panel_open && !TiltModel.dialog_open && !ExportModel.is_open && !ViewportModel.material_editor_open;
+    property <bool> strip_mounted: OpticalModel.enabled && SolidPreviewModel.path_selected;
+    property <length> strip_height: 0px;
+    property <length> panel_minimum: 0px;
+    property <length> panel_minimum_width: 0px;
+    property <length> panel_width: min(460px, max(0px, root.width - 24px));
+    property <length> panel_left: root.width - root.panel_width - 12px;
+    property <length> panel_floor: root.bottom_row_top - 16px;
+    property <length> overlay_top: root.stack_y + root.hint_room;
+
+    // A narrow picture stacks the cards. Leave the scroller a useful slot even when
+    // the figures need to fold or the banners need to scroll. Budget from the toolbar
+    // and bottom row before measuring any of the laid-out cards.
+    property <bool> narrow_figures: root.width < 900px;
+    property <length> controls_room: 64px;
+    property <length> chip_legend_room: chips.preferred-height > 0px ? chips.preferred-height + 6px : 0px;
+    property <length> legend_stack_limit: root.strip_top - 8px - root.chip_legend_room;
+    // Budget the closed strip from the toolbar, a useful part of any warning, the chips
+    // and the bottom row. The budget is independent of the figures and the resized banner.
+    property <length> legend_minimum_lane_top: root.top_height + 8px
+        + (banners.natural_height > 0px ? min(banners.natural_height, 44px) + 8px : 0px);
+    property <length> closed_legend_room: root.bottom_row_top - 16px
+        - root.chip_legend_room - root.legend_minimum_lane_top;
+    property <length> readable_legend_height: 44px;
+    // Where the toolbar also uses icons alone, the legend can use a short scrolling lane.
+    // In the ordinary viewport the figures and their keyboard control retain their room.
+    property <bool> compact_legend: root.toolbar_tight && !root.panel_on
+        && root.closed_legend_room >= root.readable_legend_height;
+    property <bool> reserve_legend: root.strip_mounted && !root.panel_on
+        && root.legend_stack_limit < root.ordinary_lane_top + root.folded_figures_height
+        && root.legend_stack_limit >= (root.compact_legend ? root.legend_minimum_lane_top
+            : root.top_height + 10px + min(banners.natural_height, 44px));
+    property <bool> reserve_controls: root.panel_on && root.narrow_figures && !root.panel_beside_toolbar;
+    property <length> stack_limit: min(root.bottom_row_top - root.figures_gap,
+        root.reserve_controls ? root.panel_floor - root.controls_room - 8px
+        : (root.reserve_legend ? root.legend_stack_limit : root.bottom_row_top));
+    // Reserve room for a hint before sizing the banner in a compressed stack. Changing
+    // the hover text cannot move the banner or resize the figures and reframe the stone.
+    property <length> banner_hint_room: clamp(
+        root.stack_limit - root.top_height - 10px - min(banners.natural_height, 44px),
+        0px, 46px);
+    property <length> banner_limit: root.reserve_controls || root.reserve_legend
+        ? min(root.bottom_row_top - 2px, root.stack_limit - root.banner_hint_room - 8px)
+        : root.bottom_row_top - 2px;
+
+    // A right-hand lane can start beside the visible card when its left edge clears it.
+    pure function lane_top(left: length) -> length {
+        return root.figures_bottom > 0px && root.figures_right > left
+            ? max(root.overlay_top, root.figures_bottom + 8px) : root.overlay_top;
+    }
+
+    // In a low picture with an empty lane, use the spare gap below the toolbar.
+    // The short panel then fits the full checkbox without entering the toolbar.
+    property <length> panel_start: root.lane_top(root.panel_left);
+    property <length> panel_lane_top: banners.natural_height <= 0px && !root.hint_on
+        && root.figures_right <= root.panel_left && root.panel_floor - root.panel_start < root.controls_room
+        ? root.top_height + 4px : root.panel_start;
+    property <length> chips_bottom: chips_lane.y + chips.preferred-height;
+    property <length> panel_below_chips: chips.preferred-height > 0px
+        ? max(root.panel_lane_top, root.chips_bottom + 6px) : root.panel_lane_top;
+    property <length> strip_top: root.bottom_row_top - 8px - root.strip_height;
+    // The strip spans both columns. It yields to the figures, chips or a short open panel.
+    // Keep measuring it while hidden so this decision doesn't depend on its visibility.
+    property <bool> strip_shown: root.strip_mounted
+        && root.strip_top >= root.lane_top(12px)
+        && (chips.preferred-height == 0px || root.strip_top >= root.chips_bottom + 6px)
+        && (!root.panel_on || root.strip_top - 8px - root.panel_below_chips >= 160px);
+    property <length> panel_bottom: root.strip_shown ? root.strip_top - 8px : root.panel_floor;
+    // Use the spare column beside the stacked toolbar when the ordinary lane is short.
+    // Use the banners' natural height here, so choosing the lane cannot change its own
+    // budget by making the banner slot scroll.
+    property <length> ordinary_lane_top: root.top_height + 8px
+        + (banners.natural_height > 0px ? banners.natural_height + 8px : 0px);
+    out property <bool> diagnostics_needs_toolbar_room: root.panel_on && root.width < 600px
+        && root.panel_floor - root.ordinary_lane_top < root.controls_room + root.folded_figures_height + 8px;
+    property <length> toolbar_panel_top: 12px;
+    property <length> toolbar_panel_bottom: min(root.top_height - 6px, root.panel_floor);
+    property <length> toolbar_panel_width: root.width - 12px - root.toolbar_controls_right - 8px;
+    property <bool> panel_beside_toolbar: root.diagnostics_needs_toolbar_room
+        && root.toolbar_panel_width >= root.panel_minimum_width
+        && root.toolbar_panel_bottom - root.toolbar_panel_top >= root.controls_room;
+    property <bool> panel_needs_chip_room: root.panel_on && !root.panel_beside_toolbar
+        && root.panel_bottom - root.panel_below_chips < root.panel_minimum;
     // A global's property is written from `changed` handlers and on mount, as the size is
     // (`SolidViewportView`).
     changed top_cover => { SolidPreviewModel.frame_top_cover = root.top_cover; }
@@ -108,67 +225,103 @@ export component DesignOverlays inherits Rectangle {
     if SurfaceModel.overlay_visible && !root.view_only: SurfaceFinishOverlay { }
 
     // The Slice tool's rubber band while a line is being drawn.
-    if ManipulateModel.slice_line_visible && root.slice_on && SolidPreviewModel.view_mode != 3: SliceLineOverlay { }
+    if ManipulateModel.slice_line_visible && root.slice_on: SliceLineOverlay { }
 
-    // The corners Pick mode offers, as rings with a plate on the lit one.
-    if ManipulateModel.pick_rings.length > 0 && root.pick_on && SolidPreviewModel.view_mode != 3: MeetPickOverlay { }
+    // The corners Pick mode offers, as rings with a plate on the lit one; with the mode off, the
+    // one ring of the selected tier's stored pick (Rust publishes nothing else then). Only where
+    // the picture offers Pick Meet (`ShowState.tools`).
+    if ManipulateModel.pick_rings.length > 0 && ShowState.tools: MeetPickOverlay { }
 
     // The banners: a problem with the solid, a problem with the traced picture, facets cut away,
     // the view of a render job; centred under the toolbar rows.
     banners := DesignBanners {
         x: 0px;
-        y: root.top_height + 8px;
+        // Use the ordinary top gap when it fits. On short views borrow up to 6px
+        // from that gap, leaving the bottom row clear even when the column scrolls.
+        y: max(root.top_height + 2px, min(root.top_height + 8px,
+            root.banner_limit - self.natural_height));
         width: root.width;
-        height: self.preferred-height;
-        avail: root.width - 24px;
+        height: min(self.natural_height, max(0px, root.banner_limit - self.y));
+        avail: max(0px, root.width - 24px);
+        height_budget: max(0px, root.bottom_row_top - root.top_height - 4px);
     }
 
     // The one-line hint under the toolbar row (with the Slice tool's buttons at its
     // right end); hidden while it has nothing to say.
-    if root.hint_on: ManipulateHintBar { toolbar_height: root.top_height + banners.room; }
+    if root.hint_on: ManipulateHintBar { toolbar_height: root.stack_y - 8px; }
 
     // The figures: against the Baseline for the editor's design, the face-up figures for any other
     // picture. Not in the Diagram, which draws no stone to read them against.
-    if root.edit_figures_on: EditFigures {
+    if root.edit_figures_on: edit_figures := EditFigures {
         x: 12px;
         y: root.edit_figures_y;
+        visible: root.edit_figures_shown;
         card_height <=> root.figures_height;
-        narrow: root.width < 900px;
-        // Down to the bottom row (the Cut slider, the status line): the card folds when its
-        // open height does not fit, as in the short view of the narrow stack.
-        room: root.height - 64px - self.y;
+        card_width <=> root.figures_width;
+        narrow: root.narrow_figures;
+        // Down to the bottom row (the mouse button, the status line) above the Cut slider: the
+        // card folds when its open height does not fit, as in the short view of the narrow stack,
+        // and scrolls in this room when it is opened by hand there.
+        room: root.edit_figures_room;
+        unfold_reason: root.edit_figures_room < root.open_figures_minimum
+            ? "Make the design viewport taller to open the figures." : "";
+        view_top: root.absolute-position.y;
         view_right: root.absolute-position.x + root.width - 12px;
-        view_bottom: root.absolute-position.y + root.height - 64px;
+        view_bottom: root.absolute-position.y + root.edit_figures_limit;
     }
-    if SolidPreviewModel.view_mode != 3 && root.view_only && !root.start_cards_shown: LiveFigures {
+    if root.live_figures_on: LiveFigures {
         x: 12px;
-        y: root.top_height + 8px + banners.room;
-        narrow: root.width < 900px;
+        y: root.stack_y;
+        visible: root.live_figures_shown;
+        card_height <=> root.live_figures_height;
+        card_width <=> root.live_figures_width;
+        room: root.stack_room;
+        narrow: root.narrow_figures;
+        view_top: root.absolute-position.y;
         view_right: root.absolute-position.x + root.width - 12px;
-        view_bottom: root.absolute-position.y + root.height - 64px;
+        view_bottom: root.absolute-position.y + (root.reserve_controls || root.reserve_legend
+            ? root.stack_limit : root.height - 64px);
     }
 
     // The chips at the right, under the toolbar rows and the banners, clear of the figures card.
-    chips := ViewportChips {
+    chips_lane := Rectangle {
         x: root.width - self.width - 12px;
-        y: root.top_height + 8px + banners.room + root.hint_room;
-        width: min(380px, root.width - 24px);
-        height: self.preferred-height;
+        y: root.lane_top(self.x);
+        width: min(380px, max(0px, root.width - 24px));
+        height: chips.preferred-height;
+        visible: !root.panel_needs_chip_room && root.chips_bottom <= (root.reserve_legend
+            ? root.strip_top - 6px : root.bottom_row_top - root.figures_gap);
+        // Keeping visibility on the lane preserves the natural measure of its contents.
+        chips := ViewportChips {
+            width: parent.width;
+            height: self.preferred-height;
+        }
     }
 
     // The Optical Diagnostics popover, toggled from the toolbar. It sits under the chips on the
     // right, clear of the figures card and the status pill.
-    if SolidPreviewModel.path_selected && OpticalModel.panel_open && !TiltModel.dialog_open && !ExportModel.is_open && !ViewportModel.material_editor_open: OpticalPanel {
+    if root.panel_on: optical_panel := OpticalPanel {
         x: root.width - self.width - 12px;
-        y: chips.y + chips.height + 6px;
-        width: min(460px, root.width - 24px);
-        height: min(420px, max(160px, root.height - chips.y - chips.height - 130px));
+        y: root.panel_beside_toolbar ? root.toolbar_panel_top
+            : (root.panel_needs_chip_room ? root.panel_lane_top : root.panel_below_chips);
+        width: root.panel_beside_toolbar ? min(460px, root.toolbar_panel_width) : root.panel_width;
+        height: clamp((root.panel_beside_toolbar ? root.toolbar_panel_bottom : root.panel_bottom) - self.y, 0px, 420px);
+        visible: self.height >= self.minimum_controls_height;
+        init => {
+            root.panel_minimum = self.minimum_controls_height;
+            root.panel_minimum_width = self.minimum_controls_width;
+        }
+        changed minimum_controls_height => { root.panel_minimum = self.minimum_controls_height; }
+        changed minimum_controls_width => { root.panel_minimum_width = self.minimum_controls_width; }
     }
 
     // The legend strip of the diagnostics, above the bottom row.
-    if OpticalModel.enabled && SolidPreviewModel.path_selected: OpticalStrip {
+    if root.strip_mounted: optical_strip := OpticalStrip {
         x: 12px;
-        y: root.height - self.height - 56px - root.bottom_inset;
-        width: root.width - 24px;
+        y: root.bottom_row_top - 8px - self.height;
+        width: max(0px, root.width - 24px);
+        legend_height_limit: root.compact_legend ? root.closed_legend_room : 10000px;
+        visible: root.strip_shown;
+        strip_height <=> root.strip_height;
     }
 }

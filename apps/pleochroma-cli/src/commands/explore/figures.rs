@@ -14,9 +14,6 @@ const COUNT_DECIMALS: usize = 0;
 /// The decimals of a length in millimeters or a weight in carat.
 const SIZE_DECIMALS: usize = 3;
 
-/// The decimals of a fire index.
-const INDEX_DECIMALS: usize = 2;
-
 /// Which block of the report a figure belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Group {
@@ -147,13 +144,7 @@ fn table_up_rows(figures: &PathFigures) -> Vec<Row> {
             "Extinction",
             up.extinction_pct,
         ),
-        optional(
-            Group::TableUp,
-            "table_up_fire_index",
-            "Fire index",
-            Some(f64::from(up.fire_index)),
-            INDEX_DECIMALS,
-        ),
+        percent(Group::TableUp, "table_up_fire_index", "Fire", up.fire_index),
         percent(
             Group::TableUp,
             "table_up_scintillation_pct",

@@ -1,0 +1,56 @@
+4c83268fdfbff293	T7.5-P2	WK-128	render-slint-under-line-limit	required	render.slint is split into state, dialog and page files, none over 800 lines
+4c83268fdfbff293	T7.5-P2	WK-128	render-slint-split-behaviour-pinned	required	The render page is pinned by a test before the split
+4c61585916c9582b	T7.5-P2	WK-129	allowed-row-rename	required	Allowed render computers can be renamed on the Render page, addressed by fingerprint
+4c61585916c9582b	T7.5-P2	WK-129	allowed-row-remove-confirmed	required	Allowed render computers can have access removed after a confirmation
+4c61585916c9582b	T7.5-P2	WK-129	allowed-actions-permission-gated	required	Rename and Remove access are gated by the same permissions as on Devices
+4c61585916c9582b	T7.5-P2	WK-129	render-sentence-corrected	required	The dialog sentence points to where rename and removal really are
+4c61585916c9582b	T7.5-P2	WK-129	manual-sentence-corrected	required	The desktop app manual's copy of the sentence is corrected
+3229963e83057dfd	T7.5-P2	WK-130	log-search-survives-page-switch	required	The Log search field shows the search in force after a page switch
+ee26b75a9c17af84	T7.5-P3	WK-412	refused-text-restored	required	A refused setting value is replaced by the stored value in the field
+ee26b75a9c17af84	T7.5-P3	WK-412	commit-only-changed-text	required	Blur or Enter commits only text that differs from the last commit
+ee26b75a9c17af84	T7.5-P3	WK-412	pending-text-committed-on-section-change	required	Typed text is committed before the section changes
+be2d50391cdafe0a	T7.5-P3	WK-413	stepper-stays-on-grid	required	Stepping down to the bound and up again returns to multiples of the step
+be2d50391cdafe0a	T7.5-P3	WK-413	stepper-allows-typing	required	A stepper value can be typed
+be2d50391cdafe0a	T7.5-P3	WK-413	stepper-fits-longest-text	unconfirmed	The stepper is wide enough for This computer only
+a0783ee013cdde89	T7.5-P3	WK-414	page-message-pinned	required	Action results and errors show in a pinned strip outside the scroll area
+a0783ee013cdde89	T7.5-P3	WK-414	copy-failure-shown-in-dialog	required	A failed copy in the access-code dialog is shown inside that dialog
+b3b6fde61e31d81c	T7.5-P3	WK-415	remove-access-confirmed	required	Removing remote access asks for confirmation
+b3b6fde61e31d81c	T7.5-P3	WK-415	admin-badge-typed-field	required	The access badge comes from a bool admin field, not a display string
+b3b6fde61e31d81c	T7.5-P3	WK-415	last-seen-comment-true	required	The last-seen property comment matches the texts Rust sends
+c48ca4f129747fb9	T7.5-P3	WK-416	page-dialogs-block-whole-window	required	Page dialogs on Settings, Devices and Jobs block sidebar, switcher and top bar and keep focus
+c48ca4f129747fb9	T7.5-P3	WK-416	page-dialogs-close-on-switch	required	Open page dialogs close when the shown coordinator changes
+b06b0aa6eed2aac4	T7.5-P3	WK-417	refused-backup-keeps-passwords	required	A refused backup password keeps both fields; they clear only on close or success
+c30a4c029b0dcf91	T7.5-P3	WK-418	unread-properties-removed-or-used	required	Properties set but never read are removed or used
+c30a4c029b0dcf91	T7.5-P3	WK-418	empty-log-text-correct	required	An empty log says nothing has been logged instead of blaming the filter
+c30a4c029b0dcf91	T7.5-P3	WK-418	rust-written-models-are-in	required	Models only Rust writes are declared in
+cbd3d463826e7f05	T7.5-P3	WK-419	pages-use-monospace-token	required	All pages use a kit monospace token instead of Consolas
+d24cac271e61dd22	T7.5-P3	WK-420	modal-backdrop-from-theme	required	Devices and Jobs modals use Theme.overlay-backdrop and follow high contrast
+bdce1d7e9c33bc5d	T7.5-P3	WK-421	table-head-modal-button-shared	required	Th, Modal and dialog button live once in the worker's ui/parts.slint
+bdce1d7e9c33bc5d	T7.5-P3	WK-421	bar-chip-dot-shared	required	Progress bar, kind chip, port chip and status dot exist once
+bdce1d7e9c33bc5d	T7.5-P3	WK-421	stepper-and-form-row-shared	required	One stepper and one form row are used
+bdce1d7e9c33bc5d	T7.5-P3	WK-421	icons-and-kit-import-shared	required	Device icons reuse the shared icons and pages import the kit one way
+bdce1d7e9c33bc5d	T7.5-P3	WK-421	library-layout-single-subtree	required	The library wide and narrow layouts do not duplicate the subtree
+bdce1d7e9c33bc5d	T7.5-P3	WK-421	add-dialog-shares-pair-parts	required	The render Add dialog reuses the pairing Step and code layout
+a7c353b976427559	T7.5-P3	WK-422	add-render-dialog-fits	unconfirmed	The Add render computer footer stays inside the card, also with a notice
+a7c353b976427559	T7.5-P3	WK-422	cards-wrap-to-content	unconfirmed	Library and This computer cards grow with wrapped text
+a7c353b976427559	T7.5-P3	WK-422	overview-problem-readable	unconfirmed	The whole Problem reason on Overview can be read
+a7c353b976427559	T7.5-P3	WK-422	paths-elide-in-middle	unconfirmed	Long library paths keep the file name visible
+a7c353b976427559	T7.5-P3	WK-422	long-log-line-readable	unconfirmed	A long log message can be read in the window
+a7c353b976427559	T7.5-P3	WK-422	button-row-fits-panel	unconfirmed	The three settings buttons fit the panel at minimum width
+a7c353b976427559	T7.5-P3	WK-422	narrow-tab-row-fits	unconfirmed	The narrow settings tab row does not clip with a wider font
+a7c353b976427559	T7.5-P3	WK-422	dead-width-branches-removed	required	Always-true width branches on the Devices page are removed
+a7c353b976427559	T7.5-P3	WK-422	ipv6-address-fits	unconfirmed	An IPv6 address is readable in the address columns
+987f8d88730c8b71	T7.5-P3	WK-423	tables-virtualised	required	Jobs and Devices tables use a ListView with fixed header and build only visible rows
+ed9dfcabd2e14b58	T7.5-P3	WK-424	log-single-row-model	required	The Log page uses one LogRow model instead of three parallel ones
+7c904990a71b1e28	T7.5-P3	WK-425	one-set-of-mode-labels	required	Render, worker and tools pages use one set of GPU and CPU mode labels
+7c904990a71b1e28	T7.5-P3	WK-425	thread-settings-distinct-names	required	The two thread settings have distinct names and Automatic means what it says
+7c904990a71b1e28	T7.5-P3	WK-425	asset-cache-heading-matches-label	required	The cache heading and its label name the same thing
+7c904990a71b1e28	T7.5-P3	WK-425	clipboard-cleared-only-if-copied	required	The clipboard was cleared is shown only when something had been copied
+7c904990a71b1e28	T7.5-P3	WK-425	library-text-names-shown-coordinator	required	Library texts do not say on this computer for a remote coordinator
+7c904990a71b1e28	T7.5-P3	WK-425	tools-path-box-comment-true	required	The path box comment matches that the field is editable
+7c904990a71b1e28	T7.5-P3	WK-425	no-source-tree-folder-hint	required	The window does not point to a packaging folder an installed copy lacks
+7c904990a71b1e28	T7.5-P3	WK-425	row-icon-matches-device-kind	required	Live and running rows show a computer icon for a computer, not the phone
+a4f3aaeceeddfc9c	T7.5-L	L-SLP-1	help-link-masked-with-reveal	required	A valid pasted link on the Help page is masked and shown in clear only after reveal
+a4f3aaeceeddfc9c	T7.5-L	L-SLP-1	help-code-held-wiping	required	The Rust side holds the pasted code in a wiping string
+a4f3aaeceeddfc9c	T7.5-L	L-SLP-1	help-link-cleared-when-spent	required	The field and held code are cleared when the code is spent
+a4f3aaeceeddfc9c	T7.5-L	L-SLP-1	help-link-cleared-on-leave	required	The field and held code are cleared when the page is left

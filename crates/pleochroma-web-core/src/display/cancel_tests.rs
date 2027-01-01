@@ -19,7 +19,11 @@ fn parts() -> (Camera, Vec<GpuFacetPlane>, Vec<Vec3>) {
             )
         })
         .collect();
-    (Camera::new(0.60, 0.45, 2.4, 42.0), planes, sum)
+    (
+        Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera"),
+        planes,
+        sum,
+    )
 }
 
 fn frame<'a>(camera: &'a Camera, planes: &'a [GpuFacetPlane], sum: &'a [Vec3]) -> DenoiseFrame<'a> {

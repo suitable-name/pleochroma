@@ -97,7 +97,6 @@ fn a_fresh_database_already_has_the_per_design_tables() {
     );
     assert_eq!(db.design_lighting(DESIGN).unwrap(), None);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -117,7 +116,6 @@ fn migrating_an_old_database_adds_the_per_design_tables_and_keeps_its_rows() {
         Vec::<VariantSummary>::new()
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -144,25 +142,20 @@ fn a_database_that_lacks_the_tables_gets_them_on_the_next_open_and_a_second_open
     assert_side_tables_exist(&second);
     assert_one_of_each_survived(&second, variant);
     drop(second);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
-fn re_running_each_migration_keeps_the_rows() {
+fn reopening_the_library_twice_keeps_the_rows() {
     let path = temp_db_path("design_side_tables_rerun");
     let db = Database::new(Some(path.to_str().unwrap())).expect("create fresh db");
     let variant = write_one_of_each(&db);
+    drop(db);
 
     for _ in 0..2 {
-        db.migrate_design_variants_table().expect("variants");
-        db.migrate_design_cut_progress_table().expect("progress");
-        db.migrate_design_lighting_table().expect("lighting");
+        let db = Database::new(Some(path.to_str().unwrap())).expect("reopen");
+        assert_side_tables_exist(&db);
+        assert_one_of_each_survived(&db, variant);
     }
-
-    assert_side_tables_exist(&db);
-    assert_one_of_each_survived(&db, variant);
-    drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// An in-memory database gets the same tables, as other crates' tests open one.

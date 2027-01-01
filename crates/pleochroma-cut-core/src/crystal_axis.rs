@@ -9,9 +9,9 @@
 //! - `tilt` is the angle from `+Y`, `0..=90` degrees.
 //! - `azimuth` runs from `+X` toward `+Z` (clockwise seen from above the table), `0..360`
 //!   degrees. It is the same azimuth a facet index has: index `i` of a gear with `n` teeth and
-//!   reference angle `r` points at `2 pi (i + r) / n` (`StandardGemCuts::index_to_azimuth`),
-//!   so azimuth `0` is the direction of index `-r` (index `0` when the reference angle is
-//!   `0`).
+//!   index offset `r` (in teeth) points at `2 pi (i + r) / n`
+//!   (`StandardGemCuts::index_to_azimuth`), so azimuth `0` is the direction of index `-r`
+//!   (index `0` when the offset is `0`).
 //! - `direction = (sin tilt cos azimuth, cos tilt, sin tilt sin azimuth)`.
 //!
 //! A principal axis is a *line*: `d` and `-d` are the same axis. The canonical form keeps the
@@ -32,15 +32,19 @@ use pleochroma::optics::birefringence::alpha_axis_from_turn;
 use crate::design::StoneRenderEffects;
 
 mod plan_record;
+mod preset_memo;
 mod presets;
 mod rules;
 mod sentence;
 
 pub use plan_record::{CrystalAxisPlan, PlanRuleOrigin};
+pub use preset_memo::ColorPresetMemo;
 pub use presets::{
-    AxisPreset, ColorPreset, ColorPresetId, PrincipalDirection, color_preset, color_presets,
-    orientation_through_table, principal_angle_to_table_deg, width_azimuth_deg,
+    AxisPreset, ColorPreset, ColorPresetId, PrincipalDirection, color_presets,
+    orientation_through_table, preset_with_id, principal_angle_to_table_deg, width_azimuth_deg,
 };
+#[cfg(test)]
+pub(crate) use presets::{color_preset, preset_computes};
 pub use rules::{
     DEFAULT_TOLERANCE_DEG, DEFAULT_WEIGHT_PER_DEG, OrientationRule, OrientationRuleKind,
     RuleStrength, default_rule,
@@ -52,7 +56,7 @@ pub use sentence::orientation_sentence_for_character;
 const SNAP: f64 = 1e-12;
 
 /// A crystal axis as a canonical line, stored as angles.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CrystalAxis {
     tilt_deg: f64,
     azimuth_deg: f64,
@@ -146,7 +150,7 @@ impl CrystalAxis {
 }
 
 /// A stone's full crystal orientation: the Crystal Axis plus the optional Second Axis turn.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CrystalOrientation {
     /// The principal axis (c of a uniaxial stone, gamma of a biaxial one).
     pub axis: CrystalAxis,
@@ -155,12 +159,9 @@ pub struct CrystalOrientation {
     pub second_turn_deg: Option<f64>,
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the renderer's material works in f32; a turn in degrees is far inside f32's range"
-)]
-const fn narrow(value: f64) -> f32 {
-    value as f32
+/// A turn in degrees at the precision of the renderer's material (`f32`).
+fn narrow(value: f64) -> f32 {
+    pleochroma::cast::f64_to_f32(value)
 }
 
 impl CrystalOrientation {

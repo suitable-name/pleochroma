@@ -6,29 +6,33 @@
 //! The page's `editor::guide` module holds an [`Offers`], builds the panel's rows from
 //! [`step_view`] and keeps a [`Launch`]; everything it decides here is tested natively.
 //!
-//! - [`Offers`]: the shared catalogue and the browser's [`WebFeatures`] (every shared feature
-//!   that exists in the browser, and the library once it is available), so the page asks
-//!   one object which lessons it offers and how it shows each.
+//! - [`Offers`]: the shared catalogue, the browser's [`WebLibrary`] (whether the library has
+//!   opened) and the offered lessons' web views, built whenever either changes, so the page
+//!   asks one object which lessons it offers and how it shows each.
 //! - [`StepView`] / [`AllowFlags`]: one step as the panel renders it, and the lock groups a step
 //!   leaves open, as plain values the page copies into Slint's `GuideStepData` / `GuideAllow`.
 //! - [`Launch`] / [`observe`]: a lesson that has asked for its starting design and what the
 //!   launch sees of the window while it waits.
 
 use pleochroma_editor::guide::{
-    Group, Guide, GuideCatalog, GuideStep, LIBRARY_GRACE_TICKS, LaunchObservation, WebFeatures,
+    Group, Guide, GuideCatalog, GuideStep, LaunchObservation, WebLibrary,
 };
 
-/// How many 250 ms ticks a launch keeps waiting with nothing visibly pending: the unsaved
-/// changes question was answered Save, and the download and the continuation follow it.
-pub const LAUNCH_GRACE_TICKS: u32 = LIBRARY_GRACE_TICKS;
-
 /// The lessons the browser offers: the catalogue (every built-in lesson, plus any generated
-/// while the page runs) and whether the web library exists.
+/// while the page runs), whether the web library exists, and the offered lessons' web views.
+///
+/// The views are kept until the catalogue or the library changes.
 pub struct Offers {
     /// Every built-in lesson, plus any generated while the page runs.
     catalog: GuideCatalog,
     /// The web library exists (see [`Self::set_library`]).
     library: bool,
+    /// The lessons the browser offers, as it shows them, in the learning path's order. Built
+    /// from `catalog` and `library` and rebuilt only when one of them changes.
+    offered: Vec<Guide>,
+    /// How often `offered` was built, counted where it is built.
+    #[cfg(any(test, feature = "native-host"))]
+    projections: usize,
 }
 
 impl Default for Offers {
@@ -41,109 +45,137 @@ impl Offers {
     /// The built-in lessons, with no library yet.
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let mut offers = Self {
             catalog: GuideCatalog::new(),
             library: false,
+            offered: Vec::new(),
+            #[cfg(any(test, feature = "native-host"))]
+            projections: 0,
+        };
+        offers.rebuild();
+        offers
+    }
+
+    /// Rebuilds the offered web views from the catalogue and the library state.
+    fn rebuild(&mut self) {
+        self.offered = self.catalog.web_guides(self.library());
+        #[cfg(any(test, feature = "native-host"))]
+        {
+            self.projections += 1;
         }
     }
 
-    /// Tells the offers that the web library exists (or no longer does). The library lessons and
-    /// the lessons built from a library design are offered from then on.
-    pub const fn set_library(&mut self, available: bool) {
-        self.library = available;
+    /// How often the offered views were built (tests only).
+    #[cfg(any(test, feature = "native-host"))]
+    #[must_use]
+    pub const fn projections(&self) -> usize {
+        self.projections
     }
 
-    /// The features of this build: every shared one that exists in the browser (Deep Solve,
-    /// concave editing and cutting mode), and the library once it is available.
+    /// Tells the offers that the web library exists (or no longer does). The library lessons and
+    /// the lessons built from a library design are offered from then on; the offered views are
+    /// rebuilt only when the state changes. Returns whether it changed.
+    pub fn set_library(&mut self, available: bool) -> bool {
+        if self.library == available {
+            return false;
+        }
+        self.library = available;
+        self.rebuild();
+        true
+    }
+
+    /// Whether the web library has opened.
     #[must_use]
-    pub const fn features(&self) -> WebFeatures {
-        WebFeatures {
-            library: self.library,
-            ..WebFeatures::ALL
+    pub const fn library(&self) -> WebLibrary {
+        if self.library {
+            WebLibrary::Available
+        } else {
+            WebLibrary::Unavailable
         }
     }
 
     /// Lesson `id` as the web shows it, if the browser offers it.
     #[must_use]
-    pub fn web_guide(&self, id: &str) -> Option<Guide> {
-        self.catalog.web_guide(id, self.features())
+    pub fn web_guide(&self, id: &str) -> Option<&Guide> {
+        self.offered.iter().find(|guide| guide.id == id)
     }
 
     /// The lessons the browser offers, as it shows them, in the learning path's order.
     #[must_use]
-    pub fn offered(&self) -> Vec<Guide> {
-        self.catalog.web_guides(self.features())
+    pub fn offered(&self) -> &[Guide] {
+        &self.offered
     }
 
     /// Adds a lesson generated at run time (a lesson that rebuilds a library design, say) to the
-    /// catalogue, so the browser lists it once the library exists.
+    /// catalogue and the offered lessons, so the browser lists it once the library exists.
     ///
     /// # Errors
     ///
     /// A lesson that is not fit to run, or whose id belongs to a built-in lesson, is refused with
     /// the reason (`GuideCatalog::add_generated`).
     pub fn register_generated(&mut self, guide: Guide) -> Result<(), String> {
-        self.catalog.add_generated(guide)
+        self.catalog.add_generated(guide)?;
+        self.rebuild();
+        Ok(())
     }
 }
 
 /// The lock groups a step leaves open (`GuideAllow` in Slint): a group not listed is locked.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "one flag per lock group, mirroring the Slint `GuideAllow` field for field"
-)]
+///
+/// One bit per [`Group`]. The page copies the groups Slint's `GuideAllow` has fields for; the
+/// web locks no view tab, so `Group::ViewTabs` has no field there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllowFlags {
-    /// The New Design control.
-    pub new_design: bool,
-    /// The Tier form.
-    pub tier_form: bool,
-    /// The tier table.
-    pub tier_table: bool,
-    /// The Design settings dialog.
-    pub design_settings: bool,
-    /// Solve.
-    pub solve: bool,
-    /// The Preform tab.
-    pub preform_tab: bool,
-    /// The advanced tabs.
-    pub advanced: bool,
-    /// The view tabs.
-    pub view_tabs: bool,
-    /// Open / save.
-    pub file_ops: bool,
-    /// Undo / redo.
-    pub history: bool,
-    /// Authoring a concave tier ([`concave_tier_allowed`]).
-    pub concave_tier: bool,
+    open: u16,
+}
+
+impl AllowFlags {
+    /// The flags of `allow`: a group not listed is locked.
+    #[must_use]
+    pub fn from_groups(allow: &[Group]) -> Self {
+        let mut flags = Self::default();
+        for group in allow {
+            flags.open |= Self::bit(*group);
+        }
+        flags
+    }
+
+    /// Whether `group` is open.
+    #[must_use]
+    pub const fn allows(self, group: Group) -> bool {
+        self.open & Self::bit(group) != 0
+    }
+
+    /// Whether a step that leaves these groups open also leaves concave tiers open: only with
+    /// both the tier form and the tier table (the desktop's rule,
+    /// `gui/editor/guide/launch.rs`).
+    #[must_use]
+    pub const fn concave_tier(self) -> bool {
+        self.allows(Group::TierForm) && self.allows(Group::TierTable)
+    }
+
+    /// The one bit that stands for `group`.
+    const fn bit(group: Group) -> u16 {
+        1_u16
+            << match group {
+                Group::NewDesign => 0,
+                Group::TierForm => 1,
+                Group::TierTable => 2,
+                Group::DesignSettings => 3,
+                Group::Solve => 4,
+                Group::PreformTab => 5,
+                Group::Advanced => 6,
+                Group::ViewTabs => 7,
+                Group::FileOps => 8,
+                Group::History => 9,
+            }
+    }
 }
 
 /// `allow`'s groups as [`AllowFlags`]: a group not listed is locked.
 #[must_use]
 pub fn allow_flags(allow: &[Group]) -> AllowFlags {
-    AllowFlags {
-        new_design: allow.contains(&Group::NewDesign),
-        tier_form: allow.contains(&Group::TierForm),
-        tier_table: allow.contains(&Group::TierTable),
-        design_settings: allow.contains(&Group::DesignSettings),
-        solve: allow.contains(&Group::Solve),
-        preform_tab: allow.contains(&Group::PreformTab),
-        advanced: allow.contains(&Group::Advanced),
-        view_tabs: allow.contains(&Group::ViewTabs),
-        file_ops: allow.contains(&Group::FileOps),
-        history: allow.contains(&Group::History),
-        // Concave tiers are not part of the guided lessons: authoring one edits both the
-        // tier form and the tier table, so a step leaves it open only when it leaves both of
-        // those open (the desktop's rule, `gui/editor/guide/launch.rs`).
-        concave_tier: concave_tier_allowed(allow),
-    }
-}
-
-/// Whether a step that leaves `allow` usable also leaves concave tiers open: only with both
-/// the tier form and the tier table.
-#[must_use]
-pub fn concave_tier_allowed(allow: &[Group]) -> bool {
-    allow.contains(&Group::TierForm) && allow.contains(&Group::TierTable)
+    AllowFlags::from_groups(allow)
 }
 
 /// One lesson step as the panel renders it (Slint's `GuideStepData`).
@@ -197,23 +229,25 @@ pub fn step_view(index: usize, step: &GuideStep) -> StepView {
 pub struct Launch {
     /// The lesson to open once the design is there.
     pub guide_id: String,
-    /// Checks made so far, one per timer tick, counted while no question is on screen.
-    pub ticks: u32,
     /// The design has been installed.
     pub design_arrived: bool,
 }
 
 /// What a UI sees while a lesson waits for its starting design.
 ///
-/// The grace counts from the moment no question is on screen. An answer of Save (whose download
-/// and continuation take a moment) is waited for; a Cancel gives up soon after.
+/// A launch waits while the unsaved-changes question is on screen (`dialog_open`) or while a
+/// decision it took is still landing (`decision_pending`, the Save it chose is not done yet)
+/// and is dropped once nothing is pending and no design arrived.
 #[must_use]
-pub const fn observe(launch: &Launch, dialog_open: bool) -> LaunchObservation {
+pub const fn observe(
+    launch: &Launch,
+    dialog_open: bool,
+    decision_pending: bool,
+) -> LaunchObservation {
     LaunchObservation {
         design_arrived: launch.design_arrived,
         dialog_open,
-        decision_pending: false,
-        ticks: if dialog_open { 0 } else { launch.ticks },
+        decision_pending,
     }
 }
 
@@ -221,34 +255,54 @@ pub const fn observe(launch: &Launch, dialog_open: bool) -> LaunchObservation {
 mod tests {
     use super::*;
     use pleochroma_editor::guide::{
-        ALL_GROUPS, Goal, GuideCategory, HIGHLIGHT_TARGETS, LaunchStatus, MANUAL, NEEDS_A_DESIGN,
-        Perform, Platform, StartPlan, WEB_ONLY_TARGETS, WORKED_EXAMPLE_ID, launch_status,
-        plan_start,
+        ALL_GROUPS, Goal, GuideCategory, HIGHLIGHT_TARGETS, InspectorTab, LaunchStatus, MANUAL,
+        NEEDS_A_DESIGN, Perform, Platform, StartPlan, WEB_LESSONS, WEB_ONLY_TARGETS,
+        WORKED_EXAMPLE_ID, launch_status, plan_start,
     };
 
     #[test]
     fn concave_tiers_are_open_only_when_both_the_form_and_the_table_are() {
-        assert!(allow_flags(ALL_GROUPS).concave_tier);
-        assert!(!allow_flags(&[Group::TierForm]).concave_tier);
-        assert!(!allow_flags(&[Group::TierTable]).concave_tier);
-        assert!(allow_flags(&[Group::TierForm, Group::TierTable]).concave_tier);
-        assert!(!allow_flags(&[]).concave_tier);
+        assert!(allow_flags(ALL_GROUPS).concave_tier());
+        assert!(!allow_flags(&[Group::TierForm]).concave_tier());
+        assert!(!allow_flags(&[Group::TierTable]).concave_tier());
+        assert!(allow_flags(&[Group::TierForm, Group::TierTable]).concave_tier());
+        assert!(!allow_flags(&[]).concave_tier());
     }
 
     #[test]
     fn a_step_leaves_exactly_the_groups_it_allows_open() {
         let allow = allow_flags(&[Group::Solve, Group::History]);
-        assert!(allow.solve && allow.history);
-        assert!(!allow.new_design && !allow.tier_form && !allow.tier_table);
-        assert!(!allow.design_settings && !allow.preform_tab && !allow.advanced);
-        assert!(!allow.view_tabs && !allow.file_ops);
+        assert!(allow.allows(Group::Solve) && allow.allows(Group::History));
+        for group in [
+            Group::NewDesign,
+            Group::TierForm,
+            Group::TierTable,
+            Group::DesignSettings,
+            Group::PreformTab,
+            Group::Advanced,
+            Group::ViewTabs,
+            Group::FileOps,
+        ] {
+            assert!(!allow.allows(group), "{group:?} is locked");
+        }
     }
 
     #[test]
-    fn the_browser_has_deep_solve_concave_editing_and_cutting_mode_but_no_library_yet() {
-        let features = Offers::new().features();
-        assert!(features.concave_edit && features.deep_solve && features.cutting_mode);
-        assert!(!features.library, "the library lane flips this");
+    fn every_group_has_its_own_bit() {
+        for group in ALL_GROUPS {
+            let alone = allow_flags(&[*group]);
+            assert!(alone.allows(*group), "{group:?} is open when it is allowed");
+            for other in ALL_GROUPS {
+                if other != group {
+                    assert!(!alone.allows(*other), "{group:?} also opens {other:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_browser_starts_without_the_library() {
+        assert_eq!(Offers::new().library(), WebLibrary::Unavailable);
     }
 
     #[test]
@@ -265,18 +319,19 @@ mod tests {
     }
 
     #[test]
-    fn the_walkthrough_is_offered_and_a_blocked_lesson_is_not() {
+    fn the_walkthrough_is_offered_and_a_library_lesson_waits() {
         let offers = Offers::new();
         assert!(offers.web_guide(WORKED_EXAMPLE_ID).is_some());
-        assert!(offers.web_guide("tiers-relations").is_none());
+        assert!(offers.web_guide("library-search").is_none());
         assert!(offers.web_guide("no-such-lesson").is_none());
     }
 
     #[test]
     fn every_step_of_every_offered_lesson_reaches_the_panel_whole() {
-        let guides = Offers::new().offered();
+        let offers = Offers::new();
+        let guides = offers.offered();
         assert!(!guides.is_empty());
-        for guide in &guides {
+        for guide in guides {
             assert_eq!(
                 guide.problem_on(Platform::Web),
                 None,
@@ -310,12 +365,12 @@ mod tests {
         assert!(!step_view(0, &reading).performable);
         let skippable = GuideStep::new("Show", "Open a tab.")
             .actions(["Click the Preform tab."])
-            .goal(Goal::InspectorTab(1), "the Preform tab");
+            .goal(Goal::InspectorTab(InspectorTab::Preform), "the Preform tab");
         assert!(
             !step_view(1, &skippable).performable,
             "no recipe, only Skip"
         );
-        let with_recipe = skippable.perform(Perform::InspectorTab(1));
+        let with_recipe = skippable.perform(Perform::InspectorTab(InspectorTab::Preform));
         let data = step_view(1, &with_recipe);
         assert!(data.performable);
         assert!(
@@ -326,49 +381,47 @@ mod tests {
     }
 
     #[test]
-    fn no_offered_lesson_starts_from_a_library_design_before_the_library() {
-        for guide in Offers::new().offered() {
-            for has_design in [false, true] {
-                let plan = plan_start(&guide.starting_state, has_design);
-                assert!(
-                    !matches!(plan, StartPlan::OpenLibrary { .. }),
-                    "{} opens a library design",
-                    guide.id
-                );
-                if let StartPlan::Blocked(reason) = plan {
-                    assert_eq!(reason, NEEDS_A_DESIGN, "{}", guide.id);
-                    assert!(!has_design, "{} blocked with a design open", guide.id);
+    fn an_offered_lesson_blocks_only_for_a_missing_design() {
+        let mut offers = Offers::new();
+        for library in [false, true] {
+            offers.set_library(library);
+            for guide in offers.offered() {
+                for has_design in [false, true] {
+                    let plan = plan_start(&guide.starting_state, has_design);
+                    if let StartPlan::Blocked(reason) = plan {
+                        assert_eq!(reason, NEEDS_A_DESIGN, "{}", guide.id);
+                        assert!(!has_design, "{} blocked with a design open", guide.id);
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn a_launch_counts_its_grace_only_while_no_question_is_on_screen() {
+    fn a_launch_is_ready_on_its_design_waits_while_anything_is_pending_and_is_dropped_otherwise() {
         let mut launch = Launch {
             guide_id: "tiers-move".to_owned(),
-            ticks: 7,
             design_arrived: false,
         };
-        let waiting = observe(&launch, false);
-        assert_eq!((waiting.dialog_open, waiting.ticks), (false, 7));
-        assert_eq!(
-            launch_status(&waiting, LAUNCH_GRACE_TICKS),
-            LaunchStatus::Waiting
-        );
-        // The question is on screen: waiting, and the grace starts over.
-        let asking = observe(&launch, true);
-        assert_eq!(asking.ticks, 0);
-        assert_eq!(launch_status(&asking, 0), LaunchStatus::Waiting);
-        // Cancelled: nothing arrives, and once the grace is used up the launch is dropped.
-        launch.ticks = LAUNCH_GRACE_TICKS;
-        assert_eq!(
-            launch_status(&observe(&launch, false), LAUNCH_GRACE_TICKS),
-            LaunchStatus::Abandoned
-        );
+        // Nothing pending and no design: the launch is dropped at once.
+        let idle = observe(&launch, false, false);
+        assert!(!idle.dialog_open && !idle.decision_pending);
+        assert_eq!(launch_status(&idle), LaunchStatus::Abandoned);
+        // The unsaved-changes question is on screen: waiting.
+        let asking = observe(&launch, true, false);
+        assert_eq!(launch_status(&asking), LaunchStatus::Waiting);
+        // The question was answered Save and its download and continuation are landing:
+        // waiting while the decision is pending.
+        let saving = observe(&launch, false, true);
+        assert_eq!(launch_status(&saving), LaunchStatus::Waiting);
+        // The design arrived: ready, with or without anything still pending.
         launch.design_arrived = true;
         assert_eq!(
-            launch_status(&observe(&launch, false), LAUNCH_GRACE_TICKS),
+            launch_status(&observe(&launch, false, false)),
+            LaunchStatus::Ready
+        );
+        assert_eq!(
+            launch_status(&observe(&launch, true, true)),
             LaunchStatus::Ready
         );
     }
@@ -382,5 +435,213 @@ mod tests {
             GuideCategory::BuildThisDesign,
         );
         assert!(Offers::new().register_generated(unfit).is_err());
+    }
+
+    /// Fails when a read or an unchanged library state builds the lessons again, or
+    /// when a change of the library state does not.
+    #[test]
+    fn the_offered_lessons_are_built_once_until_the_offer_changes() {
+        let mut offers = Offers::new();
+        assert_eq!(offers.projections(), 1);
+        let without = offers.offered().len();
+        assert!(offers.web_guide(WORKED_EXAMPLE_ID).is_some());
+        assert!(!offers.set_library(false), "the state is the same");
+        assert_eq!(offers.projections(), 1);
+
+        let added = WEB_LESSONS
+            .iter()
+            .filter(|lesson| lesson.needs_library)
+            .count();
+        assert!(offers.set_library(true));
+        assert_eq!(offers.projections(), 2);
+        assert_eq!(offers.offered().len(), without + added);
+        assert!(!offers.set_library(true));
+        assert_eq!(offers.projections(), 2);
+        assert!(offers.set_library(false));
+        assert_eq!(offers.projections(), 3);
+        assert_eq!(offers.offered().len(), without);
+    }
+
+    #[test]
+    fn a_generated_lesson_joins_the_cached_offer() {
+        let mut offers = Offers::new();
+        offers.set_library(true);
+        assert!(offers.web_guide("build:x").is_none());
+        let before = offers.offered().len();
+        let built = offers.projections();
+        let unfit = Guide::new(
+            "build:unfit",
+            "Unfit",
+            "Has no steps.",
+            GuideCategory::BuildThisDesign,
+        );
+        assert!(offers.register_generated(unfit).is_err());
+        assert_eq!(
+            offers.projections(),
+            built,
+            "a refused lesson builds nothing"
+        );
+        assert_eq!(offers.offered().len(), before);
+        let lesson = Guide::new(
+            "build:x",
+            "Build X",
+            "Rebuilds the design X.",
+            GuideCategory::BuildThisDesign,
+        )
+        .step(GuideStep::new("Read", "Read this."));
+        assert_eq!(offers.register_generated(lesson), Ok(()));
+        assert_eq!(offers.projections(), built + 1);
+        assert_eq!(offers.offered().len(), before + 1);
+        assert!(offers.web_guide("build:x").is_some());
+        assert!(
+            offers.offered().iter().any(|guide| guide.id == "build:x"),
+            "the offered lessons include the generated one"
+        );
+    }
+
+    #[test]
+    fn the_coefficient_lesson_goal_follows_the_browser_save() {
+        use crate::guide_judge::{UiFacts, goal_is_met};
+        use pleochroma::optics::materials::GemMaterial;
+        use pleochroma_cut_core::native::dispersion_model_to_json;
+        use pleochroma_editor::{
+            guide::viewing_events::{COEFFICIENT_MATERIAL_SAVED, CUSTOM_MATERIAL_SAVED},
+            material_editor::{prefill, resolve_material_save},
+        };
+        let offers = Offers::new();
+        let guide = offers
+            .web_guide("viewing-material-coefficients")
+            .expect("the browser offers the coefficients lesson");
+        let step = guide
+            .steps
+            .iter()
+            .find(|step| step.title == "Type a curve")
+            .expect("the lesson has its curve step");
+        let facts = UiFacts::default();
+        assert!(
+            !goal_is_met(step, None, &facts, &[]),
+            "unmet before the save"
+        );
+        assert!(
+            !goal_is_met(step, None, &facts, &[CUSTOM_MATERIAL_SAVED.to_owned()]),
+            "a slider material does not finish the coefficients step"
+        );
+        let saved = [
+            CUSTOM_MATERIAL_SAVED.to_owned(),
+            COEFFICIENT_MATERIAL_SAVED.to_owned(),
+        ];
+        assert!(
+            goal_is_met(step, None, &facts, &saved),
+            "the browser raises both events for a coefficient material save"
+        );
+
+        let model = GemMaterial::by_name("Glass (N-BK7)")
+            .expect("N-BK7 is a built-in")
+            .dispersion;
+        let mut form = prefill(None).form;
+        form.name = "Tutorial coefficients".to_string();
+        form.dispersion_model_json = dispersion_model_to_json(&model);
+        let resolved = resolve_material_save(&form, None).expect("a valid Sellmeier 3 model saves");
+        assert!(resolved.typed_coefficients);
+        let mut blank = prefill(None).form;
+        blank.name = "Tutorial coefficients".to_string();
+        let resolved = resolve_material_save(&blank, None).expect("a blank model saves as sliders");
+        assert!(!resolved.typed_coefficients);
+    }
+
+    #[test]
+    fn the_axis_curves_goal_follows_the_browser_save() {
+        use crate::guide_judge::{UiFacts, goal_is_met};
+        use pleochroma_editor::{
+            guide::viewing_events::{AXIS_CURVE_SAVED, CUSTOM_MATERIAL_SAVED},
+            material_editor::{
+                Keep, apply_template, curves::seeded, prefill, resolve_material_save,
+            },
+        };
+        let offers = Offers::new();
+        let guide = offers
+            .web_guide("materials-axis-curves")
+            .expect("the browser offers the axis-curves lesson");
+        let step = guide
+            .steps
+            .iter()
+            .find(|step| step.title == "Give the extraordinary ray a curve")
+            .expect("the lesson has its curve step");
+        let facts = UiFacts::default();
+        assert!(
+            !goal_is_met(step, None, &facts, &[]),
+            "unmet before the save"
+        );
+        assert!(
+            !goal_is_met(step, None, &facts, &[CUSTOM_MATERIAL_SAVED.to_owned()]),
+            "a saved material alone does not finish the curve step"
+        );
+        assert!(
+            goal_is_met(step, None, &facts, &[AXIS_CURVE_SAVED.to_owned()]),
+            "a saved changed curve finishes it"
+        );
+
+        // The browser's save flags the lesson's own save: Sapphire, Curves, one coefficient.
+        let mut form = prefill(None).form;
+        assert!(apply_template(6, &mut form), "Sapphire is uniaxial");
+        form.name = "Tutorial curves".to_string();
+        let mut curves = seeded(&form);
+        form.curves = Keep::Set(curves.clone());
+        form.curves_filled = curves.clone();
+        let untouched = resolve_material_save(&form, None).expect("the seeded curve saves");
+        assert!(!untouched.axis_curve_changed);
+        let value: f32 = curves.texts[0][0].parse().expect("a number");
+        curves.texts[0][0] = format!("{:.7}", value + 0.0005);
+        form.curves = Keep::Set(curves);
+        let changed = resolve_material_save(&form, None).expect("the changed curve saves");
+        assert!(changed.axis_curve_changed);
+    }
+
+    #[test]
+    fn the_color_pattern_goals_follow_the_browsers_events() {
+        use crate::guide_judge::{UiFacts, goal_is_met};
+        use pleochroma_editor::guide::viewing_events::{
+            PATTERN_EDITOR_OPENED, PATTERN_TEMPLATE_PICKED, PATTERN_WATERMELON_SAVED,
+        };
+        let offers = Offers::new();
+        let guide = offers
+            .web_guide("viewing-color-pattern")
+            .expect("the browser offers the color pattern lesson");
+        let step = guide
+            .steps
+            .iter()
+            .find(|step| step.title == "Add the Watermelon pattern")
+            .expect("the lesson has its pattern step");
+        let facts = UiFacts::default();
+        let events = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert!(
+            !goal_is_met(step, None, &facts, &[]),
+            "the pattern step is unmet before any Color Pattern event"
+        );
+        let all = [
+            PATTERN_EDITOR_OPENED,
+            PATTERN_TEMPLATE_PICKED,
+            PATTERN_WATERMELON_SAVED,
+        ];
+        for missing in 0..all.len() {
+            let two: Vec<&str> = all
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(at, _)| at != missing)
+                .map(|(_, name)| name)
+                .collect();
+            assert!(
+                !goal_is_met(step, None, &facts, &events(&two)),
+                "the pattern step stays unmet without {:?}",
+                all[missing]
+            );
+        }
+        assert!(
+            goal_is_met(step, None, &facts, &events(&all)),
+            "the pattern step is met once the window opened, a template was picked and the pattern saved"
+        );
     }
 }

@@ -1,7 +1,9 @@
 import { Button, LineEdit, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 import { ColorPicker } from "color_picker.slint";
 import { AppModel } from "../models/app_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One labelled slider with a readout. `moved` fires on release: solving runs on the UI
 // thread, so a drag must not solve at every step.
@@ -41,10 +43,10 @@ component LchRow inherits HorizontalLayout {
     }
 }
 
-// Body-colour editor for the design settings: Tone (L*), Saturation (C*) and Hue (h)
+// Body-color editor for the Stone tab: Tone (L*), Saturation (C*) and Hue (h)
 // sliders, a picker as an alternative input, a reachability badge and swatches of the
-// solved colour at 3 mm, 5 mm, 10 mm and the stone's own path. The caller owns the state
-// (`DesignSettingsModel.lch-*`) and does the solving; this component shows it and reports
+// solved color in stones 3, 5 and 10 mm wide and in the stone itself. The caller owns the state
+// (`StoneModel.lch-*`) and does the solving; this component shows it and reports
 // `edited` (a slider was let go), `picked`, `applied` and `cancelled`.
 //
 // A stone that shows a different color in each direction (a two- or three-color material:
@@ -54,6 +56,8 @@ component LchRow inherits HorizontalLayout {
 // Variant..." (`can-save-variant`) keeps the solved colors under a name for this material.
 export component LchEditor inherits Rectangle {
     in property <bool> enabled: true;
+    // Tooltip of the Apply Color button; what the color applies to depends on the caller.
+    in property <string> apply-hint: "Use this color for the design. It is one step you can undo.";
     in-out property <float> tone: 55.0;
     in-out property <float> chroma: 40.0;
     in-out property <float> hue: 260.0;
@@ -71,6 +75,8 @@ export component LchEditor inherits Rectangle {
     // "Save as Variant..." is offered while the colors are solved and the material is known.
     in property <bool> can-save-variant: false;
     in-out property <string> variant-name: "";
+    // The sliders' color on the screen: where the picker opens.
+    in property <color> edited-color;
     callback edited(float, float, float);
     callback picked(color);
     callback applied();
@@ -102,12 +108,14 @@ export component LchEditor inherits Rectangle {
             for caption[index] in root.axis-captions: Rectangle {
                 height: 24px;
                 border-radius: Theme.radius-sm;
-                border-width: index == root.axis-active ? 2px : 1px;
-                border-color: index == root.axis-active ? Theme.accent-cyan : Theme.border-medium;
-                background: axis-touch.has-hover ? Theme.bg-elevated : Theme.bg-card-hover;
-                accessible-role: button;
-                accessible-label: caption + (index == root.axis-active ? ", selected" : "");
-                accessible-description: root.axis-hints[index];
+                border-width: press.held || index == root.axis-active ? 2px : 1px;
+                border-color: press.held ? Theme.accent-cyan-hover : (index == root.axis-active ? Theme.accent-cyan : Theme.border-medium);
+                background: press.has_hover ? Theme.bg-elevated : Theme.bg-card-hover;
+                accessible-role: radio-button;
+                accessible-checkable: true;
+                accessible-checked: index == root.axis-active;
+                accessible-label: caption;
+                accessible-description: press.said;
                 accessible-action-default => { root.axis-selected(index); }
                 HorizontalLayout {
                     padding-left: 6px;
@@ -133,9 +141,10 @@ export component LchEditor inherits Rectangle {
                         overflow: elide;
                     }
                 }
-                axis-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.axis-selected(index); }
+                press := KitPress {
+                    hint: root.axis-hints[index];
+                    takes_click: true;
+                    pressed => { root.axis-selected(index); }
                 }
             }
             Text {
@@ -206,6 +215,7 @@ export component LchEditor inherits Rectangle {
         }
 
         if root.picker-open: ColorPicker {
+            initial: root.edited-color;
             apply-label: "Use";
             applied(c) => {
                 root.picker-open = false;
@@ -226,7 +236,9 @@ export component LchEditor inherits Rectangle {
                     root.naming = false;
                     root.save-variant(root.variant-name);
                 }
-                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                property <int> claim-probe: AppModel.focus-probe;
+                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             }
             if root.naming: Button {
                 text: "Save";
@@ -260,11 +272,23 @@ export component LchEditor inherits Rectangle {
                 text: "Cancel";
                 clicked => { root.cancelled(); }
             }
-            Button {
-                text: "Apply Color";
-                primary: true;
-                enabled: root.enabled && root.has-solution;
-                clicked => { root.applied(); }
+            apply-area := Rectangle {
+                preferred-width: apply-button.preferred-width;
+                preferred-height: apply-button.preferred-height;
+                min-width: apply-button.min-width;
+                min-height: apply-button.min-height;
+                apply-button := Button {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Apply Color";
+                    primary: true;
+                    enabled: root.enabled && root.has-solution;
+                    accessible-description: root.apply-hint;
+                    clicked => { root.applied(); }
+                }
+                if root.apply-hint != "": Tooltip { TooltipText { text: @markdown("\{root.apply-hint}"); } }
             }
         }
     }

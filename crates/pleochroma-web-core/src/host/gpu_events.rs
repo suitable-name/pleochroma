@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use super::{
     gpu_slot::GpuSlot,
-    now_ms,
+    now_ms, port,
     render_callbacks::{Deferred, GpuEvent},
     render_pool::{Inner, SlotState},
 };
@@ -48,6 +48,19 @@ fn gpu_worker_error(slot: &mut GpuSlot, message: String, deferred: &mut Deferred
         });
     }
     deferred.errors.push(message);
+}
+
+/// Logs what an incomplete full pass lost and hands it on as a plain pass result, with the
+/// number of failed solves (a lower bound: the GPU's counters saturate).
+fn warn_incomplete_pass(message: FromWorker) -> (FromWorker, u64) {
+    let (plain, lost) = message.split_incomplete_pass();
+    let Some((pixels, solves)) = lost else {
+        return (plain, 0);
+    };
+    port::warn(&format!(
+        "crystal boundary solves failed: {pixels} pixels of a GPU pass are missing light"
+    ));
+    (plain, solves)
 }
 
 impl Inner {
@@ -107,19 +120,10 @@ impl Inner {
                     ms,
                 });
             }
-            FromWorker::FullPassResult {
-                scene_id,
-                pass_id,
-                sample_offset,
-                spp,
-                sums,
-                elapsed_ms,
-            } => self.gpu_pass_result(
-                (scene_id, pass_id, sample_offset, spp),
-                sums,
-                elapsed_ms,
-                &mut deferred,
-            ),
+            message @ (FromWorker::FullPassResult { .. }
+            | FromWorker::FullPassResultIncomplete { .. }) => {
+                self.gpu_pass_answer(message, &mut deferred);
+            }
             FromWorker::ChunkDropped {
                 scene_id,
                 sample_offset,
@@ -144,11 +148,33 @@ impl Inner {
         deferred
     }
 
-    /// The Worker answered a full pass with its pixels.
+    /// A full pass answer, complete or incomplete.
+    fn gpu_pass_answer(&mut self, message: FromWorker, deferred: &mut Deferred) {
+        // An incomplete pass is merged like any other: its sums are the valid contributions.
+        let (message, failed_solves) = warn_incomplete_pass(message);
+        if let FromWorker::FullPassResult {
+            scene_id,
+            pass_id,
+            sample_offset,
+            spp,
+            sums,
+            elapsed_ms,
+        } = message
+        {
+            self.gpu_pass_result(
+                (scene_id, pass_id, sample_offset, spp),
+                (sums, failed_solves),
+                elapsed_ms,
+                deferred,
+            );
+        }
+    }
+
+    /// The Worker answered a full pass with its pixels and the number of failed solves.
     fn gpu_pass_result(
         &mut self,
         (scene_id, pass_id, sample_offset, spp): (u64, u64, u32, u32),
-        sums: Vec<[f32; 3]>,
+        (sums, failed_solves): (Vec<[f32; 3]>, u64),
         elapsed_ms: f64,
         deferred: &mut Deferred,
     ) {
@@ -193,6 +219,14 @@ impl Inner {
             spp,
             sums,
         );
+        if matches!(
+            outcome,
+            ChunkOutcome::Committed { .. } | ChunkOutcome::Pending
+        ) {
+            self.accumulator
+                .borrow_mut()
+                .add_failed_solves(scene_id, failed_solves);
+        }
         match outcome {
             ChunkOutcome::Committed { .. } => {
                 deferred.progress = Some(Rc::clone(&self.accumulator));

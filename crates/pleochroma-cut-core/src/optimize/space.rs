@@ -4,7 +4,10 @@
 //!
 //! # Turning an anchored tier about its hinge
 //!
-//! A `ScaleReference` tier carries its own mast, so changing only its angle would
+//! A target tier has no hinge. Its stored mast stays unchanged and the solver
+//! calculates the depth from the target after each turn.
+//!
+//! An explicit pin carries its own mast, so changing only its angle would
 //! swing the plane about the axis and move every vertex on it. The optimizer instead
 //! keeps one point of the tier's facet fixed (the *hinge*, normally the vertex of the
 //! tier's first live facet that sets the girdle edge, see
@@ -16,7 +19,7 @@
 //!
 //! The azimuth `phi` is read from the starting design's own solved plane that the hinge
 //! lies on ([`measure_anchors`]), exactly as `design::hinge` reads it, so the gear
-//! reference angle and a cheater offset are already in it and a hinge on a facet other
+//! index offset and a cheater offset are already in it and a hinge on a facet other
 //! than the tier's first plane still gets that facet's azimuth.
 //!
 //! # Tiers that follow a relation
@@ -30,7 +33,7 @@ use super::{
     candidate::{MAX_SAFE_CANDIDATE_ANGLE_DEG, candidate_angle_is_safe, free_tier_indices_with},
     options::OptimizeOptions,
 };
-use crate::design::{Design, FacetSide, mast_through, tier_plane_ranges};
+use crate::design::{AlignedMasts, Design, FacetSide, mast_through, tier_plane_ranges_aligned};
 use glam::DVec3;
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
 use std::collections::BTreeMap;
@@ -39,6 +42,19 @@ use std::collections::BTreeMap;
 /// gives a mast at or below this and the candidate is dropped. The projection's depth
 /// variables obey the same floor.
 pub(super) const MIN_HINGE_MAST: f64 = 1e-9;
+
+/// A hinge or row stretch computes a positive plane depth. Write it with the
+/// existing pin's storage sign only after checking that the depth is usable.
+pub(super) fn write_hinge_depth(constraint: &mut MeetConstraint, depth: f64) -> bool {
+    let MeetConstraint::ScaleReference(stored) = constraint else {
+        return false;
+    };
+    if !stored.is_finite() || *stored == 0.0 || !depth.is_finite() || depth <= MIN_HINGE_MAST {
+        return false;
+    }
+    *stored = depth.copysign(*stored);
+    true
+}
 
 /// How far either side of a tier's current angle a multi-start run draws starting
 /// angles from when the request gives the tier no bounds: the editor's default range.
@@ -58,7 +74,7 @@ pub(super) struct Anchor {
     azimuth_rad: f64,
 }
 
-/// The tiers a run of `design` may vary, with the anchor of every anchored one among them
+/// The tiers a run of `design` may vary, with the anchor of each hinged tier
 /// ([`measure_anchors`], on the starting design's `solved` and `planes`).
 ///
 /// An anchored tier with no facet plane to read an azimuth from cannot turn about its hinge,
@@ -82,7 +98,8 @@ pub(super) fn free_tiers_with_anchors(
 /// `Design::planes_from_solved`).
 ///
 /// A tier whose planes were all deduplicated against earlier tiers has no plane to read
-/// an azimuth from and gets no anchor.
+/// an azimuth from and gets no anchor. No anchors either for a `solved` that is not one entry
+/// per tier of `design`.
 pub(super) fn measure_anchors(
     design: &Design,
     options: &OptimizeOptions,
@@ -101,7 +118,10 @@ pub(super) fn measure_anchors(
     if wanted.is_empty() {
         return BTreeMap::new();
     }
-    let ranges = tier_plane_ranges(design, solved);
+    let Some(masts) = AlignedMasts::new(design, solved) else {
+        return BTreeMap::new();
+    };
+    let ranges = tier_plane_ranges_aligned(design, &masts);
     wanted
         .into_iter()
         .filter_map(|(tier, hinge)| {
@@ -247,10 +267,9 @@ impl SearchSpace {
                 FacetSide::of_angle_deg(angle_deg),
                 anchor.hinge,
             );
-            if !(mast.is_finite() && mast > MIN_HINGE_MAST) {
+            if !write_hinge_depth(&mut design.tiers[tier_index].constraint, mast) {
                 return false;
             }
-            design.tiers[tier_index].constraint = MeetConstraint::ScaleReference(mast);
         }
         settle_relations(design)
     }
@@ -283,10 +302,6 @@ impl SearchSpace {
             FacetSide::of_angle_deg(angle_deg),
             DVec3::new(anchor.hinge.x, height, anchor.hinge.z),
         );
-        if !(mast.is_finite() && mast > MIN_HINGE_MAST) {
-            return false;
-        }
-        design.tiers[tier_index].constraint = MeetConstraint::ScaleReference(mast);
-        true
+        write_hinge_depth(&mut design.tiers[tier_index].constraint, mast)
     }
 }

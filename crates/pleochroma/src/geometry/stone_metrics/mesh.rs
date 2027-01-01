@@ -1,10 +1,9 @@
 //! [`build_solid_mesh`]: triangulated mesh extraction from a plane arrangement.
 //!
-//! It also holds the per-face polygon reconstruction ([`face_ring`],
-//! [`face_area`], [`ring_area`]) it shares with
-//! [`measure_solid`](super::measure_solid).
+//! It also holds [`signed_ring_area`], the orientation test of every face ring, and the
+//! angle-ordered reference rings (`ordered_ring`, `face_area`) of the regression fixtures.
 //!
-//! The mesh is built from one [`Arrangement`] and one [`face_rings`] pass: the
+//! The mesh is built from one [`Arrangement`] and its closed shell (`arrange_shell`): the
 //! ring (with its pre-sort centroid) each plane yields feeds both the volume
 //! check and the triangulation, so no ring is built twice. A caller that also
 //! wants the measures passes the same arrangement and rings to
@@ -15,12 +14,14 @@ use glam::DVec3;
 
 use crate::geometry::tool::ToolPrimitive;
 
+#[cfg(test)]
+use super::{EPS_FACE, arrangement::point_key, vertices::SolidVertex};
+
 use super::{
-    EPS_FACE,
-    arrangement::{Arrangement, arrange, face_rings, volume_from_rings},
+    arrangement::{Arrangement, arrange_shell, try_vec},
+    closing::Shell,
     concave::{self, ToolBounds},
-    types::{SolidMesh, SolidStatus},
-    vertices::SolidVertex,
+    types::{SolidIncompleteReason, SolidMesh, SolidStatus},
 };
 
 /// A plane's face ring and its pre-sort centroid, `None` when fewer than three
@@ -29,7 +30,7 @@ pub(super) type FaceRing = Option<(Vec<DVec3>, DVec3)>;
 
 #[cfg(test)]
 thread_local! {
-    /// Per-thread count of [`face_ring`] calls (test-only; each test runs on its own thread).
+    /// Per-thread count of face rings built (test-only; each test runs on its own thread).
     pub(super) static FACE_RING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -38,7 +39,7 @@ thread_local! {
 ///
 /// Only the *target* differs from [`measure_solid`](super::measure_solid); the
 /// vertex enumeration is identical (the same plane dedup then vertex
-/// enumeration, the same tolerances -- one shared `arrange` step), so a
+/// enumeration, the same tolerances -- one shared `arrange_shell` step), so a
 /// [`SolidStatus::Closed`] mesh's own divergence-theorem volume (computed from
 /// its triangles) matches `measure_solid`'s figure for the same `planes` --
 /// exercised in this module's tests. A caller that wants both the mesh and the
@@ -62,49 +63,82 @@ thread_local! {
 /// geometry, and positions and volume are scaled back, as in
 /// [`measure_solid`](super::measure_solid).
 ///
-/// # Panics
-///
-/// Panics if the mesh has more than `u32::MAX` vertices, which a convex stone never reaches.
+/// A mesh whose vertex indices would not fit in `u32` is refused as
+/// [`SolidStatus::Degenerate`] (a convex stone never reaches that).
 #[must_use]
 pub fn build_solid_mesh(planes: &[(DVec3, f64)]) -> SolidStatus {
-    let arr = match arrange(planes) {
-        Ok(arr) => arr,
-        Err(status) => return *status,
-    };
-    let rings = face_rings(&arr);
-    mesh_from_arrangement(&arr, &rings)
+    build_solid_mesh_owned(planes, 0)
 }
 
-/// The volume check and triangulation of [`build_solid_mesh`], from an
-/// [`Arrangement`] and its [`face_rings`] (each ring is built once and feeds
-/// both the volume and the triangles).
-pub(super) fn mesh_from_arrangement(arr: &Arrangement, rings: &[FaceRing]) -> SolidStatus {
-    mesh_from_arrangement_with_volume(arr, rings, volume_from_rings(arr, rings))
+/// [`build_solid_mesh`] for a list whose first `preform_count` planes are the rough's own.
+///
+/// The mesh dedup keeps the first of several planes that bound the same face, which
+/// for a cut plane lying in a preform wall is the wall. Here the face is filed under
+/// the cut plane's index instead (a cut plane owns a face it shares with a preform
+/// plane), so `facet_id` and `rings` name the cut facet and the preform plane has no
+/// ring of its own. The mesh geometry is identical to [`build_solid_mesh`]'s; only the
+/// facet numbers of such faces differ, and with `preform_count == 0` the result is
+/// the same bit for bit.
+#[must_use]
+pub fn build_solid_mesh_owned(planes: &[(DVec3, f64)], preform_count: usize) -> SolidStatus {
+    match arrange_shell(planes, preform_count) {
+        Ok(Shell { arr, rings, volume }) => mesh_from_arrangement_with_volume(&arr, &rings, volume),
+        Err(status) => *status,
+    }
 }
 
-/// [`mesh_from_arrangement`] for a caller that already summed the arrangement's volume
-/// from the same `rings` (see [`volume_from_rings`]): bit for bit the same result.
+/// The `u32` base index and ring size of one facet's triangle fan, given the vertices already
+/// in the mesh (`vertices`) and the fan's ring (`ring_len`); `None` when any index of the
+/// fan, the centroid and the ring included, would not fit in `u32`.
+pub(super) fn fan_extent(vertices: usize, ring_len: usize) -> Option<(u32, u32)> {
+    let base = u32::try_from(vertices).ok()?;
+    let k = u32::try_from(ring_len).ok()?;
+    // The fan's vertices are `base ..= base + k`, so the last index must fit too.
+    base.checked_add(k)?;
+    Some((base, k))
+}
+
+/// The status of a mesh that has more vertices than a `u32` index holds: not closed, so no
+/// caller draws it.
+const fn too_large_status() -> SolidStatus {
+    SolidStatus::Incomplete {
+        reason: SolidIncompleteReason::ResourceLimit,
+    }
+}
+
+/// Triangulates the accepted rings using the arrangement's signed volume.
 pub(super) fn mesh_from_arrangement_with_volume(
     arr: &Arrangement,
     rings: &[FaceRing],
     volume: f64,
 ) -> SolidStatus {
+    #[cfg(any(test, feature = "solid-build-probe"))]
+    if arr.observed {
+        super::build_probe::record(|counts| counts.meshes += 1);
+    }
     let scale = arr.scale;
-    if !(volume.is_finite() && volume > 0.0) {
+    let in_units = volume * scale * scale * scale;
+    if !(volume > 0.0 && in_units.is_finite() && in_units > 0.0) {
         return SolidStatus::Degenerate {
             vertex_count: arr.verts.len(),
-            volume: volume.is_finite().then_some(volume * scale * scale * scale),
+            volume: (in_units.is_finite() && in_units <= 0.0).then_some(in_units),
         };
     }
 
-    let mut mesh = SolidMesh::default();
+    let Ok(mut mesh) = empty_mesh(rings) else {
+        return too_large_status();
+    };
     for (i, face) in rings.iter().enumerate() {
         let Some((ring, centroid)) = face else {
             continue;
         };
-        let (normal, centroid) = (arr.deduped[i].0, *centroid);
+        let (normal, centroid) = (arr.deduped[i].0.normalize(), *centroid);
         let facet_idx = arr.origin[i];
-        let base = u32::try_from(mesh.positions.len()).expect("a mesh's vertex count fits in u32");
+        // Indices and facet ids are `u32` at the mesh boundary: a mesh that does not fit is
+        // refused, never wrapped and never a panic.
+        let Some((base, k)) = fan_extent(mesh.positions.len(), ring.len()) else {
+            return too_large_status();
+        };
 
         // Centroid vertex first, then the ring in angular order -- see this
         // function's doc comment for why the fan pivots on the centroid
@@ -121,7 +155,6 @@ pub(super) fn mesh_from_arrangement_with_volume(
             mesh.facet_id.push(facet_idx);
         }
 
-        let k = u32::try_from(ring.len()).expect("a facet ring's vertex count fits in u32");
         for e in 0..k {
             let a = base + 1 + e;
             let b = base + 1 + (e + 1) % k;
@@ -129,32 +162,28 @@ pub(super) fn mesh_from_arrangement_with_volume(
             mesh.indices.push(a);
             mesh.indices.push(b);
         }
-        let scaled_ring: Vec<DVec3> = ring.iter().map(|&v| v * scale).collect();
+        let Ok(mut scaled_ring) = try_vec(ring.len()) else {
+            return too_large_status();
+        };
+        scaled_ring.extend(ring.iter().map(|&v| v * scale));
         mesh.rings.push((facet_idx, scaled_ring));
     }
 
     SolidStatus::Closed(mesh)
 }
 
-/// Ordered polygon ring of the face polygon that plane `(normal, offset)`
-/// contributes to the solid: the vertices lying on the plane (within
-/// [`EPS_FACE`]), sorted by angle about their centroid using a deterministic
-/// in-plane basis (the world axis least aligned with the normal). `None`
-/// when fewer than three vertices lie on the plane -- the facet was cut away
-/// entirely, the same case [`face_area`] reports as zero area.
-///
-/// Shared by [`build_solid_mesh`] (triangulation) and [`face_area`], which
-/// shoelaces it down to a scalar.
-pub(super) fn face_ring(normal: DVec3, offset: f64, verts: &[SolidVertex]) -> FaceRing {
-    #[cfg(test)]
-    FACE_RING_CALLS.with(|c| c.set(c.get() + 1));
-    let on_face: Vec<DVec3> = verts
-        .iter()
-        .map(|s| s.v)
-        .filter(|v| (normal.dot(*v) - offset).abs() <= EPS_FACE)
-        .collect();
+/// Orders face vertices about their centroid in a deterministic basis, for the
+/// independent regression fixtures (production rings come from
+/// [`face_rings`](super::face_rings::face_rings)). Publishes a ring only when its signed
+/// area is positive and exceeds the local arithmetic error bound.
+#[cfg(test)]
+pub(super) fn ordered_ring(
+    normal: DVec3,
+    on_face: &[DVec3],
+) -> Result<FaceRing, SolidIncompleteReason> {
+    let on_face = &distinct_points(on_face)?;
     if on_face.len() < 3 {
-        return None;
+        return Ok(None);
     }
 
     // Deterministic in-plane basis: start from the world axis least aligned
@@ -170,45 +199,103 @@ pub(super) fn face_ring(normal: DVec3, offset: f64, verts: &[SolidVertex]) -> Fa
     let basis_v = normal.cross(basis_u);
 
     let centroid = on_face.iter().copied().sum::<DVec3>() / on_face.len() as f64;
-    let mut angled: Vec<(f64, DVec3)> = on_face
-        .into_iter()
-        .map(|vert| {
-            let d = vert - centroid;
-            (basis_v.dot(d).atan2(basis_u.dot(d)), vert)
-        })
-        .collect();
-    angled.sort_by(|x, y| x.0.total_cmp(&y.0));
-    Some((angled.into_iter().map(|(_, v)| v).collect(), centroid))
+    let angle = |vert: DVec3| {
+        let d = vert - centroid;
+        basis_v.dot(d).atan2(basis_u.dot(d))
+    };
+    let mut angled = try_vec(on_face.len())?;
+    angled.extend(
+        on_face
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, v)| (angle(v), i)),
+    );
+    angled.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut ring = try_vec(on_face.len())?;
+    ring.extend(angled.into_iter().map(|(_, i)| on_face[i]));
+    let (area, uncertainty) = signed_ring_area(normal, &ring, centroid);
+    Ok((area > uncertainty).then_some((ring, centroid)))
 }
 
-/// Area of the face polygon that plane `(normal, offset)` contributes to the
-/// solid: [`face_ring`]'s ordered polygon, shoelace-summed about its
-/// centroid. Zero when fewer than three vertices lie on the plane (the facet
-/// was cut away entirely).
+/// The points of a face without repeats, in their first-seen order.
 ///
-/// Takes the centroid from [`face_ring`] rather than recomputing it from the
-/// returned ring. `face_ring` computes it before sorting the ring by angle, and
-/// float addition is not associative: summing the points in post-sort order can
-/// differ in the last bit. [`measure_solid`](super::measure_solid)'s volume sums
-/// `offset * face_area(...) / 3` over every plane, so that bit is observable, and
-/// this module's tests pin the volume bit for bit. A second filter pass for the
-/// centroid would cost an extra scan and allocation per face.
-pub(super) fn face_area(normal: DVec3, offset: f64, verts: &[SolidVertex]) -> f64 {
-    face_ring(normal, offset, verts)
-        .map_or(0.0, |(ring, centroid)| ring_area(normal, &ring, centroid))
+/// Two exact vertices of a face can round to one `f64` position (planes that meet only to
+/// rounding, as a meet solver's do). The published ring names each position once, so its
+/// neighbors, which hold the same positions, pair edge for edge. A face without repeats is
+/// returned unchanged, bit for bit.
+#[cfg(test)]
+fn distinct_points(points: &[DVec3]) -> Result<Vec<DVec3>, SolidIncompleteReason> {
+    let mut keyed: Vec<([u64; 3], usize)> = try_vec(points.len())?;
+    keyed.extend(points.iter().enumerate().map(|(i, &p)| (point_key(p), i)));
+    keyed.sort_unstable();
+    keyed.dedup_by_key(|entry| entry.0);
+    let mut order: Vec<usize> = try_vec(keyed.len())?;
+    order.extend(keyed.iter().map(|&(_, i)| i));
+    order.sort_unstable();
+    let mut distinct = try_vec(order.len())?;
+    distinct.extend(order.into_iter().map(|i| points[i]));
+    Ok(distinct)
 }
 
-/// Shoelace area of one [`face_ring`] about the centroid that call returned:
-/// the body [`face_area`] always ran, so an area computed from a stored ring is
-/// bit-identical to one computed by `face_area` for the same plane.
-pub(super) fn ring_area(normal: DVec3, ring: &[DVec3], centroid: DVec3) -> f64 {
-    let mut cross_sum = DVec3::ZERO;
-    for i in 0..ring.len() {
-        let a = ring[i] - centroid;
-        let b = ring[(i + 1) % ring.len()] - centroid;
-        cross_sum += a.cross(b);
+/// Legacy distance-based area calculation for independent regression fixtures.
+#[cfg(test)]
+pub(super) fn face_area(normal: DVec3, offset: f64, verts: &[SolidVertex]) -> f64 {
+    let vertices: Vec<DVec3> = verts
+        .iter()
+        .map(|s| s.v)
+        .filter(|v| (normal.dot(*v) - offset).abs() <= EPS_FACE)
+        .collect();
+    ordered_ring(normal, &vertices)
+        .expect("small reference fixture")
+        .map_or(0.0, |(ring, centroid)| {
+            signed_ring_area(normal, &ring, centroid).0
+        })
+}
+
+/// Preallocates every fixed-size mesh buffer before emitting a face.
+fn empty_mesh(rings: &[FaceRing]) -> Result<SolidMesh, SolidIncompleteReason> {
+    let (corners, faces) = rings
+        .iter()
+        .flatten()
+        .try_fold((0_usize, 0_usize), |(corners, faces), (ring, _)| {
+            Some((corners.checked_add(ring.len())?, faces.checked_add(1)?))
+        })
+        .ok_or(SolidIncompleteReason::ResourceLimit)?;
+    let positions = corners
+        .checked_add(faces)
+        .ok_or(SolidIncompleteReason::ResourceLimit)?;
+    let indices = corners
+        .checked_mul(3)
+        .ok_or(SolidIncompleteReason::ResourceLimit)?;
+    u32::try_from(positions).map_err(|_| SolidIncompleteReason::ResourceLimit)?;
+    Ok(SolidMesh {
+        positions: try_vec(positions)?,
+        normals: try_vec(positions)?,
+        facet_id: try_vec(positions)?,
+        indices: try_vec(indices)?,
+        rings: try_vec(faces)?,
+        ..SolidMesh::default()
+    })
+}
+
+pub(super) fn signed_ring_area(normal: DVec3, ring: &[DVec3], centroid: DVec3) -> (f64, f64) {
+    let (mut sum, mut magnitude) = (0.0, 0.0);
+    for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        let (a, b) = (a - centroid, b - centroid);
+        sum += normal.dot(a.cross(b));
+        let (a, b) = (a.abs(), b.abs());
+        // Separate roundings: every product is rounded before it is summed (error bound).
+        let (yz, zy) = (a.y * b.z, a.z * b.y);
+        let (xz, zx) = (a.x * b.z, a.z * b.x);
+        let (xy, yx) = (a.x * b.y, a.y * b.x);
+        let term_x = normal.x.abs() * (yz + zy);
+        let term_y = normal.y.abs() * (xz + zx);
+        let term_z = normal.z.abs() * (xy + yx);
+        magnitude += term_x + term_y + term_z;
     }
-    0.5 * normal.dot(cross_sum).abs()
+    let gamma = 4.0 * (ring.len() as f64 + 8.0) * f64::EPSILON;
+    (0.5 * sum, gamma * magnitude)
 }
 
 /// Segments around a tool's axis in [`tessellate_tool`]'s polygon.
@@ -235,12 +322,24 @@ pub const TOOL_ICOSPHERE_LEVEL: u32 = 2;
 /// remove the whole stone the result is [`SolidStatus::Degenerate`].
 #[must_use]
 pub fn build_solid_mesh_geom(planes: &[(DVec3, f64)], tools: &[ToolPrimitive]) -> SolidStatus {
-    let status = build_solid_mesh(planes);
+    build_solid_mesh_geom_owned(planes, tools, 0)
+}
+
+/// [`build_solid_mesh_geom`] over [`build_solid_mesh_owned`]'s planar mesh: a cut plane
+/// in a preform wall owns the face, and the flat facets of the carved mesh are numbered
+/// that way too.
+#[must_use]
+pub fn build_solid_mesh_geom_owned(
+    planes: &[(DVec3, f64)],
+    tools: &[ToolPrimitive],
+    preform_count: usize,
+) -> SolidStatus {
+    let status = build_solid_mesh_owned(planes, preform_count);
     if tools.is_empty() {
         return status;
     }
     match status {
-        SolidStatus::Closed(mesh) => concave::build(planes, tools, &mesh),
+        SolidStatus::Closed(mesh) => concave::build(planes, tools, &mesh).0,
         other => other,
     }
 }
@@ -254,6 +353,23 @@ pub fn build_solid_mesh_geom_from_flat(
 ) -> SolidStatus {
     if tools.is_empty() {
         SolidStatus::Closed(flat.clone())
+    } else {
+        concave::build(planes, tools, flat).0
+    }
+}
+
+/// Like [`build_solid_mesh_geom_from_flat`], also returning the volume of a closed result.
+///
+/// Carving measures the volume to validate the mesh, so this reuses that sum. With no tools it
+/// measures the supplied closed flat mesh. All other statuses return `None` for the volume.
+#[must_use]
+pub fn build_solid_mesh_geom_from_flat_with_volume(
+    planes: &[(DVec3, f64)],
+    tools: &[ToolPrimitive],
+    flat: &SolidMesh,
+) -> (SolidStatus, Option<f64>) {
+    if tools.is_empty() {
+        (SolidStatus::Closed(flat.clone()), Some(mesh_volume(flat)))
     } else {
         concave::build(planes, tools, flat)
     }
@@ -295,6 +411,10 @@ pub fn tool_bounds(tool: &ToolPrimitive, segments: usize) -> Option<ToolBounds> 
 /// origin; a closed surface's volume does not depend on that choice.
 #[must_use]
 pub fn mesh_volume(mesh: &SolidMesh) -> f64 {
+    #[cfg(any(test, feature = "solid-build-probe"))]
+    if mesh.piece_normals.is_some() {
+        super::build_probe::record(|counts| counts.volumes += 1);
+    }
     let Some(origin) = mesh
         .rings
         .iter()

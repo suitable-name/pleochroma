@@ -1,64 +1,60 @@
 use super::*;
-use pleochroma::{
-    geometry::cuts::StandardGemCuts,
-    optics::{materials::GemMaterial, raytracer::LightingPreset},
-};
+use crate::test_support::scene as sized_scene;
 
-fn tiny_scene() -> SceneState {
-    SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 8,
-        height: 8,
-        yaw: 0.4,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::Branching,
-        pitch: 0.3,
-        distance: 3.0,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        exposure: 1.0,
-        max_bounces: 4,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment: pleochroma_net::scene::SceneEnvironment::Studio,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
-    }
-}
+mod decisions;
+mod measure;
 
 /// A cancel flag that is never set, for callers with no cancellation to exercise.
 fn never_cancel() -> AtomicBool {
     AtomicBool::new(false)
 }
 
+/// The bundle one probe or sub-batch of `samples` from `first_sample` is called with.
+fn input<'a>(
+    scene: &'a SceneState,
+    (first_sample, samples): (u32, u32),
+    threads: usize,
+    cancel: &'a AtomicBool,
+) -> HybridInput<'a> {
+    HybridInput {
+        scene,
+        range: SampleSpan::new(first_sample, samples),
+        threads,
+        cancel,
+        tray: TrayRef::default(),
+        prepared: None,
+        rows: None,
+    }
+}
+
+/// [`hybrid_trace_into`] with freshly allocated buffers: the summed radiance, or `None` for a
+/// discarded (cancelled) sub-batch, without the Stone Shadow or the Tray Reflection.
+fn hybrid_trace(
+    gpu: &GpuBackend,
+    scene: &SceneState,
+    (first_sample, samples): (u32, u32),
+    threads: usize,
+    gpu_frac: &mut Option<f64>,
+    cancel: &AtomicBool,
+) -> Option<Vec<Vec3>> {
+    let mut bufs = HybridBuffers::default();
+    hybrid_trace_into(
+        gpu,
+        input(scene, (first_sample, samples), threads, cancel),
+        gpu_frac,
+        &mut bufs,
+    )
+    .expect("the test scene's camera is valid")
+    .then_some(bufs.sum)
+}
+
 #[test]
 fn calibrate_declines_when_the_gpu_declines() {
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let gpu = GpuBackend::disabled();
     let mut out = vec![Vec3::ZERO; 64];
     assert_eq!(
-        calibrate(
-            &gpu,
-            &scene,
-            0,
-            8,
-            1,
-            &mut out,
-            &never_cancel(),
-            TrayRef::default()
-        ),
+        calibrate(&gpu, input(&scene, (0, 8), 1, &never_cancel()), &mut out),
         CalibrationOutcome::GpuDeclined
     );
     // Nothing written -- decline never touches `out`, so a caller bailing out on
@@ -70,20 +66,11 @@ fn calibrate_declines_when_the_gpu_declines() {
 /// fallback-to-single-engine outcome a genuine GPU decline does, not panic.
 #[test]
 fn calibrate_declines_when_there_are_too_few_samples_to_probe_with() {
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let gpu = GpuBackend::disabled();
     let mut out = vec![Vec3::ZERO; 64];
     assert_eq!(
-        calibrate(
-            &gpu,
-            &scene,
-            0,
-            2,
-            1,
-            &mut out,
-            &never_cancel(),
-            TrayRef::default()
-        ),
+        calibrate(&gpu, input(&scene, (0, 2), 1, &never_cancel()), &mut out),
         CalibrationOutcome::GpuDeclined
     );
 }
@@ -94,23 +81,281 @@ fn calibrate_declines_when_there_are_too_few_samples_to_probe_with() {
 /// `measure_hybrid_speedup_against_gpu_only` exercises them on a machine with one.
 #[test]
 fn calibrate_honors_a_cancel_already_set_before_the_first_probe_sample() {
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let gpu = GpuBackend::disabled();
     let mut out = vec![Vec3::ZERO; 64];
     let cancel = AtomicBool::new(true);
     assert_eq!(
-        calibrate(&gpu, &scene, 0, 8, 1, &mut out, &cancel, TrayRef::default()),
+        calibrate(&gpu, input(&scene, (0, 8), 1, &cancel), &mut out),
         CalibrationOutcome::Cancelled { consumed: 0 }
     );
     assert!(out.iter().all(|v| *v == Vec3::ZERO));
 }
 
+/// The CPU probe sample was cancelled, either in the permit wait or mid-pass. Neither
+/// is CPU time, so no split comes out of it, and only the two GPU samples are counted.
+#[test]
+fn a_probe_whose_cpu_sample_was_cancelled_keeps_the_gpu_samples_and_derives_no_split() {
+    // A wait or cut-short pass that would read as "the CPU is very slow" and so as a
+    // GPU-heavy split.
+    assert_eq!(
+        finish_probe(false, 0.001, 5.0),
+        CalibrationOutcome::Cancelled { consumed: 2 }
+    );
+    // The same timings of a probe that ran are a decision (a dominant GPU).
+    assert!(matches!(
+        finish_probe(true, 0.001, 5.0),
+        CalibrationOutcome::GpuDominates { .. }
+    ));
+}
+
+/// What the CPU sample of a probe reads, for the probe tests: run `f` with the kit, camera and
+/// environment of the 8 x 8 test scene.
+fn with_probe_inputs<R>(f: impl FnOnce(&CpuKit<'_>, &Camera, EnvironmentSource<'_>) -> R) -> R {
+    let scene = sized_scene(8, 8);
+    let camera = scene_camera(&scene).expect("the test scene's camera is valid");
+    let prep = PreparedTrace::new(&scene);
+    let zones = build_zones(&prep).expect("the test scene's material prepares");
+    let kit = CpuKit::unpooled(&prep, &zones);
+    let hdr_map = crate::assets::resolved_hdr_map(&scene);
+    let environment =
+        crate::assets::environment_for(&scene, hdr_map.as_deref(), TrayRef::default(), &camera);
+    f(&kit, &camera, environment)
+}
+
+/// Through the probe's real CPU half: a CPU sample cancelled in the permit wait makes the
+/// whole probe `Cancelled { consumed: 2 }` and leaves the GPU samples in `out`, while the
+/// same timings of a sample that ran make a decision. Fails if the probe reports a cancelled
+/// sample as traced or touches `out`.
+#[test]
+fn a_cpu_probe_sample_cancelled_in_the_permit_wait_cancels_the_probe() {
+    with_probe_inputs(|kit, camera, environment| {
+        let never = never_cancel();
+        let held = crate::render_core::hold_cpu_threads(usize::MAX, &never)
+            .expect("the pool is not cancelled");
+        let cancel = AtomicBool::new(true);
+        // The two GPU samples of the probe, standing in `out`.
+        let mut out = vec![Vec3::ONE; 64];
+        let outcome = cpu_probe(
+            kit,
+            (SampleSpan::new(2, 1), 1),
+            (camera, environment),
+            (&mut out, &cancel),
+            (0.001, None),
+        );
+        assert_eq!(outcome, CalibrationOutcome::Cancelled { consumed: 2 });
+        assert_eq!(
+            out,
+            [Vec3::ONE; 64],
+            "a cancelled probe leaves `out` as it was"
+        );
+        drop(held);
+        let ran = cpu_probe(
+            kit,
+            (SampleSpan::new(2, 1), 1),
+            (camera, environment),
+            (&mut out, &never),
+            (0.001, None),
+        );
+        assert!(
+            matches!(
+                ran,
+                CalibrationOutcome::Split(_, 3) | CalibrationOutcome::GpuDominates { .. }
+            ),
+            "{ran:?}"
+        );
+    });
+}
+
+/// The processor sample of the calibration probe is traced about the camera. The
+/// stand-in for the graphics card adds nothing, so what the probe leaves in `out` is that sample.
+/// Fails if the probe lights it as fixed to the stone.
+#[test]
+fn a_calibration_probe_traces_its_processor_sample_about_the_camera() {
+    use crate::test_support::{tilted_scene, trace::assert_lit_about_the_viewer};
+    for preset in [
+        pleochroma::optics::raytracer::LightingPreset::IsoHemisphere,
+        pleochroma::optics::raytracer::LightingPreset::Aset,
+    ] {
+        let scene = tilted_scene(preset);
+        let zeros = vec![Vec3::ZERO; 256];
+        let twin = twin::FixedGpu {
+            first_sample: 0,
+            frames: [zeros.clone(), zeros],
+            times: Some((
+                std::time::Duration::from_millis(1),
+                std::time::Duration::from_millis(1),
+            )),
+            lost: [FrameSolveReport::default(), FrameSolveReport::default()],
+        };
+        let mut out = vec![Vec3::ZERO; 256];
+        let never = never_cancel();
+        let outcome = calibrate_with(&twin, input(&scene, (0, 8), 2, &never), &mut out);
+        assert!(
+            matches!(
+                outcome,
+                CalibrationOutcome::Split(_, 3) | CalibrationOutcome::GpuDominates { .. }
+            ),
+            "{outcome:?}"
+        );
+        assert_lit_about_the_viewer(&out, &scene, (2, 1), &format!("{preset:?}"));
+    }
+}
+
+/// A scene whose traced material the preparation refuses (NaN scattering asymmetry).
+fn scene_with_a_degenerate_material() -> SceneState {
+    let mut broken = sized_scene(8, 8);
+    broken.material = broken.material.clone().with_scattering(0.5, f32::NAN);
+    broken
+}
+
+/// `calibrate_with`: a probe over a scene whose material cannot be prepared
+/// is `GpuDeclined` and spends no sample, even over a twin that would trace; the CPU path that
+/// follows refuses the request.
+#[test]
+fn a_probe_of_a_scene_with_a_degenerate_material_is_declined_untouched() {
+    use super::twin::{CpuTwin, Twin};
+    let scene = scene_with_a_degenerate_material();
+    let never = never_cancel();
+    let twin = CpuTwin {
+        scene: &scene,
+        mode: Twin::Traces,
+    };
+    let mut out = vec![Vec3::ZERO; 64];
+    let outcome = calibrate_with(&twin, input(&scene, (0, 8), 1, &never), &mut out);
+    assert_eq!(outcome, CalibrationOutcome::GpuDeclined);
+    assert!(
+        out.iter().all(|v| *v == Vec3::ZERO),
+        "the probe wrote nothing"
+    );
+}
+
+/// `hybrid_trace_into`: a sub-batch over a scene whose material cannot be
+/// prepared is refused with `KitError::Material`, tracing nothing.
+#[test]
+fn a_sub_batch_of_a_scene_with_a_degenerate_material_is_refused() {
+    let scene = scene_with_a_degenerate_material();
+    let never = never_cancel();
+    let mut bufs = HybridBuffers::default();
+    let refused = hybrid_trace_into(
+        &GpuBackend::disabled(),
+        input(&scene, (0, 4), 1, &never),
+        &mut None,
+        &mut bufs,
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(crate::render_core::prepared::KitError::Material(_))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        bufs.sum.iter().all(|v| *v == Vec3::ZERO),
+        "nothing was traced"
+    );
+}
+
+/// The probe over the CPU twin of the GPU: a decline of its samples is `GpuDeclined`, a
+/// cancellation is `Cancelled` with nothing consumed, and a probe that ran spends exactly three
+/// samples (the twin's two and the CPU's one) into `out`.
+#[test]
+fn the_probe_follows_what_the_gpu_share_answers() {
+    use super::twin::{CpuTwin, Twin};
+    let scene = sized_scene(8, 8);
+    let never = never_cancel();
+    let probe = |mode| {
+        let twin = CpuTwin {
+            scene: &scene,
+            mode,
+        };
+        let mut out = vec![Vec3::ZERO; 64];
+        let outcome = calibrate_with(&twin, input(&scene, (0, 8), 1, &never), &mut out);
+        (outcome, out)
+    };
+    assert_eq!(probe(Twin::Declines).0, CalibrationOutcome::GpuDeclined);
+    assert_eq!(
+        probe(Twin::Cancels).0,
+        CalibrationOutcome::Cancelled { consumed: 0 }
+    );
+    let (ran, out) = probe(Twin::Traces);
+    assert!(
+        matches!(
+            ran,
+            CalibrationOutcome::Split(_, 3) | CalibrationOutcome::GpuDominates { .. }
+        ),
+        "{ran:?}"
+    );
+    let three = render_core_trace_samples(&scene, 0, 3, 1);
+    for (got, want) in out.iter().zip(&three) {
+        let scale = got.abs().max(want.abs()).max(Vec3::splat(1e-6));
+        assert!(((*got - *want).abs() / scale).max_element() < 1e-3);
+    }
+}
+
+/// A probe that ran both engines splits by the measured throughputs, three samples
+/// spent.
+#[test]
+fn a_probe_that_ran_all_three_samples_splits_by_the_measured_throughput() {
+    match finish_probe(true, 1.0, 1.0) {
+        CalibrationOutcome::Split(frac, consumed) => {
+            assert!((frac - 0.5).abs() < 1e-12, "equal times split evenly");
+            assert_eq!(consumed, 3);
+        }
+        other => panic!("expected a split, got {other:?}"),
+    }
+}
+
+/// A cancelled probe is no decision, so nothing is cached for the profile, and the
+/// folded sample count is passed on.
+#[test]
+fn a_cancelled_probe_is_never_cached() {
+    let key = JobKey {
+        compute_mode: compute_mode_tag(ComputeMode::Hybrid),
+        gpu_id: 0xDEAD_0005,
+        threads: 1,
+        resolution_bucket: 6,
+        tool_bucket: 0,
+        estimator: 0,
+    };
+    assert_eq!(
+        settle_calibration(key, CalibrationOutcome::Cancelled { consumed: 1 }),
+        CachedCalibration::Cancelled { consumed: 1 }
+    );
+    assert!(
+        !CALIBRATION_CACHE.lock().unwrap().contains_key(&key),
+        "a cancelled probe must never be cached"
+    );
+}
+
+/// The share arithmetic rounds to the nearest whole sample, never exceeds the range and maps
+/// out-of-range fractions to the ends.
+#[test]
+fn the_gpu_share_rounds_to_the_nearest_sample_within_the_range() {
+    assert_eq!(round_to_u32(0.0, 7), 0);
+    assert_eq!(round_to_u32(7.0, 7), 7);
+    assert_eq!(round_to_u32(3.4, 7), 3);
+    assert_eq!(round_to_u32(3.5, 7), 4, "halves round away from zero");
+    assert_eq!(round_to_u32(3.6, 7), 4);
+    assert_eq!(round_to_u32(9.0, 7), 7, "never above the range");
+    assert_eq!(round_to_u32(f64::INFINITY, 7), 7);
+    assert_eq!(round_to_u32(-2.0, 7), 0);
+    assert_eq!(round_to_u32(f64::NAN, 7), 0);
+    assert_eq!(round_to_u32(5.0, 0), 0);
+    assert_eq!(round_to_u32(4_000_000_000.0, u32::MAX), 4_000_000_000);
+    assert_eq!(
+        round_to_u32(f64::from(u32::MAX), u32::MAX),
+        u32::MAX,
+        "the whole u32 range"
+    );
+}
+
 #[test]
 fn hybrid_trace_falls_back_to_cpu_only_when_gpu_frac_is_none() {
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let gpu = GpuBackend::disabled();
     let mut gpu_frac = None;
-    let hybrid = hybrid_trace(&gpu, &scene, 0, 4, 1, &mut gpu_frac, &never_cancel())
+    let hybrid = hybrid_trace(&gpu, &scene, (0, 4), 1, &mut gpu_frac, &never_cancel())
         .expect("gpu_share == 0 here, so this can never observe a cancellation");
     let cpu_only = render_core_trace_samples(&scene, 0, 4, 1);
     assert_eq!(hybrid, cpu_only);
@@ -124,13 +369,55 @@ fn hybrid_trace_falls_back_to_cpu_only_when_gpu_frac_is_none() {
 /// throughput and compares no sums.
 #[test]
 fn hybrid_trace_equals_the_whole_range_on_cpu_with_the_gpu_share_disabled() {
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let gpu = GpuBackend::disabled();
     let mut gpu_frac = Some(0.8);
-    let hybrid = hybrid_trace(&gpu, &scene, 10, 6, 2, &mut gpu_frac, &never_cancel())
+    let hybrid = hybrid_trace(&gpu, &scene, (10, 6), 2, &mut gpu_frac, &never_cancel())
         .expect("gpu_share == 0 here, so this can never observe a cancellation");
     let direct = render_core_trace_samples(&scene, 10, 6, 2);
     assert_eq!(hybrid, direct);
+}
+
+/// A cached split reaches a scene the live renderer cannot trace (a Stone Shadow it
+/// cannot sample: `supports_tray_shadow` follows the renderer, so it also turns false after a
+/// device loss). The split is dropped and the call goes CPU-only, so the branch is reachable and
+/// stays. A backend without an adapter is the same state a lost device leaves.
+#[test]
+fn a_cached_split_is_cleared_for_a_scene_the_gpu_cannot_shadow() {
+    // A studio light with a backdrop: the shadow is cast on the backdrop, so a scene without one
+    // has no shadow map to build.
+    let scene = SceneState {
+        stone_shadow: true,
+        backdrop: 1.0,
+        ..sized_scene(8, 8)
+    };
+    let gpu = GpuBackend::disabled();
+    assert!(
+        !scene_uses_gpu(&scene, &gpu),
+        "the shadow needs a renderer that can sample it"
+    );
+    // A shadowed scene is traced with the map its request resolved, as every caller does.
+    let cancel = never_cancel();
+    let tray = crate::assets::resolve_tray(&scene, None, &cancel).expect("the shadow builds");
+    let mut gpu_frac = Some(0.6);
+    let mut bufs = HybridBuffers::default();
+    let done = hybrid_trace_into(
+        &gpu,
+        HybridInput {
+            tray: tray.view(),
+            ..input(&scene, (0, 4), 1, &cancel)
+        },
+        &mut gpu_frac,
+        &mut bufs,
+    )
+    .expect("the test scene's camera is valid");
+    assert!(done, "a CPU-only sub-batch with no cancel always finishes");
+    assert_eq!(gpu_frac, None, "the stale split is dropped, not blended");
+    assert!(
+        !include_str!("../mod.rs").contains("never_cancel"),
+        "no never-set flag is left"
+    );
+    assert_eq!(bufs.sum.len(), 64);
 }
 
 fn render_core_trace_samples(
@@ -140,176 +427,6 @@ fn render_core_trace_samples(
     threads: usize,
 ) -> Vec<Vec3> {
     super::super::trace_samples(scene, first, samples, threads)
-}
-
-/// A copy of `stream_emit::sizing::next_batch_size`, which is visible only inside
-/// `stream_emit`. It lets the measurement below drive GPU-only and hybrid through the same
-/// loop `run_tracer` uses.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is clamped to 1.0..=MAX_SUBBATCH before the cast"
-)]
-fn adaptive_next_batch_size(prev: u32, elapsed: std::time::Duration) -> u32 {
-    const TARGET: std::time::Duration = std::time::Duration::from_millis(100);
-    const MAX_SUBBATCH: u32 = 2048;
-    if elapsed.is_zero() {
-        return prev.saturating_mul(4).clamp(1, MAX_SUBBATCH);
-    }
-    let ratio = TARGET.as_secs_f64() / elapsed.as_secs_f64();
-    let scaled = f64::from(prev) * ratio;
-    let max_growth = f64::from(prev.saturating_mul(4).clamp(1, MAX_SUBBATCH));
-    scaled.clamp(1.0, max_growth).round() as u32
-}
-
-/// Runs `trace` over `total` samples in adaptively sized sub-batches, as `run_tracer` does,
-/// and returns the wall time. The measurement legs share it, so all configurations are
-/// timed under the same batching.
-fn time_adaptive_loop(total: u32, mut trace: impl FnMut(u32, u32)) -> std::time::Duration {
-    let overall = Instant::now();
-    let mut produced = 0u32;
-    let mut batch_size = 1u32;
-    while produced < total {
-        let this_batch = batch_size.min(total - produced);
-        let start = Instant::now();
-        trace(produced, this_batch);
-        let elapsed = start.elapsed();
-        produced += this_batch;
-        batch_size = adaptive_next_batch_size(batch_size, elapsed);
-    }
-    overall.elapsed()
-}
-
-/// Manual measurement, not a correctness check. It reports GPU-only against hybrid
-/// throughput on this machine's real adapter, both through the adaptive sub-batch loop of
-/// `run_tracer`. A single huge `hybrid_trace` call would keep the first calibration for the
-/// whole batch, while real use re-measures per batch. Needs `--features gpu` and real
-/// hardware, so it is `#[ignore]`d. It compares throughput, not sums.
-///
-/// One untimed 1-spp dispatch that pays the GPU's one-time warm-up cost before a
-/// measurement starts.
-fn warm_up_gpu(gpu: &GpuBackend, scene: &SceneState) {
-    let mut warm = vec![Vec3::ZERO; scene.width as usize * scene.height as usize];
-    let _ = gpu.try_accumulate(
-        &GpuSceneRef {
-            camera: &Camera::new(scene.yaw, scene.pitch, scene.distance, DEFAULT_FOV_DEG)
-                .with_roll(scene.camera_roll)
-                .with_pan(scene.camera_pan),
-            width: scene.width,
-            height: scene.height,
-            planes: &scene.planes,
-            facet_finishes: &[],
-            material: &scene.material,
-            max_bounces: scene.max_bounces,
-            environment: scene
-                .lighting_preset
-                .studio(scene.exposure, scene.light_yaw, scene.light_pitch)
-                .with_backdrop(scene.backdrop),
-            estimator: Some(scene.estimator),
-        },
-        0,
-        1,
-        &mut warm,
-    );
-}
-
-#[test]
-#[ignore = "manual measurement: prints GPU-only vs. hybrid throughput on this machine's real adapter"]
-fn measure_hybrid_speedup_against_gpu_only() {
-    let gpu = GpuBackend::acquire();
-    assert!(
-        gpu.adapter_label().is_some(),
-        "this measurement requires a real adapter -- run probe_gpu_adapter first"
-    );
-
-    let scene = SceneState {
-        width: 800,
-        height: 600,
-        max_bounces: 6,
-        ..tiny_scene()
-    };
-    let total_samples: u32 = 2000;
-    let threads = 0;
-
-    // Warm up the GPU (adapter/pipeline compile) before either measurement, so
-    // neither one unfairly eats that one-time cost.
-    warm_up_gpu(&gpu, &scene);
-
-    // GPU-only baseline, adaptively sub-batched like `run_tracer` without hybrid: repeated
-    // `trace_samples_with_gpu` calls, with the batch size chasing the 100 ms target via
-    // `adaptive_next_batch_size`.
-    let gpu_only_elapsed = time_adaptive_loop(total_samples, |first, n| {
-        let _ = super::super::trace_samples_with_gpu(&gpu, &scene, first, n, threads);
-    });
-
-    // Hybrid, with the same sub-batching: it calibrates once up front, then splits and
-    // blends every sub-batch, as `run_tracer` does once a job clears `HYBRID_MIN_SPP`.
-    let hybrid_start = Instant::now();
-    {
-        let mut calib_buf = vec![Vec3::ZERO; scene.width as usize * scene.height as usize];
-        let (frac, consumed) = match calibrate(
-            &gpu,
-            &scene,
-            0,
-            total_samples,
-            threads,
-            &mut calib_buf,
-            &never_cancel(),
-            TrayRef::default(),
-        ) {
-            CalibrationOutcome::Split(frac, consumed) => (frac, consumed),
-            other => panic!("gpu available, expected a Split outcome, got {other:?}"),
-        };
-        let mut gpu_frac = Some(frac);
-        let mut produced = consumed;
-        let mut batch_size = 1u32;
-        while produced < total_samples {
-            let this_batch = batch_size.min(total_samples - produced);
-            let start = Instant::now();
-            let _ = hybrid_trace(
-                &gpu,
-                &scene,
-                produced,
-                this_batch,
-                threads,
-                &mut gpu_frac,
-                &never_cancel(),
-            );
-            let elapsed = start.elapsed();
-            produced += this_batch;
-            batch_size = adaptive_next_batch_size(batch_size, elapsed);
-        }
-        eprintln!("final gpu_frac={gpu_frac:?}");
-    }
-    let hybrid_elapsed = hybrid_start.elapsed();
-
-    // CPU-only reference, same adaptive loop, no GPU involved. It shows why hybrid helps or
-    // not: the wall time per hybrid batch is max(gpu_time, cpu_time), not a weighted average.
-    let cpu_only_samples: u32 = 200; // fewer: the CPU is much slower per sample here.
-    let cpu_only_elapsed = time_adaptive_loop(cpu_only_samples, |first, n| {
-        let _ = super::super::trace_samples(&scene, first, n, threads);
-    });
-    let cpu_only_rate = f64::from(cpu_only_samples) / cpu_only_elapsed.as_secs_f64();
-
-    let gpu_only_rate = f64::from(total_samples) / gpu_only_elapsed.as_secs_f64();
-    let hybrid_rate = f64::from(total_samples) / hybrid_elapsed.as_secs_f64();
-    eprintln!(
-        "GPU-only: {total_samples} samples in {gpu_only_elapsed:?} ({gpu_only_rate:.1} samples/s)"
-    );
-    eprintln!(
-        "Hybrid:   {total_samples} samples in {hybrid_elapsed:?} ({hybrid_rate:.1} samples/s)"
-    );
-    eprintln!(
-        "CPU-only: {cpu_only_samples} samples in {cpu_only_elapsed:?} ({cpu_only_rate:.1} samples/s)"
-    );
-    eprintln!(
-        "Speedup (hybrid vs GPU-only): {:.2}x",
-        hybrid_rate / gpu_only_rate
-    );
-    eprintln!(
-        "GPU is {:.1}x faster than CPU per-sample on this scene",
-        gpu_only_rate / cpu_only_rate
-    );
 }
 
 /// The reservation must never starve the CPU side entirely -- `--threads 1`, or a
@@ -344,14 +461,14 @@ fn cpu_threads_beside_gpu_reserves_exactly_one_core() {
 // A disabled `GpuBackend` always declines, so these tests cannot reach a real `Split` or
 // `GpuDominates`. Only the `#[ignore]`d `measure_hybrid_speedup_against_gpu_only` does. The
 // others confirm that a decline is never cached, or drive the cache directly with a
-// synthetic `JobKey` whose sentinel `gpu_id` no real pointer takes.
+// synthetic `JobKey` whose sentinel `gpu_id` no adapter identity takes.
 
 /// A decline must never be cached, since it can depend on the request's material and not
 /// only on the [`JobKey`]. It is called twice, so a phantom hit would show up.
 #[test]
 fn calibrate_cached_never_caches_a_gpu_decline() {
     let gpu = GpuBackend::disabled();
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let key = JobKey {
         compute_mode: compute_mode_tag(ComputeMode::Hybrid),
         gpu_id: 0xDEAD_0001,
@@ -365,12 +482,8 @@ fn calibrate_cached_never_caches_a_gpu_decline() {
         let outcome = calibrate_cached(
             key,
             &gpu,
-            &scene,
-            SampleRange::new(0, 8),
-            1,
+            input(&scene, (0, 8), 1, &never_cancel()),
             &mut out,
-            &never_cancel(),
-            TrayRef::default(),
         );
         assert_eq!(outcome, CachedCalibration::GpuDeclined);
     }
@@ -387,7 +500,7 @@ fn calibrate_cached_never_caches_a_gpu_decline() {
 #[test]
 fn calibrate_cached_hits_without_reprobing() {
     let gpu = GpuBackend::disabled();
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let key = JobKey {
         compute_mode: compute_mode_tag(ComputeMode::Hybrid),
         gpu_id: 0xDEAD_0002,
@@ -405,12 +518,8 @@ fn calibrate_cached_hits_without_reprobing() {
     let outcome = calibrate_cached(
         key,
         &gpu,
-        &scene,
-        SampleRange::new(0, 8),
-        2,
+        input(&scene, (0, 8), 2, &never_cancel()),
         &mut out,
-        &never_cancel(),
-        TrayRef::default(),
     );
     assert_eq!(
         outcome,
@@ -431,7 +540,7 @@ fn calibrate_cached_hits_without_reprobing() {
 #[test]
 fn calibrate_cached_hits_gpu_only_the_same_way() {
     let gpu = GpuBackend::disabled();
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let key = JobKey {
         compute_mode: compute_mode_tag(ComputeMode::Hybrid),
         gpu_id: 0xDEAD_0003,
@@ -440,21 +549,19 @@ fn calibrate_cached_hits_gpu_only_the_same_way() {
         tool_bucket: 0,
         estimator: 0,
     };
-    CALIBRATION_CACHE
-        .lock()
-        .unwrap()
-        .insert(key, CachedDecision::GpuOnly);
+    CALIBRATION_CACHE.lock().unwrap().insert(
+        key,
+        CachedDecision::GpuOnly {
+            since: Instant::now(),
+        },
+    );
 
     let mut out = vec![Vec3::ZERO; 64];
     let outcome = calibrate_cached(
         key,
         &gpu,
-        &scene,
-        SampleRange::new(0, 8),
-        4,
+        input(&scene, (0, 8), 4, &never_cancel()),
         &mut out,
-        &never_cancel(),
-        TrayRef::default(),
     );
     assert_eq!(outcome, CachedCalibration::GpuOnly { consumed: 0 });
 
@@ -478,10 +585,12 @@ fn finalize_split_cache_overwrites_on_some_and_evicts_on_none() {
         .unwrap()
         .insert(key, CachedDecision::Split { gpu_frac: 0.1 });
 
-    finalize_split_cache(key, Some(0.77));
+    // Below the cutoff: a split stays a split. (A blend above it is `1.0`, a GPU-only
+    // decision -- see `a_split_that_blended_past_the_cutoff_is_stored_as_a_gpu_only_decision`.)
+    finalize_split_cache(key, Some(0.55));
     assert_eq!(
         CALIBRATION_CACHE.lock().unwrap().get(&key).copied(),
-        Some(CachedDecision::Split { gpu_frac: 0.77 }),
+        Some(CachedDecision::Split { gpu_frac: 0.55 }),
         "a live split at job end must overwrite the cache with the job's final blend"
     );
 
@@ -498,7 +607,7 @@ fn finalize_split_cache_overwrites_on_some_and_evicts_on_none() {
 #[test]
 fn job_key_collapses_a_zero_threads_request_onto_its_realized_count() {
     let gpu = GpuBackend::disabled();
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let realized = super::super::effective_thread_count(0);
     assert_eq!(
         job_key(&gpu, &scene, 0, ComputeMode::Hybrid),
@@ -512,16 +621,12 @@ fn job_key_collapses_a_zero_threads_request_onto_its_realized_count() {
 #[test]
 fn job_key_distinguishes_compute_modes_and_resolutions() {
     let gpu = GpuBackend::disabled();
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let hybrid_key = job_key(&gpu, &scene, 4, ComputeMode::Hybrid);
     let only_gpu_key = job_key(&gpu, &scene, 4, ComputeMode::OnlyGpu);
     assert_ne!(hybrid_key, only_gpu_key);
 
-    let bigger_scene = SceneState {
-        width: 4000,
-        height: 3000,
-        ..tiny_scene()
-    };
+    let bigger_scene = sized_scene(4000, 3000);
     let bigger_key = job_key(&gpu, &bigger_scene, 4, ComputeMode::Hybrid);
     assert_ne!(
         hybrid_key, bigger_key,
@@ -560,16 +665,16 @@ fn tool_bucket_is_zero_for_no_tools_and_steps_by_powers_of_two() {
 #[test]
 fn job_key_separates_a_tool_heavy_stone_from_a_plain_one() {
     let gpu = GpuBackend::disabled();
-    let plain = tiny_scene();
+    let plain = sized_scene(8, 8);
     let with_tools = |count: usize| SceneState {
         tools: vec![pleochroma::geometry::tool::ToolPrimitive::ball(Vec3::ZERO, 0.1); count],
-        ..tiny_scene()
+        ..sized_scene(8, 8)
     };
     let key = |scene: &SceneState| job_key(&gpu, scene, 4, ComputeMode::Hybrid);
 
     assert_eq!(
         key(&plain),
-        key(&tiny_scene()),
+        key(&sized_scene(8, 8)),
         "a plain stone keeps one entry"
     );
     assert_ne!(
@@ -594,13 +699,13 @@ fn job_key_separates_a_tool_heavy_stone_from_a_plain_one() {
 #[test]
 fn job_key_of_a_tool_free_scene_has_tool_bucket_zero() {
     let gpu = GpuBackend::disabled();
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     let key = job_key(&gpu, &scene, 3, ComputeMode::Hybrid);
     assert_eq!(
         key,
         JobKey {
             compute_mode: compute_mode_tag(ComputeMode::Hybrid),
-            gpu_id: std::ptr::from_ref(&gpu) as usize,
+            gpu_id: 0,
             threads: super::super::effective_thread_count(3),
             resolution_bucket: 6,
             tool_bucket: 0,
@@ -615,8 +720,58 @@ fn job_key_of_a_tool_free_scene_has_tool_bucket_zero() {
 #[test]
 fn calibrate_now_is_callable_and_never_caches_a_decline() {
     let gpu = GpuBackend::disabled();
-    let scene = tiny_scene();
+    let scene = sized_scene(8, 8);
     calibrate_now(&gpu, &scene, 1, ComputeMode::Hybrid);
     let key = job_key(&gpu, &scene, 1, ComputeMode::Hybrid);
     assert!(!CALIBRATION_CACHE.lock().unwrap().contains_key(&key));
+}
+
+/// The key follows the adapter, not the address of the backend object: two backends
+/// of the same adapter share decisions, another adapter or none never inherits them.
+#[test]
+fn the_job_key_follows_the_adapter_and_not_the_backend_address() {
+    assert_eq!(
+        adapter_identity(Some("NVIDIA RTX 4070")),
+        adapter_identity(Some("NVIDIA RTX 4070"))
+    );
+    assert_ne!(
+        adapter_identity(Some("NVIDIA RTX 4070")),
+        adapter_identity(Some("AMD Radeon 680M"))
+    );
+    assert_eq!(adapter_identity(None), 0);
+    assert_ne!(
+        adapter_identity(Some("")),
+        0,
+        "a real adapter is never 'none'"
+    );
+    let scene = sized_scene(8, 8);
+    let (first, second) = (GpuBackend::disabled(), GpuBackend::disabled());
+    assert_eq!(
+        job_key(&first, &scene, 2, ComputeMode::Hybrid),
+        job_key(&second, &scene, 2, ComputeMode::Hybrid),
+        "two backends without an adapter are one profile, whatever their addresses"
+    );
+}
+
+/// The start-up probe of `serve` and of `join` is this one scene, and it selects the
+/// calibration key the apps' scenes hit (512 x 512, the app default estimator).
+#[test]
+fn the_shared_probe_scene_selects_the_key_of_the_apps_default_scenes() {
+    let scene = probe_scene();
+    assert_eq!((scene.width, scene.height), (512, 512));
+    assert_eq!(scene.estimator, Estimator::APP_DEFAULT);
+    let gpu = GpuBackend::disabled();
+    assert_eq!(
+        job_key(&gpu, &scene, 1, ComputeMode::Hybrid).resolution_bucket,
+        18
+    );
+}
+
+/// `resolution_bucket` is the floor of the base-2 logarithm, as its doc says.
+#[test]
+fn the_resolution_bucket_is_the_floor_of_the_pixel_count_logarithm() {
+    let gpu = GpuBackend::disabled();
+    // 100 x 100 = 10_000 pixels: between 2^13 and 2^14.
+    let key = job_key(&gpu, &sized_scene(100, 100), 1, ComputeMode::Hybrid);
+    assert_eq!(key.resolution_bucket, 13);
 }

@@ -4,7 +4,10 @@
 use std::{fmt::Write as _, sync::Arc};
 
 use pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG;
-use pleochroma_editor::view_model::curve_path::full_axis_curve_path;
+use pleochroma_editor::{
+    rating::{light_active_line, light_budget_line, scored_under_caption, scored_under_line},
+    view_model::curve_path::full_axis_curve_path,
+};
 use pleochroma_web_core::solve::TiltAxisData;
 
 use super::{Kind, MetricsReading, Slots, TiltReading, inputs::Key};
@@ -38,6 +41,19 @@ pub enum AnalysisStatus {
 }
 
 impl AnalysisStatus {
+    /// The line the card on the picture shows in place of its figures: empty while the
+    /// numbers are current. A card with a notice copies nothing.
+    #[must_use]
+    pub const fn card_notice(self) -> &'static str {
+        match self {
+            Self::Current => "",
+            Self::Busy => "Measuring...",
+            Self::NeedsSolve | Self::NotComputed | Self::Stale | Self::Failed => {
+                "Numbers are out of date"
+            }
+        }
+    }
+
     /// The status as the Slint int: 0 needs solve, 1 not computed, 2 busy, 3 stale,
     /// 4 current, 5 failed.
     #[must_use]
@@ -58,7 +74,8 @@ impl AnalysisStatus {
 pub struct MetricRow {
     /// Title Case name.
     pub label: &'static str,
-    /// The value with its unit.
+    /// The value with its unit; empty for a figure that was not measured, which the
+    /// front end draws with the kit's sign for it.
     pub value: String,
     /// One sentence about what it means.
     pub meaning: &'static str,
@@ -71,8 +88,42 @@ pub struct MetricsView {
     pub status: AnalysisStatus,
     /// A sentence under the rows (why they are missing or old, or what lit them).
     pub message: String,
-    /// The five rows; empty until a measurement exists. Shown dimmed while stale or busy.
+    /// The metric rows; empty until a measurement exists. Shown dimmed while not current.
     pub rows: Vec<MetricRow>,
+    /// The texts that belong to the reading of the rows. Empty unless it is current.
+    pub lines: ReadingLines,
+}
+
+/// What a current reading says beside its rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadingLines {
+    /// `Under {lighting}, head shadow {n}\u{b0}`, the line under the card's title and
+    /// under the rows.
+    pub caption: String,
+    /// The first line of the copied text.
+    pub scored: String,
+    /// The last line of the copied text, `Light: ...`; empty for a reading without one.
+    pub light: String,
+}
+
+impl ReadingLines {
+    /// The lines of `reading`, which was scored under the map `map_name` if under one.
+    fn of(reading: &MetricsReading, map_name: Option<&str>) -> Self {
+        let label = reading.scored_under.label(map_name);
+        let light = reading
+            .budget
+            .map(|budget| light_budget_line(&budget.to_budget()))
+            .or_else(|| {
+                reading
+                    .active_energy
+                    .map(|active| light_active_line(&active.to_energy()))
+            });
+        Self {
+            caption: scored_under_caption(&label, reading.head_deg),
+            scored: scored_under_line(&label, reading.head_deg),
+            light: light.unwrap_or_default(),
+        }
+    }
 }
 
 /// The Tilt Curves page.
@@ -95,10 +146,19 @@ fn freshness<T>(slots: &Slots<T>, current: Option<&Key>) -> AnalysisStatus {
     if slots.busy.is_some() {
         return AnalysisStatus::Busy;
     }
+    let is_current = |stored: &Key| current == Some(stored);
+    if slots
+        .result
+        .as_ref()
+        .is_some_and(|(_, key)| is_current(key))
+    {
+        return AnalysisStatus::Current;
+    }
+    if slots.error.as_ref().is_some_and(|(_, key)| is_current(key)) {
+        return AnalysisStatus::Failed;
+    }
     match (&slots.result, current) {
-        (Some((_, stored)), Some(now)) if stored == now => AnalysisStatus::Current,
         (Some(_), _) => AnalysisStatus::Stale,
-        (None, _) if slots.error.is_some() => AnalysisStatus::Failed,
         (None, None) => AnalysisStatus::NeedsSolve,
         (None, Some(_)) => AnalysisStatus::NotComputed,
     }
@@ -114,10 +174,12 @@ pub(super) fn metrics_view(state: &AppState) -> MetricsView {
         .result
         .as_ref()
         .map_or_default(|(reading, _)| metric_rows(reading));
-    let under_hdr = slots
+    // The name is that of the stored key, the map the reading was scored with.
+    let lines = slots
         .result
         .as_ref()
-        .is_some_and(|(reading, _)| reading.under_hdr);
+        .filter(|_| status == AnalysisStatus::Current)
+        .map_or_default(|(reading, key)| ReadingLines::of(reading, key.map_name()));
     let message = match status {
         AnalysisStatus::NeedsSolve => "Solve the design to measure it.".to_owned(),
         AnalysisStatus::NotComputed => "Tap Compute to measure this stone.".to_owned(),
@@ -125,11 +187,13 @@ pub(super) fn metrics_view(state: &AppState) -> MetricsView {
         AnalysisStatus::Stale => {
             "These numbers are from before the last change. Compute them again.".to_owned()
         }
-        AnalysisStatus::Current if under_hdr => "Scored under the HDR map.".to_owned(),
-        AnalysisStatus::Current => String::new(),
+        AnalysisStatus::Current => lines.caption.clone(),
         AnalysisStatus::Failed => format!(
             "The measurement failed: {}",
-            slots.error.as_deref().unwrap_or("unknown error")
+            slots
+                .error
+                .as_ref()
+                .map_or("unknown error", |(message, _)| message.as_str())
         ),
     };
     drop(inner);
@@ -137,6 +201,7 @@ pub(super) fn metrics_view(state: &AppState) -> MetricsView {
         status,
         message,
         rows,
+        lines,
     }
 }
 
@@ -157,7 +222,10 @@ pub(super) fn tilt_view(state: &AppState) -> TiltView {
         AnalysisStatus::Current => pleochroma_web_core::solve::tilt_lighting_note().to_owned(),
         AnalysisStatus::Failed => format!(
             "The sweep failed: {}",
-            slots.error.as_deref().unwrap_or("unknown error")
+            slots
+                .error
+                .as_ref()
+                .map_or("unknown error", |(message, _)| message.as_str())
         ),
     };
     let curves = slots
@@ -176,42 +244,50 @@ pub(super) fn tilt_view(state: &AppState) -> TiltView {
 
 /// The metric rows of `reading`, in the order the desktop lists them.
 ///
-/// The five light-return figures come first, then Contrast when it was measured, then
-/// Doubling for a birefringent stone (one whose two light modes part at all).
+/// The five light-return figures come first (an empty value for one not measured), then
+/// Head shadow where the lighting splits light into shares, Contrast when it was measured
+/// and Doubling for a birefringent stone (one whose two light modes part at all).
 #[must_use]
 pub fn metric_rows(reading: &MetricsReading) -> Vec<MetricRow> {
     let mut rows = vec![
         MetricRow {
             label: "Brilliance",
             value: format!("{:.1} %", reading.brilliance_pct),
-            meaning: "The share of the light that returns to your eye.",
+            meaning: "The light that comes back through the stone to your eye.",
         },
         MetricRow {
             label: "Fire",
-            value: format!("{:.1}", reading.fire_index),
-            meaning: "How strongly the stone splits white light into colors.",
+            value: measured_percent(reading.fire_index),
+            meaning: "Light that comes back able to show a spectral color under a small lamp.",
         },
         MetricRow {
             label: "Scintillation",
-            value: format!("{:.1} %", reading.scintillation_pct),
-            meaning: "How much the bright and dark flashes change as the stone moves.",
+            value: measured_percent(reading.scintillation_pct),
+            meaning: "How much a spot of the face changes between bright and dark when the stone rocks by 3\u{b0}.",
         },
         MetricRow {
             label: "Windowing",
             value: format!("{:.1} %", reading.windowing_pct),
-            meaning: "Light that leaks out through the pavilion instead of returning.",
+            meaning: "The part of the face that is see-through.",
         },
         MetricRow {
             label: "Extinction",
             value: format!("{:.1} %", reading.extinction_pct),
-            meaning: "Light that is lost, or comes back too dim to see.",
+            meaning: "The part of the face that reads dark.",
         },
     ];
+    if let Some(budget) = reading.budget {
+        rows.push(MetricRow {
+            label: "Head shadow",
+            value: format!("{:.1} %", budget.head_shadow_pct),
+            meaning: "Light your own head keeps from the stone.",
+        });
+    }
     if let Some(contrast) = reading.contrast {
         rows.push(MetricRow {
             label: "Contrast",
             value: format!("{contrast:.0}"),
-            meaning: "How finely your own shadow is broken up across the face, 0 to 100.",
+            meaning: "How strongly neighboring spots differ in lightness, 0 to 100.",
         });
     }
     if reading.doubling_arcmin > 0.0 {
@@ -222,6 +298,85 @@ pub fn metric_rows(reading: &MetricsReading) -> Vec<MetricRow> {
         });
     }
     rows
+}
+
+/// `value` as a percentage with one decimal; empty for a figure that was not measured.
+fn measured_percent(value: Option<f32>) -> String {
+    value.map_or_else(String::new, |value| format!("{value:.1} %"))
+}
+
+/// The rows of the card on the picture, by label, with their short names.
+const CARD_ROWS: [(&str, &str); 6] = [
+    ("Brilliance", "Bril"),
+    ("Fire", "Fire"),
+    ("Scintillation", "Scint"),
+    ("Windowing", "Wind"),
+    ("Extinction", "Ext"),
+    ("Contrast", "Contr"),
+];
+
+/// One row of the card on the picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureCardRow {
+    /// The row's full name, its [`MetricRow::label`].
+    pub label: &'static str,
+    /// The name the folded card shows.
+    pub short: &'static str,
+    /// The value with its unit.
+    pub value: String,
+}
+
+/// The rows of `rows` that the card on the picture shows, picked by their labels.
+///
+/// The five light-return figures and Contrast when it was measured; not Head shadow and not
+/// Doubling.
+#[must_use]
+pub fn picture_card_rows(rows: &[MetricRow]) -> Vec<PictureCardRow> {
+    CARD_ROWS
+        .iter()
+        .filter_map(|&(label, short)| {
+            rows.iter()
+                .find(|row| row.label == label)
+                .map(|row| PictureCardRow {
+                    label,
+                    short,
+                    value: row.value.clone(),
+                })
+        })
+        .collect()
+}
+
+/// The text a tap on the card copies.
+///
+/// The line `Scored under ...`, then every measured row but Doubling as name, a tab and
+/// value, then the line `Light: ...` when the reading has one. As on the desktop, a figure
+/// that was not measured is left out.
+///
+/// # Errors
+///
+/// The sentence to show instead: there are no numbers, or those on screen are not of the
+/// design and lighting as they are now.
+pub fn copy_figures_text(view: &MetricsView) -> Result<String, &'static str> {
+    if view.rows.is_empty() {
+        return Err("Compute the metrics first.");
+    }
+    match view.status {
+        AnalysisStatus::Current => {
+            let rows = view
+                .rows
+                .iter()
+                .filter(|row| row.label != "Doubling" && !row.value.is_empty())
+                .map(|row| format!("{}\t{}", row.label, row.value));
+            let light = Some(view.lines.light.clone()).filter(|line| !line.is_empty());
+            Ok(std::iter::once(view.lines.scored.clone())
+                .chain(rows)
+                .chain(light)
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        AnalysisStatus::Busy => Err("Measuring..."),
+        _ => Err("These numbers are from before the last change. Compute them again."),
+    }
 }
 
 impl TiltReading {

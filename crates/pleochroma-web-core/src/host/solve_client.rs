@@ -1,6 +1,7 @@
 //! [`SolveClient`]: one solve-role Worker, with superseding, a hang timeout and respawn.
-//! The pool holds two: the design solve's, and the analysis Worker's for the current-view
-//! metrics and the tilt sweep (`WorkerPool::analysis`), so those never preempt a solve.
+//! The pool holds one for the design solve and one for each job lane (`WorkerPool::analysis`,
+//! `WorkerPool::figures` and `WorkerPool::planner`), so a lane job never preempts a solve
+//! and the lanes never preempt each other.
 //!
 //! The analysis client can be given an HDR map ([`SolveClient::set_hdr`]) for the metrics
 //! to be scored under. It keeps the map and sends it to every Worker it starts, so a
@@ -14,9 +15,11 @@ use std::{
 };
 
 use futures_channel::oneshot;
-use wasm_bindgen::{JsCast, closure::Closure};
 
-use super::{cancel_url::CancelUrl, handle::WorkerHandle, now_ms};
+use super::{
+    now_ms,
+    port::{CancelUrl, Timer, WorkerHandle, warn},
+};
 use crate::{
     protocol::{FromWorker, PROTOCOL_VERSION, ToWorker, WorkerRole},
     solve::{SolveRequest, SolveResponse},
@@ -87,7 +90,7 @@ struct Running {
     started_ms: f64,
     /// `None` once superseded: the answer is then discarded.
     sender: Option<oneshot::Sender<Reply>>,
-    timer: Option<(i32, Closure<dyn FnMut()>)>,
+    timer: Option<Timer>,
     on_progress: Option<ProgressFn>,
     /// The Worker's cancel URL; dropping it (revoking it) asks the search to stop.
     cancel: Option<CancelUrl>,
@@ -106,7 +109,7 @@ struct Inner {
     /// Crashes since the Worker last reported ready.
     crashes_before_ready: u32,
     retired: Vec<WorkerHandle>,
-    retired_timers: Vec<Closure<dyn FnMut()>>,
+    retired_timers: Vec<Timer>,
     next_job_id: u64,
     running: Option<Running>,
     queued: Option<Queued>,
@@ -258,7 +261,14 @@ impl SolveClient {
                 }
                 now_ms() - running.started_ms >= SUPERSEDE_RESPAWN_AFTER_MS
             });
-            let respawned = if respawn { inner.respawn() } else { Ok(()) };
+            // A replacement Worker that could not be started leaves no handle and no
+            // failure: tried again here, so that a job is never queued for no Worker.
+            let orphaned = inner.handle.is_none() && inner.failure.is_none();
+            let respawned = if respawn || orphaned {
+                inner.respawn()
+            } else {
+                Ok(())
+            };
             if let Err(error) = respawned {
                 deliveries.push(sender, Err(SolveError::Failed(error)));
             } else {
@@ -369,11 +379,6 @@ fn job_timeout_ms(request: &SolveRequest, solve_timeout_ms: u32) -> u32 {
     }
 }
 
-/// A warning in the browser console.
-fn warn(text: &str) {
-    web_sys::console::warn_1(&text.into());
-}
-
 async fn reply_of(receiver: oneshot::Receiver<Reply>) -> Reply {
     receiver
         .await
@@ -425,12 +430,11 @@ impl Inner {
         self.spawn()
     }
 
-    fn retire_timer(&mut self, timer: Option<(i32, Closure<dyn FnMut()>)>) {
-        if let Some((id, closure)) = timer {
-            if let Some(window) = web_sys::window() {
-                window.clear_timeout_with_handle(id);
-            }
-            self.retired_timers.push(closure);
+    /// Stops `timer` and parks it: its callback may be the one running.
+    fn retire_timer(&mut self, timer: Option<Timer>) {
+        if let Some(timer) = timer {
+            timer.clear();
+            self.retired_timers.push(timer);
         }
     }
 
@@ -513,22 +517,15 @@ impl Inner {
     }
 
     /// Arms the hang timeout for `job_id`.
-    fn start_timer(&self, job_id: u64, timeout_ms: u32) -> Option<(i32, Closure<dyn FnMut()>)> {
+    fn start_timer(&self, job_id: u64, timeout_ms: u32) -> Option<Timer> {
         let weak = self.self_weak.clone();
-        let closure = Closure::<dyn FnMut()>::new(move || {
+        Timer::once(timeout_ms, move || {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
             let deliveries = inner.borrow_mut().on_timeout(job_id, timeout_ms);
             deliveries.deliver();
-        });
-        let id = web_sys::window()?
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                closure.as_ref().unchecked_ref(),
-                i32::try_from(timeout_ms).unwrap_or(i32::MAX),
-            )
-            .ok()?;
-        Some((id, closure))
+        })
     }
 
     fn on_timeout(&mut self, job_id: u64, timeout_ms: u32) -> Deliveries {
@@ -551,7 +548,7 @@ impl Inner {
                 }),
             );
         }
-        // Called from the timer's own closure: `respawn` parks it, never drops it.
+        // Called from the timer's own callback: `respawn` parks it, never drops it.
         if let Err(error) = self.respawn()
             && let Some(queued) = self.queued.take()
         {
@@ -591,7 +588,7 @@ impl Inner {
                     && let Some(running) = self.running.take()
                 {
                     if let Some(sender) = running.sender {
-                        deliveries.push(sender, Ok(response));
+                        deliveries.push(sender, Ok(*response));
                     }
                     self.retire_timer(running.timer);
                 }
@@ -642,6 +639,7 @@ impl Inner {
             FromWorker::Picture { .. }
             | FromWorker::PictureFailed { .. }
             | FromWorker::ChunkResult { .. }
+            | FromWorker::ChunkResultIncomplete { .. }
             | FromWorker::ChunkDropped { .. }
             | FromWorker::ChunkAborted { .. }
             | FromWorker::SceneError { .. }
@@ -651,7 +649,11 @@ impl Inner {
             | FromWorker::GpuCompiled { .. }
             | FromWorker::GpuCompileFailed { .. }
             | FromWorker::FullPassResult { .. }
-            | FromWorker::GpuLost { .. } => {}
+            | FromWorker::FullPassResultIncomplete { .. }
+            | FromWorker::GpuLost { .. }
+            | FromWorker::OpticalTile { .. }
+            | FromWorker::OpticalFailed { .. }
+            | FromWorker::PatternStack { .. } => {}
         }
         deliveries
     }

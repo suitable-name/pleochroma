@@ -1,0 +1,53 @@
+28149b7b24e3bbd1	W2.material	WEB-120	editor-window	required	The Material Editor opens from the Stone tab
+28149b7b24e3bbd1	W2.material	WEB-120	save-outcome	required	A save or delete updates the catalogue and reports it
+28149b7b24e3bbd1	W2.material	WEB-120	lessons-name-the-editor	required	The web lessons name the Material Editor and New/Edit Material
+28149b7b24e3bbd1	W2.material	WEB-120	save-and-apply-one-step	required	Save & Apply stores the material and applies it as one undo step
+28149b7b24e3bbd1	W2.material	WEB-120	late-save-not-applied	required	A save that lands for another dialog or design applies nothing and says so
+4f7825ff17800e65	W2.material	WEB-121	editor-rules-shared	required	Templates, validation, save block reasons and toasts are shared
+4f7825ff17800e65	W2.material	WEB-121	save-keeps-hidden-fields	required	A save keeps what the form does not show
+4f7825ff17800e65	W2.material	WEB-121	templates-shared-order	required	The templates come in the shared order with the shared values
+de68076322302c31	W2.material	WEB-122	custom-material-library	required	Custom materials are stored in the browser
+de68076322302c31	W2.material	WEB-122	library-store-on-upgrade	required	The store is created on upgrade
+de68076322302c31	W2.material	WEB-122	unreadable-records-kept	required	Newer and damaged records are reported and never overwritten
+de68076322302c31	W2.material	WEB-122	reserved-name-renamed	required	A stored built-in name is renamed on load without taking a held name
+de68076322302c31	W2.material	WEB-122	concurrent-write-kept	required	A row changed elsewhere is kept until confirmed again
+ac2b8b94c06a441e	W2.material	WEB-123	coefficient-logic-shared	required	The refractive index curve logic and labels are shared
+ac2b8b94c06a441e	W2.material	WEB-123	coefficient-section	required	The browser section edits and saves coefficients
+dd64f80a0a30e22d	W2.material	WEB-124	coefficients-lesson	required	The coefficients lesson allows advanced and follows the save
+dd64f80a0a30e22d	W2.material	WEB-124	coefficients-lesson-offered	required	The coefficients lesson is offered with the browser's wording
+02da7d315d6f64f3	W2.material	WEB-125	curve-form-shared	required	The per-axis curve form and labels are shared
+02da7d315d6f64f3	W2.material	WEB-125	per-axis-save	required	A save stores the curves by ray
+02da7d315d6f64f3	W2.material	WEB-125	per-axis-incomplete-refused	required	A biaxial material with an incomplete second curve cannot be saved
+02da7d315d6f64f3	W2.material	WEB-125	hidden-curves-kept	required	A hidden section keeps the stored curves
+5bb3706e0a6b35b8	W2.material	WEB-126	axis-curves-lesson	required	The axis curves lesson follows the save
+5bb3706e0a6b35b8	W2.material	WEB-126	axis-curves-lesson-offered	required	The axis curves lesson is offered with the browser's wording
+2bf74900399ef569	W2.material	WEB-127	pick-and-card-rules	required	Material pick and Play-of-Color card rules are shared
+2bf74900399ef569	W2.material	WEB-127	pick-turns-structure-on	required	Picking an opal in the browser turns the structure on
+ef1e6372114759dd	W2.material	WEB-128	play-of-color-card	required	The Play-of-Color and Schiller card follows the design on the Stone tab
+ef1e6372114759dd	W2.material	WEB-128	custom-structure-read-only	required	A material's own structure shows a read-only caption and no design controls
+75e3d48e954ef1c7	W2.material	WEB-129	opal-lesson	required	The opal lesson follows the card edits
+75e3d48e954ef1c7	W2.material	WEB-129	opal-lesson-offered	required	The opal lesson is offered with the browser's wording
+fc3d33885e8809e8	W2.material	WEB-130	labradorite-lesson	required	The labradorite lesson follows the card edits
+fc3d33885e8809e8	W2.material	WEB-130	labradorite-lesson-offered	required	The labradorite lesson is offered with the browser's wording
+2de29e7b0c4d1d49	W2.material	WEB-131	pattern-rules-shared	required	Color Pattern layer editing is the shared session's
+2de29e7b0c4d1d49	W2.material	WEB-131	pattern-undo-grouping	required	Pattern undo joins by the page's clock
+2de29e7b0c4d1d49	W2.material	WEB-131	pattern-outline	required	The Slice outline comes from the stone's planes
+2de29e7b0c4d1d49	W2.material	WEB-131	pattern-variants	required	Zone variants take the user variants as given
+2de29e7b0c4d1d49	W2.material	WEB-131	pattern-texts	required	The window texts have one home
+25c9b7244368dec8	W2.material	WEB-132	pattern-session-and-records	required	One pattern session serves both apps
+25c9b7244368dec8	W2.material	WEB-132	pattern-material-records	required	A pattern save writes the material records without the save width
+25c9b7244368dec8	W2.material	WEB-132	pattern-job-wire	required	A pattern colors job crosses the wire
+6cb0a9e9b98523eb	W2.material	WEB-133	pattern-window	required	The browser Color Pattern window routes its outcomes and raises its events
+6cb0a9e9b98523eb	W2.material	WEB-133	late-save-leaves-newer-draft	required	A late save leaves a newer draft or window alone
+6cb0a9e9b98523eb	W2.material	WEB-133	preset-replaced-atomically	required	A saved preset is replaced in one transaction and unreadable ones are kept
+e6b4c8018a8c4cd4	W2.material	WEB-134	pattern-section	required	The Material Editor's Color Pattern section follows the material and stores records
+e6b4c8018a8c4cd4	W2.material	WEB-134	unoffered-button-refuses	required	A button the section does not offer refuses its callback
+e6b4c8018a8c4cd4	W2.material	WEB-134	ametrine-lesson	required	The ametrine lesson names the browser Material Editor
+731325f8d027da8d	W2.material	WEB-135	stone-pattern-card	required	Done on the Stone tab card is one edit
+731325f8d027da8d	W2.material	WEB-135	pattern-card-says-why	required	A card that is off says why
+731325f8d027da8d	W2.material	WEB-135	done-refuses-changed-stone	required	Done is refused when the design, width or material changed under the window
+731325f8d027da8d	W2.material	WEB-135	typical-zoning-one-step	required	A typical zoning choice and its crystal axis are one undo step
+588a7ed314f58209	W2.material	WEB-136	color-pattern-lesson	required	The color pattern lesson follows the browser events
+588a7ed314f58209	W2.material	WEB-136	color-pattern-lesson-offered	required	The color pattern lesson is offered with the browser's wording
+91a6ae98d4cc4fdc	W2.material	WEB-137	zone-colors-lesson	required	The zone colors from variants lesson follows the pattern edits
+91a6ae98d4cc4fdc	W2.material	WEB-137	zone-colors-lesson-offered	required	The zone colors lesson is offered with the browser's wording

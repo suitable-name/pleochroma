@@ -1,0 +1,115 @@
+// The Baseline's state: the Baseline menu, the Baseline strip and the figures card are its
+// views.
+//
+// The Baseline is the copy of the design that every later change is read against: set by Set
+// as Baseline, installed when a design opens, and after an Optimize or Retarget apply lands.
+// The strip shows each figure of the design now with its signed change since the Baseline,
+// scored face-up under the Grading tray, the one lighting every optimization rates under.
+//
+// Rust owns everything the strip shows (`src/editor/baseline`): the cells already carry their
+// text, tone and tooltip, so the views only draw what they are given. The deltas come from
+// `pleochroma_editor::live_deltas::figure_deltas`.
+
+import { PleoFigure, PleoLight } from "@pleochroma-kit/shared/figures.slint";
+
+// The figures of the strip, as a typed id: every consumer picks a cell by this id and never by
+// the display name. The order is `DeltaFigure::ALL`'s.
+export enum BaselineFigure {
+    Brilliance,
+    Windowing,
+    Extinction,
+    Fire,
+    Scintillation,
+    Yield,
+    Warnings,
+    TiltBrilliance,
+    TiltWindowing,
+    TiltExtinction,
+    Contrast,
+}
+
+// One figure of the strip: its short name, the current value with the signed change, and how
+// the change reads.
+export struct BaselineCell {
+    // Which figure the cell is (the typed id; `name` is only its display name).
+    figure: BaselineFigure,
+    // "Bril.", "Wind.", "Ext.", "Fire", "Scint.", "Contr.", "Yield", "Prob. Facets" or a tilt
+    // average.
+    short-label: string,
+    // The current value and the change since the Baseline, e.g. "21.0 % +1.8".
+    text: string,
+    // 0 about the same (within the noise threshold), 1 better, 2 worse.
+    tone: int,
+    // The Baseline and current values, or why the change is about the same.
+    tooltip: string,
+    // The full name ("Brilliance").
+    name: string,
+    // The current value alone ("21.0 %").
+    value: string,
+    // The signed change alone ("+1.8").
+    delta: string,
+    // The value is outside the usual range (windowing or extinction above its flag limit,
+    // `pleochroma_editor::figure_limits`).
+    flag: bool,
+}
+
+export global BaselineModel {
+    // Whether a Baseline is held.
+    in property <bool> has-baseline: false;
+    // "Baseline: opened 4 min ago", "Baseline: after Optimize 2 min ago".
+    in property <string> label: "";
+    // The design's figures, with their change while there is something to compare with; empty
+    // while the design has none.
+    in property <[BaselineCell]> cells: [];
+    // The figures card's rows, built by Rust from the typed cells
+    // (`pleochroma_editor::baseline_view::card_of`, in `src/editor/baseline/figures.rs`): as many
+    // rows as there are cells, no fixed slots. Open rows carry the full names, folded rows the
+    // short names of the five face-up figures. Placeholders (names with a dash) while nothing is
+    // scored.
+    in property <[PleoFigure]> card-open: [];
+    in property <[PleoFigure]> card-folded: [];
+    // The row after which the open card draws a divider (the last face-up figure, when more
+    // follow), and the row before the first tilt average (divider and caption); -1 for none.
+    in property <int> card-divider-a: -1;
+    in property <int> card-divider-b: -1;
+    // The cells hold the tilt averages (the caption "Tilt average ..." sits at `card-divider-b`).
+    in property <bool> card-has-tilt: false;
+    // The rows carry changes: the card compares the design with the Baseline.
+    in property <bool> card-compared: false;
+    // What a click on the card copies: the face-up figures with their names, and Contrast when
+    // measured.
+    in property <string> card-copy: "";
+    // The line under the card's title: the standard the figures are rated under.
+    in property <string> card-subtitle: "";
+    // What the card says beside its rows, of the design now
+    // (`pleochroma_editor::rating::figure_readout`): the second sentence of the Extinction
+    // tooltip and the block "Where the light goes". Both empty without figures.
+    in property <string> card-extinction-note: "";
+    in property <PleoLight> card-light;
+    // "to ±90°": the range the tilt averages cover, after "Tilt average " in the Baseline menu.
+    in property <string> tilt-range: "";
+    // "to 90°": the same range inside the menu's Measure Tilt hint.
+    in property <string> tilt-range-plain: "";
+    // The design changed and no solve has delivered new masts: the cells are the last figures.
+    in property <bool> stale: false;
+    // Figures are being worked out.
+    in property <bool> busy: false;
+    // The tilt averages are being measured (Measure Tilt turns into Stop Measuring).
+    in property <bool> measuring-tilt: false;
+    // One plain sentence under the cells: "Baseline re-scored for Quartz.", why there are no
+    // figures, or empty.
+    in property <string> note: "";
+    // `note` talks about the Baseline: the Simple interface, which shows none, leaves it out.
+    in property <bool> note-names-baseline: false;
+
+    // Keeps the design as it is now as the Baseline.
+    callback set-baseline();
+    // Opens the comparison of the Baseline with the design now.
+    callback compare();
+    // Measures the tilt averages of the Baseline and of the design now, or stops the
+    // measurement.
+    callback measure-tilt();
+    // Copies a text to the clipboard and toasts the outcome (the figures card's copy, the
+    // desktop's `LibraryModel.copy_text`).
+    callback copy-text(string);
+}

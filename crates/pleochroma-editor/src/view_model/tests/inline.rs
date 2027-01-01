@@ -1,19 +1,22 @@
-//! Tests for the row/format, material-combo, proportions and proposed-angle helpers.
+//! Tests for the row/format, proportions, stale-row, preform and proposed-angle helpers.
 
 use crate::{
-    material::{
-        MaterialComboCache, design_material_index_from_name, design_material_name_from_index,
-        design_material_options,
-    },
+    EditorSession,
     view_model::{
-        row_format::orbit_status_text,
-        rows::{apply_proposed_angles, tier_items_stale, tier_items_stale_with_last_solved},
+        row_format::{format_index_value, orbit_status_text},
+        rows::{
+            LastSolve, apply_proposed_angles, tier_items_stale, tier_items_stale_with_last_solved,
+        },
         solid_status::external_proportions_note,
-        yield_report::{girdle_and_ratio_texts, preform_y_offset_mm_text},
+        yield_report::{
+            girdle_and_ratio_texts, preform_mm_texts, preform_mm_texts_from_solved,
+            preform_girdle_label, preform_size_label, preform_y_offset_edit,
+            preform_y_offset_mm_text, proportions_texts_from_result,
+        },
     },
 };
-use pleochroma::{geometry::stone_metrics::SolidMetrics, optics::materials::GemMaterial};
-use pleochroma_cut_core::{Design, OrbitUnit, PreformSpec};
+use pleochroma::geometry::{meet_solver::MeetConstraint, stone_metrics::SolidMetrics};
+use pleochroma_cut_core::{ConstraintTier, Design, Edit, OrbitUnit, PreformSpec};
 use std::collections::BTreeSet;
 
 fn unit(members: usize, expected_len: usize) -> OrbitUnit {
@@ -21,6 +24,58 @@ fn unit(members: usize, expected_len: usize) -> OrbitUnit {
         members: (0..members).map(|i| i as f64).collect(),
         expected_len,
     }
+}
+
+#[test]
+fn a_size_edit_blanks_only_the_rows_it_can_move() {
+    let session = crate::test_support::brilliant_session();
+    let mut design = session.design;
+    design.girdle_diameter_mm = Some(6.5);
+    let pavilion_main = design.tier_id_at(5).expect("row 5 exists");
+    design
+        .tier_targets
+        .insert(pavilion_main, pleochroma_cut_core::TierTarget::DepthMm(2.8));
+    let last = LastSolve::new(&design, design.solve().expect("the design solves"))
+        .expect("one reading per tier");
+    design.girdle_diameter_mm = Some(8.0);
+
+    let moved = design.tiers_moved_by_size();
+    let rows = tier_items_stale_with_last_solved(&design, 1.54, Some(&last), &moved);
+
+    assert_eq!(rows.len(), 8);
+    for (index, row) in rows.iter().enumerate() {
+        if index == 5 {
+            assert_eq!(row.name.as_str(), "Pavilion Main");
+            assert_eq!(row.mast.as_str(), "-");
+            assert_eq!(row.strategy.as_str(), "not solved");
+        } else {
+            assert_eq!(row.strategy.as_str(), "stale (Scale reference)", "row {index}");
+            assert_ne!(row.mast.as_str(), "-", "row {index}");
+        }
+    }
+}
+
+/// A design that does not solve shows a dash for each proportion and girdle ratio: the
+/// desktop panel writes those dashes itself instead of trying the failed solve again.
+#[test]
+fn the_dashes_of_a_failed_solve_are_the_shared_ones() {
+    let mut design = crate::test_support::brilliant_session().design;
+    for tier in &mut design.tiers {
+        if matches!(tier.constraint, MeetConstraint::ScaleReference(_)) {
+            tier.constraint = MeetConstraint::MeetExisting;
+        }
+    }
+    let solved = design.solve();
+    assert!(solved.is_err(), "nothing anchors the size");
+    let dash = || "-".to_string();
+    assert_eq!(
+        proportions_texts_from_result(&design, &solved),
+        (dash(), dash(), dash(), dash(), dash())
+    );
+    assert_eq!(
+        girdle_and_ratio_texts(&design),
+        (dash(), dash(), dash(), dash())
+    );
 }
 
 #[test]
@@ -45,6 +100,15 @@ fn orbit_status_text_reports_a_mixed_fold_with_no_complete_unit_as_not_symmetric
     let (text, incomplete) = orbit_status_text(&[unit(2, 4), unit(4, 8)]);
     assert_eq!(text, "not symmetric");
     assert!(incomplete);
+}
+
+#[test]
+fn an_index_next_to_a_whole_tooth_prints_the_tooth_from_either_side() {
+    assert_eq!(format_index_value(24.000_000_000_1), "24");
+    assert_eq!(format_index_value(23.999_999_999_9), "24");
+    assert_eq!(format_index_value(95.999_999_999_9), "96");
+    assert_eq!(format_index_value(-1e-12), "0");
+    assert_eq!(format_index_value(12.5), "12.50");
 }
 
 fn metrics(
@@ -132,98 +196,20 @@ fn girdle_and_ratio_texts_dashes_out_a_design_with_no_tiers() {
     );
 }
 
-// --- design_material_options / design_material_name_from_index (a custom
-// material colliding with a built-in name is shown, not silently hidden
-// from this combo) ---
-
-#[test]
-fn design_material_options_lists_a_builtin_colliding_custom_material_under_a_suffixed_label() {
-    let mut custom = GemMaterial::diamond();
-    custom.name = "Diamond".to_string();
-    let options = design_material_options(std::slice::from_ref(&custom));
-    assert!(
-        options.iter().any(|o| o == "Diamond (custom)"),
-        "options was: {options:?}"
-    );
-    // The built-in entry itself must still be present too -- this is an
-    // addition, not a replacement.
-    assert!(options.iter().any(|o| o == "Diamond"));
-}
-
-/// A vault with no custom materials must still yield
-/// the built-in list on the FIRST call -- an empty incoming name list must
-/// not be mistaken for "cache already built", which would hand back an
-/// empty combo model.
-#[test]
-fn material_combo_options_with_no_custom_materials_lists_the_builtins_on_first_call() {
-    let mut cache = MaterialComboCache::default();
-    let options = cache.options(&[]);
-    assert_eq!(options, design_material_options(&[]));
-    assert_eq!(options.first().map(String::as_str), Some("(none)"));
-    assert!(
-        options.iter().any(|o| o == "Diamond"),
-        "options was: {options:?}"
-    );
-    // Second call with the same (empty) custom list is served from the cache.
-    assert_eq!(cache.options(&[]), options);
-}
-
-#[test]
-fn design_material_options_lists_a_non_colliding_custom_material_plainly() {
-    let mut custom = GemMaterial::diamond();
-    custom.name = "My Garnet".to_string();
-    let options = design_material_options(std::slice::from_ref(&custom));
-    assert!(options.iter().any(|o| o == "My Garnet"));
-    assert!(!options.iter().any(|o| o.contains("(custom)")));
-}
-
-#[test]
-fn design_material_name_from_index_strips_the_collision_suffix() {
-    let mut custom = GemMaterial::diamond();
-    custom.name = "Diamond".to_string();
-    let options = design_material_options(std::slice::from_ref(&custom));
-    let index = options
-        .iter()
-        .position(|o| o == "Diamond (custom)")
-        .expect("labeled entry must exist");
-    assert_eq!(
-        design_material_name_from_index(
-            i32::try_from(index).expect("a test index fits i32"),
-            &options
-        ),
-        Some("Diamond".to_string()),
-        "the parsed name must be the real material name, not the display label, \
-         so it still resolves through EditorMaterialLookup's custom-over-built-in \
-         precedence"
-    );
-}
-
-#[test]
-fn design_material_index_from_name_still_finds_the_plain_builtin_entry() {
-    let mut custom = GemMaterial::diamond();
-    custom.name = "Diamond".to_string();
-    let options = design_material_options(std::slice::from_ref(&custom));
-    // The plain "Diamond" entry sorts before its labeled "Diamond (custom)" duplicate, so
-    // a plain lookup by name must still resolve to it, not the labeled one after it.
-    let plain = options.iter().position(|o| o == "Diamond").expect("plain");
-    let labeled = options
-        .iter()
-        .position(|o| o == "Diamond (custom)")
-        .expect("labeled");
-    assert!(plain < labeled);
-    assert_eq!(
-        design_material_index_from_name(Some("Diamond"), &options),
-        i32::try_from(plain).expect("a test index fits i32")
-    );
-}
-
 // --- tier_items_stale_with_last_solved ---
 
 #[test]
 fn tier_items_stale_with_last_solved_falls_back_to_dashes_with_no_cached_solve() {
-    let design = fixture_design();
+    let session = session_with_two_scale_tiers();
+    let design = session.design;
     let rows = tier_items_stale_with_last_solved(&design, 1.54, None, &BTreeSet::new());
-    assert!(rows.is_empty(), "a fresh design has no tiers to show");
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row.mast, "-");
+        assert_eq!(row.strategy, "not solved");
+        assert!(row.strategy_is_uncertain);
+    }
+    assert_eq!(rows, tier_items_stale(&design, 1.54));
 }
 
 fn scale_reference_tier(name: &str) -> pleochroma_cut_core::ConstraintTier {
@@ -246,41 +232,144 @@ fn solved_tier(mast: f64) -> pleochroma::geometry::meet_solver::SolvedTier {
     }
 }
 
+/// A fresh session with the two scale-reference tiers `Table` (mast 1.0) and `P1` (mast
+/// 0.75), added through `Edit::AddTier` so each carries a stable tier id.
+fn session_with_two_scale_tiers() -> EditorSession {
+    let mut session = EditorSession::fresh();
+    for (index, (name, angle_deg, mast)) in [("Table", 0.0, 1.0), ("P1", -41.0, 0.75)]
+        .into_iter()
+        .enumerate()
+    {
+        session
+            .apply(Edit::AddTier {
+                index,
+                tier: ConstraintTier {
+                    angle_deg,
+                    name: name.to_string(),
+                    indices: Vec::new(),
+                    constraint: MeetConstraint::ScaleReference(mast),
+                    imported_meet: None,
+                    original_notes: None,
+                    detached: Vec::new(),
+                },
+            })
+            .unwrap();
+    }
+    session
+}
+
+fn extra_scale_tier() -> ConstraintTier {
+    ConstraintTier {
+        angle_deg: -40.0,
+        name: "P2".to_string(),
+        indices: vec![12.0, 36.0, 60.0, 84.0],
+        constraint: MeetConstraint::ScaleReference(0.6),
+        imported_meet: None,
+        original_notes: None,
+        detached: Vec::new(),
+    }
+}
+
 /// A tier the edit itself touched (in `dirty`) must fall back to `"-"`/"not
 /// solved" -- no previous mast can be trusted for it. A tier the edit left
 /// alone must keep its previous mast, tagged "stale" rather than shown as a
 /// fresh solve.
 #[test]
 fn tier_items_stale_with_last_solved_blanks_only_the_dirty_rows() {
-    let mut design = fixture_design();
-    design.tiers = vec![scale_reference_tier("Table"), scale_reference_tier("P1")];
-    let last_solved = vec![solved_tier(1.0), solved_tier(0.75)];
+    let session = session_with_two_scale_tiers();
+    let design = session.design;
+    let solved = design.solve().expect("both tiers are pinned");
+    let last = LastSolve::new(&design, solved).expect("one reading per tier");
     let dirty = BTreeSet::from([0]);
 
-    let rows = tier_items_stale_with_last_solved(&design, 1.54, Some(&last_solved), &dirty);
+    let rows = tier_items_stale_with_last_solved(&design, 1.54, Some(&last), &dirty);
     assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "Table");
     assert_eq!(rows[0].mast.as_str(), "-");
     assert_eq!(rows[0].strategy.as_str(), "not solved");
+    assert_eq!(rows[1].name, "P1");
     assert_eq!(rows[1].mast.as_str(), "0.7500");
     assert_eq!(rows[1].strategy.as_str(), "stale (Scale reference)");
 }
 
-/// A tier count mismatch (a tier was added/removed since `last_solved` was
-/// captured) must not be trusted positionally -- every row falls back to the
-/// same blank treatment as no cached solve at all.
+/// After `Edit::MoveTier` the cached solve's masts follow their own tier ids: row 0 now
+/// stands for `P1`, so it shows `P1`'s 0.75 and not the `Table` mast that once sat at
+/// position 0.
 #[test]
-fn tier_items_stale_with_last_solved_ignores_a_mismatched_tier_count() {
-    let mut design = fixture_design();
-    design.tiers = vec![scale_reference_tier("Table"), scale_reference_tier("P1")];
-    let stale_last_solved = vec![solved_tier(1.0)];
-    let rows = tier_items_stale_with_last_solved(
-        &design,
-        1.54,
-        Some(&stale_last_solved),
-        &BTreeSet::new(),
-    );
+fn stale_rows_follow_their_tier_after_a_move() {
+    let mut session = session_with_two_scale_tiers();
+    let design = session.design.clone();
+    let solved = design.solve().expect("both tiers are pinned");
+    let last = LastSolve::new(&design, solved).expect("one reading per tier");
+    session
+        .apply(Edit::MoveTier { from: 0, to: 1 })
+        .expect("the move is in range");
+    let moved = &session.design;
+    let rows = tier_items_stale_with_last_solved(moved, 1.54, Some(&last), &BTreeSet::new());
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|r| r.mast.as_str() == "-"));
+    assert_eq!(rows[0].name, "P1");
+    assert_eq!(rows[1].name, "Table");
+    assert_eq!(rows[0].mast, "0.7500");
+    assert_eq!(rows[1].mast, "1.0000");
+    assert_eq!(rows[0].strategy, "stale (Scale reference)");
+    assert_eq!(rows[1].strategy, "stale (Scale reference)");
+}
+
+/// A tier added after the cached solve reads `"-"`/"not solved", while the tiers the solve
+/// already knew keep their stale masts. The stone of another layout supplies no millimetre
+/// scale to this one.
+#[test]
+fn a_cached_solve_of_another_tier_count_still_serves_the_tiers_it_knows() {
+    let mut session = session_with_two_scale_tiers();
+    session.design.girdle_diameter_mm = Some(6.5);
+    let design = session.design.clone();
+    let solved = design.solve().expect("both tiers are pinned");
+    let last = LastSolve::new(&design, solved).expect("one reading per tier");
+    let before = tier_items_stale_with_last_solved(&design, 1.54, Some(&last), &BTreeSet::new());
+    assert_ne!(before[0].mast_mm, "", "the same layout gives the mm scale");
+    assert_ne!(before[1].mast_mm, "");
+
+    session
+        .apply(Edit::AddTier {
+            index: 2,
+            tier: extra_scale_tier(),
+        })
+        .expect("the third tier is added");
+    let grown = &session.design;
+    let rows = tier_items_stale_with_last_solved(grown, 1.54, Some(&last), &BTreeSet::new());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].name, "Table");
+    assert_eq!(rows[0].mast, "1.0000");
+    assert_eq!(rows[0].strategy, "stale (Scale reference)");
+    assert_eq!(rows[1].name, "P1");
+    assert_eq!(rows[1].mast, "0.7500");
+    assert_eq!(rows[1].strategy, "stale (Scale reference)");
+    assert_eq!(rows[2].name, "P2");
+    assert_eq!(rows[2].mast, "-");
+    assert_eq!(rows[2].strategy, "not solved");
+    assert!(
+        rows.iter().all(|row| row.mast_mm.is_empty()),
+        "another layout's stone gives no millimetre scale"
+    );
+}
+
+/// `LastSolve::new` refuses a list that cannot be paired with the design's tiers: another
+/// length, or a design whose tiers carry no ids.
+#[test]
+fn last_solve_refuses_a_list_of_another_length() {
+    let session = session_with_two_scale_tiers();
+    let design = session.design;
+    let solved = design.solve().expect("both tiers are pinned");
+    assert!(LastSolve::new(&design, solved).is_some());
+    let mut shorter = design.solve().expect("both tiers are pinned");
+    shorter.pop();
+    assert!(LastSolve::new(&design, shorter).is_none());
+
+    // Seeded directly so the design holds a tier with no tier id: `LastSolve::new` refuses to
+    // pair a solve with a design whose ids do not cover its tiers.
+    let mut bare = fixture_design();
+    bare.tiers = vec![scale_reference_tier("Table")];
+    assert!(LastSolve::new(&bare, vec![solved_tier(1.0)]).is_none());
 }
 
 // --- preform_y_offset_mm_text ---
@@ -292,16 +381,132 @@ fn preform_y_offset_mm_text_is_empty_with_no_scale() {
 
 #[test]
 fn preform_y_offset_mm_text_converts_through_mm_per_unit() {
-    assert_eq!(preform_y_offset_mm_text(0.3, Some(4.0)), "1.20");
+    assert_eq!(preform_y_offset_mm_text(0.3, Some(4.0)), "1.2");
+}
+
+#[test]
+fn preform_y_offset_mm_text_reads_like_the_girdle_width() {
+    let rows = [
+        (0.1, 3.0, "0.3"),
+        (0.123_456_7, 1.0, "0.1235"),
+        (0.0731, 6.37, "0.4656"),
+        (-0.0, 4.0, "0"),
+        (-1e-10, 4.0, "0"),
+        (0.000_01, 1.0, "0"),
+        (-0.000_25, 4.0, "-0.001"),
+        (-0.125, 3.3, "-0.4125"),
+        (0.5, 4.0, "2"),
+        (25.0, 4.0, "100"),
+    ];
+    for (offset, scale, expected) in rows {
+        assert_eq!(
+            preform_y_offset_mm_text(offset, Some(scale)),
+            expected,
+            "{offset} at {scale}"
+        );
+    }
+}
+
+#[test]
+fn the_drawing_labels_are_short() {
+    let sizes = [
+        (1.2, "1.2"),
+        (1.523_456, "1.52"),
+        (1.0, "1"),
+        (1.009, "1.01"),
+        (10.0, "10"),
+        (0.0, "0"),
+        (-0.001, "0"),
+        (-2.0, "-2"),
+    ];
+    for (value, expected) in sizes {
+        assert_eq!(preform_size_label(value), expected, "{value}");
+    }
+    let offsets = [
+        (0.1, Some(3.0), "0.3 mm"),
+        (-0.001, Some(1.0), "0 mm"),
+        (-0.5, Some(4.0), "-2 mm"),
+        (0.0, Some(6.5), "0 mm"),
+        (0.3, None, "not known"),
+    ];
+    for (offset, scale, expected) in offsets {
+        assert_eq!(
+            preform_girdle_label(offset, scale),
+            expected,
+            "{offset} at {scale:?}"
+        );
+    }
+}
+
+#[test]
+fn the_browser_sends_no_offset_that_was_only_shown() {
+    let mut design = Design::concave_fixture();
+    design.preform_y_offset = 0.123_456_789;
+    let scale = Some(3.7);
+    let shown = preform_y_offset_mm_text(design.preform_y_offset, scale);
+    for typed in [shown.clone(), format!("  {shown} "), String::new()] {
+        assert_eq!(
+            preform_y_offset_edit(&design, scale, &typed),
+            Ok(None),
+            "{typed:?}"
+        );
+    }
+    assert_eq!(
+        preform_y_offset_edit(&design, scale, "0.5"),
+        Ok(Some(Edit::SetPreformYOffset {
+            y_offset: 0.5 / 3.7
+        }))
+    );
+    let refusals = [
+        (scale, "abc", "Y-offset 'abc' is not a number."),
+        (scale, "inf", "Y-offset 'inf' is not a number."),
+        (
+            None,
+            "0.5",
+            "Set a girdle width and let the design solve before setting a Y-offset in millimeters.",
+        ),
+    ];
+    for (scale, typed, sentence) in refusals {
+        assert_eq!(
+            preform_y_offset_edit(&design, scale, typed),
+            Err(sentence.to_owned()),
+            "{typed}"
+        );
+    }
+}
+
+/// The solving preform readout is the same as the `_from_solved` one for a design with a girdle
+/// width set through [`Edit::SetGirdleDiameterMm`].
+#[test]
+fn preform_mm_texts_equals_its_from_solved_form() {
+    let mut session = EditorSession::with_history(
+        Design::concave_fixture(),
+        pleochroma_cut_core::History::default(),
+    );
+    session
+        .apply(Edit::SetGirdleDiameterMm {
+            girdle_diameter_mm: Some(8.0),
+        })
+        .expect("a girdle width applies");
+    let design = &session.design;
+    let solved = design.solve().expect("the fixture pins every mast");
+    assert_eq!(
+        preform_mm_texts(design),
+        preform_mm_texts_from_solved(design, &solved)
+    );
+    assert_ne!(
+        preform_mm_texts(design).0,
+        "",
+        "an anchored design shows mm"
+    );
 }
 
 // --- apply_proposed_angles ---
 
 #[test]
 fn apply_proposed_angles_patches_only_the_named_rows() {
-    let mut design = fixture_design();
-    design.tiers = vec![scale_reference_tier("Table"), scale_reference_tier("P1")];
-    let mut rows = tier_items_stale(&design, 1.54);
+    let session = session_with_two_scale_tiers();
+    let mut rows = tier_items_stale(&session.design, 1.54);
     let changes = vec![pleochroma_cut_core::AngleChange {
         index: 1,
         from_deg: 40.0,

@@ -14,6 +14,8 @@ use crate::optics::{
     raytracer::scattering::hg::{clamped_asymmetry, clamped_sigma_s},
 };
 
+use super::zoning::GpuZoneDecline;
+
 /// One dispersion curve (`optics::dispersion::DispersionModel`), GPU-encoded.
 ///
 /// `model_type` selects the interpretation of `param_a`/`param_b`:
@@ -193,8 +195,8 @@ pub mod optical_character {
 /// 16 bytes: `o_ray_bands` at 132..260 and `e_ray_bands` at 260..388. The scattering and
 /// rounding scalars sit at 388..400. Then come the third band set (400..536),
 /// `absorption_path_scale` (536), the extraordinary-ray curve (540..592, padded to 16-byte
-/// alignment), the zone table (592..2720, see `renderer::buffers::zoning`),
-/// [`GpuBiaxialCurves`] (2720..2800) and the inclusion block (2800..3104).
+/// alignment), the zone table (592..3168, see `renderer::buffers::zoning`),
+/// [`GpuBiaxialCurves`] (3168..3248) and the inclusion block (3248..3552).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuGemMaterial {
@@ -204,12 +206,8 @@ pub struct GpuGemMaterial {
     pub crystal_system: u32,
     /// Optical character.
     pub optical_character: u32,
-    /// Is pleochroic (`1` when the absorption tensor says so).
-    ///
-    /// No shader branches on this field: the megakernel declares it only to keep the struct
-    /// layout, and `layout_echo.wgsl` is the one shader that reads it (the layout check copies it
-    /// to its output). The field stays so the layout does not move.
-    pub is_pleochroic: u32,
+    /// Reserved, always zero. Keeps the following fields at their offsets.
+    pub reserved_120: u32,
     /// O ray band count.
     pub o_ray_band_count: u32,
     /// E ray band count.
@@ -263,10 +261,10 @@ pub struct GpuGemMaterial {
     pub extraordinary_param_b: [f32; 4],
     /// The zone table at offset 592. See `renderer::buffers::zoning`. All zero means unzoned.
     pub zones: super::zoning::GpuZoneTable,
-    /// The per-axis refractive-index curves of a biaxial material, at offset 2720. All zero
+    /// The per-axis refractive-index curves of a biaxial material, at offset 3168. All zero
     /// means the achromatic spreads.
     pub biaxial_curves: GpuBiaxialCurves,
-    /// The oriented-inclusion block at offset 2800, last so that it can grow without moving
+    /// The oriented-inclusion block at offset 3248, last so that it can grow without moving
     /// the other fields. All zero means no inclusions.
     pub inclusions: super::inclusions::GpuInclusionBlock,
 }
@@ -320,7 +318,7 @@ const _: () = {
     assert!(offset_of!(GpuGemMaterial, dispersion) == 0);
     assert!(offset_of!(GpuGemMaterial, crystal_system) == 112);
     assert!(offset_of!(GpuGemMaterial, optical_character) == 116);
-    assert!(offset_of!(GpuGemMaterial, is_pleochroic) == 120);
+    assert!(offset_of!(GpuGemMaterial, reserved_120) == 120);
     assert!(offset_of!(GpuGemMaterial, o_ray_band_count) == 124);
     assert!(offset_of!(GpuGemMaterial, e_ray_band_count) == 128);
     assert!(offset_of!(GpuGemMaterial, o_ray_bands) == 132);
@@ -336,13 +334,13 @@ const _: () = {
     assert!(offset_of!(GpuGemMaterial, extraordinary_model_type) == 544);
     assert!(offset_of!(GpuGemMaterial, extraordinary_param_a) == 560);
     assert!(offset_of!(GpuGemMaterial, extraordinary_param_b) == 576);
-    // The zone table is 2128 bytes (see `renderer::buffers::zoning`).
+    // The zone table is 2576 bytes (see `renderer::buffers::zoning`).
     assert!(offset_of!(GpuGemMaterial, zones) == 592);
-    assert!(size_of::<GpuGemMaterial>() == 592 + 2128 + 80 + 304);
+    assert!(size_of::<GpuGemMaterial>() == 592 + 2576 + 80 + 304);
     // The biaxial curves follow the zone table; the inclusion block closes the struct.
-    assert!(offset_of!(GpuGemMaterial, biaxial_curves) == 2720);
-    assert!(offset_of!(GpuGemMaterial, inclusions) == 2800);
-    assert!(size_of::<GpuGemMaterial>() == 3104);
+    assert!(offset_of!(GpuGemMaterial, biaxial_curves) == 3168);
+    assert!(offset_of!(GpuGemMaterial, inclusions) == 3248);
+    assert!(size_of::<GpuGemMaterial>() == 3552);
     assert!(size_of::<GpuGemMaterial>().is_multiple_of(16));
     assert!(offset_of!(GpuBiaxialCurves, types) == 0);
     assert!(offset_of!(GpuBiaxialCurves, alpha_a) == 16);
@@ -363,12 +361,27 @@ impl GpuGemMaterial {
     /// This is the production upload path (`gpu::frame`'s accumulate and async paths) as
     /// well as the self-test encoder.
     ///
-    /// A band set longer than [`MAX_ABSORPTION_BANDS`] in any of the three eigenmode
-    /// sets is truncated to its first [`MAX_ABSORPTION_BANDS`] bands and a
-    /// `tracing::warn!` is emitted; the network validator already rejects such a material
-    /// before it reaches the GPU, and every built-in material has at most 5 bands.
+    /// A material that [`GemMaterial::gpu_supported`] declines is not encodable: callers route
+    /// it to the CPU before encoding. Use [`Self::try_encode`] to get the refusal as a value.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a material violates the shared physics invariants or exceeds the GPU's
+    /// supported absorption and scattering capabilities.
     #[must_use]
     pub fn encode(material: &GemMaterial) -> Self {
+        Self::try_encode(material).unwrap_or_else(|decline| {
+            panic!("a material the GPU declines cannot be encoded: {decline}")
+        })
+    }
+
+    /// Encodes `material` for upload.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed material or zone capability error. A band set above
+    /// [`MAX_ABSORPTION_BANDS`] returns [`GpuZoneDecline::TooManyBands`].
+    pub fn try_encode(material: &GemMaterial) -> Result<Self, GpuZoneDecline> {
         let crystal_system_val = match material.crystal_system {
             CrystalSystem::Cubic => crystal_system::CUBIC,
             CrystalSystem::Tetragonal => crystal_system::TETRAGONAL,
@@ -388,14 +401,14 @@ impl GpuGemMaterial {
 
         // A renderable zoned material uploads its BASE zone here (the zones follow in the
         // zone table); every other material uploads its own tensor.
-        let (absorption, zones) = super::zoning::material_parts(material);
+        let (absorption, zones) = super::zoning::material_parts(material)?;
 
-        let (o_ray_bands, o_ray_band_count) = encode_bands(&absorption.o_ray);
-        let (e_ray_bands, e_ray_band_count) = encode_bands(&absorption.e_ray);
+        let (o_ray_bands, o_ray_band_count) = encode_bands(&absorption.o_ray)?;
+        let (e_ray_bands, e_ray_band_count) = encode_bands(&absorption.e_ray)?;
         let (beta_ray_bands, beta_ray_band_count) = absorption
             .beta_ray
             .as_deref()
-            .map_or_else(empty_bands, encode_bands);
+            .map_or_else(|| Ok(empty_bands()), encode_bands)?;
 
         // None (most built-in materials) encodes to has_extraordinary_dispersion == 0 and an
         // all-zero curve the shader never reads.
@@ -412,11 +425,11 @@ impl GpuGemMaterial {
             },
         );
 
-        Self {
+        Ok(Self {
             dispersion: DispersionParams::encode(material),
             crystal_system: crystal_system_val,
             optical_character: optical_character_val,
-            is_pleochroic: u32::from(absorption.is_pleochroic),
+            reserved_120: 0,
             o_ray_band_count,
             e_ray_band_count,
             o_ray_bands,
@@ -436,7 +449,7 @@ impl GpuGemMaterial {
             zones,
             biaxial_curves: GpuBiaxialCurves::encode(material),
             inclusions: super::inclusions::GpuInclusionBlock::encode(material),
-        }
+        })
     }
 }
 
@@ -478,7 +491,9 @@ impl DispersionParams {
             c_axis_and_birefringence: [c_axis.x, c_axis.y, c_axis.z, material.birefringence_delta],
             is_anisotropic: u32::from(is_anisotropic(material)),
             biaxial_delta_beta_alpha: material.biaxial_delta_beta_alpha.unwrap_or(0.0),
-            has_biaxial_delta: u32::from(material.biaxial_delta_beta_alpha.is_some()),
+            has_biaxial_delta: u32::from(
+                is_anisotropic(material) && material.biaxial_delta_beta_alpha.is_some(),
+            ),
             _pad_tail: 0.0,
             // Only a biaxial material carries a second direction; flag 0 is the arbitrary
             // completion `biaxial_axes` has always built.
@@ -490,12 +505,17 @@ impl DispersionParams {
     }
 }
 
-/// Whether the optics treat `material` as anisotropic: its crystal system is not cubic and
-/// `|birefringence_delta|` exceeds `1e-4`. The one rule behind the CPU tracer's
-/// `RayMaterialContext::is_anisotropic` and the uploaded `DispersionParams::is_anisotropic`.
+/// Whether the CPU tracer and GPU material upload use the crystal boundary response.
+/// Independent dispersion curves can split the indices away from their nominal wavelength.
 #[must_use]
 pub fn is_anisotropic(material: &GemMaterial) -> bool {
-    material.crystal_system != CrystalSystem::Cubic && material.birefringence_delta.abs() > 1e-4
+    material.crystal_system != CrystalSystem::Cubic
+        && (material.birefringence_delta != 0.0
+            || material
+                .biaxial_delta_beta_alpha
+                .is_some_and(|delta| delta != 0.0)
+            || material.uniaxial_extraordinary_dispersion.is_some()
+            || material.biaxial_principal_dispersion.is_some())
 }
 
 /// The encoding of an absent band set (`material.absorption.beta_ray` is `None`): a zero count
@@ -513,21 +533,19 @@ pub(super) const fn empty_bands() -> ([GpuAbsorptionBand; MAX_ABSORPTION_BANDS],
 }
 
 /// Encodes a `Vec<AbsorptionBand>` into a fixed [`MAX_ABSORPTION_BANDS`]-capacity array
-/// plus its stored length. A source with more bands than the GPU encoding can hold is
-/// truncated to the first [`MAX_ABSORPTION_BANDS`] bands (see
-/// [`GpuGemMaterial::encode`]'s doc comment), with a warning, so the returned count never
-/// exceeds the array capacity.
+/// plus its stored length.
+///
+/// # Errors
+///
+/// [`GpuZoneDecline::TooManyBands`] when the source has more bands than the GPU encoding can
+/// hold: the GPU would render fewer bands than the CPU, so the set is rejected, never
+/// truncated.
 pub(super) fn encode_bands(
     bands: &[AbsorptionBand],
-) -> ([GpuAbsorptionBand; MAX_ABSORPTION_BANDS], u32) {
+) -> Result<([GpuAbsorptionBand; MAX_ABSORPTION_BANDS], u32), GpuZoneDecline> {
     if bands.len() > MAX_ABSORPTION_BANDS {
-        tracing::warn!(
-            band_count = bands.len(),
-            max = MAX_ABSORPTION_BANDS,
-            "material has more absorption bands than the GPU encoding holds; truncating"
-        );
+        return Err(GpuZoneDecline::TooManyBands);
     }
-    let bands = &bands[..bands.len().min(MAX_ABSORPTION_BANDS)];
     let mut out = [GpuAbsorptionBand {
         center_nm: 0.0,
         width_nm: 1.0,
@@ -545,8 +563,8 @@ pub(super) fn encode_bands(
             },
         };
     }
-    (
+    Ok((
         out,
-        u32::try_from(bands.len()).expect("the band count is truncated to MAX_ABSORPTION_BANDS"),
-    )
+        u32::try_from(bands.len()).expect("the band count is at most MAX_ABSORPTION_BANDS"),
+    ))
 }

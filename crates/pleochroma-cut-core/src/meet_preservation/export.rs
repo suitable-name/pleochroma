@@ -20,7 +20,7 @@ pub fn check_schedule_precision(
             .tiers
             .iter()
             .zip(&reopened.tiers)
-            .any(|(a, b)| a.name != b.name || a.indices.len() != b.indices.len())
+            .any(|(a, b)| a.name() != b.name() || a.indices.len() != b.indices.len())
     {
         return Err(PreservationViolation::InvalidBaseline(
             "export reordered/regrouped surfaces; meet precision cannot be certified".into(),
@@ -38,7 +38,7 @@ pub fn check_schedule_precision(
     let baseline = MeetPreservationBaseline::capture(&source)?;
     if baseline.has_live_preform() {
         return Err(PreservationViolation::InvalidBaseline(
-            "schedule alone does not enclose the finished stone".into(),
+            "the cutting instructions alone do not enclose the finished stone".into(),
         ));
     }
     let mut candidate = Design::from_asc_schedule(preform, reopened);

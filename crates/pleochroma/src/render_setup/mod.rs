@@ -34,19 +34,19 @@ mod stone_shadow;
 pub mod stone_width;
 mod tray_mirror;
 #[cfg(feature = "stone-shadow")]
-pub use stone_shadow::{stone_shadow_for, stone_shadow_for_with_threads};
-pub use tray_mirror::{TrayMirrorOff, tray_mirror_for};
+pub use stone_shadow::{StoneShadowRequest, stone_shadow_for, stone_shadow_for_with_threads};
+pub use tray_mirror::{TrayLight, TrayMirrorOff, TrayScopeOff, tray_mirror_for};
 
 pub use backdrop::Backdrop;
 pub use materials::{
     MODEL_UNIT_FACE_UP_PATH, MaterialOverrides, PHYSICS_DEFAULT_STONE_WIDTH_MM,
     REFERENCE_MODEL_WIDTH, absorption_path_scale_for, apply_material_overrides,
-    apply_material_overrides_with_inclusions, effective_stone_width_mm, material_for_stone,
-    material_for_stone_oriented, needs_model_width, resolve_material,
-    resolve_material_with_override, stone_width_for_scale,
+    apply_material_overrides_with_inclusions, effective_stone_width_mm,
+    material_for_measured_stone, material_for_stone, material_for_stone_oriented,
+    find_material, needs_model_width, stone_width_for_scale,
 };
 pub use plane_hash::{hash_geometry, hash_planes};
 #[cfg(feature = "hdr")]
 pub use png_encode::{encode_png_with_icc, encode_preview_png};
-pub use stone_pose::{PosedStone, StonePose, pose_stone};
-pub use stone_width::measure_model_width;
+pub use stone_pose::{PosedStone, StonePose, pose_geometry, pose_stone};
+pub use stone_width::{anchor_width, anchor_width_of, measure_model_width};

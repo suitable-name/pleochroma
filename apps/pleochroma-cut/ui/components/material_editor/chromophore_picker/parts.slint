@@ -1,0 +1,183 @@
+// The hand-drawn controls of the Physics section: a flat on/off chip, a color swatch with its
+// caption and a stateless slider.
+
+import { Theme } from "../../../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A flat chip: a label that is either on or off.
+export component Chip inherits Rectangle {
+    in property <string> text;
+    // One plain sentence: what the chip does. Shown as the tooltip.
+    in property <string> hint;
+    in property <bool> on: false;
+    in property <bool> enabled: true;
+    // A toggle chip (Lock, a treatment, a view): a screen reader says whether it is on.
+    in property <bool> checkable: false;
+    callback clicked();
+    // Gives the chip the keyboard, as Tab does.
+    public function focus_chip() {
+        chip_focus.focus();
+    }
+    height: 22px;
+    min-width: 40px;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius-sm;
+    background: root.on ? Theme.surface-raised : Theme.surface-sunken;
+    border-width: chip_focus.has-focus ? 2px : 1px;
+    border-color: chip_focus.has-focus ? Theme.accent-cyan-hover : (root.on ? Theme.accent-cyan : Theme.border-dialog);
+    opacity: root.enabled ? 1.0 : 0.5;
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-description: root.hint;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.on;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    chip_focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            font-size: 10px;
+            font-weight: 600;
+            color: root.on ? Theme.accent-cyan : Theme.text-secondary;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// A small color swatch with a caption under the row it belongs to.
+export component Swatch inherits Rectangle {
+    in property <color> swatch;
+    in property <string> caption;
+    // What a screen reader says (the caption is often one letter). Empty: the caption.
+    in property <string> reader;
+    // The tooltip. Empty: none.
+    in property <string> hint;
+
+    width: swatch_row.preferred-width;
+    height: 18px;
+    accessible-role: AccessibleRole.image;
+    accessible-label: (root.reader != "" ? root.reader : root.caption) + " color";
+
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+
+    swatch_row := HorizontalLayout {
+        spacing: 4px;
+        Rectangle {
+            width: 28px;
+            height: 18px;
+            border-radius: 3px;
+            background: root.swatch;
+            border-width: 1px;
+            border-color: Theme.border-dialog;
+        }
+        Text { text: root.caption; font-size: 9px; color: Theme.text-muted; vertical-alignment: center; }
+    }
+}
+
+// A stateless horizontal slider: `value` is 0..1 and only ever comes from the model. Left and
+// Right move it by 5 % (a step and its release, like a short drag).
+export component PhysSlider inherits Rectangle {
+    in property <float> value: 0.0;
+    in property <string> label;
+    callback changed(float);
+    callback released();
+    height: 18px;
+    min-width: 60px;
+    horizontal-stretch: 1;
+
+    accessible-role: AccessibleRole.slider;
+    accessible-label: root.label;
+    accessible-value: "" + Math.round(root.value * 100) + " percent";
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value-step: 5;
+    accessible-action-increment => { root.changed(min(1.0, root.value + 0.05)); root.released(); }
+    accessible-action-decrement => { root.changed(max(0.0, root.value - 0.05)); root.released(); }
+
+    function position(x: length) -> float {
+        return max(0.0, min(1.0, (x - 6px) / max(1px, root.width - 12px)));
+    }
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.surface-sunken;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+    }
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        width: root.value * (parent.width - 12px) + 6px;
+        background: Theme.accent-cyan;
+    }
+    Rectangle {
+        x: root.value * (parent.width - 12px);
+        y: (parent.height - 12px) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: Theme.accent-cyan;
+        border-width: slider_focus.has-focus ? 2px : 1px;
+        border-color: slider_focus.has-focus ? Theme.accent-cyan-hover : Theme.toggle-knob;
+    }
+    slider_focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow {
+                root.changed(max(0.0, root.value - 0.05));
+                root.released();
+                return accept;
+            } else if event.text == Key.RightArrow {
+                root.changed(min(1.0, root.value + 0.05));
+                root.released();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    TouchArea {
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left) {
+                if (e.kind == PointerEventKind.down) {
+                    slider_focus.focus();
+                    root.changed(root.position(self.mouse-x));
+                } else if (e.kind == PointerEventKind.up) {
+                    root.released();
+                }
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.changed(root.position(self.mouse-x));
+            }
+        }
+    }
+}

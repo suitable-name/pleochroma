@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
     cli::ALL_INTERACTIVE_WORKERS,
-    coordinator::{JobLanes, LaneNeed, LivenessConfig},
+    coordinator::{JobLanes, LaneNeed, LaneTimeouts, LivenessConfig, WorkerInfo},
 };
 use pleochroma_dispatch::ChunkPolicy;
-use pleochroma_net::messages::Backend;
+use pleochroma_net::messages::{Backend, PreviewConfig, RequestIntent, TransferMode};
 use std::{
     collections::BTreeSet,
     net::{TcpListener, TcpStream},
@@ -22,27 +22,78 @@ fn worker_info(worker_id: u32, label: Option<&str>) -> WorkerInfo {
         },
         peer: None,
         label: label.map(str::to_string),
+        fingerprint: label.map(crate::coordinator::test_fingerprint),
         payload_encoding: PayloadEncoding::Raw,
         source_differs: false,
+        batch_credits: 0,
     }
 }
 
-/// A worker with a certificate label keys by that label -- the identity that
-/// survives `join --slots K` and reconnects; one without a label (no TLS) falls
-/// back to its ephemeral per-registration id.
+/// A worker with a certificate keys by its fingerprint -- the identity that survives
+/// `join --slots K` and reconnects; one without a certificate (no TLS) falls back to its
+/// ephemeral per-registration id.
 #[test]
-fn for_worker_prefers_the_certificate_label_over_the_ephemeral_id() {
-    let labelled = worker_info(7, Some("a100"));
+fn for_worker_prefers_the_certificate_fingerprint_over_the_ephemeral_id() {
+    let certified = worker_info(7, Some("a100"));
     assert_eq!(
-        LaneKey::for_worker(&labelled),
-        LaneKey::Worker(WorkerIdentity::Label("a100".to_string()))
+        LaneKey::for_worker(&certified),
+        LaneKey::Worker(WorkerIdentity::Fingerprint(
+            crate::coordinator::test_fingerprint("a100")
+        ))
     );
 
-    let unlabelled = worker_info(7, None);
+    let bare = worker_info(7, None);
     assert_eq!(
-        LaneKey::for_worker(&unlabelled),
+        LaneKey::for_worker(&bare),
         LaneKey::Worker(WorkerIdentity::Id(7))
     );
+}
+
+/// Two workers that carry the same label but different certificates stay apart: their
+/// lane keys differ, and a rate booked for one is not read for the other.
+#[test]
+fn two_workers_with_one_label_keep_their_own_rates() {
+    let mut first = worker_info(1, Some("rig"));
+    first.fingerprint = Some([1; 32]);
+    let mut second = worker_info(2, Some("rig"));
+    second.fingerprint = Some([2; 32]);
+    assert_ne!(LaneKey::for_worker(&first), LaneKey::for_worker(&second));
+    assert!(!LaneKey::for_worker(&first).is_worker(&second));
+
+    let mut book = RateBook::default();
+    book.set(LaneKey::for_worker(&first), 100, 8.0);
+    assert_eq!(book.worker(&first, 100), Some(8.0));
+    assert_eq!(
+        book.worker(&second, 100),
+        None,
+        "the other computer has no rate yet"
+    );
+}
+
+/// A computer that reconnects (a new registration id, the same certificate) finds the
+/// rate it had, and `forget_departed` keeps it while the per-registration keys go.
+#[test]
+fn a_reconnect_with_the_same_fingerprint_keeps_its_rate() {
+    let before = worker_info(3, Some("rig"));
+    let mut after = worker_info(9, Some("rig"));
+    after.fingerprint = before.fingerprint;
+
+    let mut book = RateBook::default();
+    book.set(LaneKey::for_worker(&before), 100, 6.0);
+    book.set(LaneKey::Worker(WorkerIdentity::Id(3)), 100, 1.0);
+    assert_eq!(
+        book.worker(&after, 100),
+        Some(6.0),
+        "same certificate, new id"
+    );
+
+    let registered = std::collections::BTreeSet::new();
+    assert_eq!(
+        book.forget_departed(&registered),
+        1,
+        "only the id-keyed rate goes"
+    );
+    assert_eq!(book.worker(&after, 100), Some(6.0));
 }
 
 /// The book behind `Coordinator::rates` is one shared instance: a rate set through one
@@ -55,16 +106,10 @@ fn the_coordinators_rate_book_is_shared_across_connections() {
     let second_connection = Arc::clone(coordinator.rates());
     let key = LaneKey::for_worker(&worker_info(1, Some("a100")));
 
-    first_connection
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .set(key.clone(), 1024, 900.0);
+    crate::blocks::lock::lock(&first_connection).set(key.clone(), 1024, 900.0);
 
     assert_eq!(
-        second_connection
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key, 1024),
+        crate::blocks::lock::lock(&second_connection).get(&key, 1024),
         Some(900.0)
     );
 }
@@ -136,16 +181,18 @@ fn final_image_preview_config_caps_the_long_edge_at_360() {
 }
 
 /// The most pixels the fake workers of [`idle_registry`] accept.
-const FAKE_MAX_PIXELS: u32 = 1 << 22;
+pub(super) const FAKE_MAX_PIXELS: u32 = 1 << 22;
 
-fn gpu() -> Backend {
+pub(super) fn gpu() -> Backend {
     Backend::Gpu {
         adapter: "test".to_string(),
     }
 }
 
-fn label_key(label: &str) -> LaneKey {
-    LaneKey::Worker(WorkerIdentity::Label(label.to_string()))
+pub(super) fn label_key(label: &str) -> LaneKey {
+    LaneKey::Worker(WorkerIdentity::Fingerprint(
+        crate::coordinator::test_fingerprint(label),
+    ))
 }
 
 /// A registry holding one idle fake connection per `(backend, label)`: a loopback pair
@@ -167,8 +214,10 @@ fn idle_registry(workers: &[(Backend, &str)]) -> (Arc<Registry>, Vec<TcpStream>)
             },
             peer: None,
             label: Some((*label).to_string()),
+            fingerprint: Some(crate::coordinator::test_fingerprint(label)),
             payload_encoding: PayloadEncoding::Raw,
             source_differs: false,
+            batch_credits: 0,
         };
         registry.insert(info, Box::new(near), None);
     }
@@ -177,7 +226,7 @@ fn idle_registry(workers: &[(Backend, &str)]) -> (Arc<Registry>, Vec<TcpStream>)
 
 /// A coordinator over `registry` with an own lane (never asked to render here) when
 /// `own` is set.
-fn coordinator_over(
+pub(super) fn coordinator_over(
     registry: Option<&Arc<Registry>>,
     own: bool,
     interactive_workers: u32,
@@ -287,11 +336,11 @@ fn a_measured_rate_decides_whole_image_instead_of_the_size_rule() {
     );
 
     let set_rate = |samples_per_sec: f64| {
-        coordinator
-            .rates()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set(label_key("a6000"), 160 * 160, samples_per_sec);
+        crate::blocks::lock::lock(coordinator.rates()).set(
+            label_key("a6000"),
+            160 * 160,
+            samples_per_sec,
+        );
     };
     // 256 samples at 50 samples/s take 5.12 s.
     set_rate(50.0);
@@ -365,7 +414,7 @@ fn a_whole_image_job_takes_the_fastest_idle_worker_then_the_own_lane() {
     let shared = Arc::new(JobLanes::new(need, None, LaneTimeouts::default()));
     let with_own = coordinator_over(Some(&registry), true, 0);
     let take = |coordinator: &Coordinator| {
-        producer::whole_image_lane(coordinator, coordinator.rates(), &shared, need)
+        place::whole_image_lane(coordinator, coordinator.rates(), &shared, &|_| true)
     };
 
     let (first, first_lane) = take(&with_own).expect("the GPU is idle");
@@ -392,14 +441,14 @@ fn the_second_lane_of_one_worker_starts_half_a_chunk_out_of_phase() {
     book.set(key.clone(), 100, 40.0);
     let mut seeded = BTreeSet::new();
 
-    let mut first = producer::lane_rate(&book, &key, 100, &mut seeded);
+    let mut first = producer::lane_rate(&book, &key, (100, 1.0), &mut seeded);
     assert_eq!(first.estimate(), Some(40.0));
     assert_eq!(
         first.take_first_chunk_scale(),
         None,
         "the first lane is in phase"
     );
-    let mut second = producer::lane_rate(&book, &key, 100, &mut seeded);
+    let mut second = producer::lane_rate(&book, &key, (100, 1.0), &mut seeded);
     assert_eq!(second.estimate(), Some(40.0));
     assert_eq!(second.take_first_chunk_scale(), Some(0.5));
     assert_eq!(
@@ -407,40 +456,157 @@ fn the_second_lane_of_one_worker_starts_half_a_chunk_out_of_phase() {
         None,
         "only the first chunk"
     );
-    let mut third = producer::lane_rate(&book, &key, 100, &mut seeded);
+    let mut third = producer::lane_rate(&book, &key, (100, 1.0), &mut seeded);
     assert_eq!(third.take_first_chunk_scale(), Some(0.5));
 
     for _ in 0..2 {
-        let mut unmeasured = producer::lane_rate(&book, &other, 100, &mut seeded);
+        let mut unmeasured = producer::lane_rate(&book, &other, (100, 1.0), &mut seeded);
         assert!(!unmeasured.is_calibrated());
         assert_eq!(unmeasured.take_first_chunk_scale(), None);
     }
 }
 
 /// The log line's route fields: a direct request ran on the own lane, a job on the lanes
-/// it checked out.
+/// it ran on, named by machine.
 #[test]
-fn the_served_line_reports_whole_image_and_lane_count() {
-    let direct = served::Served::new(Route::Direct, 9);
+fn the_served_line_reports_whole_image_and_the_lanes_by_machine() {
+    let direct = served::Served::new(Route::Direct, &served::LanesRun::default());
     assert_eq!(
         (direct.direct, direct.whole_image, direct.lanes),
         (true, false, 1)
     );
+    assert_eq!(direct.on, "own");
     let (registry, _far) = idle_registry(&[(gpu(), "a6000")]);
     let coordinator = coordinator_over(Some(&registry), false, 0);
     let whole = planned_job(&coordinator, batch_ask(160, 160, 256));
-    let whole_line = served::Served::new(Route::Job(whole), 1);
+    let none = served::Served::new(Route::Job(whole), &served::LanesRun::default());
+    assert_eq!((none.lanes, none.on.as_str()), (0, "none"));
+    let one = served::LanesRun::default();
+    one.add(label_key("a6000"));
+    let whole_line = served::Served::new(Route::Job(whole), &one);
     assert_eq!(
         (whole_line.direct, whole_line.whole_image, whole_line.lanes),
         (false, true, 1)
     );
+    // A joined computer is named by its short certificate fingerprint, never by its label
+    // (two computers can share one).
+    let a6000 = pleochroma_net::admin::status::fingerprint_short(
+        &pleochroma_net::tls::fingerprint_to_hex(&crate::coordinator::test_fingerprint("a6000")),
+    );
+    assert_eq!(whole_line.on, a6000);
     let split = JobPlan {
         whole_image: false,
         ..whole
     };
-    let split_line = served::Served::new(Route::Job(split), 3);
+    let three = served::LanesRun::default();
+    for key in [
+        label_key("a6000"),
+        LaneKey::Worker(WorkerIdentity::Id(7)),
+        LaneKey::Own,
+        label_key("a6000"),
+    ] {
+        three.add(key);
+    }
+    let split_line = served::Served::new(Route::Job(split), &three);
     assert_eq!(
         (split_line.direct, split_line.whole_image, split_line.lanes),
-        (false, false, 3)
+        (false, false, 4)
     );
+    assert_eq!(split_line.on, format!("own + {a6000} x2 + #7"));
+}
+
+/// The texts that were stale say what the code does. The book is the coordinator's
+/// (no doc names a viewer's, and the session holds no second handle to it), and the
+/// refusal a viewer reads names no protocol version.
+#[test]
+fn the_rate_book_and_refusal_texts_agree_with_the_code() {
+    for (name, source) in [
+        ("final_image.rs", include_str!("final_image.rs")),
+        ("producer.rs", include_str!("producer.rs")),
+        ("mod.rs", include_str!("mod.rs")),
+    ] {
+        assert!(
+            !source.contains("in v14"),
+            "{name} names a protocol version"
+        );
+        assert!(
+            !source.contains("viewer's book"),
+            "{name}: the book is the coordinator's"
+        );
+        assert!(
+            !source.contains("viewer connection's lane rates"),
+            "{name}: the book is not per connection"
+        );
+    }
+    assert!(
+        !include_str!("mod.rs").contains("pub rates:"),
+        "ViewerSession holds no second handle to the rate book"
+    );
+}
+
+/// The producer stops the pool through the token the emitter's cancel and a newer
+/// live view raise; it has no watcher thread that looks again every 20 ms (a fixed delay
+/// on every job, no guard when the pool unwinds, and a spawn that can fail).
+#[test]
+fn the_producer_runs_the_pool_without_a_cancel_watcher_thread() {
+    let source = include_str!("producer.rs");
+    for thread_use in [
+        "thread::scope",
+        "thread::sleep",
+        "scope.spawn",
+        "thread::spawn",
+    ] {
+        assert!(
+            !source.contains(thread_use),
+            "producer.rs uses {thread_use}"
+        );
+    }
+}
+
+/// The preview size is integer arithmetic (no float cast, no lint attribute) and
+/// pins what the float code gave: an image within the cap keeps its size, a larger one lands
+/// at 360 on its long edge with the short edge rounded half up and never below 1; the
+/// largest sizes the type holds do not overflow.
+#[test]
+fn final_image_preview_config_rounds_in_integers_like_the_float_code() {
+    let size = |width, height| {
+        let config = final_image_preview_config(width, height);
+        (config.width, config.height)
+    };
+    assert_eq!(size(360, 360), (360, 360), "exactly at the cap");
+    assert_eq!(size(361, 361), (360, 360), "just over it");
+    assert_eq!(size(720, 360), (360, 180));
+    assert_eq!(size(1, 1), (1, 1));
+    assert_eq!(size(0, 0), (1, 1), "never an empty preview");
+    assert_eq!(size(100_000, 1), (360, 1), "the short edge never reaches 0");
+    assert_eq!(size(3, 100_000), (1, 360));
+    assert_eq!(size(7680, 4320), (360, 203), "8K: 202.5 rounds up");
+    let (wide, high) = size(u32::MAX, u32::MAX);
+    assert_eq!((wide, high), (360, 360));
+}
+
+/// The per-viewer FIFO follows what a job takes, not its transfer mode. A progressive
+/// `Batch` request over every worker waits in the viewer's FIFO like an export; a live view is
+/// never queued (the newest request wins instead); a `Batch` with no joined worker needs no
+/// queue.
+#[test]
+fn a_batch_job_that_takes_workers_waits_in_the_fifo_whatever_its_transfer_mode() {
+    let (registry, _far) = idle_registry(&[(gpu(), "a6000")]);
+    let coordinator = coordinator_over(Some(&registry), true, ALL_INTERACTIVE_WORKERS);
+    let ask = |transfer_mode| Ask {
+        transfer_mode,
+        ..batch_ask(1920, 1080, 65_536)
+    };
+    for mode in [
+        TransferMode::FinalOnly,
+        TransferMode::LiveProgressive,
+        TransferMode::DisplayOnly,
+    ] {
+        let planned = planned_job(&coordinator, ask(mode));
+        assert!(!planned.whole_image);
+        assert_eq!(planned.workers, WorkerPick::All);
+        assert!(planned.fifo, "a {mode:?} batch takes every worker: queued");
+    }
+    let live = planned_job(&coordinator, live_ask());
+    assert!(!live.fifo, "a live view is superseded, not queued");
 }

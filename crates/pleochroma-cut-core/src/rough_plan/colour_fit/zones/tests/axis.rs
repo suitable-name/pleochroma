@@ -6,6 +6,8 @@ use super::*;
 // Fits that need care
 // ---------------------------------------------------------------------------------------------
 
+/// Marks that lie in one plane give a free-axis fit along the plane normal, not a tilt
+/// taken from the click noise.
 #[test]
 fn marks_in_one_plane_give_the_axis_along_the_plane_normal() {
     // An outline marked on one end face: a ring of radius 2 mm in the plane z = 5 with 0.03 mm of
@@ -47,6 +49,8 @@ fn marks_in_one_plane_give_the_axis_along_the_plane_normal() {
     assert!((fixed.rms_mm - free.rms_mm).abs() < 0.01);
 }
 
+/// A fit reports whether its least squares converged, and a non-finite `inside_hint` is
+/// refused (`BadHint`) instead of silently selecting the complementary wedge.
 #[test]
 fn a_closed_form_fit_reports_convergence_and_a_bad_hint_is_refused() {
     let mut rng = Rng(22);
@@ -70,6 +74,38 @@ fn a_closed_form_fit_reports_convergence_and_a_bad_hint_is_refused() {
     assert_eq!(bad.err(), Some(ZoneFitError::BadHint));
 }
 
+/// The `Lsq` struct carries no `#[allow(dead_code)]` any more (the flag is read
+/// in production), and the test below pins the flag it stands for.
+/// `Lsq::converged` reports whether the iteration stopped on its tolerance (true)
+/// or on the iteration cap (false). It is read in production (the fits carry it as their
+/// `converged`), so `Lsq` needs no `#[allow(dead_code)]`, and the flag must tell the two stops
+/// apart: a circle fitted from a far start converges with room to iterate and does not with a
+/// single iteration.
+#[test]
+fn the_least_squares_flag_tells_a_tolerance_stop_from_the_iteration_cap() {
+    let pts: Vec<(f64, f64)> = (0..24)
+        .map(|i| {
+            let t = TAU * f64::from(i) / 24.0;
+            (3.0f64.mul_add(t.cos(), 2.0), 3.0f64.mul_add(t.sin(), -1.0))
+        })
+        .collect();
+    let residuals = |x: &[f64], out: &mut Vec<f64>| {
+        out.clear();
+        for (px, py) in &pts {
+            out.push((px - x[0]).hypot(py - x[1]) - x[2]);
+        }
+    };
+    let start = [1.0, 0.0, 2.0];
+    let capped = least_squares(&start, pts.len(), &[1e-6; 3], 1, &residuals);
+    assert!(
+        !capped.converged,
+        "one iteration cannot reach the tolerance"
+    );
+    let free = least_squares(&start, pts.len(), &[1e-6; 3], 60, &residuals);
+    assert!(free.converged);
+    assert!((free.x[2] - 3.0).abs() < 1e-6, "{:?}", free.x);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Edits that keep a zone where it is
 // ---------------------------------------------------------------------------------------------
@@ -80,6 +116,7 @@ fn direction_at(axis: DVec3, theta: f64) -> DVec3 {
     u * theta.cos() + v * theta.sin()
 }
 
+/// A `SetDirection` across the reference switch keeps a sector and a prism in place.
 #[test]
 fn turning_the_axis_across_the_reference_switch_keeps_a_sector_and_a_prism_in_place() {
     // The reference direction changes seed from X to Y at |axis.x| = 0.9: these two axes lie on
@@ -205,13 +242,15 @@ fn the_leave_one_view_out_residual_covers_slabs_and_cylinders() {
 
     let surface_points = cylinder_points(
         &mut rng,
-        DVec3::ZERO,
-        DVec3::Z,
-        3.0,
-        6.0,
-        80,
-        (0.0, TAU),
-        0.01,
+        &CylinderSample {
+            point: DVec3::ZERO,
+            axis: DVec3::Z,
+            radius: 3.0,
+            half_length: 6.0,
+            count: 80,
+            arc: (0.0, TAU),
+            sigma: 0.01,
+        },
     );
     let mut points = BoundaryPoints::from_points(surface_points.clone());
     for view in 0..3 {
@@ -226,6 +265,40 @@ fn the_leave_one_view_out_residual_covers_slabs_and_cylinders() {
         .leave_one_view_out_rms
         .expect("left-out sets were given");
     assert!(lovo < 0.1, "cylinder leave-one-view-out rms {lovo}");
+}
+
+/// The sector fit takes two point sets (one per edge) and reports the leave-one-view-out
+/// residual over both; without left-out sets there is none.
+#[test]
+fn the_leave_one_view_out_residual_covers_the_two_sets_of_a_sector() {
+    let mut rng = Rng(32);
+    let axis = DVec3::new(0.1, -0.2, 1.0).normalize();
+    let point = DVec3::new(0.5, 0.5, 0.0);
+    let a = sector_edge(&mut rng, point, axis, 0.4, 50, 0.01);
+    let b = sector_edge(&mut rng, point, axis, 1.9, 50, 0.01);
+    let (u, v) = axis_reference(axis);
+    let inside = point + (u * 1.15_f64.cos() + v * 1.15_f64.sin()) * 3.0;
+    let plain = fit_sector(
+        &BoundaryPoints::from_points(a.clone()),
+        &BoundaryPoints::from_points(b.clone()),
+        None,
+        Some(inside),
+    )
+    .expect("a sector fit");
+    assert!(plain.leave_one_view_out_rms.is_none());
+    let (mut first, mut second) = (
+        BoundaryPoints::from_points(a.clone()),
+        BoundaryPoints::from_points(b.clone()),
+    );
+    for view in 0..3 {
+        first = first.with_left_out(view, a.iter().map(|p| *p + rng.noise(0.02)).collect());
+        second = second.with_left_out(view, b.iter().map(|p| *p + rng.noise(0.02)).collect());
+    }
+    let fit = fit_sector(&first, &second, None, Some(inside)).expect("a sector fit");
+    let lovo = fit
+        .leave_one_view_out_rms
+        .expect("left-out sets were given");
+    assert!(lovo < 0.1, "sector leave-one-view-out rms {lovo}");
 }
 
 #[test]
@@ -245,6 +318,7 @@ fn the_overlay_follows_a_turned_and_shifted_zone_frame() {
     }
 }
 
+/// A side count outside the range is the kernels' `BadSideCount`, not "no such parameter".
 #[test]
 fn a_side_count_out_of_range_is_a_bad_side_count_not_a_missing_parameter() {
     let mut zoned = ZonedAbsorption::new(band(0.05));
@@ -292,6 +366,9 @@ fn a_side_count_out_of_range_is_a_bad_side_count_not_a_missing_parameter() {
     ));
 }
 
+/// The subdivision depth follows the curvature, so a curved boundary is drawn within the
+/// tolerance (0.02 mm, where a fixed depth of 4 left 0.03 mm on this cube), and a huge
+/// `max_subdivision` is limited, not followed.
 #[test]
 fn a_curved_boundary_is_drawn_within_the_tolerance_and_the_depth_is_bounded() {
     let mesh = box_mesh(DVec3::splat(5.0)).expect("a cube");

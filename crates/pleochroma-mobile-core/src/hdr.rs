@@ -7,6 +7,7 @@
 //!
 //! - `current.envmap`: the map, downscaled to at most 2048 x 1024 texels (see [`file`]'s
 //!   format). One map at a time; importing another replaces it.
+//! - `current.name`: the file name of the imported map (see [`name`]).
 //! - `selected`: an empty flag file. It exists while "HDR Map" is the chosen lighting
 //!   (settings are not ours to extend, so the choice is a sidecar file).
 //!
@@ -25,6 +26,7 @@
 //! at a larger size.
 
 mod file;
+mod name;
 mod scale;
 
 #[cfg(test)]
@@ -63,8 +65,12 @@ struct Slot {
     map: Option<Arc<EnvironmentMap>>,
     /// The size recorded in the stored file, known without loading it.
     size: Option<(u32, u32)>,
+    /// The file name the map was imported from, if one is stored.
+    name: Option<Arc<str>>,
     /// A load of the stored file was attempted (successfully or not): do not try again.
     loaded: bool,
+    /// One more for each map installed: tells an imported map from the one before it.
+    revision: usize,
 }
 
 /// What the Light tab shows about the HDR map.
@@ -124,6 +130,7 @@ impl HdrLoader {
 /// A freshly imported map: written to disk and decoded, waiting to be installed.
 pub struct PreparedHdr {
     map: Arc<EnvironmentMap>,
+    name: Option<Arc<str>>,
     width: u32,
     height: u32,
 }
@@ -192,7 +199,12 @@ impl HdrState {
         }
         let dir = dirs.files.join("hdr");
         let size = file::read_size(&dir.join(MAP_FILE)).ok();
-        lock(&self.slot).size = size;
+        {
+            let stored_name = size.and_then(|_| name::read(&dir));
+            let mut slot = lock(&self.slot);
+            slot.size = size;
+            slot.name = stored_name;
+        }
         self.selected = size.is_some() && dir.join(SELECTED_FILE).is_file();
         self.dir = Some(dir);
     }
@@ -240,16 +252,25 @@ impl HdrState {
 
     /// A number that changes whenever the lighting map does, without loading anything:
     /// 0 while "HDR Map" is not the chosen lighting, 1 while it is chosen but not loaded
-    /// yet, otherwise the loaded map's address. Lets a cache notice a map change cheaply.
+    /// yet, otherwise a number of 2 or more that each installed map raises. Lets a cache
+    /// notice a map change cheaply, also a new map under the same name.
     #[must_use]
     pub fn identity(&self) -> usize {
         if !self.is_selected() {
             return 0;
         }
-        lock(&self.slot)
-            .map
-            .as_ref()
-            .map_or(1, |map| Arc::as_ptr(map) as usize)
+        let slot = lock(&self.slot);
+        if slot.map.is_some() {
+            slot.revision.saturating_add(2)
+        } else {
+            1
+        }
+    }
+
+    /// The file name of the imported map, `None` without a map or without a stored name.
+    #[must_use]
+    pub fn name(&self) -> Option<Arc<str>> {
+        lock(&self.slot).name.clone()
     }
 
     /// The imported map's size in texels, `None` when there is none.
@@ -346,12 +367,26 @@ pub fn prepare(dirs: &AppDirs, file: &PickedFile) -> Result<PreparedHdr, String>
     let dir = dirs.files.join("hdr");
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("The HDR folder could not be created: {error}."))?;
-    file::write(&dir.join(MAP_FILE), width, height, &texels)?;
+    // Without its name first: a name on disk is never that of another map.
+    let previous = name::read(&dir);
+    name::remove(&dir).map_err(|error| format!("The HDR map could not be saved: {error}."))?;
+    if let Err(message) = file::write(&dir.join(MAP_FILE), width, height, &texels) {
+        // The stored map is still the earlier one, so it keeps its name.
+        if let Some(previous) = &previous {
+            name::keep(&dir, previous);
+        }
+        return Err(message);
+    }
+    let map_name = name::shown(&file.display_name);
+    if let Some(map_name) = &map_name {
+        name::keep(&dir, map_name);
+    }
     // The active map is always built from the stored texels, so a fresh import and a
     // reload after a restart light the stone identically.
     let map = build_map(width, height, texels)?;
     Ok(PreparedHdr {
         map: Arc::new(map),
+        name: map_name,
         width,
         height,
     })
@@ -368,6 +403,8 @@ pub fn install(state: &mut AppState, prepared: PreparedHdr) -> String {
     {
         let mut slot = lock(&state.hdr.slot);
         slot.map = Some(prepared.map);
+        slot.name = prepared.name;
+        slot.revision = slot.revision.saturating_add(1);
         slot.size = Some((prepared.width, prepared.height));
         slot.loaded = true;
     }
@@ -395,17 +432,18 @@ pub fn clear(state: &mut AppState) {
     let dirs = state.platform().app_dirs().clone();
     state.hdr.attach(&dirs);
     let dir = dirs.files.join("hdr");
-    for name in [MAP_FILE, SELECTED_FILE] {
-        if let Err(error) = std::fs::remove_file(dir.join(name))
+    for file_name in [MAP_FILE, name::NAME_FILE, SELECTED_FILE] {
+        if let Err(error) = std::fs::remove_file(dir.join(file_name))
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(%error, name, "an HDR file could not be removed");
+            tracing::warn!(%error, name = file_name, "an HDR file could not be removed");
         }
     }
     {
         let mut slot = lock(&state.hdr.slot);
         slot.map = None;
         slot.size = None;
+        slot.name = None;
         // Nothing left to load; a later import sets the slot itself.
         slot.loaded = true;
     }

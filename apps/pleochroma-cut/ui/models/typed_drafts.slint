@@ -1,0 +1,16 @@
+// Text typed into a field and not entered yet, kept by an id that outlives the field, so that an
+// action can apply it. The store and the order of its owners are Rust's
+// (`gui::editor::callbacks::tier_actions::typed_drafts`); only the main window has one.
+export global TypedDrafts {
+    in property <int> revision;               // counted up with every change of the store
+    in-out property <string> kept_open;       // a draft that stays while its field scrolled away
+    callback stage(string, string, string);   // id, typed text, saved text
+    callback commit(string, bool) -> bool;    // id, try a refused text again; true: nothing left
+    callback discard(string);
+    callback follow(string, string);          // id, saved text: a later value ends the draft
+    callback settle() -> int;                 // the codes of `Settled`
+    callback settle_removed();                // a field went away with the keyboard in it
+    callback discard_all();
+    pure callback text(string, string, int) -> string;
+    pure callback problem(string, int) -> string;
+}

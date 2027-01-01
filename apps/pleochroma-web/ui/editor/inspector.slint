@@ -1,15 +1,17 @@
 import { Button, ScrollView } from "std-widgets.slint";
 import { Theme } from "../components/theme.slint";
 import { SectionHeader } from "../components/section_header.slint";
-import { AppModel } from "../models/app_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
 import { InspectorModel } from "inspector_model.slint";
+import { DockModel } from "dock_model.slint";
 import { TierFormTab } from "inspector_tier.slint";
 import { ConcaveFormTab } from "inspector_concave.slint";
 import { PreformTab } from "inspector_preform.slint";
+import { StoneTab } from "stone_tab.slint";
 import { OptimizeTab } from "optimize_tab.slint";
 import { ScheduleTab } from "inspector_schedule.slint";
 import { HistoryTab } from "inspector_history.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 component TabPill inherits Rectangle {
     in property <string> label;
@@ -21,18 +23,23 @@ component TabPill inherits Rectangle {
     in property <bool> highlighted: false;
     callback clicked();
 
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: !root.locked;
+    accessible-description: press.said;
+    accessible-action-default => {
+        if !root.locked {
+            root.clicked();
+        }
+    }
+
     height: 26px;
     opacity: root.locked ? 0.4 : 1.0;
-    background: root.active ? Theme.accent-cyan-surface : (touch.has-hover && !root.locked ? Theme.bg-elevated : Theme.bg-input);
+    background: root.active ? Theme.accent-cyan-surface : (press.has_hover ? Theme.bg-elevated : Theme.bg-input);
     border-radius: Theme.radius-sm;
-    border-width: root.highlighted ? 2px : 1px;
-    border-color: (root.active || root.highlighted) ? Theme.accent-cyan : Theme.border-subtle;
+    border-width: press.held || root.highlighted ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : ((root.active || root.highlighted) ? Theme.accent-cyan : Theme.border-subtle);
 
-    touch := TouchArea {
-        enabled: !root.locked;
-        clicked => { root.clicked(); }
-    }
-    if root.locked: Tooltip { text: @markdown("\{GuideModel.locked-hint}"); }
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
@@ -45,22 +52,25 @@ component TabPill inherits Rectangle {
             vertical-alignment: center;
         }
     }
+    press := KitPress {
+        enabled: !root.locked;
+        takes_click: true;
+        reason: GuideModel.locked-hint;
+        pressed => { root.clicked(); }
+    }
 }
 
-// The tier / preform / optimize / schedule / history inspector: a header row with the tab
-// pills, the selected tab's body in a scroll view, and the Tier tab's Save and New buttons
-// (flat or concave) pinned below it. Its state is in `InspectorModel` and `OptimizeModel`;
-// the Design dock places this component.
+// The tier / preform / stone / optimize / cutting instructions / history inspector: a header
+// with the six tab pills (in one row, or two rows of three in a narrow dock), the selected
+// tab's body in a scroll view, and the Tier tab's Save and New
+// buttons (flat or concave) pinned below it. Its state is in `InspectorModel` and
+// `OptimizeModel`; the Design dock places this component.
 export component Inspector inherits Rectangle {
-    // Switching tabs or collapsing removes the focused field without a `has-focus`
-    // change, which would leave `AppModel.text-focus` stuck on and Ctrl+Z dead.
-    property <int> tracked-tab: InspectorModel.tab;
-    property <bool> tracked-collapsed: InspectorModel.collapsed;
-    changed tracked-tab => { AppModel.text-focus = false; }
-    changed tracked-collapsed => { AppModel.text-focus = false; }
-
     // The guided walkthrough outlines the whole inspector on the tier-authoring steps.
     property <bool> highlighted: GuideModel.highlight-target == "inspector_tier";
+
+    // A dock narrower than 500px has no room for the six pills in one row.
+    property <bool> two-rows: DockModel.width < 500px;
 
     background: Theme.bg-darkest;
     border-radius: Theme.radius-sm;
@@ -78,22 +88,36 @@ export component Inspector inherits Rectangle {
             toggled => { InspectorModel.collapsed = !InspectorModel.collapsed; }
         }
 
-        if !InspectorModel.collapsed: HorizontalLayout {
+        if !InspectorModel.collapsed: GridLayout {
             spacing: 4px;
-            TabPill {
+            tier_pill := TabPill {
+                row: 0;
+                col: 0;
                 label: "Tier";
                 active: InspectorModel.tab == 0;
                 locked: !GuideModel.allows-tier-form();
                 clicked => { InspectorModel.tab = 0; }
             }
-            TabPill {
+            preform_pill := TabPill {
+                row: 0;
+                col: 1;
                 label: "Preform";
                 active: InspectorModel.tab == 1;
                 locked: !GuideModel.allows-preform-tab();
                 highlighted: GuideModel.highlight-target == "preform_tab";
                 clicked => { InspectorModel.tab = 1; }
             }
-            TabPill {
+            stone_pill := TabPill {
+                row: 0;
+                col: 2;
+                label: "Stone";
+                active: InspectorModel.tab == 5;
+                highlighted: GuideModel.highlight-target == "stone_tab" && InspectorModel.tab != 5;
+                clicked => { InspectorModel.tab = 5; }
+            }
+            optimize_pill := TabPill {
+                row: root.two-rows ? 1 : 0;
+                col: root.two-rows ? 0 : 3;
                 label: "Optimize";
                 active: InspectorModel.tab == 2;
                 locked: !GuideModel.allows-advanced();
@@ -103,22 +127,25 @@ export component Inspector inherits Rectangle {
                     || (GuideModel.highlight-target == "deep_solve_button" && InspectorModel.tab != 2);
                 clicked => { InspectorModel.tab = 2; }
             }
-            TabPill {
-                label: "Schedule";
+            instructions_pill := TabPill {
+                row: root.two-rows ? 1 : 0;
+                col: root.two-rows ? 1 : 4;
+                label: "Cutting Instructions";
                 active: InspectorModel.tab == 3;
                 clicked => { InspectorModel.tab = 3; }
             }
-            TabPill {
+            history_pill := TabPill {
+                row: root.two-rows ? 1 : 0;
+                col: root.two-rows ? 2 : 5;
                 label: "History";
                 active: InspectorModel.tab == 4;
                 locked: !GuideModel.allows-history();
                 highlighted: GuideModel.highlight-target == "history_tab";
                 clicked => { InspectorModel.tab = 4; }
             }
-            Rectangle { horizontal-stretch: 1; }
         }
 
-        if !InspectorModel.collapsed: ScrollView {
+        if !InspectorModel.collapsed: page_scroll := ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 padding-right: 10px;
@@ -129,7 +156,18 @@ export component Inspector inherits Rectangle {
                 if InspectorModel.tab == 1: PreformTab {}
                 if InspectorModel.tab == 2: OptimizeTab {}
                 if InspectorModel.tab == 3: ScheduleTab {}
-                if InspectorModel.tab == 4: HistoryTab {}
+                if InspectorModel.tab == 4: HistoryTab {
+                    // Keyboard focus on a card below or above the dock's visible part.
+                    reveal_requested(top, height) => {
+                        let on_page = top - page_scroll.absolute-position.y;
+                        if on_page < 0px {
+                            page_scroll.content-y = page_scroll.content-y - on_page;
+                        } else if on_page + height > page_scroll.visible-height {
+                            page_scroll.content-y = page_scroll.content-y - (on_page + height - page_scroll.visible-height);
+                        }
+                    }
+                }
+                if InspectorModel.tab == 5: StoneTab {}
             }
         }
 

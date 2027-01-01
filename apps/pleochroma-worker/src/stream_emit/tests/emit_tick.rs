@@ -134,24 +134,29 @@ fn emit_tick_skips_a_full_scale_preview_when_a_frame_delta_is_also_sent() {
     );
 }
 
-/// Counterpart: a full-scale `PREVIEW` is not redundant under `FinalOnly`, since
-/// `emit_tick` never sends a `FRAME` under that mode (`emit_final` sends the only
-/// `FRAME`, once tracing completes) -- `PREVIEW` is the only progressive image a client
-/// gets meanwhile, and must still go out even at matching resolution.
+/// Under `FinalOnly` a tick sends PROGRESS and no FRAME: the one FRAME of the request is the
+/// final one. This is the contract the `serve` socket tests rely on when they expect PROGRESS
+/// before the single FRAME of a `FinalOnly` request; here it does not depend on how long a
+/// tracer takes. Fails when a tick of a `FinalOnly` request stops reporting progress, or starts
+/// sending the pending delta.
 #[test]
-fn emit_tick_still_sends_a_full_scale_preview_under_final_only() {
+fn emit_tick_under_final_only_sends_progress_and_no_frame() {
     let scene = tiny_scene();
     let pixel_count = scene.width as usize * scene.height as usize;
     let request = RenderRequest {
         intent: pleochroma_net::messages::RequestIntent::Batch,
         request_id: 1,
-        scene: scene.clone(),
+        scene,
         first_sample: 0,
         samples: 8,
-        stream: stream_config_with_preview_at(TransferMode::FinalOnly, scene.width, scene.height),
+        stream: stream_config_with_preview_at(TransferMode::FinalOnly, 2, 2),
     };
-    let state = Arc::new(Mutex::new(shared_state(pixel_count, 4)));
-    let mut emitter = EmitterAccum::from_running_total(vec![Vec3::ONE; pixel_count]);
+    let state = Arc::new(Mutex::new(shared_state_with_pending_frame(
+        pixel_count,
+        4,
+        &vec![Vec3::ONE; pixel_count],
+    )));
+    let mut emitter = EmitterAccum::new(pixel_count);
     let mut emission_count: u32 = 0;
     let mut out = Vec::new();
 
@@ -166,15 +171,18 @@ fn emit_tick_still_sends_a_full_scale_preview_under_final_only() {
 
     let events = decode_events(&out);
     assert!(
-        !events.iter().any(|e| matches!(e, StreamEvent::Frame(_))),
-        "FinalOnly must never send a FRAME from emit_tick: {events:?}"
+        events.iter().any(|e| matches!(e, StreamEvent::Progress(_))),
+        "FinalOnly must still report PROGRESS: {events:?}"
     );
     assert!(
-        events.iter().any(|e| matches!(e, StreamEvent::Preview(_))),
-        "a full-scale PREVIEW is still the only progressive image under FinalOnly and must \
-         not be skipped: {events:?}"
+        !events.iter().any(|e| matches!(e, StreamEvent::Frame(_))),
+        "FinalOnly sends its one FRAME at the end, not on a tick: {events:?}"
     );
 }
+
+// A full-scale `PREVIEW` under `FinalOnly` is a configuration `validate_stream_config` refuses
+// (`validate_stream_config_rejects_a_preview_equal_to_the_scene_under_final_only` in
+// `validate/tests.rs`), so no emitter test pins what happens for it.
 
 /// A genuinely downscaled `PREVIEW` is never skipped even alongside a `FRAME` delta --
 /// only an exact full-scale match is redundant; a smaller image is cheaper and still
@@ -344,9 +352,7 @@ fn emit_tick_swap_leaves_the_emitter_copy_independent_of_the_shared_pending_delt
     // `run_tracer`'s loop does between cadence ticks.
     let second = render_core::trace_samples(&scene, 4, 4, 1);
     {
-        let mut guard = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = crate::blocks::lock::lock(&state);
         guard.pending_delta.add(4, 4, &second);
     }
 
@@ -407,10 +413,7 @@ fn emit_tick_preview_is_gated_by_one_percent_of_the_sample_budget_since_the_last
 
     // Second tick: samples_done advances by only 1 (< the 2-sample threshold) -> the
     // running total is otherwise unchanged, so re-sending would be pure waste.
-    state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .samples_done = 5;
+    crate::blocks::lock::lock(&state).samples_done = 5;
     let mut out = Vec::new();
     emit_tick(
         &mut out,
@@ -429,10 +432,7 @@ fn emit_tick_preview_is_gated_by_one_percent_of_the_sample_budget_since_the_last
 
     // Third tick: cumulative advance from the last WRITTEN preview (samples_done 4)
     // now reaches the 2-sample threshold -> resumes.
-    state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .samples_done = 6;
+    crate::blocks::lock::lock(&state).samples_done = 6;
     let mut out = Vec::new();
     emit_tick(
         &mut out,

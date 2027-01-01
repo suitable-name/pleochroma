@@ -8,20 +8,24 @@
 //! Save, from generated numbers:
 //!
 //! * the plan: a non-convex C-shaped mesh rough (a 20 mm cube with a notch, so the planner keeps
-//!   its mesh and enables Rough Color), two layouts of two library designs, saved through
-//!   [`store::replace_plan`] with the planner's own writer ([`serialize_checked_plan`]);
+//!   its mesh and enables Rough Color), two layouts of two library designs, written by the
+//!   planner's own writer ([`serialize_checked_plan`]) and stored in place of every plan of
+//!   the same name, with what belongs to it;
 //! * the color: an amethyst base zone and a citrine half space, stored through
-//!   `rough_colour::store::save_rough_colour_with_photos` together with a fixed fit report and two
+//!   `rough_colour::store::save_rough_colour_if_unchanged` together with a fixed fit report and two
 //!   small synthetic backlit photos (a soft vignette of one color), as Accept stores them.
 //!
 //! Everything is deterministic; nothing is read from a file. The designs are the first two of the
 //! library that have measured extents (else the first two), so the plan opens against any library.
 
 use super::{
+    clock::current_unix_time,
     convert::CandidateSource,
-    dto::SavedDesignDto,
-    format::{RankedLayout, SerializeInput, design_shape, serialize_checked_plan},
-    naming::current_unix_time,
+    dto::{CURRENT_SCHEMA_VERSION, SavedDesignDto},
+    format::{
+        RankedLayout, SerializeInput, design_shape, payload_version_of, plan_summary,
+        serialize_checked_plan,
+    },
     store,
 };
 use crate::gui::rough_colour::store as colour_store;
@@ -49,7 +53,10 @@ use pleochroma_cut_core::{
         zoned_plan::RoughColour,
     },
 };
-use pleochroma_vault::db::sqlite::Database;
+use pleochroma_vault::{
+    db::sqlite::Database,
+    model::zoning::{PoseWrite, StonePoseChoiceRow},
+};
 use std::sync::{Mutex, PoisonError};
 
 /// The name of the seeded plan, as the Saved Plans list shows it.
@@ -120,11 +127,14 @@ const PHOTO_SCALE: f64 = 100.0;
 /// Writes the plan and its color into the library database at `database_path` and returns the
 /// plan's name. The app must not be running on that file. A plan of the same name is replaced.
 ///
+/// `poses` are the color wizard's poses of the stones of the first layout; none is stored when
+/// all are 0.
+///
 /// # Errors
 ///
 /// The database cannot be opened, the library has no design, or a write fails; the sentence says
 /// which.
-pub fn seed_rough_color_plan(database_path: &str) -> Result<String, String> {
+pub fn seed_rough_color_plan(database_path: &str, poses: &[u8]) -> Result<String, String> {
     let database = Database::new(Some(database_path))
         .map_err(|e| format!("cannot open {database_path}: {e:#}"))?;
     let designs = pick_designs(&database)?;
@@ -169,19 +179,148 @@ pub fn seed_rough_color_plan(database_path: &str) -> Result<String, String> {
         designs: &designs.records,
         layouts: &ranked,
     })?;
-    let plan_id = store::replace_plan(&database, PLAN_NAME, &text)?;
+    let guard = database.lock().unwrap_or_else(PoisonError::into_inner);
+    let plan_id = store_seeded(&guard, &text, created)?;
+    drop(guard);
 
+    let guard = database.lock().unwrap_or_else(PoisonError::into_inner);
+    write_color(&guard, plan_id, created)?;
+    write_poses(&guard, plan_id, poses)?;
+    drop(guard);
+    Ok(PLAN_NAME.to_owned())
+}
+
+/// Stores one checked mesh layout with six real designs for the Fit View legend overflow.
+///
+/// # Errors
+///
+/// The library cannot be opened, lacks six designs, or cannot store the validated plan.
+pub fn seed_legend_plan(database_path: &str, name: &str) -> Result<(), String> {
+    let database = Database::new(Some(database_path)).map_err(|why| why.to_string())?;
+    let ids = database.all_entry_ids().map_err(|why| why.to_string())?;
+    let ids: [i64; 6] = ids.get(..6).and_then(|ids| ids.try_into().ok())
+        .ok_or("the legend plan needs six distinct library designs")?;
+    let designs = records_for(&database, &ids)?;
+    let model = c_shape_model()?;
+    let volume = model.measure().map_err(|why| format!("the seeded rough has no volume: {why:?}"))?.volume_mm3;
+    let settings = PlanSettings {
+        max_designs: 6,
+        max_stones: 6,
+        kerf_mm: KERF_MM,
+        allowance_mm: ALLOWANCE_MM,
+        skin_mm: 0.0,
+        min_width_mm: 1.0,
+        specific_gravity: built_in_specific_gravity(MATERIAL)
+            .map_or(2.65, |gravity| gravity.representative),
+    };
+    let layout = legend_layout(ids, volume, settings.specific_gravity);
+    let database = Mutex::new(database);
+    let library_id = store::library_stamp(&database);
+    let created = current_unix_time();
+    let text = serialize_checked_plan(&SerializeInput {
+        name,
+        created_at: created,
+        library_id,
+        model: &model,
+        material_name: MATERIAL,
+        weighed_ct: None,
+        settings: &settings,
+        candidate_source: CandidateSource::Library,
+        designs: &designs,
+        layouts: &[RankedLayout { rank: 1, layout: &layout }],
+    })?;
+    let version = payload_version_of(&text).unwrap_or(CURRENT_SCHEMA_VERSION);
+    database.lock().unwrap_or_else(PoisonError::into_inner)
+        .save_rough_plan(name, version, &text, &plan_summary(&text), created)
+        .map(|_| ()).map_err(|why| format!("cannot store the legend plan: {why:#}"))
+}
+
+fn legend_layout(ids: [i64; 6], volume: f64, gravity: f64) -> RoughLayout {
+    // All pieces lie in the solid left slab of the C-shaped rough. A kerf separates each pair.
+    let width = 5.0;
+    let pitch = width + KERF_MM;
+    let positions = [0.0, pitch].into_iter().flat_map(|y| {
+        [0.0, pitch, 2.0 * pitch].map(|z| [0.0, y, z])
+    });
+    let stones = ids.into_iter().zip(positions)
+        .map(|(id, origin)| stone(id, origin, [width; 3], gravity)).collect();
+    let slab = SlabCut {
+        thickness_mm: width,
+        bars: vec![BarCut { width_mm: width, pieces_mm: vec![width; 3] }],
+    };
+    layout(stones, vec![slab.clone(), slab], volume)
+}
+
+/// Stores `text` as the plan [`PLAN_NAME`] after deleting every plan of that name with what
+/// belongs to it; returns the new id.
+fn store_seeded(database: &Database, text: &str, created: i64) -> Result<i64, String> {
+    let failed = |e: String| format!("cannot store the seeded plan: {e}");
+    let version = payload_version_of(text).unwrap_or(CURRENT_SCHEMA_VERSION);
+    let named = database
+        .saved_rough_plan_ids_named(PLAN_NAME)
+        .map_err(|e| failed(format!("{e:#}")))?;
+    for id in named {
+        database
+            .delete_saved_rough_plan_with_children(id)
+            .map_err(|e| failed(format!("{e:#}")))?;
+    }
+    database
+        .save_rough_plan(PLAN_NAME, version, text, &plan_summary(text), created)
+        .map_err(|e| failed(format!("{e:#}")))
+}
+
+/// Stores the seeded rough color and its photos on the saved plan `plan_id` of the library at
+/// `database_path`, as the wizard's Accept does.
+///
+/// # Errors
+///
+/// The database cannot be opened or a write fails; the sentence says which.
+pub fn store_color_of(database_path: &str, plan_id: i64) -> Result<(), String> {
+    let database = Database::new(Some(database_path))
+        .map_err(|e| format!("cannot open {database_path}: {e:#}"))?;
+    write_color(&database, plan_id, current_unix_time())
+}
+
+/// The seeded rough color and its photos, written on plan `plan_id`.
+fn write_color(database: &Database, plan_id: i64, created: i64) -> Result<(), String> {
     let colour = rough_colour(created)?;
     let photos: Vec<(u32, ResampledImage)> = PHOTO_VIEWS
         .iter()
-        .map(|&view| (view, backlit_photo(view)))
-        .collect();
+        .map(|&view| backlit_photo(view).map(|photo| (view, photo)))
+        .collect::<Result<_, _>>()?;
     let views: Vec<(u32, &ResampledImage)> =
         photos.iter().map(|(view, image)| (*view, image)).collect();
-    let guard = database.lock().unwrap_or_else(PoisonError::into_inner);
-    colour_store::save_rough_colour_with_photos(&guard, plan_id, &colour, &views)
-        .map_err(|e| format!("cannot store the rough color of the seeded plan: {e:#}"))?;
-    Ok(PLAN_NAME.to_owned())
+    let expected = database
+        .colour_revision(plan_id)
+        .map_err(|e| format!("cannot read the seeded plan: {e:#}"))?;
+    colour_store::save_rough_colour_if_unchanged(database, plan_id, &colour, &views, &expected)
+        .map_err(|e| format!("cannot store the rough color of the seeded plan: {e:#}"))?
+        .ok_or_else(|| "the seeded plan changed while its color was stored".to_owned())?;
+    Ok(())
+}
+
+/// Stores `poses` as the color wizard's poses of the stones of the first layout.
+fn write_poses(database: &Database, plan_id: i64, poses: &[u8]) -> Result<(), String> {
+    if poses.iter().all(|&pose| pose == 0) {
+        return Ok(());
+    }
+    let choices: Vec<StonePoseChoiceRow> = (0_u32..)
+        .zip(poses)
+        .map(|(stone_index, &pose)| StonePoseChoiceRow {
+            layout_index: 0,
+            stone_index,
+            pose,
+        })
+        .collect();
+    let failed = |e: anyhow::Error| format!("cannot store the poses of the seeded plan: {e:#}");
+    let revision = database.pose_revision(plan_id).map_err(failed)?;
+    let written = database
+        .set_stone_pose_choices_if_unchanged(plan_id, &revision, &choices, true, &|| true)
+        .map_err(failed)?;
+    if written != PoseWrite::Stored {
+        return Err("the seeded plan changed while its poses were stored".to_owned());
+    }
+    Ok(())
 }
 
 /// The designs the seeded layouts use.
@@ -214,11 +353,16 @@ fn pick_designs(database: &Database) -> Result<Designs, String> {
     if second != first {
         distinct.push(second);
     }
+    Ok(Designs { ids: [first, second], records: records_for(database, &distinct)? })
+}
+
+fn records_for(database: &Database, ids: &[i64]) -> Result<Vec<SavedDesignDto>, String> {
+    let extents = database.solid_extents_for(ids)
+        .map_err(|e| format!("cannot read the design measurements: {e:#}"))?;
     let titles = database
-        .entry_titles_for(&distinct)
+        .entry_titles_for(ids)
         .map_err(|e| format!("cannot read the design titles: {e:#}"))?;
-    let records = distinct
-        .iter()
+    Ok(ids.iter()
         .map(|&entry_id| {
             let shape = extents
                 .get(&entry_id)
@@ -235,11 +379,7 @@ fn pick_designs(database: &Database) -> Result<Designs, String> {
                 extents_version: shape.extents_version,
             }
         })
-        .collect();
-    Ok(Designs {
-        ids: [first, second],
-        records,
-    })
+        .collect())
 }
 
 /// The C-shaped mesh rough, imported with `import_mesh` as the planner imports a mesh file.
@@ -349,7 +489,7 @@ fn rough_colour(created: i64) -> Result<RoughColour, String> {
         .map_err(|e| format!("the seeded rough color cannot be stored: {e}"))
 }
 
-/// One predicted face-up colour of the fit report.
+/// One predicted face-up color of the fit report.
 const fn prediction(zone: usize, size_mm: f64, illuminant: Illuminant) -> ZonePrediction {
     let lab = if zone == 0 {
         [48.0, 24.0, -26.0]
@@ -454,12 +594,13 @@ fn fixed_fit(zoned: &ZonedAbsorption) -> ColourFit {
         residual_rms: 1.1,
         suggest_zoning: false,
         warnings: Vec::new(),
+        setup: None,
     }
 }
 
 /// A small synthetic backlit photo of the stone: one violet color with a soft vignette, a little
 /// different for every `view`, valid everywhere.
-fn backlit_photo(view: u32) -> ResampledImage {
+fn backlit_photo(view: u32) -> Result<ResampledImage, String> {
     let shade = (-0.04_f32).mul_add(view as f32, 1.0);
     let mut values = Vec::with_capacity(PHOTO_WIDTH * PHOTO_HEIGHT);
     for y in 0..PHOTO_HEIGHT {
@@ -475,7 +616,9 @@ fn backlit_photo(view: u32) -> ResampledImage {
         }
     }
     let count = PHOTO_WIDTH * PHOTO_HEIGHT;
-    ResampledImage {
+    let mask = PixelMask::new(PHOTO_WIDTH, PHOTO_HEIGHT)
+        .map_err(|e| format!("cannot make the mask of the seeded photo: {e}"))?;
+    Ok(ResampledImage {
         grid: WorkingGrid {
             width: PHOTO_WIDTH,
             height: PHOTO_HEIGHT,
@@ -485,6 +628,6 @@ fn backlit_photo(view: u32) -> ResampledImage {
         values,
         variance: vec![[1e-4; 3]; count],
         coverage: vec![1.0; count],
-        mask: PixelMask::new(PHOTO_WIDTH, PHOTO_HEIGHT),
-    }
+        mask,
+    })
 }

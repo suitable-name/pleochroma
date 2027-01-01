@@ -55,6 +55,9 @@ impl StoredTierFrosting {
                     // A facet list that names nothing frosts nothing.
                     (!facets.is_empty()).then_some(Self { tier, facets })
                 }
+                // A kind of frosting a newer format crate adds: the stored form cannot hold
+                // it, so it is left out rather than guessed as a whole-tier frosting.
+                _ => None,
             }
         });
         normalised(rows.collect())

@@ -1,0 +1,21 @@
+import { Palette } from "std-widgets.slint";
+
+// The content of a tooltip: `Tooltip { TooltipText { text: @markdown("..."); } }`.
+//
+// A `Tooltip` with a plain `text` is as wide as its longest line, so a sentence or two runs over
+// the window's edge. This text wraps at 480px instead; a line break written in it stays. The frame
+// around it is the style's own.
+export component TooltipText inherits VerticalLayout {
+    in property <styled-text> text;
+
+    padding-left: 9px;
+    padding-right: 9px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+
+    StyledText {
+        max-width: 480px;
+        text: root.text;
+        default-color: Palette.foreground;
+    }
+}

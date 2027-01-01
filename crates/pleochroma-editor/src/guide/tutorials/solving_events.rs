@@ -3,14 +3,14 @@
 //! Most of what these lessons check can be read from the design (a tier moved, the material
 //! changed, a retarget or a sweep applied) or from the solve verdict. The rest happens only on
 //! screen: the Solve button was pressed, the auto-solve list was changed, the verdict list was
-//! opened, a Deep Solve ran, a result list appeared, a snapshot was taken, a comparison opened.
+//! opened, a Deep Solve ran, a result list appeared, a Baseline was set, a comparison opened.
 //! The desktop reports each of those once, by name, through `GuideModel.event` (a Slint call or
 //! `gui::tutorial_events::raise`), at the place the action succeeds; a step then waits for the
 //! name with `Goal::Event`.
 //!
 //! Every name here is listed in [`ALL`], which `catalog::EVENTS` includes, so a step that waits
 //! for a name nobody reports fails the registry test. The place that reports each one is named
-//! in its doc line, and the desktop's `tests/guide_highlights_solving.rs` checks that every name
+//! in its doc line, and the desktop's `tests/rules/guide_hooks.rs` checks that every name
 //! has a call site.
 
 /// The Solve button was pressed (or F5): the solve ran, or a background solve was started.
@@ -33,8 +33,8 @@ pub const VERDICT_OPENED: &str = "verdict_opened";
 /// A Deep Solve run started (`callbacks/solve_actions/deep_solve_run.rs`).
 pub const DEEP_SOLVE_STARTED: &str = "deep_solve_started";
 
-/// A Deep Solve run ended and its verdict is on screen
-/// (`callbacks/solve_actions/deep_solve_run.rs`).
+/// A Deep Solve run completed and its verdict is on screen. A cancelled or failed run raises
+/// nothing (`callbacks/solve_actions/deep_solve_run.rs`).
 pub const DEEP_SOLVE_FINISHED: &str = "deep_solve_finished";
 
 /// An entry of the Optimize tab's Objective list was chosen (`optimize_panel/mod.rs`).
@@ -43,9 +43,23 @@ pub const OPTIMIZE_PRESET_CHOSEN: &str = "optimize_preset_chosen";
 /// The Optimize tab's angle ranges were opened (`optimize_panel/mod.rs`).
 pub const OPTIMIZE_RANGES_OPENED: &str = "optimize_ranges_opened";
 
-/// An Optimize run finished on the current design and its result is shown; not raised for a stale
-/// result (`callbacks/solve_actions/optimize_outcome.rs`).
+/// An Optimize run finished with a change the cutter can apply.
+///
+/// Not raised for a stale result or one that changes no tier: the lesson's next steps read and
+/// apply a result, so they are only reached with one to apply. Raised by the desktop in
+/// `callbacks/solve_actions/optimize_outcome.rs` and by the browser in `optimize::show_outcome`.
 pub const OPTIMIZE_FINISHED: &str = "optimize_finished";
+
+/// The event a finished run of the current design reports: [`OPTIMIZE_FINISHED`] only when it
+/// leaves a change to apply.
+#[must_use]
+pub const fn optimize_run_event(can_apply: bool) -> Option<&'static str> {
+    if can_apply {
+        Some(OPTIMIZE_FINISHED)
+    } else {
+        None
+    }
+}
 
 /// A "Look at This Design" sensing of the Paths mode landed and its result is shown: the weakness
 /// rows, or the line that says none was found. Not raised for a stale result.
@@ -74,9 +88,6 @@ pub const PATHS_APPLIED: &str = "paths_applied";
 /// A row of the Optimize tab's candidate list was clicked (`optimize_panel/mod.rs`).
 pub const OPTIMIZE_CANDIDATE_PICKED: &str = "optimize_candidate_picked";
 
-/// The History tab's Variants view was opened (`editor_inspector/history_tab.slint`).
-pub const VARIANTS_OPENED: &str = "variants_opened";
-
 /// A variant was saved (`variants/actions.rs`).
 pub const VARIANT_SAVED: &str = "variant_saved";
 
@@ -86,11 +97,13 @@ pub const VARIANTS_COMPARED: &str = "variants_compared";
 
 /// A Baseline was set: the design as it is now became the Baseline.
 ///
-/// Raised by Set Baseline on the command bar, Set as Baseline in the figures strip, or Set as
-/// Baseline on a trial. The name keeps its "snapshot" spelling (`gui/editor/baseline/mod.rs`).
+/// Raised by Set as Baseline in the command bar's Baseline menu, Set as Baseline in the figures
+/// strip, or Set as Baseline on a trial. The name keeps its "snapshot" spelling
+/// (`gui/editor/baseline/mod.rs`).
 pub const SNAPSHOT_TAKEN: &str = "snapshot_taken";
 
-/// The Compare to Baseline table opened (`callbacks/retarget_actions/snapshot.rs`).
+/// The Compare to Baseline table opened (Compare... in the command bar's Baseline menu;
+/// `callbacks/retarget_actions/snapshot.rs`).
 pub const COMPARE_OPENED: &str = "compare_opened";
 
 /// The visual compare window opened, from the Baseline table, the Retarget dialog, the Optimize
@@ -101,12 +114,17 @@ pub const COMPARE_WINDOW_OPENED: &str = "compare_window_opened";
 /// the Baseline (`raw_text/mod.rs`).
 pub const RAW_TEXT_DIFF_SHOWN: &str = "raw_text_diff_shown";
 
-/// A Two Tiers angle sweep finished and its heat map is on screen
-/// (`gui/editor/sweep/control2d.rs`).
+/// A Two Tiers angle sweep finished and its heat map is on screen.
+///
+/// Reported by the desktop's sweep dialog (`gui/editor/sweep/control2d.rs`) and the browser's
+/// (`apps/pleochroma-web/src/editor/sweep/two_tier.rs`).
 pub const TWO_TIER_SWEEP_RUN: &str = "two_tier_sweep_run";
 
-/// The pair of angles picked on the heat map was made the angles of the two tiers, with Use These
-/// Angles (`gui/editor/sweep/control2d.rs`).
+/// The pair of angles picked on the heat map was made the angles of the two tiers, with Use
+/// These Angles.
+///
+/// Reported by the desktop's sweep dialog (`gui/editor/sweep/control2d.rs`) and the browser's
+/// (`apps/pleochroma-web/src/editor/sweep/two_tier.rs`).
 pub const TWO_TIER_APPLIED: &str = "two_tier_applied";
 
 /// The design was kept as a trial with Keep as Trial, or with Ctrl+Shift+K
@@ -115,12 +133,6 @@ pub const TRIAL_KEPT: &str = "trial_kept";
 
 /// A trial's design was restored with Restore (`gui/editor/trials/actions.rs`).
 pub const TRIAL_RESTORED: &str = "trial_restored";
-
-/// The History tab's Trials view was opened (`editor_inspector/trials_view.slint`).
-pub const TRIALS_VIEW_OPENED: &str = "trials_view_opened";
-
-/// The Optimize tab's Tune view was opened (`gui/editor/tune_panel/actions.rs`).
-pub const TUNE_OPENED: &str = "tune_opened";
 
 /// A tier's angle was nudged in the Tune view (`gui/editor/tune_panel/actions.rs`).
 pub const TUNE_NUDGED: &str = "tune_nudged";
@@ -144,7 +156,6 @@ pub const ALL: &[&str] = &[
     PATHS_PREVIEWED,
     PATHS_APPLIED,
     OPTIMIZE_CANDIDATE_PICKED,
-    VARIANTS_OPENED,
     VARIANT_SAVED,
     VARIANTS_COMPARED,
     SNAPSHOT_TAKEN,
@@ -155,8 +166,6 @@ pub const ALL: &[&str] = &[
     TWO_TIER_APPLIED,
     TRIAL_KEPT,
     TRIAL_RESTORED,
-    TRIALS_VIEW_OPENED,
-    TUNE_OPENED,
     TUNE_NUDGED,
     TUNE_ACCEPTED,
 ];

@@ -16,7 +16,7 @@ pub const LOOK_GUARD: LookGuard = LookGuard::DEFAULT;
 /// the analysis carries no authored design or the stone has no measurable look.
 #[must_use]
 pub fn look_baseline(original: &StoneAnalysis) -> Option<LookBaseline> {
-    let design = original.authored.as_deref()?;
+    let design = original.authored()?;
     LookBaseline::measure_solved(design, &original.solved)
 }
 
@@ -24,7 +24,7 @@ pub fn look_baseline(original: &StoneAnalysis) -> Option<LookBaseline> {
 /// carries no authored design, it has another number of tiers, or the stone does not close.
 #[must_use]
 pub fn look_report(baseline: &LookBaseline, candidate: &StoneAnalysis) -> Option<LookReport> {
-    let design = candidate.authored.as_deref()?;
+    let design = candidate.authored()?;
     baseline.report_for_solved(&LOOK_GUARD, design, &candidate.solved)
 }
 
@@ -60,8 +60,7 @@ pub fn look_warning(report: &LookReport, names: &[String]) -> Option<String> {
 #[must_use]
 pub fn look_warning_for(report: &LookReport, original: &StoneAnalysis) -> Option<String> {
     let names = original
-        .authored
-        .as_deref()
+        .authored()
         .map_or_else(Vec::new, tier_display_names);
     look_warning(report, &names)
 }
@@ -109,11 +108,11 @@ mod tests {
     fn a_changed_share_and_swapped_rows_are_named_and_the_depth_is_not() {
         assert_eq!(
             look_warning(&report(2.0, 0), &names()).as_deref(),
-            Some("The design's look changes (P1: share -40 %).")
+            Some("The design's look changes (P1: share \u{2212}40 %).")
         );
         let both = look_warning(&report(2.0, 1), &names()).expect("a changed look");
         assert!(both.contains("Rows reordered: C1 and C2"), "{both}");
-        assert!(both.contains("P1: share -40 %"), "{both}");
+        assert!(both.contains("P1: share \u{2212}40 %"), "{both}");
         assert!(!both.contains("Pavilion"), "{both}");
     }
 }

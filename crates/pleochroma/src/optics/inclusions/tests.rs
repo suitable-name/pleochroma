@@ -10,7 +10,10 @@ use super::{
     spec::{DEFAULT_DENSITY, InclusionSpec, Sheen, SilkColor, density_factor},
     spectral::{snap_exponent, spectral_factor},
 };
-use crate::optics::{birefringence::alpha_axis_from_turn, materials::GemMaterial};
+use crate::{
+    cast::f32_to_usize,
+    optics::{birefringence::alpha_axis_from_turn, materials::GemMaterial},
+};
 use glam::Vec3;
 use std::f32::consts::PI;
 
@@ -288,10 +291,6 @@ fn a_zoned_material_scatters_off_its_inclusions() {
 }
 
 #[test]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "test arithmetic written as the formula"
-)]
 fn sheen_and_color_change_the_lobe_and_the_exponent() {
     let mut sapphire = builtin("Sapphire");
     sapphire.c_axis = Vec3::Y;
@@ -301,7 +300,8 @@ fn sheen_and_color_change_the_lobe_and_the_exponent() {
     soft.color = Some(SilkColor::Grey);
     let soft = soft.resolve(&sapphire, None).expect("soft");
     let (b, s) = (base.set.families()[0], soft.set.families()[0]);
-    assert!((s.lobe - 2.0 * b.lobe).abs() < 1e-6);
+    let doubled = 2.0 * b.lobe;
+    assert!((s.lobe - doubled).abs() < 1e-6);
     assert_eq!((b.p, s.p), (2, 0));
 }
 
@@ -406,16 +406,13 @@ fn the_frame_is_right_handed_and_orthonormal() {
 
 /// The sphere integral of `pdf` around `axis`, on a grid in `(s, phi)` with the substitution
 /// `s = 1 - 2 r^2` that removes a `1/r` singularity at the pole `s = 1`.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "test arithmetic written as the formula"
-)]
 fn sphere_integral(axis: Vec3, pdf: impl Fn(Vec3) -> f32, n_r: usize, n_phi: usize) -> f64 {
     let (e1, e2) = perpendicular_basis(axis);
     let mut total = 0.0f64;
     for i in 0..n_r {
         let r = (i as f32 + 0.5) / n_r as f32;
-        let s = 1.0 - 2.0 * r * r;
+        let drop = 2.0 * r * r;
+        let s = 1.0 - drop;
         let radial = s.mul_add(-s, 1.0).max(0.0).sqrt();
         let weight = 4.0 * r / n_r as f32 * (2.0 * PI / n_phi as f32);
         for j in 0..n_phi {
@@ -498,12 +495,6 @@ fn an_ideal_needle_cone_conserves_the_axial_component() {
 
 /// A histogram of sampled `s` and `phi` against the analytic densities.
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::manual_midpoint,
-    reason = "histogram bins are small non-negative indices; the bin formula is written out"
-)]
 fn needle_samples_follow_the_evaluated_density() {
     let t = unit_vec(0.1, 1.0, 0.2);
     let w_i = unit_vec(0.8, 0.3, -0.4);
@@ -521,11 +512,12 @@ fn needle_samples_follow_the_evaluated_density() {
     for _ in 0..n {
         let w_o = needle_sample(w_i, t, beta, rho, rng.next(), rng.next());
         let s = w_o.dot(t);
-        let bin = (((s + 1.0) * 0.5 * bins_s as f32) as usize).min(bins_s - 1);
+        let unit_s = f32::midpoint(s, 1.0);
+        let bin = f32_to_usize(unit_s * bins_s as f32).min(bins_s - 1);
         hist_s[bin] += 1;
         let perp = w_o - t * s;
         let phi = perp.dot(e_v).atan2(perp.dot(e_u));
-        let bin = (((phi + PI) / (2.0 * PI) * bins_phi as f32) as usize).min(bins_phi - 1);
+        let bin = f32_to_usize((phi + PI) / (2.0 * PI) * bins_phi as f32).min(bins_phi - 1);
         hist_phi[bin] += 1;
     }
     // Expected mass per bin by fine numerical integration of the evaluated densities.
@@ -548,15 +540,14 @@ fn needle_samples_follow_the_evaluated_density() {
     assert!(chi2_phi < 3.0, "phi histogram chi2 per bin {chi2_phi}");
 }
 
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "test arithmetic written as the formula"
-)]
 fn integrate(a: f32, b: f32, f: impl Fn(f32) -> f32) -> f64 {
     let steps = 400;
     let h = (b - a) / steps as f32;
     (0..steps)
-        .map(|i| f64::from(f(a + (i as f32 + 0.5) * h)) * f64::from(h))
+        .map(|i| {
+            let offset = (i as f32 + 0.5) * h;
+            f64::from(f(a + offset)) * f64::from(h)
+        })
         .sum()
 }
 
@@ -579,21 +570,22 @@ fn chi_square(hist: &[u32], n: usize, expected_mass: impl Fn(usize) -> f64) -> f
 /// the limit of a thin cone. The finite logistic blur breaks it by a relative amount of order
 /// the blur times the lobe's sine slope, so it is checked at a small scale.
 #[test]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "test arithmetic written as the formula"
-)]
 fn the_needle_phase_is_nearly_reciprocal_for_a_thin_cone() {
     let t = unit_vec(0.0, 1.0, 0.0);
     let (beta, rho) = (0.004, 0.4);
     let w_i = unit_vec(0.8, 0.2, 0.3);
     let xi = w_i.dot(t);
     for k in -2..=2 {
-        let s = xi + k as f32 * beta;
-        let radial = (1.0 - s * s).sqrt();
+        let offset = k as f32 * beta;
+        let s = xi + offset;
+        let s_sq = s * s;
+        let radial = (1.0 - s_sq).sqrt();
         let (e1, e2) = perpendicular_basis(t);
         let w_o = t * s + (e1 * 0.6 + e2 * 0.8) * radial;
-        let sigma = |w: Vec3| (1.0 - w.dot(t).powi(2)).sqrt();
+        let sigma = |w: Vec3| {
+            let cos_sq = w.dot(t).powi(2);
+            (1.0 - cos_sq).sqrt()
+        };
         let forward = sigma(w_i) * needle_pdf(w_i, t, beta, rho, w_o);
         let backward = sigma(-w_o) * needle_pdf(-w_o, t, beta, rho, -w_i);
         assert!(
@@ -621,11 +613,6 @@ fn the_platelet_pdf_is_normalised() {
 
 /// The flake tilt of platelet samples follows GGX: `tan^2 / (alpha^2 + tan^2)` is uniform.
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "histogram bins are small non-negative indices"
-)]
 fn platelet_samples_follow_the_ggx_distribution() {
     let m = unit_vec(0.2, 1.0, 0.1);
     let w_i = unit_vec(0.7, 0.4, -0.3);
@@ -640,7 +627,7 @@ fn platelet_samples_follow_the_ggx_distribution() {
         let cos_m = h.dot(m).abs();
         let tan2 = cos_m.mul_add(-cos_m, 1.0) / (cos_m * cos_m);
         let u = tan2 / alpha.mul_add(alpha, tan2);
-        hist[((u * bins as f32) as usize).min(bins - 1)] += 1;
+        hist[f32_to_usize(u * bins as f32).min(bins - 1)] += 1;
     }
     let chi2 = chi_square(&hist, n, |_| 1.0 / bins as f64);
     assert!(chi2 < 3.0, "chi2 per bin {chi2}");

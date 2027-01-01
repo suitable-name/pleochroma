@@ -6,7 +6,7 @@
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/zoisite/Zoisite2292_blue_c.asc; downloaded 2026-10-19; wavelengths sorted ascending, duplicate wavelengths dropped, values unchanged
 # caltech_header: Zoisite, Arusha, grr2292, blue | 3.150 mm, E\\c =short U-V b
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech
-# note: data 211-1124 nm; baseline 0.096 at 1020 nm. Fitted 2026-10-19 for the Tanzanite built-in beta ray (see its entry in crates/pleochroma/src/optics/materials/tanzanite_through_cubic_zirconia.rs)
+# note: data 211-1124 nm; baseline 0.096 at 1020 nm. Fitted 2026-10-19 for the Tanzanite built-in beta ray (see its entry in crates/pleochroma/src/optics/materials/tanzanite_through_cubic_zirconia.rs). Beta points at 295.03/295.33/295.62 nm give A = 0.4191/1.2575/0.3523. Raw ultraviolet spike retained; origin and detector behavior unresolved, outside the visible fit interval.
 lambda_nm,A
 210.57,0.3013
 210.86,0.4617

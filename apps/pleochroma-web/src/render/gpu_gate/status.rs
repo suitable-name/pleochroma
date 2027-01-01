@@ -19,11 +19,7 @@ use crate::{AppModel, RenderModel, app::Ctx};
 /// The CPU render-Worker count: the pool's, or what it would start when it is not up yet.
 fn cpu_workers(pool: Option<&WorkerPool>) -> u32 {
     pool.map_or_else(
-        || {
-            render_worker_count(
-                web_sys::window().map_or(1.0, |window| window.navigator().hardware_concurrency()),
-            )
-        },
+        || render_worker_count(crate::platform::page::hardware_concurrency()),
         |pool| pool.render().worker_count(),
     )
 }
@@ -38,9 +34,9 @@ pub(super) fn texts(ctx: &Ctx, pool: Option<&WorkerPool>) -> Option<(String, Str
             && pool.is_some_and(|pool| pool.render().is_gpu_admitted());
         let unavailable = GATE.with(|gate| {
             let gate = gate.borrow();
-            if gate.no_webgpu {
+            if gate.limits.no_webgpu {
                 Some("this browser has no WebGPU".to_owned())
-            } else if gate.blocked_at_start {
+            } else if gate.limits.blocked_at_start {
                 Some(
                     "the previous GPU startup was lost; forget its test result to retry".to_owned(),
                 )
@@ -80,7 +76,7 @@ pub(super) fn texts(ctx: &Ctx, pool: Option<&WorkerPool>) -> Option<(String, Str
     let detail = model.get_gpu_status_text().to_string();
     let (adapter, no_webgpu) = GATE.with(|gate| {
         let g = gate.borrow();
-        (g.adapter_name.clone(), g.no_webgpu)
+        (g.adapter_name.clone(), g.limits.no_webgpu)
     });
     // The scene's verdict resolves its material, so it is only asked when it matters.
     let (admitted, scene_reason) = match pool {

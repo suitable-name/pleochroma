@@ -8,37 +8,46 @@
 //!
 //! A local video renders on the GPU adapter and CPU that the live viewport also uses
 //! (`render::render_frame_rgba`), so it follows the same rule as a still-image export:
-//! the app runs one GPU program at a time. The caller increments
-//! `RenderContext::export_active_count` before [`spawn`] (`mod.rs::start_video_run`), and
-//! [`finish_video_export`] is the one place that decrements it. It runs on every terminal
-//! path ([`report_cancelled`], [`report_failure`], [`report_done`]) and after a caught
-//! panic in [`spawn`], so the viewport cannot stay paused once the video ends.
+//! the app runs one GPU program at a time. The run holds a `LiveViewHold`, which
+//! `direct.rs::start_video_run` takes before [`spawn`]. The thread owns it and drops it when
+//! the run ends, also after a panic and when the thread cannot start, so the viewport
+//! cannot stay paused once the video ends.
 //!
-//! A `RemoteOnly` video claims no pause ([`pauses_viewport`]). It traces nothing locally,
+//! A `RemoteOnly` video holds none ([`pauses_viewport`]). It traces nothing locally,
 //! so the viewport stays usable for the whole video.
 
+use crate::gui::messages::MessageKind;
 use super::{
-    encode,
-    frames::{self, FrameReporter, FramesOutcome},
-    metrics, params,
+    encode::{self, EncodeOutcome, Mp4Support, mp4_support},
+    finish::{KeptFrames, encode_outcome_message, settle_frames},
+    frames::{self, FrameProgress, FrameReporter, FramesOutcome},
+    metrics,
+    ownership::VideoFolder,
+    params,
 };
 use crate::{
     ActivityModel, MainWindow, TiltModel, TiltVideoExportModel,
     bridge::{
-        export_thread::{RemoteSelection, SceneSnapshot},
-        render_thread::RenderContext,
+        export_thread::{RemoteSelection, RenderTaps, SceneSnapshot},
+        solve_note::with_solve_note,
     },
-    gui::progress_eta::{EtaEstimator, format_eta},
+    gui::{
+        background::guarded,
+        live_view_hold::LiveViewHold,
+        progress_eta::{EtaEstimator, PercentSteps, format_eta},
+    },
     settings::LocalComputeTarget,
 };
 use pleochroma::{
     color::ColorSpace,
-    renderer::{accel::PathCacheSettings, accel_beam::BeamSettings, adaptive::AdaptiveSettings},
+    renderer::{accel::PathCacheSettings, adaptive::AdaptiveSettings},
 };
+use pleochroma_render_jobs::JobStage;
 use slint::ComponentHandle;
 use std::{
+    io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -46,7 +55,7 @@ use std::{
 ///
 /// Every field is `Send`, the same bar as `bridge::export_thread::spawn_export`'s request
 /// state. Render jobs build the same request (`gui::render_jobs::convert`) and run it through
-/// [`frames::render_frames`].
+/// [`frames::render_frames_tapped`].
 pub struct VideoExportRequest {
     pub scene: SceneSnapshot,
     /// The sweep axes in play order (indices into `PROFILE_AZIMUTHS_DEG`), never empty.
@@ -78,177 +87,362 @@ pub struct VideoExportRequest {
     /// "Path Cache": each frame shades its stone from cached light paths. `persist` is
     /// "Keep Path Cache for This Video". `None` is the plain render.
     pub path_cache: Option<PathCacheSettings>,
-    /// "Beam Tracing (Faceted Stones)": each frame beam-traces its eligible stone. `None`
-    /// is the plain render.
-    pub beam: Option<BeamSettings>,
 }
 
 impl VideoExportRequest {
-    /// Every frame of the video, in order.
+    /// The frames of the video and which of them repeat a picture.
     #[must_use]
-    pub fn poses(&self) -> Vec<params::FramePose> {
-        params::frame_poses(&self.axes, self.start_deg, self.end_deg, self.step_deg)
+    pub fn plan(&self) -> params::FramePlan {
+        params::FramePlan::of(&self.axes, self.start_deg, self.end_deg, self.step_deg)
     }
+}
+
+/// Claims a free folder for a video of this run only and puts its path into `request`.
+///
+/// A video of the dialog cannot be continued, so its folder keeps no bookkeeping.
+///
+/// # Errors
+///
+/// The sentence for the cutter; `request` keeps the wanted path then.
+fn claim(request: &mut VideoExportRequest) -> Result<VideoFolder, String> {
+    let folder = VideoFolder::for_one_run(&request.out_dir).map_err(|error| {
+        format!(
+            "Could not claim the video folder {}: {error}",
+            request.out_dir.display()
+        )
+    })?;
+    request.out_dir = folder.root().to_path_buf();
+    Ok(folder)
 }
 
 /// Spawns the background render loop for `request`, without blocking the UI thread.
 ///
-/// `cancel` is checked between frames, not mid-frame: a frame already runs in parallel
-/// across the local lanes and the remote worker, so stopping partway would waste it.
+/// The thread claims the folder first ([`claim`]); `request.out_dir` is the wanted place.
+///
+/// `cancel` is read before each frame, inside it (between samples, tiles and remote answers)
+/// and by the encoder. A stopped frame is not written.
 ///
 /// `activity_id` is the `crate::ActivityModel` id registered for this run. Every exit
-/// path finishes it, and each frame reports its progress to it. `render_ctx` is used only
-/// to resume the live viewport when the run ends (see the module doc). The caller has
-/// already incremented `export_active_count`.
+/// path finishes it, and each frame reports its progress to it. `hold` is the run's pause of
+/// the live viewport (see the module doc).
 pub(super) fn spawn(
     ui_weak: slint::Weak<MainWindow>,
-    render_ctx: Arc<Mutex<RenderContext>>,
+    hold: Option<LiveViewHold>,
     request: VideoExportRequest,
     cancel: Arc<AtomicBool>,
     activity_id: i32,
 ) {
-    let pausing = pauses_viewport(&request);
-    std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(&ui_weak, &render_ctx, &request, &cancel, activity_id);
-        }));
-        if let Err(payload) = result {
-            // `run`'s exit paths decrement `export_active_count` themselves. After a
-            // caught panic none of them ran, so `report_failure` does it here.
-            let message = panic_message(&*payload);
-            report_failure(
-                &ui_weak,
-                &render_ctx,
-                pausing,
-                &format!("Video export failed unexpectedly: {message}"),
-                activity_id,
-            );
+    let ui_refused = ui_weak.clone();
+    // The thread takes the request, and a refused start still has to name the place.
+    let wanted = request.out_dir.clone();
+    let started = crate::gui::thread_start::start_thread("tilt-video-export", move || {
+        let _writing = crate::gui::export_run::writing();
+        let mut request = request;
+        let mut claimed = None;
+        let mut reporter = SlintFrameReporter {
+            ui_weak: ui_weak.clone(),
+            activity_id,
+            eta: EtaEstimator::default(),
+            work: None,
+            lost_light: false,
+            status: StatusLine::default(),
+            percent: PercentSteps::default(),
+        };
+        // The pause ends here, before the end of the run is reported.
+        let end = run_held(hold, || match claim(&mut request) {
+            Ok(folder) => {
+                let folder = claimed.insert(folder);
+                produce(&request, folder, &cancel, &mut reporter, mp4_support)
+            }
+            Err(message) => RunEnd::Failed {
+                message,
+                frames_done: 0,
+            },
+        })
+        .unwrap_or_else(|text| RunEnd::Failed {
+            message: format!("Video export failed unexpectedly: {text}"),
+            // How far the work came is not known: count what is there.
+            frames_done: claimed
+                .as_ref()
+                .map_or(0, |folder| existing_png_count(folder.root())),
+        });
+        // Before the report, so that the folder is finished when the message appears. A
+        // folder that was not claimed has nothing to give back.
+        if let Some(folder) = claimed {
+            finish_run(&end, folder);
         }
+        report_end(&ui_weak, &request.out_dir, &end, reporter.lost_light, activity_id);
     });
-}
-
-/// Turns a `catch_unwind` payload into text, the same way
-/// `gui::batch::preview::engine::panic_message` and `bridge::export_thread::spawn_export`
-/// do.
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_string())
-}
-
-/// Decrements `export_active_count`, resuming the live viewport. The only place that
-/// decrements it; every terminal path calls it.
-///
-/// `pausing` is [`pauses_viewport`] for this run. A `RemoteOnly` video never incremented
-/// the count, so it must not decrement it either.
-fn finish_video_export(render_ctx: &Arc<Mutex<RenderContext>>, pausing: bool) {
-    if pausing {
-        RenderContext::lock(render_ctx).export_active_count -= 1;
+    if let Err(error) = started {
+        // The same end as a failed run: the running flag and the activity go back. The hold
+        // was dropped with the closure.
+        let end = RunEnd::Failed {
+            message: crate::gui::thread_start::refusal_sentence(
+                "The video export could not start",
+                &error,
+            ),
+            frames_done: 0,
+        };
+        report_end(&ui_refused, &wanted, &end, false, activity_id);
     }
 }
 
-/// Whether `request`'s run holds the live-viewport pause: false only under `RemoteOnly`,
-/// which traces nothing on this computer. `mod.rs::start_video_run` increments
-/// `export_active_count` exactly when this is true, and [`finish_video_export`]
-/// decrements it exactly when this is true.
+/// Runs `work` and gives `hold` back afterwards, also when `work` panics.
+///
+/// # Errors
+///
+/// The text of the panic of `work`.
+fn run_held<T>(hold: Option<LiveViewHold>, work: impl FnOnce() -> T) -> Result<T, String> {
+    let ended = guarded("tilt-video-export", work);
+    drop(hold);
+    ended
+}
+
+/// Whether `request`'s run pauses the live viewport: false only under `RemoteOnly`,
+/// which traces nothing on this computer. `direct.rs::start_video_run` takes a
+/// `LiveViewHold` exactly when this is true.
 pub(super) const fn pauses_viewport(request: &VideoExportRequest) -> bool {
     request.remote.compute_target.pauses_live_viewport()
 }
 
-fn run(
-    ui_weak: &slint::Weak<MainWindow>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    request: &VideoExportRequest,
-    cancel: &AtomicBool,
-    activity_id: i32,
-) {
-    let digits = params::frame_number_digits(request.total_frames);
-    let pausing = pauses_viewport(request);
-    let frame_paths = match render_all_frames(ui_weak, request, cancel, activity_id) {
-        FramesOutcome::Done(paths) => paths,
-        FramesOutcome::Cancelled { .. } => {
-            report_cancelled(ui_weak, render_ctx, pausing, activity_id);
-            return;
-        }
-        FramesOutcome::Failed { message, .. } => {
-            report_failure(ui_weak, render_ctx, pausing, &message, activity_id);
-            return;
-        }
-    };
+/// What a cancelled run did with the frames it had rendered.
+#[derive(Debug, PartialEq, Eq)]
+enum FramesLeft {
+    /// No frame had been rendered.
+    None,
+    /// This many frames were removed.
+    Deleted(usize),
+    /// This many frames are in the folder, because the cutter asked to keep them.
+    Kept(usize),
+    /// The frames could not be removed.
+    NotDeleted { count: usize, error: String },
+}
 
-    let outcome = encode::encode(
-        &request.out_dir,
-        &frame_paths,
-        digits,
-        request.fps,
-        &request.out_name,
+/// Deals with the `done` frames of a cancelled run.
+///
+/// `discard` removes them; it is asked only when there are frames and they are not kept.
+fn frames_left(done: usize, keep: bool, discard: impl FnOnce() -> io::Result<()>) -> FramesLeft {
+    if done == 0 {
+        return FramesLeft::None;
+    }
+    if keep {
+        return FramesLeft::Kept(done);
+    }
+    match discard() {
+        Ok(()) => FramesLeft::Deleted(done),
+        Err(error) => FramesLeft::NotDeleted {
+            count: done,
+            error: error.to_string(),
+        },
+    }
+}
+
+/// Gives the folder of a run back, however the run ended.
+///
+/// The diagnostic legend stays when it describes a video or frames that are there; the marker
+/// goes, and the folder too when nothing is left in it.
+fn finish_run(end: &RunEnd, folder: VideoFolder) {
+    let keep_legend = !matches!(
+        end,
+        RunEnd::Cancelled {
+            left: FramesLeft::None | FramesLeft::Deleted(_)
+        }
     );
-    if !request.keep_frames
-        && matches!(
-            outcome,
-            encode::EncodeOutcome::Mp4(_) | encode::EncodeOutcome::Gif { .. }
-        )
-    {
-        for path in &frame_paths {
-            let _ = std::fs::remove_file(path);
+    let root = folder.root().to_path_buf();
+    if let Err(error) = folder.release(keep_legend) {
+        tracing::warn!(
+            "Could not give back the video folder {}: {error}",
+            root.display()
+        );
+    }
+}
+
+/// The number of frame pictures in `folder`; 0 when it cannot be read.
+fn existing_png_count(folder: &Path) -> usize {
+    std::fs::read_dir(folder).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                name.to_str().is_some_and(|name| {
+                    name.starts_with("frame_")
+                        && Path::new(name).extension().is_some_and(|ext| ext == "png")
+                })
+            })
+            .count()
+    })
+}
+
+/// The sentence about how a video in `folder` ended.
+fn end_text(end: &RunEnd, folder: &Path) -> String {
+    match end {
+        RunEnd::Finished { outcome, kept } => {
+            encode_outcome_message(outcome, kept.as_ref(), folder).1
+        }
+        RunEnd::Cancelled { left } => cancelled_text(left, folder),
+        RunEnd::Failed {
+            message,
+            frames_done: 0,
+        } => message.clone(),
+        RunEnd::Failed { message, .. } => {
+            // The messages of the frame loop end without a full stop.
+            let stop = if message.ends_with(['.', '!', '?']) {
+                ""
+            } else {
+                "."
+            };
+            format!(
+                "{message}{stop} The frames rendered so far are in {}.",
+                folder.display()
+            )
         }
     }
-    report_done(
-        ui_weak,
-        render_ctx,
-        pausing,
-        &request.out_dir,
-        &outcome,
-        activity_id,
-    );
 }
 
-/// Renders every frame of `request`'s sweep through [`frames::render_frames`].
-///
-/// Progress goes to the dialog and the status strip through a [`SlintFrameReporter`].
-/// Every frame is rendered: a direct export always starts a fresh folder. The compute
-/// setup is described on `frames::render_frames`.
-fn render_all_frames(
-    ui_weak: &slint::Weak<MainWindow>,
+/// The sentence about a cancelled video and its frames.
+fn cancelled_text(left: &FramesLeft, folder: &Path) -> String {
+    const CANCELLED: &str = "Video export cancelled.";
+    let folder = folder.display();
+    match left {
+        FramesLeft::None => CANCELLED.to_owned(),
+        FramesLeft::Deleted(1) => format!("{CANCELLED} Its 1 frame was deleted."),
+        FramesLeft::Deleted(count) => format!("{CANCELLED} Its {count} frames were deleted."),
+        FramesLeft::Kept(1) => format!("{CANCELLED} Its 1 frame is in {folder}."),
+        FramesLeft::Kept(count) => format!("{CANCELLED} Its {count} frames are in {folder}."),
+        FramesLeft::NotDeleted { count: 1, error } => format!(
+            "{CANCELLED} Its 1 frame could not be deleted and is in {folder}: {error}"
+        ),
+        FramesLeft::NotDeleted { count, error } => format!(
+            "{CANCELLED} Its {count} frames could not be deleted and are in {folder}: {error}"
+        ),
+    }
+}
+
+/// How a direct export ended.
+#[derive(Debug)]
+enum RunEnd {
+    /// `outcome` is an MP4 or a GIF; `kept` the frames that stay beside it.
+    Finished {
+        outcome: EncodeOutcome,
+        kept: Option<KeptFrames>,
+    },
+    /// The cutter stopped it; `left` says what became of the frames.
+    Cancelled { left: FramesLeft },
+    /// `message` says why, with `frames_done` frames on disk that it does not name itself.
+    Failed { message: String, frames_done: usize },
+}
+
+/// A [`FrameReporter`] that is also told about the encode of the finished frames.
+trait VideoReporter: FrameReporter {
+    /// The share (0..=1) of the frames that are encoded.
+    fn encode_progress(&mut self, share: f32);
+}
+
+/// Renders and encodes `request` into `folder`, and says how it ended.
+fn produce(
     request: &VideoExportRequest,
+    folder: &VideoFolder,
     cancel: &AtomicBool,
-    activity_id: i32,
-) -> FramesOutcome {
-    // Time-remaining estimator, fed once per completed frame (`frames_done / frames_total`).
-    // Fresh for each call: a new run's render rate says nothing about the last one. See
-    // `gui::progress_eta` for why it is a rolling regression.
-    let mut reporter = SlintFrameReporter {
-        ui_weak: ui_weak.clone(),
-        activity_id,
-        eta: EtaEstimator::default(),
-        work: None,
+    reporter: &mut impl VideoReporter,
+    support: fn() -> Mp4Support,
+) -> RunEnd {
+    let plan = request.plan();
+    let (owned, existing) = match folder.frames("direct", &plan) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return RunEnd::Failed {
+                message: format!("Could not prepare the video frames: {error}"),
+                frames_done: 0,
+            };
+        }
     };
-    frames::render_frames(request, false, cancel, &mut reporter)
-}
-
-/// What a tilt view (the hover preview) of `scene` leaves out.
-///
-/// One sentence per effect: the hover preview does not draw the stone shadow or the tray
-/// reflection. `None` when nothing is left out. Tilt videos draw both and use no note.
-pub(in crate::gui) fn tilt_views_note(scene: &SceneSnapshot) -> Option<String> {
-    omitted_effects_note(
-        scene.stone_shadow_enabled(),
-        scene.tray_reflection_applies(),
+    // This direct run is the only run that can own this token, and starts with no frames.
+    let outcome = frames::render_frames_tapped(
+        request,
+        &owned,
+        existing,
+        &RenderTaps::default(),
+        cancel,
+        reporter,
+    );
+    let frame_paths = match outcome {
+        FramesOutcome::Done(paths) => paths,
+        FramesOutcome::Cancelled { frames_done } => {
+            let left = frames_left(frames_done, request.keep_frames, || {
+                owned.discard(&numbered_frames(owned.dir(), request.total_frames))
+            });
+            return RunEnd::Cancelled { left };
+        }
+        FramesOutcome::Failed {
+            message,
+            frames_done,
+        } => {
+            return RunEnd::Failed {
+                message,
+                frames_done,
+            };
+        }
+    };
+    let job = encode::EncodeJob {
+        out_dir: folder.root(),
+        frame_paths: &frame_paths,
+        fps: request.fps,
+        size: (request.width, request.height),
+        color_space: request.color_space,
+        out_name: &request.out_name,
+    };
+    let encoded = encode::encode(&job, cancel, support, &mut |share| {
+        reporter.encode_progress(share);
+    });
+    end_of_encode(
+        encoded,
+        (frame_paths.len(), owned.dir()),
+        request.keep_frames,
+        || owned.discard(&numbered_frames(owned.dir(), request.total_frames)),
+        |outcome| settle_frames(&owned, &job, outcome, request.keep_frames, &plan),
     )
 }
 
-/// The sentences of [`tilt_views_note`] for the effects that are on, joined by a space.
-fn omitted_effects_note(stone_shadow: bool, tray_reflection: bool) -> Option<String> {
-    let mut sentences = Vec::new();
-    if stone_shadow {
-        sentences.push("Tilt views do not show the stone shadow yet.");
+/// The numbered path of every frame of a video of `total` frames in `dir`.
+fn numbered_frames(dir: &Path, total: usize) -> Vec<PathBuf> {
+    (0..total)
+        .map(|index| frames::frame_path(dir, index, total))
+        .collect()
+}
+
+/// The end of a run whose encoder answered `outcome`.
+///
+/// `count` frames lie in `dir`. After a cancel `discard` deletes them unless they are kept.
+/// Every other outcome is settled by `settle` (see [`settle_frames`]).
+fn end_of_encode(
+    outcome: EncodeOutcome,
+    (count, dir): (usize, &Path),
+    keep: bool,
+    discard: impl FnOnce() -> io::Result<()>,
+    settle: impl FnOnce(&EncodeOutcome) -> Result<Option<KeptFrames>, String>,
+) -> RunEnd {
+    if matches!(outcome, EncodeOutcome::Cancelled) {
+        return RunEnd::Cancelled {
+            left: frames_left(count, keep, discard),
+        };
     }
-    if tray_reflection {
-        sentences.push("Tilt views don't show the tray reflection.");
+    let kept = match settle(&outcome) {
+        Ok(kept) => kept,
+        Err(message) => {
+            return RunEnd::Failed {
+                message,
+                frames_done: 0,
+            };
+        }
+    };
+    // The sentence names the folder of the frames itself.
+    if matches!(outcome, EncodeOutcome::FramesOnly { .. }) {
+        return RunEnd::Failed {
+            message: encode_outcome_message(&outcome, kept.as_ref(), dir).1,
+            frames_done: 0,
+        };
     }
-    (!sentences.is_empty()).then(|| sentences.join(" "))
+    RunEnd::Finished { outcome, kept }
 }
 
 /// Writes frame progress into `TiltVideoExportModel` and the status strip's `ActivityChip`.
@@ -259,16 +453,57 @@ struct SlintFrameReporter {
     /// Rendering work done as of the next saved frame (`FrameReporter::work_done`). Copied
     /// frames cost nothing, so the estimate follows this, not the frame count.
     work: Option<f64>,
+    /// Whether a frame reported light lost to a failed field solve: the finished video's
+    /// message says so again, since it replaces the progress note.
+    lost_light: bool,
+    /// The line under the video's bar.
+    status: StatusLine,
+    /// The encode is posted once for each whole percent.
+    percent: PercentSteps,
+}
+
+/// The line under the video's bar: the stage, else the last note, else "Rendering...".
+#[derive(Default)]
+struct StatusLine {
+    last_note: Option<String>,
+    shown: String,
+}
+
+impl StatusLine {
+    /// The text to write, only when it differs from what is shown.
+    fn next(&mut self, stage: Option<JobStage>, note: Option<String>) -> Option<String> {
+        if note.is_some() {
+            self.last_note = note;
+        }
+        let text = stage
+            .map(JobStage::text)
+            .or_else(|| self.last_note.clone())
+            .unwrap_or_else(|| "Rendering...".to_owned());
+        if text == self.shown {
+            return None;
+        }
+        self.shown.clone_from(&text);
+        Some(text)
+    }
+}
+
+/// The finished video's message, with the solve note when a frame lost light.
+fn done_message(message: String, lost_light: bool) -> String {
+    with_solve_note(Some(message.into()), lost_light)
+        .unwrap_or_default()
+        .into_owned()
 }
 
 impl FrameReporter for SlintFrameReporter {
-    fn frame_progress(&mut self, index: usize, total: usize, fraction: f32, note: Option<String>) {
+    fn frame_progress(&mut self, progress: FrameProgress) {
+        self.lost_light |= progress.lost_light;
+        let status = self.status.next(progress.stage, progress.note);
         report_frame_progress(
             &self.ui_weak,
-            index,
-            total,
-            fraction,
-            note,
+            progress.index,
+            progress.total,
+            progress.fraction,
+            status,
             self.activity_id,
         );
     }
@@ -291,6 +526,31 @@ impl FrameReporter for SlintFrameReporter {
     fn work_done(&mut self, fraction: f64) {
         self.work = Some(fraction);
     }
+}
+
+impl VideoReporter for SlintFrameReporter {
+    fn encode_progress(&mut self, share: f32) {
+        let Some(share) = self.percent.step(share) else {
+            return;
+        };
+        let activity_id = self.activity_id;
+        let _ = self
+            .ui_weak
+            .upgrade_in_event_loop(move |ui| show_encoding(&ui, share, activity_id));
+    }
+}
+
+/// Shows that `share` of the finished frames is encoded.
+///
+/// It goes to the video section and to the activity `activity_id`.
+fn show_encoding(ui: &MainWindow, share: f32, activity_id: i32) {
+    let model = ui.global::<TiltVideoExportModel>();
+    model.set_encoding(true);
+    model.set_progress(share);
+    model.set_eta_text(String::new().into());
+    model.set_status_message("Encoding the video...".into());
+    ui.global::<ActivityModel>()
+        .invoke_progress_external(activity_id, share);
 }
 
 /// Reports one completed frame: its counter, its time, and the status strip's fraction.
@@ -327,15 +587,14 @@ fn report_progress(
 /// The fraction is blended with the `frame_index` frames already done, so the bar advances
 /// through a frame instead of jumping at frame boundaries.
 ///
-/// A remote-lane `note` (a worker declined, dropped a chunk, or was paused after repeated
-/// failures) goes to the status message, as the still-image export does with
-/// `ExportProgress::note`.
+/// `status`, when the line changed, goes to the status message: the line is the stage, else the
+/// last note ([`StatusLine`]).
 fn report_frame_progress(
     ui_weak: &slint::Weak<MainWindow>,
     frame_index: usize,
     total_frames: usize,
     frame_fraction: f32,
-    note: Option<String>,
+    status: Option<String>,
     activity_id: i32,
 ) {
     let overall_fraction = (frame_index as f32 + frame_fraction) / (total_frames.max(1) as f32);
@@ -343,223 +602,95 @@ fn report_frame_progress(
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
         let model = ui.global::<TiltVideoExportModel>();
         model.set_progress(overall_fraction);
-        if let Some(note) = note {
-            model.set_status_message(note.into());
+        if let Some(status) = status {
+            model.set_status_message(status.into());
         }
         ui.global::<ActivityModel>()
             .invoke_progress_external(activity_id, overall_fraction);
     });
 }
 
-fn report_cancelled(
-    ui_weak: &slint::Weak<MainWindow>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    pausing: bool,
-    activity_id: i32,
-) {
-    finish_video_export(render_ctx, pausing);
-    let ui_weak = ui_weak.clone();
-    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-        let model = ui.global::<TiltVideoExportModel>();
-        model.set_is_exporting(false);
-        model.set_has_error(false);
-        model.set_status_message("Video export cancelled.".into());
-        model.set_eta_text(String::new().into());
-        // Run in the background, nothing on screen would say so.
-        if !ui.global::<TiltModel>().get_dialog_open() {
-            crate::gui::show_toast(&ui, "Video export cancelled.", "info");
+/// What the window shows when a run has ended.
+struct EndReport {
+    /// The status line and the toast.
+    text: String,
+    /// The kind of the toast.
+    toast: MessageKind,
+    /// The section shows the text as an error.
+    failed: bool,
+    /// The bar is full.
+    finished: bool,
+    /// The toast is shown only while the dialog is closed.
+    only_when_closed: bool,
+}
+
+/// The report of `end` for a video in `folder`.
+///
+/// `lost_light` says that a frame lost light to a failed field solve.
+fn end_report(end: &RunEnd, folder: &Path, lost_light: bool) -> EndReport {
+    let text = end_text(end, folder);
+    match end {
+        RunEnd::Finished { outcome, .. } => {
+            EndReport {
+                text: done_message(text, lost_light),
+                toast: if matches!(outcome, EncodeOutcome::Mp4 { .. }) {
+                    MessageKind::Success
+                } else {
+                    MessageKind::Info
+                },
+                failed: false,
+                finished: true,
+                only_when_closed: false,
+            }
         }
-        ui.global::<ActivityModel>()
-            .invoke_finish_external(activity_id);
-    });
+        // In the dialog the status line says it; run in the background, nothing on screen would.
+        RunEnd::Cancelled { .. } => EndReport {
+            text,
+            toast: MessageKind::Info,
+            failed: false,
+            finished: false,
+            only_when_closed: true,
+        },
+        RunEnd::Failed { .. } => EndReport {
+            text,
+            toast: MessageKind::Error,
+            failed: true,
+            finished: false,
+            only_when_closed: false,
+        },
+    }
 }
 
-fn report_failure(
-    ui_weak: &slint::Weak<MainWindow>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    pausing: bool,
-    message: &str,
-    activity_id: i32,
-) {
-    finish_video_export(render_ctx, pausing);
-    let message = message.to_string();
-    let ui_weak = ui_weak.clone();
-    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-        let model = ui.global::<TiltVideoExportModel>();
-        model.set_is_exporting(false);
-        model.set_has_error(true);
-        // A toast too: the dialog may be closed, and the error stays until dismissed.
-        crate::gui::show_toast(&ui, &message, "error");
-        model.set_status_message(message.into());
-        model.set_eta_text(String::new().into());
-        ui.global::<ActivityModel>()
-            .invoke_finish_external(activity_id);
-    });
-}
-
-fn report_done(
-    ui_weak: &slint::Weak<MainWindow>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    pausing: bool,
-    out_dir: &Path,
-    outcome: &encode::EncodeOutcome,
-    activity_id: i32,
-) {
-    finish_video_export(render_ctx, pausing);
-    let (_, message) = frames::encode_outcome_message(outcome, out_dir);
-    let toast_kind = if matches!(outcome, encode::EncodeOutcome::Mp4(_)) {
-        "success"
-    } else {
-        "info"
-    };
-    let ui_weak = ui_weak.clone();
-    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-        let model = ui.global::<TiltVideoExportModel>();
-        model.set_is_exporting(false);
-        model.set_has_error(false);
+/// Puts `report` into the video section and ends the activity `activity_id`.
+fn show_end(ui: &MainWindow, report: &EndReport, activity_id: i32) {
+    let model = ui.global::<TiltVideoExportModel>();
+    model.set_is_exporting(false);
+    model.set_encoding(false);
+    model.set_has_error(report.failed);
+    if report.finished {
         model.set_progress(1.0);
-        // A toast too: the popup may be closed (run in the background).
-        crate::gui::show_toast(&ui, &message, toast_kind);
-        model.set_status_message(message.into());
-        model.set_eta_text(String::new().into());
-        ui.global::<ActivityModel>()
-            .invoke_finish_external(activity_id);
-    });
+    }
+    // A toast too: the dialog may be closed (run in the background).
+    if !report.only_when_closed || !ui.global::<TiltModel>().get_dialog_open() {
+        crate::gui::show_toast(ui, &report.text, report.toast);
+    }
+    model.set_status_message(report.text.as_str().into());
+    model.set_eta_text(String::new().into());
+    ui.global::<ActivityModel>()
+        .invoke_finish_external(activity_id);
+}
+
+/// Hands the end of a run to the window thread.
+fn report_end(
+    ui_weak: &slint::Weak<MainWindow>,
+    folder: &Path,
+    end: &RunEnd,
+    lost_light: bool,
+    activity_id: i32,
+) {
+    let report = end_report(end, folder, lost_light);
+    let _ = ui_weak.upgrade_in_event_loop(move |ui| show_end(&ui, &report, activity_id));
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{super::render, *};
-    use crate::bridge::export_thread::AccumulationCarry;
-    use pleochroma::renderer::gpu_backend::GpuBackend;
-
-    fn test_config() -> render::VideoComputeConfig {
-        render::VideoComputeConfig {
-            remote: RemoteSelection::local_only(),
-            local_compute: LocalComputeTarget::Cpu,
-        }
-    }
-
-    /// What a tilt view leaves out is named once per effect, the shadow first, and nothing is
-    /// said when nothing is left out.
-    #[test]
-    fn the_tilt_note_names_each_omitted_effect_and_is_silent_without_one() {
-        assert_eq!(omitted_effects_note(false, false), None);
-        assert_eq!(
-            omitted_effects_note(true, false).as_deref(),
-            Some("Tilt views do not show the stone shadow yet.")
-        );
-        assert_eq!(
-            omitted_effects_note(false, true).as_deref(),
-            Some("Tilt views don't show the tray reflection.")
-        );
-        assert_eq!(
-            omitted_effects_note(true, true).as_deref(),
-            Some(
-                "Tilt views do not show the stone shadow yet. \
-                 Tilt views don't show the tray reflection."
-            )
-        );
-    }
-
-    /// The note reads the scene's effective effects: a plain scene says nothing, a glossy tray
-    /// and a shadow each add their sentence.
-    #[test]
-    fn the_tilt_note_follows_the_scenes_effective_effects() {
-        let capture = |ctx: RenderContext| {
-            SceneSnapshot::capture(&Mutex::new(ctx)).expect("Diamond resolves")
-        };
-        assert_eq!(tilt_views_note(&capture(RenderContext::default())), None);
-        let both = capture(RenderContext {
-            stone_shadow: true,
-            tray_reflection: 0.04,
-            ..RenderContext::default()
-        });
-        assert_eq!(
-            tilt_views_note(&both).as_deref(),
-            Some(
-                "Tilt views do not show the stone shadow yet. \
-                 Tilt views don't show the tray reflection."
-            )
-        );
-    }
-
-    /// A run stopped partway leaves only the frames already written, and no video.
-    ///
-    /// `run` calls `encode::encode` only with the `FramesOutcome::Done` of
-    /// `render_all_frames`; a cancelled sweep returns before encoding. That function needs
-    /// a live `MainWindow`, so this drives the per-frame render and save steps directly and
-    /// checks that no `.mp4` or `.gif` exists beside the frames.
-    #[test]
-    fn a_run_stopped_partway_through_leaves_only_the_frames_already_written_and_no_video() {
-        let scene = SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
-            .expect("Diamond resolves");
-        let total_frames = 3;
-        let dir =
-            std::env::temp_dir().join(format!("tilt_video_cancel_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Only frame 1 of 3 is saved, as after a cancel following the first frame.
-        let path = dir.join(params::frame_file_name(1, total_frames));
-        let config = test_config();
-        let gpu = GpuBackend::disabled();
-        let mut carry = AccumulationCarry::default();
-        let cancel = AtomicBool::new(false);
-        let outcome = render::render_frame_rgba(
-            &scene,
-            8,
-            8,
-            1,
-            0.0,
-            1.5,
-            ColorSpace::Srgb,
-            &config,
-            &gpu,
-            &mut carry,
-            &cancel,
-            |_| {},
-        );
-        let render::FrameOutcome::Rendered(rgba) = outcome else {
-            panic!("expected a rendered frame");
-        };
-        frames::save_png_atomic(&path, 8, 8, &rgba).unwrap();
-
-        let entries: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect();
-        assert_eq!(
-            entries.len(),
-            1,
-            "only the one frame written before the simulated cancel should exist"
-        );
-        assert!(
-            entries
-                .iter()
-                .all(|e| e.path().extension().and_then(|ext| ext.to_str()) != Some("mp4")),
-            "no .mp4 must exist for a run that stopped before encoding was ever reached"
-        );
-        assert!(
-            entries
-                .iter()
-                .all(|e| e.path().extension().and_then(|ext| ext.to_str()) != Some("gif")),
-            "no .gif must exist for a run that stopped before encoding was ever reached"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn save_png_round_trips_a_frame_to_disk() {
-        let dir =
-            std::env::temp_dir().join(format!("tilt_video_save_png_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("frame_001.png");
-        let rgba = vec![255u8; 4 * 4 * 4];
-        frames::save_png_atomic(&path, 4, 4, &rgba).unwrap();
-        let decoded = image::open(&path).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (4, 4));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

@@ -7,17 +7,19 @@
 
 use super::{
     super::{
-        OptimizeConfig, OptimizeOptions, OptimizeResult, SearchHooks, ShapeTarget, candidate,
-        free_tier_indices_with, optimize_design_with,
+        ObjectiveFidelity, OptimizeConfig, OptimizeOptions, OptimizeResult, ScoringSetup,
+        SearchHooks, ShapeTarget, candidate, free_tier_indices_with, optimize_design_with,
+        score_finished_design,
     },
     anchored::anchored_options,
     fixtures::{imported_rbc, yield_only_weights},
+    stand_ins::{imported, on_each},
 };
 use crate::design::Design;
 use pleochroma::{
     geometry::{
         meet_solver::MeetConstraint,
-        stone_metrics::{SolidStatus, build_solid_mesh, measure_solid},
+        stone_metrics::{SolidStatus, StoneProportions, build_solid_mesh, measure_solid},
     },
     optics::materials::GemMaterial,
 };
@@ -81,12 +83,17 @@ fn drift(start: (Option<f64>, Option<f64>), design: &Design) -> f64 {
 
 #[test]
 fn a_shape_target_of_none_changes_nothing() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let plain = anchored_options(&design);
+    on_each(imported(), imported_rbc(), check_no_target);
+}
+
+fn check_no_target(design: &Design) {
+    let plain = anchored_options(design);
     assert!(plain.shape_target.is_none());
-    let (table, ratio) = figures_of(&design);
+    let (table, ratio) = figures_of(design);
+    assert!(
+        table.is_some() && ratio.is_some(),
+        "both figures are measured"
+    );
     let zero_weight = OptimizeOptions {
         shape_target: Some(ShapeTarget {
             table_percent: table,
@@ -95,8 +102,9 @@ fn a_shape_target_of_none_changes_nothing() {
         }),
         ..plain.clone()
     };
-    let without = run(&design, &plain, 12);
-    let with_zero = run(&design, &zero_weight, 12);
+    let without = run(design, &plain, 12);
+    let with_zero = run(design, &zero_weight, 12);
+    assert!(without.outcome.evaluations > 0, "the run searched");
     assert_eq!(without.outcome, with_zero.outcome);
     assert_eq!(without.mast_changes, with_zero.mast_changes);
     assert_eq!(without.candidates.len(), with_zero.candidates.len());
@@ -141,33 +149,139 @@ fn the_distance_is_zero_on_the_original_and_grows_with_drift() {
     assert_eq!(off.penalty(Some(99.0), Some(9.0)), 0.0);
 }
 
+/// The yield loss, table percent and crown-to-pavilion ratio of `design`, measured from its
+/// solid here: the loss is the share of the preform's volume the stone does not fill.
+fn measured_of(design: &Design) -> (f64, f64, f64) {
+    let solved = design.solve().expect("the design must solve");
+    let planes = design.planes_from_solved(&solved);
+    let metrics = measure_solid(&planes).expect("the design must measure");
+    let preform = measure_solid(&design.preform.planes()).expect("the preform measures");
+    let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+        panic!("the design must close into a solid");
+    };
+    let proportions = StoneProportions::from_solid(&metrics, &mesh, &planes);
+    let crown = proportions.crown_height.expect("a crown height");
+    let depth = proportions.pavilion_depth.expect("a pavilion depth");
+    (
+        100.0 * (1.0 - metrics.volume / preform.volume),
+        proportions.table_percent.expect("a table"),
+        crown / depth,
+    )
+}
+
+/// The relative drift of `now` from `start`: the root of the two squared relative errors.
+fn drift_by_hand(start: (f64, f64, f64), now: (f64, f64, f64)) -> f64 {
+    let table = (now.1 - start.1) / start.1;
+    let ratio = (now.2 - start.2) / start.2;
+    table.hypot(ratio)
+}
+
+/// The production score of `design` under `target`, yield only.
+fn scored_with(design: &Design, target: ShapeTarget) -> f32 {
+    let solved = design.solve().expect("the design must solve");
+    let planes = design.planes_from_solved(&solved);
+    let config = yield_only_config(0);
+    score_finished_design(
+        design,
+        &solved,
+        &planes,
+        &GemMaterial::diamond(),
+        ScoringSetup {
+            weights: &config.weights,
+            fidelity: ObjectiveFidelity::Fast,
+            lighting: config.lighting,
+        },
+        Some(target),
+    )
+    .score
+}
+
+/// The always-on counterpart of the ignored heavy-weight run. The free
+/// run's winner gains yield and drifts; the weight at which the two cancel is worked out from
+/// those measurements. Below it that winner outranks the start, above it the start outranks
+/// it, and a search above it returns another state. It fails when the search ignores the
+/// shape penalty or the penalty is not `weight * 100 * d`.
+#[test]
+fn the_shape_weight_moves_the_winner_across_its_measured_crossover() {
+    let design = imported();
+    let start = measured_of(&design);
+    let target = figures_of(&design);
+    let mut options = anchored_options(&design);
+    let free_run = run(&design, &options, 24);
+    let free_best = free_run.best_candidate().expect("a move gains yield");
+    let winner = with_best_applied(&design, &free_run);
+    let moved = measured_of(&winner);
+    let gain = start.0 - moved.0;
+    let drift_free = drift_by_hand(start, moved);
+    assert!(gain > 0.0, "the zero-weight run gains yield: {gain}");
+    assert!(drift_free > 0.0, "and drifts in doing so");
+    let crossover = gain / (100.0 * drift_free);
+
+    let held = |factor: f64| ShapeTarget {
+        table_percent: target.0,
+        crown_to_pavilion: target.1,
+        weight: pleochroma::cast::f64_to_f32(factor * crossover),
+    };
+    assert!(scored_with(&winner, held(0.5)) < scored_with(&design, held(0.5)));
+    assert!(scored_with(&winner, held(10.0)) > scored_with(&design, held(10.0)));
+
+    options.shape_target = Some(held(0.05));
+    let light_run = run(&design, &options, 24);
+    let light_best = light_run
+        .best_candidate()
+        .expect("a light weight still lets yield win");
+    assert!(light_best.score < scored_with(&design, held(0.05)));
+
+    options.shape_target = Some(held(10.0));
+    let heavy_run = run(&design, &options, 24);
+    let keeps_shape_closer = |result: &OptimizeResult| {
+        let drift = drift_by_hand(start, measured_of(&with_best_applied(&design, result)));
+        (drift < drift_free, drift)
+    };
+    let (closer, drift_heavy) = keeps_shape_closer(&heavy_run);
+    assert!(
+        heavy_run
+            .best_candidate()
+            .is_none_or(|best| best.changes != free_best.changes
+                || best.mast_changes != free_best.mast_changes),
+        "above the crossover the free winner cannot be returned"
+    );
+    assert!(closer, "held {drift_heavy}, free {drift_free}");
+    assert!(
+        !keeps_shape_closer(&free_run).0,
+        "returning the actual unpenalized winner fails the heavy-weight drift check"
+    );
+}
+
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
 fn a_heavy_shape_weight_keeps_the_table_and_ratio_near_the_start() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let start = figures_of(&design);
-    let mut options = anchored_options(&design);
-    options.min_girdle_fraction = Some(0.5);
-    assert_ne!(free_tier_indices_with(&design, &options).len(), 0);
+    on_each(imported(), imported_rbc(), check_heavy_weight);
+}
 
-    let free_run = run(&design, &options, 60);
+fn check_heavy_weight(design: &Design) {
+    let start = figures_of(design);
+    let mut options = anchored_options(design);
+    options.min_girdle_fraction = Some(0.5);
+    assert_ne!(free_tier_indices_with(design, &options).len(), 0);
+
+    let free_run = run(design, &options, 60);
+    assert!(free_run.outcome.evaluations > 0, "the run searched");
     options.shape_target = Some(ShapeTarget {
         table_percent: start.0,
         crown_to_pavilion: start.1,
         weight: 5.0,
     });
-    let held_run = run(&design, &options, 60);
+    let held_run = run(design, &options, 60);
 
-    let drift_none = drift(start, &with_best_applied(&design, &free_run));
-    let drift_shape = drift(start, &with_best_applied(&design, &held_run));
+    let drift_none = drift(start, &with_best_applied(design, &free_run));
+    let drift_shape = drift(start, &with_best_applied(design, &held_run));
     assert!(
         drift_shape <= 0.03,
         "the table size and the ratio must stay within 3 % of the start, drifted {drift_shape}"
     );
     assert!(
-        drift_none >= drift_shape,
-        "the run without the penalty ({drift_none}) must drift at least as far as the held one ({drift_shape})"
+        drift_shape < drift_none,
+        "the penalty must hold the stone closer to the start ({drift_shape}) than the free run does ({drift_none})"
     );
 }

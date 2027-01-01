@@ -197,6 +197,8 @@ mod tests {
         }
     }
 
+    /// The round trip runs through the real writer ([`ConcaveTier::table_cells`]), not a
+    /// copy of the app's writer, so a change of the writer breaks it.
     #[test]
     fn a_tier_at_the_sheets_precision_reads_back_exactly() {
         for tier in crate::design::Design::concave_fixture()

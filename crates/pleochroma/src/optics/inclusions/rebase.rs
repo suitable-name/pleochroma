@@ -92,15 +92,25 @@ mod tests {
     /// Fails without the structure turn: the normal was copied unchanged.
     #[test]
     fn rebasing_turns_a_lamella_normal_and_leaves_an_opal_alone() {
-        use super::super::bragg::BraggStructure;
+        use super::super::bragg::{BraggParams, BraggStructure};
         let from = CrystalFrame::new(Vec3::Y, Some(Vec3::X));
         let to = CrystalFrame::new(Vec3::new(1.0, 1.0, 0.0), Some(Vec3::Z));
         let dir = CrystalDir::Tilted {
             tilt_deg: 79.0,
             turn_deg: 90.0,
         };
-        let structure =
-            |normal: Vec3| BraggStructure::new(7, 0.2, (450.0, 650.0), 0.05, 0.8, 0.5, 0.1, normal);
+        let structure = |normal: Vec3| {
+            BraggStructure::new(BraggParams {
+                seed: 7,
+                cell_size: 0.2,
+                lambda_range_nm: (450.0, 650.0),
+                purity: 0.05,
+                coverage: 0.8,
+                peak_reflectance: 0.5,
+                mosaic: 0.1,
+                normal,
+            })
+        };
         let lamella = from
             .resolve(&families())
             .with_structure(structure(from.direction(dir)))

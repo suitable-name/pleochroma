@@ -16,18 +16,19 @@
 //! into a full-frame buffer using the same `first_pixel`/`stride` convention, so summing
 //! several partitions' scatters reproduces a single unpartitioned trace exactly.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use glam::Vec3;
 
 use crate::{
-    geometry::tool::{StoneGeometry, ToolPrimitive},
+    geometry::tool::{PreparedTools, StoneGeometry, ToolPrimitive},
     optics::{
         fluorescence::Fluorescence,
         raytracer::{
-            FacetFinish, PixelRotations, add_finite_sample, pixel_rotations, sample_draws,
-            surface::{SurfaceScene, merged_facet_finishes},
-            transport::{PreparedMaterial, trace_spectral_ray_prepared},
+            FieldSolveFailures, FrameSolveReport, PixelRotations, StudioLights, add_finite_sample,
+            pixel_rotations, sample_draws,
+            surface::{PreparedSurface, SurfaceScene, compensation::prepare_table_for_policy},
+            transport::{
+                PreparedMaterial, TraceRay, TraceRequest, trace_spectral_ray_frame_counted,
+            },
         },
     },
     simd::PlanesSoA32,
@@ -35,16 +36,61 @@ use crate::{
 
 use super::{
     adaptive::{AdaptiveImage, AdaptiveRun, AdaptiveSettings, AdaptiveSettingsError, LiveTiles},
-    frame_scene::FrameScene,
-    path_cache::PathCacheFrame,
+    frame_scene::{FrameScene, PixelPartition, SampleRange},
+    path_cache::{PathCacheFrame, Shader},
+    scene_admission::{FrameLayout, SceneError, ValidatedScene, validate_plane_arena},
 };
 
-/// The pixel count of `scene`; `0` when `width * height` overflows `usize` (a 32-bit target),
-/// which every caller treats as an empty frame.
-fn frame_pixels(scene: &FrameScene<'_>) -> usize {
-    (scene.width as usize)
-        .checked_mul(scene.height as usize)
-        .unwrap_or(0)
+mod cached;
+
+pub use super::frame_scene::StoneExtras;
+pub use cached::{
+    render_adaptive_surface_cached, trace_pixels_interleaved_surface_cached,
+    trace_pixels_interleaved_surface_cached_reported_until,
+    trace_pixels_interleaved_surface_cached_until,
+};
+
+/// One traced partition: the sums of its pixels and the pixels that are not a full measurement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TracedPartition {
+    /// One summed radiance per owned pixel, in partition order.
+    pub sums: Vec<Vec3>,
+    /// The pixels that lost light to a failed field solve, by frame pixel index.
+    pub solve_report: FrameSolveReport,
+}
+
+impl TracedPartition {
+    /// The sums, for a caller that has no way to mark single pixels as invalid.
+    ///
+    /// # Errors
+    ///
+    /// [`SceneError::FieldSolve`] when a pixel of the partition lost light to a failed solve.
+    pub fn into_complete(self) -> Result<Vec<Vec3>, SceneError> {
+        require_complete(&self.solve_report)?;
+        Ok(self.sums)
+    }
+}
+
+/// Refuses a pass that lost light to a failed field solve.
+fn require_complete(report: &FrameSolveReport) -> Result<(), SceneError> {
+    if report.is_clean() {
+        Ok(())
+    } else {
+        Err(SceneError::FieldSolve {
+            pixels: report.pixel_count(),
+            solves: report.solve_count(),
+        })
+    }
+}
+
+fn validate_cpu<'s, 'a, 'e>(
+    scene: &'s FrameScene<'a>,
+    extras: StoneExtras<'e>,
+    plane_soa: &PlanesSoA32,
+) -> Result<ValidatedScene<'s, 'a, 'e>, crate::renderer::frame_scene::SceneError> {
+    let checked = ValidatedScene::new(scene, extras)?;
+    validate_plane_arena(scene, plane_soa)?;
+    Ok(checked)
 }
 
 /// Interleaved partition's pixel count: how many of `num_pixels` pixels
@@ -56,7 +102,7 @@ fn partition_len(num_pixels: usize, first_pixel: u32, stride: u32) -> usize {
 }
 
 /// One `(pixel, sample_num)` sample, traced through the real
-/// [`trace_spectral_ray_prepared`] -- never a reimplementation of the estimator,
+/// [`trace_spectral_ray_frame_counted`] -- never a reimplementation of the estimator,
 /// only of the per-sample seed/jitter construction around it. The sample's
 /// [`SampleDraws`](crate::optics::raytracer::SampleDraws) supplies the path's seed and hero value.
 ///
@@ -73,7 +119,7 @@ fn cpu_sample_xyz(
     pixel: u32,
     rot: &PixelRotations,
     sample_num: u32,
-) -> Vec3 {
+) -> (Vec3, FieldSolveFailures) {
     let width = scene.width;
     let x = pixel % width;
     let y = pixel / width;
@@ -88,35 +134,67 @@ fn cpu_sample_xyz(
         draws.jitter_x,
         draws.jitter_y,
     );
-    trace_spectral_ray_prepared(
-        ray,
-        StoneGeometry {
-            planes: scene.planes,
-            tools: extras.tools,
+    trace_spectral_ray_frame_counted(
+        TraceRequest {
+            ray: TraceRay {
+                initial_ray: ray,
+                max_bounces: extras.bounce_budget,
+                environment: scene.environment,
+                rng_seed: draws.seed,
+                hero_rand: draws.hero_rand,
+            },
+            geom: StoneGeometry {
+                planes: scene.planes,
+                tools: extras.tools,
+            },
+            plane_soa,
+            prepared_tools: &extras.prepared_tools,
+            facet_finishes: &[],
+            fluorescence: extras.fluorescence,
+            studio_lights: extras.studio_lights.as_ref(),
         },
-        plane_soa,
-        extras.facet_finishes,
         &extras.prepared,
-        extras.fluorescence,
-        scene.max_bounces,
-        scene.environment,
-        draws.seed,
-        draws.hero_rand,
-        None,
-        extras.surface,
+        &extras.surface,
     )
 }
 
 /// What rides beside a [`FrameScene`] for one partition: the prepared material (the zone kernels,
-/// built once per partition call, not once per sample), the tools, the fluorescence, the facet
-/// finishes (already merged with the surface list, see [`merged_facet_finishes`]) and the surface
-/// finish of the facets and edges.
+/// built once per partition call, not once per sample), the tools and their prepared form (the
+/// pieces, built once per partition call too), the fluorescence, the resolved finish policy,
+/// and the studio lights of the frame's environment (the rig and the head-shadow
+/// pair, built once per partition call and carried into every trace; `None` for an HDR map).
 struct SceneExtras<'a> {
+    bounce_budget: u32,
+    studio_lights: Option<StudioLights>,
     prepared: PreparedMaterial<'a>,
     tools: &'a [ToolPrimitive],
+    prepared_tools: PreparedTools,
     fluorescence: &'a Fluorescence,
-    facet_finishes: &'a [FacetFinish],
-    surface: SurfaceScene<'a>,
+    surface: PreparedSurface<'a, 'a>,
+}
+
+impl<'a> SceneExtras<'a> {
+    /// # Errors
+    ///
+    /// The material or its zoning cannot be prepared for transport.
+    fn new(
+        scene: &FrameScene<'a>,
+        extras: StoneExtras<'a>,
+        checked: &ValidatedScene<'_, 'a, 'a>,
+    ) -> Result<Self, crate::renderer::frame_scene::SceneError> {
+        let prepared = PreparedMaterial::try_new(scene.material)?;
+        let surface = checked.prepare_surface();
+        prepare_table_for_policy(&surface);
+        Ok(Self {
+            bounce_budget: checked.bounce_budget(),
+            studio_lights: scene.environment.studio_lights(),
+            prepared,
+            tools: extras.tools,
+            prepared_tools: PreparedTools::new(extras.tools),
+            fluorescence: extras.fluorescence,
+            surface,
+        })
+    }
 }
 
 /// Traces one interleaved partition of the frame's pixels and returns one SUMMED
@@ -136,7 +214,14 @@ struct SceneExtras<'a> {
 /// desktop thread pool and a browser's Web Worker pool call this same function with
 /// different `first_pixel`/`stride` splits and still agree bit-for-bit with each other
 /// and with a single-threaded reference trace.
-#[must_use]
+///
+/// # Errors
+///
+/// The typed [`SceneError`] of the first rule the frame breaks (the camera, the frame size, a
+/// plane, the material or its zoning, the intersection arena), or [`SceneError::Partition`] for
+/// a stride of 0. A refused frame never returns an empty or untouched result.
+/// [`SceneError::FieldSolve`] when a sample lost light to a failed field solve; a caller that can
+/// keep the valid sums uses [`trace_pixels_interleaved_surface_reported`].
 pub fn trace_pixels_interleaved(
     scene: &FrameScene<'_>,
     plane_soa: &PlanesSoA32,
@@ -144,16 +229,20 @@ pub fn trace_pixels_interleaved(
     stride: u32,
     sample_offset: u32,
     spp: u32,
-) -> Vec<Vec3> {
+) -> Result<Vec<Vec3>, SceneError> {
     trace_pixels_interleaved_geom(
         scene,
         &[],
         Fluorescence::none(),
         plane_soa,
-        first_pixel,
-        stride,
-        sample_offset,
-        spp,
+        PixelPartition {
+            first_pixel,
+            stride,
+        },
+        SampleRange {
+            offset: sample_offset,
+            count: spp,
+        },
     )
 }
 
@@ -169,113 +258,142 @@ pub fn trace_pixels_interleaved(
 /// `gpu_backend::scene_routes_to_gpu_with_tools`), so this CPU path is the one that traces it;
 /// a concave stone within the limit is also traced by the GPU
 /// (`GpuBackend::try_accumulate_geom`), with this function as its reference.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the tools and the fluorescence ride beside the scene, as separate inputs, so \
-              no caller has to build a bundle struct"
-)]
-#[must_use]
+///
+/// `partition` is the interleaved share of the pixels and `samples` the sample range.
+///
+/// # Errors
+///
+/// As [`trace_pixels_interleaved`], and [`SceneError::Tool`] for an invalid or too many tools.
 pub fn trace_pixels_interleaved_geom(
     scene: &FrameScene<'_>,
     tools: &[ToolPrimitive],
     fluorescence: &Fluorescence,
     plane_soa: &PlanesSoA32,
-    first_pixel: u32,
-    stride: u32,
-    sample_offset: u32,
-    spp: u32,
-) -> Vec<Vec3> {
+    partition: PixelPartition,
+    samples: SampleRange,
+) -> Result<Vec<Vec3>, SceneError> {
     trace_pixels_interleaved_surface(
         scene,
-        (tools, fluorescence, SurfaceScene::IDEAL),
+        StoneExtras {
+            tools,
+            fluorescence,
+            surface: SurfaceScene::IDEAL,
+        },
         plane_soa,
-        first_pixel,
-        stride,
-        sample_offset,
-        spp,
+        partition.first_pixel,
+        partition.stride,
+        samples.offset,
+        samples.count,
     )
 }
 
 /// [`trace_pixels_interleaved_geom`] with the surface finish of the facets and edges.
 ///
-/// `extras` is `(tools, fluorescence, surface)`; the surface carries the per-facet
+/// `extras` is the [`StoneExtras`] (tools, fluorescence, surface); the surface carries the per-facet
 /// [`FacetSurface`](crate::optics::raytracer::surface::FacetSurface) words, the faceting machine
 /// and the abraded-edge setting. With [`SurfaceScene::IDEAL`] the sums are
 /// [`trace_pixels_interleaved_geom`]'s, bit for bit. The facet finish list is merged with the
 /// ground words once here, not once per sample; so are the material's zone kernels
 /// ([`PreparedMaterial`]).
-#[must_use]
+///
+/// # Errors
+///
+/// As [`trace_pixels_interleaved_geom`], [`SceneError::Surface`] for invalid surface settings and
+/// [`SceneError::FieldSolve`] as there.
 pub fn trace_pixels_interleaved_surface(
     scene: &FrameScene<'_>,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
+    extras: StoneExtras<'_>,
     plane_soa: &PlanesSoA32,
     first_pixel: u32,
     stride: u32,
     sample_offset: u32,
     spp: u32,
-) -> Vec<Vec3> {
-    trace_partition(
+) -> Result<Vec<Vec3>, SceneError> {
+    trace_pixels_interleaved_surface_reported(
         scene,
         extras,
         plane_soa,
-        (first_pixel, stride),
-        (sample_offset, spp),
-        None,
-    )
+        PixelPartition {
+            first_pixel,
+            stride,
+        },
+        SampleRange {
+            offset: sample_offset,
+            count: spp,
+        },
+    )?
+    .into_complete()
 }
 
-/// [`trace_pixels_interleaved`] that ends its partition early once `stop` is set.
+/// [`trace_pixels_interleaved_surface`] that keeps the sums when a field solve fails.
 ///
-/// The result of [`trace_pixels_interleaved`] bit for bit while `stop` stays `false`. Once `stop`
-/// is `true` the partition ends before its next pixel, and the returned sums are shorter than the
-/// partition: the caller discards them. `stop` is read once per pixel with relaxed ordering.
-#[must_use]
-pub fn trace_pixels_interleaved_until(
+/// The failed channel adds no light; the report names every pixel this happened to.
+///
+/// # Errors
+///
+/// The frame refusals of [`trace_pixels_interleaved_surface`].
+pub fn trace_pixels_interleaved_surface_reported(
     scene: &FrameScene<'_>,
+    extras: StoneExtras<'_>,
     plane_soa: &PlanesSoA32,
-    (first_pixel, stride): (u32, u32),
-    (sample_offset, spp): (u32, u32),
-    stop: &AtomicBool,
-) -> Vec<Vec3> {
-    trace_partition(
-        scene,
-        (&[], Fluorescence::none(), SurfaceScene::IDEAL),
-        plane_soa,
-        (first_pixel, stride),
-        (sample_offset, spp),
-        Some(stop),
+    partition: PixelPartition,
+    samples: SampleRange,
+) -> Result<TracedPartition, SceneError> {
+    let checked = validate_cpu(scene, extras, plane_soa)?;
+    let num_pixels = checked.layout().pixels();
+    if partition.stride == 0 {
+        return Err(SceneError::Partition);
+    }
+    let extras = SceneExtras::new(scene, extras, &checked)?;
+    Ok(trace_partition_prepared(
+        num_pixels,
+        partition,
+        samples,
+        |pixel, rot, sample| cpu_sample_xyz(scene, &extras, plane_soa, pixel, rot, sample),
+    ))
+}
+
+fn trace_partition_prepared(
+    num_pixels: usize,
+    partition: PixelPartition,
+    samples: SampleRange,
+    sample: impl Fn(u32, &PixelRotations, u32) -> (Vec3, FieldSolveFailures),
+) -> TracedPartition {
+    // A stop check that never answers true always yields the partition.
+    trace_partition_prepared_until(num_pixels, partition, samples, sample, || false).unwrap_or_else(
+        || TracedPartition {
+            sums: Vec::new(),
+            solve_report: FrameSolveReport::default(),
+        },
     )
 }
 
-/// The partition loop of [`trace_pixels_interleaved_surface`]; with a `stop` flag it ends before
-/// the next pixel once the flag is set.
-fn trace_partition(
-    scene: &FrameScene<'_>,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
-    plane_soa: &PlanesSoA32,
-    (first_pixel, stride): (u32, u32),
-    (sample_offset, spp): (u32, u32),
-    stop: Option<&AtomicBool>,
-) -> Vec<Vec3> {
-    let num_pixels = frame_pixels(scene);
-    if stride == 0 || num_pixels == 0 {
-        return Vec::new();
-    }
-    let (tools, fluorescence, surface) = extras;
-    let merged_finishes = merged_facet_finishes(scene.facet_finishes, surface.facet_surfaces);
-    let extras = SceneExtras {
-        prepared: PreparedMaterial::new(scene.material),
-        tools,
-        fluorescence,
-        facet_finishes: &merged_finishes,
-        surface,
-    };
+/// How many pixels a partition traces between two polls of its stop check.
+pub const STOP_POLL_PIXELS: usize = 64;
 
+/// [`trace_partition_prepared`] that polls `stop` every [`STOP_POLL_PIXELS`] pixels and gives up
+/// with `None` once it answers true. A pass that is not stopped has the same sums bit for bit.
+fn trace_partition_prepared_until(
+    num_pixels: usize,
+    partition: PixelPartition,
+    samples: SampleRange,
+    sample: impl Fn(u32, &PixelRotations, u32) -> (Vec3, FieldSolveFailures),
+    stop: impl Fn() -> bool,
+) -> Option<TracedPartition> {
+    let PixelPartition {
+        first_pixel,
+        stride,
+    } = partition;
+    let SampleRange {
+        offset: sample_offset,
+        count: spp,
+    } = samples;
     let mut out = Vec::with_capacity(partition_len(num_pixels, first_pixel, stride));
+    let mut solve_report = FrameSolveReport::default();
     let mut pixel = first_pixel;
     while (pixel as usize) < num_pixels {
-        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
-            break;
+        if out.len() % STOP_POLL_PIXELS == 0 && stop() {
+            return None;
         }
         let mut sum = Vec3::ZERO;
         // Per pixel, not per sample: the rotations depend on `pixel` alone (see
@@ -284,10 +402,9 @@ fn trace_partition(
         for local_sample in 0..spp {
             // The sample index is a stream position that wraps, as in the Ray-Traced frame.
             let sample_num = sample_offset.wrapping_add(local_sample);
-            add_finite_sample(
-                &mut sum,
-                cpu_sample_xyz(scene, &extras, plane_soa, pixel, &rot, sample_num),
-            );
+            let (value, failures) = sample(pixel, &rot, sample_num);
+            solve_report.record(pixel, failures);
+            add_finite_sample(&mut sum, value);
         }
         out.push(sum);
         // A step past `u32::MAX` ends the partition instead of wrapping to an earlier pixel.
@@ -296,7 +413,10 @@ fn trace_partition(
         };
         pixel = next;
     }
-    out
+    Some(TracedPartition {
+        sums: out,
+        solve_report,
+    })
 }
 
 /// Traces one adaptive pass: samples `first_sample..first_sample + spp` for every pixel of the
@@ -311,40 +431,85 @@ fn trace_partition(
 ///
 /// Does nothing when the buffers are not `scene.width * scene.height` long or `live` was built
 /// for another frame size.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the scene, its extras, the live tiles, the sample range and the two accumulators \
-              are separate inputs so the GPU twin tests call it with the same shape"
-)]
+///
+/// `pass` is the sample range of the pass (`offset` the first sample).
+///
+/// # Errors
+///
+/// As [`trace_pixels_interleaved_surface`], and [`SceneError::Buffer`] when a buffer or `live` does
+/// not describe this frame. Nothing is written when a frame or buffer is refused. After
+/// [`SceneError::FieldSolve`] the buffers hold the valid contributions of the pass;
+/// [`trace_live_tiles_surface_reported`] names the pixels.
 pub fn trace_live_tiles_surface(
     scene: &FrameScene<'_>,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
+    extras: StoneExtras<'_>,
     plane_soa: &PlanesSoA32,
     live: &LiveTiles,
-    first_sample: u32,
-    spp: u32,
+    pass: SampleRange,
     sum: &mut [Vec3],
     half_b: &mut [Vec3],
-) {
-    let num_pixels = frame_pixels(scene);
-    if num_pixels == 0
-        || sum.len() != num_pixels
-        || half_b.len() != num_pixels
-        || live.width() != scene.width
-        || live.height() != scene.height
-    {
-        return;
-    }
-    let (tools, fluorescence, surface) = extras;
-    let merged_finishes = merged_facet_finishes(scene.facet_finishes, surface.facet_surfaces);
-    let extras = SceneExtras {
-        prepared: PreparedMaterial::new(scene.material),
-        tools,
-        fluorescence,
-        facet_finishes: &merged_finishes,
-        surface,
-    };
+) -> Result<(), SceneError> {
+    let buffers = (sum, half_b);
+    let report = trace_live_tiles_surface_reported(scene, extras, plane_soa, live, pass, buffers)?;
+    require_complete(&report)
+}
 
+/// [`trace_live_tiles_surface`] that reports the pixels a failed field solve took light from.
+///
+/// `buffers` is the full-frame `(sum, half_b)`.
+///
+/// # Errors
+///
+/// The frame and buffer refusals of [`trace_live_tiles_surface`]; nothing is written then.
+pub fn trace_live_tiles_surface_reported(
+    scene: &FrameScene<'_>,
+    extras: StoneExtras<'_>,
+    plane_soa: &PlanesSoA32,
+    live: &LiveTiles,
+    pass: SampleRange,
+    (sum, half_b): (&mut [Vec3], &mut [Vec3]),
+) -> Result<FrameSolveReport, SceneError> {
+    let checked = validate_cpu(scene, extras, plane_soa)?;
+    check_live_buffers(scene, checked.layout().pixels(), live, (&*sum, &*half_b))?;
+    let extras = SceneExtras::new(scene, extras, &checked)?;
+    Ok(trace_live_tiles_prepared(
+        scene,
+        live,
+        pass,
+        (sum, half_b),
+        |_, pixel, rot, sample| cpu_sample_xyz(scene, &extras, plane_soa, pixel, rot, sample),
+    ))
+}
+
+const fn check_live_buffers(
+    scene: &FrameScene<'_>,
+    count: usize,
+    live: &LiveTiles,
+    (sum, odd): (&[Vec3], &[Vec3]),
+) -> Result<(), SceneError> {
+    let matches = sum.len() == count
+        && odd.len() == count
+        && live.width() == scene.width
+        && live.height() == scene.height;
+    if matches {
+        Ok(())
+    } else {
+        Err(SceneError::Buffer)
+    }
+}
+
+fn trace_live_tiles_prepared(
+    scene: &FrameScene<'_>,
+    live: &LiveTiles,
+    pass: SampleRange,
+    (sum, half_b): (&mut [Vec3], &mut [Vec3]),
+    sample: impl Fn((u32, u32), u32, &PixelRotations, u32) -> (Vec3, FieldSolveFailures),
+) -> FrameSolveReport {
+    let mut report = FrameSolveReport::default();
+    let SampleRange {
+        offset: first_sample,
+        count: spp,
+    } = pass;
     for &tile in live.indices() {
         let (x0, y0, x1, y1) = live.tile_rect(tile);
         for y in y0..y1 {
@@ -355,10 +520,11 @@ pub fn trace_live_tiles_surface(
                 let mut pass_odd = Vec3::ZERO;
                 for local_sample in 0..spp {
                     let sample_num = first_sample.wrapping_add(local_sample);
-                    let sample = cpu_sample_xyz(scene, &extras, plane_soa, pixel, &rot, sample_num);
-                    add_finite_sample(&mut pass_sum, sample);
+                    let (value, failures) = sample((x, y), pixel, &rot, sample_num);
+                    report.record(pixel, failures);
+                    add_finite_sample(&mut pass_sum, value);
                     if !sample_num.is_multiple_of(2) {
-                        add_finite_sample(&mut pass_odd, sample);
+                        add_finite_sample(&mut pass_odd, value);
                     }
                 }
                 sum[pixel as usize] += pass_sum;
@@ -366,11 +532,25 @@ pub fn trace_live_tiles_surface(
             }
         }
     }
+    report
+}
+
+/// The pass loop of both CPU adaptive entries: the passes grow with the samples done, so
+/// the convergence check runs a few dozen times, not after every `pass_spp` samples.
+pub(crate) fn growing_run(
+    scene: &FrameScene<'_>,
+    settings: &AdaptiveSettings,
+    sample_offset: u32,
+) -> Result<AdaptiveRun, AdaptiveSettingsError> {
+    FrameLayout::new(scene.width, scene.height).map_err(AdaptiveSettingsError::Scene)?;
+    Ok(AdaptiveRun::new(*settings, scene.width, scene.height)?
+        .with_sample_offset(sample_offset)
+        .with_growing_passes())
 }
 
 /// Renders a whole frame with adaptive sampling on the CPU.
 ///
-/// Drives an [`AdaptiveRun`] with [`trace_live_tiles_surface`]; `extras` is as in
+/// Prepares the scene once for the passes of an [`AdaptiveRun`]. `extras` is as in
 /// [`trace_pixels_interleaved_surface`], `sample_offset` the absolute index of the first sample
 /// and `scale` the display multiplier of the convergence check (see [`AdaptiveRun::finish_pass`]).
 /// The passes grow with the samples done ([`AdaptiveRun::with_growing_passes`]), as in the export
@@ -382,27 +562,51 @@ pub fn trace_live_tiles_surface(
 /// Returns the rule `settings` breaks, see [`AdaptiveSettings::validate`].
 pub fn render_adaptive_surface(
     scene: &FrameScene<'_>,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
+    extras: StoneExtras<'_>,
     plane_soa: &PlanesSoA32,
     settings: &AdaptiveSettings,
     sample_offset: u32,
     scale: f32,
 ) -> Result<AdaptiveImage, AdaptiveSettingsError> {
-    let run = AdaptiveRun::new(*settings, scene.width, scene.height)?
-        .with_sample_offset(sample_offset)
-        .with_growing_passes();
-    Ok(run.run_with(scale, |pass, sum, half_b| {
-        trace_live_tiles_surface(
+    let checked = validate_cpu(scene, extras, plane_soa).map_err(AdaptiveSettingsError::Scene)?;
+    let run = growing_run(scene, settings, sample_offset)?;
+    let extras = SceneExtras::new(scene, extras, &checked).map_err(AdaptiveSettingsError::Scene)?;
+    let mut solve_report = FrameSolveReport::default();
+    let mut image = run.run_with(scale, |pass, sum, half_b| {
+        solve_report.merge(trace_live_tiles_prepared(
             scene,
-            extras,
-            plane_soa,
             &pass.live,
-            pass.first_sample,
-            pass.spp,
-            sum,
-            half_b,
-        );
-    }))
+            SampleRange {
+                offset: pass.first_sample,
+                count: pass.spp,
+            },
+            (sum, half_b),
+            |_, pixel, rot, sample| cpu_sample_xyz(scene, &extras, plane_soa, pixel, rot, sample),
+        ));
+    });
+    image.solve_report = solve_report;
+    Ok(image)
+}
+
+struct CurrentCache<'c, 'f, 'g> {
+    cache: &'c PathCacheFrame<'f, 'g>,
+    shader: Shader<'c, 'c>,
+}
+
+fn current_cache<'c, 'a: 'c, 'f, 'g>(
+    cache: Option<&'c PathCacheFrame<'f, 'g>>,
+    scene: &FrameScene<'a>,
+    extras: StoneExtras<'_>,
+    prepared: &SceneExtras<'_>,
+) -> Option<CurrentCache<'c, 'f, 'g>> {
+    let cache = cache?;
+    match cache.current_shader_with_surface(scene, extras, &prepared.surface, &prepared.prepared) {
+        Ok(shader) => Some(CurrentCache { cache, shader }),
+        Err(reason) => {
+            tracing::debug!(%reason, "Tracing the whole CPU pass without the path cache");
+            None
+        }
+    }
 }
 
 /// One sample of pixel `(x, y)`: shaded from the path cache when the pixel has cached positions,
@@ -411,24 +615,27 @@ fn cached_sample_xyz(
     scene: &FrameScene<'_>,
     extras: &SceneExtras<'_>,
     plane_soa: &PlanesSoA32,
-    cache: &PathCacheFrame<'_, '_>,
+    cache_and_shader: (&PathCacheFrame<'_, '_>, &Shader<'_, '_>),
     (x, y): (u32, u32),
     sample_num: u32,
     rot: &PixelRotations,
-) -> Vec3 {
-    cache.shade_sample((x, y), sample_num, rot).map_or_else(
-        || {
-            cpu_sample_xyz(
-                scene,
-                extras,
-                plane_soa,
-                y.wrapping_mul(scene.width).wrapping_add(x),
-                rot,
-                sample_num,
-            )
-        },
-        |parts| parts.total(),
-    )
+) -> (Vec3, FieldSolveFailures) {
+    let (cache, shader) = cache_and_shader;
+    cache
+        .shade_sample(shader, (x, y), sample_num, rot)
+        .map_or_else(
+            || {
+                cpu_sample_xyz(
+                    scene,
+                    extras,
+                    plane_soa,
+                    y.wrapping_mul(scene.width).wrapping_add(x),
+                    rot,
+                    sample_num,
+                )
+            },
+            |parts| (parts.total(), parts.lost),
+        )
 }
 
 /// [`trace_live_tiles_surface`] with an optional path cache.
@@ -439,175 +646,68 @@ fn cached_sample_xyz(
 /// `None`, or a cache of another frame size, this is [`trace_live_tiles_surface`] itself, bit
 /// for bit.
 ///
-/// `pass` is `(first_sample, spp)` and `buffers` the full-frame `(sum, half_b)`. A cache is only
-/// built for an eligible stone (see `PathCacheFrame::new`), so an ineligible render passes
+/// `pass` is the sample range of the pass and `buffers` the full-frame `(sum, half_b)`. A cache is
+/// only built for an eligible stone (see `PathCacheFrame::new`), so an ineligible render passes
 /// `None`.
-pub fn trace_live_tiles_surface_cached(
-    scene: &FrameScene<'_>,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
-    plane_soa: &PlanesSoA32,
-    live: &LiveTiles,
-    pass: (u32, u32),
-    buffers: (&mut [Vec3], &mut [Vec3]),
-    cache: Option<&PathCacheFrame<'_, '_>>,
-) {
-    let (first_sample, spp) = pass;
-    let (sum, half_b) = buffers;
-    let Some(cache) = cache.filter(|cache| cache.matches(scene.width, scene.height)) else {
-        trace_live_tiles_surface(
-            scene,
-            extras,
-            plane_soa,
-            live,
-            first_sample,
-            spp,
-            sum,
-            half_b,
-        );
-        return;
-    };
-    let num_pixels = frame_pixels(scene);
-    if num_pixels == 0
-        || sum.len() != num_pixels
-        || half_b.len() != num_pixels
-        || live.width() != scene.width
-        || live.height() != scene.height
-    {
-        return;
-    }
-    let (tools, fluorescence, surface) = extras;
-    let merged_finishes = merged_facet_finishes(scene.facet_finishes, surface.facet_surfaces);
-    let extras = SceneExtras {
-        prepared: PreparedMaterial::new(scene.material),
-        tools,
-        fluorescence,
-        facet_finishes: &merged_finishes,
-        surface,
-    };
-
-    for &tile in live.indices() {
-        let (x0, y0, x1, y1) = live.tile_rect(tile);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let pixel = y.wrapping_mul(scene.width).wrapping_add(x);
-                let rot = pixel_rotations(pixel);
-                let mut pass_sum = Vec3::ZERO;
-                let mut pass_odd = Vec3::ZERO;
-                for local_sample in 0..spp {
-                    let sample_num = first_sample.wrapping_add(local_sample);
-                    let sample = cached_sample_xyz(
-                        scene,
-                        &extras,
-                        plane_soa,
-                        cache,
-                        (x, y),
-                        sample_num,
-                        &rot,
-                    );
-                    add_finite_sample(&mut pass_sum, sample);
-                    if !sample_num.is_multiple_of(2) {
-                        add_finite_sample(&mut pass_odd, sample);
-                    }
-                }
-                sum[pixel as usize] += pass_sum;
-                half_b[pixel as usize] += pass_odd;
-            }
-        }
-    }
-}
-
-/// [`trace_pixels_interleaved_surface`] with an optional path cache.
-///
-/// `partition` is `(first_pixel, stride)` and `samples` `(sample_offset, spp)`. Pixels with cached
-/// positions are shaded from the cache, the others traced; the sums are formed in the same order
-/// as there. With `None`, or a cache of another frame size, this is
-/// [`trace_pixels_interleaved_surface`] itself, bit for bit.
-#[must_use]
-pub fn trace_pixels_interleaved_surface_cached(
-    scene: &FrameScene<'_>,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
-    plane_soa: &PlanesSoA32,
-    partition: (u32, u32),
-    samples: (u32, u32),
-    cache: Option<&PathCacheFrame<'_, '_>>,
-) -> Vec<Vec3> {
-    let (first_pixel, stride) = partition;
-    let (sample_offset, spp) = samples;
-    let Some(cache) = cache.filter(|cache| cache.matches(scene.width, scene.height)) else {
-        return trace_pixels_interleaved_surface(
-            scene,
-            extras,
-            plane_soa,
-            first_pixel,
-            stride,
-            sample_offset,
-            spp,
-        );
-    };
-    let num_pixels = frame_pixels(scene);
-    if stride == 0 || num_pixels == 0 {
-        return Vec::new();
-    }
-    let (tools, fluorescence, surface) = extras;
-    let merged_finishes = merged_facet_finishes(scene.facet_finishes, surface.facet_surfaces);
-    let extras = SceneExtras {
-        prepared: PreparedMaterial::new(scene.material),
-        tools,
-        fluorescence,
-        facet_finishes: &merged_finishes,
-        surface,
-    };
-
-    let mut out = Vec::with_capacity(partition_len(num_pixels, first_pixel, stride));
-    let mut pixel = first_pixel;
-    while (pixel as usize) < num_pixels {
-        let mut sum = Vec3::ZERO;
-        let rot = pixel_rotations(pixel);
-        let xy = (pixel % scene.width, pixel / scene.width);
-        for local_sample in 0..spp {
-            let sample_num = sample_offset.wrapping_add(local_sample);
-            add_finite_sample(
-                &mut sum,
-                cached_sample_xyz(scene, &extras, plane_soa, cache, xy, sample_num, &rot),
-            );
-        }
-        out.push(sum);
-        let Some(next) = pixel.checked_add(stride) else {
-            break;
-        };
-        pixel = next;
-    }
-    out
-}
-
-/// [`render_adaptive_surface`] with an optional path cache, for the live passes of
-/// [`trace_live_tiles_surface_cached`].
 ///
 /// # Errors
 ///
-/// Returns the rule `settings` breaks, see [`AdaptiveSettings::validate`].
-pub fn render_adaptive_surface_cached(
+/// As [`trace_live_tiles_surface`], with the same buffer contract.
+pub fn trace_live_tiles_surface_cached(
     scene: &FrameScene<'_>,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
+    extras: StoneExtras<'_>,
     plane_soa: &PlanesSoA32,
-    settings: &AdaptiveSettings,
-    (sample_offset, scale): (u32, f32),
+    live: &LiveTiles,
+    pass: SampleRange,
+    buffers: (&mut [Vec3], &mut [Vec3]),
     cache: Option<&PathCacheFrame<'_, '_>>,
-) -> Result<AdaptiveImage, AdaptiveSettingsError> {
-    let run = AdaptiveRun::new(*settings, scene.width, scene.height)?
-        .with_sample_offset(sample_offset)
-        .with_growing_passes();
-    Ok(run.run_with(scale, |pass, sum, half_b| {
-        trace_live_tiles_surface_cached(
-            scene,
-            extras,
-            plane_soa,
-            &pass.live,
-            (pass.first_sample, pass.spp),
-            (sum, half_b),
-            cache,
-        );
-    }))
+) -> Result<(), SceneError> {
+    let checked = validate_cpu(scene, extras, plane_soa)?;
+    check_live_buffers(
+        scene,
+        checked.layout().pixels(),
+        live,
+        (&*buffers.0, &*buffers.1),
+    )?;
+    let prepared = SceneExtras::new(scene, extras, &checked)?;
+    let current = current_cache(cache, scene, extras, &prepared);
+    require_complete(&trace_live_cached_prepared(
+        scene,
+        &prepared,
+        plane_soa,
+        live,
+        pass,
+        buffers,
+        current.as_ref(),
+    ))
+}
+
+fn trace_live_cached_prepared(
+    scene: &FrameScene<'_>,
+    prepared: &SceneExtras<'_>,
+    plane_soa: &PlanesSoA32,
+    live: &LiveTiles,
+    pass: SampleRange,
+    buffers: (&mut [Vec3], &mut [Vec3]),
+    current: Option<&CurrentCache<'_, '_, '_>>,
+) -> FrameSolveReport {
+    if let Some(current) = current {
+        trace_live_tiles_prepared(scene, live, pass, buffers, |xy, _, rot, sample| {
+            cached_sample_xyz(
+                scene,
+                prepared,
+                plane_soa,
+                (current.cache, &current.shader),
+                xy,
+                sample,
+                rot,
+            )
+        })
+    } else {
+        trace_live_tiles_prepared(scene, live, pass, buffers, |_, pixel, rot, sample| {
+            cpu_sample_xyz(scene, prepared, plane_soa, pixel, rot, sample)
+        })
+    }
 }
 
 /// Adds one partition's `sums` back into the full-frame buffer `dst`.
@@ -639,204 +739,9 @@ pub fn scatter_interleaved(dst: &mut [Vec3], first_pixel: u32, stride: u32, sums
     }
 }
 
-/// The beam-traced hybrid render of a frame (see `renderer::beam`).
-///
-/// Beams for the stone, the residual through the engines, batches pipelined; the same output
-/// contract as [`render_adaptive_surface`] (`scale` is applied to the final pixels the same way).
-/// Polls `cancel` throughout and reports two-phase progress.
-///
-/// `run` carries the tile restriction (a remote worker renders only its tiles: the tree, the
-/// fragments and the residual run for those tiles alone), the progress callback, and the
-/// `on_batch` / `retain` hooks (`beam::BeamRun`).
-///
-/// # Errors
-///
-/// [`crate::renderer::accel_beam::BeamOff`] when the stone or the lighting is not beam traced;
-/// the caller then renders without beams (byte-identical to a render without them). That is also
-/// the answer for an `adaptive` that is not valid and for a stone with tools.
-///
-/// Returns the same [`AdaptiveImage`] as [`render_adaptive_surface`]: `pixels` hold the final
-/// pixels (white-balanced beam part plus the residual mean, clamped at zero once), `counts` the
-/// residual samples per pixel, `sum` and `half_b` the residual sums with the beam part added once
-/// per sample. A cancelled render returns what it finished; the caller checks the token. `engines`
-/// may be empty: the render then runs on its own CPU engine, which is also where a batch goes when
-/// every engine given has declined. See `beam::pipeline` for the batching, the failover and the
-/// progress rules.
-#[cfg(feature = "beam")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the adaptive entry's arguments plus beams, engines, cancel and progress"
-)]
-pub fn render_beam_hybrid_surface(
-    scene: &FrameScene<'_>,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
-    plane_soa: &PlanesSoA32,
-    beam: &crate::renderer::accel_beam::BeamSettings,
-    adaptive: &AdaptiveSettings,
-    engines: &crate::renderer::beam::engines::EngineSet<'_>,
-    (sample_offset, scale): (u32, f32),
-    cancel: &std::sync::atomic::AtomicBool,
-    run: crate::renderer::beam::BeamRun<'_>,
-) -> Result<
-    (AdaptiveImage, crate::renderer::beam::stats::BeamStats),
-    crate::renderer::accel_beam::BeamOff,
-> {
-    crate::renderer::beam::pipeline::render_hybrid(
-        &crate::renderer::beam::pipeline::HybridInput {
-            scene,
-            extras,
-            plane_soa,
-            beam,
-            adaptive,
-            engines,
-            sample_offset,
-            scale,
-        },
-        cancel,
-        run,
-    )
-}
-
-/// The beam-traced hybrid render of the tiles of `run.tiles`, returned as a tiled image rather
-/// than a frame-sized one.
-///
-/// Everything is as for [`render_beam_hybrid_surface`] (the same arguments, the same pixels), but
-/// the returned `TiledImage` holds only the rendered tiles, ascending and row-major inside each
-/// tile, so a remote worker asked for one tile holds the memory of one tile. Without `run.tiles`
-/// it holds every tile of the frame.
-///
-/// # Errors
-///
-/// [`crate::renderer::accel_beam::BeamOff`] as for [`render_beam_hybrid_surface`].
-#[cfg(feature = "beam")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the adaptive entry's arguments plus beams, engines, cancel and progress"
-)]
-pub fn render_beam_hybrid_tiles_surface(
-    scene: &FrameScene<'_>,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
-    plane_soa: &PlanesSoA32,
-    beam: &crate::renderer::accel_beam::BeamSettings,
-    adaptive: &AdaptiveSettings,
-    engines: &crate::renderer::beam::engines::EngineSet<'_>,
-    (sample_offset, scale): (u32, f32),
-    cancel: &std::sync::atomic::AtomicBool,
-    run: crate::renderer::beam::BeamRun<'_>,
-) -> Result<
-    (
-        crate::renderer::beam::pipeline::TiledImage,
-        crate::renderer::beam::stats::BeamStats,
-    ),
-    crate::renderer::accel_beam::BeamOff,
-> {
-    crate::renderer::beam::pipeline::render_hybrid_tiles(
-        &crate::renderer::beam::pipeline::HybridInput {
-            scene,
-            extras,
-            plane_soa,
-            beam,
-            adaptive,
-            engines,
-            sample_offset,
-            scale,
-        },
-        cancel,
-        run,
-    )
-}
-
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicBool;
-
-    use super::{trace_pixels_interleaved, trace_pixels_interleaved_until};
-    use crate::{
-        geometry::cuts::StandardGemCuts,
-        optics::{
-            materials::GemMaterial,
-            raytracer::{Camera, LightingPreset, build_plane_soa},
-        },
-        renderer::frame_scene::FrameScene,
-    };
-
-    /// Builds a 4x4 frame of a plain stone and its plane arena, and hands both to `check`.
-    fn with_partition(check: impl FnOnce(&FrameScene<'_>, &crate::simd::PlanesSoA32)) {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let plane_soa = build_plane_soa(&planes);
-        let camera = Camera::new(0.0, std::f32::consts::FRAC_PI_2 - 0.01, 3.2, 42.0);
-        let material = GemMaterial::new_custom("plain probe", 1.76, 0.0, 0.0, [0.0, 0.0, 0.0]);
-        let scene = FrameScene {
-            camera: &camera,
-            width: 4,
-            height: 4,
-            planes: &planes,
-            facet_finishes: &[],
-            material: &material,
-            max_bounces: 12,
-            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-        };
-        check(&scene, &plane_soa);
-    }
-
-    /// Strides 3 and 7 traced apart and scattered back equal the stride-1 trace, bit for bit.
-    #[test]
-    fn interleaved_partitions_recombine_to_the_unpartitioned_frame() {
-        use super::scatter_interleaved;
-        use glam::Vec3;
-
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let plane_soa = build_plane_soa(&planes);
-        let camera = Camera::new(0.0, std::f32::consts::FRAC_PI_2 - 0.01, 3.2, 42.0);
-        let material = GemMaterial::diamond();
-        let scene = FrameScene {
-            camera: &camera,
-            width: 24,
-            height: 16,
-            planes: &planes,
-            facet_finishes: &[],
-            material: &material,
-            max_bounces: 12,
-            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-        };
-        let recombine = |stride: u32| {
-            let mut frame = vec![Vec3::ZERO; 24 * 16];
-            for first in 0..stride {
-                let sums = trace_pixels_interleaved(&scene, &plane_soa, first, stride, 0, 2);
-                scatter_interleaved(&mut frame, first, stride, &sums);
-            }
-            frame
-        };
-        let reference = recombine(1);
-        for stride in [3, 7] {
-            let frame = recombine(stride);
-            for (pixel, (a, b)) in reference.iter().zip(&frame).enumerate() {
-                assert_eq!(
-                    a.to_array().map(f32::to_bits),
-                    b.to_array().map(f32::to_bits),
-                    "stride {stride}, pixel {pixel}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn an_unset_stop_flag_leaves_the_partition_sums_unchanged() {
-        with_partition(|scene, plane_soa| {
-            let stop = AtomicBool::new(false);
-            let plain = trace_pixels_interleaved(scene, plane_soa, 1, 3, 2, 3);
-            let until = trace_pixels_interleaved_until(scene, plane_soa, (1, 3), (2, 3), &stop);
-            assert_eq!(plain.len(), 5, "pixels 1, 4, 7, 10, 13 of the 4x4 frame");
-            assert_eq!(until, plain);
-        });
-    }
-
-    #[test]
-    fn a_set_stop_flag_ends_the_partition_before_its_first_pixel() {
-        with_partition(|scene, plane_soa| {
-            let stop = AtomicBool::new(true);
-            let until = trace_pixels_interleaved_until(scene, plane_soa, (1, 3), (2, 3), &stop);
-            assert_eq!(until, [] as [glam::Vec3; 0]);
-        });
-    }
-}
+mod solve_report_tests;
+#[cfg(test)]
+mod stop_tests;
+#[cfg(test)]
+mod tests;

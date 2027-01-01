@@ -11,8 +11,9 @@
 //!
 //! Where a step's recipe comes from:
 //!
-//! - [`default_perform`] derives it from the step's [`Goal`] when the goal fully says what the
-//!   result is (a material, a view mode, an inspector tab, a solved stone, a tier at an angle);
+//! - [`default_perform`] derives it from the step's [`Goal`](super::Goal) when the goal fully
+//!   says what the result is (a material, a view mode, an inspector tab, an Optimize or History
+//!   view, a solved stone, a tier at an angle);
 //! - a few steps need data the goal does not carry (a Meets value, a Check goal's meaning):
 //!   `perform_table` lists those by guide id and step title, and a "Build this design" lesson
 //!   fills its steps in from the recipes it already generates;
@@ -22,17 +23,47 @@
 //! at [`GuideStep::perform`].
 
 use super::{
-    EMPTY_START_PREFORM, NEW_DESIGN_CREATED,
-    goal::{Goal, MeetKind},
+    HistoryView, InspectorTab, OptimizeView,
     model::Guide,
     perform_table::{self, Action},
-    solving_events::{SNAPSHOT_TAKEN, SOLVE_REQUESTED},
-    viewing_events::{HELP_OPENED, SHORTCUTS_OPENED, SLICE_STARTED, SNAP_TOGGLED},
+    valid_girdle_width, valid_view_mode,
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{
-    ConstraintTier, Design, FreshDesignSpec, MaterialSelection, TierTarget, design::ConcaveTier,
+    FreshDesignSpec,
+    design::{ConcaveTier, ConcaveTool, ToolMotion},
 };
+
+mod default;
+mod resolve;
+mod tier_action;
+
+pub use default::default_perform;
+pub use resolve::{concave_position, resolve_concave, resolve_tier, tier_is_called, tier_position};
+pub use tier_action::{FacetAction, TierAction, TierEffect, TierGesture};
+
+/// Puts the final recipe on every action step of `guides`: the one `perform_table` lists for it,
+/// else the one its goal implies. A step that already carries a recipe (a generated lesson's)
+/// keeps it, and a reading step never gets one.
+pub(super) fn attach_performs(guides: &mut [Guide]) {
+    let table = perform_table::entries();
+    for guide in guides.iter_mut() {
+        for step in &mut guide.steps {
+            if step.perform.is_some() || step.is_manual() {
+                continue;
+            }
+            let listed = table
+                .iter()
+                .find(|entry| entry.guide == guide.id && entry.step == step.title);
+            step.perform = match listed {
+                Some(entry) => match &entry.action {
+                    Action::Do(perform) => Some(perform.clone()),
+                    Action::SkipOnly => None,
+                },
+                None => default_perform(&step.goal),
+            };
+        }
+    }
+}
 
 /// The palette command that presses Solve.
 pub const CMD_SOLVE: &str = "solve.run";
@@ -50,6 +81,8 @@ pub const CMD_MOVE_DOWN: &str = "tiers.move_down";
 pub const CMD_ADOPT_ALL: &str = "tiers.adopt_all";
 /// The palette command that compares the design with its snapshot.
 pub const CMD_COMPARE: &str = "solve.compare";
+/// The palette command that sets the design as the new Baseline.
+pub const CMD_SNAPSHOT: &str = "solve.snapshot";
 
 /// The palette commands a [`Perform::Command`] may run (the ids of the desktop's command
 /// table, `gui::commands::table`; a desktop test checks every one of them exists there).
@@ -61,13 +94,33 @@ pub const COMMANDS: &[&str] = &[
     CMD_MOVE_UP,
     CMD_MOVE_DOWN,
     CMD_ADOPT_ALL,
-    "solve.snapshot",
+    CMD_SNAPSHOT,
     CMD_COMPARE,
     "view.snap",
     "view.slice",
     "help.shortcuts",
     "help.manual",
+    "help.context",
 ];
+
+/// Whether palette command `id` edits the design itself: every tier command, and solving,
+/// comparing, taking a baseline or undoing. The stage rules that show the Tiers view for a
+/// recipe follow this list through the command constants rather than their id prefixes.
+#[must_use]
+pub(super) fn command_edits_design(id: &str) -> bool {
+    matches!(
+        id,
+        CMD_SOLVE
+            | CMD_SNAPSHOT
+            | CMD_COMPARE
+            | CMD_UNDO
+            | CMD_DUPLICATE
+            | CMD_DELETE
+            | CMD_MOVE_UP
+            | CMD_MOVE_DOWN
+            | CMD_ADOPT_ALL
+    )
+}
 
 /// What the learner types into the Tier form. A blank part of an edit stays as the picked row
 /// has it, exactly as the form shows it.
@@ -83,8 +136,9 @@ pub struct TierEntry {
     pub name: Option<String>,
     /// The Indices field, in the form's own shorthand (`0:12:96`, `12 x8`).
     pub indices: Option<String>,
-    /// The Meets combo (0 unspecified, 1 named, 2 exact scale, 3 depth, 4 girdle thickness,
-    /// 5 table width) and its text. A new tier without one is "Unspecified vertex".
+    /// The Meets segment bar and its text: 0 Unspecified Vertex, 1 Named Facet(s), 2 Exact
+    /// Scale Value, 3 Cut to Depth (mm), 4 Girdle Thickness, 5 Table Width, 6 Center Point (no
+    /// text). A new tier without one is Unspecified Vertex.
     pub meets: Option<(i32, String)>,
 }
 
@@ -131,10 +185,80 @@ impl TierEntry {
         self
     }
 
-    /// Changes the Meets combo and its text.
+    /// Changes the Meets segment bar and its text.
     #[must_use]
     pub fn meets(mut self, kind: i32, text: &str) -> Self {
         self.meets = Some((kind, text.to_owned()));
+        self
+    }
+}
+
+/// Changes to a picked concave row. Omitted fields keep their values from the live form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConcaveEntry {
+    /// Facet name.
+    pub name: Option<String>,
+    /// Signed facet angle in degrees.
+    pub angle: Option<String>,
+    /// Positions in the Indices field's shorthand.
+    pub indices: Option<String>,
+    /// Tool shape.
+    pub tool: Option<ConcaveTool>,
+    /// Included angle for a disc or cone.
+    pub tool_angle: Option<String>,
+    /// Tool diameter over girdle width.
+    pub diameter_ratio: Option<String>,
+    /// Stroke selection.
+    pub motion: Option<ToolMotion>,
+}
+
+impl ConcaveEntry {
+    /// Changes the Name field.
+    #[must_use]
+    pub fn rename(mut self, value: &str) -> Self {
+        self.name = Some(value.to_owned());
+        self
+    }
+
+    /// Changes the Angle field.
+    #[must_use]
+    pub fn angle(mut self, value: &str) -> Self {
+        self.angle = Some(value.to_owned());
+        self
+    }
+
+    /// Changes the Indices field.
+    #[must_use]
+    pub fn indices(mut self, value: &str) -> Self {
+        self.indices = Some(value.to_owned());
+        self
+    }
+
+    /// Changes the Tool field.
+    #[must_use]
+    pub const fn tool(mut self, value: ConcaveTool) -> Self {
+        self.tool = Some(value);
+        self
+    }
+
+    /// Changes the Tool Angle field.
+    #[must_use]
+    pub fn tool_angle(mut self, value: &str) -> Self {
+        self.tool_angle = Some(value.to_owned());
+        self
+    }
+
+    /// Changes the D/W field.
+    #[must_use]
+    pub fn diameter_ratio(mut self, value: &str) -> Self {
+        self.diameter_ratio = Some(value.to_owned());
+        self
+    }
+
+    /// Changes the Stroke field.
+    #[must_use]
+    pub const fn motion(mut self, value: ToolMotion) -> Self {
+        self.motion = Some(value);
         self
     }
 }
@@ -147,7 +271,7 @@ pub struct TierSave {
     pub index: i32,
     /// The Angle field.
     pub angle: String,
-    /// The Meets combo.
+    /// The Meets segment bar: the kinds [`TierEntry::meets`] lists.
     pub constraint_kind: i32,
     /// The Meets text.
     pub constraint_text: String,
@@ -170,7 +294,8 @@ pub struct StepSeries {
     pub count: i32,
     /// The Indices every rung shares.
     pub indices: String,
-    /// The anchor the first rung meets; blank for the design's own.
+    /// The Anchor field: an exact scale value the first rung is pinned to; blank leaves the
+    /// first rung on an unspecified vertex (`parse_step_series_form`).
     pub anchor: String,
     /// Whether "Keep linked" is ticked.
     pub linked: bool,
@@ -189,13 +314,16 @@ pub enum Perform {
     },
     /// The Tier form's Add This Tier, or an edit of a picked row (Enter on the desktop).
     Tier(TierEntry),
-    /// The concave form's Add or Save: the whole tier, typed in. `edit` names the concave row to
-    /// pick first; `None` is "+ Add Concave Tier".
-    ConcaveTier {
+    /// A Facets control, row menu item or multi-selection operation.
+    TierAction(TierAction),
+    /// Add Concave Tier, with a complete new tier typed into the form.
+    AddConcaveTier(Box<ConcaveTier>),
+    /// Save Concave Tier after changing fields on the picked row.
+    EditConcaveTier {
         /// The concave row to pick first.
-        edit: Option<String>,
-        /// The tier the form holds when saved.
-        tier: Box<ConcaveTier>,
+        tier: String,
+        /// Only the fields the lesson changes.
+        change: ConcaveEntry,
     },
     /// Picks the row called this in the tier table.
     SelectTier(String),
@@ -210,14 +338,16 @@ pub enum Perform {
     },
     /// The Tier form's "Remove relation" on the tier called this.
     ClearRelation(String),
-    /// The Tier form's Note field and Set button.
+    /// The Tier form's Note field: the text, applied when the field is left or Enter is pressed.
+    /// Blank clears it (as the field's Clear button does).
     TierNote {
         /// The tier the note belongs to.
         tier: String,
         /// The note; blank clears it.
         text: String,
     },
-    /// The Tier form's Cheater Offset field and Set button.
+    /// The Tier form's Cheater Offset (deg) field, applied when the field is left or Enter is
+    /// pressed. Blank clears it (as its Clear button does).
     CheaterOffset {
         /// The tier the offset belongs to.
         tier: String,
@@ -226,20 +356,28 @@ pub enum Perform {
     },
     /// The Stone tab: pick this material (it applies at once).
     Material(String),
+    /// Design Settings' Index offset field: type this number of teeth and press Enter.
+    GearIndexOffset(String),
     /// The Preform tab: type this Girdle Width and press Enter (the yield inputs apply on Enter
     /// or when the field is left).
     Yield {
-        /// The girdle diameter in millimetres.
+        /// The girdle width in millimeters.
         girdle_diameter_mm: f64,
     },
     /// The Solid viewport's view mode pill (0 Solid, 1 Path, 2 Solid+Path, 3 Diagram, 4 Ray,
     /// 5 Solid+Ray).
     ViewMode(i32),
-    /// The inspector's tab (0 Tier, 1 Preform, 2 Optimize, 3 unused: the Schedule tab is gone, 4 History).
-    InspectorTab(i32),
+    /// Opens the inspector tab.
+    InspectorTab(InspectorTab),
+    /// Picks a view at the top of the Optimize tab (Search, Tune or Paths), opening the tab
+    /// when needed. The desktop and the browser both carry it out.
+    OptimizeView(OptimizeView),
+    /// Picks a view at the top of the History tab (Steps, Trials or Variants), opening the tab
+    /// when needed. The desktop and the browser both carry it out.
+    HistoryView(HistoryView),
     /// Pick mode of the Solid viewport on the tier called this: Pick in View is pressed and the
     /// first ringed corner of the stone is clicked, which cuts the tier to that corner. Needs a
-    /// solved stone in the Solid view, so only the desktop carries it out.
+    /// solved stone in the Solid view; the desktop and the browser both carry it out.
     PickMeetCorner(String),
     /// A command of the command palette, by its id (one of [`COMMANDS`]).
     Command(String),
@@ -248,6 +386,15 @@ pub enum Perform {
 }
 
 impl Perform {
+    /// Opens the inspector tab at this UI model index.
+    ///
+    /// # Errors
+    ///
+    /// The index does not identify an inspector tab.
+    pub fn inspector_tab(index: i32) -> Result<Self, String> {
+        InspectorTab::try_from(index).map(Self::InspectorTab)
+    }
+
     /// The palette command with this id.
     #[must_use]
     pub fn command(id: &str) -> Self {
@@ -321,13 +468,18 @@ impl Perform {
             Self::NewDesign { spec, .. } => (spec.gear_teeth == 0 || spec.symmetry_order == 0)
                 .then(|| "a new design needs a gear and a symmetry order".to_owned()),
             Self::Tier(entry) => entry_problem(entry),
-            Self::ConcaveTier { edit, tier } => {
-                if tier.name.trim().is_empty() {
-                    Some("a concave tier needs a name".to_owned())
-                } else if edit.as_deref().is_some_and(|name| name.trim().is_empty()) {
+            Self::TierAction(action) => action.problem(),
+            Self::AddConcaveTier(tier) => tier
+                .name
+                .trim()
+                .is_empty()
+                .then(|| "a concave tier needs a name".to_owned()),
+            Self::EditConcaveTier { tier, change } => {
+                if tier.trim().is_empty() {
                     Some("a concave edit needs the name of the row".to_owned())
                 } else {
-                    None
+                    (change == &ConcaveEntry::default())
+                        .then(|| "a concave edit needs a field to change".to_owned())
                 }
             }
             Self::SelectTier(name)
@@ -340,17 +492,18 @@ impl Perform {
                 .trim()
                 .is_empty()
                 .then(|| "a perform needs a non-empty name".to_owned()),
+            Self::GearIndexOffset(text) => text
+                .trim()
+                .is_empty()
+                .then(|| "an index offset needs a number of teeth".to_owned()),
             Self::Steps(series) => (series.count < 1 || series.name.trim().is_empty())
                 .then(|| "a step series needs a name and at least one rung".to_owned()),
-            Self::Yield { girdle_diameter_mm } => (!girdle_diameter_mm.is_finite()
-                || *girdle_diameter_mm <= 0.0)
-                .then(|| "a girdle diameter must be a positive number".to_owned()),
+            Self::Yield { girdle_diameter_mm } => (!valid_girdle_width(*girdle_diameter_mm))
+                .then(|| "a girdle width must be a positive number".to_owned()),
             Self::ViewMode(mode) => {
-                (!(0..=5).contains(mode)).then(|| format!("view mode {mode} does not exist"))
+                (!valid_view_mode(*mode)).then(|| format!("view mode {mode} does not exist"))
             }
-            Self::InspectorTab(tab) => {
-                (!(0..=4).contains(tab)).then(|| format!("inspector tab {tab} does not exist"))
-            }
+            Self::InspectorTab(_) | Self::OptimizeView(_) | Self::HistoryView(_) => None,
             Self::Command(id) => (!COMMANDS.contains(&id.as_str()))
                 .then(|| format!("{id:?} is not a command a perform may run")),
             Self::Sequence(parts) => {
@@ -382,243 +535,5 @@ fn entry_problem(entry: &TierEntry) -> Option<String> {
             Some("an edit needs the name of the row".to_owned())
         }
         Some(_) => None,
-    }
-}
-
-/// The tier called `name` (any of its names; case and surrounding spaces do not matter).
-#[must_use]
-pub fn tier_position(design: &Design, name: &str) -> Option<usize> {
-    design.tiers.iter().position(|tier| has_name(tier, name))
-}
-
-/// The concave tier called `name` (case and surrounding spaces do not matter).
-#[must_use]
-pub fn concave_position(design: &Design, name: &str) -> Option<usize> {
-    design
-        .concave_tiers
-        .iter()
-        .position(|tier| tier.name.trim().eq_ignore_ascii_case(name.trim()))
-}
-
-fn has_name(tier: &ConstraintTier, name: &str) -> bool {
-    tier.names()
-        .into_iter()
-        .any(|known| known.trim().eq_ignore_ascii_case(name.trim()))
-}
-
-/// The Meets combo and text the form shows for the tier at `index`.
-fn form_meets(design: &Design, index: usize) -> (i32, String) {
-    if let Some(target) = design.tier_target(index) {
-        return match target {
-            TierTarget::DepthMm(mm) => (3, mm.to_string()),
-            TierTarget::GirdleThicknessMm(mm) => (4, mm.to_string()),
-            TierTarget::TableWidthMm(mm) => (5, mm.to_string()),
-            TierTarget::GirdleThicknessRatio(ratio) => (4, share_text(ratio)),
-            TierTarget::TableWidthRatio(ratio) => (5, share_text(ratio)),
-            TierTarget::CenterPoint => (6, String::new()),
-        };
-    }
-    match design.tiers.get(index).map(|tier| &tier.constraint) {
-        Some(MeetConstraint::MeetNamed(names)) => (1, names.join(", ")),
-        Some(MeetConstraint::ScaleReference(value)) => (2, value.to_string()),
-        Some(MeetConstraint::MeetExisting) | None => (0, String::new()),
-    }
-}
-
-/// A share of the stone's width as the value field shows it: `0.02` is `2%`.
-fn share_text(ratio: f64) -> String {
-    format!("{}%", (ratio * 1e4).round() / 100.0)
-}
-
-/// An index list as the Indices field shows it.
-fn index_text(indices: &[f64]) -> String {
-    indices
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The values the Tier form's Save action receives for `entry` in `design`.
-///
-/// An edit starts from the picked row, as the form fills itself when a row is clicked (the
-/// angle without its sign: the table prints a pavilion angle as a plain number and the row
-/// keeps its side), and replaces the fields the entry names.
-///
-/// # Errors
-///
-/// A sentence for the learner: the row to edit does not exist, or a new tier has no angle.
-pub fn resolve_tier(design: &Design, entry: &TierEntry) -> Result<TierSave, String> {
-    let Some(wanted) = entry.edit.as_deref() else {
-        let angle = entry
-            .angle
-            .clone()
-            .ok_or_else(|| "A new tier needs an angle.".to_owned())?;
-        let (constraint_kind, constraint_text) = entry.meets.clone().unwrap_or((0, String::new()));
-        return Ok(TierSave {
-            index: -1,
-            angle,
-            constraint_kind,
-            constraint_text,
-            name: entry.name.clone().unwrap_or_default(),
-            indices: entry.indices.clone().unwrap_or_default(),
-        });
-    };
-    let position = tier_position(design, wanted)
-        .ok_or_else(|| format!("There is no tier called '{}' to change.", wanted.trim()))?;
-    let tier = &design.tiers[position];
-    let (constraint_kind, constraint_text) = entry
-        .meets
-        .clone()
-        .unwrap_or_else(|| form_meets(design, position));
-    Ok(TierSave {
-        index: i32::try_from(position).map_err(|_| "The design has too many tiers.".to_owned())?,
-        angle: entry
-            .angle
-            .clone()
-            .unwrap_or_else(|| tier.angle_deg.abs().to_string()),
-        constraint_kind,
-        constraint_text,
-        name: entry.name.clone().unwrap_or_else(|| tier.name.clone()),
-        indices: entry
-            .indices
-            .clone()
-            .unwrap_or_else(|| index_text(&tier.indices)),
-    })
-}
-
-/// The palette command that does what raises UI event `name`, when one does it and nothing
-/// else needs to happen first.
-fn event_command(name: &str) -> Option<&'static str> {
-    match name {
-        SOLVE_REQUESTED => Some(CMD_SOLVE),
-        SNAPSHOT_TAKEN => Some("solve.snapshot"),
-        SHORTCUTS_OPENED => Some("help.shortcuts"),
-        HELP_OPENED => Some("help.manual"),
-        SNAP_TOGGLED => Some("view.snap"),
-        SLICE_STARTED => Some("view.slice"),
-        _ => None,
-    }
-}
-
-/// The fresh-design recipe for a goal that states the gear, the symmetry and the mirror.
-fn fresh_design(gear_teeth: u32, symmetry_order: u32, mirror: bool) -> Option<Perform> {
-    Some(Perform::NewDesign {
-        template_index: 0,
-        spec: Box::new(FreshDesignSpec {
-            gear_teeth: i32::try_from(gear_teeth).ok()?,
-            symmetry_order,
-            mirror,
-            material: MaterialSelection::none(),
-            preform: EMPTY_START_PREFORM,
-        }),
-    })
-}
-
-/// The parts of the default recipe for `goal`, or `None` when the goal does not say enough.
-fn default_parts(goal: &Goal) -> Option<Vec<Perform>> {
-    match goal {
-        Goal::Manual
-        | Goal::TierExists(_)
-        | Goal::TierCountAtLeast(_)
-        | Goal::ConcaveTiersAtLeast(_)
-        | Goal::DesignRebuilt { .. }
-        | Goal::YieldApplied
-        | Goal::Check { .. }
-        | Goal::Any(_) => None,
-        Goal::Event(name) => event_command(name).map(|id| vec![Perform::command(id)]),
-        Goal::TierMatches {
-            name,
-            angle_deg,
-            indices,
-            constraint_kind,
-            ..
-        } => {
-            // Only the Meets kinds that need no further text can be derived; a named facet or
-            // an exact scale value needs a recipe of its own.
-            let mut entry = TierEntry::of(name).angle(&angle_deg.abs().to_string());
-            match constraint_kind {
-                None => {}
-                Some(MeetKind::Unspecified) => entry = entry.meets(0, ""),
-                Some(MeetKind::Named | MeetKind::ExactScale) => return None,
-            }
-            if let Some(list) = indices {
-                entry = entry.indices(&index_text(list));
-            }
-            Some(vec![Perform::Tier(entry)])
-        }
-        Goal::Material(name) => Some(vec![Perform::Material(name.clone())]),
-        Goal::SolvedClosed => Some(vec![Perform::solve()]),
-        Goal::ViewMode(mode) => Some(vec![Perform::ViewMode(*mode)]),
-        Goal::InspectorTab(tab) => Some(vec![Perform::InspectorTab(*tab)]),
-        Goal::FreshDesign {
-            gear_teeth,
-            symmetry_order,
-            mirror,
-        } => fresh_design(*gear_teeth, *symmetry_order, *mirror).map(|design| vec![design]),
-        Goal::All(goals) => {
-            let mut parts: Vec<Perform> = Vec::new();
-            let mut events: Vec<&str> = Vec::new();
-            for goal in goals {
-                if let Goal::Event(name) = goal {
-                    events.push(name);
-                } else {
-                    parts.extend(default_parts(goal)?);
-                }
-            }
-            // An event the other parts raise by themselves needs nothing of its own; any other
-            // event is an action of its own.
-            for name in events {
-                let raised_by_parts = (name == NEW_DESIGN_CREATED
-                    && parts
-                        .iter()
-                        .any(|part| matches!(part, Perform::NewDesign { .. })))
-                    || event_command(name).is_some_and(|id| {
-                        parts
-                            .iter()
-                            .any(|part| matches!(part, Perform::Command(known) if known == id))
-                    });
-                if !raised_by_parts {
-                    parts.extend(default_parts(&Goal::Event(name.to_owned()))?);
-                }
-            }
-            Some(parts)
-        }
-    }
-}
-
-/// The recipe the step's own goal implies, or `None` when the goal does not say enough to
-/// derive one (a Check goal, an exact Meets value, a dialog's outcome).
-#[must_use]
-pub fn default_perform(goal: &Goal) -> Option<Perform> {
-    let mut parts = default_parts(goal)?;
-    match parts.len() {
-        0 => None,
-        1 => parts.pop(),
-        _ => Some(Perform::Sequence(parts)),
-    }
-}
-
-/// Puts the final recipe on every action step of `guides`: the one `perform_table` lists for it,
-/// else the one its goal implies. A step that already carries a recipe (a generated lesson's)
-/// keeps it, and a reading step never gets one.
-pub(super) fn attach_performs(guides: &mut [Guide]) {
-    let table = perform_table::entries();
-    for guide in guides.iter_mut() {
-        for step in &mut guide.steps {
-            if step.perform.is_some() || step.is_manual() {
-                continue;
-            }
-            let listed = table
-                .iter()
-                .find(|entry| entry.guide == guide.id && entry.step == step.title);
-            step.perform = match listed {
-                Some(entry) => match &entry.action {
-                    Action::Do(perform) => Some(perform.clone()),
-                    Action::SkipOnly => None,
-                },
-                None => default_perform(&step.goal),
-            };
-        }
     }
 }

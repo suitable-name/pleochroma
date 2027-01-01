@@ -7,18 +7,20 @@
 //!
 //! - the f16 decode over all 65536 bit patterns, bit for bit (a NaN matches any NaN);
 //! - `pcb_unpack_oct` and `pcb_oct_decode` over a 256 x 256 lattice of codes, once as stored and
-//!   once shifted by an offset that leaves the square, so the reflection branch runs as well.
+//!   once shifted by an offset that leaves the square, so the reflection branch runs as well;
+//! - `pcb_oct_decode` and its sign rule `pcb_signed_like` on positive and negative zero, given as
+//!   float words (no packed code decodes to zero).
 //!
 //! The probe is appended to the phase B unit here, in the test: the shipped shader is untouched.
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 
 use crate::renderer::{
     gpu::{GpuContext, compute, path_cache::phase_b_source, test_support::context_or_skip},
-    path_cache::record::{f16_bits_to_f32, oct_decode, oct_unpack},
+    path_cache::record::{f16_bits_to_f32, oct_decode, oct_encode, oct_unpack},
 };
 
-/// The binding of the probe's output, outside every shipped unit (the beam units end at 208).
+/// The binding of the probe's output, outside every shipped unit.
 const PROBE_BINDING: u32 = 230;
 
 /// The probe's entry point.
@@ -96,8 +98,10 @@ fn run_probe(ctx: &GpuContext) -> Vec<u32> {
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    compute::readback(&ctx.device, &ctx.queue, &out, CASES * WORDS_PER_CASE)
+    )
+    .expect("the decode probe dispatch finishes");
+    ctx.checked_readback(&out, CASES * WORDS_PER_CASE, "path_cache::decode")
+        .expect("the decode probe reads back")
 }
 
 /// Whether two decoded halves are the same value: equal bits, or both NaN.
@@ -169,6 +173,157 @@ fn oct_worst(out: &[u32]) -> (f32, usize) {
     (worst, over)
 }
 
+/// The bits of `-0.0`.
+const NEG_ZERO: u32 = 0x8000_0000;
+
+/// The bindings of the signed-zero probe's input and output.
+const ZERO_IN_BINDING: u32 = 231;
+
+/// The signed-zero probe: per case two input words read as floats, decoded by the shipped
+/// `pcb_oct_decode`, and `pcb_signed_like(1.0, word)` for each word.
+const ZERO_PROBE_WGSL: &str = r"
+@group(0) @binding(230) var<storage, read_write> pcb_probe_out: array<u32>;
+@group(0) @binding(231) var<storage, read> pcb_probe_in: array<u32>;
+
+@compute @workgroup_size(64)
+fn pcb_probe_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= arrayLength(&pcb_probe_in) / 2u) {
+        return;
+    }
+    let x = bitcast<f32>(pcb_probe_in[i * 2u]);
+    let y = bitcast<f32>(pcb_probe_in[i * 2u + 1u]);
+    let direction = pcb_oct_decode(vec2<f32>(x, y));
+    let base = i * 5u;
+    pcb_probe_out[base + 0u] = bitcast<u32>(direction.x);
+    pcb_probe_out[base + 1u] = bitcast<u32>(direction.y);
+    pcb_probe_out[base + 2u] = bitcast<u32>(direction.z);
+    pcb_probe_out[base + 3u] = bitcast<u32>(pcb_signed_like(1.0, x));
+    pcb_probe_out[base + 4u] = bitcast<u32>(pcb_signed_like(1.0, y));
+}
+";
+
+/// The signed-zero positions with the unit direction each must decode to, worked out from the
+/// octahedral map: interior, seam (`|p| = 1`), reflected past an edge, and two folded controls
+/// whose components take their signs from nonzero coordinates.
+fn signed_zero_cases() -> Vec<([u32; 2], Vec3)> {
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let mut cases = Vec::new();
+    for zero in [0, NEG_ZERO] {
+        for (along, expected) in [
+            (0.5_f32, Vec3::new(0.0, half, half)),
+            (1.0, Vec3::new(0.0, 1.0, 0.0)),
+            (1.5, Vec3::new(0.0, half, half)),
+            (-1.5, Vec3::new(0.0, -half, half)),
+        ] {
+            cases.push(([zero, along.to_bits()], expected));
+            // The same position with the axes swapped.
+            cases.push((
+                [along.to_bits(), zero],
+                Vec3::new(expected.y, expected.x, expected.z),
+            ));
+        }
+        for other in [0, NEG_ZERO] {
+            cases.push(([zero, other], Vec3::Z));
+        }
+    }
+    // (0.8, 0.8) lies below the equator: (0.2, 0.2, -0.6) normalised.
+    let folded = Vec3::new(0.301_511_35, 0.301_511_35, -0.904_534);
+    cases.push(([0.8_f32.to_bits(), 0.8_f32.to_bits()], folded));
+    cases.push((
+        [(-0.8_f32).to_bits(), 0.8_f32.to_bits()],
+        Vec3::new(-folded.x, folded.y, folded.z),
+    ));
+    cases
+}
+
+/// Runs the signed-zero probe over `words` (two per case), five output words per case.
+fn run_zero_probe(ctx: &GpuContext, words: &[u32]) -> Vec<u32> {
+    let source = format!("{}\n{ZERO_PROBE_WGSL}", phase_b_source());
+    let input = compute::upload(
+        &ctx.device,
+        "path cache signed zero probe in",
+        words,
+        wgpu::BufferUsages::STORAGE,
+    );
+    let count = words.len() / 2;
+    let out = compute::zeroed_buffer::<u32>(
+        &ctx.device,
+        "path cache signed zero probe out",
+        count * 5,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let pipeline = compute::create_compute_pipeline(&ctx.device, PROBE_ENTRY, &source, PROBE_ENTRY);
+    let bind_group = compute::bind_buffers(
+        &ctx.device,
+        "path cache signed zero probe bind group",
+        &pipeline,
+        &[(PROBE_BINDING, &out), (ZERO_IN_BINDING, &input)],
+    );
+    let workgroups = u32::try_from(count.div_ceil(64)).expect("the workgroup count fits in u32");
+    compute::dispatch_and_wait(
+        &ctx.device,
+        &ctx.queue,
+        &pipeline,
+        &bind_group,
+        (workgroups, 1, 1),
+    )
+    .expect("the signed zero probe dispatch finishes");
+    ctx.checked_readback(&out, count * 5, "path_cache::signed_zero")
+        .expect("the signed zero probe reads back")
+}
+
+/// The CPU twins count a zero of either sign as positive. The
+/// decode of each signed-zero position is the stated direction, and the encoder's fold gives a
+/// `-0.0` coordinate the positive side. Fails when `-0.0` is treated as negative.
+#[test]
+fn signed_zero_counts_as_positive_in_the_cpu_twins() {
+    for (words, expected) in signed_zero_cases() {
+        let got = oct_decode(Vec2::new(
+            f32::from_bits(words[0]),
+            f32::from_bits(words[1]),
+        ));
+        assert!(
+            got.abs_diff_eq(expected, OCT_TOLERANCE),
+            "{words:x?}: {got:?}"
+        );
+    }
+    // Below the equator, `x = -0.0` folds to the positive side: (1 - 0.6 / 1.4, 1 - 0).
+    let folded = oct_encode(Vec3::new(-0.0, 0.6, -0.8));
+    assert!((folded.x - 4.0 / 7.0).abs() < 1e-6, "{folded:?}");
+    let folded = oct_encode(Vec3::new(0.6, -0.0, -0.8));
+    assert!((folded.y - 4.0 / 7.0).abs() < 1e-6, "{folded:?}");
+}
+
+/// The shipped WGSL decoder gets signed zeros as words and
+/// counts both as positive. Fails when `pcb_signed_like` tests `>` instead of `>=` or takes
+/// `-0.0` for negative, or when a signed-zero position decodes to another direction.
+#[test]
+fn the_gpu_decoder_counts_signed_zero_as_positive() {
+    let Some(ctx) = context_or_skip("the_gpu_decoder_counts_signed_zero_as_positive") else {
+        return;
+    };
+    let cases = signed_zero_cases();
+    let words: Vec<u32> = cases.iter().flat_map(|(words, _)| *words).collect();
+    assert!(words.contains(&0) && words.contains(&NEG_ZERO));
+    let out = run_zero_probe(&ctx, &words);
+    assert_eq!(out.len(), cases.len() * 5);
+    for ((words, expected), got) in cases.iter().zip(out.as_chunks::<5>().0) {
+        let direction = Vec3::from_array(direction_at(got, 0));
+        assert!(
+            direction.abs_diff_eq(*expected, OCT_TOLERANCE),
+            "{words:x?}: {direction:?}, expected {expected:?}"
+        );
+        for (word, sign) in words.iter().zip([got[3], got[4]]) {
+            let value = f32::from_bits(*word);
+            let wanted = if value < 0.0 { -1.0_f32 } else { 1.0 };
+            assert_eq!(sign, wanted.to_bits(), "sign rule of {word:#010x}");
+        }
+    }
+}
+
+/// `pcb_oct_decode` and `record::oct_decode` give the same direction over the whole code
+/// lattice, also for positions pushed outside the square by the dispersion shift.
 #[test]
 fn the_gpu_record_decode_matches_the_cpu_twin() {
     let Some(ctx) = context_or_skip("the_gpu_record_decode_matches_the_cpu_twin") else {

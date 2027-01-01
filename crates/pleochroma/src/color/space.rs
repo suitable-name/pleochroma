@@ -18,8 +18,8 @@
 //! ```
 //!
 //! The output uses the piecewise sRGB curve, not a plain 1/2.2 gamma (see
-//! `tests/color_tests.rs`). Display P3, Rec.2020 and `ACEScg` are reachable via
-//! `xyz_to_rgb_in_space`, but no caller picks a `space` other than `Srgb` yet.
+//! `tests/color_tests/main.rs`). The other spaces go through `xyz_to_rgb_in_space`; the screen
+//! is always sRGB, and an exported picture or video names the space it is written in.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -207,6 +207,17 @@ pub enum ColorSpace {
 }
 
 impl ColorSpace {
+    /// The name shown to people and written into file names.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Srgb => "sRGB",
+            Self::DisplayP3 => "Display P3",
+            Self::Rec2020 => "Rec.2020",
+            Self::AcesCg => "ACEScg",
+        }
+    }
+
     /// The XYZ->RGB matrix, row-major (`row[0]` produces R, `row[1]` produces G,
     /// `row[2]` produces B), for CIE 1931 XYZ with `Y` normalized to 1.0 at the space's
     /// own reference white.
@@ -309,12 +320,9 @@ impl ColorSpace {
     /// [`Self::encode`] under an explicit [`HighlightRule`] instead of the process's one.
     #[must_use]
     pub fn encode_with(self, xyz: Vec3, tonemap: ToneMap, highlights: HighlightRule) -> [u8; 4] {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the encoded value is clamped to 0..=1, so encoded * 255 + 0.5 lies in 0.5..=255.5 and truncates to 0..=255"
-        )]
-        let quantize = |encoded: f32| -> u8 { encoded.mul_add(255.0, 0.5) as u8 };
+        // The encoded value is clamped to 0..=1, so `encoded * 255 + 0.5` lies in 0.5..=255.5 and
+        // truncates to 0..=255.
+        let quantize = |encoded: f32| -> u8 { crate::cast::f32_to_u8(encoded.mul_add(255.0, 0.5)) };
         let [r, g, b] = self.encode_unquantized_with(xyz, tonemap, highlights);
         [quantize(r), quantize(g), quantize(b), 255]
     }
@@ -374,5 +382,32 @@ impl ColorSpace {
             encode_channel(toned_rgb.y),
             encode_channel(toned_rgb.z),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ColorSpace;
+    use crate::render_setup::icc_profile::build;
+
+    /// Whether `bytes` hold `text` as it stands.
+    fn holds(bytes: &[u8], text: &str) -> bool {
+        bytes.windows(text.len()).any(|window| window == text.as_bytes())
+    }
+
+    #[test]
+    fn every_color_space_has_one_name() {
+        for (space, name) in [
+            (ColorSpace::Srgb, "sRGB"),
+            (ColorSpace::DisplayP3, "Display P3"),
+            (ColorSpace::Rec2020, "Rec.2020"),
+            (ColorSpace::AcesCg, "ACEScg"),
+        ] {
+            assert_eq!(space.label(), name);
+        }
+        for space in [ColorSpace::DisplayP3, ColorSpace::Rec2020, ColorSpace::AcesCg] {
+            assert!(holds(&build(space), space.label()), "{space:?}");
+        }
+        assert!(!holds(&build(ColorSpace::Rec2020), "Rec. 2020"));
     }
 }

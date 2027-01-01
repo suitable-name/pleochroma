@@ -49,7 +49,7 @@ fn an_edited_concave_tier_leaves_no_stale_footnotes_on_the_next_export() {
     );
 }
 
-/// Only a line the export marked (or an unmarked line an earlier version wrote for a tier
+/// Only a line the export marked (or an unmarked line that an older file holds for a tier
 /// the design has now, byte for byte) is generated; everything else is the user's, however
 /// it looks.
 #[test]

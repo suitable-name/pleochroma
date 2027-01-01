@@ -19,19 +19,19 @@
 //! 3. `drag_move`: `manipulate::drag_value` -> `EditIntent::DragTier` posted into an
 //!    [`EditIntentQueue`](super::edit_intent::EditIntentQueue), so a burst of pointer moves
 //!    costs ONE apply/replan per 16 ms.
-//! 4. The queue's drain applies the value through `EditorState::{set_tier_angle,
-//!    pin_tier_mast, rotate_tier_indices}` (coalescing edits on one gesture clock),
-//!    refreshes the panel and submits a replan; the live re-solve lands as a normal
-//!    solid-preview frame.
-//! 5. `drag_end` flushes the newest pointer value, ends the coalescing run and toasts;
-//!    `drag_cancel` undoes the gesture's one step.
+//! 4. The queue's drain applies the value through the shared `gesture::apply_step`
+//!    (coalescing edits on one gesture clock), refreshes the panel and submits a replan;
+//!    the live re-solve lands as a normal solid-preview frame. A design that is no longer
+//!    the one the gesture started on stops it.
+//! 5. `drag_end` flushes the newest pointer value and closes the gesture
+//!    (`ActiveDrag::finish`); `drag_cancel` undoes the gesture's one step.
 //!
 //! # Slice mode
 //!
 //! [`slice`] adds the "Slice" tool on top of the same session: a mouse line becomes a
 //! PROVISIONAL tier (never in `EditorState`, never in the undo history) that is rendered
-//! by submitting a replan of the committed design plus that tier under the reserved
-//! generation [`PROVISIONAL_GENERATION`]. The sink keeps such frames out of
+//! by submitting a replan of the committed design plus that tier under a reserved
+//! provisional generation (`ProvisionalSlice::generation`). The sink keeps such frames out of
 //! `solid_last_solved`, the tier table and the path tracer's planes
 //! ([`frame_updates_mast_cache`]); the three handles attach to the provisional facet and
 //! a drag on it edits the session's design clone in place, with no history entry and no
@@ -55,11 +55,13 @@
 //! # Staying cheap
 //!
 //! [`on_frame_landed`] runs after EVERY solid-preview frame (an orbit produces dozens a
-//! second). It reads a few `Mutex`es, reuses one cached
+//! second). It reads a few locks, compares the traced stone with the one the Stone tab shows,
+//! places the handles, the axis lines and the surface marks, and works out the rest only when
+//! the design, its solve or the stone changed. It reuses one cached
 //! [`FacetMap`](crate::gui::solid_preview::facet_map::FacetMap) until the design or the
-//! solved masts change, and projects only the handle points; nothing else. While a drag is
-//! active the handles are left exactly where the drag started (the pixel-to-value mapping is
-//! fixed for the gesture) and only the "follows your drag" feedback is refreshed.
+//! solved masts change. While a drag is active the handles are left exactly where the drag
+//! started (the pixel-to-value mapping is fixed for the gesture) and only the "follows your
+//! drag" feedback is refreshed.
 
 mod crystal_axis_overlay;
 mod diagram;
@@ -72,14 +74,16 @@ mod meet_pick;
 mod slice;
 mod surface_overlay;
 #[cfg(feature = "ui-harness")]
-pub use harness_explain::handles_hidden_reason;
+pub use harness_explain::{
+    handles_hidden_reason, land_solid_frame, meet_pick_report, shown_cut_tiers, solid_stone_bounds,
+};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_large_handles;
 
 use crate::{
-    MainWindow, ManipulateModel,
+    CrystalAxisModel, MainWindow, ManipulateModel, SolidPreviewModel, ViewportModel,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
@@ -87,6 +91,7 @@ use crate::{
             state::EditorState,
             view::SolidLastSolved,
         },
+        render::crystal_axis_ui::TracedStone,
         solid_preview::{
             diagram2d::PanelKind,
             facet_map::FacetMap,
@@ -98,10 +103,14 @@ use crate::{
     },
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
-use pleochroma_cut_core::ConstraintTier;
 use pleochroma_editor::{
     guide::viewing_events as events,
-    manipulate::{FacetFrame, HandleKind, HandleLayout, SnapMode},
+    manipulate::{
+        ActiveDrag, DiscardReason, FacetFrame, GestureSamples, HandleKind, HandleLayout,
+        HandleTarget,
+        pick_mode::{PickExit, PickSession},
+        provisional::frame_updates_mast_cache,
+    },
 };
 use slint::ComponentHandle as _;
 use std::{
@@ -110,46 +119,25 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The generation a solid-preview frame of the PROVISIONAL slice design is stamped with.
-///
-/// Above every real `EditorState` generation (a session would need 2^63 edits to get
-/// there) and above every `generation_floor` the plan worker holds, but never
-/// `u64::MAX` itself. A frame carrying it describes a design that is not the
-/// committed one, so `gui::solid_sink` keeps it out of `solid_last_solved`, out of the
-/// tier table (`apply_matching_preview_frame`) and out of the path tracer's plane
-/// slot; see [`frame_updates_mast_cache`].
-pub(super) const PROVISIONAL_GENERATION: u64 = u64::MAX - 1;
-
-/// Whether a frame stamped `generation` describes the committed design, and so may
-/// update `solid_last_solved`, the tier table, the mast cache and the path tracer's
-/// planes. `false` only for [`PROVISIONAL_GENERATION`].
-pub(super) const fn frame_updates_mast_cache(generation: u64) -> bool {
-    generation != PROVISIONAL_GENERATION
-}
-
-/// Whether a provisional slice exists right now (facet clicks select nothing then).
-pub(super) fn provisional_active() -> bool {
-    slice::is_active()
-}
-
-/// The solved masts of a provisional-generation frame, handed over by the sink (which
-/// never writes them into `solid_last_solved`). Ignored without a session.
-pub(super) fn note_provisional_masts(masts: Vec<SolvedTier>) {
-    slice::note_masts(masts);
+/// The solved masts of a provisional-generation frame stamped `generation`, handed over by
+/// the sink (which never writes them into `solid_last_solved`). Ignored without a session,
+/// and for a frame that answers an older revision of the provisional design.
+pub(super) fn note_provisional_masts(generation: u64, masts: Vec<SolvedTier>) {
+    slice::note_masts(generation, masts);
 }
 
 /// A replan of the COMMITTED design was just submitted: it replaced whatever provisional
 /// replan was still queued (the plan gate keeps only the newest job), so the Slice tool
-/// stops waiting for that frame. See `slice::landed_action`.
-pub(super) fn note_committed_replan_submitted() {
-    slice::clear_awaiting();
+/// stops waiting for that frame. See `ProvisionalSlice::landed_action`.
+pub(super) fn note_committed_replan_submitted(ui: &MainWindow) {
+    slice::clear_awaiting(ui);
 }
 
 /// The planes of a provisional-generation frame, handed over by the sink so redraws that
 /// reproject the committed planes keep showing the provisional facet. Ignored without a
 /// session or for planes that do not match it.
-pub(super) fn note_provisional_planes(planes: &[(glam::Vec3, f32)]) {
-    slice::note_planes(planes);
+pub(super) fn note_provisional_planes(generation: u64, planes: &[(glam::Vec3, f32)]) {
+    slice::note_planes(generation, planes);
 }
 
 /// A tier-list selection change is about to replan the committed design: the
@@ -157,6 +145,11 @@ pub(super) fn note_provisional_planes(planes: &[(glam::Vec3, f32)]) {
 pub(super) fn drop_provisional_for_selection(ui: &MainWindow) {
     meet_pick::leave_for_selection(ui);
     slice::drop_for_selection(ui);
+}
+
+/// A preview is about to take the picture: the provisional slice would be drawn under it.
+pub(super) fn drop_provisional_for_preview(ui: &MainWindow) {
+    slice::drop_for_preview(ui);
 }
 
 /// Pushes the Meet Point row and the Pick Meet pill's availability for the selected tier.
@@ -174,13 +167,13 @@ struct Shared {
     /// The last frame's pick buffer, which pick mode reads to see which corners are hidden.
     pick: Arc<Mutex<Option<PickBuffer>>>,
     /// The last frame's facet-id-to-tier tables.
-    facet_owners: Arc<Mutex<FacetOwners>>,
+    facet_owners: Arc<Mutex<Arc<FacetOwners>>>,
 }
 
 /// What the handles are currently drawn on: the selected tier, the facet whose
 /// centroid anchors them, and their layout in the pick frame of the frame they were
 /// computed from.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Target {
     tier: usize,
     frame: FacetFrame,
@@ -189,9 +182,27 @@ struct Target {
     /// Whether `tier` is the provisional slice tier (an index one past the committed
     /// design's last tier) rather than a tier of `EditorState`.
     provisional: bool,
+    /// The facet the handles anchor on (`None` at a provisional slice's tangency contact).
+    facet: Option<u32>,
     /// Set when the handles sit on a Diagram panel: which panel, which handles it offers,
     /// and the index handle's rotation about the panel centre. `None` in the 3D views.
     diagram: Option<diagram::DiagramPlacement>,
+}
+
+impl Target {
+    /// The shared handle target a gesture begins on.
+    fn handle_target(&self) -> HandleTarget {
+        HandleTarget {
+            // The desktop asks the editor state for the relation (`handles::driven_relation`).
+            driven_by: None,
+            tier: self.tier,
+            frame: self.frame,
+            layout: self.layout,
+            label: self.label.clone(),
+            provisional: self.provisional,
+            facet: self.facet,
+        }
+    }
 }
 
 /// The [`FacetMap`] of one (design generation, solved-masts generation) pair, kept so
@@ -214,20 +225,31 @@ struct HandleSession {
     hover_hint_active: bool,
     /// Last semantic selection-hint inputs handled while the hint line was available.
     /// This catches relation and preference edits on the same selected tier.
-    selection_hint_context: Option<handles::SelectionHintContext>,
+    selection_hint_context: Option<pleochroma_editor::manipulate::selection_hint::SelectionContext>,
     /// The gesture in progress, if any.
-    drag: Option<drag::ActiveDrag>,
+    drag: Option<ActiveDrag>,
+    /// The gesture numbers: only the gesture that posted a queued drag sample takes it.
+    samples: GestureSamples,
     /// The Slice tool's line gesture and provisional tier.
     slice: slice::SliceState,
     /// The Diagram panel the pointer last entered that offered handles; the handles sit on
     /// it while it keeps offering them (see `diagram::follow_pointer`).
     diagram_panel: Option<PanelKind>,
-    /// Pick mode and the corners it offers.
-    pick: meet_pick::PickSession,
+    /// Pick mode, the corners it offers and the Meet Point row's stamp.
+    pick: PickSession,
+    /// The facet ids outlined for pick mode's lit ring.
+    pick_outline: Vec<u32>,
+    /// The Show Surface Finish overlay's per-facet planes and finishes of the last frame
+    /// numbering, so a camera frame does not work them out again.
+    surface_finishes: Option<surface_overlay::FinishCache>,
+    /// What the Stone tab's derived state shows; see `crystal_axis_overlay::on_frame`.
+    traced_stone: Option<TracedStone>,
+    /// The shown names of all tiers, with the design generation they were built for.
+    tier_names: Option<(u64, Rc<Vec<String>>)>,
 }
 
-impl HandleSession {
-    const fn new() -> Self {
+impl Default for HandleSession {
+    fn default() -> Self {
         Self {
             target: None,
             facet_map: None,
@@ -235,66 +257,78 @@ impl HandleSession {
             hover_hint_active: false,
             selection_hint_context: None,
             drag: None,
+            samples: GestureSamples::new(),
             slice: slice::SliceState::new(),
             diagram_panel: None,
-            pick: meet_pick::PickSession::new(),
+            pick: PickSession::new(),
+            pick_outline: Vec::new(),
+            surface_finishes: None,
+            traced_stone: None,
+            tier_names: None,
         }
     }
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The session, UI-thread-only like `facet_overlay`'s `FACET_OVERLAY`. Never
     /// borrowed across a call that can re-enter (a drag is taken out of it while it
     /// is being worked on and put back afterwards).
-    static SESSION: RefCell<HandleSession> = const { RefCell::new(HandleSession::new()) };
+    static SESSION: HandleSession, holds: |_| false;
+
     /// The handles [`setup_manipulate_callbacks`] captured, for [`on_frame_landed`].
-    static CTX: RefCell<Option<Shared>> = const { RefCell::new(None) };
-}
-
-/// The handle `kind` int `ManipulateModel` uses (`0` angle, `1` depth, `2` index).
-const fn kind_from_int(kind: i32) -> Option<HandleKind> {
-    match kind {
-        0 => Some(HandleKind::Angle),
-        1 => Some(HandleKind::Depth),
-        2 => Some(HandleKind::Index),
-        _ => None,
-    }
-}
-
-/// The inverse of [`kind_from_int`].
-const fn kind_to_int(kind: HandleKind) -> i32 {
-    match kind {
-        HandleKind::Angle => 0,
-        HandleKind::Depth => 1,
-        HandleKind::Index => 2,
-    }
-}
-
-/// How finely a drag snaps: the Snap pill turns snapping off outright, otherwise Shift
-/// selects the fine step.
-const fn snap_mode(shift: bool, snap_off: bool) -> SnapMode {
-    if snap_off {
-        SnapMode::Off
-    } else if shift {
-        SnapMode::Fine
-    } else {
-        SnapMode::Coarse
-    }
-}
-
-/// A tier's name for hints and toasts: its own name, else `"tier N"` (1-based, like the
-/// tier table's `#` column).
-fn tier_label(tier: &ConstraintTier, index: usize) -> String {
-    if tier.name.is_empty() {
-        format!("tier {}", index + 1)
-    } else {
-        tier.name.clone()
-    }
+    static CTX: Option<Shared>, holds: Option::is_some;
 }
 
 /// Writes `text` into the hint line under the toolbar.
 fn set_hint(ui: &MainWindow, text: &str) {
     ui.global::<ManipulateModel>().set_hint_text(text.into());
+}
+
+/// Whether the picture offers Slice and Pick Meet: the editor's own design, drawn with the Solid
+/// layer. The view asks the same two properties (`ShowState.tools`).
+fn view_offers_tools(ui: &MainWindow) -> bool {
+    ui.global::<SolidPreviewModel>().get_solid_selected()
+        && !ui.global::<ViewportModel>().get_view_only()
+}
+
+/// Writes the hint that applies while no handle is under the pointer: the armed pick's, else the
+/// Slice tool's, else the selected tier's, else nothing. A lit facet handle keeps its own hint.
+fn rest_the_hint_line(ui: &MainWindow, ctx: &Shared) {
+    if meet_pick::is_armed() {
+        meet_pick::sync_lit(ui, ctx);
+        return;
+    }
+    if SESSION.with(|session| session.hovered.is_some()) {
+        return;
+    }
+    slice::resting_hint(ui);
+    handles::reword_selection_hint(ui, ctx);
+}
+
+/// The picture has another view or another owner: Pick Meet ends where it is not offered, and the
+/// hint line says what still applies. Runs in the next turn, because the callers hold borrows.
+pub(in crate::gui) fn picture_changed(ui: &MainWindow) {
+    // The post fails only when the event loop is gone, and then no picture is left to follow.
+    let _ = ui.as_weak().upgrade_in_event_loop(|ui| {
+        if let Some(ctx) = CTX.with(Clone::clone) {
+            follow_picture(&ui, &ctx);
+        }
+    });
+}
+
+/// [`picture_changed`]'s work, in the turn after the change.
+fn follow_picture(ui: &MainWindow, ctx: &Shared) {
+    let axis = ui.global::<CrystalAxisModel>();
+    // A drag holds its handles and its hint, and its end places both anew.
+    if ui.global::<ManipulateModel>().get_dragging() || axis.get_dragging() {
+        return;
+    }
+    handles::refresh_handles(ui, ctx);
+    meet_pick::refresh(ui, ctx);
+    // A lit axis handle keeps its hint.
+    if axis.get_hovered() < 0 {
+        rest_the_hint_line(ui, ctx);
+    }
 }
 
 /// Wires every `ManipulateModel` callback and stores the shared handles for
@@ -316,7 +350,7 @@ pub(super) fn setup_manipulate_callbacks(
         pick: Arc::clone(&solid_pick_state.pick),
         facet_owners: Arc::clone(&solid_pick_state.facet_owners),
     };
-    CTX.with(|cell| *cell.borrow_mut() = Some(ctx.clone()));
+    CTX.set(Some(ctx.clone()));
     wire_pointer_callbacks(ui, &ctx);
     wire_drag_callbacks(ui, &ctx);
     wire_slice_callbacks(ui, &ctx);
@@ -332,7 +366,7 @@ fn wire_slice_callbacks(ui: &MainWindow, ctx: &Shared) {
         if let Some(ui) = ui_weak.upgrade() {
             // The two tools exclude each other: switching Slice on ends pick mode.
             if ui.global::<ManipulateModel>().get_slice_mode() {
-                meet_pick::leave(&ui, &toggle_ctx, meet_pick::Exit::Slice);
+                meet_pick::leave(&ui, &toggle_ctx, PickExit::Slice);
             }
             slice::toggled(&ui, &toggle_ctx);
         }
@@ -386,7 +420,7 @@ fn wire_provisional_buttons(ui: &MainWindow, ctx: &Shared) {
     let discard_ctx = ctx.clone();
     model.on_slice_discard(move || {
         if let Some(ui) = ui_weak.upgrade() {
-            slice::discard(&ui, &discard_ctx, slice::DiscardReason::User);
+            slice::discard(&ui, &discard_ctx, DiscardReason::User);
         }
     });
     let ui_weak = ui.as_weak();
@@ -451,8 +485,13 @@ fn wire_drag_callbacks(ui: &MainWindow, ctx: &Shared) {
     };
     let ui_weak = ui.as_weak();
     let begin_ctx = ctx.clone();
+    let begin_queue = Rc::clone(&queue);
+    let end_queue = Rc::clone(&queue);
+    let cancel_queue = Rc::clone(&queue);
     model.on_drag_begin(move |kind: i32, x: f32, y: f32| {
         if let Some(ui) = ui_weak.upgrade() {
+            // A value queued by the last gesture must not reach this one.
+            begin_queue.discard_pending();
             drag::begin(&ui, &begin_ctx, kind, x, y);
         }
     });
@@ -466,6 +505,8 @@ fn wire_drag_callbacks(ui: &MainWindow, ctx: &Shared) {
     let end_ctx = ctx.clone();
     model.on_drag_end(move || {
         if let Some(ui) = ui_weak.upgrade() {
+            // The release flushes the newest value itself; the queued one is obsolete.
+            end_queue.discard_pending();
             drag::end(&ui, &end_ctx);
         }
     });
@@ -473,6 +514,7 @@ fn wire_drag_callbacks(ui: &MainWindow, ctx: &Shared) {
     let cancel_ctx = ctx.clone();
     model.on_drag_cancel(move || {
         if let Some(ui) = ui_weak.upgrade() {
+            cancel_queue.discard_pending();
             drag::cancel(&ui, &cancel_ctx);
         }
     });
@@ -480,21 +522,30 @@ fn wire_drag_callbacks(ui: &MainWindow, ctx: &Shared) {
     surface_overlay::setup(ui, ctx);
 }
 
+/// The picture on screen is an older one, as `facet_selection` now records: the handles are
+/// placed again, which places none on it. A drag goes on; its next frame decides.
+pub(super) fn on_picture_failed(ui: &MainWindow) {
+    let Some(ctx) = CTX.with(Clone::clone) else {
+        return;
+    };
+    handles::refresh_handles(ui, &ctx);
+}
+
 /// Runs after every solid-preview frame has been stored (see
 /// `gui::editor::on_solid_frame_landed`): re-places the handles on the new frame, or,
 /// mid-drag, refreshes the "follows your drag" feedback.
-pub(super) fn on_frame_landed(ui: &MainWindow, generation: u64) {
-    let Some(ctx) = CTX.with(|cell| cell.borrow().clone()) else {
+pub(super) fn on_frame_landed(ui: &MainWindow, generation: u64, planned: bool) {
+    let Some(ctx) = CTX.with(Clone::clone) else {
         return;
     };
     // A provisional slice cannot outlive an edit of the committed design, and a frame of
     // the committed design that lands over it (an idle replan, a background solve)
     // brings the provisional picture back.
-    if slice::on_landed(ui, &ctx, generation) {
+    if slice::on_landed(ui, &ctx, generation, planned) {
         return;
     }
     slice::sync_outline(ui, &ctx);
-    crystal_axis_overlay::refresh(ui, &ctx);
+    crystal_axis_overlay::on_frame(ui, &ctx);
     surface_overlay::refresh(ui, &ctx);
     if ui.global::<ManipulateModel>().get_dragging() {
         drag::update_feedback(ui, &ctx);

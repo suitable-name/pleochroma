@@ -1,14 +1,16 @@
 // Design Paths ("Paths", "Explore Paths"): the state of the inspector's Paths view, the gallery, the
 // detail page and the pop-out window. The Rust side is `gui::editor::explore` (the desktop glue);
 // the plain data it hands over is built by `pleochroma_editor::explore_view`, and every struct below
-// mirrors one of its view types field for field with the same names. The strings are finished
+// holds what the components show of one of its view types, under the same names. The strings are finished
 // sentences: no Slint file builds a sentence of its own, it prints these.
 //
 // Who sets what: a property marked "in" is written by the glue only; "in-out" is also written by the
-// components (the form controls, the selection, the folds); "out" is derived here. Every callback is
-// one direct call the UI harness can make. The two windows (the main window and `PathsWindow`) each
-// have their own instance of this global, as `CompareModel` does; the glue keeps the two in step and
-// answers the callbacks of both.
+// components (the form controls); "out" is derived here. Every callback is one direct call the UI
+// harness can make. The two windows (the main window and `PathsWindow`) each have their own instance
+// of this global, as `CompareModel` does; the glue answers the callbacks of both. What both windows
+// show (the selection, the open page, the folds, the map choice) is held by the glue and written to
+// both instances: a component asks for a change with a callback and never writes it. What only the
+// main window has (the form, the mode, where the gallery is) is read and written there alone.
 
 // One cuttability badge of a card (`BadgeView`).
 export struct PathsBadge {
@@ -22,36 +24,26 @@ export struct PathsBadge {
 
 // One delta chip of a card or of the "Your design now" tile (`ChipView`).
 export struct PathsChip {
-    // The figure's caption: "Center reflection", "Rated tilt, to ±30°".
-    label: string,
-    // The path's value with its unit.
-    value: string,
-    // The signed change, or "same"; empty on the "Your design now" tile.
-    change: string,
-    // The whole chip as one text: "Center reflection 6 % −21". This is what the chip prints.
+    // The whole chip as one text: "Center reflection 6 % −31". This is what the chip prints.
     text: string,
     // 0 same, 1 better, 2 worse (`DeltaTone::code`).
     tone: int,
-    // The arrow of the chip: 1 the value went up, -1 down, 0 none (also for "same"). Not a field of
-    // `ChipView`: the glue reads it off the sign of the change, because Slint cannot.
+    // The arrow of the chip: 1 the value went up, -1 down, 0 none (also for "same" and for the
+    // "Your design now" tile). The glue reads it off the sign of the change.
     direction: int,
     // The tooltip: both values, or the "about the same" sentence.
     tooltip: string,
 }
 
-// One row of "WHAT THE APP SEES" (`WeaknessRowView`).
+// One row of "WHAT THE APP SEES" (`WeaknessRowView`). The rows arrive most severe first.
 export struct PathsWeaknessRow {
-    // The detector's id, "S1" to "S12".
-    code: string,
     // The plain sentence.
     sentence: string,
     // The measured values, one per line; shown as the tooltip in the Advanced interface only.
     tooltip: string,
-    // How far past its threshold, 0 to 1. The rows arrive most severe first.
-    severity: float,
     // A reported-only row: muted dot, secondary text, no link.
     reported_only: bool,
-    // The link's text ("Show in Live Render"); empty when the row has none.
+    // The link's text ("Show in Path-Traced"); empty when the row has none.
     link: string,
     // The layer the link switches on: 0 none, 1 Viewer's Reflection, 2 Static When Rocked.
     layer: int,
@@ -69,7 +61,7 @@ export struct PathsCard {
     sentence: string,
     // The cutting status in words: "Cuts to meet points; the girdle stays level."
     status_line: string,
-    // The badges in the order of the blueprint's 5.6; the first is the meet badge.
+    // The badges in the order they are drawn; the first is the meet badge.
     badges: [PathsBadge],
     // The chips, four at most.
     chips: [PathsChip],
@@ -77,8 +69,6 @@ export struct PathsCard {
     angles_only: bool,
     // A badge is in the warning color.
     has_warning: bool,
-    // The profile axis of the rocked picture, 0 to 3.
-    rocked_axis: int,
     // The tilt of the rocked picture in degrees, -10 or 10.
     rocked_tilt_deg: int,
     // The structural moves of the path in this run; more than one shows the "N steps" badge.
@@ -91,8 +81,6 @@ export struct PathsBaseTile {
     title: string,
     // Chips with values only.
     chips: [PathsChip],
-    // The profile axis of the rocked picture.
-    rocked_axis: int,
     // The tilt of the rocked picture in degrees.
     rocked_tilt_deg: int,
 }
@@ -106,7 +94,7 @@ export struct PathsPictures {
     rocked: image,
     // The base design's picture at the same rocked pose, shown while the pointer is over `rocked`.
     base_rocked: image,
-    // "Tracing…" (this computer), "Render Server", or empty once both pictures are traced.
+    // "Tracing...", "Picture unavailable", or empty once all pictures are traced.
     tag: string,
 }
 
@@ -142,7 +130,7 @@ export struct PathsFigureGroup {
     title: string,
     // The muted line under the caption; empty when there is none.
     note: string,
-    // The values are still being traced: the group reads "Measuring…" in place of its rows.
+    // The values are still being traced: the group reads "Measuring..." in place of its rows.
     measuring: bool,
     // The rows; empty while `measuring`.
     rows: [PathsFigureRow],
@@ -170,7 +158,7 @@ export struct PathsRegionBar {
 
 // One row of "What changes on the sheet" (`SheetChangeRowView`).
 export struct PathsSheetRow {
-    // The pill: "New", "Changed" or "Removed".
+    // The pill: "New", "Changed", "Moved" or "Removed" (`SheetChangeTag::label`).
     tag: string,
     // The tier's place in the cutting order of its own sheet, from 1.
     order: int,
@@ -199,31 +187,61 @@ export struct PathsStepRow {
     last: bool,
 }
 
+// What a row of the gallery's grid is: a row of cards, or the trailing row after them. The card
+// rows have one height; the trailing row is as tall as its text.
+export enum PathsRowKind {
+    Cards,
+    Tail,
+}
+
+// One row of the gallery's grid (`PathsModel.grid_rows`, built in Rust from the item count and the
+// column count). A card row holds the items `first` to `first + count - 1` (the "Your design now"
+// tile counts as item 0 when there is one). The trailing row holds "Show dismissed" when
+// `dismissed` and the "What Was Tried" card when `tried`.
+export struct PathsGridRow {
+    kind: PathsRowKind,
+    first: int,
+    count: int,
+    dismissed: bool,
+    tried: bool,
+}
+
+// The sections of the detail page that fold, and the list of the move types tried.
+export enum PathsAlone { no, preview, layer }
+
+export enum PathsSection {
+    steps,
+    figures,
+    regions,
+    maps,
+    sheet,
+    tried,
+}
+
 export global PathsModel {
     // ===================================================================================
     // The mode of the Optimize tab
     // ===================================================================================
     // The Paths view is the one showing (the segment "Search | Tune | Paths", or the Simple
-    // interface's "Explore Paths…" button). Set by the tab; the glue may set it to open Paths from a
-    // Check or from the Optimize offer.
-    in-out property <bool> active: false;
-    // The tab's segment or the Simple button was used: `active` is already written. The glue
-    // switches the Optimize tab's other state off.
-    callback mode_changed();
-    // "‹ Back to Optimize" (Simple interface): `active` is already false.
-    callback back_to_optimize();
+    // interface's "Explore Paths..." button). Written by the glue alone: for the segment or the button,
+    // and to open Paths from a Check or from the Optimize offer.
+    in property <bool> active: false;
 
     // ===================================================================================
     // The run form (two-way: the glue reads these when "Explore Paths" is pressed)
     // ===================================================================================
     // The size tile: 0 Quick, 1 Standard, 2 Thorough (`RunSize::index`).
     in-out property <int> size: 1;
-    // The detail lines of the three tiles ("About 240 designs", `RunSize::detail_line`).
-    in property <[string]> size_details: ["About 50 designs", "About 240 designs", "About 480 designs"];
+    // The detail lines of the three tiles, `size_details()` of `pleochroma_editor::explore_view`;
+    // empty until Rust has set them.
+    in property <[string]> size_details: [];
+    // The tooltips of the three tiles, `size_hints()` of `pleochroma_editor::explore_view`; empty
+    // until Rust has set them.
+    in property <[string]> size_hints: [];
     // "Rate Tilt Over": 0 ±30° (the default), 1 ±90° (all tilts) (`TiltRating`).
     in-out property <int> tilt_rating: 0;
-    // The hint of the "Rate Tilt Over" row (`TILT_RATING_HINT`).
-    in property <string> tilt_rating_hint: "±30° rates the stone as it is worn and looked at. ±90° also counts the views from the side and from below, as Optimize does, and takes longer.";
+    // The hint of the "Rate Tilt Over" row (`TILT_RATING_HINT`); empty until Rust has set it.
+    in property <string> tilt_rating_hint: "";
     // "Add Facets".
     in-out property <bool> add_facets: true;
     // "Remove or Merge Tiers".
@@ -236,7 +254,9 @@ export global PathsModel {
     in-out property <bool> keep_meet_points: true;
     // "Only the Pavilion" / "Only the Crown": 0 whole stone, 1 pavilion only, 2 crown only.
     in-out property <int> block: 0;
-    // The run card's "Paths to Show", 3 to 10.
+    // The run card's "Paths to Show" and its bounds: the spin box and its help text both read these.
+    out property <int> max_paths_min: 3;
+    out property <int> max_paths_max: 10;
     in-out property <int> max_paths: 8;
     // The run card's seeds per move, as typed (the glue parses it; empty reads as the size's own).
     in-out property <string> seeds_text: "";
@@ -254,8 +274,12 @@ export global PathsModel {
     // The one-line summary of the run size ("Standard", "Standard · tilt rated to ±90°",
     // `run_summary`); shown where "How Far to Look" is folded.
     in property <string> run_summary: "Standard";
-    // The run card's one-line summary ("8 paths · 20 seeds per move · 60 refine steps · seed 0").
+    // The run card's one-line summary ("8 paths · 20 seeds per move · 60 refine steps · 3 steps · seed 0").
     in property <string> run_card_summary: "";
+    // The size's own numbers: what an empty field of the run card stands for (`own_counts`).
+    in property <string> own_seeds;
+    in property <string> own_refine;
+    in property <string> own_steps;
     // The estimate line under the tiles (`estimate_text`).
     in property <string> estimate_text: "";
     // "What May Change" is open (Advanced). Starts folded in the narrow stack: the glue sets it.
@@ -267,7 +291,7 @@ export global PathsModel {
     callback form_edited();
     // A size tile was picked and `size` is already written. The glue puts the run card's numbers
     // back to the size's own (`RunForm::with_size`) and redoes the estimate.
-    callback size_picked(int);
+    callback size_picked();
 
     // ===================================================================================
     // The run's state
@@ -276,10 +300,7 @@ export global PathsModel {
     in property <bool> looking: false;
     // A run is active (looking, trying, refining, scoring or choosing).
     in property <bool> running: false;
-    // Where the run is: 0 none, 1 looking at the design, 2 trying moves, 3 refining, 4 scoring,
-    // 5 choosing paths. Informational; the stage text is what is printed.
-    in property <int> stage: 0;
-    // The stage text of the blueprint's 4.6 ("Trying moves: 86 of 240").
+    // The text of the stage: "Trying moves: 86 of 240".
     in property <string> stage_text: "";
     // The count of the stage and its total; the bar shows done / total (empty bar for total 0).
     in property <int> done: 0;
@@ -288,21 +309,16 @@ export global PathsModel {
     out property <float> progress: root.total > 0 ? Math.clamp(root.done / root.total, 0.0, 1.0) : 0.0;
     // "Cancel" is offered (a run is active and has not been told to stop).
     in property <bool> can_stop: false;
-    // "Cancel" was pressed and the run has not stopped yet: the button reads "Cancelling…".
+    // "Cancel" was pressed and the run has not stopped yet: the button reads "Cancelling...".
     in property <bool> cancelling: false;
-    // Whether "Explore Paths" may be pressed, and why not when it may not (the button's tooltip).
-    in property <bool> can_explore: true;
-    in property <string> explore_hint: "";
-    // The status box of the inspector (a problem, or a report): empty hides it. 0 in progress,
-    // 1 good, 2 problem.
+    // A problem of the last look, run or pictures; empty hides the box.
     in property <string> status: "";
-    in property <int> status_tone: 0;
-    // The sentence above the bar after the render server failed ("Render Server did not answer.
-    // Scored on this computer."); empty otherwise.
+    // The sentence above the bar after the render server was given up ("Render Server could not
+    // score the paths. Scored on this computer."); empty otherwise.
     in property <string> fallback_text: "";
     // The line the inspector shows while an inline gallery carries the run line
-    // (`INSPECTOR_RUNNING_TEXT`).
-    in property <string> inspector_running_text: "Exploring. Progress and Cancel are above the cards.";
+    // (`INSPECTOR_RUNNING_TEXT`); empty until Rust has set it.
+    in property <string> inspector_running_text: "";
     // Press of "Look at This Design" (the button before the first sensing).
     callback look_at_design();
     // Press of "Explore Paths". Reads the form above.
@@ -318,10 +334,10 @@ export global PathsModel {
     in property <bool> has_sensing: false;
     // The weakness rows, fired rows by severity, then the reported-only rows.
     in property <[PathsWeaknessRow]> weaknesses: [];
-    // The line for an empty weakness list ("No weakness found. Explore anyway ...").
-    in property <string> no_weakness_text: "No weakness found. Explore anyway to see what else this design could be.";
-    // The line under "Look at This Design" (`LOOK_NOTE_TEXT`).
-    in property <string> look_note: "Takes a few seconds. Rated under the grading tray.";
+    // The line for an empty weakness list (`NO_WEAKNESS_TEXT`); empty until Rust has set it.
+    in property <string> no_weakness_text: "";
+    // The line under "Look at This Design" (`LOOK_NOTE_TEXT`); empty until Rust has set it.
+    in property <string> look_note: "";
     // The "Your design now" tile and its pictures; shown when stage 1 ends.
     in property <PathsBaseTile> base_tile;
     in property <PathsPictures> base_pictures;
@@ -336,14 +352,13 @@ export global PathsModel {
         chips: root.base_tile.chips,
         angles_only: false,
         has_warning: false,
-        rocked_axis: root.base_tile.rocked_axis,
         rocked_tilt_deg: root.base_tile.rocked_tilt_deg,
     };
     // The base tile exists (stage 1 ended or a result is shown).
     in property <bool> has_base: false;
-    // "Show in Live Render" on a weakness row: the layer code of the row (1 Viewer's Reflection,
-    // 2 Static When Rocked). The glue switches the 3D tab to Live Render, Ray-Traced, turns Optical
-    // Diagnostics on and switches the layer on.
+    // "Show in Path-Traced" on a weakness row: the layer code of the row (1 Viewer's Reflection,
+    // 2 Static When Rocked). The glue shows the Path-Traced view, turns Optical Diagnostics on and
+    // switches the layer on.
     callback show_in_live_render(int);
 
     // ===================================================================================
@@ -361,29 +376,50 @@ export global PathsModel {
     in property <[PathsTriedRow]> tried_rows: [];
     // The held-back sentence and the link after it; both empty when no move type was held back.
     in property <string> held_back: "";
-    in property <string> held_back_link: "Explore Again Without Meet Points";
+    // The link is `EXPLORE_WITHOUT_MEET_POINTS_TEXT`; empty until Rust has set it.
+    in property <string> held_back_link: "";
     // The run was cancelled: the summary line is marked "Stopped early".
     in property <bool> stopped_early: false;
     // The gallery header's summary line ("8 paths · Standard run · figures under the grading tray").
     in property <string> summary: "";
-    // The pinned footer: its first line, "Scored on Render Server" (Advanced; empty when this
-    // computer scored) and the caption of the rated tilt ("Rated tilt, to ±30°").
-    in property <string> footer_text: "Pictures use your current light. Figures are rated under the grading tray.";
+    // The pinned footer: its first line; under it the tilt range of the figures ("Rated tilt, to
+    // ±30°", empty without a result) and "Scored on Render Server" (Advanced; empty when this
+    // computer scored).
+    // The first line is `PICTURES_FOOTER_TEXT`; empty until Rust has set it.
+    in property <string> footer_text: "";
     in property <string> scored_on: "";
     in property <string> rated_tilt: "";
     // The viewport's light changed since the run started: "Refresh Pictures" shows in the footer.
     in property <bool> can_refresh_pictures: false;
-    // The label on the rocked picture while it shows the base design (`HOVER_LABEL_TEXT`).
-    in property <string> hover_label: "Your design, rocked 10°";
+    // The label on the rocked picture while it shows the base design (`BaseKind::hover_label`);
+    // empty until Rust has set it.
+    in property <string> hover_label: "";
+    // The design changed since the shown result was made.
+    in property <bool> stale: false;
+    // Why Apply and Explore Further cannot be used now; empty when they can.
+    in property <string> refusal: "";
+    // The head of the base's column of figures, and its name inside a sentence.
+    in property <string> base_column: "YOUR DESIGN";
+    in property <string> base_name: "your design";
+    // Which stone the weakness rows describe, when it is not the one in the picture.
+    in property <string> sensing_note: "";
     // The path cards the user dismissed: "Show dismissed (2)" after the grid when above 0.
     in property <int> dismissed_count: 0;
     // The breadcrumb of "Explore Further": the titles after "Start", empty for a first-level run.
     in property <string> breadcrumb: "";
+    // The rows of the gallery's grid, built in Rust for `grid_cols` cards to a row, and that count.
+    in property <[PathsGridRow]> grid_rows: [];
+    // Written by the gallery before it fires `grid_shape_changed`, and by Rust when it builds.
+    in-out property <int> grid_cols: 1;
+    // The gallery's column count, or what decides the rows (the items, "Show dismissed", the tried
+    // card), changed: Rust builds `grid_rows` again for the given column count.
+    callback grid_shape_changed(int);
     // The grid's scroll offset (zero or negative), so a gallery that is unmounted and mounted again
-    // (leaving the Edit view, the pop-out) returns to the place it had. Written by the gallery.
+    // (leaving the Design place, the pop-out) returns to the place it had. Written by the gallery.
     in-out property <length> grid_scroll: 0px;
-    // The what-was-tried fold is open (Advanced). The glue opens it for a short or an empty result.
-    in-out property <bool> tried_open: false;
+    // The what-was-tried fold is open (Advanced). The glue opens it for a short or an empty result;
+    // the link asks with `toggle_section`.
+    in property <bool> tried_open: false;
     // "Explore Again" (the run again with the same form), "Explore Again Without Meet Points" (the
     // option off, then a new run), "Show dismissed (n)".
     callback explore_again();
@@ -397,26 +433,28 @@ export global PathsModel {
     // ===================================================================================
     // Selection and preview
     // ===================================================================================
-    // The one selected path, for the list and the gallery: an index into `cards`, -1 for none. The
-    // components write it (a click on a card or a row, Up and Down) and call `select`.
-    in-out property <int> selected: -1;
+    // The one selected path, for the list and the gallery: an index into `cards`, -1 for none.
+    // Written by the glue; a click on a card or a row and Up and Down ask with `select`.
+    in property <int> selected: -1;
     // The previewed path (shown in the viewport): an index into `cards`, -1 for none. Written by the
     // glue after `preview`.
     in property <int> previewed: -1;
-    // The title of the previewed path for the bar "Previewing: Culet facets" and the viewport's
-    // label ("Preview: Culet facets"); empty without a preview.
-    in property <string> previewed_title: "";
-    // A card or row was selected; `selected` is already written.
+    // The previewed path is drawn in the picture now. It is not in a traced view, which shows the
+    // open design.
+    in property <bool> preview_shown: false;
+    // "Preview: " and the title of the path in the picture; empty while none is drawn.
+    in property <string> preview_label: "";
+    // A card or row was picked: the glue writes `selected` in both windows.
     callback select(int);
     // "Preview" of a card, toggled: on a previewed card it ends the preview.
     callback preview(int);
-    // "Compare…" opens the Compare window with the base and this path.
+    // "Compare..." opens the Compare window with the base and this path.
     callback compare(int);
     // "Apply" of a card or of the preview bar.
     callback apply(int);
     // "Apply up to Here": the path and the step number.
     callback apply_step(int, int);
-    // The menu of a card: "Save as Variant…", "Keep as Trial", "Explore Further", "Dismiss".
+    // The menu of a card: "Save as Variant...", "Keep as Trial", "Explore Further", "Dismiss".
     callback save_as_variant(int);
     callback keep_as_trial(int);
     callback explore_further(int);
@@ -425,8 +463,9 @@ export global PathsModel {
     // ===================================================================================
     // The detail page (Advanced): the selected path
     // ===================================================================================
-    // The page is open in the gallery.
-    in-out property <bool> detail_open: false;
+    // The page is open in the gallery. Written by the glue in both windows; `open_detail` and
+    // `close_detail` ask for it.
+    in property <bool> detail_open: false;
     // "2 of 8" (`counter_text`): the path's place among the shown paths.
     in property <string> detail_counter: "";
     // "‹" is disabled on the first path and "›" on the last.
@@ -438,23 +477,31 @@ export global PathsModel {
     in property <[PathsSheetRow]> detail_sheet: [];
     // The steps of the selected path; the section shows when there are two or more.
     in property <[PathsStepRow]> detail_steps: [];
+    // Why parts of the page are missing; empty when everything came.
+    in property <string> detail_note: "";
     // The four rock maps (`pattern_map_pair`): "Static When Rocked" and "Viewer's Reflection" of
     // your design and of the path; an empty image shows a frame.
     in property <image> map_base_static;
     in property <image> map_path_static;
     in property <image> map_base_reflection;
     in property <image> map_path_reflection;
-    // The pair's captions ("Your design", the path's title).
-    in property <string> map_base_label: "Your design";
+    // The pair's captions: the base's name (`BaseKind::label`, empty until Rust has set it) and
+    // the path's title.
+    in property <string> map_base_label: "";
     in property <string> map_path_label: "";
     // The segment of the pair: 0 Static When Rocked, 1 Viewer's Reflection.
-    in-out property <int> map_layer: 0;
-    // The folds of the four sections.
-    in-out property <bool> detail_figures_open: true;
-    in-out property <bool> detail_regions_open: true;
-    in-out property <bool> detail_maps_open: true;
-    in-out property <bool> detail_sheet_open: true;
-    in-out property <bool> detail_steps_open: true;
+    in property <int> map_layer: 0;
+    // The folds of the five sections.
+    in property <bool> detail_figures_open: true;
+    in property <bool> detail_regions_open: true;
+    in property <bool> detail_maps_open: true;
+    in property <bool> detail_sheet_open: true;
+    in property <bool> detail_steps_open: true;
+    // A section's head or the move types link was pressed: the glue folds or opens it in both
+    // windows.
+    callback toggle_section(PathsSection);
+    // A segment of the rock maps was picked (0 or 1): the glue writes `map_layer` in both windows.
+    callback pick_map_layer(int);
     // "More" on a card (or Enter on the selection): the glue fills the detail properties for the
     // path and starts the trace of a wider display range when it needs one (groups `measuring`).
     callback open_detail(int);
@@ -475,12 +522,19 @@ export global PathsModel {
     // The narrow stack: the inline gallery is in the cover mode (it covers viewport and dock).
     in property <bool> cover_layout: false;
     // The mode the inline gallery is in, written by the gallery from its slot: 0 not shown,
-    // 1 cover, 2 whole-slot, 3 split, 4 in the window. The glue reads it (the Live Render preview
-    // label, whether the viewport needs mounting under the gallery).
+    // 1 cover, 2 whole-slot, 3 split, 4 in the window. The glue reads it to know whether the
+    // gallery covers the picture.
     in-out property <int> mode: 0;
-    // The viewport is shown alone under the bar "Previewing: …" (cover and whole-slot modes).
-    // Written by "Preview" and "Back to Paths"; the glue may set it too.
-    in-out property <bool> preview_alone: false;
+    // Why the picture stands alone under a bar (cover and whole-slot modes): for a previewed path
+    // or for a layer of Optical Diagnostics. Set by the glue.
+    in property <PathsAlone> alone: PathsAlone.no;
+    // The text of that bar: "Previewing: Culet facets", "Showing: Viewer's Reflection".
+    in property <string> alone_text: "";
+    // Whether the picture stands alone now. `previewed` follows the press one turn later, so a
+    // bar of a preview asks both.
+    out property <bool> viewport_alone: root.alone == PathsAlone.layer || (root.alone == PathsAlone.preview && root.previewed >= 0);
+    // "Back to Paths" on the bar.
+    callback back_to_paths();
     // The inline gallery is mounted in the main window: the inspector then shows no bar, no stage
     // text and no "Cancel" while a run is active (one run line).
     out property <bool> inline_run_line: root.gallery_open && !root.popped_out;

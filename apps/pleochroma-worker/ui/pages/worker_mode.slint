@@ -12,7 +12,8 @@
 // status text, and the Rust side clears it after the claim.
 import { ScrollView } from "std-widgets.slint";
 import { Theme, KitIcon, KitIcons, KitButton, KitCard, KitFillSegments, KitChip, StatusDot, CIcons, Txt, Sub, Muted, H2 } from "../frame.slint";
-import { ActivateScope } from "../focus.slint";
+import { Stepper, Dot } from "../parts.slint";
+import { FormRow, ModeLabels } from "page_parts.slint";
 
 export global WorkerModeState {
     /// True once the Rust side has filled the page.
@@ -32,11 +33,11 @@ export global WorkerModeState {
 
     // The choices.
     /// Tiles rendered at the same time (connections to the coordinator).
-    in-out property <int> slots: 2;
+    in property <int> slots: 2;
     /// 0 GPU + CPU, 1 GPU only, 2 CPU only.
-    in-out property <int> mode: 0;
+    in property <int> mode: 0;
     /// CPU threads; 0 is automatic.
-    in-out property <int> threads: 0;
+    in property <int> threads: 0;
     in property <int> max-threads: 16;
     /// "Radeon 780M · 16 threads".
     in property <string> hardware;
@@ -50,11 +51,19 @@ export global WorkerModeState {
     in property <int> phase: 0;
     /// True while the link is being claimed.
     in property <bool> busy: false;
+    /// True while a join is being prepared (claim, checks, save, the stop of this computer's
+    /// coordinator): Stop is offered.
+    in property <bool> preparing: false;
     in property <string> status-text;
     /// "for 18 min".
     in property <string> status-right;
-    /// The last problem in plain words; empty when none.
+    /// The connection's own problem in plain words (shown in the status card); empty when none.
     in property <string> error;
+    /// The page's own problem (a refused save, a missing certificate, a failed claim, a join
+    /// that ended); shown outside the status card with its buttons. Empty when none.
+    in property <string> page-error;
+    /// True when this computer is set to help another coordinator (`run = "worker"`).
+    in property <bool> run-worker: false;
     /// "slot 1: rendering".
     in property <[string]> slot-chips;
 
@@ -62,10 +71,18 @@ export global WorkerModeState {
     callback link-edited(string);
     /// The Paste button.
     callback paste();
+    /// The window shows another page: the pasted link (a secret) is forgotten.
+    callback page-left();
     /// Connect with the pasted link.
     callback connect();
-    /// Stop helping.
+    /// Stop helping; the coordinator of this computer starts again.
     callback stop();
+    /// Another choice was made (Run a coordinator here): drop the join being prepared.
+    callback cancel-preparation();
+    /// Try the saved connection again.
+    callback retry();
+    /// Run a coordinator on this computer again instead of helping.
+    callback run-here();
     /// Start helping with the saved connection.
     callback start-saved();
     /// Pick the certificate folder.
@@ -77,91 +94,19 @@ export global WorkerModeState {
     callback set-threads(int);
 }
 
-// A small step button.
-component StepButton inherits Rectangle {
-    in property <string> label;
-    in property <string> glyph;
-    in property <bool> enabled: true;
-    callback clicked();
-    width: 32px;
-    height: 32px;
-    border-radius: 8px;
-    background: !root.enabled ? transparent : (ta.has-hover ? Theme.bg-card-hover : Theme.bg-card);
-    border-width: step-fs.has-focus ? 2px : 1px;
-    border-color: step-fs.has-focus ? Theme.accent-cyan-hover : Theme.border-medium;
-    accessible-role: AccessibleRole.button;
-    accessible-label: root.label;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled {
-            root.clicked();
-        }
-    }
-    step-fs := ActivateScope {
-        enabled: root.enabled;
-        activated => { root.clicked(); }
-    }
-    Text {
-        text: root.glyph;
-        font-size: 15px;
-        font-weight: 600;
-        color: root.enabled ? Theme.text-primary : Theme.text-disabled;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
-    }
-}
-
-// A number between two step buttons.
-component Stepper inherits HorizontalLayout {
-    in property <string> text;
-    in property <string> less-label;
-    in property <string> more-label;
-    in property <string> value-label;
-    in property <bool> can-less: true;
-    in property <bool> can-more: true;
-    callback less();
-    callback more();
-    spacing: 6px;
-    alignment: start;
-    StepButton { glyph: "−"; label: root.less-label; enabled: root.can-less; clicked => { root.less(); } }
-    Text {
-        width: 76px;
-        text: root.text;
-        font-size: 13px;
-        font-weight: 600;
-        color: root.can-less || root.can-more ? Theme.text-primary : Theme.text-disabled;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        accessible-role: AccessibleRole.text;
-        accessible-label: root.value-label;
-    }
-    StepButton { glyph: "+"; label: root.more-label; enabled: root.can-more; clicked => { root.more(); } }
-}
-
-// A labelled row: the label on the left, or above the control when the page is narrow.
-component FormRow inherits VerticalLayout {
-    in property <string> label;
-    in property <bool> compact: false;
-    in property <length> min-h: 36px;
-    spacing: 4px;
-    if root.compact: Muted { text: root.label; height: 14px; }
-    HorizontalLayout {
-        min-height: root.min-h;
-        spacing: 14px;
-        if !root.compact: Sub { width: 112px; text: root.label; }
-        @children
-    }
-}
-
 export component WorkerModePage inherits Rectangle {
     property <bool> compact: root.width < 760px;
+    // The pasted link carries the pairing code, a secret until it is spent: once it parses as a
+    // link the field shows it masked, and the owner can reveal it. Clearing the field (the
+    // Rust side does it after the claim) hides it again.
+    property <bool> reveal: false;
+    property <string> link-now: WorkerModeState.link-text;
+    property <bool> masked: WorkerModeState.link-state == 1 && !root.reveal;
+    changed link-now => {
+        if root.link-now == "" {
+            root.reveal = false;
+        }
+    }
     property <bool> running: WorkerModeState.phase != 0;
     // Editing the choices waits until the connection is stopped.
     property <bool> editable: !root.running && !WorkerModeState.busy;
@@ -180,6 +125,8 @@ export component WorkerModePage inherits Rectangle {
             padding: 24px;
             spacing: 16px;
             alignment: start;
+
+            if !WorkerModeState.loaded: Muted { text: "Loading…"; }
 
             // Lend this computer.
             KitCard {
@@ -238,6 +185,7 @@ export component WorkerModePage inherits Rectangle {
                         Rectangle {
                             horizontal-stretch: 1;
                             height: 40px;
+                            clip: true;
                             border-radius: 8px;
                             background: Theme.bg-input;
                             border-width: 1px;
@@ -248,12 +196,15 @@ export component WorkerModePage inherits Rectangle {
                                 height: parent.height;
                                 text <=> WorkerModeState.link-text;
                                 enabled: root.editable;
-                                font-family: "Consolas";
+                                input-type: root.masked ? InputType.password : InputType.text;
+                                font-family: Theme.font-mono;
                                 font-size: 12px;
                                 color: Theme.text-primary;
                                 vertical-alignment: center;
                                 single-line: true;
                                 accessible-label: "Pairing link";
+                                // A masked link is not given to assistive tools either: they get dots.
+                                accessible-value: root.masked ? "••••••••" : self.text;
                                 edited => { WorkerModeState.link-edited(self.text); }
                             }
                             if WorkerModeState.link-text == "": Text {
@@ -265,6 +216,15 @@ export component WorkerModePage inherits Rectangle {
                                 color: Theme.text-muted;
                                 vertical-alignment: center;
                                 overflow: elide;
+                            }
+                        }
+                        if WorkerModeState.link-state == 1: VerticalLayout {
+                            alignment: center;
+                            KitButton {
+                                text: root.reveal ? "Hide" : "Show";
+                                hint: root.reveal ? "Hide the pairing link" : "Show the pairing link";
+                                h: 40px;
+                                clicked => { root.reveal = !root.reveal; }
                             }
                         }
                         VerticalLayout {
@@ -324,14 +284,12 @@ export component WorkerModePage inherits Rectangle {
                         label: "Slots";
                         compact: root.compact;
                         Stepper {
-                            text: "" + WorkerModeState.slots;
-                            less-label: "Fewer slots";
-                            more-label: "More slots";
-                            value-label: "Slots: " + WorkerModeState.slots;
-                            can-less: root.editable && WorkerModeState.slots > 1;
-                            can-more: root.editable && WorkerModeState.slots < 16;
-                            less => { WorkerModeState.set-slots(WorkerModeState.slots - 1); }
-                            more => { WorkerModeState.set-slots(WorkerModeState.slots + 1); }
+                            label: "Slots";
+                            value: WorkerModeState.slots;
+                            lo: 1;
+                            hi: 16;
+                            enabled: root.editable;
+                            stepped(v) => { WorkerModeState.set-slots(v); }
                         }
                         if !root.compact: VerticalLayout {
                             horizontal-stretch: 1;
@@ -349,7 +307,7 @@ export component WorkerModePage inherits Rectangle {
                             min-width: 210px;
                             max-width: 330px;
                             height: 36px;
-                            labels: ["GPU + CPU", "GPU", "CPU"];
+                            labels: ModeLabels.three;
                             picked: WorkerModeState.mode;
                             enabled: root.editable;
                             selected(index) => { WorkerModeState.set-mode(index); }
@@ -363,17 +321,16 @@ export component WorkerModePage inherits Rectangle {
 
                     // CPU threads.
                     if WorkerModeState.mode != 1: FormRow {
-                        label: "CPU threads";
+                        label: "Render threads";
                         compact: root.compact;
                         Stepper {
-                            text: WorkerModeState.threads == 0 ? "Automatic" : "" + WorkerModeState.threads;
-                            less-label: "Fewer CPU threads";
-                            more-label: "More CPU threads";
-                            value-label: "CPU threads: " + (WorkerModeState.threads == 0 ? "automatic" : "" + WorkerModeState.threads);
-                            can-less: root.editable && WorkerModeState.threads > 0;
-                            can-more: root.editable && WorkerModeState.threads < WorkerModeState.max-threads;
-                            less => { WorkerModeState.set-threads(WorkerModeState.threads - 1); }
-                            more => { WorkerModeState.set-threads(WorkerModeState.threads + 1); }
+                            label: "Render threads";
+                            value: WorkerModeState.threads;
+                            hi: WorkerModeState.max-threads;
+                            zero-text: "Automatic";
+                            spoken-value: WorkerModeState.threads == 0 ? "automatic" : "";
+                            enabled: root.editable;
+                            stepped(v) => { WorkerModeState.set-threads(v); }
                         }
                         if !root.compact: VerticalLayout {
                             horizontal-stretch: 1;
@@ -391,10 +348,10 @@ export component WorkerModePage inherits Rectangle {
                             alignment: center;
                             Text {
                                 text: WorkerModeState.cert-folder;
-                                font-family: "Consolas";
+                                font-family: Theme.font-mono;
                                 font-size: 12px;
                                 color: Theme.text-secondary;
-                                overflow: elide;
+                                wrap: word-wrap;
                                 accessible-role: AccessibleRole.text;
                                 accessible-label: "Certificate folder: " + WorkerModeState.cert-folder;
                             }
@@ -427,7 +384,7 @@ export component WorkerModePage inherits Rectangle {
                         spacing: 14px;
                         VerticalLayout {
                             alignment: center;
-                            if !root.running: KitButton {
+                            if !root.running && !WorkerModeState.preparing: KitButton {
                                 kind: 1;
                                 icon: CIcons.link;
                                 text: WorkerModeState.busy ? "Connecting…" : "Connect";
@@ -435,7 +392,7 @@ export component WorkerModePage inherits Rectangle {
                                 enabled: root.can-connect;
                                 clicked => { WorkerModeState.connect(); }
                             }
-                            if root.running: KitButton {
+                            if root.running || WorkerModeState.preparing: KitButton {
                                 icon: CIcons.power;
                                 text: "Stop";
                                 h: 40px;
@@ -446,9 +403,41 @@ export component WorkerModePage inherits Rectangle {
                             horizontal-stretch: 1;
                             alignment: center;
                             Muted {
-                                text: root.running ? "Stopping ends the work at the next tile. It does not remove the saved connection." : "The link works once. Stopping ends the work at the next tile.";
+                                text: root.running ? "Stopping ends the work at the next tile and starts the coordinator on this computer again. It does not remove the saved connection." : "The link works once. Connecting stops the coordinator on this computer; Stop starts it again.";
                                 wrap: word-wrap;
                             }
+                        }
+                    }
+                }
+            }
+
+            // The page's own problem, outside the status card, with the ways forward.
+            if WorkerModeState.page-error != "": KitCard {
+                height: problem-card.preferred-height;
+                problem-card := VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text {
+                        text: WorkerModeState.page-error;
+                        font-size: 12px;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "Problem: " + WorkerModeState.page-error;
+                    }
+                    if !root.running && !WorkerModeState.busy: HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        if WorkerModeState.saved-text != "": KitButton {
+                            kind: 1;
+                            text: "Try again";
+                            h: 32px;
+                            clicked => { WorkerModeState.retry(); }
+                        }
+                        if WorkerModeState.run-worker: KitButton {
+                            text: "Run a coordinator on this computer again";
+                            h: 32px;
+                            clicked => { WorkerModeState.run-here(); }
                         }
                     }
                 }
@@ -466,12 +455,7 @@ export component WorkerModePage inherits Rectangle {
                         VerticalLayout {
                             alignment: center;
                             // The dot: green while joined, amber while connecting, red with a problem.
-                            Rectangle {
-                                width: 10px;
-                                height: 10px;
-                                border-radius: 5px;
-                                background: root.dot-level == 0 ? Theme.success : (root.dot-level == 1 ? Theme.accent-amber : Theme.danger);
-                            }
+                            Dot { level: root.dot-level; }
                         }
                         H2 { horizontal-stretch: 1; text: WorkerModeState.status-text; overflow: elide; accessible-role: AccessibleRole.text; accessible-label: "Connection: " + WorkerModeState.status-text; }
                         if !root.compact: Muted { horizontal-stretch: 0; text: WorkerModeState.status-right; }

@@ -12,7 +12,7 @@ use crate::optics::raytracer::{FacetFinish, surface::FacetSurface};
 /// The per-facet word is `surface::FacetSurface`'s packed `u32`: bits 0-1 are the kind, the
 /// rest carry the roughness and the scratch parameters. Words `0` and `1` are the polished
 /// and frosted kinds. A frosted test must compare the masked kind
-/// (`word & KIND_MASK == FROSTED`), never the whole word; `shaders/transport_bounce`'s
+/// (`word & KIND_MASK == FROSTED`), never the whole word; `13_surface_ggx.wgsl`'s
 /// `FACET_FINISH_KIND_MASK` is the WGSL twin of [`KIND_MASK`].
 pub mod facet_finish {
     /// Identifier for polished.

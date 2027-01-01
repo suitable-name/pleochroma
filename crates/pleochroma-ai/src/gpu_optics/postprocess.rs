@@ -111,11 +111,11 @@ impl Postprocess {
         descriptors: &CudaSlice<u32>,
         count: u32,
         rays: u32,
-    ) -> Result<Vec<[f32; 3]>, OpticalError> {
+    ) -> Result<Vec<Option<[f32; 3]>>, OpticalError> {
         if count == 0 {
             return Ok(Vec::new());
         }
-        buffers::ensure(&self.stream, &mut self.metrics, count as usize * 4)?;
+        buffers::ensure(&self.stream, &mut self.metrics, count as usize * 5)?;
         let mut args = self.stream.launch_builder(&self.classify);
         args.arg(&mut *records)
             .arg(poses)
@@ -131,7 +131,7 @@ impl Postprocess {
             .arg(descriptors)
             .arg(&count)
             .arg(&mut self.metrics);
-        // SAFETY: one 128-thread block owns each descriptor and its four metric slots.
+        // SAFETY: one 128-thread block owns each descriptor and its five metric slots.
         unsafe {
             args.launch(LaunchConfig {
                 grid_dim: (count, 1, 1),
@@ -143,17 +143,17 @@ impl Postprocess {
         self.counters.launches.fetch_add(1, Ordering::Relaxed);
         let values = self
             .stream
-            .clone_dtoh(&self.metrics.slice(..count as usize * 4))
+            .clone_dtoh(&self.metrics.slice(..count as usize * 5))
             .map_err(error)?;
         values
-            .as_chunks::<4>()
+            .as_chunks::<5>()
             .0
             .iter()
             .map(|row| {
-                if row[3] != 0.0 || row.iter().any(|x| !x.is_finite()) {
+                if row[4] != 0.0 || row[3] < 0.0 || row.iter().any(|x| !x.is_finite()) {
                     Err(error("invalid native optical ray or metric"))
                 } else {
-                    Ok([row[0], row[1], row[2]])
+                    Ok((row[3] > 0.0).then_some([row[0], row[1], row[2]]))
                 }
             })
             .collect()
@@ -166,12 +166,16 @@ impl Postprocess {
         if config.is_empty() {
             return Ok(Vec::new());
         }
-        if config.len() > 128 {
-            return Err(error("more than 128 face-up tone candidates"));
+        if config.len() > super::capacity::TONE_CHUNK {
+            return Err(error("face-up tone chunk exceeds native capacity"));
         }
         let packed: Vec<_> = config.iter().flatten().copied().collect();
         buffers::upload(&self.stream, &mut self.config, &packed)?;
-        buffers::ensure(&self.stream, &mut self.paths, config.len() * 4096 * 5)?;
+        buffers::ensure(
+            &self.stream,
+            &mut self.paths,
+            config.len() * super::capacity::MAX_TONE_PATHS * 5,
+        )?;
         buffers::ensure(&self.stream, &mut self.metadata, config.len() * 7)?;
         let count = u32::try_from(config.len()).map_err(error)?;
         let mut args = self.stream.launch_builder(&self.compact);

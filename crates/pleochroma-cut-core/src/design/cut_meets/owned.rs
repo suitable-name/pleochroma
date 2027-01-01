@@ -29,7 +29,7 @@ pub(super) struct OwnedPlanes {
 pub(super) fn owned_planes(design: &Design, solved: &[SolvedTier]) -> OwnedPlanes {
     let (planes, schedule) = design.planes_and_schedule_from_solved(solved);
     let preform_len = design.preform.plane_count().min(planes.len());
-    let boundaries = facet_plane_boundaries(&schedule);
+    let boundaries = facet_plane_boundaries(design, &schedule);
     let owner = (0..planes.len())
         .map(|plane| {
             let local = plane.checked_sub(preform_len)?;

@@ -5,7 +5,7 @@
 //! The session is `pleochroma_editor::manipulate::ProvisionalSlice` (shared with the
 //! desktop and the web app): a clone of the design with the new tier appended, edited in
 //! place, never part of the editor session or its undo history. The viewport draws it by
-//! planning that clone under the reserved `PROVISIONAL_GENERATION`. While it exists the
+//! planning that clone under a provisional tag that carries the session's revision. While it exists the
 //! committed design must not change underneath it; [`ViewportState::check_expiry`]
 //! discards it when the design or the selected tier moves on.
 
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use pleochroma_cut_core::Edit;
 use pleochroma_editor::manipulate::{
-    DiscardReason, ProvisionalSlice, SliceLine, SliceSide,
+    DiscardReason, DrawnFrame, ProvisionalSlice, SliceLine, SliceSide,
     gesture::tier_label,
     provisional::{CornerPoints, session_outlives},
     text,
@@ -49,6 +49,9 @@ pub struct SliceTool {
     pub(crate) selected_at_start: Option<usize>,
     /// The provisional tier's facet ids (outlined green).
     pub(crate) outline: Vec<u32>,
+    /// The revision the next session starts at: one past where the last one ended, so a frame
+    /// of an earlier session never carries a revision a later one holds.
+    revision_floor: u32,
 }
 
 impl Default for SliceTool {
@@ -60,6 +63,7 @@ impl Default for SliceTool {
             line: None,
             selected_at_start: None,
             outline: Vec::new(),
+            revision_floor: 0,
         }
     }
 }
@@ -93,15 +97,22 @@ impl ViewportState {
         };
         let label = tier_label(tier, session.tier_index);
         if session.may_keep() {
-            format!(
-                "New tier {label}: {} facets at {:.1} deg. Drag A, D or I to adjust it, then tap Keep.",
+            let shown = session.shown_handles();
+            let mut hint = format!(
+                "New tier {label}: {} facets at {:.1} deg. Drag {} to adjust it, then tap Keep.",
                 session.facet_count(),
-                tier.angle_deg.abs()
-            )
+                tier.angle_deg.abs(),
+                text::handle_letters(shown)
+            );
+            if !shown.depth {
+                hint.push(' ');
+                hint.push_str(text::DEPTH_HIDDEN_SENTENCE);
+            }
+            hint
         } else {
             format!(
-                "New tier {label}: {}. Tap Discard to drop it.",
-                text::SLICE_NO_DEPTH_HINT
+                "New tier {label}: {} Tap Discard to drop it.",
+                session.no_depth_hint()
             )
         }
     }
@@ -156,17 +167,19 @@ impl ViewportState {
             text::SLICE_NEEDS_PICTURE_HINT.clone_into(&mut self.hint);
             return Outcome::redraw();
         };
-        self.install(line, SliceSide::Right, corners, env)
+        self.install(line, SliceSide::Right, corners, env, false)
     }
 
-    /// Builds the session for `line` cutting away `side` and starts drawing it. A
-    /// degenerate line leaves everything as it was and says why.
+    /// Builds the session for `line` cutting away `side` and starts drawing it. With
+    /// `carry_depth` the depth the previous session had dragged in is kept on the new side
+    /// (Flip). A degenerate line leaves everything as it was and says why.
     fn install(
         &mut self,
         line: SliceLine,
         side: SliceSide,
         corners: CornerPoints,
         env: &Env<'_>,
+        carry_depth: bool,
     ) -> Outcome {
         let built = ProvisionalSlice::build(
             line,
@@ -180,6 +193,12 @@ impl ViewportState {
             text::SLICE_TOO_SHORT_HINT.clone_into(&mut self.hint);
             return Outcome::redraw();
         };
+        let revision =
+            ProvisionalSlice::next_revision(self.slice.session.as_ref(), self.slice.revision_floor);
+        let mut session = session.with_revision(revision);
+        if carry_depth && let Some(previous) = self.slice.session.as_ref() {
+            session.carry_depth_from(previous);
+        }
         self.slice.session = Some(session);
         self.slice.selected_at_start = *env.selected_tier;
         self.slice.outline.clear();
@@ -204,7 +223,7 @@ impl ViewportState {
             )
         });
         again.map_or_else(Outcome::default, |(line, side, corners)| {
-            self.install(line, side, corners, env)
+            self.install(line, side, corners, env, true)
         })
     }
 
@@ -233,27 +252,30 @@ impl ViewportState {
         if let Some(out) = self.discard_if_expired(env) {
             return out;
         }
-        let Some((tier, count, may_keep)) = self.slice.session.as_ref().and_then(|session| {
-            Some((
-                session.tier()?.clone(),
-                session.facet_count(),
-                session.may_keep(),
-            ))
-        }) else {
+        let Some((tier, count, may_keep, no_depth_hint)) =
+            self.slice.session.as_ref().and_then(|session| {
+                Some((
+                    session.tier()?.clone(),
+                    session.facet_count(),
+                    session.may_keep(),
+                    session.no_depth_hint(),
+                ))
+            })
+        else {
             return Outcome::default();
         };
         // A slice still at the tangency mast has no facet on the stone: keeping it
         // would add a tier that cuts nothing.
         if !may_keep {
-            text::SLICE_NO_DEPTH_HINT.clone_into(&mut self.hint);
+            no_depth_hint.clone_into(&mut self.hint);
             return Outcome {
                 redraw: true,
-                toast: Some(text::SLICE_NO_DEPTH_HINT.to_owned()),
+                toast: Some(no_depth_hint.to_owned()),
                 ..Outcome::default()
             };
         }
         let index = env.session.design.tiers.len();
-        env.session.history.end_coalesce_run();
+        env.session.end_coalesce_run();
         match env.session.apply(Edit::AddTier {
             index,
             tier: tier.clone(),
@@ -304,7 +326,9 @@ impl ViewportState {
 
     /// Removes the session and its outline, and any drag on it.
     fn end_session(&mut self) {
-        self.slice.session = None;
+        if let Some(session) = self.slice.session.take() {
+            self.slice.revision_floor = session.successor_revision();
+        }
         self.slice.selected_at_start = None;
         self.slice.outline.clear();
         self.slice.line = None;
@@ -345,14 +369,14 @@ impl ViewportState {
     /// Turns a landed provisional frame's masts into the green outline. Returns whether
     /// the outline changed.
     pub(super) fn slice_sync_outline(&mut self) -> bool {
-        let geometry = self
-            .frame
-            .as_ref()
-            .and_then(|frame| frame.geometry.as_ref());
+        let drawn_frame = self.frame.as_ref().and_then(|frame| {
+            let geometry = frame.geometry.as_ref()?;
+            Some((geometry, DrawnFrame::of(&frame.tables, frame.held_over)))
+        });
         let Some(session) = self.slice.session.as_mut() else {
             return false;
         };
-        let Some((changed, ids)) = session.take_outline_update(geometry) else {
+        let Some((changed, ids)) = session.take_outline_update(drawn_frame) else {
             return false;
         };
         if changed {

@@ -1,0 +1,66 @@
+import { Theme } from "../theme.slint";
+import { RoughPill } from "../components/rough_planner/fields.slint";
+import { StepTitle, Note } from "../components/rough_colour/parts.slint";
+import { ColourReloadPill } from "reload_pill.slint";
+import { ColourAcceptPill } from "accept_pill.slint";
+
+export component ColourAcceptStep inherits VerticalLayout {
+    in property <string> accept_text;
+    in property <bool> busy;
+    in property <string> busy_reason;
+    in property <bool> can_accept;
+    in property <bool> reload_offered;
+
+    callback accept_result();
+    callback export_report();
+    callback clear_trace_cache();
+    callback reload_stored();
+
+    spacing: 6px;
+    StepTitle { text: "ACCEPT"; }
+    Note {
+        text: root.accept_text;
+        text_color: Theme.text-secondary;
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        ColourAcceptPill {
+            hint: "Store this rough color with the saved plan and close.";
+            reason: root.busy ? root.busy_reason : "Save the plan in the Rough Planner first: the color is stored with it.";
+            active: true;
+            enabled: root.can_accept && !root.busy;
+            clicked => {
+                root.accept_result();
+            }
+        }
+        RoughPill {
+            text: "Export Report...";
+            hint: "Write a Markdown report and the pictures to a folder.";
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => {
+                root.export_report();
+            }
+        }
+        RoughPill {
+            text: "Clear Rough-Color Cache";
+            hint: "Delete the cached traces of the fits on this computer (up to 2 GiB are kept, files unused for 14 days go by themselves). The next fit traces again.";
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => {
+                root.clear_trace_cache();
+            }
+        }
+    }
+    if root.reload_offered: HorizontalLayout {
+        alignment: start;
+        ColourReloadPill {
+            busy: root.busy;
+            busy_reason: root.busy_reason;
+            clicked => {
+                root.reload_stored();
+            }
+        }
+    }
+}

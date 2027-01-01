@@ -1,9 +1,11 @@
 import { Theme } from "../components/theme.slint";
+import { KitIconButton, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
 import { SectionHeader } from "../components/section_header.slint";
 import { AppModel } from "../models/app_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
 import { ToolButton } from "tier_table_style.slint";
 import { DesignSettingsModel } from "design_settings.slint";
+import { DockModel } from "dock_model.slint";
 import { TierTableModel } from "tier_table_model.slint";
 import { CommandBar } from "tier_table_commands.slint";
 import { TierStatus } from "tier_table_status.slint";
@@ -11,20 +13,7 @@ import { QuickAdd } from "quick_add.slint";
 import { TierTable } from "tier_table.slint";
 import { Inspector } from "inspector.slint";
 import { InspectorModel } from "inspector_model.slint";
-
-// The dock's layout state, kept in a global because two places size it: the resize
-// handles here, and `app.slint`, which lays the dock out beside the main view (or over it
-// on a narrow window).
-export global DockModel {
-    // The dock's width; the left-edge handle drags it.
-    in-out property <length> width: 400px;
-    // The inspector's height; the handle above it drags it.
-    in-out property <length> inspector-height: 230px;
-    // On a narrow window the dock is an overlay, opened by a toggle in `app.slint`.
-    in-out property <bool> overlay-open: false;
-    out property <length> min-width: 320px;
-    out property <length> max-width: 820px;
-}
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The right-hand Design dock, top to bottom: the design's name, the command bar (Undo, Redo,
 // Solve, Add tier, Complete orbit, Mirror, Delete, and the auto-solve toggle), the solve
@@ -83,19 +72,17 @@ export component DesignDock inherits Rectangle {
             title: "DESIGN";
             collapsed: root.collapsed;
             toggled => { root.collapsed = !root.collapsed; }
-            if root.overlay: Rectangle {
-                width: 20px;
-                accessible-role: button;
-                accessible-label: "Close the Design Panel";
-                Tooltip { text: @markdown("Close the Design panel."); }
-                Text {
-                    text: "\u{00D7}";
-                    font-size: 15px;
-                    color: Theme.text-secondary;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+            if root.overlay: KitIconButton {
+                d: KitIcons.close;
+                size: 20px;
+                icon-size: 12px;
+                label: "Close the Design Panel";
+                hint: "Close the Design panel.";
+                clicked => {
+                    // The panel goes with its cross; the window keeps its keys.
+                    if self.held { AppModel.restore-focus-pulse += 1; }
+                    DockModel.overlay-open = false;
                 }
-                TouchArea { clicked => { DockModel.overlay-open = false; } }
             }
         }
 
@@ -134,13 +121,14 @@ export component DesignDock inherits Rectangle {
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                // The schedule-wide settings (material, gear, symmetry, details, printed
-                // proportions); also Design > Design Settings... in the menu bar.
+                // The design's settings (gear, symmetry, details, printed proportions), which
+                // its Material line points to the Stone tab for; also Design > Design Settings...
+                // in the menu bar.
                 ToolButton {
                     text: "Design Settings";
                     locked: !GuideModel.allows-design-settings();
                     highlighted: GuideModel.highlight-target == "design_settings";
-                    hint: "Open the design's settings: material, index gear, symmetry, details and printed proportions.";
+                    hint: "Open the design's settings: index gear, symmetry, details and printed proportions.";
                     clicked => { DesignSettingsModel.open = true; }
                 }
             }

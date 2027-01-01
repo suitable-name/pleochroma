@@ -1,4 +1,4 @@
-//! M12, the index turn (blueprint 3.5): a tier's mirrored pair of facet orbits is turned by a few teeth.
+//! M12, the index turn: a tier's mirrored pair of facet orbits is turned by a few teeth.
 //!
 //! A tier of a mirrored design whose facets stand in off-axis pairs (like Pentalume's P2, a few
 //! teeth either side of a mirror axis) keeps its angle and its place. Every pair moves by `teeth`
@@ -7,8 +7,8 @@
 //! kind of tier, not a turned one.
 //!
 //! The tiers cut after the turned tier that were pinned at a corner made with its facets are adopted
-//! in place before the turn (H2). After it the turned tier, when it is still pinned, and every tier
-//! whose pick names its facets take the corner of the new stone nearest their old depth (H1), best
+//! in place before the turn. After it the turned tier, when it is still pinned, and every tier
+//! whose pick names its facets take the corner of the new stone nearest their old depth, best
 //! effort. See [`super::split`] for the shared steps.
 
 use super::{
@@ -32,13 +32,13 @@ use crate::{
 use pleochroma::geometry::meet_solver::{Block, MeetConstraint};
 use std::collections::BTreeSet;
 
-/// The turns of the seed grid in teeth, in grid order (blueprint 3.5: plus and minus 1 and 2).
+/// The turns of the seed grid in teeth, in grid order (plus and minus 1 and 2).
 ///
 /// A start value until the calibration. A positive turn moves the facet nearest the lower mirror
 /// axis away from it, a negative one toward it.
 pub const TURN_TEETH: [i32; 4] = [1, -1, 2, -2];
 
-/// The weaknesses whose moves include the turn (blueprint 3.6).
+/// The weaknesses whose moves include the turn.
 const TURN_ADDRESSES: [WeaknessKind; 4] = [
     WeaknessKind::OneNoteCenter,
     WeaknessKind::CoarseCenter,
@@ -133,7 +133,7 @@ pub fn build(base: &BaseAnalysis, params: &TurnParams) -> Result<Seed, BuildRefu
         .tiers
         .get(tier)
         .is_some_and(|flat| matches!(flat.constraint, MeetConstraint::ScaleReference(_)));
-    if pinned && repick(&mut design, tier, mast_of(base, tier))? {
+    if pinned && repick(base, &mut design, tier, mast_of(base, tier))? {
         repicked.push(tier);
     }
     repicked.extend(repick_dependants(&mut design, base, tier, &later, 0)?);

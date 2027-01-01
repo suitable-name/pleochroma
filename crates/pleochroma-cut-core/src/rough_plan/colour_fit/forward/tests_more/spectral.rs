@@ -109,8 +109,8 @@ fn the_default_spectral_quadrature_resolves_a_ten_nanometre_band() {
     }
 }
 
-/// A record that is not `n_zones + 1` floats long (records built by hand) is skipped, not read at
-/// the wrong offsets.
+/// A record that is not `n_zones + 1` floats long (records built by hand) is skipped, not
+/// read at the wrong offsets.
 #[test]
 fn a_record_of_another_stride_than_the_zones_is_skipped() {
     let fixture = cube_fixture(DVec3::new(-100.0, 0.0, 0.0), 1.5, 1.0);
@@ -130,8 +130,30 @@ fn a_record_of_another_stride_than_the_zones_is_skipped() {
     assert!(skipped[0].valid[0]);
 }
 
-/// The level image of a calibration is its mean white frame minus its mean dark frame, and frames
-/// of two sizes give the photometry error itself.
+/// The forward model integrates the camera response over `lambda_range_nm` only, as the
+/// option's documentation says. A response that has signal only below the default 400 nm gives
+/// no prediction there, and the grid's own range 380 to 780 nm takes it in.
+#[test]
+fn the_camera_response_outside_the_wavelength_range_is_left_out() {
+    let mut fixture = cube_fixture(DVec3::new(-100.0, 0.0, 0.0), 1.5, 1.0);
+    let blue_only: [f64; GRID_LEN] = std::array::from_fn(|i| if i < 4 { 1.0 } else { 0.0 });
+    fixture.camera =
+        CameraResponse::from_grid([blue_only; 3], ResponseTier::Measured).expect("finite");
+    assert_eq!(fixture.options.lambda_range_nm, [400.0, 700.0]);
+    assert!(matches!(
+        build_spectral(&fixture.input()),
+        Err(super::super::ForwardError::BadSpectrum(_))
+    ));
+    fixture.options.lambda_range_nm = [380.0, 780.0];
+    let spectral = build_spectral(&fixture.input()).expect("the grid's range sees the signal");
+    for channel in 0..3 {
+        let total: f64 = spectral.eval_points.iter().map(|p| p.weight[channel]).sum();
+        assert!((total - 1.0).abs() < 1e-9, "channel {channel}: {total}");
+    }
+}
+
+/// The level image of a calibration is its mean white frame minus its mean dark frame, and
+/// frames of two sizes give the typed photometry error itself, not its `Debug` text.
 #[test]
 fn a_white_frame_from_a_calibration_keeps_the_photometry_error() {
     let filled = |size: usize, value: f32| {
@@ -196,7 +218,7 @@ fn the_record_store_keeps_its_invariants_for_any_chunking() {
     let grid = WorkingGrid::fit([95, 95, 105, 105], 10).expect("a valid region");
     let views: Vec<ViewTraceInput<'static>> = (0..3_usize)
         .map(|k| {
-            let mut mask = PixelMask::new(grid.width, grid.height);
+            let mut mask = PixelMask::new(grid.width, grid.height).expect("a small mask");
             for p in (k..grid.width * grid.height).step_by(7) {
                 mask.set(p % grid.width, p / grid.width, flag::USER);
             }
@@ -249,7 +271,7 @@ fn the_record_store_keeps_its_invariants_for_any_chunking() {
     assert!(broken.check_offsets(1, 6).is_err(), "an offset is missing");
 }
 
-/// The compact store costs `n_zones + 1` floats per record: a uniform stone 8 bytes, a bicolour
+/// The compact store costs `n_zones + 1` floats per record: a uniform stone 8 bytes, a bicolor
 /// stone 12.
 #[test]
 fn records_are_stored_with_one_length_per_zone() {
@@ -257,10 +279,7 @@ fn records_are_stored_with_one_length_per_zone() {
     let view = &uniform.views[0];
     assert_eq!((uniform.n_zones, view.stride), (1, 2));
     assert_eq!(view.records.len(), view.record_count() * 2);
-    assert!(
-        view.chroma.is_empty(),
-        "a gray panel stores no colour codes"
-    );
+    assert!(view.chroma.is_empty(), "a gray panel stores no color codes");
 
     let mut zoned = cube_fixture(DVec3::new(-100.0, 0.0, 0.0), 1.5, 1.0);
     zoned.zones = Some(bicolour());

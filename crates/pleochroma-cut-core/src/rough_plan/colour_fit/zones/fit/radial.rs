@@ -3,14 +3,13 @@
 use std::f64::consts::TAU;
 
 use glam::{DQuat, DVec3};
-use pleochroma::optics::zoning::{MAX_PRISM_SIDES, MIN_PRISM_SIDES, ZoneShape};
+use pleochroma::optics::zoning::{MAX_PRISM_SIDES, MIN_PRISM_SIDES, ZoneShape, axis_reference};
 
 use super::{
     BoundaryPoints, FittedZoneShape, ZoneFitError, check_points, finish, lovo_rms, unit_axis,
 };
 use crate::rough_plan::colour_fit::zones::geometry::{
-    angle_in, axis_reference, canonical_dir, extent, gauge, least_squares, pca, polygon_normals,
-    rms,
+    angle_in, canonical_dir, extent, gauge, least_squares, pca, polygon_normals, rms,
 };
 
 // ---------------------------------------------------------------------------------------------

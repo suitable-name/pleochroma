@@ -151,6 +151,8 @@ else
     mkdir -p "$app/Contents/MacOS" "$resources"
     install -m 755 "$binary" "$app/Contents/MacOS/pleochroma-cut"
     install -m 644 "$license" "$resources/LICENSE.txt"
+    # The license of the Noto Sans font the app draws text with (SIL Open Font License 1.1).
+    install -m 644 crates/pleochroma-text/fonts/OFL.txt "$resources/OFL.txt"
 
     # Slint embeds its UI, images and manual at compile time. The bundle needs only
     # the native application icon; derive an iconset from the committed desktop PNG.
@@ -182,6 +184,31 @@ else
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>UTExportedTypeDeclarations</key>
+    <array><dict>
+        <key>UTTypeIdentifier</key><string>com.indicatrix-suite.cut.design</string>
+        <key>UTTypeDescription</key><string>Pleochroma design file</string>
+        <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+        <key>UTTypeTagSpecification</key><dict>
+            <key>public.filename-extension</key><array><string>psdd</string></array>
+            <key>public.mime-type</key><string>application/vnd.pleochroma.design+toml</string>
+        </dict>
+    </dict></array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Pleochroma design file</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Owner</string>
+            <key>LSItemContentTypes</key><array><string>com.indicatrix-suite.cut.design</string></array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Faceting design</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>CFBundleTypeExtensions</key><array><string>asc</string><string>gem</string><string>gcs</string></array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST

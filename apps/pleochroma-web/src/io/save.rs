@@ -1,15 +1,16 @@
 //! The File menu's saves and downloads. Each builds its bytes with the shared-crate
-//! string API, then hands them to [`download_bytes`]:
+//! string API, then hands them to [`out::download`]:
 //!
 //! - Save `.asc`: `Design::to_asc_schedule_from_solved_with` and
 //!   `pleochroma_formats::asc::to_asc_string` (CRLF, the `GemCAD` convention). File: the
 //!   design's `.asc` name.
-//! - Export `.gcs` (experimental): the same schedule through
+//! - Export `.gcs`: the same cutting instructions through
 //!   `pleochroma_formats::gcs::to_gcs_string_with_frosting`; concave tiers ride along as
 //!   footnotes. File: the design's name with `.gcs`.
-//! - Save design: `pleochroma_cut_core::native::design_to_string_with_draft`, the checked
+//! - Save design: `pleochroma_cut_core::native::design_to_string_remembering`, the checked
 //!   writer, writing the opened file's `[meta]` table (stamped) and attachments back. File:
-//!   `<name>.psdd`.
+//!   `<name>.psdd`. The downloaded file becomes the design's saved file (its name and text)
+//!   for Edit as Text's Compare With...; Save `.asc` and Save to library leave it as it was.
 //! - Save to library: the same file as Save design, stored in the design library
 //!   (`crate::library`) instead of downloaded. File: `<name>.psdd`.
 //! - Cutting sheet (HTML): `pleochroma_editor::cut_sheet::cutting_sheet_document_with_default`,
@@ -32,7 +33,7 @@
 //! `ASC_EXPORTED`, `GCS_EXPORTED`, `SHEET_EXPORTED` (either cutting sheet) and `DIAGRAM_EXPORTED`.
 //! Save to Library downloads nothing and raises none of them.
 
-use super::download::{MIME_ASC, MIME_DESIGN, MIME_HTML, MIME_PDF, MIME_PNG, download_bytes};
+use super::download::{MIME_ASC, MIME_DESIGN, MIME_HTML, MIME_PDF, MIME_PNG};
 use crate::{
     app::{
         Ctx,
@@ -42,20 +43,21 @@ use crate::{
         stamp::stamped_metadata,
     },
     editor::guide::raise,
+    platform::out,
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::{
     Design,
-    native::{DesignExtras, design_to_string_with_draft},
+    native::{DesignExtras, design_to_string_remembering},
 };
 use pleochroma_editor::{
     cut_sheet::{
-        SheetDetails, cutting_sheet_document_with_default, cutting_sheet_pdf_with_default,
-        diagram_export_png,
+        SheetDetails, SheetMaterials, cutting_sheet_document_with_default,
+        cutting_sheet_pdf_with_default, diagram_export_png,
     },
     files::{
-        cutting_sheet_file_name, cutting_sheet_pdf_file_name, degenerate_marker_header,
-        diagram_file_name,
+        cutting_sheet_file_name, cutting_sheet_pdf_file_name, diagram_file_name,
+        headers_with_closure_marker, write_refusal,
     },
     guide::viewing_events::{
         ASC_EXPORTED, DESIGN_SAVED, DIAGRAM_EXPORTED, GCS_EXPORTED, SHEET_EXPORTED,
@@ -64,12 +66,14 @@ use pleochroma_editor::{
 };
 use pleochroma_formats::native::design::DesignMetadata;
 use pleochroma_web_core::{
-    custom_material::stored_default_orientation, open_route::design_file_name_for_asc,
+    document_material::{file_material, missing_data_sentence},
+    open_route::design_file_name_for_asc,
+    sheet_download::{SheetMessage, deliver_sheet_pdf},
 };
 
 /// Downloads, reporting success or failure through [`show_message`].
 fn deliver(ctx: &Ctx, file_name: &str, mime: &str, bytes: &[u8]) -> bool {
-    match download_bytes(file_name, mime, bytes) {
+    match out::download(file_name, mime, bytes) {
         Ok(()) => true,
         Err(message) => {
             show_message(ctx, MessageKind::Error, &message);
@@ -126,18 +130,16 @@ pub fn save_asc(ctx: &Ctx) {
             let Some(state) = &app.design else {
                 return;
             };
-            let design = &state.session.design;
-            let mut schedule =
-                design.to_asc_schedule_from_solved_with(&solved, &app.custom_materials);
-            let problem = closure_problem(design, &solved);
-            if let Some(message) = &problem
-                && let Some(header) = degenerate_marker_header(&schedule.headers, message)
-            {
-                schedule.headers.insert(0, header);
-            }
-            pleochroma_formats::asc::to_asc_string(&schedule)
-                .map(|text| (text, state.save_asc_name(), problem))
-                .map_err(|e| format!("Cannot write this schedule as .asc: {e}"))
+            app.printed_material(state).and_then(|printed| {
+                let design = &printed.design;
+                let mut schedule = design.to_asc_schedule_for_export_with(&solved, &printed.custom);
+                let problem = closure_problem(design, &solved);
+                schedule.headers =
+                    headers_with_closure_marker(&schedule.headers, problem.as_deref());
+                pleochroma_formats::asc::to_asc_string(&schedule)
+                    .map(|text| (text, state.save_asc_name(), problem))
+                    .map_err(|e| write_refusal(".asc", &e))
+            })
         };
         match built {
             Ok((text, name, problem)) => {
@@ -170,7 +172,7 @@ fn gcs_file_name(asc_name: &str) -> String {
         .into_owned()
 }
 
-/// File > Export `.gcs` (Experimental): the edited schedule as a Gem Cut Studio `.gcs` file.
+/// File > Export `.gcs`: the edited cutting instructions as a Gem Cut Studio `.gcs` file.
 ///
 /// Built from the same `AscSchedule` as the `.asc` save, through
 /// `pleochroma_formats::gcs::to_gcs_string_with_frosting`. `.gcs` has no concave record, so the
@@ -195,22 +197,22 @@ pub fn save_gcs(ctx: &Ctx) {
             let Some(state) = &app.design else {
                 return;
             };
-            let design = &state.session.design;
-            let mut schedule =
-                design.to_asc_schedule_from_solved_with(&solved, &app.custom_materials);
-            design.append_concave_footnotes(&mut schedule);
-            pleochroma_formats::gcs::to_gcs_string_with_frosting(
-                &schedule,
-                &design.gcs_frosting_spec(),
-            )
-            .map(|text| {
-                (
-                    text,
-                    gcs_file_name(&state.save_asc_name()),
-                    design.concave_tiers.len(),
+            app.printed_material(state).and_then(|printed| {
+                let design = &printed.design;
+                let schedule = design.to_asc_schedule_for_export_with(&solved, &printed.custom);
+                pleochroma_formats::gcs::to_gcs_string_with_frosting(
+                    &schedule,
+                    &design.gcs_frosting_spec(),
                 )
+                .map(|text| {
+                    (
+                        text,
+                        gcs_file_name(&state.save_asc_name()),
+                        design.concave_tiers.len(),
+                    )
+                })
+                .map_err(|e| write_refusal(".gcs", &e))
             })
-            .map_err(|e| format!("Cannot write this schedule as .gcs: {e}"))
         };
         match built {
             Ok((text, name, concave)) => {
@@ -248,12 +250,15 @@ pub struct BuiltDesign {
     pub problem: Option<String>,
     /// The design did not solve and was written as a draft.
     pub draft: bool,
+    /// The sentence saying that the file names a material without its data.
+    pub missing: Option<String>,
     /// The stamped `[meta]` table that was written (a fresh id on a first save).
     pub metadata: DesignMetadata,
 }
 
 /// Builds the open design's `.psdd` file from its solve; `None` without a design, the writer's
-/// error text when it refuses (an attachment over the size cap or with a bad name).
+/// error text when it refuses (an attachment over the size cap or with a bad name, or a
+/// material color that cannot be written).
 pub fn build_design_file(
     ctx: &Ctx,
     solved: &Result<Vec<SolvedTier>, String>,
@@ -266,27 +271,33 @@ pub fn build_design_file(
         Err(missing) => Some(missing.clone()),
     };
     let draft = solved.is_err() && !design.tiers.is_empty();
-    let history = state.session.history.description_log().to_vec();
+    let history = state.session.history().description_log().to_vec();
     // The descriptive table and the attachments the file was opened with go
     // back as they were; only the stamp (modified time, a missing id) changes.
     let metadata = stamped_metadata(state);
+    let file = match file_material(design, state.embedded(), &app.custom_records) {
+        Ok(file) => file,
+        Err(message) => return Some(Err(message)),
+    };
     Some(
-        design_to_string_with_draft(
-            design,
-            state.printed_proportions.as_ref(),
+        design_to_string_remembering(
+            &file.design,
+            state.session.printed_proportions().as_ref(),
             &DesignExtras {
-                custom_material: state.custom_snapshot(),
+                custom_material: file.snapshot.as_ref(),
                 history_entries: &history,
                 metadata: Some(&metadata),
                 attachments: &state.attachments,
             },
             draft,
+            &state.compat_color,
         )
         .map(|text| BuiltDesign {
             text,
             asc_name: state.save_asc_name(),
             problem,
             draft,
+            missing: file.missing.as_deref().map(missing_data_sentence),
             metadata,
         })
         .map_err(|e| e.to_string()),
@@ -302,6 +313,7 @@ pub fn save_design(ctx: &Ctx) {
             asc_name,
             problem,
             draft,
+            missing,
             metadata,
         } = match build_design_file(ctx, &solved) {
             None => return,
@@ -317,29 +329,30 @@ pub fn save_design(ctx: &Ctx) {
             return;
         }
         {
-            // The stamped table is now the design's: the next save keeps its id.
+            // The stamped table is now the design's: the next save keeps its id. The file
+            // just downloaded is the one Compare With... reads as Saved File on Disk.
             let mut app = ctx.state.borrow_mut();
             if let Some(state) = app.design.as_mut() {
                 state.metadata = metadata;
+                state.remember_saved_design(&file_name, &text);
             }
         }
-        match problem {
-            Some(message) if draft => show_message(
-                ctx,
+        let (mut kind, mut said) = match problem {
+            Some(message) if draft => (
                 MessageKind::Warning,
-                &format!("Downloaded {file_name}, saved as a draft: {message}"),
+                format!("Downloaded {file_name}, saved as a draft: {message}"),
             ),
-            Some(message) => show_message(
-                ctx,
+            Some(message) => (
                 MessageKind::Warning,
-                &format!("Downloaded {file_name}. The solid does not close: {message}"),
+                format!("Downloaded {file_name}. The solid does not close: {message}"),
             ),
-            None => show_message(
-                ctx,
-                MessageKind::Success,
-                &format!("Downloaded {file_name}."),
-            ),
+            None => (MessageKind::Success, format!("Downloaded {file_name}.")),
+        };
+        if let Some(missing) = missing {
+            kind = MessageKind::Warning;
+            said = format!("{said} {missing}");
         }
+        show_message(ctx, kind, &said);
         mark_saved(ctx, asc_name);
     });
 }
@@ -388,17 +401,22 @@ pub fn download_cutting_sheet(ctx: &Ctx) {
             let Some(state) = &app.design else {
                 return;
             };
-            let design = &state.session.design;
-            // The design's custom material brings its stored default axis (the snapshot the
-            // design carries), so a default of tilt 0 prints the Orientation block too.
-            cutting_sheet_document_with_default(
-                design,
-                &solved,
-                &app.custom_materials,
-                stored_default_orientation(state.custom_snapshot()),
-                &SheetDetails::from_design(design),
-            )
-            .map(|html| (html, cutting_sheet_file_name(&state.save_asc_name())))
+            // The design's custom material brings its stored default axis, so a default of
+            // tilt 0 prints the Orientation block too.
+            app.printed_material(state).and_then(|printed| {
+                cutting_sheet_document_with_default(
+                    &printed.design,
+                    &solved,
+                    SheetMaterials {
+                        custom: &printed.custom,
+                        specific_gravity: &printed.specific_gravity,
+                    },
+                    printed.default_orientation,
+                    &SheetDetails::from_design(&printed.design),
+                )
+                .map(|html| (html, cutting_sheet_file_name(&state.save_asc_name())))
+                .map_err(|mismatch| mismatch.to_string())
+            })
         };
         // The state is no longer borrowed, so the message can be shown.
         let (html, name) = match built {
@@ -407,7 +425,10 @@ pub fn download_cutting_sheet(ctx: &Ctx) {
                 show_message(
                     ctx,
                     MessageKind::Error,
-                    &format!("Cannot build a cutting sheet: {mismatch}."),
+                    &format!(
+                        "Cannot build a cutting sheet: {}.",
+                        mismatch.trim_end_matches('.')
+                    ),
                 );
                 return;
             }
@@ -445,24 +466,32 @@ pub fn download_cutting_sheet_pdf(ctx: &Ctx) {
             let Some(state) = &app.design else {
                 return;
             };
-            let design = &state.session.design;
-            cutting_sheet_pdf_with_default(
-                design,
-                &solved,
-                &app.custom_materials,
-                stored_default_orientation(state.custom_snapshot()),
-                &SheetDetails::from_design(design),
-            )
-            .map(|pdf| (pdf, cutting_sheet_pdf_file_name(&state.save_asc_name())))
+            app.printed_material(state).and_then(|printed| {
+                cutting_sheet_pdf_with_default(
+                    &printed.design,
+                    &solved,
+                    SheetMaterials {
+                        custom: &printed.custom,
+                        specific_gravity: &printed.specific_gravity,
+                    },
+                    printed.default_orientation,
+                    &SheetDetails::from_design(&printed.design),
+                )
+                .map(|pdf| (pdf, cutting_sheet_pdf_file_name(&state.save_asc_name())))
+                .map_err(|error| error.to_string())
+            })
         };
         match built {
-            Ok((pdf, name)) => {
-                if deliver(ctx, &name, MIME_PDF, &pdf) {
-                    show_message(ctx, MessageKind::Success, &format!("Downloaded {name}."));
-                    // A tutorial step may wait for the sheet to be written.
-                    raise(ctx, SHEET_EXPORTED);
-                }
-            }
+            Ok((pdf, name)) => deliver_sheet_pdf(
+                &name,
+                &pdf,
+                |file_name, bytes| deliver(ctx, file_name, MIME_PDF, bytes),
+                |message| match message {
+                    SheetMessage::Success(text) => show_message(ctx, MessageKind::Success, &text),
+                    SheetMessage::Warning(text) => show_message(ctx, MessageKind::Warning, &text),
+                },
+                |event| raise(ctx, event),
+            ),
             Err(message) => show_message(
                 ctx,
                 MessageKind::Error,

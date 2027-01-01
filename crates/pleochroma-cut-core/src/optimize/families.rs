@@ -3,6 +3,11 @@ use super::space::settle_relations;
 use crate::Design;
 use pleochroma::geometry::meet_solver::MeetConstraint;
 
+/// The stretches one sweep tries along the axial family, in multiples of its step. The search
+/// takes the best of them, the earlier one on a tie, so a gain in one direction does not hide
+/// a larger one in the other or further out.
+pub(super) const AXIAL_STEPS: [f64; 4] = [1.0, -1.0, 2.0, -2.0];
+
 /// Common y stretch about the coordinate origin. Normals transform by A^-T and
 /// offsets by the same normalization, preserving every plane incidence analytically.
 /// The real authored solve decides whether derived depths can realize that preference.

@@ -1,8 +1,11 @@
 //! Multi-step undo/redo, out-of-range rejection, the redo-stack-clearing
 //! rule, and how `Design::status`'s validation tracks edits through undo.
 
-use super::fixtures::{fresh_design, tier};
-use crate::edit::{Edit, EditError, History};
+use super::fixtures::{fresh_design, groove, three_tier_design, tier};
+use crate::{
+    design::Design,
+    edit::{Edit, EditError, History},
+};
 use pleochroma::geometry::{meet_solver::MeetConstraint, stone_metrics::SolidStatus};
 
 /// A multi-step edit sequence, undone all the way back and redone all
@@ -140,7 +143,10 @@ fn validation_status_tracks_edits_through_undo() {
         .expect("both tiers are anchored, must solve")
     {
         SolidStatus::Degenerate { volume, .. } => {
-            assert_eq!(volume, Some(0.0));
+            // A flattened solid has side faces with two corners and no ring,
+            // so the shell does not close and carries no accepted volume (`volume_from_rings`):
+            // `None`, as `SolidStatus::Degenerate` documents for a sum that is not a volume.
+            assert_eq!(volume, None);
         }
         other => panic!(
             "expected Degenerate once both zero-mast facets pinch the solid flat, got {other:?}"
@@ -151,7 +157,8 @@ fn validation_status_tracks_edits_through_undo() {
     assert!(design.is_closed(), "undo must restore closure");
 }
 
-/// An edit that carries a number that is not finite is refused, and the design is untouched.
+/// An edit that carries a number that is not finite is refused, and the design is
+/// untouched.
 #[test]
 fn edits_with_non_finite_numbers_are_refused() {
     let mut design = fresh_design();
@@ -192,14 +199,117 @@ fn edits_with_non_finite_numbers_are_refused() {
             index: 0,
             offset_deg: Some(f64::NAN),
         },
+        Edit::SetConstraint {
+            index: 0,
+            constraint: MeetConstraint::ScaleReference(f64::NAN),
+        },
+        Edit::SetGearIndexOffset {
+            teeth: f64::INFINITY,
+        },
     ] {
         assert!(design.apply_edit(edit.clone()).is_err(), "{edit:?}");
         assert_eq!(design, before);
     }
 }
 
-/// Undoing and redoing one removal over and over keeps the recorded step the same size: each
-/// pair used to nest it one batch deeper.
+#[test]
+fn an_index_offset_that_is_not_finite_is_refused() {
+    let mut design = fresh_design();
+    let before = design.clone();
+    let refusal = EditError::whole_design(design.tiers.len());
+    for teeth in [f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            design.apply_edit(Edit::SetGearIndexOffset { teeth }),
+            Err(refusal.clone())
+        );
+        assert_eq!(design, before);
+    }
+    assert!(
+        design
+            .apply_edit(Edit::SetGearIndexOffset { teeth: 2.5 })
+            .is_ok()
+    );
+    assert!(
+        design
+            .apply_edit(Edit::SetDesignText {
+                headers: Vec::new(),
+                footnotes: Vec::new(),
+            })
+            .is_ok()
+    );
+}
+
+/// The number of edits in `edit`, counting every nested batch and itself.
+fn step_size(edit: &Edit) -> usize {
+    match edit {
+        Edit::Batch(steps) => 1 + steps.iter().map(step_size).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+/// Undoes and redoes the last step of `history` `pairs` times and checks that the recorded step
+/// never grows past its first size and that no replay hands out an id.
+fn assert_replays_stay_flat(design: &mut Design, history: &mut History, pairs: usize) {
+    let counter = (design.next_tier_id, design.concave_tier_ids.clone());
+    let mut first = None;
+    for _ in 0..pairs {
+        assert!(history.undo(design).unwrap());
+        let undone = history.peek_redo().map(step_size).expect("a redo step");
+        assert!(history.redo(design).unwrap());
+        let redone = history.peek_undo().map(step_size).expect("an undo step");
+        let bound = *first.get_or_insert_with(|| undone.max(redone));
+        assert!(
+            undone <= bound && redone <= bound,
+            "{undone} {redone} {bound}"
+        );
+        assert!(
+            history.peek_undo().is_some_and(
+                |edit| !matches!(edit, Edit::Batch(steps) if steps.iter().any(|s| matches!(s, Edit::Batch(_))))
+            ),
+            "the step holds no nested batch"
+        );
+    }
+    assert_eq!(design.next_tier_id, counter.0, "no replay allocates an id");
+    assert_eq!(design.concave_tier_ids, counter.1);
+}
+
+/// A removed tier with a note and a cheater offset comes back as one flat batch under its
+/// own id, however many times the step is replayed.
+#[test]
+fn repeated_replays_of_a_removal_with_annotations_keep_the_step_flat() {
+    let mut design = three_tier_design();
+    let mut history = History::new();
+    history
+        .apply(&mut design, Edit::RemoveTier { index: 1 })
+        .expect("the tier with a note goes");
+    history
+        .apply(&mut design, Edit::RemoveTier { index: 1 })
+        .expect("the tier with a cheater offset goes");
+    assert_replays_stay_flat(&mut design, &mut history, 8);
+}
+
+/// The same for a concave tier, whose removal also puts it back under its own id.
+#[test]
+fn repeated_replays_of_a_concave_removal_keep_the_step_flat() {
+    let mut design = three_tier_design();
+    let mut history = History::new();
+    history
+        .apply(
+            &mut design,
+            Edit::AddConcaveTier {
+                index: 0,
+                tier: groove(&[0.0, 24.0]),
+            },
+        )
+        .expect("the groove is added");
+    history
+        .apply(&mut design, Edit::RemoveConcaveTier { index: 0 })
+        .expect("the groove goes");
+    assert_replays_stay_flat(&mut design, &mut history, 8);
+}
+
+/// Undoing and redoing one removal over and over keeps the recorded step the same size:
+/// no pair may nest it one batch deeper.
 #[test]
 fn repeated_undo_and_redo_of_a_removal_keeps_the_step_flat() {
     fn size(edit: &Edit) -> usize {

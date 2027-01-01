@@ -1,7 +1,7 @@
 //! The Checks tab: the verdict, the findings with their fixes, the proportions and the
 //! preform fields.
 //!
-//! A fix is planned on a worker thread (planning solves candidate designs) and applied on
+//! A fix is planned on a background queue (planning solves candidate designs) and applied on
 //! the UI thread as one undoable edit, unless the design moved on meanwhile.
 //!
 //! A removal asks its question on its row before it is planned. The snap to meet points is
@@ -9,13 +9,17 @@
 //! so the planned fix waits behind the shell's dialog ([`DIALOG_FIX_CONFIRM`]) and is applied
 //! only when the user agrees. A refused plan shows its sentence as a toast instead.
 
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 
 use pleochroma_mobile_core::{
     app_state::AppState,
     design_props::{
         ChecksView, PlannedFix, ProportionRow, WarningRow, apply_planned_fix, checks, fix_request,
     },
+    tasks::BackgroundQueue,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
 
@@ -33,6 +37,8 @@ const DIALOG_FIX_CONFIRM: i32 = 5001;
 thread_local! {
     /// The planned fix waiting behind [`DIALOG_FIX_CONFIRM`].
     static PENDING_FIX: RefCell<Option<PlannedFix>> = const { RefCell::new(None) };
+    /// Where fixes are planned, made at the first use.
+    static FIXES: RefCell<Option<BackgroundQueue>> = const { RefCell::new(None) };
 }
 
 /// Connects the Checks tab's callbacks.
@@ -52,15 +58,34 @@ fn fix_warning(window: &AppWindow, state: &Shared, index: i32) {
         Err(message) => toast::show(window, &message),
         Ok(request) => {
             let weak = window.as_weak();
-            std::thread::spawn(move || {
-                let planned = request.plan();
-                let queued = weak.upgrade_in_event_loop(move |window| finish_fix(&window, planned));
+            let job = move || {
+                let outcome = planned(move || request.plan());
+                let queued = weak.upgrade_in_event_loop(move |window| finish_fix(&window, outcome));
                 if queued.is_err() {
                     tracing::warn!("a planned fix could not be handed back to the UI thread");
                 }
+            };
+            FIXES.with(|fixes| {
+                fixes
+                    .borrow_mut()
+                    .get_or_insert_with(|| BackgroundQueue::new("design-fix"))
+                    .submit(job);
             });
         }
     }
+}
+
+/// The planned fix, or a sentence; a panic of the planner is a sentence too.
+fn planned<T>(plan: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(plan)).unwrap_or_else(|_| {
+        Err("The fix could not be worked out. The design is unchanged.".to_owned())
+    })
+}
+
+/// Drops the queue the fixes are planned on.
+pub(super) fn shutdown() {
+    let queue = FIXES.with(|fixes| fixes.borrow_mut().take());
+    drop(queue);
 }
 
 /// The planner's answer, back on the UI thread: a refusal is a toast; a plan that carries a
@@ -215,5 +240,23 @@ fn push_changes(props: &PropsModel, view: &ChecksView, was: Option<&ChecksView>)
     }
     if old.is_none_or(|old| old.specific_gravity != form.specific_gravity) {
         props.set_preform_sg(form.specific_gravity.as_str().into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::planned;
+
+    #[test]
+    fn a_fix_that_cannot_be_planned_says_so() {
+        assert_eq!(
+            planned::<u8>(|| Err("x".to_owned())),
+            Err("x".to_owned())
+        );
+        assert_eq!(
+            planned::<u8>(|| panic!("deliberate")),
+            Err("The fix could not be worked out. The design is unchanged.".to_owned())
+        );
+        assert_eq!(planned(|| Ok(7_u8)), Ok(7));
     }
 }

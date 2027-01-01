@@ -19,10 +19,11 @@
 //!
 //! This is the web twin of `pleochroma_net::scene::material_inclusions::MaterialInclusions`
 //! (`crates/pleochroma-net/src/scene/material_inclusions.rs`), which web-core cannot depend on:
-//! same shape, same validation rules, and that file is the source of truth -- keep the two in
-//! lock-step. `pleochroma-net` is not a dev-dependency of this crate, so the tests in
-//! `scene/material_inclusions_tests.rs` pin the rules by example (the accepted and refused
-//! values the net crate's own tests use) rather than by calling the net type.
+//! same shape, and the structure's limits are one rule: both records call
+//! `BraggStructure::validate`, which is also what the structure's own decoder applies. The
+//! family limits are still a copy, kept in lock-step with that file. `pleochroma-net` is not a
+//! dev-dependency of this crate, so the tests in `scene/material_inclusions_tests.rs` pin the
+//! family rules by example and the structure rule against the structure's own decode.
 //!
 //! One difference in what is recorded: the net record is taken from the RESOLVED material (after
 //! the design's Crystal Axis turned the families), the web record from the page's custom
@@ -36,7 +37,7 @@ use pleochroma::optics::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::MaterialSpec;
+use super::{MaterialSpec, MaterialSpecProblem};
 
 /// The families (in the stone frame) and the Bragg domain structure of one material.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,46 +117,34 @@ impl MaterialInclusionsSpec {
 
 impl MaterialSpec {
     /// Rejects an inclusion list whose length is neither zero nor the number of custom
-    /// materials, or an entry that fails
-    /// [`MaterialInclusionsSpec::validate`].
+    /// materials, or an entry that fails [`MaterialInclusionsSpec::validate`], and the same for
+    /// the color-zone list ([`MaterialSpec::validate_zoning`]).
     ///
     /// # Errors
     ///
     /// The first problem, as a sentence.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), MaterialSpecProblem> {
         let inclusions = &self.custom_material_inclusions;
         if !inclusions.is_empty() && inclusions.len() != self.custom_materials.len() {
-            return Err(format!(
+            return Err(MaterialSpecProblem::Inclusions(format!(
                 "custom_material_inclusions has {} entries for {} custom materials",
                 inclusions.len(),
                 self.custom_materials.len()
-            ));
+            )));
         }
         inclusions
             .iter()
             .flatten()
             .try_for_each(MaterialInclusionsSpec::validate)
+            .map_err(MaterialSpecProblem::Inclusions)?;
+        self.validate_zoning()
     }
 }
 
-/// The ranges `BraggStructure::new` clamps to; a value outside them was not made by it.
+/// The limits of a structure are `BraggStructure::validate`, the one rule its own decoder
+/// applies (the same one the net record calls).
 fn validate_structure(structure: &BraggStructure) -> Result<(), String> {
-    let in_range = |value: f32, lo: f32, hi: f32| value.is_finite() && (lo..=hi).contains(&value);
-    let ok = in_range(structure.cell_size, 0.01, 5.0)
-        && in_range(structure.lambda_low_nm, 350.0, 900.0)
-        && in_range(structure.lambda_high_nm, 350.0, 900.0)
-        && structure.lambda_low_nm <= structure.lambda_high_nm
-        && in_range(structure.purity, 0.01, 0.3)
-        && in_range(structure.coverage, 0.0, 1.0)
-        && in_range(structure.peak_reflectance, 0.01, 0.95)
-        && in_range(structure.mosaic, 0.0, 0.5)
-        && structure.normal.is_finite()
-        && structure.normal.length() <= 1.001;
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "custom_material_inclusions.structure is implausible: {structure:?}"
-        ))
-    }
+    structure.validate().map_err(|reason| {
+        format!("custom_material_inclusions.structure is implausible ({reason}): {structure:?}")
+    })
 }

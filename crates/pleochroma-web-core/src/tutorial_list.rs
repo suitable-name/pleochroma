@@ -72,7 +72,7 @@ mod tests {
     use crate::guide_runner::Offers;
     use pleochroma_editor::guide::{
         Goal, GuideCategory, GuideStep, NEEDS_A_DESIGN, StartingState, WORKED_EXAMPLE_ID,
-        WebFeatures, is_offered_on_web,
+        WebLibrary, is_offered_on_web,
     };
 
     fn needs_a_design() -> Guide {
@@ -93,7 +93,7 @@ mod tests {
     }
 
     fn offered() -> Vec<Guide> {
-        Offers::new().offered()
+        Offers::new().offered().to_vec()
     }
 
     #[test]
@@ -143,21 +143,16 @@ mod tests {
         let guides = offered();
         let (rows, _) = listing(&guides, &BTreeSet::new(), true, "");
         let ids: BTreeSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-        // Lessons that need a feature the web build lacks are not listed.
-        assert!(!ids.contains("tiers-relations"));
-        assert!(!ids.contains("app-command-palette"));
+        // Lessons that wait for the library are not listed.
+        assert!(!ids.contains("library-search"));
+        // The palette lesson is offered: the browser opens its palette with Ctrl+K.
+        assert!(ids.contains("app-command-palette"));
         // The offer table decides, not the browser: every row is an offered lesson.
-        let features = Offers::new().features();
-        assert_eq!(
-            features,
-            WebFeatures {
-                library: false,
-                ..WebFeatures::ALL
-            }
-        );
+        let library = Offers::new().library();
+        assert_eq!(library, WebLibrary::Unavailable);
         for row in &rows {
             assert!(
-                is_offered_on_web(row.id.as_str(), features),
+                is_offered_on_web(row.id.as_str(), library),
                 "{} is listed but not offered",
                 row.id
             );

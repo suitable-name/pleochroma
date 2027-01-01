@@ -126,9 +126,7 @@ fn grid_values(
 ///
 /// `marked` is the pixel the user clicked, if any; the result then carries the distance to it,
 /// the reprojection error. `None` when the view does not exist, the target is behind the camera
-/// or no ray near it enters the stone. The scene's rig must be validated
-/// ([`RigProfile::validate`](super::rig::RigProfile::validate)); the search traces thousands
-/// of rays and does not check it.
+/// or no ray near it enters the stone (a scene holds a validated rig, see [`Scene::try_new`]).
 #[must_use]
 pub fn reproject(
     scene: &Scene<'_>,
@@ -136,8 +134,8 @@ pub fn reproject(
     target: DVec3,
     marked: Option<[f64; 2]>,
 ) -> Option<Reprojection> {
-    let pose = scene.rig.views.get(view)?;
-    let straight = pose.project(scene.alignment.to_rig(target))?;
+    let pose = scene.rig().views.get(view)?;
+    let straight = pose.project(scene.alignment().to_rig(target))?;
     let half = (0.25 * f64::from(pose.image_size[0])).max(40.0);
     let objective = |pixel: DVec2| path_miss(scene, view, pixel, 0, target);
     let (samples, cell) = grid_values(&objective, straight, DVec2::splat(half), GRID_CELLS);
@@ -200,8 +198,8 @@ fn local_minima(values: &[f64], side: usize) -> Vec<usize> {
 /// The pixel box the stone covers in `view`, from the projected corners of the mesh's bounding
 /// box, grown by 10 %; `None` when a corner is behind the camera.
 fn stone_window(scene: &Scene<'_>, view: usize) -> Option<(DVec2, DVec2)> {
-    let pose = scene.rig.views.get(view)?;
-    let (lo, hi) = scene.mesh.bounds();
+    let pose = scene.rig().views.get(view)?;
+    let (lo, hi) = scene.mesh().bounds();
     let mut min = DVec2::splat(f64::INFINITY);
     let mut max = DVec2::splat(f64::NEG_INFINITY);
     for corner in 0..8_u32 {
@@ -211,7 +209,7 @@ fn stone_window(scene: &Scene<'_>, view: usize) -> Option<(DVec2, DVec2)> {
             pick((corner >> 1) & 1, lo.y, hi.y),
             pick((corner >> 2) & 1, lo.z, hi.z),
         );
-        let pixel = pose.project(scene.alignment.to_rig(point))?;
+        let pixel = pose.project(scene.alignment().to_rig(point))?;
         min = min.min(pixel);
         max = max.max(pixel);
     }
@@ -226,7 +224,6 @@ fn stone_window(scene: &Scene<'_>, view: usize) -> Option<(DVec2, DVec2)> {
 /// The search covers the box around the stone's projection in the photo. Each ghost is a local
 /// minimum of the distance found on a coarse grid and refined, so very faint or very narrow
 /// ghosts can be missed. Hollow markers at these pixels show which image a click may have hit.
-/// The scene's rig must be validated, as for [`reproject`].
 #[must_use]
 pub fn predict_ghosts(
     scene: &Scene<'_>,
@@ -263,4 +260,42 @@ pub fn predict_ghosts(
     }
     ghosts.sort_by(|left, right| left.miss_mm.total_cmp(&right.miss_mm));
     ghosts
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// One `reproject` call costs a fixed, counted number of ray traces: the
+    /// coarse grid of `(GRID_CELLS + 1)^2` rays plus at most `REFINED_MINIMA` pattern searches,
+    /// each of at most `1 + 8 * 400` rays (and, on a flat distance, `1 + 8 * 20` before the step
+    /// falls under `MIN_STEP_PX`). The cost is per call, so it is paid once per located point and
+    /// view: the apps keep the result (the overlay of `locate_io` shows the stored
+    /// reprojections) and do not call `reproject` again on a camera drag.
+    #[test]
+    fn one_reprojection_costs_a_bounded_counted_number_of_rays() {
+        let calls = Cell::new(0_usize);
+        let flat = |_: DVec2| {
+            calls.set(calls.get() + 1);
+            1.0
+        };
+        let (samples, _) = grid_values(&flat, DVec2::ZERO, DVec2::splat(40.0), GRID_CELLS);
+        assert_eq!(calls.get(), (GRID_CELLS + 1) * (GRID_CELLS + 1));
+        assert_eq!(samples.len(), calls.get());
+
+        calls.set(0);
+        let (start, value) = pattern_search(&flat, DVec2::ZERO, 1.0);
+        assert_eq!(
+            (start, value),
+            (DVec2::ZERO, 1.0),
+            "a flat distance moves nowhere"
+        );
+        // Steps 1, 1/2, ... 2^-19 are tried (2^-20 is under MIN_STEP_PX): 20 rounds of 8 rays.
+        assert_eq!(calls.get(), 1 + 8 * 20);
+
+        let most = (GRID_CELLS + 1) * (GRID_CELLS + 1) + REFINED_MINIMA * (1 + 8 * 400);
+        assert_eq!(most, 1681 + 6 * 3201, "the ceiling of one call, in rays");
+    }
 }

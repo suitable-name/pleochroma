@@ -5,13 +5,15 @@ import { KitSegmentBar, KitSegment } from "kit/kit.slint";
 component PatternMap inherits Rectangle {
     in property <image> source;
     in property <string> caption;
+    // The name of the layer the map shows.
+    in property <string> layer_name;
     in property <brush> caption_ink: Theme.text-muted;
     in property <length> side: 256px;
 
     width: root.side;
     height: root.side + 18px;
     accessible-role: AccessibleRole.image;
-    accessible-label: root.caption + " map";
+    accessible-label: root.caption + ", " + root.layer_name;
     VerticalLayout {
         spacing: 3px;
         Rectangle {
@@ -38,11 +40,11 @@ component PatternMap inherits Rectangle {
     }
 }
 
-// The pair of rock maps of the Paths detail page and of Compare (blueprint 2.7, "How a map is
-// drawn"): a segment "Static When Rocked | Viewer's Reflection" and one pair of filled maps, your
-// design (or before) on the left and the path (or after) on the right. A map is 256 px, or 192 px
-// when `narrow` is set (a pane narrower than 560 px). The component draws no data: the images are
-// made in Rust (`pattern_map_rgba`).
+// The pair of rock maps of the Paths detail page and of Compare: a segment
+// "Static When Rocked | Viewer's Reflection" and one pair of filled maps, your design (or before)
+// on the left and the path (or after) on the right. A map is 256 px, or 192 px when `narrow` is set
+// (a pane narrower than 560 px). The component draws no data: the images are made in Rust
+// (`pattern_map_rgba`).
 export component PatternMapPair inherits VerticalLayout {
     // "Static When Rocked" map of the left and the right side.
     in property <image> left_static;
@@ -56,11 +58,18 @@ export component PatternMapPair inherits VerticalLayout {
     // 192 px maps in a pane narrower than 560 px, else 256 px.
     in property <bool> narrow: false;
     // The segment: 0 Static When Rocked, 1 Viewer's Reflection.
-    in-out property <int> layer: 0;
-    // The segment was used; `layer` is already written.
-    callback layer_changed(int);
+    in property <int> layer: 0;
+    // A segment was picked; the host writes `layer` or asks for it to be written.
+    callback layer_picked(int);
 
-    property <length> side: root.narrow ? 192px : 256px;
+    // The width the pair has to fit in (set by its host from outside, never read from the pair
+    // itself). The two maps and their 8 px gap shrink to it, down to 96 px a map.
+    in property <length> room: 100000px;
+
+    // The two layers, in the order of the segment.
+    property <[string]> layer_names: ["Static When Rocked", "Viewer's Reflection"];
+
+    property <length> side: min(root.narrow ? 192px : 256px, max(96px, (root.room - 8px) / 2));
 
     spacing: 6px;
     alignment: start;
@@ -73,22 +82,16 @@ export component PatternMapPair inherits VerticalLayout {
                 padding: 2px;
                 spacing: 2px;
                 KitSegment {
-                    text: "Static When Rocked";
+                    text: root.layer_names[0];
                     on: root.layer == 0;
                     hint: "Cells that stay the same while the stone is rocked.";
-                    picked => {
-                        root.layer = 0;
-                        root.layer_changed(0);
-                    }
+                    picked => { root.layer_picked(0); }
                 }
                 KitSegment {
-                    text: "Viewer's Reflection";
+                    text: root.layer_names[1];
                     on: root.layer == 1;
                     hint: "Cells that show the viewer's own reflection.";
-                    picked => {
-                        root.layer = 1;
-                        root.layer_changed(1);
-                    }
+                    picked => { root.layer_picked(1); }
                 }
             }
         }
@@ -100,11 +103,13 @@ export component PatternMapPair inherits VerticalLayout {
             side: root.side;
             source: root.layer == 0 ? root.left_static : root.left_reflection;
             caption: root.left_label;
+            layer_name: root.layer_names[root.layer];
         }
         PatternMap {
             side: root.side;
             source: root.layer == 0 ? root.right_static : root.right_reflection;
             caption: root.right_label;
+            layer_name: root.layer_names[root.layer];
             caption_ink: Theme.accent-cyan;
         }
     }

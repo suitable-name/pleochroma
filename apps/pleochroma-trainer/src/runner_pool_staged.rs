@@ -54,6 +54,7 @@ impl PendingBudget {
     fn register(&self) -> BudgetLease<'_> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.idle += 1;
+        drop(state);
         BudgetLease {
             budget: self,
             held: 0,
@@ -85,6 +86,7 @@ impl BudgetLease<'_> {
             state.idle -= 1;
         }
         state.used += 1;
+        drop(state);
         self.held += 1;
         true
     }
@@ -206,7 +208,7 @@ pub fn run_staged_items_ranked<T, S>(
     items: &mut [T],
     plans: &[ProbePlan],
     limits: StagedLimits,
-    stages: S,
+    stages: &S,
 ) -> Vec<S::Output>
 where
     T: Send + Sync,
@@ -219,7 +221,7 @@ fn run_with_pool<T, S>(
     items: &mut [T],
     plans: &[ProbePlan],
     limits: StagedLimits,
-    stages: S,
+    stages: &S,
     pool: Option<&rayon::ThreadPool>,
 ) -> Vec<S::Output>
 where
@@ -240,12 +242,12 @@ where
         shared_pool: super::is_shared_work_pool(pool),
     };
     // Coordination remains on the caller, so every pool thread can run CPU or nested work.
-    let result = match pool {
-        Some(pool) => {
-            pool.in_place_scope(|scope| drive(Some(scope), &cells, plans, &limits, &stages, &tail))
-        }
-        None => drive(None, &cells, plans, &limits, &stages, &tail),
-    };
+    let result = pool.map_or_else(
+        || drive(None, &cells, plans, &limits, stages, &tail),
+        |pool| {
+            pool.in_place_scope(|scope| drive(Some(scope), &cells, plans, &limits, stages, &tail))
+        },
+    );
     match result {
         Ok(results) => results,
         Err(panic) => resume_unwind(panic),
@@ -585,15 +587,17 @@ where
         }
         Job::Advance { item, mut work } => {
             let mut guard = cells[item].write().unwrap_or_else(PoisonError::into_inner);
-            match stages.advance_finish(item, &mut guard, &mut work, tail) {
-                Some(value) => Event::Finished { item, value },
-                None => Event::Parked { item, work },
-            }
+            stages
+                .advance_finish(item, &mut guard, &mut work, tail)
+                .map_or_else(
+                    || Event::Parked { item, work },
+                    |value| Event::Finished { item, value },
+                )
         }
     }
 }
 
-fn begin_job<W, F>(item: usize, cost: u64) -> Ready<W, F> {
+const fn begin_job<W, F>(item: usize, cost: u64) -> Ready<W, F> {
     Ready {
         cost,
         identity: (item, usize::MAX, 2),

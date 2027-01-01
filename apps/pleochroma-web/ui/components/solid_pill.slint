@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // One toolbar pill of the Solid and Diagram views: 28px tall, filled blue when active.
 export component SolidPill inherits Rectangle {
@@ -11,27 +12,39 @@ export component SolidPill inherits Rectangle {
     // The horizontal padding around the label in total; a phone-width toolbar tightens it
     // so its rows of pills fit.
     in property <length> pad: 20px;
+    // A pill whose tool can be used right now; a disabled pill shows its reason in the
+    // tooltip, does not react to the pointer and reads muted.
+    in property <bool> enabled: true;
     callback clicked();
 
     accessible-role: button;
     accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-description: press.said;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
     height: 28px;
     width: label.preferred-width + root.pad;
-    background: root.active ? #3b82f6 : (touch.has-hover ? Theme.bg-elevated : Theme.bg-input);
+    background: root.active ? Theme.primary : (press.has_hover ? Theme.bg-elevated : Theme.bg-input);
     border-radius: Theme.radius-sm;
-    border-width: root.highlighted ? 2px : 1px;
-    border-color: (root.active || root.highlighted) ? Theme.accent-cyan : Theme.border-subtle;
+    border-width: press.held || root.highlighted ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : ((root.active || root.highlighted) ? Theme.accent-cyan : Theme.border-subtle);
 
-    touch := TouchArea {
-        clicked => { root.clicked(); }
-    }
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     label := Text {
         text: root.text;
         font-size: 12px;
         font-weight: 600;
-        color: root.active ? #ffffff : Theme.text-secondary;
+        color: !root.enabled ? Theme.text-muted : (root.active ? Theme.text-on-primary : Theme.text-secondary);
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.hint;
+        pressed => { root.clicked(); }
     }
 }

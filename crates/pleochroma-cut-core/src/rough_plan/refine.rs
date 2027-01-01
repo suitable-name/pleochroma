@@ -17,10 +17,10 @@ use std::borrow::Borrow;
 
 use super::{
     FINAL_TOP, PASSES, REFINE_TOP, REL_TOL,
+    parallel::run_lanes_dynamic,
     pareto::sanitize,
     piece::{ASSIGNMENTS, Norm, best_pick, stone_value},
     rank::{Valuer, as_layout, flatten_groups, rank_indices_valued, take_indices},
-    shaped::parallel::run_lanes_dynamic,
     tree::{Bar, Leaf, Slab, Tree, layout_from_tree, to_canonical},
     types::{
         CandidateDesign, LayoutCaps, LayoutGroup, PlanProgress, PlanSettings, RoughBlock,
@@ -562,12 +562,16 @@ pub fn finish_plan_lanes(
             }
             let i = ranked[slot];
             let group = &groups[group_of[i]];
-            let pool = if group.pool.is_empty() {
-                own_pool(&all, flat[i])
+            // A group's pool is sanitised already (the front and the rounds' pools come from the
+            // sanitised catalogue), so it is used as it is: no sort per refined layout.
+            let own;
+            let pool: &[CandidateDesign] = if group.pool.is_empty() {
+                own = own_pool(&all, flat[i]);
+                &own
             } else {
-                sanitize(&group.pool)
+                &group.pool
             };
-            Some(refine_capped(rough, settings, &pool, &all, flat[i]))
+            Some(refine_capped(rough, settings, pool, &all, flat[i]))
         },
         on_progress,
     )?;

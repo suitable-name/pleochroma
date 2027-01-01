@@ -7,6 +7,7 @@
 use super::{
     anchored::anchored_options,
     fixtures::{brilliant, imported_rbc, yield_only_weights},
+    stand_ins::{imported, on_each},
 };
 use crate::{
     design::Design,
@@ -262,6 +263,11 @@ fn assert_run_keeps_look(start: &Design, budget: usize, row_search: Option<RowSe
     };
     let result = run(start, &options, budget);
     assert!(result.keep_look, "the run searched under a look guard");
+    assert!(result.outcome.evaluations > 0, "the run searched");
+    assert!(
+        !result.candidates.is_empty(),
+        "the run finds a design that keeps the look"
+    );
     let baseline = LookBaseline::measure_design(start).expect("the start closes");
     for candidate in &result.candidates {
         assert!(
@@ -281,19 +287,17 @@ fn assert_run_keeps_look(start: &Design, budget: usize, row_search: Option<RowSe
 
 #[test]
 fn a_keep_look_run_keeps_the_look_of_every_candidate() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    assert_run_keeps_look(&design, 60, None);
+    on_each(imported(), imported_rbc(), |design| {
+        assert_run_keeps_look(design, 60, None);
+    });
 }
 
 #[test]
 fn a_keep_look_run_with_the_row_search_keeps_the_look_of_every_candidate() {
     // 15 % of 100 evaluations is a budget the row stage runs on (`tests::rows`).
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    assert_run_keeps_look(&design, 100, Some(RowSearch::DEFAULT));
+    on_each(imported(), imported_rbc(), |design| {
+        assert_run_keeps_look(design, 100, Some(RowSearch::DEFAULT));
+    });
 }
 
 #[test]
@@ -339,12 +343,14 @@ fn assert_same_numbers(a: &OptimizeCandidate, b: &OptimizeCandidate) {
 
 #[test]
 fn a_free_run_is_the_same_with_look_badges_on() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let free = anchored_options(&design);
-    let plain = run(&design, &free, 60);
-    let badged = run(&design, &free.with_look_mode(false), 60);
+    on_each(imported(), imported_rbc(), check_badges);
+}
+
+fn check_badges(design: &Design) {
+    let free = anchored_options(design);
+    let plain = run(design, &free, 60);
+    let badged = run(design, &free.with_look_mode(false), 60);
+    assert!(plain.outcome.evaluations > 0, "the run searched");
 
     assert!(!plain.keep_look && !badged.keep_look);
     assert_eq!(plain.outcome.changes, badged.outcome.changes);
@@ -371,10 +377,11 @@ fn a_free_run_is_the_same_with_look_badges_on() {
 
 #[test]
 fn only_a_look_guard_changes_the_scoring_identity() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let free = anchored_options(&design);
+    on_each(imported(), imported_rbc(), check_identity);
+}
+
+fn check_identity(design: &Design) {
+    let free = anchored_options(design);
     let material = GemMaterial::diamond();
     let config = yield_only_config(20);
     let identity = |options: &OptimizeOptions| scoring_identity(&material, &config, options);
@@ -402,29 +409,38 @@ fn only_a_look_guard_changes_the_scoring_identity() {
 
 #[test]
 fn a_solved_design_measures_the_look_its_design_does() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
+    on_each(imported(), imported_rbc(), check_solved_look);
+}
+
+/// The brilliant without its culet: a stone of another number of tiers than the designs
+/// under test.
+fn brilliant_without_culet() -> Design {
+    let mut design = brilliant();
+    design.tiers.truncate(7);
+    design
+}
+
+fn check_solved_look(design: &Design) {
     let solved = design.solve().expect("the design solves");
-    let look = LookBaseline::measure_design(&design).expect("the design closes");
+    let look = LookBaseline::measure_design(design).expect("the design closes");
     assert_eq!(look.tier_count(), design.tiers.len());
     assert_eq!(
-        LookBaseline::measure_solved(&design, &solved).as_ref(),
+        LookBaseline::measure_solved(design, &solved).as_ref(),
         Some(&look)
     );
     let report = look
-        .report_for_solved(&LookGuard::DEFAULT, &design, &solved)
+        .report_for_solved(&LookGuard::DEFAULT, design, &solved)
         .expect("the design closes");
     assert!(report.shares_and_order_kept(), "{report:?}");
-    assert_eq!(Some(report), look.report_for(&LookGuard::DEFAULT, &design));
+    assert_eq!(Some(report), look.report_for(&LookGuard::DEFAULT, design));
     // Masts that are not this design's measure nothing.
-    assert_eq!(LookBaseline::measure_solved(&design, &solved[1..]), None);
+    assert_eq!(LookBaseline::measure_solved(design, &solved[1..]), None);
     assert_eq!(
-        look.report_for_solved(&LookGuard::DEFAULT, &design, &solved[1..]),
+        look.report_for_solved(&LookGuard::DEFAULT, design, &solved[1..]),
         None
     );
     // Neither does a design of another number of tiers.
-    let other = brilliant();
+    let other = brilliant_without_culet();
     let other_solved = other.solve().expect("the brilliant solves");
     assert_ne!(other.tiers.len(), design.tiers.len());
     assert_eq!(
@@ -445,13 +461,14 @@ fn held_to(start: &Design, look: &LookBaseline) -> OptimizeOptions {
 
 #[test]
 fn a_run_holds_its_results_to_the_look_it_is_given() {
-    let Some(start) = imported_rbc() else {
-        return;
-    };
+    on_each(imported(), imported_rbc(), check_held_to_a_given_look);
+}
+
+fn check_held_to_a_given_look(start: &Design) {
     // A stone a free run drifted to stands for the design a Retarget started from: its look is
     // not the look of the stone this run starts at.
     let drifted = {
-        let free = run(&start, &anchored_options(&start), 60);
+        let free = run(start, &anchored_options(start), 60);
         let candidate = free
             .candidates
             .first()
@@ -462,8 +479,9 @@ fn a_run_holds_its_results_to_the_look_it_is_given() {
         design
     };
     let look = LookBaseline::measure_design(&drifted).expect("the drifted stone closes");
-    let result = run(&start, &held_to(&start, &look), 60);
+    let result = run(start, &held_to(start, &look), 60);
     assert!(result.keep_look, "the run searched under a look guard");
+    assert!(result.outcome.evaluations > 0, "the run searched");
     for candidate in &result.candidates {
         let mut applied = start.clone();
         apply_optimize_candidate(&mut History::new(), &mut applied, candidate)
@@ -480,18 +498,21 @@ fn a_run_holds_its_results_to_the_look_it_is_given() {
 
 #[test]
 fn a_given_look_of_another_number_of_tiers_is_not_used() {
-    let Some(start) = imported_rbc() else {
-        return;
-    };
-    // The brilliant has eight tiers, the imported design twelve (the Portuguese has twelve too).
-    let foreign = LookBaseline::measure_design(&brilliant()).expect("the brilliant closes");
+    on_each(imported(), imported_rbc(), check_foreign_look);
+}
+
+fn check_foreign_look(start: &Design) {
+    // Seven tiers, against the stand-in's eight and the library design's twelve.
+    let foreign =
+        LookBaseline::measure_design(&brilliant_without_culet()).expect("the stone closes");
     assert_ne!(foreign.tier_count(), start.tiers.len());
     let own = OptimizeOptions {
         look_baseline: None,
-        ..held_to(&start, &foreign)
+        ..held_to(start, &foreign)
     };
-    let plain = run(&start, &own, 60);
-    let handed = run(&start, &held_to(&start, &foreign), 60);
+    let plain = run(start, &own, 60);
+    let handed = run(start, &held_to(start, &foreign), 60);
+    assert!(plain.outcome.evaluations > 0, "the run searched");
     assert_eq!(plain.outcome.evaluations, handed.outcome.evaluations);
     assert_eq!(plain.candidates.len(), handed.candidates.len());
     for (a, b) in plain.candidates.iter().zip(&handed.candidates) {
@@ -501,15 +522,16 @@ fn a_given_look_of_another_number_of_tiers_is_not_used() {
 
 #[test]
 fn a_given_look_is_part_of_the_identity_of_a_run_that_is_held_to_it() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
+    on_each(imported(), imported_rbc(), check_look_identity);
+}
+
+fn check_look_identity(design: &Design) {
     let material = GemMaterial::diamond();
     let config = yield_only_config(20);
     let identity = |options: &OptimizeOptions| scoring_identity(&material, &config, options);
-    let look = LookBaseline::measure_design(&design).expect("the design closes");
+    let look = LookBaseline::measure_design(design).expect("the design closes");
 
-    let given = held_to(&design, &look);
+    let given = held_to(design, &look);
     let own = OptimizeOptions {
         look_baseline: None,
         ..given.clone()
@@ -517,7 +539,7 @@ fn a_given_look_is_part_of_the_identity_of_a_run_that_is_held_to_it() {
     assert_ne!(identity(&own), identity(&given));
     assert!(identity(&given).contains("|lookbase:"));
     // Without a guard nothing is held to the look, so it is no part of the identity.
-    let free = anchored_options(&design);
+    let free = anchored_options(design);
     let free_given = OptimizeOptions {
         look_baseline: Some(Arc::new(look)),
         ..free.clone()

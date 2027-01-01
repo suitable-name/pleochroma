@@ -7,9 +7,13 @@ use super::{
 };
 use crate::{
     asc::{AscSchedule, AscTier, DEFAULT_REFRACTIVE_INDEX},
+    limits::{MAX_WRITTEN_FACETS, in_range},
     native::design::RiRangeChoice,
 };
-use std::fmt;
+use std::{
+    fmt::{self, Write as _},
+    ops::Range,
+};
 
 /// Everything that can stop [`to_gcs_string`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,10 +23,31 @@ pub enum GcsWriteError {
     ZeroGear,
     /// The schedule has no tiers.
     NoTiers,
-    /// A tier's angle, mast or an index is not finite.
+    /// A number is `NaN` or infinite.
     NonFinite {
-        /// 0-based position of the tier in [`AscSchedule::tiers`].
-        tier_index: usize,
+        /// 0-based position of the tier in [`AscSchedule::tiers`], or `None` for a number
+        /// of the whole design.
+        tier_index: Option<usize>,
+        /// Which number: `"angle"`, `"mast"`, `"index"`, `"gear index offset"`,
+        /// `"depth"` or `"vertex"`.
+        field: &'static str,
+    },
+    /// A number the file would hold is beyond 1e6 in magnitude, which the `.gcs` reader
+    /// refuses.
+    TooLarge {
+        /// As for [`Self::NonFinite`].
+        tier_index: Option<usize>,
+        /// As for [`Self::NonFinite`], or `"refractive index"`, `"ri_min"` or `"ri_max"`.
+        /// `"depth"` and `"vertex"` are measured after the stone is scaled to
+        /// `max(|x|,|y|) = 1`.
+        field: &'static str,
+    },
+    /// The design has more facet planes than the writer solves.
+    TooManyFacets {
+        /// Facet planes of the design: one per index of every tier, one for a tier without.
+        facets: usize,
+        /// The most that are written.
+        limit: usize,
     },
     /// A tier's angle lies outside `-90..=90` degrees, so its side could not be told apart on
     /// re-import (`+95` would read back as `-85`).
@@ -41,12 +66,33 @@ impl fmt::Display for GcsWriteError {
         match self {
             Self::ZeroGear => write!(f, "the index gear has zero teeth"),
             Self::NoTiers => write!(f, "the cutting instructions have no tiers"),
-            Self::NonFinite { tier_index } => {
-                write!(
-                    f,
-                    "tier #{tier_index} has a non-finite angle, mast or index"
-                )
-            }
+            Self::NonFinite {
+                tier_index: Some(tier_index),
+                field,
+            } => write!(f, "tier #{tier_index}: the {field} is not a finite number"),
+            Self::NonFinite {
+                tier_index: None,
+                field,
+            } => write!(f, "the {field} is not a finite number"),
+            Self::TooLarge {
+                tier_index: Some(tier_index),
+                field,
+            } => write!(
+                f,
+                "tier #{tier_index}: the {field} would be beyond 1e6 in magnitude, which a .gcs \
+                 file cannot state"
+            ),
+            Self::TooLarge {
+                tier_index: None,
+                field,
+            } => write!(
+                f,
+                "the {field} is beyond 1e6 in magnitude, which a .gcs file cannot state"
+            ),
+            Self::TooManyFacets { facets, limit } => write!(
+                f,
+                "the design has {facets} facet planes; a .gcs file is written for at most {limit}"
+            ),
             Self::AngleOutOfRange { tier_index } => {
                 write!(
                     f,
@@ -61,12 +107,88 @@ impl fmt::Display for GcsWriteError {
 
 impl std::error::Error for GcsWriteError {}
 
+/// Hears of the writer's work where it is done, so a test can count it.
+pub(super) trait WriteObserver {
+    /// A facet plane was expanded from a tier index.
+    fn plane(&mut self) {}
+    /// A face polygon was clipped by one half-space.
+    fn clip(&mut self) {}
+    /// The row lookup read the tier of one row.
+    fn row_probe(&mut self) {}
+}
+
+/// Production writes observe nothing.
+impl WriteObserver for () {}
+
+/// [`GcsWriteError::NonFinite`] or [`GcsWriteError::TooLarge`] unless `value` is within the
+/// bound the reader applies.
+const fn require_in_range(
+    tier_index: Option<usize>,
+    field: &'static str,
+    value: f64,
+) -> Result<(), GcsWriteError> {
+    if !value.is_finite() {
+        Err(GcsWriteError::NonFinite { tier_index, field })
+    } else if in_range(value) {
+        Ok(())
+    } else {
+        Err(GcsWriteError::TooLarge { tier_index, field })
+    }
+}
+
+/// Refuses a design with more than `limit` facet planes before any of them is expanded.
+fn require_facet_budget(schedule: &AscSchedule, limit: usize) -> Result<(), GcsWriteError> {
+    let facets = schedule
+        .tiers
+        .iter()
+        .try_fold(0_usize, |sum, tier| {
+            sum.checked_add(tier.indices.len().max(1))
+        })
+        .unwrap_or(usize::MAX);
+    if facets > limit {
+        return Err(GcsWriteError::TooManyFacets { facets, limit });
+    }
+    Ok(())
+}
+
+/// Refuses the numbers of the whole design that the file states as they are.
+fn require_design_numbers(
+    schedule: &AscSchedule,
+    ri_range: RiRangeChoice,
+) -> Result<(), GcsWriteError> {
+    require_in_range(None, "gear index offset", schedule.gear_index_offset)?;
+    // `NaN`, zero and below mean "none" and are written as the default.
+    if schedule.refractive_index > 0.0 && !in_range(schedule.refractive_index) {
+        return Err(GcsWriteError::TooLarge {
+            tier_index: None,
+            field: "refractive index",
+        });
+    }
+    if let RiRangeChoice::Designer { low, high } = ri_range
+        && low > 0.0
+    {
+        if !in_range(low) {
+            return Err(GcsWriteError::TooLarge {
+                tier_index: None,
+                field: "ri_min",
+            });
+        }
+        if high.is_some_and(|high| high >= low && !in_range(high)) {
+            return Err(GcsWriteError::TooLarge {
+                tier_index: None,
+                field: "ri_max",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// One facet plane to write.
-struct FacetRow {
-    tier_index: usize,
-    normal: [f64; 3],
-    index_angle: f64,
-    mast: f64,
+pub(super) struct FacetRow {
+    pub(super) tier_index: usize,
+    pub(super) normal: [f64; 3],
+    pub(super) index_angle: f64,
+    pub(super) mast: f64,
 }
 
 /// The `.gcs` polar angle of an `.asc` tier: the crown angle as is, a pavilion
@@ -86,9 +208,13 @@ fn gcs_angle(tier: &AscTier) -> f64 {
 /// `t = sign(gear)·(i - offset)` (mod `|gear|`), the reading `GemCAD`'s own
 /// `.gem` geometry uses (`phi = 90° - 360°·(i - offset)/gear`): a negative gear
 /// reverses the direction, the offset shifts it. `index_angle = 360°·t/|gear|`.
-fn facet_rows(schedule: &AscSchedule, teeth: f64) -> Result<Vec<FacetRow>, GcsWriteError> {
+fn facet_rows(
+    schedule: &AscSchedule,
+    teeth: f64,
+    observer: &mut impl WriteObserver,
+) -> Result<Vec<FacetRow>, GcsWriteError> {
     let direction = if schedule.gear_teeth < 0 { -1.0 } else { 1.0 };
-    let offset = schedule.gear_reference_angle;
+    let offset = schedule.gear_index_offset;
     let mut rows = Vec::new();
     for (tier_index, tier) in schedule.tiers.iter().enumerate() {
         let angle = gcs_angle(tier);
@@ -99,12 +225,11 @@ fn facet_rows(schedule: &AscSchedule, teeth: f64) -> Result<Vec<FacetRow>, GcsWr
         } else {
             &tier.indices[..]
         };
-        if !angle.is_finite()
-            || !mast.is_finite()
-            || !indices.iter().all(|i| i.is_finite())
-            || !offset.is_finite()
-        {
-            return Err(GcsWriteError::NonFinite { tier_index });
+        let at = Some(tier_index);
+        require_in_range(at, "angle", angle)?;
+        require_in_range(at, "mast", mast)?;
+        for &index in indices {
+            require_in_range(at, "index", index)?;
         }
         if !(-90.0..=90.0).contains(&tier.angle_deg) {
             return Err(GcsWriteError::AngleOutOfRange { tier_index });
@@ -112,6 +237,7 @@ fn facet_rows(schedule: &AscSchedule, teeth: f64) -> Result<Vec<FacetRow>, GcsWr
         for &index in indices {
             let tooth = (direction * (index - offset)).rem_euclid(teeth);
             let index_angle = (360.0 * tooth / teeth).rem_euclid(360.0);
+            observer.plane();
             rows.push(FacetRow {
                 tier_index,
                 normal: normal_from_index_angle(angle, index_angle),
@@ -179,29 +305,36 @@ fn escape(text: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             ' '..='~' => out.push(c),
-            '\t' | '\n' | '\r' => {
-                out.push_str("&#");
-                out.push_str(&u32::from(c).to_string());
-                out.push(';');
-            }
+            '\t' | '\n' | '\r' => write!(out, "&#{};", u32::from(c)).unwrap_or_default(),
             '\u{0}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => out.push(' '),
-            _ => {
-                out.push_str("&#");
-                out.push_str(&u32::from(c).to_string());
-                out.push(';');
-            }
+            _ => write!(out, "&#{};", u32::from(c)).unwrap_or_default(),
         }
     }
     out
 }
 
-/// Appends one CRLF-terminated line at `depth` levels of 4-space indentation.
-fn line(out: &mut String, depth: usize, text: &str) {
+/// Appends one CRLF-terminated line at `depth` levels of 4-space indentation, formatted
+/// straight into `out` (no temporary `String` per line).
+fn line(out: &mut String, depth: usize, args: fmt::Arguments<'_>) {
     for _ in 0..depth {
         out.push_str("    ");
     }
-    out.push_str(text);
+    // Writing to a `String` cannot fail.
+    out.write_fmt(args).unwrap_or_default();
     out.push_str("\r\n");
+}
+
+/// A ` frosting="0.5"` attribute when `.0` is set, nothing otherwise.
+struct FrostedAttr(bool);
+
+impl fmt::Display for FrostedAttr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 {
+            write!(f, " frosting=\"{FROSTED_VALUE}\"")
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// The `<info>` element from the schedule's headers and footnotes: H1 → `title`,
@@ -249,6 +382,27 @@ fn info_line(schedule: &AscSchedule, ri_range: RiRangeChoice) -> String {
     text
 }
 
+/// The run of rows of `tier_index` that starts at `start`. `facet_rows` emits the rows tier
+/// by tier, so a tier's rows are contiguous and the scan reads only that run (an empty run at
+/// `start` for a tier with no rows), never the rows before it.
+pub(super) fn tier_run(
+    rows: &[FacetRow],
+    start: usize,
+    tier_index: usize,
+    observer: &mut impl WriteObserver,
+) -> Range<usize> {
+    let len = rows
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|row| {
+            observer.row_probe();
+            row.tier_index == tier_index
+        })
+        .count();
+    start..start + len
+}
+
 /// Appends the `<tier>` blocks.
 ///
 /// A tier named as a whole in `frosting` gets the tier-level `frosting` attribute (GCS 1.1's
@@ -261,74 +415,69 @@ fn write_tiers(
     faces: &[Vec<[f64; 3]>],
     frame: &Frame,
     frosting: &[(usize, GcsTierFrosting)],
-) {
-    // `facet_rows` emits the rows tier by tier, so each tier's rows are the next run.
+    observer: &mut impl WriteObserver,
+) -> Result<(), GcsWriteError> {
     let mut next_row = 0usize;
     for (tier_index, tier) in schedule.tiers.iter().enumerate() {
-        let first_row = next_row;
-        while rows
-            .get(next_row)
-            .is_some_and(|row| row.tier_index == tier_index)
-        {
-            next_row += 1;
-        }
-        let tier_rows: Vec<usize> = (first_row..next_row).collect();
-        let depth = tier_rows
-            .first()
-            .map_or(0.0, |&k| frame.depth(rows[k].mast, rows[k].normal));
+        let run = tier_run(rows, next_row, tier_index, observer);
+        let (first_row, last_row) = (run.start, run.end);
+        next_row = last_row;
+        let depth = rows
+            .get(run)
+            .and_then(<[FacetRow]>::first)
+            .map_or(0.0, |row| frame.depth(row.mast, row.normal));
+        require_in_range(Some(tier_index), "depth", depth)?;
         let how = frosting_of(frosting, tier_index);
-        let tier_frosting = if matches!(how, Some(GcsTierFrosting::Whole)) {
-            format!(" frosting=\"{FROSTED_VALUE}\"")
-        } else {
-            String::new()
-        };
+        let tier_frosting = FrostedAttr(matches!(how, Some(GcsTierFrosting::Whole)));
         line(
             out,
             1,
-            &format!(
+            format_args!(
                 "<tier angle=\"{}\" depth=\"{depth}\" name=\"{}\" instructions=\"{}\" visible=\"true\" guide=\"false\"{tier_frosting}>",
                 gcs_angle(tier),
                 escape(&tier.name),
                 escape(&tier.notes),
             ),
         );
-        for (slot, &k) in tier_rows.iter().enumerate() {
+        for (slot, k) in (first_row..last_row).enumerate() {
             let [nx, ny, nz] = rows[k].normal;
-            let facet_frosting = match how {
-                Some(GcsTierFrosting::Facets(slots)) if slots.contains(&slot) => {
-                    format!(" frosting=\"{FROSTED_VALUE}\"")
-                }
-                _ => String::new(),
-            };
+            let facet_frosting = FrostedAttr(
+                matches!(how, Some(GcsTierFrosting::Facets(slots)) if slots.contains(&slot)),
+            );
             line(
                 out,
                 2,
-                &format!(
+                format_args!(
                     "<facet nx=\"{nx}\" ny=\"{ny}\" nz=\"{nz}\" index_angle=\"{}\"{facet_frosting}>",
                     rows[k].index_angle
                 ),
             );
             for &p in &faces[k] {
                 let [x, y, z] = frame.point(p);
-                line(out, 3, &format!("<vertex x=\"{x}\" y=\"{y}\" z=\"{z}\"/>"));
+                for coordinate in [x, y, z] {
+                    require_in_range(Some(tier_index), "vertex", coordinate)?;
+                }
+                line(
+                    out,
+                    3,
+                    format_args!("<vertex x=\"{x}\" y=\"{y}\" z=\"{z}\"/>"),
+                );
             }
-            line(out, 2, "</facet>");
+            line(out, 2, format_args!("</facet>"));
         }
-        line(out, 1, "</tier>");
+        line(out, 1, format_args!("</tier>"));
     }
+    Ok(())
 }
 
-/// Experimental: writes `schedule` as a Gem Cut Studio `.gcs` file.
-///
-/// The index winding is unverified for chiral designs (crown and pavilion twisted
-/// against each other): the corpus has none, so such an export may come out mirrored
-/// on one side. Check it visually in Gem Cut Studio before relying on it.
+/// Writes `schedule` as a Gem Cut Studio `.gcs` file.
 ///
 /// The `.asc` tooth is written as `index_angle` on both sides, so a crown facet and a
 /// pavilion facet of one tooth sit at mirrored azimuths. `GemCAD`'s `.gem` planes put
 /// them at the same azimuth (see the `gem` module). The readings agree when every
 /// tier's teeth are mirrored about tooth 0, as in every corpus file, and differ
-/// otherwise.
+/// otherwise. The side rule is the manual's: "pav vs crown has opposite index
+/// ordering" (p. 59).
 ///
 /// Format per the Gem Cut Studio User's Manual v1.1.0 pp. 58-61; conventions per
 /// the files Gem Cut Studio 1.1 writes.
@@ -352,8 +501,10 @@ fn write_tiers(
 ///
 /// # Errors
 ///
-/// [`GcsWriteError`] for a zero gear, no tiers, a non-finite value, a tier angle outside
-/// `-90..=90` degrees, or planes that do not enclose a bounded, non-empty stone.
+/// [`GcsWriteError`] for a zero gear, no tiers, more than 4096 facet planes, a non-finite
+/// value, a number the file would hold beyond 1e6 in magnitude (the refractive index, and the
+/// depths and vertices of the scaled stone, included), a tier angle outside `-90..=90`
+/// degrees, or planes that do not enclose a bounded, non-empty stone.
 pub fn to_gcs_string(schedule: &AscSchedule) -> Result<String, GcsWriteError> {
     to_gcs_string_with_frosting(schedule, &[])
 }
@@ -391,6 +542,17 @@ pub fn to_gcs_string_with_ri_range(
     frosting: &[(usize, GcsTierFrosting)],
     ri_range: RiRangeChoice,
 ) -> Result<String, GcsWriteError> {
+    write_gcs(schedule, frosting, ri_range, MAX_WRITTEN_FACETS, &mut ())
+}
+
+/// [`to_gcs_string_with_ri_range`] with the facet budget and the work observer given.
+pub(super) fn write_gcs(
+    schedule: &AscSchedule,
+    frosting: &[(usize, GcsTierFrosting)],
+    ri_range: RiRangeChoice,
+    facet_limit: usize,
+    observer: &mut impl WriteObserver,
+) -> Result<String, GcsWriteError> {
     let gear = schedule.gear_teeth_abs();
     if gear == 0 {
         return Err(GcsWriteError::ZeroGear);
@@ -398,7 +560,9 @@ pub fn to_gcs_string_with_ri_range(
     if schedule.tiers.is_empty() {
         return Err(GcsWriteError::NoTiers);
     }
-    let rows = facet_rows(schedule, f64::from(gear))?;
+    require_facet_budget(schedule, facet_limit)?;
+    require_design_numbers(schedule, ri_range)?;
+    let rows = facet_rows(schedule, f64::from(gear), observer)?;
     let half_spaces: Vec<HalfSpace> = rows
         .iter()
         .map(|r| HalfSpace {
@@ -406,7 +570,7 @@ pub fn to_gcs_string_with_ri_range(
             offset: r.mast,
         })
         .collect();
-    let faces = polytope_faces(&half_spaces).map_err(|e| match e {
+    let faces = polytope_faces(&half_spaces, observer).map_err(|e| match e {
         PolytopeError::Unbounded => GcsWriteError::Unbounded,
         PolytopeError::Empty => GcsWriteError::EmptySolid,
     })?;
@@ -416,26 +580,36 @@ pub fn to_gcs_string_with_ri_range(
         .unwrap_or(DEFAULT_REFRACTIVE_INDEX);
 
     let mut out = String::new();
-    line(&mut out, 0, "<GemCutStudio version=\"1000\">");
+    line(&mut out, 0, format_args!("<GemCutStudio version=\"1000\">"));
     line(
         &mut out,
         1,
-        &format!(
+        format_args!(
             "<index gear=\"{gear}\" base=\"0\" symmetry=\"{}\" mirror=\"0\"/>",
             schedule.symmetry_order.max(1)
         ),
     );
-    write_tiers(&mut out, schedule, &rows, &faces, &frame, frosting);
+    write_tiers(
+        &mut out, schedule, &rows, &faces, &frame, frosting, observer,
+    )?;
     line(
         &mut out,
         1,
-        &format!(
+        format_args!(
             "<render material=\"(from file)\" refractive_index=\"{refractive_index}\" dispersion=\"0\" clarity=\"100\" density=\"1\" lighting_model=\"Random\">"
         ),
     );
-    line(&mut out, 2, "<color r=\"1\" g=\"1\" b=\"1\"/>");
-    line(&mut out, 1, "</render>");
-    line(&mut out, 1, &info_line(schedule, ri_range));
-    line(&mut out, 0, "</GemCutStudio>");
+    line(
+        &mut out,
+        2,
+        format_args!("<color r=\"1\" g=\"1\" b=\"1\"/>"),
+    );
+    line(&mut out, 1, format_args!("</render>"));
+    line(
+        &mut out,
+        1,
+        format_args!("{}", info_line(schedule, ri_range)),
+    );
+    line(&mut out, 0, format_args!("</GemCutStudio>"));
     Ok(out)
 }

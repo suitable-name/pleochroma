@@ -66,17 +66,15 @@
 mod admit;
 mod classes;
 mod ray;
-pub use admit::admit_if_ready;
 mod runs;
 mod selfcheck;
 mod startup;
+mod state;
 mod status;
 
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+pub use admit::admit_if_ready;
+use state::GateState;
+use std::{cell::RefCell, collections::BTreeMap, time::Duration};
 
 use pleochroma_web_core::{
     design_meta::iso8601_utc_from_epoch_ms,
@@ -85,7 +83,7 @@ use pleochroma_web_core::{
     host::GpuEvent,
 };
 use runs::{begin_test, on_compiled, on_test_success, start_admit_compile};
-use slint::{ComponentHandle, Timer, TimerMode};
+use slint::{ComponentHandle, TimerMode};
 
 pub use status::{format_backend_text, update_backend_text};
 
@@ -94,86 +92,6 @@ use crate::{
     app::Ctx,
     storage::admission::{self, AdmissionRecord, AdmissionState},
 };
-
-#[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent phase flags of the gate (testing, admitting, starting, ...), each read and written on its own"
-)]
-struct GateState {
-    /// The reduced device can run Ray-Traced but not the eight-buffer event kernels.
-    ray_only_device: bool,
-    /// The admission key of this adapter per compile unit (`classes::tracked_units`: a class's
-    /// base set or one kernel feature of it), once the adapter is known.
-    keys: BTreeMap<u32, String>,
-    /// The record of each compile unit: what is stored, and the running compile's marker.
-    records: BTreeMap<u32, AdmissionRecord>,
-    /// The compile unit the running (or the last) test or `admit` compile is for; the isotropic
-    /// class before any ran.
-    run_class: Option<u32>,
-    /// "Test GPU" is running (compile, then the self-check).
-    testing: bool,
-    /// The `admit` compile after a reload is running.
-    admitting: bool,
-    /// The compile units (class base sets and kernel features) whose whole kernel list this
-    /// page's GPU worker compiled (by a test or by `admit`).
-    compiled_classes: BTreeSet<u32>,
-    /// The compile units that failed on their own in this page session, with the reason. The
-    /// worker refuses compiles after a failure, so only a reload tests them again.
-    class_failed: BTreeMap<u32, String>,
-    /// A compile failed in this page's worker, which refuses every later compile.
-    compile_blocked: bool,
-    compiled_kernels: BTreeSet<String>,
-    failed_in_session: bool,
-    /// The page-side deadline of the running step.
-    deadline: Timer,
-    /// The GPU worker was spawned and has not reported its adapter yet.
-    starting: bool,
-    /// The run may start the test by itself (page load, setting switched on).
-    auto: bool,
-    /// The end of the run says what the app renders with (a message).
-    announce_pending: bool,
-    /// The browser has no WebGPU.
-    no_webgpu: bool,
-    /// The run was blocked before the adapter was known (the start-up marker of the last
-    /// run was still there); "Forget GPU Test Result" then starts it again.
-    blocked_at_start: bool,
-    /// The readable name of the adapter, once known.
-    adapter_name: Option<String>,
-    /// The running compile ends with the 16x16 test render.
-    with_self_check: bool,
-}
-
-impl GateState {
-    /// The compile unit of the running (or the last) compile.
-    const fn run(&self) -> u32 {
-        match self.run_class {
-            Some(class) => class,
-            None => ISOTROPIC_CLASS,
-        }
-    }
-
-    /// The admission key of [`Self::run`]'s class, when the adapter is known.
-    fn run_key(&self) -> Option<String> {
-        self.keys.get(&self.run()).cloned()
-    }
-
-    /// The record of [`Self::run`]'s class.
-    fn run_record(&self) -> Option<AdmissionRecord> {
-        self.records.get(&self.run()).cloned()
-    }
-
-    /// A run (start, test or `admit` compile) is going.
-    const fn busy(&self) -> bool {
-        self.testing || self.admitting || self.starting
-    }
-
-    /// This page's worker compiled the kernels of compile unit `class` (a class's base set or a
-    /// kernel feature).
-    fn compiled(&self, class: u32) -> bool {
-        self.compiled_classes.contains(&class)
-    }
-}
 
 thread_local! {
     static GATE: RefCell<GateState> = RefCell::new(GateState::default());
@@ -195,12 +113,7 @@ pub fn compute_unit_key(facts: &AdapterFacts<'_>, unit: u32) -> String {
 }
 
 fn get_chrome_major_version() -> String {
-    web_sys::window()
-        .and_then(|window| window.navigator().user_agent().ok())
-        .map_or_else(
-            || "0".to_string(),
-            |ua| gpu_admission::chrome_major_from_user_agent(&ua),
-        )
+    gpu_admission::chrome_major_from_user_agent(&crate::platform::page::user_agent())
 }
 
 /// The panel text once a kernel failed to compile in this page's worker: it refuses every later
@@ -239,7 +152,7 @@ fn save_record_for(unit: u32, state: AdmissionState, reason: Option<String>) -> 
         };
         rec.state = state;
         rec.reason = reason;
-        rec.when = iso8601_utc_from_epoch_ms(js_sys::Date::now());
+        rec.when = iso8601_utc_from_epoch_ms(crate::platform::epoch_ms());
         admission::save(&key, rec);
         rec.total_ms
     })
@@ -265,7 +178,7 @@ fn stop_deadline() {
 fn on_deadline(ctx: &Ctx) {
     let (starting, testing, admitting) = GATE.with(|gate| {
         let g = gate.borrow();
-        (g.starting, g.testing, g.admitting)
+        (g.step.starting, g.step.testing, g.step.admitting)
     });
     if starting {
         startup::fail_start(ctx, "the GPU worker did not answer in time", true);
@@ -282,11 +195,11 @@ fn fail_gpu(ctx: &Ctx, reason: &str) {
     stop_deadline();
     GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.testing = false;
-        g.admitting = false;
-        g.starting = false;
+        g.step.testing = false;
+        g.step.admitting = false;
+        g.step.starting = false;
         g.compiled_classes.clear();
-        g.failed_in_session = true;
+        g.failures.failed_in_session = true;
     });
     save_record(AdmissionState::Failed, Some(reason.to_string()));
     show(
@@ -324,8 +237,8 @@ fn fail_class(ctx: &Ctx, class: u32, reason: &str) {
     stop_deadline();
     GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.testing = false;
-        g.admitting = false;
+        g.step.testing = false;
+        g.step.admitting = false;
         g.compiled_classes.remove(&class);
         g.class_failed.insert(class, reason.to_owned());
     });
@@ -335,7 +248,7 @@ fn fail_class(ctx: &Ctx, class: u32, reason: &str) {
     }
     // The adapter itself passed (the isotropic class is compiled): the panel says so again. A
     // compile failure blocked the worker, so "Forget GPU Test Result" cannot help (reload).
-    if GATE.with(|gate| gate.borrow().compile_blocked) {
+    if GATE.with(|gate| gate.borrow().failures.compile_blocked) {
         show(ctx, GpuState::Ok, COMPILE_BLOCKED_TEXT, false);
     } else {
         show(
@@ -376,7 +289,7 @@ pub fn init(ctx: &Ctx) {
 pub fn worker_allowed() -> bool {
     GATE.with(|gate| {
         let g = gate.borrow();
-        !g.no_webgpu && !g.blocked_at_start
+        !g.limits.no_webgpu && !g.limits.blocked_at_start
     })
 }
 
@@ -389,14 +302,14 @@ pub fn on_gpu_enabled_changed(ctx: &Ctx, enabled: bool) {
         startup::abandon(ctx);
         GATE.with(|gate| {
             let mut g = gate.borrow_mut();
-            g.testing = false;
-            g.admitting = false;
-            g.starting = false;
+            g.step.testing = false;
+            g.step.admitting = false;
+            g.step.starting = false;
             g.compiled_classes.clear();
             g.class_failed.clear();
-            g.compile_blocked = false;
-            g.no_webgpu = false;
-            g.blocked_at_start = false;
+            g.failures.compile_blocked = false;
+            g.limits.no_webgpu = false;
+            g.limits.blocked_at_start = false;
         });
         show(ctx, GpuState::Off, "", true);
         if let Some(pool) = crate::workers::existing() {
@@ -426,10 +339,10 @@ fn give_up(ctx: &Ctx, text: &str) {
     stop_deadline();
     GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.failed_in_session = true;
-        g.starting = false;
-        g.testing = false;
-        g.admitting = false;
+        g.failures.failed_in_session = true;
+        g.step.starting = false;
+        g.step.testing = false;
+        g.step.admitting = false;
         g.compiled_classes.clear();
     });
     // An answer, even a bad one, is not a lost browser: the start-up marker goes.
@@ -479,9 +392,9 @@ fn handle_event(ctx: &Ctx, event: GpuEvent) {
         } => {
             let (busy, run) = GATE.with(|gate| {
                 let mut g = gate.borrow_mut();
-                let busy = g.testing || g.admitting;
+                let busy = g.step.testing || g.step.admitting;
                 // The worker refuses every compile after a failed one.
-                g.compile_blocked |= busy;
+                g.failures.compile_blocked |= busy;
                 (busy, g.run())
             });
             if busy && class == run {
@@ -495,7 +408,7 @@ fn handle_event(ctx: &Ctx, event: GpuEvent) {
         } => {
             let (testing, run) = GATE.with(|gate| {
                 let g = gate.borrow();
-                (g.testing, g.run())
+                (g.step.testing, g.run())
             });
             if testing && scene_id == SELF_CHECK_SCENE_ID {
                 if sums_valid {
@@ -506,7 +419,7 @@ fn handle_event(ctx: &Ctx, event: GpuEvent) {
             }
         }
         GpuEvent::PassDropped { scene_id } | GpuEvent::SceneRejected { scene_id, .. } => {
-            let testing = GATE.with(|gate| gate.borrow().testing);
+            let testing = GATE.with(|gate| gate.borrow().step.testing);
             if testing && scene_id == SELF_CHECK_SCENE_ID {
                 fail_run(ctx, "The GPU worker could not run the self-check scene");
             }
@@ -515,11 +428,11 @@ fn handle_event(ctx: &Ctx, event: GpuEvent) {
             stop_deadline();
             let (compiling, run) = GATE.with(|gate| {
                 let mut g = gate.borrow_mut();
-                let state = (g.testing || g.admitting, g.run());
-                g.failed_in_session = true;
-                g.starting = false;
-                g.testing = false;
-                g.admitting = false;
+                let state = (g.step.testing || g.step.admitting, g.run());
+                g.failures.failed_in_session = true;
+                g.step.starting = false;
+                g.step.testing = false;
+                g.step.admitting = false;
                 g.compiled_classes.clear();
                 state
             });
@@ -552,11 +465,13 @@ fn handle_event(ctx: &Ctx, event: GpuEvent) {
 /// and do what the start-up run is to do with it (`gpu_startup::adapter_plan`).
 fn on_adapter(ctx: &Ctx, facts: &AdapterFacts<'_>) {
     ray::remember(facts);
-    GATE.with(|gate| gate.borrow_mut().ray_only_device = facts.max_storage_buffers_per_stage < 8);
+    GATE.with(|gate| {
+        gate.borrow_mut().limits.ray_only_device = facts.max_storage_buffers_per_stage < 8;
+    });
     let name = gpu_startup::adapter_display_name(facts);
     GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.starting = false;
+        g.step.starting = false;
         g.adapter_name = Some(name);
     });
     stop_deadline();
@@ -590,10 +505,10 @@ fn on_adapter(ctx: &Ctx, facts: &AdapterFacts<'_>) {
         g.run_class = Some(ISOTROPIC_CLASS);
         g.compiled_classes.clear();
         g.class_failed.clear();
-        g.compile_blocked = false;
-        g.testing = false;
-        g.admitting = false;
-        g.auto
+        g.failures.compile_blocked = false;
+        g.step.testing = false;
+        g.step.admitting = false;
+        g.flags.auto
     });
 
     let Some(pool) = crate::workers::existing() else {
@@ -604,7 +519,7 @@ fn on_adapter(ctx: &Ctx, facts: &AdapterFacts<'_>) {
         ray::begin(ctx, &pool, false);
         return;
     }
-    if GATE.with(|gate| gate.borrow().ray_only_device) {
+    if GATE.with(|gate| gate.borrow().limits.ray_only_device) {
         show(
             ctx,
             GpuState::Off,
@@ -653,7 +568,7 @@ pub fn on_gpu_test_clicked(ctx: &Ctx) {
         }
         return;
     }
-    if ray::busy() || GATE.with(|gate| gate.borrow().ray_only_device) {
+    if ray::busy() || GATE.with(|gate| gate.borrow().limits.ray_only_device) {
         return;
     }
     let Some(pool) = crate::workers::existing() else {
@@ -664,8 +579,8 @@ pub fn on_gpu_test_clicked(ctx: &Ctx) {
         let g = gate.borrow();
         (
             g.keys.contains_key(&ISOTROPIC_CLASS),
-            g.testing || g.admitting,
-            g.compile_blocked,
+            g.step.testing || g.step.admitting,
+            g.failures.compile_blocked,
         )
     });
     if !known {
@@ -687,7 +602,7 @@ pub fn on_gpu_test_clicked(ctx: &Ctx) {
 
 /// Called when the user clicks "Forget GPU Test Result".
 pub fn on_gpu_forget_clicked(ctx: &Ctx) {
-    if GATE.with(|gate| gate.borrow().blocked_at_start) {
+    if GATE.with(|gate| gate.borrow().limits.blocked_at_start) {
         // The adapter was never reached: forgetting the start-up marker starts the run
         // again (it reaches the adapter and stops at "GPU not tested yet" if it is new).
         startup::forget_and_restart(ctx);
@@ -700,9 +615,9 @@ pub fn on_gpu_forget_clicked(ctx: &Ctx) {
     let (usable, running, blocked) = GATE.with(|gate| {
         let g = gate.borrow();
         (
-            !g.failed_in_session,
-            g.testing || g.admitting,
-            g.compile_blocked,
+            !g.failures.failed_in_session,
+            g.step.testing || g.step.admitting,
+            g.failures.compile_blocked,
         )
     });
     if !usable || running {

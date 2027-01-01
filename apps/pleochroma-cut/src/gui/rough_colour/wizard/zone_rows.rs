@@ -10,8 +10,7 @@ use pleochroma::optics::{
     zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
 };
 use pleochroma_cut_core::rough_plan::colour_fit::zones::{
-    DEFAULT_REFINE_ITERATIONS, MAX_REFINE_ITERATIONS, RefineOptions, ZoneEdit, ZoneLocks,
-    ZoneParameter, parameter_value,
+    MAX_REFINE_ITERATIONS, RefineOptions, ZoneEdit, ZoneLocks, ZoneParameter, parameter_value,
 };
 
 /// The primitives the panel can add.
@@ -155,6 +154,66 @@ pub fn scalar_parameters(shape: &ZoneShape) -> Vec<ZoneParameter> {
     }
 }
 
+/// The name of a parameter row, with its unit, and the sentence of its tooltip.
+const fn wording(parameter: ZoneParameter) -> (&'static str, &'static str) {
+    match parameter {
+        ZoneParameter::Offset => ("Offset (mm)", "Where the plane lies along its normal."),
+        ZoneParameter::OffsetMin => (
+            "Lower Offset (mm)",
+            "Where the first plane of the slab lies along its normal.",
+        ),
+        ZoneParameter::OffsetMax => (
+            "Upper Offset (mm)",
+            "Where the second plane of the slab lies along its normal.",
+        ),
+        ZoneParameter::RIn => (
+            "Inner Radius (mm)",
+            "From the axis to the inside of the zone. 0 fills the core.",
+        ),
+        ZoneParameter::ROut => (
+            "Outer Radius (mm)",
+            "From the axis to the outside of the zone; on a prism, to the middle of a side.",
+        ),
+        ZoneParameter::Phase => ("Phase (deg)", "How far the prism is turned about its axis."),
+        ZoneParameter::NSides => ("Sides", "How many sides the prism has."),
+        ZoneParameter::AngleFrom => ("Start Angle (deg)", "Where the wedge begins."),
+        ZoneParameter::AngleTo => ("End Angle (deg)", "Where the wedge ends."),
+        ZoneParameter::Direction => (
+            "Direction",
+            "The direction of the plane's normal or of the axis.",
+        ),
+        ZoneParameter::AxisPoint => ("Axis Point (mm)", "A point the axis goes through."),
+    }
+}
+
+/// Whether the parameter is an angle: shown and typed in degrees, kept in the geometry's unit.
+const fn is_angle(parameter: ZoneParameter) -> bool {
+    matches!(
+        parameter,
+        ZoneParameter::Phase | ZoneParameter::AngleFrom | ZoneParameter::AngleTo
+    )
+}
+
+/// The unit behind a number of the zone list.
+const fn unit(parameter: ZoneParameter) -> &'static str {
+    if is_angle(parameter) {
+        "\u{b0}"
+    } else if matches!(parameter, ZoneParameter::NSides) {
+        ""
+    } else {
+        " mm"
+    }
+}
+
+/// The text of a parameter's value as the user reads it.
+fn shown(parameter: ZoneParameter, value: f64) -> String {
+    number(if is_angle(parameter) {
+        value.to_degrees()
+    } else {
+        value
+    })
+}
+
 fn number(value: f64) -> String {
     let text = format!("{value:.3}");
     let trimmed = text.trim_end_matches('0').trim_end_matches('.');
@@ -176,7 +235,8 @@ pub fn zone_rows(zoned: &ZonedAbsorption) -> Vec<ZoneRow> {
         let parts: Vec<String> = scalar_parameters(&zone.shape)
             .into_iter()
             .filter_map(|p| {
-                parameter_value(&zone.shape, p).map(|v| format!("{} {}", p.name(), number(v)))
+                parameter_value(&zone.shape, p)
+                    .map(|v| format!("{} {}{}", p.name(), shown(p, v), unit(p)))
             })
             .collect();
         rows.push(ZoneRow {
@@ -190,8 +250,10 @@ pub fn zone_rows(zoned: &ZonedAbsorption) -> Vec<ZoneRow> {
 /// A parameter row of the selected zone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamRow {
-    /// The name.
+    /// The name, with its unit.
     pub name: String,
+    /// What the number means, for the tooltip.
+    pub hint: String,
     /// The value as text.
     pub value: String,
     /// Whether the refinement keeps it fixed.
@@ -208,10 +270,14 @@ pub fn param_rows(zoned: &ZonedAbsorption, locks: &ZoneLocks, zone: usize) -> Ve
     scalar_parameters(&entry.shape)
         .into_iter()
         .filter_map(|p| {
-            parameter_value(&entry.shape, p).map(|v| ParamRow {
-                name: p.name().to_owned(),
-                value: number(v),
-                locked: locks.is_locked(zone, p),
+            parameter_value(&entry.shape, p).map(|v| {
+                let (name, hint) = wording(p);
+                ParamRow {
+                    name: name.to_owned(),
+                    hint: hint.to_owned(),
+                    value: shown(p, v),
+                    locked: locks.is_locked(zone, p),
+                }
             })
         })
         .collect()
@@ -221,7 +287,8 @@ pub fn param_rows(zoned: &ZonedAbsorption, locks: &ZoneLocks, zone: usize) -> Ve
 ///
 /// # Errors
 ///
-/// A sentence when the zone or row does not exist or the text is not a number.
+/// A sentence when the zone or row does not exist, the text is not a number or a side count has
+/// a fraction.
 pub fn edit_from_text(
     zoned: &ZonedAbsorption,
     zone: usize,
@@ -243,6 +310,14 @@ pub fn edit_from_text(
     if !value.is_finite() {
         return Err("The value must be a finite number.".to_owned());
     }
+    if parameter == ZoneParameter::NSides && value.fract() != 0.0 {
+        return Err("The value must be a whole number.".to_owned());
+    }
+    let value = if is_angle(parameter) {
+        value.to_radians()
+    } else {
+        value
+    };
     Ok(ZoneEdit::SetParameter {
         zone,
         parameter,
@@ -255,30 +330,6 @@ pub fn edit_from_text(
 pub fn parameter_of_row(zoned: &ZonedAbsorption, zone: usize, row: usize) -> Option<ZoneParameter> {
     let entry = zone.checked_sub(1).and_then(|i| zoned.zones.get(i))?;
     scalar_parameters(&entry.shape).get(row).copied()
-}
-
-/// The range of the "Refinement Iterations" spin box.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    reason = "const context cannot use try_from; MAX_REFINE_ITERATIONS is 25, far below i32::MAX"
-)]
-pub const ITERATIONS_RANGE: std::ops::RangeInclusive<i32> = 1..=(MAX_REFINE_ITERATIONS as i32);
-
-/// The tooltip of the spin box.
-pub const ITERATIONS_HINT: &str = "How many rounds the zone boundaries are moved at most. Each round costs (free parameters + 1) full trace-and-fit passes, and refining stops early when a step no longer improves the fit.";
-
-/// The iteration count typed into the spin box, read leniently: empty or bad text gives the
-/// default, anything outside `1..=25` is clamped.
-#[must_use]
-pub fn iterations_from_text(text: &str) -> usize {
-    let most = i64::try_from(MAX_REFINE_ITERATIONS).unwrap_or(i64::MAX);
-    text.trim()
-        .parse::<i64>()
-        .ok()
-        .map_or(DEFAULT_REFINE_ITERATIONS, |n| {
-            usize::try_from(n.clamp(1, most)).unwrap_or(DEFAULT_REFINE_ITERATIONS)
-        })
 }
 
 /// The refinement settings for `iterations` rounds.
@@ -294,6 +345,8 @@ pub fn refine_options(iterations: usize) -> RefineOptions {
 mod tests {
     use super::*;
     use pleochroma_cut_core::rough_plan::colour_fit::zones::apply;
+    use pleochroma_cut_test_support::{app_source::source, markdown::Page};
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
     fn with_zone(kind: ShapeKind) -> ZonedAbsorption {
         let base = ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(Vec::new()));
@@ -327,7 +380,141 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "Base Zone");
         assert_eq!(rows[1].title, "Zone 1: Slab");
-        assert_eq!(rows[1].summary, "lower offset -0.5, upper offset 2.5");
+        for (kind, summary) in [
+            (
+                ShapeKind::Slab,
+                "lower offset -0.5 mm, upper offset 2.5 mm",
+            ),
+            (ShapeKind::Sector, "start angle 0\u{b0}, end angle 90\u{b0}"),
+            (
+                ShapeKind::Prism,
+                "side count 3, inner radius 0 mm, outer radius 3 mm, phase 0\u{b0}",
+            ),
+            (ShapeKind::Cylinder, "inner radius 0 mm, outer radius 3 mm"),
+            (ShapeKind::HalfSpace, "offset 1 mm"),
+        ] {
+            assert_eq!(zone_rows(&with_zone(kind))[1].summary, summary, "{kind:?}");
+        }
+    }
+
+    /// The value a typed text gives row `row` of the zone.
+    fn typed_value(zoned: &ZonedAbsorption, row: usize, text: &str) -> Result<f64, String> {
+        match edit_from_text(zoned, 1, row, text)? {
+            ZoneEdit::SetParameter { value, .. } => Ok(value),
+            other => panic!("a parameter edit, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn angles_are_shown_and_typed_in_degrees() {
+        let sector = with_zone(ShapeKind::Sector);
+        let rows = param_rows(&sector, &ZoneLocks::new(), 1);
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.value.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [("Start Angle (deg)", "0"), ("End Angle (deg)", "90")]
+        );
+        let from = typed_value(&sector, 0, "45").expect("an angle");
+        let to = typed_value(&sector, 1, "90").expect("an angle");
+        assert!((from - FRAC_PI_4).abs() < 1e-12);
+        assert!((to - FRAC_PI_2).abs() < 1e-12);
+
+        let prism = with_zone(ShapeKind::Prism);
+        for (row, text, value) in [
+            (0, "6", 6.0),
+            (0, "3.0", 3.0),
+            (1, "2", 2.0),
+            (3, "30", 30f64.to_radians()),
+        ] {
+            let typed = typed_value(&prism, row, text).expect("a number");
+            assert!((typed - value).abs() < 1e-12, "row {row}: {text}");
+        }
+        assert_eq!(
+            typed_value(&prism, 0, "3.5"),
+            Err("The value must be a whole number.".to_owned())
+        );
+    }
+
+    #[test]
+    fn every_parameter_has_its_name_and_its_sentence() {
+        use ZoneParameter as P;
+        let table = [
+            (P::Offset, "Offset (mm)", "Where the plane lies along its normal."),
+            (
+                P::OffsetMin,
+                "Lower Offset (mm)",
+                "Where the first plane of the slab lies along its normal.",
+            ),
+            (
+                P::OffsetMax,
+                "Upper Offset (mm)",
+                "Where the second plane of the slab lies along its normal.",
+            ),
+            (
+                P::RIn,
+                "Inner Radius (mm)",
+                "From the axis to the inside of the zone. 0 fills the core.",
+            ),
+            (
+                P::ROut,
+                "Outer Radius (mm)",
+                "From the axis to the outside of the zone; on a prism, to the middle of a side.",
+            ),
+            (P::Phase, "Phase (deg)", "How far the prism is turned about its axis."),
+            (P::NSides, "Sides", "How many sides the prism has."),
+            (P::AngleFrom, "Start Angle (deg)", "Where the wedge begins."),
+            (P::AngleTo, "End Angle (deg)", "Where the wedge ends."),
+            (
+                P::Direction,
+                "Direction",
+                "The direction of the plane's normal or of the axis.",
+            ),
+            (P::AxisPoint, "Axis Point (mm)", "A point the axis goes through."),
+        ];
+        for (parameter, name, hint) in table {
+            assert_eq!(wording(parameter), (name, hint));
+            let angle = matches!(parameter, P::Phase | P::AngleFrom | P::AngleTo);
+            assert_eq!(is_angle(parameter), angle, "{name}");
+            assert_eq!(name.contains("(deg)"), angle, "{name}");
+        }
+        let rows = param_rows(&with_zone(ShapeKind::Prism), &ZoneLocks::new(), 1);
+        let order = [P::NSides, P::RIn, P::ROut, P::Phase];
+        assert_eq!(rows.len(), order.len());
+        for (row, parameter) in rows.iter().zip(order) {
+            assert_eq!((row.name.as_str(), row.hint.as_str()), wording(parameter));
+        }
+    }
+
+    #[test]
+    fn the_rough_color_document_lists_the_zone_numbers_by_name() {
+        let page = Page::open("docs/alpha/rough-color-from-photos.md");
+        let table = page.table("Zones");
+        for kind in ShapeKind::ALL {
+            let row = table
+                .iter()
+                .find(|row| row[0] == kind.name())
+                .expect("a row for every shape");
+            for parameter in scalar_parameters(&default_shape(kind, DVec3::ZERO, 12.0)) {
+                let (name, _) = wording(parameter);
+                assert!(row[2].contains(name), "{}: {name}", kind.name());
+            }
+        }
+        assert!(page.section("Zones").contains("or leave the field"));
+
+        let unit_word = concat!("rad", "ian");
+        assert!(!page.flat().contains(unit_word));
+        for path in [
+            concat!("src/gui/rough_", "col", "our", "/wizard/zone_rows.rs"),
+            concat!("src/gui/rough_", "col", "our", "/wizard/report.rs"),
+            concat!("ui/components/rough_", "col", "our", "/zone_editor.slint"),
+        ] {
+            for literal in source(path).literals() {
+                assert!(!literal.text.contains(unit_word), "{path}:{}", literal.line);
+            }
+        }
     }
 
     #[test]
@@ -338,7 +525,12 @@ mod tests {
         let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
-            ["side count", "inner radius", "outer radius", "phase"]
+            [
+                "Sides",
+                "Inner Radius (mm)",
+                "Outer Radius (mm)",
+                "Phase (deg)"
+            ]
         );
         assert!(rows.iter().all(|r| !r.locked));
         let (_, with_lock) = pleochroma_cut_core::rough_plan::colour_fit::zones::apply_with_locks(
@@ -371,7 +563,7 @@ mod tests {
             }
         );
         let moved = apply(&zoned, &edit).unwrap();
-        assert_eq!(zone_rows(&moved)[1].summary, "offset 2.5");
+        assert_eq!(zone_rows(&moved)[1].summary, "offset 2.5 mm");
         assert!(
             edit_from_text(&zoned, 1, 0, "abc")
                 .unwrap_err()
@@ -383,19 +575,11 @@ mod tests {
     }
 
     #[test]
-    fn the_refinement_iterations_are_read_leniently_and_reach_the_options() {
-        assert_eq!(iterations_from_text("7"), 7);
-        assert_eq!(iterations_from_text(""), DEFAULT_REFINE_ITERATIONS);
-        assert_eq!(iterations_from_text("x"), DEFAULT_REFINE_ITERATIONS);
-        assert_eq!(iterations_from_text("0"), 1);
-        assert_eq!(iterations_from_text("500"), MAX_REFINE_ITERATIONS);
-        assert_eq!(iterations_from_text("-4"), 1);
-        assert_eq!(refine_options(9).max_iterations, 9);
-        assert_eq!(refine_options(0).max_iterations, 1);
-        assert_eq!(refine_options(99).max_iterations, MAX_REFINE_ITERATIONS);
-        assert_eq!(DEFAULT_REFINE_ITERATIONS, 3);
-        assert_eq!(*ITERATIONS_RANGE.end(), 25);
-        assert!(ITERATIONS_HINT.contains("free parameters + 1"));
+    fn the_rounds_of_a_refinement_stay_in_their_limits() {
+        for (asked, rounds) in [(1, 1), (9, 9), (25, 25), (0, 1), (26, 25), (99, 25)] {
+            assert_eq!(refine_options(asked).max_iterations, rounds, "{asked}");
+        }
+        assert_eq!(MAX_REFINE_ITERATIONS, 25);
     }
 
     #[test]

@@ -230,10 +230,19 @@ impl GemDesign {
 
     /// The median of `p·v` over every stored vertex, or `1.0` without vertices.
     pub(super) fn median_vertex_scale(facets: &[GemFacet]) -> f64 {
-        let mut dots: Vec<f64> = facets
+        let dots: Vec<f64> = facets
             .iter()
             .flat_map(|f| f.vertices.iter().map(|&v| f.plane_dot(v)))
             .collect();
+        Self::median_scale_of(dots, f64::total_cmp)
+    }
+
+    /// [`Self::median_vertex_scale`] of the given dots with the order given, so a test can
+    /// count the comparisons.
+    pub(super) fn median_scale_of(
+        mut dots: Vec<f64>,
+        mut order: impl FnMut(&f64, &f64) -> std::cmp::Ordering,
+    ) -> f64 {
         if dots.is_empty() {
             return 1.0;
         }
@@ -241,9 +250,9 @@ impl GemDesign {
         let mid = count / 2;
         // Only the middle element (and, for an even count, its lower neighbour) is
         // needed, not the whole order.
-        let (lower, &mut upper, _) = dots.select_nth_unstable_by(mid, f64::total_cmp);
+        let (lower, &mut upper, _) = dots.select_nth_unstable_by(mid, &mut order);
         let median = if count.is_multiple_of(2) {
-            let below = lower.iter().copied().max_by(f64::total_cmp);
+            let below = lower.iter().copied().max_by(&mut order);
             below.map_or(upper, |below| f64::midpoint(below, upper))
         } else {
             upper

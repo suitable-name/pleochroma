@@ -2,7 +2,8 @@
 //!
 //! Five independent checks, one per ported function, all dispatched from
 //! `shaders/environment.wgsl`:
-//! - [`cmf::run_cmf`][]: `color::cie1931::cie_1931_cmf`.
+//! - [`cmf::run_cmf`][]: `color::cie1931::cie_1931_cmf`; [`cmf::run_d65`][] checks
+//!   `d65_relative_spectral_power` bit for bit. Both read the `cie_tables` uniform binding.
 //! - [`blackbody::run_blackbody`][]: `optics::raytracer::blackbody_spectrum`.
 //! - [`studio_env::run_studio_env`][]: `optics::raytracer::sample_studio_environment`
 //!   (across every [`LightingPreset`](crate::optics::raytracer::LightingPreset)).
@@ -31,10 +32,11 @@ pub use tray_shadow::build_tray_shadow_check_map;
 pub use tray_shadow::{TrayShadowCase, run_tray_shadow_lookup};
 
 pub use blackbody::{BLACKBODY_ABS_FLOOR, BLACKBODY_ULP_BUDGET, BlackbodyCase, run_blackbody};
-pub use cmf::{CMF_ABS_FLOOR, CMF_ULP_BUDGET, build_cmf_lambdas, run_cmf};
+pub use cmf::{CMF_ABS_FLOOR, CMF_ULP_BUDGET, build_cmf_lambdas, run_cmf, run_d65};
 pub(crate) use hdr_env::build_hdr_test_map;
 pub use hdr_env::{
     HDR_ENV_ABS_FLOOR, HDR_ENV_ULP_BUDGET, HdrEnvCase, build_hdr_env_cases, run_hdr_env_radiance,
+    run_hdr_env_zero_width,
 };
 pub use studio_env::{
     STUDIO_ENV_ABS_FLOOR, STUDIO_ENV_ULP_BUDGET, StudioEnvCase, build_studio_env_cases,
@@ -44,7 +46,8 @@ pub use sun_nee::{
     SUN_NEE_ABS_FLOOR, SUN_NEE_ULP_BUDGET, SunNeeCase, build_sun_nee_cases, run_sun_nee,
 };
 
-const SHADER_SRC: &str = include_str!("../../shaders/environment.wgsl");
+/// `shaders/environment.wgsl` with the CIE tables `build.rs` writes in front of it.
+const SHADER_SRC: &str = include_str!(concat!(env!("OUT_DIR"), "/environment.generated.wgsl"));
 
 /// A generic "worst single scalar" ULP result, shared by every check in this module.
 ///
@@ -231,4 +234,107 @@ fn fibonacci_sphere(n: usize) -> Vec<Vec3> {
             Vec3::new(theta.cos() * radius, y, theta.sin() * radius)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SHADER_SRC;
+
+    /// The checked environment shader holds only functions a production kernel also has.
+    /// The white-balance quadrature kernel (`white_balance_main`) had no production counterpart
+    /// (production receives `params.white_balance` from the host) and is gone, with its check;
+    /// the module lists the five checks that remain.
+    #[test]
+    fn the_environment_checks_have_no_kernel_without_a_production_counterpart() {
+        assert!(!SHADER_SRC.contains("white_balance_main"));
+        assert!(!SHADER_SRC.contains("fn white_balance"));
+        let entry_points = SHADER_SRC.matches("@compute").count();
+        assert_eq!(entry_points, 5, "one entry point per environment check");
+    }
+
+    /// The header of `environment.wgsl` names the kernels the unit holds and no other. It
+    /// names each of the five entry points (read from the source, `environment_b.wgsl` being the
+    /// rest of the unit), names no `_main` kernel the unit lacks, and says nothing of the
+    /// white-balance kernel and its CPU function that the shader does not have. The earlier test
+    /// read the code only, so a stale header passed.
+    #[test]
+    fn the_environment_shader_header_names_only_the_kernels_it_holds() {
+        let file = include_str!("../../shaders/environment.wgsl");
+        let source = format!(
+            "{file}{}{}",
+            include_str!("../../shaders/environment_sun.wgsl"),
+            include_str!("../../shaders/environment_b.wgsl")
+        );
+        let header_lines: Vec<&str> = file
+            .lines()
+            .take_while(|line| line.starts_with("//"))
+            .collect();
+        assert!(
+            header_lines.len() >= 3,
+            "the header has {} lines",
+            header_lines.len()
+        );
+        let header = header_lines.join("\n");
+
+        let entry_points: Vec<&str> = source
+            .split("@compute")
+            .skip(1)
+            .map(|after| {
+                let name = after
+                    .split_once("fn ")
+                    .and_then(|(_, rest)| rest.split_once('('))
+                    .map(|(name, _)| name.trim());
+                name.expect("an entry point is followed by its fn")
+            })
+            .collect();
+        assert_eq!(entry_points.len(), 5, "{entry_points:?}");
+        for name in &entry_points {
+            assert!(
+                header.contains(&format!("`{name}`")),
+                "the header does not name the entry point `{name}`"
+            );
+        }
+        for (at, quoted) in header.split('`').enumerate() {
+            if at % 2 == 1 && quoted.ends_with("_main") {
+                assert!(
+                    entry_points.contains(&quoted),
+                    "the header names the kernel `{quoted}`, which the unit lacks"
+                );
+            }
+        }
+
+        assert!(!header.contains("white-balance kernels"));
+        assert!(!header.contains("compute_illuminant_white_balance"));
+        let code: String = source
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !code.contains("white_balance") {
+            let lower = header.to_lowercase();
+            assert!(
+                !lower.contains("white balance") && !lower.contains("white-balance"),
+                "the header names a white balance the code does not use"
+            );
+        }
+    }
+
+    /// The module doc counts the checks it lists ("Five independent checks" above five
+    /// bullets) and does not name a preset count, which went stale.
+    #[test]
+    fn the_module_doc_counts_the_checks_it_lists() {
+        let source = include_str!("mod.rs");
+        let header: Vec<&str> = source
+            .lines()
+            .take_while(|line| line.starts_with("//!"))
+            .collect();
+        let bullets = header
+            .iter()
+            .filter(|line| line.starts_with("//! - ["))
+            .count();
+        let text = header.join("\n");
+        assert_eq!(bullets, 5, "the doc lists five checks");
+        assert!(text.contains("Five independent checks"), "{text}");
+        assert!(!text.contains("all four"), "{text}");
+    }
 }

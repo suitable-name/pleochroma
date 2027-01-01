@@ -292,7 +292,7 @@ fn switched(window: &AppWindow, generation: u64, result: Opened) {
                 rt.filters.drop_phone_only_choices();
                 rt.remote.error.clear();
                 rt.remote.unreachable = false;
-                let restart = rt.filters.prune(&rt.options);
+                let restart = rt.filters.prune(&rt.options).changed();
                 list::sync_options(rt, window);
                 install(rt, found, &copied);
                 rt.scroll_token = rt.scroll_token.wrapping_add(1);

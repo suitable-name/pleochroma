@@ -12,9 +12,9 @@
 //!    keeps the result when it is not wider than the median-cut one;
 //! 4. replaces every cluster by one record at its weighted mean length with the summed weight.
 //!
-//! The per-channel colour of the light (`PathRecord::chroma`) is merged so that the
-//! weight of every colour channel (`weight * chroma[c]`) is preserved as well: a cluster's chroma
-//! is the weight-averaged chroma of its members. The colour plays no part in the clustering.
+//! The per-channel color of the light (`PathRecord::chroma`) is merged so that the
+//! weight of every color channel (`weight * chroma[c]`) is preserved as well: a cluster's chroma
+//! is the weight-averaged chroma of its members. The color plays no part in the clustering.
 //!
 //! Total weight and the weighted first moment of every zone length are preserved exactly. The
 //! second moment is not stored: a cluster whose zone-length range is `r` has a transmittance
@@ -24,6 +24,8 @@
 //! trace statistics.
 
 use std::cmp::Ordering;
+
+use pleochroma::cast::f64_to_f32;
 
 use super::records::{LENGTHS, PathRecord};
 
@@ -67,10 +69,6 @@ fn weight_of(cluster: &[Point]) -> f64 {
 }
 
 /// The weight-averaged chroma of a cluster; `[1; 3]` for a cluster without weight.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the record storage precision; chromaticity ratios are in 0..~1"
-)]
 fn chroma_of(cluster: &[Point]) -> [f32; 3] {
     let total = weight_of(cluster);
     if total <= 0.0 {
@@ -82,11 +80,7 @@ fn chroma_of(cluster: &[Point]) -> [f32; 3] {
             *s += c;
         }
     }
-    [
-        (sum[0] / total) as f32,
-        (sum[1] / total) as f32,
-        (sum[2] / total) as f32,
-    ]
+    sum.map(|s| f64_to_f32(s / total))
 }
 
 /// The buffers of [`compress`], kept between calls so that compressing a (pixel, bin) allocates
@@ -271,11 +265,11 @@ pub fn compress(
     for r in &*raw {
         let weight = f64::from(r.weight);
         let colour = r.chroma.map(|c| weight * f64::from(c));
-        #[expect(
-            clippy::float_cmp,
-            reason = "samples are merged only when their sampled path lengths are bit-identical; the sort above makes equal keys adjacent"
-        )]
-        let same_as_last = points.last().is_some_and(|last| last.len == r.lengths);
+        // Samples are merged only when their path lengths are identical; the sort above makes
+        // equal keys adjacent.
+        let same_as_last = points
+            .last()
+            .is_some_and(|last| lexicographic(&last.len, &r.lengths) == Ordering::Equal);
         match points.last_mut() {
             Some(last) if same_as_last => {
                 last.weight += weight;
@@ -311,13 +305,9 @@ pub fn compress(
     }
     for cluster in &clusters {
         let centre = centroid(cluster);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the record storage precision; path lengths and weights are in the normal float range"
-        )]
         let (lengths, weight32): ([f32; LENGTHS], f32) = (
-            std::array::from_fn(|d| centre[d] as f32),
-            weight_of(cluster) as f32,
+            std::array::from_fn(|d| f64_to_f32(centre[d])),
+            f64_to_f32(weight_of(cluster)),
         );
         out.push(PathRecord {
             lengths,
@@ -329,4 +319,107 @@ pub fn compress(
     recycle(&mut scratch.refined, &mut scratch.spare);
     scratch.clusters = clusters;
     extent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records spread over two zone lengths, from plain arithmetic (no random numbers).
+    fn spread_records(count: usize) -> Vec<PathRecord> {
+        (0..count)
+            .map(|i| {
+                let t = i as f32;
+                PathRecord {
+                    lengths: std::array::from_fn(|z| {
+                        if z < 2 {
+                            (t * 0.54_f32.mul_add(z as f32, 0.37)).rem_euclid(3.0)
+                        } else {
+                            0.0
+                        }
+                    }),
+                    weight: ((i % 5) as f32).mul_add(0.1, 1.0),
+                    chroma: [1.0; 3],
+                }
+            })
+            .collect()
+    }
+
+    /// Compressing a (pixel, bin) allocates no point buffer once the scratch has been
+    /// through one call of the same size: every buffer a call takes goes back to the pool, empty,
+    /// and the next call takes it from there instead of creating one.
+    #[test]
+    fn compress_takes_its_buffers_from_the_scratch_and_returns_them() {
+        let raw = spread_records(400);
+        let mut scratch = CompressScratch::default();
+        let mut buffers = Vec::new();
+        let mut results = Vec::new();
+        for _ in 0..4 {
+            let mut input = raw.clone();
+            let mut out = Vec::new();
+            compress(&mut input, 16, 0.2, 2, &mut out, &mut scratch);
+            assert!(scratch.clusters.is_empty() && scratch.refined.is_empty());
+            assert!(scratch.spare.iter().all(Vec::is_empty), "returned empty");
+            buffers.push(scratch.spare.len());
+            results.push(out);
+        }
+        assert!(buffers[0] > 1, "a frosted pixel splits into clusters");
+        assert!(
+            buffers.iter().all(|&count| count == buffers[0]),
+            "no buffer is created after the first call: {buffers:?}"
+        );
+        assert!(results.iter().all(|out| *out == results[0]));
+    }
+
+    /// A scratch that earlier calls dirtied (other records, other length) gives the same
+    /// result, bit for bit, as a fresh one.
+    #[test]
+    fn a_reused_scratch_compresses_as_a_fresh_one() {
+        let mut checked = spread_records(300);
+        let mut fresh_out = Vec::new();
+        let mut fresh = CompressScratch::default();
+        let fresh_extent = compress(&mut checked.clone(), 12, 0.2, 2, &mut fresh_out, &mut fresh);
+
+        let mut dirty = CompressScratch::default();
+        for (count, max_records, dims) in [(500_usize, 24_usize, 3_usize), (37, 5, 1), (211, 9, 2)]
+        {
+            let mut other: Vec<PathRecord> = spread_records(count)
+                .into_iter()
+                .map(|mut r| {
+                    r.weight *= 1.7;
+                    r.lengths[0] += 0.31;
+                    r.chroma = [0.2, 0.5, 0.9];
+                    r
+                })
+                .collect();
+            compress(
+                &mut other,
+                max_records,
+                0.1,
+                dims,
+                &mut Vec::new(),
+                &mut dirty,
+            );
+        }
+        let mut reused_out = Vec::new();
+        let reused_extent = compress(&mut checked, 12, 0.2, 2, &mut reused_out, &mut dirty);
+
+        assert_eq!(fresh_extent.to_bits(), reused_extent.to_bits());
+        assert_eq!(fresh_out.len(), reused_out.len());
+        for (a, b) in fresh_out.iter().zip(&reused_out) {
+            assert_eq!(a.weight.to_bits(), b.weight.to_bits());
+            assert!(
+                a.lengths
+                    .iter()
+                    .zip(&b.lengths)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
+            assert!(
+                a.chroma
+                    .iter()
+                    .zip(&b.chroma)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
+        }
+    }
 }

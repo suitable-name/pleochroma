@@ -6,24 +6,20 @@
 //! the hero's bit for bit ([`DirectionMatch::Exact`](super::super::refraction::DirectionMatch)),
 //! and exit splitting is off. Under that rule every live channel rides the hero's own path, so one
 //! branch signature per sample describes all of them, and a per-channel live mask says which
-//! channels the sample carries. The `kept` callback lets a caller remove the light the beams
-//! already account for: for each live channel it is asked whether the sample's branch is kept at
+//! channels the sample carries. The `kept` callback lets a caller remove the light a caller
+//! already accounts for: for each live channel it is asked whether the sample's branch is kept at
 //! that wavelength, and a kept channel's radiance is zeroed before the spectral integration.
 //!
 //! [`trace_spectral_ray_prepared`]: super::trace_spectral_ray_prepared
 
 use super::{
     super::{
-        camera::{FacetFinish, HitRecord, Ray},
-        environment::EnvironmentSource,
-        surface::SurfaceScene,
+        camera::HitRecord,
+        surface::{PreparedSurface, SurfaceScene},
     },
-    PreparedMaterial, inner,
+    PreparedMaterial, TraceRequest, inner,
 };
-use crate::{
-    geometry::tool::StoneGeometry,
-    optics::{fluorescence::Fluorescence, raytracer::NUM_CHANNELS},
-};
+use crate::optics::raytracer::NUM_CHANNELS;
 use glam::Vec3;
 
 /// One sample of the reference tracer.
@@ -49,7 +45,7 @@ const _: () = assert!(NUM_CHANNELS <= u8::BITS as usize);
 pub type KeptFn<'k> = dyn Fn(u64, f32) -> bool + 'k;
 
 /// [`trace_spectral_ray_prepared`](super::trace_spectral_ray_prepared) as the reference estimator
-/// of the beam tracer (see `renderer::beam`).
+/// of the path cache's checks.
 ///
 /// Direction matching is exact (bitwise equal indices; the hero always matches) and exit splitting
 /// is off, so the result is the single-wavelength hero estimator. The returned
@@ -61,42 +57,31 @@ pub type KeptFn<'k> = dyn Fn(u64, f32) -> bool + 'k;
 /// A path that met no facet is never offered to `kept`. With `kept = None` nothing is zeroed.
 /// The Henyey-Greenstein NEE deposit of a scattering material is not per channel and is not
 /// zeroed. The zone kernels are the prepared material's, as in the production entry.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray_prepared's own reason, plus the kept callback"
-)]
 #[must_use]
 pub fn trace_spectral_ray_reference_prepared(
-    initial_ray: Ray,
-    geom: StoneGeometry<'_>,
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
+    request: TraceRequest<'_>,
     prepared: &PreparedMaterial<'_>,
-    fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
     primary_hit_out: Option<&mut Option<HitRecord>>,
     surface: SurfaceScene<'_>,
     kept: Option<&KeptFn<'_>>,
 ) -> ReferenceSample {
+    let surface = inner::prepare_trace_surface(request, surface);
+    trace_spectral_ray_reference_frame(request, prepared, primary_hit_out, &surface, kept)
+}
+
+/// Trace the reference estimator using the frame's already resolved surface policy.
+pub(crate) fn trace_spectral_ray_reference_frame(
+    request: TraceRequest<'_>,
+    prepared: &PreparedMaterial<'_>,
+    primary_hit_out: Option<&mut Option<HitRecord>>,
+    surface: &PreparedSurface<'_, '_>,
+    kept: Option<&KeptFn<'_>>,
+) -> ReferenceSample {
     inner::trace_spectral_ray_reference_inner(
-        initial_ray,
-        geom,
-        plane_soa,
-        facet_finishes,
-        prepared.material,
-        fluorescence,
-        max_bounces,
-        environment,
-        (rng_seed, hero_rand),
-        primary_hit_out,
-        (
-            surface,
-            prepared.zone_kernel_set(),
-            prepared.optics_table_set(),
-            kept,
-        ),
+        request,
+        prepared.material(),
+        prepared.extras(surface.surface()),
+        surface,
+        (primary_hit_out, kept),
     )
 }

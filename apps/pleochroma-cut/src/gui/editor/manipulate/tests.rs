@@ -1,173 +1,33 @@
-//! Slint-free tests of the manipulation module's arithmetic and decisions: the
-//! pick-frame/logical conversions, facet selection, the "hide when misaligned"
-//! predicates, the drain's apply-only-on-change rule and the small pure helpers.
+//! Tests of the manipulation module's arithmetic and decisions: the pick-frame/logical
+//! conversions, the "hide when misaligned" predicates and the views that offer handles. The
+//! drag's own rules are tested in `pleochroma-editor`. Which facet carries the handles is
+//! tested in `pleochroma-editor`.
 
 use super::{
-    PROVISIONAL_GENERATION,
-    drag::{AppliedEdit, DragProgress, Step, drain_value, start_value},
-    frame_updates_mast_cache,
+    Target, diagram,
     handles::{
-        LogicalHandles, hit_kind, ids_aligned, layout_to_logical, masts_aligned, pick_facet,
+        self, Hidden, LogicalHandles, drawn_handles, hit_kind, ids_aligned, layout_to_logical,
+        masts_aligned, sample_layout, view_offers_handles,
     },
-    kind_from_int, kind_to_int,
-    slice::{
-        LandedAction, SliceLine, cut_hides_tier, cut_moved, expected_plane_count, keep_allowed,
-        landed_action, plan_slice, replan_chain, session_outlives, surviving_facets, wheel_turn,
-        with_provisional_tier,
-    },
-    snap_mode, tier_label,
+    meet_pick, on_frame_landed,
+};
+use crate::{
+    EditorModel, MainWindow, ManipulateModel, PreferencesModel, SolidPreviewModel, ViewportModel,
 };
 use crate::gui::{
-    editor::{
-        callbacks::{letterbox_margin, logical_to_pick_pixels, pick_pixels_to_logical},
-        state::EditorState,
+    editor::callbacks::{
+        contain_pick_transform, letterbox_margin, logical_to_pick_pixels, pick_pixels_to_logical,
     },
     render::camera_lighting::contained_request_size,
 };
-use glam::Vec3;
-use pleochroma::geometry::meet_solver::{MeetConstraint, SolveStrategy, SolvedTier};
-use pleochroma_cut_core::{ConstraintTier, Design, Edit, PreformSpec, ScheduleMeta};
+use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma_cut_ui_units::on_ui_thread;
 use pleochroma_editor::manipulate::{
-    DragValue, HandleKind, HandleLayout, ScreenPoint, ScreenSize, SliceSide, SnapMode,
+    DrawnFrame, FacetFrame, HandleKind, HandleLayout, ScreenPoint,
 };
-use std::collections::BTreeSet;
-
-/// The armed pick mode the exit tests start from: tier 5, generation 7, epoch 2, slider parked
-/// on 3.
-const fn armed_pick() -> super::meet_pick::Armed {
-    super::meet_pick::Armed {
-        tier: 5,
-        generation: 7,
-        epoch: 2,
-        parked: 3,
-    }
-}
-
-/// Nothing has changed since [`armed_pick`].
-const fn unchanged() -> super::meet_pick::Now {
-    super::meet_pick::Now {
-        diagram: false,
-        selected: Some(5),
-        generation: 7,
-        epoch: 2,
-        cutoff: 3,
-    }
-}
-
-#[test]
-fn arming_parks_the_cut_slider_before_the_tier_and_cancel_puts_it_back() {
-    use super::{
-        meet_pick::{Exit, parked_cutoff, restored_cutoff},
-        slice::tier_step,
-    };
-    use crate::gui::solid_preview::cut_slider::MODEL_ROUGH;
-
-    let design = Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    );
-    for tier in 0..design.tiers.len() {
-        let step = tier_step(&design, tier).expect("every tier is a flat step");
-        let expected = if step == 0 {
-            MODEL_ROUGH
-        } else {
-            i32::try_from(step - 1).expect("a small step")
-        };
-        assert_eq!(parked_cutoff(&design, tier), Some(expected), "tier {tier}");
-    }
-    assert_eq!(parked_cutoff(&design, design.tiers.len()), None);
-
-    // Cancel and a pick put the saved position back; so does an edit from elsewhere.
-    for exit in [Exit::Cancel, Exit::Picked, Exit::Selection, Exit::Edited] {
-        assert_eq!(restored_cutoff(exit, 3, 3, -1), Some(-1), "{exit:?}");
-    }
-    // Nothing to do when the slider already stood there.
-    assert_eq!(restored_cutoff(Exit::Cancel, 3, 3, 3), None);
-    // A new design starts uncut, and a slider the user moved stays where it was put.
-    assert_eq!(restored_cutoff(Exit::Replaced, 3, 3, -1), None);
-    assert_eq!(restored_cutoff(Exit::SliderMoved, 4, 3, -1), None);
-    assert_eq!(restored_cutoff(Exit::Cancel, 4, 3, -1), None);
-}
-
-#[test]
-fn pick_mode_ends_for_each_change_it_cannot_survive_and_for_nothing_else() {
-    use super::meet_pick::{Exit, pending_exit};
-
-    let armed = armed_pick();
-    assert_eq!(pending_exit(&armed, &unchanged()), None);
-
-    let mut now = unchanged();
-    now.selected = Some(4);
-    assert_eq!(pending_exit(&armed, &now), Some(Exit::Selection));
-    now.selected = None;
-    assert_eq!(pending_exit(&armed, &now), Some(Exit::Selection));
-
-    let mut now = unchanged();
-    now.diagram = true;
-    assert_eq!(pending_exit(&armed, &now), Some(Exit::Diagram));
-
-    let mut now = unchanged();
-    now.generation = 8;
-    assert_eq!(pending_exit(&armed, &now), Some(Exit::Edited));
-
-    let mut now = unchanged();
-    now.epoch = 3;
-    now.generation = 9;
-    assert_eq!(
-        pending_exit(&armed, &now),
-        Some(Exit::Replaced),
-        "a replacement wins over the edit count it carries"
-    );
-
-    let mut now = unchanged();
-    now.cutoff = -1;
-    assert_eq!(pending_exit(&armed, &now), Some(Exit::SliderMoved));
-}
-
-#[test]
-fn the_armed_row_sentence_names_the_tiers_and_counts_the_corners() {
-    use super::meet_pick::armed_note;
-
-    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-    assert_eq!(
-        armed_note(&names(&["P1", "P2"]), Some(9)),
-        "Click a ringed corner in the view. P1 and P2 meet in 9 corners; the pick says which \
-         one."
-    );
-    assert_eq!(
-        armed_note(&names(&["P1"]), Some(1)),
-        "Click a ringed corner in the view. P1 has 1 corner; the pick says which one."
-    );
-    assert_eq!(
-        armed_note(&names(&["P1", "P2"]), None),
-        "Click a ringed corner in the view."
-    );
-    assert_eq!(
-        armed_note(&[], Some(4)),
-        "Click a ringed corner in the view."
-    );
-}
-
-#[test]
-fn the_meet_point_row_waits_while_the_design_is_newer_than_its_masts() {
-    use super::meet_pick::row_awaits_solve;
-
-    // Masts of the design as it is: nothing to wait for, whatever landed.
-    assert!(!row_awaits_solve(7, Some(7), Some(7)));
-    assert!(!row_awaits_solve(7, Some(7), Some(6)));
-    assert!(!row_awaits_solve(7, Some(7), None));
-    // An edit made generation 8; the masts and the last frame are those of generation 7.
-    assert!(row_awaits_solve(8, Some(7), Some(7)));
-    // Before the first solve, and before the first frame.
-    assert!(row_awaits_solve(1, None, None));
-    assert!(row_awaits_solve(8, Some(7), None));
-    // The frame of generation 8 landed without masts (the solve failed): the wait is over.
-    assert!(!row_awaits_solve(8, Some(7), Some(8)));
-    assert!(!row_awaits_solve(1, None, Some(1)));
-    // A background solve filed the masts of generation 8 before any frame of it landed.
-    assert!(!row_awaits_solve(8, Some(8), Some(7)));
-}
+use pleochroma_solid::{facet_map::FacetMap, preview::numbering_of_map};
+use slint::ComponentHandle as _;
+use stage::{Stage, brilliant_to_pick};
 
 /// Asserts two pixel pairs agree to well under a hundredth of a pixel.
 fn assert_close(actual: (f32, f32), expected: (f32, f32)) {
@@ -179,37 +39,18 @@ fn assert_close(actual: (f32, f32), expected: (f32, f32)) {
 
 /// A handle layout with the anchor at `(100, 100)` and the tips a fixed distance away.
 fn layout() -> HandleLayout {
-    HandleLayout {
-        anchor: ScreenPoint::new(100.0, 100.0),
-        angle_tip: ScreenPoint::new(100.0, 40.0),
-        depth_tip: ScreenPoint::new(160.0, 100.0),
-        index_tip: ScreenPoint::new(40.0, 100.0),
-        angle_dir: (0.0, -1.0),
-        depth_dir: (1.0, 0.0),
-        index_dir: (-1.0, 0.0),
-        pixels_per_degree: 2.0,
-        pixels_per_mast_unit: 100.0,
-        pixels_per_tooth: 10.0,
-    }
-}
-
-fn tier(name: &str) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg: 41.0,
-        name: name.to_string(),
-        indices: vec![0.0, 12.0],
-        constraint: MeetConstraint::MeetExisting,
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
-    }
-}
-
-fn applied(generation: u64) -> AppliedEdit {
-    AppliedEdit {
-        generation,
-        replaced_meet: None,
-    }
+    let mut layout = sample_layout();
+    layout.anchor = ScreenPoint::new(100.0, 100.0);
+    layout.angle_tip = ScreenPoint::new(100.0, 40.0);
+    layout.depth_tip = ScreenPoint::new(160.0, 100.0);
+    layout.index_tip = ScreenPoint::new(40.0, 100.0);
+    layout.angle_dir = (0.0, -1.0);
+    layout.depth_dir = (1.0, 0.0);
+    layout.index_dir = (-1.0, 0.0);
+    layout.pixels_per_degree = 2.0;
+    layout.pixels_per_mast_unit = 100.0;
+    layout.pixels_per_tooth = 10.0;
+    layout
 }
 
 // --- pick frame <-> logical -------------------------------------------------------
@@ -271,49 +112,33 @@ fn layout_to_logical_converts_every_point_with_the_inverse_mapping() {
     assert_close(logical.index_tip, expected.index_tip);
 }
 
-// --- which facet carries the handles ----------------------------------------------
-
+/// After a resize the frame on screen was drawn at an older size than the viewport: a 200 x 100
+/// frame shown `contain`ed in a 600 x 200 viewport is 400 x 200 logical, 100 in from the left.
+/// The handles use that frame's own scale and margin (`pick_scale`, `pick_margin`), so a frame
+/// pixel lands at the logical position it is drawn at. The window's `scale_factor` (2 here) is
+/// not the frame's scale, and pairing it with the frame's margin put every handle in the wrong
+/// place.
 #[test]
-fn pick_facet_prefers_the_remembered_facet_of_the_selected_tier() {
-    let facets = [4, 5, 6];
-    let picked = pick_facet(
-        Some(5),
-        2,
-        &facets,
-        |id| Some(if facets.contains(&id) { 2 } else { 9 }),
-        |_| true,
-    );
-    assert_eq!(picked, Some(5));
-}
+fn handles_land_where_the_frame_is_drawn_after_a_resize() {
+    let (scale, margin) = contain_pick_transform((600.0, 200.0), (200, 100)).expect("a fit");
+    assert_close((scale, 0.0), (0.5, 0.0));
+    assert_close(margin, (50.0, 0.0));
 
-#[test]
-fn pick_facet_falls_back_to_the_first_facet_with_a_centroid() {
-    let facets = [4, 5, 6];
-    // A tier-table selection remembers nothing.
-    let no_memory = pick_facet(None, 2, &facets, |_| Some(2), |id| id >= 5);
-    assert_eq!(no_memory, Some(5));
-    // A remembered facet of ANOTHER tier is ignored.
-    let other_tier = pick_facet(
-        Some(40),
-        2,
-        &facets,
-        |id| Some(usize::from(id == 40) + 2),
-        |_| true,
-    );
-    // Facet 40 reports tier 3, not the selected tier 2, so the fallback wins.
-    assert_eq!(other_tier, Some(4));
-    // A remembered facet without a centroid is ignored too.
-    let no_centroid = pick_facet(Some(4), 2, &facets, |_| Some(2), |id| id != 4);
-    assert_eq!(no_centroid, Some(5));
-}
+    // The frame pixel (100, 100) is the bottom middle of the frame: at logical x = 100 + 200,
+    // y = 200 on screen.
+    let logical = layout_to_logical(&layout(), scale, margin);
+    assert_close(logical.anchor, (300.0, 200.0));
+    assert_close(logical.angle_tip, (300.0, 80.0));
+    assert_close(logical.depth_tip, (420.0, 200.0));
+    assert_close(logical.index_tip, (180.0, 200.0));
 
-#[test]
-fn pick_facet_is_none_when_no_facet_of_the_tier_has_a_centroid() {
-    assert_eq!(
-        pick_facet(Some(4), 2, &[4, 5], |_| Some(2), |_| false),
-        None
+    // The old pairing, the window's scale with the frame's margin, is somewhere else.
+    let old = layout_to_logical(&layout(), 2.0, margin);
+    assert!(
+        (old.anchor.0 - logical.anchor.0).abs() > 1.0,
+        "{:?}",
+        old.anchor
     );
-    assert_eq!(pick_facet(None, 2, &[], |_| Some(2), |_| true), None);
 }
 
 // --- hide when misaligned ---------------------------------------------------------
@@ -327,13 +152,45 @@ fn handles_hide_when_the_solved_masts_do_not_describe_the_design() {
 }
 
 #[test]
-fn handles_hide_when_the_frame_holds_another_facet_id_space() {
-    assert!(ids_aligned(210, 210));
+fn handles_hide_when_the_frame_is_numbered_another_way_or_held_over() {
+    use crate::gui::solid_preview::facet_selection;
+
+    let map = FacetMap::default();
+    let drawn = DrawnFrame {
+        numbering: numbering_of_map(&map),
+        held_over: false,
+    };
+    assert!(ids_aligned(&map, drawn, 0));
     assert!(
-        !ids_aligned(210, 96),
-        "the Cut slider shows only the first tiers"
+        !ids_aligned(&map, drawn, 1),
+        "the geometry holds more facets than the map"
     );
-    assert!(!ids_aligned(96, 210), "the frame is ahead of the design");
+    let renumbered = DrawnFrame {
+        numbering: drawn.numbering ^ 1,
+        ..drawn
+    };
+    assert!(
+        !ids_aligned(&map, renumbered, 0),
+        "another stone's numbering (a Cut slider frame, a frame behind the design)"
+    );
+    let held_over = DrawnFrame {
+        held_over: true,
+        ..drawn
+    };
+    assert!(
+        !ids_aligned(&map, held_over, 0),
+        "a held-over stone is not the design"
+    );
+
+    // A preview that numbers its facets like the design still gets no handles.
+    facet_selection::note_drawn_numbering(drawn.numbering);
+    facet_selection::note_drawn_held_over(false);
+    facet_selection::note_drawn_preview(true);
+    let preview = handles::drawn_frame().expect("a frame is on screen");
+    assert!(!ids_aligned(&map, preview, 0), "the stone is another design");
+    facet_selection::note_drawn_preview(false);
+    let design = handles::drawn_frame().expect("a frame is on screen");
+    assert!(ids_aligned(&map, design, 0));
 }
 
 // --- hit-testing ------------------------------------------------------------------
@@ -371,572 +228,253 @@ fn a_tier_without_index_positions_has_no_index_handle_to_grab() {
     );
 }
 
-// --- the drain applies only what changed ------------------------------------------
-
-/// Runs `values` through [`drain_value`] with a hook that counts applications and
-/// records the steps it was handed.
-fn drain_all(values: &[DragValue]) -> (DragProgress, Vec<Step>) {
-    let mut progress = DragProgress::default();
-    let mut steps = Vec::new();
-    for &value in values {
-        drain_value(&mut progress, value, |step| {
-            steps.push(step);
-            Some(applied(steps.len() as u64))
-        });
-    }
-    (progress, steps)
-}
-
+/// A facet seen head on draws no depth handle and a press on its tip grabs nothing; the
+/// other two stay, and a depth drag under way keeps the handle. Fails when the drawn set
+/// ignores whether a handle can be dragged.
 #[test]
-fn the_drain_skips_a_value_equal_to_the_last_one() {
-    let (progress, steps) = drain_all(&[
-        DragValue::AngleDeg(41.3),
-        DragValue::AngleDeg(41.3),
-        DragValue::AngleDeg(41.3),
-        DragValue::AngleDeg(41.4),
-        DragValue::AngleDeg(41.4),
-    ]);
-    assert_eq!(steps, vec![Step::Angle(41.3), Step::Angle(41.4)]);
-    assert!(progress.applied_any);
-    assert_eq!(progress.applied_generation, Some(2));
-}
-
-#[test]
-fn the_drain_calls_the_apply_hook_once_per_changed_value() {
-    let mut progress = DragProgress::default();
-    let mut calls = 0_u32;
-    for value in [1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 2.0] {
-        drain_value(&mut progress, DragValue::Mast(value), |_| {
-            calls += 1;
-            Some(applied(u64::from(calls)))
-        });
-    }
-    // 1, 2, 3, 2: the repeated values never reach the hook.
-    assert_eq!(calls, 4);
-}
-
-#[test]
-fn the_drain_turns_index_running_totals_into_relative_steps() {
-    let (progress, steps) = drain_all(&[
-        DragValue::IndexTeeth(2),
-        DragValue::IndexTeeth(3),
-        DragValue::IndexTeeth(1),
-        DragValue::IndexTeeth(1),
-        DragValue::IndexTeeth(0),
-    ]);
-    // Totals 2, 3, 1, (1 again: skipped), 0 -> turns of +2, +1, -2, -1.
-    assert_eq!(
-        steps,
-        vec![
-            Step::Teeth(2),
-            Step::Teeth(1),
-            Step::Teeth(-2),
-            Step::Teeth(-1)
-        ]
-    );
-    assert_eq!(progress.teeth_applied, 0);
-    assert!(progress.applied_any);
-}
-
-#[test]
-fn an_index_total_of_zero_at_the_start_asks_for_no_turn() {
-    let (progress, steps) = drain_all(&[DragValue::IndexTeeth(0)]);
-    assert_eq!(steps, Vec::<Step>::new());
-    assert!(!progress.applied_any);
-}
-
-#[test]
-fn a_hook_that_applies_nothing_leaves_the_gesture_unapplied() {
-    let mut progress = DragProgress::default();
-    let applied_now = drain_value(&mut progress, DragValue::AngleDeg(41.0), |_| None);
-    assert!(!applied_now);
-    assert!(!progress.applied_any);
-    assert_eq!(progress.applied_generation, None);
-    // The value was still consumed: asking for it again does not re-run the hook.
-    let mut calls = 0;
-    drain_value(&mut progress, DragValue::AngleDeg(41.0), |_| {
-        calls += 1;
-        None
-    });
-    assert_eq!(calls, 0);
-}
-
-#[test]
-fn the_toast_keeps_the_first_meet_a_depth_pin_replaced() {
-    let mut progress = DragProgress::default();
-    drain_value(&mut progress, DragValue::Mast(0.60), |_| {
-        Some(AppliedEdit {
-            generation: 1,
-            replaced_meet: Some(MeetConstraint::MeetNamed(vec!["P2".to_string()])),
-        })
-    });
-    // Later pins of the same gesture find the tier already pinned: nothing replaced.
-    drain_value(&mut progress, DragValue::Mast(0.62), |_| Some(applied(2)));
-    assert_eq!(
-        progress.replaced_meet,
-        Some(MeetConstraint::MeetNamed(vec!["P2".to_string()]))
-    );
-    assert_eq!(progress.applied_generation, Some(2));
-}
-
-// --- small pure helpers -----------------------------------------------------------
-
-#[test]
-fn the_handle_int_round_trips_and_rejects_unknown_values() {
-    for kind in [HandleKind::Angle, HandleKind::Depth, HandleKind::Index] {
-        assert_eq!(kind_from_int(kind_to_int(kind)), Some(kind));
-    }
-    assert_eq!(kind_from_int(-1), None);
-    assert_eq!(kind_from_int(3), None);
-}
-
-#[test]
-fn shift_selects_fine_snapping_and_the_pill_turns_it_off() {
-    assert_eq!(snap_mode(false, false), SnapMode::Coarse);
-    assert_eq!(snap_mode(true, false), SnapMode::Fine);
-    assert_eq!(snap_mode(false, true), SnapMode::Off);
-    assert_eq!(snap_mode(true, true), SnapMode::Off);
-}
-
-#[test]
-fn a_tier_is_labelled_by_name_else_by_its_one_based_number() {
-    assert_eq!(tier_label(&tier("P1"), 0), "P1");
-    assert_eq!(tier_label(&tier(""), 4), "tier 5");
-}
-
-#[test]
-fn a_handle_starts_at_the_value_it_already_has() {
-    assert_eq!(
-        start_value(HandleKind::Angle, 41.0, 0.7),
-        DragValue::AngleDeg(41.0)
-    );
-    assert_eq!(
-        start_value(HandleKind::Depth, 41.0, 0.7),
-        DragValue::Mast(0.7)
-    );
-    assert_eq!(
-        start_value(HandleKind::Index, 41.0, 0.7),
-        DragValue::IndexTeeth(0)
-    );
-}
-
-// --- the Slice tool ---------------------------------------------------------------
-
-/// A slice line across the middle of a 800x600 frame, seen from a fixed camera.
-fn slice_line() -> SliceLine {
-    SliceLine {
-        a: ScreenPoint::new(200.0, 300.0),
-        b: ScreenPoint::new(600.0, 320.0),
-        size: ScreenSize::new(800.0, 600.0),
-        pose: (0.5, 0.3, 4.0, 0.0),
-        pan: [0.0, 0.0],
-    }
-}
-
-/// The eight corners of a unit cube: a stand-in for the committed stone.
-fn cube_corners() -> Vec<Vec3> {
-    let mut corners = Vec::new();
-    for x in [-1.0_f32, 1.0] {
-        for y in [-1.0_f32, 1.0] {
-            for z in [-1.0_f32, 1.0] {
-                corners.push(Vec3::new(x, y, z));
-            }
-        }
-    }
-    corners
-}
-
-#[test]
-fn the_generation_guard_keeps_a_session_only_while_the_design_is_untouched() {
-    assert!(session_outlives(7, 7));
-    assert!(!session_outlives(7, 8), "an edit landed");
-    assert!(!session_outlives(8, 7), "an undo went back");
-
-    let mut state = EditorState::fresh();
-    let base = state.current_generation();
-    assert!(session_outlives(base, state.current_generation()));
-    state
-        .apply(Edit::AddTier {
-            index: 0,
-            tier: tier("P1"),
-        })
-        .expect("add must apply");
-    assert!(
-        !session_outlives(base, state.current_generation()),
-        "a real edit of the committed design must end the session"
-    );
-}
-
-#[test]
-fn the_provisional_generation_is_above_any_reachable_generation() {
-    // Read through `black_box` so the comparisons run rather than fold to constants.
-    let generation = std::hint::black_box(PROVISIONAL_GENERATION);
-    assert!(generation > 1 << 62);
-    assert_ne!(generation, u64::MAX);
-    assert!(generation > 1_000_000_000_000);
-}
-
-#[test]
-fn only_the_provisional_generation_is_kept_out_of_the_mast_cache() {
-    assert!(!frame_updates_mast_cache(PROVISIONAL_GENERATION));
-    for generation in [0, 1, 12_345, u64::MAX] {
-        assert!(frame_updates_mast_cache(generation), "{generation}");
-    }
-}
-
-#[test]
-fn flip_on_the_stored_endpoints_negates_the_normal() {
-    let line = slice_line();
-    let right = line
-        .normal(SliceSide::Right)
-        .expect("a long line has a plane");
-    let left = line
-        .normal(SliceSide::Left)
-        .expect("a long line has a plane");
-    assert!(
-        left.abs_diff_eq(-right, 1e-6),
-        "right {right:?} left {left:?}"
-    );
-    assert_eq!(SliceSide::Right.flipped(), SliceSide::Left);
-    assert_eq!(SliceSide::Left.flipped(), SliceSide::Right);
-}
-
-#[test]
-fn a_pan_keeps_the_plane_of_a_line_drawn_on_the_same_pixels() {
-    // A pan moves the eye parallel to the picture, not the ray directions through its pixels,
-    // so a line drawn on the same pixels of a panned frame cuts with the same normal.
-    let line = slice_line();
-    let panned = SliceLine {
-        pan: [0.4, -0.3],
-        ..line
+fn a_handle_that_cannot_be_dragged_is_not_drawn() {
+    let mut head_on = layout();
+    head_on.depth_tip = ScreenPoint::new(101.0, 100.0);
+    let target = Target {
+        tier: 0,
+        frame: FacetFrame::from_tier(
+            &pleochroma_cut_core::ConstraintTier {
+                angle_deg: 34.5,
+                name: "C1".to_owned(),
+                indices: vec![24.0],
+                constraint: MeetConstraint::ScaleReference(0.5),
+                imported_meet: None,
+                original_notes: None,
+                detached: Vec::new(),
+            },
+            24.0,
+            96,
+            glam::Vec3::new(0.5, 0.4, 0.0),
+        ),
+        layout: head_on,
+        label: "C1".to_owned(),
+        provisional: false,
+        facet: None,
+        diagram: None,
     };
-    for side in [SliceSide::Right, SliceSide::Left] {
-        let centred = line.normal(side).expect("a long line has a plane");
-        let moved = panned.normal(side).expect("a long line has a plane");
-        assert!(
-            moved.abs_diff_eq(centred, 1e-6),
-            "{side:?}: {moved:?} vs {centred:?}"
-        );
-    }
+    let drawn = drawn_handles(&target, true, None);
+    assert!(drawn.angle && drawn.index && !drawn.depth, "{drawn:?}");
+    assert_eq!(hit_kind(&head_on, false, head_on.depth_tip, 12.0), None);
+    assert!(drawn_handles(&target, true, Some(HandleKind::Depth)).depth);
 }
+
+// --- views that offer handles -----------------------------------------------------
 
 #[test]
-fn a_line_shorter_than_a_few_pixels_defines_no_plane() {
-    let mut line = slice_line();
-    line.b = ScreenPoint::new(201.0, 300.5);
-    assert_eq!(line.normal(SliceSide::Right), None);
-}
-
-#[test]
-fn flipping_a_plan_keeps_the_index_family_and_mirrors_the_angle_side() {
-    let design = EditorState::fresh().design.clone();
-    let corners = cube_corners();
-    let right = plan_slice(&slice_line(), SliceSide::Right, &corners, &design, true)
-        .expect("plan for the right side");
-    let left = plan_slice(&slice_line(), SliceSide::Left, &corners, &design, true)
-        .expect("plan for the left side");
-    // The two planes are exact opposites, so |n.y| (the angle) agrees to the step and
-    // the crown/pavilion side is swapped.
-    assert!((right.snapped.angle_deg.abs() - left.snapped.angle_deg.abs()).abs() < 1e-9);
-    assert!(
-        right.snapped.angle_deg.abs() < 1e-9
-            || right.snapped.angle_deg.is_sign_positive()
-                != left.snapped.angle_deg.is_sign_positive()
-    );
-    // A tangency mast: the plane just touches the cube, so it is never negative here.
-    assert!(matches!(
-        right.tier.constraint,
-        MeetConstraint::ScaleReference(mast) if mast > 0.0
-    ));
-    assert_ne!(right.tier.indices.len(), 0);
-}
-
-#[test]
-fn the_provisional_tier_is_appended_at_the_end_and_the_committed_design_is_untouched() {
-    let mut state = EditorState::fresh();
-    state
-        .apply(Edit::AddTier {
-            index: 0,
-            tier: tier("P1"),
-        })
-        .expect("add must apply");
-    state
-        .apply(Edit::AddTier {
-            index: 1,
-            tier: tier("P2"),
-        })
-        .expect("add must apply");
-    let committed = state.design.clone();
-    let (provisional, index) =
-        with_provisional_tier(&committed, tier("C1")).expect("append must apply");
-    assert_eq!(index, committed.tiers.len());
-    assert_eq!(provisional.tiers.len(), committed.tiers.len() + 1);
-    assert_eq!(
-        provisional.tiers.last().map(|t| t.name.as_str()),
-        Some("C1")
-    );
-    // Every committed tier keeps its index, so facet ids and selections stay valid.
-    for (kept, original) in provisional.tiers.iter().zip(&committed.tiers) {
-        assert_eq!(kept.name, original.name);
-    }
-    assert_eq!(
-        state.design.tiers.len(),
-        committed.tiers.len(),
-        "the source is a clone"
-    );
-}
-
-// --- keeping the provisional picture on screen ------------------------------------
-
-/// A solved tier at `mast` (the strategy is irrelevant to these tests).
-fn solved(mast: f64) -> SolvedTier {
-    SolvedTier {
-        mast,
-        strategy: SolveStrategy::ScaleReference,
-        detail: String::new(),
-    }
-}
-
-#[test]
-fn a_committed_frame_over_a_live_session_resubmits_and_never_the_other_way_round() {
-    let base = 7;
-    // The three generations a landed frame can carry: the session's base, another one
-    // (the editor moved on) and the provisional stamp.
-    assert_eq!(
-        landed_action(Some(base), false, base, base),
-        LandedAction::Resubmit,
-        "a committed frame of the session's own design replaced the provisional picture"
-    );
-    assert_eq!(
-        landed_action(Some(base), false, base + 1, base + 1),
-        LandedAction::Discard,
-        "the editor's generation moved: the session is stale whatever the frame is"
-    );
-    assert_eq!(
-        landed_action(Some(base), false, base + 1, PROVISIONAL_GENERATION),
-        LandedAction::Discard
-    );
-    for awaiting in [false, true] {
-        assert_eq!(
-            landed_action(Some(base), awaiting, base, PROVISIONAL_GENERATION),
-            LandedAction::Ignore,
-            "a provisional frame never asks for another replan (no ping-pong)"
-        );
-    }
-}
-
-#[test]
-fn a_provisional_replan_already_on_its_way_is_not_asked_for_twice() {
-    let base = 7;
-    assert_eq!(
-        landed_action(Some(base), true, base, base),
-        LandedAction::Ignore
-    );
-    // An older committed frame (a reproject can carry one): re-render, do not discard.
-    assert_eq!(
-        landed_action(Some(base), false, base, base - 1),
-        LandedAction::Resubmit
-    );
-}
-
-#[test]
-fn without_a_session_no_frame_asks_for_anything() {
-    for frame in [0, 7, PROVISIONAL_GENERATION] {
-        for awaiting in [false, true] {
-            assert_eq!(
-                landed_action(None, awaiting, 7, frame),
-                LandedAction::Ignore
-            );
+fn the_picture_draws_facets_in_the_solid_views_and_the_diagram() {
+    on_ui_thread(|| {
+        let ui = MainWindow::new().expect("the window is built");
+        let solid = ui.global::<SolidPreviewModel>();
+        let viewport = ui.global::<ViewportModel>();
+        for (mode, draws) in [
+            (0, true),
+            (1, false),
+            (2, true),
+            (3, true),
+            (4, false),
+            (5, true),
+        ] {
+            solid.set_view_mode(mode);
+            assert_eq!(solid.get_shows_facets(), draws, "mode {mode}");
+            // The editor's own design.
+            viewport.set_view_owner(1);
+            assert!(!viewport.get_view_only());
+            assert_eq!(view_offers_handles(&ui), draws, "mode {mode}");
+            // A library design.
+            viewport.set_view_owner(2);
+            assert!(viewport.get_view_only());
+            assert!(!view_offers_handles(&ui), "mode {mode}");
         }
-    }
+    });
 }
 
 #[test]
-fn the_provisional_replan_chains_its_own_masts_with_the_tier_dirty() {
-    let masts = [solved(0.4), solved(0.5), solved(0.6)];
-    // Once a provisional frame has landed: those masts, and only the provisional tier
-    // (the last one) is dirty, so the plan worker re-solves a subgraph.
-    let (last_solved, dirty) = replan_chain(Some(masts.as_slice()), 3, 2);
-    let chained: Vec<f64> = last_solved
-        .expect("aligned masts are chained")
-        .iter()
-        .map(|tier| tier.mast)
-        .collect();
-    assert_eq!(chained, vec![0.4, 0.5, 0.6]);
-    assert_eq!(dirty, BTreeSet::from([2]));
+fn no_handles_and_no_hint_where_no_facets_are_drawn() {
+    on_ui_thread(|| {
+        let stage = Stage::new("Diamond");
+        stage
+            .ui
+            .global::<PreferencesModel>()
+            .set_large_handles(true);
+        stage.select(2);
+        stage.land();
+        let model = stage.ui.global::<ManipulateModel>();
+        let land_redraw = || {
+            let generation = stage.ctx.state.borrow().current_generation();
+            on_frame_landed(&stage.ui, generation, false);
+        };
+        let hint = || model.get_hint_text().to_string();
+        assert!(model.get_handles_visible());
+        assert!(hint().starts_with("Crown Main selected."), "{}", hint());
+        let tip = (model.get_angle_tip_x(), model.get_angle_tip_y());
+        assert_eq!(model.invoke_handle_hit_test(tip.0, tip.1), 0);
 
-    // Before the first frame: a full solve, nothing dirty.
-    let (last_solved, dirty) = replan_chain(None, 3, 2);
-    assert!(last_solved.is_none());
-    assert!(dirty.is_empty());
+        stage.ui.global::<SolidPreviewModel>().set_view_mode(1);
+        stage
+            .ui
+            .global::<EditorModel>()
+            .set_selected_tier_index(3);
+        land_redraw();
+        assert!(!model.get_handles_visible());
+        assert_eq!(model.invoke_handle_hit_test(tip.0, tip.1), -1);
+        assert_eq!(hint(), "");
+
+        stage.ui.global::<SolidPreviewModel>().set_view_mode(0);
+        land_redraw();
+        assert!(model.get_handles_visible());
+        assert!(hint().starts_with("Upper Girdle selected."), "{}", hint());
+
+        stage.ui.global::<ViewportModel>().set_view_owner(2);
+        land_redraw();
+        assert!(!model.get_handles_visible());
+        assert_eq!(hint(), "");
+    });
 }
 
-#[test]
-fn masts_of_another_tier_count_are_never_chained() {
-    let masts = [solved(0.4), solved(0.5)];
-    let (last_solved, dirty) = replan_chain(Some(masts.as_slice()), 3, 2);
-    assert!(last_solved.is_none(), "a tier was added since those masts");
-    assert!(dirty.is_empty());
+// --- why there are no handles -----------------------------------------------------
+
+/// The reason the placement gives, checked against what a refresh then shows.
+fn refused(stage: &Stage, row: &str) -> Hidden {
+    let why = handles::place(&stage.ui, &stage.ctx).expect_err(row);
+    handles::refresh_handles(&stage.ui, &stage.ctx);
+    let model = stage.ui.global::<ManipulateModel>();
+    assert!(!model.get_handles_visible(), "{row}");
+    why
 }
 
-#[test]
-fn keep_is_refused_while_no_facet_touches_the_stone_and_allowed_after_the_depth_changed() {
-    // A fresh slice sits at the tangency mast: the plane exists but no facet is on
-    // the stone yet, so no plane of the tier has a centroid in the frame.
-    let tier_facets = [4, 5];
-    let tangent = [None; 6];
-    let at_zero_depth = surviving_facets(&tier_facets, &tangent, 6);
-    assert_eq!(at_zero_depth, Some(0));
-    assert!(
-        !keep_allowed(at_zero_depth),
-        "Keep would add a tier that cuts nothing"
-    );
-
-    // Dragging the depth handle inward makes both planes cut a facet.
-    let mut cut = [None; 6];
-    cut[4] = Some(Vec3::new(0.2, 0.3, 0.1));
-    cut[5] = Some(Vec3::new(-0.2, 0.3, 0.1));
-    let after_depth = surviving_facets(&tier_facets, &cut, 6);
-    assert_eq!(after_depth, Some(2));
-    assert!(keep_allowed(after_depth));
-
-    // A single surviving facet (the other still tangent) is enough to keep.
-    cut[5] = None;
-    assert!(keep_allowed(surviving_facets(&tier_facets, &cut, 6)));
+/// Pick mode is the first thing asked, also in a view without facets.
+fn pick_mode_hides_the_handles_first() {
+    let stage = Stage::of(brilliant_to_pick(), "Diamond");
+    stage.select(6);
+    stage.land();
+    stage.ui.global::<ManipulateModel>().set_pick_mode(true);
+    meet_pick::toggled(&stage.ui, &stage.ctx);
+    assert_eq!(refused(&stage, "pick mode"), Hidden::PickMode);
+    stage.ui.global::<SolidPreviewModel>().set_view_mode(1);
+    assert_eq!(refused(&stage, "pick mode, traced"), Hidden::PickMode);
 }
 
-#[test]
-fn keep_waits_for_the_picture_and_a_foreign_facet_id_space_counts_nothing() {
-    assert!(
-        !keep_allowed(None),
-        "no frame has described the provisional design yet"
-    );
-    // The frame's centroid table belongs to another design (a committed frame, or the
-    // Cut slider): its ids say nothing about this tier.
-    assert_eq!(surviving_facets(&[4], &[Some(Vec3::X); 5], 6), None);
-    // An id past the end has no centroid.
-    assert_eq!(surviving_facets(&[9], &[None, Some(Vec3::X)], 2), Some(0));
-}
+/// The rows that need another view or another frame; leaves the stage as it found it.
+fn views_and_frames_that_hide_the_handles(stage: &Stage) {
+    let preview = stage.ui.global::<SolidPreviewModel>();
+    preview.set_view_mode(1);
+    assert_eq!(refused(stage, "traced view"), Hidden::NoFacetsInView);
+    preview.set_view_mode(0);
 
-#[test]
-fn the_cut_slider_hides_a_provisional_tier_it_stops_short_of() {
-    assert!(!cut_hides_tier(-1, 5), "-1 shows the whole design");
-    assert!(
-        cut_hides_tier(4, 5),
-        "through tier 4 ends before the tier at index 5"
-    );
-    assert!(!cut_hides_tier(5, 5), "through tier 5 includes it");
-    assert!(!cut_hides_tier(9, 5));
-}
+    let held = stage.ctx.geometry.lock().expect("not poisoned").take();
+    assert_eq!(refused(stage, "no geometry"), Hidden::NoFrame);
+    *stage.ctx.geometry.lock().expect("not poisoned") = held;
 
-#[test]
-fn the_rough_hides_every_tier_including_the_first() {
-    // The Cut slider's -2 is the rough alone: no tier is on the stone, so the Slice hint
-    // must appear whichever tier the provisional one is.
-    assert!(cut_hides_tier(-2, 0), "not even the first tier is cut yet");
-    assert!(cut_hides_tier(-2, 5));
-    assert!(cut_hides_tier(-2, 99));
-    assert!(!cut_hides_tier(0, 0), "through tier 0 includes tier 0");
-}
-
-/// A tier pinned by a scale reference, so a design of them solves without the solver.
-fn pinned_tier(name: &str, angle_deg: f64, mast: f64) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: vec![0.0],
-        constraint: MeetConstraint::ScaleReference(mast),
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
-    }
-}
-
-#[test]
-fn the_expected_plane_count_follows_the_cut_the_slider_has() {
-    let design = Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta {
-            gear_teeth: 96,
-            ..ScheduleMeta::default()
-        },
-        vec![
-            pinned_tier("C1", 30.0, 0.6),
-            pinned_tier("C2", 40.0, 0.7),
-            pinned_tier("P1", -40.0, 0.6),
-        ],
-    );
-    let masts = design.solve().expect("every tier is pinned");
-    let preform = design.preform.planes().len();
-    let count = |steps| expected_plane_count(&design, &masts, steps);
-
-    assert_eq!(count(None), design.planes_from_solved(&masts).len());
-    assert_eq!(count(Some(0)), preform, "the rough has no tier");
-    assert_eq!(count(Some(1)), preform + 1);
-    assert_eq!(count(Some(2)), preform + 2);
+    preview.set_view_mode(3);
     assert_eq!(
-        count(Some(3)),
-        count(None),
-        "the last step is the whole stone"
+        refused(stage, "3D frame in the Diagram"),
+        Hidden::FrameOfOtherView
     );
-    assert_eq!(count(Some(40)), count(None), "past the last step too");
+    stage.replan();
+    stage.land();
+    preview.set_view_mode(0);
+    assert_eq!(
+        refused(stage, "Diagram frame in 3D"),
+        Hidden::FrameOfOtherView
+    );
+    stage.replan();
+    stage.land();
+    assert!(handles::place(&stage.ui, &stage.ctx).is_ok());
 }
 
 #[test]
-fn the_expected_plane_count_of_a_concave_design_never_exceeds_the_finished_stone() {
-    // With concave tiers the slider walks the cutting order, so the shown flat tiers are
-    // not a prefix of the stored ones; the count still has to be the drawn planes'.
-    let design = Design::concave_fixture();
-    let masts = design.solve().expect("the fixture solves");
-    let finished = expected_plane_count(&design, &masts, None);
-    assert_eq!(finished, design.planes_from_solved(&masts).len());
-    let preform = design.preform.planes().len();
-    assert_eq!(expected_plane_count(&design, &masts, Some(0)), preform);
+fn the_placement_says_why_there_are_no_handles() {
+    on_ui_thread(|| {
+        pick_mode_hides_the_handles_first();
 
-    let steps = design.preview_step_count();
-    let mut previous = preform;
-    for cut in 1..steps {
-        let count = expected_plane_count(&design, &masts, Some(cut));
-        assert!(
-            count >= previous && count <= finished,
-            "step {cut}: {count} planes after {previous}, {finished} when finished"
+        let stage = Stage::new("Diamond");
+        stage.select(2);
+        stage.land();
+        assert!(handles::place(&stage.ui, &stage.ctx).is_ok());
+        views_and_frames_that_hide_the_handles(&stage);
+
+        let model = stage.ui.global::<ManipulateModel>();
+        let editor = stage.ui.global::<EditorModel>();
+        model.set_slice_mode(true);
+        assert_eq!(refused(&stage, "no slice"), Hidden::SliceWithoutFacet);
+        model.set_slice_mode(false);
+
+        editor.set_selected_tier_index(-1);
+        assert_eq!(refused(&stage, "no tier"), Hidden::NothingSelected);
+        editor.set_selected_tier_index(2);
+
+        let borrowed = stage.ctx.state.borrow_mut();
+        assert_eq!(refused(&stage, "state in use"), Hidden::EditorBusy);
+        drop(borrowed);
+
+        let solved = stage.ctx.solid_last_solved.lock().expect("not poisoned").take();
+        assert_eq!(refused(&stage, "no masts"), Hidden::MastsOfOtherDesign);
+        *stage.ctx.solid_last_solved.lock().expect("not poisoned") = solved;
+
+        editor.set_selected_tier_index(7);
+        assert_eq!(refused(&stage, "the culet"), Hidden::NoFacetToHold);
+        editor.set_selected_tier_index(2);
+
+        crate::gui::solid_preview::facet_selection::note_drawn_held_over(true);
+        assert_eq!(refused(&stage, "held over"), Hidden::NoFacetToHold);
+        crate::gui::solid_preview::facet_selection::note_drawn_held_over(false);
+
+        handles::refresh_handles(&stage.ui, &stage.ctx);
+        assert!(model.get_handles_visible());
+    });
+}
+
+/// The Diagram frame on screen, or the 3D one before it.
+fn frame_of(stage: &Stage) -> crate::gui::solid_preview::preview_state::FrameGeometry {
+    let held = stage.ctx.geometry.lock().expect("not poisoned").clone();
+    held.expect("a frame has landed")
+}
+
+#[test]
+fn the_diagram_names_its_own_reasons() {
+    on_ui_thread(|| {
+        {
+            let stage = Stage::new("Diamond");
+            stage.select(2);
+            stage.land();
+            let three_d = frame_of(&stage);
+            stage.ui.global::<SolidPreviewModel>().set_view_mode(3);
+            stage.replan();
+            stage.land();
+            let drawn = frame_of(&stage);
+            let place = |frame| diagram::place(&stage.ui, &stage.ctx, frame);
+            assert!(place(&drawn).is_ok());
+            assert_eq!(place(&three_d).err(), Some(Hidden::FrameOfOtherView));
+            stage
+                .ui
+                .global::<EditorModel>()
+                .set_selected_tier_index(-1);
+            assert_eq!(place(&drawn).err(), Some(Hidden::NothingSelected));
+        }
+
+        let stage = Stage::new("Diamond");
+        let model = stage.ui.global::<ManipulateModel>();
+        model.set_slice_mode(true);
+        model.invoke_slice_begin(160.0, 150.0);
+        model.invoke_slice_end(480.0, 170.0);
+        assert!(model.get_provisional_active());
+        stage.ui.global::<SolidPreviewModel>().set_view_mode(3);
+        stage.replan();
+        stage.land();
+        let frame = frame_of(&stage);
+        assert_eq!(
+            diagram::place(&stage.ui, &stage.ctx, &frame).err(),
+            Some(Hidden::SliceInDiagram)
         );
-        previous = count;
-    }
-    assert_eq!(expected_plane_count(&design, &masts, Some(steps)), finished);
+    });
 }
 
-#[test]
-fn moving_the_cut_slider_invalidates_the_planes_a_slice_was_drawn_with() {
-    assert!(!cut_moved(None, None), "the finished stone stays finished");
-    assert!(
-        !cut_moved(Some(3), Some(3)),
-        "the same step is the same stone"
-    );
-    assert!(
-        cut_moved(None, Some(3)),
-        "cutting back from the finished stone"
-    );
-    assert!(cut_moved(Some(3), None), "back to the finished stone");
-    assert!(cut_moved(Some(3), Some(4)));
-    assert!(cut_moved(Some(0), Some(3)), "off the rough");
-}
-
-#[test]
-fn a_turn_never_falls_back_to_no_turn_however_large_it_is() {
-    assert_eq!(wheel_turn(0, 96), None);
-    assert_eq!(wheel_turn(96, 96), None, "a whole revolution moves nothing");
-    assert_eq!(wheel_turn(-192, 96), None);
-    assert_eq!(wheel_turn(1, 96), Some(1));
-    assert_eq!(wheel_turn(-1, 96), Some(95));
-    assert_eq!(wheel_turn(97, 96), Some(1));
-    // Beyond an i32: reduced modulo the wheel instead of dropped.
-    let far = i64::from(i32::MAX) + 5;
-    assert_eq!(
-        wheel_turn(far, 96),
-        Some(u32::try_from(far % 96).expect("fits"))
-    );
-    assert_eq!(wheel_turn(i64::MAX, 96), Some(31));
-    assert_eq!(wheel_turn(i64::MIN, 96), Some(64));
-    assert_eq!(wheel_turn(5, 0), None, "a wheel with no teeth cannot turn");
-}
+mod gesture;
+mod picture;
+mod release;
+pub(super) mod stage;

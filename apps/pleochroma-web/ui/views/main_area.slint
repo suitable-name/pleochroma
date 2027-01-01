@@ -1,25 +1,65 @@
 import { EmptyState } from "../components/empty_state.slint";
 import { AppModel } from "../models/app_model.slint";
+import { PathsModel, PathsMetrics } from "../editor/paths_model.slint";
+import { PathsGallery } from "../editor/paths_gallery.slint";
+import { CompareModel } from "../models/compare_model.slint";
+import { OptimizerComparePane } from "../editor/optimizer_compare_pane.slint";
 import { RenderView } from "render.slint";
 import { SolidView } from "solid.slint";
 import { DiagramView } from "diagram.slint";
 
 // The main area: the empty state until a design is loaded, then the view the
 // header's Render / Solid / Diagram tab selects. Every view fills it.
+//
+// While the Optimize tab's comparison is open (`CompareModel.optimizer-inline-open`) the
+// `OptimizerComparePane` takes the place of every view and of the Design Paths gallery;
+// Close returns to the view the tab selected.
+//
+// Over it the Design Paths gallery (`PathsGallery`) covers only this area, never
+// the design dock: from `PathsMetrics.split_min` wide the gallery splits, the
+// view keeping the left `view_w`, below that it covers the view, and while a
+// preview shows below the split width the view stands alone under the preview
+// bar (`bar_h` tall at the top).
 export component MainArea inherits Rectangle {
+    property <bool> gallery-open: AppModel.has-design && PathsModel.gallery-open;
+    property <bool> beside: root.gallery-open && root.width >= PathsMetrics.split_min;
+    property <bool> alone: root.gallery-open && !root.beside && PathsModel.preview_alone && PathsModel.previewed >= 0;
+    property <length> view-w: root.beside ? Math.clamp(root.width / 3, PathsMetrics.view_min, PathsMetrics.view_max) : root.width;
+    property <length> bar-h: root.alone ? PathsMetrics.bar_height + PathsMetrics.gap : 0px;
+    property <bool> inline-compare: AppModel.has-design && CompareModel.optimizer-inline-open;
+    changed inline-compare => { CompareModel.inline-visibility-changed(); }
+
     if !AppModel.has-design: EmptyState {
         width: 100%;
         height: 100%;
     }
-    if AppModel.has-design && AppModel.view-tab == 0: RenderView {
+    if !root.inline-compare && AppModel.has-design && AppModel.view-tab == 0: render-view := RenderView {
+        x: 0px;
+        y: root.bar-h;
+        width: root.view-w;
+        height: root.height - root.bar-h;
+    }
+    if !root.inline-compare && AppModel.has-design && AppModel.view-tab == 1: solid-view := SolidView {
+        x: 0px;
+        y: root.bar-h;
+        width: root.view-w;
+        height: root.height - root.bar-h;
+    }
+    if !root.inline-compare && AppModel.has-design && AppModel.view-tab == 2: DiagramView {
+        x: 0px;
+        y: root.bar-h;
+        width: root.view-w;
+        height: root.height - root.bar-h;
+    }
+    if root.gallery-open && !root.inline-compare: PathsGallery {
+        x: 0px;
+        y: 0px;
         width: 100%;
         height: 100%;
     }
-    if AppModel.has-design && AppModel.view-tab == 1: SolidView {
-        width: 100%;
-        height: 100%;
-    }
-    if AppModel.has-design && AppModel.view-tab == 2: DiagramView {
+    if root.inline-compare: OptimizerComparePane {
+        x: 0px;
+        y: 0px;
         width: 100%;
         height: 100%;
     }

@@ -1,37 +1,38 @@
 //! Per-chunk GPU dispatch of the frame renderer.
 //!
-//! It holds `encode_and_dispatch` (the blocking self-test path shared with
+//! It holds `encode_and_dispatch_with_tables` (the blocking self-test path shared with
 //! `estimator_check::dispatch_transport`), [`GpuFrameRenderer::dispatch_chunk`]'s pipelined
 //! production dispatch through either kernel shape (the megakernel, or the wavefront for
 //! [`super::GpuPipelineKind::Wavefront`]), and the pure chunk-sizing arithmetic
 //! ([`chunk_pixels_for`], [`GpuFrameRenderer::next_chunk_pixels`], [`environment_params`]).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
+#[cfg(any(test, feature = "gpu-self-test", not(target_arch = "wasm32")))]
+use crate::renderer::gpu::compute;
+#[cfg(any(test, feature = "gpu-self-test"))]
+use crate::renderer::gpu::self_check_error::{InCheck, SelfCheck};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::renderer::gpu::timing::{self, Slot};
 use crate::{
     optics::raytracer::{EnvironmentSource, head_shadow_cosines, illuminant_temperature_k},
-    renderer::{
-        buffers::{GpuTransportParams, GpuWavefrontParams, transport_env_mode},
-        gpu::{
-            compute,
-            timing::{self, Slot},
-        },
-    },
+    renderer::buffers::{GpuTransportParams, transport_env_mode},
 };
 
 #[cfg(any(test, feature = "gpu-self-test"))]
-use super::bind_groups::{TransportDispatchArgs, build_bind_group};
+use super::bind_groups::{TransportDispatchArgs, build_bind_group_with_tables};
+#[cfg(not(target_arch = "wasm32"))]
 use super::{
-    CHUNK_TIMING_EMA_ALPHA, ChunkFrameState, ChunkSlotResources, FIRST_DISPATCH_MAX_TUPLES,
-    FLOATS_PER_TUPLE, GpuPipelineKind, MAX_WORKGROUPS_PER_DIMENSION, MIN_CHUNK_BYTES, PendingChunk,
-    TARGET_CHUNK_MS, WORKGROUP_SIZE,
-    bind_groups::{
-        WavefrontPipelines, WavefrontRoundBindGroups, build_chunk_bind_group,
-        build_wavefront_round_bind_groups, exclusive_prefix_sum, wavefront_generate_bindings,
-    },
-    readback::copy_to_existing_staging,
-    renderer::GpuFrameRenderer,
-    scene_buffers::{FrameSceneBuffers, TransportOutputs, WavefrontRayBuffers},
+    CHUNK_TIMING_EMA_ALPHA, ChunkSlotResources, FrameDispatch, FramePath, GpuPipelineKind,
+    PendingChunk,
+    bind_groups::build_chunk_bind_group,
+    readback::{PIXEL_OUTPUT_FLOATS, copy_to_existing_staging},
+    scene_buffers::{FrameSceneBuffers, TransportOutputs},
+};
+use super::{
+    ChunkFrameState, FIRST_DISPATCH_MAX_TUPLES, FLOATS_PER_TUPLE, MAX_WORKGROUPS_PER_DIMENSION,
+    MIN_CHUNK_BYTES, TARGET_CHUNK_MS, WORKGROUP_SIZE, renderer::GpuFrameRenderer,
 };
 
 /// A chunk's pixel, tuple or workgroup-thread count as the `u32` the shaders and dispatch
@@ -43,6 +44,7 @@ pub(super) fn count_u32(count: usize) -> u32 {
 
 /// The chunk-timing estimate after a chunk that took `measured` ns per ray tuple: the first
 /// measurement as it is, then an exponential moving average ([`CHUNK_TIMING_EMA_ALPHA`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn blend_ns_per_tuple(previous: Option<f64>, measured: f64) -> f64 {
     previous.map_or(measured, |prev| {
         CHUNK_TIMING_EMA_ALPHA.mul_add(measured - prev, prev)
@@ -62,27 +64,70 @@ pub(super) fn workgroups_for_u32(count: u32) -> u32 {
     count.div_ceil(count_u32(WORKGROUP_SIZE))
 }
 
+/// The clock of the blocking chunk path, which times chunks and waits on the device.
+///
+/// A browser has no `std::time::Instant` (reading it panics) and cannot block on the device, so
+/// there the blocking path declines instead of running: `GpuFrameRenderer::accumulate_async`
+/// is the browser's entry point. This is the one place the frame code reads the clock.
+///
+/// # Errors
+///
+/// [`super::GpuFrameError::LivePassUnavailable`] on wasm32.
+///
+/// Native only: the web build runs no blocking chunk path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn sync_clock() -> Result<Instant, super::GpuFrameError> {
+    if cfg!(target_arch = "wasm32") {
+        return Err(super::GpuFrameError::LivePassUnavailable(
+            "the blocking frame path cannot run in a browser; use accumulate_async".to_owned(),
+        ));
+    }
+    Ok(Instant::now())
+}
+
+/// `groups` as one dispatch dimension, or `None` past [`MAX_WORKGROUPS_PER_DIMENSION`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn workgroups_within_limit(groups: usize) -> Option<u32> {
+    u32::try_from(groups)
+        .ok()
+        .filter(|_| groups <= MAX_WORKGROUPS_PER_DIMENSION)
+}
+
 /// Workgroups of [`WORKGROUP_SIZE`] threads covering `count` items.
 pub(super) fn workgroups_for(count: usize) -> u32 {
     workgroups_for_u32(count_u32(count))
 }
 
 /// Uploads the scene inputs, binds every buffer, and dispatches `transport_main` over
-/// `total_tuples` threads, then BLOCKS until it finishes.
+/// `total_tuples` threads, then BLOCKS until it finishes, with the optics lookup table buffer
+/// `tables` bound for a pipeline built from the table variant (`None` for every other).
 ///
 /// The blocking megakernel dispatch used by `estimator_check::dispatch_transport` and the
 /// other self-tests in `renderer::gpu`, so their equivalence checks run the exact binding code
 /// the renderer ships. [`GpuFrameRenderer::dispatch_chunk`]'s pipelined path uses
 /// [`build_chunk_bind_group`] instead. Present in the unit tests and with the `gpu-self-test`
 /// feature.
+///
+/// # Errors
+///
+/// A [`crate::renderer::gpu::self_check_error::SelfCheckError`] naming `frame::encode_and_dispatch`
+/// when the dispatch is refused, times out or the device fails.
+///
+/// # Panics
+///
+/// When `total_tuples` exceeds the output capacity (a misuse of the API).
 #[cfg(any(test, feature = "gpu-self-test"))]
-pub fn encode_and_dispatch(args: &TransportDispatchArgs<'_>, total_tuples: usize) {
+pub fn encode_and_dispatch_with_tables(
+    args: &TransportDispatchArgs<'_>,
+    tables: Option<&wgpu::Buffer>,
+    total_tuples: usize,
+) -> SelfCheck<()> {
     assert!(
         total_tuples <= args.outputs.capacity,
         "dispatch of {total_tuples} tuples exceeds output capacity {}",
         args.outputs.capacity
     );
-    let bind_group = build_bind_group(args);
+    let bind_group = build_bind_group_with_tables(args, tables);
     let workgroups = workgroups_for(total_tuples);
     compute::dispatch_and_wait_for(
         &args.ctx.device,
@@ -91,44 +136,130 @@ pub fn encode_and_dispatch(args: &TransportDispatchArgs<'_>, total_tuples: usize
         &bind_group,
         (workgroups, 1, 1),
         compute::SELF_TEST_WAIT_TIMEOUT,
-    );
+    )
+    .in_check("frame::encode_and_dispatch")
 }
 
 /// Builds one chunk's `GpuTransportParams`, split out of [`GpuFrameRenderer::dispatch_chunk`]
 /// to keep that method under clippy's function-length limit. The caller writes the result into
 /// the chunk slot's persistent uniform buffer. The estimator is the frame's
 /// (`state.estimator`), as far as `GpuTransportParams::with_estimator` allows.
-pub(super) fn build_chunk_params(
+pub(in crate::renderer::gpu) fn build_chunk_params(
     state: &ChunkFrameState<'_>,
     first_pixel: usize,
     pixels_this_chunk: usize,
 ) -> GpuTransportParams {
+    frame_params(
+        &FrameParamInputs {
+            environment: state.scene.environment,
+            env: (
+                state.env_mode,
+                state.temp_k,
+                state.spot_mult,
+                state.exposure,
+                state.light_yaw,
+                state.light_pitch,
+                state.use_d65,
+                state.studio_model,
+                state.backdrop,
+            ),
+            white_balance: state.white_balance,
+            max_bounces: crate::renderer::scene_admission::effective_bounces(
+                state.scene.max_bounces,
+            ),
+            sample_offset: state.sample_offset,
+            tool_count: state.tool_count,
+            estimator: state.estimator,
+            ideal_surface: state.ideal_surface,
+        },
+        first_pixel,
+        pixels_this_chunk,
+    )
+}
+
+/// The per-frame values [`frame_params`] reads: what `ChunkFrameState` holds of them, without
+/// the scene and the buffers, so a self-test that has no frame state builds the same parameters.
+#[derive(Clone, Copy)]
+pub struct FrameParamInputs<'a> {
+    /// The frame's environment: its tent, HDR map, surface glare and head shadow ride in the
+    /// parameters.
+    pub(crate) environment: EnvironmentSource<'a>,
+    /// [`environment_params`] of `environment`.
+    pub(crate) env: EnvironmentParams,
+    /// The white balance of the environment.
+    pub(crate) white_balance: glam::Vec3,
+    /// The bounce count the scene asks for; the builder limits it to the tracer maximum.
+    pub(crate) max_bounces: u32,
+    /// The absolute index of the first sample.
+    pub(crate) sample_offset: u32,
+    /// Tool records in the `planes` binding.
+    pub(crate) tool_count: u32,
+    /// The estimator the frame asks for.
+    pub(crate) estimator: crate::optics::raytracer::Estimator,
+    /// Whether the frame's surface scene is ideal.
+    pub(crate) ideal_surface: bool,
+}
+
+#[cfg(any(test, feature = "gpu-self-test"))]
+impl<'a> FrameParamInputs<'a> {
+    /// The inputs of a self-test frame over `environment`: no tools, the branching estimator and
+    /// the environment's own light, the rest as the caller gives it.
+    pub(crate) const fn for_check(
+        environment: EnvironmentSource<'a>,
+        white_balance: glam::Vec3,
+        max_bounces: u32,
+        sample_offset: u32,
+    ) -> Self {
+        Self {
+            environment,
+            env: environment_params(environment),
+            white_balance,
+            max_bounces,
+            sample_offset,
+            tool_count: 0,
+            estimator: crate::optics::raytracer::Estimator::Branching,
+            ideal_surface: false,
+        }
+    }
+}
+
+/// The transport parameters of the chunk `first_pixel..first_pixel + pixels` of a frame, with
+/// the debug buffers off. Production chunks and the Tier 3 comparisons both build them here, so
+/// a field the production path sets is set for the checks too.
+pub fn frame_params(
+    inputs: &FrameParamInputs<'_>,
+    first_pixel: usize,
+    pixels: usize,
+) -> GpuTransportParams {
+    let (env_mode, temp_k, spot_mult, exposure, light_yaw, light_pitch, use_d65, model, backdrop) =
+        inputs.env;
     GpuTransportParams::new(
-        count_u32(pixels_this_chunk),
-        state.scene.max_bounces,
-        state.sample_offset,
-        state.env_mode,
+        count_u32(pixels),
+        inputs.max_bounces,
+        inputs.sample_offset,
+        env_mode,
         0.0,
-        state.temp_k,
-        state.spot_mult,
-        state.exposure,
-        state.light_yaw,
-        state.light_pitch,
-        state.white_balance.to_array(),
+        crate::renderer::buffers::StudioLight::new(
+            temp_k,
+            spot_mult,
+            exposure,
+            light_yaw,
+            light_pitch,
+        ),
+        inputs.white_balance.to_array(),
     )
     .with_pixel_offset(count_u32(first_pixel))
-    .with_tool_count(state.tool_count)
+    .with_tool_count(inputs.tool_count)
     .with_debug_buffers_disabled()
-    .with_studio_use_d65(state.use_d65)
-    .with_studio_model(state.studio_model)
-    .with_tent_of(state.scene.environment)
-    .with_hdr_of(state.scene.environment)
-    .with_backdrop(state.backdrop)
-    .with_surface_glare(state.scene.environment.surface_glare())
-    .with_head_shadow(head_shadow_cosines(
-        state.scene.environment.head_shadow_deg(),
-    ))
-    .with_estimator(state.estimator, state.ideal_surface)
+    .with_studio_use_d65(use_d65)
+    .with_studio_model(model)
+    .with_tent_of(inputs.environment)
+    .with_sky_axis_of(inputs.environment)
+    .with_hdr_of(inputs.environment)
+    .with_backdrop(backdrop)
+    .with_surface_glare(inputs.environment.surface_glare())
+    .with_head_shadow(head_shadow_cosines(inputs.environment.head_shadow_deg()))
+    .with_estimator(inputs.estimator, inputs.ideal_surface)
 }
 
 impl GpuFrameRenderer {
@@ -152,6 +283,9 @@ impl GpuFrameRenderer {
     ///
     /// Called once per chunk by `run_turn_chunks`. `state` bundles the per-frame constants
     /// (see [`ChunkFrameState`]).
+    ///
+    /// Native only: the web build dispatches through `accumulate_async`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn dispatch_chunk(
         &self,
         state: &ChunkFrameState<'_>,
@@ -160,6 +294,25 @@ impl GpuFrameRenderer {
         pixels_this_chunk: usize,
         chunk_index: usize,
     ) -> Result<PendingChunk, super::GpuFrameError> {
+        self.dispatch_chunk_with_observation::<false>(
+            state,
+            frame_buffers,
+            first_pixel,
+            pixels_this_chunk,
+            chunk_index,
+        )
+        .map(|(pending, _)| pending)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn dispatch_chunk_with_observation<const OBSERVE: bool>(
+        &self,
+        state: &ChunkFrameState<'_>,
+        frame_buffers: &FrameSceneBuffers,
+        first_pixel: usize,
+        pixels_this_chunk: usize,
+        chunk_index: usize,
+    ) -> Result<(PendingChunk, Option<FrameDispatch>), super::GpuFrameError> {
         self.check_device_error()?;
         #[cfg(any(test, feature = "gpu-self-test"))]
         self.chunks_dispatched
@@ -187,8 +340,9 @@ impl GpuFrameRenderer {
             .write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
         mark.lap(Slot::ParamsWrite);
 
-        let submitted_at = Instant::now();
-        self.dispatch_transport(state, frame_buffers, params_buf, outputs, tuples)?;
+        let submitted_at = sync_clock()?;
+        let path =
+            self.dispatch_transport::<OBSERVE>(state, frame_buffers, params_buf, outputs, tuples)?;
         // GPU-side sample reduction (see "Why a second dispatch" in this function's doc). It
         // reads outputs.xyz(), written by the dispatch above, and writes pixel_output.buffer.
         // No barrier is needed: wgpu runs queue submissions in order. Split out to keep this
@@ -202,20 +356,23 @@ impl GpuFrameRenderer {
         )?;
 
         self.check_device_error()?;
-        let copy_index = copy_to_existing_staging::<f32>(
+        let copy = copy_to_existing_staging::<f32>(
             &self.ctx.device,
             &self.ctx.queue,
             &pixel_output.buffer,
             staging_buffer,
-            pixels_this_chunk * 3,
+            pixels_this_chunk * PIXEL_OUTPUT_FLOATS,
         );
+        #[cfg(test)]
+        let copy = self.faulted(super::failure::FaultedExit::Copy, copy);
+        let copy_index = copy.map_err(|e| self.operation_failed(&e))?;
         self.check_device_error()?;
         let mut mark = timing::Mark::now();
         let rx = compute::begin_map_read(staging_buffer);
         mark.lap(Slot::MapBegin);
         total_mark.lap(Slot::DispatchTotal);
 
-        Ok(PendingChunk {
+        let pending = PendingChunk {
             staging_slot,
             copy_index,
             rx,
@@ -224,31 +381,55 @@ impl GpuFrameRenderer {
             submitted_at,
             workload_key: self.last_scene_key,
             timing_owner: self.timing_owner,
-            timing: timing::take_dispatch(chunk_index, pixels_this_chunk, tuples),
-        })
+            timing: timing::take_dispatch(
+                self.pass_timing.as_ref(),
+                chunk_index,
+                pixels_this_chunk,
+                tuples,
+            ),
+        };
+        let observed = path.map(|path| FrameDispatch {
+            path,
+            estimator: params.estimator(),
+            pipeline_class: state.pipeline_class,
+            tuples,
+        });
+        Ok((pending, observed))
     }
 
     /// Submit transport only, stopping before reduction/copy on a rejected operation.
-    fn dispatch_transport(
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dispatch_transport<const OBSERVE: bool>(
         &self,
         state: &ChunkFrameState<'_>,
         frame_buffers: &FrameSceneBuffers,
         params_buf: &wgpu::Buffer,
         outputs: &TransportOutputs,
         tuples: usize,
-    ) -> Result<(), super::GpuFrameError> {
+    ) -> Result<Option<FramePath>, super::GpuFrameError> {
         self.check_device_error()?;
         // The sorted wavefront (`super::sorted`), when its switch is on and `ensure_sorted`
         // prepared this chunk; it comes before the staged megakernel.
         if let Some(plan) = self.sorted_plan_for(state, tuples) {
-            self.dispatch_sorted(state, frame_buffers, params_buf, outputs, &plan);
-            return self.check_device_error();
+            self.dispatch_sorted(state, frame_buffers, params_buf, outputs, &plan)?;
+            self.check_device_error()?;
+            return Ok(OBSERVE.then_some(FramePath::Sorted));
         }
         // The staged megakernel (`super::staged`), when the switch, the class and the device
         // allow it and `ensure_staged` prepared this turn; every other chunk is unchanged.
         if let Some(plan) = self.staged_plan_for(state, tuples) {
-            self.dispatch_staged(state, frame_buffers, params_buf, outputs, tuples, &plan);
-            return self.check_device_error();
+            self.dispatch_staged(state, frame_buffers, params_buf, outputs, tuples, &plan)?;
+            self.check_device_error()?;
+            return Ok(OBSERVE.then(|| {
+                let cap =
+                    crate::renderer::scene_admission::effective_bounces(state.scene.max_bounces);
+                FramePath::Staged(
+                    plan.params
+                        .iter()
+                        .map(|stage| stage.end_bounce.min(cap))
+                        .collect(),
+                )
+            }));
         }
         match self.pipeline_kind {
             GpuPipelineKind::Megakernel => {
@@ -269,16 +450,19 @@ impl GpuFrameRenderer {
                 mark.lap(Slot::TransportBind);
                 self.check_device_error()?;
                 let mut mark = timing::Mark::now();
-                let _ = compute::dispatch_with(
+                // The reduction and the copy after it are what the chunk waits on.
+                compute::dispatch_with(
                     &self.ctx.device,
                     &self.ctx.queue,
                     pipeline,
                     &bind_group,
                     (workgroups_for(tuples), 1, 1),
                     || mark.lap(Slot::TransportEncode),
-                );
+                )
+                .map_err(|e| self.operation_failed(&e))?;
                 mark.lap(Slot::TransportSubmit);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             GpuPipelineKind::Wavefront => self.dispatch_chunk_wavefront(
                 state,
                 frame_buffers,
@@ -287,263 +471,21 @@ impl GpuFrameRenderer {
                 outputs,
                 tuples,
             )?,
-        }
-        self.check_device_error()
-    }
-
-    /// Runs one chunk through the wavefront pipeline instead of the megakernel.
-    ///
-    /// `wavefront_generate` runs first, then `wavefront_bounce` and the compaction kernels once
-    /// per bounce round until every ray has died or `state.scene.max_bounces` rounds have run.
-    /// `wavefront_finalize_survivors` handles whatever remains. Fills `outputs.xyz()` as the
-    /// megakernel would for the same chunk.
-    ///
-    /// Allocates new ray-state buffers on every call, sized to `tuples`, unlike the persistent
-    /// `outputs` and staging buffers. The wavefront pipeline is opt-in, so it skips the
-    /// megakernel's persistent growth and double buffering.
-    ///
-    /// Each bounce round reads the compaction block counts back to the CPU, a synchronous
-    /// stall. An order-preserving compaction was kept anyway (see `wavefront_compact_scan` in
-    /// `wavefront_transport.wgsl`). This stall, and the lack of overlap with `dispatch_chunk`'s
-    /// pipeline, are why the wavefront stays opt-in.
-    ///
-    /// # Errors
-    ///
-    /// [`super::GpuFrameError::DeviceLost`] when a round's wait or readback fails or times out;
-    /// [`super::GpuFrameError::Declined`] when the device rejected a submission.
-    fn dispatch_chunk_wavefront(
-        &self,
-        state: &ChunkFrameState<'_>,
-        frame_buffers: &FrameSceneBuffers,
-        params_buf: &wgpu::Buffer,
-        planes_len: usize,
-        outputs: &TransportOutputs,
-        tuples: usize,
-    ) -> Result<(), super::GpuFrameError> {
-        let pipelines = self
-            .wavefront_pipelines
-            .get(&state.pipeline_class)
-            .expect("scene preparation must build the matching wavefront pipelines");
-        let device = &self.ctx.device;
-        let queue = &self.ctx.queue;
-
-        let rays = WavefrontRayBuffers::new(device, tuples);
-        let wf_params_buf = compute::upload(
-            device,
-            "wavefront params",
-            &[GpuWavefrontParams {
-                chunk_rays: count_u32(tuples),
-                active_count: count_u32(tuples),
-                bounce: 0,
-                workgroup_count: workgroups_for(tuples),
-            }],
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
-
-        // 1. wavefront_generate -- see `wavefront_transport.wgsl`'s header comment,
-        // kernel sequence step 1. Needs only `camera`/`params` from the shared scene
-        // bindings (camera-ray generation) plus its own ray-state/active-list buffers.
-        let generate_bind_group = compute::bind_buffers(
-            device,
-            "wavefront generate bind group",
-            &pipelines.generate,
-            &wavefront_generate_bindings(&frame_buffers.camera, params_buf, &wf_params_buf, &rays),
-        );
-        let generate_workgroups = workgroups_for(tuples);
-        let _ = compute::dispatch(
-            device,
-            queue,
-            &pipelines.generate,
-            &generate_bind_group,
-            (generate_workgroups, 1, 1),
-        );
-
-        let bind_groups = build_wavefront_round_bind_groups(
-            device,
-            pipelines,
-            frame_buffers,
-            params_buf,
-            planes_len,
-            outputs,
-            &wf_params_buf,
-            &rays,
-        );
-
-        // 2-4. Bounce rounds: dispatch, order-preserving compact, repeat -- see
-        // `wavefront_transport.wgsl`'s header comment, kernel sequence steps 2-4.
-        let (active_count, bounce) = self.run_wavefront_bounce_rounds(
-            pipelines,
-            state.scene.max_bounces,
-            count_u32(tuples),
-            &rays,
-            &wf_params_buf,
-            &bind_groups,
-        )?;
-
-        // 5. wavefront_finalize_survivors -- see `wavefront_transport.wgsl`'s header
-        // comment, kernel sequence step 5. Only reached when the bounce budget ran out
-        // with rays still alive, not when every ray already died (those are finalized
-        // inside `wavefront_bounce` itself, above).
-        if active_count > 0 {
-            queue.write_buffer(
-                &wf_params_buf,
-                0,
-                bytemuck::bytes_of(&GpuWavefrontParams {
-                    chunk_rays: count_u32(tuples),
-                    active_count,
-                    bounce,
-                    workgroup_count: workgroups_for_u32(active_count),
-                }),
-            );
-            let finalize_workgroups = workgroups_for_u32(active_count);
-            let _ = compute::dispatch(
-                device,
-                queue,
-                &pipelines.finalize_survivors,
-                &bind_groups.finalize,
-                (finalize_workgroups, 1, 1),
-            );
-        }
-        self.check_device_error()
-    }
-
-    /// Submits one kernel of a bounce round and waits, bounded by
-    /// [`compute::GPU_WAIT_TIMEOUT`], until it has finished.
-    ///
-    /// # Errors
-    ///
-    /// [`super::GpuFrameError::DeviceLost`] when the wait fails or times out;
-    /// [`super::GpuFrameError::Declined`] when the device rejected the submission.
-    fn dispatch_round_and_wait(
-        &self,
-        pipeline: &wgpu::ComputePipeline,
-        bind_group: &wgpu::BindGroup,
-        workgroups: u32,
-    ) -> Result<(), super::GpuFrameError> {
-        let index = compute::dispatch(
-            &self.ctx.device,
-            &self.ctx.queue,
-            pipeline,
-            bind_group,
-            (workgroups, 1, 1),
-        );
-        self.ctx
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(index),
-                timeout: Some(compute::GPU_WAIT_TIMEOUT),
-            })
-            .map_err(|e| {
-                super::GpuFrameError::DeviceLost(self.ctx.failure_with_symptom(&e.to_string()))
-            })?;
-        self.check_device_error()
-    }
-
-    /// Runs the bounce and compaction loop (steps 2-4 of `wavefront_transport.wgsl`'s kernel
-    /// sequence) until no ray is alive or `max_bounces` rounds have run. Returns the final
-    /// `(active_count, bounce)` for step 5 in [`Self::dispatch_chunk_wavefront`]. Split out to
-    /// keep that function under clippy's function-length limit.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::dispatch_chunk_wavefront`]; every round checks the device failure flag.
-    fn run_wavefront_bounce_rounds(
-        &self,
-        pipelines: &WavefrontPipelines,
-        max_bounces: u32,
-        chunk_rays: u32,
-        rays: &WavefrontRayBuffers,
-        wf_params_buf: &wgpu::Buffer,
-        bind_groups: &WavefrontRoundBindGroups,
-    ) -> Result<(u32, u32), super::GpuFrameError> {
-        let device = &self.ctx.device;
-        let queue = &self.ctx.queue;
-        let mut active_count = chunk_rays;
-        let mut bounce = 0u32;
-        // Rays alive after each round, for the survival curve. Recorded only when
-        // `PLEOCHROMA_GPU_TIMING` is set; the compaction reads the count back anyway.
-        let log_alive = timing::enabled();
-        let mut alive_after_round: Vec<u32> = Vec::new();
-        while active_count > 0 && bounce < max_bounces {
-            let workgroup_count = workgroups_for_u32(active_count);
-            queue.write_buffer(
-                wf_params_buf,
-                0,
-                bytemuck::bytes_of(&GpuWavefrontParams {
-                    chunk_rays,
-                    active_count,
-                    bounce,
-                    workgroup_count,
-                }),
-            );
-
-            self.dispatch_round_and_wait(&pipelines.bounce, &bind_groups.bounce, workgroup_count)?;
-            self.dispatch_round_and_wait(
-                &pipelines.compact_scan,
-                &bind_groups.compact_scan,
-                workgroup_count,
-            )?;
-
-            // Deterministic CPU-side exclusive prefix sum over this round's per-workgroup
-            // alive counts -- see `wavefront_compact_scan`'s own doc comment
-            // (`wavefront_transport.wgsl`) for why this stays a synchronous host
-            // round-trip rather than a GPU-side atomic counter.
-            let (staging, copy_index) = compute::copy_to_staging::<u32>(
-                device,
-                queue,
-                &rays.block_alive_count,
-                workgroup_count as usize,
-                "wavefront block counts staging",
-            );
-            let counts_rx = compute::begin_map_read(&staging);
-            let block_counts = compute::finish_map_read::<u32>(
-                device, &staging, copy_index, &counts_rx,
-            )
-            .map_err(|e| {
-                super::GpuFrameError::DeviceLost(self.ctx.failure_with_symptom(&e.to_string()))
-            })?;
-            self.check_device_error()?;
-            let (block_offsets, new_active_count) = exclusive_prefix_sum(&block_counts);
-            queue.write_buffer(&rays.block_offset, 0, bytemuck::cast_slice(&block_offsets));
-
-            self.dispatch_round_and_wait(
-                &pipelines.compact_scatter,
-                &bind_groups.compact_scatter,
-                workgroup_count,
-            )?;
-
-            // `active_ray_indices_next` becomes the next round's `active_ray_indices` --
-            // a plain buffer-to-buffer copy rather than swapping which buffer each bind
-            // group references (bind groups are immutable once created in `wgpu`), so
-            // every bind group built above stays valid for every round.
-            if new_active_count > 0 {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("wavefront active-list copy encoder"),
-                });
-                encoder.copy_buffer_to_buffer(
-                    &rays.active_out,
-                    0,
-                    &rays.active_in,
-                    0,
-                    u64::from(new_active_count) * size_of::<u32>() as u64,
-                );
-                queue.submit(Some(encoder.finish()));
-            }
-
-            active_count = new_active_count;
-            bounce += 1;
-            if log_alive {
-                alive_after_round.push(new_active_count);
+            // The wavefront reads every round back with a blocking wait, which the browser
+            // cannot run, so that code does not exist on wasm32.
+            #[cfg(target_arch = "wasm32")]
+            GpuPipelineKind::Wavefront => {
+                return Err(super::GpuFrameError::LivePassUnavailable(
+                    "the wavefront pipeline needs blocking waits, which a browser cannot run"
+                        .to_owned(),
+                ));
             }
         }
-        if log_alive {
-            tracing::info!(
-                target: "pleochroma_cut::render_bench",
-                "gpu_timing wavefront_chunk rays={chunk_rays} \
-                 alive_after_round={alive_after_round:?}"
-            );
-        }
-        Ok((active_count, bounce))
+        self.check_device_error()?;
+        Ok(OBSERVE.then_some(match self.pipeline_kind {
+            GpuPipelineKind::Megakernel => FramePath::Megakernel,
+            GpuPipelineKind::Wavefront => FramePath::LegacyWavefront,
+        }))
     }
 
     /// Picks how many pixels the NEXT chunk covers.
@@ -573,12 +515,10 @@ impl GpuFrameRenderer {
                 .max(1);
         };
         let target_tuples = (TARGET_CHUNK_MS * 1.0e6 / ns_per_tuple).max(1.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "target_tuples is clamped to >= 1.0 and finite for a positive ns_per_tuple; `as` saturates and the result is clamped to the byte budget below"
-        )]
-        let target_pixels = ((target_tuples / spp_usize as f64).floor() as usize).max(1);
+        // `target_tuples` is clamped to >= 1.0 and finite for a positive `ns_per_tuple`; the
+        // conversion saturates and the result is clamped to the byte budget below.
+        let target_pixels =
+            crate::cast::f64_to_usize((target_tuples / spp_usize as f64).floor()).max(1);
         let min_pixels = chunk_pixels_for(MIN_CHUNK_BYTES, spp, num_pixels).min(byte_budget_pixels);
         target_pixels.clamp(min_pixels, byte_budget_pixels)
     }
@@ -596,6 +536,13 @@ pub fn chunk_pixels_for(budget_bytes: usize, spp: u32, num_pixels: usize) -> usi
     let dispatch_limited_tuples = MAX_WORKGROUPS_PER_DIMENSION * WORKGROUP_SIZE;
     let tuples_per_chunk = budget_tuples.min(dispatch_limited_tuples);
     (tuples_per_chunk / spp as usize).max(1).min(num_pixels)
+}
+
+/// The pixels of the chunk that starts at `first_pixel` of a pass over `num_pixels`: a whole
+/// chunk of `chunk_pixels`, or what is left of the pass. Every chunk loop takes its length from
+/// here, so consecutive chunks cover each pixel exactly once.
+pub(super) fn chunk_len(chunk_pixels: usize, first_pixel: usize, num_pixels: usize) -> usize {
+    chunk_pixels.min(num_pixels.saturating_sub(first_pixel))
 }
 
 /// [`environment_params`]'s return value: `(env_mode, temp_k, spot_mult, exposure,

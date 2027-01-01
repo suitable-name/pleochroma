@@ -1,0 +1,27 @@
+import { Theme } from "../../theme.slint";
+import { WrapText } from "@pleochroma-kit/components/kit/wrap_text.slint";
+
+// The one message line of a photo window: the running job, else the error, else the status. It
+// wraps, is as high as its text and at least one line high, and a screen reader reads it.
+export component MessageLine inherits Rectangle {
+    in property <bool> busy;
+    in property <string> busy_text;
+    in property <string> error_text;
+    in property <string> status_text;
+    out property <string> shown: root.busy ? root.busy_text : (root.error_text != "" ? root.error_text : root.status_text);
+    out property <color> ink: !root.busy && root.error_text != "" ? Theme.danger : Theme.text-secondary;
+
+    height: max(16px, line.height);
+    min-width: 0px;
+
+    line := WrapText {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        text: root.shown;
+        text_color: root.ink;
+        font_size: 11px;
+        live: true;
+        urgent: !root.busy && root.error_text != "";
+    }
+}

@@ -4,6 +4,7 @@
 
 use crate::{
     EditorSession,
+    cut_sheet::SheetMaterials,
     view_model::{solid_status::*, yield_report::*},
 };
 use pleochroma_cut_core::{ConstraintTier, Edit, TierTarget};
@@ -73,7 +74,9 @@ fn status_text_reports_degenerate_once_pinched_flat() {
         })
         .unwrap();
     let (text, is_problem) = status_text_and_is_problem(&state.design);
-    assert!(text.starts_with("Degenerate"), "{text}");
+    // The solid crate's sentence, not a second copy of its wording.
+    assert!(text.starts_with("The planes meet in "), "{text}");
+    assert!(!text.contains("vertex(es)"), "{text}");
     assert!(is_problem);
     assert!(!text.contains("^3"), "the cube is a superscript: {text}");
     assert!(
@@ -82,7 +85,7 @@ fn status_text_reports_degenerate_once_pinched_flat() {
     );
 }
 
-/// U13: the closed-solid line reads "Closed solid · volume 2.1879 (model units³)", with the
+/// The closed-solid line reads "Closed solid · volume 2.1879 (model units³)", with the
 /// middle dot and the superscript cube, never "--" or "^3".
 #[test]
 fn closed_solid_status_uses_the_middle_dot_and_superscript_cube() {
@@ -155,7 +158,7 @@ fn status_text_reports_the_girdle_diameter_remedy_for_an_unresolvable_depth_targ
         .unwrap();
     assert_eq!(
         state.design.girdle_diameter_mm, None,
-        "this design must never have had a girdle diameter set, or the target \
+        "this design must never have had a girdle width set, or the target \
          would resolve instead of hitting the error this test checks"
     );
 
@@ -214,4 +217,86 @@ fn the_banner_volume_of_a_concave_design_is_the_carved_volume() {
     let (text_from_solved, _) = status_text_and_is_problem_from_solved(&shell, &solved);
     assert!(shows(&text, flat.volume), "{text}");
     assert!(shows(&text_from_solved, flat.volume), "{text_from_solved}");
+}
+
+/// A solved list with a tier marked `Failed` under the plane cap is a problem line, and the
+/// yield, proportion and cut-order readouts stay empty even though the tier kept a mast that
+/// still closes the stone.
+#[test]
+fn a_solved_list_with_a_failed_tier_is_a_problem_and_reads_no_yield() {
+    use pleochroma::geometry::meet_solver::SolveStrategy;
+
+    let design = pleochroma_cut_core::Design::concave_fixture();
+    let mut solved = design.solve().expect("the fixture pins every mast");
+    solved[2].strategy = SolveStrategy::Failed;
+    let (text, is_problem) = status_text_and_is_problem_from_solved(&design, &solved);
+    assert!(is_problem, "a failed tier cannot close a stone: {text}");
+    assert_eq!(
+        text, solved[2].detail,
+        "the banner names the failed tier's reason"
+    );
+    assert!(!text.starts_with("Closed solid"), "{text}");
+    assert_eq!(
+        yield_report_texts_from_solved(&design, &solved, SheetMaterials::default()),
+        (String::new(), String::new(), String::new(), String::new(),)
+    );
+    let dash = || "-".to_string();
+    assert_eq!(
+        proportions_texts_from_solved(&design, &solved),
+        (dash(), dash(), dash(), dash(), dash())
+    );
+    assert_eq!(cutting_instructions_rows(&design, &solved), Vec::new());
+}
+
+/// A solved mast list left one tier short after a tier is added reads as a problem line and
+/// every `_from_solved` readout empties or dashes out, instead of panicking.
+#[test]
+fn a_stale_list_after_an_added_tier_reads_not_solved_instead_of_panicking() {
+    use pleochroma::geometry::meet_solver::MeetConstraint;
+
+    let mut session = EditorSession::with_history(
+        pleochroma_cut_core::Design::concave_fixture(),
+        pleochroma_cut_core::History::default(),
+    );
+    let old = session.design.solve().expect("the fixture pins every mast");
+    session
+        .apply(Edit::AddTier {
+            index: 0,
+            tier: ConstraintTier {
+                angle_deg: 0.0,
+                name: "T".to_string(),
+                indices: Vec::new(),
+                constraint: MeetConstraint::ScaleReference(0.3),
+                imported_meet: None,
+                original_notes: None,
+                detached: Vec::new(),
+            },
+        })
+        .expect("a pinned table tier is a valid addition");
+    let grown = &session.design;
+    assert_eq!(grown.tiers.len(), old.len() + 1);
+
+    let (text, is_problem) = status_text_and_is_problem_from_solved(grown, &old);
+    assert!(is_problem, "{text}");
+    assert!(text.starts_with("tier list has "), "{text}");
+    assert!(!text.starts_with("Closed solid"), "{text}");
+
+    let blank = String::new;
+    let dash = || "-".to_string();
+    assert_eq!(
+        yield_report_texts_from_solved(grown, &old, SheetMaterials::default()),
+        (blank(), blank(), blank(), blank())
+    );
+    assert_eq!(
+        proportions_texts_from_solved(grown, &old),
+        (dash(), dash(), dash(), dash(), dash())
+    );
+    assert_eq!(
+        girdle_and_ratio_texts_from_solved(grown, &old),
+        (dash(), dash(), dash(), dash())
+    );
+    assert_eq!(
+        preform_mm_texts_from_solved(grown, &old),
+        (blank(), blank())
+    );
 }

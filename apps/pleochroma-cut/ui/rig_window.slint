@@ -1,7 +1,15 @@
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
 import { Theme } from "theme.slint";
-import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
-import { RoughPill, RoughField, ElidedText } from "components/rough_planner/fields.slint";
+import { MessageStack } from "components/message_stack.slint";
+import { ConfirmActionDialog } from "components/confirm_action_dialog.slint";
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { FollowField } from "components/follow_controls.slint";
+import { RoughPill, RoughField } from "components/rough_planner/fields.slint";
+import { MessageLine } from "components/locate/message_line.slint";
+import { MarkToolbar } from "components/locate/mark_toolbar.slint";
+import { CubePhotos } from "components/locate/cube_photos.slint";
 import { TipBox } from "components/tip_box.slint";
+import { RigPicker } from "components/locate/rig_picker.slint";
 import { PhotoCanvas, CanvasMarker, CanvasPath, PhotoSlot, ReportRow } from "components/locate/photo_canvas.slint";
 
 // One view of the rig as the form shows it: fifteen text fields (the order of
@@ -68,8 +76,10 @@ export component RigWindow inherits Window {
     // 0 the Rig tab, 1 the Calibrate tab.
     in-out property <int> tab: 0;
     in property <[string]> rig_names;
-    in-out property <int> rig_index: -1;
+    in property <int> rig_index: -1;
     in property <bool> busy: false;
+    // Why a control is off while a calibration runs.
+    property <string> busy_reason: "A calibration is running. Wait for it to finish.";
     in property <string> busy_text;
     in property <string> message;
     in property <string> error_text;
@@ -80,11 +90,11 @@ export component RigWindow inherits Window {
     in-out property <string> surround_n_text;
     in property <[RigViewRow]> view_rows;
     in property <[string]> field_labels;
-    in-out property <string> gen_distance: "150";
-    in-out property <string> gen_elevation: "30";
-    in-out property <string> gen_scale: "4000";
-    in-out property <string> gen_width: "4000";
-    in-out property <string> gen_height: "3000";
+    in-out property <string> gen_distance: "";
+    in-out property <string> gen_elevation: "";
+    in-out property <string> gen_scale: "";
+    in-out property <string> gen_width: "";
+    in-out property <string> gen_height: "";
     in-out property <bool> gen_ortho: false;
     in property <string> calibration_info;
 
@@ -97,6 +107,7 @@ export component RigWindow inherits Window {
     in property <bool> has_photo: false;
     in property <[CanvasMarker]> markers;
     in property <[CanvasPath]> paths;
+    // The tool the next click marks with; Rust reads it at the click.
     in-out property <int> mode_index: 0;
     in-out property <int> zoom: 1;
     in-out property <string> cube_edge: "25.4";
@@ -110,6 +121,16 @@ export component RigWindow inherits Window {
     in property <string> caveat;
     in property <bool> can_save_calibrated: false;
 
+    // The question before work is lost or a stored rig is deleted or replaced.
+    in property <bool> question_open: false;
+    in property <string> question_heading;
+    in property <string> question_message;
+    in property <string> question_primary;
+    in property <string> question_secondary;
+
+    callback question_yes();
+    callback question_no();
+    callback question_cancel();
     callback rig_selected(int);
     callback new_rig();
     callback delete_rig();
@@ -120,17 +141,27 @@ export component RigWindow inherits Window {
     callback load_photo(int);
     callback select_view(int);
     callback canvas_clicked(float, float);
-    callback mode_changed(int);
     callback undo_click();
     callback clear_view();
     callback calibrate();
     callback save_calibrated();
+    // Escape hides the window as its title bar does.
+    callback close_window();
 
-    Rectangle {
+    window_keys := KeyboardSurface {
         x: 0px;
         y: 0px;
         width: root.width;
         height: root.height;
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close_window();
+                return accept;
+            }
+            return reject;
+        }
 
         VerticalLayout {
             x: 0px;
@@ -140,61 +171,43 @@ export component RigWindow inherits Window {
             padding: 10px;
             spacing: 8px;
 
-            // The rig picker, the tabs and the window's messages.
+            // The rig picker and the tabs.
             HorizontalLayout {
                 height: 28px;
                 spacing: 8px;
 
-                Text {
-                    text: "Rig:";
-                    font-size: 12px;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
-                }
-                TipBox {
-                    width: 220px;
+                RigPicker {
+                    names: root.rig_names;
+                    index: root.rig_index;
+                    busy: root.busy;
+                    editing: true;
                     hint: "The stored camera rigs. Pick one to edit or calibrate it.";
-                    ComboBox {
-                        min-width: 0px;
-                        model: root.rig_names;
-                        current-index <=> root.rig_index;
-                        enabled: !root.busy && root.rig_names.length > 0;
-                        accessible-label: "Camera Rig";
-                        selected(value) => { root.rig_selected(root.rig_index); }
-                    }
-                }
-                RoughPill {
-                    text: "New Rig";
-                    hint: "Start a new rig with the default eight views, then edit and save it.";
-                    enabled: !root.busy;
-                    clicked => { root.new_rig(); }
-                }
-                RoughPill {
-                    text: "Delete Rig";
-                    hint: "Remove the picked rig from the stored rigs.";
-                    enabled: !root.busy && root.rig_names.length > 0;
-                    clicked => { root.delete_rig(); }
+                    picked(i) => { root.rig_selected(i); }
+                    new_rig => { root.new_rig(); }
+                    delete_rig => { root.delete_rig(); }
                 }
                 RoughPill {
                     text: "Rig";
                     hint: "Edit the rig by hand: the views, the stone's refractive index and the surroundings'.";
+                    choice: true;
                     active: root.tab == 0;
                     clicked => { root.tab = 0; }
                 }
                 RoughPill {
                     text: "Calibrate";
                     hint: "Refine the rig from photos of a beam-splitter cube of known size.";
+                    choice: true;
                     active: root.tab == 1;
                     clicked => { root.tab = 1; }
                 }
-                Text {
-                    horizontal-stretch: 1;
-                    text: root.busy ? root.busy_text : (root.error_text != "" ? root.error_text : root.message);
-                    font-size: 11px;
-                    color: root.busy ? Theme.text-secondary : (root.error_text != "" ? Theme.danger : Theme.text-secondary);
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            MessageLine {
+                busy: root.busy;
+                busy_text: root.busy_text;
+                error_text: root.error_text;
+                status_text: root.message;
             }
 
             // The Rig tab.
@@ -206,20 +219,23 @@ export component RigWindow inherits Window {
                     spacing: 8px;
                     RoughField {
                         label: "Name";
-                        hint: "The rig's name. Saving under an existing name replaces that rig.";
+                        hint: "The rig's name. Under the name of another stored rig you are asked before that rig is replaced.";
                         editable: !root.busy;
+                        reason: root.busy_reason;
                         value <=> root.name_text;
                     }
                     RoughField {
                         label: "Stone n";
                         hint: "The stone's refractive index. It starts at the planner's material. For a birefringent stone use the ordinary index (n_o) and click the ordinary image.";
                         editable: !root.busy;
+                        reason: root.busy_reason;
                         value <=> root.stone_n_text;
                     }
                     RoughField {
                         label: "Surrounding n";
                         hint: "The refractive index around the stone: 1 for air, the liquid's index when the stone is photographed in immersion. When it equals the stone's, light does not bend at the surface.";
                         editable: !root.busy;
+                        reason: root.busy_reason;
                         value <=> root.surround_n_text;
                     }
                 }
@@ -231,30 +247,35 @@ export component RigWindow inherits Window {
                         label: "Distance (mm)";
                         hint: "How far each camera is from the stone, in millimeters.";
                         editable: !root.busy;
+                        reason: root.busy_reason;
                         value <=> root.gen_distance;
                     }
                     RoughField {
                         label: "Elevation (deg)";
                         hint: "How far above (upper cameras) or below (lower cameras) the horizontal each camera looks at the stone.";
                         editable: !root.busy;
+                        reason: root.busy_reason;
                         value <=> root.gen_elevation;
                     }
                     rough-field-gen-ortho := RoughField {
                         label: root.gen_ortho ? "Scale (px/mm)" : "Focal Length (px)";
                         hint: "The focal length in pixels, or for an orthographic (telecentric) lens its scale in pixels per millimeter.";
                         editable: !root.busy;
+                        reason: root.busy_reason;
                         value <=> root.gen_scale;
                     }
                     RoughField {
                         label: "Image Width (px)";
                         hint: "The photos' width in pixels.";
                         editable: !root.busy;
+                        reason: root.busy_reason;
                         value <=> root.gen_width;
                     }
                     RoughField {
                         label: "Image Height (px)";
                         hint: "The photos' height in pixels.";
                         editable: !root.busy;
+                        reason: root.busy_reason;
                         value <=> root.gen_height;
                     }
                     VerticalLayout {
@@ -263,14 +284,17 @@ export component RigWindow inherits Window {
                         rough-pill-gen-ortho := RoughPill {
                             text: root.gen_ortho ? "Orthographic" : "Pinhole";
                             hint: "Whether the generated views use a pinhole camera or an orthographic (telecentric) lens.";
+                            choice: true;
                             active: root.gen_ortho;
                             enabled: !root.busy;
+                            reason: root.busy_reason;
                             clicked => { root.gen_ortho = !root.gen_ortho; }
                         }
                         RoughPill {
                             text: "Fill the 8 Views";
                             hint: "Replace the views below with the default layout: +X, -X, +Y and -Y, each from an upper and a lower camera, all looking at the origin.";
                             enabled: !root.busy;
+                            reason: root.busy_reason;
                             clicked => { root.fill_layout(); }
                         }
                     }
@@ -320,11 +344,13 @@ export component RigWindow inherits Window {
                                 spacing: 2px;
                                 // The std LineEdit is 32 px high; a shorter row overlapped the next.
                                 height: 32px;
-                                for field[j] in row.fields: line-edit-field-labels := LineEdit {
+                                for field[j] in row.fields: line-edit-field-labels := FollowField {
                                     width: j == 0 ? 100px : 64px;
-                                    text: field;
+                                    value: field;
+                                    label: "View " + (i + 1) + " " + root.field_labels[j];
+                                    hint: "One value of this view. The heading above the column names it.";
                                     enabled: !root.busy;
-                                    accessible-label: "View " + (i + 1) + " " + root.field_labels[j];
+                                    reason: root.busy_reason;
                                     edited(t) => { root.field_edited(i, j, t); }
                                 }
                                 VerticalLayout {
@@ -333,8 +359,10 @@ export component RigWindow inherits Window {
                                     rough-pill-orthographic := RoughPill {
                                         text: row.orthographic ? "Orthographic" : "Pinhole";
                                         hint: "Switch this view between a pinhole camera and an orthographic (telecentric) lens. Its Scale is then the focal length in pixels or the pixels per millimeter.";
+                                        choice: true;
                                         active: row.orthographic;
                                         enabled: !root.busy;
+                                        reason: root.busy_reason;
                                         clicked => { root.projection_toggled(i); }
                                     }
                                 }
@@ -351,6 +379,7 @@ export component RigWindow inherits Window {
                         hint: "Store this rig in the settings file under its name. Changing a view's pose clears the rig's calibration, because it described the old poses.";
                         active: true;
                         enabled: !root.busy;
+                        reason: root.busy_reason;
                         clicked => { root.save_rig(); }
                     }
                     Text {
@@ -394,12 +423,14 @@ export component RigWindow inherits Window {
                                     label: "Edge (mm)";
                                     hint: "The cube's datasheet edge length in millimeters.";
                                     editable: !root.busy;
+                                    reason: root.busy_reason;
                                     value <=> root.cube_edge;
                                 }
                                 RoughField {
                                     label: "Tolerance (mm)";
                                     hint: "The datasheet's tolerance of the edge length, plus or minus, in millimeters.";
                                     editable: !root.busy;
+                                    reason: root.busy_reason;
                                     value <=> root.cube_tolerance;
                                 }
                             }
@@ -409,12 +440,14 @@ export component RigWindow inherits Window {
                                     label: "Glass n_d";
                                     hint: "The glass's refractive index: 1.5168 for N-BK7, unless the datasheet says otherwise.";
                                     editable: !root.busy;
+                                    reason: root.busy_reason;
                                     value <=> root.cube_n;
                                 }
                                 RoughField {
                                     label: "Focal Length Known to (%)";
                                     hint: "How well the focal lengths in the rig are known, in percent. Small when you know them (the scale check then means something), larger when they are rough guesses.";
                                     editable: !root.busy;
+                                    reason: root.busy_reason;
                                     value <=> root.focal_sigma;
                                 }
                             }
@@ -428,6 +461,7 @@ export component RigWindow inherits Window {
                                 }
                                 TipBox {
                                     hint: "The rig axis the coated diagonal plane is parallel to.";
+                                    reason: root.busy ? root.busy_reason : "";
                                     ComboBox {
                                         min-width: 0px;
                                         model: ["X", "Y", "Z"];
@@ -439,49 +473,20 @@ export component RigWindow inherits Window {
                                 RoughPill {
                                     text: "Mirrored";
                                     hint: "The diagonal runs the other way round (from the other pair of cube edges).";
+                                    choice: true;
                                     active: root.diag_mirrored;
                                     enabled: !root.busy;
+                                    reason: root.busy_reason;
                                     clicked => { root.diag_mirrored = !root.diag_mirrored; }
                                 }
                             }
 
                             FormTitle { text: "PHOTOS"; }
-                            for slot[i] in root.slots: Rectangle {
-                                height: 38px;
-                                border-radius: Theme.radius-sm;
-                                background: slot.active ? Theme.surface-selected : (slot_touch.has-hover ? Theme.bg-card-hover : Theme.bg-card);
-                                slot_touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.select_view(i); }
-                                }
-                                HorizontalLayout {
-                                    padding: 4px;
-                                    spacing: 6px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-                                        ElidedText {
-                                            text: slot.name;
-                                            font_size: 11px;
-                                            font_weight: 700;
-                                            text_color: slot.active ? Theme.accent-cyan : Theme.text-primary;
-                                        }
-                                        ElidedText {
-                                            text: slot.file == "" ? "no photo" : (slot.status == "" ? slot.file : slot.file + " \u{2014} " + slot.status);
-                                            font_size: 10px;
-                                            text_color: Theme.text-muted;
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        rough-pill-loaded := RoughPill {
-                                            text: slot.loaded ? "Replace..." : "Load...";
-                                            hint: "Pick the cube photo of this view (PNG or JPEG).";
-                                            enabled: !root.busy;
-                                            clicked => { root.load_photo(i); }
-                                        }
-                                    }
-                                }
+                            CubePhotos {
+                                slots: root.slots;
+                                busy: root.busy;
+                                pick(i) => { root.select_view(i); }
+                                load(i) => { root.load_photo(i); }
                             }
 
                             FormTitle { text: "CALIBRATE"; }
@@ -494,11 +499,13 @@ export component RigWindow inherits Window {
                                     hint: "Fit the rig to the marks on the cube photos. Needs outer edges in at least two views.";
                                     active: true;
                                     enabled: !root.busy;
+                                    reason: root.busy_reason;
                                     clicked => { root.calibrate(); }
                                 }
                                 RoughPill {
                                     text: "Save Calibrated Rig";
-                                    hint: root.can_save_calibrated ? "Store the refined poses and focal lengths, with the measured accuracy, in the picked rig." : "Calibrate first.";
+                                    hint: "Store the refined poses and focal lengths, with the measured accuracy, in the picked rig.";
+                                    reason: root.busy ? root.busy_reason : "Calibrate first.";
                                     enabled: !root.busy && root.can_save_calibrated;
                                     clicked => { root.save_calibrated(); }
                                 }
@@ -514,77 +521,18 @@ export component RigWindow inherits Window {
                     horizontal-stretch: 1;
                     spacing: 6px;
 
-                    HorizontalLayout {
-                        height: 22px;
-                        spacing: 6px;
-
-                        ElidedText {
-                            text: root.view_title;
-                            font_size: 12px;
-                            font_weight: 700;
-                        }
-                        RoughPill {
-                            text: "Edge";
-                            hint: "Click the two ends of a visible outer edge of the cube. Any two points along the edge will do. Mark every edge you can see.";
-                            active: root.mode_index == 0;
-                            clicked => { root.mode_index = 0; root.mode_changed(0); }
-                        }
-                        RoughPill {
-                            text: "Dot";
-                            hint: "Click the orientation dot at the cube's +X +Y +Z corner.";
-                            active: root.mode_index == 1;
-                            clicked => { root.mode_index = 1; root.mode_changed(1); }
-                        }
-                        RoughPill {
-                            text: "Diag 1";
-                            hint: "Click several points along the first edge of the coated diagonal, as seen through the glass.";
-                            active: root.mode_index == 2;
-                            clicked => { root.mode_index = 2; root.mode_changed(2); }
-                        }
-                        RoughPill {
-                            text: "Diag 2";
-                            hint: "Click several points along the second edge of the coated diagonal.";
-                            active: root.mode_index == 3;
-                            clicked => { root.mode_index = 3; root.mode_changed(3); }
-                        }
-                        RoughPill {
-                            text: "Diag 3";
-                            hint: "Click several points along the third edge of the coated diagonal.";
-                            active: root.mode_index == 4;
-                            clicked => { root.mode_index = 4; root.mode_changed(4); }
-                        }
-                        RoughPill {
-                            text: "Diag 4";
-                            hint: "Click several points along the fourth edge of the coated diagonal.";
-                            active: root.mode_index == 5;
-                            clicked => { root.mode_index = 5; root.mode_changed(5); }
-                        }
-                        RoughPill {
-                            text: "Undo Click";
-                            hint: "Take back the last click of the chosen tool in this view.";
-                            clicked => { root.undo_click(); }
-                        }
-                        RoughPill {
-                            text: "Clear View";
-                            hint: "Remove every mark in this view.";
-                            clicked => { root.clear_view(); }
-                        }
-                        RoughPill {
-                            text: "1x";
-                            hint: "Show the whole photo.";
-                            active: root.zoom == 1;
-                            clicked => { root.zoom = 1; }
-                        }
-                        RoughPill {
-                            text: "4x";
-                            hint: "Zoom in four times. Scroll to move around.";
-                            active: root.zoom == 4;
-                            clicked => { root.zoom = 4; }
-                        }
+                    MarkToolbar {
+                        view_title: root.view_title;
+                        busy: root.busy;
+                        mode_index <=> root.mode_index;
+                        zoom <=> root.zoom;
+                        undo => { root.undo_click(); }
+                        clear => { root.clear_view(); }
                     }
 
                     PhotoCanvas {
                         vertical-stretch: 1;
+                        label: "Photo, " + root.view_title;
                         photo: root.photo;
                         image_w: root.image_w;
                         image_h: root.image_h;
@@ -593,10 +541,33 @@ export component RigWindow inherits Window {
                         paths: root.paths;
                         zoom: root.zoom;
                         empty_text: "Load the cube photo of this view.";
+                        enabled: !root.busy;
                         clicked(fx, fy) => { root.canvas_clicked(fx, fy); }
                     }
                 }
             }
         }
+    }
+
+    KeyboardWatch { at_rest: window_keys.has-focus; }
+
+    if root.question_open: ConfirmActionDialog {
+        width: 100%;
+        height: 100%;
+        z: 600;
+        heading: root.question_heading;
+        message: root.question_message;
+        primary_label: root.question_primary;
+        secondary_label: root.question_secondary;
+        primary => { root.question_yes(); }
+        secondary => { root.question_no(); }
+        cancel => { root.question_cancel(); }
+    }
+
+    MessageStack {
+        cap_width: min(460px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 16px;
+        z: 700;
     }
 }

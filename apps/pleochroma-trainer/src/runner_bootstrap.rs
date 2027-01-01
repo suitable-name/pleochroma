@@ -44,6 +44,6 @@ mod tests {
             .expect("device batch");
         assert_eq!(expected.len(), 2);
         assert_eq!(expected[0], expected[1]);
-        assert!(runner.bootstrap_values(&[]).expect("empty").is_empty());
+        assert_eq!(runner.bootstrap_values(&[]).expect("empty"), [] as [f32; 0]);
     }
 }

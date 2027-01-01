@@ -2,6 +2,7 @@ import { BatchModel } from "../../models/batch.slint";
 import { CommandPaletteModel } from "../../models/command_palette.slint";
 import { CompareModel } from "../../models/compare.slint";
 import { CuttingModeModel } from "../../models/cutting_mode.slint";
+import { DesignSheetModel } from "../../models/design_sheet.slint";
 import { EditorModel } from "../../models/editor.slint";
 import { ExportModel } from "../../models/export.slint";
 import { JobCopyModel } from "../../models/job_copy.slint";
@@ -9,6 +10,7 @@ import { JobEditModel } from "../../models/job_edit.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { HelpModel } from "../../models/help.slint";
 import { LibraryModel } from "../../models/library.slint";
+import { OpticalModel } from "../../models/optical.slint";
 import { ParametersModel } from "../../models/parameters.slint";
 import { PhysicscolorModel } from "../../models/physics_color.slint";
 import { PreferencesModel } from "../../models/preferences.slint";
@@ -27,6 +29,8 @@ import { TutorialsModel } from "../../models/tutorials.slint";
 import { UpdateModel } from "../../models/update.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { ParametersDockMetrics } from "../parameters_panel/parameters_dock.slint";
+import { TypedDrafts } from "../../models/typed_drafts.slint";
+import { KeyboardModel, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
 
 // The main window's derived state -- split out of `app.slint` to keep that file under its line
 // budget. Nothing here draws: `MainWindow` mounts one zero-sized instance (`win_state`) fed with
@@ -35,15 +39,23 @@ import { ParametersDockMetrics } from "../parameters_panel/parameters_dock.slint
 //  * where the side panel and the guide sit and how wide the dialogs' area is (the layout
 //    metrics, with the arithmetic and the reasons for every constant);
 //  * the library column's width-driven auto-collapse;
-//  * which dialogs are up, and the hand-back of the keyboard to the main window when they close
-//    (`focus_main`).
+//  * which dialogs are open, and the watcher that returns lost focus to the keyboard surfaces.
 export component WindowState {
     in property <length> window_width: 0px;
     in property <int> active_tab: 0;
     // `MainWindow`'s window-close question (it owns the dialog and its callbacks).
     in property <bool> close_confirm_open: false;
-    // Hands the keyboard back to the main window's shortcut scope (`app.slint`).
-    callback focus_main();
+    in property <bool> main_at_rest;
+
+    KeyboardWatch { at_rest: root.main_at_rest; }
+    // A removed field runs no handler of its own. When the keyboard is called home and no text
+    // field has it, the text typed into a field that is gone is applied.
+    property <int> home_call: KeyboardModel.home_call;
+    changed home_call => {
+        if !KeyboardModel.typing() {
+            TypedDrafts.settle_removed();
+        }
+    }
 
     // The Design place's row: 24 (padding) + library column + picture + 12 (gap) + [guide 260 + 12]
     // + 6 (handle) + 12 + the side panel's Tiers tab (min 600).
@@ -56,10 +68,17 @@ export component WindowState {
     out property <length> guide_column: GuideModel.open ? 272px : 0px;
     out property <bool> edit_wide: root.window_width - 24px - root.library_column
         >= 380px + 600px + 6px + 24px + root.guide_column;
-    // The side panel's current width in the wide row: the dock's dragged width on the Tiers tab,
+    // The widest the Tiers tab may be in the wide row, so that the picture keeps 380px: the row is the
+    // window less the body padding and the library column; 6px handle, two 12px gaps, the guide column.
+    out property <length> tiers_width_max: min(1000px, max(600px, root.window_width - 24px
+        - root.library_column - 380px - 6px - 24px - root.guide_column));
+    // The width the Tiers tab is drawn with: the cutter's choice (`EditorModel.dock_width`), as far as
+    // it fits. The choice itself is written only by the drag handle.
+    out property <length> tiers_width: clamp(EditorModel.dock_width, 600px, root.tiers_width_max);
+    // The side panel's current width in the wide row: the drawn Tiers width on the Tiers tab,
     // 360px on a look tab, the rail while folded.
     out property <length> panel_width: ParametersModel.open
-        ? (ParametersModel.tiers_shown ? EditorModel.dock_width : ParametersDockMetrics.open_width)
+        ? (ParametersModel.tiers_shown ? root.tiers_width : ParametersDockMetrics.open_width)
         : ParametersDockMetrics.rail_width;
     // What lies between the guide column and the panel: a 12px gap, and while the panel is open on
     // the Tiers tab the 6px `SplitHandle` and its second 12px gap.
@@ -99,7 +118,12 @@ export component WindowState {
     // The questions that must answer before anything else: the guide stays under their scrim.
     out property <bool> confirm_open: EditorModel.unsaved_dialog_open || EditorModel.write_confirm_open
         || root.close_confirm_open || EditorModel.startup_restore_path != "";
-    out property <bool> guide_lifted: root.other_overlay_open && GuideModel.open && !GuideModel.collapsed
+    // Whether a question of `WindowQuestionDialogs` waits. The menu bar is outside the window, so its items test this.
+    out property <bool> question_open: root.confirm_open || root.update_consent_open || root.radv_prompt_open
+        || RemoteWorkerModel.use_remote_prompt_open
+        || (PhysicscolorModel.ui_enabled && PhysicscolorModel.color_conflict_name != "")
+        || RiFieldModel.export_waiting || EditorModel.anchor_explainer_open || JobEditModel.requeue_question_open;
+    out property <bool> guide_lifted: root.overlay_open && GuideModel.open && !GuideModel.collapsed
         && !CuttingModeModel.open && !root.confirm_open
         && root.window_width - 2 * root.guide_gutter >= 640px;
     out property <length> dialog_area_x: root.guide_lifted ? root.guide_gutter : 0px;
@@ -131,8 +155,7 @@ export component WindowState {
     out property <bool> toast_cutting: CuttingModeModel.open;
     // While a dialog is up the toast leaves its card alone: the dialogs area, at the TOP,
     // where no dialog footer is.
-    out property <bool> toast_at_top: !root.toast_cutting
-        && (root.other_overlay_open || EditorModel.write_confirm_open || root.confirm_open);
+    out property <bool> toast_at_top: !root.toast_cutting && root.overlay_open;
     out property <length> toast_area_x: root.toast_cutting
         ? 0px
         : (root.toast_at_top
@@ -199,161 +222,77 @@ export component WindowState {
     // already narrower than the wide layout needs the same collapse `changed window_width` alone
     // would miss (nothing there changes the width itself).
     changed window_width => { root.sync_library_auto_collapse(); }
-    changed active_tab => { root.sync_library_auto_collapse(); }
-
-    // The controls that live in the Tiers tab (the command bar, the design settings, the tier
-    // table and the inspector) -- the targets of a tutorial step that must have it on screen.
-    // "design_settings" is not one of them: its material step lives in the Stone tab.
-    pure function in_tiers_tab(target: string) -> bool {
-        return target == "tiers_tab" || target == "tier_table" || target == "inspector_tier"
-            || target == "preform_tab" || target == "optimize_tab" || target == "history_tab"
-            || target == "solve_button" || target == "auto_solve" || target == "deep_solve_button"
-            || target == "save_button" || target == "open_button" || target == "load_button"
-            || target == "export_asc_button" || target == "export_menu" || target == "retarget_button"
-            || target == "cutting_mode_button" || target == "snapshot_button" || target == "compare_button"
-            || target == "tune_accept_button";
+    // Another place removes the Design place's fields: what was typed in them is applied at once.
+    changed active_tab => {
+        TypedDrafts.settle_removed();
+        root.sync_library_auto_collapse();
     }
-    // A tutorial step that points at a tab of the side panel ("tiers_tab", "stone_tab",
-    // "lighting_tab", "render_output_tab") opens that tab (`ParametersModel.show_panel`, the same
-    // opener the rail, the keys and the palette use). The tab bar draws the outline
-    // (`design_panel.slint`). A step that points at a control of the Tiers tab opens it too. The
-    // learner can still fold the panel afterwards. The shared worked example names
-    // "design_settings" for its material step; on the desktop that material lives in the Stone
-    // tab, so that target opens the Stone tab (the DESIGN panel keeps its own outline).
+
+    // Switching Optical Diagnostics wakes its beat (`bridge::optical_overlay`), which rests while it is off.
+    property <bool> diagnostics_on: OpticalModel.enabled;
+    changed diagnostics_on => { OpticalModel.enabled_changed(root.diagnostics_on); }
+
+    // A tutorial step that points at a tab of the side panel opens that tab
+    // (`ParametersModel.show_panel`, the same opener the rail, the keys and the palette use). The
+    // tab bar draws the outline (`design_panel.slint`). A step that points at a control of a tab
+    // opens that tab too (`GuideModel.highlight_tab`). The learner can still fold the panel
+    // afterwards.
     property <string> guide_parameters_target: GuideModel.highlight_target;
     changed guide_parameters_target => {
-        if root.in_tiers_tab(root.guide_parameters_target) { ParametersModel.show_panel(0); }
-        if root.guide_parameters_target == "stone_tab" || root.guide_parameters_target == "design_settings" {
-            ParametersModel.show_panel(1);
-        }
-        if root.guide_parameters_target == "lighting_tab" { ParametersModel.show_panel(2); }
-        if root.guide_parameters_target == "render_output_tab" { ParametersModel.show_panel(3); }
+        if GuideModel.highlight_tab >= 0 { ParametersModel.show_panel(GuideModel.highlight_tab); }
     }
-
-    // The command palette bumps `restore_focus_pulse` whenever it closes. Its search field
-    // held the keyboard focus and is removed with it, which would leave no focused item and
-    // silence every shortcut until the next click; taking the focus back here avoids that.
-    // A command chosen in the palette runs a moment after this (see `gui::commands`), so a
-    // dialog that command opens still ends up with the focus.
-    property <int> command_palette_focus_pulse: CommandPaletteModel.restore_focus_pulse;
-    changed command_palette_focus_pulse => { root.focus_main(); }
 
     // Whether the welcome dialog shows: a new user's first start (or "Show the welcome tour
     // again"), once Preferences and the start-up restore question are out of the way.
     out property <bool> welcome_open: PreferencesModel.first_run_tour_pending && EditorModel.enabled
-        && !PreferencesModel.dialog_open && EditorModel.startup_restore_path == "";
-    // Whether the "Check for New Versions?" question shows: only while it is still to be asked
-    // AND the window is idle -- never on top of the welcome dialog or the tour, Preferences, the
-    // start-up restore question, the tutorial browser or another dialog. Once those are out of
-    // the way it appears; until then it simply waits (or comes on the next start).
-    out property <bool> update_consent_open: UpdateModel.consent_pending && EditorModel.enabled
-        && !PreferencesModel.first_run_tour_pending && !root.welcome_open
         && !PreferencesModel.dialog_open && EditorModel.startup_restore_path == ""
-        && !GuideModel.open && !TutorialsModel.browser_open
-        && !EditorModel.new_dialog_open && !EditorModel.unsaved_dialog_open
-        && !root.close_confirm_open && !RawTextModel.is_open && !SweepModel.dialog_open
-        && !CuttingModeModel.open;
-    changed update_consent_open => {
-        if !root.update_consent_open && !EditorModel.new_dialog_open && !EditorModel.unsaved_dialog_open {
-            root.focus_main();
-        }
-    }
-    // Whether the "RADV Shader Workaround" question shows: only while it is still to be asked (Rust
-    // raises `prompt_pending` once the GPU adapter is known to be RADV) AND the window is idle, by
-    // the same rule as the new-version question above -- and only after that question is answered
-    // or dismissed (`!UpdateModel.consent_pending`), so the two never share the screen.
-    out property <bool> radv_prompt_open: RadvWorkaroundModel.prompt_pending && EditorModel.enabled
-        && !PreferencesModel.first_run_tour_pending && !root.welcome_open
-        && !UpdateModel.consent_pending
-        && !PreferencesModel.dialog_open && EditorModel.startup_restore_path == ""
-        && !GuideModel.open && !TutorialsModel.browser_open
-        && !EditorModel.new_dialog_open && !EditorModel.unsaved_dialog_open
-        && !root.close_confirm_open && !RawTextModel.is_open && !SweepModel.dialog_open
-        && !CuttingModeModel.open;
-    changed radv_prompt_open => {
-        if !root.radv_prompt_open && !EditorModel.new_dialog_open && !EditorModel.unsaved_dialog_open {
-            root.focus_main();
-        }
-    }
-    // The browser and the welcome dialog hold the keyboard while open and take it with them
-    // when they go; the main window takes it back here, unless the answer opened a dialog of
-    // its own (the New Design dialog, the unsaved-changes question), which keeps it.
-    property <bool> tutorials_browser_open: TutorialsModel.browser_open;
-    changed tutorials_browser_open => {
-        if !root.tutorials_browser_open && !EditorModel.new_dialog_open && !EditorModel.unsaved_dialog_open {
-            root.focus_main();
-        }
-    }
-    // The new-version question comes up in the same pass when the welcome dialog goes (a first
-    // run), and its own `FocusScope` takes the keyboard on mounting: the main window must not
-    // take it back from the question.
-    changed welcome_open => {
-        if !root.welcome_open && !root.update_consent_open && !EditorModel.new_dialog_open && !EditorModel.unsaved_dialog_open {
-            root.focus_main();
-        }
-    }
-    // The Edit as Text dialog holds the keyboard while open (its text box takes it on opening)
-    // and the main window takes it back when the dialog closes.
-    property <bool> raw_text_open: RawTextModel.is_open;
-    changed raw_text_open => {
-        if !root.raw_text_open && !EditorModel.new_dialog_open && !EditorModel.unsaved_dialog_open {
-            root.focus_main();
-        }
-    }
-    // The Angle Sweep dialog the same way: it takes the keyboard on opening and gives it back.
-    property <bool> sweep_open: SweepModel.dialog_open;
-    changed sweep_open => {
-        if !root.sweep_open && !EditorModel.new_dialog_open && !EditorModel.unsaved_dialog_open {
-            root.focus_main();
-        }
-    }
-    // Cutting mode the same way: its screen takes the keyboard on opening and the main window
-    // takes it back when the screen closes.
-    property <bool> cutting_mode_open: CuttingModeModel.open;
-    changed cutting_mode_open => {
-        if !root.cutting_mode_open && !EditorModel.new_dialog_open && !EditorModel.unsaved_dialog_open {
-            root.focus_main();
-        }
-    }
+        && !EditorModel.startup_restore_pending;
+    // Where several dialogs are open, name the one on top.
+    out property <string> open_dialog: HelpModel.glossary_open ? "Glossary"
+        : ShortcutsModel.open ? "Keyboard Shortcuts"
+        : root.welcome_open ? "Welcome to Pleochroma Cut"
+        : PreferencesModel.dialog_open ? "Preferences"
+        : JobCopyModel.open ? "Copy to Materials"
+        : JobEditModel.open ? "Edit Render Job"
+        : RawTextModel.is_open ? "Edit as Text"
+        : TutorialsModel.browser_open ? "Tutorials"
+        : SweepModel.dialog_open ? "Angle Sweep"
+        : RiChartModel.open ? "RI Chart"
+        : ExportModel.is_open ? "Export High-Resolution Render"
+        : RenderJobsModel.panel_open ? "Render Jobs"
+        : RiBatchModel.visible ? "Compute RI Ranges"
+        : BatchModel.tilt_visible ? "Tilt Curves"
+        : BatchModel.preview_visible ? "Preview Images"
+        : LibraryModel.metadata_editor_open ? "Edit Design Metadata"
+        : EditorModel.gear_remap_open ? "Confirm Index Remap"
+        : RetargetModel.compare_open ? "Compare to Baseline"
+        : RetargetModel.is_open ? "Retarget for Material"
+        : EditorModel.new_dialog_open ? "New Design"
+        : RemoteWorkerModel.dialog_open ? "Remote Coordinator"
+        : LibraryModel.import_open ? "Import Designs"
+        : DesignSheetModel.open ? "Design Sheet"
+        : TiltModel.dialog_open ? "Tilt Performance"
+        : ViewportModel.material_editor_open ? "Gem Material Editor"
+        : "";
 
-    // The dialogs without a handler of their own above (New Design, Retarget, Gear Remap, the
-    // material editor, the performance graph, the anchor explainer, the metadata editor, the
-    // batch questions, the Render Jobs panel, Shortcuts, Preferences and the glossary): each
-    // removes the item that held the keyboard when it closes, which would leave no focused item
-    // and silence every shortcut until the next click. Whichever of them closes last hands the
-    // keyboard back, unless one of the other dialogs (or the unsaved-changes question) is still
-    // up and keeps it.
-    // The command palette is one of them, and so are the Retarget dialog's Compare-only mode
-    // and the colour-conflict question, which draw a scrim of their own. The Edit Job dialog,
-    // its "Render this job again?" question, Copy to Materials, the RI chart, the RI range batch
-    // and the export's RI range wait are the same kind.
-    out property <bool> other_overlay_open: EditorModel.new_dialog_open || EditorModel.gear_remap_open
-        || EditorModel.anchor_explainer_open || EditorModel.unsaved_dialog_open
-        || CommandPaletteModel.open || RetargetModel.compare_open
+    out property <bool> dialog_open: root.open_dialog != "" || CommandPaletteModel.open || CuttingModeModel.open
+        || EditorModel.anchor_explainer_open || EditorModel.unsaved_dialog_open || EditorModel.write_confirm_open
+        || EditorModel.startup_restore_path != ""
         || (PhysicscolorModel.ui_enabled && PhysicscolorModel.color_conflict_name != "")
-        || RetargetModel.is_open || ViewportModel.material_editor_open || TiltModel.dialog_open
-        || LibraryModel.metadata_editor_open || BatchModel.preview_visible || BatchModel.tilt_visible
-        || RenderJobsModel.panel_open || ShortcutsModel.open || PreferencesModel.dialog_open
-        || HelpModel.glossary_open || root.welcome_open || root.update_consent_open
-        || root.radv_prompt_open || RemoteWorkerModel.use_remote_prompt_open
-        || root.close_confirm_open || root.tutorials_browser_open || root.raw_text_open
-        || root.sweep_open || root.cutting_mode_open
-        || ExportModel.is_open
-        || JobEditModel.open || JobEditModel.requeue_question_open || JobCopyModel.open
-        || RiChartModel.open || RiBatchModel.visible || RiFieldModel.export_waiting;
-    changed other_overlay_open => {
-        if !root.other_overlay_open {
-            root.focus_main();
-        }
-    }
+        || RemoteWorkerModel.use_remote_prompt_open || root.close_confirm_open
+        || JobEditModel.requeue_question_open || RiFieldModel.export_waiting;
+
+    // Start-up questions wait while the window has another dialog or a guide open.
+    out property <bool> update_consent_open: UpdateModel.consent_pending && EditorModel.enabled
+        && !PreferencesModel.first_run_tour_pending && !GuideModel.open && !root.dialog_open
+        && !EditorModel.startup_restore_pending;
+    out property <bool> radv_prompt_open: RadvWorkaroundModel.prompt_pending && EditorModel.enabled
+        && !PreferencesModel.first_run_tour_pending && !GuideModel.open && !root.dialog_open
+        && !EditorModel.startup_restore_pending && !UpdateModel.consent_pending;
+    out property <bool> overlay_open: root.dialog_open || root.update_consent_open || root.radv_prompt_open;
 
     property <bool> inline_compare_open: CompareModel.optimizer_inline_open;
-    changed inline_compare_open => {
-        CompareModel.inline_visibility_changed();
-        if !root.inline_compare_open && !root.other_overlay_open {
-            root.focus_main();
-        }
-    }
+    changed inline_compare_open => { CompareModel.inline_visibility_changed(); }
     property <bool> inline_compare_hidden: CompareModel.optimizer_inline_open
         && (root.active_tab != 0 || !EditorModel.enabled);
     changed inline_compare_hidden => {

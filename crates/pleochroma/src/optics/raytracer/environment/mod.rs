@@ -9,8 +9,8 @@
 //! - `Studio` (`Daylight`, `Incandescent`, `RingLights`, `DarkSpotlight`): the analytic
 //!   studio rig -- a charcoal backdrop, one key softbox, one fill and sixteen ring
 //!   pinpoints. Its arithmetic is pinned by golden images and never changes.
-//! - `IsoHemisphere`: a uniformly radiant upper hemisphere at radiance 1, nothing below
-//!   the girdle plane -- the ISO-standard viewing geometry.
+//! - `IsoHemisphere`: a uniformly radiant half sky at radiance 1 about the sky axis, nothing
+//!   below its horizon -- the ISO-standard viewing geometry.
 //! - `LightTent`: a jewellery light tent -- dim tent walls, one broad overhead softbox,
 //!   three black cards on the ring positions away from the key (the contrast
 //!   photographers add so a diamond reads as a facet pattern rather than a white blur),
@@ -21,7 +21,8 @@
 //!   (about 82 % of the horizontal irradiance at the default key elevation), sampled by
 //!   analytic next-event estimation with uniform cone sampling and balance-heuristic MIS
 //!   (see `rig.rs`). The sun is the only analytic light with an NEE technique.
-//! - `Aset` (id 4): the contrast view (zone-coloured spectral power by exit elevation).
+//! - `Aset` (id 4): the contrast view (zone-colored spectral power by exit elevation about
+//!   the sky axis).
 //! - `Studio` also carries `IlluminantA` (2856 K); `LightTent` also carries `ShopLights`,
 //!   `WindowDaylight` and `WhiteTray`, which differ only in their [`TentParams`].
 //!
@@ -39,10 +40,11 @@
 use glam::Vec3;
 
 mod nee;
-mod rig;
+pub(crate) mod rig;
 mod source;
 mod spectral;
-mod sun;
+mod studio_lights;
+pub(crate) mod sun;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -52,11 +54,15 @@ mod tests_hdr_exposure;
 #[cfg(test)]
 mod tests_hdr_rotation;
 #[cfg(test)]
+mod tests_hoisting;
+#[cfg(test)]
 mod tests_mirror;
 #[cfg(test)]
 mod tests_pins;
 #[cfg(test)]
 mod tests_shadow;
+#[cfg(test)]
+mod tests_sky_axis;
 #[cfg(test)]
 mod tests_tray;
 mod tray;
@@ -73,7 +79,9 @@ pub use crate::renderer::env_map::{EnvRotation, HdrOrientation};
 
 // source.rs
 pub use source::{BACKDROP_GREY, EnvironmentSource, hdr_rgb_at_exposure};
+// studio_lights.rs
 pub(crate) use source::{clamp_surface_glare, environment_white_balance};
+pub use studio_lights::StudioLights;
 
 // tray.rs
 pub use tray::{
@@ -86,26 +94,30 @@ pub use tray_shadow::{
 };
 
 // nee.rs, rig.rs
-pub(super) use nee::{environment_nee_pdf, environment_supports_nee, sample_environment_for_nee};
-pub use rig::aset_zone_amplitudes;
-#[cfg(feature = "beam")]
-pub(crate) use rig::horizon_blend;
-pub(crate) use rig::{
-    sample_environment_channel, sample_environment_channel_at, sample_environment_channels,
+pub(super) use nee::{
+    effective_light_mis, environment_nee_pdf, environment_supports_nee, sample_environment_for_nee,
 };
+pub use rig::aset_zone_amplitudes;
+pub(crate) use rig::sample_environment_channel_at_with_basis;
+// The one-shot lookups are the tests' reference: production carries a basis.
+#[cfg(test)]
+pub(crate) use rig::{sample_environment_channel, sample_environment_channels};
+// The one-shot lookup is the tests' reference: production carries a basis.
+#[cfg(test)]
+pub(crate) use rig::sample_environment_channel_at;
 // The one-shot lookup is the tests' reference: production goes through
 // `sample_environment_channels_at_with_bases`.
 #[cfg(test)]
 pub(crate) use rig::sample_environment_channels_at;
-// `sample_environment_channels_with_bases` has no production caller: only the `_at` variant is
-// used (by the transport); the other is called by `_at_with_bases` and the tests.
+// The transport carries bases through `_at_with_bases`.
 pub(crate) use rig::sample_environment_channels_at_with_bases;
-#[cfg(test)]
-pub(crate) use rig::sample_environment_channels_with_bases;
-// The sun disc's constants, for the beam tracer's exact disc integration (beam guide §11.4);
-// the beam tracer is its only user, so the re-export exists only with the `beam` feature.
-#[cfg(feature = "beam")]
-pub(crate) use sun::{SUN_DISC_COS, SUN_RADIANCE};
+// The path cache carries the bases of its wavelengths through the `_with_basis` /
+// `_with_bases` lookups.
+pub(crate) use rig::{
+    sample_environment_channel_with_basis, sample_environment_channels_with_bases,
+};
+// The sun disc's cosine, for the whitted tracer's frost shading.
+pub(crate) use sun::SUN_DISC_COS;
 
 /// The analytic sun's cone sampler for key direction `key_dir`, for the GPU Tier-2 twin check
 /// (`renderer::gpu::environment_check::sun_nee`): the direction drawn from `(u0, u1)` and the
@@ -131,8 +143,21 @@ pub(crate) fn sun_nee_reference_factor(key_dir: Vec3) -> f32 {
 pub(crate) fn sun_nee_reference_pdf(key_dir: Vec3, dir: Vec3) -> f32 {
     sun::sun_nee_pdf(key_dir, dir)
 }
+
+/// The effective MIS weight of a path-sampled escape along `dir` (`rig::daylight_sun_effective_mis`)
+/// for the light weight `light_weight`, with no observer and the head shadow off, for the same GPU
+/// check.
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
+#[must_use]
+pub(crate) fn sun_nee_reference_effective_mis(
+    rig: &crate::optics::studio_rig::StudioRig,
+    dir: Vec3,
+    light_weight: f32,
+) -> f32 {
+    rig::daylight_sun_effective_mis(dir, rig, Vec3::ZERO, head_shadow_cosines(0.0), light_weight)
+}
 pub use rig::{
-    sample_studio_environment_with_rig, sample_studio_environment_with_rig_shadow,
+    ShadowTray, sample_studio_environment_with_rig, sample_studio_environment_with_rig_shadow,
     sample_studio_environment_with_rig_shadow_tray, sample_studio_environment_with_rig_spec_power,
     sample_studio_environment_with_rig_spec_power_shadow,
     sample_studio_environment_with_rig_spec_power_shadow_tray,
@@ -142,6 +167,9 @@ pub use rig::{
 // spectral.rs
 use spectral::{BlackbodyNorm, IlluminantSpectrum};
 pub use spectral::{blackbody_spectrum, d65_relative_spectral_power};
+// The GPU table buffer (`renderer::gpu::cie_tables`) uses both D65 segments.
+#[cfg(any(test, feature = "gpu"))]
+pub(crate) use spectral::{CIE_D65_SPD_300_380_10NM, CIE_D65_SPD_380_780_10NM};
 
 /// Default observer head-shadow size, degrees: fully dark within 14 degrees of the eye
 /// direction, gone by 18 (a 16 degree cone, softened so its edge does not alias).
@@ -264,22 +292,32 @@ pub enum LightingPreset {
     Incandescent,
     RingLights,
     DarkSpotlight,
+    /// The grading tray ([`LightingModel::IsoHemisphere`]): an evenly lit half sky.
+    ///
+    /// The half sky lies about the sky axis. Elevation is measured from the plane normal to that axis, so
+    /// `dot(direction, sky_axis)` is its sine. It stays with the viewer
+    /// ([`Self::stays_with_viewer`]); the axis is `+Y`, table up, unless the description was
+    /// turned towards a camera ([`EnvironmentSource::for_viewer`]).
     IsoHemisphere,
     #[default]
     LightTent,
     DaylightDome,
-    /// A 365 nm UV lamp: the `Studio` rig geometry lit by a narrow Gaussian line, no
+    /// A 365 nm line lamp: the `Studio` rig geometry lit by a narrow Gaussian line, no
     /// ambient backdrop and no white balance (see [`LightingPreset::uses_white_balance`]).
     /// Declared after the earlier variants, which keeps their postcard indices fixed.
     UvLamp365,
-    /// A 395 nm UV LED lamp (same rig as [`Self::UvLamp365`]); its tail reaches into the
-    /// violet, so a non-fluorescent stone looks faintly violet under it.
+    /// A 395 nm LED line lamp (same rig as [`Self::UvLamp365`]); its tail reaches into the
+    /// violet, so a stone looks faintly violet under it.
     UvLamp395,
     /// Clear-sky daylight with a physically bright, small direct sun
     /// ([`LightingModel::DaylightSun`]). Declared last, keeping earlier postcard indices fixed.
     DaylightSun,
-    /// ASET-style contrast view ([`LightingModel::Aset`]): the environment is coloured by
-    /// the exit elevation, identity white balance, no adaptation.
+    /// ASET-style contrast view ([`LightingModel::Aset`]): zone colors by exit elevation.
+    ///
+    /// The elevation is that above the plane normal to the sky axis; identity white balance,
+    /// no adaptation. It stays with the viewer ([`Self::stays_with_viewer`]); the axis is `+Y`,
+    /// table up, unless the description was turned towards a camera
+    /// ([`EnvironmentSource::for_viewer`]).
     Aset,
     /// Jewellery shop: bright diffuse walls plus pinpoint spots (`LightTent` model).
     ShopLights,
@@ -287,7 +325,7 @@ pub enum LightingPreset {
     WindowDaylight,
     /// White tray lit from below: bright uniform walls and ground (`LightTent` model).
     WhiteTray,
-    /// Illuminant A (2856 K), the colour-change standard: the `Studio` rig, Planckian,
+    /// Illuminant A (2856 K), the color-change standard: the `Studio` rig, Planckian,
     /// Bradford white balance.
     IlluminantA,
 }
@@ -323,7 +361,7 @@ impl LightingPreset {
     ///
     /// Matches the `lighting_options` combo box in `apps/pleochroma-cut/ui/models/viewport.slint`:
     /// the light tent (the default), the grading tray, the tent variants, the daylight models,
-    /// the product-photography rigs, the contrast view, then the UV lamps. The enum declaration
+    /// the product-photography rigs, the contrast view, then the line lamps. The enum declaration
     /// order (the postcard variant index) is separate.
     pub const ALL: [Self; 15] = [
         Self::LightTent,
@@ -420,7 +458,7 @@ impl LightingPreset {
                 spot_mult: 1.2,
                 tent: TentParams::DEFAULT,
             },
-            // The UV lamps are not Planckian: `temp_k` is unused by their spectrum and white
+            // The line lamps are not Planckian: `temp_k` is unused by their spectrum and white
             // balance, so 6500 K is a placeholder.
             Self::Daylight
             | Self::IsoHemisphere
@@ -436,7 +474,30 @@ impl LightingPreset {
         }
     }
 
-    /// The user-facing display label. The Daylight preset is D65 (6500 K), and its label says so.
+    /// The name a person reads in lists and messages. The stored name is [`Self::label`].
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::LightTent => "Light Tent + Black Cards",
+            Self::IsoHemisphere => "Grading Tray (D65 Hemisphere + Head Shadow)",
+            Self::WhiteTray => "White Tray (Lit from Below)",
+            Self::ShopLights => "Jewelry Shop (Diffuse + Spots)",
+            Self::WindowDaylight => "Window Daylight",
+            Self::DaylightDome => "Daylight Sky (No Sun)",
+            Self::DaylightSun => "Daylight Sky + Direct Sun",
+            Self::Daylight => "D65 Daylight (6500 K)",
+            Self::Incandescent => "Incandescent (3200 K)",
+            Self::IlluminantA => "Incandescent A (2856 K)",
+            Self::RingLights => "Gem Studio Ring Lights",
+            Self::DarkSpotlight => "Dramatic Dark Spotlight",
+            Self::Aset => "Contrast View (ASET-Style)",
+            Self::UvLamp365 => "UV Lamp 365 nm",
+            Self::UvLamp395 => "UV Lamp 395 nm",
+        }
+    }
+
+    /// The name that settings, designs and files store. Never change it; what a person reads is
+    /// [`Self::title`].
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -576,14 +637,14 @@ impl LightingPreset {
         )
     }
 
-    /// Whether this preset is a UV lamp ([`Self::UvLamp365`], [`Self::UvLamp395`]): a
+    /// Whether this preset is a line lamp ([`Self::UvLamp365`], [`Self::UvLamp395`]): a
     /// narrow Gaussian line source, CPU-only (`scene_routes_to_gpu` is `false`).
     #[must_use]
     pub const fn is_uv_lamp(self) -> bool {
         matches!(self, Self::UvLamp365 | Self::UvLamp395)
     }
 
-    /// Centre wavelength and FWHM (nm) of a UV lamp's Gaussian line, `None` for every
+    /// Centre wavelength and FWHM (nm) of a line lamp's Gaussian line, `None` for every
     /// other preset: 365 nm / 10 nm and 395 nm / 12 nm.
     #[must_use]
     pub const fn uv_line(self) -> Option<(f32, f32)> {
@@ -596,14 +657,14 @@ impl LightingPreset {
 
     /// Whether the von-Kries white balance toward D65 applies: only the Planckian
     /// presets (`Incandescent`, `IlluminantA`, `RingLights`, `DarkSpotlight`, `LightTent`). The D65
-    /// presets are already D65-white (identity), and the UV lamps have no meaningful
+    /// presets are already D65-white (identity), and the line lamps have no meaningful
     /// white point at all (identity: the stone shows the lamp's own color).
     #[must_use]
     pub const fn uses_white_balance(self) -> bool {
         !self.uses_d65() && !self.is_uv_lamp() && !matches!(self, Self::Aset)
     }
 
-    /// Whether the `Studio` rig adds its dim ambient backdrop term. `false` for the UV
+    /// Whether the `Studio` rig adds its dim ambient backdrop term. `false` for the line
     /// lamps: a dark room with only the lamp lit.
     #[must_use]
     pub const fn has_ambient_fill(self) -> bool {
@@ -612,8 +673,17 @@ impl LightingPreset {
 
     /// Relative spectral power of this preset's illuminant at `lambda_nm`: the
     /// tabulated CIE D65 curve where [`Self::uses_d65`], a unit-peak Gaussian line for
-    /// the UV lamps, else a Planckian fit at the preset's color temperature.
+    /// the line lamps, else a Planckian fit at the preset's color temperature.
+    ///
+    /// Never inlined: this is the one evaluation of the preset's spectral power that every
+    /// single-wavelength lookup and every tray landing reads, so they hold one value by
+    /// construction. The Planckian `exp` and `powi` (and the line lamp's `exp`) can round in the
+    /// last bit differently when the compiler hoists or specialises them in one inlined copy and
+    /// not in another (the tray landing differed from the per-channel path by 1
+    /// ulp for the light tent). A table would change the values by interpolation, and a static
+    /// cache is not allowed, so a single compiled copy is the guarantee that keeps every bit.
     #[must_use]
+    #[inline(never)]
     pub fn spectral_power(self, lambda_nm: f32) -> f32 {
         self.illuminant_spectrum().power(lambda_nm)
     }
@@ -635,8 +705,26 @@ impl LightingPreset {
         }
     }
 
+    /// Whether this lighting stays with the viewer: the zenith of the grading tray and of the
+    /// contrast view follows the camera ([`EnvironmentSource::for_viewer`]), while every other
+    /// lighting describes a room and stays fixed to the stone.
+    #[must_use]
+    pub const fn stays_with_viewer(self) -> bool {
+        matches!(self, Self::IsoHemisphere | Self::Aset)
+    }
+
+    /// Whether the Stone Shadow and the Tray Reflection apply under this preset.
+    ///
+    /// They do where neither [`Self::stays_with_viewer`] nor [`Self::is_uv_lamp`] holds. A
+    /// scene also needs an analytic light and a lit backdrop, which the callers check.
+    #[must_use]
+    pub const fn tray_options_apply(self) -> bool {
+        !self.stays_with_viewer() && !self.is_uv_lamp()
+    }
+
     /// An [`EnvironmentSource::Studio`] for this preset with the default backdrop, glare and
-    /// head shadow, e.g. `LightingPreset::RingLights.studio(1.0, 0.85, 0.95)`.
+    /// head shadow and the sky axis over the table, e.g.
+    /// `LightingPreset::RingLights.studio(1.0, 0.85, 0.95)`.
     #[must_use]
     pub const fn studio(
         self,
@@ -652,14 +740,17 @@ impl LightingPreset {
             backdrop: 0.0,
             surface_glare: 1.0,
             head_shadow_deg: DEFAULT_HEAD_SHADOW_DEG,
+            sky_axis: Vec3::Y,
             tray_shadow: None,
             tray_mirror: None,
         }
     }
 }
 
-/// Studio-rig radiance along `dir` at wavelength `lambda_nm`, with no observer. The lit
-/// models' head shadow is off here; see [`sample_studio_environment_observed`].
+/// Studio-rig radiance along `dir` at wavelength `lambda_nm`, with no observer.
+///
+/// The lit models' head shadow is off here; see [`sample_studio_environment_observed`]. The
+/// sky axis of the grading tray and the contrast view is over the table.
 ///
 /// Builds a [`StudioRig`](crate::optics::studio_rig::StudioRig) on every call. For many
 /// directions under one light pose, build the rig once and call
@@ -690,7 +781,7 @@ pub fn sample_studio_environment(
 /// pixel's primary ray). The lit models darken exit directions inside the head-shadow cone
 /// around it, which gives the dark table reflections of a face-up stone. `Studio` and `Aset`
 /// ignore it, and `Vec3::ZERO` disables the shadow (every dot product is `0.0`, outside the
-/// cone).
+/// cone). The sky axis of the grading tray and the contrast view is over the table.
 #[must_use]
 pub fn sample_studio_environment_observed(
     dir: Vec3,

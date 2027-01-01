@@ -1,0 +1,28 @@
+import { Theme } from "../../../theme.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { OptimizeModel, OptimizeRunState } from "../../../models/optimize.slint";
+import { LiveText } from "../../live_text.slint";
+import { WrapNote } from "../wrap_note.slint";
+
+// The status box of Optimize: the progress of a run, or how it ended. The progress lines change
+// with every try and are not read out; only the ending is.
+export component RunStatusBox inherits Rectangle {
+    property <bool> status_neutral: OptimizeModel.run_state == OptimizeRunState.nothing || OptimizeModel.run_state == OptimizeRunState.stopped;
+    property <color> status_ink: OptimizeModel.run_state == OptimizeRunState.running ? Theme.accent-amber
+        : ((OptimizeModel.run_state == OptimizeRunState.no-gain || OptimizeModel.run_state == OptimizeRunState.failed) ? Theme.accent-ruby
+            : (root.status_neutral ? Theme.text-secondary : Theme.accent-emerald));
+
+    background: Theme.bg-input;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: root.status_neutral ? Theme.border-medium : root.status_ink;
+
+    VerticalLayout {
+        padding: 6px;
+        if OptimizeModel.run_state == OptimizeRunState.running: WrapNote { text: EditorModel.optimize_status; font_size: 10px; ink: root.status_ink; }
+        if OptimizeModel.run_state != OptimizeRunState.running: Rectangle {
+            height: ended.preferred-height;
+            ended := LiveText { x: 0px; y: 0px; width: parent.width; text: EditorModel.optimize_status; font-size: 10px; color: root.status_ink; wrap: word-wrap; }
+        }
+    }
+}

@@ -1,0 +1,369 @@
+// The units of the kit's menu, popover and floating panel.
+import { KitButton } from "@pleochroma-kit/components/kit/parts.slint";
+import { KitMenu, KitMenuItem, KitMenuRule, KitPopover } from "@pleochroma-kit/components/kit/menu.slint";
+import { FloatPanel } from "@pleochroma-kit/components/kit/modal.slint";
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { PopupPlace } from "../../../ui/models/popup_place.slint";
+import { HeaderToolbar } from "../../../ui/components/header.slint";
+import { PresetMenu } from "../../../ui/components/value_slider.slint";
+import { SliderPreset } from "../../../ui/models/sliders.slint";
+import { RenderColorControl } from "../../../ui/components/gem_viewport/render_color_picker.slint";
+import { ParametersPanel } from "../../../ui/components/parameters_panel/parameters_panel.slint";
+import { RigGallery } from "../../../ui/components/parameters_panel/rig_gallery.slint";
+import { CutList } from "../../../ui/components/rough_planner/cut_list.slint";
+import { ScanCard } from "../../../ui/components/rough_planner/scan_card.slint";
+import { SavedList } from "../../../ui/components/rough_planner/saved_list.slint";
+import { ResultsColumn } from "../../../ui/components/rough_planner/results_panel.slint";
+import { AxisPanel } from "../../../ui/components/rough_planner/axis_panel.slint";
+
+export { PopupPlace }
+
+// The header of the main window: its buttons and its two layouts.
+export component HeaderToolbarUnit inherits Window {
+    out property <bool> two_rows: header.compact;
+    out property <length> fold_width: header.one_row_w;
+
+    in property <length> unit_width: 1300px;
+    in property <length> unit_height: 60px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    header := HeaderToolbar {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+    }
+}
+
+export component KitMenuUnit inherits Window {
+    in property <bool> two_on: false;
+    in property <bool> three;
+    in property <bool> four_there;
+    in property <bool> only_two;
+    // A text for a fifth entry with a detail; none while empty.
+    in property <string> detail;
+    // A sixth entry with an accessible name of its own.
+    in property <bool> labelled;
+    // More entries after the others.
+    in property <int> extra;
+    in property <length> menu_room: 300px;
+    callback chosen(string);
+    callback wheeled();
+
+    width: 400px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    TouchArea {
+        scroll-event(event) => {
+            root.wheeled();
+            accept
+        }
+    }
+
+    opener := KitButton {
+        x: 0px;
+        y: 0px;
+        text: "Open";
+        clicked => { menu.show(); }
+    }
+    under := KitButton {
+        x: 300px;
+        y: 0px;
+        text: "Under";
+        clicked => { root.chosen("under"); }
+    }
+
+    // What an entry inside an `if` or a `for` chose; it is told once the menu has closed.
+    property <string> picked;
+    property <bool> menu_open: menu.is-open;
+    changed menu_open => {
+        if !root.menu_open && root.picked != "" {
+            let choice = root.picked;
+            root.picked = "";
+            root.chosen(choice);
+        }
+    }
+
+    menu := PopupWindow {
+        x: 0px;
+        y: 40px;
+        width: 220px;
+        height: min(list.wanted_height, root.menu_room);
+        close-policy: close-on-click-outside;
+
+        list := KitMenu {
+            title: "Example";
+            close => { menu.close(); }
+
+            if !root.only_two: one := KitMenuItem {
+                text: "One";
+                activated => { root.picked = "one"; menu.close(); }
+            }
+            two := KitMenuItem {
+                text: "Two";
+                enabled: root.two_on;
+                reason: "Open a design first.";
+                hint: "Does two.";
+                activated => {
+                    menu.close();
+                    root.chosen("two");
+                }
+            }
+            divider := KitMenuRule { }
+            if !root.only_two: three_entry := KitMenuItem {
+                text: "Three";
+                stays_open: true;
+                checkable: true;
+                checked: root.three;
+                activated => { root.chosen("three"); }
+            }
+            if root.four_there: four := KitMenuItem {
+                text: "Four";
+                activated => { root.picked = "four"; menu.close(); }
+            }
+            if root.detail != "": five := KitMenuItem {
+                text: "Five";
+                detail: root.detail;
+                activated => { menu.close(); }
+            }
+            if root.labelled: six := KitMenuItem {
+                text: "Six";
+                label: "The sixth entry";
+                activated => { menu.close(); }
+            }
+            for number in root.extra: KitMenuItem {
+                text: "Extra " + number;
+                activated => { root.picked = "extra " + number; menu.close(); }
+            }
+        }
+    }
+}
+
+// The list of shape cuts of the Rough Planner alone, at the width of its left column.
+export component CutListUnit inherits Window {
+    width: 316px;
+    height: 500px;
+    default-font-family: "FixedTestFont";
+
+    CutList { }
+}
+
+// The Saved Plans tab of the Rough Planner alone, on a base surface that gets a lost keyboard
+// back.
+export component SavedListUnit inherits Window {
+    width: 350px;
+    height: 500px;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        SavedList { }
+    }
+
+    KeyboardWatch { at_rest: base.has-focus; }
+}
+
+// The scan card of step 1 in the width of the planner's left column.
+export component ScanCardUnit inherits Window {
+    width: 316px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+
+    ScanCard { x: 0px; y: 0px; width: root.width; }
+}
+
+// The Layouts tab of the Rough Planner alone, at the width of its right column.
+export component ResultsColumnUnit inherits Window {
+    width: 372px;
+    height: 760px;
+    default-font-family: "FixedTestFont";
+
+    ResultsColumn { }
+}
+
+// The rig gallery alone, as the content of the panel's popover.
+export component RigGalleryUnit inherits Window {
+    width: 360px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    callback picked(int);
+
+    RigGallery {
+        width: 100%;
+        height: 100%;
+        picked(i) => { root.picked(i); }
+    }
+}
+
+// The side panel's look tabs with a button beside them; `escaped` is an Escape the panel left
+// alone.
+export component ParametersPanelUnit inherits Window {
+    // The window's height; the panel is 60 px shorter.
+    in property <length> tall: 700px;
+    width: 720px;
+    height: root.tall;
+    default-font-family: "FixedTestFont";
+    callback beside_pressed();
+    callback escaped();
+
+    FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 360px;
+        height: root.height - 60px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escaped();
+                return accept;
+            }
+            return reject;
+        }
+
+        ParametersPanel {
+            width: 100%;
+            height: 100%;
+        }
+    }
+    KitButton {
+        x: 400px;
+        y: 0px;
+        text: "Beside";
+        clicked => { root.beside_pressed(); }
+    }
+}
+
+export component KitPopoverUnit inherits Window {
+    width: 400px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    opener := KitButton {
+        x: 0px;
+        y: 0px;
+        text: "Open";
+        clicked => { card.show(); }
+    }
+
+    card := PopupWindow {
+        x: 0px;
+        y: 40px;
+        width: 220px;
+        height: 100px;
+        close-policy: close-on-click-outside;
+
+        popover := KitPopover {
+            title: "Example";
+            close => { card.close(); }
+            VerticalLayout {
+                padding: 6px;
+                spacing: 6px;
+                first := KitButton { text: "First"; }
+                second := KitButton { text: "Second"; }
+            }
+        }
+    }
+}
+
+// The "Typical" menu of a slider, with a control before it that can take the keyboard.
+export component PresetMenuUnit inherits Window {
+    width: 500px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+    in property <[SliderPreset]> presets;
+    in property <bool> on: true;
+    in property <string> hint;
+    in property <string> reason;
+    callback chosen(float);
+
+    before := KitButton { x: 0px; y: 0px; text: "Before"; }
+    menu_button := PresetMenu {
+        x: 380px;
+        y: 40px;
+        presets: root.presets;
+        enabled: root.on;
+        label: "Typical";
+        hint: root.hint;
+        reason: root.reason;
+        chosen(v) => { root.chosen(v); }
+    }
+}
+
+// The color control of the render view alone, with room for its popup.
+export component RenderColorControlUnit inherits Window {
+    width: 400px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+
+    control := RenderColorControl {
+        x: 20px;
+        y: 20px;
+    }
+}
+
+// The crystal axis step in the width of the planner's left column.
+export component AxisPanelUnit inherits Window {
+    width: 316px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    // An Escape that reached the window's own scope.
+    callback escaped();
+
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escaped();
+                return accept;
+            }
+            return reject;
+        }
+
+        AxisPanel { x: 0px; y: 0px; width: root.width; }
+    }
+
+    KeyboardWatch { at_rest: base.has-focus; }
+}
+
+export component FloatPanelUnit inherits Window {
+    in property <bool> open;
+    in property <bool> button_there: true;
+    callback window_key(string);
+    callback stone_clicked();
+    callback closed();
+
+    width: 600px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            root.window_key(event.text);
+            return accept;
+        }
+
+        stone := TouchArea {
+            clicked => { root.stone_clicked(); }
+        }
+        if root.open: panel := FloatPanel {
+            title: "Builder";
+            x: 350px;
+            y: 50px;
+            width: 200px;
+            height: 200px;
+            closed => { root.closed(); }
+            if root.button_there: spare := KitButton {
+                x: 0px;
+                y: 0px;
+                width: 80px;
+                height: 28px;
+                text: "Spare";
+            }
+        }
+    }
+
+    KeyboardWatch { at_rest: base.has-focus; }
+}

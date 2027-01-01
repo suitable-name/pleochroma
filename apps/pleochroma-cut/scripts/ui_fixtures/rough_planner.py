@@ -2,6 +2,7 @@
 RoughPlanModel defaults, for slint-viewer screenshots.
 
 Usage: python -I rough_planner.py <app_dir> <out_dir>
+       python -I rough_planner.py --list-scenarios
 
 <app_dir> is apps/pleochroma-cut; one folder per scenario is created under <out_dir>,
 each holding a patched ui/ and assets/icon.png.
@@ -9,16 +10,15 @@ Fails loudly (non-zero exit, message on stderr) when a patched property no longe
 exists in ui/models/rough_plan.slint, so a renamed property cannot silently turn a
 scenario into an empty screenshot.
 """
+import errno
+import json
+import os
 import re
+import secrets
 import shutil
 import sys
+import tempfile
 from pathlib import Path
-
-if len(sys.argv) != 3:
-    raise SystemExit("usage: rough_planner.py <app_dir> <out_dir>")
-
-app = Path(sys.argv[1])
-out = Path(sys.argv[2])
 
 GROUP = ('{{ entry_id: {id}, name: "{name}", count: {count}, detail: "{detail}", swatch: {sw}, '
          'has_thumbnail: false, metrics: [{{ label: "Brilliance", value: "71 %" }}, {{ label: "Fire", value: "12.4" }}], '
@@ -71,20 +71,21 @@ SCENARIOS = {
                 "results_unsaved": "true", "keep_count": "1", "selected_result": "0", "view_mode": "1",
                 "expanded_index": "0", "status_text": '"The rough changed since this plan: re-plan to update it."', "status_level": "1",
                 "losses_open": "true", "excluded_ids": "[505, 606]", "excluded_names": '["Pear Brilliant", "Marquise"]',
-                "excluded_count": "2", "excluded_open": "true", "saved_plans": SAVED, "saved_open": "true",
-                "thumbnails_pending": "true"},
+                "excluded_count": "2", "excluded_open": "true", "saved_plans": SAVED, "open_step": "3",
+                "time_limit_applies": "true"},
+    "saved_plans": {**COMMON, "results": RESULTS, "saved_plans": SAVED, "results_tab": "1"},
     "loaded": {**COMMON, "results": RESULTS, "summary": '"10 layouts from 2,431 designs -- 3.2 s"',
                "loaded_banner": '"Showing the saved plan \\"Quartz block 18 x 11\\" (2026-10-12 14:03)"', "links_enabled": "false"},
-    "cuts_mesh": {**COMMON, "cuts": CUTS, "selected_cut": "2", "base_kind": "3", "inclusions_possible": "true",
+    "cuts_mesh": {**COMMON, "open_step": "2", "cuts": CUTS, "selected_cut": "2", "base_kind": "3", "inclusions_possible": "true",
                   "inclusion_rows": '["Inclusion 1: 4.6 x 4.6 x 4.6 mm, 97.3 mm³", "Inclusion 2: 1.2 x 0.8 x 3.1 mm, 2.9 mm³"]',
-                  "locate_possible": "true", "model_error": '"The cuts leave nothing of the rough."',
+                  "locate_possible": "true", "model_error": '"The cuts leave nothing of the rough."', "time_limit_applies": "true",
                   "error_text": '"Rough Y is not a number: \\"11,0\\"."'},
     # A block takes typed inclusions: the kind box, the position row with the centre hint, and the
     # size row of the kind (an ellipsoid has three axis lengths; a sphere only a diameter).
     "inclusions_ellipsoid": {**COMMON, "inclusions_possible": "true", "inclusion_placement_possible": "true",
                              "inclusion_kind_index": "2", "inclusion_x_mm": '"7.0"', "inclusion_centre_text": '"9.2, 5.5, 4.8"',
                              "inclusion_size_x_mm": '"3.0"', "inclusion_size_y_mm": '"2.0"', "inclusion_size_z_mm": '"1.5"',
-                             "inclusion_rows": '["Inclusion 1: 3.0 x 2.0 x 1.5 mm, 9.4 mm³"]',
+                             "inclusion_rows": '["Inclusion 1: 3.0 x 2.0 x 1.5 mm, 9.4 mm³"]', "time_limit_applies": "true",
                              "error_text": '"Inclusion not added: the inclusion reaches the surface of the rough. Move it inward or make it smaller."'},
     "inclusions_sphere": {**COMMON, "inclusions_possible": "true", "inclusion_placement_possible": "true",
                           "inclusion_kind_index": "1", "inclusion_centre_text": '"9.2, 5.5, 4.8"',
@@ -96,20 +97,210 @@ SCENARIOS = {
                   "confirm_replace_open": "true", "confirm_replace_count": "10", "face_from_view_armed": "true"},
 }
 
-model_rel = Path("ui/models/rough_plan.slint")
-for name, values in SCENARIOS.items():
-    dest = out / name
-    if dest.exists():
-        shutil.rmtree(dest)
-    shutil.copytree(app / "ui", dest / "ui")
-    (dest / "assets").mkdir(parents=True)
-    shutil.copy(app / "assets" / "icon.png", dest / "assets" / "icon.png")
+MANIFEST = ".owned-files.jsonl"
+
+
+def identity(path):
+    info = path.lstat()
+    return info.st_dev, info.st_ino
+
+
+def create_manifest(root):
+    token = secrets.token_hex(16)
+    manifest = root / MANIFEST
+    journal = manifest.open("x", encoding="utf-8")
+    try:
+        with journal:
+            journal.write(json.dumps([token, identity(root)]) + "\n")
+    except BaseException:
+        manifest.unlink()
+        raise
+    return token
+
+
+def open_manifest(root, mode):
+    manifest = root / MANIFEST
+    if root != root.resolve() or manifest.is_symlink() or not manifest.is_file():
+        raise ValueError(f"workspace manifest is missing or redirected: {root}")
+    return manifest.open(mode, encoding="utf-8")
+
+
+def read_manifest(journal, root, token):
+    if json.loads(journal.readline()) != [token, list(identity(root))]:
+        raise ValueError(f"workspace reservation does not match: {root}")
+    entries = []
+    for line in journal:
+        if not line.endswith("\n"):
+            raise ValueError(f"incomplete workspace manifest: {root}")
+        relative, kind, expected = json.loads(line)
+        path = Path(relative)
+        if path.anchor or not path.parts or ".." in path.parts or path == Path(MANIFEST):
+            raise ValueError(f"invalid workspace manifest path: {relative}")
+        if (kind not in ("dir", "file") or not isinstance(expected, list)
+                or len(expected) != 2 or any(type(value) is not int for value in expected)):
+            raise ValueError(f"invalid workspace manifest entry: {relative}")
+        entries.append((path, kind, tuple(expected)))
+    return entries
+
+
+def claim(journal, root, path, kind):
+    journal.write(json.dumps([path.relative_to(root).as_posix(), kind, identity(path)]) + "\n")
+    journal.flush()
+
+
+def make_directory(root, journal, path):
+    path.mkdir()
+    claim(journal, root, path, "dir")
+
+
+def copy_file(source, dest, root, journal):
+    with source.open("rb") as original, dest.open("xb") as copy:
+        claim(journal, root, dest, "file")
+        shutil.copyfileobj(original, copy)
+
+
+def copy_tree(source, dest, root, journal):
+    validate_fixture_source(source, root)
+    make_directory(root, journal, dest)
+    for entry in source.iterdir():
+        target = dest / entry.name
+        if entry.is_dir():
+            copy_tree(entry, target, root, journal)
+        else:
+            copy_file(entry, target, root, journal)
+
+
+def clean_workspace(root, token):
+    with open_manifest(root, "r") as journal:
+        entries = read_manifest(journal, root, token)
+    first_error = None
+    for relative, kind, expected in reversed(entries):
+        path = root / relative
+        try:
+            if path.parent != path.parent.resolve() or expected != identity(path):
+                continue
+            if kind == "dir":
+                remove_empty(path)
+            else:
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
+    (root / MANIFEST).unlink()
+    remove_empty(root)
+
+
+def remove_empty(path):
+    try:
+        path.rmdir()
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
+def paths_overlap(first, second):
+    return first == second or first in second.parents or second in first.parents
+
+
+def validate_fixture_source(source, root):
+    if paths_overlap(source.resolve(), root):
+        raise ValueError("the fixture workspace and source UI must be separate")
+
+
+def initialize_workspace(root):
+    try:
+        return create_manifest(root)
+    except BaseException:
+        # This caller has just created the directory exclusively.
+        remove_empty(root)
+        raise
+
+
+def reserve_screens(work, output):
+    # Resolve existing aliases before comparing the paths, even when the final leaf is new.
+    if os.path.lexists(output):
+        raise FileExistsError(f"output directory already exists: {output}")
+    work, output = work.resolve(), output.resolve()
+    if paths_overlap(work, output):
+        raise ValueError("the screenshot output and work directories must be separate")
+    work.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="run-", dir=work))
+    token = initialize_workspace(root)
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.mkdir()
+    except BaseException:
+        clean_workspace(root, token)
+        raise
+    return root, output, token
+
+
+def patch_model(dest, name, values):
+    model_rel = Path("ui/models/rough_plan.slint")
     path = dest / model_rel
     text = path.read_text(encoding="utf-8")
     for prop, value in values.items():
         pattern = re.compile(r"(property <[^>]+> " + re.escape(prop) + r")(?:: [^;]*)?;")
-        text, n = pattern.subn(lambda m: f"{m.group(1)}: {value};", text, count=1)
-        if n != 1:
-            raise SystemExit(f"{name}: property {prop} not found in {model_rel}")
+        text, count = pattern.subn(lambda m: f"{m.group(1)}: {value};", text, count=1)
+        if count != 1:
+            raise ValueError(f"{name}: property {prop} not found in {model_rel}")
     path.write_text(text, encoding="utf-8")
-    print(name, "ok")
+
+
+def write_scenarios(app, root, token):
+    validate_fixture_source(app / "ui", root)
+    with open_manifest(root, "r+") as journal:
+        read_manifest(journal, root, token)
+        journal.seek(0, os.SEEK_END)
+        for name, values in SCENARIOS.items():
+            dest = root / name
+            make_directory(root, journal, dest)
+            copy_tree(app / "ui", dest / "ui", root, journal)
+            make_directory(root, journal, dest / "assets")
+            copy_file(app / "assets" / "icon.png", dest / "assets" / "icon.png", root, journal)
+            patch_model(dest, name, values)
+            print(name, "ok")
+
+
+def write_standalone(app, output):
+    if os.path.lexists(output):
+        raise FileExistsError(f"fixture output directory already exists: {output}")
+    output = output.resolve()
+    validate_fixture_source(app / "ui", output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.mkdir()
+    token = initialize_workspace(output)
+    try:
+        write_scenarios(app, output, token)
+    except BaseException:
+        clean_workspace(output, token)
+        raise
+
+
+def main(args):
+    match args:
+        case ["--list-scenarios"]:
+            for name in SCENARIOS:
+                print(name)
+        case ["--reserve-screens", work, output]:
+            root, dest, token = reserve_screens(Path(work), Path(output))
+            print(json.dumps({"work": str(root), "output": str(dest), "token": token}))
+        case ["--clean-screens", root, token]:
+            clean_workspace(Path(root), token)
+        case ["--screens-fixtures", app, root, token]:
+            write_scenarios(Path(app), Path(root), token)
+        case [app, output] if not app.startswith("--"):
+            write_standalone(Path(app), Path(output))
+        case _:
+            raise ValueError("usage: rough_planner.py <app_dir> <out_dir>")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error)) from error

@@ -88,10 +88,6 @@ enum RadianceSource<'a> {
 
 impl RadianceSource<'_> {
     /// The radiance seen along unit direction `dir`.
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "the luminance is written as `a * b + c`, the expression the CPU metrics evaluate, so the threshold matches it bit for bit"
-    )]
     fn radiance(&self, dir: Vec3) -> f32 {
         match self {
             Self::Studio {
@@ -108,7 +104,10 @@ impl RadianceSource<'_> {
             ),
             Self::Hdr(map, rotation) => {
                 let [r, g, b] = map.radiance_rgb_rotated(dir, *rotation);
-                LUMINANCE_WEIGHTS[0] * r + (LUMINANCE_WEIGHTS[1] * g + LUMINANCE_WEIGHTS[2] * b)
+                let r = LUMINANCE_WEIGHTS[0] * r;
+                let g = LUMINANCE_WEIGHTS[1] * g;
+                let b = LUMINANCE_WEIGHTS[2] * b;
+                r + (g + b)
             }
         }
     }
@@ -116,13 +115,10 @@ impl RadianceSource<'_> {
 
 /// The `index`-th of [`HEMISPHERE_DIRECTIONS`] directions spread evenly by solid angle
 /// over the upper hemisphere (a Fibonacci spiral in height and azimuth).
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the ring radius is written as `1.0 - y * y`, the expression the CPU metrics evaluate, so the reference directions match bit for bit"
-)]
 pub(super) fn hemisphere_direction(index: usize) -> Vec3 {
     let y = (index as f32 + 0.5) / HEMISPHERE_DIRECTIONS as f32;
-    let ring_radius = (1.0 - y * y).max(0.0).sqrt();
+    let y_squared = y * y;
+    let ring_radius = (1.0 - y_squared).max(0.0).sqrt();
     let (sin_azimuth, cos_azimuth) = (index as f32 * GOLDEN_ANGLE_RAD).sin_cos();
     Vec3::new(ring_radius * cos_azimuth, y, ring_radius * sin_azimuth)
 }

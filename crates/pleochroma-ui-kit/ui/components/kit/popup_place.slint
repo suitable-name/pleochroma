@@ -1,0 +1,27 @@
+// Where a `PopupWindow` menu opens. Slint moves a popup into the window on both axes, but the
+// popup then lies over its button. So every menu asks here: `offset_y` puts it below its anchor
+// when it fits above the window's bottom edge, above the anchor when it does not (and there is
+// room there), and below otherwise; `fit_height` keeps a menu taller than either side from
+// being cut, and its body scrolls. There is nothing to do for `x`.
+export global PopupPlace {
+    // The main window's height. The `app.slint` of each app keeps it current.
+    in-out property <length> window_height: 100000px;
+
+    // The popup's `y` in its anchor's coordinates. `anchor_top` is the anchor's
+    // `absolute-position.y`, `menu_height` the popup's (fitted) height.
+    pure public function offset_y(anchor_top: length, anchor_height: length, menu_height: length, gap: length) -> length {
+        if (anchor_top + anchor_height + gap + menu_height <= window_height) {
+            return anchor_height + gap;
+        }
+        if (anchor_top - gap - menu_height >= 0px) {
+            return -menu_height - gap;
+        }
+        return anchor_height + gap;
+    }
+
+    // The height a popup of `content_height` gets: all of it when one side of the anchor has the
+    // room, else the larger side less an 8 px margin (never under 120 px).
+    pure public function fit_height(anchor_top: length, anchor_height: length, content_height: length, gap: length) -> length {
+        return max(min(content_height, max(window_height - anchor_top - anchor_height - gap - 8px, anchor_top - gap - 8px)), min(content_height, 120px));
+    }
+}

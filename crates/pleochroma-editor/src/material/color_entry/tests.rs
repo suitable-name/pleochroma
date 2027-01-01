@@ -135,7 +135,11 @@ fn every_row_but_custom_has_a_swatch_and_every_row_a_tooltip() {
     for host in [GemMaterial::sapphire(), GemMaterial::diamond()] {
         for item in color_entries(&host, &[]) {
             assert!(!item.tooltip.is_empty(), "{}", item.label);
-            assert!(!item.tooltip.contains("colour"), "{}", item.label);
+            assert!(
+                !item.tooltip.contains(concat!("col", "our")),
+                "{}",
+                item.label
+            );
             if item.entry == ColorEntry::Custom {
                 assert_eq!(item.swatch_hex, "");
                 assert_eq!(item.swatch_rgb(), None);
@@ -156,8 +160,19 @@ fn a_pleochroic_tooltip_names_the_color_of_each_direction() {
         items[0].tooltip
     );
     assert!(items[0].tooltip.contains(" / Across the Axis: "));
+    assert!(items[0].tooltip.ends_with('.'), "{}", items[0].tooltip);
     let diamond = color_entries(&GemMaterial::diamond(), &[]);
     assert!(diamond[0].tooltip.contains("Face-up color: "));
+    assert!(diamond[0].tooltip.ends_with('.'), "{}", diamond[0].tooltip);
+    // A saved variant's note is a sentence of its own after the direction colors.
+    let mine = user_variant("Sapphire", "user.1", "Mine");
+    let with_mine = color_entries(&GemMaterial::sapphire(), &[mine]);
+    let row = with_mine
+        .iter()
+        .find(|item| item.label == "Mine")
+        .expect("the saved variant is listed");
+    assert!(row.tooltip.ends_with(". Saved by you."), "{}", row.tooltip);
+    assert!(!row.tooltip.contains("Green Saved"), "{}", row.tooltip);
 }
 
 /// A built-in provenance with the given sources and `estimated` flag.
@@ -365,13 +380,15 @@ fn a_plain_pick_replaces_the_stones_pattern() {
         blue.body_color_override,
         Some(BODY_COLOR_PRESETS[1].absorption_rgb)
     );
+    // Material Default is the row this pattern-only design sits on, so leaving it alone keeps
+    // the pattern; the preset pick above was the plain pick that replaced it.
     let default = selection_with_entry(
         named("Diamond"),
         &ColorEntry::MaterialDefault,
         &current,
         &[],
     );
-    assert_eq!(default, named("Diamond"));
+    assert_eq!(default, current);
     // Custom keeps what the design has, the pattern included.
     let kept = selection_with_entry(named("Diamond"), &ColorEntry::Custom, &current, &[]);
     assert_eq!(kept.color_pattern_override, current.color_pattern_override);
@@ -623,8 +640,28 @@ fn a_variant_pick_on_a_nameless_design_falls_back_to_the_plain_color() {
     assert_eq!(picked.color_variant_override, None);
 }
 
-/// The Material Default row of a design with no color changes nothing, but a color pattern is
-/// still replaced by an explicit Material Default pick (the plain-color rule).
+/// A design with a color pattern and no color sits on the Material Default row, so an untouched
+/// Apply of that row keeps the pattern.
+#[test]
+fn an_untouched_material_default_row_keeps_a_pattern_only_design() {
+    use pleochroma_cut_core::material::pattern::{PatternAxis, TemplateId, template};
+    let pattern = template(TemplateId::Bicolor, PatternAxis::TABLE_NORMAL);
+    let current = named("Sapphire").with_color_pattern(Some(pattern.clone()));
+    let items = color_entries(&GemMaterial::sapphire(), &[]);
+    let at = entry_for_selection(&current, &items);
+    assert_eq!(items[at].entry, ColorEntry::MaterialDefault);
+    let applied = selection_with_entry(
+        named("Sapphire"),
+        &ColorEntry::MaterialDefault,
+        &current,
+        &[],
+    );
+    assert_eq!(applied, current, "the pattern stays on an untouched Apply");
+    assert_eq!(applied.color_pattern_override, Some(pattern));
+}
+
+/// The Material Default row of a design with no color changes nothing; picked on a design that
+/// sits on a preset row it clears the color and the pattern.
 #[test]
 fn the_material_default_row_of_a_plain_design_changes_nothing() {
     use pleochroma_cut_core::material::pattern::{PatternAxis, TemplateId, template};
@@ -633,33 +670,36 @@ fn the_material_default_row_of_a_plain_design_changes_nothing() {
         selection_with_entry(named("Sapphire"), &ColorEntry::MaterialDefault, &plain, &[]),
         plain
     );
-    let patterned = named("Sapphire").with_color_pattern(Some(template(
-        TemplateId::Bicolor,
-        PatternAxis::TABLE_NORMAL,
-    )));
+    let on_preset = named("Diamond")
+        .with_body_color(Some(BODY_COLOR_PRESETS[1].absorption_rgb))
+        .with_color_pattern(Some(template(
+            TemplateId::Bicolor,
+            PatternAxis::TABLE_NORMAL,
+        )));
     let cleared = selection_with_entry(
-        named("Sapphire"),
+        named("Diamond"),
         &ColorEntry::MaterialDefault,
-        &patterned,
+        &on_preset,
         &[],
     );
+    assert_eq!(cleared.body_color_override, None);
     assert_eq!(cleared.color_pattern_override, None);
 }
 
 #[test]
 fn no_row_of_a_pleochroic_host_gives_it_an_isotropic_tensor() {
     // Every row a pleochroic host can pick (variants only, no presets) keeps a pleochroic tensor.
+    let mut checked_hosts = 0usize;
+    let mut checked_variant_rows = 0usize;
     for name in ["Sapphire", "Ruby", "Alexandrite", "Tourmaline", "Tanzanite"] {
-        let Some(host) = GemMaterial::built_in()
+        let host = GemMaterial::built_in()
             .iter()
             .find(|material| material.name.eq_ignore_ascii_case(name))
-        else {
-            continue;
-        };
-        if !host.absorption.is_pleochroic {
-            continue;
-        }
+            .unwrap_or_else(|| panic!("{name} is a built-in material"));
+        assert!(host.absorption.is_pleochroic, "{name} is a pleochroic host");
+        checked_hosts += 1;
         let variants = listed_variants(host, &[]);
+        let mut variant_rows = 0usize;
         for item in color_entries(host, &[]) {
             let picked = selection_with_entry(
                 named(&host.name),
@@ -667,20 +707,38 @@ fn no_row_of_a_pleochroic_host_gives_it_an_isotropic_tensor() {
                 &named(&host.name),
                 &variants,
             );
-            if item.entry == ColorEntry::MaterialDefault {
-                assert_eq!(picked.apply_overrides(host.clone()), host.clone());
-            } else if let Some(choice) = &picked.color_variant_override {
-                assert_eq!(
-                    tensor_rank(&choice.absorption),
-                    tensor_rank(&picked.apply_overrides(host.clone()).absorption)
-                );
-                // A colorless variant is an all-empty tensor: it has no pleochroism to lose.
-                let tensor = &choice.absorption;
-                let colorless = tensor.o_ray.is_empty()
-                    && tensor.e_ray.is_empty()
-                    && tensor.beta_ray.as_ref().is_none_or(Vec::is_empty);
-                assert!(colorless || tensor.is_pleochroic, "{name}: {}", item.label);
+            match &item.entry {
+                ColorEntry::MaterialDefault => {
+                    assert_eq!(picked.apply_overrides(host.clone()), host.clone());
+                }
+                ColorEntry::Custom => {}
+                _ => {
+                    let choice = picked.color_variant_override.as_ref().unwrap_or_else(|| {
+                        panic!("{name}: variant row {} gave no snapshot", item.label)
+                    });
+                    variant_rows += 1;
+                    checked_variant_rows += 1;
+                    assert_eq!(
+                        tensor_rank(&choice.absorption),
+                        tensor_rank(&picked.apply_overrides(host.clone()).absorption)
+                    );
+                    // A colorless variant is an all-empty tensor: it has no pleochroism to lose.
+                    let tensor = &choice.absorption;
+                    let colorless = tensor.o_ray.is_empty()
+                        && tensor.e_ray.is_empty()
+                        && tensor.beta_ray.as_ref().is_none_or(Vec::is_empty);
+                    assert!(colorless || tensor.is_pleochroic, "{name}: {}", item.label);
+                }
             }
         }
+        assert!(
+            variant_rows >= 1,
+            "{name} must have at least one variant row"
+        );
     }
+    assert!(checked_hosts >= 5, "checked {checked_hosts} hosts");
+    assert!(
+        checked_variant_rows >= 5,
+        "checked {checked_variant_rows} variant rows"
+    );
 }

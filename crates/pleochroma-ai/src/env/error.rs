@@ -18,11 +18,12 @@ pub enum EnvError {
     NotClosed,
     /// The base design is a closed solid but its optical score is not a finite number.
     NonFiniteScore,
+    /// The owning run withdrew this in-flight environment operation.
+    Cancelled,
     /// The immutable preservation baseline could not be captured from the base design.
     InvalidBaseline(String),
-    /// No tier of the base design can move: every tier is horizontal, vertical, driven by a
-    /// relation, or pinned without a hinge to turn about (see
-    /// `OptimizerEnvConfig::vary_anchored`).
+    /// No tier has an executable policy coordinate after geometry, hinge, requested
+    /// bounds and numeric representation are checked.
     NoMovableTiers,
     /// Kept for compatibility. No current constructor returns it: no-light designs are valid.
     NoLightReturn,
@@ -36,6 +37,7 @@ impl fmt::Display for EnvError {
             Self::UnsupportedDesign(reason) => write!(f, "unsupported design inputs: {reason}"),
             Self::Unsolvable(error) => write!(f, "the base design does not solve: {error}"),
             Self::NotClosed => f.write_str("the base design does not bound a closed solid"),
+            Self::Cancelled => f.write_str("environment operation cancelled"),
             Self::NonFiniteScore => {
                 f.write_str("the base design's optical score is not a finite number")
             }
@@ -59,6 +61,38 @@ impl std::error::Error for EnvError {
         }
     }
 }
+
+/// Why prepared environment work could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedWorkError {
+    /// The environment is different or its state has changed since preparation.
+    Stale,
+    /// The work still has pending phases or optical results.
+    NotReady,
+}
+
+impl fmt::Display for StagedWorkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stale => "staged work belongs to a different or changed environment",
+            Self::NotReady => "staged work is not ready to complete",
+        })
+    }
+}
+
+impl std::error::Error for StagedWorkError {}
+
+/// An externally supplied evaluation total cannot be represented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvaluationCountOverflow;
+
+impl fmt::Display for EvaluationCountOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("candidate evaluation count overflow")
+    }
+}
+
+impl std::error::Error for EvaluationCountOverflow {}
 
 #[cfg(test)]
 mod tests {

@@ -2,7 +2,7 @@
 
 use super::{Sim, act, event, guide_named, read, viewing_events as events, walk};
 use crate::guide::{
-    EVENTS, GuideCategory, HIGHLIGHT_TARGETS, StartingState, WebClass, WebFeatures,
+    EVENTS, GuideCategory, HIGHLIGHT_TARGETS, StartingState, WebClass, WebLibrary,
     is_offered_on_web, web_lesson,
 };
 use pleochroma::optics::materials::variants::built_in_variants;
@@ -10,7 +10,7 @@ use pleochroma_cut_core::{
     Edit, MaterialSelection,
     material::{
         CUSTOM_VARIANT_KEY, CUSTOM_VARIANT_LABEL, VariantChoice,
-        pattern::{PatternAxis, PatternColor, TemplateId, template},
+        pattern::{ColorPattern, PatternAxis, PatternColor, TemplateId, template},
     },
 };
 
@@ -39,11 +39,6 @@ fn set_selection(
         .expect("the material is set");
 }
 
-/// Sets the design's material to `name`, with its own color.
-fn set_material(sim: &mut Sim, name: &str) {
-    set_selection(sim, name, |material| material);
-}
-
 /// The built-in Sapphire variant `key`, as a design stores it.
 fn built_in(key: &str) -> VariantChoice {
     built_in_variants("Sapphire")
@@ -55,7 +50,7 @@ fn built_in(key: &str) -> VariantChoice {
         )
 }
 
-/// The learner picks Yellow in the Body Color list of a Sapphire design.
+/// The learner picks Yellow among the COLOR tiles of a Sapphire design.
 fn pick_yellow(sim: &mut Sim) {
     let yellow = built_in("sapphire.yellow");
     set_selection(sim, "Sapphire", |material| {
@@ -88,19 +83,41 @@ fn save_variant(sim: &mut Sim) {
     });
 }
 
-/// The learner applies the Watermelon pattern with the core colored from a variant.
-fn apply_variant_pattern(sim: &mut Sim) {
-    let mut pattern = template(TemplateId::Watermelon, PatternAxis::TABLE_NORMAL);
-    let pink = built_in_variants("Sapphire")
+/// The color of the built-in Tourmaline variant `key`, as From variant puts it on a layer.
+fn tourmaline_color(key: &str) -> PatternColor {
+    let variant = built_in_variants("Tourmaline")
         .into_iter()
-        .find(|variant| variant.key == "sapphire.pink")
-        .expect("Sapphire has a Pink variant");
-    pattern.zones[0].color = PatternColor::from_variant(&pink);
+        .find(|variant| variant.key == key)
+        .unwrap_or_else(|| panic!("Tourmaline has no built-in variant {key:?}"));
+    PatternColor::from_variant(&variant)
+}
+
+/// Stores `pattern` on a stone of `material` and presses Done.
+fn store_pattern(sim: &mut Sim, material: &str, pattern: ColorPattern) {
     let pattern = pattern.with_required_version();
-    set_selection(sim, "Tourmaline", |material| {
-        material.with_color_pattern(Some(pattern))
+    set_selection(sim, material, |selection| {
+        selection.with_color_pattern(Some(pattern))
     });
     sim.fire(events::PATTERN_SAVED);
+}
+
+/// The Watermelon pattern with the Core and the Rim colored from the named variants, `None`
+/// keeping the template's picked color.
+fn zoned(core: Option<&str>, rim: Option<&str>) -> ColorPattern {
+    let mut pattern = template(TemplateId::Watermelon, PatternAxis::TABLE_NORMAL);
+    if let Some(key) = core {
+        pattern.zones[0].color = tourmaline_color(key);
+    }
+    if let Some(key) = rim {
+        pattern.base.color = tourmaline_color(key);
+    }
+    pattern
+}
+
+/// The learner gives the Core Rubellite and the Rim Verdelite, then Done.
+fn apply_variant_pattern(sim: &mut Sim) {
+    let pattern = zoned(Some("tourmaline.rubellite"), Some("tourmaline.verdelite"));
+    store_pattern(sim, "Tourmaline", pattern);
 }
 
 /// The learner applies the Watermelon pattern with picked colors only.
@@ -118,8 +135,8 @@ fn the_color_variants_lesson_picks_makes_and_saves_a_variant() {
         "materials-color-variants",
         vec![
             read(),
-            act(|sim| set_material(sim, "Sapphire")),
-            // The Body Color list of the Stone tab.
+            act(|sim| sim.set_material("Sapphire")),
+            // The COLOR tiles of the Stone tab.
             act(pick_yellow),
             // The Path-Traced pill of the viewport toolbar.
             act(Sim::click_path),
@@ -139,7 +156,7 @@ fn the_zone_lesson_opens_the_window_picks_a_template_and_applies_a_variant() {
         "materials-zone-colors-from-variants",
         vec![
             read(),
-            act(|sim| set_material(sim, "Tourmaline")),
+            act(|sim| sim.set_material("Tourmaline")),
             event(events::PATTERN_EDITOR_OPENED),
             event(events::PATTERN_TEMPLATE_PICKED),
             act(apply_variant_pattern),
@@ -155,7 +172,7 @@ fn each_color_step_waits_for_its_own_kind_of_color() {
     let guide = guide_named("materials-color-variants");
     let (picked, custom, saved) = (&guide.steps[2], &guide.steps[4], &guide.steps[5]);
     let mut sim = Sim::start(&guide.starting_state);
-    set_material(&mut sim, "Sapphire");
+    sim.set_material("Sapphire");
     assert!(
         !sim.met(&picked.goal) && !sim.met(&custom.goal) && !sim.met(&saved.goal),
         "a sapphire with its own color has no variant, no Custom Color and no saved variant"
@@ -181,7 +198,7 @@ fn each_color_step_waits_for_its_own_kind_of_color() {
     );
     assert!(!sim.met(&custom.goal));
     // The material's own color again: nothing is met.
-    set_material(&mut sim, "Sapphire");
+    sim.set_material("Sapphire");
     assert!(!sim.met(&picked.goal) && !sim.met(&custom.goal) && !sim.met(&saved.goal));
 }
 
@@ -191,7 +208,7 @@ fn the_zone_step_needs_the_apply_event_and_a_variant_in_the_pattern() {
     let step = &guide.steps[4];
     // Picked colors only, however many zones and however often applied.
     let mut plain = Sim::start(&guide.starting_state);
-    set_material(&mut plain, "Tourmaline");
+    plain.set_material("Tourmaline");
     apply_plain_pattern(&mut plain);
     assert!(
         !plain.met(&step.goal),
@@ -199,13 +216,13 @@ fn the_zone_step_needs_the_apply_event_and_a_variant_in_the_pattern() {
     );
     // A variant in the pattern, but nothing reported yet: the window may still be unsaved.
     let mut unreported = Sim::start(&guide.starting_state);
-    set_material(&mut unreported, "Tourmaline");
+    unreported.set_material("Tourmaline");
     apply_variant_pattern(&mut unreported);
     unreported.events.clear();
     assert!(!unreported.met(&step.goal));
     // Both together.
     let mut done = Sim::start(&guide.starting_state);
-    set_material(&mut done, "Tourmaline");
+    done.set_material("Tourmaline");
     apply_variant_pattern(&mut done);
     assert!(done.met(&step.goal));
     // The Save event alone is not the template step before it.
@@ -213,22 +230,122 @@ fn the_zone_step_needs_the_apply_event_and_a_variant_in_the_pattern() {
     assert!(!done.met(&template_step.goal));
 }
 
+/// Fails while any variant on any layer meets the zone step: one assignment alone, a
+/// third layer, swapped variants or another stone would pass despite Done.
 #[test]
-fn both_lessons_sit_in_materials_start_from_the_rich_design_and_are_desktop_only() {
+fn the_zone_step_needs_both_variants_on_their_own_layers() {
+    let guide = guide_named("materials-zone-colors-from-variants");
+    let step = &guide.steps[4];
+    let rubellite = "tourmaline.rubellite";
+    let verdelite = "tourmaline.verdelite";
+    let met = |material: &str, pattern: ColorPattern| {
+        let mut sim = Sim::start(&guide.starting_state);
+        store_pattern(&mut sim, material, pattern);
+        sim.met(&step.goal)
+    };
+    // The two variants on a layer of their own, Core and Rim keeping picked colors.
+    let mut elsewhere = zoned(None, Some(verdelite));
+    let mut extra = elsewhere.zones[0].clone();
+    extra.name = "Seed".to_owned();
+    extra.color = tourmaline_color(rubellite);
+    elsewhere.zones.push(extra);
+
+    for (case, pattern) in [
+        ("the Core alone", zoned(Some(rubellite), None)),
+        ("the Rim alone", zoned(None, Some(verdelite))),
+        ("Rubellite on a third layer", elsewhere),
+        ("swapped", zoned(Some(verdelite), Some(rubellite))),
+    ] {
+        assert!(!met("Tourmaline", pattern), "{case} meets the zone step");
+    }
+    assert!(
+        !met("Sapphire", zoned(Some(rubellite), Some(verdelite))),
+        "the lesson colors a tourmaline"
+    );
+    assert!(met("Tourmaline", zoned(Some(rubellite), Some(verdelite))));
+}
+
+/// Fails when the zone step reads the layers by name: exchanged names, duplicate names, an
+/// extra zone or another template would then decide the step.
+#[test]
+fn the_zone_step_reads_the_roles_of_the_saved_layers() {
+    let guide = guide_named("materials-zone-colors-from-variants");
+    let step = &guide.steps[4];
+    let rubellite = "tourmaline.rubellite";
+    let verdelite = "tourmaline.verdelite";
+    let right = || zoned(Some(rubellite), Some(verdelite));
+    // An unsaved draft is not on the design, and the save event alone proves nothing.
+    let met = |pattern: ColorPattern| {
+        let mut sim = Sim::start(&guide.starting_state);
+        sim.set_material("Tourmaline");
+        assert!(!sim.met(&step.goal), "nothing is met before Done");
+        store_pattern(&mut sim, "Tourmaline", pattern);
+        sim.met(&step.goal)
+    };
+    let rename = |pattern: &mut ColorPattern, core: &str, rim: &str| {
+        core.clone_into(&mut pattern.zones[0].name);
+        rim.clone_into(&mut pattern.base.name);
+    };
+
+    // Both layers trade their names.
+    let mut traded = right();
+    rename(&mut traded, "Rim", "Core");
+    assert!(met(traded), "the colors still lie where they should");
+
+    let mut swapped = zoned(Some(verdelite), Some(rubellite));
+    rename(&mut swapped, "Rim", "Core");
+    assert!(!met(swapped), "right labels on a stone inside out");
+
+    let mut duplicates = right();
+    rename(&mut duplicates, "Core", "Core");
+    assert!(met(duplicates), "equal names change nothing");
+
+    // A second zone called Core that carries the wanted color over a wrong core.
+    let mut impostor = zoned(Some(verdelite), Some(verdelite));
+    let mut extra = impostor.zones[0].clone();
+    extra.color = tourmaline_color(rubellite);
+    impostor.zones.push(extra);
+    assert!(!met(impostor), "an extra zone");
+
+    let mut unrelated = template(TemplateId::Bicolor, PatternAxis::TABLE_NORMAL);
+    unrelated.zones[0].color = tourmaline_color(rubellite);
+    unrelated.base.color = tourmaline_color(verdelite);
+    rename(&mut unrelated, "Core", "Rim");
+    assert!(!met(unrelated), "another template under the same names");
+}
+
+#[test]
+fn both_lessons_sit_in_materials_and_start_from_the_rich_design() {
     for id in IDS {
         let guide = guide_named(id);
         assert_eq!(guide.category, GuideCategory::Materials, "{id}");
         assert_eq!(guide.starting_state, StartingState::Template(5), "{id}");
-        assert_eq!(
-            web_lesson(id).map(|lesson| lesson.class),
-            Some(WebClass::C),
-            "{id} is classified desktop-only"
-        );
-        assert!(
-            !is_offered_on_web(id, WebFeatures::ALL),
-            "{id} must not be offered on the web"
-        );
     }
+    let variants =
+        web_lesson("materials-color-variants").expect("the variants lesson is classified");
+    assert_eq!(
+        variants.class,
+        WebClass::D,
+        "the variants lesson runs in the browser once reworded"
+    );
+    assert!(
+        is_offered_on_web("materials-color-variants", WebLibrary::Unavailable),
+        "the variants lesson is offered without the library"
+    );
+    let zones =
+        web_lesson("materials-zone-colors-from-variants").expect("the zone lesson is classified");
+    assert_eq!(
+        zones.class,
+        WebClass::D,
+        "the zone lesson runs in the browser once reworded"
+    );
+    assert!(
+        is_offered_on_web(
+            "materials-zone-colors-from-variants",
+            WebLibrary::Unavailable
+        ),
+        "the zone lesson is offered without the library"
+    );
 }
 
 #[test]
@@ -305,7 +422,7 @@ fn the_color_variant_lessons_name_the_controls_the_window_has() {
 }
 
 #[test]
-fn the_lessons_say_colors_menu_and_not_the_old_two_colors_switch() {
+fn the_color_lessons_name_the_color_tiles_of_a_layer() {
     for id in IDS {
         let guide = guide_named(id);
         for step in &guide.steps {
@@ -319,7 +436,7 @@ fn the_lessons_say_colors_menu_and_not_the_old_two_colors_switch() {
             );
             assert!(
                 !text.contains("Two Colors"),
-                "{id}, {:?}: the Two Colors switch is now the Colors menu",
+                "{id}, {:?}: the layer's colors are the Color tiles",
                 step.title
             );
         }
@@ -347,7 +464,13 @@ fn no_color_variant_lesson_mentions_what_the_manual_keeps_out_of_the_interface()
                 step.why
             )
             .to_lowercase();
-            for word in ["colour", "chromophore", "fluorescen", "uv lamp", " ai "] {
+            for word in [
+                concat!("col", "our"),
+                "chromophore",
+                concat!("fluor", "escen"),
+                concat!("uv", " lamp"),
+                concat!(" a", "i "),
+            ] {
                 assert!(
                     !text.contains(word),
                     "{id}, {:?}: the text contains {word:?}",

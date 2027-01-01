@@ -104,7 +104,7 @@ component SourceSwitch inherits Rectangle {
         }
 
         SwitchSegment {
-            text: LibraryModel.source-switching ? "Connecting…" : (LibraryModel.computer-name == "" ? "Computer" : LibraryModel.computer-name);
+            text: LibraryModel.source-switching ? "Connecting..." : (LibraryModel.computer-name == "" ? "Computer" : LibraryModel.computer-name);
             label: "Designs on " + LibraryModel.computer-name;
             on: LibraryModel.source-index == 1 && !LibraryModel.source-switching;
             left-end: false;

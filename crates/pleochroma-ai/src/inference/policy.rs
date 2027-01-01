@@ -1,105 +1,83 @@
 //! The deterministic policy rollout and the network and objective checks both inference models
 //! share.
 
-#![allow(
-    clippy::redundant_pub_crate,
-    reason = "private module: `pub(crate)` documents the intended reach of each item"
-)]
-
 use super::error::InferenceError;
 use crate::{
-    env::{
-        ContinuousTierAction, GLOBAL_DIM, GemstoneObservation, GemstoneRlEnv, OBS_LAYOUT_VERSION,
-        TIER_DIM,
-    },
+    env::{ContinuousTierAction, GemstoneObservation, GemstoneRlEnv},
     model::{
-        CHECKPOINT_SCHEMA_VERSION, Checkpoint, GaussianPolicy, GemstoneSetAttentionNetwork,
-        InferenceScratch, TrainingMode, WeightError,
+        Checkpoint, GaussianPolicy, GemstoneSetAttentionNetwork, InferenceScratch, TrainingMode,
     },
 };
 
-/// Rejects a network that cannot read the current observation layout or whose parameters are
-/// inconsistent (a hand-edited or truncated file would otherwise fail inside `forward`).
-///
-/// The layout is checked first, so a network of another token width is named as such
-/// ([`WeightError::DimensionMismatch`] with the layout version) rather than by whichever
-/// structural rule a narrower token happens to break.
-pub(crate) fn check_network(network: &GemstoneSetAttentionNetwork) -> Result<(), InferenceError> {
-    for (what, expected, got) in [
-        ("d_tier", TIER_DIM, network.d_tier),
-        ("d_global", GLOBAL_DIM, network.d_global),
-    ] {
-        if expected != got {
-            return Err(WeightError::DimensionMismatch {
-                what: format!("{what} (observation layout version {OBS_LAYOUT_VERSION})"),
-                expected,
-                got,
-            }
-            .into());
-        }
-    }
-    network.validate()?;
+/// Rejects a network with inconsistent parameters or an incompatible observation layout.
+pub(super) fn check_network(network: &GemstoneSetAttentionNetwork) -> Result<(), InferenceError> {
+    network.validate_observation_model()?;
     Ok(())
 }
 
-/// Whether a network trained as `trained_for` can run `task`.
-///
-/// A checkpoint only serves the task it was explicitly trained for.
-const fn serves(trained_for: TrainingMode, task: TrainingMode) -> bool {
-    matches!(
-        (trained_for, task),
-        (TrainingMode::Optimizer, TrainingMode::Optimizer)
-            | (TrainingMode::Retarget, TrainingMode::Retarget)
-    )
-}
-
-/// The network of `checkpoint`, after checking that it can run `task` (see [`serves`]) and fits
-/// the current observation layout.
-pub(crate) fn network_of(
+/// The validated network of a checkpoint trained for the requested task.
+pub(super) fn network_of(
     checkpoint: Checkpoint,
     task: TrainingMode,
 ) -> Result<GemstoneSetAttentionNetwork, InferenceError> {
-    if !matches!(checkpoint.schema_version, 6 | CHECKPOINT_SCHEMA_VERSION) {
-        return Err(WeightError::UnsupportedSchema {
-            expected: CHECKPOINT_SCHEMA_VERSION,
-            got: checkpoint.schema_version,
-        }
-        .into());
-    }
-    if checkpoint.obs_layout_version != OBS_LAYOUT_VERSION {
-        return Err(WeightError::ObsLayoutMismatch {
-            expected: OBS_LAYOUT_VERSION,
-            got: checkpoint.obs_layout_version,
-        }
-        .into());
-    }
-    if !serves(checkpoint.mode, task) {
-        return Err(WeightError::ModeMismatch {
-            expected: task,
-            got: checkpoint.mode,
-        }
-        .into());
-    }
-    checkpoint.validate_probe_scale()?;
-    check_network(&checkpoint.network)?;
+    checkpoint.validate_for(task)?;
     Ok(checkpoint.network)
+}
+
+/// Line-search work performed by a deployed policy. Endpoint measurements and
+/// teacher work are excluded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicyWork {
+    /// Usable scales visited, including pre-scoring refusals and identity proposals.
+    pub attempted_scales: usize,
+    /// Candidates sent to the scorer.
+    pub evaluations: usize,
+    /// Evaluations performed before their scale was known to be needed.
+    pub speculative_evaluations: usize,
 }
 
 /// What a policy rollout did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PolicyRun {
+pub(super) struct PolicyRun {
     /// Policy steps taken. Every step counts, whether or not its candidate was accepted.
-    pub(crate) steps: usize,
-    /// Candidate evaluations the steps spent: the sum of the steps' evaluation counts, between
-    /// one and the number of line-search scales per step for a step that reached the scorer,
-    /// none for a step whose candidates were all refused before scoring.
-    pub(crate) evaluations: usize,
+    pub(super) steps: usize,
+    /// Candidate scorer calls, excluding endpoint rescoring.
+    pub(super) evaluations: usize,
+    attempted_scales: usize,
+    speculative_evaluations: usize,
+}
+
+impl PolicyRun {
+    pub(super) const fn work(self) -> PolicyWork {
+        PolicyWork {
+            evaluations: self.evaluations,
+            attempted_scales: self.attempted_scales,
+            speculative_evaluations: self.speculative_evaluations,
+        }
+    }
+
+    fn count_step(&mut self, step: &crate::env::StepInfo) -> Result<(), InferenceError> {
+        let overflow = InferenceError::EvaluationCountOverflow;
+        self.evaluations = self
+            .evaluations
+            .checked_add(step.evaluations)
+            .ok_or(overflow)?;
+        self.attempted_scales = self
+            .attempted_scales
+            .checked_add(step.attempted_scales.unwrap_or_default())
+            .ok_or(InferenceError::EvaluationCountOverflow)?;
+        self.speculative_evaluations = self
+            .speculative_evaluations
+            .checked_add(step.speculative_evaluations.unwrap_or_default())
+            .ok_or(InferenceError::EvaluationCountOverflow)?;
+        Ok(())
+    }
 }
 
 /// Runs the network greedily in `env` and returns what it took.
 ///
 /// Each step feeds the observation's tokens to the network
-/// ([`GemstoneSetAttentionNetwork::forward_mean_with_scratch`]: the policy mean combines predicted component slopes
+/// ([`GemstoneSetAttentionNetwork::forward_observation_mean_with_scratch`]: the policy mean combines predicted component slopes
 /// with objective coefficients and a learned action residual), takes the deterministic action
 /// `tanh(mean) * max_step_deg` and passes it through the kinematic projection
 /// ([`GemstoneSetAttentionNetwork::project_actions`]: pinned and flat tiers stay put, movable
@@ -114,14 +92,14 @@ pub(crate) struct PolicyRun {
 /// 1. `steps` steps have been taken;
 /// 2. the environment terminates or truncates the episode;
 /// 3. `stall_steps` consecutive steps ended without an accepted candidate
-///    ([`StepInfo::rejection`](crate::env::StepInfo::rejection) is `Some`). The policy is
-///    deterministic and the design only changes on an accepted candidate, so refused steps
-///    repeat themselves. `0` switches the rule off.
+///    ([`StepInfo::rejection`](crate::env::StepInfo::rejection) is `Some`). This is
+///    a deployment cost rule. The observed progress can change later proposals.
+///    A zero limit disables early stopping.
 ///
 /// # Errors
 ///
 /// [`InferenceError::Model`] when the network rejects an observation.
-pub(crate) fn run_policy<E>(
+pub(super) fn run_policy<E>(
     env: &mut E,
     mut observation: GemstoneObservation,
     network: &GemstoneSetAttentionNetwork,
@@ -136,15 +114,14 @@ where
     let mut run = PolicyRun {
         steps: 0,
         evaluations: 0,
+        attempted_scales: 0,
+        speculative_evaluations: 0,
     };
     let mut stalled = 0;
     let mut scratch = InferenceScratch::default();
+    // A rejection can keep the geometry but still advance the observed episode progress.
     for _ in 0..steps {
-        let mean = network.forward_mean_with_scratch(
-            &observation.tier_tokens(),
-            &observation.global_token(),
-            &mut scratch,
-        )?;
+        let mean = network.forward_observation_mean_with_scratch(&observation, &mut scratch)?;
         let mut action = GaussianPolicy::squash(&mean, max_step_deg);
         GemstoneSetAttentionNetwork::project_actions(
             &mut action,
@@ -154,7 +131,7 @@ where
         );
         let step = env.step_scaled(&action, line_search);
         run.steps += 1;
-        run.evaluations += usize::from(step.info.evaluations);
+        run.count_step(&step.info)?;
         let stop = super::policy_stalled(&mut stalled, step.info.rejection.is_some(), stall_steps);
         observation = step.observation;
         if step.terminated || step.truncated || stop {
@@ -165,13 +142,41 @@ where
 }
 
 #[cfg(test)]
+#[path = "policy_progress_tests.rs"]
+mod progress_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        env::{DEFAULT_LINE_SEARCH, RetargetEnv, RetargetEnvConfig, Step, StepInfo, StepRejection},
-        model::ModelTier,
+        env::{
+            DEFAULT_LINE_SEARCH, GLOBAL_DIM, OBS_LAYOUT_VERSION, RetargetEnv, RetargetEnvConfig,
+            Step, StepInfo, StepRejection, TIER_DIM,
+        },
+        model::{ModelTier, WeightError},
     };
     use pleochroma_cut_core::{BuiltinMaterials, Design, MaterialSelection};
+
+    #[test]
+    fn malformed_parameters_are_refused_in_bare_networks_and_in_memory_checkpoints() {
+        use crate::model::validation_fixtures::NETWORK_CORRUPTIONS;
+
+        for &(name, corrupt) in NETWORK_CORRUPTIONS {
+            let mut checkpoint = checkpoint_of(TrainingMode::Optimizer);
+            corrupt(&mut checkpoint.network);
+            let error = check_network(&checkpoint.network).unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+            let error = network_of(checkpoint, TrainingMode::Optimizer).unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+        }
+
+        let mut wrong_tier = checkpoint_of(TrainingMode::Optimizer);
+        wrong_tier.tier = ModelTier::Medium;
+        assert!(network_of(wrong_tier, TrainingMode::Optimizer).is_err());
+        let mut no_tiers = checkpoint_of(TrainingMode::Optimizer);
+        no_tiers.max_tiers = 0;
+        assert!(network_of(no_tiers, TrainingMode::Optimizer).is_err());
+    }
 
     #[test]
     fn a_network_of_the_current_layout_passes() {
@@ -315,7 +320,7 @@ mod tests {
 
     // --- the rollout against the simulator ----------------------------------------------------
 
-    fn sapphire_env(max_steps: usize) -> RetargetEnv {
+    pub(super) fn sapphire_env(max_steps: usize) -> RetargetEnv {
         let target = MaterialSelection {
             name: Some("Sapphire".to_string()),
             ..MaterialSelection::none()
@@ -333,7 +338,7 @@ mod tests {
 
     /// A network whose sensitivities are all zero: the composed mean is zero, so every step
     /// proposes a zero turn, which the greedy environment refuses as `NotImproved`.
-    fn zero_sensitivity_network() -> GemstoneSetAttentionNetwork {
+    pub(super) fn zero_sensitivity_network() -> GemstoneSetAttentionNetwork {
         let mut network = ModelTier::Small.init_network(3);
         network.sens_head.weights.fill(0.0);
         network.sens_head.biases.fill(0.0);
@@ -359,7 +364,10 @@ mod tests {
         .expect("the policy runs");
         assert!((1..=STEPS).contains(&run.steps), "{run:?}");
         assert!(
-            run.evaluations <= run.steps * DEFAULT_LINE_SEARCH.len(),
+            (run.evaluations as u128)
+                <= super::super::InferenceConfig::retarget()
+                    .with_steps(run.steps)
+                    .candidate_evaluation_limit(),
             "{run:?}"
         );
         // The greedy environment never lets the stone get worse.
@@ -421,7 +429,10 @@ mod tests {
         .expect("the policy runs");
         // The episode truncates at its fifth step.
         assert_eq!(run.steps, 5);
-        assert!(run.evaluations <= 5 * DEFAULT_LINE_SEARCH.len(), "{run:?}");
+        let limit = super::super::InferenceConfig::retarget()
+            .with_steps(run.steps)
+            .candidate_evaluation_limit();
+        assert!((run.evaluations as u128) <= limit, "{run:?}");
         assert_eq!(env.step_count(), 5);
     }
 
@@ -443,7 +454,9 @@ mod tests {
             run,
             PolicyRun {
                 steps: 0,
-                evaluations: 0
+                evaluations: 0,
+                attempted_scales: 0,
+                speculative_evaluations: 0,
             }
         );
         assert_eq!(env.step_count(), 0);
@@ -466,7 +479,7 @@ mod tests {
     #[derive(Clone, Copy)]
     struct Outcome {
         rejection: Option<StepRejection>,
-        evaluations: u8,
+        evaluations: usize,
         terminated: bool,
         truncated: bool,
     }
@@ -531,6 +544,8 @@ mod tests {
                 info: StepInfo {
                     rejection: outcome.rejection,
                     evaluations: outcome.evaluations,
+                    attempted_scales: Some(outcome.evaluations),
+                    speculative_evaluations: Some(0),
                     ..StepInfo::default()
                 },
             }
@@ -564,10 +579,48 @@ mod tests {
             run,
             PolicyRun {
                 steps: 3,
-                evaluations: 9
+                evaluations: 9,
+                attempted_scales: 9,
+                speculative_evaluations: 0,
             }
         );
         assert_eq!(env.scales_seen.len(), 3);
+    }
+
+    #[test]
+    fn a_rollout_preserves_wide_totals_and_rejects_counter_overflow() {
+        let large = Outcome {
+            evaluations: 300,
+            ..REFUSED
+        };
+        let (run, _) = run_script(vec![large, ACCEPTED], 2, 0);
+        assert_eq!(
+            run.work(),
+            PolicyWork {
+                attempted_scales: 301,
+                evaluations: 301,
+                speculative_evaluations: 0
+            }
+        );
+
+        let huge = Outcome {
+            evaluations: usize::MAX,
+            ..REFUSED
+        };
+        let mut env = ScriptedEnv::new(vec![huge, ACCEPTED]);
+        let result = run_policy(
+            &mut env,
+            sapphire_env(5).build_observation(),
+            &ModelTier::Small.init_network(5),
+            2,
+            0.5,
+            &[1.0],
+            0,
+        );
+        assert!(matches!(
+            result,
+            Err(InferenceError::EvaluationCountOverflow)
+        ));
     }
 
     #[test]

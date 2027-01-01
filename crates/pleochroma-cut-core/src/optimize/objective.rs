@@ -7,58 +7,30 @@
 use glam::DVec3;
 use pleochroma::{
     color::metrics::{
-        AxisProfile, FaceUpTone, FinishedStone, TILT_ANGLES_DEG,
+        FaceUpTone, FinishedStone, GemOpticalMetrics, StoneOutline, WorkerSpawnError,
         evaluate_all_axes_profiles_finished_threaded,
         evaluate_all_axes_profiles_stepped_finished_threaded,
-        evaluate_gem_optical_metrics_finished_core,
-        evaluate_gem_optical_metrics_with_tone_finished_core,
+        evaluate_gem_optical_metrics_with_tone_finished_core, evaluate_screening_metrics_finished,
+        evaluate_screening_metrics_with_tone_finished,
     },
     geometry::{GpuFacetPlane, StoneGeometry},
+    observation::Observation,
     optics::{
         materials::GemMaterial,
-        raytracer::{EnvironmentSource, LightingPreset},
+        raytracer::{EnvironmentSource, LightingPreset, camera::FACE_UP_PITCH},
     },
 };
 
-/// The canonical camera-independent light pose every fixed-pose measurement in this
-/// module uses.
-///
-/// The same `(light_yaw, light_pitch)` value
-/// `bridge::preview_render::PREVIEW_LIGHT_YAW`/`PREVIEW_LIGHT_PITCH` uses (the catalogue
-/// thumbnails' pose). Duplicated as a plain `f32` rather than imported since
-/// `bridge::preview_render` lives in `apps/pleochroma-cut`, a crate this one must not
-/// depend on. It only matters for the pose-dependent presets (the tent and the Studio
-/// rigs); the canonical [`CANONICAL_LIGHTING_PRESET`] ignores it.
-pub const CANONICAL_LIGHT_YAW: f32 = 0.85;
-/// The pitch half of [`CANONICAL_LIGHT_YAW`]'s own pose -- see that constant's
-/// doc comment for what the pair means and why it is duplicated here rather
-/// than imported.
-pub const CANONICAL_LIGHT_PITCH: f32 = 0.95;
+pub(super) mod tilt_mean;
+use tilt_mean::components_from_profiles;
 
-/// The lighting preset [`evaluate_objective`] scores under: the grading standard, the ISO
-/// hemisphere (D65, head shadow included).
-///
-/// It is pose- and azimuth-free (a symmetric design scores the same at any rotation, and
-/// [`CANONICAL_LIGHT_YAW`]/[`CANONICAL_LIGHT_PITCH`] do not matter to it), so the score
-/// is the "ISO brightness" figure cutters know from `GemRay` and `GemCad`. It is not the
-/// illumination the live preview shows. The metrics describe the image lit by a preset,
-/// so the same design scores differently under another one; a caller that optimizes for
-/// the preset the user has selected uses [`evaluate_objective_under`] instead.
-pub const CANONICAL_LIGHTING_PRESET: LightingPreset = LightingPreset::IsoHemisphere;
-
-/// The standard every tilt curve is scored under: [`CANONICAL_LIGHTING_PRESET`] at
-/// [`CANONICAL_LIGHT_YAW`]/[`CANONICAL_LIGHT_PITCH`] with the default 16-degree observer head
-/// shadow.
-///
-/// The Tilt Performance chart, the tilt video's curves, the Compare window's tilt run, the
-/// library's stored curves and the browser app's chart all use it, whatever lighting, light pose,
-/// head-shadow size or HDR map the viewport shows, so the curves of two designs, or of one design
-/// in two sessions, compare. The head shadow is part of the figures, not of the view: a ray
-/// leaving inside the observer's cone counts as extinction.
-#[must_use]
-pub const fn canonical_environment() -> EnvironmentSource<'static> {
-    CANONICAL_LIGHTING_PRESET.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH)
-}
+// The grading standard is defined once, in `pleochroma::color::metrics`, which this crate and a
+// render server both depend on: the light pose every fixed-pose measurement uses, the grading
+// preset and the environment every tilt curve is scored under. Every rating of this module is
+// under that environment; a `tone_lighting` moves the face-up tone alone.
+pub use pleochroma::color::metrics::{
+    CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW, CANONICAL_LIGHTING_PRESET, canonical_environment,
+};
 
 /// User-visible, user-adjustable weights for [`ObjectiveComponents`].
 ///
@@ -165,6 +137,18 @@ const fn sane_weight(weight: f32) -> f32 {
     }
 }
 
+/// Keep the numerator finite too. At most five terms each multiply a weight by
+/// at most 100. Scale the entire vector by an exact power of two only when that
+/// sum risks overflow, preserving the capped ratios and ordinary score bits.
+fn score_weights<const N: usize>(weights: [f32; N]) -> [f32; N] {
+    let weights = weights.map(sane_weight);
+    if weights.iter().any(|&weight| weight > f32::MAX / 512.0) {
+        weights.map(|weight| weight / 128.0)
+    } else {
+        weights
+    }
+}
+
 impl ObjectiveWeights {
     /// Combines `components` into a single 0-100 loss (LOWER is better, matching
     /// every `_pct` field's polarity after `tilt_brilliance_pct` is flipped to a
@@ -179,11 +163,7 @@ impl ObjectiveWeights {
     /// [`Self::score_with_yield`] or [`Self::score_with_tone`] to include the other terms.
     #[must_use]
     pub fn score(&self, components: &ObjectiveComponents) -> f32 {
-        let weights = [
-            sane_weight(self.windowing),
-            sane_weight(self.extinction),
-            sane_weight(self.tilt_brilliance),
-        ];
+        let weights = score_weights([self.windowing, self.extinction, self.tilt_brilliance]);
         let sum: f32 = weights.iter().sum();
         let (w_win, w_ext, w_tilt) = if sum > 1e-6 {
             weights.into()
@@ -205,12 +185,12 @@ impl ObjectiveWeights {
     /// zero-weight term changes neither the normalizing sum nor the weighted numerator.
     #[must_use]
     pub fn score_with_yield(&self, components: &ObjectiveComponents, yield_loss_pct: f32) -> f32 {
-        let weights = [
-            sane_weight(self.windowing),
-            sane_weight(self.extinction),
-            sane_weight(self.tilt_brilliance),
-            sane_weight(self.yield_weight),
-        ];
+        let weights = score_weights([
+            self.windowing,
+            self.extinction,
+            self.tilt_brilliance,
+            self.yield_weight,
+        ]);
         let sum: f32 = weights.iter().sum();
         let (w_win, w_ext, w_tilt, w_yield) = if sum > 1e-6 {
             weights.into()
@@ -238,13 +218,13 @@ impl ObjectiveWeights {
         yield_loss_pct: f32,
         tone_loss_pct: f32,
     ) -> f32 {
-        let weights = [
-            sane_weight(self.windowing),
-            sane_weight(self.extinction),
-            sane_weight(self.tilt_brilliance),
-            sane_weight(self.yield_weight),
-            sane_weight(self.tone_weight),
-        ];
+        let weights = score_weights([
+            self.windowing,
+            self.extinction,
+            self.tilt_brilliance,
+            self.yield_weight,
+            self.tone_weight,
+        ]);
         let sum: f32 = weights.iter().sum();
         let (w_win, w_ext, w_tilt, w_yield, w_tone) = if sum > 1e-6 {
             weights.into()
@@ -256,6 +236,37 @@ impl ObjectiveWeights {
         let weighted = w_tilt.mul_add(100.0 - components.tilt_brilliance_pct, weighted);
         let weighted = w_yield.mul_add(yield_loss_pct, weighted);
         w_tone.mul_add(tone_loss_pct, weighted) / norm
+    }
+
+    /// The weighted loss a pattern term is added to. With no weight above zero and a pattern term
+    /// this is `0.0`: the pattern alone decides. In every other case it is
+    /// [`Self::score_with_tone`], bit for bit.
+    #[must_use]
+    pub(super) fn loss_beside_pattern(
+        &self,
+        has_pattern: bool,
+        components: &ObjectiveComponents,
+        yield_loss_pct: f32,
+        tone_loss_pct: f32,
+    ) -> f32 {
+        if has_pattern && !self.has_a_weight() {
+            0.0
+        } else {
+            self.score_with_tone(components, yield_loss_pct, tone_loss_pct)
+        }
+    }
+
+    /// Whether a weight counts: the sane sum is above the `1e-6` under which
+    /// [`Self::score_with_tone`] falls back to equal weights.
+    fn has_a_weight(&self) -> bool {
+        let weights = score_weights([
+            self.windowing,
+            self.extinction,
+            self.tilt_brilliance,
+            self.yield_weight,
+            self.tone_weight,
+        ]);
+        weights.iter().sum::<f32>() > 1e-6
     }
 }
 
@@ -281,8 +292,8 @@ pub struct ObjectiveComponents {
     pub windowing_pct: f32,
     /// Percentage of the stone that extinguishes.
     pub extinction_pct: f32,
-    /// Mean `brilliance_pct` across every sample point [`ObjectiveFidelity`] evaluates
-    /// (HIGHER is better -- unlike the other two fields, this is not itself a loss;
+    /// Mean `brilliance_pct` across the sample points [`ObjectiveFidelity`] evaluates, the
+    /// tilts of `Full` weighted by the squared cosine of the tilt (HIGHER is better -- unlike the other two fields, this is not itself a loss;
     /// [`ObjectiveWeights::score`] flips its polarity).
     pub tilt_brilliance_pct: f32,
 }
@@ -291,18 +302,20 @@ pub struct ObjectiveComponents {
 /// module's "Cost" section explains the split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectiveFidelity {
-    /// A single canonical pose (table-up, `cam_yaw = 0`), one `_core` metrics call that skips
-    /// the Fire and scintillation tracing this objective never reads. It carries NO tilt
+    /// The screening fidelity: a single canonical pose (table-up, `cam_yaw = 0`) on the coarser
+    /// screening grid ([`SCREEN_GRID`](pleochroma::color::metrics::SCREEN_GRID)), one call that
+    /// skips the Fire and scintillation tracing this objective never reads. It carries NO tilt
     /// information (a stone can look perfect table-up and window badly at 30 degrees), which
     /// is traded away so a search can afford more candidates. Intended for
     /// [`super::optimize_design`]'s inner search loop only, never for the report shown to
     /// the user.
     Fast,
-    /// The full 4-axis, 181-point `-90..=90` degree tilt sweep, the same curve the Tilt
-    /// Performance dialog and the catalogue's performance filters use.
-    /// `windowing_pct`/`extinction_pct`/`tilt_brilliance_pct` are each the plain mean across
-    /// all 4 x 181 = 724 sample points. It costs far more than `Fast`; see the module's
-    /// "Cost" section.
+    /// The final fidelity: the full 4-axis, 181-point `-90..=90` degree tilt sweep on the
+    /// face-up grid, the same curve the Tilt Performance dialog and the catalogue's performance
+    /// filters use. `windowing_pct`/`extinction_pct`/`tilt_brilliance_pct` are each the mean
+    /// over the tilts of the four axes, each tilt weighted by `cos^2(t)`
+    /// ([`tilt_mean::tilt_weight`]). It costs far more than `Fast`; see the module's "Cost"
+    /// section.
     Full,
 }
 
@@ -312,15 +325,17 @@ pub enum ObjectiveFidelity {
 /// exactly the sign convention `GpuFacetPlane::to_halfspace_f64` documents on
 /// itself -- `d = -m` here recovers the same plane, narrowed to `f32` for the
 /// raytracer.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the plane offset is narrowed to f32 for the raytracer, the GPU/storage precision"
-)]
-pub(super) fn to_gpu_planes(planes: &[(DVec3, f64)]) -> Vec<GpuFacetPlane> {
+///
+/// All or none: a plane the typed entry refuses (a zero or non-finite
+/// normal, an offset beyond `f32`) gives the empty list, the stone with no geometry that
+/// every scorer already reads as "no measurement". Dropping one plane would score a different
+/// stone.
+pub fn to_gpu_planes(planes: &[(DVec3, f64)]) -> Vec<GpuFacetPlane> {
     planes
         .iter()
-        .map(|&(n, m)| GpuFacetPlane::new(n.as_vec3(), -m as f32))
-        .collect()
+        .map(|&(n, m)| GpuFacetPlane::try_new(n.as_vec3(), pleochroma::cast::f64_to_f32(-m)).ok())
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 /// Measures a solved design's optical performance at the requested [`ObjectiveFidelity`].
@@ -330,29 +345,38 @@ pub(super) fn to_gpu_planes(planes: &[(DVec3, f64)]) -> Vec<GpuFacetPlane> {
 /// score it -- the same "already-solved" convention
 /// [`crate::manufacturability::check_manufacturability`] uses.
 ///
-/// Lit by [`CANONICAL_LIGHTING_PRESET`] at the canonical light pose; see
-/// [`evaluate_objective_under`] for another preset. `None` when `planes` is empty.
+/// Rated under the standard ([`canonical_environment`]). `None` when `planes` is empty: with no
+/// stone the tracer reports stand-in figures that are not measurements, and they would read as a
+/// real, poor stone.
 #[must_use]
 pub fn evaluate_objective(
     planes: &[GpuFacetPlane],
     material: &GemMaterial,
     fidelity: ObjectiveFidelity,
 ) -> Option<ObjectiveComponents> {
-    evaluate_objective_under(planes, material, fidelity, CANONICAL_LIGHTING_PRESET)
+    if planes.is_empty() {
+        return None;
+    }
+    Some(evaluate_objective_finished(
+        FinishedStone::polished(StoneGeometry::planes_only(planes)),
+        material,
+        fidelity,
+    ))
 }
 
-/// [`evaluate_objective_finished_under_threaded`] plus the face-up tone ([`FaceUpTone`]).
+/// [`evaluate_objective_finished_threaded`] plus the face-up tone ([`FaceUpTone`]).
 ///
-/// The tone is always the table-up pose (`cam_yaw` 0, pitch 90 degrees) at both
-/// fidelities, under `preset`'s own light and white point (a UV lamp falls back to
-/// D65). `Fast` is one trace that yields the components and the tone together; `Full`
-/// runs the tilt sweep for the components and one more table-up trace for the tone (its
-/// metrics are discarded), so the components are bit-identical to
-/// [`evaluate_objective_finished_under_threaded`]'s.
+/// The components are rated under the standard and are bit-identical to
+/// [`evaluate_objective_finished_threaded`]'s whatever `tone_lighting` is. The tone is always
+/// the table-up pose (`cam_yaw` 0, pitch 90 degrees) at both fidelities, under
+/// `tone_lighting`'s own light and white point (a UV lamp falls back to D65). Under the
+/// standard's preset one trace serves both at `Fast`. Under another preset `Fast` traces the
+/// screening pose twice, once for the rating and once for the tone. `Full` runs the tilt sweep
+/// for the components and one table-up trace for the tone under every preset.
 ///
 /// `max_threads` caps the `Full` sweep (`None` = the machine, `Some(1)` = serial on the
-/// calling thread), for a caller that already runs several evaluations side by side (the AI
-/// trainer's environments) and must keep its threads times the sweep's inside the core count.
+/// calling thread), for a caller that already runs several evaluations side by side (a training
+/// run's environments) and must keep its threads times the sweep's inside the core count.
 /// `Fast` is one pose and ignores the cap. Bit-identical to the uncapped call: the cap only
 /// changes how the sweep's poses are spread over threads.
 ///
@@ -360,74 +384,96 @@ pub fn evaluate_objective(
 /// planes, so the figures describe the stone the cutter holds) and facet finishes (a frosted
 /// facet scatters the traced light the way the render does). Without tools and without a
 /// frosted facet this is the polished planes-only measurement, bit for bit.
+///
+/// The tone is an [`Observation`]: unavailable (no value) where it could not be taken (no
+/// geometry, or an invalid lighting spectrum), never a black swatch.
 #[must_use]
-pub fn evaluate_objective_with_tone_finished_under_threaded(
+pub fn evaluate_objective_with_observed_tone_finished_threaded(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
+    tone_lighting: LightingPreset,
     max_threads: Option<usize>,
-) -> (ObjectiveComponents, FaceUpTone) {
-    let environment = preset.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
-    // The `_core` path skips Fire and scintillation, which this objective never reads; the
-    // three components and the tone are bit-identical to the full path's.
-    let (m, tone) = evaluate_gem_optical_metrics_with_tone_finished_core(
-        stone,
-        material,
-        0.0,
-        90.0f32.to_radians(),
-        environment,
-    );
-    let components = match fidelity {
-        ObjectiveFidelity::Fast => ObjectiveComponents {
-            windowing_pct: m.windowing_pct,
-            extinction_pct: m.extinction_pct,
-            tilt_brilliance_pct: m.brilliance_pct,
-        },
-        ObjectiveFidelity::Full => evaluate_objective_finished_under_threaded(
-            stone,
-            material,
-            ObjectiveFidelity::Full,
-            preset,
-            max_threads,
-        ),
-    };
+) -> (ObjectiveComponents, Observation<FaceUpTone>) {
+    // The tone pose and the rating score one stone: its outline is measured once.
+    let own = stone
+        .outline()
+        .is_none()
+        .then(|| StoneOutline::measure(stone.geometry().planes));
+    let stone = own
+        .as_ref()
+        .map_or(stone, |outline| stone.with_outline(outline));
+    let (screened, tone) = trace_tone_pose(stone, material, fidelity, tone_lighting);
+    let components = screened.unwrap_or_else(|| {
+        evaluate_objective_finished_threaded(stone, material, ObjectiveFidelity::Full, max_threads)
+    });
     (components, tone)
 }
 
-/// `sum / n` narrowed to the `f32` the objective components hold.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a mean percentage lies in 0..=100; f32 is the report precision"
-)]
-fn mean_pct(sum: f64, n: f64) -> f32 {
-    (sum / n) as f32
-}
-
-/// [`evaluate_objective`] lit by `preset` at the canonical light pose
-/// ([`CANONICAL_LIGHT_YAW`], [`CANONICAL_LIGHT_PITCH`]).
-///
-/// `None` when `planes` is empty: with no stone the tracer reports stand-in figures that are
-/// not measurements, and they would read as a real, poor stone.
-#[must_use]
-pub fn evaluate_objective_under(
-    planes: &[GpuFacetPlane],
+/// The face-up tone under `tone_lighting` and, at `Fast`, the components of the table-up pose
+/// under the standard (`None` at `Full`, whose components are the tilt sweep's).
+fn trace_tone_pose(
+    stone: FinishedStone<'_>,
     material: &GemMaterial,
     fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
-) -> Option<ObjectiveComponents> {
-    if planes.is_empty() {
-        return None;
-    }
-    Some(evaluate_objective_finished_under(
-        FinishedStone::polished(StoneGeometry::planes_only(planes)),
-        material,
-        fidelity,
-        preset,
-    ))
+    tone_lighting: LightingPreset,
+) -> (Option<ObjectiveComponents>, Observation<FaceUpTone>) {
+    let lit = tone_lighting.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
+    let (pose, tone) = trace_face_up_with_tone(stone, material, lit, fidelity);
+    let screened = (fidelity == ObjectiveFidelity::Fast).then(|| {
+        if tone_lighting == CANONICAL_LIGHTING_PRESET {
+            pose_components(&pose)
+        } else {
+            evaluate_objective_finished_threaded(stone, material, ObjectiveFidelity::Fast, None)
+        }
+    });
+    (screened, tone)
 }
 
-/// [`evaluate_objective_under`] for a stone that may carry concave tools and facet finishes.
+/// The table-up trace that yields a pose's figures and its face-up tone together, on the grid of
+/// `fidelity`: the screening grid at `Fast`, the face-up grid at `Full`.
+///
+/// Both paths skip Fire and scintillation, which this objective never reads.
+fn trace_face_up_with_tone(
+    stone: FinishedStone<'_>,
+    material: &GemMaterial,
+    environment: EnvironmentSource<'_>,
+    fidelity: ObjectiveFidelity,
+) -> (GemOpticalMetrics, Observation<FaceUpTone>) {
+    #[cfg(test)]
+    tone_traces::bump();
+    let pitch = FACE_UP_PITCH;
+    match fidelity {
+        ObjectiveFidelity::Fast => {
+            evaluate_screening_metrics_with_tone_finished(stone, material, 0.0, pitch, environment)
+        }
+        ObjectiveFidelity::Full => evaluate_gem_optical_metrics_with_tone_finished_core(
+            stone,
+            material,
+            0.0,
+            pitch,
+            environment,
+        ),
+    }
+}
+
+/// The components of one traced pose.
+///
+/// A stone with no geometry has no reading: the tracer's placeholder figures are no
+/// measurement, so the components are the empty-sweep zeros of [`components_from_profiles`].
+fn pose_components(m: &GemOpticalMetrics) -> ObjectiveComponents {
+    if m.measured {
+        ObjectiveComponents {
+            windowing_pct: m.windowing_pct,
+            extinction_pct: m.extinction_pct,
+            tilt_brilliance_pct: m.brilliance_pct,
+        }
+    } else {
+        components_from_profiles(&[])
+    }
+}
+
+/// [`evaluate_objective`] for a stone that may carry concave tools and facet finishes.
 ///
 /// This is what the optimizer, Retarget and the angle sweep score once the design is frosted:
 /// the tools are cut out of the planes, and the frosted facets and the frosted girdle scatter
@@ -435,160 +481,135 @@ pub fn evaluate_objective_under(
 /// Without a tool and without a frosted facet in `stone.finishes` it is the polished
 /// planes-only call, bit for bit.
 #[must_use]
-pub fn evaluate_objective_finished_under(
+pub fn evaluate_objective_finished(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
 ) -> ObjectiveComponents {
-    evaluate_objective_finished_under_threaded(stone, material, fidelity, preset, None)
+    evaluate_objective_finished_threaded(stone, material, fidelity, None)
 }
 
-/// [`evaluate_objective_finished_under`] with the `Full` sweep capped at `max_threads`
+/// [`evaluate_objective_finished`] with the `Full` sweep capped at `max_threads`
 /// (`None` = the machine, `Some(1)` = serial). `Fast` is one pose and ignores the cap.
 #[must_use]
-pub fn evaluate_objective_finished_under_threaded(
+pub fn evaluate_objective_finished_threaded(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
     max_threads: Option<usize>,
 ) -> ObjectiveComponents {
-    let environment = preset.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
     match fidelity {
         ObjectiveFidelity::Fast => {
-            let m = evaluate_gem_optical_metrics_finished_core(
+            let m = evaluate_screening_metrics_finished(
                 stone,
                 material,
                 0.0,
-                90.0f32.to_radians(),
-                environment,
+                FACE_UP_PITCH,
+                canonical_environment(),
             );
-            ObjectiveComponents {
-                windowing_pct: m.windowing_pct,
-                extinction_pct: m.extinction_pct,
-                tilt_brilliance_pct: m.brilliance_pct,
-            }
+            pose_components(&m)
         }
         ObjectiveFidelity::Full => {
             #[cfg(test)]
             full_sweep_runs::bump();
-            // One batch of all 724 poses; the axes come back in `PROFILE_AZIMUTHS_DEG` order.
+            // One batch of all 721 poses; the axes come back in `PROFILE_AZIMUTHS_DEG` order.
             components_from_profiles(&evaluate_all_axes_profiles_finished_threaded(
                 stone,
                 material,
-                environment,
                 max_threads,
             ))
         }
     }
 }
 
-/// The three objective figures of a finished `Full` sweep: the mean over every tilt of every
-/// axis. The serial f64 sums add in `PROFILE_AZIMUTHS_DEG` order, whichever sweep produced the
-/// profiles.
-fn components_from_profiles(profiles: &[AxisProfile]) -> ObjectiveComponents {
-    let mut brilliance_sum = 0.0f64;
-    let mut extinction_sum = 0.0f64;
-    let mut windowing_sum = 0.0f64;
-    let mut n = 0u32;
-    for profile in profiles {
-        for i in 0..TILT_ANGLES_DEG.len() {
-            brilliance_sum += f64::from(profile.brilliance[i]);
-            extinction_sum += f64::from(profile.extinction[i]);
-            windowing_sum += f64::from(profile.windowing[i]);
-            n += 1;
-        }
-    }
-    let n = f64::from(n.max(1));
-    ObjectiveComponents {
-        windowing_pct: mean_pct(windowing_sum, n),
-        extinction_pct: mean_pct(extinction_sum, n),
-        tilt_brilliance_pct: mean_pct(brilliance_sum, n),
-    }
-}
-
-/// [`evaluate_objective_finished_under_threaded`] that stops when `cancel` answers `true`.
+/// [`evaluate_objective_finished_threaded`] that stops when `cancel` answers `true`.
 ///
 /// `Full` runs the gated sweep ([`evaluate_all_axes_profiles_stepped_finished_threaded`], which
 /// asks `cancel` a few poses per worker ahead of the work) and returns `None` as soon as it
 /// stopped, discarding the partial sweep; when `cancel` never answers `true` the figures are
 /// bit-identical to the ungated call's (the same profiles, summed in the same order). `Fast`
 /// is one pose and not cancellable: it always returns `Some`.
-#[must_use]
-pub(super) fn evaluate_objective_finished_under_cancellable(
+///
+/// # Errors
+///
+/// [`WorkerSpawnError`] when a pose worker thread could not be started: no pose ran, which is
+/// not a cancel.
+pub(super) fn evaluate_objective_finished_cancellable(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
     max_threads: Option<usize>,
     cancel: &dyn Fn() -> bool,
-) -> Option<ObjectiveComponents> {
+) -> Result<Option<ObjectiveComponents>, WorkerSpawnError> {
     match fidelity {
-        ObjectiveFidelity::Fast => Some(evaluate_objective_finished_under_threaded(
+        ObjectiveFidelity::Fast => Ok(Some(evaluate_objective_finished_threaded(
             stone,
             material,
             fidelity,
-            preset,
             max_threads,
-        )),
+        ))),
         ObjectiveFidelity::Full => {
             #[cfg(test)]
             full_sweep_runs::bump();
-            let environment = preset.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
-            let profiles = evaluate_all_axes_profiles_stepped_finished_threaded(
+            let Some(profiles) = evaluate_all_axes_profiles_stepped_finished_threaded(
                 stone,
                 material,
-                environment,
                 max_threads,
                 &mut |_| !cancel(),
-            )?;
-            Some(components_from_profiles(&profiles))
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(components_from_profiles(&profiles)))
         }
     }
 }
 
-/// [`evaluate_objective_with_tone_finished_under_threaded`] that stops when `cancel` answers
-/// `true` (see [`evaluate_objective_finished_under_cancellable`]).
+/// [`evaluate_objective_with_observed_tone_finished_threaded`] that stops when `cancel` answers
+/// `true` (see [`evaluate_objective_finished_cancellable`]).
 ///
 /// The face-up tone pose is one evaluation and runs first, as in the uncancellable call; a
 /// `Full` request that is already cancelled skips it. `None` when the sweep stopped.
-#[must_use]
-pub(super) fn evaluate_objective_with_tone_finished_under_cancellable(
+///
+/// # Errors
+///
+/// [`WorkerSpawnError`], as [`evaluate_objective_finished_cancellable`].
+pub(super) fn evaluate_objective_with_tone_finished_cancellable(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
+    tone_lighting: LightingPreset,
     max_threads: Option<usize>,
     cancel: &dyn Fn() -> bool,
-) -> Option<(ObjectiveComponents, FaceUpTone)> {
+) -> Result<Option<(ObjectiveComponents, Observation<FaceUpTone>)>, WorkerSpawnError> {
     if fidelity == ObjectiveFidelity::Full && cancel() {
-        return None;
+        return Ok(None);
     }
-    let environment = preset.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
-    let (m, tone) = evaluate_gem_optical_metrics_with_tone_finished_core(
-        stone,
-        material,
-        0.0,
-        90.0f32.to_radians(),
-        environment,
-    );
-    let components = match fidelity {
-        ObjectiveFidelity::Fast => ObjectiveComponents {
-            windowing_pct: m.windowing_pct,
-            extinction_pct: m.extinction_pct,
-            tilt_brilliance_pct: m.brilliance_pct,
-        },
-        ObjectiveFidelity::Full => evaluate_objective_finished_under_cancellable(
+    // The tone pose and the rating score one stone: its outline is measured once.
+    let own = stone
+        .outline()
+        .is_none()
+        .then(|| StoneOutline::measure(stone.geometry().planes));
+    let stone = own
+        .as_ref()
+        .map_or(stone, |outline| stone.with_outline(outline));
+    let (screened, tone) = trace_tone_pose(stone, material, fidelity, tone_lighting);
+    let components = if let Some(components) = screened {
+        components
+    } else {
+        let Some(components) = evaluate_objective_finished_cancellable(
             stone,
             material,
             ObjectiveFidelity::Full,
-            preset,
             max_threads,
             cancel,
-        )?,
+        )?
+        else {
+            return Ok(None);
+        };
+        components
     };
-    Some((components, tone))
+    Ok(Some((components, tone)))
 }
 
 /// How many `Full` sweeps this thread has started: the test-only witness that a cancelled
@@ -610,9 +631,53 @@ pub(super) mod full_sweep_runs {
     }
 }
 
+/// How many table-up tone traces this thread has run: the test-only witness that a scoring
+/// did or did not trace the tone.
 #[cfg(test)]
-#[path = "objective_cancel_tests.rs"]
+pub(super) mod tone_traces {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RUNS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in crate::optimize) fn bump() {
+        RUNS.with(|runs| runs.set(runs.get() + 1));
+    }
+
+    pub(in crate::optimize) fn count() -> usize {
+        RUNS.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
 mod cancel_tests;
+#[cfg(test)]
+mod diagnostics_tests;
+#[cfg(test)]
+mod tone_work_tests;
+#[cfg(test)]
+mod weighting_tests;
+
+#[cfg(test)]
+mod gpu_plane_tests {
+    use super::to_gpu_planes;
+    use glam::DVec3;
+
+    /// A degenerate plane makes the whole conversion empty instead of
+    /// handing the tracer a plane with a NaN normal.
+    #[test]
+    fn a_degenerate_plane_gives_no_geometry_not_a_nan_plane() {
+        let good = (DVec3::Y, 1.0);
+        assert_eq!(to_gpu_planes(&[good]).len(), 1);
+        assert_eq!(to_gpu_planes(&[good, (DVec3::ZERO, 1.0)]).len(), 0);
+        assert_eq!(
+            to_gpu_planes(&[good, (DVec3::new(f64::NAN, 0.0, 0.0), 1.0)]).len(),
+            0
+        );
+        assert_eq!(to_gpu_planes(&[good, (DVec3::Y, f64::INFINITY)]).len(), 0);
+    }
+}
 
 #[cfg(test)]
 mod canonical_environment_tests {

@@ -11,6 +11,7 @@ import { GalleryModel } from "../models/app_model.slint";
 // Empty), its section (`groups`: 0 Blank, 1 Shapes, 2 Round Variants and Teaching Designs)
 // and its "Designed for ..." line. `selected-index` is the chosen card's TEMPLATE index, not
 // its position. A click selects and calls `selected()`; a double click also calls `chosen()`.
+// The gallery is one Tab stop: Up, Down, Home and End choose a card, Return calls `chosen()`.
 export component TemplateGallery inherits Rectangle {
     in-out property <int> selected-index: 1;
     in property <[int]> indices: [];
@@ -19,93 +20,170 @@ export component TemplateGallery inherits Rectangle {
     callback selected();
     callback chosen();
 
+    // The position of the chosen card among the cards.
+    property <int> at: 0;
+
+    function choose(to: int) {
+        if to < 0 || to >= GalleryModel.templates.length {
+            return;
+        }
+        root.at = to;
+        root.selected-index = root.indices[to];
+        root.selected();
+    }
+
+    // The keys of the gallery; true when it has used the key.
+    function card-key(key: string) -> bool {
+        if key == Key.DownArrow {
+            root.choose(root.at + 1);
+            return true;
+        }
+        if key == Key.UpArrow {
+            root.choose(root.at - 1);
+            return true;
+        }
+        if key == Key.Home {
+            root.choose(0);
+            return true;
+        }
+        if key == Key.End {
+            root.choose(GalleryModel.templates.length - 1);
+            return true;
+        }
+        if key == Key.Return {
+            root.chosen();
+            return true;
+        }
+        return false;
+    }
+
     // Fixed viewport of about four cards: a `ScrollView` reports zero preferred height, so
     // the gallery cannot size itself from it.
     height: 224px;
 
-    content := ScrollView {
-        width: 100%;
-        height: 100%;
-        VerticalLayout {
-            width: parent.width - 14px;
-            spacing: 4px;
-            padding-right: 8px;
-            for card[idx] in GalleryModel.templates: VerticalLayout {
+    gallery_keys := FocusScope {
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Start From";
+        accessible-description: "Up and Down choose a template. Enter creates the design.";
+        key-pressed(event) => { root.card-key(event.text) ? accept : reject }
+
+        content := ScrollView {
+            width: 100%;
+            height: 100%;
+            VerticalLayout {
+                width: parent.width - 14px;
                 spacing: 4px;
-                // The section heading, above the first card of each section.
-                if idx == 0 || root.groups[idx] != root.groups[max(idx - 1, 0)]: Text {
-                    text: root.groups[idx] == 1 ? "Shapes" : (root.groups[idx] == 2 ? "Round Variants and Teaching Designs" : "Blank");
-                    font-size: 9px;
-                    font-weight: 700;
-                    color: Theme.text-muted;
-                    overflow: elide;
-                }
-                Rectangle {
-                    height: 54px;
-                    background: root.indices[idx] == root.selected-index
-                        ? Theme.primary-glow
-                        : (card-touch.has-hover ? Theme.bg-card-hover : Theme.bg-input);
-                    border-radius: Theme.radius-sm;
-                    border-width: root.indices[idx] == root.selected-index ? 1px : 0px;
-                    border-color: Theme.accent-cyan;
-
-                    card-touch := TouchArea {
-                        clicked => {
-                            root.selected-index = root.indices[idx];
-                            root.selected();
-                        }
-                        double-clicked => {
-                            root.selected-index = root.indices[idx];
-                            root.selected();
-                            root.chosen();
-                        }
+                padding-right: 8px;
+                for card[idx] in GalleryModel.templates: VerticalLayout {
+                    spacing: 4px;
+                    // The section heading, above the first card of each section.
+                    if idx == 0 || root.groups[idx] != root.groups[max(idx - 1, 0)]: Text {
+                        text: root.groups[idx] == 1 ? "Shapes" : (root.groups[idx] == 2 ? "Round Variants and Teaching Designs" : "Blank");
+                        font-size: 9px;
+                        font-weight: 700;
+                        color: Theme.text-muted;
+                        overflow: elide;
                     }
-
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 8px;
-                        Rectangle {
-                            width: 28px;
-                            height: 28px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: Theme.radius-sm;
-                            background: Theme.bg-darkest;
-                            Text {
-                                text: "\u{25BC}";
-                                font-size: 14px;
-                                color: Theme.accent-cyan;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                    Rectangle {
+                        height: 54px;
+                        // The chosen card is remembered for the keys and scrolled into view.
+                        property <bool> mine: root.indices[idx] == root.selected-index;
+                        init => {
+                            if self.mine { root.at = idx; }
+                        }
+                        changed mine => {
+                            if self.mine {
+                                root.at = idx;
+                                let top = self.absolute-position.y - content.absolute-position.y;
+                                let bottom = top + self.height;
+                                if top < 0px {
+                                    content.content-y = content.content-y - top;
+                                } else if bottom > content.visible-height {
+                                    content.content-y = content.content-y - (bottom - content.visible-height);
+                                }
                             }
                         }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            alignment: center;
-                            Text {
-                                text: card.name;
-                                font-size: 11px;
-                                font-weight: 700;
-                                color: Theme.text-primary;
-                                overflow: elide;
+                        background: root.indices[idx] == root.selected-index
+                            ? Theme.primary-glow
+                            : (card-touch.has-hover ? Theme.bg-card-hover : Theme.bg-input);
+                        border-radius: Theme.radius-sm;
+                        border-width: root.indices[idx] == root.selected-index ? 1px : 0px;
+                        border-color: Theme.accent-cyan;
+
+                        accessible-role: AccessibleRole.list-item;
+                        accessible-label: card.name;
+                        accessible-description: card.shape + " -- " + card.description;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: root.indices[idx] == root.selected-index;
+                        accessible-action-default => {
+                            root.selected-index = root.indices[idx];
+                            root.selected();
+                        }
+
+                        card-touch := TouchArea {
+                            clicked => {
+                                gallery_keys.focus();
+                                root.selected-index = root.indices[idx];
+                                root.selected();
                             }
-                            Text {
-                                text: card.shape + " -- " + card.description;
-                                font-size: 9px;
-                                color: Theme.text-muted;
-                                overflow: elide;
+                            double-clicked => {
+                                root.selected-index = root.indices[idx];
+                                root.selected();
+                                root.chosen();
                             }
-                            if root.designed-for[idx] != "": Text {
-                                text: root.designed-for[idx];
-                                font-size: 9px;
-                                color: Theme.accent-cyan;
-                                overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.bg-darkest;
+                                Text {
+                                    text: "\u{25BC}";
+                                    font-size: 14px;
+                                    color: Theme.accent-cyan;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                Text {
+                                    text: card.name;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: card.shape + " -- " + card.description;
+                                    font-size: 9px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                                if root.designed-for[idx] != "": Text {
+                                    text: root.designed-for[idx];
+                                    font-size: 9px;
+                                    color: Theme.accent-cyan;
+                                    overflow: elide;
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+    if gallery_keys.has-focus: Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent-cyan-hover;
+        border-radius: Theme.radius-sm;
     }
 }

@@ -19,7 +19,19 @@ use pleochroma::{
     },
 };
 use pleochroma_net::scene::effects::{EdgeSpec, MachineSpec};
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::{Mutex, PoisonError},
+};
+
+/// The cutter's faceting machine of the window, read with a plain lock. The edit guard may
+/// cancel work when it is dropped and is unnecessary for a read.
+#[must_use]
+pub fn faceting_machine_of(ctx: &Mutex<RenderContext>) -> FacetingMachine {
+    ctx.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .faceting_machine
+}
 
 impl RenderContext {
     /// Sets the facet surface finish of the stone [`Self::claim_active_geometry`] just claimed,
@@ -64,7 +76,12 @@ impl RenderContext {
 
     /// Writes the user's machine into the effects record while the stone has a surface finish,
     /// and the default machine otherwise, so a stone without one keeps the default record.
+    /// A job's stone keeps the machine it was saved with; the claim and `put_stone_back` sync
+    /// when another stone takes the slot.
     pub(super) fn sync_machine_into_effects(&mut self) {
+        if matches!(self.planes_owner, super::PlanesOwner::Job { .. }) {
+            return;
+        }
         let machine = if self.scene_effects.has_surface() {
             MachineSpec::from_machine(&self.faceting_machine)
         } else {
@@ -80,5 +97,35 @@ impl RenderContext {
     #[must_use]
     pub fn traced_material<'a>(&self, material: &'a GemMaterial) -> Cow<'a, GemMaterial> {
         self.scene_effects.apply_to_material(material)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_finish_marks_take_the_machine_of_the_render_context() {
+        let ctx = Mutex::new(RenderContext::default());
+        assert_eq!(faceting_machine_of(&ctx), FacetingMachine::DEFAULT);
+        let turned = FacetingMachine {
+            arm_offset_deg: 12.0,
+            ..FacetingMachine::DEFAULT
+        };
+        ctx.lock()
+            .expect("the lock is not poisoned")
+            .set_faceting_machine(turned);
+        assert_eq!(faceting_machine_of(&ctx), turned);
+        std::thread::scope(|scope| {
+            let panicked = scope
+                .spawn(|| {
+                    let _held = ctx.lock().expect("the lock is not poisoned");
+                    panic!("poisons the lock");
+                })
+                .join();
+            assert!(panicked.is_err());
+        });
+        assert!(ctx.is_poisoned());
+        assert_eq!(faceting_machine_of(&ctx), turned);
     }
 }

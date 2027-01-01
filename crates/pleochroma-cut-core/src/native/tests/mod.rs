@@ -6,7 +6,8 @@
 //!   `history_and_notes`, `preform_offset_and_full_design`, `printed_proportions_and_version`,
 //!   `refractive_index`;
 //! - what a file holds that this build reads differently or not at all:
-//!   `damaged_and_future_values`;
+//!   `damaged_and_future_values`, `unknown_kinds`;
+//! - what the loader and the checked writer refuse or repair: `loader_and_writer_checks`;
 //! - tiers: `imported_meet_and_drafts`, `meet_pick`, `relations`;
 //! - the catalogue `.asc`: `save_preserve_regenerate`, `untouched_notes`;
 //! - material and color: `color_variant`, `pattern`, `custom_material`, `axis_dispersion`,
@@ -26,6 +27,7 @@ mod dispersion_model;
 mod field_round_trips;
 mod history_and_notes;
 mod imported_meet_and_drafts;
+mod loader_and_writer_checks;
 mod meet_pick;
 mod pattern;
 mod preform_offset_and_full_design;
@@ -33,4 +35,5 @@ mod printed_proportions_and_version;
 mod refractive_index;
 mod relations;
 mod save_preserve_regenerate;
+mod unknown_kinds;
 mod untouched_notes;

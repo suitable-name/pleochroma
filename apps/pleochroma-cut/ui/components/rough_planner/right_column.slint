@@ -1,0 +1,67 @@
+import { KitSegmentBar } from "../kit/kit.slint";
+import { RoughPlanModel } from "../../models/rough_plan.slint";
+import { ResultsColumn } from "results_panel.slint";
+import { SavedList } from "saved_list.slint";
+import { ConfirmReplaceRow } from "save_name_row.slint";
+import { HalfSegment } from "parts.slint";
+
+// The planner window's right column: the Layouts and Saved Plans tabs.
+export component RightColumn inherits VerticalLayout {
+    padding: 10px;
+    spacing: 8px;
+
+    KitSegmentBar {
+        height: 34px;
+        HorizontalLayout {
+            padding: 3px;
+            spacing: 3px;
+            HalfSegment {
+                text: RoughPlanModel.results.length > 0 ? "Layouts \u{00B7} " + RoughPlanModel.results.length : "Layouts";
+                alabel: "Layouts";
+                hint: "Show the ranked layouts of the last plan.";
+                on: RoughPlanModel.results_tab == 0;
+                picked => { RoughPlanModel.results_tab = 0; }
+            }
+            HalfSegment {
+                text: RoughPlanModel.saved_plans.length > 0 ? "Saved Plans \u{00B7} " + RoughPlanModel.saved_plans.length : "Saved Plans";
+                alabel: "Saved Plans";
+                hint: "Show the plans you saved earlier, to open, rename, export or delete them. Ctrl+O does the same.";
+                on: RoughPlanModel.results_tab == 1;
+                picked => { RoughPlanModel.results_tab = 1; }
+            }
+        }
+    }
+
+    if RoughPlanModel.confirm_replace_open: ConfirmReplaceRow {}
+
+    // The two lists stay alive and only switch visibility, so neither loses its scroll position.
+    Rectangle {
+        vertical-stretch: 1;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            visible: RoughPlanModel.results_tab == 0;
+
+            ResultsColumn {
+                width: parent.width;
+                height: parent.height;
+            }
+        }
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            visible: RoughPlanModel.results_tab == 1;
+
+            SavedList {
+                width: parent.width;
+                height: parent.height;
+            }
+        }
+    }
+}

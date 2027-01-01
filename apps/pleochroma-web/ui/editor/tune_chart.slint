@@ -1,0 +1,137 @@
+// The Tune view's mini sweep chart: selectable curves over the same measured angles. The
+// objective owns the plateau, current-angle ring and best-angle star. Moving the pointer reads
+// off all visible metrics at one sampled angle; a click sets it as the tier's angle (one undo
+// step). The desktop's `TuneChart` in `editor_inspector/tune_tab.slint`.
+import { Theme } from "../components/theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { TuneModel } from "tune_model.slint";
+import { SweepStyle } from "sweep_dialog/sweep_style.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+export component TuneChart inherits Rectangle {
+    in property <bool> unlocked: true;
+    height: 110px;
+    background: Theme.chart-bg;
+    border-width: 1px;
+    border-color: Theme.chart-border;
+    border-radius: Theme.radius-sm;
+    clip: true;
+    accessible-role: AccessibleRole.image;
+    accessible-label: "Tune Metric Curves";
+    accessible-description: "Each curve uses its own range, listed below. "
+        + (TuneModel.no-metrics-shown ? "Select a metric below to show its curve." : TuneModel.readout-text);
+
+    // Reference lines at 25, 50 and 75 percent of the height.
+    Rectangle { y: root.height * 0.25; width: 100%; height: 1px; background: Theme.chart-grid; }
+    Rectangle { y: root.height * 0.5; width: 100%; height: 1px; background: Theme.chart-grid-mid; }
+    Rectangle { y: root.height * 0.75; width: 100%; height: 1px; background: Theme.chart-grid; }
+
+    // The angles as good as the best.
+    for band in TuneModel.plateau: Rectangle {
+        visible: TuneModel.objective-shown;
+        x: root.width * band.x / 100;
+        y: 0px;
+        width: root.width * band.w / 100;
+        height: root.height;
+        background: Theme.accent-cyan.with-alpha(0.16);
+    }
+
+    for metric in TuneModel.metrics: Path {
+        visible: metric.shown;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        fit: fill;
+        commands: metric.commands;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: SweepStyle.series_color(metric.index);
+        stroke-width: metric.index == TuneModel.figure-index ? 2px : 1.5px;
+        fill: transparent;
+    }
+
+    // The pointer.
+    if TuneModel.hover-x >= 0: Rectangle {
+        x: root.width * TuneModel.hover-x / 100 - 0.5px;
+        y: 0px;
+        width: 1px;
+        height: root.height;
+        background: Theme.chart-crosshair;
+    }
+
+    // The tier's own angle: a ring with a dark edge, so it shows on every color.
+    if TuneModel.objective-shown && TuneModel.current-x >= 0: Rectangle {
+        x: root.width * TuneModel.current-x / 100 - 6px;
+        y: root.height * TuneModel.current-y / 100 - 6px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        border-width: 3px;
+        border-color: Theme.chart-bg;
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: self.width / 2;
+            border-width: 1.5px;
+            border-color: Theme.text-primary;
+        }
+    }
+
+    // The best angle of the figure: a star.
+    if TuneModel.objective-shown && TuneModel.best-x >= 0: Path {
+        x: root.width * TuneModel.best-x / 100 - 6px;
+        y: root.height * TuneModel.best-y / 100 - 6px;
+        width: 12px;
+        height: 12px;
+        fit: fill;
+        commands: "M 50 4 L 62 37 L 97 38 L 69 59 L 79 93 L 50 73 L 21 93 L 31 59 L 3 38 L 38 37 Z";
+        viewbox-width: 100;
+        viewbox-height: 100;
+        fill: Theme.accent-amber;
+        stroke: Theme.chart-bg;
+        stroke-width: 1.5px;
+    }
+
+    if TuneModel.sweep-state == 1: Text {
+        text: "Drawing... " + Math.round(TuneModel.sweep-progress * 100) + " %";
+        font-size: 10px;
+        color: Theme.text-muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if TuneModel.sweep-state == 3: Text {
+        text: "No angle in this range gives a stone.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if TuneModel.no-metrics-shown && TuneModel.sweep-state == 2: Text {
+        text: "Select a metric below to show its curve.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    chart_touch := TouchArea {
+        enabled: root.unlocked && GuideModel.allows-advanced() && TuneModel.sweep-state == 2 && !TuneModel.no-metrics-shown;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.move {
+                TuneModel.chart-hover(self.mouse-x / self.width);
+            }
+        }
+        changed has-hover => {
+            if !self.has-hover {
+                TuneModel.chart-hover(-1.0);
+            }
+        }
+        clicked => { TuneModel.chart-clicked(self.mouse-x / self.width); }
+    }
+
+    Tooltip { TooltipText { text: @markdown("Move the pointer over the chart to read off an angle. A\nclick sets that angle on the tier, as one undo step."); } }
+}

@@ -1,7 +1,10 @@
 //! The tiers tutorials' recipes (see the parent module).
 
 use super::{MAIN_RING, TableEntry, recipe, skip};
-use crate::guide::{CMD_ADOPT_ALL, CMD_DUPLICATE, Perform, StepSeries, TierEntry};
+use crate::guide::{
+    CMD_ADOPT_ALL, CMD_DUPLICATE, ConcaveEntry, FacetAction, Perform, StepSeries, TierAction,
+    TierEntry,
+};
 use pleochroma_cut_core::design::{ConcaveTier, ConcaveTool, ToolMotion};
 
 /// The Steps panel's Generate form both ladder lessons fill in: name Step, start 30, step 4,
@@ -20,7 +23,7 @@ fn ladder(linked: bool) -> Perform {
 
 /// A concave tier as the lessons type it: the facet line, the tool with its optional cone angle,
 /// diameter ratio and motion, and a zero displacement.
-fn groove(
+pub(in crate::guide) fn groove(
     name: &str,
     angle_deg: f64,
     indices: &[f64],
@@ -43,12 +46,9 @@ fn groove(
     }
 }
 
-/// "+ Add Concave Tier" with this tier typed in.
+/// The Concave Tier item of the Add Tier menu, with this tier typed in.
 fn add_concave(tier: ConcaveTier) -> Perform {
-    Perform::ConcaveTier {
-        edit: None,
-        tier: Box::new(tier),
-    }
+    Perform::AddConcaveTier(Box::new(tier))
 }
 
 /// The recipes of `tutorials/tiers`, lesson by lesson.
@@ -61,11 +61,20 @@ pub(super) fn entries() -> Vec<TableEntry> {
     entries
 }
 
+/// Under Facets the learner works on Crown Main, including the arithmetic lesson's + Add.
+fn chip(action: FacetAction) -> Perform {
+    Perform::TierAction(TierAction::Facet {
+        tier: "Crown Main".to_owned(),
+        action,
+    })
+}
+
 fn basics() -> Vec<TableEntry> {
     let add = "tiers-add-a-tier";
     let edit = "tiers-edit-a-tier";
     let shorthands = "tiers-index-shorthands";
     let quick = "tiers-quick-add";
+    let chips = "tiers-facet-chips";
     vec![
         recipe(
             add,
@@ -129,16 +138,16 @@ fn basics() -> Vec<TableEntry> {
             "Quick add a culet",
             Perform::add_tier("-0", 2, "0.88", "Culet", ""),
         ),
-        // The lesson teaches the chips under Facets: the + Add, x, detach, Rotate and Mirror
-        // buttons. A Tier form edit that lands on the same indices is a different gesture, so
-        // none of the six steps gets a derived recipe; the tutorial videos film the real
-        // clicks (`apps/pleochroma-cut/tests/tutorial_videos/chip_routes.rs`).
-        skip("tiers-facet-chips", "Add a facet"),
-        skip("tiers-facet-chips", "Remove a facet"),
-        skip("tiers-facet-chips", "Detach one facet"),
-        skip("tiers-facet-chips", "Remove only that facet"),
-        skip("tiers-facet-chips", "Rotate the tier"),
-        skip("tiers-facet-chips", "Mirror the tier"),
+        recipe(chips, "Add a facet", chip(FacetAction::Add("6".to_owned()))),
+        recipe(chips, "Remove a facet", chip(FacetAction::Remove(6.0))),
+        recipe(chips, "Detach one facet", chip(FacetAction::Detach(84.0))),
+        recipe(
+            chips,
+            "Remove only that facet",
+            chip(FacetAction::RemoveDetached(84.0)),
+        ),
+        recipe(chips, "Rotate the tier", chip(FacetAction::Rotate(6.0))),
+        recipe(chips, "Mirror the tier", chip(FacetAction::Mirror)),
     ]
 }
 
@@ -188,13 +197,21 @@ fn meets() -> Vec<TableEntry> {
         // The adopt source is a design the learner opens from a file or the library; the
         // tutorial videos film the library route (`open_routes.rs`).
         skip(adopt, "Open an imported design"),
-        skip(adopt, "Adopt one tier"),
+        recipe(
+            adopt,
+            "Adopt one tier",
+            Perform::TierAction(TierAction::AdoptOne),
+        ),
         recipe(
             adopt,
             "Adopt the rest at once",
             Perform::command(CMD_ADOPT_ALL),
         ),
-        skip(pin, "Pin the solved depth"),
+        recipe(
+            pin,
+            "Pin the solved depth",
+            Perform::TierAction(TierAction::PinSolved("Upper Girdle".to_owned())),
+        ),
         recipe(
             pin,
             "Let the solver decide a depth",
@@ -265,6 +282,11 @@ fn series() -> Vec<TableEntry> {
             "Calculate a scale value",
             Perform::Tier(TierEntry::of("Table").meets(2, "0.5-0.15")),
         ),
+        recipe(
+            arithmetic,
+            "Calculate a facet position",
+            chip(FacetAction::Add("96/16".to_owned())),
+        ),
     ]
 }
 
@@ -275,6 +297,7 @@ fn editing() -> Vec<TableEntry> {
     let moving = "tiers-move";
     let delete = "tiers-delete";
     let multi = "tiers-multi-select";
+    let pair = || ["Crown Main", "Pavilion Main"].map(str::to_owned);
     vec![
         recipe(
             cheater,
@@ -314,25 +337,31 @@ fn editing() -> Vec<TableEntry> {
             Perform::select("Crown Main").then(Perform::command(CMD_DUPLICATE)),
         ),
         recipe(moving, "Move a tier up", Perform::move_up("Girdle", 1)),
-        // After step 1 the pavilion sits one row below the girdle, so one move puts it first; a
-        // second is spare (the row stops at the top), and every move costs a palette round in
-        // the filmed lesson.
+        // After step 1 the pavilion sits one row below the girdle, so one move puts it first.
         recipe(
             moving,
             "Put the pavilion first",
-            Perform::move_up("Pavilion Main", 2),
+            Perform::move_up("Pavilion Main", 1),
         ),
         recipe(delete, "Remove a tier", Perform::delete("Table")),
         recipe(delete, "Take it back", Perform::undo()),
-        // Ticking rows is a gesture of the table.
-        skip(multi, "Pick two tiers"),
-        // The batch Offset button of the bar above the table acts on the whole ticked group in
-        // one step; offsetting the rows one by one is not what the lesson shows.
-        skip(multi, "Offset them together"),
+        recipe(
+            multi,
+            "Pick two tiers",
+            Perform::TierAction(TierAction::SelectPair(pair())),
+        ),
+        recipe(
+            multi,
+            "Offset them together",
+            Perform::TierAction(TierAction::OffsetSelected {
+                tiers: pair(),
+                degrees: 1.0,
+            }),
+        ),
         recipe(
             multi,
             "Delete them together",
-            Perform::delete("Crown Main").then(Perform::delete("Pavilion Main")),
+            Perform::TierAction(TierAction::DeleteSelected(pair())),
         ),
     ]
 }
@@ -372,7 +401,7 @@ fn concave() -> Vec<TableEntry> {
             "Add a sphere dimple",
             add_concave(groove(
                 "Dimple",
-                -40.0,
+                -42.0,
                 &[0.0, 24.0, 48.0, 72.0],
                 ConcaveTool::Sphere,
                 None,
@@ -385,28 +414,20 @@ fn concave() -> Vec<TableEntry> {
             "Add a disc",
             add_concave(groove(
                 "Wheel",
-                -38.0,
+                -44.0,
                 &[12.0, 36.0, 60.0, 84.0],
                 ConcaveTool::Disc,
                 Some(90.0),
-                2.0,
+                0.3,
                 ToolMotion::Reciprocating,
             )),
         ),
         recipe(
             sphere,
             "Switch a tool to plunge",
-            Perform::ConcaveTier {
-                edit: Some("Wheel".to_owned()),
-                tier: Box::new(groove(
-                    "Wheel",
-                    -38.0,
-                    &[12.0, 36.0, 60.0, 84.0],
-                    ConcaveTool::Disc,
-                    Some(90.0),
-                    2.0,
-                    ToolMotion::Plunge,
-                )),
+            Perform::EditConcaveTier {
+                tier: "Wheel".to_owned(),
+                change: ConcaveEntry::default().motion(ToolMotion::Plunge),
             },
         ),
     ]

@@ -1,5 +1,5 @@
-//! Tests of what a save writes: from the results on screen, through the snapshot and the
-//! write, to the stored plan read back, against an in-memory library.
+//! Tests of what a save writes: from the layouts on screen, through the snapshot and the
+//! write, to the stored plan read back, against a library in a temporary folder.
 //!
 //! The fixture layout uses designs 1 and 2. The library holds them at sizes (3.0 and 4.0 model
 //! units wide, ratios 1.5, 0.7, 0.9) that differ from the planned ones (2.0 and 2.5 wide, ratios
@@ -11,12 +11,17 @@ use super::{
     convert::CandidateSource,
     dto::DesignShape,
     fixtures::{plain_block, sample_layout, settings},
-    format::{design_shape, parse_and_validate_plan},
-    save::{LibraryId, snapshot_of, stored_shapes_and_library, write_plan},
+    format::{design_shape, parse_and_validate_plan, plan_summary},
+    save::{
+        LibraryId, prepare_save, snapshot, snapshot_of, stored_shapes_and_library, write_plan,
+    },
     store,
-    tests_db::{add_design, library},
+    tests_db::{TestVault, add_design, library, load_saved, opened_session},
+    tests_replace::{save_fresh, stone_choice},
 };
+use super::open::prepare_open;
 use crate::gui::rough_plan::run::{ResultsSource, RunState};
+use pleochroma_editor::rough_planner::saved_texts::{NO_LAYOUTS_TO_SAVE, NO_STARRED_LAYOUT};
 use pleochroma_vault::{db::sqlite::Database, model::solid_extents::SolidExtents};
 use std::{collections::BTreeMap, sync::Mutex};
 
@@ -53,7 +58,7 @@ fn today_shape(db: &Mutex<Database>, id: i64) -> DesignShape {
 }
 
 /// A library holding designs 1 and 2 at today's sizes (3.0 and 4.0 wide).
-fn library_today() -> Mutex<Database> {
+fn library_today() -> TestVault {
     let db = library();
     assert_eq!(add_design(&db, "Barion Oval", 3.0), 1);
     assert_eq!(add_design(&db, "Emerald", 4.0), 2);
@@ -70,16 +75,16 @@ fn results_on_screen(shapes: BTreeMap<i64, DesignShape>, source: ResultsSource) 
 
 /// Puts the fixture plan into `run` (the fields a save reads).
 fn show_fixture(run: &mut RunState, shapes: BTreeMap<i64, DesignShape>, source: ResultsSource) {
-    run.layouts = vec![sample_layout()];
-    run.plan_model = Some(plain_block());
-    run.plan_settings = Some(settings());
-    run.material_name = "Aquamarine".to_string();
-    run.weighed_ct = Some(8.9);
-    run.candidate_source = CandidateSource::Library;
-    run.titles = BTreeMap::from([(1, "Barion Oval".to_string()), (2, "Emerald".to_string())]);
-    run.shapes = shapes;
+    run.shown.layouts = vec![sample_layout()];
+    run.shown.plan_model = Some(plain_block());
+    run.shown.plan_settings = Some(settings());
+    run.shown.material_name = "Aquamarine".to_string();
+    run.shown.weighed_ct = Some(8.9);
+    run.shown.candidate_source = CandidateSource::Library;
+    run.shown.titles = BTreeMap::from([(1, "Barion Oval".to_string()), (2, "Emerald".to_string())]);
+    run.shown.shapes = shapes;
     run.keep = vec![false];
-    run.source = source;
+    run.shown.source = source;
 }
 
 /// Saves `run` as plan "Saved" (with the loaded plan's stored shapes `loaded`, if any),
@@ -92,7 +97,7 @@ fn save_and_reload(
     let snapshot = snapshot_of(run, loaded, false).expect("there are results to save");
     write_plan(db, "Saved", &snapshot).expect("the plan is saved");
     let listed = store::list_saved(db).expect("listed");
-    let stored = store::load_saved(db, listed[0].id).expect("loaded");
+    let stored = load_saved(db, listed[0].id).expect("loaded");
     parse_and_validate_plan(&stored.payload).expect("the saved plan parses")
 }
 
@@ -198,6 +203,168 @@ fn a_loaded_plan_saved_again_keeps_its_stored_shapes_and_its_library() {
 }
 
 #[test]
+fn an_opened_plan_knows_the_stone_choices_it_came_with() {
+    let db = library_today();
+    let id = save_fresh(&db, "Stones");
+    db.lock()
+        .expect("lock")
+        .set_stone_choice(id, &stone_choice(0, 0, true, ""))
+        .expect("the lock is stored");
+    let session = opened_session(prepare_open(&db, id).expect("opens"));
+    Database::new(Some(db.path().to_str().expect("UTF-8 vault path")))
+        .expect("a second connection")
+        .set_stone_choice(id, &stone_choice(1, 0, false, "theirs"))
+        .expect("their choice is stored");
+
+    let source = session.saved.source.as_ref().expect("bound");
+    assert_eq!(source.choices.keys().copied().collect::<Vec<_>>(), [(0, 0)]);
+    assert!(source.choices[&(0, 0)].locked);
+    assert_eq!(source.choices, session.history.overrides.stones);
+
+    let copy = write_plan(&db, "Copy", &snapshot(&session, false).expect("snapshot"))
+        .expect("the copy is saved");
+    let opened = prepare_open(&db, copy).expect("opens");
+    let lock = opened.plan.overrides.stone_choice(0, 0).expect("the lock");
+    assert!(lock.locked);
+    let theirs = opened.plan.overrides.stone_choice(0, 1).expect("theirs");
+    assert_eq!(theirs.reason, "theirs");
+}
+
+#[test]
+fn a_plan_keeps_its_source_ids_and_rules_after_saving_in_a_foreign_library_and_back() {
+    use super::transfer::{export_text, import_text};
+    use crate::gui::rough_plan::{run::DesignStatus, session::Session};
+    use pleochroma_cut_core::rough_plan::orientation::{RuleChoice, RuleSetting};
+
+    let original = library();
+    let foreign = library();
+    for index in 1..=7 {
+        let title = match index {
+            3 => "Matched design".to_owned(),
+            7 => "Unavailable design".to_owned(),
+            _ => format!("Original {index}"),
+        };
+        assert_eq!(add_design(&original, &title, 3.0), index);
+    }
+    for index in 1..7 {
+        assert_eq!(add_design(&foreign, &format!("Other {index}"), 4.0), index);
+    }
+    assert_eq!(add_design(&foreign, "Matched design", 3.0), 7);
+
+    let mut session = Session::default();
+    let layouts = &mut session.run.shown.layouts;
+    layouts.push(sample_layout());
+    for (stone, source) in layouts[0].stones.iter_mut().zip([3, 7, 3]) {
+        stone.entry_id = source;
+    }
+    session.run.shown.plan_model = Some(plain_block());
+    session.run.shown.plan_settings = Some(settings());
+    session.run.shown.material_name = "Aquamarine".into();
+    session.run.shown.titles = BTreeMap::from([
+        (3, "Matched design".into()),
+        (7, "Unavailable design".into()),
+    ]);
+    session.run.shown.shapes = BTreeMap::from([
+        (3, today_shape(&original, 3)),
+        (7, today_shape(&original, 7)),
+    ]);
+    for (id, reason) in [(3, "Rule for three"), (7, "Rule for seven")] {
+        session.history.overrides.set_design(
+            id,
+            RuleSetting {
+                choice: RuleChoice::Ignore,
+                reason: reason.into(),
+                remembered_weight: None,
+            },
+        );
+    }
+    let initial = write_plan(
+        &original,
+        "Original",
+        &snapshot(&session, false).expect("snapshot"),
+    )
+    .expect("save");
+    let file = export_text(&original, initial).expect("export");
+    let opened = import_text(&foreign, "original.psrd", &file).expect("open foreign");
+    assert_eq!(
+        opened.staleness.statuses[&3],
+        DesignStatus::MatchedByTitle {
+            resolved_entry_id: 7
+        }
+    );
+    assert_eq!(opened.staleness.statuses[&7], DesignStatus::Deleted);
+
+    let foreign_result = opened_session(opened);
+    let resaved = write_plan(
+        &foreign,
+        "Round trip",
+        &snapshot(&foreign_result, false).expect("snapshot"),
+    )
+    .expect("save");
+    let file = export_text(&foreign, resaved).expect("export back");
+    let back = import_text(&original, "round-trip.psrd", &file).expect("read original IDs");
+    assert_eq!(
+        back.plan.library_id,
+        original.lock().expect("lock").library_stamp().ok()
+    );
+    assert_eq!(back.staleness.statuses[&3], DesignStatus::Unchanged);
+    assert_eq!(back.staleness.statuses[&7], DesignStatus::Unchanged);
+    let ids: Vec<_> = back.plan.layouts[0]
+        .stones
+        .iter()
+        .map(|stone| stone.entry_id)
+        .collect();
+    assert_eq!(ids, [3, 7, 3]);
+    assert_eq!(back.plan.overrides.design_reason(3), Some("Rule for three"));
+    assert_eq!(back.plan.overrides.design_reason(7), Some("Rule for seven"));
+}
+
+#[test]
+fn a_save_reads_its_own_text_once() {
+    use pleochroma_cut_test_support::app_source::source;
+
+    let db = library_today();
+    let run = results_on_screen(planned_shapes(), ResultsSource::Planned);
+    let taken = snapshot_of(&run, None, false).expect("one layout");
+    let prepared = prepare_save(&db, "Saved", &taken).expect("prepared");
+    assert_eq!(prepared.summary, plan_summary(&prepared.payload));
+    assert_eq!(prepared.version, 1);
+    assert_eq!(prepared.stone_counts, [3]);
+
+    let save = source("src/gui/rough_plan/saved/save.rs").code();
+    assert_eq!(save.matches("parse_and_validate_plan(").count(), 1);
+    let atomic = source("src/gui/rough_plan/saved/atomic.rs").code();
+    assert!(!atomic.contains("format::"), "{atomic}");
+    assert!(!atomic.contains("plan_summary"), "{atomic}");
+}
+
+#[test]
+fn a_starred_save_without_a_star_is_refused() {
+    let mut run = results_on_screen(planned_shapes(), ResultsSource::Planned);
+    assert_eq!(
+        snapshot_of(&run, None, true).err().as_deref(),
+        Some(NO_STARRED_LAYOUT)
+    );
+
+    run.keep = vec![true];
+    let taken = snapshot_of(&run, None, true).expect("one starred layout");
+    let ranks: Vec<usize> = taken.layouts.iter().map(|(rank, _)| *rank).collect();
+    assert_eq!(ranks, [1]);
+
+    run.shown.plan_model = None;
+    assert_eq!(
+        snapshot_of(&run, None, true).err().as_deref(),
+        Some("The layouts on screen carry no model to save.")
+    );
+
+    run.shown.layouts.clear();
+    assert_eq!(
+        snapshot_of(&run, None, true).err().as_deref(),
+        Some(NO_LAYOUTS_TO_SAVE)
+    );
+}
+
+#[test]
 fn the_stored_shapes_come_from_the_loaded_plan_only_while_that_plan_is_on_screen() {
     let sized = |width: f64| DesignShape {
         width_caliper: Some(width),
@@ -220,7 +387,17 @@ fn the_stored_shapes_come_from_the_loaded_plan_only_while_that_plan_is_on_screen
     let run = results_on_screen(planned.clone(), shown(7));
     assert_eq!(
         stored_shapes_and_library(&run, Some(&loaded)),
+        (file.clone(), LibraryId::Kept(None))
+    );
+    // The layouts of a plan whose stored copy is gone keep what their file came with.
+    let detached = results_on_screen(planned.clone(), ResultsSource::Detached);
+    assert_eq!(
+        stored_shapes_and_library(&detached, Some(&loaded)),
         (file, LibraryId::Kept(None))
+    );
+    assert_eq!(
+        stored_shapes_and_library(&detached, None),
+        (planned.clone(), LibraryId::Local)
     );
     // Another stored plan on screen, or a fresh one: what was planned, in this library.
     let other = results_on_screen(planned.clone(), shown(8));

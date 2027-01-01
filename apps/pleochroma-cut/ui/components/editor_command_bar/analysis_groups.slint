@@ -1,21 +1,20 @@
-import { Theme } from "../../theme.slint";
-import { EditorModel } from "../../models/editor.slint";
-import { RetargetModel } from "../../models/retarget.slint";
 import { GuideModel } from "../../models/guide.slint";
-import { CuttingModeModel } from "../../models/cutting_mode.slint";
+import { CommandModel } from "../../models/commands.slint";
 import { BaselineModel } from "../../models/baseline.slint";
 import { TiltModel } from "../../models/tilt.slint";
-import { TiltWindows } from "../../shared/tilt_windows.slint";
+import { TiltWindows } from "../../models/tilt_windows.slint";
+import { PopupPlace } from "../../models/popup_place.slint";
 import { KitIcons } from "../kit/kit.slint";
-import { BarButton, BarIcons, BarMenuCaption, BarMenuItem, BarMenuPanel, BarMenuRule } from "bar_parts.slint";
+import { BarButton, BarIcons } from "bar_parts.slint";
+import { KitMenu, KitMenuCaption, KitMenuItem } from "@pleochroma-kit/components/kit/menu.slint";
 
-// Retarget... / Tilt Curves / the tilt chart / Cut Mode -- the bar's "do something with this design"
+// Retarget... / Tilt Batch... / Tilt Chart / Cut Mode -- the bar's "do something with this design"
 // group, as quiet icon-and-label buttons. A narrow dock keeps the icons and drops the words
 // (`show_text`); every name is still the accessible label.
 export component AnalysisGroup inherits HorizontalLayout {
     // The words of Retarget and Cut Mode (the dock is at least ~840 px wide).
     in property <bool> some_text: true;
-    // The words of Tilt Curves and the tilt chart too (at least ~990 px).
+    // The words of Tilt Batch and Tilt Chart too (at least ~990 px).
     in property <bool> all_text: true;
 
     height: 32px;
@@ -25,74 +24,67 @@ export component AnalysisGroup inherits HorizontalLayout {
     // modal dialog before anything is applied.
     BarButton {
         icon: BarIcons.retarget;
-        text: "Retarget…";
+        text: "Retarget...";
         label: "Retarget...";
         show_text: root.some_text;
         hint: "Retarget: propose new facet angles so the design works in a different material, and review them before anything changes. See the glossary.";
-        enabled: GuideModel.allows_advanced();
-        locked: !GuideModel.allows_advanced();
+        enabled: CommandModel.can("solve.retarget");
+        reason: CommandModel.why_not("solve.retarget");
         highlighted: GuideModel.highlight_target == "retarget_button";
-        clicked => { RetargetModel.open(); }
+        clicked => { CommandModel.run("solve.retarget"); }
     }
 
-    // Runs the full 4-axis tilt-performance sweep for the design currently open in the
+    // Runs the full 4-axis tilt-performance sweep for the saved design open in the
     // editor -- see `EditorModel.compute_tilt_curves_for_open_design` for what happens
-    // once it starts. Advanced: the Simple interface leaves it out. It COMPUTES the curves
-    // (the batch dialog); "Tilt Chart" beside it only shows them. The button says "Tilt Batch..."
-    // and is still announced as "Tilt Curves".
+    // once it starts. Advanced: the Simple interface leaves it out. It computes the curves
+    // (the batch dialog) and stores them in the library; "Tilt Chart" beside it keeps nothing.
+    // The accessible name keeps the three dots even when only the icon is drawn.
     if GuideModel.shows_advanced(): BarButton {
         icon: KitIcons.turn;
-        text: "Tilt Batch…";
-        label: "Tilt Curves";
+        text: "Tilt Batch...";
+        label: "Tilt Batch...";
         show_text: root.all_text;
-        hint: "Tilt Batch: work out the tilt figures of this design (brightness, windowing and extinction, from table-up to a steep angle) and keep them. Opens a progress window and takes a few seconds. Tilt Chart shows the result. See the glossary.";
-        enabled: GuideModel.allows_advanced();
-        locked: !GuideModel.allows_advanced();
-        clicked => { EditorModel.compute_tilt_curves_for_open_design(); }
+        hint: "Tilt Batch: work out the tilt curves of this saved design (brilliance, windowing and extinction over the tilt) and keep them in the library, for its filters. Takes a few seconds. See the glossary.";
+        enabled: CommandModel.can("solve.tilt_curves");
+        reason: CommandModel.why_not("solve.tilt_curves");
+        clicked => { CommandModel.run("solve.tilt_curves"); }
     }
 
     // The command bar's route to the tilt-performance chart, beside the viewport toolbar's "Tilt
-    // Curve" button. Same open/close and stale-cache check as that button, shared
-    // via `TiltModel.toggle_dialog()`. Advanced only. Its name is "Tilt Curve", the chart; "Tilt
-    // Curves" beside it works the figures out.
+    // Chart" button. Same open/close and stale-cache check as that button, shared via
+    // `TiltModel.toggle_dialog()`. Advanced only. It works out its own curves for the open design
+    // and shows them; "Tilt Batch..." beside it computes and stores them.
     if GuideModel.shows_advanced(): BarButton {
         icon: KitIcons.chart;
         text: "Tilt Chart";
-        label: "Tilt Curve";
         show_text: root.all_text;
-        hint: GuideModel.allows_advanced()
-            ? "Tilt Chart: open or close the chart of brilliance, windowing and extinction as the stone tilts. It shows the figures Tilt Batch works out. See the glossary."
-            : GuideModel.locked_hint;
-        enabled: GuideModel.allows_advanced();
-        locked: !GuideModel.allows_advanced();
+        hint: "Tilt Chart: open or close the chart of brilliance, windowing and extinction as the stone tilts. It follows the open design, saved or not. See the glossary.";
+        enabled: CommandModel.can("tools.tilt_chart");
+        reason: CommandModel.why_not("tools.tilt_chart");
         on: TiltModel.dialog_open;
         clicked => { TiltModel.toggle_dialog(); }
     }
 
     // Cutting mode (`models/cutting_mode.slint`, `gui::editor::cutting_mode`): the cutting
     // steps one page at a time over the whole window. A button, not a mode switch: it opens a
-    // full-screen view with its own Close. Dim, with the reason in the hint, while
-    // there is nothing to cut (no design, no tiers, a design that does not solve).
+    // full-screen view with its own Close. Dim, with the reason, while there is nothing to cut
+    // (no design, no tiers, a design that does not solve).
     BarButton {
         icon: BarIcons.cut;
         text: "Cut Mode";
         show_text: root.some_text;
-        hint: GuideModel.allows_advanced()
-            ? (CuttingModeModel.unavailable_reason() == ""
-                ? "Walk through the cutting steps page by page. Done marks are kept for this design."
-                : CuttingModeModel.unavailable_reason())
-            : GuideModel.locked_hint;
-        enabled: GuideModel.allows_advanced() && !CuttingModeModel.open && CuttingModeModel.unavailable_reason() == "";
-        locked: !GuideModel.allows_advanced();
+        hint: "Walk through the cutting steps page by page. Done marks are kept for this design.";
+        enabled: CommandModel.can("tools.cutting_mode");
+        reason: CommandModel.why_not("tools.cutting_mode");
         highlighted: GuideModel.highlight_target == "cutting_mode_button";
-        clicked => { CuttingModeModel.open_cutting_mode(); }
+        clicked => { CommandModel.run("tools.cutting_mode"); }
     }
 }
 
 // The Baseline menu: what the figures are read against. "Set as Baseline" keeps the design as it is
-// now; "Compare…" and "Measure Tilt" work on it and stay disabled until a Baseline exists (Compare…
-// says "Press Set Baseline first."). Set as Baseline and Compare… are also the guide's
-// Set Baseline and Compare targets and read out as "Set Baseline" and "Compare". A button
+// now; "Compare..." and "Measure Tilt" work on it and stay disabled until a Baseline exists (Compare...
+// says why). Set as Baseline and Compare... are also the guide's targets. Compare... is read out as
+// "Compare to Baseline", because many controls are called Compare. A button
 // with a chevron that opens a menu, so it reads as a menu and not as a status. Advanced only (the
 // Simple interface shows the figures without changes).
 export component SnapshotGroup inherits HorizontalLayout {
@@ -102,75 +94,62 @@ export component SnapshotGroup inherits HorizontalLayout {
     spacing: 4px;
 
     if GuideModel.shows_advanced(): menu_anchor := Rectangle {
-        property <bool> menu_open: false;
         width: btn.width;
         height: 32px;
-
-        function close_menu() {
-            self.menu_open = false;
-            EditorModel.hover_hint = "";
-            btn.take_focus();
-        }
 
         btn := BarButton {
             icon: BarIcons.flag;
             text: "Baseline";
             show_text: root.show_text;
             chevron: true;
-            expanded: menu_anchor.menu_open;
+            expanded: menu.is-open;
             hint: (BaselineModel.has_baseline ? BaselineModel.label + ". " : "No Baseline yet. ") + "Keep the design as it is now as the Baseline, so the figures show every change from here.";
             enabled: GuideModel.allows_advanced();
-            locked: !GuideModel.allows_advanced();
-            clicked => { menu_anchor.menu_open = !menu_anchor.menu_open; }
+            reason: GuideModel.locked_hint;
+            clicked => { menu.show(); }
         }
 
-        // A click anywhere else closes the menu.
-        if menu_anchor.menu_open: Rectangle {
-            x: -2000px;
-            y: -2000px;
-            width: 4000px;
-            height: 4000px;
-            z: 49;
-            TouchArea { clicked => { menu_anchor.close_menu(); } }
-        }
-        if menu_anchor.menu_open: BarMenuPanel {
-            // Right-aligned with the button, like the File menu: the button sits near the dock's
-            // right edge, where a menu hanging from its left edge is cut off.
+        // A popup of the window, not a child of the dock: the panel's scroll view cannot cut it.
+        // Right-aligned with the button, which sits near the dock's right edge.
+        menu := PopupWindow {
             x: menu_anchor.width - self.width;
-            y: menu_anchor.height + 2px;
-            z: 50;
-            menu_width: 276px;
-            init => { set_item.take_focus(); }
-            BarMenuCaption { text: BaselineModel.has_baseline ? BaselineModel.label : "No Baseline yet"; }
-            set_item := BarMenuItem {
-                text: "Set as Baseline";
-                label: "Set Baseline";
-                hint: "Keep the design as it is now as the Baseline. The figures then show every change from here. The Baseline lives only in this session and is not saved to disk.";
-                highlighted: GuideModel.highlight_target == "snapshot_button";
-                activated => { menu_anchor.close_menu(); BaselineModel.set_baseline(); }
-                dismissed => { menu_anchor.close_menu(); }
-            }
-            BarMenuItem {
-                text: "Compare…";
-                label: "Compare";
-                hint: BaselineModel.has_baseline
-                    ? "Compare the design now with the Baseline, tier by tier."
-                    : "Press Set Baseline first.";
-                enabled: BaselineModel.has_baseline;
-                highlighted: GuideModel.highlight_target == "compare_button";
-                activated => { menu_anchor.close_menu(); BaselineModel.compare(); }
-                dismissed => { menu_anchor.close_menu(); }
-            }
-            BarMenuItem {
-                text: BaselineModel.measuring_tilt ? "Stop Measuring" : "Measure Tilt";
-                label: BaselineModel.measuring_tilt ? "Stop" : "Measure Tilt";
-                detail: BaselineModel.measuring_tilt ? "" : "Tilt average " + TiltWindows.displayed + ", four axes";
-                hint: BaselineModel.measuring_tilt
-                    ? "Stop measuring the tilt averages."
-                    : "Measure the tilt averages of the Baseline and of the design now: four axes, tilted up " + TiltWindows.displayed_plain + " each way. Takes a few seconds.";
-                enabled: BaselineModel.has_baseline;
-                activated => { menu_anchor.close_menu(); BaselineModel.measure_tilt(); }
-                dismissed => { menu_anchor.close_menu(); }
+            y: PopupPlace.offset_y(menu_anchor.absolute-position.y, menu_anchor.height, self.height, 2px);
+            width: 276px;
+            height: PopupPlace.fit_height(menu_anchor.absolute-position.y, menu_anchor.height, list.wanted_height, 2px);
+            close-policy: close-on-click-outside;
+
+            list := KitMenu {
+                title: "Baseline Menu";
+                close => { menu.close(); }
+
+                KitMenuCaption { text: BaselineModel.has_baseline ? BaselineModel.label : "No Baseline yet"; }
+                KitMenuItem {
+                    text: "Set as Baseline";
+                    hint: "Keep the design as it is now as the Baseline. The figures then show every change from here. The Baseline lives only in this session and is not saved to disk.";
+                    enabled: CommandModel.can("solve.snapshot");
+                    reason: CommandModel.why_not("solve.snapshot");
+                    highlighted: GuideModel.highlight_target == "snapshot_button";
+                    activated => { menu.close(); CommandModel.run("solve.snapshot"); }
+                }
+                KitMenuItem {
+                    text: "Compare...";
+                    label: "Compare to Baseline";
+                    hint: "Compare the design now with the Baseline, tier by tier.";
+                    enabled: CommandModel.can("solve.compare");
+                    reason: CommandModel.why_not("solve.compare");
+                    highlighted: GuideModel.highlight_target == "compare_button";
+                    activated => { menu.close(); CommandModel.run("solve.compare"); }
+                }
+                KitMenuItem {
+                    text: BaselineModel.measuring_tilt ? "Stop Measuring" : "Measure Tilt";
+                    detail: BaselineModel.measuring_tilt ? "" : "Tilt average " + TiltWindows.displayed + ", four axes";
+                    hint: BaselineModel.measuring_tilt
+                        ? "Stop measuring the tilt averages."
+                        : "Measure the tilt averages of the Baseline and of the design now: four axes, tilted up " + TiltWindows.displayed_plain + " each way. Takes a few seconds.";
+                    enabled: BaselineModel.has_baseline;
+                    reason: "Press Set as Baseline first.";
+                    activated => { menu.close(); BaselineModel.measure_tilt(); }
+                }
             }
         }
     }

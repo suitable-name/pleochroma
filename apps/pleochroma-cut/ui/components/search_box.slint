@@ -1,0 +1,101 @@
+import { Theme } from "../theme.slint";
+import { SearchInput } from "search_input.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A search box: frame, magnifier, field and a round button that empties it.
+export component SearchBox inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <string> description;
+    // The tooltip of the field; none when empty.
+    in property <string> hint;
+    // What emptying the box does.
+    in property <string> clear_hint;
+    // A tutorial points at the box.
+    in property <bool> outlined;
+    out property <bool> focused: input.focused;
+    callback edited(string);
+    // Asked for every key before the field uses it; `accept` keeps the key from the field.
+    callback key_pressed(KeyEvent) -> EventResult;
+
+    public function focus-input() {
+        input.focus-input();
+    }
+
+    // Empties the box. `held`: the button had the keyboard. It is about to go, so the field gets
+    // it first.
+    function clear_text(held: bool) {
+        if held {
+            input.focus-input();
+        }
+        root.text = "";
+        root.edited("");
+    }
+
+    height: 28px;
+    background: Theme.bg-input;
+    border-radius: Theme.radius-sm;
+    border-width: root.outlined ? 2px : 1px;
+    border-color: root.outlined ? Theme.accent-cyan : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        // Stretch (not `center`): a centred layout gives the field its preferred width, which is
+        // the placeholder's while empty and only the typed text's afterwards.
+        alignment: stretch;
+
+        // Centred by a layout of its own: a fixed-size Image in the row sits at the top of its
+        // cell.
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("../icons/search.svg");
+                colorize: Theme.text-muted;
+                width: 12px;
+                height: 12px;
+            }
+        }
+
+        input := SearchInput {
+            horizontal-stretch: 1;
+            text <=> root.text;
+            placeholder-text: root.placeholder;
+            accessible-label: root.label;
+            accessible-description: root.description;
+            edited(text) => { root.edited(text); }
+            key_pressed(event) => { return root.key_pressed(event); }
+            if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+        }
+
+        if root.text != "": clear := Rectangle {
+            width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            background: press.has_hover ? Theme.surface-control-hover : Theme.bg-elevated;
+            border-width: press.held ? 2px : 0px;
+            border-color: Theme.accent-cyan-hover;
+
+            accessible-role: AccessibleRole.button;
+            accessible-label: "Clear the Search";
+            accessible-description: press.said;
+            accessible-action-default => { root.clear_text(press.held); }
+
+            Text {
+                text: "\u{00D7}";
+                font-size: 14px;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            press := KitPress {
+                hint: root.clear_hint;
+                pressed => { root.clear_text(self.held); }
+            }
+        }
+    }
+}

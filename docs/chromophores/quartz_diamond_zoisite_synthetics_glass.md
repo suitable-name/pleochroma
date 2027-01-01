@@ -171,6 +171,7 @@ conc_max = 500.0                  # estimate
 color = "pink (cool, blue-tinged)"
 requires = ["Fe", "Ti"]
 excludes = []
+# Shipped catalogue: partners = ["Fe3+", "Ti4+"] with pairing "clustered_min" (the weaker partner gives the pair count)
 quenched_by = ["heating > ~575 C (dumortierite pink fades; unverified)"]
 confidence = "secondary"
 sources = ["Report p.26-27", "Goreva, Ma, Rossman 2001 Am. Mineral. 86, 270"]
@@ -253,7 +254,7 @@ confidence = "secondary"
 sources = ["Report p.2-3, p.32", "Woods, Collins, van Wyk (Proc. R. Soc. A, 1976) calibration quoted in arXiv:2112.07260", "Zaitsev 2001"]
 [[host.chromophore.band]]
 centre_nm = 270.0               # UV band of N_s0, outside the window; kept so the renderer sees the UV tail
-fwhm_cm1 = 5500.0               # Report p.3 (C-Centre row); prior estimate 5500, unchanged
+fwhm_cm1 = 5500.0               # Report p.3 (C-Centre row); prior estimate 5500, unchanged. Shipped catalogue (data/chromophores.toml): FWHM 6459 cm-1 and 4.51 cm-1/ppm at 270 nm (Luo 2022), plus four visible-continuum Gaussians; this record keeps the Report's own numbers
 shape = "gaussian_energy"
 peak_coeff = 0.18               # Report p.3: alpha = 0.18 cm-1/ppm (= 5.5 ppm per cm-1, same as the recalled Dyer/Kiflawi value). The report's own sigma = 1.5e-19 cm2 would give 1.5e-19 x 1.762e17 = 0.026 cm-1/ppm, a factor 6.8 lower (D5)
 pol = { o = 1.0, e = 1.0 }      # Report: {1.0}; isotropic
@@ -299,7 +300,7 @@ quenched_by = ["HPHT > ~2000 C"]
 confidence = "secondary"
 sources = ["Report p.3-4", "Zaitsev 2001 (ZPL 415.2 nm)", "Collins 1982 J. Gemmology 18"]
 [[host.chromophore.band]]
-centre_nm = 415.2               # ZPL; the vibronic band extends 380-415 nm (Report p.2)
+centre_nm = 415.2               # ZPL; the vibronic band extends 380-415 nm (Report p.2). The shipped catalogue centres the envelope at 385 nm (the 370-390 nm vibronic band, D21)
 fwhm_cm1 = 1500.0               # Report p.3-4 (N3 / N2 row, first FWHM); prior estimate 1500, unchanged
 shape = "gaussian_energy"
 peak_coeff = 0.0008             # Report p.3-4: 8.0e-4 cm-1/ppm; prior estimate 0.0008, unchanged
@@ -307,7 +308,7 @@ pol = { o = 1.0, e = 1.0 }
 confidence = "secondary"        # prior: "estimate"
 source = "Report p.3-4 (N3 / N2 row); a Gaussian centred on the ZPL is physically doubtful, see D21"
 [[host.chromophore.band]]
-centre_nm = 478.0               # N2 band
+centre_nm = 478.0               # N2 band. The shipped catalogue centres it at 450 nm (the 451 and 463 nm absorptions that accompany the line)
 fwhm_cm1 = 2500.0               # Report p.3-4 (second FWHM); prior estimate 2500, unchanged
 shape = "gaussian_energy"
 peak_coeff = 0.0004             # Report p.3-4: 4.0e-4 cm-1/ppm; prior estimate 0.0004, unchanged
@@ -338,15 +339,15 @@ quenched_by = ["HPHT > ~1900 C (H4/H3 destroyed; Report p.3)"]
 confidence = "secondary"
 sources = ["Report p.3-4", "Zaitsev 2001 (H3 503.2, H4 496.0 nm ZPL)"]
 [[host.chromophore.band]]
-centre_nm = 503.2               # ZPL; band spans ~ 440-503 nm
+centre_nm = 503.2               # ZPL; band spans ~ 440-503 nm. The shipped catalogue centres the envelope at 467.25 nm (two sigma above the line, D21)
 fwhm_cm1 = 1800.0               # Report p.4 (H3 / H4 row); prior estimate 1800, unchanged
 shape = "gaussian_energy"
-peak_coeff = 0.0006             # Report p.4: 6.0e-4 cm-1/ppm; prior estimate 0.0006, unchanged
+peak_coeff = 0.0006             # Report p.4: 6.0e-4 cm-1/ppm; prior estimate 0.0006, unchanged. Shipped catalogue: 0.03 per ppma of H3/H4 (this value divided by the 2 % conversion of the irradiation-anneal treatment)
 pol = { o = 1.0, e = 1.0 }
 confidence = "secondary"        # prior: "estimate"
 source = "Report p.4 (H3 / H4 row, H3 503.2 nm)"
 [[host.chromophore.band]]
-centre_nm = 496.0               # H4 ZPL
+centre_nm = 496.0               # H4 ZPL. The shipped catalogue centres the envelope at 457.46 nm
 fwhm_cm1 = 2000.0               # Report p.4; prior estimate 2000, unchanged
 shape = "gaussian_energy"
 peak_coeff = 0.0003             # Report p.4: 3.0e-4 cm-1/ppm; prior estimate 0.0003, unchanged
@@ -446,7 +447,7 @@ quenched_by = ["annealing > ~1000 C"]
 confidence = "secondary"
 sources = ["Report p.3-5", "Wee et al. 2007 J. Phys. Chem. A 111, 9379 (cross sections; not retrieved)", "Zaitsev 2001"]
 [[host.chromophore.band]]
-centre_nm = 575.0                # NV0: the report table gives the ZPL 575.0 nm as the centre; the real envelope maximum lies at shorter wavelength (D21)
+centre_nm = 575.0                # NV0: the report table gives the ZPL 575.0 nm as the centre; the real envelope maximum lies at shorter wavelength (D21). The shipped catalogue centres the envelope at 512.44 nm (two sigma above the line, D21)
 fwhm_cm1 = 2500.0                # Report p.4-5; prior estimate 2500, unchanged
 shape = "gaussian_energy"
 peak_coeff = 5.3                 # cm-1/ppm: Report p.4-5 sigma ~ 3.0e-17 cm2 x 1.762e17 = 5.29 -> 5.3. Prior estimate 3.0 (a factor 1.76 lower, D3)
@@ -555,8 +556,8 @@ elements = ["V"]
 treatment = "natural"          # prior entry was named "V3+ (tanzanite blue)" with treatment "heating" and mixed unheated/heated numbers
 site = "octahedral Al site (Al(1) corner-sharing, Al(2) edge-sharing chains)"
 conc_unit = "ppm wt V"         # Report p.18 header: cm-1/ppm V
-conc_typical = [100.0, 1500.0] # estimate; tanzanite V2O3 ~0.01-0.2 wt% (= 68-1360 ppm V)
-conc_max = 3000.0              # estimate
+conc_typical = [100.0, 1500.0] # estimate, ppm wt V; tanzanite V2O3 ~0.01-0.2 wt% (= 68-1360 ppm V). In the catalogue's unit (ppm of Al sites) this is [297, 4454]: factor 7670 / 2583 = 2.969, from 0.38 wt% V2O3 = 7670 ppm of sites = 2583 ppm wt V (research-2026-10-validation.md:177)
+conc_max = 8000.0              # research-2026-10-validation.md section 4: 0.38 wt% V2O3 is 7670 ppm of Al sites (was 3000, estimate)
 color = "trichroic: blue (gamma) / purple-violet (beta) / yellow-green to brown (alpha)"
 requires = ["V"]
 excludes = ["V3+ / Ti4+ (heated 550 C, dichroic blue)"]
@@ -1743,7 +1744,7 @@ Prior vs report
 Internal or physical issues in the report
 - D19 Quartz. The report's amethyst 357 nm entry has wavenumber 28,011 cm-1 in the prose table but 25,000 cm-1 in the directory (p.43). 1e7/357 = 28,011; the directory is a transcription error. Report quartz "ppm" is not defined as atoms or weight (7 % difference only).
 - D20 NV- band centre. Report prose p.3 says the NV- band is centred at 560 nm; the table lists the ZPL 637.0 nm. 560 nm was kept (real maximum about 560-570 nm). Using 637 nm as a Gaussian centre would shift the color from pink toward blue.
-- D21 Zero-phonon lines as band centres (physically doubtful). N3 (415.2), H3 (503.2), H4 (496.0), NV0 (575.0) and NV- (637.0) are tabulated at the ZPL wavelength with the width of the vibronic envelope. A symmetric Gaussian on the ZPL puts half of the absorption on the wrong side (the real vibronic sidebands of N3, H3 and NV lie at shorter wavelength). The prior file had the same convention for N3/H3/H4/NV0; the NV- centre differs (see D20). color effects are probably small for N3 and H3 (absorption in the blue) but real for NV0 (maximum about 550 nm vs ZPL 575 nm).
+- D21 Zero-phonon lines as band centres (physically doubtful). N3 (415.2), H3 (503.2), H4 (496.0), NV0 (575.0) and NV- (637.0) are tabulated at the ZPL wavelength with the width of the vibronic envelope. A symmetric Gaussian on the ZPL puts half of the absorption on the wrong side (the real vibronic sidebands of N3, H3 and NV lie at shorter wavelength). The prior file had the same convention for N3/H3/H4/NV0; the NV- centre differs (see D20). color effects are probably small for N3 and H3 (absorption in the blue) but real for NV0 (maximum about 550 nm vs ZPL 575 nm). From data_version 8 the shipped H3 and H4 bands are centred two sigma above their zero-phonon lines. From data_version 9 the N3 band sits at 385 nm and the N2 band at 450 nm (their published absorptions), and the NV0 band two sigma above its line at 512.44 nm; NV- keeps the Report's 560 nm (D20). The estimate 'about 550 nm' for NV0 above is superseded: the NV0 absorption reaches from 575 to 400 nm (Manson et al., arXiv:1807.08889).
 - D22 Rutile Ti3+ onset: report prose says the continuum rises "from 600 nm", the table says onset 700 nm. The table value (= prior) is kept.
 - D23 Unit confusion. The CZ table header says cm-1/wt% but the Ho3+ entries are cm-1/ppma (a factor of roughly 1e4 in the unit). The glass table header says cm-1/wt% for all rows, but the Au0, Ag0, Cu0 colloid rows and the CdS(1-x)Se(x) edge are cm-1/ppm (the directory p.45 shows cm-1/ppm). Oxide names for CZ and glass wt% values are not given in the report. Taken as ppma / ppm / oxide wt% as in the prior file.
 - D24 Diamond hydrogen band. The report's luminescence cell is "Thermochromic yellow", which is not a luminescence property; the prior uv text (yellow, chameleon, unverified) was kept.

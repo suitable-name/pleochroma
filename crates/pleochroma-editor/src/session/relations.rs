@@ -15,7 +15,7 @@
 //! - An edit that directly changes a tier whose angle follows a relation is refused with
 //!   [`SessionEditError::Driven`] ("This angle follows a relation (P2 = P1 - 2). Edit
 //!   the relation or remove it."). An edit after which the relations cannot be satisfied
-//!   (a loop, a result outside `(0, 90]` degrees) is refused with
+//!   (a loop, a girdle or a result outside `(0, 90)` degrees) is refused with
 //!   [`SessionEditError::Relation`]. Nothing changes in either case.
 //! - An edit that replaces the relations wholesale ([`Edit::ReplaceSchedule`], alone or
 //!   inside a batch) is the exception to that refusal: the tiers it moves are moved to the
@@ -24,26 +24,191 @@
 //!   driven tier of the NEW schedule is refused.
 //! - Removing a tier that other relations read also clears those relations in the same
 //!   undo step: the tiers keep their current angles, and
-//!   [`EditorSession::take_relation_notice`] says which ones. A notice nobody took lasts
-//!   until the next edit, undo, redo or jump; it never reaches a later, unrelated message.
+//!   [`EditorSession::take_relation_notice`] says which ones. A pending notice survives
+//!   refusals and no-ops. The next edit or history move replaces or clears it.
 //!
 //! # Errors of the `apply` family
 //!
-//! [`EditorSession::apply`] and the actions built on it return a bare `EditError`. A refusal
-//! there says its own cause (`EditRefusal::FollowsRelation` or
-//! `EditRefusal::RelationUnsatisfied`) with the relation's sentence, carries the driven
-//! tier's index, and keeps its typed reason for [`EditorSession::take_refusal`]; new code should call
-//! [`EditorSession::try_apply`] and show the [`SessionEditError`]'s text.
+//! [`EditorSession::apply`] and the actions built on it return an [`EditError`], whose raw
+//! `Display` counts positions from zero. Word it for the cutter with
+//! [`crate::edit_error_text::edit_error_text`] (or `edit_error_text_without_design` when no
+//! design is at hand), which counts tiers from one and names them as the tier table does.
+//! [`EditorSession::try_apply`] and the relation methods return [`SessionEditError`], which
+//! already words its edit, driven and relation refusals for the cutter. Every error keeps its
+//! typed reason ([`EditRefusal::FollowsRelation`] or [`EditRefusal::RelationUnsatisfied`])
+//! and its relation expression for structured callers.
 
-use super::{EditChange, EditorSession};
+use super::{EditChange, EditorSession, TierRows};
+use crate::loading::naming::expression_design;
+
 use pleochroma_cut_core::{
-    Design, Edit, EditError, EditRefusal, History, OptimizeOutcome, TierId,
+    Design, Edit, EditError, EditRefusal, TierId, TierLabelInfo,
     design::{RelationError, TierRelation},
+    is_girdle_angle, is_horizontal_angle,
 };
 use std::{fmt, time::Duration};
 
 #[cfg(test)]
 mod tests;
+
+pub fn valid_relation_magnitude(value: f64) -> bool {
+    value.is_finite() && value > 0.0 && value < 90.0 && !is_girdle_angle(value)
+}
+
+/// Let `EditorSession` perform its own relation updates while retaining every mast edit.
+///
+/// The complete relation-settled state was already solved and validated before this
+/// conversion. A tier whose angle follows a relation keeps the design's current angle
+/// here, so the edit does not read as a direct change of a driven tier; its mast still
+/// applies.
+#[must_use]
+pub fn edits_for_relation_session(design: &Design, edit: Edit) -> Edit {
+    match edit {
+        Edit::ModifyTier { index, mut tier } => {
+            if design.is_tier_driven(index) {
+                tier.angle_deg = design.tiers[index].angle_deg;
+            }
+            Edit::ModifyTier { index, tier }
+        }
+        Edit::Batch(edits) => Edit::Batch(
+            edits
+                .into_iter()
+                .map(|edit| edits_for_relation_session(design, edit))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Checks that flat tier `index` may follow a relation at all, naming the tier in the
+/// editor's message wording when it may not.
+pub(super) fn checked_relation_target(
+    design: &Design,
+    labels: &[TierLabelInfo],
+    index: usize,
+) -> Result<(), RelationError> {
+    let Some(tier) = design.tiers.get(index) else {
+        return Err(RelationError::NoSuchTier { index });
+    };
+    let label = || crate::tier_label::message_label_in(design, labels, index);
+    if is_horizontal_angle(tier.angle_deg) {
+        Err(RelationError::HorizontalTier { tier: label() })
+    } else if is_girdle_angle(tier.angle_deg) {
+        Err(RelationError::GirdleTier { tier: label() })
+    } else {
+        Ok(())
+    }
+}
+
+/// Rewrites the bare tier names a core relation error carries into the editor's message
+/// labels, where exactly one tier of `design` bears the core's name.
+fn labelled_relation_error(
+    design: &Design,
+    labels: &[TierLabelInfo],
+    error: RelationError,
+) -> RelationError {
+    let relabel = |name: String| {
+        let matches: Vec<usize> = (0..design.tiers.len())
+            .filter(|&index| design.relation_label(index) == name)
+            .collect();
+        match matches.as_slice() {
+            [index] => crate::tier_label::message_label_in(design, labels, *index),
+            _ => name,
+        }
+    };
+    match error {
+        RelationError::MissingTier { tier } => RelationError::MissingTier {
+            tier: relabel(tier),
+        },
+        RelationError::OutOfRange { tier, value } => RelationError::OutOfRange {
+            tier: relabel(tier),
+            value,
+        },
+        RelationError::HorizontalTier { tier } => RelationError::HorizontalTier {
+            tier: relabel(tier),
+        },
+        RelationError::GirdleTier { tier } => RelationError::GirdleTier {
+            tier: relabel(tier),
+        },
+        RelationError::DivisionByZero { tier } => RelationError::DivisionByZero {
+            tier: relabel(tier),
+        },
+        RelationError::NotFinite { tier } => RelationError::NotFinite {
+            tier: relabel(tier),
+        },
+        RelationError::Cycle(names) => {
+            RelationError::Cycle(names.into_iter().map(relabel).collect())
+        }
+        other => other,
+    }
+}
+
+/// Check every result before letting the caller write any of them. The core
+/// evaluates magnitudes, then restores each follower's original side.
+pub fn checked_relations(design: &Design) -> Result<Vec<(usize, f64)>, RelationError> {
+    let labels = crate::tier_label::flat_labels(&design.tiers);
+    let updates = design
+        .evaluate_relations()
+        .map_err(|error| labelled_relation_error(design, &labels, error))?;
+    for &(index, angle) in &updates {
+        if !valid_relation_magnitude(angle.abs()) {
+            return Err(RelationError::OutOfRange {
+                tier: crate::tier_label::message_label_in(design, &labels, index),
+                value: angle.abs(),
+            });
+        }
+        checked_relation_target(design, &labels, index)?;
+    }
+    Ok(updates)
+}
+
+/// Preserve the engine's typed cause while reporting the editor's stricter range.
+pub fn relation_message(error: &RelationError) -> String {
+    if let RelationError::OutOfRange { tier, value } = error {
+        format!(
+            "{tier} would come out at {value:.2}°. A relation must give an angle greater than 0° \
+             and less than 90°, outside the girdle tolerance."
+        )
+    } else {
+        error.to_string()
+    }
+}
+
+/// The note to show after Remove relation: `{tier} no longer follows a relation. It
+/// keeps its angle.`
+///
+/// `tier` is the tier's shown name (the tier table's Name column, from
+/// [`crate::tier_label::shown_tier_name`]), taken before the relation is cleared.
+#[must_use]
+pub fn relation_removed_text(tier: &str) -> String {
+    format!("{tier} no longer follows a relation. It keeps its angle.")
+}
+
+/// What an attempt to edit the angle of a tier that follows a relation says (the angle cell,
+/// the keyboard and the scroll wheel; nothing is edited).
+pub const DRIVEN_ANGLE_HINT: &str = "This angle follows a relation. Edit it in the Tier form.";
+
+/// The sentence for relations an edit freed, to follow the edit's own toast: `None` when it
+/// freed none. Names only the tiers; the notice's own text says more than a toast has room
+/// for.
+#[must_use]
+pub fn relation_cleared_text(notice: &RelationNotice) -> Option<String> {
+    let names = notice
+        .cleared
+        .iter()
+        .map(|cleared| cleared.tier.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    match notice.cleared.len() {
+        0 => None,
+        1 => Some(format!(
+            "Removed the relation of {names}; its angle stays as it is."
+        )),
+        _ => Some(format!(
+            "Removed the relations of {names}; their angles stay as they are."
+        )),
+    }
+}
 
 /// How far a driven tier's angle may differ from its old value in an edit and still
 /// count as untouched (a form round trip through text adds noise this small).
@@ -54,7 +219,8 @@ const DRIVEN_ANGLE_TOLERANCE_DEG: f64 = 1e-6;
 pub struct RelationRefusal {
     /// The driven tier's position.
     pub tier: usize,
-    /// Its name for messages (`P2`, or `tier 3` when it has none).
+    /// Its name for messages: its own name, or `tier 3 (C3)` when it has none or an
+    /// old-style label (the tier table's Name column rule).
     pub label: String,
     /// Its relation as a cutter reads it (`P1 - 2`).
     pub relation: String,
@@ -85,9 +251,11 @@ pub enum SessionEditError {
 impl fmt::Display for SessionEditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Edit(error) => fmt::Display::fmt(error, f),
+            Self::Edit(error) => f.write_str(
+                &crate::edit_error_text::edit_error_text_without_design(error),
+            ),
             Self::Driven(refusal) => fmt::Display::fmt(refusal, f),
-            Self::Relation(error) => fmt::Display::fmt(error, f),
+            Self::Relation(error) => f.write_str(&relation_message(error)),
         }
     }
 }
@@ -200,9 +368,10 @@ fn refuse_direct_change_of_driven(before: &Design, trial: &Design) -> Result<(),
         };
         let moved = (trial.tiers[now].angle_deg - before.tiers[was].angle_deg).abs();
         if moved > DRIVEN_ANGLE_TOLERANCE_DEG {
+            let labels = crate::tier_label::flat_labels(&before.tiers);
             return Err(SessionEditError::Driven(RelationRefusal {
                 tier: was,
-                label: before.relation_label(was),
+                label: crate::tier_label::message_label_in(before, &labels, was),
                 relation: before.relation_text(was).unwrap_or_default(),
             }));
         }
@@ -241,15 +410,15 @@ fn state_after_schedule_replacement(design: &Design, edit: &Edit) -> Option<Desi
 }
 
 impl EditorSession {
-    /// Applies `edit` through [`History::apply`], keeping tier relations true: see the
-    /// module documentation. Like [`Self::apply`], but a refusal comes back typed.
+    /// Applies `edit` through [`pleochroma_cut_core::History::apply`], keeping tier relations
+    /// true. Like [`Self::apply`], but a refusal comes back typed.
     ///
     /// # Errors
     ///
-    /// [`SessionEditError::Edit`] with [`History::apply`]'s error;
-    /// [`SessionEditError::Driven`] when the edit changes a tier that follows a
-    /// relation; [`SessionEditError::Relation`] when the relations cannot be satisfied
-    /// afterwards. The design and history are untouched on `Err`.
+    /// [`SessionEditError::Edit`] carries the underlying edit error.
+    /// [`SessionEditError::Driven`] means the edit changes a tier that follows a relation.
+    /// [`SessionEditError::Relation`] means the relations cannot be satisfied afterwards.
+    /// On `Err` the session, including any pending relation notice, is unchanged.
     pub fn try_apply(&mut self, edit: Edit) -> Result<EditChange, SessionEditError> {
         self.try_apply_mapped(edit, None).map(|(change, _)| change)
     }
@@ -260,8 +429,8 @@ impl EditorSession {
     /// [`Self::multi_selected`] does. See [`super::TierIndexMap::map_table_row`].
     ///
     /// `label`, when it holds any text, words the history step instead of
-    /// [`Edit::describe`] ([`History::apply_labeled`]): for an edit whose own words do not
-    /// say what the cutter did, like opening a saved variant.
+    /// [`Edit::describe`] ([`pleochroma_cut_core::History::apply_labeled`]). For instance,
+    /// opening a saved variant can use its name.
     ///
     /// # Errors
     ///
@@ -271,22 +440,26 @@ impl EditorSession {
         edit: Edit,
         label: Option<&str>,
     ) -> Result<(EditChange, super::TierIndexMap), SessionEditError> {
-        self.expire_relation_notice();
-        let before = self.tier_counts();
         let (edit, notice) = self.with_relations_folded(edit)?;
-        let renumbering = super::TierIndexMap::of(&edit);
+        let before = TierRows::capture(&self.design, Some(&edit));
+        // The step's words are read from the design before the edit, as `History` words
+        // its steps: the caller's own words when they hold any text, else the edit's own
+        // sentence.
+        let own_words = label.map(str::trim).filter(|words| !words.is_empty());
+        let description = own_words.map_or_else(|| edit.describe(&self.design), str::to_owned);
         let applied = match label {
             Some(label) => self.history.apply_labeled(&mut self.design, edit, label),
             None => self.history.apply(&mut self.design, edit),
         };
         applied.map_err(SessionEditError::Edit)?;
-        self.keep_relation_notice(notice);
-        let change = self.record_change(before, Some(&renumbering));
-        Ok((change, renumbering))
+        self.record_pushed_step(description);
+        self.relation_notice = notice;
+        Ok(self.record_change(&before))
     }
 
-    /// [`Self::try_apply`] through [`History::apply_coalescing`]: the same `key` within
-    /// the window merges into the previous undo step, folded relation updates and all.
+    /// [`Self::try_apply`] through [`pleochroma_cut_core::History::apply_coalescing`].
+    /// The same `key` within the window merges into the previous undo step, folded
+    /// relation updates and all.
     ///
     /// # Errors
     ///
@@ -297,101 +470,47 @@ impl EditorSession {
         key: u64,
         now: Duration,
     ) -> Result<EditChange, SessionEditError> {
-        self.expire_relation_notice();
-        let before = self.tier_counts();
         let (edit, notice) = self.with_relations_folded(edit)?;
-        let renumbering = super::TierIndexMap::of(&edit);
+        let before = TierRows::capture(&self.design, Some(&edit));
+        let probe = self.coalescing_probe();
+        let description = edit.describe(&self.design);
         self.history
             .apply_coalescing(&mut self.design, edit, key, now)
             .map_err(SessionEditError::Edit)?;
-        self.keep_relation_notice(notice);
-        Ok(self.record_change(before, Some(&renumbering)))
+        self.record_coalesced_step(description, probe);
+        self.relation_notice = notice;
+        Ok(self.record_change(&before).0)
     }
 
-    /// The bare `EditError` the `apply` family returns for `error`. A refusal because of a
-    /// relation keeps its typed reason for [`Self::take_refusal`], and the plain error says the
-    /// same thing: its cause is [`EditRefusal::FollowsRelation`] (the driven tier's position)
-    /// or [`EditRefusal::RelationUnsatisfied`] (position 0), and its detail is the refusal's own
-    /// sentence, which is also what its `Display` prints.
-    pub(super) fn legacy_edit_error(&mut self, error: SessionEditError) -> EditError {
+    /// Preserves the reason and full message on this call's [`EditError`]. A direct
+    /// change of a driven tier names its position. An unsatisfied relation can span tiers.
+    pub(super) fn legacy_edit_error(&self, error: SessionEditError) -> EditError {
         let tier_count = self.design.tiers.len();
-        let plain = match &error {
-            SessionEditError::Edit(_) => None,
-            SessionEditError::Driven(driven) => Some(
-                EditError::at(driven.tier, tier_count)
-                    .because(EditRefusal::FollowsRelation)
-                    .with_detail(driven.to_string()),
-            ),
-            SessionEditError::Relation(relation) => Some(
-                EditError::at(0, tier_count)
-                    .because(EditRefusal::RelationUnsatisfied)
-                    .with_detail(relation.to_string()),
-            ),
-        };
-        match (error, plain) {
-            (SessionEditError::Edit(error), _) => error,
-            (refusal, plain) => {
-                self.refusal = Some(refusal);
-                plain.unwrap_or_else(|| EditError::at(0, tier_count))
-            }
+        match error {
+            SessionEditError::Edit(error) => error,
+            SessionEditError::Driven(driven) => EditError::at(driven.tier, tier_count)
+                .because(EditRefusal::FollowsRelation)
+                .with_detail(driven.to_string()),
+            SessionEditError::Relation(relation) => EditError::whole_design(tier_count)
+                .because(EditRefusal::RelationUnsatisfied)
+                .with_detail(relation_message(&relation)),
         }
     }
 
-    /// The sentence to show before an orbit is completed or a member is added when the
-    /// symmetry order does not divide the gear: the added positions then fall between the
-    /// teeth of the index wheel ([`Design::orbit_step_is_whole`]). `None` when every position
-    /// lands on a whole tooth.
-    #[must_use]
-    pub fn orbit_step_warning(&self) -> Option<&'static str> {
-        (!self.design.orbit_step_is_whole()).then_some(
-            "The symmetry order does not divide the index gear, so the added facets fall \
-             between the teeth of the index wheel.",
-        )
-    }
-
-    /// The typed reason the last edit of the `apply` family was refused because of
-    /// a tier relation, if any; taking it clears it. Call it right after an `Err` from
-    /// [`Self::apply`] (or an action built on it) to show the cutter the real message.
-    pub const fn take_refusal(&mut self) -> Option<SessionEditError> {
-        self.refusal.take()
-    }
-
-    /// The relations the last edit cleared because a tier they read was removed; taking
-    /// it clears it. The edits of one command that removes several tiers add up.
+    /// Takes the last edit's notice of surviving followers freed by a removal.
+    /// Multi-select Delete takes this notice itself and returns it in
+    /// [`super::RemovedTiers`].
     ///
-    /// A notice nobody took does not wait for a later, unrelated message: the next edit,
-    /// undo, redo or jump drops it. So take it right after the removal.
+    /// The next successful edit replaces or clears this notice. Undo, redo and jumps
+    /// clear it only if they move, even if a later step in the jump fails. Refused
+    /// edits and actions that leave history in place preserve the notice.
     pub const fn take_relation_notice(&mut self) -> Option<RelationNotice> {
         self.relation_notice.take()
     }
 
-    /// Drops the notice of an earlier edit, unless a command of several edits is running
-    /// (its edits add up). Called where every edit, undo, redo and jump starts.
+    /// Drops an earlier notice after a history move.
     pub(super) fn expire_relation_notice(&mut self) {
-        if !self.notice_command_open {
-            self.relation_notice = None;
-        }
-    }
-
-    /// Starts a command of several edits that report one notice together: drops the
-    /// notice of anything earlier, then keeps adding to it until
-    /// [`Self::end_relation_notice_command`].
-    pub(super) fn begin_relation_notice_command(&mut self) {
         self.relation_notice = None;
-        self.notice_command_open = true;
-    }
-
-    /// Ends what [`Self::begin_relation_notice_command`] started. The notice stays for
-    /// [`Self::take_relation_notice`].
-    pub(super) const fn end_relation_notice_command(&mut self) {
-        self.notice_command_open = false;
-    }
-
-    /// Adds the notice of an edit that has just been applied to the one waiting.
-    fn keep_relation_notice(&mut self, notice: Option<RelationNotice>) {
-        if let Some(notice) = notice {
-            self.add_relation_notice(notice);
-        }
     }
 
     /// Makes `edit` safe for a design with relations and folds in what the relations
@@ -402,22 +521,18 @@ impl EditorSession {
         &self,
         edit: Edit,
     ) -> Result<(Edit, Option<RelationNotice>), SessionEditError> {
+        super::check_tier_capacity(&self.design, &edit)?;
         if self.design.tier_relations.is_empty() && !sets_a_relation(&edit) {
             return Ok((edit, None));
         }
         let mut trial = self.design.clone();
-        if trial.apply_edit(edit.clone()).is_err() {
-            // The edit is invalid by itself; `History` reports it the usual way.
-            return Ok((edit, None));
-        }
+        trial.apply_edit(edit.clone())?;
         // A whole-schedule replacement says which tiers follow a relation: compare with
         // what it says, not with the design it replaces.
         let replaced = state_after_schedule_replacement(&self.design, &edit);
         refuse_direct_change_of_driven(replaced.as_ref().unwrap_or(&self.design), &trial)?;
         let (clears, notice) = self.dangling_relation_clears(&mut trial);
-        let updates = trial
-            .evaluate_relations()
-            .map_err(SessionEditError::Relation)?;
+        let updates = checked_relations(&trial)?;
         let changes: Vec<(usize, f64, f64)> = updates
             .into_iter()
             .filter_map(|(position, new_deg)| {
@@ -453,18 +568,26 @@ impl EditorSession {
             .filter_map(|(id, _)| trial.index_of_tier_id(*id).map(|position| (*id, position)))
             .collect();
         dangling.sort_by_key(|&(_, position)| position);
+        if dangling.is_empty() {
+            return (Vec::new(), None);
+        }
+        let self_labels = crate::tier_label::flat_labels(&self.design.tiers);
+        let trial_labels = crate::tier_label::flat_labels(&trial.tiers);
         let mut clears = Vec::with_capacity(dangling.len());
         let mut cleared = Vec::with_capacity(dangling.len());
         for (id, position) in dangling {
             // Names as they were before the removal, so the notice can still say what
             // the relation read.
             let before = self.design.index_of_tier_id(id);
-            let describe = |design: &Design, index: usize| {
-                (design.relation_label(index), design.relation_text(index))
+            let describe = |design: &Design, labels: &[TierLabelInfo], index: usize| {
+                (
+                    crate::tier_label::message_label_in(design, labels, index),
+                    design.relation_text(index),
+                )
             };
             let (tier, relation) = before.map_or_else(
-                || describe(trial, position),
-                |index| describe(&self.design, index),
+                || describe(trial, &trial_labels, position),
+                |index| describe(&self.design, &self_labels, index),
             );
             cleared.push(ClearedRelation {
                 tier,
@@ -480,18 +603,10 @@ impl EditorSession {
         (clears, notice)
     }
 
-    /// Adds `notice` to the one waiting to be taken.
-    fn add_relation_notice(&mut self, notice: RelationNotice) {
-        match &mut self.relation_notice {
-            Some(waiting) => waiting.cleared.extend(notice.cleared),
-            None => self.relation_notice = Some(notice),
-        }
-    }
-
     /// Makes the angle of tier `tier` follow the relation written in `text` (`P1 - 2`,
     /// `(P1 + P3) / 2`; a leading `=` is ignored), as one undo step that also moves the
-    /// tier to the angle the relation gives. Tier names in `text` resolve exactly
-    /// first, then ignoring ASCII case; `[Crown Main]` names a tier with spaces.
+    /// tier to the angle the relation gives. Trimmed aliases resolve exactly first,
+    /// then ignoring ASCII case. `[Crown Main]` names a tier with spaces.
     ///
     /// `Ok(None)` when the tier already follows exactly this relation.
     ///
@@ -500,15 +615,18 @@ impl EditorSession {
     /// [`SessionEditError::Relation`] when the tier is a table, culet or girdle tier
     /// (they cannot follow a relation), `text` cannot be read, it names a tier that does
     /// not exist, tiers would read each other in a loop, or the result is not a facet
-    /// angle (more than 0 and at most 90 degrees). Nothing changes on `Err`.
+    /// angle (strictly between 0 and 90 degrees and outside the girdle tolerance).
+    /// Nothing changes on `Err`.
     pub fn set_tier_relation(
         &mut self,
         tier: usize,
         text: &str,
     ) -> Result<Option<EditChange>, SessionEditError> {
-        self.design.check_relation_target(tier)?;
-        let relation = self.design.parse_relation(text)?;
+        let labels = crate::tier_label::flat_labels(&self.design.tiers);
+        checked_relation_target(&self.design, &labels, tier)?;
+        let relation = expression_design(&self.design).parse_relation(text)?;
         if self.design.tier_relation(tier) == Some(&relation) {
+            checked_relations(&self.design)?;
             return Ok(None);
         }
         self.try_apply(Edit::SetTierRelation {
@@ -562,56 +680,6 @@ impl EditorSession {
     #[must_use]
     pub fn dependants_of(&self, tier: usize) -> Vec<usize> {
         self.design.relation_dependants(tier)
-    }
-
-    /// [`Self::apply_optimize_outcome`] for a design with relations: the outcome's
-    /// changes are worked out on a copy, then applied as one folded batch, so the tiers
-    /// that follow a changed tier move with it, in the same undo step. A change to a
-    /// tier that itself follows a relation is refused like any direct edit.
-    pub(super) fn apply_optimize_outcome_with_relations(
-        &mut self,
-        outcome: &OptimizeOutcome,
-    ) -> Result<usize, EditError> {
-        let mut scratch = self.design.clone();
-        let mut scratch_history = History::new();
-        let applied = match pleochroma_cut_core::apply_optimize_outcome(
-            &mut scratch_history,
-            &mut scratch,
-            outcome,
-        ) {
-            Ok(applied) => applied,
-            Err(error) => {
-                self.generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Err(error);
-            }
-        };
-        if applied == 0 {
-            return Ok(0);
-        }
-        let edits: Vec<Edit> = scratch
-            .tiers
-            .iter()
-            .enumerate()
-            .filter(|(index, tier)| self.design.tiers.get(*index) != Some(*tier))
-            .map(|(index, tier)| Edit::ModifyTier {
-                index,
-                tier: tier.clone(),
-            })
-            .collect();
-        if edits.is_empty() {
-            return Ok(0);
-        }
-        let edit =
-            crate::optimize_view::edits_for_relation_session(&self.design, Edit::Batch(edits));
-        match self.try_apply(edit) {
-            Ok(_) => Ok(applied),
-            Err(error) => {
-                self.generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(self.legacy_edit_error(error))
-            }
-        }
     }
 }
 

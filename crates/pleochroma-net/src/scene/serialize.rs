@@ -109,7 +109,7 @@ mod tests {
 
     // Where each appended field starts, counted in bytes back from the end of the wire form.
     // The fields are written in declaration order, so each offset is the next one's plus the
-    // field's own width; `tests/scene_roundtrip.rs` names the same widths from the other side.
+    // field's own width; `tests/scene_roundtrip/main.rs` names the same widths from the other side.
     /// Bytes of one `f32`.
     const F32: usize = size_of::<f32>();
     /// The stone pose: three `f32`.
@@ -126,36 +126,17 @@ mod tests {
     const SHADOW_TO_END: usize = REFLECTION_TO_END + 1;
 
     fn scene(effects: SceneEffects) -> SceneState {
+        // the shared message-test scene; only what this module's tests vary is set here.
         SceneState {
-            width: 8,
-            height: 6,
             yaw: 0.1,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
             pitch: 0.2,
-            distance: 3.0,
             light_yaw: 0.3,
             light_pitch: 0.4,
-            exposure: 1.0,
             max_bounces: 8,
             lighting_preset: LightingPreset::default(),
-            material: GemMaterial::diamond(),
             planes: Vec::new(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: crate::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
             effects,
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
+            ..crate::messages::test_scene::scene(8, 6)
         }
     }
 

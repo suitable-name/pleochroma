@@ -1,4 +1,4 @@
-//! Colour zoning: absorption that changes from place to place inside one stone or rough.
+//! Color zoning: absorption that changes from place to place inside one stone or rough.
 //!
 //! A [`ZonedAbsorption`] is a base zone plus up to [`MAX_ZONES`] shaped zones. Each zone has its
 //! own [`AbsorptionTensor`] in per-millimetre units ([`ZoneAbsorption`]). Later zones override
@@ -24,33 +24,53 @@
 //!   [`ZoneKernelF32`] that skip the per-call set-up;
 //! * [`segment_optical_depth`], the optical depth of one straight segment.
 
+#[cfg(test)]
+mod alpha_tests;
+#[cfg(test)]
+mod band_validation_tests;
+mod errors;
+mod frame;
+#[cfg(test)]
+mod hand_computed_tests;
 mod kernels;
 mod mesh;
+#[cfg(test)]
+mod mesh_tests;
 mod point;
 #[cfg(test)]
 mod point_tests;
 #[cfg(test)]
+mod softness_tests;
+#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod tests;
+mod validate;
+#[cfg(test)]
+mod validation_tests;
 
+pub use errors::{MeshProblem, ZoningError};
+pub use frame::ZoneFrame;
+#[cfg(test)]
+pub(crate) use kernels::FLIGHT_GEOMETRY_PASSES;
+/// The span cap is read only by the GPU backend's zoned tests.
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) use kernels::SPAN_CAP;
 pub use kernels::{
-    ExportedKernel, ExportedZone, ZoneKernel, ZoneKernelF32, zone_lengths, zone_lengths_f32,
+    ExportedKernel, ExportedZone, ZoneKernel, ZoneKernelF32, axis_reference, zone_lengths,
+    zone_lengths_f32,
 };
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "the kind constants are read only by the GPU zone table's WGSL-constant test"
-    )
-)]
+/// The kind constants and the subdivision count are read only by the GPU zone table's tests
+/// (`renderer::buffers::zoning`).
+#[cfg(test)]
 pub(crate) use kernels::{K_CYL, K_HALF, K_NONE, K_PRISM, K_SECTOR, K_SLAB, SOFT_SUBDIV};
+pub(crate) use kernels::{ProfilePanel, SegmentProfile};
 
 use crate::optics::{
     absorption::AbsorptionTensor, birefringence::AbsorptionTensor3, materials::AbsorptionUnit,
     raytracer::spectral_absorption,
 };
-use glam::{DQuat, DVec3, Vec3};
+use glam::{DVec3, Vec3};
 
 /// The most shaped zones (besides the base) a [`ZonedAbsorption`] may hold.
 pub const MAX_ZONES: usize = 4;
@@ -66,121 +86,6 @@ pub const MAX_SOFTNESS_MM: f32 = 1e3;
 /// The most triangles a [`ZoneShape::MeshShell`] may hold. Shells are tested by brute force,
 /// which is cheap at this size compared with building a BVH.
 pub const MAX_MESH_TRIANGLES: usize = 512;
-
-/// A rigid transform: rotate by `rotation`, then add `translation` (millimetres).
-///
-/// `ZoneFrame::point(p) = rotation * p + translation`, the same convention as the rig `Rigid`
-/// in `pleochroma-cut-core` (whose rotation vector converts with
-/// [`ZoneFrame::from_rotation_vector`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ZoneFrame {
-    /// Unit quaternion.
-    pub rotation: DQuat,
-    /// Translation in millimetres.
-    pub translation: DVec3,
-}
-
-impl ZoneFrame {
-    /// No rotation, no translation.
-    pub const IDENTITY: Self = Self {
-        rotation: DQuat::IDENTITY,
-        translation: DVec3::ZERO,
-    };
-
-    /// The frame of zones that follow the crystal axis `c_axis` (a line in the stone frame,
-    /// `+Y` the table normal): the zones' own `+Y` goes onto the axis, and their `+X` stays in
-    /// the girdle plane.
-    ///
-    /// The turn about the axis is fixed so that a boundary in the zones' `x = 0` plane (an
-    /// Ametrine split) contains both the axis and the table normal, so it runs along the axis
-    /// when seen face up. The smallest turn would lay that boundary flat for an axis along `X`,
-    /// and the two halves would blend face up.
-    ///
-    /// The sign of the line does not matter, a vector that is not a usable direction gives the
-    /// table normal, and an axis through the table is the identity, exactly.
-    #[must_use]
-    pub fn along_axis(c_axis: DVec3) -> Self {
-        // The same snap `CrystalAxis` uses, so "through the table" means the same here.
-        const SNAP: f64 = 1e-12;
-        if !c_axis.is_finite() || c_axis.length_squared() == 0.0 {
-            return Self::IDENTITY;
-        }
-        // The canonical line of `CrystalAxis`: the upper hemisphere, and for an axis in the
-        // girdle plane the azimuth folded into `[0, 180)`, so both signs give the same frame.
-        let n = c_axis.normalize();
-        let n = if n.y < 0.0 { -n } else { n };
-        let flat = n.y.abs() < SNAP;
-        let n = if flat && (n.z < -SNAP || (n.z.abs() < SNAP && n.x < 0.0)) {
-            -n
-        } else {
-            n
-        };
-        let across = DVec3::Y.cross(n);
-        if across.length() < SNAP {
-            return Self::IDENTITY;
-        }
-        let x = across.normalize();
-        let z = x.cross(n);
-        Self {
-            rotation: DQuat::from_mat3(&glam::DMat3::from_cols(x, n, z)).normalize(),
-            translation: DVec3::ZERO,
-        }
-    }
-
-    /// From a rotation vector (axis times angle, radians) and a translation, the layout the
-    /// rig `Rigid` stores.
-    #[must_use]
-    pub fn from_rotation_vector(rotation_vector: [f64; 3], translation: [f64; 3]) -> Self {
-        Self {
-            rotation: DQuat::from_scaled_axis(DVec3::from_array(rotation_vector)),
-            translation: DVec3::from_array(translation),
-        }
-    }
-
-    /// A point of the inner frame in the outer frame.
-    #[must_use]
-    pub fn point(&self, p: DVec3) -> DVec3 {
-        self.rotation * p + self.translation
-    }
-
-    /// A direction of the inner frame in the outer frame.
-    #[must_use]
-    pub fn direction(&self, d: DVec3) -> DVec3 {
-        self.rotation * d
-    }
-
-    /// A point of the outer frame in the inner frame.
-    #[must_use]
-    pub fn inverse_point(&self, p: DVec3) -> DVec3 {
-        self.rotation.inverse() * (p - self.translation)
-    }
-
-    /// The inverse transform.
-    #[must_use]
-    pub fn inverse(&self) -> Self {
-        let rotation = self.rotation.inverse();
-        Self {
-            rotation,
-            translation: -(rotation * self.translation),
-        }
-    }
-
-    /// `self` after `inner`: `compose(a, b).point(p) == a.point(b.point(p))`.
-    #[must_use]
-    pub fn compose(&self, inner: &Self) -> Self {
-        Self {
-            rotation: (self.rotation * inner.rotation).normalize(),
-            translation: self.rotation * inner.translation + self.translation,
-        }
-    }
-}
-
-impl Default for ZoneFrame {
-    fn default() -> Self {
-        Self::IDENTITY
-    }
-}
 
 /// The geometry of one zone, in the zone frame ([`ZonedAbsorption::frame`]), millimetres.
 ///
@@ -208,7 +113,7 @@ impl Default for ZoneFrame {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ZoneShape {
-    /// Everything on the `normal` side of a plane (layers, bicolour).
+    /// Everything on the `normal` side of a plane (layers, bicolor).
     HalfSpace {
         /// Unit normal.
         normal: DVec3,
@@ -284,7 +189,7 @@ pub struct ZoneAbsorption {
 ///
 /// The assigned eigenmode's E-field direction and the host crystal axes, the inputs the tracer
 /// gives `birefringence::assigned_mode_alpha` (see
-/// `raytracer::absorption::channel_absorption_alphas_assigned`).
+/// `raytracer::absorption::channel_absorption_alphas_solved`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PleochroicMode {
     /// The assigned eigenmode's world-space E-field direction (unit).
@@ -294,6 +199,9 @@ pub struct PleochroicMode {
     /// The crystal's alpha axis (`GemMaterial::alpha_axis`) when the host states its second
     /// direction; only a biaxial tensor reads it. `None` is the gamma-only completion.
     pub alpha_axis: Option<Vec3>,
+    /// Whether the host is biaxial. Only then is a zone tensor's `beta_ray` read, as in the
+    /// tracer (`channel_tensors` in `raytracer::zoned`); on any other host it is ignored.
+    pub is_biaxial: bool,
 }
 
 impl ZoneAbsorption {
@@ -308,48 +216,47 @@ impl ZoneAbsorption {
 
     /// The absorption coefficient at `lambda_nm`, per millimetre.
     ///
-    /// * Not pleochroic: the `o_ray` band sum (`o_ray == e_ray` and no `beta_ray` for such a
-    ///   tensor read from a file, see `AbsorptionTensor::from_parts`).
-    /// * Pleochroic and `mode == Some`: the evaluation the tracer uses on an anisotropic host:
-    ///   `AbsorptionTensor3::{uniaxial, biaxial_oriented}(..., c_axis)` then
-    ///   `.quadratic_form(e_mode_hat)`. A `beta_ray` is read whenever the tensor has one; the
-    ///   tracer reads it only on a biaxial host, which this function does not know, so on a
-    ///   uniaxial host with a `beta_ray` tensor the two differ.
-    /// * Pleochroic and `mode == None`: the orientation mean of the principal coefficients,
-    ///   `(2 o + e) / 3` (uniaxial) or `(o + beta + e) / 3` (biaxial), the value for a randomly
-    ///   oriented crystal or an unpolarised average. The tracer passes `Some`.
+    /// * `mode == Some`: exactly the evaluation of the tracer (`channel_tensors` in
+    ///   `raytracer::zoned`): `AbsorptionTensor3::{uniaxial, biaxial_oriented}(..., c_axis)`
+    ///   then `.quadratic_form(e_mode_hat)`. The `beta_ray` is read only when
+    ///   [`PleochroicMode::is_biaxial`] is set, and there is no `is_pleochroic` gate (a tensor
+    ///   read from a file has `o_ray == e_ray` and no `beta_ray` when it is not pleochroic, see
+    ///   `AbsorptionTensor::from_parts`, so it gives its `o_ray` sum).
+    /// * `mode == None` and not pleochroic: the `o_ray` band sum.
+    /// * `mode == None` and pleochroic: the orientation mean of the principal coefficients,
+    ///   `(2 o + e) / 3` (no `beta_ray`) or `(o + beta + e) / 3`, the value for a randomly
+    ///   oriented crystal or an unpolarised average; the host is not known, so a `beta_ray`
+    ///   is always read. The tracer passes `Some`.
     ///
     /// Bands are evaluated in `f32`, like the tracer.
     #[must_use]
     pub fn alpha(&self, lambda_nm: f64, mode: Option<&PleochroicMode>) -> f64 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "bands are evaluated in f32 like the tracer; a wavelength in nm is a few hundred"
-        )]
-        let lambda = lambda_nm as f32;
+        // The f32 rounding of the wavelength (a few hundred nm), without a cast.
+        let lambda = DVec3::splat(lambda_nm).as_vec3().x;
         let tensor = &self.tensor;
         let o = spectral_absorption(&tensor.o_ray, lambda);
-        if !tensor.is_pleochroic {
-            return f64::from(o);
-        }
+        let Some(m) = mode else {
+            if !tensor.pleochroic() {
+                return f64::from(o);
+            }
+            let e = spectral_absorption(&tensor.e_ray, lambda);
+            let mean = tensor.beta_ray.as_ref().map_or_else(
+                || 2.0f32.mul_add(o, e) / 3.0,
+                |bands| (o + spectral_absorption(bands, lambda) + e) / 3.0,
+            );
+            return f64::from(mean);
+        };
         let e = spectral_absorption(&tensor.e_ray, lambda);
         let beta = tensor
             .beta_ray
             .as_ref()
+            .filter(|_| m.is_biaxial)
             .map(|bands| spectral_absorption(bands, lambda));
-        mode.map_or_else(
-            || {
-                let mean = beta.map_or_else(|| 2.0f32.mul_add(o, e) / 3.0, |b| (o + b + e) / 3.0);
-                f64::from(mean)
-            },
-            |m| {
-                let tensor3 = beta.map_or_else(
-                    || AbsorptionTensor3::uniaxial(o, e, m.c_axis),
-                    |b| AbsorptionTensor3::biaxial_oriented(o, b, e, m.c_axis, m.alpha_axis),
-                );
-                f64::from(tensor3.quadratic_form(m.e_mode_hat))
-            },
-        )
+        let tensor3 = beta.map_or_else(
+            || AbsorptionTensor3::uniaxial(o, e, m.c_axis),
+            |b| AbsorptionTensor3::biaxial_oriented(o, b, e, m.c_axis, m.alpha_axis),
+        );
+        f64::from(tensor3.quadratic_form(m.e_mode_hat))
     }
 
     /// The tracer's branch for an isotropic-by-symmetry host (`!ctx.is_anisotropic`): the
@@ -378,14 +285,10 @@ impl ZoneAbsorption {
         c_axis: Vec3,
         alpha_axis: Option<Vec3>,
     ) -> f64 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "bands are evaluated in f32 like the tracer; a wavelength in nm is a few hundred"
-        )]
-        let lambda = lambda_nm as f32;
+        let lambda = crate::cast::f64_to_f32(lambda_nm);
         let tensor = &self.tensor;
         let o = spectral_absorption(&tensor.o_ray, lambda);
-        if !tensor.is_pleochroic {
+        if !tensor.pleochroic() {
             return f64::from(o);
         }
         let e = spectral_absorption(&tensor.e_ray, lambda);
@@ -438,7 +341,7 @@ pub struct Zone {
     pub absorption: ZoneAbsorption,
 }
 
-/// Colour zoning of one stone or rough: a base zone plus ordered, overriding zones.
+/// Color zoning of one stone or rough: a base zone plus ordered, overriding zones.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct ZonedAbsorption {
@@ -566,11 +469,7 @@ impl ZonedAbsorption {
         );
         let mut out = self.clone();
         out.frame.translation *= factor;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the softness width is stored as f32 (the GPU precision)"
-        )]
-        let softness = (f64::from(self.boundary_softness_mm) * factor) as f32;
+        let softness = crate::cast::f64_to_f32(f64::from(self.boundary_softness_mm) * factor);
         out.boundary_softness_mm = softness;
         for zone in &mut out.zones {
             match &mut zone.shape {
@@ -612,282 +511,6 @@ impl ZonedAbsorption {
         out
     }
 }
-
-/// `Ok` when `ok`, otherwise [`ZoningError::NotFinite`] for `zone`.
-const fn require_finite(zone: usize, ok: bool, what: &'static str) -> Result<(), ZoningError> {
-    if ok {
-        Ok(())
-    } else {
-        Err(ZoningError::NotFinite {
-            zone: Some(zone),
-            what,
-        })
-    }
-}
-
-/// `Ok` when `v` is a finite unit vector, otherwise [`ZoningError::NotUnit`] for `zone`.
-fn require_unit(zone: usize, v: DVec3, what: &'static str) -> Result<(), ZoningError> {
-    if v.is_finite() && (v.length() - 1.0).abs() <= 1e-6 {
-        Ok(())
-    } else {
-        Err(ZoningError::NotUnit { zone, what })
-    }
-}
-
-/// The inner and outer radius of a tube or prism: `0 <= r_in < r_out`.
-fn require_radii(zone: usize, r_in: f64, r_out: f64) -> Result<(), ZoningError> {
-    if r_in < 0.0 || r_in >= r_out {
-        return Err(ZoningError::BadRadii { zone });
-    }
-    Ok(())
-}
-
-impl ZoneShape {
-    fn validate(&self, zone: usize) -> Result<(), ZoningError> {
-        match self {
-            Self::HalfSpace { normal, offset } => {
-                require_finite(zone, normal.is_finite() && offset.is_finite(), "half space")?;
-                require_unit(zone, *normal, "normal")
-            }
-            Self::Slab {
-                normal,
-                offset_min,
-                offset_max,
-            } => {
-                require_finite(
-                    zone,
-                    normal.is_finite() && offset_min.is_finite() && offset_max.is_finite(),
-                    "slab",
-                )?;
-                require_unit(zone, *normal, "normal")?;
-                if offset_min >= offset_max {
-                    return Err(ZoningError::BadSlab { zone });
-                }
-                Ok(())
-            }
-            Self::CoaxialCylinder {
-                axis_point,
-                axis_dir,
-                r_in,
-                r_out,
-            } => {
-                require_finite(
-                    zone,
-                    axis_point.is_finite() && r_in.is_finite() && r_out.is_finite(),
-                    "cylinder",
-                )?;
-                require_unit(zone, *axis_dir, "axis_dir")?;
-                require_radii(zone, *r_in, *r_out)
-            }
-            Self::CoaxialPrism {
-                axis_point,
-                axis_dir,
-                n_sides,
-                r_in,
-                r_out,
-                phase,
-            } => {
-                require_finite(
-                    zone,
-                    axis_point.is_finite()
-                        && r_in.is_finite()
-                        && r_out.is_finite()
-                        && phase.is_finite(),
-                    "prism",
-                )?;
-                require_unit(zone, *axis_dir, "axis_dir")?;
-                if !(MIN_PRISM_SIDES..=MAX_PRISM_SIDES).contains(n_sides) {
-                    return Err(ZoningError::BadSideCount {
-                        zone,
-                        n_sides: *n_sides,
-                    });
-                }
-                require_radii(zone, *r_in, *r_out)
-            }
-            Self::Sector {
-                axis_point,
-                axis_dir,
-                angle_from,
-                angle_to,
-            } => {
-                require_finite(
-                    zone,
-                    axis_point.is_finite() && angle_from.is_finite() && angle_to.is_finite(),
-                    "sector",
-                )?;
-                require_unit(zone, *axis_dir, "axis_dir")?;
-                let span = angle_to - angle_from;
-                if span <= 0.0 || span > std::f64::consts::TAU + 1e-9 {
-                    return Err(ZoningError::BadAngles { zone });
-                }
-                Ok(())
-            }
-            Self::MeshShell {
-                vertices,
-                triangles,
-            } => mesh::check(vertices, triangles)
-                .map_err(|problem| ZoningError::BadMesh { zone, problem }),
-        }
-    }
-}
-
-/// Why a [`ZonedAbsorption`] is invalid.
-///
-/// `zone` is `None` for the base zone and the 1-based zone index otherwise (the same index
-/// the length arrays use).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ZoningError {
-    /// More than [`MAX_ZONES`] shaped zones.
-    TooManyZones {
-        /// The number given.
-        count: usize,
-    },
-    /// A parameter is NaN or infinite.
-    NotFinite {
-        /// Which zone.
-        zone: Option<usize>,
-        /// Which parameter group.
-        what: &'static str,
-    },
-    /// A direction is not a unit vector (tolerance 1e-6).
-    NotUnit {
-        /// Which zone (1-based).
-        zone: usize,
-        /// Which direction.
-        what: &'static str,
-    },
-    /// The zone's unit is not [`AbsorptionUnit::PerMm`].
-    NotPerMm {
-        /// Which zone.
-        zone: Option<usize>,
-    },
-    /// An absorption band has a non-finite value, a non-positive width or a negative peak.
-    BadBands {
-        /// Which zone.
-        zone: Option<usize>,
-    },
-    /// A slab with `offset_min >= offset_max`.
-    BadSlab {
-        /// Which zone (1-based).
-        zone: usize,
-    },
-    /// A cylinder or prism with `r_in < 0` or `r_in >= r_out`.
-    BadRadii {
-        /// Which zone (1-based).
-        zone: usize,
-    },
-    /// A prism with fewer than 3 or more than 12 sides.
-    BadSideCount {
-        /// Which zone (1-based).
-        zone: usize,
-        /// The number given.
-        n_sides: u32,
-    },
-    /// A sector whose span is not in `(0, 2 pi]`.
-    BadAngles {
-        /// Which zone (1-based).
-        zone: usize,
-    },
-    /// The softness width is neither 0 nor within [`MIN_SOFTNESS_MM`] to [`MAX_SOFTNESS_MM`].
-    BadSoftness,
-    /// The frame rotation is not a finite unit quaternion, or the translation is not finite.
-    BadFrame,
-    /// A mesh shell is present and `boundary_softness_mm > 0` (mesh edges are sharp only).
-    SoftMeshShell,
-    /// The mesh shell is not a valid closed, consistently wound triangle mesh.
-    BadMesh {
-        /// Which zone (1-based).
-        zone: usize,
-        /// What is wrong.
-        problem: MeshProblem,
-    },
-}
-
-/// What is wrong with a [`ZoneShape::MeshShell`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeshProblem {
-    /// Fewer than 4 triangles.
-    TooFewTriangles,
-    /// More than [`MAX_MESH_TRIANGLES`] triangles.
-    TooManyTriangles,
-    /// A triangle index is outside the vertex list.
-    IndexOutOfRange,
-    /// A vertex is NaN or infinite.
-    NotFinite,
-    /// A triangle repeats a vertex or has no area.
-    DegenerateTriangle,
-    /// Some edge has no opposite partner: the shell has a hole.
-    NotClosed,
-    /// Two triangles use the same directed edge (flipped neighbour, or an edge shared by
-    /// more than two triangles).
-    InconsistentWinding,
-    /// The enclosed volume is zero.
-    ZeroVolume,
-}
-
-fn zone_label(zone: Option<usize>) -> String {
-    zone.map_or_else(|| "base zone".to_owned(), |i| format!("zone {i}"))
-}
-
-impl core::fmt::Display for ZoningError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::TooManyZones { count } => {
-                write!(f, "{count} zones given, at most {MAX_ZONES} are allowed")
-            }
-            Self::NotFinite { zone, what } => {
-                write!(f, "{}: {what} has a non-finite value", zone_label(*zone))
-            }
-            Self::NotUnit { zone, what } => {
-                write!(f, "zone {zone}: {what} is not a unit vector")
-            }
-            Self::NotPerMm { zone } => {
-                write!(
-                    f,
-                    "{}: zoned absorption must be per millimeter",
-                    zone_label(*zone)
-                )
-            }
-            Self::BadBands { zone } => write!(
-                f,
-                "{}: an absorption band has a non-finite value, a non-positive width or a negative peak",
-                zone_label(*zone)
-            ),
-            Self::BadSlab { zone } => {
-                write!(f, "zone {zone}: slab offset_min must be below offset_max")
-            }
-            Self::BadRadii { zone } => {
-                write!(f, "zone {zone}: radii must satisfy 0 <= r_in < r_out")
-            }
-            Self::BadSideCount { zone, n_sides } => write!(
-                f,
-                "zone {zone}: a prism has {MIN_PRISM_SIDES} to {MAX_PRISM_SIDES} sides, not {n_sides}"
-            ),
-            Self::BadAngles { zone } => {
-                write!(f, "zone {zone}: sector span must be in (0, 2 pi]")
-            }
-            Self::BadSoftness => write!(
-                f,
-                "boundary softness must be 0 or between {MIN_SOFTNESS_MM} and {MAX_SOFTNESS_MM} mm"
-            ),
-            Self::BadFrame => write!(
-                f,
-                "zone frame must be a finite unit rotation and translation"
-            ),
-            Self::SoftMeshShell => {
-                write!(
-                    f,
-                    "a mesh shell has sharp edges only; set the boundary softness to 0"
-                )
-            }
-            Self::BadMesh { zone, problem } => {
-                write!(f, "zone {zone}: mesh shell problem {problem:?}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ZoningError {}
 
 /// The optical depth of the straight segment `from` to `to` (outer-frame points, in the
 /// units of the zone geometry, mm): `sum_z alpha_z(lambda) * length_z`.

@@ -28,8 +28,7 @@ pub(super) fn normalized_geometry_key(design: &Design) -> Vec<u8> {
             let azimuth = if angle == 0.0 {
                 0.0
             } else {
-                (360.0 * (index + design.meta.gear_reference_angle) / gear + cheater)
-                    .rem_euclid(360.0)
+                (360.0 * (index + design.meta.gear_index_offset) / gear + cheater).rem_euclid(360.0)
             };
             normals.push((angle, azimuth));
         }
@@ -87,10 +86,11 @@ pub(super) fn normalized_geometry_key(design: &Design) -> Vec<u8> {
 fn quantized(value: f64) -> u64 {
     // File formats serialize decimal angles; ignore sub-microdegree round-trip noise.
     let rounded = (value * 1e6).round();
-    if rounded == 0.0 || rounded == 360_000_000.0 {
+    let bits = rounded.to_bits();
+    if bits << 1 == 0 || bits == 360_000_000.0_f64.to_bits() {
         0
     } else {
-        rounded.to_bits()
+        bits
     }
 }
 
@@ -102,7 +102,7 @@ mod tests {
         let mut design = Design::concave_fixture();
         design.meta.gear_teeth = 96;
         let expected = normalized_geometry_key(&design);
-        let mut variant = design.clone();
+        let mut variant = design;
         variant.tiers.reverse();
         variant.meta.gear_teeth = 192;
         for tier in &mut variant.tiers {

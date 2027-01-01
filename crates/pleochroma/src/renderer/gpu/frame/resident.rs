@@ -18,43 +18,72 @@
 //!
 //! The buffers are three `f32` per pixel each (12 bytes), so a frame is resident only if it fits
 //! one storage binding of the device (about 11 million pixels at the 128 MiB baseline limit);
-//! larger frames decline and take the host path.
+//! larger frames decline and take the host path. The lost-light words are a third buffer of the
+//! same 12 bytes per pixel, so they do not lower that size.
 
 use bytemuck::{Pod, Zeroable};
+#[cfg(not(target_arch = "wasm32"))]
 use glam::Vec3;
+#[cfg(not(target_arch = "wasm32"))]
 use wgpu::BufferUsages;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{
-    color::{
-        ColorSpace, HighlightRule,
-        gamut::{KEEP_COLOR_KNEE, KEEP_COLOR_WHITE},
-        highlight_rule,
-    },
+    optics::raytracer::FrameSolveReport,
     renderer::{
-        adaptive::{LiveTiles, NoiseMetric, metric::L_FLOOR},
-        gpu::compute,
+        gpu::{compute, lost_light},
+        scene_admission::{FrameLayout, SceneError},
     },
 };
 
-use super::{GpuFrameError, renderer::GpuFrameRenderer};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{GpuFrameError, dispatch::workgroups_within_limit, renderer::GpuFrameRenderer};
+
+mod tile_error;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use tile_error::{GpuTileErrorParams, ResidentCheck, tile_error_params};
 
 /// `reduce_xyz_resident.wgsl`: the reduce that adds a pass into the resident buffers.
+#[cfg(not(target_arch = "wasm32"))]
 pub const RESIDENT_REDUCE_SHADER_SRC: &str = include_str!("../../shaders/reduce_xyz_resident.wgsl");
 
 /// The entry point of [`RESIDENT_REDUCE_SHADER_SRC`].
+#[cfg(not(target_arch = "wasm32"))]
 pub const RESIDENT_REDUCE_ENTRY: &str = "reduce_xyz_resident_main";
 
 /// `adaptive_tile_error.wgsl`: the per-tile noise reduction.
+#[cfg(not(target_arch = "wasm32"))]
 pub const TILE_ERROR_SHADER_SRC: &str = include_str!("../../shaders/adaptive_tile_error.wgsl");
 
 /// The entry point of [`TILE_ERROR_SHADER_SRC`].
+#[cfg(not(target_arch = "wasm32"))]
 pub const TILE_ERROR_ENTRY: &str = "adaptive_tile_error_main";
 
 /// Threads per workgroup of the tile-error kernel (its `@workgroup_size`).
+#[cfg(not(target_arch = "wasm32"))]
 const TILE_ERROR_WORKGROUP: usize = 64;
 
 /// Bytes of the resident accumulator per pixel: three `f32`.
+#[cfg(not(target_arch = "wasm32"))]
 const RESIDENT_BYTES_PER_PIXEL: u64 = 12;
+
+/// The `f32`s of one resident image of `width` x `height` pixels, or `None` for an empty frame:
+/// a zero-pixel frame is read back as an empty result and never reaches the staging copy, which
+/// refuses a read of zero elements.
+///
+/// # Errors
+///
+/// [`SceneError::FrameSize`] (or `RasterPrecision`) when the frame is not one the engine admits:
+/// the pixel count comes from the checked [`FrameLayout`], never from a bare product.
+#[cfg(not(target_arch = "wasm32"))]
+fn resident_floats(width: u32, height: u32) -> Result<Option<usize>, SceneError> {
+    let pixels = FrameLayout::new(width, height)?.pixels();
+    if pixels == 0 {
+        return Ok(None);
+    }
+    pixels.checked_mul(3).map(Some).ok_or(SceneError::FrameSize)
+}
 
 /// `reduce_xyz_resident.wgsl`'s uniform parameter struct (binding 0 there).
 #[repr(C)]
@@ -70,119 +99,8 @@ pub struct GpuReduceResidentParams {
     pub(crate) first_virtual: u32,
 }
 
-/// `adaptive_tile_error.wgsl`'s uniform parameter struct (binding 0 there), 128 bytes.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
-pub struct GpuTileErrorParams {
-    /// Frame width in pixels.
-    pub(crate) width: u32,
-    /// Frame height in pixels.
-    pub(crate) height: u32,
-    /// Tile edge in pixels.
-    pub(crate) tile: u32,
-    /// Tiles per row.
-    pub(crate) tiles_x: u32,
-    /// Live tiles to measure.
-    pub(crate) num_tiles: u32,
-    /// Samples per live pixel.
-    pub(crate) n_total: u32,
-    /// How many of them had an odd absolute index.
-    pub(crate) n_odd: u32,
-    /// `0` relative `L*`, `1` absolute Delta E.
-    pub(crate) metric: u32,
-    /// `1` for `HighlightRule::KeepColor`, `0` for `Whiten`.
-    pub(crate) keep_color: u32,
-    /// `[has_offset, offset_base, 0]`: whether a beam part is bound (`1`), and the first word of
-    /// its floats; `[0, 0, 0]` is the shipped block. Pads the integer block to 48 bytes.
-    pub(crate) pad: [u32; 3],
-    /// Display multiplier applied to the means before the tone-map.
-    pub(crate) scale: f32,
-    /// The relative metric's lightness floor.
-    pub(crate) l_floor: f32,
-    /// `KEEP_COLOR_KNEE`.
-    pub(crate) knee: f32,
-    /// `KEEP_COLOR_WHITE`.
-    pub(crate) white_level: f32,
-    /// First row of the sRGB XYZ-to-linear matrix (the last lane is unused).
-    pub(crate) rgb_r: [f32; 4],
-    /// Second row.
-    pub(crate) rgb_g: [f32; 4],
-    /// Third row.
-    pub(crate) rgb_b: [f32; 4],
-    /// The sRGB white point's `x` and `y` (the last two lanes are unused).
-    pub(crate) white_xy: [f32; 4],
-}
-
-/// What one GPU convergence check measures.
-#[derive(Clone, Copy, Debug)]
-pub struct ResidentCheck<'a> {
-    /// The live tiles to measure.
-    pub live: &'a LiveTiles,
-    /// Samples per pixel every live pixel holds.
-    pub samples: u32,
-    /// How many of them had an odd absolute index.
-    pub odd_samples: u32,
-    /// Display multiplier applied to the means before the tone-map.
-    pub scale: f32,
-    /// Which noise measure to report.
-    pub metric: NoiseMetric,
-}
-
-/// The uniform block of the tile-error kernel for `check` without a beam part (the tests' view
-/// of [`tile_error_params_with_offset`]).
-#[cfg(test)]
-#[must_use]
-pub fn tile_error_params(check: &ResidentCheck<'_>) -> GpuTileErrorParams {
-    tile_error_params_with_offset(check, None)
-}
-
-/// The uniform block of the tile-error kernel for `check`; with a beam part, `header_words` is
-/// the length of the per-slot start list in front of the offset floats (`None`: no beam part,
-/// the shipped block).
-///
-/// Every constant the CPU metric takes from a shared name is read from that name here (the
-/// matrix and white point of `ColorSpace::Srgb`, the keep-color knee and white level, the
-/// lightness floor, the process's highlight rule), so the kernel cannot drift from the CPU.
-#[must_use]
-pub fn tile_error_params_with_offset(
-    check: &ResidentCheck<'_>,
-    header_words: Option<u32>,
-) -> GpuTileErrorParams {
-    let space = ColorSpace::Srgb;
-    let matrix = space.xyz_to_rgb_matrix();
-    let (white_x, white_y) = space.white_point_xy();
-    let row = |r: usize| [matrix[r][0], matrix[r][1], matrix[r][2], 0.0];
-    let live = check.live;
-    GpuTileErrorParams {
-        width: live.width(),
-        height: live.height(),
-        tile: live.tile(),
-        tiles_x: live.tiles_x(),
-        num_tiles: u32::try_from(live.indices().len()).unwrap_or(u32::MAX),
-        n_total: check.samples,
-        n_odd: check.odd_samples,
-        metric: match check.metric {
-            NoiseMetric::RelativeLstar => 0,
-            NoiseMetric::AbsoluteDeltaE => 1,
-        },
-        keep_color: u32::from(highlight_rule() == HighlightRule::KeepColor),
-        pad: [
-            u32::from(header_words.is_some()),
-            header_words.unwrap_or(0),
-            0,
-        ],
-        scale: check.scale,
-        l_floor: L_FLOOR,
-        knee: KEEP_COLOR_KNEE,
-        white_level: KEEP_COLOR_WHITE,
-        rgb_r: row(0),
-        rgb_g: row(1),
-        rgb_b: row(2),
-        white_xy: [white_x, white_y, 0.0, 0.0],
-    }
-}
-
 /// The resident accumulators of one adaptive run.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct ResidentFrame {
     /// Identity of the run that owns the frame.
     pub(super) owner: u64,
@@ -194,19 +112,18 @@ pub(super) struct ResidentFrame {
     pub(super) sum: wgpu::Buffer,
     /// Half-buffer B, three `f32` per pixel.
     pub(super) half_b: wgpu::Buffer,
+    /// The light the run lost, three packed words per pixel (`resident_lost` in
+    /// `reduce_xyz_resident.wgsl`): as many bytes per pixel as one accumulator, so the largest
+    /// frame a device holds is the same.
+    pub(super) lost: wgpu::Buffer,
 }
 
-/// The beam part of a batch's residual, uploaded for the check.
-pub(super) struct ResidentOffset {
-    /// Identity of the run that uploaded it.
-    pub(super) owner: u64,
-    /// The words: `header_words` tile starts, then three floats per pixel.
-    pub(super) buffer: wgpu::Buffer,
-    /// Length of the per-slot start list in front of the floats.
-    pub(super) header_words: usize,
-}
+/// A resident run read back: the sums, half-buffer B and the packed lost-light words.
+#[cfg(not(target_arch = "wasm32"))]
+type ResidentImages = (Vec<Vec3>, Vec<Vec3>, Vec<u32>);
 
 /// The tile list and the noise output of the check, grown and never shrunk.
+#[cfg(not(target_arch = "wasm32"))]
 struct ErrorBuffers {
     capacity: usize,
     tiles: wgpu::Buffer,
@@ -216,24 +133,44 @@ struct ErrorBuffers {
 /// What a [`GpuFrameRenderer`] holds for resident runs. All empty until the first one.
 #[derive(Default)]
 pub(super) struct ResidentState {
-    /// The one resident frame, if a run holds it.
+    /// The one resident frame, if a run holds it. Native only: the web build runs no resident
+    /// pass.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) frame: Option<ResidentFrame>,
+    /// Test seam: the next run asks for buffers larger than the device allows.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) oversize_next: bool,
     /// `reduce_xyz_resident_main`.
     pub(super) reduce: Option<wgpu::ComputePipeline>,
     /// The persistent [`GpuReduceResidentParams`] uniform, rewritten before each chunk's reduce.
+    /// Native only.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) reduce_params: Option<wgpu::Buffer>,
     /// `adaptive_tile_error_main`.
     error: Option<wgpu::ComputePipeline>,
-    /// The persistent [`GpuTileErrorParams`] uniform.
+    /// The persistent [`GpuTileErrorParams`] uniform. Native only.
+    #[cfg(not(target_arch = "wasm32"))]
     error_params: Option<wgpu::Buffer>,
-    /// The check's tile list and output.
+    /// The check's tile list and output. Native only.
+    #[cfg(not(target_arch = "wasm32"))]
     error_buffers: Option<ErrorBuffers>,
-    /// The beam part of the running batch, if its run uploaded one.
-    pub(super) offset: Option<ResidentOffset>,
-    /// A small buffer bound at the kernel's offset binding when no beam part is used.
-    pub(super) offset_dummy: Option<wgpu::Buffer>,
 }
 
+impl ResidentState {
+    /// Drops the compiled reduce and tile-error pipelines; the buffers stay.
+    pub(super) fn forget_pipelines(&mut self) {
+        self.reduce = None;
+        self.error = None;
+    }
+
+    /// The resident pipelines held (the tests count them).
+    #[cfg(test)]
+    pub(super) fn pipeline_count(&self) -> usize {
+        usize::from(self.reduce.is_some()) + usize::from(self.error.is_some())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl GpuFrameRenderer {
     /// Reserves the resident buffers of a `width` x `height` frame for the run `owner`.
     ///
@@ -271,8 +208,32 @@ impl GpuFrameRenderer {
             )));
         }
         self.ensure_resident_pipelines();
+        #[cfg(test)]
+        let bytes = if std::mem::take(&mut self.live.resident.oversize_next) {
+            limits.max_buffer_size + 4
+        } else {
+            bytes
+        };
+        let frame = self.allocate_resident(owner, (width, height), bytes)?;
+        self.check_device_error()?;
+        self.live.resident.frame = Some(frame);
+        Ok(())
+    }
+
+    /// The three buffers of `bytes` each, or why the device refused one. The device reports a
+    /// refused allocation later and to whoever asks next, so it is asked here, under error
+    /// scopes: the run then takes the host path before it has traced anything.
+    fn allocate_resident(
+        &self,
+        owner: u64,
+        (width, height): (u32, u32),
+        bytes: u64,
+    ) -> Result<ResidentFrame, GpuFrameError> {
+        let device = &self.ctx.device;
+        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let make = |label: &str| {
-            self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: bytes,
                 usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
@@ -285,9 +246,18 @@ impl GpuFrameRenderer {
             height,
             sum: make("adaptive resident sum"),
             half_b: make("adaptive resident half-buffer B"),
+            lost: make("adaptive resident lost light"),
         };
-        self.live.resident.frame = Some(frame);
-        Ok(())
+        let invalid = pollster::block_on(validation.pop());
+        let exhausted = pollster::block_on(memory.pop());
+        exhausted.or(invalid).map_or_else(
+            || Ok(frame),
+            |error| {
+                Err(GpuFrameError::LivePassUnavailable(format!(
+                    "the GPU could not reserve the resident frame: {error}"
+                )))
+            },
+        )
     }
 
     /// Whether `owner` holds a resident frame of this size.
@@ -310,15 +280,6 @@ impl GpuFrameRenderer {
             .is_some_and(|f| f.owner == owner)
         {
             self.live.resident.frame = None;
-        }
-        if self
-            .live
-            .resident
-            .offset
-            .as_ref()
-            .is_some_and(|o| o.owner == owner)
-        {
-            self.live.resident.offset = None;
         }
     }
 
@@ -360,14 +321,6 @@ impl GpuFrameRenderer {
                 size_of::<GpuReduceResidentParams>(),
             ));
         }
-        if state.offset_dummy.is_none() {
-            state.offset_dummy = Some(self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("adaptive tile error offset placeholder"),
-                size: 16,
-                usage: BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }));
-        }
         if state.error_params.is_none() {
             state.error_params = Some(uniform(
                 "adaptive tile error params",
@@ -385,111 +338,29 @@ impl GpuFrameRenderer {
     /// # Errors
     ///
     /// [`GpuFrameError::LivePassUnavailable`] when `owner` does not hold a resident frame of the
-    /// tiles' size (a lost device, a wrong run); [`GpuFrameError::DeviceLost`] when the readback
-    /// fails or the renderer is poisoned.
+    /// tiles' size (a lost device, a wrong run); [`GpuFrameError::DeviceLost`] when the renderer
+    /// is poisoned; what [`Self::operation_failed`] makes of a failed dispatch or readback.
+    ///
+    /// Native only: the readback blocks on the device.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn resident_tile_noise(
         &mut self,
         owner: u64,
         check: &ResidentCheck<'_>,
     ) -> Result<Vec<f32>, GpuFrameError> {
-        self.measure_resident_tiles(owner, check, None)
+        let result = self.measure_tile_noise(owner, check);
+        if let Err(error) = &result {
+            self.settle_after_error(error);
+        }
+        result
     }
 
-    /// [`Self::resident_tile_noise`] with the beam part uploaded by
-    /// [`Self::upload_resident_offset`] added inside the metric (`offset + mean_a` against
-    /// `offset + mean_b`, beam guide section 12.4).
-    ///
-    /// `starts` has one entry per tile of `check.live`, in the same order: the position, in
-    /// pixels, of that tile's first pixel in the uploaded offset, or `u32::MAX` (`NO_OFFSET` in
-    /// the kernel) for a tile the offset does not cover; it reads back as a huge finite value
-    /// and never converges.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::resident_tile_noise`], plus [`GpuFrameError::LivePassUnavailable`] when `owner`
-    /// uploaded no offset or `starts` is not one entry per live tile.
-    pub(crate) fn resident_tile_noise_with_offset(
+    /// [`Self::resident_tile_noise`] before the failed work is settled.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn measure_tile_noise(
         &mut self,
         owner: u64,
         check: &ResidentCheck<'_>,
-        starts: &[u32],
-    ) -> Result<Vec<f32>, GpuFrameError> {
-        self.measure_resident_tiles(owner, check, Some(starts))
-    }
-
-    /// Uploads the beam part of a batch, once, for the run `owner`: `offset` is one XYZ per pixel
-    /// in the batch layout (the batch's tiles in order, each row-major). Room is reserved for the
-    /// per-tile start list of up to `max_tiles` live tiles, which every check rewrites.
-    ///
-    /// A second upload replaces the first. The offset is freed with the resident frame.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuFrameError::LivePassUnavailable`] when `owner` holds no resident frame or the offset
-    /// does not fit one storage binding of this device.
-    pub(crate) fn upload_resident_offset(
-        &mut self,
-        owner: u64,
-        offset: &[Vec3],
-        max_tiles: usize,
-    ) -> Result<(), GpuFrameError> {
-        if self.poisoned {
-            return Err(GpuFrameError::DeviceLost(
-                "GPU renderer poisoned by a previous failed chunk readback".to_string(),
-            ));
-        }
-        if self
-            .live
-            .resident
-            .frame
-            .as_ref()
-            .is_none_or(|f| f.owner != owner)
-        {
-            return Err(GpuFrameError::LivePassUnavailable(
-                "the GPU-resident frame is gone".to_string(),
-            ));
-        }
-        let words = max_tiles + offset.len() * 3;
-        let bytes = (words.max(4) * size_of::<u32>()) as u64;
-        let limits = self.ctx.device.limits();
-        if bytes > limits.max_storage_buffer_binding_size || bytes > limits.max_buffer_size {
-            return Err(GpuFrameError::LivePassUnavailable(format!(
-                "a beam part of {} pixels does not fit one storage binding of this device",
-                offset.len()
-            )));
-        }
-        let buffer = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("adaptive tile error beam offset"),
-            size: bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let data: Vec<u32> = offset
-            .iter()
-            .flat_map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()])
-            .collect();
-        if !data.is_empty() {
-            self.ctx.queue.write_buffer(
-                &buffer,
-                (max_tiles * size_of::<u32>()) as u64,
-                bytemuck::cast_slice(&data),
-            );
-        }
-        self.live.resident.offset = Some(ResidentOffset {
-            owner,
-            buffer,
-            header_words: max_tiles,
-        });
-        Ok(())
-    }
-
-    /// The body of [`Self::resident_tile_noise`] and [`Self::resident_tile_noise_with_offset`]:
-    /// `starts` is `None` for the shipped metric.
-    fn measure_resident_tiles(
-        &mut self,
-        owner: u64,
-        check: &ResidentCheck<'_>,
-        starts: Option<&[u32]>,
     ) -> Result<Vec<f32>, GpuFrameError> {
         if self.poisoned {
             return Err(GpuFrameError::DeviceLost(
@@ -509,28 +380,12 @@ impl GpuFrameRenderer {
         self.ensure_error_buffers(tiles.len());
 
         let state = &self.live.resident;
-        let offset = state.offset.as_ref().filter(|o| o.owner == owner);
-        // The beam part, when asked for: the per-slot start list goes into the header of the
-        // uploaded offset, and the kernel reads the floats behind it.
-        let header_words = match starts {
-            None => None,
-            Some(starts) => {
-                let fits = offset.is_some_and(|o| starts.len() <= o.header_words);
-                if !fits || starts.len() != tiles.len() {
-                    return Err(GpuFrameError::LivePassUnavailable(
-                        "the beam part was not uploaded for these tiles".to_string(),
-                    ));
-                }
-                offset.map(|o| u32::try_from(o.header_words).unwrap_or(u32::MAX))
-            }
-        };
-        let params = tile_error_params_with_offset(check, header_words);
-        let (Some(frame), Some(pipeline), Some(params_buf), Some(buffers), Some(dummy)) = (
+        let params = tile_error_params(check);
+        let (Some(frame), Some(pipeline), Some(params_buf), Some(buffers)) = (
             state.frame.as_ref(),
             state.error.as_ref(),
             state.error_params.as_ref(),
             state.error_buffers.as_ref(),
-            state.offset_dummy.as_ref(),
         ) else {
             return Err(GpuFrameError::LivePassUnavailable(
                 "the tile-error pipeline was not prepared".to_string(),
@@ -540,13 +395,6 @@ impl GpuFrameRenderer {
         let queue = &self.ctx.queue;
         queue.write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
         queue.write_buffer(&buffers.tiles, 0, bytemuck::cast_slice(tiles));
-        let offset_buffer = match (starts, offset) {
-            (Some(starts), Some(uploaded)) => {
-                queue.write_buffer(&uploaded.buffer, 0, bytemuck::cast_slice(starts));
-                &uploaded.buffer
-            }
-            _ => dummy,
-        };
         let bind_group = compute::bind_buffers(
             device,
             "adaptive tile error bind group",
@@ -557,12 +405,12 @@ impl GpuFrameRenderer {
                 (2, &frame.sum),
                 (3, &frame.half_b),
                 (4, &buffers.noise),
-                (5, offset_buffer),
             ],
         );
-        let workgroups = u32::try_from(tiles.len().div_ceil(TILE_ERROR_WORKGROUP))
-            .map_err(|_| GpuFrameError::LivePassUnavailable("too many live tiles".to_string()))?;
-        let _ = compute::dispatch(device, queue, pipeline, &bind_group, (workgroups, 1, 1));
+        let workgroups = workgroups_within_limit(tiles.len().div_ceil(TILE_ERROR_WORKGROUP))
+            .ok_or_else(|| GpuFrameError::LivePassUnavailable("too many live tiles".to_string()))?;
+        compute::dispatch_detached(device, queue, pipeline, &bind_group, (workgroups, 1, 1))
+            .map_err(|e| self.operation_failed(&e))?;
         self.check_device_error()?;
 
         let (staging, copy_index) = compute::copy_to_staging::<f32>(
@@ -571,13 +419,23 @@ impl GpuFrameRenderer {
             &buffers.noise,
             tiles.len(),
             "adaptive tile error readback staging",
-        );
+        )
+        .map_err(|e| self.operation_failed(&e))?;
         let rx = compute::begin_map_read(&staging);
-        compute::finish_map_read::<f32>(device, &staging, copy_index, &rx)
-            .map_err(|e| GpuFrameError::DeviceLost(self.ctx.failure_with_symptom(&e.to_string())))
+        super::readback::wait_slow_chunk(&self.slow_chunk, |timeout| {
+            compute::finish_map_read_within::<f32>(
+                device,
+                &staging,
+                copy_index.clone(),
+                &rx,
+                timeout,
+            )
+        })
+        .map_err(|e| self.operation_failed(&e))
     }
 
     /// Grows the tile list and noise output to `tiles` entries.
+    #[cfg(not(target_arch = "wasm32"))]
     fn ensure_error_buffers(&mut self, tiles: usize) {
         let state = &mut self.live.resident;
         if state
@@ -607,15 +465,36 @@ impl GpuFrameRenderer {
     }
 
     /// Reads the summed XYZ and half-buffer B of the run `owner` back, once, at the end.
+    /// A frame with no pixels reads back as two empty images.
     ///
     /// # Errors
     ///
     /// [`GpuFrameError::LivePassUnavailable`] when `owner` holds no resident frame;
-    /// [`GpuFrameError::DeviceLost`] when the readback fails.
+    /// what [`Self::operation_failed`] makes of a failed readback.
+    ///
+    /// Native only: the readback blocks on the device.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_resident(
-        &self,
+        &mut self,
         owner: u64,
-    ) -> Result<(Vec<Vec3>, Vec<Vec3>), GpuFrameError> {
+    ) -> Result<(Vec<Vec3>, Vec<Vec3>, FrameSolveReport), GpuFrameError> {
+        match self.copy_resident(owner) {
+            Ok((sum, half_b, words)) => {
+                // The run's losses leave with its sums; the renderer's report is not touched.
+                let mut lost = FrameSolveReport::default();
+                lost_light::record_packed(&mut lost, &words);
+                Ok((sum, half_b, lost))
+            }
+            Err(error) => {
+                self.settle_after_error(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// [`Self::read_resident`] before the failed work is settled.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn copy_resident(&self, owner: u64) -> Result<ResidentImages, GpuFrameError> {
         if self.poisoned {
             return Err(GpuFrameError::DeviceLost(
                 "GPU renderer poisoned by a previous failed chunk readback".to_string(),
@@ -633,7 +512,16 @@ impl GpuFrameRenderer {
                 "the GPU-resident frame is gone".to_string(),
             ));
         };
-        let floats = frame.width as usize * frame.height as usize * 3;
+        let floats = match resident_floats(frame.width, frame.height) {
+            Ok(Some(floats)) => floats,
+            // An empty frame has nothing to read: no staging buffer, no `EmptyRead` error.
+            Ok(None) => return Ok((Vec::new(), Vec::new(), Vec::new())),
+            Err(error) => {
+                return Err(GpuFrameError::SceneDeclined(
+                    crate::renderer::gpu_backend::GpuSceneDecline::Invalid(error),
+                ));
+            }
+        };
         let device = &self.ctx.device;
         let queue = &self.ctx.queue;
         let mut images = Vec::with_capacity(2);
@@ -645,11 +533,19 @@ impl GpuFrameRenderer {
             ),
         ] {
             let (staging, copy_index) =
-                compute::copy_to_staging::<f32>(device, queue, buffer, floats, label);
+                compute::copy_to_staging::<f32>(device, queue, buffer, floats, label)
+                    .map_err(|e| self.operation_failed(&e))?;
             let rx = compute::begin_map_read(&staging);
-            let data = compute::finish_map_read::<f32>(device, &staging, copy_index, &rx).map_err(
-                |e| GpuFrameError::DeviceLost(self.ctx.failure_with_symptom(&e.to_string())),
-            )?;
+            let data = super::readback::wait_slow_chunk(&self.slow_chunk, |timeout| {
+                compute::finish_map_read_within::<f32>(
+                    device,
+                    &staging,
+                    copy_index.clone(),
+                    &rx,
+                    timeout,
+                )
+            })
+            .map_err(|e| self.operation_failed(&e))?;
             images.push(
                 data.as_chunks::<3>()
                     .0
@@ -660,233 +556,29 @@ impl GpuFrameRenderer {
         }
         let half_b = images.pop().unwrap_or_default();
         let sum = images.pop().unwrap_or_default();
-        Ok((sum, half_b))
-    }
-
-    /// [`Self::read_resident`] for the pixel rows `rows.0..rows.1` only (full width, row-major):
-    /// a beam batch reads back the band its tiles cover instead of the whole frame.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::read_resident`], plus [`GpuFrameError::LivePassUnavailable`] when the rows are
-    /// empty or reach past the frame.
-    pub(crate) fn read_resident_rows(
-        &self,
-        owner: u64,
-        rows: (u32, u32),
-    ) -> Result<(Vec<Vec3>, Vec<Vec3>), GpuFrameError> {
-        if self.poisoned {
-            return Err(GpuFrameError::DeviceLost(
-                "GPU renderer poisoned by a previous failed chunk readback".to_string(),
-            ));
-        }
-        self.check_device_error()?;
-        let Some(frame) = self
-            .live
-            .resident
-            .frame
-            .as_ref()
-            .filter(|f| f.owner == owner)
-        else {
-            return Err(GpuFrameError::LivePassUnavailable(
-                "the GPU-resident frame is gone".to_string(),
-            ));
-        };
-        let (start, end) = rows;
-        if start >= end || end > frame.height {
-            return Err(GpuFrameError::LivePassUnavailable(
-                "the rows to read lie outside the resident frame".to_string(),
-            ));
-        }
-        let row_bytes = u64::from(frame.width) * RESIDENT_BYTES_PER_PIXEL;
-        let first_byte = u64::from(rows.0) * row_bytes;
-        let byte_len = u64::from(rows.1 - rows.0) * row_bytes;
-        let device = &self.ctx.device;
-        let queue = &self.ctx.queue;
-        let mut images = Vec::with_capacity(2);
-        for (buffer, label) in [
-            (&frame.sum, "adaptive resident band readback staging (sum)"),
-            (
-                &frame.half_b,
-                "adaptive resident band readback staging (half-buffer B)",
-            ),
-        ] {
-            let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: byte_len,
-                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("adaptive resident band readback encoder"),
-            });
-            encoder.copy_buffer_to_buffer(buffer, first_byte, &staging, 0, byte_len);
-            let copy_index = queue.submit(Some(encoder.finish()));
-            let rx = compute::begin_map_read(&staging);
-            let data = compute::finish_map_read::<f32>(device, &staging, copy_index, &rx).map_err(
-                |e| GpuFrameError::DeviceLost(self.ctx.failure_with_symptom(&e.to_string())),
-            )?;
-            images.push(
-                data.as_chunks::<3>()
-                    .0
-                    .iter()
-                    .map(|c| Vec3::new(c[0], c[1], c[2]))
-                    .collect::<Vec<Vec3>>(),
-            );
-        }
-        let half_b = images.pop().unwrap_or_default();
-        let sum = images.pop().unwrap_or_default();
-        Ok((sum, half_b))
+        // As many words as one image has floats.
+        let (staging, copy_index) = compute::copy_to_staging::<u32>(
+            device,
+            queue,
+            &frame.lost,
+            floats,
+            "adaptive resident lost light readback staging",
+        )
+        .map_err(|e| self.operation_failed(&e))?;
+        let rx = compute::begin_map_read(&staging);
+        let lost = super::readback::wait_slow_chunk(&self.slow_chunk, |timeout| {
+            compute::finish_map_read_within::<u32>(
+                device,
+                &staging,
+                copy_index.clone(),
+                &rx,
+                timeout,
+            )
+        })
+        .map_err(|e| self.operation_failed(&e))?;
+        Ok((sum, half_b, lost))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use naga::{
-        TypeInner,
-        front::wgsl,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
-
-    use super::{
-        GpuReduceResidentParams, GpuTileErrorParams, RESIDENT_REDUCE_ENTRY,
-        RESIDENT_REDUCE_SHADER_SRC, ResidentCheck, TILE_ERROR_ENTRY, TILE_ERROR_SHADER_SRC,
-        tile_error_params, tile_error_params_with_offset,
-    };
-    use crate::{
-        color::{ColorSpace, HighlightRule, gamut::KEEP_COLOR_KNEE, highlight_rule},
-        renderer::adaptive::{LiveTiles, NoiseMetric, metric::L_FLOOR},
-    };
-
-    fn validated(name: &str, source: &str) -> naga::Module {
-        let module = wgsl::parse_str(source)
-            .unwrap_or_else(|e| panic!("{name} does not parse: {}", e.emit_to_string(source)));
-        Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{name} does not validate: {}", e.emit_to_string(source)));
-        module
-    }
-
-    /// The byte size naga computes for the struct `name` of `module`.
-    fn struct_span(module: &naga::Module, name: &str) -> Option<u32> {
-        module
-            .types
-            .iter()
-            .find_map(|(_, ty)| match (&ty.name, &ty.inner) {
-                (Some(n), TypeInner::Struct { span, .. }) if n == name => Some(*span),
-                _ => None,
-            })
-    }
-
-    fn has_entry(module: &naga::Module, name: &str) -> bool {
-        module.entry_points.iter().any(|e| e.name == name)
-    }
-
-    #[test]
-    fn both_resident_kernels_validate_and_have_their_entry_points() {
-        let reduce = validated("reduce_xyz_resident.wgsl", RESIDENT_REDUCE_SHADER_SRC);
-        assert!(has_entry(&reduce, RESIDENT_REDUCE_ENTRY));
-        let error = validated("adaptive_tile_error.wgsl", TILE_ERROR_SHADER_SRC);
-        assert!(has_entry(&error, TILE_ERROR_ENTRY));
-    }
-
-    #[test]
-    fn the_uniform_structs_have_the_size_the_shaders_lay_out() {
-        let reduce = validated("reduce_xyz_resident.wgsl", RESIDENT_REDUCE_SHADER_SRC);
-        assert_eq!(
-            struct_span(&reduce, "GpuReduceResidentParams"),
-            u32::try_from(size_of::<GpuReduceResidentParams>()).ok()
-        );
-        let error = validated("adaptive_tile_error.wgsl", TILE_ERROR_SHADER_SRC);
-        assert_eq!(
-            struct_span(&error, "TileErrorParams"),
-            u32::try_from(size_of::<GpuTileErrorParams>()).ok()
-        );
-        assert_eq!(size_of::<GpuTileErrorParams>(), 128);
-    }
-
-    #[test]
-    fn the_tile_error_uniform_carries_the_cpu_constants() {
-        let live = LiveTiles::from_indices(40, 36, 16, vec![1, 5, 8]);
-        let check = ResidentCheck {
-            live: &live,
-            samples: 48,
-            odd_samples: 24,
-            scale: 0.5,
-            metric: NoiseMetric::AbsoluteDeltaE,
-        };
-        let p = tile_error_params(&check);
-        assert_eq!((p.width, p.height, p.tile, p.tiles_x), (40, 36, 16, 3));
-        assert_eq!((p.num_tiles, p.n_total, p.n_odd, p.metric), (3, 48, 24, 1));
-        assert_eq!(
-            p.keep_color,
-            u32::from(highlight_rule() == HighlightRule::KeepColor)
-        );
-        assert_eq!(p.scale.to_bits(), 0.5_f32.to_bits());
-        assert_eq!(p.l_floor.to_bits(), L_FLOOR.to_bits());
-        assert_eq!(p.knee.to_bits(), KEEP_COLOR_KNEE.to_bits());
-        let m = ColorSpace::Srgb.xyz_to_rgb_matrix();
-        assert_eq!(p.rgb_g[..3], m[1][..]);
-        let relative = tile_error_params(&ResidentCheck {
-            metric: NoiseMetric::RelativeLstar,
-            ..check
-        });
-        assert_eq!(relative.metric, 0);
-    }
-
-    #[test]
-    fn the_tile_error_kernel_reads_a_beam_part_at_binding_five() {
-        let error = validated("adaptive_tile_error.wgsl", TILE_ERROR_SHADER_SRC);
-        let bound: Vec<(String, u32)> = error
-            .global_variables
-            .iter()
-            .filter_map(|(_, var)| {
-                let binding = var.binding.as_ref()?;
-                (binding.group == 0)
-                    .then(|| (var.name.clone().unwrap_or_default(), binding.binding))
-            })
-            .collect();
-        assert!(
-            bound.contains(&("tile_offset".to_string(), 5)),
-            "bindings: {bound:?}"
-        );
-        // The shipped bindings keep their numbers.
-        for (name, binding) in [
-            ("params", 0),
-            ("tile_list", 1),
-            ("resident_sum", 2),
-            ("resident_half_b", 3),
-            ("tile_noise_out", 4),
-        ] {
-            assert!(
-                bound.contains(&(name.to_string(), binding)),
-                "{name} moved: {bound:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn without_a_beam_part_the_uniform_block_is_the_shipped_one() {
-        let live = LiveTiles::from_indices(40, 36, 16, vec![1, 5, 8]);
-        let check = ResidentCheck {
-            live: &live,
-            samples: 48,
-            odd_samples: 24,
-            scale: 0.5,
-            metric: NoiseMetric::RelativeLstar,
-        };
-        let shipped = tile_error_params(&check);
-        assert_eq!(shipped.pad, [0; 3]);
-        assert_eq!(tile_error_params_with_offset(&check, None), shipped);
-        let beam = tile_error_params_with_offset(&check, Some(7));
-        assert_eq!(beam.pad, [1, 7, 0]);
-        assert_eq!(
-            GpuTileErrorParams {
-                pad: [0; 3],
-                ..beam
-            },
-            shipped,
-            "a beam part changes nothing but the pad words"
-        );
-    }
-}
+mod tests;

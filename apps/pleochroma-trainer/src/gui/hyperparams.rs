@@ -10,7 +10,7 @@
 //! expose the floor in the form, add one field to [`HyperInput`] plus the matching Slint
 //! binding and extend [`TrainerCommand::SetHyperparams`] the same way `learning_rate` flows.
 
-use crate::trainer_worker::{TrainerCommand, runner::MAX_WORKERS};
+use crate::{runner::MAX_WORKERS, trainer_worker::TrainerCommand};
 
 /// PPO clip kept when no valid snapshot value is known.
 const DEFAULT_CLIP: f32 = 0.2;

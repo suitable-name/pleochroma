@@ -9,11 +9,16 @@
 //! loop a viewer connection uses (`crate::serve::serve_requests`), `PING` → `PONG`
 //! included. `--slots K` opens K such connections (one request stream each); every slot
 //! reconnects forever with jittered exponential backoff (1 s doubling to 60 s, reset
-//! after every successful registration).
+//! only after a session that stayed up longer than 60 s, so a coordinator that registers a
+//! worker and closes at once is not redialled every second).
 //!
-//! `--token GW1-...` first claims a WORKER enrollment token over the coordinator's
-//! worker enrollment listener (default: worker port + 1, 7881) and stores the bundle in
-//! `--cert-dir`.
+//! A `GW1-...` token given by `--token -` (standard input) or `--token-file <path>` first
+//! claims a WORKER enrollment token over the coordinator's worker enrollment listener (default: worker port + 1, 7881) and stores the bundle in
+//! `--cert-dir`. Every listed coordinator address is tried at once (the first to answer
+//! with the pinned certificate wins), like the window's Connect.
+//!
+//! A slot thread that panics is logged and started again; the supervisor names the threads
+//! `join-slot-N`.
 //!
 //! `JoinArgs::coordinator` may list up to three addresses separated by commas (a coordinator
 //! with several network adapters): each slot starts at a different one and moves to the next
@@ -22,6 +27,7 @@
 //! Two ways in: [`run`] blocks until Ctrl-C or SIGTERM (the headless command), and [`start`]
 //! returns a [`JoinHandle`] the window starts and stops.
 
+mod classify;
 mod handle;
 mod session;
 
@@ -31,11 +37,19 @@ pub use session::{
     bundle_role, join_once,
 };
 
-use crate::cli::{ComputeMode, JoinArgs};
-use handle::Shared;
+#[cfg(feature = "gui")]
+pub(crate) use session::bundle_role_with;
+
+use crate::{
+    blocks::thread_start::spawn_named,
+    cli::{ComputeMode, JoinArgs},
+};
+use handle::{FinishGuard, Shared};
 use pleochroma::renderer::gpu_backend::GpuBackend;
 use pleochroma_net::messages::PeerRole;
 use std::{
+    io,
+    net::{SocketAddr, ToSocketAddrs},
     path::Path,
     sync::{
         Arc,
@@ -49,6 +63,15 @@ use std::{
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 /// The longest reconnect delay (before jitter).
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// A session that stayed up longer than this was a working connection: only then does the
+/// reconnect delay start over (see [`Backoff::after_session`]).
+pub const SESSION_STABLE: Duration = BACKOFF_MAX;
+
+/// How soon a slot thread that panicked or could not be started is started again.
+const SLOT_RESTART_DELAY: Duration = Duration::from_secs(1);
+
+/// How often the supervisor looks at its slot threads.
+const SUPERVISE_POLL: Duration = Duration::from_millis(100);
 
 /// How long a stop waits for the slot threads before giving up on them (a render in flight
 /// ends when its socket write fails; the process may exit with the thread still running).
@@ -81,9 +104,9 @@ pub fn run(args: &JoinArgs) -> Result<(), String> {
     }) {
         tracing::warn!("could not install the Ctrl-C / SIGTERM handler ({e}); stop with kill");
     }
-    let result = run_shared(args, &shared);
-    shared.finished.store(true, Ordering::Relaxed);
-    result
+    // Sets `finished` also when `run_shared` panics.
+    let _finished = FinishGuard::new(Arc::clone(&shared));
+    run_shared(args, &shared)
 }
 
 /// Starts a join in the background and returns the handle to watch and stop it.
@@ -95,15 +118,7 @@ pub fn run(args: &JoinArgs) -> Result<(), String> {
 pub fn start(args: &JoinArgs) -> JoinHandle {
     let shared = Arc::new(Shared::new(args.slots));
     let (args, for_thread) = (args.clone(), Arc::clone(&shared));
-    let spawned = thread::Builder::new()
-        .name("join".to_owned())
-        .spawn(move || {
-            if let Err(e) = run_shared(&args, &for_thread) {
-                tracing::warn!("pleochroma-worker join: {e}");
-                for_thread.set_error(e);
-            }
-            for_thread.finished.store(true, Ordering::Relaxed);
-        });
+    let spawned = spawn_named("join", move || run_on_thread(&args, &for_thread));
     if let Err(e) = spawned {
         tracing::warn!("pleochroma-worker join: could not start its thread: {e}");
         shared.set_error(
@@ -112,6 +127,16 @@ pub fn start(args: &JoinArgs) -> JoinHandle {
         shared.finished.store(true, Ordering::Relaxed);
     }
     JoinHandle { shared }
+}
+
+/// The body of [`start`]'s thread: [`run_shared`], with a problem shown in the status and
+/// `finished` set afterwards, also when the body panics.
+fn run_on_thread(args: &JoinArgs, shared: &Arc<Shared>) {
+    let _finished = FinishGuard::new(Arc::clone(shared));
+    if let Err(e) = run_shared(args, shared) {
+        tracing::warn!("pleochroma-worker join: {e}");
+        shared.set_error(e);
+    }
 }
 
 /// What is wrong with the certificate folder `cert_dir`, in plain words for the window, or
@@ -132,48 +157,132 @@ pub fn bundle_problem(cert_dir: &Path) -> Option<String> {
 /// The body of [`run`] and of [`start`]'s thread: prepare, run the slots, wait for them.
 fn run_shared(args: &JoinArgs, shared: &Arc<Shared>) -> Result<(), String> {
     let prepared = prepare(args)?;
+    shared.set_adapter(prepared.setup.gpu.adapter_label());
     if shared.stopping() {
         return Ok(());
     }
     // Builds the kernels in the background (log lines only), so the first chunk does not wait for
     // a compile; its `PREPARING` tells the coordinator in the meantime.
+    // This join's own warm-up state, given to its slot threads through a book: the emitter that
+    // serves a chunk on a slot thread tells the coordinator `PREPARING` from it.
+    let tracker = crate::serve::warmup::Tracker::new();
+    let book = crate::control::renders::RenderBook::new(Arc::clone(&tracker));
     let warm = if args.compute_mode == ComputeMode::OnlyCpu {
         None
     } else {
-        crate::serve::warmup::start(Arc::clone(&prepared.setup.gpu), "join")
+        crate::serve::warmup::start_in(&tracker, Arc::clone(&prepared.setup.gpu), "join")
     };
-    let threads: Vec<_> = (0..shared.slots.len())
-        .map(|index| {
-            let targets = prepared.targets.clone();
-            let setup = Arc::clone(&prepared.setup);
-            let shared = Arc::clone(shared);
-            thread::spawn(move || run_slot(index, &targets, &setup, &shared))
+    let start_slot = |index: usize| {
+        let targets = prepared.targets.clone();
+        let setup = Arc::clone(&prepared.setup);
+        let shared = Arc::clone(shared);
+        let book = Arc::clone(&book);
+        spawn_named(&format!("join-slot-{index}"), move || {
+            let _bound = book.bind_thread();
+            run_slot(index, &targets, &setup, &shared);
         })
-        .collect();
-    wait_for_slots(threads, shared);
+    };
+    supervise_slots(
+        shared.slots.len(),
+        start_slot,
+        shared,
+        (SLOT_RESTART_DELAY, STOP_GRACE),
+    );
     if let Some(warm) = warm {
         warm.cancel();
     }
     Ok(())
 }
 
-/// Waits for the slot threads. After a stop it gives them [`STOP_GRACE`] and then lets go.
-fn wait_for_slots(threads: Vec<thread::JoinHandle<()>>, shared: &Shared) {
+/// What the supervisor does with one slot thread at one look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotStep {
+    /// Still running: leave it.
+    Wait,
+    /// Ended and the join is stopping: collect it, do not start it again.
+    Reap,
+    /// Ended while the join runs on (a panic, or a thread that never started): collect it and
+    /// start the slot again.
+    Restart,
+}
+
+/// The one rule of the supervisor: a slot thread that ended is started again unless the join
+/// is stopping.
+const fn slot_step(running: bool, stopping: bool) -> SlotStep {
+    match (running, stopping) {
+        (true, _) => SlotStep::Wait,
+        (false, true) => SlotStep::Reap,
+        (false, false) => SlotStep::Restart,
+    }
+}
+
+/// The supervisor: keeps `count` slot threads running, started by `start`, until a stop.
+///
+/// A slot thread that ends while the join runs on (it panicked) is logged, shown as waiting
+/// in the window, and started again after `restart_delay`; a thread the system refused to
+/// start is tried again the same way. After a stop it gives the threads `stop_grace`
+/// ([`STOP_GRACE`] in the join) and then lets go. `timing` is `(restart_delay, stop_grace)`.
+fn supervise_slots<S>(
+    count: usize,
+    start: S,
+    shared: &Shared,
+    (restart_delay, stop_grace): (Duration, Duration),
+) where
+    S: Fn(usize) -> io::Result<thread::JoinHandle<()>>,
+{
+    let mut threads: Vec<Option<thread::JoinHandle<()>>> = (0..count).map(|_| None).collect();
+    // When each slot is to be (re)started; every slot starts at the first look.
+    let mut start_at: Vec<Option<Instant>> = vec![Some(Instant::now()); count];
     let mut stop_seen: Option<Instant> = None;
-    while !threads.iter().all(thread::JoinHandle::is_finished) {
-        if shared.stopping() {
+    loop {
+        let stopping = shared.stopping();
+        let mut alive = false;
+        for (index, (thread_slot, due)) in threads.iter_mut().zip(start_at.iter_mut()).enumerate() {
+            if let Some(handle) = thread_slot.take() {
+                match slot_step(!handle.is_finished(), stopping) {
+                    SlotStep::Wait => *thread_slot = Some(handle),
+                    SlotStep::Reap | SlotStep::Restart => {
+                        if handle.join().is_err() {
+                            tracing::error!(
+                                "pleochroma-worker join: slot {index}: its thread panicked"
+                            );
+                            shared.slots[index].waiting();
+                            shared.set_error("A connection of this computer stopped unexpectedly. It starts again.");
+                        }
+                        if !stopping {
+                            *due = Some(Instant::now() + restart_delay);
+                        }
+                    }
+                }
+            }
+            if stopping {
+                *due = None;
+            } else if thread_slot.is_none() && due.is_some_and(|at| Instant::now() >= at) {
+                *due = None;
+                match start(index) {
+                    Ok(handle) => *thread_slot = Some(handle),
+                    Err(e) => {
+                        tracing::warn!(
+                            "pleochroma-worker join: slot {index}: could not start its thread: {e}"
+                        );
+                        shared.slots[index].waiting();
+                        *due = Some(Instant::now() + restart_delay);
+                    }
+                }
+            }
+            alive |= thread_slot.is_some() || due.is_some();
+        }
+        if !alive {
+            return;
+        }
+        if stopping {
             let since = *stop_seen.get_or_insert_with(Instant::now);
-            if since.elapsed() > STOP_GRACE {
+            if since.elapsed() > stop_grace {
                 tracing::warn!("pleochroma-worker join: a slot did not end in time; leaving it");
                 return;
             }
         }
-        thread::sleep(Duration::from_millis(100));
-    }
-    for slot in threads {
-        if slot.join().is_err() {
-            tracing::error!("pleochroma-worker join: a slot thread panicked");
-        }
+        thread::sleep(SUPERVISE_POLL);
     }
 }
 
@@ -185,30 +294,25 @@ fn prepare(args: &JoinArgs) -> Result<Prepared, String> {
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .collect();
-    let Some(first) = addresses.first() else {
+    if addresses.is_empty() {
         return Err(format!(
             "coordinator address {:?} must be host:port",
             args.coordinator
         ));
-    };
-    if let Some(token) = &args.token {
-        let enroll_addr = args
-            .enroll_addr
-            .as_ref()
-            .map_or_else(|| default_enroll_addr(first), |addr| Ok(addr.clone()))?;
-        let bundle = pleochroma_net::enroll::claim(token, &enroll_addr)
-            .map_err(|e| format!("claiming the worker token at {enroll_addr}: {e}"))?;
-        crate::enroll_client::write_bundle(&args.cert_dir, &bundle)?;
-        tracing::info!(
-            "pleochroma-worker join: claimed a worker certificate into {}",
-            args.cert_dir.display()
-        );
     }
-    check_worker_bundle(&args.cert_dir)?;
-    let targets = addresses
-        .iter()
-        .map(|address| JoinTarget::from_bundle(address, &args.cert_dir).map(Arc::new))
-        .collect::<Result<Vec<_>, _>>()?;
+    let claimed = if let Some(token) = &args.token {
+        let enroll_addrs = enroll_addresses(&addresses, args.enroll_addr.as_deref())?;
+        crate::enroll_client::check_bundle_folder(&args.cert_dir).map_err(|e| {
+            format!(
+                "--cert-dir {}: {e}. The token is not used.",
+                args.cert_dir.display()
+            )
+        })?;
+        Some(claim_at_any(token, &enroll_addrs)?)
+    } else {
+        None
+    };
+    let targets = session::prepare_targets(&args.cert_dir, &addresses, claimed.as_ref())?;
 
     // Acquired once; a device lost later is re-acquired by the backend itself (cool-down
     // and hourly attempt budget in `pleochroma::renderer::gpu_backend`), and every
@@ -225,31 +329,35 @@ fn prepare(args: &JoinArgs) -> Result<Prepared, String> {
     if args.compute_mode == ComputeMode::Hybrid && gpu.adapter_label().is_some() {
         crate::render_core::hybrid::calibrate_now(
             &gpu,
-            &probe_scene(),
+            &crate::render_core::hybrid::probe_scene(),
             args.threads,
             args.compute_mode,
         );
     }
     // HDR maps are cached next to the certificate bundle (or where
     // PLEOCHROMA_ASSET_CACHE_DIR says); without a cache this worker takes no HDR jobs.
-    let assets = crate::assets::open_configured(&args.cert_dir);
+    let assets = crate::assets::open_configured(None, &args.cert_dir);
     // The start-up baseline: the HELLO recomputes its backend from `gpu` per connection.
     let capability = pleochroma_net::messages::RenderCapability {
         hdr: assets.is_some(),
         ..crate::serve::local_render_capability(&gpu, args.threads)
     };
     tracing::info!(
-        "pleochroma-worker join: protocol v{}, joining {} with {} slot(s) as {:?} (HDR environments: {})",
+        "pleochroma-worker join: protocol v{}, joining {} with {} slot(s) as {:?} (HDR maps: {})",
         pleochroma_net::messages::PROTOCOL_VERSION,
         args.coordinator,
         args.slots,
         capability.backend,
         if capability.hdr { "yes" } else { "no" }
     );
+    // One batch setting for every slot: with a usable GPU, the one stream hub the forwarded
+    // preview batches run on.
+    let batch = crate::serve::stream_hub::BatchSetup::build(&gpu, args.compute_mode, true);
     let setup = Arc::new(WorkerSetup {
         gpu,
         threads: args.threads,
         compute_mode: args.compute_mode,
+        batch,
         capability,
         assets,
         payload: args.payload_encoding,
@@ -257,64 +365,71 @@ fn prepare(args: &JoinArgs) -> Result<Prepared, String> {
     Ok(Prepared { targets, setup })
 }
 
-/// The scene for [`crate::render_core::hybrid::calibrate_now`]'s start-up probe. It is a real
-/// traceable scene, so the probe measures genuine per-dispatch overhead. Its resolution and
-/// estimator (`Estimator::APP_DEFAULT`) select the calibration key the apps' scenes hit; the
-/// material, geometry and lighting are arbitrary.
-fn probe_scene() -> pleochroma_net::SceneState {
-    use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{materials::GemMaterial, raytracer::LightingPreset},
-    };
-    pleochroma_net::SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 512,
-        height: 512,
-        yaw: 0.4,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::APP_DEFAULT,
-        pitch: 0.3,
-        distance: 3.0,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        exposure: 1.0,
-        max_bounces: 4,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment: pleochroma_net::scene::SceneEnvironment::Studio,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
+/// The enrolment address of every coordinator address in `addresses`: the explicit
+/// `--enroll-addr` alone when given, else each address's default ([`default_enroll_addr`]).
+///
+/// # Errors
+///
+/// A human-readable message if an address isn't `host:port`.
+fn enroll_addresses(addresses: &[&str], explicit: Option<&str>) -> Result<Vec<String>, String> {
+    if let Some(addr) = explicit {
+        return Ok(vec![addr.to_owned()]);
     }
+    let mut out: Vec<String> = Vec::new();
+    for address in addresses {
+        let enroll = default_enroll_addr(address)?;
+        if !out.contains(&enroll) {
+            out.push(enroll);
+        }
+    }
+    Ok(out)
 }
 
-/// Refuses a bundle whose certificate is not a WORKER certificate, with the fix.
-fn check_worker_bundle(cert_dir: &Path) -> Result<(), String> {
-    match bundle_role(cert_dir).map_err(|e| format!("--cert-dir {}: {e}", cert_dir.display()))? {
-        PeerRole::Worker => Ok(()),
-        PeerRole::Viewer => Err(format!(
-            "--cert-dir {}: this is a VIEWER certificate -- `join` needs a worker certificate (`cert issue-client \
-             --role worker` on the coordinator, or `join --token` with a `cert issue-token --role worker` token)",
-            cert_dir.display()
-        )),
-        PeerRole::Monitor | PeerRole::Admin => Err(format!(
-            "--cert-dir {}: this is a MONITOR or ADMIN certificate -- `join` needs a worker certificate (`cert \
-             issue-client --role worker` on the coordinator, or `join --token` with a `cert issue-token --role \
-             worker` token)",
-            cert_dir.display()
-        )),
+/// Every socket address the `host:port` texts in `enroll_addrs` resolve to, without repeats.
+///
+/// # Errors
+///
+/// A human-readable message when none of them resolves.
+fn resolve_enroll_addrs(enroll_addrs: &[String]) -> Result<Vec<SocketAddr>, String> {
+    let mut resolved: Vec<SocketAddr> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    for text in enroll_addrs {
+        match text.to_socket_addrs() {
+            Ok(found) => {
+                for addr in found {
+                    if !resolved.contains(&addr) {
+                        resolved.push(addr);
+                    }
+                }
+            }
+            Err(e) => problems.push(format!("{text}: {e}")),
+        }
     }
+    if resolved.is_empty() {
+        return Err(format!(
+            "no enrollment address could be resolved ({})",
+            problems.join("; ")
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Claims `token` at every enrolment address at once: the first to answer with the pinned
+/// certificate wins, so an unreachable first address does not fail the enrolment (the same
+/// call as the window's Connect).
+fn claim_at_any(
+    token: &str,
+    enroll_addrs: &[String],
+) -> Result<pleochroma_net::enroll::ClaimedBundle, String> {
+    let sockets = resolve_enroll_addrs(enroll_addrs)?;
+    pleochroma_net::enroll::claim_any(token, &sockets)
+        .map(|outcome| outcome.bundle)
+        .map_err(|e| {
+            format!(
+                "claiming the worker token at {}: {e}",
+                enroll_addrs.join(", ")
+            )
+        })
 }
 
 /// The worker enrollment listener's default address: the coordinator host, one port
@@ -345,9 +460,12 @@ fn run_slot(index: usize, targets: &[Arc<JoinTarget>], setup: &WorkerSetup, shar
     while !shared.stopping() {
         let target = &targets[which];
         slot_state.connecting();
+        let attempt_started = Instant::now();
         match session::join_once_observed(target, setup, Some(slot_state)) {
             Ok(session) => {
-                backoff.reset();
+                // Only a session that stayed up counts as success: a coordinator that
+                // registers the worker and closes at once keeps the delay growing.
+                backoff.after_session(attempt_started.elapsed());
                 match session.ended {
                     Ok(()) => {
                         tracing::info!(
@@ -411,9 +529,17 @@ impl Backoff {
         Self { next: BACKOFF_MIN }
     }
 
-    /// Back to [`BACKOFF_MIN`] (after a successful registration).
+    /// Back to [`BACKOFF_MIN`].
     pub const fn reset(&mut self) {
         self.next = BACKOFF_MIN;
+    }
+
+    /// Notes that a registered session lasted `lasted`: only one that stayed up longer than
+    /// [`SESSION_STABLE`] starts the delay over, any shorter one leaves it growing.
+    pub fn after_session(&mut self, lasted: Duration) {
+        if lasted > SESSION_STABLE {
+            self.reset();
+        }
     }
 
     /// The next delay (jittered), doubling the base for the one after.
@@ -442,8 +568,13 @@ fn random_unit() -> f64 {
 }
 
 #[cfg(test)]
+mod source_tests;
+#[cfg(test)]
 mod tests {
+    mod certificate;
+
     use super::*;
+    use crate::test_support::TempDir;
 
     #[test]
     fn backoff_doubles_to_the_cap_with_jitter_and_resets() {
@@ -463,19 +594,159 @@ mod tests {
         assert_eq!(backoff.next, BACKOFF_MIN);
     }
 
+    /// Only a session that stayed up longer than `SESSION_STABLE` starts the delay
+    /// over; a coordinator that registers and closes at once keeps it growing.
+    #[test]
+    fn a_session_that_closed_at_once_does_not_reset_the_backoff() {
+        let mut backoff = Backoff::new();
+        for _ in 0..4 {
+            let _ = backoff.next_delay();
+        }
+        let grown = backoff.next;
+        assert!(grown > BACKOFF_MIN);
+        backoff.after_session(Duration::from_millis(300));
+        assert_eq!(
+            backoff.next, grown,
+            "a short session leaves the delay growing"
+        );
+        backoff.after_session(SESSION_STABLE);
+        assert_eq!(
+            backoff.next, grown,
+            "exactly the threshold is not longer than it"
+        );
+        backoff.after_session(SESSION_STABLE + Duration::from_secs(1));
+        assert_eq!(
+            backoff.next, BACKOFF_MIN,
+            "a session that stayed up resets it"
+        );
+    }
+
     #[test]
     fn a_folder_without_a_certificate_has_a_plain_problem() {
-        let missing = std::env::temp_dir().join("pleochroma-join-no-such-folder");
-        let problem = bundle_problem(&missing).expect("a problem");
+        let folder = TempDir::new("join-no-certificate");
+        let problem = bundle_problem(&folder.join("missing")).expect("a problem");
         assert!(problem.contains("Add a render computer"), "{problem}");
         assert!(!problem.contains("--cert-dir"), "{problem}");
     }
 
+    /// A token is claimed at the enrolment address of every listed coordinator
+    /// address, not only the first; an explicit `--enroll-addr` stands alone.
+    #[test]
+    fn a_token_is_claimed_at_every_listed_coordinator_address() {
+        assert_eq!(
+            enroll_addresses(&["10.0.0.5:7880", "coord.lan:7880", "10.0.0.5:7880"], None).unwrap(),
+            ["10.0.0.5:7881", "coord.lan:7881"],
+            "one enrolment address per coordinator address, repeats dropped"
+        );
+        assert_eq!(
+            enroll_addresses(&["10.0.0.5:7880", "coord.lan:7880"], Some("other:9000")).unwrap(),
+            ["other:9000"]
+        );
+        assert!(enroll_addresses(&["10.0.0.5:7880", "no-port"], None).is_err());
+    }
+
+    /// An address that does not resolve does not fail the claim while another does.
+    #[test]
+    fn an_unresolvable_enrolment_address_is_skipped_while_another_resolves() {
+        let resolved = resolve_enroll_addrs(&[
+            "no-such-host.invalid:7881".to_owned(),
+            "127.0.0.1:7881".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(resolved, ["127.0.0.1:7881".parse::<SocketAddr>().unwrap()]);
+        assert!(resolve_enroll_addrs(&["no-such-host.invalid:7881".to_owned()]).is_err());
+    }
+
+    /// The supervisor decides by one rule.
+    #[test]
+    fn a_slot_thread_that_ended_is_restarted_unless_the_join_is_stopping() {
+        assert_eq!(slot_step(true, false), SlotStep::Wait);
+        assert_eq!(slot_step(true, true), SlotStep::Wait);
+        assert_eq!(slot_step(false, false), SlotStep::Restart);
+        assert_eq!(slot_step(false, true), SlotStep::Reap);
+    }
+
+    /// A slot thread that panics is logged and started again, under its own name; the
+    /// supervisor ends once a stop is requested and the threads ended.
+    #[test]
+    fn a_panicking_slot_thread_is_started_again() {
+        let shared = Arc::new(Shared::new(1));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<(usize, Option<String>)>();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let for_start = (Arc::clone(&shared), Arc::clone(&starts));
+        let start = move |index: usize| {
+            let (shared, starts) = (Arc::clone(&for_start.0), Arc::clone(&for_start.1));
+            let started_tx = started_tx.clone();
+            spawn_named(&format!("join-slot-{index}"), move || {
+                let attempt = starts.fetch_add(1, Ordering::SeqCst);
+                let name = thread::current().name().map(str::to_owned);
+                started_tx.send((attempt, name)).ok();
+                if attempt == 0 {
+                    std::panic::resume_unwind(Box::new("slot failed"));
+                }
+                while !shared.stopping() {
+                    thread::yield_now();
+                }
+            })
+        };
+        let for_supervisor = Arc::clone(&shared);
+        let supervisor = spawn_named("test-join-supervisor", move || {
+            supervise_slots(1, start, &for_supervisor, (Duration::ZERO, STOP_GRACE));
+        })
+        .expect("the system starts the thread");
+        let (first, first_name) = started_rx.recv().expect("the first start");
+        let (second, second_name) = started_rx.recv().expect("the restart");
+        assert_eq!((first, second), (0, 1));
+        assert_eq!(first_name.as_deref(), Some("join-slot-0"));
+        assert_eq!(second_name.as_deref(), Some("join-slot-0"));
+        assert_ne!(
+            shared.status().error,
+            "",
+            "the window is told about the stopped connection"
+        );
+        shared.request_stop();
+        supervisor
+            .join()
+            .expect("the supervisor ends after the stop");
+    }
+
+    /// A thread the system refuses to start is tried again, not given up on.
+    #[test]
+    fn a_slot_thread_the_system_refused_is_tried_again() {
+        use crate::blocks::thread_start::{RefusingThreads, ThreadStarter};
+        let shared = Arc::new(Shared::new(1));
+        let refusing = Arc::new(RefusingThreads::first(2));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let start = {
+            let (shared, refusing) = (Arc::clone(&shared), Arc::clone(&refusing));
+            move |index: usize| {
+                let (shared, tx) = (Arc::clone(&shared), tx.clone());
+                refusing.start(&format!("join-slot-{index}"), move || {
+                    tx.send(()).ok();
+                    while !shared.stopping() {
+                        thread::yield_now();
+                    }
+                })
+            }
+        };
+        let for_supervisor = Arc::clone(&shared);
+        let supervisor = spawn_named("test-join-supervisor", move || {
+            supervise_slots(1, start, &for_supervisor, (Duration::ZERO, STOP_GRACE));
+        })
+        .expect("the system starts the thread");
+        rx.recv().expect("the third start runs the slot");
+        shared.request_stop();
+        supervisor
+            .join()
+            .expect("the supervisor ends after the stop");
+    }
+
     #[test]
     fn a_start_with_an_unreadable_folder_ends_with_the_problem_in_the_status() {
+        let folder = TempDir::new("join-unreadable");
         let args = JoinArgs {
             coordinator: "127.0.0.1:7880".to_owned(),
-            cert_dir: std::env::temp_dir().join("pleochroma-join-no-such-folder"),
+            cert_dir: folder.join("missing"),
             slots: 2,
             threads: 0,
             compute_mode: ComputeMode::OnlyCpu,
@@ -483,13 +754,10 @@ mod tests {
             enroll_addr: None,
             payload_encoding: pleochroma_net::messages::adaptive::PayloadChoice::Auto,
         };
-        let handle = start(&args);
-        for _ in 0..100 {
-            if handle.is_finished() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        // The thread body of `start`, run here to its end: no waiting on a clock.
+        let shared = Arc::new(Shared::new(args.slots));
+        run_on_thread(&args, &shared);
+        let handle = JoinHandle { shared };
         let status = handle.status();
         assert!(handle.is_finished());
         assert_eq!(status.phase, JoinPhase::Stopped);

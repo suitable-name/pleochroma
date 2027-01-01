@@ -2,84 +2,82 @@
 //! a table, a chart and CSV (`ui/components/sweep_dialog.slint`, state in
 //! `ui/models/sweep.slint`).
 //!
-//! The sweep itself is `pleochroma_editor::sweep` (shared with the web app); this group is
-//! the desktop's glue around it:
+//! The sweep and the dialog (its form, rows, selection, lines, heat map and sentences) are
+//! `pleochroma_editor::sweep`, shared with the web app; this group is the desktop's glue around
+//! it:
 //!
-//! - [`form`] -- which tiers the combo offers, a tier's starting range, and what the three
-//!   number fields add up to. Slint-free.
-//! - [`state`] -- what the dialog remembers between callbacks (rows, selection, lines).
-//!   Slint-free.
-//! - [`run`] -- the worker thread and the handle the UI thread polls.
-//! - [`present`] -- the table rows, chart lines and sentences, and the pushes into
-//!   `SweepModel`.
-//! - this file -- the [`Controller`] that answers the model's callbacks.
-//!
-//! The dialog's Two Tiers mode (two tiers' angles over a grid, shown as a heat map) is the
-//! same arrangement in its own files: [`state2d`] (state and form), [`run2d`] (the worker
-//! thread), [`heatmap`] (the pixels), [`present2d`] (the texts and the pushes) and
-//! [`control2d`] (the [`Controller`]'s answers).
+//! - [`state`] -- the shared dialog states with the running jobs.
+//! - [`run`] and [`run2d`] -- the jobs the UI thread polls.
+//! - [`present`] and [`present2d`] -- the pushes into `SweepModel`.
+//! - [`follow`] -- what the dialog does when the design changes under it.
+//! - [`csv`] -- Save CSV of both modes.
+//! - this file -- the [`Controller`] that answers the model's callbacks, and [`control2d`],
+//!   its answers for the Two Tiers mode (two tiers' angles over a grid, shown as a heat map).
 //!
 //! A sweep solves every angle on a clone of the design, so the design is never touched while
 //! it runs; "Use this angle" is the one edit, a single undo step through
 //! `pleochroma_editor::sweep::apply_sweep_angle` (the tiers whose angles follow a relation
-//! follow in the same step). It is refused once the design has changed since the sweep
-//! started, because the rows no longer describe it.
+//! follow in the same step). It is refused while the open design is not one the rows
+//! describe.
 
 mod control2d;
-mod form;
-mod heatmap;
+mod csv;
+mod follow;
+#[cfg(any(test, feature = "ui-harness"))]
+mod harness;
+#[cfg(test)]
+mod layout_pins;
 mod present;
 mod present2d;
 mod run;
 mod run2d;
 mod state;
-mod state2d;
+#[cfg(test)]
+mod tests;
+
+pub(super) use follow::design_moved;
+#[cfg(feature = "ui-harness")]
+pub(super) use harness::{publish_sweep, publish_sweep_2d};
 
 use self::{
-    form::{Checked, Fields},
-    run::{Job, Poll, RunHandle},
-    state::Dialog,
-    state2d::TwoTier,
+    run::Job,
+    state::{OneTier, TwoTier},
 };
 use super::{relation_ui::refresh_with_followers, state::EditorState};
 use crate::{
     EditorModel, MainWindow, SweepModel,
     bridge::render_thread::RenderContext,
     gui::{
+        background::{JobPoll, PolledJob},
         library::clipboard::copy_to_clipboard_with_toast,
-        pickers::{PickerFilter, PickerKind, PickerRequest, pick},
-        render::render_hold::{self, HoldReason},
+        long_jobs::{self, JobSpec, JobTicket},
+        messages::MessageKind,
         show_toast,
         solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
     },
 };
-use pleochroma::optics::LightingPreset;
-use pleochroma_cut_core::CANONICAL_LIGHTING_PRESET;
+use pleochroma::optics::materials::GemMaterial;
 use pleochroma_editor::{
-    optimize_view::default_optimize_material_ri,
+    HistoryDesignId, ResultBasis,
+    long_jobs::LongJob,
     sweep::{
-        SweepMetric, SweepOptions, SweepOutcome, SweepPlan, apply_sweep_angle,
-        default_worker_count, sweep_csv,
+        CSV_COPIED, Checked, DESIGN_MOVED_ON, Fields, NO_CHANGE, NOTHING_TO_SWEEP, RowStep,
+        STOPPING, SWEEP_STOPPED_UNEXPECTEDLY, SweepMetric, SweepOptions, SweepOutcome, SweepPlan,
+        angle_used_text, apply_sweep_angle, check, csv_file_name, default_worker_count,
+        finished_status, open, retier, running_status, sweep_csv,
     },
 };
+use pleochroma_formats::asc::title_header;
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 /// How often the UI thread looks at a running sweep.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-/// What the dialog says when the design has no tier a sweep can vary.
-const NOTHING_TO_SWEEP: &str = "No tier of this design has an angle a sweep can vary. A table, \
-    a culet, a girdle and a tier whose angle follows a relation cannot be swept.";
-
-/// What "Use this angle" says once the design has moved on.
-const DESIGN_MOVED_ON: &str = "The design has changed since this sweep ran, so its rows no \
-    longer describe it. Run the sweep again.";
 
 /// Answers `SweepModel`'s callbacks.
 struct Controller {
@@ -88,7 +86,7 @@ struct Controller {
     render_ctx: Arc<Mutex<RenderContext>>,
     preview_state: Arc<SolidPreviewState>,
     solid_last_solved: SolidLastSolved,
-    dialog: RefCell<Dialog>,
+    dialog: RefCell<OneTier>,
     /// Polls a running sweep; stopped whenever none runs.
     timer: Timer,
     /// How many threads a sweep uses (the machine's, less one).
@@ -97,11 +95,18 @@ struct Controller {
     two: RefCell<TwoTier>,
     /// Polls a running two-tier sweep; stopped whenever none runs.
     timer_2d: Timer,
+    /// The design the dialog was opened on; another document closes it.
+    opened_on: RefCell<Option<HistoryDesignId>>,
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The dialog's controller, for [`open_two_tier_prefilled`] (the Tune view's Pair With).
-    static CONTROLLER: RefCell<Option<std::rc::Weak<Controller>>> = const { RefCell::new(None) };
+    static CONTROLLER: Option<std::rc::Weak<Controller>>, holds: |_| false;
+}
+
+/// The live dialog controller.
+fn controller() -> Option<Rc<Controller>> {
+    CONTROLLER.with(|slot| slot.as_ref().and_then(std::rc::Weak::upgrade))
 }
 
 /// Pair With (the Optimize tab's Tune view): opens the dialog in Two Tiers mode with `tier_a`
@@ -113,9 +118,7 @@ pub(in crate::gui::editor) fn open_two_tier_prefilled(
     tier_a: usize,
     tier_b: usize,
 ) {
-    let Some(controller) =
-        CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(std::rc::Weak::upgrade))
-    else {
+    let Some(controller) = controller() else {
         return;
     };
     let model = ui.global::<SweepModel>();
@@ -130,10 +133,7 @@ pub(in crate::gui::editor) fn open_two_tier_prefilled(
     }
     let (across, down) = {
         let dialog = controller.dialog.borrow();
-        (
-            dialog.tiers.iter().position(|&tier| tier == tier_a),
-            dialog.tiers.iter().position(|&tier| tier == tier_b),
-        )
+        (dialog.entry_of(tier_a), dialog.entry_of(tier_b))
     };
     let (Some(across), Some(down)) = (across, down) else {
         return;
@@ -142,8 +142,8 @@ pub(in crate::gui::editor) fn open_two_tier_prefilled(
         model.set_mode(1);
         controller.mode_changed();
     }
-    model.set_tier_index(i32::try_from(across).unwrap_or(0));
-    model.set_tier_b_index(i32::try_from(down).unwrap_or(0));
+    model.set_tier_index(across);
+    model.set_tier_b_index(down);
     controller.tier_a_changed();
     controller.tier_b_changed();
 }
@@ -164,14 +164,15 @@ pub(super) fn setup_sweep_callbacks(
         render_ctx: Arc::clone(render_ctx),
         preview_state: Arc::clone(preview_state),
         solid_last_solved: Arc::clone(solid_last_solved),
-        dialog: RefCell::new(Dialog::new()),
+        dialog: RefCell::new(OneTier::new()),
         timer: Timer::default(),
         workers: default_worker_count(),
         two: RefCell::new(TwoTier::new()),
         timer_2d: Timer::default(),
+        opened_on: RefCell::new(None),
     });
     let model = ui.global::<SweepModel>();
-    CONTROLLER.with(|slot| *slot.borrow_mut() = Some(Rc::downgrade(&controller)));
+    CONTROLLER.set(Some(Rc::downgrade(&controller)));
 
     let c = Rc::clone(&controller);
     model.on_open_dialog(move || c.open());
@@ -187,6 +188,8 @@ pub(super) fn setup_sweep_callbacks(
     model.on_cancel(move || c.cancel());
     let c = Rc::clone(&controller);
     model.on_select_row(move |row| c.select_row(row));
+    let c = Rc::clone(&controller);
+    model.on_step_row(move |code| c.step_row(code));
     let c = Rc::clone(&controller);
     model.on_toggle_series(move |series| c.toggle_series(series));
     let c = Rc::clone(&controller);
@@ -267,19 +270,24 @@ impl Controller {
         if model.get_dialog_open() {
             return;
         }
+        if !crate::gui::editor::drain_pending_edits(&ui) {
+            return;
+        }
         let selected = usize::try_from(ui.global::<EditorModel>().get_selected_tier_index()).ok();
         let tilt_average = model.get_tilt_average();
         let opening = {
             let st = self.editor.borrow();
-            form::open(&st.design, selected, tilt_average, self.workers)
+            open(&st.design, selected, tilt_average, self.workers)
         };
         let Some(opening) = opening else {
-            show_toast(&ui, NOTHING_TO_SWEEP, "info");
+            show_toast(&ui, NOTHING_TO_SWEEP, MessageKind::Info);
             return;
         };
+        *self.opened_on.borrow_mut() = Some(self.editor.borrow().current_design_id());
+        self.end_job(&ui);
         {
             let mut dialog = self.dialog.borrow_mut();
-            dialog.tiers = opening.choices.iter().map(|choice| choice.tier).collect();
+            dialog.list(opening.choices.clone());
             dialog.run = None;
             dialog.clear_results();
         }
@@ -289,12 +297,29 @@ impl Controller {
         push_fields(&ui, &opening.fields);
         model.set_notice_text(opening.notice.into());
         push_check(&ui, &opening.checked);
-        model.set_running(false);
         model.set_progress(0.0);
-        model.set_status_text("".into());
-        present::push_results(&ui, &self.dialog.borrow());
+        self.say(&ui, String::new());
+        present::push_results(&ui, &self.dialog.borrow(), false);
         self.reset_two_tier(&ui);
         model.set_dialog_open(true);
+    }
+
+    /// Keeps `text` as the One Tier status line and shows the line of the mode on screen.
+    fn say(&self, ui: &MainWindow, text: String) {
+        self.dialog.borrow_mut().status = text;
+        present::push_status(ui, &self.dialog.borrow(), &self.two.borrow());
+    }
+
+    /// Whether there are rows and the open design is not one they describe.
+    fn rows_are_old(&self) -> bool {
+        let now = self.editor.borrow().current_design_id();
+        self.dialog.borrow().is_old(&now)
+    }
+
+    /// Whether there are cells and the open design is not one they describe.
+    fn cells_are_old(&self) -> bool {
+        let now = self.editor.borrow().current_design_id();
+        self.two.borrow().is_old(&now)
     }
 
     /// Closes the dialog; a sweep still running is stopped and its rows are dropped.
@@ -309,18 +334,17 @@ impl Controller {
             dialog.run = None;
             dialog.clear_results();
         }
-        present::push_results(&ui, &self.dialog.borrow());
+        self.end_job(&ui);
+        *self.opened_on.borrow_mut() = None;
+        present::push_results(&ui, &self.dialog.borrow(), false);
         self.reset_two_tier(&ui);
-        let model = ui.global::<SweepModel>();
-        model.set_running(false);
-        model.set_dialog_open(false);
+        ui.global::<SweepModel>().set_dialog_open(false);
     }
 
     /// The tier the combo has chosen and the form's three fields and tilt choice.
     fn read_form(&self, ui: &MainWindow) -> Option<(usize, Fields, bool)> {
         let model = ui.global::<SweepModel>();
-        let index = usize::try_from(model.get_tier_index()).ok()?;
-        let tier = *self.dialog.borrow().tiers.get(index)?;
+        let tier = self.dialog.borrow().tier_at(model.get_tier_index())?;
         let fields = Fields {
             from: model.get_from_text().to_string(),
             to: model.get_to_text().to_string(),
@@ -339,7 +363,7 @@ impl Controller {
         };
         let checked = {
             let st = self.editor.borrow();
-            form::check(&st.design, tier, &fields, tilt_average, self.workers)
+            check(&st.design, tier, &fields, tilt_average, self.workers)
         };
         push_check(&ui, &checked);
     }
@@ -354,7 +378,7 @@ impl Controller {
         };
         let range = {
             let st = self.editor.borrow();
-            form::retier(&st.design, tier, tilt_average, self.workers)
+            retier(&st.design, tier, tilt_average, self.workers)
         };
         if let Some((fields, checked)) = range {
             push_fields(&ui, &fields);
@@ -362,35 +386,23 @@ impl Controller {
         }
     }
 
+    /// What a sweep of either mode reads from the window: the materials and the options.
+    fn reads(&self, tilt_average: bool) -> (Arc<Vec<GemMaterial>>, SweepOptions) {
+        let options = SweepOptions {
+            tilt_average,
+            workers: self.workers,
+        };
+        (RenderContext::custom_catalog(&self.render_ctx), options)
+    }
+
     /// Everything a sweep of `plan` reads, taken from the design now.
-    fn job(
-        &self,
-        st: &EditorState,
-        plan: SweepPlan,
-        tilt_average: bool,
-        lighting: LightingPreset,
-    ) -> Job {
-        let custom_materials = self
-            .render_ctx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .custom_materials
-            .as_ref()
-            .clone();
-        // A design that names no material is scored at its own refractive index, not as
-        // diamond -- the same defaulting Optimize does.
-        let mut material = st.design.material.clone();
-        let _ = default_optimize_material_ri(&st.design, &mut material, &custom_materials);
+    fn job(&self, st: &EditorState, plan: SweepPlan, tilt_average: bool) -> Job {
+        let (custom_materials, options) = self.reads(tilt_average);
         Job {
             design: st.design.clone(),
             plan,
-            material,
             custom_materials,
-            lighting,
-            options: SweepOptions {
-                tilt_average,
-                workers: self.workers,
-            },
+            options,
         }
     }
 
@@ -402,51 +414,78 @@ impl Controller {
         if self.dialog.borrow().run.is_some() {
             return;
         }
+        if !crate::gui::editor::drain_pending_edits(&ui) {
+            return;
+        }
         let Some((tier, fields, tilt_average)) = self.read_form(&ui) else {
             return;
         };
-        // Rated under the grading tray like Optimize and Retarget, whatever lighting the
-        // viewport shows, so a sweep row and an Optimize candidate compare directly.
-        let lighting = CANONICAL_LIGHTING_PRESET;
         let prepared = {
             let st = self.editor.borrow();
-            match form::check(&st.design, tier, &fields, tilt_average, self.workers) {
+            match check(&st.design, tier, &fields, tilt_average, self.workers) {
                 Checked::Ready { plan, .. } => Ok((
-                    self.job(&st, plan, tilt_average, lighting),
-                    st.current_generation(),
+                    self.job(&st, plan, tilt_average),
+                    ResultBasis::of(&st.session),
                 )),
                 Checked::Refused(message) => Err(message),
             }
         };
         match prepared {
-            Ok((job, generation)) => self.begin(&ui, job, generation),
-            Err(message) => show_toast(&ui, &message, "error"),
+            Ok((job, basis)) => self.begin(&ui, job, basis),
+            Err(message) => show_toast(&ui, &message, MessageKind::Error),
         }
     }
 
-    /// Starts `job` and shows the dialog as running.
-    fn begin(self: &Rc<Self>, ui: &MainWindow, job: Job, generation: u64) {
+    /// The job of a sweep of either mode, on the status strip with its Cancel; `None` (and the
+    /// refusal told) while a running job stands in its way.
+    fn begin_job(self: &Rc<Self>, ui: &MainWindow) -> Option<JobTicket> {
+        let weak = Rc::downgrade(self);
+        let cancel = Box::new(move || {
+            if let Some(controller) = weak.upgrade() {
+                controller.cancel();
+            }
+        });
+        long_jobs::begin_or_tell(
+            ui,
+            JobSpec::with_chip(LongJob::AngleSweep, "Angle Sweep", cancel),
+        )
+    }
+
+    /// Ends the One Tier sweep's job: its chip, its hold of the picture and the running flag.
+    fn end_job(&self, ui: &MainWindow) {
+        let ticket = self.dialog.borrow_mut().ticket.take();
+        if let Some(ticket) = ticket {
+            ticket.finish(ui);
+        }
+    }
+
+    /// Starts `job` and shows the dialog as running; `basis` is the design it reads.
+    fn begin(self: &Rc<Self>, ui: &MainWindow, job: Job, basis: ResultBasis) {
+        // No sweep of this mode runs here, so a job left over from one has ended.
+        self.end_job(ui);
+        let Some(ticket) = self.begin_job(ui) else {
+            return;
+        };
         let total = job.plan.angles.len();
         let handle = match run::start(job) {
             Ok(handle) => handle,
             Err(message) => {
-                show_toast(ui, &message, "error");
+                ticket.finish(ui);
+                show_toast(ui, &message, MessageKind::Error);
                 return;
             }
         };
         {
             let mut dialog = self.dialog.borrow_mut();
             dialog.clear_results();
-            dialog.generation = generation;
+            dialog.basis = Some(basis);
             dialog.run = Some(handle);
+            dialog.ticket = Some(ticket);
         }
-        // The live render waits for the sweep; every way it ends lets go of it again.
-        render_hold::begin(ui, &self.render_ctx, HoldReason::AngleSweep);
         let model = ui.global::<SweepModel>();
-        model.set_running(true);
         model.set_progress(0.0);
-        model.set_status_text(present::running_status(0, total).into());
-        present::push_results(ui, &self.dialog.borrow());
+        self.say(ui, running_status(0, total));
+        present::push_results(ui, &self.dialog.borrow(), self.rows_are_old());
         let weak = Rc::downgrade(self);
         self.timer
             .start(TimerMode::Repeated, POLL_INTERVAL, move || {
@@ -466,21 +505,40 @@ impl Controller {
             let mut dialog = self.dialog.borrow_mut();
             dialog.run.as_mut().map(|run| (run.poll(), run.total()))
         };
-        let model = ui.global::<SweepModel>();
         match polled {
             None => self.timer.stop(),
-            Some((Poll::Running { done }, total)) => {
-                model.set_progress(done as f32 / total.max(1) as f32);
-                model.set_status_text(present::running_status(done, total).into());
+            Some((polled, total)) => self.landed(&ui, polled, total),
+        }
+    }
+
+    /// One answer of a running sweep of `total` angles.
+    fn landed(&self, ui: &MainWindow, polled: JobPoll<SweepOutcome>, total: usize) {
+        let model = ui.global::<SweepModel>();
+        match polled {
+            JobPoll::Running { done } => {
+                let fraction = done as f32 / total.max(1) as f32;
+                model.set_progress(fraction);
+                let (job, stopping) = {
+                    let dialog = self.dialog.borrow();
+                    (
+                        dialog.ticket.as_ref().map(JobTicket::id),
+                        dialog.run.as_ref().is_some_and(PolledJob::is_cancelled),
+                    )
+                };
+                if let Some(job) = job {
+                    long_jobs::progress(job, fraction);
+                }
+                if !stopping {
+                    self.say(ui, running_status(done, total));
+                }
             }
-            Some((Poll::Finished(outcome), _)) => self.finish(&ui, outcome),
-            Some((Poll::Died, _)) => {
+            JobPoll::Finished(outcome) => self.finish(ui, outcome),
+            JobPoll::Died(_) => {
                 self.timer.stop();
                 self.dialog.borrow_mut().run = None;
-                render_hold::end(&ui, &self.render_ctx, HoldReason::AngleSweep);
-                model.set_running(false);
-                model.set_status_text("The sweep stopped unexpectedly.".into());
-                show_toast(&ui, "The sweep stopped unexpectedly.", "error");
+                self.end_job(ui);
+                self.say(ui, SWEEP_STOPPED_UNEXPECTEDLY.to_owned());
+                show_toast(ui, SWEEP_STOPPED_UNEXPECTEDLY, MessageKind::Error);
             }
         }
     }
@@ -488,7 +546,7 @@ impl Controller {
     /// A sweep is over (finished or stopped): shows its rows.
     fn finish(&self, ui: &MainWindow, outcome: SweepOutcome) {
         self.timer.stop();
-        let status = present::finished_status(&outcome);
+        let status = finished_status(&outcome);
         {
             let mut dialog = self.dialog.borrow_mut();
             dialog.run = None;
@@ -496,12 +554,11 @@ impl Controller {
             // A sweep stopped before its first angle has no rows to show.
             dialog.outcome = (!outcome.rows.is_empty()).then_some(outcome);
         }
-        render_hold::end(ui, &self.render_ctx, HoldReason::AngleSweep);
+        self.end_job(ui);
         let model = ui.global::<SweepModel>();
-        model.set_running(false);
         model.set_progress(1.0);
-        model.set_status_text(status.into());
-        present::push_results(ui, &self.dialog.borrow());
+        self.say(ui, status);
+        present::push_results(ui, &self.dialog.borrow(), self.rows_are_old());
     }
 
     /// Cancel: asks the sweep to stop; the rows finished so far still arrive.
@@ -514,11 +571,10 @@ impl Controller {
             .borrow()
             .run
             .as_ref()
-            .map(RunHandle::cancel)
+            .map(PolledJob::cancel)
             .is_some();
         if stopping {
-            ui.global::<SweepModel>()
-                .set_status_text("Stopping...".into());
+            self.say(&ui, STOPPING.to_owned());
         }
         self.cancel_two_tier(&ui);
     }
@@ -532,7 +588,21 @@ impl Controller {
             return;
         };
         if self.dialog.borrow_mut().select(index) {
-            present::push_pointer(&ui, &self.dialog.borrow());
+            present::push_pointer(&ui, &self.dialog.borrow(), self.rows_are_old());
+        }
+    }
+
+    /// A key on the chart or the table moved the selection (the numbers of
+    /// [`RowStep::from_code`]).
+    fn step_row(&self, code: i32) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let Some(step) = RowStep::from_code(code) else {
+            return;
+        };
+        if self.dialog.borrow_mut().step_selection(step) {
+            present::push_pointer(&ui, &self.dialog.borrow(), self.rows_are_old());
         }
     }
 
@@ -567,32 +637,8 @@ impl Controller {
         };
         let fraction = (fraction >= 0.0).then(|| f64::from(fraction));
         if self.dialog.borrow_mut().hover_at(fraction) {
-            present::push_pointer(&ui, &self.dialog.borrow());
+            present::push_pointer(&ui, &self.dialog.borrow(), self.rows_are_old());
         }
-    }
-
-    /// Puts the tier combos' entries (they carry each tier's angle) back in step with the design
-    /// after a "Use" changed an angle. The choice each combo is on stays.
-    pub(super) fn refresh_tier_labels(&self, ui: &MainWindow, choices: Vec<form::TierChoice>) {
-        let same_tiers = {
-            let dialog = self.dialog.borrow();
-            dialog.tiers.len() == choices.len()
-                && dialog
-                    .tiers
-                    .iter()
-                    .zip(&choices)
-                    .all(|(&tier, choice)| tier == choice.tier)
-        };
-        if !same_tiers {
-            return;
-        }
-        let model = ui.global::<SweepModel>();
-        let (index, index_b) = (model.get_tier_index(), model.get_tier_b_index());
-        model.set_tier_names(present::tier_names(
-            choices.into_iter().map(|choice| choice.label).collect(),
-        ));
-        model.set_tier_index(index);
-        model.set_tier_b_index(index_b);
     }
 
     /// "Use this angle": the selected row's angle becomes the tier's angle, as one undo step.
@@ -600,20 +646,26 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        let (pick, generation) = {
-            let dialog = self.dialog.borrow();
-            (dialog.pick(), dialog.generation)
-        };
-        let Some(pick) = pick else {
+        if !crate::gui::editor::drain_pending_edits(&ui) {
+            return;
+        }
+        let Some(pick) = self.dialog.borrow().pick() else {
             return;
         };
         let mut st = self.editor.borrow_mut();
-        if st.current_generation() != generation {
+        if self.dialog.borrow().is_old(&st.current_design_id()) {
             drop(st);
-            show_toast(&ui, DESIGN_MOVED_ON, "error");
+            show_toast(&ui, DESIGN_MOVED_ON, MessageKind::Error);
             return;
         }
         let name = pleochroma_editor::retarget::plan::tier_display_name(&st.design, pick.tier);
+        // Use edits the tier the rows were swept for, by name too.
+        let swept = self.dialog.borrow().swept_tier_name().map(str::to_owned);
+        if !state::is_swept_tier(swept.as_deref(), &name) {
+            drop(st);
+            show_toast(&ui, DESIGN_MOVED_ON, MessageKind::Error);
+            return;
+        }
         match apply_sweep_angle(&mut st, pick.tier, pick.angle_deg) {
             Ok(Some(_)) => {
                 refresh_with_followers(
@@ -629,29 +681,20 @@ impl Controller {
                     &st,
                     crate::gui::editor::trials::TrialOrigin::Sweep,
                 );
-                let after = st.current_generation();
-                // The combo's entries carry each tier's angle; the used one has a new angle now.
-                let choices = form::tier_choices(&st.design);
+                let after = ResultBasis::of(&st.session);
                 drop(st);
-                self.refresh_tier_labels(&ui, choices);
                 self.dialog.borrow_mut().mark_applied(pick.row, after);
-                present::push_results(&ui, &self.dialog.borrow());
-                show_toast(
-                    &ui,
-                    &format!(
-                        "{name} is now {:.2}\u{b0}. Undo (Ctrl+Z) puts it back.",
-                        pick.angle_deg.abs()
-                    ),
-                    "success",
-                );
+                present::push_marks(&ui, &self.dialog.borrow(), self.rows_are_old());
+                let text = angle_used_text(&name, pick.angle_deg);
+                show_toast(&ui, &text, MessageKind::Success);
             }
             Ok(None) => {
                 drop(st);
-                show_toast(&ui, "No change.", "info");
+                show_toast(&ui, NO_CHANGE, MessageKind::Info);
             }
             Err(error) => {
                 drop(st);
-                show_toast(&ui, &error.to_string(), "error");
+                show_toast(&ui, &error.to_string(), MessageKind::Error);
             }
         }
     }
@@ -667,7 +710,7 @@ impl Controller {
             return;
         };
         if let Some(csv) = self.csv_text() {
-            copy_to_clipboard_with_toast(&ui, csv, "Copied the sweep as CSV.".to_owned());
+            copy_to_clipboard_with_toast(&ui, csv, CSV_COPIED.to_owned());
         }
     }
 
@@ -685,40 +728,13 @@ impl Controller {
             .outcome
             .as_ref()
             .map_or_default(|outcome| outcome.tier_name.clone());
-        let design_title = self
-            .editor
-            .borrow()
-            .design
-            .meta
-            .headers
-            .first()
-            .cloned()
-            .unwrap_or_default();
-        let request = PickerRequest {
-            kind: PickerKind::SaveFile,
-            title: Some("Save the Angle Sweep as CSV".to_owned()),
-            filters: vec![PickerFilter::single("csv")],
-            default_file_name: Some(present::csv_file_name(&design_title, &tier_name)),
-            starting_dir: None,
-        };
-        pick(&ui, request, move |ui, picked| {
-            // A dismissed dialog is the cutter's own cancel: no toast.
-            let Some(path) = picked else {
-                return;
-            };
-            let ui_weak = ui.as_weak();
-            std::thread::spawn(move || {
-                let result = std::fs::write(&path, csv.as_bytes())
-                    .map_err(|error| format!("Failed to write {}: {error}", path.display()));
-                let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
-                    Ok(()) => show_toast(
-                        &ui,
-                        &format!("Saved the sweep to {}.", path.display()),
-                        "success",
-                    ),
-                    Err(message) => show_toast(&ui, &message, "error"),
-                });
-            });
-        });
+        csv::save(&ui, csv, csv_file_name(&self.design_title(), &tier_name));
+    }
+
+    /// The open design's title, "" for one without a header.
+    fn design_title(&self) -> String {
+        title_header(&self.editor.borrow().design.meta.headers)
+            .unwrap_or_default()
+            .to_owned()
     }
 }

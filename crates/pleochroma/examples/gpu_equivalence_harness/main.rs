@@ -13,44 +13,41 @@
 //! [`pleochroma::renderer::gpu::estimator_check`] and
 //! [`pleochroma::renderer::gpu::transport_check`]'s own doc comments).
 //!
-//! Not a `cargo test` target: it needs a real GPU adapter, which isn't guaranteed on
-//! every machine that builds this workspace, so this is a `gpu`-feature-gated example
-//! instead (see this crate's `Cargo.toml`, `required-features = ["gpu", "gpu-self-test"]`;
-//! `gpu-self-test` builds the `renderer::gpu` check modules it runs), run explicitly. The
-//! qualification command also enables `stone-shadow`, without which the three tray-shadow
-//! checks (the shadow lookup, "Diamond, Stone Shadow" and "Tray Reflection + Stone Shadow")
-//! are left out:
+//! Run the hardware suite explicitly as a feature-gated example. It requires `gpu` and
+//! `gpu-self-test`; the full suite also requires the `stone-shadow` probes. The example's
+//! test target includes scripted regression tests and ignored physical-GPU estimator measurements.
 //!
 //! ```text
 //! cargo run --profile probe -p pleochroma --features gpu,gpu-self-test,stone-shadow --example gpu_equivalence_harness
 //! ```
 //!
 //! Exits nonzero (via [`std::process::exit`]) if any check fails, after printing
-//! diagnostic detail for every failing check -- never a bare assert. A group that panics
-//! (a library check that cannot read a rejected dispatch back) is recorded as failed with the
-//! panic text, and the later groups still run. Prints [`pleochroma::BUILD_ID`] at the top so a
-//! failure report is traceable to the exact source snapshot (Rust *and* WGSL) that produced it.
+//! diagnostic detail for every failing check -- never a bare assert. A self-check that cannot
+//! produce a measurement (a refused submission, a poll timeout, a failed readback, a recorded
+//! device failure) returns a `SelfCheckError` naming the check; its group is recorded as failed
+//! with that text (the `error` entry of the group in the JSON), and the later groups still run. A
+//! group that panics is recorded as failed with the panic text (`panic` entry). The console
+//! prints [`pleochroma::BUILD_ID`], and the JSON includes the source hash and WGSL unit digests.
 //!
-//! If no GPU adapter is available at all, this reports that plainly and exits nonzero
-//! -- it does not panic, and it does not report untested checks as passing. A check the
-//! build leaves out is a skipped check: it is listed on the verdict line and in the JSON's
-//! `skipped_checks`, never counted as passed. A check that compares nothing fails.
+//! Missing GPU hardware and checks unavailable in this build are mandatory skips.
+//! Failed, skipped and inconclusive mandatory probes block equivalence. A measured
+//! probe needs positive coverage.
 //!
 //! # Recording a run
 //!
 //! ```text
 //! cargo run --profile probe -p pleochroma --features gpu,gpu-self-test,stone-shadow --example gpu_equivalence_harness \
-//!     -- --json crates/pleochroma/docs/gpu_harness_last_run.json --date 2026-09-30
+//!     -- --json crates/pleochroma/docs/gpu_harness_last_run.json --date YYYY-MM-DD
 //! ```
 //!
 //! `--json <path>` writes a machine-readable summary (see `summary.rs`): the `--date` passed
 //! on the command line, the adapter, `BUILD_ID`, the skipped checks, every group's verdict, the
-//! maximum genuine ULP per tier, every ULP check's statistics, every image comparison's z-score
-//! statistics and the verdict. The verdict line is built from what the run recorded, not from a
-//! fixed list. The JSON is written even when a check failed (with `"passed": false`), and never
-//! when no adapter was found -- a run that tested nothing leaves no artefact. Exit codes: 0 all
-//! passed, 1 a check failed, 2 no adapter or bad command line, 3 the summary could not be
-//! written.
+//! maximum genuine ULP per tier, every ULP check's statistics, and image comparison statistics.
+//! The JSON records the probe verdict tree even if a check fails or the adapter is unavailable.
+//! `passed` summarizes mandatory probe execution. `qualified` also requires the full hardware
+//! suite, an ordinary shader build and a verified numerical dependency. Exit code 0 means the
+//! full run qualified or the requested focused checks passed. Code 1 means checks failed or the
+//! full run was ineligible. Codes 2 and 3 indicate adapter/argument and report I/O errors.
 //!
 //! `--transport-regressions` runs only the focused groups in `transport_regressions.rs`. Its
 //! JSON identifies this smaller suite explicitly; a focused pass is not a full renderer
@@ -64,7 +61,7 @@
 //! - **Tier 1** (integer bit-exactness against the CPU, zero tolerance, plus the
 //!   struct-layout echo tests): [`pleochroma::renderer::gpu::rng_check`]'s
 //!   `RngCheckResult::tier1_passed`, [`pleochroma::renderer::gpu::layout_check`]
-//!   (`GpuGemMaterial`, `GpuFacetPlane`, `GpuCameraParams`, `GpuRay`, `GpuHitRecord`).
+//!   (`GpuGemMaterial`, `GpuFacetPlane`, `GpuCameraParams`, `GpuRay`).
 //! - **Tier 2** (per-function ULP budgets against `optics::*`): `lambdas`, camera ray
 //!   generation, `cie_1931_cmf`, `blackbody_spectrum`, `sample_studio_environment`, and
 //!   `hdr_env_radiance_at` -- and `intersect_polyhedron`'s case-bank check
@@ -95,8 +92,9 @@
 //!   uniform factor error or a color shift that keeps Y passes neither.
 //! - **Exit collection** (`exit_collection_checks.rs`): the estimator the applications run
 //!   by default, which no other group dispatches (the library default is `Branching`).
-//!   Diamond and Zircon on the production frame renderer, collected against branching, and
-//!   against the CPU tracer's frames of the same samples.
+//!   Diamond and Zircon on the production frame renderer, with separate Branching and
+//!   ExitCollection dispatches. Qualification requires the fixed matched CPU frames, estimator
+//!   sensitivity on both backends, and fresh randomized paired convergence.
 //!
 //! The isotropic estimator dispatch handles cubic materials only. Uniaxial
 //! birefringence uses the SAME megakernel and dispatch path (not a separate kernel) --
@@ -113,12 +111,13 @@
 
 use pleochroma::renderer::gpu::GpuContext;
 
+mod checks;
 mod common;
 mod event_wavefront_checks;
 mod exit_collection_checks;
 mod frosted_girdle_and_edge_rounding;
 mod lighting_and_pipeline_checks;
-mod nee_and_g7_checks;
+mod nee_checks;
 mod phase0_1_geometry_environment;
 mod phase2_transport;
 mod phase3_uniaxial;
@@ -128,7 +127,7 @@ mod summary;
 mod transport_regressions;
 
 use event_wavefront_checks::run_event_wavefront_pipeline_checks;
-use exit_collection_checks::run_exit_collection_checks;
+use exit_collection_checks::run_exit_collection_qualification;
 use frosted_girdle_and_edge_rounding::{
     run_task2_edge_rounding_checks, run_task2_frosted_girdle_checks,
 };
@@ -136,7 +135,7 @@ use lighting_and_pipeline_checks::{
     run_all_specialisation_checks, run_chunk_check, run_lighting_model_checks,
     run_wavefront_pipeline_checks,
 };
-use nee_and_g7_checks::run_finding_g7_nee_checks;
+use nee_checks::run_frosted_nee_checks;
 use phase0_1_geometry_environment::run_phase0_and_phase1_checks;
 use phase2_transport::run_phase2_checks;
 use phase3_uniaxial::run_phase3_checks;
@@ -167,41 +166,52 @@ impl RunExit {
 
 /// Runs every check group in order -- a failing or panicking group never stops the later ones --
 /// records each group's verdict for the run summary, and returns whether all of them passed.
-fn run_all_groups(ctx: &GpuContext) -> bool {
+fn run_all_groups(recorder: &mut summary::Recorder, ctx: &GpuContext) -> bool {
     use summary::group;
-    summary::run_groups(vec![
-        group("phase0_and_phase1", move || {
-            run_phase0_and_phase1_checks(ctx)
-        }),
-        group("phase2_isotropic_estimator", move || run_phase2_checks(ctx)),
-        group("phase3_uniaxial", move || run_phase3_checks(ctx)),
-        group("phase4_biaxial", move || run_phase4_checks(ctx)),
-        group("inclusion_scattering", move || {
-            run_task1_scattering_checks(ctx)
-        }),
-        group("frosted_girdle", move || {
-            run_task2_frosted_girdle_checks(ctx)
-        }),
-        group("edge_rounding", move || run_task2_edge_rounding_checks(ctx)),
-        group("absorption_path_scale", move || {
-            run_p1_absorption_path_scale_checks(ctx)
-        }),
-        group("lighting_models", move || run_lighting_model_checks(ctx)),
-        group("chunked_dispatch", run_chunk_check),
-        group("wavefront_pipeline", run_wavefront_pipeline_checks),
-        group("kernel_specialisation", move || {
-            run_all_specialisation_checks(ctx)
-        }),
-        group("hdr_nee", move || run_finding_g7_nee_checks(ctx)),
-        group("zoned_absorption", move || run_zoning_checks(ctx)),
-        group("event_wavefront", move || {
-            run_event_wavefront_pipeline_checks(ctx)
-        }),
-        group("event_wavefront_cpu_reference", move || {
-            event_wavefront_checks::run_event_wavefront_cpu_checks(ctx)
-        }),
-        group("exit_collection", run_exit_collection_checks),
-    ])
+    summary::run_groups(
+        recorder,
+        vec![
+            group("phase0_and_phase1", move |rec| {
+                run_phase0_and_phase1_checks(rec, &checks::Gpu(ctx))
+            }),
+            group("phase2_isotropic_estimator", move |rec| {
+                run_phase2_checks(rec, ctx)
+            }),
+            group("phase3_uniaxial", move |rec| run_phase3_checks(rec, ctx)),
+            group("phase4_biaxial", move |rec| run_phase4_checks(rec, ctx)),
+            group("inclusion_scattering", move |rec| {
+                run_task1_scattering_checks(rec, ctx)
+            }),
+            group("frosted_girdle", move |rec| {
+                run_task2_frosted_girdle_checks(rec, ctx)
+            }),
+            group("edge_rounding", move |rec| {
+                run_task2_edge_rounding_checks(rec, ctx)
+            }),
+            group("absorption_path_scale", move |rec| {
+                run_p1_absorption_path_scale_checks(rec, ctx)
+            }),
+            group("lighting_models", move |rec| {
+                run_lighting_model_checks(rec, &checks::Gpu(ctx))
+            }),
+            group("chunked_dispatch", run_chunk_check),
+            group("wavefront_pipeline", run_wavefront_pipeline_checks),
+            group("kernel_specialisation", move |rec| {
+                run_all_specialisation_checks(rec, ctx)
+            }),
+            group("hdr_nee", move |rec| run_frosted_nee_checks(rec, ctx)),
+            group("zoned_absorption", move |rec| run_zoning_checks(rec, ctx)),
+            group("event_wavefront", move |rec| {
+                run_event_wavefront_pipeline_checks(rec, ctx)
+            }),
+            group("event_wavefront_cpu_reference", move |rec| {
+                event_wavefront_checks::run_event_wavefront_cpu_checks(rec, ctx)
+            }),
+            group("exit_collection", move |rec| {
+                Ok(run_exit_collection_qualification(rec, ctx))
+            }),
+        ],
+    )
 }
 
 fn main() {
@@ -227,14 +237,25 @@ fn main() {
 
     println!("pleochroma::BUILD_ID = {}", pleochroma::BUILD_ID);
 
+    let mut recorder = summary::Recorder::new();
     let ctx = match GpuContext::acquire() {
         Ok(ctx) => ctx,
         Err(e) => {
-            eprintln!("gpu_equivalence_harness: cannot acquire a GPU adapter: {e}");
-            eprintln!(
-                "gpu_equivalence_harness: this is a clean skip, not a crash -- no GPU-feature \
-                 check below could run. Nothing was tested; do not treat this as a pass."
+            let suite = if options.transport_regressions {
+                "transport_regressions"
+            } else {
+                "full"
+            };
+            let reason = format!("cannot acquire a GPU adapter: {e}");
+            record_unavailable_hardware(&mut recorder, &reason);
+            write_report(
+                &recorder,
+                options.json_path.as_deref().zip(options.date.as_deref()),
+                suite,
+                &summary::AdapterIdentity::unavailable(),
+                false,
             );
+            eprintln!("gpu_equivalence_harness: {reason}");
             std::process::exit(RunExit::NoAdapterOrBadArgs.code());
         }
     };
@@ -251,42 +272,109 @@ fn main() {
     );
     println!("adapter: {adapter_label}");
 
-    let (suite, all_passed) = if options.transport_regressions {
-        ("transport_regressions", transport_regressions::run(&ctx))
-    } else {
-        ("full", run_all_groups(&ctx))
-    };
-
-    if let (Some(path), Some(date)) = (&options.json_path, &options.date) {
-        let header = summary::RunHeader {
-            suite,
-            date,
-            build_id: pleochroma::BUILD_ID,
-            adapter: &adapter_label,
-        };
-        match summary::write_json(path, &header, all_passed) {
-            Ok(()) => println!("gpu_equivalence_harness: wrote {}", path.display()),
-            Err(e) => {
-                eprintln!(
-                    "gpu_equivalence_harness: cannot write {}: {e}",
-                    path.display()
-                );
-                std::process::exit(RunExit::SummaryWriteFailed.code());
-            }
-        }
+    let hardware = matches!(
+        adapter_info.device_type,
+        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
+    );
+    if !hardware {
+        record_unavailable_hardware(
+            &mut recorder,
+            "adapter did not identify itself as a physical GPU",
+        );
     }
 
-    report_run_verdict(all_passed, options.transport_regressions)
+    let (suite, all_passed) = if options.transport_regressions {
+        (
+            "transport_regressions",
+            transport_regressions::run(&mut recorder, &ctx),
+        )
+    } else {
+        ("full", run_all_groups(&mut recorder, &ctx))
+    };
+
+    let all_passed = summary::execution_passed(&recorder, all_passed && hardware);
+    let identity = summary::AdapterIdentity {
+        label: adapter_label,
+        driver: adapter_info.driver.clone(),
+        driver_info: adapter_info.driver_info,
+        features: ctx
+            .adapter
+            .features()
+            .iter_names()
+            .map(|(name, _)| name.to_owned())
+            .collect(),
+    };
+    write_report(
+        &recorder,
+        options.json_path.as_deref().zip(options.date.as_deref()),
+        suite,
+        &identity,
+        all_passed,
+    );
+    report_run_verdict(&recorder, all_passed, options.transport_regressions)
 }
 
-/// Prints the final suite verdict and exits: 0 when every check passed, 1 otherwise.
-fn report_run_verdict(all_passed: bool, transport_regressions: bool) -> ! {
+fn record_unavailable_hardware(recorder: &mut summary::Recorder, reason: &str) {
+    summary::run_groups(
+        recorder,
+        vec![summary::group("hardware_availability", |rec| {
+            summary::record_required_skip(rec, "real_gpu", reason);
+            Ok(false)
+        })],
+    );
+}
+
+fn write_report(
+    recorder: &summary::Recorder,
+    destination: Option<(&std::path::Path, &str)>,
+    suite: &str,
+    adapter: &summary::AdapterIdentity,
+    passed: bool,
+) {
+    let Some((path, date)) = destination else {
+        return;
+    };
+    let header = summary::RunHeader {
+        suite,
+        date,
+        build_id: pleochroma::BUILD_ID,
+        adapter: &adapter.label,
+        driver: &adapter.driver,
+        driver_info: &adapter.driver_info,
+        features: &adapter.features,
+    };
+    match summary::write_json(recorder, path, &header, passed) {
+        Ok(()) => println!("gpu_equivalence_harness: wrote {}", path.display()),
+        Err(error) => {
+            eprintln!(
+                "gpu_equivalence_harness: cannot write {}: {error}",
+                path.display()
+            );
+            std::process::exit(RunExit::SummaryWriteFailed.code());
+        }
+    }
+}
+
+/// Prints the verdict and selects the exit code for the requested suite.
+fn report_run_verdict(
+    recorder: &summary::Recorder,
+    all_passed: bool,
+    transport_regressions: bool,
+) -> ! {
     println!();
     println!(
         "gpu_equivalence_harness: {}",
-        summary::verdict_line(all_passed, transport_regressions)
+        summary::verdict_line(recorder, all_passed, transport_regressions)
     );
-    let exit = if all_passed {
+    let qualified = summary::qualified(recorder, all_passed, transport_regressions);
+    if all_passed && !transport_regressions && !qualified {
+        println!(
+            "gpu_equivalence_harness: equivalence qualification blocked (shader diagnostic: {}, verified numerical dependency: {})",
+            pleochroma::SHADER_DIAGNOSTIC,
+            pleochroma::NUMERICAL_DEPENDENCY_VERIFIED
+        );
+    }
+    let exit = if all_passed && (transport_regressions || qualified) {
         RunExit::Passed
     } else {
         RunExit::CheckFailed

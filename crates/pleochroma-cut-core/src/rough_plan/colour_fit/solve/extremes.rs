@@ -1,8 +1,8 @@
-//! Constrained extremisation of the reported colours: the verified metamer spread.
+//! Constrained extremisation of the reported colors: the verified metamer spread.
 //!
 //! # What the spread is
 //!
-//! The spread is a profile-likelihood statement about the colour of a zone. With the data
+//! The spread is a profile-likelihood statement about the color of a zone. With the data
 //! chi-square `chi2(x)` of the photos, the cost of the gain prior `G(x)` (calibration knowledge
 //! about the exposure of each view) and the model parameters and gains `x`, define
 //!
@@ -14,9 +14,9 @@
 //! L1, zone pull: they are what hides the null space of the camera data) and `Delta` is 1, or
 //! the Birge ratio when the noise model was too small. For every `(zone, size, illuminant)` and
 //! every one of `+L*, -L*, +a*, -a*, +b*, -b*` the objective `f` is maximised over `F`
-//! (`Delta = 1` is then the 68 % interval of that single colour component), and once more for
+//! (`Delta = 1` is then the 68 % interval of that single color component), and once more for
 //! the CIEDE2000 distance from the fit. The spread reported is the largest CIEDE2000 from the
-//! fitted colour among all end points.
+//! fitted color among all end points.
 //!
 //! `x_data` is the optimum of the HUBER cost (the fit's loss) while the constraint uses the
 //! plain chi-square. With outliers the plain chi-square is not minimal at `x_data`, so the
@@ -68,6 +68,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pleochroma::color::body_color::{Illuminant, delta_e_2000};
 
+mod surrogate;
+
+use surrogate::{Surrogate, box_qp, pull_into};
+
 use super::{
     FitConfig, FitError,
     lm::{LmSettings, bounds, run_lm},
@@ -117,64 +121,22 @@ pub(super) struct ExtremeInput<'a> {
     pub cancel: &'a AtomicBool,
 }
 
-/// The quadratic surrogate `T` of the constraint around `centre`.
-struct Surrogate {
-    centre: Vec<f64>,
-    /// The true `C(centre) - C(x_data)`.
-    excess: f64,
-    /// Gradient of the cost at the centre.
-    g: Vec<f64>,
-    /// Gauss-Newton matrix of the cost (row-major `n x n`).
-    h: Vec<f64>,
-}
-
-impl Surrogate {
-    fn value(&self, y: &[f64]) -> f64 {
-        let n = y.len();
-        let d: Vec<f64> = (0..n).map(|i| y[i] - self.centre[i]).collect();
-        let (mut lin, mut quad) = (0.0, 0.0);
-        for i in 0..n {
-            lin += self.g[i] * d[i];
-            let mut row = 0.0;
-            for j in 0..n {
-                row += self.h[i * n + j] * d[j];
-            }
-            quad += d[i] * row;
-        }
-        self.excess + 2.0 * lin + quad
-    }
-
-    /// The gradient of `T / 2` at `y`: `g + H (y - centre)`.
-    fn half_gradient(&self, y: &[f64]) -> Vec<f64> {
-        let n = y.len();
-        (0..n)
-            .map(|i| {
-                let mut row = self.g[i];
-                for j in 0..n {
-                    row += self.h[i * n + j] * (y[j] - self.centre[j]);
-                }
-                row
-            })
-            .collect()
-    }
-}
-
 /// What is extremised.
 #[derive(Clone, Copy)]
 enum Kind {
     /// `sign * Lab[component]`.
     Lab { component: usize, sign: f64 },
-    /// The CIEDE2000 distance from a reference colour.
+    /// The CIEDE2000 distance from a reference color.
     FromFit { reference: [f64; 3] },
 }
 
-/// One reported colour: a zone, a path and an illuminant.
+/// One reported color: a zone, a path and an illuminant.
 #[derive(Clone, Copy)]
 struct Group {
     zone: usize,
     path_mm: f64,
     illuminant: Illuminant,
-    /// The colour of the fit.
+    /// The color of the fit.
     fit_lab: [f64; 3],
 }
 
@@ -270,7 +232,10 @@ impl Env<'_> {
 /// Whether the absorption of every zone is non-negative on a 5 nm grid from 400 to 720 nm.
 fn physical(search: &dyn FitModel, params: &[f64]) -> bool {
     (0..search.zone_count()).all(|zone| {
-        (0..=64).all(|i| search.alpha(zone, 400.0 + 5.0 * f64::from(i), params) >= -1e-9)
+        (0..=64).all(|i| {
+            let step = 5.0 * f64::from(i);
+            search.alpha(zone, 400.0 + step, params) >= -1e-9
+        })
     })
 }
 
@@ -279,7 +244,7 @@ fn feasible(env: &Env<'_>, search: &dyn FitModel, y: &[f64]) -> Result<bool, Fit
     if !physical(search, &y[..env.np]) {
         return Ok(false);
     }
-    Ok(env.problem.constraint_value(search, y)? <= env.c0 + env.delta)
+    Ok(env.problem.constraint_value(search, y, env.cancel)? <= env.c0 + env.delta)
 }
 
 /// The point of the segment `ok -> bad` with the largest bisected fraction that is feasible
@@ -302,7 +267,10 @@ fn pull_back(
         let point: Vec<f64> = ok
             .iter()
             .zip(bad)
-            .map(|(a, b)| a + middle * (b - a))
+            .map(|(from, to)| {
+                let advance = middle * (to - from);
+                from + advance
+            })
             .collect();
         if feasible(env, search, &point)? {
             low = middle;
@@ -314,137 +282,43 @@ fn pull_back(
     Ok(best)
 }
 
-/// The point `centre + t (start - centre)` with the largest `t` in `[0, 1]` that satisfies
-/// `T <= limit` (the root of the quadratic along the ray).
-fn pull_into(s: &Surrogate, start: &[f64], limit: f64) -> Vec<f64> {
-    let n = start.len();
-    let d: Vec<f64> = (0..n).map(|i| start[i] - s.centre[i]).collect();
-    let (mut a, mut b) = (0.0, 0.0);
-    for i in 0..n {
-        b += 2.0 * s.g[i] * d[i];
-        let mut row = 0.0;
-        for j in 0..n {
-            row += s.h[i * n + j] * d[j];
-        }
-        a += d[i] * row;
-    }
-    let c = s.excess - limit;
-    let t = if a <= 1e-300 {
-        if b > 0.0 { -c / b } else { 1.0 }
-    } else {
-        let discriminant = (b * b - 4.0 * a * c).max(0.0);
-        (-b + discriminant.sqrt()) / (2.0 * a)
-    };
-    let t = if t.is_finite() {
-        t.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (0..n).map(|i| s.centre[i] + t * d[i]).collect()
-}
-
-/// Minimises `1/2 x^T A x + b^T x` over the box `l <= x <= u` (with `l <= 0 <= u`) by projected
-/// Newton steps from `x = 0`: the variables held at a bound by the gradient are fixed, the rest
-/// take a (slightly ridged) Newton step that is clamped to the box and halved until the
-/// objective falls.
-fn box_qp(a: &[f64], b: &[f64], l: &[f64], u: &[f64]) -> Vec<f64> {
-    let n = b.len();
-    let objective = |x: &[f64]| -> f64 {
-        let mut value = 0.0;
-        for i in 0..n {
-            let mut row = 0.0;
-            for j in 0..n {
-                row += a[i * n + j] * x[j];
-            }
-            value += x[i] * (0.5 * row + b[i]);
-        }
-        value
-    };
-    let scale = (0..n).map(|i| a[i * n + i]).fold(1e-12_f64, f64::max);
-    let mut x = vec![0.0; n];
-    for _ in 0..BOX_QP_ITERATIONS {
-        let gradient: Vec<f64> = (0..n)
-            .map(|i| {
-                let mut row = b[i];
-                for j in 0..n {
-                    row += a[i * n + j] * x[j];
-                }
-                row
-            })
-            .collect();
-        let free: Vec<usize> = (0..n)
-            .filter(|&i| {
-                !((x[i] <= l[i] && gradient[i] > 0.0) || (x[i] >= u[i] && gradient[i] < 0.0))
-            })
-            .collect();
-        if free.is_empty() {
-            break;
-        }
-        let m = free.len();
-        let mut step = None;
-        let mut ridge = 1e-10 * scale;
-        for _ in 0..5 {
-            let mut matrix = vec![0.0; m * m];
-            let mut rhs = vec![0.0; m];
-            for (ri, &i) in free.iter().enumerate() {
-                rhs[ri] = -gradient[i];
-                for (ci, &j) in free.iter().enumerate() {
-                    matrix[ri * m + ci] = a[i * n + j];
-                }
-                matrix[ri * m + ri] += ridge;
-            }
-            if let Some(s) = super::linalg::solve_spd(&matrix, m, &rhs) {
-                step = Some(s);
-                break;
-            }
-            ridge *= 100.0;
-        }
-        let Some(step) = step else { break };
-        let current = objective(&x);
-        let mut t = 1.0;
-        let mut improved = false;
-        for _ in 0..30 {
-            let mut trial = x.clone();
-            for (ri, &i) in free.iter().enumerate() {
-                trial[i] = (x[i] + t * step[ri]).clamp(l[i], u[i]);
-            }
-            if objective(&trial) < current {
-                x = trial;
-                improved = true;
-                break;
-            }
-            t *= 0.5;
-        }
-        if !improved {
-            break;
-        }
-    }
-    x
-}
-
 /// Solves `max d^T delta` s.t. `T(y + delta) <= limit`, `lo <= y + delta <= hi` through the dual
 /// (see the module notes). `None` when even the smallest step violates the constraint.
-fn linear_step(env: &Env<'_>, s: &Surrogate, y: &[f64], d: &[f64]) -> Option<Vec<f64>> {
-    let n = y.len();
-    let gc = s.half_gradient(y);
-    let c0 = s.value(y);
-    let l: Vec<f64> = (0..n).map(|i| env.lo[i] - y[i]).collect();
-    let u: Vec<f64> = (0..n).map(|i| env.hi[i] - y[i]).collect();
+fn linear_step(
+    env: &Env<'_>,
+    surrogate: &Surrogate,
+    y: &[f64],
+    direction: &[f64],
+) -> Option<Vec<f64>> {
+    let unknowns = y.len();
+    let half_gradient = surrogate.half_gradient(y);
+    let value_at_start = surrogate.value(y);
+    let lower: Vec<f64> = (0..unknowns).map(|i| env.lo[i] - y[i]).collect();
+    let upper: Vec<f64> = (0..unknowns).map(|i| env.hi[i] - y[i]).collect();
     let evaluate = |log_lambda: f64| -> (Vec<f64>, f64) {
         let lambda = 10.0_f64.powf(log_lambda);
-        let a: Vec<f64> = s.h.iter().map(|v| 2.0 * lambda * v).collect();
-        let b: Vec<f64> = (0..n).map(|i| 2.0 * lambda * gc[i] - d[i]).collect();
-        let delta = box_qp(&a, &b, &l, &u);
-        let (mut lin, mut quad) = (0.0, 0.0);
-        for i in 0..n {
-            lin += gc[i] * delta[i];
+        let quadratic: Vec<f64> = surrogate.h.iter().map(|v| 2.0 * lambda * v).collect();
+        let linear: Vec<f64> = (0..unknowns)
+            .map(|i| {
+                let scaled = 2.0 * lambda * half_gradient[i];
+                scaled - direction[i]
+            })
+            .collect();
+        let delta = box_qp(&quadratic, &linear, &lower, &upper);
+        let (mut linear_sum, mut quadratic_sum) = (0.0, 0.0);
+        for i in 0..unknowns {
+            let linear_term = half_gradient[i] * delta[i];
+            linear_sum += linear_term;
             let mut row = 0.0;
-            for j in 0..n {
-                row += s.h[i * n + j] * delta[j];
+            for j in 0..unknowns {
+                let row_term = surrogate.h[i * unknowns + j] * delta[j];
+                row += row_term;
             }
-            quad += delta[i] * row;
+            let quadratic_term = delta[i] * row;
+            quadratic_sum += quadratic_term;
         }
-        (delta, c0 + 2.0 * lin + quad)
+        let doubled_linear = 2.0 * linear_sum;
+        (delta, value_at_start + doubled_linear + quadratic_sum)
     };
     let (small, value_small) = evaluate(LOG_LAMBDA_MIN);
     if value_small <= env.delta {
@@ -473,35 +347,38 @@ fn climb(
     env: &Env<'_>,
     search: &dyn FitModel,
     objective: &Objective,
-    s: &Surrogate,
+    surrogate: &Surrogate,
     start: Vec<f64>,
 ) -> Result<Vec<f64>, FitError> {
     let np = env.np;
     let mut y = start;
-    let mut f = objective.value(search, &y[..np]);
+    let mut best_value = objective.value(search, &y[..np]);
     for _ in 0..CLIMB_ITERATIONS {
         env.check_cancel()?;
-        let d = objective.gradient(search, &y, &env.lo, &env.hi);
-        if d.iter().all(|v| *v == 0.0) {
+        let direction = objective.gradient(search, &y, &env.lo, &env.hi);
+        if direction.iter().all(|v| *v == 0.0) {
             break;
         }
-        let Some(delta) = linear_step(env, s, &y, &d) else {
+        let Some(delta) = linear_step(env, surrogate, &y, &direction) else {
             break;
         };
-        let mut t = 1.0;
+        let mut fraction = 1.0;
         let mut moved = false;
         for _ in 0..LINE_SEARCH_HALVINGS {
             let candidate: Vec<f64> = (0..y.len())
-                .map(|i| (y[i] + t * delta[i]).clamp(env.lo[i], env.hi[i]))
+                .map(|i| {
+                    let advance = fraction * delta[i];
+                    (y[i] + advance).clamp(env.lo[i], env.hi[i])
+                })
                 .collect();
             let value = objective.value(search, &candidate[..np]);
-            if value > f {
+            if value > best_value {
                 y = candidate;
-                f = value;
+                best_value = value;
                 moved = true;
                 break;
             }
-            t *= 0.5;
+            fraction *= 0.5;
         }
         if !moved {
             break;
@@ -537,23 +414,26 @@ fn extremise(
             for point in starts {
                 env.check_cancel()?;
                 let inside = pull_into(&env.s0, point, env.delta);
-                let y = climb(env, search, objective, &env.s0, inside)?;
-                let f = value(&y);
-                if best.as_ref().is_none_or(|(b, _)| f > *b) {
-                    best = Some((f, y));
+                let climbed = climb(env, search, objective, &env.s0, inside)?;
+                let climbed_value = value(&climbed);
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_value, _)| climbed_value > *best_value)
+                {
+                    best = Some((climbed_value, climbed));
                 }
             }
-            candidate = best.map(|(_, y)| y);
+            candidate = best.map(|(_, point)| point);
         }
         Start::From(point) => ok = point.to_vec(),
     }
     for round in 0..ROUNDS {
         env.check_cancel()?;
-        if let Some(c) = candidate.take() {
-            let verified = if feasible(env, search, &c)? {
-                c
+        if let Some(end_point) = candidate.take() {
+            let verified = if feasible(env, search, &end_point)? {
+                end_point
             } else {
-                pull_back(env, search, &ok, &c)?
+                pull_back(env, search, &ok, &end_point)?
             };
             if value(&verified) > value(&ok) {
                 ok = verified;
@@ -570,9 +450,10 @@ fn extremise(
             normal_threads,
             env.cancel,
         )?;
+        let doubled_gain_prior = 2.0 * normal.prior.gain;
         let surrogate = Surrogate {
             centre: ok.clone(),
-            excess: normal.chi2 + 2.0 * normal.prior.gain - env.c0,
+            excess: normal.chi2 + doubled_gain_prior - env.c0,
             g: normal.g,
             h: normal.h,
         };
@@ -585,7 +466,7 @@ fn extremise(
     Ok(ok)
 }
 
-/// The reported colours: every zone, size and illuminant of `config.prediction`, in the order of
+/// The reported colors: every zone, size and illuminant of `config.prediction`, in the order of
 /// `predict::predictions`.
 fn groups(input: &ExtremeInput<'_>) -> Vec<Group> {
     let mut out = Vec::new();
@@ -610,6 +491,101 @@ fn make_search(model: &dyn FitModel) -> Box<dyn FitModel> {
     model.search_space().unwrap_or_else(|| model.duplicate())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`constrained_extremes`] ran on this thread (a test counts the searches
+    /// a fit makes).
+    pub(super) static SEARCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The starts of the extremisation, clamped to the box of the search space: the data optimum,
+/// the fit, the structured starts of the fit and the extra starts of the input.
+fn start_points(
+    input: &ExtremeInput<'_>,
+    env: &Env<'_>,
+    to_search: &dyn Fn(&[f64]) -> Vec<f64>,
+    fit_search: Vec<f64>,
+) -> Vec<Vec<f64>> {
+    let np = input.model.n_params();
+    let clamp = |mut point: Vec<f64>| -> Vec<f64> {
+        for (i, value) in point.iter_mut().enumerate() {
+            *value = value.clamp(env.lo[i], env.hi[i]);
+        }
+        point
+    };
+    let mut starts = vec![env.y0.clone(), clamp(fit_search)];
+    for structured in input.model.structured_starts(&input.fit[..np]) {
+        let mut full = structured;
+        full.extend_from_slice(&input.fit[np..]);
+        starts.push(clamp(to_search(&full)));
+    }
+    for extra in input.extra_starts {
+        starts.push(clamp(to_search(extra)));
+    }
+    starts
+}
+
+/// The second phase: per group the color distance from the fit, started at `farthest`;
+/// `report` receives the number of finished tasks.
+fn distance_phase(
+    env: &Env<'_>,
+    model: &dyn FitModel,
+    groups: &[Group],
+    farthest: &[&[f64]],
+    report: &mut dyn FnMut(usize),
+) -> Result<Vec<Vec<f64>>, FitError> {
+    let threads = env.problem.config.threads;
+    let inner = inner_threads(threads, groups.len());
+    let work = |index: usize| -> Result<Vec<f64>, FitError> {
+        let objective = Objective {
+            group: groups[index],
+            kind: Kind::FromFit {
+                reference: groups[index].fit_lab,
+            },
+        };
+        let copy = make_search(model);
+        extremise(env, &*copy, &objective, Start::From(farthest[index]), inner)
+    };
+    collect_ok(par_map_progress(
+        groups.len(),
+        threads,
+        env.cancel,
+        &work,
+        report,
+    ))
+}
+
+/// For every group, the directional end point (of its six) farthest from the fit color, where
+/// the distance from the fit starts.
+fn farthest_endpoints<'p>(
+    groups: &[Group],
+    phase_one: &'p [Vec<f64>],
+    search: &dyn FitModel,
+    np: usize,
+) -> Vec<&'p [f64]> {
+    groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| {
+            let mut best = (f64::NEG_INFINITY, &phase_one[index * 6][..]);
+            for point in &phase_one[index * 6..index * 6 + 6] {
+                let lab = zone_lab(
+                    search.as_spectral(),
+                    group.zone,
+                    &point[..np],
+                    group.path_mm,
+                    group.illuminant,
+                );
+                let distance = delta_e_2000(group.fit_lab, lab);
+                if distance.is_finite() && distance > best.0 {
+                    best = (distance, &point[..]);
+                }
+            }
+            best.1
+        })
+        .collect()
+}
+
 /// The verified end points of the constrained extremisation, as full model parameter vectors
 /// (`[parameters, log-gains]` in the fitted model's own parameters). Includes the data optimum.
 ///
@@ -624,6 +600,8 @@ pub(super) fn constrained_extremes(
     input: &ExtremeInput<'_>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<Vec<f64>>, FitError> {
+    #[cfg(test)]
+    SEARCH_CALLS.with(|calls| calls.set(calls.get() + 1));
     let problem = input.problem;
     let model = input.model;
     let config = input.config;
@@ -632,14 +610,14 @@ pub(super) fn constrained_extremes(
     let nv = problem.view_count();
     let search = make_search(model);
     let to_search = |x: &[f64]| -> Vec<f64> {
-        let mut v = model.to_search_space(&x[..np]);
-        v.extend_from_slice(&x[np..]);
-        v
+        let mut mapped = model.to_search_space(&x[..np]);
+        mapped.extend_from_slice(&x[np..]);
+        mapped
     };
     let from_search = |y: &[f64]| -> Vec<f64> {
-        let mut v = model.from_search_space(&y[..np]);
-        v.extend_from_slice(&y[np..]);
-        v
+        let mut mapped = model.search_to_model_params(&y[..np]);
+        mapped.extend_from_slice(&y[np..]);
+        mapped
     };
     let (lo, hi) = bounds(&*search, nv);
     let active = vec![true; nv];
@@ -662,7 +640,8 @@ pub(super) fn constrained_extremes(
         cancel,
     )?;
     progress(OPTIMUM_SHARE);
-    let c0 = optimum.normal.chi2 + 2.0 * optimum.normal.prior.gain;
+    let doubled_gain_prior = 2.0 * optimum.normal.prior.gain;
+    let c0 = optimum.normal.chi2 + doubled_gain_prior;
     let y0 = optimum.x;
     let s0 = Surrogate {
         centre: y0.clone(),
@@ -684,27 +663,13 @@ pub(super) fn constrained_extremes(
         cancel,
     };
 
-    // The starts: the data optimum, the fit and the structured starts of the fit.
-    let clamp = |mut y: Vec<f64>| -> Vec<f64> {
-        for (i, v) in y.iter_mut().enumerate() {
-            *v = v.clamp(env.lo[i], env.hi[i]);
-        }
-        y
-    };
-    let mut starts = vec![y0.clone(), clamp(fit_search)];
-    for structured in model.structured_starts(&input.fit[..np]) {
-        let mut full = structured;
-        full.extend_from_slice(&input.fit[np..]);
-        starts.push(clamp(to_search(&full)));
-    }
-    for extra in input.extra_starts {
-        starts.push(clamp(to_search(extra)));
-    }
+    let starts = start_points(input, &env, &to_search, fit_search);
 
     let groups = groups(input);
     let total_tasks = (groups.len() * 7).max(1);
     let share = |finished: usize| -> f32 {
-        OPTIMUM_SHARE + (1.0 - OPTIMUM_SHARE) * (finished as f32 / total_tasks as f32)
+        let finished_share = (1.0 - OPTIMUM_SHARE) * (finished as f32 / total_tasks as f32);
+        OPTIMUM_SHARE + finished_share
     };
     let phase_one = {
         let inner = inner_threads(config.threads, groups.len() * 6);
@@ -723,48 +688,11 @@ pub(super) fn constrained_extremes(
     };
 
     // The distance from the fit, started at the farthest directional end point of each group.
-    let farthest: Vec<&[f64]> = groups
-        .iter()
-        .enumerate()
-        .map(|(g, group)| {
-            let mut best = (f64::NEG_INFINITY, &phase_one[g * 6][..]);
-            for point in &phase_one[g * 6..g * 6 + 6] {
-                let lab = zone_lab(
-                    search.as_spectral(),
-                    group.zone,
-                    &point[..np],
-                    group.path_mm,
-                    group.illuminant,
-                );
-                let de = delta_e_2000(group.fit_lab, lab);
-                if de.is_finite() && de > best.0 {
-                    best = (de, &point[..]);
-                }
-            }
-            best.1
-        })
-        .collect();
-    let phase_two = {
-        let inner = inner_threads(config.threads, groups.len());
-        let work = |g: usize| -> Result<Vec<f64>, FitError> {
-            let objective = Objective {
-                group: groups[g],
-                kind: Kind::FromFit {
-                    reference: groups[g].fit_lab,
-                },
-            };
-            let copy = make_search(model);
-            extremise(&env, &*copy, &objective, Start::From(farthest[g]), inner)
-        };
-        let offset = groups.len() * 6;
-        collect_ok(par_map_progress(
-            groups.len(),
-            config.threads,
-            cancel,
-            &work,
-            &mut |finished| progress(share(offset + finished)),
-        ))?
-    };
+    let farthest = farthest_endpoints(&groups, &phase_one, &*search, np);
+    let offset = groups.len() * 6;
+    let phase_two = distance_phase(&env, model, &groups, &farthest, &mut |finished| {
+        progress(share(offset + finished));
+    })?;
     progress(1.0);
 
     let mut out = vec![from_search(&y0)];

@@ -8,9 +8,15 @@ use crate::{
 };
 
 /// Analytical model version; independent of persisted catalogue scores.
-pub const OPTICAL_MODEL_VERSION: u32 = 1;
-/// Hard memory bound for the result, checked before allocating (about 96 MiB).
+///
+/// It is the model the image sampler produces, and the number stored with every picture,
+/// companion text and render job that carries the diagnostics.
+pub const OPTICAL_MODEL_VERSION: u32 = 2;
+/// Hard memory bound for the result, checked before allocating (about 88 MiB).
 pub const MAX_DIAGNOSTIC_PIXELS: usize = 1_048_576;
+/// The poses of a pixel whose scintillation was computed: the image's own camera and its four
+/// turns.
+pub(super) const SCINTILLATION_POSES: u8 = 5;
 
 /// Why a path did not qualify as returned light. Termination is not physical absorption.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,6 +25,9 @@ pub enum ExtinctionReason {
     None,
     ObserverShadow,
     InsufficientIllumination,
+    /// Neither the image sampler of model 2 nor the spectral attribution of version 2 produces
+    /// it: light that leaves sideways is judged by its direction like any other. Maps of the
+    /// versions before hold it.
     SideExit,
     NoIntersection,
     BounceBudget,
@@ -59,49 +68,70 @@ pub struct RayDetail {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpticalPixel {
     pub hits: u32,
-    /// Windowing, extinction, brilliance, unclassified (including entry blocked).
+    /// Windowing, extinction, brilliance, unclassified: one count per sample that meets the
+    /// stone, so they add up to [`Self::hits`]. A sample whose cell holds a number that is not
+    /// finite is unclassified.
     pub classes: [u32; 4],
+    /// The sum over the qualified samples of the dispersion of their main leaf, in degrees.
     pub fire_sum_deg: f32,
     pub fire_qualified: u32,
     pub fire_rejected: u32,
     pub centre: RayDetail,
     pub mixed_facets: bool,
-    /// Rock poses (of [`Self::scint_poses`]) at which the pixel's centre ray was visibly
-    /// returned (one per returned eigenmode for an anisotropic stone); always zero unless the
-    /// image was asked for scintillation.
-    pub scint_returned: u8,
-    /// Rock poses evaluated for the temporal term: 5 (10 for an anisotropic stone, where each
-    /// pose counts both eigenmodes of the centre ray and [`Self::scint_returned`] counts the
-    /// modes that returned), or 0 when the term was not computed for this pixel (not
-    /// requested, no hit, or the centre ray misses at the base pose).
+    /// The largest minus the smallest lightness, 0 to 1, of the pixel's centre ray over the
+    /// five cameras of the rock. Meaningful only when [`Self::scint_poses`] is 5.
+    pub scint_swing: f32,
+    /// The cameras [`Self::scint_swing`] was read under: 5, or 0 when the swing was not
+    /// computed for this pixel (not requested, no white reference, or the centre ray misses
+    /// the stone in one of the five).
     pub scint_poses: u8,
-    /// Rock poses at which BOTH eigenmodes of the centre ray were visibly returned; always zero
-    /// for an isotropic stone. With [`Self::scint_returned`] it gives every pose's returned
-    /// weight (0, a half or 1), which the temporal variance is taken over.
-    pub scint_both: u8,
-    /// Eigenmode traces per hit camera ray: `0` (never set) for an isotropic stone, whose ray
-    /// is traced once, and `2` for an anisotropic one, whose ray is traced as its ordinary
-    /// and its extraordinary mode, each counting once in [`Self::classes`] and in the Fire
-    /// counts. `hits` stays the number of camera rays that met the stone, so coverage is
-    /// unchanged; the shares and the Fire mean divide by `hits * modes`.
-    pub modes: u8,
+    /// The sum over the hit samples of the light the eye gets through the stone, as a share of
+    /// the light on the sample. Meaningful only when [`OpticalImage::energy_computed`].
+    pub energy_brilliance: f32,
+    /// The same for the light reflected off the outside of the stone.
+    pub energy_glare: f32,
 }
 impl OpticalPixel {
-    /// The number of traces the counts of this pixel are out of: one per hit for an isotropic
-    /// stone, two per hit for an anisotropic one.
-    fn trace_count(&self) -> f32 {
-        self.hits.max(1) as f32 * f32::from(self.modes.max(1))
+    /// The denominator of every share and mean of this pixel.
+    const fn sample_count(&self) -> f32 {
+        if self.hits == 0 {
+            1.0
+        } else {
+            self.hits as f32
+        }
     }
     /// Fractions of hit samples, including the separately represented unknown share.
     #[must_use]
     pub fn fractions(&self) -> [f32; 4] {
-        let total = self.trace_count();
+        let total = self.sample_count();
         self.classes.map(|n| n as f32 / total)
     }
-    /// Unfloored weighted angular separation per hit sample, in degrees.
+    /// The color spread per hit sample, in degrees.
     #[must_use]
     pub fn fire_deg(&self) -> f32 {
-        self.fire_sum_deg / self.trace_count()
+        self.fire_sum_deg / self.sample_count()
+    }
+    /// How far the pixel's color spread fills the fixed scale of the Fire layer, 0 to 1: the
+    /// color fill of the Fire figure for [`Self::fire_deg`].
+    #[must_use]
+    pub fn fire_fill(&self) -> f32 {
+        super::ledger::color_fill(self.fire_deg())
+    }
+    /// The returned light through the stone per hit sample, `1` being all the light on it.
+    #[must_use]
+    pub fn brilliance_energy(&self) -> f32 {
+        self.energy_brilliance / self.sample_count()
+    }
+    /// The light reflected off the outside per hit sample.
+    #[must_use]
+    pub fn glare_energy(&self) -> f32 {
+        self.energy_glare / self.sample_count()
+    }
+    /// The swing of a computed pixel; `None` for any other count of poses than five and for
+    /// a swing outside 0 to 1, a number that is none included.
+    pub(super) fn scintillation_swing(&self) -> Option<f32> {
+        (self.scint_poses == SCINTILLATION_POSES && (0.0..=1.0).contains(&self.scint_swing))
+            .then_some(self.scint_swing)
     }
 }
 /// Owned counts; no full paths or per-redraw array copies.
@@ -111,50 +141,22 @@ pub struct OpticalImage {
     pub height: u32,
     pub samples: u32,
     pub fire_computed: bool,
-    /// Whether the per-pixel scintillation temporal term was requested and traced.
+    /// Whether the scintillation layer was requested and the pixels hold what was computed.
+    /// `false` for a map that came without it; it then has no swing to read.
     pub scint_computed: bool,
+    /// Whether the energy fields of the pixels hold what was computed. `false` for a map that
+    /// came without them; its zeros are then no measurement.
+    pub energy_computed: bool,
     pub origin: [u32; 2],
     pub pixels: Vec<OpticalPixel>,
     pub total: OpticalPixel,
 }
 impl OpticalImage {
-    /// Variance over the rock poses of the weight pixel `i`'s centre ray returned with; `None`
-    /// where it was not computed.
-    ///
-    /// For an isotropic stone a pose weighs 0 or 1 and this is the Bernoulli variance
-    /// `p (1 - p)` of the returned fraction `p`: 0, 0.16 or 0.24 (five poses). For an
-    /// anisotropic stone each of the two eigenmodes is worth a half, so a pose weighs 0, a
-    /// half or 1, and the variance is `mean(w^2) - mean(w)^2`: 0 when the same modes return
-    /// at every pose (one mode steadily returned is not flicker), at most 0.24. This is the
-    /// grid's `cell_temporal_variance` on the image's counts.
+    /// The scintillation of the whole image, 0 to 100: the mean of
+    /// [`scintillation_index_at`](super::scintillation_index_at) over the computed pixels;
+    /// `None` without one, which is no figure of zero.
     #[must_use]
-    pub fn temporal_variance(&self, pixel: usize) -> Option<f32> {
-        let p = self.pixels.get(pixel)?;
-        if p.scint_poses == 0 {
-            return None;
-        }
-        let poses = f32::from(p.scint_poses);
-        let mean = f32::from(p.scint_returned) / poses;
-        if p.modes < 2 {
-            return Some(mean - mean * mean);
-        }
-        // Two mode traces per pose: the squared weights sum to a quarter per pose with one
-        // mode returned and one per pose with both, `(returned + 2 both) / 4`, over
-        // `poses / 2` poses.
-        let squares = f32::from(u16::from(p.scint_returned) + 2 * u16::from(p.scint_both));
-        let mean_sq = squares / (2.0 * poses);
-        Some((mean_sq - mean * mean).max(0.0))
-    }
-
-    /// The map-domain scintillation of the whole image, 0 to 100: the module's own spatial
-    /// term over every hit pixel's brilliance fraction, combined 60/40 with the mean
-    /// temporal variance of the pixels whose temporal term was computed.
-    ///
-    /// This is **not** the HUD's grid value: it samples the visible area in image pixels and
-    /// judges each pixel against its own eye direction, where the grid fires a parallel fan
-    /// judged against the camera axis. The two agree in trend, not in value.
-    #[must_use]
-    pub fn scintillation_pct(&self) -> f32 {
+    pub fn scintillation_pct(&self) -> Option<f32> {
         super::image_scint::image_scintillation_pct(self)
     }
 }
@@ -195,7 +197,8 @@ pub struct OpticalImageRequest<'a> {
     pub material: &'a GemMaterial,
     pub environment: EnvironmentSource<'a>,
     pub want_fire: bool,
-    /// Also trace the per-pixel scintillation temporal term (five rock poses, centre ray).
+    /// Also trace the scintillation layer (the swing of each pixel's lightness over the five
+    /// cameras of the rock, centre ray).
     pub want_scintillation: bool,
     /// The orbit pose `[yaw, pitch, distance]` [`Self::camera`] was built from, before any
     /// roll or pan. Required (and checked) when `want_scintillation` is set, although the rock

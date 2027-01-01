@@ -2,65 +2,7 @@ import { Theme } from "../../theme.slint";
 import { DesignLightingModel } from "../../models/design_lighting.slint";
 import { SettingLabel } from "setting_label.slint";
 import { KitIcon, KitIcons } from "../kit/kit.slint";
-
-// One wide button of the "Lighting for this design" group. `kind` 1 is the main action (the
-// dialog's cyan). Tab reaches it, Space or Enter presses it.
-component DesignLightingButton inherits Rectangle {
-    in property <string> text;
-    in property <string> hint;
-    in property <int> kind: 0;
-    in property <bool> enabled: true;
-    callback clicked();
-
-    height: 28px;
-    border-radius: Theme.radius-sm;
-    background: !root.enabled
-        ? Theme.surface-disabled
-        : (root.kind == 1
-            ? (design_touch.has-hover ? Theme.accent-cyan-hover : Theme.accent-cyan)
-            : (design_touch.has-hover ? Theme.surface-raised : Theme.surface-sunken));
-    border-width: design_focus.has-focus ? 2px : (root.kind == 1 ? 0px : 1px);
-    border-color: design_focus.has-focus ? Theme.accent-cyan-hover : Theme.border-dialog;
-
-    accessible-role: AccessibleRole.button;
-    accessible-label: root.text;
-    accessible-description: root.hint;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled {
-            root.clicked();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    design_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    Text {
-        text: root.text;
-        font-size: 11px;
-        font-weight: root.kind == 1 ? 700 : 600;
-        color: !root.enabled ? Theme.text-disabled : (root.kind == 1 ? Theme.text-on-accent : Theme.text-secondary);
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-
-    design_touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.clicked(); }
-    }
-}
+import { ActionButton } from "../chip_toggle.slint";
 
 // The "This design" block of the Lighting tab: remembers the lighting you see now (rig, light,
 // exposure, glare, backdrop, head shadow, environment map) for the open design.
@@ -76,7 +18,7 @@ export component DesignLightingSection inherits VerticalLayout {
 
     SettingLabel {
         text: "Lighting This Design Opens With";
-        hint: "Remember this lighting for the open design. It is kept in your library on this computer, not in the design file. It comes back when you open the design for editing, not while it is only shown view-only from the catalog.";
+        hint: "Remember this lighting for the open design. It is kept in your library on this computer, not in the design file. It comes back when you open the design for editing, not while it is only shown view-only from the library.";
     }
 
     // The status text always shows; the star in the saved list marks a matching entry only.
@@ -96,17 +38,19 @@ export component DesignLightingSection inherits VerticalLayout {
         }
     }
 
-    DesignLightingButton {
-        kind: 1;
+    ActionButton {
+        height: 28px;
+        primary: true;
+        weight: 700;
         text: "Use This Lighting for This Design";
-        hint: DesignLightingModel.available
-            ? "Save the lighting you see now (rig, light, exposure, glare, backdrop, head shadow and environment map) for this design. Saving again replaces it."
-            : "Open or create a design first.";
+        hint: "Save the lighting you see now (rig, light, exposure, glare, backdrop, head shadow and HDR map) for this design. Saving again replaces it.";
+        reason: "Open or create a design first.";
         enabled: DesignLightingModel.available;
         clicked => { DesignLightingModel.use_for_design(); }
     }
 
-    if DesignLightingModel.has_saved: DesignLightingButton {
+    if DesignLightingModel.has_saved: ActionButton {
+        height: 28px;
         text: "Forget for This Design";
         hint: "Remove this design's saved lighting and go back to your normal lighting.";
         clicked => { DesignLightingModel.forget_for_design(); }

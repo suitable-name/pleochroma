@@ -39,22 +39,32 @@ pub fn dispersion_model_dto(model: &DispersionModel) -> DispersionModelDto {
 /// index at or below 1.
 #[must_use]
 pub fn dispersion_model_from_dto(dto: &DispersionModelDto) -> Option<DispersionModel> {
-    let model = match *dto {
-        DispersionModelDto::Sellmeier1 { b1, c1 } => DispersionModel::Sellmeier1 {
+    usable_model(match *dto {
+        DispersionModelDto::Sellmeier1 { b1, c1 } => Some(DispersionModel::Sellmeier1 {
             b1: narrow(b1),
             c1: narrow(c1),
-        },
-        DispersionModelDto::Sellmeier3 { b, c } => DispersionModel::Sellmeier3 {
+        }),
+        DispersionModelDto::Sellmeier3 { b, c } => Some(DispersionModel::Sellmeier3 {
             b: b.map(narrow),
             c: c.map(narrow),
-        },
-        DispersionModelDto::Cauchy { a, b, c } => DispersionModel::Cauchy {
+        }),
+        DispersionModelDto::Cauchy { a, b, c } => Some(DispersionModel::Cauchy {
             a: narrow(a),
             b: narrow(b),
             c: narrow(c),
-        },
-    };
-    model.validate().is_ok().then_some(model)
+        }),
+        // A model kind a newer format crate adds: this build cannot evaluate it, so it reads
+        // as no model and the caller falls back to the index pair.
+        _ => None,
+    })
+}
+
+/// `converted` (the model of a kind this build knows, `None` for a kind it does not) when
+/// [`DispersionModel::validate`] accepts it. Pulled out of [`dispersion_model_from_dto`] so the
+/// unknown-kind answer is tested without such a kind, which cannot be built outside the format
+/// crate.
+fn usable_model(converted: Option<DispersionModel>) -> Option<DispersionModel> {
+    converted.filter(|model| model.validate().is_ok())
 }
 
 /// `model` as the JSON text of a material row's `dispersion_model_json` column, the same
@@ -105,8 +115,9 @@ mod tests {
         ]
     }
 
-    /// The file form and back gives the identical `f32` bits for every kind, and the file
-    /// holds the short decimal, not the widened `f32` digits.
+    /// The file form and back gives the identical `f32` bits for every kind, and the
+    /// file holds the short decimal, not the widened `f32` digits. It fails if the writer
+    /// stopped using the guarded `stored_f64` (a plain `f64::from` writes `1.7000000476837158`).
     #[test]
     fn the_file_form_round_trips_every_kind_bit_for_bit() {
         for model in models() {
@@ -165,6 +176,18 @@ mod tests {
             assert_eq!(dispersion_model_from_json(json), None, "{json}");
             assert_eq!(dispersion_dto_from_json(json), None, "{json}");
         }
+    }
+
+    /// A model kind this build does not know converts to `None`, so the caller falls back
+    /// to the index pair; a known, valid kind passes through unchanged.
+    #[test]
+    fn an_unknown_model_kind_reads_as_no_model() {
+        assert_eq!(usable_model(None), None);
+        for model in models() {
+            assert_eq!(usable_model(Some(model)), Some(model), "{model:?}");
+        }
+        let resonant = DispersionModel::Sellmeier1 { b1: 1.0, c1: 0.36 };
+        assert_eq!(usable_model(Some(resonant)), None);
     }
 
     /// A file table that fails validation (a resonance at 600 nm) does not become a model.

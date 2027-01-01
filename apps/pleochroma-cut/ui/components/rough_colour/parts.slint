@@ -42,13 +42,16 @@ export component Rows inherits VerticalLayout {
 }
 
 // The Compare step's three panes side by side (photo, render, difference), each with its title.
-// A pane with no picture says why, instead of an empty dark box. A click on any pane reports
-// where, as fractions of the pane (the window turns it into a pixel of the photo).
+// A pane with no picture says why, instead of an empty dark box. A click on any pane reports the
+// point in pixels with the size of the pane; the window turns it into a pixel of the photo.
 export component ComparePanes inherits HorizontalLayout {
     in property <image> photo;
     in property <image> render;
     in property <image> heat;
-    callback clicked(float, float);
+    // The click in pixels of the pane and the pane's size in pixels: x, y, width, height. The
+    // picture is drawn contained, so the window maps the click into the picture and drops one
+    // that lands on the padding.
+    callback clicked(float, float, float, float);
 
     spacing: 8px;
     for entry in [
@@ -82,7 +85,7 @@ export component ComparePanes inherits HorizontalLayout {
                 vertical-alignment: center;
             }
             TouchArea {
-                clicked => { root.clicked(self.mouse-x / self.width, self.mouse-y / self.height); }
+                clicked => { root.clicked(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px); }
             }
         }
     }

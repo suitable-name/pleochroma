@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use rusqlite::params;
 
 /// The nullable columns added to `stone_pose_choice`, with their `ALTER TABLE` text.
-const CHOICE_COLUMNS: [(&str, &str); 3] = [
+const CHOICE_COLUMNS: [(&str, &str); 4] = [
     (
         "free_pose_json",
         "ALTER TABLE stone_pose_choice ADD COLUMN free_pose_json TEXT",
@@ -36,6 +36,12 @@ const CHOICE_COLUMNS: [(&str, &str); 3] = [
     (
         "reason",
         "ALTER TABLE stone_pose_choice ADD COLUMN reason TEXT",
+    ),
+    // The pose the colour wizard chose, apart from the planner's own `pose`. NULL is a row
+    // an older build wrote, whose one pose counts as the wizard's alone.
+    (
+        "wizard_pose",
+        "ALTER TABLE stone_pose_choice ADD COLUMN wizard_pose INTEGER",
     ),
 ];
 
@@ -58,8 +64,9 @@ impl Database {
         Ok(())
     }
 
-    /// Sets the pose of one stone back to the canonical one: the row is removed when it holds
-    /// nothing else, and keeps its free pose, lock and Reason otherwise.
+    /// Sets the colour wizard's pose of one stone back to the canonical one. Only the
+    /// wizard's slot is cleared: the planner's own box pose, free pose, lock and Reason of the
+    /// stone stay. The row is removed when nothing is left in it.
     ///
     /// # Errors
     ///
@@ -73,17 +80,57 @@ impl Database {
         let (layout, stone) = (i64::from(layout_index), i64::from(stone_index));
         self.conn
             .execute(
-                "UPDATE stone_pose_choice SET pose = 0
-                 WHERE plan_id = ?1 AND layout_index = ?2 AND stone_index = ?3
-                   AND (free_pose_json IS NOT NULL OR locked IS NOT NULL OR reason IS NOT NULL)",
+                // A row an older build wrote (NULL `wizard_pose`) holds the
+                // wizard's pose in `pose`, so clearing the wizard's slot clears it too; left in
+                // `pose` it would read as a planner choice.
+                "UPDATE stone_pose_choice
+                 SET pose = CASE WHEN wizard_pose IS NULL THEN 0 ELSE pose END, wizard_pose = 0
+                 WHERE plan_id = ?1 AND layout_index = ?2 AND stone_index = ?3",
                 params![plan_id, layout, stone],
             )
             .context("Failed to reset a stone pose")?;
+        self.delete_empty_stone_row(plan_id, layout, stone)
+    }
+
+    /// Stores the colour wizard's non-canonical pose of one stone, apart from the
+    /// planner's own pose of the stone, which is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the upsert fails.
+    pub(in crate::db::sqlite) fn set_wizard_pose(
+        &self,
+        plan_id: i64,
+        layout_index: u32,
+        stone_index: u32,
+        pose: u8,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO stone_pose_choice (plan_id, layout_index, stone_index, pose, wizard_pose)
+                 VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT(plan_id, layout_index, stone_index)
+                 DO UPDATE SET wizard_pose = excluded.wizard_pose",
+
+                params![
+                    plan_id,
+                    i64::from(layout_index),
+                    i64::from(stone_index),
+                    i64::from(pose)
+                ],
+            )
+            .context("Failed to store a stone pose choice")?;
+        Ok(())
+    }
+
+    /// Removes the row of a stone that says nothing in either slot.
+    fn delete_empty_stone_row(&self, plan_id: i64, layout: i64, stone: i64) -> Result<()> {
         self.conn
             .execute(
                 "DELETE FROM stone_pose_choice
                  WHERE plan_id = ?1 AND layout_index = ?2 AND stone_index = ?3
-                   AND free_pose_json IS NULL AND locked IS NULL AND reason IS NULL",
+                   AND pose = 0 AND free_pose_json IS NULL AND locked IS NULL AND reason IS NULL
+                   AND COALESCE(wizard_pose, 0) = 0",
                 params![plan_id, layout, stone],
             )
             .context("Failed to clear a stone pose choice")?;
@@ -101,21 +148,27 @@ impl Database {
     pub fn set_stone_choice(&self, plan_id: i64, row: &StoneChoiceRow) -> Result<()> {
         let (layout, stone) = (i64::from(row.layout_index), i64::from(row.stone_index));
         if row.is_default() {
+            // The planner's slot is emptied; the colour wizard's pose of the stone stays.
             self.conn
                 .execute(
-                    "DELETE FROM stone_pose_choice
+                    "UPDATE stone_pose_choice
+                     SET pose = 0, free_pose_json = NULL, locked = NULL, reason = NULL
                      WHERE plan_id = ?1 AND layout_index = ?2 AND stone_index = ?3",
                     params![plan_id, layout, stone],
                 )
                 .context("Failed to clear a stone choice")?;
-            return Ok(());
+            return self.delete_empty_stone_row(plan_id, layout, stone);
         }
+        // A new row is the planner's alone (`wizard_pose` 0); on a row an older build wrote the
+        // old pose moves to the wizard's slot before the planner's pose replaces it.
         self.conn
             .execute(
                 "INSERT INTO stone_pose_choice
-                    (plan_id, layout_index, stone_index, pose, free_pose_json, locked, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    (plan_id, layout_index, stone_index, pose, free_pose_json, locked, reason,
+                     wizard_pose)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
                  ON CONFLICT(plan_id, layout_index, stone_index) DO UPDATE SET
+                    wizard_pose = COALESCE(wizard_pose, pose),
                     pose = excluded.pose,
                     free_pose_json = excluded.free_pose_json,
                     locked = excluded.locked,
@@ -161,20 +214,57 @@ impl Database {
             })?
             .collect()
         };
-        // The query runs as it is, with no look at `sqlite_master` first: a table or a column an
-        // older build did not have answers with an error that names it.
+        // The query runs as it is, with no look at `sqlite_master` first. Only when it fails is
+        // the table's layout asked (never the wording of the error): a table of the older layout
+        // is read in the second form, and a table that does not exist reads as no choices.
         let extended = list(
             "SELECT layout_index, stone_index, pose, free_pose_json, locked, reason
-             FROM stone_pose_choice WHERE plan_id = ?1 ORDER BY layout_index, stone_index",
+             FROM stone_pose_choice WHERE plan_id = ?1
+               AND (pose <> 0 OR free_pose_json IS NOT NULL OR locked IS NOT NULL
+                    OR reason IS NOT NULL)
+               AND (wizard_pose IS NOT NULL OR free_pose_json IS NOT NULL
+                    OR locked IS NOT NULL OR reason IS NOT NULL)
+             ORDER BY layout_index, stone_index",
         );
+        // A legacy row (NULL `wizard_pose`, nothing else set) holds a pose an older build wrote
+        // for the colour wizard: it is the wizard's alone, never a planner choice.
         let rows = match extended {
-            Err(error) if error.to_string().contains("no such column") => list(
-                "SELECT layout_index, stone_index, pose, NULL, NULL, NULL
-                 FROM stone_pose_choice WHERE plan_id = ?1 ORDER BY layout_index, stone_index",
+            // A table of the oldest layout has only such poses: no planner choice at all.
+            Err(_) if self.stone_pose_choice_is_legacy() => Ok(Vec::new()),
+            // A file with the choice columns but not migrated to `wizard_pose` yet.
+            Err(_) if self.stone_pose_choice_lacks_wizard_pose() => list(
+                "SELECT layout_index, stone_index, pose, free_pose_json, locked, reason
+                 FROM stone_pose_choice WHERE plan_id = ?1
+                   AND (free_pose_json IS NOT NULL OR locked IS NOT NULL OR reason IS NOT NULL)
+                 ORDER BY layout_index, stone_index",
             ),
             other => other,
         };
         tolerate_missing_table(rows, Vec::new())
             .with_context(|| format!("Failed to read the stone choices of plan {plan_id}"))
+    }
+
+    /// Whether `stone_pose_choice` exists with its pose columns but without one of the later
+    /// `free_pose_json`, `locked` or `reason` columns: the layout an older build wrote. Read from
+    /// the schema; a table that does not exist, or a schema that cannot be read, is not that
+    /// layout.
+    pub(in crate::db::sqlite) fn stone_pose_choice_is_legacy(&self) -> bool {
+        Self::column_names(&self.conn, "stone_pose_choice").is_ok_and(|columns| {
+            let has = |name: &str| columns.iter().any(|column| column == name);
+            has("layout_index")
+                && has("stone_index")
+                && has("pose")
+                && !(has("free_pose_json") && has("locked") && has("reason"))
+        })
+    }
+
+    /// Whether `stone_pose_choice` exists with its pose column but without `wizard_pose`:
+    /// a file this build has not migrated yet (a read-only one). Its one pose counts as the
+    /// colour wizard's.
+    pub(in crate::db::sqlite) fn stone_pose_choice_lacks_wizard_pose(&self) -> bool {
+        Self::column_names(&self.conn, "stone_pose_choice").is_ok_and(|columns| {
+            let has = |name: &str| columns.iter().any(|column| column == name);
+            has("pose") && !has("wizard_pose")
+        })
     }
 }

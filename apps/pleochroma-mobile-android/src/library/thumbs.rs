@@ -11,6 +11,8 @@
 
 use std::{
     collections::HashSet,
+    io,
+    ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::JoinHandle,
@@ -67,11 +69,39 @@ impl Shared {
     }
 }
 
+/// The numbers of the workers that still have to start when `running` of them run.
+const fn missing(running: usize) -> Range<usize> {
+    running..WORKERS
+}
+
+/// The workers that run.
+#[derive(Default)]
+struct Crew(Mutex<Vec<JoinHandle<()>>>);
+
+impl Crew {
+    /// Starts the missing workers with `start`; after a refusal the rest waits for the next
+    /// call.
+    fn fill(&self, start: impl Fn(usize) -> io::Result<JoinHandle<()>>) {
+        let mut workers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for number in missing(workers.len()) {
+            match start(number) {
+                Ok(join) => workers.push(join),
+                Err(error) => {
+                    tracing::warn!(%error, "a thumbnail worker could not start");
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// The worker threads. Dropping the pool stops and joins them (waiting at most two
 /// seconds each).
 pub(super) struct ThumbPool {
     shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
+    crew: Crew,
+    handle: LibraryHandle,
+    weak: Weak<AppWindow>,
 }
 
 impl ThumbPool {
@@ -81,24 +111,35 @@ impl ThumbPool {
             state: Mutex::new(PoolState::default()),
             wake: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(WORKERS);
-        for number in 0..WORKERS {
-            let (shared, handle, weak) = (Arc::clone(&shared), handle.clone(), weak.clone());
-            let spawned = std::thread::Builder::new()
+        let pool = Self {
+            shared,
+            crew: Crew::default(),
+            handle: handle.clone(),
+            weak: weak.clone(),
+        };
+        pool.start_missing();
+        pool
+    }
+
+    /// Starts the workers that are not running.
+    fn start_missing(&self) {
+        self.crew.fill(|number| {
+            let (shared, handle, weak) = (
+                Arc::clone(&self.shared),
+                self.handle.clone(),
+                self.weak.clone(),
+            );
+            std::thread::Builder::new()
                 .name(format!("library-thumb-{number}"))
-                .spawn(move || work(&shared, &handle, &weak));
-            match spawned {
-                Ok(join) => workers.push(join),
-                Err(error) => tracing::warn!(%error, "a thumbnail worker could not start"),
-            }
-        }
-        Self { shared, workers }
+                .spawn(move || work(&shared, &handle, &weak))
+        });
     }
 
     /// Replaces the wishes. The job to make first goes last.
     pub fn set_wanted(&self, jobs: Vec<Job>) {
         self.shared.lock().wanted = jobs;
         self.shared.wake.notify_all();
+        self.start_missing();
     }
 
     /// Stops the workers and waits briefly for them.
@@ -109,7 +150,12 @@ impl ThumbPool {
             state.wanted.clear();
         }
         self.shared.wake.notify_all();
-        for worker in self.workers.drain(..) {
+        let workers = self
+            .crew
+            .0
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for worker in workers.drain(..) {
             join_briefly(worker, "library-thumb");
         }
     }
@@ -246,6 +292,31 @@ mod tests {
         assert_eq!(indices, [4, 3, 2, 0]);
         assert!(jobs.iter().all(|job| job.edge == LIST_EDGE));
         assert_eq!(wishes(0, &|_| 0, (0, 3), &never, GRID_EDGE).len(), 0);
+    }
+
+    #[test]
+    fn missing_thumbnail_workers_are_started_with_the_next_wish() {
+        assert_eq!(missing(0), 0..2);
+        assert_eq!(missing(1), 1..2);
+        assert_eq!(missing(WORKERS).len(), 0);
+
+        let noted = std::cell::RefCell::new(Vec::new());
+        let start = |number: usize| {
+            noted.borrow_mut().push(number);
+            if noted.borrow().len() == 2 {
+                return Err(io::Error::other("no threads"));
+            }
+            std::thread::Builder::new().spawn(|| {})
+        };
+        let crew = Crew::default();
+        crew.fill(start);
+        assert_eq!(*noted.borrow(), [0, 1]);
+        crew.fill(start);
+        assert_eq!(*noted.borrow(), [0, 1, 1]);
+        crew.fill(start);
+        assert_eq!(*noted.borrow(), [0, 1, 1]);
+        let running = crew.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+        assert_eq!(running, 2);
     }
 
     #[test]

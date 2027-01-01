@@ -11,6 +11,7 @@ use super::{ChunkRayBuffers, SceneBuffers};
 use crate::{
     optics::tables::OPTICS_TABLES_BINDING,
     renderer::gpu::{
+        cie_tables::CIE_TABLES_BINDING,
         compute,
         event_wavefront::EwKernel,
         frame::{LIVE_PIXELS_BINDING, event_wavefront_uses_tables},
@@ -21,18 +22,21 @@ use crate::{
 ///
 /// Slot meaning: 0 camera, 1 transport params, 2 material, 3 planes, 4..7 and 9 the finalize
 /// outputs, 8 facet finishes, 10 HDR texels, 11 HDR dims, 12 distribution func, 13 distribution
-/// cdf, 14 distribution dims, 40 `ew` params, 41 ray core, 42 ray chan, 43 ray hit.
+/// cdf, 14 distribution dims, 40 `ew` params, 41 ray core, 42 ray chan, 43 ray hit, 220 the CIE
+/// tables (a uniform buffer, bound by the kernels that reach `cie_1931_cmf` or
+/// `d65_relative_spectral_power`: the environment lookups, the scatter-point NEE, the exit split
+/// resolution and the final spectral integration).
 #[must_use]
 pub const fn kernel_slots(kernel: EwKernel) -> &'static [u32] {
     match kernel {
         EwKernel::Generate => &[0, 1, 40, 41, 42],
-        EwKernel::Extend => &[1, 2, 3, 10, 11, 12, 14, 40, 41, 42, 43],
+        EwKernel::Extend => &[1, 2, 3, 10, 11, 12, 14, 40, 41, 42, 43, 220],
         EwKernel::ScatterOriented => &[1, 2, 3, 40, 41, 42, 43],
         // No ray_hit: the parked scatter event lives in the core, which keeps this kernel at
         // 8 storage buffers (material, planes, finishes, texels, func, cdf, core, chan).
-        EwKernel::NeeHg => &[1, 2, 3, 8, 10, 11, 12, 13, 14, 40, 41, 42],
+        EwKernel::NeeHg => &[1, 2, 3, 8, 10, 11, 12, 13, 14, 40, 41, 42, 220],
         EwKernel::Surface => &[1, 2, 3, 8, 40, 41, 42, 43],
-        EwKernel::ArmFrosted => &[1, 2, 3, 10, 11, 12, 13, 14, 40, 41, 42, 43],
+        EwKernel::ArmFrosted => &[1, 2, 3, 10, 11, 12, 13, 14, 40, 41, 42, 43, 220],
         // `Scatter` (the plain haze) reads no plane: no shared copy is filled and `planes` is not
         // bound. `ZonedAbsorb` reads only the zone table of the material and the hit's `t` and
         // arm.
@@ -41,13 +45,17 @@ pub const fn kernel_slots(kernel: EwKernel) -> &'static [u32] {
         | EwKernel::ArmUniEntry
         | EwKernel::ArmUniEntryTransmit
         | EwKernel::ArmUniEntryFinish
+        // The uniaxial internal arm draws no light-density weight at a crystal exit (the volume
+        // shadow has no competing density there), so neither half reaches the distribution.
+        | EwKernel::ArmUniInternal
+        | EwKernel::ArmUniInternalTransmit
         | EwKernel::Tail
         | EwKernel::ZonedAbsorb => &[1, 2, 40, 41, 42, 43],
-        EwKernel::ArmUniInternal | EwKernel::ArmUniInternalTransmit | EwKernel::ArmGeneric => {
-            &[1, 2, 12, 14, 40, 41, 42, 43]
-        }
-        EwKernel::SplitResolve => &[1, 2, 3, 10, 11, 40, 41, 42, 43],
-        EwKernel::Finalize => &[1, 4, 5, 6, 7, 9, 40, 41, 42],
+        // The generic arm weighs a transmitted exit against the light density
+        // (`nee_light_pdf`), which reads `dist_func` and the distribution dims.
+        EwKernel::ArmGeneric => &[1, 2, 12, 14, 40, 41, 42, 43],
+        EwKernel::SplitResolve => &[1, 2, 3, 10, 11, 40, 41, 42, 43, 220],
+        EwKernel::Finalize => &[1, 4, 5, 6, 7, 9, 40, 41, 42, 220],
     }
 }
 
@@ -79,6 +87,7 @@ fn slot_buffer<'a>(
         41 => (&chunk.ray_core, None),
         42 => (&chunk.ray_chan, None),
         43 => (&chunk.ray_hit, None),
+        CIE_TABLES_BINDING => (&scene.cie_tables, None),
         _ => unreachable!("kernel_slots lists only known slots"),
     }
 }
@@ -172,17 +181,10 @@ mod tests {
     /// i.e. a silent black frame in the worker.
     #[test]
     fn host_slots_equal_the_bindings_each_entry_point_reaches() {
-        use naga::{
-            front::wgsl,
-            valid::{Capabilities, ValidationFlags, Validator},
-        };
+        use crate::renderer::shader_validation_tests::module_cache::validated;
 
         for kernel in EwKernel::ALL {
-            let source = kernel.source();
-            let module = wgsl::parse_str(source).expect("generated kernel parses");
-            let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-                .validate(&module)
-                .expect("generated kernel validates");
+            let (module, info) = &*validated(kernel.entry_point(), kernel.source());
             let ep_idx = module
                 .entry_points
                 .iter()
@@ -204,6 +206,39 @@ mod tests {
                 "{kernel:?}: host bind table disagrees with the shader"
             );
         }
+    }
+
+    /// The plain haze scatter kernel reads no plane, so it neither binds `planes`
+    /// (slot 3) nor fills or reaches the workgroup copy `planes_shared`; a kernel that does read
+    /// planes (`Extend`) still reaches it, which keeps the probe from passing vacuously.
+    #[test]
+    fn the_plain_scatter_kernel_binds_and_fills_no_planes() {
+        use crate::renderer::shader_validation_tests::module_cache::validated;
+
+        assert!(!kernel_slots(EwKernel::Scatter).contains(&3));
+        assert!(kernel_slots(EwKernel::Extend).contains(&3));
+        let reaches_planes_shared = |kernel: EwKernel| -> bool {
+            let (module, info) = &*validated(kernel.entry_point(), kernel.source());
+            let ep_idx = module
+                .entry_points
+                .iter()
+                .position(|ep| ep.name == kernel.entry_point())
+                .expect("entry point exists");
+            let ep_info = info.get_entry_point(ep_idx);
+            module
+                .global_variables
+                .iter()
+                .filter(|(_, var)| var.name.as_deref() == Some("planes_shared"))
+                .any(|(handle, _)| !ep_info[handle].is_empty())
+        };
+        assert!(
+            reaches_planes_shared(EwKernel::Extend),
+            "the probe no longer finds planes_shared in a kernel that fills it"
+        );
+        assert!(
+            !reaches_planes_shared(EwKernel::Scatter),
+            "the plain scatter kernel fills planes_shared again"
+        );
     }
 
     #[test]

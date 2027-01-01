@@ -8,8 +8,8 @@
 //! by `n^2` at the interfaces is omitted because every path starts and ends in the same medium,
 //! where it cancels exactly.
 
-use glam::{DQuat, DVec2, DVec3};
-use pleochroma::optics::zoning::ZoneKernel;
+use glam::{DVec2, DVec3};
+use pleochroma::{cast::f64_to_f32, optics::zoning::ZoneKernel};
 
 use super::{
     ForwardOptions, StoneIndex,
@@ -22,51 +22,10 @@ use super::{
     surface::{Scatter, SurfaceMap, scatter},
 };
 use crate::rough_plan::{
-    locate::{RigProfile, Rigid, Scene},
+    locate::{RigProfile, RigidFrame, Scene},
     photometry::WorkingGrid,
     shape::RoughMesh,
 };
-
-/// The mesh-to-rig transform with its quaternion and the inverse built once; the same
-/// arithmetic as [`Rigid::to_rig`] and its siblings, which rebuild the quaternion at every call.
-#[derive(Debug, Clone, Copy)]
-pub struct Transform {
-    quat: DQuat,
-    inverse: DQuat,
-    translation: DVec3,
-}
-
-impl Transform {
-    /// The transform of `rigid`.
-    pub fn new(rigid: &Rigid) -> Self {
-        let quat = rigid.quat();
-        Self {
-            quat,
-            inverse: quat.inverse(),
-            translation: DVec3::from_array(rigid.translation),
-        }
-    }
-
-    /// A point of the mesh in the rig frame.
-    fn to_rig(self, point: DVec3) -> DVec3 {
-        self.quat * point + self.translation
-    }
-
-    /// A direction of the mesh frame in the rig frame.
-    fn dir_to_rig(&self, dir: DVec3) -> DVec3 {
-        self.quat * dir
-    }
-
-    /// A point of the rig in the mesh frame.
-    fn to_mesh(self, point: DVec3) -> DVec3 {
-        self.inverse * (point - self.translation)
-    }
-
-    /// A direction of the rig in the mesh frame.
-    fn dir_to_mesh(&self, dir: DVec3) -> DVec3 {
-        self.inverse * dir
-    }
-}
 
 /// The constants of every rig view in `views`, built once for the whole trace.
 pub fn view_frames(
@@ -86,7 +45,7 @@ pub fn view_frames(
 pub struct TraceCtx<'a> {
     pub scene: Scene<'a>,
     /// The scene's alignment, with its quaternion built once.
-    pub transform: Transform,
+    pub transform: RigidFrame,
     /// Per rig view (index into the profile), its camera basis and panel axes; `None` for a view
     /// that is not traced.
     pub frames: Vec<Option<ViewFrame>>,
@@ -183,14 +142,14 @@ pub fn trace_sample(
     let Some((mut pos, mut dir)) = ray else {
         return Terminal::LostInvalid(1.0);
     };
-    let n_surround = ctx.scene.rig.surround_n;
-    let n_stone = ctx.index.n_at(ctx.scene.rig.stone_n, lambda_nm);
+    let n_surround = ctx.scene.rig().surround_n;
+    let n_stone = ctx.index.n_at(ctx.scene.rig().stone_n, lambda_nm);
     let mut weight = 1.0_f64;
     let mut inside = false;
     let mut lengths = [0.0_f64; LENGTHS];
 
     for _depth in 0..ctx.opts.max_depth {
-        let Some(hit) = ctx.scene.mesh.first_hit(pos, dir, ctx.eps) else {
+        let Some(hit) = ctx.scene.mesh().first_hit(pos, dir, ctx.eps) else {
             if inside {
                 return Terminal::LostInvalid(weight);
             }
@@ -218,6 +177,9 @@ pub fn trace_sample(
             for (total, part) in lengths.iter_mut().zip(leg) {
                 *total += part;
             }
+            // The inclusion shells keep a tolerance of 0 on purpose, unlike the stone and the
+            // holder (`RoughMesh::ray_eps`): a shell lies wholly inside the material, so the
+            // leg never starts on one and nothing needs skipping.
             let through = ctx.inclusions.iter().any(|shell| {
                 shell
                     .first_hit(pos, dir, 0.0)
@@ -273,14 +235,12 @@ fn escape(
         own_level,
     );
     // The scalar weight carries the channel mean of the light ratio (the quantity the adaptive
-    // sampling and the Monte-Carlo statistics are about); the colour is the factor of each channel
+    // sampling and the Monte-Carlo statistics are about); the color is the factor of each channel
     // against that mean. A grey ratio gives the mean itself and the factors exactly 1.
     let ratio = light.ratio;
-    #[expect(
-        clippy::float_cmp,
-        reason = "a gray ratio is detected by bit-equal channels, which makes the mean and the factors exactly 1"
-    )]
-    let grey_ratio = ratio[0] == ratio[1] && ratio[1] == ratio[2];
+    // A gray ratio is detected by equal channels, which makes the mean and the factors exactly 1.
+    let same = |a: f64, b: f64| a.partial_cmp(&b) == Some(std::cmp::Ordering::Equal);
+    let grey_ratio = same(ratio[0], ratio[1]) && same(ratio[1], ratio[2]);
     let mean = if grey_ratio {
         ratio[0]
     } else {
@@ -298,21 +258,13 @@ fn escape(
     for (slot, &r) in chroma.iter_mut().zip(&ratio) {
         let factor = r / mean;
         flagged |= !chroma_in_range(factor);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the record chroma precision; the factor is clamped to 1 / 1.5 ..= 1.5"
-        )]
-        let clamped = factor.clamp(1.0 / CHROMA_LIMIT, CHROMA_LIMIT) as f32;
-        *slot = clamped;
+        // f32 is the record chroma precision; the factor is clamped to 1 / 1.5 ..= 1.5.
+        *slot = f64_to_f32(factor.clamp(1.0 / CHROMA_LIMIT, CHROMA_LIMIT));
     }
     let mut out = [0.0_f32; LENGTHS];
     for (slot, &l) in out.iter_mut().zip(lengths) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the record storage precision; path lengths in mm are in the normal float range"
-        )]
-        let length = l as f32;
-        *slot = length;
+        // f32 is the record storage precision; path lengths in mm are in the normal float range.
+        *slot = f64_to_f32(l);
     }
     Terminal::Record {
         lengths: out,
@@ -424,31 +376,49 @@ fn reference_alpha(paths: &[(f64, f64)]) -> Option<f64> {
     (weight > 0.0 && mean_path.is_finite() && mean_path > 0.0).then_some(1.0 / mean_path)
 }
 
-/// Traces all samples of working pixel `(x, y)` of `view` and appends its compressed records
-/// (bin after bin, `n_zones` lengths and the weight each) to `records`, their three chroma codes
-/// each to `chroma`, and one count per traced bin to `counts`.
+/// The working pixel [`trace_working_pixel`] traces.
+pub struct PixelTask<'a> {
+    /// The rig view index.
+    pub view: usize,
+    /// The working grid of the view.
+    pub grid: &'a WorkingGrid,
+    /// The pixel's column on the grid.
+    pub x: usize,
+    /// The pixel's row on the grid.
+    pub y: usize,
+    /// The relative standard error the pixel must reach before sampling stops. The error is
+    /// judged on the clear-stone transmittance (the sum of the path weights, absorption 0), which
+    /// stays well above any floor on a large stone.
+    pub target: f64,
+}
+
+/// The buffers [`trace_working_pixel`] appends the records of a pixel to.
+pub struct PixelSink<'a> {
+    /// The compressed records, bin after bin: `n_zones` lengths and the weight each.
+    pub records: &'a mut Vec<f32>,
+    /// The three chroma codes of each record.
+    pub chroma: &'a mut Vec<u8>,
+    /// One record count per traced bin.
+    pub counts: &'a mut Vec<u8>,
+}
+
+/// Traces all samples of the working pixel `task` and appends its compressed records to `sink`.
 ///
-/// `target` is the relative standard error the pixel must reach before sampling stops. The
-/// error is judged on the clear-stone transmittance (the sum of the path weights, absorption 0),
-/// which stays well above any floor on a large stone; the variance is kept at two absorptions,
-/// 0 and the pixel's own reference absorption (optical depth 1 at its mean path), so the solver
-/// can weight a pale and a saturated prediction alike.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the pixel loop needs the context, the pixel, its target, the scratch and both outputs"
-)]
+/// The variance is kept at two absorptions, 0 and the pixel's own reference absorption (optical
+/// depth 1 at its mean path), so the solver can weight a pale and a saturated prediction alike.
 pub fn trace_working_pixel(
     ctx: &TraceCtx<'_>,
-    view: usize,
-    grid: &WorkingGrid,
-    x: usize,
-    y: usize,
-    target: f64,
+    task: &PixelTask<'_>,
     scratch: &mut PixelScratch,
-    records: &mut Vec<f32>,
-    chroma: &mut Vec<u8>,
-    counts: &mut Vec<u8>,
+    sink: PixelSink<'_>,
 ) -> PixelOutput {
+    let PixelTask {
+        view,
+        grid,
+        x,
+        y,
+        target,
+    } = *task;
     let opts = ctx.opts;
     let bins = ctx.traced_bins;
     let pixel_index = y * grid.width + x;
@@ -482,35 +452,8 @@ pub fn trace_working_pixel(
                     s as u64,
                     b as u64,
                 );
-                match trace_sample(ctx, view, ray, own_level, lambda, &mut rng) {
-                    Terminal::Record {
-                        lengths,
-                        weight,
-                        chroma,
-                        flagged,
-                    } => {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "f32 is the record weight precision; the path weight is in the normal float range"
-                        )]
-                        let weight32 = weight as f32;
-                        raw.push(PathRecord {
-                            lengths,
-                            weight: weight32,
-                            chroma,
-                        });
-                        let total: f64 = lengths.iter().map(|&l| f64::from(l)).sum();
-                        scratch.sample_paths.push((weight, total));
-                        acc.exit_weight += weight;
-                        if flagged {
-                            acc.flagged_weight += weight;
-                        }
-                    }
-                    Terminal::Dark => {}
-                    Terminal::LostDepth(w) => acc.lost_depth += w,
-                    Terminal::LostInvalid(w) => acc.lost_invalid += w,
-                    Terminal::Inclusion(w) => acc.lost_inclusion += w,
-                }
+                let terminal = trace_sample(ctx, view, ray, own_level, lambda, &mut rng);
+                acc.absorb(terminal, raw, &mut scratch.sample_paths);
             }
             acc.clear
                 .push(sample_estimate(&scratch.sample_paths, 0.0, bins));
@@ -549,7 +492,7 @@ pub fn trace_working_pixel(
         batch = acc.done;
     }
 
-    finish_pixel(ctx, &acc, scratch, records, chroma, counts)
+    finish_pixel(ctx, &acc, scratch, sink)
 }
 
 /// The running sums of one pixel's sampling loop in [`trace_working_pixel`].
@@ -569,6 +512,43 @@ struct PixelAccum {
     exit_weight: f64,
     flagged_weight: f64,
     converged: bool,
+}
+
+impl PixelAccum {
+    /// Books the end of one traced path: a record goes to the bin's `raw` records and to the
+    /// sample's `sample_paths`, a loss to its running sum.
+    fn absorb(
+        &mut self,
+        terminal: Terminal,
+        raw: &mut Vec<PathRecord>,
+        sample_paths: &mut Vec<(f64, f64)>,
+    ) {
+        match terminal {
+            Terminal::Record {
+                lengths,
+                weight,
+                chroma,
+                flagged,
+            } => {
+                // f32 is the record weight precision.
+                raw.push(PathRecord {
+                    lengths,
+                    weight: f64_to_f32(weight),
+                    chroma,
+                });
+                let total: f64 = lengths.iter().map(|&l| f64::from(l)).sum();
+                sample_paths.push((weight, total));
+                self.exit_weight += weight;
+                if flagged {
+                    self.flagged_weight += weight;
+                }
+            }
+            Terminal::Dark => {}
+            Terminal::LostDepth(w) => self.lost_depth += w,
+            Terminal::LostInvalid(w) => self.lost_invalid += w,
+            Terminal::Inclusion(w) => self.lost_inclusion += w,
+        }
+    }
 }
 
 /// The status bits of a finished pixel: not converged, too much inclusion loss, too much flagged
@@ -598,10 +578,13 @@ fn finish_pixel(
     ctx: &TraceCtx<'_>,
     acc: &PixelAccum,
     scratch: &mut PixelScratch,
-    records: &mut Vec<f32>,
-    chroma: &mut Vec<u8>,
-    counts: &mut Vec<u8>,
+    sink: PixelSink<'_>,
 ) -> PixelOutput {
+    let PixelSink {
+        records,
+        chroma,
+        counts,
+    } = sink;
     let opts = ctx.opts;
     let bins = ctx.traced_bins;
     let &PixelAccum {
@@ -631,20 +614,13 @@ fn finish_pixel(
     } else {
         // Re-normalise by the surviving share when an inclusion removed some paths.
         let scale = (1.0 / n) / (1.0 - inclusion_fraction).max(1e-9);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the compression tolerance precision; a path length in mm is in the normal float range"
-        )]
-        let tolerance = (0.1 / opts.reference_alpha_per_mm) as f32;
+        // f32 is the compression tolerance precision.
+        let tolerance = f64_to_f32(0.1 / opts.reference_alpha_per_mm);
         let zones = ctx.n_zones;
         for raw in &mut scratch.raw {
             for record in &mut *raw {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "f32 is the record weight precision; the renormalised weight is in the normal float range"
-                )]
-                let weight = (f64::from(record.weight) * scale) as f32;
-                record.weight = weight;
+                // f32 is the record weight precision.
+                record.weight = f64_to_f32(f64::from(record.weight) * scale);
             }
             scratch.compressed.clear();
             let range = compress(
@@ -673,20 +649,17 @@ fn finish_pixel(
     } else {
         1.0 / (1.0 - inclusion_fraction).max(1e-9)
     };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the per-pixel storage precision; means, variances and loss fractions are in the normal float range"
-    )]
+    // f32 is the per-pixel storage precision.
     let (mc_mean, mc_variance, mc_mean_clear, mc_variance_clear, loss) = (
-        (reference.mean * renormalise) as f32,
-        (reference.variance_of_mean() * renormalise * renormalise) as f32,
-        (clear.mean * renormalise) as f32,
-        (clear.variance_of_mean() * renormalise * renormalise) as f32,
+        f64_to_f32(reference.mean * renormalise),
+        f64_to_f32(reference.variance_of_mean() * renormalise * renormalise),
+        f64_to_f32(clear.mean * renormalise),
+        f64_to_f32(clear.variance_of_mean() * renormalise * renormalise),
         PixelLoss {
-            depth: (lost_depth / per_path) as f32,
-            invalid: (lost_invalid / per_path) as f32,
-            inclusion: inclusion_fraction as f32,
-            flagged: flagged_fraction as f32,
+            depth: f64_to_f32(lost_depth / per_path),
+            invalid: f64_to_f32(lost_invalid / per_path),
+            inclusion: f64_to_f32(inclusion_fraction),
+            flagged: f64_to_f32(flagged_fraction),
         },
     );
     PixelOutput {

@@ -1,5 +1,7 @@
 export struct DiagramItem {
     id: int,
+    row_url: string,
+    row_revision: string,
     title: string,
     shape: string,
     gear: string,
@@ -23,8 +25,7 @@ export struct DiagramItem {
     // planned" marker from it. Always `false` for a remote-browsed row.
     planner_excluded: bool,
     // Tag names attached to this design, alphabetical.
-    // Filled in bulk by `gui::library::search` via `Database::tags_by_entry`, not one query per
-    // row.
+    // Filled for all rows with one query (`Database::tags_for_entries`).
     tags: [string],
 }
 
@@ -51,7 +52,7 @@ export struct PerformanceFilterRow {
 }
 
 // Decoded catalogue-preview thumbnails for one diagram-list row, returned by
-// `MainWindow.get_preview_thumbnails(id)` -- see `gui::batch::preview_cache`'s module doc
+// `LibraryModel.get_preview_thumbnails(id, version)` -- see `gui::batch::preview_cache`'s module doc
 // comment for why this is a synchronous lookup callback rather than fields on
 // `DiagramItem` itself. `has_front`/`has_top` are independently `false` for a view
 // never generated or still decoding -- `diagram_list.slint` shows a fixed-size
@@ -74,6 +75,9 @@ export struct AngleItem {
     code: string,
     angle: string,
     index_val: string,
+    // The indices one by one, for the chips and the wheel (written and read by `gui::index_list`).
+    // `index_val` is the printed text.
+    index_list: string,
     notes: string,
     // Which side of the girdle this facet cuts: -1 pavilion, 1 crown (the table
     // row counts as crown), 0 neither (a girdle row, or a catalogue row the rule
@@ -90,9 +94,16 @@ export struct AngleItem {
     // Drawn under the facet line inside the same shaded band, so a tool tier reads as
     // one two-line entry rather than two unrelated rows.
     second_line: string,
+    // The place of this step's tier in `EditorModel.tiers` (the value
+    // `EditorModel.selected_tier_index` takes): the flat tiers first, the concave tiers after
+    // them. -1 for a saved library row. Not the `table_row` of `EditorTierItem`, which counts
+    // the heading rows of the table too.
+    table_row: int,
 }
 
 export struct FileItem {
+    // The attachment's id in its library, as text (an id does not fit Slint's `int`).
+    id: string,
     name: string,
     url: string,
     size_str: string,
@@ -125,7 +136,7 @@ export struct IndexChipItem {
 // One row of the Tiers tab's tier list: the Slint-facing mirror of a design tier, converted
 // at the `gui::editor` boundary so the core crates do not depend on Slint.
 // `index` is this tier's position in `Design::tiers`, round-tripped back to Rust by
-// `EditorView.save_tier`/`remove_tier`; the list index identifies the tier.
+// `EditorModel.save_tier`/`remove_tier`; the list index identifies the tier.
 //
 // `mast` is derived by `Design::solve` and shown read-only. The user authors the constraint:
 // `constraint_kind` (0 = meet an unspecified vertex / `MeetConstraint::MeetExisting`,
@@ -153,7 +164,7 @@ export struct EditorTierItem {
     // than millimeters; `constraint_text` then holds the number without the `%`.
     constraint_share: bool,
     mast: string,
-    // The mast in millimetres, `""` without a girdle diameter to anchor the scale. Shown in the
+    // The mast in millimetres, `""` without a girdle width to anchor the scale. Shown in the
     // MAST cell's tooltip, since the cell is narrow and mm is what a cutter dials into a gauge.
     mast_mm: string,
     // The mast unrounded: "Pin to mast" applies this value, so its tooltip quotes it, not the
@@ -212,7 +223,7 @@ export struct EditorTierItem {
     // Tooltip of the SOLVE column:
     // - Unsolved, and this tier is in the unanchored block (`needs_anchor`): the block's remedy
     //   sentence (`pleochroma_cut_core::MissingAnchor::block_sentence`).
-    // - Unsolved, but in another, anchored block: a note pointing at the validation banner.
+    // - Unsolved, but in another, anchored block: a note that another block has no anchor.
     // - Solved: `SolvedTier::detail`, how the mast was obtained, shown verbatim.
     // "" for a stale row, which never solves; the tier table hides the tooltip then.
     strategy_detail: string,
@@ -227,9 +238,14 @@ export struct EditorTierItem {
     // table can badge the offending row. Prefixed "(pre-solve) " when computed without a
     // completed solve (`pleochroma_editor::view_model::rows::warnings`).
     warning_text: string,
+    // The sentence of the row's state mark (`TierRow::state_text`), and whether the mark is the
+    // triangle instead of the tick (`TierRow::needs_look`).
+    state_text: string,
+    needs_look: bool,
     // The angle a pending Optimize outcome would set this tier to (formatted like `angle_deg`), or
     // "" for no change. Only while the outcome still applies (`EditorModel.optimize_can_apply`).
-    // Patched in by `apply_proposed_angles`; the tier table shows it as a ghost beside the angle.
+    // Written by `RowMarks::apply` (`src/gui/editor/view/tier_rows.rs`) at every push of the
+    // rows; the tier table shows it beside the angle.
     proposed_angle: string,
     // 0 = a flat tier (`design.tiers`), 1 = a concave tier (`design.concave_tiers`, cut with a
     // tool). A concave row is read-only in the table (no angle edits, pin, detach, adopt or
@@ -246,19 +262,48 @@ export struct EditorTierItem {
     // link icon and refuses inline edits, the inspector's Tier form shows the relation
     // in its Angle field (prefixed "=") and offers "Remove relation".
     relation_text: string,
+    // The Angle field's seed of a driven tier ("=C1 - 4"), and the note the Tier form shows
+    // under it; both "" for a free angle. Worded by the editor's tier rows.
+    relation_seed: string,
+    relation_note: string,
     // How the design frosts this tier: "" for a polished tier, "Frosted" for a whole frosted
     // tier and "Frosted: 2 of 8" for a tier frosted facet by facet
     // (`Design::tier_frosting_text`). Non-empty marks the row with a frost icon.
     frosting_text: string,
+    // What the table's filter box matches against, built once in Rust
+    // (`state::row_format::tier_search_key`): name, indices, block, strategy, the constraint and the tool line.
+    search_key: string,
+    // The row's place in `EditorModel.table_rows` (the headings count as rows), set by Rust.
+    table_row: int,
+}
+
+// What a row of the tier table is: a block heading or a tier. Every row has the same height,
+// so the table can be a virtualized list.
+export enum TierTableRowKind {
+    Heading,
+    Tier,
+}
+
+// One row of the tier table (`EditorModel.table_rows`, built in Rust from the tiers): a heading
+// ("PAVILION") where the block changes, or the tier at `tier` in `EditorModel.tiers`.
+export struct TierTableEntry {
+    kind: TierTableRowKind,
+    // The position in `EditorModel.tiers` (Tier rows), or -1.
+    tier: int,
+    // The block heading (Heading rows), else "".
+    heading: string,
+    // What a screen reader announces for a heading row: the block and the tiers under it ("Pavilion
+    // block, tiers 1 to 8"); "" on Tier rows. Slint has no heading role, so the label carries it.
+    announcement: string,
 }
 
 // The concave tier form's fields, as typed -- passed whole to
-// `EditorModel.save_concave_tier` and returned whole by `EditorModel.
-// concave_form_data` (a tier read back at full precision, so a re-save of an
+// `EditorModel.save_concave_tier` and returned whole by
+// `EditorModel.concave_form_data` (a tier read back at full precision, so a re-save of an
 // untouched form is a no-op). Every number is a string on purpose: Rust parses them
 // (`pleochroma_editor::loading::parse_concave_tier_form`) and names the offending
-// field in its error, which the inspector reads through `EditorModel.
-// tier_form_error_field` exactly as the flat form does. `tool` is the tool code
+// field in its error, which the inspector reads through
+// `EditorModel.tier_form_error_field` exactly as the flat form does. `tool` is the tool code
 // (`CYL`, `CON`, `CIR`, `DSC`, `SPH`); `tool_angle_deg` is only used by `CON`/`DSC`.
 export struct ConcaveFormData {
     name: string,
@@ -273,6 +318,22 @@ export struct ConcaveFormData {
     diameter_ratio: string,
     tool_angle_deg: string,
     reciprocating: bool,
+}
+
+// The outlines of `concave_tool_picture` as path commands in a box of 100 by 100; `note` says why
+// there is no tool.
+export struct ConcaveToolPicture {
+    side_stone: string,
+    side_tool: string,
+    face_tool: string,
+    note: string,
+}
+
+// What keeps the concave form from being saved; `text` is empty when nothing does.
+export struct ConcaveFormGap {
+    field: string,
+    blank: bool,
+    text: string,
 }
 
 // One row of the gear-remap confirmation panel (`editor_view.slint`) -- shown after
@@ -303,9 +364,9 @@ export struct OptimizeResultRow {
     direction: int,
 }
 
-// The Optimize tab's face-up colour of the starting stone and of the picked candidate, as the
-// screen shows that light. `lighting` names the preset the run used ("under Incandescent
-// (3200K)"). `has` is false when the run measured no tone or no candidate is picked.
+// The Optimize tab's face-up color of the starting stone and of the picked candidate, as the
+// screen shows that light. `lighting` names the preset the run used ("under
+// Incandescent"). `has` is false when the run measured no tone or no candidate is picked.
 export struct OptimizeToneSwatches {
     has: bool,
     before: color,
@@ -330,25 +391,42 @@ export struct DeepSolveTierRow {
     delta: string,
 }
 
-// One tier that the Optimize result would change, built from
-// `pleochroma_cut_core::OptimizeOutcome::changes` (`gui::editor::view::solve_results`). Shown
-// beside `EditorModel.optimize_result_rows`, so the cutter sees which tiers move.
+// One tier the picked Optimize candidate would change, read from the design that Apply would
+// make (`gui::editor::view::solve_results`). `follows` is 'follows C1' for a tier whose angle
+// follows a relation, else empty.
 export struct OptimizeChangeRow {
     tier_number: string,
     name: string,
     from_angle: string,
     to_angle: string,
     delta: string,
+    follows: string,
 }
 
-export struct OpticalMetricsData {
-    brilliance_pct: float,
-    fire_index: float,
-    windowing_pct: float,
-    extinction_pct: float,
-    scintillation: float,
-    render_time_ms: float,
-    accumulated_samples: int,
+// One lighting rig of the rig menu, the Lighting tab's rig card and the rig gallery. Rust fills the
+// whole table once at startup (`gui::startup_settings::push_lighting_rig_tables`, one row per
+// offered `LightingPreset::ALL` entry in that order, so a row's index is the index
+// `lighting_changed` carries); every consumer reads its row, never a parallel array.
+export struct LightingRigRow {
+    // The picker's full name ("Grading Tray (D65 Hemisphere + Head Shadow)").
+    full_name: string,
+    // The name for chips and tiles ("Grading Tray").
+    short_name: string,
+    // A one-line remark for the rig card.
+    blurb: string,
+    // The `KitRigThumb` kind (0-12 the visible-light rigs, 13 and 14 the UV lamps).
+    kind: int,
+    // The menu group: 0 lit model, 1 studio, 2 analysis, 3 UV.
+    group: int,
+    // A Studio rig (pinpoint sources).
+    studio: bool,
+    // A light the Stone Shadow and the Tray Reflection reach
+    // (`LightingPreset::tray_options_apply`): the tray is fixed to the stone, so a light that
+    // follows the camera has none, and a UV lamp has none either.
+    stone_shadow: bool,
+    // A light that stays with the viewer (`LightingPreset::stays_with_viewer`): the Grading
+    // tray and the Contrast view. A loaded HDR map replaces the rig, so a reader checks that too.
+    stays_with_viewer: bool,
 }
 
 // Named lighting presets: only what the row UI needs to display and reference a
@@ -359,6 +437,9 @@ export struct OpticalMetricsData {
 // export-dialog-only hint that the preset carries an HDR environment map; the GPU
 // renders it, and only a very large map falls back to the CPU).
 export struct LightingPresetItem {
+    // The stable key the Lighting tab addresses the preset by (`LightingPreset::key`); a name
+    // or a row can change under an open menu, the key does not.
+    id: string,
     name: string,
     built_in: bool,
     export_usable: bool,
@@ -368,6 +449,20 @@ export struct LightingPresetItem {
     // for the separate, dialog-scoped list this actually matters on.
     selected: bool,
 }
+
+// The question before the app closes, as Rust words it. `save_label` is "" when there is
+// nothing to save, and `save_hint` with it.
+export struct CloseQuestion {
+    heading: string,
+    message: string,
+    save_label: string,
+    save_hint: string,
+    close_label: string,
+    close_hint: string,
+}
+
+// The answer to a save. `question` is not empty when the name is taken: nothing was saved.
+export struct SaveLightingAnswer { saved: bool, question: string }
 
 // Remote rendering: the "Remote coordinator" form (exactly one remote endpoint). Rust owns the
 // real `settings::RemoteEndpoint`; this is just
@@ -389,6 +484,18 @@ export struct WorkerItem {
     // 0 = Full data, 1 = Final picture only -- matches `settings::ExportTransfer`.
     export_transfer_index: int,
 }
+
+// What the metadata editor holds, as typed.
+export struct MetadataDraft {
+    title: string, designer: string, shape: string, facets: string,
+    lw_ratio: string, hw_ratio: string, cw_ratio: string, pw_ratio: string, volume: string,
+}
+
+// A typed field of New Design's Empty form.
+export enum NewDesignField { half-width, length-over-width, depth, gear-teeth, symmetry-order }
+
+// The fields of the metadata editor that Rust judges before a save.
+export enum MetadataField { title, designer, shape, facets, lw-ratio, hw-ratio, cw-ratio, pw-ratio, volume }
 
 export struct DiagramDetailData {
     id: int,
@@ -414,12 +521,6 @@ export struct DiagramDetailData {
     hw_ratio: string,
     cw_ratio: string,
     pw_ratio: string,
-    // Metadata-editor-only fields (see `metadata_editor_dialog.slint`): not shown as
-    // their own chips here, only pre-filled into the edit form. `symmetry_order` is a
-    // display string rather than an int since it's `None`-able and this struct
-    // otherwise never plumbs an "unknown" sentinel through an `int` field.
-    symmetry_order: string,
-    mirror_symmetry: bool,
     // Inferred material, shown as a guess: a catalogue row records only a refractive index. The
     // same nearest-n_D guess as the editor's material badge
     // (`pleochroma_editor::material_lookup::material_for_refractive_index`), e.g.
@@ -427,10 +528,18 @@ export struct DiagramDetailData {
     material_guess: string,
 }
 
+// What the Risk column of a retarget row says (`pleochroma_editor::retarget::view::RowRisk`):
+// a tier left alone, nothing to measure against, or the margin's rating.
+export enum RetargetRisk { not-changed, no-measure, safe, marginal, windows }
+
 // "Retarget for material" dialog row: one per pavilion/crown tier; girdle tiers are
 // never listed (see `pleochroma_editor::retarget`).
 export struct RetargetRowItem {
+    // The tier's 0-based position, for code that indexes with it.
     tier_index: int,
+    // The tier's number as a person reads it ("Tier #1"), written in Rust; `tier_index` is
+    // the 0-based position.
+    place: string,
     // "Crown" / "Pavilion" -- girdle tiers are never included, so this dialog never
     // needs to render that third case.
     block: string,
@@ -441,11 +550,29 @@ export struct RetargetRowItem {
     // This row's margin over the TARGET material's own critical angle, pre-formatted
     // (e.g. "+3.21°" / "-1.05°").
     margin: string,
-    // "Safe" / "Marginal" / "Windows" -- `pleochroma_cut_core::Risk` formatted once in
-    // Rust, matching `risk_color` below (`Theme.accent-emerald` / `accent-amber` / a
-    // red) chosen the same place so the two never drift apart.
+    // What the Risk column says, as a state (the color is picked from it) and as the word
+    // written once in Rust from the same state.
+    risk: RetargetRisk,
     risk_label: string,
-    risk_color: color,
+}
+
+// What a row of the Compare to Baseline table says about its tier
+// (`pleochroma_editor::snapshot::DiffStatus`).
+export enum BaselineDiffStatus { same, changed, moved, added, removed }
+
+// One row of the Compare to Baseline table.
+export struct BaselineDiffItem {
+    // The tier's number as a person reads it ("Tier #1"), written in Rust.
+    place: string,
+    // The row's position in the current design, or in the Baseline for a removal.
+    tier_index: int,
+    name: string,
+    old_angle: string,
+    new_angle: string,
+    // The signed change of the mast, pre-formatted.
+    mast_change: string,
+    status_label: string,
+    status: BaselineDiffStatus,
 }
 
 // One ring of the Meet Pick overlay (`ManipulateModel.pick_rings`), in the viewport's logical

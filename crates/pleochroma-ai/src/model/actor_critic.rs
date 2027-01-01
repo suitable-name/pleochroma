@@ -41,10 +41,27 @@ use super::{
     weights::WeightError,
 };
 use crate::env::{
-    ContinuousTierAction, GlobalFeature, MOBILITY_INDEX, N_COMPONENTS, TierFeature,
-    WEIGHT_FRACTION_INDEX,
+    ContinuousTierAction, GLOBAL_DIM, GemstoneObservation, GlobalFeature, MOBILITY_INDEX,
+    N_COMPONENTS, TIER_DIM, TierFeature, WEIGHT_FRACTION_INDEX,
 };
 use serde::{Deserialize, Serialize};
+
+fn with_observation_rows<T>(
+    observation: &GemstoneObservation,
+    scratch: &mut InferenceScratch,
+    forward: impl FnOnce(
+        std::slice::Iter<'_, [f32; TIER_DIM]>,
+        &[f32],
+        &mut InferenceScratch,
+    ) -> Result<T, ModelError>,
+) -> Result<T, ModelError> {
+    let mut packed = std::mem::take(&mut scratch.observation);
+    observation.flatten_into(observation.tiers.len(), &mut packed);
+    let (global, tiers) = packed.split_at(GLOBAL_DIM);
+    let result = forward(tiers.as_chunks::<TIER_DIM>().0.iter(), global, scratch);
+    scratch.observation = packed;
+    result
+}
 
 // The policy distribution lives in `policy`; these re-exports keep its items reachable here.
 pub use super::policy::{
@@ -178,8 +195,8 @@ impl GemstoneSetAttentionNetwork {
     /// Construct a Xavier-initialized network with a zero-initialized action residual head.
     ///
     /// # Errors
-    /// [`WeightError::Invalid`] when a dimension is zero or `d_model` is not divisible by
-    /// `num_heads`.
+    /// [`WeightError::Invalid`] for token widths missing required features, zero hidden width or
+    /// head count, head divisibility errors or parameter shapes exceeding representable sizes.
     pub fn new(
         d_tier: usize,
         d_global: usize,
@@ -188,24 +205,13 @@ impl GemstoneSetAttentionNetwork {
         num_layers: usize,
         seed: u64,
     ) -> Result<Self, WeightError> {
-        if d_tier == 0
-            || d_global == 0
-            || d_model == 0
-            || num_heads == 0
-            || !d_model.is_multiple_of(num_heads)
-        {
-            return Err(WeightError::Invalid(format!(
-                "d_tier {d_tier}, d_global {d_global} and d_model {d_model} must be positive and d_model \
-                 divisible by num_heads {num_heads}"
-            )));
-        }
+        Self::validate_architecture(d_tier, d_global, d_model, num_heads, num_layers)?;
         Ok(Self::build(
             d_tier, d_global, d_model, num_heads, num_layers, seed,
         ))
     }
 
-    /// Construct without re-validating; the caller guarantees positive dimensions and
-    /// `d_model % num_heads == 0`.
+    /// Construct using validated dimensions or a fixed supported model tier.
     fn build(
         d_tier: usize,
         d_global: usize,
@@ -359,7 +365,46 @@ impl GemstoneSetAttentionNetwork {
         global_token: &[f32],
         scratch: &mut InferenceScratch,
     ) -> Result<ForwardOutput, ModelError> {
-        let tokens = self.encode(tier_tokens, global_token, scratch)?;
+        self.forward_rows(tier_tokens.iter().map(Vec::as_slice), global_token, scratch)
+    }
+
+    /// Policy and value from an observation, reusing contiguous token and attention storage.
+    ///
+    /// # Errors
+    /// Same as [`Self::forward`].
+    pub fn forward_observation_with_scratch(
+        &self,
+        observation: &GemstoneObservation,
+        scratch: &mut InferenceScratch,
+    ) -> Result<(GaussianPolicy, f32), ModelError> {
+        with_observation_rows(observation, scratch, |tiers, global, scratch| {
+            let out = self.forward_rows(tiers.map(|row| &row[..]), global, scratch)?;
+            Ok((out.policy, out.value))
+        })
+    }
+
+    /// Deterministic policy means from an observation, reusing contiguous token and attention
+    /// storage.
+    ///
+    /// # Errors
+    /// Same as [`Self::forward_mean_with_scratch`].
+    pub fn forward_observation_mean_with_scratch(
+        &self,
+        observation: &GemstoneObservation,
+        scratch: &mut InferenceScratch,
+    ) -> Result<Vec<f32>, ModelError> {
+        with_observation_rows(observation, scratch, |tiers, global, scratch| {
+            self.forward_mean_rows(tiers.map(|row| &row[..]), global, scratch)
+        })
+    }
+
+    fn forward_rows<'a>(
+        &self,
+        tier_tokens: impl ExactSizeIterator<Item = &'a [f32]> + Clone,
+        global_token: &[f32],
+        scratch: &mut InferenceScratch,
+    ) -> Result<ForwardOutput, ModelError> {
+        let tokens = self.encode(tier_tokens.clone(), global_token, scratch)?;
         let fractions = weight_fractions(global_token)?;
         let pooled = pool(&tokens);
         let value = head_scalar(&self.critic_head.forward(&pooled)?, "critic head output")?;
@@ -367,7 +412,7 @@ impl GemstoneSetAttentionNetwork {
 
         let bounded = self.log_std_raw.map(bounded_log_std);
         let log_std = tier_tokens
-            .iter()
+            .clone()
             .map(|input| {
                 let block = input.get(BLOCK_TYPE_INDEX).copied().unwrap_or(0.0);
                 bounded[block_slot(block)]
@@ -392,14 +437,23 @@ impl GemstoneSetAttentionNetwork {
         global_token: &[f32],
         scratch: &mut InferenceScratch,
     ) -> Result<Vec<f32>, ModelError> {
-        let tokens = self.encode(tier_tokens, global_token, scratch)?;
+        self.forward_mean_rows(tier_tokens.iter().map(Vec::as_slice), global_token, scratch)
+    }
+
+    fn forward_mean_rows<'a>(
+        &self,
+        tier_tokens: impl ExactSizeIterator<Item = &'a [f32]> + Clone,
+        global_token: &[f32],
+        scratch: &mut InferenceScratch,
+    ) -> Result<Vec<f32>, ModelError> {
+        let tokens = self.encode(tier_tokens.clone(), global_token, scratch)?;
         let fractions = weight_fractions(global_token)?;
         Ok(self.action_heads(&tokens[1..], tier_tokens, &fractions)?.0)
     }
 
-    fn encode(
+    fn encode<'a>(
         &self,
-        tier_tokens: &[Vec<f32>],
+        tier_tokens: impl ExactSizeIterator<Item = &'a [f32]>,
         global_token: &[f32],
         scratch: &mut InferenceScratch,
     ) -> Result<Vec<Vec<f32>>, ModelError> {
@@ -411,10 +465,10 @@ impl GemstoneSetAttentionNetwork {
         Ok(tokens)
     }
 
-    fn action_heads(
+    fn action_heads<'a>(
         &self,
         encoded: &[Vec<f32>],
-        tier_tokens: &[Vec<f32>],
+        tier_tokens: impl Iterator<Item = &'a [f32]>,
         fractions: &[f32; N_COMPONENTS],
     ) -> Result<(Vec<f32>, Vec<[f32; N_COMPONENTS]>), ModelError> {
         let sensitivities = encoded
@@ -422,7 +476,6 @@ impl GemstoneSetAttentionNetwork {
             .map(|tok| sensitivity_row(&self.sens_head.forward(tok)?))
             .collect::<Result<Vec<_>, _>>()?;
         let mobile: Vec<bool> = tier_tokens
-            .iter()
             .map(|token| token.get(MOBILITY_INDEX).copied().unwrap_or(0.0) > 0.5)
             .collect();
         let mut mean = compose_mean_masked(&sensitivities, fractions, &mobile);
@@ -435,9 +488,9 @@ impl GemstoneSetAttentionNetwork {
     }
 
     /// The context token followed by one fused token per tier: `[1 + N][d_model]`.
-    fn embed(
+    fn embed<'a>(
         &self,
-        tier_tokens: &[Vec<f32>],
+        tier_tokens: impl ExactSizeIterator<Item = &'a [f32]>,
         global_token: &[f32],
     ) -> Result<Vec<Vec<f32>>, ModelError> {
         let ctx_emb: Vec<f32> = self

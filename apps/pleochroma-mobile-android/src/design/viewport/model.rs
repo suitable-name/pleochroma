@@ -104,7 +104,7 @@ fn push_handles(model: &ViewportModel<'_>, viewport: &ViewportState, selected: O
         angle,
         depth,
         index,
-        index_visible,
+        shown,
         active,
     } = viewport.handle_overlay(selected);
     model.set_handles_on(viewport.handles_on);
@@ -131,7 +131,9 @@ fn push_handles(model: &ViewportModel<'_>, viewport: &ViewportState, selected: O
     let (len, deg) = stem(anchor, index);
     model.set_index_len(len);
     model.set_index_deg(deg);
-    model.set_index_visible(index_visible);
+    model.set_angle_visible(shown.angle);
+    model.set_depth_visible(shown.depth);
+    model.set_index_visible(shown.index);
     model.set_active_handle(active);
 }
 

@@ -2,181 +2,24 @@
 
 use std::{
     fs,
-    path::PathBuf,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
-use pleochroma_vault::{
-    db::sqlite::SEARCH_RESULT_CAP,
-    local,
-    model::{detail::FacetingDiagramDetail, entry::FacetingDiagramEntry},
-};
+use pleochroma_vault::{db::sqlite::SEARCH_RESULT_CAP, local};
 
 use super::*;
 use crate::{
-    app_state::AppState,
-    document::{asc_bytes, new_from_template, save_bytes},
-    platform::{AppDirs, PickedFile, Platform},
-    platform_mock::{MockPlatform, unique_temp_dir},
+    platform::{AppDirs, PickedFile},
+    platform_mock::unique_temp_dir,
     settings::LibrarySort,
 };
 
-/// A library in a temporary folder, removed when the fixture drops.
-pub(super) struct Fixture {
-    root: PathBuf,
-    state: LibraryState,
-    handle: Option<LibraryHandle>,
-}
+mod caches;
+mod fixtures;
+mod one_name;
 
-impl Fixture {
-    pub(super) fn new() -> Self {
-        let root = unique_temp_dir("library");
-        let dirs = AppDirs {
-            files: root.join("files"),
-            cache: root.join("cache"),
-        };
-        let mut state = LibraryState::default();
-        let handle = state.handle(&dirs).expect("the library opens");
-        Self {
-            root,
-            state,
-            handle: Some(handle),
-        }
-    }
-
-    pub(super) fn h(&self) -> &LibraryHandle {
-        self.handle.as_ref().expect("the handle is open")
-    }
-
-    /// The cached thumbnail files.
-    fn thumb_files(&self) -> Vec<PathBuf> {
-        fs::read_dir(self.root.join("cache").join("thumbs")).map_or_else(
-            |_| Vec::new(),
-            |entries| entries.flatten().map(|entry| entry.path()).collect(),
-        )
-    }
-
-    pub(super) fn all(&self) -> Vec<LibraryCard> {
-        self.h()
-            .search(&LibraryQuery::default(), 0, 5_000)
-            .expect("searches")
-            .0
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.handle = None;
-        self.state.close();
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-pub(super) fn picked(name: &str, bytes: &[u8]) -> PickedFile {
-    PickedFile {
-        display_name: name.to_owned(),
-        bytes: bytes.to_vec(),
-    }
-}
-
-/// The native design file and the `.asc` of template `index`, as the app saves them.
-pub(super) fn template_files(index: usize) -> (PickedFile, PickedFile) {
-    let mock = Arc::new(MockPlatform::default());
-    let platform: Arc<dyn Platform> = mock;
-    let mut state = AppState::new(platform);
-    new_from_template(&mut state, index).expect("the template exists");
-    let native = save_bytes(&mut state).expect("saves").file;
-    let asc = asc_bytes(&state).expect("exports").file;
-    (
-        picked(&native.suggested_name, &native.bytes),
-        picked(&asc.suggested_name, &asc.bytes),
-    )
-}
-
-/// One synthetic row.
-struct Row<'a> {
-    title: &'a str,
-    shape: &'a str,
-    gear: u32,
-    ri: f64,
-    facets: &'a str,
-    designer: &'a str,
-    remote: bool,
-}
-
-impl<'a> Row<'a> {
-    const fn new(title: &'a str, shape: &'a str, gear: u32, ri: f64) -> Self {
-        Self {
-            title,
-            shape,
-            gear,
-            ri,
-            facets: "57",
-            designer: "",
-            remote: false,
-        }
-    }
-}
-
-fn insert(handle: &LibraryHandle, row: &Row<'_>) -> EntryId {
-    let database = handle.lock();
-    let entry = FacetingDiagramEntry {
-        title: row.title.to_owned(),
-        url: if row.remote {
-            format!("https://example.org/{}", row.title)
-        } else {
-            format!("local://{}.asc", row.title)
-        },
-        design_id: String::new(),
-    };
-    let detail = FacetingDiagramDetail {
-        shape: Some(row.shape.to_owned()),
-        index_gear: Some(row.gear.to_string()),
-        refractive_index: Some(row.ri.to_string()),
-        facets_count: Some(row.facets.to_owned()),
-        designer_info: (!row.designer.is_empty()).then(|| row.designer.to_owned()),
-        ..FacetingDiagramDetail::default()
-    };
-    let source = if row.remote {
-        "facetdiagrams.org"
-    } else {
-        local::LOCAL_SOURCE_ID
-    };
-    database
-        .save_design(&entry, &detail, source)
-        .expect("the row saves")
-}
-
-/// Four rows: ids in insertion order.
-fn seed(handle: &LibraryHandle) -> [EntryId; 4] {
-    let mut first = Row::new("Torbj\u{f6}rn Sphene", "Oval", 96, 1.9);
-    first.facets = "55+6";
-    first.designer = "Capps, Jerry; Lapidary Journal";
-    let mut second = Row::new("Alpha Round", "Round", 64, 1.54);
-    second.designer = "Smith, Ann";
-    let third = Row::new("beta Round", "Round", 96, 1.76);
-    let mut fourth = Row::new("Gamma Remote", "Round", 96, 1.54);
-    fourth.remote = true;
-    [
-        insert(handle, &first),
-        insert(handle, &second),
-        insert(handle, &third),
-        insert(handle, &fourth),
-    ]
-}
-
-fn ids(cards: &[LibraryCard]) -> Vec<EntryId> {
-    cards.iter().map(|card| card.id).collect()
-}
-
-fn query() -> LibraryQuery {
-    LibraryQuery::default()
-}
-
-fn found(fx: &Fixture, query: &LibraryQuery) -> (Vec<LibraryCard>, usize) {
-    fx.h().search(query, 0, 100).expect("searches")
-}
+pub(super) use fixtures::{Fixture, picked, template_files};
+use fixtures::{Row, edited_pair, found, ids, insert, query, second_title_same_design, seed};
 
 #[test]
 fn the_row_cap_matches_the_vault() {
@@ -281,13 +124,28 @@ fn files_that_are_no_design_fail_with_a_sentence() {
         picked("map.hdr", b"#?RADIANCE"),
         picked("broken.psdd", b"not a design"),
         picked("broken.asc", b"not an asc"),
+        picked("broken.gem", &[1, 2, 3]),
     ]);
     assert_eq!(report.added, 0);
-    assert_eq!(report.failed.len(), 3, "{report:?}");
-    assert!(
-        report.failed.iter().all(|(_, why)| !why.is_empty()),
-        "{report:?}"
-    );
+    assert_eq!(report.failed.len(), 4, "{report:?}");
+    let why = |name: &str| {
+        report
+            .failed
+            .iter()
+            .find(|(file, _)| file == name)
+            .map_or_else(
+                || panic!("{name} did not fail: {report:?}"),
+                |(_, why)| why.as_str(),
+            )
+    };
+    for (name, start) in [
+        ("broken.psdd", "This design file cannot be read: "),
+        ("broken.asc", "This .asc file cannot be read: "),
+        ("broken.gem", "This file cannot be converted: "),
+    ] {
+        assert!(why(name).starts_with(start), "{name}: {}", why(name));
+    }
+    assert_eq!(why("map.hdr"), "This is an HDR map, not a design.");
     assert_eq!(fx.all().len(), 0);
 }
 
@@ -605,6 +463,75 @@ fn a_saved_design_loads_back_byte_for_byte_and_overwrites_in_place() {
     );
 }
 
+/// Saving over an entry whose title the owner typed by hand keeps that title, and takes
+/// the rest of the file (the hand-edit rule of `reconcile_import`).
+#[test]
+fn a_save_over_an_entry_keeps_a_title_the_owner_typed() {
+    let fx = Fixture::new();
+    let (native, other) = second_title_same_design();
+    let id = fx
+        .h()
+        .save(None, &native.display_name, &native.bytes)
+        .expect("inserts");
+    fx.h()
+        .lock()
+        .rename_diagram_entry(id, "My own name")
+        .expect("renames");
+
+    let again = fx
+        .h()
+        .save(Some(id), &native.display_name, &other.bytes)
+        .expect("overwrites");
+    assert_eq!(again, id);
+    assert_eq!(fx.all()[0].title, "My own name");
+    assert_eq!(fx.h().load(id).expect("loads").bytes, other.bytes);
+}
+
+/// The title follows the saved file on EVERY overwrite, not only the first: a save is not a
+/// hand edit, so it must not make the next file's title lose.
+#[test]
+fn the_title_follows_each_saved_file_until_the_owner_types_one() {
+    let fx = Fixture::new();
+    let (native, other) = second_title_same_design();
+    let id = fx
+        .h()
+        .save(None, &native.display_name, &native.bytes)
+        .expect("inserts");
+    let first_title = fx.all()[0].title.clone();
+
+    fx.h()
+        .save(Some(id), &native.display_name, &other.bytes)
+        .expect("overwrites");
+    let second_title = fx.all()[0].title.clone();
+    assert_ne!(second_title, first_title);
+
+    fx.h()
+        .save(Some(id), &native.display_name, &native.bytes)
+        .expect("overwrites back");
+    assert_eq!(fx.all()[0].title, first_title, "the file's title again");
+}
+
+/// An overwrite is one change for a reader: the stamp moves with the design bytes, and a save of
+/// the same bytes leaves nothing half-written (the row count, the bytes and the stamp agree).
+#[test]
+fn an_overwrite_moves_the_stamp_with_the_new_design() {
+    let fx = Fixture::new();
+    let (native, other) = second_title_same_design();
+    let id = fx
+        .h()
+        .save(None, &native.display_name, &native.bytes)
+        .expect("inserts");
+    let before = fx.h().lock().entry_updated_at(id).expect("reads");
+
+    fx.h()
+        .save(Some(id), &native.display_name, &other.bytes)
+        .expect("overwrites");
+    let after = fx.h().lock().entry_updated_at(id).expect("reads");
+    assert!(after > before, "the stamp moved with the replace");
+    assert_eq!(fx.h().load(id).expect("loads").bytes, other.bytes);
+    assert_eq!(fx.all().len(), 1);
+}
+
 #[test]
 fn an_imported_asc_loads_back_as_it_came() {
     let fx = Fixture::new();
@@ -648,28 +575,6 @@ fn export_gives_a_native_file_for_every_entry() {
     assert!(local::import_native_design(&converted.suggested_name, &converted.bytes).is_ok());
 }
 
-/// The native file of template `index` saved twice from one open design, the second time after an
-/// edit of its header: both files name the same design (one `[meta]` id) and differ in their
-/// bytes, and both carry the same file name.
-fn edited_pair(index: usize) -> (PickedFile, PickedFile) {
-    let mock = Arc::new(MockPlatform::default());
-    let platform: Arc<dyn Platform> = mock;
-    let mut state = AppState::new(platform);
-    new_from_template(&mut state, index).expect("the template exists");
-    let first = save_bytes(&mut state).expect("saves").file;
-    state
-        .session
-        .design
-        .meta
-        .headers
-        .push("Edited after the first save".to_owned());
-    let second = save_bytes(&mut state).expect("saves again").file;
-    (
-        picked(&first.suggested_name, &first.bytes),
-        picked(&first.suggested_name, &second.bytes),
-    )
-}
-
 #[test]
 fn another_design_under_a_taken_name_is_stored_beside_the_first() {
     let fx = Fixture::new();
@@ -702,6 +607,27 @@ fn another_design_under_a_taken_name_is_stored_beside_the_first() {
             .is_some(),
         "the second design went in under {free}"
     );
+}
+
+/// The second import of two same-named different designs leaves two rows: the second one is
+/// found in its numbered row, not compared with the first only.
+#[test]
+fn importing_two_same_named_designs_again_leaves_two_rows() {
+    let fx = Fixture::new();
+    let (native, _) = template_files(1);
+    let (other, _) = template_files(2);
+    let second = picked(&native.display_name, &other.bytes);
+    assert_eq!(fx.h().import(vec![native.clone()]).added, 1);
+    assert_eq!(fx.h().import(vec![second.clone()]).renamed, 1);
+    assert_eq!(fx.all().len(), 2);
+
+    let report = fx.h().import(vec![native, second]);
+    assert_eq!(
+        (report.added, report.renamed, report.duplicates),
+        (0, 0, 2),
+        "{report:?}"
+    );
+    assert_eq!(fx.all().len(), 2, "no third row");
 }
 
 #[test]

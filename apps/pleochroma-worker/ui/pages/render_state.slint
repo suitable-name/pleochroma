@@ -1,0 +1,146 @@
+// What the Rust side and the Render computers page share: the row structs and `RenderState`.
+// `render.slint` re-exports all three (a global is a Rust type only if `app.slint` exports it,
+// through the page file), and `render_add_dialog.slint` reads the same state.
+//
+// `src/gui/pages/render.rs` fills the state from the coordinator status once a second and
+// answers the callbacks.
+
+/// One joined render computer. The Rust side formats every text.
+export struct RcConnectedRow {
+    /// The registry id, for Disconnect.
+    id: int,
+    name: string,
+    /// "Worker · Windows".
+    kind: string,
+    /// "RTX 4070".
+    hardware: string,
+    /// "24 threads · 2 slots".
+    hardware-sub: string,
+    busy: bool,
+    /// "Busy" or "Idle".
+    state: string,
+    /// What it renders, or "1 of 2 slots busy".
+    state-sub: string,
+    /// "Connected for 12 min".
+    since: string,
+    /// "12.5 samples per second", or empty before it has rendered.
+    rate: string,
+    addr: string,
+}
+
+/// One render computer that is allowed to join.
+export struct RcAllowedRow {
+    name: string,
+    kind: string,
+    /// "Added 3 days ago".
+    added: string,
+    online: bool,
+    /// "Online" or "Offline".
+    state: string,
+    /// "Allowed to take jobs" or "Will join when it starts".
+    state-sub: string,
+    /// "Now" or "Last seen 2 h ago".
+    seen: string,
+    addr: string,
+    /// The full certificate fingerprint (64 lowercase hex characters): what Rename and Remove
+    /// access address the computer by, because a name is not unique.
+    fingerprint: string,
+    /// The first characters of the fingerprint, for the confirmation text.
+    fingerprint-short: string,
+}
+
+export global RenderState {
+    /// True once the Rust side has filled the page; until then the page says it is loading.
+    in property <bool> loaded: false;
+
+    // This computer.
+    /// "Render on this computer" is on.
+    in-out property <bool> own-enabled: false;
+    /// 0 GPU + CPU, 1 GPU only, 2 CPU only.
+    in-out property <int> own-mode: 0;
+    /// Render threads of the own lane; 0 means the CPU threads of the settings.
+    in-out property <int> own-threads: 0;
+    /// The most threads the stepper offers.
+    in property <int> max-threads: 16;
+    /// "Radeon 780M · 16 threads"; empty when unknown.
+    in property <string> own-hardware;
+    /// 0 idle (green), 1 busy (amber), 3 off (muted).
+    in property <int> own-level: 3;
+    in property <string> own-state: "Off";
+
+    // Joined and allowed render computers.
+    in property <[RcConnectedRow]> connected;
+    in property <[RcAllowedRow]> allowed;
+    /// "2 GPUs · 40 threads · up to 7680 × 4320"; empty when there is nothing to total.
+    in property <string> capacity;
+
+    /// What the signed-in role may do; the controls grey out when false.
+    in property <bool> can-change: true;
+    in property <bool> can-disconnect: true;
+    in property <bool> can-rename: true;
+    in property <bool> can-remove: true;
+    /// Why a control is greyed out ("This session can only watch."), shown under the card.
+    in property <string> denied-reason;
+    /// The last failed action in plain words; empty when the last action worked.
+    in property <string> error;
+    /// "Takes effect after a restart of Studio PC: Render mode."; empty when no setting of the
+    /// own lane waits for a restart. The coordinator reports it, so it is never a latch.
+    in property <string> restart-note;
+
+    /// The owner flipped "Render on this computer".
+    callback set-enabled(bool);
+    /// The owner picked a mode: 0 GPU + CPU, 1 GPU only, 2 CPU only.
+    callback set-mode(int);
+    /// The owner changed the render threads (0 = the CPU threads of the settings).
+    callback set-threads(int);
+    /// The owner asked to disconnect a joined render computer: its id.
+    callback disconnect(int);
+
+    // Rename and Remove access of an allowed render computer. The dialogs are about the
+    // computer whose fingerprint they captured when they opened; the Rust side closes them
+    // when that computer leaves the list or the coordinator changes.
+    /// The computer the Rename dialog is about (its full fingerprint); empty when closed.
+    in-out property <string> rename-fp;
+    /// The computer the Remove access question is about: the full fingerprint (empty when
+    /// closed), the name and the short fingerprint the text shows.
+    in-out property <string> remove-fp;
+    in-out property <string> remove-name;
+    in-out property <string> remove-short;
+    /// The owner asked to rename: the full fingerprint and the new name.
+    callback rename-allowed(string, string);
+    /// The owner confirmed Remove access: the full fingerprint.
+    callback remove-allowed(string);
+
+    // "Add a render computer": a one-time worker code with its link and QR code.
+    /// The dialog is open.
+    in property <bool> add-open: false;
+    /// 0 making a code, 1 waiting for the computer, 2 a computer connected, 3 the code ran out,
+    /// 4 no code could be made.
+    in property <int> add-phase: 0;
+    in property <image> add-qr;
+    /// The name the coordinator gave the new render computer (it numbers a name in use).
+    in property <string> add-name;
+    /// The link with its code masked.
+    in property <string> add-link-shown;
+    /// The share of the code's lifetime that is left (1 at the start, 0 when it ran out).
+    in property <float> add-fraction: 1;
+    in property <string> add-remaining: "3:00";
+    in property <bool> add-copied: false;
+    /// The sentence about the clipboard under the countdown (made by the Rust side: "cleared"
+    /// only when the code ran out and a copy was taken back).
+    in property <string> add-clipboard-line;
+    /// The problem in plain words (phase 4) or a clipboard notice.
+    in property <string> add-notice;
+    /// The address a computer connected from (phase 2).
+    in property <string> add-from;
+    /// True when the signed-in role may make pairing codes.
+    in property <bool> can-add: true;
+    /// The owner asked for a code: opens the dialog.
+    callback add-requested();
+    /// The dialog was closed; the code is cancelled.
+    callback add-close();
+    /// A fresh code (expired, problem or "Add another").
+    callback add-new-code();
+    /// Copy the link of the live code.
+    callback add-copy();
+}

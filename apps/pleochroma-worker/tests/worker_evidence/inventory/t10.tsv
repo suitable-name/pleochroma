@@ -1,0 +1,4 @@
+09cdb30e4111db93	T10.4	T10.4	wk-001-windows-terminal-check	owner	On Windows, Ctrl-C stops the headless twin and no worker process survives its terminal
+09cdb30e4111db93	T10.4	T10.4	wk-363-window-raise-per-platform	owner	The window is raised on Windows, X11 and Wayland
+09cdb30e4111db93	T10.4	T10.4	wk-380-picker-parented	owner	The file picker is parented to the coordinator window
+09cdb30e4111db93	T10.4	T10.4	windows-only-code-builds	owner	The Windows-only FFI compiles and passes clippy in a Windows build

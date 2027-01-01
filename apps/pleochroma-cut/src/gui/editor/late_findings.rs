@@ -9,7 +9,7 @@ use super::{auto_solve, view};
 use crate::{MainWindow, bridge::render_thread::RenderContext};
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::{Design, ManufacturabilityWarning};
-use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 /// Whether findings computed for `generation` still describe the editor's design, whose
 /// generation counter reads `live`. Findings for a design the cutter has edited since would
@@ -76,41 +76,40 @@ pub(in crate::gui) fn apply_late_findings(
     let Some(state) = auto_solve::editor_state() else {
         return LatePush::Settled;
     };
-    // The generation and the selection, copied out so the borrow ends here.
-    let read = state.try_borrow().ok().map(|state| {
-        (
-            state.generation.load(Ordering::Relaxed),
-            state.multi_selected.clone(),
-        )
-    });
-    match decide(read.as_ref().map(|(live, _)| *live), generation) {
+    // The number the live design has for the stone of this plan.
+    let live = auto_solve::generation_now(generation);
+    // Only the generation is copied out, so the borrow ends here.
+    let current = state
+        .try_borrow()
+        .ok()
+        .map(|state| state.generation.load(Ordering::Relaxed));
+    match decide(current, live) {
         Decision::Held => return LatePush::Held,
         Decision::Moved => return LatePush::Settled,
         Decision::Show => {}
     }
     // Kept for a finish-only edit, which moves no geometry and so keeps these findings.
-    view::remember_worker_findings(generation, findings);
-    let multi_selected = read.map_or_default(|(_, selected)| selected);
-    let custom_materials = render_ctx
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .custom_materials
-        .as_ref()
-        .clone();
-    view::push_late_findings(
-        ui,
-        design,
-        solved,
-        &multi_selected,
-        &custom_materials,
-        findings,
-    );
+    view::remember_worker_findings(live, findings);
+    let custom_materials = RenderContext::custom_catalog(render_ctx);
+    if view::push_late_findings(ui, design, solved, &custom_materials, findings) {
+        // The rows now show the findings of this solve.
+        auto_solve::note_late_findings(live);
+    }
     LatePush::Settled
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Decision, decide, findings_are_current};
+    use crate::gui::editor::auto_solve::{carry_over, generation_now};
+
+    #[test]
+    fn late_findings_of_a_carried_plan_are_shown() {
+        carry_over(5, 6);
+        assert_eq!(decide(Some(6), generation_now(5)), Decision::Show);
+        assert_eq!(decide(Some(7), generation_now(5)), Decision::Moved);
+        assert_eq!(decide(None, generation_now(5)), Decision::Held);
+    }
 
     /// Findings are shown only while the editor's design is still the one they were
     /// computed for.

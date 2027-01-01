@@ -6,18 +6,24 @@ use crate::support::{
     library_source::{ENV_LIBRARY, LibrarySource, configured_source},
     remote_seed::{RemoteSeed, remote_from_env},
 };
+use pleochroma_cut::harness_privacy as privacy;
+use pleochroma_cut_test_support::capture_verification::Verification;
 use std::{fs, path::PathBuf, time::Duration};
 
 /// Environment variable that overrides the output folder (default: the workspace `assets`).
 pub const ENV_OUT: &str = "PLEOCHROMA_SCREENS_OUT";
+/// Environment variable that, set to `1`, takes the pictures to look at instead of the assets.
+pub const ENV_LOOK: &str = "PLEOCHROMA_SCREENS_LOOK";
 /// Environment variable that sets the sample count a live render must reach before a shot.
 pub const ENV_SPP: &str = "PLEOCHROMA_SCREENS_SPP";
-/// Environment variable that sets how many seconds a shot waits for a live render.
+/// Environment variable that sets how many seconds long work may stand still before the shot is
+/// refused.
 pub const ENV_TIMEOUT: &str = "PLEOCHROMA_SCREENS_RENDER_TIMEOUT";
 /// The live render's sample count when [`ENV_SPP`] is not set: four times the app's own
 /// default of 256, so the published shots carry no visible noise.
 pub const DEFAULT_SPP: u32 = 1024;
-/// How long a shot waits for a live render when [`ENV_TIMEOUT`] is not set.
+/// How many seconds long work may stand still before the shot is refused, when [`ENV_TIMEOUT`]
+/// is not set.
 pub const DEFAULT_RENDER_TIMEOUT_SECS: u64 = 120;
 /// Environment variable naming a `settings.toml` whose `[settings.remote]` the live renders
 /// use (the owner's own settings file; it is read once and never written).
@@ -35,19 +41,26 @@ const LOCAL_ONLY_SHOTS: [&str; 5] = [
 
 /// The message of the abort when no library database is configured.
 pub const MISSING_LIBRARY: &str = "set PLEOCHROMA_HARNESS_LIBRARY to the facet_diagrams.sqlite \
-                                   to photograph (it is copied into the throw-away profile, \
-                                   never opened)";
-
-/// Text that must never be visible in a shot: the user's name and the parts of a profile path.
-const PRIVATE_FRAGMENTS: [&str; 4] = ["\\users\\", "/users/", "appdata\\", "pleochroma-ui-screens"];
+                                   to photograph (a snapshot is taken into the throw-away \
+                                   profile; the file itself is opened read-only for it and \
+                                   never written)";
 
 /// Everything the shots need from the environment.
 pub struct Config {
+    /// The reserved proof directory and exact shot selection of an explicit run.
+    pub verification: Option<Verification>,
+    /// Whether an ordinary run takes the pictures to look at ([`ENV_LOOK`]).
+    pub look: bool,
     /// The folder the PNG files are written to (canonical).
     pub out_dir: PathBuf,
+    /// Why [`Config::out_dir`] cannot be used (it could not be created or resolved); a run with
+    /// this set ends before the first shot.
+    pub out_error: Option<String>,
+    /// How the run's log names [`Config::out_dir`].
+    pub shown_out: String,
     /// The sample count a live render must reach before it is photographed.
     pub spp: u32,
-    /// How long a shot waits for the live render to reach it.
+    /// How many seconds long work may stand still before the shot is refused.
     pub render_timeout: Duration,
     /// The database to photograph, `None` when [`ENV_LIBRARY`] is unset or not a file.
     pub library: Option<PathBuf>,
@@ -65,24 +78,26 @@ impl Config {
     /// Reads the environment. Call it before `Harness::run`, which moves the working
     /// directory and redirects `USERNAME`, `USERPROFILE` and the temp folder.
     #[must_use]
-    pub fn from_env() -> Self {
+    pub fn from_env(verification: Option<Verification>) -> Self {
         let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
             .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
-        let wanted = std::env::var_os(ENV_OUT)
-            .filter(|value| !value.is_empty())
-            .map_or_else(
-                || manifest.join("..").join("..").join("assets"),
-                PathBuf::from,
-            );
-        // Created first so that canonicalising cannot fail on a missing folder; a failure of
-        // either call leaves the path as given and the first write reports it.
-        let _ = fs::create_dir_all(&wanted);
-        let out_dir = fs::canonicalize(&wanted).unwrap_or(wanted);
+        let look = verification.is_none() && std::env::var_os(ENV_LOOK).is_some_and(|value| value == "1");
+        let workspace = manifest.join("..").join("..");
+        let (out_dir, out_error) = verification.as_ref().map_or_else(
+            || ordinary_output(&workspace, look),
+            |proof| (proof.dir().to_path_buf(), None),
+        );
+        // Canonical like `out_dir`, so that the one can be found below the other.
+        let shown_out = pleochroma_cut_test_support::screens_gate::shown_folder(
+            &out_dir,
+            &fs::canonicalize(&workspace).unwrap_or(workspace),
+            ENV_OUT,
+        );
         let spp = std::env::var(ENV_SPP)
             .ok()
             .and_then(|text| text.trim().parse::<u32>().ok())
             .filter(|value| *value > 0)
-            .unwrap_or(DEFAULT_SPP);
+            .map_or(DEFAULT_SPP, crate::support::samples::effective_spp);
         let seconds = std::env::var(ENV_TIMEOUT)
             .ok()
             .and_then(|text| text.trim().parse::<u64>().ok())
@@ -98,26 +113,18 @@ impl Config {
                 .is_none()
                 .then(|| format!("{ENV_LIBRARY} is not set"))
         });
-        let mut private_words = private_words();
-        let (remote, remote_note) = match remote_from_env(ENV_REMOTE) {
-            Ok(None) => (None, None),
-            Ok(Some(remote)) => {
-                remote.extend_private_words(&mut private_words);
-                let note = format!(
-                    "live renders use the remote of {ENV_REMOTE}; {} stay on this computer",
-                    LOCAL_ONLY_SHOTS.join(", ")
-                );
-                (Some(remote), Some(note))
-            }
-            Err(reason) => (
-                None,
-                Some(format!(
-                    "{ENV_REMOTE} is not used: {reason}; live renders stay local"
-                )),
-            ),
+        let mut private_words = crate::support::privacy::owner_words("pleochroma-ui-screens");
+        let (remote, remote_note) = if verification.is_some() {
+            (None, None)
+        } else {
+            configured_remote(&mut private_words)
         };
         Self {
+            verification,
+            look,
             out_dir,
+            out_error,
+            shown_out,
             spp,
             render_timeout: Duration::from_secs(seconds),
             library,
@@ -135,27 +142,50 @@ impl Config {
         RemoteSeed::seed_for(self.remote.as_ref(), LOCAL_ONLY_SHOTS.contains(&name))
     }
 
-    /// The first private fragment `text` contains, if any.
+    /// The finding for a `text` shown in `place` ("the main window") when it holds a private
+    /// fragment: it names the place only, never the fragment or the text.
     #[must_use]
-    pub fn private_hit(&self, text: &str) -> Option<&str> {
-        let lower = text.to_lowercase();
-        self.private_words
-            .iter()
-            .find(|word| lower.contains(word.as_str()))
-            .map(String::as_str)
+    pub fn private_finding(&self, text: &str, place: &str) -> Option<String> {
+        privacy::finding(&self.private_words, text, place)
     }
 }
 
-/// The user's name (when it is long enough not to match everything) and the fixed fragments.
-fn private_words() -> Vec<String> {
-    let mut words: Vec<String> = PRIVATE_FRAGMENTS.iter().map(|s| (*s).to_owned()).collect();
-    for variable in ["USERNAME", "USER", "LOGNAME"] {
-        if let Ok(name) = std::env::var(variable) {
-            let name = name.trim().to_lowercase();
-            if name.chars().count() >= 3 && !words.contains(&name) {
-                words.push(name);
-            }
-        }
-    }
-    words
+/// Resolves an ordinary shot's output before the profile moves the working directory.
+fn ordinary_output(workspace: &std::path::Path, look: bool) -> (PathBuf, Option<String>) {
+    let wanted = std::env::var_os(ENV_OUT)
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || {
+                if look {
+                    workspace.join("work").join("screens").join("desktop")
+                } else {
+                    workspace.join("assets")
+                }
+            },
+            PathBuf::from,
+        );
+    let wanted = std::path::absolute(&wanted).unwrap_or(wanted);
+    let out_error = pleochroma_cut_test_support::screens_gate::output_folder_error(&wanted);
+    (fs::canonicalize(&wanted).unwrap_or(wanted), out_error)
 }
+
+fn configured_remote(private_words: &mut Vec<String>) -> (Option<RemoteSeed>, Option<String>) {
+    match remote_from_env(ENV_REMOTE) {
+            Ok(None) => (None, None),
+            Ok(Some(remote)) => {
+                remote.extend_private_words(private_words);
+                let note = format!(
+                    "live renders use the remote of {ENV_REMOTE}; {} stay on this computer",
+                    LOCAL_ONLY_SHOTS.join(", ")
+                );
+                (Some(remote), Some(note))
+            }
+            Err(reason) => (
+                None,
+                Some(format!(
+                    "{ENV_REMOTE} is not used: {reason}; live renders stay local"
+                )),
+            ),
+    }
+}
+

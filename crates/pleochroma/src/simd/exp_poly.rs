@@ -30,11 +30,10 @@ fn clamp_like_avx2(x: f32) -> f32 {
 /// One lane of the polynomial exponential; the scalar fallback and the
 /// reference the vector path is tested bit-identical against, including for
 /// NaN and infinite inputs (see [`clamp_like_avx2`]).
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "re-exported as `pub(crate)` from `simd` for the GPU Ray-Traced twin tests; `pub(super)` cannot be re-exported wider"
-)]
-pub(crate) fn exp_lane(x: f32) -> f32 {
+///
+/// `pub` inside the private module so that `simd` can re-export it as `pub(crate)` for the GPU
+/// Ray-Traced twin tests (`pub(super)` cannot be re-exported wider).
+pub fn exp_lane(x: f32) -> f32 {
     let x = clamp_like_avx2(x);
     let n = x.mul_add(EXP_LOG2E, 0.5).floor();
     let x = n.mul_add(-EXP_C1, x);
@@ -49,11 +48,7 @@ pub(crate) fn exp_lane(x: f32) -> f32 {
     let p = p.mul_add(z, x) + 1.0;
     // 2^n by exponent-bit construction; n is integral and within the f32
     // exponent range after the clamp above.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "n is integral and within the f32 exponent range after the clamp above, so it fits i32 exactly"
-    )]
-    let exponent = n as i32;
+    let exponent = crate::cast::f32_to_i32(n);
     let pow2n = f32::from_bits(((exponent + 127) << 23).cast_unsigned());
     p * pow2n
 }

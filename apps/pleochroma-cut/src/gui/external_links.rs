@@ -1,12 +1,22 @@
 //! Opening the user manual (in the in-app help window), the manual's folder, catalogue
 //! links and the editor's last-saved folder through the platform's own file/URL opener.
 //!
-//! Every launch goes through [`open_external_url`] or [`open_local_path`], which hand
+//! Every launch goes through [`open_external_url`] or [`open_folder`], which hand
 //! the target to the opener as ONE argument of a directly spawned program -- never
 //! through `cmd.exe` or any other shell, where `&`, `|`, `^` and `%` in a link would be
-//! read as shell syntax.
+//! read as shell syntax. A folder is looked for and opened on a worker, so a share that is
+//! gone never holds a window.
 
-use crate::{EditorModel, ExportModel, MainWindow, gui::show_toast};
+use crate::gui::messages::MessageKind;
+use crate::{
+    EditorModel, ExportModel, MainWindow,
+    gui::{
+        background::{Asked, Lost, Question, run_in_background},
+        exports_folder::exports_beside_start,
+        show_toast,
+        thread_start::start_thread,
+    },
+};
 use slint::ComponentHandle;
 use std::{
     ffi::OsStr,
@@ -16,6 +26,13 @@ use std::{
 };
 use tracing::{info, warn};
 
+/// The manual in this crate's checkout, used by developer runs and the desktop harness.
+const CHECKOUT_MANUAL: Option<&str> = if cfg!(any(test, debug_assertions, feature = "ui-harness")) {
+    Some(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/manual/README.md"))
+} else {
+    None
+};
+
 /// Candidate `docs/manual/README.md` locations for [`locate_user_manual`], relative to
 /// a base directory (the running executable's own directory in production; see that
 /// function for how each candidate is built from it).
@@ -23,19 +40,18 @@ use tracing::{info, warn};
 /// Order matters: earlier candidates are preferred, and the first one that exists on
 /// disk wins. The first three match how the manual is actually laid out relative to
 /// the installed/built binary (bundled alongside it, one level up, or in the `cargo
-/// build` target-directory layout); the last is a dev-only fallback for running
-/// straight out of a `cargo run` checkout, where none of those relative layouts apply.
-pub(super) fn user_manual_candidates(exe_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    vec![
+/// build` target-directory layout). `checkout`, if there is one, comes last: it is for
+/// running straight out of a `cargo run` checkout, where none of those layouts apply.
+pub(super) fn user_manual_candidates(exe_dir: &Path, checkout: Option<&str>) -> Vec<PathBuf> {
+    let mut candidates = vec![
         exe_dir.join("docs/manual/README.md"),
         exe_dir.join("../docs/manual/README.md"),
         // `cargo build` layout: `<target>/<profile>/<exe>` -> the crate root is two
         // directories up from the executable's directory.
         exe_dir.join("../../apps/pleochroma-cut/docs/manual/README.md"),
-        // Dev fallback: running via `cargo run` from within this crate's own checkout,
-        // where the exe-relative candidates above don't line up with the source tree.
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/manual/README.md"),
-    ]
+    ];
+    candidates.extend(checkout.map(PathBuf::from));
+    candidates
 }
 
 /// Resolves the bundled user manual's path at runtime: tries each of
@@ -43,13 +59,13 @@ pub(super) fn user_manual_candidates(exe_dir: &std::path::Path) -> Vec<std::path
 /// order, and returns the first one that exists on disk. `None` if none of them do
 /// (e.g. a build that never bundled the manual at all).
 ///
-/// The path is resolved at runtime because a `CARGO_MANIFEST_DIR` path is fixed at compile
-/// time and resolves only in this crate's own checkout, never for a distributed binary.
+/// The path is resolved at runtime; only [`CHECKOUT_MANUAL`] is fixed at compile time, and a
+/// shipped build has none.
 fn locate_user_manual() -> Option<std::path::PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))?;
-    user_manual_candidates(&exe_dir)
+    user_manual_candidates(&exe_dir, CHECKOUT_MANUAL)
         .into_iter()
         .find(|candidate| candidate.is_file())
 }
@@ -73,7 +89,7 @@ pub(super) fn setup_user_manual_callback(ui: &MainWindow) {
         };
         if let Err(message) = super::help::open_topic(&ui, super::help::topics::CONTENTS) {
             warn!("{message}");
-            show_toast(&ui, &message, "error");
+            show_toast(&ui, &message, MessageKind::Error);
         }
     });
 }
@@ -104,9 +120,90 @@ pub(super) fn open_external_url(url: &str) -> Result<(), String> {
 ///
 /// A ready-to-toast message when `path` does not exist or the opener cannot be
 /// started.
-pub(super) fn open_local_path(path: &Path) -> Result<(), String> {
+fn open_local_path(path: &Path) -> Result<(), String> {
     let path = validated_local_path(path)?;
     launch(path.as_os_str()).map_err(|e| format!("Could not open {}: {e}", path.display()))
+}
+
+/// Why nothing was opened, and how it is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NotOpened {
+    /// The sentence for the cutter.
+    pub text: String,
+    /// An error, or a plain word that there is nothing to open.
+    pub kind: MessageKind,
+}
+
+impl NotOpened {
+    /// Writes an error to the log.
+    pub(super) fn log(&self) {
+        if self.kind == MessageKind::Error {
+            warn!("{}", self.text);
+        }
+    }
+}
+
+impl From<String> for NotOpened {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            kind: MessageKind::Error,
+        }
+    }
+}
+
+/// Finds a folder with `find` and opens it, both on a worker: a share that is gone must not
+/// hold the window.
+///
+/// A newer question of the place makes `asked` unwanted, and then nothing is opened. `done`
+/// runs on the window thread, also when the worker could not be started.
+pub(super) fn open_folder<W: ComponentHandle + 'static>(
+    window: &W,
+    asked: Asked,
+    find: impl FnOnce() -> Result<PathBuf, NotOpened> + Send + 'static,
+    done: impl FnOnce(&W, Result<(), NotOpened>) + 'static,
+) {
+    let work = move || find_and_open(&asked, find, open_local_path);
+    #[cfg(feature = "ui-harness")]
+    let work = crate::harness_support::captures::worker(work);
+    run_in_background(
+        "open-folder",
+        window,
+        work,
+        move |window, answer| done(window, told(answer)),
+    );
+}
+
+/// The work of [`open_folder`], with the opener handed in.
+fn find_and_open(
+    asked: &Asked,
+    find: impl FnOnce() -> Result<PathBuf, NotOpened>,
+    open: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), NotOpened> {
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::wait_folder_gate();
+    let path = find()?;
+    if !asked.still_wanted() {
+        return Ok(());
+    }
+    open(&path).map_err(NotOpened::from)
+}
+
+/// The answer of the worker, a lost one included, as what `done` is told.
+fn told(answer: Result<Result<(), NotOpened>, Lost>) -> Result<(), NotOpened> {
+    answer.unwrap_or_else(|lost| {
+        Err(NotOpened::from(
+            lost.sentence("The folder could not be opened"),
+        ))
+    })
+}
+
+/// Shows in the main window why nothing was opened.
+fn show_problem(ui: &MainWindow, answer: Result<(), NotOpened>) {
+    if let Err(problem) = answer {
+        problem.log();
+        show_toast(ui, &problem.text, problem.kind);
+    }
 }
 
 /// Accepts `url` only if it is an `http://` or `https://` address with something after
@@ -151,24 +248,19 @@ fn validated_local_path(path: &Path) -> Result<PathBuf, String> {
 /// `rundll32 url.dll,FileProtocolHandler` on Windows (the shell's own "open" verb, with
 /// no `cmd.exe` in between), `open` on macOS and `xdg-open` elsewhere.
 fn opener_command(target: &OsStr) -> Command {
-    #[cfg(target_os = "windows")]
-    {
-        let mut command = Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler").arg(target);
-        command
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut command = Command::new("open");
-        command.arg(target);
-        command
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let mut command = Command::new("xdg-open");
-        command.arg(target);
-        command
-    }
+    opener_command_of(std::env::consts::OS, target)
+}
+
+/// [`opener_command`] of the system `os` (as [`std::env::consts::OS`] names it).
+fn opener_command_of(os: &str, target: &OsStr) -> Command {
+    let (program, before): (&str, &[&str]) = match os {
+        "windows" => ("rundll32", &["url.dll,FileProtocolHandler"]),
+        "macos" => ("open", &[]),
+        _ => ("xdg-open", &[]),
+    };
+    let mut command = Command::new(program);
+    command.args(before).arg(target);
+    command
 }
 
 /// Starts the opener for `target` and returns without waiting for it to finish.
@@ -182,22 +274,29 @@ fn launch(target: &OsStr) -> io::Result<()> {
     if crate::harness_support::capture_opened(&target.to_string_lossy()) {
         return Ok(());
     }
-    let mut child = opener_command(target).spawn()?;
-    // Reaps the opener when it exits, so it never lingers as a zombie process on Unix.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    // Reaps the opener when it exits, so it never lingers as a zombie process on Unix. The
+    // reaper starts first: when it cannot, nothing is opened and the caller says why.
+    let (opener, reaped) = std::sync::mpsc::channel::<std::process::Child>();
+    start_thread("opener-reap", move || {
+        if let Ok(mut child) = reaped.recv() {
+            let _ = child.wait();
+        }
+    })?;
+    let child = opener_command(target).spawn()?;
+    // The reaper is waiting for exactly this child.
+    let _ = opener.send(child);
     Ok(())
 }
 
-/// Reveals the folder of the last file the editor saved or exported.
+/// Reveals the folder of the last file the editor saved.
 ///
-/// It opens the folder, not the file: opening a `.asc` would launch whatever text editor is
+/// It opens the folder, not the file: opening the file would start whatever program is
 /// registered for it. The path is recorded by `gui::editor::native_io::record_last_saved_path`.
 /// Until the first save of the session this is a no-op, and so is the strip segment that calls
 /// it.
 pub(super) fn setup_reveal_last_saved_callback(ui: &MainWindow) {
     let ui_weak = ui.as_weak();
+    let question = Question::default();
     ui.global::<EditorModel>()
         .on_reveal_last_saved_path(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -207,65 +306,133 @@ pub(super) fn setup_reveal_last_saved_callback(ui: &MainWindow) {
             if saved.is_empty() {
                 return;
             }
-            let path = std::path::PathBuf::from(saved.as_str());
-            let target = path.parent().unwrap_or(&path);
-            if let Err(message) = open_local_path(target) {
-                warn!("{message}");
-                show_toast(&ui, &message, "error");
-            }
+            let path = PathBuf::from(saved.as_str());
+            open_folder(
+                &ui,
+                question.ask(),
+                move || Ok(path.parent().unwrap_or(&path).to_path_buf()),
+                show_problem,
+            );
         });
     setup_open_exports_folder_callback(ui);
 }
 
 /// The first folder that exists among the export folder the still-export dialog uses (`chosen`,
-/// empty until one is picked), the folder of the last file the editor wrote, and `./exports/`.
-fn exports_folder_target(chosen: &str, last_saved: &str) -> Option<PathBuf> {
+/// empty until one is picked), the folder of the last export of a design, the folder of the last
+/// save, and `beside_start`.
+fn exports_folder_target(
+    chosen: &str,
+    last_export: &str,
+    last_saved: &str,
+    beside_start: PathBuf,
+) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if !chosen.is_empty() {
         candidates.push(PathBuf::from(chosen));
     }
-    if !last_saved.is_empty() {
-        let path = PathBuf::from(last_saved);
-        candidates.push(
-            path.parent()
-                .map_or_else(|| path.clone(), Path::to_path_buf),
-        );
-    }
-    candidates.push(PathBuf::from("exports"));
+    let written = [last_export, last_saved];
+    candidates.extend(written.iter().filter(|file| !file.is_empty()).map(|file| {
+        let path = PathBuf::from(file);
+        path.parent()
+            .map_or_else(|| path.clone(), Path::to_path_buf)
+    }));
+    candidates.push(beside_start);
     candidates.into_iter().find(|folder| folder.is_dir())
+}
+
+/// The folder "Open Exports Folder" opens, or why there is none.
+fn first_exports_folder(
+    chosen: &str,
+    last_export: &str,
+    last_saved: &str,
+    beside_start: PathBuf,
+) -> Result<PathBuf, NotOpened> {
+    exports_folder_target(chosen, last_export, last_saved, beside_start).ok_or_else(|| NotOpened {
+        text: "There is no exports folder yet. Export something first.".to_owned(),
+        kind: MessageKind::Info,
+    })
 }
 
 /// Files page: "Open Exports Folder". See [`exports_folder_target`]; says so when there is none yet.
 fn setup_open_exports_folder_callback(ui: &MainWindow) {
     let ui_weak = ui.as_weak();
+    let question = Question::default();
     ui.global::<ExportModel>()
         .on_open_exports_folder(move |chosen| {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            let last_saved = ui.global::<EditorModel>().get_last_saved_path();
-            let Some(target) = exports_folder_target(chosen.as_str(), last_saved.as_str()) else {
-                show_toast(
-                    &ui,
-                    "There is no exports folder yet. Export something first.",
-                    "info",
-                );
-                return;
-            };
-            if let Err(message) = open_local_path(&target) {
-                warn!("{message}");
-                show_toast(&ui, &message, "error");
-            }
+            let chosen = chosen.to_string();
+            let last_export = ui.global::<ExportModel>().get_last_export_path().to_string();
+            let last_saved = ui.global::<EditorModel>().get_last_saved_path().to_string();
+            let beside_start = exports_beside_start();
+            open_folder(
+                &ui,
+                question.ask(),
+                move || first_exports_folder(&chosen, &last_export, &last_saved, beside_start),
+                show_problem,
+            );
         });
 }
 
 #[cfg(test)]
+mod folder_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        locate_manual_folder, opener_command, user_manual_candidates, validated_local_path,
-        validated_url,
+        exports_folder_target, locate_manual_folder, opener_command_of, user_manual_candidates,
+        validated_local_path, validated_url,
     };
-    use std::{ffi::OsStr, path::Path};
+    use std::{ffi::OsStr, fs, path::Path};
+
+    #[test]
+    fn the_exports_folder_prefers_the_last_export() {
+        let root = tempfile::tempdir().expect("folder");
+        let [chosen, exported, saved] =
+            ["chosen", "exported", "saved"].map(|name| root.path().join(name));
+        for folder in [&chosen, &exported, &saved] {
+            fs::create_dir(folder).expect("folder");
+        }
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let chosen_text = text(&chosen);
+        let export_file = text(&exported.join("ring.asc"));
+        let save_file = text(&saved.join("ring.psdd"));
+        let gone = text(&root.path().join("gone"));
+        let gone_file = text(&root.path().join("gone").join("ring.asc"));
+        for (chosen_in, export_in, expected) in [
+            (chosen_text.as_str(), export_file.as_str(), &chosen),
+            ("", export_file.as_str(), &exported),
+            ("", "", &saved),
+            (gone.as_str(), export_file.as_str(), &exported),
+            ("", gone_file.as_str(), &saved),
+        ] {
+            assert_eq!(
+                exports_folder_target(
+                    chosen_in,
+                    export_in,
+                    &save_file,
+                    root.path().join("beside")
+                )
+                .as_ref(),
+                Some(expected),
+                "{chosen_in:?} {export_in:?}"
+            );
+        }
+    }
+
+    /// An opener whose reaper the system refuses is not started, and the caller is told why.
+    /// The harness captures targets instead of opening them, so this is a test of the plain
+    /// build.
+    #[cfg(not(feature = "ui-harness"))]
+    #[test]
+    fn a_refused_reaper_opens_nothing_and_says_why() {
+        let fault = crate::harness_support::refuse_next_thread("opener-reap");
+        let error = super::launch(OsStr::new("pleochroma-test-nothing-to-open"))
+            .expect_err("the reaper was refused");
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert!(fault.reached());
+    }
 
     /// From a checkout the manual's folder is always found (the last candidate is the
     /// source tree), and it is the folder that holds the contents page.
@@ -275,16 +442,17 @@ mod tests {
         assert!(folder.join("README.md").is_file());
     }
 
-    /// The candidate list is built entirely from the given base directory (plus one
-    /// fixed dev-only `CARGO_MANIFEST_DIR` fallback) -- no hidden dependence on the
-    /// current working directory or environment. Also pins down the order (exe dir,
-    /// one level up, two levels up under the `cargo build` layout, then the dev
-    /// fallback) since [`locate_user_manual`](super::locate_user_manual) relies on
-    /// earlier candidates being preferred.
+    /// The candidate list is built from the given base directory and the checkout that is
+    /// handed in -- no hidden dependence on the current working directory or environment.
+    /// Also pins down the order (exe dir, one level up, two levels up under the
+    /// `cargo build` layout, then the checkout), since
+    /// [`locate_user_manual`](super::locate_user_manual) relies on earlier candidates being
+    /// preferred.
     #[test]
     fn user_manual_candidates_are_relative_to_exe_dir_in_order() {
         let exe_dir = std::path::Path::new("/opt/pleochroma-cut/bin");
-        let candidates = user_manual_candidates(exe_dir);
+        let candidates = user_manual_candidates(exe_dir, None);
+        assert_eq!(candidates.len(), 3);
 
         assert_eq!(
             candidates[0],
@@ -300,12 +468,16 @@ mod tests {
                 "/opt/pleochroma-cut/bin/../../apps/pleochroma-cut/docs/manual/README.md"
             )
         );
-        // Last candidate is the fixed dev-only fallback, independent of `exe_dir`.
+        let handed = user_manual_candidates(exe_dir, Some("/src/docs/manual/README.md"));
+        assert_eq!(handed[..3], candidates[..]);
+        assert_eq!(handed[3..], [Path::new("/src/docs/manual/README.md")]);
         assert_eq!(
-            candidates[3],
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/manual/README.md")
+            super::CHECKOUT_MANUAL,
+            Some(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/docs/manual/README.md"
+            ))
         );
-        assert_eq!(candidates.len(), 4);
     }
 
     /// An `&` is ordinary URL syntax and must reach the opener untouched: the URL is never
@@ -385,27 +557,21 @@ mod tests {
     #[test]
     fn the_opener_receives_the_url_as_one_argument_and_no_shell_is_involved() {
         let url = validated_url("http://x/?a=1&calc|echo pwned>%TEMP%\\x").unwrap();
-        let command = opener_command(OsStr::new(&url));
-
-        let program = Path::new(command.get_program())
-            .file_stem()
-            .map_or_default(|stem| stem.to_string_lossy().to_ascii_lowercase());
-        assert!(
-            !matches!(
-                program.as_str(),
-                "cmd" | "sh" | "bash" | "zsh" | "powershell" | "pwsh"
+        let url = OsStr::new(&url);
+        // The URL is the last argument and stands there whole, on every system.
+        for (os, program, args) in [
+            (
+                "windows",
+                "rundll32",
+                vec![OsStr::new("url.dll,FileProtocolHandler"), url],
             ),
-            "the opener must not be a shell: {program}"
-        );
-        let args: Vec<&OsStr> = command.get_args().collect();
-        assert_eq!(args.last().copied(), Some(OsStr::new(&url)));
-        assert_eq!(
-            args.iter()
-                .filter(|arg| arg.to_string_lossy().contains('&'))
-                .count(),
-            1,
-            "the URL must not be split across arguments"
-        );
+            ("macos", "open", vec![url]),
+            ("linux", "xdg-open", vec![url]),
+        ] {
+            let command = opener_command_of(os, url);
+            assert_eq!(command.get_program(), program, "{os}");
+            assert_eq!(command.get_args().collect::<Vec<_>>(), args, "{os}");
+        }
     }
 
     #[test]

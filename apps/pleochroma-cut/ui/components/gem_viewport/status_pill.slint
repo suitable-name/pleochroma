@@ -1,24 +1,31 @@
 import { Theme } from "../../theme.slint";
-import { ExportModel } from "../../models/export.slint";
+import { ExportRunModel } from "../../models/export_run.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { BatchModel } from "../../models/batch.slint";
+import { RiBatchModel } from "../../models/ri_batch.slint";
 import { KitGlass, KitIcon, KitIcons } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// A muted chip for `ViewportModel.trace_note`: a shortcut the picture skipped (the stone shadow or
-// the tray reflection off for this light, beam tracing yielding). The picture is valid, so this is
-// no banner. It shrinks and elides before it pushes the status pill.
+// A muted chip for `ViewportModel.trace_note`: what the render wants to say about a picture that
+// is valid (what Ray-Traced leaves out, an effect the light does not allow, a cache that is off,
+// light that was lost). The picture is valid, so this is no banner. It shrinks and elides before
+// it pushes the status pill.
 export component TraceNoteChip inherits Rectangle {
+    in property <bool> shares_status: false;
+    property <length> natural_width: note_text.preferred-width + 20px;
+
     min-width: 0px;
-    max-width: 280px;
-    preferred-width: note_text.preferred-width + 20px;
+    max-width: root.shares_status ? min(280px, root.natural_width) : root.natural_width;
+    preferred-width: root.natural_width;
     height: 24px;
     border-radius: 12px;
-    background: Theme.hint-surface;
+    background: note_text.width > 0px ? Theme.hint-surface : transparent;
     accessible-role: AccessibleRole.text;
     accessible-label: "Note: " + ViewportModel.trace_note;
+    Tooltip { TooltipText { text: @markdown("\{ViewportModel.trace_note}"); } }
     note_text := Text {
-        x: 10px;
-        width: parent.width - 20px;
+        x: min(10px, parent.width / 2);
+        width: max(0px, parent.width - 20px);
         height: parent.height;
         text: ViewportModel.trace_note;
         font-size: 11px;
@@ -29,11 +36,12 @@ export component TraceNoteChip inherits Rectangle {
 }
 
 // The render's own status, bottom right: a pause or resume button, the stage, "96 / 256 samples"
-// and the time left. Amber while paused, or held still by an export, a catalogue batch or a running
+// and, from 720 px of picture, the time left. Amber while paused, or held still by an export, a catalogue batch or a running
 // action (`hold`); the button is disabled then, so a click cannot flip the user's own pause behind
 // the shown state. The button is path-traced only (`has_button`): the ray tracer has nothing to
 // pause.
 export component StatusPill inherits KitGlass {
+    // Leaves out the time left.
     in property <bool> narrow: false;
     // The pause button shows: a Path-Traced picture is on screen.
     in property <bool> has_button: false;
@@ -42,18 +50,23 @@ export component StatusPill inherits KitGlass {
 
     // A running catalogue batch (tilt sweep or preview render) suspends the live tracer like an
     // explicit pause. Same property as `batch_suspends_tracer` in `solid_viewport/toolbar.slint`.
-    property <bool> batch_suspends_tracer: BatchModel.tilt_batch_running || BatchModel.preview_batch_running;
-    property <bool> pause_displayed: root.hold != "" || ViewportModel.render_paused || ExportModel.is_exporting || root.batch_suspends_tracer;
+    property <bool> batch_suspends_tracer: BatchModel.tilt_batch_running || BatchModel.preview_batch_running || RiBatchModel.running;
+    // A running export (still or video) holds the live render still only when its compute target
+    // uses this computer's tracer (`ExportRunModel.live_view_paused`): a Remote-only export leaves
+    // the live view running, so it is neither shown as a pause nor does it lock the pause button.
+    property <bool> export_holds: ExportRunModel.direct_running && ExportRunModel.live_view_paused;
+    property <bool> pause_displayed: root.hold != "" || ViewportModel.render_paused || root.export_holds || root.batch_suspends_tracer;
     // The accessible name of the button: the state, as the old toolbar button announced it.
-    property <string> state_label: root.hold != "" ? root.hold : (ViewportModel.render_paused ? "Paused" : (ExportModel.is_exporting ? "Exporting" : (root.batch_suspends_tracer ? "Paused (Batch)" : "Live")));
+    property <string> state_label: root.hold != "" ? root.hold : (ViewportModel.render_paused ? "Paused" : (root.export_holds ? "Exporting" : (root.batch_suspends_tracer ? "Paused (Batch)" : "Live")));
     property <string> stage_text: root.pause_displayed ? root.state_label : (ViewportModel.render_progress_visible ? ViewportModel.render_progress_stage : "Live");
 
     height: 36px;
-    width: pill_lay.preferred-width + 8px;
+    width: pill_lay.x + pill_lay.preferred-width + 4px;
     border-color: root.pause_displayed ? Theme.accent-amber : Theme.glass-edge;
 
     pill_lay := HorizontalLayout {
-        x: 4px;
+        // Without the round button the stage is the first thing: the same 12px as at the right.
+        x: root.has_button ? 4px : 12px;
         spacing: 8px;
         if root.has_button: VerticalLayout {
             alignment: center;
@@ -68,7 +81,7 @@ export component StatusPill inherits KitGlass {
                 accessible-role: AccessibleRole.button;
                 accessible-label: root.state_label;
                 accessible-description: root.pause_displayed && !ViewportModel.render_paused
-                    ? "The live render is held still while an action, an export or a catalog batch runs."
+                    ? "The live render is held still while an action, an export or a library batch runs."
                     : (ViewportModel.render_paused ? "Resume the live render." : "Pause the live render. While paused the picture stops improving, which frees the processor.");
                 accessible-checkable: true;
                 accessible-checked: root.pause_displayed;
@@ -80,12 +93,10 @@ export component StatusPill inherits KitGlass {
                     }
                 }
 
-                Tooltip { text: root.pause_displayed && !ViewportModel.render_paused
-                    ? @markdown("The live render is held still while an action, an export or a catalog batch runs.")
-                    : (ViewportModel.render_paused ? @markdown("Resume the live render.") : @markdown("Pause the live render. While paused the picture stops improving, which frees the processor.")); }
                 pause_focus := FocusScope {
                     enabled: pause_touch.enabled;
                     key-pressed(event) => {
+                        if !self.enabled { return reject; }
                         if event.text == Key.Space || event.text == Key.Return {
                             ViewportModel.render_paused = !ViewportModel.render_paused;
                             ViewportModel.pause_toggled(ViewportModel.render_paused);
@@ -105,13 +116,16 @@ export component StatusPill inherits KitGlass {
                 // Disabled during an export or a batch: the button shows a state that is not
                 // `render_paused`, and a click must not change the user's real pause state.
                 pause_touch := TouchArea {
-                    enabled: root.hold == "" && !ExportModel.is_exporting && !root.batch_suspends_tracer;
+                    enabled: root.hold == "" && !root.export_holds && !root.batch_suspends_tracer;
                     mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
                     clicked => {
                         ViewportModel.render_paused = !ViewportModel.render_paused;
                         ViewportModel.pause_toggled(ViewportModel.render_paused);
                     }
                 }
+                Tooltip { TooltipText { text: root.pause_displayed && !ViewportModel.render_paused
+                    ? @markdown("The live render is held still while an action, an export or a library batch runs.")
+                    : (ViewportModel.render_paused ? @markdown("Resume the live render.") : @markdown("Pause the live render. While paused the picture stops improving, which frees the processor.")); } }
             }
         }
         Text {

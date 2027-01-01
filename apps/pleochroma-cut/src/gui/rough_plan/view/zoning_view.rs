@@ -1,15 +1,15 @@
-//! The Rough colour wizard's reach into the rough view: coloured result
+//! The Rough color wizard's reach into the rough view: colored result
 //! previews, the zone handles drawn on the model view and dragged with the mouse, and the
 //! polished-window brush on the mesh.
 //!
 //! Glue to the planner's private state. The logic lives in `gui::rough_colour` and is tested
-//! there (`preview`, `handles`, `mesh_paint`, `zone_link`, `wizard::state`); this module has no
-//! tests of its own.
+//! there (`preview`, `handles`, `mesh_paint`, `zone_link`, `wizard::state`); this module's own
+//! tests (`tests`) cover the color preparation of a result.
 //!
-//! * **Previews.** A result's scene is built from the layout with the cutter's pose choice and
-//!   its stones coloured by the plan's rough colour ([`prepare`], [`ColourJob`]); the builder and
-//!   the thumbnail threads call [`prepare`] and the scene applies the colours
-//!   (`FitScene::apply_stone_colours`).
+//! * **Previews.** A result's scene is built from the effective layout (the cutter's and the
+//!   wizard's poses) and its stones colored by the plan's rough color ([`stone_colours_of`],
+//!   [`ColourJob`]); the builder and the thumbnail threads call [`stone_colours_of`] and the
+//!   scene applies the colors (`FitScene::apply_stone_colours`).
 //! * **Handles.** While the model view is shown and the wizard has a zone selected on its Fit
 //!   step, the zone's handles are drawn into every frame ([`draw_overlay`]), the pointer lights
 //!   the handle under it ([`hover`]), and a drag that starts on a handle edits the zone instead of
@@ -19,12 +19,7 @@
 //! * **Brush.** A click while the wizard paints polished windows becomes a ray in the rough's
 //!   frame ([`mesh_ray`]); the wizard finds the triangles under it.
 
-use super::{
-    design_mesh::MeshLibrary,
-    render::{Pixels, camera_for},
-    request_render,
-    scene::{SceneKind, WorldFrame},
-};
+use super::{interaction::ToolHover, mesh_library::MeshLibrary, render::Pixels, request_render};
 use crate::{
     RoughPlanModel,
     gui::{
@@ -34,65 +29,92 @@ use crate::{
                 pick_handle,
             },
             mesh_paint::MeshRay,
-            preview::{PreviewInputs, posed_layout, stone_colours},
-            zone_link,
+            preview::{PreviewInputs, stone_colours},
+            zone_link::{self, MeshClick},
         },
-        rough_plan::host::Host,
+        rough_plan::{format::effective_id, host::Host, run::DesignStatus},
     },
 };
 use pleochroma_cut_core::rough_plan::{RoughLayout, zoned_plan::DesignPlacement};
+use pleochroma_editor::rough_planner::view::{
+    design_mesh::MeshSource,
+    renderer::camera_for,
+    scene::{SceneKind, WorldFrame, rescaled_pose},
+};
 use pleochroma_solid::preview::CameraPose;
 use slint::ComponentHandle;
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 
-/// What a result's scene needs to show the plan's colour: the plan's inputs and the result's
-/// number (the pose choice is stored per result).
+#[cfg(test)]
+mod tests;
+
+/// What a result's scene needs to show the plan's color: the plan's inputs and the designs'
+/// statuses.
 #[derive(Debug, Clone)]
 pub(in crate::gui::rough_plan) struct ColourJob {
-    /// The plan's rough colour, host material and stored pose choices.
+    /// The plan's rough color and its host material.
     pub(in crate::gui::rough_plan) inputs: Arc<PreviewInputs>,
-    /// The result's place in the plan's results, from 0.
-    pub(in crate::gui::rough_plan) layout_index: u32,
+    pub(in crate::gui::rough_plan) designs: BTreeMap<i64, DesignStatus>,
 }
 
-/// The layout a result is drawn from and the colour of each of its stones (`None` keeps the
-/// palette colour): the cutter's pose choice applied, the colours from the plan's rough colour.
-/// Without a job the layout is unchanged and no stone has a colour. Runs on the builder and
-/// thumbnail threads; it reads the design placements from `meshes`.
-pub(in crate::gui::rough_plan) fn prepare(
+/// The color of each stone of a result (`None` keeps the palette color). `layout` is the
+/// effective layout (`axis_view::drawn_layout`: the planner's and the wizard's poses are in it
+/// already, never applied a second time here); the colors come from the plan's rough color,
+/// read at the pose and scale the stone is DRAWN at: a design that changed since the plan is
+/// scaled to the recorded width before it is colored, as the scene does. Empty without a job.
+/// Runs on the builder and thumbnail threads; it reads the design placements from `meshes`.
+#[must_use]
+pub(in crate::gui::rough_plan) fn stone_colours_of(
     layout: &RoughLayout,
     job: Option<&ColourJob>,
     meshes: &MeshLibrary,
-) -> (RoughLayout, Vec<Option<[u8; 3]>>) {
+) -> Vec<Option<[u8; 3]>> {
     let Some(job) = job else {
-        return (layout.clone(), Vec::new());
+        return Vec::new();
     };
-    let posed = posed_layout(layout, job.layout_index, &job.inputs.choices);
+    let posed = coloured_layout(layout, &job.designs, meshes);
     let placements: RefCell<BTreeMap<i64, Option<DesignPlacement>>> = RefCell::default();
     let heights: RefCell<BTreeMap<i64, Option<f64>>> = RefCell::default();
-    let colours = stone_colours(
+    stone_colours(
         &job.inputs,
         &posed,
         &|entry_id| {
-            *placements
-                .borrow_mut()
-                .entry(entry_id)
-                .or_insert_with(|| meshes.placement(entry_id))
+            *placements.borrow_mut().entry(entry_id).or_insert_with(|| {
+                effective_id(&job.designs, entry_id).and_then(|id| meshes.placement(id))
+            })
         },
         &|entry_id| {
-            *heights
-                .borrow_mut()
-                .entry(entry_id)
-                .or_insert_with(|| meshes.height_units(entry_id))
+            *heights.borrow_mut().entry(entry_id).or_insert_with(|| {
+                effective_id(&job.designs, entry_id).and_then(|id| meshes.height_units(id))
+            })
         },
-    );
-    (posed, colours)
+    )
+}
+
+/// `layout` with the stones of a changed or title-matched design at the scale the scene draws
+/// them at (`scene::rescaled_pose`, which is idempotent, so the scene's own rescale of the
+/// returned layout's original changes nothing): the colors are computed from what is drawn.
+/// The layout is copied only when a stone is rescaled.
+fn coloured_layout<'a>(
+    layout: &'a RoughLayout,
+    designs: &BTreeMap<i64, DesignStatus>,
+    meshes: &dyn MeshSource,
+) -> Cow<'a, RoughLayout> {
+    let mut scaled = Cow::Borrowed(layout);
+    for (index, stone) in layout.stones.iter().enumerate() {
+        if matches!(
+            designs.get(&stone.entry_id),
+            Some(DesignStatus::Changed | DesignStatus::MatchedByTitle { .. })
+        ) && let Some(id) = effective_id(designs, stone.entry_id)
+            && let Ok(design) = meshes.mesh(id)
+        {
+            scaled.to_mut().stones[index].pose = rescaled_pose(stone, design.caliper_width()).0;
+        }
+    }
+    scaled
 }
 
 /// Where the pointer is, which handle is lit and which is dragged.
-///
-/// (The planner's design meshes, which the adopt action reads on the UI thread, are registered in
-/// `super::design_info`.)
 #[derive(Default)]
 struct Link {
     /// The handle the pointer is over or drags, as an index into the wizard's handle list.
@@ -108,8 +130,8 @@ struct ActiveDrag {
     travel: (f32, f32),
 }
 
-thread_local! {
-    static LINK: RefCell<Link> = RefCell::default();
+crate::gui::window_local::window_local! {
+    static LINK: Link, holds: |_| false;
 }
 
 /// What the camera, the frame and the size of the model view are, copied out of the session.
@@ -121,13 +143,12 @@ struct ViewData {
 }
 
 impl ViewData {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the view size is a positive logical pixel count (view_data rejects sizes <= 0); the saturating cast bounds it"
-    )]
-    const fn pixels(&self) -> (u32, u32) {
-        (self.size.0.round() as u32, self.size.1.round() as u32)
+    /// The view size in whole pixels (`view_data` rejects sizes <= 0; the cast saturates).
+    fn pixels(&self) -> (u32, u32) {
+        (
+            pleochroma::cast::f32_to_u32(self.size.0.round()),
+            pleochroma::cast::f32_to_u32(self.size.1.round()),
+        )
     }
 }
 
@@ -145,9 +166,10 @@ fn view_data(host: &Host) -> Option<ViewData> {
         return None;
     }
     Some(ViewData {
-        pose: view.pose,
+        // The camera of the picture on screen: the handles are drawn on it and picked in it.
+        pose: view.display_pose(),
         size: view.view_size,
-        frame: WorldFrame::for_base(&session.model.base),
+        frame: WorldFrame::for_base(&session.history.model.base),
     })
 }
 
@@ -155,7 +177,7 @@ fn view_data(host: &Host) -> Option<ViewData> {
 fn handle_under(host: &Host, cursor: (f32, f32)) -> Option<(usize, Vec<Handle>)> {
     let data = view_data(host)?;
     let set = zone_link::current_handles()?;
-    let camera = camera_for(data.pose);
+    let camera = camera_for(data.pose)?;
     let map = ViewMap {
         camera: &camera,
         size: data.pixels(),
@@ -166,46 +188,47 @@ fn handle_under(host: &Host, cursor: (f32, f32)) -> Option<(usize, Vec<Handle>)>
     Some((index, set.handles))
 }
 
-/// The pointer moved over the image. Lights the handle under it and words it in the hint strip.
-/// Returns whether the pointer is over a handle (the view then leaves its own hover alone).
-pub(in crate::gui::rough_plan) fn hover(host: &Rc<Host>, x: f32, y: f32) -> bool {
-    // Where the pointer is stays current even when this returns early: a drag that starts on a
-    // handle looks the pointer up here.
-    host.session.borrow_mut().view.pointer = (x >= 0.0 && y >= 0.0).then_some((x, y));
-    if LINK.with(|link| link.borrow().drag.is_some()) {
-        return true;
+/// The pointer moved over the image. Lights the handle under it and says what the view is to
+/// show for it.
+pub(in crate::gui::rough_plan) fn hover(host: &Rc<Host>, x: f32, y: f32) -> ToolHover {
+    if LINK.with(|link| link.drag.is_some()) {
+        return ToolHover::Dragging;
     }
     let found = (x >= 0.0 && y >= 0.0)
         .then(|| handle_under(host, (x, y)))
         .flatten();
     let lit = found.as_ref().map(|(index, _)| *index);
-    let changed = LINK.with(|link| {
-        let mut link = link.borrow_mut();
+    let changed = LINK.with_mut(|link| {
         let changed = link.hot != lit;
         link.hot = lit;
         changed
     });
-    if let Some((index, handles)) = &found {
-        let hint = handles[*index].kind.hint();
-        let model = host.window.global::<RoughPlanModel>();
-        if model.get_view_hint().as_str() != hint {
-            model.set_view_hint(hint.into());
-        }
-    }
     if changed {
         request_render(host);
     }
-    found.is_some()
+    found.map_or(ToolHover::Free, |(index, handles)| {
+        ToolHover::Hint(handles[index].kind.hint())
+    })
 }
 
-/// A click at `(x, y)`: used up when it is on a handle, or when the wizard paints polished
-/// windows and the click lands on the mesh (or misses it: painting is on, so the click is not a
-/// click on the model).
-pub(in crate::gui::rough_plan) fn click(host: &Rc<Host>, x: f32, y: f32) -> bool {
-    if handle_under(host, (x, y)).is_some() {
-        return true;
+/// Takes the wizard's answer to a click on the rough: a refusal is written into the view's hint,
+/// the line that shows the refusals of a drag. Returns whether the click is used up.
+fn take_mesh_click(model: &RoughPlanModel<'_>, click: MeshClick) -> bool {
+    if let Some(reason) = click.refusal() {
+        model.set_view_hint(reason.into());
     }
-    mesh_ray(host, x, y).is_some_and(|ray| zone_link::mesh_click(&ray))
+    click.is_used()
+}
+
+/// A click at `(x, y)` while the wizard paints polished windows: used up whether it lands on
+/// the mesh or misses it. `false` while nothing is painted.
+pub(in crate::gui::rough_plan) fn paint_click(host: &Rc<Host>, x: f32, y: f32) -> bool {
+    mesh_ray(host, x, y).is_some_and(|ray| {
+        take_mesh_click(
+            &host.window.global::<RoughPlanModel>(),
+            zone_link::mesh_click(&ray),
+        )
+    })
 }
 
 /// The point `(x, y)` (logical pixels) of the model view as a ray in the rough's frame, mm.
@@ -215,39 +238,49 @@ pub(in crate::gui::rough_plan) fn click(host: &Rc<Host>, x: f32, y: f32) -> bool
 /// scaled back.
 pub(in crate::gui::rough_plan) fn mesh_ray(host: &Host, x: f32, y: f32) -> Option<MeshRay> {
     let data = view_data(host)?;
-    let ray = camera_for(data.pose).generate_ray(x, y, data.size.0, data.size.1, 0.0, 0.0);
+    let ray = camera_for(data.pose)?.generate_ray(x, y, data.size.0, data.size.1, 0.0, 0.0);
     Some(MeshRay {
         origin: ray.origin.as_dvec3() / data.frame.scale + data.frame.centre,
         dir: ray.dir.as_dvec3(),
     })
 }
 
-/// The pointer went down on the image: a drag that starts on a handle edits the zone.
-pub(in crate::gui::rough_plan) fn drag_begin(host: &Rc<Host>) {
-    let pointer = host.session.borrow().view.pointer;
-    let Some(pointer) = pointer else {
-        return;
+/// Starts the wizard's side of a handle drag. `false`: the wizard refused, and the view's hint
+/// says why.
+fn begin_wizard_drag(model: &RoughPlanModel<'_>) -> bool {
+    match zone_link::drag_begin() {
+        Ok(()) => true,
+        Err(sentence) => {
+            model.set_view_hint(sentence.into());
+            false
+        }
+    }
+}
+
+/// The pointer went down on the image at `at`: a drag that starts on a handle edits the zone.
+/// Returns whether the press landed on a handle.
+pub(in crate::gui::rough_plan) fn drag_begin(host: &Rc<Host>, at: (f32, f32)) -> bool {
+    let Some((index, handles)) = handle_under(host, at) else {
+        return false;
     };
-    let Some((index, handles)) = handle_under(host, pointer) else {
-        return;
-    };
-    zone_link::drag_begin();
-    LINK.with(|link| {
-        let mut link = link.borrow_mut();
+    if !begin_wizard_drag(&host.window.global::<RoughPlanModel>()) {
+        return false;
+    }
+    LINK.with_mut(|link| {
         link.hot = Some(index);
         link.drag = Some(ActiveDrag {
             handle: handles[index],
             travel: (0.0, 0.0),
         });
     });
+    true
 }
 
 /// The pointer moved by `(dx, dy)` with the button held.
 ///
 /// Returns whether a handle drag used it (the camera then stays where it is).
 pub(in crate::gui::rough_plan) fn drag_move(host: &Rc<Host>, dx: f32, dy: f32) -> bool {
-    let step = LINK.with(|link| {
-        let mut link = link.borrow_mut();
+    let step = LINK.with_mut(|link| {
         link.drag.as_mut().map(|drag| {
             drag.travel.0 += dx;
             drag.travel.1 += dy;
@@ -260,7 +293,9 @@ pub(in crate::gui::rough_plan) fn drag_move(host: &Rc<Host>, dx: f32, dy: f32) -
     let Some(data) = view_data(host) else {
         return true;
     };
-    let camera = camera_for(data.pose);
+    let Some(camera) = camera_for(data.pose) else {
+        return true;
+    };
     let map = ViewMap {
         camera: &camera,
         size: data.pixels(),
@@ -279,8 +314,7 @@ pub(in crate::gui::rough_plan) fn drag_move(host: &Rc<Host>, dx: f32, dy: f32) -
 
 /// The button went up: a handle drag ends and counts as one change of the zones.
 pub(in crate::gui::rough_plan) fn drag_end(host: &Rc<Host>) {
-    let ended = LINK.with(|link| {
-        let mut link = link.borrow_mut();
+    let ended = LINK.with_mut(|link| {
         link.hot = None;
         link.drag.take().is_some()
     });
@@ -299,14 +333,16 @@ pub(in crate::gui::rough_plan) fn draw_overlay(host: &Host, pixels: &mut Pixels)
     let Some(set) = zone_link::current_handles() else {
         return;
     };
-    let camera = camera_for(data.pose);
+    let Some(camera) = camera_for(data.pose) else {
+        return;
+    };
     let map = ViewMap {
         camera: &camera,
         size: data.pixels(),
         centre: data.frame.centre,
         scale: data.frame.scale,
     };
-    let lit = LINK.with(|link| link.borrow().hot);
+    let lit = LINK.with(|link| link.hot);
     let drawn = overlay(&map, &set.handles, lit);
     let (width, height) = (pixels.width(), pixels.height());
     let scale = width as f32 / data.size.0;

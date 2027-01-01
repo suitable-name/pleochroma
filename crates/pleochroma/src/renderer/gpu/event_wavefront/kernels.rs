@@ -2,7 +2,10 @@
 //! and per-scene kernel selection logic.
 
 use crate::{
-    optics::raytracer::{EnvironmentSource, FacetFinish},
+    optics::raytracer::{
+        EnvironmentSource,
+        surface::{PreparedSurface, SurfaceScene},
+    },
     renderer::{buffers::GpuGemMaterial, frame_scene::FrameScene, gpu::frame::material_class},
 };
 
@@ -206,7 +209,12 @@ pub use crate::renderer::buffers::KERNEL_SET_HASH;
 /// Returns whether `scene` has any frosted facet finish or frosted girdle facets.
 #[must_use]
 pub fn has_frosted_facets(scene: &FrameScene<'_>) -> bool {
-    scene.facet_finishes.contains(&FacetFinish::Frosted)
+    PreparedSurface::new(
+        scene.facet_finishes,
+        SurfaceScene::IDEAL,
+        scene.planes.len(),
+    )
+    .has_frosted()
 }
 
 /// The arm kernels for a material class: the pure core of [`needed_arms`].
@@ -255,11 +263,8 @@ pub fn needs_nee_hg(scene: &FrameScene<'_>) -> bool {
 #[must_use]
 pub fn is_zoned(scene: &FrameScene<'_>) -> bool {
     scene.material.zoning.is_some()
-        && GpuGemMaterial::encode(scene.material)
-            .zones
-            .header
-            .zone_count
-            > 0
+        && GpuGemMaterial::try_encode(scene.material)
+            .is_ok_and(|encoded| encoded.zones.header.zone_count > 0)
 }
 
 /// The kernel list for a scene's properties: the pure core of [`needed_kernels`].
@@ -309,6 +314,15 @@ pub fn with_zoned_absorb(mut kernels: Vec<EwKernel>) -> Vec<EwKernel> {
     kernels
 }
 
+/// One bit per kernel of `kernels` (the bit is the kernel's discriminant), the form a pass
+/// records the kernel set it ran in.
+#[must_use]
+pub fn kernel_mask(kernels: &[EwKernel]) -> u32 {
+    kernels
+        .iter()
+        .fold(0u32, |mask, kernel| mask | 1u32 << (*kernel as u32))
+}
+
 /// Selects all event wavefront kernels needed to render `scene` under `material_class` per §4.5.
 #[must_use]
 pub fn needed_kernels(material_class: u32, scene: &FrameScene<'_>) -> Vec<EwKernel> {
@@ -326,9 +340,21 @@ pub fn needed_kernels_with_surface(
     scene: &FrameScene<'_>,
     ground_arm: bool,
 ) -> Vec<EwKernel> {
+    kernels_for_surface(
+        material_class,
+        scene,
+        has_frosted_facets(scene) || ground_arm,
+    )
+}
+
+pub(super) fn kernels_for_surface(
+    material_class: u32,
+    scene: &FrameScene<'_>,
+    ground_arm: bool,
+) -> Vec<EwKernel> {
     let kernels = kernels_for(
         material_class,
-        has_frosted_facets(scene) || ground_arm,
+        ground_arm,
         scene.material.scatters(),
         needs_nee_hg(scene),
     );
@@ -611,7 +637,8 @@ mod tests {
             assert!(source.contains("(tag == TAG_FINALIZE)"), "{kernel:?}");
             return "TAG_FINALIZE".to_string();
         }
-        let guard = "if (core.ray_meta.z != ";
+        // The kernels read the ray core through a pointer (`(*core).ray_meta`).
+        let guard = "if ((*core).ray_meta.z != ";
         let at = source
             .find(guard)
             .unwrap_or_else(|| panic!("{kernel:?}: no tag guard in its shader"));

@@ -74,8 +74,8 @@ pub(super) fn ensure_class(ctx: &Ctx, pool: &WorkerPool, class: u32) {
         let g = gate.borrow();
         (
             g.busy()
-                || g.failed_in_session
-                || g.compile_blocked
+                || g.failures.failed_in_session
+                || g.failures.compile_blocked
                 || g.class_failed.contains_key(&class),
             g.records.get(&class).map(|record| record.state),
         )
@@ -121,8 +121,8 @@ pub(super) fn ensure_feature(ctx: &Ctx, pool: &WorkerPool, class: u32, feature: 
         let g = gate.borrow();
         (
             g.busy()
-                || g.failed_in_session
-                || g.compile_blocked
+                || g.failures.failed_in_session
+                || g.failures.compile_blocked
                 || !g.compiled(class)
                 || g.class_failed.contains_key(&unit),
             g.records.get(&unit).map(|record| record.state),
@@ -175,7 +175,7 @@ pub(super) fn class_note(class: u32) -> Option<String> {
         if g.compiled(class) {
             return None;
         }
-        if (g.testing || g.admitting) && g.run() == class {
+        if (g.step.testing || g.step.admitting) && g.run() == class {
             return Some(format!("Testing the GPU for {label} stones."));
         }
         if let Some(reason) = g.class_failed.get(&class) {
@@ -190,13 +190,13 @@ pub(super) fn class_note(class: u32) -> Option<String> {
                 "The GPU test for {label} stones failed earlier ({}); they render on the CPU. \
                  {}",
                 record.reason.as_deref().unwrap_or("unknown reason"),
-                if g.compile_blocked {
+                if g.failures.compile_blocked {
                     "Reload the page, then forget the GPU test result to test again."
                 } else {
                     "Forget the GPU test result to test again."
                 }
             )),
-            AdmissionState::Unknown if g.compile_blocked => Some(format!(
+            AdmissionState::Unknown if g.failures.compile_blocked => Some(format!(
                 "The GPU is not tested for {label} stones: a kernel failed to compile in this \
                  session, so no further test runs until the page is reloaded."
             )),
@@ -233,7 +233,7 @@ pub(super) fn feature_failure(class: u32, feature: KernelFeature) -> Option<Stri
                 "the GPU {noun} kernels failed to compile earlier ({}); this stone renders on \
                  the CPU until {}",
                 record.reason.as_deref().unwrap_or("unknown reason"),
-                if g.compile_blocked {
+                if g.failures.compile_blocked {
                     "the page is reloaded and the GPU test result is forgotten"
                 } else {
                     "the GPU test result is forgotten"

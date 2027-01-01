@@ -27,9 +27,65 @@
 //
 // Exit-event spectral splitting: `compute_channel_transmission` and
 // `compute_uniaxial_exit_transmission` are defined in `08_exit_splitting.wgsl`. The
-// `renderer::gpu::transport_check::p6_exit_splitting` check covers them.
+// `renderer::gpu::transport_check::exit_splitting` check covers them.
 
 const PI: f32 = 3.14159265358979323846;
+
+// The wavelengths (nm) of the ray's channels, slot = channel. One writer per invocation (the ray
+// generator, the record load of a wavefront kernel, or a check kernel's case copy); read element
+// by element; never passed.
+var<private> RAY_LAMBDAS: array<f32, 8> = array<f32, 8>();
+
+// The ray's Stokes vector per channel, slot = channel. Written by the ray start (the megakernel
+// entry point, the ray generator, the record load of a wavefront kernel, or a check kernel's
+// case copy); updated in place by the bounce phases; never passed.
+var<private> RAY_STOKES: array<vec4<f32>, 8> = array<vec4<f32>, 8>();
+
+// The path pdf per channel (the hero-wavelength denominators), slot = channel. Same writers and
+// the same rules as `RAY_STOKES`.
+var<private> RAY_PATH_PDF: array<f32, 8> = array<f32, 8>();
+
+// The radiance deposited per channel so far, slot = channel. Same writers and the same rules as
+// `RAY_STOKES`; the finalizer folds the staged exit splits into it.
+var<private> RAY_RADIANCE: array<f32, 8> = array<f32, 8>();
+
+// The exit-split radiance staged per channel until the path escapes, slot = channel. Same writers
+// and the same rules as `RAY_STOKES`.
+var<private> RAY_SPLIT_RADIANCE: array<f32, 8> = array<f32, 8>();
+
+// The MIS-family bitmask per channel: bit `j` of slot `k` is set while channels `k` and `j` agree
+// at every interior dispersive event. Same writers and the same rules as `RAY_STOKES`.
+var<private> RAY_COMPAT: array<u32, 8> = array<u32, 8>();
+
+// The per-channel input of `integrate_channels_to_xyz_family`. Its caller writes all 8 slots
+// right before the call; nothing else reads or writes it.
+var<private> INTEGRATE_IN: array<f32, 8> = array<f32, 8>();
+
+// The refracted direction of each channel at an interior dispersive event, slot = channel. The
+// arm that refracts the channels writes slot `k` and sets bit `k` of the valid mask it passes to
+// `narrow_compat`; `narrow_compat` reads only the slots whose bit is set, so a table never needs a
+// reset. Nothing passes it.
+var<private> EXIT_DIRS: array<vec3<f32>, 8> = array<vec3<f32>, 8>();
+
+// The per-channel ordinary refractive index of the material at the ray's wavelengths, slot =
+// channel. `transport_hoist_ray_constants` is the one writer; read element by element; never
+// passed.
+var<private> HOIST_N_O: array<f32, 8> = array<f32, 8>();
+
+// The per-channel absorption coefficients of the ordinary, extraordinary and beta band sets at the
+// ray's wavelengths, slot = channel. Same writer and rules as `HOIST_N_O`.
+var<private> HOIST_ALPHA_O: array<f32, 8> = array<f32, 8>();
+var<private> HOIST_ALPHA_E: array<f32, 8> = array<f32, 8>();
+var<private> HOIST_ALPHA_BETA: array<f32, 8> = array<f32, 8>();
+
+// The absorption alpha of the current segment per channel, slot = channel. `segment_alphas` (the
+// megakernel and wavefront kernels) or a check kernel's case copy writes all 8 slots right before
+// the scattering, NEE and surface code read it; never passed.
+var<private> SEG_ALPHAS: array<f32, 8> = array<f32, 8>();
+
+// The scattering coefficient per channel of the current segment, slot = channel. The oriented
+// scatter functions reset and fill it before they read it; never passed.
+var<private> SEG_SIGMA_S: array<f32, 8> = array<f32, 8>();
 
 // ---------------------------------------------------------------------------------
 // optics::raytracer::hash_u32, the per-bounce stream salts
@@ -74,6 +130,20 @@ fn hash_u32(x_in: u32) -> u32 {
 // `bounce`, the salted hash.
 fn discrete_draw(rng_seed: u32, bounce: u32, stream: u32) -> u32 {
     return hash_u32(rng_seed ^ hash_u32(bounce ^ stream));
+}
+
+// optics::raytracer::sampling::{LARGEST_BELOW_ONE, below_one}: `1 - 2^-24`, the top of every
+// [0, 1) draw, and `x` with a value of 1.0 or more pulled down to it.
+const LARGEST_BELOW_ONE: f32 = 0.99999994;
+
+fn below_one(x: f32) -> f32 {
+    return select(LARGEST_BELOW_ONE, x, x < LARGEST_BELOW_ONE);
+}
+
+// optics::raytracer::sampling::unit_from_u32: the one u32 -> [0, 1) conversion of every draw.
+// The 128 largest hashes would round to exactly 1.0 as a plain quotient.
+fn unit_from_u32(h: u32) -> f32 {
+    return below_one(f32(h) / 4294967295.0);
 }
 
 // ---------------------------------------------------------------------------------
@@ -259,7 +329,7 @@ fn quadratic_form(alpha_o: f32, alpha_e: f32, a1: vec3<f32>, a2: vec3<f32>, c: v
     return alpha_o * (l0 * l0) + alpha_o * (l1 * l1) + alpha_e * (l2 * l2);
 }
 
-// optics::raytracer::absorption::channel_absorption_alphas_assigned's isotropic branch:
+// optics::raytracer::absorption::channel_absorption_alphas_solved's isotropic branch:
 // the plain midpoint of the two eigenmode quadratic forms, with no dependence on the
 // Stokes state.
 fn isotropic_channel_alpha(

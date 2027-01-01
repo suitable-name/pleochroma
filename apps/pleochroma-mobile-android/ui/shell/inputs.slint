@@ -34,6 +34,8 @@ export component TextField inherits Rectangle {
     in property <string> label;
     in property <string> placeholder: "";
     in property <string> placeholder-text: "";
+    // Not `decimal`: Slint would drop the comma key and every operator, which the readers of
+    // the number fields take.
     in property <InputType> input-type: InputType.text;
     in property <bool> enabled: true;
     in property <bool> pill: false;
@@ -259,6 +261,7 @@ export component ChoiceField inherits Rectangle {
     fs := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == " " || event.text == Key.Return {
                 root.open-list();
                 return accept;
@@ -401,6 +404,7 @@ export component Stepper inherits Rectangle {
     fs := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.UpArrow {
                 root.nudge(1, 1);
                 return accept;

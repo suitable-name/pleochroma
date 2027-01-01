@@ -8,12 +8,19 @@ use std::{
 
 use glam::Vec3;
 
+/// Decline reason: this build has no GPU support.
+pub(super) const DECLINE_NO_GPU_BUILD: &str = "This build has no GPU support";
+
 use super::{
-    GpuAccumulate, GpuBatchItem, GpuPathCache, GpuPipelineKind, GpuSceneRef, GpuWarmFamilies,
+    GpuAccumulate, GpuBatchItem, GpuPass, GpuPathCache, GpuPictureOutput, GpuPipelineKind,
+    GpuPreparationKey, GpuSceneRef, GpuWarmFamilies, GpuWarmUp,
 };
 use crate::{
     geometry::tool::ToolPrimitive,
-    optics::{materials::GemMaterial, raytracer::surface::SurfaceScene},
+    optics::{
+        materials::GemMaterial,
+        raytracer::{FrameSolveReport, surface::SurfaceScene},
+    },
     renderer::adaptive::{LiveTiles, NoiseMetric, Pass, PendingCheck},
 };
 
@@ -22,6 +29,7 @@ pub struct GpuBackend;
 
 /// One picture for the stream. This stand-in has no prepared picture: a build without the `gpu`
 /// feature cannot prepare one, so no caller builds an item without its own `gpu` gate.
+#[derive(Debug)]
 pub struct StreamItem {
     /// The caller's key.
     pub id: u64,
@@ -42,6 +50,8 @@ pub enum StreamOutcome {
         id: u64,
         /// The summed XYZ of every pixel.
         accum: Vec<Vec3>,
+        /// What this picture lost to crystal boundary solves.
+        lost: FrameSolveReport,
     },
     /// The GPU did not trace this picture.
     Declined {
@@ -66,7 +76,7 @@ pub enum StreamOutcome {
 /// `StreamConfig { size_hint, ..StreamConfig::default() }`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StreamConfig {
-    /// Length of the bounded input queue; `0` for the default.
+    /// Maximum number of outstanding pictures; `0` for the default.
     pub capacity: usize,
     /// The ring depth, 2 to 4; `None` for the automatic choice.
     pub ring: Option<u8>,
@@ -85,14 +95,13 @@ pub enum StreamUnavailable {
     Retired,
 }
 
-/// The stream is closed: nothing more can be submitted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StreamClosed;
-
 /// Why [`GpuStream::try_submit`] returned the item.
+#[derive(Debug)]
 pub enum TrySubmitError {
-    /// The input queue is full.
+    /// The stream's admission budget is currently full.
     Full(Box<StreamItem>),
+    /// The item exceeds the stream's accumulation budget.
+    TooLarge(Box<StreamItem>),
     /// The stream is closed.
     Closed(Box<StreamItem>),
 }
@@ -110,6 +119,8 @@ pub struct StreamStats {
     pub busy_ns: u64,
     /// Times a bigger picture made the feeder grow the ring.
     pub ring_barriers: u64,
+    /// Failed outcome transfers.
+    pub undelivered: u64,
 }
 
 /// Stand-in for the `gpu` build's stream: never constructed, because
@@ -124,13 +135,25 @@ pub struct StreamSubmitter {
     never: Infallible,
 }
 
+/// The outcome receiver type for streams. This build cannot open a stream.
+pub type StreamReceiver = Receiver<StreamOutcome>;
+
 impl StreamSubmitter {
     /// Unreachable: no value of this type exists.
     ///
     /// # Errors
     ///
     /// Never returns.
-    pub const fn submit(&self, _item: StreamItem) -> Result<(), StreamClosed> {
+    pub const fn submit_blocking(&self, _item: StreamItem) -> Result<(), TrySubmitError> {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    ///
+    /// # Errors
+    ///
+    /// Never returns.
+    pub const fn submit(&self, _item: StreamItem) -> Result<(), TrySubmitError> {
         match self.never {}
     }
 
@@ -150,7 +173,7 @@ impl GpuStream {
     /// # Errors
     ///
     /// Never returns.
-    pub const fn submit(&self, _item: StreamItem) -> Result<(), StreamClosed> {
+    pub const fn submit(&self, _item: StreamItem) -> Result<(), TrySubmitError> {
         match self.never {}
     }
 
@@ -171,7 +194,13 @@ impl GpuStream {
 
     /// Unreachable: no value of this type exists.
     #[must_use]
-    pub const fn outcomes(&self) -> &Receiver<StreamOutcome> {
+    pub const fn outcomes(&self) -> &StreamReceiver {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    #[must_use]
+    pub const fn take_outcomes(&mut self) -> StreamReceiver {
         match self.never {}
     }
 
@@ -199,8 +228,7 @@ impl GpuResidentRun<'_> {
     /// Unreachable: no value of this type exists.
     #[must_use]
     pub const fn pass(&mut self, _pass: &Pass, _cancel: &AtomicBool) -> GpuAccumulate {
-        let _ = self.marker;
-        GpuAccumulate::Declined
+        GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD)
     }
 
     /// Unreachable: no value of this type exists.
@@ -216,40 +244,21 @@ impl GpuResidentRun<'_> {
 
     /// Unreachable: no value of this type exists.
     #[must_use]
-    pub const fn finish(self) -> Option<(Vec<Vec3>, Vec<Vec3>)> {
-        match self.never {}
-    }
-
-    /// Unreachable: no value of this type exists.
-    #[must_use]
-    pub const fn restricted_to(
-        self,
-        _tile_starts: &[(u32, u32)],
-        _offset: &[Vec3],
-        _rows: (u32, u32),
-    ) -> Option<Self> {
-        match self.never {}
-    }
-
-    /// Unreachable: no value of this type exists.
-    #[must_use]
-    pub const fn finish_rows(self) -> Option<(Vec<Vec3>, Vec<Vec3>)> {
-        match self.never {}
-    }
-
-    /// Unreachable: no value of this type exists.
-    #[cfg(feature = "beam")]
-    #[must_use]
-    pub const fn with_reference_kept(
-        self,
-        _kept: &crate::renderer::beam::beam::PackedKept,
-        _n_lambda: u32,
-    ) -> Self {
+    pub const fn finish(self) -> Option<(Vec<Vec3>, Vec<Vec3>, FrameSolveReport)> {
         match self.never {}
     }
 }
 
 impl GpuBackend {
+    /// Whether the kernels are part of this build. Without them no backend ever has a renderer.
+    pub const BUILT_IN: bool = false;
+
+    /// Whether an adapter was acquired: never without the kernels.
+    #[must_use]
+    pub const fn has_renderer(&self) -> bool {
+        false
+    }
+
     /// A build without GPU support sends every shadowed scene to the CPU.
     #[must_use]
     pub const fn supports_tray_shadow(&self) -> bool {
@@ -262,9 +271,15 @@ impl GpuBackend {
         false
     }
 
-    /// Creates the backend (a no-op stand-in without the `gpu` feature).
+    /// Creates the backend (a no-op stand-in without the `gpu` feature) and logs at `info`
+    /// that the CPU tracer renders, with the same message and reason field as the `gpu`
+    /// build's acquire when it finds no usable adapter.
     #[must_use]
-    pub const fn acquire() -> Self {
+    pub fn acquire() -> Self {
+        tracing::info!(
+            reason = DECLINE_NO_GPU_BUILD,
+            "GPU render backend unavailable, using CPU tracer"
+        );
         Self
     }
 
@@ -272,6 +287,14 @@ impl GpuBackend {
     #[must_use]
     pub const fn disabled() -> Self {
         Self
+    }
+
+    /// There is no kernel to patch without a graphics card -- see the `gpu`-gated seam of the
+    /// same name.
+    #[cfg(feature = "field-solve-injection")]
+    #[must_use]
+    pub const fn count_channel_three_as_failed(&self) -> bool {
+        false
     }
 
     /// Always `None`: with no `gpu` feature there is no adapter to name, so a caller
@@ -292,6 +315,20 @@ impl GpuBackend {
         false
     }
 
+    /// Always `0`: no device is ever acquired -- see the `gpu`-gated
+    /// [`super::backend::GpuBackend::renderer_epoch`].
+    #[must_use]
+    pub const fn renderer_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Always `false`: there is no device to lose -- see the `gpu`-gated
+    /// [`super::backend::GpuBackend::recovery_due`].
+    #[must_use]
+    pub const fn recovery_due(&self) -> bool {
+        false
+    }
+
     /// Always `true` ("not lost, nothing to recover"), since there is no device to lose.
     /// See the `gpu`-gated [`super::backend::GpuBackend::try_recover`].
     #[must_use]
@@ -302,14 +339,6 @@ impl GpuBackend {
     /// Always `None`, since [`Self::is_lost`] is always `false`.
     #[must_use]
     pub const fn last_lost_reason(&self) -> Option<String> {
-        None
-    }
-
-    /// Always `None`: with no `gpu` feature every call declines for the same fixed reason and
-    /// the backend records none. See the `gpu`-gated
-    /// [`super::backend::GpuBackend::last_decline_reason`].
-    #[must_use]
-    pub const fn last_decline_reason(&self) -> Option<&'static str> {
         None
     }
 
@@ -336,7 +365,7 @@ impl GpuBackend {
         _accum: &mut [Vec3],
         _cancel: &AtomicBool,
     ) -> GpuAccumulate {
-        GpuAccumulate::Declined
+        GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD)
     }
 
     /// Always reports the GPU as unavailable -- see the `gpu`-gated
@@ -363,7 +392,7 @@ impl GpuBackend {
         _accum: &mut [Vec3],
         _cancel: &AtomicBool,
     ) -> GpuAccumulate {
-        GpuAccumulate::Declined
+        GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD)
     }
 
     /// Always reports the GPU as unavailable -- see the `gpu`-gated
@@ -375,71 +404,87 @@ impl GpuBackend {
         _surface: &SurfaceScene<'_>,
         _sample_offset: u32,
         _spp: u32,
-        _accum: &mut [Vec3],
+        _out: &mut GpuPictureOutput<'_>,
     ) -> bool {
         false
     }
 
     /// Always declines, leaving `accum` untouched -- see the `gpu`-gated
     /// [`super::backend::GpuBackend::try_accumulate_geom_surface_cancellable`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "signature must match the `gpu`-gated GpuBackend::try_accumulate_geom_surface_cancellable"
-    )]
     pub const fn try_accumulate_geom_surface_cancellable(
         &self,
-        _scene: &GpuSceneRef<'_>,
-        _tools: &[ToolPrimitive],
-        _surface: &SurfaceScene<'_>,
-        _sample_offset: u32,
-        _spp: u32,
+        _pass: GpuPass<'_>,
         _accum: &mut [Vec3],
         _cancel: &AtomicBool,
+        _lost: &mut FrameSolveReport,
     ) -> GpuAccumulate {
-        GpuAccumulate::Declined
+        GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD)
+    }
+
+    /// Always declines, with no timing -- see the `gpu`-gated
+    /// [`super::backend::GpuBackend::try_accumulate_filtered_timed`].
+    pub fn try_accumulate_filtered_timed(
+        &self,
+        _pass: GpuPass<'_>,
+        _accum: &mut [Vec3],
+        _cancel: &AtomicBool,
+        _filter: impl FnOnce(&mut [Vec3]),
+        _lost: &mut FrameSolveReport,
+    ) -> (GpuAccumulate, Option<super::RequestTiming>) {
+        (GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD), None)
+    }
+
+    /// A declined pass leaves the accumulated prefix untouched and never calls the filter.
+    pub fn try_accumulate_filtered(
+        &self,
+        _pass: GpuPass<'_>,
+        _accum: &mut [Vec3],
+        _cancel: &AtomicBool,
+        _filter: impl FnOnce(&mut [Vec3]),
+        _lost: &mut FrameSolveReport,
+    ) -> GpuAccumulate {
+        GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD)
     }
 
     /// Always declines, leaving `accum` and `half_b` untouched -- see the `gpu`-gated
     /// [`super::backend::GpuBackend::try_accumulate_geom_surface_live_cancellable`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "signature must match the `gpu`-gated GpuBackend::try_accumulate_geom_surface_live_cancellable"
-    )]
     pub const fn try_accumulate_geom_surface_live_cancellable(
         &self,
-        _scene: &GpuSceneRef<'_>,
-        _tools: &[ToolPrimitive],
-        _surface: &SurfaceScene<'_>,
-        _sample_offset: u32,
-        _spp: u32,
+        _pass: GpuPass<'_>,
         _live: &LiveTiles,
         _accum: &mut [Vec3],
         _half_b: &mut [Vec3],
         _cancel: &AtomicBool,
+        _lost: &mut FrameSolveReport,
     ) -> GpuAccumulate {
-        GpuAccumulate::Declined
+        GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD)
     }
 
     /// Always declines, leaving `accum` and `half_b` untouched -- see the `gpu`-gated
     /// [`super::backend::GpuBackend::try_accumulate_cached_live_cancellable`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "signature must match the `gpu`-gated GpuBackend::try_accumulate_cached_live_cancellable"
-    )]
     pub const fn try_accumulate_cached_live_cancellable(
         &self,
-        _scene: &GpuSceneRef<'_>,
-        _tools: &[ToolPrimitive],
-        _surface: &SurfaceScene<'_>,
-        _sample_offset: u32,
-        _spp: u32,
+        _pass: GpuPass<'_>,
         _live: &LiveTiles,
         _cache: &GpuPathCache<'_, '_, '_>,
         _accum: &mut [Vec3],
         _half_b: &mut [Vec3],
         _cancel: &AtomicBool,
     ) -> GpuAccumulate {
-        GpuAccumulate::Declined
+        GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD)
+    }
+
+    /// Always declines, leaving `accum` untouched -- see the `gpu`-gated
+    /// [`super::backend::GpuBackend::try_accumulate_cached_cancellable`].
+    pub const fn try_accumulate_cached_cancellable(
+        &self,
+        _pass: GpuPass<'_>,
+        _live: &LiveTiles,
+        _cache: &GpuPathCache<'_, '_, '_>,
+        _accum: &mut [Vec3],
+        _cancel: &AtomicBool,
+    ) -> GpuAccumulate {
+        GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD)
     }
 
     /// No-op: with no `gpu` feature a cache never reaches the GPU -- see the `gpu`-gated
@@ -451,6 +496,13 @@ impl GpuBackend {
     #[must_use]
     pub const fn path_cache_slab_limit(&self) -> Option<u64> {
         None
+    }
+
+    /// Always `false`: there is no device -- see the `gpu`-gated
+    /// [`super::backend::GpuBackend::path_cache_shared_memory`].
+    #[must_use]
+    pub const fn path_cache_shared_memory(&self) -> bool {
+        false
     }
 
     /// Always `None` (take the host path) -- see the `gpu`-gated
@@ -466,18 +518,27 @@ impl GpuBackend {
         None
     }
 
-    /// Always declines background preparation when the GPU feature is disabled.
+    /// One key for every scene: there is no kernel to compile.
+    #[must_use]
+    pub const fn preparation_key(_scene: &GpuSceneRef<'_>) -> GpuPreparationKey {
+        GpuPreparationKey {
+            class: 0,
+            bounces: 0,
+        }
+    }
+
+    /// Always fails background preparation when the GPU feature is disabled.
     pub const fn prepare_geom_surface_cancellable(
         &self,
         _scene: &GpuSceneRef<'_>,
         _tools: &[ToolPrimitive],
         _surface: &SurfaceScene<'_>,
         _cancel: &AtomicBool,
-    ) -> GpuAccumulate {
-        GpuAccumulate::Declined
+    ) -> GpuWarmUp {
+        GpuWarmUp::Failed(DECLINE_NO_GPU_BUILD)
     }
 
-    /// Always declines a shader warm-up when the GPU feature is disabled.
+    /// Always fails a shader warm-up when the GPU feature is disabled.
     pub const fn warm_pipelines_cancellable(
         &self,
         _scene: &GpuSceneRef<'_>,
@@ -485,8 +546,8 @@ impl GpuBackend {
         _surface: &SurfaceScene<'_>,
         _families: GpuWarmFamilies,
         _cancel: &AtomicBool,
-    ) -> GpuAccumulate {
-        GpuAccumulate::Declined
+    ) -> GpuWarmUp {
+        GpuWarmUp::Failed(DECLINE_NO_GPU_BUILD)
     }
 
     /// Never: a build without GPU support keeps no pipelines.
@@ -511,67 +572,6 @@ impl GpuBackend {
     #[must_use]
     pub const fn warm_up_materials(_first: Option<&GemMaterial>) -> Vec<GemMaterial> {
         Vec::new()
-    }
-
-    /// Always `None`: there is no beam device -- see the `gpu`-gated
-    /// [`super::backend::GpuBackend::beam_binding_limit`].
-    #[cfg(feature = "beam")]
-    #[must_use]
-    pub const fn beam_binding_limit(&self) -> Option<u64> {
-        None
-    }
-
-    /// Always declines, leaving `out` untouched -- see the `gpu`-gated
-    /// [`super::backend::GpuBackend::try_beam_fragments`].
-    #[cfg(feature = "beam")]
-    pub const fn try_beam_fragments(
-        &self,
-        _scene: &GpuSceneRef<'_>,
-        _packed: &crate::renderer::beam::beam::PackedLeaves,
-        _params: super::BeamFragmentParams,
-        _out: &mut [Vec3],
-        _cancel: &AtomicBool,
-    ) -> super::GpuBeamFragments {
-        super::GpuBeamFragments::Declined("built without the gpu feature")
-    }
-
-    /// Always declines, leaving `out` untouched, and never calls `observe_wait` -- see the
-    /// `gpu`-gated [`super::backend::GpuBackend::try_beam_fragments_observed`].
-    #[cfg(feature = "beam")]
-    pub const fn try_beam_fragments_observed(
-        &self,
-        _scene: &GpuSceneRef<'_>,
-        _packed: &crate::renderer::beam::beam::PackedLeaves,
-        _params: super::BeamFragmentParams,
-        _out: &mut [Vec3],
-        _cancel: &AtomicBool,
-        _observe_wait: &mut dyn FnMut(bool),
-    ) -> super::GpuBeamFragments {
-        super::GpuBeamFragments::Declined("built without the gpu feature")
-    }
-
-    /// Always declines, leaving `accum` and `half_b` untouched -- see the `gpu`-gated
-    /// [`super::backend::GpuBackend::try_accumulate_reference_live_cancellable`].
-    #[cfg(feature = "beam")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "signature must match the `gpu`-gated GpuBackend::try_accumulate_reference_live_cancellable"
-    )]
-    pub const fn try_accumulate_reference_live_cancellable(
-        &self,
-        _scene: &GpuSceneRef<'_>,
-        _tools: &[ToolPrimitive],
-        _surface: &SurfaceScene<'_>,
-        _sample_offset: u32,
-        _spp: u32,
-        _live: &LiveTiles,
-        _kept: &crate::renderer::beam::beam::PackedKept,
-        _n_lambda: u32,
-        _accum: &mut [Vec3],
-        _half_b: &mut [Vec3],
-        _cancel: &AtomicBool,
-    ) -> GpuAccumulate {
-        GpuAccumulate::Declined
     }
 
     /// The ring depth a stream would use: always 2 here (there is no stream).
@@ -600,10 +600,14 @@ impl GpuBackend {
         &self,
         items: &mut [GpuBatchItem<'_>],
         _cancel: &AtomicBool,
-        on_done: &mut dyn FnMut(usize, GpuAccumulate),
+        on_done: &mut dyn FnMut(usize, GpuAccumulate, FrameSolveReport),
     ) {
         for index in 0..items.len() {
-            on_done(index, GpuAccumulate::Declined);
+            on_done(
+                index,
+                GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD),
+                FrameSolveReport::default(),
+            );
         }
     }
 }
@@ -614,7 +618,10 @@ mod tests {
 
     use glam::Vec3;
 
-    use super::{GpuAccumulate, GpuBackend, GpuSceneRef, LiveTiles, SurfaceScene};
+    use super::{
+        DECLINE_NO_GPU_BUILD, GpuAccumulate, GpuBackend, GpuPass, GpuSceneRef, LiveTiles,
+        SurfaceScene,
+    };
     use crate::{
         geometry::cuts::StandardGemCuts,
         optics::{
@@ -623,14 +630,17 @@ mod tests {
         },
     };
 
+    mod cached;
+
     /// The stand-in declines an adaptive pass and leaves both buffers untouched, exactly like
     /// the `gpu` build's declines.
     #[test]
     fn the_stub_declines_a_live_pass_and_touches_nothing() {
-        let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+        let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
         let planes = StandardGemCuts::standard_round_brilliant();
         let material = GemMaterial::diamond();
         let scene = GpuSceneRef {
+            interior_extent: None,
             camera: &camera,
             width: 16,
             height: 16,
@@ -647,34 +657,102 @@ mod tests {
         let mut half_b = vec![sentinel; 256];
         let never_cancel = AtomicBool::new(false);
         let outcome = GpuBackend::acquire().try_accumulate_geom_surface_live_cancellable(
-            &scene,
-            &[],
-            &SurfaceScene::IDEAL,
-            0,
-            4,
+            GpuPass {
+                scene: &scene,
+                tools: &[],
+                surface: &SurfaceScene::IDEAL,
+                sample_offset: 0,
+                spp: 4,
+            },
             &live,
             &mut accum,
             &mut half_b,
             &never_cancel,
+            &mut crate::optics::raytracer::FrameSolveReport::default(),
         );
-        assert_eq!(outcome, GpuAccumulate::Declined);
+        assert_eq!(outcome, GpuAccumulate::Declined(DECLINE_NO_GPU_BUILD));
         assert!(accum.iter().chain(&half_b).all(|p| *p == sentinel));
     }
 
-    /// The stand-in records no decline reason, like the `gpu` build's disabled backend before
-    /// its first request.
+    /// The stand-in declines a resident run (the run has only `pass`, `tile_errors`
+    /// and `finish`).
     #[test]
-    fn the_stub_has_no_decline_reason() {
-        assert_eq!(GpuBackend::acquire().last_decline_reason(), None);
+    fn the_stub_declines_a_resident_run_without_the_restricted_entries() {
+        let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let material = GemMaterial::diamond();
+        let scene = GpuSceneRef {
+            interior_extent: None,
+            camera: &camera,
+            width: 8,
+            height: 8,
+            planes: &planes,
+            facet_finishes: &[],
+            material: &material,
+            max_bounces: 4,
+            environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+            estimator: None,
+        };
+        let backend = GpuBackend::acquire();
+        assert!(
+            backend
+                .try_adaptive_resident(&scene, &[], &SurfaceScene::IDEAL, 4)
+                .is_none(),
+            "no run exists without the gpu feature"
+        );
+    }
+
+    /// The stand-in's acquire says why the CPU tracer renders, as the `gpu` build's acquire
+    /// does when it finds no adapter: an app built without GPU support logs it once at start.
+    #[test]
+    fn the_stub_acquire_logs_that_the_build_has_no_gpu_support() {
+        use std::{
+            io::Write,
+            sync::{Arc, Mutex},
+        };
+
+        /// A log writer into a shared buffer.
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("the log buffer lock")
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&buffer);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || Sink(Arc::clone(&writer)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let _backend = GpuBackend::acquire();
+        });
+        let log = String::from_utf8(buffer.lock().expect("the log buffer lock").clone())
+            .expect("the log is UTF-8");
+        assert!(
+            log.contains("GPU render backend unavailable, using CPU tracer"),
+            "{log}"
+        );
+        assert!(log.contains(DECLINE_NO_GPU_BUILD), "{log}");
     }
 
     /// The stand-in never starts a GPU-resident run, so callers take the host path.
     #[test]
     fn the_stub_declines_a_resident_run() {
-        let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+        let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
         let planes = StandardGemCuts::standard_round_brilliant();
         let material = GemMaterial::diamond();
         let scene = GpuSceneRef {
+            interior_extent: None,
             camera: &camera,
             width: 16,
             height: 16,

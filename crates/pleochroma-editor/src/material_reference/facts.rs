@@ -4,6 +4,7 @@
 //! [`CustomGemData`]. Every front end renders this one type, so a value reads the same on the
 //! Stone tab, in the Material Reference table, on the details page, on Android and in the CLI.
 
+use pleochroma::optics::materials::CrystalSystem;
 use pleochroma_cut_core::material::{
     CleavageQuality, GemBasis, GemData, GemField, GemSource, Toughness, ToughnessRange,
     built_in_gem_data, cleavage_summary, fracture_summary, mohs_label, parting_summary,
@@ -22,6 +23,8 @@ pub const ENTERED_BY_YOU: &str = "Entered by you";
 /// Miller indices to hand.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CustomGemData {
+    /// The stored crystal system, independent of any fallback used to render the material.
+    pub crystal_system: Option<CrystalSystem>,
     /// Mohs hardness as `(from, to)`.
     pub mohs: Option<(f32, f32)>,
     /// Toughness as `(from, to)`, in either order.
@@ -51,9 +54,10 @@ pub struct GemFacts {
     pub toughness_rank: Option<u8>,
     /// The cleavage: "Perfect basal {001}", or "None" for a material without any.
     pub cleavage: Option<String>,
-    /// The best cleavage quality present on the scale `VeryPoor` 0 to `Perfect` 7, for sorting.
-    /// `None` for a material with no cleavage and for one whose cleavage is not recorded.
-    pub cleavage_rank: Option<u8>,
+    /// The cleavage strength for sorting and for the warning: [`CleavageStrength::NoCleavage`]
+    /// for a material with no cleavage, [`CleavageStrength::Quality`] with the best direction
+    /// present otherwise, and `None` when the cleavage is not recorded.
+    pub cleavage_strength: Option<CleavageStrength>,
     /// The parting forms as text.
     pub parting: Option<String>,
     /// The fracture as text.
@@ -69,10 +73,20 @@ pub struct GemFacts {
     pub user_entered: bool,
 }
 
+/// How strongly a material cleaves: no cleavage at all, or its strongest cleavage direction.
+///
+/// A material whose cleavage is not recorded has [`GemFacts::cleavage_strength`] `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleavageStrength {
+    /// The material has no cleavage ("None"); it is weaker than every cleavage quality.
+    NoCleavage,
+    /// The strongest cleavage direction of the material.
+    Quality(CleavageQuality),
+}
+
 /// The position of a cleavage quality on the scale `VeryPoor` 0 to `Perfect` 7: a higher rank is
 /// a stronger cleavage.
-#[must_use]
-pub const fn cleavage_quality_rank(quality: CleavageQuality) -> u8 {
+const fn quality_rank(quality: CleavageQuality) -> u8 {
     match quality {
         CleavageQuality::Perfect => 7,
         CleavageQuality::Good => 6,
@@ -85,31 +99,80 @@ pub const fn cleavage_quality_rank(quality: CleavageQuality) -> u8 {
     }
 }
 
+/// Whether `text` starts with the word `word`, so "poor" matches "poor cleavage" but not
+/// "poorly".
+fn starts_with_word(text: &str, word: &str) -> bool {
+    text.strip_prefix(word)
+        .is_some_and(|rest| !rest.starts_with(char::is_alphabetic))
+}
+
+impl CleavageStrength {
+    /// Reads the strength from free text a cutter entered, ignoring case and surrounding
+    /// blanks: "none" or "no cleavage" at the start gives [`Self::NoCleavage`]; otherwise the
+    /// leading quality word ("perfect", "good", "distinct", "moderate", "imperfect",
+    /// "indistinct", "very poor" or "poor") gives [`Self::Quality`]. Any other text gives
+    /// `None`.
+    #[must_use]
+    pub fn of_text(text: &str) -> Option<Self> {
+        let text = text.trim().to_lowercase();
+        if starts_with_word(&text, "none") || starts_with_word(&text, "no cleavage") {
+            return Some(Self::NoCleavage);
+        }
+        let quality = if starts_with_word(&text, "very poor") {
+            CleavageQuality::VeryPoor
+        } else if starts_with_word(&text, "perfect") {
+            CleavageQuality::Perfect
+        } else if starts_with_word(&text, "good") {
+            CleavageQuality::Good
+        } else if starts_with_word(&text, "distinct") {
+            CleavageQuality::Distinct
+        } else if starts_with_word(&text, "moderate") {
+            CleavageQuality::Moderate
+        } else if starts_with_word(&text, "imperfect") {
+            CleavageQuality::Imperfect
+        } else if starts_with_word(&text, "indistinct") {
+            CleavageQuality::Indistinct
+        } else if starts_with_word(&text, "poor") {
+            CleavageQuality::Poor
+        } else {
+            return None;
+        };
+        Some(Self::Quality(quality))
+    }
+
+    /// The quality rank (`VeryPoor` 0 to `Perfect` 7) of a cleaving material; `None` for a
+    /// material without cleavage.
+    #[must_use]
+    pub const fn quality_rank(self) -> Option<u8> {
+        match self {
+            Self::NoCleavage => None,
+            Self::Quality(quality) => Some(quality_rank(quality)),
+        }
+    }
+
+    /// The cleavage sort key: -1.0 for a material without cleavage, else the quality rank.
+    #[must_use]
+    pub fn sort_key(self) -> f64 {
+        match self {
+            Self::NoCleavage => -1.0,
+            Self::Quality(quality) => f64::from(quality_rank(quality)),
+        }
+    }
+}
+
 /// Whether the strongest cleavage direction is Perfect, Good or Distinct, so a front end shows
 /// the cleavage warning.
 ///
-/// A built-in material is judged on [`GemFacts::cleavage_rank`] (the best direction). A custom
-/// material has only free text, so its leading word is matched, ignoring case: "perfect",
-/// "good" or "distinct". Any other text, or none, gives `false`.
+/// A built-in material is judged on [`GemFacts::cleavage_strength`] (the best direction). A
+/// custom material's free text is read by [`CleavageStrength::of_text`]. A material without
+/// cleavage, with a weaker cleavage, or whose cleavage is not recorded gives `false`.
 #[must_use]
 pub fn cleavage_warns(facts: &GemFacts) -> bool {
-    const DISTINCT_RANK: u8 = cleavage_quality_rank(CleavageQuality::Distinct);
-    if let Some(rank) = facts.cleavage_rank {
-        return rank >= DISTINCT_RANK;
-    }
-    if !facts.user_entered {
-        return false;
-    }
-    let Some(text) = facts.cleavage.as_deref() else {
-        return false;
-    };
-    let word: String = text
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_alphabetic())
-        .collect::<String>()
-        .to_lowercase();
-    matches!(word.as_str(), "perfect" | "good" | "distinct")
+    const DISTINCT_RANK: u8 = quality_rank(CleavageQuality::Distinct);
+    facts
+        .cleavage_strength
+        .and_then(CleavageStrength::quality_rank)
+        .is_some_and(|rank| rank >= DISTINCT_RANK)
 }
 
 /// The Stone tab chip's toughness text, `None` when no toughness is recorded.
@@ -217,11 +280,13 @@ impl GemFacts {
             toughness: data.toughness.as_ref().map(|t| t.value.label()),
             toughness_rank: data.toughness.as_ref().map(|t| t.value.low.rank()),
             cleavage: data.cleavage.as_ref().map(|c| cleavage_summary(c.value)),
-            cleavage_rank: data.cleavage.as_ref().and_then(|c| {
-                c.value
+            cleavage_strength: data.cleavage.as_ref().map(|cleavage| {
+                cleavage
+                    .value
                     .iter()
-                    .map(|direction| cleavage_quality_rank(direction.quality))
-                    .max()
+                    .map(|direction| direction.quality)
+                    .max_by_key(|&quality| quality_rank(quality))
+                    .map_or(CleavageStrength::NoCleavage, CleavageStrength::Quality)
             }),
             parting: data.parting.as_ref().map(|p| parting_summary(p.value)),
             fracture: data.fracture.as_ref().map(|f| fracture_summary(f.value)),
@@ -255,6 +320,10 @@ impl GemFacts {
         facts.toughness = toughness.map(ToughnessRange::label);
         facts.toughness_rank = toughness.map(|range| range.low.rank());
         facts.cleavage = trimmed(data.cleavage.as_deref());
+        facts.cleavage_strength = facts
+            .cleavage
+            .as_deref()
+            .and_then(CleavageStrength::of_text);
         facts.fracture = trimmed(data.fracture.as_deref());
         facts.care = trimmed(data.care.as_deref()).into_iter().collect();
         if let Some(source) = trimmed(data.source.as_deref()) {
@@ -295,7 +364,8 @@ impl GemFacts {
             && self.care.is_empty()
     }
 
-    /// The hardness line: "{h} (Mohs)", and for a glass "about {h} (Mohs) · HK 610 (Knoop)".
+    /// The hardness line: "{h} (Mohs)", and, when a Knoop figure is recorded, "about {h} (Mohs) ·
+    /// HK 610 (Knoop)".
     #[must_use]
     pub fn hardness_line(&self) -> Option<String> {
         let hardness = self.hardness.as_deref()?;
@@ -305,24 +375,31 @@ impl GemFacts {
         ))
     }
 
-    /// The Stone tab card's summary: "Mohs {h} · {toughness} · {cleavage}".
+    /// The Stone tab card's summary: "Mohs {h} · {toughness} · {cleavage}", for example
+    /// "Mohs 9 · Excellent · None".
     ///
-    /// "Not recorded" when there is no hardness. A missing toughness reads "Not graded" for a built-in material
-    /// and "Not recorded" for a custom one; a missing cleavage reads "Not recorded".
+    /// "Not recorded" only when [`Self::is_empty`] (no field holds a value). Otherwise each
+    /// part prints its own placeholder: "Hardness not recorded" without a hardness, "Not
+    /// graded" for a built-in material's missing toughness and "Not recorded" for a custom
+    /// one's, and "Cleavage not recorded" without a cleavage.
     #[must_use]
     pub fn summary(&self) -> String {
-        let Some(hardness) = self.hardness.as_deref() else {
+        if self.is_empty() {
             return NOT_RECORDED.to_owned();
-        };
+        }
+        let hardness = self.hardness.as_deref().map_or_else(
+            || "Hardness not recorded".to_owned(),
+            |h| format!("Mohs {h}"),
+        );
         let missing_toughness = if self.user_entered {
             NOT_RECORDED
         } else {
             NOT_GRADED
         };
         format!(
-            "Mohs {hardness} \u{b7} {} \u{b7} {}",
+            "{hardness} \u{b7} {} \u{b7} {}",
             self.toughness.as_deref().unwrap_or(missing_toughness),
-            self.cleavage.as_deref().unwrap_or(NOT_RECORDED),
+            self.cleavage.as_deref().unwrap_or("Cleavage not recorded"),
         )
     }
 }

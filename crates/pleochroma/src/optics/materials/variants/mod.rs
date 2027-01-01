@@ -25,6 +25,12 @@ mod tests_beryl_topaz_tourmaline_andalusite;
 #[cfg(test)]
 mod tests_corundum_spinel_chrysoberyl;
 #[cfg(test)]
+mod tests_data_file_rules;
+#[cfg(test)]
+mod tests_data_keys_and_rays;
+#[cfg(test)]
+mod tests_data_reader;
+#[cfg(test)]
 mod tests_diamond;
 #[cfg(test)]
 mod tests_garnet_peridot_zircon_benitoite_tanzanite;
@@ -32,6 +38,14 @@ mod tests_garnet_peridot_zircon_benitoite_tanzanite;
 mod tests_nanosital;
 #[cfg(test)]
 mod tests_quartz_diamond_opal_synthetics_glass;
+#[cfg(test)]
+mod tests_shipped_bands;
+#[cfg(test)]
+mod tests_support;
+#[cfg(all(test, not(pleochroma_reduced_spectral_fixtures)))]
+mod tests_uv_edge_review;
+#[cfg(all(test, not(pleochroma_reduced_spectral_fixtures)))]
+mod tests_uv_edge_rows;
 pub mod validate;
 
 pub use data::COLOR_VARIANTS_DATA_VERSION;
@@ -147,19 +161,15 @@ pub fn face_up_swatch_path(unit: AbsorptionUnit, stone_width_mm: f32) -> f64 {
 /// (`body_colors(..).unpolarised`, bit for bit). Tooltips keep showing the per-direction colors
 /// of `body_colors` next to this one.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a stone width in millimetres is a few dozen at most; f32 is the precision of every stored width"
-)]
 pub fn face_up_swatch(
     absorption: &AbsorptionTensor,
     unit: AbsorptionUnit,
     stone_width_mm: f64,
     host: &GemMaterial,
 ) -> BodyColor {
-    let path = face_up_swatch_path(unit, stone_width_mm as f32);
+    let path = face_up_swatch_path(unit, crate::cast::f64_to_f32(stone_width_mm));
     let frame = absorption
-        .is_pleochroic
+        .pleochroic()
         .then(|| PrincipalFrame::of_material(host));
     face_up_body_color(absorption, frame.as_ref(), path, Illuminant::D65)
 }
@@ -229,7 +239,7 @@ impl GemMaterial {
     /// (dispersion, birefringence, axes, scattering, edge rounding, inclusions; the path scale
     /// follows the rule below). Drops `zoning`: a zoned material's color is its zones, and a
     /// zoned material left as `ModelUnit` would break the zoned tracer's per-millimetre rule.
-    /// The tensor is stored exactly as given, so a pleochroic one is never made isotropic.
+    /// A colorless tensor on a non-biaxial host drops its unused beta axis.
     ///
     /// `absorption_path_scale` stays the host's own, with one exception: a material whose unit
     /// BECOMES [`AbsorptionUnit::PerMm`] gets the scale of a 7 mm stone,
@@ -241,9 +251,10 @@ impl GemMaterial {
     #[must_use]
     pub fn with_color_variant_tensor(
         mut self,
-        absorption: AbsorptionTensor,
+        mut absorption: AbsorptionTensor,
         unit: AbsorptionUnit,
     ) -> Self {
+        self.canonicalize_clear_beta(&mut absorption);
         if unit == AbsorptionUnit::PerMm && self.absorption_unit != AbsorptionUnit::PerMm {
             self.absorption_path_scale = MATERIAL_DEFAULT_REFERENCE_PATH_MM / 2.0;
         }

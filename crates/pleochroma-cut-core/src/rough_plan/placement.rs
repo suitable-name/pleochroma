@@ -1,13 +1,13 @@
 //! Where a planned stone sits in the rough, and the rigid map between the rough and the stone.
 //!
 //! Pure geometry on `glam` alone (no renderer types), so the editor's preform
-//! ([`crate::rough_plan::stone_preform`]) and the rough-colour zones (`zoned_plan::frame`) share
+//! ([`crate::rough_plan::stone_preform`]) and the rough-color zones (`zoned_plan::frame`) share
 //! one definition of the frames.
 //!
 //! # The three frames
 //!
 //! - the **rough frame** (mm): the frame of [`StonePose::center_mm`] and of the zones a rough
-//!   colour fit produces;
+//!   color fit produces;
 //! - the **caliper frame** (model units): the planner's frame of a design, in which the stone's
 //!   pose is given. A design's own model coordinates are first turned about the vertical by its
 //!   caliper width direction (`to_caliper_frame` in the application's planner code) and the
@@ -57,7 +57,7 @@ const AXES_TOLERANCE: f64 = 1e-6;
 ///
 /// The two numbers the planner derives from the design itself (its hull is turned into the
 /// caliper frame and centred), which a [`StonePose`] does not carry.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DesignPlacement {
     /// The caliper width direction in the design's `x`/`z` plane (a unit 2-vector), the
     /// `width_dir` of `pleochroma::geometry::stone_metrics::CaliperFrame`.
@@ -171,7 +171,7 @@ pub fn pose_variant(pose: &StonePose, index: u8) -> Option<StonePose> {
 /// The poses a stone may take: just pose `0` for an exact single-stone fit (its pose is unique,
 /// see `PlacedStone::pose`), the four box-symmetric poses otherwise. Pairs of `(index, pose)`.
 #[must_use]
-pub fn candidate_poses(pose: &StonePose, exact_fit: bool) -> Vec<(u8, StonePose)> {
+pub(crate) fn candidate_poses(pose: &StonePose, exact_fit: bool) -> Vec<(u8, StonePose)> {
     let count = if exact_fit { 1 } else { POSE_COUNT };
     (0..count)
         .filter_map(|index| pose_variant(pose, index).map(|p| (index, p)))

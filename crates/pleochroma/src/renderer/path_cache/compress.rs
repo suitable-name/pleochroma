@@ -423,6 +423,16 @@ impl ChunkHeader {
     }
 }
 
+/// The uncompressed bytes of the tile a chunk holds, from its header alone.
+///
+/// # Errors
+///
+/// Returns the first thing wrong with the header.
+#[cfg(feature = "path-cache-disk")]
+pub(super) fn decoded_len(header: &[u8]) -> Result<usize, ChunkError> {
+    Ok(ChunkHeader::parse(header)?.uncompressed_len)
+}
+
 /// Encodes one tile into a chunk.
 ///
 /// # Errors

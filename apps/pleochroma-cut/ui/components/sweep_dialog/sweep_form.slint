@@ -1,11 +1,11 @@
 // The form at the top of the Angle Sweep dialog: which tier, the range and step, the tilt
 // option, the Run / Cancel button, what the run will take, and its progress bar.
-import { ComboBox, LineEdit } from "std-widgets.slint";
+import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { SweepModel } from "../../models/sweep.slint";
-import { TiltWindows } from "../../shared/tilt_windows.slint";
+import { TiltWindows } from "../../models/tilt_windows.slint";
 import { TipBox, FieldCaption } from "../tip_box.slint";
-import { SweepButton } from "sweep_button.slint";
+import { ActionButton } from "../chip_toggle.slint";
 
 // A number field with its caption above it. It takes arithmetic (`41.5 - 3`).
 // The component is the vertical layout itself, with no fixed height: the caption plus the 32 px
@@ -48,98 +48,13 @@ export component SweepNumberField inherits VerticalLayout {
     }
 }
 
-// A check box drawn from a rectangle and the check icon, with its label to the right. Tab
-// reaches it; Space and Enter flip it.
-export component SweepCheck inherits Rectangle {
-    in-out property <bool> checked;
-    in property <string> label;
-    in property <string> hint;
-    in property <bool> enabled: true;
-    callback toggled();
-
-    height: 24px;
-    min-width: check_row.preferred-width;
-    opacity: root.enabled ? 1.0 : 0.45;
-    border-radius: Theme.radius-sm;
-    border-width: check_focus.has-focus ? 2px : 0px;
-    border-color: Theme.accent-cyan-hover;
-
-    accessible-role: AccessibleRole.checkbox;
-    accessible-label: root.label;
-    accessible-description: root.hint;
-    accessible-checkable: true;
-    accessible-checked: root.checked;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled {
-            root.checked = !root.checked;
-            root.toggled();
-        }
-    }
-
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-
-    check_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.checked = !root.checked;
-                root.toggled();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    check_touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => {
-            root.checked = !root.checked;
-            root.toggled();
-        }
-    }
-
-    check_row := HorizontalLayout {
-        spacing: 8px;
-        padding-left: 2px;
-        Rectangle {
-            width: 16px;
-            Rectangle {
-                width: 16px;
-                height: 16px;
-                border-radius: Theme.radius-sm;
-                border-width: 1px;
-                border-color: root.checked ? Theme.accent-cyan : Theme.border-control;
-                background: root.checked ? Theme.accent-cyan : Theme.surface-sunken;
-                if root.checked: Image {
-                    source: @image-url("../../icons/check.svg");
-                    colorize: Theme.text-on-accent;
-                    width: 11px;
-                    height: 11px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                }
-            }
-        }
-        Text {
-            text: root.label;
-            font-size: 12px;
-            color: Theme.text-primary;
-            vertical-alignment: center;
-        }
-    }
-}
-
 export component SweepForm inherits VerticalLayout {
     spacing: 8px;
 
-    // Why Run sweep is greyed out, or what it does.
+    // What Run Sweep does, and what Cancel does while a sweep runs.
     property <string> run_hint: SweepModel.running
         ? "Stop the sweep. The angles already finished stay in the table."
-        : (SweepModel.form_ok
-            ? "Solve and score every angle in the range, each on a copy of the design. Your design is not changed."
-            : "Cannot run yet: " + SweepModel.summary_text);
+        : "Solve and score every angle in the range, each on a copy of the design. Your design is not changed.";
 
     HorizontalLayout {
         spacing: 10px;
@@ -173,7 +88,7 @@ export component SweepForm inherits VerticalLayout {
             }
         }
 
-        sweep-number-field-l172 := SweepNumberField {
+        from_field := SweepNumberField {
             caption: "From (degrees)";
             hint: "One end of the range, in degrees from flat. Use a positive number: the crown or pavilion side comes from the tier. You can type a sum such as 41.5 - 3.";
             placeholder: "from";
@@ -181,7 +96,7 @@ export component SweepForm inherits VerticalLayout {
             enabled: !SweepModel.running;
             edited => { SweepModel.form_changed(); }
         }
-        sweep-number-field-l180 := SweepNumberField {
+        to_field := SweepNumberField {
             caption: "To (degrees)";
             hint: "The other end of the range, in degrees from flat. The table lists the angles from the flattest to the steepest. You can type a sum such as 41.5 + 3.";
             placeholder: "to";
@@ -189,7 +104,7 @@ export component SweepForm inherits VerticalLayout {
             enabled: !SweepModel.running;
             edited => { SweepModel.form_changed(); }
         }
-        sweep-number-field-l188 := SweepNumberField {
+        step_field := SweepNumberField {
             caption: "Step (degrees)";
             hint: "The gap between two angles, in degrees. A smaller step gives more rows and takes longer.";
             placeholder: "step";
@@ -200,12 +115,15 @@ export component SweepForm inherits VerticalLayout {
 
         VerticalLayout {
             alignment: end;
-            sweep-button-running := SweepButton {
-                width: 120px;
+            run_button := ActionButton {
+                font_size: 12px;
+                weight: 700;
+                width: max(120px, self.natural_width);
                 // 32 px, like the fields beside it (the button is 30 px by default).
                 height: 32px;
                 text: SweepModel.running ? "Cancel" : "Run Sweep";
                 hint: root.run_hint;
+                reason: "Cannot run yet: " + SweepModel.summary_text;
                 icon: SweepModel.running ? @image-url("../../icons/close.svg") : @image-url("../../icons/play.svg");
                 primary: !SweepModel.running;
                 enabled: SweepModel.running || SweepModel.form_ok;
@@ -222,12 +140,17 @@ export component SweepForm inherits VerticalLayout {
 
     HorizontalLayout {
         spacing: 16px;
-        SweepCheck {
-            label: "Also Average the Tilt Performance (Slower)";
+        TipBox {
             hint: "Also work out the tilt performance of every angle and average it, so the table and chart can show it. It gives a fuller picture but makes the sweep much slower. The sweep averages all tilts to " + TiltWindows.scored + ".";
-            checked <=> SweepModel.tilt_average;
-            enabled: !SweepModel.running;
-            toggled => { SweepModel.form_changed(); }
+            reason: SweepModel.running ? "Wait for the sweep to finish, or cancel it." : "";
+            CheckBox {
+                text: "Also Average the Tilt Performance (Slower)";
+                font-size: 12px;
+                checked <=> SweepModel.tilt_average;
+                enabled: !SweepModel.running;
+                accessible-description: "Also work out the tilt performance of every angle and average it, so the table and chart can show it. It gives a fuller picture but makes the sweep much slower. The sweep averages all tilts to " + TiltWindows.scored + ".";
+                toggled => { SweepModel.form_changed(); }
+            }
         }
         Text {
             horizontal-stretch: 1;

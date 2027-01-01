@@ -9,7 +9,7 @@ use crate::{
     args::InfoArgs,
     format::{ANGLE_DECIMALS, Align, INDEX_DECIMALS, fixed, json_number, json_text, table},
     load::Loaded,
-    materials::{Catalogue, resolve_scoring},
+    materials::{Catalogue, Scoring, resolve_scoring},
     outcome::CommandResult,
 };
 use pleochroma::geometry::meet_solver::{Block, MeetConstraint, classify_blocks};
@@ -51,6 +51,27 @@ fn name_beside_code(name: &str, code: &str) -> String {
 /// side. The JSON report keeps the stored signed angle.
 fn angle_text(angle_deg: f64) -> String {
     fixed(angle_deg.abs(), ANGLE_DECIMALS)
+}
+
+/// The real angle of a design's gear index offset in degrees: `360 * offset / teeth`.
+///
+/// `None` for a gear with no teeth (a degenerate file): the offset has no angle there, and
+/// the report says nothing rather than divide by zero. The text report then prints the offset
+/// alone and the JSON report prints `null`.
+fn index_offset_degrees(offset_teeth: f64, teeth: u32) -> Option<f64> {
+    (teeth > 0).then(|| 360.0 * offset_teeth / f64::from(teeth))
+}
+
+/// The text report's gear line: `96 teeth, index offset 3 teeth (11.25 degrees)`.
+fn gear_text(teeth: u32, offset_teeth: f64) -> String {
+    let mut text = format!(
+        "{teeth} teeth, index offset {} teeth",
+        index_text(offset_teeth)
+    );
+    if let Some(degrees) = index_offset_degrees(offset_teeth, teeth) {
+        let _ = write!(text, " ({} degrees)", index_text(degrees));
+    }
+    text
 }
 
 /// One index position: whole numbers without decimals, others with trailing zeros trimmed.
@@ -204,16 +225,21 @@ fn preform_json(design: &Design) -> Value {
     })
 }
 
+/// Whether the design names neither a material nor an index: it carries only the recorded one.
+const fn names_no_material(design: &Design) -> bool {
+    design.material.name.is_none() && design.material.refractive_index_override.is_none()
+}
+
 /// The material line: the name with its refractive index, or why it has none.
 fn material_text(design: &Design, catalogue: &Catalogue) -> String {
-    if let Ok(scoring) = resolve_scoring(design, catalogue, None) {
+    if names_no_material(design) {
+        format!(
+            "none set (refractive index {} recorded in the design)",
+            fixed(design.meta.refractive_index, INDEX_DECIMALS)
+        )
+    } else if let Ok(scoring) = resolve_scoring(design, catalogue, None) {
         let selection = &scoring.selection;
-        if scoring.note.is_some() {
-            format!(
-                "none set (refractive index {} from the schedule)",
-                fixed(scoring.n_d(), INDEX_DECIMALS)
-            )
-        } else if selection.name.is_some() && selection.refractive_index_override.is_none() {
+        if selection.name.is_some() && selection.refractive_index_override.is_none() {
             format!(
                 "{} (n {})",
                 scoring.label,
@@ -233,11 +259,17 @@ fn material_text(design: &Design, catalogue: &Catalogue) -> String {
 /// `null` for a design that names no material this run can resolve.
 fn material_json(design: &Design, catalogue: &Catalogue) -> Value {
     let found = resolve_scoring(design, catalogue, None).ok();
+    // A design that names nothing reports its schedule's index, as the text line does.
+    let schedule = names_no_material(design).then_some(design.meta.refractive_index);
     json!({
         "name": design.material.name,
         "refractive_index_override": design.material.refractive_index_override,
-        "refractive_index": found.as_ref().map(|scoring| json_number(scoring.n_d(), 6)),
-        "resolved": found.is_some(),
+        "refractive_index": found
+            .as_ref()
+            .map(Scoring::n_d)
+            .or(schedule)
+            .map(|n_d| json_number(n_d, 6)),
+        "resolved": found.is_some() || schedule.is_some(),
         "gem_data": gem_block(design, catalogue).map(|block| gem_data_json(&block)),
     })
 }
@@ -268,11 +300,7 @@ fn text_report(loaded: &Loaded, catalogue: &Catalogue) -> String {
         ("File", format!("{} ({})", loaded.file_name, loaded.source)),
         (
             "Gear",
-            format!(
-                "{} teeth, reference angle {}",
-                meta.gear_teeth_abs(),
-                fixed(meta.gear_reference_angle, ANGLE_DECIMALS)
-            ),
+            gear_text(meta.gear_teeth_abs(), meta.gear_index_offset),
         ),
         (
             "Symmetry",
@@ -378,7 +406,9 @@ fn json_report(loaded: &Loaded, catalogue: &Catalogue) -> String {
         "file": loaded.file_name,
         "format": loaded.source,
         "gear_teeth": meta.gear_teeth_abs(),
-        "gear_reference_angle_deg": json_number(meta.gear_reference_angle, 6),
+        "gear_index_offset_teeth": json_number(meta.gear_index_offset, 6),
+        "gear_reference_angle_deg": index_offset_degrees(meta.gear_index_offset, meta.gear_teeth_abs())
+            .map(|degrees| json_number(degrees, 6)),
         "symmetry_order": meta.symmetry_order,
         "mirror": meta.mirror,
         "width_mm": design.girdle_diameter_mm.map(|mm| json_number(mm, 4)),
@@ -404,7 +434,7 @@ pub fn run(args: &InfoArgs) -> CommandResult {
     } else {
         text_report(&loaded, &catalogue)
     };
-    Ok(deliver(report, args.out.as_deref()))
+    loaded.with_load_notes(Ok(deliver(report, args.out.as_deref())))
 }
 
 #[cfg(test)]
@@ -491,6 +521,36 @@ mod tests {
             .count();
         assert_eq!(table_lines, 2 + loaded.design.tiers.len(), "{report}");
         assert!(report.lines().all(|line| line == line.trim_end()));
+    }
+
+    #[test]
+    fn the_json_report_gives_the_index_offset_in_teeth_and_as_a_real_angle() {
+        let mut loaded = template_loaded();
+        loaded.design.meta.gear_teeth = 96;
+        loaded.design.meta.gear_index_offset = 3.0;
+        let value: Value =
+            serde_json::from_str(&json_report(&loaded, &Catalogue::default())).expect("valid JSON");
+        assert_eq!(value["gear_index_offset_teeth"], 3.0);
+        assert_eq!(value["gear_reference_angle_deg"], 11.25);
+        let text = text_report(&loaded, &Catalogue::default());
+        assert!(
+            text.contains("96 teeth, index offset 3 teeth (11.25 degrees)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_gear_with_no_teeth_has_an_offset_but_no_angle() {
+        let mut loaded = template_loaded();
+        loaded.design.meta.gear_teeth = 0;
+        loaded.design.meta.gear_index_offset = 3.0;
+        let value: Value =
+            serde_json::from_str(&json_report(&loaded, &Catalogue::default())).expect("valid JSON");
+        assert_eq!(value["gear_index_offset_teeth"], 3.0);
+        assert_eq!(value["gear_reference_angle_deg"], Value::Null);
+        let text = text_report(&loaded, &Catalogue::default());
+        assert!(text.contains("0 teeth, index offset 3 teeth"), "{text}");
+        assert!(!text.contains("degrees"), "{text}");
     }
 
     #[test]
@@ -703,198 +763,5 @@ mod tests {
         );
     }
 
-    /// A design in the built-in material `name`.
-    fn loaded_in(name: &str) -> Loaded {
-        let mut design = testing::template();
-        design.material = crate::materials::named_selection(&design.material, name);
-        Loaded::in_memory(design, "round.psdd")
-    }
-
-    /// T-L1: the text report shows the gem data block under the Material line.
-    #[test]
-    fn the_text_report_shows_the_gem_data_under_the_material_line() {
-        let report = text_report(&loaded_in("Topaz"), &Catalogue::default());
-        let lines: Vec<&str> = report.lines().collect();
-        let material = lines
-            .iter()
-            .position(|line| line.starts_with("Material:"))
-            .expect("a Material line");
-        assert!(lines[material].contains("Topaz (n 1.6"), "{report}");
-        let gem = lines[material + 1];
-        assert!(gem.starts_with("  Gem data:  Mohs 8"), "{report}");
-        assert!(gem.contains("toughness poor"), "{report}");
-        assert!(gem.contains("cleavage perfect basal {001}"), "{report}");
-        assert!(gem.contains("fracture subconchoidal to uneven"), "{report}");
-        assert!(
-            lines[material + 2].starts_with("  SG:        3."),
-            "{report}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("  Care:      ") && line.contains("cleavage")),
-            "{report}"
-        );
-        let sources = lines
-            .iter()
-            .find(|line| line.starts_with("  Sources:   "))
-            .expect("a Sources line");
-        assert!(sources.contains("GIA, Topaz care guide"), "{report}");
-        assert!(
-            sources.contains("Handbook of Mineralogy, Topaz"),
-            "{report}"
-        );
-        // The block sits between the Material line and the rest of the header.
-        assert!(
-            lines
-                .iter()
-                .position(|line| line.starts_with("Tiers:"))
-                .is_some_and(|tiers| tiers > material + 3),
-            "{report}"
-        );
-        assert!(report.lines().all(|line| line == line.trim_end()));
-    }
-
-    #[test]
-    fn a_material_with_a_derived_figure_or_no_grade_says_so() {
-        let report = text_report(&loaded_in("Morganite"), &Catalogue::default());
-        assert!(report.contains("  Note:      Derived: "), "{report}");
-        let glass = text_report(&loaded_in("Glass (N-BK7)"), &Catalogue::default());
-        assert!(glass.contains("toughness not graded"), "{glass}");
-    }
-
-    /// A design that names no material has no gem data block.
-    #[test]
-    fn a_design_with_no_material_has_no_gem_data() {
-        let mut design = testing::template();
-        design.material = pleochroma_cut_core::MaterialSelection::none();
-        let loaded = Loaded::in_memory(design, "round.psdd");
-        let report = text_report(&loaded, &Catalogue::default());
-        assert!(!report.contains("Gem data:"), "{report}");
-        let value: Value =
-            serde_json::from_str(&json_report(&loaded, &Catalogue::default())).expect("valid JSON");
-        assert!(value["material"]["gem_data"].is_null());
-    }
-
-    /// T-L2: the JSON report holds `gem_data`, with the sources and their addresses.
-    #[test]
-    fn the_json_report_holds_the_gem_data_with_sources_and_addresses() {
-        let loaded = loaded_in("Topaz");
-        let value: Value =
-            serde_json::from_str(&json_report(&loaded, &Catalogue::default())).expect("valid JSON");
-        let gem = &value["material"]["gem_data"];
-        assert_eq!(gem["built_in"], true);
-        assert_eq!(gem["origin"], "natural");
-        assert!(
-            gem["hardness"]
-                .as_str()
-                .is_some_and(|text| text.starts_with('8')),
-            "{gem}"
-        );
-        assert_eq!(gem["hardness_range"][0], 8.0);
-        assert!(gem["toughness"].is_string(), "{gem}");
-        assert_eq!(gem["cleavage"], "Perfect basal {001}");
-        assert!(gem["fracture"].is_string(), "{gem}");
-        assert!(
-            gem["care"].as_array().is_some_and(|care| !care.is_empty()),
-            "{gem}"
-        );
-        assert!(gem["specific_gravity"]["representative"].as_f64().is_some());
-        assert_eq!(gem["specific_gravity"]["basis"], "cited");
-        let links = gem["source_links"].as_array().expect("source links");
-        assert!(!links.is_empty(), "{gem}");
-        assert!(
-            links.iter().any(
-                |link| link["url"] == "https://www.gia.edu/topaz-care-cleaning"
-                    && link["citation"] == "GIA, Topaz care guide"
-            ),
-            "{links:?}"
-        );
-    }
-
-    #[test]
-    fn the_gem_data_of_the_templates_material_is_diamonds() {
-        let loaded = template_loaded();
-        let value: Value =
-            serde_json::from_str(&json_report(&loaded, &Catalogue::default())).expect("valid JSON");
-        let gem = &value["material"]["gem_data"];
-        assert!(
-            gem["hardness"]
-                .as_str()
-                .is_some_and(|text| text.starts_with("10")),
-            "{gem}"
-        );
-        assert_eq!(gem["specific_gravity"]["representative"], 3.52);
-        let report = text_report(&loaded, &Catalogue::default());
-        assert!(report.contains("  Gem data:  Mohs 10"), "{report}");
-        assert!(
-            report.contains("  SG:        3.52 (3.50\u{2013}3.53)"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn a_design_specific_gravity_replaces_the_tables_in_the_block() {
-        let mut design = testing::template();
-        design.material.specific_gravity_override = Some(3.6);
-        let loaded = Loaded::in_memory(design, "round.psdd");
-        let report = text_report(&loaded, &Catalogue::default());
-        assert!(
-            report.contains("  SG:        3.60 (set in the design)"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn a_design_with_no_material_says_where_its_index_comes_from() {
-        let mut design = testing::template();
-        design.material = pleochroma_cut_core::MaterialSelection::none();
-        let line = material_text(&design, &Catalogue::default());
-        assert!(line.starts_with("none set (refractive index "), "{line}");
-    }
-
-    #[test]
-    fn a_missing_custom_material_is_reported_not_fatal() {
-        let mut design = testing::template();
-        design.material.name = Some("Vanished Custom".to_string());
-        let line = material_text(&design, &Catalogue::default());
-        assert!(line.contains("not found"), "{line}");
-        let value = material_json(&design, &Catalogue::default());
-        assert_eq!(value["resolved"], false);
-    }
-
-    #[test]
-    fn end_to_end_info_prints_text_and_json_and_can_write_a_file() {
-        let path = testing::write_design("info-e2e.psdd", &testing::template());
-        let text = testing::run(&["info", &path]);
-        assert_eq!(text.exit, 0, "{}", text.stderr);
-        assert!(text.stdout.contains("Tiers:"), "{}", text.stdout);
-
-        let json = testing::run(&["info", &path, "--json"]);
-        assert_eq!(json.exit, 0, "{}", json.stderr);
-        let value: Value = serde_json::from_str(&json.stdout).expect("valid JSON");
-        assert_eq!(value["format"], ".psdd");
-
-        let target = testing::temp_path("info-e2e-report.txt");
-        let target = target.to_string_lossy().into_owned();
-        let written = testing::run(&["info", &path, "--out", &target]);
-        assert_eq!(written.exit, 0);
-        assert_eq!(written.stdout, "");
-        assert_eq!(
-            testing::file_text(&written, &target),
-            Some(text.stdout.as_str())
-        );
-    }
-
-    #[test]
-    fn end_to_end_info_on_a_missing_file_is_an_io_error() {
-        let missing = testing::temp_path("info-missing.psdd");
-        let outcome = testing::run(&["info", &missing.to_string_lossy()]);
-        assert_eq!(outcome.exit, crate::outcome::EXIT_IO);
-        assert!(
-            outcome.stderr.starts_with("error: cannot read"),
-            "{}",
-            outcome.stderr
-        );
-    }
+    mod material_and_cli;
 }

@@ -11,12 +11,14 @@
 // `app.slint`'s sizing notes); the window's own `min-width`/`min-height` are the only limits. The
 // table drops its less important columns, and the details page stacks its columns, as the window
 // narrows.
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
 import { Theme } from "theme.slint";
-import { MaterialReferenceModel, RefRow, RefChip, RefHeader, RefTick, RefGuide, RefHover, CurveSeries, BandRow, ColorRow, VariantRow, DataRow, DesignRow } from "models/material_reference.slint";
+import { MessageStack } from "components/message_stack.slint";
+import { MaterialReferenceModel, RefRow, RefChip, RefHeader, RefTick, RefGuide, RefHover, CurveSeries, SpectrumRay, BandRow, ColorRow, VariantRow, DataRow, DesignRow, DesignsState } from "models/material_reference.slint";
 import { ReferencePage } from "components/material_reference/ref_table.slint";
 import { DetailPage } from "components/material_reference/detail_page.slint";
 
-export { MaterialReferenceModel, RefRow, RefChip, RefHeader, RefTick, RefGuide, RefHover, CurveSeries, BandRow, ColorRow, VariantRow, DataRow, DesignRow }
+export { MaterialReferenceModel, RefRow, RefChip, RefHeader, RefTick, RefGuide, RefHover, CurveSeries, SpectrumRay, BandRow, ColorRow, VariantRow, DataRow, DesignRow, DesignsState }
 
 export component MaterialReferenceWindow inherits Window {
     title: "Material Reference \u{2014} Pleochroma Cut";
@@ -35,9 +37,10 @@ export component MaterialReferenceWindow inherits Window {
         width: root.width;
         height: root.height;
 
-        // Escape closes the window; the pages' own key handling sits inside this scope and
-        // passes the key on.
-        window_keys := FocusScope {
+        // Escape closes the window from both pages; each page has its own keys and passes on
+        // what it does not use.
+        window_keys := KeyboardSurface {
+            init => { self.focus(); }
             key-pressed(event) => {
                 if event.text == Key.Escape {
                     MaterialReferenceModel.close();
@@ -59,5 +62,14 @@ export component MaterialReferenceWindow inherits Window {
                 height: parent.height;
             }
         }
+    }
+
+    KeyboardWatch { at_rest: window_keys.has-focus; }
+
+    MessageStack {
+        cap_width: min(460px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 16px;
+        z: 700;
     }
 }

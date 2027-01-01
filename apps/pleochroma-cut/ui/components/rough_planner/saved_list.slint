@@ -1,36 +1,30 @@
 import { Theme } from "../../theme.slint";
-import { ScrollView, LineEdit } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { RoughPlanModel, SavedRoughPlanRow } from "../../models/rough_plan.slint";
 import { KitIconButton, KitIcons, KitButton } from "../kit/kit.slint";
 import { RoughUi } from "state.slint";
-import { WrapText } from "fields.slint";
+import { WrapText } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitMenu, KitMenuItem } from "@pleochroma-kit/components/kit/menu.slint";
+import { InlineEdit } from "@pleochroma-kit/components/kit/inline_edit.slint";
+import { PopupPlace } from "../../models/popup_place.slint";
+import { LiveText } from "../live_text.slint";
 
 // One saved plan of the Saved Plans tab: its name, summary and date, and a "..." menu (Open,
-// Rename, Export, Delete, drawn by the window). A double-click opens the plan. Rename and the
-// delete question open inside the card.
+// Rename, Export, Delete). A double-click opens the plan. Rename and the delete question open
+// inside the card.
 component SavedPlanCard inherits Rectangle {
     in property <SavedRoughPlanRow> plan;
-    in property <int> index;
 
-    property <bool> renaming: RoughUi.rename_row == root.index;
-    property <bool> confirming_delete: RoughUi.delete_row == root.index;
+    property <bool> renaming: RoughUi.rename_id == root.plan.id;
+    property <bool> confirming_delete: RoughUi.delete_id == root.plan.id;
     property <string> new_name: root.plan.name;
 
     // The rename row opens with the plan's current name selected.
     changed renaming => {
         if root.renaming {
             root.new_name = root.plan.name;
-        }
-    }
-
-    // The rename row closes when the list comes back with the change, not when the button is
-    // pressed: a name Rust refuses leaves the row open beside the error.
-    changed plan => {
-        if RoughUi.rename_row == root.index {
-            RoughUi.rename_row = -1;
-        }
-        if RoughUi.delete_row == root.index {
-            RoughUi.delete_row = -1;
+            RoughUi.rename_problem = "";
         }
     }
 
@@ -45,7 +39,7 @@ component SavedPlanCard inherits Rectangle {
     // Declared first: a double-click on the card's body opens the plan.
     TouchArea {
         enabled: !RoughPlanModel.running;
-        double-clicked => { RoughPlanModel.saved_menu(root.index, 0); }
+        double-clicked => { RoughPlanModel.open_saved(root.plan.id); }
     }
 
     saved_lay := VerticalLayout {
@@ -78,7 +72,7 @@ component SavedPlanCard inherits Rectangle {
                 }
                 Rectangle {
                     height: 15px;
-                    Tooltip { text: @markdown("\{root.plan.summary}"); }
+                    Tooltip { TooltipText { text: @markdown("\{root.plan.summary}"); } }
                     Text {
                         x: 0px;
                         width: parent.width;
@@ -100,63 +94,136 @@ component SavedPlanCard inherits Rectangle {
             }
             VerticalLayout {
                 alignment: center;
-                KitIconButton {
-                    d: KitIcons.more;
-                    size: 28px;
-                    stroke: 2.6px;
-                    label: "Menu of " + root.plan.name;
-                    hint: "Open, rename, export or delete this saved plan.";
-                    clicked => {
-                        RoughUi.menu_kind = 3;
-                        RoughUi.menu_row = root.index;
-                        RoughUi.menu_group = -1;
-                        RoughUi.menu_right = true;
-                        RoughUi.menu_x = self.absolute-position.x + self.width;
-                        RoughUi.menu_y = self.absolute-position.y + self.height + 4px;
+                Rectangle {
+                    width: more.width;
+                    height: more.height;
+                    more := KitIconButton {
+                        d: KitIcons.more;
+                        size: 28px;
+                        stroke: 2.6px;
+                        label: "Menu of " + root.plan.name;
+                        hint: "Open, rename, export or delete this saved plan.";
+                        clicked => {
+                            RoughUi.menu_id = root.plan.id;
+                            menu.show();
+                        }
+                    }
+                    menu := PopupWindow {
+                        x: more.width - self.width;
+                        y: PopupPlace.offset_y(more.absolute-position.y, more.height, self.height, 4px);
+                        width: 210px;
+                        height: PopupPlace.fit_height(more.absolute-position.y, more.height, entries.wanted_height, 4px);
+                        close-policy: close-on-click-outside;
+
+                        entries := KitMenu {
+                            title: "Saved Plan Menu";
+                            close => { menu.close(); }
+
+                            KitMenuItem {
+                                text: "Open";
+                                enabled: !RoughPlanModel.running;
+                                hint: "Open this plan: its rough, cuts, settings and layouts replace the ones in the window.";
+                                reason: "Not while a plan is running. Wait for it to finish, or cancel it.";
+                                activated => {
+                                    menu.close();
+                                    RoughPlanModel.open_saved(RoughUi.menu_id);
+                                }
+                            }
+                            KitMenuItem {
+                                text: "Rename";
+                                hint: "Give this plan another name.";
+                                activated => {
+                                    menu.close();
+                                    RoughUi.delete_id = -1;
+                                    RoughUi.rename_id = RoughUi.menu_id;
+                                }
+                            }
+                            KitMenuItem {
+                                text: "Export";
+                                hint: "Save this plan as a file you can keep, send or import again later.";
+                                activated => {
+                                    menu.close();
+                                    RoughPlanModel.export_saved(RoughUi.menu_id);
+                                }
+                            }
+                            KitMenuItem {
+                                text: "Delete";
+                                danger: true;
+                                hint: "Delete this saved plan. You are asked to confirm first.";
+                                activated => {
+                                    menu.close();
+                                    RoughUi.rename_id = -1;
+                                    RoughUi.delete_id = RoughUi.menu_id;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
         // Inline renaming row
-        if root.renaming: HorizontalLayout {
+        if root.renaming: VerticalLayout {
             spacing: 6px;
             padding-right: 8px;
-            Rectangle {
-                horizontal-stretch: 1;
-                min-width: 0px;
-                height: 30px;
-                Tooltip { text: @markdown("The new name of the plan. Enter keeps it."); }
-                LineEdit {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: parent.height;
-                    font-size: 13px;
-                    text <=> root.new_name;
-                    accessible-label: "New Name of " + root.plan.name;
-                    init => {
-                        self.focus();
-                        self.select-all();
+
+            // A refused name hands the keyboard back to its field, at once or when its tab is
+            // back: a hidden field must not take it.
+            property <int> refusals: RoughUi.rename_refusals;
+            changed refusals => {
+                if RoughPlanModel.results_tab == 1 {
+                    edit.reopen();
+                }
+            }
+
+            // A field that is hidden with the keyboard in it gives it up, and so applies its
+            // text.
+            property <bool> shown: RoughPlanModel.results_tab == 1;
+            changed shown => {
+                if !self.shown && edit.has_focus {
+                    edit.release();
+                } else if self.shown && RoughUi.rename_problem != "" {
+                    edit.reopen();
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                edit := InlineEdit {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    height: 30px;
+                    initial: root.plan.name;
+                    label: "New Name of " + root.plan.name;
+                    hint: "The new name of the plan. Enter keeps it.";
+                    edited(t) => { root.new_name = t; }
+                    committed(t) => { RoughPlanModel.rename_saved(root.plan.id, t); }
+                    cancelled => { RoughUi.rename_id = -1; }
+                }
+                KitButton {
+                    text: "Save";
+                    kind: 1;
+                    h: 30px;
+                    reachable: false;
+                    hint: "Keep the new name. Enter does the same.";
+                    clicked => { RoughPlanModel.rename_saved(root.plan.id, root.new_name); }
+                }
+                KitButton {
+                    text: "Cancel";
+                    h: 30px;
+                    reachable: false;
+                    hint: "Keep the old name.";
+                    clicked => {
+                        root.new_name = root.plan.name;
+                        RoughUi.rename_id = -1;
                     }
-                    accepted => { RoughPlanModel.rename_saved(root.plan.id, root.new_name); }
                 }
             }
-            KitButton {
-                text: "Save";
-                kind: 1;
-                h: 30px;
-                hint: "Keep the new name. Enter does the same.";
-                clicked => { RoughPlanModel.rename_saved(root.plan.id, root.new_name); }
-            }
-            KitButton {
-                text: "Cancel";
-                h: 30px;
-                hint: "Keep the old name.";
-                clicked => {
-                    root.new_name = root.plan.name;
-                    RoughUi.rename_row = -1;
-                }
+            if RoughUi.rename_problem != "": LiveText {
+                text: RoughUi.rename_problem;
+                font-size: 11px;
+                color: Theme.danger;
+                wrap: word-wrap;
             }
         }
 
@@ -176,15 +243,17 @@ component SavedPlanCard inherits Rectangle {
                     text: "Cancel";
                     h: 28px;
                     hint: "Keep this plan.";
-                    clicked => { RoughUi.delete_row = -1; }
+                    // Escape, Enter and Tab work at once.
+                    init => { self.focus(); }
+                    clicked => { RoughUi.delete_id = -1; }
                 }
                 KitButton {
                     text: "Yes, Delete";
                     h: 28px;
                     hint: "Delete this saved plan for good.";
                     clicked => {
-                        RoughUi.delete_row = -1;
-                        RoughPlanModel.saved_menu(root.index, 3);
+                        RoughUi.delete_id = -1;
+                        RoughPlanModel.delete_saved(root.plan.id);
                     }
                 }
             }
@@ -199,12 +268,15 @@ export component SavedList inherits VerticalLayout {
     // The latest note (a plan opened, renamed, exported) and the latest error
     if RoughPlanModel.status_text != "": WrapText {
         text: RoughPlanModel.status_text;
+        live: true;
         font_size: 11px;
         text_color: RoughPlanModel.status_level == 1 ? Theme.accent-amber : Theme.text-secondary;
     }
 
     if RoughPlanModel.error_text != "": WrapText {
         text: RoughPlanModel.error_text;
+        live: true;
+        urgent: true;
         font_size: 11px;
         text_color: Theme.danger;
     }
@@ -240,9 +312,8 @@ export component SavedList inherits VerticalLayout {
             // The scroll bar is drawn over the right edge: leave it room.
             padding-right: 12px;
 
-            for plan[i] in RoughPlanModel.saved_plans: SavedPlanCard {
+            for plan in RoughPlanModel.saved_plans: SavedPlanCard {
                 plan: plan;
-                index: i;
             }
         }
     }
@@ -250,7 +321,7 @@ export component SavedList inherits VerticalLayout {
     HorizontalLayout {
         alignment: start;
         KitButton {
-            text: "Import\u{2026}";
+            text: "Import...";
             kind: 2;
             h: 30px;
             enabled: !RoughPlanModel.running;

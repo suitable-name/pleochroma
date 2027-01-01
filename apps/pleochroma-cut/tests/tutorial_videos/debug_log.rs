@@ -1,40 +1,40 @@
 //! Debug mode (`PLEOCHROMA_VIDEOS_DEBUG`): instead of a video, a run leaves a step log and
-//! before/after screenshots of every step in `<out>/debug/<video-id>/`, for an agent to read.
+//! before/after screenshots of every step in `<out>/debug/<video-id>-<run-id>/`.
 //!
 //! The log lives in a thread-local sink (the UI thread is the only one that films). The sink is a
 //! no-op while debug mode is off: every entry point returns at once when no sink is installed, so
 //! a normal run behaves exactly as before. Pointer, key and text input are recorded where the
 //! director calls the recorder or the plain driver (`debug_rec.rs`), lookups where the target
 //! tables are queried (`targets.rs`), readbacks by [`debug_check`] where the route compares what
-//! the app shows. Every text goes through the privacy mask (`Config::private_hit`) before it is
-//! stored.
+//! the app shows. Every text goes through the privacy mask
+//! (`pleochroma_cut::harness_privacy::masked`) before it is stored.
 
 use crate::{
-    config::{Config, LOGICAL_SIZE, SCALE, first_private},
+    capture_files::{CaptureFiles, Category},
+    config::{Config, LOGICAL_SIZE, SCALE},
     debug_images::{self, Mark, Shape},
     debug_model::{self, Event, GuideState, Header, Record},
     debug_overlays::{self, Pending},
     director::snap,
     failure_capture,
-    support::WindowView,
     targets::Spot,
 };
-use pleochroma_cut::{GuideModel, MainWindow, harness_support};
+use pleochroma_cut::{GuideModel, MainWindow, harness_privacy::masked};
+use pleochroma_cut_test_support::verify_steps;
 use slint::ComponentHandle;
 use std::{
     cell::{Cell, RefCell},
     fmt::Debug,
-    fs,
-    path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uiprobe::screenshot::Shot;
 
 mod extra_shot;
+mod windows;
 pub use extra_shot::page_shot;
 
-/// What replaces a text that shows private fragments.
-const MASKED: &str = "[private text masked]";
+/// The append-only journal of the finished records, one JSON line each.
+const JOURNAL: &str = "steps.journal.jsonl";
 /// The longest the reading hold of one caption cue lasts in debug mode.
 const DEBUG_READ_HOLD: Duration = Duration::from_millis(150);
 /// The shortest hold after which a dialog that is up is photographed again.
@@ -54,7 +54,7 @@ thread_local! {
 }
 
 struct Sink {
-    dir: PathBuf,
+    files: CaptureFiles,
     words: Vec<String>,
     ui: slint::Weak<MainWindow>,
     started: Instant,
@@ -69,6 +69,12 @@ struct Sink {
     pending: Option<Pending>,
     /// How many "during" picture sets the current record has had.
     during: u32,
+}
+
+/// Releases any debug files still open on this thread after a scenario.
+pub fn reset() {
+    ACTIVE.with(|active| active.set(false));
+    SINK.with(|cell| cell.borrow_mut().take());
 }
 
 /// Whether debug mode is recording a run on this thread.
@@ -87,27 +93,18 @@ fn with_sink<R>(f: impl FnOnce(&mut Sink) -> R) -> Option<R> {
     })
 }
 
-/// Installs the sink for video `id` and clears its folder. Does nothing unless debug mode is on.
+/// Installs the sink for video `id` in a fresh capture folder when debug mode is on.
 ///
 /// # Errors
 ///
-/// The folder could not be cleared or created, or `id` is not a plain identifier.
+/// The capture folder could not be created, or `id` is invalid.
 pub fn start(cfg: &Config, id: &str, ui: Option<&MainWindow>) -> Result<(), String> {
     if !cfg.debug {
         return Ok(());
     }
-    if id.is_empty()
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
-        return Err("debug folder id must contain only ASCII letters, digits, and hyphens".into());
-    }
-    let dir = cfg.debug_dir(id);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).map_err(|_| "could not clear the debug folder".to_owned())?;
-    }
-    fs::create_dir_all(&dir).map_err(|_| "could not create the debug folder".to_owned())?;
+    let files = CaptureFiles::reserve(&cfg.out_dir, Category::Debug, id)
+        .map_err(|_| "could not reserve a debug capture folder".to_owned())?;
+    println!("tutorial-videos: debug capture: debug/{}", files.run_name());
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -121,7 +118,7 @@ pub fn start(cfg: &Config, id: &str, ui: Option<&MainWindow>) -> Result<(), Stri
         ..Header::default()
     };
     let sink = Sink {
-        dir,
+        files,
         words: cfg.private_words.clone(),
         ui: ui.map_or_default(ComponentHandle::as_weak),
         started: Instant::now(),
@@ -150,11 +147,7 @@ pub fn reading_hold(cfg: &Config, hold: Duration) -> Duration {
 
 impl Sink {
     fn mask(&self, text: &str) -> String {
-        if first_private(&self.words, text).is_some() {
-            MASKED.to_owned()
-        } else {
-            text.to_owned()
-        }
+        masked(&self.words, text)
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -187,6 +180,7 @@ impl Sink {
             setup.end_ms = now;
             setup.finished = true;
             self.done.push(setup);
+            self.journal_last();
         }
     }
 
@@ -196,6 +190,14 @@ impl Sink {
             Ok(shots) => self.write_shots(phase, shots, marks),
             Err(reason) => self.cur.notes.push(skip_note(phase, &reason)),
         }
+    }
+
+    fn write_image(&mut self, shot: &Shot, marks: &[Mark], name: &str) -> Result<(), String> {
+        let file = self
+            .files
+            .create(name)
+            .map_err(|_| "could not create a debug screenshot".to_owned())?;
+        debug_images::write(shot, marks, file)
     }
 
     /// Writes `shots` as `NN-<phase>-<window>.png` into the folder and lists them in the record.
@@ -208,7 +210,7 @@ impl Sink {
                 .filter(|mark| mark.window == window)
                 .cloned()
                 .collect();
-            match debug_images::write(&shot, &own, &self.dir.join(&name)) {
+            match self.write_image(&shot, &own, &name) {
                 Ok(()) => self.cur.images.push(name),
                 Err(reason) => self
                     .cur
@@ -280,138 +282,33 @@ impl Sink {
         ));
     }
 
-    fn write_logs(&mut self) {
+    /// Appends the record just filed away to the journal: one line, whatever the log holds so
+    /// far. A run that stops without `finish` leaves the journal as its log.
+    fn journal_last(&mut self) {
+        let Some(record) = self.done.last() else {
+            return;
+        };
+        let line = debug_model::journal_line(record);
+        if self.files.append_log(JOURNAL, line.as_bytes()).is_err() {
+            eprintln!("tutorial-videos: could not append to the debug journal {JOURNAL}");
+        }
+    }
+
+    /// Writes `steps.md` and `steps.json` once, atomically, when the run is over.
+    fn finalize_logs(&mut self) -> Result<(), String> {
         self.header.total_ms = self.elapsed_ms();
-        let mut records = self.done.clone();
-        if !self.cur.is_empty() {
-            records.push(self.cur.clone());
-        }
-        let markdown = debug_model::markdown(&self.header, &records);
-        let json = debug_model::json_text(&self.header, &records);
+        let current = (!self.cur.is_empty()).then_some(&self.cur);
+        let markdown = debug_model::markdown(&self.header, &self.done, current);
+        let json = debug_model::json_text(&self.header, &self.done, current);
+        let mut result = Ok(());
         for (name, text) in [("steps.md", markdown), ("steps.json", json)] {
-            if fs::write(self.dir.join(name), text).is_err() {
-                eprintln!("tutorial-videos: could not write the debug log {name}");
+            if self.files.publish_log(name, text.as_bytes()).is_err() {
+                let reason = format!("could not write the debug log {name}");
+                eprintln!("tutorial-videos: {reason}");
+                result = Err(reason);
             }
         }
-    }
-
-    /// The window a pointer action went to: `main`, `help`, `rough-planner`, `rough-color`,
-    /// `compare`, `locate`, `rig`, `color-pattern`.
-    fn window_name(&self, window: &slint::Window, origin: (f32, f32)) -> &'static str {
-        if self
-            .ui
-            .upgrade()
-            .is_some_and(|ui| std::ptr::eq(window, ui.window()))
-        {
-            return "main";
-        }
-        let help = harness_support::help_window();
-        let rough = harness_support::rough_planner_window();
-        let wizard = harness_support::rough_color_window();
-        let compare = harness_support::compare_window();
-        let locate = harness_support::locate_window();
-        let rig = harness_support::rig_window();
-        let pattern = harness_support::color_pattern_window();
-        let is = |other: Option<&slint::Window>| other.is_some_and(|w| std::ptr::eq(window, w));
-        for (name, other) in [
-            ("help", help.as_ref().map(ComponentHandle::window)),
-            ("rough-planner", rough.as_ref().map(ComponentHandle::window)),
-            ("rough-color", wizard.as_ref().map(ComponentHandle::window)),
-            ("compare", compare.as_ref().map(ComponentHandle::window)),
-            ("locate", locate.as_ref().map(ComponentHandle::window)),
-            ("rig", rig.as_ref().map(ComponentHandle::window)),
-            (
-                "color-pattern",
-                pattern.as_ref().map(ComponentHandle::window),
-            ),
-        ] {
-            if is(other) {
-                return name;
-            }
-        }
-        if origin == (0.0, 0.0) {
-            return "main";
-        }
-        // The window is not one of those by identity (an attached window's own handle): the only
-        // secondary window that is open is the one meant.
-        let open = [
-            ("help", help.is_some()),
-            ("rough-planner", rough.is_some()),
-            ("rough-color", wizard.is_some()),
-            ("compare", compare.is_some()),
-            ("locate", locate.is_some()),
-            ("rig", rig.is_some()),
-            ("color-pattern", pattern.is_some()),
-        ];
-        let mut shown = open.iter().filter(|(_, is_open)| *is_open);
-        match (shown.next(), shown.next()) {
-            (Some((name, _)), None) => name,
-            _ => "secondary",
-        }
-    }
-
-    /// The smallest elements that hold `at` in `window`, with their bounds.
-    fn describe(&self, window: &str, at: (f32, f32)) -> String {
-        let view = match window {
-            "main" => self
-                .ui
-                .upgrade()
-                .map(|ui| WindowView::of("MainWindow", &ui)),
-            "help" => harness_support::help_window().map(|w| WindowView::of("HelpWindow", &w)),
-            "rough-planner" => harness_support::rough_planner_window()
-                .map(|w| WindowView::of("RoughPlannerWindow", &w)),
-            "rough-color" => harness_support::rough_color_window()
-                .map(|w| WindowView::of("RoughColourWindow", &w)),
-            "compare" => {
-                harness_support::compare_window().map(|w| WindowView::of("CompareWindow", &w))
-            }
-            "locate" => {
-                harness_support::locate_window().map(|w| WindowView::of("LocateWindow", &w))
-            }
-            "rig" => harness_support::rig_window().map(|w| WindowView::of("RigWindow", &w)),
-            "color-pattern" => harness_support::color_pattern_window()
-                .map(|w| WindowView::of("ColorPatternWindow", &w)),
-            _ => None,
-        };
-        let Some(view) = view else {
-            return String::new();
-        };
-        let mut hits: Vec<(f32, String)> = view
-            .elements()
-            .into_iter()
-            .filter_map(|element| {
-                let spot = Spot::of(&element);
-                (spot.w > 0.0
-                    && spot.h > 0.0
-                    && at.0 >= spot.x
-                    && at.0 <= spot.x + spot.w
-                    && at.1 >= spot.y
-                    && at.1 <= spot.y + spot.h)
-                    .then(|| {
-                        (
-                            spot.w * spot.h,
-                            format!(
-                                "{:?}/{:?}/{:?} [{:.0}, {:.0}, {:.0} x {:.0}]",
-                                element.type_name(),
-                                element.accessible_role(),
-                                element.accessible_label(),
-                                spot.x,
-                                spot.y,
-                                spot.w,
-                                spot.h
-                            ),
-                        )
-                    })
-            })
-            .collect();
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let text = hits
-            .into_iter()
-            .take(4)
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join(" | ");
-        self.mask(&text)
+        result
     }
 
     fn pointer(
@@ -432,12 +329,13 @@ impl Sink {
         let label = format!("{prefix}{}", self.counters[slot]);
         let under = self.describe(name, at);
         let target = self.hint.take();
+        let detail = self.mask(detail);
         self.cur.events.push(Event::Pointer {
             label,
             kind,
             window: name.to_owned(),
             at,
-            detail: detail.to_owned(),
+            detail,
             target,
             under,
         });
@@ -506,7 +404,8 @@ pub fn begin_step(ui: &MainWindow, cfg: &Config, n: usize, cursor: (f32, f32)) {
     });
 }
 
-/// Step `n` (0-based) is over, with `result`: takes the "after" screenshots and writes the log.
+/// Step `n` (0-based) is over, with `result`: takes the "after" screenshots and appends the
+/// record to the journal (`steps.md` and `steps.json` are written once, by [`finish`]).
 pub fn end_step(ui: &MainWindow, cfg: &Config, n: usize, result: &Result<(), String>) {
     with_sink(|sink| {
         // What the step opened and closed again is written out as "during"; what is still up is
@@ -531,30 +430,55 @@ pub fn end_step(ui: &MainWindow, cfg: &Config, n: usize, result: &Result<(), Str
         let tail = Record::new(None, "tail", "After the last step".to_owned(), now);
         let finished = std::mem::replace(&mut sink.cur, tail);
         sink.done.push(finished);
-        sink.write_logs();
+        sink.journal_last();
     });
 }
 
-/// Closes the run: the finding, the failure screenshots, the final log; removes the sink. Call it
-/// once per video after the director returned, whether or not it failed.
-pub fn finish(ui: Option<&MainWindow>, cfg: &Config, id: &str, outcome: &Result<(), String>) {
+/// Closes the run: the finding, the failure screenshots, the final log; removes the sink.
+///
+/// Call it once per video: after the director returned, whether or not it failed, or from the
+/// runner's `failed` after a panic.
+///
+/// # Errors
+///
+/// The debug capture is unavailable, the final logs cannot be written, or the expected guide
+/// steps are incomplete.
+pub fn finish(
+    ui: Option<&MainWindow>,
+    cfg: &Config,
+    id: &str,
+    outcome: &Result<(), String>,
+    expected: Option<usize>,
+) -> Result<(), String> {
     if !cfg.debug {
-        return;
+        return Ok(());
     }
-    if !is_on() && start(cfg, id, ui).is_err() {
-        return;
+    if !is_on() {
+        start(cfg, id, ui)?;
     }
-    with_sink(|sink| {
+    let result = with_sink(|sink| {
+        let checked = if outcome.is_ok() {
+            expected.map_or(Ok(()), |steps| verify_steps::completed_steps(&sink.done, steps))
+        } else {
+            Ok(())
+        };
         let now = sink.elapsed_ms();
-        if !sink.cur.is_empty() {
-            sink.cur.end_ms = now;
-            sink.cur.finished = outcome.is_ok();
+        let error = outcome.as_ref().err().map(|reason| sink.mask(reason));
+        // A step that has no event yet is filed too, so the log names the step that failed.
+        if sink.cur.index.is_some() || !sink.cur.is_empty() {
+            if let (Some(_), Some(ui)) = (sink.cur.index, ui) {
+                let state = sink.state(ui);
+                sink.cur.after = Some(state);
+            }
+            sink.cur.close(error, now);
             let tail = Record::new(None, "tail", "After the last step".to_owned(), now);
             let last = std::mem::replace(&mut sink.cur, tail);
             sink.done.push(last);
+            sink.journal_last();
         }
+        let outcome = outcome.as_ref().and(checked.as_ref());
         sink.header.finished = outcome.is_ok();
-        sink.header.finding = outcome.as_ref().err().map(|reason| sink.mask(reason));
+        sink.header.finding = outcome.err().map(|reason| sink.mask(reason));
         if let (Err(_), Some(ui)) = (outcome, ui) {
             let marks = sink
                 .done
@@ -571,7 +495,7 @@ pub fn finish(ui: Option<&MainWindow>, cfg: &Config, id: &str, outcome: &Result<
                             .filter(|mark| mark.window == window)
                             .cloned()
                             .collect();
-                        match debug_images::write(&shot, &own, &sink.dir.join(&name)) {
+                        match sink.write_image(&shot, &own, &name) {
                             Ok(()) => sink.header.failure_images.push(name),
                             Err(reason) => {
                                 sink.header.failure_note = Some(format!(
@@ -586,10 +510,11 @@ pub fn finish(ui: Option<&MainWindow>, cfg: &Config, id: &str, outcome: &Result<
                 }
             }
         }
-        sink.write_logs();
+        let written = sink.finalize_logs();
+        checked.and(written)
     });
-    ACTIVE.with(|active| active.set(false));
-    SINK.with(|cell| cell.borrow_mut().take());
+    reset();
+    result.ok_or_else(|| "the debug capture did not retain a step log".to_owned())?
 }
 
 /// Records a pointer action: a `click`, the end of a cursor `move`, or a `wheel` turn. `at` is

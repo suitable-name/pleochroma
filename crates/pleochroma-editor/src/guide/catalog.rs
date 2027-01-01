@@ -9,11 +9,11 @@
 use super::{
     ANGLE_TOLERANCE_DEG, MANUAL, NEW_DESIGN_CREATED,
     curriculum::arrange,
-    expected_tier,
-    goal::Goal,
+    goal::{Goal, MeetKind},
+    lesson_start_spec,
     model::{Guide, GuideCategory, GuideStep, Platform, StartingState},
     perform::attach_performs,
-    steps::{STEPS, Step},
+    steps::{AUTHORED_STEPS, EIGHT_FOLD_INDICES, Step},
     tour::welcome_tour_guide,
     tutorials,
 };
@@ -24,8 +24,8 @@ pub const WORKED_EXAMPLE_ID: &str = "new-design-walkthrough";
 /// Every `highlight_target` some `.slint` component actually checks for, or `""` for none.
 ///
 /// A target missing here fails a guide's check; a target listed here that no component
-/// draws silently means "no outline", so add a name in the same change that makes a
-/// component compare `GuideModel.highlight_target` against it.
+/// draws silently means "no outline". Add a name here, in [`super::target_place`] and in the
+/// component that compares `GuideModel.highlight_target` against it in one change.
 pub const HIGHLIGHT_TARGETS: &[&str] = &[
     "",
     // The New Design dialog, and the command bar's File button (its New Design... item once
@@ -33,8 +33,8 @@ pub const HIGHLIGHT_TARGETS: &[&str] = &[
     "new_design_dialog",
     // The inspector's Tier tab.
     "inspector_tier",
-    // The Design Settings panel. On the desktop the material is in the Stone tab of the
-    // side panel, which the worked example's material step outlines and opens as well.
+    // The Design Settings dialog. The material itself is in the Stone tab (`"stone_tab"`),
+    // in the desktop's side panel and on the browser's inspector.
     "design_settings",
     // The Solve button on the command bar.
     "solve_button",
@@ -55,9 +55,10 @@ pub const HIGHLIGHT_TARGETS: &[&str] = &[
     "retarget_button",
     // The inspector's History tab.
     "history_tab",
-    // The Set Baseline button of the command bar (the id keeps its "snapshot" name).
+    // The Set as Baseline item of the command bar's Baseline menu (the id keeps its "snapshot"
+    // name).
     "snapshot_button",
-    // The Compare button of the command bar, which compares against the Baseline.
+    // The Compare... item of the command bar's Baseline menu.
     "compare_button",
     // The Two Tiers | One Tier switch of the Angle Sweep dialog's header, the Keep as Trial
     // buttons (the figures strip and the Trials view) and the Tune view's Accept button.
@@ -96,7 +97,7 @@ pub const HIGHLIGHT_TARGETS: &[&str] = &[
     // The Cut Mode button of the command bar.
     "cutting_mode_button",
     // The File menu's items, outlined on the command bar's File button and, once the menu
-    // is open, on the matching item: Export .asc, the export menu, Save, Open and Load Selected.
+    // is open, on the matching item: Export Edited .asc, the export menu, Save, Open and Load Selected.
     "export_asc_button",
     "export_menu",
     "save_button",
@@ -131,9 +132,9 @@ pub const EVENTS: &[&str] = &[
     // A design was created from the New Design dialog (or by a guide starting one).
     NEW_DESIGN_CREATED,
     // The command palette opened.
-    "palette_opened",
+    tutorials::viewing_events::PALETTE_OPENED,
     // The tutorial browser opened.
-    "tutorials_opened",
+    tutorials::TUTORIALS_OPENED,
     // Two or more tiers were ticked into the tier table's multi-select group.
     tutorials::TIERS_MULTI_SELECTED,
     // The solving, optimizing and comparing tutorials (`tutorials::solving_events`; each name
@@ -153,7 +154,6 @@ pub const EVENTS: &[&str] = &[
     tutorials::solving_events::PATHS_PREVIEWED,
     tutorials::solving_events::PATHS_APPLIED,
     tutorials::solving_events::OPTIMIZE_CANDIDATE_PICKED,
-    tutorials::solving_events::VARIANTS_OPENED,
     tutorials::solving_events::VARIANT_SAVED,
     tutorials::solving_events::VARIANTS_COMPARED,
     tutorials::solving_events::SNAPSHOT_TAKEN,
@@ -165,8 +165,6 @@ pub const EVENTS: &[&str] = &[
     tutorials::solving_events::TWO_TIER_APPLIED,
     tutorials::solving_events::TRIAL_KEPT,
     tutorials::solving_events::TRIAL_RESTORED,
-    tutorials::solving_events::TRIALS_VIEW_OPENED,
-    tutorials::solving_events::TUNE_OPENED,
     tutorials::solving_events::TUNE_NUDGED,
     tutorials::solving_events::TUNE_ACCEPTED,
     // The viewing, output, library and app tutorials (`tutorials::viewing_events`; each
@@ -198,7 +196,9 @@ pub const EVENTS: &[&str] = &[
     tutorials::viewing_events::LIBRARY_SEARCHED,
     tutorials::viewing_events::LIBRARY_SEARCH_CLEARED,
     tutorials::viewing_events::LIBRARY_FILTERED,
-    tutorials::viewing_events::LIBRARY_FILTERS_RESET,
+    tutorials::viewing_events::LIBRARY_SHAPE_OR_GEAR_CHOSEN,
+    tutorials::viewing_events::LIBRARY_RANGE_SET,
+    tutorials::viewing_events::LIBRARY_SORTED,
     tutorials::viewing_events::LIBRARY_DESIGN_SELECTED,
     tutorials::viewing_events::ROUGH_PLANNER_OPENED,
     tutorials::viewing_events::ROUGH_PLAN_FINISHED,
@@ -215,19 +215,18 @@ pub const EVENTS: &[&str] = &[
     tutorials::viewing_events::ROUGH_SAVED_PLAN_OPENED,
     tutorials::viewing_events::ROUGH_PLAN_EXPORTED,
     tutorials::viewing_events::ROUGH_STONE_OPENED,
-    // The Rough Color wizard and the rough's color in the planner.
-    tutorials::viewing_events::ROUGH_COLOR_WIZARD_OPENED,
-    tutorials::viewing_events::ROUGH_COLOR_BEST_CHOSEN,
-    tutorials::viewing_events::ROUGH_COLOR_USED,
     // Materials, the picture's traced views and a design's lighting. `LIVE_RENDER_OPENED` is
     // raised whenever the Design place is shown with the picture as it was; no lesson waits
     // for it.
     tutorials::viewing_events::CUSTOM_MATERIAL_SAVED,
     tutorials::viewing_events::COEFFICIENT_MATERIAL_SAVED,
+    tutorials::viewing_events::AXIS_CURVE_SAVED,
     tutorials::viewing_events::PATTERN_EDITOR_OPENED,
     tutorials::viewing_events::PATTERN_TEMPLATE_PICKED,
     tutorials::viewing_events::PATTERN_SAVED,
+    tutorials::viewing_events::PATTERN_WATERMELON_SAVED,
     tutorials::viewing_events::LIVE_RENDER_OPENED,
+    tutorials::viewing_events::OPTICAL_DIAGNOSTICS_ENABLED,
     tutorials::viewing_events::LIGHTING_PRESET_CHOSEN,
     tutorials::viewing_events::DESIGN_LIGHTING_SAVED,
     tutorials::viewing_events::DESIGN_LIGHTING_FORGOTTEN,
@@ -238,25 +237,31 @@ pub const EVENTS: &[&str] = &[
     tutorials::viewing_events::STONE_WIDTH_SET,
     // The Crystal Axis: the toolbar button, the Stone tab's section, the handle over the stone and
     // the rough's axis and stone choices in the Rough Planner.
-    tutorials::viewing_events::CRYSTAL_AXIS_TOGGLED,
+    tutorials::viewing_events::CRYSTAL_AXIS_SHOWN,
     tutorials::viewing_events::CRYSTAL_AXIS_SET_FOR_STONE,
     tutorials::viewing_events::CRYSTAL_AXIS_AS_MATERIAL,
-    tutorials::viewing_events::CRYSTAL_AXIS_PRESET_CHOSEN,
-    tutorials::viewing_events::CRYSTAL_AXIS_COLOR_PRESET_CHOSEN,
+    tutorials::viewing_events::CRYSTAL_AXIS_THROUGH_TABLE_CHOSEN,
+    tutorials::viewing_events::CRYSTAL_AXIS_IN_TABLE_PLANE_CHOSEN,
+    tutorials::viewing_events::CRYSTAL_AXIS_ALONG_WIDTH_CHOSEN,
+    tutorials::viewing_events::CRYSTAL_AXIS_BEST_BLUE_CHOSEN,
+    tutorials::viewing_events::CRYSTAL_AXIS_VIOLET_CHOSEN,
+    tutorials::viewing_events::CRYSTAL_AXIS_STRONGEST_CHANGE_CHOSEN,
+    tutorials::viewing_events::CRYSTAL_AXIS_BEST_GREEN_CHOSEN,
     tutorials::viewing_events::CRYSTAL_SECOND_AXIS_CHANGED,
     tutorials::viewing_events::CRYSTAL_AXIS_DRAGGED,
     tutorials::viewing_events::CRYSTAL_AXIS_DRAG_CANCELLED,
     tutorials::viewing_events::ROUGH_AXIS_SET,
-    tutorials::viewing_events::ROUGH_STONE_OVERRIDDEN,
+    tutorials::viewing_events::ROUGH_STONE_REASON_GIVEN,
     tutorials::viewing_events::ROUGH_STONE_LOCKED,
     // Preferences, the shortcut list, the manual and the glossary.
     tutorials::viewing_events::INTERFACE_MODE_CHANGED,
     tutorials::viewing_events::HIGH_CONTRAST_CHANGED,
     tutorials::viewing_events::UI_SCALE_CHANGED,
-    tutorials::viewing_events::LARGE_HANDLES_CHANGED,
+    tutorials::viewing_events::PREFERENCES_CLOSED,
     tutorials::viewing_events::SHORTCUTS_OPENED,
     tutorials::viewing_events::HELP_OPENED,
-    tutorials::viewing_events::GLOSSARY_OPENED,
+    tutorials::viewing_events::CONTEXT_HELP_OPENED,
+    tutorials::viewing_events::GLOSSARY_SEARCHED,
     // Render jobs: the export dialog, Add to Queue, the Render Jobs window, the queue's
     // Start / Pause / Resume and the script export (`gui::render_jobs`).
     tutorials::viewing_events::RENDER_EXPORT_OPENED,
@@ -268,7 +273,19 @@ pub const EVENTS: &[&str] = &[
     tutorials::viewing_events::RENDER_SCRIPT_EXPORTED,
 ];
 
-/// The goal a completion key of the shared [`STEPS`] stands for, or `None` for a key no
+/// The angle and index list the walkthrough asks for when naming tier `name`, or
+/// `None` for a name no step uses.
+fn expected_tier(name: &str) -> Option<(f64, &'static [f64])> {
+    match name {
+        "G1" => Some((90.0, &EIGHT_FOLD_INDICES)),
+        "P1" => Some((-40.0, &EIGHT_FOLD_INDICES)),
+        "C1" => Some((34.5, &EIGHT_FOLD_INDICES)),
+        "T" => Some((0.0, &[])),
+        _ => None,
+    }
+}
+
+/// The goal a completion key of the shared [`super::STEPS`] stands for, or `None` for a key no
 /// goal matches.
 #[must_use]
 pub fn goal_from_completion(key: &str) -> Option<Goal> {
@@ -276,7 +293,15 @@ pub fn goal_from_completion(key: &str) -> Option<Goal> {
         return Some(Goal::Manual);
     }
     if key == NEW_DESIGN_CREATED {
-        return Some(Goal::Event(NEW_DESIGN_CREATED.to_owned()));
+        let blank = lesson_start_spec(0);
+        return Some(Goal::All(vec![
+            Goal::Event(NEW_DESIGN_CREATED.to_owned()),
+            Goal::FreshDesign {
+                gear_teeth: blank.gear_teeth.unsigned_abs(),
+                symmetry_order: blank.symmetry_order,
+                mirror: blank.mirror,
+            },
+        ]));
     }
     match key {
         "solved_closed" => return Some(Goal::SolvedClosed),
@@ -293,39 +318,36 @@ pub fn goal_from_completion(key: &str) -> Option<Goal> {
         angle_deg,
         tol_deg: ANGLE_TOLERANCE_DEG,
         indices: Some(indices.to_vec()),
-        constraint_kind: None,
+        constraint_kind: Some(MeetKind::ExactScale),
     })
 }
 
 /// One shared [`Step`] as a [`GuideStep`], word for word.
 fn guide_step_from(step: &Step) -> GuideStep {
-    GuideStep {
-        title: step.title.to_owned(),
-        intro: step.intro.to_owned(),
-        actions: step.actions.iter().map(|&a| a.to_owned()).collect(),
-        check: step.check.to_owned(),
-        why: step.why.to_owned(),
-        waiting: step.waiting.to_owned(),
-        highlight_target: step.highlight_target.to_owned(),
-        goal: goal_from_completion(step.completion).unwrap_or(Goal::Manual),
-        allow: step.allow.to_vec(),
-        perform: None,
-    }
+    GuideStep::new(step.title, step.intro)
+        .actions(step.actions.iter().copied())
+        .check(step.check)
+        .why(step.why)
+        .goal(
+            goal_from_completion(step.completion).unwrap_or(Goal::Manual),
+            step.waiting,
+        )
+        .highlight(step.highlight_target)
+        .allow(step.allow)
 }
 
-/// The worked example as a [`Guide`], built from the same [`STEPS`] the web app walks
+/// The worked example as a [`Guide`], built from the same [`super::STEPS`] the web app walks
 /// through: same text, same locks, same goals.
 #[must_use]
 pub fn worked_example_guide() -> Guide {
-    let mut guide = Guide::new(
+    Guide::new(
         WORKED_EXAMPLE_ID,
         "New Design Walkthrough",
         "Build an 8-fold round brilliant from an empty design: girdle, pavilion, crown and table.",
         GuideCategory::GettingStarted,
     )
-    .starting(StartingState::CurrentDesign);
-    guide.steps = STEPS.iter().map(guide_step_from).collect();
-    guide
+    .starting(StartingState::CurrentDesign)
+    .with_steps(AUTHORED_STEPS.iter().map(guide_step_from))
 }
 
 /// The standalone built-in guides, one builder each. Per-function lessons come from

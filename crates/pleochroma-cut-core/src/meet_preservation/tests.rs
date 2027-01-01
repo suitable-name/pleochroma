@@ -5,13 +5,18 @@ use crate::{
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
 
+/// `same_authoring` by reference against its normalizing form.
+mod authoring;
 /// Branch diagnosis of refused candidates.
 mod branch;
 /// The census measurements: raw shape deltas, structure counts and violation kinds.
 mod census;
 /// Imported meets opened by five-decimal masts: identified, with their slack recorded.
-mod quantised;
+pub(super) mod quantised;
+mod signed_pins;
 mod turn;
+/// One arrangement walk for the mesh and the measures of a stone.
+mod walks;
 
 fn octahedron() -> Design {
     octahedron_in(4.0)
@@ -52,7 +57,7 @@ const ROUGH_SIZES: [f64; 3] = [4.0, 64.0, 512.0];
 /// stone's girdle outline, stays where it is, every one of the six four-plane apexes
 /// survives, and the top apex travels `r_edge (tan t' - tan t)`: half the width per unit of
 /// tangent change, because these facets reach from the outline to the axis.
-fn crown_turned(design: &Design, steeper: f64) -> Design {
+pub(super) fn crown_turned(design: &Design, steeper: f64) -> Design {
     let mut turned = design.clone();
     for tier in turned.tiers.iter_mut().filter(|tier| tier.angle_deg > 0.0) {
         let MeetConstraint::ScaleReference(mast) = tier.constraint else {
@@ -65,7 +70,7 @@ fn crown_turned(design: &Design, steeper: f64) -> Design {
     turned
 }
 
-fn stretch(design: &Design, axial: f64) -> Design {
+pub(super) fn stretch(design: &Design, axial: f64) -> Design {
     let mut result = design.clone();
     for tier in &mut result.tiers {
         let theta = tier.angle_deg.abs().to_radians();
@@ -187,25 +192,91 @@ fn a_moving_apex_preserves_the_network_whatever_the_rough_size() {
 }
 
 #[test]
-fn a_candidate_that_loses_a_facet_does_not_blame_the_original() {
-    let design = octahedron();
-    let baseline = MeetPreservationBaseline::capture(&design).unwrap();
-    let mut candidate = design;
-    // Pinned five units out, the crown facet does not touch the stone.
-    candidate.tiers[0].constraint = MeetConstraint::ScaleReference(5.0);
+fn capture_keeps_the_solver_plane_limit() {
+    // The solver counts six block planes plus 395 instances of this one tier.
+    let mut design = Design::fresh(PreformSpec::block(2.0, 1.0, 2.0), 395, 4, 1.62);
+    let mut tier = octahedron().tiers.remove(0);
+    tier.indices = (0..395).map(f64::from).collect();
+    design.tiers.push(tier);
+    let error = MeetPreservationBaseline::capture(&design).unwrap_err();
+    assert_eq!(
+        error,
+        PreservationViolation::BaselineSolve(SolveError::TooManyPlanes {
+            planes: 401,
+            max: 400,
+        })
+    );
+    assert_eq!(error.kind(), "invalid_baseline");
+    assert_eq!(
+        error.to_string(),
+        "Cannot establish the original meets: design has 401 facet-plane instances, \
+         above the 400-plane cap for candidate-vertex enumeration."
+    );
+}
+
+#[test]
+fn candidate_solve_keeps_the_nonfinite_tier_and_field() {
+    let mut candidate = octahedron();
+    let baseline = MeetPreservationBaseline::capture(&candidate).unwrap();
+    candidate.tiers[2].angle_deg = f64::NAN;
     let error = baseline
-        .validate(&candidate, PreservationPolicy::OPTIMIZE)
+        .validate(&candidate, PreservationPolicy::RETARGET)
         .unwrap_err();
-    assert!(
-        !matches!(error, PreservationViolation::InvalidBaseline(_)),
-        "{error}"
+    assert_eq!(
+        error,
+        PreservationViolation::CandidateSolve(SolveError::NonFiniteInput {
+            tier: 2,
+            field: pleochroma::geometry::meet_solver::NonFiniteField::AngleDeg,
+        })
     );
-    assert!(
-        !error
-            .to_string()
-            .contains("Cannot establish the original meets"),
-        "{error}"
+    assert_eq!(error.kind(), "candidate_topology");
+    assert_eq!(
+        error.to_string(),
+        "The candidate's facet boundary could not be resolved: \
+         tier 2 has a non-finite (NaN or infinite) value in angle_deg."
     );
+}
+
+#[test]
+fn a_candidate_that_loses_a_facet_does_not_blame_the_original() {
+    let mut design = octahedron();
+    design.ensure_tier_ids();
+    design.tiers[0].name = "Twin".into();
+    design.tiers[1].name = "Twin".into();
+    let baseline = MeetPreservationBaseline::capture(&design).unwrap();
+    // Six rough faces precede these two facets. They share a name and instance number.
+    assert_ne!(design.tier_ids[0], design.tier_ids[1]);
+    for (row, facet, message) in [
+        (
+            0,
+            6,
+            "Original facet #7 would disappear. Affected surfaces: Twin / facet 1.",
+        ),
+        (
+            1,
+            7,
+            "Original facet #8 would disappear. Affected surfaces: Twin / facet 1.",
+        ),
+    ] {
+        let mut candidate = design.clone();
+        // Pinned five units out, the crown facet does not touch the stone.
+        candidate.tiers[row].constraint = MeetConstraint::ScaleReference(5.0);
+        let error = baseline
+            .validate(&candidate, PreservationPolicy::OPTIMIZE)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            PreservationViolation::AtSurfaces {
+                inner: Box::new(PreservationViolation::LostFacet(facet)),
+                surfaces: vec![AffectedSurface::Facet {
+                    tier: design.tier_ids[row],
+                    instance: 0,
+                    name: "Twin".into(),
+                }],
+            }
+        );
+        assert_eq!(error.to_string(), message);
+    }
 }
 
 #[test]
@@ -223,14 +294,11 @@ fn growing_the_whole_stone_moves_the_girdle_gauge() {
     let error = baseline
         .validate(&grown, PreservationPolicy::RETARGET)
         .unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            PreservationViolation::AtSurfaces { .. } | PreservationViolation::GirdleGauge { .. }
-        ),
-        "{error}"
+    assert!(matches!(error, PreservationViolation::GirdleGauge { .. }));
+    assert_eq!(
+        error.to_string(),
+        "The candidate moves the girdle gauge: the girdle radius moved by 2.1213 % of the stone."
     );
-    assert!(error.to_string().contains("girdle radius"), "{error}");
     let free = PreservationPolicy {
         lock_girdle_gauge: false,
         ..PreservationPolicy::RETARGET
@@ -522,6 +590,7 @@ fn physical_accuracy_and_shape_limits_are_reported() {
     assert!(baseline.validate(&stretch(&design, 1.03), policy).is_err());
 }
 
+/// The refusal names the surfaces it concerns (`AtSurfaces`), not bare plane numbers.
 #[test]
 fn exported_schedule_is_checked_after_parsing_the_written_text() {
     let design = octahedron();
@@ -538,6 +607,24 @@ fn exported_schedule_is_checked_after_parsing_the_written_text() {
         matches!(&error, PreservationViolation::AtSurfaces { surfaces, .. } if !surfaces.is_empty()),
         "{error}"
     );
+}
+
+/// The export check encloses the schedule in a cube of half-width `32 * mast` (a rough of
+/// length-over-width 1), so a large design still captures. With the old extent passed as the
+/// length-over-width ratio the rough's half-length grew with the square of the mast.
+#[test]
+fn schedule_precision_check_captures_designs_of_large_masts() {
+    for mast in [0.5, 8.0, 100.0] {
+        let mut design = octahedron();
+        for tier in &mut design.tiers {
+            tier.constraint = MeetConstraint::ScaleReference(mast);
+        }
+        let schedule = design.to_asc_schedule_from_solved(&design.solve().unwrap());
+        let text = pleochroma_formats::asc::to_asc_string(&schedule).unwrap();
+        let reopened = pleochroma_formats::asc::parse_asc(&text).unwrap();
+        check_schedule_precision(&schedule, &reopened)
+            .unwrap_or_else(|error| panic!("mast {mast}: {error}"));
+    }
 }
 
 #[test]

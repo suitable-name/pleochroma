@@ -106,21 +106,18 @@ fn a_planar_scene_keeps_the_set_scene_bytes() {
 }
 
 /// `SolveRequest::{MetricsWithTools, TiltWithTools}`: the concave stone's metrics and tilt
-/// jobs. They are the last two `SolveRequest` variants (6 and 7, after `BodyColor` = 5), and
-/// a stone without tools still sends the planar variants unchanged.
+/// jobs. A stone without tools still sends the planar variants unchanged.
 #[test]
-fn the_solve_requests_with_tools_round_trip_and_are_the_last_variants() {
+fn the_solve_requests_with_tools_round_trip() {
     use crate::solve::{MetricsParams, TiltParams};
 
     let metrics = MetricsParams::from_scene(&spec());
     let tilt = TiltParams::from_scene(&spec());
 
-    for (request, index) in [
-        (SolveRequest::metrics(metrics.clone(), &tools()), 6),
-        (SolveRequest::tilt(tilt.clone(), &tools()), 7),
+    for request in [
+        SolveRequest::metrics(metrics.clone(), &tools()),
+        SolveRequest::tilt(tilt.clone(), &tools()),
     ] {
-        let bytes = postcard::to_allocvec(&request).expect("encodes");
-        assert_eq!(bytes[0], index, "{request:?}");
         let message = ToWorker::Solve {
             job_id: 5,
             design_toml: String::new(),
@@ -130,20 +127,19 @@ fn the_solve_requests_with_tools_round_trip_and_are_the_last_variants() {
         assert_eq!(decode_to_worker(&wire).expect("decodes"), message);
     }
 
-    for (planar, old, index) in [
+    for (planar, old) in [
         (
             SolveRequest::metrics(metrics.clone(), &[]),
             SolveRequest::Metrics { params: metrics },
-            3,
         ),
         (
             SolveRequest::tilt(tilt.clone(), &[]),
             SolveRequest::Tilt { params: tilt },
-            4,
         ),
     ] {
-        let bytes = postcard::to_allocvec(&planar).expect("encodes");
-        assert_eq!(bytes, postcard::to_allocvec(&old).expect("encodes"));
-        assert_eq!(bytes[0], index);
+        assert_eq!(
+            postcard::to_allocvec(&planar).expect("encodes"),
+            postcard::to_allocvec(&old).expect("encodes")
+        );
     }
 }

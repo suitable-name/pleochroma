@@ -40,13 +40,13 @@ fn file_of(design: &Design) -> DesignFile {
     design_to_file(design, None, &DesignExtras::default())
 }
 
-/// C8: a design without a pick writes neither the key nor version 5.
+/// A design without a pick writes neither the key nor version 5.
 #[test]
 fn a_design_without_a_pick_writes_no_pick_and_no_version_5() {
     let mut design = simple_design();
     design.ensure_tier_ids();
     let file = file_of(&design);
-    assert_ne!(file.version, DESIGN_VERSION_MEET_PICKS);
+    assert_ne!(file.version(), DESIGN_VERSION_MEET_PICKS);
     assert!(file.tiers.iter().all(|t| t.meet_pick.is_empty()));
     assert!(!design_text(&design).contains("meet_pick"));
     let loaded = reopen(&design);
@@ -54,11 +54,11 @@ fn a_design_without_a_pick_writes_no_pick_and_no_version_5() {
     assert_eq!(loaded.load_notes, [] as [String; 0]);
 }
 
-/// C8: a picked design is version 5 and equal after a reload.
+/// A picked design is version 5 and equal after a reload.
 #[test]
 fn a_pick_round_trips_as_version_5() {
     let (design, pick) = picked_design();
-    assert_eq!(file_of(&design).version, DESIGN_VERSION_MEET_PICKS);
+    assert_eq!(file_of(&design).version(), DESIGN_VERSION_MEET_PICKS);
     let text = design_text(&design);
     assert!(text.starts_with("format = \"pleochroma-design\"\nversion = 5\n"));
     let loaded = design_from_str(&text).expect("opens");
@@ -69,7 +69,7 @@ fn a_pick_round_trips_as_version_5() {
     assert_eq!(loaded.design, design);
 }
 
-/// C8: a pick that does not have exactly three entries loads as no pick, with a note.
+/// A pick that does not have exactly three entries loads as no pick, with a note.
 #[test]
 fn a_pick_with_two_entries_loads_as_no_pick_and_adds_a_note() {
     let (design, _) = picked_design();
@@ -81,7 +81,7 @@ fn a_pick_with_two_entries_loads_as_no_pick_and_adds_a_note() {
     assert!(loaded.load_notes[0].contains("meet pick"));
 }
 
-/// C8: a pick that names a tier id the file does not hold loads as no pick, with a note.
+/// A pick that names a tier id the file does not hold loads as no pick, with a note.
 #[test]
 fn a_pick_with_an_unknown_tier_id_loads_as_no_pick_and_adds_a_note() {
     let (design, _) = picked_design();
@@ -136,5 +136,5 @@ fn picks_are_not_written_when_the_ids_are_out_of_step() {
     design.tier_ids.pop();
     let file = file_of(&design);
     assert!(file.tiers.iter().all(|t| t.meet_pick.is_empty()));
-    assert_ne!(file.version, DESIGN_VERSION_MEET_PICKS);
+    assert_ne!(file.version(), DESIGN_VERSION_MEET_PICKS);
 }

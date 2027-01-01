@@ -77,6 +77,12 @@ impl From<LogLevel> for tracing::Level {
 /// events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogLine {
+    /// Names this run of the coordinator process; a line with another run id than the lines a
+    /// reader holds means the coordinator restarted and its sequence numbers began again.
+    pub run: u64,
+    /// The line's place in its run: grows by one for each line the coordinator logs, never
+    /// repeats and never goes back while `run` stays the same.
+    pub seq: u64,
     /// When it was logged.
     pub time: UnixSeconds,
     /// Its severity.
@@ -85,6 +91,30 @@ pub struct LogLine {
     pub target: String,
     /// The message text.
     pub message: String,
+}
+
+impl LogLine {
+    /// The place of this line in the log: what a reader sends as "after" to get only newer lines.
+    #[must_use]
+    pub const fn cursor(&self) -> LogCursor {
+        LogCursor {
+            run: self.run,
+            seq: self.seq,
+        }
+    }
+}
+
+/// A place in the coordinator's log: the last line a reader already holds.
+///
+/// A subscription that carries one gets only the lines after it, as long as the coordinator
+/// process is the same (`run` equal). When `run` differs the coordinator has restarted, the
+/// sequence numbers began again, and the subscription starts over with the whole backlog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogCursor {
+    /// The run id of the line ([`LogLine::run`]).
+    pub run: u64,
+    /// The sequence number of the line ([`LogLine::seq`]).
+    pub seq: u64,
 }
 
 /// How an event reads in the activity feed.
@@ -139,6 +169,9 @@ pub enum CoordinatorEvent {
     },
     /// A pairing code was used: a new device is now on the allowlist.
     TokenClaimed {
+        /// The id of the code that was used, or `None` for a claim of a code that was not
+        /// issued through the control API (so the coordinator has no id for it).
+        id: Option<TokenId>,
         /// The role the new device got.
         role: PeerRole,
         /// Its fingerprint, hex.
@@ -373,9 +406,16 @@ mod tests {
                 expires: 10,
             },
             CoordinatorEvent::TokenClaimed {
+                id: Some(TokenId(1)),
                 role: PeerRole::Monitor,
                 fingerprint: "cd".repeat(32),
                 peer: "10.0.0.2:4000".parse().unwrap(),
+            },
+            CoordinatorEvent::TokenClaimed {
+                id: None,
+                role: PeerRole::Viewer,
+                fingerprint: "ef".repeat(32),
+                peer: "10.0.0.3:4001".parse().unwrap(),
             },
             CoordinatorEvent::TokenExpired { id: TokenId(1) },
             CoordinatorEvent::TokenCancelled { id: TokenId(2) },
@@ -488,6 +528,8 @@ mod tests {
     #[test]
     fn a_log_line_round_trips_through_postcard() {
         let line = LogLine {
+            run: 0x1234_5678_9abc,
+            seq: 41,
             time: 5,
             level: LogLevel::Warn,
             target: "serve".to_string(),
@@ -495,5 +537,24 @@ mod tests {
         };
         let bytes = postcard::to_allocvec(&line).unwrap();
         assert_eq!(postcard::from_bytes::<LogLine>(&bytes).unwrap(), line);
+        let text = serde_json::to_string(&line).unwrap();
+        assert_eq!(serde_json::from_str::<LogLine>(&text).unwrap(), line);
+    }
+
+    /// The cursor of a line is its run and its sequence number, and it round-trips.
+    #[test]
+    fn a_log_cursor_names_the_run_and_the_sequence_of_its_line() {
+        let line = LogLine {
+            run: 7,
+            seq: 99,
+            time: 1,
+            level: LogLevel::Info,
+            target: "t".to_string(),
+            message: "m".to_string(),
+        };
+        let cursor = line.cursor();
+        assert_eq!((cursor.run, cursor.seq), (7, 99));
+        let bytes = postcard::to_allocvec(&cursor).unwrap();
+        assert_eq!(postcard::from_bytes::<LogCursor>(&bytes).unwrap(), cursor);
     }
 }

@@ -1,9 +1,10 @@
 // The shader-cache card of the Overview page: shown while the coordinator's graphics card builds
 // its shader cache (only a build that compiles fresh), and a few seconds after, saying how it
 // ended. `src/gui/shader_cache.rs` fills `ShaderCardState` from `CoordinatorStatus.shader_cache`;
-// the dismiss button sets `dismissed`, which the Rust side reads back and clears for the next build.
+// the dismiss button calls `ShaderCardState.dismiss()`, which the Rust side takes as an event.
 // Built from the coordinator's own kit through `frame.slint`.
 import { Theme, KitIcon, KitIconButton, KitCard, CIcons, H2, Sub } from "frame.slint";
+import { Bar } from "parts.slint";
 
 export global ShaderCardState {
     /// True while the card is up.
@@ -20,8 +21,9 @@ export global ShaderCardState {
     in property <string> progress-text: "Starting";
     /// 0.0 to 1.0.
     in property <float> fraction: 0;
-    /// The dismiss button was pressed for the current build.
-    in-out property <bool> dismissed: false;
+    /// The dismiss button was pressed. An event, not a level: the Rust side (`CardTracker`)
+    /// holds the dismissal for the current build, and `visible` alone says what the card shows.
+    callback dismiss();
 }
 
 // The card. It takes the room it needs (title row, bar row and the wrapped note).
@@ -68,7 +70,7 @@ export component ShaderCacheCard inherits KitCard {
                     hint: "Hide this card";
                     size: 28px;
                     icon_size: 14px;
-                    clicked => { ShaderCardState.dismissed = true; }
+                    clicked => { ShaderCardState.dismiss(); }
                 }
             }
         }
@@ -78,21 +80,12 @@ export component ShaderCacheCard inherits KitCard {
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
-                // The progress bar.
-                Rectangle {
-                    height: 6px;
-                    border-radius: 3px;
-                    background: Theme.bg-input;
-                    accessible-role: AccessibleRole.progress-indicator;
-                    accessible-label: "Shader cache progress";
-                    accessible-value: "" + Math.round(max(0.0, min(1.0, ShaderCardState.fraction)) * 100) + " percent";
-                    Rectangle {
-                        x: 0px;
-                        width: parent.width * max(0, min(1, ShaderCardState.fraction));
-                        height: parent.height;
-                        border-radius: 3px;
-                        background: root.ink;
-                    }
+                // The progress bar: a running build with no step done yet sweeps instead of
+                // showing an empty bar.
+                Bar {
+                    value: ShaderCardState.fraction;
+                    determinate: ShaderCardState.fraction > 0 || !ShaderCardState.running;
+                    ink: root.ink;
                 }
             }
             Sub {

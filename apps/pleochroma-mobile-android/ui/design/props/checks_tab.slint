@@ -17,7 +17,8 @@ import { PrimaryButton, TonalButton, TextButton } from "../../shell/buttons.slin
 import { TiersModel } from "../tiers/tiers_model.slint";
 import { TierIcons } from "../tiers/tier_icons.slint";
 import { PropsModel, WarningItem, ProportionItem } from "props_model.slint";
-import { SectionHeader, SettingBlock, NumberField, MetricLine } from "props_parts.slint";
+import { SectionHeader, SettingBlock, NumberField } from "props_parts.slint";
+import { MetricLine } from "metric_line.slint";
 import { NumberSheet } from "number_sheet.slint";
 import { TiltSheet } from "tilt_sheet.slint";
 
@@ -445,13 +446,14 @@ component ChecksBody inherits PageScroll {
         text: "Metrics";
     }
 
-    // The metrics (the five light-return figures, Contrast, and Doubling for a birefringent
-    // stone), seen near face-up. Each row is one `metric_rows` entry. Stale numbers stay dimmed until computed again.
+    // The metrics (the five light-return figures, Head shadow, Contrast, and Doubling for a
+    // birefringent stone), rated table up. Each row is one `metric_rows` entry. Numbers that
+    // are not current stay dimmed until computed again.
     for metric-name[index] in PropsModel.metric-labels: MetricLine {
         label: metric-name;
         value: PropsModel.metric-values[index];
         meaning: PropsModel.metric-meanings[index];
-        dimmed: PropsModel.metrics-state == 3 || PropsModel.metrics-state == 2;
+        dimmed: PropsModel.metrics-state == 3 || PropsModel.metrics-state == 2 || PropsModel.metrics-state == 5;
     }
 
     if PropsModel.metrics-note != "": Inset {
@@ -478,7 +480,7 @@ component ChecksBody inherits PageScroll {
 
             InfoButton {
                 info-title: "Metrics";
-                info-body: "Brilliance, fire, scintillation, windowing and extinction of the stone seen near face-up, scored under the lighting you chose on the Light tab (an HDR map counts). They are measured on demand because each measurement traces many rays. The numbers go dim when the design or the lighting changes.";
+                info-body: "Brilliance, fire, scintillation, windowing and extinction of the stone seen table up, scored under the lighting you chose on the Light tab (an HDR map counts). They are measured on demand because each measurement traces many rays. The numbers go dim when the design or the lighting changes.";
             }
         }
     }

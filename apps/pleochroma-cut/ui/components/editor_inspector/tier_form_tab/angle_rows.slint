@@ -1,0 +1,284 @@
+import { LineEdit } from "std-widgets.slint";
+import { TipBox } from "../../tip_box.slint";
+import { Theme } from "../../../theme.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { GuideModel } from "../../../models/guide.slint";
+import { RelationModel } from "../../../models/relation.slint";
+import { TierCommit } from "../../../models/tier_commit.slint";
+import { CriticalAngleBar } from "@pleochroma-kit/components/kit/critical_angle_bar.slint";
+import { FormRow, FormRowMetrics } from "../form_row.slint";
+import { ValueSlider, PresetMenu } from "../../value_slider.slint";
+import { SliderModel, SliderSpec } from "../../../models/sliders.slint";
+import { TipButton } from "../../compact_controls.slint";
+import { WrapNote } from "../wrap_note.slint";
+
+// The Angle row of the Tier form: the field, the note about hundredths, the slider with the
+// "Typical" menu, the relation box and the critical-angle bar. It never saves: it says when the
+// field was left or Enter was pressed.
+export component TierAngleRows inherits VerticalLayout {
+    // `false` while the worked-example guide locks the tab.
+    in property <bool> unlocked;
+    in property <int> loaded_tier_index;
+    // Whether the form describes a saved tier.
+    in property <bool> has_loaded_tier;
+    // The angle is over 90 degrees or Rust reported an error for it.
+    in property <bool> invalid;
+    in property <string> tier_name;
+    in-out property <string> tier_angle;
+
+    // A saved tier takes the text.
+    callback left();
+    // Enter: apply or add.
+    callback entered();
+
+    // When the angle of the form reaches the design: the last sentence of the two angle tooltips.
+    property <string> angle_applies: root.has_loaded_tier
+        ? "It applies when you press Enter or leave\nthe field, or let go of the slider."
+        : "The new tier gets it when you press\nAdd This Tier.";
+    property <string> angle_tooltip: "Angle from the girdle plane in degrees (0\u{b0} to 90\u{b0}). Pavilion tiers are\ncut on the pavilion side (P/PF), crown on crown (C/Table), exactly 90\u{b0} is\ngirdle (G). You can type arithmetic, for example 41.5+0.3. Start with =\nto make the angle follow other tiers, for example =C1-4 or =(P1+P3)/2;\nput a name with spaces in brackets, for example =[Crown Main]-2. Up and\nDown change the angle by 0.1\u{b0}, Shift by 1\u{b0}, Ctrl by 0.01\u{b0}. The slider\nunder the field follows what you type; dragging it fills the field in. "
+        + root.angle_applies + " See the glossary.";
+
+    // The typed angle as a number (0 for unparsable text), for the side hint on
+    // the Angle label: exactly +-90 reads "girdle" (the same band
+    // `classify_blocks` uses), otherwise the sign picks pavilion/crown.
+    property <float> angle_value: root.tier_angle.to-float();
+    // The typed angle in hundredths of a degree. The cutting sheet prints two decimals, so a plain
+    // number with more shows rounded there (`angle_finer_than_sheet`). A calculation or a relation
+    // reads as 0 and gets no note; the 0.02 of slack keeps single-precision noise from flagging 41.24.
+    property <float> angle_hundredths: root.angle_value * 100;
+    property <bool> angle_finer_than_sheet: Math.abs(root.angle_hundredths - Math.round(root.angle_hundredths)) > 0.02;
+
+    // The relation the loaded tier's angle follows (`P1 - 2`), or "" for a free angle. The
+    // Angle field then holds it after an "=" (`EditorInspector.angle_seed`).
+    property <string> loaded_relation: root.has_loaded_tier
+        ? EditorModel.tiers[root.loaded_tier_index].relation_text
+        : "";
+
+    // --- The slider and the "Typical" menu beside the Angle field -------------------------
+    // The ranges, steps, band and presets come from Rust (`SliderModel`, `slider_ranges.rs`);
+    // these rows only show them. The slider writes the Angle field's text like typing does and
+    // follows the field whatever changes it. A saved tier takes the angle when the slider is let
+    // go or the field is left; a new tier when it is added.
+    //
+    // What the form holds, for the slider: "" for a new tier, otherwise the loaded tier's
+    // block ("Pavilion", "Crown", "Girdle"), "Horizontal" for a flat tier (the table, the
+    // culet: `angle_full` reads 0) and "Driven" for a tier whose angle follows a relation.
+    // Girdle, flat and driven tiers have no slider.
+    property <string> slider_kind: root.has_loaded_tier
+        ? (root.loaded_relation != ""
+            ? "Driven"
+            : ((EditorModel.tiers[root.loaded_tier_index].angle_full == "0"
+                || EditorModel.tiers[root.loaded_tier_index].angle_full == "0.0"
+                || EditorModel.tiers[root.loaded_tier_index].angle_full == "-0")
+                ? "Horizontal"
+                : EditorModel.tiers[root.loaded_tier_index].block))
+        : "";
+    // The design's material by name ("(none)" without one).
+    property <string> material_label: EditorModel.material_title != "" ? EditorModel.material_title : EditorModel.material_combo_options[0];
+    // `EditorModel.effective_ri_text` is passed along so the answer follows a material change.
+    property <SliderSpec> angle_spec: SliderModel.angle_spec(root.slider_kind, root.tier_angle, root.tier_name, EditorModel.effective_ri_text);
+
+    // The slider and the Typical menu write the field the way typing does: the number goes
+    // into the field, the margin bar follows, and a stale error under the field clears.
+    // What the Angle field and its error held when a slider drag began; a cancelled drag puts
+    // them back.
+    property <string> angle_before_drag;
+    property <string> error_before_drag;
+    property <string> error_field_before_drag;
+    function remember_angle() {
+        root.angle_before_drag = root.tier_angle;
+        root.error_before_drag = EditorModel.tier_form_error;
+        root.error_field_before_drag = EditorModel.tier_form_error_field;
+    }
+    function restore_angle() {
+        root.tier_angle = root.angle_before_drag;
+        EditorModel.tier_form_error = root.error_before_drag;
+        EditorModel.tier_form_error_field = root.error_field_before_drag;
+    }
+    function set_angle_from_slider(v: float) {
+        root.tier_angle = SliderModel.angle_text(v, root.tier_angle);
+        TierCommit.clear_field_error("angle");
+    }
+
+    // The side hint under the Angle label: exactly +-90 reads "girdle", otherwise a
+    // loaded pavilion tier or a negative angle reads "pavilion", a positive one
+    // "crown", and a zero angle nothing.
+    property <string> angle_side_hint: Math.abs(root.angle_value) == 90
+        ? "girdle"
+        : (root.has_loaded_tier && EditorModel.tiers[root.loaded_tier_index].block == "Pavilion"
+            ? "pavilion"
+            : (root.angle_value < 0
+                ? "pavilion"
+                : (root.angle_value > 0 ? "crown" : "")));
+    // Each save error is shown directly under the field it concerns (Rust
+    // names the field in `EditorModel.tier_form_error_field`). The Angle row also keeps
+    // its local "over 90" check, which fires before any save attempt.
+    property <string> angle_error: EditorModel.tier_form_error_field == "angle"
+        ? EditorModel.tier_form_error
+        : (Math.abs(root.angle_value) > 90 ? "Exceeds 90\u{b0} -- angles are measured from the girdle plane." : "");
+
+    // Up and Down step the Angle text by 0.1 degrees (Shift 1, Ctrl 0.01), as the tier table's
+    // cell does. Here it only changes the text; it reaches the design like typed text.
+    // `SliderModel.stepped_angle_text` returns "" for text that is not a plain number (such as
+    // 41.5+0.3 or =P1-2), and the field then stays as typed.
+    function step_size(shift: bool, ctrl: bool) -> float {
+        return shift ? 1.0 : (ctrl ? 0.01 : 0.1);
+    }
+
+    spacing: 8px;
+
+    // The red border on an invalid angle lives on the row's wrapper, because
+    // `LineEdit` has no border-color of its own.
+    FormRow {
+        label: "Angle (deg)";
+        label_hint: root.angle_side_hint;
+        tooltip: root.angle_tooltip;
+        invalid: root.invalid;
+        error: root.angle_error;
+        angle_field_hint := TipBox {
+            hint: root.angle_tooltip;
+            LineEdit {
+                enabled: root.unlocked;
+                text <=> root.tier_angle;
+                accessible-label: "Angle in Degrees";
+                accessible-description: angle_field_hint.said;
+                font-size: 15px;
+                accessible-action-default => { self.focus(); }
+                accepted => { root.entered(); }
+                changed has-focus => {
+                    if !self.has-focus {
+                        root.left();
+                    }
+                }
+                edited => {
+                    TierCommit.clear_field_error("angle");
+                }
+                // Up/Down step a plain number only: text that is arithmetic or a relation
+                // ("=P1-2") would be replaced by its number, so the key is swallowed instead.
+                key-pressed(event) => {
+                    if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                        if SliderModel.stepped_angle_text(root.tier_angle, (event.text == Key.UpArrow ? 1.0 : -1.0) * root.step_size(event.modifiers.shift, event.modifiers.control)) != "" {
+                            root.tier_angle = SliderModel.stepped_angle_text(root.tier_angle, (event.text == Key.UpArrow ? 1.0 : -1.0) * root.step_size(event.modifiers.shift, event.modifiers.control));
+                            TierCommit.clear_field_error("angle");
+                        }
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+    }
+    // The cutting sheet prints angles to 0.01 degrees: say so when the typed angle is finer.
+    if root.angle_finer_than_sheet && root.angle_error == "": HorizontalLayout {
+        padding-left: FormRowMetrics.field_start;
+        WrapNote {
+            horizontal-stretch: 1;
+            text: "The cutting sheet prints 0.01 deg steps and will show " + Math.round(root.angle_hundredths) / 100 + " deg.";
+            font_size: 9px;
+        }
+    }
+    // The slider under the Angle field, with its "Typical" menu: for a pavilion or crown angle
+    // only (no girdle, flat tier, relation or driven tier -- see `slider_kind`). Shown in both
+    // the Simple and the Advanced interface. While the field holds text the slider cannot
+    // show (a half-typed number, a calculation that does not work out) or an angle outside the
+    // slider's range (a new tier's 0.00 or a draft beyond the range) it stays but is dimmed
+    // and inert. It starts where the Angle field's text starts (`FormRowMetrics.field_start`).
+    if root.angle_spec.visible: VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            padding-left: FormRowMetrics.field_start;
+            padding-right: FormRowMetrics.field_inset;
+            spacing: 6px;
+            value-slider-angle-spec := ValueSlider {
+                enabled: root.unlocked;
+                value_valid: root.angle_spec.usable;
+                value: root.angle_spec.value;
+                minimum: root.angle_spec.minimum;
+                maximum: root.angle_spec.maximum;
+                step: root.angle_spec.step;
+                fine_step: root.angle_spec.fine_step;
+                mark: root.angle_spec.mark;
+                band_from: root.angle_spec.band_from;
+                band_to: root.angle_spec.band_to;
+                label: root.angle_spec.side + " Angle";
+                value_text: root.angle_spec.value_text;
+                hint: "Drag to set the angle. Click the slider, then use the arrow keys for\n0.05\u{b0}, Shift+arrow for 0.01\u{b0} and Page Up or Page Down for 0.5\u{b0}. Hold\nShift while dragging for fine steps. The Angle field above stays\neditable and the slider follows it. " + root.angle_applies;
+                grabbed => { root.remember_angle(); }
+                cancelled => { root.restore_angle(); }
+                moved(v) => { root.set_angle_from_slider(v); }
+                released(v) => {
+                    root.set_angle_from_slider(v);
+                    root.left();
+                }
+            }
+            PresetMenu {
+                // As tall as the slider beside it (its own default is 22 px).
+                height: 26px;
+                enabled: root.unlocked;
+                reason: root.unlocked ? "" : GuideModel.locked_hint;
+                label: "Typical";
+                hint: "Common angles for this stone, each with its\nreason. Choosing one sets the angle.";
+                presets: SliderModel.angle_presets(root.angle_spec.side, EditorModel.effective_ri_text, root.material_label);
+                chosen(v) => {
+                    root.set_angle_from_slider(v);
+                    root.left();
+                }
+            }
+        }
+        if root.angle_spec.note != "": HorizontalLayout {
+            padding-left: FormRowMetrics.field_start;
+            WrapNote {
+                horizontal-stretch: 1;
+                text: root.angle_spec.note;
+                font_size: 9px;
+            }
+        }
+    }
+    // The loaded tier's angle follows a relation (the Angle field shows it after "="): say
+    // so, with the angle it gives now, and offer to stop following it. Removing keeps the
+    // angle as it is.
+    if root.loaded_relation != "": Rectangle {
+        background: Theme.bg-input;
+        border-radius: Theme.radius-sm;
+        VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("../../../icons/link.svg");
+                        colorize: Theme.accent-cyan;
+                        width: 12px;
+                        height: 12px;
+                        image-fit: contain;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: EditorModel.tiers[root.loaded_tier_index].relation_note;
+                    font-size: 10px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+            HorizontalLayout {
+                TipButton {
+                    enabled: root.unlocked;
+                    text: "Remove Relation";
+                    hint: "The tier keeps its current angle and stops\nfollowing the tiers it reads. See the glossary.";
+                    clicked => { RelationModel.remove_relation(root.loaded_tier_index); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+    CriticalAngleBar {
+        margin_text: EditorModel.angle_live_margin_text;
+        level: EditorModel.angle_live_margin_level;
+        is_estimate: EditorModel.angle_live_margin_is_estimate;
+    }
+}

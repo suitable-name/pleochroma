@@ -7,8 +7,9 @@ use crate::explore::{
     },
     types::{
         ExploreBudget, ExploreOptions, MoveFamily, NotTried, Region, STANDARD_GATE_CHECKS,
-        STANDARD_KEEP_PER_FAMILY, STANDARD_PROBE_PER_FAMILY, THOROUGH_GATE_CHECKS,
-        THOROUGH_KEEP_PER_FAMILY, THOROUGH_PROBE_PER_FAMILY, Weakness, WeaknessKind,
+        STANDARD_KEEP_PER_FAMILY, STANDARD_PROBE_PER_FAMILY, Switch, Switches,
+        THOROUGH_GATE_CHECKS, THOROUGH_KEEP_PER_FAMILY, THOROUGH_PROBE_PER_FAMILY, Weakness,
+        WeaknessKind,
     },
 };
 use std::collections::BTreeSet;
@@ -138,7 +139,7 @@ fn a_fired_weakness_asks_for_its_row_and_the_controls_run() {
 #[test]
 fn nothing_fired_tries_every_family_with_two_seeds() {
     let options = ExploreOptions {
-        keep_outline: false,
+        switches: Switches::ALL_ON.with(Switch::KeepOutline, false),
         ..ExploreOptions::default()
     };
     let plan = ExplorePlan::build(&[], &options, &ExploreBudget::standard());
@@ -181,7 +182,7 @@ fn the_family_limit_leaves_the_controls_their_own_slots() {
 fn an_option_or_a_family_list_says_why_a_family_is_not_tried() {
     let weaknesses = [fired(WeaknessKind::ViewerReflection, 0.9)];
     let off = ExploreOptions {
-        add_facets: false,
+        switches: Switches::ALL_ON.with(Switch::AddFacets, false),
         ..ExploreOptions::default()
     };
     let plan = ExplorePlan::build(&weaknesses, &off, &ExploreBudget::standard());
@@ -224,7 +225,7 @@ fn a_family_that_does_not_apply_takes_no_slot_and_no_seeds() {
 #[test]
 fn the_seeds_and_the_refinements_fit_the_gate_checks() {
     let options = ExploreOptions {
-        keep_outline: false,
+        switches: Switches::ALL_ON.with(Switch::KeepOutline, false),
         ..ExploreOptions::default()
     };
     for budget in [

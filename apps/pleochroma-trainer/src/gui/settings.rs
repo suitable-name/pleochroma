@@ -6,8 +6,10 @@
 
 use std::{
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use pleochroma_update::UpdatePreferences;
@@ -28,6 +30,54 @@ const DEFAULT_TIER: &str = "M";
 const APP_DIR: &str = "pleochroma-trainer";
 /// Settings file name.
 const FILE_NAME: &str = "settings.json";
+
+/// The GUI and its worker serialize settings publication through this shared store.
+#[derive(Clone, Debug)]
+pub struct SettingsStore {
+    state: Arc<Mutex<Settings>>,
+    path: Option<PathBuf>,
+}
+
+impl SettingsStore {
+    pub(crate) fn new(settings: Settings, path: Option<PathBuf>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(settings)),
+            path,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Settings {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn set(&self, change: impl FnOnce(&mut Settings)) -> io::Result<()> {
+        self.change(change, false)
+    }
+
+    pub(crate) fn replace_database(&self, path: &str) -> io::Result<()> {
+        self.change(|settings| settings.db_path = Some(path.to_owned()), true)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Settings), require_save: bool) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = state.clone();
+        change(&mut next);
+        if *state == next {
+            return Ok(());
+        }
+        let saved = next.save(self.path.as_deref());
+        if saved.is_ok() || !require_save {
+            *state = next;
+        }
+        saved
+    }
+}
 
 /// Everything remembered between runs. A missing value means "use the default".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -90,8 +140,8 @@ impl Settings {
     }
 
     /// The settings as pretty JSON.
-    pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
+    fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
     }
 
     /// Loads the settings file; the defaults when there is none.
@@ -107,24 +157,21 @@ impl Settings {
     /// # Errors
     ///
     /// No configuration directory, or the file could not be written.
-    pub fn save(&self) -> io::Result<()> {
-        let path = settings_path()
+    pub fn save(&self, path: Option<&Path>) -> io::Result<()> {
+        let path = path
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no configuration directory"))?;
-        write_atomic(&path, &self.to_json())
+        let text = self.to_json().map_err(io::Error::other)?;
+        write_atomic(path, &text)
     }
 
-    /// The commands that bring a fresh worker to the remembered configuration. `exists` tells
-    /// whether a remembered database file is still there.
-    pub fn startup_commands(&self, exists: impl Fn(&Path) -> bool) -> Vec<TrainerCommand> {
+    /// Restore the acknowledged path directly, before announcing any data set.
+    pub fn startup_path(&self) -> Option<PathBuf> {
+        self.db_path.as_deref().map(PathBuf::from)
+    }
+
+    /// Apply the remembered run configuration to a fresh worker.
+    pub fn startup_commands(&self) -> Vec<TrainerCommand> {
         let mut commands = Vec::new();
-        if let Some(path) = self
-            .db_path
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|p| exists(p))
-        {
-            commands.push(TrainerCommand::LoadDatabase(Some(path)));
-        }
         if let Some(mode) = self.mode.filter(|&mode| mode != DEFAULT_MODE) {
             commands.push(TrainerCommand::SwitchMode(
                 usize::try_from(mode).unwrap_or_default(),
@@ -181,16 +228,17 @@ pub fn settings_path() -> Option<PathBuf> {
 ///
 /// Any I/O failure; the previous file is left untouched in that case.
 pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    fs::write(&temporary, text)?;
-    fs::rename(&temporary, path).inspect_err(|_| {
-        let _ = fs::remove_file(&temporary);
-    })
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(text.as_bytes())?;
+    temporary.as_file_mut().flush()?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -220,7 +268,7 @@ mod tests {
     #[test]
     fn settings_round_trip_through_json() {
         let settings = sample();
-        assert_eq!(Settings::parse(&settings.to_json()), settings);
+        assert_eq!(Settings::parse(&settings.to_json().unwrap()), settings);
     }
 
     #[test]
@@ -289,9 +337,13 @@ mod tests {
 
     #[test]
     fn startup_commands_cover_only_what_differs_from_the_defaults() {
-        assert!(Settings::default().startup_commands(|_| true).is_empty());
-        let commands = sample().startup_commands(|_| true);
-        assert!(matches!(commands[0], TrainerCommand::LoadDatabase(Some(_))));
+        assert!(Settings::default().startup_commands().is_empty());
+        let settings = sample();
+        assert_eq!(
+            settings.startup_path(),
+            settings.db_path.as_deref().map(PathBuf::from)
+        );
+        let commands = settings.startup_commands();
         assert!(
             commands
                 .iter()
@@ -320,24 +372,30 @@ mod tests {
     }
 
     #[test]
-    fn a_vanished_database_is_not_requested() {
-        let commands = sample().startup_commands(|_| false);
-        assert!(
-            !commands
-                .iter()
-                .any(|c| matches!(c, TrainerCommand::LoadDatabase(_)))
+    fn a_vanished_database_can_be_reported_and_keeps_its_remembered_path() {
+        let settings = Settings {
+            db_path: Some("missing.sqlite".into()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.startup_path().as_deref(),
+            Some(Path::new("missing.sqlite"))
         );
+        assert!(settings.startup_commands().is_empty());
     }
 
     #[test]
     fn atomic_write_creates_the_folder_and_replaces_the_file() {
-        let dir =
-            std::env::temp_dir().join(format!("pleochroma-trainer-test-{}", std::process::id()));
-        let path = dir.join("nested").join(FILE_NAME);
+        let dir = tempfile::tempdir().expect("private fixture directory");
+        let path = dir.path().join("nested").join(FILE_NAME);
         write_atomic(&path, "first").expect("first write");
+        let neighbor = path.with_extension("json.tmp");
+        fs::write(&neighbor, "unrelated temporary file").unwrap();
         write_atomic(&path, "second").expect("second write");
         assert_eq!(fs::read_to_string(&path).expect("read"), "second");
-        assert!(!path.with_extension("json.tmp").exists());
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            fs::read_to_string(neighbor).unwrap(),
+            "unrelated temporary file"
+        );
     }
 }

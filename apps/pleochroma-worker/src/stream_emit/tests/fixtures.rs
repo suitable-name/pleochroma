@@ -1,12 +1,9 @@
-//! Shared test fixtures for `stream_emit`'s tests: scenes, `SharedState`/`RenderRequest`
+//! Shared test fixtures for `stream_emit`'s tests: `SharedState`/`RenderRequest`
 //! builders, and the `StreamEvent` decoding helpers every topic file in this folder uses.
+//! The scenes come from [`crate::test_support`].
 
 use crate::stream_emit::{emitter::PendingDelta, tracer::SharedState};
 use glam::Vec3;
-use pleochroma::{
-    geometry::cuts::StandardGemCuts,
-    optics::{materials::GemMaterial, raytracer::LightingPreset},
-};
 use pleochroma_net::{
     SceneState,
     messages::{
@@ -14,39 +11,7 @@ use pleochroma_net::{
     },
 };
 
-pub(super) fn tiny_scene() -> SceneState {
-    SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 4,
-        height: 4,
-        yaw: 0.4,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::Branching,
-        pitch: 0.3,
-        distance: 3.0,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        exposure: 1.0,
-        max_bounces: 4,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment: pleochroma_net::scene::SceneEnvironment::Studio,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
-    }
-}
+pub(super) use crate::test_support::tiny_scene;
 
 /// Reads every `StreamEvent` `emit_tick` wrote into `out`, in order.
 pub(super) fn decode_events(out: &[u8]) -> Vec<StreamEvent> {
@@ -144,22 +109,4 @@ pub(super) fn decode_payload(
 /// only ever reads `request_id` off it.
 pub(super) fn heartbeat_test_request() -> RenderRequest {
     render_request_with_preview(tiny_scene())
-}
-
-/// Spawns a thread that flips `state.finished` after `after` of real wall time, letting
-/// `wait_for_tracer_to_stop`'s `while !finished` loop end. It stands in for the tracer
-/// noticing `cancel` and exiting. Callers pass a short `after`, far below the real
-/// `HEARTBEAT_INTERVAL` (2s), so the tests stay fast.
-pub(super) fn finish_after(
-    state: &std::sync::Arc<std::sync::Mutex<SharedState>>,
-    after: std::time::Duration,
-) -> std::thread::JoinHandle<()> {
-    let state = std::sync::Arc::clone(state);
-    std::thread::spawn(move || {
-        std::thread::sleep(after);
-        state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .finished = true;
-    })
 }

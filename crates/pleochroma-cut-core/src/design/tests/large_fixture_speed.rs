@@ -27,7 +27,7 @@ use pleochroma::geometry::meet_solver::{
 #[ignore = "timing measurement, not a correctness check -- run with \
             --release --ignored --nocapture, see doc comment"]
 fn resolve_dirty_speed_on_a_large_real_design() {
-    let Some(text) = large_fixture::pc_05_115_crackotto_step() else {
+    let Some(text) = large_fixture::crackotto_step_pc_05_115() else {
         return;
     };
     let design = design_with_real_meet_structure("CrackOtto-Step", &text);
@@ -156,7 +156,7 @@ fn resolve_dirty_speed_on_a_large_real_design() {
 /// clock: the solver's next cancel point sees it, however fast the machine is.
 #[test]
 fn cancel_stops_a_large_real_solve() {
-    let Some(text) = large_fixture::pc_05_115_crackotto_step() else {
+    let Some(text) = large_fixture::crackotto_step_pc_05_115() else {
         return;
     };
     let design = design_with_real_meet_structure("CrackOtto-Step", &text);

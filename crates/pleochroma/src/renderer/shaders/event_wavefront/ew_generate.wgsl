@@ -20,17 +20,16 @@ fn ew_generate(@builtin(global_invocation_id) gid: vec3<u32>) {
     s.have_prev_plane_normal = false;
     s.path_escaped = false;
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        s.lambdas[k] = gen.lambdas[k];
-        s.stokes[k] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
-        s.radiance[k] = 0.0;
-        s.path_pdf[k] = 1.0;
-        s.split_radiance[k] = 0.0;
-        s.compat[k] = 0xFFu;
+        RAY_STOKES[k] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+        RAY_RADIANCE[k] = 0.0;
+        RAY_PATH_PDF[k] = 1.0;
+        RAY_SPLIT_RADIANCE[k] = 0.0;
+        RAY_COMPAT[k] = 0xFFu;
     }
 
     ew_store(i, s);
 
-    ray_core[i].observer = vec4<f32>(-gen.dir, 0.0);
+    ray_core[i].observer = -gen.dir;
     ray_core[i].ray_meta.y = gen.seed0;
     ew_set_tag(i, TAG_EXTEND);
     ray_core[i].ray_meta.w = i;

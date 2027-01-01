@@ -1,0 +1,438 @@
+import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ManipulateModel } from "manipulate_model.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { PreferencesModel } from "../models/preferences_model.slint";
+import { FacetingMachineSection } from "faceting_machine_section.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/kit.slint";
+
+// One section heading with a hairline under it.
+component SectionHeading inherits Rectangle {
+    in property <string> text;
+    height: 22px;
+    Text {
+        x: 0px;
+        y: 0px;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 700;
+        color: Theme.accent-cyan;
+        accessible-role: AccessibleRole.text;
+    }
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border-subtle;
+    }
+}
+
+// One radio-style choice card (Simple / Advanced): a title and a line of explanation.
+// Drawn by hand on the kit's `KitPress`: Tab reaches it, Space or Enter picks it. Ported from
+// the desktop's `ModeChoice`.
+component ModeChoice inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    // The tooltip: a sentence on what picking this does.
+    in property <string> hint;
+    in property <bool> selected;
+    callback picked();
+
+    height: 44px;
+    border-radius: Theme.radius-sm;
+    background: press.has_hover ? Theme.bg-card-hover : Theme.bg-input;
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover
+        : (root.selected ? Theme.accent-cyan : Theme.border-medium);
+
+    accessible-role: AccessibleRole.radio-button;
+    accessible-label: root.title;
+    accessible-description: root.detail + " " + press.said;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.picked(); }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        // The radio dot.
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: root.selected ? Theme.accent-cyan : Theme.border-medium;
+                background: Theme.bg-input;
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.accent-cyan;
+                    visible: root.selected;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                overflow: elide;
+            }
+            Text {
+                text: root.detail;
+                font-size: 10px;
+                color: Theme.text-secondary;
+                overflow: elide;
+            }
+        }
+    }
+
+    press := KitPress {
+        hint: root.hint;
+        takes_click: true;
+        pressed => { root.picked(); }
+    }
+}
+
+// One on/off row: a title, a line of explanation and a switch on the right. The whole row
+// is the target, which suits touch screens. Tab reaches it, Space or Enter flips it.
+component PreferenceSwitch inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    // The tooltip: a sentence on what the switch does and when it takes effect.
+    in property <string> hint;
+    in property <bool> checked;
+    // `false` greys the switch out and ignores clicks and keys; `reason` says why.
+    in property <bool> enabled: true;
+    // Why it is greyed out, one sentence with its full stop.
+    in property <string> reason;
+    // `toggled(on)` carries the value the switch would have after the flip; the caller
+    // writes the switch's state and raises the change that stores and applies it.
+    callback toggled(bool);
+
+    // 40px for a one-line detail; taller when the detail wraps.
+    height: max(40px, text_col.preferred-height + 12px);
+    opacity: root.enabled ? 1.0 : 0.5;
+    border-radius: Theme.radius-sm;
+    background: press.has_hover ? Theme.bg-card-hover : transparent;
+    border-width: press.held ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+
+    accessible-role: AccessibleRole.checkbox;
+    accessible-label: root.title;
+    accessible-description: root.detail + " " + press.said;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.enabled {
+            root.toggled(!root.checked);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 12px;
+
+        text_col := VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                overflow: elide;
+            }
+            Text {
+                text: root.detail;
+                font-size: 10px;
+                color: Theme.text-secondary;
+                // A long explanation wraps and the row grows, instead of ending in "...".
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 36px;
+                height: 20px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent-cyan : Theme.border-medium;
+                background: root.checked ? Theme.accent-cyan : Theme.bg-input;
+
+                Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: root.checked ? Theme.toggle-knob : Theme.text-secondary;
+                    x: root.checked ? parent.width - self.width - 3px : 3px;
+                    y: (parent.height - self.height) / 2;
+                    animate x { duration: 120ms; }
+                }
+            }
+        }
+    }
+
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.toggled(!root.checked); }
+    }
+}
+
+// The standard button with a tooltip; the standard button has no tooltip of its own.
+component TipButton inherits Rectangle {
+    in property <string> text;
+    // One plain sentence: what the button does. Shown as the tooltip and read after the label.
+    in property <string> hint;
+    in property <bool> primary: false;
+    callback clicked();
+
+    min-width: tip_button.min-width;
+    min-height: tip_button.min-height;
+    preferred-width: tip_button.preferred-width;
+    preferred-height: tip_button.preferred-height;
+
+    tip_button := Button {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        primary: root.primary;
+        accessible-label: root.text;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// The browser's Preferences dialog (Edit > Preferences..., Ctrl+,), a port of the desktop's
+// (`apps/pleochroma-cut/ui/components/preferences_dialog.slint`) built from the browser's
+// own components: the desktop's titles, section headings, switch titles and hints
+// wherever the browser has the setting. A section the browser has no setting for is not
+// drawn. The Interface section comes first; the Appearance section with Interface Scale
+// and the High Contrast switch follows it; the Larger Handles and Snap switches are under
+// Direct Manipulation; the Faceting Machine section follows it, always shown as on the
+// desktop.
+//
+// Every choice applies and is stored at once (the settings payload in `app/persist.rs`),
+// so the only button is Done. Closing by Done, a click outside the card or Escape all go
+// through `close()`, which raises `preferences_closed` for a waiting lesson step.
+// Mounted by `app.slint` while `PreferencesModel.dialog-open`; it works without a design.
+export component PreferencesDialog inherits Rectangle {
+    // The dialog is mounted only while `PreferencesModel.dialog-open`: the page re-reads the
+    // stored Faceting Machine each time it opens.
+    init => { PreferencesModel.dialog-open-changed(); }
+
+    background: Theme.overlay-backdrop;
+
+    // Every close route calls this one function, so a lesson step waiting for
+    // `preferences_closed` hears every way the dialog closed.
+    function close() {
+        PreferencesModel.dialog-open = false;
+        GuideModel.event("preferences_closed");
+    }
+
+    // The backdrop: a click outside the card closes the dialog.
+    TouchArea {
+        clicked => { close(); }
+    }
+
+    // Escape closes; every other key is swallowed so it cannot reach the global shortcuts
+    // underneath, and Tab passes through to the switch and the Done button.
+    FocusScope {
+        // Lies over the backdrop: a press must reach its TouchArea at the first click.
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                close();
+                return accept;
+            } else if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            accept
+        }
+    }
+
+    Rectangle {
+        width: min(480px, parent.width - 40px);
+        height: min(600px, parent.height - 40px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.bg-card;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-medium;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.toast-shadow;
+        clip: true;
+
+        // Clicks inside the card do not reach the backdrop.
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            Text {
+                text: "Preferences";
+                font-size: 14px;
+                font-weight: 700;
+                color: Theme.text-primary;
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 14px;
+                    // The scroll bar is drawn over the right edge of the content: keep
+                    // the switches clear of it.
+                    padding-right: 14px;
+
+                    // --- Interface ---------------------------------------------------
+                    VerticalLayout {
+                        spacing: 6px;
+                        SectionHeading { text: "Interface"; }
+                        // The same setting as the header's Simple | Advanced pill
+                        // (`PreferencesModel.simple-mode`), so the two stay in step.
+                        ModeChoice {
+                            title: "Simple";
+                            detail: "Simple shows the controls most designs need.";
+                            hint: "Hide the controls most designs never touch. Nothing is lost: a hidden setting keeps its value and still applies, and you can switch back at any time.";
+                            selected: PreferencesModel.simple-mode;
+                            picked => {
+                                if !PreferencesModel.simple-mode {
+                                    PreferencesModel.simple-mode-picked(true);
+                                }
+                            }
+                        }
+                        ModeChoice {
+                            title: "Advanced";
+                            detail: "Advanced shows every control.";
+                            hint: "Show every control, including the tuning of the solver, the render and the material.";
+                            selected: !PreferencesModel.simple-mode;
+                            picked => {
+                                if PreferencesModel.simple-mode {
+                                    PreferencesModel.simple-mode-picked(false);
+                                }
+                            }
+                        }
+                    }
+
+                    // --- Appearance --------------------------------------------------
+                    VerticalLayout {
+                        spacing: 6px;
+                        SectionHeading { text: "Appearance"; }
+                        HorizontalLayout {
+                            height: 30px;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 12px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                Tooltip { TooltipText { text: @markdown("How large the whole page is drawn. Automatic follows your browser's zoom and your system's display scaling. The choice takes effect at once."); } }
+                                Text {
+                                    x: 0px;
+                                    y: (parent.height - self.height) / 2;
+                                    text: "Interface Scale";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    accessible-role: AccessibleRole.text;
+                                }
+                            }
+                            ComboBox {
+                                width: 150px;
+                                model: PreferencesModel.ui-scale-labels;
+                                current-index <=> PreferencesModel.ui-scale-index;
+                                accessible-label: "Interface Scale";
+                                accessible-description: "How large the whole page is drawn. Automatic follows your browser's zoom and your system's display scaling. The choice takes effect at once.";
+                                selected(val) => {
+                                    PreferencesModel.ui-scale-chosen(PreferencesModel.ui-scale-index);
+                                }
+                            }
+                        }
+                        // The desktop's High Contrast switch word for word. Rust stores the choice
+                        // and switches the kit `Theme`'s palette at once.
+                        PreferenceSwitch {
+                            title: "High Contrast";
+                            detail: "Near-black surfaces, white text and bright accents.";
+                            hint: "Draw the program with near-black surfaces, white text and bright accents, for easier reading. It takes effect at once. The standard controls keep their own subtle borders.";
+                            checked: PreferencesModel.high-contrast;
+                            toggled(on) => {
+                                PreferencesModel.high-contrast = on;
+                                PreferencesModel.high-contrast-changed(on);
+                            }
+                        }
+                    }
+
+                    // --- Direct manipulation ------------------------------------------
+                    VerticalLayout {
+                        spacing: 6px;
+                        SectionHeading { text: "Direct Manipulation"; }
+                        // The larger drag handles: Rust stores the choice and writes its scale
+                        // to `ManipulateModel.handle-scale`.
+                        PreferenceSwitch {
+                            title: "Larger Handles";
+                            detail: "Bigger drag handles, for touch screens and pens.";
+                            hint: "Make the drag handles on the 3D stone and their hit areas larger, so they are easy to grab with a finger or a pen.";
+                            checked: PreferencesModel.large-handles;
+                            toggled(on) => {
+                                PreferencesModel.large-handles = on;
+                                PreferencesModel.large-handles-changed(on);
+                            }
+                        }
+                        // The same setting as the Solid tab toolbar's Snap pill
+                        // (`ManipulateModel.snap-off`, inverted), so the two stay in step.
+                        PreferenceSwitch {
+                            title: "Snap Angle and Depth When Dragging";
+                            detail: "Same as the Snap button in the Solid tab's toolbar.";
+                            hint: "Snap the angle and depth handles while you drag them: 0.1 degree and 0.01 of depth, finer while you hold Shift, freely when this is off. The index handle always moves in whole teeth. It is the same switch as Snap in the Solid view.";
+                            checked: !ManipulateModel.snap-off;
+                            toggled(on) => {
+                                ManipulateModel.snap-off = !on;
+                                ManipulateModel.snap-toggled();
+                            }
+                        }
+                    }
+
+                    // --- Faceting Machine ----------------------------------------------
+                    // Shown always, as in the desktop dialog, which puts no condition around
+                    // it. The section draws its own "Faceting Machine" heading.
+                    FacetingMachineSection { }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                TipButton {
+                    text: "Done";
+                    hint: "Close the preferences. Every choice is already saved.";
+                    primary: true;
+                    clicked => { close(); }
+                }
+            }
+        }
+    }
+}

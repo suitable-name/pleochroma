@@ -3,6 +3,8 @@ import { Theme } from "theme.slint";
 import { TiltModel } from "metrics_model.slint";
 import { StaleBadge } from "stale_badge.slint";
 import { TiltChart } from "tilt_chart.slint";
+import { KitIconButton, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // A channel toggle pill.
 component ChannelToggle inherits Rectangle {
@@ -18,11 +20,14 @@ component ChannelToggle inherits Rectangle {
     width: row.preferred-width;
     border-radius: Theme.radius-sm;
     background: root.on ? root.surface : Theme.bg-input;
-    border-width: 1px;
-    border-color: root.on ? root.tint : Theme.border-medium;
-    TouchArea {
-        clicked => { root.toggled(); }
-    }
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.on ? root.tint : Theme.border-medium);
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-description: press.said;
+    accessible-action-default => { root.toggled(); }
     row := HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
@@ -40,6 +45,10 @@ component ChannelToggle inherits Rectangle {
             vertical-alignment: center;
         }
     }
+    press := KitPress {
+        hint: root.on ? "Hide this curve." : "Show this curve.";
+        pressed => { root.toggled(); }
+    }
 }
 
 // An axis pill (the sweep direction, or "All").
@@ -52,15 +61,19 @@ component AxisPill inherits Rectangle {
     height: 24px;
     width: label.preferred-width + 16px;
     border-radius: Theme.radius-sm;
-    background: root.on ? #a855f733 : Theme.bg-input;
-    border-width: 1px;
-    border-color: root.on ? Theme.accent-purple : Theme.border-medium;
+    background: root.on ? Theme.tint-purple : Theme.bg-input;
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.on ? Theme.accent-purple : Theme.border-medium);
     opacity: root.enabled ? 1.0 : 0.4;
-    TouchArea {
-        clicked => {
-            if root.enabled {
-                root.clicked();
-            }
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-enabled: root.enabled;
+    accessible-description: press.said;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
         }
     }
     label := Text {
@@ -70,6 +83,13 @@ component AxisPill inherits Rectangle {
         font-weight: 600;
         color: root.on ? Theme.accent-purple : Theme.text-muted;
         vertical-alignment: center;
+    }
+    press := KitPress {
+        enabled: root.enabled;
+        hint: "Choose the axis the stone is tilted about.";
+        reason: "The sweep has not finished yet.";
+        takes_click: true;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -82,16 +102,38 @@ component Badge inherits Rectangle {
     horizontal-stretch: 1;
     min-width: 0px;
     height: 52px;
-    background: #131b2e;
+    background: Theme.surface-chip;
     border-radius: Theme.radius-sm;
     border-width: 1px;
-    border-color: #1e293b;
+    border-color: Theme.chart-border;
     VerticalLayout {
         padding: 8px;
         alignment: center;
         spacing: 2px;
         Text { text: root.caption; font-size: 10px; font-weight: 600; color: Theme.text-muted; overflow: elide; }
         Text { text: root.value; font-size: 16px; font-weight: 700; color: root.tint; }
+    }
+}
+
+// The smallest tilt at which the stone windows (`TiltModel.tilt-to-window`).
+component TiltBadge inherits Rectangle {
+    horizontal-stretch: 1;
+    min-width: 0px;
+    min-height: 52px;
+    background: Theme.surface-chip;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.chart-border;
+    VerticalLayout {
+        padding: 8px;
+        alignment: center;
+        words := Text {
+            text: TiltModel.tilt-to-window;
+            font-size: 13px;
+            font-weight: 700;
+            color: Theme.accent-amber;
+            wrap: word-wrap;
+        }
     }
 }
 
@@ -110,7 +152,7 @@ export component TiltDialog inherits Rectangle {
     // "All": every azimuth of every visible channel at once, the others faded.
     in-out property <bool> show-all-axes: false;
 
-    property <bool> narrow: root.width < 640px;
+    property <bool> narrow: root.width < 760px;
     property <[string]> axis-labels: ["0° (length)", "45°", "90° (width)", "135°"];
     property <[string]> axis-short-labels: ["0°", "45°", "90°", "135°"];
     property <string> selected-axis-label: root.axis-labels[root.selected-axis-index];
@@ -128,6 +170,8 @@ export component TiltDialog inherits Rectangle {
 
     // Escape closes; every other key is swallowed so it cannot reach the global shortcuts.
     FocusScope {
+        // Lies over the backdrop: a press must reach its TouchArea at the first click.
+        focus-on-click: false;
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape {
@@ -165,7 +209,7 @@ export component TiltDialog inherits Rectangle {
                 Text {
                     horizontal-stretch: 1;
                     min-width: 0px;
-                    text: "Tilt Performance Curve Analysis";
+                    text: "Tilt Performance";
                     // Wraps on a phone-width dialog: on one line it pushed the close
                     // button out of the card.
                     wrap: word-wrap;
@@ -174,24 +218,11 @@ export component TiltDialog inherits Rectangle {
                     color: Theme.text-primary;
                     vertical-alignment: center;
                 }
-                Rectangle {
-                    width: 26px;
-                    height: 26px;
-                    border-radius: 13px;
-                    background: close-touch.has-hover ? Theme.bg-elevated : transparent;
-                    accessible-role: button;
-                    accessible-label: "Close the Tilt Performance dialog";
-                    close-touch := TouchArea {
-                        clicked => { TiltModel.open = false; }
-                    }
-                    Tooltip { text: @markdown("Close (Esc)."); }
-                    Text {
-                        text: "\u{00d7}";
-                        font-size: 18px;
-                        color: Theme.text-muted;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                KitIconButton {
+                    d: KitIcons.close;
+                    label: "Close the Tilt Performance dialog";
+                    hint: "Close. Escape does the same.";
+                    clicked => { TiltModel.open = false; }
                 }
             }
 
@@ -201,6 +232,11 @@ export component TiltDialog inherits Rectangle {
                 content-width: self.visible-width;
                 VerticalLayout {
                     spacing: 10px;
+                    // Top-aligned, so spare height does not spread between the captions.
+                    alignment: start;
+                    // The scroll bar is drawn over the right edge of the content: keep the chart's
+                    // last degrees clear of it.
+                    padding-right: 14px;
 
                     Text {
                         text: "Analytical raytracing across -90° to +90° tilt away from table-up (1° step resolution) for " + TiltModel.material-name;
@@ -287,11 +323,14 @@ export component TiltDialog inherits Rectangle {
                             tint: Theme.accent-amber;
                         }
                         Badge {
-                            caption: "Extinction Shadow (0°, " + root.selected-axis-label + ")";
+                            caption: "Face-Up Extinction (0°, " + root.selected-axis-label + ")";
                             value: root.ready ? Math.round(root.active-extinction-values[90]) + "%" : "…";
-                            tint: #ef4444;
+                            tint: Theme.chart-extinction;
                         }
+                        if !root.narrow && TiltModel.tilt-to-window != "": TiltBadge {}
                     }
+                    // On a phone-width dialog three badges fill the row.
+                    if root.narrow && TiltModel.tilt-to-window != "": TiltBadge {}
 
                     // Optical channels. On a phone-width dialog the caption sits on its own line.
                     if root.narrow: Text {
@@ -310,26 +349,26 @@ export component TiltDialog inherits Rectangle {
                             vertical-alignment: center;
                         }
                         ChannelToggle {
-                            text: root.narrow ? "Brilliance" : "Brilliance % (Light Return)";
+                            text: root.narrow ? "Brilliance" : "Brilliance % (Light Returned)";
                             compact: root.narrow;
                             tint: Theme.accent-cyan;
-                            surface: #0284c733;
+                            surface: Theme.tint-cyan;
                             on: root.show-brilliance;
                             toggled => { root.show-brilliance = !root.show-brilliance; }
                         }
                         ChannelToggle {
-                            text: root.narrow ? "Windowing" : "Windowing % (TIR Leakage)";
+                            text: root.narrow ? "Windowing" : "Windowing % (See-Through Area)";
                             compact: root.narrow;
                             tint: Theme.accent-amber;
-                            surface: #d9770633;
+                            surface: Theme.tint-amber;
                             on: root.show-windowing;
                             toggled => { root.show-windowing = !root.show-windowing; }
                         }
                         ChannelToggle {
-                            text: root.narrow ? "Extinction" : "Extinction % (Shadows)";
+                            text: root.narrow ? "Extinction" : "Extinction % (Dark Area)";
                             compact: root.narrow;
-                            tint: #ef4444;
-                            surface: #b91c1c33;
+                            tint: Theme.chart-extinction;
+                            surface: Theme.tint-red;
                             on: root.show-extinction;
                             toggled => { root.show-extinction = !root.show-extinction; }
                         }

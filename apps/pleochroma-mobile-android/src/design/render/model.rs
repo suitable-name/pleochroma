@@ -130,6 +130,7 @@ fn push_details(model: &RenderModel<'_>, state: &AppState, status: &RenderStatus
             .render
             .session_cpu_only(engine)
             .then_some(engine_name(engine)),
+        state.render.ray_approximation_notice(),
     );
     model.set_details_lines(lines.join("\n").into());
 }

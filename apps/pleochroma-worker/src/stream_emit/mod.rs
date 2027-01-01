@@ -8,14 +8,12 @@
 //! and drives the actual `Read + Write` stream; see its own doc comment and `serve`'s
 //! module docs for the full architecture.
 
-use std::{
-    io::{Read, Write},
-    time::Duration,
-};
+use std::time::Duration;
 
 mod contribution;
 mod downsample;
 mod emitter;
+mod final_encoder;
 mod producer;
 mod sizing;
 #[cfg(test)]
@@ -23,8 +21,12 @@ mod tests;
 mod tracer;
 
 pub use contribution::{Awaited, ContributionSlot, DEFAULT_CONTRIBUTION_WAIT};
-pub use emitter::{RawPoll, poll_raw_client_message, run_stream, run_stream_with};
+#[cfg(test)]
+pub use emitter::run_stream_with;
+pub use emitter::{RawPoll, poll_raw_client_message, run_stream, run_stream_timed};
+pub use final_encoder::{FinalEncoder, Tonemap};
 pub use producer::{Output, ProducerOutcome, ProducerSink, local_tracer};
+pub use sizing::{BatchRamp, TARGET_SUBBATCH};
 pub use tracer::trace_range;
 
 /// What [`run_stream_with`] streams: the request, the negotiated payload encoding, what
@@ -51,8 +53,11 @@ pub struct StreamSpec<'a> {
     /// (see `emitter::run_stream_loop`); the coordinator job's producer thread waits on
     /// it once its own lanes finish (see `crate::coordinator::job::producer`).
     pub contribution: Option<&'a ContributionSlot>,
-    /// How long the producer may go without adding a sample before the emitter fails the
-    /// request with `error_codes::PRODUCER_STALLED` (see `emitter::run_stream_loop`).
+    /// How long the producer may go without adding a sample or finishing an image row (the
+    /// rows a CPU sub-batch counts, see `Progress::rows_done`) before the emitter fails the
+    /// request with `error_codes::PRODUCER_STALLED` (see `emitter::run_stream_loop`). The same
+    /// window bounds the wait for a producer to stop after a `CANCEL`, a close or a transport
+    /// error: one that has not stopped by then is detached, not joined.
     ///
     /// `None` for a coordinator job, which legitimately waits in its viewer's FIFO or for
     /// a joined worker with no sample landing; `Some` for a request served directly by
@@ -60,6 +65,14 @@ pub struct StreamSpec<'a> {
     /// that stops advancing is wedged -- and the emitter's own `PROGRESS` heartbeat would
     /// otherwise keep the client's silence-based liveness deadline satisfied forever.
     pub stall_timeout: Option<Duration>,
+    /// The producer ends the request with [`ProducerOutcome::Complete`]'s `final_total` (the
+    /// coordinator's merge of its chunks, which every coordinator job supplies). The emitter then
+    /// keeps no running total for the `FinalOnly` frame or the `FINAL_IMAGE`, which are built
+    /// from `final_total`: no frame of memory and no fold per tick. A producer that ends without
+    /// one fails the request. `false` for a request traced locally.
+    pub final_total_supplied: bool,
+    /// The 8-bit conversion of a `FINAL_IMAGE` ([`Output::FinalImage`]); `None` is [`Tonemap`].
+    pub final_encoder: Option<&'a dyn FinalEncoder>,
 }
 
 /// The stall window a directly served request gets: `StreamSpec::stall_timeout` for a
@@ -112,61 +125,31 @@ pub const FRAME_REMAINDER_TIMEOUT: Duration = Duration::from_secs(5);
 /// delayed by this.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
-/// True if `e` is a stream-level timeout on this crate's transports (a raw `TcpStream`, or
-/// TLS via `rustls::StreamOwned`).
+pub use crate::blocks::deadline_stream::TimeoutRead;
+/// Ends the TCP connection under a stream, in both directions, when it drops.
 ///
-/// Both `emitter::poll_for_client_message` and `crate::serve::tilt::poll_for_cancel` use
-/// this to tell "nothing pending yet" from a genuine protocol error.
-///
-/// A raw socket's timeout elapsing surfaces as [`std::io::ErrorKind::WouldBlock`] or
-/// [`std::io::ErrorKind::TimedOut`] depending on platform.
-/// [`std::io::ErrorKind::WriteZero`] is a third, non-obvious member once TLS is
-/// involved: `rustls`'s `Stream::read`/`write` drive `complete_io()` internally, and a
-/// single call can require both a socket read and write under the hood. When that
-/// inner I/O times out, rustls reports `WriteZero` instead of propagating the original
-/// `WouldBlock`/`TimedOut` -- without treating it the same, a merely-slow-but-alive
-/// peer's poll could be misclassified as a fatal protocol error.
-#[must_use]
-pub fn is_stream_timeout(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock
-            | std::io::ErrorKind::TimedOut
-            | std::io::ErrorKind::WriteZero
-    )
-}
+/// The emitter's socket watcher (`emitter::watch`) holds a second handle on the socket while it
+/// waits in `peek`, so dropping the stream alone does not close the connection: the operating
+/// system sends the `FIN` only when the last handle goes, and a parked watcher goes at the peer's
+/// next byte. The one request loop (`serve_requests`, which the viewer connection and the
+/// `join`ed worker's session both run) holds one of these, so a connection the worker ends (the
+/// peer closed, an error, the idle bound, a stop) gives the peer its end of stream at once. A
+/// stream without a socket (a test double) makes it a no-op.
+#[must_use = "dropping the guard closes the connection at once"]
+pub struct CloseOnDrop(Option<std::net::TcpStream>);
 
-/// A stream that can have a short read timeout applied, so [`run_stream`]'s emitter loop
-/// can poll for an incoming `CANCEL` without ever blocking longer than the timeout.
-///
-/// Implemented for the real transports (`TcpStream`, and `rustls::StreamOwned` wrapping
-/// one) by delegating to the underlying socket. A test double can implement this to
-/// toggle its own "exhausted input means `WouldBlock`, not EOF" behavior -- see
-/// `serve::tests::fixtures::DuplexHalf`.
-pub trait TimeoutRead {
-    /// # Errors
-    ///
-    /// Returns whatever the underlying transport's own timeout-setting call returns.
-    fn set_read_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()>;
-}
-
-impl TimeoutRead for std::net::TcpStream {
-    fn set_read_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
-        Self::set_read_timeout(self, duration)
+impl CloseOnDrop {
+    /// A guard over a second handle on the socket under `stream`.
+    pub fn of<S: TimeoutRead + ?Sized>(stream: &S) -> Self {
+        Self(stream.readiness_socket())
     }
 }
 
-impl<C, T: TimeoutRead + Read + Write> TimeoutRead for rustls::StreamOwned<C, T> {
-    fn set_read_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
-        self.sock.set_read_timeout(duration)
-    }
-}
-
-/// Mirrors `std::io::Read`/`Write`'s blanket impls for `&mut T`, so a test can drive
-/// `run_stream` through a `&mut` test double and still inspect it afterward.
-impl<T: TimeoutRead + ?Sized> TimeoutRead for &mut T {
-    fn set_read_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
-        (**self).set_read_timeout(duration)
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(socket) = self.0.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
@@ -192,13 +175,13 @@ enum LastTimeout {
 /// # Why this exists
 ///
 /// `run_stream`'s emitter calls [`emitter::poll_for_client_message`] every
-/// [`emitter::EMITTER_POLL`] (20ms), which calls `set_read_timeout` up to twice per
-/// call (once for the poll window, once more after the first byte of a message
-/// arrives). On an idle streaming connection (no `CANCEL`, no pipelined
-/// `RenderRequest` ever arriving) that would be ~100 setsockopt syscalls/s for no
-/// behavioral benefit, since the value being set is identical to what's already on the
-/// socket. [`Self::apply`] makes the second call a no-op whenever the requested value
-/// hasn't changed since the last one this cache actually applied.
+/// [`emitter::EMITTER_POLL`] (20ms), which calls `set_read_timeout` once for the poll
+/// window, and once more after the first byte of a message arrives. On an idle streaming
+/// connection (no `CANCEL`, no pipelined `RenderRequest` ever arriving) that would be ~50
+/// setsockopt syscalls/s for no behavioral benefit, since the value being set is
+/// identical to what's already on the socket. [`Self::apply`] makes every call after the
+/// first a no-op whenever the requested value hasn't changed since the last one this
+/// cache actually applied (pinned by `a_repeated_timeout_is_applied_once` in the tests).
 ///
 /// Owned by `run_stream` for the life of one request and passed by `&mut` into
 /// `poll_for_client_message`; a fresh cache per request means a new request never
@@ -240,37 +223,11 @@ impl TimeoutCache {
     }
 }
 
-/// A stream that can have a write timeout applied.
-///
-/// It lets [`run_stream`]'s emitter stop blocking on one `write()` after
-/// [`emitter::WRITE_TIMEOUT`]. The emitter writes payloads and polls for `CANCEL` in one
-/// loop, so a peer that stops reading would block it indefinitely. The timeout ends the
-/// connection instead, since a partly written length-prefixed frame cannot be abandoned
-/// without desyncing the peer. Implemented the same way as [`TimeoutRead`].
-pub trait TimeoutWrite {
-    /// # Errors
-    ///
-    /// Returns whatever the underlying transport's own timeout-setting call returns.
-    fn set_write_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()>;
-}
-
-impl TimeoutWrite for std::net::TcpStream {
-    fn set_write_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
-        Self::set_write_timeout(self, duration)
-    }
-}
-
-impl<C, T: TimeoutWrite + Read + Write> TimeoutWrite for rustls::StreamOwned<C, T> {
-    fn set_write_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
-        self.sock.set_write_timeout(duration)
-    }
-}
-
-impl<T: TimeoutWrite + ?Sized> TimeoutWrite for &mut T {
-    fn set_write_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
-        (**self).set_write_timeout(duration)
-    }
-}
+/// A stream that can have a write timeout applied. It lives with the deadline writes in
+/// [`crate::blocks::deadline_stream`], so the enrollment listener of a build without the
+/// worker writes its replies the same way; [`run_stream`]'s emitter uses it for its streaming
+/// write bound ([`crate::serve::ConnectionTimeouts::stream_write`]).
+pub use crate::blocks::deadline_stream::TimeoutWrite;
 
 /// How [`run_stream`] ended, so the caller knows what (if anything) is still to be written.
 ///

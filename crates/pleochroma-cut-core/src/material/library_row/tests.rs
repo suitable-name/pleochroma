@@ -139,7 +139,7 @@ fn a_stored_dispersion_model_builds_the_curve_and_a_bad_one_takes_the_plain_path
 }
 
 #[test]
-fn a_physics_recipe_renders_from_its_bands_and_a_fantasy_colour_does_not() {
+fn a_physics_recipe_renders_from_its_bands_and_a_fantasy_color_does_not() {
     let mode = ColorMode::physics(ruby(), [0.4, 0.9, 1.8]);
     let json = mode.try_to_json().expect("serialises");
     let physics = LibraryMaterial {
@@ -332,7 +332,7 @@ fn the_optic_sign_rule_picks_the_character_and_rejects_unusable_deltas() {
 }
 
 #[test]
-fn the_snapshot_carries_a_stored_model_and_a_recipe_with_its_fallback_colour() {
+fn the_snapshot_carries_a_stored_model_and_a_recipe_with_its_fallback_color() {
     let model = DispersionModel::Cauchy {
         a: 1.7,
         b: 0.006,
@@ -361,7 +361,7 @@ fn the_snapshot_carries_a_stored_model_and_a_recipe_with_its_fallback_colour() {
     assert_eq!(Some(dto.fallback_rgb), snapshot.absorption_rgb);
     assert_eq!(ColorMode::from_json(&dto.recipe_json), Some(mode));
 
-    // A fantasy colour (a payload with no recipe) writes no recipe at all.
+    // A fantasy color (a payload with no recipe) writes no recipe at all.
     let fantasy_json = ColorMode::fantasy([0.4, 0.9, 1.8])
         .try_to_json()
         .expect("serialises");
@@ -370,6 +370,35 @@ fn the_snapshot_carries_a_stored_model_and_a_recipe_with_its_fallback_colour() {
         ..plain("Ruby")
     };
     assert!(fantasy.snapshot().color_recipe.is_none());
+}
+
+/// A color recipe that cannot be written as the file's DTO is not dropped from the
+/// snapshot: `try_snapshot` returns the typed error naming the field. A stored text reads back
+/// finite, so the mode of the failing case is handed in directly (the one path `try_snapshot`
+/// also takes); a sound recipe still gives its snapshot.
+#[test]
+fn a_recipe_that_cannot_build_its_dto_is_an_error_of_the_snapshot_not_a_dropped_color() {
+    let mut recipe = ruby();
+    recipe.strength = f64::NAN;
+    let broken = ColorMode::physics(recipe, [0.0; 3]);
+    let row = plain("Ruby");
+    assert_eq!(
+        row.snapshot_of(Some(broken)).err(),
+        Some(ColorModeError::NonFinite {
+            field: "last_recipe.strength"
+        })
+    );
+
+    let sound_json = ColorMode::physics(ruby(), [0.4, 0.9, 1.8])
+        .try_to_json()
+        .expect("serialises");
+    let sound = LibraryMaterial {
+        color_recipe_json: Some(&sound_json),
+        ..plain("Ruby")
+    };
+    let snapshot = sound.try_snapshot().expect("a sound recipe snapshots");
+    assert!(snapshot.color_recipe.is_some());
+    assert!(row.try_snapshot().is_ok(), "a row with no recipe snapshots");
 }
 
 #[test]
@@ -399,7 +428,7 @@ fn band_rows_round_trip_through_their_json_and_bad_text_is_none() {
 }
 
 #[test]
-fn a_row_with_bands_is_coloured_by_them_and_without_bands_by_the_triple() {
+fn a_row_with_bands_is_colored_by_them_and_without_bands_by_the_triple() {
     let json = absorption_bands_to_json(&BANDS).expect("rows serialise");
     let banded = LibraryMaterial {
         absorption_rgb: [0.2, 0.4, 0.6],
@@ -688,8 +717,38 @@ fn a_non_finite_orientation_angle_is_not_written_to_the_snapshot() {
     assert_eq!(row.snapshot().default_orientation(), (None, None, None));
 }
 
-/// The writer of the isotropic band list leaves out the rows its reader would refuse, so the list
-/// it writes reads back whole.
+/// The open path reads a file whose default orientation holds a number that is not finite
+/// as a file without an orientation (as a row does), while a finite pair bakes the axis in.
+#[test]
+fn a_file_with_a_non_finite_orientation_angle_opens_without_an_orientation() {
+    let row = LibraryMaterial {
+        birefringence: 0.02,
+        ..plain("Axis")
+    };
+    let none = gem_material_from_custom_snapshot("Axis", &row.snapshot());
+    let broken = row
+        .snapshot()
+        .with_default_orientation(Some(f32::NAN), Some(45.0), None);
+    assert_eq!(gem_material_from_custom_snapshot("Axis", &broken), none);
+    let broken_second =
+        row.snapshot()
+            .with_default_orientation(Some(30.0), Some(45.0), Some(f32::INFINITY));
+    let set = row
+        .snapshot()
+        .with_default_orientation(Some(30.0), Some(45.0), None);
+    assert_ne!(
+        gem_material_from_custom_snapshot("Axis", &set),
+        none,
+        "a finite pair reaches the material, so the comparison above can fail"
+    );
+    assert_eq!(
+        gem_material_from_custom_snapshot("Axis", &broken_second),
+        gem_material_from_custom_snapshot("Axis", &set)
+    );
+}
+
+/// The writer of the isotropic band list leaves out the rows its reader would refuse, so
+/// the list it writes reads back whole.
 #[test]
 fn the_band_writer_leaves_out_unusable_rows() {
     let rows = [
@@ -701,6 +760,30 @@ fn the_band_writer_leaves_out_unusable_rows() {
     let json = absorption_bands_to_json(&rows).expect("two rows are usable");
     assert_eq!(absorption_bands_from_json(&json), Some(BANDS.to_vec()));
     assert_eq!(absorption_bands_to_json(&[[500.0, 45.0, 0.0]]), None);
+}
+
+/// The explicit clear ray row is the one zero-amplitude row a reader
+/// and a writer accept, and it becomes a zero-absorption band; any other row of amplitude zero
+/// is still unusable.
+#[test]
+fn the_explicit_clear_ray_row_is_usable_and_other_zero_rows_are_not() {
+    use super::super::pattern::{bands_from_rows, rows_from_bands, usable_row};
+    use pleochroma::optics::{
+        absorption::{CLEAR_RAY_ROW, clear_ray_band},
+        materials::GemMaterial,
+    };
+    assert!(usable_row(&CLEAR_RAY_ROW));
+    assert!(!usable_row(&[500.0, 45.0, 0.0]));
+    assert!(!usable_row(&[CLEAR_RAY_ROW[0], CLEAR_RAY_ROW[1], -1.0e-6]));
+    assert_eq!(bands_from_rows(&[CLEAR_RAY_ROW]), vec![clear_ray_band()]);
+    assert_eq!(rows_from_bands(&[clear_ray_band()]), vec![CLEAR_RAY_ROW]);
+    let rows = vec![[460.0, 45.0, 0.25], CLEAR_RAY_ROW];
+    let json = absorption_bands_to_json(&rows).expect("both rows are usable");
+    assert_eq!(absorption_bands_from_json(&json), Some(rows));
+    // The material builder follows the same rule.
+    let material = GemMaterial::new_custom("probe", 1.76, 0.0, 0.0, [0.0, 0.0, 0.0])
+        .with_body_color_bands(&[CLEAR_RAY_ROW, [500.0, 45.0, 0.0]], 3.5);
+    assert_eq!(material.absorption.o_ray, vec![clear_ray_band()]);
 }
 
 mod file_agreement;

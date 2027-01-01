@@ -11,7 +11,7 @@ use super::{
     },
     tests_common::TEST_PIECE_CAP,
     tests_dp::grid_with_cells,
-    tree::{StoneFitter, layout_from_tree_shaped},
+    tree::layout_from_tree_shaped,
     uniform::shaped_uniform_layouts,
 };
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
         plan, plan_rough, plan_with_piece_cap,
         rank::{best_layout_valued, most_used_design},
         tests::{Lcg, box_design, random_designs, settings_with},
-        tree::{Bar, Leaf, Slab, Tree, assignment_axes, orient_of_pose},
+        tree::{Bar, Leaf, Slab, Tree},
         uniform::UNIFORM_MAX_STONES,
     },
     yield_metrics::carat_weight,
@@ -305,6 +305,8 @@ fn shaped_uniform_layouts_keep_the_extent_and_match_stones_to_pieces() {
     }
 }
 
+/// Whole shaped plans keep stones and pieces in step with right-handed poses; the property
+/// does not depend on the resolution, so they run on a small table.
 #[test]
 fn shaped_plans_keep_stones_and_pieces_in_step_and_poses_right_handed() {
     let designs = random_designs(&mut Lcg(11), 5);
@@ -661,6 +663,46 @@ fn the_plain_path_merges_exact_single_fits() {
     }
 }
 
+/// A cancel that arrives inside one layout's refinement (not between layouts) makes the
+/// plan return `None` at once: no further event is asked for.
+///
+/// `Refine` is reported before every boundary of a layout's refinement, so
+/// a plan sends several per layout (more than three here); `PlanProgress::Refine` documents that
+/// a callback must be cheap.
+#[test]
+fn a_cancel_inside_a_layouts_refinement_ends_the_shaped_plan() {
+    let designs = random_designs(&mut Lcg(8), 3);
+    let settings = settings_with(2, 0.3, 0.2, 0.5);
+    let model = super::tests::corner_cut_model();
+    let hulls = Vec::new();
+    let input = PlanInput {
+        model: &model,
+        settings: &settings,
+        designs: &designs,
+        hulls: &hulls,
+    };
+
+    let mut all = 0;
+    let planned = plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |event| {
+        all += usize::from(matches!(event, PlanProgress::Refine));
+        true
+    });
+    assert!(planned.is_some_and(|layouts| !layouts.is_empty()));
+    // Event 1 is the check before the first layout, events 2 and 3 are inside its refinement.
+    assert!(all > 3, "the refinement polls too rarely: {all} events");
+
+    let mut seen = 0;
+    let cancelled = plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |event| {
+        if matches!(event, PlanProgress::Refine) {
+            seen += 1;
+            return seen < 3;
+        }
+        true
+    });
+    assert!(cancelled.is_none(), "a cancel inside a refinement is lost");
+    assert_eq!(seen, 3, "the plan went on asking after the cancel");
+}
+
 #[test]
 fn an_invalid_model_is_an_empty_result_and_not_a_cancel() {
     let designs = random_designs(&mut Lcg(4), 3);
@@ -693,95 +735,4 @@ fn an_invalid_model_is_an_empty_result_and_not_a_cancel() {
         };
         assert_eq!(plan(&input, &mut |_| true), Some(Vec::new()));
     }
-}
-
-#[test]
-fn the_pose_maps_the_design_box_onto_the_stone_size_for_every_assignment() {
-    let settings = settings_with(1, 0.3, 0.2, 0.5);
-    let piece = [12.0, 9.0, 15.0];
-    let model = RoughModel::new(
-        RoughBase::Block {
-            x_mm: piece[0],
-            y_mm: piece[1],
-            z_mm: piece[2],
-        },
-        Vec::new(),
-    );
-    let ctx = ShapedCtx::new(&model, &settings).expect("ctx");
-    // A design with three different dimensions, so a swapped axis shows.
-    let pool = [CandidateDesign {
-        entry_id: 5,
-        width: 2.0,
-        length: 3.0,
-        height: 1.5,
-        volume: 6.0,
-        orientation: None,
-    }];
-    // The hull frame: x is the width, y the height, z the length.
-    let half = [1.0, 0.75, 1.5];
-    let mut fitter = StoneFitter::new(&settings, &pool, &ctx.non_box);
-    let mut sizes = Vec::new();
-    for orient in 0..ASSIGNMENTS.len() {
-        let leaf = Leaf {
-            len: piece[2],
-            design: 0,
-            orient,
-        };
-        let stone = fitter.fit([0.0; 3], piece, &leaf).expect("the stone fits");
-        assert_pose_right_handed(stone.pose.axes);
-
-        let mut lo = [f64::INFINITY; 3];
-        let mut hi = [f64::NEG_INFINITY; 3];
-        for corner in 0..8 {
-            let sign = |bit: usize| if corner & bit == 0 { -1.0 } else { 1.0 };
-            let v = [sign(1) * half[0], sign(2) * half[1], sign(4) * half[2]];
-            for k in 0..3 {
-                let offset = (0..3).map(|j| v[j] * stone.pose.axes[j][k]).sum::<f64>();
-                let p = stone
-                    .pose
-                    .mm_per_unit
-                    .mul_add(offset, stone.pose.center_mm[k]);
-                lo[k] = lo[k].min(p);
-                hi[k] = hi[k].max(p);
-            }
-        }
-        for k in 0..3 {
-            assert!(
-                (hi[k] - lo[k] - stone.stone_size_mm[k]).abs() < 1e-9,
-                "assignment {orient}, axis {k}: posed box {} vs stone size {}",
-                hi[k] - lo[k],
-                stone.stone_size_mm[k]
-            );
-            assert!(
-                (hi[k].midpoint(lo[k]) - stone.pose.center_mm[k]).abs() < 1e-9,
-                "assignment {orient}, axis {k}: posed box is off its center"
-            );
-        }
-        sizes.push(stone.stone_size_mm);
-    }
-    // The assignments really differ: no two of them give the same box.
-    for (i, a) in sizes.iter().enumerate() {
-        for b in &sizes[i + 1..] {
-            assert!(a.iter().zip(b).any(|(x, y)| (x - y).abs() > 1e-6));
-        }
-    }
-}
-
-#[test]
-fn the_pose_of_a_placed_stone_reads_back_as_its_assignment() {
-    for (index, assignment) in ASSIGNMENTS.iter().enumerate() {
-        let pose = StonePose {
-            center_mm: [0.0; 3],
-            axes: assignment_axes(assignment),
-            mm_per_unit: 1.0,
-        };
-        assert_pose_right_handed(pose.axes);
-        assert_eq!(orient_of_pose(&pose), Some(index));
-    }
-    let tilted = StonePose {
-        center_mm: [0.0; 3],
-        axes: [[0.6, 0.8, 0.0], [-0.8, 0.6, 0.0], [0.0, 0.0, 1.0]],
-        mm_per_unit: 1.0,
-    };
-    assert_eq!(orient_of_pose(&tilted), None);
 }

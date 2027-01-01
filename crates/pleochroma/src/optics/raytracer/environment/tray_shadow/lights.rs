@@ -108,33 +108,53 @@ impl LightTable {
     }
 }
 
-/// Elevation over the horizon, in radians, of the lowest discrete light that casts a shadow for
-/// this lighting: the key, fill and ring lights of the studio rig, or the sun's key light. `None`
-/// for lighting with no discrete light (its shadows are soft and the map keeps its minimum
-/// extent).
-pub(super) fn lowest_light_pitch(preset: LightingPreset, yaw: f32, pitch: f32) -> Option<f32> {
+/// The unit directions toward every discrete light that casts a shadow for this lighting: the
+/// key, fill and ring lights of the studio rig, or the sun's key light. Empty for lighting with
+/// no discrete light (its shadows are soft and the map keeps its minimum extent).
+pub(super) fn shadow_light_dirs(preset: LightingPreset, yaw: f32, pitch: f32) -> Vec<Vec3> {
     let rig = StudioRig::new(yaw, pitch);
-    let elevation = |dir: Vec3| dir.y.clamp(-1.0, 1.0).asin();
     match preset.model() {
-        LightingModel::Studio | LightingModel::LightTent => Some(
-            rig.ring_dirs
-                .iter()
-                .chain([&rig.key_dir, &rig.fill_dir])
-                .map(|&dir| elevation(dir))
-                .fold(f32::INFINITY, f32::min),
-        ),
-        LightingModel::DaylightSun => Some(elevation(rig.key_dir)),
-        _ => None,
+        LightingModel::Studio | LightingModel::LightTent => rig
+            .ring_dirs
+            .iter()
+            .copied()
+            .chain([rig.key_dir, rig.fill_dir])
+            .collect(),
+        LightingModel::DaylightSun => vec![rig.key_dir],
+        _ => Vec::new(),
     }
 }
 
 /// `1 - cos(r)` of the cell cone's half-angle `r = sqrt(omega / pi)`, evaluated as
 /// `2 sin²(r / 2)` in double precision and rounded once to the sampler's f32 format.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the cone angle is deliberately rounded to f32"
-)]
+///
+/// The cone angle is deliberately rounded to f32.
 fn cell_cone_one_minus_cos(omega: f64) -> f32 {
     let half_sine = (0.5 * (omega / PI).sqrt()).sin();
-    (2.0 * half_sine * half_sine) as f32
+    crate::cast::f64_to_f32(2.0 * half_sine * half_sine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LightTable, LightingPreset};
+
+    /// The fused accumulation of `LightTable::new` (the sites stay fused because
+    /// `mul_add` rounds once, on every target, so the bits are the same everywhere and never
+    /// less accurate than `a * b + c`) builds a proper inverse CDF: it
+    /// never decreases and ends at exactly one, the gather total weights by the cosine to the
+    /// tray and so never exceeds the emission total, and one cell exists per hemisphere sample.
+    #[test]
+    fn the_fused_light_table_has_a_monotone_cdf_ending_at_one() {
+        for preset in [LightingPreset::IsoHemisphere, LightingPreset::DaylightDome] {
+            let gather = LightTable::gather(preset, 0.3, 0.6);
+            let emission = LightTable::emission(preset, 0.3, 0.6);
+            assert!(gather.total > 0.0 && emission.total > 0.0, "{preset:?}");
+            assert!(gather.total <= emission.total, "{preset:?}");
+            for table in [&gather, &emission] {
+                assert_eq!(table.cdf.len(), table.dirs.len(), "{preset:?}");
+                assert!(table.cdf.windows(2).all(|w| w[0] <= w[1]), "{preset:?}");
+                assert_eq!(table.cdf.last().copied(), Some(1.0), "{preset:?}");
+            }
+        }
+    }
 }

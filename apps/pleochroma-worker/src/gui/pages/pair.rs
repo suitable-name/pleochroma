@@ -1,13 +1,17 @@
 //! The pairing dialog's driver: makes a one-time code, shows it, waits for the claim.
 //!
-//! The Slint side (`ui/pair_dialog.slint`, `PairDialog` and the `PairState` global) only
-//! draws; every rule lives here:
+//! The Slint side (`ui/pair_dialog.slint`, `PairState`) only draws. The decisions (which
+//! answer is current, when a code is cancelled, refreshed, paused or given up) are made by the
+//! pure state machine in `pair/machine.rs`; this file turns what happens into events, runs the
+//! actions the machine returns and keeps the secrets:
 //!
 //! - **The code shows at once** with a default name ("Phone 1"). The name the owner types on
 //!   the paired screen is applied to the device afterwards (`rename`), it is never part of the
 //!   code, so the code does not change while the camera is aimed at it.
-//! - **Cancel on close.** Closing the dialog, switching tabs, refreshing and pairing all
-//!   cancel the code that was live, so no old code stays valid.
+//! - **Cancel on close.** Closing the dialog, switching tabs, refreshing, pairing and quitting
+//!   the program all cancel the code that was live, so no earlier code stays valid. The cancel
+//!   goes to the coordinator that issued the code, never to the one that is shown when the
+//!   answer arrives (see [`shutdown`] for the quit).
 //! - **Refresh only while the dialog has the focus**, and at most five times in a row; then
 //!   the dialog says "Code paused" and waits for a click. A code that runs out while the
 //!   window is in the background shows "Code expired" and is replaced when the owner returns.
@@ -17,36 +21,67 @@
 //! - **Paired from <address>.** The claim carries only the code, never a name, so the screen
 //!   shows the address that claimed it and keeps "Not my device — remove access" one click
 //!   away (`revoke`).
+//! - **An answer names its target.** Every answer of a helper thread carries the device (or
+//!   the code) and the coordinator it was asked about; it is shown only while that is still
+//!   what the dialog shows, and dropped otherwise.
+//! - **Nothing slow runs on the UI thread.** The device list, the coordinator's name, the
+//!   adapter scan and the pending codes are read on helper threads and come back as messages.
 //!
 //! A token or a pairing link is never logged, never put in a window title and never has a
 //! `Debug` output here: no type in this file derives `Debug`, the link is held in a wiping
 //! string, and the computer tab shows the link with its code masked.
+//!
+//! What is wiped, and what is not. Wiped when it is no longer needed: the code and the link
+//! of the answer (`IssuedToken` wipes both on drop; `take_secrets` hands them over and the
+//! code is wiped at once) and the link this dialog keeps while the code is live (`LiveCode`).
+//!
+//! `LiveCode` asks the clipboard thread to clear a copied link. The thread's
+//! `ClipboardHolder` compares the current clipboard text with the retained secret
+//! and clears the system clipboard only on a match. See `gui::util::clipboard` for
+//! how both buffers are wiped.
+//!
+//! The dialog cannot wipe the QR picture (a Slint image: replacing it frees the
+//! pixels without zeroing them) or the copies the serializer makes on the way in
+//! (the wire and `serde` buffers). Clearing the system clipboard does not wipe its memory.
+
+mod answers;
+mod code;
+mod helpers;
+mod machine;
 
 use crate::{
-    control::backend::{
-        CoordinatorEvent, CoordinatorState, Fingerprint, IssuedToken, PeerRole, TokenId,
-    },
+    blocks::thread_start::spawn_named,
+    control::backend::{CoordinatorBackend, CoordinatorState, IssuedToken, PeerRole, TokenId},
     gui::{
         app::{ActiveBackend, AppWindow, PairState},
-        qr,
-        util::{clock_text, copy_secret, mask_link},
+        util::{
+            clock_text,
+            code_life::{self, LiveCode, Look, verdict},
+        },
     },
 };
-use pleochroma_net::tls::fingerprint_from_hex;
-use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use helpers::{
+    active_from, free_name, link_addresses_with, no_network, show_problem, stop_showing, stopped_by,
+};
+pub use helpers::{certificate_text, validity_text};
+use machine::{Action, Event, Stage, State, step};
+use pleochroma_net::{admin::status::PendingToken, netinfo::LanAddress};
+use slint::{ComponentHandle, Image, SharedString, Timer, TimerMode};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak as RcWeak},
-    sync::mpsc::{self, Receiver, Sender},
-    time::{Duration, Instant},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::Duration,
 };
-use zeroize::Zeroizing;
 
 /// How often the dialog looks at the clock, the events and the answers of its helper threads.
 const TICK: Duration = Duration::from_millis(250);
 
-/// How many times in a row a code is replaced without a click before the dialog pauses.
-const MAX_AUTO_REFRESHES: u32 = 5;
+/// How long quitting waits for the cancel of the live code to reach the coordinator.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// The phases of `PairState.phase`.
 mod phase {
@@ -64,49 +99,104 @@ mod phase {
     pub const PROBLEM: i32 = 5;
 }
 
-/// The answer of a helper thread to the dialog.
+/// A code that was made, with the address chips its helper thread worked out.
+struct Made {
+    issued: IssuedToken,
+    chips: Vec<String>,
+}
+
+/// Why no code could be made, with what the problem text needs to name the cause.
+struct Failed {
+    error: String,
+    state: CoordinatorState,
+    no_network: bool,
+}
+
+impl Failed {
+    /// A failure with only a text (the coordinator is taken to be running).
+    fn text(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            state: CoordinatorState::Running,
+            no_network: false,
+        }
+    }
+}
+
+/// The answer of a helper thread to the dialog. Each names the coordinator it was asked of
+/// and, where it is about one device, that device.
 enum Msg {
     /// A code was made (or not) for the request numbered `generation`.
     Issued {
         generation: u64,
-        result: Result<IssuedToken, String>,
+        backend: Arc<dyn CoordinatorBackend>,
+        result: Result<Made, Failed>,
     },
-    /// The answer to "Not my device — remove access".
-    Revoked(Result<(), String>),
-    /// The answer to a rename.
-    Renamed(Result<(), String>),
+    /// The answer to "Not my device — remove access" for `fingerprint`.
+    Revoked {
+        fingerprint: String,
+        backend: Arc<dyn CoordinatorBackend>,
+        result: Result<(), String>,
+    },
+    /// The answer to a rename of `fingerprint`.
+    Renamed {
+        fingerprint: String,
+        backend: Arc<dyn CoordinatorBackend>,
+        result: Result<(), String>,
+    },
+    /// The codes the coordinator still lists as waiting (`None`: could not be asked).
+    Pending {
+        backend: Arc<dyn CoordinatorBackend>,
+        pending: Option<Vec<PendingToken>>,
+    },
+    /// The coordinator's name (empty: could not be asked).
+    Named {
+        backend: Arc<dyn CoordinatorBackend>,
+        name: String,
+    },
+    /// The coordinator refused the cancel of a code the user ended: the sentence for the
+    /// dialog's status line ([`code_life::cancel_failure_text`]).
+    CancelFailed { text: String },
 }
 
-/// The live code.
-struct Live {
-    id: TokenId,
-    /// The pairing link, a secret; wiped when dropped.
-    link: Zeroizing<String>,
-    /// The name the device gets until the owner types another.
-    default_name: String,
-    expires: Instant,
-    total: Duration,
-}
-
-/// What the dialog remembers between ticks.
+/// What the dialog remembers between ticks. The decisions are in `machine`.
 struct Session {
-    open: bool,
-    /// 0 phone, 1 another computer.
-    mode: i32,
-    /// The number of the newest code request; older answers are cancelled on arrival.
-    generation: u64,
-    /// Automatic refreshes since the last click.
-    refreshes: u32,
-    live: Option<Live>,
-    events: Option<Receiver<CoordinatorEvent>>,
+    machine: State,
+    /// The live code: the one [`LiveCode`] of the three code dialogs (its link is wiped, the
+    /// cancel goes to the coordinator that issued it, its events say what became of it, and
+    /// its copy flag says whether this dialog put the link on the clipboard).
+    live: Option<LiveCode>,
+    /// The name the device gets until the owner types another.
+    live_name: String,
     /// The device that claimed the code (64 hex characters).
     fingerprint: Option<String>,
     /// The name last applied to the paired device.
     applied_name: String,
     removed: bool,
-    /// The link last copied, kept only to recognize it on the clipboard for clearing.
-    copied_link: Option<Zeroizing<String>>,
-    clipboard: Option<arboard::Clipboard>,
+    /// A remove request is on its way; a second click waits for its answer.
+    removing: bool,
+}
+
+/// What the events since the last look say about the live code `id`.
+struct Reading {
+    id: TokenId,
+    /// Its fate by `verdict`.
+    look: Look,
+    /// The coordinator stopped (the one thing `verdict` does not cover).
+    stopped: Option<CoordinatorState>,
+    /// Events were lost: the list of waiting codes decides (`ask_pending`).
+    lagged: bool,
+}
+
+/// What the actions of one event need besides the machine's state.
+#[derive(Default)]
+struct Run {
+    /// The code that just arrived and the coordinator that made it.
+    made: Option<(Arc<dyn CoordinatorBackend>, Made)>,
+    /// The problem to show.
+    problem: Option<Failed>,
+    /// The device that claimed the code and the address it came from.
+    claim: Option<(String, String)>,
 }
 
 struct Ctx {
@@ -118,32 +208,18 @@ struct Ctx {
     timer: Timer,
 }
 
+thread_local! {
+    /// The dialog's driver, for [`shutdown`] (the user-interface thread only).
+    static ACTIVE: RefCell<Option<RcWeak<Ctx>>> = const { RefCell::new(None) };
+}
+
 /// Connects the dialog to the coordinator behind `backend`.
 ///
 /// `PairState.open-requested(tab)` opens the dialog on a tab (0 phone, 1 another computer);
 /// the top bar's "Connect a phone" button and the end of the wizard call it.
 pub fn wire(window: &AppWindow, backend: &ActiveBackend) {
-    let (tx, rx) = mpsc::channel();
-    let ctx = Rc::new(Ctx {
-        window: window.as_weak(),
-        backend: backend.clone(),
-        state: RefCell::new(Session {
-            open: false,
-            mode: 0,
-            generation: 0,
-            refreshes: 0,
-            live: None,
-            events: None,
-            fingerprint: None,
-            applied_name: String::new(),
-            removed: false,
-            copied_link: None,
-            clipboard: None,
-        }),
-        tx,
-        rx,
-        timer: Timer::default(),
-    });
+    let ctx = Ctx::new(window.as_weak(), backend);
+    ACTIVE.with(|slot| *slot.borrow_mut() = Some(Rc::downgrade(&ctx)));
 
     let me: RcWeak<Ctx> = Rc::downgrade(&ctx);
     ctx.timer.start(TimerMode::Repeated, TICK, move || {
@@ -188,34 +264,186 @@ pub fn wire(window: &AppWindow, backend: &ActiveBackend) {
     });
 }
 
+/// The dialog's part of quitting the program.
+///
+/// Cancels the live code on the coordinator that issued it (waiting a moment for the cancel to
+/// be sent) and clears the clipboard if it still holds the copied link. Call it on the user-interface thread before the program ends.
+pub fn shutdown() {
+    let ctx = ACTIVE.with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade));
+    if let Some(ctx) = ctx {
+        ctx.shutdown();
+    }
+}
+
+/// Records whether the live code's link is on the clipboard because of this dialog.
+fn set_copied(copied: bool) {
+    let ctx = ACTIVE.with(|slot| slot.borrow().as_ref().and_then(RcWeak::upgrade));
+    if let Some(ctx) = ctx
+        && let Some(live) = ctx.state.borrow_mut().live.as_mut()
+    {
+        live.mark_copied(copied);
+    }
+}
+
+/// Cancels code `id` on `backend` from a helper thread; the caller does not wait.
+fn cancel_in_background(backend: &Arc<dyn CoordinatorBackend>, id: TokenId) {
+    code_life::cancel_in_background(backend, id, "pair-cancel-code");
+}
+
+/// Cancels code `id` on `backend` and waits up to `wait` for it to be sent. Whether it was.
+fn cancel_and_wait(backend: &Arc<dyn CoordinatorBackend>, id: TokenId, wait: Duration) -> bool {
+    let (done, finished) = mpsc::channel();
+    let backend = Arc::clone(backend);
+    let started = spawn_named("pair-cancel-code-at-quit", move || {
+        let _ = done.send(backend.cancel_token(id));
+    });
+    started.is_ok() && finished.recv_timeout(wait) == Ok(Ok(()))
+}
+
+/// The name a new device gets until the owner types another: the lowest number of "Phone n"
+/// or "Computer n" that no device on the list carries yet. Reads the status: helper thread only.
+fn default_name(backend: &dyn CoordinatorBackend, mode: i32) -> String {
+    let status = backend.status();
+    let names: Vec<&str> = status.devices.iter().map(|d| d.name.as_str()).collect();
+    free_name(if mode == 1 { "Computer" } else { "Phone" }, &names)
+}
+
+/// Makes a code on `backend` (a helper thread's job): the default name, the code, and the
+/// address chips, or the cause when it failed.
+fn make_code(backend: &dyn CoordinatorBackend, mode: i32, local: bool) -> Result<Made, Failed> {
+    make_code_with(backend, mode, local, pleochroma_net::netinfo::lan_ipv4)
+}
+
+/// [`make_code`] with the scan of this computer's adapters given.
+fn make_code_with(
+    backend: &dyn CoordinatorBackend,
+    mode: i32,
+    local: bool,
+    scan: impl FnOnce() -> Vec<LanAddress>,
+) -> Result<Made, Failed> {
+    let name = default_name(backend, mode);
+    match backend.issue_token(PeerRole::Viewer, &name) {
+        Ok(issued) => {
+            let chips = link_addresses_with(&issued.link, local, scan);
+            Ok(Made { issued, chips })
+        }
+        Err(error) => Err(Failed {
+            error,
+            state: backend.status().state,
+            // This computer's network is only checked when the coordinator runs here.
+            no_network: no_network(local, scan),
+        }),
+    }
+}
+
 impl Ctx {
+    /// A driver for the window `window`, with its timer not yet started.
+    fn new(window: slint::Weak<AppWindow>, backend: &ActiveBackend) -> Rc<Self> {
+        let (tx, rx) = mpsc::channel();
+        Rc::new(Self {
+            window,
+            backend: backend.clone(),
+            state: RefCell::new(Session {
+                machine: State::closed(),
+                live: None,
+                live_name: String::new(),
+                fingerprint: None,
+                applied_name: String::new(),
+                removed: false,
+                removing: false,
+            }),
+            tx,
+            rx,
+            timer: Timer::default(),
+        })
+    }
+
+    // ---------------------------------------------------------------- the machine
+
+    /// Gives `event` to the machine and returns the actions it asks for.
+    fn feed(&self, event: Event) -> Vec<Action> {
+        let mut s = self.state.borrow_mut();
+        let (next, actions) = step(s.machine.clone(), event);
+        s.machine = next;
+        actions
+    }
+
+    /// Gives `event` to the machine and carries out its actions.
+    fn feed_run(&self, win: Option<&AppWindow>, event: Event, mut run: Run) {
+        let actions = self.feed(event);
+        for action in &actions {
+            self.perform(win, action, &mut run);
+        }
+    }
+
+    fn perform(&self, win: Option<&AppWindow>, action: &Action, run: &mut Run) {
+        match action {
+            Action::ReleaseCode => self.release_code(false),
+            Action::CancelCode => self.release_code(true),
+            Action::RequestCode { generation } => self.request_code(win, *generation),
+            Action::ShowCode => match (win, run.made.take()) {
+                (Some(win), Some((backend, made))) => self.show_code(win, backend, made),
+                (_, Some((backend, made))) => cancel_in_background(&backend, made.issued.id),
+                _ => {}
+            },
+            Action::CancelLate => {
+                if let Some((backend, made)) = run.made.take() {
+                    cancel_in_background(&backend, made.issued.id);
+                }
+            }
+            Action::ShowProblem => {
+                if let (Some(win), Some(failed)) = (win, run.problem.take()) {
+                    show_problem(win, &failed);
+                }
+            }
+            Action::ClearClipboard => self.clear_clipboard(),
+            Action::ShowPaired => {
+                if let (Some(win), Some((fingerprint, address))) = (win, run.claim.take()) {
+                    self.show_paired(win, &fingerprint, &address);
+                }
+            }
+            Action::ShowExpired => stop_showing(win, phase::EXPIRED),
+            Action::ShowPaused => stop_showing(win, phase::PAUSED),
+            Action::CloseDialog => self.hide(win),
+            Action::ReleaseAtQuit => {
+                let live = self.state.borrow_mut().live.take();
+                if let Some(mut live) = live {
+                    live.clear_clipboard_and_wait(SHUTDOWN_WAIT);
+                    let (backend, id) = live.cancel_target();
+                    cancel_and_wait(&backend, id, SHUTDOWN_WAIT);
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- opening and closing
 
     fn open(&self, tab: i32) {
         let Some(win) = self.window.upgrade() else {
             return;
         };
-        self.release_code();
+        // Two overlays never stack: the tray or a timer must not open a live code under
+        // "Add a coordinator", the wizard or a confirmation.
+        if crate::gui::add_coordinator::other_overlay_open(&win) {
+            return;
+        }
         let mode = tab.clamp(0, 1);
         {
             let mut s = self.state.borrow_mut();
-            s.open = true;
-            s.mode = mode;
-            s.refreshes = 0;
             s.fingerprint = None;
             s.applied_name.clear();
             s.removed = false;
-            s.events = Some(self.backend.get().events());
+            s.removing = false;
         }
         let st = win.global::<PairState>();
         st.set_mode(mode);
-        st.set_coordinator_name(SharedString::from(self.backend.get().status().name));
+        st.set_coordinator_name(SharedString::new());
         st.set_removed(false);
         st.set_notice(SharedString::new());
         st.set_copied(false);
-        st.set_focused(true);
         st.set_open(true);
-        self.request_code();
+        self.ask_name();
+        self.feed_run(Some(&win), Event::Open { mode }, Run::default());
     }
 
     fn close(&self) {
@@ -226,18 +454,27 @@ impl Ctx {
         if st.get_phase() == phase::PAIRED {
             self.commit_name(st.get_device_name().as_str());
         }
-        self.release_code();
+        self.feed_run(Some(&win), Event::Close, Run::default());
+    }
+
+    /// Hides the dialog and forgets the device it showed.
+    fn hide(&self, win: Option<&AppWindow>) {
         {
             let mut s = self.state.borrow_mut();
-            s.open = false;
-            s.events = None;
             s.fingerprint = None;
-            s.generation += 1;
         }
-        st.set_open(false);
-        st.set_qr(Image::default());
-        st.set_link_shown(SharedString::new());
-        st.set_copied(false);
+        if let Some(win) = win {
+            let st = win.global::<PairState>();
+            st.set_open(false);
+            st.set_qr(Image::default());
+            st.set_link_shown(SharedString::new());
+            st.set_copied(false);
+        }
+    }
+
+    /// Quitting: the live code is cancelled where it was issued, the clipboard is cleared.
+    fn shutdown(&self) {
+        self.feed_run(None, Event::Quit, Run::default());
     }
 
     fn switch_mode(&self, tab: i32) {
@@ -245,24 +482,19 @@ impl Ctx {
             return;
         };
         let tab = tab.clamp(0, 1);
-        if self.state.borrow().mode == tab {
-            return;
+        if self.state.borrow().machine.mode != tab {
+            win.global::<PairState>().set_mode(tab);
         }
-        self.release_code();
-        {
-            let mut s = self.state.borrow_mut();
-            s.mode = tab;
-            s.refreshes = 0;
-        }
-        win.global::<PairState>().set_mode(tab);
-        self.request_code();
+        self.feed_run(Some(&win), Event::SwitchMode(tab), Run::default());
     }
 
     /// A click on "Show a new code" or "Try again": a fresh code and a fresh count.
     fn new_code(&self) {
-        self.release_code();
-        self.state.borrow_mut().refreshes = 0;
-        self.request_code();
+        self.feed_run(
+            self.window.upgrade().as_ref(),
+            Event::NewCode,
+            Run::default(),
+        );
     }
 
     /// "Connect another" on the paired screen: the name is applied, then a new code shows.
@@ -276,496 +508,127 @@ impl Ctx {
             let mut s = self.state.borrow_mut();
             s.fingerprint = None;
             s.removed = false;
+            s.removing = false;
         }
         st.set_removed(false);
         st.set_notice(SharedString::new());
         self.new_code();
     }
 
-    // ---------------------------------------------------------------- the code
-
-    /// The name a new device gets until the owner types another: "Phone 3" or "Computer 3".
-    fn default_name(&self, mode: i32) -> String {
-        let status = self.backend.get().status();
-        let count = status
-            .devices
-            .iter()
-            .filter(|d| matches!(d.role, PeerRole::Viewer))
-            .count()
-            + 1;
-        if mode == 1 {
-            format!("Computer {count}")
-        } else {
-            format!("Phone {count}")
-        }
-    }
-
-    /// Asks the coordinator for a code on a helper thread and shows "Making a code…".
-    fn request_code(&self) {
-        let Some(win) = self.window.upgrade() else {
-            return;
-        };
-        let (mode, generation) = {
-            let mut s = self.state.borrow_mut();
-            s.generation += 1;
-            (s.mode, s.generation)
-        };
-        let name = self.default_name(mode);
-        let st = win.global::<PairState>();
-        st.set_phase(phase::MAKING);
-        st.set_qr(Image::default());
-        st.set_link_shown(SharedString::new());
-        st.set_copied(false);
-        let backend = self.backend.get();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = backend.issue_token(PeerRole::Viewer, &name);
-            let _ = tx.send(Msg::Issued { generation, result });
-        });
-    }
-
-    /// Shows a code that was just made.
-    fn show_code(&self, win: &AppWindow, issued: IssuedToken) {
-        let IssuedToken {
-            id,
-            link,
-            expires_at,
-            ..
-        } = issued;
-        let remaining =
-            Duration::from_secs(expires_at.saturating_sub(crate::control::status::unix_now()));
-        let mode = self.state.borrow().mode;
-        let st = win.global::<PairState>();
-
-        if mode == 0 {
-            let Some(image) = qr::image(&link) else {
-                self.cancel_in_background(id);
-                self.show_problem(win, "The pairing code is too long to draw. Try again.");
-                return;
-            };
-            st.set_qr(image);
-            st.set_link_shown(SharedString::new());
-        } else {
-            st.set_qr(Image::default());
-            st.set_link_shown(SharedString::from(mask_link(&link)));
-        }
-        st.set_addresses(ModelRc::new(VecModel::from(
-            link_addresses(&link)
-                .into_iter()
-                .map(SharedString::from)
-                .collect::<Vec<_>>(),
-        )));
-        st.set_fraction(1.0);
-        st.set_remaining_text(SharedString::from(clock_text(remaining)));
-        st.set_copied(false);
-        st.set_phase(phase::WAITING);
-
-        let default_name = self.default_name(mode);
-        self.state.borrow_mut().live = Some(Live {
-            id,
-            link: Zeroizing::new(link),
-            default_name,
-            expires: Instant::now() + remaining,
-            total: remaining.max(Duration::from_secs(1)),
-        });
-    }
-
-    /// Shows why no code could be made, with the one action that helps.
-    fn show_problem(&self, win: &AppWindow, error: &str) {
-        let state = self.backend.get().status().state;
-        let no_network = pleochroma_net::netinfo::lan_ipv4().is_empty();
-        let st = win.global::<PairState>();
-        st.set_problem_text(SharedString::from(problem_text(&state, no_network, error)));
-        st.set_problem_action(SharedString::from("Try again"));
-        st.set_qr(Image::default());
-        st.set_link_shown(SharedString::new());
-        st.set_phase(phase::PROBLEM);
-    }
-
-    /// Cancels the live code, if any, and clears the clipboard if it still holds its link.
-    fn release_code(&self) {
-        let live = self.state.borrow_mut().live.take();
-        if let Some(live) = live {
-            self.cancel_in_background(live.id);
-        }
-        self.clear_clipboard();
-    }
-
-    fn cancel_in_background(&self, id: TokenId) {
-        let backend = self.backend.get();
-        std::thread::spawn(move || backend.cancel_token(id));
-    }
-
-    /// The live code ran out.
-    fn expire(&self, win: &AppWindow) {
-        self.release_code();
-        let st = win.global::<PairState>();
-        st.set_qr(Image::default());
-        st.set_link_shown(SharedString::new());
-        st.set_copied(false);
-        if self.state.borrow().refreshes >= MAX_AUTO_REFRESHES {
-            st.set_phase(phase::PAUSED);
-        } else if st.get_focused() {
-            self.auto_refresh();
-        } else {
-            st.set_phase(phase::EXPIRED);
-        }
-    }
-
-    fn auto_refresh(&self) {
-        self.state.borrow_mut().refreshes += 1;
-        self.request_code();
-    }
-
     // ---------------------------------------------------------------- the clock
+    // (the code half of the driver is in `pair/code.rs`)
 
     fn tick(&self) {
         self.drain_messages();
         let Some(win) = self.window.upgrade() else {
             return;
         };
-        if !self.state.borrow().open {
+        if !self.state.borrow().machine.open {
             return;
         }
         self.drain_events(&win);
         let st = win.global::<PairState>();
-        match st.get_phase() {
-            phase::WAITING => {
-                let left = self.state.borrow().live.as_ref().map(|live| {
-                    (
-                        live.expires.saturating_duration_since(Instant::now()),
-                        live.total,
-                    )
-                });
-                match left {
-                    Some((remaining, total)) if !remaining.is_zero() => {
-                        st.set_fraction(remaining.as_secs_f32() / total.as_secs_f32());
-                        st.set_remaining_text(SharedString::from(clock_text(remaining)));
-                    }
-                    _ => self.expire(&win),
-                }
-            }
-            phase::EXPIRED
-                if st.get_focused() && self.state.borrow().refreshes < MAX_AUTO_REFRESHES =>
-            {
-                self.auto_refresh();
-            }
-            _ => {}
+        let left = self.state.borrow().live.as_ref().map(|live| {
+            let count = live.countdown();
+            let remaining = count.left();
+            (remaining, count.fraction(remaining))
+        });
+        let ran_out = left.is_none_or(|(remaining, _)| remaining.is_zero());
+        if let Some((remaining, fraction)) =
+            left.filter(|_| self.state.borrow().machine.stage == Stage::Waiting && !ran_out)
+        {
+            st.set_fraction(fraction);
+            st.set_remaining_text(SharedString::from(clock_text(remaining)));
         }
+        let focused = window_is_active(&win);
+        self.feed_run(Some(&win), Event::Tick { ran_out, focused }, Run::default());
     }
 
-    fn drain_messages(&self) {
-        while let Ok(msg) = self.rx.try_recv() {
-            let win = self.window.upgrade();
-            match msg {
-                Msg::Issued { generation, result } => {
-                    let current = {
-                        let s = self.state.borrow();
-                        s.open && s.generation == generation
-                    };
-                    match (current, win, result) {
-                        (true, Some(win), Ok(issued)) => self.show_code(&win, issued),
-                        (true, Some(win), Err(error)) => self.show_problem(&win, &error),
-                        // A code nobody asked for any more: it must not stay valid.
-                        (_, _, Ok(issued)) => self.cancel_in_background(issued.id),
-                        _ => {}
-                    }
-                }
-                Msg::Revoked(result) => {
-                    let Some(win) = win else { continue };
-                    let st = win.global::<PairState>();
-                    match result {
-                        Ok(()) => {
-                            self.state.borrow_mut().removed = true;
-                            st.set_removed(true);
-                            st.set_notice(SharedString::new());
-                        }
-                        Err(error) => st.set_notice(SharedString::from(error)),
-                    }
-                }
-                Msg::Renamed(result) => {
-                    if let (Err(error), Some(win)) = (result, win) {
-                        win.global::<PairState>()
-                            .set_notice(SharedString::from(error));
-                    }
-                }
-            }
-        }
+    /// What the live code's events since the last look say about it, or `None` with no live
+    /// code. The code's fate is `verdict`'s: used (by its id; the role is the code's), ended by
+    /// an event or by the clock. The list of waiting codes after lost events is read on a
+    /// helper thread (`ask_pending`), so it is not asked here.
+    fn read_events(&self) -> Option<Reading> {
+        let s = self.state.borrow();
+        let live = s.live.as_ref()?;
+        let (events, lagged) = live.take_events();
+        let stopped = stopped_by(&events);
+        let id = live.id();
+        let look = verdict(id, events, false, Vec::new, live.countdown().left());
+        Some(Reading {
+            id,
+            look,
+            stopped,
+            lagged,
+        })
     }
 
     fn drain_events(&self, win: &AppWindow) {
-        let events: Vec<CoordinatorEvent> = {
-            let s = self.state.borrow();
-            s.events
-                .as_ref()
-                .map_or_default(|rx| rx.try_iter().collect())
-        };
-        for event in events {
-            match event {
-                CoordinatorEvent::TokenClaimed {
-                    role: PeerRole::Viewer,
-                    fingerprint,
-                    peer,
-                } => {
-                    self.on_claimed(win, &fingerprint, &peer.ip().to_string());
-                }
-                CoordinatorEvent::TokenExpired { id } => {
-                    let ours = self
-                        .state
-                        .borrow()
-                        .live
-                        .as_ref()
-                        .is_some_and(|l| l.id == id);
-                    if ours {
-                        self.expire(win);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------- paired
-
-    /// The live code was claimed by `fingerprint` from `address`.
-    fn on_claimed(&self, win: &AppWindow, fingerprint: &str, address: &str) {
-        let live = self.state.borrow_mut().live.take();
-        let Some(live) = live else {
-            // A claim with no live code (a code of an earlier dialog): not ours to show.
+        let win = Some(win);
+        let Some(Reading {
+            id,
+            look,
+            stopped,
+            lagged,
+        }) = self.read_events()
+        else {
             return;
         };
-        self.clear_clipboard();
-        {
-            let mut s = self.state.borrow_mut();
-            s.fingerprint = Some(fingerprint.to_owned());
-            s.applied_name.clone_from(&live.default_name);
-            s.removed = false;
-        }
-        let st = win.global::<PairState>();
-        st.set_qr(Image::default());
-        st.set_link_shown(SharedString::new());
-        st.set_device_ip(SharedString::from(address));
-        st.set_device_name(SharedString::from(live.default_name.as_str()));
-        st.set_device_certificate(SharedString::from(certificate_text(fingerprint)));
-        st.set_device_access(SharedString::from("Viewer"));
-        st.set_removed(false);
-        st.set_notice(SharedString::new());
-        st.set_phase(phase::PAIRED);
-    }
-
-    /// Applies the typed name to the paired device (a no-op when it did not change).
-    fn commit_name(&self, typed: &str) {
-        let typed = typed.trim();
-        let (fingerprint, applied, removed) = {
-            let s = self.state.borrow();
-            (s.fingerprint.clone(), s.applied_name.clone(), s.removed)
-        };
-        let Some(hex) = fingerprint else {
-            return;
-        };
-        if removed {
-            return;
-        }
-        let Some(win) = self.window.upgrade() else {
-            return;
-        };
-        if typed.is_empty() {
-            // An empty name is not a name: put the applied one back.
-            win.global::<PairState>()
-                .set_device_name(SharedString::from(applied));
-            return;
-        }
-        if typed == applied {
-            return;
-        }
-        let Some(fp) = fingerprint_from_hex(&hex) else {
-            return;
-        };
-        self.state.borrow_mut().applied_name = typed.to_string();
-        let backend = self.backend.get();
-        let tx = self.tx.clone();
-        let name = typed.to_string();
-        std::thread::spawn(move || {
-            let result = backend.rename(&fp, &name);
-            let _ = tx.send(Msg::Renamed(result));
-        });
-    }
-
-    /// "Not my device — remove access".
-    fn remove_device(&self) {
-        let hex = self.state.borrow().fingerprint.clone();
-        let Some(hex) = hex else {
-            return;
-        };
-        let Some(fp): Option<Fingerprint> = fingerprint_from_hex(&hex) else {
-            if let Some(win) = self.window.upgrade() {
-                win.global::<PairState>().set_notice(SharedString::from(
-                    "This device's certificate could not be read. Remove it in Devices.",
-                ));
-            }
-            return;
-        };
-        let backend = self.backend.get();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = backend.revoke(&fp);
-            let _ = tx.send(Msg::Revoked(result));
-        });
-    }
-
-    // ---------------------------------------------------------------- the clipboard
-
-    /// Copies the link of the live code. Only the computer tab has the button.
-    fn copy_link(&self) {
-        let Some(win) = self.window.upgrade() else {
-            return;
-        };
-        let st = win.global::<PairState>();
-        let mut s = self.state.borrow_mut();
-        if s.mode != 1 {
-            return;
-        }
-        let Some(link) = s.live.as_ref().map(|live| live.link.clone()) else {
-            return;
-        };
-        if s.clipboard.is_none() {
-            let Ok(clipboard) = arboard::Clipboard::new() else {
-                st.set_notice(SharedString::from("The clipboard is not available."));
+        match look {
+            Look::Claimed(claim) => {
+                let run = Run {
+                    claim: Some((claim.fingerprint, claim.address)),
+                    ..Run::default()
+                };
+                self.feed_run(win, Event::Claimed, run);
                 return;
-            };
-            s.clipboard = Some(clipboard);
-        }
-        let copied = s
-            .clipboard
-            .as_mut()
-            .is_some_and(|clipboard| copy_secret(clipboard, &link).is_ok());
-        if copied {
-            s.copied_link = Some(link);
-            st.set_copied(true);
-            st.set_notice(SharedString::new());
-        } else {
-            st.set_notice(SharedString::from("The link could not be copied."));
-        }
-    }
-
-    /// Empties the clipboard if it still holds the link this dialog copied.
-    fn clear_clipboard(&self) {
-        let mut s = self.state.borrow_mut();
-        let Some(link) = s.copied_link.take() else {
-            return;
-        };
-        if let Some(clipboard) = s.clipboard.as_mut() {
-            let holds_link = clipboard
-                .get_text()
-                .is_ok_and(|text| text.as_str() == link.as_str());
-            if holds_link {
-                let _ = clipboard.clear();
             }
+            Look::Ended => {
+                let focused = is_focused(win);
+                self.feed_run(win, Event::CodeEnded { id, focused }, Run::default());
+            }
+            Look::Running(_) => {}
+        }
+        if let Some(state) = stopped {
+            let run = Run {
+                problem: Some(Failed {
+                    error: String::new(),
+                    state,
+                    no_network: false,
+                }),
+                ..Run::default()
+            };
+            self.feed_run(win, Event::CoordinatorStopped, run);
+        }
+        if lagged {
+            // Events were lost, so the code's end may have been one of them: ask the
+            // coordinator (on a helper thread) whether it is still waiting to be used; the
+            // answer is judged by `verdict` too (`on_pending`).
+            self.ask_pending();
         }
     }
 }
 
-// -------------------------------------------------------------------- pure helpers
+// -------------------------------------------------------------------- what the screen shows
 
-/// The IPv4 addresses a pairing link carries (its `a=` parts), without ports.
-fn link_ips(link: &str) -> Vec<String> {
-    link.split('&')
-        .filter_map(|part| part.strip_prefix("a="))
-        .map(|addr| addr.rsplit_once(':').map_or(addr, |(ip, _)| ip).to_string())
-        .collect()
+/// Whether the window has the focus (a missing window has not).
+fn is_focused(win: Option<&AppWindow>) -> bool {
+    win.is_some_and(window_is_active)
 }
 
-/// The addresses of a link as chip texts: "192.168.178.20 · Wi-Fi" when the adapter is known.
-fn link_addresses(link: &str) -> Vec<String> {
-    let adapters = pleochroma_net::netinfo::lan_ipv4();
-    link_ips(link)
-        .into_iter()
-        .map(|ip| {
-            adapters
-                .iter()
-                .find(|a| a.addr.to_string() == ip)
-                .map_or_else(|| ip.clone(), |a| format!("{ip} · {}", a.interface))
-        })
-        .collect()
-}
-
-/// A certificate fingerprint (hex) as "3B9E…4A21".
-fn certificate_text(fingerprint: &str) -> String {
-    if fingerprint.len() < 8 || !fingerprint.is_ascii() {
-        return fingerprint.to_string();
-    }
-    format!(
-        "{}…{}",
-        fingerprint[..4].to_ascii_uppercase(),
-        fingerprint[fingerprint.len() - 4..].to_ascii_uppercase()
+/// Whether the operating system gives `win` the keyboard focus.
+///
+/// The window itself is asked: no control inside it stands in for it, so Tab to a button or a
+/// click into a field does not count as the window losing the focus. A backend without an operating system window (the
+/// testing backend) counts as active.
+#[must_use]
+pub fn window_is_active(win: &AppWindow) -> bool {
+    use slint::winit_030::WinitWindowAccessor;
+    active_from(
+        win.window()
+            .with_winit_window(slint::winit_030::winit::window::Window::has_focus),
     )
 }
 
-/// The cause shown when no code could be made, in plain words.
-fn problem_text(state: &CoordinatorState, no_network: bool, error: &str) -> String {
-    let error = error.trim();
-    if matches!(state, CoordinatorState::Starting) {
-        "The coordinator is still starting. Try again in a moment.".to_string()
-    } else if !state.is_running() {
-        "The coordinator is not running. Start it, then try again.".to_string()
-    } else if no_network {
-        "This computer has no network connection. Connect to a network, then try again.".to_string()
-    } else if error.is_empty() {
-        "Something went wrong. Try again.".to_string()
-    } else {
-        error.to_string()
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LINK: &str = "pleochroma://pair?v=1&r=viewer&n=Phone+1&a=192.168.178.20:7878&a=10.0.0.5:7878&e=7879&t=GW1-SECRETSECRET";
-
-    #[test]
-    fn the_clock_rounds_up() {
-        assert_eq!(clock_text(Duration::from_secs(180)), "3:00");
-        assert_eq!(clock_text(Duration::from_millis(167_100)), "2:48");
-        assert_eq!(clock_text(Duration::from_millis(500)), "0:01");
-        assert_eq!(clock_text(Duration::ZERO), "0:00");
-    }
-
-    #[test]
-    fn the_masked_link_hides_the_code_and_keeps_the_addresses() {
-        let masked = mask_link(LINK);
-        assert!(!masked.contains("SECRET"));
-        assert!(!masked.contains("GW1-"));
-        assert!(masked.contains("a=192.168.178.20:7878"));
-        assert!(masked.ends_with("&t=•••••••"));
-        assert_eq!(mask_link("not a link"), "pleochroma://pair?…");
-    }
-
-    #[test]
-    fn the_addresses_of_a_link_lose_their_ports() {
-        assert_eq!(link_ips(LINK), vec!["192.168.178.20", "10.0.0.5"]);
-        assert_eq!(link_ips("pleochroma://pair?v=1"), [] as [String; 0]);
-    }
-
-    #[test]
-    fn a_certificate_shows_its_first_and_last_four_characters() {
-        let hex = "3b9e0000000000000000000000000000000000000000000000000000000000004a21";
-        assert_eq!(certificate_text(hex), "3B9E…4A21");
-        assert_eq!(certificate_text("abc"), "abc");
-    }
-
-    #[test]
-    fn the_problem_text_prefers_the_state_then_the_network_then_the_error() {
-        assert!(problem_text(&CoordinatorState::Starting, false, "x").contains("starting"));
-        assert!(problem_text(&CoordinatorState::Stopped, false, "x").contains("not running"));
-        assert!(problem_text(&CoordinatorState::Running, true, "x").contains("no network"));
-        assert_eq!(
-            problem_text(&CoordinatorState::Running, false, " Pairing is off. "),
-            "Pairing is off."
-        );
-        assert_eq!(
-            problem_text(&CoordinatorState::Running, false, ""),
-            "Something went wrong. Try again."
-        );
-    }
-}
+mod tests;

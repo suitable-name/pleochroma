@@ -58,6 +58,8 @@ fn a_flat_tier_cannot_take_a_concave_tiers_name() {
         .unwrap();
 }
 
+/// A remap that rounds a concave index up to the gear wraps it, and positions it makes
+/// equal merge into one.
 #[test]
 fn remapping_wraps_a_concave_index_that_rounds_up_to_the_gear() {
     let mut design = fresh_design();
@@ -143,10 +145,11 @@ fn a_remap_merges_positions_it_makes_equal() {
     assert_eq!(design.concave_tiers[0].indices, vec![2.0, 3.0]);
 }
 
-/// The gear reference is counted in teeth, so it scales with the wheel and the undo gives it
-/// back: every facet keeps its azimuth `(index + reference) / teeth`.
+/// The gear index offset is counted in teeth, so it scales with the wheel and the undo
+/// gives it back: every facet keeps its azimuth `(index + offset) / teeth`, and the gear change
+/// (remap plus schedule) leaves the design's facet planes where they were.
 #[test]
-fn a_remap_scales_the_gear_reference_with_the_wheel() {
+fn a_remap_scales_the_gear_index_offset_with_the_wheel() {
     let mut design = fresh_design();
     design
         .apply_edit(Edit::AddTier {
@@ -154,7 +157,28 @@ fn a_remap_scales_the_gear_reference_with_the_wheel() {
             tier: tier("P1", -41.0, MeetConstraint::ScaleReference(0.5), &[8.0]),
         })
         .unwrap();
-    design.meta.gear_reference_angle = 4.0;
+    design.meta.gear_index_offset = 4.0;
+    let planes_before = design.planes().expect("the design solves");
+    let mut changed = design.clone();
+    changed
+        .apply_edit(Edit::Batch(vec![
+            Edit::RemapIndices {
+                from_gear: 96,
+                to_gear: 48,
+                rounding: RemapRounding::Nearest,
+            },
+            Edit::SetSchedule {
+                gear_teeth: 48,
+                symmetry_order: 4,
+                mirror: false,
+            },
+        ]))
+        .unwrap();
+    let planes_after = changed.planes().expect("the design solves");
+    assert_eq!(planes_before.len(), planes_after.len());
+    for ((n0, d0), (n1, d1)) in planes_before.iter().zip(&planes_after) {
+        assert!(n0.distance(*n1) < 1e-9 && (d0 - d1).abs() < 1e-9);
+    }
     let before = design.clone();
     let inverse = design
         .apply_edit(Edit::RemapIndices {
@@ -164,7 +188,7 @@ fn a_remap_scales_the_gear_reference_with_the_wheel() {
         })
         .unwrap();
     assert_eq!(design.tiers[0].indices, vec![4.0]);
-    assert!((design.meta.gear_reference_angle - 2.0).abs() < 1e-12);
+    assert!((design.meta.gear_index_offset - 2.0).abs() < 1e-12);
     // (4 + 2) / 48 and (8 + 4) / 96 are the same azimuth.
     design.apply_edit(inverse).unwrap();
     assert_eq!(design, before);

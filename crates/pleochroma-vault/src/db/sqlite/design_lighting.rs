@@ -1,7 +1,7 @@
 //! Storage for `design_lighting`: the lighting a design was last shown under.
 //!
-//! Kept per design UUID. See `Database::migrate_design_lighting_table`'s doc comment (in
-//! `super::migrations`) for the schema, and `crate::model::design_lighting` for the model.
+//! Kept per design UUID. See `DESIGN_LIGHTING_TABLE_SQL` (in
+//! `super::migrations::schema`) for the schema, and `crate::model::design_lighting` for the model.
 //!
 //! None of this touches `diagram_entries`.
 

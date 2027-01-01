@@ -3,63 +3,183 @@
 // and New Design overlays. Components live in `components/`, the three views in
 // `views/`, the dock in `editor/`, the globals in `models/`.
 import { Theme } from "components/theme.slint";
+import { PleoFigure, PleoLight, PleoLightCell, PleoLightKey, PleoLightState } from "@pleochroma-kit/shared/figures.slint";
 import { Header } from "components/header.slint";
 import { StatusStrip } from "components/status_strip.slint";
-import { Toast } from "components/toast.slint";
-import { NewDesignDialog, NewDesignModel } from "editor/new_design_dialog.slint";
-import { DesignSettingsDialog, DesignSettingsModel, GearRemapRow } from "editor/design_settings.slint";
+import { WorkArea, ScreenLayer, DialogLayer } from "components/app_layers.slint";
+import { NewDesignModel } from "editor/new_design_dialog.slint";
+import { DesignSettingsModel, GearRemapRow } from "editor/design_settings.slint";
+import { AxisCardModel, StoneModel } from "editor/stone_model.slint";
+import { StructureCardModel } from "editor/stone_structure_card.slint";
+import { PatternCardModel } from "editor/stone_pattern_card.slint";
+import { ClarityModel } from "editor/stone_model.slint";
 import { ChipRow, InspectorModel, PreformReadout, ScheduleRow, SolvedInfo, Verdict, VerdictSet } from "editor/inspector_model.slint";
+import { SurfaceModel } from "editor/surface_model.slint";
+import { SurfaceTick } from "editor/surface_model.slint";
 import { OptimizeChangeRow, OptimizeModel, OptimizeResultRow } from "editor/optimize_model.slint";
 import { DeepSolveModel, DeepSolveRow } from "editor/deep_solve_model.slint";
-import { RetargetDialog, RetargetModel, RetargetRow } from "editor/retarget_dialog.slint";
-import { MaterialReferenceDialog, MaterialReferenceModel, RefBand, RefColorRow, RefFilterChip, RefLine, RefSeries, RefSourceLine, RefTableRow, RefTick, RefVariant } from "editor/material_reference.slint";
-import { DiffRow, SnapshotDialog, SnapshotModel } from "editor/snapshot_dialog.slint";
-import { MainArea } from "views/main_area.slint";
-import { DesignDock, DockModel } from "editor/design_dock.slint";
+import { TuneBand, TuneMetricRow, TuneModel, TuneTierRow } from "editor/tune_model.slint";
+import { PathsBadge, PathsBaseTile, PathsCard, PathsChip, PathsFigureGroup, PathsFigureRow, PathsGridRow, PathsModel, PathsPictures, PathsRegionBar, PathsRegionSplit, PathsRowKind, PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow } from "editor/paths_model.slint";
+import { RetargetModel, RetargetRisk, RetargetRow } from "editor/retarget_dialog.slint";
+import { MaterialReferenceModel, RefBand, RefColorRow, RefFilterChip, RefLine, RefSeries, RefSourceLine, RefTableRow, RefTick, RefVariant } from "editor/material_reference.slint";
+import { MaterialEditorModel } from "editor/material_editor.slint";
+import { ColorPatternModel, PatternColorTile, PatternHandle, PatternParamRow, PatternTile, PatternVariantChip, PatternZoneRow } from "editor/color_pattern.slint";
+import { PerAxisCurvesModel } from "editor/material_editor/per_axis_curves.slint";
+import { ColorPatternSectionModel } from "editor/material_editor/color_pattern_section.slint";
+import { BaselineCompareModel, BaselineDiffStatus, DiffRow } from "editor/baseline_compare.slint";
+import { CompareMetricRow, CompareModel } from "models/compare_model.slint";
+import { SweepCellItem, SweepColumnItem, SweepLegendItem, SweepModel, SweepPathItem, SweepRowItem } from "editor/sweep_model.slint";
+import { BaselineCell, BaselineFigure, BaselineModel } from "models/baseline_model.slint";
+import { TrialCellItem, TrialFigureGroup, TrialFigureRow, TrialRow, TrialsModel } from "models/trials_model.slint";
+import { VariantDiffRow, VariantRowData, VariantsModel } from "models/variants_model.slint";
 import { TierRowData, TierTableModel, WarningLine } from "editor/tier_table_model.slint";
+import { TierCellEdit } from "editor/tier_table_angle_cell.slint";
 import { AppModel, GalleryModel, TemplateCard } from "models/app_model.slint";
 import { RenderModel } from "components/render_model.slint";
-import { ExportDialog } from "components/export_dialog.slint";
+import { DesignLightingModel } from "models/design_lighting_model.slint";
 import { StartupOverlay } from "components/startup_overlay.slint";
 import { SolidModel } from "components/solid_model.slint";
-import { ManipulateModel } from "components/manipulate_model.slint";
+import { ManipulateModel, MeetPickRing } from "components/manipulate_model.slint";
 import { ConfirmDialog, ConfirmModel } from "components/confirm_dialog.slint";
+import { PreferencesDialog } from "components/preferences_dialog.slint";
+import { PreferencesModel } from "models/preferences_model.slint";
+import { CommandPalette } from "components/command_palette.slint";
+import { CommandPaletteModel, PaletteRow } from "models/command_palette_model.slint";
+import { RawTextDialog } from "editor/raw_text_dialog.slint";
+import { RawTextModel, RawTextDiffRow } from "models/raw_text_model.slint";
+import { FacetingMachineModel } from "models/faceting_machine_model.slint";
+import { OpticalModel } from "models/optical_model.slint";
+import { StillJobRow, StillJobsDialog, StillJobsModel, StillMaterialChoice } from "components/still_jobs.slint";
 import { GuideAllow, GuideModel, GuideStepData } from "models/guide_model.slint";
-import { GuideOverlayLayer, GuidePanel } from "components/guide_panel.slint";
+import { GuideOverlayLayer } from "components/guide_panel.slint";
 import { MetricsModel, TiltModel } from "components/metrics_model.slint";
-import { TiltDialog } from "components/tilt_dialog.slint";
+import { AxisLine, CrystalAxisModel } from "components/crystal_axis_model.slint";
 import { ShortcutOverlay, ShortcutsModel } from "components/shortcut_overlay.slint";
 import { UserGuideDialog, UserGuideModel } from "components/user_guide_dialog.slint";
-import { VerdictModel, VerdictPopover, VerdictReasonData } from "components/verdict_badge.slint";
-import { CuttingModeScreen } from "editor/cutting_mode.slint";
+import { GlossaryDialog } from "components/glossary_dialog.slint";
+import { GlossaryModel, GlossaryRow } from "models/glossary_model.slint";
+import { VerdictModel, VerdictReasonData } from "components/verdict_badge.slint";
 import { CmChip, CmScheduleRow, CmWheelMark, CmWheelScale, CuttingModeModel } from "models/cutting_mode_model.slint";
-import { LibraryScreen } from "library/library_screen.slint";
 import { TutorialBrowser, TutorialRowData, TutorialsModel } from "components/tutorial_browser.slint";
 import { LibraryModel, LibraryRow } from "models/library_model.slint";
+import { RoughPlanModel, RoughMetric, RoughPlanStoneGroup, RoughFinding, RoughPlanResult, RoughStoneRow, RoughCutRow, SavedRoughPlanRow } from "models/rough_plan_model.slint";
+
+// The kit's keyboard model, answered by `src/app/keyboard_home.rs`.
+import { KeyboardHolder, KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { PopupPlace } from "@pleochroma-kit/components/kit/popup_place.slint";
+import { PlannerUi } from "planner/state.slint";
+import { WebFonts } from "components/fonts.slint";
 
 // A global is only a Rust type if it is named here.
+export { KeyboardHolder, KeyboardModel }
+export { PlannerUi }
+export { WebFonts }
 export { AppModel, GalleryModel, TemplateCard, Theme }
 export { VerdictModel, VerdictReasonData }
 export { GuideAllow, GuideModel, GuideStepData }
 export { RenderModel }
+// The Render Settings "Lighting This Design Opens With" group (`src/render/design_lighting.rs`).
+export { DesignLightingModel }
 export { SolidModel }
-export { ManipulateModel }
+export { ManipulateModel, MeetPickRing }
 export { MetricsModel, TiltModel }
+// The Crystal Axis overlay's global and its line struct, exported as Rust types for
+// `src/views/axis_overlay.rs`.
+export { CrystalAxisModel, AxisLine }
 export { ConfirmModel }
 export { TierRowData, TierTableModel, WarningLine }
+export { TierCellEdit }
 export { ChipRow, InspectorModel, PreformReadout, ScheduleRow, SolvedInfo, Verdict, VerdictSet }
+// The page tests set the dock's width.
+export { DockModel } from "editor/dock_model.slint";
 export { OptimizeChangeRow, OptimizeModel, OptimizeResultRow }
+// The Tune view's global with its tier, band and metric row structs, exported as Rust types for
+// `src/editor/tune`, which fills them from `pleochroma_editor::tune_view`.
+export { TuneBand, TuneMetricRow, TuneModel, TuneTierRow }
+// The Paths view's global with its row, card, badge, chip, tile, picture, detail and grid
+// structs, exported as Rust types for `src/editor/paths`, which fills them from
+// `pleochroma_editor::explore_view`.
+export { PathsBadge, PathsBaseTile, PathsCard, PathsChip, PathsFigureGroup, PathsFigureRow, PathsGridRow, PathsModel, PathsPictures, PathsRegionBar, PathsRegionSplit, PathsRowKind, PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow }
 export { DeepSolveModel, DeepSolveRow }
 export { DesignSettingsModel, GearRemapRow }
+export { AxisCardModel, StoneModel }
+// The Stone tab's Play-of-Color / Schiller card state, exported as a Rust type for
+// `src/editor/stone/structure`.
+export { StructureCardModel }
+// The Stone tab's Clarity card state, exported as a Rust type for
+// `src/editor/stone/clarity`.
+export { ClarityModel }
+// The Stone tab's Color Pattern card state, exported as a Rust type for
+// `src/editor/stone/pattern`.
+export { PatternCardModel }
 export { NewDesignModel }
-export { RetargetModel, RetargetRow }
+export { RetargetModel, RetargetRisk, RetargetRow }
 export { MaterialReferenceModel, RefBand, RefColorRow, RefFilterChip, RefLine, RefSeries, RefSourceLine, RefTableRow, RefTick, RefVariant }
-export { DiffRow, SnapshotModel }
+// The Gem Material Editor's globals, exported as Rust types for `src/editor/material_editor`.
+export { MaterialEditorModel }
+// The Color Pattern dialog's global with its row, handle, color tile, variant chip and gallery
+// tile structs, exported as Rust types for `src/editor/color_pattern`.
+export { ColorPatternModel, PatternColorTile, PatternHandle, PatternParamRow, PatternTile, PatternVariantChip, PatternZoneRow }
+export { PerAxisCurvesModel }
+export { ColorPatternSectionModel }
+export { BaselineDiffStatus, DiffRow, BaselineCompareModel }
+// The compare window's global with its metric row struct, exported as Rust types for
+// `src/editor/compare`, which fills them from its measurements.
+export { CompareMetricRow, CompareModel }
+// The Baseline store's global with its cell struct, figure enum and figures card row, exported as
+// Rust types for the Baseline figures module (`src/editor/baseline/figures.rs`), which fills
+// them from the figures Worker's answers. `PleoFigure` keeps the kit's own struct name so the
+// generated Rust type is `PleoFigure` (a re-export alias would leave the name in doubt).
+export { BaselineCell, BaselineFigure, BaselineModel, PleoFigure }
+// The structs of the figures card's block "Where the light goes", under the kit's own names.
+export { PleoLight, PleoLightCell, PleoLightKey, PleoLightState }
+// The Trials view's global and its row, cell and figure structs, exported as Rust types for
+// `src/editor/trials`, which fills them from the shared Trials book.
+export { TrialCellItem, TrialFigureGroup, TrialFigureRow, TrialRow, TrialsModel }
+// The Variants view's global with its row and diff-row structs, exported as Rust types for
+// `src/editor/variants`, which fills them from the browser library's saved variants.
+export { VariantDiffRow, VariantRowData, VariantsModel }
+// The Angle Sweep dialog's global with its row, cell, column, path and legend structs,
+// exported as Rust types for `src/editor/sweep`, which fills them from the sweep's answer.
+export { SweepCellItem, SweepColumnItem, SweepLegendItem, SweepModel, SweepPathItem, SweepRowItem }
 export { CmChip, CmScheduleRow, CmWheelMark, CmWheelScale, CuttingModeModel }
 export { LibraryModel, LibraryRow }
+// The Rough Planner's global with its result, stone, cut and saved-plan row structs, exported
+// as Rust types for `src/planner`.
+export { RoughPlanModel, RoughMetric, RoughPlanStoneGroup, RoughFinding, RoughPlanResult, RoughStoneRow, RoughCutRow, SavedRoughPlanRow }
 export { TutorialRowData, TutorialsModel }
-// The guided lessons' Next opens the shortcuts list from Rust (`editor/guide/perform.rs`).
+// The guided lessons' Next opens the shortcuts list and the User Guide from Rust
+// (`editor/guide/perform.rs`).
 export { ShortcutsModel }
+export { UserGuideModel }
+// The glossary dialog's global and its row struct, exported as Rust types for
+// `src/app/glossary.rs`.
+export { GlossaryModel, GlossaryRow }
+// The Preferences dialog's global, exported as a Rust type for the controls that drive the dialog.
+// `editor/preferences.rs` applies the stored choices through `ManipulateModel`, sets the
+// Simple | Advanced switch (`simple-mode`) and stores a mode picked here or in the header pill.
+export { PreferencesModel }
+// The command palette's global and its row struct, exported as Rust types for
+// `src/editor/commands.rs`, which fills the rows and runs the chosen command.
+export { CommandPaletteModel, PaletteRow }
+// The Edit as Text dialog's global and its diff row struct, exported as Rust types for
+// `src/editor/raw_text.rs`.
+export { RawTextModel, RawTextDiffRow }
+// The Faceting Machine preference's global, exported as a Rust type for
+// `src/editor/settings/machine.rs`.
+export { FacetingMachineModel }
+// The Tier tab's Surface Finish global and its overlay's mark struct, exported as Rust types
+// for `src/editor/inspector/surface.rs` and `src/views/surface_overlay.rs`.
+export { SurfaceModel }
+export { SurfaceTick }
+// The Optical Diagnostics overlay's global, exported as a Rust type for `src/render/optical.rs`,
+// the export's diagnostic pass and the export dialog.
+export { OpticalModel }
+// The render jobs' global with its row and material structs, exported as Rust types for
+// `src/render/jobs.rs`.
+export { StillJobsModel, StillJobRow, StillMaterialChoice }
+export { StillEditModel } from "components/still_job_edit.slint";
+export { JobViewModel } from "components/job_view_banner.slint";
 
 export component AppWindow inherits Window {
     title: "Pleochroma Web";
@@ -69,20 +189,31 @@ export component AppWindow inherits Window {
     background: Theme.bg-darkest;
     default-font-family: "Segoe UI";
 
+    // Every popup menu reads the window's height here to know where it has room.
+    init => { PopupPlace.window_height = root.height; }
+    property <length> win_height: root.height;
+    changed win_height => { PopupPlace.window_height = root.win_height; }
+
     // Below this width the dock does not fit beside the main view: it becomes an
     // overlay, opened by the "Design" toggle at the main view's bottom-right corner.
     property <bool> narrow: root.width < 900px;
     // The guided walkthrough docks as a column beside the dock only where the main view
     // keeps a usable width (and never as the collapsed pill, which always floats).
-    // The Library and Cutting Mode screens cover the window; the floating guide panel
-    // (`GuideOverlayLayer`, above them) serves the lesson while either is open.
+    // The Library, Rough Planner and Cutting Mode screens cover the window; the floating guide
+    // panel (`GuideOverlayLayer`, above them) serves the lesson while any of them is open.
     property <bool> guide-docked: GuideModel.open && !root.narrow && root.width >= 1180px && !GuideModel.collapsed
-        && !LibraryModel.open && !CuttingModeModel.open;
+        && !LibraryModel.open && !CuttingModeModel.open && !RoughPlanModel.open;
+    // The Edit as Text, Export PNG or Render Jobs dialog is open over the page while the
+    // walkthrough is docked in its column: `GuideOverlayLayer` then draws the same panel at the
+    // window's top right, above the dialog, so the lesson stays readable and its Back / Next
+    // buttons stay usable.
+    property <bool> guide-parked: root.guide-docked
+        && (RawTextModel.is-open || RenderModel.export-open || StillJobsModel.open);
 
     // A dialog opening or closing removes any focused field without a `has-focus`
     // change, which would leave `AppModel.text-focus` stuck on and Ctrl+Z dead.
-    property <bool> dialog-open: GalleryModel.open || DesignSettingsModel.open || RetargetModel.is-open || MaterialReferenceModel.is-open || SnapshotModel.compare-open
-        || ShortcutsModel.open || TutorialsModel.browser-open || UserGuideModel.open || RenderModel.export-open || TiltModel.open || ConfirmModel.open;
+    property <bool> dialog-open: GalleryModel.open || DesignSettingsModel.open || MaterialEditorModel.open || ColorPatternModel.open || RetargetModel.is-open || MaterialReferenceModel.is-open || BaselineCompareModel.compare-open || (CompareModel.is-open && !CompareModel.optimizer-inline-open && !CompareModel.embedded-open)
+        || SweepModel.dialog-open || ShortcutsModel.open || TutorialsModel.browser-open || UserGuideModel.open || GlossaryModel.open || RenderModel.export-open || StillJobsModel.open || TiltModel.open || RawTextModel.is-open || CommandPaletteModel.open || ConfirmModel.open || PreferencesModel.dialog-open;
     changed dialog-open => {
         AppModel.text-focus = false;
         // The dialog's own scope held the keyboard focus; hand it back so the shortcuts
@@ -94,6 +225,30 @@ export component AppWindow inherits Window {
             } else if CuttingModeModel.open {
                 // A dialog opened from the menu bar over Cutting Mode: the screen takes the keys.
                 CuttingModeModel.focus-pulse += 1;
+            } else if RoughPlanModel.open {
+                // A dialog opened from the menu bar over the Rough Planner: the screen takes the keys.
+                RoughPlanModel.focus-pulse += 1;
+            } else {
+                shortcuts.focus();
+            }
+        }
+    }
+    // A focused field removed while its view stays open (a tab, a fold, a form that closes):
+    // `AppModel` releases its claim and the keys go back to whichever screen is on top.
+    Timer {
+        interval: 200ms;
+        running: AppModel.text-focus;
+        triggered => { AppModel.check-text-focus(); }
+    }
+    property <int> removed-field-pulse: AppModel.restore-focus-pulse;
+    changed removed-field-pulse => {
+        if !root.dialog-open {
+            if LibraryModel.open {
+                LibraryModel.focus-pulse += 1;
+            } else if CuttingModeModel.open {
+                CuttingModeModel.focus-pulse += 1;
+            } else if RoughPlanModel.open {
+                RoughPlanModel.focus-pulse += 1;
             } else {
                 shortcuts.focus();
             }
@@ -114,6 +269,23 @@ export component AppWindow inherits Window {
         AppModel.text-focus = false;
         if !root.library-open {
             if CuttingModeModel.open {
+                CuttingModeModel.focus-pulse += 1;
+            } else if RoughPlanModel.open {
+                RoughPlanModel.focus-pulse += 1;
+            } else {
+                shortcuts.focus();
+            }
+        }
+    }
+    // The Rough Planner is a full-window screen over the editor; closing it hands the keys back
+    // to the design library or Cutting Mode when one is open over or under it, else to the
+    // editor shortcuts.
+    property <bool> planner-open: RoughPlanModel.open;
+    changed planner-open => {
+        if !root.planner-open {
+            if LibraryModel.open {
+                LibraryModel.focus-pulse += 1;
+            } else if CuttingModeModel.open {
                 CuttingModeModel.focus-pulse += 1;
             } else {
                 shortcuts.focus();
@@ -138,7 +310,7 @@ export component AppWindow inherits Window {
                 activated => { AppModel.open-file(); }
             }
             MenuItem {
-                title: "Design Library... (Alt+L)";
+                title: "Library... (Alt+L)";
                 enabled: GuideModel.allows-file-ops();
                 activated => { LibraryModel.open-library(); }
             }
@@ -157,8 +329,8 @@ export component AppWindow inherits Window {
                 enabled: AppModel.has-design && GuideModel.allows-file-ops();
                 activated => { LibraryModel.save-current(); }
             }
-            MenuItem {
-                title: "Export .gcs (Experimental)";
+            if GuideModel.shows-advanced(): MenuItem {
+                title: "Export .gcs";
                 enabled: AppModel.has-design && GuideModel.allows-file-ops();
                 activated => { AppModel.save-gcs(); }
             }
@@ -182,6 +354,11 @@ export component AppWindow inherits Window {
                 enabled: AppModel.has-design && GuideModel.allows-file-ops();
                 activated => { AppModel.export-png(); }
             }
+            MenuItem {
+                title: "Render Jobs...";
+                enabled: GuideModel.allows-file-ops();
+                activated => { StillJobsModel.open-window(); }
+            }
         }
         Menu {
             title: "Edit";
@@ -194,6 +371,30 @@ export component AppWindow inherits Window {
                 title: "Redo (Ctrl+Y)";
                 enabled: AppModel.can-redo && GuideModel.allows-history();
                 activated => { AppModel.redo(); }
+            }
+            // One tier's angle over a range (`src/editor/sweep/mod.rs`), an Advanced tool:
+            // Simple leaves it out of the menu (the palette still lists it).
+            if GuideModel.shows-advanced(): MenuItem {
+                title: "Angle Sweep...";
+                enabled: AppModel.has-design && GuideModel.allows-advanced() && !SweepModel.dialog-open;
+                activated => { SweepModel.open-dialog(); }
+            }
+            // The cutting instructions as editable `.asc` text (`src/editor/raw_text.rs`), an
+            // Advanced tool: Simple leaves it out of the menu (the palette still lists it).
+            if GuideModel.shows-advanced(): MenuItem {
+                title: "Edit as Text...";
+                enabled: AppModel.has-design && GuideModel.allows-advanced() && !RawTextModel.is-open && !ConfirmModel.open;
+                activated => { RawTextModel.open(); }
+            }
+            MenuItem {
+                title: "Preferences... (Ctrl+,)";
+                enabled: GuideModel.allows-advanced();
+                activated => { PreferencesModel.dialog-open = true; }
+            }
+            MenuItem {
+                title: "Command Palette... (Ctrl+K)";
+                enabled: !ConfirmModel.open;
+                activated => { CommandPaletteModel.open-palette(); }
             }
         }
         Menu {
@@ -221,19 +422,26 @@ export component AppWindow inherits Window {
                 activated => { MaterialReferenceModel.open(); }
             }
             MenuItem {
-                title: "Snapshot Design";
-                enabled: AppModel.has-design && GuideModel.allows-advanced();
-                activated => { SnapshotModel.take(); }
-            }
-            MenuItem {
-                title: "Compare to Snapshot...";
-                enabled: AppModel.has-design && SnapshotModel.has-snapshot && GuideModel.allows-advanced();
-                activated => { SnapshotModel.compare(); }
-            }
-            MenuItem {
                 title: "Cutting Mode... (Alt+C)";
                 enabled: AppModel.has-design && CuttingModeModel.unavailable-reason == "" && GuideModel.allows-advanced();
                 activated => { CuttingModeModel.open-cutting-mode(); }
+            }
+        }
+        Menu {
+            title: "Library";
+            // The Rough Planner screen, over the editor (`src/planner`).
+            MenuItem {
+                title: "Plan Rough...";
+                activated => { RoughPlanModel.open-planner(); }
+            }
+            // The selected design's planner flag, also reachable while the library is open.
+            Menu {
+                title: "Selected Design";
+                MenuItem {
+                    title: "Exclude from or Include in Planner";
+                    enabled: LibraryModel.open && LibraryModel.has-selection;
+                    activated => { LibraryModel.toggle-planner-excluded(); }
+                }
             }
         }
         Menu {
@@ -253,8 +461,16 @@ export component AppWindow inherits Window {
                 activated => { UserGuideModel.open = true; }
             }
             MenuItem {
+                title: "Glossary";
+                activated => { GlossaryModel.open = true; GlossaryModel.opened(); }
+            }
+            MenuItem {
                 title: "Keyboard Shortcuts (?)";
                 activated => { ShortcutsModel.open = true; }
+            }
+            MenuItem {
+                title: "Licenses";
+                activated => { AppModel.open-licenses(); }
             }
         }
     }
@@ -290,8 +506,8 @@ export component AppWindow inherits Window {
                 return accept;
             } else if event.modifiers.alt && !event.modifiers.control && !event.modifiers.meta && (event.text == "1" || event.text == "2" || event.text == "3") {
                 // Alt+1/2/3 for the desktop's Ctrl+1/2/3, which the browser keeps for its own
-                // tabs. Only with a design open, and only where the walkthrough allows the tab.
-                if AppModel.has-design && (event.text == "1" ? GuideModel.allows-view-tabs() : true) {
+                // tabs. Only with a design open.
+                if AppModel.has-design {
                     AppModel.view-tab = event.text == "1" ? 0 : (event.text == "2" ? 1 : 2);
                     AppModel.view-tab-changed(AppModel.view-tab);
                 }
@@ -312,7 +528,34 @@ export component AppWindow inherits Window {
                     TierTableModel.solve();
                 }
                 return accept;
+            } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "," {
+                // Preferences. Cmd+, can be taken by the browser on macOS, so the Edit menu
+                // stays the main route there.
+                if GuideModel.allows-advanced() { PreferencesModel.dialog-open = true; }
+                return accept;
+            } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "k" {
+                // The command palette. The desktop also takes Ctrl+Shift+P, which Firefox keeps
+                // for its own private window, so the page does not bind it. Like Ctrl+O and
+                // Ctrl+S, winit keeps the browser's default action from running.
+                if !ConfirmModel.open { CommandPaletteModel.open-palette(); }
+                return accept;
+            } else if (event.modifiers.control || event.modifiers.meta) && event.modifiers.shift && (event.text == "k" || event.text == "K") {
+                // Keep as Trial (History tab, Trials view): the design as it is now, with its
+                // figures; the desktop's Ctrl+Shift+K. Gated like the History tab's other
+                // buttons, in the Advanced interface only, with no dialog open and no text
+                // field focused. Some browsers keep this chord for themselves; the buttons on
+                // the current Steps row and in the Trials view stay the way in.
+                if AppModel.has-design && !AppModel.text-focus && GuideModel.allows-history() && GuideModel.shows-advanced() && !root.dialog-open {
+                    TrialsModel.keep-trial();
+                }
+                return accept;
             } else if event.text == Key.Escape {
+                // A held Crystal Axis handle is cancelled first (the Render view has no key
+                // scope of its own): the axis goes back to how it was at the press.
+                if CrystalAxisModel.dragging {
+                    CrystalAxisModel.drag-cancel();
+                    return accept;
+                }
                 // The global fallback, after any dialog, drag or inline editor has taken its
                 // own Escape: clear the tier selection and dismiss the message.
                 SolidModel.clear-selection();
@@ -334,180 +577,72 @@ export component AppWindow inherits Window {
                 compact: root.width < 640px;
             }
 
-            // Fixed minimums, and the two `narrow` branches as direct `if` children
-            // positioned with `width/height: 100%`: this wrapper's layout
-            // contribution then does not depend on which branch is mounted. The
-            // branches read `root.width`, which would otherwise feed back into
-            // itself (a binding loop).
-            Rectangle {
-                min-width: 200px;
-                min-height: 160px;
-                vertical-stretch: 1;
-
-                if root.narrow: MainArea {
-                    width: 100%;
-                    height: 100%;
-                }
-                // The narrow window's way to the dock: a toggle over the main view, and
-                // the dock itself as a right-hand overlay with a click-away backdrop. The
-                // toggle sits at the bottom-right corner: the top-right is where the views'
-                // toolbars, timing readout and Render's Denoise / Settings buttons are.
-                if root.narrow && !DockModel.overlay-open: Rectangle {
-                    x: parent.width - self.width - 10px;
-                    y: parent.height - self.height - 10px;
-                    width: dock-toggle-label.preferred-width + 24px;
-                    height: 28px;
-                    background: dock-toggle-touch.has-hover ? Theme.bg-elevated : Theme.bg-card;
-                    border-radius: Theme.radius-sm;
-                    border-width: 1px;
-                    border-color: Theme.border-medium;
-                    dock-toggle-label := Text {
-                        text: AppModel.is-dirty ? "Design \u{2022}" : "Design";
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: Theme.accent-cyan;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    dock-toggle-touch := TouchArea {
-                        clicked => { DockModel.overlay-open = true; }
-                    }
-                }
-                if root.narrow && DockModel.overlay-open: Rectangle {
-                    width: 100%;
-                    height: 100%;
-                    background: Theme.overlay-backdrop;
-                    TouchArea {
-                        clicked => { DockModel.overlay-open = false; }
-                    }
-                    DesignDock {
-                        overlay: true;
-                        x: parent.width - self.width;
-                        y: 0;
-                        width: min(DockModel.width, parent.width - 24px);
-                        height: 100%;
-                    }
-                }
-                if !root.narrow: HorizontalLayout {
-                    width: 100%;
-                    height: 100%;
-                    spacing: 8px;
-                    MainArea {
-                        horizontal-stretch: 1;
-                    }
-                    // The guided walkthrough's column, where the window is wide enough to
-                    // spare one; everywhere else the floating panel (`GuideOverlayLayer`).
-                    if root.guide-docked: GuidePanel {
-                        horizontal-stretch: 0;
-                    }
-                    DesignDock {
-                        horizontal-stretch: 0;
-                        preferred-width: DockModel.width;
-                        min-width: DockModel.min-width;
-                    }
-                }
+            WorkArea {
+                narrow: root.narrow;
+                guide-docked: root.guide-docked;
+                guide-parked: root.guide-parked;
             }
 
             StatusStrip {}
         }
     }
 
-    // Cutting Mode: over the editor, under the toast and every dialog (a dialog opened from the
-    // menu bar must stay visible).
-    if CuttingModeModel.open: CuttingModeScreen {
+    // Cutting Mode, the Rough Planner, the design library, the toast and the verdict popover.
+    ScreenLayer {
         x: 0;
         y: 0;
         width: root.width;
         height: root.height;
     }
 
-    // The design library: over the editor and Cutting Mode, under the toast (import results)
-    // and every dialog (the delete confirmation).
-    if LibraryModel.open: LibraryScreen {
+    // The dialogs about the open design and its pictures, over the screens.
+    DialogLayer {
         x: 0;
         y: 0;
         width: root.width;
         height: root.height;
     }
 
-    if AppModel.toast-visible: Toast {
-        width: min(380px, root.width - 32px);
-        x: root.width - self.width - 16px;
-        y: root.height - self.height - 44px;
-        text: AppModel.message;
-        kind: AppModel.message-kind;
-        dismiss => { AppModel.dismiss-message(); }
-    }
-
-    // The verdict badge's popover (`components/verdict_badge.slint`): below the header at the
-    // right edge, over a transparent click-away layer. Escape closes it (the shortcuts above).
-    if VerdictModel.open && VerdictModel.level >= 0 && AppModel.has-design: Rectangle {
+    // Render Jobs (File > Render Jobs..., the header's chip): over the dialogs of the design.
+    if StillJobsModel.open: StillJobsDialog {
         x: 0;
         y: 0;
         width: root.width;
         height: root.height;
-        TouchArea {
-            clicked => { VerdictModel.open = false; }
+    }
+
+    // Edit as Text (Edit > Edit as Text..., the palette): over the editor and under the guide
+    // panel (`GuideOverlayLayer`) and under the Help dialogs its own help button opens. The
+    // The text box takes initial focus. The wrapping `FocusScope` lets Tab move among the
+    // dialog controls and lets Escape leave the source choices or comparison before closing.
+    if RawTextModel.is-open: FocusScope {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        init => { raw_text_dialog.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                raw_text_dialog.step_back();
+            } else if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            return accept;
         }
-        VerdictPopover {
-            width: min(360px, root.width - 16px);
-            x: max(8px, root.width - self.width - 8px);
-            // Below the header, which is taller when it is stacked (a narrow window).
-            y: root.width < 640px ? 90px : 54px;
-            height-limit: root.height * 0.6;
+        raw_text_dialog := RawTextDialog {
+            width: 100%;
+            height: 100%;
         }
-    }
-
-    if GalleryModel.open: NewDesignDialog {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-    }
-
-    if DesignSettingsModel.open && AppModel.has-design: DesignSettingsDialog {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-    }
-
-    if RetargetModel.is-open: RetargetDialog {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-    }
-
-    if MaterialReferenceModel.is-open: MaterialReferenceDialog {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-    }
-
-    if SnapshotModel.compare-open: SnapshotDialog {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-    }
-
-    if RenderModel.export-open: ExportDialog {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-    }
-
-    if TiltModel.open && AppModel.has-design: TiltDialog {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
     }
 
     if UserGuideModel.open: UserGuideDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    if GlossaryModel.open: GlossaryDialog {
         x: 0;
         y: 0;
         width: root.width;
@@ -522,6 +657,25 @@ export component AppWindow inherits Window {
     }
 
     if TutorialsModel.browser-open: TutorialBrowser {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    // Preferences: over the editor and under the guide panel (`GuideOverlayLayer`), which
+    // stays readable above it.
+    if PreferencesModel.dialog-open: PreferencesDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    // The command palette (Edit > Command Palette..., Ctrl+K): over every dialog, under the
+    // walkthrough panel and the unsaved-changes guard. A chosen command runs a moment after
+    // the palette closes.
+    if CommandPaletteModel.open: CommandPalette {
         x: 0;
         y: 0;
         width: root.width;
@@ -546,6 +700,7 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height;
         docked: root.guide-docked;
+        parked: root.guide-parked;
     }
 
     // Topmost: the unsaved-changes guard (`src/editor/unsaved.rs`) must sit over every

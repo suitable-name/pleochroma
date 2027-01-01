@@ -87,6 +87,36 @@ mod tests {
         assert!(data[0].1.toughness.is_some());
     }
 
+    #[test]
+    fn startup_reads_the_recorded_system_independently_of_the_gem_table() {
+        use pleochroma::optics::materials::CrystalSystem;
+
+        let mut absent = custom_row("No system", None);
+        absent.birefringence = 0.01;
+        let mut stored = absent.clone();
+        stored.name = "Recorded".to_owned();
+        stored.crystal_system = Some("Orthorhombic".to_owned());
+        let mut broken = stored.clone();
+        broken.name = "Broken table".to_owned();
+        broken.gem_data_json = Some("broken".to_owned());
+        let mut unknown = absent.clone();
+        unknown.name = "Unknown".to_owned();
+        unknown.crystal_system = Some("Unknown".to_owned());
+        unknown.gem_data_json = Some(r#"{"cleavage":"Basal"}"#.to_owned());
+        let rows = [absent, stored, broken, unknown];
+        let (materials, _) = initial_custom_materials_and_specific_gravity(&rows);
+        assert_eq!(materials[0].crystal_system, CrystalSystem::Trigonal);
+        let data = super::initial_custom_gem_data(&rows);
+        assert_eq!(data.len(), 3);
+        assert_eq!(data[0].0, "Recorded");
+        assert_eq!(data[1].0, "Broken table");
+        assert_eq!(data[0].1.crystal_system, Some(CrystalSystem::Orthorhombic));
+        assert_eq!(data[1].1, data[0].1);
+        assert_eq!(data[2].0, "Unknown");
+        assert_eq!(data[2].1.crystal_system, None);
+        assert_eq!(data[2].1.cleavage.as_deref(), Some("Basal"));
+    }
+
     // --- initial_custom_materials_and_specific_gravity ---
 
     /// Every row becomes a `GemMaterial`; only rows with a recorded specific gravity add an

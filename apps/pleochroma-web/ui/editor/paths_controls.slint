@@ -1,0 +1,509 @@
+// Controls of the browser's Design Paths view (`paths_view.slint`) and gallery: the desktop's
+// `R3Tile`, `R3Wide`, `R3Link`, `R3Delta`, `OptionRow`, `FormRow`, `WrapNote`, `TipButton` and
+// `ActionButton`, with the browser's `Theme` and the shared kit (`@pleochroma-kit`).
+import { Button } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { KitIcon, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A tile that picks one of a few options: a name and a one-line detail. It is a radio button to
+// a screen reader; the accessible name is `reader-label` when given, else the text.
+export component R3Tile inherits Rectangle {
+    in property <string> text;
+    in property <string> reader-label;
+    in property <string> detail;
+    in property <string> hint;
+    in property <string> icon;
+    in property <bool> on: false;
+    in property <bool> enabled: true;
+    in property <length> h: 44px;
+    callback picked();
+
+    height: root.h;
+    border-radius: 10px;
+    opacity: root.enabled ? 1.0 : 0.5;
+    background: root.on ? Theme.accent-cyan-surface : (touch.has-hover && root.enabled ? Theme.bg-card-hover : Theme.bg-input);
+    border-width: (root.on || fs.has-focus) ? 2px : 1px;
+    border-color: fs.has-focus ? Theme.accent-cyan-hover : (root.on ? Theme.accent-cyan : Theme.border-subtle);
+    accessible-role: AccessibleRole.radio-button;
+    accessible-label: root.reader-label != "" ? root.reader-label : root.text;
+    accessible-description: root.detail + (root.detail != "" && root.hint != "" ? ". " : "") + root.hint;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => {
+        if root.enabled {
+            root.picked();
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.picked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            KitIcon { d: root.icon; size: 18px; ink: root.on ? Theme.accent-cyan : Theme.text-secondary; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            // The tile's own label and description say both texts.
+            Text {
+                text: root.text;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                overflow: elide;
+                accessible-role: none;
+            }
+            if root.detail != "": Text {
+                accessible-role: none;
+                text: root.detail;
+                font-size: 10px;
+                color: Theme.text-secondary;
+                overflow: elide;
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { fs.focus(); root.picked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// A figure with its change as a chip. The change carries an arrow as well as a color, so the
+// meaning never rests on color alone. `trend`: 1 better, -1 worse, 0 about the same. `arrow`:
+// 1 up, -1 down, 0 none.
+export component R3Delta inherits Rectangle {
+    in property <string> text;
+    in property <int> trend: 0;
+    in property <int> arrow: 0;
+    in property <string> hint;
+    // What a screen reader says instead of the text with its better/worse reading.
+    in property <string> reader-label;
+    // The best value of its column: an outline.
+    in property <bool> best: false;
+
+    height: 18px;
+    width: delta_text.preferred-width + 12px;
+    border-radius: 9px;
+    background: root.trend > 0 ? Theme.badge-emerald-bg : (root.trend < 0 ? Theme.danger-surface : Theme.tint-neutral);
+    border-width: root.best ? 1px : 0px;
+    border-color: Theme.accent-cyan;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.reader-label != "" ? root.reader-label
+        : root.text + (root.trend > 0 ? ", better" : (root.trend < 0 ? ", worse" : ", about the same")) + (root.best ? ", best of the list" : "");
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    delta_text := Text {
+        x: 6px;
+        height: parent.height;
+        text: (root.arrow > 0 ? "▲ " : (root.arrow < 0 ? "▼ " : "")) + root.text;
+        font-size: 10px;
+        font-weight: 700;
+        color: root.trend > 0 ? Theme.accent-emerald : (root.trend < 0 ? Theme.danger : Theme.text-muted);
+        vertical-alignment: center;
+    }
+}
+
+// A full-width action button (the main action of a view: Explore Paths).
+export component R3Wide inherits Rectangle {
+    in property <string> text;
+    in property <string> reader-label;
+    in property <string> detail;
+    in property <string> hint;
+    in property <string> icon;
+    in property <bool> enabled: true;
+    in property <int> kind: 1;
+    in property <length> h: 40px;
+    callback clicked();
+    // Whether the button holds the keyboard, and the way to give it the keyboard.
+    out property <bool> held: fs.has-focus;
+    forward-focus: fs;
+
+    property <bool> is-primary: root.kind == 1;
+    property <color> ink: !root.enabled ? Theme.text-disabled : (root.is-primary ? Theme.text-on-accent : Theme.text-primary);
+
+    height: root.h;
+    border-radius: 10px;
+    background: !root.enabled
+        ? (root.is-primary ? Theme.surface-disabled : transparent)
+        : (root.is-primary
+            ? (touch.has-hover ? Theme.accent-cyan-hover : Theme.accent-cyan)
+            : (touch.has-hover ? Theme.bg-card-hover : Theme.bg-card));
+    border-width: fs.has-focus ? 2px : (root.is-primary ? 0px : 1px);
+    border-color: fs.has-focus ? Theme.accent-cyan-hover : Theme.border-medium;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.reader-label != "" ? root.reader-label : root.text;
+    accessible-description: root.hint;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            KitIcon { d: root.icon; size: 14px; ink: root.ink; stroke: 2.2px; }
+        }
+        Text {
+            text: root.text;
+            font-size: 14px;
+            font-weight: 700;
+            color: root.ink;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+        if root.detail != "": Text {
+            text: root.detail;
+            font-size: 12px;
+            color: root.ink;
+            opacity: 0.75;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// A text link: a quiet action in the cyan of the panel ("Gallery", "Start").
+export component R3Link inherits Rectangle {
+    in property <string> text;
+    in property <string> reader-label;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <color> ink: Theme.accent-cyan;
+    callback clicked();
+
+    height: 22px;
+    width: link_text.preferred-width + 8px;
+    border-radius: 6px;
+    border-width: fs.has-focus ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.reader-label != "" ? root.reader-label : root.text;
+    accessible-description: root.hint;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    link_text := Text {
+        x: 4px;
+        height: parent.height;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: !root.enabled ? Theme.text-disabled : (touch.has-hover ? Theme.accent-cyan-hover : root.ink);
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// A word-wrapped note as tall as its wrapped text.
+export component WrapNote inherits Rectangle {
+    in property <string> text;
+    in property <length> font_size: 10px;
+    in property <int> font_weight: 400;
+    in property <brush> ink: Theme.text-muted;
+    // 0: as many lines as the text needs. Above 0: at most that many lines, the last one elided,
+    // and the full text is the tooltip and the accessible text.
+    in property <int> max_lines: 0;
+
+    height: root.max_lines > 0 ? min(note_text.preferred-height, root.max_lines * root.font_size * 1.35) : note_text.preferred-height;
+
+    if root.max_lines > 0 && note_text.preferred-height > root.height + 1px: Tooltip { TooltipText { text: @markdown("\{root.text}"); } }
+    note_text := Text {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.max_lines > 0 ? root.height : self.preferred-height;
+        overflow: root.max_lines > 0 ? TextOverflow.elide : TextOverflow.clip;
+        text: root.text;
+        font-size: root.font_size;
+        font-weight: root.font_weight;
+        color: root.ink;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+}
+
+// A tick box with a label that wraps and can be clicked. The whole row is the check box for a
+// screen reader; the tooltip shows over the row.
+export component OptionRow inherits Rectangle {
+    in property <string> label;
+    in property <string> tip;
+    in property <bool> active: true;
+    in-out property <bool> checked: false;
+    // `controlled`: a press does not write `checked`, it only reports the new value (the two rows
+    // of one choice, where the model decides which is on).
+    in property <bool> controlled: false;
+    callback toggled(bool);
+
+    function flip() {
+        if root.controlled {
+            root.toggled(!root.checked);
+        } else {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    height: max(28px, option_label.preferred-height + 10px);
+    border-radius: 6px;
+    border-width: option_focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    accessible-role: AccessibleRole.checkbox;
+    accessible-label: root.label;
+    accessible-description: root.tip;
+    accessible-enabled: root.active;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.active {
+            root.flip();
+        }
+    };
+
+    option_focus := FocusScope {
+        enabled: root.active;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.flip();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    HorizontalLayout {
+        padding-left: 2px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 5px;
+                background: root.checked ? Theme.accent-cyan : transparent;
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent-cyan : Theme.border-medium;
+                opacity: root.active ? 1.0 : 0.5;
+                if root.checked: KitIcon { x: 2px; y: 2px; d: KitIcons.check; size: 14px; ink: Theme.text-on-accent; stroke: 2.4px; }
+            }
+        }
+        option_label := Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.label;
+            font-size: 12px;
+            color: root.active ? Theme.text-primary : Theme.text-muted;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+    TouchArea {
+        enabled: root.active;
+        mouse-cursor: pointer;
+        clicked => {
+            option_focus.focus();
+            root.flip();
+        }
+    }
+    if root.tip != "": Tooltip { TooltipText { text: @markdown("\{root.tip}"); } }
+}
+
+// One labelled row of the Paths form: a fixed-width label cell on the left, the input on the
+// right, and a tooltip over both.
+export component FormRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> tooltip;
+    in property <length> label_width: 88px;
+
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 6px;
+        Rectangle {
+            width: root.label_width;
+            if root.tooltip != "": Tooltip { TooltipText { text: @markdown("\{root.tooltip}"); } }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.label;
+                    font-size: 10px;
+                    color: Theme.text-muted;
+                    overflow: elide;
+                }
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            if root.tooltip != "": Tooltip { TooltipText { text: @markdown("\{root.tooltip}"); } }
+            HorizontalLayout {
+                padding: 1px;
+                spacing: 4px;
+                @children
+            }
+        }
+    }
+}
+
+// The standard button with a tooltip. It sizes itself like the standard button does and takes
+// Tab, Space and Enter from it.
+export component TipButton inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    callback clicked();
+    // Whether the button holds the keyboard.
+    out property <bool> held: tip_button.has-focus;
+
+    min-width: tip_button.min-width;
+    min-height: tip_button.min-height;
+    preferred-width: tip_button.preferred-width;
+    preferred-height: tip_button.preferred-height;
+
+    tip_button := Button {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        enabled: root.enabled;
+        accessible-label: root.text;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// A plain text button with colors the caller chooses (the gallery's Close button and the preview
+// bar's buttons).
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <image> icon;
+    in property <color> fill: Theme.surface-sunken;
+    in property <color> hover_fill: Theme.surface-raised;
+    in property <color> ink: Theme.text-primary;
+    in property <color> edge: Theme.border-dialog;
+    in property <length> font_size: 11px;
+    in property <int> weight: 600;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    // The width the label needs: its text, the two 10 px paddings and, with an icon, the icon and
+    // its gap. A button with a fixed width takes `max(its width, natural_width)`.
+    out property <length> natural_width: action_label.preferred-width + 20px + (root.icon.width > 0 ? 18px : 0px);
+
+    height: 30px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: action_touch.has-hover && root.enabled ? root.hover_fill : root.fill;
+    border-width: action_focus.has-focus ? 2px : 1px;
+    border-color: action_focus.has-focus ? Theme.accent-cyan-hover : root.edge;
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-description: root.hint;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    };
+
+    action_focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                colorize: root.ink;
+                width: 12px;
+                height: 12px;
+            }
+        }
+        action_label := Text {
+            text: root.text;
+            font-size: root.font_size;
+            font-weight: root.weight;
+            color: root.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    action_touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}

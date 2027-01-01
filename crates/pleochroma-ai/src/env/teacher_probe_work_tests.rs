@@ -34,13 +34,19 @@ fn staged_probes_preserve_ordered_secants_winners_and_counts() {
             assert!(work.poll());
         }
         for (work, expected) in prepared.into_iter().zip(expected) {
-            assert_probe(env.complete_tier_probe(work), expected);
+            assert_probe(
+                env.complete_tier_probe(work).expect("ready probe"),
+                expected,
+            );
         }
     }
     for (tier, h) in [(usize::MAX, 0.25), (0, f64::NAN), (0, 0.0)] {
         let mut work = env.prepare_tier_probe(tier, h);
         assert!(work.poll());
-        assert_probe(env.complete_tier_probe(work), env.probe_tier(tier, h));
+        assert_probe(
+            env.complete_tier_probe(work).expect("ready probe"),
+            env.probe_tier(tier, h),
+        );
     }
 }
 
@@ -61,7 +67,10 @@ fn pool_workers_share_both_probe_sides_without_changing_results() {
             .map(|&tier| {
                 let mut work = env.prepare_tier_probe_with(tier, h, false);
                 assert!(work.poll());
-                (env.complete_tier_probe(work), env.probe_tier(tier, h))
+                (
+                    env.complete_tier_probe(work).expect("ready probe"),
+                    env.probe_tier(tier, h),
+                )
             })
             .unzip()
     });

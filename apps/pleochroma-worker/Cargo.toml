@@ -12,7 +12,7 @@ documentation = "https://docs.rs/pleochroma-worker"
 keywords = ["gemstone", "raytracer", "server", "rendering", "spectral"]
 categories = ["command-line-utilities", "network-programming", "rendering"]
 publish = { workspace = true }
-# Both binaries are declared below; `src/bin/*` is not scanned for a third one.
+# The binary is declared below; `src/bin/*` is not scanned for another one.
 autobins = false
 # `cargo run -p pleochroma-worker` runs the program itself, not the console twin.
 default-run = "pleochroma-worker"
@@ -21,25 +21,20 @@ default-run = "pleochroma-worker"
 name = "pleochroma-worker"
 path = "src/main.rs"
 
-# The console twin of `pleochroma-worker`, a tiny launcher that finds the sibling program,
-# runs it with the same arguments and standard streams, waits and returns its exit code.
-# Cargo cannot produce a `.com` file: packaging copies this binary's output to the worker's
-# own name with `.com` on Windows (`pleochroma-worker.com`; the `build-worker` and
-# `windows-console-twins` workflows do it); the launcher starts the `.exe` of its own name.
-# It needs no feature and no worker code, so it builds in every configuration.
-[[bin]]
-name = "pleochroma-worker-console"
-path = "src/bin/console.rs"
+# The console twin of `pleochroma-worker` is its own package, `apps/pleochroma-worker-console`:
+# a tiny launcher that finds the sibling program, runs it with the same arguments and standard
+# streams, waits and returns its exit code. Cargo cannot produce a `.com` file: packaging copies
+# its output to the worker's own name with `.com` on Windows (`pleochroma-worker.com`; the
+# `build-worker` and `windows-console-twins` workflows do it).
 
 [dependencies]
-# The new-version notice `main.rs` logs first (skipped with `--no-update-check` or
-# PLEOCHROMA_NO_UPDATE_CHECK).
+# The new-version notice `main.rs` logs (at start for `serve` and `join`, at the end of a one-shot
+# command; skipped with `--no-update-check` or PLEOCHROMA_NO_UPDATE_CHECK).
 pleochroma-update = { workspace = true }
 # `pleochroma-vault`'s `Database` methods return `anyhow::Result` -- `crate::serve::library`
 # matches on those errors directly (to log the real reason server-side while reporting
 # a generic message to the peer -- see that module's doc comment).
 anyhow = { workspace = true }
-bytemuck = { workspace = true, optional = true }
 # Always present: `crate::serve::library` decodes a stored `.asc` attachment with
 # `pleochroma_formats::asc::decode_asc_bytes` (many are Windows-1252). Already in the
 # graph through `pleochroma-vault`.
@@ -48,12 +43,13 @@ pleochroma-formats = { workspace = true }
 # possible (`--db`, or the default `facet_diagrams.sqlite` -- see `crate::serve::library`
 # and `pleochroma_vault::db::sqlite::Database::open_read_only`).
 pleochroma-vault = { workspace = true }
+# The font license text and the font's name and version, printed by `--licenses`.
+pleochroma-text = { workspace = true }
 # `pleochroma-net` already depends on `pleochroma` with the `serde` feature on (for
 # `SceneState`'s nested types, gated behind `pleochroma-net`'s own `render` feature); this
 # crate also names `pleochroma::` directly (`gpu_backend::GpuBackend`, the CPU tracer's
 # `optics::raytracer`, `renderer::buffers::MAX_ABSORPTION_BANDS`), so it needs its own
-# dependency line too, not merely a re-export. Beam tracing (retired) is this crate's own `beam`
-# feature, not part of this line.
+# dependency line too, not merely a re-export.
 pleochroma = { workspace = true, features = ["serde", "stone-shadow"], optional = true }
 # Always present: the wire protocol (library-protocol types are always compiled in;
 # `pleochroma-net`'s own `render` feature -- which pulls in `pleochroma`-dependent types like
@@ -67,7 +63,7 @@ toml = { workspace = true }
 argon2 = "0.6.0"
 aes-gcm = "0.11.1"
 # Headless `serve`: Ctrl-C and SIGTERM shut the coordinator down cleanly (exit 0).
-ctrlc = { version = "3.5.3", features = ["termination"] }
+ctrlc = { version = "3.5.4", features = ["termination"] }
 # The pairing QR code (the window's pairing dialog and `cert issue-token` in a terminal), and
 # for the coordinator window (`gui` feature) its clipboard copy
 # (kept out of clipboard history and monitoring), and the wizard's folder pickers.
@@ -75,7 +71,7 @@ qrcode = { version = "0.15.0", default-features = false }
 arboard = { version = "3.7.0", default-features = false, optional = true }
 rfd = { workspace = true, optional = true }
 # The coordinator window (`gui` feature). The same features as Pleochroma Cut's window.
-slint = { workspace = true, optional = true, features = ["std", "backend-default", "renderer-femtovg", "renderer-software", "accessibility", "compat-1-2", "system-tray"] }
+slint = { workspace = true, optional = true, features = ["std", "backend-default", "renderer-femtovg", "renderer-software", "accessibility", "compat-1-2", "system-tray", "unstable-winit-030", "raw-window-handle-06"] }
 # Durable server jobs (`worker` feature, `crate::jobs`): a stored job IS the desktop render
 # queue's `RenderJobFile` (`*.job.json`), and its states and recovery rule are that crate's.
 pleochroma-render-jobs = { workspace = true, optional = true }
@@ -88,12 +84,6 @@ pleochroma-dispatch = { workspace = true, optional = true }
 pleochroma-editor = { workspace = true, optional = true }
 glam = { workspace = true, features = ["bytemuck"], optional = true }
 image = { workspace = true, features = ["png"], optional = true }
-# Decodes a `ClientMessage` (CANCEL or RenderRequest) raw postcard bytes directly in
-# `stream_emit::poll_for_client_message`, which already has the payload as a `Vec<u8>`
-# (read with its own timeout-tolerant loop) -- `pleochroma_net::messages::read_message` isn't
-# reusable there since it reads from a `Read` itself rather than decoding bytes already
-# in hand.
-postcard = { workspace = true, optional = true }
 # `pki` module (the `cert init`/`issue-server`/`issue-client` subcommands) and mutual
 # TLS itself: in-process CA/leaf certificate generation and the TLS wrapping every
 # accepted connection goes through, regardless of whether this build has render
@@ -105,7 +95,9 @@ rcgen = { workspace = true }
 # enrollment secret, rather than adding a new randomness dependency.
 ring = "0.17.14"
 rustls = { workspace = true }
-# Scene-file loading for the `render` subcommand only.
+# JSON of the render half (`worker` feature): the scene files of the `render` subcommand, the
+# stored job files (`jobs::store`), the job commands of the control channel (`control::jobs`)
+# and the window's Tools page (`gui::pages::tools`).
 serde_json = { workspace = true, optional = true }
 # `enroll`/`enroll_client` modules (token-based cert enrollment -- see `enroll.rs`'s
 # module doc comment): reused here (and by `crate::serve::library`'s per-design
@@ -128,20 +120,44 @@ tracing-subscriber = { workspace = true }
 # dependency of `rustls`).
 zeroize = "1.9.2"
 
-# Payload codec measurement only (`examples/payload_codec_bench.rs`). The production
-# codecs now live in `pleochroma-net` (`radiance::payload`, behind its default-on
-# `compression` feature); the bench keeps its own direct dependency because it also
-# measures variants production never sends (unshuffled LZ4/zstd, zstd level 3).
-[dev-dependencies]
-lz4_flex = "0.14.2"
-# `tests/gui_screens.rs`: the coordinator window's screenshots (software renderer).
-uiprobe = { workspace = true, features = ["screenshots"] }
-zstd = "0.14.5"
+# The Linux tray host watch (`platform::tray`): the session bus's `NameOwnerChanged` signal for
+# `org.kde.StatusNotifierWatcher`, read with `zbus::block_on` on the watch's own thread. Only
+# the built-in runtime (`default-rt`) and the proxies are on: never `tokio`. `futures-lite` reads
+# the next signal of the stream zbus gives; it is in the build already, through zbus 5 and smol's
+# crates below the UI toolkit. Optional: only the window (`gui`) has a tray icon.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+futures-lite = { version = "2.7.0", default-features = false, optional = true }
+zbus = { version = "6.8.0", default-features = false, features = ["default-rt", "proxy"], optional = true }
 
-# The coordinator window's screenshots (`tests/gui_screens.rs`, written in wave 8).
+# The Win32 calls (foreground grant, keep-awake, the login entry, the console), as typed
+# bindings instead of hand-written `extern` blocks: a wrong signature is undefined behaviour
+# no compiler check sees. The same version as `pleochroma-cut`'s, with
+# only the features these calls need.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Power", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+# Tests only: the wire-format tests of `serve::zoning` and `serve::tests::zoning` encode and
+# decode postcard bytes. No production code of this crate calls it.
+postcard = { workspace = true }
+# `PeerLink::record_write`, so link tests feed write durations instead of sleeping.
+pleochroma-net = { workspace = true, features = ["test-support"] }
+# This crate itself, only to switch `test-support` on for `tests/`. `default-features = false`:
+# the feature set of the run stays what the command line chose.
+pleochroma-worker = { path = ".", default-features = false, features = ["test-support"] }
+# `tests/rules/main.rs`: the shared source-tree rules checker (dev-only workspace member).
+pleochroma-rules = { workspace = true }
+# `serve::library::tests::source`: the library's own test designs (skipped at run time when
+# the design files are absent), as in the other apps; without it the test compiled only when
+# another workspace crate happened to switch the feature on.
+pleochroma-vault = { workspace = true, features = ["test-designs"] }
+# `tests/gui_screens/main.rs`: the coordinator window's screenshots (software renderer).
+uiprobe = { workspace = true, features = ["screenshots"] }
+
+# The coordinator window's screenshots (`tests/gui_screens/main.rs`).
 [[test]]
 name = "gui_screens"
-path = "tests/gui_screens.rs"
+path = "tests/gui_screens/main.rs"
 required-features = ["gui"]
 # uiprobe needs its own single-threaded main; run it on request:
 # `cargo test -p pleochroma-worker --test gui_screens`.
@@ -153,6 +169,8 @@ test = false
 [[example]]
 name = "capture_frame_payloads"
 required-features = ["worker"]
+# Its sub-batch sizing and doc facts have tests; examples do not run their tests unless asked.
+test = true
 
 # Writes a fixed training `SceneState` to a JSON file -- needs `worker` for
 # `pleochroma-net`'s `SceneState`/`render` types. See that example's own doc comment;
@@ -160,6 +178,13 @@ required-features = ["worker"]
 [[example]]
 name = "write_pgo_scene"
 required-features = ["worker"]
+
+# The codec benchmark's tests (flags, timing loop, link ranking, report lines, the production codecs
+# on captures and crafted bombs, 8-bit conversion) run with `cargo test` because of `test = true`.
+[[example]]
+name = "payload_codec_bench"
+path = "examples/payload_codec_bench/main.rs"
+test = true
 
 [features]
 default = ["gui", "gpu"]
@@ -174,13 +199,13 @@ default = ["gui", "gpu"]
 # (`crate::assets`) with the exact decoder the viewer uses.
 # A worker build also accepts zoned scenes (it advertises the zoning capability bit and
 # handles the separate `ZoningPayload` message).
-worker = ["dep:pleochroma", "dep:pleochroma-dispatch", "dep:pleochroma-editor", "dep:pleochroma-render-jobs", "dep:glam", "dep:bytemuck", "dep:postcard", "dep:serde_json", "dep:image", "pleochroma/hdr", "pleochroma-net/render"]
+worker = ["dep:pleochroma", "dep:pleochroma-dispatch", "dep:pleochroma-editor", "dep:pleochroma-render-jobs", "dep:glam", "dep:serde_json", "dep:image", "pleochroma/hdr", "pleochroma-net/render"]
 # GPU with no render capacity is meaningless, so this implies `worker`. Routes tracing
 # through pleochroma's verified GPU megakernel (`pleochroma::renderer::gpu::frame::GpuFrameRenderer`,
-# wrapped by this crate's own `gpu_backend::GpuBackend`) for both `render` and `serve`,
-# falling back to the CPU tracer per batch whenever the GPU declines (no adapter,
-# `--only-cpu`, a scene past the adapter's buffer limits, or a lost device -- see
-# `gpu_backend`'s own doc comment; every material is GPU-supported). On by default
+# wrapped by `pleochroma::renderer::gpu_backend::GpuBackend`, which lives in `pleochroma`) for
+# both `render` and `serve`, falling back to the CPU tracer per batch whenever the GPU declines
+# (no adapter, `--only-cpu`, a scene the GPU cannot trace, a scene past the adapter's buffer
+# limits, or a lost device -- see that type's doc comment). On by default
 # (`default = ["gui", "gpu"]`); a headless server without a GPU adapter can build
 # `--no-default-features --features worker` to leave `wgpu`/`pollster` out.
 gpu = ["worker", "pleochroma/gpu"]
@@ -188,35 +213,41 @@ gpu = ["worker", "pleochroma/gpu"]
 # `serve::connection::live_pass` and the coordinator's forwarding relay (`coordinator::live_pass`).
 # Parked and off by default: a worker without it answers every `LivePassRequest` with
 # `UNSUPPORTED_REQUEST` and keeps the connection, and a coordinator refuses instead of forwarding.
-# Implies `worker`; `beam` implies it. Its tests run whenever the feature is on.
+# Implies `worker`. Its tests run whenever the feature is on.
 adaptive-sampling = ["worker"]
-# Beam tiles: `render_core::beam`, the own lane's `serve::connection::beam_tiles` and
-# the coordinator's forwarding relay (`coordinator::beam_tiles`). Retired and off by
-# default: a worker without it answers every `BeamTileRequest` with `UNSUPPORTED_REQUEST` and keeps the
-# connection. Implies `worker`; with `gpu` too the tiles also run on the GPU beam engine. Its tests
-# compile only with `RUSTFLAGS="--cfg beam_tests"` (scripts/run_beam_tests.sh).
-beam = ["worker", "adaptive-sampling", "pleochroma/beam"]
-# Experimental features bundle: beam tiles and adaptive live passes, the worker's half of
+# Experimental features bundle: adaptive live passes, the worker's half of
 # `pleochroma-cut`'s `experimental` bundle, so an experimental desktop build finds workers that
-# answer its beam tiles and live passes. The PGO scripts' experimental switch turns it on.
-experimental = ["beam", "adaptive-sampling"]
-# The coordinator window (`crate::gui`, `ui/app.slint`), on by default since 0.12.0. Implies
+# answer its live passes. The PGO scripts' experimental switch turns it on.
+experimental = ["adaptive-sampling"]
+# The coordinator window (`crate::gui`, `ui/app.slint`), on by default. Implies
 # `worker`. It also makes the Windows build of `pleochroma-worker` a Windows-subsystem program
 # (no console; the `pleochroma-worker-console` twin carries the command line). A headless server
 # build is `--no-default-features --features worker` (add `gpu` for GPU rendering).
-gui = ["worker", "dep:slint", "dep:arboard", "dep:rfd"]
+gui = ["worker", "dep:slint", "dep:arboard", "dep:rfd", "dep:slint-build", "dep:pleochroma-ui-kit", "dep:zbus", "dep:futures-lite"]
+# The shared test helpers (`crate::test_support`): temp-folder guard, scene and HDR fixtures, server
+# fixtures, the window tests' fake backend, and the seam that refuses helper threads
+# (`pleochroma::share_out::refuse_helpers`). Off by default and never in a release build. Unit tests
+# get the module through `cfg(test)`; the integration tests in `tests/` compile the library
+# without it, so the crate's dev-dependency on itself (below) switches this feature on for them.
+test-support = [
+    "pleochroma?/field-solve-injection",
+    "pleochroma?/refuse-helpers",
+    "pleochroma-vault/test-designs",
+]
 
 [lints]
 workspace = true
 
 [build-dependencies]
 # The shared Slint kit and theme (`@pleochroma-kit` imports), as a library path for slint-build.
-pleochroma-ui-kit = { workspace = true }
+# Optional: only the `gui` feature turns it on (`build.rs` compiles the window under
+# `#[cfg(feature = "gui")]`; a build script is compiled with the features of its package).
+pleochroma-ui-kit = { workspace = true, optional = true }
 # Unconditional on purpose: a `[target.'cfg(windows)'.build-dependencies]` gate follows
 # the platform the build script is evaluated for, so a Windows binary cross-compiled
 # from Linux lost its icon. `build.rs` decides at run time from `CARGO_CFG_TARGET_OS`
 # whether to embed anything; `winresource` compiles on every host.
 winresource = { workspace = true }
-# Compiles `ui/app.slint` when the `gui` feature is on (`build.rs` checks `CARGO_FEATURE_GUI`).
-# Unconditional: a build script cannot be gated on its own package's features.
-slint-build = { workspace = true }
+# Compiles `ui/app.slint`. Optional, enabled by the `gui` feature: a library-only server
+# (`--no-default-features`) does not build the Slint compiler and its dependency tree.
+slint-build = { workspace = true, optional = true }

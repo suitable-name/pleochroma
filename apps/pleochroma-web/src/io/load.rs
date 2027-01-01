@@ -10,19 +10,19 @@
 //! Nothing here panics on bad input: every failure is a readable `Err(String)`.
 
 use crate::app::state::{DesignSource, DesignState, WebApp};
-use pleochroma_cut_core::{
-    History,
-    native::{
-        LoadedDesign, MaterialResolution, design_from_str, try_gem_material_from_custom_snapshot,
-    },
-};
+use pleochroma_cut_core::native::{LoadedDesign, MaterialResolution, design_from_str};
 use pleochroma_editor::{
     EditorSession,
-    files::{InputFileKind, convert_foreign_design},
+    files::{InputFileKind, convert_foreign_design, converted_refusal},
     loading::design_from_asc_text,
 };
 use pleochroma_formats::asc::decode_asc_bytes;
-use pleochroma_web_core::open_route::asc_name_for_design_file;
+use pleochroma_web_core::{
+    design_meta::uuid_v4_from_bytes,
+    design_state::SavedFile,
+    document_material::{carry_file_material, load_notes_sentence},
+    open_route::asc_name_for_design_file,
+};
 
 /// A loaded design and what the open message should add about it.
 pub struct Opened {
@@ -32,28 +32,35 @@ pub struct Opened {
     pub notes: Vec<String>,
     /// Whether a note is something the user must look at (a warning, not success).
     pub needs_attention: bool,
+    /// The file a picked or dropped `.psdd` or `.asc` was opened from, for "Edit as Text"'s
+    /// Compare With...; `None` for a converted or restored design. `commit_opened` puts it
+    /// on the design; the design library's own open path ignores it.
+    pub saved_file: Option<SavedFile>,
 }
 
 /// A session over a freshly loaded design, with an empty undo history.
 fn session(design: pleochroma_cut_core::Design) -> EditorSession {
-    EditorSession::with_history(design, History::new())
+    EditorSession::opened(design)
 }
 
 /// A bare `.asc` file.
 ///
 /// # Errors
 ///
-/// The `.asc` parser's message when the text is not a cutting schedule.
+/// The `.asc` parser's message when the text does not hold readable cutting instructions.
 pub fn load_asc(file_name: &str, bytes: &[u8]) -> Result<Opened, String> {
     let text = decode_asc_bytes(bytes);
     let loaded = design_from_asc_text(file_name, &text, None)
-        .map_err(|e| format!("\"{file_name}\" is not a readable .asc cutting schedule: {e}"))?;
-    let mut design = DesignState::new(session(loaded.design), DesignSource::Asc);
+        .map_err(|e| format!("\"{file_name}\" does not hold readable .asc cutting instructions: {e}"))?;
+    let source = DesignSource::Asc;
+    let saved_file = DesignState::saved_file_for_opening(&source, file_name, &text);
+    let mut design = DesignState::new(session(loaded.design), source);
     design.asc_filename = loaded.asc_filename;
     Ok(Opened {
         design,
         notes: Vec::new(),
         needs_attention: false,
+        saved_file,
     })
 }
 
@@ -72,7 +79,7 @@ pub fn load_converted(
         .map_err(|e| format!("Cannot open \"{file_name}\": {e}"))?;
     let mut loaded = design_from_asc_text(&converted.asc_file_name, &converted.asc_text, None)
         .map_err(|e| {
-            format!("Cannot open \"{file_name}\": the converted schedule does not parse: {e}")
+            format!("Cannot open \"{file_name}\": {}", converted_refusal(&e))
         })?;
     loaded.design.apply_imported_frosting(&converted.frosting);
     let source = if kind == InputFileKind::Gem {
@@ -92,61 +99,70 @@ pub fn load_converted(
         design,
         notes,
         needs_attention,
+        saved_file: None,
     })
 }
 
-/// Registers a design file's custom-material snapshot (when its material is not a
-/// built-in) and returns the note to show, plus whether the material is still
-/// unresolved.
+/// Takes the material data a design file carries for its (custom) material and returns the
+/// note to show, plus whether the material needs attention.
+///
+/// A name the stored library holds with equal data uses the library's material. Any other
+/// data is the document's own: the design selects it as "<name> (from design file)", and a
+/// save writes it back under `name`. A design naming a material nobody holds, without data,
+/// stays unresolved.
 fn restore_material(
-    app: &mut WebApp,
+    app: &WebApp,
     design: &mut DesignState,
     resolution: MaterialResolution,
     snapshot: Option<pleochroma_cut_core::native::CustomMaterialSnapshot>,
 ) -> (Option<String>, bool) {
     let name = design.session.design.material.name.clone();
     if let (Some(snapshot), Some(name)) = (snapshot, name) {
-        // The color travels in the snapshot, so the restored material is the one saved. A
-        // snapshot with a number this build cannot use is refused, and the note says why.
-        let restored = try_gem_material_from_custom_snapshot(&name, &snapshot)
-            .map_err(|error| {
-                format!("'{name}' could not be restored from this file's material data: {error}")
-            })
-            .and_then(|material| app.register_custom_material(material));
-        match restored {
-            Ok(()) => {
-                design.remember_custom_snapshot(&name, snapshot);
-                (
-                    Some(format!(
-                        "'{name}' was restored from this file's own saved material data."
-                    )),
-                    false,
-                )
-            }
-            // A built-in's name: the file's data is not registered (it would replace the
-            // built-in everywhere), and the design keeps naming a material this build
-            // resolves on its own.
-            Err(message) => (Some(message), true),
-        }
+        let Some(carried) = carry_file_material(
+            name,
+            snapshot,
+            &app.custom_records,
+            &app.catalogue_without_carried(),
+            design.session.design.girdle_diameter_mm,
+            || uuid_v4_from_bytes(crate::platform::random_bytes()),
+        ) else {
+            return (None, false);
+        };
+        design.session.design.material.name =
+            Some(carried.material.embedded.selection_name.clone());
+        design.carried.push(carried.material);
+        (Some(carried.note), carried.problem)
     } else {
-        let unresolved = matches!(resolution, MaterialResolution::Unresolved);
+        // A custom material name the stored library holds resolves from the library, with or
+        // without a snapshot in the file.
+        let in_library = design
+            .session
+            .design
+            .material
+            .name
+            .as_deref()
+            .is_some_and(|name| app.custom_record(name).is_some());
+        let unresolved = matches!(resolution, MaterialResolution::Unresolved) && !in_library;
         (unresolved.then(|| resolution.to_string()), unresolved)
     }
 }
 
 /// A design file already parsed by `design_from_str` (an opened `.psdd` file,
 /// or this tab's own restored session). The notes name a material that could not be
-/// restored and a file saved as a draft.
+/// restored, a file saved as a draft and what the loader set aside or repaired.
 pub fn design_from_design_file(
-    app: &mut WebApp,
+    app: &WebApp,
     loaded: LoadedDesign,
     asc_filename: Option<String>,
     source: DesignSource,
 ) -> (DesignState, Vec<String>, bool) {
     let draft = loaded.draft;
+    let load_notes = loaded.load_notes;
     let mut design = DesignState::new(session(loaded.design), source);
     design.asc_filename = asc_filename;
-    design.printed_proportions = loaded.printed_proportions;
+    design
+        .session
+        .seed_printed_proportions(loaded.printed_proportions);
     design.metadata = loaded.metadata;
     design.attachments = loaded.attachments;
     let (material_note, unresolved) = restore_material(
@@ -155,6 +171,7 @@ pub fn design_from_design_file(
         loaded.material_resolution,
         loaded.restorable_custom_material,
     );
+    let file_notes = load_notes_sentence(&load_notes, material_note.as_deref());
     let mut notes: Vec<String> = material_note.into_iter().collect();
     if draft {
         notes.push(
@@ -163,7 +180,8 @@ pub fn design_from_design_file(
                 .to_string(),
         );
     }
-    (design, notes, unresolved || draft)
+    notes.extend(file_notes);
+    (design, notes, unresolved || draft || !load_notes.is_empty())
 }
 
 /// A self-contained design file: `.psdd`.
@@ -172,17 +190,20 @@ pub fn design_from_design_file(
 ///
 /// The codec's message: not a design file, damaged, or written by a newer Pleochroma
 /// than this build reads (the message says to update).
-pub fn load_design_file(app: &mut WebApp, file_name: &str, text: &str) -> Result<Opened, String> {
+pub fn load_design_file(app: &WebApp, file_name: &str, text: &str) -> Result<Opened, String> {
     let loaded = design_from_str(text).map_err(|e| format!("Cannot open \"{file_name}\": {e}"))?;
+    let source = DesignSource::DesignFile;
+    let saved_file = DesignState::saved_file_for_opening(&source, file_name, text);
     let (design, notes, needs_attention) = design_from_design_file(
         app,
         loaded,
         Some(asc_name_for_design_file(file_name)),
-        DesignSource::DesignFile,
+        source,
     );
     Ok(Opened {
         design,
         notes,
         needs_attention,
+        saved_file,
     })
 }

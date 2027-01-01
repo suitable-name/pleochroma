@@ -22,26 +22,32 @@
 //!
 //! # Pieces
 //!
-//! - [`markdown`]: the block parser (headings and anchors, lists, tables, code, quotes);
-//! - [`manual`]: the embedded chapters and the chapter list;
+//! - [`manual`]: the embedded chapters and the chapter list, read with the shared block parser
+//!   (`pleochroma_editor::help::markdown`);
 //! - [`topics`]: topic ids, the registry and link resolution;
 //! - [`context`]: F1, "Help for this screen" -- the topic that fits what is on screen;
 //! - [`search`]: search over the whole manual;
-//! - [`glossary`]: Appendix A as terms, with [`glossary::glossary_lookup`] for tooltips
-//!   that want "More in the glossary";
+//! - [`glossary`]: the embedded Appendix A as terms
+//!   (`pleochroma_editor::help::glossary` reads, looks up and filters them);
 //! - [`history`]: the Back and Forward trail;
-//! - the viewer (`viewer.rs`): the Slint wiring.
+//! - the viewer (`viewer.rs`): the Slint wiring of the help window;
+//! - the glossary dialog (`glossary_dialog.rs`): its rows, filter and callbacks;
+//! - the build (`warmup.rs`): the one worker of a main window that both ask.
 
+mod build_once;
 pub mod context;
+mod figure_jobs;
 mod figures;
 pub mod glossary;
+mod glossary_dialog;
 pub mod history;
 pub mod manual;
-pub mod markdown;
 pub mod search;
 pub mod topics;
 mod viewer;
+mod warmup;
 
-#[cfg(feature = "ui-harness")]
+#[cfg(any(test, feature = "ui-harness"))]
 pub(crate) use viewer::harness_window;
 pub use viewer::{close_help_window, open_topic, setup_help_callbacks};
+pub(in crate::gui) use viewer::wire_help_buttons;

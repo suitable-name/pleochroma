@@ -4,20 +4,21 @@
 //! `WELCOME.registration`, then serve the coordinator's requests with the same loop a viewer
 //! connection uses (`crate::serve::serve_requests`) until the connection ends.
 
-use super::handle::Slot;
+use super::{classify, handle::Slot};
 use crate::{
     assets::AssetCache,
     cli::ComputeMode,
+    enroll_client::BundleAccess,
     pki,
     serve::{self, RequestContext},
     stream_emit::{TimeoutRead, TimeoutWrite},
 };
 use pleochroma::renderer::gpu_backend::GpuBackend;
 use pleochroma_net::{
-    client::{ClientError, handshake_with_hello, verify_render_peer},
+    client::{handshake_with_hello, verify_render_peer},
     handshake,
     messages::{
-        ErrorMsg, NetError, RenderCapability,
+        ErrorMsg, Hello, NetError, PeerRole, RenderCapability, Welcome,
         adaptive::{PayloadChoice, encodings_after_welcome},
         error_codes,
     },
@@ -59,6 +60,13 @@ impl JoinTarget {
     /// A human-readable message if `addr` isn't `host:port` or a bundle file can't be
     /// loaded.
     pub fn from_bundle(addr: &str, cert_dir: &Path) -> Result<Self, String> {
+        let access = BundleAccess::acquire(cert_dir).map_err(|error| error.to_string())?;
+        access.recover().map_err(|error| error.to_string())?;
+        Self::from_recovered_bundle(&access, addr)
+    }
+
+    fn from_recovered_bundle(access: &BundleAccess<'_>, addr: &str) -> Result<Self, String> {
+        let cert_dir = access.folder();
         let host = pleochroma_net::tls::host_for_server_name(addr)
             .ok_or_else(|| format!("coordinator address {addr:?} must be host:port"))?;
         let server_name = ServerName::try_from(host.to_string())
@@ -85,13 +93,72 @@ impl JoinTarget {
 
 /// The role of the client certificate in `cert_dir` (`crate::pki::role`).
 ///
+/// Finishes a certificate that a crash left half in place first, so ask on a worker thread.
+///
 /// # Errors
 ///
 /// A human-readable message if the certificate can't be loaded or parsed.
 pub fn bundle_role(cert_dir: &Path) -> Result<pleochroma_net::messages::PeerRole, String> {
-    let certs = pleochroma_net::tls::load_certs(&cert_dir.join(pki::CLIENT_CERT_FILE))
+    let access = BundleAccess::acquire(cert_dir).map_err(|error| error.to_string())?;
+    bundle_role_with(&access)
+}
+
+pub fn bundle_role_with(
+    access: &BundleAccess<'_>,
+) -> Result<pleochroma_net::messages::PeerRole, String> {
+    access.recover().map_err(|error| error.to_string())?;
+    let certs = pleochroma_net::tls::load_certs(&access.folder().join(pki::CLIENT_CERT_FILE))
         .map_err(|e| e.to_string())?;
     pki::role_of_certificate(&certs[0])
+}
+
+/// Publishes any freshly claimed credentials and reads one consistent set for every address.
+pub(super) fn prepare_targets(
+    cert_dir: &Path,
+    addresses: &[&str],
+    claimed: Option<&pleochroma_net::enroll::ClaimedBundle>,
+) -> Result<Vec<Arc<JoinTarget>>, String> {
+    let access = BundleAccess::acquire(cert_dir).map_err(|error| {
+        let error = error.to_string();
+        if claimed.is_some() {
+            crate::enroll_client::token_spent(error)
+        } else {
+            error
+        }
+    })?;
+    if let Some(bundle) = claimed {
+        access
+            .publish(bundle)
+            .map_err(crate::enroll_client::token_spent)?;
+        tracing::info!(
+            "pleochroma-worker join: claimed a worker certificate into {}",
+            cert_dir.display()
+        );
+    }
+    check_worker_bundle(&access)?;
+    addresses
+        .iter()
+        .map(|address| JoinTarget::from_recovered_bundle(&access, address).map(Arc::new))
+        .collect()
+}
+
+/// Refuses a bundle whose certificate is not a WORKER certificate, with the fix.
+fn check_worker_bundle(access: &BundleAccess<'_>) -> Result<(), String> {
+    let cert_dir = access.folder();
+    match bundle_role_with(access).map_err(|e| format!("--cert-dir {}: {e}", cert_dir.display()))? {
+        PeerRole::Worker => Ok(()),
+        PeerRole::Viewer => Err(format!(
+            "--cert-dir {}: this is a VIEWER certificate -- `join` needs a worker certificate (`cert issue-client \
+             --role worker` on the coordinator, or `join --token` with a `cert issue-token --role worker` token)",
+            cert_dir.display()
+        )),
+        PeerRole::Monitor | PeerRole::Admin => Err(format!(
+            "--cert-dir {}: this is a MONITOR or ADMIN certificate -- `join` needs a worker certificate (`cert \
+             issue-client --role worker` on the coordinator, or `join --token` with a `cert issue-token --role \
+             worker` token)",
+            cert_dir.display()
+        )),
+    }
 }
 
 /// What this worker contributes: its render engine and the capability it reports.
@@ -102,6 +169,9 @@ pub struct WorkerSetup {
     pub threads: usize,
     /// `--only-gpu`/`--only-cpu`/hybrid.
     pub compute_mode: ComputeMode,
+    /// The process's batch setting, shared by every slot: with a usable GPU, the stream hub the
+    /// coordinator's forwarded preview batches run on.
+    pub batch: Arc<serve::stream_hub::BatchSetup>,
     /// The capability at start-up ([`serve::local_render_capability`]); `hdr` exactly when
     /// [`Self::assets`] is `Some`. Every field except the backend is advertised as given
     /// here; the backend is recomputed from [`Self::gpu`] by [`Self::current_capability`]
@@ -145,11 +215,19 @@ impl WorkerSetup {
 pub enum JoinError {
     /// No TCP connection (DNS, refused, unreachable, timeout).
     Connect(String),
-    /// The TLS handshake failed (wrong CA, SAN, a certificate the port rejected).
+    /// The connection broke during the handshake: a reset, a timeout or an end of the stream.
+    Lost(String),
+    /// The coordinator rejected this computer's certificate (a certificate alert, in the TLS
+    /// handshake or on the first read after it).
     Tls(String),
+    /// This computer could not verify the coordinator's certificate (wrong CA or name).
+    PeerCertificate(String),
     /// The coordinator refused the `HELLO` in place of `WELCOME` (role, build, capacity).
     Refused(ErrorMsg),
-    /// Any other handshake failure (malformed reply, build mismatch found locally).
+    /// The two builds do not fit: an incompatible `WELCOME` found locally, or a protocol
+    /// version alert. The only cause shown with the "update both computers" advice.
+    Incompatible(String),
+    /// Any other handshake failure (a reply that is not `WELCOME` or `ERROR`, a bad frame).
     Handshake(String),
     /// A `WELCOME` without a registration: the peer is not a coordinator's worker port.
     NotACoordinator,
@@ -159,7 +237,15 @@ impl fmt::Display for JoinError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connect(e) => write!(f, "could not connect: {e}"),
-            Self::Tls(e) => write!(f, "TLS handshake failed: {e}"),
+            Self::Lost(e) => write!(f, "connection lost during the handshake: {e}"),
+            Self::Tls(e) => write!(
+                f,
+                "the coordinator rejected this computer's certificate: {e}"
+            ),
+            Self::PeerCertificate(e) => {
+                write!(f, "the coordinator's certificate was not accepted: {e}")
+            }
+            Self::Incompatible(e) => write!(f, "incompatible builds: {e}"),
             Self::Refused(e) if e.code == error_codes::ROLE_REFUSED => write!(
                 f,
                 "refused by the coordinator (ROLE_REFUSED): {} -- `join` needs a WORKER certificate on the \
@@ -204,8 +290,15 @@ impl JoinError {
             Self::Tls(_) => "The coordinator did not accept this computer's certificate. Connect again with a new link from \"Add a render computer\" on the coordinator.".to_owned(),
             Self::Refused(e) if e.code == error_codes::ROLE_REFUSED => "The coordinator does not accept this computer as a render computer. Connect again with a new link from \"Add a render computer\" on the coordinator.".to_owned(),
             Self::Refused(e) => format!("The coordinator refused this computer: {}", e.message),
-            Self::Handshake(e) => format!(
+            Self::Lost(_) => format!(
+                "The connection to the coordinator at {addr} was lost while joining. Check that the coordinator is running and the network is up; this computer tries again."
+            ),
+            Self::PeerCertificate(_) => "This computer does not trust the coordinator's certificate. Connect again with a new link from \"Add a render computer\" on the coordinator.".to_owned(),
+            Self::Incompatible(e) => format!(
                 "This computer and the coordinator could not agree ({e}). Update Pleochroma on both computers to the same version."
+            ),
+            Self::Handshake(e) => format!(
+                "The coordinator at {addr} answered in a way this computer did not understand ({e}). Check that the address is the coordinator's render-computer address."
             ),
             Self::NotACoordinator => format!(
                 "{addr} is not a coordinator's render-computer address. Connect again with a new link."
@@ -232,20 +325,15 @@ pub(super) fn join_once_observed(
 ) -> Result<Session, JoinError> {
     let mut tls = dial(target, slot)?;
     // Recomputed per connection, not reused from start-up: see `WorkerSetup::capability`.
-    let hello = handshake::local_worker_hello(setup.current_capability());
-    let welcome = handshake_with_hello(&mut tls, &hello).map_err(|e| match e {
-        ClientError::Refused(refusal) => JoinError::Refused(refusal),
-        other => JoinError::Handshake(other.to_string()),
-    })?;
-    let registration = welcome.registration.ok_or(JoinError::NotACoordinator)?;
-    // `handshake_with_hello` only re-checks build compatibility when WELCOME advertises
-    // render capacity, which a coordinator's worker WELCOME never does -- check here.
-    verify_render_peer(&hello, &welcome)
-        .map_err(|e| JoinError::Handshake(format!("refusing to serve this coordinator: {e}")))?;
+    // The batch credits are fixed for this connection here, like a viewer's granted credits.
+    let credits = setup.batch.credits_for_new_connection();
+    let hello = handshake::local_worker_hello(setup.current_capability(), credits);
+    let welcome =
+        handshake_with_hello(&mut tls, &hello).map_err(classify::classify_client_error)?;
+    let worker_id = accept_welcome(&hello, &welcome)?;
     tracing::info!(
-        "pleochroma-worker join: joined coordinator {} as worker #{} (payload encoding {:?})",
+        "pleochroma-worker join: joined coordinator {} as worker #{worker_id} (payload encoding {:?})",
         target.addr,
-        registration.worker_id,
         welcome.payload_encoding
     );
     if let Some(slot) = slot {
@@ -283,15 +371,31 @@ pub(super) fn join_once_observed(
             jobs: None,
             // The coordinator lists the render this chunk belongs to; a chunk is not a viewer's.
             viewer: None,
-            // A coordinator never forwards a batch to a joined worker.
-            batch: None,
-            granted_credits: 0,
+            // The coordinator forwards preview batches here; they run on this process's
+            // stream hub.
+            batch: Some(setup.batch.as_ref()),
+            // A joined worker's connection runs on the production bounds.
+            timeouts: serve::ConnectionTimeouts::default(),
+            granted_credits: credits,
+            #[cfg(feature = "adaptive-sampling")]
+            frames: crate::render_core::live::ConnectionFrames::default(),
         },
     );
-    Ok(Session {
-        worker_id: registration.worker_id,
-        ended,
-    })
+    Ok(Session { worker_id, ended })
+}
+
+/// The join step after the handshake: the coordinator's `WELCOME` must carry a worker
+/// registration (else the peer is not a coordinator's worker port) and its build must fit this
+/// one. `handshake_with_hello` only re-checks build compatibility when a `WELCOME` advertises
+/// render capacity, which a coordinator's worker `WELCOME` never does, so it is checked here.
+/// Returns the id the coordinator assigned.
+fn accept_welcome(hello: &Hello, welcome: &Welcome) -> Result<u32, JoinError> {
+    let registration = welcome
+        .registration
+        .as_ref()
+        .ok_or(JoinError::NotACoordinator)?;
+    verify_render_peer(hello, welcome).map_err(classify::classify_client_error)?;
+    Ok(registration.worker_id)
 }
 
 /// A TLS client stream to the coordinator.
@@ -325,18 +429,18 @@ fn dial(target: &JoinTarget, slot: Option<&Arc<Slot>>) -> Result<JoinStream, Joi
         Arc::clone(&target.client_config),
         target.server_name.clone(),
     )
-    .map_err(|e| JoinError::Tls(e.to_string()))?;
+    .map_err(|e| classify::classify_tls(&e))?;
     let mut tls = rustls::StreamOwned::new(
         conn,
         IdleDeadlineStream {
-            tcp,
+            tcp: crate::serve::PreHelloSocket::new(tcp),
             idle: JOIN_IDLE_TIMEOUT,
             slot: slot.map(Arc::clone),
         },
     );
     tls.conn
         .complete_io(&mut tls.sock)
-        .map_err(|e| JoinError::Tls(e.to_string()))?;
+        .map_err(|e| classify::classify_io(&e))?;
     Ok(tls)
 }
 
@@ -346,7 +450,7 @@ fn dial(target: &JoinTarget, slot: Option<&Arc<Slot>>) -> Result<JoinStream, Joi
 /// this worker waits for its next request. Short timeouts the stream emitter sets while
 /// streaming pass through unchanged.
 pub struct IdleDeadlineStream {
-    tcp: TcpStream,
+    tcp: serve::PreHelloSocket,
     idle: Duration,
     /// The window's view of this connection, told about every write.
     slot: Option<Arc<Slot>>,
@@ -358,6 +462,9 @@ impl Read for IdleDeadlineStream {
     }
 }
 
+/// A write whose write timeout elapsed fails with `TimedOut` on every platform
+/// (`PreHelloSocket`): the TLS stream above then ends that `write` at the
+/// emitter's write bound instead of reading on for up to [`JOIN_IDLE_TIMEOUT`].
 impl Write for IdleDeadlineStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let written = self.tcp.write(buf)?;
@@ -373,14 +480,105 @@ impl Write for IdleDeadlineStream {
 }
 
 impl TimeoutRead for IdleDeadlineStream {
+    fn set_payload_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.tcp.set_payload_deadline(deadline);
+    }
+
     fn set_read_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
         self.tcp
             .set_read_timeout(Some(duration.unwrap_or(self.idle)))
+    }
+
+    fn readiness_socket(&self) -> Option<std::net::TcpStream> {
+        self.tcp.try_clone().ok()
     }
 }
 
 impl TimeoutWrite for IdleDeadlineStream {
     fn set_write_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
         self.tcp.set_write_timeout(duration)
+    }
+
+    fn set_reply_timeout(
+        &mut self,
+        deadline: std::time::Instant,
+        remaining: Option<Duration>,
+    ) -> std::io::Result<()> {
+        self.tcp.set_reply_timeout(deadline, remaining)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IdleDeadlineStream, JoinError, accept_welcome};
+    use crate::stream_emit::TimeoutWrite;
+    use pleochroma_net::messages::{
+        Hello, PROTOCOL_VERSION, PayloadEncoding, Welcome, WorkerRegistration,
+    };
+    use std::{
+        io::{self, Write},
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    /// The join step refuses a coordinator of another build (the check
+    /// `handshake_with_hello` skips for a worker `WELCOME`), refuses a `WELCOME` without a
+    /// registration, and returns the assigned id for a matching build.
+    #[test]
+    fn the_join_step_checks_the_build_and_the_registration_of_the_welcome() {
+        // A known build (a build without an id is refused as unknown, which is not what is
+        // pinned here).
+        let hello = Hello::viewer(PROTOCOL_VERSION, [0x11; 8], [0x22; 8]);
+        let welcome = |build_hash: [u8; 8], registration| {
+            Welcome::new(
+                build_hash,
+                hello.source_hash,
+                None,
+                false,
+                false,
+                registration,
+                PayloadEncoding::Raw,
+            )
+        };
+        let registered = Some(WorkerRegistration { worker_id: 7 });
+        assert!(matches!(
+            accept_welcome(&hello, &welcome(hello.build_hash, registered)),
+            Ok(7)
+        ));
+        let mut other = hello.build_hash;
+        other[0] ^= 0xFF;
+        let refused = accept_welcome(&hello, &welcome(other, registered));
+        assert!(
+            matches!(refused, Err(JoinError::Incompatible(_))),
+            "{refused:?}"
+        );
+        let bare = accept_welcome(&hello, &welcome(hello.build_hash, None));
+        assert!(matches!(bare, Err(JoinError::NotACoordinator)), "{bare:?}");
+    }
+
+    /// A joined worker's write to a coordinator that stopped reading ends at the write timeout
+    /// with `TimedOut`, also where the platform reports `WouldBlock` (Linux): rustls would read on
+    /// for up to the idle timeout after a `WouldBlock`. Fails if the kind is left as the
+    /// platform's.
+    #[test]
+    fn a_write_to_a_coordinator_that_stopped_reading_is_timed_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let tcp = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let (_never_reads, _) = listener.accept().expect("accept");
+        let mut socket = IdleDeadlineStream {
+            tcp: crate::serve::PreHelloSocket::new(tcp),
+            idle: super::JOIN_IDLE_TIMEOUT,
+            slot: None,
+        };
+        socket
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .expect("the timeout is set");
+        let chunk = vec![0_u8; 1 << 16];
+        let error = loop {
+            if let Err(error) = socket.write(&chunk) {
+                break error;
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     }
 }

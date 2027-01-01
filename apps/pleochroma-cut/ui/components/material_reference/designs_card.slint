@@ -1,29 +1,37 @@
 import { Theme } from "../../theme.slint";
 import { KitButton, KitIcon } from "../kit/kit.slint";
-import { MaterialReferenceModel } from "../../models/material_reference.slint";
-import { WrapText, RefCard } from "common.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { DesignsState, MaterialReferenceModel } from "../../models/material_reference.slint";
+import { RefCard } from "common.slint";
+import { WrapText } from "../kit/kit.slint";
 
-// One design of the list: its title over its traced range. A click opens the design. It has the
-// form of the Color Variants card's row (`VariantItem`), without the swatch.
+// One design of the list: its title over its traced range. A click opens the design while the
+// local library is shown; else the row is dimmed and says why. It has the form of the Color
+// Variants card's row (`VariantItem`), without the swatch.
 component DesignItem inherits Rectangle {
     in property <string> title;
     in property <string> range;
+    in property <bool> enabled: true;
+    // Why the row cannot be pressed.
+    in property <string> reason;
     callback clicked();
 
     height: 46px;
     border-radius: Theme.radius-md;
-    background: touch.has-hover ? Theme.bg-card-hover : Theme.surface-sunken;
-    border-width: 1px;
-    border-color: Theme.border-dialog;
+    background: press.has_hover ? Theme.bg-card-hover : Theme.surface-sunken;
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : Theme.border-dialog;
+    opacity: root.enabled ? 1.0 : 0.45;
     accessible-role: AccessibleRole.button;
     accessible-label: root.title;
-    accessible-description: root.range;
-    accessible-action-default => { root.clicked(); }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+    accessible-description: root.enabled ? root.range : press.said;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
     }
+
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
@@ -46,6 +54,13 @@ component DesignItem inherits Rectangle {
             }
         }
     }
+    // Tab reaches the row, Return or Space opens the design.
+    press := KitPress {
+        enabled: root.enabled;
+        reason: root.reason;
+        takes_click: true;
+        pressed => { root.clicked(); }
+    }
 }
 
 // Designs that work here: the library designs ("Mine" first, then the catalog) whose traced RI
@@ -56,11 +71,18 @@ component DesignItem inherits Rectangle {
 export component DesignsCard inherits RefCard {
     title: "DESIGNS THAT WORK HERE";
 
-    if MaterialReferenceModel.design_state == 0: VerticalLayout {
+    if MaterialReferenceModel.design_state == DesignsState.list: VerticalLayout {
         spacing: 6px;
+        if !MaterialReferenceModel.designs_linked: WrapText {
+            text: "These are designs of your local library. Switch to it to open one.";
+            font-size: 12px;
+            text_color: Theme.text-secondary;
+        }
         for d in MaterialReferenceModel.design_rows: DesignItem {
             title: d.title;
             range: d.range;
+            enabled: MaterialReferenceModel.designs_linked;
+            reason: "Switch to the local library first: these designs are in it.";
             clicked => { MaterialReferenceModel.design_clicked(d.id); }
         }
         if MaterialReferenceModel.design_more > 0: Text {
@@ -70,17 +92,28 @@ export component DesignsCard inherits RefCard {
             accessible-role: AccessibleRole.text;
         }
     }
-    if MaterialReferenceModel.design_state == 2: WrapText {
+    if MaterialReferenceModel.design_state == DesignsState.read-failed: WrapText {
+        text: "The stored RI ranges are unavailable.";
+        font_size: 12px;
+        text_color: Theme.text-primary;
+    }
+    if MaterialReferenceModel.design_state == DesignsState.looking: WrapText {
+        text: "Looking for designs...";
+        font-size: 12px;
+        text_color: Theme.text-secondary;
+    }
+
+    if MaterialReferenceModel.design_state == DesignsState.none-work: WrapText {
         text: "None of the designs with a computed RI range works in this material.";
         font-size: 12px;
-        ink: Theme.text-secondary;
+        text_color: Theme.text-secondary;
     }
-    if MaterialReferenceModel.design_state == 1: VerticalLayout {
+    if MaterialReferenceModel.design_state == DesignsState.none-computed: VerticalLayout {
         spacing: 8px;
         WrapText {
             text: "No RI ranges computed yet";
             font-size: 12px;
-            ink: Theme.text-secondary;
+            text_color: Theme.text-secondary;
         }
         HorizontalLayout {
             alignment: start;

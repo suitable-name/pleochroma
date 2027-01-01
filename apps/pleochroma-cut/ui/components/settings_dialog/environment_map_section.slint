@@ -24,7 +24,7 @@ export component EnvironmentMapSection inherits VerticalLayout {
             vertical-alignment: center;
             overflow: elide;
             accessible-role: AccessibleRole.text;
-            accessible-label: "HDR Environment Map " + (SettingsModel.env_map_loaded ? ViewportModel.env_map_name : "None");
+            accessible-label: "HDR map " + (SettingsModel.env_map_loaded ? ViewportModel.env_map_name : "None");
         }
         if SettingsModel.env_map_loaded: VerticalLayout {
             alignment: center;
@@ -33,14 +33,14 @@ export component EnvironmentMapSection inherits VerticalLayout {
                 size: 28px;
                 icon_size: 14px;
                 label: "Clear";
-                hint: "Unload the environment map and go back to the studio lights.";
+                hint: "Unload the HDR map and go back to the studio lights.";
                 clicked => { ViewportModel.env_map_clear(); }
             }
         }
         VerticalLayout {
             alignment: center;
             KitButton {
-                text: "Choose…";
+                text: "Choose...";
                 h: 28px;
                 hint: "Pick a Radiance .hdr panorama on this computer; it loads at once and lights the stone instead of the lighting rig. Very large maps fall back to the processor, which is slower.";
                 clicked => { ViewportModel.env_map_choose(); }

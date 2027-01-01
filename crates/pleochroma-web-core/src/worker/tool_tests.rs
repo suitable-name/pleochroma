@@ -69,6 +69,7 @@ fn a_geometry_scene_is_traced_with_its_tools() {
     .expect("builds");
     assert_eq!(built.tools().len(), 1);
     let direct: Vec<[f32; 3]> = handle_trace_chunk(&built, built.plane_soa(), 0, 1, 0, 2)
+        .expect("a valid frame")
         .into_iter()
         .map(<[f32; 3]>::from)
         .collect();

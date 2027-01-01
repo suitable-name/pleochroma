@@ -6,9 +6,12 @@
 use std::{cell::RefCell, rc::Rc};
 
 use glam::Vec3;
-use pleochroma::renderer::gpu::{
-    event_wavefront::{EventWavefrontRenderer, EwError, kernels::needed_kernels_with_surface},
-    frame::classify_material,
+use pleochroma::{
+    optics::raytracer::FrameSolveReport,
+    renderer::gpu::{
+        event_wavefront::{EventWavefrontRenderer, EwError, kernels::needed_kernels_with_surface},
+        frame::classify_material,
+    },
 };
 use pleochroma_web_core::{
     gpu_admission::{self, ISOTROPIC_CLASS, SELF_CHECK_SCENE_ID},
@@ -16,7 +19,9 @@ use pleochroma_web_core::{
     render::{Accumulator, handle_trace_chunk},
 };
 
-use super::{CachedScene, DEVICE_LOST, GpuWorkerState, compile::ew_kernel_name, now_ms, post};
+use super::{
+    CachedScene, DEVICE_LOST, GpuWorkerState, LocalFuture, compile::ew_kernel_name, now_ms, post,
+};
 use crate::self_check;
 
 /// The pass a `TraceFullPass` message asked for.
@@ -154,24 +159,25 @@ fn take_pass_inputs(
     Some((renderer, cached, pipeline_class))
 }
 
-/// Posts the answer to a traced pass: its sums when they are valid, `GpuLost` for a lost
-/// device or a pass with NaN, infinite or negative sums, and an error plus `ChunkDropped`
-/// when only this pass cannot run. `pass_start_ms` is when the trace began.
-fn report_pass(pass: Pass, result: Result<(), EwError>, sums: Vec<Vec3>, pass_start_ms: f64) {
+/// Posts the answer to a traced pass: its sums when they are valid (with the `lost` light of
+/// failed solves), `GpuLost` for a lost device or a pass with NaN, infinite or negative sums,
+/// and an error plus `ChunkDropped` when only this pass cannot run. `pass_start_ms` is when the
+/// trace began.
+fn report_pass(
+    pass: Pass,
+    result: Result<(), EwError>,
+    sums: Vec<Vec3>,
+    lost: &FrameSolveReport,
+    pass_start_ms: f64,
+) {
     match result {
         Ok(()) => {
             let elapsed_ms = now_ms() - pass_start_ms;
             let sums_arr: Vec<[f32; 3]> = sums.iter().map(Vec3::to_array).collect();
             drop(sums);
             if sums_are_valid(&sums_arr) {
-                post(&FromWorker::FullPassResult {
-                    scene_id: pass.scene_id,
-                    pass_id: pass.id,
-                    sample_offset: pass.sample_offset,
-                    spp: pass.spp,
-                    sums: sums_arr,
-                    elapsed_ms,
-                });
+                let ids = (pass.scene_id, pass.id, pass.sample_offset, pass.spp);
+                post(&FromWorker::full_pass(ids, sums_arr, elapsed_ms, lost));
             } else {
                 // A pass with NaN, infinite or negative sums must never reach
                 // the accumulator; GpuLost makes the pool hand the pass back
@@ -181,12 +187,7 @@ fn report_pass(pass: Pass, result: Result<(), EwError>, sums: Vec<Vec3>, pass_st
                 });
             }
         }
-        Err(
-            error @ (EwError::DeviceLost(_)
-            | EwError::ChunkTimeout
-            | EwError::BufferMapping(_)
-            | EwError::KernelCompile { .. }),
-        ) => {
+        Err(error) if error.is_device_failure() => {
             DEVICE_LOST.with(|l| l.set(true));
             post(&FromWorker::GpuLost {
                 reason: format!("event wavefront accumulation failed: {error}"),
@@ -204,50 +205,56 @@ fn report_pass(pass: Pass, result: Result<(), EwError>, sums: Vec<Vec3>, pass_st
 }
 
 /// Handles `TraceFullPass`: traces `pass` on the GPU and posts the answer.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub(super) async fn handle_full_pass(state_rc: &Rc<RefCell<GpuWorkerState>>, pass: Pass) {
-    let Some((mut renderer, cached, pipeline_class)) = take_pass_inputs(state_rc, pass) else {
-        return;
-    };
+pub(super) fn handle_full_pass(
+    state_rc: &Rc<RefCell<GpuWorkerState>>,
+    pass: Pass,
+) -> LocalFuture<'_, ()> {
+    Box::pin(async move {
+        let Some((mut renderer, cached, pipeline_class)) = take_pass_inputs(state_rc, pass) else {
+            return;
+        };
 
-    let num_pixels = cached.width as usize * cached.height as usize;
-    let mut sums = vec![Vec3::ZERO; num_pixels];
-    let pass_start_ms = now_ms();
+        let num_pixels = cached.width as usize * cached.height as usize;
+        let mut sums = vec![Vec3::ZERO; num_pixels];
+        let pass_start_ms = now_ms();
 
-    let result = {
-        let frame_scene = cached.scene.frame_scene();
-        renderer
-            .accumulate_via_class_with_tools(
-                &frame_scene,
-                cached.scene.tools(),
-                pipeline_class,
-                pass.sample_offset,
-                pass.spp,
-                &mut sums,
-            )
-            .await
-    };
+        let result = {
+            let frame_scene = cached.scene.frame_scene();
+            renderer
+                .accumulate_via_class_with_tools(
+                    &frame_scene,
+                    cached.scene.tools(),
+                    pipeline_class,
+                    pass.sample_offset,
+                    pass.spp,
+                    &mut sums,
+                )
+                .await
+        };
+        // Taken with the sums it belongs to; a failed pass publishes neither.
+        let lost = renderer.take_solve_report();
 
-    // The self-check of an anisotropic class is compared with the CPU's render of the same
-    // scene before its answer leaves the Worker; a frame that disagrees goes out blank, which
-    // the page reads as a failed self-check (the reason is posted as an error first).
-    let sums = if result.is_ok()
-        && let Some(reason) = anisotropic_self_check_failure(&cached, pass, &sums)
-    {
-        post(&FromWorker::Error { message: reason });
-        vec![Vec3::ZERO; num_pixels]
-    } else {
-        sums
-    };
+        // The self-check of an anisotropic class is compared with the CPU's render of the same
+        // scene before its answer leaves the Worker; a frame that disagrees goes out blank, which
+        // the page reads as a failed self-check (the reason is posted as an error first).
+        let sums = if result.is_ok()
+            && let Some(reason) = anisotropic_self_check_failure(&cached, pass, &sums)
+        {
+            post(&FromWorker::Error { message: reason });
+            vec![Vec3::ZERO; num_pixels]
+        } else {
+            sums
+        };
 
-    // Put both back before anything else can look at the state.
-    {
-        let mut state = state_rc.borrow_mut();
-        state.renderer = Some(renderer);
-        state.cached_scene = Some(cached);
-    }
+        // Put both back before anything else can look at the state.
+        {
+            let mut state = state_rc.borrow_mut();
+            state.renderer = Some(renderer);
+            state.cached_scene = Some(cached);
+        }
 
-    report_pass(pass, result, sums, pass_start_ms);
+        report_pass(pass, result, sums, &lost, pass_start_ms);
+    })
 }
 
 /// Why the GPU render of the self-check scene differs from the CPU render, for a scene of an
@@ -268,18 +275,22 @@ fn anisotropic_self_check_failure(
     if !sums_are_valid(&gpu) {
         return None;
     }
-    let cpu: Vec<[f32; 3]> = handle_trace_chunk(
+    let label = gpu_admission::class_label(class);
+    let cpu: Vec<[f32; 3]> = match handle_trace_chunk(
         &cached.scene,
         cached.scene.plane_soa(),
         0,
         1,
         pass.sample_offset,
         pass.spp,
-    )
-    .iter()
-    .map(Vec3::to_array)
-    .collect();
-    let label = gpu_admission::class_label(class);
+    ) {
+        Ok(sums) => sums.iter().map(Vec3::to_array).collect(),
+        Err(decline) => {
+            return Some(format!(
+                "the {label} GPU self-check could not run: the CPU render was refused ({decline})"
+            ));
+        }
+    };
     match self_check::compare(&gpu, &cpu, cached.width, cached.height) {
         Ok(comparison) if comparison.passed() => None,
         Ok(comparison) => Some(format!(

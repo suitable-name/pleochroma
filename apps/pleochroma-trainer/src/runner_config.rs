@@ -16,7 +16,7 @@ pub const MAX_WORKERS: usize = 1024;
 /// Default retained replay payload budget, independent of accelerator memory.
 pub const MAX_LABEL_BYTES: usize = 512 * 1024 * 1024;
 
-/// Default of [`RunConfig::label_every`]: every second rollout sample gets a label.
+/// Default of [`RunConfig::label_every`]: every second committed step per slot is eligible.
 pub const DEFAULT_LABEL_EVERY: usize = 2;
 /// Largest value of [`RunConfig::label_every`].
 pub const MAX_LABEL_EVERY: usize = 64;
@@ -97,7 +97,8 @@ pub struct RunConfig {
     /// Imitation hyperparameters (epochs per round, mini-batch size, loss weights); read in
     /// imitation mode.
     pub imitation: ImitationConfig,
-    /// Label period: one in every `label_every` rollout samples gets a finite-difference label
+    /// Label period per logical slot, staggered by slot index: one in every `label_every`
+    /// committed steps is eligible for a finite-difference label
     /// (0 = none; at most [`MAX_LABEL_EVERY`]). A labelled sample costs one or two candidate
     /// evaluations per free tier plus the oracle step. In imitation mode the labels are the
     /// training data (0 is then refused); in PPO mode they only feed the telemetry.
@@ -112,7 +113,7 @@ pub struct RunConfig {
     /// 0 rolls the deterministic policy out.
     pub explore_std: f32,
     /// Restart an imitation training episode after this many consecutive rejected steps.
-    /// Zero disables early restarts; PPO and held-out evaluation ignore this limit.
+    /// Zero disables early restarts. The matched diagnostic uses the same limit as imitation.
     pub max_rejected_steps: usize,
     /// The line-search scales of every step, tried in this order (the first improving candidate
     /// is accepted). Validation and the oracle use the same list.
@@ -359,6 +360,7 @@ pub fn bounded_schedule_for(iterations: usize, updates_per_round: usize) -> LrSc
 /// Those steps were taken by the run a
 /// checkpoint resumes: a linear schedule describes the steps still to run, so its end moves out
 /// by the steps done (otherwise a resumed run would start at a rate of zero). Constant stays.
+#[cfg(test)]
 #[must_use]
 pub const fn resumed_schedule(schedule: LrSchedule, done: u64) -> LrSchedule {
     match schedule {
@@ -374,6 +376,7 @@ pub const fn resumed_schedule(schedule: LrSchedule, done: u64) -> LrSchedule {
 /// In imitation mode `learning_rate`, `mini_batch` and `ppo_epochs` are the imitation settings
 /// (learning rate, mini-batch size, epochs per round); in PPO mode they are the PPO ones.
 /// `clip_epsilon` and `gae_lambda` are PPO settings and are ignored by an imitation run.
+#[cfg(any(feature = "gui", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hyperparams {
     /// Parallel environments.
@@ -420,5 +423,41 @@ mod fidelity_tests {
             cfg.full_fidelity_frac = invalid;
             assert!(cfg.validate().is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_doc_tests {
+    use super::*;
+
+    fn documented_number<T: std::str::FromStr>(text: &str, prefix: &str, suffix: &str) -> T
+    where
+        T::Err: std::fmt::Debug,
+    {
+        let (value, _) = text
+            .split_once(prefix)
+            .expect("documented phrase")
+            .1
+            .split_once(suffix)
+            .expect("documented number terminator");
+        value
+            .replace(',', "")
+            .parse::<T>()
+            .expect("documented number")
+    }
+
+    /// DOC-05: the default replay memory budget in `IMITATION.md` matches the trainer configuration.
+    #[test]
+    fn imitation_guide_pins_the_default_label_memory_to_the_config() {
+        const GUIDE: &str = include_str!("../IMITATION.md");
+        let guide = GUIDE.split_whitespace().collect::<Vec<_>>().join(" ");
+        let config = RunConfig::new(TrainingMode::Retarget, ModelTier::Small);
+        assert_eq!(config.label_memory_mib, 512);
+        assert_eq!(MAX_LABEL_BYTES, 512 * 1024 * 1024);
+        assert_eq!(
+            documented_number::<usize>(&guide, "`--label-memory-mib` (default ", " MiB)"),
+            config.label_memory_mib,
+        );
+        assert!(guide.contains("`--label-memory-mib` (default 512 MiB) accounted payload limit."));
     }
 }

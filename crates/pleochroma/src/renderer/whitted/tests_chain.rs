@@ -1,7 +1,10 @@
 use glam::Vec3;
 
 use crate::{
-    geometry::{GpuFacetPlane, StandardGemCuts, tool::ToolPrimitive},
+    geometry::{
+        GpuFacetPlane, StandardGemCuts,
+        tool::{PreparedTools, ToolPrimitive},
+    },
     optics::{
         fresnel::fresnel_dielectric,
         materials::GemMaterial,
@@ -15,7 +18,10 @@ use crate::{
 
 use super::{
     CUTOFF, WhittedPrep,
-    chain::{trace_chain, trace_chain_counting_pruned, trace_chain_with_cutoff},
+    chain::{
+        ChainCutoff, ChainStart, ChainTally, trace_chain, trace_chain_counting_pruned,
+        trace_chain_with_cutoff,
+    },
     fresnel::{fresnel_unpolarised_f32, refract},
 };
 
@@ -107,7 +113,7 @@ fn refraction_obeys_snell() {
 #[test]
 fn leaf_weights_conserve_energy_without_absorption() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.6, 0.45, 3.0, 42.0);
+    let camera = Camera::new(0.6, 0.45, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let env = EnvironmentMap::uniform(4, 2, [1.0; 3]);
     let scene = FrameScene {
@@ -133,15 +139,15 @@ fn leaf_weights_conserve_energy_without_absorption() {
         );
         let sum = trace_chain_with_cutoff(
             &scene,
-            &[],
+            PreparedTools::none(),
             &soa,
             &prep,
-            ray,
-            1.5,
-            -ray.dir,
+            ChainStart::new(ray, 1.5, -ray.dir),
             None,
-            0.0,
-            None,
+            ChainCutoff {
+                cutoff: 0.0,
+                primary: None,
+            },
         );
         assert!(
             sum.min_element() >= 0.999 && sum.max_element() <= 1.0 + 1e-5,
@@ -156,7 +162,7 @@ fn leaf_weights_conserve_energy_without_absorption() {
 #[test]
 fn the_production_cutoff_loses_at_most_what_its_pruned_branches_are_worth() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.6, 0.45, 3.0, 42.0);
+    let camera = Camera::new(0.6, 0.45, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let env = EnvironmentMap::uniform(4, 2, [1.0; 3]);
     let scene = FrameScene {
@@ -178,19 +184,25 @@ fn the_production_cutoff_loses_at_most_what_its_pruned_branches_are_worth() {
             let trace = |cutoff: f32| {
                 trace_chain_counting_pruned(
                     &scene,
-                    &[],
+                    PreparedTools::none(),
                     &soa,
                     &prep,
-                    ray,
-                    1.5,
-                    -ray.dir,
+                    ChainStart::new(ray, 1.5, -ray.dir),
                     None,
-                    cutoff,
-                    None,
+                    ChainCutoff {
+                        cutoff,
+                        primary: None,
+                    },
                 )
             };
-            let (full, dropped_at_zero) = trace(0.0);
-            let (cut, pruned) = trace(CUTOFF);
+            let ChainTally {
+                sum: full,
+                pruned: dropped_at_zero,
+                ..
+            } = trace(0.0);
+            let ChainTally {
+                sum: cut, pruned, ..
+            } = trace(CUTOFF);
             assert_eq!(dropped_at_zero, 0, "pixel ({x}, {y})");
             let lost = full - cut;
             let allowed = (pruned as f32).mul_add(CUTOFF, 1.0e-5);
@@ -211,8 +223,8 @@ fn a_tool_hit_never_reads_the_frost_table_and_a_frosted_facet_returns_its_entry(
     let planes = cube(1.0);
     let mut finishes = vec![FacetFinish::Polished; planes.len()];
     finishes[0] = FacetFinish::Frosted;
-    let tools = [ToolPrimitive::ball(Vec3::new(0.0, 0.5, 0.0), 0.3)];
-    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let tools = PreparedTools::new(&[ToolPrimitive::ball(Vec3::new(0.0, 0.5, 0.0), 0.3)]);
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let env = EnvironmentMap::uniform(4, 2, [1.0; 3]);
     let scene = FrameScene {
@@ -239,7 +251,14 @@ fn a_tool_hit_never_reads_the_frost_table_and_a_frosted_facet_returns_its_entry(
         origin: Vec3::new(0.0, 2.0, 0.0),
         dir: Vec3::NEG_Y,
     };
-    let rgb = trace_chain(&scene, &tools, &soa, &prep, down, 1.5, Vec3::Y, None);
+    let rgb = trace_chain(
+        &scene,
+        &tools,
+        &soa,
+        &prep,
+        ChainStart::new(down, 1.5, Vec3::Y),
+        None,
+    );
     assert!(rgb.is_finite(), "{rgb:?}");
     assert!(
         rgb.min_element() > 0.99 && rgb.max_element() <= 1.00001,
@@ -251,14 +270,21 @@ fn a_tool_hit_never_reads_the_frost_table_and_a_frosted_facet_returns_its_entry(
         origin: Vec3::new(3.0, 0.0, 0.0),
         dir: Vec3::NEG_X,
     };
-    let rgb = trace_chain(&scene, &tools, &soa, &prep, sideways, 1.5, Vec3::X, None);
+    let rgb = trace_chain(
+        &scene,
+        &tools,
+        &soa,
+        &prep,
+        ChainStart::new(sideways, 1.5, Vec3::X),
+        None,
+    );
     assert_eq!(rgb, expected);
 }
 
 #[test]
 fn the_tint_is_beer_lambert() {
     let alpha = Vec3::new(0.2, 0.4, 0.8);
-    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let env = EnvironmentMap::uniform(4, 2, [1.0; 3]);
     for thickness in [0.5f32, 1.0, 2.0] {
@@ -279,7 +305,14 @@ fn the_tint_is_beer_lambert() {
             origin: Vec3::new(0.0, 0.0, 3.0),
             dir: Vec3::NEG_Z,
         };
-        let rgb = trace_chain(&scene, &[], &soa, &prep, ray, 1.0, Vec3::Z, None);
+        let rgb = trace_chain(
+            &scene,
+            PreparedTools::none(),
+            &soa,
+            &prep,
+            ChainStart::new(ray, 1.0, Vec3::Z),
+            None,
+        );
         let length = thickness - 1e-4; // the shared surface restart moves inside
         let expected = Vec3::new(
             (-alpha.x * length).exp(),
@@ -296,7 +329,7 @@ fn the_tint_is_beer_lambert() {
 #[test]
 fn a_concave_cavity_reenters_the_stone() {
     let planes = cube(1.0);
-    let tools = [ToolPrimitive::ball(Vec3::new(0.0, 0.5, 0.0), 0.3)];
+    let tools = PreparedTools::new(&[ToolPrimitive::ball(Vec3::new(0.0, 0.5, 0.0), 0.3)]);
     let soa = build_plane_soa(&planes);
     let ray = Ray {
         origin: Vec3::new(0.45, 0.4, 0.0),
@@ -313,7 +346,7 @@ fn a_concave_cavity_reenters_the_stone() {
         .expect("opposite cavity wall");
     assert_eq!(side, Some(true));
     assert_eq!(entry.facet_idx, planes.len());
-    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let env = EnvironmentMap::uniform(4, 2, [1.0; 3]);
     let scene = FrameScene {
@@ -327,7 +360,14 @@ fn a_concave_cavity_reenters_the_stone() {
         environment: EnvironmentSource::hdr(&env),
     };
     let prep = WhittedPrep::for_tests(1.5, Vec3::ZERO, Vec3::ONE, 128, 1);
-    let rgb = trace_chain(&scene, &tools, &soa, &prep, ray, 1.5, -ray.dir, None);
+    let rgb = trace_chain(
+        &scene,
+        &tools,
+        &soa,
+        &prep,
+        ChainStart::new(ray, 1.5, -ray.dir),
+        None,
+    );
     assert!(rgb.is_finite());
     assert!(
         rgb.min_element() > 0.998 && rgb.max_element() <= 1.00001,
@@ -339,7 +379,7 @@ fn a_concave_cavity_reenters_the_stone() {
 fn a_frosted_entry_returns_the_prepared_diffuse_radiance() {
     let planes = cube(1.0);
     let finishes = vec![FacetFinish::Frosted; planes.len()];
-    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let env = EnvironmentMap::uniform(4, 2, [1.0; 3]);
     let scene = FrameScene {
@@ -361,12 +401,10 @@ fn a_frosted_entry_returns_the_prepared_diffuse_radiance() {
     };
     let rgb = trace_chain(
         &scene,
-        &[],
+        PreparedTools::none(),
         &build_plane_soa(&planes),
         &prep,
-        ray,
-        1.5,
-        -ray.dir,
+        ChainStart::new(ray, 1.5, -ray.dir),
         None,
     );
     assert_eq!(rgb, expected);

@@ -1,9 +1,10 @@
 //! One persistent, bounded Rayon pool for CPU-bound environment work.
 //!
 //! Calls keep an indexed result vector even though Rayon steals uneven-cost tasks dynamically;
-//! deterministic sampling and reductions therefore remain in the caller's index order. Inner
-//! line searches may share spare capacity in this same pool once fewer slots remain than
-//! workers. They enqueue Rayon tasks, so nested work cannot multiply the native thread count.
+//! deterministic sampling and reductions therefore remain in the caller's index order.
+//! Teacher-label candidate and probe work may share spare capacity in this same pool once
+//! fewer slots remain than workers. That work enqueues Rayon tasks, so nested work cannot
+//! multiply the native thread count.
 
 use std::{
     cmp::Reverse,
@@ -118,7 +119,7 @@ static SHARED_POOL_QUEUED: AtomicUsize = AtomicUsize::new(0);
 /// A staged job handed to the shared pool but not started yet. It already claims a worker: a
 /// thread waiting inside nested `join`/`par_iter` work steals queued jobs, so nested work that
 /// starts while jobs are queued can end up running an unrelated long job before it returns.
-pub(crate) struct SharedQueuedGuard {
+pub(super) struct SharedQueuedGuard {
     tracked: bool,
 }
 
@@ -146,7 +147,7 @@ impl Drop for SharedQueuedGuard {
     }
 }
 
-pub(crate) struct SharedActiveGuard {
+pub(super) struct SharedActiveGuard {
     tracked: bool,
 }
 
@@ -167,7 +168,7 @@ impl Drop for SharedActiveGuard {
     }
 }
 
-pub(crate) fn is_shared_work_pool(pool: Option<&rayon::ThreadPool>) -> bool {
+pub(super) fn is_shared_work_pool(pool: Option<&rayon::ThreadPool>) -> bool {
     match (pool, work_pool()) {
         (Some(a), Some(b)) => std::ptr::eq(a, b),
         _ => false,
@@ -304,8 +305,9 @@ where
     let Some(pool) = pool else {
         return ordered(run_worker());
     };
-    // Even a single outer item must enter this pool: its adaptive line search can then
-    // borrow these workers instead of accidentally initializing Rayon's global pool.
+    // Even a single outer item must enter this pool: its teacher-label probe and candidate
+    // work can then borrow these workers instead of accidentally initializing Rayon's global
+    // pool.
     let parts = pool.install(|| {
         (0..workers)
             .into_par_iter()

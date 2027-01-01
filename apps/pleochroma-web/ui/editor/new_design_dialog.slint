@@ -13,6 +13,9 @@ export global NewDesignModel {
     in-out property <string> preform-length-over-width: "1.00";
     in-out property <string> preform-depth: "1.50";
     in-out property <int> gear-index: 0;
+    // The gears offered; the last entry is a typed one. Set once when the page is wired.
+    in property <[string]> gear-options: [];
+    out property <int> gear-custom-index: root.gear-options.length - 1;
     in-out property <string> gear-custom-text: "96";
     in-out property <string> symmetry-order-text: "8";
     in-out property <bool> mirror: true;
@@ -45,6 +48,11 @@ export global NewDesignModel {
     callback template-chosen(int);
     // The template material combo changed (its index); refresh the note under it.
     callback material-chosen(int);
+    // The sentence why the typed girdle width cannot be used, "" when it can.
+    pure callback width-problem(string) -> string;
+    // Why the text cannot be used in a field of the Empty form, "" when it can. The fields are
+    // 0 half-width, 1 length over width, 2 depth, 3 gear teeth, 4 symmetry order.
+    pure callback problem(int, string) -> string;
 }
 
 component Lbl inherits Text {
@@ -55,6 +63,7 @@ component Lbl inherits Text {
 component Bad inherits Text {
     font-size: 8px;
     color: Theme.danger;
+    wrap: word-wrap;
 }
 
 component Rule inherits Rectangle {
@@ -71,16 +80,20 @@ export component NewDesignDialog inherits Rectangle {
     // template allows), the material and the girdle width; the full form is Empty's.
     property <bool> is-template: GalleryModel.selected-index >= 1;
 
-    property <bool> half-width-valid: NewDesignModel.preform-half-width.to-float() > 0;
-    property <bool> length-over-width-valid: NewDesignModel.preform-length-over-width.to-float() > 0;
-    property <bool> depth-valid: NewDesignModel.preform-depth.to-float() > 0;
-    property <bool> custom-gear-valid: NewDesignModel.gear-index != 6 || NewDesignModel.gear-custom-text.to-float() > 0;
-    property <bool> symmetry-valid: NewDesignModel.symmetry-order-text.to-float() >= 1;
-    // Empty or a number above 0 and at most 200 mm (the width is optional).
-    property <bool> stone-width-valid: NewDesignModel.stone-width-text == "" || (NewDesignModel.stone-width-text.to-float() > 0 && NewDesignModel.stone-width-text.to-float() <= 200);
+    // Rust reads each field with the reader Create uses.
+    property <string> half-width-problem: NewDesignModel.problem(0, NewDesignModel.preform-half-width);
+    property <string> length-over-width-problem: NewDesignModel.problem(1, NewDesignModel.preform-length-over-width);
+    property <string> depth-problem: NewDesignModel.problem(2, NewDesignModel.preform-depth);
+    property <string> gear-problem: NewDesignModel.gear-index != NewDesignModel.gear-custom-index ? ""
+        : NewDesignModel.problem(3, NewDesignModel.gear-custom-text);
+    property <string> symmetry-problem: NewDesignModel.problem(4, NewDesignModel.symmetry-order-text);
+    // Rust reads the girdle width (empty is allowed) and says why it cannot be used.
+    property <string> width-problem: NewDesignModel.width-problem(NewDesignModel.stone-width-text);
+    property <bool> stone-width-valid: root.width-problem == "";
     property <bool> form-valid: root.is-template
         ? root.stone-width-valid
-        : (root.half-width-valid && root.length-over-width-valid && root.depth-valid && root.custom-gear-valid && root.symmetry-valid);
+        : (root.half-width-problem == "" && root.length-over-width-problem == "" && root.depth-problem == ""
+            && root.gear-problem == "" && root.symmetry-problem == "");
 
     function cancel() {
         GalleryModel.open = false;
@@ -100,6 +113,8 @@ export component NewDesignDialog inherits Rectangle {
     }
 
     FocusScope {
+        // Lies over the backdrop: a press must reach its TouchArea at the first click.
+        focus-on-click: false;
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape {
@@ -186,12 +201,14 @@ export component NewDesignDialog inherits Rectangle {
                         ComboBox {
                             model: NewDesignModel.template-gear-options;
                             current-index <=> NewDesignModel.template-gear-index;
+                            accessible-label: "Index Gear";
                         }
 
                         Lbl { text: "Material"; }
                         ComboBox {
                             model: NewDesignModel.template-material-options;
                             current-index <=> NewDesignModel.template-material-index;
+                            accessible-label: "Material";
                             changed current-index => { NewDesignModel.material-chosen(self.current-index); }
                         }
                         if NewDesignModel.material-note != "": Text {
@@ -206,9 +223,12 @@ export component NewDesignDialog inherits Rectangle {
                             min-width: 0px;
                             placeholder-text: "e.g. 7.0";
                             text <=> NewDesignModel.stone-width-text;
-                            changed has-focus => { AppModel.text-focus = self.has-focus; }
+                            accessible-label: "Girdle Width in Millimeters";
+                            property <int> claim-probe: AppModel.focus-probe;
+                            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                         }
-                        Bad { text: root.stone-width-valid ? "" : "must be above 0 and at most 200"; }
+                        Bad { text: root.width-problem; }
                     }
 
                     if !root.is-template: VerticalLayout {
@@ -220,6 +240,7 @@ export component NewDesignDialog inherits Rectangle {
                     ComboBox {
                         model: ["Block", "Cylinder"];
                         current-index <=> NewDesignModel.preform-shape-index;
+                        accessible-label: "Preform Shape";
                     }
                     HorizontalLayout {
                         spacing: 6px;
@@ -232,9 +253,12 @@ export component NewDesignDialog inherits Rectangle {
                                 // fields side by side.
                                 min-width: 0px;
                                 text <=> NewDesignModel.preform-half-width;
-                                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                                accessible-label: "Half-Width of the Rough";
+                                property <int> claim-probe: AppModel.focus-probe;
+                                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                             }
-                            Bad { text: root.half-width-valid ? "" : "must be > 0"; }
+                            Bad { text: root.half-width-problem; }
                         }
                         VerticalLayout {
                             horizontal-stretch: 1;
@@ -243,9 +267,12 @@ export component NewDesignDialog inherits Rectangle {
                             LineEdit {
                                 min-width: 0px;
                                 text <=> NewDesignModel.preform-length-over-width;
-                                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                                accessible-label: "Length over Width of the Rough";
+                                property <int> claim-probe: AppModel.focus-probe;
+                                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                             }
-                            Bad { text: root.length-over-width-valid ? "" : "must be > 0"; }
+                            Bad { text: root.length-over-width-problem; }
                         }
                     }
                     // Depth on its own row: three fields side by side do not fit the dialog.
@@ -257,9 +284,12 @@ export component NewDesignDialog inherits Rectangle {
                             Lbl { text: "Depth"; }
                             LineEdit {
                                 text <=> NewDesignModel.preform-depth;
-                                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                                accessible-label: "Depth of the Rough";
+                                property <int> claim-probe: AppModel.focus-probe;
+                                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                             }
-                            Bad { text: root.depth-valid ? "" : "must be > 0"; }
+                            Bad { text: root.depth-problem; }
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
@@ -274,20 +304,24 @@ export component NewDesignDialog inherits Rectangle {
                             Lbl { text: "Index Gear"; }
                             ComboBox {
                                 min-width: 0px;
-                                model: ["96", "80", "77", "72", "64", "120", "Custom"];
+                                model: NewDesignModel.gear-options;
                                 current-index <=> NewDesignModel.gear-index;
+                                accessible-label: "Index Gear";
                             }
                         }
-                        if NewDesignModel.gear-index == 6: VerticalLayout {
+                        if NewDesignModel.gear-index == NewDesignModel.gear-custom-index: VerticalLayout {
                             width: 100px;
                             spacing: 2px;
                             Lbl { text: "Custom Teeth"; }
                             LineEdit {
                                 min-width: 0px;
                                 text <=> NewDesignModel.gear-custom-text;
-                                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                                accessible-label: "Teeth on the Custom Gear";
+                                property <int> claim-probe: AppModel.focus-probe;
+                                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                             }
-                            Bad { text: root.custom-gear-valid ? "" : "must be > 0"; }
+                            Bad { text: root.gear-problem; }
                         }
                     }
                     HorizontalLayout {
@@ -298,9 +332,12 @@ export component NewDesignDialog inherits Rectangle {
                             Lbl { text: "Symmetry Order"; }
                             LineEdit {
                                 text <=> NewDesignModel.symmetry-order-text;
-                                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                                accessible-label: "Symmetry Order";
+                                property <int> claim-probe: AppModel.focus-probe;
+                                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                             }
-                            Bad { text: root.symmetry-valid ? "" : "must be a positive whole number"; }
+                            Bad { text: root.symmetry-problem; }
                         }
                         VerticalLayout {
                             spacing: 2px;
@@ -309,7 +346,7 @@ export component NewDesignDialog inherits Rectangle {
                                 width: 36px;
                                 height: 20px;
                                 border-radius: 10px;
-                                background: NewDesignModel.mirror ? Theme.accent-cyan : Theme.bg-card-hover;
+                                background: NewDesignModel.mirror ? Theme.accent-cyan : Theme.border-dialog;
                                 TouchArea {
                                     clicked => { NewDesignModel.mirror = !NewDesignModel.mirror; }
                                 }
@@ -317,7 +354,7 @@ export component NewDesignDialog inherits Rectangle {
                                     width: 14px;
                                     height: 14px;
                                     border-radius: 7px;
-                                    background: white;
+                                    background: Theme.toggle-knob;
                                     x: NewDesignModel.mirror ? parent.width - self.width - 3px : 3px;
                                     y: 3px;
                                     animate x { duration: 120ms; }
@@ -328,10 +365,11 @@ export component NewDesignDialog inherits Rectangle {
 
                     Rule {}
 
-                    Lbl { text: "Starting Material (change it any time in Design Settings)"; }
+                    Lbl { text: "Starting Material (change it any time on the Stone tab)"; }
                     ComboBox {
                         model: NewDesignModel.material-options;
                         current-index <=> NewDesignModel.material-index;
+                        accessible-label: "Starting Material";
                     }
                     }
                 }

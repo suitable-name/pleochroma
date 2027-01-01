@@ -12,7 +12,7 @@ use pleochroma::{
         AxisProfile, evaluate_all_axes_profiles_geom, evaluate_all_axes_profiles_geom_threaded,
     },
     geometry::{StandardGemCuts, tool::StoneGeometry},
-    optics::{GemMaterial, raytracer::LightingPreset},
+    optics::GemMaterial,
 };
 
 fn main() {
@@ -43,12 +43,10 @@ fn assert_profiles_valid(profiles: &[AxisProfile]) {
 fn all_axes_parallel(bencher: divan::Bencher) {
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
-    let env = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
     bencher.bench_local(|| {
         let profiles = evaluate_all_axes_profiles_geom(
             black_box(StoneGeometry::planes_only(&planes)),
             black_box(&material),
-            black_box(env),
         );
         assert_profiles_valid(&profiles);
         black_box(profiles)
@@ -60,12 +58,10 @@ fn all_axes_parallel(bencher: divan::Bencher) {
 fn all_axes_serial(bencher: divan::Bencher) {
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
-    let env = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
     bencher.bench_local(|| {
         let profiles = evaluate_all_axes_profiles_geom_threaded(
             black_box(StoneGeometry::planes_only(&planes)),
             black_box(&material),
-            black_box(env),
             Some(1),
         );
         assert_profiles_valid(&profiles);

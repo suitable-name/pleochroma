@@ -67,7 +67,9 @@ pub use calibrate::{
 pub use refract::{critical_angle_deg, reflect, refract};
 pub use reproject::{Ghost, MAX_GHOST_BOUNCES, Reprojection, predict_ghosts, reproject};
 pub use result::{DEFAULT_MARGIN_MM, InclusionShell, suggested_margin_mm};
-pub use rig::{CameraBasis, Projection, RigError, RigProfile, Rigid, ViewPose};
+pub use rig::{
+    CameraBasis, CameraFrame, Projection, RigError, RigProfile, Rigid, RigidFrame, ViewPose,
+};
 pub use shapes::{box_mesh, box_points, sphere_shell};
 pub use trace::{Leg, Path, Scene, TraceError, trace_pixel, trace_ray};
 #[cfg(test)]

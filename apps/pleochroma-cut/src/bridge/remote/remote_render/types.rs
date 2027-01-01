@@ -1,15 +1,18 @@
 //! Handle, command and error types shared by both connection lifecycles
 //! ([`super::connection`]).
 //!
-//! These are [`RemoteError`], [`RemoteCommand`]/[`RemoteUpdate`], [`RemoteRenderHandle`],
-//! [`RemoteRenderRequest`] and [`RemoteConnectionHandle`], plus the private command and
-//! request types behind the last one. See the parent module's docs.
+//! These are [`RemoteError`], [`RemoteUpdate`], [`RemoteRenderHandle`],
+//! [`RemoteRenderRequest`] and [`RemoteConnectionHandle`]. The command queues behind the
+//! handles are in [`super::commands`]. See the parent module's docs.
 
-use crate::settings::WorkerSettings;
+use super::commands::{
+    ConnectionCommand, ConnectionCommands, OneShotEnd, RemoteCommand, RenderCommand,
+};
+use crate::{bridge::remote::guard::RemoteRefusal, settings::WorkerSettings};
 use glam::Vec3;
 use pleochroma_net::{
     client::{Accumulator, ClientError, ConnectionInfo},
-    messages::NetError,
+    messages::{NetError, error_codes},
     tls::TlsError,
 };
 use std::{
@@ -17,7 +20,7 @@ use std::{
     io::{Read, Write},
     net::{Shutdown, TcpStream},
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -102,12 +105,6 @@ impl Drop for RemoteStream {
     }
 }
 
-/// One decoded [`pleochroma_net::messages::StreamEvent`] paired with its raw payload
-/// frame, where it has one (`Frame`/`Preview`) -- the return shape of
-/// `super::connection::try_read_stream_event`, factored into a named type purely to
-/// keep that function's signature simple.
-pub(super) type StreamEventFrame = (pleochroma_net::messages::StreamEvent, Option<Vec<u8>>);
-
 /// Everything that can go wrong establishing or running a remote render, folded into
 /// one type so [`super::connection::spawn_remote_render`]'s worker thread has a
 /// single error path to report through [`RemoteUpdate::Failed`].
@@ -119,18 +116,20 @@ pub enum RemoteError {
     /// `WorkerSettings::address`'s host portion isn't a valid TLS server name (e.g.
     /// empty, or not parseable as a hostname/IP).
     InvalidServerName(String),
-    /// The worker connected and authenticated fine but advertises no render capacity
-    /// (`Welcome::render` is `None`) -- it is a library-only server, built without its
-    /// `worker` feature. Distinct from every other variant here on purpose: nothing is
-    /// broken, the operator simply pointed the viewer at a server that does not render,
-    /// and telling them that is more useful than a generic connection failure.
+    /// The server connected and authenticated fine but advertises no render capacity
+    /// (`Welcome::render` is `None`): a server that only shares its library, or a coordinator
+    /// without a computer that renders. Distinct from every other variant here on purpose:
+    /// nothing is broken, and saying so is more useful than a generic connection failure.
     NoRenderCapacity,
+    /// The picture has more pixels than the remote's `WELCOME` allows
+    /// (`RenderCapability::max_pixels`), so the request was not sent.
+    PictureTooLarge { width: u32, height: u32 },
     /// [`super::connection::spawn_remote_render`]'s one-shot loop went longer than its
     /// liveness deadline (`super::connection::LIVENESS_TIMEOUT` by default) without a
     /// single `FRAME`/`PREVIEW`/`PROGRESS`/`DONE`/`ERROR` from the worker, with the
     /// request still in flight. Distinct from [`Self::Io`] on purpose: no I/O error
     /// actually occurred -- the read kept returning `WouldBlock`/`TimedOut` cleanly,
-    /// exactly as `try_read_stream_event` treats "nothing pending yet" -- the
+    /// which the reader takes as "nothing pending yet" -- the
     /// connection just stopped saying anything at all, which a bare I/O error would
     /// never distinguish from a worker legitimately taking its time on a slow tick.
     WorkerSilent(Duration),
@@ -150,6 +149,120 @@ pub enum RemoteError {
     /// capability, so the request was not sent: it would render as the base zone only. The
     /// picture renders locally.
     ZoningUnsupported,
+    /// The peer reported a terminal result that could not establish sample coverage.
+    UnverifiedCoverage(&'static str),
+    /// The request was refused on this computer before a byte was written (the reason as a
+    /// sentence); the connection is as good as before.
+    RequestRefused(String),
+    /// The coordinator gained its first worker or lost its last one since the caller asked
+    /// what it is, so the request, shaped for the other kind, was not sent.
+    BackendChanged,
+}
+
+/// What a failure says to a caller that decides whether to ask again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCause {
+    /// This scene cannot be rendered there. Asking again changes nothing.
+    Refused(RemoteRefusal),
+    /// The server is of no use right now, whatever the scene.
+    Down(Down),
+}
+
+/// Why a server is of no use right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Down {
+    /// No connection, a broken one or a silent one.
+    NoAnswer,
+    /// The server is there but has nothing to render with.
+    NoCapacity,
+    /// The server took the request and ended it with an error.
+    Request,
+}
+
+impl RemoteError {
+    /// What this failure says about asking again.
+    #[must_use]
+    pub const fn cause(&self) -> FailureCause {
+        match self {
+            Self::HdrUnsupported => FailureCause::Refused(RemoteRefusal::HdrEnvironment),
+            Self::Asset(_) => FailureCause::Refused(RemoteRefusal::HdrNotTransferable),
+            Self::ZoningUnsupported | Self::Client(ClientError::PeerLacksZoning) => {
+                FailureCause::Refused(RemoteRefusal::NoZoningSupport)
+            }
+            Self::PictureTooLarge { .. } => {
+                FailureCause::Refused(RemoteRefusal::PictureTooLarge)
+            }
+            Self::NoRenderCapacity => FailureCause::Down(Down::NoCapacity),
+            Self::UnverifiedCoverage(_) | Self::RequestRefused(_) | Self::BackendChanged => {
+                FailureCause::Down(Down::Request)
+            }
+            Self::Tls(_)
+            | Self::Io(_)
+            | Self::Client(_)
+            | Self::InvalidServerName(_)
+            | Self::WorkerSilent(_)
+            | Self::CancelUnacknowledged(_) => FailureCause::Down(Down::NoAnswer),
+        }
+    }
+
+    /// Whether the connection the error came from can be used further: the request was
+    /// refused on this computer and nothing of it was written.
+    #[must_use]
+    pub const fn connection_is_intact(&self) -> bool {
+        match self {
+            Self::RequestRefused(_)
+            | Self::NoRenderCapacity
+            | Self::PictureTooLarge { .. }
+            | Self::HdrUnsupported
+            | Self::ZoningUnsupported
+            | Self::BackendChanged => true,
+            Self::Tls(_)
+            | Self::Io(_)
+            | Self::Client(_)
+            | Self::InvalidServerName(_)
+            | Self::WorkerSilent(_)
+            | Self::Asset(_)
+            | Self::CancelUnacknowledged(_)
+            | Self::UnverifiedCoverage(_) => false,
+        }
+    }
+
+    /// Whether the same request can only fail in the same way again.
+    #[must_use]
+    pub(in crate::bridge) const fn is_final(&self) -> bool {
+        match self {
+            Self::InvalidServerName(_)
+            | Self::HdrUnsupported
+            | Self::ZoningUnsupported
+            | Self::PictureTooLarge { .. }
+            | Self::RequestRefused(_)
+            | Self::Client(ClientError::Incompatible(_) | ClientError::PeerLacksZoning) => true,
+            Self::Client(ClientError::Refused(refusal)) => Self::code_is_final(refusal.code),
+            // `ClientError` is non-exhaustive: what is not named above may pass.
+            Self::Client(_)
+            | Self::Tls(_)
+            | Self::Io(_)
+            | Self::NoRenderCapacity
+            | Self::WorkerSilent(_)
+            | Self::Asset(_)
+            | Self::CancelUnacknowledged(_)
+            | Self::UnverifiedCoverage(_)
+            | Self::BackendChanged => false,
+        }
+    }
+
+    /// The same question about the code of an `ERROR` from the server.
+    #[must_use]
+    pub(in crate::bridge) const fn code_is_final(code: u32) -> bool {
+        matches!(
+            code,
+            error_codes::BUILD_MISMATCH
+                | error_codes::VALIDATION_FAILED
+                | error_codes::UNSUPPORTED_REQUEST
+                | error_codes::ROLE_REFUSED
+                | error_codes::PERMISSION_DENIED
+        )
+    }
 }
 
 impl fmt::Display for RemoteError {
@@ -157,25 +270,40 @@ impl fmt::Display for RemoteError {
         match self {
             Self::Tls(e) => write!(f, "TLS error: {e}"),
             Self::Io(e) => write!(f, "connection error: {e}"),
-            Self::Client(e) => write!(f, "{e}"),
-            Self::InvalidServerName(host) => write!(f, "not a valid worker hostname: {host:?}"),
-            Self::NoRenderCapacity => write!(
-                f,
-                "this worker serves the design library but cannot render -- it was built without its `worker` feature"
-            ),
-            Self::WorkerSilent(elapsed) => write!(f, "worker silent for {elapsed:.0?}"),
-            Self::HdrUnsupported => write!(
-                f,
-                "the remote cannot render HDR environments (it does not advertise HDR support)"
-            ),
-            Self::Asset(reason) => write!(f, "could not send the HDR map: {reason}"),
-            Self::CancelUnacknowledged(waited) => {
-                write!(f, "worker did not acknowledge CANCEL within {waited:.0?}")
+            Self::Client(ClientError::Refused(refusal)) => {
+                write!(f, "the coordinator refused the connection: {}", refusal.message)
             }
-            Self::ZoningUnsupported => write!(
-                f,
-                "worker has no zoning support (it does not advertise the zoning capability)"
-            ),
+            Self::Client(e) => write!(f, "{e}"),
+            Self::InvalidServerName(host) => {
+                write!(f, "not a valid coordinator address: {host:?}")
+            }
+            Self::NoRenderCapacity => {
+                f.write_str("this coordinator has no computer that can render right now")
+            }
+            Self::PictureTooLarge { width, height } => {
+                write!(
+                    f,
+                    "the coordinator does not take a picture of {width} x {height} pixels"
+                )
+            }
+            Self::WorkerSilent(elapsed) => {
+                write!(f, "the coordinator was silent for {elapsed:.0?}")
+            }
+            Self::HdrUnsupported => {
+                f.write_str("the coordinator cannot render with an HDR map")
+            }
+            Self::Asset(reason) | Self::RequestRefused(reason) => f.write_str(reason.as_str()),
+            Self::CancelUnacknowledged(waited) => {
+                write!(
+                    f,
+                    "the coordinator did not confirm the cancel within {waited:.0?}"
+                )
+            }
+            Self::UnverifiedCoverage(reason) => f.write_str(reason),
+            Self::ZoningUnsupported => {
+                f.write_str("the coordinator cannot render a stone with color zones")
+            }
+            Self::BackendChanged => f.write_str("the coordinator's workers changed"),
         }
     }
 }
@@ -199,16 +327,6 @@ impl From<NetError> for RemoteError {
     fn from(e: NetError) -> Self {
         Self::Client(e.into())
     }
-}
-
-/// A command the UI/orchestrator side sends to the running worker thread -- see the
-/// module doc comment on why this goes through a channel rather than a second thread
-/// touching the socket directly.
-pub enum RemoteCommand {
-    Cancel,
-    /// The viewer's own float-XYZ sum for a `FinalImageRequest`'s reserved tail, uploaded as
-    /// one `CONTRIBUTION`. One-shot only; see [`RemoteRenderHandle::contribute`].
-    Contribute(Vec<Vec3>),
 }
 
 /// One update passed to the caller's `on_update` callback as a remote render progresses.
@@ -238,6 +356,8 @@ pub enum RemoteUpdate {
     Progress {
         request_id: u32,
         samples_done: u32,
+        /// Image rows finished inside the pictures being traced; never falls.
+        rows_done: u64,
     },
     /// The server's graphics card is building its shader cache, so the request has no
     /// samples yet (`StreamEvent::Preparing`). `done` of `total` build steps; `total == 0`
@@ -257,6 +377,9 @@ pub enum RemoteUpdate {
     /// `bridge::remote::handoff::HandoffEvent::RemoteFailed`.
     Failed {
         request_id: u32,
+        /// Whether to ask again, decided where the error is known.
+        cause: FailureCause,
+        /// The error in words, for the log and the cutter.
         message: String,
     },
     /// The server answered `ERROR { code: UNSUPPORTED_REQUEST }`: a plain worker that does not
@@ -287,6 +410,16 @@ pub enum RemoteUpdate {
 }
 
 impl RemoteUpdate {
+    /// The failure of `request_id` with the cause and the words of `error`.
+    #[must_use]
+    pub fn failed(request_id: u32, error: &RemoteError) -> Self {
+        Self::Failed {
+            request_id,
+            cause: error.cause(),
+            message: error.to_string(),
+        }
+    }
+
     /// The request this update pertains to -- see this type's own doc comment for why
     /// every variant carries one.
     #[must_use]
@@ -314,10 +447,10 @@ impl RemoteUpdate {
 /// lets that thread tell "cancel my still-current request" apart from "cancel one
 /// I've already superseded" (a harmless no-op). See [`ConnectionCommand::Cancel`].
 pub(super) enum HandleKind {
-    OneShot(mpsc::Sender<RemoteCommand>),
+    OneShot(OneShotEnd),
     Connection {
         request_id: u32,
-        commands: mpsc::Sender<ConnectionCommand>,
+        commands: Arc<ConnectionCommands>,
     },
 }
 
@@ -333,13 +466,13 @@ impl RemoteRenderHandle {
     pub fn cancel(&self) {
         match &self.0 {
             HandleKind::OneShot(commands) => {
-                let _ = commands.send(RemoteCommand::Cancel);
+                commands.0.push(RemoteCommand::Cancel);
             }
             HandleKind::Connection {
                 request_id,
                 commands,
             } => {
-                let _ = commands.send(ConnectionCommand::Cancel {
+                let _ = commands.push(ConnectionCommand::Cancel {
                     request_id: *request_id,
                 });
             }
@@ -354,7 +487,7 @@ impl RemoteRenderHandle {
     #[must_use]
     pub fn contribute(&self, sum: Vec<Vec3>) -> bool {
         match &self.0 {
-            HandleKind::OneShot(commands) => commands.send(RemoteCommand::Contribute(sum)).is_ok(),
+            HandleKind::OneShot(commands) => commands.0.push(RemoteCommand::Contribute(sum)),
             HandleKind::Connection { .. } => false,
         }
     }
@@ -380,8 +513,9 @@ pub struct RemoteRenderRequest {
     pub worker: WorkerSettings,
     /// Identifier correlating replies with this request.
     pub request_id: u32,
-    /// Scene state sent to the worker.
-    pub scene: pleochroma_net::SceneState,
+    /// Scene state sent to the worker. The chunks of one live epoch share it, and the
+    /// connection thread makes the copy the message needs.
+    pub scene: Arc<pleochroma_net::SceneState>,
     /// Index of the first sample in this chunk.
     pub first_sample: u32,
     /// Number of samples in this chunk.
@@ -422,18 +556,27 @@ pub struct RemoteFinalImageRequest {
     pub viewer_samples: u32,
 }
 
+impl RemoteFinalImageRequest {
+    /// `(first, count)` of the tail the viewer renders itself, `None` when none is reserved.
+    #[must_use]
+    pub const fn reserved_range(&self) -> Option<(u32, u32)> {
+        pleochroma_net::messages::reserved_tail(
+            self.first_sample,
+            self.samples,
+            self.viewer_samples,
+        )
+    }
+}
+
 /// A handle to one persistent, mutual-TLS connection to a remote worker.
 ///
 /// The connection is reused across the settles of a live viewport session instead of a fresh
 /// TCP+TLS+HELLO/WELCOME handshake each time. Owned by `gui::remote::orchestrator`: exactly
 /// one live handle per worker in use, created lazily by
-/// [`super::connection::spawn_remote_connection`] and
-/// dropped (tearing the connection down) whenever
-/// `gui::remote::orchestrator::connection_is_stale` decides the cached identity no
-/// longer matches what's configured (address/`cert_dir` edited, worker removed, remote
-/// compute switched off). A settings change touching certificates must force a
-/// reconnect: a connection already authenticated under the old certificates would
-/// otherwise keep being used as if the new ones had been verified.
+/// [`super::connection::spawn_remote_connection`]. A connection belongs to one endpoint
+/// revision: saving or removing the coordinator raises the revision and the orchestrator
+/// drops the handle (tearing the connection down), so one that was authenticated with the
+/// old certificates is never used again.
 ///
 /// # Reconnection
 ///
@@ -444,6 +587,10 @@ pub struct RemoteFinalImageRequest {
 /// never a shortcut) before sending that request. Only if the reconnect itself fails
 /// does the request end in [`RemoteUpdate::Failed`].
 ///
+/// A newer request is otherwise sent on the same connection, right behind the cancel of the
+/// older one. The connection is dialed again when it broke, or when an earlier cancel is more
+/// than 2 seconds late.
+///
 /// # Not used for the design-library protocol or for exports
 ///
 /// The design-library client (`bridge::library::client`, `LibrarySession`) reuses its own
@@ -452,23 +599,28 @@ pub struct RemoteFinalImageRequest {
 /// few requests per user action.
 pub struct RemoteConnectionHandle {
     pub(super) worker: WorkerSettings,
-    pub(super) commands: mpsc::Sender<ConnectionCommand>,
+    pub(super) commands: Arc<ConnectionCommands>,
 }
 
 impl RemoteConnectionHandle {
-    /// The worker settings this connection was built for -- compared (by
-    /// `gui::remote::orchestrator::connection_is_stale`) against whatever is currently
-    /// configured to decide whether this handle is still current or needs replacing.
+    /// The settings each request of this connection is sent with.
     #[must_use]
     pub const fn worker(&self) -> &WorkerSettings {
         &self.worker
+    }
+
+    /// Whether a thread still takes commands.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.commands.is_open()
     }
 
     /// Dispatches `request` onto this persistent connection.
     ///
     /// If a previous request is still in flight (no terminal [`RemoteUpdate`] observed
     /// yet), it is superseded: a best-effort `CANCEL` is sent for it, then its
-    /// `on_update` callback and accumulator are dropped without being touched again.
+    /// `on_update` callback and accumulator are dropped without being touched again. The new
+    /// request follows on the same connection without waiting for that cancel.
     /// Any reply for the superseded request already in flight on the wire is guarded
     /// against by [`pleochroma_net::client::Accumulator::apply`]'s own epoch check
     /// (this new request's `accumulator` only ever begins its own epoch) -- that, not
@@ -481,77 +633,99 @@ impl RemoteConnectionHandle {
         request: RemoteRenderRequest,
         accumulator: Arc<Mutex<Accumulator>>,
         on_update: impl FnMut(RemoteUpdate) + Send + 'static,
-    ) -> RemoteRenderHandle {
+    ) -> Option<RemoteRenderHandle> {
         let request_id = request.request_id;
-        let _ = self
-            .commands
-            .send(ConnectionCommand::Render(Box::new(RenderCommand {
+        self.commands
+            .push(ConnectionCommand::Render(Box::new(RenderCommand {
                 request,
                 accumulator,
                 on_update: Box::new(on_update),
-            })));
-        RemoteRenderHandle(HandleKind::Connection {
-            request_id,
-            commands: self.commands.clone(),
-        })
+            })))
+            .then(|| {
+                RemoteRenderHandle(HandleKind::Connection {
+                    request_id,
+                    commands: Arc::clone(&self.commands),
+                })
+            })
     }
 }
 
-/// One command sent to a [`super::connection::spawn_remote_connection`] background
-/// thread over its `commands` channel.
-pub(super) enum ConnectionCommand {
-    /// Dispatch a new [`RemoteRenderRequest`], superseding whatever was in flight; see
-    /// [`RemoteConnectionHandle::render`]. Boxed so the enum stays small: the request carries
-    /// a large `SceneState`, which `Cancel` should not pay for.
-    Render(Box<RenderCommand>),
-    /// Cancel `request_id` specifically -- a no-op if the connection's current request
-    /// is no longer `request_id` (already superseded or finished), which is exactly
-    /// what makes it safe for [`RemoteRenderHandle::cancel`] to call this even long
-    /// after its own request could plausibly have already ended.
-    Cancel { request_id: u32 },
-}
-
-/// The payload of [`ConnectionCommand::Render`] -- see that variant's own doc comment
-/// for why it travels boxed.
-pub(super) struct RenderCommand {
-    pub(super) request: RemoteRenderRequest,
-    pub(super) accumulator: Arc<Mutex<Accumulator>>,
-    pub(super) on_update: Box<dyn FnMut(RemoteUpdate) + Send>,
-}
-
-/// The one request currently "owned" by a persistent connection's background thread --
-/// the only request whose replies `super::connection::route_event` will ever apply or
-/// report.
-pub(super) struct CurrentRequest {
-    pub(super) request_id: u32,
-    pub(super) accumulator: Arc<Mutex<Accumulator>>,
-    pub(super) on_update: Box<dyn FnMut(RemoteUpdate) + Send>,
+impl Drop for RemoteConnectionHandle {
+    fn drop(&mut self) {
+        self.commands.close();
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_from_address_strips_the_trailing_port() {
-        assert_eq!(host_from_address("worker.local:9443"), "worker.local");
-        assert_eq!(host_from_address("192.168.1.50:9443"), "192.168.1.50");
-    }
-
-    #[test]
-    fn host_from_address_strips_ipv6_brackets() {
-        assert_eq!(host_from_address("[::1]:9443"), "::1");
-    }
-
-    #[test]
-    fn host_from_address_falls_back_to_the_whole_string_without_a_colon() {
-        assert_eq!(host_from_address("worker.local"), "worker.local");
-        assert_eq!(host_from_address(""), "");
-    }
-
-    #[test]
-    fn remote_error_display_is_human_readable() {
-        let e = RemoteError::InvalidServerName("bad host".to_string());
-        assert!(e.to_string().contains("bad host"));
+impl RemoteConnectionHandle {
+    /// A connection whose commands nobody serves, with the queue they stand in. The queue
+    /// outlives the handle.
+    #[must_use]
+    pub fn unserved(worker: WorkerSettings) -> (Self, SentQueue) {
+        let commands = Arc::new(ConnectionCommands::new(|| true));
+        let queue = SentQueue(Arc::clone(&commands));
+        (Self { worker, commands }, queue)
     }
 }
+
+/// The command queue of an unserved connection, read in place of a connection thread.
+#[cfg(test)]
+pub struct SentQueue(Arc<ConnectionCommands>);
+
+#[cfg(test)]
+impl SentQueue {
+    /// The commands waiting, oldest first; none once the queue is closed.
+    #[must_use]
+    pub fn take(&self) -> Vec<SentCommand> {
+        let mut sent = Vec::new();
+        while let Ok(Some(command)) = self.0.next(true) {
+            sent.push(match command {
+                ConnectionCommand::Render(render) => {
+                    let RenderCommand {
+                        request,
+                        accumulator,
+                        ..
+                    } = *render;
+                    SentCommand::Render(Box::new(SentRender {
+                        request,
+                        accumulator,
+                    }))
+                }
+                ConnectionCommand::Cancel { request_id } => SentCommand::Cancel(request_id),
+            });
+        }
+        sent
+    }
+
+    /// What a connection thread does when it ends.
+    pub fn close(&self) {
+        self.0.close();
+    }
+
+    /// Whether the queue still takes commands.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.0.is_open_and_current()
+    }
+}
+
+/// One command taken from a [`SentQueue`].
+#[cfg(test)]
+pub enum SentCommand {
+    /// A render request.
+    Render(Box<SentRender>),
+    /// The cancel of the request with this id.
+    Cancel(u32),
+}
+
+/// A render request as the connection thread would get it.
+#[cfg(test)]
+pub struct SentRender {
+    /// What was asked for.
+    pub request: RemoteRenderRequest,
+    /// Where the replies belong.
+    pub accumulator: Arc<Mutex<Accumulator>>,
+}
+
+#[cfg(test)]
+mod tests;

@@ -2,15 +2,13 @@
 
 use glam::Vec3;
 
-use crate::{
-    optics::birefringence::BiaxialIndicatrix,
-    renderer::gpu::{
-        compute,
-        transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
-    },
+use crate::renderer::gpu::{
+    compute,
+    self_check_error::{InCheck, SelfCheck},
+    transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
 };
 
-use super::biaxial_test_indicatrices;
+use super::{alpha_axis_flag, biaxial_test_frames, biaxial_test_indicatrices, case_indicatrix};
 
 /// One input case for the biaxial resolve entry mode check.
 #[repr(C)]
@@ -30,16 +28,13 @@ pub struct BiaxialResolveEntryModeCase {
     n_seed: f32,
     want_slow: u32,
     _pad4: f32,
+    /// `.xyz` the requested alpha direction, `.w` 1.0 when set; all zero is the gamma-only
+    /// completion.
+    a_axis_and_flag: [f32; 4],
 }
 
-/// Budget for the Alexandrite case, whose index gap is near the degenerate threshold.
-///
-/// Alexandrite's gap (`n_beta - n_alpha` of about 0.002) is just above
-/// `BiaxialIndicatrix::indices_are_degenerate`'s threshold, so the general quadratic
-/// solve runs, and its error reaches the `sqrt(f32::EPSILON)` relative bound. The measured
-/// worst case is about 3000 ULP. The error is inherent to this regime and occurs at every
-/// air-to-crystal entry, so the case is kept and not filtered out. Tier 3 renders show no
-/// visible bias from it.
+/// Historical comparison budget for weakly biaxial Alexandrite. Its two-step
+/// air-to-crystal solve exercises the distinct-index quadratic at a small index gap.
 const BIAXIAL_RESOLVE_ENTRY_MODE_ULP_BUDGET: u32 = 4096;
 const BIAXIAL_RESOLVE_ENTRY_MODE_ABS_FLOOR: f32 = 1e-5;
 
@@ -67,24 +62,28 @@ fn build_biaxial_resolve_entry_mode_cases() -> Vec<BiaxialResolveEntryModeCase> 
         }
     }
     for (_, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
-        for &(incident_dir, normal, cos_i) in &incidences {
-            for want_slow in [false, true] {
-                cases.push(BiaxialResolveEntryModeCase {
-                    n_alpha,
-                    n_beta,
-                    n_gamma,
-                    _pad0: 0.0,
-                    gamma_axis: gamma_axis.to_array(),
-                    _pad1: 0.0,
-                    incident_dir: incident_dir.to_array(),
-                    _pad2: 0.0,
-                    normal: normal.to_array(),
-                    _pad3: 0.0,
-                    cos_i,
-                    n_seed: n_beta,
-                    want_slow: u32::from(want_slow),
-                    _pad4: 0.0,
-                });
+        // The gamma-only completion and the turned frames of the full crystal frame.
+        for alpha_axis in biaxial_test_frames(gamma_axis) {
+            for &(incident_dir, normal, cos_i) in &incidences {
+                for want_slow in [false, true] {
+                    cases.push(BiaxialResolveEntryModeCase {
+                        n_alpha,
+                        n_beta,
+                        n_gamma,
+                        _pad0: 0.0,
+                        gamma_axis: gamma_axis.to_array(),
+                        _pad1: 0.0,
+                        incident_dir: incident_dir.to_array(),
+                        _pad2: 0.0,
+                        normal: normal.to_array(),
+                        _pad3: 0.0,
+                        cos_i,
+                        n_seed: n_beta,
+                        want_slow: u32::from(want_slow),
+                        _pad4: 0.0,
+                        a_axis_and_flag: alpha_axis_flag(alpha_axis),
+                    });
+                }
             }
         }
     }
@@ -93,13 +92,17 @@ fn build_biaxial_resolve_entry_mode_cases() -> Vec<BiaxialResolveEntryModeCase> 
 
 /// Runs the biaxial resolve entry mode check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_biaxial_resolve_entry_mode(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<BiaxialResolveEntryModeCase> {
+) -> SelfCheck<UlpCheckResult<BiaxialResolveEntryModeCase>> {
     let cases = build_biaxial_resolve_entry_mode_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -135,8 +138,13 @@ pub fn run_biaxial_resolve_entry_mode(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 4);
+    )
+    .in_check("eigenmodes_biaxial::resolve_entry_mode")?;
+    let gpu_out: Vec<f32> = ctx.checked_readback(
+        &out_buf,
+        total * 4,
+        "eigenmodes_biaxial::resolve_entry_mode",
+    )?;
 
     let mut acc = UlpAccumulator::new(
         "BiaxialIndicatrix::resolve_entry_mode",
@@ -144,11 +152,10 @@ pub fn run_biaxial_resolve_entry_mode(
         BIAXIAL_RESOLVE_ENTRY_MODE_ABS_FLOOR,
     );
     for (idx, case) in cases.iter().enumerate() {
-        let ind = BiaxialIndicatrix::from_gamma_axis(
-            case.n_alpha,
-            case.n_beta,
-            case.n_gamma,
-            Vec3::from_array(case.gamma_axis),
+        let ind = case_indicatrix(
+            (case.n_alpha, case.n_beta, case.n_gamma),
+            case.gamma_axis,
+            case.a_axis_and_flag,
         );
         let (n, wave_dir) = ind.resolve_entry_mode(
             Vec3::from_array(case.incident_dir),
@@ -170,5 +177,52 @@ pub fn run_biaxial_resolve_entry_mode(
             );
         }
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The entry-mode bank spans grazing (0.02) to normal (1.0) incidence on
+    /// normals other than +Y, for both the slow and the fast mode, on every biaxial indicatrix.
+    #[test]
+    fn the_entry_mode_bank_spans_incidence_and_normals() {
+        let cases = build_biaxial_resolve_entry_mode_cases();
+        assert!(cases.iter().any(|c| c.cos_i <= 0.02));
+        assert!(cases.iter().any(|c| c.cos_i >= 1.0));
+        assert!(cases.iter().any(|c| c.normal != Vec3::Y.to_array()));
+        assert!(cases.iter().any(|c| c.want_slow == 1) && cases.iter().any(|c| c.want_slow == 0));
+        assert_eq!(
+            cases.len(),
+            biaxial_test_indicatrices().len() * 3 * 3 * 14 * 2
+        );
+    }
+
+    /// The framed (alpha-axis) frame is in the entry-mode, eigen-polarization and
+    /// mode-Poynting banks, for every indicatrix, next to the gamma-only completion.
+    #[test]
+    fn the_biaxial_banks_hold_the_framed_alpha_axis_cases() {
+        let entry = build_biaxial_resolve_entry_mode_cases();
+        let framed = entry.iter().filter(|c| c.a_axis_and_flag[3] > 0.5).count();
+        assert_eq!(
+            framed * 3,
+            entry.len() * 2,
+            "two of the three frames are turned"
+        );
+        assert!(entry.iter().any(|c| c.a_axis_and_flag == [0.0; 4]));
+        assert!(
+            entry
+                .iter()
+                .filter(|c| c.a_axis_and_flag[3] > 0.5)
+                .all(|c| {
+                    let a = Vec3::new(
+                        c.a_axis_and_flag[0],
+                        c.a_axis_and_flag[1],
+                        c.a_axis_and_flag[2],
+                    );
+                    (a.length() - 1.0).abs() < 1e-4
+                })
+        );
+    }
 }

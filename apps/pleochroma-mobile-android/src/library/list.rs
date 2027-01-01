@@ -19,7 +19,7 @@ use pleochroma_mobile_core::{
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 
 use super::{
-    filters::{self, index_i32},
+    filters::{self, FilterState, PrunedFilters, index_i32},
     format,
     remote_source::{self, Source},
     runtime::{self, PAGE, Runtime},
@@ -254,31 +254,58 @@ fn apply_first(
             return None;
         }
         rt.loading = false;
-        let mut restart = false;
-        if let Ok(options) = options {
-            restart = rt.filters.prune(&options);
-            rt.options = options;
+        let options = land_options(&mut rt.filters, &mut rt.options, options);
+        let restart = options.as_ref().is_ok_and(PrunedFilters::changed);
+        if options.is_ok() {
             sync_options(rt, window);
         }
-        let notice = match result {
-            Ok((cards, total)) => {
-                install(rt, cards, total);
-                None
-            }
-            Err(message) => Some(message),
-        };
+        let notice = search_notice(&options, result.as_ref().err().map(String::as_str));
         if restart {
             let revision = current_revision(rt);
             reload(rt, revision, Reload::Restart);
+        } else if let Ok((cards, total)) = result {
+            install(rt, cards, total);
         }
         sync(rt, window);
         notice
     })
     .flatten();
     if let Some(message) = notice {
-        toast::show(window, &format!("Search failed: {message}"));
+        toast::show(window, &message);
     }
 }
+
+/// Accepts new choices on a successful read. On a read failure, the old choices remain valid
+/// until a later read establishes which choices the library offers.
+fn land_options(
+    filters: &mut FilterState,
+    shown: &mut FilterOptions,
+    answer: Result<FilterOptions, String>,
+) -> Result<PrunedFilters, String> {
+    answer.map(|options| {
+        let pruned = filters.prune(&options);
+        *shown = options;
+        pruned
+    })
+}
+
+fn search_notice(
+    options: &Result<PrunedFilters, String>,
+    search_error: Option<&str>,
+) -> Option<String> {
+    let filters = match options {
+        Ok(pruned) => pruned.tag_notice(),
+        Err(reason) => Some(format!("The filter choices could not be read: {reason}")),
+    };
+    let search = search_error.map(|reason| format!("Search failed: {reason}"));
+    match (filters, search) {
+        (Some(filters), Some(search)) => Some(format!("{filters}\n{search}")),
+        (filters, search) => filters.or(search),
+    }
+}
+
+#[cfg(test)]
+mod filter_landing_tests;
 
 /// Replaces the shown cards. The images of cards that did not change are kept.
 fn install(rt: &mut Runtime, cards: Vec<LibraryCard>, total: usize) {

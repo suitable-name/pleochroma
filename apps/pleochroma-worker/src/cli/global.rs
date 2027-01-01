@@ -91,7 +91,7 @@ pub fn take_global_flags(argv: &mut Vec<String>) -> Result<GlobalFlags, String> 
 /// command: no command, no `--help`/`--version`, only flags the window itself understands.
 ///
 /// Pure rule, independent of the build's features. The Windows console launcher
-/// (`src/bin/console.rs`) repeats this rule on the raw arguments; keep the two in step.
+/// (the package `apps/pleochroma-worker-console`) repeats this rule on the raw arguments; keep the two in step.
 #[must_use]
 pub fn requests_window(argv: &[String]) -> bool {
     let mut words = argv.iter();
@@ -119,6 +119,35 @@ pub fn requests_window(argv: &[String]) -> bool {
     true
 }
 
+/// Where the log lines of a run go.
+///
+/// A command that prints a result and ends keeps standard output for that result alone, so a
+/// script can read it; the long-running commands keep the log on standard output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogStream {
+    /// Standard output: `serve`, `join` and the window.
+    Stdout,
+    /// Standard error: every one-shot command (`render`, `cert ...`, help, version).
+    Stderr,
+}
+
+/// The command word of `argv` (the first word that is not a start-up switch), or `None`.
+#[must_use]
+pub fn command_word(argv: &[String]) -> Option<&str> {
+    let mut words = argv.iter();
+    while let Some(arg) = words.next() {
+        match arg.as_str() {
+            "--no-update-check" => {}
+            "--radv-workaround" => {
+                let _ = words.next();
+            }
+            other if other.starts_with("--radv-workaround=") => {}
+            other => return Some(other),
+        }
+    }
+    None
+}
+
 /// Decides between the window and the command line.
 ///
 /// `argv` is what is left after [`take_global_flags`]. The answer is
@@ -128,7 +157,14 @@ pub fn requests_window(argv: &[String]) -> bool {
 /// still runs headless; `main` prints the deprecation warning for it in a `gui` build.
 #[must_use]
 pub fn launch_mode(flags: &GlobalFlags, argv: &[String]) -> LaunchMode {
-    if cfg!(feature = "gui") && !flags.headless && requests_window(argv) {
+    launch_mode_for(cfg!(feature = "gui"), flags, argv)
+}
+
+/// [`launch_mode`] with the build question (`gui`: has this build a window) answered by the
+/// caller, so the start plan can be run for a window in every build.
+#[must_use]
+pub fn launch_mode_for(gui: bool, flags: &GlobalFlags, argv: &[String]) -> LaunchMode {
+    if gui && !flags.headless && requests_window(argv) {
         LaunchMode::Gui
     } else {
         LaunchMode::Headless

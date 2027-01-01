@@ -2,7 +2,8 @@ import { Theme } from "../../theme.slint";
 import { LineEdit } from "std-widgets.slint";
 import { RoughPlanModel } from "../../models/rough_plan.slint";
 import { KitButton } from "../kit/kit.slint";
-import { WrapText } from "fields.slint";
+import { WrapText } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // Inline save naming row above the footer of the Layouts tab. Its title says how many layouts the
 // save will take: the starred ones when it was opened from "Save Starred", every layout when it
@@ -15,9 +16,20 @@ export component SaveNameRow inherits Rectangle {
     // with the row still open (Cancel), the name is selected so a new one can be typed.
     property <bool> asking: RoughPlanModel.confirm_overwrite_open;
     changed asking => {
-        if !self.asking && RoughPlanModel.save_name_open {
+        if !self.asking && root.shown && RoughPlanModel.save_name_open {
             name_input.focus();
             name_input.select-all();
+        }
+    }
+
+    // The row stays alive while the other tab is shown. Hidden, it gives the keyboard up and
+    // takes none; it has it again when its tab is back.
+    property <bool> shown: RoughPlanModel.results_tab == 0;
+    changed shown => {
+        if !self.shown && name_input.has-focus {
+            name_input.clear-focus();
+        } else if self.shown && !RoughPlanModel.confirm_overwrite_open {
+            name_input.focus();
         }
     }
 
@@ -50,7 +62,6 @@ export component SaveNameRow inherits Rectangle {
                 horizontal-stretch: 1;
                 min-width: 0px;
                 height: 30px;
-                Tooltip { text: @markdown("The name to save the plan under. Enter saves it."); }
                 name_input := LineEdit {
                     x: 0px;
                     y: 0px;
@@ -60,22 +71,30 @@ export component SaveNameRow inherits Rectangle {
                     text <=> RoughPlanModel.save_name;
                     placeholder-text: "Plan name...";
                     accessible-label: "Plan Name";
-                    init => { self.focus(); }
+                    // A save that is refused may open the row while its tab is away.
+                    init => {
+                        if root.shown {
+                            self.focus();
+                        }
+                    }
                     accepted => {
                         if !RoughPlanModel.running && !RoughPlanModel.confirm_overwrite_open {
                             RoughPlanModel.confirm_save();
                         }
                     }
                 }
+                Tooltip { TooltipText { text: @markdown("The name to save the plan under. Enter saves it."); } }
             }
 
             KitButton {
                 text: "Save";
                 kind: 1;
                 h: 30px;
-                hint: RoughPlanModel.running ? "Wait for the plan to finish: saving reads the results it is producing."
-                    : "Save the layouts under this name. Enter does the same.";
-                enabled: !RoughPlanModel.running && !RoughPlanModel.confirm_overwrite_open;
+                hint: "Save the layouts under this name. Enter does the same.";
+                reason: RoughPlanModel.saving ? "Wait for the save to finish."
+                    : (RoughPlanModel.running ? "Wait for the plan to finish: saving reads the layouts it is producing."
+                    : (root.count == 0 ? "Star at least one layout first." : ""));
+                enabled: !RoughPlanModel.running && !RoughPlanModel.saving && !RoughPlanModel.confirm_overwrite_open && root.count > 0;
                 clicked => { RoughPlanModel.confirm_save(); }
             }
 
@@ -90,7 +109,7 @@ export component SaveNameRow inherits Rectangle {
 }
 
 // The question shown when a new plan or a new model would discard layouts that were never saved.
-// The answer goes to Rust, and the row closes with it.
+// The answer goes to Rust, which closes the row.
 export component ConfirmReplaceRow inherits Rectangle {
     background: Theme.surface-warning;
     border-radius: 10px;
@@ -126,7 +145,6 @@ export component ConfirmReplaceRow inherits Rectangle {
                 hint: "Do not replace anything, so you can save the unsaved layouts first. Escape does the same.";
                 clicked => {
                     RoughPlanModel.confirm_replace(false);
-                    RoughPlanModel.confirm_replace_open = false;
                 }
             }
 
@@ -137,7 +155,6 @@ export component ConfirmReplaceRow inherits Rectangle {
                 hint: "Throw the unsaved layouts away and go on.";
                 clicked => {
                     RoughPlanModel.confirm_replace(true);
-                    RoughPlanModel.confirm_replace_open = false;
                 }
             }
         }
@@ -167,7 +184,7 @@ export component ConfirmOverwriteRow inherits Rectangle {
         }
 
         WrapText {
-            text: "A saved plan called \"" + RoughPlanModel.confirm_overwrite_name + "\" already exists. Saving replaces it with these results.";
+            text: RoughPlanModel.confirm_overwrite_detail;
             font_size: 11px;
             text_color: Theme.text-secondary;
         }
@@ -182,7 +199,6 @@ export component ConfirmOverwriteRow inherits Rectangle {
                 hint: "Do not replace the saved plan. You can pick another name. Escape does the same.";
                 clicked => {
                     RoughPlanModel.confirm_overwrite(false);
-                    RoughPlanModel.confirm_overwrite_open = false;
                 }
             }
 
@@ -190,10 +206,9 @@ export component ConfirmOverwriteRow inherits Rectangle {
                 text: "Replace";
                 kind: 1;
                 h: 28px;
-                hint: "Overwrite the saved plan with these results.";
+                hint: "Overwrite the saved plan with these layouts.";
                 clicked => {
                     RoughPlanModel.confirm_overwrite(true);
-                    RoughPlanModel.confirm_overwrite_open = false;
                 }
             }
         }

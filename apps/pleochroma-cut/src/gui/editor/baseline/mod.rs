@@ -1,11 +1,12 @@
-//! The Baseline: the copy of the design that every later change is read against, and the strip
-//! under the Inspector's tabs that shows the design now next to it
-//! (the command bar's Baseline menu and the figures card; state in `ui/models/baseline.slint`).
+//! The Baseline: the copy of the design that every later change is read against, and the
+//! comparison of the design now with it, shown by the figures card over the picture (the
+//! command bar's Baseline menu sets it; state in `ui/models/baseline.slint`).
 //!
 //! The Baseline is the holder `retarget_actions::snapshot` keeps: a design and its solved
-//! masts. It is replaced by
+//! masts. Set as Baseline holds the design as it is at the press; its masts are the cached ones or
+//! arrive with the next solve of that design. It is replaced by
 //!
-//! - Set Baseline ([`set_baseline_to`]; the strip's button and the command bar's),
+//! - Set as Baseline ([`set_baseline_to`]; the strip's button and the command bar's),
 //! - a design opening (`EditorState::replace_wholesale`, which every New, Open and Load path
 //!   goes through; this also clears the Baseline the design before it left behind),
 //! - an Optimize apply and a Retarget apply: the Baseline becomes the applied design, so
@@ -26,28 +27,31 @@
 //! solve and every replan); [`state`]'s timer scores them 300 ms later on [`worker`]'s thread, so
 //! a drag scores at its end, and not while an Optimize run or an Angle Sweep holds the cores.
 //! A design that does not get solved (auto-solve off or over its budget) leaves the last figures
-//! on the strip, dimmed, with "Out of Date: Press Solve". "Measure Tilt" is one run with the tilt
+//! on the figures card, dimmed. "Measure Tilt" is one run with the tilt
 //! averages for both designs, on demand and cancellable.
 
+mod keys;
 mod present;
 mod state;
 mod worker;
 
-#[cfg(test)]
-mod tests;
-
+#[cfg(feature = "ui-harness")]
+pub(in crate::gui::editor) use present::show_harness_cells;
+#[cfg(feature = "ui-harness")]
+pub(in crate::gui::editor) use state::at_rest;
 pub(in crate::gui::editor) use state::{
-    Origin, baseline_figures, design_figures, install, install_parts, solved_masts,
+    Origin, baseline_figures, design_figures, install, install_parts, set_catalogue, solved_masts,
+    stop_for_close,
 };
 
 use crate::{
     BaselineModel, EditorModel, MainWindow,
     bridge::render_thread::RenderContext,
-    gui::{editor::state::EditorState, show_toast, tutorial_events::raise},
+    gui::{editor::state::EditorState, messages::MessageKind, show_toast, tutorial_events::raise},
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::Design;
-use pleochroma_editor::guide::solving_events::SNAPSHOT_TAKEN;
+use pleochroma_editor::{baseline_view::set_text, guide::solving_events::SNAPSHOT_TAKEN};
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
@@ -57,9 +61,8 @@ use std::{
 
 /// Wires the strip's callbacks and starts the timer that scores the design against the Baseline.
 ///
-/// Set Baseline and Compare reuse the command bar's own handlers
-/// (`EditorModel.snapshot_design()` and `compare_to_snapshot()`, registered by
-/// `callbacks::setup_snapshot_callbacks`), so the strip and the bar can never act differently.
+/// Set as Baseline reuses the command bar's own handler (`EditorModel.snapshot_design()`, registered
+/// by `callbacks::setup_snapshot_callbacks`), so the two can never act differently.
 pub(super) fn setup_baseline(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -73,40 +76,31 @@ pub(super) fn setup_baseline(
             ui.global::<EditorModel>().invoke_snapshot_design();
         }
     });
-    let ui_weak = ui.as_weak();
-    model.on_compare(move || {
-        if let Some(ui) = ui_weak.upgrade() {
-            ui.global::<EditorModel>().invoke_compare_to_snapshot();
-        }
-    });
     model.on_measure_tilt(state::toggle_tilt);
-}
-
-/// Lets go of the window's strip state (timer, figures, the running job). See
-/// `gui::window_release`.
-pub(super) fn release_window_state() {
-    state::release();
 }
 
 /// Feeds the masts of a solve of `design` at `generation` (the design generation the solve ran
 /// against): the strip scores them. Never solves; a no-op until the window is wired.
-pub(super) fn on_solved(design: &Design, solved: &[SolvedTier], generation: u64) {
+pub(super) fn on_solved(design: &Arc<Design>, solved: &[SolvedTier], generation: u64) {
     state::feed_solved(design, solved, generation);
 }
 
 /// Holds `design`, solved to `solved` when known, as the Baseline, and reports it: what Set
 /// Baseline does. Shared by the command bar's and the strip's button (through
-/// `EditorModel.snapshot_design`, on a cache hit and after a background solve alike) and by
-/// anything that sets a given design as the Baseline, so every path reports the same way.
+/// `EditorModel.snapshot_design`) and by anything that sets a given design as the Baseline, so
+/// every path reports the same way. `generation` is the design generation `design` was taken
+/// at, when it is the open design: the next solve of that generation fills missing masts in.
 pub(in crate::gui::editor) fn set_baseline_to(
     ui: &MainWindow,
     design: &Design,
     solved: Option<Vec<SolvedTier>>,
+    generation: Option<u64>,
     label: &str,
 ) {
-    install_parts(Origin::Set, design.clone(), solved, None, label);
+    install_parts(Origin::Set, design.clone(), solved, generation, label);
     // "Compare to Baseline" in the command bar is gated on this.
     ui.global::<EditorModel>().set_has_snapshot(true);
-    show_toast(ui, &format!("Baseline set: \"{label}\"."), "success");
+    show_toast(ui, &set_text(label), MessageKind::Success);
     raise(ui, SNAPSHOT_TAKEN);
+    crate::gui::editor::compare::baseline_changed(ui);
 }

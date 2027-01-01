@@ -5,7 +5,10 @@ use crate::format::{ANGLE_DECIMALS, count_noun, fixed};
 use pleochroma_cut_core::explore::{
     BaseSummary, ExploreResult, FamilyTried, GirdleState, MoveParams, Path, TriedSummary,
 };
-use pleochroma_editor::retarget::plan::tier_display_names;
+use pleochroma_editor::{
+    explore_view::observations::{base_observation_notice, has_measured_base},
+    retarget::plan::tier_display_names,
+};
 
 /// The decimals of an amount or an offset a move carries.
 const PARAM_DECIMALS: usize = 4;
@@ -21,7 +24,7 @@ pub(super) struct TriedTotals {
     pub(super) gate: usize,
     /// The designs dropped by the cutting-error test.
     pub(super) sensitive: usize,
-    /// The designs worse than the base.
+    /// Residual designs without a path, including designs that did not have a score.
     pub(super) worse: usize,
     /// The designs the same as one tried earlier in the run (a run of several steps).
     pub(super) same: usize,
@@ -55,7 +58,7 @@ pub(super) fn tried_totals(tried: &TriedSummary) -> TriedTotals {
 }
 
 /// The what-was-tried line: "11 move types, 214 designs tried: 31 could not be cut to meet
-/// points, 9 too sensitive to cutting error, 166 worse than your design, 8 shown."
+/// points, 9 too sensitive to cutting error, 166 other designs without a path, 8 shown."
 ///
 /// A run of several steps that met designs it had tried before adds "4 same as an earlier design"
 /// before the worse count, as the app's line does.
@@ -67,7 +70,7 @@ pub(super) fn tried_line(totals: &TriedTotals) -> String {
     };
     format!(
         "{}, {} tried: {} could not be cut to meet points, {} too sensitive to cutting error, \
-         {same}{} worse than your design, {} shown.",
+         {same}{} other designs without a path, {} shown.",
         count_noun(totals.families, "move type", "move types"),
         count_noun(totals.designs, "design", "designs"),
         totals.gate,
@@ -89,6 +92,9 @@ fn count_word(count: usize) -> String {
 /// The sentence that sums up a result: how many paths, and for a short result what became of the
 /// other move types.
 pub(super) fn result_sentence(result: &ExploreResult) -> String {
+    if !has_measured_base(result) {
+        return base_observation_notice(result.observations.base);
+    }
     let found = result.paths.len();
     let tried = result.tried.families_tried();
     let shown = result
@@ -99,12 +105,9 @@ pub(super) fn result_sentence(result: &ExploreResult) -> String {
         .count();
     let other = tried.saturating_sub(shown);
     let mut sentence = match found {
-        0 => "No path found. Every move type that was tried made the design worse than yours, \
-              could not be cut to meet points, or was too sensitive to cutting error."
-            .to_string(),
+        0 => "No path found.".to_string(),
         1 | 2 => format!(
-            "{} {} found. The other {other} of the {tried} move types tried made the design \
-             worse or could not be cut to meet points.",
+            "{} {} found. The other {other} of the {tried} move types tried yielded no paths.",
             count_word(found),
             if found == 1 { "path" } else { "paths" }
         ),

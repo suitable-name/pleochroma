@@ -14,11 +14,17 @@
 //! - **Render (2):** the settings reset ([`reset_tab`]) persisted, then the render
 //!   context, the controls and the dialogs' remembered values re-pushed
 //!   ([`apply_render_output_settings`]).
+//!
+//! A number that names no tab does nothing.
 
+use crate::gui::messages::MessageKind;
 use crate::{
     MainWindow, ParametersModel, ViewportModel,
     bridge::render_thread::RenderContext,
-    gui::{show_toast, startup_settings::apply_render_output_settings},
+    gui::{
+        batch::preview::redraw_on_new_backdrop, optics::draft_session::DraftSession, show_toast,
+        startup_settings::apply_render_output_settings,
+    },
     settings::{
         SettingsPersister,
         model::{ParameterTab, reset_tab},
@@ -32,15 +38,21 @@ pub(in crate::gui) fn setup_reset_tab_callback(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     settings_store: &Arc<SettingsPersister>,
+    drafts: &DraftSession,
 ) {
     let render_ctx = Arc::clone(render_ctx);
     let settings_store = Arc::clone(settings_store);
+    let drafts = drafts.clone();
     let ui_weak = ui.as_weak();
     ui.global::<ParametersModel>().on_reset_tab(move |index| {
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        match ParameterTab::from_index(index) {
+        let Some(tab) = ParameterTab::from_index(index) else {
+            tracing::debug!("Reset was asked for tab {index}, which does not exist.");
+            return;
+        };
+        match tab {
             ParameterTab::Stone => ui.global::<ParametersModel>().invoke_reset_stone_effects(),
             ParameterTab::Lighting => ui.global::<ViewportModel>().invoke_reset_lighting_tab(),
             ParameterTab::RenderOutput => {
@@ -52,12 +64,66 @@ pub(in crate::gui) fn setup_reset_tab_callback(
                     let _ = reset_tab(&mut s.settings, ParameterTab::RenderOutput);
                 });
                 apply_render_output_settings(&ui, &render_ctx, &settings);
+                redraw_on_new_backdrop(&drafts);
                 show_toast(
                     &ui,
                     "Render & Output settings are back to their defaults.",
-                    "info",
+                    MessageKind::Info,
                 );
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::model::AppSettings;
+    use pleochroma_cut_ui_units::{Calls, on_ui_thread};
+
+    #[test]
+    fn a_reset_of_no_tab_calls_nothing() {
+        on_ui_thread(|| {
+            let folder = tempfile::tempdir().expect("a scratch directory");
+            let path = folder.path().join("settings.toml");
+            std::fs::write(&path, "[settings]\nmax_bounces = 64\n").expect("the settings file");
+            let (store, _) = SettingsPersister::load(path).expect("the settings open");
+            let store = Arc::new(store);
+            let render_ctx = Arc::new(Mutex::new(RenderContext::default()));
+            let ui = MainWindow::new().expect("the window builds");
+            setup_reset_tab_callback(&ui, &render_ctx, &store, &DraftSession::default());
+
+            let stone_resets = Calls::<()>::default();
+            let sink = stone_resets.sink();
+            ui.global::<ParametersModel>()
+                .on_reset_stone_effects(move || sink(()));
+            let lighting_resets = Calls::<()>::default();
+            let sink = lighting_resets.sink();
+            ui.global::<ViewportModel>()
+                .on_reset_lighting_tab(move || sink(()));
+            let reset = |index| ui.global::<ParametersModel>().invoke_reset_tab(index);
+
+            for index in [-1, 3] {
+                reset(index);
+                assert!(stone_resets.take().is_empty(), "tab {index}");
+                assert!(lighting_resets.take().is_empty(), "tab {index}");
+                assert_eq!(store.snapshot().settings.max_bounces, 64, "tab {index}");
+                assert!(ui.get_toast_message().is_empty(), "tab {index}");
+            }
+            reset(0);
+            assert_eq!((stone_resets.take().len(), lighting_resets.take().len()), (1, 0));
+            reset(1);
+            assert_eq!((stone_resets.take().len(), lighting_resets.take().len()), (0, 1));
+            reset(2);
+            assert_eq!((stone_resets.take().len(), lighting_resets.take().len()), (0, 0));
+            assert_eq!(
+                store.snapshot().settings.max_bounces,
+                AppSettings::default().max_bounces
+            );
+            assert_eq!(
+                ui.get_toast_message(),
+                "Render & Output settings are back to their defaults."
+            );
+        });
+    }
 }

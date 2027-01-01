@@ -20,18 +20,14 @@ use super::{Face, first_tetrahedron};
 /// The sign of the orientation of `d` against the triangle `a`, `b`, `c`: positive when `d` lies
 /// on the side the triangle's winding normal `(b - a) x (c - a)` points to, zero when the four
 /// points are coplanar. Exact for every finite input.
-#[expect(
-    clippy::many_single_char_names,
-    reason = "the textbook names of the orientation predicate: corners a-d, edge vectors u-w"
-)]
 pub(super) fn orient3d(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> Sign {
-    let (u, v, w) = (b - a, c - a, d - a);
-    let det = u.cross(v).dot(w);
+    let (ab, ac, ad) = (b - a, c - a, d - a);
+    let det = ab.cross(ac).dot(ad);
     // Each difference is rounded once (relative error <= 2^-53) and the determinant adds a
     // handful of roundings more, so its error stays far below this bound: a float result beyond
     // it has the exact sign.
-    let size = |x: DVec3| x.abs().element_sum();
-    let bound = 1e-12 * size(u) * size(v) * size(w);
+    let size = |vector: DVec3| vector.abs().element_sum();
+    let bound = 1e-12 * size(ab) * size(ac) * size(ad);
     if det > bound {
         return Sign::Plus;
     }
@@ -65,14 +61,13 @@ fn split_float(x: f64) -> (i64, i32) {
 /// two, so after scaling all twelve coordinates by the same power of two (the lowest exponent
 /// among them) each one is an exact integer. The determinant is cubic in the coordinates, so the
 /// common factor `2^(-3 lowest)` is positive and leaves its sign unchanged.
-#[expect(
-    clippy::many_single_char_names,
-    reason = "the same corner and edge names as `orient3d`"
-)]
-fn exact_orient3d(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> Sign {
-    let parts = [a, b, c, d].map(|p| {
-        debug_assert!(p.is_finite(), "orient3d is only called for finite points");
-        p.to_array().map(split_float)
+fn exact_orient3d(origin: DVec3, first: DVec3, second: DVec3, probe: DVec3) -> Sign {
+    let parts = [origin, first, second, probe].map(|point| {
+        debug_assert!(
+            point.is_finite(),
+            "orient3d is only called for finite points"
+        );
+        point.to_array().map(split_float)
     });
     let lowest = parts
         .iter()
@@ -80,22 +75,28 @@ fn exact_orient3d(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> Sign {
         .map(|&(_, exponent)| exponent)
         .min()
         .unwrap_or(0);
-    let exact = |p: [(i64, i32); 3]| {
-        p.map(|(significand, exponent)| {
+    let exact = |scaled: [(i64, i32); 3]| {
+        scaled.map(|(significand, exponent)| {
             let shift =
                 usize::try_from(exponent - lowest).expect("no exponent is below the lowest");
             BigInt::from(significand) << shift
         })
     };
-    let [a, b, c, d] = parts.map(exact);
-    let minus = |p: &[BigInt; 3]| -> [BigInt; 3] { [&p[0] - &a[0], &p[1] - &a[1], &p[2] - &a[2]] };
-    let (u, v, w) = (minus(&b), minus(&c), minus(&d));
+    let [origin, first, second, probe] = parts.map(exact);
+    let minus = |point: &[BigInt; 3]| -> [BigInt; 3] {
+        [
+            &point[0] - &origin[0],
+            &point[1] - &origin[1],
+            &point[2] - &origin[2],
+        ]
+    };
+    let (edge1, edge2, edge3) = (minus(&first), minus(&second), minus(&probe));
     let cross = [
-        &u[1] * &v[2] - &u[2] * &v[1],
-        &u[2] * &v[0] - &u[0] * &v[2],
-        &u[0] * &v[1] - &u[1] * &v[0],
+        &edge1[1] * &edge2[2] - &edge1[2] * &edge2[1],
+        &edge1[2] * &edge2[0] - &edge1[0] * &edge2[2],
+        &edge1[0] * &edge2[1] - &edge1[1] * &edge2[0],
     ];
-    let det = &cross[0] * &w[0] + &cross[1] * &w[1] + &cross[2] * &w[2];
+    let det = &cross[0] * &edge3[0] + &cross[1] * &edge3[1] + &cross[2] * &edge3[2];
     det.sign()
 }
 
@@ -110,6 +111,10 @@ pub(super) fn is_closed_surface(faces: &[Face]) -> bool {
             .all(|&(a, b)| edges.binary_search(&(b, a)).is_ok())
 }
 
+/// How many hull tolerances a point may lie above a face of a float hull that
+/// [`float_hull_is_sound`] still accepts.
+pub(super) const SOUND_SLACK: f64 = 10.0;
+
 /// Whether `faces`, built from `pts` with float visibility tests, are the closed convex surface
 /// of a hull: a closed surface (see [`is_closed_surface`]) with no point more than `10 * eps`
 /// above any face.
@@ -117,7 +122,7 @@ pub(super) fn is_closed_surface(faces: &[Face]) -> bool {
 /// A float hull that fails this was misled by its own tolerance (see the module
 /// documentation); [`exact_hull_faces`] builds it again.
 pub(super) fn float_hull_is_sound(pts: &[DVec3], faces: &[Face], eps: f64) -> bool {
-    let slack = 10.0 * eps;
+    let slack = SOUND_SLACK * eps;
     is_closed_surface(faces)
         && faces
             .iter()
@@ -195,13 +200,12 @@ mod tests {
         );
         for x in [1.0e-5, -3.25, 123_456.789, 1.0e300, -2.0e-310] {
             let (significand, exponent) = split_float(x);
-            // Rebuild in two steps so neither the significand nor the power over- or underflows.
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a 53-bit significand is exact in f64"
-            )]
-            let rebuilt =
-                significand as f64 * 2_f64.powi(exponent / 2) * 2_f64.powi(exponent - exponent / 2);
+            // The significand in two exact halves (53 bits fit in f64), then the power in two
+            // steps so neither the significand nor the power over- or underflows.
+            let high = i32::try_from(significand >> 26).expect("27 bits");
+            let low = i32::try_from(significand & ((1 << 26) - 1)).expect("26 bits");
+            let exact = f64::from(high).mul_add(f64::from(1_u32 << 26), f64::from(low));
+            let rebuilt = exact * 2_f64.powi(exponent / 2) * 2_f64.powi(exponent - exponent / 2);
             assert_eq!(rebuilt.to_bits(), x.to_bits(), "{x}");
         }
     }
@@ -271,8 +275,8 @@ mod tests {
         }
     }
 
-    /// The corners of a flat 20 mm face, written to a file with a few digits, are not coplanar
-    /// by up to a micron. Its triangles still bound one plane, and the plane holds every point.
+    /// The corners of a flat 20 mm face, written to a file with a few digits, are not
+    /// coplanar by up to a micron. Its triangles still bound one plane, and the plane holds every point.
     #[test]
     fn the_triangles_of_a_flat_face_that_a_file_rounded_bound_one_plane() {
         let mut pts = Vec::new();
@@ -299,6 +303,83 @@ mod tests {
                 assert!(n.dot(p) <= d + 1e-12, "a point above a plane");
             }
         }
+    }
+
+    /// The corners of a unit cube and its exact hull (twelve triangles).
+    fn cube() -> (Vec<DVec3>, Vec<Face>) {
+        let pts: Vec<DVec3> = (0..8_u8)
+            .map(|i| DVec3::new(f64::from(i & 1), f64::from((i >> 1) & 1), f64::from(i >> 2)))
+            .collect();
+        let faces = exact_hull_faces(&pts, 1e-9).expect("a cube has volume");
+        assert_eq!(faces.len(), 12);
+        (pts, faces)
+    }
+
+    fn vertices(faces: &[Face]) -> Vec<[usize; 3]> {
+        faces.iter().map(|f| f.v).collect()
+    }
+
+    /// The soundness test accepts a correct closed hull and refuses a hull with a face
+    /// dropped (open edges), a point 100 tolerances above a face, and a duplicated face.
+    #[test]
+    fn the_soundness_checks_accept_a_hull_and_refuse_each_way_it_can_be_wrong() {
+        let eps = 1e-9;
+        let (pts, faces) = cube();
+        assert!(is_closed_surface(&faces));
+        assert!(float_hull_is_sound(&pts, &faces, eps));
+
+        let mut dropped = exact_hull_faces(&pts, eps).expect("volume");
+        dropped.remove(0);
+        assert!(!is_closed_surface(&dropped));
+        assert!(!float_hull_is_sound(&pts, &dropped, eps));
+
+        let mut above = pts.clone();
+        above.push(faces[0].n * 100.0_f64.mul_add(eps, faces[0].d));
+        assert!(
+            !float_hull_is_sound(&above, &faces, eps),
+            "a point 100 tolerances above a face"
+        );
+        let mut near = pts.clone();
+        near.push(faces[0].n * 5.0_f64.mul_add(eps, faces[0].d));
+        assert!(
+            float_hull_is_sound(&near, &faces, eps),
+            "within the slack of 10 tolerances"
+        );
+
+        let mut doubled = exact_hull_faces(&pts, eps).expect("volume");
+        let [a, b, c] = doubled[0].v;
+        doubled.push(Face::new(&pts, a, b, c));
+        assert!(!is_closed_surface(&doubled));
+        assert!(!float_hull_is_sound(&pts, &doubled, eps));
+    }
+
+    /// `hull_faces` ends in `float_or_exact`: an unsound float hull (an open one, or one
+    /// with a point above a face) gives the exact hull, and a sound one is kept as it is. Fails
+    /// if the soundness condition is removed from that decision.
+    #[test]
+    fn an_unsound_float_hull_is_replaced_by_the_exact_hull() {
+        let eps = 1e-9;
+        let (pts, faces) = cube();
+        let exact = vertices(&faces);
+
+        let mut open = exact_hull_faces(&pts, eps).expect("volume");
+        open.remove(0);
+        let rebuilt = super::super::faces::float_or_exact(&pts, eps, open).expect("volume");
+        assert_eq!(vertices(&rebuilt), exact);
+
+        // A float hull that missed a corner: the cube's hull of seven corners, offered for
+        // all eight.
+        let seven = exact_hull_faces(&pts[..7], eps).expect("volume");
+        let rebuilt = super::super::faces::float_or_exact(&pts, eps, seven).expect("volume");
+        assert_eq!(vertices(&rebuilt), exact);
+
+        let kept = super::super::faces::float_or_exact(
+            &pts,
+            eps,
+            exact_hull_faces(&pts, eps).expect("volume"),
+        )
+        .expect("volume");
+        assert_eq!(vertices(&kept), exact);
     }
 
     #[test]

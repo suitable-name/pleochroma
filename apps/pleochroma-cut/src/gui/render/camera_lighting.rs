@@ -1,24 +1,30 @@
-//! Camera orbit/pan/zoom, light move/position/reset, and HDR environment-map load/clear
-//! callback wiring.
+//! Camera orbit/pan/zoom and light move/position callback wiring. The two resets live in
+//! `reset`, the HDR environment-map load/clear callbacks in `env_map_callbacks`.
 
-use super::pose_camera::{solid_camera, world_camera};
+use super::{
+    drag_holds,
+    picture_stone::design_redraw,
+    pose_camera::{solid_camera, world_camera},
+};
 use crate::{
     MainWindow, SettingsModel, SolidPreviewModel, ViewportModel,
-    bridge::render_thread::{RenderContext, load_env_map},
+    bridge::render_thread::RenderContext,
     gui::{
-        env_map_status_text, show_toast, solid_preview::preview_state::SolidPreviewState,
+        editor::stone_preview::preview_redraw,
+        solid_preview::preview_state::{CameraPose, SolidPreviewState},
         view_modes::EditViewMode,
     },
-    settings::{SettingsPersister, model::LightingValues},
+    settings::SettingsPersister,
 };
-use pleochroma::render_setup::StonePose;
 use pleochroma_solid::preview::{
-    StoneGeometryBuf,
-    camera::{orbit_step, pan_pose, unroll_drag_delta},
+    camera::{
+        FreeBand, OrbitDrag, StandardView, pan_pose, standard_view, unroll_drag_delta, zoom_step,
+    },
 };
-use slint::{ComponentHandle, SharedString};
+use slint::ComponentHandle;
 use std::{
-    f32::consts::{FRAC_PI_2, TAU},
+    cell::Cell,
+    f32::consts::TAU,
     sync::{Arc, Mutex},
 };
 
@@ -31,14 +37,8 @@ pub fn view_mode_index(raw: i32) -> u8 {
 /// Converts a logical-times-scale viewport extent to whole device pixels. `as` saturates
 /// (negative and NaN become 0), which is the wanted behaviour for a not-yet-laid-out
 /// viewport that reports a zero or negative size.
-pub const fn device_pixels(extent: f32) -> u32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "saturating float to pixel count: negative or NaN extents map to 0 by design"
-    )]
-    let pixels = extent as u32;
-    pixels
+pub fn device_pixels(extent: f32) -> u32 {
+    pleochroma::cast::f32_to_u32(extent)
 }
 
 /// The logical height, in px, the Cut To slider covers at the bottom of the viewport: the
@@ -59,36 +59,57 @@ pub fn caption_inset_px(scale: f32) -> u32 {
 /// the window's current scale factor. Called wherever a redraw is requested, so the value
 /// is current for every frame the render worker draws afterwards.
 pub fn publish_caption_inset(ui: &MainWindow, preview_state: &SolidPreviewState) {
-    preview_state.set_caption_inset(caption_inset_px(ui.window().scale_factor()));
+    let scale = ui.window().scale_factor();
+    preview_state.set_caption_inset(caption_inset_px(scale));
+    preview_state.set_display_scale(scale);
 }
 
 /// Re-issues the planes of `ctx` at its just-updated camera pose to `preview_state`.
 ///
 /// Sized to the Solid viewport's logical size. Camera-follow only: same planes, new pose,
-/// never a re-solve. Does nothing while no planes are solved yet (`active_planes` empty), as
-/// `gui::editor::view::viewport::refresh_viewport` does.
+/// never a re-solve. Does nothing while no planes are solved yet (`active_planes` empty).
 ///
 /// The view mode is `SolidPreviewModel.view_mode`, whoever owns the picture.
 ///
-/// Also forwards `ctx.design_gear` (the loaded design's gear tooth count and reference
-/// angle), so a Diagram-mode (`view_mode` 3) drag shows this design's gear wheel, via
-/// [`SolidPreviewState::request_redraw_with_gear`]. See `RenderContext::design_gear` for
+/// Also forwards `ctx.design_gear` (the loaded design's gear tooth count and index
+/// offset in teeth), so a Diagram-mode (`view_mode` 3) drag shows this design's gear wheel, via
+/// [`SolidPreviewState::request_redraw`]. See `RenderContext::design_gear` for
 /// the writers that keep it in sync with `active_planes`.
 ///
 /// Sizes to `SolidPreviewModel.viewport_width`/`viewport_height`, the one picture's size.
 ///
 /// Both dimensions are scaled by `ui.window().scale_factor()`, so the rasterizer produces a
-/// physical-pixel image instead of one that Slint would upscale blurrily. Pointer picking
-/// applies the same factor to the logical position (see `solid_preview::diagram_wiring` and
-/// `gui::editor::callbacks::tier_actions`).
+/// physical-pixel image instead of one that Slint would upscale blurrily. Pointer picking maps
+/// the logical position through the transform of the frame on screen (`tier_actions::
+/// solid_picking::contain_pick_transform`: the frame's own scale and its letterbox margin;
+/// the Diagram's hover and click go through the shown frame's size with
+/// `ShownDiagram::hit_at`), which is that scale factor while the frame was drawn at the
+/// viewport's size.
 ///
-/// While the picture is not the editor's design (`ViewportModel.view_owner != 1`) the raster is
-/// requested with [`SolidPreviewState::request_redraw_committed_geometry`]: a Slice tier that is
-/// not kept yet is an editor preview and never shows on a library stone.
+/// The render context's planes owner identifies the redraw's subject. A Slice override
+/// only applies to a redraw of the design.
 pub fn resubmit_at_current_pose(
     ui: &MainWindow,
     ctx: &RenderContext,
     preview_state: &SolidPreviewState,
+) {
+    resubmit_view(ui, ctx, preview_state, false);
+}
+
+/// Resubmits for a viewport layout pulse, keeping necessary camera and overlay updates.
+pub(in crate::gui) fn resubmit_after_viewport_resize(
+    ui: &MainWindow,
+    ctx: &RenderContext,
+    preview_state: &SolidPreviewState,
+) {
+    resubmit_view(ui, ctx, preview_state, true);
+}
+
+fn resubmit_view(
+    ui: &MainWindow,
+    ctx: &RenderContext,
+    preview_state: &SolidPreviewState,
+    resize_only: bool,
 ) {
     // The marker follows the pose immediately, including traced views whose next
     // beauty frame is still rendering. Defer past the caller's context lock.
@@ -96,11 +117,7 @@ pub fn resubmit_at_current_pose(
         ui.global::<crate::CrystalAxisModel>()
             .invoke_live_overlay_changed();
     });
-    if ctx.active_planes.is_empty() {
-        return;
-    }
     let view_mode = view_mode_index(ui.global::<SolidPreviewModel>().get_view_mode());
-    let stone = active_stone(ctx);
     publish_caption_inset(ui, preview_state);
     let scale = ui.window().scale_factor();
     let viewport_size = (
@@ -110,34 +127,19 @@ pub fn resubmit_at_current_pose(
     // Traced modes letterbox the image to the render size's aspect ratio; see
     // `contained_request_size`.
     let size = contained_request_size(view_mode, viewport_size, (ctx.width, ctx.height));
-    // The Solid raster draws the stone as designed, so a Stone Pose reaches it as the camera turned
-    // by the inverse pose (`pose_camera::solid_camera`); the context keeps the world camera.
-    let camera = solid_camera(ctx);
-    if ui.global::<ViewportModel>().get_view_owner() == 1 {
-        preview_state.request_redraw_geometry(stone, camera, size, view_mode, ctx.design_gear);
-    } else {
-        preview_state.request_redraw_committed_geometry(
-            stone,
-            camera,
-            size,
-            view_mode,
-            ctx.design_gear,
-        );
+    if ctx.active_planes.is_empty() {
+        // Keep the new view for the first plan even before there are planes to redraw.
+        preview_state.note_view(solid_camera(ctx), size, view_mode);
+        return;
     }
-}
-
-/// The stone `ctx` currently holds -- planes, concave tools and each tool's
-/// `(tier, placement)` -- as the owning geometry a camera-follow redraw carries.
-///
-/// The planes go through the same `(normal, -d)` flip the preview has always used, so a
-/// planar stone is the request it always was; the tools ride along unchanged, which is
-/// what stops a camera drag from redrawing a concave design as its flat hull.
-pub(super) fn active_stone(ctx: &RenderContext) -> StoneGeometryBuf {
-    StoneGeometryBuf {
-        planes: ctx.active_planes.as_ref().clone(),
-        tools: ctx.active_tools.as_ref().clone(),
-        placements: ctx.active_placements.clone(),
-        frosted: ctx.active_frosted.as_ref().clone(),
+    // A preview keeps the stone through camera moves; otherwise the context's stone is drawn.
+    if !preview_redraw(ui, ctx, size, view_mode) {
+        let redraw = design_redraw(ctx, size, view_mode);
+        if resize_only {
+            preview_state.request_viewport_resize(redraw);
+        } else {
+            preview_state.request_redraw(redraw);
+        }
     }
 }
 
@@ -155,7 +157,7 @@ pub(super) fn active_stone(ctx: &RenderContext) -> StoneGeometryBuf {
 /// as is any zero dimension.
 ///
 /// Other callers that request a solid raster for a traced mode (`submit_preview_replan` and
-/// `refresh_viewport` in `gui::editor::view::viewport`) must apply the same sizing, or the
+/// `push_viewport_after_background_solve` in the editor) must apply the same sizing, or the
 /// overlay misaligns after an edit.
 #[must_use]
 pub(in crate::gui) fn contained_request_size(
@@ -261,7 +263,7 @@ fn setup_light_callbacks(
             let ui = ui_weak_light.upgrade();
             match moved {
                 LightMoved::Map(hdr_yaw) => {
-                    let degrees = hdr_yaw.to_degrees().rem_euclid(360.0);
+                    let degrees = hdr_yaw.to_degrees().rem_euclid(360.0) + 0.0;
                     settings_store_light.update(|s| s.settings.env_map_yaw_deg = degrees);
                     if let Some(ui) = &ui {
                         ui.global::<SettingsModel>().set_env_map_yaw_deg(degrees);
@@ -286,6 +288,9 @@ fn setup_light_callbacks(
     let settings_store_light_pos = settings_store.clone();
     ui.global::<ViewportModel>()
         .on_light_pos_changed(move |yaw_deg: f32, pitch_deg: f32| {
+            // The degree box's commit lands here: the harness counts it.
+            #[cfg(feature = "ui-harness")]
+            crate::harness_support::degree_writes::note();
             {
                 let mut ctx = RenderContext::lock(&render_ctx_light_pos);
                 ctx.light_yaw = yaw_deg.to_radians();
@@ -317,7 +322,7 @@ fn setup_env_map_turn_callbacks(
             if !degrees.is_finite() {
                 return;
             }
-            let degrees = degrees.rem_euclid(360.0);
+            let degrees = degrees.rem_euclid(360.0) + 0.0;
             {
                 let mut ctx = RenderContext::lock(&render_ctx_turn);
                 ctx.hdr_yaw = degrees.to_radians();
@@ -333,7 +338,7 @@ fn setup_env_map_turn_callbacks(
         .on_env_map_follow_changed(move |on: bool| {
             let turned = {
                 let mut ctx = RenderContext::lock(&render_ctx_follow);
-                if ctx.hdr_follows_camera == on {
+                if ctx.follows.hdr_follows_camera == on {
                     None
                 } else {
                     let camera_yaw = ctx.yaw;
@@ -343,9 +348,9 @@ fn setup_env_map_turn_callbacks(
                         ctx.hdr_yaw + camera_yaw
                     };
                     ctx.hdr_yaw = own.rem_euclid(TAU);
-                    ctx.hdr_follows_camera = on;
+                    ctx.follows.hdr_follows_camera = on;
                     ctx.dirty = true;
-                    Some(ctx.hdr_yaw.to_degrees().rem_euclid(360.0))
+                    Some(ctx.hdr_yaw.to_degrees().rem_euclid(360.0) + 0.0)
                 }
             };
             let Some(degrees) = turned else {
@@ -353,7 +358,7 @@ fn setup_env_map_turn_callbacks(
             };
             settings_store_follow.update(|s| {
                 s.settings.env_map_yaw_deg = degrees;
-                s.settings.env_map_follows_camera = on;
+                s.settings.lighting_flags.env_map_follows_camera = on;
             });
             if let Some(ui) = ui_weak_follow.upgrade() {
                 let settings = ui.global::<SettingsModel>();
@@ -363,34 +368,21 @@ fn setup_env_map_turn_callbacks(
         });
 }
 
-/// Stores the path of a newly loaded HDR map in the settings. A different map starts unturned:
-/// its saved yaw goes back to `0`. Returns whether it was a different map, so the caller resets
-/// the live yaw and the slider the same way (the camera switch stays as the cutter set it).
-fn remember_loaded_map(settings_store: &SettingsPersister, path: &str) -> bool {
-    let mut different = false;
-    settings_store.update(|s| {
-        different = s.settings.env_map_path != path;
-        path.clone_into(&mut s.settings.env_map_path);
-        if different {
-            s.settings.env_map_yaw_deg = 0.0;
-        }
-    });
-    different
-}
-
 /// `ViewportModel.set_view`, selecting the pose by `kind`.
 ///
 /// `0` = Front (girdle edge-on, index 0 towards the viewer), `1` = Top (straight down onto the
 /// table), `2` = Bottom, `3` = Left, `4` = Right (the commonest inspection for windowing),
 /// `5` = Fit, `6` = Turn 90°.
 ///
-/// Fit keeps the current orbit angle and only recomputes `distance` (`fit_view::fit_distance`),
-/// so a cutter who has orbited to an awkward angle keeps that angle. Turn 90° adds a quarter
-/// turn to the yaw about the vertical axis (a face-up oval turns across the picture, Top
-/// included), keeping tilt, zoom and the pan. Every kind but Fit also clears the image-plane
-/// roll, so the drag directions are the usual ones. The others reset yaw to a canonical angle
-/// and centre the stone in the picture again (the pan); distance and lighting stay untouched.
-/// Both viewports' pose pills call this same callback.
+/// The pose is `pleochroma_solid::preview::camera::standard_view` of the world camera, the one
+/// function the web and mobile pills use as well. Fit keeps the current orbit angle and roll and
+/// recomputes `distance` and the app's framing shift for the picture on screen
+/// (`fit_view::fit_basis`), clearing the pan. Turn 90° adds a quarter turn to the yaw about the
+/// vertical axis (a face-up oval turns across the picture, Top included), keeping tilt, zoom and
+/// the pan. Every kind but Fit clears the image-plane roll, so the drag directions are the usual
+/// ones; the canonical views also centre the stone in the picture again (the pan); distance and
+/// lighting stay untouched. An unknown kind changes nothing. Both viewports' pose pills call
+/// this same callback.
 fn setup_set_view_callback(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -407,28 +399,27 @@ fn setup_set_view_callback(
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        let fitted = (kind == 5)
-            .then(|| super::fit_view::fit_distance(&ui, &render_ctx, &mesh_bounding_radius));
-        let mut ctx = RenderContext::lock(&render_ctx);
-        if let Some(framing) = fitted {
-            // Fit moves the app's framing shift with the distance; the cutter's pan stays.
-            ctx.distance = framing.distance;
-            ctx.frame_shift = framing.shift;
-        } else if kind == 6 {
-            ctx.yaw = pleochroma_solid::preview::camera::turn_quarter_yaw(ctx.yaw);
-            ctx.camera_roll = 0.0;
+        // An unknown kind leaves the camera as it is.
+        let Some(view) = StandardView::from_index(kind) else {
+            return;
+        };
+        // Only Fit needs the stone and the picture; measured outside the context lock.
+        let (radius, band) = if view == StandardView::Fit {
+            super::fit_view::fit_basis(&ui, &render_ctx, &mesh_bounding_radius)
         } else {
-            let (yaw, pitch) = match kind {
-                1 => (0.0, FRAC_PI_2),  // Top
-                2 => (0.0, -FRAC_PI_2), // Bottom
-                3 => (-FRAC_PI_2, 0.0), // Left
-                4 => (FRAC_PI_2, 0.0),  // Right
-                _ => (0.0, 0.0),        // Front, and any unrecognized kind
-            };
-            ctx.yaw = yaw;
-            ctx.pitch = pitch;
-            ctx.camera_roll = 0.0;
-            ctx.camera_pan = [0.0, 0.0];
+            (1.0, FreeBand::FULL)
+        };
+        let mut ctx = RenderContext::lock(&render_ctx);
+        let result = standard_view(view, world_camera(&ctx), radius, band);
+        let pose = result.pose;
+        ctx.yaw = pose.yaw;
+        ctx.pitch = pose.pitch;
+        ctx.camera_roll = pose.roll;
+        ctx.camera_pan = pose.pan;
+        ctx.distance = pose.distance;
+        if let Some(shift) = result.shift {
+            // Fit moves the app's framing shift with the distance.
+            ctx.frame_shift = shift;
         }
         ctx.dirty = true;
         resubmit_at_current_pose(&ui, &ctx, &preview_state);
@@ -450,6 +441,55 @@ fn setup_set_view_callback(
     });
 }
 
+/// The orbit drag in progress in a viewport: the [`OrbitDrag`] made at the press, which fixes
+/// once for the whole drag which way a horizontal drag turns the stone. Deciding it at every
+/// step would flip it in the middle of a drag that crosses the pole, and the stone would turn
+/// against the hand.
+///
+/// A step with no press before it (a drag whose press was not seen) takes the sign of the
+/// pose it is given, as a drag that starts there.
+#[derive(Debug, Default)]
+pub(in crate::gui) struct OrbitHold(Cell<Option<OrbitDrag>>);
+
+impl OrbitHold {
+    /// The button went down with the stone shown at `pose`: a drag starts.
+    pub(in crate::gui) fn press(&self, pose: CameraPose) {
+        self.0.set(Some(OrbitDrag::begin(pose)));
+    }
+
+    /// The button went up: the drag is over.
+    pub(in crate::gui) fn release(&self) {
+        self.0.set(None);
+    }
+
+    /// The pose after `(dx, dy)` logical pixels of the drag from `pose`.
+    pub(in crate::gui) fn step(&self, pose: CameraPose, dx: f32, dy: f32) -> CameraPose {
+        let drag = self.0.get().unwrap_or_else(|| OrbitDrag::begin(pose));
+        drag.step(pose, dx, dy)
+    }
+}
+
+crate::gui::window_local::window_local! {
+    /// The orbit drag of the Solid viewports (the editor's and the compare view's); the Slint
+    /// callbacks run on the UI thread.
+    static ORBIT: OrbitHold, holds: |_| false;
+}
+
+/// A camera drag starts with the stone shown at the world camera `world`.
+fn press_orbit(world: CameraPose) {
+    ORBIT.with(|hold| hold.press(world));
+}
+
+/// The camera drag is over.
+fn release_orbit() {
+    ORBIT.with(OrbitHold::release);
+}
+
+/// The world camera after an orbit step of `(dx, dy)` logical pixels from `world`.
+fn orbit_pose(world: CameraPose, dx: f32, dy: f32) -> CameraPose {
+    ORBIT.with(|hold| hold.step(world, dx, dy))
+}
+
 /// Wires orbit dragging through the shared camera math, including image-plane roll.
 fn setup_orbit_callback(
     ui: &MainWindow,
@@ -468,8 +508,11 @@ fn setup_orbit_callback(
             };
             let (yaw, pitch) = {
                 let mut ctx = RenderContext::lock(&render_ctx);
-                // The WORLD camera moves, never the turned Solid camera.
-                let pose = orbit_step(world_camera(&ctx), dx, dy);
+                // The WORLD camera moves, never the turned Solid camera. The way up was read
+                // at the press (`setup_camera_drag_callbacks`), so a drag across the pole keeps
+                // following the hand.
+                let world = world_camera(&ctx);
+                let pose = orbit_pose(world, dx, dy);
                 ctx.yaw = pose.yaw;
                 ctx.pitch = pose.pitch;
                 ctx.dirty = true;
@@ -538,6 +581,7 @@ pub(in crate::gui) fn setup_camera_and_lighting_callbacks(
 ) {
     setup_orbit_callback(ui, render_ctx, settings_store, preview_state);
     setup_pan_callback(ui, render_ctx, settings_store, preview_state);
+    super::look_angles::setup_look_angle_callbacks(ui);
     // The Stone Pose controls and the Alt-drag / Ctrl+Shift-drag gesture, tested in the viewport
     // before the pan.
     super::stone_pose::setup_stone_pose_callbacks(ui, render_ctx, settings_store, preview_state);
@@ -552,13 +596,13 @@ pub(in crate::gui) fn setup_camera_and_lighting_callbacks(
             let Some(ui) = ui_weak_zoom.upgrade() else {
                 return;
             };
-            // Clamp by the current mesh's bounding radius, far enough out to reach Fit in the
-            // band the overlays leave free (`fit_view::live_zoom_bounds`).
-            let radius = *mesh_bounding_radius_zoom.lock().unwrap();
-            let (min, max) = super::fit_view::live_zoom_bounds(&ui, &render_ctx_zoom, radius);
+            // The zoom range's far end follows the Fit framing of the stone on screen, so the
+            // wheel can always reach (and come back from) the distance Fit chooses.
+            let (radius, band) =
+                super::fit_view::fit_basis(&ui, &render_ctx_zoom, &mesh_bounding_radius_zoom);
             let distance = {
                 let mut ctx = RenderContext::lock(&render_ctx_zoom);
-                ctx.distance = delta.mul_add(-0.002, ctx.distance).clamp(min, max);
+                ctx.distance = zoom_step(ctx.distance, delta, radius, band);
                 ctx.dirty = true;
                 resubmit_at_current_pose(&ui, &ctx, &preview_state_zoom);
                 ctx.distance
@@ -577,51 +621,8 @@ pub(in crate::gui) fn setup_camera_and_lighting_callbacks(
         mesh_bounding_radius,
     );
 
-    let render_ctx_reset = render_ctx.clone();
-    let settings_store_reset = settings_store.clone();
-    let preview_state_reset = Arc::clone(preview_state);
-    let ui_weak_reset = ui.as_weak();
-    ui.global::<ViewportModel>().on_reset_camera(move || {
-        let Some(ui) = ui_weak_reset.upgrade() else {
-            return;
-        };
-        {
-            let mut ctx = RenderContext::lock(&render_ctx_reset);
-            ctx.yaw = 0.60;
-            ctx.pitch = 0.45;
-            ctx.camera_roll = 0.0;
-            ctx.camera_pan = [0.0, 0.0];
-            ctx.distance = 2.4;
-            ctx.light_yaw = crate::settings::model::DEFAULT_LIGHT_YAW_DEG.to_radians();
-            ctx.light_pitch = crate::settings::model::DEFAULT_LIGHT_PITCH_DEG.to_radians();
-            // The light controls turn a loaded map, so the reset puts the map back too.
-            ctx.hdr_yaw = 0.0;
-            ctx.hdr_follows_camera = false;
-            ctx.dirty = true;
-            // Resubmit now, so both viewports show the reset pose at once.
-            resubmit_at_current_pose(&ui, &ctx, &preview_state_reset);
-            drop(ctx);
-        }
-        settings_store_reset.update(|s| {
-            s.settings.camera_yaw = 0.60;
-            s.settings.camera_pitch = 0.45;
-            s.settings.camera_roll = 0.0;
-            s.settings.camera_pan = [0.0, 0.0];
-            s.settings.camera_distance = 2.4;
-            s.settings.light_yaw_deg = crate::settings::model::DEFAULT_LIGHT_YAW_DEG;
-            s.settings.light_pitch_deg = crate::settings::model::DEFAULT_LIGHT_PITCH_DEG;
-            s.settings.env_map_yaw_deg = 0.0;
-            s.settings.env_map_follows_camera = false;
-        });
-        // The Lighting tab's direction sliders show the light the reset just moved.
-        let settings = ui.global::<SettingsModel>();
-        settings.set_light_yaw_deg(crate::settings::model::DEFAULT_LIGHT_YAW_DEG);
-        settings.set_light_pitch_deg(crate::settings::model::DEFAULT_LIGHT_PITCH_DEG);
-        settings.set_env_map_yaw_deg(0.0);
-        settings.set_env_map_follows_camera(false);
-    });
-
-    setup_reset_lighting_tab_callback(ui, render_ctx, settings_store, preview_state);
+    reset::setup_reset_camera_callback(ui, render_ctx, settings_store, preview_state);
+    reset::setup_reset_lighting_tab_callback(ui, render_ctx, settings_store, preview_state);
 
     // Settings are loaded by now. The built-in stand-in is framed like Fit: at the default pose
     // distance the frame would cut it.
@@ -636,66 +637,13 @@ pub(in crate::gui) fn setup_camera_and_lighting_callbacks(
     );
 }
 
-/// `ViewportModel.reset_lighting_tab`: the Lighting & Environment tab's "Reset this tab". Puts
-/// every lighting field back to [`LightingValues::default`] -- the rig, light direction,
-/// exposure, surface glare, backdrop, head shadow, Stone Shadow, Tray Reflection and the HDR
-/// map (cleared: the lighting rig comes back) -- in the render context, the settings file and
-/// the controls. The Stone Pose, which has its group on this tab, stands the stone as designed
-/// again; the camera pose is not lighting and stays (Reset Camera keeps the Stone Pose in turn).
-/// Like applying a saved lighting, it is a choice of the cutter's normal lighting, so a design's
-/// own remembered lighting that was showing is let go (it stays saved).
-fn setup_reset_lighting_tab_callback(
-    ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    settings_store: &Arc<SettingsPersister>,
-    preview_state: &Arc<SolidPreviewState>,
-) {
-    let render_ctx = render_ctx.clone();
-    let settings_store = settings_store.clone();
-    let preview_state = Arc::clone(preview_state);
-    let ui_weak = ui.as_weak();
-    ui.global::<ViewportModel>().on_reset_lighting_tab(move || {
-        let Some(ui) = ui_weak.upgrade() else {
-            return;
-        };
-        // A reset is the cutter's own choice of look: a job's view ends first.
-        crate::gui::render_jobs::view::session::end(
-            &ui,
-            crate::gui::render_jobs::view::session::EndReason::LightingChosen,
-        );
-        let values = LightingValues::default();
-        let rig = crate::gui::optics::offered_lighting::offered_from_label(&values.lighting_rig);
-        {
-            let mut ctx = RenderContext::lock(&render_ctx);
-            super::lighting_presets::apply_values_to_context(&mut ctx, &values, rig);
-            ctx.env_map = None;
-            super::stone_pose::stand_as_designed(&mut ctx);
-            ctx.dirty = true;
-            // The Solid raster stands the stone as designed at once.
-            resubmit_at_current_pose(&ui, &ctx, &preview_state);
-            drop(ctx);
-        }
-        settings_store.update(|s| {
-            values.write_into(&mut s.settings);
-            s.settings.stone_pose = StonePose::IDENTITY.to_array();
-        });
-        super::stone_pose::push_stone_pose_to_controls(&ui, StonePose::IDENTITY, false);
-        // The newest word on the lighting is the cutter's: nothing still on its way for the
-        // open design (a lookup, an HDR decode) may land over the reset.
-        super::design_lighting::normal_lighting_chosen();
-        super::design_lighting::env_map_chosen();
-
-        super::lighting_presets::push_lighting_values_to_controls(&ui, &values, rig);
-        let settings = ui.global::<SettingsModel>();
-        settings.set_env_map_status(String::new().into());
-        settings.set_env_map_loaded(false);
-        show_toast(&ui, "Lighting reset to the defaults.", "info");
-    });
-}
-
 /// Mirrors `ViewportModel.camera_drag_begin`/`camera_drag_end` (both viewports' orbit, pan and
-/// light drags) into `RenderContext::camera_drag_held`. Only the flag changes here: each move in
+/// light drags) into `RenderContext::holds.camera_drag_held`, which `Holds::view_held` reads.
+/// Only this flag changes here: each move in
 /// `on_camera_orbit`/`on_camera_pan`/`on_light_move` still restarts the interactive preview.
+///
+/// The press also takes the orbit's way up from the world camera at that moment ([`OrbitHold`]),
+/// which `on_camera_orbit` keeps for every step of the drag.
 pub(in crate::gui) fn setup_camera_drag_callbacks(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -703,246 +651,27 @@ pub(in crate::gui) fn setup_camera_drag_callbacks(
     let render_ctx_begin = render_ctx.clone();
     let ui_weak_begin = ui.as_weak();
     ui.global::<ViewportModel>().on_camera_drag_begin(move || {
-        RenderContext::lock(&render_ctx_begin).camera_drag_held = true;
         if let Some(ui) = ui_weak_begin.upgrade() {
-            crate::bridge::render_thread::progress::set_camera_drag(&ui, true);
+            drag_holds::change(&ui, &render_ctx_begin, |holds| holds.camera_drag_held = true);
         }
+        let camera = world_camera(&RenderContext::lock(&render_ctx_begin));
+        press_orbit(camera);
     });
 
     let render_ctx_end = render_ctx.clone();
     let ui_weak_end = ui.as_weak();
     ui.global::<ViewportModel>().on_camera_drag_end(move || {
-        RenderContext::lock(&render_ctx_end).camera_drag_held = false;
+        release_orbit();
         if let Some(ui) = ui_weak_end.upgrade() {
-            crate::bridge::render_thread::progress::set_camera_drag(&ui, false);
+            drag_holds::change(&ui, &render_ctx_end, |holds| holds.camera_drag_held = false);
         }
     });
 }
 
-/// Wires `SettingsModel.clear_env_map`: drops the loaded map and its saved path, and the studio
-/// rig comes back.
-fn wire_clear_env_map(
-    ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    settings_store: &Arc<SettingsPersister>,
-) {
-    let render_ctx_clear = render_ctx.clone();
-    let settings_store_clear = settings_store.clone();
-    let ui_weak_clear = ui.as_weak();
-    ui.global::<SettingsModel>().on_clear_env_map(move || {
-        let Some(ui) = ui_weak_clear.upgrade() else {
-            return;
-        };
-        {
-            let mut ctx = RenderContext::lock(&render_ctx_clear);
-            ctx.env_map = None;
-            ctx.dirty = true;
-        }
-        settings_store_clear.update(|s| s.settings.env_map_path.clear());
-        ui.global::<SettingsModel>()
-            .set_env_map_status(String::new().into());
-        ui.global::<SettingsModel>().set_env_map_loaded(false);
-        // Clearing is a choice too: a decode still on its way must not bring a map back.
-        super::design_lighting::env_map_chosen();
-        show_toast(
-            &ui,
-            "Cleared HDR environment; back to the studio rig.",
-            "info",
-        );
-    });
-}
-
-/// Wires up the HDR environment-map load and clear callbacks. The path is a typed text field
-/// in the Lighting tab's "Environment Map (HDR)" section; its Browse button only fills
-/// that field (`on_pick_hdr_file`).
-pub(in crate::gui) fn setup_environment_map_callbacks(
-    ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    settings_store: &Arc<SettingsPersister>,
-) {
-    let render_ctx_load = render_ctx.clone();
-    let settings_store_load = settings_store.clone();
-    let ui_weak_load = ui.as_weak();
-    ui.global::<SettingsModel>()
-        .on_load_env_map(move |raw_path: SharedString| {
-            let Some(ui) = ui_weak_load.upgrade() else {
-                return;
-            };
-            let path = raw_path.to_string();
-            // `load_env_map` never panics -- a missing, unreadable, or malformed file
-            // returns `Err` and `RenderContext::env_map`/the settings file are left exactly
-            // as they were (see that function's doc comment).
-            match load_env_map(&path) {
-                Ok(map) => {
-                    let status = env_map_status_text(&map, &path);
-                    // A different map starts unturned (the same one again keeps its turn).
-                    let different = remember_loaded_map(&settings_store_load, &path);
-                    {
-                        let mut ctx = RenderContext::lock(&render_ctx_load);
-                        ctx.env_map = Some(map);
-                        if different {
-                            ctx.hdr_yaw = 0.0;
-                        }
-                        ctx.dirty = true;
-                    }
-                    ui.global::<SettingsModel>()
-                        .set_env_map_status(status.clone().into());
-                    ui.global::<SettingsModel>().set_env_map_loaded(true);
-                    if different {
-                        ui.global::<SettingsModel>().set_env_map_yaw_deg(0.0);
-                    }
-                    // The cutter's own choice is the newest word on the map: a decode of the
-                    // design's saved map still on its way must not land over it, and "Use
-                    // this lighting for this design" stores this map.
-                    super::design_lighting::env_map_chosen();
-                    // The GPU path renders an HDR map directly, so no CPU-only warning is needed.
-                    show_toast(&ui, &status, "info");
-                }
-                Err(err) => {
-                    show_toast(
-                        &ui,
-                        &format!("Could not load HDR environment: {err}"),
-                        "error",
-                    );
-                }
-            }
-        });
-
-    wire_clear_env_map(ui, render_ctx, settings_store);
-
-    // Native file-open picker for `env_map_path` ("Browse..." in
-    // the Lighting tab) -- fills the field, doesn't load anything itself;
-    // `on_load_env_map` above still does that, unchanged, whichever way the path got
-    // typed in. Filtered to exactly `.hdr`: the only format `EnvironmentMap::from_hdr_file`
-    // (crates/pleochroma/src/renderer/env_map.rs) decodes, via `image::ImageFormat::Hdr`.
-    // `env_map_path` is simply left unchanged when the user cancels.
-    //
-    // `pick_hdr_file` is void (`ui/models/settings.slint`): Slint has no way to
-    // await a value-returning callback, so the Lighting tab's click handler
-    // just fires it, the dialog itself runs off the UI thread through
-    // `gui::pickers::pick`, and this closure pushes the chosen path into
-    // `env_map_path` from the completion continuation once the picker returns.
-    let ui_weak_pick_hdr = ui.as_weak();
-    ui.global::<SettingsModel>()
-        .on_pick_hdr_file(move |current: SharedString| {
-            use crate::gui::pickers::pick;
-
-            let Some(ui) = ui_weak_pick_hdr.upgrade() else {
-                return;
-            };
-            pick(&ui, hdr_picker_request(current.as_str()), |ui, picked| {
-                if let Some(path) = picked {
-                    ui.global::<SettingsModel>()
-                        .set_env_map_path(path.display().to_string().into());
-                }
-            });
-        });
-
-    // The Lighting tab's "Choose...": the same picker, but the pick is loaded at once through
-    // `on_load_env_map` above (what Browse followed by Load does). Nothing happens on cancel.
-    let ui_weak_choose = ui.as_weak();
-    ui.global::<ViewportModel>().on_env_map_choose(move || {
-        use crate::gui::pickers::pick;
-
-        let Some(ui) = ui_weak_choose.upgrade() else {
-            return;
-        };
-        let current = ui.global::<SettingsModel>().get_env_map_path();
-        pick(&ui, hdr_picker_request(current.as_str()), |ui, picked| {
-            if let Some(path) = picked {
-                let path = SharedString::from(path.display().to_string());
-                let settings = ui.global::<SettingsModel>();
-                settings.set_env_map_path(path.clone());
-                settings.invoke_load_env_map(path);
-            }
-        });
-    });
-
-    // The Lighting tab's clear button: today's "Clear" (the studio rig comes back).
-    let ui_weak_unload = ui.as_weak();
-    ui.global::<ViewportModel>().on_env_map_clear(move || {
-        if let Some(ui) = ui_weak_unload.upgrade() {
-            ui.global::<SettingsModel>().invoke_clear_env_map();
-        }
-    });
-
-    // `ViewportModel.env_map_name` follows the status line, which every load, clear, reset,
-    // saved lighting and design lighting already writes.
-    let ui_weak_name = ui.as_weak();
-    ui.global::<SettingsModel>()
-        .on_env_map_status_changed(move |status: SharedString| {
-            if let Some(ui) = ui_weak_name.upgrade() {
-                ui.global::<ViewportModel>()
-                    .set_env_map_name(crate::gui::env_map_name_from_status(&status).into());
-            }
-        });
-}
-
-/// The file picker request for a Radiance `.hdr` map: the only format
-/// `EnvironmentMap::from_hdr_file` decodes. `current` is the path field's text, used to pick the
-/// folder the dialog opens in.
-fn hdr_picker_request(current: &str) -> crate::gui::pickers::PickerRequest {
-    use crate::gui::pickers::{PickerFilter, PickerKind, PickerRequest};
-
-    PickerRequest {
-        kind: PickerKind::OpenFile,
-        title: None,
-        filters: vec![PickerFilter {
-            label: "Radiance HDR".to_string(),
-            extensions: vec!["hdr".to_string()],
-        }],
-        default_file_name: None,
-        starting_dir: crate::gui::starting_dir_from_picker_field(current),
-    }
-}
+mod reset;
 
 #[cfg(test)]
-#[path = "camera_lighting_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-mod pan_tests {
-    use super::pan_picture_size;
-    use pleochroma_solid::preview::camera::{RESET_POSE, pan_pose};
-
-    #[test]
-    fn the_solid_raster_pans_across_the_whole_viewport() {
-        assert_eq!(
-            pan_picture_size(false, (900.0, 700.0), (1920, 1080)),
-            (900.0, 700.0)
-        );
-    }
-
-    #[test]
-    fn a_traced_picture_pans_across_its_letterboxed_rectangle() {
-        // A 16:9 render fills a 900x700 viewport's width; a 4:3 one fills a 900x500
-        // viewport's height, as `image-fit: contain` draws them.
-        assert_eq!(
-            pan_picture_size(true, (900.0, 700.0), (1920, 1080)),
-            (900.0, 506.25)
-        );
-        let (width, height) = pan_picture_size(true, (900.0, 500.0), (640, 480));
-        assert!((width - 2000.0 / 3.0).abs() < 1e-3, "{width}");
-        assert!((height - 500.0).abs() < 1e-3, "{height}");
-    }
-
-    #[test]
-    fn an_unknown_render_size_pans_across_the_viewport() {
-        assert_eq!(
-            pan_picture_size(true, (900.0, 700.0), (0, 1080)),
-            (900.0, 700.0)
-        );
-        assert_eq!(
-            pan_picture_size(true, (900.0, 700.0), (1920, 0)),
-            (900.0, 700.0)
-        );
-    }
-
-    #[test]
-    fn the_stone_reaches_the_edges_of_the_traced_picture_and_no_further() {
-        let (width, height) = pan_picture_size(true, (900.0, 700.0), (1920, 1080));
-        let far = pan_pose(RESET_POSE, 10_000.0, -10_000.0, width, height);
-        assert!((far.pan[0] - 1920.0 / 1080.0).abs() < 1e-5, "{:?}", far.pan);
-        assert_eq!(far.pan[1], 1.0);
-    }
-}
+mod pan_tests;

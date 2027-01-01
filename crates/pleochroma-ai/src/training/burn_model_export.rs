@@ -106,6 +106,12 @@ impl BurnSetAttention {
     /// Exports trained Burn weights to the pure model with one packed host readback.
     ///
     /// The caller keeps its previous network if this conversion fails.
+    ///
+    /// # Errors
+    ///
+    /// [`TrainError::ShapeMismatch`] when the packed parameter values do not match the pure
+    /// network layout or the exported network fails validation; the error of the host readback
+    /// when the weights cannot be read back.
     pub fn export_to_set_attention(&self) -> Result<GemstoneSetAttentionNetwork, TrainError> {
         let mut tensors = Vec::new();
         append_linear(&self.tier_proj, &mut tensors);

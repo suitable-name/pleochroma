@@ -49,8 +49,8 @@ impl Console {
         if state.live {
             state.draw();
         } else {
-            println!("{}", rows.join(" | "));
-            let _ = stdout().flush();
+            ConsoleState::print_plain(&rows.join(" | "));
+            drop(state);
         }
     }
 
@@ -61,7 +61,6 @@ impl Console {
         println!("{summary}");
         state.metrics = metrics;
         state.draw();
-        let _ = stdout().flush();
     }
 
     /// Replaces the metrics segment; redirected output gets a line only when the metrics change.
@@ -114,6 +113,11 @@ impl Console {
 }
 
 impl ConsoleState {
+    fn print_plain(line: &str) {
+        println!("{line}");
+        let _ = stdout().flush();
+    }
+
     fn erase(&mut self) {
         if self.shown_rows == 0 {
             return;
@@ -181,7 +185,7 @@ mod tests {
 
     #[test]
     fn narrow_rows_preserve_every_metric_without_terminal_wrapping() {
-        let rows = vec!["loss 0.123 | cos +0.71 | accepted 62% | rejected 38%".into()];
+        let rows = ["loss 0.123 | cos +0.71 | accepted 62% | rejected 38%".into()];
         for width in 2..100 {
             let wrapped = wrap_rows(rows.iter(), width);
             assert!(wrapped.iter().all(|line| line.len() < width));
@@ -191,7 +195,7 @@ mod tests {
 
     #[test]
     fn task_text_cannot_inject_terminal_control_sequences() {
-        let rows = vec!["active \x1b[2J\n\r\tstone".into()];
+        let rows = ["active \x1b[2J\n\r\tstone".into()];
         assert_eq!(wrap_rows(rows.iter(), 80), ["active ?[2J???stone"]);
     }
 

@@ -8,10 +8,14 @@
 
 pub mod actor_critic;
 pub mod checkpoint;
+mod checkpoint_export;
 pub mod network;
 pub mod policy;
 pub mod rng;
 pub mod weights;
+
+#[cfg(test)]
+pub(crate) mod validation_fixtures;
 
 pub use actor_critic::{ForwardOutput, GemstoneSetAttentionNetwork, ModelTier};
 pub use checkpoint::{CHECKPOINT_SCHEMA_VERSION, Checkpoint, TrainingMode};

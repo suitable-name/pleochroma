@@ -13,6 +13,14 @@
 //! only in letter case or in the Unicode form of an accent are one name
 //! (`Database::local_entry_id_for_file_name`).
 //!
+//! Two rules decide whether a file is the design of a row. Equal titles alone are no proof: the
+//! cut structure (gear, tier sides, index positions) must agree too, or the file is another
+//! design. And a re-import is settled against the whole name family of its file
+//! (`round.asc`, `round (2).asc`, ... and the same stems as `.psdd`, `.gem` and `.gcs`;
+//! [`family_place`], `Database::local_family_for_file_name`, [`reconcile_import_among`]), so an
+//! unchanged folder imported twice adds no row. The four design kinds of one stem are one
+//! family; a row of another kind is taken only with proof.
+//!
 //! What stays as it is: a design imported again from a renamed file, or once as `.asc` and once
 //! as `.psdd` under different names, gets a second row. Closing that needs an identity stored
 //! with the row, which would change the urls and the derived ids of existing libraries.
@@ -27,9 +35,12 @@ use pleochroma_formats::{
     gcs::GcsTierFrosting,
 };
 
+mod angle_text;
 mod design_file;
+mod error;
 mod importer;
 mod inclusion_effects;
+mod material_override;
 mod measure;
 mod naming;
 mod native_design;
@@ -38,31 +49,61 @@ mod reimport;
 mod reimport_tests;
 mod same_design;
 pub mod search;
+mod source_stamp;
 mod surface_finish;
+
+use angle_text::{facet_reads_as_pavilion, parse_index_list, valid_refractive_index};
+
+pub use angle_text::parse_angle_deg;
 
 pub use design_file::{
     DesignFileKind, DesignFileText, converted_asc_file_name, design_attachment_position,
     design_file_to_asc_text,
 };
-pub use importer::{ImportFailure, ImportKind, ImportStage, ImportedBytes, import_bytes};
-pub use inclusion_effects::{inclusion_effects_of, inclusion_effects_of_bytes};
+pub use error::{ConvertError, ImportError, ReconstructError};
+pub use importer::{
+    ImportCause, ImportFailure, ImportKind, ImportStage, ImportedBytes, MAX_SCHEDULE_FILE_BYTES,
+    MeasureReport, import_bytes,
+};
+pub use inclusion_effects::{
+    INCLUSION_EFFECTS_TEXT_VERSION, inclusion_effects_of, inclusion_effects_of_bytes,
+};
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) use material_override::tests::override_design_text;
+pub use material_override::{material_override_hash_of, material_override_hash_of_bytes};
 pub use measure::{
     SolidMeasure, SolidSource, apply_measured_metadata, classify_shape_by_sides, fill_designer_info,
 };
-pub use naming::{file_name_key, free_local_name, numbered_name};
+pub use naming::{
+    FamilyPlace, NAME_KEY_VERSION, family_place, file_name_key, free_local_name, numbered_name,
+};
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) use reimport_tests::{ID_ONE, ID_TWO, design_text};
 #[cfg(feature = "sqlite")]
 pub use native_design::apply_imported_extras;
+#[cfg(feature = "sqlite")]
+pub(crate) use native_design::stored_detail_form;
 #[cfg(test)]
 pub(crate) use native_design::tests::oriented_design_text;
 pub use native_design::{
-    apply_verified_design_file_meta, extras_of_bytes, import_native_design, is_native_design_name,
+    AssembleError, apply_verified_design_file_meta, assembled_design_file, extras_of_bytes,
+    import_native_design, is_native_design_name, merge_attachment_blobs,
     native_design_attachment_position, preview_axis_of, preview_axis_of_bytes,
+    row_attachment_blobs, store_design_files,
 };
 pub use reimport::{
-    ImportTarget, holds_same_file, is_design_file_name, primary_design_attachment,
-    reconcile_import, supplied_fields,
+    ImportTarget, SettleRules, holds_same_file, is_design_file_name, primary_design_attachment,
+    reconcile_import, reconcile_import_among, supplied_fields,
 };
+pub use same_design::stated_design_id;
 // Used only by the SQLite store's tests (`db::sqlite::tests::surface_finish`).
+pub use search::is_local_url;
+pub use source_stamp::{
+    SOURCE_CATALOGUE_FOOTNOTE_PREFIX, SOURCE_DESIGN_FOOTNOTE_PREFIX, SourceStamp, StampVerdict,
+    format_source_stamp, is_source_stamp_footnote, parse_source_stamp,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use surface_finish::gear_twin_rows;
 #[cfg(all(test, feature = "sqlite"))]
 pub(crate) use surface_finish::tests::surface_design_text;
 pub use surface_finish::{surface_finish_of, surface_finish_of_bytes};
@@ -90,6 +131,11 @@ pub struct ImportedAsc {
     /// caller confirms the row still exists before recording it with
     /// `db::sqlite::Database::set_derived_from_entry_id`.
     pub derived_from_entry_id: Option<i64>,
+    /// The whole provenance stamp the file's footnotes carry: [`Self::derived_from_entry_id`]
+    /// plus the catalogue and design identity of that row when the writer stamped them.
+    /// An older file has only the entry id, and
+    /// [`SourceStamp::verdict`] then says [`StampVerdict::Unverified`].
+    pub source_stamp: Option<SourceStamp>,
     /// Row state that lives outside the entry and detail rows (tags, the ignored mark,
     /// the Rough Planner exclusion, the frosting). Empty for a plain `.asc`; a design
     /// (`.psdd`) file fills it from its `[meta]` table and its tiers, and a `.gcs`
@@ -130,6 +176,11 @@ pub struct ImportedExtras {
     /// [`Self::stated`] is [`ExtrasStated::Design`], like the surface finish, so a library
     /// thumbnail follows the file.
     pub inclusion_effects: Option<String>,
+    /// The hash of the material overrides the design file states (`0` while it states none;
+    /// [`material_override_hash_of`]). [`apply_imported_extras`] REPLACES the row's with it when
+    /// [`Self::stated`] is [`ExtrasStated::Design`], so the cached-preview fingerprints follow
+    /// the file's own body color.
+    pub material_override: u64,
 }
 
 /// How much of a row's render state an import's source file can state.
@@ -165,6 +216,10 @@ impl ImportedAsc {
     /// after the new file as [`converted_asc_file_name`] names it); a `gem_file` naming the old
     /// file names the new one. Nothing else changes: the title, the angle table and the bytes stay.
     ///
+    /// When the new name has another extension than the old one, the file keeps its own kind: the
+    /// attachment with the old name gets the stem of the new name with its own extension (a
+    /// `ring.psdd` stored as `ring (2).asc` is `ring (2).psdd`), and so does a `gem_file`.
+    ///
     /// An import whose file is another design under a taken name ([`ImportTarget::OtherDesign`])
     /// is stored this way under the name [`free_local_name`] found.
     #[must_use]
@@ -179,15 +234,27 @@ impl ImportedAsc {
             .is_some_and(|kind| kind != DesignFileKind::Asc);
         let old_converted = converted_asc_file_name(&old_file_name);
         let new_converted = converted_asc_file_name(new_file_name);
+        // The name the file that carried the old name gets.
+        let own_name = if naming::other_extension(&old_file_name, new_file_name) {
+            let stem = new_file_name
+                .rfind('.')
+                .map_or(new_file_name, |dot| &new_file_name[..dot]);
+            let extension = old_file_name
+                .rfind('.')
+                .map_or("", |dot| &old_file_name[dot..]);
+            format!("{stem}{extension}")
+        } else {
+            new_file_name.to_owned()
+        };
         for file in &mut self.detail.attached_files {
             if file.name == old_file_name {
-                new_file_name.clone_into(&mut file.name);
+                file.name.clone_from(&own_name);
             } else if converted && file.name == old_converted {
                 file.name.clone_from(&new_converted);
             }
         }
         if self.detail.gem_file.as_deref() == Some(old_file_name.as_str()) {
-            self.detail.gem_file = Some(new_file_name.to_owned());
+            self.detail.gem_file = Some(own_name);
         }
         self.entry.url = format!("local://{new_file_name}");
         self
@@ -250,13 +317,14 @@ pub fn parse_source_entry_footnote(footnotes: &[String]) -> Option<i64> {
 ///
 /// # Errors
 ///
-/// Returns a human-readable message if `pleochroma_formats::asc::parse_asc` fails to parse
-/// `content` (e.g. empty input, or a malformed required header field).
+/// Returns [`ImportError::Asc`], with the reader's own error as its cause, if
+/// `pleochroma_formats::asc::parse_asc` fails to parse `content` (e.g. empty input, or a
+/// malformed required header field).
 pub fn import_asc(
     file_name: &str,
     content: &str,
     design_file: Option<(&str, &[u8])>,
-) -> Result<ImportedAsc, String> {
+) -> Result<ImportedAsc, ImportError> {
     build_import(file_name, content, content.as_bytes(), design_file).map(|(imported, _)| imported)
 }
 
@@ -279,7 +347,7 @@ pub fn import_asc_bytes(
     file_name: &str,
     bytes: &[u8],
     design_file: Option<(&str, &[u8])>,
-) -> Result<ImportedAsc, String> {
+) -> Result<ImportedAsc, ImportError> {
     import_asc_bytes_noted(file_name, bytes, design_file).map(|(imported, _)| imported)
 }
 
@@ -293,7 +361,7 @@ fn import_asc_bytes_noted(
     file_name: &str,
     bytes: &[u8],
     design_file: Option<(&str, &[u8])>,
-) -> Result<(ImportedAsc, Vec<String>), String> {
+) -> Result<(ImportedAsc, Vec<String>), ImportError> {
     let content = asc::decode_asc_bytes(bytes);
     build_import(file_name, &content, bytes, design_file)
 }
@@ -306,8 +374,8 @@ fn build_import(
     content: &str,
     attachment: &[u8],
     design_file: Option<(&str, &[u8])>,
-) -> Result<(ImportedAsc, Vec<String>), String> {
-    let schedule = asc::parse_asc(content).map_err(|e| e.to_string())?;
+) -> Result<(ImportedAsc, Vec<String>), ImportError> {
+    let schedule = asc::parse_asc(content).map_err(ImportError::Asc)?;
 
     let mut attached_files = vec![AttachedFile {
         name: file_name.to_string(),
@@ -331,20 +399,18 @@ fn build_import(
 }
 
 /// The entry and detail rows for a design whose cutting data is `schedule` and whose
-/// stored files are `attached_files`: the title is the schedule's first non-blank
-/// header, else `fallback_title`; the url is `local://<file_name>`.
+/// stored files are `attached_files`: the title is the schedule's first header that is no
+/// marker, else (also when that line is blank) `fallback_title`; the url is
+/// `local://<file_name>`.
 fn catalogue_rows(
     file_name: &str,
     fallback_title: &str,
     schedule: &AscSchedule,
     attached_files: Vec<AttachedFile>,
 ) -> ImportedAsc {
-    let title = schedule
-        .headers
-        .first()
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| fallback_title.to_string());
+    let title = asc::title_header(&schedule.headers)
+        .unwrap_or(fallback_title)
+        .to_string();
 
     let entry = FacetingDiagramEntry {
         title,
@@ -365,6 +431,7 @@ fn catalogue_rows(
         entry,
         detail,
         derived_from_entry_id: parse_source_entry_footnote(&schedule.footnotes),
+        source_stamp: parse_source_stamp(&schedule.footnotes),
         extras: ImportedExtras::default(),
     }
 }
@@ -381,12 +448,8 @@ fn strip_asc_extension(file_name: &str) -> &str {
 
 /// Whether `tier` is a girdle tier: it carries the exact 90.0 angle from the file, and any
 /// other angle is a crown or pavilion tier.
-#[expect(
-    clippy::float_cmp,
-    reason = "a girdle tier carries the exact 90.0 angle from the file"
-)]
-fn is_girdle_tier(tier: &AscTier) -> bool {
-    tier.angle_deg.abs() == 90.0
+const fn is_girdle_tier(tier: &AscTier) -> bool {
+    tier.angle_deg.abs().to_bits() == 90.0_f64.to_bits()
 }
 
 /// The facet-count text a catalogue row stores for `tiers`: the main planes, a plus sign and
@@ -414,9 +477,15 @@ fn facets_count_text(tiers: &[AscTier]) -> String {
 
 /// The angle text a row stores for `tier`: the magnitude with a degree sign, and a minus sign
 /// in front of a pavilion tier so the side survives the round trip through the table.
-fn angle_text(tier: &AscTier) -> String {
+///
+/// A crown tier whose `facet` label reads as a pavilion name (`PF1`, `P2`, "Pavilion") gets an
+/// explicit plus sign, so [`reconstruct_asc_schedule_checked`] trusts its side instead of
+/// guessing it back from the label.
+fn angle_text(tier: &AscTier, facet: &str) -> String {
     if tier.angle_deg < 0.0 && !is_girdle_tier(tier) {
         format!("-{}\u{b0}", tier.angle_deg.abs())
+    } else if tier.angle_deg > 0.0 && !is_girdle_tier(tier) && facet_reads_as_pavilion(facet) {
+        format!("+{}\u{b0}", tier.angle_deg)
     } else {
         format!("{}\u{b0}", tier.angle_deg.abs())
     }
@@ -435,7 +504,7 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
             let is_table = tier.angle_deg == 0.0 && !is_culet;
             let is_crown = tier.angle_deg > 0.0;
 
-            let facet = if tier.name.is_empty() {
+            let facet = if tier.name().is_empty() {
                 if is_girdle {
                     g_count += 1;
                     format!("G{g_count}")
@@ -451,7 +520,7 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
                     format!("P{p_count}")
                 }
             } else {
-                let trimmed = tier.name.trim();
+                let trimmed = tier.name().trim();
                 let is_digits = !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit());
                 let is_single_letter = trimmed.len() == 1
                     && trimmed
@@ -466,7 +535,7 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
                     {
                         format!("G{g_count}")
                     } else {
-                        tier.name.clone()
+                        tier.name().to_owned()
                     }
                 } else if is_table {
                     "Table".to_string()
@@ -479,7 +548,7 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
                     if is_single_letter || is_digits {
                         format!("C{c_count}")
                     } else {
-                        tier.name.clone()
+                        tier.name().to_owned()
                     }
                 } else {
                     // Pavilion
@@ -487,15 +556,16 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
                     if is_digits {
                         format!("P{trimmed}")
                     } else {
-                        tier.name.clone()
+                        tier.name().to_owned()
                     }
                 }
             };
 
+            let angle = angle_text(tier, &facet);
             AngleSetting {
                 order_index: u32::try_from(order_index).expect("a design never has 2^32 tiers"),
                 facet,
-                angle: angle_text(tier),
+                angle,
                 index: tier
                     .indices
                     .iter()
@@ -508,6 +578,10 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
         })
         .collect()
 }
+
+/// The refractive index an app gives a design that states none: that of quartz, about.
+/// Whoever uses it tells the user.
+pub const STAND_IN_REFRACTIVE_INDEX: f64 = 1.54;
 
 /// What [`reconstruct_asc_schedule_checked`] rebuilds a schedule from: the stored columns of
 /// one design.
@@ -577,7 +651,7 @@ pub struct ReconstructedSchedule {
 /// schedule's `warnings`.
 pub fn reconstruct_asc_schedule_checked(
     input: &ReconstructInput<'_>,
-) -> Result<Option<ReconstructedSchedule>, String> {
+) -> Result<Option<ReconstructedSchedule>, ReconstructError> {
     let ReconstructInput {
         title,
         refractive_index,
@@ -597,8 +671,8 @@ pub fn reconstruct_asc_schedule_checked(
         return Ok(None);
     }
     if !valid_refractive_index(fallback_refractive_index) {
-        return Err(format!(
-            "the stand-in refractive index {fallback_refractive_index} is not a number above 1"
+        return Err(ReconstructError::StandInRefractiveIndex(
+            fallback_refractive_index,
         ));
     }
 
@@ -612,14 +686,14 @@ pub fn reconstruct_asc_schedule_checked(
     let refractive_index = match refractive_index {
         None => fallback_refractive_index,
         Some(r) => {
-            let value = r
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| format!("refractive index '{r}' is not a valid number"))?;
+            let value = r.trim().parse::<f64>().map_err(|cause| {
+                ReconstructError::RefractiveIndexNotNumber {
+                    text: r.to_owned(),
+                    cause,
+                }
+            })?;
             if !valid_refractive_index(value) {
-                return Err(format!(
-                    "refractive index '{r}' is not a finite number above 1"
-                ));
+                return Err(ReconstructError::RefractiveIndexOutOfRange { text: r.to_owned() });
             }
             value
         }
@@ -631,10 +705,7 @@ pub fn reconstruct_asc_schedule_checked(
         .and_then(|g| g.trim().parse::<i32>().ok())
         .unwrap_or(96);
     if gear_teeth == 0 || gear_teeth.unsigned_abs() > asc::AscParseError::MAX_GEAR_TEETH {
-        return Err(format!(
-            "gear tooth count {gear_teeth} is not between 1 and {}",
-            asc::AscParseError::MAX_GEAR_TEETH
-        ));
+        return Err(ReconstructError::GearTeeth(gear_teeth));
     }
     let symmetry_order = symmetry_order
         .and_then(|s| s.trim().parse::<u32>().ok())
@@ -644,7 +715,7 @@ pub fn reconstruct_asc_schedule_checked(
     let mut schedule = AscSchedule {
         gemcad_version: "5.0".to_string(),
         gear_teeth,
-        gear_reference_angle: 0.0,
+        gear_index_offset: 0.0,
         symmetry_order,
         mirror: mirror.unwrap_or(false),
         refractive_index,
@@ -654,12 +725,7 @@ pub fn reconstruct_asc_schedule_checked(
         warnings,
         line_ending: asc::AscLineEnding::default(),
     };
-    asc::mark_reconstructed(
-        &mut schedule,
-        "exported from a stored angle/index table, not an original .asc file -- mast \
-         distances and index-wheel/symmetry metadata beyond the gear-tooth count were \
-         not part of that table and are placeholders",
-    );
+    asc::mark_reconstructed(&mut schedule, asc::ANGLE_TABLE_EXPORT_NOTE);
     Ok(Some(ReconstructedSchedule {
         schedule,
         refractive_index_missing,
@@ -670,26 +736,22 @@ pub fn reconstruct_asc_schedule_checked(
 ///
 /// Returns `Err` naming the tier when its angle text is not a number. An index the row holds
 /// that is not a number goes to `warnings` instead.
-fn reconstructed_tier(a: &AngleSetting, warnings: &mut Vec<String>) -> Result<AscTier, String> {
-    let angle_deg = parse_angle_deg(&a.angle).ok_or_else(|| {
-        format!(
-            "tier '{}' (order index {}): angle '{}' is not a valid number",
-            a.facet, a.order_index, a.angle
-        )
+fn reconstructed_tier(
+    a: &AngleSetting,
+    warnings: &mut Vec<String>,
+) -> Result<AscTier, ReconstructError> {
+    let angle_deg = parse_angle_deg(&a.angle).ok_or_else(|| ReconstructError::AngleNotNumber {
+        facet: a.facet.clone(),
+        order_index: a.order_index,
+        text: a.angle.clone(),
     })?;
     // A zero angle is the table unless its sign says culet (see
     // `AscTier::angle_deg`); the scraped table marks a culet by its index or
     // facet text instead, so carry that onto the sign.
     let is_culet_row = a.index.trim().eq_ignore_ascii_case("culet")
         || a.facet.to_ascii_lowercase().contains("culet");
-    let is_pavilion_row = a.facet.trim().to_ascii_uppercase().starts_with("PF")
-        || (a.facet.trim().to_ascii_uppercase().starts_with('P')
-            && a.facet
-                .trim()
-                .chars()
-                .nth(1)
-                .is_some_and(|c| c.is_ascii_digit()))
-        || a.facet.to_ascii_lowercase().contains("pavilion");
+    // An explicit plus sign on the angle text is the stored side of a crown tier.
+    let is_pavilion_row = facet_reads_as_pavilion(&a.facet) && !a.angle.trim().starts_with('+');
     let angle_deg = if angle_deg == 0.0 && is_culet_row {
         -0.0
     } else if angle_deg > 0.0 && angle_deg < 90.0 && is_pavilion_row {
@@ -697,67 +759,13 @@ fn reconstructed_tier(a: &AngleSetting, warnings: &mut Vec<String>) -> Result<As
     } else {
         angle_deg
     };
-    Ok(AscTier {
+    Ok(AscTier::new(
         angle_deg,
-        mast: 0.0,
-        name: a.facet.clone(),
-        indices: parse_index_list(a, warnings),
-        index_names: Vec::new(),
-        notes: a.notes.clone(),
-    })
-}
-
-/// The indices a row's index text names.
-///
-/// Entries are separated by `,`, a space or `;`. An entry that is a number keeps its sign, so
-/// `-3` is the negative index. An entry that is not a number on its own and holds `-` between
-/// digits is a scraped wheel run (`96-08-16`) and is cut at each `-`; a leading `-` of such an
-/// entry is the sign of its first index. An entry of dashes alone is a separator. Anything else
-/// that is not a finite number is left out and named in `warnings`.
-fn parse_index_list(a: &AngleSetting, warnings: &mut Vec<String>) -> Vec<f64> {
-    let mut indices = Vec::new();
-    let mut note_unreadable = |text: &str| {
-        warnings.push(format!(
-            "tier '{}' (order index {}): index '{text}' is not a number and was left out",
-            a.facet, a.order_index
-        ));
-    };
-    let entries = a.index.split([',', ' ', ';']).map(str::trim);
-    for entry in entries.filter(|s| !s.is_empty()) {
-        if let Ok(value) = entry.parse::<f64>() {
-            if value.is_finite() {
-                indices.push(value);
-            } else {
-                note_unreadable(entry);
-            }
-            continue;
-        }
-        let (negative, body) = entry
-            .strip_prefix('-')
-            .map_or((false, entry), |rest| (true, rest));
-        for (position, part) in body.split('-').filter(|p| !p.is_empty()).enumerate() {
-            match part.parse::<f64>() {
-                Ok(value) if value.is_finite() => {
-                    indices.push(if negative && position == 0 {
-                        -value
-                    } else {
-                        value
-                    });
-                }
-                _ => note_unreadable(part),
-            }
-        }
-    }
-    indices
-}
-
-/// Whether `value` is a refractive index the `.asc` reader accepts: finite and above 1.
-fn valid_refractive_index(value: f64) -> bool {
-    value.is_finite() && value > 1.0
-}
-
-fn parse_angle_deg(angle: &str) -> Option<f64> {
-    angle.trim().trim_end_matches('\u{b0}').trim().parse().ok()
+        0.0,
+        a.facet.clone(),
+        parse_index_list(a, warnings),
+    )
+    .with_notes(a.notes.clone()))
 }
 
 #[cfg(test)]

@@ -1,0 +1,44 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A small text field of the toolbar with a tooltip and a screen-reader label. Read its text
+// through the id (`step_name.text`).
+export component TipField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    // One plain sentence: what to type here. Shown as the tooltip.
+    in property <string> hint;
+    // What a screen reader says for the field.
+    in property <string> reader_label;
+    callback accepted();
+
+    height: 24px;
+    LineEdit {
+        width: parent.width;
+        height: parent.height;
+        font-size: 10px;
+        text <=> root.text;
+        // The placeholder is drawn below at the typed text's 10 px size. A screen reader gets it
+        // through `accessible-placeholder-text`.
+        accessible-placeholder-text: root.placeholder;
+        accessible-label: root.reader_label;
+        accessible-description: root.hint;
+        accessible-action-default => { self.focus(); }
+        accepted => { root.accepted(); }
+    }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    // The hint in an empty field, at the typed text's size. It takes no clicks, so they reach the
+    // field beneath. The 12 px is the field's own left padding.
+    if root.text == "": Text {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text: root.placeholder;
+        font-size: 10px;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}

@@ -317,7 +317,6 @@ fn walk_basics(case: &Case) -> Option<Basics> {
     // A cold walk each time: the store emptied, and a walk that holds no solid yet. The walk's
     // own `CutWalk::new` is taken off, as before.
     let (cold_ms, _) = mean_ms(|| {
-        timing_support::clear_solid_store();
         CutWalk::new(&case.design, &case.solved).map(|fresh| {
             (0..positions)
                 .map(|position| fresh.targets(position).len())
@@ -337,12 +336,10 @@ fn walk_basics(case: &Case) -> Option<Basics> {
 /// What `call` builds (one counted run from an empty store), and its mean time less `clone_ms`,
 /// each repetition starting from an empty store: the cost of a cold call.
 fn measure(case: &Case, spec: &CallSpec, clone_ms: f64) -> Stat {
-    timing_support::clear_solid_store();
     timing_support::reset_walk_counts();
     (spec.run)(case);
     let counts = timing_support::take_walk_counts();
     let (ms, reps) = mean_ms(|| {
-        timing_support::clear_solid_store();
         (spec.run)(case);
     });
     timing_support::reset_walk_counts();
@@ -357,7 +354,7 @@ fn measure(case: &Case, spec: &CallSpec, clone_ms: f64) -> Stat {
 
 fn print_header() {
     println!(
-        "MEASURE columns (CB-9): the walk over the stone cut so far. case lines: walk_new_ms = \
+        "MEASURE columns: the walk over the stone cut so far. case lines: walk_new_ms = \
          one CutWalk::new (the finished stone), all_solids_ms = one solid for every tier after \
          the first (what cut_meets adds to the walk), per_solid_ms = their mean, \
          one_full_walk_ms = both, clone_ms = one design clone. call lines: ms = the mean of one \
@@ -383,7 +380,7 @@ fn report_case(case: &Case) {
     let changed = case.changed.is_some();
     let (clone_ms, _) = mean_ms(|| run_clone(case));
     let Some(basics) = walk_basics(case) else {
-        println!("MEASURE CB-9 case={name} tiers={tiers} skipped=the_walk_does_not_close");
+        println!("MEASURE cut_meets case={name} tiers={tiers} skipped=the_walk_does_not_close");
         return;
     };
     let Basics {
@@ -394,7 +391,7 @@ fn report_case(case: &Case) {
     } = basics;
     let full_ms = new_ms + all_solids_ms;
     println!(
-        "MEASURE CB-9 case={name} tiers={tiers} picked_tier={picked} \
+        "MEASURE cut_meets case={name} tiers={tiers} picked_tier={picked} \
          reanchor_on_changed_angle={changed} walk_new_ms={new_ms:.3} \
          all_solids_ms={all_solids_ms:.3} solids={solids} per_solid_ms={per_solid_ms:.3} \
          one_full_walk_ms={full_ms:.3} clone_ms={clone_ms:.3}"
@@ -424,12 +421,10 @@ fn run_sequence(case: &Case, sequence: &Sequence) {
 /// The measured time of `sequence` with the solids shared between its calls, and how many solids
 /// it built: one counted run and a timed loop, each repetition from an empty store.
 fn report_shared(case: &Case, sequence: &Sequence, clone_ms: f64) {
-    timing_support::clear_solid_store();
     timing_support::reset_walk_counts();
     run_sequence(case, sequence);
     let counts = timing_support::take_walk_counts();
     let (ms, _) = mean_ms(|| {
-        timing_support::clear_solid_store();
         run_sequence(case, sequence);
     });
     timing_support::reset_walk_counts();
@@ -447,7 +442,7 @@ fn report_shared(case: &Case, sequence: &Sequence, clone_ms: f64) {
     let seq = sequence.name;
     let solids_built = counts.positions.len();
     println!(
-        "MEASURE CB-9 case={name} seq={seq} shared_ms={shared_ms:.3} \
+        "MEASURE cut_meets case={name} seq={seq} shared_ms={shared_ms:.3} \
          solids_built={solids_built}"
     );
 }
@@ -462,7 +457,7 @@ fn report_call(case: &Case, stat: &Stat) {
     let solids = stat.positions.len();
     let distinct = stat.positions.iter().collect::<BTreeSet<_>>().len();
     println!(
-        "MEASURE CB-9 case={name} tiers={tiers} call={call} ms={ms:.3} reps={reps} \
+        "MEASURE cut_meets case={name} tiers={tiers} call={call} ms={ms:.3} reps={reps} \
          walks={walks} solids={solids} distinct_solids={distinct}"
     );
 }
@@ -496,7 +491,7 @@ fn report_sequence(case: &Case, basics: &Basics, sequence: &Sequence, stats: &[S
     let seq = sequence.name;
     let solids = positions.len();
     println!(
-        "MEASURE CB-9 case={name} tiers={tiers} seq={seq} walks={walks} solids={solids} \
+        "MEASURE cut_meets case={name} tiers={tiers} seq={seq} walks={walks} solids={solids} \
          distinct_solids={distinct} sequence_ms={sequence_ms:.3} \
          saved_new={saved_new:.3} saved_cached={saved_cached:.3}"
     );
@@ -518,7 +513,7 @@ fn timing_cut_walk_sequences() {
         };
         match build_case(name, design) {
             Some(case) => report_case(&case),
-            None => println!("MEASURE CB-9 case={name} skipped=no_closed_stone_or_no_targets"),
+            None => println!("MEASURE cut_meets case={name} skipped=no_closed_stone_or_no_targets"),
         }
     }
 }

@@ -25,7 +25,7 @@
 //! outside the domain and for a `NaN` margin; left alone, those would compare as
 //! [`Risk::Safe`].
 
-use crate::design::{Design, hinge::tier_plane_ranges, is_horizontal_angle};
+use crate::design::{AlignedMasts, Design, hinge::tier_plane_ranges_aligned, is_horizontal_angle};
 use pleochroma::geometry::{
     meet_solver::{Block, SolvedTier, classify_blocks},
     stone_metrics::{SolidStatus, build_solid_mesh},
@@ -75,8 +75,22 @@ pub enum Risk {
 pub const SAFE_MARGIN_DEG: f64 = 2.0;
 
 /// Whether `n` is an index this module's math is defined for: finite and above 1.
-const fn is_valid_index(n: f64) -> bool {
+#[must_use]
+pub const fn is_valid_index(n: f64) -> bool {
     n.is_finite() && n > 1.0
+}
+
+/// Whether the critical-angle margin means something for a tier at `tier_angle_deg`.
+///
+/// It does for a pavilion tier that is not horizontal. The culet (`-0.0`, or any angle within
+/// the horizontal tolerance) and the table are not windows, so nothing says "margin" about
+/// them.
+///
+/// The one predicate behind both the windowing overlay flag and the hover text, so a facet
+/// is flagged exactly when its text talks about the margin.
+#[must_use]
+pub const fn margin_applies(tier_angle_deg: f64) -> bool {
+    tier_angle_deg < 0.0 && !is_horizontal_angle(tier_angle_deg)
 }
 
 /// Classifies a tier's windowing risk at index `n`: [`Risk::Windows`] below a zero margin,
@@ -303,10 +317,8 @@ pub struct GeometricRiHint {
 /// through the crown are not counted.
 #[must_use]
 pub fn geometric_ri_hint(design: &Design, solved: &[SolvedTier]) -> Option<GeometricRiHint> {
-    if solved.len() != design.tiers.len() {
-        return None;
-    }
-    let planes = design.planes_from_solved(solved);
+    let masts = AlignedMasts::new(design, solved)?;
+    let planes = design.planes_with_provenance(&masts).into_halfspaces();
     let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
         return None;
     };
@@ -316,7 +328,7 @@ pub fn geometric_ri_hint(design: &Design, solved: &[SolvedTier]) -> Option<Geome
         .filter(|(_, ring)| ring.len() >= 3)
         .map(|&(plane, _)| plane)
         .collect();
-    let ranges = tier_plane_ranges(design, solved);
+    let ranges = tier_plane_ranges_aligned(design, &masts);
     let blocks = classify_blocks(&design.meet_tier_inputs());
     let (index, angle_deg) = design
         .tiers
@@ -380,7 +392,8 @@ mod tests {
 
     /// Exercises both boundaries (`Windows`/`Marginal` at margin 0, `Marginal`/`Safe`
     /// at margin 2) as half-open on the low side, using an `n` chosen so
-    /// `critical_angle_deg(n)` is a clean 20 degrees.
+    /// `critical_angle_deg(n)` is a clean 20 degrees (the cases at exactly -20 and -22 sit
+    /// a billionth of a degree inside their band, as the platform's `asin` is not exact).
     #[test]
     fn windowing_risk_boundaries() {
         let n = 1.0 / 20.0f64.to_radians().sin();
@@ -625,26 +638,13 @@ mod tests {
 
     // --- geometric_ri_hint ---
 
-    /// Pentalume Sapphire: P1 at 43, P2 at 40.5, P3 at 44 degrees, no culet.
-    const PENTALUME: &str = "GemCad 5.0
-g 80 0
-y 5 y
-I 1.7680773735046387
-H Pentalume Sapphire
-H Designed by Niklas Gussek
-a -43 0.7130808923813132 0 n P1_Five_broad_mains 16 32 48 64
-a -40.5 0.7661935481511087 8 n P2_Five_corner_guards 24 40 56 72
-a -44 0.7955073176906 76 n P3_Ten_shoulder_splits 4 12 20 28 36 44 52 60 68
-a 90 1 0 n G1_Five_long_sides 16 32 48 64 G Set stone size.
-a 90 1.13 8 n G2_Five_clipping_flats 24 40 56 72
-a 34 0.5944270003043362 0 n C1_Five_broad_bezels 16 32 48 64
-a 30 0.6018060796608384 8 n C2_Five_corner_bezels 24 40 56 72
-a 33 0.6346315320439263 76 n C3_Ten_shoulder_facets 4 12 20 28 36 44 52 60 68
-a 0 0.35 n Table
-";
+    // Pentalume Sapphire: P1 at 43, P2 at 40.5, P3 at 44 degrees, no culet (the shared
+    // `PENTALUME_FREED` fixture).
+    use crate::design::tests::fixtures::PENTALUME_FREED;
 
     fn pentalume() -> Design {
-        let schedule = pleochroma_formats::asc::parse_asc(PENTALUME).expect("the fixture parses");
+        let schedule =
+            pleochroma_formats::asc::parse_asc(PENTALUME_FREED).expect("the fixture parses");
         let preform = crate::preform::PreformSpec::cylinder_for_schedule(&schedule, 3.0, 1.0, 3.0);
         Design::from_asc_schedule(preform, &schedule)
     }

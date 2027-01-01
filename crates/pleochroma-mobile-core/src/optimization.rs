@@ -10,20 +10,23 @@ use pleochroma_cut_core::{
     Design, Edit, History, OptimizeResult, SearchHooks, optimize::SearchStage, optimize_design_with,
 };
 use pleochroma_editor::{
-    material_lookup::sized_material_for_optimize,
+    loading::eval_number,
+    material_lookup::design_stone_material,
     optimize_view::{
-        RunPlan, edits_for_relation_session, measure_anchor_hinges, optimize_availability,
+        RunDraft, estimated_movable_tiers, optimize_availability, prepare_optimize_material,
     },
-    solve_policy::design_to_gpu_planes_from_solved,
+    session::edits_for_relation_session,
 };
 use std::{collections::BTreeSet, sync::Arc};
+
+mod ranges;
+pub use ranges::{RangesJob, RangesKey};
 
 pub struct OptimizationJob {
     pub token: OperationToken,
     design: Design,
-    material: GemMaterial,
-    plan: RunPlan,
-    only: Option<BTreeSet<usize>>,
+    custom: Vec<GemMaterial>,
+    draft: RunDraft,
     policy: Arc<ComputePolicy>,
 }
 
@@ -33,6 +36,9 @@ pub struct OptimizationResult {
     pub partial: bool,
     pub previews: Vec<PreparedPreview>,
     pub original_solved: Vec<pleochroma::geometry::meet_solver::SolvedTier>,
+    /// Where the rated material came from when it was not an explicit choice (a material
+    /// guessed from the schedule's refractive index, or a typed index); `None` for a named one.
+    pub material_note: Option<String>,
 }
 
 /// One candidate, prepared on the worker: the design with it applied, that design's solve
@@ -46,18 +52,28 @@ pub type PreparedPreview = Result<
     String,
 >;
 
+/// The number typed into Custom Yield Weight or Custom Tone.
+///
+/// # Errors
+///
+/// "Custom weight/tone must be a number." for a text that is no finite number, a blank one
+/// included.
+pub fn custom_number(text: &str) -> Result<f32, String> {
+    eval_number(text, None)
+        .ok()
+        .map(crate::design_props::narrow)
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| "Custom weight/tone must be a number.".to_owned())
+}
+
 /// The fingerprint of everything an Optimize result depends on.
 ///
 /// # Errors
 ///
 /// A message when the design or the custom materials cannot be encoded.
-pub fn fingerprint(
-    state: &AppState,
-    plan: &RunPlan,
-    only: Option<&BTreeSet<usize>>,
-) -> Result<InputFingerprint, String> {
+pub fn fingerprint(state: &AppState, draft: &RunDraft) -> Result<InputFingerprint, String> {
     let authoring = crate::deep_solve::fingerprint(state)?;
-    let controls = format!("{plan:?}|{only:?}");
+    let controls = format!("{draft:?}");
     let materials =
         serde_json::to_vec(&state.props.custom_materials).map_err(|error| error.to_string())?;
     Ok(InputFingerprint::from_parts([
@@ -71,45 +87,52 @@ pub fn fingerprint(
 impl OptimizationJob {
     /// Captures an immutable job from the current design and starts its operation.
     ///
+    /// Solves nothing: a refusal that needs the solved design comes from [`Self::run`].
+    ///
     /// # Errors
     ///
     /// The availability hint when Optimize cannot run, a message when the selected scope is
     /// empty, or the encoding or material lookup error.
-    pub fn capture(
-        state: &mut AppState,
-        mut plan: RunPlan,
-        only: Option<BTreeSet<usize>>,
-    ) -> Result<Self, String> {
+    pub fn capture(state: &mut AppState, mut draft: RunDraft) -> Result<Self, String> {
         // A design with concave tiers is optimized too: the engine scores every candidate
         // on the stone with its tools (`ScoredStone`, the `*_geom_under` objectives), and
         // only the flat tiers' angles are variables.
-        let (available, hint) = optimize_availability(
-            &state.session.design,
-            plan.config.max_evaluations,
-            plan.options.vary_anchored,
-        );
-        if !available {
-            return Err(hint);
-        }
-        if only.as_ref().is_some_and(BTreeSet::is_empty) {
+        if draft
+            .options
+            .only_tiers
+            .as_ref()
+            .is_some_and(BTreeSet::is_empty)
+        {
             return Err("Select at least one flat tier for selected scope.".into());
         }
-        let inputs = fingerprint(state, &plan, only.as_ref())?;
-        plan.config.max_lanes = 1; // one shared permit, never a second all-core pool
-        plan.options.only_tiers.clone_from(&only);
-        let material = crate::operation_material::source(
+        // Only what needs no hinge is judged here; the worker judges the rest.
+        let movable = estimated_movable_tiers(
             &state.session.design,
-            &state.props.custom_materials,
-        )?;
+            draft.options.vary_anchored,
+            draft.options.only_tiers.as_ref(),
+        );
+        if movable == 0 {
+            let (_, hint) = optimize_availability(
+                &state.session.design,
+                draft.config.max_evaluations,
+                &draft.options,
+            );
+            return Err(hint);
+        }
+        let inputs = fingerprint(state, &draft)?;
+        draft.config.max_lanes = 1; // one shared permit, never a second all-core pool
+        // An unusable material is refused now, with the catalog's sentence; the run rates the
+        // same decision on the solved stone (`prepare_optimize_material`).
+        design_stone_material(&state.session.design, &state.props.custom_materials)
+            .map_err(|problem| problem.sentence())?;
         let token = state
             .operations
             .begin(state.session.current_generation(), inputs);
         Ok(Self {
             token,
             design: state.session.design.clone(),
-            material,
-            plan,
-            only,
+            custom: state.props.custom_materials.clone(),
+            draft,
             policy: state.render.compute_policy(),
         })
     }
@@ -118,10 +141,10 @@ impl OptimizationJob {
     ///
     /// # Errors
     ///
-    /// A message when the search is interrupted before it starts, or when the plain solve or
-    /// the search itself fails.
+    /// A message when the search is interrupted before it starts, when the plain solve or
+    /// the search itself fails, or when nothing can turn once the hinges are measured.
     pub fn run(
-        mut self,
+        self,
         progress: &dyn Fn(usize, SearchStage),
     ) -> Result<OptimizationResult, String> {
         let _permit = self
@@ -133,17 +156,13 @@ impl OptimizationJob {
             .design
             .solve_with(&SolveControl::with_stop(&stop))
             .map_err(|error| error.to_string())?;
-        measure_anchor_hinges(
-            &mut self.plan.options,
-            &self.design,
-            &solved,
-            self.only.as_ref(),
-        );
-        let material = sized_material_for_optimize(
-            self.material,
-            &self.design,
-            &design_to_gpu_planes_from_solved(&self.design, &solved),
-        );
+        let plan = self.draft.prepare(&self.design, Some(&solved))?;
+        let (available, hint) =
+            optimize_availability(&self.design, plan.config.max_evaluations, &plan.options);
+        if !available {
+            return Err(hint);
+        }
+        let material = prepare_optimize_material(&self.design, &solved, &self.custom)?;
         let on_progress = |count, stage| {
             if self.policy.paused() {
                 self.token.request_cancel();
@@ -157,9 +176,9 @@ impl OptimizationJob {
         };
         let result = optimize_design_with(
             &self.design,
-            &material,
-            &self.plan.config,
-            &self.plan.options,
+            &material.gem,
+            &plan.config,
+            &plan.options,
             &hooks,
         )
         .map_err(|error| error.to_string())?;
@@ -205,9 +224,13 @@ impl OptimizationJob {
             partial: self.token.is_cancelled(),
             previews,
             original_solved: solved,
+            material_note: material.source_note,
         })
     }
 }
+
+#[cfg(test)]
+mod plan_tests;
 
 /// The design a candidate would produce, for the preview.
 ///
@@ -266,9 +289,10 @@ pub fn apply(
         return Ok(0);
     }
     let before = state.session.current_generation();
+    let label = pleochroma_cut_core::optimize::optimize_label(changed);
     state
         .session
-        .try_apply_mapped(prepared.2.clone(), Some("Optimize cutting geometry"))
+        .try_apply_mapped(prepared.2.clone(), Some(&label))
         .map_err(|error| error.to_string())?;
     let after = state.session.current_generation();
     if after != before {

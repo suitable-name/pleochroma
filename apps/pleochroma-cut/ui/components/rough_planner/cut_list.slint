@@ -3,12 +3,18 @@ import { LineEdit } from "std-widgets.slint";
 import { RoughPlanModel, RoughCutRow } from "../../models/rough_plan.slint";
 import { KitIcon, KitIcons, KitIconButton, KitButton } from "../kit/kit.slint";
 import { RoughUi } from "state.slint";
-import { WrapText } from "fields.slint";
+import { WrapText } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitMenu, KitMenuItem } from "@pleochroma-kit/components/kit/menu.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { PopupPlace } from "../../models/popup_place.slint";
 
 // A compact number field of a cut row: a short prefix ("A", "Az") and a 28 px field that reports
-// edits directly. The incoming `text` is pushed into the `LineEdit` again on every change: once
-// the user has typed, the `LineEdit` stops following a plain binding, so without this a value
-// pushed from Rust (undo, default setbacks, a shape-worker echo) would not show.
+// edits directly. Once the user has typed, the `LineEdit` stops following a plain binding, so the
+// incoming `text` is pushed into it again by two handlers: `changed text` runs when the text
+// differs from the one pushed before (undo, default setbacks, a shape-worker echo), `changed
+// revision` when the row asks for its text to be shown although it is the same (a typed text that
+// is no number is taken back).
 component CutNum inherits HorizontalLayout {
     in property <string> prefix;
     // The accessible name and the tooltip's subject ("Setback A (mm)").
@@ -16,6 +22,8 @@ component CutNum inherits HorizontalLayout {
     // One plain sentence: what the number means. The tooltip and the accessible description.
     in property <string> hint;
     in property <string> text;
+    // Raised when the field must show `text` again, whatever stands in it.
+    in property <int> revision;
     in property <bool> editable: true;
     // The field of a cut that was just added takes the keyboard focus when it appears, so the
     // default value can be typed over at once.
@@ -51,6 +59,11 @@ component CutNum inherits HorizontalLayout {
         root.dirty = false;
     }
 
+    changed revision => {
+        field.text = root.text;
+        root.dirty = false;
+    }
+
     Text {
         text: root.prefix;
         font-size: 11px;
@@ -61,7 +74,6 @@ component CutNum inherits HorizontalLayout {
     Rectangle {
         horizontal-stretch: 1;
         height: 28px;
-        if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
         field := LineEdit {
             x: 0px;
             y: 0px;
@@ -91,6 +103,7 @@ component CutNum inherits HorizontalLayout {
                 }
             }
         }
+        if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     }
 }
 
@@ -111,7 +124,7 @@ component CutRowItem inherits Rectangle {
     function select_row() {
         if RoughPlanModel.selected_cut != root.index {
             RoughPlanModel.selected_cut = root.index;
-            RoughPlanModel.cut_selected(root.index);
+            RoughPlanModel.cut_selected();
         }
     }
 
@@ -192,23 +205,56 @@ component CutRowItem inherits Rectangle {
                         size: 14px;
                         ink: Theme.text-muted;
                     }
-                    if root.cut.kind != 2: name_touch := TouchArea {
-                        enabled: !RoughPlanModel.running;
-                        mouse-cursor: pointer;
-                        accessible-role: AccessibleRole.button;
+                    if root.cut.kind != 2: name_button := Rectangle {
+                        border-radius: 4px;
+                        border-width: press.held ? 2px : 0px;
+                        border-color: Theme.accent-cyan-hover;
+                        accessible-role: button;
                         accessible-label: root.cut.kind == 0 ? "Edge of the Cut" : "Corner of the Cut";
-                        accessible-description: root.cut.kind == 0 ? "Which edge of the block this cut takes off." : "Which corner of the block this cut takes off.";
-                        clicked => {
+                        accessible-description: press.said;
+                        accessible-enabled: !RoughPlanModel.running;
+                        accessible-action-default => {
+                            if !RoughPlanModel.running {
+                                name_button.open();
+                            }
+                        }
+                        function open() {
                             RoughPlanModel.selected_cut = root.index;
-                            RoughUi.menu_kind = 5;
-                            RoughUi.menu_row = root.index;
-                            RoughUi.menu_group = -1;
-                            RoughUi.menu_right = false;
-                            RoughUi.menu_x = self.absolute-position.x;
-                            RoughUi.menu_y = self.absolute-position.y + self.height + 4px;
+                            RoughUi.menu_cut = root.index;
+                            menu.show();
+                        }
+                        menu := PopupWindow {
+                            x: 0px;
+                            width: 220px;
+                            close-policy: close-on-click-outside;
+                            y: PopupPlace.offset_y(name_button.absolute-position.y, name_button.height, self.height, 4px);
+                            height: PopupPlace.fit_height(name_button.absolute-position.y, name_button.height, entries.wanted_height, 4px);
+
+                            entries := KitMenu {
+                                title: root.cut.kind == 0 ? "Edge of the Cut" : "Corner of the Cut";
+                                close => { menu.close(); }
+
+                                for name[i] in root.cut.kind == 0 ? RoughPlanModel.edge_options : RoughPlanModel.corner_options: KitMenuItem {
+                                    text: name;
+                                    checkable: true;
+                                    checked: i == root.cut.face_index;
+                                    hint: root.cut.kind == 0 ? "Move this cut to this edge." : "Move this cut to this corner.";
+                                    activated => {
+                                        let at = i;
+                                        menu.close();
+                                        RoughPlanModel.cut_faces_changed(RoughUi.menu_cut, at);
+                                    }
+                                }
+                            }
+                        }
+                        press := KitPress {
+                            enabled: !RoughPlanModel.running;
+                            opens: true;
+                            hint: root.name_tip;
+                            reason: "Not while a plan is running.";
+                            pressed => { name_button.open(); }
                         }
                     }
-                    if root.cut.kind != 2: Tooltip { text: @markdown("\{root.name_tip}"); }
                 }
                 if root.cut.removed_text != "": Rectangle {
                     height: 15px;
@@ -250,6 +296,7 @@ component CutRowItem inherits Rectangle {
                 autofocus: RoughPlanModel.focus_cut_row == root.index;
                 autofocused => { root.reveal_pending = true; }
                 text: root.cut.a;
+                revision: root.cut.revision;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 0, t); }
                 committed => { RoughPlanModel.cut_field_committed(root.index); }
@@ -260,6 +307,7 @@ component CutRowItem inherits Rectangle {
                 label: "Setback B (mm)";
                 hint: "How far from the edge or corner the cut starts, along the second side, in millimeters.";
                 text: root.cut.b;
+                revision: root.cut.revision;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 1, t); }
                 committed => { RoughPlanModel.cut_field_committed(root.index); }
@@ -283,6 +331,7 @@ component CutRowItem inherits Rectangle {
                 autofocus: RoughPlanModel.focus_cut_row == root.index;
                 autofocused => { root.reveal_pending = true; }
                 text: root.cut.a;
+                revision: root.cut.revision;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 0, t); }
                 committed => { RoughPlanModel.cut_field_committed(root.index); }
@@ -293,6 +342,7 @@ component CutRowItem inherits Rectangle {
                 label: "Setback B (mm)";
                 hint: "How far from the edge or corner the cut starts, along the second side, in millimeters.";
                 text: root.cut.b;
+                revision: root.cut.revision;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 1, t); }
                 committed => { RoughPlanModel.cut_field_committed(root.index); }
@@ -303,6 +353,7 @@ component CutRowItem inherits Rectangle {
                 label: "Setback C (mm)";
                 hint: "How far from the corner the cut starts, along the third side, in millimeters.";
                 text: root.cut.c;
+                revision: root.cut.revision;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 2, t); }
                 committed => { RoughPlanModel.cut_field_committed(root.index); }
@@ -322,10 +373,11 @@ component CutRowItem inherits Rectangle {
             CutNum {
                 prefix: "Az";
                 label: "Azimuth (\u{00B0})";
-                hint: "The compass direction the face looks toward, in degrees around the vertical axis. A vertical face ignores it.";
+                hint: "The compass direction the face looks toward, in degrees around the vertical axis. It turns a vertical face (elevation 0) around the rough and makes no difference to a flat top (elevation 90), which looks straight up.";
                 autofocus: RoughPlanModel.focus_cut_row == root.index;
                 autofocused => { root.reveal_pending = true; }
                 text: root.cut.azimuth;
+                revision: root.cut.revision;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 3, t); }
                 committed => { RoughPlanModel.cut_field_committed(root.index); }
@@ -336,6 +388,7 @@ component CutRowItem inherits Rectangle {
                 label: "Elevation (\u{00B0})";
                 hint: "How steeply the face tilts, in degrees: 0 is a vertical face, 90 a flat top.";
                 text: root.cut.elevation;
+                revision: root.cut.revision;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 4, t); }
                 committed => { RoughPlanModel.cut_field_committed(root.index); }
@@ -346,6 +399,7 @@ component CutRowItem inherits Rectangle {
                 label: "Depth (mm)";
                 hint: "How deep the face cuts into the rough, in millimeters.";
                 text: root.cut.depth;
+                revision: root.cut.revision;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 5, t); }
                 committed => { RoughPlanModel.cut_field_committed(root.index); }
@@ -353,7 +407,7 @@ component CutRowItem inherits Rectangle {
             }
         }
 
-        // A note on the cut itself (a vertical face ignores its azimuth)
+        // A note on the cut itself (a face that looks straight up ignores its azimuth)
         if root.cut.hint != "": WrapText {
             text: root.cut.hint;
             font_size: 11px;
@@ -387,7 +441,7 @@ export component CutList inherits VerticalLayout {
         is_selected: RoughPlanModel.selected_cut == index;
         selected => {
             RoughPlanModel.selected_cut = index;
-            RoughPlanModel.cut_selected(index);
+            RoughPlanModel.cut_selected();
         }
         remove => { RoughPlanModel.remove_cut(index); }
         revealed(row_y, row_height) => { root.reveal_row(row_y, row_height); }
@@ -448,7 +502,7 @@ export component CutList inherits VerticalLayout {
             active: RoughPlanModel.face_from_view_armed;
             hint: RoughPlanModel.running ? "Not while a plan is running."
                 : (RoughPlanModel.view_mode != 0 && !RoughPlanModel.face_from_view_armed
-                    ? "Show the Rough view first: a face is picked on the rough, not on a result."
+                    ? "Show the Rough view first: a face is picked on the rough, not on a layout."
                     : (RoughPlanModel.face_from_view_armed
                         ? "Stop picking a face in the view. Escape does the same."
                         : "Then click a face of the rough in the 3D view to add a cut along it."));
@@ -458,6 +512,7 @@ export component CutList inherits VerticalLayout {
                 && (RoughPlanModel.view_mode == 0 || RoughPlanModel.face_from_view_armed);
             clicked => {
                 RoughPlanModel.face_from_view_armed = !RoughPlanModel.face_from_view_armed;
+                RoughPlanModel.view_toggles_changed();
             }
         }
     }

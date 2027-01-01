@@ -94,6 +94,8 @@ fn a_start_of_the_wrong_length_or_kind_is_ignored() {
     }
 }
 
+/// A fit started from the converged solution of the base geometry (the refinement's inner
+/// fit) takes fewer iterations than the cold multi-start and reaches the same objective.
 #[test]
 fn a_converged_warm_start_is_used_and_is_much_cheaper() {
     let fixture = small_fixture(0.15);
@@ -109,7 +111,7 @@ fn a_converged_warm_start_is_used_and_is_much_cheaper() {
         cold_fit.iterations
     );
     assert!(
-        warm_fit.cost <= cold_fit.cost + 1e-6 * cold_fit.cost.abs().max(1.0),
+        warm_fit.cost <= 1e-6f64.mul_add(cold_fit.cost.abs().max(1.0), cold_fit.cost),
         "warm objective {} above the cold one {}",
         warm_fit.cost,
         cold_fit.cost
@@ -147,6 +149,56 @@ fn a_warm_start_that_did_not_converge_never_gives_a_worse_fit() {
         fitting.windows(2).all(|pair| pair[0] <= pair[1]),
         "the progress went backwards: {fitting:?}"
     );
+}
+
+/// The final fit of `fit_colour` starts from the solution of the roughness search instead
+/// of repeating the whole multi-start. A warm final fit is one start (`seed_costs` has one entry)
+/// or, when it did not converge, a counted fallback to the cold check; the cold final fit (the
+/// cold start, switched on through the test seam) runs every seed.
+#[test]
+fn the_final_fit_starts_from_the_roughness_search_solution() {
+    use super::super::{FitInputs, RoughnessSearch, fit_colour, seam};
+    use crate::rough_plan::colour_fit::{
+        forward::SurfaceMap,
+        test_timing::{RigScene, smooth_truth, synthetic_photos},
+    };
+    let scene = RigScene::new(24, 32, 0);
+    let records = scene.trace(&SurfaceMap::frosted(0.3), None);
+    let photos = synthetic_photos(&records, &*smooth_truth(1));
+    let config = FitConfig {
+        preferred_model: Some(ModelKind::SmoothBasis),
+        roughness: Some(RoughnessSearch {
+            evaluations: 2,
+            ..RoughnessSearch::default()
+        }),
+        ..warm_config()
+    };
+    let surfaces = SurfaceMap::polished();
+    let frosted: &(dyn Fn(f32) -> SurfaceMap + Sync) = &SurfaceMap::frosted;
+    let inputs = FitInputs {
+        forward: scene.input(&surfaces, None),
+        observed: &photos,
+        config: &config,
+        surfaces_for_roughness: Some(frosted),
+    };
+    let run = |cold: bool| {
+        seam::set_cold_final_fit(cold);
+        let _ = seam::take_counters();
+        let fit = fit_colour(&inputs, &AtomicBool::new(false), &mut |_| {}).expect("the fit runs");
+        seam::set_cold_final_fit(false);
+        (fit, seam::take_counters())
+    };
+    let (warm, warm_counters) = run(false);
+    let (cold, cold_counters) = run(true);
+    assert!(
+        warm.chosen_fit().seed_costs.len() == 1 || warm_counters.fallbacks >= 1,
+        "the final fit did not start from the search's solution"
+    );
+    assert_eq!(
+        cold_counters.fallbacks, 0,
+        "a cold final fit has no warm attempt"
+    );
+    assert_eq!(cold.chosen_fit().seed_costs.len(), config.seeds);
 }
 
 #[test]

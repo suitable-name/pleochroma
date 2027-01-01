@@ -181,7 +181,7 @@ impl Service {
         Ok(service)
     }
 
-    pub(super) fn client(&self) -> &Client {
+    pub(super) const fn client(&self) -> &Client {
         self.client
             .as_ref()
             .expect("client exists until owner shutdown")

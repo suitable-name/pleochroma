@@ -50,14 +50,18 @@ fn bragg_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx >= arrayLength(&bragg_cases)) {
         return;
     }
-    let c = bragg_cases[idx];
+    let header = bragg_cases[idx].header;
+    let origin = bragg_cases[idx].origin;
+    let haze = bragg_cases[idx].haze;
+    let dir4 = bragg_cases[idx].dir;
     let st = bragg_structure(
-        c.header.x, c.row0, c.row1, c.row2, c.header.w, c.lattice0, c.lattice1, c.lattice2,
+        header.x, bragg_cases[idx].row0, bragg_cases[idx].row1, bragg_cases[idx].row2, header.w,
+        bragg_cases[idx].lattice0, bragg_cases[idx].lattice1, bragg_cases[idx].lattice2,
     );
     let base = idx * 83u;
-    let dir = c.dir.xyz;
+    let dir = dir4.xyz;
 
-    let dom = bragg_domain_at(st, c.p.xyz);
+    let dom = bragg_domain_at(st, bragg_cases[idx].p.xyz);
     bragg_out[base] = select(0.0, 1.0, dom.on);
     bragg_out[base + 1u] = dom.lambda_b0;
     bragg_out[base + 2u] = dom.normal.x;
@@ -65,12 +69,15 @@ fn bragg_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     bragg_out[base + 4u] = dom.normal.z;
     let cos_theta = abs(dot(dir, dom.normal));
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        bragg_out[base + 5u + k] = bragg_sigma(st, dom, cos_theta, c.lambdas[k]);
+        RAY_LAMBDAS[k] = bragg_cases[idx].lambdas[k];
+    }
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        bragg_out[base + 5u + k] = bragg_sigma(st, dom, cos_theta, RAY_LAMBDAS[k]);
     }
 
-    let lam_lo = vec4<f32>(c.lambdas[0], c.lambdas[1], c.lambdas[2], c.lambdas[3]);
-    let lam_hi = vec4<f32>(c.lambdas[4], c.lambdas[5], c.lambdas[6], c.lambdas[7]);
-    let tr = bragg_track_hero(st, c.origin.xyz, dir, c.dir.w, lam_lo, lam_hi, c.header.y, c.header.z);
+    let lam_lo = vec4<f32>(RAY_LAMBDAS[0], RAY_LAMBDAS[1], RAY_LAMBDAS[2], RAY_LAMBDAS[3]);
+    let lam_hi = vec4<f32>(RAY_LAMBDAS[4], RAY_LAMBDAS[5], RAY_LAMBDAS[6], RAY_LAMBDAS[7]);
+    let tr = bragg_track_hero(st, origin.xyz, dir, dir4.w, lam_lo, lam_hi, header.y, header.z);
     bragg_out[base + 13u] = f32(tr.reflect);
     bragg_out[base + 14u] = tr.t_model;
     bragg_out[base + 15u] = tr.normal.x;
@@ -80,22 +87,24 @@ fn bragg_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         bragg_out[base + 18u + k] = bragg_channel_weight(tr, k);
     }
 
-    let mirrored = bragg_reflect_dir(dir, dom.normal, st.mosaic, c.header.y, c.header.z);
+    let mirrored = bragg_reflect_dir(dir, dom.normal, st.mosaic, header.y, header.z);
     bragg_out[base + 26u] = mirrored.x;
     bragg_out[base + 27u] = mirrored.y;
     bragg_out[base + 28u] = mirrored.z;
 
     let zero4 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     let m = OrientedMedium(
-        0u, c.haze.x, c.haze.y, c.haze.z,
+        0u, haze.x, haze.y, haze.z,
         zero4, zero4, zero4, zero4,
         zero4, zero4, zero4, zero4,
     );
-    var stokes: array<vec4<f32>, 8> = c.stokes_in;
-    var path_pdf: array<f32, 8> = c.path_pdf_in;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        RAY_STOKES[k] = bragg_cases[idx].stokes_in[k];
+        RAY_PATH_PDF[k] = bragg_cases[idx].path_pdf_in[k];
+        SEG_ALPHAS[k] = bragg_cases[idx].alphas[k];
+    }
     let r = maybe_scatter_oriented_bragg(
-        m, st, c.lambdas, c.alphas, c.origin.xyz, dir, c.origin.w, c.header.y, c.header.z,
-        &stokes, &path_pdf,
+        m, st, origin.xyz, dir, origin.w, header.y, header.z,
     );
     bragg_out[base + 29u] = f32(r.scattered);
     bragg_out[base + 30u] = f32(r.bragg);
@@ -104,17 +113,23 @@ fn bragg_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     bragg_out[base + 33u] = r.new_dir.y;
     bragg_out[base + 34u] = r.new_dir.z;
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        bragg_out[base + 35u + k * 4u + 0u] = stokes[k].x;
-        bragg_out[base + 35u + k * 4u + 1u] = stokes[k].y;
-        bragg_out[base + 35u + k * 4u + 2u] = stokes[k].z;
-        bragg_out[base + 35u + k * 4u + 3u] = stokes[k].w;
+        bragg_out[base + 35u + k * 4u + 0u] = RAY_STOKES[k].x;
+        bragg_out[base + 35u + k * 4u + 1u] = RAY_STOKES[k].y;
+        bragg_out[base + 35u + k * 4u + 2u] = RAY_STOKES[k].z;
+        bragg_out[base + 35u + k * 4u + 3u] = RAY_STOKES[k].w;
     }
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        bragg_out[base + 67u + k] = path_pdf[k];
+        bragg_out[base + 67u + k] = RAY_PATH_PDF[k];
     }
 
-    let depth_lo = vec4<f32>(c.depth_in[0], c.depth_in[1], c.depth_in[2], c.depth_in[3]);
-    let depth_hi = vec4<f32>(c.depth_in[4], c.depth_in[5], c.depth_in[6], c.depth_in[7]);
+    let depth_lo = vec4<f32>(
+        bragg_cases[idx].depth_in[0], bragg_cases[idx].depth_in[1],
+        bragg_cases[idx].depth_in[2], bragg_cases[idx].depth_in[3],
+    );
+    let depth_hi = vec4<f32>(
+        bragg_cases[idx].depth_in[4], bragg_cases[idx].depth_in[5],
+        bragg_cases[idx].depth_in[6], bragg_cases[idx].depth_in[7],
+    );
     let zw = bragg_reflect_weights4(depth_lo, depth_hi, tr);
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
         bragg_out[base + 75u + k] = bragg_channel_weight(zw, k);

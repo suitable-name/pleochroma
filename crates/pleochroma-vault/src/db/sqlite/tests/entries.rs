@@ -2,6 +2,7 @@
 //! rewrite, delete cascade, and the `ignored` flag.
 
 use super::{super::*, fixtures::temp_db_path};
+use crate::model::field_set::FieldSet;
 
 // ---- Organize: rename_diagram_entry / delete_diagram_entry --------------------
 
@@ -21,8 +22,6 @@ fn rename_diagram_entry_updates_the_title() {
     let full = db.get_diagram_full(id).unwrap().unwrap();
     // Trimmed, per `rename_diagram_entry`'s doc comment.
     assert_eq!(full.title, "New Title");
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// An edit of a design that does not exist fails with the typed [`EntryNotFound`], which a
@@ -62,8 +61,6 @@ fn rename_diagram_entry_rejects_blank_titles_and_unknown_ids() {
     // The blank-title attempt must not have touched the existing row.
     let full = db.get_diagram_full(id).unwrap().unwrap();
     assert_eq!(full.title, "Keep Me");
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Reads `diagram_entries.updated_at` directly -- shared by the
@@ -196,8 +193,6 @@ fn update_diagram_entry_url_changes_only_the_url_and_bumps_updated_at() {
     // from elsewhere) -- a "Save As..." file-name change must not touch either.
     assert_eq!(full.title, "Save round trip");
     assert_eq!(full.design_id.as_deref(), Some("keep-me"));
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -208,8 +203,6 @@ fn update_diagram_entry_url_rejects_an_unknown_entry_id() {
         db.update_diagram_entry_url(999_999, "local://nope.asc")
             .is_err()
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -256,8 +249,6 @@ fn delete_diagram_entry_cascades_to_detail_angles_and_files() {
         .unwrap();
     assert_eq!(remaining_angles, 0);
     assert_eq!(remaining_files, 0);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// `save_design` commits the entry and its detail row together. Two separate writes would
@@ -289,8 +280,6 @@ fn save_design_saves_entry_and_detail_together() {
         .expect("a detail row must exist immediately after save_design");
     assert_eq!(full.shape.as_deref(), Some("Round"));
     assert_eq!(full.refractive_index.as_deref(), Some("1.76"));
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// When the detail insert fails, the entry insert made earlier in the same call must
@@ -345,8 +334,6 @@ fn save_design_rolls_back_the_entry_when_the_detail_insert_fails() {
             .unwrap()
             .is_none()
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A second `save_design` for the same `url` must behave like `save_diagram_entry`'s
@@ -397,8 +384,6 @@ fn save_design_upserts_the_same_entry_on_a_repeated_url() {
         .query_row("SELECT COUNT(*) FROM diagram_entries", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 1);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -406,7 +391,54 @@ fn delete_diagram_entry_rejects_unknown_ids() {
     let path = temp_db_path("delete_errors");
     let db = Database::new(Some(path.to_str().unwrap())).expect("create migrated db");
     assert!(db.delete_diagram_entry(123_456).is_err());
-    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_delete_on_the_callers_transaction_is_undone_with_it() {
+    use crate::model::mirror::MirrorState;
+
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let store = |url: &str| {
+        let entry = FacetingDiagramEntry {
+            title: url.to_string(),
+            url: url.to_string(),
+            design_id: String::new(),
+        };
+        db.save_diagram_entry(&entry, "local-import").unwrap()
+    };
+    let mirrored = store("https://example.test/mirrored");
+    let plain = store("local://plain.asc");
+    let state = MirrorState {
+        url: "https://example.test/mirrored".to_string(),
+        source_id: "worker".to_string(),
+        summary_version: [1u8; 32],
+        design_version: [2u8; 32],
+        deleted_locally: false,
+    };
+    db.upsert_mirror_state(&state).unwrap();
+
+    let tx = db.conn.unchecked_transaction().unwrap();
+    Database::delete_diagram_entry_conn(&tx, mirrored).unwrap();
+    tx.rollback().unwrap();
+    assert!(db.get_diagram_full(mirrored).unwrap().is_some());
+    assert_eq!(db.get_mirror_state(&state.url).unwrap(), Some(state.clone()));
+
+    let tx = db.conn.unchecked_transaction().unwrap();
+    Database::delete_diagram_entry_conn(&tx, plain).unwrap();
+    tx.commit().unwrap();
+    assert!(db.get_diagram_full(plain).unwrap().is_none());
+    let states: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM library_mirror_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(states, 1);
+    assert_eq!(db.get_mirror_state(&state.url).unwrap(), Some(state));
+
+    let error = Database::delete_diagram_entry_conn(&db.conn, 999).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<EntryNotFound>(),
+        Some(&EntryNotFound { entry_id: 999 })
+    );
 }
 
 #[test]
@@ -457,8 +489,6 @@ fn set_diagram_ignored_toggles_the_flag_and_rejects_unknown_ids() {
     assert!(!ignored);
 
     assert!(db.set_diagram_ignored(entry_id + 999, true).is_err());
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -488,8 +518,6 @@ fn diagram_entry_id_for_url_finds_an_existing_row_and_none_for_an_unknown_one() 
             .unwrap(),
         Some(entry_id)
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// `save_diagram_entry` is a url-keyed UPSERT: a DIFFERENT design saved under a taken url
@@ -569,4 +597,131 @@ fn rename_and_update_metadata_is_all_or_nothing() {
     let full = db.get_diagram_full(id).unwrap().unwrap();
     assert_eq!(full.title, "After");
     assert_eq!(full.refractive_index.as_deref(), Some("1.76"));
+}
+
+// ---- Writes on a caller's transaction say whether they changed something --------
+
+/// One entry without a detail row, with a stale stamp.
+fn stale_entry(db: &Database, url: &str) -> i64 {
+    let id = db
+        .save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: "Before".to_string(),
+                url: url.to_string(),
+                design_id: String::new(),
+            },
+            "local-import",
+        )
+        .unwrap();
+    force_stale_updated_at(db, id);
+    id
+}
+
+fn hand_edits(db: &Database, id: i64) -> i64 {
+    db.conn
+        .query_row(
+            "SELECT hand_edits FROM diagram_entries WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_title_edit_tells_missing_from_unchanged() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let id = stale_entry(&db, "local://title.asc");
+
+    assert!(Database::rename_diagram_entry_conn(&db.conn, id, "Other").unwrap());
+    assert_eq!(hand_edits(&db, id), FieldSet::TITLE.to_stored());
+    assert!(read_updated_at(&db, id).is_some_and(|stamp| stamp > 0));
+
+    force_stale_updated_at(&db, id);
+    let marked = hand_edits(&db, id);
+    assert!(!Database::rename_diagram_entry_conn(&db.conn, id, " Other ").unwrap());
+    assert_eq!(hand_edits(&db, id), marked);
+    assert_eq!(read_updated_at(&db, id), Some(0));
+
+    let missing = Database::rename_diagram_entry_conn(&db.conn, 999, "Other").unwrap_err();
+    assert!(missing.downcast_ref::<EntryNotFound>().is_some());
+    let blank = Database::rename_diagram_entry_conn(&db.conn, id, "   ").unwrap_err();
+    assert_eq!(blank.to_string(), "Title cannot be empty.");
+}
+
+#[test]
+fn a_shape_edit_marks_the_shape_only_when_it_changes() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let id = stale_entry(&db, "local://shape.asc");
+    db.save_diagram_detail(&FacetingDiagramDetail::default(), id)
+        .unwrap();
+    let stored = |id: i64| -> Option<String> {
+        db.conn
+            .query_row(
+                "SELECT shape FROM diagram_details WHERE entry_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    for (before, after, changed) in [
+        (Some("Oval"), Some("Oval"), false),
+        (Some("Oval"), Some("Pear"), true),
+        (Some("Pear"), Some("  "), true),
+        (None, None, false),
+        (None, Some(""), false),
+        (Some(""), None, false),
+    ] {
+        db.conn
+            .execute(
+                "UPDATE diagram_details SET shape = ?1 WHERE entry_id = ?2",
+                params![before, id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE diagram_entries SET updated_at = 0, hand_edits = 0 WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        let case = format!("{before:?} -> {after:?}");
+        let answer = Database::set_diagram_shape_conn(&db.conn, id, after).unwrap();
+        assert_eq!(answer, changed, "{case}");
+        let marked = if changed {
+            FieldSet::SHAPE.to_stored()
+        } else {
+            0
+        };
+        assert_eq!(hand_edits(&db, id), marked, "{case}");
+        assert_eq!(
+            read_updated_at(&db, id).is_some_and(|stamp| stamp > 0),
+            changed,
+            "{case}"
+        );
+        if changed {
+            let wanted = after.map(str::trim).filter(|shape| !shape.is_empty());
+            assert_eq!(stored(id).as_deref(), wanted, "{case}");
+        }
+    }
+
+    let bare = stale_entry(&db, "local://bare.asc");
+    let error = Database::set_diagram_shape_conn(&db.conn, bare, Some("Oval")).unwrap_err();
+    assert!(error.downcast_ref::<DetailRowNotFound>().is_some());
+}
+
+#[test]
+fn marks_on_a_transaction_say_whether_they_changed_something() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let id = stale_entry(&db, "local://marks.asc");
+
+    for (wanted, changed) in [(true, true), (true, false), (false, true)] {
+        let ignored = Database::set_diagram_ignored_conn(&db.conn, id, wanted).unwrap();
+        assert_eq!(ignored, changed, "ignored {wanted}");
+        let excluded = Database::set_planner_excluded_conn(&db.conn, id, wanted).unwrap();
+        assert_eq!(excluded, changed, "excluded {wanted}");
+    }
+    let missing = Database::set_diagram_ignored_conn(&db.conn, 999, true).unwrap_err();
+    assert!(missing.downcast_ref::<EntryNotFound>().is_some());
+    assert!(Database::set_planner_excluded_conn(&db.conn, 999, true).is_err());
+    assert!(!Database::set_planner_excluded_conn(&db.conn, 999, false).unwrap());
+    assert_eq!(read_updated_at(&db, id), Some(0));
 }

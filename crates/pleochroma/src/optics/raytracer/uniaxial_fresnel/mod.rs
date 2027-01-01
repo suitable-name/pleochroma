@@ -14,9 +14,9 @@
 //! Matter 3 (1991) 6121-6133 ("Reflection and refraction by uniaxial crystals"),
 //! cross-checked against Yeh, J. Opt. Soc. Am. 69 (1979) 742 and Yeh, "Optical Waves in
 //! Layered Media" (1988) ch. 9 -- both derive the same boundary-matched amplitudes for
-//! a uniaxial half-space; this module solves the identical 4-equation boundary system
-//! Lekner's `r_ss, r_sp, r_ps, r_pp, t_so, t_se, t_po, t_pe` name (reduced to a complex 2x2 by
-//! eliminating the isotropic side's two amplitudes), via the SAME
+//! a uniaxial half-space; this module solves the same 4-equation boundary system for the
+//! amplitudes Lekner names `r_ss, r_sp, r_ps, r_pp, t_so, t_se, t_po, t_pe`, reduced to a
+//! complex 2x2 by eliminating the isotropic side's two amplitudes, via the SAME
 //! closed-form uniaxial dispersion relation (not a general numerical Berreman 4x4
 //! eigenvalue solve -- the ordinary root is a plain square root, the extraordinary root
 //! solves an explicit quadratic, both closed-form; see `frame::uniaxial_q_roots`).
@@ -36,7 +36,8 @@
 //!   - `zhat = -normal` (forward propagation direction, incidence medium -> far medium)
 //!   - `that` = the in-plane (tangential) component of `k_hat`, i.e. the propagation
 //!     azimuth
-//!   - `s_axis = k_hat.cross(normal).normalize()` -- IDENTICAL to
+//!   - `s_axis` is the normalized `k_hat.cross(normal)`, with a fixed transverse axis
+//!     at the pole. This is the same reference axis as
 //!     `rotate_stokes_to_plane_of_incidence`'s `current_plane_normal` (see
 //!     `absorption::rotate_stokes_to_plane_of_incidence`'s doc comment), so a caller's
 //!     already-`current_plane_normal`-referenced Stokes vector needs no extra rotation
@@ -55,8 +56,9 @@
 //!
 //! ## Wiring
 //!
-//! - **Entry** (`entry_incidence_frame`, `entry_solve_pair_with_incidence`): used by
-//!   `refraction::apply_uniaxial_entry_bounce`. `entry_solve_pair` is the form the tests and
+//! - **Entry** (`entry_incidence_frame`, `entry_solve_pair_with_incidence`): used by the
+//!   test-only oracle in `refraction::uniaxial_entry::oracle`.
+//!   `entry_solve_pair` is the form the tests and
 //!   the GPU check call.
 //! - **Internal reflection and exit transmission** (`internal_solve`): used by
 //!   `refraction::apply_tir_bounce` (hero-forced TIR) and by
@@ -64,7 +66,7 @@
 //!   path in `apply_partial_fresnel_bounce` serves isotropic and biaxial materials and the
 //!   degenerate wave normal parallel to the optic axis.
 //! - **o<->e re-coupling** (`apply_internal_mode_coupling` in `transport::bounce`): takes the
-//!   Poynting-weighted `R_o/(R_o+R_e)` split from the same `internal_solve` result. A
+//!   Poynting-weighted share `R_o/(R_o+R_e)` of the same `internal_solve` result. A
 //!   polarization projection remains the fallback for biaxial materials.
 //! - **Performance**: `EntryIncidenceFrame` shares the incidence-side data, which does not
 //!   depend on `n_o(lambda)`/`n_e(lambda)`, across the hero channels of one bounce.
@@ -72,7 +74,7 @@
 //!   `apply_uniaxial_internal_bounce` reuses the hero channel's `internal_solve` result.
 //! - **WGSL mirror**: `renderer/shaders/transport_physics/06_uniaxial_fullwave_complex.wgsl`
 //!   and `07_uniaxial_fullwave_solve.wgsl` port this module op for op. GPU parity is checked
-//!   by `renderer::gpu::transport_check::p2_uniaxial_fresnel`.
+//!   by `renderer::gpu::transport_check::uniaxial_fresnel`.
 //!
 //! The module is split by seam: [`complex`] holds the `Cplx` arithmetic, [`frame`] the
 //! incidence frame, the closed-form mode fields in interface-frame coordinates and the Poynting
@@ -84,15 +86,21 @@
 // module trips clippy's `redundant_pub_crate`. `linalg` holds only `pub(super)` items, so
 // it stays private.
 pub mod complex;
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub mod entry;
 pub mod frame;
 pub mod internal;
 mod linalg;
+#[cfg(test)]
 pub mod mueller;
+#[cfg(test)]
+pub(crate) mod pole_tests;
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_docs;
 
 // complex.rs
 // Used only by the GPU twin checks (`renderer::gpu::transport_check`) and tests.
@@ -107,12 +115,16 @@ pub(crate) use frame::UniaxialFrame;
 pub(crate) use entry::EntryPolarizationSolution;
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use entry::entry_solve_pair;
+#[cfg(test)]
 pub(crate) use entry::{
     EntryIncidenceFrame, entry_incidence_frame, entry_solve_pair_with_incidence,
 };
 
 // internal.rs
-pub(crate) use internal::{InternalPolarizationSolution, internal_solve};
+#[cfg(any(test, feature = "gpu-self-test"))]
+pub(crate) use internal::InternalPolarizationSolution;
+pub(crate) use internal::internal_solve;
 
 // mueller.rs
+#[cfg(test)]
 pub(crate) use mueller::{azimuth2_in_frame, jones_to_mueller, mode_power};

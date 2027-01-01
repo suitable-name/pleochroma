@@ -3,26 +3,18 @@
 //! A step proposes one action. [`EnvCore::step_scaled`] tries it at a short list of scales
 //! (`DEFAULT_LINE_SEARCH`: the action itself, then half and a quarter of it) and keeps the
 //! first candidate that is a valid stone, passes both gates and scores strictly lower; the
-//! rest of the list is never computed. Every search is sequential, including the staged and
-//! "adaptive" ones: a speculative smaller scale costs projections on the CPU that bounds
-//! training throughput and is discarded whenever a larger scale is accepted. The policy
-//! supplies a direction: how far to go along it is found by the environment, whose
-//! acceptance gate is quantised (a score only moves in whole ray counts) and would
-//! otherwise reject any move too small to cross a quantum.
+//! rest of the list is never computed. Both direct and staged searches evaluate one scale
+//! at a time. The environment finds how far to go in the direction supplied by the
+//! policy. A move must cross a whole-ray score quantum to pass the acceptance gate.
 //!
 //! [`EnvCore::try_candidate`] is the one place a candidate is built, scored and judged. The
 //! step, the teacher's oracle probe and the tests all go through it, so they cannot disagree
 //! about what an acceptable candidate is.
 
-#![allow(
-    clippy::redundant_pub_crate,
-    reason = "crate-private helper module: `pub(crate)` documents the intended reach of each item"
-)]
-
 use super::{
     action::ContinuousTierAction,
     common::{CoreStep, DesignEval, EnvCore, apply_action, girdle_ratio, shape_drift_pct},
-    reward::StepFlags,
+    reward::ProposalOutcome,
     traits::{StepInfo, StepRejection},
 };
 use pleochroma_cut_core::{Design, ObjectiveComponents};
@@ -39,11 +31,18 @@ pub(super) use work::CandidateWork;
 /// A scale that is NaN, infinite, zero or negative is skipped. The list may come out empty;
 /// [`EnvCore::step_scaled`] then falls back to the unit scale, the teacher's oracle takes it
 /// as "no oracle step".
-pub(crate) fn usable_scales(scales: &[f64]) -> impl Iterator<Item = f64> + '_ {
+pub(super) fn usable_scales(scales: &[f64]) -> impl Iterator<Item = f64> + '_ {
     scales
         .iter()
         .copied()
         .filter(|scale| scale.is_finite() && *scale > 0.0)
+}
+
+/// Maximum scales visited by a policy step. Invalid scales are skipped, and an
+/// empty usable list falls back to one unit-scale attempt.
+#[must_use]
+pub fn policy_scale_attempt_limit(scales: &[f64]) -> usize {
+    usable_scales(scales).count().max(1)
 }
 
 /// `action` with every delta multiplied by `scale` (the step limit clips afterwards, in
@@ -59,25 +58,25 @@ pub(super) fn scaled(action: &ContinuousTierAction, scale: f64) -> ContinuousTie
 }
 
 /// What trying one candidate produced.
-pub(crate) struct CandidateOutcome {
+pub(super) struct CandidateOutcome {
     /// Why the candidate does not replace the current design; `None` when it does (a valid
     /// stone that passes both gates and scores strictly lower).
-    pub(crate) rejection: Option<StepRejection>,
+    pub(super) rejection: Option<StepRejection>,
     /// The candidate design and its measurements, whenever it solved, closed and scored
     /// finitely (whatever the gates and the acceptance decided).
-    pub(crate) scored: Option<(Design, DesignEval)>,
+    pub(super) scored: Option<(Design, DesignEval)>,
     /// Whether the candidate reached `evaluate_design`: it cost an evaluation even if that
     /// evaluation failed. A candidate `apply_action` refused costs none.
-    pub(crate) evaluated: bool,
+    pub(super) evaluated: bool,
     /// The preserved candidate is exactly the known current design.
-    pub(crate) unchanged: bool,
+    pub(super) unchanged: bool,
     /// Whether the candidate keeps the girdle (`true` when it was not judged).
-    pub(crate) girdle_gate: bool,
+    pub(super) girdle_gate: bool,
     /// Whether the candidate has no more vanishing or undersized facets than the base design
     /// (`true` when it was not judged).
-    pub(crate) manufacturing_gate: bool,
+    pub(super) manufacturing_gate: bool,
     /// Silhouette drift from the base design, percent (`0.0` when it was not scored).
-    pub(crate) shape_penalty: f32,
+    pub(super) shape_penalty: f32,
 }
 
 impl CandidateOutcome {
@@ -95,12 +94,12 @@ impl CandidateOutcome {
     }
 
     /// Whether the candidate replaces the current design.
-    pub(crate) const fn is_accepted(&self) -> bool {
+    pub(super) const fn is_accepted(&self) -> bool {
         self.rejection.is_none()
     }
 
     /// The candidate's own score, whenever it was scored.
-    pub(crate) fn score(&self) -> Option<f32> {
+    pub(super) fn score(&self) -> Option<f32> {
         self.scored.as_ref().map(|(_, eval)| eval.score)
     }
 
@@ -118,6 +117,7 @@ struct Search {
     accepted_scale: Option<f64>,
     /// Candidates that reached `evaluate_design`.
     evaluations: usize,
+    attempted_scales: usize,
     /// The components of the last candidate that scored, `None` when none did.
     last_components: Option<ObjectiveComponents>,
 }
@@ -130,17 +130,21 @@ fn fold_search(
     rest: impl Iterator<Item = (f64, CandidateOutcome)>,
 ) -> Search {
     let (first_scale, first) = first;
+    // Both counts are bounded by the usable input slice (or its single fallback).
     let mut evaluations = usize::from(first.evaluated);
+    let mut attempted_scales = 1;
     let mut last_components = first.components();
     if first.is_accepted() {
         return Search {
             outcome: first,
             accepted_scale: Some(first_scale),
             evaluations,
+            attempted_scales,
             last_components,
         };
     }
     for (scale, outcome) in rest {
+        attempted_scales += 1;
         evaluations += usize::from(outcome.evaluated);
         last_components = outcome.components().or(last_components);
         if outcome.is_accepted() {
@@ -148,6 +152,7 @@ fn fold_search(
                 outcome,
                 accepted_scale: Some(scale),
                 evaluations,
+                attempted_scales,
                 last_components,
             };
         }
@@ -156,6 +161,7 @@ fn fold_search(
         outcome: first,
         accepted_scale: None,
         evaluations,
+        attempted_scales,
         last_components,
     }
 }
@@ -167,7 +173,7 @@ impl EnvCore {
     /// Pure: nothing in the core changes. The candidate is accepted
     /// ([`CandidateOutcome::is_accepted`]) when it is valid, passes both gates and scores
     /// strictly lower than the current design.
-    pub(crate) fn try_candidate(
+    pub(super) fn try_candidate(
         &self,
         action: &ContinuousTierAction,
         scale: f64,
@@ -244,7 +250,7 @@ impl EnvCore {
 
     /// Applies `action` at the unit scale and advances the episode by one step; exactly
     /// [`Self::step_scaled`] with `scales = [1.0]`.
-    pub(crate) fn step(&mut self, action: &ContinuousTierAction) -> CoreStep {
+    pub(super) fn step(&mut self, action: &ContinuousTierAction) -> CoreStep {
         self.step_scaled(action, &[1.0])
     }
 
@@ -268,40 +274,52 @@ impl EnvCore {
     /// candidates that reached `evaluate_design` (a candidate `apply_action` refused is free,
     /// so a rejected malformed action reports `0`). `last_components` becomes the components
     /// of the last candidate that scored.
-    pub(crate) fn step_scaled(
+    pub(super) fn step_scaled(
         &mut self,
         action: &ContinuousTierAction,
         scales: &[f64],
     ) -> CoreStep {
+        if self.episode_ended() {
+            return self.ended_step();
+        }
         let search = self.search(action, scales);
-        self.finish_search(search)
+        self.finish_search(search, action)
     }
 
-    /// [`Self::step_scaled`]; `parallel` has no effect because the line search is sequential
-    /// (see the module documentation), so every result is that of [`Self::step_scaled`].
-    pub(crate) fn step_scaled_with(
-        &mut self,
-        action: &ContinuousTierAction,
-        scales: &[f64],
-        _parallel: bool,
-    ) -> CoreStep {
-        self.step_scaled(action, scales)
+    pub(super) fn episode_ended(&self) -> bool {
+        self.step_count >= self.settings.max_steps
+            || (self.step_count > 0 && self.current_eval.score < self.settings.terminal_score)
     }
 
-    /// [`Self::step_scaled`]; the capacity check is never consulted.
-    ///
-    /// No later scale is computed speculatively: each one costs projections on the CPU
-    /// that bounds training throughput and is discarded whenever an earlier scale wins.
-    pub(crate) fn step_scaled_adaptive(
-        &mut self,
-        action: &ContinuousTierAction,
-        scales: &[f64],
-        _parallel: &(dyn Fn() -> bool + Sync),
-    ) -> CoreStep {
-        self.step_scaled(action, scales)
+    fn ended_step(&self) -> CoreStep {
+        CoreStep {
+            reward: 0.0,
+            terminated: self.current_eval.score < self.settings.terminal_score,
+            truncated: self.step_count >= self.settings.max_steps,
+            info: StepInfo {
+                rejection: Some(StepRejection::EpisodeEnded),
+                ..self.current_step_info()
+            },
+        }
     }
 
-    fn finish_search(&mut self, search: Search) -> CoreStep {
+    fn current_step_info(&self) -> StepInfo {
+        let current = &self.current_eval;
+        StepInfo {
+            current_score: current.score,
+            windowing_pct: current.components.windowing_pct,
+            extinction_pct: current.components.extinction_pct,
+            tilt_brilliance_pct: current.components.tilt_brilliance_pct,
+            yield_pct: current.yield_pct.unwrap_or(0.0),
+            girdle_ratio: girdle_ratio(self.base_eval.girdle_thickness, current.girdle_thickness),
+            episode_step: self.step_count,
+            attempted_scales: Some(0),
+            speculative_evaluations: Some(0),
+            ..StepInfo::default()
+        }
+    }
+
+    fn finish_search(&mut self, search: Search, action: &ContinuousTierAction) -> CoreStep {
         self.step_count += 1;
         let score_before = self.current_eval.score;
         self.last_components = search.last_components.or(self.last_components);
@@ -316,29 +334,39 @@ impl EnvCore {
         } = search.outcome;
 
         let candidate_score = scored.as_ref().map(|(_, eval)| eval.score);
-        // A solved, closed and finitely scored candidate is what `is_valid_solid` means.
-        let is_valid_solid = candidate_score.is_some();
+        let proposal_outcome = match (rejection, candidate_score) {
+            (Some(StepRejection::UnsafeAngle | StepRejection::NoUsableMast), _) => {
+                ProposalOutcome::Unsafe
+            }
+            (_, None) => ProposalOutcome::Invalid,
+            (_, Some(_)) => ProposalOutcome::Evaluated {
+                girdle_ok: girdle_gate,
+                manufacturability_ok: manufacturing_gate,
+            },
+        };
         // A candidate that failed a gate earns no credit for its score: Δ = 0.
         let scored_after = match candidate_score {
             Some(score) if girdle_gate && manufacturing_gate => score,
             _ => score_before,
         };
-        if rejection.is_none()
-            && let Some((design, eval)) = scored
+        if let (None, Some((design, eval)), Some(scale)) =
+            (rejection, scored, search.accepted_scale)
         {
+            self.record_accepted_move(action, scale);
             self.best_score = self.best_score.min(eval.score);
+            self.policy_free = self.space.policy_tiers(&design);
             self.current_design = design;
             self.current_eval = eval;
+            let math = self.evaluation_math();
+            if self.current_evaluation_math != math {
+                self.current_evaluation_math = math.to_owned();
+            }
         }
 
         let terminated = self.current_eval.score < self.settings.terminal_score;
         let truncated = self.step_count >= self.settings.max_steps;
         let ended_improved =
             (terminated || truncated) && self.current_eval.score < self.base_eval.score;
-        let is_safe_bounds = !matches!(
-            rejection,
-            Some(StepRejection::UnsafeAngle | StepRejection::NoUsableMast)
-        );
         // Reward = objective. Silhouette drift from the base design is a deliberate extra
         // regularizer only when an episode actually defines a shape target; with `None` the
         // objective's shape coefficient is zero, so charging drift here would make PPO optimize
@@ -348,49 +376,37 @@ impl EnvCore {
         } else {
             0.0
         };
-        let reward = self.reward.compute_step_reward(
+        let reward = self.reward.compute_reward(
             score_before,
             scored_after,
-            StepFlags {
-                is_valid_solid,
-                is_safe_bounds,
-                girdle_ok: girdle_gate,
-                manufacturability_ok: manufacturing_gate,
-                is_new_best: ended_improved,
-            },
+            proposal_outcome,
+            ended_improved,
             reward_shape_penalty,
         );
 
-        let current = &self.current_eval;
         CoreStep {
             reward,
             terminated,
             truncated,
             info: StepInfo {
-                current_score: current.score,
-                score_delta: score_before - current.score,
-                windowing_pct: current.components.windowing_pct,
-                extinction_pct: current.components.extinction_pct,
-                tilt_brilliance_pct: current.components.tilt_brilliance_pct,
-                yield_pct: current.yield_pct.unwrap_or(0.0),
-                girdle_ratio: girdle_ratio(
-                    self.base_eval.girdle_thickness,
-                    current.girdle_thickness,
-                ),
-                is_closed: is_valid_solid,
+                score_delta: score_before - self.current_eval.score,
+                is_closed: candidate_score.is_some(),
                 manufacturability_ok: manufacturing_gate,
-                episode_step: self.step_count,
                 rejection,
                 candidate_score,
                 unchanged,
                 scale: search.accepted_scale.map(|scale| scale as f32),
-                // The default three-scale line search never approaches the u8 cap; a caller
-                // with absurdly many scales saturates instead of misreporting.
-                evaluations: u8::try_from(search.evaluations).unwrap_or(u8::MAX),
+                evaluations: search.evaluations,
+                attempted_scales: Some(search.attempted_scales),
+                ..self.current_step_info()
             },
         }
     }
 }
+
+#[cfg(test)]
+#[path = "stepping_contract_tests.rs"]
+mod contract_tests;
 
 #[cfg(test)]
 #[path = "hotpath_tests.rs"]
@@ -465,43 +481,6 @@ mod tests {
     }
 
     #[test]
-    fn the_parallel_line_search_is_the_sequential_one_bit_for_bit() {
-        let scale_lists: [&[f64]; 4] = [&[1.0, 0.5, 0.25], &[0.5, f64::NAN, 1.0], &[], &[1.0]];
-        let mut sequential = fixture_env_with(|config| config.max_step_deg = 4.0);
-        let mut parallel = fixture_env_with(|config| config.max_step_deg = 4.0);
-        let mut accepted_any = false;
-        for action in ladder(&sequential) {
-            for scales in scale_lists {
-                let _ = sequential.reset(0);
-                let _ = parallel.reset(0);
-                let one = sequential.step_scaled(&action, scales);
-                let other = parallel.step_scaled_with(&action, scales, true);
-                assert_eq!(one, other, "{scales:?}");
-                // The evaluation count is the sequential one.
-                assert_eq!(one.info.evaluations, other.info.evaluations);
-                assert_eq!(sequential.current_score(), parallel.current_score());
-                assert_eq!(sequential.last_components(), parallel.last_components());
-                accepted_any |= one.info.scale.is_some();
-            }
-        }
-        assert!(accepted_any, "no action of the ladder was accepted");
-    }
-
-    #[test]
-    fn the_parallel_oracle_is_the_sequential_one() {
-        let env = fixture_env_with(|config| config.max_step_deg = 4.0);
-        let slopes = crate::env::score_slopes(&env.teacher_label(0.25, &[]).tiers);
-        let scale_lists: [&[f64]; 4] = [&DEFAULT_LINE_SEARCH, &[0.25, 1.0], &[], &[0.5]];
-        for scales in scale_lists {
-            assert_eq!(
-                env.oracle_outcome_with(&slopes, scales, true),
-                env.oracle_outcome(&slopes, scales),
-                "{scales:?}"
-            );
-        }
-    }
-
-    #[test]
     fn an_empty_or_unusable_scale_list_is_the_unit_scale() {
         let mut reference = fixture_env();
         let tiers = reference.base_design().tiers.len();
@@ -564,37 +543,34 @@ mod tests {
             let searched = line.step_scaled(&action, &scales);
             assert_eq!(line.step_count(), 1, "one step whatever the scales");
             assert_eq!(searched.info.episode_step, 1);
-            match first_accepted {
-                Some(index) => {
-                    accepted_any = true;
-                    let single = &singles[index];
-                    assert_eq!(searched.info.rejection, None);
-                    assert_eq!(searched.info.scale, Some(scales[index] as f32));
-                    assert_eq!(searched.info.current_score, single.info.current_score);
-                    assert_eq!(searched.info.candidate_score, single.info.candidate_score);
-                    assert_eq!(searched.reward, single.reward);
-                    // The state is the accepted candidate.
-                    assert_eq!(searched.observation, single.observation);
-                    assert!(line.current_score() < base);
-                    let tried: u8 = singles[..=index]
-                        .iter()
-                        .map(|single| single.info.evaluations)
-                        .sum();
-                    assert_eq!(searched.info.evaluations, tried);
-                }
-                None => {
-                    // Nothing improved: the report is the first candidate's, the state is
-                    // untouched and every scale that could be evaluated was.
-                    let first = &singles[0];
-                    assert_eq!(searched.info.scale, None);
-                    assert_eq!(searched.info.rejection, first.info.rejection);
-                    assert_eq!(searched.info.candidate_score, first.info.candidate_score);
-                    assert_eq!(searched.reward, first.reward);
-                    assert_eq!(searched.info.current_score, base);
-                    assert_eq!(line.current_score(), base);
-                    let tried: u8 = singles.iter().map(|single| single.info.evaluations).sum();
-                    assert_eq!(searched.info.evaluations, tried);
-                }
+            if let Some(index) = first_accepted {
+                accepted_any = true;
+                let single = &singles[index];
+                assert_eq!(searched.info.rejection, None);
+                assert_eq!(searched.info.scale, Some(scales[index] as f32));
+                assert_eq!(searched.info.current_score, single.info.current_score);
+                assert_eq!(searched.info.candidate_score, single.info.candidate_score);
+                assert_eq!(searched.reward, single.reward);
+                // The state is the accepted candidate.
+                assert_eq!(searched.observation, single.observation);
+                assert!(line.current_score() < base);
+                let tried: usize = singles[..=index]
+                    .iter()
+                    .map(|single| single.info.evaluations)
+                    .sum();
+                assert_eq!(searched.info.evaluations, tried);
+            } else {
+                // Nothing improved: the report is the first candidate's, the state is
+                // untouched and every scale that could be evaluated was.
+                let first = &singles[0];
+                assert_eq!(searched.info.scale, None);
+                assert_eq!(searched.info.rejection, first.info.rejection);
+                assert_eq!(searched.info.candidate_score, first.info.candidate_score);
+                assert_eq!(searched.reward, first.reward);
+                assert_eq!(searched.info.current_score, base);
+                assert_eq!(line.current_score(), base);
+                let tried: usize = singles.iter().map(|single| single.info.evaluations).sum();
+                assert_eq!(searched.info.evaluations, tried);
             }
         }
         assert!(accepted_any, "no action of the ladder was accepted");

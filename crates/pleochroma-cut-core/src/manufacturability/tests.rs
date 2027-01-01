@@ -151,6 +151,7 @@ fn a_sliver_facet_is_reported_as_undersized() {
     }
 }
 
+/// The azimuth error is the exact value `360 * (24.5 - 25) / 96`, not merely nonzero.
 /// A tier with a fractional index must be reported with the nearest
 /// achievable (integer) gear-tooth position and the resulting azimuth
 /// error -- and never silently rounded (the design itself keeps the
@@ -186,6 +187,98 @@ fn a_fractional_index_reports_the_achievable_position_and_error() {
             assert_eq!(design.tiers[0].indices[1], 24.5);
         }
         other => panic!("expected FractionalIndex, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_index_past_the_last_tooth_reports_tooth_zero() {
+    let mut design = Design::fresh(PreformSpec::block(1.0, 1.0, 2.0), 96, 4, 1.62);
+    design.tiers.push(tier(
+        "P1",
+        -41.0,
+        MeetConstraint::ScaleReference(0.5),
+        &[0.0, 48.0, 95.6],
+    ));
+    let warnings = check_gear_quantization(&design);
+    let [
+        ManufacturabilityWarning::FractionalIndex {
+            requested,
+            achievable,
+            azimuth_error_deg,
+            ..
+        },
+    ] = warnings.as_slice()
+    else {
+        panic!("expected one fractional index, got {warnings:?}");
+    };
+    assert_eq!(*requested, 95.6);
+    assert_eq!(*achievable, 0.0);
+    // 0.4 teeth short at 3.75 degrees per tooth.
+    assert!((azimuth_error_deg + 1.5).abs() < 1e-12);
+    assert_eq!(design.tiers[0].indices, vec![0.0, 48.0, 95.6]);
+}
+
+#[test]
+fn reversed_gear_reports_local_signed_errors_on_both_sides_of_zero() {
+    let mut design = Design::fresh(PreformSpec::block(1.0, 1.0, 2.0), 80, 4, 1.62);
+    design.meta.gear_teeth = -80;
+    design.tiers.push(tier(
+        "P1",
+        -41.0,
+        MeetConstraint::ScaleReference(0.5),
+        &[-0.6, -0.4, 80.0, 80.25],
+    ));
+    let warnings = check_gear_quantization(&design);
+    assert_eq!(warnings.len(), 3);
+    let expected = [(79.0, 1.8), (0.0, -1.8), (0.0, 1.125)];
+    for (warning, (tooth, degrees)) in warnings.iter().zip(expected) {
+        let ManufacturabilityWarning::FractionalIndex {
+            achievable,
+            azimuth_error_deg,
+            ..
+        } = warning
+        else {
+            panic!("expected a fractional index, got {warning:?}");
+        };
+        assert_eq!(*achievable, tooth);
+        assert!(achievable.is_sign_positive());
+        assert!((azimuth_error_deg - degrees).abs() < 1e-12);
+    }
+    design.meta.gear_teeth = 0;
+    assert_eq!(
+        check_gear_quantization(&design),
+        [] as [ManufacturabilityWarning; 0]
+    );
+}
+
+#[test]
+fn nonfinite_indices_have_no_achievable_tooth_or_displayed_number() {
+    let mut design = Design::fresh(PreformSpec::block(1.0, 1.0, 2.0), 96, 4, 1.62);
+    design.tiers.push(tier(
+        "P1",
+        -41.0,
+        MeetConstraint::ScaleReference(0.5),
+        &[0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+    ));
+    let warnings = check_gear_quantization(&design);
+    assert_eq!(warnings.len(), 3);
+    for warning in warnings {
+        let ManufacturabilityWarning::FractionalIndex {
+            requested,
+            achievable,
+            azimuth_error_deg,
+            ..
+        } = &warning
+        else {
+            panic!("expected a fractional index, got {warning:?}");
+        };
+        assert!(!requested.is_finite());
+        assert!(achievable.is_nan());
+        assert!(azimuth_error_deg.is_nan());
+        assert_eq!(
+            warning.to_string(),
+            "tier 1 (P1): an index position is not a number"
+        );
     }
 }
 
@@ -231,6 +324,22 @@ fn a_meet_reference_to_a_later_tier_is_flagged_out_of_order() {
             ..
         }
     ));
+}
+
+/// The whole sentence of a tier that meets a later one.
+#[test]
+fn a_tier_that_meets_a_later_one_is_told_so() {
+    let warning = ManufacturabilityWarning::OutOfOrderMeet {
+        tier_index: 1,
+        tier_id: TierId(1),
+        tier_name: "P1".to_string(),
+        target_tier_index: 3,
+        target_tier_name: "C1".to_string(),
+    };
+    assert_eq!(
+        warning.to_string(),
+        "tier 2 (P1): meets tier 4 (C1), which is cut later"
+    );
 }
 
 /// The mirror-image case: a tier naming an EARLIER tier must never be
@@ -585,3 +694,5 @@ fn a_non_finite_index_is_reported() {
 }
 
 mod concave_tools;
+mod schedule_builds;
+mod warning_texts;

@@ -59,7 +59,7 @@ fn make_filters(
             for c in 0..3 {
                 rgb[c] = through[c] / white[c];
                 if let Some((generator, sigma)) = noise.as_mut() {
-                    rgb[c] = f64::mul_add(*sigma, generator.gaussian(), rgb[c]);
+                    rgb[c] = f64::mul_add(*sigma, generator.gauss(), rgb[c]);
                 }
             }
             ReferenceFilter::new(&format!("filter {k}"), t, rgb).unwrap()
@@ -113,12 +113,7 @@ fn csv_is_resampled_linearly_onto_the_grid() {
     let csv = "wavelength,r,g,b\n400,0,1,2\n500,1,2,3\n600,2,3,4\n700,3,4,5\n";
     let response = CameraResponse::from_csv(csv).unwrap();
     assert_eq!(response.tier(), ResponseTier::Measured);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "test wavelengths are 450..700 nm, so the grid index is small and non-negative"
-    )]
-    let at = |nm: f64| ((nm - 380.0) / 5.0) as usize;
+    let at = |nm: f64| pleochroma::cast::f64_to_usize((nm - 380.0) / 5.0);
     // r(450) is halfway between r(400)=0 and r(500)=1.
     assert!((response.sensitivity()[0][at(450.0)] - 0.5).abs() < 1e-12);
     assert!((response.sensitivity()[1][at(650.0)] - 3.5).abs() < 1e-12);
@@ -138,8 +133,8 @@ fn csv_accepts_comments_blank_lines_and_other_delimiters() {
     assert!((response.sensitivity()[0][40] - 0.3).abs() < 1e-12);
 }
 
-/// A semicolon file with decimal commas (what a German-locale spreadsheet writes) is read with
-/// the commas as decimal separators, and a row of the wrong width is an error.
+/// A semicolon file with decimal commas (what a German-locale spreadsheet writes) is read
+/// with the commas as decimal separators, and a row of the wrong width is an error.
 #[test]
 fn csv_reads_decimal_commas_and_refuses_rows_of_the_wrong_width() {
     let csv = "380;12,5;30,1;25,7\n390;13,5;31,1;26,7\n";
@@ -165,8 +160,8 @@ fn csv_reads_decimal_commas_and_refuses_rows_of_the_wrong_width() {
     ));
 }
 
-/// A byte order mark is skipped, a header is a line that does not start like a number, and a
-/// damaged first data row is an error instead of a silent header.
+/// A byte order mark is skipped, a header is a line that does not start like a number,
+/// and a damaged first data row is an error instead of a silent header.
 #[test]
 fn csv_skips_a_byte_order_mark_and_does_not_take_a_damaged_first_row_for_a_header() {
     let with_mark = "\u{feff}380,1,2,3\n780,4,5,6\n";
@@ -179,8 +174,9 @@ fn csv_skips_a_byte_order_mark_and_does_not_take_a_damaged_first_row_for_a_heade
     assert!(CameraResponse::from_csv("nm,r,g,b\n380,1,2,3\n780,4,5,6\n").is_ok());
 }
 
-/// A filter measured from 400 to 700 nm is not opaque outside that range, and the caller is told
-/// the file did not cover the grid; a table finer than the grid is averaged over each cell.
+/// A filter measured from 400 to 700 nm is not opaque outside that range, and the caller
+/// is told the file did not cover the grid; a table finer than the grid is averaged over each
+/// cell.
 #[test]
 fn csv_holds_filter_ends_and_averages_fine_tables_over_the_grid_cell() {
     let (filter, range) =
@@ -333,6 +329,7 @@ fn eight_filters_recover_a_gaussian_sum_response_within_3_percent() {
     }
 }
 
+/// Six filters recover the response to a bound that is tight enough to bite.
 #[test]
 fn six_filters_give_a_degraded_but_bounded_recovery() {
     let truth = true_response();
@@ -342,8 +339,10 @@ fn six_filters_give_a_degraded_but_bounded_recovery() {
     let rms = recovery_rms(&response, &truth, &backlight);
     // Six filters leave the 380 to 780 nm fit short of equations, so the recovery is worse than
     // with eight (3 percent) but still of the right shape: a response of another shape misses by
-    // far more than this share of the peak. The bound is the one of the noisy eight-filter fit.
-    assert!(rms.is_finite() && rms < 0.12, "recovery RMS {rms}");
+    // far more than this share of the peak. The fit is noise-free and deterministic; it measured
+    // 0.038, and the bound is about 1.5 times that (the noisy eight-filter fit
+    // measured 0.063, so the bound also tells six clean filters from eight noisy ones).
+    assert!(rms.is_finite() && rms < 0.06, "recovery RMS {rms}");
 }
 
 #[test]
@@ -365,6 +364,91 @@ fn noisy_measurements_still_give_a_bounded_recovery_with_a_fixed_seed() {
     assert_eq!(report_again, report);
 }
 
+/// `MIN_EFFECTIVE_DOF` sits between the two cases it separates. Copies of one
+/// filter span two directions with the white row, so their hat trace cannot reach 2 and the
+/// calibration refuses them naming the floor; the six-filter, eight-filter and noisy reference
+/// sets (the sets of the recovery tests above) all report degrees of freedom at or above it.
+#[test]
+fn the_effective_dof_floor_refuses_copies_of_one_filter_and_passes_the_reference_sets() {
+    let truth = true_response();
+    let backlight = led_spd(LedKind::B3);
+    let noisy = make_filters(
+        &truth,
+        &backlight,
+        &CENTRES_8,
+        Some((Noise(0x5EED_CAFE), 0.002)),
+    );
+    let sets = [
+        make_filters(&truth, &backlight, &CENTRES_6, None),
+        make_filters(&truth, &backlight, &CENTRES_8, None),
+        noisy,
+    ];
+    for filters in &sets {
+        let (_, report) = calibrate_from_filters(filters, &backlight)
+            .expect("independent filters pass the degrees-of-freedom floor");
+        assert!(
+            report.effective_dof >= MIN_EFFECTIVE_DOF,
+            "{} filters: {} degrees of freedom",
+            filters.len(),
+            report.effective_dof
+        );
+    }
+    let copies = make_filters(&truth, &backlight, &[520.0; 6], None);
+    match calibrate_from_filters(&copies, &backlight) {
+        Err(SpectralError::DegenerateFilters {
+            effective_dof,
+            required,
+        }) => {
+            assert_eq!(required, MIN_EFFECTIVE_DOF);
+            assert!(effective_dof < 2.0 + 1e-9, "{effective_dof}");
+        }
+        other => panic!("copies of one filter must be refused as degenerate: {other:?}"),
+    }
+}
+
+/// The residual the report states is the one of the measured ratios (the filter's camera
+/// RGB over the empty backlight's), recomputed here from the returned response alone, for the
+/// whole fit and per channel; a residual of some other quantity (the unscaled responses, the
+/// squares) does not match.
+#[test]
+fn the_reported_residual_is_the_rms_of_the_measured_ratios() {
+    let truth = true_response();
+    let backlight = led_spd(LedKind::B3);
+    let filters = make_filters(
+        &truth,
+        &backlight,
+        &CENTRES_8,
+        Some((Noise(0x0123_4567), 0.01)),
+    );
+    let (response, report) = calibrate_from_filters(&filters, &backlight).unwrap();
+    let white = response.camera_rgb_grid(&backlight);
+    let mut squares = [0.0_f64; 3];
+    for filter in &filters {
+        let lit: [f64; GRID_LEN] = std::array::from_fn(|i| filter.transmission[i] * backlight[i]);
+        let through = response.camera_rgb_grid(&lit);
+        for c in 0..3 {
+            let miss = through[c] / white[c] - filter.measured_rgb[c];
+            squares[c] = miss.mul_add(miss, squares[c]);
+        }
+    }
+    let count = filters.len() as f64;
+    let overall = (squares.iter().sum::<f64>() / (3.0 * count)).sqrt();
+    assert!(overall > 1e-4, "the noise leaves a residual: {overall}");
+    assert!(
+        (report.residual_rms - overall).abs() < 1e-8,
+        "reported {}, recomputed {overall}",
+        report.residual_rms
+    );
+    for c in 0..3 {
+        let channel = (squares[c] / count).sqrt();
+        assert!(
+            (report.channel_residual_rms[c] - channel).abs() < 1e-8,
+            "channel {c}: reported {}, recomputed {channel}",
+            report.channel_residual_rms[c]
+        );
+    }
+}
+
 #[test]
 fn calibration_report_is_sane() {
     let truth = true_response();
@@ -381,8 +465,8 @@ fn calibration_report_is_sane() {
     assert!(report.effective_dof > 0.0 && report.effective_dof <= 9.0 + 1e-6);
 }
 
-/// The white row is met exactly (the response is rescaled after the solve), and copies of one
-/// filter do not pass for independent ones.
+/// The white row is met exactly (the response is rescaled after the solve), and copies of
+/// one filter do not pass for independent ones.
 #[test]
 fn calibration_normalises_the_white_row_and_refuses_copies_of_one_filter() {
     let truth = true_response();
@@ -402,9 +486,9 @@ fn calibration_normalises_the_white_row_and_refuses_copies_of_one_filter() {
     ));
 }
 
-/// The matrix the fallback inverts is the sRGB-to-XYZ matrix: its rows sum to the D65 white point
-/// (white maps to white) and its middle row is the Rec. 709 luminance. Both are facts of the
-/// standard, not of this code.
+/// The matrix the fallback inverts is the sRGB-to-XYZ matrix: its rows sum to the D65 white
+/// point (white maps to white) and its middle row is the Rec. 709 luminance. Both are facts of
+/// the standard, not of this code.
 #[test]
 fn the_fallback_matrix_maps_srgb_white_to_the_d65_white_and_has_the_rec709_luminance_row() {
     for (row, want) in SRGB_TO_XYZ.iter().zip([0.950_47, 1.0, 1.088_83]) {
@@ -461,11 +545,7 @@ fn srgb_fallback_reproduces_xyz_of_any_spectrum() {
     let mut xyz = [0.0; 3];
     for i in 0..GRID_LEN {
         let l = grid_wavelength_nm(i);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the CIE tables are sampled at f32 wavelengths; grid wavelengths are 380..780 nm"
-        )]
-        let cmf = cie_1931_cmf(l as f32);
+        let cmf = cie_1931_cmf(pleochroma::cast::f64_to_f32(l));
         for c in 0..3 {
             xyz[c] = (trapezoid_weight(i) * f64::from(cmf[c])).mul_add(spectrum(l), xyz[c]);
         }
@@ -489,11 +569,7 @@ fn d50_forward_matrix_is_adapted_back_before_inversion() {
     let mut xyz = [0.0; 3];
     for i in 0..GRID_LEN {
         let l = grid_wavelength_nm(i);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the CIE tables are sampled at f32 wavelengths; grid wavelengths are 380..780 nm"
-        )]
-        let cmf = cie_1931_cmf(l as f32);
+        let cmf = cie_1931_cmf(pleochroma::cast::f64_to_f32(l));
         for c in 0..3 {
             xyz[c] = (trapezoid_weight(i) * f64::from(cmf[c]))
                 .mul_add(0.3f64.mul_add((l / 50.0).cos(), 1.0), xyz[c]);
@@ -535,6 +611,27 @@ fn led_backlight_is_peak_normalised_and_interpolates() {
     assert!((mid - expected).abs() < 1e-12);
     assert_eq!(backlight.spectral_power(379.0), 0.0);
     assert_eq!(backlight.spectral_power(781.0), 0.0);
+}
+
+/// A camera channel and a backlight share one grid interpolation, so the same table gives
+/// the same value at every wavelength, inside the grid, at its ends and outside it.
+#[test]
+fn a_response_and_a_backlight_interpolate_one_table_alike() {
+    // A table with peak 1 (so the backlight's peak normalisation changes nothing) and a kink.
+    let table: [f64; GRID_LEN] = std::array::from_fn(|i| 1.0 - (i % 7) as f64 / 10.0);
+    let response = CameraResponse::from_grid([table; 3], ResponseTier::Measured).unwrap();
+    let backlight = BacklightSpectrum::from_grid(&table).unwrap();
+    for lambda in [
+        379.0, 380.0, 382.5, 402.4, 502.5, 633.3, 777.7, 780.0, 781.0, 1000.0,
+    ] {
+        let from_response = response.sensitivity_at(1, lambda);
+        assert_eq!(
+            from_response.to_bits(),
+            backlight.spectral_power(lambda).to_bits(),
+            "{lambda} nm"
+        );
+    }
+    assert_eq!(response.sensitivity_at(0, 379.0), 0.0);
 }
 
 /// Every bundled LED table is a valid spectrum: `from_led` has nothing to refuse, and it gives the

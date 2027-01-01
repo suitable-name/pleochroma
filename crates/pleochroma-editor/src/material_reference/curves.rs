@@ -116,21 +116,44 @@ pub fn shared_index_range(curves: &[Vec<f32>]) -> (f32, f32) {
     (centre - half, centre + half)
 }
 
+/// Writes `(x, Some(y))` points as an `M x y L x y ...` path.
+///
+/// A `None` point breaks the line: the next point with a value starts a new `M` sub-path.
+/// `path` must be empty when called.
+fn write_series(path: &mut String, points: impl Iterator<Item = (f32, Option<f32>)>) {
+    let mut pen_down = false;
+    for (x, y) in points {
+        let Some(y) = y else {
+            pen_down = false;
+            continue;
+        };
+        if !path.is_empty() {
+            path.push(' ');
+        }
+        let command = if pen_down { 'L' } else { 'M' };
+        let _ = write!(path, "{command} {x:.2} {y:.2}");
+        pen_down = true;
+    }
+}
+
 /// The path of index `samples` (one per 5 nm step) between the plot's `bottom` and `top` indices.
+///
+/// A non-finite sample (`NaN` or an infinity) breaks the line: the path stops there and the next
+/// finite sample starts a new `M` sub-path. Extra samples past the curve's steps are ignored; one
+/// sample gives a lone `M x y` and an empty slice an empty string.
 #[must_use]
 pub fn index_samples_path(samples: &[f32], bottom: f32, top: f32) -> String {
     let range = (top - bottom).max(f32::EPSILON);
     let mut path = String::new();
-    for (step, n) in (0..=CURVE_STEPS).zip(samples) {
-        let x = f32::from(step) * (100.0 / f32::from(CURVE_STEPS));
-        let fraction = ((n - bottom) / range).clamp(0.0, 1.0);
-        let y = (1.0 - fraction) * 100.0;
-        if step > 0 {
-            path.push(' ');
-        }
-        let command = if step == 0 { 'M' } else { 'L' };
-        let _ = write!(path, "{command} {x:.2} {y:.2}");
-    }
+    write_series(
+        &mut path,
+        (0..=CURVE_STEPS).zip(samples).map(|(step, &n)| {
+            let x = f32::from(step) * (100.0 / f32::from(CURVE_STEPS));
+            let fraction = ((n - bottom) / range).clamp(0.0, 1.0);
+            let y = (1.0 - fraction) * 100.0;
+            (x, (n.is_finite() && y.is_finite()).then_some(y))
+        }),
+    );
     path
 }
 
@@ -141,20 +164,42 @@ pub fn index_curve_path(model: &DispersionModel, lo: f32, hi: f32) -> String {
     index_samples_path(&sample_index(|l| model.evaluate(l)), lo, hi)
 }
 
+/// The fitted index curve of [`index_curve_path_fitted`]: the path and the plot's two index
+/// edges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FittedCurve {
+    /// The curve as path data in the 0..100 viewbox.
+    pub path: String,
+    /// The index at the top edge of the plot, above [`Self::bottom`].
+    pub top: f32,
+    /// The index at the bottom edge of the plot.
+    pub bottom: f32,
+}
+
 /// [`index_curve_path`] with the plot range fitted to the curve itself (the Material Editor's
-/// sparkline): the path and the indices at the top and bottom edges, in that order.
+/// sparkline): the path and the indices at the top and bottom edges.
 #[must_use]
-pub fn index_curve_path_fitted(model: &DispersionModel) -> (String, f32, f32) {
+pub fn index_curve_path_fitted(model: &DispersionModel) -> FittedCurve {
     let samples = sample_index(|l| model.evaluate(l));
     let (bottom, top) = shared_index_range(std::slice::from_ref(&samples));
-    (index_samples_path(&samples, bottom, top), top, bottom)
+    FittedCurve {
+        path: index_samples_path(&samples, bottom, top),
+        top,
+        bottom,
+    }
 }
 
 /// Gridlines for the index axis: two to four multiples of a round step inside `bottom..=top`,
-/// labelled with three decimals; the plot's two edges when no round step fits.
+/// labelled with three decimals.
+///
+/// The plot's two edges (top at position 0, bottom at 100) are returned when no round step
+/// fits, when the range is empty (`top <= bottom`) or when an edge is not finite.
 #[must_use]
 pub fn index_ticks(bottom: f32, top: f32) -> Vec<AxisTick> {
-    let range = f64::from(top - bottom);
+    if !(bottom.is_finite() && top.is_finite()) || top <= bottom {
+        return index_edge_ticks(bottom, top);
+    }
+    let range = f64::from(top - bottom).max(f64::from(f32::EPSILON));
     let (b, t) = (f64::from(bottom), f64::from(top));
     for step in [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0] {
         let first = (b / step).ceil();
@@ -168,18 +213,19 @@ pub fn index_ticks(bottom: f32, top: f32) -> Vec<AxisTick> {
                     break;
                 }
                 let value = k * step;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "plot positions and indices are small values; f32 is the chart precision"
-                )]
                 ticks.push(AxisTick {
                     text: format!("{value:.3}"),
-                    position: ((1.0 - (value - b) / range) * 100.0) as f32,
+                    position: pleochroma::cast::f64_to_f32((1.0 - (value - b) / range) * 100.0),
                 });
             }
             return ticks;
         }
     }
+    index_edge_ticks(bottom, top)
+}
+
+/// The two edge ticks of an index plot: `top` at position 0 and `bottom` at position 100.
+fn index_edge_ticks(bottom: f32, top: f32) -> Vec<AxisTick> {
     vec![
         AxisTick {
             text: format!("{top:.3}"),
@@ -194,17 +240,20 @@ pub fn index_ticks(bottom: f32, top: f32) -> Vec<AxisTick> {
 
 /// The path of a spectrum given as `values` in `0..=1` (one per 2 nm step, 1 at the top of the
 /// plot).
+///
+/// A non-finite value (`NaN` or an infinity) breaks the line: the path stops there and the next
+/// finite value starts a new `M` sub-path. Extra values past the spectrum's steps are ignored;
+/// one value gives a lone `M x y` and an empty slice an empty string.
 #[must_use]
 pub fn spectrum_path(values: &[f32]) -> String {
     let mut path = String::new();
-    for (step, v) in (0..=SPECTRUM_STEPS).zip(values) {
-        let x = f32::from(step) * (100.0 / f32::from(SPECTRUM_STEPS));
-        let y = (1.0 - v.clamp(0.0, 1.0)) * 100.0;
-        if step > 0 {
-            path.push(' ');
-        }
-        let command = if step == 0 { 'M' } else { 'L' };
-        let _ = write!(path, "{command} {x:.2} {y:.2}");
-    }
+    write_series(
+        &mut path,
+        (0..=SPECTRUM_STEPS).zip(values).map(|(step, &v)| {
+            let x = f32::from(step) * (100.0 / f32::from(SPECTRUM_STEPS));
+            let y = (1.0 - v.clamp(0.0, 1.0)) * 100.0;
+            (x, (v.is_finite() && y.is_finite()).then_some(y))
+        }),
+    );
     path
 }

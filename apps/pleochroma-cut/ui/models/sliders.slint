@@ -3,14 +3,16 @@
 // `components/value_slider.slint`): the ranges, steps, marked band and presets all come from
 // Rust (`pleochroma_editor::slider_ranges`) through the pure callbacks below, and the numbers
 // are written into the text fields in Rust's own format. Nothing here saves anything: the
-// Tier form is saved by "Save Tier", the Preform tab by "Apply Preform".
+// Tier form commits the text (`TierCommit`), the Preform tab has "Apply Preform".
 
 // Everything one slider needs. Angle sliders fill `side`, `band_*` and `note`; Preform
 // sliders fill `note` only when they are switched off.
 export struct SliderSpec {
     // Whether to show the slider at all (a girdle, a flat tier or a relation has none).
     visible: bool,
-    // Whether the field holds a number the slider can show and change.
+    // Whether the field holds a number inside the slider's range that the slider can show
+    // and change. An unreadable text or an angle outside the range leaves the slider shown
+    // but switched off.
     usable: bool,
     // "Pavilion" or "Crown" for an angle slider, otherwise "".
     side: string,
@@ -60,9 +62,6 @@ export global SliderModel {
     // degrees (negative for Down). Gives "" when the text is not a plain number (a calculation
     // or a relation), which the field leaves as typed.
     pure callback stepped_angle_text(string, float) -> string;
-    // The Angle text as the live margin bar should read it, given the side: a pavilion
-    // angle shown as a plain number is handed over with a minus sign.
-    pure callback margin_preview_text(string, string) -> string;
     // A Preform slider. Arguments: the field ("half_width", "length_over_width", "depth" or
     // "y_offset"), its text, the Depth field's text and the Girdle Width field's text
     // (the Y-offset's range is half the depth in millimetres).

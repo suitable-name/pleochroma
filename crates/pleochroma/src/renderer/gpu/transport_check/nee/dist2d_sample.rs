@@ -8,7 +8,8 @@ use crate::renderer::{
     env_map_gpu::HdrEnvGpuData,
     gpu::{
         compute,
-        transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
+        self_check_error::{InCheck, SelfCheck},
+        transport_check::{UlpAccumulator, UlpCheckResult},
     },
 };
 
@@ -100,25 +101,22 @@ fn sin_theta_of(dir: Vec3) -> f32 {
     dir.x.hypot(dir.z)
 }
 
-/// Runs the Tier 2 check for
-/// [`EnvironmentMap::sample`](crate::renderer::env_map::EnvironmentMap::sample).
-///
-/// # Panics
-///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_dist2d_sample(
+/// One dispatch of `dist2d_sample_main` over `cases` with the map yaw `rotation` in the uniform:
+/// seven floats per case (direction, color, pdf).
+fn dispatch_half(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<Dist2dSampleCase> {
-    let map = synthetic_test_map();
-    let gpu_data = HdrEnvGpuData::upload(&ctx.device, &map);
-    let cases = build_dist2d_sample_cases();
+    pipeline: &wgpu::ComputePipeline,
+    gpu_data: &HdrEnvGpuData,
+    dims: &wgpu::Buffer,
+    rotation: EnvRotation,
+    cases: &[Dist2dSampleCase],
+) -> SelfCheck<Vec<f32>> {
     let total = cases.len();
-
+    let params_buf = super::upload_probe_params(&ctx.device, &super::probe_params(rotation));
     let in_buf = compute::upload(
         &ctx.device,
         "dist2d sample in",
-        &cases,
+        cases,
         wgpu::BufferUsages::STORAGE,
     );
     let out_buf = compute::zeroed_buffer::<f32>(
@@ -127,37 +125,70 @@ pub fn run_dist2d_sample(
         total * 7,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
-    let pipeline = compute::create_compute_pipeline(
-        &ctx.device,
-        "dist2d_sample_main",
-        SHADER_SRC,
-        "dist2d_sample_main",
-    );
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "dist2d sample bind group",
-        &pipeline,
-        &[
-            (62, &gpu_data.dist_func),
-            (63, &gpu_data.dist_cdf),
-            (64, &gpu_data.dist_dims),
-            (65, &gpu_data.texels),
-            (66, &gpu_data.dims),
-            (69, &in_buf),
-            (70, &out_buf),
-        ],
-    );
+    let mut bindings = vec![(1, &params_buf), (69, &in_buf), (70, &out_buf)];
+    bindings.extend(super::hdr_bindings(gpu_data));
+    // The `hdr_env_dims` binding (11) is the caller's buffer, not the map's own.
+    for binding in &mut bindings {
+        if binding.0 == 11 {
+            binding.1 = dims;
+        }
+    }
+    let bind_group =
+        compute::bind_buffers(&ctx.device, "dist2d sample bind group", pipeline, &bindings);
     let workgroups = u32::try_from(total)
         .expect("the case count fits u32")
         .div_ceil(64);
     compute::dispatch_and_wait(
         &ctx.device,
         &ctx.queue,
-        &pipeline,
+        pipeline,
         &bind_group,
         (workgroups, 1, 1),
+    )
+    .in_check("nee::dist2d_sample")?;
+    ctx.checked_readback(&out_buf, total * 7, "nee::dist2d_sample")
+}
+
+/// Runs the Tier 2 check for
+/// [`EnvironmentMap::sample`](crate::renderer::env_map::EnvironmentMap::sample).
+///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when a dispatch or a readback fails or the context recorded a GPU failure.
+///
+/// # Panics
+///
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
+pub fn run_dist2d_sample(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<Dist2dSampleCase>> {
+    let map = synthetic_test_map();
+    let gpu_data = HdrEnvGpuData::upload(&ctx.device, &map)?;
+    let cases = build_dist2d_sample_cases();
+    let pipeline = compute::create_compute_pipeline(
+        &ctx.device,
+        "dist2d_sample_main",
+        &super::probe_source(),
+        "dist2d_sample_main",
     );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 7);
+    // The shipped `dist2d_sample` reads the map's yaw from `params` (`hdr_rot()`), so the two
+    // halves of the case table (unrotated, then rotated) are two dispatches.
+    let half = cases.len() / 2;
+    let mut gpu_out: Vec<f32> = Vec::with_capacity(cases.len() * 7);
+    for (rotation, part) in [
+        (EnvRotation::IDENTITY, &cases[..half]),
+        (EnvRotation::from_yaw(ROTATED_HALF_YAW), &cases[half..]),
+    ] {
+        gpu_out.extend(dispatch_half(
+            ctx,
+            &pipeline,
+            &gpu_data,
+            &gpu_data.dims,
+            rotation,
+            part,
+        )?);
+    }
 
     let mut acc = UlpAccumulator::new(
         "dist2d_sample",
@@ -193,5 +224,126 @@ pub fn run_dist2d_sample(
             acc.record(case, "pdf", cpu_pdf, gpu_pdf);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+/// Height of the one-column map of [`run_dist2d_sample_zero_width`].
+const ZERO_WIDTH_MAP_HEIGHT: usize = 8;
+
+/// The shipped `dist2d_sample` color with a `hdr_env_dims` that says width 0, against the CPU on
+/// the one-column map the kernel then reads.
+///
+/// The megakernel's `hdr_env_sample_bilinear` takes `max(hdr_env_dims.width, 1u)` and reads its
+/// columns through `hdr_wrap_x` of `transport_physics/05_nee_env_sampling.wgsl`, which floors the
+/// width at 1. The texel and distribution buffers hold a one-column map of
+/// [`ZERO_WIDTH_MAP_HEIGHT`] rows, the dims buffer says `0 x ZERO_WIDTH_MAP_HEIGHT`, and the CPU
+/// reference is `EnvironmentMap::sample_rotated` of that one-column map. Without the floor in
+/// `hdr_wrap_x` (or in the width read) the column index is out of range and the color differs.
+///
+/// # Errors
+///
+/// As [`run_dist2d_sample`].
+///
+/// # Panics
+///
+/// On `wgpu` API misuse.
+pub fn run_dist2d_sample_zero_width(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<Dist2dSampleCase>> {
+    let pixels: Vec<[f32; 3]> = (0..ZERO_WIDTH_MAP_HEIGHT)
+        .map(|y| {
+            let v = y as f32 / ZERO_WIDTH_MAP_HEIGHT as f32;
+            [
+                0.3f32.mul_add(v, 0.2),
+                0.6f32.mul_add(v, 0.1),
+                0.5f32.mul_add(-v, 0.9),
+            ]
+        })
+        .collect();
+    let map = crate::renderer::env_map::EnvironmentMap::from_rgb(1, ZERO_WIDTH_MAP_HEIGHT, pixels)
+        .expect("a one-column map is self-consistent by construction");
+    let height = u32::try_from(ZERO_WIDTH_MAP_HEIGHT).expect("a small height");
+    run_with_dims(ctx, &map, [0, height, 0, 0], "dist2d_sample (hdr width 0)")
+}
+
+/// Width of the one-row map of [`run_dist2d_sample_zero_height`].
+const ZERO_HEIGHT_MAP_WIDTH: usize = 8;
+
+/// The shipped `dist2d_sample` color with a `hdr_env_dims` that says height 0, against the CPU.
+///
+/// The CPU reference runs on the one-row map the kernel then reads: `hdr_clamp_y` of
+/// `transport_physics/05_nee_env_sampling.wgsl` floors the height at 1, so every row index is 0.
+///
+/// # Errors
+///
+/// As [`run_dist2d_sample`].
+///
+/// # Panics
+///
+/// On `wgpu` API misuse.
+pub fn run_dist2d_sample_zero_height(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<Dist2dSampleCase>> {
+    let pixels: Vec<[f32; 3]> = (0..ZERO_HEIGHT_MAP_WIDTH)
+        .map(|x| {
+            let u = x as f32 / ZERO_HEIGHT_MAP_WIDTH as f32;
+            [
+                0.3f32.mul_add(u, 0.2),
+                0.5f32.mul_add(-u, 0.9),
+                0.6f32.mul_add(u, 0.1),
+            ]
+        })
+        .collect();
+    let map = crate::renderer::env_map::EnvironmentMap::from_rgb(ZERO_HEIGHT_MAP_WIDTH, 1, pixels)
+        .expect("a one-row map is self-consistent by construction");
+    let width = u32::try_from(ZERO_HEIGHT_MAP_WIDTH).expect("a small width");
+    run_with_dims(ctx, &map, [width, 0, 0, 0], "dist2d_sample (hdr height 0)")
+}
+
+/// The color of `dist2d_sample_main` with the dims buffer `dims` (replacing the map's own),
+/// against `EnvironmentMap::sample_rotated` of `map`.
+fn run_with_dims(
+    ctx: &crate::renderer::gpu::GpuContext,
+    map: &crate::renderer::env_map::EnvironmentMap,
+    dims: [u32; 4],
+    label: &'static str,
+) -> SelfCheck<UlpCheckResult<Dist2dSampleCase>> {
+    let gpu_data = HdrEnvGpuData::upload(&ctx.device, map)?;
+    let zero_width_dims = compute::upload(
+        &ctx.device,
+        "dist2d sample dims (zero side)",
+        &dims,
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let cases: Vec<Dist2dSampleCase> = build_dist2d_sample_pairs()
+        .into_iter()
+        .map(|(u0, u1)| Dist2dSampleCase {
+            u0,
+            u1,
+            rot_cos: 1.0,
+            rot_sin: 0.0,
+        })
+        .collect();
+    let pipeline = compute::create_compute_pipeline(
+        &ctx.device,
+        "dist2d_sample_main",
+        &super::probe_source(),
+        "dist2d_sample_main",
+    );
+    let gpu_out = dispatch_half(
+        ctx,
+        &pipeline,
+        &gpu_data,
+        &zero_width_dims,
+        EnvRotation::IDENTITY,
+        &cases,
+    )?;
+    let mut acc = UlpAccumulator::new(label, DIST2D_SAMPLE_ULP_BUDGET, DIST2D_SAMPLE_ABS_FLOOR);
+    for (idx, case) in cases.iter().enumerate() {
+        let (_, cpu_rgb, _) = map.sample_rotated(case.u0, case.u1, EnvRotation::IDENTITY);
+        for (c_idx, comp) in ["rgb_r", "rgb_g", "rgb_b"].iter().enumerate() {
+            acc.record(case, comp, cpu_rgb[c_idx], gpu_out[idx * 7 + 3 + c_idx]);
+        }
+    }
+    Ok(acc.finish())
 }

@@ -1,109 +1,155 @@
 //! The CPU scanline tracer: renders one full frame in parallel on the threads of the live
 //! CPU budget (`live_cpu_budget::partition`).
 
-use super::gpu_backend::{BackendFrame, FrameOutputs};
+use super::{
+    gpu_backend::{BackendFrame, GuideBuffers},
+    pass_end::{PassDecline, PassEnd},
+    rows::trace_rows,
+};
+use crate::bridge::{StopCheck, solve_note::warn_solve_failures};
 use glam::Vec3;
 use pleochroma::{
-    geometry::tool::StoneGeometry,
+    geometry::tool::{PreparedTools, StoneGeometry},
     optics::raytracer::{
-        FacetFinish, HitRecord, build_plane_soa, pixel_rotations, sample_draws,
+        FacetFinish, FrameSolveReport, HitRecord, StudioLights, build_plane_soa, pixel_rotations,
+        sample_draws,
         surface::merged_facet_finishes,
-        transport::{PreparedMaterial, trace_spectral_ray_prepared},
+        transport::{
+            PreparedMaterial, TraceRay, TraceRequest, trace_spectral_ray_prepared,
+            trace_spectral_ray_prepared_reported,
+        },
     },
 };
-use std::{
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// One row's worth of the four output buffers, handed out to whichever thread's atomic
-/// counter claims that row -- see [`render_frame_scanlines_cancellable`].
+/// One row's worth of the output buffers, handed to one thread.
 struct RowSlices<'a> {
     acc: &'a mut [Vec3],
+    /// `None` when the frame writes no guides.
+    guides: Option<GuideRow<'a>>,
+}
+
+/// One row's worth of the three guide buffers.
+struct GuideRow<'a> {
     depth: &'a mut [f32],
     normal: &'a mut [Vec3],
     facet: &'a mut [i32],
 }
 
-/// Renders one full frame's scanlines in parallel, accumulating each pixel's radiance into
-/// `outputs.accum` and its PRIMARY-ray first hit (depth, normal, facet index) into the
-/// guide buffers, which feed the À-Trous denoiser. Tone-mapping is not done here:
-/// `denoise_and_tonemap_frame` runs once over the whole frame afterwards, since the
-/// denoiser needs every pixel's guide data at once.
-///
-/// # Work distribution: a shared atomic row counter, not contiguous row bands
-///
-/// Rows through the stone cost far more than background rows. Contiguous bands leave the
-/// threads that get background rows idle while the stone rows are still traced (49 %
-/// thread utilization in a 480x360, 2 spp, 16-thread render, against 99 % with the counter
-/// below). Each thread claims the next unclaimed row via `next_row.fetch_add`, so a thread
-/// that finishes a cheap row takes new work at once.
-///
-/// Each row's output slices are handed out exactly once: `rows` pre-splits every buffer with
-/// `chunks_mut(width)`, wrapped in a [`Mutex`]. A thread claiming row `y` takes that row's
-/// slices under the lock (per row, not per pixel), then traces the row without it. Results
-/// stay bit-identical to a contiguous split; only which thread renders which row varies.
+/// The first `height` rows of `accum` and, when there are guides, of the guide buffers, each
+/// with its own number.
+fn split_rows<'a>(
+    accum: &'a mut [Vec3],
+    guides: Option<GuideBuffers<'a>>,
+    (width, height): (usize, usize),
+) -> Vec<(usize, RowSlices<'a>)> {
+    let Some(GuideBuffers {
+        depth,
+        normal,
+        facet_id,
+    }) = guides
+    else {
+        return accum
+            .chunks_mut(width)
+            .map(|acc| RowSlices { acc, guides: None })
+            .enumerate()
+            .take(height)
+            .collect();
+    };
+    accum
+        .chunks_mut(width)
+        .zip(depth.chunks_mut(width))
+        .zip(normal.chunks_mut(width))
+        .zip(facet_id.chunks_mut(width))
+        .map(|(((acc, depth), normal), facet)| RowSlices {
+            acc,
+            guides: Some(GuideRow {
+                depth,
+                normal,
+                facet,
+            }),
+        })
+        .enumerate()
+        .take(height)
+        .collect()
+}
+
+#[cfg(test)]
+mod cancel_tests;
+#[cfg(test)]
+mod solve_report_tests;
+
+/// [`render_frame_scanlines_cancellable`] with a flag nobody raises.
 #[cfg(test)]
 pub(super) fn render_frame_scanlines(
     frame: &BackendFrame<'_>,
-    spp: u32,
-    current_sample_count: u32,
-    outputs: &mut FrameOutputs<'_>,
+    buffers: (&mut [Vec3], Option<GuideBuffers<'_>>),
 ) {
-    render_frame_scanlines_cancellable(
-        frame,
-        spp,
-        current_sample_count,
-        outputs,
-        &AtomicBool::new(false),
-    );
+    let _ = render_frame_scanlines_cancellable(frame, buffers, &AtomicBool::new(false));
 }
 
 /// Stops between samples when the camera changes. A partial frame must be discarded.
+///
+/// `Done` with what the frame lost to failed field solves; see [`PassEnd`] for the other
+/// two ends.
 pub(super) fn render_frame_scanlines_cancellable(
     frame: &BackendFrame<'_>,
-    spp: u32,
-    current_sample_count: u32,
-    outputs: &mut FrameOutputs<'_>,
+    buffers: (&mut [Vec3], Option<GuideBuffers<'_>>),
     cancel: &AtomicBool,
-) -> bool {
+) -> PassEnd<FrameSolveReport> {
     let num_threads = pleochroma::renderer::tonemap::live_cpu_budget::partition().0;
-    render_frame_scanlines_with_threads_cancellable(
-        frame,
-        spp,
-        current_sample_count,
-        outputs,
-        num_threads,
-        cancel,
-    )
+    render_frame_scanlines_with_threads_cancellable(frame, buffers, num_threads, cancel)
 }
 
-/// [`render_frame_scanlines_cancellable`] on exactly `num_threads` scoped threads (at least one).
+/// [`render_frame_scanlines_cancellable`] on `num_threads` threads (at least one), the calling
+/// one among them.
 ///
 /// The hybrid CPU+GPU frame passes a share of the budget smaller than all cores: the GPU
 /// driver and display threads are runnable at the same time, and a tracer thread on every
-/// core lost to GPU-only in the worker's identical split (0.58x). Rows are claimed from one
-/// atomic counter and each pixel depends only on its index, so the output is bit-identical
-/// for any thread count.
+/// core lost to GPU-only in the worker's identical split (0.58x). Each row is claimed once
+/// and each pixel depends only on its index, so the output is bit-identical for any thread
+/// count.
 pub(super) fn render_frame_scanlines_with_threads_cancellable(
     frame: &BackendFrame<'_>,
-    spp: u32,
-    current_sample_count: u32,
-    outputs: &mut FrameOutputs<'_>,
+    buffers: (&mut [Vec3], Option<GuideBuffers<'_>>),
     num_threads: usize,
     cancel: &AtomicBool,
-) -> bool {
-    if cancel.load(Ordering::Relaxed) {
-        return false;
+) -> PassEnd<FrameSolveReport> {
+    render_frame_scanlines_until(
+        frame,
+        buffers,
+        (num_threads, &|| cancel.load(Ordering::Relaxed)),
+    )
+}
+
+/// Renders one full frame's scanlines in parallel, accumulating each pixel's radiance into
+/// the sum and, when guide buffers are given, its PRIMARY-ray first hit (depth, normal, facet
+/// index) into them; they feed the À-Trous denoiser. Tone-mapping is not done here:
+/// `denoise_and_tonemap_frame` runs once over the whole frame afterwards, since the
+/// denoiser needs every pixel's guide data at once.
+///
+/// The frame ends once `stop` says `true`: asked before every row and before every sample, so
+/// a stop costs no further sample of that thread.
+fn render_frame_scanlines_until(
+    frame: &BackendFrame<'_>,
+    (accum, guides): (&mut [Vec3], Option<GuideBuffers<'_>>),
+    (num_threads, stop): (usize, StopCheck<'_>),
+) -> PassEnd<FrameSolveReport> {
+    if stop() {
+        return PassEnd::Cancelled;
     }
     let width = frame.width;
     let height = frame.height;
     if width == 0 || height == 0 {
-        return true;
+        return PassEnd::Done(FrameSolveReport::default());
     }
+    let prepared = match PreparedMaterial::try_new(frame.material) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            tracing::debug!(%error, "CPU scanlines declined the material");
+            return PassEnd::Declined(PassDecline::Material(error));
+        }
+    };
     let _lease = pleochroma::renderer::tonemap::live_cpu_budget::single_core_lease();
     let _trace_lease = pleochroma::renderer::tonemap::live_cpu_budget::trace_lease();
     let num_threads = num_threads
@@ -111,102 +157,87 @@ pub(super) fn render_frame_scanlines_with_threads_cancellable(
         .max(1);
     let width_usize = width as usize;
 
-    // Reborrowed as four disjoint fields so the simultaneous `zip` below borrows each
-    // independently.
-    let FrameOutputs {
-        accum,
-        depth,
-        normal,
-        facet_id,
-    } = outputs;
-    let rows: Vec<Option<RowSlices<'_>>> = accum
-        .chunks_mut(width_usize)
-        .zip(depth.chunks_mut(width_usize))
-        .zip(normal.chunks_mut(width_usize))
-        .zip(facet_id.chunks_mut(width_usize))
-        .map(|(((acc, depth), normal), facet)| {
-            Some(RowSlices {
-                acc,
-                depth,
-                normal,
-                facet,
-            })
-        })
-        .collect();
-    let rows = Mutex::new(rows);
-    let next_row = AtomicUsize::new(0);
+    let rows = split_rows(accum, guides, (width_usize, height as usize));
 
     // Built once per call, not per traced sample: `trace_spectral_ray_with_finish` would
     // rebuild this SIMD arena from `frame.planes` on every sample. The arena depends only on
     // `frame.planes`, which is fixed for the frame, so results stay bit-identical.
     let plane_soa = build_plane_soa(frame.planes);
+    // Each tool's pieces are built once per call, not per traced sample.
+    let prepared_tools = PreparedTools::new(frame.tools);
     // A ground facet surface is also a frosted facet to the readers of the finish list; merged
     // once per frame (borrowed untouched for every stone without one).
     let merged_finishes = merged_facet_finishes(frame.facet_finishes, frame.surface.facet_surfaces);
-    // The zoned material's kernels, built once per frame and shared by every traced sample.
-    let prepared = PreparedMaterial::new(frame.material);
-
+    // The studio lights of the frame's environment, built once for the whole pass.
+    let lights = frame.environment.studio_lights();
     let job = ScanlineJob {
         frame,
-        spp,
-        current_sample_count,
         planes: &plane_soa,
+        tools: &prepared_tools,
         finishes: &merged_finishes,
         prepared: &prepared,
-        cancel,
+        lights: lights.as_ref(),
+        stop,
     };
-    thread::scope(|scope| {
-        for _ in 0..num_threads {
-            let (rows, next_row, job) = (&rows, &next_row, &job);
-            scope.spawn(move || {
-                loop {
-                    let y = next_row.fetch_add(1, Ordering::Relaxed);
-                    if y >= height as usize || cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let row = rows
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)[y]
-                        .take()
-                        .expect("each row is claimed once by the atomic counter");
-                    if !trace_row(job, y, row) {
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    !cancel.load(Ordering::Relaxed)
+    let reports = trace_rows(
+        num_threads,
+        rows,
+        |(y, row), lost: &mut FrameSolveReport| !stop() && trace_row(&job, y, row, lost),
+    );
+    // A live frame keeps the picture of its valid samples; the caller shows the note.
+    let mut solve_report = FrameSolveReport::default();
+    for lost in reports {
+        solve_report.merge(lost);
+    }
+    frame_end(solve_report, stop(), warn_solve_failures)
+}
+
+/// The end of a frame whose threads are done. Only a frame that is handed out tells what it
+/// lost: a cut-off one is discarded, and its retry would tell it again.
+fn frame_end(
+    lost: FrameSolveReport,
+    stopped: bool,
+    warn: impl FnOnce(&FrameSolveReport),
+) -> PassEnd<FrameSolveReport> {
+    if stopped {
+        return PassEnd::Cancelled;
+    }
+    warn(&lost);
+    PassEnd::Done(lost)
 }
 
 struct ScanlineJob<'a, 'scene> {
     frame: &'a BackendFrame<'scene>,
-    spp: u32,
-    current_sample_count: u32,
     planes: &'a pleochroma::simd::PlanesSoA32,
+    tools: &'a PreparedTools,
     finishes: &'a [FacetFinish],
     prepared: &'a PreparedMaterial<'a>,
-    cancel: &'a AtomicBool,
+    /// The studio lights of the frame's environment (`None` for an HDR map).
+    lights: Option<&'a StudioLights>,
+    stop: StopCheck<'a>,
 }
 
-fn trace_row(job: &ScanlineJob<'_, '_>, y: usize, row: RowSlices<'_>) -> bool {
+fn trace_row(
+    job: &ScanlineJob<'_, '_>,
+    y: usize,
+    row: RowSlices<'_>,
+    report: &mut FrameSolveReport,
+) -> bool {
     let ScanlineJob {
         frame,
-        spp,
-        current_sample_count,
         planes: plane_soa,
+        tools: prepared_tools,
         finishes,
         prepared,
-        cancel,
+        lights,
+        stop,
     } = *job;
     let width = frame.width;
     let height = frame.height;
     let width_usize = width as usize;
     let RowSlices {
         acc: acc_row,
-        depth: depth_row,
-        normal: normal_row,
-        facet: facet_row,
+        mut guides,
     } = row;
     for x in 0..width_usize {
         let global_pixel_idx =
@@ -220,11 +251,10 @@ fn trace_row(job: &ScanlineJob<'_, '_>, y: usize, row: RowSlices<'_>) -> bool {
         // through the same shared functions.
         let rot = pixel_rotations(global_pixel_idx);
 
-        for s_idx in 0..spp {
-            if cancel.load(Ordering::Relaxed) {
+        for sample_number in frame.sample_offset..frame.sample_offset + frame.spp {
+            if stop() {
                 return false;
             }
-            let sample_number = current_sample_count - spp + s_idx;
             let draws = sample_draws(global_pixel_idx, sample_number, &rot);
 
             let ray = frame.camera.generate_ray(
@@ -236,27 +266,32 @@ fn trace_row(job: &ScanlineJob<'_, '_>, y: usize, row: RowSlices<'_>) -> bool {
                 draws.jitter_y,
             );
 
-            // Frosted girdle: `facet_finishes` is `&[]` when
-            // `RenderContext::girdle_frosted` is off, equivalent to
-            // `trace_spectral_ray` (every facet looks up
-            // `FacetFinish::default() == Polished`).
-            let sample_xyz = trace_spectral_ray_prepared(
-                ray,
-                StoneGeometry {
-                    planes: frame.planes,
-                    tools: frame.tools,
+            // `finishes`: the finishes of the frame with every ground facet surface added as
+            // frosted; empty for a stone that is polished all over.
+            let (sample_xyz, failed) = trace_spectral_ray_prepared_reported(
+                TraceRequest {
+                    ray: TraceRay {
+                        initial_ray: ray,
+                        max_bounces: frame.max_bounces,
+                        environment: frame.environment,
+                        rng_seed: draws.seed,
+                        hero_rand: draws.hero_rand,
+                    },
+                    geom: StoneGeometry {
+                        planes: frame.planes,
+                        tools: frame.tools,
+                    },
+                    plane_soa,
+                    prepared_tools,
+                    facet_finishes: finishes,
+                    fluorescence: frame.fluorescence,
+                    studio_lights: lights,
                 },
-                plane_soa,
-                finishes,
                 prepared,
-                frame.fluorescence,
-                frame.max_bounces,
-                frame.environment,
-                draws.seed,
-                draws.hero_rand,
-                Some(&mut primary_hit),
+                guides.is_some().then_some(&mut primary_hit),
                 frame.surface,
             );
+            report.record(global_pixel_idx, failed);
 
             // Non-finite samples are dropped: the accumulator never resets except on a scene
             // change, so one NaN or Inf would poison the pixel's running average from then on.
@@ -270,11 +305,13 @@ fn trace_row(job: &ScanlineJob<'_, '_>, y: usize, row: RowSlices<'_>) -> bool {
         // channel). AA jitter can put consecutive samples on different facets at a silhouette
         // edge. The denoiser's facet-identity term is a hard Kronecker delta, so a facet id
         // one sample stale costs at most a conservative edge stop, never a wrong blend.
-        depth_row[x] = primary_hit.map_or(1.0e6, |h| h.t);
-        normal_row[x] = primary_hit.map_or(Vec3::ZERO, |h| h.normal);
-        facet_row[x] = primary_hit.map_or(-1, |h| {
-            i32::try_from(h.facet_idx).expect("facet index fits i32")
-        });
+        if let Some(row) = guides.as_mut() {
+            row.depth[x] = primary_hit.map_or(1.0e6, |h| h.t);
+            row.normal[x] = primary_hit.map_or(Vec3::ZERO, |h| h.normal);
+            row.facet[x] = primary_hit.map_or(-1, |h| {
+                i32::try_from(h.facet_idx).expect("facet index fits i32")
+            });
+        }
     }
     true
 }
@@ -289,10 +326,17 @@ pub(super) fn measure_cpu_rate(frame: &BackendFrame<'_>, cancel: &AtomicBool) ->
     if cancel.load(Ordering::Relaxed) || frame.width == 0 || frame.height == 0 {
         return None;
     }
+    let prepared = match PreparedMaterial::try_new(frame.material) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            tracing::debug!(%error, "CPU rate probe declined the material");
+            return None;
+        }
+    };
     let planes = build_plane_soa(frame.planes);
+    let prepared_tools = PreparedTools::new(frame.tools);
     let finishes = merged_facet_finishes(frame.facet_finishes, frame.surface.facet_surfaces);
-    // Prepared before the clock starts: the kernels are a once-per-frame cost, not a sample cost.
-    let prepared = PreparedMaterial::new(frame.material);
+    let lights = frame.environment.studio_lights();
     let started = std::time::Instant::now();
     let mut completed = 0u32;
     for sample in 0..64u32 {
@@ -314,16 +358,22 @@ pub(super) fn measure_cpu_rate(frame: &BackendFrame<'_>, cancel: &AtomicBool) ->
             draws.jitter_y,
         );
         let value = trace_spectral_ray_prepared(
-            ray,
-            frame.stone(),
-            &planes,
-            &finishes,
+            TraceRequest {
+                ray: TraceRay {
+                    initial_ray: ray,
+                    max_bounces: frame.max_bounces,
+                    environment: frame.environment,
+                    rng_seed: draws.seed,
+                    hero_rand: draws.hero_rand,
+                },
+                geom: frame.stone(),
+                plane_soa: &planes,
+                prepared_tools: &prepared_tools,
+                facet_finishes: &finishes,
+                fluorescence: frame.fluorescence,
+                studio_lights: lights.as_ref(),
+            },
             &prepared,
-            frame.fluorescence,
-            frame.max_bounces,
-            frame.environment,
-            draws.seed,
-            draws.hero_rand,
             None,
             frame.surface,
         );

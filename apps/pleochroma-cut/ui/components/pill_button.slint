@@ -1,11 +1,12 @@
 import { Theme } from "../theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // The small text buttons of the viewport toolbar and of the Design panel, drawn by
 // hand but built once, so every one of them has the same hover, the same tooltip, the same
 // keyboard reach (Tab, then Space or Enter) and the same screen-reader wording:
 //
 //   * `PillButton`  -- a button that does something (Fit, Reset) or switches something on and
-//                      off (Snap, Preform, Tilt Curve). `lit` is the "on" look; `checkable`
+//                      off (Snap, Tint preform faces, Tilt Chart). `lit` is the "on" look; `checkable`
 //                      tells a screen reader it is a toggle.
 //   * `ModePill`    -- one of a group where exactly one is chosen (Solid, Path-traced, Both,
 //                      Diagram). Announced as a radio button.
@@ -23,6 +24,8 @@ export component PillButton inherits Rectangle {
     in property <string> text;
     // One plain sentence: what the button does. Shown as the tooltip.
     in property <string> hint;
+    // Why the button is greyed out; shown instead of the hint.
+    in property <string> reason;
     // The "on" look (a toggle that is on, or the panel the button opens being open).
     in property <bool> lit: false;
     // A toggle: a screen reader says whether it is on. Leave off for a plain action.
@@ -36,32 +39,19 @@ export component PillButton inherits Rectangle {
     height: 28px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: root.lit ? Theme.primary : (pill_touch.has-hover && root.enabled ? Theme.bg-elevated : Theme.bg-input);
-    border-width: pill_focus.has-focus ? 2px : 1px;
-    border-color: pill_focus.has-focus ? Theme.accent-cyan-hover : (root.lit ? Theme.accent-cyan : Theme.border-subtle);
+    background: root.lit ? Theme.primary : (press.has_hover ? Theme.bg-elevated : Theme.bg-input);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.lit ? Theme.accent-cyan : Theme.border-subtle);
 
     accessible-role: AccessibleRole.button;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-checkable: root.checkable;
     accessible-checked: root.lit;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    pill_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -75,16 +65,17 @@ export component PillButton inherits Rectangle {
         overflow: elide;
     }
 
-    pill_touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.clicked(); }
-    }
-
     if root.highlighted: Rectangle {
         border-width: 2px;
         border-color: Theme.accent-cyan;
         border-radius: Theme.radius-sm;
+    }
+
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -92,6 +83,8 @@ export component PillButton inherits Rectangle {
 export component ModePill inherits Rectangle {
     in property <string> text;
     in property <string> hint;
+    // Why the choice is greyed out; shown instead of the hint.
+    in property <string> reason;
     in property <bool> selected: false;
     // The open tutorial step is about this choice: it gets a cyan outline.
     in property <bool> highlighted: false;
@@ -102,32 +95,19 @@ export component ModePill inherits Rectangle {
     height: 28px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: root.selected ? Theme.primary : (mode_touch.has-hover && root.enabled ? Theme.bg-elevated : Theme.bg-input);
-    border-width: mode_focus.has-focus ? 2px : 1px;
-    border-color: mode_focus.has-focus ? Theme.accent-cyan-hover : (root.selected ? Theme.accent-cyan : Theme.border-subtle);
+    background: root.selected ? Theme.primary : (press.has_hover ? Theme.bg-elevated : Theme.bg-input);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.selected ? Theme.accent-cyan : Theme.border-subtle);
 
     accessible-role: AccessibleRole.radio-button;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-checkable: true;
     accessible-checked: root.selected;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.picked();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    mode_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.picked();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -141,16 +121,18 @@ export component ModePill inherits Rectangle {
         overflow: elide;
     }
 
-    mode_touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.picked(); }
-    }
-
     if root.highlighted: Rectangle {
         border-width: 2px;
         border-color: Theme.accent-cyan;
         border-radius: Theme.radius-sm;
+    }
+
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.reason;
+        takes_click: true;
+        pressed => { root.picked(); }
     }
 }
 
@@ -158,7 +140,11 @@ export component ModePill inherits Rectangle {
 // row with its neighbours (`horizontal-stretch`); `selected` fills it with the dialog's cyan.
 export component SegmentPill inherits Rectangle {
     in property <string> text;
+    // What a screen reader says when the text alone is ambiguous; empty: the text.
+    in property <string> reader_label;
     in property <string> hint;
+    // Why the segment is greyed out; shown instead of the hint.
+    in property <string> reason;
     in property <bool> selected: false;
     // A segment that cannot be picked right now (no remote worker, say) stays visible but dimmed.
     in property <bool> enabled: true;
@@ -168,32 +154,19 @@ export component SegmentPill inherits Rectangle {
     height: 28px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: root.selected ? Theme.accent-cyan : (segment_touch.has-hover && root.enabled ? Theme.surface-raised : Theme.surface-sunken);
-    border-width: segment_focus.has-focus ? 2px : 1px;
-    border-color: segment_focus.has-focus ? Theme.accent-cyan-hover : (root.selected ? Theme.accent-cyan : Theme.border-dialog);
+    background: root.selected ? Theme.accent-cyan : (press.has_hover ? Theme.surface-raised : Theme.surface-sunken);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.selected ? Theme.accent-cyan : Theme.border-dialog);
 
     accessible-role: AccessibleRole.radio-button;
-    accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-label: root.reader_label != "" ? root.reader_label : root.text;
+    accessible-description: press.said;
     accessible-checkable: true;
     accessible-checked: root.selected;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.picked();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    segment_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.picked();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -207,9 +180,11 @@ export component SegmentPill inherits Rectangle {
         overflow: elide;
     }
 
-    segment_touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.picked(); }
+        hint: root.hint;
+        reason: root.reason;
+        takes_click: true;
+        pressed => { root.picked(); }
     }
 }

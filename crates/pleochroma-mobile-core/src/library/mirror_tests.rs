@@ -1,6 +1,8 @@
 //! A sync into the phone's library, against a scripted computer: what lands, how it reads, and
 //! the rule that a synced design is written only by the sync.
 
+mod lost_connection;
+
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -505,51 +507,6 @@ fn deleting_a_synced_design_keeps_it_deleted() {
 }
 
 #[test]
-fn ten_failures_in_a_row_stop_as_interrupted() {
-    let fx = Fixture::new();
-    // The computer lists fifteen designs and cannot serve any of them.
-    let summaries = (1..=15)
-        .map(|n| {
-            design_summary_at(
-                n,
-                &format!("Design {n}"),
-                &format!("https://example.test/{n}"),
-                "1.0",
-                0,
-            )
-        })
-        .collect();
-    let transport = FakeTransport::new(summaries, Vec::new());
-    let handle = MirrorHandle::new();
-
-    let (outcome, stopped) =
-        fx.h()
-            .sync_with(&transport, SOURCE, phone_mirror_options(), &handle, |_| {});
-    assert!(stopped && handle.is_cancelled());
-    assert_eq!(transport.fetch_design_calls.load(Ordering::Relaxed), 10);
-    let MirrorOutcome::Cancelled(counts) = &outcome else {
-        panic!("the streak ends the run as cancelled: {outcome:?}");
-    };
-    assert_eq!(counts.failed, 10);
-
-    let settled = settle(
-        outcome,
-        stopped,
-        Some(RemoteLibraryError::Interrupted(
-            "The link broke.".to_owned(),
-        )),
-    );
-    let SyncOutcome::Interrupted { error, .. } = &settled else {
-        panic!("expected Interrupted, got {settled:?}");
-    };
-    assert_eq!(
-        error,
-        &RemoteLibraryError::Interrupted("The link broke.".to_owned())
-    );
-    assert!(settled.summary("Studio PC").contains("stopped answering"));
-}
-
-#[test]
 fn a_cancel_is_cancelled_and_a_failed_listing_names_its_reason() {
     let cancelled = settle(
         MirrorOutcome::Cancelled(MirrorCounts::default()),
@@ -771,6 +728,7 @@ fn the_progress_line_names_the_design() {
             ..MirrorCounts::default()
         },
         current_title: "Round Brilliant".to_owned(),
+        written: None,
     };
     assert_eq!(
         progress_text(&progress, "Studio PC"),

@@ -3,13 +3,31 @@
 // an empty console beside the window.
 //
 // Debug builds keep the console so `cargo run` shows panics and `tracing` output. A release
-// build has no stderr, which is why `install_tracing_subscriber` and `install_panic_logger`
-// also write to files.
+// build has no stderr. `install_panic_logger` therefore writes to a file, and so does
+// `install_tracing_subscriber` when the program was started with `--log`; without it the
+// messages of a release build are lost.
 //
 // No effect on non-Windows targets: the attribute is Windows-specific.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod crash_log;
 mod info_request;
+mod startup_failure;
+
+use std::{
+    fs::{File, OpenOptions},
+    path::PathBuf,
+    process::ExitCode,
+};
+
+/// The first of `places` that opens, created or appended to. Opens nothing when `enabled` is
+/// false.
+fn log_file(enabled: bool, mut places: impl Iterator<Item = PathBuf>) -> Option<File> {
+    if !enabled {
+        return None;
+    }
+    places.find_map(|path| OpenOptions::new().create(true).append(true).open(path).ok())
+}
 
 /// Installs the `tracing` subscriber: stderr, plus a log file when the app was started with
 /// `--log`.
@@ -21,36 +39,20 @@ mod info_request;
 /// Without `--log` no file is created. The file goes beside the executable, or into the temp
 /// directory when that is not writable. A failed setup never stops the app: it falls back to
 /// stderr.
-fn install_tracing_subscriber() {
+fn install_tracing_subscriber(log_enabled: bool) {
     use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt as _};
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("warn,pleochroma=info,pleochroma_cut=info"));
 
-    let file_name = "pleochroma-cut.log";
-    let beside_exe = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(file_name)));
-    let candidates = [beside_exe, Some(std::env::temp_dir().join(file_name))];
-    // Only a run started with `--log` writes the log file; the panic log below is
-    // separate and exists only after a crash.
-    let log_file = std::env::args()
-        .any(|arg| arg == "--log")
-        .then(|| {
-            candidates.into_iter().flatten().find_map(|path| {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .ok()
-            })
-        })
-        .flatten();
+    // Only a run started with `--log` writes the log file; the panic log is separate and
+    // exists only after a crash.
+    let file = log_file(log_enabled, crash_log::places("pleochroma-cut.log"));
 
     let stderr_layer = fmt::layer().with_writer(std::io::stderr).with_target(true);
     // `with_ansi(false)`: color escape codes have no business in a plain-text log
     // file a user might open in Notepad.
-    let file_layer = log_file.map(|file| {
+    let file_layer = file.map(|file| {
         fmt::layer()
             .with_writer(file)
             .with_ansi(false)
@@ -72,82 +74,31 @@ fn install_tracing_subscriber() {
 fn install_panic_logger() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // Beside the executable first, where a user finds it; then the temp directory, for
-        // an install location that is not writable.
-        let file_name = "pleochroma-cut-panic.log";
-        let beside_exe = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join(file_name)));
-        let candidates = [beside_exe, Some(std::env::temp_dir().join(file_name))];
-
         let thread = std::thread::current();
-        let entry = format!(
-            "---\nthread: {}\n{info}\nbacktrace: {}\n",
+        let what = format!(
+            "thread: {}\n{info}\nbacktrace: {}",
             thread.name().unwrap_or("<unnamed>"),
             std::backtrace::Backtrace::force_capture()
         );
-
-        for path in candidates.into_iter().flatten() {
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                && f.write_all(entry.as_bytes()).is_ok()
-            {
-                break;
-            }
-        }
+        crash_log::append(&what);
 
         previous(info);
     }));
 }
 
-/// Passes the saved UI scale (Edit > Preferences...) to the windowing layer as
-/// `SLINT_SCALE_FACTOR`.
-///
-/// The windowing layer reads it when the first window is created, so a change takes effect at
-/// the next start. Does nothing for the Automatic setting, and leaves a `SLINT_SCALE_FACTOR`
-/// the user set.
-///
-/// Every picking and raster path reads the window's real scale factor, so one value here
-/// keeps them consistent.
-fn apply_saved_ui_scale() {
-    if let Some(factor) = pleochroma_cut::gui::preferences::saved_ui_scale_factor() {
-        // SAFETY: this is the first thing `main` does, before the tracing subscriber, the
-        // panic hook, the window or any worker thread exists, so nothing else can be
-        // reading or writing the process environment while it changes.
-        unsafe { std::env::set_var("SLINT_SCALE_FACTOR", factor) };
-    }
-}
-
-/// The per-user cache folder of the platform: `%LOCALAPPDATA%`, `~/Library/Caches`,
-/// `$XDG_CACHE_HOME` or `~/.cache`. `None` when none of those variables is set.
-#[cfg(feature = "gpu")]
-fn platform_cache_dir() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-    if cfg!(target_os = "windows") {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library").join("Caches"))
-    } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-        Some(PathBuf::from(xdg))
-    } else {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
-    }
-}
-
 /// Points the GPU driver's pipeline cache at `<cache>/pleochroma/pipeline_cache`.
 ///
 /// Without it every start recompiles the megakernel before the first pixel. Must run before the
-/// first renderer is created; a no-op without a cache folder.
+/// first renderer is created; a no-op when no variable names an absolute folder.
 ///
 /// While the RADV scheduler workaround is active (`ACO_DEBUG` names it) the folder is
 /// `pipeline_cache-<value>`, so a pipeline compiled with the stock scheduler is never reused
 /// with the workaround.
 #[cfg(feature = "gpu")]
 fn enable_gpu_pipeline_cache() {
-    use pleochroma::renderer::gpu_driver::{pipeline_cache_folder, workaround_active};
+    use pleochroma::renderer::gpu_driver::{
+        pipeline_cache_folder, platform_cache_dir, workaround_active,
+    };
     let Some(base) = platform_cache_dir() else {
         return;
     };
@@ -159,17 +110,24 @@ fn enable_gpu_pipeline_cache() {
     }
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
+    // First of all, so that a panic of any later step leaves a trace.
+    install_panic_logger();
     // `--help` and `--version` answer and exit before anything else: no RADV restart wait, no
     // Slint, no GPU. A release build has no console, so the answer finds its own way out.
-    if info_request::answer_if_requested(std::env::args_os().skip(1)) {
-        return Ok(());
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(shown) = info_request::answer_if_requested(args.iter().cloned()) {
+        // No channel is left to say it on, so the exit code does.
+        return if shown {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
-    // Before ANY thread, Slint call or GPU call: the environment is only safe to change while
-    // the process is still single-threaded, and Mesa reads `ACO_DEBUG` when the Vulkan device
-    // is created. The RADV scheduler workaround comes first of all: when this instance
-    // replaces another one (a restart) it also waits here until that one is gone.
-    let radv_status = pleochroma_cut::gui::radv_workaround::apply_at_startup();
+    // SAFETY: before this only the panic hook was installed, which touches the environment only
+    // when a panic is written, and the information check only scans arguments. The process is
+    // still single-threaded and Slint and Vulkan have yet to initialize.
+    let radv_status = unsafe { pleochroma_cut::gui::radv_workaround::apply_at_startup(&args) };
     // The app's estimator is `Estimator::APP_DEFAULT`, set before any GPU work, warm-up or frame.
     pleochroma::optics::raytracer::set_default_estimator(
         pleochroma::optics::raytracer::Estimator::APP_DEFAULT,
@@ -178,18 +136,44 @@ fn main() -> anyhow::Result<()> {
     // library (the harness itself never runs `main`). Before anything reads the library path.
     #[cfg(feature = "ui-harness")]
     pleochroma_cut::harness_support::disarm_seams();
-    apply_saved_ui_scale();
-    install_tracing_subscriber();
-    install_panic_logger();
+    // SAFETY: the tracing subscriber, the pipeline cache, the window and every worker thread
+    // come later (only the panic hook, which reads the environment only when a panic is written,
+    // the argument check and the single-threaded RADV step ran;
+    // `tests/startup_environment.rs` pins the order), so nothing else can be reading or writing
+    // the process environment.
+    unsafe { pleochroma_cut::gui::preferences::apply_saved_ui_scale() };
+    install_tracing_subscriber(pleochroma_cut::gui::startup_file::has_log_flag(&args));
     pleochroma_cut::gui::radv_workaround::log_startup_status(&radv_status);
     #[cfg(feature = "gpu")]
     enable_gpu_pipeline_cache();
     // `pleochroma-cut <file>` (what an OS "open with" or double-click association
     // runs) opens that file once the window is up; flags such as `--log` are skipped.
-    if let Some(path) =
-        pleochroma_cut::gui::startup_file::path_from_args(std::env::args_os().skip(1))
-    {
+    if let Some(path) = pleochroma_cut::gui::startup_file::path_from_args(args.iter().cloned()) {
         pleochroma_cut::gui::startup_file::request_open_at_startup(path);
     }
-    pleochroma_cut::gui::main()
+    match pleochroma_cut::gui::run_gui_with_args(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            startup_failure::tell(&error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_file;
+
+    #[test]
+    fn a_log_file_exists_only_when_it_was_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let unasked = dir.path().join("a.log");
+        assert!(log_file(false, [unasked.clone()].into_iter()).is_none());
+        assert!(!unasked.exists());
+        let bad = dir.path().join("missing").join("a.log");
+        let good = dir.path().join("b.log");
+        assert!(log_file(true, [bad, good.clone()].into_iter()).is_some());
+        assert!(good.exists());
+        assert!(log_file(true, std::iter::empty()).is_none());
+    }
 }

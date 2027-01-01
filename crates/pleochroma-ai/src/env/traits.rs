@@ -3,16 +3,16 @@
 //! # Conventions shared by both environments
 //!
 //! - Angles are degrees. `Design` tier angles are SIGNED: crown positive, pavilion negative.
-//! - Scores are the `ObjectiveWeights::score` figure, `0..=100`, LOWER is better.
+//! - Scores are composite loss points. Lower is better. The scale depends on the active
+//!   objective terms and can exceed 100 points.
 //! - The MDP is greedy: a candidate design replaces the current one only when it is valid,
 //!   passes the girdle and manufacturability gates and scores strictly lower. The state
 //!   therefore never gets worse, and a rejected proposal leaves it untouched.
 //! - A step may try its action at several scales (a line search, see
 //!   [`GemstoneRlEnv::step_scaled`]); the first improving candidate is accepted and ONE step
 //!   is counted. [`GemstoneRlEnv::step`] is the single-scale case.
-//! - The score is the optical `ObjectiveWeights::score`, plus the yield term when the weights
-//!   weigh the yield and the yield is measurable. Both face-up tone goals are measured and
-//!   scored through the shared core scorer.
+//! - The shared core scorer measures the optical terms, including both face-up tone goals.
+//!   The composite includes measurable yield when weighted and the shape penalty when configured.
 
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,8 @@ pub enum StepRejection {
     ManufacturabilityRegression,
     /// The candidate is a valid stone that does not score lower than the current one.
     NotImproved,
+    /// The episode already ended. Reset it before proposing another action.
+    EpisodeEnded,
 }
 
 /// Telemetry information returned alongside a transition step.
@@ -115,12 +117,26 @@ pub struct StepInfo {
     /// The line-search scale of the accepted candidate (`Some(1.0)` = the action as
     /// proposed, `Some(0.5)` = half of it); `None` when no candidate was accepted.
     pub scale: Option<f32>,
-    /// Candidates scored in this step: those that reached the scorer, whatever the gates and
-    /// the acceptance decided (at most the number of scales). `0` when the action was refused
-    /// before any scoring (wrong length, non-finite delta, unsafe angle at every scale); a
-    /// candidate refused before scoring costs nothing and is not counted.
+    /// Candidates sent to the scorer, including candidates the scorer could not evaluate.
+    /// The count lies in `0..=attempted_scales` for newly recorded transitions.
     #[serde(default)]
-    pub evaluations: u8,
+    pub evaluations: usize,
+    /// Usable scales visited, including pre-scoring refusals and identity proposals.
+    /// Absent in older records, whose evaluation count may have saturated at 255.
+    #[serde(default)]
+    pub attempted_scales: Option<usize>,
+    /// Scorer calls made before deciding whether their scales were needed. The
+    /// current sequential search makes none. Absent in historical records.
+    #[serde(default)]
+    pub speculative_evaluations: Option<usize>,
+}
+
+impl StepInfo {
+    /// Whether the recorded count is known to have avoided legacy saturation.
+    #[must_use]
+    pub const fn evaluations_exact(&self) -> bool {
+        self.attempted_scales.is_some() || self.evaluations < u8::MAX as usize
+    }
 }
 
 /// Reinforcement learning environment trait for gemstone design search.
@@ -143,7 +159,7 @@ pub trait GemstoneRlEnv {
     /// Exactly [`Self::step_scaled`] with `scales = [1.0]`, bit for bit.
     fn step(&mut self, action: &Self::Action) -> Step<Self::Observation>;
 
-    /// Apply an action along a line search and return the transition step.
+    /// Apply an action along a serial line search and return the transition step.
     ///
     /// Each scale in `scales`, in order, multiplies every delta of the action; the first
     /// candidate that is a valid stone, passes both gates and scores strictly lower is
@@ -152,6 +168,7 @@ pub trait GemstoneRlEnv {
     /// accepted, the first one tried; [`StepInfo::scale`] names the accepted scale and
     /// [`StepInfo::evaluations`] counts the candidates scored. A scale that is not finite and
     /// positive is skipped, and an empty list (or one with no usable scale) behaves like
-    /// `[1.0]`.
+    /// `[1.0]`. After termination or truncation, calls leave the episode unchanged,
+    /// report `EpisodeEnded` and return zero reward and search work.
     fn step_scaled(&mut self, action: &Self::Action, scales: &[f64]) -> Step<Self::Observation>;
 }

@@ -1,14 +1,15 @@
 //! What the Compare step shows besides the pictures.
 //!
-//! That is the per-pixel colour difference, the
-//! leave-one-view-out table, the model comparison, the predicted colour chips with their
+//! That is the per-pixel color difference, the
+//! leave-one-view-out table, the model comparison, the predicted color chips with their
 //! uncertainty, the fit's warnings and the "This looks zoned" prompt. All of it is derived from
 //! the fit result and is free of window types.
 
 use pleochroma::color::body_color::{Illuminant, delta_e_2000, srgb_to_lab};
 use pleochroma_cut_core::rough_plan::{
     colour_fit::solve::{
-        ChoiceReason, ColourFit, LovoReport, ModelComparison, ModelKind, WarningKind,
+        ChoiceReason, ColourFit, LovoReport, ModelComparison, ModelKind, PredictionConfig,
+        WarningKind,
     },
     photometry::linear_to_srgb,
 };
@@ -28,12 +29,12 @@ impl TextRow {
     }
 }
 
-/// A colour difference above this many CIEDE2000 units is shown as a warning.
+/// A color difference above this many CIEDE2000 units is shown as a warning.
 pub const WARN_DELTA_E: f64 = 3.0;
 
-// --- Colours ---------------------------------------------------------------------------------
+// --- Colors ---------------------------------------------------------------------------------
 
-/// The CIE L*a*b* colour (D65) as sRGB bytes, clipped to the gamut.
+/// The CIE L*a*b* color (D65) as sRGB bytes, clipped to the gamut.
 #[must_use]
 pub fn lab_to_srgb8(lab: [f64; 3]) -> [u8; 3] {
     const WHITE: [f64; 3] = [0.950_47, 1.0, 1.088_83];
@@ -70,11 +71,6 @@ pub fn lab_to_srgb8(lab: [f64; 3]) -> [u8; 3] {
             f64::mul_add(-0.204_025_9, y, 0.055_643_4 * x),
         ),
     ];
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the byte value is rounded and clamped to 0..=255 before the cast"
-    )]
     let encode = |channel: f64| {
         let channel = channel.clamp(0.0, 1.0);
         let encoded = if channel <= 0.003_130_8 {
@@ -82,12 +78,60 @@ pub fn lab_to_srgb8(lab: [f64; 3]) -> [u8; 3] {
         } else {
             f64::mul_add(1.055, channel.powf(1.0 / 2.4), -0.055)
         };
-        (encoded * 255.0).round().clamp(0.0, 255.0) as u8
+        u8::try_from(pleochroma::cast::f64_to_u32(
+            (encoded * 255.0).round().clamp(0.0, 255.0),
+        ))
+        .unwrap_or(u8::MAX)
     };
     [encode(linear[0]), encode(linear[1]), encode(linear[2])]
 }
 
-/// The Lab colour of a linear camera value, read as linear sRGB relative to the white backlight.
+/// A camera's native values (relative to the white backlight) as linear sRGB.
+///
+/// It is the 3x3 that takes them to XYZ, scaled per XYZ axis so that the white backlight, the
+/// value `(1, 1, 1)`, lands on the D65 white, then to linear sRGB.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraSpace(pub [[f32; 3]; 3]);
+
+impl CameraSpace {
+    /// The space of a RAW file's camera matrix (three rows of four channels; the fourth
+    /// channel is not used). `None` when the matrix is zero or has no usable white.
+    #[must_use]
+    pub fn from_camera_to_xyz(matrix: &[[f32; 4]; 3]) -> Option<Self> {
+        const D65: [f32; 3] = [0.950_47, 1.0, 1.088_83];
+        const XYZ_TO_SRGB: [[f32; 3]; 3] = [
+            [3.240_454_2, -1.537_138_5, -0.498_531_4],
+            [-0.969_266, 1.876_010_8, 0.041_556_0],
+            [0.055_643_4, -0.204_025_9, 1.057_225_2],
+        ];
+        let m: [[f32; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| matrix[r][c]));
+        let white: [f32; 3] = std::array::from_fn(|r| m[r].iter().sum());
+        if white.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+            return None;
+        }
+        let scaled: [[f32; 3]; 3] =
+            std::array::from_fn(|r| std::array::from_fn(|c| m[r][c] * D65[r] / white[r]));
+        Some(Self(std::array::from_fn(|r| {
+            std::array::from_fn(|c| (0..3).map(|k| XYZ_TO_SRGB[r][k] * scaled[k][c]).sum())
+        })))
+    }
+
+    fn to_linear_srgb(self, v: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|r| (0..3).map(|c| self.0[r][c] * v[c]).sum())
+    }
+}
+
+/// The Lab color of a linear camera value relative to the white backlight.
+///
+/// With a camera space the value is first taken through that camera's matrix to XYZ; without one
+/// it is read as linear sRGB (an approximation for a camera whose matrix is not known).
+#[must_use]
+pub fn linear_to_lab_in(rgb: [f32; 3], space: Option<&CameraSpace>) -> [f64; 3] {
+    let rgb = space.map_or(rgb, |s| s.to_linear_srgb(rgb));
+    linear_to_lab(rgb)
+}
+
+/// The Lab color of a linear camera value, read as linear sRGB relative to the white backlight.
 #[must_use]
 pub fn linear_to_lab(rgb: [f32; 3]) -> [f64; 3] {
     let encode = |v: f32| {
@@ -100,14 +144,58 @@ pub fn linear_to_lab(rgb: [f32; 3]) -> [f64; 3] {
     srgb_to_lab([encode(rgb[0]), encode(rgb[1]), encode(rgb[2])])
 }
 
-/// The CIEDE2000 difference between an observed and a predicted linear value.
+/// Where a click in a pane lands in a picture drawn contained in it, as fractions of the
+/// picture; `None` on the padding around it or in an empty pane.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a CIEDE2000 difference is stored as f32; values are in the normal float range"
-)]
-pub fn delta_e_pixel(observed: [f32; 3], predicted: [f32; 3]) -> f32 {
-    delta_e_2000(linear_to_lab(observed), linear_to_lab(predicted)) as f32
+pub fn contained_fraction(click: [f32; 2], pane: [f32; 2], image: [f32; 2]) -> Option<[f32; 2]> {
+    if pane
+        .iter()
+        .chain(image.iter())
+        .any(|v| !v.is_finite() || *v <= 0.0)
+    {
+        return None;
+    }
+    let scale = (pane[0] / image[0]).min(pane[1] / image[1]);
+    let shown = [image[0] * scale, image[1] * scale];
+    let origin = [(pane[0] - shown[0]) / 2.0, (pane[1] - shown[1]) / 2.0];
+    let fx = (click[0] - origin[0]) / shown[0];
+    let fy = (click[1] - origin[1]) / shown[1];
+    ((0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy)).then_some([fx, fy])
+}
+
+/// The new center of the zoomed pictures after a click, as fractions of the picture: the point
+/// under the pointer. `None` for a click beside the picture, in an empty pane, or without a
+/// picture.
+#[must_use]
+pub fn centre_after_click(
+    centre: [f64; 2],
+    zoom: i32,
+    click: [f32; 2],
+    pane: [f32; 2],
+    image: Option<[f32; 2]>,
+) -> Option<[f64; 2]> {
+    let [fx, fy] = image.and_then(|image| contained_fraction(click, pane, image))?;
+    let zoom = f64::from(zoom.max(1));
+    let origin = |c: f64| (c - 0.5 / zoom).clamp(0.0, 1.0 - 1.0 / zoom);
+    Some([
+        origin(centre[0]) + f64::from(fx.clamp(0.0, 1.0)) / zoom,
+        origin(centre[1]) + f64::from(fy.clamp(0.0, 1.0)) / zoom,
+    ])
+}
+
+/// The CIEDE2000 difference between an observed and a predicted linear value, each side taken
+/// through its own camera space (`None`: read as linear sRGB).
+#[must_use]
+pub fn delta_e_pixel_in(
+    observed: [f32; 3],
+    observed_space: Option<&CameraSpace>,
+    predicted: [f32; 3],
+    predicted_space: Option<&CameraSpace>,
+) -> f32 {
+    pleochroma::cast::f64_to_f32(delta_e_2000(
+        linear_to_lab_in(observed, observed_space),
+        linear_to_lab_in(predicted, predicted_space),
+    ))
 }
 
 /// Summary of a difference map.
@@ -128,11 +216,16 @@ pub struct DeltaStats {
 /// The per-pixel CIEDE2000 difference between `observed` and `gain * predicted` where `valid`
 /// is true and both are finite. Other pixels get 0 and are not counted.
 ///
+/// The observed photo is read in the camera space of the camera that took it and the prediction
+/// in the space of the calibrated camera (`None`: read as linear sRGB).
+///
 /// Returns the differences, which pixels were used, and their statistics.
 #[must_use]
-pub fn delta_e_map(
+pub fn delta_e_map_in(
     observed: &[[f32; 3]],
+    observed_space: Option<&CameraSpace>,
     predicted: &[[f32; 3]],
+    predicted_space: Option<&CameraSpace>,
     valid: &[bool],
     gain: f32,
 ) -> (Vec<f32>, Vec<bool>, DeltaStats) {
@@ -149,7 +242,7 @@ pub fn delta_e_map(
         if o.iter().chain(p.iter()).any(|v| !v.is_finite()) {
             continue;
         }
-        let d = delta_e_pixel(o, p);
+        let d = delta_e_pixel_in(o, observed_space, p, predicted_space);
         delta[i] = d;
         used[i] = true;
         values.push(d);
@@ -165,16 +258,17 @@ pub fn stats(mut values: Vec<f32>) -> DeltaStats {
     }
     values.sort_by(f32::total_cmp);
     let n = values.len();
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "q is in 0..=1, so the rounded rank is between 0 and n - 1"
-    )]
-    let at = |q: f64| values[(((n - 1) as f64) * q).round() as usize];
+    // The median of an even count is the mean of the two middle values.
+    let median = if n % 2 == 0 {
+        values[n / 2 - 1].midpoint(values[n / 2])
+    } else {
+        values[n / 2]
+    };
+    let at = |q: f64| values[pleochroma::cast::f64_to_usize((((n - 1) as f64) * q).round())];
     DeltaStats {
         count: n,
         mean: values.iter().sum::<f32>() / n as f32,
-        median: at(0.5),
+        median,
         p95: at(0.95),
         max: values[n - 1],
     }
@@ -195,15 +289,21 @@ pub fn stats_text(stats: &DeltaStats) -> String {
 
 // --- Tables ----------------------------------------------------------------------------------
 
+/// The name of rig view `view`, by its number when `names` has none for it.
+#[must_use]
+pub fn view_name(names: &[String], view: usize) -> String {
+    names
+        .get(view)
+        .cloned()
+        .unwrap_or_else(|| format!("View {}", view + 1))
+}
+
 /// The leave-one-view-out table: one line per held-out view and a summary line.
 #[must_use]
 pub fn lovo_rows(report: &LovoReport, view_names: &[String]) -> Vec<TextRow> {
     let mut rows = Vec::with_capacity(report.entries.len() + 1);
     for entry in &report.entries {
-        let name = view_names
-            .get(entry.view)
-            .cloned()
-            .unwrap_or_else(|| format!("View {}", entry.view + 1));
+        let name = view_name(view_names, entry.view);
         rows.push(TextRow {
             text: format!(
                 "{name}: predicted from the other views, off by {:.1} dE ({} pixels)",
@@ -270,25 +370,27 @@ pub fn model_rows(comparison: &ModelComparison) -> Vec<TextRow> {
     rows
 }
 
-/// A predicted colour with its uncertainty.
+/// A predicted color with its uncertainty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChipRow {
     /// What it is: `"Zone 1, 7 mm, D65"`.
     pub label: String,
-    /// The colour.
+    /// The color.
     pub srgb: [u8; 3],
     /// The numbers: `"Lab 62.1, 41.0, 55.2 ± 1.8 dE (metamer spread 3.2 dE)"`.
     pub text: String,
 }
 
-/// The name of an illuminant for a chip.
+/// The name of an illuminant for a chip; `None` for a lamp that sends no visible light, under
+/// which there is no color to show.
 #[must_use]
-pub fn illuminant_name(illuminant: Illuminant) -> String {
+pub fn illuminant_name(illuminant: Illuminant) -> Option<String> {
     match illuminant {
-        Illuminant::D65 => "D65".to_owned(),
-        Illuminant::Planckian(t) if (t - 2856.0).abs() < 1.0 => "A".to_owned(),
-        Illuminant::Planckian(t) => format!("{t:.0} K"),
-        other => format!("{other:?}"),
+        Illuminant::D65 => Some("D65".to_owned()),
+        Illuminant::Planckian(t) if (t - 2856.0).abs() < 1.0 => Some("A".to_owned()),
+        Illuminant::Planckian(t) => Some(format!("{t:.0} K")),
+        Illuminant::Led(kind) => Some(kind.name().to_owned()),
+        Illuminant::UvLongWave365 | Illuminant::UvShortWave254 => None,
     }
 }
 
@@ -302,25 +404,63 @@ pub fn zone_name(zone: usize) -> String {
     }
 }
 
-/// The predicted colours of the shown model: every zone, at the reference size and the planned
+/// A stone width as the fit used it, in the shortest form that reads back as the same number:
+/// "7 mm", "6.5 mm".
+#[must_use]
+pub fn fit_width_text(mm: f64) -> String {
+    format!("{mm} mm")
+}
+
+/// The heading of the predicted colors: the reference width and every other width the fit
+/// predicted for.
+#[must_use]
+pub fn predicted_heading(fit: &ColourFit) -> String {
+    let reference = fit_width_text(PredictionConfig::default().reference_mm);
+    let mut widths: Vec<f64> = fit
+        .chosen_fit()
+        .predictions
+        .iter()
+        .map(|p| p.size_mm)
+        .collect();
+    widths.sort_by(f64::total_cmp);
+    let mut others: Vec<String> = widths
+        .into_iter()
+        .map(fit_width_text)
+        .filter(|text| *text != reference)
+        .collect();
+    others.dedup();
+    let mut heading = format!("Predicted Colors (Reference {reference}");
+    for other in others {
+        heading.push_str(" and ");
+        heading.push_str(&other);
+    }
+    heading.push(')');
+    heading
+}
+
+/// The predicted colors of the shown model: every zone, at the reference size and the planned
 /// size, under D65 and A, with the ± CIEDE2000 radius of the fit's uncertainty.
 #[must_use]
 pub fn chip_rows(fit: &ColourFit) -> Vec<ChipRow> {
-    let mut predictions: Vec<_> = fit.chosen_fit().predictions.iter().collect();
-    predictions.sort_by(|a, b| {
+    let mut predictions: Vec<_> = fit
+        .chosen_fit()
+        .predictions
+        .iter()
+        .filter_map(|p| illuminant_name(p.illuminant).map(|light| (p, light)))
+        .collect();
+    predictions.sort_by(|(a, a_light), (b, b_light)| {
         a.zone
             .cmp(&b.zone)
             .then(a.size_mm.total_cmp(&b.size_mm))
-            .then_with(|| illuminant_name(a.illuminant).cmp(&illuminant_name(b.illuminant)))
+            .then_with(|| a_light.cmp(b_light))
     });
     predictions
         .into_iter()
-        .map(|p| ChipRow {
+        .map(|(p, light)| ChipRow {
             label: format!(
-                "{}, {:.0} mm, {}",
+                "{}, {}, {light}",
                 zone_name(p.zone),
-                p.size_mm,
-                illuminant_name(p.illuminant)
+                fit_width_text(p.size_mm)
             ),
             srgb: lab_to_srgb8(p.lab),
             text: format!(
@@ -465,136 +605,10 @@ pub(super) mod fixtures {
                 kind: WarningKind::NotConverged,
                 message: "The fit did not converge.".to_owned(),
             }],
+            setup: None,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{fixtures::sample_fit, *};
-
-    #[test]
-    fn lab_and_srgb_agree() {
-        for srgb in [
-            [0.8, 0.2, 0.1],
-            [0.1, 0.5, 0.9],
-            [0.5, 0.5, 0.5],
-            [0.0, 0.0, 0.0],
-        ] {
-            let lab = srgb_to_lab(srgb);
-            let bytes = lab_to_srgb8(lab);
-            for c in 0..3 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "the test colours are in 0..=1, so the rounded byte value is 0..=255"
-                )]
-                let want = (srgb[c] * 255.0_f64).round() as i32;
-                assert!(
-                    (i32::from(bytes[c]) - want).abs() <= 1,
-                    "{srgb:?} {bytes:?}"
-                );
-            }
-        }
-        // Out of gamut is clipped, not wrapped.
-        let vivid = lab_to_srgb8([50.0, 120.0, 100.0]);
-        assert_eq!(vivid[0], 255);
-    }
-
-    #[test]
-    fn equal_colours_differ_by_zero_and_the_gain_matters() {
-        let a = [0.4_f32, 0.3, 0.2];
-        assert!(delta_e_pixel(a, a) < 1e-4);
-        assert!(delta_e_pixel(a, [0.2, 0.3, 0.4]) > 5.0);
-        let observed = vec![a; 4];
-        let predicted = vec![[0.2_f32, 0.15, 0.1]; 4];
-        let valid = vec![true; 4];
-        let (off, _, off_stats) = delta_e_map(&observed, &predicted, &valid, 1.0);
-        let (on, _, on_stats) = delta_e_map(&observed, &predicted, &valid, 2.0);
-        assert!(off[0] > 5.0);
-        assert!(on[0] < 1e-3);
-        assert!(on_stats.mean < off_stats.mean);
-    }
-
-    #[test]
-    fn the_map_skips_invalid_and_non_finite_pixels() {
-        let observed = vec![[0.5_f32; 3], [0.5; 3], [f32::NAN, 0.5, 0.5]];
-        let predicted = vec![[0.4_f32; 3]; 3];
-        let (delta, used, s) = delta_e_map(&observed, &predicted, &[true, false, true], 1.0);
-        assert_eq!(used, vec![true, false, false]);
-        assert!(delta[0] > 0.0);
-        assert_eq!(delta[1], 0.0);
-        assert_eq!(s.count, 1);
-    }
-
-    #[test]
-    fn statistics_of_a_known_list() {
-        let s = stats(vec![4.0, 1.0, 2.0, 3.0, 10.0]);
-        assert_eq!(s.count, 5);
-        assert!((s.mean - 4.0).abs() < 1e-6);
-        assert_eq!(s.median, 3.0);
-        assert_eq!(s.max, 10.0);
-        assert_eq!(stats(Vec::new()), DeltaStats::default());
-        assert!(stats_text(&s).contains("median 3.0"));
-        assert!(stats_text(&DeltaStats::default()).contains("Nothing"));
-    }
-
-    #[test]
-    fn the_lovo_table_flags_large_misses() {
-        let fit = sample_fit();
-        let names = vec!["+X upper".to_owned()];
-        let rows = lovo_rows(fit.lovo.as_ref().unwrap(), &names);
-        assert_eq!(rows.len(), 3);
-        assert!(rows[0].text.starts_with("+X upper:"));
-        assert!(!rows[0].warn);
-        assert!(rows[1].text.starts_with("View 2:"));
-        assert!(rows[1].warn);
-        assert!(rows[2].text.contains("Median 2.9"));
-    }
-
-    #[test]
-    fn the_model_table_names_the_choice() {
-        let rows = model_rows(&sample_fit().comparison);
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].text.starts_with("Smooth Spectrum Model (B)"));
-        assert!(rows[1].text.contains("the only model fitted"));
-    }
-
-    #[test]
-    fn chips_are_sorted_and_labelled() {
-        let chips = chip_rows(&sample_fit());
-        let labels: Vec<_> = chips.iter().map(|c| c.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "Base Zone, 7 mm, A",
-                "Base Zone, 7 mm, D65",
-                "Zone 1, 7 mm, D65",
-                "Zone 1, 12 mm, A",
-            ]
-        );
-        assert!(chips[0].text.contains("1.8 dE"));
-        assert_ne!(chips[0].srgb, [0, 0, 0]);
-    }
-
-    #[test]
-    fn warnings_and_the_zoned_prompt() {
-        let fit = sample_fit();
-        let rows = warning_rows(&fit);
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].warn);
-        assert!(rows[1].text.contains("limits"));
-        assert!(zoned_prompt(&fit).unwrap().starts_with("This looks zoned."));
-        let mut calm = fit;
-        calm.suggest_zoning = false;
-        assert_eq!(zoned_prompt(&calm), None);
-    }
-
-    #[test]
-    fn illuminant_names() {
-        assert_eq!(illuminant_name(Illuminant::D65), "D65");
-        assert_eq!(illuminant_name(Illuminant::Planckian(2856.0)), "A");
-        assert_eq!(illuminant_name(Illuminant::Planckian(4000.0)), "4000 K");
-        assert_eq!(zone_name(0), "Base Zone");
-        assert_eq!(zone_name(2), "Zone 2");
-    }
-}
+mod tests;

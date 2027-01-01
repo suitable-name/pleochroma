@@ -11,7 +11,8 @@ use super::super::{
         sampling::hash_u32,
         surface::{EdgeAbrasion, FacetSurface, FacetingMachine, SurfaceScene},
     },
-    inner::trace_spectral_ray_inner_geom_events_surface,
+    TraceRay, TraceRequest,
+    inner::{TraceExtras, TraceSwitches, trace_spectral_ray_inner_geom_events_surface_prepared},
     test_support::{bits, ray_for, seeded},
     trace_spectral_ray_attributed_soa_geom, trace_spectral_ray_attributed_soa_geom_surface,
     trace_spectral_ray_with_finish_soa_geom, trace_spectral_ray_with_finish_soa_geom_surface,
@@ -52,58 +53,33 @@ fn an_ideal_surface_scene_changes_no_bit() {
     for finishes in [&[][..], &mixed[..]] {
         for i in 0..400 {
             let (seed, hero) = seeded(SEED_BASE, i);
-            let plain = trace_spectral_ray_with_finish_soa_geom(
-                ray_for(i),
+            let request = TraceRequest {
+                ray: TraceRay {
+                    initial_ray: ray_for(i),
+                    max_bounces: 12,
+                    environment,
+                    rng_seed: seed,
+                    hero_rand: hero,
+                },
                 geom,
-                &plane_soa,
-                finishes,
-                &material,
+                plane_soa: &plane_soa,
+                prepared_tools: crate::geometry::tool::PreparedTools::none(),
+                facet_finishes: finishes,
                 fluorescence,
-                12,
-                environment,
-                seed,
-                hero,
-                None,
-            );
+                studio_lights: None,
+            };
+            let plain = trace_spectral_ray_with_finish_soa_geom(request, &material, None);
             let with_scene = trace_spectral_ray_with_finish_soa_geom_surface(
-                ray_for(i),
-                geom,
-                &plane_soa,
-                finishes,
+                request,
                 &material,
-                fluorescence,
-                12,
-                environment,
-                seed,
-                hero,
                 None,
                 SurfaceScene::IDEAL,
             );
             assert_eq!(bits(plain), bits(with_scene), "sample {i}");
-            let (attributed, _) = trace_spectral_ray_attributed_soa_geom(
-                ray_for(i),
-                geom,
-                &plane_soa,
-                finishes,
-                &material,
-                fluorescence,
-                12,
-                environment,
-                seed,
-                hero,
-                None,
-            );
+            let (attributed, _) = trace_spectral_ray_attributed_soa_geom(request, &material, None);
             let (attributed_scene, _) = trace_spectral_ray_attributed_soa_geom_surface(
-                ray_for(i),
-                geom,
-                &plane_soa,
-                finishes,
+                request,
                 &material,
-                fluorescence,
-                12,
-                environment,
-                seed,
-                hero,
                 None,
                 SurfaceScene::IDEAL,
             );
@@ -137,30 +113,37 @@ fn a_ground_word_is_a_frosted_finish() {
     for (environment, material) in [(studio, &clear), (hdr, &hazy)] {
         for i in 0..300 {
             let (seed, hero) = seeded(SEED_BASE, i);
-            let by_list = trace_spectral_ray_with_finish_soa_geom(
-                ray_for(i),
-                geom,
-                &plane_soa,
-                &list,
-                material,
-                fluorescence,
-                12,
+            let ray = TraceRay {
+                initial_ray: ray_for(i),
+                max_bounces: 12,
                 environment,
-                seed,
-                hero,
+                rng_seed: seed,
+                hero_rand: hero,
+            };
+            let by_list = trace_spectral_ray_with_finish_soa_geom(
+                TraceRequest {
+                    ray,
+                    geom,
+                    plane_soa: &plane_soa,
+                    prepared_tools: crate::geometry::tool::PreparedTools::none(),
+                    facet_finishes: &list,
+                    fluorescence,
+                    studio_lights: None,
+                },
+                material,
                 None,
             );
             let by_word = trace_spectral_ray_with_finish_soa_geom_surface(
-                ray_for(i),
-                geom,
-                &plane_soa,
-                &[],
+                TraceRequest {
+                    ray,
+                    geom,
+                    plane_soa: &plane_soa,
+                    prepared_tools: crate::geometry::tool::PreparedTools::none(),
+                    facet_finishes: &[],
+                    fluorescence,
+                    studio_lights: None,
+                },
                 material,
-                fluorescence,
-                12,
-                environment,
-                seed,
-                hero,
                 None,
                 scene,
             );
@@ -198,25 +181,31 @@ fn nee_through_an_abraded_edge_converges_to_the_phase_sampled_mean() {
     };
     let fluorescence = Fluorescence::none();
     let trace = |seed: u32, nee: bool| {
-        let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
+        let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
         let mut termination = (12, PathTermination::HitCap);
-        trace_spectral_ray_inner_geom_events_surface(
-            ray,
-            &planes,
-            &[],
-            &plane_soa,
-            &[],
+        trace_spectral_ray_inner_geom_events_surface_prepared(
+            TraceRequest {
+                ray: TraceRay {
+                    initial_ray: ray,
+                    max_bounces: 12,
+                    environment,
+                    rng_seed: seed,
+                    hero_rand,
+                },
+                geom: StoneGeometry::planes_only(&planes),
+                plane_soa: &plane_soa,
+                prepared_tools: crate::geometry::tool::PreparedTools::none(),
+                facet_finishes: &[],
+                fluorescence,
+                studio_lights: None,
+            },
             &material,
-            fluorescence,
-            12,
-            environment,
-            seed,
-            hero_rand,
-            None,
-            true,
-            true,
-            nee,
-            ((Some(&mut termination), None), scene),
+            TraceSwitches::branching(true, true, nee),
+            TraceExtras {
+                surface: scene,
+                ..TraceExtras::IDEAL
+            },
+            (None, Some(&mut termination), None),
         )
     };
     let (mut sum_on, mut sum_off) = (Vec3::ZERO, Vec3::ZERO);

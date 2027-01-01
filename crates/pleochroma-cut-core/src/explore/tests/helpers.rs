@@ -1,4 +1,4 @@
-//! Tests of the helpers (blueprint 3.3 and 3.4): H1 on the corners of the brilliant, H2 inert, the
+//! Tests of the helpers: `depth_candidates` on the corners of the brilliant, `adopt_in_place` inert, the
 //! index candidates and the angle rules.
 
 use super::{GIRDLE, LOWER_GIRDLE, PAVILION_MAIN, brilliant, brilliant_base};
@@ -35,7 +35,7 @@ fn planes_close(left: &[(DVec3, f64)], right: &[(DVec3, f64)], tolerance: f64) -
             .all(|(a, b)| a.0.distance(b.0) <= 1e-9 && (a.1 - b.1).abs() <= tolerance * scale)
 }
 
-/// H1 gives the named corners, shallowest first, and the corner the lower girdle is cut to is there.
+/// `depth_candidates` gives the named corners, shallowest first, and the corner the lower girdle is cut to is there.
 #[test]
 fn depth_candidates_are_the_named_corners_shallowest_first() {
     let design = brilliant();
@@ -85,7 +85,7 @@ fn depth_candidates_are_empty_where_there_is_no_stone_to_meet() {
     );
 }
 
-/// H2: a tier pinned exactly at a corner is adopted, and the planes hash is the same before and
+/// A tier pinned exactly at a corner is adopted, and the planes hash is the same before and
 /// after.
 #[test]
 fn adopting_a_tier_on_a_corner_changes_no_plane() {
@@ -115,7 +115,7 @@ fn adopting_a_tier_on_a_corner_changes_no_plane() {
     assert_eq!(adopt_in_place(&design, &after_solved, LOWER_GIRDLE), None);
 }
 
-/// H2 on every tier of the template: wherever it adopts, the stone stays the same within the meet
+/// `adopt_in_place` on every tier of the template: wherever it adopts, the stone stays the same within the meet
 /// tolerance, and a tier that cannot be adopted gives `None`.
 #[test]
 fn adopting_any_tier_moves_nothing_beyond_the_meet_tolerance() {

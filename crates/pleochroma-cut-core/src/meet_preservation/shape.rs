@@ -1,8 +1,6 @@
 //! Hard proportion limits, distinct from optical penalties. All dimensions are normalized.
 use super::{Plane, PreservationPolicy, PreservationViolation};
-use pleochroma::geometry::stone_metrics::{
-    SolidMesh, SolidMetrics, StoneProportions, measure_solid,
-};
+use pleochroma::geometry::stone_metrics::{SolidMesh, SolidMetrics, StoneProportions};
 
 /// Shape measurements in width units (table in percentage points).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -19,19 +17,8 @@ pub struct ShapeMeasures {
     pub girdle: Option<f64>,
 }
 impl ShapeMeasures {
-    /// Measures `planes` and their closed `mesh`.
-    ///
-    /// Arranges the planes once more for the metrics; a caller that already holds them
-    /// uses [`Self::measure_with_metrics`].
-    pub(crate) fn measure(
-        planes: &[Plane],
-        mesh: &SolidMesh,
-    ) -> Result<Self, PreservationViolation> {
-        let m = measure_solid(planes).ok_or(PreservationViolation::Unrepresentable)?;
-        Self::measure_with_metrics(planes, mesh, &m)
-    }
-    /// The same measures from metrics of the same `planes` that the caller already holds,
-    /// without another arrangement walk for them.
+    /// Measures the closed `mesh` of `planes` from the `m` of the same arrangement walk
+    /// (`build_solid_mesh_and_measure`): the only way in, so no caller arranges twice.
     pub(crate) fn measure_with_metrics(
         planes: &[Plane],
         mesh: &SolidMesh,

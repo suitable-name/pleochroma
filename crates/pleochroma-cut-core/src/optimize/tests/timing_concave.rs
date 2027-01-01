@@ -1,6 +1,6 @@
 //! Timing tools for the two per-candidate costs of scoring a concave design: resolving its tools
-//! (`Design::tools_for_scoring`, CB-9) and measuring the carved volume (`Design::carved_metrics`,
-//! CF-3), both on the concave fixture with the default objective (`yield_weight == 0`).
+//! (`Design::tools_for_scoring`) and measuring the carved volume (`Design::carved_metrics`),
+//! both on the concave fixture with the default objective (`yield_weight == 0`).
 //!
 //! Two ignored tests. Run them one at a time (the tool-call count is process-wide), for example
 //!
@@ -61,7 +61,7 @@ fn counted_run(design: &Design, serial: bool) -> (usize, usize, f64) {
             optimizer run on the concave fixture; run with --release -- --ignored --nocapture"]
 fn timing_tools_for_scoring_per_candidate() {
     println!(
-        "MEASURE columns (CB-9, tools_for_scoring): first line: the fixture's size and the mean \
+        "MEASURE columns (tools_for_scoring): first line: the fixture's size and the mean \
          ms of one call (tools = tool primitives it returns, planes = the flat stone's planes). \
          run lines: one optimizer run with the default budget and the options that let the \
          anchored tiers move; pairs=serial runs the two candidates of a pair one after the \
@@ -80,7 +80,7 @@ fn timing_tools_for_scoring_per_candidate() {
     let placements = design.concave_placement_count();
     let plane_count = planes.len();
     println!(
-        "MEASURE CB-9 case=concave_fixture tiers={tiers} concave_tiers={concave_tiers} \
+        "MEASURE tool_resolve case=concave_fixture tiers={tiers} concave_tiers={concave_tiers} \
          placements={placements} tools={tools} planes={plane_count} \
          tools_for_scoring_ms={one_ms:.3} reps={reps}"
     );
@@ -90,7 +90,7 @@ fn timing_tools_for_scoring_per_candidate() {
         let tools_ms = calls as f64 * one_ms;
         let share = tools_ms / wall_ms;
         println!(
-            "MEASURE CB-9 case=concave_fixture run=default_budget pairs={pairs} evals={evals} \
+            "MEASURE tool_resolve case=concave_fixture run=default_budget pairs={pairs} evals={evals} \
              tools_calls={calls} calls_per_eval={calls_per_eval:.3} run_wall_ms={wall_ms:.3} \
              tools_ms={tools_ms:.3} share_of_wall={share:.3}"
         );
@@ -105,7 +105,7 @@ fn timing_tools_for_scoring_per_candidate() {
             --nocapture"]
 fn timing_carved_volume_per_candidate() {
     println!(
-        "MEASURE columns (CF-3): the concave fixture scored with the default objective. \
+        "MEASURE columns (carved volume): the concave fixture scored with the default objective. \
          candidate_ms = one evaluate_candidate (solve, arrangement, gates, tools, carved \
          metrics, Fast optics, score). Parts, each timed alone: solve_ms, planes_ms, \
          arrange_ms (mesh and flat metrics in one pass), tools_ms (tools_for_scoring), \
@@ -125,7 +125,7 @@ fn timing_carved_volume_per_candidate() {
     let flat = measure_solid(&planes);
     let tools = design.tools_for_scoring(&planes);
     let SolidStatus::Closed(carved_mesh) = build_solid_mesh_geom(&planes, &tools) else {
-        println!("MEASURE CF-3 case=concave_fixture skipped=the_carve_does_not_close");
+        println!("MEASURE carved_volume case=concave_fixture skipped=the_carve_does_not_close");
         return;
     };
     let baseline = candidate::BaselineWarningCounts::count(&check_manufacturability(
@@ -137,13 +137,15 @@ fn timing_carved_volume_per_candidate() {
     let (candidate_ms, candidate_reps) = mean_ms(|| {
         candidate::evaluate_candidate(
             &design,
-            &material,
-            &weights,
-            &baseline,
-            CANONICAL_LIGHTING_PRESET,
-            None,
-            None,
-            candidate::preform_volume(&design),
+            &candidate::Scoring::for_test(
+                &material,
+                &weights,
+                &baseline,
+                CANONICAL_LIGHTING_PRESET,
+                None,
+                None,
+                candidate::preform_volume(&design),
+            ),
         )
     });
     let (solve_ms, _) = mean_ms(|| design.solve());
@@ -162,7 +164,7 @@ fn timing_carved_volume_per_candidate() {
     let volume_share = volume_ms / candidate_ms;
     let flat_mesh_share = flat_mesh_ms / candidate_ms;
     println!(
-        "MEASURE CF-3 case=concave_fixture tiers={tiers} tools={tool_count} planes={plane_count} \
+        "MEASURE carved_volume case=concave_fixture tiers={tiers} tools={tool_count} planes={plane_count} \
          yield_weight={yield_weight} candidate_ms={candidate_ms:.3} reps={candidate_reps} \
          solve_ms={solve_ms:.3} planes_ms={planes_ms:.3} arrange_ms={arrange_ms:.3} \
          tools_ms={tools_ms:.3} flat_mesh_ms={flat_mesh_ms:.3} \

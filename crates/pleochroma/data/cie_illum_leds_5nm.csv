@@ -6,9 +6,10 @@
 #   Page: https://cie.co.at/datatable/relative-spectral-power-distributions-illuminants-representing-typical-led-lamps-1nm
 #   File: https://files.cie.co.at/Publications-datasets/CIE_illum_LEDs_1nm.csv
 #   (published MD5 of the 1 nm file: 99d1bc3974902d5e02e4c3fe539bea3d)
-# Licence: the CIE page states only "Copyright (c) CIE" and gives no separate licence text. The
-#   numbers are the CIE's published standard data, reproduced here for colorimetry. Cite as
-#   above; check the CIE's terms before redistributing the file outside this project.
+# Licence: CIE 2018, International Commission on Illumination (CIE), Vienna, AT.
+#   DOI 10.25039/CIE.DS.dhcw57sd; CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/.
+#   Official metadata: https://files.cie.co.at/Publications-datasets/CIE_illum_LEDs_1nm.csv_metadata.json
+#   Changes: selected 380-780 nm at 5 nm spacing from the 1 nm source, with values unchanged.
 # Reduction: every fifth row (wavelength divisible by 5) of the 1 nm file, values copied as
 #   published (no rescaling, no smoothing). The 1 nm file has 401 rows, no header.
 # Normalisation: the CIE does not normalise the columns to a common value (each is relative);

@@ -165,6 +165,13 @@ pub enum RadianceError {
     },
     /// A `FRAME` of a contiguous request that does not start where the previous ones ended.
     FrameNotContiguous { first_sample: u32, expected: u32 },
+    /// A header whose lost light (failed solves, pixels) a picture of `frame_pixels` pixels
+    /// cannot have lost.
+    LostLightMismatch {
+        solves: u64,
+        pixels: u32,
+        frame_pixels: u64,
+    },
 }
 
 impl std::fmt::Display for RadianceError {
@@ -239,26 +246,25 @@ impl std::fmt::Display for RadianceError {
                 height,
                 frame_width,
                 frame_height,
-            } => write!(
-                f,
-                "PREVIEW of {width}x{height} is larger than the {frame_width}x{frame_height} frame"
-            ),
-            Self::FrameAfterEnd => {
-                write!(f, "FRAME arrived after the DONE or ERROR of its request")
-            }
-            Self::PictureTooLarge { width, height } => write!(
-                f,
-                "a {width}x{height} picture would exceed the {} byte frame cap",
-                crate::framing::MAX_FRAME_LEN
-            ),
+            } => write_preview_too_large(f, (*width, *height), (*frame_width, *frame_height)),
+            Self::PictureTooLarge { width, height } => write_picture_too_large(f, *width, *height),
             Self::PictureLengthMismatch {
                 width,
                 height,
                 expected_bytes,
                 got_bytes,
+            } => write_picture_length(f, (*width, *height), *expected_bytes, *got_bytes),
+            Self::FrameAfterEnd => {
+                write!(f, "FRAME arrived after the DONE or ERROR of its request")
+            }
+            Self::LostLightMismatch {
+                solves,
+                pixels,
+                frame_pixels,
             } => write!(
                 f,
-                "RGBA8 picture of {width}x{height} must be {expected_bytes} bytes, got {got_bytes}"
+                "a header names {solves} failed solves in {pixels} pixels of a \
+                 {frame_pixels}-pixel picture"
             ),
             Self::FrameNotContiguous {
                 first_sample,
@@ -272,6 +278,43 @@ impl std::fmt::Display for RadianceError {
 }
 
 impl std::error::Error for RadianceError {}
+
+/// The sentence of [`RadianceError::PreviewLargerThanFrame`].
+fn write_preview_too_large(
+    f: &mut std::fmt::Formatter<'_>,
+    (width, height): (u32, u32),
+    (frame_width, frame_height): (u32, u32),
+) -> std::fmt::Result {
+    write!(
+        f,
+        "PREVIEW of {width}x{height} is larger than the {frame_width}x{frame_height} frame"
+    )
+}
+
+/// The sentence of [`RadianceError::PictureTooLarge`].
+fn write_picture_too_large(
+    f: &mut std::fmt::Formatter<'_>,
+    width: u32,
+    height: u32,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "a {width}x{height} picture would exceed the {MAX_FRAME_LEN} byte frame cap"
+    )
+}
+
+/// The sentence of [`RadianceError::PictureLengthMismatch`].
+fn write_picture_length(
+    f: &mut std::fmt::Formatter<'_>,
+    (width, height): (u32, u32),
+    expected_bytes: usize,
+    got_bytes: usize,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "RGBA8 picture of {width}x{height} must be {expected_bytes} bytes, got {got_bytes}"
+    )
+}
 
 /// Decodes a `FRAME` message's raw `xyz_bytes` payload back into a radiance buffer.
 /// Validates its length against the frame's declared `width * height` before
@@ -331,7 +374,7 @@ mod tests {
         assert_eq!(BYTES_PER_PIXEL, 12);
     }
 
-    /// Dimensions whose byte product wraps `u64` (3 * 2^64 for 2^31 x 2^31) are refused, not
+    /// dimensions whose byte product wraps `u64` (3 * 2^64 for 2^31 x 2^31) are refused, not
     /// read as an empty buffer; a product that fits is returned and one past the cap is refused.
     #[test]
     fn checked_frame_len_refuses_overflow_and_oversize() {

@@ -9,7 +9,8 @@ use super::{EnvCore, TeacherLabel, TierProbe, Winner, finish_label, offer, valid
 use crate::env::{CUDA_ENVIRONMENT_MATH, OptimizerEnv, RetargetEnv};
 
 /// Identity of the canonical probe, gradient and bounded-rescue search saved by recovery.
-pub const TEACHER_SEARCH_RECOVERY_REVISION: &str = "canonical-teacher-search-v2";
+pub const TEACHER_SEARCH_RECOVERY_REVISION: &str = "canonical-teacher-search-v3";
+const LEGACY_TEACHER_SEARCH_REVISION: &str = "canonical-teacher-search-v2";
 
 const SNAPSHOT_VERSION: u32 = 1;
 type Checkpoint<'a> = dyn Fn(&TeacherSearchSnapshot) -> Result<(), String> + Sync + 'a;
@@ -61,10 +62,10 @@ impl TeacherSearchSnapshot {
     fn new(core: &EnvCore, h_deg: f64, scales: &[f64]) -> Self {
         Self {
             version: SNAPSHOT_VERSION,
-            identity: identity(core),
+            identity: identity(core, TEACHER_SEARCH_RECOVERY_REVISION),
             h_bits: h_deg.to_bits(),
             scale_bits: scales.iter().map(|scale| scale.to_bits()).collect(),
-            free_tiers: core.space.free().to_vec(),
+            free_tiers: core.free_tiers().to_vec(),
             probes: vec![None; core.current_design.tiers.len()],
             phase: Phase::Probes,
             gradient: Vec::new(),
@@ -100,14 +101,14 @@ impl TeacherSearchSnapshot {
 // rather than a hash alone, reject a changed design/material/context on restore. Debug floats
 // round-trip their finite value; absent-component NaNs are not candidate inputs. Deliberately
 // omit live accelerator counters, caches, pointers and worker scheduling.
-fn identity(core: &EnvCore) -> String {
+fn identity(core: &EnvCore, revision: &str) -> String {
     let math = if core.execution.is_some() {
         CUDA_ENVIRONMENT_MATH
     } else {
         "cpu-env-v1"
     };
     format!(
-        "{TEACHER_SEARCH_RECOVERY_REVISION}\n{math}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{}",
+        "{revision}\n{math}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{}",
         core.base_design,
         core.current_design,
         core.settings,
@@ -176,6 +177,7 @@ impl<'s> SharedSearch<'s> {
         // A failed write aborts this evaluation; the in-memory result stays recorded.
         checkpoint(&snapshot)?;
         *published = newest;
+        drop(published);
         Ok(())
     }
 }
@@ -224,15 +226,18 @@ impl EnvCore {
         scales: &[f64],
     ) -> Result<(), String> {
         let count = self.current_design.tiers.len();
+        let current = identity(self, TEACHER_SEARCH_RECOVERY_REVISION);
+        let matching_historical = self.space.legacy_search_equivalent(&self.current_design, 1)
+            && saved.identity == identity(self, LEGACY_TEACHER_SEARCH_REVISION);
         if saved.version != SNAPSHOT_VERSION
-            || saved.identity != identity(self)
+            || (saved.identity != current && !matching_historical)
             || saved.h_bits != h_deg.to_bits()
             || saved.scale_bits
                 != scales
                     .iter()
                     .map(|scale| scale.to_bits())
                     .collect::<Vec<_>>()
-            || saved.free_tiers.as_slice() != self.space.free()
+            || saved.free_tiers.as_slice() != self.free_tiers()
             || saved.probes.len() != count
         {
             return Err(invalid(
@@ -240,8 +245,8 @@ impl EnvCore {
             ));
         }
         for (tier, probe) in saved.probes.iter().enumerate() {
-            if let Some(probe) = probe {
-                if !saved.free_tiers.contains(&tier)
+            if probe.as_ref().is_some_and(|probe| {
+                !saved.free_tiers.contains(&tier)
                     || probe.evaluations > 2
                     || probe.sensitivity.is_some_and(|s| {
                         !s.score.is_finite() || s.components.iter().any(|value| value.is_infinite())
@@ -252,9 +257,8 @@ impl EnvCore {
                             || !self.policy_coordinate(tier).mobile
                             || probe.evaluations == 0
                     })
-                {
-                    return Err(invalid("malformed completed tier probe"));
-                }
+            }) {
+                return Err(invalid("malformed completed tier probe"));
             }
         }
         if saved.phase == Phase::Probes {
@@ -323,8 +327,9 @@ impl EnvCore {
     ) -> Result<TeacherLabel, String> {
         health(self)?;
         let mut state = match saved {
-            Some(saved) => {
+            Some(mut saved) => {
                 self.validate_teacher_snapshot(&saved, h_deg, scales)?;
+                saved.identity = identity(self, TEACHER_SEARCH_RECOVERY_REVISION);
                 saved
             }
             None => TeacherSearchSnapshot::new(self, h_deg, scales),

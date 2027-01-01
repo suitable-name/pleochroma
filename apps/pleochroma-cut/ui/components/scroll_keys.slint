@@ -1,0 +1,43 @@
+// Which keys scroll a page or a list, and where to. A host asks `moves` or `moves_beside_text`
+// first and then sets its view's `content-y` to `target`. No key counts with Ctrl, Alt or Meta.
+export global ScrollKeys {
+    pure function plain(event: KeyEvent) -> bool {
+        return !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta;
+    }
+
+    // The keys a one-line text field has no use for.
+    public pure function moves_beside_text(event: KeyEvent) -> bool {
+        return root.plain(event) && (event.text == Key.UpArrow || event.text == Key.DownArrow
+            || event.text == Key.PageUp || event.text == Key.PageDown);
+    }
+
+    public pure function moves(event: KeyEvent) -> bool {
+        return root.moves_beside_text(event) || (root.plain(event)
+            && (event.text == Key.Home || event.text == Key.End || event.text == Key.Space));
+    }
+
+    pure function wanted(event: KeyEvent, y: length, content: length, visible: length) -> length {
+        if event.text == Key.Home {
+            return 0px;
+        }
+        if event.text == Key.End {
+            return -content;
+        }
+        if event.text == Key.UpArrow {
+            return y + 40px;
+        }
+        if event.text == Key.DownArrow {
+            return y - 40px;
+        }
+        if event.text == Key.PageUp {
+            return y + visible * 0.9;
+        }
+        // Page Down and Space.
+        return y - visible * 0.9;
+    }
+
+    // Where `content-y` goes, never past either end.
+    public pure function target(event: KeyEvent, y: length, content: length, visible: length) -> length {
+        return clamp(root.wanted(event, y, content, visible), -max(0px, content - visible), 0px);
+    }
+}

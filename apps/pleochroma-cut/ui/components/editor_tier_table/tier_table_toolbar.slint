@@ -1,57 +1,19 @@
-import { CheckBox, LineEdit } from "std-widgets.slint";
+import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
+import { PopupPlace } from "../../models/popup_place.slint";
 import { EditorModel } from "../../models/editor.slint";
+import { PathBuilderModel } from "../../models/path_builder.slint";
 import { GuideModel } from "../../models/guide.slint";
-import { RelationModel } from "../../models/relation.slint";
 import { TierTableModel } from "../../models/tier_table.slint";
 import { HelpTopics } from "../../models/help.slint";
 import { HelpButton } from "../help_button.slint";
-import { CompactButton } from "../compact_controls.slint";
+import { CompactButton, CompactIcon } from "../compact_controls.slint";
 import { AdvancedNote } from "../advanced_note.slint";
 import { KitIcon, KitIcons } from "../kit/icons.slint";
-import { TierMenuSurface, TierMenuItem, TierMenuCaption, TierMenuSeparator } from "tier_menu_parts.slint";
-import { TierBuilderPanel } from "../tier_builder_popover.slint";
-
-// A small text field of the toolbar with a tooltip and a screen-reader label. Read its text
-// through the id (`step_name.text`).
-component TipField inherits Rectangle {
-    in-out property <string> text;
-    in property <string> placeholder;
-    // One plain sentence: what to type here. Shown as the tooltip.
-    in property <string> hint;
-    // What a screen reader says for the field.
-    in property <string> reader_label;
-    callback accepted();
-
-    height: 24px;
-    Tooltip { text: @markdown("\{root.hint}"); }
-    LineEdit {
-        width: parent.width;
-        height: parent.height;
-        font-size: 10px;
-        text <=> root.text;
-        // The placeholder is drawn below at the typed text's 10 px size. A screen reader gets it
-        // through `accessible-placeholder-text`.
-        accessible-placeholder-text: root.placeholder;
-        accessible-label: root.reader_label;
-        accessible-description: root.hint;
-        accepted => { root.accepted(); }
-        changed has-focus => { EditorModel.text_focus = self.has-focus; }
-    }
-    // The hint in an empty field, at the typed text's size. It takes no clicks, so they reach the
-    // field beneath. The 12 px is the field's own left padding.
-    if root.text == "": Text {
-        x: 12px;
-        width: parent.width - 24px;
-        height: parent.height;
-        text: root.placeholder;
-        font-size: 10px;
-        color: Theme.text-muted;
-        vertical-alignment: center;
-        overflow: elide;
-        accessible-role: none;
-    }
-}
+import { KitMenu, KitMenuCaption, KitMenuItem, KitMenuRule } from "@pleochroma-kit/components/kit/menu.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { TipField } from "tip_field.slint";
+import { StepsMirrorPanel } from "steps_mirror_panel.slint";
 
 // "Add Tier" with a menu: the body adds a tier (opens the Tier form in Add mode); the chevron opens
 // the menu of the other ways to add one. A split button, in the accent color.
@@ -67,16 +29,6 @@ component AddTierSplit inherits Rectangle {
 
     property <bool> body_enabled: GuideModel.allows_tier_form();
     property <bool> quick_enabled: GuideModel.allows_tier_table();
-    // A command run from the palette asks for its window (`EditorModel.builder_request_*`).
-    property <int> builder_request: EditorModel.builder_request_count;
-    changed builder_request => {
-        if EditorModel.builder_request_kind == 1 {
-            culet_popup.show();
-        }
-        if EditorModel.builder_request_kind == 2 {
-            break_popup.show();
-        }
-    }
 
     height: 28px;
     width: 126px;
@@ -102,10 +54,10 @@ component AddTierSplit inherits Rectangle {
                 root.add();
             }
         }
-        Tooltip { text: root.body_enabled ? @markdown("Open the Tier tab in Add mode to author a new tier.") : @markdown("\{GuideModel.locked_hint}"); }
         body_focus := FocusScope {
             enabled: root.body_enabled;
             key-pressed(event) => {
+                if !self.enabled { return reject; }
                 if event.text == Key.Space || event.text == Key.Return {
                     root.add();
                     return accept;
@@ -133,6 +85,7 @@ component AddTierSplit inherits Rectangle {
             mouse-cursor: pointer;
             clicked => { root.add(); }
         }
+        Tooltip { TooltipText { text: root.body_enabled ? @markdown("Open the Tier tab in Add mode to author a new tier.") : @markdown("\{GuideModel.locked_hint}"); } }
     }
     Rectangle {
         x: body.width;
@@ -153,7 +106,7 @@ component AddTierSplit inherits Rectangle {
         border-color: Theme.text-on-accent;
         accessible-role: AccessibleRole.button;
         accessible-label: "More Ways to Add a Tier";
-        accessible-description: "Tier, Concave Tier, Table, Girdle, Culet, the Girdle Facet Preset, Add Culet Facets and Add Break Facets.";
+        accessible-description: "Add Tier, Concave Tier, Table, Girdle, Culet, the Girdle Facet Preset, Add Culet Facets and Add Break Facets.";
         accessible-action-default => { add_menu.show(); }
         chevron_focus := FocusScope {
             key-pressed(event) => {
@@ -180,122 +133,86 @@ component AddTierSplit inherits Rectangle {
 
     add_menu := PopupWindow {
         x: 0px;
-        y: root.height + 4px;
+        y: PopupPlace.offset_y(root.absolute-position.y, root.height, self.height, 4px);
         width: 220px;
-        height: 8px + 28px + 28px + 9px + 22px + 3 * 28px + 9px + 28px + 9px + 22px + 2 * 28px;
+        height: PopupPlace.fit_height(root.absolute-position.y, root.height, add_list.wanted_height, 4px);
         close-policy: close-on-click-outside;
-        TierMenuSurface {
-            width: parent.width;
-            height: parent.height;
-            accessible-role: AccessibleRole.groupbox;
-            accessible-label: "Add Tier Menu";
-            VerticalLayout {
-                padding: 4px;
-                TierMenuItem {
-                    text: "Tier";
-                    label: "Add Tier";
-                    hint: "Open the Tier tab in Add mode to author a new tier.";
-                    enabled: root.body_enabled;
-                    activated => { root.add(); add_menu.close(); }
-                }
-                TierMenuItem {
-                    text: "Concave Tier";
-                    label: "+ Add Concave Tier";
-                    hint: GuideModel.allows_concave_tier() ? "Open the Tier tab in Add mode for a concave tier -- a facet cut with a\ntool (cylinder, cone, circle, disc or sphere) instead of a flat lap." : GuideModel.locked_hint;
-                    enabled: GuideModel.allows_concave_tier();
-                    activated => { root.add_concave(); add_menu.close(); }
-                }
-                TierMenuSeparator { }
-                TierMenuCaption { text: "QUICK ADD"; }
-                TierMenuItem {
-                    text: "Table";
-                    label: "Table";
-                    hint: root.quick_enabled ? "Add a Table tier (0\u{b0}, pinned to an exact scale value) --\na starting anchor for the crown. See the glossary." : GuideModel.locked_hint;
-                    enabled: root.quick_enabled && !EditorModel.tier_name_taken(EditorModel.tiers, "Table");
-                    activated => { root.add_table(); add_menu.close(); }
-                }
-                TierMenuItem {
-                    text: "Girdle";
-                    label: "Girdle";
-                    hint: root.quick_enabled ? "Add a Girdle tier (90\u{b0}, pinned to an exact scale value = half-width) --\n90\u{b0} is required for a real girdle band. See the glossary." : GuideModel.locked_hint;
-                    enabled: root.quick_enabled && !EditorModel.tier_name_taken(EditorModel.tiers, "Girdle");
-                    activated => { root.add_girdle(); add_menu.close(); }
-                }
-                TierMenuItem {
-                    text: "Culet";
-                    label: "Culet";
-                    hint: root.quick_enabled ? "Add a Culet tier (a flat pavilion facet, pinned to an exact scale\nvalue) -- a starting anchor for the pavilion. See the glossary." : GuideModel.locked_hint;
-                    enabled: root.quick_enabled && !EditorModel.tier_name_taken(EditorModel.tiers, "Culet");
-                    activated => { root.add_culet(); add_menu.close(); }
-                }
-                TierMenuSeparator { }
-                TierMenuItem {
-                    text: "Girdle Facet Preset";
-                    label: "Girdle Facet Preset (90\u{b0}, Scale = 1)";
-                    hint: root.body_enabled ? "Open Add mode with a real girdle facet filled in: angle 90\u{b0} and\nMeets set to the exact scale value 1. Name and Indices stay as they are." : GuideModel.locked_hint;
-                    enabled: root.body_enabled;
-                    activated => { root.add_girdle_preset(); add_menu.close(); }
-                }
-                TierMenuSeparator { }
-                // Not the Quick Add "Culet" above, which is one flat facet: these cut new facets to a
-                // meet point of the stone as it is cut, with the same builders and the same gate as
-                // Explore Paths. Each opens a window with the choices and shows a ghost on the stone.
-                TierMenuCaption { text: "TO A MEET POINT"; }
-                TierMenuItem {
-                    text: "Add Culet Facets\u{2026}";
-                    label: "Add Culet Facets";
-                    hint: root.body_enabled ? "New facets near the culet, cut to a meet point of the stone as it\nis cut. Opens a window with the index set, the angle and the\nmeet point, and shows the result as a ghost on the stone." : GuideModel.locked_hint;
-                    enabled: root.body_enabled;
-                    activated => {
-                        EditorModel.builder_open(1, -1);
-                        add_menu.close();
-                        culet_popup.show();
-                    }
-                }
-                TierMenuItem {
-                    text: "Add Break Facets\u{2026}";
-                    label: "Add Break Facets";
-                    hint: root.body_enabled ? "New facets between the girdle and the main facets, cut to a meet\npoint on the girdle line. Opens a window with the side, the index set,\nthe angle and the meet point, and shows the result as a ghost." : GuideModel.locked_hint;
-                    enabled: root.body_enabled;
-                    activated => {
-                        EditorModel.builder_open(2, -1);
-                        add_menu.close();
-                        break_popup.show();
-                    }
+        add_list := KitMenu {
+            title: "Add Tier Menu";
+            close => { add_menu.close(); }
+            KitMenuItem {
+                text: "Add Tier";
+                hint: "Open the Tier tab in Add mode to author a new tier.";
+                reason: GuideModel.locked_hint;
+                enabled: root.body_enabled;
+                activated => { add_menu.close(); root.add(); }
+            }
+            KitMenuItem {
+                text: "Concave Tier";
+                hint: "Open the Tier tab in Add mode for a concave tier -- a facet cut with a\ntool (cylinder, cone, circle, disc or sphere) instead of a flat lap.";
+                reason: GuideModel.locked_hint;
+                enabled: GuideModel.allows_concave_tier();
+                activated => { add_menu.close(); root.add_concave(); }
+            }
+            KitMenuRule { }
+            KitMenuCaption { text: "QUICK ADD"; }
+            KitMenuItem {
+                text: "Table";
+                hint: "Add a Table tier (0\u{b0}, pinned to an exact scale value) --\na starting anchor for the crown. See the glossary.";
+                reason: root.quick_enabled ? "The design has a tier of this name already." : GuideModel.locked_hint;
+                enabled: root.quick_enabled && !EditorModel.tier_name_taken(EditorModel.tiers, "Table");
+                activated => { add_menu.close(); root.add_table(); }
+            }
+            KitMenuItem {
+                text: "Girdle";
+                hint: "Add a Girdle tier (90\u{b0}, pinned to an exact scale value = half-width) --\n90\u{b0} is required for a real girdle band. See the glossary.";
+                reason: root.quick_enabled ? "The design has a tier of this name already." : GuideModel.locked_hint;
+                enabled: root.quick_enabled && !EditorModel.tier_name_taken(EditorModel.tiers, "Girdle");
+                activated => { add_menu.close(); root.add_girdle(); }
+            }
+            KitMenuItem {
+                text: "Culet";
+                hint: "Add a Culet tier (a flat pavilion facet, pinned to an exact scale\nvalue) -- a starting anchor for the pavilion. See the glossary.";
+                reason: root.quick_enabled ? "The design has a tier of this name already." : GuideModel.locked_hint;
+                enabled: root.quick_enabled && !EditorModel.tier_name_taken(EditorModel.tiers, "Culet");
+                activated => { add_menu.close(); root.add_culet(); }
+            }
+            KitMenuRule { }
+            KitMenuItem {
+                text: "Girdle Facet Preset";
+                label: "Girdle Facet Preset (90\u{b0}, Scale = 1)";
+                hint: "Open Add mode with a real girdle facet filled in: angle 90\u{b0} and\nMeets set to the exact scale value 1. Name and Indices stay as they are.";
+                reason: GuideModel.locked_hint;
+                enabled: root.body_enabled;
+                activated => { add_menu.close(); root.add_girdle_preset(); }
+            }
+            KitMenuRule { }
+            // Not the Quick Add "Culet" above, which is one flat facet: these cut new facets to a
+            // meet point of the stone as it is cut, with the same builders and the same gate as
+            // Explore Paths. Each opens a window with the choices and shows a preview on the stone.
+            KitMenuCaption { text: "TO A MEET POINT"; }
+            KitMenuItem {
+                text: "Add Culet Facets...";
+                label: "Add Culet Facets";
+                hint: "New facets near the culet, cut to a meet point of the stone as it\nis cut. Opens a window with the index set, the angle and the\nmeet point, and shows a preview on the stone.";
+                reason: GuideModel.locked_hint;
+                enabled: root.body_enabled;
+                activated => {
+                    add_menu.close();
+                    PathBuilderModel.builder_open(1, -1);
                 }
             }
-        }
-    }
-
-    // The windows of Add Culet Facets and Add Break Facets. They stay open when the stone is clicked,
-    // because the ghost of the result shows on it; Cancel, Add, Escape in the angle field, or opening
-    // another command closes them (`TierBuilderPanel.closed`).
-    culet_popup := PopupWindow {
-        x: 0px;
-        y: root.height + 4px;
-        width: 360px;
-        height: culet_panel.height;
-        close-policy: no-auto-close;
-        culet_panel := TierBuilderPanel {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            kind: 1;
-            closed => { culet_popup.close(); }
-        }
-    }
-    break_popup := PopupWindow {
-        x: 0px;
-        y: root.height + 4px;
-        width: 360px;
-        height: break_panel.height;
-        close-policy: no-auto-close;
-        break_panel := TierBuilderPanel {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            kind: 2;
-            closed => { break_popup.close(); }
+            KitMenuItem {
+                text: "Add Break Facets...";
+                label: "Add Break Facets";
+                hint: "New facets between the girdle and the main facets, cut to a meet\npoint on the girdle line. Opens a window with the side, the index set,\nthe angle and the meet point, and shows a preview on the stone.";
+                reason: GuideModel.locked_hint;
+                enabled: root.body_enabled;
+                activated => {
+                    add_menu.close();
+                    PathBuilderModel.builder_open(2, -1);
+                }
+            }
         }
     }
 }
@@ -307,8 +224,9 @@ component AddTierSplit inherits Rectangle {
 // so it slots into `EditorTierTable`'s own `VerticalLayout`.
 //
 // While the worked-example guide runs, "Add Tier" follows `GuideModel.allows_tier_form()` and every
-// other action here follows `allows_tier_table()`: a locked button is dimmed, ignores clicks and
-// shows the guide's lock tooltip instead of its own (see `GuideAllow`, `models/guide.slint`).
+// action here that changes the design follows `allows_tier_table()`; Select and Clear only choose
+// rows and stay usable. A locked button is dimmed, ignores clicks and shows the guide's lock
+// tooltip instead of its own (see `GuideAllow`, `models/guide.slint`).
 //
 // The Simple interface (`GuideModel.shows_advanced()`) leaves out the filter box, "Adopt All",
 // "Steps / Mirror" and its form, and "Adopt Sel." in the multi-select bar; Select, Clear, Delete and
@@ -327,10 +245,12 @@ export component TierTableToolbar inherits VerticalLayout {
     // first (`RelationModel.generate_step_series_linked`).
     property <bool> keep_linked: false;
     property <bool> advanced: GuideModel.shows_advanced();
+    property <string> filter_hint: "Type part of a name, an index, a block or a strategy. Tiers that do not match are dimmed.";
 
-    // Lets `EditorTierTable.focus_filter()` (Ctrl+F) reach `filter_edit`. The field stays mounted
-    // while the Simple interface hides it, and Ctrl+F then does nothing.
+    // Lets `EditorTierTable.focus_filter()` reach the box. The command is available in the
+    // Advanced interface only, where the box shows.
     public function focus_filter() {
+        // Asked to focus a box that is off, Slint hands the keyboard to the next control.
         if root.advanced {
             filter_edit.focus();
         }
@@ -348,8 +268,8 @@ export component TierTableToolbar inherits VerticalLayout {
             visible: root.advanced;
             background: Theme.bg-input;
             border-radius: 8px;
-            border-width: 1px;
-            border-color: filter_edit.has-focus ? Theme.accent-cyan : Theme.border-subtle;
+            border-width: filter_edit.has-focus ? 2px : 1px;
+            border-color: filter_edit.has-focus ? Theme.accent-cyan-hover : Theme.border-subtle;
             HorizontalLayout {
                 padding-left: 8px;
                 padding-right: 6px;
@@ -367,27 +287,25 @@ export component TierTableToolbar inherits VerticalLayout {
                 VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 1;
-                    filter_edit := LineEdit {
+                    Rectangle {
                         height: 24px;
-                        min-width: 0px;
-                        enabled: root.advanced;
-                        text <=> EditorModel.tier_filter_text;
-                        placeholder-text: "Filter tiers by name, index, block or strategy...";
-                        font-size: 11px;
-                        accessible-label: "Filter Tiers";
-                        accessible-description: "Type part of a name, an index, a block or a strategy. Tiers that do not match are dimmed.";
-                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
+                        filter_edit := LineEdit {
+                            min-width: 0px;
+                            enabled: root.advanced;
+                            text <=> EditorModel.tier_filter_text;
+                            placeholder-text: "Filter tiers by name, index, block or strategy...";
+                            font-size: 11px;
+                            accessible-label: "Filter Tiers";
+                            accessible-description: root.filter_hint;
+                        }
+                        Tooltip { TooltipText { text: @markdown("\{root.filter_hint}"); } }
                     }
                 }
                 if EditorModel.tier_filter_text != "": VerticalLayout {
                     alignment: center;
-                    CompactButton {
-                        height: 24px;
-                        font_size: 11px;
-                        width: 22px;
-                        text: "x";
-                        ink: Theme.text-muted;
-                        hint: "Clear the filter.";
+                    CompactIcon {
+                        icon: @image-url("../../icons/close.svg");
+                        hint: "Clear the filter";
                         clicked => { EditorModel.tier_filter_text = ""; }
                     }
                 }
@@ -403,10 +321,9 @@ export component TierTableToolbar inherits VerticalLayout {
             border-width: list_focus.has-focus ? 2px : 1px;
             border-color: list_focus.has-focus ? Theme.accent-cyan-hover : Theme.border-subtle;
             accessible-role: AccessibleRole.button;
-            accessible-label: "Tier List Menu";
+            accessible-label: "Tier Table Menu";
             accessible-description: "Adopt All and Select, which act on the whole list.";
             accessible-action-default => { list_menu.show(); }
-            Tooltip { text: @markdown("Adopt All and Select: actions on the whole list."); }
             list_focus := FocusScope {
                 key-pressed(event) => {
                     if event.text == Key.Space || event.text == Key.Return {
@@ -428,38 +345,33 @@ export component TierTableToolbar inherits VerticalLayout {
                 mouse-cursor: pointer;
                 clicked => { list_menu.show(); }
             }
+            Tooltip { TooltipText { text: @markdown("Adopt All and Select: actions on the whole list."); } }
             list_menu := PopupWindow {
                 x: parent.width - 200px;
-                y: parent.height + 4px;
+                y: PopupPlace.offset_y(parent.absolute-position.y, parent.height, self.height, 4px);
                 width: 200px;
-                height: 8px + (root.advanced ? 28px : 0px) + 28px;
+                height: PopupPlace.fit_height(parent.absolute-position.y, parent.height, table_list.wanted_height, 4px);
                 close-policy: close-on-click-outside;
-                TierMenuSurface {
-                    width: parent.width;
-                    height: parent.height;
-                    accessible-role: AccessibleRole.groupbox;
-                    accessible-label: "Tier List Actions";
-                    VerticalLayout {
-                        padding: 4px;
-                        // Bulk-adopts every tier that still has an unadopted imported meet, as one
-                        // undoable step. A click with nothing to adopt is a harmless no-op in Rust.
-                        if root.advanced: TierMenuItem {
-                            text: "Adopt All";
-                            label: "Adopt All";
-                            hint: GuideModel.allows_tier_table() ? "Adopt every tier's imported meet at once, as one Undo step. See the glossary." : GuideModel.locked_hint;
-                            enabled: GuideModel.allows_tier_table();
-                            activated => { EditorModel.adopt_all(); list_menu.close(); }
-                        }
-                        // Shows the tick-box column, where a plain click adds or removes a row: the
-                        // same group Ctrl+click and Shift+click build.
-                        TierMenuItem {
-                            text: "Select";
-                            label: "Select";
-                            hint: GuideModel.allows_tier_table() ? "Show a tick box column for choosing several tiers at once -- the\nsame group Ctrl+click and Shift+click build, without needing\nthe modifier key. From the keyboard, press Space on a row." : GuideModel.locked_hint;
-                            enabled: GuideModel.allows_tier_table();
-                            checked: root.select_mode;
-                            activated => { root.select_mode = !root.select_mode; list_menu.close(); }
-                        }
+                table_list := KitMenu {
+                    title: "Tier Table Actions";
+                    close => { list_menu.close(); }
+                    // Bulk-adopts every tier that still has an unadopted imported meet, as one
+                    // undoable step. A click with nothing to adopt is a harmless no-op in Rust.
+                    if root.advanced: KitMenuItem {
+                        text: "Adopt All";
+                        hint: "Adopt every tier's imported meet at once, as one Undo step. See the glossary.";
+                        reason: GuideModel.locked_hint;
+                        enabled: GuideModel.allows_tier_table();
+                        activated => { list_menu.close(); EditorModel.adopt_all(); }
+                    }
+                    // Shows the tick-box column, where a plain click adds or removes a row: the
+                    // same group Ctrl+click and Shift+click build.
+                    KitMenuItem {
+                        text: "Select";
+                        hint: "Show a tick box column for choosing several tiers at once -- the\nsame group Ctrl+click and Shift+click build, without needing\nthe modifier key. From the keyboard, press Space on a row.";
+                        checkable: true;
+                        checked: root.select_mode;
+                        activated => { list_menu.close(); root.select_mode = !root.select_mode; }
                     }
                 }
             }
@@ -470,32 +382,12 @@ export component TierTableToolbar inherits VerticalLayout {
     HorizontalLayout {
         spacing: 6px;
         AddTierSplit {
-            // The cutter's own start of a new tier: the Tier form applies a pending change first
-            // (`EditorModel.user_pick_serial`; nothing to say when no selection moves).
-            add => {
-                if EditorModel.selected_tier_index != -1 {
-                    EditorModel.user_pick_serial += 1;
-                }
-                EditorModel.selected_tier_index = -1;
-                EditorModel.show_tier_form();
-            }
-            add_concave => {
-                if EditorModel.selected_tier_index != -1 {
-                    EditorModel.user_pick_serial += 1;
-                }
-                EditorModel.add_concave_tier();
-            }
+            add => { EditorModel.begin_new_tier(false); }
+            add_concave => { EditorModel.begin_new_tier(true); }
             add_table => { EditorModel.save_tier(-1, "0", 2, "0.32", "Table", ""); }
             add_girdle => { EditorModel.save_tier(-1, "90", 2, "1", "Girdle", ""); }
             add_culet => { EditorModel.save_tier(-1, "-0", 2, "0.88", "Culet", ""); }
-            add_girdle_preset => {
-                EditorModel.girdle_preset_pending = true;
-                if EditorModel.selected_tier_index != -1 {
-                    EditorModel.user_pick_serial += 1;
-                }
-                EditorModel.selected_tier_index = -1;
-                EditorModel.show_tier_form();
-            }
+            add_girdle_preset => { EditorModel.begin_girdle_facet(); }
         }
         // Toggles the "Generate steps..."/"Mirror to other block" panel below.
         if root.advanced: VerticalLayout {
@@ -523,139 +415,16 @@ export component TierTableToolbar inherits VerticalLayout {
     }
 
     // The Simple interface hides the Detach action: say so while a tier is detached.
-    if !root.advanced && TierTableModel.any_detached(EditorModel.tiers): HorizontalLayout {
+    if !root.advanced && EditorModel.any_tier_detached: HorizontalLayout {
         padding-left: 4px;
         padding-right: 4px;
         AdvancedNote { }
     }
 
-    // The "Generate steps" ladder form and "Mirror to other block" buttons. Both call
-    // `EditorModel`, which uses `ConstraintTier::step_series` and `mirrored_to_other_block`.
-    if root.advanced && root.generate_steps_open: VerticalLayout {
-        padding-left: 4px;
-        padding-right: 4px;
-        padding-top: 2px;
-        padding-bottom: 2px;
-        spacing: 4px;
-        Rectangle { height: 1px; background: Theme.border-subtle; }
-        HorizontalLayout {
-            spacing: 4px;
-            step_name_edit := TipField {
-                horizontal-stretch: 1;
-                min-width: 64px;
-                placeholder: "Step";
-                hint: "The name for the ladder: the tiers are called\nStep1, Step2 and so on if you type Step.";
-                reader_label: "Ladder Name";
-            }
-            step_start_edit := TipField {
-                horizontal-stretch: 1;
-                min-width: 64px;
-                placeholder: "start\u{b0}";
-                hint: "The angle of the first tier, in degrees. Blank is 0.";
-                reader_label: "Start Angle in Degrees";
-            }
-            step_delta_edit := TipField {
-                horizontal-stretch: 1;
-                min-width: 64px;
-                placeholder: "step\u{b0}";
-                hint: "How much each tier's angle changes from the\none before it, in degrees. Blank is 0.";
-                reader_label: "Step in Degrees";
-            }
-            step_count_edit := TipField {
-                width: 44px;
-                placeholder: "N";
-                hint: "How many tiers to generate.";
-                reader_label: "Number of Tiers";
-            }
-        }
-        HorizontalLayout {
-            spacing: 4px;
-            step_indices_edit := TipField {
-                horizontal-stretch: 1;
-                min-width: 72px;
-                placeholder: "indices";
-                hint: "The index positions every generated tier uses, for example 96, 16, 32.";
-                reader_label: "Index Positions";
-            }
-            step_anchor_edit := TipField {
-                horizontal-stretch: 1;
-                min-width: 64px;
-                placeholder: "anchor";
-                hint: "An exact scale value to pin the first tier to. Leave it blank to let\nthe first tier meet an existing anchor elsewhere in the design.";
-                reader_label: "Anchor Scale Value";
-            }
-            CompactButton {
-                height: 24px;
-                font_size: 10px;
-                width: 66px;
-                text: "Generate";
-                hint: GuideModel.allows_tier_table() ? "Generate N tiers named \"Step1\", \"Step2\", ... stepping by the given\nangle from the given start angle, all sharing the given indices. If\nAnchor is set, the first tier is pinned to that exact scale value;\notherwise it meets an existing anchor elsewhere in the design." : GuideModel.locked_hint;
-                enabled: GuideModel.allows_tier_table();
-                clicked => {
-                    if step_name_edit.text != "" && step_count_edit.text != "" {
-                        if root.keep_linked {
-                            RelationModel.generate_step_series_linked(
-                                step_name_edit.text,
-                                step_start_edit.text == "" ? "0" : step_start_edit.text,
-                                step_delta_edit.text == "" ? "0" : step_delta_edit.text,
-                                Math.round(step_count_edit.text.to-float()),
-                                step_indices_edit.text,
-                                step_anchor_edit.text
-                            );
-                        } else {
-                            EditorModel.generate_step_series(
-                                step_name_edit.text,
-                                step_start_edit.text == "" ? "0" : step_start_edit.text,
-                                step_delta_edit.text == "" ? "0" : step_delta_edit.text,
-                                Math.round(step_count_edit.text.to-float()),
-                                step_indices_edit.text,
-                                step_anchor_edit.text
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        // Makes the ladder follow its first tier: every later tier gets a relation, so editing the
-        // first tier moves them all.
-        HorizontalLayout {
-            spacing: 4px;
-            Rectangle {
-                width: 110px;
-                height: 24px;
-                opacity: GuideModel.allows_tier_table() ? 1.0 : 0.4;
-                Tooltip { text: GuideModel.allows_tier_table() ? @markdown("Later changes to the first tier move the\nothers by the same steps. See the glossary.") : @markdown("\{GuideModel.locked_hint}"); }
-                CheckBox {
-                    text: "Keep Linked";
-                    enabled: GuideModel.allows_tier_table();
-                    checked <=> root.keep_linked;
-                }
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        HorizontalLayout {
-            spacing: 4px;
-            Text { text: "Mirror Current Tier ("; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.text; }
-            mirror_suffix_edit := TipField {
-                width: 44px;
-                text: "'";
-                hint: "The text added to the mirrored tier's name,\nso it does not clash with the original.";
-                reader_label: "Name Suffix for the Mirrored Tier";
-            }
-            Text { text: ") to Other Block:"; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.text; }
-            CompactButton {
-                height: 24px;
-                font_size: 10px;
-                width: 60px;
-                text: "Mirror";
-                hint: GuideModel.allows_tier_table() ? "Duplicates the currently selected/cursor tier to the\nopposite block (angle negated), suffixing its name." : GuideModel.locked_hint;
-                enabled: root.keyboard_focus_index >= 0 && GuideModel.allows_tier_table();
-                clicked => {
-                    EditorModel.mirror_tier_to_other_block(root.keyboard_focus_index, mirror_suffix_edit.text);
-                }
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
+    // The "Generate steps" ladder form and "Mirror to other block".
+    if root.advanced && root.generate_steps_open: StepsMirrorPanel {
+        keep_linked <=> root.keep_linked;
+        keyboard_focus_index: root.keyboard_focus_index;
     }
 
     // The "N selected" indicator and the batch actions, shown only while more than one row is
@@ -685,8 +454,7 @@ export component TierTableToolbar inherits VerticalLayout {
             width: 40px;
             text: "Clear";
             ink: Theme.text-secondary;
-            hint: GuideModel.allows_tier_table() ? "Clear the selection. No tier is changed." : GuideModel.locked_hint;
-            enabled: GuideModel.allows_tier_table();
+            hint: "Clear the selection. No tier is changed.";
             clicked => { EditorModel.clear_multi_select(); }
         }
         CompactButton {
@@ -695,7 +463,8 @@ export component TierTableToolbar inherits VerticalLayout {
             width: 52px;
             text: "Delete";
             ink: Theme.accent-ruby;
-            hint: GuideModel.allows_tier_table() ? "Delete every selected tier (one Undo step per tier)." : GuideModel.locked_hint;
+            hint: "Delete every selected tier, as one Undo step.";
+            reason: GuideModel.locked_hint;
             enabled: GuideModel.allows_tier_table();
             clicked => { EditorModel.remove_multi_selected(); }
         }
@@ -709,16 +478,15 @@ export component TierTableToolbar inherits VerticalLayout {
             enabled: GuideModel.allows_tier_table();
             clicked => { EditorModel.adopt_selected(); }
         }
-        // A batch "offset angle by X" mini-form. `root.keyboard_focus_index` is only a hint for the
-        // anchor: Rust (`TierTableModel.offset_selected`) uses it when it is a ticked row and
-        // otherwise the first ticked row.
+        // A batch "offset angle by X" mini-form.
         offset_edit := TipField {
             width: 64px;
             placeholder: "deg";
             hint: "How many degrees to move every selected tier's angle by. You can type\narithmetic, for example 0.5+0.25. Press Enter, or Offset, to apply.";
             reader_label: "Offset in Degrees";
+            // Enter is the Offset button: the same guide gate.
             accepted => {
-                if offset_edit.text != "" && TierTableModel.offset_selected(root.keyboard_focus_index, offset_edit.text) {
+                if GuideModel.allows_tier_table() && offset_edit.text != "" && TierTableModel.offset_selected(offset_edit.text) {
                     offset_edit.text = "";
                 }
             }
@@ -731,7 +499,7 @@ export component TierTableToolbar inherits VerticalLayout {
             hint: GuideModel.allows_tier_table() ? "Offset every selected tier's angle by the degrees you typed, as\none Undo step. You can type arithmetic, for example 0.5+0.25." : GuideModel.locked_hint;
             enabled: GuideModel.allows_tier_table();
             clicked => {
-                if offset_edit.text != "" && TierTableModel.offset_selected(root.keyboard_focus_index, offset_edit.text) {
+                if offset_edit.text != "" && TierTableModel.offset_selected(offset_edit.text) {
                     offset_edit.text = "";
                 }
             }

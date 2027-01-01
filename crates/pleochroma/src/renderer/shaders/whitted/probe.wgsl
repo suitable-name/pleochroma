@@ -15,3 +15,14 @@ fn whitted_probe(@builtin(global_invocation_id) id: vec3<u32>) {
     out_xyz[base + 6u] = wt_studio_g(a.xyz, vec3<f32>(0.0, 0.0, 1.0));
     out_xyz[base + 7u] = 0.0;
 }
+
+// The production leaf (`wt_leaf`, the Contrast view's table lookup included) for one direction
+// and observer per case; three floats out.
+@compute @workgroup_size(64)
+fn whitted_leaf_probe(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= wt.range.y) { return; }
+    let rgb = wt_leaf(wt_planes[id.x * 2u].xyz, wt_planes[id.x * 2u + 1u].xyz);
+    out_xyz[id.x * 3u] = rgb.x;
+    out_xyz[id.x * 3u + 1u] = rgb.y;
+    out_xyz[id.x * 3u + 2u] = rgb.z;
+}

@@ -1,0 +1,159 @@
+import { CheckBox } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { EditorModel } from "../../models/editor.slint";
+import { GuideModel } from "../../models/guide.slint";
+import { RelationModel } from "../../models/relation.slint";
+import { TierTableModel } from "../../models/tier_table.slint";
+import { CompactButton } from "../compact_controls.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { TipField } from "tip_field.slint";
+
+// The "Generate steps" ladder form and "Mirror to other block". Both call `EditorModel` (the
+// ladder with "Keep Linked" calls `RelationModel`); the texts go to Rust as typed, and Rust says
+// what is wrong with them.
+export component StepsMirrorPanel inherits VerticalLayout {
+    // The "Keep Linked" box: Generate then makes every tier after the first follow the first.
+    in-out property <bool> keep_linked: false;
+    // The tier the table's keyboard cursor is on; "Mirror" applies to it.
+    in property <int> keyboard_focus_index: -1;
+
+    // Why the tier under the cursor cannot be mirrored, "" when it can.
+    property <string> refusal: TierTableModel.mirror_refusal(root.keyboard_focus_index, EditorModel.tier_form_revision);
+
+    // The Generate button and Enter in any field of the form. A blank angle is 0.
+    function generate() {
+        if !GuideModel.allows_tier_table() {
+            return;
+        }
+        if root.keep_linked {
+            RelationModel.generate_step_series_linked(
+                step_name_edit.text,
+                step_start_edit.text == "" ? "0" : step_start_edit.text,
+                step_delta_edit.text == "" ? "0" : step_delta_edit.text,
+                step_count_edit.text,
+                step_indices_edit.text,
+                step_anchor_edit.text
+            );
+        } else {
+            EditorModel.generate_step_series(
+                step_name_edit.text,
+                step_start_edit.text == "" ? "0" : step_start_edit.text,
+                step_delta_edit.text == "" ? "0" : step_delta_edit.text,
+                step_count_edit.text,
+                step_indices_edit.text,
+                step_anchor_edit.text
+            );
+        }
+    }
+
+    padding-left: 4px;
+    padding-right: 4px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+    spacing: 4px;
+
+    Rectangle { height: 1px; background: Theme.border-subtle; }
+    HorizontalLayout {
+        spacing: 4px;
+        step_name_edit := TipField {
+            horizontal-stretch: 1;
+            min-width: 64px;
+            placeholder: "name";
+            hint: "The name for the ladder: Step gives Step1, Step2 and so on.\nLeave it blank to give the tiers the next free codes, such as P3 and P4.";
+            reader_label: "Ladder Name";
+            accepted => { root.generate(); }
+        }
+        step_start_edit := TipField {
+            horizontal-stretch: 1;
+            min-width: 64px;
+            placeholder: "start\u{b0}";
+            hint: "The angle of the first tier, in degrees. Blank is 0.";
+            reader_label: "Start Angle in Degrees";
+            accepted => { root.generate(); }
+        }
+        step_delta_edit := TipField {
+            horizontal-stretch: 1;
+            min-width: 64px;
+            placeholder: "step\u{b0}";
+            hint: "How much each tier's angle changes from the\none before it, in degrees. Blank is 0.";
+            reader_label: "Step in Degrees";
+            accepted => { root.generate(); }
+        }
+        step_count_edit := TipField {
+            width: 44px;
+            placeholder: "N";
+            hint: "How many tiers to generate, a whole number.";
+            reader_label: "Number of Tiers";
+            accepted => { root.generate(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        step_indices_edit := TipField {
+            horizontal-stretch: 1;
+            min-width: 72px;
+            placeholder: "indices";
+            hint: "The index positions every generated tier uses, for example 96, 16, 32.";
+            reader_label: "Index Positions";
+            accepted => { root.generate(); }
+        }
+        step_anchor_edit := TipField {
+            horizontal-stretch: 1;
+            min-width: 64px;
+            placeholder: "anchor";
+            hint: "An exact scale value to pin the first tier to. Leave it blank to let\nthe first tier meet an existing anchor elsewhere in the design.";
+            reader_label: "Anchor Scale Value";
+            accepted => { root.generate(); }
+        }
+        CompactButton {
+            height: 24px;
+            font_size: 10px;
+            width: 66px;
+            text: "Generate";
+            hint: GuideModel.allows_tier_table() ? "Generate N tiers, named from the Name field, stepping by the given\nangle from the given start angle, all sharing the given indices. If\nAnchor is set, the first tier is pinned to that exact scale value;\notherwise it meets an existing anchor elsewhere in the design." : GuideModel.locked_hint;
+            enabled: GuideModel.allows_tier_table();
+            clicked => { root.generate(); }
+        }
+    }
+    // Makes the ladder follow its first tier: every later tier gets a relation, so editing the
+    // first tier moves them all.
+    HorizontalLayout {
+        spacing: 4px;
+        Rectangle {
+            width: 110px;
+            height: 24px;
+            opacity: GuideModel.allows_tier_table() ? 1.0 : 0.4;
+            CheckBox {
+                text: "Keep Linked";
+                enabled: GuideModel.allows_tier_table();
+                checked <=> root.keep_linked;
+            }
+            Tooltip { TooltipText { text: GuideModel.allows_tier_table() ? @markdown("Later changes to the first tier move the\nothers by the same steps. See the glossary.") : @markdown("\{GuideModel.locked_hint}"); } }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        Text { text: "Mirror Current Tier ("; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.text; }
+        mirror_suffix_edit := TipField {
+            width: 44px;
+            text: "'";
+            hint: "The text added to the mirrored tier's name,\nso it does not clash with the original.";
+            reader_label: "Name Suffix for the Mirrored Tier";
+        }
+        Text { text: ") to Other Block:"; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.text; }
+        CompactButton {
+            height: 24px;
+            font_size: 10px;
+            width: 60px;
+            text: "Mirror";
+            hint: "Duplicates the currently selected/cursor tier to the\nopposite block (angle negated), suffixing its name.";
+            reason: !GuideModel.allows_tier_table() ? GuideModel.locked_hint : root.refusal;
+            enabled: GuideModel.allows_tier_table() && root.refusal == "";
+            clicked => {
+                EditorModel.mirror_tier_to_other_block(root.keyboard_focus_index, mirror_suffix_edit.text);
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}

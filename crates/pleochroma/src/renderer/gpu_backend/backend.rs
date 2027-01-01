@@ -2,72 +2,92 @@
 //! wrapper the parent module's doc comment describes. [`super::stub::GpuBackend`] is the
 //! signature-compatible stand-in compiled instead when the feature is off.
 
-use std::{
-    sync::{
-        Mutex, MutexGuard, PoisonError, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::Instant,
+use std::sync::{
+    Mutex, MutexGuard, PoisonError, TryLockError,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use glam::Vec3;
 
 use super::{
     GpuAccumulate, GpuPipelineKind, GpuSceneRef,
-    recovery::{COOL_DOWN, RecoveryPolicy},
-    turnstile::{CHUNKS_PER_TURN, Turnstile},
+    recovery::{Clock, RecoveryPolicy},
+    turnstile::Turnstile,
 };
 use crate::{
-    geometry::tool::{GPU_MAX_TOOL_PRIMITIVES, ToolPrimitive},
+    geometry::tool::ToolPrimitive,
     renderer::{
-        buffers::GpuSurfaceScene,
-        gpu::{
-            GpuFrameError, GpuFrameRenderer,
-            frame::{
-                BatchState, ChunkCursor, ChunkTurnOutcome, DECLINE_INVALID, DECLINE_TOO_MANY_TOOLS,
-                DECLINE_UNSUPPORTED, TurnRequest, classify_material,
-            },
-            timing::{self, PassSlot, TurnSlot},
-        },
+        frame_scene::SampleRange,
+        gpu::{GpuFrameError, GpuFrameRenderer},
     },
 };
 
 mod batch;
 mod batch_output;
-#[cfg(feature = "beam")]
-mod beam;
 mod cached;
 mod live;
-#[cfg(feature = "beam")]
-mod reference;
+mod loss;
+mod picture;
 mod resident;
+mod scratch;
+#[cfg(any(test, feature = "field-solve-injection"))]
+mod seam;
+mod turns;
 mod warmup;
-use batch_output::BatchOutput;
+pub(super) use picture::GeomStone;
 pub use resident::GpuResidentRun;
+#[cfg(test)]
+pub(super) use turns::TurnEnd;
 
-/// Decline reason: the device was lost and has not been re-acquired.
-const DECLINE_DEVICE_LOST: &str = "The GPU device was lost";
 /// Decline reason: no adapter was acquired.
-const DECLINE_NO_ADAPTER: &str = "No GPU adapter is in use";
-/// Decline reason: the device rejected this request; the device stays in use.
-const DECLINE_REJECTED: &str = "The GPU rejected this request";
+pub(super) const DECLINE_NO_ADAPTER: &str = "No GPU adapter is in use";
 /// Decline reason: a batch is not run on a backend with work limits.
-const DECLINE_BATCH_WITH_LIMITS: &str = "A batch is not run on a GPU backend with work limits";
+pub(super) const DECLINE_BATCH_WITH_LIMITS: &str =
+    "A batch is not run on a GPU backend with work limits";
+/// Decline reason: the batch ended before this picture was traced.
+pub(super) const DECLINE_BATCH_ENDED: &str = "The batch ended before this picture was traced";
+/// Decline reason: the live tiles describe another frame size than the scene.
+pub(super) const DECLINE_FRAME_SIZE: &str = "The live tiles describe another frame size";
+/// Decline reason: the path cache is off for a stone with concave tools.
+pub(super) const DECLINE_CACHE_CONCAVE: &str = "The path cache is off for concave stones";
+/// Decline reason: the cached live pass has no Stone Shadow phase.
+pub(super) const DECLINE_CACHE_NO_SHADOW: &str = "The cached live pass has no Stone Shadow phase";
+/// Decline reason: the cached live pass has no Tray Reflection phase.
+pub(super) const DECLINE_CACHE_NO_TRAY: &str = "The cached live pass has no Tray Reflection phase";
+/// Decline reason: the path cache describes another frame or tile size.
+pub(super) const DECLINE_CACHE_FRAME: &str = "The path cache describes another frame or tile size";
+/// Decline reason: a slab of the path cache could not be prepared.
+pub(super) const DECLINE_SLAB_PREPARE: &str = "A slab of the path cache could not be prepared";
+/// Decline reason: the live pixel list does not fit the device.
+pub(super) const DECLINE_PIXEL_LIST: &str = "The live pixel list does not fit the device";
 
-/// The fixed reason a `GpuFrameError` stands for.
-pub(super) const fn error_reason(error: &GpuFrameError) -> &'static str {
-    match error {
-        GpuFrameError::DeviceLost(_) => DECLINE_DEVICE_LOST,
-        GpuFrameError::Declined(_) => DECLINE_REJECTED,
-        GpuFrameError::InvalidRequest(_) => DECLINE_INVALID,
-        _ => DECLINE_UNSUPPORTED,
+pub(super) use crate::renderer::gpu::frame::{DECLINE_DEVICE_LOST, DECLINE_REJECTED, error_reason};
+
+/// The caller's contract of every accumulate entry: a frame-sized buffer holds one entry per
+/// pixel of a `width` by `height` frame.
+///
+/// Checked before the renderer lock, so a wrong buffer never reaches it. A wrong length is the
+/// caller's bug, returned as the typed `SceneError::Buffer`: the entry answers
+/// [`GpuAccumulate::Refused`] with that reason, `accum` untouched, never a panic. The CPU
+/// entries refuse the same buffer with the same error.
+///
+/// # Errors
+///
+/// `SceneError::Buffer` if `len` is not `width * height`.
+pub(super) fn check_one_entry_per_pixel(
+    len: usize,
+    width: u32,
+    height: u32,
+) -> Result<(), crate::renderer::scene_admission::SceneError> {
+    // A frame area beyond `usize` (a 32-bit target) can match no buffer length: it fails the
+    // contract below like any other wrong length.
+    let area = usize::try_from(u64::from(width) * u64::from(height)).ok();
+    if area == Some(len) {
+        Ok(())
+    } else {
+        Err(crate::renderer::scene_admission::SceneError::Buffer)
     }
 }
-
-/// The most scratch buffers [`GpuBackend`] keeps between requests. Each is as large as
-/// the biggest frame it served (12 bytes a pixel), so the pool is kept small; requests
-/// beyond it allocate their own and drop it afterwards.
-const MAX_POOLED_SCRATCH: usize = 2;
 
 /// The GPU render backend: one renderer behind a mutex, with loss tracking and recovery.
 pub struct GpuBackend {
@@ -89,15 +109,13 @@ pub struct GpuBackend {
     ///
     /// `pub(super)` so `super::tests` can check that a poisoned mutex sets it.
     pub(super) lost: AtomicBool,
+    /// How many times the device was acquired anew ([`Self::renderer_epoch`]).
+    pub(super) renderer_epoch: AtomicU64,
     /// Why [`Self::lost`] was last set: the `why` text of a [`GpuFrameError::DeviceLost`], or
     /// a fixed message for a poisoned mutex. `None` until the first loss; kept after a
     /// recovery. Read by [`Self::last_lost_reason`]. A `Mutex` because the payload is a
     /// `String`; it is only touched on the loss path.
     last_lost_reason: Mutex<Option<String>>,
-    /// Why the most recent request was declined, when the backend knows: set wherever it declines
-    /// with a fixed reason, cleared when a request is admitted or finishes. Read by
-    /// [`Self::last_decline_reason`]. With concurrent requests it is the last writer's.
-    last_decline: Mutex<Option<&'static str>>,
     /// The current renderer's adapter label, kept outside the `renderer` mutex so
     /// [`Self::adapter_label`] never waits for a render (a first-time shader compile holds that
     /// mutex for minutes, and status pages ask for the label every second). Set at acquisition
@@ -113,13 +131,19 @@ pub struct GpuBackend {
     /// The largest slab, in bytes, the current renderer's device can bind, as last read from it
     /// (see `tray_support`); `0` before any renderer was read.
     slab_limit: AtomicU64,
+    /// Whether the current renderer's adapter takes its video memory from system RAM, as last read
+    /// from it (see `tray_support`).
+    shared_memory: AtomicBool,
     /// The ring depth a stream uses on the current renderer's adapter when nothing overrides it, as
     /// last read from it (see `tray_support`); `0` before any renderer was read.
-    #[cfg(not(target_arch = "wasm32"))]
     stream_ring: std::sync::atomic::AtomicU8,
     /// Cool-down and attempt budget for [`Self::try_recover`]; see [`RecoveryPolicy`].
-    /// `pub(super)` so tests can age a loss without sleeping.
     pub(super) recovery: Mutex<RecoveryPolicy>,
+    /// The time of losses and attempts. `pub(super)` so tests can move it past a cool-down.
+    pub(super) clock: Clock,
+    /// Test seam: how often a request asked for the renderer lock ([`Self::lock_renderer`]).
+    #[cfg(test)]
+    pub(super) lock_attempts: std::sync::atomic::AtomicUsize,
     /// `true` while one thread is inside [`Self::reacquire`], so concurrent callers decline
     /// instead of queueing up behind a slow device acquisition.
     recovering: AtomicBool,
@@ -131,27 +155,48 @@ pub struct GpuBackend {
     /// Resident runs that ended while another render held the renderer. The next lock of the
     /// renderer frees their buffers ([`Self::lock_renderer`]), so the end of a run never waits.
     ended_runs: Mutex<Vec<u64>>,
+    /// Path caches whose slabs were released while another render held the renderer, freed by the
+    /// next lock like `ended_runs` ([`Self::release_path_cache`]).
+    ended_caches: Mutex<Vec<u64>>,
+    /// The kernel every renderer of this backend runs ([`Self::set_pipeline_kind`]): kept here,
+    /// never read back from a renderer, so it reaches a replacement after a loss and a setter
+    /// never touches a renderer whose state a panic left unknown.
+    pipeline: Mutex<GpuPipelineKind>,
+    /// Set by [`Self::set_pipeline_kind`], cleared once the stored kind was given to the renderer.
+    pipeline_dirty: AtomicBool,
+    pub(super) pipeline_revision: AtomicU64,
     /// Test seam: the 1-based turn number, counted per request, whose outcome is replaced
     /// by an injected [`GpuFrameError::DeviceLost`] (`0` = never). Clears itself when it fires.
     #[cfg(test)]
     pub(super) fail_on_turn: std::sync::atomic::AtomicUsize,
+    /// Test seam: `(turns, end)` lets that many turns of any request pass, then ends the next
+    /// one this way after its work was done. Clears itself when it fires.
+    #[cfg(test)]
+    pub(super) end_after_turn: Mutex<Option<(usize, turns::TurnEnd)>>,
     /// Test seam: the next [`Self::reacquire`] fails before it asks for a device, and clears
     /// this flag.
     #[cfg(test)]
     pub(super) fail_next_acquire: AtomicBool,
-}
-
-/// The claim on a re-acquisition attempt ([`GpuBackend::try_recover`]); dropping it releases the
-/// claim.
-struct RecoveryClaim<'a>(&'a AtomicBool);
-
-impl Drop for RecoveryClaim<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
+    /// Test seam: the next [`Self::reacquire`] panics (as a shader back end does on IR it cannot
+    /// lower), and clears this flag.
+    #[cfg(test)]
+    pub(super) panic_next_acquire: AtomicBool,
+    /// Test seam: every request of this backend carries timing counters whatever the environment
+    /// says, so a test sees each request's own summary without `PLEOCHROMA_GPU_TIMING`.
+    #[cfg(test)]
+    pub(super) force_timing: AtomicBool,
 }
 
 impl GpuBackend {
+    /// Whether the kernels are part of this build. Without them no backend ever has a renderer.
+    pub const BUILT_IN: bool = true;
+
+    /// Whether an adapter was acquired. A lost device still counts: it may come back.
+    #[must_use]
+    pub const fn has_renderer(&self) -> bool {
+        self.renderer.is_some()
+    }
+
     /// Whether the current renderer can preserve the stone shadow on an ordinary production pass.
     ///
     /// Never waits for a render: while the renderer is busy, and while the device is lost, the
@@ -197,28 +242,46 @@ impl GpuBackend {
             renderer,
             turnstile: Turnstile::new(),
             lost: AtomicBool::new(false),
+            renderer_epoch: AtomicU64::new(0),
             last_lost_reason: Mutex::new(None),
-            last_decline: Mutex::new(None),
             label: Mutex::new(None),
             tray_support: AtomicBool::new(false),
             pipelines_persist: AtomicBool::new(false),
             slab_limit: AtomicU64::new(0),
-            #[cfg(not(target_arch = "wasm32"))]
+            shared_memory: AtomicBool::new(false),
             stream_ring: std::sync::atomic::AtomicU8::new(0),
             recovery: Mutex::new(RecoveryPolicy::new()),
+            clock: Clock::new(),
+            #[cfg(test)]
+            lock_attempts: std::sync::atomic::AtomicUsize::new(0),
             recovering: AtomicBool::new(false),
             scratch_pool: Mutex::new(Vec::new()),
             ended_runs: Mutex::new(Vec::new()),
+            ended_caches: Mutex::new(Vec::new()),
+            pipeline: Mutex::new(GpuPipelineKind::Megakernel),
+            pipeline_dirty: AtomicBool::new(false),
+            pipeline_revision: AtomicU64::new(0),
             #[cfg(test)]
             fail_on_turn: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            end_after_turn: Mutex::new(None),
+            #[cfg(test)]
             fail_next_acquire: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_next_acquire: AtomicBool::new(false),
+            #[cfg(test)]
+            force_timing: AtomicBool::new(false),
         }
     }
 
     /// A backend over a freshly acquired `renderer`, its label and capabilities remembered.
-    pub(super) fn from_renderer(renderer: GpuFrameRenderer) -> Self {
+    pub(in crate::renderer) fn from_renderer(renderer: GpuFrameRenderer) -> Self {
+        let kind = renderer.pipeline_kind();
         let backend = Self::with_renderer(Some(Mutex::new(renderer)));
+        *backend
+            .pipeline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = kind;
         if let Some(mutex) = &backend.renderer
             && let Ok(guard) = mutex.lock()
         {
@@ -246,41 +309,6 @@ impl GpuBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// Why the most recent request was declined, for a caller that tells the user why the CPU
-    /// ran: a fixed text for a decline the backend knows the reason of (work limits, too many
-    /// tools, a lost or missing device, a request the device rejected). `None` after a request
-    /// was admitted or finished, and before any decline. With concurrent requests it is the
-    /// last writer's. Declines at other places set no reason.
-    #[must_use]
-    pub fn last_decline_reason(&self) -> Option<&'static str> {
-        *self
-            .last_decline
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Records `reason` as the latest decline reason.
-    pub(super) fn record_decline(&self, reason: &'static str) {
-        *self
-            .last_decline
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(reason);
-    }
-
-    /// Forgets the latest decline reason: a request was admitted or finished.
-    pub(super) fn clear_decline(&self) {
-        *self
-            .last_decline
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-    }
-
-    /// Records `reason` and logs nothing; the answer for a decline whose reason is known.
-    fn declined(&self, reason: &'static str) -> GpuAccumulate {
-        self.record_decline(reason);
-        GpuAccumulate::Declined
     }
 
     /// This backend's adapter label, if an adapter was acquired.
@@ -313,22 +341,18 @@ impl GpuBackend {
             Some(renderer.adapter_label().to_owned());
         self.tray_support
             .store(renderer.supports_tray_shadow(), Ordering::Relaxed);
-        #[cfg(not(target_arch = "wasm32"))]
-        let persists = renderer.persists_pipelines();
-        // The browser keeps no pipelines between page loads.
-        #[cfg(target_arch = "wasm32")]
-        let persists = false;
-        self.pipelines_persist.store(persists, Ordering::Relaxed);
+        self.pipelines_persist
+            .store(renderer.persists_pipelines(), Ordering::Relaxed);
         self.slab_limit
             .store(renderer.storage_binding_limit(), Ordering::Relaxed);
-        #[cfg(not(target_arch = "wasm32"))]
+        self.shared_memory
+            .store(renderer.shares_system_memory(), Ordering::Relaxed);
         self.stream_ring
             .store(renderer.stream_default_ring(), Ordering::Relaxed);
     }
 
     /// The ring depth a stream uses when nothing overrides it: the current adapter's choice, three
     /// before any renderer was read.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn stream_ring_default(&self) -> u8 {
         match self.stream_ring.load(Ordering::Relaxed) {
             0 => 3,
@@ -340,23 +364,43 @@ impl GpuBackend {
     ///
     /// `PLEOCHROMA_STREAM_RING` (2 to 4) if set, else the adapter's default: 3 on a discrete
     /// adapter, 2 on an integrated one, 3 before any renderer was read.
-    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn stream_ring(&self) -> u8 {
         super::stream::env_ring().unwrap_or_else(|| self.stream_ring_default())
     }
 
-    /// Selects the kernel used for every later chunk; see [`GpuPipelineKind`]. A no-op
-    /// without a renderer (see [`Self::disabled`]). The choice carries over to a renderer
-    /// re-acquired after a device loss.
+    /// Selects the kernel for pictures prepared after this change. A picture that has begun
+    /// rendering retains its selected generation across turns. The choice carries over to a
+    /// renderer re-acquired after a device loss.
     ///
-    /// Waits for a render in progress. A poisoned mutex is not an error here: only the kind is
-    /// set, and [`Self::reacquire`] reads it back from that renderer to give it to its
-    /// replacement.
+    /// Never waits for a render: the kind is stored in the backend, applied at once when the
+    /// renderer is free and otherwise at the next lock of it ([`Self::lock_renderer`]). A
+    /// poisoned renderer is never touched: the backend is marked lost like everywhere else
+    /// ([`Self::peek_renderer`]) and the replacement is built with the stored kind.
     pub fn set_pipeline_kind(&self, kind: GpuPipelineKind) {
-        if let Some(mutex) = &self.renderer {
-            let mut renderer = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-            renderer.set_pipeline_kind(kind);
+        *self.pipeline.lock().unwrap_or_else(PoisonError::into_inner) = kind;
+        self.pipeline_dirty.store(true, Ordering::Release);
+        self.pipeline_revision.fetch_add(1, Ordering::Release);
+        let Some(mutex) = &self.renderer else {
+            return;
+        };
+        if !self.is_lost()
+            && let Some(mut renderer) = self.peek_renderer(mutex)
+        {
+            self.apply_pipeline_kind(&mut renderer);
+        }
+    }
+
+    /// The kernel kind this backend gives every renderer ([`Self::set_pipeline_kind`]).
+    pub(super) fn stored_pipeline_kind(&self) -> GpuPipelineKind {
+        *self.pipeline.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gives `renderer` the stored kernel kind if a setter has not been applied to it yet, and
+    /// refreshes the tray capability the kind decides.
+    fn apply_pipeline_kind(&self, renderer: &mut GpuFrameRenderer) {
+        if self.pipeline_dirty.swap(false, Ordering::AcqRel) {
+            renderer.set_pipeline_kind(self.stored_pipeline_kind());
             self.tray_support
                 .store(renderer.supports_tray_shadow(), Ordering::Relaxed);
         }
@@ -368,6 +412,13 @@ impl GpuBackend {
     /// A wrapper over [`Self::try_accumulate_cancellable`] with a flag that is never set, for
     /// callers without cancellation. Returns `false` and leaves `accum` untouched on a
     /// decline. The parent module's doc comment lists the decline reasons.
+    ///
+    /// The entries without a solve report ([`Self::try_accumulate_cancellable`],
+    /// [`Self::try_accumulate_geom`], [`Self::try_accumulate_geom_cancellable`] and this one)
+    /// are for tests and examples: a picture that lost light to failed crystal boundary solves
+    /// is logged as a warning with the number of failed solves and pixels, and the caller learns
+    /// nothing else. Hosts use the `try_accumulate_geom_surface*` entries, which hand out the
+    /// report.
     pub fn try_accumulate(
         &self,
         scene: &GpuSceneRef<'_>,
@@ -397,8 +448,8 @@ impl GpuBackend {
     /// Each pixel belongs to exactly one chunk, so the final add is one `+=` per pixel --
     /// the same sum a direct accumulation would have produced.
     ///
-    /// Drives the renderer in turns of [`CHUNKS_PER_TURN`] chunks, so other callers sharing
-    /// this backend can interleave. The parent module's "Concurrency" section gives the
+    /// Drives the renderer in turns of [`super::turnstile::CHUNKS_PER_TURN`] chunks, so other
+    /// callers sharing this backend can interleave. The parent module's "Concurrency" section gives the
     /// correctness argument (draining before yielding, per-turn scene re-upload, deterministic
     /// sample offsets).
     ///
@@ -408,9 +459,8 @@ impl GpuBackend {
     /// [`Self::try_recover`] (called here, at the top of each request, once the cool-down
     /// has passed) brings a fresh device back.
     ///
-    /// # Panics
-    ///
-    /// Panics if `accum.len()` is not `scene.width * scene.height`.
+    /// An `accum` that is not `scene.width * scene.height` long is declined with the typed
+    /// `SceneError::Buffer` reason, untouched.
     pub fn try_accumulate_cancellable(
         &self,
         scene: &GpuSceneRef<'_>,
@@ -454,9 +504,8 @@ impl GpuBackend {
     /// [`Self::try_accumulate_geom`]. The tool records are packed after the planes in the
     /// `planes` storage binding for the whole request, across every turn.
     ///
-    /// # Panics
-    ///
-    /// Panics if `accum.len()` is not `scene.width * scene.height`.
+    /// An `accum` that is not `scene.width * scene.height` long is declined with the typed
+    /// `SceneError::Buffer` reason, untouched.
     pub fn try_accumulate_geom_cancellable(
         &self,
         scene: &GpuSceneRef<'_>,
@@ -466,307 +515,36 @@ impl GpuBackend {
         accum: &mut [Vec3],
         cancel: &AtomicBool,
     ) -> GpuAccumulate {
-        self.accumulate_geom_surface(scene, tools, None, sample_offset, spp, accum, cancel)
-    }
-
-    /// The body of the `try_accumulate_geom*` family; `surface` `None` traces with the
-    /// renderer's own (ideal by default) surface finish.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the cancellable geometry entry point's parameter list plus the surface"
-    )]
-    pub(super) fn accumulate_geom_surface(
-        &self,
-        scene: &GpuSceneRef<'_>,
-        tools: &[ToolPrimitive],
-        surface: Option<&GpuSurfaceScene>,
-        sample_offset: u32,
-        spp: u32,
-        accum: &mut [Vec3],
-        cancel: &AtomicBool,
-    ) -> GpuAccumulate {
-        // Checked here, before any turn: a panic inside a turn would poison the shared renderer.
-        assert_eq!(
-            accum.len(),
-            scene.width as usize * scene.height as usize,
-            "accumulation buffer must have one entry per pixel"
-        );
-        if tools.len() > GPU_MAX_TOOL_PRIMITIVES {
-            tracing::debug!(tools = tools.len(), "GPU declined: too many concave tools");
-            return self.declined(DECLINE_TOO_MANY_TOOLS);
-        }
-        if !self.work_admits(scene, spp) {
-            return GpuAccumulate::Declined;
-        }
-        if self.lost.load(Ordering::Acquire) && !self.try_recover() {
-            return self.declined(DECLINE_DEVICE_LOST);
-        }
-        let Some(mutex) = &self.renderer else {
-            return self.declined(DECLINE_NO_ADAPTER);
-        };
-        let gpu_scene = crate::renderer::gpu::GpuFrameScene {
-            camera: scene.camera,
-            width: scene.width,
-            height: scene.height,
-            planes: scene.planes,
-            facet_finishes: scene.facet_finishes,
-            material: scene.material,
-            max_bounces: scene.max_bounces,
-            environment: scene.environment,
-        };
-        // The class the renderer derives for this scene. Computed once, outside the turn
-        // loop: the material never changes across this request's turns.
-        let pipeline_class = classify_material(gpu_scene.material);
-        // Fixed for the whole request, across however many turns it takes to resume --
-        // only the cursor and the scratch buffer change turn by turn. See TurnRequest's
-        // own doc comment.
-        let request = TurnRequest {
-            scene: &gpu_scene,
-            tools,
-            pipeline_class,
-            sample_offset,
-            spp,
-            cancel: Some(cancel),
-            max_chunks: self
-                .configured_limits()
-                .map_or(CHUNKS_PER_TURN, |limits| limits.chunks_per_turn),
-            surface,
-            estimator: scene.estimator,
-        };
-
-        timing::begin_pass();
-        let mut scratch_mark = timing::Mark::now();
-        let mut scratch = self.take_scratch(accum.len());
-        scratch_mark.lap_pass(PassSlot::ScratchTake);
-        let outcome = self.run_turns(mutex, &request, &mut scratch);
-        if outcome == GpuAccumulate::Done {
-            let mut add_mark = timing::Mark::now();
-            for (total, traced) in accum.iter_mut().zip(&scratch) {
-                *total += *traced;
-            }
-            add_mark.lap_pass(PassSlot::ScratchAdd);
-        }
-        self.return_scratch(scratch);
-        timing::end_pass(outcome == GpuAccumulate::Done);
-        outcome
-    }
-
-    /// Runs `request` turn by turn, summing into `scratch` (never the caller's buffer --
-    /// see [`Self::try_accumulate_cancellable`]), until it completes, is cancelled or
-    /// declines. `scratch` holds partial sums after any outcome but `Done`; the caller
-    /// discards it.
-    fn run_turns(
-        &self,
-        mutex: &Mutex<GpuFrameRenderer>,
-        request: &TurnRequest<'_>,
-        scratch: &mut [Vec3],
-    ) -> GpuAccumulate {
-        let mut cursor = ChunkCursor::default();
-        #[cfg(test)]
-        let mut turns_started = 0_usize;
-
-        loop {
-            // Admission is FIFO across every caller sharing this GpuBackend: a ticket is
-            // taken here, at the moment this turn is ready to start, so a request that
-            // rejoins the queue after finishing a turn goes to the BACK of it -- see
-            // Turnstile's own doc comment.
-            let mut wait_mark = timing::Mark::now();
-            let ticket = self.turnstile.take_ticket();
-            let _turn = self.turnstile.wait_for_turn(ticket);
-
-            // Re-checked after waiting: the turn ahead may have lost the device (the
-            // `Err(DeviceLost)` arm below sets `self.lost`). Checked before `mutex.lock()`,
-            // so this waiter declines instead of submitting into a lost renderer.
-            if self.lost.load(Ordering::Acquire) {
-                return self.declined(DECLINE_DEVICE_LOST);
-            }
-
-            // A poisoned mutex is never recovered with `PoisonError::into_inner`: the
-            // renderer's state after a panic is unknown. It is treated as `DeviceLost`
-            // instead: decline until `try_recover` replaces the renderer.
-            let Some(mut renderer) = self.lock_renderer(mutex) else {
-                return self.declined(DECLINE_DEVICE_LOST);
-            };
-            wait_mark.lap_turn(TurnSlot::TurnstileWait);
-            if let Some(limits) = self.configured_limits() {
-                renderer.set_chunk_budget_bytes(limits.chunk_budget_bytes);
-            }
-            let outcome = renderer.accumulate_turn(request, scratch, &mut cursor);
-            // Released before `_turn` ends, so a woken waiter never contends for a guard this
-            // turn has finished with.
-            drop(renderer);
-            #[cfg(test)]
-            let outcome = {
-                turns_started += 1;
-                self.injected_failure(turns_started).map_or(outcome, Err)
-            };
-
-            match outcome {
-                Ok(ChunkTurnOutcome::Done) => {
-                    self.clear_decline();
-                    return GpuAccumulate::Done;
-                }
-                Ok(ChunkTurnOutcome::Cancelled) => {
-                    self.clear_decline();
-                    return GpuAccumulate::Cancelled;
-                }
-                // This turn's chunk budget is spent but pixels remain. `_turn` drops at the
-                // bottom of this loop body, so the next waiter in FIFO order (this request
-                // included, at the back) takes the next admission.
-                Ok(ChunkTurnOutcome::MoreWork) => {}
-                Err(GpuFrameError::DeviceLost(why)) => {
-                    tracing::warn!(
-                        "GPU device lost ({why}), disabling the GPU backend until a fresh \
-                         device is acquired -- meanwhile every call falls back to the CPU \
-                         tracer"
-                    );
-                    self.mark_lost(why);
-                    return self.declined(DECLINE_DEVICE_LOST);
-                }
-                // A validation or out-of-memory error rejects this request only: the device
-                // and the renderer stay in use, so no loss is recorded.
-                Err(GpuFrameError::Declined(why)) => {
-                    tracing::warn!(
-                        "GPU rejected this request ({why}), using the CPU tracer for it; the \
-                         GPU stays in use"
-                    );
-                    return self.declined(DECLINE_REJECTED);
-                }
-                Err(e) => {
-                    // Not worth `warn`: an unsupported material or environment is a
-                    // documented limit of the megakernel, not a malfunction, and the CPU
-                    // path produces the image either way.
-                    tracing::debug!("GPU declined this dispatch, using CPU tracer: {e}");
-                    return self.declined(error_reason(&e));
-                }
-            }
-        }
-    }
-
-    /// The turn loop behind [`Self::try_accumulate_batch_cancellable`]: takes a ticket,
-    /// steps the batch (one chunk per step, renderer lock taken per step so `on_done` never
-    /// runs under it), and gives the turn up only when another request is waiting.
-    fn run_batch(
-        &self,
-        mutex: &Mutex<GpuFrameRenderer>,
-        requests: &[TurnRequest<'_>],
-        output: &mut BatchOutput<'_, '_>,
-    ) {
-        let mut state = BatchState::new();
-        #[cfg(test)]
-        let mut steps_started = 0_usize;
-
-        'turns: loop {
-            let ticket = self.turnstile.take_ticket();
-            let _turn = self.turnstile.wait_for_turn(ticket);
-
-            // Re-checked after waiting, for the same reason as in `run_turns`.
-            if self.lost.load(Ordering::Acquire) {
-                output.finish_rest(self, GpuAccumulate::Declined);
-                return;
-            }
-            let Some(mut renderer) = self.lock_renderer(mutex) else {
-                output.finish_rest(self, GpuAccumulate::Declined);
-                return;
-            };
-            renderer.batch_begin_turn(requests, &mut state);
-            drop(renderer);
-
-            let mut chunks_this_turn = 0_usize;
-            loop {
-                self.provision_scratch(requests, &state, output);
-                let Some(mut renderer) = self.lock_renderer(mutex) else {
-                    output.finish_rest(self, GpuAccumulate::Declined);
-                    return;
-                };
-                let result = renderer.batch_step(requests, &mut output.scratches, &mut state);
-                drop(renderer);
-                #[cfg(test)]
-                let result = {
-                    steps_started += 1;
-                    self.injected_failure(steps_started).map_or(result, Err)
-                };
-                let step = match result {
-                    Ok(step) => step,
-                    Err(error) => {
-                        self.note_error(error);
-                        output.finish_rest(self, GpuAccumulate::Declined);
-                        return;
-                    }
-                };
-                for event in step.events {
-                    output.deliver(self, event);
-                }
-                if state.is_finished() {
-                    return;
-                }
-                if step.dispatched {
-                    chunks_this_turn += 1;
-                }
-                if chunks_this_turn < CHUNKS_PER_TURN {
-                    continue;
-                }
-                if !self.turnstile.has_waiters_behind(ticket) {
-                    // Nobody wants the renderer: keep the queue full, ask again later.
-                    chunks_this_turn = 0;
-                    continue;
-                }
-                // Somebody is waiting: drain our in-flight chunks so the renderer is idle
-                // for them, then rejoin the back of the queue.
-                let Some(mut renderer) = self.lock_renderer(mutex) else {
-                    output.finish_rest(self, GpuAccumulate::Declined);
-                    return;
-                };
-                let drained = renderer.batch_yield(&mut output.scratches, &mut state);
-                drop(renderer);
-                match drained {
-                    Ok(events) => {
-                        for event in events {
-                            output.deliver(self, event);
-                        }
-                    }
-                    Err(error) => {
-                        self.note_error(error);
-                        output.finish_rest(self, GpuAccumulate::Declined);
-                        return;
-                    }
-                }
-                continue 'turns;
-            }
-        }
-    }
-
-    /// Makes sure the picture the next step starts has its zeroed scratch buffer.
-    fn provision_scratch(
-        &self,
-        requests: &[TurnRequest<'_>],
-        state: &BatchState<'_>,
-        output: &mut BatchOutput<'_, '_>,
-    ) {
-        let index = state.next_item();
-        let Some(request) = requests.get(index) else {
-            return;
-        };
-        let pixels = request.scene.width as usize * request.scene.height as usize;
-        if request.spp > 0 && pixels > 0 && output.scratches[index].len() != pixels {
-            output.scratches[index] = self.take_scratch(pixels);
-        }
+        self.accumulate_plain(
+            GeomStone {
+                scene,
+                tools,
+                surface: None,
+            },
+            SampleRange::new(sample_offset, spp),
+            accum,
+            cancel,
+        )
     }
 
     /// Locks the renderer for one batch step. A poisoned mutex is never recovered (see
     /// `run_turns`): it marks the backend lost and yields `None`.
     ///
     /// Every lock first frees the buffers of the resident runs that ended while the renderer was
-    /// busy ([`Self::defer_resident_release`]).
+    /// busy ([`Self::defer_resident_release`]), and gives it the kernel kind a setter stored
+    /// while it was busy ([`Self::set_pipeline_kind`]).
     pub(super) fn lock_renderer<'m>(
         &self,
         mutex: &'m Mutex<GpuFrameRenderer>,
     ) -> Option<MutexGuard<'m, GpuFrameRenderer>> {
+        #[cfg(test)]
+        self.lock_attempts.fetch_add(1, Ordering::Relaxed);
         let Ok(mut guard) = mutex.lock() else {
             self.mark_poisoned();
             return None;
         };
         self.release_ended_runs(&mut guard);
+        self.apply_pipeline_kind(&mut guard);
         Some(guard)
     }
 
@@ -781,6 +559,43 @@ impl GpuBackend {
         for owner in ended {
             renderer.release_resident(owner);
         }
+        let caches = std::mem::take(
+            &mut *self
+                .ended_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for cache_id in caches {
+            renderer.release_cached_slabs(cache_id);
+        }
+    }
+
+    /// Hands the slabs of the path cache `cache_id` to whoever holds the renderer, like
+    /// [`Self::defer_resident_release`]: never waits. A poisoned renderer is left alone, its
+    /// replacement starts with no slabs.
+    pub(super) fn defer_cache_release(&self, mutex: &Mutex<GpuFrameRenderer>, cache_id: u64) {
+        self.ended_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(cache_id);
+        if let Ok(mut renderer) = mutex.try_lock() {
+            self.release_ended_runs(&mut renderer);
+        }
+    }
+
+    /// How many resident runs and path caches wait for the next lock of the renderer to be
+    /// freed.
+    #[cfg(test)]
+    pub(super) fn pending_releases(&self) -> usize {
+        let runs = self
+            .ended_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let caches = self
+            .ended_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        runs.len() + caches.len()
     }
 
     /// Hands the buffers of the ended resident run `owner` to whoever holds the renderer.
@@ -829,9 +644,9 @@ impl GpuBackend {
     }
 
     /// Logs a batch step's failure like `run_turns` does: a lost device marks the backend
-    /// lost, anything else is an ordinary decline.
-    pub(super) fn note_error(&self, error: GpuFrameError) {
-        self.record_decline(error_reason(&error));
+    /// lost, anything else is an ordinary decline. Returns the fixed reason of the failure.
+    pub(super) fn note_error(&self, error: GpuFrameError) -> &'static str {
+        let reason = error_reason(&error);
         match error {
             GpuFrameError::DeviceLost(why) => {
                 tracing::warn!(
@@ -851,135 +666,7 @@ impl GpuBackend {
                 tracing::debug!("GPU declined this batch, using CPU tracer: {other}");
             }
         }
-    }
-
-    /// Records a device loss: remembers `reason`, starts the recovery cool-down, and
-    /// only then raises [`Self::lost`], so a thread that sees the flag also finds the
-    /// cool-down already running.
-    pub(super) fn mark_lost(&self, reason: String) {
-        *self
-            .last_lost_reason
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(reason);
-        self.policy().record_loss(Instant::now());
-        self.lost.store(true, Ordering::Release);
-    }
-
-    fn policy(&self) -> MutexGuard<'_, RecoveryPolicy> {
-        self.recovery.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Tries to bring a lost GPU back, subject to the recovery policy: at least
-    /// [`COOL_DOWN`] since the loss or the previous attempt, and at most six attempts
-    /// per hour. Returns `true` when the backend is usable on return -- it was never lost,
-    /// another thread already recovered it, or a fresh device was just acquired --
-    /// and `false` when it is still lost (no attempt allowed yet, another thread is
-    /// mid-attempt, or the attempt failed).
-    ///
-    /// [`Self::try_accumulate_cancellable`] calls this at the top of every request while
-    /// lost; a caller that must report the backend's state first calls it directly. Never
-    /// blocks behind another recovery: the losing thread just declines.
-    #[must_use]
-    pub fn try_recover(&self) -> bool {
-        if !self.lost.load(Ordering::Acquire) {
-            return true;
-        }
-        let Some(slot) = &self.renderer else {
-            return false;
-        };
-        if !self.policy().may_attempt(Instant::now()) {
-            return false;
-        }
-        if self.recovering.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        // Clears the claim however `reacquire` ends, a panic of a shader back end included.
-        let _claim = RecoveryClaim(&self.recovering);
-        // The first check and the claim are two steps: another thread may have recovered or
-        // started an attempt in between, which restarts the cool-down.
-        if !self.lost.load(Ordering::Acquire) {
-            return true;
-        }
-        if !self.policy().may_attempt(Instant::now()) {
-            return false;
-        }
-        self.reacquire(slot)
-    }
-
-    /// Acquires a fresh renderer and swaps it into `slot`. The slow part (adapter,
-    /// device, megakernel compile) runs before any lock is taken; the swap itself then
-    /// waits for a turnstile turn like a dispatch would, so it never lands inside
-    /// another request's turn. A poisoned mutex is cleared by the swap.
-    fn reacquire(&self, slot: &Mutex<GpuFrameRenderer>) -> bool {
-        if !self.lost.load(Ordering::Acquire) {
-            return true;
-        }
-        self.policy().record_attempt(Instant::now());
-        let reason = self.last_lost_reason().unwrap_or_default();
-        tracing::info!("GPU device was lost ({reason}); trying to acquire a fresh one");
-        #[cfg(test)]
-        let acquired = if self.fail_next_acquire.swap(false, Ordering::Relaxed) {
-            Err(GpuFrameError::Declined(
-                "injected acquisition failure (test seam)".to_string(),
-            ))
-        } else {
-            GpuFrameRenderer::new()
-        };
-        #[cfg(not(test))]
-        let acquired = GpuFrameRenderer::new();
-        let mut fresh = match acquired {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                tracing::info!(
-                    "GPU re-acquisition failed, staying on the CPU tracer for at least {} s: {e}",
-                    COOL_DOWN.as_secs()
-                );
-                return false;
-            }
-        };
-
-        let ticket = self.turnstile.take_ticket();
-        let _turn = self.turnstile.wait_for_turn(ticket);
-        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        fresh.set_pipeline_kind(guard.pipeline_kind());
-        self.remember_renderer(&fresh);
-        *guard = fresh;
-        drop(guard);
-        slot.clear_poison();
-        self.policy().record_recovered();
-        self.lost.store(false, Ordering::Release);
-        let adapter = self
-            .adapter_label()
-            .unwrap_or_else(|| "unknown".to_string());
-        tracing::info!(adapter = adapter.as_str(), "GPU render backend recovered");
-        true
-    }
-
-    /// A zeroed buffer of `len` pixels from the pool (or a new one).
-    pub(super) fn take_scratch(&self, len: usize) -> Vec<Vec3> {
-        let mut buffer = self
-            .scratch_pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
-            .unwrap_or_default();
-        buffer.clear();
-        buffer.resize(len, Vec3::ZERO);
-        buffer
-    }
-
-    /// Hands `buffer` back for the next request, unless the pool is already full.
-    pub(super) fn return_scratch(&self, buffer: Vec<Vec3>) {
-        if buffer.capacity() == 0 {
-            return;
-        }
-        let mut pool = self
-            .scratch_pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if pool.len() < MAX_POOLED_SCRATCH {
-            pool.push(buffer);
-        }
+        reason
     }
 
     /// The test seam behind [`Self::fail_on_turn`]: an injected loss exactly when `turn`

@@ -6,7 +6,7 @@
 //! - `tiers`: adding and editing tiers, meets and targets, step series, mirroring,
 //!   relations, the concave tools, and duplicating, moving, deleting and multi-selecting.
 //! - `solving`: solving and reading the result, the verdict and its Fix buttons, Deep Solve,
-//!   Optimize, Retarget, the angle sweep, the History panel, variants, Snapshot and Compare,
+//!   Optimize, Retarget, the angle sweep, the History panel, variants, Baseline and Compare,
 //!   and Edit as Text.
 //! - `viewing`: the Solid and Diagram views, the drag handles and Slice, the traced picture and
 //!   materials, cutting mode and the exports, Save and Open, the library and the Rough
@@ -22,6 +22,9 @@ use super::model::Guide;
 mod tiers;
 
 #[cfg(test)]
+pub(super) mod lesson_fixtures;
+
+#[cfg(test)]
 mod tiers_tests;
 
 mod solving;
@@ -31,7 +34,7 @@ mod solving_tests;
 
 pub mod solving_events;
 
-mod viewing;
+pub(super) mod viewing;
 
 #[cfg(test)]
 mod viewing_tests;
@@ -43,6 +46,9 @@ pub mod viewing_events;
 /// The ticks form the multi-select group (Ctrl+click, Shift+click, the Select tick boxes or
 /// Space). Selecting changes no design data, so a step cannot read it from state.
 pub const TIERS_MULTI_SELECTED: &str = "tiers_multi_selected";
+
+/// The UI event a UI reports when its tutorial browser opened.
+pub const TUTORIALS_OPENED: &str = "tutorials_opened";
 
 /// Every per-function tutorial, in the order their modules register them. The browser order
 /// comes from `guide::curriculum::CURRICULUM`, which `catalog::static_guides` sorts by.

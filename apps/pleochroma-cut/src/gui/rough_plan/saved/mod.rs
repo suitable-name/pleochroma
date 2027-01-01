@@ -1,69 +1,70 @@
 //! Saved plans: the rough model, the settings and the ticked layouts of the planner,
 //! stored in the library database and exchanged as `.psrd` files.
 //!
-//! - [`dto`], [`convert`], [`checks`] and [`format`] are the file format: documents,
-//!   validation, cross-checks and the header-first loader; `sections` is the part of it
-//!   that travels with a plan but lives in the library's side tables (its rough colour and
-//!   stone choices, schema versions 4 and 5);
+//! The file format itself lives in `pleochroma_cut_core::rough_plan::saved` (shared with the
+//! browser) and is re-exported here: [`dto`], [`convert`], [`axis`], [`format`] and
+//! [`hull_base`] are its documents, validation and the header-first loader, and [`staleness`]
+//! and [`naming`] its staleness check and plan names.
+//!
+//! - `sections` is the desktop's storage of the sections that travel with a plan but live in
+//!   the library's side tables (its rough color and stone choices, schema versions 4 and 5),
+//!   and `library_view` implements the staleness check's library over the shared database
+//!   handle;
 //! - [`store`] is the database table;
-//! - [`staleness`] compares the stored designs with the library;
 //! - [`list`], [`save`], [`open`] and [`transfer`] are the window's flows: the saved
 //!   list, saving, opening and export/import. All database and file work runs on a
 //!   worker thread ([`spawn_task`]); only the results are applied on the UI thread.
 
-pub mod axis;
-pub mod checks;
-pub mod convert;
-pub mod dto;
+mod atomic;
+mod clock;
 #[cfg(test)]
-mod fixtures;
-pub mod format;
+pub use pleochroma_cut_core::rough_plan::saved::fixtures;
+pub use pleochroma_cut_core::rough_plan::saved::{
+    axis, convert, dto, format, hull_base, naming, positions, staleness,
+};
 #[cfg(feature = "ui-harness")]
 pub mod harness_seed;
-mod hull_base;
+mod library_view;
 mod list;
-pub mod naming;
-mod open;
+pub(super) mod open;
 mod save;
 mod sections;
-pub mod staleness;
+mod source;
 mod stone_choices;
 pub mod store;
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod tests_analytic_inclusions;
-#[cfg(test)]
 mod tests_axis;
 #[cfg(test)]
-mod tests_checks;
+pub(in crate::gui::rough_plan) mod tests_db;
 #[cfg(test)]
-mod tests_db;
+mod tests_handlers;
+#[cfg(test)]
+mod tests_locks;
 #[cfg(test)]
 mod tests_mesh;
+#[cfg(test)]
+mod tests_open;
+#[cfg(test)]
+mod tests_replace;
 #[cfg(test)]
 mod tests_save;
 #[cfg(test)]
 mod tests_sections;
 #[cfg(test)]
-mod tests_shape;
-#[cfg(test)]
 mod tests_stone_cap;
 mod transfer;
 
-use self::dto::DesignShape;
-use super::host::{Host, on_host};
+use crate::gui::{background, messages::MessageKind};
+use super::host::{Host, answer, on_host, on_owner};
 use crate::RoughPlanModel;
+use pleochroma_cut_core::rough_plan::saved::dto::DesignShape;
 use pleochroma_vault::db::sqlite::Database;
-use slint::{ComponentHandle, Model};
+use slint::ComponentHandle;
 use std::{
-    any::Any,
     collections::BTreeMap,
-    panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::{Arc, Mutex},
 };
-use tracing::warn;
 
 /// The shapes a loaded plan came with, for as long as its layouts are on screen: saving
 /// them again must keep the shapes they were planned for, not today's.
@@ -81,64 +82,8 @@ struct LoadedFingerprints {
 /// The value of `RoughPlanModel.results_tab` that shows the ranked layouts.
 pub(super) const RESULTS_TAB_LAYOUTS: i32 = 0;
 
-/// What a saved-plan card's menu can ask for (`RoughPlanModel.saved_menu`'s action number).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SavedAction {
-    /// Open the plan: its layouts replace the shown ones.
-    Open,
-    /// Rename the plan. The window opens its own inline name field and commits it through
-    /// `rename_saved`, so there is nothing to do here.
-    Rename,
-    /// Export the plan to a file.
-    Export,
-    /// Delete the plan (the window asked for confirmation already).
-    Delete,
-}
-
-impl SavedAction {
-    /// The action of menu number `number` (0 open, 1 rename, 2 export, 3 delete); `None` for
-    /// any other number.
-    const fn from_number(number: i32) -> Option<Self> {
-        match number {
-            0 => Some(Self::Open),
-            1 => Some(Self::Rename),
-            2 => Some(Self::Export),
-            3 => Some(Self::Delete),
-            _ => None,
-        }
-    }
-}
-
-/// `RoughPlanModel.saved_menu`: the menu of the saved plan in list row `row` asked for
-/// `action`. It maps onto the same open, export and delete code the card buttons used; a row
-/// that is not in the list (the list was refreshed meanwhile) does nothing.
-fn saved_menu(host: &Rc<Host>, row: i32, action: i32) {
-    let Some(action) = SavedAction::from_number(action) else {
-        return;
-    };
-    let rows = host.window.global::<RoughPlanModel>().get_saved_plans();
-    let Some(id) = usize::try_from(row)
-        .ok()
-        .and_then(|index| rows.row_data(index))
-        .map(|plan| i64::from(plan.id))
-    else {
-        return;
-    };
-    match action {
-        SavedAction::Open => open::open_saved(host, id),
-        SavedAction::Rename => {}
-        SavedAction::Export => transfer::export_saved(host, id),
-        SavedAction::Delete => list::delete_saved(host, id),
-    }
-}
-
-/// The banner of a plan that was just opened, kept until its rows are on screen.
-struct PendingBanner {
-    /// The stored plan the banner belongs to.
-    plan_id: i64,
-    /// The banner line.
-    text: String,
-}
+/// The value of `RoughPlanModel.results_tab` that shows the saved plans.
+const RESULTS_TAB_SAVED: i32 = 1;
 
 /// The saved plans' UI-thread state.
 #[derive(Default)]
@@ -146,15 +91,46 @@ pub(super) struct SavedState {
     /// Bumped by every list refresh; an older answer is dropped.
     list_seq: u64,
     /// Bumped by every open or import; an older answer is dropped.
-    open_seq: u64,
-    /// Whether the name row that is open saves the ticked layouts only.
-    selected_only: bool,
+    pub(super) open_seq: u64,
     /// The stored shapes of the loaded plan, if one is on screen.
     loaded: Option<LoadedFingerprints>,
-    /// The banner to show when the opened plan's rows arrive.
-    pending_banner: Option<PendingBanner>,
+    /// The stored plan the current results belong to.
+    source: Option<source::SourceBinding>,
+    /// The plan the newest open asked for; `None` for an import.
+    opening: Option<i64>,
+    /// Whether the banner is to be shown when the opened plan's rows arrive.
+    banner_due: bool,
     /// The save that waits for the answer to "Replace Saved Plan?", if that is asked.
     pending_save: Option<save::PendingSave>,
+}
+
+impl SavedState {
+    /// The stored plan the shown layouts were loaded from, if they were.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn loaded_plan_id(&self) -> Option<i64> {
+        self.loaded.as_ref().map(|loaded| loaded.plan_id)
+    }
+
+    /// The rough the shown layouts were saved with, if they were loaded.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn source_model(&self) -> Option<&pleochroma_cut_core::rough_plan::RoughModel> {
+        self.source.as_ref().map(|source| &source.model)
+    }
+
+    /// The stored plan the layouts belong to, with the name it has now.
+    #[must_use]
+    pub(in crate::gui::rough_plan) fn source_plan(&self) -> Option<(i64, &str)> {
+        self.source
+            .as_ref()
+            .map(|source| (source.row.id, source.name.as_str()))
+    }
+
+    pub(super) fn forget_source(&mut self) -> bool {
+        self.source = None;
+        self.loaded.take().is_some()
+    }
 }
 
 /// Registers the save, open, rename, delete, export and import callbacks on the planner
@@ -171,49 +147,48 @@ pub(super) fn setup_saved_callbacks(host: &Rc<Host>) {
     model.on_delete_saved(|id| on_host(|host| list::delete_saved(host, i64::from(id))));
     model.on_export_saved(|id| on_host(|host| transfer::export_saved(host, i64::from(id))));
     model.on_import_saved(|| on_host(transfer::import_saved));
-    model.on_saved_menu(|row, action| on_host(|host| saved_menu(host, row, action)));
     list::refresh_list(host);
 }
 
-/// A readable message for a `catch_unwind` payload.
-pub(in crate::gui::rough_plan) fn panic_message(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_string())
+/// The text of a library error with every cause below it, joined by ": ".
+fn reason(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+/// Reads the library in one read transaction, on a connection of its own when the library is a
+/// file (worker thread). `read` must not write and must not start a transaction.
+fn read_library<T>(
+    db: &Mutex<Database>,
+    read: impl FnOnce(&Database) -> Result<T, String>,
+) -> Result<T, String> {
+    Database::with_read_connection_for(crate::gui::reader_path().as_deref(), db, |library| {
+        library.in_read_snapshot(read)
+    })
+    .map_err(|error| format!("{error:#}"))?
 }
 
 /// Runs `work` on a worker thread with the database handle, then `done` with its result
-/// on the UI thread (skipped if the planner window is gone by then).
+/// on the UI thread.
 ///
-/// A panic in `work` does not take the thread's answer with it: `done` gets it as an
-/// error. A message is shown in the window if the thread cannot be started.
+/// `done` runs exactly once while the window lives, never inside this call: a refused
+/// thread and a panic in `work` reach it as an error that starts with `what` ("The plan
+/// could not be saved").
 fn spawn_task<T: Send + 'static>(
     host: &Host,
+    what: &'static str,
     work: impl FnOnce(&Mutex<Database>) -> Result<T, String> + Send + 'static,
-    done: impl FnOnce(&Rc<Host>, Result<T, String>) + Send + 'static,
+    done: impl FnOnce(&Rc<Host>, Result<T, String>) + 'static,
 ) {
-    let db = Arc::clone(&host.db);
-    let weak = host.window.as_weak();
-    let spawned = std::thread::Builder::new()
-        .name("rough-saved".to_string())
-        .spawn(move || {
-            let value = catch_unwind(AssertUnwindSafe(|| work(&db))).unwrap_or_else(|payload| {
-                let message = panic_message(&*payload);
-                warn!("Rough planner: a saved-plan task panicked: {message}");
-                Err(format!("Internal error: {message}"))
-            });
-            let _ = weak.upgrade_in_event_loop(move |_window| {
-                on_host(|host| done(host, value));
-            });
-        });
-    if let Err(error) = spawned {
-        warn!("Rough planner: could not start a background task: {error}");
-        host.window
-            .global::<RoughPlanModel>()
-            .set_error_text(format!("Could not start a background task: {error}").into());
-    }
+    let (db, owner) = (Arc::clone(&host.db), Arc::clone(&host.owner));
+    background::run_in_background(
+        "rough-saved",
+        &host.window,
+        move || work(&db),
+        move |_window, answer| {
+            let answer = background::settled(answer, what);
+            on_owner(&owner, |host| done(host, answer));
+        },
+    );
 }
 
 /// Shows `message` as the window's error line.
@@ -237,26 +212,38 @@ fn show_warning(host: &Host, message: &str) {
     model.set_status_level(1);
 }
 
-/// Tells the user something finished: a toast on the main window and the window's status
-/// line (the planner window may be covering the main one).
-pub(in crate::gui::rough_plan) fn announce(host: &Host, message: &str) {
-    if let Some(main) = host.main.upgrade() {
-        crate::gui::show_toast(&main, message, "success");
-    }
+/// Tells the user something finished: a message in the planner while it is open, else in the
+/// window the cutter works in, and the planner's status line.
+pub(in crate::gui::rough_plan) fn announce(host: &Host, message: &str, kind: MessageKind) {
+    answer(host, message, kind);
     show_status(host, message);
 }
 
 #[cfg(test)]
-mod menu_tests {
-    use super::*;
+mod staleness_link_tests {
+    use super::staleness::DesignStatus;
+    use crate::gui::rough_plan::format::effective_id;
+    use std::collections::BTreeMap;
 
     #[test]
-    fn the_menu_numbers_name_open_rename_export_and_delete() {
-        assert_eq!(SavedAction::from_number(0), Some(SavedAction::Open));
-        assert_eq!(SavedAction::from_number(1), Some(SavedAction::Rename));
-        assert_eq!(SavedAction::from_number(2), Some(SavedAction::Export));
-        assert_eq!(SavedAction::from_number(3), Some(SavedAction::Delete));
-        assert_eq!(SavedAction::from_number(4), None);
-        assert_eq!(SavedAction::from_number(-1), None);
+    fn matching_is_one_step_without_following_or_merging_another_source_id() {
+        let statuses = BTreeMap::from([
+            (
+                1,
+                DesignStatus::MatchedByTitle {
+                    resolved_entry_id: 2,
+                },
+            ),
+            (
+                2,
+                DesignStatus::MatchedByTitle {
+                    resolved_entry_id: 7,
+                },
+            ),
+            (7, DesignStatus::Deleted),
+        ]);
+        assert_eq!(effective_id(&statuses, 1), Some(2));
+        assert_eq!(effective_id(&statuses, 2), Some(7));
+        assert_eq!(effective_id(&statuses, 7), None);
     }
 }

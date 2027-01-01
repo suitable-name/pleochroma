@@ -1,5 +1,6 @@
 //! The routing of a concave stone (tools within the GPU limit go to the GPU, beyond it stay
-//! on the CPU) and the CPU fallback that carries them without an adapter.
+//! on the CPU), the processor's picture that every compute target gives without a card, and
+//! the one test that traces the tools on the card.
 
 use super::*;
 use pleochroma::{
@@ -10,9 +11,13 @@ use pleochroma::{
 const W: u32 = 24;
 const H: u32 = 24;
 
-/// Accumulates two samples of the round brilliant, with or without a ball cut out of the
-/// table, through `accumulate_frame_samples` and returns the radiance buffer.
-fn accumulate(tools: &[ToolPrimitive], target: LocalComputeTarget) -> Vec<Vec3> {
+/// Accumulates two samples of the round brilliant, with `tools` cut out of it, on
+/// `viewport` through `accumulate_frame_samples` and returns the radiance buffer.
+fn accumulate(
+    viewport: &mut ViewportGpu,
+    tools: &[ToolPrimitive],
+    target: LocalComputeTarget,
+) -> Vec<Vec3> {
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let camera = Camera::new(
@@ -20,7 +25,8 @@ fn accumulate(tools: &[ToolPrimitive], target: LocalComputeTarget) -> Vec<Vec3> 
         DEFAULT_POSE.pitch,
         DEFAULT_POSE.distance,
         DEFAULT_FOV_DEG,
-    );
+    )
+    .expect("the default pose is a valid camera");
     let frame = BackendFrame {
         width: W,
         height: H,
@@ -33,11 +39,13 @@ fn accumulate(tools: &[ToolPrimitive], target: LocalComputeTarget) -> Vec<Vec3> 
         fluorescence: Fluorescence::none(),
         facet_finishes: &[],
         surface: SurfaceScene::IDEAL,
+        ray_surface_words: &[],
         material: &material,
         max_bounces: 4,
         environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
         spp: 2,
         sample_offset: 0,
+        scene_generation: None,
     };
     let pixels = (W * H) as usize;
     let mut accum = vec![Vec3::ZERO; pixels];
@@ -45,7 +53,7 @@ fn accumulate(tools: &[ToolPrimitive], target: LocalComputeTarget) -> Vec<Vec3> 
     let mut normal = vec![Vec3::ZERO; pixels];
     let mut facet_id = vec![0; pixels];
     accumulate_frame_samples(
-        &mut ViewportGpu::acquire(),
+        viewport,
         &frame,
         &mut FrameOutputs {
             accum: &mut accum,
@@ -77,11 +85,13 @@ fn frame_with<'a>(
         fluorescence: Fluorescence::none(),
         facet_finishes: &[],
         surface: SurfaceScene::IDEAL,
+        ray_surface_words: &[],
         material,
         max_bounces: 1,
         environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
         spp: 1,
         sample_offset: 0,
+        scene_generation: None,
     }
 }
 
@@ -89,25 +99,26 @@ fn frame_with<'a>(
 fn a_cancelled_cpu_frame_does_not_add_samples_or_replace_guides() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
-    let camera = Camera::new(0.0, 0.0, 5.0, DEFAULT_FOV_DEG);
+    let camera =
+        Camera::new(0.0, 0.0, 5.0, DEFAULT_FOV_DEG).expect("a fixed pose is a valid camera");
     let frame = frame_with(&camera, &planes, &material, &[]);
     let mut accum = [Vec3::ONE];
     let mut depth = [42.0];
     let mut normal = [Vec3::Y];
     let mut facet = [17];
+    let mut outputs = FrameOutputs {
+        accum: &mut accum,
+        depth: &mut depth,
+        normal: &mut normal,
+        facet_id: &mut facet,
+    };
+    let (sum, guides) = outputs.split();
     let completed = super::super::scanline::render_frame_scanlines_cancellable(
         &frame,
-        1,
-        1,
-        &mut FrameOutputs {
-            accum: &mut accum,
-            depth: &mut depth,
-            normal: &mut normal,
-            facet_id: &mut facet,
-        },
+        (sum, Some(guides)),
         &AtomicBool::new(true),
     );
-    assert!(!completed);
+    assert_eq!(completed, crate::bridge::render_thread::pass_end::PassEnd::Cancelled);
     assert_eq!(accum, [Vec3::ONE]);
     assert_eq!(depth, [42.0]);
     assert_eq!(normal, [Vec3::Y]);
@@ -121,7 +132,8 @@ fn a_concave_frame_routes_to_the_gpu_up_to_the_tool_limit() {
     use pleochroma::geometry::tool::GPU_MAX_TOOL_PRIMITIVES;
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
-    let camera = Camera::new(0.0, 0.0, 5.0, DEFAULT_FOV_DEG);
+    let camera =
+        Camera::new(0.0, 0.0, 5.0, DEFAULT_FOV_DEG).expect("a fixed pose is a valid camera");
     let ball = ToolPrimitive::ball(Vec3::new(0.0, 0.3, 0.0), 0.2);
     let within = vec![ball; GPU_MAX_TOOL_PRIMITIVES];
     let beyond = vec![ball; GPU_MAX_TOOL_PRIMITIVES + 1];
@@ -133,53 +145,64 @@ fn a_concave_frame_routes_to_the_gpu_up_to_the_tool_limit() {
     assert!(!frame_with(&camera, &planes, &material, &beyond).routes_to_gpu());
 }
 
-/// A concave frame is traced with its tools on every compute target. The CPU tracer is the
-/// reference, so without an adapter the GPU targets match it bit for bit. With an adapter
-/// the GPU kernels are compared only by "the tools were applied" here. The crate's own
-/// tests pin their equivalence.
-#[test]
-#[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
-fn a_concave_frame_is_traced_with_its_tools_on_every_compute_target() {
-    let tools = [ToolPrimitive::ball(Vec3::new(0.0, 0.35, 0.0), 0.3)];
-    let flat = accumulate(&[], LocalComputeTarget::Cpu);
-    let cut = accumulate(&tools, LocalComputeTarget::Cpu);
-    assert_ne!(flat, cut, "the ball must change the picture");
-    let has_adapter = ViewportGpu::acquire().gpu.adapter_label().is_some();
-    for target in [LocalComputeTarget::CpuGpu, LocalComputeTarget::Gpu] {
-        let traced = accumulate(&tools, target);
-        assert_ne!(traced, flat, "{target:?} must apply the tools");
-        if !has_adapter {
-            assert_eq!(traced, cut, "{target:?}");
-        }
-    }
-}
-
-/// The GPU tool limit equals the CPU's (`GPU_MAX_TOOL_PRIMITIVES == MAX_TOOL_PRIMITIVES`),
-/// so no valid stone exceeds it. Routing beyond it is pinned by
-/// `a_concave_frame_routes_to_the_gpu_up_to_the_tool_limit`. A stone with the full list is
-/// traced with its tools on every target, as in the test above.
-#[test]
-#[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
-fn a_frame_at_the_tool_limit_is_traced_with_its_tools_on_every_target() {
-    use pleochroma::geometry::tool::{GPU_MAX_TOOL_PRIMITIVES, MAX_TOOL_PRIMITIVES};
-    assert_eq!(GPU_MAX_TOOL_PRIMITIVES, MAX_TOOL_PRIMITIVES);
-    let tools: Vec<ToolPrimitive> = (0..GPU_MAX_TOOL_PRIMITIVES)
+/// The longest tool list a stone can have.
+fn full_tool_list() -> Vec<ToolPrimitive> {
+    use pleochroma::geometry::tool::GPU_MAX_TOOL_PRIMITIVES;
+    (0..GPU_MAX_TOOL_PRIMITIVES)
         .map(|i| {
             let t = i as f32 / 100.0;
             ToolPrimitive::ball(Vec3::new(0.0, 0.002_f32.mul_add(t, 0.3), 0.0), 0.05)
         })
-        .collect();
-    let flat = accumulate(&[], LocalComputeTarget::Cpu);
-    let cut = accumulate(&tools, LocalComputeTarget::Cpu);
+        .collect()
+}
+
+/// Without a card every compute target gives the processor's picture of `tools`, bit for
+/// bit, and the tools change it.
+fn assert_processor_picture_on_every_target(tools: &[ToolPrimitive]) {
+    let mut viewport = ViewportGpu::without_card();
+    let flat = accumulate(&mut viewport, &[], LocalComputeTarget::Cpu);
+    let cut = accumulate(&mut viewport, tools, LocalComputeTarget::Cpu);
     assert_ne!(flat, cut, "the tools must change the picture");
-    let has_adapter = ViewportGpu::acquire().gpu.adapter_label().is_some();
     for target in [LocalComputeTarget::CpuGpu, LocalComputeTarget::Gpu] {
-        let traced = accumulate(&tools, target);
-        assert_ne!(traced, flat, "{target:?} must apply the tools");
-        if !has_adapter {
-            assert_eq!(traced, cut, "{target:?}");
-        }
+        assert_eq!(accumulate(&mut viewport, tools, target), cut, "{target:?}");
     }
+}
+
+/// A stone with a ball cut out of the table is drawn with the ball, whatever Local Compute
+/// says.
+#[test]
+fn a_concave_frame_without_a_card_is_the_processor_picture_on_every_target() {
+    assert_processor_picture_on_every_target(&[ToolPrimitive::ball(
+        Vec3::new(0.0, 0.35, 0.0),
+        0.3,
+    )]);
+}
+
+/// The GPU tool limit equals the CPU's, so no valid stone exceeds it. Routing beyond it is
+/// pinned by `a_concave_frame_routes_to_the_gpu_up_to_the_tool_limit`.
+#[test]
+fn a_frame_at_the_tool_limit_without_a_card_is_the_processor_picture() {
+    use pleochroma::geometry::tool::{GPU_MAX_TOOL_PRIMITIVES, MAX_TOOL_PRIMITIVES};
+    assert_eq!(GPU_MAX_TOOL_PRIMITIVES, MAX_TOOL_PRIMITIVES);
+    assert_processor_picture_on_every_target(&full_tool_list());
+}
+
+/// The card's kernels apply the tools. The crate's own tests pin their equivalence to the
+/// processor's tracer.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_concave_frame_is_traced_with_its_tools_on_the_card() {
+    let mut viewport = ViewportGpu::acquire(std::sync::Arc::default());
+    if !viewport.adapter_or_skip() {
+        return;
+    }
+    let flat = accumulate(&mut viewport, &[], LocalComputeTarget::Gpu);
+    let ball = [ToolPrimitive::ball(Vec3::new(0.0, 0.35, 0.0), 0.3)];
+    for tools in [ball.to_vec(), full_tool_list()] {
+        let traced = accumulate(&mut viewport, &tools, LocalComputeTarget::Gpu);
+        assert_ne!(traced, flat, "{} tools", tools.len());
+    }
+    assert_eq!(viewport.cpu_ranges, []);
 }
 
 /// A frame with a surface finish routes to the GPU like a polished one. The surface scene is
@@ -189,7 +212,8 @@ fn a_frame_with_a_surface_finish_routes_to_the_gpu() {
     use pleochroma::optics::raytracer::surface::FacetSurface;
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
-    let camera = Camera::new(0.0, 0.0, 5.0, DEFAULT_FOV_DEG);
+    let camera =
+        Camera::new(0.0, 0.0, 5.0, DEFAULT_FOV_DEG).expect("a fixed pose is a valid camera");
     let ground = [FacetSurface::ground(0.45, 1.0)];
     let mut frame = frame_with(&camera, &planes, &material, &[]);
     frame.surface = SurfaceScene {

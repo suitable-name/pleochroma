@@ -2,13 +2,14 @@
 //!
 //! Synthetic photos are made from the forward tracer's own records (so the physics agrees with
 //! the fit by construction) with a seeded Gaussian noise. The checks cover the recovered
-//! amplitudes and amounts, the bicolour, the cross-validation, the calibration of the covariance,
+//! amplitudes and amounts, the bicolor, the cross-validation, the calibration of the covariance,
 //! determinism across thread counts, cancellation and the zoning suggestion.
 
 use std::sync::atomic::AtomicBool;
 
 use glam::DVec3;
 use pleochroma::{
+    cast::f64_to_f32,
     color::body_color::{Illuminant, delta_e_2000},
     optics::{
         absorption::{AbsorptionBand, AbsorptionTensor},
@@ -35,6 +36,7 @@ use crate::rough_plan::{
             ForwardInput, ForwardOptions, ForwardRecords, PanelGeom, RigLighting, SpectralModel,
             StoneIndex, SurfaceMap, ViewTraceInput, evaluate, trace_rig,
         },
+        test_rng::Noise,
     },
     locate::{Projection, RigProfile, Rigid, ViewPose, box_mesh},
     photometry::WorkingGrid,
@@ -159,28 +161,6 @@ fn bicolour_geometry() -> ZonedAbsorption {
     zoned
 }
 
-/// `SplitMix64` with Box-Muller normals: the seeded noise of the synthetic photos.
-struct Noise(u64);
-
-impl Noise {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn uniform(&mut self) -> f64 {
-        ((self.next() >> 11) as f64 + 0.5) / (1_u64 << 53) as f64
-    }
-
-    fn gauss(&mut self) -> f64 {
-        let (u, v) = (self.uniform(), self.uniform());
-        (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
-    }
-}
-
 /// Photos of `records` for the absorption `alpha(zone, lambda)`, the per-view `gains` and the
 /// noise standard deviation `sigma` (also the stated variance).
 fn synthesize(
@@ -203,19 +183,13 @@ fn synthesize(
                 }
                 for c in 0..3 {
                     let clean = gains[slot] * f64::from(prediction.rgb[p][c]);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "synthetic observation is stored as f32 like the real observed values"
-                    )]
-                    let observed = (clean + sigma * noise.gauss()) as f32;
+                    // The synthetic observation is stored as f32 like the real observed values.
+                    let observed = f64_to_f32(sigma.mul_add(noise.gauss(), clean));
                     values[p][c] = observed;
                 }
             }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "synthetic variance is stored as f32 like the real observed variances"
-            )]
-            let variance = vec![[(sigma * sigma) as f32; 3]; n];
+            // The synthetic variance is stored as f32 like the real observed variances.
+            let variance = vec![[f64_to_f32(sigma * sigma); 3]; n];
             ObservedView {
                 view: prediction.view,
                 width: prediction.grid.width,
@@ -301,11 +275,11 @@ fn small_fixture(slope: f64) -> Small {
 
 /// The common body of the two single-zone recovery tests.
 ///
-/// A three-channel camera under one LED identifies the colour of a stone, not a fourteen-band
+/// A three-channel camera under one LED identifies the color of a stone, not a fourteen-band
 /// spectrum: the magnitude prior settles the camera's null space, so the fitted spectrum can
 /// differ from the truth while reproducing the photos as well. The spectrum is therefore not
 /// compared with the truth. What is asserted is what the data support: the optimiser reaches at
-/// least the truth's objective, the noise model is honest, the predicted face-up colour differs
+/// least the truth's objective, the noise model is honest, the predicted face-up color differs
 /// from the truth's by no more than the reported metamer spread, and the cross-validation holds.
 /// The spectrum ratios are printed for the record.
 fn recovers_as_camera_metamer(a0: f64) {
@@ -429,12 +403,12 @@ fn recovers_a_tourmaline_manganese_iron_recipe_by_colour() {
         .prediction(0, 7.0, Illuminant::D65)
         .expect("a prediction for the base zone at 7 mm");
     let de = delta_e_2000(truth_lab, fitted.lab);
-    assert!(de <= 3.0, "face-up colour error {de}");
+    assert!(de <= 3.0, "face-up color error {de}");
     assert!(fitted.delta_e_radius.is_finite());
 }
 
 #[test]
-#[ignore = "slow colour-fit test (over 60 s); run with --ignored"]
+#[ignore = "slow color-fit test (over 60 s); run with --ignored"]
 fn recovers_a_two_zone_bicolour_with_the_geometry_fixed() {
     let scene = Scene::new(4, Some(bicolour_geometry()), 2);
     let records = scene.trace();
@@ -463,11 +437,11 @@ fn recovers_a_two_zone_bicolour_with_the_geometry_fixed() {
         chosen.cost,
         at_truth.total
     );
-    // The rig does not identify the colour of each zone: the spread reports that metamer limit
-    // (see `recovers_as_camera_metamer`), so the colour error is not asserted. What the
+    // The rig does not identify the color of each zone: the spread reports that metamer limit
+    // (see `recovers_as_camera_metamer`), so the color error is not asserted. What the
     // search must do is reach the farthest feasible point of its constraint set towards the
     // truth for every zone, as `the_spread_reaches_the_farthest_feasible_point_towards_a_known_
-    // metamer` states for one zone. The colour errors are printed for the record.
+    // metamer` states for one zone. The color errors are printed for the record.
     let mut truth_x = truth.clone();
     truth_x.extend_from_slice(&[0.0; 4]);
     let reached = farthest_feasible_towards(&records, &photos, &config, &model, chosen, &truth_x);
@@ -479,7 +453,7 @@ fn recovers_a_two_zone_bicolour_with_the_geometry_fixed() {
             .expect("a prediction per zone");
         let de = delta_e_2000(truth_lab, fitted.lab);
         eprintln!(
-            "zone {zone}: colour error {de:.2}, spread {:.2}",
+            "zone {zone}: color error {de:.2}, spread {:.2}",
             fitted.metamer_spread
         );
         for (name, t, labs) in &reached {
@@ -502,7 +476,7 @@ fn recovers_a_two_zone_bicolour_with_the_geometry_fixed() {
 /// realisations must then cover it at about one sigma. That tests the covariance, not the
 /// priors' choice.
 #[test]
-#[ignore = "slow colour-fit test (over 60 s); run with --ignored"]
+#[ignore = "slow color-fit test (over 60 s); run with --ignored"]
 fn the_covariance_covers_the_truth_at_about_one_sigma() {
     let scene = Scene::new(4, None, 2);
     let records = scene.trace();
@@ -597,10 +571,14 @@ fn farthest_feasible_towards(
         &AtomicBool::new(false),
     )
     .expect("the data-only optimum");
-    let limit = optimum.normal.chi2 + 2.0 * optimum.normal.prior.gain + 1.0;
-    let mut optimum_x = model.from_search_space(&optimum.x[..np]);
+    let limit = 2.0f64.mul_add(optimum.normal.prior.gain, optimum.normal.chi2) + 1.0;
+    let mut optimum_x = model.search_to_model_params(&optimum.x[..np]);
     optimum_x.extend_from_slice(&optimum.x[np..]);
-    let constraint = |x: &[f64]| problem.constraint_value(model, x).expect("the constraint");
+    let constraint = |x: &[f64]| {
+        problem
+            .constraint_value(model, x, &AtomicBool::new(false))
+            .expect("the constraint")
+    };
     let path = face_up_path_mm(7.0);
     let mut reached = Vec::new();
     for (name, from) in [("the fit", &fit_x), ("the data optimum", &optimum_x)] {
@@ -642,7 +620,7 @@ fn the_spread_reaches_the_farthest_feasible_point_towards_a_known_metamer() {
     // The verified spread must contain every point of the constraint set it is supposed to
     // cover: take the segments from the fit and from the data optimum towards the
     // truth, bisect for the farthest point with `C <= C(x_data) + 1` (the set of `extremes`),
-    // and require the reported spread to reach 80 % of the colour distance to it. Two views
+    // and require the reported spread to reach 80 % of the color distance to it. Two views
     // leave a real null space, so the distance is not zero.
     let scene = Scene::new(2, None, 2);
     let records = scene.trace();
@@ -678,12 +656,13 @@ fn the_spread_reaches_the_farthest_feasible_point_towards_a_known_metamer() {
     }
 }
 
+mod diag;
 mod gains;
 mod more;
 mod numerics;
 mod passes;
 mod pipeline;
 mod priors;
-mod timing_cm13p;
+mod timing_warm_start;
 mod timing_fit;
 mod warm;

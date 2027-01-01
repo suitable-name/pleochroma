@@ -7,24 +7,23 @@
 //! edit keeps are still the findings of the edited design. Reusing them spares the UI thread the
 //! whole pass, whose concave-tool check builds the stone's solid.
 //!
-//! UI thread only: the two writers ([`remember`]) run from `apply_matching_preview_frame` and
+//! UI thread only: the two writers ([`remember`]) run from `push_solved_panel` and
 //! `apply_late_findings`, and the reader ([`carry_forward`]) from the finish-only refresh.
 
 use pleochroma_cut_core::ManufacturabilityWarning;
-use std::{cell::RefCell, sync::Arc};
+use std::sync::Arc;
 
 /// The findings and the generation they were computed for.
 type Kept = (u64, Arc<[ManufacturabilityWarning]>);
 
-thread_local! {
-    static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+crate::gui::window_local::window_local! {
+    static KEPT: Option<Kept>, holds: |_| false;
 }
 
 /// Keeps the worker's `findings` for `generation`, replacing an older copy. A copy for a newer
 /// generation is left alone: a late frame must not move the stamp backwards.
 pub(in crate::gui::editor) fn remember(generation: u64, findings: &[ManufacturabilityWarning]) {
-    KEPT.with(|kept| {
-        let mut kept = kept.borrow_mut();
+    KEPT.with_mut(|kept| {
         if may_replace(kept.as_ref().map(|(stored, _)| *stored), generation) {
             *kept = Some((generation, Arc::from(findings)));
         }
@@ -38,14 +37,23 @@ pub(in crate::gui::editor) fn carry_forward(
     from: u64,
     to: u64,
 ) -> Option<Arc<[ManufacturabilityWarning]>> {
-    KEPT.with(|kept| {
-        let mut kept = kept.borrow_mut();
+    KEPT.with_mut(|kept| {
         let (stored, findings) = kept.as_mut()?;
         if *stored != from {
             return None;
         }
         *stored = to;
         Some(Arc::clone(findings))
+    })
+}
+
+/// The findings kept for `generation`.
+#[cfg(test)]
+pub(super) fn of(generation: u64) -> Option<Arc<[ManufacturabilityWarning]>> {
+    KEPT.with_mut(|kept| {
+        kept.as_ref()
+            .filter(|(stored, _)| *stored == generation)
+            .map(|(_, findings)| Arc::clone(findings))
     })
 }
 
@@ -69,6 +77,16 @@ mod tests {
         assert!(may_replace(Some(3), 3));
         assert!(may_replace(Some(3), 4));
         assert!(!may_replace(Some(4), 3));
+    }
+
+    #[test]
+    fn a_kept_copy_is_carried_to_the_next_generation_only() {
+        let finding = ManufacturabilityWarning::ToolsOverlap { a: 0, b: 1 };
+        remember(7, std::slice::from_ref(&finding));
+        let carried = carry_forward(7, 8).expect("the copy of the generation before");
+        assert_eq!(carried.as_ref(), [finding].as_slice());
+        assert!(carry_forward(7, 8).is_none(), "the copy moved on");
+        assert!(carry_forward(5, 6).is_none(), "another generation");
     }
 
     #[test]

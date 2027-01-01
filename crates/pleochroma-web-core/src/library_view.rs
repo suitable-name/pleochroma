@@ -21,7 +21,9 @@ use crate::{
 };
 use pleochroma_cut_core::native::{
     DesignExtras, design_file_to_string, design_from_str, design_to_file, design_to_string,
+    load_notes_suffix,
 };
+use pleochroma_editor::loading::eval_number;
 use pleochroma_formats::native::design::DesignMetadata;
 use pleochroma_vault::{
     local::{
@@ -40,7 +42,7 @@ mod report;
 
 pub use report::{ImportReport, Severity};
 
-/// The combo entry that means "no restriction".
+/// A filter value that means "no restriction"; an empty value means the same.
 pub const ALL: &str = "All";
 
 /// How many rows the list draws at once; the rest wait behind a refined search.
@@ -125,6 +127,8 @@ pub struct LibraryQuery {
     pub show_ignored: bool,
     /// The sort combo.
     pub sort: LibrarySort,
+    /// Show in Library from the Rough Planner: only these `item.id`s.
+    pub id_filter: Option<Vec<i64>>,
 }
 
 /// The entries a query matched.
@@ -169,7 +173,7 @@ pub fn run_query_in(records: &[SearchRecord], query: &LibraryQuery) -> QueryResu
         order: query.sort.order(),
         local_only: false,
         tag_filter: (!tag.is_empty() && tag != ALL).then_some(tag),
-        id_filter: None,
+        id_filter: query.id_filter.as_deref(),
     };
     let outcome = search(
         records,
@@ -242,15 +246,15 @@ pub fn filter_options(entries: &[LibraryEntry]) -> FilterOptions {
     }
 }
 
-/// A combo's items: [`ALL`] first, then `values`.
+/// A combo's items: the `all_label` that names the list first, then `values`.
 #[must_use]
-pub fn combo_items(values: &[String]) -> Vec<String> {
-    std::iter::once(ALL.to_owned())
+pub fn combo_items(values: &[String], all_label: &str) -> Vec<String> {
+    std::iter::once(all_label.to_owned())
         .chain(values.iter().cloned())
         .collect()
 }
 
-/// The combo index showing `selected` among [`combo_items`]; [`ALL`] (0) when it is gone.
+/// The combo index showing `selected` among [`combo_items`]; the first entry (0) when it is gone.
 #[must_use]
 pub fn combo_index(values: &[String], selected: &str) -> usize {
     values
@@ -259,7 +263,8 @@ pub fn combo_index(values: &[String], selected: &str) -> usize {
         .map_or(0, |at| at + 1)
 }
 
-/// The value the combo item `index` stands for: empty for [`ALL`] (and an index out of range).
+/// The value the combo item `index` stands for: empty for index 0 (the first entry, no filter)
+/// and for an index out of range.
 #[must_use]
 pub fn combo_value(values: &[String], index: i32) -> String {
     usize::try_from(index)
@@ -293,6 +298,15 @@ pub struct RowText {
     pub subtitle: String,
     /// The tags, comma separated.
     pub tags: String,
+}
+
+/// Where the selected design stands among the rows shown; -1 when it is not among them.
+#[must_use]
+pub fn selected_row(shown: &[&str], selected: Option<&str>) -> i32 {
+    selected
+        .and_then(|id| shown.iter().position(|row| *row == id))
+        .and_then(|at| i32::try_from(at).ok())
+        .unwrap_or(-1)
 }
 
 /// The words of `entry`'s row.
@@ -364,16 +378,21 @@ pub fn detail_fields(entry: &LibraryEntry) -> DetailFields {
     }
 }
 
-/// `text` as an optional number text: blank is `None`, a number inside `low..=high` stays as
-/// typed, anything else is refused with `label`.
+/// `text` as an optional number text: blank is `None`, a plain number inside `low..=high`
+/// stays as typed, a decimal comma or a calculation becomes the number it gives, anything
+/// else is refused with `label`.
 fn number_field(text: &str, label: &str, low: f64, high: f64) -> Result<Option<String>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
-    match text.parse::<f64>() {
+    match eval_number(text, None) {
         Ok(value) if value.is_finite() && (low..=high).contains(&value) => {
-            Ok(Some(text.to_owned()))
+            Ok(Some(if text.parse::<f64>().is_ok() {
+                text.to_owned()
+            } else {
+                value.to_string()
+            }))
         }
         _ => Err(format!("{label} must be a number from {low} to {high}.")),
     }
@@ -560,6 +579,9 @@ pub struct ExportedDesign {
     pub file_name: String,
     /// The file text.
     pub text: String,
+    /// What the loader set aside or repaired while reading a stored design file, as
+    /// `load_notes_suffix` words it (`" Notes: one; two."`); empty when there is nothing.
+    pub notes: String,
 }
 
 /// Writes the library's metadata over `meta`'s fields: identity, title, designer, citation,
@@ -599,11 +621,23 @@ pub fn export_psdd(
 ) -> Result<ExportedDesign, String> {
     let file =
         open_candidate(files).ok_or_else(|| "This entry holds no design file.".to_owned())?;
+    let mut notes = String::new();
     let written = if is_native_design_name(&file.name) {
-        let source = std::str::from_utf8(&file.content)
+        std::str::from_utf8(&file.content)
             .map_err(|_| format!("\"{}\" is not a text (UTF-8) design file.", file.name))?;
-        let loaded = design_from_str(source)
+        // A design file is stored without the attachments its row holds as files of their own
+        // (and the diagram image), so the whole file is assembled from the row first.
+        let image = entry
+            .detail
+            .diagram_image_name
+            .as_deref()
+            .and_then(|name| files.iter().find(|attached| attached.name == name))
+            .map(|attached| (attached.name.as_str(), attached.content.as_slice()));
+        let whole = pleochroma_vault::local::assembled_design_file(&file.content, files, image)
             .map_err(|error| format!("\"{}\" cannot be read: {error}", file.name))?;
+        let loaded = design_from_str(&whole)
+            .map_err(|error| format!("\"{}\" cannot be read: {error}", file.name))?;
+        notes = load_notes_suffix(&loaded.load_notes);
         let mut meta = loaded.metadata.clone();
         merge_entry_meta(&mut meta, entry, now_iso);
         let file_record = design_to_file(
@@ -642,6 +676,7 @@ pub fn export_psdd(
     Ok(ExportedDesign {
         file_name: design_file_name_for_asc(stem),
         text,
+        notes,
     })
 }
 

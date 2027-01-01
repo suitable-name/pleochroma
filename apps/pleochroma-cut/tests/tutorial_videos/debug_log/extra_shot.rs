@@ -1,9 +1,9 @@
 //! An extra picture inside a step: `NN-<phase>-<window>.png`, taken on request of a route.
 //!
 //! The before and after pictures of a step show only where the step ended, and the "during" sets
-//! only cover what `debug_overlays` counts as up. A route that walks several pages of one window
-//! (the Rough Color wizard) or reads a popup that no table lists (Editor Details) takes its
-//! picture with [`page_shot`], so every page the guide describes is on a picture.
+//! only cover what `debug_overlays` counts as up. A route that reads a popup no table lists
+//! (Editor Details) takes its picture with [`page_shot`], so what the popup shows is on a
+//! picture.
 
 use super::{skip_note, with_sink};
 use crate::failure_capture;

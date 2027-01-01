@@ -2,24 +2,27 @@
 //! automatic advance.
 
 use super::{
-    EIGHT_FOLD_INDICES, Group, HIGHLIGHT_TARGETS, MANUAL, NEW_DESIGN_CREATED, STEPS, Step,
-    goal_reached, reached_completion, same_index_set,
+    EIGHT_FOLD_INDICES, Goal, GoalContext, Group, HIGHLIGHT_TARGETS, MANUAL, NEW_DESIGN_CREATED,
+    STEPS, Step, StepField, TierSave,
+    build_this_design::plan_lesson_tier,
+    goal_from_completion, goal_met, same_index_set, screen_text,
     steps::{TIER_STEP, TIER_STEP_EXACT},
+    worked_example_guide,
 };
 use crate::{
     EditorSession,
+    tier_save::TierFormInput,
     view_model::{rows::tier_items_stale, solid_status::status_text_and_is_problem},
 };
 use pleochroma::geometry::meet_solver::{Block, MeetConstraint, classify_blocks};
 use pleochroma_cut_core::{
     ConstraintTier, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, Edit, ManufacturabilityWarning,
-    Risk, check_manufacturability, critical_angle_deg, design::labelling::name_indicates_pavilion,
-    exceeds_preform, windowing_risk,
+    Risk, check_manufacturability, critical_angle_deg, exceeds_preform, windowing_risk,
 };
 
 /// Every completion key a step may use: [`MANUAL`], [`NEW_DESIGN_CREATED`] (an
-/// event), and the state goals [`goal_reached`] evaluates. A typo in a step's key
-/// would otherwise silently mean "never completes".
+/// event), and the state goals [`goal_from_completion`] turns into goals. A typo in a
+/// step's key would otherwise silently mean "never completes".
 const COMPLETION_KEYS: &[&str] = &[
     MANUAL,
     NEW_DESIGN_CREATED,
@@ -162,52 +165,74 @@ pub(super) fn design_with(tiers: &[ConstraintTier]) -> Design {
     state.design
 }
 
+/// The goal of the worked example's step whose shared [`STEPS`] entry completes on `key`.
+fn walkthrough_goal(key: &str) -> Goal {
+    let guide = worked_example_guide();
+    let at = STEPS
+        .iter()
+        .position(|step| step.completion == key)
+        .unwrap_or_else(|| panic!("no walkthrough step completes on {key:?}"));
+    guide
+        .steps
+        .get(at)
+        .unwrap_or_else(|| panic!("the worked example has no step {at}"))
+        .goal
+        .clone()
+}
+
+/// Whether the walkthrough step that completes on `key` is done in `design`, with the
+/// editor's solve verdict `solved_closed`.
+fn walkthrough_goal_met(key: &str, design: &Design, solved_closed: bool) -> bool {
+    goal_met(
+        &walkthrough_goal(key),
+        &GoalContext::new(design).solved_closed(solved_closed),
+    )
+}
+
 #[test]
 fn tier_goals_need_the_right_name_angle_and_indices() {
     let good = design_with(&[tier("G1", 90.0, &EIGHT_FOLD_INDICES)]);
-    assert!(goal_reached("tier_named:G1", &good, false));
-    // Case and surrounding whitespace in the typed name do not matter.
-    assert!(goal_reached(
-        "tier_named:G1",
-        &design_with(&[tier(" g1", 90.0, &EIGHT_FOLD_INDICES)]),
-        false
-    ));
+    assert!(walkthrough_goal_met("tier_named:G1", &good, false));
+    let mut legacy = good.clone();
+    legacy.tiers[0].name = " Girdle / g1 // ".to_owned();
+    assert!(walkthrough_goal_met("tier_named:G1", &legacy, false));
+    assert_eq!(legacy.tiers[0].name, " Girdle / g1 // ");
     // The classic mistake the step warns about: 0.0 instead of 90.0.
-    assert!(!goal_reached(
+    assert!(!walkthrough_goal_met(
         "tier_named:G1",
         &design_with(&[tier("G1", 0.0, &EIGHT_FOLD_INDICES)]),
         false
     ));
     // One index short is not the girdle the step asked for.
-    assert!(!goal_reached(
+    assert!(!walkthrough_goal_met(
         "tier_named:G1",
         &design_with(&[tier("G1", 90.0, &EIGHT_FOLD_INDICES[..7])]),
         false
     ));
     // Right tier, wrong name.
-    assert!(!goal_reached(
+    assert!(!walkthrough_goal_met(
         "tier_named:G1",
         &design_with(&[tier("Girdle", 90.0, &EIGHT_FOLD_INDICES)]),
         false
     ));
     // A different step's tier does not complete this one.
-    assert!(!goal_reached("tier_named:P1", &good, false));
-    assert!(goal_reached(
+    assert!(!walkthrough_goal_met("tier_named:P1", &good, false));
+    assert!(walkthrough_goal_met(
         "tier_named:P1",
         &design_with(&[tier("P1", -40.0, &EIGHT_FOLD_INDICES)]),
         false
     ));
-    assert!(goal_reached(
+    assert!(walkthrough_goal_met(
         "tier_named:C1",
         &design_with(&[tier("C1", 34.5, &EIGHT_FOLD_INDICES)]),
         false
     ));
-    assert!(goal_reached(
+    assert!(walkthrough_goal_met(
         "tier_named:T",
         &design_with(&[tier("T", 0.0, &[])]),
         false
     ));
-    assert!(!goal_reached(
+    assert!(!walkthrough_goal_met(
         "tier_named:T",
         &design_with(&[tier("T", 0.0, &[12.0])]),
         false
@@ -227,56 +252,22 @@ fn index_sets_compare_as_gear_positions() {
 #[test]
 fn material_solve_and_yield_goals_read_the_design() {
     let mut design = design_with(&[tier("G1", 90.0, &EIGHT_FOLD_INDICES)]);
-    assert!(!goal_reached("material:Diamond", &design, false));
+    assert!(!walkthrough_goal_met("material:Diamond", &design, false));
     design.material.name = Some("Diamond".to_string());
-    assert!(goal_reached("material:Diamond", &design, false));
+    assert!(walkthrough_goal_met("material:Diamond", &design, false));
 
-    assert!(goal_reached("solved_closed", &design, true));
-    assert!(!goal_reached("solved_closed", &design, false));
+    assert!(walkthrough_goal_met("solved_closed", &design, true));
+    assert!(!walkthrough_goal_met("solved_closed", &design, false));
     // A zero-tier design "solves" to its bare preform, which is not the stone.
-    assert!(!goal_reached("solved_closed", &design_with(&[]), true));
+    assert!(!walkthrough_goal_met(
+        "solved_closed",
+        &design_with(&[]),
+        true
+    ));
 
-    assert!(!goal_reached("yield_applied", &design, false));
+    assert!(!walkthrough_goal_met("yield_applied", &design, false));
     design.girdle_diameter_mm = Some(6.5);
-    assert!(goal_reached("yield_applied", &design, false));
-}
-
-/// `reached_completion` is `goal_reached` on the step's own key: what the two UIs call
-/// after each change to the design.
-#[test]
-fn reached_completion_names_the_step_key_only_once_its_goal_holds() {
-    let empty = design_with(&[]);
-    let girdle = design_with(&[tier("G1", 90.0, &EIGHT_FOLD_INDICES)]);
-    let step_of = |completion: &str| {
-        STEPS
-            .iter()
-            .position(|step| step.completion == completion)
-            .expect("a step with that key")
-    };
-    let g1 = step_of("tier_named:G1");
-    assert_eq!(reached_completion(g1, &empty, false), None);
-    assert_eq!(
-        reached_completion(g1, &girdle, false),
-        Some("tier_named:G1")
-    );
-    // A later step's goal does not complete an earlier one, nor the reverse.
-    assert_eq!(
-        reached_completion(step_of("tier_named:P1"), &girdle, false),
-        None
-    );
-    let solve = step_of("solved_closed");
-    assert_eq!(reached_completion(solve, &girdle, false), None);
-    assert_eq!(
-        reached_completion(solve, &girdle, true),
-        Some("solved_closed")
-    );
-    // Reading steps, the new-design event and an index past the end never complete.
-    assert_eq!(reached_completion(step_of(MANUAL), &girdle, true), None);
-    assert_eq!(
-        reached_completion(step_of(NEW_DESIGN_CREATED), &girdle, true),
-        None
-    );
-    assert_eq!(reached_completion(STEPS.len(), &girdle, true), None);
+    assert!(walkthrough_goal_met("yield_applied", &design, false));
 }
 
 /// Neither a reading step nor the new-design event can be completed by a design
@@ -285,74 +276,62 @@ fn reached_completion_names_the_step_key_only_once_its_goal_holds() {
 #[test]
 fn manual_and_event_keys_never_complete_from_state() {
     let design = design_with(&[tier("G1", 90.0, &EIGHT_FOLD_INDICES)]);
-    assert!(!goal_reached(MANUAL, &design, true));
-    assert!(!goal_reached(NEW_DESIGN_CREATED, &design, true));
-    assert!(!goal_reached("tier_named:X9", &design, true));
+    assert!(!walkthrough_goal_met(MANUAL, &design, true));
+    assert!(!walkthrough_goal_met(NEW_DESIGN_CREATED, &design, true));
+    assert!(goal_from_completion("tier_named:X9").is_none());
 }
 
-/// The Meets setting a step's "Meets: ..." line tells the learner to choose.
-fn typed_meets(text: &str) -> MeetConstraint {
-    if text == "Unspecified Vertex" {
-        return MeetConstraint::MeetExisting;
-    }
-    // The window labels the entry "Exact Scale Value (Scale segment)".
-    let exact = text
-        .strip_prefix("Exact Scale Value (Scale segment) \u{2014} ")
-        .or_else(|| text.strip_prefix("Exact Scale Value \u{2014} "));
-    if let Some(value) = exact {
-        return MeetConstraint::ScaleReference(value.trim().parse().expect("a scale value"));
-    }
-    if let Some(names) = text.strip_prefix("Named Facet(s) \u{2014} ") {
-        return MeetConstraint::MeetNamed(
-            names
-                .split(',')
-                .map(|name| name.trim().to_owned())
-                .collect(),
-        );
-    }
-    panic!("a Meets line this test does not know: {text:?}");
+/// Pass the recipe's resolved fields unchanged to the same Save path as the typed walk.
+pub(super) fn plan_recipe(design: &Design, save: &TierSave) -> Result<(usize, Edit), String> {
+    plan_lesson_tier(
+        design,
+        TierFormInput {
+            index: save.index,
+            angle: &save.angle,
+            constraint_kind: save.constraint_kind,
+            constraint_text: &save.constraint_text,
+            name: &save.name,
+            indices: &save.indices,
+        },
+    )
 }
 
-/// The tier a tier-authoring step tells the learner to add, read back from the step's own
-/// action lines (the text the guide panel shows), so the tests below check the numbers a
-/// learner really types.
-fn typed_tier(step: &Step) -> ConstraintTier {
-    let (mut angle, mut meets, mut name, mut indices) = (None, None, None, None);
-    for action in step.actions {
-        if let Some(rest) = action.strip_prefix("Angle (deg): ") {
-            // The girdle's line goes on to mention the preset: only the number counts.
-            angle = rest
-                .split_whitespace()
-                .next()
-                .and_then(|number| number.parse::<f64>().ok());
-        } else if let Some(rest) = action.strip_prefix("Meets: ") {
-            meets = Some(typed_meets(rest));
-        } else if let Some(rest) = action.strip_prefix("Name: ") {
-            name = Some(rest.trim().to_owned());
-        } else if let Some(rest) = action.strip_prefix("Indices: ") {
-            indices = Some(if rest == "leave blank" {
-                Vec::new()
-            } else {
-                rest.split(',')
-                    .map(|index| index.trim().parse::<f64>().expect("an index"))
-                    .collect()
-            });
-        }
+/// Read the form fields directly from the lines the learner sees.
+fn typed_tier(step: &Step) -> TierFormInput<'static> {
+    let field = |prefix: &str| {
+        step.actions
+            .iter()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("step {:?} has no {prefix:?} line", step.title))
+    };
+    // The girdle's line goes on to mention the preset.
+    let angle = field("Angle (deg): ")
+        .split_whitespace()
+        .next()
+        .expect("an angle");
+    let meets = field("Meets: ");
+    let (constraint_kind, constraint_text) = if meets == "Unspecified Vertex" {
+        (0, "")
+    } else if let Some(names) = meets.strip_prefix("Named Facet(s) \u{2014} ") {
+        (1, names)
+    } else {
+        let scale = meets
+            .strip_prefix("Exact Scale Value (Scale segment) \u{2014} ")
+            .or_else(|| meets.strip_prefix("Exact Scale Value \u{2014} "))
+            .unwrap_or_else(|| panic!("unknown Meets line: {meets:?}"));
+        (2, scale)
+    };
+    TierFormInput {
+        index: -1,
+        angle,
+        constraint_kind,
+        constraint_text,
+        name: field("Name: "),
+        indices: match field("Indices: ") {
+            "leave blank" => "",
+            indices => indices,
+        },
     }
-    let name = name.unwrap_or_else(|| panic!("step {:?} has no Name line", step.title));
-    let mut typed = tier(
-        &name,
-        angle.unwrap_or_else(|| panic!("step {:?} has no Angle line", step.title)),
-        &indices.unwrap_or_else(|| panic!("step {:?} has no Indices line", step.title)),
-    );
-    typed.constraint = meets.unwrap_or_else(|| panic!("step {:?} has no Meets line", step.title));
-    // The tier form saves a new tier whose name says pavilion with a negative angle, whatever
-    // sign was typed (`preserve_saved_tier_side_and_detached` in the application's
-    // `tier_form.rs`, which asks `name_indicates_pavilion` the same way).
-    if name_indicates_pavilion(&typed.name) {
-        typed.angle_deg = -typed.angle_deg.abs();
-    }
-    typed
 }
 
 /// The steps that add a tier, in order.
@@ -362,9 +341,24 @@ fn tier_steps() -> impl Iterator<Item = &'static Step> {
         .filter(|step| step.completion.starts_with("tier_named:"))
 }
 
-/// The tiers the four tier steps tell the learner to add.
-fn walkthrough_tiers() -> Vec<ConstraintTier> {
-    tier_steps().map(typed_tier).collect()
+/// Save each step against the design left by the preceding step.
+fn walkthrough_design() -> Design {
+    let mut session = EditorSession::fresh();
+    for step in tier_steps() {
+        let input = typed_tier(step);
+        if step.completion == "tier_named:P1" {
+            assert_eq!(input.angle, "40.0");
+        }
+        let (_, edit) = plan_lesson_tier(&session.design, input)
+            .unwrap_or_else(|error| panic!("step {:?}: {error}", step.title));
+        session.apply(edit).expect("add the instructed tier");
+        assert!(walkthrough_goal_met(
+            step.completion,
+            &session.design,
+            false
+        ));
+    }
+    session.design
 }
 
 /// The value of a tier that states its scale.
@@ -381,15 +375,16 @@ fn scale_of(tier: &ConstraintTier) -> f64 {
 /// so a design with a Named Facet(s) meet as the only crown and pavilion tiers never solves.
 #[test]
 fn the_walkthroughs_typed_values_solve_to_a_closed_stone_with_a_girdle_and_a_table() {
-    let tiers = walkthrough_tiers();
+    let design = walkthrough_design();
+    let tiers = &design.tiers;
     let names: Vec<&str> = tiers.iter().map(|tier| tier.name.as_str()).collect();
     assert_eq!(names, ["G1", "P1", "C1", "T"]);
-    let design = design_with(&tiers);
+    assert_eq!(tiers[1].angle_deg.to_bits(), (-40.0_f64).to_bits());
 
     // What the learner types is what each step's own goal asks for.
     for step in tier_steps() {
         assert!(
-            goal_reached(step.completion, &design, false),
+            walkthrough_goal_met(step.completion, &design, false),
             "the values typed in step {:?} do not meet its goal",
             step.title
         );
@@ -418,23 +413,32 @@ fn the_walkthroughs_typed_values_solve_to_a_closed_stone_with_a_girdle_and_a_tab
         "{status}"
     );
 
-    // A girdle band of positive thickness, and a table.
+    // The steps' own numbers: the pavilion step's culet depth, the crown step's girdle band
+    // thickness and the table step's table width, each as the step's explanation states it.
     let proportions = design
         .stone_proportions(&solved)
         .expect("a closed solid has proportions");
+    let band = proportions
+        .girdle_thickness
+        .expect("the girdle band has a thickness");
+    assert!(band > 0.0, "the girdle band has no thickness");
+    let crown_why = screen_text(step_with("tier_named:C1").why);
     assert!(
-        proportions.girdle_thickness.is_some_and(|band| band > 0.0),
-        "the girdle band has no thickness"
-    );
-    let girdle = proportions.girdle_to_width_percent.expect("a girdle band");
-    assert!(
-        (1.0..=9.0).contains(&girdle),
-        "girdle {girdle:.2} % of width"
+        crown_why.contains(&format!("about {band:.2} thick")),
+        "the crown step says about {band:.2} thick: {crown_why}"
     );
     let table = proportions.table_percent.expect("a table facet");
+    let table_why = screen_text(step_with("tier_named:T").why);
     assert!(
-        (35.0..=80.0).contains(&table),
-        "table {table:.1} % of width"
+        table_why.contains(&format!("about {table:.0} percent")),
+        "the table step says about {table:.0} percent: {table_why}"
+    );
+    let p1 = &tiers[1];
+    let culet_depth = scale_of(p1) / p1.angle_deg.to_radians().cos();
+    let pavilion_why = screen_text(step_with("tier_named:P1").why);
+    assert!(
+        pavilion_why.contains(&format!("about {culet_depth:.2}")),
+        "the pavilion step says about {culet_depth:.2} below the center: {pavilion_why}"
     );
 
     // Every facet reaches the surface, and the blank the first step asks for is big enough:
@@ -462,14 +466,14 @@ fn the_walkthroughs_typed_values_solve_to_a_closed_stone_with_a_girdle_and_a_tab
 /// crown away.
 #[test]
 fn an_unspecified_table_would_sink_to_the_girdle_and_cut_the_crown_away() {
-    let mut tiers = walkthrough_tiers();
-    let girdle = scale_of(&tiers[0]);
-    let crown = scale_of(&tiers[2]);
-    tiers[3].constraint = MeetConstraint::MeetExisting;
-    let design = design_with(&tiers);
+    let mut design = walkthrough_design();
+    let girdle = scale_of(&design.tiers[0]);
+    let crown = scale_of(&design.tiers[2]);
+    let table = scale_of(&design.tiers[3]);
+    design.tiers[3].constraint = MeetConstraint::MeetExisting;
     let solved = design.solve().expect("the three blocks are still anchored");
 
-    let crown_angle = tiers[2].angle_deg.to_radians();
+    let crown_angle = design.tiers[2].angle_deg.to_radians();
     let girdle_top = girdle.mul_add(-crown_angle.sin(), crown) / crown_angle.cos();
     assert!(
         (solved[3].mast - girdle_top).abs() < 1e-6,
@@ -477,7 +481,7 @@ fn an_unspecified_table_would_sink_to_the_girdle_and_cut_the_crown_away() {
         solved[3].mast
     );
     // The stated table is well above it.
-    assert!(scale_of(&walkthrough_tiers()[3]) > girdle_top + 0.2);
+    assert!(table > girdle_top + 0.2);
 }
 
 /// The Simple interface leaves "Exact Scale Value" out of the Meets list for a new tier, so
@@ -511,6 +515,67 @@ fn the_steps_that_ask_for_an_exact_scale_value_can_be_done_in_the_simple_interfa
             action.contains("Girdle Facet Preset") && action.contains("Exact Scale Value 1.0")
         }),
         "the girdle step names the preset and what it sets"
+    );
+}
+
+/// The orbit step names Complete Orbit and the yield step names Specific Gravity Override,
+/// both Advanced-only controls. Each unlocks the Advanced controls and says why, as the tier
+/// steps that ask for an exact scale value do.
+#[test]
+fn the_orbit_and_yield_steps_show_the_advanced_controls_they_name() {
+    let orbit = step_with(MANUAL);
+    let yield_step = step_with("yield_applied");
+    assert_eq!(orbit.title, "Check the orbits");
+    assert_eq!(yield_step.title, "Yield and carat weight (optional)");
+    for step in [orbit, yield_step] {
+        assert!(
+            step.allow.contains(&Group::Advanced),
+            "step {:?} names an Advanced-only control and unlocks nothing that shows it",
+            step.title
+        );
+        assert!(
+            step.why.contains("shows the Advanced controls"),
+            "step {:?}: the explanation says why the Advanced controls show",
+            step.title
+        );
+    }
+    assert!(orbit.why.contains("Complete Orbit"), "{}", orbit.why);
+    assert!(
+        yield_step
+            .actions
+            .iter()
+            .any(|action| action.contains("Specific Gravity Override")),
+        "{:?}",
+        yield_step.actions
+    );
+}
+
+/// The walkthrough calls the tier table by the name the desktop draws, and the optional step
+/// is named for what it changes: the yield and carat weight, not a rendering it never touches.
+/// The closing step quotes the manual's Chapter 8 heading as written.
+#[test]
+fn the_walkthrough_says_tier_table_and_names_its_optional_step_plainly() {
+    let guide = worked_example_guide();
+    for step in &guide.steps {
+        for field in std::iter::once(StepField::Title).chain(step.fields()) {
+            let text = screen_text(step.text(field));
+            assert!(
+                !text.contains("tier list"),
+                "{:?} {field:?} says tier list: {text:?}",
+                step.title
+            );
+        }
+    }
+    let optional = guide.steps.get(8).expect("the optional step");
+    assert_eq!(optional.title, "Yield and carat weight (optional)");
+    let closing = guide
+        .steps
+        .get(9)
+        .and_then(|step| step.actions.iter().find(|line| line.contains("Chapter 8")))
+        .expect("the closing step points to Chapter 8");
+    assert!(
+        closing.contains("Deep Solve, Optimize, Adopt, and Apply"),
+        "{closing:?}"
     );
 }
 
@@ -549,24 +614,24 @@ fn step_with(completion: &str) -> &'static Step {
 }
 
 /// What the learner sees in the margin mark at the right end of the P1 row: its text and the
-/// colour word its risk level draws in (`tier_table_row.slint`: green safe, amber marginal, red windows).
+/// color word its risk level draws in (`tier_table_row.slint`: green safe, amber marginal, red windows).
 fn p1_margin_cell(design: &Design) -> (String, &'static str) {
     let rows = tier_items_stale(design, design.effective_refractive_index());
     let row = rows
         .iter()
         .find(|row| row.name == "P1")
         .expect("the walkthrough's design has a P1 row");
-    let colour = match row.risk_level {
+    let color = match row.risk_level {
         0 => "green",
         1 => "amber",
         2 => "red",
-        other => panic!("risk level {other} draws no colour"),
+        other => panic!("risk level {other} draws no color"),
     };
-    (row.margin_text.clone(), colour)
+    (row.margin_text.clone(), color)
 }
 
-/// The colour word the windowing rule gives a margin.
-const fn colour_of(risk: Risk) -> &'static str {
+/// The color word the windowing rule gives a margin.
+const fn color_of(risk: Risk) -> &'static str {
     match risk {
         Risk::Safe => "green",
         Risk::Marginal => "amber",
@@ -575,26 +640,26 @@ const fn colour_of(risk: Risk) -> &'static str {
 }
 
 /// The pavilion and material steps describe the P1 margin mark the tier table shows, whose
-/// colour follows the windowing rule. With no material the design uses its default index 1.54
+/// color follows the windowing rule. With no material the design uses its default index 1.54
 /// (critical angle 40.5 degrees), and a -40 degree pavilion reads a few tenths of a degree
 /// below it, in red; Diamond turns it green.
 #[test]
 fn the_pavilion_and_material_steps_describe_the_margin_the_tier_table_shows() {
-    let mut design = design_with(&walkthrough_tiers());
-    let pavilion_angle = walkthrough_tiers()[1].angle_deg;
+    let mut design = walkthrough_design();
+    let pavilion_angle = design.tiers[1].angle_deg;
 
     // Step 3's state: no material has been picked.
     let pavilion = step_with("tier_named:P1");
     let default_ri = design.effective_refractive_index();
-    let (text, colour) = p1_margin_cell(&design);
+    let (text, color) = p1_margin_cell(&design);
     assert_eq!(
-        colour,
-        colour_of(windowing_risk(pavilion_angle, default_ri)),
-        "the row's colour follows the windowing rule"
+        color,
+        color_of(windowing_risk(pavilion_angle, default_ri)),
+        "the row's color follows the windowing rule"
     );
     assert!(
-        pavilion.check.contains(&text) && pavilion.check.contains(colour),
-        "step {:?} asks for a margin mark that does not read {text} in {colour}: {}",
+        pavilion.check.contains(&text) && pavilion.check.contains(color),
+        "step {:?} asks for a margin mark that does not read {text} in {color}: {}",
         pavilion.title,
         pavilion.check
     );
@@ -615,16 +680,16 @@ fn the_pavilion_and_material_steps_describe_the_margin_the_tier_table_shows() {
     design.material.name = Some("Diamond".to_owned());
     let material = step_with("material:Diamond");
     let diamond_ri = design.effective_refractive_index();
-    let (text, colour) = p1_margin_cell(&design);
+    let (text, color) = p1_margin_cell(&design);
     assert_eq!(
-        colour,
-        colour_of(windowing_risk(pavilion_angle, diamond_ri)),
-        "the row's colour follows the windowing rule"
+        color,
+        color_of(windowing_risk(pavilion_angle, diamond_ri)),
+        "the row's color follows the windowing rule"
     );
-    assert_eq!(colour, "green", "Diamond makes the walkthrough's P1 Safe");
+    assert_eq!(color, "green", "Diamond makes the walkthrough's P1 Safe");
     assert!(
-        material.check.contains(&text) && material.check.contains(colour),
-        "step {:?} asks for a margin mark that does not read {text} in {colour}: {}",
+        material.check.contains(&text) && material.check.contains(color),
+        "step {:?} asks for a margin mark that does not read {text} in {color}: {}",
         material.title,
         material.check
     );

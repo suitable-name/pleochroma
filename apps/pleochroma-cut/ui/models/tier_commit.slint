@@ -1,0 +1,245 @@
+// The Tier form's commit: whether the draft differs from what it was loaded with, whether it
+// may be saved, and the save itself.
+//
+// It lives beside `TierDraft`, not in `EditorInspector`, because the inspector is unmounted while
+// another tab shows and an action of the cutter must still be able to apply the draft then.
+import { EditorModel } from "editor.slint";
+import { GuideModel } from "guide.slint";
+import { TierDraft } from "tier_draft.slint";
+import { ConcaveDraft, FlatDraft } from "concave_draft.slint";
+
+struct FlatTierAttempt {
+    identity: string,
+    index: int,
+    revision: string,
+    angle: string,
+    kind: int,
+    value: string,
+    share: bool,
+    name: string,
+    indices: string,
+}
+
+export global TierCommit {
+    property <FlatTierAttempt> refused_flat;
+    // Leaving an unrelated field must not validate the very same rejected draft again.
+    // Enter and actions that settle the form can still ask explicitly.
+    public pure function repeats_flat_refusal() -> bool {
+        return EditorModel.tier_form_error != ""
+            && root.refused_flat.identity == TierDraft.loaded_tier_identity
+            && root.refused_flat.index == TierDraft.loaded_tier_index
+            && root.refused_flat.revision == EditorModel.tier_form_revision
+            && root.refused_flat.angle == TierDraft.tier_angle
+            && root.refused_flat.kind == TierDraft.tier_constraint_kind
+            && root.refused_flat.value == TierDraft.tier_constraint_text
+            && root.refused_flat.share == TierDraft.tier_constraint_share
+            && root.refused_flat.name == TierDraft.tier_name
+            && root.refused_flat.indices == TierDraft.tier_indices;
+    }
+
+    pure function flat_attempt() -> FlatTierAttempt {
+        return {
+            identity: TierDraft.loaded_tier_identity,
+            index: TierDraft.loaded_tier_index,
+            revision: EditorModel.tier_form_revision,
+            angle: TierDraft.tier_angle,
+            kind: TierDraft.tier_constraint_kind,
+            value: TierDraft.tier_constraint_text,
+            share: TierDraft.tier_constraint_share,
+            name: TierDraft.tier_name,
+            indices: TierDraft.tier_indices,
+        };
+    }
+    // Which form the loaded draft belongs to: a loaded row's own `kind`, or -- for an
+    // "Add" draft (`loaded_tier_index == -1`) -- the mode set by the "Concave Tier" menu item.
+    out property <bool> concave_loaded: (TierDraft.loaded_tier_index >= 0
+            && TierDraft.loaded_tier_index < EditorModel.tiers.length)
+        ? EditorModel.tiers[TierDraft.loaded_tier_index].kind == 1
+        : EditorModel.inspector_concave_mode;
+    // `true` also before the form was first seeded: the concave snapshot is "" then, so nothing
+    // may read it alone.
+    out property <bool> form_dirty: TierDraft.tier_angle != TierDraft.loaded_angle_snapshot
+        || TierDraft.tier_constraint_kind != TierDraft.loaded_constraint_kind_snapshot
+        || TierDraft.tier_constraint_text != TierDraft.loaded_constraint_text_snapshot
+        || TierDraft.tier_constraint_share != TierDraft.loaded_constraint_share_snapshot
+        || TierDraft.tier_name != TierDraft.loaded_name_snapshot
+        || TierDraft.tier_indices != TierDraft.loaded_indices_snapshot
+        || ConcaveDraft.signature() != TierDraft.loaded_concave_snapshot;
+
+    // The form is to be blanked, and the inspector, which does that, was not on screen since.
+    out property <bool> reset_waiting: TierDraft.form_reset_seen != EditorModel.form_reset_pulse;
+    // A new tier's form holds something. The snapshot is empty until the inspector was first shown.
+    out property <bool> new_form_started: TierDraft.loaded_tier_index < 0 && root.form_dirty
+        && TierDraft.loaded_concave_snapshot != "" && !root.reset_waiting;
+
+    // Snapshots the fields' CURRENT values as the new "clean" baseline. The form is clean from
+    // here on: both notices end.
+    public function snapshot_form() {
+        TierDraft.loaded_tier_identity = TierDraft.loaded_tier_index >= 0
+            ? EditorModel.tier_form_identities[TierDraft.loaded_tier_index] : "";
+        TierDraft.loaded_tier_revision = EditorModel.tier_form_revision;
+        TierDraft.loaded_angle_snapshot = TierDraft.tier_angle;
+        TierDraft.loaded_constraint_kind_snapshot = TierDraft.tier_constraint_kind;
+        TierDraft.loaded_constraint_text_snapshot = TierDraft.tier_constraint_text;
+        TierDraft.loaded_constraint_share_snapshot = TierDraft.tier_constraint_share;
+        TierDraft.loaded_name_snapshot = TierDraft.tier_name;
+        TierDraft.loaded_indices_snapshot = TierDraft.tier_indices;
+        TierDraft.loaded_concave_snapshot = ConcaveDraft.signature();
+        EditorModel.tier_form_conflict_pending = false;
+        TierDraft.drop_pending_load();
+    }
+
+    // The row the loaded tier holds now, -1 when it is gone.
+    public function loaded_row_now() -> int {
+        return EditorModel.tier_form_row(TierDraft.loaded_tier_identity);
+    }
+
+    // Whether the loaded tier's values in the design differ from the baseline the form was last
+    // seeded with -- the fields `form_dirty` compares, read from the same full-precision strings
+    // the form is seeded from.
+    public function loaded_tier_changed_in_design() -> bool {
+        if TierDraft.loaded_tier_index < 0 || TierDraft.loaded_tier_index >= EditorModel.tiers.length {
+            return false;
+        }
+        if EditorModel.tiers[TierDraft.loaded_tier_index].kind == 1 {
+            return ConcaveDraft.signature_of(EditorModel.concave_form_data(TierDraft.loaded_tier_index))
+                != TierDraft.loaded_concave_snapshot;
+        }
+        return FlatDraft.angle_seed(TierDraft.loaded_tier_index) != TierDraft.loaded_angle_snapshot
+            || EditorModel.tiers[TierDraft.loaded_tier_index].constraint_kind != TierDraft.loaded_constraint_kind_snapshot
+            || EditorModel.tiers[TierDraft.loaded_tier_index].constraint_text != TierDraft.loaded_constraint_text_snapshot
+            || EditorModel.tiers[TierDraft.loaded_tier_index].constraint_share != TierDraft.loaded_constraint_share_snapshot
+            || EditorModel.tiers[TierDraft.loaded_tier_index].name != TierDraft.loaded_name_snapshot
+            || EditorModel.tiers[TierDraft.loaded_tier_index].indices_full != TierDraft.loaded_indices_snapshot;
+    }
+
+    public function can_commit_loaded() -> bool {
+        if TierDraft.loaded_tier_identity == "" {
+            return TierDraft.loaded_tier_index < 0;
+        }
+        if EditorModel.tier_form_conflict_pending || root.loaded_row_now() != TierDraft.loaded_tier_index {
+            EditorModel.tier_form_conflict_pending = true;
+            return false;
+        }
+        if TierDraft.loaded_tier_revision != EditorModel.tier_form_revision {
+            if root.loaded_tier_changed_in_design() {
+                EditorModel.tier_form_conflict_pending = true;
+                return false;
+            }
+            TierDraft.loaded_tier_revision = EditorModel.tier_form_revision;
+        }
+        return true;
+    }
+
+    // Clears a stale validation-error marker when the field it points at is retyped. Called
+    // from a field's own edit, not from a `changed` handler: `changed` also fires for the
+    // inspector's programmatic seeding, and changed handlers are queued, so they cannot tell
+    // the two apart. Rust re-validates on the next save.
+    public function clear_field_error(field: string) {
+        if EditorModel.tier_form_error_field == field {
+            EditorModel.tier_form_error_field = "";
+            EditorModel.tier_form_error = "";
+        }
+    }
+
+    // A refused move was waiting and the form is clean again: the table goes back to the tier the
+    // form shows.
+    function back_to_loaded(waiting: bool) {
+        if waiting && TierDraft.loaded_tier_index >= 0 {
+            EditorModel.selected_tier_index = TierDraft.loaded_tier_index;
+        }
+    }
+
+    // Saves the draft: `true` when it is saved or there was nothing to save.
+    public function save() -> bool {
+        // Read before the save: `snapshot_form` drops it.
+        let waiting = TierDraft.show_dirty_warning;
+        if !GuideModel.allows_tier_form() || !root.can_commit_loaded()
+            || (root.concave_loaded && !GuideModel.allows_concave_tier()) {
+            return false;
+        }
+        if TierDraft.loaded_tier_index >= 0 && !root.form_dirty {
+            // Typed back to the saved text: no draft any more, so its notice ends too.
+            TierDraft.drop_pending_load();
+            root.back_to_loaded(waiting);
+            return true;
+        }
+        // A rejection is judged by this save alone: an error left by an earlier attempt must not
+        // read as this one's, and the baseline below is taken only when nothing is raised.
+        EditorModel.tier_form_error = "";
+        EditorModel.tier_form_error_field = "";
+        EditorModel.tier_form_commit_identity = TierDraft.loaded_tier_identity;
+        EditorModel.tier_form_commit_revision = EditorModel.tier_form_revision;
+        if root.concave_loaded {
+            EditorModel.save_concave_tier(TierDraft.loaded_tier_index, ConcaveDraft.draft());
+        } else {
+            let attempt = root.flat_attempt();
+            EditorModel.save_tier(attempt.index, attempt.angle, attempt.kind,
+                (attempt.share && (attempt.kind == 4 || attempt.kind == 5))
+                    ? attempt.value + "%" : attempt.value, attempt.name, attempt.indices);
+            if EditorModel.tier_form_error != "" {
+                root.refused_flat = attempt;
+            }
+        }
+        EditorModel.tier_form_commit_identity = "";
+        EditorModel.tier_form_commit_revision = "";
+        if EditorModel.tier_form_error != "" || EditorModel.tier_form_error_field != "" {
+            return false;
+        }
+        root.snapshot_form();
+        root.back_to_loaded(waiting);
+        return true;
+    }
+
+    // Drops a saved tier's typed change: the form shows the design again. A new tier's form is
+    // left as it is: it is never settled, and the unsaved-changes question names it.
+    public function discard() {
+        if TierDraft.loaded_tier_index < 0 {
+            return;
+        }
+        // Read before the notice is dropped.
+        let waiting = TierDraft.show_dirty_warning;
+        let row = root.loaded_row_now();
+        // A tier that is gone has no kind any more: a changed concave draft says which form it was.
+        if (row >= 0 ? EditorModel.tiers[row].kind == 1
+                : ConcaveDraft.signature() != TierDraft.loaded_concave_snapshot) {
+            if row >= 0 {
+                TierDraft.loaded_tier_index = row;
+                ConcaveDraft.seed(EditorModel.concave_form_data(row));
+            } else {
+                ConcaveDraft.blank();
+                TierDraft.loaded_tier_index = -1;
+            }
+            root.snapshot_form();
+        } else {
+            TierDraft.tier_angle = TierDraft.loaded_angle_snapshot;
+            TierDraft.tier_constraint_kind = TierDraft.loaded_constraint_kind_snapshot;
+            TierDraft.tier_constraint_text = TierDraft.loaded_constraint_text_snapshot;
+            TierDraft.tier_constraint_share = TierDraft.loaded_constraint_share_snapshot;
+            TierDraft.tier_name = TierDraft.loaded_name_snapshot;
+            TierDraft.tier_indices = TierDraft.loaded_indices_snapshot;
+        }
+        EditorModel.tier_form_error = "";
+        EditorModel.tier_form_error_field = "";
+        EditorModel.tier_form_conflict_pending = false;
+        TierDraft.drop_pending_load();
+        // A tier that is gone has no row to go back to.
+        root.back_to_loaded(waiting && row >= 0);
+    }
+
+    // Applies a saved tier's typed change: 0 done or nothing to do, 2 refused.
+    public function settle() -> int {
+        if (TierDraft.loaded_tier_index < 0 || !root.form_dirty || root.reset_waiting
+                || !GuideModel.allows_tier_form()
+                || (root.concave_loaded && !GuideModel.allows_concave_tier())) {
+            return 0;
+        }
+        // The rows may have moved while the inspector was not on screen.
+        if (root.loaded_row_now() >= 0) {
+            TierDraft.loaded_tier_index = root.loaded_row_now();
+        }
+        return root.save() ? 0 : 2;
+    }
+}
+
+export { TierDraft }

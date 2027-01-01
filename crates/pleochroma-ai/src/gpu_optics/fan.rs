@@ -108,6 +108,7 @@ pub(super) struct FanGeometry {
     standoff: f32,
     /// Model units per unit of grid coordinate in the view plane.
     lateral: f32,
+    measured: bool,
 }
 
 impl FanGeometry {
@@ -118,12 +119,28 @@ impl FanGeometry {
             girdle_standoff,
             standoff: girdle_standoff.max(BOUNDING_MARGIN * extent.radius),
             lateral: OUTLINE_COVERAGE * extent.half_width / GRID_DISC_RADIUS_SQ.sqrt(),
+            measured: extent.radius > 0.0,
         }
     }
 
     /// The fan for a stone with the given facet planes.
     pub(super) fn for_planes(planes: &[GpuFacetPlane]) -> Self {
         Self::from_extent(stone_extent(planes))
+    }
+
+    pub(super) fn is_finite(self) -> bool {
+        let half_width = self.half_width();
+        let limit = f32::MAX.sqrt() / 8.0;
+        half_width > 0.0
+            && self.standoff > 0.0
+            && self.standoff < limit
+            && self.lateral > 0.0
+            && self.lateral < limit
+            && super::tone::MAX_PATH_HALF_WIDTHS * half_width / super::tone::PATH_BINS as f32 > 0.0
+    }
+
+    pub(super) const fn is_measured(self) -> bool {
+        self.measured
     }
 
     pub(super) const fn cuda_parameters(self) -> (f32, f32) {
@@ -145,12 +162,12 @@ mod tests {
     /// An axis-aligned box with the given half extents, as outward-facing planes.
     fn box_planes(hx: f32, hy: f32, hz: f32) -> Vec<GpuFacetPlane> {
         vec![
-            GpuFacetPlane::new(Vec3::X, -hx),
-            GpuFacetPlane::new(Vec3::NEG_X, -hx),
-            GpuFacetPlane::new(Vec3::Y, -hy),
-            GpuFacetPlane::new(Vec3::NEG_Y, -hy),
-            GpuFacetPlane::new(Vec3::Z, -hz),
-            GpuFacetPlane::new(Vec3::NEG_Z, -hz),
+            GpuFacetPlane::try_new(Vec3::X, -hx).expect("valid box plane"),
+            GpuFacetPlane::try_new(Vec3::NEG_X, -hx).expect("valid box plane"),
+            GpuFacetPlane::try_new(Vec3::Y, -hy).expect("valid box plane"),
+            GpuFacetPlane::try_new(Vec3::NEG_Y, -hy).expect("valid box plane"),
+            GpuFacetPlane::try_new(Vec3::Z, -hz).expect("valid box plane"),
+            GpuFacetPlane::try_new(Vec3::NEG_Z, -hz).expect("valid box plane"),
         ]
     }
 

@@ -1,32 +1,40 @@
-//! "Re-score Trials": scoring the trials whose figures were scored in another material, or not at
-//! all, under the material of the design now.
+//! "Re-score Trials": scoring the trials whose figures were scored in another material, with
+//! other optics, under another Crystal Axis, or not at all, under the material and the axis of
+//! the design now.
 //!
-//! The same scene as the Baseline strip, the Angle Sweep and Optimize: the Grading tray at the
-//! canonical light pose, never the viewport's lighting, so a re-scored trial compares directly
-//! with the Baseline. One thread scores the trials one after the other and the UI thread's timer
-//! files what has come in ([`Run::drain`]); the thread never calls back (the UI thread owns
-//! `Rc`s it cannot reach).
+//! The same scoring as the Baseline strip, the Angle Sweep and Optimize (the Grading tray), so a
+//! re-scored trial compares directly with the Baseline. One thread scores the trials one after
+//! the other and the UI thread's timer files what has come in ([`Run::drain`]); the thread never
+//! calls back (the UI thread owns `Rc`s it cannot reach). The material is resolved by the caller
+//! (an unusable one is refused there, with a message) and each figure is filed under the key the
+//! caller worked out for the conditions it was scored under ([`Item::filed_under`]).
+//!
+//! A trial whose scoring panics fails alone ([`Outcome::Failed`]); the others are still scored.
 
-use super::record::key_with_axis;
-use crate::gui::editor::material_lookup::{EditorMaterialLookup, resolved_gem_material_for_design};
-use pleochroma::{geometry::meet_solver::SolvedTier, optics::materials::GemMaterial};
-use pleochroma_cut_core::{
-    CANONICAL_LIGHTING_PRESET, CrystalOrientation, Design, MaterialSelection,
-    optimize::{CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW},
+use crate::gui::{
+    background::{self, PolledJob},
+    editor::material_lookup::StoneMaterial,
+    long_jobs::JobTicket,
 };
-use pleochroma_editor::sweep::{Cancelled, RowMetrics, SweepOptions, SweepScene, score_design};
+use pleochroma::geometry::meet_solver::SolvedTier;
+use pleochroma_cut_core::Design;
+use pleochroma_editor::sweep::{Cancelled, RowMetrics, ScoreOutcome, SweepOptions, score_design};
 use std::{
+    io,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
 };
 
 /// One trial to score.
 pub(super) struct Item {
     pub number: u32,
+    /// The trial's design with the Crystal Axis of the design now: what is scored.
     pub design: Design,
+    /// The key the figures are filed under: the material and optics of the design now, the
+    /// trial's own effects and the axis it was scored under.
+    pub filed_under: String,
     /// Its masts when it has them; without, the scoring solves the design itself.
     pub solved: Option<Vec<SolvedTier>>,
 }
@@ -34,109 +42,130 @@ pub(super) struct Item {
 /// Everything a run reads, owned so it can move to the worker thread.
 pub(super) struct Job {
     pub items: Vec<Item>,
-    /// The material of the design now (its refractive index filled in when it names none).
-    pub material: MaterialSelection,
-    /// The custom catalogue materials the selection may name.
-    pub custom_materials: Vec<GemMaterial>,
-    /// The material's stored default Crystal Axis, for the key a trial's figures are filed under.
-    pub material_default: Option<CrystalOrientation>,
+    /// The material of the design now, resolved against the catalogue.
+    pub material: StoneMaterial,
 }
 
-/// The figures of one scored trial (`None` for a design that gives no stone) and the key they
-/// are filed under: the material key with the trial's OWN crystal axis, the orientation they
-/// were scored in.
-type Done = (u32, Option<RowMetrics>, String);
+/// How the scoring of one trial ended.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Outcome {
+    /// Its figures.
+    Figures(Box<RowMetrics>),
+    /// The design gives no stone.
+    NoStone,
+    /// The scoring panicked.
+    Failed,
+}
+
+/// One trial's result and the key it is filed under ([`Item::filed_under`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Scored {
+    pub number: u32,
+    pub outcome: Outcome,
+    pub filed_under: String,
+}
 
 /// A running job, seen from the UI thread. Dropping it stops the job.
 pub(super) struct Run {
-    cancel: Arc<AtomicBool>,
-    results: Arc<Mutex<Vec<Done>>>,
-    worker: Option<JoinHandle<()>>,
+    pub(super) job: PolledJob<()>,
+    pub(super) results: Arc<Mutex<Vec<Scored>>>,
+    /// The key of the design when the run started.
+    pub(super) asked_under: String,
+    /// Says that the run is under way, until it is dropped with the run; `None` in a test,
+    /// which has no window.
+    pub(super) ticket: Option<JobTicket>,
 }
 
 impl Run {
-    /// Whether the thread has ended. Look at this before [`Self::drain`]: the thread stores
-    /// every figure before it ends, so what is drained after an ended thread is everything.
-    pub(super) fn is_over(&self) -> bool {
-        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-
-    /// The figures that came in since the last call.
-    pub(super) fn drain(&self) -> Vec<Done> {
+    /// The results that came in since the last call. The thread stores every result before it
+    /// ends, so what is drained after [`PolledJob::poll`] saw the end is everything.
+    pub(super) fn drain(&self) -> Vec<Scored> {
         std::mem::take(&mut *self.results.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
-impl Drop for Run {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take()
-            && worker.is_finished()
-        {
-            // reason: a panic on the worker only means some trials stay unscored.
-            let _ = worker.join();
+#[cfg(test)]
+impl Run {
+    /// A run that has ended and holds `results`, for the hub's tests.
+    pub(super) fn over(results: Vec<Scored>) -> Self {
+        let mut job = PolledJob::start("trials-rescore", 1, |_| ()).expect("the thread starts");
+        job.wait();
+        Self {
+            job,
+            results: Arc::new(Mutex::new(results)),
+            asked_under: String::new(),
+            ticket: None,
         }
     }
 }
 
-/// Starts `job` on a worker thread, filing each trial's figures under `key`'s material part
-/// and that trial's own crystal axis.
+/// Starts `job` on a worker thread.
 ///
 /// # Errors
 ///
-/// A sentence for the cutter when the operating system refuses the thread.
-pub(super) fn start(job: Job, key: String) -> Result<Run, String> {
-    let cancel = Arc::new(AtomicBool::new(false));
+/// The operating system refused the thread.
+pub(super) fn start(job: Job) -> io::Result<Run> {
     let results = Arc::new(Mutex::new(Vec::new()));
-    let worker = {
-        let cancel = Arc::clone(&cancel);
-        let results = Arc::clone(&results);
-        thread::Builder::new()
-            .name("trials-rescore".to_owned())
-            .spawn(move || run(&job, &key, &cancel, &results))
-            .map_err(|error| format!("The trials could not be scored: {error}."))?
-    };
+    let shared = Arc::clone(&results);
+    let total = job.items.len();
+    let job = PolledJob::start("trials-rescore", total, move |control| {
+        #[cfg(feature = "ui-harness")]
+        let was_held = crate::harness_support::TRIAL_SCORE_WORKERS.wait();
+        run(&job, control.flag(), &shared);
+        #[cfg(feature = "ui-harness")]
+        if was_held {
+            crate::harness_support::note_held_trial_score_finished();
+        }
+    })?;
     Ok(Run {
-        cancel,
+        job,
         results,
-        worker: Some(worker),
+        asked_under: String::new(),
+        ticket: None,
     })
 }
 
-/// Scores every item under the Grading tray, storing each figure as it is done.
-pub(super) fn run(job: &Job, key: &str, cancel: &AtomicBool, results: &Mutex<Vec<Done>>) {
-    let lookup = EditorMaterialLookup::new(&job.custom_materials);
+/// Scores every item under the Grading tray, storing each result as it is done.
+pub(super) fn run(job: &Job, cancel: &AtomicBool, results: &Mutex<Vec<Scored>>) {
     let options = SweepOptions {
         tilt_average: false,
         workers: 1,
     };
-    for item in &job.items {
-        // Each trial is scored in the orientation ITS design gives the stone (never the
-        // design's now), and its figures are filed under the key naming that orientation
-        // (`record::key_with_axis`), so a key never names an axis the figures were not scored in.
-        let material =
-            resolved_gem_material_for_design(&job.material, &lookup, &item.design.render_effects);
-        let filed_under = key_with_axis(key, &item.design.render_effects, job.material_default);
-        let scene = SweepScene {
-            material: &material,
-            environment: CANONICAL_LIGHTING_PRESET.studio(
-                1.0,
-                CANONICAL_LIGHT_YAW,
-                CANONICAL_LIGHT_PITCH,
-            ),
-        };
-        match score_design(
+    run_with(&job.items, cancel, results, |item| {
+        score_design(
             &item.design,
             item.solved.as_deref(),
-            &scene,
+            &job.material,
             &options,
             cancel,
-        ) {
-            Ok(metrics) => results
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((item.number, metrics, filed_under)),
-            Err(Cancelled) => return,
+        )
+    });
+}
+
+/// Scores `items` with `score` until the end or a cancel; a panic is the result of its item.
+pub(super) fn run_with(
+    items: &[Item],
+    cancel: &AtomicBool,
+    results: &Mutex<Vec<Scored>>,
+    score: impl Fn(&Item) -> Result<ScoreOutcome, Cancelled>,
+) {
+    for item in items {
+        if cancel.load(Ordering::Relaxed) {
+            return;
         }
+        let outcome = match background::guarded("scoring a trial", || score(item)) {
+            Ok(Ok(ScoreOutcome::Scored(scored))) => Outcome::Figures(Box::new(scored.metrics)),
+            Ok(Ok(ScoreOutcome::NoStone(_))) => Outcome::NoStone,
+            Ok(Err(Cancelled)) => return,
+            Err(_) => Outcome::Failed,
+        };
+        results
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Scored {
+                number: item.number,
+                outcome,
+                filed_under: item.filed_under.clone(),
+            });
     }
 }

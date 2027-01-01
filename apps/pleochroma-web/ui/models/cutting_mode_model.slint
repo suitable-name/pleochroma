@@ -87,15 +87,21 @@ export global CuttingModeModel {
     // The angle, huge: `42.50\u{00B0}`.
     in property <string> angle-text: "";
     in property <[CmChip]> chips: [];
+    // The chip that has the keyboard, -1 for none.
+    in-out property <int> held-chip: -1;
     // The sheet's instruction text: the tier's name, then what the facet closes against.
     in property <string> meet-text: "";
-    // Depth in millimetres and mast; empty for a concave tier.
+    // Depth to cut to, `2.81 mm`; empty without a girdle width and for a concave tier.
     in property <string> depth-text: "";
-    // `Cheater offset +1.50`; empty without one.
+    // The mast reading, `0.6700`; empty for a concave tier.
+    in property <string> mast-text: "";
+    // `+1.50`; empty without a cheater offset.
     in property <string> cheater-text: "";
-    // The cutter's own note on the tier; on the first step also how to orient the rough for
-    // the crystal axis. Empty without one.
+    // The cutter's own note on the tier. Empty without one.
     in property <string> notes-text: "";
+    // How the rough must sit for the crystal axis: the program's own instruction, on the first
+    // step only.
+    in property <string> orientation-text: "";
     // A concave tier's tool line; empty for a flat tier.
     in property <string> tool-text: "";
     // 0 not done, 1 done, 2 changed since it was marked.
@@ -109,6 +115,8 @@ export global CuttingModeModel {
     // How many steps are done, as a line (`4 of 12 steps done`) and as a fraction of the bar.
     in property <int> done-count: 0;
     in property <string> progress-text: "";
+    // How many marked steps have changed since, as a sentence; empty for none.
+    in property <string> changed-text: "";
     in property <float> progress-fraction: 0;
     // The caption under the picture of the stone, and under the index wheel.
     in property <string> stone-caption: "";
@@ -128,8 +136,15 @@ export global CuttingModeModel {
     in property <bool> axis-shown: false;
     in property <string> axis-frame: "";
     in property <string> axis-path: "";
+    // The filled dots of that axis; `axis-path` holds its lines.
+    in property <string> axis-dots-path: "";
     in property <string> axis-optic: "";
     in property <string> axis-description: "";
+    // The number at the index mark of that picture (the gear's tooth count) and the middle of
+    // it, as fractions of the picture's width and height.
+    in property <string> axis-index-label: "";
+    in property <float> axis-index-x: 0;
+    in property <float> axis-index-y: 0;
 
     // Every step in cutting order, for the schedule list and the step strip.
     in property <[CmScheduleRow]> schedule: [];

@@ -18,8 +18,13 @@ use glam::Vec3;
 
 use super::{LiveTiles, NoiseMetric};
 use crate::{
-    color::body_color::{delta_e_2000, srgb_to_lab},
-    renderer::tonemap::tonemap_pixel_unquantized,
+    color::{
+        HighlightRule,
+        body_color::{delta_e_2000, srgb_to_lab},
+        highlight_rule,
+    },
+    renderer::tonemap::tonemap_pixel_unquantized_under,
+    share_out::share_out,
 };
 
 /// Lowest mean `L*` the relative metric divides by, so black areas do not divide by zero.
@@ -38,25 +43,19 @@ pub struct TileMeasure {
     pub mean_lightness: f32,
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the display conversion works in f32; the f64 value is a Delta E or L* of normal size"
-)]
-const fn to_f32(value: f64) -> f32 {
-    value as f32
+/// The display conversion works in f32; the f64 value is a Delta E or L* of normal size.
+fn to_f32(value: f64) -> f32 {
+    crate::cast::f64_to_f32(value)
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "sample counts are far below 2^24, where f32 is exact"
-)]
+/// Sample counts are far below 2^24, where f32 is exact.
 pub(super) const fn count_f32(count: u32) -> f32 {
     count as f32
 }
 
 /// `L*a*b*` of a mean XYZ value after the render's tone-map (`scale` multiplies it first).
-fn display_lab(mean: Vec3, scale: f32) -> [f64; 3] {
-    let [r, g, b] = tonemap_pixel_unquantized(mean, scale);
+fn display_lab(mean: Vec3, scale: f32, rule: HighlightRule) -> [f64; 3] {
+    let [r, g, b] = tonemap_pixel_unquantized_under(mean, scale, rule);
     srgb_to_lab([f64::from(r), f64::from(g), f64::from(b)])
 }
 
@@ -67,34 +66,27 @@ fn display_lab(mean: Vec3, scale: f32) -> [f64; 3] {
 /// tone-map.
 #[must_use]
 pub fn pixel_error(total: Vec3, half_b: Vec3, n: u32, n_b: u32, scale: f32) -> Option<(f32, f32)> {
-    pixel_error_with_offset(total, half_b, (n, n_b), scale, None)
+    pixel_error_under_rule(total, half_b, (n, n_b), scale, highlight_rule())
 }
 
-/// [`pixel_error`] with a constant part added to both half means (beam guide section 12.4).
-///
-/// `offset` is the pixel's beam part: it is the same in every sample, so it is added once to each
-/// half **mean** before the tone-map, `offset + mean_a` against `offset + mean_b`, and the noise
-/// check judges the total. With `None` the result is [`pixel_error`]'s, bit for bit. `counts` is
+/// [`pixel_error`] judged under an explicit highlight rule. The public form passes the
+/// process-wide rule, which is what the picture shows (and what the GPU reduction reads); this
+/// one fixes the rule, so the dependence is testable without touching the global. `counts` is
 /// `(n, n_b)` as in [`live_tile_noises`].
-#[must_use]
-pub fn pixel_error_with_offset(
+pub(crate) fn pixel_error_under_rule(
     total: Vec3,
     half_b: Vec3,
     counts: (u32, u32),
     scale: f32,
-    offset: Option<Vec3>,
+    rule: HighlightRule,
 ) -> Option<(f32, f32)> {
     let (n, n_b) = counts;
     let n_a = n.saturating_sub(n_b);
     if n_a == 0 || n_b == 0 {
         return None;
     }
-    let mut mean_a = (total - half_b) / count_f32(n_a);
-    let mut mean_b = half_b / count_f32(n_b);
-    if let Some(beam) = offset {
-        mean_a += beam;
-        mean_b += beam;
-    }
+    let mean_a = (total - half_b) / count_f32(n_a);
+    let mean_b = half_b / count_f32(n_b);
     // The accumulators drop non-finite samples, so a non-finite half mean comes only from an f32
     // overflow of finite samples (or a caller's own buffer). More samples cannot repair such a
     // sum, so spending them would not help: the pixel reports no error and zero lightness, the
@@ -102,8 +94,8 @@ pub fn pixel_error_with_offset(
     if !(mean_a.is_finite() && mean_b.is_finite()) {
         return Some((0.0, 0.0));
     }
-    let lab_a = display_lab(mean_a, scale);
-    let lab_b = display_lab(mean_b, scale);
+    let lab_a = display_lab(mean_a, scale, rule);
+    let lab_b = display_lab(mean_b, scale, rule);
     let error = delta_e_2000(lab_a, lab_b) / 2.0;
     let lightness = f64::midpoint(lab_a[0], lab_b[0]);
     Some((to_f32(error), to_f32(lightness)))
@@ -124,24 +116,7 @@ pub fn tile_measure(
     n_b: u32,
     scale: f32,
 ) -> TileMeasure {
-    tile_measure_with_offset(sum, half_b, None, width, rect, (n, n_b), scale)
-}
-
-/// [`tile_measure`] with the beam part `offset` inside the pixel error (beam guide section 12.4).
-///
-/// `offset`, when given, is laid out like `sum` (one entry per pixel of the same `width`-wide
-/// buffer); a pixel it does not cover makes the tile unmeasurable. `counts` is `(n, n_b)`. With
-/// `None` the result is [`tile_measure`]'s, bit for bit.
-#[must_use]
-pub fn tile_measure_with_offset(
-    sum: &[Vec3],
-    half_b: &[Vec3],
-    offset: Option<&[Vec3]>,
-    width: u32,
-    rect: (u32, u32, u32, u32),
-    counts: (u32, u32),
-    scale: f32,
-) -> TileMeasure {
+    let counts = (n, n_b);
     let unmeasurable = TileMeasure {
         max_pixel_error: f32::INFINITY,
         mean_lightness: 0.0,
@@ -156,15 +131,7 @@ pub fn tile_measure_with_offset(
             let (Some(&total), Some(&half)) = (sum.get(index), half_b.get(index)) else {
                 return unmeasurable;
             };
-            let beam = match offset {
-                None => None,
-                Some(values) => match values.get(index) {
-                    Some(&value) => Some(value),
-                    None => return unmeasurable,
-                },
-            };
-            let Some((error, lightness)) =
-                pixel_error_with_offset(total, half, counts, scale, beam)
+            let Some((error, lightness)) = pixel_error(total, half, counts.0, counts.1, scale)
             else {
                 return unmeasurable;
             };
@@ -202,28 +169,10 @@ pub fn live_tile_noises(
     scale: f32,
     metric: NoiseMetric,
 ) -> Vec<f32> {
-    live_tile_noises_with_offset(sum, half_b, None, live, counts, scale, metric)
-}
-
-/// [`live_tile_noises`] with the beam part `offset` inside the metric (beam guide section 12.4).
-///
-/// `offset`, when given, is laid out like `sum` and `half_b` (full-frame buffers). With `None`
-/// every noise is [`live_tile_noises`]'s, bit for bit.
-#[must_use]
-pub fn live_tile_noises_with_offset(
-    sum: &[Vec3],
-    half_b: &[Vec3],
-    offset: Option<&[Vec3]>,
-    live: &LiveTiles,
-    counts: (u32, u32),
-    scale: f32,
-    metric: NoiseMetric,
-) -> Vec<f32> {
     let indices = live.indices();
     let noise_of = |index: u32| {
         let rect = live.tile_rect(index);
-        let measure =
-            tile_measure_with_offset(sum, half_b, offset, live.width(), rect, counts, scale);
+        let measure = tile_measure(sum, half_b, live.width(), rect, counts.0, counts.1, scale);
         tile_noise(&measure, metric)
     };
     // A tile's noise depends on its own pixels alone, so the tiles are measured on several threads
@@ -239,18 +188,17 @@ pub fn live_tile_noises_with_offset(
     let per_thread = indices.len().div_ceil(threads);
     let mut noises = vec![0.0_f32; indices.len()];
     let noise_of = &noise_of;
-    std::thread::scope(|scope| {
-        for (tiles, slots) in indices
+    share_out(
+        indices
             .chunks(per_thread)
             .zip(noises.chunks_mut(per_thread))
-        {
-            scope.spawn(move || {
-                for (slot, &index) in slots.iter_mut().zip(tiles) {
-                    *slot = noise_of(index);
-                }
-            });
-        }
-    });
+            .collect(),
+        |(tiles, slots): (&[u32], &mut [f32])| {
+            for (slot, &index) in slots.iter_mut().zip(tiles) {
+                *slot = noise_of(index);
+            }
+        },
+    );
     noises
 }
 

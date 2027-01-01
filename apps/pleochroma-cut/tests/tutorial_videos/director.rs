@@ -3,30 +3,43 @@
 //! input driver instead: no video).
 //!
 //! The recording is abandoned (no file is written, the old one stays) the moment a step cannot
-//! be shown honestly: a step the recorder cannot drive, a recipe that gave up, a timeout, a
-//! panic, an error toast, private text on screen. `film` then returns the reason.
+//! be shown honestly: a step the recorder cannot drive, a timeout, a panic, an error toast,
+//! private text on screen. `film` then returns the reason.
 
 use crate::{
+    attached::AttachedWindow,
     config::{Config, LOGICAL_SIZE, SCALE, WINDOW_CENTER},
     debug_log,
     debug_rec::DebugRec,
-    pacing, routes,
+    notice_slot::NoticeSlot,
+    pacing,
+    recording_options::recorder_options,
+    routes,
     script_lookup::has_script,
-    scripts::pure_tables::check_guide,
+    scripts::{check_library_rows, pure_tables::check_guide},
+    settle_rules::{SettleMark, SettleNeed, authored_girdle_need, authored_path_entry_need, authored_tier_need},
     stage::StageState,
     support::{
-        Ctx, WindowView, app::pump, library_source::relaunch_with_database_seeded,
-        rough_color_seed, sample_designs,
+        Ctx, WindowView,
+        app::pump,
+        library_designs,
+        library_source::{LibrarySource, relaunch_with_database_seeded},
+        rough_color_seed,
     },
     targets::{self, Resolved, Spot},
 };
-use pleochroma_cut::{GuideModel, LibraryModel, MainWindow};
+use pleochroma_cut::{
+    GuideModel, KeyboardHolder, LibraryModel, MainWindow,
+    harness_kit::said, harness_lessons::film_command::FilmCommand, harness_support,
+};
+use pleochroma_cut_test_support::recording_publish::RecordingStage;
 use pleochroma_editor::guide::{
     CameraFocus, Goal, Guide, GuideCatalog, StartingState, opening_stage, stage_for,
 };
 
 use slint::{ComponentHandle, Model};
 use std::{
+    cell::Cell,
     collections::HashSet,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -35,11 +48,18 @@ use uiprobe::{
     AccessibleRole,
     backend::require_debug_info,
     profile::request_abort,
-    recording::{Recorder, RecorderOptions},
+    recording::{
+        Recorder,
+        pacing::{
+            CAPTION_LINES, CAPTION_WIDTH, cues, glide_duration, plain, reading_time, word_count,
+        },
+    },
     report::Report,
     screenshot,
 };
 
+mod advance;
+mod drag;
 pub mod episode;
 mod health;
 mod verdict_popup;
@@ -52,22 +72,26 @@ const CATALOGUE_GUIDE: &str = "optimizing-deep-solve";
 
 /// What `GuideModel` shows right now.
 #[derive(Clone, Debug, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the GuideModel properties it reads; they are independent flags"
-)]
 pub struct Snap {
     pub open: bool,
     pub id: String,
     pub index: i32,
     pub total: i32,
     pub done: bool,
-    pub busy: bool,
-    pub failed: bool,
-    pub offers_perform: bool,
+    pub perform_button: PerformButton,
     pub manual: bool,
     pub title: String,
     pub target: String,
+}
+
+/// Whether the open step offers a perform button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PerformButton {
+    /// The step has none.
+    #[default]
+    Absent,
+    /// The step offers one.
+    Offered,
 }
 
 impl Snap {
@@ -89,9 +113,11 @@ pub fn snap(ui: &MainWindow) -> Snap {
         index: guide.get_step_index(),
         total: guide.get_total_steps(),
         done: guide.get_step_done(),
-        busy: guide.get_perform_busy(),
-        failed: guide.get_perform_failed(),
-        offers_perform: guide.get_offers_perform(),
+        perform_button: if guide.get_offers_perform() {
+            PerformButton::Offered
+        } else {
+            PerformButton::Absent
+        },
         manual: guide.get_current_is_manual(),
         title: current.title.to_string(),
         target: guide.get_highlight_target().to_string(),
@@ -112,10 +138,16 @@ pub struct Film<'a> {
     pub(crate) stage_state: StageState,
     /// The step (0-based) the recipe or route being filmed belongs to.
     pub(crate) perform_n: usize,
-    /// The secondary window drawn into the video ("help" or "rough planner"), if any.
-    pub(crate) attached_window: Option<&'static str>,
+    /// The secondary window drawn into the video, if any.
+    pub(crate) attached: Option<AttachedWindow>,
     /// The captions of the steps of a design video; `None` while a tutorial is filmed.
     pub(crate) cues: Option<episode::Cues>,
+    /// The launch observation, then the last fully checked setup or step outcome.
+    settled_at: Cell<SettleMark>,
+    /// The special solver readback of the authored step currently being filmed.
+    lesson_settlement: SettleNeed,
+    /// Where the message log was read up to.
+    pub(crate) heard: Cell<usize>,
 }
 
 /// Films tutorial `id` into `<out>/<section>/<nn>-<id>.mp4` (and its `.srt` and `.chapters.txt`).
@@ -123,7 +155,7 @@ pub struct Film<'a> {
 /// # Errors
 ///
 /// Why the recording was abandoned or could not be finished.
-pub fn film(ctx: &mut Ctx<'_>, cfg: &Config, id: &str) -> Result<(), String> {
+pub fn film(ctx: &mut Ctx<'_>, cfg: &Config, id: &str, notices: &NoticeSlot) -> Result<(), String> {
     let catalog = GuideCatalog::new();
     let guide = catalog
         .get(id)
@@ -133,8 +165,11 @@ pub fn film(ctx: &mut Ctx<'_>, cfg: &Config, id: &str) -> Result<(), String> {
     }
     // The tables that route this guide (scripts, commands, events) must agree with the
     // catalogue as it is now; a stale one stops the video before anything is filmed.
-    check_guide(guide).map_err(|reason| format!("harness tables: {reason}"))?;
+    check_guide(guide)
+        .and_then(|()| check_library_rows(id))
+        .map_err(|reason| format!("harness tables: {reason}"))?;
     launch(ctx, cfg, rough_color_seed::wanted(id))?;
+    notices.publish(ctx.app.ui());
     ctx.report.note(cfg.library_line());
     ctx.report.note(cfg.render_line(id));
     let ui = ctx.app.ui().clone_strong();
@@ -145,27 +180,21 @@ pub fn film(ctx: &mut Ctx<'_>, cfg: &Config, id: &str) -> Result<(), String> {
     // A lesson on "the design you have open" gets its design by filmed clicks (see
     // `Film::film_design_setup`). The Adopt Imported Meets lesson starts from such a design too:
     // its first step films replacing it with an imported library design
-    // (`Film::open_imported_library_design`).
+    // (`Film::open_clean_adopting_design`).
     let needs_design = matches!(guide.starting_state, StartingState::RequiresOpenDesign);
     let opening = opening_stage(guide);
     debug_log::start(cfg, id, Some(&ui))?;
-    let options = RecorderOptions {
-        fps: cfg.fps,
-        output: cfg.video_path(id),
-        encode_size: cfg.encode_size(),
-        ..RecorderOptions::default()
-    };
+    let output = cfg.video_path(id);
+    let guard = harness_support::screen_guard(&ui, &cfg.private_words);
     // A debug run films nothing: a plain driver gives the app the same input and mock time, and
     // the debug screenshots come from `debug_log`, so no recorder (and no ffmpeg) is started.
     let rec = if cfg.debug {
-        DebugRec::plain(ui.window(), &options)
+        let options = recorder_options(cfg.fps, output, cfg.encode_size());
+        DebugRec::for_debug_run(ui.window(), &options, guard)
     } else {
-        // The video goes into its section's folder (`crate::numbering`).
-        if let Some(folder) = options.output.parent() {
-            std::fs::create_dir_all(folder)
-                .map_err(|e| format!("create the section folder: {e}"))?;
-        }
-        DebugRec::new(Recorder::start(ui.window(), options)?)
+        let stage = RecordingStage::beside(&output)?;
+        let options = recorder_options(cfg.fps, stage.path().to_owned(), cfg.encode_size());
+        DebugRec::new(Recorder::start(ui.window(), options)?, stage, guard)
     };
     let mut film = Film {
         rec,
@@ -177,12 +206,17 @@ pub fn film(ctx: &mut Ctx<'_>, cfg: &Config, id: &str) -> Result<(), String> {
         noted: HashSet::new(),
         stage_state: StageState::default(),
         perform_n: 0,
-        attached_window: None,
+        attached: None,
         cues: None,
+        settled_at: Cell::new(health::settlement_mark(&ui)),
+        lesson_settlement: SettleNeed::Observe,
+        heard: Cell::new(harness_support::message_mark()),
     };
+    // The first chapter belongs to the first frame, so it is set before anything is filmed.
+    film.rec.chapter("Intro");
     if !needs_design {
         film.stage(&opening, false)?;
-        film.frame(opening.focus, true, true)?;
+        film.frame(opening.focus, true)?;
     }
     film.play(guide, needs_design)
 }
@@ -192,11 +226,11 @@ pub fn film(ctx: &mut Ctx<'_>, cfg: &Config, id: &str) -> Result<(), String> {
 /// With `rough_color_plan` (the Rough Color lessons) a saved plan with a stored rough color is
 /// written into the library before the app starts.
 fn launch(ctx: &mut Ctx<'_>, cfg: &Config, rough_color_plan: bool) -> Result<(), String> {
-    // A video that stopped between Start Queue and Pause Queue must not hold the next one's jobs.
-    pleochroma_cut::harness_support::hold_render_jobs(false);
     match &cfg.library {
-        Some(database) => {
-            relaunch_with_database_seeded(ctx, database, rough_color_plan)?;
+        LibrarySource::Database(database) => {
+            // The reason can name the path of the original.
+            relaunch_with_database_seeded(ctx, database, rough_color_plan)
+                .map_err(|reason| cfg.safe_text(&reason, "the copy of the library"))?;
             let ui = ctx.app.ui().clone_strong();
             let listed = pacing::wait_real(pacing::LIBRARY_LOAD, || {
                 ui.global::<LibraryModel>().get_diagram_list().row_count() > 0
@@ -205,8 +239,8 @@ fn launch(ctx: &mut Ctx<'_>, cfg: &Config, rough_color_plan: bool) -> Result<(),
                 return Err("the library copy lists no design".to_owned());
             }
         }
-        None => {
-            if !ctx.relaunch_with_library_seeded(&sample_designs(), rough_color_plan) {
+        LibrarySource::Fixtures => {
+            if !ctx.relaunch_with_library_seeded(&library_designs(), rough_color_plan) {
                 return Err("the app did not start on the fixture library".to_owned());
             }
         }
@@ -231,47 +265,36 @@ fn check_debug_info(ctx: &Ctx<'_>) -> Result<(), String> {
 }
 
 impl Film<'_> {
-    /// Holds the recording for `duration`, after checking that the toast on screen shows no
-    /// private text (a toast can come and go between two step-end scans).
+    /// Holds the recording for `duration`; the recorder looks at the screen.
     ///
     /// # Errors
     ///
-    /// Private text in the toast, or the recorder's own error.
+    /// Private text on screen, a window that cannot be read, or the recorder's own error.
     pub(crate) fn hold(&mut self, duration: Duration) -> Result<(), String> {
-        if self.ui.get_toast_visible() {
-            let message = self.ui.get_toast_message().to_string();
-            if let Some(word) = self.cfg.private_hit(&message) {
-                return Err(format!("private text in a toast ({word:?}): {message:?}"));
-            }
-        }
         self.rec.hold(duration)
     }
 
     /// The whole tutorial, from the intro to the outro, then the files.
     fn play(mut self, guide: &Guide, needs_design: bool) -> Result<(), String> {
-        self.rec.chapter("Intro");
         self.hold(pacing::INTRO_HOLD)?;
         self.advanced_prelude(&guide.id)?;
         if needs_design {
-            // Deep Solve is dim on a template design (no printed proportions) and on a design with
-            // all tiers pinned: this lesson films loading a catalogue design and adopting a tier.
-            let catalogue = guide.id == CATALOGUE_GUIDE;
-            if catalogue {
+            // Deep Solve is dim on a template design (no printed proportions): this lesson loads
+            // a catalogue design here; its step "Make Deep Solve usable" adopts a tier itself.
+            if guide.id == CATALOGUE_GUIDE {
                 self.film_catalogue_setup()?;
             } else {
                 self.film_design_setup()?;
             }
             let opening = opening_stage(guide);
             self.stage(&opening, false)?;
-            self.frame(opening.focus, true, true)?;
-            if catalogue {
-                self.adopt_for_deep_solve()?;
-            }
+            self.frame(opening.focus, true)?;
         }
         // A solve the setup armed ends before the first step's "before" picture, so that picture
         // is the quiet design and not a solve in progress. (The guide is not open yet: no goal can
         // be met by it.)
-        self.settle_solve_and_render();
+        let setup = self.wait_for_settlement(self.settled_at.get(), SettleNeed::Observe, true)?;
+        self.settled_at.set(setup);
         self.open_and_start(guide)?;
         let shown = snap(self.ui).total;
         let total = usize::try_from(shown)
@@ -329,7 +352,7 @@ impl Film<'_> {
         // Native menu item bounds are popup-local in ElementHandle. Use the
         // real, in-window command palette so both the filmed cursor and click
         // address the same visible control on every backend.
-        self.film_command("help.tutorials")?;
+        self.film_command(FilmCommand::Tutorials)?;
         if !pacing::wait_real(pacing::START_TIMEOUT, || tutorials.get_browser_open()) {
             return Err("Tutorials... command did not open the browser".into());
         }
@@ -369,7 +392,8 @@ impl Film<'_> {
             return Err(format!(
                 "the guide did not open its first step within {} s (toast: {})",
                 pacing::START_TIMEOUT.as_secs(),
-                self.ui.get_toast_message()
+                said::toast(self.ui)
+                    .map_or_else(String::new, |toast| toast.safe(&self.cfg.private_words))
             ));
         }
         self.rec.refresh()?;
@@ -386,15 +410,41 @@ impl Film<'_> {
         total: usize,
         goal: Option<&Goal>,
     ) -> Result<(), String> {
-        let result = self.step_inner(guide, n, total, goal);
-        if result.is_ok() {
-            // The picture after the step shows its finished result: no solve still running, no
-            // empty or half-converged traced view, no camera still moving.
-            self.settle_solve_and_render();
-            self.settle_camera();
+        let label = format!("{} step {}", self.id, n + 1);
+        self.lesson_settlement = authored_girdle_need(guide, n)?;
+        if self.lesson_settlement == SettleNeed::Observe {
+            self.lesson_settlement = authored_tier_need(guide, n)?;
         }
+        if self.lesson_settlement == SettleNeed::Observe {
+            self.lesson_settlement = authored_path_entry_need(guide, n)?;
+        }
+        let before = self.settlement_start();
+        let result = self
+            .step_inner(guide, n, total, goal, before)
+            .and_then(|()| self.finish_step(&label, before))
+            .map_err(|reason| self.explained(reason));
+        self.lesson_settlement = SettleNeed::Observe;
         debug_log::end_step(self.ui, self.cfg, n, &result);
         result
+    }
+
+    /// What follows every step that was carried out, and the checks of its picture.
+    fn finish_step(&self, label: &str, before: SettleMark) -> Result<(), String> {
+        // The first check keeps an error from being reported as a settle wait that ran out.
+        self.health(label)?;
+        let mark = self.wait_for_settlement(before, self.lesson_settlement, true)?;
+        // The second check sees what the solve said.
+        self.health(label)?;
+        self.settled_at.set(mark);
+        Ok(())
+    }
+
+    /// `reason`, with what the app said since the last check. A reason that came from
+    /// [`Self::health`] is not told twice, since the check has moved the mark.
+    fn explained(&self, reason: String) -> String {
+        let shown = said::failed_message(self.heard.get())
+            .map(|message| message.said.safe(&self.cfg.private_words));
+        harness_support::with_message(reason, shown.as_deref())
     }
 
     /// The body of [`Self::step`]; debug mode logs around it.
@@ -404,8 +454,11 @@ impl Film<'_> {
         n: usize,
         total: usize,
         goal: Option<&Goal>,
+        before: SettleMark,
     ) -> Result<(), String> {
         self.hold(pacing::ENTRY_SETTLE)?;
+        // The panel changes its height and place from step to step.
+        self.keep_guide_clear()?;
         let entry = snap(self.ui);
         if !entry.at(n) {
             // The goal held on entry and the "Done" moment already moved on.
@@ -426,7 +479,8 @@ impl Film<'_> {
 
         let wanted_stage = stage_for(guide, n);
         self.stage(&wanted_stage, true)?;
-        self.frame(wanted_stage.focus, false, true)?;
+        self.frame(wanted_stage.focus, false)?;
+        self.keep_guide_clear()?;
 
         let now = snap(self.ui);
         if !now.at(n) {
@@ -456,7 +510,7 @@ impl Film<'_> {
             // The goal already held when the step was shown (the app did it by itself): running
             // its recipe again would be a second activation of the same action.
             debug_log::route("the goal already held when the step was shown; nothing to do");
-            self.show_reading_target(n);
+            self.show_reading_target(n)?;
             self.hold(pacing::RESULT_HOLD)?;
             self.advance_step(n)?;
         } else if self.explicit_script(n)? {
@@ -473,32 +527,36 @@ impl Film<'_> {
             }
         } else if now.manual {
             self.press_next()?;
-        } else if now.offers_perform || step_perform.is_some() {
+        } else if now.perform_button == PerformButton::Offered || step_perform.is_some() {
             self.perform_step(n, step_perform, &label)?;
             // The stone's new size is known only once its solve has landed: fit after that.
-            self.settle_solve_and_render();
-            self.frame(CameraFocus::Keep, false, true)?;
+            self.settle_solve_and_render(before, SettleNeed::Observe)?;
+            self.frame(CameraFocus::Keep, false)?;
         } else {
             self.without_recipe(n, goal, &label)?;
-            self.settle_solve_and_render();
-            self.frame(CameraFocus::Keep, false, true)?;
+            self.settle_solve_and_render(before, SettleNeed::Observe)?;
+            self.frame(CameraFocus::Keep, false)?;
         }
-        self.verify_advanced(n, total)?;
-        self.health(&label)
+        self.verify_advanced(n, total)
     }
 
     /// A reading step whose goal the app met by itself still has to show what it asks the viewer
     /// to read: scrolls the control into view as a learner would. A failure to scroll is only a
     /// note, as the step itself needs nothing from it.
-    fn show_reading_target(&mut self, n: usize) {
+    ///
+    /// # Errors
+    ///
+    /// The solve the group waits for did not land.
+    fn show_reading_target(&mut self, n: usize) -> Result<(), String> {
         // Solve and read again: the Proportions group lies below the Preform tab's sliders.
         if self.id == "solving-preform" && n == 3 {
             // The solve has to land first: the group reads dashes until then.
-            self.settle_solve_and_render();
+            self.settle_solve_and_render(self.settled_at.get(), SettleNeed::Observe)?;
             if let Err(why) = self.scroll_inspector(-3000.0) {
                 debug_log::route(&format!("no scroll down to the Proportions group: {why}"));
             }
         }
+        Ok(())
     }
 
     /// The chapter, the caption cues and the reading hold of step `n`.
@@ -520,9 +578,9 @@ impl Film<'_> {
             body.push(format!("Look for: {}", current.check));
         }
         let title = current.title.to_string();
-        self.rec.chapter(&pacing::plain(&title));
-        let cues = pacing::cues(&title, &body);
-        let reading = pacing::reading_time(pacing::word_count(&title, &body));
+        self.rec.chapter(&plain(&title));
+        let cues = cues(&title, &body, CAPTION_WIDTH, CAPTION_LINES);
+        let reading = reading_time(word_count(&title, &body));
         let count = u32::try_from(cues.len().max(1)).unwrap_or(1);
         let each = debug_log::reading_hold(self.cfg, reading / count);
         for cue in &cues {
@@ -535,40 +593,44 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Glides the cursor to the control the step is about and rests there. An unknown target
-    /// is a note, and a target not on screen after staging is a finding.
+    /// Glides the cursor to the control the step is about and rests there. A target without a
+    /// row, or not on screen after staging, ends the video.
     fn point_at(&mut self, target: &str) -> Result<(), String> {
         if target == "verdict_badge" {
             // The badge appears (or stops being dimmed) only once a worker thread has worked the
             // verdict out; mock time alone does not give it that time.
             self.settle_verdict();
         }
-        let mut resolved = targets::resolve(&self.view(), target);
+        let mut resolved = targets::resolve(self.ui, &self.view(), target);
         // Below the fold of a scrolled panel, or in a menu or a card that is folded away: bring it
         // into view as a user would, then ask again.
         let revealed =
-            matches!(resolved, Resolved::NotOnScreen) && self.film_reveal_target(target)?;
+            matches!(resolved, Resolved::NotOnScreen(_)) && self.film_reveal_target(target)?;
         if revealed {
-            resolved = targets::resolve(&self.view(), target);
+            resolved = targets::resolve(self.ui, &self.view(), target);
         }
         match resolved {
             Resolved::Found(spot) => {
-                self.glide_to(spot.center())?;
-                self.hold(pacing::TARGET_HOLD)?;
+                if self.covered(spot.center()) {
+                    self.note_once(
+                        target,
+                        format!("target {target:?} lies under the attached window; the cursor stays"),
+                    );
+                } else {
+                    self.glide_to(spot.center())?;
+                    self.hold(pacing::TARGET_HOLD)?;
+                }
                 if revealed {
                     self.film_conceal_target(target)?;
                 }
                 Ok(())
             }
-            Resolved::Unmapped => {
-                self.note_once(
-                    target,
-                    format!("target {target:?} has no entry in targets.rs; the cursor stays"),
-                );
-                Ok(())
-            }
-            Resolved::NotOnScreen => Err(format!(
-                "video-stage: target {target:?} was not found on screen after staging"
+            Resolved::Unmapped => Err(format!(
+                "target {target:?} has no entry in harness_lessons/targets.rs"
+            )),
+            Resolved::NotOnScreen(files) => Err(format!(
+                "video-stage: target {target:?} was not found on screen after staging (outline drawn in {})",
+                files.join(", ")
             )),
         }
     }
@@ -576,41 +638,24 @@ impl Film<'_> {
     /// Glides the cursor to `to`, taking longer for a longer way.
     pub(crate) fn glide_to(&mut self, to: (f32, f32)) -> Result<(), String> {
         let distance = (to.0 - self.cursor.0).hypot(to.1 - self.cursor.1);
-        self.rec.move_to(to, pacing::glide(distance))?;
+        self.rec.move_to(to, glide_duration(distance))?;
         self.cursor = to;
         Ok(())
     }
 
-    /// Advances a manual step with the `GuidePanel`'s own Next or Finish button and verifies one
-    /// index change (or guide closure on the final step).
-    fn press_next(&mut self) -> Result<(), String> {
-        debug_log::route("press the Next or Finish button of the guide panel");
-        let before = snap(self.ui);
-        if !before.open || !before.manual {
-            return Err(format!(
-                "manual advance requested outside a manual step: guide={:?}, index={}, title={:?}, manual={}",
-                before.id, before.index, before.title, before.manual
-            ));
-        }
-        // The explanation appears when the anchor is removed; leave it visible during that
-        // step's reading hold, then clear it before the guide moves to controls underneath.
-        self.film_dismiss_anchor_explainer()?;
-        self.close_verdict_reading_popup(&before)?;
+    /// The enabled Next or Finish buttons of the guide panel that are on screen.
+    fn next_button(&self) -> Vec<Spot> {
         let view = self.view();
-        let panel = view
+        let Some(panel) = view
             .root
             .query_descendants()
             .match_inherits("GuidePanel")
             .find_first()
-            .ok_or_else(|| {
-                format!(
-                    "{} step {}: GuidePanel is not visible",
-                    before.id,
-                    before.index + 1
-                )
-            })?;
+        else {
+            return Vec::new();
+        };
         let labels = ["Next", "Finish"];
-        let buttons: Vec<Spot> = panel
+        panel
             .query_descendants()
             .match_accessible_role(AccessibleRole::Button)
             .find_all()
@@ -623,191 +668,65 @@ impl Film<'_> {
             })
             .map(|element| Spot::of(&element))
             .filter(|spot| spot.usable(view.size))
-            .collect();
-        if buttons.len() != 1 {
+            .collect()
+    }
+
+    /// Advances a manual step with one press of the `GuidePanel`'s own Next or Finish button and
+    /// verifies one index change (or guide closure on the final step).
+    fn press_next(&mut self) -> Result<(), String> {
+        debug_log::route("press the Next or Finish button of the guide panel");
+        let before = snap(self.ui);
+        if !before.open || !before.manual {
             return Err(format!(
-                "{} step {} {:?}: expected one enabled GuidePanel Next/Finish button, found {}; waiting={:?}",
+                "manual advance requested outside a manual step: guide={:?}, index={}, title={:?}, manual={}",
+                before.id, before.index, before.title, before.manual
+            ));
+        }
+        // The explanation appears when the anchor is removed; leave it visible during that
+        // step's reading hold, then clear it before the guide moves to controls underneath.
+        self.film_dismiss_anchor_explainer()?;
+        self.close_reading_popup(&before)?;
+        let ui = self.ui;
+        // A popup that is still closing would swallow the press.
+        if !pacing::wait_real(Duration::from_secs(2), || {
+            harness_support::keyboard_holder(ui.window()) != KeyboardHolder::Popup
+        }) {
+            return Err(format!(
+                "{} step {}: a menu is still open over the guide panel",
+                before.id,
+                before.index + 1
+            ));
+        }
+        let found = self.next_button().len();
+        if found != 1 {
+            return Err(format!(
+                "{} step {} {:?}: expected one enabled GuidePanel Next/Finish button, found {found}; waiting={:?}",
                 before.id,
                 before.index + 1,
                 before.title,
-                buttons.len(),
                 self.ui.global::<GuideModel>().get_current().waiting
             ));
         }
         let expected = before.index + 1;
         let final_step = expected >= before.total;
-        let mut clicks = 0;
-        loop {
-            clicks += 1;
-            self.click_and_invoke(&buttons[0])?;
-            pump(30);
-            self.hold(pacing::AFTER_NEXT_HOLD)?;
-            let ui = self.ui;
-            let moved = pacing::wait_real(pacing::STEP_TIMEOUT, || {
-                let current = snap(ui);
-                (current.open && current.index == expected) || (final_step && !current.open)
-            });
-            if moved {
-                return Ok(());
-            }
-            // A click can be eaten by a popup that was still closing; when the guide is still
-            // on the same step, close any reading popup again and click once more.
-            let after = snap(self.ui);
-            if clicks >= 2 || !after.open || after.index != before.index {
-                return Err(format!(
-                    "{} step {} {:?}: GuidePanel advance did not move exactly once after {clicks} click(s); {}",
-                    before.id,
-                    before.index + 1,
-                    before.title,
-                    self.guide_state_line()
-                ));
-            }
-            self.close_verdict_reading_popup(&before)?;
+        self.click_aimed("the Next button", |film| {
+            film.next_button().first().map(Spot::center)
+        })?;
+        pump(30);
+        self.hold(pacing::AFTER_NEXT_HOLD)?;
+        if pacing::wait_real(pacing::STEP_TIMEOUT, || {
+            let current = snap(ui);
+            (current.open && current.index == expected) || (final_step && !current.open)
+        }) {
+            return Ok(());
         }
-    }
-
-    /// Lets the guide move on from step `n` by itself (the "Done" moment); where it stays and
-    /// the Next button is the way on, presses it.
-    pub(crate) fn advance_step(&mut self, n: usize) -> Result<(), String> {
-        self.film_completed_step_result(n)?;
-        self.film_dismiss_anchor_explainer()?;
-        self.ui.global::<GuideModel>().set_presentation_hold(false);
-        let result = self.advance_released_step(n);
-        self.ui.global::<GuideModel>().set_presentation_hold(true);
-        result
-    }
-
-    fn advance_released_step(&mut self, n: usize) -> Result<(), String> {
-        let mut waited = Duration::ZERO;
-        while waited < pacing::ADVANCE_LIMIT {
-            if !snap(self.ui).at(n) {
-                return Ok(());
-            }
-            self.hold(pacing::WAIT_STEP)?;
-            waited += pacing::WAIT_STEP;
-        }
-        let s = snap(self.ui);
-        if !s.at(n) {
-            Ok(())
-        } else if s.manual {
-            self.press_next()
-        } else {
-            Err("the step is done but the guide did not move on".to_owned())
-        }
-    }
-
-    /// A step with no recipe: what it asks for is done by the route a learner takes, where the
-    /// recorder can show that route; otherwise the video is abandoned.
-    fn without_recipe(&mut self, n: usize, goal: Option<&Goal>, label: &str) -> Result<(), String> {
-        let Some(goal) = goal else {
-            return Err(format!("{label}: GAP, no goal information"));
-        };
-        if matches!(goal, Goal::YieldApplied) {
-            return Err(format!(
-                "{label}: YieldApplied needs an authored script with its value"
-            ));
-        } else if routes::event_only(goal) {
-            let events: Vec<String> = goal.events().into_iter().map(str::to_owned).collect();
-            for name in &events {
-                self.drive_event(n, name)?;
-            }
-        } else if let Goal::All(goals) = goal {
-            let mut events = Vec::new();
-            for sub_goal in goals {
-                match sub_goal {
-                    Goal::Event(name) => events.push(name.as_str()),
-                    Goal::SolvedClosed => {
-                        self.film_command(pleochroma_editor::guide::CMD_SOLVE)?;
-                    }
-                    Goal::ViewMode(mode) => {
-                        self.film_view_mode(*mode)?;
-                    }
-                    Goal::InspectorTab(tab) => {
-                        self.film_inspector_tab(*tab)?;
-                    }
-                    Goal::Material(mat) => {
-                        self.film_material(mat)?;
-                    }
-                    _ => {
-                        return Err(format!(
-                            "{label}: composite member {} requires an authored script",
-                            routes::goal_kind(sub_goal)
-                        ));
-                    }
-                }
-            }
-            for name in &events {
-                self.drive_event(n, name)?;
-            }
-        } else {
-            return Err(format!(
-                "{label}: GAP, goal {} has no recipe and cannot be driven",
-                routes::goal_kind(goal)
-            ));
-        }
-        if !self.wait_done(n, pacing::STEP_TIMEOUT.min(Duration::from_secs(5)))? {
-            return Err(format!(
-                "{label}: the goal was not met after the step's route; waiting={:?}",
-                self.ui.global::<GuideModel>().get_current().waiting
-            ));
-        }
-        self.advance_step(n)
-    }
-
-    /// Holds in small steps until step `n` is done or left; whether it was.
-    pub(crate) fn wait_done(&mut self, n: usize, limit: Duration) -> Result<bool, String> {
-        // Without a recorder a hold takes no real time, but files are written and solves finish
-        // on worker threads in real time: wait in real time then.
-        if self.rec.is_plain() {
-            let ui = self.ui;
-            return Ok(pacing::wait_real(limit, || {
-                let s = snap(ui);
-                !s.at(n) || s.done
-            }));
-        }
-        let mut waited = Duration::ZERO;
-        loop {
-            let s = snap(self.ui);
-            if !s.at(n) || s.done {
-                return Ok(true);
-            }
-            if waited >= limit {
-                return Ok(false);
-            }
-            self.hold(pacing::WAIT_STEP)?;
-            waited += pacing::WAIT_STEP;
-        }
-    }
-
-    /// After step `n` was finished: the guide is at step `n + 1`, or closed after the last step.
-    fn verify_advanced(&mut self, n: usize, total: usize) -> Result<(), String> {
-        if self.rec.is_plain() {
-            let ui = self.ui;
-            // As in `wait_done`: real time for the app's worker threads.
-            let _ = pacing::wait_real(pacing::ADVANCE_LIMIT, || {
-                let s = snap(ui);
-                if n + 1 < total { s.at(n + 1) } else { !s.open }
-            });
-        }
-        let mut waited = Duration::ZERO;
-        loop {
-            let s = snap(self.ui);
-            let advanced = if n + 1 < total { s.at(n + 1) } else { !s.open };
-            if advanced {
-                return Ok(());
-            }
-            if waited >= pacing::ADVANCE_LIMIT {
-                return Err(format!(
-                    "after step {} the guide shows open={} step_index={}; {}",
-                    n + 1,
-                    s.open,
-                    s.index,
-                    self.guide_state_line()
-                ));
-            }
-            self.hold(pacing::WAIT_STEP)?;
-            waited += pacing::WAIT_STEP;
-        }
+        Err(format!(
+            "{} step {} {:?}: one press of Next did not move the guide on; {}",
+            before.id,
+            before.index + 1,
+            before.title,
+            self.guide_state_line()
+        ))
     }
 
     /// The main window as a queryable view.

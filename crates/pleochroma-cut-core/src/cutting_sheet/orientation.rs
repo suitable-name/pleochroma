@@ -80,7 +80,7 @@ impl SheetRuleCheck {
             // must not print as "15 off", which would read as exactly on the rule.
             format!(
                 "{:.0}\u{b0} off",
-                (self.deviation_deg - 1e-6).ceil().max(0.0)
+                (self.deviation_deg - 1e-9).ceil().max(0.0)
             )
         };
         format!(
@@ -102,6 +102,8 @@ pub struct SheetOrientation {
     pub azimuth_index: Option<f64>,
     /// The design's index gear, teeth.
     pub gear_teeth: u32,
+    /// The design's index gear reference, in teeth.
+    gear_index_offset: f64,
     /// The check against the orientation rule, when the material has one.
     pub rule: Option<SheetRuleCheck>,
     /// The Reason of an override, as the cutter wrote it; `None` for no override.
@@ -164,10 +166,10 @@ pub fn biaxial_axes_text(material: &GemMaterial) -> Option<String> {
 
 impl SheetOrientation {
     /// The index of the azimuth `azimuth_deg` on a gear of `teeth` with `reference` (teeth), in
-    /// `[0, teeth)`. `None` for a gear without teeth.
+    /// `[0, teeth)`. `None` for a gear without teeth or a non-finite azimuth or reference.
     #[must_use]
     pub fn index_of_azimuth(azimuth_deg: f64, teeth: u32, reference: f64) -> Option<f64> {
-        if teeth == 0 {
+        if teeth == 0 || !azimuth_deg.is_finite() || !reference.is_finite() {
             return None;
         }
         let teeth = f64::from(teeth);
@@ -190,10 +192,23 @@ impl SheetOrientation {
             biaxial,
             azimuth_index,
             gear_teeth: teeth,
+            gear_index_offset: reference,
             rule: None,
             reason: None,
             optic_angle_deg: None,
         }
+    }
+
+    /// The gear's index-zero azimuth in model-frame degrees, in `[0, 360)`.
+    /// `None` for a gear without teeth or a non-finite reference.
+    #[must_use]
+    pub fn index_zero_azimuth_deg(&self) -> Option<f64> {
+        if self.gear_teeth == 0 || !self.gear_index_offset.is_finite() {
+            return None;
+        }
+        let teeth = f64::from(self.gear_teeth);
+        let offset = self.gear_index_offset.rem_euclid(teeth);
+        Some((offset / teeth * 360.0).rem_euclid(360.0))
     }
 
     /// This block with the optic-axis angle of `material` (no change for a uniaxial material,
@@ -213,11 +228,8 @@ impl SheetOrientation {
     pub fn optic_axes(&self) -> Option<[DVec3; 2]> {
         let angle = self.optic_angle_deg?;
         let gamma = self.orientation.axis.direction();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a turn in degrees; the frame helper works in f32"
-        )]
-        let turn = self.orientation.second_turn_deg.unwrap_or(0.0) as f32;
+        // A turn in degrees; the frame helper works in f32.
+        let turn = pleochroma::cast::f64_to_f32(self.orientation.second_turn_deg.unwrap_or(0.0));
         let alpha = alpha_axis_from_turn(gamma.as_vec3(), turn).as_dvec3();
         let (sin, cos) = angle.to_radians().sin_cos();
         Some([gamma * cos + alpha * sin, gamma * cos - alpha * sin])
@@ -411,7 +423,7 @@ impl Design {
                 orientation,
                 material.biaxial_delta_beta_alpha.is_some(),
                 self.meta.gear_teeth_abs(),
-                self.meta.gear_reference_angle,
+                self.meta.gear_index_offset,
             )
             .with_rule(rule)
             .with_reason(reason)
@@ -468,6 +480,31 @@ mod tests {
         // Before index 0 wraps around the wheel.
         assert_eq!(index(0.0, 4.0), Some(92.0));
         assert_eq!(SheetOrientation::index_of_azimuth(90.0, 0, 0.0), None);
+        assert_eq!(index(90.0, f64::NAN), None);
+        assert_eq!(index(f64::INFINITY, 0.0), None);
+    }
+
+    #[test]
+    fn a_through_table_axis_keeps_the_designs_gear_reference() {
+        let mut design = design_with("Sapphire", axis_on(0.0, 90.0, None));
+        design.meta.gear_index_offset = 100.5;
+        let block = design.sheet_orientation(&[]).expect("an anisotropic stone");
+
+        assert_eq!(block.azimuth_index, None);
+        assert_eq!(block.index_zero_azimuth_deg(), Some(16.875));
+    }
+
+    #[test]
+    fn index_zero_azimuth_requires_a_gear_with_a_finite_reference() {
+        let azimuth = |teeth, reference| {
+            let orientation = CrystalOrientation::from_angles(0.0, 0.0, None);
+            SheetOrientation::new(orientation, false, teeth, reference).index_zero_azimuth_deg()
+        };
+
+        assert_eq!(azimuth(0, 4.0), None);
+        for reference in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(azimuth(96, reference), None);
+        }
     }
 
     #[test]
@@ -506,6 +543,33 @@ mod tests {
         );
     }
 
+    /// A stone off the rule by a hair more than the tolerance never reads as "15 off"
+    /// against "within 15" (which would say it is exactly on the rule).
+    #[test]
+    fn a_deviation_just_past_the_tolerance_never_prints_as_the_tolerance() {
+        let check = |deviation_deg: f64| SheetRuleCheck {
+            rule_name: "Table Across".to_owned(),
+            source: "plan".to_owned(),
+            tolerance_deg: 15.0,
+            deviation_deg,
+            followed: deviation_deg <= 15.0 + 1e-9,
+        };
+        assert!(
+            check(15.4)
+                .text()
+                .ends_with("within 15\u{b0}): 16\u{b0} off")
+        );
+        assert!(
+            check(15.000_000_5)
+                .text()
+                .ends_with("within 15\u{b0}): 16\u{b0} off")
+        );
+        assert!(check(40.0).text().ends_with("40\u{b0} off"));
+        assert!(check(15.0).text().ends_with("followed"));
+    }
+
+    /// A biaxial stone's sentence names the gamma direction, not the c-axis, and
+    /// index 0 is written as the tooth count.
     #[test]
     fn a_turned_tanzanite_names_its_second_axis() {
         let design = design_with("Tanzanite", axis_on(90.0, 0.0, Some(37.0)));

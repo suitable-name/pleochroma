@@ -1,7 +1,7 @@
 //! Inference settings: the rollout length, the step limit, the line search, the stall rule and
 //! the fidelity of the report.
 
-use crate::env::DEFAULT_LINE_SEARCH;
+use crate::env::{DEFAULT_LINE_SEARCH, policy_scale_attempt_limit};
 use pleochroma::optics::raytracer::LightingPreset;
 use pleochroma_cut_core::{ObjectiveFidelity, ShapeTarget};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,8 +22,8 @@ pub const DEFAULT_STALL_STEPS: usize = 8;
 /// with; the environments reject a zero step count and a non-positive or non-finite step limit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InferenceConfig {
-    /// Policy steps in the run (at least 1). Each step costs between one and
-    /// `line_search.len()` candidate evaluations at [`Self::rollout_fidelity`].
+    /// Maximum policy steps in the run (at least 1). A step can finish without
+    /// scoring a candidate when its proposals are refused or unchanged.
     pub steps: usize,
     /// Largest angle change per step, degrees (finite, positive).
     pub max_step_deg: f64,
@@ -42,13 +42,12 @@ pub struct InferenceConfig {
     /// first scale of it that improves the stone. Default [`DEFAULT_LINE_SEARCH`] (`1`, `1/2`,
     /// `1/4`), the scales the networks are trained with. A scale that is not finite and
     /// positive is skipped, and a list with no usable scale means `[1.0]` (the environment's
-    /// rule). A rejected step spends every scale, so the cost of a run is at most
-    /// `steps * line_search.len()` evaluations.
+    /// rule). The number of usable scales, with a minimum budget of one, bounds
+    /// the scored candidates per step. The search stops at the first acceptance.
     pub line_search: Vec<f64>,
-    /// The run ends after this many consecutive steps without an accepted candidate (the
-    /// design did not change); `0` never stops early. Default [`DEFAULT_STALL_STEPS`]. The policy
-    /// is deterministic and the design only changes on an accepted candidate, so a long run of
-    /// refused steps repeats itself and would only burn evaluations.
+    /// Stop after this many consecutive rejected steps. `0` disables the cutoff.
+    /// This heuristic bounds deployment work but can prevent a later improvement:
+    /// episode progress can change the next proposal while the retained design stays fixed.
     pub stall_steps: usize,
     /// Lighting preset used for rollout and endpoint scores.
     pub lighting: LightingPreset,
@@ -89,6 +88,14 @@ impl InferenceConfig {
             only_tiers: None,
             angle_bounds: BTreeMap::new(),
         }
+    }
+
+    /// Upper bound on candidate scorer calls during rollout, excluding endpoint rescoring.
+    /// Counts only finite positive scales, with one unit-scale attempt if none are usable.
+    /// A zero step budget yields zero.
+    #[must_use]
+    pub fn candidate_evaluation_limit(&self) -> u128 {
+        (self.steps as u128) * (policy_scale_attempt_limit(&self.line_search) as u128)
     }
 
     /// This configuration with another step count.
@@ -138,6 +145,22 @@ impl Default for InferenceConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_evaluation_limit_counts_usable_scales_and_widens_before_multiplying() {
+        let config = InferenceConfig::optimizer().with_steps(7);
+        for scales in [&[][..], &[0.0, -0.5, f64::NAN, f64::INFINITY]] {
+            let config = config.clone().with_line_search(scales);
+            assert_eq!(config.candidate_evaluation_limit(), 7);
+            assert_eq!(config.with_steps(0).candidate_evaluation_limit(), 0);
+        }
+        let mixed = config.with_line_search(&[1.0, -0.5, 0.25, f64::NAN]);
+        assert_eq!(mixed.candidate_evaluation_limit(), 14);
+        assert_eq!(
+            mixed.with_steps(usize::MAX).candidate_evaluation_limit(),
+            (usize::MAX as u128) * 2,
+        );
+    }
 
     #[test]
     fn defaults_match_the_environments() {

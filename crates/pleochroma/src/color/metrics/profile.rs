@@ -1,21 +1,29 @@
-//! Angular-profile sweeps built on [`super::evaluate::evaluate_gem_optical_metrics`]:
-//! the fixed-azimuth elevation sweep ([`evaluate_angular_profile_at_azimuth`],
-//! [`evaluate_angular_profile`]) and the full `-90..=90°` tilt-away-from-table-up
-//! sweep ([`evaluate_full_axis_profile_at_azimuth`]).
+//! Optical profiles over camera angle.
+//!
+//! [`evaluate_angular_profile_at_azimuth`] measures 19 elevations under the supplied
+//! environment. [`evaluate_full_axis_profile_at_azimuth`] measures 181 tilts under the
+//! grading standard.
 
 use super::{
+    evaluate::MetricsWanted,
     finished::FinishedStone,
-    pose_batch::{AxisCurves, run_poses, sweep_axes, sweep_axes_gated},
+    ledger::{Head, Sky, metric_sky},
+    model::FACE_GRID,
+    pose_batch::{RATING_POSE, UNSAMPLED, WorkerSpawnError, display_curves, display_values},
+    pose_figures::evaluate_pose_figures_prepared,
     prepared::PreparedEval,
-    types::PROFILE_ANGLES_DEG,
+    stone_arena::StoneArena,
+    sweep::{axis_readings, axis_readings_stepped},
+    types::{ObservedOpticalMetrics, PROFILE_ANGLES_DEG},
 };
 use crate::{
     geometry::{plane::GpuFacetPlane, tool::StoneGeometry},
+    observation::Observation,
     optics::{materials::GemMaterial, raytracer::EnvironmentSource},
 };
 
 /// Camera azimuths the Tilt Performance dialog sweeps a full tilt-elevation profile at,
-/// in degrees -- see [`evaluate_angular_profile_at_azimuth`].
+/// in degrees.
 ///
 /// `0.0` looks straight down whatever direction `RenderContext::yaw == 0.0` frames (for
 /// an elongated outline -- marquise, emerald cut, pear -- conventionally the table's
@@ -25,14 +33,12 @@ use crate::{
 /// windows very differently, information a single azimuth-0 sweep hides.
 pub const PROFILE_AZIMUTHS_DEG: [f32; 4] = [0.0, 45.0, 90.0, 135.0];
 
-/// Calculates a 19-point angular profile of (Brilliance %, Extinction %, Windowing %)
-/// at an explicit camera azimuth.
+/// Measures Brilliance, Extinction and Windowing as three arrays of 19 values, in percent.
 ///
-/// Sampled over `PoV` tilt elevation in exact 5° steps
-/// (see [`PROFILE_ANGLES_DEG`]). `cam_yaw` is in radians, matching
-/// `evaluate_gem_optical_metrics`'s own convention -- see [`PROFILE_AZIMUTHS_DEG`] for
-/// the four-azimuth convention the Tilt Performance dialog's axis switcher uses.
-/// [`evaluate_angular_profile`] is just this function called at `cam_yaw: 0.0`.
+/// The samples follow [`PROFILE_ANGLES_DEG`] in ascending camera elevation. `cam_yaw` is in
+/// radians. Entry 18 is the canonical table-up pose at yaw 0 for every azimuth. Each pose
+/// uses the sky and head of `environment` on the face grid. An environment that gives white
+/// paper no light yields the neutral placeholders and traces no poses.
 #[must_use]
 pub fn evaluate_angular_profile_at_azimuth(
     planes: &[GpuFacetPlane],
@@ -48,11 +54,7 @@ pub fn evaluate_angular_profile_at_azimuth(
     )
 }
 
-/// [`evaluate_angular_profile_at_azimuth`] for a stone with tools; bit-identical to it
-/// when `geom.tools` is empty.
-///
-/// Every facet is polished; [`evaluate_angular_profile_at_azimuth_finished`] takes the
-/// finishes too.
+/// [`evaluate_angular_profile_at_azimuth`] with tools and polished facets.
 #[must_use]
 pub fn evaluate_angular_profile_at_azimuth_geom(
     geom: StoneGeometry<'_>,
@@ -68,12 +70,7 @@ pub fn evaluate_angular_profile_at_azimuth_geom(
     )
 }
 
-/// [`evaluate_angular_profile_at_azimuth_geom`] for a stone with facet finishes.
-///
-/// A frosted facet scatters light diffusely, the way the render tracer's frosted bounce does,
-/// so the curves of a frosted design differ from its polished ones. With no frosted facet in
-/// `stone.finishes` (including an empty list) this IS the polished profile, bit for bit; a
-/// frosted stone's curves are reproducible Monte Carlo estimates.
+/// [`evaluate_angular_profile_at_azimuth_geom`] with the stone's facet finishes.
 #[must_use]
 pub fn evaluate_angular_profile_at_azimuth_finished(
     stone: FinishedStone<'_>,
@@ -81,26 +78,15 @@ pub fn evaluate_angular_profile_at_azimuth_finished(
     cam_yaw: f32,
     environment: EnvironmentSource<'_>,
 ) -> ([f32; 19], [f32; 19], [f32; 19]) {
-    sample_elevation_sweep(
-        stone,
-        material,
-        cam_yaw,
-        &PROFILE_ANGLES_DEG,
-        environment,
-        None,
-    )
-    // Without a `step` hook the sweep is never stopped, so this is always `Some`; the
-    // all-placeholder curves keep the function total without a panic path.
-    .unwrap_or(([0.0; 19], [0.0; 19], [0.0; 19]))
+    sample_elevation_sweep(stone, material, cam_yaw, environment, &mut || true)
+        .unwrap_or_else(|| display_values(UNSAMPLED).map(|value| [value; 19]).into())
 }
 
-/// [`evaluate_angular_profile_at_azimuth_geom`] with a hook before every pose.
+/// [`evaluate_angular_profile_at_azimuth_geom`] with a hook before each of the 19 poses.
 ///
-/// `step` is called before each of the 19 pose evaluations, in order, and can stop the
-/// sweep by answering `false` (then `None`, nothing further is evaluated). The live
-/// metrics worker uses it to abandon a profile whose inputs were superseded; with a `step`
-/// that always answers `true` the result is bit-identical to the plain function's (same
-/// per-pose evaluations, same order). `cam_yaw` is in radians, as there.
+/// The hook is called in elevation order, including for unavailable poses. The first
+/// `false` ends the profile with `None` before that pose is traced. A hook that always
+/// returns `true` gives the same readings as the unstepped profile.
 #[must_use]
 pub fn evaluate_angular_profile_at_azimuth_geom_stepped(
     geom: StoneGeometry<'_>,
@@ -118,10 +104,7 @@ pub fn evaluate_angular_profile_at_azimuth_geom_stepped(
     )
 }
 
-/// [`evaluate_angular_profile_at_azimuth_geom_stepped`] for a stone with facet finishes.
-///
-/// The hook rules are those there; the curves are
-/// [`evaluate_angular_profile_at_azimuth_finished`]'s.
+/// [`evaluate_angular_profile_at_azimuth_geom_stepped`] with the stone's facet finishes.
 #[must_use]
 pub fn evaluate_angular_profile_at_azimuth_finished_stepped(
     stone: FinishedStone<'_>,
@@ -130,67 +113,138 @@ pub fn evaluate_angular_profile_at_azimuth_finished_stepped(
     environment: EnvironmentSource<'_>,
     step: &mut dyn FnMut() -> bool,
 ) -> Option<([f32; 19], [f32; 19], [f32; 19])> {
-    sample_elevation_sweep(
-        stone,
+    sample_elevation_sweep(stone, material, cam_yaw, environment, step)
+}
+
+/// [`evaluate_angular_profile_at_azimuth`] at camera yaw 0.
+#[must_use]
+pub fn evaluate_angular_profile(
+    planes: &[GpuFacetPlane],
+    material: &GemMaterial,
+    environment: EnvironmentSource<'_>,
+) -> ([f32; 19], [f32; 19], [f32; 19]) {
+    evaluate_angular_profile_at_azimuth(planes, material, 0.0, environment)
+}
+
+/// [`evaluate_angular_profile`] with tools and polished facets.
+#[must_use]
+pub fn evaluate_angular_profile_geom(
+    geom: StoneGeometry<'_>,
+    material: &GemMaterial,
+    environment: EnvironmentSource<'_>,
+) -> ([f32; 19], [f32; 19], [f32; 19]) {
+    evaluate_angular_profile_finished(FinishedStone::polished(geom), material, environment)
+}
+
+/// [`evaluate_angular_profile_geom`] with the stone's facet finishes.
+#[must_use]
+pub fn evaluate_angular_profile_finished(
+    stone: FinishedStone<'_>,
+    material: &GemMaterial,
+    environment: EnvironmentSource<'_>,
+) -> ([f32; 19], [f32; 19], [f32; 19]) {
+    evaluate_angular_profile_at_azimuth_finished(stone, material, 0.0, environment)
+}
+
+/// [`evaluate_angular_profile_geom`] with the per-pose hook of
+/// [`evaluate_angular_profile_at_azimuth_geom_stepped`].
+#[must_use]
+pub fn evaluate_angular_profile_geom_stepped(
+    geom: StoneGeometry<'_>,
+    material: &GemMaterial,
+    environment: EnvironmentSource<'_>,
+    step: &mut dyn FnMut() -> bool,
+) -> Option<([f32; 19], [f32; 19], [f32; 19])> {
+    evaluate_angular_profile_finished_stepped(
+        FinishedStone::polished(geom),
         material,
-        cam_yaw,
-        &PROFILE_ANGLES_DEG,
         environment,
-        Some(step),
+        step,
     )
 }
 
-/// The per-angle sampling loop behind [`evaluate_angular_profile_at_azimuth`] (called with
-/// `&PROFILE_ANGLES_DEG`, 19 points / 5° steps). Reads only brilliance, extinction and
-/// windowing, so it runs the Fire-less pass (bit-identical for those three) on one prepared
-/// stone. Serial on purpose: 19 poses are too few to repay the cost of spawning threads.
-/// Const-generic over `N` so one body serves any grid without a `Vec` allocation per sweep.
-///
-/// With `step: Some(..)` the hook is asked before each pose and the first `false` returns
-/// `None`; with `None` every pose runs and the result is always `Some`. Both modes call
-/// the same per-pose evaluation in the same order, so the curves are bit-identical.
-fn sample_elevation_sweep<const N: usize>(
+/// [`evaluate_angular_profile_geom_stepped`] with the stone's facet finishes.
+#[must_use]
+pub fn evaluate_angular_profile_finished_stepped(
+    stone: FinishedStone<'_>,
+    material: &GemMaterial,
+    environment: EnvironmentSource<'_>,
+    step: &mut dyn FnMut() -> bool,
+) -> Option<([f32; 19], [f32; 19], [f32; 19])> {
+    evaluate_angular_profile_at_azimuth_finished_stepped(stone, material, 0.0, environment, step)
+}
+
+/// The 19 poses of an elevation profile, evaluated as they are taken in elevation order.
+fn angular_profile_figures_prepared<'a>(
+    stone: StoneArena<'a>,
+    eval: &'a PreparedEval<'_>,
+    cam_yaw: f32,
+    grid: u16,
+    sky: &'a Sky,
+    head: Head,
+    wanted: MetricsWanted,
+) -> impl Iterator<Item = ObservedOpticalMetrics> + 'a {
+    PROFILE_ANGLES_DEG.iter().enumerate().map(move |(slot, &deg)| {
+        let pose = if slot + 1 == PROFILE_ANGLES_DEG.len() {
+            RATING_POSE
+        } else {
+            (cam_yaw, deg.to_radians())
+        };
+        evaluate_pose_figures_prepared(stone, eval, pose, grid, sky, head, wanted)
+    })
+}
+
+/// The compact profile prepares the stone once and asks the gate before reading each pose.
+fn sample_elevation_sweep(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     cam_yaw: f32,
-    angles_deg: &[f32; N],
     environment: EnvironmentSource<'_>,
-    step: Option<&mut dyn FnMut() -> bool>,
-) -> Option<([f32; N], [f32; N], [f32; N])> {
-    let prepared = PreparedEval::new_finished(stone.geom, stone.finishes, material, environment);
-    let poses = angles_deg.map(|deg| (cam_yaw, deg.to_radians()));
-    let triples = match step {
-        None => run_poses(prepared.as_ref(), &poses, 1),
-        Some(step) => {
-            let mut triples = Vec::with_capacity(N);
-            for pose in &poses {
-                if !step() {
-                    return None;
-                }
-                triples.extend(run_poses(prepared.as_ref(), std::slice::from_ref(pose), 1));
-            }
-            triples
+    step: &mut dyn FnMut() -> bool,
+) -> Option<([f32; 19], [f32; 19], [f32; 19])> {
+    let light = metric_sky(&environment);
+    let prepared = light.as_ref().and_then(|_| PreparedEval::new_finished(stone, material));
+    let mut figures = light.as_ref().zip(prepared.as_ref()).map(|((sky, head), eval)| {
+        angular_profile_figures_prepared(
+            eval.stone(),
+            eval,
+            cam_yaw,
+            FACE_GRID,
+            sky,
+            *head,
+            MetricsWanted::CONSUMED_ONLY,
+        )
+    });
+    let mut poses = [[0.0; 3]; PROFILE_ANGLES_DEG.len()];
+    for values in &mut poses {
+        if !step() {
+            return None;
         }
-    };
-
-    let mut brilliance_curve = [0.0f32; N];
-    let mut extinction_curve = [0.0f32; N];
-    let mut windowing_curve = [0.0f32; N];
-    for (i, [brilliance, extinction, windowing]) in triples.into_iter().enumerate() {
-        brilliance_curve[i] = brilliance;
-        extinction_curve[i] = extinction;
-        windowing_curve[i] = windowing;
+        let reading = figures.as_mut().and_then(Iterator::next).map_or(UNSAMPLED, |figure| {
+            let observed = figure.d_line;
+            Observation::new(
+                observed.value.map(|value| [
+                    value.brilliance_pct,
+                    value.extinction_pct,
+                    value.windowing_pct,
+                ]),
+                observed.coverage,
+            )
+        });
+        *values = display_values(reading);
     }
-
-    Some((brilliance_curve, extinction_curve, windowing_curve))
+    let curves: [[f32; 19]; 3] =
+        std::array::from_fn(|metric| std::array::from_fn(|slot| poses[slot][metric]));
+    Some(curves.into())
 }
 
-/// Whether the profile functions measure `geom`.
+/// Whether `geom` has planes for the profile functions to measure.
 ///
 /// `false` for an empty plane set, whose
 /// curves (the tuple-returning profile functions) are the neutral placeholders, a constant
 /// 85 / 5 / 5, not measurements. A filter over those curves must skip such a stone;
-/// [`AxisProfile`](super::AxisProfile) carries the same fact as its `measured` field.
+/// [`AxisProfile`](super::AxisProfile) checks measurement coverage after tracing each pose.
+/// Compact profiles also require an environment with a white reference.
 #[must_use]
 pub const fn profile_is_measured(geom: StoneGeometry<'_>) -> bool {
     !geom.planes.is_empty()
@@ -227,7 +281,8 @@ const fn build_tilt_angles_deg() -> [f32; 181] {
 /// 181 full-axis tilt sample points in exact 1° steps, `-90..=90` inclusive.
 ///
 /// The VALUE is tilt AWAY FROM TABLE-UP, in degrees -- NOT camera elevation/pitch (that
-/// is what [`PROFILE_ANGLES_DEG`] is). `TILT_ANGLES_DEG[90] == 0.0` is the shared
+/// is what [`PROFILE_ANGLES_DEG`](super::PROFILE_ANGLES_DEG) is).
+/// `TILT_ANGLES_DEG[90] == 0.0` is the shared
 /// table-up/face-up pole (camera pitch 90°) every axis's curve passes through; `[0]`
 /// and `[180]` are both edge-on/profile (camera pitch 0°), reached from the two
 /// opposite azimuths of the axis pair -- see [`evaluate_full_axis_profile_at_azimuth`]'s
@@ -237,9 +292,8 @@ const fn build_tilt_angles_deg() -> [f32; 181] {
 /// azimuths, so a curve merged there would be discontinuous. Table-up is the one pose whose
 /// camera position does not depend on the azimuth (see the next function's doc), which makes
 /// sharing it between the two halves of one axis correct. The camera frame still turns with
-/// the yaw there, so the grid of one axis is turned by that axis's azimuth: the shared pole
-/// value of axes 0 and 90 degrees is sampled with one set of grid points, that of axes 45
-/// and 135 degrees with another, and `curve[90]` differs between axes by grid quantisation.
+/// the yaw there, so the pole is traced at yaw 0 for every axis, the rating's own pose:
+/// `curve[90]` has the same bits on all of them.
 ///
 /// # Why 1° and not coarser (measured)
 ///
@@ -256,12 +310,8 @@ pub const TILT_ANGLES_DEG: [f32; 181] = build_tilt_angles_deg();
 /// TILT range for one axis of [`PROFILE_AZIMUTHS_DEG`].
 ///
 /// Tilt is measured AWAY FROM TABLE-UP -- see [`TILT_ANGLES_DEG`]. Returns
-/// (Brilliance %, Extinction %, Windowing %) at 1° resolution. A different
-/// parameterisation of the same [`evaluate_gem_optical_metrics`] machinery, not a
-/// replacement for [`evaluate_angular_profile_at_azimuth`] (which sweeps camera
-/// ELEVATION at a single fixed azimuth): this one sweeps TILT AWAY FROM TABLE-UP,
-/// switching between two opposite azimuths partway through. Do not "unify"
-/// the two -- they answer different questions.
+/// (Brilliance %, Extinction %, Windowing %) at 1° resolution. It sweeps TILT AWAY FROM
+/// TABLE-UP, switching between two opposite azimuths partway through.
 ///
 /// # The tilt-to-pose formula
 ///
@@ -281,12 +331,9 @@ pub const TILT_ANGLES_DEG: [f32; 181] = build_tilt_angles_deg();
 ///
 /// # Why the negative half is a real sweep, not a mirror
 ///
-/// [`evaluate_gem_optical_metrics`] takes a FIXED environment (for the studio rigs, one
-/// light pose). Tilting toward vs. away from the light gives genuinely different
-/// brilliance, extinction and windowing, even for a symmetric round brilliant, and an
-/// asymmetric outline (pear, heart, half-moon) is not 2-fold symmetric geometrically either. So
-/// `positive_azimuth_deg + 180°` is independently raytraced at every pitch, never
-/// derived by reflecting the positive half.
+/// An asymmetric outline (pear, heart, half-moon) is not 2-fold symmetric geometrically, and
+/// the sampling grid of the two halves differs. So `positive_azimuth_deg + 180°` is
+/// independently raytraced at every pitch, never derived by reflecting the positive half.
 ///
 /// # Why table-up (not edge-on) is the point that's genuinely shared
 ///
@@ -296,9 +343,8 @@ pub const TILT_ANGLES_DEG: [f32; 181] = build_tilt_angles_deg();
 /// `origin ≈ (0, d, 0)` for every yaw -- one single camera position. Exactly at the pole
 /// `Camera::new` takes `right` along the yaw circle's tangent, so `right`/`up` turn with
 /// `yaw` there. Table-up is therefore the one pose in this sweep whose camera position is
-/// azimuth-independent, and the grid and the aperture bundle are symmetric under 180
-/// degrees, which is what makes evaluating it once and sharing it between the two halves of
-/// one axis correct rather than merely convenient (see [`TILT_ANGLES_DEG`]).
+/// azimuth-independent, and it is traced once, at yaw 0, and shared between the two halves of
+/// every axis (see [`TILT_ANGLES_DEG`]).
 ///
 /// Net cost: `90 + 1 + 90 = 181` raytrace evaluations per axis (the shared table-up
 /// point is evaluated once, not twice).
@@ -307,13 +353,11 @@ pub fn evaluate_full_axis_profile_at_azimuth(
     planes: &[GpuFacetPlane],
     material: &GemMaterial,
     positive_azimuth_deg: f32,
-    environment: EnvironmentSource<'_>,
 ) -> ([f32; 181], [f32; 181], [f32; 181]) {
     evaluate_full_axis_profile_at_azimuth_geom(
         StoneGeometry::planes_only(planes),
         material,
         positive_azimuth_deg,
-        environment,
     )
 }
 
@@ -327,15 +371,8 @@ pub fn evaluate_full_axis_profile_at_azimuth_geom(
     geom: StoneGeometry<'_>,
     material: &GemMaterial,
     positive_azimuth_deg: f32,
-    environment: EnvironmentSource<'_>,
 ) -> ([f32; 181], [f32; 181], [f32; 181]) {
-    evaluate_full_axis_profile_at_azimuth_geom_threaded(
-        geom,
-        material,
-        positive_azimuth_deg,
-        environment,
-        None,
-    )
+    evaluate_full_axis_profile_at_azimuth_geom_threaded(geom, material, positive_azimuth_deg, None)
 }
 
 /// [`evaluate_full_axis_profile_at_azimuth_geom`] with an explicit worker cap.
@@ -353,14 +390,12 @@ pub fn evaluate_full_axis_profile_at_azimuth_geom_threaded(
     geom: StoneGeometry<'_>,
     material: &GemMaterial,
     positive_azimuth_deg: f32,
-    environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
 ) -> ([f32; 181], [f32; 181], [f32; 181]) {
     evaluate_full_axis_profile_at_azimuth_finished_threaded(
         FinishedStone::polished(geom),
         material,
         positive_azimuth_deg,
-        environment,
         max_threads,
     )
 }
@@ -372,31 +407,21 @@ pub fn evaluate_full_axis_profile_at_azimuth_geom_threaded(
 /// tilt curves of a frosted design differ from its polished ones.
 ///
 /// With no frosted facet in `stone.finishes` (including an empty list) this IS the polished
-/// sweep, bit for bit. A frosted stone's curves are a Monte Carlo estimate over the fan's
-/// rays, reproducible: the draws are a pure function of each ray, so they do not depend on
-/// the thread count.
+/// sweep, bit for bit. A frosted stone's curves are a Monte Carlo estimate, reproducible:
+/// the draws are a pure function of each ray, so they do not depend on the thread count.
 #[must_use]
 pub fn evaluate_full_axis_profile_at_azimuth_finished_threaded(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     positive_azimuth_deg: f32,
-    environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
 ) -> ([f32; 181], [f32; 181], [f32; 181]) {
-    let [curves]: [AxisCurves; 1] = sweep_axes(
-        stone,
-        material,
-        environment,
-        &[positive_azimuth_deg],
-        max_threads,
-    )
-    .axes
-    .try_into()
-    // An ungated sweep returns one curve set per azimuth; the all-placeholder set keeps
-    // this total without a panic path.
-    .unwrap_or([[[0.0; 181]; 3]]);
-    curves.into()
+    let readings = axis_readings(stone, material, positive_azimuth_deg, max_threads);
+    display_curves(&readings).into()
 }
+
+/// The brilliance, extinction and windowing curves of one axis, 181 tilt samples each.
+pub type AxisCurveTriple = ([f32; 181], [f32; 181], [f32; 181]);
 
 /// [`evaluate_full_axis_profile_at_azimuth`] with a hook before every evaluation.
 ///
@@ -405,38 +430,40 @@ pub fn evaluate_full_axis_profile_at_azimuth_finished_threaded(
 /// and to honour cancel between points; with a `step` that
 /// always answers `true` the result is bit-identical to
 /// [`evaluate_full_axis_profile_at_azimuth`]'s.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`WorkerSpawnError`] when a worker thread cannot be spawned.
 pub fn evaluate_full_axis_profile_at_azimuth_stepped(
     planes: &[GpuFacetPlane],
     material: &GemMaterial,
     positive_azimuth_deg: f32,
-    environment: EnvironmentSource<'_>,
     step: &mut dyn FnMut() -> bool,
-) -> Option<([f32; 181], [f32; 181], [f32; 181])> {
+) -> Result<Option<AxisCurveTriple>, WorkerSpawnError> {
     evaluate_full_axis_profile_at_azimuth_stepped_geom(
         StoneGeometry::planes_only(planes),
         material,
         positive_azimuth_deg,
-        environment,
         step,
     )
 }
 
 /// [`evaluate_full_axis_profile_at_azimuth_stepped`] for a stone with tools;
 /// bit-identical to it when `geom.tools` is empty.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`WorkerSpawnError`] when a worker thread cannot be spawned.
 pub fn evaluate_full_axis_profile_at_azimuth_stepped_geom(
     geom: StoneGeometry<'_>,
     material: &GemMaterial,
     positive_azimuth_deg: f32,
-    environment: EnvironmentSource<'_>,
     step: &mut dyn FnMut() -> bool,
-) -> Option<([f32; 181], [f32; 181], [f32; 181])> {
+) -> Result<Option<AxisCurveTriple>, WorkerSpawnError> {
     evaluate_full_axis_profile_at_azimuth_stepped_geom_threaded(
         geom,
         material,
         positive_azimuth_deg,
-        environment,
         None,
         step,
     )
@@ -449,20 +476,21 @@ pub fn evaluate_full_axis_profile_at_azimuth_stepped_geom(
 /// order; on a parallel run it is asked a few evaluations per worker ahead of the work (so
 /// progress leads the finished poses by a few milliseconds) and the first `false` stops the
 /// sweep before the next batch starts. Serial runs interleave ask and evaluate.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`WorkerSpawnError`] when a worker thread cannot be spawned.
 pub fn evaluate_full_axis_profile_at_azimuth_stepped_geom_threaded(
     geom: StoneGeometry<'_>,
     material: &GemMaterial,
     positive_azimuth_deg: f32,
-    environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
     step: &mut dyn FnMut() -> bool,
-) -> Option<([f32; 181], [f32; 181], [f32; 181])> {
+) -> Result<Option<AxisCurveTriple>, WorkerSpawnError> {
     evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded(
         FinishedStone::polished(geom),
         material,
         positive_azimuth_deg,
-        environment,
         max_threads,
         step,
     )
@@ -474,152 +502,24 @@ pub fn evaluate_full_axis_profile_at_azimuth_stepped_geom_threaded(
 /// The hook and thread rules are those there; the curves are
 /// [`evaluate_full_axis_profile_at_azimuth_finished_threaded`]'s, so a list with no frosted
 /// facet gives the polished sweep bit for bit.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`WorkerSpawnError`] when a worker thread cannot be spawned.
 pub fn evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     positive_azimuth_deg: f32,
-    environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
     step: &mut dyn FnMut() -> bool,
-) -> Option<([f32; 181], [f32; 181], [f32; 181])> {
-    let sweep = sweep_axes_gated(
-        stone,
-        material,
-        environment,
-        &[positive_azimuth_deg],
-        max_threads,
-        &mut |_axis| step(),
-    )?;
-    let [curves]: [AxisCurves; 1] = sweep.axes.try_into().ok()?;
-    Some(curves.into())
+) -> Result<Option<AxisCurveTriple>, WorkerSpawnError> {
+    let readings = axis_readings_stepped(stone, material, positive_azimuth_deg, max_threads, step)?;
+    Ok(readings.map(|readings| display_curves(&readings).into()))
 }
 
 /// Raytrace evaluations one full-axis profile costs: the shared table-up pole, then 90
 /// pitches (0..=89) at each of the two opposite azimuths.
 pub const EVALUATIONS_PER_AXIS: usize = 181;
 
-/// Calculates a 19-point angular profile of (Brilliance %, Extinction %, Windowing %)
-/// at the canonical (0°) camera azimuth.
-///
-/// See [`evaluate_angular_profile_at_azimuth`] for the general form this delegates to,
-/// and [`PROFILE_AZIMUTHS_DEG`] for what the other three azimuths mean. Sampled over
-/// `PoV` tilt elevation angles in exact 5° steps: [0°, 5°, 10°, 15°, 20°, 25°, 30°,
-/// 35°, 40°, 45°, 50°, 55°, 60°, 65°, 70°, 75°, 80°, 85°, 90°].
-#[must_use]
-pub fn evaluate_angular_profile(
-    planes: &[GpuFacetPlane],
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-) -> ([f32; 19], [f32; 19], [f32; 19]) {
-    evaluate_angular_profile_at_azimuth(planes, material, 0.0, environment)
-}
-
-/// [`evaluate_angular_profile`] for a stone with tools; bit-identical to it when
-/// `geom.tools` is empty.
-#[must_use]
-pub fn evaluate_angular_profile_geom(
-    geom: StoneGeometry<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-) -> ([f32; 19], [f32; 19], [f32; 19]) {
-    evaluate_angular_profile_finished(FinishedStone::polished(geom), material, environment)
-}
-
-/// [`evaluate_angular_profile_geom`] for a stone with facet finishes; see
-/// [`evaluate_angular_profile_at_azimuth_finished`].
-#[must_use]
-pub fn evaluate_angular_profile_finished(
-    stone: FinishedStone<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-) -> ([f32; 19], [f32; 19], [f32; 19]) {
-    evaluate_angular_profile_at_azimuth_finished(stone, material, 0.0, environment)
-}
-
-/// [`evaluate_angular_profile_geom`] with a hook before every pose; see
-/// [`evaluate_angular_profile_at_azimuth_geom_stepped`].
-#[must_use]
-pub fn evaluate_angular_profile_geom_stepped(
-    geom: StoneGeometry<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-    step: &mut dyn FnMut() -> bool,
-) -> Option<([f32; 19], [f32; 19], [f32; 19])> {
-    evaluate_angular_profile_finished_stepped(
-        FinishedStone::polished(geom),
-        material,
-        environment,
-        step,
-    )
-}
-
-/// [`evaluate_angular_profile_geom_stepped`] for a stone with facet finishes; see
-/// [`evaluate_angular_profile_at_azimuth_finished_stepped`].
-#[must_use]
-pub fn evaluate_angular_profile_finished_stepped(
-    stone: FinishedStone<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-    step: &mut dyn FnMut() -> bool,
-) -> Option<([f32; 19], [f32; 19], [f32; 19])> {
-    evaluate_angular_profile_at_azimuth_finished_stepped(stone, material, 0.0, environment, step)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{geometry::cuts::StandardGemCuts, optics::raytracer::LightingPreset};
-
-    fn bits(curves: &([f32; 19], [f32; 19], [f32; 19])) -> Vec<u32> {
-        curves
-            .0
-            .iter()
-            .chain(&curves.1)
-            .chain(&curves.2)
-            .map(|value| value.to_bits())
-            .collect()
-    }
-
-    /// A hook that always agrees leaves the sweep bit-identical to the plain one, and is
-    /// asked exactly once per pose.
-    #[test]
-    fn the_stepped_profile_equals_the_plain_profile() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
-        let geom = StoneGeometry::planes_only(&planes);
-
-        let plain = evaluate_angular_profile_geom(geom, &material, environment);
-        let mut asked = 0;
-        let stepped =
-            evaluate_angular_profile_geom_stepped(geom, &material, environment, &mut || {
-                asked += 1;
-                true
-            })
-            .expect("a hook that never refuses completes the sweep");
-
-        assert_eq!(asked, 19);
-        assert_eq!(bits(&plain), bits(&stepped));
-        assert_eq!(bits(&plain).len(), 57);
-    }
-
-    /// The first refusal stops the sweep: `None`, and no pose after the refused one runs.
-    #[test]
-    fn a_refusing_hook_stops_the_profile_sweep() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
-        let geom = StoneGeometry::planes_only(&planes);
-
-        let mut asked = 0;
-        let stopped =
-            evaluate_angular_profile_geom_stepped(geom, &material, environment, &mut || {
-                asked += 1;
-                asked < 5
-            });
-
-        assert!(stopped.is_none());
-        assert_eq!(asked, 5, "four approved poses, then the fifth ask refuses");
-    }
-}
+mod tests;

@@ -12,4 +12,7 @@ mod write;
 pub use date::current_date_text;
 #[cfg(test)]
 pub use write::write_cutting_sheet_html;
-pub use write::{SheetFormat, sheet_details, write_cutting_sheet_with, write_diagram_png};
+#[cfg(test)]
+pub use write::write_diagram_png;
+pub use write::{SheetFormat, sheet_details};
+pub(super) use write::{write_cutting_sheet_with, write_diagram_png_to};

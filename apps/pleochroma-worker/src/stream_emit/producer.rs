@@ -10,10 +10,10 @@
 
 use super::tracer::{SharedState, TracerJob, run_tracer};
 use glam::Vec3;
-use pleochroma::renderer::gpu_backend::GpuBackend;
-use pleochroma_net::messages::{ErrorMsg, error_codes};
+use pleochroma::{optics::raytracer::FrameSolveReport, renderer::gpu_backend::GpuBackend};
+use pleochroma_net::messages::{ErrorMsg, LostLight, error_codes};
 use std::sync::{
-    Arc, Mutex, PoisonError,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -34,8 +34,10 @@ pub enum Output {
 #[derive(Debug)]
 pub enum ProducerOutcome {
     /// Every requested sample was added. `final_total`, when given, is the producer's own
-    /// sum of the whole request (bit-deterministic for a fixed chunk partition) and
-    /// replaces the emitter's arrival-order running total for the final output.
+    /// sum of the whole request (merged in chunk order; each chunk's own sum comes from
+    /// timing-adaptive sub-batches, so it is deterministic in the merge order, not bit for bit
+    /// between runs) and replaces the emitter's arrival-order running total for the final
+    /// output.
     Complete {
         /// The whole request's summed radiance, `width * height` long.
         final_total: Option<Vec<Vec3>>,
@@ -48,6 +50,10 @@ pub enum ProducerOutcome {
     /// `DONE { cancelled: true }`). Reported as an internal failure if the flag was NOT
     /// raised -- a producer must never stop short silently.
     Cancelled,
+    /// The coordinator ended the request itself (a newer live-view request of the same viewer
+    /// replaced it): the emitter answers exactly as for a viewer `CANCEL`,
+    /// `DONE { cancelled: true }` with nothing further, though the cancel flag was not raised.
+    Replaced,
     /// The request cannot complete: the emitter sends this as a stream `ERROR` and no
     /// `DONE`.
     Failed(ErrorMsg),
@@ -89,17 +95,41 @@ impl ProducerSink {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    /// Registers `hook` to be called, on the emitter's thread, whenever the cancel flag is
+    /// raised (a viewer `CANCEL`, a pipelined request, a closed connection, a transport error,
+    /// a stalled producer), so a producer that sleeps on something of its own wakes without
+    /// polling [`Self::is_cancelled`]. A flag that is already raised calls it at once. The hook
+    /// must be quick and must not take the sink's own locks. One hook per sink: a later call
+    /// replaces it.
+    pub fn on_cancel(&self, hook: impl Fn() + Send + Sync + 'static) {
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(hook);
+        crate::blocks::lock::lock(&self.state).cancel_hook = Some(Arc::clone(&hook));
+        if self.is_cancelled() {
+            hook();
+        }
+    }
+
+    /// Keeps `hold` until this request's stream is over, not merely until the producer
+    /// returns: the emitter still holds frame buffers then, so what pays for them (a
+    /// coordinator job's memory reservation) must not go back with the producer.
+    pub fn hold_until_emitted(&self, hold: impl Send + 'static) {
+        crate::blocks::lock::lock(&self.state).held_until_emitted = Some(Box::new(hold));
+    }
+
     /// Folds one finished chunk into the pending delta and the progress count, and wakes
     /// the emitter.
     ///
-    /// `sum` is `width * height` long and covers `done` samples. A wrongly sized `sum` or an
-    /// empty chunk is ignored.
-    pub fn add_chunk(&self, done: u32, sum: &[Vec3]) {
+    /// `sum` is `width * height` long and covers `done` samples, which lost `lost` to failed
+    /// field solves. A wrongly sized `sum` or an empty chunk is ignored.
+    pub fn add_chunk(&self, done: u32, sum: &[Vec3], lost: LostLight) {
         if done == 0 || sum.len() != self.pixels {
             return;
         }
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut report = FrameSolveReport::default();
+        lost.add_to(&mut report);
+        let mut guard = crate::blocks::lock::lock(&self.state);
         guard.pending_delta.add_set(self.anchor, done, sum);
+        guard.pending_delta.add_lost(report);
         guard.samples_done += done;
         drop(guard);
         let _ = self.progress.send(());
@@ -108,7 +138,7 @@ impl ProducerSink {
     /// Ends production with `outcome` (see [`ProducerOutcome`]) and wakes the emitter.
     pub fn finish(self, outcome: ProducerOutcome) {
         let cancelled = self.is_cancelled();
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = crate::blocks::lock::lock(&self.state);
         match outcome {
             ProducerOutcome::Complete {
                 final_total,
@@ -126,6 +156,7 @@ impl ProducerSink {
                     request_id: None,
                 });
             }
+            ProducerOutcome::Replaced => guard.replaced = true,
             ProducerOutcome::Failed(error) => guard.failed = Some(error),
         }
         guard.finished = true;
@@ -138,6 +169,28 @@ impl ProducerSink {
     pub(super) fn run_tracer(self, job: &TracerJob, gpu: &GpuBackend) {
         run_tracer(job, gpu, &self.state, &self.cancel, &self.progress);
     }
+}
+
+/// Calls the hook the producer registered with [`ProducerSink::on_cancel`], if any. The
+/// emitter calls it right after it raises the cancel flag.
+pub(super) fn fire_cancel_hook(state: &Mutex<SharedState>) {
+    let hook = crate::blocks::lock::lock(state).cancel_hook.clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// A watched request keeps the split it starts on for the whole job; see
+/// [`TracerJob::hold_split`].
+#[cfg(test)]
+fn holds_split_for_test() -> bool {
+    crate::test_support::trace::observed::probe().is_some()
+}
+
+/// Production never holds a split.
+#[cfg(not(test))]
+const fn holds_split_for_test() -> bool {
+    false
 }
 
 /// The local tracer as a [`super::run_stream_with`] producer for `request`: what
@@ -160,14 +213,34 @@ pub fn local_tracer(
         // uses the Preview map, so both must; a batch/final request takes the Final map.
         pin: Arc::new(crate::assets::TrayPin::new(Some(request.intent))),
         subbatch: super::sizing::subbatch_target(request.stream.transfer_mode),
+        seeds: super::sizing::SubbatchSeeds::process(),
+        hold_split: holds_split_for_test(),
     };
     let gpu = Arc::clone(gpu);
-    move |sink| sink.run_tracer(&job, &gpu)
+    #[cfg(test)]
+    let (observer, probe) = {
+        use crate::test_support::trace::observed;
+        (observed::current(), observed::probe())
+    };
+    #[cfg(test)]
+    let injected = pleochroma::optics::raytracer::InjectedFieldSolveFailure::current();
+    move |sink| {
+        #[cfg(test)]
+        {
+            use crate::test_support::trace::observed;
+            crate::blocks::lock::lock(&sink.state).probe = probe;
+            observed::install(observer);
+            observed::note(observed::Event::Request(job.first_sample, job.samples));
+        }
+        #[cfg(test)]
+        let _injected = pleochroma::optics::raytracer::InjectedFieldSolveFailure::inherit(injected);
+        sink.run_tracer(&job, &gpu);
+    }
 }
 
 impl Drop for ProducerSink {
     fn drop(&mut self) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = crate::blocks::lock::lock(&self.state);
         if !guard.finished {
             guard.finished = true;
             guard.panicked = true;

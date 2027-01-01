@@ -2,27 +2,30 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
     rc::Rc,
     sync::{Arc, Mutex},
 };
 
-use slint::{ComponentHandle, Model};
+use slint::ComponentHandle;
 
-use super::facet_overlay::{resubmit_facet_overlay, set_hovered_facet};
+use super::{facet_overlay::set_hovered_facet, selection::push_multi_selection};
 use crate::{
-    EditorModel, EditorTierItem, MainWindow, SolidPreviewModel,
+    EditorModel, MainWindow, SolidPreviewModel,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
             auto_solve,
-            manipulate::{drop_provisional_for_selection, provisional_active},
-            state::{EditorState, apply_multi_selection, push_multi_selected_count, push_tiers},
+            manipulate::drop_provisional_for_selection,
+            state::EditorState,
             tune_panel,
-            view::{SolidLastSolved, push_selected_tier_chips, submit_preview_replan},
+            view::{
+                SolidLastSolved, push_selected_tier_chips, submit_selection_replan,
+            },
         },
         solid_preview::{
-            facet_selection,
+            facet_selection::{
+                self, ClickAction, ClickHit, click_action, click_context, run_click,
+            },
             preview_state::{SolidPickState, SolidPreviewState},
         },
         tutorial_events::raise,
@@ -33,9 +36,9 @@ use pleochroma_editor::guide::viewing_events as events;
 /// The last clicked facet's id, if the last click landed on a facet: the facet the
 /// manipulation handles (`gui::editor::manipulate`) sit on. The Solid and the Diagram view
 /// click into the SAME value (`facet_selection::selected_facet_id`), so the handles have
-/// an anchor facet whichever view the click was made in. A selection made from the tier
-/// table leaves it stale or unset, which the handles resolve by checking it belongs to the
-/// selected tier and falling back to the tier's first facet.
+/// an anchor facet whichever view the click was made in. It is `None` as soon as another
+/// tier is selected, the stone is renumbered or the design is replaced; the handles then use
+/// the tier's first facet.
 #[must_use]
 pub(in crate::gui::editor) fn selected_facet_id() -> Option<u32> {
     facet_selection::selected_facet_id()
@@ -64,8 +67,7 @@ pub(in crate::gui::editor) fn map_to_pick_coordinates(
     x: f32,
     y: f32,
 ) -> (f32, f32) {
-    let scale = ui.window().scale_factor();
-    logical_to_pick_pixels((x, y), scale, pick_margin(ui))
+    logical_to_pick_pixels((x, y), pick_scale(ui), pick_margin(ui))
 }
 
 /// [`map_to_pick_coordinates`]'s arithmetic on plain numbers: a LOGICAL pointer
@@ -76,7 +78,7 @@ pub(in crate::gui::editor) fn logical_to_pick_pixels(
     scale: f32,
     margin: (f32, f32),
 ) -> (f32, f32) {
-    // Scaled first, then shifted, exactly as the hover/click callbacks always did
+    // Scaled first, then shifted, exactly as the hover/click callbacks do it
     // (a fused multiply-add would round differently by a hair).
     let physical = (logical.0 * scale, logical.1 * scale);
     (physical.0 - margin.0, physical.1 - margin.1)
@@ -97,29 +99,30 @@ pub(in crate::gui::editor) fn pick_pixels_to_logical(
 /// A pixel position as an unsigned pixel index: a negative or NaN position saturates to
 /// `0` and an oversized one to `u32::MAX`, which is the contract the pick-buffer lookups
 /// rely on (`PickBuffer::facet_at` bounds-checks against the frame's size).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "saturating float-to-int cast is the intent: negative or NaN maps to 0, the pick buffer bounds-checks"
-)]
-const fn pixel_coordinate(position: f32) -> u32 {
-    position as u32
+fn pixel_coordinate(position: f32) -> u32 {
+    pleochroma::cast::f32_to_u32(position)
 }
 
-/// The PHYSICAL-pixel letterbox margin [`map_to_pick_coordinates`] subtracts: `(0, 0)`
-/// in Solid/Diagram mode and before `auto_solve::render_ctx` is stashed, half the bars'
-/// width/height in Path-traced/Both mode (see [`map_to_pick_coordinates`]'s doc).
+/// The margin [`map_to_pick_coordinates`] subtracts, in pick pixels. When a frame is on screen
+/// its contain margin wins ([`contain_pick_transform`]): the frame says what size it was drawn
+/// at, which after a resize is not the viewport's size, and the pick buffer is that frame's.
+/// Before any frame it is the PHYSICAL-pixel letterbox margin: `(0, 0)` in Solid/Diagram mode
+/// and before `auto_solve::render_ctx` is stashed, half the bars' width/height in
+/// Path-traced/Both mode.
 pub(in crate::gui::editor) fn pick_margin(ui: &MainWindow) -> (f32, f32) {
+    if let Some(transform) = drawn_frame_transform(ui) {
+        return transform.1;
+    }
     let scale = ui.window().scale_factor();
+    let viewport_physical = (
+        pixel_coordinate(ui.global::<SolidPreviewModel>().get_viewport_width() * scale),
+        pixel_coordinate(ui.global::<SolidPreviewModel>().get_viewport_height() * scale),
+    );
     let Some(render_ctx) = auto_solve::render_ctx() else {
         return (0.0, 0.0);
     };
     let view_mode = crate::gui::render::camera_lighting::view_mode_index(
         ui.global::<SolidPreviewModel>().get_view_mode(),
-    );
-    let viewport_physical = (
-        pixel_coordinate(ui.global::<SolidPreviewModel>().get_viewport_width() * scale),
-        pixel_coordinate(ui.global::<SolidPreviewModel>().get_viewport_height() * scale),
     );
     let render_size = {
         let ctx = render_ctx
@@ -133,6 +136,76 @@ pub(in crate::gui::editor) fn pick_margin(ui: &MainWindow) -> (f32, f32) {
         render_size,
     );
     letterbox_margin(viewport_physical, contained)
+}
+
+/// The pick-pixel transform of the frame on screen: `(scale, margin)` such that a LOGICAL
+/// viewport position `p` is the frame pixel `p * scale - margin`. It is the inverse of
+/// the `image-fit: contain` placement of the frame (`pleochroma_solid::preview::view::
+/// contain_fit`), so a frame drawn at an older size than the viewport is still mapped
+/// exactly as it is shown. `None` for an empty view or frame.
+#[must_use]
+pub(in crate::gui::editor) fn contain_pick_transform(
+    viewport_logical: (f32, f32),
+    frame_size: (u32, u32),
+) -> Option<(f32, (f32, f32))> {
+    let fit = pleochroma_solid::preview::view::contain_fit(
+        viewport_logical.0,
+        viewport_logical.1,
+        frame_size.0,
+        frame_size.1,
+    )?;
+    let scale = 1.0 / fit.scale;
+    Some((scale, (fit.offset_x * scale, fit.offset_y * scale)))
+}
+
+/// [`contain_pick_transform`] of the frame on screen in the live viewport.
+fn drawn_frame_transform(ui: &MainWindow) -> Option<(f32, (f32, f32))> {
+    let frame_size = auto_solve::preview_state()?.drawn_frame_size()?;
+    let model = ui.global::<SolidPreviewModel>();
+    contain_pick_transform(
+        (model.get_viewport_width(), model.get_viewport_height()),
+        frame_size,
+    )
+}
+
+/// The scale of the pick transform: frame pixels per LOGICAL unit, `scale_factor` while the
+/// frame was drawn at the viewport's size. What the handles pair with [`pick_margin`].
+#[must_use]
+pub(in crate::gui::editor) fn pick_scale(ui: &MainWindow) -> f32 {
+    drawn_frame_transform(ui).map_or_else(|| ui.window().scale_factor(), |t| t.0)
+}
+
+/// The frame pixel under a LOGICAL pointer position, `None` off the picture. Pure.
+#[must_use]
+pub(in crate::gui::editor) fn pick_pixel_in_frame(
+    logical: (f32, f32),
+    viewport_logical: (f32, f32),
+    frame_size: (u32, u32),
+) -> Option<(u32, u32)> {
+    pleochroma_solid::preview::view::contain_pixel(
+        logical.0,
+        logical.1,
+        viewport_logical.0,
+        viewport_logical.1,
+        frame_size.0,
+        frame_size.1,
+    )
+}
+
+/// The pick-buffer pixel under a logical pointer: through the drawn frame's own size when it
+/// is known (a miss off the picture is `None`), else the scaled position.
+fn picked_pixel(ui: &MainWindow, x: f32, y: f32) -> Option<(u32, u32)> {
+    if let Some(frame_size) = auto_solve::preview_state().and_then(|state| state.drawn_frame_size())
+    {
+        let model = ui.global::<SolidPreviewModel>();
+        return pick_pixel_in_frame(
+            (x, y),
+            (model.get_viewport_width(), model.get_viewport_height()),
+            frame_size,
+        );
+    }
+    let (px, py) = map_to_pick_coordinates(ui, x, y);
+    Some((pixel_coordinate(px), pixel_coordinate(py)))
 }
 
 /// The physical-pixel margin [`map_to_pick_coordinates`] subtracts. `image-fit: contain` centres
@@ -176,22 +249,18 @@ pub(in crate::gui::editor) fn setup_solid_facet_hover_callback(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            // The pick buffer is at the viewport's physical size, but `x`/`y` are LOGICAL, so
-            // they are multiplied by `scale_factor` (at 2x, logical 400 is physical 800). Dividing
-            // would collapse every pick into the top-left quarter. In Path-traced/Both mode
-            // `map_to_pick_coordinates` also removes the letterbox margin. A negative position
-            // saturates to `0`, and `PickBuffer::facet_at` bounds-checks, so an off-image
-            // position misses (`None`) rather than reading garbage.
-            let scale = ui.window().scale_factor();
-            let (px, py) = map_to_pick_coordinates(&ui, x, y);
+            // The pointer is mapped through the size of the frame on screen (`picked_pixel`),
+            // which after a resize is not the viewport's size. A position beside the picture
+            // is no pixel.
+            let pixel = picked_pixel(&ui, x, y);
             let (pick_dimensions, facet_id) = {
                 let pick = solid_pick
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 pick.as_ref().map_or((None, None), |pick| {
                     (
-                        Some((pick.width, pick.height)),
-                        pick.facet_at(pixel_coordinate(px), pixel_coordinate(py)),
+                        Some((pick.width(), pick.height())),
+                        pixel.and_then(|(px, py)| pick.facet_at(px, py)),
                     )
                 })
             };
@@ -212,7 +281,7 @@ pub(in crate::gui::editor) fn setup_solid_facet_hover_callback(
                 )
             };
             #[cfg(not(feature = "ui-harness"))]
-            let _ = (scale, pick_dimensions, label_count);
+            let _ = (pick_dimensions, label_count);
             let Some(facet_id) = facet_id else {
                 // Falls back to the last CLICKED facet's own
                 // label (if any) instead of blanking the tooltip outright, so the
@@ -220,13 +289,15 @@ pub(in crate::gui::editor) fn setup_solid_facet_hover_callback(
                 #[cfg(feature = "ui-harness")]
                 crate::harness_support::record_hover_diagnostic(
                     crate::harness_support::HoverViewport::Solid,
-                    x,
-                    y,
-                    scale,
-                    pick_dimensions,
-                    None,
-                    label_count,
-                    None,
+                    crate::harness_support::HoverProbe {
+                        logical_x: x,
+                        logical_y: y,
+                        scale: ui.window().scale_factor(),
+                        pick_dimensions,
+                        facet_id: None,
+                        label_count,
+                        resolved_label: None,
+                    },
                 );
                 ui.global::<SolidPreviewModel>()
                     .set_hover_text(selected_label.into());
@@ -239,13 +310,15 @@ pub(in crate::gui::editor) fn setup_solid_facet_hover_callback(
             #[cfg(feature = "ui-harness")]
             crate::harness_support::record_hover_diagnostic(
                 crate::harness_support::HoverViewport::Solid,
-                x,
-                y,
-                scale,
-                pick_dimensions,
-                Some(facet_id),
-                label_count,
-                Some(text.clone()),
+                crate::harness_support::HoverProbe {
+                    logical_x: x,
+                    logical_y: y,
+                    scale: ui.window().scale_factor(),
+                    pick_dimensions,
+                    facet_id: Some(facet_id),
+                    label_count,
+                    resolved_label: Some(text.clone()),
+                },
             );
             ui.global::<SolidPreviewModel>().set_hover_text(text.into());
             if let Some(preview_state) = auto_solve::preview_state() {
@@ -272,77 +345,43 @@ pub(in crate::gui::editor) fn setup_solid_facet_click_callback(
     let ui_weak = ui.as_weak();
     ui.global::<SolidPreviewModel>()
         .on_facet_click(move |x: f32, y: f32| {
-            let Some(ui) = ui_weak.upgrade() else {
+            // Without a preview state there is no frame to click.
+            let (Some(ui), Some(preview_state)) = (ui_weak.upgrade(), auto_solve::preview_state())
+            else {
                 return;
             };
-            // While the Slice tool holds a provisional tier, the frame's `facet_tier`
-            // table may name that tier -- an index `EditorState` does not have -- so a
-            // click selects nothing until Keep or Discard.
-            if provisional_active() {
-                return;
-            }
-            // See `setup_solid_facet_hover_callback`'s matching comment for why the
-            // incoming (logical) coordinates go through `map_to_pick_coordinates`
-            // (scaled AND, in Path-traced/Both mode, letterbox-corrected) here.
-            let (px, py) = map_to_pick_coordinates(&ui, x, y);
-            let Some(facet_id) = solid_pick
+            // Mapped like the hover.
+            let pixel = picked_pixel(&ui, x, y);
+            let hit = solid_pick
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
-                .and_then(|pick| pick.facet_at(pixel_coordinate(px), pixel_coordinate(py)))
-            else {
-                // A miss clears the tier selection, as the Diagram view's miss does. Setting
-                // `selected_tier_index` is enough: its `changed` handler in `models/editor.slint`
-                // fires `selected_tier_changed`.
-                ui.global::<EditorModel>().set_selected_tier_index(-1);
-                // A miss also clears the picked facet, so the tooltip stops reading it.
-                if let Some(preview_state) = auto_solve::preview_state() {
-                    facet_selection::clear_clicked_facet(&preview_state);
-                } else {
-                    facet_selection::set_selected_facet_id(None);
-                }
-                ui.global::<SolidPreviewModel>().set_hover_text("".into());
-                return;
-            };
-            // A flat facet selects its tier, a concave tool's facet its concave tier (the
-            // row after the flat ones); a tool facet with Ctrl/Shift selects that row
-            // alone, since concave rows never join the multi-select.
-            let tier_row = {
-                let owners = solid_facet_owners
+                .and_then(|pick| pixel.and_then(|(px, py)| pick.facet_at(px, py)))
+                .map_or(ClickHit::Background, ClickHit::Facet);
+            let owners = Arc::clone(
+                &solid_facet_owners
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                facet_selection::clicked_tier_row(&ui, &owners, facet_id)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let live_cut = preview_state.live_cut_tiers();
+            let context = click_context(&ui, &owners, live_cut.as_deref());
+            let action = click_action(&context, hit);
+            run_click(&ui, &preview_state, action);
+            let label = match action {
+                // The label names the clicked facet itself, the same per-facet label the
+                // hover shows. The hover re-reads it for the selected facet, so it follows an
+                // angle edited since.
+                ClickAction::Pick { facet, .. } => solid_hover_text
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(facet as usize)
+                    .cloned()
+                    .unwrap_or_default(),
+                ClickAction::Clear => String::new(),
+                ClickAction::Ignore | ClickAction::Tooth(_) => return,
             };
-            if let Some(tier_row) = tier_row {
-                // The cutter's own pick: the Tier form applies a pending change first.
-                // Only when the row changes: a pick of the selected tier raises no selection move.
-                let editor = ui.global::<EditorModel>();
-                if usize::try_from(editor.get_selected_tier_index()).ok() != Some(tier_row) {
-                    editor.set_user_pick_serial(editor.get_user_pick_serial().wrapping_add(1));
-                }
-                ui.global::<EditorModel>().set_selected_tier_index(
-                    i32::try_from(tier_row).expect("tier row index fits in i32"),
-                );
-                // A tutorial step may wait for a facet of a tier to be picked.
-                raise(&ui, events::FACET_PICKED);
-            }
-            // The label names the clicked facet itself, the same per-facet label the hover shows.
-            // The hover re-reads it for the selected facet, so it follows an angle edited since.
-            let label = solid_hover_text
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(facet_id as usize)
-                .cloned()
-                .unwrap_or_default();
             ui.global::<SolidPreviewModel>()
                 .set_hover_text(label.into());
-            // The clicked facet stays lit regardless of whether it resolved to a
-            // tier above -- a facet under the cursor is always a real pick.
-            if let Some(preview_state) = auto_solve::preview_state() {
-                facet_selection::select_clicked_facet(&preview_state, facet_id);
-            } else {
-                facet_selection::set_selected_facet_id(Some(facet_id));
-            }
         });
 }
 
@@ -404,30 +443,26 @@ fn apply_selected_tier_change(
     // A provisional slice cannot outlive a selection change: this replan renders the
     // committed design, so the slice ends first (before `state` is borrowed).
     drop_provisional_for_selection(ui);
-    let mut st = state.borrow_mut();
-    // Ends the current coalescing run of nudges, so a run on the tier being left cannot merge a
-    // later nudge of that tier. Runs on a real selection change and on a re-click of the selected
-    // row (`editor_view.slint` calls `selected_tier_changed` itself, as a same-value write raises
-    // no `changed`). It does not run on the nudge control's own ticks.
-    st.history.end_coalesce_run();
-    if !st.multi_selected.is_empty() {
+    // A facet picked on another row is no pick any more.
+    facet_selection::follow_selected_row(ui, preview_state);
+    let had_group = {
+        let mut st = state.borrow_mut();
+        // Ends the current coalescing run of nudges, so a run on the tier being left cannot
+        // merge a later nudge of that tier. Runs on a real selection change and on a re-click of
+        // the selected row (`editor_view.slint` calls `selected_tier_changed` itself, as a
+        // same-value write raises no `changed`). It does not run on the nudge control's own
+        // ticks.
+        st.end_coalesce_run();
+        let had_group = !st.multi_selected.is_empty();
         st.multi_selected.clear();
-        let mut rows: Vec<EditorTierItem> = ui.global::<EditorModel>().get_tiers().iter().collect();
-        apply_multi_selection(&mut rows, &st.multi_selected);
-        push_tiers(ui, rows);
-        push_multi_selected_count(ui, 0);
-        resubmit_facet_overlay(preview_state, |overlay| overlay.multi_selected.clear());
+        had_group
+    };
+    if had_group {
+        push_multi_selection(ui, state);
     }
+    let st = state.borrow();
     // The inspector's index chips describe whichever tier is now loaded, and
     // a plain row click (no edit) reaches Rust nowhere else.
     push_selected_tier_chips(ui, &st);
-    submit_preview_replan(
-        ui,
-        render_ctx,
-        preview_state,
-        solid_last_solved,
-        &st,
-        BTreeSet::new(),
-        false,
-    );
+    submit_selection_replan(ui, render_ctx, preview_state, solid_last_solved, &st);
 }

@@ -2,16 +2,17 @@
 //! inclusion haze, the frosted girdle, the edge rounding and the crystal-axis override.
 //!
 //! All of them live in the design and change through undoable edits: the width is the
-//! girdle diameter (`Edit::SetGirdleDiameterMm`, the same value as the Preform field of the
+//! girdle width (`Edit::SetGirdleDiameterMm`, the same value as the Preform field of the
 //! Checks tab), the four effects are the design's `StoneRenderEffects`
 //! (`Edit::SetRenderEffects`). A slider is applied when it is released, one undo step per
 //! release.
 
 use pleochroma::render_setup::inclusion_scale;
 use pleochroma_cut_core::{Edit, StoneRenderEffects};
+use pleochroma_editor::crystal_axis::{self, AxisEditError, has_crystal_axis};
 
 use super::{
-    axis::{effective_orientation, has_axis, material_default_orientation, orientation_words},
+    axis::{effective_orientation, material_default_orientation, orientation_words},
     materials::{
         MaterialIdentity, body_color_available, body_color_label, effective_ri_text,
         material_identity, material_summary, resolved_gem,
@@ -22,10 +23,6 @@ use crate::{app_state::AppState, design_state::apply_keeping_solve};
 
 /// The edge-rounding slider's range, in model units (the furnace-verified ceiling).
 pub const EDGE_ROUNDING_RANGE: (f32, f32) = (0.0, 0.03);
-/// The crystal-axis tilt range from the table normal, degrees.
-pub const AXIS_TILT_RANGE_DEG: (f32, f32) = (0.0, 90.0);
-/// The crystal-axis azimuth range around the table normal, degrees.
-pub const AXIS_AZIMUTH_RANGE_DEG: (f32, f32) = (0.0, 360.0);
 
 /// The widest stone a width field accepts, in millimetres.
 const MAX_WIDTH_MM: f64 = 1000.0;
@@ -96,7 +93,7 @@ pub fn stone_view(state: &AppState) -> StoneView {
     let gem = resolved_gem(state);
     let material_default = material_default_orientation(state);
     // A material with a stored default orientation has an axis to show, whatever its optics.
-    let axis_available = gem.as_ref().is_none_or(has_axis) || material_default.is_some();
+    let axis_available = gem.as_ref().is_some_and(has_crystal_axis) || material_default.is_some();
     let axis_biaxial = gem
         .as_ref()
         .is_some_and(|gem| gem.biaxial_delta_beta_alpha.is_some());
@@ -136,7 +133,7 @@ pub fn stone_view(state: &AppState) -> StoneView {
     }
 }
 
-/// Sets the stone width (the girdle diameter in millimetres) from `text`; blank clears it.
+/// Sets the stone width (the girdle width in millimetres) from `text`; blank clears it.
 /// Arithmetic is allowed (`6.5+0.25`).
 ///
 /// # Errors
@@ -219,30 +216,28 @@ pub fn set_edge_rounding(state: &mut AppState, radius: f32) -> Result<bool, Stri
     })
 }
 
-/// Sets the crystal-axis override: on or off, and the axis's tilt from the table normal
-/// and azimuth around it (both clamped to their ranges).
+/// Sets the crystal-axis override by the editor's rules.
+///
+/// On: the axis's tilt from the table normal and azimuth around it (clamped to their ranges).
+/// Off (As Material): the stored angles stay.
 ///
 /// # Errors
 ///
-/// The editor's refusal as a sentence.
+/// The editor's refusal as a sentence: no material with a crystal axis, or the editor's own.
 pub fn set_crystal_axis(
     state: &mut AppState,
     on: bool,
     tilt_deg: f32,
     azimuth_deg: f32,
 ) -> Result<bool, String> {
-    let clamp = |value: f32, range: (f32, f32)| {
-        if value.is_finite() {
-            value.clamp(range.0, range.1)
-        } else {
-            range.0
-        }
+    let current = state.session.design.render_effects;
+    let next = if on {
+        let refused = |error: AxisEditError| error.message().to_owned();
+        let gem = resolved_gem(state).ok_or_else(|| refused(AxisEditError::NoAxis))?;
+        crystal_axis::with_angles(&current, &gem, f64::from(tilt_deg), f64::from(azimuth_deg))
+            .map_err(refused)?
+    } else {
+        crystal_axis::as_material(&current)
     };
-    let tilt = round6(f64::from(clamp(tilt_deg, AXIS_TILT_RANGE_DEG)));
-    let azimuth = round6(f64::from(clamp(azimuth_deg, AXIS_AZIMUTH_RANGE_DEG)));
-    update_effects(state, |effects| {
-        effects.c_axis_override_enabled = on;
-        effects.c_axis_tilt_deg = tilt;
-        effects.c_axis_azimuth_deg = azimuth;
-    })
+    update_effects(state, |effects| *effects = next)
 }

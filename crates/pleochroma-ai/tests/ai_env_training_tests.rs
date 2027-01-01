@@ -195,7 +195,10 @@ fn test_the_observation_layout_ends_with_the_weight_fractions() {
     let observation = env.build_observation();
     let token = observation.global_token();
     assert_eq!(token.len(), GLOBAL_DIM);
-    assert!(observation.global.yield_available > 0.5, "the fixture must measure yield");
+    assert!(
+        observation.global.yield_available > 0.5,
+        "the fixture must measure yield"
+    );
     assert_eq!(
         token[WEIGHT_FRACTION_INDEX..WEIGHT_FRACTION_INDEX + N_COMPONENTS],
         weight_fractions(env.weights())

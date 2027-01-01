@@ -1,7 +1,7 @@
 //! Durable vault variants. All database access is worker-owned.
 use super::Shared;
 use crate::{AppWindow, HistoryModel, VariantsModel};
-use pleochroma_cut_core::native::{LoadedDesign, design_from_str};
+use pleochroma_cut_core::native::{LoadedDesign, design_from_str, load_notes_suffix};
 use pleochroma_mobile_core::{
     library::{LibraryHandle, NewVariant, VariantSummary},
     tasks::BackgroundQueue,
@@ -244,7 +244,7 @@ fn submit(window: &AppWindow, action: Action) {
                             if let Some(parent) = answer.saved { runtime.parent = Some(parent); }
                             if let Some((loaded, name, id)) = answer.loaded {
                                 match variants::open(&mut app, stamp, &loaded, &name) {
-                                    Ok(did_change) => { changed = did_change; runtime.parent = Some(id); model.set_status("Opened variant. Undo restores the previous design.".into()); }
+                                    Ok(did_change) => { changed = did_change; runtime.parent = Some(id); model.set_status(format!("Opened variant. Undo restores the previous design.{}", load_notes_suffix(&loaded.load_notes)).into()); }
                                     Err(error) => model.set_status(error.into()),
                                 }
                             } else { model.set_status("Variants saved in the local library.".into()); }

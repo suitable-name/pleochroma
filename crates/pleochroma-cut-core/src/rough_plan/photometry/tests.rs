@@ -5,32 +5,24 @@ use glam::{DVec2, DVec3};
 use super::{
     COMPRESSION_SIGMA_ENCODED, CalibrationFrames, CaptureMeta, ConsistencyOptions,
     ConsistencyWarning, FrameRole, HdrInput, HdrOptions, InclusionMarker, LinearImage,
-    MeshMaskOptions, NoiseModel, NoiseOptions, PixelMask, ResampleOptions, ResampleSource,
-    SourceKind, TransmittanceOptions, ViewCalibration, WorkingGrid, check_view, demosaic_bilinear,
-    encoding_variance_with, estimate_noise, flag, from_rgb16, from_srgb8, icc_is_linear,
-    linear_to_srgb, merge_hdr, mesh_masks, parse_jpeg_exif, resample, srgb_to_linear, stone_region,
+    MeshMaskOptions, NoiseModel, NoiseOptions, PhotometryError, PixelMask, ResampleOptions,
+    ResampleSource, SourceKind, TransmittanceOptions, ViewCalibration, WorkingGrid, check_view,
+    demosaic_bilinear, encoding_variance_with, estimate_noise, flag, from_rgb16, from_srgb8,
+    icc_is_linear, linear::check_photo_size, linear_to_srgb, merge_hdr, mesh_masks,
+    parse_jpeg_exif, resample, srgb_to_linear, stone_region,
 };
 use crate::rough_plan::locate::{
     Projection, RigProfile, Rigid, Scene, ViewPose, box_mesh, predict_ghosts,
 };
 
 /// Narrows a synthetic `f64` value to the `f32` the images store.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the image storage precision; the synthetic values are in the normal float range"
-)]
-pub(super) const fn to_f32(value: f64) -> f32 {
-    value as f32
+pub(super) fn to_f32(value: f64) -> f32 {
+    pleochroma::cast::f64_to_f32(value)
 }
 
 /// A working-grid coordinate (non-negative, inside the image) as a pixel index.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "callers pass non-negative working coordinates inside a small test grid"
-)]
-pub(super) const fn to_index(value: f64) -> usize {
-    value as usize
+pub(super) fn to_index(value: f64) -> usize {
+    pleochroma::cast::f64_to_usize(value)
 }
 
 pub(super) use crate::rough_plan::colour_fit::test_rng::Lcg;
@@ -144,7 +136,8 @@ fn an_icc_identity_table_is_linear_and_a_text_says_linear_only_without_a_curve()
     assert!(!icc_is_linear(&text(b"a Non-Linear profile")));
 }
 
-/// A float TIFF is linear light as stored; a profile that does not say sRGB is recorded.
+/// A float TIFF is linear light as stored (0.5 stays 0.5, not 0.216); a profile
+/// that does not say sRGB is recorded, also on an 8-bit picture.
 #[cfg(feature = "photo-decode")]
 #[test]
 fn decoded_pictures_follow_their_type_and_profile() {
@@ -280,11 +273,12 @@ fn dark_white_correction_recovers_a_known_transmittance() {
     let stone = image_from(w, h, |x, y, _| {
         f32::mul_add(truth(x, y), backlight(x, y) - dark_level, dark_level)
     });
+    let frames = CalibrationFrames {
+        white: vec![white],
+        dark: vec![dark],
+    };
     let calibration = ViewCalibration::from_parts(
-        CalibrationFrames {
-            white: vec![white],
-            dark: vec![dark],
-        },
+        frames.clone(),
         NoiseModel {
             a: [1e-6; 3],
             b: [1e-5; 3],
@@ -306,7 +300,7 @@ fn dark_white_correction_recovers_a_known_transmittance() {
     assert_eq!(t.mask.count(flag::ALL), 0);
 
     // A pixel where the backlight does not rise above the dark level is masked.
-    let mut dead_frames = calibration.frames().clone();
+    let mut dead_frames = frames;
     dead_frames.white[0].pixels[5] = [dark_level; 3];
     let dead = ViewCalibration::from_parts(dead_frames, *calibration.noise()).unwrap();
     let t = dead
@@ -477,7 +471,7 @@ fn resample_conserves_the_mean_and_propagates_variance() {
     assert_eq!(out.mask.count(flag::ALL), 0);
 
     // A saturated source pixel leaves the average of its block.
-    let mut mask = PixelMask::new(w, h);
+    let mut mask = PixelMask::new(w, h).expect("a small mask");
     mask.set(0, 0, flag::SATURATED);
     let masked = resample(
         &ResampleSource {
@@ -525,7 +519,8 @@ fn consistency_report_flags_mismatched_exif() {
         white: vec![with_meta(0.02, 200, 0, 8)],
         dark: vec![with_meta(0.01, 100, 1, 8), with_meta(0.01, 100, 1, 6)],
     };
-    let report = check_view(&stone, &frames, &ConsistencyOptions::default());
+    let (whites, darks) = (frames.white_facts(), frames.dark_facts());
+    let report = check_view(&stone, &whites, &darks, &ConsistencyOptions::default());
     let white = FrameRole::White(0);
     assert!(
         report
@@ -572,7 +567,7 @@ fn consistency_report_flags_mismatched_exif() {
     for pixel in clipped.pixels.iter_mut().take(32) {
         *pixel = [1.0; 3];
     }
-    let report = check_view(&clipped, &frames, &ConsistencyOptions::default());
+    let report = check_view(&clipped, &whites, &darks, &ConsistencyOptions::default());
     assert!((report.saturated_fraction - 0.5).abs() < 1e-6);
     assert!(
         report
@@ -580,12 +575,84 @@ fn consistency_report_flags_mismatched_exif() {
             .iter()
             .any(|w| matches!(w, ConsistencyWarning::Saturation { .. }))
     );
-    let none = check_view(
-        &stone,
-        &CalibrationFrames::default(),
-        &ConsistencyOptions::default(),
-    );
+    let none = check_view(&stone, &[], &[], &ConsistencyOptions::default());
     assert!(none.warnings.contains(&ConsistencyWarning::NoWhiteFrame));
+}
+
+#[test]
+fn the_facts_of_a_frame_are_its_size_and_shooting_data() {
+    let mut frame = LinearImage::filled(6, 4, [0.5; 3], SourceKind::Raw).unwrap();
+    frame.meta.iso = Some(200);
+    let facts = frame.facts();
+    assert_eq!(facts.size, [6, 4]);
+    assert_eq!(facts.meta, frame.meta);
+}
+
+#[test]
+fn a_photo_above_the_limit_is_refused_with_its_size() {
+    assert_eq!(check_photo_size(11_000, 10_000), Ok(()));
+    assert_eq!(
+        check_photo_size(11_000, 10_001),
+        Err(PhotometryError::TooLarge { megapixels: 111 })
+    );
+    let large = check_photo_size(14_204, 10_652).unwrap_err();
+    assert_eq!(large, PhotometryError::TooLarge { megapixels: 151 });
+    assert_eq!(
+        large.to_string(),
+        "the photo has 151 megapixels, at most 110 can be read; save a smaller copy"
+    );
+    assert!(matches!(
+        check_photo_size(usize::MAX, 2),
+        Err(PhotometryError::TooLarge { .. })
+    ));
+}
+
+/// The CRC-32 of a PNG chunk.
+#[cfg(feature = "photo-decode")]
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & 0_u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+#[cfg(feature = "photo-decode")]
+#[test]
+fn a_photo_above_the_limit_is_refused_before_its_pixels_are_made() {
+    use super::{decode::photo_limits, decode_standard_bytes};
+    assert_eq!(photo_limits().max_alloc, Some(2_028_435_456));
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(1, 1))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("a PNG");
+    bytes[16..20].copy_from_slice(&20_000_u32.to_be_bytes());
+    bytes[20..24].copy_from_slice(&10_000_u32.to_be_bytes());
+    let crc = crc32(&bytes[12..29]);
+    bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+    assert_eq!(
+        decode_standard_bytes(&bytes),
+        Err(PhotometryError::TooLarge { megapixels: 200 })
+    );
+}
+
+#[cfg(all(feature = "photo-decode", not(target_arch = "wasm32")))]
+#[test]
+fn a_raw_photo_that_is_too_large_is_not_read_as_its_preview() {
+    use super::decode::after_raw;
+    let preview = || LinearImage::filled(4, 4, [0.5; 3], SourceKind::Rgb8);
+    let large = PhotometryError::TooLarge { megapixels: 151 };
+    assert_eq!(after_raw(large.clone(), preview), Err(large));
+    let refused = PhotometryError::Unsupported("layout".to_owned());
+    assert_eq!(after_raw(refused.clone(), preview), preview());
+    let missing = || Err(PhotometryError::NoFrames);
+    assert_eq!(after_raw(refused.clone(), missing), Err(refused));
 }
 
 /// One camera at -Y looking at a 10 mm cube at the origin.
@@ -606,7 +673,7 @@ pub(super) fn cube_scene_parts() -> (crate::rough_plan::RoughMesh, RigProfile) {
 #[test]
 fn mesh_masks_mark_outline_edge_inclusion_and_ghosts() {
     let (mesh, rig) = cube_scene_parts();
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let region = stone_region(&scene, 0, 0.1).expect("the cube is in front of the camera");
     assert!(region[0] < 1024 && 1024 < region[2] && region[1] < 768 && 768 < region[3]);
     let grid = WorkingGrid::fit(region, 96).unwrap();
@@ -616,7 +683,7 @@ fn mesh_masks_mark_outline_edge_inclusion_and_ghosts() {
     let (cx, cy) = (to_index(cx), to_index(cy));
 
     let options = MeshMaskOptions::default();
-    let plain = mesh_masks(&scene, 0, &grid, &[], &options);
+    let plain = mesh_masks(&scene, 0, &grid, &[], &options).expect("a small mask");
     // The region's corner lies outside the cube's outline; its centre inside, clear of the band.
     assert!(plain.has(0, 0, flag::OUTSIDE_OUTLINE));
     assert!(plain.is_clear(cx, cy));
@@ -635,7 +702,7 @@ fn mesh_masks_mark_outline_edge_inclusion_and_ghosts() {
         centre: DVec3::ZERO,
         radius_mm: 1.0,
     };
-    let masked = mesh_masks(&scene, 0, &grid, &[marker], &options);
+    let masked = mesh_masks(&scene, 0, &grid, &[marker], &options).expect("a small mask");
     assert!(masked.has(cx, cy, flag::INCLUSION));
     assert!(masked.count(flag::INCLUSION) > 0);
     assert!(masked.count(flag::INCLUSION) < plain.clear_count());

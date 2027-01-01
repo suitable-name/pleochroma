@@ -154,10 +154,10 @@ impl NativeSourceContext {
             ));
         }
         if let Some(rule) = &self.axis_rule
-            && !design
+            && design
                 .crystal_axis_plan
                 .as_ref()
-                .is_some_and(|plan| plan.rule.is_some())
+                .is_none_or(|plan| plan.rule.is_none())
         {
             return Err(format!(
                 "native crystal-axis rule {rule:?} cannot be represented by this trainer"

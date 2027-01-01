@@ -32,6 +32,9 @@ structure. Deeper material lives alongside it in `docs/`:
   frame falls back from GPU to the CPU tracer.
 - [`docs/manual/README.md`](docs/manual/README.md) — the user manual, for
   lapidaries using the app rather than developers working on it.
+- [`docs/manual-authoring.md`](docs/manual-authoring.md) — conventions and checks for writing the manual.
+- [`docs/special-builds.md`](docs/special-builds.md) — features available in special builds.
+- [`docs/design-file.md`](docs/design-file.md) — the `.psdd` file: its versions, optional tables and keys.
 
 ## Build and run
 
@@ -44,20 +47,18 @@ cargo run -p pleochroma-cut
 `types.slint`, and everything under `ui/components/`. The crate needs no platform
 setup beyond what Slint itself requires.
 
-**Where the library lives.** The local catalog database is the file named by
+**Where the library lives.** The local library database is the file named by
 `PLEOCHROMA_LIBRARY` if set; else `facet_diagrams.sqlite` in the process's current
 working directory when that file exists; else `facet_diagrams.sqlite` beside
 `settings.toml` in the per-user app folder (created there on the first start, so a
 Start-menu or Microsoft Store launch never tries to write into the install folder).
-Exports are unaffected by this — every export asks where to save via a native
-dialog, and `./exports/` is only the suggested default.
+Exports do not depend on this. A single file (a design, a cutting sheet, an attachment) asks for its place in a Save dialog. Pictures and tilt videos go into the export folder, which the app asks for at the first export and remembers (`export_directory` in [`docs/settings.md`](docs/settings.md)).
 
-### Icon and console behaviour
+### Icon and Console Behavior
 
-`build.rs` embeds `assets/icon.ico` as a Windows resource, which covers both Explorer's
-view of the `.exe` and the window's own titlebar/taskbar icon — a Win32 window with no
-icon of its own falls back to the executable's first icon resource, so nothing needs to
-ship alongside the binary. Regenerate the icon with:
+`build.rs` embeds `assets/icon.ico` into the `.exe`; Explorer shows it. The titlebar and the
+taskbar show `assets/icon.png`, which every window sets with its `icon` property, because a
+window does not take the icon of the executable. Both files come from one script:
 
 ```
 python scripts/make-icons.py
@@ -78,28 +79,12 @@ console to write to, so `main.rs` installs a `tracing` subscriber
 cargo build -p pleochroma-cut --features gpu
 ```
 
-Routes both the viewport's progressive accumulation *and* the high-resolution
+Routes both the live view's progressive accumulation *and* the high-resolution
 export worker through `pleochroma`'s verified GPU megakernel instead of the
 multithreaded CPU tracer. **Off by default.** The fallback to the CPU tracer is
 per frame (per batch, for an export), not per session, and is a normal outcome,
 not an error — see [`docs/gpu.md`](docs/gpu.md) for exactly when and why it
 happens.
-
-### The `beam` feature (retired)
-
-```
-cargo build -p pleochroma-cut --features beam
-```
-
-**Beam tracing is retired.** The code stays and keeps compiling with this feature, which
-is **off by default** and chains to `pleochroma/beam`. Every beam setting is off by default.
-In the standard build the Beam Tracing boxes (export dialog, tilt video section) and the two
-beam Preferences switches are not shown. Saved settings keep their beam choices: the standard
-build reads them and writes them back unchanged, but never uses them. A render job that asks
-for beams loads and renders without them, with the note "Beam tracing off: this build has no
-beam tracer."; if the path cache is also asked for, it is used. Kept beams share the
-`render_cache` folder and its disk limit, so the standard build's limit and Clear Path Cache can
-delete them.
 
 ### The `adaptive-sampling` feature
 
@@ -107,8 +92,7 @@ delete them.
 cargo build -p pleochroma-cut --features adaptive-sampling
 ```
 
-Adaptive sampling is an **optional build feature, off by default** (the `beam` feature
-includes it). In the standard build the Adaptive Sampling box (export dialog, tilt video
+Adaptive sampling is an **optional build feature, off by default**. In the standard build the Adaptive Sampling box (export dialog, tilt video
 section) and the Preferences switch "Adaptive Sampling in the Viewport" are not shown. Saved
 settings keep their adaptive choices: the standard build reads them and writes them back
 unchanged, but never uses them. A render job that asks for adaptive sampling loads and renders
@@ -129,8 +113,8 @@ asked yet) and read in `main` before any thread or GPU call, which sets `ACO_DEB
 cache folder of its own, `<cache>/pleochroma-cut/mesa-shader-cache-nosched`. GPU rendering is
 about 10 % slower and the first GPU render after switching it on recompiles the shaders once.
 Change it later in Preferences > Graphics Driver (**Restart Now** restarts at once). A restart
-passes the same arguments plus `--restarted-from=<pid>`; the new instance waits for the old
-one to exit before it opens the library. An `ACO_DEBUG` you set yourself is never overridden
+passes the same flags plus `--restarted-from=<pid>` and opens the design file that was open;
+the new instance waits for the old one to exit before it opens the library. An `ACO_DEBUG` you set yourself is never overridden
 (and a restart keeps it); when it already contains `nosched` the shader cache folder still moves.
 It only concerns Mesa's AMD driver. The headless worker has the same switch:
 `--radv-workaround on|off` or `PLEOCHROMA_RADV_WORKAROUND`.
@@ -154,9 +138,9 @@ while a stream runs a debug line on `pleochroma_cut::render_bench` every 5 s sho
 
 ## What it does
 
-- Search and filter your library by title/designer, shape, gear, and range
+- Search and filter your library by title, designer, design ID, tier notes, shape, gear, and range
   filters on refractive index, L/W ratio, volume, and facet count.
-- View a diagram in 3D with `pleochroma`'s full spectral path tracer — orbit camera,
+- View a design in 3D with `pleochroma`'s full spectral path tracer — orbit camera,
   adjustable lighting/exposure/material/quality, live optical-metrics readouts
   (brilliance/fire/scintillation/windowing/extinction) and a tilt-performance
   analysis graph — 181 measured tilt angles (1° steps from −90° to +90°) swept at
@@ -164,8 +148,8 @@ while a stream runs a debug line on `pleochroma_cut::render_bench` every 5 s sho
   readout that interpolates between the measured points.
 - View the cutting-instructions table (facet/angle/index/notes) and any attached
   original files.
-- Edit tab: drag the angle, depth, or index handle on a selected facet in the
-  Solid viewport (Solid, Path-traced, or Both view) to tilt, move, or turn its
+- The editor: drag the angle, depth, or index handle on a selected facet in the
+  Solid picture (Solid, Path-Traced, or Solid + Path-Traced view) to tilt, move, or turn its
   whole tier live, with snapping (Shift for fine steps, a Snap pill to turn it
   off), the tiers that follow outlined before you let go, and one undo step per
   drag — see Chapter 13 of the manual.
@@ -174,7 +158,7 @@ while a stream runs a debug line on `pleochroma_cut::render_bench` every 5 s sho
   library (`.gem` and `.gcs` are converted to `.asc` cutting instructions). Imports run off the UI
   thread with progress, and geometry-derived metadata (proportions, and a
   conservatively classified shape) is measured at import rather than left blank.
-  Export a diagram back out as `.asc` — either its
+  Export a design back out as `.asc` — either its
   original attached file, byte-for-byte, or reconstructed from the stored
   angle/index table if no original is attached (a reconstructed file is
   explicitly marked as such — see `pleochroma-formats`'s and `pleochroma-vault`'s READMEs
@@ -182,11 +166,9 @@ while a stream runs a debug line on `pleochroma_cut::render_bench` every 5 s sho
 - Rename/delete library entries.
 - Export a high-resolution still — 1080p, 4K, or a custom size up to 8192×8192,
   at up to 32768 samples per pixel, in sRGB / Display P3 / Rec.2020 (the two
-  wide-gamut choices carry an embedded ICC profile) — with a live thumbnail of
+  wide-gamut choices carry an embedded ICC profile) — with a live preview of
   the render as it progresses.
-- Every path the app asks for — import source, environment map, certificate
-  folder, and each export destination — is chosen through a native OS file
-  dialog; the text fields remain, so a pasted path still works.
+- Every path is picked in a native file dialog. The certificate folder of the coordinator can also be typed or pasted.
 - Offload rendering to a remote `pleochroma-worker serve` coordinator (which can
   spread it over the render workers that join it) over mutual TLS, with a
   preview-then-handoff model while the camera is moving — see
@@ -202,13 +184,13 @@ src/
     mod.rs            module list; main_window.rs builds and wires the MainWindow
     library/          browse/search/filter, detail loading, import / rename / delete /
                       export-.asc, remote library switch and mirror
-    editor/           the Edit sub-tab: tier list, solve, Deep Solve/Optimize/Retarget,
+    editor/           the design editor: tier table, solve, Deep Solve/Optimize/Retarget,
                       the worked-example guide, templates, `.psdd` design files
     render/           camera/lighting, materials/quality, the high-resolution export's
                       UI side (render_export/)
     remote/           the Remote Coordinator form, Test connection, enrollment, and
                       the preview-then-handoff orchestrator (orchestrator/)
-    batch/            catalogue-wide preview and tilt-curve batches
+    batch/            library-wide preview and tilt-curve batches
     tilt/             tilt profile, hover preview, tilt video export
     solid_preview/    the solid inspection view
     optics/           crystal optics, custom materials, tilt-curve paths
@@ -223,7 +205,7 @@ src/
                       pleochroma::renderer::guide_pass), girdle finish, stone width
     library/          library protocol client, local/remote source, pull mirror
     pixel_buffer.rs   zero-copy RGBA8 -> SharedPixelBuffer transfer
-    preview_render.rs cached catalogue-preview rendering
+    preview_render.rs cached library-preview rendering
   settings/
     model/            pure data/logic (no Slint or threading dependency)
     store.rs          on-disk TOML load/save, infallible on failure
@@ -234,10 +216,11 @@ ui/
   app.slint, theme.slint, types.slint, components/*.slint, icons/*.svg
 ```
 
-`MainWindow` (`ui/app.slint`) layout: a top toolbar (search, shape/gear filters,
-range sliders, import, the Remote Coordinator panel with its denoise toggle), a
-diagram-list panel on the left, and on the right a detail header plus three
-tabs — the 3D viewport, the cutting-instructions table, and attachments.
+`MainWindow` (`ui/app.slint`) layout: the header with the search and the filters on top, the library list on the left, and on the right the places **Design**, **Cutting Instructions** and **Files & Downloads**. The Design place shows the picture with the side panel beside it; its tabs are **Tiers**, **Stone**, **Lighting** and **Render**.
+
+## Licenses
+
+The license of the app is the file `LICENSE`. The SIL Open Font License of the Noto Sans font that draws the text in pictures and on the sheet is `OFL.txt` (the file `crates/pleochroma-text/fonts/OFL.txt`): the Windows installer puts it in the install folder next to the license, the macOS app carries it in its resources and the Microsoft Store package in its root.
 
 ## Testing
 
@@ -250,13 +233,10 @@ harness behind the `ui-harness` feature, UI screenshots, theme-token and guide c
 What the inline tests cover:
 the `HandoffMachine` state machine exhaustively (including an all-state-pairs
 no-panic sweep), settings TOML round trips (including the remote endpoint, the
-migration from the old worker list, and `PreviewScale::Custom`), the debounced
+reading of a `remote_workers` list, and `PreviewScale::Custom`), the debounced
 settings writer, the HDR/remote guard, the live remote lane, tonemap/denoise
 correctness and the "denoise is a no-op at converged sample counts" property,
 quality-preset label/index round trips, and filename sanitization. The Slint
 windows are driven by the UI harness in `tests/ui_harness` (feature `ui-harness`).
-Beam tests do not run under `cargo test`, not even with `--all-features`: they compile
-only with `--cfg beam_tests` (plus the `beam` feature). Run them on request from the
-repository root with `bash scripts/run_beam_tests.sh`.
 **Nothing in the automated tests exercises a live socket to a `pleochroma-worker`**;
 that is checked by hand.

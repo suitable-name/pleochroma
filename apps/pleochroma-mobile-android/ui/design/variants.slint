@@ -76,11 +76,11 @@ export component VariantsScreen inherits Rectangle {
                     TextButton { text: "Rename Selected"; enabled: !VariantsModel.busy && VariantsModel.selected >= 0; clicked => { VariantsModel.rename(); } }
                     TextButton { text: "Update Selected Notes"; enabled: !VariantsModel.busy && VariantsModel.selected >= 0; clicked => { VariantsModel.update-note(); } }
                     TextButton {
-                        text: VariantsModel.confirm-delete ? "Confirm delete saved variant" : "Delete selected…";
+                        text: VariantsModel.confirm-delete ? "Confirm delete saved variant" : "Delete selected...";
                         enabled: !VariantsModel.busy && VariantsModel.selected >= 0;
                         clicked => { if (VariantsModel.confirm-delete) { VariantsModel.remove(); } else { VariantsModel.confirm-delete = true; } }
                     }
-                    Text { text: VariantsModel.busy ? "Working…" : VariantsModel.status; wrap: word-wrap; color: Theme.on-surface; }
+                    Text { text: VariantsModel.busy ? "Working..." : VariantsModel.status; wrap: word-wrap; color: Theme.on-surface; }
                 }
             } }
         }

@@ -14,6 +14,9 @@
 //! short distance apart are tilted by far more than the noise. [`carved_hull_faces`] and
 //! [`is_corner`] are written for that input.
 //!
+//! The corners hold the mesh: every vertex lies within 12 hull tolerances of the hull of the
+//! returned corners, because the planner's consumers use only the corner list.
+//!
 //! The reduction is deterministic: a total-order sort, [`carved_hull_faces`] adds points in
 //! index order, and the corners come out in the order of the sorted, de-duplicated input.
 
@@ -68,7 +71,10 @@ pub struct DesignOutline {
 /// The vertices of the convex hull of `points`, deduplicated and in sorted order; `None` when
 /// a coordinate is not finite or the points have no volume.
 ///
-/// Every returned corner is one of the given points, bit for bit.
+/// Every returned corner is one of the given points, bit for bit, and every given point lies
+/// within 12 hull tolerances of the hull of the returned corners: a point the corner
+/// test left out that sticks out further is added as a corner, and when the corners cannot
+/// even span a volume the exact hull's vertices are returned.
 #[must_use]
 pub fn convex_corners(points: &[DVec3]) -> Option<Vec<DVec3>> {
     if points.is_empty() || points.iter().any(|p| !p.is_finite()) {
@@ -93,13 +99,71 @@ pub fn convex_corners(points: &[DVec3]) -> Option<Vec<DVec3>> {
             normals.entry(i).or_default().push(face.n);
         }
     }
-    Some(
-        normals
-            .into_iter()
-            .filter(|(_, around)| is_corner(around))
-            .map(|(i, _)| pts[i])
-            .collect(),
-    )
+    let mut corners: BTreeSet<usize> = normals
+        .into_iter()
+        .filter(|(_, around)| is_corner(around))
+        .map(|(i, _)| i)
+        .collect();
+    // The corner test reads the tilted triangles' normals; the consumers use only the corner
+    // list, so its own hull is checked against every point and what sticks out is added.
+    loop {
+        match sticking_out(&pts, &corners, eps) {
+            Some(more) if more.is_empty() => break,
+            Some(more) => {
+                let before = corners.len();
+                corners.extend(more);
+                if corners.len() == before {
+                    corners = exact_vertices(&pts, eps)?;
+                    break;
+                }
+            }
+            None => {
+                corners = exact_vertices(&pts, eps)?;
+                break;
+            }
+        }
+    }
+    Some(corners.into_iter().map(|i| pts[i]).collect())
+}
+
+/// How many hull tolerances beyond the faces of the hull of the returned corners a point may
+/// lie. The hull of its own points holds them within [`exact::SOUND_SLACK`] (see
+/// `float_hull_is_sound`); the carved mesh's vertices are snapped to a grid of `1e-9` of the
+/// stone's width (`SNAP_GRID` in the app's `stone_metrics/concave.rs`), which adds
+/// [`CARVED_NOISE_SLACK`] tolerances.
+const HOLD_SLACK: f64 = exact::SOUND_SLACK + CARVED_NOISE_SLACK;
+/// The snap noise of a carved mesh, in hull tolerances: the grid step is the tolerance, a
+/// vertex moves by at most half of it per axis, so a face height by under two.
+///
+/// If a tool shrinks the largest extent below 0.87 of the flat stone's, the noise can exceed
+/// this; the effect is only extra true hull points listed as corners, which stays sound.
+const CARVED_NOISE_SLACK: f64 = 2.0;
+
+/// The indices of the points that stick out of the hull of the `corners` by more than
+/// [`HOLD_SLACK`] tolerances: per face of that hull the point farthest above it (the first on
+/// a tie). Empty when the corners hold every point; `None` when the corners have no volume.
+fn sticking_out(pts: &[DVec3], corners: &BTreeSet<usize>, eps: f64) -> Option<BTreeSet<usize>> {
+    let corner_points: Vec<DVec3> = corners.iter().map(|&i| pts[i]).collect();
+    let faces = super::hull_faces(&corner_points, eps)?;
+    let bound = HOLD_SLACK * eps;
+    let mut out = BTreeSet::new();
+    for face in faces.iter().filter(|f| f.n != DVec3::ZERO) {
+        let mut best: Option<(f64, usize)> = None;
+        for (i, &p) in pts.iter().enumerate() {
+            let height = face.n.dot(p) - face.d;
+            if height > bound && best.is_none_or(|(top, _)| height > top) {
+                best = Some((height, i));
+            }
+        }
+        out.extend(best.map(|(_, i)| i));
+    }
+    Some(out)
+}
+
+/// Every vertex of the exact hull of `pts`; `None` when they have no volume.
+fn exact_vertices(pts: &[DVec3], eps: f64) -> Option<BTreeSet<usize>> {
+    let faces = exact::exact_hull_faces(pts, eps)?;
+    Some(faces.iter().flat_map(|f| f.v).collect())
 }
 
 /// The triangles of the convex hull of `pts` (sorted and de-duplicated), outward wound;
@@ -118,8 +182,9 @@ pub fn convex_corners(points: &[DVec3]) -> Option<Vec<DVec3>> {
 /// surface. A list longer than `2n`, or one that is not closed, is the sign of a float
 /// visibility test that contradicted itself (the edge between two faces then has two owners and
 /// the list grows at every later point): the hull is then built again with exact visibility.
-/// The faces of a carved mesh are tilted by the noise of its vertices, so the check that no
-/// point lies above a face, which [`hull_faces`](super::hull_faces) adds, does not apply here.
+/// The faces of a carved mesh are tilted by the noise of its vertices, so no bound on a point
+/// above one of THESE faces exists; [`convex_corners`] checks instead that the corners it
+/// returns hold every point.
 fn carved_hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
     let (seed, seed_faces) = first_tetrahedron(pts, eps)?;
     let mut store = FaceStore::new(seed_faces);
@@ -519,13 +584,9 @@ mod tests {
         assert_eq!(with_dimple.extents, plain.extents);
     }
 
-    #[test]
-    fn points_on_the_top_edges_a_rounding_step_below_the_corners_are_not_corners() {
-        // What a carved mesh gives: the exact corners from the untouched side polygons, and
-        // on the top edges the points where the tool's tessellation planes cut the top
-        // polygon, snapped a few 1e-9 below the top plane, some very close to a corner. The
-        // hull's triangles through a close pair are tilted by far more than the rounding,
-        // which the corner test must not read as extra planes through the edge points.
+    /// A box with points a rounding step below its top edges and a dimple, as a carved mesh
+    /// gives them.
+    fn noisy_box() -> Vec<DVec3> {
         let mut cloud = box_corners();
         let y = 2.0 - 2e-9;
         for x in [
@@ -543,6 +604,86 @@ mod tests {
             DVec3::new(2.2, 2.0, 2.8),
             DVec3::new(2.0, 1.7, 3.0),
         ]);
+        cloud
+    }
+
+    /// The apex of a flat roof over the box, a hair above the top face: its facets meet the
+    /// top at an angle under [`COPLANAR_ANGLE`].
+    const FLAT_APEX: DVec3 = DVec3::new(2.0, 2.0 + 4e-5, 3.0);
+
+    /// A vertex whose facets meet the others flatter than the coplanar angle is still a
+    /// corner of the outline: it sticks out of the hull of the other corners by far more than
+    /// the hull's tolerance, and the height is the stone's.
+    #[test]
+    fn a_vertex_whose_facets_meet_flatter_than_the_coplanar_angle_stays_in_the_outline() {
+        let mut cloud = box_corners();
+        cloud.push(FLAT_APEX);
+        let outline = design_outline(&cloud).expect("outline");
+        assert_eq!(outline.corners.len(), 9, "{:?}", outline.corners);
+        assert!(
+            outline.corners.contains(&FLAT_APEX),
+            "the apex is a corner, bit for bit"
+        );
+        assert_eq!(outline.extents.height.to_bits(), (2.0_f64 + 4e-5).to_bits());
+    }
+
+    /// Whatever the corner test decides, every point lies within the hold slack of the
+    /// hull of the returned corners.
+    #[test]
+    fn every_point_lies_within_the_slack_of_the_hull_of_the_corners() {
+        let stuck: Vec<DVec3> = include_str!("testdata/stuck_design_outline.txt")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let xyz: Vec<f64> = line
+                    .split_whitespace()
+                    .map(|word| word.parse().expect("a number"))
+                    .collect();
+                DVec3::new(xyz[0], xyz[1], xyz[2])
+            })
+            .collect();
+        let mut apex = box_corners();
+        apex.push(FLAT_APEX);
+        for (what, cloud) in [("stuck", stuck), ("noisy box", noisy_box()), ("apex", apex)] {
+            let (pts, eps) = prepared(&cloud);
+            let corners = convex_corners(&cloud).expect("a hull");
+            let faces = super::super::hull_faces(&corners, eps).expect("the corners have volume");
+            for face in &faces {
+                for &p in &pts {
+                    let height = face.n.dot(p) - face.d;
+                    assert!(height <= HOLD_SLACK * eps, "{what}: a point {height} above");
+                }
+            }
+        }
+    }
+
+    /// `sticking_out` names the one point a hull of the other corners leaves out, none
+    /// when the corners hold all, and `None` when they span no volume.
+    #[test]
+    fn sticking_out_names_the_point_the_corner_hull_leaves_out() {
+        let (pts, eps) = prepared(&box_corners());
+        assert_eq!(pts.len(), 8);
+        let all: BTreeSet<usize> = (0..8).collect();
+        assert_eq!(sticking_out(&pts, &all, eps), Some(BTreeSet::new()));
+        for left_out in 0..8 {
+            let mut seven = all.clone();
+            seven.remove(&left_out);
+            assert_eq!(
+                sticking_out(&pts, &seven, eps),
+                Some(BTreeSet::from([left_out]))
+            );
+        }
+        assert_eq!(sticking_out(&pts, &BTreeSet::from([0, 1, 2]), eps), None);
+    }
+
+    #[test]
+    fn points_on_the_top_edges_a_rounding_step_below_the_corners_are_not_corners() {
+        // What a carved mesh gives: the exact corners from the untouched side polygons, and
+        // on the top edges the points where the tool's tessellation planes cut the top
+        // polygon, snapped a few 1e-9 below the top plane, some very close to a corner. The
+        // hull's triangles through a close pair are tilted by far more than the rounding,
+        // which the corner test must not read as extra planes through the edge points.
+        let cloud = noisy_box();
         let outline = design_outline(&cloud).expect("outline");
         assert_eq!(outline.corners.len(), 8, "{:?}", outline.corners);
         assert_eq!(bits(&outline.corners), bits(&box_corners()));

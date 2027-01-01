@@ -8,11 +8,11 @@ use crate::{
         Ctx,
         state::{SolveState, WebApp},
     },
-    editor::{history, optimize, settings},
+    editor::{history, optimize, paths, settings, stone},
 };
-use pleochroma_editor::scratch::{PushedScratch, ScratchDelta};
+use pleochroma_editor::scratch::{PushedScratch, ScratchGroups};
 use slint::{ComponentHandle, Timer, TimerMode};
-use std::{cell::RefCell, time::Duration};
+use std::{cell::RefCell, collections::BTreeSet, time::Duration};
 
 /// How often the panels check the app state for changes they did not cause.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -48,6 +48,9 @@ struct Fingerprint {
     tab: i32,
     collapsed: bool,
     settings_open: bool,
+    link_material: bool,
+    /// Optimize's selection limit and budget (`optimize::availability_inputs`).
+    optimize: (Option<BTreeSet<usize>>, usize),
 }
 
 /// The poll's memory.
@@ -80,8 +83,8 @@ fn fingerprint(ctx: &Ctx) -> Option<Fingerprint> {
             dirty: d.session.is_dirty(),
             tiers: d.session.design.tiers.len(),
             concave_tiers: d.session.design.concave_tiers.len(),
-            can_undo: d.session.history.can_undo(),
-            can_redo: d.session.history.can_redo(),
+            can_undo: d.session.history().can_undo(),
+            can_redo: d.session.history().can_redo(),
         }),
         selected: app.selected_tier,
         selected_concave: app.design.as_ref().and_then(|d| d.session.selected_concave),
@@ -90,6 +93,11 @@ fn fingerprint(ctx: &Ctx) -> Option<Fingerprint> {
         tab: inspector.get_tab(),
         collapsed: inspector.get_collapsed(),
         settings_open: ui.global::<DesignSettingsModel>().get_open(),
+        link_material: app.settings.link_material,
+        optimize: optimize::availability_inputs(
+            &ui,
+            app.design.as_ref().map(|d| &d.session.multi_selected),
+        ),
     })
 }
 
@@ -143,8 +151,11 @@ fn push(ctx: &Ctx, now: &Fingerprint) {
         form::clear_all(&ui);
         concave::clear_all(&ui);
         settings::clear(&ui);
+        stone::clear(&ui);
+        crate::editor::compare::invalidate_inline(ctx);
         optimize::clear(&ui);
         history::clear(&ui);
+        paths::availability_written(ctx);
         return;
     }
     with_pcx(ctx, previous.as_ref(), now, |pcx| {
@@ -155,9 +166,11 @@ fn push(ctx: &Ctx, now: &Fingerprint) {
         readouts::push(pcx);
         preform::push(pcx);
         settings::push(pcx);
+        stone::push(pcx);
         optimize::push(pcx);
         history::push(pcx);
     });
+    paths::availability_written(ctx);
 }
 
 /// Runs `f` on the current state as a [`PushCtx`], for a callback that needs the rows or
@@ -196,22 +209,18 @@ fn build<R>(
             if replaced {
                 panels.scratch = PushedScratch::default();
             }
-            panels.scratch.record(design)
+            panels
+                .scratch
+                .record(design, design_state.session.printed_proportions().as_ref())
         })
     } else {
         // A callback's view: no group counts as changed.
-        ScratchDelta {
-            material: false,
-            gear: false,
-            symmetry: false,
-            preform: false,
-            girdle: false,
-            meta: false,
-        }
+        ScratchGroups::default()
     };
     let previous_design = previous.and_then(|p| p.design.as_ref());
     let pcx = PushCtx {
         ui: &ui,
+        ctx,
         app: &app,
         design_state,
         design,

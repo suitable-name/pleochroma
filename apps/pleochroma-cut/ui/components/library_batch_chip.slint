@@ -1,0 +1,46 @@
+import { Theme } from "../theme.slint";
+import { LibraryBatchModel } from "../models/library_batch.slint";
+import { TouchButton } from "touch_button.slint";
+
+// The hidden library batch on the status strip: the look and size of an activity chip, without a
+// Cancel (the batch dialog has it). A press shows the dialog again.
+export component LibraryBatchChip inherits Rectangle {
+    // A strip too narrow for any text keeps the dot; the button keeps its name.
+    in property <bool> narrow: false;
+
+    width: layout.preferred-width;
+    height: max(18px, layout.preferred-height);
+    border-radius: Theme.radius-sm;
+    background: Theme.accent-cyan;
+
+    layout := HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        spacing: 6px;
+
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: Theme.bg-darkest;
+        }
+
+        if !root.narrow: Text {
+            text: LibraryBatchModel.label;
+            font-size: 10px;
+            font-weight: 700;
+            color: Theme.bg-darkest;
+            vertical-alignment: center;
+        }
+    }
+
+    TouchButton {
+        label: LibraryBatchModel.label;
+        hint: "Show the batch again.";
+        ring_color: Theme.bg-darkest;
+        clicked => { LibraryBatchModel.show(); }
+    }
+}

@@ -1,5 +1,6 @@
 //! Stop After This Job: the queue finishes the job that renders and then starts nothing more.
 
+use crate::gui::messages::MessageKind;
 use super::JobController;
 
 impl JobController {
@@ -21,8 +22,8 @@ impl JobController {
             } else {
                 "The queue goes on after this job."
             },
-            "info",
+            MessageKind::Info,
         );
-        self.refresh();
+        self.show();
     }
 }

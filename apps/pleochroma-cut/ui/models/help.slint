@@ -21,7 +21,7 @@ export struct HelpNavItem {
 }
 
 // One block of the page. `kind`: 0 paragraph, 1 heading, 2 list item, 3 quote, 4 code,
-// 5 table row, 6 figure, 7 rule (`gui::help::markdown::BlockKind::code`).
+// 5 table row, 6 figure, 7 rule (`pleochroma_editor::help::markdown::BlockKind::code`).
 export struct HelpBlock {
     kind: int,
     // A heading's level, 1 to 6.
@@ -32,10 +32,13 @@ export struct HelpBlock {
     marker: string,
     // The text of a paragraph, list item or quote, with its bold, links and code.
     text: styled-text,
-    // A heading's words, a code block's lines, a figure's description.
+    // The block's words without formatting: what a heading, a code block and a figure draw,
+    // and what a screen reader reads of a paragraph, a list item and a quote.
     plain: string,
     // The cells of a table row, and the relative width of each column.
     cells: [styled-text],
+    // The words of each cell without formatting, for a screen reader.
+    cell_words: [string],
     weights: [float],
     // The row is a table's header row.
     header: bool,
@@ -57,9 +60,12 @@ export struct HelpSearchHit {
 export struct GlossaryRow {
     term: string,
     text: styled-text,
+    // `text` without formatting, for a screen reader.
+    words: string,
 }
 
-// The places the "?" buttons open: `HelpButton { topic: HelpTopics.tier-form }`. The list is
+// The places of the manual that a "?" button or Rust (`gui::help::context`) opens:
+// `HelpButton { topic: HelpTopics.tier-form }`. The list is
 // the same as `gui::help::topics::TOPICS`; a test keeps them equal and another checks
 // that every id still names a heading of the manual.
 export global HelpTopics {
@@ -68,17 +74,17 @@ export global HelpTopics {
     out property <string> concave-tier: "16-concave-tiers#adding-a-concave-tier";
     out property <string> preform-tab: "04-editing-tiers#preform-proportions-and-yield";
     out property <string> optimize-tab: "08-deep-solve-optimize-adopt#optimize";
-    out property <string> schedule-tab: "03-loading-and-tier-list#the-cutting-order-cutting-instructions";
-    out property <string> tier-table: "03-loading-and-tier-list#reading-the-tier-list";
+    out property <string> design-paths: "31-design-paths";
+    out property <string> tier-table: "03-loading-and-tier-list#reading-the-tier-table";
     out property <string> design-settings: "06-materials-and-refractive-index#ri-override-vs-material";
+    out property <string> gear-remap: "34-girdle-size-targets-and-relations#changing-the-gear";
     out property <string> solid-view: "13-solid-inspection-view#view-choices-and-combinations";
     out property <string> diagram-view: "13-solid-inspection-view#diagram-view";
-    out property <string> live-render: "02-catalogue-and-viewing#the-3d-viewport";
-    out property <string> parameters-dock: "02-catalogue-and-viewing#the-parameters-dock";
-    out property <string> stone-tab: "02-catalogue-and-viewing#the-stone-tab";
-    out property <string> lighting-tab: "02-catalogue-and-viewing#the-lighting--environment-tab";
-    out property <string> render-output-tab: "02-catalogue-and-viewing#the-render--output-tab";
-    out property <string> retarget: "14-retarget-snapshot-compare-tilt-curves#retarget";
+    out property <string> live-render: "02-catalogue-and-viewing#the-picture-of-the-stone";
+    out property <string> stone-tab: "33-the-side-panel#the-stone-tab";
+    out property <string> lighting-tab: "33-the-side-panel#the-lighting-tab";
+    out property <string> render-output-tab: "33-the-side-panel#the-render-tab";
+    out property <string> retarget: "35-retargeting-a-design";
     out property <string> compare: "14-retarget-snapshot-compare-tilt-curves#visual-beforeafter-comparison";
     out property <string> material-editor: "29-custom-materials-and-color-patterns#custom-materials";
     out property <string> export-dialog: "09-rendering-and-export#opening-the-export-dialog";
@@ -88,10 +94,8 @@ export global HelpTopics {
     out property <string> sweep: "21-angle-sweeps";
     out property <string> history: "18-history-and-variants";
     out property <string> command-palette: "19-command-palette-and-keyboard";
-    out property <string> solve: "05-solving#what-solve-does";
     out property <string> deep-solve: "08-deep-solve-optimize-adopt#deep-solve";
-    out property <string> tilt-curves: "02-catalogue-and-viewing#reading-the-tilt-performance-graph";
-    out property <string> saving: "11-saving-and-file-formats";
+    out property <string> tilt-curves: "32-how-the-figures-are-measured#reading-the-tilt-chart";
     out property <string> remote-worker: "10-remote-worker-setup";
     out property <string> new-design: "07-new-design-worked-example#step-1-the-new-design-dialog";
     out property <string> import-designs: "01-getting-started#bringing-your-own-designs-in";
@@ -105,7 +109,7 @@ export global HelpTopics {
     out property <string> library: "02-catalogue-and-viewing#searching-and-filtering";
     out property <string> filters: "02-catalogue-and-viewing#advanced-filters-panel";
     out property <string> empty-state: "01-getting-started#starting-from-nothing-the-empty-state";
-    out property <string> cutting-table: "02-catalogue-and-viewing#the-cutting-instructions-tab";
+    out property <string> cutting-table: "02-catalogue-and-viewing#the-cutting-instructions-place";
     out property <string> simple-advanced: "17-preferences-and-accessibility#simple-and-advanced";
     out property <string> shortcuts: "appendix-b-keyboard-shortcuts";
     out property <string> glossary: "appendix-a-glossary";
@@ -113,10 +117,11 @@ export global HelpTopics {
     out property <string> crystal-axis-stone: "25-crystal-axis#the-stone-tab";
     out property <string> crystal-axis-rough: "25-crystal-axis#the-axis-of-the-rough";
     out property <string> materials: "06-materials-and-refractive-index";
-    out property <string> face-up-figures: "02-catalogue-and-viewing#how-the-face-up-figures-are-measured";
-    out property <string> coordinator: "30-the-coordinator-window";
-    out property <string> pairing-link: "30-the-coordinator-window#pairing-another-computer";
+    out property <string> face-up-figures: "32-how-the-figures-are-measured";
 }
+
+// How far the manual is on its way from the program's text to the parsed chapters.
+export enum ManualState { loading, ready, failed }
 
 export global HelpModel {
     // --- Opening the manual (every window) -------------------------------------------
@@ -138,7 +143,7 @@ export global HelpModel {
     in property <[HelpBlock]> blocks: [];
     // The section to bring into view, and whether that is still to be done: the page sets
     // `scroll_pending` back to false once its layout has placed the heading.
-    in-out property <int> scroll_section: 0;
+    in property <int> scroll_section: 0;
     in-out property <bool> scroll_pending: false;
     // Whether Back and Forward have somewhere to go.
     in property <bool> can_back: false;
@@ -175,4 +180,49 @@ export global HelpModel {
     callback open_glossary(string);
     // The dialog's search box changed.
     callback glossary_search(string);
+
+    // --- The state of the manual (both windows) --------------------------------------
+
+    // The manual and its glossary: being read, there, or not readable. Both windows'
+    // instances get it.
+    in property <ManualState> manual_state: loading;
+
+    // The line above the search results.
+    public pure function search_line() -> string {
+        if root.manual_state == ManualState.loading {
+            return "Searching once the manual is loaded...";
+        }
+        if root.manual_state == ManualState.failed {
+            return "The manual could not be loaded. Press Contents to try again.";
+        }
+        if root.hits.length == 0 {
+            return "No section of the manual matches \"" + root.search_text + "\".";
+        }
+        return (root.hits.length == 1 ? "1 section matches" : root.hits.length + " sections match")
+            + " \"" + root.search_text + "\"";
+    }
+
+    // The count beside the glossary's title.
+    public pure function glossary_count() -> string {
+        if root.manual_state == ManualState.loading {
+            return "Loading...";
+        }
+        if root.manual_state == ManualState.failed {
+            return "";
+        }
+        return root.glossary_rows.length == root.glossary_total
+            ? root.glossary_total + " terms"
+            : root.glossary_rows.length + " of " + root.glossary_total + " terms";
+    }
+
+    // The line above the glossary's rows, "" when the rows speak for themselves.
+    public pure function glossary_line() -> string {
+        if root.manual_state == ManualState.loading {
+            return "Loading the glossary...";
+        }
+        if root.manual_state == ManualState.failed {
+            return "The glossary could not be loaded. Close this window and open it again to try once more.";
+        }
+        return root.glossary_rows.length == 0 ? "No term matches \"" + root.glossary_query + "\"." : "";
+    }
 }

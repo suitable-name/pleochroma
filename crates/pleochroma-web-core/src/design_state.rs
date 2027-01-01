@@ -1,19 +1,48 @@
 //! [`DesignState`]: the loaded design and what a save needs to write it back.
 //!
 //! That is everything the desktop would write -- its editor session, where it came from
-//! ([`DesignSource`]), the printed proportions, the `[meta]` table and attachments of a design
-//! file, and the snapshots of the custom materials the design has used.
+//! ([`DesignSource`]), the `[meta]` table and attachments of a design file, the custom material
+//! that file carries, and the file the design was opened from or last saved to ([`SavedFile`]).
 //!
-//! Plain data over `EditorSession`, no window and no DOM, so the snapshot bookkeeping (a snapshot
-//! belongs to its NAME) is tested natively. The page's `app::state::WebApp` holds one.
+//! Plain data over `EditorSession`, no window and no DOM, so it is tested natively. The page's
+//! `app::state::WebApp` holds one.
 
-use pleochroma::{geometry::stone_metrics::ExternalProportions, optics::materials::GemMaterial};
-use pleochroma_cut_core::native::{AttachmentBlob, CustomMaterialSnapshot, DesignMetadata};
-use pleochroma_editor::EditorSession;
-use std::collections::BTreeMap;
+use crate::{document_material::CarriedMaterial, storage_keys};
+use pleochroma_cut_core::native::{AttachmentBlob, CompatColorMemo, DesignMetadata};
+pub use pleochroma_editor::raw_text::view::SavedKind;
+use pleochroma_editor::{EditorSession, embedded_material::EmbeddedMaterial};
+use pleochroma_vault::model::design_key::resolve_design_uuid;
 
 /// The longest value, in characters, the dock's design-info text shows for one field.
 const INFO_VALUE_CHARS: usize = 200;
+
+/// The file a design was opened from or last saved to, as "Edit as Text"'s
+/// "Compare With..." reads it.
+///
+/// It holds the file's name, which kind of file it is (which decides how the comparison reads
+/// the text) and the file's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedFile {
+    /// The file name the browser reported or the download was named (`round.psdd`,
+    /// `round.asc`).
+    pub name: String,
+    /// The kind of file: a `.psdd` design file or bare `.asc` cutting instructions.
+    pub kind: SavedKind,
+    /// The file's text as it was opened or saved.
+    pub text: String,
+}
+
+impl SavedFile {
+    /// The saved file `name` of `kind`, with its `text`.
+    #[must_use]
+    pub fn new(kind: SavedKind, name: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            text: text.into(),
+        }
+    }
+}
 
 /// Where the current design came from, for the status strip and the dock.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +74,19 @@ impl DesignSource {
     }
 }
 
+/// The name-based UUID name of a design file opened in the browser.
+///
+/// The name is `browser-file:<file name>#<sha256 of the text>`. Passed to
+/// [`DesignState::with_design_uuid`] as the catalogue url, so reopening the unchanged file
+/// finds its side data (its lighting) until a Save writes the id into the file.
+#[must_use]
+pub fn browser_file_url(name: &str, text: &str) -> String {
+    format!(
+        "browser-file:{name}#{}",
+        storage_keys::sha256_hex(text.as_bytes())
+    )
+}
+
 /// The loaded design and everything a save needs to write it back the way the
 /// desktop would.
 pub struct DesignState {
@@ -54,23 +96,25 @@ pub struct DesignState {
     pub asc_filename: Option<String>,
     /// Where it came from.
     pub source: DesignSource,
-    /// The printed proportions a design file carried in its `[source]` table.
-    pub printed_proportions: Option<ExternalProportions>,
-    /// The snapshot of every custom material this design has used, keyed by the
-    /// material's name in ASCII lower case; a save writes the one the design names now
-    /// ([`Self::custom_snapshot`]).
-    ///
-    /// A snapshot belongs to its NAME: the design's material name selects which one a
-    /// save carries; a name with no snapshot saves none (the file then names a material
-    /// this build cannot restore, exactly as before). Fill it through
-    /// [`Self::remember_custom_snapshot`], which does the keying.
-    pub custom_snapshots: BTreeMap<String, CustomMaterialSnapshot>,
-    /// The `[meta]` table a design file carried (empty for any other source), written
-    /// back on the next save with a fresh `modified_at`; unknown keys included.
+    /// The custom materials this document holds under selection names of their own, kept as
+    /// long as it is open: the opened file's, and those stored designs (variants) brought in.
+    /// Empty when every material is a built-in or the library's.
+    pub carried: Vec<CarriedMaterial>,
+    /// The `[meta]` table a design file carried (empty for any other source, apart from the
+    /// UUID [`Self::with_design_uuid`] assigns at open), written back on the next save with
+    /// a fresh `modified_at`; unknown keys included.
     pub metadata: DesignMetadata,
-    /// The attachments a design file carried, kept byte for byte and written back on
-    /// the next save.
+    /// The attachments a design file carried: the bytes are kept as read and written back
+    /// on the next save, and the loader makes every name writable.
     pub attachments: Vec<AttachmentBlob>,
+    /// The `.psdd` design file or bare `.asc` file the design was opened from or last saved
+    /// to ("Compare With... > Saved File on Disk" reads it); `None` for a design with no
+    /// such file behind it yet -- a template, a converted or restored design, or one
+    /// opened from the library. A bare Save .asc or Save to Library leaves it unchanged.
+    pub saved_file: Option<SavedFile>,
+    /// The legacy color triple of the design's color variant, solved once for the saves and
+    /// autosaves of this document.
+    pub compat_color: CompatColorMemo,
 }
 
 impl DesignState {
@@ -81,11 +125,58 @@ impl DesignState {
             session,
             asc_filename: None,
             source,
-            printed_proportions: None,
-            custom_snapshots: BTreeMap::new(),
+            carried: Vec::new(),
             metadata: DesignMetadata::default(),
             attachments: Vec::new(),
+            saved_file: None,
+            compat_color: CompatColorMemo::default(),
         }
+    }
+
+    /// This design with its opening UUID settled by the desktop's rule
+    /// ([`resolve_design_uuid`]).
+    ///
+    /// A valid stored id is kept exactly, a design with a `catalogue_url` (the library
+    /// entry's url, or an opened file's [`browser_file_url`]) takes that url's name-based
+    /// UUID, and anything else asks `fresh()` for a new one. The next Save writes the id
+    /// into the file (`design_meta::stamped_for_save` keeps an id the design already has).
+    #[must_use]
+    pub fn with_design_uuid(
+        mut self,
+        catalogue_url: Option<&str>,
+        fresh: impl FnOnce() -> String,
+    ) -> Self {
+        self.metadata.id = resolve_design_uuid(&self.metadata.id, catalogue_url, fresh);
+        self
+    }
+
+    /// The saved file an opened design remembers: a picked or dropped `.psdd` design file
+    /// ([`DesignSource::DesignFile`]) keeps the file's name and text as [`SavedKind::Design`],
+    /// a bare `.asc` ([`DesignSource::Asc`]) as [`SavedKind::Asc`]; a template, converted or
+    /// restored design (and a design opened from the library) remembers none.
+    #[must_use]
+    pub fn saved_file_for_opening(
+        source: &DesignSource,
+        name: &str,
+        text: &str,
+    ) -> Option<SavedFile> {
+        match source {
+            DesignSource::DesignFile => Some(SavedFile::new(SavedKind::Design, name, text)),
+            DesignSource::Asc => Some(SavedFile::new(SavedKind::Asc, name, text)),
+            DesignSource::Template(_) | DesignSource::Converted(_) | DesignSource::Restored => None,
+        }
+    }
+
+    /// Remembers `file` as the design's saved file: the `.psdd` or `.asc` file a picked or
+    /// dropped file was opened from ("Compare With..." reads it).
+    pub fn remember_saved_file(&mut self, file: SavedFile) {
+        self.saved_file = Some(file);
+    }
+
+    /// Remembers the design file `name` with the `text` File > Save Design just downloaded:
+    /// "Compare With..."'s Saved File on Disk compares against it.
+    pub fn remember_saved_design(&mut self, name: &str, text: &str) {
+        self.saved_file = Some(SavedFile::new(SavedKind::Design, name, text));
     }
 
     /// The read-only "Design info" text for the dock: title, designer, source, notes,
@@ -121,32 +212,31 @@ impl DesignState {
         .join("\n")
     }
 
-    /// Remembers `snapshot` as the snapshot of the custom material called `name` (any
-    /// earlier one of that name, ignoring ASCII case, is replaced).
-    pub fn remember_custom_snapshot(&mut self, name: &str, snapshot: CustomMaterialSnapshot) {
-        self.custom_snapshots
-            .insert(name.to_ascii_lowercase(), snapshot);
-    }
-
-    /// Forgets the snapshot of the custom material called `name`, if one is kept.
-    pub fn forget_custom_snapshot(&mut self, name: &str) {
-        self.custom_snapshots.remove(&name.to_ascii_lowercase());
-    }
-
-    /// The custom-material snapshot a native save should carry: the one kept under the
-    /// name the design's material has NOW ([`Self::custom_snapshots`]), `None` when that
-    /// name is a built-in's or no snapshot is kept for it (a snapshot of another
-    /// material the design used earlier must not be written under this name).
+    /// The design with its material under the name files state: what the keys of stored data
+    /// about this stone (the cutting marks) are taken from.
     #[must_use]
-    pub fn custom_snapshot(&self) -> Option<&CustomMaterialSnapshot> {
-        let name = self.session.design.material.name.as_deref()?;
-        let builtin = GemMaterial::all_materials()
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(name));
-        if builtin {
-            return None;
+    pub fn native_named_design(&self) -> pleochroma_cut_core::Design {
+        let mut design = self.session.design.clone();
+        if let Some(embedded) = self.embedded() {
+            embedded.restore_native_name(&mut design);
         }
-        self.custom_snapshots.get(&name.to_ascii_lowercase())
+        design
+    }
+
+    /// The document's own material the open design is cut from, when it is cut from one.
+    #[must_use]
+    pub fn embedded(&self) -> Option<&EmbeddedMaterial> {
+        self.embedded_named(self.session.design.material.name.as_deref())
+    }
+
+    /// The document's own material selected as `name`, for a design that is not the open one
+    /// (a trial, a path, a variant).
+    #[must_use]
+    pub fn embedded_named(&self, name: Option<&str>) -> Option<&EmbeddedMaterial> {
+        self.carried
+            .iter()
+            .map(|carried| &carried.embedded)
+            .find(|embedded| Some(embedded.selection_name.as_str()) == name)
     }
 
     /// The name the status strip shows: the `.asc` name, else "Untitled design".
@@ -172,7 +262,7 @@ mod tests {
     use super::*;
     use pleochroma_editor::loading::{parse_new_design_form, parse_preform_form};
 
-    /// An empty design with no custom snapshot, built the way New Design builds one.
+    /// An empty design with no carried material, built the way New Design builds one.
     fn design_state() -> DesignState {
         let preform = parse_preform_form(1, "1.50", "1.00", "1.50", 96).expect("preform");
         let spec = parse_new_design_form(96, preform, "8", true, 0).expect("spec");
@@ -182,56 +272,134 @@ mod tests {
         )
     }
 
-    /// A snapshot whose `mean_ri` tells it apart from the others.
-    fn snapshot(mean_ri: f64) -> CustomMaterialSnapshot {
-        CustomMaterialSnapshot::new(mean_ri, 0.01, 0.0, None, "Cubic", "Isotropic")
-    }
-
-    fn name_the_material(state: &mut DesignState, name: &str) {
-        state.session.design.material.name = Some(name.to_string());
-    }
-
     #[test]
-    fn the_saved_snapshot_is_the_named_materials() {
+    fn the_saved_file_follows_open_and_save_design() {
+        // One built the way `commit_opened` builds it for an opened `.psdd`: the file's
+        // name and text kept, as a design file.
+        let text = "format = \"pleochroma-design\"\n";
+        let opened =
+            DesignState::saved_file_for_opening(&DesignSource::DesignFile, "stone.psdd", text)
+                .expect("an opened design file is the saved file");
+        assert_eq!(opened.name, "stone.psdd");
+        assert_eq!(opened.kind, SavedKind::Design);
+        assert_eq!(opened.text, text);
         let mut state = design_state();
-        state.remember_custom_snapshot("A", snapshot(1.5));
-        state.remember_custom_snapshot("B", snapshot(1.9));
-
-        name_the_material(&mut state, "A");
-        assert!((state.custom_snapshot().expect("A's").mean_ri - 1.5).abs() < 1e-12);
-
-        name_the_material(&mut state, "B");
-        assert!((state.custom_snapshot().expect("B's").mean_ri - 1.9).abs() < 1e-12);
-
-        name_the_material(&mut state, "Sapphire");
-        assert!(state.custom_snapshot().is_none(), "a built-in saves none");
-
-        name_the_material(&mut state, "c");
         assert!(
-            state.custom_snapshot().is_none(),
-            "an unknown custom saves none"
+            state.saved_file.is_none(),
+            "a design from a template has no saved file"
+        );
+        state.remember_saved_file(opened);
+        let kept = state.saved_file.as_ref().expect("the opened file is kept");
+        assert_eq!(
+            (kept.name.as_str(), kept.kind, kept.text.as_str()),
+            ("stone.psdd", SavedKind::Design, text)
         );
 
-        state.session.design.material.name = None;
-        assert!(state.custom_snapshot().is_none(), "no material saves none");
+        // Save Design replaces it with the downloaded design file's name and text.
+        state.remember_saved_design("round.psdd", "downloaded");
+        let saved = state.saved_file.as_ref().expect("the saved design is kept");
+        assert_eq!(
+            (saved.name.as_str(), saved.kind, saved.text.as_str()),
+            ("round.psdd", SavedKind::Design, "downloaded")
+        );
+
+        // A bare `.asc` remembers its own kind; a template, converted or restored design
+        // remembers nothing.
+        let asc = DesignState::saved_file_for_opening(&DesignSource::Asc, "round.asc", "g 96 0.0")
+            .expect("an opened .asc is the saved file");
+        assert_eq!(
+            (asc.name.as_str(), asc.kind, asc.text.as_str()),
+            ("round.asc", SavedKind::Asc, "g 96 0.0")
+        );
+        for source in [
+            DesignSource::Template("Empty".to_string()),
+            DesignSource::Converted(".gcs"),
+            DesignSource::Restored,
+        ] {
+            assert!(
+                DesignState::saved_file_for_opening(&source, "stone.psdd", text).is_none(),
+                "{source:?} must remember no saved file"
+            );
+        }
+    }
+
+    const FILE_ID: &str = "0b9e6a4e-5f1d-4c7a-9a52-1e3f7d8c2b10";
+
+    fn fresh_one() -> String {
+        crate::design_meta::uuid_v4_from_bytes([1; 16])
+    }
+
+    fn fresh_other() -> String {
+        crate::design_meta::uuid_v4_from_bytes([2; 16])
     }
 
     #[test]
-    fn names_match_ignoring_ascii_case() {
-        let mut state = design_state();
-        state.remember_custom_snapshot("My Glass", snapshot(1.6));
+    fn every_opened_design_has_a_uuid() {
+        let asc_text = "g 96 0.0\n";
+        let from_file = || {
+            design_state().with_design_uuid(Some(&browser_file_url("round.asc", asc_text)), || {
+                panic!("the file url decides the UUID")
+            })
+        };
+        let first = from_file();
+        assert!(
+            pleochroma_formats::native::design::is_uuid(&first.metadata.id),
+            "an .asc opened from disk has a UUID: {}",
+            first.metadata.id
+        );
+        assert_eq!(
+            first.metadata.id,
+            from_file().metadata.id,
+            "the same text and name give the same UUID"
+        );
+        let other_text = design_state()
+            .with_design_uuid(Some(&browser_file_url("round.asc", "g 96 1.0\n")), || {
+                panic!("the file url decides the UUID")
+            });
+        assert_ne!(
+            first.metadata.id, other_text.metadata.id,
+            "another text is another design"
+        );
 
-        name_the_material(&mut state, "my glass");
-        assert!((state.custom_snapshot().expect("lower case").mean_ri - 1.6).abs() < 1e-12);
-        name_the_material(&mut state, "MY GLASS");
-        assert!((state.custom_snapshot().expect("upper case").mean_ri - 1.6).abs() < 1e-12);
+        let template = design_state().with_design_uuid(None, fresh_one);
+        assert_eq!(template.metadata.id, fresh_one());
+        let next = design_state().with_design_uuid(None, fresh_other);
+        assert_ne!(
+            template.metadata.id, next.metadata.id,
+            "a template asks for a fresh UUID on every open"
+        );
 
-        // Remembering the same name in another case replaces, not duplicates.
-        state.remember_custom_snapshot("MY glass", snapshot(1.7));
-        assert_eq!(state.custom_snapshots.len(), 1);
-        assert!((state.custom_snapshot().expect("replaced").mean_ri - 1.7).abs() < 1e-12);
+        let mut stored = design_state();
+        stored.metadata.id = FILE_ID.to_string();
+        let kept = stored.with_design_uuid(Some("local://round.asc"), || {
+            panic!("a valid stored id decides the UUID")
+        });
+        assert_eq!(kept.metadata.id, FILE_ID);
+        let upper = FILE_ID.to_ascii_uppercase();
+        let mut stored_upper = design_state();
+        stored_upper.metadata.id.clone_from(&upper);
+        assert_eq!(
+            stored_upper.with_design_uuid(None, fresh_one).metadata.id,
+            upper,
+            "a stored id is kept exactly as written"
+        );
+    }
 
-        state.forget_custom_snapshot("My GLASS");
-        assert!(state.custom_snapshot().is_none());
+    #[test]
+    fn a_browser_file_url_names_the_content() {
+        let one = browser_file_url("round.asc", "g 96 0.0\n");
+        let again = browser_file_url("round.asc", "g 96 0.0\n");
+        let other_text = browser_file_url("round.asc", "g 96 1.0\n");
+        let other_name = browser_file_url("oval.asc", "g 96 0.0\n");
+        assert_eq!(one, again, "the same name and text give the same url");
+        assert_ne!(one, other_text, "two texts give two urls");
+        assert_ne!(one, other_name, "two names give two urls");
+        assert_eq!(
+            one,
+            format!(
+                "browser-file:round.asc#{}",
+                storage_keys::sha256_hex(b"g 96 0.0\n")
+            )
+        );
     }
 }

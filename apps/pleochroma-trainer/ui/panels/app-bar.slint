@@ -84,19 +84,25 @@ export component AppBar inherits Rectangle {
                 accessible-role: text;
                 accessible-label: "Working: " + TrainingController.busy_text;
             }
-            if !UiState.busy: Rectangle { }
+            if !UiState.busy && TrainingController.run_pending: Text {
+                text: "Waiting for the training worker…";
+                color: TrainerTheme.text-secondary;
+                vertical-alignment: center;
+            }
+            if !UiState.busy && !TrainingController.run_pending: Rectangle { }
         }
         VerticalLayout {
             alignment: center;
             HorizontalLayout {
                 spacing: 8px;
                 Button {
-                    text: TrainingController.is_training ? "⏸ Pause" : "▶ Start";
+                    text: TrainingController.is_training || TrainingController.run_pending ? "⏸ Pause" : "▶ Start";
                     primary: !TrainingController.is_training;
-                    enabled: TrainingController.is_training ? UiState.can_command : UiState.can_start;
+                    enabled: TrainingController.is_training || TrainingController.run_pending
+                        ? UiState.can_pause : UiState.can_start;
                     accessible-label: TrainingController.is_training ? "Pause training" : "Start training";
                     clicked => {
-                        if TrainingController.is_training { TrainingController.pause_training(); }
+                        if TrainingController.is_training || TrainingController.run_pending { TrainingController.pause_training(); }
                         else { TrainingController.start_training(); }
                     }
                     Tooltip {

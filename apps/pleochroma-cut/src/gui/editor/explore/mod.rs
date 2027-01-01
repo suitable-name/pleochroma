@@ -9,53 +9,71 @@
 //! - [`sense_run`]: "Look at This Design", and the sensing result kept for the design's generation
 //!   (it feeds the Checks note, the live figures' Center card and the Optical Diagnostics' own look
 //!   through the places that read [`current_sense`]).
-//! - [`state`]: the form, the progress, the stored runs, the breadcrumb, the dismissed set and the
-//!   selection; the first half is pure.
+//! - [`state`]: the desktop's stored runs and panel fields; the form, the progress, the levels,
+//!   the breadcrumb and the selection rules are `pleochroma_editor::explore_view`'s.
 //! - [`rows`] and [`view`]: the view data as Slint structs, pushed to both instances of
 //!   `PathsModel` (the main window's and the pop-out window's) by one function.
 //! - [`pictures`] and [`detail`]: the card pictures and the detail page's traces, on worker threads.
-//! - [`actions`]: what the controls do.
+//! - [`actions`]: what the controls do; [`page`] has the detail page's part of them.
 //!
 //! Everything runs on the UI thread except the workers; they hand owned data back through
-//! `Weak::upgrade_in_event_loop`. A slow timer ([`poll`]) notices a design edit and the Optical
-//! Diagnostics' look, as no other module reports them to this one.
+//! `Weak::upgrade_in_event_loop`. An edit, another document and a changed light are reported to
+//! it: [`design_moved`] and the light watch of the render context.
 
 mod actions;
+mod apply;
 mod detail;
+mod detail_cache;
+mod grid;
+#[cfg(test)]
+mod grid_tests;
+mod page;
 mod pictures;
+#[cfg(test)]
+mod recovery_tests;
 mod rows;
 mod run;
 mod sense_run;
+mod shown;
+#[cfg(any(test, feature = "ui-harness"))]
+mod staged;
 mod state;
 #[cfg(test)]
 mod tests;
 mod view;
 
 use self::{
-    state::{PanelState, with_panel},
+    state::{Level, Origin, StoredRun, with_panel},
     view::Side,
 };
 use crate::{
-    MainWindow, OpticalModel, PathsModel, PathsWindow, Theme,
+    MainWindow, PathsAlone, PathsModel, PathsWindow,
     bridge::render_thread::RenderContext,
     gui::{
-        editor::state::EditorState,
+        editor::{state::EditorState, stone_preview, variants::VariantsHandle},
+        messages::MessageKind,
         show_toast,
         solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
+        window_local::window_local,
     },
 };
 use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{Design, explore::SenseResult};
-use slint::{ComponentHandle, Timer, TimerMode, Weak};
+use pleochroma_editor::{
+    DesignWatch, HistoryDesignId,
+    explore_view::text::{BUSY_TEXT, STALE_STONE_TEXT, STALE_TEXT},
+    material_lookup::selection_specific_gravity,
+    stone_preview::PreviewOwner,
+};
+use slint::{ComponentHandle, Weak};
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
-
-/// How often the panel looks for a design edit and for the layers' look.
-const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 /// The handles the actions need, kept for the life of the window.
 struct Deps {
@@ -63,6 +81,10 @@ struct Deps {
     render_ctx: Arc<Mutex<RenderContext>>,
     preview_state: Arc<SolidPreviewState>,
     solid_last_solved: SolidLastSolved,
+    /// The window's Variants state, for "Save as Variant...".
+    variants: VariantsHandle,
+    /// Names the open design also while the editor state is borrowed.
+    watch: DesignWatch,
 }
 
 impl Deps {
@@ -72,30 +94,132 @@ impl Deps {
         Some((state.design.clone(), state.current_generation()))
     }
 
+    /// The open design's origin, if the editor state can be borrowed.
+    fn origin(&self) -> Option<Origin> {
+        let state = self.state.try_borrow().ok()?;
+        Some(Origin::of(&state.session))
+    }
+
     /// The generation of the open design, `None` while the editor state is borrowed.
     fn generation(&self) -> Option<u64> {
         Some(self.state.try_borrow().ok()?.current_generation())
     }
 
-    /// The catalogue's custom materials.
-    fn custom_materials(&self) -> Vec<GemMaterial> {
-        self.render_ctx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .custom_materials
-            .as_ref()
-            .clone()
+    /// The catalogue's custom materials, shared with the window.
+    fn custom_materials(&self) -> Arc<Vec<GemMaterial>> {
+        RenderContext::custom_catalog(&self.render_ctx)
+    }
+
+    /// The specific gravity a stone of `design` weighs at, the custom materials' recorded
+    /// figures included.
+    fn gravity_of(&self, design: &Design) -> Option<f64> {
+        let custom = Arc::clone(
+            &self
+                .render_ctx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .custom_material_specific_gravity,
+        );
+        selection_specific_gravity(&design.material, &custom)
+    }
+
+    /// Whether the open design's stone is another one than `run` was asked in; `None` while
+    /// the editor is in use.
+    fn stone_changed(&self, run: &StoredRun) -> Option<bool> {
+        let (design, _) = self.open_design()?;
+        let Ok(stone) = RenderContext::design_material(&self.render_ctx, &design) else {
+            return Some(true);
+        };
+        Some(!run.rates(&stone.rendered(0.0), self.gravity_of(&design)))
+    }
+
+    /// Why nothing can be applied from `level` now; `None` when it can.
+    fn refusal(&self, level: &Level) -> Option<&'static str> {
+        let Some(open) = self.origin() else {
+            return Some(BUSY_TEXT);
+        };
+        if !level.origin.is_current(&open) {
+            return Some(STALE_TEXT);
+        }
+        (self.stone_changed(&level.run) == Some(true)).then_some(STALE_STONE_TEXT)
     }
 }
 
-thread_local! {
-    static DEPS: RefCell<Option<Rc<Deps>>> = const { RefCell::new(None) };
-    static POLLER: RefCell<Option<Timer>> = const { RefCell::new(None) };
+/// Whether the shown level cannot be applied or explored further now; the reason is told. No
+/// level reads as a stale one.
+fn refused(ui: &MainWindow, deps: &Deps) -> bool {
+    let reason = match with_panel(|panel| panel.level().map(|level| deps.refusal(level))) {
+        Some(None) => return false,
+        Some(Some(reason)) => reason,
+        None => STALE_TEXT,
+    };
+    let kind = if reason == BUSY_TEXT {
+        MessageKind::Info
+    } else {
+        MessageKind::Warning
+    };
+    show_toast(ui, reason, kind);
+    true
+}
+
+/// Notes whether the shown run was asked in another stone than the design has now. While the
+/// editor is in use the note stays as it is.
+fn note_stone(deps: &Deps) {
+    let Some(run) = with_panel(|panel| panel.level().map(|level| Arc::clone(&level.run))) else {
+        return;
+    };
+    if let Some(changed) = deps.stone_changed(&run) {
+        with_panel(|panel| panel.stone_changed = changed);
+    }
+}
+
+/// The custom materials changed. The work is posted, because the caller may hold the editor or
+/// the render context.
+pub(in crate::gui) fn materials_changed(ui: &MainWindow) {
+    // Without an event loop there is no window that shows a result.
+    let _ = ui
+        .as_weak()
+        .upgrade_in_event_loop(|ui| materials_moved(&ui));
+}
+
+/// Marks a result of another stone, and drops a look rated in the old form of a custom material.
+fn materials_moved(ui: &MainWindow) {
+    let Some(deps) = deps() else {
+        return;
+    };
+    note_stone(&deps);
+    let named = deps.open_design().and_then(|(design, _)| design.material.name);
+    if let Some(name) = named {
+        let custom = RenderContext::custom_catalog(&deps.render_ctx);
+        if custom
+            .iter()
+            .any(|material| material.name.eq_ignore_ascii_case(&name))
+        {
+            sense_run::drop_sense(ui);
+        }
+    }
+    view::push_all(ui);
+}
+
+/// The stone's preview changed: the bar over a previewed path goes when no path holds the stone.
+pub(in crate::gui::editor) fn preview_changed(ui: &MainWindow) {
+    if !matches!(
+        stone_preview::current(ui),
+        Some((PreviewOwner::Path { .. }, _))
+    ) {
+        page::end_alone(ui, PathsAlone::Preview);
+    }
+    view::push_all(ui);
+}
+
+window_local! {
+    /// The handles the panel was set up with.
+    static DEPS: Option<Rc<Deps>>, holds: Option::is_some;
 }
 
 /// The handles, once [`setup_explore`] has run.
 fn deps() -> Option<Rc<Deps>> {
-    DEPS.with(|cell| cell.borrow().clone())
+    DEPS.with(Clone::clone)
 }
 
 /// The sensing result of the open design, when one is kept for its current generation.
@@ -109,135 +233,205 @@ pub(in crate::gui::editor) fn current_sense() -> Option<Arc<SenseResult>> {
             .sense
             .as_ref()
             .filter(|stored| now.is_none_or(|generation| generation == stored.generation))
-            .map(|stored| Arc::clone(&stored.sense))
+            .map(|stored| Arc::clone(&stored.base.sense))
     })
 }
 
-/// Opens the Paths view of the Optimize tab from a Check's "Explore Paths" button.
-pub(in crate::gui::editor) fn open_paths_from_checks(ui: &MainWindow) {
+/// Builds the gallery's rows from the model's cards with the column count the gallery last
+/// reported, for the UI harness and the screens that fill the model
+/// without the gallery's callback; not part of the app.
+#[cfg(feature = "ui-harness")]
+pub(in crate::gui) fn harness_rebuild_paths_grid(model: &PathsModel<'_>) {
+    grid::rebuild_with_reported_columns(model);
+}
+
+// The staged results of the UI harness.
+#[cfg(feature = "ui-harness")]
+pub(in crate::gui) use staged::{harness_repeat_paths, show as harness_show_paths_result};
+
+/// A clone of the live Paths window, or `None` when it was never created or was dropped; for the
+/// UI harness, not part of the app.
+#[cfg(feature = "ui-harness")]
+#[must_use]
+pub(in crate::gui) fn harness_window() -> Option<PathsWindow> {
+    view::window()
+}
+
+/// The parts every detail fill asked for since the shown result began, by name, in order;
+/// for the UI harness.
+#[cfg(feature = "ui-harness")]
+#[must_use]
+pub(in crate::gui) fn harness_detail_asks() -> Vec<Vec<&'static str>> {
+    use self::state::Asks;
+    const NAMES: [(&str, u8); 4] = [
+        ("path", Asks::PATH),
+        ("path_wide", Asks::PATH_WIDE),
+        ("base_maps", Asks::BASE_MAPS),
+        ("base_wide", Asks::BASE_WIDE),
+    ];
+    with_panel(|panel| {
+        panel
+            .detail
+            .asks_log
+            .iter()
+            .map(|asks| {
+                NAMES
+                    .iter()
+                    .filter(|(_, part)| asks.has(*part))
+                    .map(|(name, _)| *name)
+                    .collect()
+            })
+            .collect()
+    })
+}
+
+/// Opens the Paths view of the Optimize tab: a Check's button, the offer of the Optimize result,
+/// the palette.
+pub(in crate::gui::editor) fn open_paths(ui: &MainWindow) {
     actions::open_paths(ui);
 }
 
-/// Opens the Paths view of the Optimize tab from the Optimize result's "Explore Paths" offer.
-pub(in crate::gui::editor) fn open_paths_from_optimize(ui: &MainWindow) {
-    actions::open_paths(ui);
+/// Makes Paths the view of the Optimize tab.
+pub(in crate::gui::editor) fn show_paths_view(ui: &MainWindow) {
+    actions::show_paths_view(ui);
 }
 
-/// Lets go of everything the Paths panel holds for a window that is going away.
-pub(in crate::gui::editor) fn release_window_state() {
+/// Takes the Paths view off the Optimize tab.
+pub(in crate::gui::editor) fn leave_paths_view(ui: &MainWindow) {
+    actions::leave_paths_view(ui);
+}
+
+/// Hides the standalone Paths window before the main event loop exits.
+pub(in crate::gui) fn close_popout_for_app() {
+    if let Some(window) = view::window() {
+        let _ = window.hide();
+    }
     view::release_window();
-    pictures::clear();
-    with_panel(|panel| *panel = PanelState::default());
-    DEPS.with(|cell| *cell.borrow_mut() = None);
-    POLLER.with(|cell| *cell.borrow_mut() = None);
 }
 
-/// Wires `PathsModel` of the main window and starts the panel's timer.
+/// Wires `PathsModel` of the main window and listens to the light of the render context.
 pub(in crate::gui::editor) fn setup_explore(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
     preview_state: &Arc<SolidPreviewState>,
     solid_last_solved: &SolidLastSolved,
+    variants: &VariantsHandle,
 ) {
     let handles = Rc::new(Deps {
         state: Rc::clone(state),
         render_ctx: Arc::clone(render_ctx),
         preview_state: Arc::clone(preview_state),
         solid_last_solved: Arc::clone(solid_last_solved),
+        variants: variants.clone(),
+        watch: state.borrow().design_watch(),
     });
-    DEPS.with(|cell| *cell.borrow_mut() = Some(handles));
-    with_panel(|panel| *panel = PanelState::default());
+    DEPS.set(Some(handles));
+    // So that another document is told apart from the first one on: the first `design_moved`
+    // may already be another one.
+    let open_at_setup = state.borrow().current_design_id();
+    with_panel(|panel| panel.seen_document = Some(open_at_setup));
     let weak = ui.as_weak();
     wire(&ui.global::<PathsModel>(), Side::Main, &weak);
-    let timer = Timer::default();
-    let poll_weak = ui.as_weak();
-    timer.start(TimerMode::Repeated, POLL_INTERVAL, move || {
-        if let Some(ui) = poll_weak.upgrade() {
-            poll(&ui);
-        }
-    });
-    POLLER.with(|cell| *cell.borrow_mut() = Some(timer));
+    view::push_fixed_texts(&ui.global::<PathsModel>());
+    watch_the_light(ui, render_ctx);
     // A change of the "Tilt Average Range" averages the open detail page again.
     let tilt_weak = ui.as_weak();
     crate::gui::preferences::register_tilt_range_sink(move |_degrees| {
         let Some(ui) = tilt_weak.upgrade() else {
             return false;
         };
-        if ui.global::<PathsModel>().get_detail_open() {
-            detail::fill(&ui);
-        }
+        page::range_changed(&ui);
+        true
+    });
+    // A change of the palette repaints the maps of the open detail page.
+    let theme_weak = ui.as_weak();
+    crate::gui::preferences::register_theme_sink(move |high_contrast| {
+        let Some(ui) = theme_weak.upgrade() else {
+            return false;
+        };
+        detail::show_open(&ui, high_contrast);
         true
     });
     view::push_all(ui);
 }
 
-/// One tick of the timer: an edit of the design drops what described the old one, and the layers'
-/// own look switches the waiting layer on when it has landed.
-fn poll(ui: &MainWindow) {
-    if let Some(now) = deps().and_then(|deps| deps.generation()) {
-        let changed = with_panel(|panel| {
-            let changed = panel.seen_generation != now;
-            panel.seen_generation = now;
-            changed
-        });
-        if changed {
-            design_changed(ui, now);
+/// Has a changed light reported on the window thread. The listener runs while the context is
+/// locked, so it only posts, once for all changes of a turn.
+fn watch_the_light(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
+    let posted = Arc::new(AtomicBool::new(false));
+    let weak = ui.as_weak();
+    RenderContext::lock(render_ctx).light_watch.set(move || {
+        if !posted.swap(true, Ordering::AcqRel) {
+            let posted = Arc::clone(&posted);
+            // Without an event loop there is no window that shows a result.
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                posted.store(false, Ordering::Release);
+                light_changed(&ui);
+            });
         }
-    }
-    if let Some(deps) = deps()
-        && actions::mark_light_difference(&deps)
-    {
+    });
+}
+
+/// The light of the viewport changed: offers "Refresh Pictures" when it is another one than the
+/// shown pictures were made under, and takes the offer back when it is theirs again.
+pub(super) fn light_changed(ui: &MainWindow) {
+    if deps().is_some_and(|deps| actions::mark_light_difference(&deps)) {
         view::push_all(ui);
-    }
-    let waiting = with_panel(|panel| panel.pending_layer);
-    if let Some(layer) = waiting
-        && ui.global::<OpticalModel>().get_pattern_sensed()
-    {
-        with_panel(|panel| panel.pending_layer = None);
-        actions::switch_layer(ui, layer);
     }
 }
 
-/// The design changed: the sensing result is dropped (the Center card goes whether or not this
-/// panel showed it), and a preview that was on the stone is gone with the redraw.
+/// The open design is another one now: another document drops the result, an edit of the same
+/// one drops an outdated look and marks the result. A second call for the same design changes
+/// nothing.
+pub(in crate::gui::editor) fn design_moved(ui: &MainWindow, design: &HistoryDesignId) {
+    with_panel(|panel| panel.design_moved_to(design));
+    // The layer of Optical Diagnostics goes with an edit, and so does its bar.
+    page::end_alone(ui, PathsAlone::Layer);
+    if with_panel(|panel| panel.note_document(design)) {
+        actions::document_replaced(ui);
+        return;
+    }
+    let deps = deps();
+    if let Some(deps) = &deps {
+        note_stone(deps);
+    }
+    match deps.and_then(|deps| deps.generation()) {
+        Some(now) => design_changed(ui, now),
+        None => view::push_all(ui),
+    }
+}
+
+/// The design changed: an outdated sensing result is dropped (the Center card goes whether or
+/// not this panel showed it). A look at the design as it is now stays.
 fn design_changed(ui: &MainWindow, now: u64) {
-    let stale = with_panel(|panel| {
-        panel.previewed = None;
-        panel
-            .sense
-            .as_ref()
-            .is_some_and(|stored| stored.generation != now)
-    });
-    if stale {
-        sense_run::drop_sense(ui);
-    } else {
-        crate::gui::editor::center_figures::show(ui, None);
+    let current = with_panel(|panel| panel.sense.as_ref().map(|stored| stored.generation == now));
+    match current {
+        Some(false) => sense_run::drop_sense(ui),
+        None => crate::bridge::center_card::show(ui, None),
+        Some(true) => {}
     }
     view::push_all(ui);
 }
 
-/// A callback without an argument: the instance's own values are copied to the other one first.
-fn plain(weak: &Weak<MainWindow>, side: Side, handler: fn(&MainWindow)) -> impl Fn() + 'static {
+/// A callback without an argument.
+fn plain(weak: &Weak<MainWindow>, handler: fn(&MainWindow)) -> impl Fn() + 'static {
     let weak = weak.clone();
     move || {
         if let Some(ui) = weak.upgrade() {
-            view::mirror_inputs(&ui, side);
             handler(&ui);
         }
     }
 }
 
-/// A callback with one number.
-fn numbered(
+/// A callback with one value.
+fn numbered<V: 'static>(
     weak: &Weak<MainWindow>,
-    side: Side,
-    handler: fn(&MainWindow, i32),
-) -> impl Fn(i32) + 'static {
+    handler: fn(&MainWindow, V),
+) -> impl Fn(V) + 'static {
     let weak = weak.clone();
     move |value| {
         if let Some(ui) = weak.upgrade() {
-            view::mirror_inputs(&ui, side);
             handler(&ui, value);
         }
     }
@@ -246,13 +440,11 @@ fn numbered(
 /// A callback with two numbers.
 fn paired(
     weak: &Weak<MainWindow>,
-    side: Side,
     handler: fn(&MainWindow, i32, i32),
 ) -> impl Fn(i32, i32) + 'static {
     let weak = weak.clone();
     move |first, second| {
         if let Some(ui) = weak.upgrade() {
-            view::mirror_inputs(&ui, side);
             handler(&ui, first, second);
         }
     }
@@ -260,73 +452,72 @@ fn paired(
 
 /// Answers every callback of one instance of `PathsModel`.
 fn wire(model: &PathsModel<'_>, side: Side, weak: &Weak<MainWindow>) {
-    wire_form_and_run(model, side, weak);
-    wire_cards(model, side, weak);
-    wire_detail_and_places(model, side, weak);
+    wire_form_and_run(model, weak);
+    wire_cards(model, weak);
+    wire_detail_and_places(model, weak);
+    grid::wire(model, side, weak);
 }
 
 /// The mode, the form and the run.
-fn wire_form_and_run(model: &PathsModel<'_>, side: Side, weak: &Weak<MainWindow>) {
-    model.on_mode_changed(plain(weak, side, actions::mode_changed));
-    model.on_back_to_optimize(plain(weak, side, view::push_all));
-    model.on_form_edited(plain(weak, side, view::push_all));
-    model.on_size_picked(numbered(weak, side, |ui, _size| {
-        view::each_model(ui, |model| {
-            model.set_seeds_text(slint::SharedString::new());
-            model.set_refine_text(slint::SharedString::new());
-            model.set_steps_text(slint::SharedString::new());
-        });
-        view::push_all(ui);
+fn wire_form_and_run(model: &PathsModel<'_>, weak: &Weak<MainWindow>) {
+    model.on_form_edited(plain(weak, view::push_form));
+    model.on_size_picked(plain(weak, |ui| {
+        let model = ui.global::<PathsModel>();
+        model.set_seeds_text(slint::SharedString::new());
+        model.set_refine_text(slint::SharedString::new());
+        model.set_steps_text(slint::SharedString::new());
+        view::push_form(ui);
     }));
-    model.on_look_at_design(plain(weak, side, sense_run::look));
-    model.on_explore(plain(weak, side, |ui| actions::start_run(ui, None)));
-    model.on_explore_again(plain(weak, side, |ui| actions::start_run(ui, None)));
-    model.on_stop(plain(weak, side, actions::stop));
-    model.on_show_in_live_render(numbered(weak, side, actions::show_in_live_render));
+    model.on_look_at_design(plain(weak, sense_run::look));
+    model.on_explore(plain(weak, |ui| actions::start_run(ui, None)));
+    model.on_explore_again(plain(weak, |ui| actions::start_run(ui, None)));
+    model.on_stop(plain(weak, actions::stop));
+    model.on_show_in_live_render(numbered(weak, actions::show_in_live_render));
 }
 
 /// The cards.
-fn wire_cards(model: &PathsModel<'_>, side: Side, weak: &Weak<MainWindow>) {
+fn wire_cards(model: &PathsModel<'_>, weak: &Weak<MainWindow>) {
     model.on_explore_again_without_meet_points(plain(
         weak,
-        side,
         actions::explore_again_without_meet_points,
     ));
-    model.on_show_dismissed(plain(weak, side, actions::show_dismissed));
-    model.on_breadcrumb_start(plain(weak, side, actions::breadcrumb_start));
-    model.on_refresh_pictures(plain(weak, side, actions::refresh_pictures));
-    model.on_select(numbered(weak, side, actions::select));
-    model.on_preview(numbered(weak, side, actions::preview));
-    model.on_compare(numbered(weak, side, actions::compare));
-    model.on_apply(numbered(weak, side, actions::apply));
-    model.on_apply_step(paired(weak, side, actions::apply_step));
-    model.on_save_as_variant(numbered(weak, side, actions::save_as_variant));
-    model.on_keep_as_trial(numbered(weak, side, actions::keep_as_trial));
-    model.on_explore_further(numbered(weak, side, actions::explore_further));
-    model.on_dismiss(numbered(weak, side, actions::dismiss));
+    model.on_show_dismissed(plain(weak, actions::show_dismissed));
+    model.on_breadcrumb_start(plain(weak, actions::breadcrumb_start));
+    model.on_refresh_pictures(plain(weak, actions::refresh_pictures));
+    model.on_select(numbered(weak, actions::select));
+    model.on_preview(numbered(weak, actions::preview));
+    model.on_compare(numbered(weak, actions::compare));
+    model.on_apply(numbered(weak, apply::apply));
+    model.on_apply_step(paired(weak, apply::apply_step));
+    model.on_save_as_variant(numbered(weak, apply::save_as_variant));
+    model.on_keep_as_trial(numbered(weak, apply::keep_as_trial));
+    model.on_explore_further(numbered(weak, actions::explore_further));
+    model.on_dismiss(numbered(weak, actions::dismiss));
 }
 
 /// The detail page and where the gallery is.
-fn wire_detail_and_places(model: &PathsModel<'_>, side: Side, weak: &Weak<MainWindow>) {
-    model.on_open_detail(numbered(weak, side, actions::open_detail));
-    model.on_close_detail(plain(weak, side, view::push_all));
-    model.on_previous_path(plain(weak, side, |ui| actions::step_detail(ui, -1)));
-    model.on_next_path(plain(weak, side, |ui| actions::step_detail(ui, 1)));
-    model.on_open_gallery(plain(weak, side, |ui| {
-        view::each_model(ui, |model| model.set_gallery_open(true));
+fn wire_detail_and_places(model: &PathsModel<'_>, weak: &Weak<MainWindow>) {
+    model.on_open_detail(numbered(weak, page::open_detail));
+    model.on_close_detail(plain(weak, page::close_detail));
+    model.on_previous_path(plain(weak, |ui| page::step_detail(ui, -1)));
+    model.on_next_path(plain(weak, |ui| page::step_detail(ui, 1)));
+    model.on_toggle_section(numbered(weak, page::toggle_section));
+    model.on_pick_map_layer(numbered(weak, page::pick_map_layer));
+    model.on_open_gallery(plain(weak, |ui| {
+        ui.global::<PathsModel>().set_gallery_open(true);
     }));
-    model.on_close_gallery(plain(weak, side, close_gallery));
-    model.on_pop_out(plain(weak, side, pop_out));
-    model.on_dock(plain(weak, side, dock));
+    model.on_close_gallery(plain(weak, close_gallery));
+    model.on_back_to_paths(plain(weak, page::back_to_paths));
+    model.on_pop_out(plain(weak, pop_out));
+    model.on_dock(plain(weak, dock));
 }
 
 /// "Close" in the gallery's header: the gallery goes and a preview ends with it.
 fn close_gallery(ui: &MainWindow) {
     actions::end_preview(ui);
-    view::each_model(ui, |model| {
-        model.set_gallery_open(false);
-        model.set_preview_alone(false);
-    });
+    let model = ui.global::<PathsModel>();
+    model.set_gallery_open(false);
+    page::back_to_paths(ui);
     view::push_all(ui);
 }
 
@@ -342,52 +533,56 @@ fn ensure_window(ui: &MainWindow) -> Option<PathsWindow> {
             return None;
         }
     };
-    let theme_weak = window.as_weak();
-    crate::gui::preferences::register_theme_sink(move |high_contrast| {
-        let Some(window) = theme_weak.upgrade() else {
-            return false;
-        };
-        window.global::<Theme>().set_high_contrast(high_contrast);
-        true
-    });
+    crate::gui::keyboard_home::watch(&window);
+    crate::gui::messages::install(&window);
+    crate::gui::help::wire_help_buttons(&window, &ui.as_weak());
+    crate::gui::preferences::bind_window_theme(&window);
     let weak = ui.as_weak();
     wire(&window.global::<PathsModel>(), Side::Window, &weak);
+    view::push_fixed_texts(&window.global::<PathsModel>());
+    let window_weak = window.as_weak();
     window.window().on_close_requested(move || {
         if let Some(ui) = weak.upgrade() {
             dock(&ui);
+        } else if let Some(window) = window_weak.upgrade() {
+            crate::gui::keyboard_home::hidden(&window);
         }
         slint::CloseRequestResponse::HideWindow
     });
     view::store_window(&window);
-    view::mirror_inputs(ui, Side::Main);
     Some(window)
 }
 
 /// "Pop Out": the gallery moves into its window.
 fn pop_out(ui: &MainWindow) {
-    let Some(window) = ensure_window(ui) else {
-        show_toast(ui, "The Paths window could not be opened.", "error");
+    pop_out_into(ui, ensure_window(ui));
+}
+
+/// [`pop_out`] into `window`, `None` when it could not be created. A window made while a page
+/// is open gets the page too.
+fn pop_out_into(ui: &MainWindow, window: Option<PathsWindow>) {
+    let Some(window) = window else {
+        show_toast(ui, "The Paths window could not be opened.", MessageKind::Error);
         return;
     };
-    view::each_model(ui, |model| {
-        model.set_popped_out(true);
-        model.set_gallery_open(true);
-    });
-    view::push_all(ui);
-    if let Err(error) = window.show() {
+    let model = ui.global::<PathsModel>();
+    model.set_popped_out(true);
+    model.set_gallery_open(true);
+    page::cards_changed(ui, true);
+    if let Err(error) = crate::gui::window_front::show_in_front(&window) {
         tracing::warn!("Could not show the Paths window: {error}");
-        view::each_model(ui, |model| model.set_popped_out(false));
+        model.set_popped_out(false);
     }
 }
 
 /// "Dock", or the window's close: the gallery comes back inline.
 fn dock(ui: &MainWindow) {
     if let Some(window) = view::window() {
+        crate::gui::keyboard_home::hidden(&window);
         let _ = window.hide();
     }
-    view::each_model(ui, |model| {
-        model.set_popped_out(false);
-        model.set_gallery_open(true);
-    });
+    let model = ui.global::<PathsModel>();
+    model.set_popped_out(false);
+    model.set_gallery_open(true);
     view::push_all(ui);
 }

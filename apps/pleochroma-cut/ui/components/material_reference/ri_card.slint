@@ -1,6 +1,7 @@
 import { Theme } from "../../theme.slint";
 import { MaterialReferenceModel } from "../../models/material_reference.slint";
-import { WrapText, RefCard, RefStyle } from "common.slint";
+import { RefCard, RefStyle } from "common.slint";
+import { WrapText } from "../kit/kit.slint";
 
 // The Refractive Index card: one curve per principal direction over wavelength, with the
 // Fraunhofer lines G, F, D, C and B marked. Rust builds every path in a 0..100 viewbox; this draws
@@ -148,13 +149,13 @@ export component RiCard inherits RefCard {
         text: MaterialReferenceModel.ri_readout;
         font-size: 12px;
         font-weight: 700;
-        ink: Theme.accent-cyan;
+        text_color: Theme.accent-cyan;
         
     }
     WrapText {
         text: MaterialReferenceModel.ri_model_line;
         font-size: 10px;
-        ink: Theme.text-muted;
+        text_color: Theme.text-muted;
         
     }
 }

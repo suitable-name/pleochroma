@@ -1,11 +1,13 @@
 //! The template path of the New Design dialog, minus the window.
 //!
 //! It covers the material and gear lists a template offers, the line under the material
-//! combo, the stone-width field and the [`NewDesignChoice`] a Create asks
+//! combo, the girdle width field and the [`NewDesignChoice`] a Create asks
 //! `create_from_template` for (from `pleochroma-editor`'s `templates.rs`, in the same words).
 //!
 //! Everything here is a plain function of its arguments, so the page's dialog code stays a
 //! thin Slint shell around it and the logic is tested natively.
+
+use std::sync::Arc;
 
 use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{MaterialSelection, templates::TemplateSpec};
@@ -15,11 +17,8 @@ use pleochroma_editor::{
         design_material_options,
     },
     retarget::view::resolved_material_from_selection,
-    templates::{NewDesignChoice, material_note, template_spec},
+    templates::{NewDesignChoice, material_note, parse_new_girdle_width, template_spec},
 };
-
-/// The widest stone the dialog accepts, in millimetres (the desktop's bound).
-pub const MAX_STONE_WIDTH_MM: f64 = 200.0;
 
 /// The template the dialog opens on: "Standard Round Brilliant".
 pub const DEFAULT_TEMPLATE_INDEX: i32 = 1;
@@ -69,8 +68,12 @@ pub fn material_note_for(spec: &TemplateSpec, ui_index: i32, custom: &[GemMateri
         .name
         .clone()
         .unwrap_or_else(|| "This material".to_string());
-    let n_d = resolved_material_from_selection(&selection, custom).n_d;
-    material_note(spec, &label, n_d)
+    // The selection always names a catalog material, so the schedule index is never read. A
+    // name the catalog lost says so instead of being noted at another material's index.
+    match resolved_material_from_selection(&selection, custom, f64::NAN) {
+        Ok(material) => material_note(spec, &label, material.n_d()),
+        Err(problem) => problem.sentence(),
+    }
 }
 
 /// `template_index` if it names a card of the dialog (a template, or `0` for the blank
@@ -84,27 +87,8 @@ pub fn sanitized_template_index(template_index: i32) -> i32 {
     }
 }
 
-/// Reads the stone width the dialog typed: empty is "not set" (`None`); otherwise a number
-/// above 0 and at most [`MAX_STONE_WIDTH_MM`] millimetres.
-///
-/// # Errors
-///
-/// A sentence for the toast when the text is not such a number.
-pub fn parse_stone_width(text: &str) -> Result<Option<f64>, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    match text.parse::<f64>() {
-        Ok(mm) if mm.is_finite() && mm > 0.0 && mm <= MAX_STONE_WIDTH_MM => Ok(Some(mm)),
-        _ => Err(format!(
-            "The girdle width must be a number above 0 and at most {MAX_STONE_WIDTH_MM} mm."
-        )),
-    }
-}
-
 /// What the dialog's Create asks for, validated: the template, the gear its combo offers at
-/// `gear_index`, the material at `material_index` and the stone width typed.
+/// `gear_index`, the material at `material_index` and the girdle width typed.
 ///
 /// # Errors
 ///
@@ -124,13 +108,13 @@ pub fn build_choice(
         .ok_or_else(|| "Pick an index gear from the list.".to_string())?;
     let material = material_selection(material_index, custom)
         .ok_or_else(|| "Pick a material from the list.".to_string())?;
-    let girdle_diameter_mm = parse_stone_width(width_text)?;
+    let girdle_diameter_mm = parse_new_girdle_width(width_text)?;
     Ok(NewDesignChoice {
         template_index,
         gear_teeth,
         material,
         girdle_diameter_mm,
-        custom_materials: custom.to_vec(),
+        custom_materials: Arc::new(custom.to_vec()),
     })
 }
 
@@ -216,17 +200,6 @@ mod tests {
     }
 
     #[test]
-    fn the_stone_width_is_optional_and_bounded() {
-        assert_eq!(parse_stone_width(""), Ok(None));
-        assert_eq!(parse_stone_width("   "), Ok(None));
-        assert_eq!(parse_stone_width(" 6.5 "), Ok(Some(6.5)));
-        assert_eq!(parse_stone_width("200"), Ok(Some(200.0)));
-        for bad in ["0", "-1", "200.5", "abc", "NaN", "inf", "1e999"] {
-            assert!(parse_stone_width(bad).is_err(), "{bad:?} should be refused");
-        }
-    }
-
-    #[test]
     fn a_valid_choice_carries_the_first_gear_the_material_and_the_width() {
         let spec = round_brilliant();
         let material = default_material_index(spec, &[]);
@@ -267,6 +240,9 @@ mod tests {
             Some("Pick a material from the list.")
         );
         let width = build_choice(DEFAULT_TEMPLATE_INDEX, 0, 0, "wide", &[]).err();
-        assert!(width.is_some_and(|m| m.starts_with("The girdle width must be")));
+        assert_eq!(
+            width.as_deref(),
+            Some("Girdle Width 'wide' is not a number.")
+        );
     }
 }

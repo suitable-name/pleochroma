@@ -1,0 +1,34 @@
+[package]
+name = "pleochroma-build"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+description = "Internal build support of the pleochroma crate: the shader assembly, the source hash walk and the lock file reader that its build script and its tests share."
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+documentation = "https://docs.rs/pleochroma-build"
+# Published, because `pleochroma`'s build script depends on it. Cargo leaves this folder out of the
+# `pleochroma` package, and this package holds nothing of `../src`: outside tests and the feature below,
+# no source file here may include a file from outside this folder.
+publish = { workspace = true }
+
+[lib]
+# The files of this crate sit beside `crates/pleochroma/build.rs`, in `crates/pleochroma/build/`,
+# so the hash of the build inputs keeps their paths.
+path = "lib.rs"
+
+[dependencies]
+sha2 = { workspace = true }
+toml = { workspace = true }
+
+[features]
+default = []
+# `shader_inputs::embedded`: the shader sources compiled into the crate, for the host tests of
+# `pleochroma` that assemble the generated units in memory (a dev-dependency turns it on). It reads
+# `../src`, so it compiles in a checkout only.
+embedded-shaders = []
+
+[lints]
+workspace = true

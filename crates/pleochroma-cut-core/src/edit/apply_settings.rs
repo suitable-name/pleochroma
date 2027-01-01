@@ -1,5 +1,5 @@
 //! The apply/inverse halves of the edits that set one thing: a design-wide setting, or one
-//! annotation of a tier. Split from `apply` to keep that file readable.
+//! annotation of a tier. Kept beside `apply` to keep that file readable.
 //!
 //! [`Design::check_edit`] has already checked each edit, so none of these can fail. Every one
 //! returns the inverse [`Edit`], holding what it replaced.
@@ -99,22 +99,22 @@ impl Design {
         }
     }
 
-    /// [`Edit::SetMeta`]'s apply/inverse half: swaps the header lines, the footnotes and the
-    /// gear reference angle.
-    pub(super) const fn apply_set_meta(
+    /// [`Edit::SetDesignText`]'s apply/inverse half: swaps the header lines and the footnotes.
+    pub(super) const fn apply_set_design_text(
         &mut self,
         headers: Vec<String>,
         footnotes: Vec<String>,
-        gear_reference_angle: f64,
     ) -> Edit {
-        let previous_headers = std::mem::replace(&mut self.meta.headers, headers);
-        let previous_footnotes = std::mem::replace(&mut self.meta.footnotes, footnotes);
-        let previous_gear_reference_angle =
-            std::mem::replace(&mut self.meta.gear_reference_angle, gear_reference_angle);
-        Edit::SetMeta {
-            headers: previous_headers,
-            footnotes: previous_footnotes,
-            gear_reference_angle: previous_gear_reference_angle,
+        Edit::SetDesignText {
+            headers: std::mem::replace(&mut self.meta.headers, headers),
+            footnotes: std::mem::replace(&mut self.meta.footnotes, footnotes),
+        }
+    }
+
+    /// [`Edit::SetGearIndexOffset`]'s apply/inverse half.
+    pub(super) const fn apply_set_gear_index_offset(&mut self, teeth: f64) -> Edit {
+        Edit::SetGearIndexOffset {
+            teeth: std::mem::replace(&mut self.meta.gear_index_offset, teeth),
         }
     }
 

@@ -80,7 +80,7 @@ fn the_objective_at_the_truth_is_at_the_noise_floor_and_at_a_wrong_absorption_it
 }
 
 #[test]
-#[ignore = "slow colour-fit test (over 60 s); run with --ignored"]
+#[ignore = "slow color-fit test (over 60 s); run with --ignored"]
 fn the_metamer_spread_is_reported_and_grows_with_the_noise() {
     let scene = Scene::new(4, None, 2);
     let records = scene.trace();
@@ -123,7 +123,7 @@ fn the_jacobi_eigen_decomposition_reproduces_a_small_symmetric_matrix() {
         for i in 0..3 {
             let av: f64 = (0..3).map(|j| a[i * 3 + j] * v[j]).sum();
             assert!(
-                (av - values[k] * v[i]).abs() < 1e-10,
+                f64::mul_add(values[k], -v[i], av).abs() < 1e-10,
                 "A v = lambda v failed"
             );
         }
@@ -198,7 +198,7 @@ fn the_objective_at_the_truth_reports_its_prior_terms_and_a_good_projection() {
             < 1e-9 * at_truth.total.abs().max(1.0)
     );
     // A Huber data cost never exceeds half the chi-square.
-    assert!(at_truth.data_cost <= 0.5 * at_truth.chi2 + 1e-9);
+    assert!(at_truth.data_cost <= 0.5f64.mul_add(at_truth.chi2, 1e-9));
 }
 
 /// The photos claim a sigma three times smaller than the noise they carry. The Birge ratio is
@@ -288,7 +288,7 @@ fn the_verified_metamer_spread_is_reported_next_to_the_unverified_one() {
     }
 }
 
-/// The spread is the largest colour distance over `Delta chi2 <= 1` of the data alone: a one
+/// The spread is the largest color distance over `Delta chi2 <= 1` of the data alone: a one
 /// sigma statement about one direction, so a three-component truth lies inside it only in some
 /// noise realisations, not in all of them. What must hold in every realisation is that the search
 /// reaches the farthest feasible point of its own constraint set towards the truth, as
@@ -296,7 +296,7 @@ fn the_verified_metamer_spread_is_reported_next_to_the_unverified_one() {
 /// this is the same statement for the four-view rig over eight realisations. The containment
 /// count is printed for the record.
 #[test]
-#[ignore = "slow colour-fit test (over 60 s); run with --ignored"]
+#[ignore = "slow color-fit test (over 60 s); run with --ignored"]
 fn the_spread_reaches_the_farthest_feasible_point_towards_the_truth_in_every_realisation() {
     const SEEDS: u64 = 8;
     let scene = Scene::new(4, None, 2);

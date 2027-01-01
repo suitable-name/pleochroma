@@ -18,14 +18,18 @@
 //! `pleochroma_solid::cut_position`, shared with the web app, and are re-exported here.
 //! The decisions that need the solver are pure functions here ([`cut_geometry`]); the
 //! few functions that touch the window ([`sync_model`], [`current_steps`],
-//! [`reset_to_finished`]) only read and write the model.
+//! [`reset_to_finished`], [`place`]) only read and write the model; [`move_and_replan`] also
+//! asks for the redraw. A move by the program goes through these two, so no lesson takes it
+//! for a move by the cutter.
 
 use crate::{MainWindow, SolidPreviewModel};
 use pleochroma::geometry::{GpuFacetPlane, meet_solver::SolvedTier};
-use pleochroma_cut_core::Design;
+use pleochroma_cut_core::{
+    Design,
+    design::{DesignTierCodes, TierRef},
+};
 pub use pleochroma_solid::cut_position::{CutPosition, MODEL_FINISHED, MODEL_ROUGH, cut_label};
 use pleochroma_solid::{
-    cut_position::step_name,
     live_update::{CutLimit, display_geometry},
     preview::StoneGeometryBuf,
 };
@@ -62,21 +66,27 @@ pub fn cut_geometry(
     // Empty at once for a design without frosting; otherwise the frosted planes among the
     // ones drawn (the Cut slider's partial stones included).
     let frosted = design.frosted_planes_in(masts, &geometry.planes);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the GPU plane precision; offsets are in the normal float range"
-    )]
-    let planes = geometry
-        .planes
-        .into_iter()
-        .map(|(normal, offset)| GpuFacetPlane::new(normal.as_vec3(), -offset as f32))
-        .collect();
     StoneGeometryBuf {
-        planes,
+        planes: stone_planes(&geometry.planes),
         tools: geometry.tools,
         placements: geometry.placements,
         frosted,
+        // The rough's own planes lead every arrangement the design draws (finished or cut
+        // back), and the mesh is built with that count so a cut in a preform wall owns it.
+        preform_plane_count: design.preform.plane_count(),
     }
+}
+
+/// The half-spaces as tracer planes, all or none.
+///
+/// A design whose planes the typed entry refuses draws no stone, like an unsolvable one, never a
+/// plane with a NaN normal; the refusal is logged with the first refused plane, so the empty
+/// stone is not silent.
+fn stone_planes(halfspaces: &[(glam::DVec3, f64)]) -> Vec<GpuFacetPlane> {
+    GpuFacetPlane::try_from_halfspaces_f64(halfspaces).unwrap_or_else(|error| {
+        tracing::warn!("The stone is not drawn: a cutting plane is refused ({error})");
+        Vec::new()
+    })
 }
 
 /// [`cut_geometry`] for a caller on the UI thread: it never solves.
@@ -153,17 +163,16 @@ fn publish(ui: &MainWindow, design: &Design) -> CutPosition {
     position
 }
 
-/// The code of each cutting step ("P1", "C3"): the first word of [`step_name`].
-fn step_codes(design: &Design) -> Vec<String> {
-    design
-        .preview_steps()
+/// The code of each cutting step ("P1", "C3"), read from the codes of the whole design.
+fn step_codes(codes: &DesignTierCodes, steps: &[TierRef]) -> Vec<String> {
+    steps
         .iter()
         .map(|&step| {
-            step_name(design, step)
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_owned()
+            let label = match step {
+                TierRef::Flat(index) => codes.flat.get(index),
+                TierRef::Concave(index) => codes.concave.get(index),
+            };
+            label.map_or_default(|label| label.code.clone())
         })
         .collect()
 }
@@ -171,7 +180,7 @@ fn step_codes(design: &Design) -> Vec<String> {
 /// Writes `SolidPreviewModel.cut_step_names`, leaving the model alone when nothing changed.
 fn publish_step_names(model: &SolidPreviewModel<'_>, design: &Design) {
     use slint::Model;
-    let names = step_codes(design);
+    let names = step_codes(&design.tier_codes(), &design.preview_steps());
     let current = model.get_cut_step_names();
     let same = current.row_count() == names.len()
         && names.iter().enumerate().all(|(row, name)| {
@@ -201,10 +210,34 @@ pub fn reset_to_finished(ui: &MainWindow, design: &Design) {
     publish(ui, design);
 }
 
+/// Puts the Cut slider on `cutoff` for the program and returns whether it moved. It asks for no
+/// redraw: the caller submits its own replan or uses [`move_and_replan`].
+#[must_use]
+pub fn place(ui: &MainWindow, cutoff: i32) -> bool {
+    let model = ui.global::<SolidPreviewModel>();
+    if model.get_tier_cutoff() == cutoff {
+        return false;
+    }
+    let steps = usize::try_from(model.get_cut_step_count()).unwrap_or(0);
+    model.set_tier_cutoff(cutoff);
+    model.set_cut_position(CutPosition::from_model(cutoff, steps).slider_value(steps));
+    true
+}
+
+/// [`place`], and a replan when the slider moved.
+pub fn move_and_replan(ui: &MainWindow, cutoff: i32) {
+    if place(ui, cutoff) {
+        ui.global::<SolidPreviewModel>().invoke_tier_cutoff_moved();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
+    use pleochroma_cut_ui_units::{Calls, on_ui_thread};
+    use pleochroma_solid::cut_position::step_name;
+    use slint::Model;
 
     fn round_brilliant() -> Design {
         Design::new(
@@ -228,6 +261,33 @@ mod tests {
             cut_geometry(&design, Some(&[]), Some(0)).planes.len(),
             preform
         );
+    }
+
+    /// The Cut slider's stone converts through the typed all-or-none entry,
+    /// so a fixture's planes all arrive with a finite unit normal.
+    #[test]
+    fn the_cut_geometry_planes_are_all_valid() {
+        let design = round_brilliant();
+        let solved = design.solve().expect("every tier is pinned");
+        let planes = cut_geometry(&design, Some(&solved), None).planes;
+        assert_ne!(planes.len(), 0);
+        for plane in &planes {
+            let normal = glam::Vec3::from_array(plane.normal);
+            assert!(
+                normal.is_finite() && (normal.length() - 1.0).abs() < 1e-5,
+                "{plane:?}"
+            );
+        }
+    }
+
+    /// A refused plane leaves no stone at all (never a partial one), and a
+    /// valid arrangement converts whole.
+    #[test]
+    fn a_refused_plane_draws_no_stone() {
+        let good = (glam::DVec3::Y, 0.5);
+        assert_eq!(stone_planes(&[good, good]).len(), 2);
+        assert_eq!(stone_planes(&[good, (glam::DVec3::ZERO, 1.0)]).len(), 0);
+        assert_eq!(stone_planes(&[(glam::DVec3::Y, f64::NAN)]).len(), 0);
     }
 
     #[test]
@@ -358,6 +418,138 @@ mod tests {
         assert_eq!(retries, REPLAN_RETRIES);
         assert_eq!(retries_after_busy(0), None);
         assert_eq!(retries_after_busy(1), Some(0));
+    }
+
+    /// The code on the tick of `step`.
+    fn code_of(design: &Design, step: TierRef) -> String {
+        let steps = design.preview_steps();
+        let codes = step_codes(&design.tier_codes(), &steps);
+        let at = steps
+            .iter()
+            .position(|&have| have == step)
+            .expect("the design has the step");
+        codes[at].clone()
+    }
+
+    #[test]
+    fn a_tick_shows_the_code_and_not_the_name() {
+        let mut renamed = round_brilliant();
+        let index = renamed
+            .tier_codes()
+            .flat
+            .iter()
+            .position(|label| label.code == "P1")
+            .expect("the round brilliant has a P1");
+        renamed.tiers[index].name = "P1-Main".to_string();
+        assert_eq!(code_of(&renamed, TierRef::Flat(index)), "P1");
+
+        let design = round_brilliant();
+        let steps = design.preview_steps();
+        let codes = step_codes(&design.tier_codes(), &steps);
+        assert_eq!(codes.len(), steps.len());
+        for (code, &step) in codes.iter().zip(&steps) {
+            let name = step_name(&design, step);
+            assert_eq!(Some(code.as_str()), name.split_whitespace().next());
+        }
+        // The first stored tier of the round brilliant is its table.
+        assert_eq!(code_of(&design, TierRef::Flat(0)), "T");
+
+        let concave = Design::concave_fixture();
+        assert_eq!(
+            code_of(&concave, TierRef::Concave(0)),
+            concave.tier_codes().concave[0].code
+        );
+    }
+
+    #[test]
+    fn the_codes_are_read_from_the_list_they_are_given() {
+        let mut codes = round_brilliant().tier_codes();
+        codes.flat[0].code = "X1".to_string();
+        codes.flat[1].code = "X2".to_string();
+        let steps = [
+            TierRef::Flat(1),
+            TierRef::Flat(0),
+            TierRef::Flat(99),
+            TierRef::Concave(99),
+        ];
+        assert_eq!(step_codes(&codes, &steps), ["X2", "X1", "", ""]);
+        assert_eq!(step_codes(&codes, &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_labels_are_written_only_when_they_change() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window builds");
+            let model = ui.global::<SolidPreviewModel>();
+            let design = round_brilliant();
+            let _ = sync_model(&ui, &design);
+            let before = model.get_cut_step_names();
+            let _ = sync_model(&ui, &design);
+            assert!(
+                before == model.get_cut_step_names(),
+                "the same names keep the model"
+            );
+
+            let mut more = round_brilliant();
+            let extra = more.tiers[1].clone();
+            more.tiers.push(extra);
+            let _ = sync_model(&ui, &more);
+            assert_eq!(
+                model.get_cut_step_names().row_count(),
+                before.row_count() + 1
+            );
+
+            let other: Vec<slint::SharedString> =
+                vec!["X".into(); model.get_cut_step_names().row_count()];
+            model.set_cut_step_names(slint::ModelRc::new(slint::VecModel::from(other)));
+            let _ = sync_model(&ui, &more);
+            let shown: Vec<String> = model
+                .get_cut_step_names()
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+            assert_eq!(
+                shown,
+                step_codes(&more.tier_codes(), &more.preview_steps())
+            );
+        });
+    }
+
+    #[test]
+    fn the_program_moves_the_cut_slider_as_one_value() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window builds");
+            let model = ui.global::<SolidPreviewModel>();
+            model.set_cut_step_count(8);
+            model.set_tier_cutoff(-1);
+            model.set_cut_position(8.0);
+            let (moved, changed) = (Calls::<()>::default(), Calls::<()>::default());
+            let sink = moved.sink();
+            model.on_tier_cutoff_moved(move || sink(()));
+            let sink = changed.sink();
+            model.on_tier_cutoff_changed(move || sink(()));
+
+            for (cutoff, returned, after, handle) in [
+                (2, true, 2, 3.0_f32),
+                (2, false, 2, 3.0),
+                (-2, true, -2, 0.0),
+                (-1, true, -1, 8.0),
+            ] {
+                assert_eq!(place(&ui, cutoff), returned, "cutoff {cutoff}");
+                assert_eq!(model.get_tier_cutoff(), after, "cutoff {cutoff}");
+                assert_eq!(
+                    model.get_cut_position().to_bits(),
+                    handle.to_bits(),
+                    "cutoff {cutoff}"
+                );
+            }
+            assert!(moved.take().is_empty() && changed.take().is_empty());
+
+            move_and_replan(&ui, 4);
+            move_and_replan(&ui, 4);
+            assert_eq!(moved.take().len(), 1, "the second call moved nothing");
+            assert_eq!(changed.take(), [] as [(); 0]);
+        });
     }
 
     #[test]

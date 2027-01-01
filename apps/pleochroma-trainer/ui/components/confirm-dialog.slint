@@ -8,6 +8,7 @@ export component ConfirmDialog inherits Rectangle {
     in property <string> heading;
     in property <string> body;
     in property <string> primary_text: "OK";
+    in property <bool> primary_enabled: true;
     in property <string> secondary_text;
     in property <string> cancel_text: "Cancel";
     in property <bool> danger: false;
@@ -77,6 +78,7 @@ export component ConfirmDialog inherits Rectangle {
                 }
                 Button {
                     text: root.primary_text;
+                    enabled: root.primary_enabled;
                     primary: true;
                     accessible-label: root.primary_text;
                     clicked => { root.primary(); }

@@ -8,7 +8,7 @@
 use pleochroma::{
     geometry::{plane::GpuFacetPlane, tool::ToolPrimitive},
     optics::materials::GemMaterial,
-    render_setup::{PosedStone, StonePose, pose_stone},
+    render_setup::{PosedStone, StonePose, pose_geometry, pose_stone},
 };
 use std::{
     sync::Arc,
@@ -25,12 +25,27 @@ pub(super) const SHADOW_SETTLE: Duration = Duration::from_millis(250);
 pub(super) struct PoseDragHold {
     /// The instant the pause ends, set while a drag is held and after its release.
     until: Option<Instant>,
+    /// Whether the drag was held at the last [`Self::builds_allowed`].
+    held: bool,
 }
 
 impl PoseDragHold {
-    /// Whether a shadow build may start at `now`. `held` is `RenderContext::pose_drag_held`; the
+    /// When the pause after a release ends; `None` while the drag is held or without a pause.
+    pub(super) const fn settles_at(&self) -> Option<Instant> {
+        if self.held { None } else { self.until }
+    }
+
+    /// Ends the pause after a release early, for a loop that is about to park and so would
+    /// not see it end; whether a pause was pending. The caller checks that nothing holds the
+    /// stone any more.
+    pub(super) const fn end_settle(&mut self) -> bool {
+        self.until.take().is_some()
+    }
+
+    /// Whether a shadow build may start at `now`. `held` is `RenderContext`'s `Holds::pose_held`; the
     /// loop calls this once per iteration, so the release is seen on the next one.
     pub(super) fn builds_allowed(&mut self, held: bool, now: Instant) -> bool {
+        self.held = held;
         if held {
             self.until = now.checked_add(SHADOW_SETTLE);
             return false;
@@ -79,9 +94,8 @@ pub(super) fn posed_geometry(
     if pose.is_identity() {
         return (Arc::clone(planes), Arc::clone(tools));
     }
-    // The material takes no part in the geometry; any material turns the same planes and tools.
-    let posed = pose_stone(pose, planes, tools, &GemMaterial::diamond());
-    (Arc::new(posed.planes), Arc::new(posed.tools))
+    let (planes, tools) = pose_geometry(pose, planes, tools);
+    (Arc::new(planes), Arc::new(tools))
 }
 
 /// The posed stone the traced frame uses, kept for the scene generation it was built for: the
@@ -222,6 +236,26 @@ mod tests {
                 .get(3, StonePose::IDENTITY, stone, &material)
                 .is_none()
         );
+    }
+
+    /// The pause has an end only once the drag is released, and none once it is over.
+    #[test]
+    fn the_pause_after_a_pose_drag_has_an_end_only_once_it_is_released() {
+        let start = Instant::now();
+        let mut hold = PoseDragHold::default();
+        assert_eq!(hold.settles_at(), None, "never dragged");
+        hold.builds_allowed(true, start);
+        assert_eq!(hold.settles_at(), None, "held");
+        hold.builds_allowed(false, start + Duration::from_millis(100));
+        assert_eq!(hold.settles_at(), Some(start + SHADOW_SETTLE), "released");
+        hold.builds_allowed(false, start + SHADOW_SETTLE);
+        assert_eq!(hold.settles_at(), None, "the pause is over");
+
+        let mut hold = PoseDragHold::default();
+        hold.builds_allowed(true, start);
+        hold.builds_allowed(false, start);
+        assert!(hold.end_settle(), "a pause was pending");
+        assert_eq!(hold.settles_at(), None, "ended early");
     }
 
     /// The pause lasts while the drag is held and 250 ms after its release.

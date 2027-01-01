@@ -38,7 +38,10 @@ fn gcs_octabar_x_excerpt() -> Option<String> {
     let text = test_designs::asc(TestDesign::OctabarXGcs)?.replace("\r\n", "\n");
     let excerpt = octabar_x_excerpt_of(&text);
     if excerpt.is_none() {
-        eprintln!("skipped: the Octabar-X .gcs in the library has an unexpected layout");
+        pleochroma_cut_test_support::skip::report(
+            "gcs_octabar_x_excerpt",
+            "the Octabar-X .gcs in the library has an unexpected layout",
+        );
     }
     excerpt
 }
@@ -53,25 +56,24 @@ fn import_path_imports_a_synthetic_gem_through_the_asc_path() {
     let gem_bytes = encode_gem(SYNTHETIC_GEM_TIERS, 96, "Synthetic Gem");
     std::fs::write(dir.join("synthetic.gem"), &gem_bytes).expect("write synthetic.gem");
 
-    let db_path = temp_db_path_for_test("gem_import");
-    let db = open_temp_db(&db_path);
-    let outcome = import_path(&db, &dir, false, |_, _| {});
+    let db = open_temp_db(temp_db_path_for_test("gem_import"));
+    let outcome = import_path(&db, &dir, false, |_| {});
     assert_eq!(
-        outcome.imported_ids.len(),
+        outcome.report.imported_ids().len(),
         1,
         "summary: {}",
-        outcome.summary
+        outcome.report.summary()
     );
-    assert!(!outcome.had_failures, "summary: {}", outcome.summary);
+    assert!(!outcome.report.has_failures(), "summary: {}", outcome.report.summary());
     assert!(
-        outcome.summary.contains("Imported 1 file"),
+        outcome.report.summary().contains("Imported 1 design."),
         "summary: {}",
-        outcome.summary
+        outcome.report.summary()
     );
 
     let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let full = conn
-        .get_diagram_full(outcome.imported_ids[0])
+        .get_diagram_full(outcome.report.imported_ids()[0])
         .expect("query must succeed")
         .expect("row must exist");
     assert_eq!(full.url, "local://synthetic.gem");
@@ -92,8 +94,6 @@ fn import_path_imports_a_synthetic_gem_through_the_asc_path() {
     assert_eq!(generated.gear_teeth, 96);
     drop(conn);
 
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 /// A `.gcs` imports too, and its converter warnings (here: a hidden tier) are
@@ -107,28 +107,27 @@ fn import_path_imports_a_gcs_and_lists_its_converter_notes() {
     let hidden = excerpt.replace("visible=\"true\"", "visible=\"false\"");
     std::fs::write(dir.join("octabar.gcs"), hidden).expect("write octabar.gcs");
 
-    let db_path = temp_db_path_for_test("gcs_import");
-    let db = open_temp_db(&db_path);
-    let outcome = import_path(&db, &dir, false, |_, _| {});
+    let db = open_temp_db(temp_db_path_for_test("gcs_import"));
+    let outcome = import_path(&db, &dir, false, |_| {});
     assert_eq!(
-        outcome.imported_ids.len(),
+        outcome.report.imported_ids().len(),
         1,
         "summary: {}",
-        outcome.summary
+        outcome.report.summary()
     );
-    assert!(outcome.had_notes, "summary: {}", outcome.summary);
+    assert!(outcome.report.had_notes(), "summary: {}", outcome.report.summary());
     assert!(
         outcome
-            .summary
-            .contains("Converted with notes: octabar.gcs:")
-            && outcome.summary.contains("hidden"),
+            .report.summary()
+            .contains("Notes: octabar.gcs:")
+            && outcome.report.summary().contains("hidden"),
         "summary: {}",
-        outcome.summary
+        outcome.report.summary()
     );
 
     let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let full = conn
-        .get_diagram_full(outcome.imported_ids[0])
+        .get_diagram_full(outcome.report.imported_ids()[0])
         .expect("query must succeed")
         .expect("row must exist");
     assert_eq!(full.title, "FVS-044 Octabar-X PC 21.086F");
@@ -140,13 +139,11 @@ fn import_path_imports_a_gcs_and_lists_its_converter_notes() {
     );
     drop(conn);
 
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 /// The standard round brilliant as `.gcs` text, with `frosting` stated (tier positions and
 /// facet slots, as `Design::gcs_frosting_spec` gives them).
-fn round_brilliant_gcs(frosting: &[(usize, GcsTierFrosting)]) -> String {
+pub(super) fn round_brilliant_gcs(frosting: &[(usize, GcsTierFrosting)]) -> String {
     let design = Design::new(
         PreformSpec::block(2.0, 1.0, 2.0),
         ScheduleMeta::standard_round_brilliant(),
@@ -156,25 +153,26 @@ fn round_brilliant_gcs(frosting: &[(usize, GcsTierFrosting)]) -> String {
     to_gcs_string_with_frosting(&schedule, frosting).expect("the schedule writes as .gcs")
 }
 
-/// The frosting the library stored for the one design `import_path` saved from `dir`.
+/// The frosting the library stored for the one design saved from `dir`, through
+/// `import_path`, for tests.
 fn imported_frosting(
     db: &std::sync::Arc<std::sync::Mutex<pleochroma_vault::db::sqlite::Database>>,
     dir: &std::path::Path,
 ) -> (Vec<StoredTierFrosting>, FullDiagramRecord) {
-    let outcome = import_path(db, dir, false, |_, _| {});
+    let outcome = import_path(db, dir, false, |_| {});
     assert_eq!(
-        outcome.imported_ids.len(),
+        outcome.report.imported_ids().len(),
         1,
         "summary: {}",
-        outcome.summary
+        outcome.report.summary()
     );
     let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let full = conn
-        .get_diagram_full(outcome.imported_ids[0])
+        .get_diagram_full(outcome.report.imported_ids()[0])
         .expect("query must succeed")
         .expect("row must exist");
     let stored = conn
-        .diagram_frosting(outcome.imported_ids[0])
+        .diagram_frosting(outcome.report.imported_ids()[0])
         .expect("the frosting reads");
     assert_eq!(full.frosting, stored, "the record carries the stored rows");
     drop(conn);
@@ -193,8 +191,7 @@ fn import_path_stores_the_frosting_a_gcs_states_and_a_reimport_replaces_it() {
     ];
     let dir = temp_dir_for_test("gcs_frosting");
     std::fs::write(dir.join("rb.gcs"), round_brilliant_gcs(&stated)).expect("write rb.gcs");
-    let db_path = temp_db_path_for_test("gcs_frosting");
-    let db = open_temp_db(&db_path);
+    let db = open_temp_db(temp_db_path_for_test("gcs_frosting"));
 
     let (stored, full) = imported_frosting(&db, &dir);
     assert_eq!(
@@ -228,33 +225,32 @@ fn import_path_stores_the_frosting_a_gcs_states_and_a_reimport_replaces_it() {
     let (_, frosted) = crate::gui::editor::resolve_catalogue_planes_with_frosting(&full);
     assert_eq!(frosted, [] as [u32; 0]);
 
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 /// A polished `.gcs`, an `.asc` and a `.gem` store no frosting: the side table has no rows.
 #[test]
 fn import_path_stores_no_frosting_for_a_design_without_any() {
     let dir = temp_dir_for_test("no_frosting");
-    std::fs::write(dir.join("plain.gcs"), round_brilliant_gcs(&[])).expect("write plain.gcs");
-    std::fs::write(dir.join("plain.asc"), VALID_ASC).expect("write plain.asc");
+    // Three stems: schedules that share a stem are one design and only one is imported
+    // (`FolderListing::designs`).
+    std::fs::write(dir.join("plain_gcs.gcs"), round_brilliant_gcs(&[])).expect("write the .gcs");
+    std::fs::write(dir.join("plain_asc.asc"), VALID_ASC).expect("write the .asc");
     std::fs::write(
-        dir.join("plain.gem"),
+        dir.join("plain_gem.gem"),
         encode_gem(SYNTHETIC_GEM_TIERS, 96, "Plain Gem"),
     )
-    .expect("write plain.gem");
-    let db_path = temp_db_path_for_test("no_frosting");
-    let db = open_temp_db(&db_path);
+    .expect("write the .gem");
+    let db = open_temp_db(temp_db_path_for_test("no_frosting"));
 
-    let outcome = import_path(&db, &dir, false, |_, _| {});
+    let outcome = import_path(&db, &dir, false, |_| {});
     assert_eq!(
-        outcome.imported_ids.len(),
+        outcome.report.imported_ids().len(),
         3,
         "summary: {}",
-        outcome.summary
+        outcome.report.summary()
     );
     let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for &id in &outcome.imported_ids {
+    for &id in outcome.report.imported_ids() {
         assert_eq!(
             conn.diagram_frosting(id).expect("reads"),
             [] as [pleochroma_vault::model::frosting::StoredTierFrosting; 0]
@@ -269,8 +265,6 @@ fn import_path_stores_no_frosting_for_a_design_without_any() {
     }
     drop(conn);
 
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 /// A corrupt `.gem` is one rejected file with the reader's typed message, never a
@@ -281,27 +275,24 @@ fn import_path_rejects_a_corrupt_gem_per_file_and_still_summarises() {
     std::fs::write(dir.join("good.asc"), VALID_ASC).expect("write good.asc");
     std::fs::write(dir.join("corrupt.gem"), [1_u8, 2, 3]).expect("write corrupt.gem");
 
-    let db_path = temp_db_path_for_test("gem_corrupt");
-    let db = open_temp_db(&db_path);
-    let outcome = import_path(&db, &dir, false, |_, _| {});
+    let db = open_temp_db(temp_db_path_for_test("gem_corrupt"));
+    let outcome = import_path(&db, &dir, false, |_| {});
     assert_eq!(
-        outcome.imported_ids.len(),
+        outcome.report.imported_ids().len(),
         1,
         "summary: {}",
-        outcome.summary
+        outcome.report.summary()
     );
-    assert!(outcome.had_failures, "summary: {}", outcome.summary);
+    assert!(outcome.report.has_failures(), "summary: {}", outcome.report.summary());
     assert!(
-        outcome.summary.contains("Imported 1 file; 1 skipped")
-            && outcome
-                .summary
-                .contains("corrupt.gem (parse error: not a readable .gem file: byte 0"),
+        outcome.report.summary().contains(
+            "Imported 1 design. 1 file was not imported (corrupt.gem (parse error: not a \
+             readable .gem file: byte 0"
+        ),
         "summary: {}",
-        outcome.summary
+        outcome.report.summary()
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 /// A directly picked `.gem` is a candidate like a `.asc`, not a rejection, and an
@@ -312,23 +303,20 @@ fn import_path_accepts_a_directly_picked_gem_file() {
     let gem_path = dir.join("single.gem");
     std::fs::write(&gem_path, encode_gem(SYNTHETIC_GEM_TIERS, 96, "")).expect("write single.gem");
 
-    let db_path = temp_db_path_for_test("gem_single");
-    let db = open_temp_db(&db_path);
-    let outcome = import_path(&db, &gem_path, false, |_, _| {});
+    let db = open_temp_db(temp_db_path_for_test("gem_single"));
+    let outcome = import_path(&db, &gem_path, false, |_| {});
     assert_eq!(
-        outcome.imported_ids.len(),
+        outcome.report.imported_ids().len(),
         1,
         "summary: {}",
-        outcome.summary
+        outcome.report.summary()
     );
     let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let full = conn
-        .get_diagram_full(outcome.imported_ids[0])
+        .get_diagram_full(outcome.report.imported_ids()[0])
         .expect("query must succeed")
         .expect("row must exist");
     assert_eq!(full.title, "single");
     drop(conn);
 
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_file(&db_path);
 }

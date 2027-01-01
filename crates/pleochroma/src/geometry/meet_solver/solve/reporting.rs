@@ -6,11 +6,17 @@
 use glam::DVec3;
 
 use super::{
-    super::{SolveStrategy, SolvedTier, SolvedTierFacts},
+    super::{
+        ConstructiveCause, SolveControl, SolveError, SolveStrategy, SolvedTier, SolvedTierFacts,
+        verify::VerificationScore,
+    },
     context::SolveContext,
-    pipeline::{Origin, PipelineResult},
+    pipeline::{MIN_NORMALIZED_MAST, Origin, PipelineResult, SCALE_ROUND_TRIP_REL_TOL},
 };
-use crate::geometry::stone_metrics::{ExternalProportions, measure_solid};
+use crate::{
+    geometry::stone_metrics::{ExternalProportions, measure_solid},
+    observation::{Observation, ObservationCoverage, ObservationReason, ObservationStatus},
+};
 
 impl SolveContext<'_> {
     /// Maps one pipeline run's raw result to the per-tier [`SolvedTier`] reports.
@@ -30,10 +36,15 @@ impl SolveContext<'_> {
         // one place that scales every solved mast back to the design's real
         // absolute units before it reaches a caller. A bit-exact no-op when
         // `scale_norm == 1.0`.
-        let scale_norm = self.scale_norm;
         (0..self.tiers.len())
             .map(|i| {
-                let mast = result.mast[i] * scale_norm;
+                let Some(mast) = self.physical_mast(result, i) else {
+                    return SolvedTier {
+                        mast: 0.0,
+                        strategy: SolveStrategy::Failed,
+                        detail: "mast is outside the representable scale of this design".to_owned(),
+                    };
+                };
                 let pick_str = result.last_pick[i].map_or_else(
                     || "no vertex pick".to_string(),
                     |(li, nl)| format!("level {li} of {nl}"),
@@ -44,19 +55,13 @@ impl SolveContext<'_> {
                         strategy: SolveStrategy::DependencyOrder,
                         detail: self.picked_corner_detail(i),
                     },
-                    Origin::Anchor => SolvedTier {
-                        mast,
-                        strategy: SolveStrategy::ScaleReference,
-                        detail: "given (scale reference)".to_string(),
-                    },
+                    Origin::Anchor => SolvedTier::given(mast),
                     Origin::ConstructiveNamed => SolvedTier {
                         mast,
                         strategy: SolveStrategy::DependencyOrder,
                         detail: format!(
-                            "constructive vertex incidence ({variant} pipeline) with {} resolved \
-                             named reference(s), then {pick_str} after {refine_sweeps} refinement \
-                             sweep(s) ({conv})",
-                            self.resolved_named[i].len()
+                            "constructive named vertex incidence ({variant} pipeline), then \
+                             {pick_str} after {refine_sweeps} refinement sweep(s) ({conv})"
                         ),
                     },
                     Origin::ConstructiveRank1 => SolvedTier {
@@ -89,9 +94,9 @@ impl SolveContext<'_> {
                             .to_string(),
                     },
                     Origin::Unset => SolvedTier {
-                        mast,
+                        mast: 0.0,
                         strategy: SolveStrategy::Failed,
-                        detail: "no vertex and no estimate; mast is the scale prior".to_string(),
+                        detail: "no usable vertex or supported mast estimate".to_string(),
                     },
                 };
                 if result.origin[i] != Origin::ConstructivePicked
@@ -106,24 +111,61 @@ impl SolveContext<'_> {
             .collect()
     }
 
-    /// The per-tier facts behind [`Self::to_solved`]'s prose, as data: the same cases the
-    /// detail text names (the named rule used, the rank-1 fallback and its cause).
-    pub(in crate::geometry::meet_solver) fn to_facts(
+    pub(super) fn physical_mast(&self, result: &PipelineResult, i: usize) -> Option<f64> {
+        if let Some(anchor) = result.anchors[i] {
+            return anchor.is_finite().then_some(anchor);
+        }
+        let normalized = result.mast[i];
+        let mast = normalized * self.scale_norm;
+        let round_trip = mast / self.scale_norm;
+        let relative_error =
+            (round_trip - normalized).abs() / normalized.abs().max(MIN_NORMALIZED_MAST);
+        (!result.invalid_anchor_scale
+            && mast.is_finite()
+            && (mast != 0.0 || normalized == 0.0)
+            && relative_error <= SCALE_ROUND_TRIP_REL_TOL)
+            .then_some(mast)
+    }
+
+    /// Reports the phase-one decision and geometric incidence of the selected result.
+    pub(in crate::geometry::meet_solver) fn finish(
+        &self,
         result: &PipelineResult,
-    ) -> Vec<SolvedTierFacts> {
-        result
-            .origin
-            .iter()
-            .zip(&result.named_cause)
-            .map(|(&origin, &cause)| SolvedTierFacts {
-                used_named: origin == Origin::ConstructiveNamed,
-                named_fallback: if origin == Origin::ConstructiveRank1 {
-                    cause
-                } else {
-                    None
-                },
+        control: &SolveControl<'_>,
+    ) -> Result<(Vec<SolvedTier>, Vec<SolvedTierFacts>), SolveError> {
+        if control.is_cancelled() {
+            return Err(SolveError::Cancelled);
+        }
+        let incidence = self.final_named_incidence(result, control)?;
+        let mut solved = self.to_solved(result);
+        let facts = incidence
+            .into_iter()
+            .enumerate()
+            .map(|(i, final_incident_named)| {
+                let constructive = result.constructive[i].clone();
+                let resolved_named = self.resolved_named[i].clone();
+                let unknown_named = self.unknown_named[i].clone();
+                let missing_named = resolved_named
+                    .iter()
+                    .copied()
+                    .filter(|tier| !constructive.available_named.contains(tier))
+                    .collect();
+                let all_names_known = unknown_named.is_empty() && !resolved_named.is_empty();
+                let facts = SolvedTierFacts {
+                    used_named: all_names_known && constructive.enforced_named == resolved_named,
+                    named_fallback: result.named_cause[i],
+                    final_named_complete: all_names_known && final_incident_named == resolved_named,
+                    resolved_named,
+                    unknown_named,
+                    missing_named,
+                    constructive,
+                    final_incident_named,
+                };
+                append_constraint_detail(&mut solved[i].detail, &facts);
+                facts
             })
-            .collect()
+            .collect();
+        Ok((solved, facts))
     }
 
     /// The report text of tier `i` solved to its picked corner, e.g.
@@ -153,25 +195,121 @@ impl SolveContext<'_> {
         format!("picked corner ({})", facets.join(", "))
     }
 
-    /// External combined-deviation score of one mast configuration against the
-    /// design's printed proportions: [`measure_solid`] over the configuration's
-    /// full plane arrangement, then
-    /// [`ExternalProportions::combined_deviation`]. `INFINITY` when the solid is
-    /// unbounded/degenerate or no printed figure overlaps the measurement --
-    /// such a configuration can never be verified.
+    /// Scores the geometry against every requested printed figure.
     pub(in crate::geometry::meet_solver) fn config_score(
         &self,
-        masts: &[f64],
+        configuration: &PipelineResult,
         targets: &ExternalProportions,
-    ) -> f64 {
+    ) -> VerificationScore {
+        let expected = targets.expected_score_samples();
+        let representable = |i| self.physical_mast(configuration, i).is_some();
+        let masts = mast_coverage(&configuration.origin, representable);
+        let proportions = if expected == 0 {
+            Observation::unavailable(ObservationReason::MissingReference, 0)
+        } else if configuration.invalid_anchor_scale
+            || (0..configuration.origin.len()).any(|i| !representable(i))
+        {
+            Observation::new(
+                None,
+                ObservationCoverage::new(
+                    ObservationStatus::Failed(ObservationReason::NonFinite),
+                    0,
+                    expected,
+                ),
+            )
+        } else if configuration.origin.contains(&Origin::Unset) {
+            Observation::new(
+                None,
+                ObservationCoverage::new(
+                    ObservationStatus::Failed(ObservationReason::SolverFailed),
+                    0,
+                    expected,
+                ),
+            )
+        } else {
+            self.measure_configuration(configuration, targets)
+        };
+        VerificationScore { proportions, masts }
+    }
+
+    fn measure_configuration(
+        &self,
+        configuration: &PipelineResult,
+        targets: &ExternalProportions,
+    ) -> Observation<f64> {
         let planes: Vec<(DVec3, f64)> = self
             .normals
             .iter()
-            .zip(masts)
+            .zip(&configuration.mast)
             .flat_map(|(ns, &m)| ns.iter().map(move |&n| (n, m)))
             .collect();
-        measure_solid(&planes)
-            .and_then(|m| targets.combined_deviation(&m))
-            .unwrap_or(f64::INFINITY)
+        measure_solid(&planes).map_or_else(
+            || {
+                Observation::unavailable(
+                    ObservationReason::NoGeometry,
+                    targets.expected_score_samples(),
+                )
+            },
+            |metrics| targets.combined_deviation_observed(&metrics),
+        )
     }
 }
+
+/// How many masts of `origins` are supplied or vertex derived.
+///
+/// An unrepresentable mast fails the whole observation, and a failed observation has no
+/// valid samples (the contract of [`ObservationCoverage`], which its serialization checks).
+fn mast_coverage(origins: &[Origin], representable: impl Fn(usize) -> bool) -> ObservationCoverage {
+    let expected = origins.len();
+    let valid = origins
+        .iter()
+        .enumerate()
+        .filter(|&(i, origin)| {
+            representable(i) && !matches!(origin, Origin::Estimated | Origin::Unset)
+        })
+        .count();
+    let status = match (valid, expected) {
+        (_, 0) => return ObservationCoverage::unavailable(ObservationReason::NoSamples, 0),
+        _ if valid == expected => ObservationStatus::Measured,
+        _ if (0..expected).any(|i| !representable(i)) => {
+            let failed = ObservationStatus::Failed(ObservationReason::NonFinite);
+            return ObservationCoverage::new(failed, 0, expected);
+        }
+        _ if !origins.contains(&Origin::Unset) => {
+            ObservationStatus::Estimated(ObservationReason::FitFallback)
+        }
+        (0, _) => ObservationStatus::Failed(ObservationReason::SolverFailed),
+        _ => ObservationStatus::Estimated(ObservationReason::SolverFailed),
+    };
+    ObservationCoverage::new(status, valid, expected)
+}
+
+fn append_constraint_detail(detail: &mut String, facts: &SolvedTierFacts) {
+    use std::fmt::Write as _;
+
+    if facts.constructive.released {
+        detail.push_str(" [released from dependency waiting]");
+    }
+    if facts.constructive.cause == ConstructiveCause::RepairOverride {
+        detail.push_str(" [repair level override]");
+    }
+    if facts.resolved_named.is_empty() && facts.unknown_named.is_empty() {
+        return;
+    }
+    let one_based = |tiers: &[usize]| tiers.iter().map(|tier| tier + 1).collect::<Vec<_>>();
+    write!(
+        detail,
+        " [named tiers: resolved {:?}, available {:?}, enforced {:?}, waiting {:?}, unknown {:?}; final corner {:?}]",
+        one_based(&facts.resolved_named),
+        one_based(&facts.constructive.available_named),
+        one_based(&facts.constructive.enforced_named),
+        one_based(&facts.missing_named),
+        facts.unknown_named,
+        one_based(&facts.final_incident_named),
+    ).expect("writing to a String is infallible");
+}
+
+#[cfg(test)]
+mod strategy_tests;
+#[cfg(test)]
+mod tests;

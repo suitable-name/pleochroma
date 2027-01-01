@@ -1,13 +1,23 @@
 //! Unit tests for [`super::FacetMap`]'s construction, accessors, overlay flags and
-//! meet-pair resolution.
+//! meet-pair resolution. The agreement with the design's plane provenance and the texts are
+//! in `tests_provenance`; the cheater offset in the diagram is in `tests_diagram`.
 
 use super::*;
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
 use pleochroma_cut_core::{
-    ConstraintTier, Design, PreformSpec, ScheduleMeta,
+    AlignedMasts, ConstraintTier, Design, PreformSpec, ScheduleMeta,
     design::{ConcaveTier, ConcaveTool, ToolMotion},
 };
-use std::collections::BTreeSet;
+
+/// `solved` as the aligned masts of `design`; the fixtures here always align.
+pub(super) fn masts<'a>(design: &Design, solved: &'a [SolvedTier]) -> AlignedMasts<'a> {
+    AlignedMasts::new(design, solved).expect("the fixture's masts have one entry per tier")
+}
+
+/// The finished stone's map of `design` for the masts `solved`.
+pub(super) fn map_of(design: &Design, solved: &[SolvedTier]) -> FacetMap {
+    FacetMap::from_design(design, &masts(design, solved))
+}
 
 /// A synthetic "RBC-445"-style design: the tier table
 /// `StandardGemCuts::standard_round_brilliant` hardcodes as raw planes,
@@ -15,7 +25,7 @@ use std::collections::BTreeSet;
 /// the identical arrangement through the tier -> schedule -> plane path this
 /// module mirrors. Every tier pinned via `ScaleReference`, so the design solves
 /// trivially.
-fn standard_round_brilliant_design() -> Design {
+pub(super) fn standard_round_brilliant_design() -> Design {
     const GIRDLE_INDICES: [f64; 16] = [
         0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0, 78.0, 84.0,
         90.0,
@@ -55,7 +65,7 @@ fn standard_round_brilliant_design() -> Design {
         ScheduleMeta {
             gemcad_version: "GemCad 5.0".to_string(),
             gear_teeth: 96,
-            gear_reference_angle: 0.0,
+            gear_index_offset: 0.0,
             symmetry_order: 8,
             mirror: true,
             refractive_index: 1.54,
@@ -66,33 +76,47 @@ fn standard_round_brilliant_design() -> Design {
     )
 }
 
+/// The map covers exactly the plane list, and each facet's normal is its plane's: a preform
+/// plane has none, a cut facet has the drawn plane's normal.
+///
+/// Fails when the map is shorter or longer than the plane list, or a facet is numbered
+/// against another plane (its normal then differs from the plane at that id).
 #[test]
 fn plane_count_matches_design_planes_on_the_standard_round_brilliant() {
     let design = standard_round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
     let planes = design.planes_from_solved(&solved);
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
 
     assert_eq!(map.facets.len(), planes.len());
     assert_eq!(map.preform_plane_count(), design.preform.planes().len());
+    for (id, plane) in planes.iter().enumerate() {
+        let expected = (id >= map.preform_plane_count()).then_some(plane.0);
+        assert_eq!(map.facet_normal(id), expected, "facet {id}");
+    }
 }
 
 #[test]
 fn preform_planes_map_to_no_tier() {
     let design = standard_round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
 
     for facet_id in 0..map.preform_plane_count() {
         assert_eq!(map.tier_of(facet_id), None);
     }
 }
 
+/// Each tier's orbit holds one facet per index, in the order the tier lists them, and each
+/// facet reports the index it was cut at; a tier without indices has one facet and no index.
+///
+/// Fails when an orbit has another size, an index is attached to the wrong facet or two
+/// indices swap places.
 #[test]
 fn orbit_sizes_match_each_tiers_index_count() {
     let design = standard_round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
 
     for (tier_index, tier) in design.tiers.iter().enumerate() {
         let expected = tier.indices.len().max(1);
@@ -102,15 +126,32 @@ fn orbit_sizes_match_each_tiers_index_count() {
             "tier {tier_index} ({})",
             tier.name
         );
+        let cut_at: Vec<Option<f64>> = map
+            .facets_of_tier(tier_index)
+            .iter()
+            .map(|&id| map.index_on_gear(id as usize))
+            .collect();
+        let listed: Vec<Option<f64>> = if tier.indices.is_empty() {
+            vec![None]
+        } else {
+            tier.indices.iter().map(|&index| Some(index)).collect()
+        };
+        assert_eq!(cut_at, listed, "tier {tier_index} ({})", tier.name);
     }
 }
 
+/// Every mapped facet's normal has its tier's elevation and the side its sign names: up for
+/// a crown tier and the table, down for a pavilion tier and the culet (a table and a culet
+/// differ only by the sign of their zero angle).
+///
+/// Fails when a pavilion facet is mapped to an upward normal or the elevation is another
+/// than the tier's.
 #[test]
 fn every_mapped_facets_normal_carries_its_tiers_own_elevation_angle() {
     let design = standard_round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
     let planes = design.planes_from_solved(&solved);
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
 
     for (facet_id, &(normal, _offset)) in planes.iter().enumerate().skip(map.preform_plane_count())
     {
@@ -119,14 +160,15 @@ fn every_mapped_facets_normal_carries_its_tiers_own_elevation_angle() {
             .expect("every non-preform facet must map to a tier");
         let tier = &design.tiers[tier_index];
         let theta = tier.angle_deg.abs().to_radians();
-        // The tier's elevation alone fixes the normal's y-component magnitude to
-        // `cos(theta)`, regardless of azimuth (x/z split `sin(theta)` between them).
+        // The tier's elevation fixes the normal's y-component to `cos(theta)` with the sign
+        // of the angle (the sign bit decides for zero), regardless of azimuth (x/z split
+        // `sin(theta)` between them).
+        let expected_y = theta.cos().copysign(tier.angle_deg);
         assert!(
-            (normal.y.abs() - theta.cos()).abs() < 1e-5,
-            "facet {facet_id} (tier {tier_index} {}): normal.y={}, expected +-{}",
+            (normal.y - expected_y).abs() < 1e-5,
+            "facet {facet_id} (tier {tier_index} {}): normal.y={}, expected {expected_y}",
             tier.name,
             normal.y,
-            theta.cos()
         );
         let horizontal = normal.x.hypot(normal.z);
         assert!(
@@ -138,65 +180,72 @@ fn every_mapped_facets_normal_carries_its_tiers_own_elevation_angle() {
     }
 }
 
+/// The selected flags follow their tier, and nothing is flagged as windowing on this fixture.
+///
+/// The fixture's index is 1.54, whose critical angle is 40.49 degrees: the steepest pavilion
+/// tier, Pavilion Main at 41.0, clears it by 0.51 degrees. The windowing case is
+/// `a_pavilion_facet_below_the_critical_angle_is_flagged_and_one_above_is_not`.
 #[test]
-fn overlay_flags_mark_the_pending_and_selected_tiers_and_nothing_else_by_default() {
+fn overlay_flags_mark_the_selected_tier_and_nothing_else_by_default() {
     let design = standard_round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
     let n_d = design.effective_refractive_index();
 
-    // Neither tier is steep enough to window at diamond's critical angle
-    // (~24.4 deg), so `flagged` should be empty -- this only pins the
-    // pending/selected wiring.
-    let flags = map.overlay_flags(&design, n_d, Some(2), &BTreeSet::from([5]));
+    let flags = map.overlay_flags(&design, n_d, Some(2));
 
-    for &facet_id in map.facets_of_tier(5) {
-        assert!(flags.pending[facet_id as usize]);
-    }
     for &facet_id in map.facets_of_tier(2) {
         assert!(flags.selected[facet_id as usize]);
     }
     for &facet_id in map.facets_of_tier(3) {
-        assert!(!flags.pending[facet_id as usize]);
         assert!(!flags.selected[facet_id as usize]);
     }
     assert!(
         flags.flagged.iter().all(|&f| !f),
-        "diamond RBC must not window"
+        "every pavilion tier of the fixture clears the critical angle of n = 1.54"
     );
 }
 
-/// A MULTI-tier `pending_tiers` set must mark every one of its members, not
-/// just the first -- a batch nudge/offset dirties several tiers at once and
-/// every one of them must read as pending in the viewport.
+/// A pavilion facet at 40.0 degrees windows at n = 1.54 (critical angle 40.49 degrees): it is
+/// flagged and its hover says it is below the critical angle. One at 41.0 degrees clears the
+/// angle by 0.51 degrees and is neither flagged nor said to window.
+///
+/// Fails when the flag and the text disagree with the margin (a sign error in the margin, or
+/// a flag that reads another angle than the facet's own).
 #[test]
-fn overlay_flags_marks_every_member_of_a_multi_tier_pending_set() {
-    let design = standard_round_brilliant_design();
-    let solved = design.solve().expect("every tier is pinned");
-    let map = FacetMap::from_design(&design, &solved);
-    let n_d = design.effective_refractive_index();
+fn a_pavilion_facet_below_the_critical_angle_is_flagged_and_one_above_is_not() {
+    const N_D: f64 = 1.54;
+    // The `Pavilion Main` tier of the fixture is tier 5.
+    let flagged_and_text = |angle_deg: f64| {
+        let mut design = standard_round_brilliant_design();
+        design.tiers[5].angle_deg = angle_deg;
+        let solved = design.solve().expect("every tier is pinned");
+        let map = map_of(&design, &solved);
+        let flags = map.overlay_flags(&design, N_D, None);
+        let facet = map.facets_of_tier(5)[0] as usize;
+        (flags.flagged[facet], map.hover_text(facet, N_D))
+    };
 
-    let flags = map.overlay_flags(&design, n_d, None, &BTreeSet::from([2, 5]));
+    let (flagged, text) = flagged_and_text(-40.0);
+    assert!(flagged, "40.0 degrees windows at n = 1.54");
+    assert!(
+        text.contains("below the critical angle (windows)"),
+        "the hover says so: {text}"
+    );
 
-    for &facet_id in map.facets_of_tier(2) {
-        assert!(flags.pending[facet_id as usize], "tier 2 must be pending");
-    }
-    for &facet_id in map.facets_of_tier(5) {
-        assert!(flags.pending[facet_id as usize], "tier 5 must be pending");
-    }
-    for &facet_id in map.facets_of_tier(3) {
-        assert!(
-            !flags.pending[facet_id as usize],
-            "tier 3 must not be pending"
-        );
-    }
+    let (flagged, text) = flagged_and_text(-41.0);
+    assert!(!flagged, "41.0 degrees clears the critical angle");
+    assert!(
+        text.contains("above the critical angle") && !text.contains("windows"),
+        "the hover says it clears: {text}"
+    );
 }
 
 #[test]
 fn hover_text_omits_the_margin_clause_for_crown_and_girdle_facets() {
     let design = standard_round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
     let n_d = design.effective_refractive_index();
 
     // Tier 1 is "Star" (crown), tier 5 is "Pavilion Main" (pavilion) --
@@ -207,26 +256,30 @@ fn hover_text_omits_the_margin_clause_for_crown_and_girdle_facets() {
     let crown_text = map.hover_text(crown_facet, n_d);
     let pavilion_text = map.hover_text(pavilion_facet, n_d);
     assert!(
-        !crown_text.contains("margin"),
+        !crown_text.contains("critical"),
         "a crown facet must not claim a windowing margin: {crown_text}"
     );
     assert!(
-        pavilion_text.contains("margin"),
+        pavilion_text.contains("above the critical angle"),
         "a pavilion facet must still report its margin: {pavilion_text}"
     );
 }
 
 #[test]
-fn index_on_gear_matches_the_tiers_own_index_and_is_zero_for_preform() {
+fn index_on_gear_matches_the_tiers_own_index_and_is_none_for_preform() {
     let design = standard_round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
 
-    assert_eq!(map.index_on_gear(0), 0, "a preform plane carries no index");
+    assert_eq!(
+        map.index_on_gear(0),
+        None,
+        "a preform plane carries no index"
+    );
     // Tier 2 ("Crown Main") lists index 0.0 first; its first surviving facet
     // must report exactly that tooth.
     let first_main_facet = map.facets_of_tier(2)[0] as usize;
-    assert_eq!(map.index_on_gear(first_main_facet), 0);
+    assert_eq!(map.index_on_gear(first_main_facet), Some(0.0));
 }
 
 #[test]
@@ -266,7 +319,7 @@ fn meeting_facet_pairs_cross_products_a_meet_nameds_two_orbits() {
         ScheduleMeta {
             gemcad_version: "GemCad 5.0".to_string(),
             gear_teeth: 96,
-            gear_reference_angle: 0.0,
+            gear_index_offset: 0.0,
             symmetry_order: 8,
             mirror: true,
             refractive_index: 1.54,
@@ -284,7 +337,7 @@ fn meeting_facet_pairs_cross_products_a_meet_nameds_two_orbits() {
             detail: String::new(),
         })
         .collect();
-    let map = FacetMap::from_design(&design, &fabricated_solved);
+    let map = map_of(&design, &fabricated_solved);
 
     let pairs = map.meeting_facet_pairs(&design);
     // Table (orbit size 1) x Star (orbit size 4) = 4 pairs, every one
@@ -303,124 +356,19 @@ fn meeting_facet_pairs_cross_products_a_meet_nameds_two_orbits() {
 fn hover_text_reports_a_preform_plane_distinctly_from_a_facet() {
     let design = standard_round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
     let n_d = design.effective_refractive_index();
 
     assert_eq!(map.hover_text(0, n_d), "Preform");
     let facet_text = map.hover_text(map.preform_plane_count(), n_d);
     assert!(facet_text.contains("Table"), "got: {facet_text}");
-    assert!(facet_text.contains("index 0"), "got: {facet_text}");
-}
-
-// A cheater offset applied in `Design::planes_from_solved` (`apply_cheater_offsets`)
-// reaches the 2D diagram: the panels project the mesh's own vertices, and only the
-// decorative index-wheel ticks recompute an azimuth. This renders a plain and a
-// cheatered diagram of the round-brilliant fixture and compares the two frames.
-#[test]
-fn cheater_offset_moves_only_its_own_tiers_facets_in_the_2d_diagram() {
-    use super::super::diagram2d::{DiagramConfig, DiagramStyle, render_diagram};
-    use pleochroma::geometry::stone_metrics::{SolidStatus, build_solid_mesh};
-
-    let mut design = standard_round_brilliant_design();
-    let cheatered_tier = design
-        .tiers
-        .iter()
-        .position(|t| t.name == "Crown Main")
-        .expect("fixture must have a Crown Main tier");
-    // Tiers sharing no plane with Crown Main must render identically whichever way the
-    // cheater offset is set. Its neighbours (Star, Upper Girdle) are excluded: a
-    // rotation also moves their shared edge, so their pixels legitimately change.
-    let unrelated_tier_names = ["Table", "Girdle", "Pavilion Main", "Lower Girdle", "Culet"];
-
-    let solved = design.solve().expect("every tier is pinned");
-    let map = FacetMap::from_design(&design, &solved);
-
-    let plain_planes = design.planes_from_solved(&solved);
-    design.cheater_offsets_deg.insert(cheatered_tier, 0.5);
-    let cheatered_planes = design.planes_from_solved(&solved);
-    // Precondition: the rotation must change the planes. The core crate tests cover
-    // this in depth; asserting it here stops the test passing when nothing differed.
-    assert_ne!(
-        plain_planes, cheatered_planes,
-        "the cheater offset must change at least one plane"
-    );
-
-    let plain_mesh = match build_solid_mesh(&plain_planes) {
-        SolidStatus::Closed(m) => m,
-        other => panic!("plain fixture must close: {other:?}"),
-    };
-    let cheatered_mesh = match build_solid_mesh(&cheatered_planes) {
-        SolidStatus::Closed(m) => m,
-        other => panic!("cheatered fixture must close: {other:?}"),
-    };
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "DiagramConfig stores the angle as f32; a reference angle in degrees is in the normal float range"
-    )]
-    let gear_reference_angle = design.meta.gear_reference_angle as f32;
-    let config = DiagramConfig {
-        width: 300,
-        height: 300,
-        gear_teeth: design.meta.gear_teeth_abs(),
-        gear_reference_angle,
-        symmetry_order: design.meta.symmetry_order,
-        mirror: design.meta.mirror,
-    };
-    let style = DiagramStyle::default();
-    let plain_frame = render_diagram(&plain_mesh, &config, &style);
-    let cheatered_frame = render_diagram(&cheatered_mesh, &config, &style);
-
-    let unrelated_facet_ids: std::collections::BTreeSet<usize> = (0..map.facets.len())
-        .filter(|&id| {
-            map.tier_of(id)
-                .is_some_and(|t| unrelated_tier_names.contains(&design.tiers[t].name.as_str()))
-        })
-        .collect();
-    let cheatered_facet_ids: std::collections::BTreeSet<usize> = (0..map.facets.len())
-        .filter(|&id| map.tier_of(id) == Some(cheatered_tier))
-        .collect();
-    assert!(!unrelated_facet_ids.is_empty());
-    assert!(!cheatered_facet_ids.is_empty());
-
-    let mut unrelated_tier_pixel_differs = false;
-    let mut cheatered_tier_pixel_differs = false;
-    for y in 0..config.height {
-        for x in 0..config.width {
-            let plain_pick = plain_frame.pick_at(x, y).map(|id| id as usize);
-            let cheatered_pick = cheatered_frame.pick_at(x, y).map(|id| id as usize);
-            if plain_pick == cheatered_pick {
-                continue;
-            }
-            // A differing pixel is attributed to whichever facet was
-            // painted there in EITHER render (a facet whose edge shrank
-            // shows up as the OTHER frame's facet id instead, and vice
-            // versa).
-            for id in [plain_pick, cheatered_pick].into_iter().flatten() {
-                if unrelated_facet_ids.contains(&id) {
-                    unrelated_tier_pixel_differs = true;
-                }
-                if cheatered_facet_ids.contains(&id) {
-                    cheatered_tier_pixel_differs = true;
-                }
-            }
-        }
-    }
-
     assert!(
-        cheatered_tier_pixel_differs,
-        "the cheatered tier's own facet(s) must visibly move in the diagram -- \
-         if this fails, diagram2d.rs is not reading the already-rotated planes \
-         `Design::planes_from_solved` produces"
-    );
-    assert!(
-        !unrelated_tier_pixel_differs,
-        "a cheater offset on Crown Main must not move any pixel belonging to a \
-         tier that shares no plane with it"
+        !facet_text.contains("index"),
+        "a table has no index: {facet_text}"
     );
 }
 
-/// A design of pinned tiers on the 96-tooth wheel, with no reference angle.
+/// A design of pinned tiers on the 96-tooth wheel, with no index offset.
 fn pinned_design(tiers: Vec<(f64, Vec<f64>, f64)>) -> Design {
     let tiers = tiers
         .into_iter()
@@ -440,7 +388,7 @@ fn pinned_design(tiers: Vec<(f64, Vec<f64>, f64)>) -> Design {
         ScheduleMeta {
             gemcad_version: "GemCad 5.0".to_string(),
             gear_teeth: 96,
-            gear_reference_angle: 0.0,
+            gear_index_offset: 0.0,
             symmetry_order: 1,
             mirror: false,
             refractive_index: 1.54,
@@ -460,7 +408,7 @@ fn a_shallow_tier_keeps_all_96_facets() {
     for angle in [1.0, 2.0, 3.5] {
         let design = pinned_design(vec![(angle, indices.clone(), 0.5)]);
         let solved = design.solve().expect("the tier is pinned");
-        let map = FacetMap::from_design(&design, &solved);
+        let map = map_of(&design, &solved);
 
         assert_eq!(
             map.facets_of_tier(0).len(),
@@ -481,7 +429,7 @@ fn a_shallow_tier_keeps_all_96_facets() {
 fn a_duplicated_tier_yields_one_entry() {
     let design = pinned_design(vec![(41.0, vec![12.0], 0.67), (41.0, vec![12.0], 0.67)]);
     let solved = design.solve().expect("both tiers are pinned");
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
 
     assert_eq!(map.facets_of_tier(0).len(), 1);
     assert_eq!(map.facets_of_tier(1), &[] as &[u32]);
@@ -497,7 +445,7 @@ fn a_duplicated_tier_yields_one_entry() {
 fn an_index_listed_twice_in_a_tier_yields_one_entry() {
     let design = pinned_design(vec![(41.0, vec![12.0, 12.0], 0.67)]);
     let solved = design.solve().expect("the tier is pinned");
-    let map = FacetMap::from_design(&design, &solved);
+    let map = map_of(&design, &solved);
 
     assert_eq!(map.facets_of_tier(0).len(), 1);
 }
@@ -523,8 +471,9 @@ fn concave_facets_get_ids_above_the_flat_ones_with_kind_hover_label_and_block() 
     let mut design = standard_round_brilliant_design();
     design.concave_tiers.push(dimple_tier());
     let solved = design.solve().expect("every tier is pinned");
-    let flat = FacetMap::from_design(&design, &solved);
-    let map = FacetMap::from_design_with_tools(&design, &solved, &[(0, 0), (0, 2)]);
+    let flat = map_of(&design, &solved);
+    let map =
+        FacetMap::from_design_with_tools(&design, &masts(&design, &solved), &[(0, 0), (0, 2)]);
     let first = flat.facet_count();
 
     assert_eq!(map.facet_count(), first + 2);
@@ -553,16 +502,24 @@ fn concave_facets_get_ids_above_the_flat_ones_with_kind_hover_label_and_block() 
         None,
         "a concave facet belongs to no flat tier"
     );
-    assert_eq!(map.hover_text(first, 1.54), "Dimple CYL θ 30.0° D 0.250");
-    assert_eq!(map.facet_label(first + 1), "Dimple 64");
+    // One formatter for flat and concave facets, and the tier's code (`Design::tier_codes`)
+    // as the label, not its authored name; tooth 0 reads as the tooth count, 96.
+    let code = design.tier_codes().concave[0].code.clone();
+    assert_eq!(
+        map.hover_text(first, 1.54),
+        format!(
+            "{code} (Dimple)  ·  35.00°  ·  tool CYL  ·  Pavilion  ·  azimuth 30.00°  ·  \
+             diameter 0.250"
+        )
+    );
+    assert_eq!(map.facet_label(first), format!("{code} 96"));
+    assert_eq!(map.facet_label(first + 1), format!("{code} 64"));
     let blocks = map.tool_facet_blocks();
     assert_eq!(blocks.len(), map.facet_count());
     assert_eq!(blocks[0], None);
     assert_eq!(blocks[first], Some(Block::Pavilion));
     assert_eq!(
-        map.overlay_flags(&design, 1.54, None, &BTreeSet::new())
-            .flagged
-            .len(),
+        map.overlay_flags(&design, 1.54, None).flagged.len(),
         map.facet_count(),
         "the overlay flags cover the concave ids"
     );
@@ -580,23 +537,27 @@ fn selecting_a_concave_row_tints_exactly_its_tool_facets() {
     design.concave_tiers.push(second);
     design.ensure_concave_tier_ids();
     let solved = design.solve().expect("every tier is pinned");
-    let flat_count = FacetMap::from_design(&design, &solved).facet_count();
-    let map = FacetMap::from_design_with_tools(&design, &solved, &[(0, 0), (0, 2), (1, 0)]);
+    let flat_count = map_of(&design, &solved).facet_count();
+    let map = FacetMap::from_design_with_tools(
+        &design,
+        &masts(&design, &solved),
+        &[(0, 0), (0, 2), (1, 0)],
+    );
     let tier_count = design.tiers.len();
 
-    let first = map.overlay_flags(&design, 1.54, Some(tier_count), &BTreeSet::new());
+    let first = map.overlay_flags(&design, 1.54, Some(tier_count));
     let tinted: Vec<usize> = (0..map.facet_count())
         .filter(|&id| first.selected[id])
         .collect();
     assert_eq!(tinted, vec![flat_count, flat_count + 1]);
 
-    let second = map.overlay_flags(&design, 1.54, Some(tier_count + 1), &BTreeSet::new());
+    let second = map.overlay_flags(&design, 1.54, Some(tier_count + 1));
     let tinted: Vec<usize> = (0..map.facet_count())
         .filter(|&id| second.selected[id])
         .collect();
     assert_eq!(tinted, vec![flat_count + 2]);
 
-    let flat = map.overlay_flags(&design, 1.54, Some(0), &BTreeSet::new());
+    let flat = map.overlay_flags(&design, 1.54, Some(0));
     assert!(
         (flat_count..map.facet_count()).all(|id| !flat.selected[id]),
         "a flat selection leaves the tool facets alone"
@@ -607,7 +568,7 @@ fn selecting_a_concave_row_tints_exactly_its_tool_facets() {
             .all(|&id| flat.selected[id as usize])
     );
 
-    let past_the_end = map.overlay_flags(&design, 1.54, Some(tier_count + 2), &BTreeSet::new());
+    let past_the_end = map.overlay_flags(&design, 1.54, Some(tier_count + 2));
     assert!(past_the_end.selected.iter().all(|&on| !on));
 }
 
@@ -619,7 +580,7 @@ fn a_cut_map_numbers_the_planes_the_partly_cut_stone_is_drawn_from() {
     let mut design = standard_round_brilliant_design();
     design.concave_tiers.push(dimple_tier());
     let solved = design.solve().expect("every tier is pinned");
-    let finished = FacetMap::from_design(&design, &solved);
+    let finished = map_of(&design, &solved);
 
     // The table, the upper girdle and the pavilion main are not cut yet.
     let hidden = [0_usize, 3, 5];
@@ -629,7 +590,8 @@ fn a_cut_map_numbers_the_planes_the_partly_cut_stone_is_drawn_from() {
     let drawn = design
         .try_planes_for_visible_tiers(&solved, &visible)
         .expect("the masts match the design");
-    let cut = FacetMap::from_design_cut(&design, &solved, &[], Some(&visible));
+    let aligned = masts(&design, &solved);
+    let cut = FacetMap::from_design_cut(&design, &aligned, &[], Some(&visible));
 
     assert_eq!(cut.facet_count(), drawn.len());
     assert_eq!(cut.preform_plane_count(), finished.preform_plane_count());
@@ -659,7 +621,8 @@ fn a_cut_map_numbers_the_planes_the_partly_cut_stone_is_drawn_from() {
     assert_eq!(every, expected);
 
     // Concave facets start after the DRAWN planes, not the finished stone's.
-    let with_tools = FacetMap::from_design_cut(&design, &solved, &[(0, 0), (0, 2)], Some(&visible));
+    let with_tools =
+        FacetMap::from_design_cut(&design, &aligned, &[(0, 0), (0, 2)], Some(&visible));
     assert_eq!(with_tools.facet_count(), drawn.len() + 2);
     assert_eq!(
         with_tools.kind_of(drawn.len()),
@@ -671,7 +634,7 @@ fn a_cut_map_numbers_the_planes_the_partly_cut_stone_is_drawn_from() {
     assert_eq!(with_tools.kind_of(drawn.len() + 2), FacetKind::Flat);
 
     // No restriction is the finished stone, tools included.
-    let all = FacetMap::from_design_cut(&design, &solved, &[(0, 0)], None);
+    let all = FacetMap::from_design_cut(&design, &aligned, &[(0, 0)], None);
     assert_eq!(all.facet_count(), finished.facet_count() + 1);
 }
 
@@ -680,9 +643,9 @@ fn a_cut_map_numbers_the_planes_the_partly_cut_stone_is_drawn_from() {
 fn a_cut_map_with_every_tier_visible_is_the_finished_map() {
     let design = standard_round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let finished = FacetMap::from_design(&design, &solved);
+    let finished = map_of(&design, &solved);
     let all_visible = vec![true; design.tiers.len()];
-    let cut = FacetMap::from_design_cut(&design, &solved, &[], Some(&all_visible));
+    let cut = FacetMap::from_design_cut(&design, &masts(&design, &solved), &[], Some(&all_visible));
     assert_eq!(cut.facet_count(), finished.facet_count());
     for tier in 0..design.tiers.len() {
         assert_eq!(cut.facets_of_tier(tier), finished.facets_of_tier(tier));
@@ -698,8 +661,8 @@ fn from_design_with_no_placements_is_exactly_from_design() {
     let mut design = standard_round_brilliant_design();
     design.concave_tiers.push(dimple_tier());
     let solved = design.solve().expect("every tier is pinned");
-    let plain = FacetMap::from_design(&design, &solved);
-    let with_none = FacetMap::from_design_with_tools(&design, &solved, &[]);
+    let plain = map_of(&design, &solved);
+    let with_none = FacetMap::from_design_with_tools(&design, &masts(&design, &solved), &[]);
     assert_eq!(with_none.facet_count(), plain.facet_count());
     for id in 0..plain.facet_count() {
         assert_eq!(with_none.kind_of(id), FacetKind::Flat);

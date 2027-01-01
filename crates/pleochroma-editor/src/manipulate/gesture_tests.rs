@@ -4,53 +4,57 @@
 //! pick-frame mapping the web's letterboxed Solid view relies on.
 
 use super::{
-    ActiveDrag, DiscardReason, DragValue, FacetFrame, GestureInputs, HANDLE_HIT_RADIUS_PX,
-    HandleKind, HandleTarget, ProvisionalSlice, ScreenPoint, ScreenSize, SliceLine, SliceSide,
-    Step,
+    ActiveDrag, AppliedEdit, DiscardReason, DragValue, FacetFrame, GestureAnchor, GestureInputs,
+    HANDLE_HIT_RADIUS_PX, HandleKind, HandleTarget, POINTER_DEAD_ZONE_PX, ProvisionalSlice,
+    ScreenPoint, ScreenSize, SliceLine, SliceSide, Step, drain_value, flipped_mast,
     gesture::{apply_step, kind_from_int, kind_to_int, snap_mode, tier_label},
     handle_layout, hit_test,
     provisional::{
-        PROVISIONAL_GENERATION, cut_hides_tier, frame_updates_mast_cache, keep_allowed,
-        resting_hint, session_outlives, surviving_facets, tier_step, wheel_turn,
+        cut_hides_tier, frame_updates_mast_cache, keep_allowed, resting_hint, session_outlives,
+        surviving_facets, tier_step,
     },
+    target::{DrawnFrame, camera_for_pose},
+    test_support::{solved, tier},
     text,
 };
-use crate::session::EditorSession;
+use crate::{
+    session::{DepthRule, EditorSession},
+    test_support::{brilliant_session, girdle_main_corner, named, with_target},
+};
 use glam::Vec3;
 use pleochroma::{
     geometry::meet_solver::{MeetConstraint, SolveStrategy, SolvedTier},
     optics::raytracer::Camera,
 };
-use pleochroma_cut_core::{ConstraintTier, Design, Edit, PreformSpec};
-use pleochroma_solid::preview::view::contain_fit;
+use pleochroma_cut_core::{Design, Edit, PreformSpec, TierTarget};
+use pleochroma_solid::{
+    facet_map::FacetMap,
+    preview::{numbering_of_map, view::contain_fit},
+};
 use std::{sync::Arc, time::Duration};
 
-fn tier(name: &str, angle_deg: f64, indices: &[f64], constraint: MeetConstraint) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: indices.to_vec(),
-        constraint,
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
+mod anchor;
+mod drags;
+mod drain;
+mod gesture_samples;
+mod provisional;
+mod slice_edits;
+mod slice_lifecycle;
+
+/// The frame whose facets `map` numbers, current (not held over).
+fn drawn_as(map: &FacetMap) -> DrawnFrame {
+    DrawnFrame {
+        numbering: numbering_of_map(map),
+        held_over: false,
     }
 }
 
-fn solved(mast: f64) -> SolvedTier {
-    SolvedTier {
-        mast,
-        strategy: SolveStrategy::DependencyOrder,
-        detail: String::new(),
-    }
-}
-
-/// A vertical facet facing +X seen from the front, with its three handles laid out on an
-/// 800x600 pick frame.
+/// A vertical facet turned 45 degrees toward the camera, with its three handles on an
+/// 800x600 pick frame; index 12 of 96 keeps the index tangent usable on screen.
 fn target() -> HandleTarget {
-    let t = tier("G1", 90.0, &[0.0], MeetConstraint::ScaleReference(0.5));
-    let frame = FacetFrame::from_tier(&t, 0.0, 96, Vec3::new(0.5, 0.0, 0.0));
-    let camera = Camera::new(0.0, 0.0, 4.0, 42.0);
+    let t = tier("G1", 90.0, &[12.0], MeetConstraint::ScaleReference(0.5));
+    let frame = FacetFrame::from_tier(&t, 12.0, 96, Vec3::new(0.5, 0.0, 0.0));
+    let camera = Camera::new(0.0, 0.0, 4.0, 42.0).expect("a fixed pose is a valid camera");
     let size = ScreenSize::new(800.0, 600.0);
     let layout = handle_layout(&frame, &camera, size, 0.3).expect("in view");
     HandleTarget {
@@ -59,6 +63,8 @@ fn target() -> HandleTarget {
         layout,
         label: "G1".to_string(),
         provisional: false,
+        facet: None,
+        driven_by: None,
     }
 }
 
@@ -66,7 +72,9 @@ fn inputs(masts: Option<Vec<SolvedTier>>) -> GestureInputs {
     GestureInputs {
         start_angle_deg: 90.0,
         masts,
+        anchor: GestureAnchor::default(),
         restore: None,
+        dead_zone_px: POINTER_DEAD_ZONE_PX,
     }
 }
 
@@ -131,6 +139,14 @@ fn a_depth_drag_needs_solved_masts_but_the_other_handles_do_not() {
     assert_eq!(drag.opening_hint(None), "G1 -> mast 0.62");
 }
 
+/// What `drain_value`'s apply hook returns for a value that reached the design.
+const fn applied_at(generation: u64) -> AppliedEdit {
+    AppliedEdit {
+        generation,
+        replaced: None,
+    }
+}
+
 #[test]
 fn live_feedback_counts_the_tiers_whose_mast_followed_the_drag() {
     let t = target();
@@ -143,7 +159,10 @@ fn live_feedback_counts_the_tiers_whose_mast_followed_the_drag() {
         Duration::ZERO,
     )
     .expect("begins");
-    drag.requested = Some(DragValue::AngleDeg(41.3));
+    let value = DragValue::AngleDeg(41.3);
+    assert!(drain_value(&mut drag.progress, value, |_| Some(
+        applied_at(1)
+    )));
     let now = [solved(0.5), solved(0.7), solved(0.9)];
     let (hint, moved) = drag.live_feedback(Some(&now));
     assert_eq!(moved, vec![0, 2], "tier 1 is the dragged one");
@@ -165,8 +184,10 @@ fn only_a_committed_gesture_that_changed_something_toasts() {
     )
     .expect("begins");
     assert_eq!(drag.done_toast(), None, "nothing applied yet");
-    drag.requested = Some(DragValue::AngleDeg(41.3));
-    drag.progress.applied_any = true;
+    let value = DragValue::AngleDeg(41.3);
+    assert!(drain_value(&mut drag.progress, value, |_| Some(
+        applied_at(1)
+    )));
     let toast = drag.done_toast().expect("a committed drag toasts");
     assert!(toast.contains("41.3") && toast.contains("Undo"), "{toast}");
     drag.provisional = true;
@@ -237,13 +258,15 @@ fn a_depth_pin_reports_the_meet_it_replaced_only_once() {
         .expect("no error")
         .expect("applied");
     assert_eq!(
-        first.replaced_meet,
-        Some(MeetConstraint::MeetNamed(vec!["P1".to_string()]))
+        first.replaced,
+        Some(DepthRule::Meet(MeetConstraint::MeetNamed(vec![
+            "P1".to_string()
+        ])))
     );
     let second = apply_step(&mut session, 1, Step::Mast(0.62), now)
         .expect("no error")
         .expect("applied");
-    assert_eq!(second.replaced_meet, None, "the tier is already pinned");
+    assert_eq!(second.replaced, None, "the tier is already pinned");
 }
 
 #[test]
@@ -263,7 +286,7 @@ fn the_handle_ints_the_ui_uses_round_trip_and_snap_follows_shift_and_the_pill() 
 
 // --- the provisional slice -----------------------------------------------------------
 
-fn committed_design() -> Design {
+pub(super) fn committed_design() -> Design {
     let mut design = Design::fresh(PreformSpec::cylinder(96, 1.5, 1.0, 1.5), 96, 8, 1.54);
     design.tiers = vec![tier(
         "P1",
@@ -274,7 +297,7 @@ fn committed_design() -> Design {
     design
 }
 
-fn slice_line() -> SliceLine {
+pub(super) fn slice_line() -> SliceLine {
     SliceLine {
         a: ScreenPoint::new(200.0, 300.0),
         b: ScreenPoint::new(600.0, 320.0),
@@ -289,7 +312,7 @@ fn slice_line() -> SliceLine {
     }
 }
 
-fn corners() -> Arc<Vec<Vec3>> {
+pub(super) fn corners() -> Arc<Vec<Vec3>> {
     let mut points = Vec::new();
     for x in [-1.0_f32, 1.0] {
         for y in [-1.0_f32, 1.0] {
@@ -301,76 +324,9 @@ fn corners() -> Arc<Vec<Vec3>> {
     Arc::new(points)
 }
 
-fn build(design: &Design) -> ProvisionalSlice {
+pub(super) fn build(design: &Design) -> ProvisionalSlice {
     ProvisionalSlice::build(slice_line(), SliceSide::Right, corners(), design, 7, true)
         .expect("a long line has a plane")
-}
-
-#[test]
-fn a_provisional_slice_appends_its_tier_and_leaves_the_committed_design_alone() {
-    let committed = committed_design();
-    let mut slice = build(&committed);
-    assert_eq!(slice.tier_index, committed.tiers.len());
-    assert_eq!(slice.design.tiers.len(), committed.tiers.len() + 1);
-    assert_eq!(committed.tiers.len(), 1, "the source is untouched");
-    assert_eq!(slice.base_generation, 7);
-    let before = slice.tier().expect("the provisional tier").angle_deg;
-
-    // Edits happen in place on the clone.
-    let target_angle = before + 5.0;
-    assert!(slice.apply_step(Step::Angle(target_angle)).is_some());
-    assert_eq!(slice.tier().map(|t| t.angle_deg), Some(target_angle));
-    assert_eq!(slice.snapped.angle_deg, target_angle);
-    assert!(
-        slice.apply_step(Step::Angle(target_angle)).is_none(),
-        "no change, no edit"
-    );
-    assert!(slice.apply_step(Step::Mast(0.9)).is_some());
-    assert!(matches!(
-        slice.tier().map(|t| &t.constraint),
-        Some(MeetConstraint::ScaleReference(m)) if (*m - 0.9).abs() < 1e-12
-    ));
-    assert!(slice.apply_step(Step::Teeth(2)).is_some());
-    assert!(slice.apply_step(Step::Teeth(0)).is_none());
-    // The committed tier never changed.
-    assert_eq!(
-        slice.design.tiers[0].angle_deg,
-        committed.tiers[0].angle_deg
-    );
-}
-
-#[test]
-fn escape_restores_the_snapshot_a_press_took_and_flip_negates_the_normal() {
-    let committed = committed_design();
-    let mut slice = build(&committed);
-    let snapshot = slice.snapshot().expect("a tier to snapshot");
-    let angle = snapshot.tier.angle_deg;
-    let inputs = slice.gesture_inputs().expect("inputs");
-    assert_eq!(inputs.start_angle_deg, angle);
-    assert!(inputs.restore.is_some());
-    slice.apply_step(Step::Angle(angle + 3.0)).expect("changed");
-    slice.apply_step(Step::Teeth(1)).expect("changed");
-    assert!(slice.restore(snapshot));
-    assert_eq!(slice.tier().map(|t| t.angle_deg), Some(angle));
-
-    let right = slice.line.normal(SliceSide::Right).expect("a plane");
-    let left = slice.line.normal(SliceSide::Left).expect("a plane");
-    assert!(left.abs_diff_eq(-right, 1e-6));
-}
-
-#[test]
-fn symmetric_toggling_rebuilds_the_orbit_from_the_snapped_index() {
-    let committed = committed_design();
-    let mut slice = build(&committed);
-    let orbit = slice.tier().expect("tier").indices.len();
-    assert!(orbit > 1, "symmetric by default");
-    assert!(slice.rebuild_indices(false));
-    assert_eq!(
-        slice.tier().expect("tier").indices,
-        vec![slice.snapped.index]
-    );
-    assert!(slice.rebuild_indices(true));
-    assert_eq!(slice.tier().expect("tier").indices.len(), orbit);
 }
 
 #[test]
@@ -379,7 +335,15 @@ fn landed_masts_become_a_one_shot_outline_of_the_provisional_facets() {
     let mut slice = build(&committed);
     assert!(slice.take_outline_update(None).is_none(), "no masts yet");
     assert!(
-        slice.place(&frame_geometry()).is_none(),
+        slice
+            .place(
+                &frame_geometry(),
+                DrawnFrame {
+                    numbering: 0,
+                    held_over: false
+                }
+            )
+            .is_none(),
         "no masts, no handles"
     );
     // Masts that do not describe the design are ignored.
@@ -399,7 +363,13 @@ fn landed_masts_become_a_one_shot_outline_of_the_provisional_facets() {
         !changed && again == ids,
         "the same facets: nothing to redraw"
     );
-    assert!(slice.hint().starts_with("New tier "), "{}", slice.hint());
+    assert!(
+        slice
+            .hint(text::InputStyle::Pointer)
+            .starts_with("New tier "),
+        "{}",
+        slice.hint(text::InputStyle::Pointer)
+    );
 }
 
 #[test]
@@ -418,14 +388,16 @@ fn a_slice_that_touches_no_facet_of_the_stone_cannot_be_kept() {
     let mut geometry = frame_geometry();
     geometry.facet_centroids = Arc::new(vec![None; map_facets]);
     slice
-        .take_outline_update(Some(&geometry))
+        .take_outline_update(Some((&geometry, drawn_as(&map))))
         .expect("new masts");
     assert!(!slice.may_keep());
     assert_eq!(slice.facet_count(), 0);
     assert!(
-        slice.hint().contains("depth handle inward"),
+        slice
+            .hint(text::InputStyle::Pointer)
+            .contains("depth handle inward"),
         "{}",
-        slice.hint()
+        slice.hint(text::InputStyle::Pointer)
     );
 
     // Centroids for two of the ids: those survive, and Keep is allowed.
@@ -435,89 +407,101 @@ fn a_slice_that_touches_no_facet_of_the_stone_cannot_be_kept() {
     geometry.facet_centroids = Arc::new(centroids.clone());
     slice.note_masts(vec![solved(0.7), solved(0.5)]);
     slice
-        .take_outline_update(Some(&geometry))
+        .take_outline_update(Some((&geometry, drawn_as(&map))))
         .expect("new masts");
     assert!(slice.may_keep());
     assert_eq!(slice.facet_count(), 2);
-    assert_eq!(surviving_facets(&ids, &centroids, map_facets), Some(2));
-    // A frame in another facet-id space says nothing.
-    assert_eq!(surviving_facets(&ids, &centroids, map_facets + 3), None);
+    let drawn = drawn_as(&map);
+    assert_eq!(surviving_facets(&ids, &centroids, &map, drawn), Some(2));
+    // A frame numbered another way says nothing, and neither does a held-over one.
+    let renumbered = DrawnFrame {
+        numbering: drawn.numbering ^ 1,
+        ..drawn
+    };
+    assert_eq!(surviving_facets(&ids, &centroids, &map, renumbered), None);
+    let held_over = DrawnFrame {
+        held_over: true,
+        ..drawn
+    };
+    assert_eq!(surviving_facets(&ids, &centroids, &map, held_over), None);
     assert!(keep_allowed(Some(1)) && !keep_allowed(Some(0)) && !keep_allowed(None));
-}
-
-#[test]
-fn a_turn_of_whole_revolutions_or_a_toothless_wheel_moves_nothing() {
-    assert_eq!(wheel_turn(3, 96), Some(3));
-    assert_eq!(wheel_turn(-1, 96), Some(95));
-    assert_eq!(wheel_turn(96, 96), None);
-    assert_eq!(wheel_turn(-192, 96), None);
-    assert_eq!(
-        wheel_turn(i64::MAX, 96),
-        u32::try_from(i64::MAX.rem_euclid(96)).ok()
-    );
-    assert_eq!(wheel_turn(5, 0), None);
-    let committed = committed_design();
-    let mut slice = build(&committed);
-    assert!(slice.apply_step(Step::Teeth(96)).is_none());
-    assert!(slice.apply_step(Step::Teeth(-1)).is_some());
-}
-
-#[test]
-fn the_first_provisional_replan_chains_from_the_committed_masts() {
-    let committed = committed_design();
-    let mut slice = build(&committed);
-    let committed_masts = [solved(0.7)];
-    // Nothing known: a full solve.
-    let (last, dirty) = slice.replan_chain(None);
-    assert!(last.is_none() && dirty.is_empty());
-    // The committed masts plus the pinned mast of the new tier.
-    let (last, dirty) = slice.replan_chain(Some(&committed_masts));
-    let last = last.expect("chains");
-    assert_eq!(last.len(), 2);
-    assert_eq!(last[0].mast, 0.7);
-    #[expect(
-        clippy::float_cmp,
-        reason = "the scale reference is the committed mast copied verbatim"
-    )]
-    let references_last = matches!(
-        slice.tier().map(|t| &t.constraint),
-        Some(MeetConstraint::ScaleReference(m)) if *m == last[1].mast
-    );
-    assert!(references_last);
-    assert_eq!(dirty, std::collections::BTreeSet::from([1]));
-    // Committed masts of another length do not align.
-    let (last, _) = slice.replan_chain(Some(&[solved(0.7), solved(0.7)]));
-    assert!(last.is_none());
-    // Once the session holds a landed frame's masts, they win.
-    slice.note_masts(vec![solved(0.7), solved(0.55)]);
-    let (last, dirty) = slice.replan_chain(None);
-    assert_eq!(last.expect("own masts")[1].mast, 0.55);
-    assert_eq!(dirty, std::collections::BTreeSet::from([1]));
 }
 
 #[test]
 fn the_resting_hint_prefers_the_cut_slider_warning_then_the_tier_then_the_mode() {
     let committed = committed_design();
     let slice = build(&committed);
-    assert_eq!(resting_hint(None, -1, false, true), "");
     assert_eq!(
-        resting_hint(None, -1, true, true),
-        text::slice_mode_hint(true)
+        resting_hint(None, -1, false, true, text::InputStyle::Pointer),
+        ""
     );
     assert_eq!(
-        resting_hint(None, -1, true, false),
-        text::slice_mode_hint(false)
+        resting_hint(None, -1, true, true, text::InputStyle::Pointer),
+        text::slice_mode_hint(true, text::InputStyle::Pointer)
     );
-    assert_eq!(resting_hint(Some(&slice), -1, true, true), slice.hint());
     assert_eq!(
-        resting_hint(Some(&slice), 0, true, true),
+        resting_hint(None, -1, true, false, text::InputStyle::Pointer),
+        text::slice_mode_hint(false, text::InputStyle::Pointer)
+    );
+    assert_eq!(
+        resting_hint(Some(&slice), -1, true, true, text::InputStyle::Pointer),
+        slice.hint(text::InputStyle::Pointer)
+    );
+    assert_eq!(
+        resting_hint(Some(&slice), -1, true, true, text::InputStyle::Touch),
+        slice.hint(text::InputStyle::Touch)
+    );
+    assert_eq!(
+        resting_hint(Some(&slice), 0, true, true, text::InputStyle::Pointer),
         text::SLICE_CUT_SLIDER_HINT,
         "the slider stops before the new tier"
     );
     assert!(cut_hides_tier(0, 1) && !cut_hides_tier(1, 1) && !cut_hides_tier(-1, 1));
     // The rough (`-2`) has no tier cut at all, so every tier is hidden, tier 0 too.
     assert!(cut_hides_tier(-2, 0) && cut_hides_tier(-2, 7));
-    assert!(frame_updates_mast_cache(0) && !frame_updates_mast_cache(PROVISIONAL_GENERATION));
+    assert!(
+        frame_updates_mast_cache(0)
+            && !frame_updates_mast_cache(pleochroma_solid::preview::provisional_generation(3))
+    );
+}
+
+/// One named edit of the provisional slice. It reports whether the design changed.
+type SliceEdit<'a> = (&'a str, &'a dyn Fn(&mut ProvisionalSlice) -> bool);
+
+/// Every edit of the provisional design (angle, depth, turn, Symmetric, Escape) takes
+/// a new revision.
+///
+/// So the tag of a frame in flight when it landed no longer answers the session, while
+/// the tag of the next replan does; a later session starts past it.
+#[test]
+fn an_edit_of_the_provisional_design_moves_the_revision_its_frames_must_carry() {
+    let committed = committed_design();
+    let mut slice = build(&committed);
+    let snapshot = slice.snapshot().expect("a tier to snapshot");
+    let angle = snapshot.tier.angle_deg;
+    let mut in_flight = slice.generation();
+    assert!(slice.answers(in_flight));
+    assert!(!slice.answers(7), "a committed generation answers nothing");
+    let edits: [SliceEdit<'_>; 4] = [
+        ("angle", &|s| {
+            s.apply_step(Step::Angle(angle + 3.0)).is_some()
+        }),
+        ("depth", &|s| s.apply_step(Step::Mast(0.9)).is_some()),
+        ("turn", &|s| s.apply_step(Step::Teeth(1)).is_some()),
+        ("symmetric", &|s| s.rebuild_indices(false)),
+    ];
+    for (name, edit) in edits {
+        assert!(edit(&mut slice), "{name} changes the design");
+        assert!(!slice.answers(in_flight), "{name}: the old frame is stale");
+        assert!(slice.answers(slice.generation()), "{name}");
+        in_flight = slice.generation();
+    }
+    assert!(slice.restore(snapshot));
+    assert!(!slice.answers(in_flight), "Escape is an edit too");
+    let next = ProvisionalSlice::next_revision(Some(&slice), 0);
+    assert!(next > slice.revision);
+    assert_eq!(ProvisionalSlice::next_revision(None, 9), 9);
+    assert_eq!(build(&committed).with_revision(next).revision, next);
 }
 
 /// The Cut slider counts cutting steps, and a provisional tier's step is its position in the
@@ -536,12 +520,24 @@ fn the_resting_hint_follows_the_cutting_step_not_the_stored_index() {
     // Stopping just short of its own step hides the tier; reaching it shows it.
     let hidden_through = step.checked_sub(1).map(cutoff).expect("not the first step");
     assert_eq!(
-        resting_hint(Some(&slice), hidden_through, true, true),
+        resting_hint(
+            Some(&slice),
+            hidden_through,
+            true,
+            true,
+            text::InputStyle::Pointer
+        ),
         text::SLICE_CUT_SLIDER_HINT
     );
     assert_eq!(
-        resting_hint(Some(&slice), cutoff(step), true, true),
-        slice.hint()
+        resting_hint(
+            Some(&slice),
+            cutoff(step),
+            true,
+            true,
+            text::InputStyle::Pointer
+        ),
+        slice.hint(text::InputStyle::Pointer)
     );
     // Without concave tiers the rule is the same: the provisional tier is stored last (index
     // 5, after the two crown tiers) but is pavilion-side, so the cutting order puts it right
@@ -556,8 +552,10 @@ fn the_resting_hint_follows_the_cutting_step_not_the_stored_index() {
 
 /// A frame geometry with no centroids: enough to prove `place` needs masts first.
 fn frame_geometry() -> pleochroma_solid::preview::FrameGeometry {
+    let corner_points = corners();
     pleochroma_solid::preview::FrameGeometry {
-        corner_points: corners(),
+        corner_facets: Arc::new(vec![Vec::new(); corner_points.len()]),
+        corner_points,
         facet_centroids: Arc::new(Vec::new()),
         bounding_radius: 1.5,
         camera: pleochroma_solid::preview::CameraPose {
@@ -593,4 +591,143 @@ fn a_discard_says_why_and_only_a_selection_change_skips_the_replan() {
             .contains("another tier")
     );
     assert!(session_outlives(3, 3) && !session_outlives(3, 4));
+    assert!(!session_outlives(4, 3), "an undo went back");
+}
+
+#[test]
+fn a_preview_ends_a_slice_with_its_own_words() {
+    assert!(DiscardReason::PreviewStarted.replans());
+    assert_eq!(
+        DiscardReason::PreviewStarted.toast("C3"),
+        "Slice discarded: a preview was started."
+    );
+}
+
+#[test]
+fn a_depth_drag_keeps_the_first_replacement_and_undo_restores_the_whole_rule() {
+    for (rule, expected) in [
+        (
+            DepthRule::Target(TierTarget::DepthMm(1.0)),
+            "Pinned P2 at mast 0.81. Undo restores the old depth. The previous rule was cut to depth 1.00 mm.",
+        ),
+        (
+            DepthRule::Pick,
+            "Pinned P2 at mast 0.81. Undo restores the old depth. It met a picked corner before.",
+        ),
+        (
+            DepthRule::Meet(named(&["Girdle", "Pavilion Main"])),
+            "Pinned P2 at mast 0.81. Undo restores the old depth. It met Girdle, Pavilion Main before; Undo restores that.",
+        ),
+    ] {
+        let mut session = brilliant_session();
+        match &rule {
+            DepthRule::Target(value) => with_target(&mut session, 6, *value),
+            DepthRule::Pick => {
+                let corner = girdle_main_corner(&session);
+                assert!(session.pick_meet_corner(6, &corner).unwrap().is_some());
+            }
+            DepthRule::Meet(meet) => session.design.tiers[6].constraint = meet.clone(),
+        }
+        let mut handle = target();
+        handle.tier = 6;
+        handle.label = "P2".to_string();
+        let original = session.design.tiers[6].constraint.clone();
+        let previous_target = session.design.tier_target(6);
+        let previous_pick = session.design.tier_meet_pick(6).copied();
+        let mut drag = ActiveDrag::begin(
+            HandleKind::Depth,
+            &handle,
+            inputs(Some(session.design.solve().unwrap())),
+            ScreenPoint::default(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        for (tick, mast) in [0.0, 0.77, 0.81].into_iter().enumerate() {
+            let step = drag.progress.plan(DragValue::Mast(mast)).unwrap();
+            let applied = apply_step(&mut session, 6, step, drag.gesture_now)
+                .unwrap()
+                .unwrap();
+            assert_eq!(applied.replaced.as_ref(), (tick == 0).then_some(&rule));
+            drag.progress.record(step, applied);
+            assert_eq!(drag.progress.replaced.as_ref(), Some(&rule));
+            assert_eq!(session.design.tier_target(6), None);
+            assert_eq!(session.design.tier_meet_pick(6), None);
+            assert_eq!(
+                session.design.tiers[6].constraint,
+                MeetConstraint::ScaleReference(mast)
+            );
+        }
+        assert_eq!(drag.done_toast().as_deref(), Some(expected));
+        assert!((session.design.solve().unwrap()[6].mast - 0.81).abs() < 1e-9);
+        assert!(session.undo().unwrap().is_some());
+        assert_eq!(session.design.tiers[6].constraint, original);
+        assert_eq!(session.design.tier_target(6), previous_target);
+        assert_eq!(session.design.tier_meet_pick(6), previous_pick.as_ref());
+        assert!(session.redo().unwrap().is_some());
+        assert_eq!(session.design.tier_target(6), None);
+        assert_eq!(session.design.tier_meet_pick(6), None);
+        assert_eq!(
+            session.design.tiers[6].constraint,
+            MeetConstraint::ScaleReference(0.81)
+        );
+    }
+}
+
+#[test]
+fn the_pin_message_uses_the_shown_name_and_names_the_displaced_rule() {
+    let mut session = brilliant_session();
+    session.design.tiers[6].name = "P2".to_string();
+    let pin = |rule| text::pin_toast(&session.design, 6, 0.81, Some(&rule));
+    assert_eq!(
+        pin(DepthRule::Pick),
+        "Pinned P2 at 0.8100 (was: picked corner)"
+    );
+    assert_eq!(
+        pin(DepthRule::Meet(named(&["Girdle", "Pavilion Main"]))),
+        "Pinned P2 at 0.8100 (was: meets Girdle, Pavilion Main)"
+    );
+    assert_eq!(
+        pin(DepthRule::Meet(MeetConstraint::MeetExisting)),
+        "Pinned P2 at 0.8100 (was: unspecified vertex)"
+    );
+    session.design.tiers[0].name.clear();
+    assert_eq!(
+        text::pin_toast(&session.design, 0, 0.81, None),
+        "Pinned T at 0.8100"
+    );
+}
+
+#[test]
+fn a_new_slice_starts_at_a_real_scale_and_a_provisional_pin_replaces_only_its_own_rule() {
+    let mut session = brilliant_session();
+    with_target(&mut session, 6, TierTarget::DepthMm(1.0));
+    let mut slice = build(&session.design);
+    let at = slice.tier_index;
+    assert!(matches!(
+        slice.tier().unwrap().constraint,
+        MeetConstraint::ScaleReference(_)
+    ));
+    assert_eq!(slice.design.tier_target(at), None);
+    assert_eq!(slice.design.tier_meet_pick(at), None);
+    let mut snapshot = slice.snapshot().unwrap();
+    snapshot.tier.constraint = named(&["Girdle"]);
+    assert!(slice.restore(snapshot));
+    assert_eq!(
+        slice.apply_step(Step::Mast(0.0)).unwrap().replaced,
+        Some(DepthRule::Meet(named(&["Girdle"])))
+    );
+    let id = slice.design.tier_id_at(at).unwrap();
+    Arc::make_mut(&mut slice.design)
+        .tier_targets
+        .insert(id, TierTarget::DepthMm(2.0));
+    let committed = session.design.solve().unwrap();
+    let (seed, dirty) = slice.replan_chain(Some(&committed));
+    assert!(seed.is_none() && dirty.is_empty());
+    assert_eq!(
+        slice.apply_step(Step::Mast(0.0)).unwrap().replaced,
+        Some(DepthRule::Target(TierTarget::DepthMm(2.0)))
+    );
+    assert_eq!(slice.design.tier_target(at), None);
+    assert_eq!(slice.apply_step(Step::Mast(0.8)).unwrap().replaced, None);
+    assert_eq!(slice.design.tier_target(6), Some(TierTarget::DepthMm(1.0)));
 }

@@ -6,7 +6,7 @@
 use super::{
     super::Database,
     predicate::build_search_predicate,
-    types::{DisplayFilters, DisplayPage, SEARCH_RESULT_CAP},
+    types::{DisplayFilters, DisplayPage, KeysetPage, SEARCH_RESULT_CAP},
 };
 use crate::model::filter::RangeFilter;
 use anyhow::Result;
@@ -14,7 +14,7 @@ use tracing::warn;
 
 impl Database {
     /// Searches diagram entries by free-text `query` (matched against title, designer,
-    /// and design ID) with optional exact `shape_filter`/`gear_filter` (`None` is no filter; a
+    /// design ID and the notes of the tiers) with optional exact `shape_filter`/`gear_filter` (`None` is no filter; a
     /// caller that holds a front end's text passes [`super::filter_text`] of it) and optional
     /// min/max bounds on refractive index, L/W ratio, volume, and facet count (`range`;
     /// any bound left `None` is unconstrained -- see [`RangeFilter`]). Capped at
@@ -24,7 +24,7 @@ impl Database {
     /// tilt-performance predicates -- see that struct's field docs for how each
     /// composes. A design with `ignored = 1` is excluded unless
     /// `range.include_ignored`; every filter in `range.performance` must be satisfied,
-    /// and a design with no stored tilt curves can never satisfy one (see
+    /// and a design with no current tilt curves can never satisfy one (see
     /// [`Self::search_diagrams_with_performance_exclusions`] for the count of those).
     ///
     /// Equivalent to `search_diagrams_page(query, shape_filter, gear_filter, range, None,
@@ -92,28 +92,55 @@ impl Database {
         after_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<crate::model::entry::DiagramListItem>> {
-        if range.performance.is_empty() {
-            return self.search_diagrams_page_raw(
-                query,
-                shape_filter,
-                gear_filter,
-                range,
+        self.search_diagrams_keyset(
+            query,
+            shape_filter,
+            gear_filter,
+            range,
+            KeysetPage {
                 after_id,
                 limit,
-            );
+                tag_filter: None,
+            },
+        )
+    }
+
+    /// [`Self::search_diagrams_page`] with the page's own options bundled in a [`KeysetPage`],
+    /// which may restrict the walk to the designs carrying one tag (`page.tag_filter`).
+    ///
+    /// The tag test is part of the one statement that selects the page, so the page, its length
+    /// and its last id come from one snapshot, and a row that fails to decode fails the page
+    /// ([`DamagedRow::Fail`]): a page shorter than `page.limit` means "no more" for a tagged walk
+    /// exactly as for an untagged one, and a walk over a tag never ends early.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::search_diagrams_page`].
+    pub fn search_diagrams_keyset(
+        &self,
+        query: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
+        range: &RangeFilter,
+        page: KeysetPage,
+    ) -> Result<Vec<crate::model::entry::DiagramListItem>> {
+        if range.performance.is_empty() {
+            return self.search_diagrams_page_raw(query, shape_filter, gear_filter, range, page);
         }
 
-        let limit_usize = usize::try_from(limit).unwrap_or(0);
+        let limit_usize = usize::try_from(page.limit).unwrap_or(0);
         let mut matched: Vec<crate::model::entry::DiagramListItem> = Vec::new();
-        let mut cursor = after_id;
+        let mut cursor = page.after_id;
         loop {
             let raw_page = self.search_diagrams_page_raw(
                 query,
                 shape_filter,
                 gear_filter,
                 range,
-                cursor,
-                limit,
+                KeysetPage {
+                    after_id: cursor,
+                    ..page
+                },
             )?;
             let raw_page_was_full = raw_page.len() == limit_usize;
             cursor = raw_page.last().map(|item| item.id);
@@ -152,24 +179,26 @@ impl Database {
         shape_filter: Option<&str>,
         gear_filter: Option<&str>,
         range: &RangeFilter,
-        after_id: Option<i64>,
-        limit: i64,
+        page: KeysetPage,
     ) -> Result<Vec<crate::model::entry::DiagramListItem>> {
         let (mut sql, mut params) = build_search_predicate(
             query,
             shape_filter,
             gear_filter,
             range,
-            true,
-            DisplayFilters::default(),
+            Some(self.curve_stamp()?),
+            DisplayFilters {
+                tag_filter: page.tag_filter,
+                ..DisplayFilters::default()
+            },
         );
 
-        if let Some(after) = after_id {
+        if let Some(after) = page.after_id {
             sql.push_str(" AND de.id > ? ");
             params.push(Box::new(after));
         }
         sql.push_str(" ORDER BY de.id ASC LIMIT ? ");
-        params.push(Box::new(limit));
+        params.push(Box::new(page.limit));
 
         self.query_diagram_list_items(&sql, &params)
     }
@@ -207,7 +236,7 @@ impl Database {
             shape_filter,
             gear_filter,
             range,
-            true,
+            Some(self.curve_stamp()?),
             DisplayFilters {
                 order: page.order,
                 local_only: page.local_only,
@@ -303,10 +332,10 @@ impl Database {
     /// [`build_search_predicate`]): tests every filter in `filters` against `entry_id`'s
     /// stored tilt curves ([`Self::tilt_curves_match`]), `true` only if all pass.
     ///
-    /// A design with no stored curves, or whose curve BLOB fails to decode (e.g. a length
-    /// mismatch, see [`crate::model::tilt_curves::TiltPerformanceCurves::from_bytes`]),
-    /// yields `false`; a decode failure is logged at `warn!`. One corrupt row must not
-    /// abort the caller's whole search.
+    /// A design with no current curves, or whose stored bytes [`Self::tilt_curves_match`]
+    /// refuses (not a tilt-curve record of the current shape, e.g. the wrong length), yields
+    /// `false`; the refusal is logged at `warn!`. One corrupt row must not abort the caller's
+    /// whole search.
     pub(super) fn item_satisfies_performance_filters(
         &self,
         entry_id: i64,
@@ -354,5 +383,7 @@ fn decode_list_item(
         volume: row.get(10)?,
         competition_diagram: row.get(11)?,
         ignored: row.get(12)?,
+        updated_at: row.get(13)?,
+        concave_tiers: u32::try_from(row.get::<_, i64>(14)?).unwrap_or(0),
     })
 }

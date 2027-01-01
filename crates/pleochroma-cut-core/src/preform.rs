@@ -43,7 +43,7 @@ pub struct PlaneSet {
     /// convention as [`PreformSpec::planes`]); at least four, closing a finite solid
     /// ([`PreformSpec::from_planes`] checks).
     pub planes: Vec<(DVec3, f64)>,
-    /// Where the set came from, for the Preform tab (e.g. "plan 'Aqua pebble', result 3,
+    /// Where the set came from, for the Preform tab (e.g. "plan 'Aqua pebble', layout 3,
     /// stone 1"); may be empty.
     pub source: String,
 }
@@ -93,6 +93,12 @@ pub struct PreformSpec {
     /// Total top-to-bottom extent (table-to-culet direction); the rough
     /// spans `y` in `[-depth/2, +depth/2]`.
     pub depth: f64,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread built a preform's planes (a test witness).
+    static PLANE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl PreformSpec {
@@ -195,6 +201,8 @@ impl PreformSpec {
     /// [`MAX_CYLINDER_SIDES`] walls: a side count outside that is clamped.
     #[must_use]
     pub fn planes(&self) -> Vec<(DVec3, f64)> {
+        #[cfg(test)]
+        PLANE_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let half_length = self.half_width * self.length_over_width;
         let half_depth = self.depth * 0.5;
         let mut planes = match &self.shape {
@@ -224,6 +232,13 @@ impl PreformSpec {
         planes.push((DVec3::Y, half_depth));
         planes.push((DVec3::NEG_Y, half_depth));
         planes
+    }
+
+    /// How many times the calling thread has built a preform's planes ([`Self::planes`], which
+    /// [`Self::planes_offset`] calls): the test-only witness that a plane count does not.
+    #[cfg(test)]
+    pub(crate) fn plane_build_count() -> usize {
+        PLANE_BUILDS.with(std::cell::Cell::get)
     }
 
     /// How many planes [`Self::planes`] returns, without building them.
@@ -447,7 +462,7 @@ mod tests {
     }
 
     /// `plane_count` is the length of `planes` for every shape, and a side count above the
-    /// bound is clamped down to it.
+    /// bound is clamped down to it (no `Vec::with_capacity(usize::MAX)`).
     #[test]
     fn plane_count_is_the_number_of_planes() {
         let block = PreformSpec::block(1.0, 1.0, 1.0);

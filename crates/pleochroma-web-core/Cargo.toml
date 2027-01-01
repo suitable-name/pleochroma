@@ -4,7 +4,7 @@ version = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 authors = { workspace = true }
-description = "The compute side of the pleochroma browser app with no DOM or Slint in it: the Web Worker protocol, the scene spec that builds the desktop's exact render scene, the CPU chunk tracer, pass accumulation and chunk planning, the worker-side solve, and (wasm32 only) the host-side Worker pool the UI calls."
+description = "The compute side of the pleochroma browser app with no DOM or Slint in it: the Web Worker protocol, the scene spec that builds the desktop's exact render scene, the CPU chunk tracer, pass accumulation and chunk planning, the worker-side solve, and the host-side Worker pool the UI calls (wasm32; natively only for tests)."
 license = { workspace = true }
 repository = { workspace = true }
 homepage = { workspace = true }
@@ -41,7 +41,11 @@ pleochroma-solid = { workspace = true }
 # feature on, and a member cannot switch it off. Without it the vault is pure Rust (no C
 # SQLite) and builds for wasm32. Nothing else in the wasm graph may depend on the vault with
 # default features, or Cargo feature unification turns `sqlite` back on.
-pleochroma-vault = { path = "../pleochroma-vault", version = "0.12.4", default-features = false }
+pleochroma-vault = { path = "../pleochroma-vault", version = "0.13.0", default-features = false }
+# The job states, commands, queue order and row texts (`still_queue`). A direct path
+# dependency for the same reason as the vault: the workspace entry keeps the default `files`
+# feature on, which brings the job file and, with it, the network crate.
+pleochroma-render-jobs = { path = "../pleochroma-render-jobs", version = "0.13.0", default-features = false }
 glam = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
@@ -60,20 +64,48 @@ web-sys = { version = "0.3.107", default-features = false, features = ["Blob", "
 # The one-shot channel behind `SolveClient::solve`'s future. Already in the graph
 # (`pleochroma`'s own wasm32 arm uses it), so this adds nothing to `Cargo.lock`.
 futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }
+# Drives the job lanes (`host::lanes`). Already in the graph (`apps/pleochroma-web` uses it),
+# so this adds nothing to `Cargo.lock`.
+wasm-bindgen-futures = "0.4.80"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The same channel for the native build of `host` (feature `native-host`).
+futures-channel = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+# The source-tree rules that `tests/rules.rs` runs over this crate and `apps/pleochroma-web`.
+pleochroma-rules = { workspace = true }
+# The figure golden that the browser driver (`examples/figure_golden_web.rs`) runs.
+pleochroma-figure-golden = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # `renderer::gpu::hybrid::cpu_accumulate`, the desktop's CPU estimator, is the
 # reference the render recombination test checks against. It lives behind `gpu`, so
 # the native test build turns that on; the library itself never does.
-pleochroma = { workspace = true, features = ["gpu", "hdr"] }
+pleochroma = { workspace = true, features = ["field-solve-injection", "gpu", "hdr"] }
 # `Design::concave_fixture`, behind the `test-fixtures` feature.
 pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
+# `EditorSession::from_template` for the tests' fixed designs.
+pleochroma-editor = { workspace = true, features = ["test-fixtures"] }
 # Published designs the tests read from the design library at run time (they skip when it is
 # missing). Native only: the sqlite feature the helper needs does not build for wasm32.
 pleochroma-vault = { workspace = true, features = ["test-designs"] }
+# `host`'s channel, for this crate's tests of the pool.
+futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }
+
+# The figure golden's measured and control entry points for the local browser page.
+# Empty on other targets.
+[[example]]
+name = "figure_golden_web"
+crate-type = ["cdylib"]
 
 [features]
 default = []
+# Builds `host`, the page side of the Worker pool, natively, on `host::native` instead of the
+# browser, for tests of the code that drives the pool.
+native-host = ["dep:futures-channel"]
+# `solve::host_readings`, the answers the tests of the browser and the phone share.
+test-fixtures = ["pleochroma-editor/test-fixtures"]
 
 [lints]
 workspace = true

@@ -1,0 +1,60 @@
+f12083067d87c840	W2.finish	WEB-140	surface-api-one-edit	required	A surface edit is nothing for the stored surface and one undo step otherwise
+f12083067d87c840	W2.finish	WEB-140	section-marks-and-machine	required	Section, grade names, placed marks and machine values are shared
+dac8da3ac17c98cc	W2.finish	WEB-141	surface-section	required	The Tier tab has the Surface Finish section and follows a chosen grade
+dac8da3ac17c98cc	W2.finish	WEB-141	surface-advanced-custom	required	The section is Advanced only, Custom opens its values and No Sweep reaches the tier
+d20c406f42790442	W2.finish	WEB-142	show-surface-finish	required	Both toolbars and the Tier tab switch the surface marks
+d20c406f42790442	W2.finish	WEB-142	marks-align	required	Solid and Render cameras place a mark alike
+d20c406f42790442	W2.finish	WEB-142	marks-hidden	required	No marks on the Diagram tab or on a partly cut stone
+9d158085b7c3da31	W2.finish	WEB-143	faceting-machine-preference	required	The Faceting Machine preference is drawn and stored
+9d158085b7c3da31	W2.finish	WEB-143	machine-reaches-render	required	The render effects carry the chosen machine
+0243e03900ffcd1d	W2.finish	WEB-144	surface-lessons	required	The surface finish lessons are offered in browser words
+0243e03900ffcd1d	W2.finish	WEB-144	surface-goals	required	The polish goals follow the design
+0243e03900ffcd1d	W2.finish	WEB-144	surface-lesson-played	required	The polish lesson advances with the Tier tab's grade list
+7515b1b84124ed68	W2.finish	WEB-145	lighting-rules-shared	required	One lighting record and opening rules serve both apps
+7515b1b84124ed68	W2.finish	WEB-145	design-uuid-at-open	required	A browser design gets a UUID at open and keeps its marks
+913eae061fc268e1	W2.finish	WEB-146	lighting-save-apply	required	Saved design lighting round trips through the render settings and keeps the normal lighting
+913eae061fc268e1	W2.finish	WEB-146	lighting-group-drawn	required	Render Settings draws the design lighting group
+94cf312304efe28d	W2.finish	WEB-147	lighting-lesson	required	The design lighting lesson hears the browser's events
+94cf312304efe28d	W2.finish	WEB-147	lighting-lesson-library	required	The design lighting lesson waits for the library
+94cf312304efe28d	W2.finish	WEB-147	lighting-lesson-words	required	The design lighting lesson names Render Settings and no toast
+d957802eb29d9ec5	W2.finish	WEB-148	diagnostics-shared-and-merged	required	Diagnostic tiles merge to the whole pass
+d957802eb29d9ec5	W2.finish	WEB-148	diagnostics-words	required	The refusals keep the desktop's words
+d957802eb29d9ec5	W2.finish	WEB-148	diagnostics-pass-superseded	required	Known shares are worded and a superseded pass publishes nothing
+d957802eb29d9ec5	W2.finish	WEB-148	pattern-stack-job	required	The pattern stack is a render Worker job that draws the rock layer
+d957802eb29d9ec5	W2.finish	WEB-148	diagnostics-wire	required	Optical tile messages round trip
+f3e5b8a0d3e398d7	W2.finish	WEB-149	diagnostics-panel	required	The Render tab draws Optical Diagnostics and a refusal clears it
+f3e5b8a0d3e398d7	W2.finish	WEB-149	diagnostics-stale-map	required	A stale map is hidden until the new view has its own
+f3e5b8a0d3e398d7	W2.finish	WEB-149	diagnostics-hover	required	The read-out names the facet under the pointer
+f3e5b8a0d3e398d7	W2.finish	WEB-149	diagnostics-controls	required	The layer boxes, opacity reset, neutral stone and refresh act
+f3e5b8a0d3e398d7	W2.finish	WEB-149	diagnostics-export	required	The export includes the diagnostics, legend and text when chosen
+787bae7adb4d4f91	W2.finish	WEB-150	diagnostics-lesson	required	The diagnostics lesson is offered and waits for the browser event
+787bae7adb4d4f91	W2.finish	WEB-150	diagnostics-lesson-words	required	The diagnostics lesson names the Render tab's toolbar and Export PNG
+0336066ad2a7ffc0	W2.finish	WEB-151	queue-builds-without-tls	required	The queue rules build without TLS and the files feature
+0336066ad2a7ffc0	W2.finish	WEB-151	browser-row-texts	required	A browser still row offers no Show and a finished one offers Restart
+3068114826e2e21a	W2.finish	WEB-152	job-record-round-trip	required	A browser job round trips through its stored record
+3068114826e2e21a	W2.finish	WEB-152	job-frozen-scene	required	A job keeps the scene captured when it was added
+3068114826e2e21a	W2.finish	WEB-152	interrupted-job-paused	required	An interrupted job is paused at load
+3068114826e2e21a	W2.finish	WEB-152	runner-one-at-a-time	required	The browser runs queued jobs one at a time
+3068114826e2e21a	W2.finish	WEB-152	own-hdr-map	required	A job renders under its own HDR map and fails without it
+3068114826e2e21a	W2.finish	WEB-152	no-download-without-commit	required	Nothing is downloaded before the result is stored
+3068114826e2e21a	W2.finish	WEB-152	unknown-record-kept	required	A record of a newer version is listed, kept and never run
+3068114826e2e21a	W2.finish	WEB-152	pool-shared-with-export	required	A job waits while Export PNG holds the render Workers
+3068114826e2e21a	W2.finish	WEB-152	database-upgrade	required	An older database gains the queue's stores and keeps its records
+3068114826e2e21a	W2.finish	WEB-152	cancel-late-reply	required	A cancelled run's late reply changes nothing
+c572217f5503d795	W2.finish	WEB-153	queue-window-drawn	required	Add to Queue, the Jobs chip and the Render Jobs window are drawn
+c572217f5503d795	W2.finish	WEB-153	file-menu-window	required	File > Render Jobs... opens the window with its empty sentence
+c572217f5503d795	W2.finish	WEB-153	queue-controls-act	required	The queue controls of the window act on the jobs
+c572217f5503d795	W2.finish	WEB-153	commit-before-announce	required	A job is announced only after it is stored
+c572217f5503d795	W2.finish	WEB-153	second-tab	required	A second tab lists the queue and starts nothing
+b4dba745306acaca	W2.finish	WEB-154	row-menu-actions	required	Edit, Duplicate and Copy to Materials change what the desktop changes
+b4dba745306acaca	W2.finish	WEB-154	load-and-update-view	required	Load View and Update from View run in their own direction
+b4dba745306acaca	W2.finish	WEB-154	stale-menu-refused	required	A menu whose job is gone refuses every action
+b4dba745306acaca	W2.finish	WEB-154	edit-state-guards	required	A running job refuses an edit and a finished one asks first
+b4dba745306acaca	W2.finish	WEB-154	row-menu-drawn	required	The row menu draws each of its entries and move, cancel and restart act
+b4dba745306acaca	W2.finish	WEB-154	edit-every-choice	required	Edit... changes size, samples or taps, color space, denoise, material and file name
+b4dba745306acaca	W2.finish	WEB-154	job-view-banner	required	Load View shows whose view it is and leads back to the own view
+390667a04974a03f	W2.finish	WEB-155	export-script-zip	superseded	Export Script writes valid job files and scripts in the desktop layout
+390667a04974a03f	W2.finish	WEB-155	no-remote-choice	superseded	The script section offers no remote choice
+100d5d8478848d17	W2.finish	WEB-156	output-render-jobs	required	The lesson output-render-jobs is offered in browser words and waits for each browser event
+100d5d8478848d17	W2.finish	WEB-156	output-render-jobs-queue	required	The lesson output-render-jobs-queue is offered in browser words and waits for each browser event
+f9a8b99cb5a99372	W2.classc	WEB-180	every-lesson-offered	required	With the library open every lesson of the learning path is offered and no class is blocked

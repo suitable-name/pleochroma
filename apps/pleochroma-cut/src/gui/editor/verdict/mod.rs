@@ -5,7 +5,7 @@
 //! `pleochroma_editor::verdict`, shared with the web app. This group is the desktop's glue:
 //!
 //! - [`on_solved`] is the one entry point. It is called wherever a solve's numbers reach the
-//!   panel ([`super::view::push_proportion_verdicts_from_solved`]: the synchronous Solve, the
+//!   panel ([`super::view::push_solved_panel`]: the synchronous Solve, the
 //!   background solve's completion and a finished solid-preview replan), so the verdict is
 //!   recomputed exactly when a solve lands and never on its own. It costs a copy of the design
 //!   and its masts; the work (the geometry checks and one fast optical measurement) runs on a
@@ -18,9 +18,9 @@
 //!
 //! # State
 //!
-//! A `thread_local!` [`SLOT`], like the Retarget check's: Slint's event loop is
-//! single-threaded and the workers only hand a result back through the event loop. Every
-//! request and every edit bumps [`Slot::serial`], so a result for an older design is dropped.
+//! [`SLOT`] is a `window_local!`: it is released with its window. The request numbers are not:
+//! they go on, so an answer for the window before is never taken. Every request and every edit
+//! takes a new number ([`Slot::serial`]), so a result for an older design is dropped.
 //! [`Slot::tiers`] remembers the tiers the verdict describes, which is how a Fix refuses to
 //! run on a design that changed since (a reason names tiers by position).
 //!
@@ -28,14 +28,16 @@
 //!
 //! [`Slot::vanish_baseline`] is the facets that vanish as the last verdict of the open document
 //! counted them. When the next verdict counts more, [`finish`] raises the notice ("This cut away
-//! P2: ...") in the problem banner's slot. The baseline is frozen while a handle drag runs, so the
+//! P2: ...") among the picture's banners. The baseline is frozen while a handle drag runs, so the
 //! notice appears once, when the drag ends. It is dropped when the document is replaced (the
 //! design epoch changes), so the first verdict of a document only sets it.
 //!
-//! A design gets more than one verdict: its solve asks for one, and so does the frame of the
-//! picture that follows the solve. A verdict that repeats the one before (the same design, the
-//! same facets gone) leaves the notice as it is ([`notice_change`]). [`mark_stale`], the notice's
-//! cross, a verdict on a changed design that counts nothing new, and the problem banner hide it.
+//! A solve asks for a verdict, and so do the frame of its picture and every replan of the same
+//! design. A save of the custom material the design is cut in replans it
+//! ([`material_moved`]). A question that was asked already is ignored ([`Question`]). A frame whose masts
+//! differ from the solve's gets a verdict of its own; it leaves the notice as it is when the
+//! same facets are gone ([`notice_change`]). [`mark_stale`], the notice's cross, a verdict on a
+//! changed design that counts nothing new, and the problem banner hide it.
 
 mod apply;
 mod present;
@@ -46,24 +48,31 @@ mod work;
 pub(in crate::gui::editor) use work::{apply_sense, apply_small_tilt};
 
 use self::work::{Job, Outcome};
-use super::state::EditorState;
+use super::{ri_range::DesignKey, state::EditorState};
 use crate::{
-    EditorModel, MainWindow, ManipulateModel, VerdictModel, ViewportModel,
+    EditorModel, MainWindow, ManipulateModel, SolverState, VerdictModel,
     bridge::render_thread::RenderContext,
-    gui::solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
+    gui::{
+        solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
+        window_local::window_local,
+    },
 };
-use pleochroma::{geometry::meet_solver::SolvedTier, optics::LightingPreset};
+use pleochroma::{geometry::meet_solver::SolvedTier, optics::materials::GemMaterial};
 use pleochroma_cut_core::{ConstraintTier, Design};
-use pleochroma_editor::verdict::{
-    FixAction, Level, ReasonKind, SolveFacts, VanishNotice, VanishSnapshot, Verdict, evaluate,
-    vanish_notice,
+use pleochroma_editor::{
+    DesignWatch,
+    material_lookup::StoneMaterial,
+    verdict::{
+        FixAction, Level, ReasonKind, SolveFacts, VanishNotice, VanishSnapshot, Verdict, evaluate,
+        vanish_notice,
+    },
 };
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
-        Arc, Mutex, TryLockError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -93,6 +102,8 @@ struct Services {
     /// requests at the same value are about the same design. Shared like the epoch, and read
     /// without a borrow of the editor state.
     generation: Arc<AtomicU64>,
+    /// The identity of the open design, read without a borrow of the editor state.
+    watch: DesignWatch,
 }
 
 /// What the cutter hid with the cross of the design viewport's problem banner.
@@ -130,13 +141,47 @@ fn hidden_after(hidden: HiddenBanner, problem: Option<ReasonKind>) -> HiddenBann
     }
 }
 
+/// What a verdict is asked about. Two equal questions have one answer.
+struct Question {
+    /// The design epoch: another document is another question.
+    epoch: u64,
+    /// The editor's generation.
+    generation: u64,
+    /// The bits of the refractive index.
+    n_d: u64,
+    /// The masts of the solve, or `None` when the design did not solve.
+    masts: Option<Arc<[SolvedTier]>>,
+    /// The custom materials. Holding the list keeps its address, so an edit of the list makes a
+    /// new one and equal pointers mean an equal list.
+    custom: Arc<Vec<GemMaterial>>,
+    /// Their specific gravities. The verdict reads none, so two questions that differ only here
+    /// are not compared by it; [`material_moved`] reads what the figures were worked out with.
+    custom_sg: Arc<Vec<(String, f64)>>,
+}
+
+impl Question {
+    /// Whether `other` asks the same as this question. Generations that differ in nothing a
+    /// solve reads count as equal (`auto_solve::generation_now`).
+    fn repeats(&self, other: &Self) -> bool {
+        use crate::gui::editor::auto_solve::generation_now;
+        self.epoch == other.epoch
+            && generation_now(self.generation) == generation_now(other.generation)
+            && self.n_d == other.n_d
+            && Arc::ptr_eq(&self.custom, &other.custom)
+            && self.masts == other.masts
+    }
+}
+
 /// What the UI thread remembers of the latest verdict.
 #[derive(Default)]
 struct Slot {
     /// What the problem banner's cross hid.
     hidden: HiddenBanner,
-    /// Bumped by every request and every edit. A worker result with another serial is dropped.
+    /// The newest request or edit. A worker result with another serial is dropped.
     serial: u64,
+    /// The question the verdict on screen, or the one on its way, answers; `None` when no answer
+    /// is shown or coming.
+    asked: Option<Question>,
     /// The verdict on screen, if any.
     verdict: Option<Verdict>,
     /// The tiers of the design that verdict describes.
@@ -160,16 +205,120 @@ struct Slot {
     epoch: u64,
 }
 
-thread_local! {
+impl Slot {
+    /// Whether `question` was asked already and its answer is shown or on its way.
+    fn asks_again(&self, question: &Question) -> bool {
+        self.asked
+            .as_ref()
+            .is_some_and(|asked| asked.repeats(question))
+    }
+}
+
+window_local! {
     /// The window's handles, set once by [`setup_verdict`].
-    static SERVICES: RefCell<Option<Rc<Services>>> = const { RefCell::new(None) };
-    static SLOT: RefCell<Slot> = RefCell::new(Slot::default());
+    static SERVICES: Option<Rc<Services>>, holds: Option::is_some;
+    /// What is on screen; every solve of an open window fills it again.
+    static SLOT: Slot, holds: |_| false;
     /// Holds the next worker back until requests stop arriving for [`REQUEST_DEBOUNCE`].
-    static DEBOUNCE: Timer = Timer::default();
+    static DEBOUNCE: Timer, holds: |_| false;
+}
+
+thread_local! {
+    /// Numbers requests and fixes; they go on over the windows, so a late answer never matches.
+    static NUMBERS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// A new request number; the first one is 1.
+fn next_serial() -> u64 {
+    NUMBERS.with(|numbers| {
+        let (serial, fix) = numbers.get();
+        numbers.set((serial + 1, fix));
+        serial + 1
+    })
+}
+
+/// A new number for a fix handed to the planner, so each plan's answer is told apart.
+fn next_fix_request() -> u64 {
+    NUMBERS.with(|numbers| {
+        let (serial, fix) = numbers.get();
+        numbers.set((serial, fix + 1));
+        fix + 1
+    })
 }
 
 fn services() -> Option<Rc<Services>> {
-    SERVICES.with(|cell| cell.borrow().clone())
+    SERVICES.with(Clone::clone)
+}
+
+/// The key of the design `watch` names now, at the editor's `generation`.
+fn key_of(watch: &DesignWatch, generation: &AtomicU64) -> DesignKey {
+    DesignKey {
+        design: watch.now(),
+        generation: generation.load(Ordering::Relaxed),
+    }
+}
+
+/// The key of the design the editor holds now, for a caller that waits for its RI range.
+/// `None` without a window's editor.
+pub(in crate::gui::editor) fn open_design_key() -> Option<DesignKey> {
+    services().map(|services| key_of(&services.watch, &services.generation))
+}
+
+/// The stone `editor`'s design is traced as, with where its material comes from. `None` while
+/// the editor is borrowed and while the design's material is refused.
+fn material_of(
+    editor: &RefCell<EditorState>,
+    ctx: &Mutex<RenderContext>,
+) -> Option<StoneMaterial> {
+    let editor = editor.try_borrow().ok()?;
+    RenderContext::design_material(ctx, &editor.design).ok()
+}
+
+/// The material the open design is traced as, for a caller that words where it comes from. `None`
+/// without a window's editor, while the editor is borrowed, and while the design's material is
+/// refused.
+pub(in crate::gui::editor) fn open_design_material() -> Option<StoneMaterial> {
+    services().and_then(|services| material_of(&services.editor, &services.render_ctx))
+}
+
+/// Whether a solve of the open design reached the panel and its job has not started yet. The RI
+/// range worker gets that solve when the job starts.
+pub(in crate::gui::editor) fn solve_is_landing() -> bool {
+    DEBOUNCE.with(Timer::running)
+}
+
+/// Whether the custom material `design` is cut in is no longer the one the latest question was
+/// asked with: it was saved with other optics or another specific gravity, or deleted.
+///
+/// `false` when no question stands (an edit that waits for its solve asks by itself), for a
+/// design that names no material, and after a change of other materials only.
+pub(in crate::gui::editor) fn material_moved(design: &Design) -> bool {
+    let (Some(services), Some(name)) = (services(), design.material.name.as_deref()) else {
+        return false;
+    };
+    let now = RenderContext::custom_catalog(&services.render_ctx);
+    let now_sg = specific_gravities(&services.render_ctx);
+    let entry = |list: &[GemMaterial], gravities: &[(String, f64)]| {
+        let material = list
+            .iter()
+            .find(|material| material.name.eq_ignore_ascii_case(name))
+            .cloned();
+        let gravity = gravities
+            .iter()
+            .find(|(stored, _)| stored.eq_ignore_ascii_case(name))
+            .map(|(_, gravity)| gravity.to_bits());
+        (material, gravity)
+    };
+    SLOT.with(|slot| {
+        slot.asked.as_ref().is_some_and(|asked| {
+            entry(&asked.custom, &asked.custom_sg) != entry(&now, &now_sg)
+        })
+    })
+}
+
+/// The specific gravities recorded for the custom materials.
+fn specific_gravities(render_ctx: &Mutex<RenderContext>) -> Arc<Vec<(String, f64)>> {
+    Arc::clone(&RenderContext::lock(render_ctx).custom_material_specific_gravity)
 }
 
 /// Registers `VerdictModel`'s Fix callback and keeps the handles it needs. The badge stays
@@ -181,16 +330,15 @@ pub(super) fn setup_verdict(
     preview_state: &Arc<SolidPreviewState>,
     solid_last_solved: &SolidLastSolved,
 ) {
-    SERVICES.with(|cell| {
-        *cell.borrow_mut() = Some(Rc::new(Services {
-            editor: Rc::clone(state),
-            render_ctx: Arc::clone(render_ctx),
-            preview_state: Arc::clone(preview_state),
-            solid_last_solved: Arc::clone(solid_last_solved),
-            design_epoch: Arc::clone(&state.borrow().design_epoch),
-            generation: Arc::clone(&state.borrow().generation),
-        }));
-    });
+    SERVICES.set(Some(Rc::new(Services {
+        editor: Rc::clone(state),
+        render_ctx: Arc::clone(render_ctx),
+        preview_state: Arc::clone(preview_state),
+        solid_last_solved: Arc::clone(solid_last_solved),
+        design_epoch: Arc::clone(&state.borrow().design_epoch),
+        generation: Arc::clone(&state.borrow().generation),
+        watch: state.borrow().design_watch(),
+    })));
     let ui_weak = ui.as_weak();
     ui.global::<VerdictModel>().on_fix_reason(move |index| {
         if let Some(ui) = ui_weak.upgrade() {
@@ -219,8 +367,7 @@ pub(super) fn setup_verdict(
 /// it stands, and otherwise (a solve that just failed, whose verdict is still on its way) the
 /// first Problem of the next verdict. [`hidden_after`] says when the banner comes back.
 fn dismiss_problem_banner(ui: &MainWindow) {
-    SLOT.with(|cell| {
-        let mut slot = cell.borrow_mut();
+    SLOT.with_mut(|slot| {
         let worded = if slot.current {
             slot.verdict.as_ref().and_then(first_problem)
         } else {
@@ -233,7 +380,7 @@ fn dismiss_problem_banner(ui: &MainWindow) {
 
 /// Lets the problem banner show again: the document was replaced or has nothing to judge.
 fn show_problem_banner(ui: &MainWindow) {
-    SLOT.with(|cell| cell.borrow_mut().hidden = HiddenBanner::Nothing);
+    SLOT.with_mut(|slot| slot.hidden = HiddenBanner::Nothing);
     present::set_problem_banner_hidden(ui, false);
 }
 
@@ -241,6 +388,9 @@ fn show_problem_banner(ui: &MainWindow) {
 ///
 /// `solved` is the masts of its solve (`None` when it did not solve) and `n_d` its effective
 /// refractive index.
+///
+/// A question that was asked already ([`Question`]) changes nothing: the verdict on screen or on
+/// its way is its answer.
 ///
 /// Cheap on the UI thread (it copies the design and the masts and restarts a timer); the work
 /// happens on a worker once requests pause for [`REQUEST_DEBOUNCE`]. Until that worker lands
@@ -253,45 +403,56 @@ pub(super) fn on_solved(ui: &MainWindow, design: &Design, solved: Option<&[Solve
         reset(ui);
         return;
     }
-    // A replaced document starts its own baseline: its first verdict only sets it.
     let epoch = services.design_epoch.load(Ordering::Relaxed);
-    if SLOT.with(|cell| cell.borrow().epoch) != epoch {
+    let generation = services.generation.load(Ordering::Relaxed);
+    let (custom, view_closed) = {
+        let context = services.render_ctx.lock().unwrap_or_else(PoisonError::into_inner);
+        (Arc::clone(&context.custom_materials), Arc::clone(&context.view_closed))
+    };
+    if view_closed.load(Ordering::Acquire) {
+        return;
+    }
+    let question = Question {
+        epoch,
+        generation,
+        n_d: n_d.to_bits(),
+        masts: solved.map(Arc::from),
+        custom,
+        custom_sg: specific_gravities(&services.render_ctx),
+    };
+    if SLOT.with(|slot| slot.asks_again(&question)) {
+        return;
+    }
+    // A replaced document starts its own baseline: its first verdict only sets it.
+    if SLOT.with(|slot| slot.epoch) != epoch {
         forget_vanish_baseline();
-        SLOT.with(|cell| cell.borrow_mut().epoch = epoch);
+        SLOT.with_mut(|slot| slot.epoch = epoch);
         present::set_vanish_notice(ui, None);
         // What was hidden was hidden for the document before.
         show_problem_banner(ui);
     }
-    let generation = services.generation.load(Ordering::Relaxed);
-    let serial = SLOT.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        slot.serial += 1;
+    let masts = question.masts.clone();
+    let custom = Arc::clone(&question.custom);
+    let serial = next_serial();
+    SLOT.with_mut(|slot| {
+        slot.serial = serial;
         slot.current = false;
         slot.tiers.clone_from(&design.tiers);
         slot.n_d = n_d;
         slot.generation = generation;
-        slot.serial
+        slot.asked = Some(question);
     });
     present::set_stale(ui, true);
 
-    // The custom materials, only to find the design's material for the optical figures. A
-    // render thread holding the context just means this verdict comes without them: the UI
-    // thread never waits on it.
-    let custom = match services.render_ctx.try_lock() {
-        Ok(ctx) => Some(Arc::clone(&ctx.custom_materials)),
-        Err(TryLockError::Poisoned(poisoned)) => {
-            Some(Arc::clone(&poisoned.into_inner().custom_materials))
-        }
-        Err(TryLockError::WouldBlock) => None,
-    };
+    // The custom materials are the question's own list; the window thread took the context's
+    // lock for that one pointer. The color presets are read on the worker.
     let job = RefCell::new(Some(Job {
         design: design.clone(),
-        solved: solved.map(<[SolvedTier]>::to_vec),
+        solved: masts,
         n_d,
-        lighting: LightingPreset::from_index(
-            ui.global::<ViewportModel>().get_selected_lighting_index(),
-        ),
         custom,
+        render_ctx: Arc::clone(&services.render_ctx),
+        view_closed,
         serial,
         ui_weak: ui.as_weak(),
     }));
@@ -309,10 +470,11 @@ pub(super) fn on_solved(ui: &MainWindow, design: &Design, solved: Option<&[Solve
 /// dimmed, with its Fix buttons waiting; a worker still running for the older design is
 /// dropped. The next solve brings the new verdict through [`on_solved`].
 pub(super) fn mark_stale(ui: &MainWindow) {
-    SLOT.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        slot.serial += 1;
+    let serial = next_serial();
+    SLOT.with_mut(|slot| {
+        slot.serial = serial;
         slot.current = false;
+        slot.asked = None;
     });
     DEBOUNCE.with(Timer::stop);
     present::set_stale(ui, true);
@@ -322,14 +484,15 @@ pub(super) fn mark_stale(ui: &MainWindow) {
 /// Forgets the facets that vanish as the last verdict counted them, so the next verdict only
 /// sets the baseline again (the open document was replaced).
 pub(in crate::gui::editor) fn forget_vanish_baseline() {
-    SLOT.with(|cell| cell.borrow_mut().vanish_baseline = None);
+    SLOT.with_mut(|slot| slot.vanish_baseline = None);
 }
 
 /// Forgets the verdict and hides the badge (the design has no tiers).
 fn reset(ui: &MainWindow) {
-    SLOT.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        slot.serial += 1;
+    let serial = next_serial();
+    SLOT.with_mut(|slot| {
+        slot.serial = serial;
+        slot.asked = None;
         slot.verdict = None;
         slot.vanish_baseline = None;
         slot.tiers.clear();
@@ -346,40 +509,42 @@ fn reset(ui: &MainWindow) {
 ///
 /// Only when that line says the solve failed: `None` while it is the "not solved yet" marker
 /// or empty.
-fn failure_text(solve_state: &str, status_text: &str) -> Option<String> {
+fn failure_text(solve_state: SolverState, status_text: &str) -> Option<String> {
     let text = status_text.trim();
-    (solve_state == "failed" && !text.is_empty()).then(|| text.to_string())
+    (solve_state == SolverState::Failed && !text.is_empty()).then(|| text.to_string())
 }
 
 /// A worker's result, back on the UI thread. Dropped when `serial` is no longer current.
+/// Returns whether the result was taken (`false` for a dropped or an unusable one).
 ///
 /// `had_solution` says whether the worker was given a mast list; without one the failure
 /// sentence is the editor's status line, which the background solve sets AFTER it pushes the
 /// numbers (the reason this is read here and not when the request is made).
-fn finish(ui: &MainWindow, serial: u64, had_solution: bool, outcome: Option<Outcome>) {
-    if SLOT.with(|cell| cell.borrow().serial) != serial {
-        return;
+fn finish(ui: &MainWindow, serial: u64, had_solution: bool, outcome: Option<Outcome>) -> bool {
+    if SLOT.with(|slot| slot.serial) != serial {
+        return false;
     }
-    // The worker stopped unexpectedly: the verdict on screen stays, marked out of date.
+    // The worker stopped unexpectedly: the verdict on screen stays, marked out of date, and the
+    // next solve asks again.
     let Some((mut inputs, vanished)) = outcome else {
-        return;
+        SLOT.with_mut(|slot| slot.asked = None);
+        return false;
     };
     if inputs.is_empty() {
         reset(ui);
-        return;
+        return true;
     }
     if !had_solution && let SolveFacts::DoesNotSolve(why) = &mut inputs.solve {
         let model = ui.global::<EditorModel>();
         if let Some(text) = failure_text(
-            model.get_solve_state().as_str(),
+            model.get_solve_state(),
             model.get_status_text().as_str(),
         ) {
             *why = text;
         }
     }
     let verdict = present::locked_by_guide(ui, evaluate(&inputs));
-    let banner_hidden = SLOT.with(|cell| {
-        let mut slot = cell.borrow_mut();
+    let banner_hidden = SLOT.with_mut(|slot| {
         slot.hidden = hidden_after(slot.hidden, first_problem(&verdict));
         slot.verdict = Some(verdict.clone());
         slot.current = true;
@@ -392,6 +557,7 @@ fn finish(ui: &MainWindow, serial: u64, had_solution: bool, outcome: Option<Outc
     if inputs.solve == SolveFacts::Closed {
         track_vanished(ui, vanished);
     }
+    true
 }
 
 /// What the verdict that just landed does to the vanished-facet notice.
@@ -412,9 +578,7 @@ enum NoticeChange {
 fn track_vanished(ui: &MainWindow, vanished: VanishSnapshot) {
     let dragging = ui.global::<ManipulateModel>().get_dragging();
     let live_epoch = services().map(|services| services.design_epoch.load(Ordering::Relaxed));
-    let change = SLOT.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let slot = &mut *guard;
+    let change = SLOT.with_mut(|slot| {
         // A result for a document that has been replaced since its request counts for nothing.
         if live_epoch != Some(slot.epoch) {
             return NoticeChange::Hide;
@@ -436,13 +600,10 @@ fn track_vanished(ui: &MainWindow, vanished: VanishSnapshot) {
 
 /// What a verdict that counts `after` at the editor's `generation` does to the notice.
 ///
-/// A design gets more than one verdict. Every solve asks for one, and so does the frame of the
-/// picture that follows the solve ([`on_solved`]). Requests closer together than
-/// [`REQUEST_DEBOUNCE`] share a worker, but a frame that takes longer (a large design, a busy
-/// machine, the full replan after a frame that ran out of time) brings a second verdict on the
-/// same design. It counts the same facets, and a verdict that counted nothing new used to hide
-/// the notice: the cutter saw it appear and go a moment later. So a verdict that repeats the one
-/// before, at the same generation with the same facets gone, changes nothing.
+/// A design can get more than one verdict: a frame whose masts differ from its solve's asks again
+/// ([`on_solved`]). A verdict that repeats the one before, at the same generation with the same
+/// facets gone, changes nothing: hiding the notice for it would make it appear and go a moment
+/// later.
 ///
 /// `counted_at` is the generation the baseline was counted at, and it moves with the baseline.
 /// A verdict at another generation is no repeat even when the same facets are gone (an edit
@@ -455,7 +616,10 @@ fn notice_change(
     generation: u64,
     dragging: bool,
 ) -> NoticeChange {
-    if !dragging && *counted_at == generation && baseline.as_ref() == Some(&after) {
+    // A frame that lands after an edit which left the stone as it is repeats its verdict.
+    let repeated = crate::gui::editor::auto_solve::generation_now(*counted_at)
+        == crate::gui::editor::auto_solve::generation_now(generation);
+    if !dragging && repeated && baseline.as_ref() == Some(&after) {
         return NoticeChange::Keep;
     }
     let raised = advance_baseline(baseline, after, dragging);
@@ -489,8 +653,7 @@ fn advance_baseline(
 ///
 /// The sentence to toast.
 fn ensure_current(tiers: &[ConstraintTier]) -> Result<(), String> {
-    SLOT.with(|cell| {
-        let slot = cell.borrow();
+    SLOT.with(|slot| {
         if slot.busy {
             Err(FIX_RUNNING.to_string())
         } else if !slot.current || slot.tiers != tiers {
@@ -513,9 +676,8 @@ fn pending_fix(
     tiers: &[ConstraintTier],
 ) -> Result<(FixAction, Option<String>), String> {
     ensure_current(tiers)?;
-    SLOT.with(|cell| {
-        cell.borrow()
-            .verdict
+    SLOT.with(|slot| {
+        slot.verdict
             .as_ref()
             .and_then(|verdict| verdict.reasons.get(index))
             .and_then(|reason| reason.fix.clone().map(|fix| (fix, reason.confirm.clone())))

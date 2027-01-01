@@ -5,18 +5,20 @@
 //! The transport's own liveness rule is silence-based (`connection::LIVENESS_TIMEOUT`),
 //! and a coordinator emits a `PROGRESS` heartbeat every couple of seconds whether or not
 //! its tracer advances -- so a coordinator that wedges or crawls while heartbeating never
-//! looks silent. The only signal that separates "slow but working" from "wedged" is the
-//! reported `samples_done` count actually moving, which is what [`ProgressWatch`] tracks.
+//! looks silent. The only signal that separates "slow but working" from "wedged" is a
+//! reported number actually moving, finished samples or finished image rows ([`WorkCount`]),
+//! which is what [`ProgressWatch`] tracks.
 //! No sockets and no UI live here so the rule is testable with a synthetic clock.
 
+use crate::bridge::remote::RemoteRefusal;
 use std::{
     fmt,
     time::{Duration, Instant},
 };
 
-/// How long the reported `samples_done` may stay put before a remote preview request is
-/// abandoned. A 160x160 preview finishes in about a second, so a minute without a single
-/// new sample is a wedge, not a slow render; heartbeats alone do not reset it.
+/// How long the reported samples and image rows may both stay put before a remote preview
+/// request is abandoned. A 160x160 preview finishes in about a second, so a minute without a
+/// single new sample or row is a wedge, not a slow render; heartbeats alone do not reset it.
 pub const PREVIEW_PROGRESS_STALL: Duration = Duration::from_secs(60);
 
 /// Hard cap on one remote preview request, however steadily it reports progress -- the
@@ -40,7 +42,7 @@ pub enum RemoteShortfall {
     Unsupported(String),
     /// The request ended cancelled -- by the batch's own Cancel, not by a deadline.
     Cancelled,
-    /// The reported `samples_done` did not advance for the stall window.
+    /// Neither the reported `samples_done` nor the rows advanced for the stall window.
     Stalled {
         /// The last `samples_done` the remote reported.
         samples_done: u32,
@@ -69,6 +71,8 @@ pub enum RemoteShortfall {
     },
     /// The update channel closed without a terminal update -- the one-shot thread died.
     Disconnected,
+    /// The picture may not be drawn by a remote at all; nothing was sent.
+    Refused(RemoteRefusal),
 }
 
 impl fmt::Display for RemoteShortfall {
@@ -102,6 +106,9 @@ impl fmt::Display for RemoteShortfall {
                 write!(f, "remote render returned {done} of {wanted} sample(s)")
             }
             Self::Disconnected => write!(f, "remote render thread ended without a result"),
+            Self::Refused(refusal) => {
+                write!(f, "not sent to the coordinator: {}", refusal.reason())
+            }
         }
     }
 }
@@ -116,9 +123,20 @@ pub const PREVIEW_PREPARING_MAX: Duration = Duration::from_mins(20);
 /// [`PREVIEW_PREPARING_MAX`] on its own. Times are passed in, never read.
 #[derive(Debug, Clone, Copy)]
 pub struct PreparingClock {
-    last_seen: Instant,
     credit: Duration,
-    since: Option<Instant>,
+    phase: Phase,
+}
+
+/// Where the request is: before its first progress, or past it.
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    /// No progress yet: the time of the last event, and when the first `Preparing` came.
+    Preparing {
+        last_seen: Instant,
+        since: Option<Instant>,
+    },
+    /// The first progress has arrived.
+    Tracing,
 }
 
 impl PreparingClock {
@@ -126,23 +144,31 @@ impl PreparingClock {
     #[must_use]
     pub const fn new(now: Instant) -> Self {
         Self {
-            last_seen: now,
             credit: Duration::ZERO,
-            since: None,
+            phase: Phase::Preparing {
+                last_seen: now,
+                since: None,
+            },
         }
     }
 
-    /// A `Preparing` report arrived: the time since the last event was spent preparing.
-    pub fn preparing(&mut self, now: Instant) {
-        self.credit += now.saturating_duration_since(self.last_seen);
-        self.last_seen = now;
-        self.since.get_or_insert(now);
+    /// A `Preparing` report arrived. Before the first progress the time since the last event
+    /// was spent preparing: it is credited and the answer is `true`. After it the report says
+    /// nothing, and the answer is `false`.
+    #[must_use]
+    pub fn preparing(&mut self, now: Instant) -> bool {
+        let Phase::Preparing { last_seen, since } = &mut self.phase else {
+            return false;
+        };
+        self.credit += now.saturating_duration_since(*last_seen);
+        *last_seen = now;
+        since.get_or_insert(now);
+        true
     }
 
-    /// Real progress arrived: the preparing spell (if any) is over.
-    pub const fn advanced(&mut self, now: Instant) {
-        self.last_seen = now;
-        self.since = None;
+    /// Real progress arrived: the preparing time is over for good.
+    pub const fn advanced(&mut self) {
+        self.phase = Phase::Tracing;
     }
 
     /// The time credited back to the wall-clock cap.
@@ -151,11 +177,42 @@ impl PreparingClock {
         self.credit
     }
 
-    /// How long the current preparing spell has lasted, once past [`PREVIEW_PREPARING_MAX`].
+    /// How long the preparing time has lasted, once past [`PREVIEW_PREPARING_MAX`]; `None`
+    /// after the first progress.
     #[must_use]
     pub fn stuck_for(&self, now: Instant) -> Option<Duration> {
-        let spell = now.saturating_duration_since(self.since?);
+        let Phase::Preparing { since, .. } = self.phase else {
+            return None;
+        };
+        let spell = now.saturating_duration_since(since?);
         (spell > PREVIEW_PREPARING_MAX).then_some(spell)
+    }
+}
+
+/// The work a remote has reported: finished samples, and image rows finished inside a picture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkCount {
+    samples: u32,
+    rows: u64,
+}
+
+impl WorkCount {
+    /// Takes a report and says whether either number grew. Neither ever falls.
+    pub const fn advance(&mut self, samples: u32, rows: u64) -> bool {
+        let grew = samples > self.samples || rows > self.rows;
+        if samples > self.samples {
+            self.samples = samples;
+        }
+        if rows > self.rows {
+            self.rows = rows;
+        }
+        grew
+    }
+
+    /// The finished samples.
+    #[must_use]
+    pub const fn samples(self) -> u32 {
+        self.samples
     }
 }
 
@@ -165,7 +222,7 @@ impl PreparingClock {
 pub struct ProgressWatch {
     started: Instant,
     last_advance: Instant,
-    samples_done: u32,
+    work: WorkCount,
     preparing: PreparingClock,
 }
 
@@ -176,27 +233,31 @@ impl ProgressWatch {
         Self {
             started: now,
             last_advance: now,
-            samples_done: 0,
+            work: WorkCount {
+                samples: 0,
+                rows: 0,
+            },
             preparing: PreparingClock::new(now),
         }
     }
 
-    /// Records a `samples_done` report; only a strictly larger value resets the stall
-    /// clock. A repeated count is exactly what a heartbeating-but-wedged remote sends.
-    pub const fn observe(&mut self, samples_done: u32, now: Instant) {
-        if samples_done > self.samples_done {
-            self.samples_done = samples_done;
+    /// Records a report of samples and rows; only growth of either resets the stall clock. A
+    /// repeated report is exactly what a heartbeating-but-wedged remote sends.
+    pub const fn observe(&mut self, samples_done: u32, rows_done: u64, now: Instant) {
+        if self.work.advance(samples_done, rows_done) {
             self.last_advance = now;
-            self.preparing.advanced(now);
+            self.preparing.advanced();
         }
     }
 
-    /// Records that the remote is alive but not tracing yet (it is building its shader
-    /// cache): restarts the stall clock and credits the time back to the wall clock. A
-    /// remote that only ever prepares ends at [`PREVIEW_PREPARING_MAX`].
+    /// Records a `Preparing` report. Before the first progress the remote builds its shader
+    /// cache, and that time is credited. After it a `Preparing` report says nothing about the
+    /// trace: it restarts no clock. A remote that only ever prepares ends at
+    /// [`PREVIEW_PREPARING_MAX`].
     pub fn preparing(&mut self, now: Instant) {
-        self.last_advance = now;
-        self.preparing.preparing(now);
+        if self.preparing.preparing(now) {
+            self.last_advance = now;
+        }
     }
 
     /// `Some(shortfall)` once `now` is past the wall deadline or the stall deadline
@@ -214,7 +275,7 @@ impl ProgressWatch {
             .saturating_sub(self.preparing.credit());
         if elapsed > wall {
             return Some(RemoteShortfall::WallClock {
-                samples_done: self.samples_done,
+                samples_done: self.work.samples(),
                 elapsed,
             });
         }
@@ -223,7 +284,7 @@ impl ProgressWatch {
         }
         let stalled_for = now.saturating_duration_since(self.last_advance);
         (stalled_for > stall).then_some(RemoteShortfall::Stalled {
-            samples_done: self.samples_done,
+            samples_done: self.work.samples(),
             stalled_for,
         })
     }
@@ -244,7 +305,7 @@ mod tests {
     fn a_larger_samples_done_resets_the_stall_clock() {
         let t0 = Instant::now();
         let mut watch = ProgressWatch::new(t0);
-        watch.observe(10, t0 + secs(50));
+        watch.observe(10, 0, t0 + secs(50));
         // 50 s after t0 the count advanced, so 100 s in is only 50 s stalled.
         assert_eq!(watch.verdict(t0 + secs(100), STALL, WALL), None);
     }
@@ -253,10 +314,10 @@ mod tests {
     fn an_equal_report_does_not_reset_the_stall_clock() {
         let t0 = Instant::now();
         let mut watch = ProgressWatch::new(t0);
-        watch.observe(10, t0 + secs(5));
-        // A heartbeat repeating the same count must not buy more time.
-        watch.observe(10, t0 + secs(60));
-        watch.observe(3, t0 + secs(64));
+        watch.observe(10, 7, t0 + secs(5));
+        // A heartbeat repeating the same counts, or fewer, must not buy more time.
+        watch.observe(10, 7, t0 + secs(60));
+        watch.observe(3, 3, t0 + secs(64));
         assert_eq!(
             watch.verdict(t0 + secs(66), STALL, WALL),
             Some(RemoteShortfall::Stalled {
@@ -264,6 +325,32 @@ mod tests {
                 stalled_for: secs(61),
             })
         );
+    }
+
+    #[test]
+    fn growing_rows_keep_a_single_preview_alive() {
+        let mut work = WorkCount::default();
+        let grew: Vec<bool> = [
+            (0, 0),
+            (1, 0),
+            (1, 0),
+            (1, 5),
+            (0, 5),
+            (0, 6),
+            (2, 1),
+        ]
+        .into_iter()
+        .map(|(samples, rows)| work.advance(samples, rows))
+        .collect();
+        assert_eq!(grew, [false, true, false, true, false, true, true]);
+        assert_eq!(work.samples(), 2);
+
+        let t0 = Instant::now();
+        let mut watch = ProgressWatch::new(t0);
+        for n in 1..=100_u64 {
+            watch.observe(10, n, t0 + secs(2 * n));
+        }
+        assert_eq!(watch.verdict(t0 + secs(200), STALL, WALL), None);
     }
 
     #[test]
@@ -284,7 +371,7 @@ mod tests {
         let t0 = Instant::now();
         let mut watch = ProgressWatch::new(t0);
         for step in 1..=31_u32 {
-            watch.observe(step, t0 + secs(u64::from(step) * 10));
+            watch.observe(step, 0, t0 + secs(u64::from(step) * 10));
         }
         assert_eq!(
             watch.verdict(t0 + secs(310), STALL, WALL),
@@ -301,7 +388,7 @@ mod tests {
         let mut watch = ProgressWatch::new(t0);
         assert_eq!(watch.verdict(t0 + secs(60), STALL, WALL), None);
         // Progress at 250 s keeps the stall clock fresh, leaving only the wall bound.
-        watch.observe(1, t0 + secs(250));
+        watch.observe(1, 0, t0 + secs(250));
         assert_eq!(watch.verdict(t0 + secs(300), STALL, WALL), None);
         assert!(watch.verdict(t0 + secs(301), STALL, WALL).is_some());
     }
@@ -314,7 +401,7 @@ mod tests {
         for tick in 1..=200_u64 {
             watch.preparing(t0 + secs(tick * 2));
         }
-        watch.observe(1, t0 + secs(402));
+        watch.observe(1, 0, t0 + secs(402));
         // 450 s since the request, 400 s of it preparing: 50 s of work against the 300 s cap.
         assert_eq!(watch.verdict(t0 + secs(450), STALL, WALL), None);
         assert!(matches!(
@@ -344,15 +431,64 @@ mod tests {
     }
 
     #[test]
-    fn real_progress_ends_a_preparing_spell() {
+    fn preparing_after_real_progress_buys_no_time() {
+        let t0 = Instant::now();
+        for (samples, rows) in [(1, 0), (0, 5)] {
+            let mut watch = ProgressWatch::new(t0);
+            watch.observe(samples, rows, t0 + secs(10));
+            watch.preparing(t0 + secs(60));
+            assert_eq!(watch.verdict(t0 + secs(70), STALL, WALL), None);
+            assert_eq!(
+                watch.verdict(t0 + secs(71), STALL, WALL),
+                Some(RemoteShortfall::Stalled {
+                    samples_done: samples,
+                    stalled_for: secs(61),
+                })
+            );
+            assert_eq!(watch.preparing.credit(), Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn a_remote_that_mixes_preparing_with_samples_ends_at_the_wall_limit() {
+        let t0 = Instant::now();
+        let mut watch = ProgressWatch::new(t0);
+        for k in 0..6_u32 {
+            let at = u64::from(k) * 50;
+            watch.observe(k + 1, 0, t0 + secs(1 + at));
+            watch.preparing(t0 + secs(50 + at));
+        }
+        assert_eq!(watch.verdict(t0 + secs(300), STALL, WALL), None);
+        assert_eq!(
+            watch.verdict(t0 + secs(301), STALL, WALL),
+            Some(RemoteShortfall::WallClock {
+                samples_done: 6,
+                elapsed: secs(301),
+            })
+        );
+    }
+
+    #[test]
+    fn the_first_progress_ends_the_preparing_time_for_good() {
         let t0 = Instant::now();
         let mut watch = ProgressWatch::new(t0);
         watch.preparing(t0 + secs(2));
-        watch.observe(1, t0 + secs(20));
+        watch.observe(1, 0, t0 + secs(20));
         watch.preparing(t0 + secs(22));
-        // The new spell began at 22 s: not stuck 1190 s later, stuck past the cap.
-        assert_eq!(watch.preparing.stuck_for(t0 + secs(22 + 1190)), None);
-        assert!(watch.preparing.stuck_for(t0 + secs(22 + 1201)).is_some());
+        assert_eq!(watch.preparing.stuck_for(t0 + secs(22 + 1201)), None);
+        assert_eq!(watch.preparing.credit(), secs(2));
+
+        // A heartbeat without growth ends nothing.
+        let mut waiting = ProgressWatch::new(t0);
+        waiting.preparing(t0 + secs(2));
+        waiting.observe(0, 0, t0 + secs(3));
+        waiting.preparing(t0 + secs(4));
+        assert_eq!(waiting.preparing.credit(), secs(4));
+        assert_eq!(
+            waiting.preparing.stuck_for(t0 + secs(2 + 1201)),
+            Some(secs(1201))
+        );
+        assert_eq!(waiting.preparing.stuck_for(t0 + secs(2 + 1200)), None);
     }
 
     #[test]
@@ -374,10 +510,15 @@ mod tests {
             },
             RemoteShortfall::ShortSamples { done: 1, wanted: 2 },
             RemoteShortfall::Disconnected,
+            RemoteShortfall::Refused(RemoteRefusal::HdrEnvironment),
         ];
         for shortfall in &all {
             let line = shortfall.to_string();
             assert!(!line.is_empty() && !line.contains('\n'), "{line:?}");
         }
+        assert_eq!(
+            RemoteShortfall::Refused(RemoteRefusal::HdrEnvironment).to_string(),
+            "not sent to the coordinator: The coordinator does not support HDR maps."
+        );
     }
 }

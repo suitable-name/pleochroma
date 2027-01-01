@@ -4,9 +4,10 @@
 use pleochroma::optics::materials::GemMaterial;
 
 use super::{
-    Axis, CandidateDesign, CutOrder, CutPlan, LayoutCaps, MAX_EXTENT_MM, PlacedStone, PlanInput,
-    PlanInputError, PlanSettings, RoughBase, RoughBlock, RoughLayout, RoughModel, StonePose,
-    Valuer, best_layout_valued, choose_grid,
+    Axis, CandidateDesign, CutOrder, CutPlan, FitInput, LayoutCaps, MAX_EXTENT_MM, PlacedStone,
+    PlanInput, PlanInputError, PlanSettings, RoughBase, RoughBlock, RoughLayout, RoughModel,
+    StonePose, Valuer, best_layout_valued, choose_grid, fit_single_stones_by_rule,
+    fit_single_stones_ruled,
     orientation::ResolvedRule,
     pareto::sanitize,
     piece::{ASSIGNMENTS, Norm, stone_value},
@@ -65,6 +66,48 @@ fn layout_of(stones: Vec<PlacedStone>) -> RoughLayout {
     }
 }
 
+/// `fit_single_stones_by_rule` with no rules is `fit_single_stones_ruled` without a
+/// rule, also for an empty hull list, where it merges nothing and gives an empty list (not a
+/// cancel).
+#[test]
+fn fit_by_rule_with_no_rules_is_the_plain_ruled_fit_also_for_no_hulls() {
+    let model = RoughModel::new(
+        RoughBase::Block {
+            x_mm: 12.0,
+            y_mm: 12.0,
+            z_mm: 12.0,
+        },
+        Vec::new(),
+    );
+    let settings = settings_with(1, 0.0, 0.0, 0.5);
+    let inset = settings.skin_mm + settings.allowance_mm;
+    let region = model.usable_halfspaces(inset).expect("region");
+    let coarse = model
+        .coarse_usable_halfspaces(inset)
+        .expect("coarse region");
+    let both = [box_hull(1, 1.0, 3.0, 1.0), box_hull(2, 1.0, 1.0, 1.0)];
+    for hulls in [&both[..], &[]] {
+        let input = FitInput {
+            region: &region,
+            coarse_region: &coarse,
+            hulls,
+            settings: &settings,
+            keep: 2,
+            mesh: None,
+        };
+        let by_rule = fit_single_stones_by_rule(&input, &|_| None, &mut |_| true);
+        let ruled = fit_single_stones_ruled(&input, None, &mut |_| true);
+        assert!(by_rule.is_some(), "not cancelled, {} hulls", hulls.len());
+        assert_eq!(by_rule, ruled, "{} hulls", hulls.len());
+        if hulls.is_empty() {
+            assert_eq!(by_rule, Some(Vec::new()));
+        } else {
+            assert_eq!(by_rule.map(|fits| fits.len()), Some(2));
+        }
+    }
+}
+
+/// `plan()` fits the exact single stone under the rule of its design.
 #[test]
 fn plan_fits_the_exact_single_stone_under_the_rule_of_its_design() {
     // A tall design (its table normal is the long axis) under a Required Table Across rule of
@@ -108,13 +151,43 @@ fn plan_fits_the_exact_single_stone_under_the_rule_of_its_design() {
                 .expect("a proper pose");
             assert!(
                 deviation <= 15.0 + 1e-6,
-                "exact fit {}: the table is {deviation} degrees off the axis",
+                "a listed stone (exact fit {}) is {deviation} degrees off the axis",
                 layout.exact_fit
             );
         }
     }
+    // The exact fit ties with the sawn layout of the same stone and may lose the ranking, so the
+    // fit itself is checked under the rule.
+    let inset = settings.skin_mm + settings.allowance_mm;
+    let region = model.usable_halfspaces(inset).expect("region");
+    let coarse = model
+        .coarse_usable_halfspaces(inset)
+        .expect("coarse region");
+    let fits = fit_single_stones_by_rule(
+        &FitInput {
+            region: &region,
+            coarse_region: &coarse,
+            hulls: &hulls,
+            settings: &settings,
+            keep: 1,
+            mesh: None,
+        },
+        &|_| Some(rule),
+        &mut |_| true,
+    )
+    .expect("not cancelled");
+    assert_eq!(fits.len(), 1, "the exact fit under the rule exists");
+    let deviation = rule
+        .deviation_for_axes(&fits[0].pose.axes)
+        .expect("a proper pose");
+    assert!(
+        deviation <= 15.0 + 1e-6,
+        "the exact fit is {deviation} degrees off the axis"
+    );
+    assert!(fits[0].volume_mm3 > 0.0);
 }
 
+/// A ranking orders by volume times the rule factor, not by raw volume.
 #[test]
 fn a_ranking_under_a_preferred_rule_orders_by_volume_times_the_factor() {
     // Preferred, 0.5 percent per degree beyond 5 degrees: a stone whose table is 90 degrees off
@@ -153,6 +226,7 @@ fn a_ranking_under_a_preferred_rule_orders_by_volume_times_the_factor() {
     );
 }
 
+/// The planned list is in order of volume times the rule factor.
 #[test]
 fn the_plan_lists_layouts_in_order_of_volume_times_the_factor() {
     let rule = table_across(
@@ -194,6 +268,7 @@ fn the_plan_lists_layouts_in_order_of_volume_times_the_factor() {
     }
 }
 
+/// A Preferred factor of 0 stays a feasible stone of value 0; only a Required one forbids.
 #[test]
 fn a_preferred_factor_of_zero_is_a_feasible_stone_of_no_value_and_a_required_one_is_forbidden() {
     // 200 percent per degree: every assignment whose table is off the crystal axis falls to 0.
@@ -232,6 +307,8 @@ fn a_preferred_factor_of_zero_is_a_feasible_stone_of_no_value_and_a_required_one
     }
 }
 
+/// An extent above the model limit is refused, so a huge cube gives no layouts instead of
+/// an infinite volume.
 #[test]
 fn an_extent_above_the_model_limit_is_refused() {
     assert_eq!(cube(MAX_EXTENT_MM).validate(), Ok(()));
@@ -248,6 +325,7 @@ fn an_extent_above_the_model_limit_is_refused() {
     );
 }
 
+/// A design whose `l`, `h` or `f` ratio is not finite and positive is dropped.
 #[test]
 fn a_design_whose_ratios_are_not_finite_and_positive_is_dropped() {
     // The width's cube underflows to 0, so `V / W^3` is infinite.
@@ -267,6 +345,8 @@ fn a_design_whose_ratios_are_not_finite_and_positive_is_dropped() {
     assert_eq!(sanitize(&[thin, box_design(3), tall]), vec![box_design(3)]);
 }
 
+/// The sanitised list does not depend on the input order of candidates that differ in
+/// their rule.
 #[test]
 fn the_sanitised_list_does_not_depend_on_the_order_of_candidates_that_differ_in_their_rule() {
     let first = CandidateDesign {
@@ -284,6 +364,7 @@ fn the_sanitised_list_does_not_depend_on_the_order_of_candidates_that_differ_in_
     assert_eq!(sanitize(&[second, first, plain, first]), forward);
 }
 
+/// With a design cap of one the best design is also solved alone in staged cuts.
 #[test]
 fn a_design_cap_of_one_solves_the_best_design_alone_in_staged_cuts() {
     // 25 x 10 x 10 mm, kerf 0.3, allowance 0.2, a cube-like design with f = 0.6. The best equal

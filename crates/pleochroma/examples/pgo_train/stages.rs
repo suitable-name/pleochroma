@@ -3,7 +3,10 @@
 //! Every stage takes the `PGO_SCALE` factor (see the example's module docs) and returns a
 //! checksum so the optimiser cannot discard the work.
 
-use crate::stages_extra::{TRAINING_N_D, procedural_hdr_map};
+use crate::{
+    schedules::{real_designs, schedules},
+    stages_extra::{TRAINING_N_D, procedural_hdr_map},
+};
 use glam::{DVec3, Vec3};
 use pleochroma::{
     geometry::{
@@ -26,25 +29,21 @@ use pleochroma::{
             render_adaptive_surface, scatter_interleaved, trace_pixels_interleaved_surface,
         },
         denoise::{AtrousDenoiser, AtrousParams, GBuffers},
-        frame_scene::FrameScene,
+        frame_scene::{FrameScene, StoneExtras},
         guide_pass::generate_guide_buffers_geom_with_index,
         tonemap::tonemap_to_rgba,
     },
     simd::PlanesSoA32,
 };
-use pleochroma_vault::test_designs;
 use std::time::Instant;
 
 /// Scales `base` by `scale`, rounding to the nearest integer and never going below
 /// `min` -- every stage's frame sizes/iteration counts stay at least `min` so a tiny
 /// `PGO_SCALE` still exercises the real code path, not a degenerate zero-sized one.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "scale is a small positive PGO_SCALE factor; the rounded product is far below u32::MAX and saturating is fine"
-)]
+///
+/// `scale` is a small positive `PGO_SCALE` factor; the rounded product is far below `u32::MAX`.
 pub fn scaled(base: u32, scale: f32, min: u32) -> u32 {
-    ((base as f32 * scale).round() as u32).max(min)
+    pleochroma::cast::f32_to_u32((base as f32 * scale).round()).max(min)
 }
 
 /// One frame's inputs, bundled so the row tracer takes one argument.
@@ -102,26 +101,27 @@ pub fn trace_frame_with(
     let scene = frame_scene(job);
     let partitions: Vec<(u32, Vec<Vec3>)> = std::thread::scope(|s| {
         let scene = &scene;
-        #[expect(
-            clippy::needless_collect,
-            reason = "all threads must be started before the first join"
-        )]
-        let handles: Vec<_> = (0..stride)
-            .map(|first_pixel| {
-                s.spawn(move || {
-                    let sums = trace_pixels_interleaved_surface(
-                        scene,
-                        (tools, Fluorescence::none(), surface),
-                        job.plane_soa,
-                        first_pixel,
-                        stride,
-                        0,
-                        job.spp,
-                    );
-                    (first_pixel, sums)
-                })
-            })
-            .collect();
+        // All threads must be started before the first join.
+        let mut handles = Vec::new();
+        for first_pixel in 0..stride {
+            handles.push(s.spawn(move || {
+                let sums = trace_pixels_interleaved_surface(
+                    scene,
+                    StoneExtras {
+                        tools,
+                        fluorescence: Fluorescence::none(),
+                        surface,
+                    },
+                    job.plane_soa,
+                    first_pixel,
+                    stride,
+                    0,
+                    job.spp,
+                )
+                .expect("the training frame is valid");
+                (first_pixel, sums)
+            }));
+        }
         handles
             .into_iter()
             .map(|h| h.join().expect("trace thread panicked"))
@@ -144,7 +144,7 @@ pub fn sized_for_training(material: GemMaterial) -> GemMaterial {
 /// dispersive and near-non-dispersive, clean and inclusion-scattering. `bool` marks a
 /// frosted girdle finish.
 ///
-/// Each material goes through the render's size rule (`material_for_stone`), so coloured
+/// Each material goes through the render's size rule (`material_for_stone`), so colored
 /// `ModelUnit` built-ins are traced at the absorption the app renders.
 fn training_materials() -> Vec<(&'static str, GemMaterial, bool)> {
     let by_name =
@@ -177,11 +177,10 @@ fn training_materials() -> Vec<(&'static str, GemMaterial, bool)> {
 pub fn train_tracer(scale: f32) -> f32 {
     let width = scaled(256, scale, 16);
     let height = scaled(192, scale, 12);
-    let spp = std::env::var("PLEOCHROMA_SAMPLES")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or_else(|| scaled(16, scale, 1))
-        .max(1);
+    let spp = crate::scale_rules::sample_count(
+        std::env::var("PLEOCHROMA_SAMPLES").ok().as_deref(),
+        scaled(16, scale, 1),
+    );
     let max_bounces = scaled(24, scale.max(0.5), 4);
 
     let cuts = [
@@ -205,7 +204,8 @@ pub fn train_tracer(scale: f32) -> f32 {
             for (i, preset) in presets.iter().enumerate() {
                 let pose = i as f32;
                 let camera =
-                    Camera::new(pose.mul_add(0.3, 0.6), pose.mul_add(-0.2, 0.45), 2.4, 42.0);
+                    Camera::new(pose.mul_add(0.3, 0.6), pose.mul_add(-0.2, 0.45), 2.4, 42.0)
+                        .expect("a fixed pose is a valid camera");
                 let job = TraceJob {
                     camera: &camera,
                     planes,
@@ -277,7 +277,7 @@ pub fn train_lighting(scale: f32) -> f32 {
     let planes = StandardGemCuts::standard_round_brilliant();
     let plane_soa = build_plane_soa(&planes);
     let material = GemMaterial::diamond();
-    let camera = Camera::new(0.6, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.6, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let mut checksum = 0.0f32;
     for preset in LightingPreset::ALL {
         let t0 = Instant::now();
@@ -331,7 +331,7 @@ pub fn train_lighting(scale: f32) -> f32 {
 ///
 /// The apps run exit collection by default, but a frame with tools, fluorescence, a ground or
 /// rough facet, Tray Reflection or next-event estimation falls back to `Branching`, and a path
-/// cache or beam run uses it by choice. The process default is switched for this stage and set
+/// cache run uses it by choice. The process default is switched for this stage and set
 /// back to [`Estimator::APP_DEFAULT`] when it ends.
 pub fn train_branching_fallback(scale: f32) -> f32 {
     let width = scaled(128, scale, 16);
@@ -342,7 +342,7 @@ pub fn train_branching_fallback(scale: f32) -> f32 {
     let planes = StandardGemCuts::standard_round_brilliant();
     let plane_soa = build_plane_soa(&planes);
     let girdle = girdle_facet_finishes(&planes);
-    let camera = Camera::new(0.6, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.6, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let mut checksum = 0.0f32;
     set_default_estimator(Estimator::Branching);
     for (name, material, frosted) in &training_materials() {
@@ -380,7 +380,7 @@ pub fn train_adaptive(scale: f32) -> f32 {
     let planes = StandardGemCuts::standard_round_brilliant();
     let plane_soa = build_plane_soa(&planes);
     let material = GemMaterial::diamond();
-    let camera = Camera::new(0.6, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.6, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let scene = FrameScene {
         camera: &camera,
         width,
@@ -403,7 +403,11 @@ pub fn train_adaptive(scale: f32) -> f32 {
     let t0 = Instant::now();
     let image = render_adaptive_surface(
         &scene,
-        (tools, Fluorescence::none(), SurfaceScene::IDEAL),
+        StoneExtras {
+            tools,
+            fluorescence: Fluorescence::none(),
+            surface: SurfaceScene::IDEAL,
+        },
         &plane_soa,
         &settings,
         0,
@@ -418,83 +422,14 @@ pub fn train_adaptive(scale: f32) -> f32 {
     image.pixels.iter().map(|v| v.x + v.y + v.z).sum::<f32>() * 1e-6
 }
 
-/// The made-up training schedules "Train B" and "Train C"; "Train A" (published) comes from
-/// the design library, see [`schedules`].
-const SCHEDULES: [&str; 2] = [
-    "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\nH Train B\n\
-     a -43.000000 0.70000000 96 n P1 12 24 36 48 60 72 84\n\
-     a -41.000000 0.68000000 6 n P2 18 30 42 54 66 78 90\n\
-     a -90.000000 1.00000000 96 n G 12 24 36 48 60 72 84\n\
-     a -90.000000 1.00000000 6 n G2 18 30 42 54 66 78 90\n\
-     a 42.000000 0.72000000 96 n C1 12 24 36 48 60 72 84\n\
-     a 27.000000 0.62000000 6 n C2 18 30 42 54 66 78 90\n\
-     a 0.000000 0.40000000 n T\n",
-    "GemCad 5.0\ng 96 0.0\ny 4 y\nI 1.62\nH Train C\n\
-     a -45.000000 0.75000000 96 n 1 24 48 72\n\
-     a -40.000000 0.70000000 12 n 2 36 60 84\n\
-     a -90.000000 1.05000000 96 n G 24 48 72\n\
-     a -90.000000 1.05000000 12 n G2 36 60 84\n\
-     a 35.000000 0.70000000 96 n 3 24 48 72\n\
-     a 20.000000 0.58000000 12 n 4 36 60 84\n\
-     a 0.000000 0.42000000 n T\n",
-];
-
-/// The owner's own designs, compiled in: the training set when the design library has none of
-/// [`LIBRARY_DESIGNS`] (release builds on GitHub's machines have no library).
-const OWN_DESIGNS: [(&str, &str); 2] = [
-    (
-        "Pentalume Sapphire",
-        include_str!("../../../pleochroma-cut-core/src/design/girdle_level/pentalume.asc"),
-    ),
-    (
-        "Iris Sapphire",
-        include_str!("../../../pleochroma-cut-core/src/design/girdle_level/iris.asc"),
-    ),
-];
-
-/// Published designs trained alongside [`SCHEDULES`], read from the design library
-/// (`pleochroma_vault::test_designs`): the CrackOtto-Step cost probe (205 facet-plane
-/// instances, the heaviest design here) and the four designs that
-/// `tests/optics_geometry_tests/asc_designs.rs` also uses.
-const LIBRARY_DESIGNS: [(&str, test_designs::TestDesign); 5] = [
-    ("CrackOtto-Step", test_designs::TestDesign::CrackOttoStep),
-    (
-        "Round Trichecker-12",
-        test_designs::TestDesign::RoundTrichecker12,
-    ),
-    ("For Fun", test_designs::TestDesign::ForFun),
-    ("Large Texas Star", test_designs::TestDesign::LargeTexasStar),
-    (
-        "Shah Replica (no names)",
-        test_designs::TestDesign::ShahReplica,
-    ),
-];
-
-/// The real designs to train on, and a line naming the set: the library designs that are
-/// present, or the owner's own designs when the library has none of them.
-fn real_designs() -> (&'static str, Vec<(&'static str, String)>) {
-    let from_library: Vec<(&'static str, String)> = LIBRARY_DESIGNS
-        .iter()
-        .filter_map(|&(name, design)| test_designs::asc(design).map(|text| (name, text)))
-        .collect();
-    if from_library.is_empty() {
-        let own = OWN_DESIGNS
-            .iter()
-            .map(|&(name, text)| (name, text.to_owned()))
-            .collect();
-        ("the owner's own designs (no library designs found)", own)
-    } else {
-        ("designs from the design library", from_library)
-    }
-}
-
 /// Printed-proportion targets measured from the schedule's own recorded masts,
 /// so the verified repair search has genuine figures to score against.
 fn targets_from_recorded_masts(
     schedule: &pleochroma_formats::asc::AscSchedule,
     tiers: &[meet_solver::MeetTierInput],
 ) -> Option<stone_metrics::ExternalProportions> {
-    let normals = meet_solver::tier_instance_normals(schedule.gear_teeth_abs(), tiers);
+    let normals = meet_solver::try_tier_instance_normals(schedule.gear_teeth_abs(), tiers)
+        .expect("valid tier inputs");
     let planes: Vec<(glam::DVec3, f64)> = normals
         .iter()
         .zip(&schedule.tiers)
@@ -603,7 +538,8 @@ fn measure_solved_preview(
     solved: &[meet_solver::SolvedTier],
     checksum: &mut f64,
 ) {
-    let normals = meet_solver::tier_instance_normals(schedule.gear_teeth_abs(), tiers);
+    let normals = meet_solver::try_tier_instance_normals(schedule.gear_teeth_abs(), tiers)
+        .expect("valid tier inputs");
     let planes: Vec<(DVec3, f64)> = normals
         .iter()
         .zip(solved)
@@ -661,7 +597,13 @@ pub fn train_brep() -> f64 {
 /// [`pleochroma::color::metrics::evaluate_full_axis_profile_at_azimuth`] once per
 /// [`pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG`] entry.
 pub fn train_tilt(scale: f32) -> f32 {
-    use pleochroma::color::metrics::{PROFILE_AZIMUTHS_DEG, evaluate_full_axis_profile_at_azimuth};
+    use pleochroma::{
+        color::metrics::{
+            FinishedStone, PROFILE_AZIMUTHS_DEG, StoneOutline,
+            evaluate_full_axis_profile_at_azimuth_finished_threaded,
+        },
+        geometry::StoneGeometry,
+    };
 
     // At very small scale, still cover at least one full axis rather than none.
     let axis_total = u32::try_from(PROFILE_AZIMUTHS_DEG.len()).expect("the azimuth count fits u32");
@@ -675,16 +617,20 @@ pub fn train_tilt(scale: f32) -> f32 {
             sized_for_training(GemMaterial::by_name("Alexandrite").expect("built-in material")),
         ),
     ];
+    // One stone swept per azimuth and material: its outline is measured once.
+    let outline = StoneOutline::measure(&planes);
+    let stone = FinishedStone::polished(StoneGeometry::planes_only(&planes)).with_outline(&outline);
     let mut checksum = 0.0f32;
     for (name, material) in &materials {
         let t0 = Instant::now();
         for &azimuth_deg in &PROFILE_AZIMUTHS_DEG[..axis_count] {
-            let (brilliance, extinction, windowing) = evaluate_full_axis_profile_at_azimuth(
-                &planes,
-                material,
-                azimuth_deg,
-                LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            );
+            let (brilliance, extinction, windowing) =
+                evaluate_full_axis_profile_at_azimuth_finished_threaded(
+                    stone,
+                    material,
+                    azimuth_deg,
+                    None,
+                );
             checksum = windowing.iter().sum::<f32>().mul_add(
                 1e-4,
                 extinction
@@ -703,17 +649,13 @@ pub fn train_tilt(scale: f32) -> f32 {
 
 /// CPU-side GPU chunk orchestration, trained as one stage.
 ///
-/// It covers `renderer::gpu::hybrid::{HybridSplit::calibrated,
-/// render_hybrid}`, the dispatch and readback loop the cut and worker apps use for
-/// progressive and export rendering. Built only with `--features gpu`. Returns `0.0` when no
+/// It covers `GpuFrameRenderer::accumulate`, the dispatch and readback loop the cut and worker
+/// apps use for progressive and export rendering. Built only with `--features gpu`. Returns `0.0` when no
 /// adapter is present. `PGO_TRAIN_SKIP_GPU=1` skips it, to keep GPU dispatch code out of a
 /// CPU-only profile. The WGSL compute shader is not trained, since LLVM PGO cannot see it.
 #[cfg(feature = "gpu")]
 pub fn train_gpu(scale: f32) -> f32 {
-    use pleochroma::renderer::gpu::{
-        GpuFrameRenderer, GpuFrameScene,
-        hybrid::{HybridSplit, render_hybrid},
-    };
+    use pleochroma::renderer::gpu::{GpuFrameRenderer, GpuFrameScene};
 
     if std::env::var("PGO_TRAIN_SKIP_GPU").as_deref() == Ok("1") {
         println!("  gpu: skipped (PGO_TRAIN_SKIP_GPU=1)");
@@ -732,10 +674,9 @@ pub fn train_gpu(scale: f32) -> f32 {
     let width = scaled(160, scale, 16);
     let height = scaled(120, scale, 12);
     let total_spp = scaled(32, scale, 4);
-    let warmup_spp = scaled(8, scale, 2);
     let max_bounces = scaled(16, scale.max(0.5), 4);
 
-    let camera = Camera::new(0.6, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.6, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
@@ -751,46 +692,13 @@ pub fn train_gpu(scale: f32) -> f32 {
     };
 
     let t0 = Instant::now();
-    let split = HybridSplit::calibrated(&mut renderer, &scene, total_spp, warmup_spp)
-        .expect("gpu-supported material calibrates cleanly");
     let mut accum = vec![Vec3::ZERO; (width * height) as usize];
-    let stats = render_hybrid(&mut renderer, &scene, split, &mut accum)
-        .expect("hybrid render succeeds against a real adapter");
+    renderer
+        .accumulate(&scene, 0, total_spp, &mut accum)
+        .expect("accumulate succeeds against a real adapter");
     println!(
-        "  gpu: {width}x{height} spp={total_spp} (gpu={}, cpu={}): {:.2?}",
-        stats.gpu_samples,
-        stats.cpu_samples,
+        "  gpu: {width}x{height} spp={total_spp} (gpu={total_spp}): {:.2?}",
         t0.elapsed()
     );
     accum.iter().map(|v| v.x + v.y + v.z).sum::<f32>() * 1e-6
-}
-
-/// The training schedules: "Train A" (when the design library has it, see [`train_a`]) followed
-/// by the made-up [`SCHEDULES`].
-fn schedules() -> Vec<String> {
-    train_a()
-        .into_iter()
-        .chain(SCHEDULES.iter().copied().map(String::from))
-        .collect()
-}
-
-/// The "Train A" design: the five tiers of PC 45.149 Round Trichecker-12 (Fred W. Van Sant,
-/// facetdiagrams.org), read from the design library, under its own header and with a table
-/// tier added. `None` without the library (see `pleochroma_vault::test_designs`).
-fn train_a() -> Option<String> {
-    use pleochroma_vault::test_designs::{self, TestDesign};
-    let text = test_designs::asc(TestDesign::RoundTrichecker12)?;
-    let tiers = test_designs::pick_lines(
-        &text,
-        &[
-            "a -41.000000",
-            "a -90.000000",
-            "a 29.730000",
-            "a 25.000000",
-            "a 10.000000",
-        ],
-    )?;
-    Some(format!(
-        "GemCad 5.0\ng 96 0.0\ny 6 y\nI 1.72\nH Train A\n{tiers}a 0.000000 0.44000000 n T\n"
-    ))
 }

@@ -7,9 +7,13 @@ use super::super::{
     super::{
         camera::Ray, environment::EnvironmentSource, intersect::build_plane_soa, sampling::hash_u32,
     },
-    inner::trace_spectral_ray_inner,
+    TraceRay, TraceRequest,
+    inner::{TraceSwitches, trace_spectral_ray_inner},
 };
-use crate::{geometry::cuts::StandardGemCuts, optics::materials::GemMaterial};
+use crate::{
+    geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
+    optics::materials::GemMaterial,
+};
 use glam::Vec3;
 
 /// The decisive end-to-end measurement: on a uniform ("furnace-like") HDR map,
@@ -41,38 +45,31 @@ fn nee_on_and_off_converge_to_the_same_mean_on_a_uniform_hdr_map() {
     let mut sum_off = Vec3::ZERO;
     for i in 0..SAMPLES {
         let seed = 42_000 + i;
-        let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
-        sum_on += trace_spectral_ray_inner(
-            ray,
-            &planes,
+        let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+        let request = TraceRequest::new(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment,
+                rng_seed: seed,
+                hero_rand,
+            },
+            StoneGeometry::planes_only(&planes),
             &plane_soa,
+            crate::geometry::tool::PreparedTools::none(),
             &[],
+        );
+        sum_on += trace_spectral_ray_inner(
+            request,
             &material,
-            12,
-            environment,
-            seed,
-            hero_rand,
-            None,
-            true,
-            true,
-            true,
-            None,
+            TraceSwitches::branching(true, true, true),
+            (None, None),
         );
         sum_off += trace_spectral_ray_inner(
-            ray,
-            &planes,
-            &plane_soa,
-            &[],
+            request,
             &material,
-            12,
-            environment,
-            seed,
-            hero_rand,
-            None,
-            true,
-            true,
-            false,
-            None,
+            TraceSwitches::branching(true, true, false),
+            (None, None),
         );
     }
     let mean_on = sum_on / SAMPLES as f32;
@@ -143,38 +140,31 @@ fn nee_on_and_off_agree_on_a_two_hemisphere_hdr_map() {
     let mut sum_off = Vec3::ZERO;
     for i in 0..SAMPLES {
         let seed = 77_000 + i;
-        let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
-        sum_on += trace_spectral_ray_inner(
-            ray,
-            &planes,
+        let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+        let request = TraceRequest::new(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment,
+                rng_seed: seed,
+                hero_rand,
+            },
+            StoneGeometry::planes_only(&planes),
             &plane_soa,
+            crate::geometry::tool::PreparedTools::none(),
             &[],
+        );
+        sum_on += trace_spectral_ray_inner(
+            request,
             &material,
-            12,
-            environment,
-            seed,
-            hero_rand,
-            None,
-            true,
-            true,
-            true,
-            None,
+            TraceSwitches::branching(true, true, true),
+            (None, None),
         );
         sum_off += trace_spectral_ray_inner(
-            ray,
-            &planes,
-            &plane_soa,
-            &[],
+            request,
             &material,
-            12,
-            environment,
-            seed,
-            hero_rand,
-            None,
-            true,
-            true,
-            false,
-            None,
+            TraceSwitches::branching(true, true, false),
+            (None, None),
         );
     }
     let mean_on = sum_on / SAMPLES as f32;
@@ -227,7 +217,7 @@ fn frosted_girdle_nee_on_and_off_converge_to_the_same_mean_on_a_uniform_hdr_map(
     let env_map = crate::renderer::env_map::EnvironmentMap::uniform(4, 2, [L0, L0, L0]);
     let environment = EnvironmentSource::hdr(&env_map);
 
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let mut sum_on = Vec3::ZERO;
     let mut sum_off = Vec3::ZERO;
     let mut count = 0u32;
@@ -237,38 +227,31 @@ fn frosted_girdle_nee_on_and_off_converge_to_the_same_mean_on_a_uniform_hdr_map(
             for s in 0..SAMPLES_PER_PIXEL {
                 let pixel_id = u32::try_from(iy * GRID + ix).expect("a small grid");
                 let seed = hash_u32(pixel_id ^ hash_u32(s ^ 0x6667_8899));
-                let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
-                sum_on += trace_spectral_ray_inner(
-                    ray,
-                    &planes,
+                let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+                let request = TraceRequest::new(
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces: 12,
+                        environment,
+                        rng_seed: seed,
+                        hero_rand,
+                    },
+                    StoneGeometry::planes_only(&planes),
                     &plane_soa,
+                    crate::geometry::tool::PreparedTools::none(),
                     &finishes,
+                );
+                sum_on += trace_spectral_ray_inner(
+                    request,
                     &material,
-                    12,
-                    environment,
-                    seed,
-                    hero_rand,
-                    None,
-                    true,
-                    true,
-                    true,
-                    None,
+                    TraceSwitches::branching(true, true, true),
+                    (None, None),
                 );
                 sum_off += trace_spectral_ray_inner(
-                    ray,
-                    &planes,
-                    &plane_soa,
-                    &finishes,
+                    request,
                     &material,
-                    12,
-                    environment,
-                    seed,
-                    hero_rand,
-                    None,
-                    true,
-                    true,
-                    false,
-                    None,
+                    TraceSwitches::branching(true, true, false),
+                    (None, None),
                 );
                 count += 1;
             }
@@ -302,7 +285,8 @@ fn frosted_girdle_nee_on_and_off_converge_to_the_same_mean_on_a_uniform_hdr_map(
 /// `GemMaterial::diamond()` is dispersive (`Sellmeier3`) and colorless (`sigma_a == 0`), which
 /// isolates them from chromatic absorption. The absorbing companion is
 /// `ruby_scattering_nee_on_and_off_agree_within_half_a_percent`. The furnace target itself is
-/// checked by `dispersive_lossless_scattering_white_furnace_energy_conservation_holds`.
+/// checked by `dispersive_lossless_scattering_white_furnace_energy_conservation_holds` in
+/// `tests/raytracer_tests/white_furnace_stone_anchors.rs`.
 #[test]
 fn dispersive_scattering_nee_on_and_off_converge_to_the_same_mean() {
     const SAMPLES: u32 = 20_000;
@@ -322,38 +306,31 @@ fn dispersive_scattering_nee_on_and_off_converge_to_the_same_mean() {
     let mut sum_off = Vec3::ZERO;
     for i in 0..SAMPLES {
         let seed = 77_000 + i;
-        let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
-        sum_on += trace_spectral_ray_inner(
-            ray,
-            &planes,
+        let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+        let request = TraceRequest::new(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: MAX_BOUNCES,
+                environment,
+                rng_seed: seed,
+                hero_rand,
+            },
+            StoneGeometry::planes_only(&planes),
             &plane_soa,
+            crate::geometry::tool::PreparedTools::none(),
             &[],
+        );
+        sum_on += trace_spectral_ray_inner(
+            request,
             &material,
-            MAX_BOUNCES,
-            environment,
-            seed,
-            hero_rand,
-            None,
-            true,
-            true,
-            true,
-            None,
+            TraceSwitches::branching(true, true, true),
+            (None, None),
         );
         sum_off += trace_spectral_ray_inner(
-            ray,
-            &planes,
-            &plane_soa,
-            &[],
+            request,
             &material,
-            MAX_BOUNCES,
-            environment,
-            seed,
-            hero_rand,
-            None,
-            true,
-            true,
-            false,
-            None,
+            TraceSwitches::branching(true, true, false),
+            (None, None),
         );
     }
     let mean_on = sum_on / SAMPLES as f32;
@@ -399,38 +376,31 @@ fn ruby_scattering_nee_on_and_off_agree_within_half_a_percent() {
     let mut sum_off = Vec3::ZERO;
     for i in 0..SAMPLES {
         let seed = 91_000 + i;
-        let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
-        sum_on += trace_spectral_ray_inner(
-            ray,
-            &planes,
+        let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+        let request = TraceRequest::new(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: MAX_BOUNCES,
+                environment,
+                rng_seed: seed,
+                hero_rand,
+            },
+            StoneGeometry::planes_only(&planes),
             &plane_soa,
+            crate::geometry::tool::PreparedTools::none(),
             &[],
+        );
+        sum_on += trace_spectral_ray_inner(
+            request,
             &material,
-            MAX_BOUNCES,
-            environment,
-            seed,
-            hero_rand,
-            None,
-            true,
-            true,
-            true,
-            None,
+            TraceSwitches::branching(true, true, true),
+            (None, None),
         );
         sum_off += trace_spectral_ray_inner(
-            ray,
-            &planes,
-            &plane_soa,
-            &[],
+            request,
             &material,
-            MAX_BOUNCES,
-            environment,
-            seed,
-            hero_rand,
-            None,
-            true,
-            true,
-            false,
-            None,
+            TraceSwitches::branching(true, true, false),
+            (None, None),
         );
     }
     let mean_on = sum_on / SAMPLES as f32;
@@ -471,23 +441,26 @@ fn nee_on_off_means(
     let mut sums = [Vec3::ZERO; 2];
     for i in 0..samples {
         let seed = seed_base + i;
-        let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
+        let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+        let request = TraceRequest::new(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: MAX_BOUNCES,
+                environment,
+                rng_seed: seed,
+                hero_rand,
+            },
+            StoneGeometry::planes_only(&planes),
+            &plane_soa,
+            crate::geometry::tool::PreparedTools::none(),
+            &[],
+        );
         for (sum, enable_nee) in sums.iter_mut().zip([true, false]) {
             *sum += trace_spectral_ray_inner(
-                ray,
-                &planes,
-                &plane_soa,
-                &[],
+                request,
                 material,
-                MAX_BOUNCES,
-                environment,
-                seed,
-                hero_rand,
-                None,
-                true,
-                true,
-                enable_nee,
-                None,
+                TraceSwitches::branching(true, true, enable_nee),
+                (None, None),
             );
         }
     }

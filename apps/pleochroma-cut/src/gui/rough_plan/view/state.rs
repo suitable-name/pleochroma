@@ -6,18 +6,32 @@
 //! on plain data.
 
 use super::{
+    axis_gizmo::StoneAxes,
     interaction::Picked,
-    render::{Hover, RenderRequest, SharedPick, reset_pose},
+    mesh_library::PlanStamp,
+    pictures::{Picture, Thumbnails},
+    render::FrameRequest,
     scan::ScanState,
     scene::{RoughMesh, Scene},
     thumbnails::ThumbnailWorker,
-    workers::BuildRequest,
+    tip::Tip,
+    workers::{BuildRequest, ModelBuild, ScanBuild},
 };
-use crate::gui::latest_worker::LatestWorker;
-use pleochroma_cut_core::rough_plan::RoughModel;
+use crate::gui::{
+    background::Question, latest_worker::LatestWorker, rough_colour::preview::PoseJobs,
+};
+use pleochroma_cut_core::rough_plan::{DesignPlacement, RoughBase, RoughLayout, RoughModel};
+use pleochroma_editor::rough_planner::{
+    axis::rows::KnownPlacement,
+    view::{
+        camera::{ClickAdds, ToolClick},
+        renderer::{FrameMeta, Hover, reset_pose},
+    },
+};
 use pleochroma_solid::preview::CameraPose;
 use slint::Timer;
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,106 +42,21 @@ use std::{
 /// this has passed without one, or at once by the double-click.
 pub(super) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
-/// How close, in logical pixels, a second click must be to the first to be a
-/// double-click (the distance Slint itself uses).
-const SAME_SPOT_PX: f32 = 10.0;
-
 /// How many built result scenes are kept for selecting a result again.
 const KEPT_SCENES: usize = 4;
 
 /// The threads of the view and what the UI thread shares with them.
 pub(super) struct Runtime {
     /// Draws frames.
-    pub(super) renderer: LatestWorker<RenderRequest>,
+    pub(super) renderer: LatestWorker<FrameRequest>,
     /// Builds the scene of a result.
     pub(super) builder: LatestWorker<BuildRequest>,
+    /// Builds the scene of the rough being modelled.
+    pub(super) models: LatestWorker<ModelBuild>,
+    /// Builds the saved-plan scan report (hull mesh and cavity count) of a hull rough.
+    pub(super) scans: LatestWorker<ScanBuild>,
     /// Draws the result thumbnails.
     pub(super) thumbnails: ThumbnailWorker,
-    /// The pick buffer of the frame drawn last.
-    pub(super) picks: SharedPick,
-}
-
-/// A click that asks for a cut, held back until it is clear it is not half of a
-/// double-click.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct PendingAdd<T> {
-    /// What the click asked for.
-    what: T,
-    /// Where it happened, in logical pixels.
-    at: (f32, f32),
-    /// When it happened.
-    when: Instant,
-    /// The model revision it saw; a cut is added only to that model.
-    revision: u64,
-}
-
-impl<T> PendingAdd<T> {
-    /// Whether a click at `at`, `now`, continues the gesture of this one: soon enough and
-    /// on the same spot, which is what makes Slint report a double-click.
-    fn continued_by(&self, at: (f32, f32), now: Instant) -> bool {
-        let (dx, dy) = (at.0 - self.at.0, at.1 - self.at.1);
-        now.saturating_duration_since(self.when) < DOUBLE_CLICK_INTERVAL
-            && dx.mul_add(dx, dy * dy) < SAME_SPOT_PX * SAME_SPOT_PX
-    }
-}
-
-/// The clicks that asked for a cut and wait out the double-click interval.
-///
-/// A click on the image that would add a cut does not add it at once: the second click of
-/// a double-click would otherwise land on a model the first click had already changed. The
-/// click is stored here and a timer of [`DOUBLE_CLICK_INTERVAL`] is started; the cut is
-/// added when the timer fires and nothing has cancelled or replaced the click, or at once
-/// when the double-click arrives ([`Self::due`] serves both).
-#[derive(Debug)]
-pub(super) struct ClickAdds<T> {
-    pending: Option<PendingAdd<T>>,
-}
-
-impl<T> Default for ClickAdds<T> {
-    fn default() -> Self {
-        Self { pending: None }
-    }
-}
-
-impl<T: Copy> ClickAdds<T> {
-    /// Takes the earlier pending click when the click at `at`, `now` does not continue its
-    /// gesture, and returns what that click asked for.
-    ///
-    /// Returns `None` when the model changed since (`revision` is the model's now). A click
-    /// that continues the gesture leaves the pending one in place and returns `None`: the
-    /// pair is a double-click and the next `click` replaces the pending one.
-    pub(super) fn settle(&mut self, at: (f32, f32), now: Instant, revision: u64) -> Option<T> {
-        let pending = self.pending?;
-        if pending.continued_by(at, now) {
-            return None;
-        }
-        self.pending = None;
-        (pending.revision == revision).then_some(pending.what)
-    }
-
-    /// Stores the click that asked for `what` at `at`, `now`, on the model of `revision`.
-    pub(super) const fn click(&mut self, what: T, at: (f32, f32), now: Instant, revision: u64) {
-        self.pending = Some(PendingAdd {
-            what,
-            at,
-            when: now,
-            revision,
-        });
-    }
-
-    /// The interval ran out: takes the pending click. Returns what it asked for when the
-    /// model is still the one it saw (`revision`) and `may_edit` says it can be edited.
-    pub(super) fn due(&mut self, revision: u64, may_edit: bool) -> Option<T> {
-        let pending = self.pending.take()?;
-        (may_edit && pending.revision == revision).then_some(pending.what)
-    }
-
-    /// Whether a click is waiting.
-    #[cfg(test)]
-    #[must_use]
-    pub(super) const fn is_pending(&self) -> bool {
-        self.pending.is_some()
-    }
 }
 
 /// What selecting a result asks the window to do.
@@ -143,55 +72,137 @@ pub(super) enum SelectStep {
     Build,
 }
 
-/// The view's UI-thread state.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "dragging, wheeling, resizing and rehover are independent interaction flags"
-)]
-pub(in crate::gui::rough_plan) struct ViewState {
-    /// The camera.
-    pub(super) pose: CameraPose,
-    /// The image area in logical pixels, `(0, 0)` until it is laid out.
-    pub(super) view_size: (f32, f32),
-    /// Physical pixels per logical pixel.
-    pub(super) scale_factor: f32,
+/// What a scene that is being built is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum BuildKind {
+    /// A layout that was selected or changed.
+    #[default]
+    Layout,
+    /// The layout whose stone is turned by hand: one build for each move.
+    Turn,
+}
+
+/// The scene of a layout kept for selecting it again.
+pub(super) struct KeptScene {
+    /// The layout's place in the list.
+    pub(super) result: usize,
+    /// What the scene was drawn from.
+    pub(super) picture: Picture,
+    /// The scene.
+    pub(super) scene: Arc<Scene>,
+    /// The axis lines through its stones.
+    pub(super) axes: Option<Arc<StoneAxes>>,
+}
+
+/// The scene of the rough, kept with the model it was drawn for.
+pub(super) struct ModelPicture {
+    /// The model the scene shows.
+    pub(super) model: RoughModel,
+    /// The scene.
+    pub(super) scene: Arc<Scene>,
+}
+
+/// What the view does after the shape worker stored the mesh of a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModelStep {
+    /// Its scene is there: put it on screen.
+    ShowKept,
+    /// Its scene is there, but a layout is selected.
+    Stay,
+    /// Its scene has to be built.
+    Build,
+}
+
+/// What moves the view right now; frames are drawn at half size while any of it is on.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Motion {
     /// The pointer button is held on the image (an orbit drag).
     pub(super) dragging: bool,
     /// Wheel ticks arrived and the quiet time has not passed yet.
     pub(super) wheeling: bool,
     /// The image area was resized and the quiet time has not passed yet.
     pub(super) resizing: bool,
+}
+
+/// The view's UI-thread state.
+pub(in crate::gui::rough_plan) struct ViewState {
+    /// The camera.
+    pub(super) pose: CameraPose,
+    /// When the state was made, the origin of the click timer's clock.
+    pub(super) started: Instant,
+    /// The image area in logical pixels, `(0, 0)` until it is laid out.
+    pub(super) view_size: (f32, f32),
+    /// Physical pixels per logical pixel.
+    pub(super) scale_factor: f32,
+    /// A drag, wheel ticks or a resize under way.
+    pub(super) motion: Motion,
     /// Where the pointer last was over the image, `None` when it is outside.
     pub(super) pointer: Option<(f32, f32)>,
     /// What the pointer is over is looked up again when the next frame is on screen (the
     /// picture under it changed).
     pub(super) rehover: bool,
+    /// The press under way, or the last one, landed on a handle: the click that follows
+    /// belongs to it.
+    pub(super) press_on_handle: bool,
+    /// The last click a tool used: the second click and the double-click of its gesture
+    /// belong to the tool too.
+    pub(super) tool_click: ToolClick,
     /// What the pointer is over.
     pub(super) hover: Hover,
-    /// The scene of the rough as last modelled.
-    pub(super) model_scene: Option<Arc<Scene>>,
-    /// The model the last model scene was drawn for.
+    /// The scene of the rough as last built, with the model it shows.
+    pub(super) model_scene: Option<ModelPicture>,
+    /// The model of the last refresh, only to tell whether the cutter edited the rough since.
     pub(super) last_model: Option<RoughModel>,
+    /// Ticket of the newest model scene build request.
+    pub(super) model_ticket: u64,
+    /// The ticket and model of the model scene being built, if any; `model_scene` is still the
+    /// previous one until it arrives.
+    pub(super) model_pending: Option<(u64, RoughModel)>,
     /// The scene shown (the model scene or a fit scene), if any.
     pub(super) scene: Option<Arc<Scene>>,
+    /// The axis lines of the stones of the shown scene, `None` for the rough.
+    pub(super) scene_axes: Option<Arc<StoneAxes>>,
     /// Generation of the newest render request.
     pub(super) generation: u64,
     /// Generation of the frame on screen.
     pub(super) applied: u64,
+    /// What the frame on screen was drawn for: its camera, its image area and its pick buffer.
+    /// Set together with the pixels, so picking and the overlays follow the picture and not
+    /// the newest camera.
+    pub(super) shown: Option<FrameMeta>,
     /// Ticket of the newest scene build request.
     pub(super) build_ticket: u64,
     /// The result the shown or building fit scene is for.
     pub(super) fit_result: Option<usize>,
+    /// What the shown or building fit scene is drawn from.
+    pub(super) fit_picture: Option<Picture>,
     /// A fit scene is being built; the scene on screen is still the previous one.
     pub(super) building: bool,
-    /// Identifies the batch of thumbnails being drawn.
-    pub(super) thumbnail_generation: u64,
-    /// Identifies the plan whose results are shown; it changes with every new result list.
-    pub(super) plan_epoch: u64,
+    /// Scenes with an older ticket are no longer wanted.
+    pub(super) wanted_from: u64,
+    /// Ticket of the newest scene that was taken.
+    pub(super) taken_ticket: u64,
+    /// What the scene being built is for.
+    pub(super) build_kind: BuildKind,
+    /// The thumbnails of the shown list.
+    pub(super) thumbnails: Thumbnails,
+    /// The plan whose results are shown; its epoch changes with every new result list.
+    pub(super) plan: PlanStamp,
     /// The rough of the shown plan, whose world mesh the scenes and thumbnails share.
     pub(super) rough_mesh: Option<Arc<RoughMesh>>,
-    /// The last built result scenes by result index, oldest first.
-    pub(super) kept_scenes: Vec<(usize, Arc<Scene>)>,
+    /// The last built result scenes, oldest first.
+    pub(super) kept_scenes: Vec<KeptScene>,
+    /// Where the designs of the shown list sit, by the entry id the layouts use, as far as the
+    /// scene thread has read them. `None`: the design is gone, unreadable or has no usable width.
+    pub(super) placements: BTreeMap<i64, Option<DesignPlacement>>,
+    /// The stone orientation of the rough color is being scored on its thread.
+    pub(in crate::gui::rough_plan) pose_jobs: PoseJobs,
+    /// Number of the newest hand-off of a stone to the editor (its worker's answer must match).
+    pub(in crate::gui::rough_plan) handoff_seq: u64,
+    /// The reads of the rough color of the shown plan; only the newest one is used.
+    pub(in crate::gui::rough_plan) color_question: Question,
+    /// The tip the window's tooltip shows, as last written.
+    pub(super) shown_tip: Option<Tip>,
     /// The clicks waiting out the double-click interval.
     pub(super) adds: ClickAdds<Picked>,
     /// Fires when the double-click interval after a click has passed.
@@ -210,26 +221,40 @@ impl Default for ViewState {
     fn default() -> Self {
         Self {
             pose: reset_pose(1.5),
+            started: Instant::now(),
             view_size: (0.0, 0.0),
             scale_factor: 1.0,
-            dragging: false,
-            wheeling: false,
-            resizing: false,
+            motion: Motion::default(),
             pointer: None,
             rehover: false,
+            press_on_handle: false,
+            tool_click: ToolClick::default(),
             hover: Hover::None,
             model_scene: None,
             last_model: None,
+            model_ticket: 0,
+            model_pending: None,
             scene: None,
+            scene_axes: None,
             generation: 0,
             applied: 0,
+            shown: None,
             build_ticket: 0,
             fit_result: None,
+            fit_picture: None,
             building: false,
-            thumbnail_generation: 0,
-            plan_epoch: 0,
+            wanted_from: 0,
+            taken_ticket: 0,
+            build_kind: BuildKind::default(),
+            thumbnails: Thumbnails::default(),
+            plan: PlanStamp::default(),
             rough_mesh: None,
             kept_scenes: Vec::new(),
+            placements: BTreeMap::new(),
+            pose_jobs: PoseJobs::default(),
+            handoff_seq: 0,
+            color_question: Question::default(),
+            shown_tip: None,
             adds: ClickAdds::default(),
             add_timer: Timer::default(),
             wheel_timer: Timer::default(),
@@ -241,17 +266,52 @@ impl Default for ViewState {
 }
 
 impl ViewState {
-    /// The file the scan was read from, if one is remembered.
+    /// The view's clock now, in milliseconds since the state was made, as the click rules
+    /// take it.
     #[must_use]
-    pub(in crate::gui::rough_plan) fn scan_path(&self) -> Option<std::path::PathBuf> {
-        self.scan.path.clone()
+    pub(super) fn now_ms(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// The scan file that would be read again for the rough `base`, if one is remembered.
+    #[must_use]
+    pub(in crate::gui::rough_plan) fn scan_path(
+        &self,
+        base: &RoughBase,
+    ) -> Option<std::path::PathBuf> {
+        self.scan.file(base)
     }
 
     /// Whether the view is being moved, so frames are drawn at half size: a drag, wheel
     /// ticks that keep coming, or a window resize.
     #[must_use]
     pub(super) const fn interactive(&self) -> bool {
-        self.dragging || self.wheeling || self.resizing
+        self.motion.dragging || self.motion.wheeling || self.motion.resizing
+    }
+
+    /// The camera of the picture on screen, which is what the pointer points at and what the
+    /// overlays are drawn for; the newest camera until the first frame arrives.
+    #[must_use]
+    pub(super) fn display_pose(&self) -> CameraPose {
+        self.shown.as_ref().map_or(self.pose, |shown| shown.pose)
+    }
+
+    /// A finished frame of `generation` arrives with what it was drawn for. Returns whether it is
+    /// newer than the one on screen and was taken; an older frame is dropped whole, so the
+    /// pick buffer and camera of the picture on screen never change without it.
+    pub(super) fn accept_frame(&mut self, generation: u64, meta: FrameMeta) -> bool {
+        if generation <= self.applied {
+            return false;
+        }
+        self.applied = generation;
+        self.shown = Some(meta);
+        true
+    }
+
+    /// Whether `generation` is the newest frame asked for.
+    #[must_use]
+    pub(super) const fn is_newest_frame(&self, generation: u64) -> bool {
+        self.generation == generation
     }
 
     /// Whether the stones of the shown result scene can be picked.
@@ -263,303 +323,307 @@ impl ViewState {
         !self.building
     }
 
-    /// A built scene of result `result`, if one is kept.
-    fn kept_scene(&self, result: usize) -> Option<Arc<Scene>> {
-        self.kept_scenes
-            .iter()
-            .find(|(index, _)| *index == result)
-            .map(|(_, scene)| Arc::clone(scene))
+    /// Makes `scene` the one shown, with the axis lines of its stones. The only writer of both.
+    pub(super) fn put_on_screen(
+        &mut self,
+        scene: Option<Arc<Scene>>,
+        axes: Option<Arc<StoneAxes>>,
+    ) {
+        self.scene = scene;
+        self.scene_axes = axes;
     }
 
-    /// Keeps `scene` as the built scene of `result`, dropping the oldest beyond
+    /// Keeps a built scene, dropping the one of the same result and the oldest beyond
     /// [`KEPT_SCENES`].
-    fn keep_scene(&mut self, result: usize, scene: Arc<Scene>) {
-        self.kept_scenes.retain(|(index, _)| *index != result);
-        self.kept_scenes.push((result, scene));
+    fn keep_scene(&mut self, kept: KeptScene) {
+        self.kept_scenes.retain(|held| held.result != kept.result);
+        self.kept_scenes.push(kept);
         if self.kept_scenes.len() > KEPT_SCENES {
             self.kept_scenes.remove(0);
         }
     }
 
-    /// Result `result` was selected. A scene that is on screen or kept from before is
-    /// used; otherwise the caller has to build it (see [`Self::begin_build`]).
-    pub(super) fn select(&mut self, result: usize) -> SelectStep {
-        if self.fit_result == Some(result) {
+    /// Result `result` was selected, to be drawn from `picture`. A scene of that picture that
+    /// is on screen or kept from before is used; otherwise the caller has to build it (see
+    /// [`Self::begin_build`]).
+    pub(super) fn select(&mut self, result: usize, picture: &Picture) -> SelectStep {
+        if self.fit_result == Some(result) && self.fit_picture.as_ref() == Some(picture) {
             return if self.building {
                 SelectStep::Idle
             } else {
                 SelectStep::Redraw
             };
         }
-        let Some(scene) = self.kept_scene(result) else {
+        let kept = self
+            .kept_scenes
+            .iter()
+            .find(|held| held.result == result && held.picture == *picture)
+            .map(|held| (Arc::clone(&held.scene), held.axes.clone()));
+        let Some((scene, axes)) = kept else {
             return SelectStep::Build;
         };
         self.fit_result = Some(result);
-        self.building = false;
+        self.fit_picture = Some(picture.clone());
         // A build of another result that is still running must not land on this one.
-        self.build_ticket += 1;
-        self.scene = Some(scene);
+        self.retire_builds();
+        self.put_on_screen(Some(scene), axes);
         SelectStep::ShowKept
     }
 
-    /// Starts the build of the scene of `result`: returns the ticket its answer must carry.
-    pub(super) const fn begin_build(&mut self, result: usize) -> u64 {
+    /// Nothing under way is wanted any more.
+    const fn retire_builds(&mut self) {
+        self.wanted_from = self.build_ticket + 1;
+        self.building = false;
+        self.build_kind = BuildKind::Layout;
+    }
+
+    /// Starts the build of the scene of `result` from `picture`: returns the ticket its answer
+    /// must carry.
+    pub(super) fn begin_build(&mut self, result: usize, picture: Picture) -> u64 {
+        self.retire_builds();
         self.build_ticket += 1;
         self.fit_result = Some(result);
+        self.fit_picture = Some(picture);
         self.building = true;
         self.build_ticket
     }
 
-    /// The scene answering build `ticket` arrived. Returns whether it is the newest build
-    /// and was taken; an older answer is dropped.
-    pub(super) fn finish_build(&mut self, ticket: u64, scene: Arc<Scene>) -> bool {
-        if self.build_ticket != ticket {
+    /// Starts the build of the scene of `result` after a move that turned its stone by hand:
+    /// returns the ticket. The builds of the same turn stay wanted, so the picture follows
+    /// however long one takes.
+    pub(super) fn begin_turn_build(&mut self, result: usize, picture: Picture) -> u64 {
+        let other_build = self.building && matches!(self.build_kind, BuildKind::Layout);
+        if self.fit_result != Some(result) || other_build {
+            self.retire_builds();
+        }
+        self.build_ticket += 1;
+        self.fit_result = Some(result);
+        self.fit_picture = Some(picture);
+        self.building = true;
+        self.build_kind = BuildKind::Turn;
+        self.build_ticket
+    }
+
+    /// The scene answering build `ticket` arrived. Returns whether it is wanted, newer than the
+    /// one taken before and was taken; only the newest one ends the wait and is kept.
+    pub(super) fn finish_build(
+        &mut self,
+        ticket: u64,
+        scene: Arc<Scene>,
+        axes: Option<Arc<StoneAxes>>,
+    ) -> bool {
+        if ticket < self.wanted_from || ticket <= self.taken_ticket {
             return false;
         }
-        if let Some(result) = self.fit_result {
-            self.keep_scene(result, Arc::clone(&scene));
+        self.taken_ticket = ticket;
+        if ticket == self.build_ticket {
+            if let (Some(result), Some(picture)) = (self.fit_result, self.fit_picture.clone()) {
+                self.keep_scene(KeptScene {
+                    result,
+                    picture,
+                    scene: Arc::clone(&scene),
+                    axes: axes.clone(),
+                });
+            }
+            self.building = false;
+            self.build_kind = BuildKind::Layout;
         }
-        self.scene = Some(scene);
-        self.building = false;
+        self.put_on_screen(Some(scene), axes);
         true
+    }
+
+    /// The picture of a layout is being drawn anew, which the window tells. The rebuilds of a
+    /// turn are not told: the picture follows the hand.
+    #[must_use]
+    pub(super) const fn busy(&self) -> bool {
+        self.building && matches!(self.build_kind, BuildKind::Layout)
+    }
+
+    /// What to do after the mesh of `model` was stored: a scene of an equal model counts only
+    /// with a mesh.
+    #[must_use]
+    pub(super) fn model_step(
+        &self,
+        model: &RoughModel,
+        has_mesh: bool,
+        layout_selected: bool,
+    ) -> ModelStep {
+        if !has_mesh || self.model_scene_of(model).is_none() {
+            ModelStep::Build
+        } else if layout_selected {
+            ModelStep::Stay
+        } else {
+            ModelStep::ShowKept
+        }
+    }
+
+    /// The kept model scene, only for a model equal to `model`.
+    #[must_use]
+    pub(super) fn model_scene_of(&self, model: &RoughModel) -> Option<Arc<Scene>> {
+        self.model_scene
+            .as_ref()
+            .filter(|kept| kept.model == *model)
+            .map(|kept| Arc::clone(&kept.scene))
+    }
+
+    /// Starts the build of the model scene of `model`: returns the ticket its answer must
+    /// carry, `None` when the build of an equal model is under way.
+    pub(super) fn begin_model_build(&mut self, model: &RoughModel) -> Option<u64> {
+        if self
+            .model_pending
+            .as_ref()
+            .is_some_and(|(_, pending)| pending == model)
+        {
+            return None;
+        }
+        self.model_ticket += 1;
+        self.model_pending = Some((self.model_ticket, model.clone()));
+        Some(self.model_ticket)
+    }
+
+    /// The rough is `model` again and needs no build: a build of another model that is under
+    /// way is retired, so that its answer does not replace the scene.
+    pub(super) fn retire_other_model_build(&mut self, model: &RoughModel) {
+        if self
+            .model_pending
+            .as_ref()
+            .is_some_and(|(_, pending)| pending != model)
+        {
+            self.model_ticket += 1;
+            self.model_pending = None;
+        }
+    }
+
+    /// The model scene of build `ticket` arrived. Returns whether it is the newest build and
+    /// was taken; an older answer is dropped.
+    pub(super) fn finish_model_build(&mut self, ticket: u64, scene: Arc<Scene>) -> bool {
+        if self.model_ticket != ticket {
+            return false;
+        }
+        let Some((_, model)) = self.model_pending.take() else {
+            return false;
+        };
+        self.model_scene = Some(ModelPicture { model, scene });
+        true
+    }
+
+    /// Whether a model scene is being built.
+    #[cfg(any(test, feature = "ui-harness"))]
+    #[must_use]
+    pub(super) const fn model_building(&self) -> bool {
+        self.model_pending.is_some()
+    }
+
+    /// The model scene build of `ticket` failed: there is no picture of the rough being edited,
+    /// so the kept one is dropped and nothing is waited for. Returns whether `ticket` was the
+    /// newest build.
+    pub(super) fn fail_model_build(&mut self, ticket: u64) -> bool {
+        if self.model_ticket != ticket {
+            return false;
+        }
+        self.model_pending = None;
+        self.model_scene = None;
+        true
+    }
+
+    /// The model has no mesh: there is no model scene, and a build under way is retired.
+    pub(super) fn drop_model_scene(&mut self) {
+        self.model_scene = None;
+        self.model_ticket += 1;
+        self.model_pending = None;
     }
 
     /// The model view is wanted: a build under way is retired. Returns the model scene.
     pub(super) fn show_model(&mut self) -> Option<Arc<Scene>> {
         self.fit_result = None;
-        self.building = false;
-        self.build_ticket += 1;
-        self.model_scene.clone()
+        self.fit_picture = None;
+        self.retire_builds();
+        self.model_scene
+            .as_ref()
+            .map(|kept| Arc::clone(&kept.scene))
     }
 
     /// The build or the drawing of a result failed: nothing is being built any more and
     /// a late answer is dropped, so selecting the result again tries again.
-    pub(super) const fn fail_build(&mut self) {
-        self.building = false;
-        self.build_ticket += 1;
+    pub(super) fn fail_build(&mut self) {
+        self.retire_builds();
         self.fit_result = None;
+        self.fit_picture = None;
     }
 
-    /// A new list of results replaces the shown one: what was built for the old list is
-    /// forgotten.
-    pub(super) fn results_replaced(&mut self) {
+    /// The scene build of `ticket` failed: [`Self::fail_build`] when it is still the newest
+    /// build, and `true`; a failure of an older build changes nothing.
+    pub(super) fn fail_build_of(&mut self, ticket: u64) -> bool {
+        if self.build_ticket != ticket || ticket < self.wanted_from {
+            return false;
+        }
+        self.fail_build();
+        true
+    }
+
+    /// A new list of results, whose layouts use `designs` different designs, replaces the shown
+    /// one: what was built for the old list is forgotten.
+    pub(super) fn results_replaced(&mut self, designs: usize) {
+        self.retire_builds();
         self.kept_scenes.clear();
         self.fit_result = None;
-        self.plan_epoch += 1;
+        self.fit_picture = None;
+        self.thumbnails.clear();
+        self.plan = PlanStamp {
+            epoch: self.plan.epoch + 1,
+            designs,
+        };
+        self.placements.clear();
+    }
+
+    /// Takes in where designs sit, as the scene thread found it for the list `epoch`. Whether a
+    /// row can change by it: an entry is new or differs from what was kept. An answer for another
+    /// list changes nothing.
+    pub(super) fn take_placements(
+        &mut self,
+        epoch: u64,
+        found: BTreeMap<i64, Option<DesignPlacement>>,
+    ) -> bool {
+        if epoch != self.plan.epoch {
+            return false;
+        }
+        let mut changed = false;
+        for (entry_id, placement) in found {
+            changed |= self.placements.insert(entry_id, placement) != Some(placement);
+        }
+        changed
+    }
+
+    /// The scene of `layout` could not be built: each of its designs that is not known yet counts
+    /// as unreadable. Whether there was one.
+    pub(super) fn give_up_placements(&mut self, layout: &RoughLayout) -> bool {
+        let mut changed = false;
+        for stone in &layout.stones {
+            self.placements.entry(stone.entry_id).or_insert_with(|| {
+                changed = true;
+                None
+            });
+        }
+        changed
+    }
+
+    /// What a stone row says of design `entry_id` (the id the layout uses).
+    #[must_use]
+    pub(in crate::gui::rough_plan) fn known_placement(&self, entry_id: i64) -> KnownPlacement {
+        match self.placements.get(&entry_id) {
+            Some(Some(placement)) => KnownPlacement::At(*placement),
+            Some(None) => KnownPlacement::Unreadable,
+            None => KnownPlacement::Reading,
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gui::rough_plan::view::scene::SceneKind;
+mod picture_tests;
+#[cfg(test)]
+mod stamp_tests;
+#[cfg(test)]
+mod turn_tests;
 
-    fn fit_scene() -> Arc<Scene> {
-        Arc::new(Scene::new(SceneKind::Fit(Box::default())))
-    }
-
-    /// Two click positions `apart` pixels from each other on a horizontal line.
-    fn spot(apart: f32) -> (f32, f32) {
-        (100.0 + apart, 50.0)
-    }
-
-    const WINDOW: Duration = DOUBLE_CLICK_INTERVAL;
-
-    #[test]
-    fn a_click_followed_by_a_double_click_inside_the_interval_adds_its_cut_once() {
-        let mut adds = ClickAdds::<u32>::default();
-        let start = Instant::now();
-        // Slint reports click, click, double-click for a double-click.
-        assert_eq!(adds.settle(spot(0.0), start, 7), None);
-        adds.click(1, spot(0.0), start, 7);
-        let second = start + Duration::from_millis(120);
-        assert_eq!(
-            adds.settle(spot(2.0), second, 7),
-            None,
-            "the second half of the gesture adds nothing by itself"
-        );
-        adds.click(1, spot(2.0), second, 7);
-        // The double-click takes the waiting click and adds it at once.
-        assert_eq!(adds.due(7, true), Some(1));
-        assert!(!adds.is_pending());
-        assert_eq!(adds.due(7, true), None, "the timer finds nothing to add");
-    }
-
-    #[test]
-    fn a_click_left_alone_past_the_interval_adds_one_cut() {
-        let mut adds = ClickAdds::<u32>::default();
-        let start = Instant::now();
-        adds.click(5, spot(0.0), start, 3);
-        assert!(adds.is_pending());
-        assert_eq!(adds.due(3, true), Some(5));
-        assert_eq!(adds.due(3, true), None, "it is added once");
-    }
-
-    #[test]
-    fn two_clicks_600_ms_apart_on_different_targets_add_two_cuts() {
-        let mut adds = ClickAdds::<u32>::default();
-        let start = Instant::now();
-        adds.click(1, spot(0.0), start, 0);
-        // The first click's timer fires in between and the cut raises the revision.
-        assert_eq!(adds.due(0, true), Some(1));
-        let later = start + Duration::from_millis(600);
-        assert_eq!(adds.settle(spot(200.0), later, 1), None);
-        adds.click(2, spot(200.0), later, 1);
-        assert_eq!(adds.due(1, true), Some(2));
-    }
-
-    #[test]
-    fn a_second_click_elsewhere_settles_the_first_at_once() {
-        let mut adds = ClickAdds::<u32>::default();
-        let start = Instant::now();
-        adds.click(1, spot(0.0), start, 4);
-        // 50 ms later but 200 px away: not a double-click, so the first cut is due now.
-        let soon = start + Duration::from_millis(50);
-        assert_eq!(adds.settle(spot(200.0), soon, 4), Some(1));
-        adds.click(2, spot(200.0), soon, 5);
-        assert_eq!(adds.due(5, true), Some(2));
-        // Past the interval on the same spot is a new gesture as well.
-        adds.click(3, spot(0.0), start, 5);
-        let late = start + WINDOW + Duration::from_millis(1);
-        assert_eq!(adds.settle(spot(0.0), late, 5), Some(3));
-    }
-
-    #[test]
-    fn a_click_is_dropped_when_the_model_changed_or_editing_stopped() {
-        let mut adds = ClickAdds::<u32>::default();
-        let start = Instant::now();
-        adds.click(1, spot(0.0), start, 2);
-        assert_eq!(adds.due(3, true), None, "the model changed in between");
-        adds.click(1, spot(0.0), start, 2);
-        assert_eq!(adds.due(2, false), None, "a plan started running");
-        assert!(!adds.is_pending());
-        adds.click(1, spot(0.0), start, 2);
-        assert_eq!(
-            adds.settle(spot(300.0), start, 9),
-            None,
-            "a settled click of an older model is not added"
-        );
-    }
-
-    #[test]
-    fn a_result_is_built_once_then_kept_and_reselected_without_a_build() {
-        let mut view = ViewState::default();
-        assert_eq!(view.select(0), SelectStep::Build);
-        let ticket = view.begin_build(0);
-        assert!(view.building && view.fit_result == Some(0));
-        assert_eq!(view.select(0), SelectStep::Idle, "already being built");
-
-        let scene = fit_scene();
-        assert!(view.finish_build(ticket, Arc::clone(&scene)));
-        assert!(!view.building);
-        assert_eq!(view.select(0), SelectStep::Redraw);
-
-        // Another result, then back to the first: its scene is still there.
-        let second = view.begin_build(1);
-        assert!(view.finish_build(second, fit_scene()));
-        let before = view.build_ticket;
-        assert_eq!(view.select(0), SelectStep::ShowKept);
-        assert!(
-            view.build_ticket > before,
-            "a build under way would be retired"
-        );
-        assert!(Arc::ptr_eq(view.scene.as_ref().expect("a scene"), &scene));
-        assert_eq!(view.fit_result, Some(0));
-        assert!(!view.building);
-    }
-
-    #[test]
-    fn an_older_build_answer_is_dropped() {
-        let mut view = ViewState::default();
-        let first = view.begin_build(0);
-        let second = view.begin_build(1);
-        assert!(!view.finish_build(first, fit_scene()));
-        assert!(view.building && view.scene.is_none());
-        assert!(view.finish_build(second, fit_scene()));
-        assert!(view.scene.is_some() && !view.building);
-        assert_eq!(view.kept_scenes.len(), 1);
-        assert_eq!(
-            view.kept_scenes[0].0, 1,
-            "kept under the result it was built for"
-        );
-    }
-
-    #[test]
-    fn showing_the_model_retires_the_build_under_way() {
-        let mut view = ViewState::default();
-        let ticket = view.begin_build(2);
-        let model = fit_scene();
-        view.model_scene = Some(Arc::clone(&model));
-        let shown = view.show_model().expect("the model scene");
-        assert!(Arc::ptr_eq(&shown, &model));
-        assert!(!view.building && view.fit_result.is_none());
-        assert!(
-            !view.finish_build(ticket, fit_scene()),
-            "the late scene is dropped"
-        );
-        assert!(view.scene.is_none());
-    }
-
-    #[test]
-    fn a_failed_build_can_be_tried_again_and_its_late_answer_is_dropped() {
-        let mut view = ViewState::default();
-        let ticket = view.begin_build(3);
-        view.fail_build();
-        assert!(!view.building && view.fit_result.is_none());
-        assert!(!view.finish_build(ticket, fit_scene()));
-        assert_eq!(view.select(3), SelectStep::Build);
-    }
-
-    #[test]
-    fn new_results_forget_the_scenes_built_for_the_old_ones() {
-        let mut view = ViewState::default();
-        let ticket = view.begin_build(0);
-        assert!(view.finish_build(ticket, fit_scene()));
-        let epoch = view.plan_epoch;
-        view.results_replaced();
-        assert!(view.kept_scenes.is_empty() && view.fit_result.is_none());
-        assert_eq!(view.plan_epoch, epoch + 1);
-        assert_eq!(view.select(0), SelectStep::Build);
-    }
-
-    #[test]
-    fn at_most_four_built_scenes_are_kept_and_the_oldest_goes_first() {
-        let mut view = ViewState::default();
-        for result in 0..6 {
-            let ticket = view.begin_build(result);
-            assert!(view.finish_build(ticket, fit_scene()));
-        }
-        let kept: Vec<usize> = view.kept_scenes.iter().map(|(index, _)| *index).collect();
-        assert_eq!(kept, vec![2, 3, 4, 5]);
-        // Building a kept result again moves it to the newest place.
-        let ticket = view.begin_build(2);
-        assert!(view.finish_build(ticket, fit_scene()));
-        let kept: Vec<usize> = view.kept_scenes.iter().map(|(index, _)| *index).collect();
-        assert_eq!(kept, vec![3, 4, 5, 2]);
-    }
-
-    #[test]
-    fn the_stones_of_the_scene_on_screen_cannot_be_picked_while_another_is_built() {
-        let mut view = ViewState::default();
-        assert!(view.fit_pickable());
-        view.begin_build(1);
-        assert!(!view.fit_pickable());
-        let ticket = view.build_ticket;
-        view.finish_build(ticket, fit_scene());
-        assert!(view.fit_pickable());
-    }
-
-    #[test]
-    fn a_drag_the_wheel_or_a_resize_make_the_view_interactive() {
-        assert!(!ViewState::default().interactive());
-        for cause in 0..3 {
-            let mut view = ViewState::default();
-            match cause {
-                0 => view.dragging = true,
-                1 => view.wheeling = true,
-                _ => view.resizing = true,
-            }
-            assert!(view.interactive(), "cause {cause}");
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

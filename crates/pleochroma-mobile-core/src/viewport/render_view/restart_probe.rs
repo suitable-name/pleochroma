@@ -203,7 +203,14 @@ mod tests {
             "remote backend"
         );
         assert!(
-            differs_after(|app| app.session.mark_unsaved()),
+            differs_after(|app| {
+                // A design edit moves the generation; `mark_unsaved` does not.
+                app.session
+                    .apply(pleochroma_cut_core::Edit::SetGirdleDiameterMm {
+                        girdle_diameter_mm: Some(6.0),
+                    })
+                    .expect("the edit applies");
+            }),
             "generation"
         );
         assert!(

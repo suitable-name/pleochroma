@@ -15,11 +15,27 @@
 
 mod context;
 mod entry;
+mod incidence;
 mod pipeline;
 mod reporting;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cancel;
+#[cfg(test)]
+mod tests_picks;
+#[cfg(test)]
+mod tests_reconstruction;
+#[cfg(test)]
+mod tests_refusal;
+#[cfg(test)]
+mod tests_release;
+#[cfg(test)]
+mod tests_resolver;
+#[cfg(test)]
+mod tests_solver_points;
 
-pub(super) use context::SolveContext;
+pub(super) use context::{SolveContext, refused_tiers};
+pub use context::{exceeds_plane_cap, plane_instance_count};
 pub use entry::{solve_meet_points, solve_meet_points_with, solve_meet_points_with_facts};
 pub(super) use pipeline::PipelineResult;

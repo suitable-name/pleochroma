@@ -1,14 +1,17 @@
 //! Serialization, persistence, and loading of neural network weights.
 //!
 //! Bare-network JSON (`save_json`, `load_json`, `to_json_string`, `from_json_str`) validates the
-//! network structure on load. Training runs persist a
+//! network structure before encoding and after decoding. Training runs persist a
 //! [`Checkpoint`](super::checkpoint::Checkpoint) instead, which adds a schema-versioned header.
 
 use super::{GemstoneSetAttentionNetwork, checkpoint::TrainingMode};
-use crate::env::{MOBILITY_INDEX, N_COMPONENTS, WEIGHT_FRACTION_INDEX};
+use crate::env::{
+    GLOBAL_DIM, MOBILITY_INDEX, N_COMPONENTS, OBS_LAYOUT_VERSION, TIER_DIM, WEIGHT_FRACTION_INDEX,
+};
 use std::{
     fmt,
     io::{Read, Write},
+    path::PathBuf,
 };
 
 /// Error encountered during model weight serialization, validation or loading.
@@ -29,6 +32,10 @@ pub enum WeightError {
     },
     /// The network or checkpoint violates a structural rule (zero heads, non-finite weights, ...).
     Invalid(String),
+    /// Another writer holds the destination's publication reservation.
+    PublicationBusy(PathBuf),
+    /// The destination may have been replaced, but publication durability could not be confirmed.
+    PublicationUncertain(std::io::Error),
     /// The checkpoint was written with a different schema version.
     UnsupportedSchema {
         /// Schema version this build reads.
@@ -68,6 +75,12 @@ impl fmt::Display for WeightError {
                 )
             }
             Self::Invalid(msg) => write!(f, "invalid network: {msg}"),
+            Self::PublicationBusy(path) => {
+                write!(f, "checkpoint publication is busy for {}", path.display())
+            }
+            Self::PublicationUncertain(error) => {
+                write!(f, "checkpoint publication durability is uncertain: {error}")
+            }
             Self::UnsupportedSchema { expected, got } => {
                 write!(
                     f,
@@ -81,7 +94,7 @@ impl fmt::Display for WeightError {
                 )
             }
             Self::ModeMismatch { expected, got } => {
-                write!(f, "checkpoint is a {got} model, expected {expected}")
+                write!(f, "checkpoint mode is {got}, expected {expected}")
             }
         }
     }
@@ -90,7 +103,7 @@ impl fmt::Display for WeightError {
 impl std::error::Error for WeightError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(e) => Some(e),
+            Self::Io(e) | Self::PublicationUncertain(e) => Some(e),
             Self::Json(e) => Some(e),
             _ => None,
         }
@@ -110,6 +123,48 @@ impl From<serde_json::Error> for WeightError {
 }
 
 impl GemstoneSetAttentionNetwork {
+    pub(crate) fn validate_architecture(
+        d_tier: usize,
+        d_global: usize,
+        d_model: usize,
+        num_heads: usize,
+        num_layers: usize,
+    ) -> Result<(), WeightError> {
+        if d_tier <= MOBILITY_INDEX.max(super::policy::BLOCK_TYPE_INDEX)
+            || d_global < WEIGHT_FRACTION_INDEX + N_COMPONENTS
+        {
+            return Err(WeightError::Invalid(format!(
+                "d_tier must include mobility index {MOBILITY_INDEX} and d_global must include \
+                 {N_COMPONENTS} objective weight fractions from {WEIGHT_FRACTION_INDEX}"
+            )));
+        }
+        if d_model == 0 || num_heads == 0 || !d_model.is_multiple_of(num_heads) {
+            return Err(WeightError::Invalid(format!(
+                "d_model {d_model} and num_heads {num_heads} must be positive and d_model \
+                 must be divisible by num_heads"
+            )));
+        }
+        let allocation_fits =
+            |count: usize, element_size: usize| count <= isize::MAX as usize / element_size;
+        let layer_shape_fits = |input: usize| {
+            input
+                .checked_mul(d_model)
+                .is_some_and(|count| allocation_fits(count, size_of::<f32>()))
+        };
+        if ![d_tier, d_global, N_COMPONENTS]
+            .into_iter()
+            .all(layer_shape_fits)
+            || !d_model.checked_mul(2).is_some_and(layer_shape_fits)
+            || !allocation_fits(num_layers, size_of::<super::MultiHeadAttention>())
+            || (num_layers as u64).checked_mul(0x9E37_79B9).is_none()
+        {
+            return Err(WeightError::Invalid(
+                "model architecture size overflows".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Check every layer shape against the declared `d_model`, `num_heads`, `d_tier` and
     /// `d_global`,
     /// and reject non-finite parameters.
@@ -123,23 +178,13 @@ impl GemstoneSetAttentionNetwork {
     /// [`WeightError::DimensionMismatch`] or [`WeightError::Invalid`] naming the first offending
     /// layer.
     pub fn validate(&self) -> Result<(), WeightError> {
-        if self.d_model == 0
-            || self.num_heads == 0
-            || self.d_tier <= MOBILITY_INDEX
-            || self.d_global < WEIGHT_FRACTION_INDEX + N_COMPONENTS
-        {
-            return Err(WeightError::Invalid(format!(
-                "dimensions must be nonzero, d_tier must include mobility index {MOBILITY_INDEX}, \
-                 and d_global must include {N_COMPONENTS} objective weight fractions starting at \
-                 index {WEIGHT_FRACTION_INDEX}"
-            )));
-        }
-        if !self.d_model.is_multiple_of(self.num_heads) {
-            return Err(WeightError::Invalid(format!(
-                "d_model {} is not divisible by num_heads {}",
-                self.d_model, self.num_heads
-            )));
-        }
+        Self::validate_architecture(
+            self.d_tier,
+            self.d_global,
+            self.d_model,
+            self.num_heads,
+            self.attn_layers.len(),
+        )?;
         let layers = self.attn_layers.len();
         for (label, len) in [
             ("pre_attn_norms", self.pre_attn_norms.len()),
@@ -178,6 +223,10 @@ impl GemstoneSetAttentionNetwork {
             )));
         }
 
+        let hidden = self
+            .d_model
+            .checked_mul(2)
+            .ok_or_else(|| WeightError::Invalid("MLP hidden width overflows".into()))?;
         for i in 0..layers {
             self.attn_layers[i].validate(
                 &format!("attn_layers[{i}]"),
@@ -189,26 +238,39 @@ impl GemstoneSetAttentionNetwork {
 
             let mlp = &self.mlp_blocks[i];
             let name = format!("mlp_blocks[{i}]");
-            mlp.fc1.validate(&format!("{name}.fc1"))?;
-            mlp.fc2.validate(&format!("{name}.fc2"))?;
-            if mlp.fc1.in_features != self.d_model
-                || mlp.fc2.out_features != self.d_model
-                || mlp.fc1.out_features != mlp.fc2.in_features
-            {
-                return Err(WeightError::Invalid(format!(
-                    "{name}: fc1/fc2 widths do not chain {} -> hidden -> {}",
-                    self.d_model, self.d_model
-                )));
-            }
+            check_shape(&format!("{name}.fc1"), &mlp.fc1, self.d_model, hidden)?;
+            check_shape(&format!("{name}.fc2"), &mlp.fc2, hidden, self.d_model)?;
         }
         Ok(())
+    }
+
+    /// Validate weights and token widths for the current observation layout.
+    ///
+    /// # Errors
+    ///
+    /// [`WeightError::DimensionMismatch`] for mismatched widths or a network validation error.
+    pub fn validate_observation_model(&self) -> Result<(), WeightError> {
+        for (what, expected, got) in [
+            ("d_tier", TIER_DIM, self.d_tier),
+            ("d_global", GLOBAL_DIM, self.d_global),
+        ] {
+            if expected != got {
+                return Err(WeightError::DimensionMismatch {
+                    what: format!("{what} (observation layout version {OBS_LAYOUT_VERSION})"),
+                    expected,
+                    got,
+                });
+            }
+        }
+        self.validate()
     }
 
     /// Save the bare network as compact JSON to a writer.
     ///
     /// # Errors
-    /// [`WeightError::Json`] / [`WeightError::Io`] on failure.
+    /// Network validation, JSON or IO errors.
     pub fn save_json<W: Write>(&self, mut writer: W) -> Result<(), WeightError> {
+        self.validate()?;
         serde_json::to_writer(&mut writer, self)?;
         Ok(())
     }
@@ -226,8 +288,9 @@ impl GemstoneSetAttentionNetwork {
     /// Serialize the bare network as compact JSON.
     ///
     /// # Errors
-    /// [`WeightError::Json`] if serialization fails.
+    /// Network validation or JSON errors.
     pub fn to_json_string(&self) -> Result<String, WeightError> {
+        self.validate()?;
         Ok(serde_json::to_string(self)?)
     }
 
@@ -335,6 +398,22 @@ mod tests {
                 .contains(&format!("gain_head: expected a {}->1 layer", net.d_model)),
             "{err}"
         );
+    }
+
+    #[test]
+    fn invalid_bare_network_weights_are_rejected_before_encoding() {
+        use crate::model::validation_fixtures::NETWORK_CORRUPTIONS;
+
+        for &(name, corrupt) in NETWORK_CORRUPTIONS {
+            let mut network = ModelTier::Small.init_network(3);
+            corrupt(&mut network);
+            let mut writer = Vec::new();
+            let error = network.save_json(&mut writer).unwrap_err();
+            assert!(writer.is_empty(), "{name}");
+            assert!(error.to_string().contains(name), "{error}");
+            let error = network.to_json_string().unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+        }
     }
 
     #[test]

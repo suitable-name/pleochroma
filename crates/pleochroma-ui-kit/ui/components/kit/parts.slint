@@ -1,6 +1,7 @@
 import { Theme } from "../../theme.slint";
 import { KitIcon, KitIcons } from "icons.slint";
 import { PleoGlass } from "../../shared/glass.slint";
+import { KitPress } from "press.slint";
 
 // Small kit controls. Every interactive one has a tooltip (`hint`), an accessible label and a
 // keyboard path (Tab, then Space or Enter), and draws from `Theme` so high contrast keeps working.
@@ -70,6 +71,8 @@ export component KitIconButton inherits Rectangle {
     in property <string> d;
     // The tooltip; also the accessible description.
     in property <string> hint;
+    // Why the button is off; shown in place of the hint.
+    in property <string> reason;
     // The accessible name.
     in property <string> label;
     in property <bool> enabled: true;
@@ -79,34 +82,26 @@ export component KitIconButton inherits Rectangle {
     in property <color> ink: Theme.text-secondary;
     in property <length> stroke: 1.7px;
     callback clicked();
+    // Whether the button holds the keyboard.
+    out property <bool> held: press.held;
+    forward-focus: press;
 
     width: root.size;
     height: root.size;
     border-radius: 8px;
-    background: root.active ? Theme.accent-cyan-surface : (touch.has-hover && root.enabled ? Theme.bg-card-hover : transparent);
-    border-width: fs.has-focus ? 2px : 0px;
+    background: root.active ? Theme.accent-cyan-surface : (press.has_hover ? Theme.bg-card-hover : transparent);
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
     accessible-role: AccessibleRole.button;
     accessible-enabled: root.enabled;
     accessible-label: root.label;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    fs := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
     KitIcon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -115,10 +110,11 @@ export component KitIconButton inherits Rectangle {
         stroke: root.stroke;
         ink: root.enabled ? root.ink : Theme.text-disabled;
     }
-    touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -128,49 +124,47 @@ export component KitButton inherits Rectangle {
     in property <string> text;
     in property <string> icon;
     in property <string> hint;
+    // Why the button is off; shown in place of the hint.
+    in property <string> reason;
     in property <int> kind: 0;
     in property <bool> chevron: false;
     in property <bool> enabled: true;
     in property <bool> active: false;
+    // false: Tab passes it; for a mouse twin of a key the field beside it takes.
+    in property <bool> reachable: true;
     in property <length> h: 32px;
+    // The widest the button may get; a longer text ends in "...".
+    in property <length> widest: 100000px;
     callback clicked();
+    // Whether the button holds the keyboard, and the way to give it the keyboard.
+    out property <bool> held: press.held;
+    forward-focus: press;
 
     property <bool> is_primary: root.kind == 1;
     property <bool> is_ghost: root.kind == 2;
     property <color> ink: !root.enabled ? Theme.text-disabled : (root.is_primary ? Theme.text-on-accent : Theme.text-primary);
 
     height: root.h;
-    width: blay.preferred-width;
+    width: min(blay.preferred-width, root.widest);
     border-radius: 8px;
     background: !root.enabled
         ? (root.is_primary ? Theme.surface-disabled : transparent)
         : (root.is_primary
-            ? (touch.has-hover ? Theme.accent-cyan-hover : Theme.accent-cyan)
-            : (root.active || touch.has-hover ? Theme.bg-card-hover : (root.is_ghost ? transparent : Theme.bg-card)));
-    border-width: fs.has-focus ? 2px : (root.is_primary || root.is_ghost ? 0px : 1px);
+            ? (press.has_hover ? Theme.accent-cyan-hover : Theme.accent-cyan)
+            : (root.active || press.has_hover ? Theme.bg-card-hover : (root.is_ghost ? transparent : Theme.bg-card)));
+    border-width: press.held ? 2px : (root.is_primary || root.is_ghost ? 0px : 1px);
     // A disabled outline button gets the faint edge, so it does not read as enabled.
-    border-color: fs.has-focus ? Theme.accent-cyan-hover : (root.enabled ? Theme.border-medium : Theme.border-subtle);
+    border-color: press.held ? Theme.accent-cyan-hover : (root.enabled ? Theme.border-medium : Theme.border-subtle);
     accessible-role: AccessibleRole.button;
     accessible-enabled: root.enabled;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    fs := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
     blay := HorizontalLayout {
         padding-left: 12px;
         padding-right: root.chevron ? 8px : 12px;
@@ -187,16 +181,19 @@ export component KitButton inherits Rectangle {
             color: root.ink;
             vertical-alignment: center;
             horizontal-stretch: 0;
+            overflow: elide;
         }
         if root.chevron: VerticalLayout {
             alignment: center;
             KitIcon { d: KitIcons.chevron-down; size: 14px; ink: root.ink; }
         }
     }
-    touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        reachable: root.reachable;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -217,6 +214,8 @@ export component KitSegment inherits Rectangle {
     // empty means `text`.
     in property <string> label;
     in property <string> hint;
+    // Why the segment is off; shown in place of the hint.
+    in property <string> reason;
     in property <bool> on: false;
     in property <bool> enabled: true;
     callback picked();
@@ -224,13 +223,13 @@ export component KitSegment inherits Rectangle {
     height: 28px;
     width: seg_text.preferred-width + 24px;
     border-radius: 7px;
-    background: root.on ? Theme.bg-elevated : (touch.has-hover && root.enabled ? Theme.bg-card-hover : transparent);
-    border-width: fs.has-focus ? 2px : 0px;
+    background: root.on ? Theme.bg-elevated : (press.has_hover ? Theme.bg-card-hover : transparent);
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
     accessible-role: AccessibleRole.radio-button;
     accessible-enabled: root.enabled;
     accessible-label: root.label != "" ? root.label : root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-checkable: true;
     accessible-checked: root.on;
     accessible-action-default => {
@@ -239,17 +238,6 @@ export component KitSegment inherits Rectangle {
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    fs := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.picked();
-                return accept;
-            }
-            return reject;
-        }
-    }
     seg_text := Text {
         // Centred: a 12 px inset at natural width; a stretched segment centres its name.
         x: (parent.width - self.preferred-width) / 2;
@@ -261,9 +249,11 @@ export component KitSegment inherits Rectangle {
         color: !root.enabled ? Theme.text-disabled : (root.on ? Theme.text-primary : Theme.text-secondary);
         vertical-alignment: center;
     }
-    touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.picked(); }
+        hint: root.hint;
+        reason: root.reason;
+        takes_click: true;
+        pressed => { root.picked(); }
     }
 }

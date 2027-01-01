@@ -34,7 +34,7 @@
 //! ## Screen mapping and the index wheel's "index 0 at the top" convention
 //!
 //! [`StandardGemCuts::index_to_azimuth`](pleochroma::geometry::cuts::StandardGemCuts::index_to_azimuth)
-//! documents `phi = 2*pi*(index + gear_reference_angle) / gear_teeth`, and a
+//! documents `phi = 2*pi*(index + gear_index_offset) / gear_teeth`, and a
 //! facet's own outward horizontal direction is `(cos(phi), sin(phi))` in
 //! `(world_x, world_z)` (see `facet_map::build`'s candidate normal construction: at
 //! `phi = 0` the horizontal part of the normal is pure `+X`). To put index `0` at
@@ -58,7 +58,7 @@
 //!
 //! The profile panel has no index wheel (a side elevation has no azimuth to mark).
 //!
-//! The profile looks from world `+Z` towards `-Z`. [`render_diagram_end_view`] adds the
+//! The profile looks from world `+Z` towards `-Z`. [`try_render_diagram_end_view`] adds the
 //! second side view, from world `-X` towards `+X`, as a separate function (the stone turned
 //! a quarter turn about `+Y`, drawn as a profile panel). This keeps [`PanelKind`] at its
 //! three variants.
@@ -69,37 +69,61 @@
 //! facet outlines with their labels instead of pixels, on the same layout and projection, for
 //! the printed cutting-instructions template; [`view_to_svg`] writes one as an SVG.
 
-use super::raster::simplify_ring;
+use crate::raster::{TextStatus, text_slot::TextSlot};
 use pleochroma::geometry::meet_solver::Block;
 
 mod fill;
+mod geometry;
+mod label_plan;
 mod labels;
 mod layout;
 mod legend;
 mod render;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_errors;
+#[cfg(test)]
+mod tests_fill;
+#[cfg(test)]
+mod tests_labels;
+#[cfg(test)]
+mod tests_layout;
+#[cfg(test)]
+mod tests_reuse;
+#[cfg(test)]
+mod tests_size;
+#[cfg(test)]
+mod tests_text;
+#[cfg(test)]
+mod tests_wheel;
 mod vector;
 
-pub use layout::{PanelLayout, project_point, text_scale};
-pub use render::{render_diagram, render_diagram_end_view, render_diagram_single_panel};
-pub use vector::{
-    BASELINE_DROP_EMS, LineWeight, VectorLabel, VectorLine, VectorView, render_vector_views,
-    view_to_svg,
+pub(crate) use layout::narrow;
+pub use layout::{PanelLayout, index_azimuth, project_point, tooth_number};
+#[cfg(test)]
+pub(crate) use render::test_shims::{
+    render_diagram, render_diagram_end_view, render_diagram_end_view_prepared,
+    render_diagram_prepared, render_diagram_single_panel, render_diagram_single_panel_prepared,
 };
-// `raster.rs`'s orientation-marker/facet-label overlay shares this module's one
-// bitmap font rather than carrying a second copy -- see `labels`'s own doc
-// comment.
-pub(super) use labels::{TextCanvas, draw_text_into_buffer, text_size};
-
+pub use render::{
+    DiagramError, render_diagram_prepared_into, render_diagram_single_panel_prepared_into,
+    try_render_diagram, try_render_diagram_end_view, try_render_diagram_end_view_prepared,
+    try_render_diagram_prepared, try_render_diagram_single_panel,
+    try_render_diagram_single_panel_prepared,
+};
+pub use vector::{
+    LineWeight, MIN_PRINT_PT, PrintSettings, VectorLabel, VectorLine, VectorView, VectorViewError,
+    render_vector_views, view_to_svg,
+};
 /// Normal-component threshold below which a facet is treated as edge-on rather
 /// than facing/away for a panel's visibility test -- see [`layout::crown_visible`],
 /// [`layout::pavilion_visible`], [`layout::profile_visible`].
 const NORMAL_EPS: f32 = 1e-3;
 
 /// Screen-space period, in pixels, of the diagonal hatch stripes over a flagged
-/// (critical-angle-risk) facet -- mirrors `raster::HATCH_PERIOD`.
-const HATCH_PERIOD: i32 = 6;
+/// (critical-angle-risk) facet -- the raster's [`crate::raster::HATCH_PERIOD`].
+const HATCH_PERIOD: i32 = crate::raster::HATCH_PERIOD.cast_signed();
 
 /// Minimum projected span (either axis, in pixels) for a facet to hold its label
 /// directly, drawn by [`labels::draw_panel_labels`]. Set low so most facets of an 8-fold
@@ -131,15 +155,6 @@ impl PanelKind {
             Self::Crown => 1,
             Self::Pavilion => 2,
             Self::Profile => 3,
-        }
-    }
-
-    const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            1 => Some(Self::Crown),
-            2 => Some(Self::Pavilion),
-            3 => Some(Self::Profile),
-            _ => None,
         }
     }
 
@@ -175,7 +190,7 @@ impl PanelKind {
 /// Where every panel of one diagram frame sits in the frame's pixel space, plus the
 /// index wheel the crown and pavilion panels draw.
 ///
-/// Carried out of [`render_diagram`] / [`render_diagram_single_panel`] on
+/// Carried out of [`try_render_diagram`] / [`try_render_diagram_single_panel`] on
 /// [`DiagramFrame::layout`], and from there through the preview frame, so an app can
 /// hit-test the panels and place drag handles on the pixels that were drawn. The
 /// diagram refits its scale on every replan, so a caller that starts a drag must
@@ -185,13 +200,15 @@ pub struct DiagramLayout {
     /// The drawn panels: three in the ordinary layout (crown, pavilion, profile), one
     /// in the enlarged-panel layout. Empty for a zero-sized frame.
     pub panels: Vec<PanelLayout>,
-    /// `true` when one panel fills the whole frame ([`render_diagram_single_panel`]).
+    /// `true` when one panel fills the whole frame ([`try_render_diagram_single_panel`]).
     pub enlarged: bool,
-    /// The index wheel's tooth count the frame was drawn with (never `0`).
+    /// The index wheel's tooth count the frame was drawn with; `0` only in the default
+    /// layout of a zero-sized frame, which draws no wheel.
     pub gear_teeth: u32,
-    /// The index wheel's reference angle exactly as the schedule stores it (an offset in
-    /// index units, not degrees); a facet's azimuth is `2 pi (index + reference) / teeth`.
-    pub gear_reference_angle: f32,
+    /// The index wheel's offset in teeth, exactly as the schedule stores it (see
+    /// [`pleochroma_cut_core::design::ScheduleMeta::gear_index_offset`]); a facet's azimuth is
+    /// `2 pi (index + offset) / teeth`.
+    pub gear_index_offset: f64,
 }
 
 impl DiagramLayout {
@@ -203,7 +220,7 @@ impl DiagramLayout {
     }
 
     /// The panel whose clip rectangle contains pixel `(x, y)`, `None` outside every
-    /// panel. Panels never overlap, so the answer is unique.
+    /// panel. The clip rectangles tile the frame without overlap, so the answer is unique.
     #[must_use]
     pub fn panel_at(&self, x: f32, y: f32) -> Option<&PanelLayout> {
         self.panels.iter().find(|panel| {
@@ -213,13 +230,12 @@ impl DiagramLayout {
     }
 }
 
-/// What [`render_diagram`] needs beyond the mesh: the frame size and the index
-/// wheel's tooth count/reference angle.
+/// What [`try_render_diagram`] needs beyond the mesh: the frame size and the index
+/// wheel's tooth count and index offset.
 ///
 /// Mirrors `pleochroma_cut_core::design::tier::ScheduleMeta::gear_teeth_abs`/
-/// `gear_reference_angle`, widened to the `f32` this module works in -- kept as
-/// plain primitives here so this module stays independent of
-/// `pleochroma-cut-core`, matching `mesh_cache`'s own boundary.
+/// `gear_index_offset`, kept as plain primitives here so this module stays
+/// independent of `pleochroma-cut-core`, matching `mesh_cache`'s own boundary.
 #[derive(Debug, Clone, Copy)]
 pub struct DiagramConfig {
     /// Width in pixels.
@@ -228,8 +244,9 @@ pub struct DiagramConfig {
     pub height: u32,
     /// Number of teeth on the index wheel.
     pub gear_teeth: u32,
-    /// Reference angle of the index gear, in degrees.
-    pub gear_reference_angle: f32,
+    /// Offset in teeth of the index wheel, as stored (see
+    /// [`DiagramLayout::gear_index_offset`]).
+    pub gear_index_offset: f64,
     /// The schedule's own rotational symmetry order (`ScheduleMeta::
     /// symmetry_order`) -- the symmetry-line overlay draws this many evenly
     /// spaced radial guides on the crown/pavilion panels. `1` (or `0`, treated
@@ -237,16 +254,16 @@ pub struct DiagramConfig {
     /// lines to show.
     pub symmetry_order: u32,
     /// The schedule's own mirror flag (`ScheduleMeta::mirror`) -- when set, the
-    /// overlay also draws the mirror axis (through index 0, the same "up"
-    /// direction on every panel per this module's own doc comment) in its own
+    /// overlay also draws the mirror axis (through the tick of index 0, which is the
+    /// "up" direction on every panel when the index offset is 0) in its own
     /// distinct color.
     pub mirror: bool,
 }
 
-/// Everything [`render_diagram`] needs beyond the mesh/config to style and label
+/// Everything [`try_render_diagram`] needs beyond the mesh/config to style and label
 /// the diagram.
 ///
-/// Mirrors `raster::SolidStyle`'s flagged/pending/selected overlay contract
+/// Mirrors `raster::SolidStyle`'s flagged/selected overlay contract
 /// (indexed by `facet_id`, a facet past the end of a vector is unset) so
 /// `preview_state` can build both from the very same
 /// `facet_map::FacetMap::overlay_flags` call.
@@ -256,9 +273,6 @@ pub struct DiagramStyle {
     pub base_color: [u8; 3],
     /// Color of facet edges (RGB).
     pub edge_color: [u8; 3],
-    /// Matches `raster::SolidStyle::pending_color` / `ui/theme.slint`'s
-    /// `accent-amber` -- see that field's doc comment.
-    pub pending_color: [u8; 3],
     /// Color of the hatch pattern overlay (RGB).
     pub hatch_color: [u8; 3],
     /// Matches `raster::SolidStyle::selected_color` / `ui/theme.slint`'s `primary`
@@ -279,8 +293,6 @@ pub struct DiagramStyle {
     pub background: [u8; 4],
     /// Per-facet flag, indexed by facet id: facet is flagged by the critical-angle overlay.
     pub flagged: Vec<bool>,
-    /// Per-facet flag, indexed by facet id: facet awaits a re-solve.
-    pub pending: Vec<bool>,
     /// Per-facet flag, indexed by facet id: facet belongs to a selected tier.
     pub selected: Vec<bool>,
     /// Facet id -> short on-diagram label (`facet_map::FacetMap::facet_label`,
@@ -294,15 +306,22 @@ pub struct DiagramStyle {
     pub multi_selected: Vec<u32>,
     /// Matches `raster::SolidStyle::moved` -- every facet id of a tier whose mast
     /// moved during the drag in progress. Outlined in [`Self::moved_color`] below
-    /// every selection colour, so a selected facet keeps its own outline on a shared
+    /// every selection color, so a selected facet keeps its own outline on a shared
     /// edge.
     pub moved: Vec<u32>,
-    /// Facet id -> index-wheel tooth (`facet_map::FacetMap::index_on_gear`), for
-    /// the radial-line pass: whenever a facet on a crown/pavilion panel is
-    /// selected/hovered/multi-selected, a line is drawn from the panel centre
-    /// through this tooth, linking the facet on screen to its own position on
-    /// the index wheel. Unset (default empty) entries simply draw no radial.
-    pub facet_index_on_gear: Vec<u32>,
+    /// Matches `raster::SolidStyle::provisional` -- every facet id of the provisional
+    /// (uncommitted) slice tier, outlined in [`Self::provisional_color`] over every other
+    /// outline.
+    pub provisional: Vec<u32>,
+    /// Outline color of the facets in [`Self::provisional`].
+    pub provisional_color: [u8; 3],
+    /// Facet id -> index-wheel position (`facet_map::FacetMap::index_on_gear`, exact, so a
+    /// fractional index points between two teeth), for the radial-line pass: whenever a facet
+    /// on a crown/pavilion panel is selected/hovered/multi-selected, a line is drawn from the
+    /// panel centre through this position, over the stone, linking the facet on screen to its
+    /// own position on the index wheel. `None` (a facet without an index) and unset (default
+    /// empty) entries simply draw no radial.
+    pub facet_index_on_gear: Vec<Option<f64>>,
     /// Facet-id pairs to mark with a meet-point dot on the crown/pavilion panels:
     /// `facet_map::FacetMap::meeting_facet_pairs`' output. Resolved to actual
     /// world-space points by [`fill::meet_marker_points`] against the SAME mesh
@@ -330,11 +349,12 @@ pub struct DiagramStyle {
     /// undercut wall of a groove cut into a steep pavilion facet has an upward
     /// normal that the crown panel's predicate would accept.
     pub tool_facet_block: Vec<Option<Block>>,
-    /// The pixel multiple the facet labels are drawn at (`0` counts as `1`). The label-room
-    /// thresholds and the leader line grow with it. `1` (the default) keeps the plain 5x7
-    /// labels. The printed sheet's large renderings set it to [`text_scale`] of their
-    /// height, so the labels match the tooth numbers.
-    pub label_scale: u32,
+    /// The display scale factor of the picture: every text is drawn at its size in the table
+    /// ([`crate::text::TextRole::logical_size`]) times this factor, never with capitals under
+    /// [`crate::text::MIN_CAP_HEIGHT_PX`] pixels high. The label-room thresholds, the leader
+    /// line and the caption row grow with it. `1.0` (the default) is a display that has one
+    /// device pixel per logical pixel; a value that is not a positive number counts as `1.0`.
+    pub display_scale: f32,
 }
 
 impl Default for DiagramStyle {
@@ -342,7 +362,6 @@ impl Default for DiagramStyle {
         Self {
             base_color: [200, 205, 215],
             edge_color: [30, 32, 38],
-            pending_color: [245, 158, 11],
             hatch_color: [90, 40, 40],
             selected_color: [59, 130, 246],
             hover_color: [226, 232, 240],
@@ -351,13 +370,14 @@ impl Default for DiagramStyle {
             moved_color: [251, 146, 60],
             background: [12, 14, 20, 255],
             flagged: Vec::new(),
-            pending: Vec::new(),
             selected: Vec::new(),
             facet_labels: Vec::new(),
             hovered: None,
             selected_facet: None,
             multi_selected: Vec::new(),
             moved: Vec::new(),
+            provisional: Vec::new(),
+            provisional_color: [74, 222, 128],
             facet_index_on_gear: Vec::new(),
             meet_marker_pairs: Vec::new(),
             meet_marker_color: [250, 250, 250],
@@ -365,9 +385,20 @@ impl Default for DiagramStyle {
             mirror_line_color: [45, 212, 191],
             wheel_color: [128, 136, 152],
             tool_facet_block: Vec::new(),
-            label_scale: 1,
+            display_scale: 1.0,
         }
     }
+}
+
+/// The three pick buffers of a [`DiagramFrame`], see [`DiagramFrame::into_pick_buffers`].
+#[derive(Debug, Clone, Default)]
+pub struct DiagramPicks {
+    /// `facet_id + 1` per pixel.
+    pub facet: crate::pick::PickBuffer,
+    /// `tooth + 1` per pixel within an index-wheel tick's hit region.
+    pub tooth: crate::pick::PickBuffer,
+    /// The panel index plus one per pixel (`1` Crown, `2` Pavilion, `3` Profile).
+    pub panel: crate::pick::PickBuffer,
 }
 
 /// A finished three-panel 2D faceting diagram: an RGBA8 pixel buffer plus a
@@ -377,30 +408,22 @@ impl Default for DiagramStyle {
 /// across three fixed panels instead of one perspective camera view.
 #[derive(Debug, Clone)]
 pub struct DiagramFrame {
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
+    width: u32,
+    height: u32,
     /// Packed RGBA8 pixel data, row-major.
-    pub color: Vec<u8>,
+    color: Vec<u8>,
     /// `facet_id + 1` per pixel, `0` meaning background/unpainted -- see
-    /// [`Self::pick_at`]. `pub` (this crate has no public constructor for
-    /// `DiagramFrame`) so the desktop's `preview_state` (a different crate,
-    /// `apps/pleochroma-cut`) can lift it straight into its own `PickBuffer`.
-    pub pick: Vec<u32>,
-    /// Which panel a pixel's fill came from (0 = none) -- see [`Self::panel_at`].
-    panel: Vec<u8>,
+    /// [`Self::pick_at`]. [`Self::into_pick_buffers`] lifts it into the app's `PickBuffer`s.
+    pick: Vec<u32>,
     /// `tooth + 1` per pixel within an index-wheel tick's hit region, `0`
     /// elsewhere -- see [`Self::tooth_at`]. A wheel tick is 1px wide, an
     /// unusably small click/hover target, so [`legend::draw_index_wheel`] tags a small
-    /// box around each tick's midpoint here rather than relying on the 1px
-    /// stroke itself.
+    /// box around each tick's midpoint (and around each tooth number) here rather than
+    /// relying on the 1px stroke itself; a pixel belongs to its nearest tick.
     ///
-    /// `pub` (like [`Self::pick`]) so the desktop's `preview_state` can lift it
-    /// straight into its own `PickBuffer` -- its `+1`/`0` encoding is
-    /// bit-for-bit the same convention `PickBuffer::facet_at` already reads, so
-    /// this buffer is threaded through as one without a second accessor type.
-    pub tooth: Vec<u32>,
+    /// Its `+1`/`0` encoding is bit-for-bit the convention `PickBuffer::facet_at`
+    /// reads, so [`Self::into_pick_buffers`] threads it through as one.
+    tooth: Vec<u32>,
     /// Where each drawn panel sits in this frame's pixels -- see [`DiagramLayout`].
     pub layout: DiagramLayout,
     /// View-space depth of the closest fill written to each pixel so far, within
@@ -409,59 +432,218 @@ pub struct DiagramFrame {
     /// per panel) -- `f32::INFINITY` where unpainted, mirroring
     /// `raster::SolidRasterizer::depth`.
     depth: Vec<f32>,
+    /// The shaper of the frame's texts and its caches, kept with the frame so that a frame
+    /// drawn into again (a recycled one) shapes nothing that did not change. Empty until the
+    /// first draw (and in a copy of the frame); a draw takes the typesetter out while it works
+    /// and puts it back.
+    text: TextSlot,
+    /// The working vectors of a draw, kept with the frame like `text`, so that a frame drawn
+    /// into again allocates none of them once they have grown.
+    buffers: render::PanelBuffers,
+    /// The size the last [`Self::reset`] refused, `None` when it took it: a frame returned by
+    /// value for an oversize request is the empty `0 x 0` one, and this says so (see
+    /// [`Self::size_refused`]).
+    refused: Option<crate::raster::FrameSizeError>,
+}
+
+impl Default for DiagramFrame {
+    /// An empty `0 x 0` frame: what a pipeline draws into when no frame was handed back.
+    fn default() -> Self {
+        Self::blank(0, 0, [0; 4])
+    }
 }
 
 impl DiagramFrame {
+    /// A frame of `background`. A size over [`crate::raster::MAX_FRAME_PIXELS`] gives an empty
+    /// `0 x 0` frame instead of an allocation of gigabytes.
     fn blank(width: u32, height: u32, background: [u8; 4]) -> Self {
+        let mut frame = Self {
+            width: 0,
+            height: 0,
+            color: Vec::new(),
+            pick: Vec::new(),
+            tooth: Vec::new(),
+            layout: DiagramLayout::default(),
+            depth: Vec::new(),
+            text: TextSlot::default(),
+            buffers: render::PanelBuffers::default(),
+            refused: None,
+        };
+        // An oversize request is the empty frame, and the frame itself says so
+        // ([`Self::size_refused`]): the entry points that return a frame by value have no
+        // other way to report it, the `_into` ones return the error as well.
+        frame.reset(width, height, background).unwrap_or_default();
+        frame
+    }
+
+    /// The size this frame refused, when its last draw was asked for one over
+    /// [`crate::raster::MAX_FRAME_PIXELS`] pixels: the frame is then the empty `0 x 0` one and
+    /// nothing was drawn. `None` for a frame of the size asked for. A caller that returns a
+    /// picture to a person checks it and says why there is none.
+    #[must_use]
+    pub const fn size_refused(&self) -> Option<crate::raster::FrameSizeError> {
+        self.refused
+    }
+
+    /// Clears the frame to `background` at `width x height`, keeping the buffers it already
+    /// has. A frame reset this way holds exactly what a new blank one does, whatever it held
+    /// and whatever size it was before.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::raster::FrameSizeError`] for a size over [`crate::raster::MAX_FRAME_PIXELS`]
+    /// pixels; the frame is then an empty `0 x 0` one instead of an allocation of gigabytes.
+    pub fn reset(
+        &mut self,
+        width: u32,
+        height: u32,
+        background: [u8; 4],
+    ) -> Result<(), crate::raster::FrameSizeError> {
+        let outcome = crate::raster::frame_pixel_count(width, height).map(|_| ());
+        let (width, height) = if outcome.is_ok() {
+            (width, height)
+        } else {
+            (0, 0)
+        };
         let n = (width as usize) * (height as usize);
-        let mut color = vec![0u8; n * 4];
-        let (pixels, _remainder) = color.as_chunks_mut::<4>();
+        self.width = width;
+        self.height = height;
+        self.color.clear();
+        self.color.resize(n * 4, 0);
+        let (pixels, _remainder) = self.color.as_chunks_mut::<4>();
         for px in pixels {
             px.copy_from_slice(&background);
         }
-        Self {
-            width,
-            height,
-            color,
-            pick: vec![0u32; n],
-            panel: vec![0u8; n],
-            tooth: vec![0u32; n],
-            layout: DiagramLayout::default(),
-            depth: vec![f32::INFINITY; n],
-        }
+        self.pick.clear();
+        self.pick.resize(n, 0);
+        self.tooth.clear();
+        self.tooth.resize(n, 0);
+        self.depth.clear();
+        self.depth.resize(n, f32::INFINITY);
+        self.layout = DiagramLayout::default();
+        self.refused = outcome.err();
+        outcome
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The packed RGBA8 pixel data, row-major (`width * height * 4` bytes).
+    #[must_use]
+    pub fn color(&self) -> &[u8] {
+        &self.color
+    }
+
+    /// Consumes the frame into its packed RGBA8 pixel data.
+    #[must_use]
+    pub fn into_color(self) -> Vec<u8> {
+        self.color
+    }
+
+    /// Moves the pixel data out and leaves the frame without any (`color()` is empty), for a
+    /// caller that keeps the pixels elsewhere and the pick data here. The pick lookups are
+    /// unaffected.
+    #[must_use]
+    pub fn take_color(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.color)
+    }
+
+    /// The facet pick data: `facet_id + 1` per pixel, `0` for background (see
+    /// [`Self::pick_at`]), row-major, `width * height` long.
+    #[must_use]
+    pub fn pick(&self) -> &[u32] {
+        &self.pick
+    }
+
+    /// The index-wheel tooth pick data: `tooth + 1` per pixel within a tick's hit region, `0`
+    /// elsewhere (see [`Self::tooth_at`]), row-major, `width * height` long.
+    #[must_use]
+    pub fn tooth(&self) -> &[u32] {
+        &self.tooth
+    }
+
+    /// Consumes the frame into the three pick buffers an app keeps for hover and click: the
+    /// facet pick, the index-wheel tooth pick and the panel pick, all `width x height` and in
+    /// the same `+1`/`0` encoding `PickBuffer::facet_at` reads (a panel lookup yields the
+    /// panel index `0`/`1`/`2` that `enlarged_panel` uses).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::pick::PickBufferError`] when one of the frame's buffers does not hold exactly
+    /// `width * height` entries; no frame this module draws has such a buffer, so the error
+    /// names a broken frame instead of handing the app an empty pick buffer.
+    pub fn into_pick_buffers(self) -> Result<DiagramPicks, crate::pick::PickBufferError> {
+        let panel = self.panel_tags();
+        let (width, height) = (self.width, self.height);
+        let make = |pick: Vec<u32>| crate::pick::PickBuffer::new(width, height, pick);
+        Ok(DiagramPicks {
+            panel: make(panel)?,
+            tooth: make(self.tooth)?,
+            facet: make(self.pick)?,
+        })
     }
 
     /// Same contract as [`super::raster::SolidRasterizer::pick_at`].
     #[must_use]
     pub fn pick_at(&self, x: u32, y: u32) -> Option<u32> {
-        if x >= self.width || y >= self.height {
-            return None;
-        }
-        let v = self.pick[(y * self.width + x) as usize];
-        (v != 0).then(|| v - 1)
+        let index = crate::stroke::pixel_index(self.width, self.height, x, y)?;
+        self.pick.get(index)?.checked_sub(1)
     }
 
-    /// Which panel (crown/pavilion/profile) painted pixel `(x, y)`, or `None` for
-    /// background/out-of-bounds. A facet can paint on more than one panel, so this says
-    /// which one a pixel came from. [`Self::pick_at`] alone already gives a globally
-    /// unique facet id.
+    /// Which panel (crown/pavilion/profile) the pixel `(x, y)` lies in, or `None` outside
+    /// the frame. The whole column answers, background included
+    /// ([`DiagramLayout::panel_at`]), not only the pixels a facet painted.
     #[must_use]
     pub fn panel_at(&self, x: u32, y: u32) -> Option<PanelKind> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        PanelKind::from_tag(self.panel[(y * self.width + x) as usize])
+        self.layout
+            .panel_at(x as f32, y as f32)
+            .map(|panel| panel.kind)
     }
 
     /// The whole panel buffer behind [`Self::panel_at`], widened to `u32` so a caller
     /// can wrap it in the same `+1`/`0` pick-buffer type it already keeps for
-    /// [`Self::pick`]: `0` for a pixel no panel painted, otherwise the panel's
+    /// [`Self::pick`]: `0` for a pixel outside every panel, otherwise the panel's
     /// index plus one (`1` Crown, `2` Pavilion, `3` Profile), so a
     /// `PickBuffer::facet_at` lookup yields the panel index `0`/`1`/`2` that
     /// `enlarged_panel` uses.
     #[must_use]
     pub fn panel_tags(&self) -> Vec<u32> {
-        self.panel.iter().map(|&tag| u32::from(tag)).collect()
+        let mut tags = Vec::new();
+        self.panel_tags_into(&mut tags);
+        tags
+    }
+
+    /// [`Self::panel_tags`] into a caller-kept buffer (cleared and resized first), so a
+    /// caller that asks every frame allocates once.
+    pub fn panel_tags_into(&self, tags: &mut Vec<u32>) {
+        tags.clear();
+        // The frame's own size, not the pick buffer's length: `idx` indexes by
+        // width and height, and a broken frame must reach the typed refusal of
+        // `into_pick_buffers`, not an index panic here.
+        tags.resize((self.width * self.height) as usize, 0);
+        for panel in &self.layout.panels {
+            let (left, top, right, bottom) = panel.clip;
+            let tag = u32::from(panel.kind.tag());
+            for y in top.max(0)..=bottom.min(self.height.cast_signed() - 1) {
+                for x in left.max(0)..=right.min(self.width.cast_signed() - 1) {
+                    if let Some(idx) = self.idx(x, y) {
+                        tags[idx] = tag;
+                    }
+                }
+            }
+        }
     }
 
     /// The index-wheel tooth whose hit region covers pixel `(x, y)`, or `None`
@@ -471,11 +653,29 @@ impl DiagramFrame {
     /// exactly like [`Self::pick_at`] already does for a facet.
     #[must_use]
     pub fn tooth_at(&self, x: u32, y: u32) -> Option<u32> {
-        if x >= self.width || y >= self.height {
-            return None;
-        }
-        let v = self.tooth[(y * self.width + x) as usize];
-        (v != 0).then(|| v - 1)
+        let index = crate::stroke::pixel_index(self.width, self.height, x, y)?;
+        self.tooth.get(index)?.checked_sub(1)
+    }
+
+    /// How much shaping and rasterizing the frame's text renderer has done in all the draws
+    /// into this frame so far. A draw that changes no text leaves both counters where they
+    /// were.
+    #[must_use]
+    pub fn text_stats(&self) -> pleochroma_text::CacheStats {
+        self.text.stats()
+    }
+
+    /// Sets where the fonts of the draws into this frame come from.
+    pub const fn set_font_source(&mut self, source: crate::raster::FontSource) {
+        self.text.set_source(source);
+    }
+
+    /// What the texts of the last draw into this frame came to: whether the fonts opened (a
+    /// frame whose fonts did not open is the empty background, and says why here), and how
+    /// many glyphs were left out for being too large to rasterize.
+    #[must_use]
+    pub fn text_status(&self) -> TextStatus {
+        self.text.status()
     }
 
     const fn idx(&self, x: i32, y: i32) -> Option<usize> {

@@ -1,0 +1,679 @@
+import { MessageStack } from "../../../ui/components/message_stack.slint";
+import { LiveText } from "../../../ui/components/live_text.slint";
+import { WrapText } from "@pleochroma-kit/components/kit/wrap_text.slint";
+import { ToggleRow } from "../../../ui/components/toggle_switch.slint";
+import { ActionButton, ChipToggle } from "../../../ui/components/chip_toggle.slint";
+import { SegmentPill } from "../../../ui/components/pill_button.slint";
+import { SweepModePills } from "../../../ui/components/sweep_dialog/sweep_two_tier.slint";
+import { TierTableToolbar } from "../../../ui/components/editor_tier_table/tier_table_toolbar.slint";
+import { TemplateGallery } from "../../../ui/components/template_gallery.slint";
+import { LineEdit } from "std-widgets.slint";
+import { ChoiceSeg } from "../../../ui/components/editor_inspector/choice_seg.slint";
+import { PathsView } from "../../../ui/components/editor_inspector/paths_view.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/kit.slint";
+import { CommandModel } from "../../../ui/models/commands.slint";
+import { PlacesSegment } from "../../../ui/components/app/tab_pill_row.slint";
+import { PathActions, PathCard } from "../../../ui/components/path_card.slint";
+import { PathsCard, PathsPictures } from "../../../ui/models/paths.slint";
+import { LibraryBatchChip } from "../../../ui/components/library_batch_chip.slint";
+import { LibraryBatchModel } from "../../../ui/models/library_batch.slint";
+import { InspectorTabPills } from "../../../ui/components/editor_inspector/tab_pills.slint";
+import { EditorCommandBar } from "../../../ui/components/editor_command_bar.slint";
+import { BarButton } from "../../../ui/components/editor_command_bar/bar_parts.slint";
+import { FooterButton, TextLink } from "../../../ui/components/parameters_panel/parts.slint";
+import { DetailHeaderView } from "../../../ui/components/detail_header.slint";
+import { DetailActions } from "../../../ui/components/detail_header_actions.slint";
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { EditorStatusStrip } from "../../../ui/components/editor_status_strip.slint";
+import { OptimizeTab } from "../../../ui/components/editor_inspector/optimize_tab.slint";
+import { EditorModel } from "../../../ui/models/editor.slint";
+import { StepsMirrorPanel } from "../../../ui/components/editor_tier_table/steps_mirror_panel.slint";
+import { SolveGroup } from "../../../ui/components/editor_command_bar/edit_groups.slint";
+import { CompactButton, CompactIcon } from "../../../ui/components/compact_controls.slint";
+import { CriticalAngleBar } from "@pleochroma-kit/components/kit/critical_angle_bar.slint";
+import { PreferenceSwitch } from "../../../ui/components/preferences_dialog.slint";
+import { OptimizerComparePane } from "../../../ui/components/optimizer_compare_pane.slint";
+import { CandidateRow } from "../../../ui/components/retarget_dialog/parts.slint";
+import { RetargetCandidateItem } from "../../../ui/models/retarget.slint";
+
+// The two small buttons on a row that takes clicks of its own.
+export component CompactControlsUnit inherits Window {
+    in property <bool> usable: true;
+    callback pressed(string);
+    callback row_clicked();
+
+    width: 300px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    row := TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.row_clicked(); }
+    }
+    button := CompactButton {
+        x: 10px;
+        y: 10px;
+        width: 60px;
+        text: "Up";
+        hint: "Move this tier up.";
+        reason: "This tier is the first.";
+        enabled: root.usable;
+        clicked => { root.pressed("button"); }
+    }
+    icon := CompactIcon {
+        x: 100px;
+        y: 10px;
+        icon: @image-url("../../../ui/icons/close.svg");
+        hint: "Remove this tier";
+        reason: "This tier is the first.";
+        enabled: root.usable;
+        clicked => { root.pressed("icon"); }
+    }
+}
+
+// The Optimize comparison pane as the editor viewport mounts it.
+export component OptimizerComparePaneUnit inherits Window {
+    width: 900px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    in property <length> pane_width: root.width;
+    in property <length> pane_height: root.height;
+
+    OptimizerComparePane {
+        width: root.pane_width;
+        height: root.pane_height;
+    }
+}
+
+// One candidate of the Retarget search, as its list shows it.
+export component CandidateRowUnit inherits Window {
+    in property <RetargetCandidateItem> item;
+
+    width: 320px;
+    height: 70px;
+    default-font-family: "FixedTestFont";
+
+    CandidateRow {
+        width: 100%;
+        item: root.item;
+    }
+}
+
+// The critical-angle margin bar with a mark below it that shows how high the bar is.
+export component CriticalAngleBarUnit inherits Window {
+    in property <string> margin_text;
+    in property <int> level: -1;
+    in property <bool> is_estimate;
+
+    width: 300px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        alignment: start;
+        bar := CriticalAngleBar {
+            margin_text: root.margin_text;
+            level: root.level;
+            is_estimate: root.is_estimate;
+        }
+        below := Rectangle { height: 10px; }
+    }
+}
+
+// The Steps / Mirror panel alone.
+export component StepsMirrorPanelUnit inherits Window {
+    in-out property <bool> keep_linked;
+    in property <int> cursor;
+
+    width: 1600px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    StepsMirrorPanel {
+        keep_linked <=> root.keep_linked;
+        keyboard_focus_index: root.cursor;
+    }
+}
+
+// The Optimize tab, with a control after it that can take the keyboard.
+export component OptimizeTabUnit inherits Window {
+    in property <bool> unlocked: true;
+
+    width: 420px;
+    height: 1400px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        tab := OptimizeTab {
+            unlocked: root.unlocked;
+            lively_weight <=> EditorModel.optimize_weight_lively;
+        }
+        KitButton { text: "Next"; hint: "The next stop."; }
+    }
+}
+
+// The status strip of the Design place, at the bottom edge so its Details popup has room.
+export component EditorStatusStripUnit inherits Window {
+    width: 1600px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    strip := EditorStatusStrip { y: root.height - self.height; width: 100%; window_height: 900px; }
+}
+
+// The header over the picture, on a surface that reports the keys no control took.
+export component DetailHeaderUnit inherits Window {
+    in property <length> unit_width: 1600px;
+    in property <length> unit_height: 300px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    in property <bool> compact: false;
+    in-out property <bool> user_collapsed <=> header.user_collapsed;
+    callback base_key(string);
+
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            root.base_key(event.text);
+            return reject;
+        }
+        VerticalLayout {
+            alignment: start;
+            header := DetailHeaderView {
+                compact: root.compact;
+                window_width: root.width;
+                window_height: 1080px;
+            }
+        }
+    }
+    KeyboardWatch { at_rest: base.has-focus; }
+}
+
+// The header's icon actions for a design of a remote library.
+export component DetailActionsUnit inherits Window {
+    callback export_asc();
+    callback export_gcs();
+
+    width: 600px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    DetailActions {
+        x: 500px;
+        y: 10px;
+        detail: { id: 5, title: "Remote Design", url: "https://example.com/5", is_local: false };
+        export_asc => { root.export_asc(); }
+        export_gcs => { root.export_gcs(); }
+    }
+}
+
+// Three buttons of the command bar: a plain one, one with a menu's chevron and a filled one that
+// can carry a warning.
+export component BarButtonUnit inherits Window {
+    in property <string> warning;
+    in property <string> third_reason;
+    in property <bool> third_enabled: true;
+    in property <bool> third_filled: true;
+    in property <string> first_hint;
+    in property <string> first_reason;
+    in property <bool> first_enabled: true;
+    callback first_pressed();
+    callback second_pressed();
+
+    width: 1000px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+
+    first := BarButton {
+        x: 0px;
+        y: 0px;
+        text: "Undo";
+        hint: root.first_hint;
+        reason: root.first_reason;
+        enabled: root.first_enabled;
+        clicked => { root.first_pressed(); }
+    }
+    second := BarButton {
+        x: 400px;
+        y: 0px;
+        text: "Tilt Batch...";
+        label: "Tilt Batch...";
+        hint: "Works the curves out.";
+        chevron: true;
+        clicked => { root.second_pressed(); }
+    }
+    third := BarButton {
+        x: 700px;
+        y: 0px;
+        text: "File";
+        chevron: true;
+        filled: root.third_filled;
+        hint: "File: open and save.";
+        warning: root.warning;
+        enabled: root.third_enabled;
+        reason: root.third_reason;
+    }
+}
+
+// The whole command bar, with a control below it that takes a press outside its menus.
+export component EditorCommandBarUnit inherits Window {
+    in property <length> available: 1300px;
+    callback picture_pressed();
+
+    width: 1400px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    bar := EditorCommandBar {
+        x: 12px;
+        y: 12px;
+        available: root.available;
+        width: max(root.available, self.min-width);
+    }
+    KitButton {
+        x: 12px;
+        y: 340px;
+        text: "Picture";
+        hint: "The picture below the bar.";
+        clicked => { root.picture_pressed(); }
+    }
+}
+
+// The Solve button and Deep Solve alone.
+export component SolveGroupUnit inherits Window {
+    width: 600px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+    SolveGroup {}
+}
+
+// The inspector's tab bar alone.
+export component InspectorTabPillsUnit inherits Window {
+    in property <bool> concave_loaded;
+    width: 900px;
+    height: 40px;
+    default-font-family: "FixedTestFont";
+    pills := InspectorTabPills { width: 100%; concave_loaded: root.concave_loaded; }
+}
+
+// The tier table's toolbar alone.
+export component TierTableToolbarUnit inherits Window {
+    width: 1200px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+    bar := TierTableToolbar {
+        width: 100%;
+    }
+}
+
+// The New Design dialog's template gallery alone.
+export component TemplateGalleryUnit inherits Window {
+    width: 700px;
+    height: 620px;
+    default-font-family: "FixedTestFont";
+    gallery := TemplateGallery { width: 100%; }
+}
+
+export component MessageStackUnit inherits Window {
+    width: 600px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    stack := MessageStack {
+        cap_width: 460px;
+    }
+}
+
+export component LiveTextUnit inherits Window {
+    in property <string> message;
+    in property <bool> urgent;
+
+    width: 300px;
+    height: 80px;
+    default-font-family: "FixedTestFont";
+
+    state_line := LiveText {
+        text: root.message;
+        urgent: root.urgent;
+    }
+}
+
+export component WrapTextUnit inherits Window {
+    in property <bool> live;
+    in property <bool> urgent;
+
+    width: 300px;
+    height: 80px;
+    default-font-family: "FixedTestFont";
+
+    note := WrapText {
+        text: "Status";
+        live: root.live;
+        urgent: root.urgent;
+    }
+}
+
+// One switch of the Preferences alone.
+export component PreferenceSwitchUnit inherits Window {
+    width: 520px;
+    height: 80px;
+    default-font-family: "FixedTestFont";
+    in property <bool> enabled: true;
+    in property <string> reason;
+    callback toggled();
+
+    PreferenceSwitch {
+        width: 100%;
+        title: "Unit Switch";
+        detail: "Detail.";
+        hint: "Hint.";
+        enabled: root.enabled;
+        reason: root.reason;
+        toggled => { root.toggled(); }
+    }
+}
+
+export component ToggleRowUnit inherits Window {
+    width: 300px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+    in property <bool> on: true;
+    in property <string> reason;
+    in property <string> note;
+    in property <bool> checked;
+    callback toggled();
+
+    row := ToggleRow {
+        text: "Include Subfolders";
+        hint: "Also read the folders inside.";
+        reason: root.reason;
+        note: root.note;
+        checked: root.checked;
+        enabled: root.on;
+        toggled => { root.toggled(); }
+    }
+}
+
+// The chip of a hidden library batch, mounted as the status strip mounts it.
+export component LibraryBatchChipUnit inherits Window {
+    in property <bool> narrow;
+
+    width: 700px;
+    height: 40px;
+    default-font-family: "FixedTestFont";
+    if LibraryBatchModel.chip_visible: LibraryBatchChip {
+        x: 0px;
+        y: 0px;
+        narrow: root.narrow;
+    }
+}
+
+// The places switch of the design header, with what it chooses.
+export component PlacesUnit inherits Window {
+    in-out property <int> active_tab;
+    in property <bool> compact;
+    callback changed_to(int);
+
+    width: 700px;
+    height: 40px;
+    default-font-family: "FixedTestFont";
+    PlacesSegment {
+        x: 0px;
+        y: 0px;
+        active_tab <=> root.active_tab;
+        compact: root.compact;
+        active_tab_changed => { root.changed_to(root.active_tab); }
+    }
+}
+
+// A button bound to a command the way the command bar binds one.
+export component CommandGateUnit inherits Window {
+    width: 300px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+    KitButton {
+        text: "Undo";
+        enabled: CommandModel.can("edit.undo");
+        reason: CommandModel.why_not("edit.undo");
+    }
+}
+
+export component ActionButtonUnit inherits Window {
+    width: 300px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+    in property <bool> primary;
+    in property <bool> on: true;
+    in property <string> reader_label;
+    in property <string> hint;
+    in property <string> reason;
+    callback clicked();
+    button := ActionButton {
+        text: "Run";
+        width: 100px;
+        height: 30px;
+        primary: root.primary;
+        enabled: root.on;
+        reader_label: root.reader_label;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SegmentPillUnit inherits Window {
+    width: 300px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+    in property <string> reader_label;
+    SegmentPill {
+        width: 100px;
+        text: "\u{b1}1";
+        reader_label: root.reader_label;
+    }
+}
+
+export component SweepModePillsUnit inherits Window {
+    width: 300px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+    SweepModePills {}
+}
+
+// A chip and a plain button that are given the same longer spoken name.
+export component ChipToggleUnit inherits Window {
+    width: 900px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+    in property <string> reader_label;
+    in property <bool> active;
+    callback toggled();
+    callback clicked();
+
+    chip := ChipToggle {
+        x: 0px;
+        y: 0px;
+        width: 200px;
+        text: "Usable";
+        hint: "Flips it.";
+        active: root.active;
+        reader_label: root.reader_label;
+        toggled => { root.toggled(); }
+    }
+    plain := ActionButton {
+        x: 400px;
+        y: 0px;
+        width: 200px;
+        text: "Rename";
+        hint: "Renames it.";
+        reader_label: root.reader_label;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The segmented choice with a text field after it.
+export component ChoiceSegUnit inherits Window {
+    width: 500px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+    in property <[string]> labels: ["Vertex", "Scale", "Depth"];
+    in property <[string]> segment_hints;
+    in property <[string]> segment_reasons;
+    in property <[string]> reader_labels;
+    in property <int> picked;
+    in property <bool> on: true;
+    in property <string> reason;
+    callback selected(int);
+
+    VerticalLayout {
+        seg := ChoiceSeg {
+            labels: root.labels;
+            segment_hints: root.segment_hints;
+            segment_reasons: root.segment_reasons;
+            reader_labels: root.reader_labels;
+            picked: root.picked;
+            enabled: root.on;
+            group_label: "Meets";
+            hint: "What the tier meets.";
+            reason: root.reason;
+            selected(i) => { root.selected(i); }
+        }
+        LineEdit { accessible-label: "Value"; }
+    }
+}
+
+// The Paths view with a control after it that can take the keyboard.
+export component PathsViewUnit inherits Window {
+    width: 560px;
+    height: 1400px;
+    default-font-family: "FixedTestFont";
+    VerticalLayout {
+        view := PathsView { width: 100%; }
+        KitButton { text: "Next"; hint: "The next stop."; }
+    }
+}
+
+// The action row of a path's card, under a refusal or without one, in either interface.
+export component PathActionsUnit inherits Window {
+    in property <string> refusal;
+    in property <bool> advanced: true;
+    callback preview();
+    callback compare();
+    callback apply();
+    callback save_as_variant();
+    callback keep_as_trial();
+    callback explore_further();
+    callback dismiss();
+
+    width: 480px;
+    height: 360px;
+    default-font-family: "FixedTestFont";
+
+    actions := PathActions {
+        x: 20px;
+        y: 20px;
+        width: 440px;
+        title: "Culet facets";
+        refusal: root.refusal;
+        advanced: root.advanced;
+        preview => { root.preview(); }
+        compare => { root.compare(); }
+        apply => { root.apply(); }
+        save_as_variant => { root.save_as_variant(); }
+        keep_as_trial => { root.keep_as_trial(); }
+        explore_further => { root.explore_further(); }
+        dismiss => { root.dismiss(); }
+    }
+}
+
+// One card of a path, stacked or in its row form, in either interface.
+export component PathCardUnit inherits Window {
+    in property <PathsCard> d: { title: "Culet facets" };
+    in property <PathsPictures> pictures;
+    in property <bool> is_base;
+    in property <bool> previewed;
+    in property <bool> preview_shown;
+    in property <bool> row_form;
+    in property <bool> advanced: true;
+    in property <length> card_w: root.row_form ? 600px : 340px;
+    in property <length> card_h: 540px;
+    in property <string> hover_label;
+    callback more();
+
+    width: 640px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+
+    card := PathCard {
+        x: 0px;
+        y: 0px;
+        d: root.d;
+        pictures: root.pictures;
+        is_base: root.is_base;
+        previewed: root.previewed;
+        preview_shown: root.preview_shown;
+        row_form: root.row_form;
+        advanced: root.advanced;
+        card_w: root.card_w;
+        card_h: root.card_h;
+        hover_label: root.hover_label;
+        more => { root.more(); }
+    }
+}
+
+// The two looks of the panel footer's button, side by side.
+export component FooterButtonUnit inherits Window {
+    callback plain_pressed();
+    callback destructive_pressed();
+
+    width: 400px;
+    height: 80px;
+    default-font-family: "FixedTestFont";
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 10px;
+        alignment: start;
+        FooterButton {
+            width: 120px;
+            text: "Cancel";
+            hint: "Keep the settings.";
+            clicked => { root.plain_pressed(); }
+        }
+        FooterButton {
+            width: 120px;
+            kind: 2;
+            text: "Confirm";
+            hint: "Reset the tab.";
+            clicked => { root.destructive_pressed(); }
+        }
+    }
+}
+
+// One text link on its own.
+export component TextLinkUnit inherits Window {
+    in property <string> label;
+    in property <string> reason;
+    in property <bool> link_enabled: true;
+    callback pressed();
+
+    width: 400px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        padding: 10px;
+        alignment: start;
+        HorizontalLayout {
+            alignment: start;
+            TextLink {
+                text: "Reset to 100 %";
+                hint: "Put the value back.";
+                label: root.label;
+                reason: root.reason;
+                enabled: root.link_enabled;
+                clicked => { root.pressed(); }
+            }
+        }
+    }
+}

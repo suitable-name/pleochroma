@@ -2,9 +2,10 @@ import { ComboBox, Slider } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { TipBox, FieldCaption } from "../tip_box.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // Crystal classification (crystal system, optical character, biaxial n-beta minus n-alpha) and
-// the optics-validity and built-in-name warnings. `selected_crystal_system_idx`,
+// the optics-validity and name warnings. `selected_crystal_system_idx`,
 // `selected_optical_character_idx` and `biaxial_delta_beta_alpha_val` are two-way bound to
 // `MaterialEditorDialog`'s properties of the same names. The others are owned there (`can_save`
 // needs `optics_valid` too) and passed in read-only.
@@ -17,22 +18,23 @@ export component MaterialCrystalClassification inherits VerticalLayout {
 
     // Physics color mode: the host fixes crystal system and optical character (greyed out).
     in property <bool> locked_by_host: false;
-    in-out property <int> selected_crystal_system_idx: 0;
+    in-out property <int> selected_crystal_system_idx: 7;
     in-out property <int> selected_optical_character_idx: 0;
     in-out property <float> biaxial_delta_beta_alpha_val: 0.0;
     in property <float> biref_val: 0.000;
     in property <bool> is_biaxial: false;
     in property <bool> optics_valid: true;
     in property <string> optics_validation_message: "";
-    in property <bool> name_collides_with_builtin: false;
-    in property <string> mat_name: "";
+    // Why the typed name cannot be saved, "" when it can.
+    in property <string> name_problem: "";
 
     // The crystal system and optical character mirror `CrystalSystem` and `OpticalCharacter`
     // (`pleochroma::optics::materials`). The index-to-enum mapping of these combos is in
-    // `gui::optics::crystal_optics`. Defaults (0, 0) are Cubic and Isotropic, the same as
-    // `GemMaterial::new_custom` infers for the dialog's default birefringence of 0.000.
+    // `gui::optics::crystal_optics`. Index 7 keeps the crystal system absent, independent
+    // of the optical character and the rendering fallback.
     property <[string]> crystal_system_options: [
-        "Cubic", "Tetragonal", "Hexagonal", "Trigonal", "Orthorhombic", "Monoclinic", "Triclinic"
+        "Cubic", "Tetragonal", "Hexagonal", "Trigonal", "Orthorhombic", "Monoclinic", "Triclinic",
+        "Not recorded"
     ];
     // Index 3/4 (Biaxial +/-) must stay last: `is_biaxial` reads the index range, and
     // `OPTICAL_CHARACTERS` in `gui::optics::crystal_optics` lists the same five in this order.
@@ -93,13 +95,13 @@ export component MaterialCrystalClassification inherits VerticalLayout {
             alignment: space-between;
             Rectangle {
                 height: biaxial_caption.preferred-height;
-                Tooltip { text: @markdown("For a biaxial stone: how far the middle refractive index sits above the lowest one. It can be anything from 0 up to the birefringence."); }
+                Tooltip { TooltipText { text: @markdown("For a biaxial stone: how far the middle refractive index sits above the lowest one. It must be above 0 and at most the birefringence."); } }
                 biaxial_caption := Text { text: "Biaxial n\u{03b2} \u{2212} n\u{03b1}:"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
             }
             Text { text: "" + Math.round(root.biaxial_delta_beta_alpha_val * 10000.0) / 10000.0; font-size: 11px; font-weight: 700; color: Theme.accent-purple; }
         }
         TipBox {
-            hint: "From 0 up to the birefringence.";
+            hint: "It must be above 0 and at most the birefringence.";
             Slider {
                 minimum: 0.0;
                 maximum: Math.max(root.biref_val, 0.0001);
@@ -120,9 +122,9 @@ export component MaterialCrystalClassification inherits VerticalLayout {
         wrap: word-wrap;
     }
 
-    // Warns about a built-in name before Save is tried; the same condition disables Save
+    // Warns about a refused name before Save is tried; the same condition disables Save
     // (`can_save`).
-    if root.name_collides_with_builtin: HorizontalLayout {
+    if root.name_problem != "": HorizontalLayout {
         spacing: 4px;
         Image {
             source: @image-url("../../icons/warning.svg");
@@ -132,7 +134,7 @@ export component MaterialCrystalClassification inherits VerticalLayout {
             vertical-alignment: top;
         }
         Text {
-            text: "\"" + root.mat_name + "\" is a built-in material name and cannot be used for a custom one.";
+            text: root.name_problem;
             font-size: 9px;
             font-weight: 600;
             color: Theme.accent-ruby;

@@ -16,7 +16,11 @@ use crate::{
     optics::raytracer::LightingPreset,
     renderer::{
         frame_scene::FrameScene,
-        gpu::{GpuContext, event_wavefront::EventWavefrontRenderer},
+        gpu::{
+            GpuContext,
+            event_wavefront::EventWavefrontRenderer,
+            self_check_error::{SelfCheck, SelfCheckError},
+        },
     },
 };
 
@@ -40,13 +44,12 @@ const TOTAL_SAMPLES: u32 = BATCHES * SAMPLES_PER_BATCH;
 /// Only 32 GPU accumulation calls are needed per material; each call traces 16
 /// samples together using the production event-wavefront renderer.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics with the material and batch if GPU rendering fails.
-#[must_use]
+/// A [`SelfCheckError`] naming the material and batch when GPU rendering fails.
 pub fn run_event_wavefront_cpu_comparisons(
     ctx: &GpuContext,
-) -> Vec<(String, ImageComparisonResult)> {
+) -> SelfCheck<Vec<(String, ImageComparisonResult)>> {
     let camera = test_camera();
     let planes = round_brilliant_planes();
     let environment = LightingPreset::Daylight.studio(1.0, 0.4, 0.35);
@@ -91,9 +94,11 @@ pub fn run_event_wavefront_cpu_comparisons(
             // CPU: [0, 512); GPU: [512, 1024), with non-overlapping GPU batches.
             let offset = TOTAL_SAMPLES + batch * SAMPLES_PER_BATCH;
             pollster::block_on(renderer.accumulate(&scene, offset, SAMPLES_PER_BATCH, &mut sums))
-                .unwrap_or_else(|error| {
-                    panic!("event-wavefront CPU comparison {label}, batch {batch}: {error}")
-                });
+                .map_err(|error| {
+                    SelfCheckError::new(format!(
+                        "estimator_check::run_event_wavefront_cpu_comparisons: {label}, batch {batch}: {error}"
+                    ))
+                })?;
             // accumulate adds sample SUMS, not means.
             gpu_batch_major.extend(sums.into_iter().map(|sum| sum / SAMPLES_PER_BATCH as f32));
         }
@@ -113,7 +118,7 @@ pub fn run_event_wavefront_cpu_comparisons(
             ));
         }
     }
-    results
+    Ok(results)
 }
 
 fn batch_means(pixel_major_samples: &[Vec3], samples_per_batch: u32) -> Vec<Vec3> {

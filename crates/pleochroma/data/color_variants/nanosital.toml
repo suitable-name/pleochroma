@@ -182,14 +182,16 @@ fit_record = "docs/chromophores/calibration-records.md#nanosital"
     { center_nm = 472.0, width_nm = 106.165, peak = 0.2, shape = "energy" },
     { center_nm = 484.0, width_nm = 106.165, peak = 0.16, shape = "energy" },
     { center_nm = 590.0, width_nm = 127.398, peak = 0.12, shape = "energy" },
-    { center_nm = 368.45, width_nm = 1273.983, peak = 2.4, shape = "energy" },
+    # Unreviewed UV edge. No spectrum: GIA prints the spectrum as a figure without coefficients; the edge strength is the cubic zirconia Pr row's.
+    { center_nm = 368.45, width_nm = 1273.983, peak = 2.4, shape = "energy", stand_in = true },
   ]
   e_ray = [
     { center_nm = 445.0, width_nm = 106.165, peak = 0.3, shape = "energy" },
     { center_nm = 472.0, width_nm = 106.165, peak = 0.2, shape = "energy" },
     { center_nm = 484.0, width_nm = 106.165, peak = 0.16, shape = "energy" },
     { center_nm = 590.0, width_nm = 127.398, peak = 0.12, shape = "energy" },
-    { center_nm = 368.45, width_nm = 1273.983, peak = 2.4, shape = "energy" },
+    # Unreviewed UV edge. No spectrum: GIA prints the spectrum as a figure without coefficients; the edge strength is the cubic zirconia Pr row's.
+    { center_nm = 368.45, width_nm = 1273.983, peak = 2.4, shape = "energy", stand_in = true },
   ]
 
 # Nanosital, Colorless: the base glass without a colorant.

@@ -1,11 +1,11 @@
-//! The Stone tab's Abraded Edges group: the conversion between its two controls (Width and
-//! Wear, `RenderEffectsModel`) and the design's [`EdgeAbrasionEffects`].
+//! The Stone tab's Abraded Edges group: the conversion between its two controls (the sliders
+//! Abraded Edges and Edge Wear, `RenderEffectsModel`) and the design's [`EdgeAbrasionEffects`].
 //!
 //! The rim polish boost (`halo_rq_nm`) has no control; it stays whatever the design holds.
 
-use super::inclusion_effects::{keep_or, narrow};
 use crate::{MainWindow, RenderEffectsModel};
 use pleochroma_cut_core::EdgeAbrasionEffects;
+use pleochroma_editor::structure_card::{keep_or, narrow};
 use slint::ComponentHandle;
 
 /// The wear a band starts with when its width is first raised from nothing: a worn band needs
@@ -21,7 +21,7 @@ pub(in crate::gui) struct EdgeControls {
 
 /// The controls that show `effects`.
 #[must_use]
-pub(in crate::gui) const fn controls_for(effects: &EdgeAbrasionEffects) -> EdgeControls {
+pub(in crate::gui) fn controls_for(effects: &EdgeAbrasionEffects) -> EdgeControls {
     EdgeControls {
         width: narrow(effects.width),
         wear: narrow(effects.alpha),

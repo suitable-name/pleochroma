@@ -49,6 +49,7 @@ pub fn wire(window: &AppWindow, state: &Shared) {
 
 /// Pushes the tab from the state.
 pub fn push(window: &AppWindow, state: &AppState) {
+    toast::dismiss_stale_undo(window, state);
     let model = window.global::<TiersModel>();
     model.set_can_undo(can_undo(state));
     model.set_can_redo(can_redo(state));
@@ -146,6 +147,11 @@ pub(super) fn finish(window: &AppWindow, state: &Shared, moved: bool) {
 /// ([`EditRefusal::NeedsConfirmation`]) is left to the caller.
 pub(super) fn announce(window: &AppWindow, outcome: &EditOutcome) {
     match outcome {
+        Ok(Edited {
+            notice: Some(text),
+            removal_undo: Some(action),
+            ..
+        }) => toast::show_removal(window, text, action.clone()),
         Ok(Edited {
             notice: Some(text), ..
         })

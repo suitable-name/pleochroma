@@ -2,19 +2,30 @@
 //!
 //! The desktop's builder is private (`apps/pleochroma-cut/src/bridge/render_thread`),
 //! so [`desktop_recipe`] reproduces it with the same public `pleochroma` calls in the
-//! same order: `resolve_material_with_override` (falling back to diamond, which the
+//! same order: the explicit material or `find_material` (falling back to diamond, which the
 //! desktop's suspension flag makes unreachable), the `StoneWidthCache` adapter's
 //! `needs_model_width`-gated width measurement, `GirdleFinishCache`'s `girdle_facet_finishes`,
-//! `Camera::new(yaw, pitch, distance, 42.0)` and the environment formula.
+//! `Camera::new(yaw, pitch, distance, 42.0)`, the environment formula and the turn of that
+//! environment for the camera (`EnvironmentSource::for_viewer`).
+//!
+//! The child modules hold the custom material specs (`custom_materials`), the environment
+//! and lighting (`lighting`), and the scene errors and material resolution (`resolution`).
 
 use super::*;
 use pleochroma::{
-    geometry::cuts::StandardGemCuts,
+    geometry::{cuts::StandardGemCuts, girdle::girdle_facet_finishes},
     optics::raytracer::build_plane_soa,
-    render_setup::{MaterialOverrides, apply_material_overrides, needs_model_width},
-    renderer::cpu_frame::trace_pixels_interleaved,
+    render_setup::{
+        MaterialOverrides, apply_material_overrides, find_material, measure_model_width, needs_model_width,
+    },
+    renderer::{cpu_frame::trace_pixels_interleaved, frame_scene::FrameScene},
 };
 use pleochroma_cut_core::MaterialSelection;
+use pleochroma_editor::material_lookup::{EditorMaterialLookup, resolve_stone_material};
+
+mod custom_materials;
+mod lighting;
+mod resolution;
 
 /// One desktop settings combination, in the desktop's own types.
 struct DesktopSettings {
@@ -43,24 +54,23 @@ struct DesktopScene {
 
 /// The desktop render loop's scene assembly for `s`, step for step.
 fn desktop_recipe(s: &DesktopSettings, planes: &[GpuFacetPlane]) -> DesktopScene {
-    let materials = GemMaterial::all_materials();
     // `inspector::sync_viewport_material_link`.
     let material_override = s.linked_selection.as_ref().and_then(|selection| {
-        traced_gem_material_at_width(
-            s.material_name,
-            selection,
+        let named = MaterialSelection {
+            name: Some(s.material_name.to_owned()),
+            ..selection.clone()
+        };
+        resolve_stone_material(
+            &named,
+            f64::NAN,
             &EditorMaterialLookup::new(&s.custom_materials),
-            f64::from(s.overrides.stone_width_mm),
         )
+        .ok()
+        .map(|material| material.rendered(f64::from(s.overrides.stone_width_mm)))
     });
-    // `context::materials::resolve_material_and_quality`.
-    let material = resolve_material_with_override(
-        &materials,
-        &s.custom_materials,
-        material_override.as_ref(),
-        s.material_name,
-    )
-    .unwrap_or_else(GemMaterial::diamond);
+    let material = material_override
+        .or_else(|| find_material(&s.custom_materials, s.material_name).cloned())
+        .unwrap_or_else(GemMaterial::diamond);
     let model_width = if needs_model_width(&material) {
         measure_model_width(planes)
     } else {
@@ -73,7 +83,8 @@ fn desktop_recipe(s: &DesktopSettings, planes: &[GpuFacetPlane]) -> DesktopScene
     } else {
         Vec::new()
     };
-    let camera = Camera::new(s.yaw, s.pitch, s.distance, 42.0);
+    let camera =
+        Camera::new(s.yaw, s.pitch, s.distance, 42.0).expect("the test scene's camera is valid");
     // The desktop renders at the metered exposure (`RenderContext::effective_exposure`).
     let exposure = pleochroma::optics::raytracer::metered_exposure(
         s.exposure,
@@ -84,7 +95,8 @@ fn desktop_recipe(s: &DesktopSettings, planes: &[GpuFacetPlane]) -> DesktopScene
     let environment = s
         .preset
         .studio(exposure, s.light_yaw, s.light_pitch)
-        .with_backdrop(s.backdrop.resolve(s.preset, s.light_yaw, s.light_pitch));
+        .with_backdrop(s.backdrop.resolve(s.preset, s.light_yaw, s.light_pitch))
+        .for_viewer(camera.forward);
     DesktopScene {
         material,
         finishes,
@@ -103,7 +115,6 @@ fn web_spec(s: &DesktopSettings, planes: &[GpuFacetPlane], custom: Vec<GemMateri
             FinishSpec::AllPolished
         },
         material: MaterialSpec {
-            name: s.material_name.to_string(),
             custom_materials: custom,
             linked_design: s
                 .linked_selection
@@ -116,7 +127,7 @@ fn web_spec(s: &DesktopSettings, planes: &[GpuFacetPlane], custom: Vec<GemMateri
                 stone_width_mm: s.overrides.stone_width_mm,
                 c_axis_second: s.overrides.alpha_axis_override.map(<[f32; 3]>::from),
             },
-            custom_material_inclusions: Vec::new(),
+            ..MaterialSpec::catalogue(s.material_name.to_string())
         },
         camera: CameraSpec {
             yaw: s.yaw,
@@ -159,7 +170,11 @@ fn assert_environment_eq(a: EnvironmentSource<'_>, b: EnvironmentSource<'_>) {
                 light_yaw: ya,
                 light_pitch: qa,
                 backdrop: ba,
-                ..
+                surface_glare: ga,
+                head_shadow_deg: ha,
+                sky_axis: xa,
+                tray_shadow: sa,
+                tray_mirror: ma,
             },
             EnvironmentSource::Studio {
                 preset: pb,
@@ -167,15 +182,22 @@ fn assert_environment_eq(a: EnvironmentSource<'_>, b: EnvironmentSource<'_>) {
                 light_yaw: yb,
                 light_pitch: qb,
                 backdrop: bb,
-                ..
+                surface_glare: gb,
+                head_shadow_deg: hb,
+                sky_axis: xb,
+                tray_shadow: sb,
+                tray_mirror: mb,
             },
         ) => {
             assert_eq!(pa, pb, "preset");
             assert_eq!(
-                [ea, ya, qa, ba].map(f32::to_bits),
-                [eb, yb, qb, bb].map(f32::to_bits),
-                "exposure / light yaw / light pitch / backdrop"
+                [ea, ya, qa, ba, ga, ha].map(f32::to_bits),
+                [eb, yb, qb, bb, gb, hb].map(f32::to_bits),
+                "exposure / light yaw / light pitch / backdrop / glare / head shadow"
             );
+            assert_eq!(vec_bits(xa), vec_bits(xb), "sky axis");
+            assert_eq!(sa.is_some(), sb.is_some(), "tray shadow");
+            assert!(ma == mb, "tray mirror");
         }
         (
             EnvironmentSource::HdrMap {
@@ -200,6 +222,7 @@ fn assert_environment_eq(a: EnvironmentSource<'_>, b: EnvironmentSource<'_>) {
 fn trace_bits(scene: &FrameScene<'_>) -> Vec<[u32; 3]> {
     let soa = build_plane_soa(scene.planes);
     trace_pixels_interleaved(scene, &soa, 0, 1, 0, 2)
+        .expect("a valid frame")
         .into_iter()
         .map(vec_bits)
         .collect()
@@ -347,324 +370,60 @@ fn a_custom_material_wins_over_the_catalogue_like_the_desktop() {
     );
 }
 
-#[test]
-fn a_custom_material_spec_keeps_its_snapshots_body_color() {
-    let snapshot = CustomMaterialSnapshot::new(1.74, 0.024, 0.0, None, "Cubic", "Isotropic")
-        .with_absorption_rgb(Some([0.25, 0.5, 1.5]));
-    let spec = CustomMaterialSpec::from_snapshot("Garnet 1.74", &snapshot);
-    assert_eq!(spec.absorption_rgb, Some([0.25, 0.5, 1.5]));
-    let colored = spec.try_to_gem_material().expect("a usable snapshot");
-    let expected = GemMaterial::new_custom("Garnet 1.74", 1.74, 0.024, 0.0, [0.25, 0.5, 1.5]);
-    assert_eq!(colored.absorption, expected.absorption);
-    let clear = CustomMaterialSpec {
-        absorption_rgb: None,
-        ..spec
+/// Diamond with a camera 40 degrees from table up, under `preset`.
+fn tilted_settings(preset: LightingPreset) -> DesktopSettings {
+    DesktopSettings {
+        material_name: "Diamond",
+        custom_materials: Vec::new(),
+        linked_selection: None,
+        overrides: no_overrides(),
+        girdle_frosted: false,
+        yaw: 0.6,
+        pitch: std::f32::consts::FRAC_PI_2 - 40.0_f32.to_radians(),
+        distance: 4.2,
+        preset,
+        exposure: 1.0,
+        light_yaw: 0.4,
+        light_pitch: 0.35,
+        backdrop: Backdrop::AsLit,
     }
-    .try_to_gem_material()
-    .expect("a usable snapshot");
-    assert_ne!(colored.absorption, clear.absorption);
 }
 
+/// A tilted camera under the two lightings that stay with the viewer. Fails if the
+/// web scene and the desktop recipe turn their light differently.
 #[test]
-fn a_custom_material_spec_keeps_a_biaxial_snapshots_crystal_optics() {
-    use pleochroma::optics::materials::{CrystalSystem, OpticalCharacter};
+fn a_tilted_frame_under_a_viewer_lighting_matches_the_desktop() {
+    check_parity(&tilted_settings(LightingPreset::IsoHemisphere), Vec::new());
+    check_parity(&tilted_settings(LightingPreset::Aset), Vec::new());
+}
 
-    let snapshot =
-        CustomMaterialSnapshot::new(1.70, 0.02, 0.009, None, "Orthorhombic", "BiaxialPositive")
-            .with_biaxial_delta(Some(0.004));
-    let spec = CustomMaterialSpec::from_snapshot("Biaxial", &snapshot);
-    assert_eq!(spec.crystal_system, "Orthorhombic");
-    assert_eq!(spec.optical_character, "BiaxialPositive");
-    assert_eq!(spec.biaxial_delta_beta_alpha, Some(0.004));
-
-    // The three fields come back out of the spec's own snapshot ...
-    let back = spec.to_snapshot();
-    assert_eq!(back.crystal_system, "Orthorhombic");
-    assert_eq!(back.optical_character, "BiaxialPositive");
-    assert_eq!(back.biaxial_delta_beta_alpha, Some(0.004));
-
-    // ... and the material built through the spec has the biaxial optics.
-    let material = spec.try_to_gem_material().expect("a usable snapshot");
-    assert_eq!(material.crystal_system, CrystalSystem::Orthorhombic);
-    assert_eq!(
-        material.optical_character,
-        OpticalCharacter::BiaxialPositive
-    );
-    let delta = material
-        .biaxial_delta_beta_alpha
-        .expect("the biaxial delta is restored");
-    assert!((f64::from(delta) - 0.004).abs() < 1e-6, "{delta}");
-
-    // A spec with empty names and no delta (the shape of an older payload) infers the optics
-    // from the birefringence.
-    let inferred = CustomMaterialSpec {
-        crystal_system: String::new(),
-        optical_character: String::new(),
-        biaxial_delta_beta_alpha: None,
-        ..spec
+/// The control of the comparison. A desktop side that drops the turned axis is
+/// noticed by the field comparison, by name, and by the traced pixels.
+#[test]
+fn the_parity_comparison_notices_a_dropped_axis() {
+    let s = tilted_settings(LightingPreset::IsoHemisphere);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let desktop = desktop_recipe(&s, &planes);
+    let web = OwnedScene::build(&web_spec(&s, &planes, Vec::new()), None).expect("builds");
+    let mut dropped = desktop.environment;
+    if let EnvironmentSource::Studio {
+        ref mut sky_axis, ..
+    } = dropped
+    {
+        *sky_axis = glam::Vec3::Y;
     }
-    .try_to_gem_material()
-    .expect("a usable snapshot");
-    assert_eq!(
-        inferred.optical_character,
-        OpticalCharacter::UniaxialPositive
-    );
-    assert_eq!(inferred.biaxial_delta_beta_alpha, None);
-}
-
-#[test]
-fn a_custom_material_spec_keeps_a_per_ray_color_and_stays_pleochroic() {
-    use pleochroma_formats::native::RayBandsTable;
-
-    let table = RayBandsTable::from_rows(&[[520.0, 40.0, 0.3]], &[[430.0, 40.0, 0.1]], None);
-    let snapshot =
-        CustomMaterialSnapshot::new(1.76, 0.02, -0.008, None, "Trigonal", "UniaxialNegative")
-            .with_absorption_ray_bands(Some(table.clone()));
-    let spec = CustomMaterialSpec::from_snapshot("Pleo", &snapshot);
-    let rows = spec
-        .absorption_ray_bands
-        .as_ref()
-        .expect("the spec carries the rows");
-    assert_eq!(rows.o, table.o);
-    assert_eq!(rows.e, table.e);
-    assert_eq!(rows.beta, None);
-
-    // The material built through the spec colors each direction, like the desktop's.
-    let material = spec.try_to_gem_material().expect("a usable snapshot");
-    assert!(material.absorption.is_pleochroic);
-    assert_eq!(
-        material.absorption,
-        try_gem_material_from_custom_snapshot("Pleo", &snapshot)
-            .expect("a usable snapshot")
-            .absorption
-    );
-
-    // The rows come back out of the spec's own snapshot, and over the wire.
-    assert_eq!(spec.to_snapshot().absorption_ray_bands_per_mm, Some(table));
-    let bytes = postcard::to_allocvec(&spec).expect("encodes");
-    let back: CustomMaterialSpec = postcard::from_bytes(&bytes).expect("decodes");
-    assert_eq!(back, spec);
-
-    // Without the rows the spec is isotropic and its encoding ends in one `None` tag byte.
-    let plain = CustomMaterialSpec {
-        absorption_ray_bands: None,
-        ..spec
+    let web_frame = web.frame_scene();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_environment_eq(web_frame.environment, dropped);
+    }))
+    .expect_err("a dropped axis must not compare equal");
+    let message = refused.downcast_ref::<String>().expect("an assertion text");
+    assert!(message.contains("sky axis"), "{message}");
+    let dropped_frame = FrameScene {
+        environment: dropped,
+        ..web_frame
     };
-    assert!(
-        !plain
-            .try_to_gem_material()
-            .expect("a usable snapshot")
-            .absorption
-            .is_pleochroic
-    );
-    let mut expected = postcard::to_allocvec(&plain).expect("encodes");
-    assert_eq!(expected.pop(), Some(0), "the last byte is the None tag");
-    let shorter = postcard::to_allocvec(&(
-        &plain.name,
-        plain.mean_ri,
-        plain.dispersion_delta,
-        plain.birefringence_delta,
-        plain.absorption_rgb,
-        &plain.color_recipe,
-        &plain.absorption_bands,
-        &plain.crystal_system,
-        &plain.optical_character,
-        plain.biaxial_delta_beta_alpha,
-    ))
-    .expect("encodes");
-    assert_eq!(expected, shorter, "the older fields keep their bytes");
-}
-
-#[test]
-fn an_hdr_scene_shares_the_map_and_needs_it() {
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let map = Arc::new(EnvironmentMap::uniform(8, 4, [0.5, 0.4, 0.3]));
-    let mut spec = SceneSpec {
-        planes: planes_to_data(&planes),
-        finishes: FinishSpec::AllPolished,
-        material: MaterialSpec::catalogue("Diamond"),
-        camera: CameraSpec {
-            yaw: 0.6,
-            pitch: 0.35,
-            distance: 4.2,
-        },
-        lighting: LightingSpec::new(
-            LightingPreset::LightTent,
-            1.0,
-            0.4,
-            0.35,
-            Backdrop::Grey,
-            16.0,
-        ),
-        max_bounces: 4,
-        width: 4,
-        height: 4,
-        hdr_id: Some(7),
-    };
-    assert_eq!(
-        OwnedScene::build(&spec, None).err(),
-        Some(SceneError::MissingHdr { id: 7 })
-    );
-    let scene = OwnedScene::build(&spec, Some(Arc::clone(&map))).expect("builds with its map");
-    assert_environment_eq(
-        scene.frame_scene().environment,
-        EnvironmentSource::hdr(&map),
-    );
-
-    // The map is lit at the spec's plain exposure (a map is its own light: never metered).
-    spec.lighting.exposure = 2.5;
-    let exposed = OwnedScene::build(&spec, Some(Arc::clone(&map))).expect("builds");
-    assert_environment_eq(
-        exposed.frame_scene().environment,
-        EnvironmentSource::hdr_at(&map, 2.5),
-    );
-
-    // A map handed to a studio scene is ignored.
-    spec.hdr_id = None;
-    let studio = OwnedScene::build(&spec, Some(map)).expect("builds");
-    assert_environment_eq(
-        studio.frame_scene().environment,
-        spec.lighting.studio_environment(),
-    );
-}
-
-#[test]
-fn bad_specs_are_errors_not_substitutions() {
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let good = SceneSpec {
-        planes: planes_to_data(&planes),
-        finishes: FinishSpec::AllPolished,
-        material: MaterialSpec::catalogue("Diamond"),
-        camera: CameraSpec {
-            yaw: 0.0,
-            pitch: 0.0,
-            distance: 4.0,
-        },
-        lighting: LightingSpec::new(
-            LightingPreset::LightTent,
-            1.0,
-            0.0,
-            0.0,
-            Backdrop::Grey,
-            16.0,
-        ),
-        max_bounces: 4,
-        width: 4,
-        height: 4,
-        hdr_id: None,
-    };
-    let unknown = SceneSpec {
-        material: MaterialSpec::catalogue("Unobtainium"),
-        ..good.clone()
-    };
-    assert_eq!(
-        OwnedScene::build(&unknown, None).err(),
-        Some(SceneError::UnknownMaterial {
-            name: "Unobtainium".to_string()
-        })
-    );
-    let empty = SceneSpec {
-        planes: Vec::new(),
-        ..good.clone()
-    };
-    assert_eq!(
-        OwnedScene::build(&empty, None).err(),
-        Some(SceneError::NoPlanes)
-    );
-    let zero = SceneSpec {
-        width: 0,
-        ..good.clone()
-    };
-    assert!(matches!(
-        OwnedScene::build(&zero, None),
-        Err(SceneError::BadFrameSize { .. })
-    ));
-    let too_many = SceneSpec {
-        finishes: FinishSpec::PerFacet(vec![true; planes.len() + 1]),
-        ..good
-    };
-    assert!(matches!(
-        OwnedScene::build(&too_many, None),
-        Err(SceneError::TooManyFinishes { .. })
-    ));
-}
-
-/// At the default surface glare (`1.0`) the environment is the unscaled one, and a traced
-/// frame matches it bit for bit.
-#[test]
-fn the_default_surface_glare_is_the_old_scene_bit_for_bit() {
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let spec = SceneSpec {
-        planes: planes_to_data(&planes),
-        finishes: FinishSpec::AllPolished,
-        material: MaterialSpec::catalogue("Diamond"),
-        camera: CameraSpec {
-            yaw: 0.6,
-            pitch: 0.35,
-            distance: 4.2,
-        },
-        lighting: LightingSpec::new(
-            LightingPreset::LightTent,
-            1.0,
-            0.4,
-            0.35,
-            Backdrop::Grey,
-            16.0,
-        ),
-        max_bounces: 6,
-        width: 12,
-        height: 8,
-        hdr_id: None,
-    };
-    assert_eq!(spec.lighting.surface_glare.to_bits(), 1.0f32.to_bits());
-    let new = OwnedScene::build(&spec, None).expect("builds");
-    // The unscaled environment, at the metered exposure the spec renders with.
-    let old_env = LightingPreset::LightTent
-        .studio(spec.lighting.metered_exposure(), 0.4, 0.35)
-        .with_backdrop(Backdrop::Grey.resolve(LightingPreset::LightTent, 0.4, 0.35))
-        .with_head_shadow(16.0);
-    assert_eq!(new.frame_scene().environment.surface_glare(), 1.0);
-    let old_frame = FrameScene {
-        environment: old_env,
-        ..new.frame_scene()
-    };
-    assert_eq!(trace_bits(&new.frame_scene()), trace_bits(&old_frame));
-}
-
-/// A dialled-in glare reaches the built environment, clamped; 0 % differs from the
-/// default; an HDR scene ignores it.
-#[test]
-fn the_surface_glare_reaches_the_environment() {
-    let spec = |glare: f32| {
-        LightingSpec::new(
-            LightingPreset::LightTent,
-            1.0,
-            0.4,
-            0.35,
-            Backdrop::Grey,
-            16.0,
-        )
-        .with_surface_glare(glare)
-    };
-    assert_eq!(spec(0.0).studio_environment().surface_glare(), 0.0);
-    assert_eq!(spec(0.35).studio_environment().surface_glare(), 0.35);
-    assert_eq!(spec(-4.0).studio_environment().surface_glare(), 0.0);
-    assert_eq!(spec(9.0).studio_environment().surface_glare(), 1.0);
-    assert_ne!(
-        spec(0.0).studio_environment().surface_glare(),
-        spec(1.0).studio_environment().surface_glare()
-    );
-    // The head shadow survives the glare call (the desktop's call order).
-    let EnvironmentSource::Studio {
-        surface_glare,
-        head_shadow_deg,
-        ..
-    } = spec(0.5).studio_environment()
-    else {
-        panic!("a studio spec builds a studio environment");
-    };
-    assert_eq!(surface_glare, 0.5);
-    assert_eq!(head_shadow_deg, 16.0);
+    assert_ne!(trace_bits(&web_frame), trace_bits(&dropped_frame));
 }
 
 #[test]
@@ -677,127 +436,53 @@ fn planes_survive_the_plain_data_round_trip_bit_for_bit() {
     assert_eq!(back, planes);
 }
 
+/// A still picture keeps the live scene's material and lighting (exposure and backdrop
+/// included) and takes its own planes, camera pose and square frame.
 #[test]
-fn a_linked_designs_bands_reach_the_traced_material() {
-    let selection = MaterialSelection::none().with_body_color_bands(
-        Some([0.2, 0.4, 0.6]),
-        Some(vec![[460.0, 45.0, 0.25]]),
-        Some(2.0),
-    );
-    let linked = DesignMaterialOverrides::from_selection(&selection);
-    assert_eq!(linked.body_color_bands, vec![[460.0, 45.0, 0.25]]);
-    let spec = MaterialSpec {
-        name: "Quartz".to_string(),
-        custom_materials: Vec::new(),
-        linked_design: Some(linked.clone()),
-        overrides: MaterialOverridesSpec::default(),
-        custom_material_inclusions: Vec::new(),
+fn a_still_keeps_the_live_light_and_takes_its_own_pose_and_size() {
+    let live_planes = StandardGemCuts::standard_round_brilliant();
+    let live = SceneSpec {
+        planes: planes_to_data(&live_planes),
+        finishes: FinishSpec::FrostedGirdle,
+        material: MaterialSpec::catalogue("Sapphire"),
+        camera: CameraSpec {
+            yaw: 0.6,
+            pitch: 0.35,
+            distance: 4.2,
+        },
+        lighting: LightingSpec::new(
+            LightingPreset::LightTent,
+            1.3,
+            0.4,
+            0.35,
+            Backdrop::White,
+            16.0,
+        )
+        .with_surface_glare(0.6)
+        .with_hdr_turn(30.0, true),
+        max_bounces: 8,
+        width: 960,
+        height: 540,
+        hdr_id: Some(7),
     };
-    let traced = resolve_scene_material(&spec, &[]).expect("resolves");
-    assert!((traced.absorption_path_scale - 2.0).abs() < 1e-6);
-
-    // The same design without its bands is coloured by the triple alone.
-    let triple_only = MaterialSpec {
-        linked_design: Some(DesignMaterialOverrides {
-            body_color_bands: Vec::new(),
-            ..linked
-        }),
-        ..spec
+    let still_planes = planes_to_data(&StandardGemCuts::emerald_cut());
+    let pose = CameraSpec {
+        yaw: -0.5,
+        pitch: 1.2,
+        distance: 6.5,
     };
-    let plain = resolve_scene_material(&triple_only, &[]).expect("resolves");
-    assert_ne!(traced.absorption, plain.absorption);
-}
-
-#[test]
-fn a_linked_designs_color_variant_reaches_the_traced_material_with_its_pleochroism() {
-    use pleochroma::optics::{
-        absorption::{AbsorptionBand, AbsorptionTensor},
-        materials::AbsorptionUnit,
-    };
-    let variant = pleochroma_cut_core::material::VariantChoice {
-        key: "sapphire.test".to_owned(),
-        label: "Test Pink".to_owned(),
-        absorption: AbsorptionTensor::uniaxial(
-            vec![AbsorptionBand::energy(550.0, 1500.5, 0.35)],
-            vec![AbsorptionBand::new(430.0, 40.0, 0.12)],
-        ),
-        unit: AbsorptionUnit::PerMm,
-        reference_path_mm: 6.0,
-    };
-    let selection = MaterialSelection::none().with_color_variant(Some(variant.clone()));
-    let linked = DesignMaterialOverrides::from_selection(&selection);
-    assert_eq!(linked.color_variant.as_ref(), Some(&variant));
-    let spec = MaterialSpec {
-        name: "Sapphire".to_string(),
-        custom_materials: Vec::new(),
-        linked_design: Some(linked),
-        overrides: MaterialOverridesSpec::default(),
-        custom_material_inclusions: Vec::new(),
-    };
-    let traced = resolve_scene_material(&spec, &[]).expect("resolves");
-    assert_eq!(traced.name, "Sapphire");
-    assert!(traced.absorption.is_pleochroic);
-    assert_eq!(traced.absorption.o_ray, variant.absorption.o_ray);
-    assert_eq!(traced.absorption.e_ray, variant.absorption.e_ray);
-    assert_eq!(traced.absorption_unit, AbsorptionUnit::PerMm);
-    // The same design without its variant keeps the host's own color.
-    let plain = MaterialSpec {
-        linked_design: Some(DesignMaterialOverrides::default()),
-        ..spec
-    };
-    let own = resolve_scene_material(&plain, &[]).expect("resolves");
-    assert_ne!(traced.absorption, own.absorption);
-}
-
-#[test]
-fn a_custom_materials_bands_colour_the_restored_material() {
-    let spec = CustomMaterialSpec {
-        name: "Banded".to_string(),
-        mean_ri: 1.74,
-        dispersion_delta: 0.024,
-        birefringence_delta: 0.0,
-        absorption_rgb: Some([0.25, 0.5, 1.5]),
-        color_recipe: None,
-        absorption_bands: vec![[460.0, 45.0, 0.25]],
-        crystal_system: String::new(),
-        optical_character: String::new(),
-        biaxial_delta_beta_alpha: None,
-        absorption_ray_bands: None,
-    };
-    let banded = spec.try_to_gem_material().expect("a usable snapshot");
-    let triple_only = CustomMaterialSpec {
-        absorption_bands: Vec::new(),
-        ..spec
-    }
-    .try_to_gem_material()
-    .expect("a usable snapshot");
-    assert_ne!(banded.absorption, triple_only.absorption);
-}
-
-/// The tray the browser renders is lit by the spec's own preset and pose: the same
-/// white backdrop carries a different radiance under a different rig, and As Lit
-/// carries none.
-#[test]
-fn the_backdrop_follows_the_specs_preset_and_pose() {
-    let radiance = |preset: LightingPreset, backdrop: Backdrop| {
-        let EnvironmentSource::Studio { backdrop, .. } =
-            LightingSpec::new(preset, 1.0, 0.4, 0.35, backdrop, 16.0).studio_environment()
-        else {
-            panic!("a studio environment");
-        };
-        backdrop
-    };
-    let tent = radiance(LightingPreset::LightTent, Backdrop::White);
+    let still = still_spec(&live, still_planes.clone(), pose, 256);
+    assert_eq!((still.width, still.height), (256, 256));
+    assert_eq!(still.camera, pose);
+    assert_eq!(still.planes, still_planes);
+    assert_eq!(still.material, live.material);
+    assert_eq!(still.lighting, live.lighting);
     assert_eq!(
-        tent.to_bits(),
-        Backdrop::White
-            .resolve(LightingPreset::LightTent, 0.4, 0.35)
-            .to_bits()
+        still.lighting.exposure.to_bits(),
+        live.lighting.exposure.to_bits()
     );
-    assert!(tent > 0.0);
-    assert_ne!(
-        tent.to_bits(),
-        radiance(LightingPreset::DaylightDome, Backdrop::White).to_bits()
-    );
-    assert_eq!(radiance(LightingPreset::LightTent, Backdrop::AsLit), 0.0);
+    assert_eq!(still.lighting.backdrop_index, live.lighting.backdrop_index);
+    assert_eq!(still.finishes, live.finishes);
+    assert_eq!(still.max_bounces, live.max_bounces);
+    assert_eq!(still.hdr_id, live.hdr_id);
 }

@@ -1,16 +1,14 @@
 // The small callbacks the tier table and the Tier form need from Rust that are not part of the
 // design edits in `EditorModel`: reading a typed number the way every other number field does
-// (a plain number or a small calculation, with a plain-English message when it cannot be read),
-// and one question about the table's rows for the Simple interface. The Rust side is
-// `gui::editor::tier_table_model`.
-import { EditorTierItem } from "../types.slint";
+// (a plain number or a small calculation, with a plain-English message when it cannot be read).
+// The Rust side is `gui::editor::tier_table_model`.
 
 export global TierTableModel {
-    // The multi-select bar's Offset box: the tier the keyboard cursor is on (-1 for none), and
-    // the text in the box. Moves every ticked tier by that many degrees (one Undo step) and
-    // returns `true`; the cursor need not be on a ticked row. Returns `false` after a toast
-    // when the text is not a number or a calculation, or when no tier is ticked.
-    callback offset_selected(int, string) -> bool;
+    // The multi-select bar's Offset box: the text in the box.
+    // Moves every ticked tier by that many degrees as one Undo step and returns `true`. `false`
+    // after a message: the text cannot be read, fewer than two tiers are ticked, or no angle
+    // could move.
+    callback offset_selected(string) -> bool;
     // The Tier form's "+ Add" box: the tier's position in the table and the position typed.
     // `true` once the facet is added, `false` after a toast when the text cannot be read.
     callback add_facet(int, string) -> bool;
@@ -18,7 +16,9 @@ export global TierTableModel {
     // (1 moves the facets to higher index numbers, -1 to lower ones). `false` after a toast
     // when the teeth cannot be read.
     callback rotate_tier(int, string, int) -> bool;
-    // Whether any row of the table is detached from its symmetric family: the Simple
-    // interface hides the Detach column, so it says so instead.
-    pure callback any_detached([EditorTierItem]) -> bool;
+    // F2 on a concave tier: says where its angle is set.
+    callback explain_concave_angle();
+    // Why the tier in this row cannot be mirrored to the other block, "" when it can. The second
+    // argument is `EditorModel.tier_form_revision`: it makes the binding ask again after an edit.
+    pure callback mirror_refusal(int, string) -> string;
 }

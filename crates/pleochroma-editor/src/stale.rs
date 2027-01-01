@@ -1,30 +1,26 @@
-//! A generation-stamp registry for analysis results with no other natural home to track
-//! their own "computed against generation N" bookkeeping in.
+//! Design identities for results that keep a separate staleness badge.
 //!
-//! The Retarget proposal is stamped from three call sites: the window-open rebuild, the
-//! Shift-mode rebuild and the pick of an Optimize-mode option.
+//! A result becomes stale when the open design falls outside its basis. Undo
+//! can return to a design the result still describes.
 //!
-//! A UI keeps one [`StaleStamps`] (the desktop in a UI-thread `thread_local!`),
-//! [`StaleStamps::stamp`]s a result the moment it lands, [`StaleStamps::clear`]s it
-//! when the result is discarded, and asks [`StaleStamps::is_stale`] against the live
-//! generation to drive its "Stale: design changed" badge.
+//! Every place that replaces the proposal stamps it.
 
-use crate::session::result_is_stale;
+use crate::{EditorSession, HistoryDesignId, ResultBasis, basis_is_stale};
 use std::collections::BTreeMap;
 
-/// Which analysis result a generation stamp names. `Ord` only for `BTreeMap`'s key
-/// bound (no `HashMap` iteration in a decision path).
+/// The analysis result to track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResultKind {
     /// "Retarget for material"'s held proposal.
     Retarget,
+    #[cfg(test)]
+    Other,
 }
 
-/// The generation each [`ResultKind`] was last stamped at; absent means "no result
-/// to badge".
+/// The basis of each result that has a staleness badge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StaleStamps {
-    stamps: BTreeMap<ResultKind, u64>,
+    stamps: BTreeMap<ResultKind, ResultBasis>,
 }
 
 impl StaleStamps {
@@ -36,9 +32,9 @@ impl StaleStamps {
         }
     }
 
-    /// Records that `kind`'s current result was computed against `generation`.
-    pub fn stamp(&mut self, kind: ResultKind, generation: u64) {
-        self.stamps.insert(kind, generation);
+    /// Records the basis of the latest result of this kind.
+    pub fn stamp(&mut self, kind: ResultKind, basis: ResultBasis) {
+        self.stamps.insert(kind, basis);
     }
 
     /// Forgets `kind`'s stamp, so a badge can never outlive its result.
@@ -46,64 +42,87 @@ impl StaleStamps {
         self.stamps.remove(&kind);
     }
 
-    /// Forgets every stamp.
-    pub fn clear_all(&mut self) {
-        self.stamps.clear();
+    /// Keeps every stamp that was current before an edit that cannot change its result, see
+    /// [`ResultBasis::carry_over`].
+    pub fn carry_over(&mut self, from: &HistoryDesignId, session: &EditorSession) {
+        for basis in self.stamps.values_mut() {
+            basis.carry_over(from, session);
+        }
     }
 
-    /// `kind`'s stamped generation, `None` when nothing is stamped.
+    /// The basis of the current result of this kind.
     #[must_use]
-    pub fn get(&self, kind: ResultKind) -> Option<u64> {
-        self.stamps.get(&kind).copied()
+    pub fn get(&self, kind: ResultKind) -> Option<&ResultBasis> {
+        self.stamps.get(&kind)
     }
 
-    /// Whether `kind`'s result is stale against `live_generation` -- never for an
-    /// unstamped kind (see [`result_is_stale`]).
+    /// Whether an existing result no longer describes the open design.
     #[must_use]
-    pub fn is_stale(&self, kind: ResultKind, live_generation: u64) -> bool {
-        result_is_stale(self.get(kind), live_generation)
+    pub fn is_stale(&self, kind: ResultKind, now: &HistoryDesignId) -> bool {
+        basis_is_stale(self.get(kind), now)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{one_tier, push_step};
+    use pleochroma_cut_core::Edit;
 
     #[test]
-    fn a_kind_with_no_stamp_is_never_stale() {
-        let stamps = StaleStamps::default();
-        assert_eq!(stamps.get(ResultKind::Retarget), None);
-        assert!(!stamps.is_stale(ResultKind::Retarget, 9));
+    fn a_stamp_follows_an_edit_that_changes_nothing_it_reads() {
+        let kind = ResultKind::Retarget;
+        let mut session = one_tier();
+        let mut stamps = StaleStamps::default();
+        stamps.stamp(kind, ResultBasis::of(&session));
+
+        let before = session.current_design_id();
+        session
+            .apply(Edit::SetGirdleDiameterMm {
+                girdle_diameter_mm: Some(6.0),
+            })
+            .expect("the width applies");
+        stamps.carry_over(&before, &session);
+        assert!(!stamps.is_stale(kind, &session.current_design_id()));
+
+        push_step(&mut session);
+        assert!(stamps.is_stale(kind, &session.current_design_id()));
+
+        let mut empty = StaleStamps::default();
+        let before = session.current_design_id();
+        empty.carry_over(&before, &session);
+        assert_eq!(empty, StaleStamps::default());
     }
 
     #[test]
-    fn stamping_then_reading_back_the_same_generation_round_trips() {
+    fn a_retarget_result_is_stale_only_while_the_design_is_another() {
+        let kind = ResultKind::Retarget;
+        let mut session = one_tier();
         let mut stamps = StaleStamps::default();
-        stamps.stamp(ResultKind::Retarget, 7);
-        assert_eq!(stamps.get(ResultKind::Retarget), Some(7));
-    }
+        assert!(!stamps.is_stale(kind, &session.current_design_id()));
+        stamps.stamp(kind, ResultBasis::of(&session));
+        assert!(!stamps.is_stale(kind, &session.current_design_id()));
 
-    #[test]
-    fn clearing_a_stamped_kind_forgets_it() {
-        let mut stamps = StaleStamps::default();
-        stamps.stamp(ResultKind::Retarget, 3);
-        stamps.clear(ResultKind::Retarget);
-        assert_eq!(stamps.get(ResultKind::Retarget), None);
-    }
+        push_step(&mut session);
+        assert!(stamps.is_stale(kind, &session.current_design_id()));
+        session.undo().unwrap().unwrap();
+        assert!(!stamps.is_stale(kind, &session.current_design_id()));
 
-    #[test]
-    fn restamping_overwrites_the_previous_generation() {
-        let mut stamps = StaleStamps::default();
-        stamps.stamp(ResultKind::Retarget, 1);
-        stamps.stamp(ResultKind::Retarget, 2);
-        assert_eq!(stamps.get(ResultKind::Retarget), Some(2));
-    }
+        session.redo().unwrap().unwrap();
+        let now = session.current_design_id();
+        let basis = ResultBasis::of(&session);
+        stamps.stamp(kind, basis.clone());
+        assert_eq!(stamps.get(kind), Some(&basis));
+        assert!(!stamps.is_stale(kind, &now));
 
-    #[test]
-    fn a_stamped_result_goes_stale_once_the_generation_moves() {
-        let mut stamps = StaleStamps::default();
-        stamps.stamp(ResultKind::Retarget, 5);
-        assert!(!stamps.is_stale(ResultKind::Retarget, 5));
-        assert!(stamps.is_stale(ResultKind::Retarget, 6));
+        stamps.stamp(ResultKind::Other, basis.clone());
+        stamps.clear(kind);
+        assert_eq!(stamps.get(kind), None);
+        assert_eq!(stamps.get(ResultKind::Other), Some(&basis));
+        stamps.clear(ResultKind::Other);
+        for kind in [kind, ResultKind::Other] {
+            assert_eq!(stamps.get(kind), None);
+            assert!(!stamps.is_stale(kind, &now));
+        }
     }
 }

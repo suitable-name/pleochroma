@@ -1,5 +1,6 @@
 //! The frosting of a library design (`diagram_frosting`): the round trip, replacing and
-//! clearing it, its independence from `updated_at`, the cascade on delete, the migration
+//! clearing it, the revision stamp it moves (and the preview-material writes that move it too),
+//! the cascade on delete, the migration
 //! that adds the table to an old database, and that a design without frosting leaves every
 //! row it had untouched.
 
@@ -83,6 +84,44 @@ fn a_failing_write_keeps_the_frosting_the_design_had() {
     let refused = [StoredTierFrosting::whole(1), StoredTierFrosting::whole(9)];
     assert!(db.set_diagram_frosting(id, &refused).is_err());
     assert_eq!(db.diagram_frosting(id).unwrap(), sample());
+}
+
+/// The delete, the inserts and the stamp are one transaction: when a later insert
+/// fails after the delete and an earlier insert went through, the rows AND the entry's
+/// `updated_at` are exactly what they were; a write that succeeds moves the stamp.
+#[test]
+fn a_failure_in_a_later_statement_leaves_the_rows_and_the_stamp_unchanged() {
+    let db = in_memory_db();
+    let id = save_entry(&db, "One transaction");
+    db.set_diagram_frosting(id, &sample()).unwrap();
+    let stamp = db.entry_updated_at(id).unwrap();
+    db.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_tier_nine BEFORE INSERT ON diagram_frosting
+             WHEN NEW.tier = 9 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    let refused = [StoredTierFrosting::whole(1), StoredTierFrosting::whole(9)];
+    assert!(db.set_diagram_frosting(id, &refused).is_err());
+    assert_eq!(
+        db.diagram_frosting(id).unwrap(),
+        sample(),
+        "the rows are as they were"
+    );
+    assert_eq!(
+        db.entry_updated_at(id).unwrap(),
+        stamp,
+        "the stamp did not move"
+    );
+
+    let accepted = [StoredTierFrosting::whole(1), StoredTierFrosting::whole(2)];
+    db.set_diagram_frosting(id, &accepted).unwrap();
+    assert_eq!(db.diagram_frosting(id).unwrap(), accepted.to_vec());
+    assert!(
+        db.entry_updated_at(id).unwrap() > stamp,
+        "a successful write moves the stamp"
+    );
 }
 
 #[test]
@@ -189,14 +228,288 @@ fn frosting_an_unknown_entry_fails_through_the_foreign_key_and_writes_nothing() 
     db.set_diagram_frosting(id + 1000, &[]).unwrap();
 }
 
+/// The frosting is written in the transaction that moves the revision stamp: a reader
+/// never sees the new stamp with the old frosting, and a failing frosting write rolls the whole
+/// design back, stamp included.
 #[test]
-fn setting_the_frosting_does_not_touch_the_revision_stamp() {
+fn a_design_saved_with_frosting_stores_the_stamp_and_the_frosting_together() {
+    let db = in_memory_db();
+    let entry = |title: &str| FacetingDiagramEntry {
+        title: title.to_string(),
+        url: "local://together.asc".to_string(),
+        design_id: String::new(),
+    };
+    let detail = FacetingDiagramDetail::default();
+    let id = db
+        .save_design_with_frosting(&entry("First"), &detail, &sample(), "local-import", None)
+        .unwrap();
+    let stamp = db.entry_updated_at(id).unwrap();
+    assert!(stamp.is_some(), "the save moved the stamp");
+    assert_eq!(db.diagram_frosting(id).unwrap(), sample());
+
+    // A re-save replaces the frosting with the stamp: the new state is seen as one.
+    let again = db
+        .save_design_with_frosting(
+            &entry("Second"),
+            &detail,
+            &[StoredTierFrosting::whole(1)],
+            "local-import",
+            None,
+        )
+        .unwrap();
+    assert_eq!(again, id);
+    assert!(db.entry_updated_at(id).unwrap() > stamp);
+    assert_eq!(
+        db.diagram_frosting(id).unwrap(),
+        vec![StoredTierFrosting::whole(1)]
+    );
+
+    // A refused frosting write leaves the earlier state whole: title, stamp and frosting.
+    db.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_tier_nine BEFORE INSERT ON diagram_frosting
+             WHEN NEW.tier = 9 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let stamp = db.entry_updated_at(id).unwrap();
+    assert!(
+        db.save_design_with_frosting(
+            &entry("Third"),
+            &detail,
+            &[StoredTierFrosting::whole(9)],
+            "local-import",
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(db.entry_updated_at(id).unwrap(), stamp);
+    assert_eq!(db.get_diagram_full(id).unwrap().unwrap().title, "Second");
+    assert_eq!(
+        db.diagram_frosting(id).unwrap(),
+        vec![StoredTierFrosting::whole(1)]
+    );
+}
+
+/// A save over a url that existed drops that design's cached pictures in its own transaction; a
+/// save under a new url drops nothing.
+#[test]
+fn a_design_saved_again_with_frosting_drops_its_caches_in_the_same_transaction() {
+    let db = in_memory_db();
+    let entry = |title: &str, url: &str| FacetingDiagramEntry {
+        title: title.to_string(),
+        url: url.to_string(),
+        design_id: String::new(),
+    };
+    let detail = FacetingDiagramDetail::default();
+    let save = |title: &str, url: &str| {
+        db.save_design_with_frosting(&entry(title, url), &detail, &sample(), "local-import", None)
+    };
+    let id = save("First", "local://first.asc").unwrap();
+    let revision = db.entry_updated_at(id).unwrap();
+    assert!(
+        db.save_preview_images(id, Some(&[1]), None, 5, "fp", revision)
+            .unwrap()
+    );
+    let epoch = db.solid_extents_epoch();
+    save("Other", "local://other.asc").unwrap();
+    assert_eq!(db.get_preview_images(id).unwrap().generated_at, Some(5));
+    assert_eq!(db.solid_extents_epoch(), epoch);
+
+    db.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_drop BEFORE DELETE ON diagram_previews
+             BEGIN SELECT RAISE(ABORT, 'drop refused'); END;",
+        )
+        .unwrap();
+    assert!(save("Second", "local://first.asc").is_err());
+    assert_eq!(db.get_diagram_full(id).unwrap().unwrap().title, "First");
+    assert_eq!(db.get_preview_images(id).unwrap().generated_at, Some(5));
+
+    db.conn.execute_batch("DROP TRIGGER refuse_drop;").unwrap();
+    let epoch = db.solid_extents_epoch();
+    assert_eq!(save("Second", "local://first.asc").unwrap(), id);
+    assert_eq!(db.get_diagram_full(id).unwrap().unwrap().title, "Second");
+    assert_eq!(db.get_preview_images(id).unwrap().generated_at, None);
+    assert_eq!(db.solid_extents_epoch(), epoch + 1);
+}
+
+/// The frosting is part of what a design record carries, so a write that changes it
+/// moves the stamp (a token taken before it must not validate after it); a write of what is
+/// already stored changes nothing and leaves the stamp alone.
+#[test]
+fn a_frosting_write_moves_the_stamp_and_a_no_op_does_not() {
     let db = in_memory_db();
     let id = save_entry(&db, "Stamped");
-    let before = db.entry_updated_at(id).unwrap();
+    let s0 = db.entry_updated_at(id).unwrap();
+
     db.set_diagram_frosting(id, &sample()).unwrap();
+    let s1 = db.entry_updated_at(id).unwrap();
+    assert!(s1 > s0, "a new frosting moves the stamp");
+
+    db.set_diagram_frosting(id, &sample()).unwrap();
+    assert_eq!(db.entry_updated_at(id).unwrap(), s1, "the same frosting");
+
     db.set_diagram_frosting(id, &[]).unwrap();
+    let s2 = db.entry_updated_at(id).unwrap();
+    assert!(s2 > s1, "clearing the frosting moves the stamp");
+
+    db.set_diagram_frosting(id, &[]).unwrap();
+    assert_eq!(db.entry_updated_at(id).unwrap(), s2, "clearing nothing");
+}
+
+/// A frosting write that fails (unknown entry, foreign key) moves no stamp and leaves nothing.
+#[test]
+fn a_refused_frosting_write_moves_no_stamp() {
+    let db = in_memory_db();
+    let id = save_entry(&db, "Stays");
+    let before = db.entry_updated_at(id).unwrap();
+    assert!(db.set_diagram_frosting(id + 100, &sample()).is_err());
     assert_eq!(db.entry_updated_at(id).unwrap(), before);
+}
+
+/// The row, the finish, the inclusion choice and the mirror record are one write: a refused
+/// record takes the whole design with it, and a save without a record leaves them as they are.
+#[test]
+fn a_design_and_its_mirror_record_are_stored_together_or_not_at_all() {
+    use crate::model::{
+        mirror::{MirrorState, MirroredRow},
+        surface_finish::{StoredSurfaceFinish, StoredSurfaceGrade, StoredTierSurface},
+    };
+    const URL: &str = "https://example.test/1";
+    let db = in_memory_db();
+    let entry = FacetingDiagramEntry {
+        title: "Mirrored".to_string(),
+        url: URL.to_string(),
+        design_id: String::new(),
+    };
+    let detail = FacetingDiagramDetail::default();
+    let state = MirrorState {
+        url: URL.to_string(),
+        source_id: "remote-library:w".to_string(),
+        summary_version: [1; 32],
+        design_version: [2; 32],
+        deleted_locally: false,
+    };
+    let finish = StoredSurfaceFinish {
+        tiers: vec![StoredTierSurface {
+            tier: 0,
+            grade: StoredSurfaceGrade {
+                surface: Some("Commercial".to_string()),
+                ..StoredSurfaceGrade::default()
+            },
+            facets: Vec::new(),
+        }],
+        edge: None,
+    };
+    let mirror = MirroredRow {
+        surface_finish: &finish,
+        inclusion_effects: Some("v1|silk"),
+        state: &state,
+    };
+    let save = |frosting: &[StoredTierFrosting], mirror: Option<&MirroredRow<'_>>| {
+        db.save_design_with_frosting(&entry, &detail, frosting, "remote-library:w", mirror)
+    };
+
+    db.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_record BEFORE INSERT ON library_mirror_state
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    assert!(save(&sample(), Some(&mirror)).is_err());
+    assert_eq!(db.diagram_entry_id_for_url(URL).unwrap(), None);
+    assert_eq!(frosting_row_count(&db), 0);
+    assert_eq!(db.get_mirror_state(URL).unwrap(), None);
+
+    db.conn
+        .execute_batch("DROP TRIGGER refuse_record;")
+        .unwrap();
+    let id = save(&sample(), Some(&mirror)).unwrap();
+    let stored = |db: &Database| {
+        (
+            db.get_mirror_state(URL).unwrap(),
+            db.diagram_surface_finish(id).unwrap(),
+            db.diagram_inclusion_effects(id).unwrap(),
+        )
+    };
+    let together = (
+        Some(state.clone()),
+        finish.clone(),
+        Some("v1|silk".to_string()),
+    );
+    assert_eq!(stored(&db), together);
+    assert_eq!(db.diagram_frosting(id).unwrap(), sample());
+
+    assert_eq!(save(&[], None).unwrap(), id);
+    assert_eq!(db.diagram_frosting(id).unwrap().len(), 0);
+    assert_eq!(stored(&db), together);
+}
+
+fn rock_candidates() -> Vec<crate::model::material_match::RiPresetCandidate> {
+    vec![crate::model::material_match::RiPresetCandidate {
+        name: "Quartz".to_string(),
+        refractive_index: 1.54,
+    }]
+}
+
+/// `ensure_preview_material_by` moves the stamp when it stores a pick, and not on the early
+/// return of a later call.
+#[test]
+fn ensuring_the_preview_material_moves_the_stamp_once() {
+    let db = in_memory_db();
+    let id = save_entry(&db, "Picked");
+    let s0 = db.entry_updated_at(id).unwrap();
+
+    let first = db
+        .ensure_preview_material_by(id, 1.54, &rock_candidates(), 0.05, &mut |_| 0)
+        .unwrap();
+    assert_eq!(first.as_deref(), Some("Quartz"));
+    let s1 = db.entry_updated_at(id).unwrap();
+    assert!(s1 > s0, "storing the pick moves the stamp");
+
+    let again = db
+        .ensure_preview_material_by(id, 1.54, &rock_candidates(), 0.05, &mut |_| 0)
+        .unwrap();
+    assert_eq!(again.as_deref(), Some("Quartz"));
+    assert_eq!(db.entry_updated_at(id).unwrap(), s1, "a reuse is a read");
+
+    // No candidate, nothing stored, nothing moved.
+    let other = save_entry(&db, "Nothing");
+    let o0 = db.entry_updated_at(other).unwrap();
+    assert_eq!(
+        db.ensure_preview_material_by(other, 1.54, &[], 0.05, &mut |_| 0)
+            .unwrap(),
+        None
+    );
+    assert_eq!(db.entry_updated_at(other).unwrap(), o0);
+}
+
+/// `set_preview_material` moves the stamp when the name, size or source changes, not when it
+/// restates what is stored.
+#[test]
+fn setting_the_preview_material_moves_the_stamp_only_on_a_change() {
+    use crate::model::preview::PreviewMaterialSource;
+    let db = in_memory_db();
+    let id = save_entry(&db, "Material");
+    let s0 = db.entry_updated_at(id).unwrap();
+
+    db.set_preview_material(id, "Ruby", Some(6.0), PreviewMaterialSource::DesignFile)
+        .unwrap();
+    let s1 = db.entry_updated_at(id).unwrap();
+    assert!(s1 > s0, "a first material moves the stamp");
+
+    db.set_preview_material(id, "Ruby", Some(6.0), PreviewMaterialSource::DesignFile)
+        .unwrap();
+    assert_eq!(db.entry_updated_at(id).unwrap(), s1, "the same state");
+
+    db.set_preview_material(id, "Sapphire", Some(6.0), PreviewMaterialSource::DesignFile)
+        .unwrap();
+    let s2 = db.entry_updated_at(id).unwrap();
+    assert!(s2 > s1, "another name moves the stamp");
+
+    db.set_preview_material(id, "Sapphire", Some(7.5), PreviewMaterialSource::DesignFile)
+        .unwrap();
+    assert!(db.entry_updated_at(id).unwrap() > s2, "another size");
 }
 
 #[test]
@@ -287,9 +600,6 @@ fn all_diagram_frosting_is_empty_without_the_table() {
 
     drop(ro);
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }
 
 #[test]
@@ -310,18 +620,15 @@ fn migrating_an_old_database_adds_the_table_and_every_design_reads_as_unfrosted(
     );
     assert_eq!(db.get_diagram_full(1).unwrap().unwrap().frosting.len(), 0);
 
-    // The migrated table is live, and re-running the migration keeps what it holds.
+    // The created table is live.
     db.set_diagram_frosting(1, &sample()).unwrap();
-    db.migrate_diagram_frosting_table()
-        .expect("re-run migration");
     assert_eq!(db.diagram_frosting(1).unwrap(), sample());
     drop(db);
 
-    // A second open (the migration runs again) keeps it too.
+    // A second open keeps it too.
     let db = Database::new(Some(path.to_str().unwrap())).expect("second open");
     assert_eq!(db.diagram_frosting(1).unwrap(), sample());
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -339,9 +646,30 @@ fn a_current_database_that_lacks_only_the_table_gets_it_back_on_open() {
     db.set_diagram_frosting(1, &sample()).unwrap();
     assert_eq!(db.diagram_frosting(1).unwrap(), sample());
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+}
+
+/// A library of an older schema passes `open_read_only` (no migration runs) but is
+/// refused by `check_serving_schema` with a sentence naming what cannot be read, while a current
+/// library, and one only lacking the tolerated frosting table, passes.
+#[test]
+fn a_library_of_an_older_schema_is_refused_before_serving() {
+    let old = temp_db_path("serving_schema_old");
+    seed_pre_migration_db(&old, &[("A", "url-a", None, None, None, None, None)]);
+    let ro = Database::open_read_only(old.to_str().unwrap()).expect("open read-only");
+    let error = ro
+        .check_serving_schema()
+        .expect_err("the old schema is refused");
+    assert!(format!("{error}").contains("too old to serve"), "{error}");
+    drop(ro);
+
+    let current = temp_db_path("serving_schema_current");
+    let db = Database::new(Some(current.to_str().unwrap())).expect("create");
+    db.check_serving_schema().expect("a current library serves");
+    db.conn
+        .execute_batch("DROP TABLE diagram_frosting;")
+        .expect("drop the tolerated table");
+    db.check_serving_schema()
+        .expect("a missing frosting table still serves, as unfrosted");
 }
 
 #[test]
@@ -369,7 +697,4 @@ fn a_read_only_connection_to_a_database_without_the_table_reads_as_unfrosted() {
 
     drop(ro);
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }

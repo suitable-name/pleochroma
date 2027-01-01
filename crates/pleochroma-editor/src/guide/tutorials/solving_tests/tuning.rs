@@ -1,10 +1,14 @@
 //! The walks of the Two Tiers, Keep Trials and Tune by Hand lessons, and the premises they state
 //! about the design.
 
-use super::{RICH, Sim, act, events, read, walk};
+use super::{RICH, Sim, act, events, guide_named, read, walk};
 use crate::{
-    guide::StartingState,
-    sweep::{MAX_SWEEP_CELLS, apply_sweep_angles},
+    guide::{HistoryView, InspectorTab, OptimizeView, StartingState, StepField},
+    sweep::{
+        DEFAULT_SWEEP_STEP_DEG, HALF_RANGE_2D_DEG, MAX_SWEEP_CELLS, apply_sweep_angles,
+        default_down_tier, default_range_2d, default_sweep_tier, format_angle_input, nudged_angle,
+        sweepable_tiers,
+    },
     trials::{MAX_TRIALS, TrialDraft, TrialList, TrialOrigin, restore_edit},
 };
 
@@ -101,9 +105,34 @@ fn the_same_tier_twice_cannot_be_swept_and_the_grid_has_a_cap() {
 #[test]
 fn the_two_tier_lesson_names_the_pair_the_form_starts_with() {
     let sim = Sim::start(&StartingState::Template(RICH));
-    // The form starts on the crown main across and the pavilion main down.
-    assert!(sim.session.design.tiers.len() > sim.row("Crown Main"));
-    assert!(sim.session.design.tiers.len() > sim.row("Pavilion Main"));
+    let design = &sim.session.design;
+    let tiers = sweepable_tiers(design);
+    let across = default_sweep_tier(&tiers, None);
+    assert_eq!(
+        tiers[across],
+        sim.row("Pavilion Main"),
+        "across starts on the pavilion main"
+    );
+    let down = default_down_tier(design, &tiers, across);
+    assert_eq!(
+        tiers[down],
+        sim.row("Crown Main"),
+        "down starts on the crown main"
+    );
+    let range = default_range_2d(design.tiers[tiers[across]].angle_deg);
+    assert_eq!(
+        (range.from_deg, range.to_deg, range.step_deg),
+        (38.0, 42.0, 0.5)
+    );
+    assert_eq!(HALF_RANGE_2D_DEG, 2.0);
+    assert_eq!(DEFAULT_SWEEP_STEP_DEG, 0.5);
+    let guide = guide_named("optimizing-sweep-two-tiers");
+    let action = &guide.steps[1].actions[1];
+    assert!(
+        action.contains("Pavilion Main as the Across Tier"),
+        "{action}"
+    );
+    assert!(action.contains("Crown Main as the Down Tier"), "{action}");
 }
 
 #[test]
@@ -115,13 +144,30 @@ fn the_keep_trials_lesson_can_be_played() {
             act(|sim| sim.set_angle("Crown Main", "36")),
             act(keep_trial),
             act(|sim| {
-                sim.open_tab(4);
-                sim.raise(events::TRIALS_VIEW_OPENED);
+                sim.open_tab(InspectorTab::History);
+                sim.open_history_view(HistoryView::Trials);
             }),
             act(restore_first_trial),
             act(|sim| sim.raise(events::SNAPSHOT_TAKEN)),
             read(),
         ],
+    );
+}
+
+#[test]
+fn the_trials_step_is_judged_from_the_view_shown() {
+    let guide = super::guide_named("solving-trials");
+    let step = &guide.steps[3];
+    assert_eq!(step.title, "Open the Trials view");
+    let mut sim = Sim::start(&guide.starting_state);
+    sim.open_tab(InspectorTab::History);
+    assert!(!sim.met(&step.goal), "the view is not known yet");
+    sim.open_history_view(HistoryView::Steps);
+    assert!(!sim.met(&step.goal), "Steps is not the Trials view");
+    sim.open_history_view(HistoryView::Trials);
+    assert!(
+        sim.met(&step.goal),
+        "the History tab on Trials meets the step"
     );
 }
 
@@ -170,21 +216,76 @@ fn the_tune_lesson_can_be_played() {
         "optimizing-tune-by-hand",
         vec![
             act(|sim| {
-                sim.open_tab(2);
-                sim.raise(events::TUNE_OPENED);
+                sim.open_tab(InspectorTab::Optimize);
+                sim.open_optimize_view(OptimizeView::Tune);
             }),
             act(|sim| {
-                sim.set_angle("Pavilion Main", "-40.1");
+                nudge(sim, "Pavilion Main", 0.1);
                 sim.raise(events::TUNE_NUDGED);
             }),
             act(|sim| sim.raise(events::TUNE_ACCEPTED)),
             act(|sim| {
-                sim.set_angle("Crown Main", "34.6");
+                nudge(sim, "Crown Main", 0.1);
                 sim.raise(events::TUNE_NUDGED);
             }),
             act(|sim| sim.raise(events::TUNE_ACCEPTED)),
             read(),
         ],
+    );
+}
+
+/// One Tune nudge on `name`: the shared angle rule, typed through the inline angle cell.
+fn nudge(sim: &mut Sim, name: &str, delta_deg: f64) {
+    let current = sim.session.design.tiers[sim.row(name)].angle_deg;
+    let wanted = nudged_angle(current, delta_deg).expect("the nudge stays inside the sweep range");
+    sim.set_angle(name, &format_angle_input(wanted));
+}
+
+#[test]
+fn the_tune_step_names_both_other_views() {
+    let guide = guide_named("optimizing-tune-by-hand");
+    let step = &guide.steps[0];
+    assert_eq!(step.title, "Open the Tune view");
+    let actions: Vec<String> = (0..step.actions.len())
+        .map(|at| step.text(StepField::Action(at)).to_owned())
+        .collect();
+    let sentence = "At the top of the tab, click Tune. Search and Paths are the other views.";
+    assert!(
+        actions.iter().any(|action| action == sentence),
+        "{actions:?}"
+    );
+    assert!(
+        actions.iter().all(|action| !action.contains("Simple")),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn a_nudge_makes_a_pavilion_steeper_and_the_title_reads_its_magnitude() {
+    let mut sim = Sim::start(&StartingState::Template(RICH));
+    let pavilion = sim.row("Pavilion Main");
+    let current = sim.session.design.tiers[pavilion].angle_deg;
+    let nudged = nudged_angle(current, 0.1).expect("a tenth of a degree stays inside the range");
+    assert_eq!(nudged, 40.1);
+    sim.set_angle("Pavilion Main", &format_angle_input(nudged));
+    let stored = sim.session.design.tiers[pavilion].angle_deg;
+    assert!((stored + 40.1).abs() < 1e-9, "{stored}");
+    assert_eq!(
+        format!("{:.2}", stored.abs()),
+        "40.10",
+        "the title reads the magnitude"
+    );
+    assert!(
+        nudged_angle(89.85, 0.1).is_err(),
+        "past the steepest angle a sweep takes"
+    );
+    assert!(
+        nudged_angle(89.45, 0.5).is_err(),
+        "a half-degree nudge past 89.9 is refused"
+    );
+    assert!(
+        nudged_angle(0.15, -0.1).is_err(),
+        "below the flattest angle a sweep takes"
     );
 }
 

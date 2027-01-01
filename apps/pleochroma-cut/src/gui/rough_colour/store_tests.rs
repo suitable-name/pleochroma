@@ -1,61 +1,50 @@
-//! Tests of the rough-colour storage API against an in-memory vault. Deliberately outside
+//! Tests of the rough-color storage API against an in-memory vault. Deliberately outside
 //! `gui::rough_plan`: nothing here starts the planner.
 
-use super::store::{
-    AdoptRequest, HostMaterial, adopt_stone, apply_stored_zoning, attach_job_zoning, attach_zoning,
-    attach_zoning_reporting, cached_views, choose_and_save_poses, delete_job_zoning,
-    delete_material_zoning, delete_rough_colour, load_material_zoning, load_pose_choices,
-    load_rough_colour, load_view_photos, planner_stone_material, posed_stone_pose, prune_orphans,
-    save_job_zoning, save_layout_pose_choices, save_material_zoning, save_relative_material_zoning,
-    save_rough_colour, save_rough_colour_with_photos, with_stored_zoning,
+use super::{
+    accept_guard::{FitWrite, write_fit},
+    preview::{
+        PoseCommit, PoseOption, StoredColor, commit_poses, read_plan_color, score_poses,
+        stone_colour,
+    },
+    store::{
+        AdoptRequest, HostMaterial, PoseChoices, apply_stored_zoning, attach_job_zoning,
+        attach_zoning_reporting, cached_views, delete_job_zoning, load_material_zoning,
+        load_pose_choices, load_rough_colour, load_rough_colour_zones, prune_orphans,
+        with_stored_zoning,
+    },
+    test_store::{
+        adopt_stone, cached_photo, layout_of, memory_library as db, save_colour,
+        save_legacy_job_zoning, save_rows, stone_at, store_relative_zones, store_zones, watermelon,
+    },
 };
-use crate::gui::optics::crystal_optics::gem_material_from_row;
-use glam::DVec3;
+use crate::gui::{optics::crystal_optics::gem_material_from_row, vault_desk::Vault};
 use pleochroma::{
     geometry::cuts::StandardGemCuts,
     optics::{
-        absorption::{AbsorptionBand, AbsorptionTensor},
         fluorescence::Fluorescence,
         materials::{AbsorptionUnit, GemMaterial},
         raytracer::LightingPreset,
-        zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
+        zoning::{ZoneShape, ZonedAbsorption},
     },
 };
 use pleochroma_cut_core::rough_plan::{
-    Axis, CutOrder, CutPlan, PlacedStone, RoughLayout,
+    RoughLayout,
     fit::StonePose,
     photometry::{PixelMask, ResampledImage, WorkingGrid, flag},
+    orientation::PlanSettingsOverrides,
     zoned_plan::{
-        DesignPlacement, PoseGoal, RoughColour, StonePlacement, ZONING_FORMAT_VERSION, encode_zoned,
+        DesignPlacement, FaceUpPredictor, RoughColour, StonePlacement, ZONING_FORMAT_VERSION,
+        adopt_colour, choose_poses, encode_zoned,
     },
 };
+use pleochroma_editor::rough_planner::hand_off::effective_layout;
 use pleochroma_net::{SceneState, scene::SceneEnvironment};
-use pleochroma_vault::{db::sqlite::Database, model::zoning::RoughColourRow};
-
-fn db() -> Database {
-    Database::new(Some(":memory:")).expect("in-memory vault")
-}
-
-fn absorber(centre_nm: f32, peak: f32) -> ZoneAbsorption {
-    ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
-        centre_nm, 40.0, peak,
-    )]))
-}
-
-/// A pale rind with a red rod along x through `(y, z) = (-3, 0)`, 3 mm in radius.
-fn watermelon() -> ZonedAbsorption {
-    let mut zoned = ZonedAbsorption::new(absorber(480.0, 0.05));
-    zoned.zones.push(Zone {
-        shape: ZoneShape::CoaxialCylinder {
-            axis_point: DVec3::new(0.0, -3.0, 0.0),
-            axis_dir: DVec3::X,
-            r_in: 0.0,
-            r_out: 3.0,
-        },
-        absorption: absorber(600.0, 0.9),
-    });
-    zoned
-}
+use pleochroma_vault::{
+    db::sqlite::Database,
+    model::zoning::{PoseRevision, RoughColourRow},
+};
+use std::sync::{Arc, Mutex, PoisonError};
 
 fn colour(zoned: ZonedAbsorption) -> RoughColour {
     RoughColour {
@@ -74,77 +63,57 @@ fn pose(mm_per_unit: f64) -> StonePose {
     }
 }
 
-fn cube_stone() -> PlacedStone {
-    PlacedStone {
-        entry_id: 1,
-        piece_origin_mm: [-3.0; 3],
-        piece_size_mm: [6.0; 3],
-        stone_size_mm: [6.0; 3],
-        table_axis: Axis::Y,
-        carat: 1.0,
-        volume_mm3: 100.0,
-        pose: pose(1.0),
-    }
-}
-
 fn layout(stones: usize, exact_fit: bool) -> RoughLayout {
-    RoughLayout {
-        cut_order: CutOrder::Xyz,
-        stones: vec![cube_stone(); stones],
-        cut_plan: CutPlan { slabs: Vec::new() },
-        total_carat: 1.0,
-        total_volume_mm3: 100.0,
-        yield_fraction: 0.5,
-        exact_fit,
-    }
+    layout_of(vec![stone_at([0.0; 3]); stones], exact_fit)
 }
 
-// ---- rough colour ----------------------------------------------------------------------------
+// ---- rough color ----------------------------------------------------------------------------
 
 #[test]
-fn a_rough_colour_round_trips_and_is_listed_and_deleted() {
+fn a_rough_colour_round_trips_for_its_plan_only() {
     let db = db();
     assert_eq!(load_rough_colour(&db, 4).unwrap(), None);
     let stored = colour(watermelon());
-    save_rough_colour(&db, 4, &stored).unwrap();
+    save_colour(&db, 4, &stored, &[]);
     assert_eq!(load_rough_colour(&db, 4).unwrap(), Some(stored));
-    assert_eq!(
-        db.rough_colour_plan_ids().unwrap(),
-        std::collections::BTreeSet::from([4])
-    );
-    delete_rough_colour(&db, 4).unwrap();
-    assert_eq!(load_rough_colour(&db, 4).unwrap(), None);
+    assert_eq!(load_rough_colour(&db, 5).unwrap(), None);
 }
 
 #[test]
 fn an_unusable_or_newer_rough_colour_row_is_an_error_not_a_panic() {
     let db = db();
-    db.save_rough_colour(&RoughColourRow {
-        plan_id: 1,
-        zoned_json: "{ not json".to_string(),
-        fit_json: "{}".to_string(),
-        version: ZONING_FORMAT_VERSION,
-        created: 0,
-    })
-    .unwrap();
+    save_rows(
+        &db,
+        &RoughColourRow {
+            plan_id: 1,
+            zoned_json: "{ not json".to_string(),
+            fit_json: "{}".to_string(),
+            version: ZONING_FORMAT_VERSION,
+            created: 0,
+        },
+        &[],
+    );
     let message = format!("{:#}", load_rough_colour(&db, 1).unwrap_err());
     assert!(message.contains("saved plan 1"), "{message}");
 
-    db.save_rough_colour(&RoughColourRow {
-        plan_id: 2,
-        zoned_json: encode_zoned(&watermelon()).unwrap(),
-        fit_json: "{}".to_string(),
-        version: ZONING_FORMAT_VERSION + 1,
-        created: 0,
-    })
-    .unwrap();
+    save_rows(
+        &db,
+        &RoughColourRow {
+            plan_id: 2,
+            zoned_json: encode_zoned(&watermelon()).unwrap(),
+            fit_json: "{}".to_string(),
+            version: ZONING_FORMAT_VERSION + 1,
+            created: 0,
+        },
+        &[],
+    );
     assert!(format!("{:#}", load_rough_colour(&db, 2).unwrap_err()).contains("newer"));
 }
 
 // ---- photos ----------------------------------------------------------------------------------
 
 fn view_image() -> ResampledImage {
-    let mut mask = PixelMask::new(2, 2);
+    let mut mask = PixelMask::new(2, 2).expect("a small mask");
     mask.set(0, 1, flag::SATURATED);
     ResampledImage {
         grid: WorkingGrid {
@@ -165,23 +134,54 @@ fn view_image() -> ResampledImage {
     }
 }
 
+/// A fit restored on a smaller rig and accepted unchanged keeps every stored view; a
+/// genuine refit stores only the views it used.
 #[test]
-fn cached_photos_round_trip_per_view_and_delete_with_the_plan() {
+fn accepting_a_restored_fit_keeps_the_views_the_rig_no_longer_has() {
     let db = db();
     let image = view_image();
-    assert_eq!(load_view_photos(&db, 3, 0).unwrap(), None);
-    save_rough_colour_with_photos(&db, 3, &colour(watermelon()), &[(2, &image), (5, &image)])
+    let all: Vec<(u32, &ResampledImage)> = (0..8).map(|view| (view, &image)).collect();
+    save_colour(&db, 3, &colour(watermelon()), &all);
+
+    // The window prepared two views of the smaller rig; the restored fit keeps the rest.
+    let db = Arc::new(Mutex::new(db));
+    let vault = Vault::for_test(Arc::clone(&db), None);
+    let accept = |keep_cached: bool| {
+        let loaded = db.lock().unwrap().colour_revision(3).unwrap();
+        let fit = FitWrite {
+            plan_id: 3,
+            colour: colour(watermelon()),
+            photos: vec![(0, view_image()), (1, view_image())],
+            keep_cached,
+            loaded: Some(crate::gui::rough_colour::wizard::state::LoadedColour {
+                revision: loaded,
+                plan_saved: false,
+            }),
+        };
+        write_fit(&vault, fit, &std::sync::atomic::AtomicBool::new(false), |_| {
+            Ok(())
+        })
         .unwrap();
+        cached_views(&db.lock().unwrap(), 3).unwrap()
+    };
+    assert_eq!(accept(true), (0..8).collect::<Vec<u32>>());
+
+    // A genuine refit supersedes the older set.
+    assert_eq!(accept(false), [0, 1]);
+}
+
+#[test]
+fn cached_photos_round_trip_per_view_and_go_with_a_colour_saved_without_them() {
+    let db = db();
+    let image = view_image();
+    assert_eq!(cached_photo(&db, 3, 0), None);
+    save_colour(&db, 3, &colour(watermelon()), &[(2, &image), (5, &image)]);
     assert_eq!(cached_views(&db, 3).unwrap(), vec![2, 5]);
-    assert_eq!(load_view_photos(&db, 3, 2).unwrap(), Some(view_image()));
-    assert_eq!(load_view_photos(&db, 3, 3).unwrap(), None);
+    assert_eq!(cached_photo(&db, 3, 2), Some(view_image()));
+    assert_eq!(cached_photo(&db, 3, 3), None);
 
-    // A colour stored without photos removes the cached ones.
-    save_rough_colour_with_photos(&db, 3, &colour(watermelon()), &[]).unwrap();
-    assert_eq!(cached_views(&db, 3).unwrap(), [] as [u32; 0]);
-
-    save_rough_colour_with_photos(&db, 3, &colour(watermelon()), &[(2, &image)]).unwrap();
-    delete_rough_colour(&db, 3).unwrap();
+    // A color stored without photos removes the cached ones.
+    save_colour(&db, 3, &colour(watermelon()), &[]);
     assert_eq!(cached_views(&db, 3).unwrap(), [] as [u32; 0]);
 }
 
@@ -189,85 +189,185 @@ fn cached_photos_round_trip_per_view_and_delete_with_the_plan() {
 fn accepting_again_replaces_the_colour_and_drops_the_stale_views() {
     let db = db();
     let image = view_image();
-    save_rough_colour_with_photos(&db, 3, &colour(watermelon()), &[(2, &image), (5, &image)])
-        .unwrap();
+    save_colour(&db, 3, &colour(watermelon()), &[(2, &image), (5, &image)]);
     assert_eq!(cached_views(&db, 3).unwrap(), vec![2, 5]);
-    assert_eq!(load_view_photos(&db, 3, 5).unwrap(), Some(view_image()));
+    assert_eq!(cached_photo(&db, 3, 5), Some(view_image()));
 
     // The second Accept prepared only view 2: view 5 must not linger.
     let mut second = colour(watermelon());
     second.fit_json = "{\"fit\":\"second\"}".to_string();
-    save_rough_colour_with_photos(&db, 3, &second, &[(2, &image)]).unwrap();
+    save_colour(&db, 3, &second, &[(2, &image)]);
     assert_eq!(cached_views(&db, 3).unwrap(), vec![2]);
     assert_eq!(load_rough_colour(&db, 3).unwrap(), Some(second));
-    assert_eq!(load_view_photos(&db, 3, 5).unwrap(), None);
+    assert_eq!(cached_photo(&db, 3, 5), None);
+}
 
-    // Deleting the colour deletes its photos too.
-    delete_rough_colour(&db, 3).unwrap();
+/// A color saved on its own does not keep the photos made for the color before it, and
+/// the zones-only read returns the same zones without the fit report.
+#[test]
+fn a_colour_saved_alone_drops_the_old_photos_and_the_zones_read_skips_the_fit_report() {
+    let db = db();
+    let image = view_image();
+    save_colour(&db, 3, &colour(watermelon()), &[(2, &image)]);
+    assert_eq!(cached_views(&db, 3).unwrap(), vec![2]);
+
+    save_colour(&db, 3, &colour(watermelon()), &[]);
     assert_eq!(cached_views(&db, 3).unwrap(), [] as [u32; 0]);
+
+    let full = load_rough_colour(&db, 3).unwrap().expect("stored");
+    let zones = load_rough_colour_zones(&db, 3).unwrap().expect("stored");
+    assert_eq!(full.fit_json, "{\"fit\":true}");
+    assert_eq!(zones.fit_json, "", "the fit report is not read");
+    assert_eq!(zones.zoned, full.zoned);
+    assert_eq!(zones.created, full.created);
+    assert_eq!(load_rough_colour_zones(&db, 99).unwrap(), None);
 }
 
 // ---- pose choice -----------------------------------------------------------------------------
 
+/// Chooses `option` for every stone of plan `plan`'s `layouts` the way the planner does: scored,
+/// then committed by the job that owns the results.
+fn choose_option(db: &Mutex<Database>, plan: i64, layouts: &[RoughLayout], option: PoseOption) {
+    let revision = revision_of(db, plan);
+    let scored = score_poses(revision, plan, layouts, option, choose_poses).expect("scored");
+    let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+    let outcome = commit_poses(&db, plan, &scored, &|| true);
+    drop(db);
+    assert_eq!(outcome.expect("committed"), PoseCommit::Stored);
+}
+
+/// The stored state of plan `plan` as the job reads it.
+fn revision_of(db: &Mutex<Database>, plan: i64) -> PoseRevision {
+    db.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pose_revision(plan)
+        .expect("readable")
+}
+
+/// A vault whose plan 8 has the watermelon color.
+fn coloured() -> Mutex<Database> {
+    let db = db();
+    save_colour(&db, 8, &colour(watermelon()), &[]);
+    Mutex::new(db)
+}
+
+fn choices_of(db: &Mutex<Database>) -> PoseChoices {
+    load_pose_choices(&db.lock().unwrap_or_else(PoisonError::into_inner), 8).expect("readable")
+}
+
 #[test]
 fn the_pose_choice_is_stored_per_stone_and_read_back() {
-    let db = db();
-    let two = layout(2, false);
-    let zoned = watermelon();
+    let db = coloured();
+    // An exact single-stone fit has a unique pose; the second result may turn.
+    let layouts = [layout(1, true), layout(2, false)];
 
     // The default keeps the planner's poses and stores nothing.
-    let kept = choose_and_save_poses(&db, 8, 0, &two, &zoned, PoseGoal::KeepCanonical).unwrap();
-    assert_eq!(kept, vec![0, 0]);
-    assert!(load_pose_choices(&db, 8).unwrap().is_empty());
+    choose_option(&db, 8, &layouts, PoseOption::Keep);
+    assert!(choices_of(&db).is_empty());
 
-    // "Best Color" for the core turns both stones over.
-    let chosen = choose_and_save_poses(&db, 8, 1, &two, &zoned, PoseGoal::MostOfZone(1)).unwrap();
-    assert_eq!(chosen, vec![1, 1]);
-    let stored = load_pose_choices(&db, 8).unwrap();
+    // "Best Color" for the core turns both stones of the second result over.
+    choose_option(&db, 8, &layouts, PoseOption::BestColour);
+    let stored = choices_of(&db);
     assert_eq!(stored.len(), 2);
     assert_eq!(stored.get(&(1, 0)), Some(&1));
 
-    let stone = cube_stone();
-    let turned = posed_stone_pose(&stored, 1, 0, &stone);
+    let none = PlanSettingsOverrides::default();
+    let turned = effective_layout(&layouts[1], 1, &none, &stored);
     assert!(
-        (turned.axes[1][1] + 1.0).abs() < 1e-12,
+        (turned.stones[0].pose.axes[1][1] + 1.0).abs() < 1e-12,
         "the table faces down now"
     );
     // A stone of another layout, or one without a choice, keeps the planner's pose.
-    assert_eq!(posed_stone_pose(&stored, 0, 0, &stone), stone.pose);
+    let kept = effective_layout(&layouts[1], 0, &none, &stored);
+    assert_eq!(kept.stones[0].pose, layouts[1].stones[0].pose);
 
-    // An exact single-stone fit has a unique pose.
-    let exact = layout(1, true);
-    let unique = choose_and_save_poses(&db, 9, 0, &exact, &zoned, PoseGoal::MostOfZone(1)).unwrap();
-    assert_eq!(unique, vec![0]);
+    // Going back to the default clears the choices.
+    choose_option(&db, 8, &layouts, PoseOption::Keep);
+    assert!(choices_of(&db).is_empty());
+}
 
-    // Going back to the default clears the layout's choices.
-    choose_and_save_poses(&db, 8, 1, &two, &zoned, PoseGoal::KeepCanonical).unwrap();
-    assert!(load_pose_choices(&db, 8).unwrap().is_empty());
-    assert!(save_layout_pose_choices(&db, 8, 0, &[0, 4]).is_err());
+/// A pose index no stone has is refused before anything is committed. It fails when the job
+/// stores whatever its evaluator answers.
+#[test]
+fn a_pose_index_out_of_range_is_refused() {
+    let db = coloured();
+    let layouts = [layout(2, false)];
+    let score = |poses: [u8; 2]| {
+        let revision = revision_of(&db, 8);
+        score_poses(revision, 8, &layouts, PoseOption::BestColour, move |_, _, _| {
+            poses.to_vec()
+        })
+    };
+    let error = score([0, 4]).map(|_| ()).expect_err("there is no pose 4");
+    assert!(
+        format!("{error:#}").contains("Pose 4 does not exist"),
+        "{error:#}"
+    );
+    assert!(score([0, 3]).is_ok(), "the last pose exists");
+    let gone = score_poses(
+        revision_of(&db, 9),
+        9,
+        &layouts,
+        PoseOption::BestColour,
+        choose_poses,
+    );
+    let error = gone.map(|_| ()).expect_err("color deleted since");
+    assert!(
+        format!("{error:#}").contains("The plan has no rough color any more"),
+        "{error:#}"
+    );
+    assert!(choices_of(&db).is_empty());
+}
+
+/// Keep clears the wizard's poses and leaves the planner's own choices of the same stones
+/// (zeroing the planner's box pose would keep its lock and Reason only).
+#[test]
+fn keep_clears_the_wizards_poses_and_leaves_the_planners_own_choices() {
+    let db = coloured();
+    let layouts = [layout(1, true), layout(2, false)];
+    db.lock()
+        .unwrap()
+        .set_stone_choice(
+            8,
+            &pleochroma_vault::model::zoning::StoneChoiceRow {
+                layout_index: 1,
+                stone_index: 0,
+                pose: 3,
+                free_pose_json: None,
+                locked: true,
+                reason: "mine".to_string(),
+            },
+        )
+        .unwrap();
+    let planner_choices = || db.lock().unwrap().stone_choices(8).unwrap();
+    choose_option(&db, 8, &layouts, PoseOption::BestColour);
+    let own = planner_choices();
+    assert_eq!(own.len(), 1, "the wizard's poses are no planner choices");
+    assert_eq!((own[0].pose, own[0].locked), (3, true));
+    assert_eq!(choices_of(&db).len(), 2);
+
+    choose_option(&db, 8, &layouts, PoseOption::Keep);
+    assert!(choices_of(&db).is_empty());
+    let own = planner_choices();
+    assert_eq!(own.len(), 1);
+    assert_eq!((own[0].pose, own[0].reason.as_str()), (3, "mine"));
 }
 
 // ---- planner preview -------------------------------------------------------------------------
 
 #[test]
-fn the_planner_previews_a_stone_with_the_plans_zones_in_its_frame() {
+fn the_planner_previews_a_stone_with_the_plans_zones() {
     let db = db();
-    let placement = StonePlacement {
-        pose: pose(1.0),
-        design: DesignPlacement::IDENTITY,
+    assert_eq!(read_plan_color(&db, 6).unwrap().color, StoredColor::Absent);
+    save_colour(&db, 6, &colour(watermelon()), &[]);
+    let StoredColor::Ready(inputs) = read_plan_color(&db, 6).unwrap().color else {
+        panic!("the plan has a color");
     };
-    let host = GemMaterial::diamond();
-    assert!(
-        planner_stone_material(&db, 6, &host, &placement)
-            .unwrap()
-            .is_none()
-    );
-    save_rough_colour(&db, 6, &colour(watermelon())).unwrap();
-    let material = planner_stone_material(&db, 6, &host, &placement)
-        .unwrap()
-        .expect("the plan has a colour");
-    assert_eq!(material.absorption_unit, AbsorptionUnit::PerMm);
-    assert_eq!(material.zoning.as_ref().unwrap().zones.len(), 1);
+    assert_eq!(inputs.rough_zoned.zones.len(), 1);
+    let predictor = FaceUpPredictor::new(&inputs.rough_zoned);
+    let stone = stone_at([0.0; 3]);
+    let identity = DesignPlacement::IDENTITY;
+    assert!(stone_colour(&inputs, &predictor, &stone, identity, None).is_some());
 }
 
 // ---- adopt, and resolution re-attaching the zones --------------------------------------------
@@ -291,10 +391,11 @@ fn adopting_a_stone_creates_the_material_row_and_the_zoning_row() {
     let db = db();
     let rough = watermelon();
     let host = GemMaterial::by_name("Quartz").unwrap_or_else(GemMaterial::diamond);
-    let outcome = adopt_stone(&db, &request(&rough, HostMaterial::BuiltIn(&host))).unwrap();
-    assert_eq!(outcome.material_name, "Melon - Round color");
-    assert!(!outcome.replaced);
-    assert!((outcome.stone_width_mm - 7.0).abs() < 1e-12);
+    let asked = request(&rough, HostMaterial::BuiltIn(&host));
+    let (name, replaced) = adopt_stone(&db, &asked).unwrap();
+    assert_eq!(name, "Melon - Round color");
+    assert!(!replaced);
+    let adopted = adopt_colour("Melon", "Round", &rough, &asked.placement, 7.0).expect("adoptable");
 
     // The ordinary row carries the BASE zone as band rows, so a build that ignores zones shows it.
     let rows = db.get_custom_materials().unwrap();
@@ -315,13 +416,11 @@ fn adopting_a_stone_creates_the_material_row_and_the_zoning_row() {
         .unwrap()
         .expect("zoning row");
     assert!(!stored.relative_to_stone);
-    assert_eq!(Some(&stored.zoning), outcome.material.zoning.as_ref());
-    assert_eq!(outcome.material.absorption_unit, AbsorptionUnit::PerMm);
-    assert!((outcome.material.absorption_path_scale - 2.0).abs() < 1e-6);
+    assert_eq!(stored.zoning, adopted.zoning);
 
     // Adopting again replaces both rows.
-    let again = adopt_stone(&db, &request(&rough, HostMaterial::BuiltIn(&host))).unwrap();
-    assert!(again.replaced);
+    let (_, replaced) = adopt_stone(&db, &asked).unwrap();
+    assert!(replaced);
     assert_eq!(db.get_custom_materials().unwrap().len(), 1);
 }
 
@@ -330,18 +429,19 @@ fn adopting_from_a_catalogue_host_copies_its_optics() {
     let db = db();
     let rough = watermelon();
     let host_material = GemMaterial::by_name("Quartz").unwrap_or_else(GemMaterial::diamond);
-    let first = adopt_stone(&db, &request(&rough, HostMaterial::BuiltIn(&host_material))).unwrap();
+    let (first, _) =
+        adopt_stone(&db, &request(&rough, HostMaterial::BuiltIn(&host_material))).unwrap();
     let host_row = db
         .get_custom_materials()
         .unwrap()
         .into_iter()
-        .find(|r| r.name == first.material_name)
+        .find(|r| r.name == first)
         .unwrap();
 
     let mut second_request = request(&rough, HostMaterial::Custom(&host_row));
     second_request.rough_name = "Second";
-    let second = adopt_stone(&db, &second_request).unwrap();
-    assert_eq!(second.material_name, "Second - Round color");
+    let (second, _) = adopt_stone(&db, &second_request).unwrap();
+    assert_eq!(second, "Second - Round color");
     let copy = db
         .get_custom_materials()
         .unwrap()
@@ -379,7 +479,7 @@ fn adopting_refuses_a_bad_width_and_an_unusable_pose_and_writes_nothing() {
     unnamed.rough_name = " ";
     unnamed.design_title = "";
     assert_eq!(
-        adopt_stone(&db, &unnamed).unwrap().material_name,
+        adopt_stone(&db, &unnamed).unwrap().0,
         "Rough - design color"
     );
 }
@@ -391,11 +491,11 @@ fn two_designs_of_one_plan_get_two_materials() {
     let host = GemMaterial::by_name("Quartz").unwrap_or_else(GemMaterial::diamond);
     let mut oval = request(&rough, HostMaterial::BuiltIn(&host));
     oval.design_title = "Oval";
-    let first = adopt_stone(&db, &request(&rough, HostMaterial::BuiltIn(&host))).unwrap();
-    let second = adopt_stone(&db, &oval).unwrap();
-    assert_ne!(first.material_name, second.material_name);
+    let (first, _) = adopt_stone(&db, &request(&rough, HostMaterial::BuiltIn(&host))).unwrap();
+    let (second, replaced) = adopt_stone(&db, &oval).unwrap();
+    assert_ne!(first, second);
     assert!(
-        !second.replaced,
+        !replaced,
         "the second design does not replace the first"
     );
     assert_eq!(db.get_custom_materials().unwrap().len(), 2);
@@ -406,7 +506,8 @@ fn material_resolution_puts_the_stored_zones_back_on_the_custom_materials() {
     let db = db();
     let rough = watermelon();
     let host = GemMaterial::by_name("Quartz").unwrap_or_else(GemMaterial::diamond);
-    let outcome = adopt_stone(&db, &request(&rough, HostMaterial::BuiltIn(&host))).unwrap();
+    let (name, _) = adopt_stone(&db, &request(&rough, HostMaterial::BuiltIn(&host))).unwrap();
+    let adopted = load_material_zoning(&db, &name).unwrap().expect("zoning row");
     // A second, plain custom material in the same list.
     let mut plain_row = db.get_custom_materials().unwrap()[0].clone();
     plain_row.name = "Plain".to_string();
@@ -440,30 +541,27 @@ fn material_resolution_puts_the_stored_zones_back_on_the_custom_materials() {
         list.iter().all(|m| m.zoning.is_none()),
         "a plain row load has no zones"
     );
-    assert_eq!(attach_zoning(&db, &mut list, 7.0), 1);
+    assert_eq!(attach_zoning_reporting(&db, &mut list, 7.0).attached, 1);
     let zoned = list
         .iter()
         .find(|m| m.name == "Melon - Round color")
         .unwrap();
-    assert_eq!(zoned.zoning.as_ref(), outcome.material.zoning.as_ref());
+    assert_eq!(zoned.zoning.as_ref(), Some(&adopted.zoning));
     assert_eq!(zoned.absorption_unit, AbsorptionUnit::PerMm);
     let plain = list.iter().find(|m| m.name == "Plain").unwrap();
     assert!(plain.zoning.is_none());
 
     // Deleting the zones makes the material plain again.
-    assert_eq!(
-        delete_material_zoning(&db, "Melon - Round color").unwrap(),
-        1
-    );
+    assert_eq!(db.delete_material_zoning("Melon - Round color").unwrap(), 1);
     let mut again: Vec<GemMaterial> = rows.iter().map(gem_material_from_row).collect();
-    assert_eq!(attach_zoning(&db, &mut again, 7.0), 0);
+    assert_eq!(attach_zoning_reporting(&db, &mut again, 7.0).attached, 0);
 }
 
 #[test]
 fn a_relative_library_material_scales_with_the_stone_width() {
     let db = db();
     // Geometry for a 6 mm stone, stored relative to the stone.
-    save_relative_material_zoning(&db, "Library melon", &watermelon(), 6.0).unwrap();
+    store_relative_zones(&db, "Library melon", &watermelon(), 6.0);
     let stored = load_material_zoning(&db, "Library melon").unwrap().unwrap();
     assert!(stored.relative_to_stone);
 
@@ -480,8 +578,6 @@ fn a_relative_library_material_scales_with_the_stone_width() {
     // An unset width means the default stone width (7 mm).
     let default_width = with_stored_zoning(&db, base, 0.0);
     assert!((radius(&default_width) - 3.5).abs() < 1e-9);
-
-    assert!(save_relative_material_zoning(&db, "Bad", &watermelon(), 0.0).is_err());
 }
 
 #[test]
@@ -498,14 +594,14 @@ fn a_damaged_zoning_row_leaves_the_material_plain() {
     material.name = "Broken".to_string();
     assert!(with_stored_zoning(&db, material, 7.0).zoning.is_none());
     assert!(load_material_zoning(&db, "Broken").is_err());
-    save_material_zoning(&db, "Fine", &watermelon(), false).unwrap();
+    store_zones(&db, "Fine", &watermelon());
     assert!(load_material_zoning(&db, "Fine").unwrap().is_some());
 }
 
 #[test]
 fn zones_are_applied_in_place_and_unusable_rows_are_reported() {
     let db = db();
-    save_material_zoning(&db, "Fine", &watermelon(), false).unwrap();
+    store_zones(&db, "Fine", &watermelon());
     db.save_material_zoning(&pleochroma_vault::model::zoning::MaterialZoningRow {
         material_name: "Broken".to_string(),
         zoned_json: "[]".to_string(),
@@ -588,9 +684,7 @@ fn scene(material: GemMaterial) -> SceneState {
 fn a_queued_jobs_zones_are_saved_with_it_and_reattached_when_it_runs() {
     let db = db();
     let zoned_material = GemMaterial::diamond().with_zoning(watermelon());
-    assert!(save_job_zoning(&db, 11, &zoned_material).unwrap());
-    // A plain material stores nothing.
-    assert!(!save_job_zoning(&db, 12, &GemMaterial::diamond()).unwrap());
+    save_legacy_job_zoning(&db, 11, &zoned_material);
 
     // The job's scene comes back from its frozen text without zones (serde skips them) ...
     let mut thawed = scene(GemMaterial::diamond());
@@ -629,15 +723,12 @@ fn a_queued_jobs_zones_are_saved_with_it_and_reattached_when_it_runs() {
 fn pruning_drops_the_rows_of_deleted_owners_only() {
     let db = db();
     let plan = db.save_rough_plan("Plan", 1, "{}", "s", 1).unwrap();
-    save_rough_colour(&db, plan, &colour(watermelon())).unwrap();
-    save_rough_colour(&db, plan + 100, &colour(watermelon())).unwrap();
-    save_job_zoning(&db, 77, &GemMaterial::diamond().with_zoning(watermelon())).unwrap();
+    save_colour(&db, plan, &colour(watermelon()), &[]);
+    save_colour(&db, plan + 100, &colour(watermelon()), &[]);
+    save_legacy_job_zoning(&db, 77, &GemMaterial::diamond().with_zoning(watermelon()));
     assert_eq!(prune_orphans(&db).unwrap(), 2);
-    assert_eq!(
-        db.rough_colour_plan_ids()
-            .unwrap()
-            .into_iter()
-            .collect::<Vec<_>>(),
-        vec![plan]
-    );
+    assert!(load_rough_colour(&db, plan).unwrap().is_some());
+    assert_eq!(load_rough_colour(&db, plan + 100).unwrap(), None);
 }
+
+mod stored_rows;

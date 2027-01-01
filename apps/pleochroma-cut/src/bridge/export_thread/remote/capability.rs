@@ -2,12 +2,14 @@
 //! and checking its advertised limits against the export ([`exceeds_pixel_cap`]).
 
 use crate::{bridge::remote::remote_render, settings::WorkerSettings};
+use pleochroma_dispatch::ChunkPolicy;
 use pleochroma_net::messages::{Backend, RenderCapability};
 
 /// Below this many remaining samples, a remote dispatch (handshake plus calibration round
 /// trip) costs more than it saves. Same reasoning as `batch::HYBRID_MIN_SPP`, with the higher
-/// latency of a network link.
-pub(in crate::bridge::export_thread) const REMOTE_MIN_SPP: u32 = 32;
+/// latency of a network link. It is the floor of [`ChunkPolicy::EXPORT`], the one definition
+/// of the export's chunk sizing.
+pub(in crate::bridge::export_thread) const REMOTE_MIN_SPP: u32 = ChunkPolicy::EXPORT.min_samples;
 
 /// Why remote compute is unavailable. Shown verbatim in the export dialog via
 /// [`RemoteUnavailable::message`].
@@ -25,11 +27,10 @@ impl RemoteUnavailable {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
-            Self::NoWorkerConfigured => "No remote coordinator is configured.".to_string(),
-            Self::Unreachable(e) => format!("Remote coordinator unreachable ({e})."),
+            Self::NoWorkerConfigured => "No coordinator is set up.".to_string(),
+            Self::Unreachable(e) => format!("The coordinator cannot be reached ({e})."),
             Self::LibraryOnly => {
-                "The configured remote serves the design library only -- it has no \
-                 render capacity (no --render lane and no joined workers)."
+                "The coordinator serves the library only. It has no worker that renders."
                     .to_string()
             }
         }
@@ -49,7 +50,7 @@ pub struct RemoteCapability {
     /// (input to `bridge::remote::remote_can_render`).
     pub hdr: bool,
     /// Whether the remote is a [`Backend::Coordinator`] rather than one plain worker. A
-    /// coordinator takes larger requests (`rate::COORDINATOR_CHUNK_TARGET_SECS`) and its rate
+    /// coordinator takes larger requests (`ChunkPolicy::COORDINATOR_EXPORT`) and its rate
     /// is measured over the whole request.
     pub coordinator: bool,
     /// Whether the remote advertised zoning in its `WELCOME` (input to
@@ -58,14 +59,19 @@ pub struct RemoteCapability {
 }
 
 impl RemoteCapability {
-    /// The capability a worker's advertised `render` half describes, for `worker`.
-    const fn from_render(worker: WorkerSettings, render: &RenderCapability) -> Self {
+    /// The capability a worker's advertised `render` half and `zoning` flag describe, for
+    /// `worker`.
+    pub(in crate::bridge::export_thread) const fn from_render(
+        worker: WorkerSettings,
+        render: &RenderCapability,
+        zoning: bool,
+    ) -> Self {
         Self {
             worker,
             max_pixels: render.max_pixels,
             hdr: render.hdr,
             coordinator: matches!(render.backend, Backend::Coordinator { .. }),
-            zoning: false,
+            zoning,
         }
     }
 }
@@ -98,12 +104,7 @@ pub fn probe_remote(
             welcome
                 .render
                 .map_or(Err(RemoteUnavailable::LibraryOnly), |render| {
-                    let capability = RemoteCapability::from_render(worker, &render);
-                    let capability = RemoteCapability {
-                        zoning,
-                        ..capability
-                    };
-                    Ok(capability)
+                    Ok(RemoteCapability::from_render(worker, &render, zoning))
                 })
         }
         Err(e) => Err(RemoteUnavailable::Unreachable(e.to_string())),
@@ -161,6 +162,7 @@ mod tests {
                 threads: 8,
                 gpus: 2,
             }),
+            false,
         );
         assert!(coordinator.coordinator);
         assert_eq!(coordinator.max_pixels, 1_000_000);
@@ -175,6 +177,7 @@ mod tests {
             let plain = RemoteCapability::from_render(
                 WorkerSettings::default(),
                 &render_capability(backend),
+                false,
             );
             assert!(!plain.coordinator);
         }
@@ -193,21 +196,22 @@ mod tests {
     }
 
     #[test]
-    fn remote_unavailable_messages_are_distinct_and_human_readable() {
-        assert!(
-            RemoteUnavailable::NoWorkerConfigured
-                .message()
-                .contains("No remote coordinator")
-        );
-        assert!(
-            RemoteUnavailable::LibraryOnly
-                .message()
-                .contains("library only")
-        );
-        assert!(
-            RemoteUnavailable::Unreachable("boom".to_string())
-                .message()
-                .contains("boom")
-        );
+    fn the_reasons_for_no_remote_rendering_are_sentences_with_one_name() {
+        for (reason, expected) in [
+            (
+                RemoteUnavailable::NoWorkerConfigured,
+                "No coordinator is set up.",
+            ),
+            (
+                RemoteUnavailable::Unreachable("cut off".into()),
+                "The coordinator cannot be reached (cut off).",
+            ),
+            (
+                RemoteUnavailable::LibraryOnly,
+                "The coordinator serves the library only. It has no worker that renders.",
+            ),
+        ] {
+            assert_eq!(reason.message(), expected);
+        }
     }
 }

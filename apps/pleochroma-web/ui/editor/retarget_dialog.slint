@@ -1,6 +1,32 @@
 import { Button, CheckBox, ComboBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
 import { Theme } from "../components/theme.slint";
 import { AppModel } from "../models/app_model.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { AdvancedNote } from "../components/advanced_note.slint";
+import { CompareModel } from "../models/compare_model.slint";
+import { CompareView } from "../components/compare_view.slint";
+import { Segment, SegmentBar } from "../components/segment_bar.slint";
+
+// What the Risk column of a row says (`pleochroma_editor::retarget::view::RowRisk`): a tier
+// left alone, nothing to measure against, or the margin's rating.
+export enum RetargetRisk { not-changed, no-measure, safe, marginal, windows }
+
+// The colors of the words in the proposal table, picked from the theme so that High Contrast
+// reaches them.
+export global RetargetInk {
+    pure public function risk(risk: RetargetRisk) -> color {
+        if risk == RetargetRisk.safe {
+            return Theme.accent-emerald;
+        }
+        if risk == RetargetRisk.marginal {
+            return Theme.accent-amber;
+        }
+        if risk == RetargetRisk.windows {
+            return Theme.accent-ruby;
+        }
+        return Theme.text-muted;
+    }
+}
 
 // One reviewable row of a retarget proposal (`pleochroma_editor::retarget::view::RetargetRowView`).
 export struct RetargetRow {
@@ -10,11 +36,12 @@ export struct RetargetRow {
     old-angle: string,
     new-angle: string,
     margin: string,
+    risk: RetargetRisk,
     risk-label: string,
-    risk-color: color,
 }
 
-// "Retarget for material": the target material, the algorithm, the proposal rows and Apply.
+// "Retarget for material": the target material, the algorithm, the proposal rows, the
+// embedded before/after comparison (shown while `CompareModel.embedded-open`) and Apply.
 // Pushed by `src/editor/retarget`.
 export global RetargetModel {
     in-out property <bool> is-open: false;
@@ -36,7 +63,6 @@ export global RetargetModel {
     in property <string> target-error: "";
     in property <[RetargetRow]> rows: [];
     in property <[string]> notes: [];
-    in property <[string]> anchored-errors: [];
     in property <string> solve-error: "";
     // An Optimize-mode search is running in the solve Worker.
     in property <bool> is-busy: false;
@@ -49,6 +75,8 @@ export global RetargetModel {
     callback close();
     // The mode, crown or target changed: rebuild the proposal.
     callback proposal-changed();
+    // A key was typed in the RI Override field: the held proposal no longer stands.
+    callback target-edited();
     callback cancel-optimize();
     callback apply();
 }
@@ -58,58 +86,59 @@ component Lbl inherits Text {
     color: Theme.text-muted;
 }
 
+// The columns of the proposal table, for the header and the rows: how wide each is, and its
+// share of the row on a phone-width dialog. The numbers are the room the longest value takes
+// ("+12.54\u{b0} est.", "Not changed"), so MARGIN keeps the mark that says it is an estimate.
+global TableColumns {
+    out property <length> number: 20px;
+    out property <length> block: 46px;
+    out property <length> old-angle: 44px;
+    out property <length> new-angle: 64px;
+    out property <length> margin: 70px;
+    out property <length> risk: 78px;
+    out property <float> number-share: 14;
+    out property <float> block-share: 42;
+    out property <float> old-share: 38;
+    out property <float> new-share: 44;
+    out property <float> margin-share: 66;
+    out property <float> risk-share: 75;
+}
+
 // One column of the proposal table: `fixed` wide, or (`narrow`) sharing the row's width by
 // the `share` stretch factor so the header and the rows always end at the card's edge.
 component Col inherits Text {
     in property <bool> narrow;
     in property <length> fixed;
-    in property <float> share: 3;
+    in property <float> share;
     preferred-width: root.narrow ? 0px : root.fixed;
     min-width: root.narrow ? 0px : root.fixed;
     max-width: root.narrow ? 100000px : root.fixed;
     horizontal-stretch: root.narrow ? root.share : 0;
 }
 
-// The Retarget dialog; mounted by `app.slint` while `RetargetModel.is-open`.
-export component RetargetDialog inherits Rectangle {
-    background: Theme.overlay-backdrop;
+// The controls column of the Retarget dialog: the header, target material, mode and
+// crown controls, errors, the proposal table and the Close / Apply footer. In the wide
+// dialog with an embedded comparison (`CompareModel.embedded-open`) the column shares the
+// card with the compare view beside it; on a narrow card the comparison is a second page
+// of the body behind the Options / Comparison segment.
+component RetargetControls inherits VerticalLayout {
+    // Phone-width rules: the mode row and the proposal table drop what does not fit.
+    in property <bool> narrow: false;
+    // The card is too narrow for both columns: the segment switches pages.
+    in property <bool> show-page-switch: false;
+    // Narrow card only: the second page (the comparison pane) is showing instead of the controls.
+    in-out property <bool> pane-page: false;
 
-    // A phone-width window: the mode row and the proposal table drop what does not fit.
-    property <bool> narrow: root.width < 520px;
+    padding: 16px;
+    spacing: 8px;
 
-    TouchArea {
-        clicked => { RetargetModel.close(); }
+    // Whether a control the Simple interface hides holds a value that is not its default.
+    pure function advanced-in-use() -> bool {
+        return RetargetModel.mode-index != 0
+            || RetargetModel.crown-fraction != 0.0
+            || RetargetModel.scale-crown-by-ratio
+            || !RetargetModel.crown-follows-pavilion;
     }
-
-    FocusScope {
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                RetargetModel.close();
-                return accept;
-            }
-            reject
-        }
-    }
-
-    Rectangle {
-        width: min(600px, root.width - 32px);
-        height: min(640px, root.height - 32px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
-        background: Theme.bg-card;
-        border-radius: Theme.radius-md;
-        border-width: 1px;
-        border-color: Theme.border-medium;
-        drop-shadow-blur: 20px;
-        drop-shadow-color: Theme.toast-shadow;
-        clip: true;
-
-        TouchArea {}
-
-        VerticalLayout {
-            padding: 16px;
-            spacing: 8px;
 
             Text {
                 text: "Retarget for Material";
@@ -118,11 +147,46 @@ export component RetargetDialog inherits Rectangle {
                 color: Theme.text-primary;
             }
             Text {
-                text: "Proposes new facet angles for another material. Shift makes the pavilion just steep enough to stay safe in it, and the crown follows; a material with a higher index needs no angle to move. Optimize searches the free tiers for the target. Apply changes the angles and the design's material in one undo step.";
+                text: "Proposes new facet angles for another material. Shift makes the pavilion just steep enough to stay safe in it, and the crown follows; a material with a higher index needs no angle to move. Optimize starts from the Shift result and searches every crown and pavilion angle for the target, pinned facets included. Apply changes the angles and the design's material in one undo step.";
                 font-size: 10px;
                 color: Theme.text-muted;
                 wrap: word-wrap;
             }
+            // Narrow card: the comparison pane is a second page of the same body.
+            if root.show-page-switch: HorizontalLayout {
+                spacing: 4px;
+                SegmentBar {
+                    width: page_row.preferred-width + 4px;
+                    page_row := HorizontalLayout {
+                        x: 2px;
+                        padding: 2px;
+                        spacing: 2px;
+                        Segment {
+                            text: "Options";
+                            hint: "Show the target material, the stage and the proposal table.";
+                            on: !root.pane-page;
+                            picked => { root.pane-page = false; }
+                        }
+                        Segment {
+                            text: "Comparison";
+                            hint: "Show the Before and After stones, side by side, as an overlay or with a split slider.";
+                            on: root.pane-page;
+                            picked => { root.pane-page = true; }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            // Narrow card, Comparison page: the pane fills the body.
+            if root.show-page-switch && root.pane-page: CompareView {
+                vertical-stretch: 1;
+                min-height: 240px;
+            }
+
+            if !(root.show-page-switch && root.pane-page): VerticalLayout {
+            spacing: 8px;
+            if !GuideModel.shows-advanced() && root.advanced-in-use(): AdvancedNote {}
 
             HorizontalLayout {
                 spacing: 10px;
@@ -137,6 +201,7 @@ export component RetargetDialog inherits Rectangle {
                         enabled: !RetargetModel.is-busy;
                         model: RetargetModel.material-options;
                         current-index <=> RetargetModel.target-material-index;
+                        accessible-label: "Target Material";
                         // Picking a material drops a custom n_D (the field is an override).
                         selected => {
                             RetargetModel.target-ri-override-text = "";
@@ -151,10 +216,14 @@ export component RetargetDialog inherits Rectangle {
                     LineEdit {
                         min-width: 0px;
                         text <=> RetargetModel.target-ri-override-text;
+                        accessible-label: "Custom Refractive Index n_D";
                         placeholder-text: "auto";
+                        edited => { RetargetModel.target-edited(); }
                         accepted => { RetargetModel.proposal-changed(); }
+                        property <int> claim-probe: AppModel.focus-probe;
+                        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
                         changed has-focus => {
-                            AppModel.text-focus = self.has-focus;
+                            AppModel.report-text-focus(self.has-focus);
                             if !self.has-focus { RetargetModel.proposal-changed(); }
                         }
                     }
@@ -174,7 +243,7 @@ export component RetargetDialog inherits Rectangle {
                 wrap: word-wrap;
             }
 
-            HorizontalLayout {
+            if GuideModel.shows-advanced(): HorizontalLayout {
                 spacing: 10px;
                 VerticalLayout {
                     width: root.narrow ? 110px : 150px;
@@ -185,6 +254,7 @@ export component RetargetDialog inherits Rectangle {
                         enabled: !RetargetModel.is-busy;
                         model: ["Shift", "Optimize"];
                         current-index <=> RetargetModel.mode-index;
+                        accessible-label: "Mode";
                         selected => { RetargetModel.proposal-changed(); }
                     }
                 }
@@ -202,6 +272,7 @@ export component RetargetDialog inherits Rectangle {
                         minimum: 0.0;
                         maximum: 1.0;
                         value <=> RetargetModel.crown-fraction;
+                        accessible-label: "Crown Fraction of the Pavilion Shift";
                         enabled: !RetargetModel.scale-crown-by-ratio && !RetargetModel.crown-follows-pavilion && !RetargetModel.is-busy;
                         changed(value) => {
                             if RetargetModel.mode-index == 0 { RetargetModel.proposal-changed(); }
@@ -228,7 +299,7 @@ export component RetargetDialog inherits Rectangle {
                 }
             }
             // On a phone-width dialog the checkboxes get their own lines under the mode row.
-            if root.narrow: VerticalLayout {
+            if GuideModel.shows-advanced() && root.narrow: VerticalLayout {
                 HorizontalLayout {
                     CheckBox {
                         enabled: !RetargetModel.is-busy;
@@ -274,14 +345,10 @@ export component RetargetDialog inherits Rectangle {
                 }
             }
 
-            for error in RetargetModel.anchored-errors: Text {
-                text: "Adopt the meet constraint of " + error + " first: the search cannot move an anchored tier.";
-                font-size: 10px;
-                color: Theme.danger;
-                wrap: word-wrap;
-            }
+            // The Worker's own sentence: a refused check, a failed search or a design that
+            // does not solve.
             if RetargetModel.solve-error != "": Text {
-                text: "The design does not solve: " + RetargetModel.solve-error;
+                text: RetargetModel.solve-error;
                 font-size: 10px;
                 color: Theme.danger;
                 wrap: word-wrap;
@@ -300,36 +367,40 @@ export component RetargetDialog inherits Rectangle {
                     spacing: 6px;
                     // The NAME column is dropped on a phone-width dialog, where the fixed
                     // columns would push MARGIN and RISK out of view. Narrow, the columns
-                    // share the width by stretch factor (# 1, the rest 3), so the header and
-                    // rows end at the card's edge.
-                    Col { narrow: root.narrow; fixed: 28px; share: 1; text: "#"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
-                    Col { narrow: root.narrow; fixed: 60px; text: "BLOCK"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
-                    if !root.narrow: Text { horizontal-stretch: 1; text: "NAME"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
-                    Col { narrow: root.narrow; fixed: 62px; text: "OLD"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
-                    Col { narrow: root.narrow; fixed: 62px; text: "NEW"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
-                    Col { narrow: root.narrow; fixed: 56px; text: "MARGIN"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
-                    Col { narrow: root.narrow; fixed: 64px; text: "RISK"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
+                    // share the width by their stretch factors, so the header and rows end at
+                    // the card's edge.
+                    Col { narrow: root.narrow; fixed: TableColumns.number; share: TableColumns.number-share; text: "#"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
+                    Col { narrow: root.narrow; fixed: TableColumns.block; share: TableColumns.block-share; text: "BLOCK"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
+                    if !root.narrow: Text { horizontal-stretch: 1; preferred-width: 0px; text: "NAME"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
+                    Col { narrow: root.narrow; fixed: TableColumns.old-angle; share: TableColumns.old-share; text: "OLD"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
+                    Col { narrow: root.narrow; fixed: TableColumns.new-angle; share: TableColumns.new-share; text: "NEW"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
+                    Col { narrow: root.narrow; fixed: TableColumns.margin; share: TableColumns.margin-share; text: "MARGIN"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
+                    Col { narrow: root.narrow; fixed: TableColumns.risk; share: TableColumns.risk-share; text: "RISK"; font-size: 9px; font-weight: 700; color: Theme.text-muted; }
                 }
                 ScrollView {
                     vertical-stretch: 1;
                     // The rows are laid out at the visible width, like the header above.
                     content-width: self.visible-width;
                     VerticalLayout {
-                        spacing: 2px;
+                        // The rows stand under each other from the top: without this a short
+                        // table is spread over the whole height.
+                        alignment: start;
+                        spacing: 4px;
                         for row in RetargetModel.rows: HorizontalLayout {
                             spacing: 6px;
-                            Col { narrow: root.narrow; fixed: 28px; share: 1; text: "" + (row.tier-index + 1); font-size: 10px; color: Theme.text-secondary; }
-                            Col { narrow: root.narrow; fixed: 60px; text: row.block; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
-                            if !root.narrow: Text { horizontal-stretch: 1; text: row.name; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
-                            Col { narrow: root.narrow; fixed: 62px; text: row.old-angle; font-size: 10px; color: Theme.text-muted; overflow: elide; }
-                            Col { narrow: root.narrow; fixed: 62px; text: row.new-angle; font-size: 10px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
-                            Col { narrow: root.narrow; fixed: 56px; text: row.margin; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
-                            Col { narrow: root.narrow; fixed: 64px; text: row.risk-label; font-size: 10px; font-weight: 700; color: row.risk-color; overflow: elide; }
+                            Col { narrow: root.narrow; fixed: TableColumns.number; share: TableColumns.number-share; text: "" + (row.tier-index + 1); font-size: 10px; color: Theme.text-secondary; }
+                            Col { narrow: root.narrow; fixed: TableColumns.block; share: TableColumns.block-share; text: row.block; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
+                            if !root.narrow: Text { horizontal-stretch: 1; preferred-width: 0px; text: row.name; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
+                            Col { narrow: root.narrow; fixed: TableColumns.old-angle; share: TableColumns.old-share; text: row.old-angle; font-size: 10px; color: Theme.text-muted; overflow: elide; }
+                            Col { narrow: root.narrow; fixed: TableColumns.new-angle; share: TableColumns.new-share; text: row.new-angle; font-size: 10px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                            Col { narrow: root.narrow; fixed: TableColumns.margin; share: TableColumns.margin-share; text: row.margin; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
+                            Col { narrow: root.narrow; fixed: TableColumns.risk; share: TableColumns.risk-share; text: row.risk-label; font-size: 10px; font-weight: 700; color: RetargetInk.risk(row.risk); overflow: elide; }
                         }
                     }
                 }
             }
             if RetargetModel.rows.length == 0: Rectangle { vertical-stretch: 1; }
+            }
 
             HorizontalLayout {
                 spacing: 8px;
@@ -345,6 +416,77 @@ export component RetargetDialog inherits Rectangle {
                     clicked => { RetargetModel.apply(); }
                 }
             }
+}
+
+// The Retarget dialog; mounted by `app.slint` while `RetargetModel.is-open`. While the held
+// proposal is in the comparison session (`CompareModel.embedded-open`) the compare view is
+// embedded beside the controls (desktop `components/retarget_dialog.slint`): the controls
+// take their 480 px column and the compare view the rest; on a narrow card the compare view
+// is a second page behind the Options / Comparison segment. Retarget's Apply closes the
+// embedded session.
+export component RetargetDialog inherits Rectangle {
+    background: Theme.overlay-backdrop;
+    // Narrow card only: the second page (the comparison pane) is showing instead of the controls.
+    property <bool> pane-page: false;
+
+    TouchArea {
+        clicked => { RetargetModel.close(); }
+    }
+
+    FocusScope {
+        // Lies over the backdrop: a press must reach its TouchArea at the first click.
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                RetargetModel.close();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    card := Rectangle {
+        property <bool> side-by-side: CompareModel.embedded-open;
+        // The comparison needs 310 px for its two switches and its table. Below an 840 px card
+        // (480 px of controls, that and three gaps of 16 px) it moves behind the Options /
+        // Comparison switch and the controls take the whole card.
+        property <bool> narrow-card: !card.side-by-side || root.width < 888px;
+        // The controls with their padding: the whole card, or their 480 px column.
+        property <length> controls-width: card.narrow-card ? card.width : 512px;
+        width: card.side-by-side ? min(root.width - 48px, 1280px) : min(root.width - 32px, 600px);
+        height: min(root.height - (card.side-by-side ? 48px : 32px), card.side-by-side ? 820px : 640px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.bg-card;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-medium;
+        drop-shadow-blur: 20px;
+        drop-shadow-color: Theme.toast-shadow;
+        clip: true;
+
+        TouchArea {}
+
+        // One instance whether the comparison is open or not: typing in RI Override drops
+        // the comparison, and a second instance would take the field and its focus away.
+        RetargetControls {
+            x: 0px;
+            y: 0px;
+            width: card.controls-width;
+            height: parent.height;
+            narrow: root.width < 520px;
+            show-page-switch: card.side-by-side && card.narrow-card;
+            pane-page <=> root.pane-page;
+        }
+
+        // The complete comparison stays in this dialog, including split, optical
+        // figures and tilt averages.
+        if !card.narrow-card: CompareView {
+            x: card.controls-width;
+            y: 16px;
+            width: card.width - card.controls-width - 16px;
+            height: card.height - 32px;
         }
     }
 }

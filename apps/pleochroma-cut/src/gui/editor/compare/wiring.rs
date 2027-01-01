@@ -3,24 +3,28 @@
 //! Both surfaces share the rendering, camera, metrics and guarded Apply machinery.
 
 use super::{
-    host::{self, NewLive, POPPED_OUT_STATUS, Surface, SurfaceHandle, TRACED_DEBOUNCE},
-    metrics::SessionMetrics,
-    origins::{self, KeepGuard, OpenRequest, VariantSide},
-    render,
-    session::{self, CompareOrigin, CompareSession, Renderer},
+    entries::{self, Entry, Opening, Refusal},
+    follow::Follow,
+    host::{self, NewLive, Surface, SurfaceHandle, TRACED_DEBOUNCE},
+    origins::{self, OpenRequest, VariantSide},
 };
 use crate::{
-    CompareModel, CompareWindow, EditorModel, HelpModel, MainWindow, RetargetModel, ViewportModel,
+    CompareModel, CompareWindow, EditorModel, MainWindow,
     bridge::render_thread::RenderContext,
     gui::{
-        editor::{callbacks, state::EditorState, view::SolidLastSolved},
-        show_toast,
-        solid_preview::preview_state::{CameraPose, SolidPreviewState},
-        tutorial_events::raise,
+        editor::state::EditorState, messages::MessageKind, show_toast,
+        solid_preview::preview_state::CameraPose, tutorial_events::raise,
     },
 };
-use pleochroma::optics::LightingPreset;
-use pleochroma_editor::guide::solving_events::COMPARE_WINDOW_OPENED;
+use pleochroma_editor::{
+    DesignWatch,
+    compare_view::{
+        origins::{Reference, reference_options},
+        session::{self, CompareOrigin, Renderer, SolveFailure},
+        sizes::pixel_size,
+    },
+    guide::solving_events::COMPARE_WINDOW_OPENED,
+};
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel, Weak};
 use std::{
     cell::RefCell,
@@ -39,19 +43,14 @@ pub(super) struct CompareDeps {
     pub(super) state: Rc<RefCell<EditorState>>,
     /// The render context (custom materials, the live camera pose).
     pub(super) render_ctx: Arc<Mutex<RenderContext>>,
-    /// The shared solid viewport, for Retarget's Discard revert.
-    pub(super) preview_state: Arc<SolidPreviewState>,
-    /// The shared solve cache, for Retarget's Discard revert.
-    pub(super) solid_last_solved: SolidLastSolved,
+    /// The design the editor holds; readable while the state is borrowed.
+    pub(super) watch: DesignWatch,
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The entry handles, kept for the places that open a comparison without a
     /// `CompareModel` callback of their own (the Variants view). UI-thread-only.
-    static ENTRY_DEPS: RefCell<Option<CompareDeps>> = const { RefCell::new(None) };
-    /// The "Compare against" picker index the frames on screen were built for, so a refused
-    /// picker change can put the `ComboBox` back. UI-thread-only.
-    static SHOWN_REFERENCE_INDEX: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static ENTRY_DEPS: Option<CompareDeps>, holds: Option::is_some;
 }
 
 /// Closes the compare window and the embedded pane if they are open -- called
@@ -62,39 +61,10 @@ pub(in crate::gui) fn close_compare_window() {
     host::close_window(true);
 }
 
-/// Forgets the entry handles, the live session and the pop-out window, so the next main window
-/// does not reuse their callbacks (they hold the old `MainWindow` handle).
-/// See `gui::window_release`.
-pub(in crate::gui::editor) fn release_window_state() {
-    let deps = ENTRY_DEPS.with(|cell| cell.borrow_mut().take());
-    drop(deps);
-    host::release();
-}
-
-/// The Retarget dialog is still open after its popped-out session went away: the
-/// pane takes the (current) proposal back.
-fn restore_embedded_if_open(ui: &MainWindow) {
-    if ui.global::<RetargetModel>().get_is_open() {
-        ui.global::<CompareModel>().invoke_open_retarget_embedded();
-    }
-}
-
-/// Closes the window session (`hide` is `false` from the titlebar close, which
-/// hides the window itself) and, for a Retarget session, hands it back to the
-/// dialog's pane.
-fn close_window_and_restore(deps: &CompareDeps, hide: bool) {
-    let origin = host::close_window(hide);
-    if origin == Some(CompareOrigin::Retarget)
-        && let Some(ui) = deps.ui.upgrade()
-    {
-        restore_embedded_if_open(&ui);
-    }
-}
-
-/// "Keep after": re-checks that the originating feature would still commit what
-/// was compared, closes the window, then invokes that feature's OWN Apply handler
-/// (`RetargetModel.apply()` / `EditorModel.optimize_apply()`), so undo, dirty and
-/// generation bookkeeping are exactly the Apply button's.
+/// "Apply This Candidate" of the pane: re-checks that Optimize would still commit what was
+/// compared, closes the pane, then invokes its OWN Apply handler
+/// (`EditorModel.optimize_apply()`), so undo, dirty and generation bookkeeping are
+/// exactly the Apply button's.
 fn on_keep(deps: &CompareDeps) {
     let Some(ui) = deps.ui.upgrade() else {
         return;
@@ -106,76 +76,36 @@ fn on_keep(deps: &CompareDeps) {
         let Ok(st) = deps.state.try_borrow() else {
             return;
         };
-        origins::guard_still_matches(&guard, &ui, &st, &deps.render_ctx)
+        origins::guard_still_matches(&guard, &st)
     };
     if !still_current {
         show_toast(
             &ui,
             "The change you compared is no longer the pending one -- open Compare again to \
              see the current one.",
-            "warning",
+            MessageKind::Warning,
         );
         return;
     }
-    close_active_surface();
-    match guard {
-        KeepGuard::Retarget(_) => ui.global::<RetargetModel>().invoke_apply(),
-        KeepGuard::Optimize { .. } => ui.global::<EditorModel>().invoke_optimize_apply(),
-        KeepGuard::Snapshot | KeepGuard::Variants => {}
-    }
+    host::close_embedded_session();
+    ui.global::<EditorModel>().invoke_optimize_apply();
 }
 
-/// "Discard": closes the window and turns the originating feature's viewport
-/// ghost off -- Retarget's through the dialog's own revert, Optimize's "Preview"
-/// checkbox through its own toggle handler (and a serial bump the inspector watches
-/// to untick the box). The pending proposal/result itself stays, so the cutter can
-/// adjust it and compare again.
+/// "Discard" of the pane: closes it and turns the Optimize tab's "Preview" checkbox off
+/// through its own toggle handler. The pending result itself stays, so the cutter can adjust
+/// it and compare again.
 fn on_discard(deps: &CompareDeps) {
-    let origin = close_active_surface();
+    host::close_embedded_session();
     let Some(ui) = deps.ui.upgrade() else {
         return;
     };
-    match origin {
-        Some(CompareOrigin::Retarget) => {
-            if let Ok(st) = deps.state.try_borrow() {
-                callbacks::discard_retarget_preview(
-                    &ui,
-                    &deps.render_ctx,
-                    &deps.preview_state,
-                    &deps.solid_last_solved,
-                    &st,
-                );
-            }
-            restore_embedded_if_open(&ui);
-        }
-        Some(CompareOrigin::Optimize) => {
-            let model = ui.global::<CompareModel>();
-            model.set_optimize_preview_reset_serial(
-                model.get_optimize_preview_reset_serial().wrapping_add(1),
-            );
-            ui.global::<EditorModel>()
-                .invoke_optimize_preview_toggled(false);
-        }
-        Some(CompareOrigin::Snapshot | CompareOrigin::Variants) | None => {}
-    }
-}
-
-/// Optimizer sessions live in the main window; snapshot and variant windows retain their
-/// independent native close behavior. Dropping a session rejects all its late frames.
-fn close_active_surface() -> Option<CompareOrigin> {
-    let (surface, origin) = host::live_kind()?;
-    match surface {
-        Surface::Window => {
-            host::close_window(true);
-        }
-        Surface::Embedded => host::close_embedded_session(),
-    }
-    Some(origin)
+    ui.global::<EditorModel>()
+        .invoke_optimize_preview_toggled(false);
 }
 
 /// Registers the view callbacks both surfaces share on `model`: orbit, zoom, reset,
-/// the drag release rule, and the layout, renderer and size switches. Each acts only
-/// while the live session sits on `surface`.
+/// the drag release rule, and the layout, renderer and size switches. Each acts on the
+/// live session of `surface` only.
 fn register_view_callbacks(model: &CompareModel<'_>, surface: Surface) {
     model.on_orbit(move |dx, dy| {
         host::change_pose(surface, |pose, _| session::orbit(pose, dx, dy));
@@ -194,121 +124,108 @@ fn register_view_callbacks(model: &CompareModel<'_>, surface: Surface) {
     // `request_frames` also bumps the generation and re-reads `mode_index` for the
     // solid request's `overlay_wanted`: entering Overlay (even with an unchanged camera)
     // therefore builds the difference layer, and leaving it simply stops building it.
-    model.on_mode_changed(move |_| {
+    model.on_mode_changed(move || {
         let Some(handle) = host::handle(surface) else {
             return;
         };
         let renderer = Renderer::from_index(handle.with_model(|model| model.get_renderer_index()));
         if host::layout_switched(surface, renderer) {
-            host::request_frames(TRACED_DEBOUNCE);
+            host::request_frames(surface, TRACED_DEBOUNCE);
         }
     });
     model.on_renderer_changed(move |index| {
         if host::set_renderer(surface, Renderer::from_index(index)) {
-            host::request_frames(Duration::ZERO);
+            host::request_frames(surface, Duration::ZERO);
         }
     });
     model.on_size_changed(move |width, height| {
         let Some(handle) = host::handle(surface) else {
             return;
         };
-        let size = render::pixel_size(width, height, handle.scale_factor());
+        let size = pixel_size(width, height, handle.scale_factor());
         if host::set_size(surface, size) {
-            host::request_frames(TRACED_DEBOUNCE);
+            host::request_frames(surface, TRACED_DEBOUNCE);
         }
     });
 }
 
-/// A refused reference change retains its frames, camera and picker selection. This
+/// Says `text` in the main window, where the buttons of a comparison are.
+pub(super) fn tell(ui: &MainWindow, text: &str, kind: MessageKind) {
+    show_toast(ui, text, kind);
+}
+
+/// "Compare Against" of the pane: re-opens the Optimize comparison with the other
+/// reference. A refused reference change retains its frames, camera and picker selection. This
 /// user action differs from a superseded Retarget proposal, whose old frames must go.
-fn change_reference(deps: &CompareDeps, surface: Surface, index: i32) {
-    if host::live_kind() != Some((surface, CompareOrigin::Optimize)) {
-        return;
-    }
-    let Some(ui) = deps.ui.upgrade() else {
+fn change_reference(deps: &CompareDeps, index: i32) {
+    let shown = host::with_live_on(Surface::Embedded, |live| {
+        (live.origin(), live.reference_index())
+    });
+    let Some((pane, (CompareOrigin::Optimize, previous))) = shown else {
         return;
     };
-    let request = deps.state.try_borrow().ok().map(|st| {
-        origins::optimize_request(&st, &deps.render_ctx, origins::Reference::from_index(index))
-    });
-    match request {
-        Some(Ok(request)) => {
-            let lighting = LightingPreset::from_index(
-                ui.global::<ViewportModel>().get_selected_lighting_index(),
-            );
-            open_session(deps, surface, request, lighting);
-        }
-        refused => {
-            if let Some(Err(reason)) = refused {
-                show_toast(&ui, &reason, "info");
-            }
-            if let Some(handle) = host::handle(surface) {
-                let shown = SHOWN_REFERENCE_INDEX.with(std::cell::Cell::get);
-                handle.with_model(|model| model.set_reference_index(shown));
-            }
+    let entry = Entry::Optimize(Reference::from_index(index));
+    if let Err(refusal) = entries::try_open(deps, entry, Opening::Asked) {
+        pane.with_model(|model| model.set_reference_index(previous));
+        let (text, kind) = match refusal {
+            Refusal::Told => return,
+            Refusal::Because(text) => (text, MessageKind::Info),
+            Refusal::Failed(text) => (text, MessageKind::Error),
+        };
+        if let Some(ui) = deps.ui.upgrade() {
+            tell(&ui, &text, kind);
         }
     }
 }
 
-/// Registers the window's own callbacks -- once, when the window is created.
-fn register_window_callbacks(window: &CompareWindow, deps: &CompareDeps) {
+/// Registers the window's own callbacks -- once, when the window is created. The window shows
+/// only comparisons with nothing to keep.
+pub(super) fn register_window_callbacks(window: &CompareWindow, deps: &CompareDeps) {
     let model = window.global::<CompareModel>();
     register_view_callbacks(&model, Surface::Window);
-    let keep_deps = deps.clone();
-    model.on_keep(move || on_keep(&keep_deps));
-    let discard_deps = deps.clone();
-    model.on_discard(move || on_discard(&discard_deps));
-    let close_deps = deps.clone();
-    model.on_close(move || close_window_and_restore(&close_deps, true));
-    // "Compare against": re-opens the Optimize comparison on the same surface; the frames are
-    // cleared (the new pair never shows under the old one) and the camera is carried over
-    // (`open_session`'s pose hand-over).
-    let reference_deps = deps.clone();
-    model.on_reference_changed(move |index| {
-        change_reference(&reference_deps, Surface::Window, index);
-    });
+    model.on_close(|| host::close_window(true));
     // The metrics strip's tilt average and pattern rating start by themselves once the strip is
     // shown (`host::on_session_built`); these buttons start one again after a Cancel or a failure.
     model.on_tilt_requested(|| host::start_tilt(Surface::Window));
     model.on_tilt_cancelled(|| host::cancel_tilt(Surface::Window));
     model.on_pattern_requested(|| host::start_pattern(Surface::Window));
-    // The window's "?" button: its own `HelpModel` instance hands the topic to the main window,
-    // which owns the help window.
-    let help_ui = deps.ui.clone();
-    window.global::<HelpModel>().on_open_topic(move |topic| {
-        let Some(ui) = help_ui.upgrade() else {
-            return;
-        };
-        if let Err(message) = crate::gui::help::open_topic(&ui, topic.as_str()) {
-            show_toast(&ui, &message, "error");
-        }
-    });
-    // The titlebar X is "Close": the proposal stays pending, nothing is reverted.
-    let x_deps = deps.clone();
+    crate::gui::help::wire_help_buttons(window, &deps.ui);
+    // The titlebar X is "Close": the window hides itself, so only the session goes.
+    let x_window = window.as_weak();
     window.window().on_close_requested(move || {
-        close_window_and_restore(&x_deps, false);
+        host::close_window(false);
+        if let Some(window) = x_window.upgrade() {
+            crate::gui::keyboard_home::hidden(&window);
+        }
         slint::CloseRequestResponse::HideWindow
     });
 }
 
-/// The window, created (and its callbacks registered) on first use.
-fn ensure_window(deps: &CompareDeps) -> Option<CompareWindow> {
-    if let Some(existing) = host::window() {
-        return Some(existing);
-    }
-    let window = match CompareWindow::new() {
-        Ok(window) => window,
-        Err(error) => {
-            warn!("Could not create the compare window: {error}");
-            return None;
-        }
+/// The window on screen, created (and its callbacks registered) on first use.
+///
+/// # Errors
+///
+/// The system could not create or show the window.
+pub(super) fn shown_window(deps: &CompareDeps) -> Result<CompareWindow, slint::PlatformError> {
+    let window = match host::window() {
+        Some(existing) => existing,
+        None => new_window(deps)?,
     };
+    crate::gui::window_front::show_in_front(&window)?;
+    Ok(window)
+}
+
+/// Creates the window, wires it and stores it; not shown yet.
+fn new_window(deps: &CompareDeps) -> Result<CompareWindow, slint::PlatformError> {
+    let window = CompareWindow::new()?;
+    crate::gui::keyboard_home::watch(&window);
+    crate::gui::messages::install(&window);
     // Starts in the current theme and follows later changes.
-    crate::gui::preferences::bind_compare_window_theme(&window);
+    crate::gui::preferences::bind_window_theme(&window);
     host::bind_tilt_range(&window);
     register_window_callbacks(&window, deps);
     host::store_window(&window);
-    Some(window)
+    Ok(window)
 }
 
 /// The live viewport's camera pose, centred -- the first view of a session that has no
@@ -328,105 +245,66 @@ fn viewport_pose(deps: &CompareDeps) -> CameraPose {
     }
 }
 
-/// A session moves from the pane to the window: the window starts with the layout
-/// and renderer the pane was showing.
-fn carry_view_settings(window: &SurfaceHandle) {
-    let Some(pane) = host::handle(Surface::Embedded) else {
-        return;
-    };
-    let (mode, renderer) =
-        pane.with_model(|model| (model.get_mode_index(), model.get_renderer_index()));
-    window.with_model(|model| {
-        model.set_mode_index(mode);
-        model.set_renderer_index(renderer);
-    });
-}
-
-/// The surface `old` was on is no longer the live one: empties it, the window
-/// hidden, the pane saying where its session went.
-fn retire_previous_surface(old: Option<Surface>, new: Surface) {
-    match (old, new) {
-        (Some(Surface::Window), Surface::Embedded) => {
-            host::close_window(true);
-        }
-        (Some(Surface::Embedded), Surface::Window) => {
-            if let Some(pane) = host::handle(Surface::Embedded) {
-                host::reset_surface(&pane, POPPED_OUT_STATUS);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The handle to open a session on: the window is created on first use.
-fn target_handle(deps: &CompareDeps, surface: Surface) -> Option<SurfaceHandle> {
-    match surface {
-        Surface::Window => ensure_window(deps).map(SurfaceHandle::Window),
-        Surface::Embedded => host::handle(surface),
-    }
-}
-
 /// Opens (or re-targets) `surface` on `request`: shows it at once with a
-/// "Solving…" status, and solves both sides on a background thread -- a real
+/// "Solving..." status, and solves both sides on a background thread -- a real
 /// design can take seconds to solve, which must never freeze the UI. Replaces the
-/// live session wherever it was; a session continuing on the same or another
-/// surface keeps its camera. The optical figures are measured under `lighting`, the
-/// viewport's lighting preset at the time of the request.
-fn open_session(
+/// live session of `surface`; a session continuing on it keeps its camera. The optical
+/// figures are scores: they are measured under the grading tray
+/// (`SessionMetrics::measure`), whatever lights the viewport.
+///
+/// The window is shown before anything is replaced, so a failure leaves the old comparison as
+/// it was. A window that only follows the design is neither created nor brought forward.
+///
+/// # Errors
+///
+/// The sentence saying that the window could not be opened.
+pub(super) fn open_session(
     deps: &CompareDeps,
     surface: Surface,
     request: OpenRequest,
-    lighting: LightingPreset,
-) {
-    let Some(target) = target_handle(deps, surface) else {
-        return;
+    follow: Option<Follow>,
+    opening: Opening,
+) -> Result<(), String> {
+    let Some(target) = target_of(deps, surface, opening)? else {
+        return Ok(());
     };
-    if surface == Surface::Window
-        && host::live_kind().is_some_and(|(live, _)| live == Surface::Embedded)
-    {
-        carry_view_settings(&target);
-    }
     let OpenRequest {
-        before_unavailable,
         reference,
         origin,
         guard,
         before,
         after,
     } = request;
-    let waiting = origin == CompareOrigin::Retarget && matches!(guard, KeepGuard::Snapshot);
-    let scale = target.scale_factor();
+    let after_waiting = after.is_absent();
+    let before_unavailable = before.is_absent();
     // Every open, a refresh on the same surface included, clears the before/after/overlay
     // images: a previous original-design baseline or another candidate must never appear
     // under the new pair's labels. The camera (not the frames) is what a refresh keeps.
-    let (renderer, size_px) = target.with_model(|model| {
-        model.set_before_label(before.label.clone().into());
-        model.set_after_label(after.label.clone().into());
+    let reference_index = reference.selected.index();
+    let size_px = host::slot_size(&target);
+    let renderer = target.with_model(|model| {
+        model.set_before_label(before.label().into());
+        model.set_after_label(after.label().into());
         model.set_before_image(Image::default());
         model.set_after_image(Image::default());
         model.set_overlay_image(Image::default());
         host::clear_strip(&model);
-        model.set_after_waiting(waiting);
+        model.set_after_waiting(after_waiting);
         model.set_before_unavailable(before_unavailable);
-        if waiting || before_unavailable {
+        if after_waiting || before_unavailable {
             model.set_mode_index(0);
         }
         model.set_reference_available(reference.original_label.is_some());
         model.set_reference_options(ModelRc::new(VecModel::from(
-            origins::reference_options(&reference)
+            reference_options(&reference)
                 .into_iter()
                 .map(SharedString::from)
                 .collect::<Vec<_>>(),
         )));
-        model.set_reference_index(reference.selected.index());
-        SHOWN_REFERENCE_INDEX.with(|cell| cell.set(reference.selected.index()));
-        model.set_can_keep(false);
-        model.set_show_keep_discard(origin.offers_keep());
+        model.set_reference_index(reference_index);
+        host::push_keep_problem(&model, Some(session::KEEP_WAITS));
         model.set_split_fraction(session::clamp_split_fraction(model.get_split_fraction()));
-        (
-            Renderer::from_index(model.get_renderer_index()),
-            render::pixel_size(model.get_image_width(), model.get_image_height(), scale),
-        )
+        Renderer::from_index(model.get_renderer_index())
     });
     let (id, old) = host::replace_live(NewLive {
         surface,
@@ -434,109 +312,93 @@ fn open_session(
         guard,
         renderer,
         size_px,
+        reference_index,
+        follow,
     });
     let pose = old
         .as_ref()
         .and_then(host::LiveSession::pose)
-        .or_else(host::take_retained_pose)
+        .or_else(|| host::take_retained_pose(surface))
         .unwrap_or_else(|| viewport_pose(deps));
     host::seed_pose(id, pose);
-    retire_previous_surface(old.as_ref().map(host::LiveSession::surface), surface);
     // The replaced session (workers, timer) is dropped with the cell released.
     drop(old);
     target.with_model(|model| {
         model.set_status(host::solving_status(renderer).into());
         model.set_is_open(true);
-        model.set_embedded_open(surface == Surface::Embedded);
         model.set_optimizer_inline_open(
             surface == Surface::Embedded && origin == CompareOrigin::Optimize,
         );
     });
-    if let SurfaceHandle::Window(window) = &target
-        && let Err(error) = window.show()
-    {
-        warn!("Could not show the compare window: {error}");
-        host::close_window(false);
-        return;
-    }
+    // A click or its answer opens the window; a follow does not.
     if matches!(target, SurfaceHandle::Window(_))
+        && opening != Opening::Follows
         && let Some(ui) = deps.ui.upgrade()
     {
         raise(&ui, COMPARE_WINDOW_OPENED);
     }
-    let spawned = std::thread::Builder::new()
-        .name("compare-solve".to_string())
-        .spawn(move || {
-            let session = CompareSession::build(before, after, origin, pose);
-            let metrics = SessionMetrics::measure(&session, lighting);
-            let _ = slint::invoke_from_event_loop(move || {
-                host::on_session_built(id, session, metrics);
-            });
-        });
-    if let Err(error) = spawned {
-        warn!("Could not start the compare solve thread: {error}");
+    let job = host::SolveJob {
+        id,
+        sides: (before.into_input(), after.into_input()),
+        origin,
+        pose,
+    };
+    if let Err(refused) = host::submit_solve(surface, job) {
+        warn!(error = %refused.error, "Could not start the compare solve thread.");
+        // Nothing will ever solve this session: say so instead of showing "Solving..." for good.
+        host::on_session_failed(id, SolveFailure::NotStarted);
     }
+    Ok(())
 }
 
-/// Builds `origin`'s request from the live editor state and opens it on `surface`,
-/// or reports why there is nothing to compare: a toast for the window, the pane's
-/// own status line for the embedded pane (which refreshes unasked).
-fn open_from(
+/// The surface a comparison of `opening` is shown on, `None` when there is none to show it on.
+///
+/// # Errors
+///
+/// The sentence saying that the window could not be opened.
+fn target_of(
     deps: &CompareDeps,
     surface: Surface,
-    build: impl FnOnce(
-        &MainWindow,
-        &EditorState,
-        &Arc<Mutex<RenderContext>>,
-    ) -> Result<OpenRequest, String>,
-) {
-    let Some(ui) = deps.ui.upgrade() else {
-        return;
-    };
-    let request = {
-        // A writer mid-edit holds the state: skip this click rather than panic.
-        let Ok(st) = deps.state.try_borrow() else {
-            return;
-        };
-        build(&ui, &st, &deps.render_ctx)
-    };
-    let lighting =
-        LightingPreset::from_index(ui.global::<ViewportModel>().get_selected_lighting_index());
-    match request {
-        Ok(request) => open_session(deps, surface, request, lighting),
-        Err(reason) if surface == Surface::Embedded => host::drop_embedded(&reason),
-        Err(reason) => show_toast(&ui, &reason, "info"),
+    opening: Opening,
+) -> Result<Option<SurfaceHandle>, String> {
+    if surface == Surface::Window && opening != Opening::Follows {
+        let window = shown_window(deps)
+            .map_err(|error| format!("The Compare window could not be opened: {error}."))?;
+        return Ok(Some(SurfaceHandle::Window(window)));
     }
+    Ok(host::handle(surface))
 }
 
-/// The Retarget dialog always refreshes its current proposal in the same window.
-fn open_retarget_embedded(deps: &CompareDeps) {
-    open_from(deps, Surface::Embedded, origins::retarget_request);
+/// The entry handles, `None` before [`setup_entry_callbacks`] has run.
+pub(super) fn entry_deps() -> Option<CompareDeps> {
+    ENTRY_DEPS.with(Clone::clone)
 }
 
 /// Opens the pop-out window on two designs from the Variants view.
 ///
 /// `first` goes on the before side and `second` on the after side. View only (no Keep or
 /// Discard). Does nothing before [`setup_entry_callbacks`] has run.
-pub(in crate::gui::editor) fn open_variants_compare(
-    ui: &MainWindow,
-    first: VariantSide,
-    second: VariantSide,
-) {
-    let Some(deps) = ENTRY_DEPS.with(|cell| cell.borrow().clone()) else {
+pub(in crate::gui::editor) fn open_variants_compare(first: VariantSide, second: VariantSide) {
+    let Some(deps) = entry_deps() else {
         return;
     };
-    let lighting =
-        LightingPreset::from_index(ui.global::<ViewportModel>().get_selected_lighting_index());
-    let request = origins::variants_request(&deps.render_ctx, first, second);
-    open_session(&deps, Surface::Window, request, lighting);
+    entries::open(&deps, Entry::Pair(Box::new([first, second])));
+}
+
+/// [`open_variants_compare`] for sides a worker loaded: a text being typed meanwhile is not
+/// applied half written.
+pub(in crate::gui::editor) fn open_loaded_compare(first: VariantSide, second: VariantSide) {
+    let Some(deps) = entry_deps() else {
+        return;
+    };
+    entries::open_landed(&deps, Entry::Pair(Box::new([first, second])));
 }
 
 /// Wires the main window's inline optimizer comparisons, snapshot entry, shared view
 /// controls, metrics, guarded Apply, and close/discard handlers.
 pub(super) fn setup_entry_callbacks(ui: &MainWindow, deps: &CompareDeps) {
     host::set_main_window(ui);
-    ENTRY_DEPS.with(|cell| *cell.borrow_mut() = Some(deps.clone()));
+    ENTRY_DEPS.set(Some(deps.clone()));
     let model = ui.global::<CompareModel>();
     let visibility_deps = deps.clone();
     model.on_inline_visibility_changed(move || {
@@ -549,22 +411,19 @@ pub(super) fn setup_entry_callbacks(ui: &MainWindow, deps: &CompareDeps) {
     });
     let optimize_deps = deps.clone();
     model.on_open_optimize(move || {
-        open_from(&optimize_deps, Surface::Embedded, |ui, st, render_ctx| {
-            let model = ui.global::<CompareModel>();
-            let reference = if model.get_optimizer_inline_open() {
-                origins::Reference::from_index(model.get_reference_index())
-            } else {
-                origins::Reference::Current
-            };
-            origins::optimize_request(st, render_ctx, reference)
-        });
+        let Some(ui) = optimize_deps.ui.upgrade() else {
+            return;
+        };
+        let model = ui.global::<CompareModel>();
+        let reference = if model.get_optimizer_inline_open() {
+            Reference::from_index(model.get_reference_index())
+        } else {
+            Reference::Current
+        };
+        entries::open(&optimize_deps, Entry::Optimize(reference));
     });
     let snapshot_deps = deps.clone();
-    model.on_open_snapshot(move || {
-        open_from(&snapshot_deps, Surface::Window, |_, st, render_ctx| {
-            origins::snapshot_request(st, render_ctx)
-        });
-    });
+    model.on_open_snapshot(move || entries::open(&snapshot_deps, Entry::Baseline));
     register_view_callbacks(&model, Surface::Embedded);
     let keep_deps = deps.clone();
     model.on_keep(move || on_keep(&keep_deps));
@@ -576,9 +435,9 @@ pub(super) fn setup_entry_callbacks(ui: &MainWindow, deps: &CompareDeps) {
     model.on_pattern_requested(|| host::start_pattern(Surface::Embedded));
     let reference_deps = deps.clone();
     model.on_reference_changed(move |index| {
-        change_reference(&reference_deps, Surface::Embedded, index);
+        change_reference(&reference_deps, index);
     });
     let embedded_deps = deps.clone();
-    model.on_open_retarget_embedded(move || open_retarget_embedded(&embedded_deps));
+    model.on_open_retarget_embedded(move || entries::open(&embedded_deps, Entry::Retarget));
     model.on_close_embedded(host::close_embedded_session);
 }

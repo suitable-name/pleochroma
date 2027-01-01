@@ -201,15 +201,15 @@ fn rejects_fractional_symmetry_order_with_the_line_number_and_token() {
 }
 
 #[test]
-fn rejects_garbage_gear_reference_angle_with_the_line_number_and_token() {
+fn rejects_garbage_gear_index_offset_with_the_line_number_and_token() {
     // Line 2 (1-indexed): the 'g' line itself. Like the other numeric fields, it is an error.
     let content =
         "GemCad 5.0\ng 96 not-a-number\ny 1 y\nI 1.54\nH Test\na -41.000000 0.5 92 n P1\n";
-    let err = parse_asc(content).expect_err("a non-numeric gear reference angle must error");
+    let err = parse_asc(content).expect_err("a non-numeric gear index offset must error");
     assert!(
         matches!(
             err,
-            AscParseError::GearReferenceAngleNotNumeric { line: 2, ref token }
+            AscParseError::GearIndexOffsetNotNumeric { line: 2, ref token }
                 if token == "not-a-number"
         ),
         "{err:?}"
@@ -233,6 +233,98 @@ fn base_with_line(line: usize, replacement: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n"
+}
+
+/// Each malformed record exercises a different line-bearing variant. Literal messages
+/// also protect CLI diagnostics if the parser and its `Display` implementation change together.
+#[test]
+fn every_error_with_a_line_prints_it_once_in_front_of_its_message() {
+    for (line, record, expected) in [
+        (
+            2,
+            "g 96",
+            "'g' (gear) line needs a tooth count and an index offset, got \"g 96\"",
+        ),
+        (2, "g x 0", "gear tooth count \"x\" is not numeric"),
+        (
+            2,
+            "g 96 x",
+            "gear index offset \"x\" is not a number of teeth",
+        ),
+        (
+            2,
+            "g 96.5 0",
+            "gear tooth count \"96.5\" must be a whole number in range, got 96.5",
+        ),
+        (2, "g 0 0", "'g' (gear) tooth count must not be zero"),
+        (
+            2,
+            "g -721 0",
+            "'g' (gear) tooth count -721 exceeds the limit of 720 teeth",
+        ),
+        (
+            3,
+            "y 1",
+            "'y' (symmetry) line needs an order and a mirror flag, got \"y 1\"",
+        ),
+        (3, "y x n", "symmetry order \"x\" is not numeric"),
+        (3, "y 0 n", "'y' (symmetry) order must not be zero"),
+        (
+            3,
+            "y 721 n",
+            "'y' (symmetry) order 721 exceeds the limit of 720",
+        ),
+        (
+            3,
+            "y 1 yes",
+            "'y' (symmetry) line's mirror flag \"yes\" is neither 'y' nor 'n'",
+        ),
+        (4, "I", "'I' (refractive index) line has no value"),
+        (4, "I x", "refractive index \"x\" is not numeric"),
+        (4, "I 1", "refractive index 1 must be greater than 1.0"),
+        (
+            5,
+            "a 41",
+            "'a' record needs at least an angle and a mast distance, got 1 field(s)",
+        ),
+        (5, "a x 1", "angle \"x\" is not numeric"),
+        (5, "a 41 x", "mast distance \"x\" is not numeric"),
+        (5, "a NaN 1", "angle \"NaN\" must be finite, got NaN"),
+        (5, "a 1e300 1", "angle \"1e300\" is beyond 1e6 in magnitude"),
+    ] {
+        let error = parse_asc(&base_with_line(line, record)).expect_err(record);
+        assert_eq!(error.line(), Some(line), "{record}");
+        assert_eq!(error.message(), expected, "{record}");
+        assert_eq!(
+            error.to_string(),
+            format!("line {line}: {expected}"),
+            "{record}"
+        );
+    }
+
+    for (error, expected) in [
+        (AscParseError::EmptyInput, "empty input"),
+        (
+            AscParseError::MissingGearLine,
+            "missing required 'g' (gear teeth) header line",
+        ),
+        (
+            AscParseError::MissingSymmetryLine,
+            "missing required 'y' (symmetry) header line",
+        ),
+        (
+            AscParseError::MissingRefractiveIndexLine,
+            "missing required 'I' (refractive index) header line",
+        ),
+        (
+            AscParseError::NoTierRecords,
+            "no valid 'a' (facet tier) records found",
+        ),
+    ] {
+        assert_eq!(error.line(), None, "{error:?}");
+        assert_eq!(error.message(), expected);
+        assert_eq!(error.to_string(), expected);
+    }
 }
 
 #[test]

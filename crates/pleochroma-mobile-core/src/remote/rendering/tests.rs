@@ -4,6 +4,7 @@ use pleochroma::{
     optics::raytracer::LightingPreset,
     render_setup::Backdrop,
 };
+use pleochroma_net::messages;
 use pleochroma_web_core::scene::{
     CameraSpec, FinishSpec, LightingSpec, MaterialSpec, SceneSpec, planes_to_data,
 };
@@ -379,19 +380,55 @@ fn a_metered_network_refuses_heavy_sessions_unless_allowed() {
     assert!(metered_refusal(&platform, &settings, true).is_ok());
 }
 
+/// A Ray-Traced wire scene whose material carries color zones.
+fn ray_zoned_scene() -> SceneState {
+    use pleochroma::renderer::engine::{EngineSpec, RayOptions, RenderEngine};
+    let spec = spec(None);
+    let built = spec.build(None).unwrap();
+    let mut wire = scene_state(&spec, &built, None);
+    wire.engine = EngineSpec {
+        engine: RenderEngine::RayTraced,
+        ray: RayOptions {
+            aa_taps: 4,
+            fire: false,
+        },
+    };
+    wire.material.zoning = Some(pleochroma::optics::materials::ametrine_zoning());
+    wire
+}
+
+/// A Ray-Traced scene with color zones needs an endpoint that advertises
+/// zoning, like a Path-Traced one; the Ray-Traced engine renders the zones.
+#[test]
+fn a_ray_traced_zoned_scene_needs_an_endpoint_with_zoning() {
+    let scene = ray_zoned_scene();
+    assert!(zoning_refusal(&scene, false).is_some());
+    assert!(zoning_refusal(&scene, true).is_none());
+    let plain = scene_state(&spec(None), &spec(None).build(None).unwrap(), None);
+    assert!(zoning_refusal(&plain, false).is_none());
+}
+
+/// A server job refuses color zones for the Ray-Traced engine too.
+#[test]
+fn a_ray_traced_zoned_scene_is_refused_as_a_server_job() {
+    let scene = ray_zoned_scene();
+    let refusal = super::super::jobs::job_zoning_refusal(&scene).expect("refused");
+    assert!(refusal.contains("color-zoned"), "{refusal}");
+}
+
 #[test]
 fn the_waiting_report_names_the_computer() {
     assert_eq!(
         waiting_report("Studio PC"),
-        "Remote · Waiting for Studio PC…"
+        "Remote · Waiting for Studio PC..."
     );
     assert_eq!(
         waiting_report("  "),
-        "Remote · Waiting for the remote computer…"
+        "Remote · Waiting for the remote computer..."
     );
     assert_eq!(
         waiting_report(""),
-        "Remote · Waiting for the remote computer…"
+        "Remote · Waiting for the remote computer..."
     );
 }
 
@@ -399,19 +436,206 @@ fn the_waiting_report_names_the_computer() {
 fn the_preparing_report_shows_counts_only_when_the_total_is_known() {
     assert_eq!(
         preparing_report("Studio PC", 12, 40),
-        "Remote · Preparing Studio PC's graphics card… 12 of 40"
+        "Remote · Preparing Studio PC's graphics card... 12 of 40"
     );
     assert_eq!(
         preparing_report("Studio PC", 0, 0),
-        "Remote · Preparing Studio PC's graphics card…"
+        "Remote · Preparing Studio PC's graphics card..."
     );
     assert_eq!(
         preparing_report("", 3, 8),
-        "Remote · Preparing the remote computer's graphics card… 3 of 8"
+        "Remote · Preparing the remote computer's graphics card... 3 of 8"
     );
     // A count past the total never reads as more than the total.
     assert_eq!(
         preparing_report("Studio PC", 50, 40),
-        "Remote · Preparing Studio PC's graphics card… 40 of 40"
+        "Remote · Preparing Studio PC's graphics card... 40 of 40"
+    );
+}
+
+/// A connection that answers with fixed bytes and keeps nothing written to it.
+struct Scripted(std::io::Cursor<Vec<u8>>);
+
+impl std::io::Read for Scripted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Write for Scripted {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::remote::ReplyStream for Scripted {
+    fn expect_within(&mut self, _: std::time::Duration) {}
+}
+
+/// The wire bytes of `events`, each with its payload, as a computer sends them.
+fn scripted(events: &[(StreamEvent, Option<&[u8]>)]) -> Scripted {
+    let mut bytes = Vec::new();
+    for (event, payload) in events {
+        messages::write_stream_event(&mut bytes, event, *payload).expect("a reply encodes");
+    }
+    Scripted(std::io::Cursor::new(bytes))
+}
+
+fn done(samples: u32) -> StreamEvent {
+    StreamEvent::Done(messages::Done {
+        request_id: REQUEST_ID,
+        cancelled: false,
+        stats: messages::Stats {
+            samples_done: samples,
+            requested_cadence_ms: 0,
+            effective_cadence_ms: 0,
+            reclaimed_samples: 0,
+        },
+    })
+}
+
+fn welcome() -> Welcome {
+    Welcome::new(
+        [0xA5; 8],
+        [0xA5; 8],
+        None,
+        true,
+        false,
+        None,
+        messages::PayloadEncoding::Raw,
+    )
+}
+
+/// What the live receive loop reports for a two-sample render whose one frame says `lost`,
+/// from the reply's wire bytes.
+pub fn live_updates(lost: messages::LostLight) -> Vec<FrameUpdate> {
+    let spec = spec(None);
+    let built = spec.build(None).expect("the scene builds");
+    let (width, height) = (built.width(), built.height());
+    let raw =
+        pleochroma_net::radiance::encode(&vec![glam::Vec3::ONE; width as usize * height as usize]);
+    let header = messages::FrameHeader::for_payload_sized(REQUEST_ID, 0, 2, (width, height), &raw)
+        .with_lost(lost);
+    let mut stream = scripted(&[(StreamEvent::Frame(header), Some(&raw)), (done(2), None)]);
+    let mut accumulator = pleochroma_net::client::Accumulator::new(width, height);
+    accumulator.begin_request_contiguous(REQUEST_ID, 0, 2);
+    let updates = std::cell::RefCell::new(Vec::new());
+    receive(
+        &mut stream,
+        &mut welcome(),
+        &mut accumulator,
+        &built,
+        None,
+        2,
+        false,
+        false,
+        &ComputePolicy::new(1),
+        &|| false,
+        &|update| updates.borrow_mut().push(update),
+        &Notices {
+            report: &|_| {},
+            label: "Remote",
+            name: "Studio PC",
+        },
+    )
+    .expect("the scripted render ends");
+    updates.into_inner()
+}
+
+/// What a finished-picture export says after a reply whose picture says `lost`, from the
+/// reply's wire bytes.
+pub fn export_warning(lost: messages::LostLight) -> Option<String> {
+    use crate::remote::final_image::{ReceiveContext, finished_picture, receive, with_warning};
+    let (width, height) = (2, 2);
+    let png = pleochroma_net::display::encode_rgba8(
+        messages::DisplayEncoding::Png,
+        width,
+        height,
+        &[7_u8; 16],
+    )
+    .expect("encodes");
+    let header = messages::FinalImageHeader {
+        request_id: REQUEST_ID,
+        width,
+        height,
+        samples_done: 4,
+        encoding: messages::DisplayEncoding::Png,
+        payload_len: u32::try_from(png.len()).expect("a test PNG fits u32"),
+        lost,
+    };
+    let mut stream = scripted(&[
+        (StreamEvent::FinalImage(header), Some(&png)),
+        (done(4), None),
+    ]);
+    let mut accumulator = pleochroma_net::client::Accumulator::new(width, height);
+    accumulator.begin_request(REQUEST_ID);
+    let policy = ComputePolicy::new(1);
+    receive(
+        &mut stream,
+        &mut welcome(),
+        &mut accumulator,
+        &ReceiveContext {
+            asset: None,
+            samples: 4,
+            policy: &policy,
+            cancelled: &|| false,
+            progress: &|_| {},
+        },
+    )
+    .expect("the scripted export ends");
+    let color = pleochroma::color::ColorSpace::Srgb;
+    let finished = finished_picture(&accumulator, (width, height), 4, color, &policy, &|| false)
+        .expect("the picture encodes");
+    with_warning(finished).1
+}
+
+fn capacity() -> RenderCapability {
+    RenderCapability {
+        backend: Backend::Coordinator {
+            workers: 1,
+            threads: 4,
+            gpus: 1,
+        },
+        max_pixels: 1 << 20,
+        min_cadence_ms: 100,
+        hdr: false,
+    }
+}
+
+/// A `CAPABILITY_CHANGED` with `render: Some(..)` during a request is build-checked like
+/// the desktop connection does: a peer whose build differs is refused and the kept welcome
+/// stays unchanged, withdrawn capacity ends the request, and other events are no change.
+#[test]
+fn a_capacity_change_during_a_request_is_build_checked_and_withdrawal_ends_it() {
+    let mut welcome = Welcome::new(
+        [0xA5; 8],
+        [0xA5; 8],
+        None,
+        true,
+        false,
+        None,
+        pleochroma_net::messages::PayloadEncoding::Raw,
+    );
+    let gained = StreamEvent::CapabilityChanged {
+        render: Some(capacity()),
+    };
+    let refused = take_capability_change(&mut welcome, &gained);
+    assert!(matches!(refused, Err(RunError::Failed(_))), "{refused:?}");
+    assert_eq!(welcome.render, None);
+
+    let withdrawn = StreamEvent::CapabilityChanged { render: None };
+    assert_eq!(
+        take_capability_change(&mut welcome, &withdrawn),
+        Err(RunError::Failed(
+            "Remote render capacity was withdrawn.".into()
+        ))
+    );
+    assert_eq!(
+        take_capability_change(&mut welcome, &StreamEvent::Pong { nonce: 1 }),
+        Ok(())
     );
 }

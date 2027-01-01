@@ -19,6 +19,7 @@ use crate::{
             environment::{TRAY_SHADOW_BANDS, TrayMirror, TrayShadowKey, TrayShadowMap},
             pixel_rotations,
             surface::{EdgeAbrasion, FacetSurface, SurfaceScene},
+            transport::PreparedMaterial,
         },
     },
     renderer::{
@@ -27,7 +28,7 @@ use crate::{
             trace_live_tiles_surface, trace_live_tiles_surface_cached,
             trace_pixels_interleaved_surface, trace_pixels_interleaved_surface_cached,
         },
-        frame_scene::FrameScene,
+        frame_scene::{FrameScene, PixelPartition, SampleRange, StoneExtras},
     },
 };
 
@@ -40,7 +41,6 @@ fn plain_traits(material: &GemMaterial) -> StoneTraits<'_> {
         tools: &[],
         fluorescence: Fluorescence::none(),
         surface: SurfaceScene::IDEAL,
-        depth_of_field: false,
     }
 }
 
@@ -102,7 +102,6 @@ fn every_reason_has_its_own_sentence() {
         PathCacheOff::AbradedEdges,
         PathCacheOff::ConcaveTiers,
         PathCacheOff::Fluorescence,
-        PathCacheOff::DepthOfField,
         PathCacheOff::ZonedColor,
         PathCacheOff::TrayReflection,
     ];
@@ -121,7 +120,7 @@ fn every_reason_has_its_own_sentence() {
 }
 
 #[test]
-fn frosted_rough_abraded_concave_and_depth_of_field_are_each_named() {
+fn frosted_rough_abraded_and_concave_are_each_named() {
     let material = glass();
     let finishes = [FacetFinish::Polished, FacetFinish::Frosted];
     let frosted = StoneTraits {
@@ -189,12 +188,63 @@ fn frosted_rough_abraded_concave_and_depth_of_field_are_each_named() {
         ..plain_traits(&material)
     };
     assert_eq!(check_eligibility(&concave), Err(PathCacheOff::ConcaveTiers));
+}
 
-    let blurred = StoneTraits {
-        depth_of_field: true,
-        ..plain_traits(&material)
+/// Every refusal reason is one a scene can reach. The exhaustive match below fails to
+/// compile for a reason nobody lists; the checks reach the reasons a material or a stone sets
+/// up here, and `PathCacheFrame::new` refuses a zoned stone through the same rule.
+#[test]
+fn every_refusal_reason_is_reachable_from_a_scene() {
+    let listed = |reason: PathCacheOff| match reason {
+        PathCacheOff::ScatteringMedium
+        | PathCacheOff::OrientedInclusions
+        | PathCacheOff::MaterialLook
+        | PathCacheOff::FrostedFacets
+        | PathCacheOff::RoughPolish
+        | PathCacheOff::AbradedEdges
+        | PathCacheOff::ConcaveTiers
+        | PathCacheOff::Fluorescence
+        | PathCacheOff::StoneShadow
+        | PathCacheOff::ZonedColor
+        | PathCacheOff::InvalidScene(_)
+        | PathCacheOff::SourceMismatch
+        | PathCacheOff::TileAllocation
+        | PathCacheOff::TrayReflection => reason,
     };
-    assert_eq!(check_eligibility(&blurred), Err(PathCacheOff::DepthOfField));
+    let hazy = glass().with_scattering(0.4, 0.3);
+    assert_eq!(
+        listed(check_eligibility(&plain_traits(&hazy)).unwrap_err()),
+        PathCacheOff::ScatteringMedium
+    );
+    let opal = GemMaterial::by_name("Precious Opal (White)").expect("a built-in material");
+    assert_eq!(
+        check_eligibility(&plain_traits(&opal)),
+        Err(PathCacheOff::MaterialLook)
+    );
+    let zoned = glass().with_zoning(crate::optics::materials::ametrine_zoning());
+    assert_eq!(
+        check_eligibility(&plain_traits(&zoned)),
+        Err(PathCacheOff::ZonedColor)
+    );
+    assert_eq!(
+        super::eligibility::check_material(&zoned),
+        Err(PathCacheOff::ZonedColor)
+    );
+
+    let rig = Rig::brilliant(zoned);
+    let scene = rig.scene(SIZE, 8);
+    let none: &[ToolPrimitive] = &[];
+    let refused = PathCacheFrame::new(
+        &scene,
+        &rig.soa,
+        StoneExtras {
+            tools: none,
+            fluorescence: Fluorescence::none(),
+            surface: SurfaceScene::IDEAL,
+        },
+        CacheOptions::default(),
+    );
+    assert_eq!(refused.err(), Some(PathCacheOff::ZonedColor));
 }
 
 /// The frame of the rig with the given finishes.
@@ -215,7 +265,7 @@ fn scene_with<'a>(
 fn assert_no_cache_and_identical(
     scene: &FrameScene<'_>,
     rig: &Rig,
-    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
+    extras: StoneExtras<'_>,
     expected: PathCacheOff,
     label: &str,
 ) {
@@ -224,15 +274,23 @@ fn assert_no_cache_and_identical(
     let cache = built.ok();
     assert!(cache.is_none(), "{label}: no frame is built");
 
-    let plain = trace_pixels_interleaved_surface(scene, extras, &rig.soa, 0, 1, 0, 3);
+    let plain = trace_pixels_interleaved_surface(scene, extras, &rig.soa, 0, 1, 0, 3)
+        .expect("a valid frame");
     let off = trace_pixels_interleaved_surface_cached(
         scene,
         extras,
         &rig.soa,
-        (0, 1),
-        (0, 3),
+        PixelPartition {
+            first_pixel: 0,
+            stride: 1,
+        },
+        SampleRange {
+            offset: 0,
+            count: 3,
+        },
         cache.as_ref(),
-    );
+    )
+    .expect("a valid frame");
     assert_eq!(bits(&plain), bits(&off), "{label}: full-frame samples");
     assert!(
         plain.iter().any(|pixel| pixel.max_element() > 0.0),
@@ -251,7 +309,11 @@ fn opal_frosted_and_concave_stones_get_no_cache_and_render_as_if_off() {
     assert_no_cache_and_identical(
         &scene,
         &rig,
-        (none, fluorescence, SurfaceScene::IDEAL),
+        StoneExtras {
+            tools: none,
+            fluorescence,
+            surface: SurfaceScene::IDEAL,
+        },
         PathCacheOff::MaterialLook,
         "opal",
     );
@@ -263,7 +325,11 @@ fn opal_frosted_and_concave_stones_get_no_cache_and_render_as_if_off() {
     assert_no_cache_and_identical(
         &scene,
         &rig,
-        (none, fluorescence, SurfaceScene::IDEAL),
+        StoneExtras {
+            tools: none,
+            fluorescence,
+            surface: SurfaceScene::IDEAL,
+        },
         PathCacheOff::FrostedFacets,
         "frosted",
     );
@@ -273,7 +339,11 @@ fn opal_frosted_and_concave_stones_get_no_cache_and_render_as_if_off() {
     assert_no_cache_and_identical(
         &scene,
         &rig,
-        (&tools, fluorescence, SurfaceScene::IDEAL),
+        StoneExtras {
+            tools: &tools,
+            fluorescence,
+            surface: SurfaceScene::IDEAL,
+        },
         PathCacheOff::ConcaveTiers,
         "concave",
     );
@@ -284,14 +354,19 @@ fn refusal(rig: &Rig, scene: &FrameScene<'_>, fluorescence: &Fluorescence) -> Op
     PathCacheFrame::new(
         scene,
         &rig.soa,
-        (&[], fluorescence, SurfaceScene::IDEAL),
+        StoneExtras {
+            tools: &[],
+            fluorescence,
+            surface: SurfaceScene::IDEAL,
+        },
         CacheOptions::default(),
     )
     .err()
 }
 
 /// The rules of the scene and of the material that `check_eligibility` does not read: the stone
-/// shadow and the tray reflection of the environment, oriented inclusions, and fluorescence.
+/// shadow and the tray reflection of the environment, oriented inclusions, and fluorescence
+/// (each is refused through `PathCacheFrame::new`).
 #[test]
 fn the_frame_refuses_a_stone_shadow_a_tray_reflection_inclusions_and_fluorescence() {
     let rig = Rig::brilliant(glass());
@@ -370,9 +445,13 @@ fn the_frame_refuses_a_stone_shadow_a_tray_reflection_inclusions_and_fluorescenc
 fn with_no_cache_the_live_pass_is_the_plain_pass_bit_for_bit() {
     let rig = Rig::brilliant(glass());
     let scene = rig.scene(12, 8);
-    let extras = (&[][..], Fluorescence::none(), SurfaceScene::IDEAL);
+    let extras = StoneExtras::plain();
     let live = ConvergenceMap::new(12, 12, 4).live_tiles();
     let pixels = 12 * 12;
+    let pass = SampleRange {
+        offset: 3,
+        count: 4,
+    };
 
     let (mut sum_plain, mut half_plain) = (vec![Vec3::ZERO; pixels], vec![Vec3::ZERO; pixels]);
     trace_live_tiles_surface(
@@ -380,21 +459,22 @@ fn with_no_cache_the_live_pass_is_the_plain_pass_bit_for_bit() {
         extras,
         &rig.soa,
         &live,
-        3,
-        4,
+        pass,
         &mut sum_plain,
         &mut half_plain,
-    );
+    )
+    .expect("a valid frame");
     let (mut sum_off, mut half_off) = (vec![Vec3::ZERO; pixels], vec![Vec3::ZERO; pixels]);
     trace_live_tiles_surface_cached(
         &scene,
         extras,
         &rig.soa,
         &live,
-        (3, 4),
+        pass,
         (&mut sum_off, &mut half_off),
         None,
-    );
+    )
+    .expect("a valid frame");
     assert_eq!(bits(&sum_plain), bits(&sum_off));
     assert_eq!(bits(&half_plain), bits(&half_off));
 
@@ -408,10 +488,11 @@ fn with_no_cache_the_live_pass_is_the_plain_pass_bit_for_bit() {
         extras,
         &rig.soa,
         &live,
-        (3, 4),
+        pass,
         (&mut sum_wrong, &mut half_wrong),
         Some(&wrong),
-    );
+    )
+    .expect("a valid frame");
     assert_eq!(bits(&sum_plain), bits(&sum_wrong));
     assert_eq!(bits(&half_plain), bits(&half_wrong));
 }
@@ -420,7 +501,7 @@ fn with_no_cache_the_live_pass_is_the_plain_pass_bit_for_bit() {
 fn an_eligible_stone_builds_tiles_only_when_a_pixel_of_them_is_shaded() {
     let rig = Rig::brilliant(glass());
     let scene = rig.scene(SIZE, 8);
-    let extras = (&[][..], Fluorescence::none(), SurfaceScene::IDEAL);
+    let extras = StoneExtras::plain();
     let options = CacheOptions {
         budget_bytes: Some(1 << 20),
         ..CacheOptions::default()
@@ -433,10 +514,85 @@ fn an_eligible_stone_builds_tiles_only_when_a_pixel_of_them_is_shaded() {
     assert_eq!(frame.tile_count(), 1, "an 8 x 8 frame is one 16 x 16 tile");
     assert_eq!(frame.built_tiles(), 0);
     let rot = pixel_rotations(4 * SIZE + 4);
-    let _ = frame.shade_sample((4, 4), 0, &rot);
+    let shader = frame
+        .current_shader(
+            &scene,
+            &rig.soa,
+            extras,
+            &PreparedMaterial::new(&rig.material),
+        )
+        .expect("the cache serves its own scene");
+    let _ = frame.shade_sample(&shader, (4, 4), 0, &rot);
     assert_eq!(frame.built_tiles(), 1);
     assert!(frame.built_bytes() > 0);
     // A pixel off the frame is never shaded and builds nothing.
-    assert!(frame.shade_sample((SIZE, 0), 0, &rot).is_none());
+    assert!(frame.shade_sample(&shader, (SIZE, 0), 0, &rot).is_none());
     assert!(frame.tile(1).is_none());
+}
+
+/// The frame enforces `budget_bytes` while it builds: once the built tiles exceed the limit
+/// no further tile is built (`tile` returns `None`), and tiles already built stay readable.
+#[test]
+fn the_frame_builds_no_tile_once_the_built_bytes_exceed_the_budget() {
+    let rig = Rig::brilliant(glass());
+    let scene = rig.scene(SIZE, 8);
+    let extras = StoneExtras::plain();
+    let options = CacheOptions {
+        settings: super::BuildSettings {
+            tile: 4,
+            ..super::BuildSettings::default()
+        },
+        budget_bytes: Some(0),
+    };
+    let frame = PathCacheFrame::new(&scene, &rig.soa, extras, options).expect("eligible");
+    assert_eq!(frame.tile_count(), 4, "an 8 x 8 frame is four 4 x 4 tiles");
+    assert_eq!(frame.built_bytes(), 0);
+    // Nothing is held yet, so the first tile is built and crosses the zero limit.
+    assert!(frame.tile(0).is_some());
+    assert!(frame.built_bytes() > 0);
+    // Every further tile is refused and stays unbuilt; the built one is still handed out.
+    for index in 1..4 {
+        assert!(frame.tile(index).is_none(), "tile {index}");
+    }
+    assert_eq!(frame.built_tiles(), 1);
+    assert!(frame.tile(0).is_some());
+}
+
+/// A byte limit set after the frame is built limits the tiles still to build: the built
+/// tile stays, no further tile is built, and a frame set to no limit builds every tile.
+#[test]
+fn a_budget_set_after_the_frame_is_built_limits_the_tiles() {
+    let rig = Rig::brilliant(glass());
+    let scene = rig.scene(SIZE, 8);
+    let options = || CacheOptions {
+        settings: super::BuildSettings {
+            tile: 4,
+            ..super::BuildSettings::default()
+        },
+        budget_bytes: None,
+    };
+    let frame =
+        PathCacheFrame::new(&scene, &rig.soa, StoneExtras::plain(), options()).expect("eligible");
+    assert_eq!(frame.budget_bytes(), None);
+    assert!(frame.tile(0).is_some());
+    let first = frame.built_bytes();
+    assert!(first > 0);
+    let limited = frame.with_budget_bytes(Some(first as u64 / 2));
+    assert_eq!(limited.budget_bytes(), Some(first as u64 / 2));
+    assert!(limited.tile(0).is_some(), "a built tile stays");
+    for index in 1..4 {
+        assert!(
+            limited.tile(index).is_none(),
+            "tile {index} is past the limit"
+        );
+    }
+    assert_eq!(limited.built_tiles(), 1);
+
+    let open = PathCacheFrame::new(&scene, &rig.soa, StoneExtras::plain(), options())
+        .expect("eligible")
+        .with_budget_bytes(None);
+    for index in 0..4 {
+        assert!(open.tile(index).is_some(), "tile {index} without a limit");
+    }
+    assert_eq!(open.built_tiles(), open.tile_count());
 }

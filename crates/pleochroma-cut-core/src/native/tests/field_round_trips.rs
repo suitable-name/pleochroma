@@ -5,7 +5,7 @@ use super::fixtures::{design_text, reopen, simple_design};
 use crate::{design::TierTarget, native::design_from_str};
 use pleochroma::geometry::meet_solver::MeetConstraint;
 
-/// A design file reproduces every saved field: preform, girdle diameter, material, and each
+/// A design file reproduces every saved field: preform, girdle width, material, and each
 /// tier's authored constraint and detached set. It does not rely on what an `.asc` import
 /// reconstructs (see [`crate::design::Design::from_asc_schedule`]).
 #[test]

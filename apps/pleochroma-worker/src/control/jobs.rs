@@ -2,28 +2,17 @@
 //! deleting any of them.
 //!
 //! [`crate::jobs::JobStore`] answers one owner at a time (a viewer sees only its own jobs).
-//! [`JobAdmin`] is the coordinator window's side: it finds each job's owner in the job's state
-//! file (`<id>.state.json`, the store's commit record) and then asks the store, with that
-//! owner, for the live numbers. The store stays the one place that changes a job; nothing
-//! here writes a job file.
-//!
-//! The owners are cached by job id (an owner never changes), so a status snapshot every
-//! second reads only the directory listing plus the state files of jobs it has not seen yet.
+//! [`JobAdmin`] is the coordinator window's side: it lists every job with its owner from the
+//! store's own records (one lock, no file is read) and looks an owner up through the store for
+//! a cancel or a delete. The store stays the one place that changes a job; nothing here
+//! writes a job file.
 
-use crate::jobs::{JobError, JobService, Limits, configured_location, unix_now};
+use crate::jobs::{CancelledBy, JobError, JobService, Limits, unix_now};
 use pleochroma_net::{
     admin::status::{JobId as StatusJobId, JobState, JobStatus, JobsSummary, fingerprint_short},
-    messages::{JobInfo, JobPhase, job_id_hex, parse_job_id_hex},
+    messages::{JobInfo, JobPhase},
 };
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-    sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
-};
-
-/// The suffix of a job's state file (the store's own constant is private).
-const STATE_SUFFIX: &str = ".state.json";
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 /// The job id on the wire.
 type WireJobId = [u8; 16];
@@ -34,64 +23,13 @@ const UNKNOWN_JOB: &str = "That job no longer exists.";
 /// Every owner's jobs, over one [`JobService`].
 pub struct JobAdmin {
     service: Arc<JobService>,
-    owners: Mutex<HashMap<WireJobId, String>>,
-    /// The last [`Self::list_cached`] answer.
-    listed: Mutex<Option<Listed>>,
 }
-
-/// A saved job list: when it was read and under which [`JobService::generation`].
-struct Listed {
-    taken: Instant,
-    generation: u64,
-    jobs: Vec<(String, JobInfo)>,
-}
-
-/// How long [`JobAdmin::list_cached`] reuses an answer. A job's progress is kept in memory only
-/// and changes no generation, so this is also how late a progress bar can be; it is a little
-/// under the once-a-second status refresh, so each refresh sees fresh numbers while several
-/// sessions asking in the same moment share one read.
-const LIST_TTL: Duration = Duration::from_millis(900);
 
 impl JobAdmin {
     /// An admin view over `service`.
     #[must_use]
-    pub fn new(service: Arc<JobService>) -> Self {
-        Self {
-            service,
-            owners: Mutex::new(HashMap::new()),
-            listed: Mutex::new(None),
-        }
-    }
-
-    /// [`Self::list`], reused for [`LIST_TTL`]: the once-a-second status refresh does not list the
-    /// job folder every time.
-    ///
-    /// Cancelling or deleting a job through this view drops the saved answer, and so does any
-    /// submit, start or end of a job (the service's generation moved).
-    #[must_use]
-    pub fn list_cached(&self) -> Vec<(String, JobInfo)> {
-        let generation = self.service.generation();
-        {
-            let saved = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(listed) = saved.as_ref()
-                && listed.generation == generation
-                && listed.taken.elapsed() < LIST_TTL
-            {
-                return listed.jobs.clone();
-            }
-        }
-        let jobs = self.list();
-        *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Listed {
-            taken: Instant::now(),
-            generation,
-            jobs: jobs.clone(),
-        });
-        jobs
-    }
-
-    /// Drops the saved [`Self::list_cached`] answer.
-    fn forget_listed(&self) {
-        *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    pub const fn new(service: Arc<JobService>) -> Self {
+        Self { service }
     }
 
     /// The service this view reads.
@@ -100,72 +38,17 @@ impl JobAdmin {
         &self.service
     }
 
-    /// The ids of every job that has a state file on disk.
-    fn ids_on_disk(&self) -> Vec<WireJobId> {
-        let Ok(entries) = std::fs::read_dir(self.service.store().dir()) else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.strip_suffix(STATE_SUFFIX).and_then(parse_job_id_hex)
-            })
-            .collect()
-    }
-
-    /// The owner key of job `id`: from the cache, else from its state file.
-    fn owner_of(&self, id: &WireJobId) -> Option<String> {
-        if let Some(owner) = self
-            .owners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-        {
-            return Some(owner.clone());
-        }
-        let path = self
-            .service
-            .store()
-            .dir()
-            .join(format!("{}{STATE_SUFFIX}", job_id_hex(id)));
-        let owner = owner_in_state_file(&path)?;
-        self.owners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(*id, owner.clone());
-        Some(owner)
-    }
-
-    /// Forgets the cached owners of jobs that are no longer on disk.
-    fn forget_except(&self, keep: &[WireJobId]) {
-        let keep: HashSet<&WireJobId> = keep.iter().collect();
-        self.owners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|id, _| keep.contains(id));
-    }
-
-    /// Every stored job with its owner key, newest first.
+    /// Every stored job with its owner key, newest first, read from the store's records under
+    /// its one lock.
     #[must_use]
     pub fn list(&self) -> Vec<(String, JobInfo)> {
-        let ids = self.ids_on_disk();
-        self.forget_except(&ids);
-        let mut jobs: Vec<(String, JobInfo)> = ids
-            .iter()
-            .filter_map(|id| {
-                let owner = self.owner_of(id)?;
-                let info = self.service.store().status(&owner, id).ok()?;
-                Some((owner, info))
-            })
-            .collect();
-        jobs.sort_by(|(_, a), (_, b)| {
-            b.created_unix
-                .cmp(&a.created_unix)
-                .then_with(|| a.job_id.cmp(&b.job_id))
-        });
-        jobs
+        self.service.store().list_all()
+    }
+
+    /// The job the executor renders now, see [`crate::jobs::JobStore::rendering`].
+    #[must_use]
+    pub fn rendering(&self) -> Option<WireJobId> {
+        self.service.store().rendering()
     }
 
     /// Cancels a queued or running job of any owner. Returns its owner key and its state
@@ -175,13 +58,16 @@ impl JobAdmin {
     ///
     /// A plain sentence when the job is unknown or has already ended.
     pub fn cancel(&self, id: &WireJobId) -> Result<(String, JobInfo), String> {
-        let owner = self.owner_of(id).ok_or_else(|| UNKNOWN_JOB.to_owned())?;
+        let (owner, _) = self
+            .service
+            .store()
+            .describe(id)
+            .ok_or_else(|| UNKNOWN_JOB.to_owned())?;
         let info = self
             .service
             .store()
-            .cancel(&owner, id, unix_now())
+            .cancel_by(&owner, id, CancelledBy::Administrator, unix_now())
             .map_err(plain_error)?;
-        self.forget_listed();
         Ok((owner, info))
     }
 
@@ -191,38 +77,27 @@ impl JobAdmin {
     ///
     /// A plain sentence when the job is unknown or still rendering.
     pub fn delete(&self, id: &WireJobId) -> Result<String, String> {
-        let owner = self.owner_of(id).ok_or_else(|| UNKNOWN_JOB.to_owned())?;
-        let label = self
+        let (owner, info) = self
             .service
             .store()
-            .status(&owner, id)
-            .map(|info| info.label)
-            .map_err(plain_error)?;
+            .describe(id)
+            .ok_or_else(|| UNKNOWN_JOB.to_owned())?;
+        let label = info.label;
         self.service
             .store()
             .delete(&owner, id)
             .map_err(plain_error)?;
-        self.owners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id);
-        self.forget_listed();
         Ok(label)
     }
 
-    /// The jobs footer: retention, how many jobs are stored and how much room they use.
+    /// The jobs footer: retention, how many jobs are stored and how much room they use, under
+    /// the limits the store runs with now (not those the settings or the environment would
+    /// give a store opened afresh).
     #[must_use]
-    pub fn summary(&self, jobs: &[(String, JobInfo)], anchor: &Path) -> JobsSummary {
-        let (_, limits) = configured_location(anchor);
-        summarize(jobs, self.service.store().dir(), limits)
+    pub fn summary(&self, jobs: &[(String, JobInfo)]) -> JobsSummary {
+        let store = self.service.store();
+        summarize(jobs, store.dir(), store.limits(), store.stored_bytes())
     }
-}
-
-/// The `owner` field of a state file, if it reads.
-fn owner_in_state_file(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("owner")?.as_str().map(str::to_owned)
 }
 
 /// A store failure in plain words (the first letter is made a capital).
@@ -247,17 +122,18 @@ fn capitalize(text: &str) -> String {
     })
 }
 
-/// The footer numbers for `jobs` stored in `folder` under `limits`.
-fn summarize(jobs: &[(String, JobInfo)], folder: &Path, limits: Limits) -> JobsSummary {
-    let used: u64 = jobs
-        .iter()
-        .filter_map(|(_, info)| info.result_len)
-        .map(u64::from)
-        .sum();
+/// The footer numbers for `jobs` stored in `folder` under `limits`; `used` is what the store
+/// counts against its byte budget (pictures and the jobs' HDR maps, the same bytes
+/// `limit_bytes` limits). The jobs counted are the store's, never the files in the folder:
+/// the quarantine folder (jobs that did not read at start-up, kept for the owner to look at)
+/// belongs to no job and is shown nowhere in the footer.
+fn summarize(jobs: &[(String, JobInfo)], folder: &Path, limits: Limits, used: u64) -> JobsSummary {
     JobsSummary {
         retention_days: u32::try_from(limits.retention_secs / 86_400).ok(),
+        retention_secs: u64::try_from(limits.retention_secs).ok(),
         stored: u32::try_from(jobs.len()).unwrap_or(u32::MAX),
         max_jobs: u32::try_from(limits.max_jobs).unwrap_or(u32::MAX),
+        max_active_per_owner: u32::try_from(limits.max_active_per_owner).unwrap_or(u32::MAX),
         used_bytes: used,
         limit_bytes: Some(limits.max_stored_bytes),
         folder: folder.display().to_string(),
@@ -313,7 +189,7 @@ fn progress_of(done: u32, total: u32) -> f32 {
 }
 
 /// The jobs list the window shows. `names` maps device fingerprints (hex) to names;
-/// `route` is what a running job is rendered on ("this computer").
+/// `route` is what a running job is rendered on ("This computer").
 #[must_use]
 pub fn job_rows<S: std::hash::BuildHasher>(
     jobs: &[(String, JobInfo)],
@@ -349,30 +225,16 @@ pub fn job_rows<S: std::hash::BuildHasher>(
         .collect()
 }
 
-/// Whether any listed job is rendering now.
+/// The owner key and label of the job `rendering` ([`JobAdmin::rendering`]) among `jobs`.
 #[must_use]
-pub fn any_running(jobs: &[(String, JobInfo)]) -> bool {
-    jobs.iter().any(|(_, info)| info.phase == JobPhase::Running)
-}
-
-/// The running job's owner key and label, if one renders now.
-#[must_use]
-pub fn running_job(jobs: &[(String, JobInfo)]) -> Option<(&str, &str)> {
+pub fn running_job(
+    jobs: &[(String, JobInfo)],
+    rendering: Option<WireJobId>,
+) -> Option<(&str, &str)> {
+    let rendering = rendering?;
     jobs.iter()
-        .find(|(_, info)| info.phase == JobPhase::Running)
+        .find(|(_, info)| info.job_id == rendering)
         .map(|(owner, info)| (owner.as_str(), info.label.as_str()))
-}
-
-/// The wire id of a window job id.
-#[must_use]
-pub const fn wire_id(id: StatusJobId) -> WireJobId {
-    id.0
-}
-
-/// A job id's hex text, for events and logs.
-#[must_use]
-pub fn id_text(id: &WireJobId) -> String {
-    job_id_hex(id)
 }
 
 #[cfg(test)]
@@ -380,11 +242,11 @@ mod tests {
     use super::*;
     use crate::{
         jobs::JobStore,
-        serve::tests::fixtures::{tiny_scene, unique_temp_dir},
+        test_support::{TempDir, tiny_scene},
     };
     use pleochroma_net::{
         SceneState,
-        messages::{JobSubmit, WireColorSpace},
+        messages::{JobSubmit, WireColorSpace, job_id_hex},
     };
 
     const NOW: i64 = 1_700_000_000;
@@ -404,15 +266,45 @@ mod tests {
         }
     }
 
-    fn admin(label: &str) -> (JobAdmin, std::path::PathBuf) {
-        let dir = unique_temp_dir(label);
-        let store = JobStore::open(&dir, Limits::default(), NOW).unwrap();
+    fn admin(label: &str) -> (JobAdmin, TempDir) {
+        let dir = TempDir::new(label);
+        let store = JobStore::open(dir.path(), Limits::default(), NOW).unwrap();
         (JobAdmin::new(Arc::new(JobService::new(store, None))), dir)
     }
 
     #[test]
+    fn the_footer_counts_stored_jobs_and_budget_bytes_not_the_files_in_the_folder() {
+        let (admin, dir) = admin("admin-footer");
+        let store = admin.service().store();
+        let info = store.submit("certificate:aa", &submit(1), NOW).unwrap();
+        let claim = store
+            .claim_next(
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Duration::from_millis(5),
+            )
+            .expect("the job is queued");
+        assert_eq!(claim.id, info.job_id);
+        store
+            .finish_done(&info.job_id, &[7_u8; 40], String::new(), NOW)
+            .unwrap();
+        // Stray files the store does not count: a quarantined job and a leftover map.
+        let quarantine = dir.create_dir("quarantine");
+        std::fs::write(quarantine.join("old.state.json"), [0_u8; 5000]).unwrap();
+        std::fs::write(dir.join("stray.hdr"), [0_u8; 5000]).unwrap();
+
+        let summary = admin.summary(&admin.list());
+        assert_eq!(summary.stored, 1);
+        assert_eq!(summary.used_bytes, store.stored_bytes());
+        assert!(
+            (40..5000).contains(&summary.used_bytes),
+            "{}",
+            summary.used_bytes
+        );
+    }
+
+    #[test]
     fn the_list_spans_owners_newest_first_and_names_them() {
-        let (admin, dir) = admin("admin-list");
+        let (admin, _dir) = admin("admin-list");
         let store = admin.service().store();
         let alice = store.submit("certificate:aa", &submit(1), NOW).unwrap();
         let bob = store
@@ -435,12 +327,66 @@ mod tests {
         assert_eq!(rows[1].label, "Job 1");
         assert!(rows[1].route.is_empty(), "a queued job has no route yet");
 
-        let summary = admin.summary(&jobs, &dir.join("library.sqlite"));
+        let summary = admin.summary(&jobs);
         assert_eq!(summary.stored, 2);
         assert_eq!(summary.retention_days, Some(7));
+        assert_eq!(summary.retention_secs, Some(7 * 24 * 3600));
         assert_eq!(summary.max_jobs, 256);
+        assert_eq!(summary.max_active_per_owner, 8);
         assert_ne!(summary.folder, "");
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The footer reports the limits the open store runs under, not those a fresh store would
+    /// get from the settings or the environment (the limits in force).
+    #[test]
+    fn the_summary_reports_the_limits_of_the_open_store() {
+        let dir = TempDir::new("admin-limits");
+        let limits = Limits {
+            retention_secs: 90_000,
+            max_active_per_owner: 3,
+            max_jobs_per_owner: 17,
+            max_jobs: 17,
+            max_stored_bytes_per_owner: 4096,
+            max_stored_bytes: 4096,
+        };
+        let store = JobStore::open(dir.path(), limits, NOW).unwrap();
+        let admin = JobAdmin::new(Arc::new(JobService::new(store, None)));
+        let summary = admin.summary(&admin.list());
+        assert_eq!(summary.retention_secs, Some(90_000));
+        assert_eq!(summary.retention_days, Some(1));
+        assert_eq!(summary.max_jobs, 17);
+        assert_eq!(summary.max_active_per_owner, 3);
+        assert_eq!(summary.limit_bytes, Some(4096));
+    }
+
+    /// The list and the owner of a cancel or delete come from the store's records: with the
+    /// state file gone from the folder the job is still listed, cancelled under its owner and
+    /// deleted. Fails when the view reads the job folder.
+    #[test]
+    fn the_list_and_the_owner_come_from_the_store_records_not_the_folder() {
+        let (admin, dir) = admin("admin-from-records");
+        let job = admin
+            .service()
+            .store()
+            .submit("certificate:ff", &submit(6), NOW)
+            .unwrap();
+        let mut removed = 0;
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().ends_with(".state.json") {
+                std::fs::remove_file(path).unwrap();
+                removed += 1;
+            }
+        }
+        assert_eq!(removed, 1, "the queued job has one state file");
+
+        let listed = admin.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "certificate:ff");
+        let (owner, info) = admin.cancel(&job.job_id).unwrap();
+        assert_eq!(owner, "certificate:ff");
+        assert_eq!(info.note, "Cancelled by an administrator.");
+        assert_eq!(admin.delete(&job.job_id).unwrap(), "Job 6");
     }
 
     #[test]
@@ -453,7 +399,7 @@ mod tests {
 
     #[test]
     fn cancel_stops_a_queued_job_of_any_owner_and_a_second_cancel_says_why_not() {
-        let (admin, dir) = admin("admin-cancel");
+        let (admin, _dir) = admin("admin-cancel");
         let queued = admin
             .service()
             .store()
@@ -472,7 +418,6 @@ mod tests {
             "{again}"
         );
         assert_eq!(admin.cancel(&[9; 16]).unwrap_err(), UNKNOWN_JOB);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -488,23 +433,18 @@ mod tests {
         assert_eq!(admin.delete(&job.job_id).unwrap(), "Job 4");
         assert_eq!(admin.list(), [] as [(String, JobInfo); 0]);
         assert_eq!(admin.delete(&job.job_id).unwrap_err(), UNKNOWN_JOB);
-        let leftovers = std::fs::read_dir(&dir)
+        let id = job_id_hex(&job.job_id);
+        let leftovers = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(&id_text(&job.job_id))
-            })
+            .filter(|entry| entry.file_name().to_string_lossy().contains(&id))
             .count();
         assert_eq!(leftovers, 0, "the job's files are gone");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_running_job_cannot_be_deleted_but_can_be_cancelled() {
-        let (admin, dir) = admin("admin-running");
+        let (admin, _dir) = admin("admin-running");
         let job = admin
             .service()
             .store()
@@ -519,8 +459,10 @@ mod tests {
         assert_eq!(claim.id, job.job_id);
 
         let jobs = admin.list();
-        assert!(any_running(&jobs));
-        assert_eq!(running_job(&jobs), Some(("certificate:ee", "Job 5")));
+        assert_eq!(
+            running_job(&jobs, admin.rendering()),
+            Some(("certificate:ee", "Job 5"))
+        );
         let delete = admin.delete(&job.job_id).unwrap_err();
         assert!(
             delete.starts_with("A running job cannot be deleted"),
@@ -532,14 +474,12 @@ mod tests {
             claim.cancel.load(std::sync::atomic::Ordering::Acquire),
             "the running job's executor is told to stop"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn small_helpers_behave() {
         assert_eq!(capitalize("only a waiting job"), "Only a waiting job");
         assert_eq!(capitalize(""), "");
-        assert_eq!(wire_id(StatusJobId([3; 16])), [3; 16]);
         assert!((progress_of(1, 4) - 0.25).abs() < f32::EPSILON);
         assert!((progress_of(9, 4) - 1.0).abs() < f32::EPSILON);
         assert!(progress_of(1, 0).abs() < f32::EPSILON);

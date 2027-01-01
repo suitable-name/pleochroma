@@ -4,27 +4,44 @@
 //! documented in `pleochroma_net::messages::tilt`.
 //!
 //! [`handle_tilt_curves_request`] is the one entry point, called from
-//! `super::connection`'s worker-build request loop where `RenderRequest` instead calls
+//! `super::connection`'s request loop where `RenderRequest` instead calls
 //! `crate::stream_emit::run_stream`.
 //!
-//! # Runs inline, unlike `RenderRequest`
+//! # One reply at the end, on a scoped thread
 //!
-//! `stream_emit::run_stream` runs tracing on its own thread so a slow `write()` never
-//! stalls sample production. A `TiltCurvesRequest` writes one ~8,688-byte reply at the
-//! end, so there is nothing to stall and a thread split would buy nothing. The sweep runs
-//! single-threaded (about 340 ms per axis; see the call site).
+//! A `TiltCurvesRequest` returns the complete curves in one reply. The sweep runs on a scoped
+//! thread, like the RI range trace and the pattern score, with the scaffolding they share
+//! (`super::analysis`). The thread holds one CPU permit of the process-wide pool
+//! (`render_core::hold_cpu_threads`) while the connection thread polls the socket. It traces
+//! the axes separately, on that one thread.
 //!
-//! # Cancellation: 4 checkpoints, ~340ms worst-case latency
+//! # Figure model
 //!
-//! [`poll_for_cancel`] runs once before each axis, not in a continuous loop, because there
-//! is no progress to report between axes. A `CANCEL` arriving mid-axis is seen at the next
-//! checkpoint, so latency is at most one axis (~340 ms).
+//! The request names the figure model its curves are for
+//! (`TiltCurvesRequest::model_version`). A worker that runs another refuses it with
+//! `UNSUPPORTED_REQUEST` before the scene is validated, so no curve of one model is stored as
+//! one of another.
+//!
+//! # Cancellation
+//!
+//! The connection thread polls the socket for a `CANCEL` of this `request_id`
+//! ([`poll_for_cancel`], every `analysis::CANCEL_POLL_INTERVAL`) and raises a flag the sweep reads
+//! before each of its poses (`sweep_axes`). A `CANCEL` therefore takes effect within one pose,
+//! also during the last axis; the answer is [`TiltCurvesResponse::Cancelled`]. A peer that hangs
+//! up raises the flag too and gets no reply.
 //!
 //! # `ComputeMode` plays no role here
 //!
 //! `evaluate_full_axis_profile_at_azimuth` is a CPU-only analytic sweep with no GPU
 //! kernel; `--only-gpu`/`--only-cpu` have nothing to change, so
 //! [`handle_tilt_curves_request`] deliberately takes no `ComputeMode` parameter.
+//!
+//! # Lighting
+//!
+//! The sweep takes no lighting: it rates under the tilt standard, as the desktop's does. The
+//! scene's `lighting_preset`, `light_yaw`, `light_pitch` and `exposure` are ignored, as the wire
+//! module says, so a client with other preview lighting cannot store non-standard curves as
+//! standard ones.
 //!
 //! # Frosting
 //!
@@ -38,25 +55,51 @@
 //!
 //! Only one `TiltCurvesRequest` may be outstanding per connection (unlike
 //! `RenderRequest`, which `run_stream` accepts pipelined as an implicit cancel).
-//! [`poll_for_cancel`] logs and drops anything else pipelined mid-computation. A client
-//! wanting concurrent tilt-curve requests opens more than one connection.
+//! [`poll_for_cancel`] answers anything else pipelined mid-computation (a `PONG`, or a refusal
+//! naming the request). A client wanting concurrent tilt-curve requests opens more than one
+//! connection.
 
-use crate::{stream_emit::TimeoutRead, validate};
+use super::{
+    ConnectionTimeouts,
+    analysis::{self, Replies},
+    library::LibraryHandle,
+};
+use crate::{
+    blocks::clock::{Clock, SystemClock},
+    stream_emit::{TimeoutRead, TimeoutWrite},
+    validate,
+};
+use pleochroma::color::metrics::FIGURE_MODEL_VERSION;
 use pleochroma_net::messages::{
-    AxisTiltCurves, ErrorMsg, NetError, TILT_CURVE_AXIS_COUNT, TiltCurvesRequest,
-    TiltCurvesResponse, TiltCurvesResult,
+    AxisTiltCurves, NetError, TILT_CURVE_AXIS_COUNT, TiltCurvesRequest, TiltCurvesResponse,
+    TiltCurvesResult, error_codes,
 };
 use std::{
     io::{Read, Write},
+    sync::atomic::Ordering,
     time::Duration,
 };
 
-/// How long [`poll_for_cancel`] waits, per checkpoint, for a `CANCEL` already in the
-/// socket's receive buffer.
+/// How long [`poll_for_cancel`] waits, per check, for a `CANCEL` already in the socket's receive
+/// buffer.
 ///
-/// Short and non-looping: it runs once per checkpoint, so it only needs to catch what
-/// arrived during the ~340 ms since the previous one.
+/// Short and non-looping: the caller polls again after its own pause, so one check only needs to
+/// catch what arrived since the previous one.
 const CANCEL_POLL_TIMEOUT: Duration = Duration::from_millis(5);
+
+/// The CPU thread permits a sweep asks for: it runs on one thread.
+const TILT_THREADS: usize = 1;
+
+/// The reply family of a `TILT_CURVES` request. A thread the system refuses gets
+/// `NO_RENDER_CAPACITY`.
+const REPLIES: Replies<TiltCurvesResponse, TiltCurvesResult> = Replies {
+    what: "tilt-curves computation",
+    cancelled: |request_id| TiltCurvesResponse::Cancelled { request_id },
+    error: TiltCurvesResponse::Error,
+    done: |result| TiltCurvesResponse::Curves(Box::new(result)),
+    panic_message: "internal error while computing tilt-performance curves",
+    no_result_message: "the tilt-performance sweep ended without a result",
+};
 
 /// What one [`poll_for_cancel`] check found.
 pub enum CancelPoll {
@@ -77,22 +120,28 @@ pub enum CancelPoll {
 /// is seen, the rest is read under `FRAME_REMAINDER_TIMEOUT` (bounded by
 /// `MAX_CONTROL_FRAME_LEN`), where a timeout is a protocol error.
 ///
-/// Anything besides a matching `CANCEL` (a stale `CANCEL`, or any other pipelined
-/// `ClientMessage`) is logged and dropped as [`CancelPoll::Pending`]: `TILT_CURVES`
-/// supports no pipelining. A dropped `ASSET` or `CONTRIBUTION` has its payload frame
-/// consumed too, so the stream stays in sync.
+/// Anything besides a matching `CANCEL` gives [`CancelPoll::Pending`] after it was answered
+/// (the analysis requests support no pipelining, but nothing goes unanswered): a `PING` gets its
+/// `PONG`, a request is refused in its own reply family with `REQUEST_IN_FLIGHT` and its id, an
+/// `ASSET` or `CONTRIBUTION` has its payload frame consumed so the stream stays in sync, and a
+/// `ZoningPayload` is stashed for the request behind this one.
+/// A library request is served at once or refused, as `library` says (an analysis request
+/// serves it, a live pass refuses it).
 ///
 /// # Errors
 ///
 /// Returns [`NetError`] for a transport-level failure other than the tolerated timeout.
-pub fn poll_for_cancel<S: Read + TimeoutRead>(
+pub fn poll_for_cancel<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     request_id: u32,
+    library: super::connection::LibraryMode<'_>,
+    replies: &super::ReplyWrites,
 ) -> Result<CancelPoll, NetError> {
     // Once a byte of a message has arrived the rest of it is read under a bounded timeout, not
     // `None` (see this function's own doc comment).
     let frame = crate::poll::poll_control_frame(
         stream,
+        replies,
         CANCEL_POLL_TIMEOUT,
         crate::stream_emit::FRAME_REMAINDER_TIMEOUT,
         TimeoutRead::set_read_timeout,
@@ -114,32 +163,9 @@ pub fn poll_for_cancel<S: Read + TimeoutRead>(
         pleochroma_net::messages::ClientMessage::Cancel(c) if c.request_id == request_id => {
             CancelPoll::Cancelled
         }
-        // An unrequested payload-carrying message: its payload frame follows and must be
-        // consumed, or it would be misread as the next message.
-        pleochroma_net::messages::ClientMessage::Asset(header) => {
-            crate::assets::discard_asset(stream, &header)?;
-            CancelPoll::Pending
-        }
-        pleochroma_net::messages::ClientMessage::Contribution(header) => {
-            pleochroma_net::messages::discard_contribution_payload(stream, &header)?;
-            CancelPoll::Pending
-        }
-        // Not served mid-computation; a `PutAsset`'s payload frame is still consumed.
-        pleochroma_net::messages::ClientMessage::Job(job) => {
-            crate::jobs::ignore_in_flight(stream, &job)?;
-            CancelPoll::Pending
-        }
-        // Zones of a request pipelined behind this one are kept for it; the sweep ignores zones.
-        #[cfg(feature = "worker")]
-        pleochroma_net::messages::ClientMessage::ZoningPayload(payload) => {
-            crate::serve::zoning::stash(*payload);
-            CancelPoll::Pending
-        }
+        // Anything else is answered, never dropped (see the function's own doc comment).
         other => {
-            tracing::debug!(
-                "ignoring a message pipelined while request_id={request_id}'s computation was \
-                 in flight (TILT_CURVES and RI_RANGE have no mid-request pipelining): {other:?}"
-            );
+            super::connection::answer_in_flight(stream, other, library, replies)?;
             CancelPoll::Pending
         }
     })
@@ -148,59 +174,99 @@ pub fn poll_for_cancel<S: Read + TimeoutRead>(
 /// Handles one `TiltCurvesRequest`: computes all [`TILT_CURVE_AXIS_COUNT`] axes and writes
 /// one [`TiltCurvesResponse`], never a stream.
 ///
-/// See the module docs for the inline and cancellation designs.
+/// See the module docs for the threading and cancellation designs.
 ///
-/// Validates with [`validate::validate_scene`], as `RenderRequest` does. A rejected scene
-/// gets [`TiltCurvesResponse::Error`] with `super::connection::VALIDATION_FAILED_CODE`.
+/// A request for another figure model gets `UNSUPPORTED_REQUEST` first. Then it validates with
+/// [`validate::validate_scene`], as `RenderRequest` does. A rejected scene
+/// gets [`TiltCurvesResponse::Error`] with `super::connection::VALIDATION_FAILED_CODE`. A panic
+/// of the sweep on a validation-passing scene is reported as [`TiltCurvesResponse::Error`] with
+/// `super::connection::TRACE_PANIC_CODE` instead of dropping the connection; a thread the
+/// system refuses gets `NO_RENDER_CAPACITY`.
 ///
-/// Each axis runs inside `catch_unwind`, so a panic on a validation-passing scene is
-/// reported as [`TiltCurvesResponse::Error`] with `super::connection::TRACE_PANIC_CODE`
-/// instead of dropping the connection.
-///
-/// Restores `stream`'s read timeout to `None` (blocking) on every return path.
-/// [`poll_for_cancel`] leaves a short timeout applied, and the connection's next
-/// `read_message` expects a blocking read. This wrapper does the restore once, around
-/// [`handle_tilt_curves_request_inner`], which returns early from several places.
+/// [`poll_for_cancel`] leaves a short read timeout on `stream`: the request loop arms its own
+/// before the next message.
 ///
 /// # Errors
 ///
 /// Returns [`NetError`] for a transport-level failure while polling for `CANCEL` or
 /// writing the reply. A validation failure or caught panic is NOT an error return: both
 /// are reported as `TiltCurvesResponse::Error` and this returns `Ok(())`.
-///
-/// # Panics
-///
-/// Does not panic. The array conversion after the loop is unreachable, because exactly
-/// `TILT_CURVE_AXIS_COUNT` axes are pushed; a debug assertion ties that count to the
-/// azimuth table.
-pub fn handle_tilt_curves_request<S: Read + Write + TimeoutRead>(
+pub fn handle_tilt_curves_request<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     request: &TiltCurvesRequest,
+    library: Option<&LibraryHandle>,
+    timeouts: &ConnectionTimeouts,
 ) -> Result<(), NetError> {
-    let result = handle_tilt_curves_request_inner(stream, request);
-    // Best-effort, like `serve::apply_handshake_timeout`: a failed `set_read_timeout`
-    // call is logged neither here nor there -- the inner result (the meaningful outcome
-    // either way) is returned regardless, and a socket that can't have its timeout
-    // changed will surface that on the connection's very next read.
-    let _ = stream.set_read_timeout(None);
-    result
+    handle_tilt_curves_request_inner(stream, request, library, (timeouts, SystemClock))
 }
 
-/// The `TILT_CURVES` work that [`handle_tilt_curves_request`] wraps.
+/// Sweeps `stone` along each of `azimuths`, one [`AxisTiltCurves`] per azimuth, under the tilt
+/// standard.
 ///
-/// The timeout restore lives in the wrapper, not here.
-fn handle_tilt_curves_request_inner<S: Read + Write + TimeoutRead>(
+/// `keep_going` is asked before every pose of every axis (181 per axis) and ends the sweep with
+/// `None` as soon as it answers `false`, so a `CANCEL` is seen within one pose, also during the
+/// last axis. `threads` is the count of CPU thread permits held for the sweep.
+pub(super) fn sweep_axes(
+    stone: pleochroma::color::metrics::FinishedStone<'_>,
+    material: &pleochroma::optics::materials::GemMaterial,
+    azimuths: &[f32],
+    threads: usize,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Result<Option<Vec<AxisTiltCurves>>, pleochroma::color::metrics::WorkerSpawnError> {
+    #[cfg(test)]
+    analysis::note_material(material);
+    let mut axes = Vec::with_capacity(azimuths.len());
+    for &azimuth_deg in azimuths {
+        let Some((brilliance_pct, extinction_pct, windowing_pct)) =
+            pleochroma::color::metrics::evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded(
+                stone,
+                material,
+                azimuth_deg,
+                Some(threads),
+                keep_going,
+            )?
+        else {
+            return Ok(None);
+        };
+        axes.push(AxisTiltCurves::from_arrays(
+            brilliance_pct,
+            extinction_pct,
+            windowing_pct,
+        ));
+    }
+    Ok(Some(axes))
+}
+
+/// [`handle_tilt_curves_request`] with the reply deadline read against the clock of `deadline`.
+pub(super) fn handle_tilt_curves_request_inner<S, C>(
     stream: &mut S,
     request: &TiltCurvesRequest,
-) -> Result<(), NetError> {
-    if let Err(message) = validate::validate_scene(&request.scene) {
-        return pleochroma_net::messages::write_message(
+    library: Option<&LibraryHandle>,
+    deadline: (&ConnectionTimeouts, C),
+) -> Result<(), NetError>
+where
+    S: Read + Write + TimeoutRead + TimeoutWrite,
+    C: Clock,
+{
+    let request_id = request.request_id;
+    if let Err(message) = request.validate(FIGURE_MODEL_VERSION) {
+        return analysis::refuse(
             stream,
-            &TiltCurvesResponse::Error(ErrorMsg {
-                code: super::connection::VALIDATION_FAILED_CODE,
-                message,
-                request_id: Some(request.request_id),
-            }),
+            request_id,
+            &REPLIES,
+            error_codes::UNSUPPORTED_REQUEST,
+            message,
+            deadline,
+        );
+    }
+    if let Err(message) = validate::validate_scene(&request.scene) {
+        return analysis::refuse(
+            stream,
+            request_id,
+            &REPLIES,
+            super::connection::VALIDATION_FAILED_CODE,
+            message,
+            deadline,
         );
     }
 
@@ -212,431 +278,116 @@ fn handle_tilt_curves_request_inner<S: Read + Write + TimeoutRead>(
          comment for why the two are pinned separately rather than sharing one constant"
     );
 
-    let mut axes: Vec<AxisTiltCurves> = Vec::with_capacity(TILT_CURVE_AXIS_COUNT);
-    // The curves belong to the stone as designed: a pose is ignored, like the shadow and the
-    // reflection, which a tilt request does not carry into the sweep either.
-    let designed = crate::render_core::pose::without_pose(&request.scene);
-    let scene = &*designed;
-    // The curves are scored under the scene's own lighting preset and light pose, the
-    // radiance the same scene renders with (the stone's optics never see the exposure).
-    let environment =
-        scene
-            .lighting_preset
-            .studio(scene.exposure, scene.light_yaw, scene.light_pitch);
+    // The curves belong to the stone as designed: the sweep never reads the scene's pose, like
+    // the shadow and the reflection, which a tilt request does not carry into it either.
+    let scene = &request.scene;
     // The finishes the render of this scene would use (girdle toggle plus authored frosting;
     // empty for a polished design), so a frosted design's curves are the frosted stone's.
     let finishes = crate::render_core::resolve_facet_finishes(scene);
 
-    for (axis_index, &azimuth_deg) in pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG
-        .iter()
-        .enumerate()
-    {
-        match poll_for_cancel(stream, request.request_id)? {
-            CancelPoll::Cancelled => {
-                tracing::debug!(
-                    "request_id={}: CANCEL honored after {} of {TILT_CURVE_AXIS_COUNT} axes",
-                    request.request_id,
-                    axes.len(),
-                );
-                return pleochroma_net::messages::write_message(
-                    stream,
-                    &TiltCurvesResponse::Cancelled {
-                        request_id: request.request_id,
-                    },
-                );
-            }
-            CancelPoll::Closed => return Ok(()),
-            CancelPoll::Pending => {}
-        }
-
-        let axis_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // `Some(1)`: this request holds no `render_core` permits, so a wider fan-out
-            // could oversubscribe the process-wide pool. Threading needs a
-            // permit-acquiring helper in `render_core`.
-            pleochroma::color::metrics::evaluate_full_axis_profile_at_azimuth_finished_threaded(
-                pleochroma::color::metrics::FinishedStone::new(
-                    pleochroma::geometry::StoneGeometry {
-                        planes: &scene.planes,
-                        tools: &scene.tools,
-                    },
-                    &finishes,
-                ),
-                &scene.material,
-                azimuth_deg,
-                environment,
-                Some(1),
-            )
-        }));
-
-        if let Ok((brilliance_pct, extinction_pct, windowing_pct)) = axis_result {
-            axes.push(AxisTiltCurves::from_arrays(
-                brilliance_pct,
-                extinction_pct,
-                windowing_pct,
-            ));
-        } else {
-            tracing::warn!(
-                "tilt-curves computation panicked for a request that passed validation \
-                 (request_id={}, axis_index={axis_index}, azimuth_deg={azimuth_deg})",
-                request.request_id,
-            );
-            return pleochroma_net::messages::write_message(
-                stream,
-                &TiltCurvesResponse::Error(ErrorMsg {
-                    code: super::connection::TRACE_PANIC_CODE,
-                    message: "internal error while computing tilt-performance curves".to_string(),
-                    request_id: Some(request.request_id),
-                }),
-            );
-        }
-    }
-
-    let axes: [AxisTiltCurves; TILT_CURVE_AXIS_COUNT] = axes.try_into().unwrap_or_else(|v: Vec<_>| {
-        unreachable!(
-            "exactly TILT_CURVE_AXIS_COUNT={TILT_CURVE_AXIS_COUNT} axes were pushed above, got {}",
-            v.len()
-        )
-    });
-
-    pleochroma_net::messages::write_message(
+    // Why the sweep gave no result when it was not cancelled: a pose worker thread that could
+    // not be started. It goes to the client as the refusal of a missing thread.
+    let spawn_failure = std::sync::Mutex::new(None::<String>);
+    let outcome = analysis::run(
         stream,
-        &TiltCurvesResponse::Curves(Box::new(TiltCurvesResult {
-            request_id: request.request_id,
-            axes,
-        })),
-    )
+        request_id,
+        (library, deadline.0),
+        TILT_THREADS,
+        |granted, cancel| {
+            // One stone, one sweep per azimuth: its outline is measured once.
+            let outline = pleochroma::color::metrics::StoneOutline::measure(&scene.planes);
+            let stone = pleochroma::color::metrics::FinishedStone::new(
+                pleochroma::geometry::StoneGeometry {
+                    planes: &scene.planes,
+                    tools: &scene.tools,
+                },
+                &finishes,
+            )
+            .with_outline(&outline);
+            let axes = sweep_axes(
+                stone,
+                &scene.material,
+                &pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG,
+                granted,
+                &mut || !cancel.load(Ordering::Relaxed),
+            );
+            let axes = match axes {
+                Ok(Some(axes)) => axes,
+                Ok(None) => {
+                    tracing::debug!(
+                        "request_id={request_id}: stopped by a cancel during the sweep"
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    tracing::error!("request_id={request_id}: the tilt sweep did not run: {error}");
+                    *crate::blocks::lock::lock(&spawn_failure) =
+                        Some(error.to_string());
+                    return None;
+                }
+            };
+            let axes: [AxisTiltCurves; TILT_CURVE_AXIS_COUNT] =
+                axes.try_into().unwrap_or_else(|v: Vec<_>| {
+                    unreachable!(
+                        "exactly TILT_CURVE_AXIS_COUNT={TILT_CURVE_AXIS_COUNT} axes were \
+                         pushed above, got {}",
+                        v.len()
+                    )
+                });
+            Some(TiltCurvesResult { request_id, axes })
+        },
+    );
+    let outcome = name_failure(outcome, crate::blocks::lock::into_inner(spawn_failure));
+    analysis::answer(stream, request_id, &REPLIES, outcome, deadline)
+}
+
+/// The outcome of a sweep whose own threads were refused is the refusal, not a missing result.
+fn name_failure<T>(
+    outcome: analysis::Outcome<T>,
+    failure: Option<String>,
+) -> analysis::Outcome<T> {
+    match (outcome, failure) {
+        (analysis::Outcome::NoResult, Some(error)) => analysis::Outcome::NotStarted(error),
+        (outcome, _) => outcome,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{materials::GemMaterial, raytracer::LightingPreset},
-    };
-    use pleochroma_net::{SceneState, messages::write_message};
-    use std::io::Cursor;
-
-    /// A minimal `Read + Write + TimeoutRead` double over two in-memory buffers,
-    /// mirroring `serve::tests::fixtures::DuplexHalf` (kept separate to avoid reaching
-    /// across that module boundary). `closed` distinguishes "peer hung up" (`Ok(0)`
-    /// even with a timeout active) from "nothing pending yet" (`WouldBlock`/`TimedOut`),
-    /// since a bare `timeout_active` flag alone can't tell them apart.
-    struct DuplexHalf {
-        in_: Cursor<Vec<u8>>,
-        out: Vec<u8>,
-        timeout_active: bool,
-        closed: bool,
-    }
-
-    impl DuplexHalf {
-        const fn new(input: Vec<u8>) -> Self {
-            Self {
-                in_: Cursor::new(input),
-                out: Vec::new(),
-                timeout_active: false,
-                closed: false,
-            }
-        }
-    }
-
-    impl Read for DuplexHalf {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.in_.read(buf)?;
-            if n == 0 && !self.closed && self.timeout_active {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "DuplexHalf: no more scripted input (yet)",
-                ));
-            }
-            Ok(n)
-        }
-    }
-
-    impl Write for DuplexHalf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.out.write(buf)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl TimeoutRead for DuplexHalf {
-        fn set_read_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
-            self.timeout_active = duration.is_some();
-            Ok(())
-        }
-    }
-
-    fn valid_scene() -> SceneState {
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width: 4,
-            height: 4,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material: GemMaterial::diamond(),
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: pleochroma_net::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: pleochroma_net::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
-    }
-
-    fn read_response(out: &[u8]) -> TiltCurvesResponse {
-        let mut cursor = Cursor::new(out.to_vec());
-        pleochroma_net::messages::read_message(&mut cursor).unwrap()
-    }
+    use analysis::Outcome;
+    use pleochroma_net::messages::ErrorMsg;
 
     #[test]
-    fn rejects_an_invalid_scene_with_the_shared_validation_failed_code() {
-        let mut scene = valid_scene();
-        scene.planes.clear(); // fails validate_scene: planes must not be empty
-        let request = TiltCurvesRequest {
-            request_id: 1,
-            scene,
-        };
-        let mut duplex = DuplexHalf::new(Vec::new());
+    fn a_tilt_sweep_without_threads_is_no_failure_of_the_design() {
+        let error = || "no threads".to_owned();
 
-        handle_tilt_curves_request(&mut duplex, &request).unwrap();
-
-        let response = read_response(&duplex.out);
-        match response {
-            TiltCurvesResponse::Error(ErrorMsg { code, message, .. }) => {
-                assert_eq!(code, super::super::connection::VALIDATION_FAILED_CODE);
-                assert!(message.contains("planes"), "{message}");
-            }
-            other => panic!("expected TiltCurvesResponse::Error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_matching_cancel_already_on_the_wire_is_honored_before_any_axis_computes() {
-        let request = TiltCurvesRequest {
-            request_id: 5,
-            scene: valid_scene(),
-        };
-        // Already sitting in the input buffer; the first checkpoint must catch it.
-        let mut cancel_bytes = Vec::new();
-        write_message(
-            &mut cancel_bytes,
-            &pleochroma_net::messages::ClientMessage::Cancel(pleochroma_net::messages::Cancel {
-                request_id: 5,
-            }),
-        )
-        .unwrap();
-        let mut duplex = DuplexHalf::new(cancel_bytes);
-
-        handle_tilt_curves_request(&mut duplex, &request).unwrap();
-
-        let response = read_response(&duplex.out);
-        assert_eq!(response, TiltCurvesResponse::Cancelled { request_id: 5 });
-    }
-
-    #[test]
-    fn a_cancel_for_a_different_request_id_is_ignored_and_the_request_completes() {
-        let request = TiltCurvesRequest {
-            request_id: 5,
-            scene: valid_scene(),
-        };
-        let mut stale_cancel_bytes = Vec::new();
-        write_message(
-            &mut stale_cancel_bytes,
-            &pleochroma_net::messages::ClientMessage::Cancel(pleochroma_net::messages::Cancel {
-                request_id: 999,
-            }),
-        )
-        .unwrap();
-        let mut duplex = DuplexHalf::new(stale_cancel_bytes);
-
-        handle_tilt_curves_request(&mut duplex, &request).unwrap();
-
-        let response = read_response(&duplex.out);
-        match response {
-            TiltCurvesResponse::Curves(result) => {
-                assert_eq!(result.request_id, 5);
-                assert_eq!(result.axes.len(), TILT_CURVE_AXIS_COUNT);
-            }
-            other => panic!("expected TiltCurvesResponse::Curves, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_closed_connection_writes_nothing() {
-        let request = TiltCurvesRequest {
-            request_id: 1,
-            scene: valid_scene(),
-        };
-        let mut duplex = DuplexHalf::new(Vec::new());
-        duplex.closed = true; // simulates a peer that already hung up
-
-        handle_tilt_curves_request(&mut duplex, &request).unwrap();
+        let refused: Outcome<TiltCurvesResult> = name_failure(Outcome::NoResult, Some(error()));
         assert!(
-            duplex.out.is_empty(),
-            "a peer that already closed the connection gets no reply written"
+            matches!(&refused, Outcome::NotStarted(reason) if reason == "no threads"),
+            "{refused:?}"
         );
-    }
+        let no_failure = name_failure::<u8>(Outcome::NoResult, None);
+        assert!(matches!(no_failure, Outcome::NoResult), "{no_failure:?}");
+        let cancelled = name_failure::<u8>(Outcome::Cancelled, Some(error()));
+        assert!(matches!(cancelled, Outcome::Cancelled), "{cancelled:?}");
+        let done = name_failure(Outcome::Done(5), None);
+        assert!(matches!(done, Outcome::Done(5)), "{done:?}");
 
-    /// Every return path must restore the socket's read timeout to `None`
-    /// (blocking) before returning, since `poll_for_cancel` leaves a short timeout
-    /// applied and this connection's next `read_message` call assumes a blocking read.
-    /// Covers the three paths [`handle_tilt_curves_request_inner`] can take: a normal
-    /// completion (this test), an invalid scene, and an honored `CANCEL`.
-    #[test]
-    fn read_timeout_is_restored_to_blocking_after_a_normal_completion() {
-        let request = TiltCurvesRequest {
-            request_id: 9,
-            scene: valid_scene(),
-        };
-        let mut duplex = DuplexHalf::new(Vec::new());
-
-        handle_tilt_curves_request(&mut duplex, &request).unwrap();
-
-        assert!(
-            !duplex.timeout_active,
-            "the read timeout must be restored to None (blocking) once this request is done"
-        );
-    }
-
-    #[test]
-    fn read_timeout_is_restored_to_blocking_after_a_validation_failure() {
-        let mut scene = valid_scene();
-        scene.planes.clear();
-        let request = TiltCurvesRequest {
-            request_id: 10,
-            scene,
-        };
-        let mut duplex = DuplexHalf::new(Vec::new());
-
-        handle_tilt_curves_request(&mut duplex, &request).unwrap();
-
-        assert!(!duplex.timeout_active);
-    }
-
-    #[test]
-    fn read_timeout_is_restored_to_blocking_after_an_honored_cancel() {
-        let request = TiltCurvesRequest {
-            request_id: 11,
-            scene: valid_scene(),
-        };
-        let mut cancel_bytes = Vec::new();
-        write_message(
-            &mut cancel_bytes,
-            &pleochroma_net::messages::ClientMessage::Cancel(pleochroma_net::messages::Cancel {
-                request_id: 11,
-            }),
+        let mut out = Vec::new();
+        analysis::answer(
+            &mut out,
+            7,
+            &REPLIES,
+            refused,
+            (&ConnectionTimeouts::default(), SystemClock),
         )
-        .unwrap();
-        let mut duplex = DuplexHalf::new(cancel_bytes);
-
-        handle_tilt_curves_request(&mut duplex, &request).unwrap();
-
-        assert!(!duplex.timeout_active);
-    }
-
-    /// The curves a worker computes for `scene`.
-    fn curves_of(scene: SceneState) -> Box<TiltCurvesResult> {
-        let request = TiltCurvesRequest {
-            request_id: 3,
-            scene,
+        .expect("a vector takes it");
+        let reply: TiltCurvesResponse = crate::test_support::wire::read_reply(&mut out.as_slice());
+        let TiltCurvesResponse::Error(ErrorMsg { code, message, .. }) = reply else {
+            panic!("expected a refusal, got {reply:?}");
         };
-        let mut duplex = DuplexHalf::new(Vec::new());
-        handle_tilt_curves_request(&mut duplex, &request).unwrap();
-        match read_response(&duplex.out) {
-            TiltCurvesResponse::Curves(result) => result,
-            other => panic!("expected TiltCurvesResponse::Curves, got {other:?}"),
-        }
-    }
-
-    /// A polished scene is swept exactly as the plain-geometry sweep does (an empty finish
-    /// list changes nothing), and the frosting of the scene -- the girdle toggle or authored
-    /// frosted planes -- reaches the sweep: the curves of a frosted scene differ.
-    #[test]
-    fn a_frosted_scene_gets_different_curves_than_the_polished_one() {
-        let polished_scene = valid_scene();
-        let scene = &polished_scene;
-        let (brilliance, extinction, windowing) =
-            pleochroma::color::metrics::evaluate_full_axis_profile_at_azimuth_geom_threaded(
-                pleochroma::geometry::StoneGeometry::planes_only(&scene.planes),
-                &scene.material,
-                pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG[0],
-                scene
-                    .lighting_preset
-                    .studio(scene.exposure, scene.light_yaw, scene.light_pitch),
-                Some(1),
-            );
-        let polished = curves_of(valid_scene());
-        assert_eq!(
-            polished.axes[0],
-            AxisTiltCurves::from_arrays(brilliance, extinction, windowing),
-            "a polished scene is the plain sweep"
-        );
-
-        let mut girdle = valid_scene();
-        girdle.girdle_frosted = true;
-        assert_ne!(
-            curves_of(girdle).axes,
-            polished.axes,
-            "a frosted girdle changes the curves"
-        );
-
-        let mut authored = valid_scene();
-        authored.frosted_planes = (0..u32::try_from(authored.planes.len()).unwrap()).collect();
-        assert_ne!(
-            curves_of(authored).axes,
-            polished.axes,
-            "authored frosting changes the curves"
-        );
-    }
-
-    /// Pins that `poll_for_cancel` tolerates a `WriteZero` (which a real TLS stream can
-    /// surface for a socket timeout even from a read) exactly like `WouldBlock`/
-    /// `TimedOut`, rather than tearing the connection down.
-    struct WriteZeroOnFirstRead;
-
-    impl Read for WriteZeroOnFirstRead {
-        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "scripted: TLS complete_io() swallowed an inner write timeout",
-            ))
-        }
-    }
-
-    impl TimeoutRead for WriteZeroOnFirstRead {
-        fn set_read_timeout(&mut self, _duration: Option<Duration>) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn poll_for_cancel_tolerates_a_write_zero_on_the_first_byte() {
-        let mut stream = WriteZeroOnFirstRead;
-        let result = poll_for_cancel(&mut stream, 1);
-        assert!(
-            matches!(result, Ok(CancelPoll::Pending)),
-            "a WriteZero on the very first read must be tolerated as \"nothing pending \
-             yet\", not a fatal protocol error"
-        );
+        assert_eq!(code, error_codes::NO_RENDER_CAPACITY);
+        assert!(message.contains("tilt-curves computation"), "{message}");
     }
 }

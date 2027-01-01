@@ -1,6 +1,6 @@
 //! A persistent connection for batched preview renders.
 //!
-//! [`BatchClient`] keeps one mutual-TLS connection to a direct worker open for a whole
+//! [`BatchClient`] keeps one mutual-TLS connection to a worker or coordinator open for a whole
 //! preview run and exchanges `BatchRenderRequest`s for finished PNGs on it.
 //!
 //! The caller can queue the next batch while the current one is still tracing, so the
@@ -15,27 +15,16 @@
 
 use super::{
     super::types::{RemoteError, RemoteStream},
-    handshake::connect_and_handshake,
-    stream_io::try_read_stream_event,
+    link::{Link, payload_bound},
 };
-use crate::{
-    bridge::preview_wait::{
-        PREVIEW_PROGRESS_STALL, PREVIEW_REMOTE_MAX_WALL, PreparingClock, RemoteShortfall,
-    },
-    settings::WorkerSettings,
-};
-use pleochroma_net::{
-    framing::MAX_CONTROL_FRAME_LEN,
-    messages::{
-        Backend, BatchItem, BatchRenderRequest, BatchReply, ClientMessage, MAX_BATCH_ITEMS,
-        StreamEvent,
-    },
+use pleochroma_net::messages::{
+    Backend, BatchItem, BatchRenderRequest, BatchReply, ClientMessage, EventPoll, MAX_BATCH_ITEMS,
+    NetError, StreamEvent, Welcome, check_batch_fits, write_control_frame,
 };
 use std::time::{Duration, Instant};
+pub use watch::BatchWatch;
 
-/// The largest encoded `BatchRenderRequest` the client sends: comfortably under the
-/// worker's `MAX_CONTROL_FRAME_LEN` read bound.
-pub const MAX_BATCH_REQUEST_BYTES: usize = (MAX_CONTROL_FRAME_LEN as usize / 8) * 7;
+mod watch;
 
 /// What one decoded reply means to the dispatcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +41,8 @@ pub enum BatchEvent {
         item_id: u32,
         samples_done: u32,
         png: Vec<u8>,
+        /// Whether the picture lost light to failed crystal boundary solves.
+        lost_light: bool,
     },
     /// An item that produced no picture; the rest of its batch carries on.
     ItemFailed {
@@ -61,8 +52,9 @@ pub enum BatchEvent {
     },
     /// A batch ended. Items of it that were never answered were cancelled.
     BatchDone { batch_id: u32, cancelled: bool },
-    /// The worker's liveness heartbeat, carrying its running traced-sample total.
-    Heartbeat { samples_done: u32 },
+    /// The worker's liveness heartbeat, carrying its running traced-sample and finished-row
+    /// totals.
+    Heartbeat { samples_done: u32, rows_done: u64 },
     /// The worker's graphics card is building its shader cache (`StreamEvent::Preparing`):
     /// no samples yet, but alive. Counts as liveness for the stall deadline.
     Preparing,
@@ -88,7 +80,9 @@ fn to_batch_event(event: StreamEvent, payload: Option<Vec<u8>>) -> Option<BatchE
             batch_id: done.request_id,
             item_id: done.item_id,
             samples_done: done.samples_done,
+            // An empty picture is refused where the batch's size is known (`checked_preview_png`).
             png: payload.unwrap_or_default(),
+            lost_light: !done.lost.is_none(),
         }),
         StreamEvent::BatchItemFailed(failed) => Some(BatchEvent::ItemFailed {
             batch_id: failed.request_id,
@@ -101,6 +95,7 @@ fn to_batch_event(event: StreamEvent, payload: Option<Vec<u8>>) -> Option<BatchE
         }),
         StreamEvent::Progress(progress) => Some(BatchEvent::Heartbeat {
             samples_done: progress.samples_done,
+            rows_done: progress.rows_done,
         }),
         StreamEvent::Preparing(_) => Some(BatchEvent::Preparing),
         StreamEvent::Error(error) => Some(BatchEvent::Refused {
@@ -131,9 +126,28 @@ fn zoning_payload_for(
     Ok(payload)
 }
 
+/// The bytes of the message that carries `request`: what is measured and what is sent.
+fn encode_batch(request: BatchRenderRequest) -> Result<Vec<u8>, RemoteError> {
+    postcard::to_allocvec(&ClientMessage::BatchRenderRequest(Box::new(request)))
+        .map_err(|error| NetError::from(error).into())
+}
+
+/// Whether a server that granted `credits` takes preview batches.
+const fn takes_batches_for(credits: u16) -> bool {
+    credits > 0
+}
+
+/// Whether one connection keeps a `backend` that granted `credits` busy.
+const fn streams_batches_for(backend: &Backend, credits: u16) -> bool {
+    takes_batches_for(credits)
+        && matches!(backend, Backend::Gpu { .. } | Backend::Coordinator { .. })
+}
+
 /// One persistent batch connection; see the module docs.
 pub struct BatchClient {
-    stream: RemoteStream,
+    link: Link,
+    /// The largest picture bound of the items sent on this connection so far.
+    allowed: u32,
     backend: Backend,
     next_batch_id: u32,
     /// Batches sent and not yet ended by a `BATCH_DONE` or a refusal.
@@ -150,19 +164,18 @@ pub struct BatchClient {
 }
 
 impl BatchClient {
-    /// Connects to `worker` and checks it can render.
+    /// A client over `stream`, a connection whose handshake answered `welcome`.
     ///
     /// # Errors
     ///
-    /// Any [`RemoteError`] from the connection or handshake, or
     /// [`RemoteError::NoRenderCapacity`] for a library-only server.
-    pub fn connect(worker: &WorkerSettings) -> Result<Self, RemoteError> {
-        let (stream, welcome) = connect_and_handshake(worker)?;
+    pub fn over(stream: RemoteStream, welcome: Welcome) -> Result<Self, RemoteError> {
         let zoning = welcome.zoning;
         let credits = welcome.batch_credits;
         let capability = welcome.render.ok_or(RemoteError::NoRenderCapacity)?;
         Ok(Self {
-            stream,
+            link: Link::new(stream),
+            allowed: 0,
             backend: capability.backend,
             next_batch_id: 1,
             outstanding: 0,
@@ -174,7 +187,7 @@ impl BatchClient {
     }
 
     /// The outstanding items the server accepts across this connection's batches, from its
-    /// `WELCOME`. `0` means it takes no batches.
+    /// `WELCOME` (a worker's or a coordinator's grant). `0` means it takes no batches.
     #[must_use]
     pub const fn batch_credits(&self) -> u16 {
         self.credits
@@ -189,25 +202,31 @@ impl BatchClient {
         self.zoning
     }
 
-    /// Whether the server renders on its own hardware. A coordinator does not take
-    /// batches (it spreads single requests over its joined workers instead).
+    /// Whether the server takes preview batches, i.e. its `WELCOME` granted credits.
+    ///
+    /// A plain worker and a coordinator both do; a server that grants 0 does not.
     #[must_use]
     pub const fn takes_batches(&self) -> bool {
-        !matches!(self.backend, Backend::Coordinator { .. })
+        takes_batches_for(self.credits)
     }
 
-    /// Whether the server traces on a GPU (the batching exists for those).
+    /// Whether one connection keeps the server busy: it takes batches and is a GPU worker or a
+    /// coordinator (its router feeds every machine from one stream).
     #[must_use]
-    pub const fn is_gpu(&self) -> bool {
-        matches!(self.backend, Backend::Gpu { .. })
+    pub const fn streams_batches(&self) -> bool {
+        streams_batches_for(&self.backend, self.credits)
     }
 
     /// Sends `items` as one batch and returns its id.
     ///
     /// # Errors
     ///
-    /// [`RemoteError::Client`] when writing fails, or when `items` is empty, has more than
-    /// `MAX_BATCH_ITEMS`, or encodes to more than [`MAX_BATCH_REQUEST_BYTES`].
+    /// [`RemoteError::RequestRefused`] when `items` is empty, has more than
+    /// `MAX_BATCH_ITEMS`, or encodes to more than
+    /// [`MAX_BATCH_REQUEST_BYTES`](pleochroma_net::messages::MAX_BATCH_REQUEST_BYTES), and
+    /// [`RemoteError::ZoningUnsupported`] for a zoned item on a server without the
+    /// capability. Nothing is written then and the connection can be used further.
+    /// [`RemoteError::Client`] when encoding or writing fails.
     pub fn send(&mut self, items: Vec<BatchItem>) -> Result<u32, RemoteError> {
         let batch_id = self.next_batch_id;
         let request = BatchRenderRequest {
@@ -216,23 +235,31 @@ impl BatchClient {
             items,
         };
         if request.items.is_empty() || request.items.len() > MAX_BATCH_ITEMS {
-            return Err(RemoteError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "a batch needs 1 to {MAX_BATCH_ITEMS} items (got {})",
-                    request.items.len()
-                ),
+            return Err(RemoteError::RequestRefused(format!(
+                "a batch needs 1 to {MAX_BATCH_ITEMS} items (got {})",
+                request.items.len()
             )));
         }
         // The zones of the zoned items go first (they are `serde(skip)` in
         // the scene); a server without the capability gets no zoned item at all.
-        if let Some(payload) = zoning_payload_for(self.zoning, batch_id, &request.items)? {
-            pleochroma_net::messages::write_zoning_payload(&mut self.stream, &payload)?;
+        let zones = zoning_payload_for(self.zoning, batch_id, &request.items)?;
+        let count = request.items.len();
+        let largest = request
+            .items
+            .iter()
+            .map(|item| payload_bound(item.width, item.height))
+            .fold(self.allowed, u32::max);
+        // A request over the limit would cost the connection: the server refuses the frame.
+        // The builder keeps out an item that alone is too large and trims the rest, so this is
+        // the last line: the check on the bytes that are sent, before anything is written.
+        let bytes = encode_batch(request)?;
+        check_batch_fits(bytes.len(), count).map_err(RemoteError::RequestRefused)?;
+        self.allowed = largest;
+        self.link.allow(self.allowed);
+        if let Some(payload) = zones {
+            pleochroma_net::messages::write_zoning_payload(self.link.stream(), &payload)?;
         }
-        pleochroma_net::messages::write_message(
-            &mut self.stream,
-            &ClientMessage::BatchRenderRequest(Box::new(request)),
-        )?;
+        write_control_frame(self.link.stream(), &bytes)?;
         self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
         if self.outstanding == 0 {
             // Idle to busy: the silence clock starts at the send.
@@ -250,7 +277,7 @@ impl BatchClient {
     ///
     /// [`RemoteError::Client`] when writing fails.
     pub fn cancel(&mut self, batch_id: u32) -> Result<(), RemoteError> {
-        pleochroma_net::client::send_cancel(&mut self.stream, batch_id)?;
+        pleochroma_net::client::send_cancel(self.link.stream(), batch_id)?;
         Ok(())
     }
 
@@ -260,7 +287,8 @@ impl BatchClient {
         self.outstanding
     }
 
-    /// Waits up to `timeout` for the next event. `Ok(None)` is "nothing relevant yet".
+    /// Waits up to `timeout` for the next event. `Ok(None)` is "nothing relevant yet". A zero
+    /// `timeout` takes what is there.
     ///
     /// # Errors
     ///
@@ -268,142 +296,52 @@ impl BatchClient {
     /// gone quiet past the liveness deadline (30 s before the first event after the
     /// connection became busy, 8 s after).
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<BatchEvent>, RemoteError> {
-        if let Some((event, payload)) = try_read_stream_event(&mut self.stream, timeout)? {
-            self.last_event = Instant::now();
-            self.seen_event = true;
-            let mapped = to_batch_event(event, payload);
-            match &mapped {
-                Some(BatchEvent::BatchDone { .. }) => {
+        match self.link.poll(timeout)? {
+            EventPoll::Event(event, payload) => {
+                self.last_event = Instant::now();
+                self.seen_event = true;
+                let mapped = to_batch_event(event, payload);
+                if let Some(
+                    BatchEvent::BatchDone { .. }
+                    | BatchEvent::Refused {
+                        batch_id: Some(_), ..
+                    },
+                ) = &mapped
+                {
                     self.outstanding = self.outstanding.saturating_sub(1);
                 }
-                Some(BatchEvent::Refused {
-                    batch_id: Some(_), ..
-                }) => self.outstanding = self.outstanding.saturating_sub(1),
-                _ => {}
+                Ok(mapped)
             }
-            Ok(mapped)
-        } else {
-            if self.outstanding > 0 {
-                let deadline = super::liveness_deadline(self.seen_event, super::LIVENESS_TIMEOUT);
-                let silent = self.last_event.elapsed();
-                if silent > deadline {
-                    return Err(RemoteError::WorkerSilent(silent));
+            EventPoll::Reading => {
+                // A picture on its way is a sign of life.
+                if self.link.mid_payload() {
+                    self.last_event = Instant::now();
+                    self.seen_event = true;
                 }
+                Ok(None)
             }
-            Ok(None)
+            EventPoll::Quiet => {
+                if self.outstanding > 0 {
+                    let deadline =
+                        super::liveness_deadline(self.seen_event, super::LIVENESS_TIMEOUT);
+                    let silent = self.last_event.elapsed();
+                    if silent > deadline {
+                        return Err(RemoteError::WorkerSilent(silent));
+                    }
+                }
+                Ok(None)
+            }
         }
     }
-}
-
-/// The wall-clock allowance of a batch of `items` pictures:
-/// [`PREVIEW_REMOTE_MAX_WALL`] per picture.
-#[must_use]
-pub fn batch_wall(items: usize) -> Duration {
-    PREVIEW_REMOTE_MAX_WALL.saturating_mul(u32::try_from(items.max(1)).unwrap_or(u32::MAX))
-}
-
-/// A connection's progress and wall-clock deadlines.
-///
-/// "Progress" is any item event or a heartbeat whose traced-sample total grew -- never a
-/// bare repeated heartbeat, which is exactly what a wedged worker sends. The wall clock is
-/// per batch and starts when the batch reaches the front of the worker's queue, so a
-/// batch waiting behind its predecessor is not charged for the wait.
-#[derive(Debug, Clone)]
-pub struct BatchWatch {
-    last_progress: Instant,
-    heartbeat_total: u32,
-    front_started: Instant,
-    front_wall: Duration,
-    preparing: PreparingClock,
-}
-
-impl BatchWatch {
-    /// Starts watching a front batch of `items` pictures at `now`.
-    #[must_use]
-    pub fn new(now: Instant, items: usize) -> Self {
-        Self {
-            last_progress: now,
-            heartbeat_total: 0,
-            front_started: now,
-            front_wall: batch_wall(items),
-            preparing: PreparingClock::new(now),
-        }
-    }
-
-    /// An item event (progress, picture, failure) or a batch end arrived.
-    pub const fn item_event(&mut self, now: Instant) {
-        self.last_progress = now;
-        self.preparing.advanced(now);
-    }
-
-    /// A heartbeat carrying the worker's traced-sample total arrived.
-    pub const fn heartbeat(&mut self, samples_done: u32, now: Instant) {
-        if samples_done > self.heartbeat_total {
-            self.heartbeat_total = samples_done;
-            self.last_progress = now;
-            self.preparing.advanced(now);
-        }
-    }
-
-    /// The worker reported `Preparing` (its graphics card builds the shader cache): alive, so
-    /// the stall clock restarts, and the time is credited back to the batch's wall allowance.
-    /// A worker that only ever prepares ends at `PREVIEW_PREPARING_MAX`.
-    pub fn preparing(&mut self, now: Instant) {
-        self.last_progress = now;
-        self.preparing.preparing(now);
-    }
-
-    /// The next batch of `items` pictures became the front one at `now`.
-    pub fn next_front(&mut self, now: Instant, items: usize) {
-        self.front_started = now;
-        self.front_wall = batch_wall(items);
-        self.last_progress = now;
-        self.preparing = PreparingClock::new(now);
-    }
-
-    /// `Some(shortfall)` once the worker has not advanced for [`PREVIEW_PROGRESS_STALL`] or
-    /// the front batch has outlived its wall allowance.
-    #[must_use]
-    pub fn verdict(&self, now: Instant) -> Option<RemoteShortfall> {
-        let elapsed = now
-            .saturating_duration_since(self.front_started)
-            .saturating_sub(self.preparing.credit());
-        if elapsed > self.front_wall {
-            return Some(RemoteShortfall::WallClock {
-                samples_done: self.heartbeat_total,
-                elapsed,
-            });
-        }
-        if let Some(preparing_for) = self.preparing.stuck_for(now) {
-            return Some(RemoteShortfall::PreparingStuck { preparing_for });
-        }
-        let stalled_for = now.saturating_duration_since(self.last_progress);
-        (stalled_for > PREVIEW_PROGRESS_STALL).then_some(RemoteShortfall::Stalled {
-            samples_done: self.heartbeat_total,
-            stalled_for,
-        })
-    }
-}
-
-/// How many leading items of `sizes` (each item's encoded size in bytes) fit one request
-/// of at most `budget` bytes, keeping at least one. Pure, for the dispatcher's trim.
-#[must_use]
-pub fn items_fitting(sizes: &[usize], budget: usize) -> usize {
-    let mut total = 0_usize;
-    let mut kept = 0;
-    for &size in sizes {
-        if kept > 0 && total + size > budget {
-            break;
-        }
-        total += size;
-        kept += 1;
-    }
-    kept
 }
 
 #[cfg(test)]
+mod send_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{send_tests::batch_item, watch::batch_wall, *};
+    use crate::bridge::preview_wait::{PREVIEW_REMOTE_MAX_WALL, RemoteShortfall};
     use pleochroma_net::messages::{
         BatchDone, BatchItemDoneHeader, BatchItemFailed, BatchItemProgress, ErrorMsg, Progress,
     };
@@ -418,6 +356,10 @@ mod tests {
                     item_id: 2,
                     samples_done: 64,
                     payload_len: 3,
+                    lost: pleochroma_net::messages::LostLight {
+                        solves: 2,
+                        pixels: 1,
+                    },
                 }),
                 Some(png.clone())
             ),
@@ -425,7 +367,8 @@ mod tests {
                 batch_id: 4,
                 item_id: 2,
                 samples_done: 64,
-                png
+                png,
+                lost_light: true,
             })
         );
         assert_eq!(
@@ -471,11 +414,15 @@ mod tests {
             to_batch_event(
                 StreamEvent::Progress(Progress {
                     request_id: 4,
-                    samples_done: 9
+                    samples_done: 9,
+                    rows_done: 4,
                 }),
                 None
             ),
-            Some(BatchEvent::Heartbeat { samples_done: 9 })
+            Some(BatchEvent::Heartbeat {
+                samples_done: 9,
+                rows_done: 4
+            })
         );
         assert!(matches!(
             to_batch_event(
@@ -496,6 +443,47 @@ mod tests {
     }
 
     #[test]
+    fn a_capability_change_between_batches_is_ignored() {
+        // A coordinator may send it on a lingering batch connection; `poll` returns the
+        // `None` as "nothing relevant yet", never as an error.
+        assert_eq!(
+            to_batch_event(StreamEvent::CapabilityChanged { render: None }, None),
+            None
+        );
+    }
+
+    fn coordinator() -> Backend {
+        Backend::Coordinator {
+            workers: 2,
+            threads: 8,
+            gpus: 1,
+        }
+    }
+
+    fn gpu() -> Backend {
+        Backend::Gpu {
+            adapter: "test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn takes_batches_follows_the_granted_credits() {
+        // `BatchClient::takes_batches` and `streams_batches` delegate to these helpers.
+        assert!(takes_batches_for(12));
+        assert!(streams_batches_for(&coordinator(), 12));
+        assert!(!takes_batches_for(0));
+        assert!(!streams_batches_for(&gpu(), 0));
+    }
+
+    #[test]
+    fn streams_batches_for_a_gpu_worker_and_a_coordinator_not_a_cpu_worker() {
+        assert!(streams_batches_for(&gpu(), 8));
+        assert!(streams_batches_for(&coordinator(), 8));
+        assert!(!streams_batches_for(&Backend::Cpu { threads: 16 }, 8));
+        assert!(!streams_batches_for(&coordinator(), 0));
+    }
+
+    #[test]
     fn the_wall_allowance_scales_with_the_item_count() {
         assert_eq!(batch_wall(1), PREVIEW_REMOTE_MAX_WALL);
         assert_eq!(batch_wall(10), PREVIEW_REMOTE_MAX_WALL * 10);
@@ -507,8 +495,8 @@ mod tests {
         let t0 = Instant::now();
         let secs = Duration::from_secs;
         let mut watch = BatchWatch::new(t0, 10);
-        watch.heartbeat(5, t0 + secs(30));
-        watch.heartbeat(5, t0 + secs(80));
+        watch.heartbeat(5, 0, t0 + secs(30));
+        watch.heartbeat(5, 0, t0 + secs(80));
         // 80 s in, progress last advanced at 30 s: 50 s stalled, still within 60 s.
         assert_eq!(watch.verdict(t0 + secs(80)), None);
         assert!(matches!(
@@ -517,6 +505,29 @@ mod tests {
         ));
         watch.item_event(t0 + secs(91));
         assert_eq!(watch.verdict(t0 + secs(100)), None);
+    }
+
+    #[test]
+    fn a_heartbeat_whose_rows_grew_counts_as_progress_and_a_repeated_one_does_not() {
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        let mut watch = BatchWatch::new(t0, 1);
+        for n in 1..=100_u64 {
+            watch.heartbeat(5, n, t0 + secs(2 * n));
+        }
+        assert_eq!(watch.verdict(t0 + secs(200)), None);
+        // The same report every 2 s for 61 s more.
+        for n in 101..=130_u64 {
+            watch.heartbeat(5, 100, t0 + secs(2 * n));
+        }
+        assert_eq!(watch.verdict(t0 + secs(260)), None);
+        assert_eq!(
+            watch.verdict(t0 + secs(261)),
+            Some(RemoteShortfall::Stalled {
+                samples_done: 5,
+                stalled_for: secs(61),
+            })
+        );
     }
 
     #[test]
@@ -567,26 +578,40 @@ mod tests {
     }
 
     #[test]
-    fn items_fitting_keeps_at_least_one_and_stops_at_the_budget() {
-        assert_eq!(items_fitting(&[], 100), 0);
-        assert_eq!(items_fitting(&[500], 100), 1);
-        assert_eq!(items_fitting(&[40, 40, 40], 100), 2);
-        assert_eq!(items_fitting(&[40, 40, 40], 120), 3);
+    fn a_batch_ignores_preparing_after_its_first_picture() {
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        for by_heartbeat in [false, true] {
+            let mut watch = BatchWatch::new(t0, 1);
+            if by_heartbeat {
+                watch.heartbeat(5, 0, t0 + secs(10));
+            } else {
+                watch.item_event(t0 + secs(10));
+            }
+            let samples_done = if by_heartbeat { 5 } else { 0 };
+            let stalled = Some(RemoteShortfall::Stalled {
+                samples_done,
+                stalled_for: secs(61),
+            });
+            watch.preparing(t0 + secs(60));
+            assert_eq!(watch.verdict(t0 + secs(70)), None);
+            assert_eq!(watch.verdict(t0 + secs(71)), stalled);
+            // The next batch prepares anew.
+            watch.next_front(t0 + secs(80), 1);
+            watch.preparing(t0 + secs(130));
+            assert_eq!(watch.verdict(t0 + secs(190)), None);
+            assert_eq!(watch.verdict(t0 + secs(191)), stalled);
+        }
     }
 
     /// A zoned batch is refused before anything is written when the server
     /// lacks the capability, and passes (with its payload) when it has it.
     #[test]
     fn a_zoned_batch_is_refused_for_a_server_without_the_capability() {
-        use pleochroma::{
-            geometry::cuts::StandardGemCuts,
-            optics::{
-                absorption::AbsorptionTensor,
-                fluorescence::Fluorescence,
-                materials::GemMaterial,
-                raytracer::LightingPreset,
-                zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
-            },
+        use pleochroma::optics::{
+            absorption::AbsorptionTensor,
+            materials::GemMaterial,
+            zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
         };
         let item = |zoned: bool| {
             let mut material = GemMaterial::diamond();
@@ -603,44 +628,7 @@ mod tests {
                 });
                 material = material.with_zoning(zones);
             }
-            BatchItem {
-                item_id: 1,
-                scene: pleochroma_net::SceneState {
-                    engine: pleochroma::renderer::engine::EngineSpec::default(),
-                    width: 8,
-                    height: 8,
-                    yaw: 0.4,
-                    camera_roll: 0.0,
-                    camera_pan: [0.0, 0.0],
-                    stone_pose: [0.0, 0.0, 0.0],
-                    stone_shadow: false,
-                    tray_reflection: 0.0,
-                    hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-                    estimator: pleochroma::optics::raytracer::Estimator::Branching,
-                    pitch: 0.3,
-                    distance: 3.0,
-                    light_yaw: 0.85,
-                    light_pitch: 0.95,
-                    exposure: 1.0,
-                    max_bounces: 4,
-                    lighting_preset: LightingPreset::Daylight,
-                    material,
-                    planes: StandardGemCuts::standard_round_brilliant(),
-                    girdle_frosted: false,
-                    backdrop: 0.0,
-                    environment: pleochroma_net::scene::SceneEnvironment::Studio,
-                    surface_glare: 1.0,
-                    tools: Vec::new(),
-                    fluorescence: Fluorescence::default(),
-                    head_shadow_deg: 16.0,
-                    frosted_planes: Vec::new(),
-                    effects: pleochroma_net::scene::effects::SceneEffects::default(),
-                },
-                first_sample: 0,
-                samples: 4,
-                width: 8,
-                height: 8,
-            }
+            batch_item(material)
         };
         let zoned = vec![item(true)];
         assert!(matches!(
@@ -654,5 +642,28 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A Ray-Traced zoned batch needs the capability like a Path-Traced one.
+    #[test]
+    fn a_ray_traced_zoned_batch_is_refused_for_a_server_without_the_capability() {
+        use pleochroma::{
+            optics::materials::{GemMaterial, ametrine_zoning},
+            renderer::engine::{EngineSpec, RayOptions, RenderEngine},
+        };
+        let mut item = batch_item(GemMaterial::diamond().with_zoning(ametrine_zoning()));
+        item.scene.engine = EngineSpec {
+            engine: RenderEngine::RayTraced,
+            ray: RayOptions {
+                aa_taps: 4,
+                fire: false,
+            },
+        };
+        let items = vec![item];
+        assert!(matches!(
+            zoning_payload_for(false, 1, &items),
+            Err(RemoteError::ZoningUnsupported)
+        ));
+        assert!(zoning_payload_for(true, 1, &items).unwrap().is_some());
     }
 }

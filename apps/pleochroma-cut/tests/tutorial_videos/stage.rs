@@ -1,26 +1,24 @@
 //! Staging for tutorial videos: places the app in the right view, library panel state,
 //! inspector tab, and camera focus for each step.
 
-use crate::{debug_log, director::Film, pacing, support::app::pump, targets};
+use crate::{debug_log, director::Film, held_pointer, pacing, support::app::pump, targets};
 use pleochroma_cut::{
     EditorModel, LibraryModel, ManipulateModel, ParametersModel, PathsModel, SolidPreviewModel,
-    ViewportModel, harness_support,
+    ViewportModel,
+    harness_effects::clear_area::{Free, clear_drag},
+    harness_routes::clear_area::{self, Markers},
+    harness_support,
 };
-use pleochroma_editor::guide::{CameraFocus, LibraryPanel, Stage, StageView};
+use pleochroma_editor::guide::{CameraFocus, InspectorTab, LibraryPanel, Stage, StageView};
 use slint::{
     ComponentHandle, LogicalPosition,
     platform::{PointerEventButton, WindowEvent},
 };
 use std::time::Duration;
 
-/// Mirrored on-screen state tracked by the director across steps.
+/// What the camera was last aimed at, and how often the stage changed (printed at the end).
 #[derive(Clone, Debug)]
 pub struct StageState {
-    pub view: StageView,
-    pub library: LibraryPanel,
-    pub inspector_tab: Option<i32>,
-    pub parameters_tab: Option<String>,
-    pub solid_view_mode: Option<i32>,
     pub focus: CameraFocus,
     pub last_fit_radius: Option<f64>,
     pub view_switches: usize,
@@ -31,11 +29,6 @@ pub struct StageState {
 impl Default for StageState {
     fn default() -> Self {
         Self {
-            view: StageView::Tiers,
-            library: LibraryPanel::Shown,
-            inspector_tab: None,
-            parameters_tab: None,
-            solid_view_mode: None,
             focus: CameraFocus::Keep,
             last_fit_radius: None,
             view_switches: 0,
@@ -46,7 +39,8 @@ impl Default for StageState {
 }
 
 impl Film<'_> {
-    /// Applies the wanted stage to the application, filming transitions if `filmed` is true.
+    /// Applies the wanted stage to the application. The clicks are recorded in any case;
+    /// `filmed` adds a hold after each change.
     pub fn stage(&mut self, wanted: &Stage, filmed: bool) -> Result<(), String> {
         self.stage_view(wanted, filmed)?;
         self.stage_library(wanted, filmed)?;
@@ -113,15 +107,26 @@ impl Film<'_> {
     /// view-only tier list. Nothing is clicked when the picture already is the editor's design or
     /// the editor has none.
     fn show_own_design(&mut self) -> Result<(), String> {
-        let owner = self.ui.global::<ViewportModel>().get_view_owner();
+        let viewport = self.ui.global::<ViewportModel>();
+        let owner = viewport.get_view_owner();
         if owner == 1 || !self.ui.global::<EditorModel>().get_has_design() {
             return Ok(());
+        }
+        if owner == 0 {
+            // A design that was just created can still be solving; its picture becomes the
+            // editor's (owner 1) when the first frame lands.
+            let ui = self.ui;
+            if pacing::wait_real(Duration::from_secs(10), || {
+                ui.global::<ViewportModel>().get_view_owner() == 1
+            }) {
+                return Ok(());
+            }
         }
         let panel = self.ui.global::<ParametersModel>();
         if !panel.get_open() || panel.get_panel_tab() != 0 {
             self.click_panel_tab("tiers")?;
         }
-        let back = targets::run(&self.view(), &targets::Query::LabelStart("Back to "))
+        let back = targets::run_label_start_in(&self.view(), "LibraryTiersView", "Back to ")
             .ok_or_else(|| "the Back button of the view-only tier list is missing".to_owned())?;
         self.click_and_invoke(&back)?;
         pump(60);
@@ -132,7 +137,6 @@ impl Film<'_> {
     }
 
     fn stage_view(&mut self, wanted: &Stage, filmed: bool) -> Result<(), String> {
-        self.stage_state.view = self.current_screen_view();
         if self.view_satisfied(wanted.view) {
             return Ok(());
         }
@@ -157,7 +161,6 @@ impl Film<'_> {
         if filmed {
             self.rec.hold(pacing::VIEW_SWITCH_HOLD)?;
         }
-        self.stage_state.view = wanted.view;
         self.stage_state.view_switches += 1;
         Ok(())
     }
@@ -165,11 +168,6 @@ impl Film<'_> {
     fn stage_library(&mut self, wanted: &Stage, filmed: bool) -> Result<(), String> {
         let library_model = self.ui.global::<LibraryModel>();
         let collapsed = library_model.get_panel_collapsed();
-        self.stage_state.library = if collapsed {
-            LibraryPanel::Hidden
-        } else {
-            LibraryPanel::Shown
-        };
 
         match wanted.library {
             LibraryPanel::Hidden if !collapsed => {
@@ -183,7 +181,6 @@ impl Film<'_> {
                 if filmed {
                     self.rec.hold(pacing::STAGE_HOLD)?;
                 }
-                self.stage_state.library = LibraryPanel::Hidden;
                 self.stage_state.library_toggles += 1;
             }
             LibraryPanel::Shown if collapsed => {
@@ -197,7 +194,6 @@ impl Film<'_> {
                 if filmed {
                     self.rec.hold(pacing::STAGE_HOLD)?;
                 }
-                self.stage_state.library = LibraryPanel::Shown;
                 self.stage_state.library_toggles += 1;
             }
             _ => {}
@@ -213,10 +209,8 @@ impl Film<'_> {
                 .ok_or("Tiers section header is missing")?;
             self.click_and_invoke(&header)?;
         }
-        // `wanted.expand_settings` needs no click: the Tiers tab's Design bar ("Design ... Edit...")
-        // is one fixed line with no fold, so it is on screen whenever the Tiers tab is. No guide
-        // step stages it any more; the Material control of the new-design walkthrough is on the
-        // Stone tab.
+        // `wanted.expand_settings` needs no click: the Design bar of the Tiers tab is one fixed
+        // line with no fold, so it is on screen whenever the tab is.
         if editor.get_inspector_collapsed() {
             let header = targets::run_label(&self.view(), "INSPECTOR")
                 .ok_or("Inspector section header is missing")?;
@@ -227,13 +221,12 @@ impl Film<'_> {
     }
 
     fn stage_inspector_tab(&mut self, wanted: &Stage, filmed: bool) -> Result<(), String> {
-        let Some(t) = wanted.inspector_tab else {
+        let Some(t) = wanted.inspector_tab.map(InspectorTab::index) else {
             return Ok(());
         };
 
         let editor = self.ui.global::<EditorModel>();
         if editor.get_inspector_tab() == t {
-            self.stage_state.inspector_tab = Some(t);
             return Ok(());
         }
 
@@ -247,7 +240,6 @@ impl Film<'_> {
         if filmed {
             self.rec.hold(pacing::STAGE_HOLD)?;
         }
-        self.stage_state.inspector_tab = Some(t);
         Ok(())
     }
 
@@ -265,7 +257,6 @@ impl Film<'_> {
 
         let params = self.ui.global::<ParametersModel>();
         if params.get_open() && params.get_panel_tab() == tab_idx {
-            self.stage_state.parameters_tab = Some(tab.to_owned());
             return Ok(());
         }
 
@@ -273,7 +264,6 @@ impl Film<'_> {
         if filmed {
             self.rec.hold(pacing::STAGE_HOLD)?;
         }
-        self.stage_state.parameters_tab = Some(tab.to_owned());
         Ok(())
     }
 
@@ -284,25 +274,25 @@ impl Film<'_> {
 
         let solid = self.ui.global::<SolidPreviewModel>();
         if solid.get_view_mode() == m {
-            self.stage_state.solid_view_mode = Some(m);
             return Ok(());
         }
 
         self.film_view_mode(m)?;
         let ui = self.ui;
-        let _ = pacing::wait_real(Duration::from_secs(2), || {
+        if !pacing::wait_real(Duration::from_secs(2), || {
             let sp = ui.global::<SolidPreviewModel>();
             if m == 3 {
                 sp.get_has_diagram()
             } else {
                 sp.get_has_solid()
             }
-        });
+        }) {
+            return Err(format!("the picture of view mode {m} never arrived"));
+        }
         pump(30);
         if filmed {
             self.rec.hold(pacing::STAGE_HOLD)?;
         }
-        self.stage_state.solid_view_mode = Some(m);
         Ok(())
     }
 
@@ -316,7 +306,7 @@ impl Film<'_> {
         let manipulate = self.ui.global::<ManipulateModel>();
         let paths = self.ui.global::<PathsModel>();
         let gallery_covers = matches!(paths.get_mode(), 1 | 2)
-            && !(paths.get_preview_alone() && paths.get_previewed() >= 0);
+            && !paths.get_viewport_alone();
         if !solid.get_has_solid() {
             Some(("no-solid", "there is no solid preview"))
         } else if gallery_covers {
@@ -344,123 +334,148 @@ impl Film<'_> {
         .ok_or_else(|| "the SolidViewport drag area is missing for camera framing".into())
     }
 
-    /// The centre of a camera drag of (`dx`, `dy`) over `surface` whose press lands on bare
-    /// picture: a press on a facet handle, the crystal axis or a Pick ring grabs that instead of
-    /// orbiting, and a press on a toolbar control or the guide panel never reaches the picture.
-    /// The surface's centre when it is free, else the nearest free one of a few shifted centres
-    /// (both ends inside the surface), else the centre anyway (the readback then reports it).
-    fn free_drag_center(&self, surface: &targets::Spot, (dx, dy): (f32, f32)) -> (f32, f32) {
-        const MARKER_PAD: f32 = 12.0;
-        const SHIFTS: [f32; 7] = [0.0, 70.0, -70.0, 140.0, -140.0, 210.0, -210.0];
-        let view = self.view();
-        let mut blocked = targets::viewport_obstructions(&view);
-        for marker in ["HandleMarker", "AxisMarker", "PickRing"] {
-            for element in view
-                .root
-                .query_descendants()
-                .match_inherits(marker)
-                .find_all()
-            {
-                let spot = targets::Spot::of(&element);
-                blocked.push(targets::Spot {
-                    x: spot.x - MARKER_PAD,
-                    y: spot.y - MARKER_PAD,
-                    w: MARKER_PAD.mul_add(2.0, spot.w),
-                    h: MARKER_PAD.mul_add(2.0, spot.h),
-                    handle: None,
-                });
-            }
-        }
-        let inside = |(x, y): (f32, f32)| {
-            x > surface.x + 8.0
-                && x < surface.x + surface.w - 8.0
-                && y > surface.y + 8.0
-                && y < surface.y + surface.h - 8.0
+    /// The centre of a camera drag of `by` over `surface` whose press lands on bare picture: a
+    /// press on a facet handle, the crystal axis or a Pick ring grabs that instead of orbiting,
+    /// and a press on a toolbar control or the guide panel never reaches the picture. First a
+    /// path that is free all the way, then a free start (a staging turn can be longer than any
+    /// free path), else the surface's centre (the readback then reports it).
+    fn free_drag_center(&self, surface: &targets::Spot, by: (f32, f32)) -> (f32, f32) {
+        let Ok(blocked) = clear_area::picture_covers(self.ui, Markers::Count) else {
+            return surface.center();
         };
-        let free = |(x, y): (f32, f32)| {
-            !blocked
-                .iter()
-                .any(|s| x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h)
-        };
-        let (cx, cy) = surface.center();
-        SHIFTS
-            .iter()
-            .flat_map(|&sx| SHIFTS.iter().map(move |&sy| (cx + sx, cy + sy)))
-            .find(|&(x, y)| {
-                let start = (x - dx / 2.0, y - dy / 2.0);
-                let end = (x + dx / 2.0, y + dy / 2.0);
-                inside(start) && inside(end) && free(start)
-            })
-            .unwrap_or((cx, cy))
+        let area = surface.rect();
+        clear_drag(area, &blocked, by, Free::Path)
+            .or_else(|| clear_drag(area, &blocked, by, Free::Start))
+            .map_or_else(
+                || surface.center(),
+                |(x, y)| (by.0.mul_add(0.5, x), by.1.mul_add(0.5, y)),
+            )
     }
 
-    /// Drags the viewport around `center` by (`dx`, `dy`) logical pixels in twelve moves, the
-    /// cursor following when `filmed`.
-    fn drag_camera(
-        &mut self,
-        center: (f32, f32),
-        (dx, dy): (f32, f32),
-        filmed: bool,
-    ) -> Result<(), String> {
+    /// Drags the viewport around `center` by (`dx`, `dy`) logical pixels in one movement.
+    fn drag_camera(&mut self, center: (f32, f32), (dx, dy): (f32, f32)) -> Result<(), String> {
         let start = LogicalPosition::new(center.0 - dx / 2.0, center.1 - dy / 2.0);
         let end = LogicalPosition::new(center.0 + dx / 2.0, center.1 + dy / 2.0);
-        if filmed {
-            self.glide_to((start.x, start.y))?;
-        } else {
+        self.uncover((start.x, start.y))?;
+        self.uncover((end.x, end.y))?;
+        // Making room for the end must not have put the window back over the start.
+        if self.covered((start.x, start.y)) {
+            return Err("the attached window cannot leave both ends of the drag free".into());
+        }
+        self.glide_to((start.x, start.y))?;
+        let from = (start.x, start.y);
+        // A failed glide between press and release must not leave the
+        // button held for the next action, so the release runs whatever the moves did.
+        held_pointer::held(
+            self,
+            |film: &mut Self| {
+                debug_log::pointer(
+                    "click",
+                    film.ui.window(),
+                    from,
+                    (0.0, 0.0),
+                    "press, camera drag",
+                );
+                film.ui
+                    .window()
+                    .dispatch_event(WindowEvent::PointerPressed {
+                        position: start,
+                        button: PointerEventButton::Left,
+                    });
+            },
+            |film: &mut Self| film.drag_along(None, from, (end.x, end.y)),
+            |film: &mut Self| {
+                // A drag that failed on the way is let go where the cursor is.
+                let position = LogicalPosition::new(film.cursor.0, film.cursor.1);
+                debug_log::pointer(
+                    "click",
+                    film.ui.window(),
+                    film.cursor,
+                    (0.0, 0.0),
+                    "release, camera drag",
+                );
+                film.ui
+                    .window()
+                    .dispatch_event(WindowEvent::PointerReleased {
+                        position,
+                        button: PointerEventButton::Left,
+                    });
+            },
+        )
+    }
+
+    /// Waits until the overlays over the viewport stop changing, so a banner or the figures
+    /// card raised by the solve that just landed is part of the framing the camera aims at.
+    fn settle_framing(&self) {
+        let ui = self.ui;
+        let covers = || {
+            let solid = ui.global::<SolidPreviewModel>();
+            (
+                solid.get_frame_top_cover().to_bits(),
+                solid.get_frame_bottom_cover().to_bits(),
+                solid.get_viewport_width().to_bits(),
+                solid.get_viewport_height().to_bits(),
+                solid.get_view_mode(),
+            )
+        };
+        let mut last = covers();
+        let mut still = 0_u8;
+        let _ = pacing::wait_real(Duration::from_millis(150), || {
+            let now = covers();
+            if now == last {
+                still = still.saturating_add(1);
+            } else {
+                last = now;
+                still = 0;
+            }
+            still >= 2
+        });
+    }
+
+    /// Turns the wheel over the viewport point `center` until the stone fits, and returns the
+    /// camera distance the wheel was aimed at.
+    fn wheel_zoom_to_fit(&mut self, center: (f32, f32)) -> Result<f32, String> {
+        let (_, _, after_orbit_dist) = harness_support::camera_pose();
+        let mut fit = harness_support::fit_distance_now() * pacing::FIT_MARGIN;
+        let mut wheel = crate::settle_rules::wheel_to_fit(after_orbit_dist, fit);
+        if wheel.abs() > 0.5 {
+            self.uncover(center)?;
+            let position = LogicalPosition::new(center.0, center.1);
+            self.glide_to((center.0, center.1))?;
+            // The wheel goes to the viewport's pointer surface only while the pointer is over it:
+            // a debug glide may not send a move of its own, so the pointer move is always sent.
             self.ui
                 .window()
-                .dispatch_event(WindowEvent::PointerMoved { position: start });
-        }
-        let from = (start.x, start.y);
-        debug_log::pointer(
-            "click",
-            self.ui.window(),
-            from,
-            (0.0, 0.0),
-            "press, camera drag",
-        );
-        self.ui
-            .window()
-            .dispatch_event(WindowEvent::PointerPressed {
-                position: start,
-                button: PointerEventButton::Left,
-            });
-        for step in 1..=12_u8 {
-            let t = f32::from(step) / 12.0;
-            let position = LogicalPosition::new(dx.mul_add(t, start.x), dy.mul_add(t, start.y));
-            if filmed {
-                self.glide_to((position.x, position.y))?;
-            } else {
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            pump(10);
+            // A banner or the figures card can mount while the pointer settles over the viewport,
+            // changing the free band; compute the wheel against the layout that receives it.
+            let (_, _, after_orbit_dist) = harness_support::camera_pose();
+            fit = harness_support::fit_distance_now() * pacing::FIT_MARGIN;
+            wheel = crate::settle_rules::wheel_to_fit(after_orbit_dist, fit);
+            if wheel.abs() > 0.5 {
+                debug_log::pointer(
+                    "wheel",
+                    self.ui.window(),
+                    (center.0, center.1),
+                    (0.0, 0.0),
+                    &format!("camera zoom delta {wheel:.1}"),
+                );
                 self.ui
                     .window()
-                    .dispatch_event(WindowEvent::PointerMoved { position });
+                    .dispatch_event(WindowEvent::PointerScrolled {
+                        position,
+                        delta_x: 0.0,
+                        delta_y: wheel,
+                    });
+                pump(30);
             }
-            pump(5);
         }
-        let to = (end.x, end.y);
-        debug_log::pointer(
-            "click",
-            self.ui.window(),
-            to,
-            (0.0, 0.0),
-            "release, camera drag",
-        );
-        self.ui
-            .window()
-            .dispatch_event(WindowEvent::PointerReleased {
-                position: end,
-                button: PointerEventButton::Left,
-            });
-        Ok(())
+        Ok(fit)
     }
 
     /// Frames the stone according to `wanted_focus`.
-    pub fn frame(
-        &mut self,
-        wanted_focus: CameraFocus,
-        force: bool,
-        filmed: bool,
-    ) -> Result<(), String> {
+    pub fn frame(&mut self, wanted_focus: CameraFocus, force: bool) -> Result<(), String> {
         let effective_focus = if wanted_focus != CameraFocus::Keep {
             wanted_focus
         } else if self.stage_state.focus != CameraFocus::Keep {
@@ -500,6 +515,7 @@ impl Film<'_> {
             );
             return Ok(());
         }
+        self.settle_framing();
         let spot = self.camera_surface()?;
 
         let (start_yaw, start_pitch, start_dist) = harness_support::camera_pose();
@@ -535,34 +551,17 @@ impl Film<'_> {
         let dy = (target_pose.1 - start_pitch) / 0.008;
         if dx.abs() > 0.2 || dy.abs() > 0.2 {
             let drag_center = self.free_drag_center(&spot, (dx, dy));
-            self.drag_camera(drag_center, (dx, dy), filmed)?;
+            self.drag_camera(drag_center, (dx, dy))?;
         }
-        let (_, _, after_orbit_dist) = harness_support::camera_pose();
-        let fit = harness_support::fit_distance_now() * pacing::FIT_MARGIN;
-        let wheel = (fit - after_orbit_dist) / -0.002;
-        if wheel.abs() > 0.5 {
-            self.ui
-                .window()
-                .dispatch_event(WindowEvent::PointerScrolled {
-                    position: LogicalPosition::new(center.0, center.1),
-                    delta_x: 0.0,
-                    delta_y: wheel,
-                });
-            pump(30);
-        }
+        let fit = self.wheel_zoom_to_fit(center)?;
         let (yaw, pitch, distance) = harness_support::camera_pose();
-        if (yaw - target_pose.0).abs() > 0.04
-            || (pitch - target_pose.1).abs() > 0.04
-            || (distance - fit).abs() / fit.max(1e-6) > 0.08
-        {
+        if !crate::settle_rules::framing_reached((yaw, pitch, distance), target_pose, fit) {
             return Err(format!(
                 "camera pointer/wheel framing did not read back target: pose ({yaw:.2},{pitch:.2},{distance:.2}), expected ({:.2},{:.2},{fit:.2})",
                 target_pose.0, target_pose.1
             ));
         }
-        if filmed {
-            self.rec.hold(pacing::STAGE_HOLD)?;
-        }
+        self.rec.hold(pacing::STAGE_HOLD)?;
 
         // Only a successful readback establishes the next step's framing baseline.
         self.stage_state.last_fit_radius = Some(f64::from(fit / pacing::FIT_MARGIN));

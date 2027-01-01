@@ -1,8 +1,9 @@
 //! `intersect_polyhedron` GPU self-test: a case-bank check, because the output is a discrete
 //! `Option<HitRecord>` (a facet index), not a smooth scalar.
 //!
-//! Dispatches `shaders/intersect_polyhedron.wgsl` against the 57-facet Standard Round Brilliant
-//! plane set, taken from `geometry::cuts::StandardGemCuts::standard_round_brilliant`. Rays come
+//! Runs the megakernel's own `intersect_ray` through the tool probe (`gpu::tool_check`) with no
+//! tools, so its planar arm answers, against the 57-facet Standard Round Brilliant plane set,
+//! taken from `geometry::cuts::StandardGemCuts::standard_round_brilliant`. Rays come
 //! from outside the stone, and separately from inside it (the exit branch), plus adversarial
 //! cases: rays exactly on a facet plane, rays perpendicular to the girdle facets' normals, and
 //! near-silhouette grazing rays.
@@ -15,23 +16,19 @@ use crate::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::raytracer::{Ray, intersect_polyhedron},
     renderer::{
-        buffers::{GpuHitRecord, GpuRay},
-        gpu::{compute, ulp::ulp_distance},
+        buffers::GpuHitRecord,
+        gpu::{
+            self_check_error::SelfCheck,
+            tool_check::probe::{ProbeCase, ProbeOut, ToolProbe},
+            ulp::ulp_distance,
+        },
     },
 };
 use glam::Vec3;
 
-const SHADER_SRC: &str = include_str!("../shaders/intersect_polyhedron.wgsl");
-
 /// A hit's `(t, facet_idx, normal)` summary, or `None` for a miss -- shared by
 /// [`PolyhedronMismatch`]'s `cpu_hit`/`gpu_hit` fields and [`classify_case`]'s return.
 type HitSummary = Option<(f32, i64, Vec3)>;
-
-/// `t` difference below which two different facet picks count as a grazing tie, not a bug.
-/// It is the same order as the `1e-4` that `intersect_polyhedron` uses for "effectively at
-/// the surface" in its entry/exit decision, so such facets are indistinguishable by its own
-/// standard.
-const TIE_EPS: f32 = 1e-4;
 
 /// ULP budget for `t` and `normal` components once facet identity is established (an
 /// exact facet match, or a whitelisted tie).
@@ -42,6 +39,100 @@ const TIE_EPS: f32 = 1e-4;
 /// has little relative precision and the budget absorbs that; it stays far below the change a
 /// wrong epsilon or a dropped branch makes (geometry-scale changes of `t`).
 pub const HIT_ULP_BUDGET: u32 = 512;
+
+/// The `t` at which `ray` meets one facet plane, with the rounding error of that `t`, both in
+/// `f64` from the `f32` inputs.
+///
+/// `t = -(n . o + d) / (n . dir)`; the error is `8 * f32::EPSILON * (|n_x o_x| + |n_y o_y| +
+/// |n_z o_z| + |d| + |t| * (|n_x dir_x| + |n_y dir_y| + |n_z dir_z|)) / |n . dir|`: a few units of
+/// `f32` rounding on every product and sum of the plane test, divided by the denominator.
+#[derive(Debug, Clone, Copy)]
+struct PlaneHit {
+    t: f64,
+    error: f64,
+}
+
+/// [`PlaneHit`] of `plane` along `ray`, or `None` for a ray parallel to the plane.
+fn plane_hit(plane: &GpuFacetPlane, ray: Ray) -> Option<PlaneHit> {
+    let n = plane.normal.map(f64::from);
+    let origin = ray.origin.to_array().map(f64::from);
+    let dir = ray.dir.to_array().map(f64::from);
+    let d = f64::from(plane.d);
+    let dot = |a: &[f64; 3], b: &[f64; 3]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let abs_dot =
+        |a: &[f64; 3], b: &[f64; 3]| a.iter().zip(b).map(|(x, y)| (x * y).abs()).sum::<f64>();
+    let denom = dot(&n, &dir);
+    if denom == 0.0 {
+        return None;
+    }
+    let t = -(dot(&n, &origin) + d) / denom;
+    let scale = t
+        .abs()
+        .mul_add(abs_dot(&n, &dir), abs_dot(&n, &origin) + d.abs());
+    Some(PlaneHit {
+        t,
+        error: 8.0 * f64::from(f32::EPSILON) * scale / denom.abs(),
+    })
+}
+
+/// The spacing of `f32` values at `x` (one ULP), in `f64`.
+fn f32_spacing(x: f64) -> f64 {
+    let exponent = i32::try_from((x.abs().to_bits() >> 52) & 0x7ff).unwrap_or(0) - 1023;
+    2.0_f64.powi(exponent.max(-126) - 23)
+}
+
+/// Whether the GPU's different facet `gpu_hit` is a genuine tie with the CPU's facet
+/// `cpu_facet` for `ray`: the two planes meet the ray at the same `t` within their own rounding
+/// errors, the GPU reported that plane's normal, and the `t` it reported is that plane's `t`
+/// within its error and [`HIT_ULP_BUDGET`] ULP.
+fn is_geometric_tie(
+    cpu_facet: usize,
+    gpu_hit: &GpuHitRecord,
+    ray: Ray,
+    planes: &[GpuFacetPlane],
+) -> bool {
+    let gpu_plane = usize::try_from(gpu_hit.facet_idx)
+        .ok()
+        .and_then(|idx| planes.get(idx));
+    let (Some(cpu_plane), Some(gpu_plane)) = (planes.get(cpu_facet), gpu_plane) else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (plane_hit(cpu_plane, ray), plane_hit(gpu_plane, ray)) else {
+        return false;
+    };
+    let t_gap = (f64::from(gpu_hit.t) - b.t).abs();
+    let ulp_allowance = f64::from(HIT_ULP_BUDGET) * f32_spacing(b.t);
+    (a.t - b.t).abs() <= a.error + b.error
+        && gpu_facet_is_consistent(gpu_hit, planes)
+        && t_gap <= b.error + ulp_allowance
+}
+
+/// The number of cases in which the CPU's winning plane has a runner-up plane meeting the ray.
+///
+/// It meets the ray within the rounding error of both: the cases in which the CPU and the GPU
+/// may legitimately name different facets. CPU only; it needs no GPU.
+#[must_use]
+pub fn tie_capable_cases(cases: &[PolyhedronCase], planes: &[GpuFacetPlane]) -> usize {
+    cases
+        .iter()
+        .filter(|case| {
+            let ray = Ray {
+                origin: case.origin,
+                dir: case.dir,
+            };
+            let Some(winner) = intersect_polyhedron(ray, planes) else {
+                return false;
+            };
+            let Some(a) = planes.get(winner.facet_idx).and_then(|p| plane_hit(p, ray)) else {
+                return false;
+            };
+            planes.iter().enumerate().any(|(idx, plane)| {
+                idx != winner.facet_idx
+                    && plane_hit(plane, ray).is_some_and(|b| (a.t - b.t).abs() <= a.error + b.error)
+            })
+        })
+        .count()
+}
 
 /// One ray case: origin + direction, plus a human-readable label for diagnostics.
 #[derive(Clone, Copy, Debug)]
@@ -87,7 +178,7 @@ pub fn build_cases() -> Vec<PolyhedronCase> {
 
     // Outside, aimed with a small lateral perturbation: pushes many rays toward the
     // silhouette edge where two facets' `t` values are nearly tied -- exactly the
-    // scenario `TIE_EPS` exists to whitelist.
+    // scenario the geometric tie test exists to whitelist.
     for &d in &directions {
         let perturb = Vec3::new(d.z, d.x, -d.y) * 0.15;
         let dir = (-d + perturb).normalize();
@@ -172,13 +263,13 @@ pub enum CaseOutcome {
     /// Both agreed: either both missed, or both hit the same facet within
     /// [`HIT_ULP_BUDGET`].
     Agree,
-    /// Both hit, but a different facet, with `t` values within [`TIE_EPS`] of each
-    /// other, and the GPU's facet holds the hit point with its own normal -- a legitimate
-    /// grazing tie, not a bug.
+    /// Both hit, but a different facet, and the two planes meet the ray at the same `t` within
+    /// their own rounding errors (see `PlaneHit`), the GPU reported its facet's own normal and a
+    /// `t` that is that plane's -- a legitimate grazing tie, not a bug.
     WhitelistedTie,
     /// A genuine disagreement: hit-status differed, or `t`/`normal` differed by more
-    /// than [`HIT_ULP_BUDGET`], or facet indices differed with `t` values more than
-    /// [`TIE_EPS`] apart.
+    /// than [`HIT_ULP_BUDGET`], or facet indices differed and the two planes do not coincide
+    /// along the ray within rounding.
     Mismatch,
 }
 
@@ -207,6 +298,9 @@ pub struct PolyhedronCheckResult {
     pub total_cases: usize,
     /// Whitelisted ties.
     pub whitelisted_ties: usize,
+    /// Cases in which the CPU's winning plane has a runner-up within rounding
+    /// ([`tie_capable_cases`]): the most ties a correct GPU could report.
+    pub tie_capable_cases: usize,
     /// True count of mismatching cases -- NOT capped, unlike `mismatches` below (which
     /// holds only the first 64 for diagnostics).
     pub total_mismatches: usize,
@@ -215,74 +309,55 @@ pub struct PolyhedronCheckResult {
 }
 
 impl PolyhedronCheckResult {
-    /// Whether every compared value stayed within its budget and the whitelisted ties stay at
-    /// or below [`MAX_TIE_PERCENT`] percent of the cases.
+    /// Whether no case is a mismatch. A tie is accepted only on its own geometry
+    /// ([`CaseOutcome::WhitelistedTie`]), so there is no share of the cases to cap.
     #[must_use]
     pub const fn passed(&self) -> bool {
         self.mismatches.is_empty()
-            && self.whitelisted_ties <= self.total_cases * MAX_TIE_PERCENT / 100
     }
 }
 
-/// Largest share of the cases, in percent, that may be whitelisted grazing ties.
-const MAX_TIE_PERCENT: usize = 1;
+/// The [`GpuHitRecord`] of one probe answer: `a = (hit, t, facet_idx, side)`, `b = (normal, 0)`.
+fn hit_record_of(out: &ProbeOut) -> GpuHitRecord {
+    if out.a[0] == 0.0 {
+        return GpuHitRecord::miss();
+    }
+    // The probe stores the facet index as an exact float.
+    let facet_idx = crate::cast::f32_to_i32(out.a[2]);
+    GpuHitRecord::hit(out.a[1], facet_idx, [out.b[0], out.b[1], out.b[2]])
+}
 
 /// Runs the `intersect_polyhedron` case-bank self-test against a live GPU.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the probe dispatch or readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse (see
-/// [`crate::renderer::gpu::layout_check::run`]'s doc comment for the same rationale).
-#[must_use]
-pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> PolyhedronCheckResult {
+/// On `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc comment for the
+/// same rationale).
+pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<PolyhedronCheckResult> {
     let planes: Vec<GpuFacetPlane> = StandardGemCuts::standard_round_brilliant();
     let cases = build_cases();
     let total = cases.len();
 
-    let gpu_rays: Vec<GpuRay> = cases
+    let probe_cases: Vec<ProbeCase> = cases
         .iter()
-        .map(|c| GpuRay::new(c.origin.to_array(), c.dir.to_array()))
+        .map(|c| {
+            ProbeCase::intersect(Ray {
+                origin: c.origin,
+                dir: c.dir,
+            })
+        })
         .collect();
-
-    let planes_buf = compute::upload(
-        &ctx.device,
-        "intersect_polyhedron planes",
-        &planes,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let rays_buf = compute::upload(
-        &ctx.device,
-        "intersect_polyhedron rays",
-        &gpu_rays,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let out_buf = compute::zeroed_buffer::<GpuHitRecord>(
-        &ctx.device,
-        "intersect_polyhedron output",
-        total,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-
-    let pipeline =
-        compute::create_compute_pipeline(&ctx.device, "intersect_polyhedron", SHADER_SRC, "main");
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "intersect_polyhedron bind group",
-        &pipeline,
-        &[(0, &planes_buf), (1, &rays_buf), (2, &out_buf)],
-    );
-
-    let workgroups = u32::try_from(total).expect("a few cases").div_ceil(64);
-    compute::dispatch_and_wait(
-        &ctx.device,
-        &ctx.queue,
-        &pipeline,
-        &bind_group,
-        (workgroups, 1, 1),
-    );
-
-    let gpu_hits: Vec<GpuHitRecord> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
-    ctx.assert_no_failure("polyhedron_check::run");
+    // No tools: `num_tools == 0`, so the megakernel's planar arm of `intersect_ray` runs.
+    let gpu_hits: Vec<GpuHitRecord> = ToolProbe::new(ctx)
+        .run(&planes, &[], &probe_cases)?
+        .iter()
+        .map(hit_record_of)
+        .collect();
 
     let mut whitelisted_ties = 0usize;
     let mut total_mismatches = 0usize;
@@ -319,12 +394,13 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> PolyhedronCheckResult {
         }
     }
 
-    PolyhedronCheckResult {
+    Ok(PolyhedronCheckResult {
         total_cases: total,
         whitelisted_ties,
+        tie_capable_cases: tie_capable_cases(&cases, &planes),
         total_mismatches,
         mismatches,
-    }
+    })
 }
 
 /// One case's CPU-vs-GPU classification, pulled out of [`run`] to keep that function's
@@ -366,9 +442,7 @@ fn classify_case(
                 } else {
                     CaseOutcome::Mismatch
                 }
-            } else if (cpu.t - gpu_hit.t).abs() < TIE_EPS
-                && gpu_facet_is_consistent(gpu_hit, ray, planes)
-            {
+            } else if is_geometric_tie(cpu.facet_idx, gpu_hit, ray, planes) {
                 CaseOutcome::WhitelistedTie
             } else {
                 CaseOutcome::Mismatch
@@ -379,25 +453,21 @@ fn classify_case(
     (outcome, cpu_summary, gpu_summary)
 }
 
-/// Whether the facet the GPU reported for a grazing tie is a real alternative: its index names a
-/// plane, the reported normal is that plane's normal, and the reported `t` puts the hit point on
-/// that plane (within [`TIE_EPS`]). A GPU that returns the wrong facet with the right `t` fails
-/// the normal or the plane-distance test.
-fn gpu_facet_is_consistent(gpu_hit: &GpuHitRecord, ray: Ray, planes: &[GpuFacetPlane]) -> bool {
+/// Whether the facet the GPU reported for a grazing tie names a plane and the reported normal is
+/// that plane's normal. The `t` of the tie is judged separately, on the plane's own geometry, by
+/// [`is_geometric_tie`].
+fn gpu_facet_is_consistent(gpu_hit: &GpuHitRecord, planes: &[GpuFacetPlane]) -> bool {
     let Some(plane) = usize::try_from(gpu_hit.facet_idx)
         .ok()
         .and_then(|idx| planes.get(idx))
     else {
         return false;
     };
-    let normal_matches = plane
+    plane
         .normal
         .iter()
         .zip(gpu_hit.normal)
-        .all(|(&expected, got)| ulp_distance(expected, got) <= HIT_ULP_BUDGET);
-    let hit_point = ray.origin + ray.dir * gpu_hit.t;
-    let distance = Vec3::from_array(plane.normal).dot(hit_point) + plane.d;
-    normal_matches && distance.abs() < TIE_EPS
+        .all(|(&expected, got)| ulp_distance(expected, got) <= HIT_ULP_BUDGET)
 }
 
 #[cfg(test)]
@@ -440,20 +510,104 @@ mod tests {
         assert_eq!(outcome, CaseOutcome::Mismatch);
     }
 
-    /// The tie allowance is a small share of the case bank.
+    /// The `t` at which `ray` meets `plane`, in `f32` as the shader computes it.
+    fn t_on_plane(plane: &GpuFacetPlane, ray: Ray) -> f32 {
+        let n = Vec3::from_array(plane.normal);
+        -(n.dot(ray.origin) + plane.d) / n.dot(ray.dir)
+    }
+
+    /// The facet a ray straight down at `x` (above the table) hits first.
+    fn facet_below(planes: &[GpuFacetPlane], x: f32) -> Option<usize> {
+        let ray = Ray {
+            origin: Vec3::new(x, 0.5, 0.0),
+            dir: -Vec3::Y,
+        };
+        intersect_polyhedron(ray, planes).map(|hit| hit.facet_idx)
+    }
+
+    /// Two facets are a tie only where their planes coincide along the ray within
+    /// rounding. A ray `5e-5` beside the table edge, with the GPU naming the neighbouring facet at
+    /// that facet's own correct `t`, is a mismatch (the planes are `1e-5` apart there); a ray
+    /// through a corner of the culet facet, where the culet and two pavilion mains meet, with
+    /// another of the three named, is a tie.
     #[test]
-    fn the_tie_allowance_is_one_percent_of_the_cases() {
-        let result = PolyhedronCheckResult {
-            total_cases: 2_000,
-            whitelisted_ties: 20,
-            total_mismatches: 0,
-            mismatches: Vec::new(),
+    fn a_tie_needs_two_facets_that_coincide_within_rounding() {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let table = facet_below(&planes, 0.0).expect("a ray down the axis hits the table");
+        let (mut inside, mut outside) = (0.0_f32, 0.9_f32);
+        let neighbour = facet_below(&planes, outside).expect("the crown lies under x = 0.9");
+        assert_ne!(neighbour, table);
+        for _ in 0..60 {
+            let mid = f32::midpoint(inside, outside);
+            if facet_below(&planes, mid) == Some(table) {
+                inside = mid;
+            } else {
+                outside = mid;
+            }
+        }
+        let beside = Ray {
+            origin: Vec3::new(inside - 5e-5, 0.5, 0.0),
+            dir: -Vec3::Y,
         };
-        assert!(result.passed());
-        let result = PolyhedronCheckResult {
-            whitelisted_ties: 21,
-            ..result
+        let cpu = intersect_polyhedron(beside, &planes).expect("the ray hits the table");
+        assert_eq!(cpu.facet_idx, table);
+        let named = facet_below(&planes, outside).expect("the neighbour is hit beyond the edge");
+        let gpu = gpu_hit(
+            t_on_plane(&planes[named], beside),
+            i32::try_from(named).expect("a facet index fits i32"),
+            planes[named].normal,
+        );
+        let (outcome, ..) = classify_case(Some(cpu), &gpu, beside, &planes);
+        assert_eq!(outcome, CaseOutcome::Mismatch);
+
+        // The culet is a small facet (its plane cuts the pavilion mains' tip off), so a ray up
+        // the axis meets it alone. At a corner of it the culet and two mains meet: the lowest
+        // vertex of the true solid.
+        let corner = crate::geometry::brep::GemPolyhedron::from_planes(planes.clone())
+            .expect("the standard round brilliant is a valid hull")
+            .vertices
+            .into_iter()
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("the solid has vertices");
+        let culet = Ray {
+            origin: Vec3::new(corner.x, -5.0, corner.z),
+            dir: Vec3::Y,
         };
-        assert!(!result.passed());
+        let cpu =
+            intersect_polyhedron(culet, &planes).expect("a ray up through a culet corner hits");
+        let point = culet.origin + culet.dir * cpu.t;
+        let other = (0..planes.len())
+            .find(|&idx| {
+                idx != cpu.facet_idx
+                    && (Vec3::from_array(planes[idx].normal).dot(point) + planes[idx].d).abs()
+                        < 1e-5
+            })
+            .expect("the culet and two pavilion mains meet at a culet corner");
+        let gpu = gpu_hit(
+            t_on_plane(&planes[other], culet),
+            i32::try_from(other).expect("a facet index fits i32"),
+            planes[other].normal,
+        );
+        let (outcome, ..) = classify_case(Some(cpu), &gpu, culet, &planes);
+        assert_eq!(outcome, CaseOutcome::WhitelistedTie);
+    }
+
+    /// Only a few cases of the bank can tie (the culet and the like), far below one
+    /// percent of it, so a GPU that picks the wrong facet elsewhere cannot hide as a tie.
+    #[test]
+    fn the_case_bank_has_few_tie_capable_cases() {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let cases = build_cases();
+        let capable = tie_capable_cases(&cases, &planes);
+        eprintln!("tie-capable cases: {capable} of {}", cases.len());
+        assert!(
+            capable >= 3,
+            "rays through culet corners, where facets meet, are tie capable, found {capable}"
+        );
+        assert!(
+            capable <= cases.len() / 100,
+            "{capable} of {} cases",
+            cases.len()
+        );
     }
 }

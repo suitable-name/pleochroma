@@ -97,6 +97,7 @@ fn job<'a>(runner: &'a crate::runner::TrainingRunner, backend: &'static str) -> 
         seed: 7,
         passes: super::super::EvalPasses::default(),
         progress: &runner.progress,
+        cancellation: &runner.cancellation,
     }
 }
 
@@ -105,18 +106,213 @@ fn completed_cases_are_bound_to_the_resolved_policy_backend() {
     let runner = crate::runner::tests::fixture_runner_with(|_| {});
     let directory = tempfile::tempdir().unwrap();
     let cpu = job(&runner, crate::runner::CPU_LABEL);
-    Journal::open(directory.path(), cpu, &[0], &[(0, None)]).unwrap();
+    let original = Journal::open(directory.path(), cpu, &[0], &[(0, None)]).unwrap();
+    original.save(0, 0, None, &completed()).unwrap();
     for backend in [crate::runner::GPU_LABEL, crate::runner::CUDA_LABEL] {
-        assert!(
-            Journal::open(
-                directory.path(),
-                EvalJob { backend, ..cpu },
-                &[0],
-                &[(0, None)]
-            )
-            .is_err()
+        let different = Journal::open(
+            directory.path(),
+            EvalJob { backend, ..cpu },
+            &[0],
+            &[(0, None)],
+        )
+        .unwrap();
+        assert_ne!(different.directory, original.directory);
+        assert!(different.load(0, 0, None).unwrap().is_none());
+    }
+    assert!(original.load(0, 0, None).unwrap().is_some());
+}
+
+#[test]
+fn legacy_journal_migration_reuses_completed_case_and_partial_records_after_overrides() {
+    let runner = crate::runner::tests::fixture_runner_with(|_| {});
+    let root = tempfile::tempdir().unwrap();
+    let first = job(&runner, crate::runner::CPU_LABEL);
+    let entries = [0];
+    let tasks = [(0, None)];
+    let corpus = runner.split.recovery_identity();
+    let legacy = legacy_identity(first, &entries, &tasks, None, corpus.clone());
+    let bytes = encode(&legacy).unwrap();
+    let mut previous = Journal::open_identity(root.path(), &bytes).unwrap();
+    previous.legacy_references = true;
+    previous.save(0, 0, None, &completed()).unwrap();
+    let case = previous.case(0, 0, None);
+    case.save("pass-sampled", &42_u64).unwrap();
+    case.save("oracle-teacher-000001", &17_u64).unwrap();
+    let original_case = fs::read(previous.path(0)).unwrap();
+
+    for (lr, norm) in [(true, false), (false, true), (true, true)] {
+        let mut cfg = runner.cfg.clone();
+        if lr {
+            cfg.imitation.learning_rate *= 0.5;
+        }
+        if norm {
+            cfg.imitation.max_grad_norm *= 2.0;
+        }
+        let current = EvalJob { cfg: &cfg, ..first };
+        let resumed = Journal::open_with_legacy(
+            root.path(),
+            current,
+            &entries,
+            &tasks,
+            Some((&legacy.config, &corpus)),
+        )
+        .unwrap();
+        assert_eq!(resumed.identity_stamp, previous.identity_stamp);
+        assert!(resumed.load(0, 0, None).unwrap().is_some());
+        assert_eq!(
+            resumed
+                .case(0, 0, None)
+                .load::<u64>("pass-sampled")
+                .unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            resumed
+                .case(0, 0, None)
+                .load::<u64>("oracle-teacher-000001")
+                .unwrap(),
+            Some(17)
         );
     }
+    assert_eq!(fs::read(root.path().join("identity.mpk")).unwrap(), bytes);
+    assert_eq!(fs::read(previous.path(0)).unwrap(), original_case);
+    fs::write(root.path().join("semantic-identity.mpk"), b"broken").unwrap();
+    assert!(Journal::open(root.path(), first, &entries, &tasks).is_err());
+}
+
+#[test]
+fn equivalent_legacy_reference_reopens_the_original_probe_file() {
+    use crate::runner::envs::EnvKind;
+    use pleochroma_ai::env::TeacherSearchSnapshot;
+
+    let runner = crate::runner::tests::fixture_runner_with(|cfg| cfg.max_step_deg = Some(0.025));
+    let original = job(&runner, crate::runner::CPU_LABEL);
+    let items = [0];
+    let tasks = [(0, None)];
+    assert!(legacy_inputs_equivalent(original, &items));
+    let directory = tempfile::tempdir().unwrap();
+    let corpus = runner.split.recovery_identity();
+    let mut old_identity = legacy_identity(original, &items, &tasks, None, corpus.clone());
+    old_identity.version = PREVIOUS_VERSION;
+    let mut old =
+        Journal::open_identity(directory.path(), &encode(&old_identity).unwrap()).unwrap();
+    old.legacy_references = true;
+    old.historical_contract = true;
+    old.reference_directory =
+        Some(references::open_corpus(directory.path(), corpus.as_bytes()).unwrap());
+    let original_reference = old.reference_case(original, 0, None).unwrap();
+
+    let EnvKind::Retarget(env) = &runner.slots[0].env else {
+        panic!("retarget fixture");
+    };
+    let scales = &runner.cfg.line_search;
+    let h = runner
+        .cfg
+        .label_h_deg
+        .unwrap_or_else(|| env.config().max_step_deg);
+    let part = "oracle-teacher-000000";
+    let interrupted =
+        env.teacher_label_with_recovery_adaptive(h, scales, None, &|| false, &|snapshot| {
+            assert_eq!(snapshot.completed_units(), 1);
+            let mut bytes = encode(snapshot).unwrap();
+            let marker = b"canonical-teacher-search-v3";
+            let offset = bytes
+                .windows(marker.len())
+                .position(|value| value == marker)
+                .unwrap();
+            bytes[offset + marker.len() - 1] = b'2';
+            let legacy_snapshot: TeacherSearchSnapshot = decode(&bytes).unwrap();
+            original_reference.save(part, &legacy_snapshot).unwrap();
+            Err("test interruption".into())
+        });
+    assert!(matches!(interrupted, Err(error) if error == "test interruption"));
+
+    let mut cfg = runner.cfg.clone();
+    cfg.imitation.learning_rate *= 0.5;
+    cfg.imitation.max_grad_norm *= 2.0;
+    let current = EvalJob {
+        cfg: &cfg,
+        ..original
+    };
+    let resumed = Journal::open_with_legacy(
+        directory.path(),
+        current,
+        &items,
+        &tasks,
+        Some((&old_identity.config, &corpus)),
+    )
+    .unwrap();
+    let reference = resumed.reference_case(current, 0, None).unwrap();
+    let saved: TeacherSearchSnapshot = reference
+        .load(part)
+        .unwrap()
+        .expect("historical probe file");
+    assert_eq!(saved.completed_units(), 1);
+    let expected = env.teacher_label(h, scales);
+    let actual = env
+        .teacher_label_with_recovery_adaptive(h, scales, Some(saved), &|| false, &|_| Ok(()))
+        .unwrap();
+    assert_eq!(actual.evaluations, expected.evaluations);
+    assert_eq!(actual.action_target, expected.action_target);
+    assert_eq!(actual.oracle_gain, expected.oracle_gain);
+
+    let mut changed = runner.cfg.clone();
+    changed.max_step_deg = Some(1.0);
+    let incompatible = EvalJob {
+        cfg: &changed,
+        ..original
+    };
+    assert!(!legacy_inputs_equivalent(incompatible, &items));
+    let new = Journal::open(directory.path(), incompatible, &items, &tasks).unwrap();
+    assert_ne!(new.directory, old.directory);
+    assert!(
+        original_reference
+            .load::<TeacherSearchSnapshot>(part)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn canonical_jobs_ignore_training_knobs_and_skip_text_but_separate_changed_work() {
+    let runner = crate::runner::tests::fixture_runner_with(|_| {});
+    let original = runner.split.with_test_changes(|data| {
+        data.skipped.push(crate::dataset::SkippedRecord {
+            title: "Skipped geometry".to_owned(),
+            reason: "old wording".to_owned(),
+        });
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let first = EvalJob {
+        split: &original,
+        ..job(&runner, crate::runner::CPU_LABEL)
+    };
+    let entries = [0];
+    let tasks = [(0, None)];
+    let opened = Journal::open(directory.path(), first, &entries, &tasks).unwrap();
+    let split = original.with_test_changes(|data| {
+        data.skipped[0].reason = "new wording".to_owned();
+    });
+    let mut cfg = runner.cfg.clone();
+    cfg.imitation.learning_rate *= 0.5;
+    cfg.imitation.max_grad_norm *= 2.0;
+    let changed = EvalJob {
+        cfg: &cfg,
+        split: &split,
+        ..first
+    };
+    let resumed = Journal::open(directory.path(), changed, &entries, &tasks).unwrap();
+    assert_eq!(resumed.directory, opened.directory);
+    let changed_model = runner.cfg.tier.init_network(995);
+    let changed = EvalJob {
+        net: &changed_model,
+        ..changed
+    };
+    let different = Journal::open(directory.path(), changed, &entries, &tasks).unwrap();
+    assert_ne!(different.directory, opened.directory);
+    let different =
+        Journal::open(directory.path(), first, &[0, 0], &[(0, None), (0, None)]).unwrap();
+    assert_ne!(different.directory, opened.directory);
 }
 
 #[test]

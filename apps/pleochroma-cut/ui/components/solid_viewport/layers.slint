@@ -32,13 +32,20 @@ export component SolidViewportLayers inherits Rectangle {
     // stone, stands in for the stale render (with its edges on top) instead of a dimmed
     // render with the edges hidden, which would show the wrong stone. Not while orbiting:
     // the layers compose as if matching then (see the combined layers below).
-    property <bool> cut_shows_solid: SolidPreviewModel.combined && !root.ray_refused && SolidPreviewModel.tier_cutoff != -1 && !SolidPreviewModel.trace_matches_solid && !root.is_dragging && SolidPreviewModel.has_solid;
+    property <bool> cut_shows_solid: SolidPreviewModel.combined && !root.ray_refused && SolidPreviewModel.tier_cutoff != -1 && !SolidPreviewModel.trace_matches_solid && !root.is_dragging && SolidPreviewModel.has_solid && SolidPreviewModel.image_current;
+    // A combined view whose solid picture holds a facet the render does not have: the edges
+    // over the render are the only sign of it, so both stay at full strength.
+    property <bool> slicing: SolidPreviewModel.combined && SolidPreviewModel.shows_provisional;
+    // The Solid view was chosen and the stored picture is from before the Diagram: the diagram
+    // stays until the first Solid frame lands.
+    property <bool> solid_waits: SolidPreviewModel.view_mode == 0 && SolidPreviewModel.has_solid && !SolidPreviewModel.image_current;
 
-    if !root.placeholder_only && SolidPreviewModel.view_mode == 0 && SolidPreviewModel.has_solid: Image {
+    if !root.placeholder_only && SolidPreviewModel.view_mode == 0 && SolidPreviewModel.has_solid && SolidPreviewModel.image_current: solid_image := Image {
         width: 100%;
         height: 100%;
         source: SolidPreviewModel.image;
         image-fit: contain;
+        opacity: SolidPreviewModel.picture_outdated ? 0.5 : 1.0;
     }
 
     if !root.placeholder_only && (SolidPreviewModel.view_mode == 1 || SolidPreviewModel.view_mode == 4) && ViewportModel.has_render: Image {
@@ -88,7 +95,8 @@ export component SolidViewportLayers inherits Rectangle {
     // `edges_image` follows the current design on every edit, but `render_image` changes only
     // when the path tracer is resubmitted. So a mismatch means the render is one edit behind.
     // Gated on `trace_matches_solid` (default `true`): when it is `false` the base dims and a
-    // note says so, rather than overlaying stale edges.
+    // note says so, rather than overlaying stale edges. A facet of the Slice tool that is not
+    // kept yet (`root.slicing`) keeps both layers and is named by a note of its own.
     //
     // While `root.is_dragging` (an orbit drag) the layers compose as if matching, so the edges
     // stay visible as the orientation aid over the low-resolution preview trace.
@@ -101,15 +109,16 @@ export component SolidViewportLayers inherits Rectangle {
         height: 100%;
         source: SolidPreviewModel.image;
         image-fit: contain;
+        opacity: SolidPreviewModel.picture_outdated ? 0.5 : 1.0;
     }
-    if !root.placeholder_only && SolidPreviewModel.combined && !root.ray_refused && ViewportModel.has_render && !root.cut_shows_solid: Image {
+    if !root.placeholder_only && SolidPreviewModel.combined && !root.ray_refused && ViewportModel.has_render && !root.cut_shows_solid: traced_layer := Image {
         width: 100%;
         height: 100%;
         source: ViewportModel.render_image;
         image-fit: contain;
-        opacity: root.path_refused ? 0.15 : ((SolidPreviewModel.trace_matches_solid || root.is_dragging) ? 1.0 : 0.5);
+        opacity: root.path_refused ? 0.15 : ((SolidPreviewModel.trace_matches_solid || root.is_dragging || root.slicing) ? 1.0 : 0.5);
     }
-    if !root.placeholder_only && SolidPreviewModel.combined && !root.ray_refused && SolidPreviewModel.has_solid_edges && (SolidPreviewModel.trace_matches_solid || root.is_dragging || root.cut_shows_solid): Image {
+    if !root.placeholder_only && SolidPreviewModel.combined && !root.ray_refused && SolidPreviewModel.has_solid_edges && (SolidPreviewModel.trace_matches_solid || root.is_dragging || root.cut_shows_solid || root.slicing): edges_layer := Image {
         width: 100%;
         height: 100%;
         source: SolidPreviewModel.edges_image;
@@ -124,12 +133,22 @@ export component SolidViewportLayers inherits Rectangle {
         width: 100%;
         wrap: word-wrap;
     }
-    if SolidPreviewModel.combined && ViewportModel.has_render && !root.ray_refused && !SolidPreviewModel.trace_matches_solid && !root.is_dragging && !root.cut_shows_solid: Text {
+    if SolidPreviewModel.combined && ViewportModel.has_render && !root.ray_refused && !SolidPreviewModel.trace_matches_solid && !root.is_dragging && !root.cut_shows_solid && !root.slicing: Text {
         text: "Render is behind the current edit -- edges hidden until it catches up";
         font-size: 12px;
         color: Theme.text-primary;
         horizontal-alignment: center;
         vertical-alignment: center;
+        width: 100%;
+        wrap: word-wrap;
+    }
+
+    if root.slicing && ViewportModel.has_render && !root.ray_refused && !root.cut_shows_solid: Text {
+        text: "The render does not have the new facet yet. Keep it to render it.";
+        font-size: 11px;
+        color: Theme.text-secondary;
+        horizontal-alignment: center;
+        y: parent.height - 56px;
         width: 100%;
         wrap: word-wrap;
     }
@@ -166,28 +185,17 @@ export component SolidViewportLayers inherits Rectangle {
         wrap: word-wrap;
     }
 
-    // Both Ray-Traced choices show the base color only: the footnote says so when the material has
-    // a color pattern.
-    if SolidPreviewModel.ray_selected && ViewportModel.render_color_zone_swatches.length > 0: Text {
-        x: 8px;
-        y: root.height - self.height - 8px;
-        width: root.width - 16px;
-        text: "This material's color pattern shows in Path-Traced views. Ray-Traced shows the base color.";
-        color: Theme.text-secondary;
-        font-size: 10px;
-        wrap: word-wrap;
-    }
-
     // Diagram mode: the three-panel 2D faceting diagram (`gui::solid_preview::diagram2d`).
     // Scaled and translated by `diagram_zoom`/`diagram_pan_x`/`diagram_pan_y`; the viewport's
     // `clip: true` keeps a zoomed-in image inside it.
-    if !root.placeholder_only && SolidPreviewModel.view_mode == 3 && SolidPreviewModel.has_diagram: Image {
+    if !root.placeholder_only && (SolidPreviewModel.view_mode == 3 || root.solid_waits) && SolidPreviewModel.has_diagram: diagram_picture := Image {
         x: root.diagram_pan_x;
         y: root.diagram_pan_y;
         width: root.width * root.diagram_zoom;
         height: root.height * root.diagram_zoom;
         source: SolidPreviewModel.diagram_image;
         image-fit: contain;
+        opacity: SolidPreviewModel.picture_outdated ? 0.5 : 1.0;
     }
 
     // Placeholder: nothing solved yet in Solid mode, nothing rendered yet in
@@ -212,13 +220,15 @@ export component SolidViewportLayers inherits Rectangle {
             }
         }
 
-        Text {
+        placeholder_text := Text {
             // A zero-tier design has nothing to solve, so the text names the next step. The
             // actions it names live in other panels this viewport cannot reach, so they are
             // named, not linked.
             text: EditorModel.tiers.length == 0
-                ? "Nothing to show yet -- start with New, a design from the library, or Open."
-                : ((SolidPreviewModel.view_mode == 0 || SolidPreviewModel.view_mode == 3) ? "Solve to preview" : "Nothing rendered yet");
+                ? "Nothing to show yet. Open a design from the library, or choose New Design... or Open... in the File menu."
+                : ((SolidPreviewModel.view_mode == 0 || SolidPreviewModel.view_mode == 3)
+                    ? (SolidPreviewModel.picture_outdated ? "This design could not be drawn" : "Solve to preview")
+                    : "Nothing rendered yet");
             font-size: 13px;
             color: Theme.text-muted;
             horizontal-alignment: center;

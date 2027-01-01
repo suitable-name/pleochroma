@@ -29,13 +29,11 @@ fn malitson_e(lambda_nm: f64) -> f64 {
 }
 
 /// Wang (2013) 6H-SiC e-ray: `n^2 = 6.7452 + 0.15352/(l^2-0.03597) - 0.02249 l^2`.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "test arithmetic written as the formula"
-)]
 fn wang_e(lambda_nm: f64) -> f64 {
     let l2 = (lambda_nm * 1e-3).powi(2);
-    (6.7452 + 0.153_52 / (l2 - 0.035_97) - 0.022_49 * l2).sqrt()
+    let pole = 6.7452 + 0.153_52 / (l2 - 0.035_97);
+    let linear = 0.022_49 * l2;
+    (pole - linear).sqrt()
 }
 
 #[test]

@@ -1,4 +1,5 @@
 import { GuideModel } from "../models/guide.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A transparent layer that explains a control the worked-example guide has locked:
 // while `locked` is true it shows `GuideModel.locked_hint` as a tooltip over its
@@ -11,7 +12,5 @@ import { GuideModel } from "../models/guide.slint";
 export component GuideLockTip inherits Rectangle {
     in property <bool> locked: false;
 
-    if root.locked: Tooltip {
-        text: @markdown("\{GuideModel.locked_hint}");
-    }
+    if root.locked: Tooltip { TooltipText { text: @markdown("\{GuideModel.locked_hint}"); } }
 }

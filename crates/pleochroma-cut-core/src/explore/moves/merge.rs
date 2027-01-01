@@ -1,21 +1,20 @@
-//! M9, the merge of two neighbouring tiers of one block into one (blueprint 3.5).
+//! M9, the merge of two neighbouring tiers of one block into one.
 //!
 //! The pair must be crown or pavilion tiers of one block within [`MERGE_MAX_ANGLE_GAP_DEG`] of each
 //! other, on index sets that interleave (they share no tooth and every gap between neighbouring
 //! facets of the sparser set holds a facet of the other). The kept tier takes the union of both sets
 //! and the area-weighted mean of both angles; the other tier is removed with the editor's cascade,
 //! its name in the tiers that met it replaced by the kept tier's. A kept tier that was pinned is cut
-//! to the corner nearest to the depth that keeps its girdle edge (H1), or keeps that depth when no
-//! corner is within reach. Pinned tiers that met either tier are adopted first (H2) and every picked
+//! to the corner nearest to the depth that keeps its girdle edge, or keeps that depth when no
+//! corner is within reach. Pinned tiers that met either tier are adopted first and every picked
 //! corner the merge cut away is picked again.
 
 use super::{
     Applicability, BuildRefusal, Move, Seed, SeedLimits,
     remove::{
-        SAME_TOOTH, TierArea, addressed, adopt_dependants, apply_all, block_allowed,
-        block_keeps_anchor, cascade_edits, code_of, met_picks, nearest_corner, number_seeds,
-        plain_angle, positions_of, refine_set, repick_unmet, ring_gap, solve_checked, tier_areas,
-        touches_relation,
+        TierArea, addressed, adopt_dependants, apply_all, block_allowed, block_keeps_anchor,
+        cascade_edits, code_of, met_picks, nearest_corner, number_seeds, plain_angle, positions_of,
+        refine_set, repick_unmet_with, solve_checked_with, tier_areas, touches_relation,
     },
 };
 use crate::{
@@ -27,9 +26,10 @@ use crate::{
         types::{ExploreOptions, MoveFamily, MoveParams, WeaknessKind},
     },
     optics_hints::SAFE_MARGIN_DEG,
-    orbit::{OrbitUnit, orbit_units},
+    orbit::{OrbitUnit, SAME_POSITION_EPSILON, orbit_units, ring_distance},
 };
 use pleochroma::geometry::meet_solver::{Block, MeetConstraint};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Two tiers merge only when their angles differ by at most this many degrees.
 ///
@@ -71,7 +71,7 @@ fn gaps_hold(sparse: &[f64], dense: &[f64], ring: f64) -> bool {
         };
         dense.iter().any(|&member| {
             let offset = (member.rem_euclid(ring) - start).rem_euclid(ring);
-            offset > SAME_TOOTH && offset < span - SAME_TOOTH
+            offset > SAME_POSITION_EPSILON && offset < span - SAME_POSITION_EPSILON
         })
     })
 }
@@ -81,9 +81,11 @@ fn interleave(first: &[f64], second: &[f64], ring: f64) -> bool {
     if first.is_empty() || second.is_empty() {
         return false;
     }
-    let shared = first
-        .iter()
-        .any(|&a| second.iter().any(|&b| ring_gap(a, b, ring) < SAME_TOOTH));
+    let shared = first.iter().any(|&a| {
+        second
+            .iter()
+            .any(|&b| ring_distance(a, b, ring) < SAME_POSITION_EPSILON)
+    });
     if shared {
         return false;
     }
@@ -127,7 +129,7 @@ fn union_indices(first: &ConstraintTier, second: &ConstraintTier) -> Vec<f64> {
         .copied()
         .collect();
     union.sort_by(f64::total_cmp);
-    union.dedup_by(|a, b| (*a - *b).abs() < SAME_TOOTH);
+    union.dedup_by(|a, b| (*a - *b).abs() < SAME_POSITION_EPSILON);
     union
 }
 
@@ -217,18 +219,19 @@ fn make_plan(
     })
 }
 
-/// H1 for a pinned kept tier: cuts it to the corner nearest to `target` when one is within the reach
+/// For a pinned kept tier: cuts it to the corner nearest to `target` when one is within the reach
 /// of the gate's snap; otherwise it keeps its pinned depth. Returns the corner when one was taken.
 fn cut_merged(
     base: &BaseAnalysis,
     design: &mut Design,
     tier: usize,
     target: Option<f64>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<PickCorner>, BuildRefusal> {
     let Some(target) = target else {
         return Ok(None);
     };
-    let solved = solve_checked(design)?;
+    let solved = solve_checked_with(design, cancel)?;
     if design.meet_pick_blocked(tier).is_some() {
         return Ok(None);
     }
@@ -290,7 +293,29 @@ fn merge_record(
 /// safe; [`BuildRefusal::NoCorner`] for a pinned kept tier without a hinge or a tier left without a
 /// corner; a gate refusal of step 1 when the stone does not solve.
 pub fn build(base: &BaseAnalysis, params: &MergeParams) -> Result<Seed, BuildRefusal> {
-    build_with(base, params, tier_areas(base).as_deref())
+    build_with(base, params, tier_areas(base).as_deref(), None)
+}
+
+/// The same merge attempt, or `None` if stopped before it could finish.
+///
+/// # Errors
+///
+/// Returns the same refusal as [`build`] for a completed attempt.
+#[must_use]
+pub fn build_while(
+    base: &BaseAnalysis,
+    params: &MergeParams,
+    cancel: &AtomicBool,
+) -> Option<Result<Seed, BuildRefusal>> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let areas = tier_areas(base);
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let result = build_with(base, params, areas.as_deref(), Some(cancel));
+    (!cancel.load(Ordering::Acquire)).then_some(result)
 }
 
 /// [`build`] with the facet areas of the base already measured.
@@ -298,6 +323,7 @@ fn build_with(
     base: &BaseAnalysis,
     params: &MergeParams,
     areas: Option<&[TierArea]>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Seed, BuildRefusal> {
     let (tier, partner) = (params.tier, params.partner);
     if !mergeable(base, tier, partner) {
@@ -336,8 +362,8 @@ fn build_with(
     let keeper = design
         .index_of_tier_id(keeper_id)
         .ok_or(BuildRefusal::EditRefused)?;
-    let corner = cut_merged(base, &mut design, keeper, plan.mast)?;
-    let mut repicked = repick_unmet(base, &mut design, &watch)?;
+    let corner = cut_merged(base, &mut design, keeper, plan.mast, cancel)?;
+    let mut repicked = repick_unmet_with(base, &mut design, &watch, cancel)?;
     let mut corner_tiers: Vec<usize> = corner
         .iter()
         .flat_map(|taken| taken.tiers.iter())
@@ -420,9 +446,27 @@ impl Move for TierMerge {
         let cap = limits.max_seeds.min(MERGE_MAX_SEEDS);
         let seeds: Vec<Seed> = merge_pairs(base, areas.as_deref(), &limits.options)
             .iter()
-            .filter_map(|params| build_with(base, params, areas.as_deref()).ok())
+            .filter_map(|params| build_with(base, params, areas.as_deref(), None).ok())
             .take(cap)
             .collect();
         number_seeds(seeds)
+    }
+}
+
+#[cfg(test)]
+mod ring_position_tests {
+    use super::interleave;
+
+    /// The merge move decides "the same tooth" with the shared
+    /// `orbit::ring_distance` and `SAME_POSITION_EPSILON`: two sets that hold a position pair
+    /// just inside the epsilon (also across the wrap) share a tooth and do not interleave, a pair
+    /// just outside it is two teeth and does.
+    #[test]
+    fn the_merge_move_uses_the_shared_same_position_verdict() {
+        let ring = 100.0;
+        assert!(!interleave(&[0.0], &[5e-7], ring));
+        assert!(!interleave(&[0.0], &[ring - 5e-7], ring));
+        assert!(interleave(&[0.0], &[2e-6], ring));
+        assert!(interleave(&[0.0], &[ring - 2e-6], ring));
     }
 }

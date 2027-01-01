@@ -4,30 +4,34 @@
 use std::f32::consts::FRAC_PI_2;
 
 use glam::Vec3;
+use pleochroma_vault::test_designs::TestDesign;
 
 use super::{
-    FaceUpTone, evaluate_gem_optical_metrics_with_tone,
+    FACE_GRID, FaceUpTone, STANDARD_HEAD_DEG, ToneIlluminant, canonical_environment,
+    evaluate_gem_optical_metrics_with_tone,
+    ledger::{Head, LeafKind, Sky, test_stones::library, trace_pose, trace_pose_ledger},
     prepared::PreparedEval,
-    ray_trace::{EntryRay, RayFate, trace_entry},
+    tone::sink::ToneSink,
 };
 use crate::{
     geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
     optics::{
         absorption::{AbsorptionBand, AbsorptionTensor},
         materials::{GemMaterial, OpticalCharacter},
-        raytracer::{Camera, LightingPreset},
+        raytracer::{LightingPreset, camera::FACE_UP_PITCH},
     },
 };
 
 /// A tourmaline-like uniaxial stone: the ordinary ray absorbs orange, the extraordinary one
 /// blue, so the face-up color depends on which way `c_axis` points.
 ///
-/// Its birefringence is zero, so the light-return trace is the single-mode one and the axis
-/// moves only the absorption (with real birefringence the two-mode trace makes the returned
-/// light depend on the axis too).
+/// Its birefringence is zero and it has no independent extraordinary dispersion curve (such a curve selects the two-mode trace even at zero nominal birefringence), so the
+/// light-return trace is the single-mode one and the axis moves only the absorption (with real
+/// birefringence the two-mode trace makes the returned light depend on the axis too).
 fn tourmaline_like(c_axis: Vec3) -> GemMaterial {
     let mut material = GemMaterial::sapphire();
     material.birefringence_delta = 0.0;
+    material.uniaxial_extraordinary_dispersion = None;
     material.absorption = AbsorptionTensor::uniaxial(
         vec![AbsorptionBand::new(580.0, 60.0, 0.5)],
         vec![AbsorptionBand::new(450.0, 50.0, 0.5)],
@@ -61,6 +65,8 @@ fn table_up_tone(material: &GemMaterial) -> FaceUpTone {
         LightingPreset::Daylight.studio(1.0, 0.85, 0.95),
     )
     .1
+    .value
+    .expect("the tone is measured")
 }
 
 #[test]
@@ -99,72 +105,80 @@ fn rotating_a_biaxial_frame_changes_the_tone() {
 #[test]
 fn only_a_pleochroic_material_prepares_a_principal_frame() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let environment = LightingPreset::Daylight.studio(1.0, 0.85, 0.95);
-    let colourless = PreparedEval::new(
-        StoneGeometry::planes_only(&planes),
-        &GemMaterial::diamond(),
-        environment,
-    )
-    .expect("planes");
-    assert!(!colourless.is_pleochroic());
+    let colorless = PreparedEval::new(StoneGeometry::planes_only(&planes), &GemMaterial::diamond())
+        .expect("planes");
+    assert!(!colorless.is_pleochroic());
     let tourmaline = tourmaline_like(Vec3::Y);
-    let prepared = PreparedEval::new(
-        StoneGeometry::planes_only(&planes),
-        &tourmaline,
-        environment,
-    )
-    .expect("planes");
+    let prepared =
+        PreparedEval::new(StoneGeometry::planes_only(&planes), &tourmaline).expect("planes");
     assert!(prepared.is_pleochroic());
     assert!(prepared.stone().principal.is_none());
     assert!(prepared.stone_with_principal().principal.is_some());
 }
 
-/// Every upward-exiting ray's three principal paths add up to its total path (the weights of
-/// each segment sum to 1), for a tilted uniaxial axis; the plain arena reports zeros.
+/// The three principal paths of every leaf inside the stone add up to its path (the weights
+/// of each segment sum to 1), for a tilted uniaxial axis, and the split is not all on one
+/// axis.
 #[test]
 fn the_principal_paths_split_the_total_path() {
-    let planes = StandardGemCuts::emerald_cut();
+    let Some(planes) = library(TestDesign::ForFun) else {
+        return;
+    };
     let material = tourmaline_like(Vec3::new(0.3, 1.0, 0.2).normalize());
-    let prepared = PreparedEval::new(
-        StoneGeometry::planes_only(&planes),
-        &material,
-        LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95),
-    )
-    .expect("planes");
-    let camera = Camera::new(0.4, 0.9, 2.4, 42.0);
-    let mut checked = 0;
-    for gy in 0..48 {
-        for gx in 0..48 {
-            let ray = camera.generate_ray(gx as f32, gy as f32, 48.0, 48.0, 0.0, 0.0);
-            let Some(hit) = prepared.stone().intersect(ray) else {
-                continue;
-            };
-            let entry = EntryRay {
-                point: ray.origin + hit.t * ray.dir,
-                dir: ray.dir,
-                normal: hit.normal,
-                cos_i: (-ray.dir).dot(hit.normal).clamp(0.0, 1.0),
-                facet: hit.facet_idx,
-            };
-            let plain = trace_entry(entry, prepared.stone(), prepared.nd, None);
-            let split = trace_entry(entry, prepared.stone_with_principal(), prepared.nd, None);
-            let (RayFate::ExitedUpward(plain), RayFate::ExitedUpward(split)) = (plain, split)
-            else {
-                continue;
-            };
-            assert_eq!(plain.principal_path, [0.0; 3], "pixel {gx},{gy}");
-            // The split changes nothing about the trace itself.
-            assert_eq!(plain.path_len.to_bits(), split.path_len.to_bits());
-            let total: f32 = split.principal_path.iter().sum();
-            assert!(
-                (total - split.path_len).abs() <= 1e-4 * split.path_len.max(1.0),
-                "pixel {gx},{gy}: {:?} sums to {total}, path {}",
-                split.principal_path,
-                split.path_len
-            );
-            assert!(split.principal_path.iter().all(|&d| d >= -1e-5));
-            checked += 1;
+    let prepared =
+        PreparedEval::new(StoneGeometry::planes_only(&planes), &material).expect("planes");
+    let ledger =
+        trace_pose_ledger(&prepared, 0.0, FACE_UP_PITCH, FACE_GRID, Some(1), true).expect("traced");
+    assert_eq!(ledger.paths.len(), ledger.leaves.len());
+    let (mut checked, mut shared) = (0, 0);
+    for (leaf, record) in ledger.leaves.iter().zip(&ledger.paths) {
+        if leaf.kind != LeafKind::Refracted {
+            continue;
         }
+        let total: f32 = record.principal.iter().sum();
+        assert!(
+            (total - leaf.len).abs() <= 1e-4 * leaf.len,
+            "{:?} sums to {total}, path {}",
+            record.principal,
+            leaf.len
+        );
+        assert!(record.principal.iter().all(|&d| d >= -1e-5));
+        shared += usize::from(record.principal.iter().filter(|&&d| d > 0.0).count() >= 2);
+        checked += 1;
     }
-    assert!(checked > 0, "no ray exited upward");
+    assert!(checked > 0, "no leaf left the stone");
+    assert!(shared > 0, "every path runs along one axis");
+}
+
+/// The table-up tone of `material` on the round brilliant, read from the leaves under the
+/// standard sky and head.
+fn tone_on_leaves(material: &GemMaterial) -> FaceUpTone {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let environment = canonical_environment();
+    let prepared =
+        PreparedEval::new(StoneGeometry::planes_only(&planes), material).expect("planes");
+    let mut sink = ToneSink::new(
+        prepared.tone_accumulator(),
+        Sky::standard(),
+        Head::soft(STANDARD_HEAD_DEG),
+        Vec3::Y,
+    );
+    trace_pose(&prepared, 0.0, FACE_UP_PITCH, FACE_GRID, Some(1), &mut sink).expect("traced");
+    sink.into_accumulator()
+        .observe_returning(material, ToneIlluminant::for_environment(environment), 0.5)
+        .value
+        .expect("the tone is measured")
+}
+
+/// Fails when the tone read from the leaves does not follow the optic axis.
+#[test]
+fn a_pleochroic_tone_on_leaves_depends_on_the_axis_direction() {
+    let along_view = tone_on_leaves(&tourmaline_like(Vec3::Y));
+    let across_view = tone_on_leaves(&tourmaline_like(Vec3::X));
+    assert_ne!(along_view.srgb, across_view.srgb);
+    // The geometry is the same, only the axis differs.
+    assert_eq!(
+        along_view.mean_path_units.to_bits(),
+        across_view.mean_path_units.to_bits()
+    );
 }

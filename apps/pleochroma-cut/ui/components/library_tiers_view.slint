@@ -1,13 +1,13 @@
 import { ScrollView } from "std-widgets.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 import { Theme } from "../theme.slint";
 import { CuttingTableModel } from "../models/cutting_table.slint";
 import { EditorModel } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
 import { LibraryModel } from "../models/library.slint";
 import { RenderJobsModel } from "../models/render_jobs.slint";
-import { SweepModel } from "../models/sweep.slint";
 import { ViewportModel } from "../models/viewport.slint";
-import { CtChip } from "cutting_table.slint";
+import { CtChip } from "cutting_table_parts.slint";
 import { KitButton, KitIcon, KitIcons } from "kit/kit.slint";
 
 // The Tiers tab while the picture shows a library design or a render job's view
@@ -19,36 +19,36 @@ import { KitButton, KitIcon, KitIcons } from "kit/kit.slint";
 //  * 1 the open design has unsaved changes and the selected row is another design: "Back to <name>"
 //    and "Edit This Design". The row the open design was loaded from never shows this line, with
 //    or without unsaved changes: it is the open design, and the picture stays with it;
-//  * 2 an action is running: "Back to <name>";
+//  * 2 a run holds it back, named by `EditorModel.busy_action`: "Back to <name>";
 //  * 3 the design cannot be opened (`ViewportModel.view_only_text`): "Back to <name>" while a
 //    design is open;
-//  * 4 a render job's view: "Back to my view".
+//  * 4 a render job's view: "Back to My View";
+//  * 5 what held the row back has ended and the open design is still another one: "Back to <name>"
+//    and "Edit This Design".
 // "Back to <name>" raises `back_to_design` (`MainWindow.edit_view_entered`: hand the picture back to
-// the editor's design, load nothing). "Edit This Design" is File > Load Selected, which asks what
-// to do with the unsaved changes.
+// the editor's design, load nothing). "Edit This Design" is File > Load Selected, which asks first
+// when that would lose something.
 export component LibraryTiersView inherits Rectangle {
     callback back_to_design();
 
-    property <int> reason: ViewportModel.view_only_reason;
+    // A run that has just ended no longer holds the design back; Rust says so in the next pass.
+    property <int> reason: ViewportModel.view_only_reason == 2 && EditorModel.busy_action == ""
+        ? 5 : ViewportModel.view_only_reason;
     property <string> open_name: EditorModel.design_label;
-    // What is running, in the words of the line ("while Optimize runs").
-    property <string> action_name: EditorModel.busy_action != ""
-        ? EditorModel.busy_action
-        : (SweepModel.running ? "the Angle Sweep" : "an action");
     property <string> line_text: root.reason == 1
         ? "This library design is shown view-only: " + root.open_name + " has unsaved changes."
         : (root.reason == 2
-            ? "This library design is shown view-only while " + root.action_name + " runs."
+            ? "This library design is shown view-only while " + EditorModel.busy_action + " runs."
             : (root.reason == 3
                 ? ViewportModel.view_only_text
-                : RenderJobsModel.job_view_title
-                    + (RenderJobsModel.job_view_subtitle != "" ? ". " + RenderJobsModel.job_view_subtitle : "")));
+                : (root.reason == 5
+                    ? "This library design is not open for editing. " + root.open_name + " is still open in the editor."
+                    : RenderJobsModel.job_view_title
+                        + (RenderJobsModel.job_view_subtitle != "" ? ". " + RenderJobsModel.job_view_subtitle : ""))));
     // A button to go back: to the open design, or from a job's view to the own stone.
-    property <bool> has_back: root.reason == 1 || root.reason == 2 || root.reason == 4
+    property <bool> has_back: root.reason == 1 || root.reason == 2 || root.reason == 4 || root.reason == 5
         || (root.reason == 3 && EditorModel.has_design);
-    property <bool> has_edit: root.reason == 1;
-    // The line's height: two text lines and, with a button, the button row.
-    property <length> line_height: 32px + (root.has_back ? 36px : 0px) + 16px;
+    property <bool> has_edit: root.reason == 1 || root.reason == 5;
 
     background: transparent;
 
@@ -61,7 +61,7 @@ export component LibraryTiersView inherits Rectangle {
         alignment: stretch;
 
         if root.reason != 0: Rectangle {
-            height: root.line_height;
+            height: 16px + message_box.height + (root.has_back ? 36px : 0px);
             border-radius: 8px;
             background: Theme.accent-cyan-surface;
             border-width: 1px;
@@ -77,49 +77,69 @@ export component LibraryTiersView inherits Rectangle {
                 spacing: 4px;
                 HorizontalLayout {
                     spacing: 8px;
-                    height: 32px;
+                    height: message_box.height;
                     VerticalLayout {
                         alignment: center;
                         KitIcon { d: KitIcons.info; size: 14px; ink: Theme.accent-cyan; }
                     }
-                    Text {
+                    // A wrapped text knows its height only when its width is set, not as a
+                    // cell of a layout.
+                    message_box := Rectangle {
                         horizontal-stretch: 1;
-                        min-width: 0px;
-                        text: root.line_text;
-                        font-size: 12px;
-                        color: Theme.text-primary;
-                        wrap: word-wrap;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        accessible-role: AccessibleRole.none;
+                        height: clamp(message.preferred-height, 32px, 90px);
+                        message := Text {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            text: root.line_text;
+                            font-size: 12px;
+                            color: Theme.text-primary;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: AccessibleRole.none;
+                        }
                     }
                 }
-                if root.has_back: HorizontalLayout {
-                    spacing: 8px;
+                if root.has_back: button_row := Rectangle {
+                    // Placed by `x`: a layout would take its width from the buttons whose width
+                    // depends on it.
+                    property <length> back_room: self.width - (root.has_edit ? edit_button.width + 8px : 0px);
                     height: 32px;
-                    alignment: end;
                     if root.reason != 4: KitButton {
+                        x: button_row.back_room - self.width;
+                        y: 1px;
                         h: 30px;
+                        widest: button_row.back_room;
                         text: "Back to " + root.open_name;
-                        hint: "Show your open design again. Nothing is loaded.";
+                        hint: "Show " + root.open_name + " again. Nothing is loaded.";
                         clicked => { root.back_to_design(); }
                     }
                     if root.reason == 4: KitButton {
+                        x: parent.width - self.width;
+                        y: 1px;
                         h: 30px;
-                        text: "Back to my view";
+                        text: "Back to My View";
                         hint: "Show your own stone and look again.";
                         clicked => { RenderJobsModel.back_to_my_view(); }
                     }
-                    if root.has_edit: KitButton {
+                    // Always there, because the row reads its width; hidden it takes no click
+                    // and no Tab stop.
+                    edit_button := KitButton {
+                        x: parent.width - self.width;
+                        y: 1px;
+                        visible: root.has_edit;
                         h: 30px;
                         kind: 1;
                         text: "Edit This Design";
                         enabled: GuideModel.allows_file_ops() && LibraryModel.selected_entry_id >= 0;
-                        hint: "Open this library design for editing. You are asked what to do with the unsaved changes.";
+                        hint: "Open this library design for editing. You are asked first when that would lose something.";
                         clicked => { EditorModel.load_selected(); }
                     }
                 }
             }
+            Tooltip { TooltipText { text: @markdown("\{root.line_text}"); } }
         }
 
         // Column headings, on the rows' grid.
@@ -202,15 +222,27 @@ export component LibraryTiersView inherits Rectangle {
                                 }
                                 Text { width: 64px; text: row.code; font-size: 16px; font-weight: 800; color: Theme.text-primary; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
                                 Text { width: 76px; text: row.angle; font-size: 18px; font-weight: 800; color: Theme.accent-amber; vertical-alignment: center; accessible-role: AccessibleRole.none; }
-                                // The indices as chips; those that do not fit are clipped.
-                                Rectangle {
+                                // The indices as chips; 16 or more, or chips without room, are text that
+                                // ends in "..." where it does not fit, not chips cut off at the edge.
+                                index_room := Rectangle {
                                     horizontal-stretch: 3;
                                     min-width: 0px;
                                     clip: true;
-                                    HorizontalLayout {
+                                    if CuttingTableModel.shown_as_text(row.index_list, index_room.width, 11px): Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: row.index_val;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                        accessible-role: AccessibleRole.none;
+                                    }
+                                    if !CuttingTableModel.shown_as_text(row.index_list, index_room.width, 11px): HorizontalLayout {
                                         spacing: 5px;
                                         alignment: start;
-                                        for chip in CuttingTableModel.split_indices(row.index_val): VerticalLayout {
+                                        for chip in CuttingTableModel.split_indices(row.index_list): VerticalLayout {
                                             alignment: center;
                                             CtChip { text: chip; font_size: 11px; }
                                         }

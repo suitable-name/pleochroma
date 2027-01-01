@@ -1,4 +1,5 @@
 import { Theme } from "../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A transparent button layer for the hand-drawn chips, cards and rows of the status strip, the
 // empty state and the library. Put it as the LAST child of the Rectangle that draws the thing
@@ -33,7 +34,7 @@ export component TouchButton inherits Rectangle {
     in property <bool> expanded: false;
     // The corner radius of the focus ring; a caller draws the same one on its own rectangle.
     in property <length> ring_radius: Theme.radius-sm;
-    // The focus ring's colour; a caller on a cyan fill passes a dark one.
+    // The focus ring's color; a caller on a cyan fill passes a dark one.
     in property <color> ring_color: Theme.accent-cyan-hover;
     out property <bool> has_hover: layer_touch.has-hover;
     out property <bool> has_focus: layer_focus.has-focus;
@@ -57,11 +58,10 @@ export component TouchButton inherits Rectangle {
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-
     layer_focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.clicked();
                 return accept;
@@ -75,4 +75,5 @@ export component TouchButton inherits Rectangle {
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.clicked(); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }

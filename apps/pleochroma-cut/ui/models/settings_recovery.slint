@@ -1,0 +1,16 @@
+// Startup settings recovery is a persistent notice with actions, independent of toasts.
+export global SettingsRecoveryModel {
+    in property <bool> notice_visible;
+    in property <bool> actions_available;
+    in property <bool> backup_verified;
+    in property <bool> busy;
+    in property <string> message;
+    in property <string> action_error;
+    // Which settings were adjusted while the file was read.
+    in property <string> corrections;
+    // The note can be closed while no decision is waited for.
+    out property <bool> can_dismiss: !root.actions_available && !root.busy;
+    callback dismiss();
+    callback retry();
+    callback backup_and_enable();
+}

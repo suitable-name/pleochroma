@@ -47,13 +47,7 @@ pub const fn web_hdr_limits() -> HdrLimits {
 #[must_use]
 pub fn render_worker_count(hardware_concurrency: f64) -> u32 {
     let cores = if hardware_concurrency.is_finite() && hardware_concurrency >= 1.0 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the value is finite and in 1.0..=64.0 here"
-        )]
-        let whole = hardware_concurrency.min(64.0) as u32;
-        whole
+        pleochroma::cast::f64_to_u32(hardware_concurrency.min(64.0))
     } else {
         1
     };

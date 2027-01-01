@@ -6,7 +6,7 @@
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/Andalusite/Andalusite_MT1_dark_zone.a.txt; downloaded 2026-10-27; wavelengths sorted ascending, duplicate wavelengths dropped, rows above 1300 nm dropped, values unchanged
 # caltech_header: Andalusite, Brazil, Taran, dark zone | 1.0 cm (normalized from 0.79 mm), E\\a
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech; contributed data by M. N. Taran, Kyiv, Ukraine (credited on the Caltech page)
-# note: NORMALIZED to 1.0 cm by the contributor from 0.79 mm; rows holding "--" are dropped; baseline NOT removed (a thin-sample band is magnified, so values above A = 5 are noisy); written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md)
+# note: NORMALIZED to 1.0 cm by the contributor from 0.79 mm; rows holding "--" are dropped; baseline NOT removed (a thin-sample band is magnified, so values above A = 5 are noisy); written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md). The retained dark- and light-zone gamma values are identical across 431 rows. Upstream lineage is unresolved; treat the pair as one dependent observation pending review.
 lambda_nm,A
 355,8.18798
 356,7.15162

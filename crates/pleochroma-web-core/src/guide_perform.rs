@@ -6,17 +6,18 @@
 //! comes back as a [`Gap`], and its step keeps the Skip Step button.
 //!
 //! The plan is all or nothing: a gap anywhere in a sequence refuses the whole recipe, so a step
-//! never ends half done. Nothing here reads the design. The page resolves a tier name to a row
+//! never ends half done. Planning never reads the design. The page resolves a tier name to a row
 //! when it runs the atom, because an earlier atom of the same recipe may have moved the rows.
 
 use pleochroma_cut_core::{
-    FreshDesignSpec,
+    Design, FreshDesignSpec,
     design::{ConcaveTier, ConcaveTool},
 };
 use pleochroma_editor::{
     guide::{
         CMD_ADOPT_ALL, CMD_COMPARE, CMD_DELETE, CMD_DUPLICATE, CMD_MOVE_DOWN, CMD_MOVE_UP,
-        CMD_SOLVE, CMD_UNDO, Perform, StepSeries, TierEntry, viewing_events,
+        CMD_SOLVE, CMD_UNDO, ConcaveEntry, HistoryView, OptimizeView, Perform, StepSeries,
+        TierAction, TierEntry, resolve_concave, viewing_events,
     },
     loading::{ConcaveTierFormFields, concave_tier_form_fields},
 };
@@ -39,9 +40,9 @@ pub enum Command {
     MoveDown,
     /// The tier table's Adopt all.
     AdoptAll,
-    /// Design > Snapshot design.
+    /// Baseline > Set as Baseline on the command bar.
     Snapshot,
-    /// Design > Compare to snapshot.
+    /// Baseline > Compare... on the command bar.
     Compare,
     /// The Solid view's Snap pill.
     Snap,
@@ -49,13 +50,15 @@ pub enum Command {
     Slice,
     /// The keyboard shortcuts list.
     Shortcuts,
-    /// The manual.
+    /// The User Guide dialog.
     Manual,
+    /// Help for This Screen: the browser's User Guide, its only manual page.
+    HelpContext,
 }
 
 impl Command {
     /// Every command, in the order of the desktop's table.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Solve,
         Self::Undo,
         Self::Duplicate,
@@ -69,6 +72,7 @@ impl Command {
         Self::Slice,
         Self::Shortcuts,
         Self::Manual,
+        Self::HelpContext,
     ];
 
     /// The id the shared recipes use (`pleochroma_editor::guide::PERFORM_COMMANDS`).
@@ -88,6 +92,7 @@ impl Command {
             Self::Slice => "view.slice",
             Self::Shortcuts => "help.shortcuts",
             Self::Manual => "help.manual",
+            Self::HelpContext => "help.context",
         }
     }
 
@@ -101,7 +106,7 @@ impl Command {
     /// commands that are plain view toggles with nothing to wait for.
     ///
     /// The other commands report from the place their action succeeds (a solve finishing, a
-    /// snapshot being taken), so the executor leaves those events to that place.
+    /// Baseline being set), so the executor leaves those events to that place.
     #[must_use]
     pub const fn reported_event(self) -> Option<&'static str> {
         match self {
@@ -110,29 +115,13 @@ impl Command {
             _ => None,
         }
     }
-
-    /// Whether the page can carry it out from Rust.
-    ///
-    /// The user guide is a Slint dialog whose `open` flag Rust cannot reach: `UserGuideModel`
-    /// is not in `app.slint`'s export block, unlike `ShortcutsModel` of the shortcuts list.
-    /// Only `Manual` is out of reach.
-    #[must_use]
-    pub const fn in_reach(self) -> bool {
-        !matches!(self, Self::Manual)
-    }
 }
 
 /// Why the browser cannot do a recipe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Gap {
-    /// A step series whose rungs are linked: the browser has no relations.
-    LinkedSteps,
-    /// Removing a relation between tiers.
-    Relation,
     /// A Solid view with a tracer over it (view mode 2 or 5): the browser has none.
     SolidWithTracer(i32),
-    /// A dialog the page cannot open from Rust yet.
-    Unreachable(Command),
     /// A recipe naming something that does not exist.
     Unknown(String),
 }
@@ -140,18 +129,9 @@ pub enum Gap {
 impl fmt::Display for Gap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LinkedSteps => {
-                f.write_str("linked step series need relations, which the browser does not have")
-            }
-            Self::Relation => f.write_str("relations between tiers are not in the browser"),
             Self::SolidWithTracer(mode) => write!(
                 f,
                 "view mode {mode} (Solid with a tracer over it) is not in the browser"
-            ),
-            Self::Unreachable(command) => write!(
-                f,
-                "the browser cannot open that dialog for you yet ({})",
-                command.id()
             ),
             Self::Unknown(what) => f.write_str(what),
         }
@@ -197,9 +177,40 @@ pub fn tool_index(code: &str) -> i32 {
 /// The form `tier` fills in when a lesson types it.
 #[must_use]
 pub fn concave_form(tier: &ConcaveTier) -> ConcaveForm {
-    let fields = concave_tier_form_fields(tier);
-    let tool_index = tool_index(&fields.tool);
-    ConcaveForm { fields, tool_index }
+    concave_tier_form_fields(tier).into()
+}
+
+impl From<ConcaveTierFormFields> for ConcaveForm {
+    fn from(fields: ConcaveTierFormFields) -> Self {
+        let tool_index = tool_index(&fields.tool);
+        Self { fields, tool_index }
+    }
+}
+
+impl ConcaveForm {
+    /// Allow a lesson to open or fill a form only while the learner has no pending changes.
+    ///
+    /// # Errors
+    ///
+    /// The learner must decide what to do with a dirty draft, including a new unsaved tier.
+    pub fn ensure_ready(active: bool, dirty: bool, warning: bool) -> Result<(), Stop> {
+        if active && (dirty || warning) {
+            return Err(Stop::say(
+                "Save or discard the concave tier you are editing first.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Prepare Save from the row as it stands when the browser runs this atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns the learner's message if the row no longer exists.
+    pub fn edit(design: &Design, tier: &str, change: &ConcaveEntry) -> Result<(usize, Self), Stop> {
+        let (at, fields) = resolve_concave(design, tier, change).map_err(Stop::say)?;
+        Ok((at, fields.into()))
+    }
 }
 
 /// One thing the page does for the learner.
@@ -215,17 +226,23 @@ pub enum Atom {
     },
     /// The Tier form's Add Tier or Save Tier.
     Tier(TierEntry),
-    /// The concave form's Add or Save.
-    Concave {
-        /// The concave row to pick first; `None` is "+ Add Concave Tier".
-        edit: Option<String>,
-        /// The tier, typed in.
-        form: Box<ConcaveForm>,
+    /// A Facets control, row action or group operation resolved when its turn arrives.
+    TierAction(TierAction),
+    /// Open a blank concave form and add the given tier.
+    AddConcave(Box<ConcaveForm>),
+    /// Edit fields on a live concave row.
+    EditConcave {
+        /// The row to open.
+        tier: String,
+        /// The fields to change when this atom runs.
+        change: ConcaveEntry,
     },
     /// Picks the row called this.
     Select(String),
-    /// The Steps panel's Generate (never linked: that is a [`Gap`]).
+    /// The Steps panel's Generate, with Keep Linked as the recipe says.
     Steps(StepSeries),
+    /// The Tier form's Remove Relation on the tier called this.
+    ClearRelation(String),
     /// "Mirror to other block" on a tier.
     Mirror {
         /// The tier to mirror.
@@ -251,15 +268,21 @@ pub enum Atom {
     Material(String),
     /// The Preform tab's Girdle Width and Apply Yield Inputs.
     Yield {
-        /// The girdle diameter in millimetres.
+        /// The girdle width in millimetres.
         girdle_diameter_mm: f64,
     },
     /// The view the shared view mode (0 Solid, 1 Path, 3 Diagram, 4 Ray) stands for.
     ViewMode(i32),
-    /// The inspector's tab (0 Tier, 1 Preform, 2 Optimize, 3 Schedule, 4 History).
+    /// The inspector's tab (0 Tier, 1 Preform, 2 Optimize, 3 Schedule, 4 History, 5 Stone).
     InspectorTab(i32),
+    /// Picks a view at the top of the History tab: Steps, Variants or Trials.
+    HistoryView(HistoryView),
+    /// Picks a view at the top of the Optimize tab: Search, Tune or Paths.
+    OptimizeView(OptimizeView),
     /// A palette command.
     Command(Command),
+    /// Pick in View for the tier called this, then the first corner it may be cut to.
+    PickMeetCorner(String),
 }
 
 /// The atoms that carry out `perform`, in order.
@@ -283,25 +306,23 @@ fn collect(perform: &Perform, out: &mut Vec<Atom>) -> Result<(), Gap> {
             spec: spec.clone(),
         }),
         Perform::Tier(entry) => out.push(Atom::Tier(entry.clone())),
-        Perform::ConcaveTier { edit, tier } => out.push(Atom::Concave {
-            edit: edit.clone(),
-            form: Box::new(concave_form(tier)),
+        Perform::TierAction(action) => out.push(Atom::TierAction(action.clone())),
+        Perform::AddConcaveTier(tier) => out.push(Atom::AddConcave(Box::new(concave_form(tier)))),
+        Perform::EditConcaveTier { tier, change } => out.push(Atom::EditConcave {
+            tier: tier.clone(),
+            change: change.clone(),
         }),
         Perform::SelectTier(name) => out.push(Atom::Select(name.clone())),
-        Perform::Steps(series) => {
-            if series.linked {
-                return Err(Gap::LinkedSteps);
-            }
-            out.push(Atom::Steps(series.clone()));
-        }
+        Perform::Steps(series) => out.push(Atom::Steps(series.clone())),
         Perform::MirrorTier { tier, suffix } => out.push(Atom::Mirror {
             tier: tier.clone(),
             suffix: suffix.clone(),
         }),
-        Perform::ClearRelation(_) => return Err(Gap::Relation),
-        Perform::PickMeetCorner(_) => {
+        Perform::ClearRelation(tier) => out.push(Atom::ClearRelation(tier.clone())),
+        Perform::PickMeetCorner(tier) => out.push(Atom::PickMeetCorner(tier.clone())),
+        Perform::GearIndexOffset(_) => {
             return Err(Gap::Unknown(
-                "picking a meet corner is not in the browser".to_owned(),
+                "setting the index offset with Next is not in the browser".to_owned(),
             ));
         }
         Perform::TierNote { tier, text } => out.push(Atom::Note {
@@ -317,18 +338,12 @@ fn collect(perform: &Perform, out: &mut Vec<Atom>) -> Result<(), Gap> {
             girdle_diameter_mm: *girdle_diameter_mm,
         }),
         Perform::ViewMode(mode) => out.push(view_mode(*mode)?),
-        Perform::InspectorTab(tab) => {
-            if !(0..=4).contains(tab) {
-                return Err(Gap::Unknown(format!("inspector tab {tab} does not exist")));
-            }
-            out.push(Atom::InspectorTab(*tab));
-        }
+        Perform::InspectorTab(tab) => out.push(Atom::InspectorTab(tab.index())),
+        Perform::OptimizeView(view) => out.push(Atom::OptimizeView(*view)),
+        Perform::HistoryView(view) => out.push(Atom::HistoryView(*view)),
         Perform::Command(id) => {
             let command = Command::from_id(id)
                 .ok_or_else(|| Gap::Unknown(format!("{id:?} is not a command the page knows")))?;
-            if !command.in_reach() {
-                return Err(Gap::Unreachable(command));
-            }
             out.push(Atom::Command(command));
         }
         Perform::Sequence(parts) => {
@@ -349,235 +364,4 @@ fn view_mode(mode: i32) -> Result<Atom, Gap> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma_cut_core::design::ToolMotion;
-    use pleochroma_editor::{
-        guide::{EVENTS, GuideCatalog, PERFORM_COMMANDS, WebFeatures, lesson_start_spec},
-        loading::parse_concave_tier_form,
-    };
-
-    #[test]
-    fn a_stop_says_what_it_was_given() {
-        assert!(matches!(Stop::say("no"), Stop::Say(text) if text == "no"));
-        assert_ne!(Stop::say("no"), Stop::Reported);
-    }
-
-    fn groove(tool: ConcaveTool, tool_angle_deg: Option<f64>, motion: ToolMotion) -> ConcaveTier {
-        ConcaveTier {
-            name: "Groove".to_owned(),
-            angle_deg: -42.0,
-            indices: vec![0.0, 24.0, 48.0, 72.0],
-            instructions: String::new(),
-            tool,
-            tool_azimuth_deg: 0.0,
-            displacement: [0.0; 3],
-            diameter_ratio: 0.25,
-            tool_angle_deg,
-            motion,
-        }
-    }
-
-    #[test]
-    fn a_sequence_is_flattened_in_order() {
-        let recipe = Perform::select("Crown Main").then(Perform::command(CMD_DUPLICATE));
-        let atoms = plan(&recipe).expect("a plain sequence plans");
-        assert_eq!(
-            atoms,
-            [
-                Atom::Select("Crown Main".to_owned()),
-                Atom::Command(Command::Duplicate)
-            ]
-        );
-        let moved = plan(&Perform::move_up("Girdle", 2)).expect("a move plans");
-        assert_eq!(moved.len(), 3, "the pick, then one move per place");
-        assert_eq!(moved[2], Atom::Command(Command::MoveUp));
-    }
-
-    #[test]
-    fn every_shared_command_has_a_browser_command_and_back() {
-        for id in PERFORM_COMMANDS {
-            let command = Command::from_id(id)
-                .unwrap_or_else(|| panic!("the browser does not know the command {id:?}"));
-            assert_eq!(command.id(), *id);
-        }
-        assert_eq!(
-            Command::ALL.len(),
-            PERFORM_COMMANDS.len(),
-            "a command the shared list lacks"
-        );
-        assert_eq!(Command::from_id("no.such.command"), None);
-    }
-
-    #[test]
-    fn only_the_plain_view_toggles_report_their_own_event() {
-        let reporting: Vec<Command> = Command::ALL
-            .into_iter()
-            .filter(|command| command.reported_event().is_some())
-            .collect();
-        assert_eq!(reporting, [Command::Snap, Command::Slice]);
-        for command in reporting {
-            let name = command.reported_event().expect("filtered above");
-            assert!(EVENTS.contains(&name), "{name} is not a lesson event");
-        }
-    }
-
-    #[test]
-    fn a_recipe_the_page_cannot_do_is_a_named_gap() {
-        let series = |linked| {
-            Perform::Steps(StepSeries {
-                name: "Step".to_owned(),
-                start: "30".to_owned(),
-                step: "4".to_owned(),
-                count: 3,
-                indices: "0:12:96".to_owned(),
-                anchor: String::new(),
-                linked,
-            })
-        };
-        assert!(plan(&series(false)).is_ok());
-        assert_eq!(plan(&series(true)), Err(Gap::LinkedSteps));
-        assert_eq!(
-            plan(&Perform::ClearRelation("Step3".to_owned())),
-            Err(Gap::Relation)
-        );
-        assert_eq!(plan(&Perform::ViewMode(2)), Err(Gap::SolidWithTracer(2)));
-        assert_eq!(plan(&Perform::ViewMode(5)), Err(Gap::SolidWithTracer(5)));
-        assert!(matches!(plan(&Perform::ViewMode(9)), Err(Gap::Unknown(_))));
-        assert!(matches!(
-            plan(&Perform::InspectorTab(5)),
-            Err(Gap::Unknown(_))
-        ));
-        assert!(matches!(
-            plan(&Perform::command("no.such.command")),
-            Err(Gap::Unknown(_))
-        ));
-        assert_eq!(
-            plan(&Perform::command("help.shortcuts")),
-            Ok(vec![Atom::Command(Command::Shortcuts)])
-        );
-        assert_eq!(
-            plan(&Perform::command(Command::Manual.id())),
-            Err(Gap::Unreachable(Command::Manual))
-        );
-        for view in [0, 1, 3, 4] {
-            assert_eq!(
-                plan(&Perform::ViewMode(view)),
-                Ok(vec![Atom::ViewMode(view)])
-            );
-        }
-        for tab in 0..=4 {
-            assert!(plan(&Perform::InspectorTab(tab)).is_ok());
-        }
-    }
-
-    #[test]
-    fn a_gap_anywhere_refuses_the_whole_recipe() {
-        let recipe = Perform::solve()
-            .then(Perform::ViewMode(2))
-            .then(Perform::undo());
-        assert_eq!(plan(&recipe), Err(Gap::SolidWithTracer(2)));
-    }
-
-    #[test]
-    fn every_gap_says_something_to_the_learner() {
-        for gap in [
-            Gap::LinkedSteps,
-            Gap::Relation,
-            Gap::SolidWithTracer(2),
-            Gap::Unreachable(Command::Manual),
-            Gap::Unknown("a thing".to_owned()),
-        ] {
-            let text = gap.to_string();
-            assert!(!text.is_empty() && !text.ends_with('.'), "{text:?}");
-        }
-    }
-
-    #[test]
-    fn a_new_design_keeps_its_card_and_spec() {
-        let spec = lesson_start_spec(0);
-        let recipe = Perform::NewDesign {
-            template_index: 0,
-            spec: Box::new(spec.clone()),
-        };
-        assert_eq!(
-            plan(&recipe),
-            Ok(vec![Atom::NewDesign {
-                template_index: 0,
-                spec: Box::new(spec)
-            }])
-        );
-    }
-
-    #[test]
-    fn the_tool_index_follows_the_combo_order() {
-        for (at, tool) in ConcaveTool::ALL.iter().enumerate() {
-            assert_eq!(
-                tool_index(tool.code()),
-                i32::try_from(at).expect("a handful of tools")
-            );
-            assert_eq!(
-                tool_index(&tool.code().to_lowercase()),
-                tool_index(tool.code())
-            );
-        }
-        assert_eq!(tool_index("CYL"), 0);
-        assert_eq!(tool_index("nonsense"), 0);
-    }
-
-    #[test]
-    fn a_concave_tier_fills_the_form_with_the_texts_the_form_reads_back() {
-        let wheel = groove(ConcaveTool::Disc, Some(90.0), ToolMotion::Plunge);
-        let form = concave_form(&wheel);
-        assert_eq!(form.fields.name, "Groove");
-        assert_eq!(form.fields.tool, "DSC");
-        assert_eq!(form.tool_index, tool_index("DSC"));
-        assert!(!form.fields.reciprocating);
-        assert_eq!(form.fields.tool_angle_deg, "90");
-        // Saved as the form saves it, the draft makes the same tier back.
-        let parsed = parse_concave_tier_form(&form.fields, 96).expect("the draft parses");
-        assert_eq!(parsed, wheel);
-        let plain = concave_form(&groove(
-            ConcaveTool::Cylinder,
-            None,
-            ToolMotion::Reciprocating,
-        ));
-        assert_eq!(plain.tool_index, 0);
-        assert!(plain.fields.reciprocating);
-        assert_eq!(plain.fields.tool_angle_deg, "");
-    }
-
-    #[test]
-    fn every_recipe_of_every_offered_lesson_plans_or_names_a_dialog_gap() {
-        let mut with_recipe = 0_usize;
-        for features in [
-            WebFeatures::ALL,
-            WebFeatures {
-                library: false,
-                ..WebFeatures::ALL
-            },
-        ] {
-            for guide in GuideCatalog::new().web_guides(features) {
-                for step in &guide.steps {
-                    let Some(recipe) = &step.perform else {
-                        continue;
-                    };
-                    with_recipe += 1;
-                    match plan(recipe) {
-                        Ok(atoms) => assert!(
-                            !atoms.is_empty(),
-                            "{} / {}: an empty plan",
-                            guide.id,
-                            step.title
-                        ),
-                        // Only the user guide dialog is out of reach; every other gap would
-                        // mean an offered lesson asks for something the browser lacks.
-                        Err(Gap::Unreachable(_)) => {}
-                        Err(gap) => panic!("{} / {}: {gap}", guide.id, step.title),
-                    }
-                }
-            }
-        }
-        assert!(with_recipe > 0, "no offered lesson has a recipe");
-    }
-}
+mod tests;

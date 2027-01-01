@@ -1,23 +1,15 @@
 //! The program itself: the Simple | Advanced switch, high contrast, the interface scale, larger
 //! handles, the command palette, the keyboard, the manual and the glossary.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "a tutorial is its step text; splitting it would only scatter the wording"
-)]
-
 use super::{ADVANCED, VIEWPORT, VIEWPORT_TABS, event};
 use crate::guide::{
-    Goal, Guide, GuideCategory, GuideStep, StartingState,
+    Goal, Guide, GuideCategory, GuideStep, StartingState, UiFact,
     tutorials::viewing_events::{
-        GLOSSARY_OPENED, HELP_OPENED, HIGH_CONTRAST_CHANGED, INTERFACE_MODE_CHANGED,
-        LARGE_HANDLES_CHANGED, SHORTCUTS_OPENED, TIER_SELECTED, UI_SCALE_CHANGED,
+        CONTEXT_HELP_OPENED, FACET_PICKED, GLOSSARY_SEARCHED, HELP_OPENED, HIGH_CONTRAST_CHANGED,
+        INTERFACE_MODE_CHANGED, PALETTE_OPENED, PREFERENCES_CLOSED, SHORTCUTS_OPENED,
+        UI_SCALE_CHANGED,
     },
 };
-
-/// The event the command palette reports when it opens. It is listed in `catalog::EVENTS`
-/// rather than in `viewing_events`.
-const PALETTE_OPENED: &str = "palette_opened";
 
 /// The lessons of this file, in browser order.
 pub fn guides() -> Vec<Guide> {
@@ -51,7 +43,7 @@ fn interface_mode() -> Guide {
             "It is one switch with two places to change it: the Simple | Advanced pill at the top left of the window, and the two choices at the top of the Preferences dialog.",
             "Switching hides or shows controls and nothing else. Your designs, your settings and your files are never affected.",
         ])
-        .why("A new installation starts in Simple. A program that was used before the switch existed stays in Advanced.")
+        .why("A new installation starts in Simple.")
         .highlight("mode_switch")
         .allow(ADVANCED),
     )
@@ -60,9 +52,9 @@ fn interface_mode() -> Guide {
             "Switch the interface",
             "The pill at the top of the window changes it at once.",
         )
-        .actions(["Click the half of the Simple | Advanced pill that is not lit."])
+        .actions(["Switch with the half of the Simple | Advanced pill that is not lit."])
         .check("The other half is lit.")
-        .why("While this step is open the program keeps the advanced controls on screen, so you can switch back. Close the tutorial to see the smaller window of Simple.")
+        .why("While this step is open the program keeps the advanced controls on screen, so you can switch back. Close the tutorial to see the fewer controls of Simple.")
         .goal(event(INTERFACE_MODE_CHANGED), "The interface switched")
         .highlight("mode_switch")
         .allow(ADVANCED),
@@ -72,7 +64,7 @@ fn interface_mode() -> Guide {
             "Switch back",
             "Change it again whenever you like.",
         )
-        .actions(["Click the other half of the pill."])
+        .actions(["Switch back with the other half of the pill."])
         .check("The half you started with is lit again.")
         .goal(event(INTERFACE_MODE_CHANGED), "The interface switched back")
         .highlight("mode_switch")
@@ -84,11 +76,12 @@ fn interface_mode() -> Guide {
             "A hidden setting keeps its value and still applies.",
         )
         .actions([
-            "Simple hides the Tilt Curve button, the RI Override and Preview As... of the Stone tab, the Viewer card and the Tilt, Turn and Spin rows of the Lighting tab, and the advanced rows of the Render tab: library thumbnails, motion preview resolution, live and local compute and max ray bounces. In the tier editor it also hides the Tune, Run, Trials and Variants parts of the Optimize and History tabs.",
+            "Simple hides the Tilt Chart button, the RI Override and [[Preview As...]] of the Stone tab, the Viewer card and the [[Tilt]], [[Turn]] and [[Spin]] rows of the Lighting tab, and the advanced rows of the Render tab: library thumbnails, motion preview resolution, live and local compute and max ray bounces. In the tier editor it also hides the Tune, Run, Trials and [[Variants]] parts of the [[Optimize]] and [[History]] tabs.",
             "When one of those settings is not at its default, the tab says Some advanced settings are in use.",
-            "The command palette has Use the Simple Interface and Use the Advanced Interface as well.",
+            "The command palette has [[Use the Simple Interface]] and [[Use the Advanced Interface]] as well.",
         ])
-        .why("Every control is unlocked again."),
+        .why("While this step is open, the advanced controls stay on screen, so you can see what Simple hides. The [[Advanced]] interface shows Preview As...; Simple hides it.")
+        .allow(ADVANCED),
     )
 }
 
@@ -102,12 +95,12 @@ fn high_contrast() -> Guide {
     .starting(StartingState::CurrentDesign)
     .step(
         GuideStep::new(
-            "What High contrast changes",
+            "What High Contrast changes",
             "It is for bright rooms and for low vision.",
         )
         .actions([
             "Backgrounds turn near-black, text white, borders clear and accents bright.",
-            "It takes effect at once, in the main window and in the Compare and Rough Planner windows, including ones you open later.",
+            "It takes effect at once, in the main window and in the Compare and [[Rough Planner]] windows, including windows opened later.",
             "A few colors keep their value because they mean something: the tilt graph's curve colors, color swatches and the rendered pictures themselves.",
         ])
         .allow(ADVANCED),
@@ -118,13 +111,19 @@ fn high_contrast() -> Guide {
             "The switch is in the Preferences dialog, which opens over the window.",
         )
         .actions([
-            "Choose Edit, then Preferences... (or press Ctrl+,).",
-            "In Appearance, switch High Contrast on.",
-            "Switch it off again if you only wanted to look, then click Done.",
+            "Choose [[Edit]], then [[Preferences... (Ctrl+,)]].",
+            "In Appearance, switch [[High Contrast]] on.",
+            "Switch it off again if you only wanted to look, then click [[Done]].",
         ])
         .check("The colors of the window change as you flip the switch.")
         .why("The choice is saved at once and comes back the next time you start the program.")
-        .goal(event(HIGH_CONTRAST_CHANGED), "High Contrast switched")
+        .goal(
+            Goal::All(vec![
+                event(HIGH_CONTRAST_CHANGED),
+                event(PREFERENCES_CLOSED),
+            ]),
+            "High Contrast switched and Preferences closed",
+        )
         .allow(ADVANCED),
     )
     .step(
@@ -163,12 +162,18 @@ fn interface_scale() -> Guide {
             "The setting is in the Preferences dialog, which opens over the window.",
         )
         .actions([
-            "Choose Edit, then Preferences... (or press Ctrl+,).",
-            "In Appearance, open Interface Scale and choose a value.",
-            "Choose Automatic again if you do not want the new size at the next start, then click Done.",
+            "Choose [[Edit]], then [[Preferences... (Ctrl+,)]].",
+            "In Appearance, open [[Interface Scale]] and choose a value.",
+            "Choose [[Automatic]] again if you do not want the new size at the next start, then click [[Done]].",
         ])
         .check("A note under the drop-down says it takes effect after a restart.")
-        .goal(event(UI_SCALE_CHANGED), "A scale chosen")
+        .goal(
+            Goal::All(vec![
+                event(UI_SCALE_CHANGED),
+                event(PREFERENCES_CLOSED),
+            ]),
+            "A scale chosen and Preferences closed",
+        )
         .allow(ADVANCED),
     )
     .step(
@@ -205,11 +210,17 @@ fn larger_handles() -> Guide {
             "The switch is in the Preferences dialog, which opens over the window.",
         )
         .actions([
-            "Choose Edit, then Preferences... (or press Ctrl+,).",
-            "In Direct Manipulation, switch Larger Handles on, then click Done.",
+            "Choose [[Edit]], then [[Preferences... (Ctrl+,)]].",
+            "In [[Direct Manipulation]], switch [[Larger Handles]] on (leave it on if it already is), then click [[Done]].",
         ])
-        .check("The switch is on.")
-        .goal(event(LARGE_HANDLES_CHANGED), "Larger Handles switched")
+        .check("The switch is on and the dialog has closed.")
+        .goal(
+            Goal::All(vec![
+                Goal::Ui(UiFact::LargerHandles(true)),
+                event(PREFERENCES_CLOSED),
+            ]),
+            "Larger Handles on and Preferences closed",
+        )
         .allow(ADVANCED),
     )
     .step(
@@ -220,9 +231,9 @@ fn larger_handles() -> Guide {
         .actions([
             "Click a facet of the stone in the Solid view.",
         ])
-        .check("The handles A, D and I are bigger than before, and the line under the toolbar names what each one does.")
-        .why("Switch Larger Handles off in the same place if you prefer the small ones. Snap to Gear Steps When Dragging is in the same section; it is the Snap toggle of the picture.")
-        .goal(event(TIER_SELECTED), "A facet selected")
+        .check("The handles A, D and I show at the larger size, and the line under the toolbar names what each one does.")
+        .why("Switch Larger Handles off in the same place if you prefer the small ones. Snap Angle and Depth When Dragging is in the same section; it is the Snap toggle of the picture.")
+        .goal(event(FACET_PICKED), "A facet clicked")
         .highlight("solid_viewport")
         .allow(VIEWPORT),
     )
@@ -239,17 +250,17 @@ fn command_palette() -> Guide {
     Guide::new(
         "app-command-palette",
         "The Command Palette",
-        "Find and run any action by typing a few letters of its name.",
+        "Find and run an action of the page you are on by typing a few letters of its name.",
         GuideCategory::App,
     )
     .starting(StartingState::Template(5))
     .step(
         GuideStep::new(
-            "A search box for every action",
-            "The palette lists every action of the program in one small window.",
+            "A search box for the page's actions",
+            "The palette lists every action of the page you are on in one small window.",
         )
         .actions([
-            "Press Ctrl+K (or Ctrl+Shift+P, or choose Edit, then Command Palette...) to open it. The cursor is already in its search box.",
+            "Press Ctrl+K (or Ctrl+Shift+P, or choose [[Edit]], then [[Command Palette...]]) to open it. The cursor is already in its search box.",
             "Type a few letters of the action's name. The letters only have to appear in order, so sv finds Save and dsolve finds Deep Solve.",
             "Up and Down move the highlight, Enter runs the command and Esc closes the palette.",
         ])
@@ -279,7 +290,7 @@ fn command_palette() -> Guide {
             "A command that cannot run right now is dimmed, with the reason under its name.",
         )
         .actions([
-            "Open the palette and type slice. While the Diagram view shows, Toggle Slice Mode is dim and says Not available in the Diagram view.",
+            "Open the palette and type slice. While the Diagram view shows, [[Toggle Slice Mode]] is dim and says Leave the Diagram view first.",
             "Choosing a dim row does not close the palette. It shows a short message instead, so you learn why.",
             "Close the palette with Esc, and press 1 to go back to the Solid view.",
         ])
@@ -298,14 +309,14 @@ fn keyboard() -> Guide {
     .step(
         GuideStep::new(
             "Keys you will use",
-            "You never need to learn these, because the command palette finds everything. These are the ones people use all day.",
+            "You never need to learn these, because the command palette finds the actions of the page you are on. These are the ones people use all day.",
         )
         .actions([
             "File: Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as.",
             "History: Ctrl+Z undo, Ctrl+Y redo. Solving: F5.",
             "Places: Ctrl+1, Ctrl+2 and Ctrl+3 switch the three top tabs, and Ctrl+E folds and unfolds the side panel of the Design place.",
             "Picture: 1, 2, 3, 4 and 5 switch the view mode, and S toggles Slice.",
-            "Search: Ctrl+F searches the library, and Ctrl+Shift+F filters the tier list.",
+            "Search: Ctrl+F searches the library, and Ctrl+Shift+F filters the tier table.",
             "Everywhere: Ctrl+K opens the palette, Ctrl+, Preferences, F1 help for the screen, Esc backs out, and ? shows every shortcut.",
         ])
         .why("A key that types a character does nothing while you are typing in a text box, so a comma in a name stays a comma.")
@@ -328,7 +339,7 @@ fn keyboard() -> Guide {
     .step(
         GuideStep::new(
             "And back",
-            "The keys 1 to 5 select Solid, Path-Traced, Solid with Path-Traced, Diagram and Ray-Traced.",
+            "The keys 1 to 5 select Solid, Path-Traced, Solid and Path-Traced, Diagram and Ray-Traced.",
         )
         .actions(["Press 1 for the Solid view."])
         .check("The Solid view shows the stone.")
@@ -355,7 +366,7 @@ fn keyboard() -> Guide {
             "The shortcuts window lists every key, grouped by where it works.",
         )
         .actions([
-            "Click an empty part of the window, then press ? (or choose Help, then Keyboard Shortcuts).",
+            "Click an empty part of the window, then press ? (or choose [[Help]], then [[Keyboard Shortcuts]]).",
             "Press Esc to close the list.",
         ])
         .check("A list of shortcuts opens over the window.")
@@ -386,7 +397,7 @@ fn help_viewer() -> Guide {
         )
         .actions([
             "The help window has the chapter list on the left, with the sections of the open chapter under it, and a search box at the top.",
-            "Back and Forward walk your trail, like a browser.",
+            "[[Back]] and [[Forward]] walk your trail, like a browser.",
             "A link to another chapter opens in the same window.",
         ])
         .allow(VIEWPORT),
@@ -396,7 +407,7 @@ fn help_viewer() -> Guide {
             "Open the manual",
             "The manual opens in a window of its own, so this panel stays where it is.",
         )
-        .actions(["Choose Help, then User Manual in the menu bar."])
+        .actions(["Choose [[Help]], then [[User Manual]] in the menu bar."])
         .check("A window titled Help opens on the contents page.")
         .goal(event(HELP_OPENED), "The manual opened")
         .allow(VIEWPORT),
@@ -407,12 +418,11 @@ fn help_viewer() -> Guide {
             "F1 opens the page for what you are looking at.",
         )
         .actions([
-            "Click the main window, then press F1 (or choose Help, then Help for This Screen).",
-            "Click the Cutting Instructions tab and press F1 again to see the page change.",
+            "Click the [[Cutting Instructions]] tab, then press F1 (or choose [[Help]], then [[Help for This Screen]]).",
         ])
-        .check("The manual jumps to the page for the tab or panel on screen.")
-        .why("The round question mark on a panel opens the page for that panel in the same way. Anything the program does not know opens the contents.")
-        .goal(event(HELP_OPENED), "A manual page opened")
+        .check("The manual jumps to the page for the cutting instructions.")
+        .why("The round question mark on a panel opens the page for that panel in the same way. F1 on any other page or panel opens its page. Anything the program does not know opens the contents.")
+        .goal(event(CONTEXT_HELP_OPENED), "A context page opened")
         .allow(VIEWPORT_TABS),
     )
     .step(
@@ -421,7 +431,7 @@ fn help_viewer() -> Guide {
             "The search box finds sections, not only chapters.",
         )
         .actions([
-            "In the help window, click Search the Manual (or press Ctrl+F in it) and type a word, for example mast.",
+            "In the help window, click [[Search the Manual]], or press Ctrl+F in it, and type a word, for example mast.",
             "Click a result to open that section.",
         ])
         .why("Every control is unlocked again."),
@@ -453,12 +463,12 @@ fn glossary() -> Guide {
             "The glossary opens over the window, so this step carries everything you need.",
         )
         .actions([
-            "Choose Help, then Glossary in the menu bar.",
-            "Click Search the Terms and type a word, for example mast.",
-            "Press Esc, or click the close button, to come back to this panel.",
+            "Choose [[Help]], then [[Glossary]] in the menu bar.",
+            "Click [[Search the Terms]] and type a word, for example mast.",
+            "Press Esc, or use the close button, to come back to this panel.",
         ])
         .check("The list narrows to the terms that match what you typed.")
-        .goal(event(GLOSSARY_OPENED), "The glossary opened")
+        .goal(event(GLOSSARY_SEARCHED), "A word searched in the glossary")
         .allow(VIEWPORT),
     )
     .step(

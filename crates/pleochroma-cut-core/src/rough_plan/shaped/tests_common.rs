@@ -19,10 +19,10 @@ use crate::rough_plan::{
 ///
 /// 25,000 entries are seven cells an axis for a cube (21,952 entries) against sixteen (2.5
 /// million) on the default grid, so a plan costs about a hundredth of the default one.
-pub(super) const TEST_PIECE_CAP: usize = 25_000;
+pub const TEST_PIECE_CAP: usize = 25_000;
 
 /// A cube design and a flat bar design: neither dominates the other.
-pub(super) fn two_designs() -> Vec<CandidateDesign> {
+pub fn two_designs() -> Vec<CandidateDesign> {
     vec![
         box_design(1),
         CandidateDesign {
@@ -37,7 +37,7 @@ pub(super) fn two_designs() -> Vec<CandidateDesign> {
 }
 
 /// The outlines of [`two_designs`].
-pub(super) fn two_hulls() -> Vec<DesignHull> {
+pub fn two_hulls() -> Vec<DesignHull> {
     vec![box_hull(1, 1.0, 1.0, 1.0), box_hull(2, 1.0, 0.6, 1.6)]
 }
 

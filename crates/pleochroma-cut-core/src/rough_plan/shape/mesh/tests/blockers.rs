@@ -81,6 +81,41 @@ fn blocker_rows_never_add_facing_walls_for_a_centre_in_the_notch() {
     }
 }
 
+/// A round measures each blocker's violation once; the rows read the stored numbers
+/// instead of measuring again, and they equal the rows of the form that measures itself.
+#[test]
+fn a_rounds_blocker_violations_are_measured_once_and_feed_the_rows() {
+    let mesh = mesh_of(C_SHAPE_OBJ);
+    let (min, max, inset) = ([12.0, 8.0, 5.0], [18.0, 12.0, 15.0], 3.5);
+    let centre = DVec3::new(15.0, 10.0, 10.0);
+    let half = (DVec3::from(max) - DVec3::from(min)) * 0.5;
+    let mut blockers = Vec::new();
+    mesh.box_blockers(min, max, inset, &mut blockers);
+    let before = blockers.len();
+    assert_ne!(before, 0, "the stone meets the notch walls");
+
+    let calls = std::cell::Cell::new(0_usize);
+    let plain = |n: DVec3, d: f64| n.dot(centre) + n.abs().dot(half) - (d - inset);
+    let counted = |n: DVec3, d: f64| {
+        calls.set(calls.get() + 1);
+        plain(n, d)
+    };
+    let mut violations = Vec::new();
+    mesh.drop_cleared_scored(&mut blockers, &mut violations, counted);
+    assert_eq!(calls.get(), before, "one measurement per blocker");
+    assert_eq!(
+        violations.len(),
+        blockers.len(),
+        "one number per kept blocker"
+    );
+
+    let inside = |n: DVec3, d: f64| n.dot(centre) <= d - inset;
+    let mut rows = Vec::new();
+    mesh.blocker_rows_scored(&blockers, &violations, &[], inside, &mut rows);
+    assert_eq!(calls.get(), before, "the rows measure nothing again");
+    assert_eq!(rows, mesh.blocker_rows(&blockers, &[], inside, plain));
+}
+
 #[test]
 fn blocker_rows_clear_every_corner_contact_of_a_cube_in_a_sphere() {
     let (points, tris) = icosphere(3, 10.0);
@@ -180,6 +215,8 @@ fn unpruned(mesh: &RoughMesh) -> RoughMesh {
     flat
 }
 
+/// The library has no unpruned code path (no `prune` switch); the pruned walk gives bit
+/// for bit the volume of a test-built single-leaf tree that clips every triangle by every cut.
 #[test]
 fn pruned_volumes_are_bit_identical_to_the_full_scan() {
     use crate::rough_plan::shape::mesh_fixture::noisy_c_shape;

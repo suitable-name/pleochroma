@@ -262,7 +262,8 @@ fn the_pool_sums_equal_a_direct_trace_of_the_same_samples() {
 
     let prepared = scene::prepare(&state, SMALL).expect("a solved design prepares");
     let scene = OwnedScene::build(&prepared.key.spec, prepared.hdr).expect("builds");
-    let reference = handle_trace_chunk(&scene, scene.plane_soa(), 0, 1, 0, samples);
+    let reference =
+        handle_trace_chunk(&scene, scene.plane_soa(), 0, 1, 0, samples).expect("a valid frame");
     assert_eq!(sum.len(), reference.len());
     for (index, (got, want)) in sum.iter().zip(&reference).enumerate() {
         // The pool adds the samples pass by pass, the reference in one go: equal up to
@@ -550,7 +551,7 @@ fn export_writes_a_png_of_the_requested_size_with_an_icc_profile() {
     assert!(job.estimate_seconds().is_none(), "nothing was measured yet");
 
     let reports = Mutex::new(Vec::new());
-    let png = job
+    let (png, _) = job
         .run(
             &|fraction| reports.lock().expect("lock").push(fraction),
             &AtomicBool::new(false),
@@ -574,10 +575,43 @@ fn export_writes_a_png_of_the_requested_size_with_an_icc_profile() {
     drop(reports);
 
     let srgb = export_job(&state, &request(32, 16, ExportColorSpace::Srgb)).expect("a job");
-    let png = srgb
+    let (png, warning) = srgb
         .run(&|_| {}, &AtomicBool::new(false))
         .expect("the export succeeds");
+    assert_eq!(warning, None, "a clean export says nothing");
     assert!(!contains(&png, b"iCCP"), "sRGB is untagged");
+}
+
+#[test]
+fn an_export_without_helper_threads_writes_its_picture() {
+    let state = solved_state();
+    // One sample is one pass. Later passes are sized by the measured time, so their sums could
+    // round differently from run to run.
+    let export = || {
+        export_job(&state, &request(32, 1, ExportColorSpace::Srgb))
+            .expect("a job")
+            .run(&|_| {}, &AtomicBool::new(false))
+            .expect("the export succeeds")
+    };
+    let (with_helpers, warning) = export();
+    assert_eq!(warning, None);
+    let refused = pleochroma::share_out::refuse_helpers(0);
+    let (alone, warning) = export();
+    assert_eq!(warning, None);
+    assert_eq!(alone, with_helpers);
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    assert_eq!(refused.refused() > 0, base_workers(cores) > 1);
+}
+
+#[test]
+fn a_part_that_panics_ends_the_export_with_its_sentence() {
+    let stopped = super::export::traced(|| panic!("deliberate"));
+    assert_eq!(
+        stopped.err().as_deref(),
+        Some("The export stopped unexpectedly.")
+    );
+    let none = super::export::traced(Vec::new).map(|parts| parts.len());
+    assert_eq!(none, Ok(0));
 }
 
 #[test]
@@ -590,6 +624,70 @@ fn export_obeys_the_caps_and_the_cancel_flag() {
     let small = export_job(&state, &request(32, 16, ExportColorSpace::Srgb)).expect("a job");
     let result = small.run(&|_| {}, &AtomicBool::new(true));
     assert_eq!(result, Err(CANCELLED.to_owned()));
+}
+
+/// Fails if the render drops the failed solves of its chunks, counts those
+/// of an older render, or says something about a clean picture.
+#[test]
+fn the_render_warns_about_the_failed_solves_of_its_own_epoch() {
+    let mut state = solved_state();
+    start(&mut state, SMALL).expect("starts");
+    let frame = final_frame(&mut state);
+    assert_eq!(state.render.solve_warning(), None);
+    state.render.shared.note_failed_solves(frame.epoch + 1, 5);
+    assert_eq!(state.render.solve_warning(), None, "another epoch");
+    state.render.shared.note_failed_solves(frame.epoch, 2);
+    let warning = "Some pixels are missing light because a crystal boundary solve failed";
+    assert_eq!(state.render.solve_warning().as_deref(), Some(warning));
+    assert!(crate::viewport::render_view::status_line(&state).ends_with(warning));
+}
+
+/// Fails when light a Remote computer says it lost is not said, or is still said after
+/// that session was dropped for a new one.
+#[test]
+fn the_render_warns_about_light_a_remote_computer_lost() {
+    let state = solved_state();
+    let shared = &state.render.shared;
+    shared.begin_epoch(7, 4, false);
+    let frame = |lost_light| crate::remote::rendering::FrameUpdate {
+        rgba: None,
+        samples: 1,
+        done: false,
+        denoised: false,
+        lost_light,
+    };
+    shared.remote_frame(7, 2, 2, 4, frame(false));
+    assert_eq!(state.render.solve_warning(), None);
+    let warning = "Some pixels are missing light because a crystal boundary solve failed";
+    shared.remote_frame(7, 2, 2, 4, frame(true));
+    assert_eq!(state.render.solve_warning().as_deref(), Some(warning));
+    shared.remote_frame(7, 2, 2, 4, frame(false));
+    assert_eq!(state.render.solve_warning().as_deref(), Some(warning));
+    shared.remote_restarted(7);
+    assert_eq!(state.render.solve_warning(), None, "a new session");
+}
+
+/// Fails when a loss a computer's reply names on the wire is not shown by the live
+/// render, or not said by a finished-picture export, or a clean reply says something.
+#[test]
+fn a_replys_lost_light_reaches_the_shown_warning() {
+    use crate::remote::rendering::tests::{export_warning, live_updates};
+    use pleochroma_net::messages::LostLight;
+    let warning = "Some pixels are missing light because a crystal boundary solve failed";
+    let lossy = LostLight {
+        solves: 3,
+        pixels: 2,
+    };
+    for (lost, shown) in [(LostLight::NONE, None), (lossy, Some(warning))] {
+        let state = solved_state();
+        let shared = &state.render.shared;
+        shared.begin_epoch(9, 2, false);
+        for update in live_updates(lost) {
+            shared.remote_frame(9, 8, 6, 2, update);
+        }
+        assert_eq!(state.render.solve_warning().as_deref(), shown);
+        assert_eq!(export_warning(lost).as_deref(), shown);
+    }
 }
 
 #[test]

@@ -1,124 +1,51 @@
-//! The "Start From..." gallery: which typical patterns, templates and presets it lists, and the
-//! thumbnails of their tiles.
+//! The "Start From..." gallery: the tiles of the typical patterns, templates and presets, and
+//! their thumbnails.
 //!
-//! A thumbnail is the pattern as picking the tile would make it (with this window's axis and size
-//! rule), drawn in this stone's swatches by `thumbs.rs`. The session caches thumbnails by tile id
-//! and swatch key, so a changed color, width or light path draws them again and nothing else does.
+//! Which entries the sections list, the thumbnails and their cache key are the shared rules of
+//! `pleochroma_editor::color_pattern`. A thumbnail is the pattern as picking the tile would make
+//! it (with this window's axis and size rule), drawn in this stone's swatches. The session keeps
+//! one thumbnail per tile, with the key of what it shows, so a changed color, width or light path
+//! draws it again and nothing else does. The missing ones are drawn by the picture worker
+//! (`pictures.rs`) and fill their rows when they arrive.
 
 use super::{
-    colors::{SwatchStone, ZoneSwatch, pattern_swatches},
-    edit,
-    presets::gallery_presets,
-    preview::raster_image,
-    session::{Host, Session},
-    thumbs::pattern_thumbnail,
+    colors::pattern_swatches,
+    pictures::{self, PictureJob, TileJob},
+    session::Host,
 };
-use crate::{ColorPatternModel, PatternTile};
-use pleochroma_cut_core::material::pattern::{ColorPattern, TemplateId, typical_patterns};
-use slint::{ComponentHandle, Image, ModelRc, VecModel};
-use std::{
-    collections::HashMap,
-    hash::{Hash, Hasher},
+use crate::{ColorPatternModel, PatternTile, gui::model_sync::sync_rows};
+use pleochroma_editor::color_pattern::{
+    gallery::{GallerySource, GalleryTile, gallery},
+    thumbs::thumbnail_key,
 };
+use slint::{ComponentHandle, Image};
+use std::{collections::HashMap, sync::Arc};
 
-/// The edge of a thumbnail, pixels.
-const THUMB_PX: usize = 96;
-
-/// The templates the gallery lists for the stone named `material_name`: every template except the
-/// ones the stone's typical patterns already show (a typical pattern of the same label is the
-/// stone's own version of it). A tile index of the Templates section is an index into this list.
-pub(super) fn templates(material_name: &str) -> Vec<TemplateId> {
-    let typical = typical_patterns(material_name);
-    TemplateId::ALL
-        .into_iter()
-        .filter(|id| typical.iter().all(|entry| entry.label != id.label()))
-        .collect()
+/// Brings the typical, template and preset lists up to date, keeping the rows that stay.
+fn show_lists(model: &ColorPatternModel<'_>, [typical, templates, presets]: [Vec<PatternTile>; 3]) {
+    let row_id = |row: &PatternTile| row.id.clone();
+    sync_rows(&model.get_typical_tiles(), typical, row_id, |rows| {
+        model.set_typical_tiles(rows);
+    });
+    sync_rows(&model.get_template_tiles(), templates, row_id, |rows| {
+        model.set_template_tiles(rows);
+    });
+    sync_rows(&model.get_preset_tiles(), presets, row_id, |rows| {
+        model.set_preset_tiles(rows);
+    });
 }
 
-/// The section title of the typical patterns ("Typical for Tourmaline"); empty when the species
-/// has none.
-pub(super) fn typical_section(material_name: &str) -> String {
-    if typical_patterns(material_name).is_empty() {
-        String::new()
-    } else {
-        format!("Typical for {}", material_name.trim())
+/// The row the window draws for `entry`, with its thumbnail `image`.
+fn tile_row(entry: &GalleryTile, typical: bool, image: Image) -> PatternTile {
+    PatternTile {
+        id: entry.id.as_str().into(),
+        label: entry.label.as_str().into(),
+        image,
+        typical,
+        key: entry.key.as_str().into(),
+        unreadable: entry.unreadable,
+        built_in: entry.built_in,
     }
-}
-
-/// A key for the colors a thumbnail shows: it changes when any swatch, the stone width or the
-/// light path does.
-pub(super) fn swatch_key(swatches: &[ZoneSwatch], stone: &SwatchStone<'_>) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    stone.width_mm.to_bits().hash(&mut hasher);
-    stone.path_mm.to_bits().hash(&mut hasher);
-    for swatch in swatches {
-        swatch.primary.hash(&mut hasher);
-        swatch.across.hash(&mut hasher);
-        swatch.beta.hash(&mut hasher);
-        swatch.blend.hash(&mut hasher);
-        swatch.dichroic.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-/// The thumbnail of `pattern` for tile `id`, from the cache or drawn and kept.
-fn thumbnail(
-    thumbs: &mut HashMap<(String, u64), Image>,
-    id: String,
-    pattern: &ColorPattern,
-    stone: &SwatchStone<'_>,
-) -> Image {
-    let key = (id, swatch_key(&pattern_swatches(pattern, stone), stone));
-    if let Some(image) = thumbs.get(&key) {
-        return image.clone();
-    }
-    let image = raster_image(&pattern_thumbnail(pattern, stone, THUMB_PX)).unwrap_or_default();
-    thumbs.insert(key, image.clone());
-    image
-}
-
-/// One tile of a section: its label and the pattern picking it makes.
-struct Entry {
-    id: String,
-    label: String,
-    pattern: ColorPattern,
-}
-
-/// The entries of the three sections, as picking each would make the pattern.
-fn entries(session: &Session) -> [Vec<Entry>; 3] {
-    let width = session.stone_width_mm;
-    let typical = typical_patterns(&session.base_material.name)
-        .iter()
-        .enumerate()
-        .map(|(at, entry)| Entry {
-            id: format!("typical:{at}:{}", entry.label),
-            label: entry.label.to_owned(),
-            pattern: edit::with_typical(
-                &session.pattern,
-                entry,
-                &session.own,
-                &session.variants,
-                width,
-            ),
-        })
-        .collect();
-    let templates = templates(&session.base_material.name)
-        .into_iter()
-        .map(|id| Entry {
-            id: format!("template:{}", id.label()),
-            label: id.label().to_owned(),
-            pattern: edit::with_template(&session.pattern, id, width, session.rank),
-        })
-        .collect();
-    let presets = gallery_presets(&session.saved_presets)
-        .into_iter()
-        .map(|preset| Entry {
-            id: format!("preset:{}", preset.name),
-            label: preset.name,
-            pattern: edit::with_preset(&session.pattern, &preset.pattern, width),
-        })
-        .collect();
-    [typical, templates, presets]
 }
 
 /// Fills the gallery's three tile lists (and the typical section's title) from the session.
@@ -129,84 +56,220 @@ pub(super) fn push(host: &Host) {
     let Some(session) = guard.as_mut() else {
         return;
     };
-    // Taken out so the session can be read while the tiles are drawn; put back below.
-    let mut thumbs = std::mem::take(&mut session.thumbs);
     let stone = session.swatch_stone();
-    let [typical, templates, presets] = entries(session);
-    let mut tiles = |entries: Vec<Entry>, typical: bool| -> ModelRc<PatternTile> {
-        ModelRc::new(VecModel::from(
-            entries
-                .into_iter()
-                .map(|entry| PatternTile {
-                    label: entry.label.as_str().into(),
-                    image: thumbnail(&mut thumbs, entry.id, &entry.pattern, &stone),
-                    typical,
-                })
-                .collect::<Vec<_>>(),
-        ))
+    let listed = gallery(&GallerySource {
+        current: session.core.pattern(),
+        material_name: &session.base_material.name,
+        stone_width_mm: session.stone_width_mm,
+        rank: session.rank,
+        own: session.core.own(),
+        variants: &session.variants,
+        saved_presets: &session.saved_presets,
+        unreadable_presets: &session.unreadable_presets,
+    });
+    let mut keys = HashMap::new();
+    let mut missing = Vec::new();
+    let thumbs = &session.thumbs;
+    let mut tiles = |entries: Vec<GalleryTile>, typical: bool| -> Vec<PatternTile> {
+        entries
+            .into_iter()
+            .map(|entry| {
+                let image = if entry.unreadable {
+                    Image::default()
+                } else {
+                    let wanted = thumbnail_key(
+                        &entry.pattern,
+                        &pattern_swatches(&entry.pattern, &stone),
+                        &stone,
+                    );
+                    keys.insert(entry.id.clone(), wanted);
+                    thumbs.held(&entry.id, wanted).unwrap_or_else(|| {
+                        missing.push(TileJob {
+                            id: entry.id.clone(),
+                            key: wanted,
+                            pattern: entry.pattern.clone(),
+                        });
+                        Image::default()
+                    })
+                };
+                tile_row(&entry, typical, image)
+            })
+            .collect()
     };
-    let (typical_tiles, template_tiles, preset_tiles) = (
-        tiles(typical, true),
-        tiles(templates, false),
-        tiles(presets, false),
-    );
-    let section = typical_section(&session.base_material.name);
-    session.thumbs = thumbs;
+    let typical_tiles = tiles(listed.typical, true);
+    let template_tiles = tiles(listed.templates, false);
+    let preset_tiles = tiles(listed.presets, false);
+    let section = listed.typical_section;
+    session
+        .thumbs
+        .drop_unlisted(&keys.keys().map(String::as_str).collect::<Vec<_>>());
+    session.thumb_keys = keys;
+    let id = session.id;
+    let job = (!missing.is_empty()).then(|| PictureJob::Tiles {
+        session: id,
+        tiles: missing,
+        host: Arc::clone(&session.base_material),
+        path_mm: session.path_mm,
+        width_mm: session.stone_width_mm,
+    });
+    drop(guard);
     let model = host.window.global::<ColorPatternModel>();
     model.set_typical_section(section.into());
-    model.set_typical_tiles(typical_tiles);
-    model.set_template_tiles(template_tiles);
-    model.set_preset_tiles(preset_tiles);
+    show_lists(&model, [typical_tiles, template_tiles, preset_tiles]);
+    if let Some(job) = job
+        && let Err(sentence) = host.preview.pictures.submit(job)
+    {
+        pictures::not_drawn(host, id, &sentence);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma_cut_core::material::pattern::{PatternAxis, PatternColor, ZoneColor, template};
-
-    const STONE: SwatchStone<'static> = SwatchStone {
-        path_mm: 10.0,
-        width_mm: 7.0,
-        host: None,
+    use crate::gui::color_pattern::{
+        colors::SolveWorker, pictures::Picture, preview::PreviewWorker, session::with_session,
+        test_host,
     };
+    use pleochroma_cut_core::material::pattern::{PatternAxis, TemplateId, template};
+    use pleochroma_cut_ui_units::on_ui_thread;
+    use pleochroma_editor::color_pattern::presets::PresetState;
+    use slint::{Model, Rgba8Pixel, SharedPixelBuffer};
 
     #[test]
-    fn a_template_the_stone_has_a_typical_version_of_is_listed_once() {
-        let listed = templates("Tourmaline");
-        let typical = typical_patterns("Tourmaline");
-        assert!(!typical.is_empty());
-        for entry in typical {
-            assert!(
-                listed.iter().all(|id| id.label() != entry.label),
-                "{} is a typical pattern of Tourmaline",
-                entry.label
-            );
-        }
-        assert!(listed.contains(&TemplateId::Banded));
-        // A stone without typical patterns lists every template.
-        assert_eq!(templates("Diamond").len(), TemplateId::ALL.len());
-        assert_eq!(typical_section("Diamond"), "");
-        assert_eq!(typical_section(" Tourmaline "), "Typical for Tourmaline");
+    fn a_gallery_row_carries_every_fact_of_its_tile() {
+        let mut entry = GalleryTile {
+            id: "preset:Ametrine".to_owned(),
+            label: "Ametrine".to_owned(),
+            pattern: template(TemplateId::Split, PatternAxis::TABLE_NORMAL),
+            key: "Ametrine".to_owned(),
+            unreadable: false,
+            built_in: true,
+        };
+        let row = tile_row(&entry, false, Image::default());
+        assert_eq!(row.id, "preset:Ametrine");
+        assert_eq!(row.label, "Ametrine");
+        assert_eq!(row.key, "Ametrine");
+        assert!(row.built_in);
+        assert!(!row.unreadable);
+        assert!(!row.typical);
+        entry.built_in = false;
+        entry.unreadable = true;
+        let row = tile_row(&entry, true, Image::default());
+        assert_eq!(row.id, "preset:Ametrine");
+        assert!(!row.built_in);
+        assert!(row.unreadable);
+        assert!(row.typical);
+    }
+
+    fn thumb() -> SharedPixelBuffer<Rgba8Pixel> {
+        SharedPixelBuffer::new(96, 96)
+    }
+
+    fn open_with_idle_pictures() -> test_host::TestHost {
+        test_host::open_with(test_host::solved_session(), |_| {
+            (
+                SolveWorker::without_thread(),
+                PreviewWorker::with_idle_pictures(),
+            )
+        })
     }
 
     #[test]
-    fn a_thumbnail_key_follows_the_colors_of_the_stone() {
-        let mut pattern = template(TemplateId::Watermelon, PatternAxis::TABLE_NORMAL);
-        let first = swatch_key(&pattern_swatches(&pattern, &STONE), &STONE);
-        assert_eq!(
-            first,
-            swatch_key(&pattern_swatches(&pattern, &STONE), &STONE)
-        );
-        pattern.zones[0].color = PatternColor::Single(ZoneColor::unsolved([30.0, 40.0, 200.0]));
-        let second = swatch_key(&pattern_swatches(&pattern, &STONE), &STONE);
-        assert_ne!(first, second);
-        let wider = SwatchStone {
-            width_mm: 9.0,
-            ..STONE
-        };
-        assert_ne!(
-            second,
-            swatch_key(&pattern_swatches(&pattern, &wider), &wider)
-        );
+    fn a_tile_gets_its_picture_and_the_lists_stay() {
+        on_ui_thread(|| {
+            let t = open_with_idle_pictures();
+            let m = t.model();
+            let id = t.read(|s| s.id);
+            m.invoke_open_gallery();
+            let lists = (
+                m.get_typical_tiles(),
+                m.get_template_tiles(),
+                m.get_preset_tiles(),
+            );
+            assert!(
+                (0..lists.1.row_count())
+                    .filter_map(|at| lists.1.row_data(at))
+                    .all(|row| row.image.size().width == 0)
+            );
+            let first = lists.1.row_data(0).expect("a template");
+            let tile = first.id.to_string();
+            let key = t.read(|s| s.thumb_keys[&tile]);
+            let land = |id_of: &str, key| {
+                pictures::land(
+                    &t.host,
+                    id,
+                    Picture::Tile {
+                        id: id_of.to_owned(),
+                        key,
+                    },
+                    thumb(),
+                );
+            };
+            land(&tile, key);
+            let width = || lists.1.row_data(0).expect("a template").image.size().width;
+            assert_eq!(width(), 96);
+            assert_eq!(m.get_template_tiles(), lists.1);
+            assert_eq!(m.get_typical_tiles(), lists.0);
+            assert_eq!(m.get_preset_tiles(), lists.2);
+            land(&tile, key.wrapping_add(1));
+            land("nobody", key);
+            assert_eq!(width(), 96);
+            assert_eq!(t.read(|s| s.thumbs.len()), 1);
+            m.invoke_close_gallery();
+            m.invoke_open_gallery();
+            assert_eq!(
+                m.get_template_tiles().row_data(0).map(|r| r.image.size().width),
+                Some(96)
+            );
+
+            let t = open_with_idle_pictures();
+            with_session(&t.host, |session| {
+                session.unreadable_presets = vec![("Old".into(), PresetState::Damaged)];
+            });
+            t.model().invoke_open_gallery();
+            let presets = t.model().get_preset_tiles();
+            let old = (0..presets.row_count())
+                .filter_map(|at| presets.row_data(at))
+                .find(|row| row.unreadable)
+                .expect("the unreadable tile");
+            assert_eq!(old.image.size().width, 0);
+            assert!(t.read(|s| !s.thumb_keys.contains_key(old.id.as_str())));
+        });
+    }
+
+    #[test]
+    fn a_deleted_preset_leaves_no_thumbnail() {
+        on_ui_thread(|| {
+            let t = open_with_idle_pictures();
+            let id = t.read(|s| s.id);
+            with_session(&t.host, |session| {
+                session.saved_presets = vec![("X".into(), test_host::solved_pattern())];
+            });
+            t.model().invoke_open_gallery();
+            // The built-in presets stand before the saved ones.
+            let tile = t
+                .model()
+                .get_preset_tiles()
+                .iter()
+                .find(|row| row.key.as_str() == "X")
+                .expect("the saved preset")
+                .id
+                .to_string();
+            let key = t.read(|s| s.thumb_keys[&tile]);
+            pictures::land(
+                &t.host,
+                id,
+                Picture::Tile {
+                    id: tile.clone(),
+                    key,
+                },
+                thumb(),
+            );
+            let held_before = t.read(|s| s.thumbs.len());
+            with_session(&t.host, |session| session.saved_presets.clear());
+            push(&t.host);
+            assert_eq!(t.read(|s| s.thumbs.len()), held_before - 1);
+            assert!(t.read(|s| s.thumbs.held(&tile, key).is_none()));
+        });
     }
 }

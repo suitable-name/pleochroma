@@ -1,74 +1,15 @@
 //! Small RGBA rasters for the wizard's canvases: the transmittance photo, the mask overlay, zone
-//! outlines, the render and the colour-difference heat map.
+//! outlines, the render and the color-difference heat map.
 //!
 //! Everything is plain `Vec<u8>`, so the logic is testable; the window turns a raster into a Slint
 //! image.
 
 use pleochroma_cut_core::rough_plan::photometry::{PixelMask, flag, linear_to_srgb};
 
-/// An RGBA8 picture, row-major, origin at the top left.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rgba {
-    /// Width in pixels.
-    pub width: usize,
-    /// Height in pixels.
-    pub height: usize,
-    /// Four bytes per pixel.
-    pub data: Vec<u8>,
-}
+/// The picture type is the Color Pattern pictures' own, shared with the browser.
+pub use pleochroma_editor::color_pattern::raster::Rgba;
 
-impl Rgba {
-    /// A picture filled with one colour.
-    #[must_use]
-    pub fn filled(width: usize, height: usize, colour: [u8; 4]) -> Self {
-        let mut data = Vec::with_capacity(width * height * 4);
-        for _ in 0..width * height {
-            data.extend_from_slice(&colour);
-        }
-        Self {
-            width,
-            height,
-            data,
-        }
-    }
-
-    /// The pixel at `(x, y)`.
-    #[must_use]
-    pub fn pixel(&self, x: usize, y: usize) -> [u8; 4] {
-        let i = (y * self.width + x) * 4;
-        [
-            self.data[i],
-            self.data[i + 1],
-            self.data[i + 2],
-            self.data[i + 3],
-        ]
-    }
-
-    /// Sets the pixel at `(x, y)`.
-    pub fn set(&mut self, x: usize, y: usize, colour: [u8; 4]) {
-        let i = (y * self.width + x) * 4;
-        self.data[i..i + 4].copy_from_slice(&colour);
-    }
-
-    /// Mixes `colour` into the pixel at `(x, y)` with weight `alpha` (0 to 1).
-    pub fn blend(&mut self, x: usize, y: usize, colour: [u8; 3], alpha: f32) {
-        let a = alpha.clamp(0.0, 1.0);
-        let i = (y * self.width + x) * 4;
-        for (channel, &source) in self.data[i..i + 3].iter_mut().zip(&colour) {
-            let mixed = f32::mul_add(f32::from(source), a, f32::from(*channel) * (1.0 - a));
-            *channel = to_byte(mixed.round().clamp(0.0, 255.0));
-        }
-        self.data[i + 3] = 255;
-    }
-
-    /// Whether the picture has no pixels.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.width == 0 || self.height == 0
-    }
-}
-
-/// The colour a linear value takes in a picture (sRGB encoding), 0 to 255.
+/// The color a linear value takes in a picture (sRGB encoding), 0 to 255.
 #[must_use]
 pub fn encode_linear(value: f32) -> u8 {
     if !value.is_finite() {
@@ -82,23 +23,13 @@ pub fn encode_linear(value: f32) -> u8 {
 }
 
 /// A whole-number pixel coordinate as an index: negative values become 0 and NaN maps to 0.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is clamped to >= 0 first; `as` saturates for huge values and maps NaN to 0"
-)]
-const fn to_index(v: f64) -> usize {
-    v.max(0.0) as usize
+fn to_index(v: f64) -> usize {
+    pleochroma::cast::f64_to_usize(v.max(0.0))
 }
 
-/// A rounded channel value as a byte; the cast saturates to 0..=255 and maps NaN to 0.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a saturating float-to-byte cast is the intent; callers pass values already near 0..=255"
-)]
-const fn to_byte(v: f32) -> u8 {
-    v as u8
+/// A rounded channel value as a byte; the conversion saturates to 0..=255 and maps NaN to 0.
+fn to_byte(v: f32) -> u8 {
+    pleochroma::cast::f32_to_u8(v)
 }
 
 /// A linear RGB picture (relative to the empty backlight) shown with exposure `gain`.
@@ -121,7 +52,7 @@ pub fn linear_image(values: &[[f32; 3]], width: usize, height: usize, gain: f32)
     image
 }
 
-/// The mask flags in the order they are drawn (the first match wins), with their colour and name.
+/// The mask flags in the order they are drawn (the first match wins), with their color and name.
 pub const FLAG_COLOURS: [(u8, [u8; 3], &str); 8] = [
     (flag::USER, [255, 0, 255], "Your brush"),
     (flag::HOLDER, [200, 60, 60], "Holder"),
@@ -133,7 +64,7 @@ pub const FLAG_COLOURS: [(u8, [u8; 3], &str); 8] = [
     (flag::OUTSIDE_OUTLINE, [90, 90, 90], "Outside the stone"),
 ];
 
-/// The overlay colour of a pixel's flags, or `None` for a clear pixel.
+/// The overlay color of a pixel's flags, or `None` for a clear pixel.
 #[must_use]
 pub fn flag_colour(bits: u8) -> Option<[u8; 3]> {
     FLAG_COLOURS
@@ -142,7 +73,7 @@ pub fn flag_colour(bits: u8) -> Option<[u8; 3]> {
         .map(|(_, colour, _)| *colour)
 }
 
-/// Tints every flagged pixel of `image` (same size as `mask`) with its flag colour.
+/// Tints every flagged pixel of `image` (same size as `mask`) with its flag color.
 pub fn mask_overlay(image: &mut Rgba, mask: &PixelMask, alpha: f32) {
     if image.width != mask.width() || image.height != mask.height() {
         return;
@@ -214,7 +145,7 @@ const HEAT_STOPS: [(f32, [f32; 3]); 6] = [
     (10.0, [220.0, 50.0, 40.0]),
 ];
 
-/// The heat-map colour of a CIEDE2000 difference: dark blue at 0, green near 4, yellow at 6, red
+/// The heat-map color of a CIEDE2000 difference: dark blue at 0, green near 4, yellow at 6, red
 /// from 10 up.
 #[must_use]
 pub fn heat_colour(delta_e: f32) -> [u8; 3] {
@@ -345,7 +276,7 @@ mod tests {
 
     #[test]
     fn mask_flags_get_their_colours_in_priority_order() {
-        let mut mask = PixelMask::new(3, 1);
+        let mut mask = PixelMask::new(3, 1).expect("a small mask");
         mask.set(0, 0, flag::SATURATED);
         mask.set(1, 0, flag::SATURATED | flag::USER);
         let mut image = Rgba::filled(3, 1, [10, 10, 10, 255]);

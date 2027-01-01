@@ -354,3 +354,52 @@ fn move_tier_relocates_its_own_note() {
     assert_eq!(design, after_set);
     assert_eq!(design.tier_note(1), Some("check meet here"));
 }
+
+/// The renumbering of the cheater offsets and of the notes is one function, so after an
+/// insert, a remove and a move (and every undo) both maps hold, at each position, the entry of
+/// the tier that stands there.
+#[test]
+fn cheater_offsets_and_notes_follow_their_tiers_through_every_renumbering_edit() {
+    let mut design = fresh_design();
+    for (position, name) in ["A", "B", "C", "D"].into_iter().enumerate() {
+        design
+            .tiers
+            .push(tier(name, 0.0, MeetConstraint::MeetExisting, &[]));
+        design
+            .cheater_offsets_deg
+            .insert(position, position as f64 + 1.0);
+        design.tier_notes.insert(position, format!("note {name}"));
+    }
+    let expected = |design: &crate::design::Design| {
+        for (position, tier) in design.tiers.iter().enumerate() {
+            let own = |name: &str| ["A", "B", "C", "D"].iter().position(|n| *n == name);
+            let (offset, note) = own(&tier.name).map_or((None, None), |i| {
+                (Some(i as f64 + 1.0), Some(format!("note {}", tier.name)))
+            });
+            assert_eq!(design.cheater_offset_deg(position), offset, "{}", tier.name);
+            assert_eq!(design.tier_note(position).map(str::to_owned), note);
+        }
+        assert_eq!(
+            design.cheater_offsets_deg.len(),
+            design.tiers.iter().filter(|t| t.name != "Z").count()
+        );
+        assert_eq!(design.tier_notes.len(), design.cheater_offsets_deg.len());
+    };
+    expected(&design);
+    let mut history = History::new();
+    for edit in [
+        Edit::AddTier {
+            index: 1,
+            tier: tier("Z", 0.0, MeetConstraint::MeetExisting, &[]),
+        },
+        Edit::MoveTier { from: 0, to: 4 },
+        Edit::MoveTier { from: 3, to: 1 },
+        Edit::RemoveTier { index: 2 },
+    ] {
+        history.apply(&mut design, edit).expect("the edit applies");
+        expected(&design);
+    }
+    while history.undo(&mut design).unwrap() {
+        expected(&design);
+    }
+}

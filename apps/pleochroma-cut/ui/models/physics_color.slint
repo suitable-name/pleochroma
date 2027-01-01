@@ -1,8 +1,10 @@
-// State and callbacks of the material editor's physics color mode (spec 7). Everything the
+// State and callbacks of the material editor's physics color mode. Everything the
 // dialog shows in physics mode is pushed from Rust (`gui::optics::physics_ui`), which owns the
 // recipe, the undo stack and the solver worker; this global is only the view's data.
 //
 // Kept apart from `ViewportModel`: rows, add options, treatments, swatches and picker callbacks.
+
+import { Theme } from "../theme.slint";
 
 // One element/end-member row of the recipe (an "offered" item that is in the recipe).
 export struct PhysicsRow {
@@ -10,7 +12,6 @@ export struct PhysicsRow {
     label: string,
     // "0.20 wt% Cr2O3" -- the effective amount with its unit.
     amount_text: string,
-    unit: string,
     // Absolute view: log-scale slider position 0..1, bounded by the host's `element_conc_max`.
     slider: float,
     // Strength + fractions view: this item's share of the recipe, 0..1.
@@ -99,13 +100,13 @@ export global PhysicscolorModel {
 
     // ---- mode ----
     // True while the dialog's color mode is Physics (false: Fantasy).
-    in-out property <bool> active: false;
+    in property <bool> active: false;
     // The dialog's physics state differs from what it opened with (mode or recipe): part of
     // the dialog's `is_dirty`, so a recipe edit gets the discard prompt.
     in property <bool> dirty: false;
-    // The full `colorMode` JSON the Save button hands to `ViewportModel.save_custom_material`
-    // ("" for a material that never had a recipe and is still fantasy).
-    in property <string> mode_json: "";
+    // Why the color cannot be saved (a number that is not finite, named by field); empty when
+    // it can. Save is disabled while it is set.
+    in property <string> mode_error: "";
 
     // ---- host ----
     in property <[string]> host_names: [];
@@ -127,6 +128,10 @@ export global PhysicscolorModel {
     // Reference path in mm, labelled "equivalent path"; defaults to 1.5 x the design's girdle.
     in-out property <float> reference_path_mm: 5.0;
     in property <string> path_hint: "";
+    // Set once from Rust (`PATH_RANGE_MM`).
+    in property <float> path_min_mm: 0.0;
+    in property <float> path_max_mm: 1.0;
+    in property <string> path_range_hint;
 
     // ---- growth chemistry (a host with a Fermi model: corundum) ----
     // The host has the model; the section is shown.
@@ -159,18 +164,18 @@ export global PhysicscolorModel {
     in property <float> total_slider: 0.0;
 
     // ---- swatches (D65 and 3200 K; unpolarised, o-ray, e-ray, beta-ray) ----
-    in property <color> d65_unpol: #ffffff;
-    in property <color> d65_o: #ffffff;
-    in property <color> d65_e: #ffffff;
-    in property <color> d65_beta: #ffffff;
-    in property <color> a_unpol: #ffffff;
-    in property <color> a_o: #ffffff;
-    in property <color> a_e: #ffffff;
-    in property <color> a_beta: #ffffff;
+    in property <color> d65_unpol: Theme.swatch-white;
+    in property <color> d65_o: Theme.swatch-white;
+    in property <color> d65_e: Theme.swatch-white;
+    in property <color> d65_beta: Theme.swatch-white;
+    in property <color> a_unpol: Theme.swatch-white;
+    in property <color> a_o: Theme.swatch-white;
+    in property <color> a_e: Theme.swatch-white;
+    in property <color> a_beta: Theme.swatch-white;
     in property <bool> has_beta: false;
     in property <bool> show_stone: false;
-    in property <color> stone_d65: #ffffff;
-    in property <color> stone_a: #ffffff;
+    in property <color> stone_d65: Theme.swatch-white;
+    in property <color> stone_a: Theme.swatch-white;
     in property <string> stone_text: "";
     in property <string> color_change_text: "";
 
@@ -181,14 +186,14 @@ export global PhysicscolorModel {
     in property <string> fluorescence_text: "";
     in property <string> quench_text: "";
     in property <bool> has_glow: false;
-    in property <color> glow365: #000000;
+    in property <color> glow365: Theme.swatch-black;
     in property <string> glow365_text: "";
-    in property <color> glow395: #000000;
+    in property <color> glow395: Theme.swatch-black;
     in property <string> glow395_text: "";
 
     // ---- picked color / solver ----
     in property <bool> has_target: false;
-    in property <color> target_color: #ffffff;
+    in property <color> target_color: Theme.swatch-white;
     // "dE 0.8 from your pick (D65)" and, when not reachable, "closest reachable shown".
     in property <string> match_text: "";
     // dE above 2.0: shown in the warning color.
@@ -219,6 +224,9 @@ export global PhysicscolorModel {
     // ---- prefill: a host choice (or a garnet's end-member mix) proposes optics ----
     // The dialog copies these into its own fields whenever `prefill_serial` changes.
     in property <int> prefill_serial: 0;
+    // Another mix of end members proposes `prefill_ri` and `prefill_sg` only: the dialog copies
+    // these two when `mix_serial` changes.
+    in property <int> mix_serial: 0;
     in property <float> prefill_ri: 0.0;
     in property <float> prefill_dispersion: 0.0;
     in property <float> prefill_birefringence: 0.0;
@@ -226,6 +234,17 @@ export global PhysicscolorModel {
     in property <int> prefill_crystal_system_idx: 0;
     in property <int> prefill_optical_character_idx: 0;
     in property <float> prefill_biaxial_delta: 0.0;
+    in-out property <[float]> draft_values: [];
+    in-out property <[int]> draft_choices: [];
+    in-out property <[string]> draft_coefficients: [];
+    in-out property <[float]> draft_dispersion_left_at: [];
+    in-out property <[float]> draft_axes_left_at: [];
+    in property <int> restore_serial: 0;
+    in property <[float]> restored_values: [];
+    in property <[int]> restored_choices: [];
+    in property <[string]> restored_coefficients: [];
+    in property <[float]> restored_dispersion_left_at: [];
+    in property <[float]> restored_axes_left_at: [];
     // The host fixes crystal system / optical character: the dialog greys those combos.
     in property <bool> optics_locked: false;
 
@@ -235,14 +254,20 @@ export global PhysicscolorModel {
     in property <int> fantasy_serial: 0;
     in property <int> fantasy_idx: 9;
 
+    // The Keep swatch: drawn while the dialog holds a color that no swatch stands for.
+    in property <bool> keep_offered: false;
+    in property <string> keep_hint: "";
+
     // ---- top-level color and physics recipe disagree ----
     // Non-empty while the "keep physics recipe / use edited color" question is open; the
     // value is the material's name.
-    in-out property <string> color_conflict_name: "";
+    in property <string> color_conflict_name: "";
 
     // ---- callbacks to Rust ----
     // The dialog was (re)created: rebuild every piece of physics state from the selected material.
     callback dialog_opened();
+    // The dialog closed, by any button: a running search ends.
+    callback dialog_closed();
     // Fantasy <-> Physics. Takes the fantasy preset index the dialog currently has selected and
     // returns the preset index the dialog should now select (a seeded fantasy color is "Custom").
     callback set_mode(bool, int) -> int;
@@ -280,11 +305,8 @@ export global PhysicscolorModel {
     callback stop_solve();
     // Make recipe `index` of `found` the recipe (one undo step).
     callback choose_found(int);
-    // The fantasy picker's result: fits the three legacy bands on a thread; the preset to select
-    // arrives through `fantasy_idx` / `fantasy_serial`.
-    callback fantasy_pick(color);
-    // The L*C*h editor's "Apply colour" in this dialog: the solved colour's nearest legacy triple
-    // (red, green, blue absorption) becomes the fantasy colour, like a finished `fantasy_pick`.
+    // The L*C*h editor's "Apply Color" in this dialog: the solved color's nearest legacy triple
+    // (red, green, blue absorption) becomes the fantasy color.
     // The seven-band rows are held by Rust (`gui::optics::dialog_color`) until Save.
     callback fixed_color_picked(float, float, float);
     callback update_data();
@@ -296,9 +318,12 @@ export global PhysicscolorModel {
     // one to select. With the physics editor hidden, this replaces a physics recipe's color with
     // that fixed color (the recipe stays saved); otherwise it returns the index unchanged.
     callback color_preset_chosen(int) -> int;
-    // Answer to the color-conflict question: true keeps the physics recipe.
+    // Answer to the color-conflict question: true keeps the physics recipe, false uses the
+    // edited color. The question has no dismissal: the pending recipe stays until answered.
     callback color_conflict_resolved(bool);
     // Pure helpers for the color picker's hex field.
     pure callback format_hex(color) -> string;
     pure callback parse_hex(string, color) -> color;
+    // The typed hex text: 0 valid, 1 incomplete (digits so far), 2 invalid.
+    pure callback hex_state(string) -> int;
 }

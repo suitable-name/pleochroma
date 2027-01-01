@@ -4,6 +4,7 @@ import { Theme } from "../theme.slint";
 import { CompareModel } from "../models/compare.slint";
 import { CompareView } from "compare_view.slint";
 import { ActionButton } from "chip_toggle.slint";
+import { TipBox } from "tip_box.slint";
 
 export component OptimizerComparePane inherits Rectangle {
     background: Theme.bg-darkest;
@@ -12,12 +13,14 @@ export component OptimizerComparePane inherits Rectangle {
     init => { pane_keys.focus(); }
     // A stacked editor can leave very little viewport height. Explicit content bounds
     // keep the window minimum unchanged while all controls remain scrollable.
-    ScrollView {
+    comparison_scroll := ScrollView {
         width: root.width;
         height: root.height;
+        // A plain Rectangle does not contribute to ScrollView's inferred content height.
+        content-height: max(root.height, 440px);
         Rectangle {
             width: max(1px, root.width - 16px);
-            height: max(root.height, 440px);
+            height: comparison_scroll.content-height;
             pane_keys := FocusScope {
                 key-pressed(event) => {
                     if event.text == Key.Escape {
@@ -40,39 +43,43 @@ export component OptimizerComparePane inherits Rectangle {
                             vertical-alignment: center;
                         }
                         ActionButton {
-                            width: 78px;
+                            width: max(78px, self.natural_width);
                             height: 28px;
                             text: "Close";
                             hint: "Return to the main editor renderer. The selected candidate stays pending.";
                             clicked => { CompareModel.close(); }
                         }
                     }
-                    if CompareModel.reference_available: ComboBox {
+                    if CompareModel.reference_available: reference_tip := TipBox {
                         width: min(300px, root.width - 40px);
-                        model: CompareModel.reference_options;
-                        current-index <=> CompareModel.reference_index;
-                        accessible-label: "Compare Against";
-                        selected => { CompareModel.reference_changed(self.current-index); }
+                        hint: "Choose the stone the candidate is compared with: the design as it is, or as it was before the last Retarget.";
+                        ComboBox {
+                            model: CompareModel.reference_options;
+                            current-index <=> CompareModel.reference_index;
+                            accessible-label: "Compare Against";
+                            accessible-description: reference_tip.said;
+                            selected => { CompareModel.reference_changed(self.current-index); }
+                        }
                     }
                     CompareView {
                         vertical-stretch: 1;
-                        show_split: true;
-                        show_metrics: true;
                     }
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: end;
                         ActionButton {
-                            width: 100px;
+                            width: max(100px, self.natural_width);
                             height: 30px;
                             text: "Discard Preview";
                             hint: "Close the comparison and show the current design. The candidate stays available.";
                             clicked => { CompareModel.discard(); }
                         }
                         ActionButton {
-                            width: 150px;
+                            width: max(150px, self.natural_width);
                             height: 30px;
                             text: "Apply This Candidate";
+                            hint: "Apply this candidate to the design as one undo step.";
+                            reason: CompareModel.keep_problem;
                             enabled: CompareModel.can_keep;
                             fill: Theme.accent-cyan;
                             hover_fill: Theme.accent-cyan-hover;

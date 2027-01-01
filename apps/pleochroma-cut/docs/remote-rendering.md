@@ -5,101 +5,87 @@ configured remote, and how denoising and the TLS connection are handled across t
 handoff. For everything else see [the README](../README.md); for the
 `RemoteEndpoint` configuration itself see [settings.md](settings.md).
 
-## Protocol 47: Update the Whole Fleet Together
+## Update the Whole Fleet Together
 
-The current protocol is **47**. It adds batch credits: a worker grants each connection a number
-of preview pictures it may have outstanding and returns each picture as soon as it is done.
-Protocol 46 added the remote-administration roles, the shader warm-up
-progress a worker reports while it prepares, the RI range request that lets the Compute
-RI Ranges batch run on a worker, and the pattern-score request that lets a worker rate the
-finalists of Design Paths (the figures by region and the tilt profile of a stone already
-solved; the search itself stays on the app's computer); earlier versions appended the Stone Pose to the scene (44,
-see below), the camera pan (43), the HDR map turn and the stone estimator (42), Tray
-Reflection (41) and Stone Shadow (40).
-Each worker computes its own map; map bytes never cross the wire. A live viewport request gets a Preview
-map, and everything else (exports, jobs, final images, batches and the passes of an adaptive
-export) gets a Final map. The beam-tile request (protocol 38) lets a worker
-render whole tiles of a beam-traced stone (the beams and the samples that finish them) and
-sends the finished tiles back. Every remote render, with beam tracing off as well, refuses a peer on
-another protocol version during the handshake. Update the app, every coordinator and
-every worker together, and restart the workers; a worker is never mixed with an app of
-another version. Beam tiles render on the workers with their own CPU and GPU engines, and the
-tile order and a failed worker's tiles are reassigned deterministically. A beam picture from
-a worker equals the local one on the same platform; across platforms (a Windows app and a
-Linux worker) it can differ by rounding, within the renderer's usual tolerance.
+The current protocol is **53**. The handshake refuses a peer that speaks another one. Update the
+app, every coordinator and every worker together, and restart the workers.
+
+What the protocol carries:
+
+- Batch credits for preview pictures: a worker or coordinator grants each connection a number of
+  pictures it may have outstanding, and returns each one as soon as it is done. A coordinator
+  spreads the pictures over its joined computers and its own render lane.
+- The color zones of a zoned material, sent before each render, tilt-curves, RI-range and
+  pattern-score request.
+- A family tag byte at the start of a single reply, so that a leftover stream event is never read
+  as a failed analysis.
+- The name of the figure model in a tilt-curves or pattern-score request, which a computer with
+  another model refuses before it traces anything.
+- The roles for remote administration.
+- The progress of the shader warm-up.
+- The RI-range request, which lets the Compute RI Ranges batch run on a worker.
+- The pattern-score request, which lets a worker rate the finalists of Design Paths (the figures
+  by region and the tilt profile of a stone already solved). The search of Design Paths stays on
+  the app's computer.
+- In the scene: the Stone Pose, the camera pan, the turn of the HDR map, the estimator, Tray
+  Reflection and Stone Shadow.
+
+Each worker computes its own shadow map; map bytes never cross the wire. A live view request gets
+a Preview map, and everything else (exports, jobs, final images, batches and the passes of an
+adaptive export) gets a Final map.
 
 The estimator travels in the scene. The viewer's choice, exit collection in the app, is
 written into every scene, and a worker traces with it, never with its own process default. A
-frame that is split between the viewer and workers therefore runs one estimator. A scene
-written before the field reads as the classic estimator (branching), which is what it was
-rendered with. Where exit collection does not apply (an HDR map, Daylight + Sun, a stone with
+frame that is split between the viewer and workers therefore runs one estimator. A scene without the field reads as the classic estimator (branching). Where exit collection does not apply (an HDR map, Daylight + Sun, a stone with
 tools, a rough or ground surface, Tray Reflection) a frame falls back to the classic estimator
 on every engine alike.
 
 The camera pan travels in the scene too (`SceneState::camera_pan`, `[x, y]` in image
 half-heights, x right and y up in the picture's axes after the roll): where the stone sits in
 the picture. Every scene the viewer sends carries the live view's pan (the live view, exports,
-tilt videos and jobs); catalogue thumbnails and tilt curves send `[0.0, 0.0]`. A worker refuses
-a pan with a component that is not a number or lies beyond +/-4 (`MAX_CAMERA_PAN`). A scene
-written before the field (an older job file) reads as centred. A pan is camera motion: it
+tilt videos and jobs); library preview images and tilt curves send `[0.0, 0.0]`. A worker refuses
+a pan with a component that is not a number or lies beyond +/-4 (`MAX_CAMERA_PAN`). A scene without the field reads as centered. A pan is camera motion: it
 cancels the live remote epoch like an orbit or a roll, so samples of two framings are never
 summed.
 
 The Stone Pose travels in the scene as well (`SceneState::stone_pose`, `[tilt, turn, spin]`
-in degrees; the key is left out of the JSON when it is `[0, 0, 0]`, and a scene written before
-the field reads as an unposed stone). Every scene the viewer sends carries the pose shown in
-the viewport, on either tab (the live view, exports and jobs); tilt requests, catalogue thumbnails and
+in degrees; the key is left out of the JSON when it is `[0, 0, 0]`, and a scene without the key
+reads as an unposed stone). Every scene the viewer sends carries the pose shown in
+the live view, on either tab (the live view, exports and jobs); tilt requests, library preview images and
 metrics send the stone as designed. A worker refuses a component that is not a number ("stone
 pose must be finite"), limits tilt to 0 to 180 degrees and wraps turn and spin into 0 to 360,
 then turns the stone's facets, tools, crystal axis, color zones and inclusions once per
 request, so a frame split between the viewer and workers shows one pose. A worker builds
 the Stone Shadow's map itself, for the posed stone.
 
-Beam tracing is retired and is an optional build feature (`beam`, for example `cargo build -p
-pleochroma-worker --features beam`). Only builds with the feature send or render beam tiles.
-The wire definition (`BeamTileRequest`, `StreamEvent::BeamTiles`) is in every build, so beam
-and standard builds of protocol 47 pair at the handshake. A worker or coordinator built
-without the feature answers every `BeamTileRequest` with `StreamEvent::Error` (code
-`UNSUPPORTED_REQUEST`, 5) and keeps the connection; a standard coordinator does not forward
-beam tiles. A beam build of the app treats that error like a lost worker: the tiles move to
-another engine (this computer or the next worker) with the note "The remote worker stopped
-(...)", and under Remote Only, with no engine left, the export fails with "The remote worker
-failed".
-Adaptive sampling is an optional build feature (`adaptive-sampling`, included by `beam`). The
+Adaptive sampling is an optional build feature (`adaptive-sampling`). The
 wire definition of its live pass (`LivePassRequest`, `StreamEvent::LivePass`) is in every build.
 A worker or coordinator built without the feature answers every `LivePassRequest` with
 `StreamEvent::Error` (code `UNSUPPORTED_REQUEST`, 5) and keeps the connection; a standard
 coordinator does not forward live passes. A viewer with the feature maps that error to a refusal:
 under Local + Remote the tiles are traced on this computer, and under Remote Only the export
-fails with "The remote worker failed". A standard build of the app never sends a live pass.
+fails with "The coordinator failed". A standard build of the app never sends a live pass.
 
-Beam renders use the Full Data transfer (as Adaptive Sampling does), never Final Picture Only.
-Each request is one `BeamTileRequest` of at most `MAX_BEAM_TILE_PIXELS` (4 Mi) pixels; the app
-splits larger tile sets. With no worker configured, or for kept beams ("Keep Beams for
-Re-Renders") and tilt frames whose beams are kept, the render runs on this computer and says so
-("Beam tracing renders on this computer", "Keeping the beams renders on this computer."). A worker
-that fails mid-render has its tiles redrawn by the others, and the closing note says so; under
-Remote Only with no worker left the render fails with "The remote worker failed".
 
 ## One Remote Endpoint
 
 The scene carries `SceneState::engine` (`EngineSpec`), and the backdrop is a lit tray.
-The live viewport, exports,
+The live view, exports,
 tilt videos, persistent previews and frozen jobs send their selected renderer. In a
 Ray-Traced request, sample indices are fixed AA tap indices and a range must fit the
 selected tap count. The worker uses the shared CPU chain or the small GPU kernel,
 with CPU fallback, and display-only images bypass denoising. A missing engine in
-scene JSON defaults to Path-Traced; an older wire peer is refused by the handshake.
+scene JSON defaults to Path-Traced; a peer on another protocol is refused by the handshake.
 
 The viewer talks to exactly **one** remote, `AppSettings::remote`: a coordinator
 (`pleochroma-worker serve`, which spreads work over the workers that `join` it and
-renders itself only with `--render` — with `--render` and no joined workers it
-behaves exactly like the single worker of earlier versions).
+renders itself only with `--render` — with `--render` and no joined workers it renders
+everything itself).
 Every feature -- live view, still export, tilt video, batch preview, batch tilt,
 library browse and mirror -- uses that endpoint; there is no worker list and no
-viewer-side load balancing. A settings file from before this change migrates on load:
-the first entry of its old `remote_workers` list becomes the endpoint (it was the only
-one any feature used) and the dropped entries are logged. "Served by" names a
+viewer-side load balancing. A settings file with a `remote_workers` list and no `remote`
+is read this way: its first entry becomes the endpoint, the others are dropped, and a notice
+at the start of the app names them. "Served by" names a
 coordinator as `coordinator (N workers)`; a mid-connection `CAPABILITY_CHANGED` (a
 worker joined or left) updates both that label and the persistent connection's cached
 capability. A coordinator that loses every lane ends a stream with the
@@ -129,9 +115,11 @@ other remote failure below.
   corrupts the export. Every current coordinator implements Final Picture Only (with
   or without joined workers). `UNSUPPORTED_REQUEST` (a remote that does not) falls back
   to full data with one note and is remembered for that remote until it is re-saved;
-  any other failure falls back to full data under Local + Remote and fails the image
-  under Remote Only.
-- **Final Picture**, live view (the remote's "Live Transfer", shown in the Render & Output tab and set in the Remote dialog): the settled
+  any other failure falls back to full data for that image under Local + Remote (a video
+  asks again with its next frame, until a second failure); under Remote Only the picture is
+  asked for again, up to 5 times in a row with pauses of 15, 30 and 60 seconds, before the
+  image fails.
+- **Final Picture**, live view (the remote's "Live Transfer", shown in the Render tab and set in the Remote Coordinator dialog): the settled
   epoch sends one `RenderRequest` with `TransferMode::DisplayOnly` over the whole
   budget; the remote streams finished, denoised 8-bit `DISPLAY_FRAME`s, which the viewer
   decodes and shows as they are (no local denoise or tonemap). The coordinator makes
@@ -166,8 +154,8 @@ configured, the app hands off (`poll::POSE_SETTLE_DEBOUNCE`):
    displayed image is `(local sum + remote sum + in-flight chunk) / (their
    counts)`, denoised once. The epoch is complete once the combined count
    reaches **Target Samples** -- the single global target; there is no separate
-   remote sample budget. **Remote Only** pauses local tracing and lets the
-   remote lane trace the whole epoch. With no local tracer sharing the epoch,
+   remote sample budget. **Remote Only** pauses local tracing once the
+   coordinator has answered and lets the remote lane trace the whole epoch. With no local tracer sharing the epoch,
    each completed chunk doubles the next one's duration, up to 30 s when the
    remote streams its progress (Progressive) or 8 s under Full Data When
    Finished, whose picture changes only when a chunk ends. The worker idles
@@ -178,26 +166,29 @@ configured, the app hands off (`poll::POSE_SETTLE_DEBOUNCE`):
    goes back to the local tracer (or, in Remote Only, is retried remotely).
    After two failures in a row the lane stops for that epoch with one status
    note -- Local + Remote finishes the image locally; Remote Only falls back to
-   local rendering as before. The next settle tries the worker again.
+   local rendering as before. The coordinator is asked again at a settle after a
+   pause of 5 seconds, which doubles up to 60 seconds with each further failure
+   and ends when it delivers.
 4. If the user resumes dragging the camera mid-epoch, the symmetric thing
    happens: a `CANCEL` is sent for the in-flight chunk, the epoch (remote sums
    included) is released, and local previewing resumes from a clean buffer. A
-   hidden viewport only pauses the lane between chunks; it resumes when the
-   viewport is visible again.
+   hidden live view only pauses the lane between chunks; it resumes when the
+   live view is visible again.
    Any other release -- a scene or settings change while settled, a
    Live Compute change -- re-dispatches a fresh epoch on its own once the
    scene has been stable for 600ms (`poll::SETTLE_DEBOUNCE`, the edit-burst
    debounce, distinct from the 250ms pose settle above), without waiting for a drag
-   (never for a scene whose remote lane already gave up). Each epoch is
+   (never for a scene that was refused or given up). Each epoch is
    stamped with the scene generation it was dispatched for; the render loop
    releases an epoch whose scene no longer matches the one it traces, so a
    change racing the dispatch can never mix two scenes into one image.
-5. **HDR environments render remotely only on an HDR-capable remote.** A
+5. **HDR maps render remotely only on an HDR-capable remote.** A
    loaded map travels by content hash (`SceneEnvironment::Hdr`); a remote whose
    `RenderCapability::hdr` is set asks for the bytes once (`NEED_ASSET`, answered
    from `bridge::remote::hdr_asset`) and decodes them with the viewer's own
-   builder, so its samples are lit identically. A map with no source file, or
-   one over the protocol's 256 MiB asset limit, is never sent, and a remote
+   builder, so its samples are lit identically. A map with no source file is
+   never sent (a file over the protocol's 256 MiB asset limit is refused when
+   it is loaded), and a remote
    without HDR support never gets an HDR scene: the live view then renders
    locally (one status note), exactly like exports do -- see
    `bridge::remote::guard`, the one rule every remote path asks.
@@ -232,19 +223,24 @@ compressed delta sums bit-identically to the raw one.
 **The mutual-TLS connection is owned by one thread for its whole lifetime.**
 TLS record state isn't safely readable and writable from two threads
 concurrently the way a plaintext socket split would be, so
-`bridge::remote::remote_render` alternates, on one thread, between a short
-timeout-bounded read attempt and a non-blocking check of an inbound command
-channel — mirroring `pleochroma-worker`'s own emitter design — so a `CANCEL` can be
-written promptly without a second thread ever touching the same connection.
+in `bridge::remote::remote_render` one thread sleeps until data arrives or a
+command comes, whichever is first — mirroring `pleochroma-worker`'s own emitter
+design — so a `CANCEL` is written at once. A small second thread only looks
+whether data has arrived and never reads it.
+The thread reads what has arrived, keeps an unfinished picture, and looks at its
+commands between two pieces, so a cancel is written also while a large picture is
+on its way.
 
 ### Timeouts and Liveness
 
 Every blocking step has a deadline, so a worker that stops responding — a
 crash mid-render, a NAT entry expiring, a laptop sleeping — is reported as a
-failure rather than leaving the viewport frozen on a partial image forever.
-Connect, handshake and every write are each bounded; on top of that, a
+failure rather than leaving the live view frozen on a partial image forever.
+The name lookup, the connect, the handshake and every write are each bounded; on
+top of that, a
 **liveness deadline** watches for a request going too long without a single
 event (`FRAME`/`PREVIEW`/`PROGRESS`/`DONE`/`ERROR`) at all.
+A picture must arrive within 30 seconds plus its size at 256 KiB per second.
 
 That liveness deadline is two-tiered, not one flat value:
 

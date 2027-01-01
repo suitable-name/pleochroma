@@ -1,0 +1,142 @@
+// The material effects of the Stone tab: four folding cards that sum up their values. Which are
+// open is remembered (`ParametersModel.stone_folds`).
+
+import { Theme } from "../../../theme.slint";
+import { SettingsModel } from "../../../models/settings.slint";
+import { ViewportModel } from "../../../models/viewport.slint";
+import { ParametersModel } from "../../../models/parameters.slint";
+import { RenderEffectsModel } from "../../../models/render_effects.slint";
+import { SolidPreviewModel } from "../../../models/solid_preview.slint";
+import { CrystalAxisSection } from "../../settings_dialog/crystal_axis_section.slint";
+import { KitFoldCard, KitIcons, KitSection } from "../../kit/kit.slint";
+import { StoneChip, StoneSlider, StoneSwitchRow } from "../../kit/stone.slint";
+import { InclusionsSection } from "../inclusions_section.slint";
+import { StructureSection } from "../structure_section.slint";
+import { EdgesSection } from "../edges_section.slint";
+
+export component MaterialEffects inherits VerticalLayout {
+    // Whether the values on show are a library design's, or a render job view's: neither is saved.
+    in property <bool> library_shown;
+    in property <bool> job_shown;
+    // A Ray-Traced view is showing: it draws neither Inclusions nor Play-of-Color, and the groups
+    // say so.
+    property <bool> ray_traced: SolidPreviewModel.ray_selected;
+    // Which effect cards are open (mirrors `ParametersModel.stone_folds`, read when created).
+    property <bool> fold_axis: false;
+    property <bool> fold_edges: false;
+    property <bool> fold_clarity: false;
+    property <bool> fold_structure: false;
+    // The closing sentence of the effect hints: where the value lives.
+    property <string> saved_note: ViewportModel.effects_note;
+
+    pure function bit_set(mask: int, bit: int) -> bool {
+        return Math.mod(Math.floor(mask / bit), 2) == 1;
+    }
+
+    // The summaries of the folding effect cards.
+    property <string> axis_summary: !SettingsModel.c_axis_override_available
+        ? "Isotropic: no axis"
+        : (SettingsModel.c_axis_override_enabled
+            ? "Set for this stone · tilt " + Math.round(SettingsModel.c_axis_tilt_deg) + "°"
+            : "As material");
+    property <string> edges_summary: (SettingsModel.girdle_frosted ? "Frosted" : "Polished") + " · "
+        + (SettingsModel.edge_rounding_radius > 0.0 ? "rounded" : (RenderEffectsModel.edge_width > 0.0 ? "worn" : "sharp"));
+    property <string> clarity_summary: (SettingsModel.inclusion_sigma_s <= 0.0 ? "No haze" : "Haze " + Math.round(SettingsModel.inclusion_sigma_s * 100.0) / 100.0)
+        + " · " + (RenderEffectsModel.inclusion_preset == "" ? "silk: none" : RenderEffectsModel.inclusion_preset);
+    property <string> structure_summary: RenderEffectsModel.structure_available
+        ? (RenderEffectsModel.structure_on ? "On" : "Off")
+        : "Part of the material";
+
+    init => {
+        root.fold_axis = root.bit_set(ParametersModel.stone_folds, 1);
+        root.fold_edges = root.bit_set(ParametersModel.stone_folds, 2);
+        root.fold_clarity = root.bit_set(ParametersModel.stone_folds, 4);
+        root.fold_structure = root.bit_set(ParametersModel.stone_folds, 8);
+    }
+
+    spacing: 8px;
+
+    KitSection {
+        label: "MATERIAL EFFECTS";
+        Rectangle { horizontal-stretch: 1; }
+        if root.library_shown || root.job_shown: VerticalLayout {
+            alignment: center;
+            StoneChip {
+                height: 18px;
+                text: "Not saved";
+                ink: Theme.accent-amber;
+                fill: Theme.surface-warning;
+                hint: root.job_shown ? "These effects change the picture only. Update Job from This View puts them into the job." : "These effects are for looking only. They start from the defaults for every library design and are lost when you open another design. Open the design for editing to save effects with it.";
+            }
+        }
+    }
+
+    // Crystal Axis Orientation (off, "As Material", by default; isotropic: nothing to turn).
+    KitFoldCard {
+        icon: KitIcons.axis;
+        label: "Crystal Axis";
+        summary: root.axis_summary;
+        open <=> root.fold_axis;
+        toggled(o) => { ParametersModel.stone_fold_set(1, o); }
+        CrystalAxisSection { }
+    }
+
+    // Frosted girdle, edge rounding and abraded edges.
+    KitFoldCard {
+        icon: KitIcons.edge;
+        label: "Girdle & Edges";
+        summary: root.edges_summary;
+        open <=> root.fold_edges;
+        toggled(o) => { ParametersModel.stone_fold_set(2, o); }
+        StoneSwitchRow {
+            label: "Frosted Girdle";
+            hint: "Frosted Girdle: draw the girdle band ground (matt) instead of polished." + root.saved_note;
+            on: SettingsModel.girdle_frosted;
+            toggled => {
+                SettingsModel.girdle_frosted = !SettingsModel.girdle_frosted;
+                SettingsModel.girdle_frosted_changed(SettingsModel.girdle_frosted);
+            }
+        }
+        StoneSlider {
+            label: "Edge Rounding";
+            hint: "Edge Rounding: soften the edges between facets from perfectly\nsharp toward a faint rounded glint, as on a real polished stone." + root.saved_note;
+            value_text: SettingsModel.edge_rounding_radius <= 0.0 ? "Off" : Math.round(SettingsModel.edge_rounding_radius * 1000.0) / 1000.0 + "";
+            minimum: 0.0;
+            maximum: 0.03;
+            step: 0.0003;
+            value <=> SettingsModel.edge_rounding_radius;
+            moved(val) => { SettingsModel.edge_rounding_changed(val); }
+        }
+        EdgesSection { saved_note: root.saved_note; ray_traced: root.ray_traced; }
+    }
+
+    // Clarity: the haze and the inclusions. The slider drags a position (0-1) and the
+    // coefficient is 2 * position^2 (`render_setup::inclusion_scale`): finer at the clean end.
+    KitFoldCard {
+        icon: KitIcons.sparkle;
+        label: "Clarity";
+        summary: root.clarity_summary;
+        open <=> root.fold_clarity;
+        toggled(o) => { ParametersModel.stone_fold_set(4, o); }
+        StoneSlider {
+            label: "Inclusion Haze";
+            hint: "Inclusion Haze: a milky veil inside the stone, from 0 (clean) to\n2 (milky), as tiny inclusions scatter the light. The slider is\nfiner at the clean end: a quarter of the way is a light silk." + root.saved_note;
+            value_text: SettingsModel.inclusion_sigma_s <= 0.0 ? "Off" : Math.round(SettingsModel.inclusion_sigma_s * 100.0) / 100.0 + "";
+            minimum: 0.0;
+            maximum: 1.0;
+            value <=> SettingsModel.inclusion_position;
+            moved(val) => { SettingsModel.stone_inclusion_edited(val); }
+        }
+        InclusionsSection { saved_note: root.saved_note; ray_traced: root.ray_traced; }
+    }
+
+    // Play-of-Color (Schiller): only for a material that has it.
+    if RenderEffectsModel.structure_available || RenderEffectsModel.structure_own: KitFoldCard {
+        icon: KitIcons.layers;
+        label: RenderEffectsModel.structure_available ? RenderEffectsModel.structure_title : "Play-of-Color";
+        summary: root.structure_summary;
+        open <=> root.fold_structure;
+        toggled(o) => { ParametersModel.stone_fold_set(8, o); }
+        StructureSection { saved_note: root.saved_note; ray_traced: root.ray_traced; }
+    }
+}

@@ -7,21 +7,17 @@ use super::{
         NUM_CHANNELS,
         absorption::channel_absorption_alphas,
         camera::Camera,
-        color::cie_1931_cmf,
-        environment::{
-            EnvironmentSource, LightingPreset, environment_nee_pdf, sample_environment_for_nee,
-        },
+        environment::LightingPreset,
         refraction::RayMaterialContext,
         sampling::{DISTANCE_SAMPLE_STREAM, hash_u32},
-        transport::trace_spectral_ray,
+        transport::{TraceRay, trace_spectral_ray},
     },
-    balance_heuristic, henyey_greenstein_phase, maybe_scatter_or_extinguish,
-    sample_henyey_greenstein_direction,
+    FrostedBounce, HazeScatterParams, balance_heuristic, henyey_greenstein_phase,
+    maybe_scatter_or_extinguish, sample_henyey_greenstein_direction,
 };
 use crate::{
     geometry::cuts::StandardGemCuts,
     optics::{materials::GemMaterial, polarization::StokesVector},
-    renderer::env_map::{EnvironmentMap, rgb_to_spectral_radiance},
 };
 use glam::Vec3;
 
@@ -36,11 +32,8 @@ fn hg_phase_integrates_to_one_over_the_sphere() {
         let mut integral = 0.0f64;
         for i in 0..steps {
             let mu = f64::mul_add(f64::from(i) + 0.5, dmu, -1.0);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "mu is within -1..=1; the phase function takes an f32 cosine"
-            )]
-            let mu_f32 = mu as f32;
+            // mu is within -1..=1; the phase function takes an f32 cosine.
+            let mu_f32 = crate::cast::f64_to_f32(mu);
             integral = f64::mul_add(f64::from(henyey_greenstein_phase(mu_f32, g)), dmu, integral);
         }
         integral *= 2.0 * std::f64::consts::PI;
@@ -100,16 +93,13 @@ fn hg_sampling_mean_cos_theta_converges_to_g() {
         let trials = 400_000u32;
         let mut sum = 0.0f64;
         for i in 0..trials {
-            let u1 = (hash_u32(i ^ 0x1111_1111) as f32) / 4_294_967_295.0;
-            let u2 = (hash_u32(i ^ 0x2222_2222) as f32) / 4_294_967_295.0;
+            let u1 = crate::optics::raytracer::unit_from_u32(hash_u32(i ^ 0x1111_1111));
+            let u2 = crate::optics::raytracer::unit_from_u32(hash_u32(i ^ 0x2222_2222));
             let dir = sample_henyey_greenstein_direction(u1, u2, g, forward);
             sum += f64::from(dir.dot(forward));
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the mean cosine is within -1..=1; the test compares it in f32 like the sampler"
-        )]
-        let mean = (sum / f64::from(trials)) as f32;
+        // The mean cosine is within -1..=1; the test compares it in f32 like the sampler.
+        let mean = crate::cast::f64_to_f32(sum / f64::from(trials));
         assert!(
             (mean - g).abs() < 0.01,
             "mean cos_theta for g={g} should converge to g itself, got {mean} over {trials} trials"
@@ -124,8 +114,8 @@ fn hg_sampling_always_produces_finite_unit_directions() {
     let forward = Vec3::new(-0.3, 0.1, 0.94).normalize();
     for g in [-0.999f32, -0.5, -1e-3, 0.0, 1e-3, 0.5, 0.999] {
         for i in 0..2000u32 {
-            let u1 = (hash_u32(i ^ 0x3333_3333) as f32) / 4_294_967_295.0;
-            let u2 = (hash_u32(i ^ 0x4444_4444) as f32) / 4_294_967_295.0;
+            let u1 = crate::optics::raytracer::unit_from_u32(hash_u32(i ^ 0x3333_3333));
+            let u2 = crate::optics::raytracer::unit_from_u32(hash_u32(i ^ 0x4444_4444));
             let dir = sample_henyey_greenstein_direction(u1, u2, g, forward);
             assert!(
                 dir.is_finite(),
@@ -160,7 +150,7 @@ fn default_off_scattering_is_bit_identical_regardless_of_g() {
         material_default.scattering_sigma_s <= 0.0,
         "test premise: Ruby's own built-in scattering_sigma_s must be 0.0"
     );
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let env = || LightingPreset::Daylight.studio(1.0, 0.4, 0.35);
 
     for g in [-0.6f32, 0.0, 0.4, 0.95] {
@@ -171,27 +161,16 @@ fn default_off_scattering_is_bit_identical_regardless_of_g() {
                 for s in 0..4u32 {
                     let pixel_id = u32::try_from(iy * 6 + ix).expect("the pixel index fits u32");
                     let seed = hash_u32(pixel_id ^ hash_u32(s ^ 0x1357_9BDF));
-                    let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
-                    let a = trace_spectral_ray(
-                        ray,
-                        &planes,
-                        &material_default,
-                        10,
-                        env(),
-                        seed,
+                    let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+                    let trace_ray = TraceRay {
+                        initial_ray: ray,
+                        max_bounces: 10,
+                        environment: env(),
+                        rng_seed: seed,
                         hero_rand,
-                        None,
-                    );
-                    let b = trace_spectral_ray(
-                        ray,
-                        &planes,
-                        &material_explicit_zero,
-                        10,
-                        env(),
-                        seed,
-                        hero_rand,
-                        None,
-                    );
+                    };
+                    let a = trace_spectral_ray(trace_ray, &planes, &material_default, None);
+                    let b = trace_spectral_ray(trace_ray, &planes, &material_explicit_zero, None);
                     assert_eq!(
                         a.to_array(),
                         b.to_array(),
@@ -204,144 +183,9 @@ fn default_off_scattering_is_bit_identical_regardless_of_g() {
     }
 }
 
-/// A lossless scattering medium (`sigma_a == 0`, `sigma_s > 0`) must render a uniform environment
-/// at its own radiance.
-///
-/// Scattering redirects energy, it must not create or destroy it. Compare the test
-/// `frosted_girdle_white_furnace_energy_conservation_still_holds` in `tests/raytracer_tests/`.
-#[test]
-fn lossless_scattering_white_furnace_energy_conservation_holds() {
-    const L0: f32 = 2.5;
-    const SAMPLES_PER_PIXEL: u32 = 96;
-    const GRID: usize = 12;
-    // Bounce cap 16 truncates 1.65 percent of the energy (the medium lengthens paths); noise is
-    // about 0.2 percent. The tolerance leaves five standard deviations of headroom.
-    const TOLERANCE: f32 = 0.03;
-
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let material = round_brilliant_colorless_scattering_material(1.2, 0.4);
-    let env_map = EnvironmentMap::uniform(1, 1, [L0, L0, L0]);
-
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-    let mut sum = Vec3::ZERO;
-    let mut count = 0u32;
-    for iy in 0..GRID {
-        for ix in 0..GRID {
-            let ray = camera.generate_ray(ix as f32, iy as f32, GRID as f32, GRID as f32, 0.5, 0.5);
-            for s in 0..SAMPLES_PER_PIXEL {
-                let pixel_id = u32::try_from(iy * GRID + ix).expect("the pixel index fits u32");
-                let seed = hash_u32(pixel_id ^ hash_u32(s ^ 0x5CA1_AB1E));
-                sum += trace_spectral_ray(
-                    ray,
-                    &planes,
-                    &material,
-                    16,
-                    EnvironmentSource::hdr(&env_map),
-                    seed,
-                    (hash_u32(seed) as f32) / 4_294_967_295.0,
-                    None,
-                );
-                count += 1;
-            }
-        }
-    }
-    let mean = sum / count as f32;
-
-    let mut target = Vec3::ZERO;
-    for step in 0..=(780 - 380) {
-        let lambda = 380.0f32 + step as f32;
-        let spec = rgb_to_spectral_radiance([L0, L0, L0], lambda);
-        target += cie_1931_cmf(lambda) * spec;
-    }
-    target /= crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM;
-
-    let rel_err = |v: f32, t: f32| (v - t).abs() / t.abs().max(1e-6);
-    let (ex, ey, ez) = (
-        rel_err(mean.x, target.x),
-        rel_err(mean.y, target.y),
-        rel_err(mean.z, target.z),
-    );
-    println!(
-        "[lossless-scattering furnace] mean={mean:?} target={target:?} rel_err=({ex:.4}, {ey:.4}, {ez:.4}) over {count} samples"
-    );
-    assert!(
-        ex <= TOLERANCE && ey <= TOLERANCE && ez <= TOLERANCE,
-        "a lossless scattering medium should still converge to the uniform \
-         environment's own radiance (mean={mean:?}, target={target:?}, \
-         rel_err=({ex}, {ey}, {ez}), tolerance={TOLERANCE})"
-    );
-}
-
-/// A dispersive, colorless probe for the chromatic MIS weights that the furnace test above misses.
-///
-/// That probe is non-dispersive (every channel shares one index), so it cannot see the exit-split
-/// MIS weight or the NEE deposit's `path_pdf`/`compat` timing. Both are chromatic multi-technique
-/// (MIS-family) effects. `GemMaterial::diamond()` is dispersive (`Sellmeier3`) yet colorless
-/// (`sigma_a == 0`), which isolates them from chromatic absorption. Traced via the public
-/// [`trace_spectral_ray`] entry point (NEE on for `HdrMap`, as in production) at 64 bounces.
-/// Double-counting the exit-split radiance or mis-weighting the NEE deposit pushes the mean
-/// above the target.
-#[test]
-fn dispersive_lossless_scattering_white_furnace_energy_conservation_holds() {
-    const L0: f32 = 2.5;
-    const SAMPLES_PER_PIXEL: u32 = 96;
-    const GRID: usize = 12;
-    const MAX_BOUNCES: u32 = 64;
-    const TOLERANCE: f32 = 0.02;
-
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let material = GemMaterial::diamond().with_scattering(1.5, 0.3);
-    let env_map = EnvironmentMap::uniform(1, 1, [L0, L0, L0]);
-
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-    let mut sum = Vec3::ZERO;
-    let mut count = 0u32;
-    for iy in 0..GRID {
-        for ix in 0..GRID {
-            let ray = camera.generate_ray(ix as f32, iy as f32, GRID as f32, GRID as f32, 0.5, 0.5);
-            for s in 0..SAMPLES_PER_PIXEL {
-                let pixel_id = u32::try_from(iy * GRID + ix).expect("the pixel index fits u32");
-                let seed = hash_u32(pixel_id ^ hash_u32(s ^ 0xD15D_A1A1));
-                sum += trace_spectral_ray(
-                    ray,
-                    &planes,
-                    &material,
-                    MAX_BOUNCES,
-                    EnvironmentSource::hdr(&env_map),
-                    seed,
-                    (hash_u32(seed) as f32) / 4_294_967_295.0,
-                    None,
-                );
-                count += 1;
-            }
-        }
-    }
-    let mean = sum / count as f32;
-
-    let mut target = Vec3::ZERO;
-    for step in 0..=(780 - 380) {
-        let lambda = 380.0f32 + step as f32;
-        let spec = rgb_to_spectral_radiance([L0, L0, L0], lambda);
-        target += cie_1931_cmf(lambda) * spec;
-    }
-    target /= crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM;
-
-    let rel_err = |v: f32, t: f32| (v - t).abs() / t.abs().max(1e-6);
-    let (ex, ey, ez) = (
-        rel_err(mean.x, target.x),
-        rel_err(mean.y, target.y),
-        rel_err(mean.z, target.z),
-    );
-    println!(
-        "[dispersive scattering furnace] mean={mean:?} target={target:?} rel_err=({ex:.4}, {ey:.4}, {ez:.4}) over {count} samples"
-    );
-    assert!(
-        ex <= TOLERANCE && ey <= TOLERANCE && ez <= TOLERANCE,
-        "a dispersive lossless scattering medium should still converge to the uniform \
-         environment's own radiance (mean={mean:?}, target={target:?}, \
-         rel_err=({ex}, {ey}, {ez}), tolerance={TOLERANCE})"
-    );
-}
+// The lossless and the dispersive lossless scattering white furnaces live in
+// `tests/raytracer_tests/white_furnace_stone_anchors.rs`, where they average over
+// the stone pixels.
 
 /// The scattering estimator must actually redistribute energy directionally, not
 /// just pass an energy-conservation check by coincidence: a strongly forward-biased
@@ -356,7 +200,7 @@ fn scattering_measurably_changes_face_up_appearance() {
     let clear = GemMaterial::diamond();
     assert!(clear.scattering_sigma_s <= 0.0);
     let hazy = clear.clone().with_scattering(1.5, 0.3);
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let env = || LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
 
     let mut sum_clear = Vec3::ZERO;
@@ -368,11 +212,16 @@ fn scattering_measurably_changes_face_up_appearance() {
             for s in 0..SAMPLES_PER_PIXEL {
                 let pixel_id = u32::try_from(iy * GRID + ix).expect("the pixel index fits u32");
                 let seed = hash_u32(pixel_id ^ hash_u32(s ^ 0x0BAD_F00D));
-                let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
-                sum_clear +=
-                    trace_spectral_ray(ray, &planes, &clear, 12, env(), seed, hero_rand, None);
-                sum_hazy +=
-                    trace_spectral_ray(ray, &planes, &hazy, 12, env(), seed, hero_rand, None);
+                let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+                let trace_ray = TraceRay {
+                    initial_ray: ray,
+                    max_bounces: 12,
+                    environment: env(),
+                    rng_seed: seed,
+                    hero_rand,
+                };
+                sum_clear += trace_spectral_ray(trace_ray, &planes, &clear, None);
+                sum_hazy += trace_spectral_ray(trace_ray, &planes, &hazy, None);
                 count += 1;
             }
         }
@@ -416,15 +265,17 @@ fn hero_channel_weight_matches_albedo_and_unity_survival_identities() {
         let mut path_pdf = [1.0f32; NUM_CHANNELS];
         let hit_t = 1.0f32; // fixed boundary distance
         let outcome = maybe_scatter_or_extinguish(
-            &alphas,
-            material.scattering_sigma_s,
-            material.scattering_g,
-            0,
-            Vec3::Z,
-            hit_t,
-            1.0,
-            seed,
-            0,
+            HazeScatterParams {
+                alphas: &alphas,
+                sigma_s_model: material.scattering_sigma_s,
+                g: material.scattering_g,
+                hero_idx: 0,
+                ray_dir: Vec3::Z,
+                hit_t,
+                path_scale: 1.0,
+                rng_seed: seed,
+                bounce: 0,
+            },
             &mut stokes,
             &mut path_pdf,
         );
@@ -518,20 +369,23 @@ fn companion_channel_weight_matches_independently_derived_closed_form() {
         let mut stokes = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
         let mut path_pdf = [1.0f32; NUM_CHANNELS];
         let outcome = maybe_scatter_or_extinguish(
-            &alphas,
-            sigma_s,
-            material.scattering_g,
-            0,
-            ray_dir,
-            hit_t,
-            1.0,
-            seed,
-            0,
+            HazeScatterParams {
+                alphas: &alphas,
+                sigma_s_model: sigma_s,
+                g: material.scattering_g,
+                hero_idx: 0,
+                ray_dir,
+                hit_t,
+                path_scale: 1.0,
+                rng_seed: seed,
+                bounce: 0,
+            },
             &mut stokes,
             &mut path_pdf,
         );
-        let dist_rand =
-            (hash_u32(seed ^ hash_u32(DISTANCE_SAMPLE_STREAM)) as f32) / 4_294_967_295.0;
+        let dist_rand = crate::optics::raytracer::unit_from_u32(hash_u32(
+            seed ^ hash_u32(DISTANCE_SAMPLE_STREAM),
+        ));
         let one_minus_u = (1.0 - dist_rand).max(1e-7);
         let t_free = -(one_minus_u.ln()) / sigma_t_hero;
 
@@ -595,15 +449,17 @@ fn scatter_event_path_pdf_is_genuinely_per_channel_when_absorption_is_chromatic(
         let mut stokes = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
         let mut path_pdf = [1.0f32; NUM_CHANNELS];
         let outcome = maybe_scatter_or_extinguish(
-            &alphas,
-            material.scattering_sigma_s,
-            material.scattering_g,
-            0,
-            ray_dir,
-            1.0,
-            1.0,
-            seed,
-            0,
+            HazeScatterParams {
+                alphas: &alphas,
+                sigma_s_model: material.scattering_sigma_s,
+                g: material.scattering_g,
+                hero_idx: 0,
+                ray_dir,
+                hit_t: 1.0,
+                path_scale: 1.0,
+                rng_seed: seed,
+                bounce: 0,
+            },
             &mut stokes,
             &mut path_pdf,
         );
@@ -692,9 +548,11 @@ fn frosted_bounce_multiplies_path_pdf_by_the_branch_probability() {
     let nee = super::NeeContext {
         environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
         plane_soa: &plane_soa,
-        tools: &[],
+        tools: crate::geometry::tool::PreparedTools::none(),
         enabled: false,
         edge_band: None,
+        sun_key_dir: None,
+        spectral_bases: [crate::renderer::env_map::SpectralBasis::at(550.0); NUM_CHANNELS],
     };
     let lambdas = [550.0f32; NUM_CHANNELS];
 
@@ -723,18 +581,20 @@ fn frosted_bounce_multiplies_path_pdf_by_the_branch_probability() {
         let mut path_pdf = [1.0f32; NUM_CHANNELS];
         let mut radiance = [0.0f32; NUM_CHANNELS];
         let (_, inside_after, _, carry) = super::apply_frosted_bounce(
-            &ctx,
-            &geo,
-            Vec3::Z,
-            Vec3::ZERO,
-            false,
-            false,
-            hash_u32(seed),
-            2,
+            &FrostedBounce {
+                ctx: &ctx,
+                geo: &geo,
+                normal: Vec3::Z,
+                hit_point: Vec3::ZERO,
+                inside_gem: false,
+                is_extraordinary: false,
+                rng_seed: hash_u32(seed),
+                bounce: 2,
+                nee,
+                lambdas: &lambdas,
+            },
             &mut stokes,
             &mut path_pdf,
-            nee,
-            &lambdas,
             &mut radiance,
         );
         // Starting outside the gem, a reflect stays outside and a transmit enters.
@@ -778,9 +638,11 @@ fn frosted_bounce_leaves_path_pdf_untouched_on_total_internal_reflection() {
     let nee = super::NeeContext {
         environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
         plane_soa: &plane_soa,
-        tools: &[],
+        tools: crate::geometry::tool::PreparedTools::none(),
         enabled: false,
         edge_band: None,
+        sun_key_dir: None,
+        spectral_bases: [crate::renderer::env_map::SpectralBasis::at(550.0); NUM_CHANNELS],
     };
     let lambdas = [550.0f32; NUM_CHANNELS];
     let tir = BounceRefractionGeometry {
@@ -794,232 +656,24 @@ fn frosted_bounce_leaves_path_pdf_untouched_on_total_internal_reflection() {
     let mut path_pdf = [1.0f32; NUM_CHANNELS];
     let mut radiance = [0.0f32; NUM_CHANNELS];
     let (_, inside_after, _, _) = super::apply_frosted_bounce(
-        &ctx,
-        &tir,
-        Vec3::Z,
-        Vec3::ZERO,
-        true,
-        false,
-        hash_u32(1),
-        2,
+        &FrostedBounce {
+            ctx: &ctx,
+            geo: &tir,
+            normal: Vec3::Z,
+            hit_point: Vec3::ZERO,
+            inside_gem: true,
+            is_extraordinary: false,
+            rng_seed: hash_u32(1),
+            bounce: 2,
+            nee,
+            lambdas: &lambdas,
+        },
         &mut stokes,
         &mut path_pdf,
-        nee,
-        &lambdas,
         &mut radiance,
     );
     assert!(inside_after, "a TIR reflect stays inside the gem");
     assert_eq!(path_pdf, [1.0; NUM_CHANNELS]);
-}
-
-/// [`sample_environment_for_nee`]/[`environment_nee_pdf`] must both decline for
-/// the `Studio` rig -- NEE is HDR-map-only apart from the `DaylightSun` model's analytic
-/// disc (see [`NeeContext`](super::NeeContext)'s doc comment and the sun tests below): the
-/// studio rig has no importance distribution to draw a light sample from.
-#[test]
-fn nee_sampling_is_a_no_op_for_the_studio_rig() {
-    let studio = LightingPreset::Daylight.studio(1.0, 0.4, 0.35);
-    assert!(sample_environment_for_nee(studio, 0.3, 0.7).is_none());
-    assert_eq!(environment_nee_pdf(studio, Vec3::Y), 0.0);
-}
-
-/// Sun environment used by the analytic-NEE tests: `DaylightSun` at a high key (cosine at
-/// the horizontal plane about 0.93), exposure 1.3.
-fn sun_environment() -> (EnvironmentSource<'static>, Vec3) {
-    let (yaw, pitch) = (0.4f32, 1.2f32);
-    let key_dir = crate::optics::studio_rig::StudioRig::new(yaw, pitch).key_dir;
-    (LightingPreset::DaylightSun.studio(1.3, yaw, pitch), key_dir)
-}
-
-/// Only `DaylightSun` offers a light-sampling technique among the analytic rigs, and its
-/// draws are uniform over the 0.27 degree disc with the matching constant pdf: every
-/// sampled direction is a unit vector inside the disc, its pdf is `1 / solid angle`, the
-/// independently evaluated `environment_nee_pdf` agrees there and is `0` outside, and the
-/// radial distribution is uniform in solid angle (half the draws inside the half-area
-/// radius).
-#[test]
-fn sun_nee_draws_are_uniform_over_the_disc_with_the_matching_pdf() {
-    let (environment, key_dir) = sun_environment();
-    // cos(0.27 deg) as the rig stores it, and the disc's solid angle `2 pi (1 - cos)`.
-    let disc_cos = 0.999_988_9f32;
-    let omega = std::f32::consts::TAU * (1.0 - disc_cos);
-    let grid = 64u32;
-    let mut inner_half = 0u32;
-    for i in 0..grid {
-        for j in 0..grid {
-            let u0 = (i as f32 + 0.5) / grid as f32;
-            let u1 = (j as f32 + 0.5) / grid as f32;
-            let sample = sample_environment_for_nee(environment, u0, u1)
-                .expect("the sun always offers a draw");
-            assert!((sample.dir.length() - 1.0).abs() < 1e-5, "unit direction");
-            assert!(
-                sample.dir.dot(key_dir) >= disc_cos - 2e-7,
-                "draw ({u0}, {u1}) left the disc: cos {}",
-                sample.dir.dot(key_dir)
-            );
-            assert!(
-                sample.pdf.mul_add(omega, -1.0).abs() < 1e-3,
-                "pdf {} vs 1 / solid angle {}",
-                sample.pdf,
-                1.0 / omega
-            );
-            assert_eq!(
-                environment_nee_pdf(environment, sample.dir).to_bits(),
-                sample.pdf.to_bits(),
-                "the independent pdf must equal the draw's pdf"
-            );
-            // Half the area: radius theta_max / sqrt(2), i.e. 1 - cos <= (1 - disc_cos) / 2.
-            if sample.dir.dot(key_dir) >= (1.0 - disc_cos).mul_add(-0.5, 1.0) {
-                inner_half += 1;
-            }
-        }
-    }
-    let fraction = inner_half as f32 / (grid * grid) as f32;
-    assert!(
-        (fraction - 0.5).abs() < 0.04,
-        "uniform in solid angle: {fraction} of the draws inside the half-area radius"
-    );
-    // Outside the disc the independent pdf is zero (0.4 degrees off the key).
-    let (sin_a, cos_a) = 0.4f32.to_radians().sin_cos();
-    let outside = (key_dir * cos_a + key_dir.any_orthonormal_vector() * sin_a).normalize();
-    assert_eq!(environment_nee_pdf(environment, outside), 0.0);
-    // The other analytic rigs have no technique at all.
-    for preset in [
-        LightingPreset::LightTent,
-        LightingPreset::DaylightDome,
-        LightingPreset::IsoHemisphere,
-        LightingPreset::RingLights,
-    ] {
-        let rig = preset.studio(1.0, 0.4, 1.2);
-        assert!(
-            sample_environment_for_nee(rig, 0.3, 0.7).is_none(),
-            "{preset:?}"
-        );
-        assert_eq!(environment_nee_pdf(rig, key_dir), 0.0, "{preset:?}");
-    }
-}
-
-/// Energy conservation of the sun's two techniques over a diffuse surface, as a furnace
-/// check on the estimator algebra (cheap, deterministic, no trace needed).
-///
-/// Take a Lambertian reflector of albedo 1 (`f = 1 / pi`) whose normal faces the sun at
-/// cosine `c`. The reflected radiance toward any one viewer is `L_sun * Omega * c / pi`.
-/// The two techniques estimate it as
-///   NEE:  `w_nee(d) * f c L / pdf_light`            (one draw from the disc, `pdf = 1/Omega`)
-///   BSDF: `w_bsdf(d) * f c L / pdf_bsdf` if the cosine-sampled `d` hits the disc,
-/// with balance weights `w_nee = p_l / (p_l + p_b)`, `w_bsdf = p_b / (p_l + p_b)`. The NEE
-/// expectation is `Omega * E_disc[w_nee f c L]`; the BSDF expectation is
-/// `integral_disc w_bsdf f c L dw = Omega * E_disc[w_bsdf f c L]`. Their sum is
-/// `Omega * E_disc[(w_nee + w_bsdf) f c L] = Omega f c L`, i.e. exactly the target: no
-/// energy is lost to the weights and none is counted twice. Both expectations are
-/// evaluated here over a stratified disc grid, and the weights must sum to one pointwise.
-#[test]
-fn sun_mis_weights_sum_to_one_and_the_two_techniques_conserve_energy() {
-    let (environment, key_dir) = sun_environment();
-    let normal = key_dir;
-    let radiance = 40_000.0f64;
-    let grid = 64u32;
-    let (mut nee_mean, mut bsdf_mean, mut count) = (0.0f64, 0.0f64, 0.0f64);
-    let mut omega = 0.0f64;
-    for i in 0..grid {
-        for j in 0..grid {
-            let u0 = (i as f32 + 0.5) / grid as f32;
-            let u1 = (j as f32 + 0.5) / grid as f32;
-            let sample = sample_environment_for_nee(environment, u0, u1).expect("sun draw");
-            omega = 1.0 / f64::from(sample.pdf);
-            let cos = sample.dir.dot(normal);
-            assert!(cos > 0.0);
-            let p_light = sample.pdf;
-            let p_bsdf = cos / std::f32::consts::PI;
-            let w_nee = balance_heuristic(p_light, p_bsdf);
-            let w_bsdf = balance_heuristic(p_bsdf, p_light);
-            assert!(
-                (w_nee + w_bsdf - 1.0).abs() < 1e-6,
-                "weights at ({u0}, {u1}): {w_nee} + {w_bsdf}"
-            );
-            let f_cos_l = f64::from(p_bsdf) * radiance;
-            nee_mean = f64::from(w_nee).mul_add(f_cos_l, nee_mean);
-            bsdf_mean = f64::from(w_bsdf).mul_add(f_cos_l, bsdf_mean);
-            count += 1.0;
-        }
-    }
-    // NEE sample value is w f c L / pdf_light, so its expectation over the disc draw is
-    // mean(w_nee f c L); the BSDF technique's is Omega * mean(w_bsdf f c L / pdf_light)
-    // * pdf_light = mean over the disc of (w_bsdf f c L) times Omega / Omega.
-    let nee_expectation = nee_mean / count; // E_light[ w_nee f c L / pdf ] * pdf = mean(w f c L)
-    let bsdf_expectation = bsdf_mean / count;
-    let total = (nee_expectation + bsdf_expectation) * omega;
-    let target =
-        f64::from(sample_cos(normal, key_dir)) / f64::from(std::f32::consts::PI) * omega * radiance;
-    assert!(
-        (total / target - 1.0).abs() < 1e-3,
-        "NEE + BSDF expectation {total} vs analytic {target}"
-    );
-    // The BSDF share is vanishingly small: the surface would have to hit a 0.27 degree
-    // disc by chance, which is why NEE exists.
-    assert!(bsdf_expectation / nee_expectation < 1e-3);
-}
-
-/// `n . d`, spelled out so the test reads like its formula.
-fn sample_cos(n: Vec3, d: Vec3) -> f32 {
-    n.dot(d)
-}
-
-/// The frosted-exterior NEE deposit of an analytic-sun draw equals the analytic direct-light
-/// value `(cos / pi) * Omega * L_sun(lambda)` per channel -- the light sample's radiance
-/// is the sun's `factor * (spd * exposure)`, the same expression the BSDF-sampled lookup
-/// evaluates inside the disc -- and a surface facing away gets none.
-#[test]
-fn frosted_exterior_nee_deposits_the_analytic_sun_value() {
-    let (environment, key_dir) = sun_environment();
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let plane_soa = super::super::intersect::build_plane_soa(&planes);
-    let nee = super::NeeContext {
-        environment,
-        plane_soa: &plane_soa,
-        tools: &[],
-        enabled: true,
-        edge_band: None,
-    };
-    let lambdas: [f32; NUM_CHANNELS] = std::array::from_fn(|k| 40.0_f32.mul_add(k as f32, 420.0));
-    let stokes = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
-    let omega = f64::from(std::f32::consts::TAU * (1.0 - 0.999_988_9f32));
-    for seed in 0..32u32 {
-        let mut deposit = [0.0f32; NUM_CHANNELS];
-        super::frosted::nee_contribution_frosted_exterior(
-            nee,
-            Vec3::ZERO,
-            &lambdas,
-            key_dir,
-            hash_u32(seed),
-            3,
-            &stokes,
-            &mut deposit,
-        );
-        for k in 0..NUM_CHANNELS {
-            let spd = f64::from(LightingPreset::DaylightSun.spectral_power(lambdas[k]));
-            // cos is 1 - O(1e-5) over the disc; the horizon blend at this key is 1.
-            let expected = std::f64::consts::FRAC_1_PI * omega * 40_000.0 * spd * 1.3;
-            assert!(
-                (f64::from(deposit[k]) / expected - 1.0).abs() < 2e-3,
-                "seed {seed} channel {k}: deposit {} vs analytic {expected}",
-                deposit[k]
-            );
-        }
-    }
-    // A surface facing away from the sun gets no light sample.
-    let mut dark = [0.0f32; NUM_CHANNELS];
-    super::frosted::nee_contribution_frosted_exterior(
-        nee,
-        Vec3::ZERO,
-        &lambdas,
-        -key_dir,
-        7,
-        3,
-        &stokes,
-        &mut dark,
-    );
-    assert_eq!(dark, [0.0; NUM_CHANNELS]);
 }
 
 // The NEE-on/off unbiasedness check lives in `transport::tests::nee_tests`: it needs the private
@@ -1027,7 +681,7 @@ fn frosted_exterior_nee_deposits_the_analytic_sun_value() {
 // an explicit NEE-on/off override.
 
 /// The inclusion coefficient is per model unit and independent of the stone's size: with a
-/// colourless medium, the scatter decision and the model-space free path of every seed are the
+/// colorless medium, the scatter decision and the model-space free path of every seed are the
 /// same whatever `path_scale` (unset 1.0, 7 mm / 7 = 1.0, 10.87 mm / 7, a per-mm 3.5), and so
 /// the transmittance of the survivors in model units.
 #[test]
@@ -1044,15 +698,17 @@ fn scattering_statistics_do_not_depend_on_the_stone_size() {
             let mut stokes = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
             let mut path_pdf = [1.0f32; NUM_CHANNELS];
             if let Some((t_free, _)) = maybe_scatter_or_extinguish(
-                &alphas,
-                sigma_s,
-                0.0,
-                0,
-                Vec3::Z,
-                hit_t,
-                path_scale,
-                seed,
-                0,
+                HazeScatterParams {
+                    alphas: &alphas,
+                    sigma_s_model: sigma_s,
+                    g: 0.0,
+                    hero_idx: 0,
+                    ray_dir: Vec3::Z,
+                    hit_t,
+                    path_scale,
+                    rng_seed: seed,
+                    bounce: 0,
+                },
                 &mut stokes,
                 &mut path_pdf,
             ) {

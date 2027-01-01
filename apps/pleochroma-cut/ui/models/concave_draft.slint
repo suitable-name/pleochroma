@@ -1,0 +1,93 @@
+import { ConcaveFormData } from "../types.slint";
+import { EditorModel } from "editor.slint";
+import { TierDraft } from "tier_draft.slint";
+
+// The Angle field's text for the flat tier at `idx`: its full-precision angle, or -- when the angle
+// follows a relation (`P2 = P1 - 2`) -- the editor's seed for it ("=P1 - 2").
+export global FlatDraft {
+    public pure function angle_seed(idx: int) -> string {
+        return EditorModel.tiers[idx].relation_seed != ""
+            ? EditorModel.tiers[idx].relation_seed
+            : EditorModel.tiers[idx].angle_full;
+    }
+}
+
+// The helpers of the concave tier draft (`TierDraft.c_*`): the tool codes of the combo, the
+// struct `EditorModel.save_concave_tier` takes, seeding and blanking the fields, and the signature
+// that tells a changed draft from the design. They live beside the draft, not in `EditorInspector`.
+export global ConcaveDraft {
+    // The tool combo's index for a tool code (`CYL` 0, `CON` 1, `CIR` 2, `DSC` 3, `SPH` 4;
+    // anything else reads as the first), and back.
+    public pure function tool_index(code: string) -> int {
+        if code == "CON" { return 1; }
+        if code == "CIR" { return 2; }
+        if code == "DSC" { return 3; }
+        if code == "SPH" { return 4; }
+        return 0;
+    }
+    public pure function tool_code(index: int) -> string {
+        if index == 1 { return "CON"; }
+        if index == 2 { return "CIR"; }
+        if index == 3 { return "DSC"; }
+        if index == 4 { return "SPH"; }
+        return "CYL";
+    }
+    // The concave draft as the struct `EditorModel.save_concave_tier` takes.
+    public pure function draft() -> ConcaveFormData {
+        return {
+            name: TierDraft.c_name,
+            angle_deg: TierDraft.c_angle,
+            indices: TierDraft.c_indices,
+            instructions: TierDraft.c_instructions,
+            tool: ConcaveDraft.tool_code(TierDraft.c_tool),
+            tool_azimuth_deg: TierDraft.c_theta,
+            x: TierDraft.c_x,
+            y: TierDraft.c_y,
+            z: TierDraft.c_z,
+            diameter_ratio: TierDraft.c_diameter,
+            tool_angle_deg: TierDraft.c_tool_angle,
+            reciprocating: TierDraft.c_reciprocating,
+        };
+    }
+    // Seeds the concave scratch fields from a tier read back at full precision.
+    public function seed(data: ConcaveFormData) {
+        TierDraft.c_name = data.name;
+        TierDraft.c_angle = data.angle_deg;
+        TierDraft.c_indices = data.indices;
+        TierDraft.c_instructions = data.instructions;
+        TierDraft.c_tool = ConcaveDraft.tool_index(data.tool);
+        TierDraft.c_theta = data.tool_azimuth_deg;
+        TierDraft.c_x = data.x;
+        TierDraft.c_y = data.y;
+        TierDraft.c_z = data.z;
+        TierDraft.c_diameter = data.diameter_ratio;
+        TierDraft.c_tool_angle = data.tool_angle_deg;
+        TierDraft.c_reciprocating = data.reciprocating;
+    }
+    public function blank() {
+        TierDraft.c_name = "";
+        TierDraft.c_angle = "";
+        TierDraft.c_indices = "";
+        TierDraft.c_instructions = "";
+        TierDraft.c_tool = 0;
+        TierDraft.c_theta = "";
+        TierDraft.c_x = "";
+        TierDraft.c_y = "";
+        TierDraft.c_z = "";
+        TierDraft.c_diameter = "";
+        TierDraft.c_tool_angle = "";
+        TierDraft.c_reciprocating = false;
+    }
+    // The inspector and lesson Next compare the same draft with the loaded snapshot.
+    public pure function signature() -> string {
+        return TierDraft.concave_signature;
+    }
+    // The signature the draft fields read after `seed(data)`: the same join as the inspector's
+    // `concave_signature`, for the comparison of a loaded tier with the design.
+    public pure function signature_of(data: ConcaveFormData) -> string {
+        return data.name + "\u{1}" + data.angle_deg + "\u{1}" + data.indices + "\u{1}" + data.instructions + "\u{1}"
+            + ConcaveDraft.tool_index(data.tool) + "\u{1}" + data.tool_azimuth_deg + "\u{1}" + data.x + "\u{1}" + data.y + "\u{1}"
+            + data.z + "\u{1}" + data.diameter_ratio + "\u{1}" + data.tool_angle_deg + "\u{1}"
+            + (data.reciprocating ? "1" : "0");
+    }
+}

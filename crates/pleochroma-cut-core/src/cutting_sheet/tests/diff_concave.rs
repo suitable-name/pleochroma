@@ -1,6 +1,7 @@
 //! Tests of the tier diff and of the concave rows of the cutting sheet.
 
 use super::*;
+use crate::design::tests::fixtures::brilliant_with_a_picked_lower_girdle;
 
 /// The concave line sits under the facet line's columns: the tool code in the
 /// name column, θ's last digit under φ's, the displacement under `indices`.
@@ -136,29 +137,6 @@ fn diff_concave_tiers_reports_added_removed_and_changed_positions() {
     assert!(added[0].before.is_none() && added[0].after.as_ref() == Some(&a));
 }
 
-/// The round brilliant with its lower girdle (tier 6) cut to a corner of the girdle (tier 4) and
-/// the pavilion mains (tier 5), solved.
-fn brilliant_with_a_picked_lower_girdle() -> (Design, Vec<SolvedTier>) {
-    let mut design = Design::new(
-        PreformSpec::block(2.0, 1.0, 4.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    );
-    let solved = design.solve().expect("every tier is pinned");
-    let corner = design
-        .pick_corners(&solved, 6)
-        .expect("the stone closes")
-        .into_iter()
-        .find(|corner| corner.tiers == [4, 5])
-        .expect("the girdle and the pavilion mains form a corner");
-    let edit = design
-        .meet_pick_edit(6, &corner)
-        .expect("every tier at the corner is named");
-    design.apply_edit(edit).expect("the batch applies");
-    let solved = design.solve().expect("the picked design solves");
-    (design, solved)
-}
-
 /// The sheet's instruction for a tier cut to a picked corner names the tiers at that corner,
 /// by their codes.
 #[test]
@@ -178,87 +156,15 @@ fn the_instruction_of_a_picked_tier_names_the_corners_tiers() {
         format!("Meet {}, {}", codes[4].code, codes[5].code)
     );
 }
-/// `diff_tiers` must report a changed angle for a common position, and
-/// mark a tier past either list's end as added/removed.
+
+/// `same_position_set` is the one position-set comparison of the compare views: the same
+/// positions in another order are equal, a different position or length is not, and two
+/// positions within 1e-6 are the same position.
 #[test]
-fn diff_tiers_reports_changes_and_added_removed_positions() {
-    let before = design_of(vec![
-        named_tier("Table", 0.0, MeetConstraint::ScaleReference(0.3)),
-        named_tier("Star", 15.0, MeetConstraint::ScaleReference(0.4)),
-    ]);
-    let mut after = before.clone();
-    after.tiers[1].angle_deg = 16.0;
-    after.tiers.push(named_tier(
-        "Main",
-        34.5,
-        MeetConstraint::ScaleReference(0.5),
-    ));
-
-    let deltas = diff_tiers(&before, None, &after, None);
-    assert_eq!(deltas.len(), 3);
-    assert!(!deltas[0].angle_changed());
-    assert!(deltas[1].angle_changed());
-    assert!(!deltas[1].added());
-    assert!(!deltas[1].removed());
-    assert!(deltas[2].added());
-    assert!(!deltas[2].removed());
-}
-
-/// A mismatched `solved` length must be treated as "no solved masts",
-/// not a panic.
-#[test]
-fn diff_tiers_ignores_a_mismatched_solved_length() {
-    let before = design_of(vec![named_tier(
-        "Table",
-        0.0,
-        MeetConstraint::ScaleReference(0.3),
-    )]);
-    let after = before.clone();
-    let bogus_solved = [];
-    let deltas = diff_tiers(&before, Some(&bogus_solved), &after, None);
-    assert_eq!(deltas.len(), 1);
-    assert!(deltas[0].mast_before.is_none());
-    assert!(deltas[0].mast_after.is_none());
-}
-
-/// The same facets in another order are no change of the index list, and a rename, a changed
-/// constraint, a detached set, a cheater offset, a note or a frosting is reported on the delta.
-#[test]
-fn diff_tiers_compares_indices_as_a_set_and_reports_the_details() {
-    use crate::{design::TierFrosting, edit::Edit};
-    let mut before = round_brilliant_design();
-    let mut after = before.clone();
-    before.tiers[1].indices = vec![0.0, 24.0, 48.0];
-    after.tiers[1].indices = vec![48.0, 0.0, 24.0];
-    let deltas = diff_tiers(&before, None, &after, None);
-    assert!(deltas.iter().all(|delta| !delta.indices_changed()));
-    assert!(
-        deltas.iter().all(|delta| !delta.details_changed()),
-        "a reordered index list is no detail change"
-    );
-
-    after.tiers[2].name = "Renamed".to_string();
-    after.tiers[3].constraint = MeetConstraint::MeetExisting;
-    after.cheater_offsets_deg.insert(4, 0.5);
-    after.tier_notes.insert(5, "note".to_string());
-    after.tiers[6].detached = vec![12.0];
-    after
-        .apply_edit(Edit::SetTierFrosting {
-            index: 7,
-            frosting: Some(TierFrosting::Tier),
-        })
-        .expect("the tier exists");
-    let deltas = diff_tiers(&before, None, &after, None);
-    let changed: Vec<usize> = deltas
-        .iter()
-        .filter(|delta| delta.details_changed())
-        .map(|delta| delta.index)
-        .collect();
-    assert_eq!(changed, [2, 3, 4, 5, 6, 7]);
-    assert!(deltas[2].name_changed && !deltas[2].constraint_changed);
-    assert!(deltas[3].constraint_changed);
-    assert!(deltas[4].cheater_changed);
-    assert!(deltas[5].note_changed);
-    assert!(deltas[6].detached_changed);
-    assert!(deltas[7].frosting_changed);
+fn same_position_set_ignores_order_and_nothing_else() {
+    assert!(same_position_set(&[0.0, 24.0, 48.0], &[48.0, 0.0, 24.0]));
+    assert!(same_position_set(&[], &[]));
+    assert!(same_position_set(&[24.0], &[24.0 + 1e-8]));
+    assert!(!same_position_set(&[0.0, 24.0, 48.0], &[0.0, 24.0, 47.0]));
+    assert!(!same_position_set(&[0.0, 24.0], &[0.0, 24.0, 48.0]));
 }

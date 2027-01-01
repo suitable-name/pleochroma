@@ -1,4 +1,4 @@
-//! The step state machine of the Rough colour wizard: which of the eight steps can be opened
+//! The step state machine of the Rough color wizard: which of the eight steps can be opened
 //! given what the cutter has done so far. Pure data in, pure answers out; the window only
 //! mirrors it.
 
@@ -74,6 +74,15 @@ impl Step {
         }
     }
 
+    /// Whether the window shows the photo of the active view in this step.
+    #[must_use]
+    pub const fn shows_photo(self) -> bool {
+        matches!(
+            self,
+            Self::Calibration | Self::Masks | Self::Surfaces | Self::Fit
+        )
+    }
+
     /// The step before this one.
     #[must_use]
     pub fn previous(self) -> Option<Self> {
@@ -83,38 +92,55 @@ impl Step {
     }
 }
 
+/// How far the camera rig and the mesh alignment have come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RigState {
+    /// No camera rig is picked yet.
+    #[default]
+    Missing,
+    /// A camera rig is picked; the mesh is not aligned to it yet (done in the locate window).
+    Picked,
+    /// The mesh is aligned to the picked rig.
+    Aligned,
+}
+
+/// Whether a fit has finished and how its result was obtained.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FitState {
+    /// No fit has finished yet.
+    #[default]
+    NotDone,
+    /// A fit has finished and its result is shown.
+    Shown,
+    /// The fit was restored from the saved plan without a render; it can be shown and accepted
+    /// without the rig, the alignment or the calibration.
+    Restored,
+}
+
 /// What has been done so far; the inputs of [`reachable`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "facts about the wizard's progress; fields are independent switches, not a mode"
-)]
 pub struct StepFacts {
-    /// A camera rig is picked.
-    pub rig_picked: bool,
-    /// The mesh is aligned to the rig (done in the locate window).
-    pub aligned: bool,
+    /// The rig and the alignment.
+    pub rig: RigState,
     /// The number of views of the rig.
     pub views_total: usize,
-    /// Views with a stone photo.
-    pub stone_photos: usize,
     /// Views with a stone photo and at least one white frame.
     pub with_white_frame: usize,
     /// Views whose transmittance is computed and masked.
     pub prepared_views: usize,
     /// A camera response and a backlight spectrum are in place.
     pub calibration_applied: bool,
-    /// A fit has finished and its result is shown.
-    pub fit_done: bool,
-    /// The fit was restored from the saved plan without a render; it can be shown and accepted
-    /// without the rig, the alignment or the calibration.
-    pub fit_without_render: bool,
-    /// A background job is running.
+    /// The fit.
+    pub fit: FitState,
+    /// A step runs; it closes no step in `blocker`, but every pill names it as its reason.
     pub busy: bool,
 }
 
 /// The fewest views a fit needs (the solver cross-validates by leaving one view out).
 pub const MIN_VIEWS: usize = 2;
+
+/// Why a rig with fewer than [`MIN_VIEWS`] views cannot be used.
+pub const TOO_FEW_VIEWS: &str = "This rig has fewer than two views. A fit compares the views with each other: pick or create a rig with at least two.";
 
 /// Whether `step` can be opened now.
 #[must_use]
@@ -127,21 +153,20 @@ pub fn reachable(step: Step, facts: &StepFacts) -> bool {
 pub fn blocker(step: Step, facts: &StepFacts) -> Option<&'static str> {
     match step {
         Step::Checklist => None,
-        Step::Import => {
-            if !facts.rig_picked {
-                Some("Pick a camera rig first.")
-            } else if !facts.aligned {
+        Step::Import => match facts.rig {
+            RigState::Missing => Some("Pick a camera rig first."),
+            _ if facts.views_total < MIN_VIEWS => Some(TOO_FEW_VIEWS),
+            RigState::Picked => {
                 Some("Align the mesh to the rig first (Locate Inclusion from Photos, step 2).")
-            } else {
-                None
             }
-        }
+            RigState::Aligned => None,
+        },
         Step::Calibration => blocker(Step::Import, facts).or_else(|| {
-            (facts.with_white_frame < MIN_VIEWS.min(facts.views_total.max(1)))
+            (facts.with_white_frame < MIN_VIEWS)
                 .then_some("Load a stone photo and a white frame for at least two views first.")
         }),
         Step::Masks => blocker(Step::Calibration, facts).or_else(|| {
-            (facts.prepared_views < MIN_VIEWS.min(facts.views_total.max(1)))
+            (facts.prepared_views < MIN_VIEWS)
                 .then_some("Prepare the photos first (Photos step).")
         }),
         Step::Surfaces => blocker(Step::Masks, facts),
@@ -150,17 +175,22 @@ pub fn blocker(step: Step, facts: &StepFacts) -> Option<&'static str> {
         } else {
             Some("Apply the calibration first.")
         }),
-        Step::Compare | Step::Accept => {
-            if facts.fit_done && facts.fit_without_render {
-                None
-            } else {
-                blocker(Step::Fit, facts).or(if facts.fit_done {
-                    None
-                } else {
-                    Some("Run the fit first.")
-                })
-            }
-        }
+        Step::Compare | Step::Accept => match facts.fit {
+            FitState::Restored => None,
+            FitState::Shown => blocker(Step::Fit, facts),
+            FitState::NotDone => blocker(Step::Fit, facts).or(Some("Run the fit first.")),
+        },
+    }
+}
+
+/// Why the step strip shows `step` as closed, `""` when it is open. While a step runs, every
+/// step is closed.
+#[must_use]
+pub fn closed_reason(step: Step, facts: &StepFacts) -> &'static str {
+    if facts.busy {
+        "A step is running. Wait for it or press Cancel."
+    } else {
+        blocker(step, facts).unwrap_or("")
     }
 }
 
@@ -203,15 +233,12 @@ mod tests {
 
     fn done() -> StepFacts {
         StepFacts {
-            rig_picked: true,
-            aligned: true,
+            rig: RigState::Aligned,
             views_total: 8,
-            stone_photos: 8,
             with_white_frame: 8,
             prepared_views: 8,
             calibration_applied: true,
-            fit_done: true,
-            fit_without_render: false,
+            fit: FitState::Shown,
             busy: false,
         }
     }
@@ -228,14 +255,14 @@ mod tests {
     #[test]
     fn a_rig_without_alignment_blocks_the_photos() {
         let facts = StepFacts {
-            rig_picked: true,
+            rig: RigState::Picked,
             views_total: 8,
             ..StepFacts::default()
         };
         assert!(!reachable(Step::Import, &facts));
         assert!(blocker(Step::Import, &facts).unwrap().contains("Align"));
         let aligned = StepFacts {
-            aligned: true,
+            rig: RigState::Aligned,
             ..facts
         };
         assert!(reachable(Step::Import, &aligned));
@@ -245,10 +272,8 @@ mod tests {
     #[test]
     fn calibration_needs_stone_and_white_frames_in_two_views() {
         let mut facts = StepFacts {
-            rig_picked: true,
-            aligned: true,
+            rig: RigState::Aligned,
             views_total: 8,
-            stone_photos: 8,
             with_white_frame: 1,
             ..StepFacts::default()
         };
@@ -260,10 +285,8 @@ mod tests {
     #[test]
     fn masks_and_surfaces_need_prepared_views_but_not_the_calibration() {
         let mut facts = StepFacts {
-            rig_picked: true,
-            aligned: true,
+            rig: RigState::Aligned,
             views_total: 8,
-            stone_photos: 8,
             with_white_frame: 8,
             ..StepFacts::default()
         };
@@ -285,10 +308,19 @@ mod tests {
     }
 
     #[test]
+    fn a_running_step_closes_no_step_by_itself() {
+        let facts = StepFacts {
+            busy: true,
+            ..done()
+        };
+        assert_eq!(reachable_all(&facts), [true; 8]);
+        assert_eq!(settle(Step::Accept, &facts), Step::Accept);
+    }
+
+    #[test]
     fn a_restored_fit_opens_compare_and_accept_without_the_rig_or_the_calibration() {
         let facts = StepFacts {
-            fit_done: true,
-            fit_without_render: true,
+            fit: FitState::Restored,
             ..StepFacts::default()
         };
         assert!(reachable(Step::Compare, &facts));
@@ -300,7 +332,7 @@ mod tests {
         assert!(!reachable(Step::Import, &facts));
         // Without a restored fit the old chain applies.
         let fresh = StepFacts {
-            fit_done: true,
+            fit: FitState::Shown,
             ..StepFacts::default()
         };
         assert!(!reachable(Step::Accept, &fresh));
@@ -308,14 +340,65 @@ mod tests {
 
     #[test]
     fn a_rig_with_two_views_needs_both() {
-        let facts = StepFacts {
-            rig_picked: true,
-            aligned: true,
+        let mut facts = StepFacts {
+            rig: RigState::Aligned,
             views_total: 2,
             with_white_frame: 1,
             ..StepFacts::default()
         };
         assert!(!reachable(Step::Calibration, &facts));
+        facts.with_white_frame = 2;
+        assert!(reachable(Step::Calibration, &facts));
+        facts.prepared_views = 1;
+        assert_eq!(
+            blocker(Step::Masks, &facts),
+            Some("Prepare the photos first (Photos step).")
+        );
+        facts.prepared_views = 2;
+        assert_eq!(blocker(Step::Masks, &facts), None);
+    }
+
+    #[test]
+    fn a_rig_with_one_view_is_refused_on_the_first_step() {
+        assert_eq!(
+            TOO_FEW_VIEWS,
+            "This rig has fewer than two views. A fit compares the views with each other: pick or create a rig with at least two."
+        );
+        let of = |n: usize| StepFacts {
+            views_total: n,
+            with_white_frame: n,
+            prepared_views: n,
+            ..done()
+        };
+        for n in [0, 1] {
+            assert_eq!(blocker(Step::Import, &of(n)), Some(TOO_FEW_VIEWS), "{n}");
+            assert_eq!(
+                reachable_all(&of(n)),
+                [true, false, false, false, false, false, false, false],
+                "{n}"
+            );
+        }
+        assert_eq!(blocker(Step::Import, &of(2)), None);
+        assert_eq!(reachable_all(&of(2)), [true; 8]);
+        let missing = StepFacts {
+            rig: RigState::Missing,
+            ..of(1)
+        };
+        assert_eq!(
+            blocker(Step::Import, &missing),
+            Some("Pick a camera rig first.")
+        );
+        let picked = StepFacts {
+            rig: RigState::Picked,
+            ..of(1)
+        };
+        assert_eq!(blocker(Step::Import, &picked), Some(TOO_FEW_VIEWS));
+        let restored = StepFacts {
+            fit: FitState::Restored,
+            ..of(1)
+        };
+        assert!(reachable(Step::Compare, &restored));
+        assert!(reachable(Step::Accept, &restored));
     }
 
     #[test]
@@ -329,7 +412,7 @@ mod tests {
     #[test]
     fn settle_falls_back_to_the_last_reachable_step() {
         let mut facts = done();
-        facts.fit_done = false;
+        facts.fit = FitState::NotDone;
         assert_eq!(settle(Step::Compare, &facts), Step::Fit);
         facts.calibration_applied = false;
         assert_eq!(settle(Step::Compare, &facts), Step::Surfaces);
@@ -337,8 +420,91 @@ mod tests {
             settle(Step::Checklist, &StepFacts::default()),
             Step::Checklist
         );
-        facts.aligned = false;
+        facts.rig = RigState::Picked;
         assert_eq!(settle(Step::Fit, &facts), Step::Checklist);
+    }
+
+    #[test]
+    fn a_closed_step_says_what_is_missing() {
+        const RUNNING: &str = "A step is running. Wait for it or press Cancel.";
+        let aligned = StepFacts {
+            rig: RigState::Aligned,
+            views_total: 8,
+            ..StepFacts::default()
+        };
+        let rows = [
+            (StepFacts::default(), Step::Import, "Pick a camera rig first."),
+            (StepFacts::default(), Step::Checklist, ""),
+            (
+                StepFacts {
+                    rig: RigState::Picked,
+                    ..aligned
+                },
+                Step::Import,
+                "Align the mesh to the rig first (Locate Inclusion from Photos, step 2).",
+            ),
+            (
+                StepFacts {
+                    with_white_frame: 1,
+                    ..aligned
+                },
+                Step::Calibration,
+                "Load a stone photo and a white frame for at least two views first.",
+            ),
+            (
+                StepFacts {
+                    with_white_frame: 8,
+                    ..aligned
+                },
+                Step::Masks,
+                "Prepare the photos first (Photos step).",
+            ),
+            (
+                StepFacts {
+                    with_white_frame: 8,
+                    prepared_views: 8,
+                    ..aligned
+                },
+                Step::Fit,
+                "Apply the calibration first.",
+            ),
+            (
+                StepFacts {
+                    fit: FitState::NotDone,
+                    ..done()
+                },
+                Step::Compare,
+                "Run the fit first.",
+            ),
+        ];
+        for (facts, step, reason) in rows {
+            assert_eq!(closed_reason(step, &facts), reason, "{step:?}");
+            let busy = StepFacts {
+                busy: true,
+                ..facts
+            };
+            for step in Step::ALL {
+                assert_eq!(closed_reason(step, &busy), RUNNING, "{step:?}");
+            }
+        }
+        for step in Step::ALL {
+            assert_eq!(closed_reason(step, &done()), "", "{step:?}");
+        }
+        let busy = StepFacts {
+            busy: true,
+            ..done()
+        };
+        assert_eq!(settle(Step::Fit, &busy), Step::Fit);
+    }
+
+    /// The number of a step's page in the window file is the number of the step.
+    #[test]
+    fn the_accept_step_is_the_eighth() {
+        assert_eq!(Step::Accept.index(), 7);
+        assert_eq!(Step::from_index(7), Some(Step::Accept));
+        assert_eq!(Step::Fit.index(), 5);
+        assert_eq!(Step::from_index(8), None);
+        assert_eq!(Step::from_index(-1), None);
     }
 
     #[test]

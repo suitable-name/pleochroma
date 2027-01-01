@@ -203,7 +203,7 @@ fn alexandrite_trichroic_band_sets_follow_the_cited_pleochroic_pattern() {
 /// Each built-in's `birefringence_delta` matches the target table below (a regression guard
 /// against a mistyped literal).
 #[test]
-fn m4_new_species_match_their_target_birefringence() {
+fn new_species_match_their_target_birefringence() {
     let expected: &[(&str, f32, f32)] = &[
         ("Aquamarine", -0.006, 1e-4),
         ("Morganite", -0.006, 1e-4),

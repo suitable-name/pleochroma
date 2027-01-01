@@ -1,0 +1,61 @@
+// The rules and texts of the Gem Material Editor that both dialogs share: the preset templates,
+// the optics validity sentence, the reasons Save is unavailable and the confirmation texts.
+// Every value comes from `pleochroma_editor::material_editor` through
+// `gui::optics::custom_materials::rules`; the dialog keeps no copy of them.
+
+// What a preset template fills in. `found` is false for "Custom" and for a name that is no
+// template, which change nothing.
+export struct MaterialTemplateView {
+    found: bool,
+    name: string,
+    ri: float,
+    disp: float,
+    biref: float,
+    color_idx: int,
+    crystal_system_idx: int,
+    optical_character_idx: int,
+    biaxial_delta: float,
+}
+
+export global MaterialRulesModel {
+    // The template combo's entries, in its order.
+    in property <[string]> template_labels;
+    // The note under the combo while a template is selected, and the combo's hint.
+    in property <string> templates_note;
+    in property <string> pick_hint;
+    // The confirmation titles and the discard message.
+    in property <string> delete_title;
+    in property <string> overwrite_title;
+    in property <string> discard_title;
+    in property <string> discard_text;
+
+    pure callback template(string) -> MaterialTemplateView;
+    // The combo index of a template name, -1 for a name that is no entry.
+    pure callback template_index(string) -> int;
+    // (no coefficients typed, refractive index, dispersion, optical-character index,
+    // birefringence, biaxial delta): why the optics cannot be saved, "" when they can.
+    pure callback optics_message(bool, float, float, int, float, float) -> string;
+    // (birefringence, crystal-system index, optical-character index): whether a setting that
+    // Simple mode hides is off its default.
+    pure callback advanced_in_use(float, int, int) -> bool;
+    // (name, pattern window open, curves unusable, structure range inverted, coefficients
+    // unusable): why Save is unavailable from these checks, "" when they allow it.
+    pure callback save_blocked(string, bool, bool, bool, bool) -> string;
+    // Why the typed text of the specific gravity cannot be saved, "" when it can (blank can).
+    pure callback gravity_problem(string) -> string;
+    // The number that text stands for; 0.0 for blank and for text that cannot be saved.
+    pure callback gravity_value(string) -> float;
+    // Why a typed care note or Mohs figure cannot be saved, "" when it can (blank can).
+    pure callback care_problem(string) -> string;
+    pure callback mohs_problem(string) -> string;
+    // The tooltip of the care note's row.
+    in property <string> care_tooltip;
+    // The entries of the two toughness lists: "Not recorded", then the grades, weakest first.
+    in property <[string]> toughness_words;
+    // (optical-character index): the caption and the hint of the birefringence slider.
+    pure callback birefringence_label(int) -> string;
+    pure callback birefringence_hint(int) -> string;
+    // The confirmation messages for the material called so.
+    pure callback delete_text(string) -> string;
+    pure callback overwrite_text(string) -> string;
+}

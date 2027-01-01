@@ -1,0 +1,105 @@
+// One recipe row of the Physics section, with its Sources popover.
+
+import { Theme } from "../../../theme.slint";
+import { PhysicscolorModel, PhysicsRow } from "../../../models/physics_color.slint";
+import { PopupPlace } from "../../../models/popup_place.slint";
+import { IconButton } from "../../icon_button.slint";
+import { KitPopover } from "@pleochroma-kit/components/kit/menu.slint";
+import { Chip, PhysSlider } from "parts.slint";
+
+// One recipe row in two lines (the label, amount, lock, Sources and remove, then the slider at
+// full width) and the estimated-data note under it.
+export component PhysicsRowItem inherits Rectangle {
+    in property <PhysicsRow> item;
+    in property <bool> fractions;
+    height: col.preferred-height + 4px;
+
+    col := VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: root.item.label;
+                font-size: 11px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: root.fractions ? root.item.fraction_text + "  " + root.item.amount_text : root.item.amount_text;
+                font-size: 10px;
+                color: Theme.accent-cyan;
+                horizontal-stretch: 0;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+            chip-item := Chip {
+                text: root.item.locked ? "Locked" : "Lock";
+                hint: root.item.locked ? "This amount is locked: the color solver will not change it. Press to unlock." : "Lock this amount so the color solver does not change it.";
+                on: root.item.locked;
+                checkable: true;
+                clicked => { PhysicscolorModel.lock_toggled(root.item.id); }
+            }
+            Chip {
+                text: "Sources";
+                hint: "Show where the data for this item comes from.";
+                clicked => { sources_popup.show(); }
+            }
+            icon-button-item := IconButton {
+                icon: @image-url("../../../icons/close.svg");
+                hint: "Remove " + root.item.label + " from the recipe";
+                tint: Theme.danger;
+                hover_fill: Theme.danger-surface-hover;
+                glyph: 10px;
+                width: 22px;
+                height: 22px;
+                clicked => { PhysicscolorModel.remove_item(root.item.id); }
+            }
+        }
+        phys-slider-item := PhysSlider {
+            label: "Amount of " + root.item.label;
+            value: root.fractions ? root.item.fraction : root.item.slider;
+            changed(v) => {
+                if (root.fractions) {
+                    PhysicscolorModel.fraction_changed(root.item.id, v);
+                } else {
+                    PhysicscolorModel.amount_changed(root.item.id, v);
+                }
+            }
+            released => { PhysicscolorModel.amount_released(); }
+        }
+        if root.item.tier != "" : Text {
+            text: root.item.tier + (root.item.estimated ? " - treat the strength as approximate" : "");
+            font-size: 9px;
+            color: root.item.estimated ? Theme.accent-amber : Theme.success;
+            wrap: word-wrap;
+        }
+        if root.item.estimated && root.item.tier == "" : Text {
+            text: "estimated data (" + root.item.confidence + ") - treat the strength as approximate";
+            font-size: 9px;
+            color: Theme.accent-amber;
+            wrap: word-wrap;
+        }
+    }
+
+    sources_popup := PopupWindow {
+        x: 0px;
+        y: PopupPlace.offset_y(root.absolute-position.y, root.height, self.height, 4px);
+        width: 340px;
+        height: PopupPlace.fit_height(root.absolute-position.y, root.height, src_col.preferred-height, 4px);
+        close-policy: close-on-click-outside;
+        KitPopover {
+            title: "Sources";
+            close => { sources_popup.close(); }
+            src_col := VerticalLayout {
+                padding: 8px;
+                spacing: 4px;
+                Text { text: "Sources \u{2014} " + root.item.label; font-size: 11px; font-weight: 700; color: Theme.text-primary; }
+                Text { text: root.item.sources; font-size: 9px; color: Theme.text-secondary; wrap: word-wrap; }
+            }
+        }
+    }
+}

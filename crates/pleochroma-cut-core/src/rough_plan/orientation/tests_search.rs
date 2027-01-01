@@ -14,9 +14,9 @@ use crate::{
         Axis, CandidateDesign, CutOrder, DesignPlacement, PlacedStone, PlanProgress, PlanSettings,
         RoughBase, RoughBlock, RoughLayout, RoughModel,
         fit::{
-            DesignHull, FitInput, SingleFit, StonePose, fit_shortlisted_in_cone,
+            DesignHull, FitInput, FitPass, SingleFit, StonePose, fit_shortlisted_for_pass,
             fit_single_stones_ruled, merge_fits, merge_fits_scored, merge_rule_passes,
-            rescale_pose, rule_passes, screen_designs_in_cone,
+            rescale_pose, rule_passes, screen_designs_for_pass,
         },
         piece::{ASSIGNMENTS, Norm, stone_value},
         plan::{PlanInput, PlanPath, plan},
@@ -441,6 +441,8 @@ fn a_tight_required_cone_still_finds_its_fit_off_the_grid() {
     }
 }
 
+/// A Required rule with an azimuth target and a 5 degree tolerance fits without the top-up
+/// asking `unit_circle` for a spin count that is not a power of two.
 #[test]
 fn a_required_azimuth_rule_fits_inside_its_cone() {
     // An azimuth target leaves too few directions of the coarse grids in a 5 degree cone, so the
@@ -564,8 +566,10 @@ fn rescaling_with_a_locked_piece_keeps_the_stone_out_of_its_shell() {
     );
 }
 
+/// The passes of no rule, a Required and a Preferred rule are Plain, Cone and
+/// Cone plus Scored; the chunk-level pieces of every pass join to the sequential fit.
 #[test]
-fn a_rules_passes_are_its_cone_and_for_a_preferred_rule_also_the_open_fit() {
+fn a_rules_passes_are_its_cone_and_for_a_preferred_rule_also_the_scored_fit() {
     let up = CrystalOrientation::from_angles(0.0, 0.0, None);
     let required = rule_of(
         OrientationRuleKind::TableAcross,
@@ -574,11 +578,14 @@ fn a_rules_passes_are_its_cone_and_for_a_preferred_rule_also_the_open_fit() {
         up,
     );
     let preferred = rule_of(OrientationRuleKind::TableAcross, 15.0, HALF_PERCENT, up);
-    assert_eq!(rule_passes(None), vec![None]);
-    assert_eq!(rule_passes(Some(&required)), vec![Some(required)]);
+    assert_eq!(rule_passes(None), vec![FitPass::Plain]);
+    assert_eq!(rule_passes(Some(&required)), vec![FitPass::Cone(required)]);
     assert_eq!(
         rule_passes(Some(&preferred)),
-        vec![Some(preferred.as_required()), None]
+        vec![
+            FitPass::Cone(preferred.as_required()),
+            FitPass::Scored(preferred)
+        ]
     );
 
     // The chunk-level pieces the window runs equal the sequential fit.
@@ -592,20 +599,13 @@ fn a_rules_passes_are_its_cone_and_for_a_preferred_rule_also_the_open_fit() {
         let expected =
             fit_single_stones_ruled(&input, Some(rule), &mut |_| true).expect("not cancelled");
         let mut passes = Vec::new();
-        for cone in rule_passes(Some(rule)) {
-            let scores =
-                screen_designs_in_cone(&coarse, &hulls, None, cone.as_ref(), &mut |_| true)
-                    .expect("not cancelled");
+        for pass in rule_passes(Some(rule)) {
+            let scores = screen_designs_for_pass(&coarse, &hulls, None, &pass, &mut |_| true)
+                .expect("not cancelled");
             assert_eq!(scores.len(), hulls.len());
-            let fits = fit_shortlisted_in_cone(
-                &region,
-                &hulls,
-                &settings,
-                None,
-                cone.as_ref(),
-                &mut |_| true,
-            )
-            .expect("not cancelled");
+            let fits =
+                fit_shortlisted_for_pass(&region, &hulls, &settings, None, &pass, &mut |_| true)
+                    .expect("not cancelled");
             passes.push(merge_fits(fits, 3));
         }
         assert_eq!(merge_rule_passes(Some(rule), passes, 3), expected);
@@ -630,6 +630,8 @@ pub(super) fn stone_at_origin(size: f64) -> PlacedStone {
     }
 }
 
+/// Every assignment must give a re-fit (`expect`, no `continue` that passes when the
+/// re-fit is `None` for every case).
 #[test]
 fn re_fitting_a_block_piece_keeps_the_piece_and_honours_the_assignment() {
     let settings = settings_with(1, 0.0, 0.1, 0.5);
@@ -707,6 +709,7 @@ pub(super) fn apart(a: &PlacedStone, b: &PlacedStone, slack: f64) -> bool {
 use super::refit_shaped_piece;
 use crate::rough_plan::{shape::mesh_fixture::box_hull, shaped::ShapedCtx};
 
+/// A Preferred rule ranks by `volume * factor` before the result is cut to `keep`.
 #[test]
 fn a_preferred_rule_ranks_the_designs_before_it_cuts_to_the_number_kept() {
     let model = block_model(12.0, 12.0, 12.0);
@@ -732,6 +735,8 @@ fn a_preferred_rule_ranks_the_designs_before_it_cuts_to_the_number_kept() {
     }
 }
 
+/// The automatic Re-Fit of a shaped piece takes the largest `volume * factor`, not the
+/// largest volume.
 #[test]
 fn re_fitting_a_shaped_piece_takes_the_largest_value_not_the_largest_volume() {
     let settings = settings_with(1, 0.0, 0.0, 0.5);
@@ -753,11 +758,13 @@ fn re_fitting_a_shaped_piece_takes_the_largest_value_not_the_largest_volume() {
     let factors = Norm::of(&design).factors;
     // The best assignment by value, the first of equals, among those the rule allows.
     let mut best: Option<(f64, f64)> = None;
+    let mut largest_volume = 0.0_f64;
     for (orient, factor) in factors.iter().enumerate() {
         if *factor <= 0.0 {
             continue;
         }
         if let Some(placed) = refit_shaped_piece(&ctx, &settings, &design, &stone, Some(orient)) {
+            largest_volume = largest_volume.max(placed.volume_mm3);
             let value = placed.volume_mm3 * factor;
             if best.is_none_or(|(held, _)| value > held) {
                 best = Some((value, placed.volume_mm3));
@@ -765,6 +772,12 @@ fn re_fitting_a_shaped_piece_takes_the_largest_value_not_the_largest_volume() {
         }
     }
     let (_, volume) = best.expect("some assignment fits the piece");
+    // The case only discriminates when the largest raw volume is not the best value:
+    // a search for the largest volume would return `largest_volume`.
+    assert!(
+        largest_volume > volume + 1e-9,
+        "the piece must hold a larger stone off the rule: {largest_volume} vs {volume}"
+    );
     let automatic = refit_shaped_piece(&ctx, &settings, &design, &stone, None)
         .expect("the automatic choice fits too");
     assert!(

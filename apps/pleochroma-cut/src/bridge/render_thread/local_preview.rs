@@ -48,31 +48,10 @@ pub(super) struct PreviewState {
 }
 
 impl PreviewState {
-    /// The selection without a keep-final request; the tests compare [`Self::select_keeping`]
-    /// against it.
-    #[cfg(test)]
-    pub(super) fn select(
-        &mut self,
-        generation: u64,
-        moving: bool,
-        remote_active: bool,
-        target: LiveComputeTarget,
-        display_ready: bool,
-    ) -> (RenderPhase, bool) {
-        self.select_keeping(
-            generation,
-            moving,
-            remote_active,
-            target,
-            display_ready,
-            AfterFinal::Restart,
-        )
-    }
-
-    /// [`Self::select`], except that `keep_final` lets a scene that follows a FINAL phase go
-    /// straight to the final phase: no quarter-resolution bootstrap. For a change the final
-    /// picture is computed from at once (an instant re-light of a stored pose, `reshade_view`).
-    /// `false`, or a previous phase that was not final, is exactly [`Self::select`].
+    /// The phase of this frame, and whether the scene or the phase is another one than
+    /// before. A new scene begins with the quarter-resolution bootstrap, unless `after_final`
+    /// is `Keep` and the phase before it was final: then the final picture is computed at once
+    /// (an instant re-light of a stored pose, `reshade_view`).
     pub(super) fn select_keeping(
         &mut self,
         generation: u64,
@@ -147,7 +126,7 @@ pub(super) struct DragGesture {
 
 impl DragGesture {
     /// `handoff_moving` is the orchestrator's settled-motion flag
-    /// (`RenderContext::camera_moving`); `drag_held` the raw button state.
+    /// (`RenderContext::holds.camera_moving`); `drag_held` the raw button state.
     pub(super) fn moving(
         &mut self,
         handoff_moving: bool,
@@ -210,15 +189,33 @@ pub fn effective_dimensions(
 mod tests {
     use super::*;
 
+    /// The selection of a scene that asks for nothing special after a final picture.
+    fn select(
+        state: &mut PreviewState,
+        generation: u64,
+        (moving, remote_active): (bool, bool),
+        target: LiveComputeTarget,
+        display_ready: bool,
+    ) -> (RenderPhase, bool) {
+        state.select_keeping(
+            generation,
+            moving,
+            remote_active,
+            target,
+            display_ready,
+            AfterFinal::Restart,
+        )
+    }
+
     fn local_phase(
         state: &mut PreviewState,
         generation: u64,
         display_ready: bool,
     ) -> (RenderPhase, bool) {
-        state.select(
+        select(
+            state,
             generation,
-            false,
-            false,
+            (false, false),
             LiveComputeTarget::LocalOnly,
             display_ready,
         )
@@ -262,11 +259,12 @@ mod tests {
             (RenderPhase::Bootstrap, false)
         );
         assert_eq!(
-            state.select(1, false, true, LiveComputeTarget::Both, true),
+            select(&mut state, 1, (false, true), LiveComputeTarget::Both, true),
             (RenderPhase::Final, true),
         );
+        let target = LiveComputeTarget::RemoteOnly;
         assert_eq!(
-            state.select(2, false, false, LiveComputeTarget::RemoteOnly, true),
+            select(&mut state, 2, (false, false), target, true),
             (RenderPhase::Final, true),
         );
     }
@@ -276,22 +274,17 @@ mod tests {
     #[test]
     fn remote_only_previews_a_drag_and_only_a_live_epoch_forces_final() {
         let mut state = PreviewState::default();
+        let target = LiveComputeTarget::RemoteOnly;
         assert_eq!(
-            state
-                .select(4, true, false, LiveComputeTarget::RemoteOnly, true)
-                .0,
+            select(&mut state, 4, (true, false), target, true).0,
             RenderPhase::Moving
         );
         assert_eq!(
-            state
-                .select(4, true, true, LiveComputeTarget::RemoteOnly, true)
-                .0,
+            select(&mut state, 4, (true, true), target, true).0,
             RenderPhase::Final
         );
         assert_eq!(
-            state
-                .select(4, false, false, LiveComputeTarget::RemoteOnly, true)
-                .0,
+            select(&mut state, 4, (false, false), target, true).0,
             RenderPhase::Final
         );
     }
@@ -299,10 +292,9 @@ mod tests {
     #[test]
     fn moving_preview_settles_once() {
         let mut state = PreviewState::default();
+        let target = LiveComputeTarget::LocalOnly;
         assert_eq!(
-            state
-                .select(3, true, false, LiveComputeTarget::LocalOnly, true)
-                .0,
+            select(&mut state, 3, (true, false), target, true).0,
             RenderPhase::Moving,
         );
         state.published();
@@ -337,8 +329,8 @@ mod tests {
         for held in [false, true, true, false] {
             let moving = drag.moving(false, held, 5);
             assert!(!moving, "held={held}");
-            let (phase, changed) =
-                state.select(5, moving, false, LiveComputeTarget::LocalOnly, true);
+            let target = LiveComputeTarget::LocalOnly;
+            let (phase, changed) = select(&mut state, 5, (moving, false), target, true);
             assert_eq!((phase, changed), (RenderPhase::Final, false), "held={held}");
         }
     }
@@ -429,5 +421,37 @@ mod tests {
             effective_dimensions(801, 601, LocalPreviewScale::Half, true),
             (400, 300)
         );
+    }
+
+    #[test]
+    fn a_light_change_after_a_final_picture_skips_the_bootstrap_only_when_asked() {
+        let select_after = |state: &mut PreviewState, generation, keep| {
+            state.select_keeping(
+                generation,
+                false,
+                false,
+                LiveComputeTarget::LocalOnly,
+                true,
+                AfterFinal::from_keep(keep),
+            )
+        };
+        let mut state = PreviewState::default();
+        assert_eq!(select_after(&mut state, 1, false).0, RenderPhase::Bootstrap);
+        state.published();
+        assert_eq!(select_after(&mut state, 1, false).0, RenderPhase::Final);
+
+        // Without the request, a new scene starts over with the bootstrap.
+        assert_eq!(select_after(&mut state, 2, false).0, RenderPhase::Bootstrap);
+        state.published();
+        assert_eq!(select_after(&mut state, 2, false).0, RenderPhase::Final);
+
+        // With it, the new scene is final at once, and the phase boundary is reported.
+        let (phase, changed) = select_after(&mut state, 3, true);
+        assert_eq!(phase, RenderPhase::Final);
+        assert!(changed, "a new scene is a reset either way");
+
+        // Never from a view that was not final.
+        let mut fresh = PreviewState::default();
+        assert_eq!(select_after(&mut fresh, 1, true).0, RenderPhase::Bootstrap);
     }
 }

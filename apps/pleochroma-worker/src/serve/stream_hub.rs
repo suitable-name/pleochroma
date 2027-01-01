@@ -20,12 +20,15 @@
 //!
 //! # The setting
 //!
-//! `serve` builds one [`BatchSetup`] at start (with the GPU available, the hub) and hands it
-//! to every connection through its render setup. The handshake grants the connection its
-//! credits and passes them on to the request loop that serves the batches.
+//! `serve` and `join` each build one [`BatchSetup`] at start ([`BatchSetup::build`]; with the
+//! GPU available, the hub) and hand it to every connection through their render setup. The
+//! handshake grants the connection its credits (a joined worker reports them in `HELLO`) and
+//! passes them on to the request loop that serves the batches.
 
-#[cfg(feature = "gpu")]
 use std::sync::Arc;
+
+use crate::cli::ComputeMode;
+use pleochroma::renderer::gpu_backend::GpuBackend;
 
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -36,6 +39,35 @@ mod tests;
 
 #[cfg(feature = "gpu")]
 pub use gpu::{HubDelivery, HubHandle, HubItem, HubSubmit, HubTag, StreamHub};
+#[cfg(test)]
+pub use mux::HubCore;
+#[cfg(any(feature = "gpu", test))]
+pub use mux::WakeSubmitters;
+
+/// Wakes the submits that wait for room at the hub. It does not keep
+/// the connection registered.
+///
+/// It calls a [`WakeSubmitters`]: the hub's core in the program, a recording one in a test that
+/// has no GPU.
+#[cfg(any(feature = "gpu", test))]
+#[derive(Clone)]
+pub struct HubWaker {
+    target: Arc<dyn WakeSubmitters>,
+}
+
+#[cfg(any(feature = "gpu", test))]
+impl HubWaker {
+    /// A waker that calls `target`.
+    #[must_use]
+    pub fn new(target: Arc<dyn WakeSubmitters>) -> Self {
+        Self { target }
+    }
+
+    /// Makes every waiting submit test its `give_up` again.
+    pub fn wake(&self) {
+        self.target.wake_submitters();
+    }
+}
 
 /// The ring depth the credits use where no hub (and so no real stream) exists.
 pub const FALLBACK_RING: usize = 3;
@@ -67,21 +99,144 @@ pub fn credits_per_connection(ring: usize, active: usize) -> usize {
         .max(MIN_CREDITS)
 }
 
-/// How the process serves batched previews: with a GPU stream, the hub.
+/// What [`BatchSetup::refresh`] does with its hub.
+#[cfg(any(feature = "gpu", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubPlan {
+    /// The hub that exists is the right one.
+    Keep,
+    /// None exists and the lane needs one: open it.
+    Open,
+    /// The hub belongs to another backend than the lane's now: replace it.
+    Reopen,
+    /// The lane is off, CPU only or has no adapter: drop the hub.
+    Close,
+}
+
+/// Decides what the hub of a lane needs; pure, so every case is tested without an adapter.
+///
+/// `have` is the id of the backend the existing hub was opened on (`None`: no hub). `backend`
+/// is the id of the lane's backend when it has an adapter (`None`: no adapter). A hub is wanted
+/// only while the lane is on, in a mode that uses the GPU, on a backend with an adapter.
+#[cfg(any(feature = "gpu", test))]
+pub fn plan_hub(
+    have: Option<usize>,
+    lane_on: bool,
+    mode: ComputeMode,
+    backend: Option<usize>,
+) -> HubPlan {
+    let wanted = if lane_on && mode != ComputeMode::OnlyCpu {
+        backend
+    } else {
+        None
+    };
+    match (have, wanted) {
+        (_, None) => HubPlan::Close,
+        (None, Some(_)) => HubPlan::Open,
+        (Some(have), Some(wanted)) if have == wanted => HubPlan::Keep,
+        (Some(_), Some(_)) => HubPlan::Reopen,
+    }
+}
+
+/// The hub of a [`BatchSetup`] and the backend it was opened on.
+#[cfg(feature = "gpu")]
 #[derive(Default)]
+struct HubSlot {
+    hub: Option<Arc<StreamHub>>,
+    /// The address of the backend the hub was opened on.
+    backend: usize,
+}
+
+/// How the process serves batched previews: with a GPU stream, the hub.
+///
+/// The hub is made when the own lane first needs it, not only at start: a lane switched on
+/// (or into a GPU mode) while the process runs gets it through [`Self::refresh`].
 pub struct BatchSetup {
-    /// The process's stream hub; `None` without a usable GPU.
+    /// The process's stream hub; empty without a usable GPU.
     #[cfg(feature = "gpu")]
-    pub hub: Option<Arc<StreamHub>>,
+    hub: std::sync::Mutex<HubSlot>,
+    /// How long a batch session stays up with nothing in flight.
+    linger: std::time::Duration,
+}
+
+/// How long a batch session stays up with nothing in flight, so that the next batch of a busy
+/// client finds its threads and its hub registration ready: the default of
+/// [`BatchSetup::linger`].
+pub const DEFAULT_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl Default for BatchSetup {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "gpu")]
+            hub: std::sync::Mutex::default(),
+            linger: DEFAULT_LINGER,
+        }
+    }
 }
 
 impl BatchSetup {
+    /// This setting with the idle linger of its batch sessions set to `linger`.
+    #[must_use]
+    pub const fn with_linger(mut self, linger: std::time::Duration) -> Self {
+        self.linger = linger;
+        self
+    }
+
+    /// How long a batch session stays up with nothing in flight.
+    #[must_use]
+    pub const fn linger(&self) -> std::time::Duration {
+        self.linger
+    }
+
+    /// Builds the process's batch setting for the lane as it is at start (see [`Self::refresh`]).
+    #[must_use]
+    pub fn build(gpu: &Arc<GpuBackend>, compute_mode: ComputeMode, render: bool) -> Arc<Self> {
+        let setup = Self::default();
+        setup.refresh(gpu, compute_mode, render);
+        Arc::new(setup)
+    }
+
+    /// Follows the own lane: a stream hub on `gpu` exists only while `render` is set, the
+    /// compute mode is not `OnlyCpu` and the backend has an adapter ([`plan_hub`] decides; this
+    /// carries it out). It is opened the first time that holds, replaced for a different
+    /// backend and dropped when the lane stops needing it.
+    ///
+    /// A build without `gpu` has no hub: this does nothing.
+    #[cfg(feature = "gpu")]
+    pub fn refresh(&self, gpu: &Arc<GpuBackend>, compute_mode: ComputeMode, render: bool) {
+        let backend = Arc::as_ptr(gpu).addr();
+        let mut slot = crate::blocks::lock::lock(&self.hub);
+        let have = slot.hub.as_ref().map(|_| slot.backend);
+        let adapter = gpu.adapter_label().is_some().then_some(backend);
+        match plan_hub(have, render, compute_mode, adapter) {
+            HubPlan::Keep => {}
+            HubPlan::Open | HubPlan::Reopen => {
+                slot.hub = StreamHub::open(gpu).map(Arc::new);
+                slot.backend = backend;
+            }
+            HubPlan::Close => slot.hub = None,
+        }
+    }
+
+    /// Follows the own lane; a build without `gpu` has no hub, so this does nothing.
+    #[cfg(not(feature = "gpu"))]
+    pub const fn refresh(&self, _gpu: &Arc<GpuBackend>, _compute_mode: ComputeMode, _render: bool) {
+        let _ = self;
+    }
+
+    /// The hub batches use now: `None` while the lane is off, on the CPU only, or without a GPU.
+    #[cfg(feature = "gpu")]
+    #[must_use]
+    pub fn hub(&self) -> Option<Arc<StreamHub>> {
+        crate::blocks::lock::lock(&self.hub).hub.clone()
+    }
+
     /// The credits a connection starting now is granted: its share of the hub's credits, or
     /// the default credits where no hub exists (items then run on the CPU).
     #[must_use]
     pub fn credits_for_new_connection(&self) -> u16 {
         #[cfg(feature = "gpu")]
-        let credits = self.hub.as_ref().map_or_else(
+        let credits = self.hub().map_or_else(
             || credits_default(FALLBACK_RING),
             |hub| hub.credits_for_new_connection(),
         );

@@ -43,10 +43,10 @@
 //!
 //! # Batch layout
 //!
-//! A state row is `[global (d_global) | tier 0 (d_tier) | ... | tier max_tiers-1]`, exactly what
-//! `GemstoneObservation::flatten(max_tiers)` produces (global token followed by the padded tier
-//! tokens). Tiers beyond `n_tiers[i]` are padding: they are masked out of attention (keys), of the
-//! pooled value input, of the log-probability and of the entropy.
+//! A state row is `[global (d_global) | tier 0 (d_tier) | ... | tier max_tiers-1]`, as produced by
+//! `GemstoneObservation::flatten(max_tiers)`. Each mini-batch is packed to the tier bucket that
+//! covers its longest real row, bounded by `max_tiers`. Within that bucket, padding is masked out
+//! of attention (keys), pooled value input, log-probability and entropy.
 //!
 //! # Free-tier mask (action objective)
 //!
@@ -59,7 +59,7 @@
 
 use burn::{
     module::{ModuleVisitor, Param},
-    optim::{AdamConfig, GradientsParams, ModuleOptimizer, decay::WeightDecayConfig},
+    optim::{GradientsParams, ModuleOptimizer},
     prelude::*,
     tensor::TensorData,
 };
@@ -67,10 +67,17 @@ use std::time::Instant;
 
 pub(crate) use super::burn_model::{host_scalar, host_vec};
 use super::{
-    PpoConfig, TrainError, TrainingMetrics, effective_learning_rate,
+    PpoConfig, TrainError, TrainingMetrics,
     burn_model::{BurnSetAttention, COUNT_CLAMP_MAX},
-    burn_model_host::{PackDims, pack_states},
+    burn_model_host::{PackDims, pack_states, tier_bucket},
+    burn_recovery_optimizer::adam_config,
+    effective_learning_rate,
+    ppo::exceeds_kl_target,
 };
+#[path = "burn_ppo_metrics.rs"]
+mod metrics;
+use metrics::{Attempt, BatchRecord, RolloutMetrics};
+
 use crate::model::{
     GemstoneSetAttentionNetwork, Prng,
     policy::{HALF_LN_2PI, HALF_LN_2PI_E},
@@ -79,9 +86,6 @@ use crate::model::{
 /// Largest `max_tiers` accepted by the trainer; bounds the attention sequence length and memory.
 pub const MAX_TIERS_LIMIT: usize = 128;
 
-/// The update loop stops after the first mini-batch whose approximate KL exceeds this multiple of
-/// `target_kl` (checked after every mini-batch, not once per epoch).
-const KL_STOP_FACTOR: f32 = 1.5;
 /// Added to the gradient norm in the clipping scale `max_norm / (norm + EPS)`.
 const CLIP_NORM_EPS: f32 = 1.0e-6;
 /// Largest standard deviation accepted for the critic targets. Larger targets mean the rewards were
@@ -113,41 +117,12 @@ pub(crate) fn masked_log_prob_and_entropy(
     (log_prob, entropy)
 }
 
-/// The PPO clipped surrogate: `(policy_loss, ratio, log_ratio)` with shapes `[1]`, `[batch, 1]`,
-/// `[batch, 1]`. The log-ratio is clamped to ±10 before the exponential.
-pub(crate) fn clipped_surrogate(
-    new_log_prob: Tensor<2>,
-    old_log_probs: Tensor<2>,
-    advantages: Tensor<2>,
-    eps: f32,
-) -> (Tensor<1>, Tensor<2>, Tensor<2>) {
-    let log_ratio = (new_log_prob - old_log_probs).clamp(-10.0, 10.0);
-    let ratio = log_ratio.clone().exp();
+fn clipped_surrogate(log_ratio: Tensor<2>, advantages: Tensor<2>, eps: f32) -> Tensor<2> {
+    let ratio = log_ratio.clamp(-10.0, 10.0).exp();
     let surr1 = ratio.clone() * advantages.clone();
-    let surr2 = ratio.clone().clamp(1.0 - eps, 1.0 + eps) * advantages;
-
+    let surr2 = ratio.clamp(1.0 - eps, 1.0 + eps) * advantages;
     let diff_surr = (surr1.clone() - surr2.clone()).abs();
-    let min_surr = (surr1 + surr2 - diff_surr).mul_scalar(0.5);
-    (-min_surr.mean(), ratio, log_ratio)
-}
-
-/// Clip fraction and approximate KL of a mini-batch from the ratios the loss used.
-pub(crate) fn ratio_stats(
-    ratio: Tensor<2>,
-    log_ratio: Tensor<2>,
-    eps: f32,
-) -> (Tensor<1>, Tensor<1>) {
-    let clip_fraction = (ratio
-        .clone()
-        .sub_scalar(1.0)
-        .abs()
-        .greater_elem(eps)
-        .float())
-    .mean();
-    let approx_kl = (ratio.sub_scalar(1.0) - log_ratio)
-        .mean()
-        .clamp(0.0, COUNT_CLAMP_MAX);
-    (clip_fraction, approx_kl)
+    (surr1 + surr2 - diff_surr).mul_scalar(0.5)
 }
 
 /// Sums the squared entries of every parameter gradient into one device scalar.
@@ -189,10 +164,9 @@ impl ModuleVisitor for GradScale<'_> {
 fn global_grad_norm(grads: &GradientsParams, model: &BurnSetAttention) -> Result<f32, TrainError> {
     let mut visitor = GradSquareSum { grads, total: None };
     model.visit(&mut visitor);
-    match visitor.total {
-        Some(total) => host_scalar(total.sqrt()),
-        None => Ok(0.0),
-    }
+    visitor
+        .total
+        .map_or(Ok(0.0), |total| host_scalar(total.sqrt()))
 }
 
 /// Scales every gradient so the global L2 norm is at most `max_norm`.
@@ -244,7 +218,7 @@ pub struct TrainBatch<'a> {
     pub n_tiers: &'a [usize],
     /// Free-tier mask of each sample: `free_tiers[i][k]` is `true` when the sampled action of real
     /// tier `k` reaches the environment (`GemstoneObservation::free_tier_mask`). Its length is
-    /// exactly `n_tiers[i]`; the trainer pads it with `false` up to `max_tiers`. Non-free tiers are
+    /// exactly `n_tiers[i]`; the trainer pads it with `false` to the mini-batch width. Non-free tiers are
     /// excluded from log-prob, entropy and sampling.
     pub free_tiers: &'a [Vec<bool>],
 }
@@ -356,9 +330,29 @@ pub struct ModelShape {
     pub num_heads: usize,
     /// Transformer layers.
     pub num_layers: usize,
-    /// Padded tier count of the training batches: the largest design in the data set, at most
-    /// [`MAX_TIERS_LIMIT`]. Designs with more tiers must be rejected when the data set is loaded.
+    /// Architectural tier limit and input layout width, at most [`MAX_TIERS_LIMIT`].
+    /// A PPO mini-batch can use a narrower device width.
     pub max_tiers: usize,
+}
+
+impl ModelShape {
+    pub(super) fn validate(self, config: &PpoConfig) -> Result<(), TrainError> {
+        config.validate()?;
+        if self.max_tiers == 0 || self.max_tiers > MAX_TIERS_LIMIT {
+            return Err(TrainError::InvalidConfig(format!(
+                "max_tiers must be 1..={MAX_TIERS_LIMIT} (got {})",
+                self.max_tiers
+            )));
+        }
+        GemstoneSetAttentionNetwork::validate_architecture(
+            self.d_tier,
+            self.d_global,
+            self.d_model,
+            self.num_heads,
+            self.num_layers,
+        )
+        .map_err(|error| TrainError::InvalidConfig(error.to_string()))
+    }
 }
 
 /// Mini-batch tensors on the training device.
@@ -366,13 +360,21 @@ struct PackedBatch {
     tiers: Tensor<3>,
     globals: Tensor<2>,
     actions: Tensor<2>,
-    /// Real-tier mask (attention keys, value pooling), `[batch, max_tiers]`.
+    /// Real-tier mask (attention keys, value pooling), `[batch, width]`.
     mask: Tensor<2>,
-    /// Action mask = real AND free (log-prob, entropy), `[batch, max_tiers]`.
+    /// Action mask = real AND free (log-prob, entropy), `[batch, width]`.
     action_mask: Tensor<2>,
     returns: Tensor<2>,
     advantages: Tensor<2>,
     old_log_probs: Tensor<2>,
+}
+
+struct PpoObjective {
+    policy_surrogate: Tensor<2>,
+    squared_error: Tensor<2>,
+    entropy: Tensor<2>,
+    log_ratio: Tensor<2>,
+    total_loss: Tensor<1>,
 }
 
 /// Whether tier `k` of a sample with `n` real tiers is real and free (its action reaches the
@@ -387,39 +389,25 @@ pub struct BurnTrainer {
     /// Geometric Set Attention model instance.
     pub model: BurnSetAttention,
     /// Module optimizer with autograd.
-    pub optimizer: ModuleOptimizer,
+    pub(super) optimizer: ModuleOptimizer,
     /// PPO hyperparameter configuration.
-    pub config: PpoConfig,
+    pub(super) config: PpoConfig,
     /// Target device.
     pub device: Device,
-    /// Padded tier count of the batches this trainer accepts.
+    /// Architectural tier limit and flat input layout width.
     pub max_tiers: usize,
     /// Optimizer steps taken so far (drives the learning-rate schedule).
     pub(crate) updates: u64,
     /// Mini-batch shuffling generator.
     pub(crate) shuffle: Prng,
+    pub(super) shuffle_seed: u64,
+    pub(super) schedule_offset: u64,
+    pub(super) schedule_source_iteration: Option<u64>,
+    pub(super) ambiguous_decay_history: bool,
+    pub(super) inherited_adam_state: bool,
 }
 
 impl BurnTrainer {
-    /// Adam over every parameter, optionally with coupled L2 weight decay.
-    ///
-    /// Gradient clipping is **not** configured here: Burn's built-in clipping works per parameter
-    /// tensor, so the global norm is clipped by `clip_global_grad_norm` before the step. Weight
-    /// decay is Burn's `WeightDecay` gradient transform: it adds `penalty * tensor` to the
-    /// gradient and leaves the optimizer state (two Adam moments per parameter) unchanged, so a
-    /// recovery snapshot written under one decay value restores cleanly. The penalty is part of
-    /// [`PpoConfig`] and of the trainer's recovery identity, so a resumed run cannot silently
-    /// change it.
-    fn build_optimizer(weight_decay: f32) -> ModuleOptimizer {
-        let config = AdamConfig::new();
-        let config = if weight_decay > 0.0 {
-            config.with_weight_decay(Some(WeightDecayConfig::new(weight_decay)))
-        } else {
-            config
-        };
-        config.init()
-    }
-
     /// Initialize trainer targeting `device`.
     ///
     /// # Errors
@@ -427,13 +415,7 @@ impl BurnTrainer {
     /// [`TrainError::InvalidConfig`] for an invalid [`PpoConfig`], a zero or oversized `max_tiers`
     /// (limit [`MAX_TIERS_LIMIT`]) or invalid model dimensions.
     pub fn new(shape: ModelShape, config: PpoConfig, device: Device) -> Result<Self, TrainError> {
-        config.validate()?;
-        if shape.max_tiers == 0 || shape.max_tiers > MAX_TIERS_LIMIT {
-            return Err(TrainError::InvalidConfig(format!(
-                "max_tiers must be 1..={MAX_TIERS_LIMIT} (got {})",
-                shape.max_tiers
-            )));
-        }
+        shape.validate(&config)?;
         let autodiff_device = device.autodiff();
         let model = BurnSetAttention::new(
             shape.d_tier,
@@ -443,7 +425,7 @@ impl BurnTrainer {
             shape.num_layers,
             &autodiff_device,
         )?;
-        let optimizer = Self::build_optimizer(config.weight_decay);
+        let optimizer = adam_config(config.weight_decay).init();
         Ok(Self {
             model,
             optimizer,
@@ -452,62 +434,20 @@ impl BurnTrainer {
             max_tiers: shape.max_tiers,
             updates: 0,
             shuffle: Prng::new(0),
+            shuffle_seed: 0,
+            schedule_offset: 0,
+            schedule_source_iteration: None,
+            ambiguous_decay_history: false,
+            inherited_adam_state: false,
         })
     }
 
     /// Seed the mini-batch shuffling generator (default seed 0); same seed, same update sequence.
     #[must_use]
     pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.shuffle_seed = seed;
         self.shuffle = Prng::new(seed);
         self
-    }
-
-    /// Replace the model weights with those of a pure-Rust network and reset the optimizer state.
-    ///
-    /// Used for an inference-weight warm start or to refresh the rollout policy. For full
-    /// recovery, including moments and schedule position, use [`Self::restore_training_state`].
-    ///
-    /// # Errors
-    ///
-    /// [`TrainError::ShapeMismatch`] when the network's dimensions differ from this trainer's
-    /// model or its arrays are inconsistent; the current model is left untouched.
-    pub fn load_weights(&mut self, net: &GemstoneSetAttentionNetwork) -> Result<(), TrainError> {
-        if net.d_tier != self.model.d_tier
-            || net.d_global != self.model.d_global
-            || net.d_model != self.model.d_model
-            || net.num_heads != self.model.num_heads
-            || net.attn_layers.len() != self.model.num_layers
-        {
-            return Err(TrainError::ShapeMismatch(format!(
-                "network (d_tier {}, d_global {}, d_model {}, heads {}, layers {}) does not match the trainer model \
-                 (d_tier {}, d_global {}, d_model {}, heads {}, layers {})",
-                net.d_tier,
-                net.d_global,
-                net.d_model,
-                net.num_heads,
-                net.attn_layers.len(),
-                self.model.d_tier,
-                self.model.d_global,
-                self.model.d_model,
-                self.model.num_heads,
-                self.model.num_layers
-            )));
-        }
-        self.model = BurnSetAttention::from_set_attention(net, &self.device)?;
-        self.optimizer = Self::build_optimizer(self.config.weight_decay);
-        Ok(())
-    }
-
-    /// Number of optimizer steps taken so far.
-    #[must_use]
-    pub const fn update_count(&self) -> u64 {
-        self.updates
-    }
-
-    /// Restores the optimizer-step count of a resumed run, so the learning-rate schedule
-    /// continues where the checkpoint left it.
-    pub const fn set_update_count(&mut self, updates: u64) {
-        self.updates = updates;
     }
 
     /// An inference copy of the trainer's current model, for batched rollouts
@@ -531,7 +471,15 @@ impl BurnTrainer {
     /// batched rollout forward shares (`pack_states`); the PPO-only columns (actions, action
     /// mask, returns, advantages, old log-probabilities) are packed here.
     fn pack(&self, batch: &TrainBatch<'_>, idx: &[usize]) -> PackedBatch {
-        let mt = self.max_tiers;
+        let real_tiers = idx.iter().map(|&i| batch.n_tiers[i]).max().unwrap_or(1);
+        // Batches are validated against the architectural limit before selecting a width.
+        // The forward and loss use no tensor RNG. The shuffled row order and supplied action
+        // coordinates therefore retain their original association at every width.
+        let width = tier_bucket(real_tiers, self.max_tiers);
+        self.pack_at_width(batch, idx, width)
+    }
+
+    fn pack_at_width(&self, batch: &TrainBatch<'_>, idx: &[usize], mt: usize) -> PackedBatch {
         let b = idx.len();
         let mut actions = Vec::with_capacity(b * mt);
         let mut action_mask = Vec::with_capacity(b * mt);
@@ -540,18 +488,18 @@ impl BurnTrainer {
         let mut old_lp = Vec::with_capacity(b);
 
         for &i in idx {
-            let a = &batch.actions[i];
-            actions.extend_from_slice(a);
-            actions.resize(actions.len() + (mt - a.len()), 0.0);
             let n = batch.n_tiers[i];
             let free = &batch.free_tiers[i];
-            action_mask.extend((0..mt).map(|k| {
+            for (k, &action) in batch.actions[i][..mt].iter().enumerate() {
                 if is_action_tier(k, n, free) {
-                    1.0f32
+                    actions.push(action);
+                    action_mask.push(1.0f32);
                 } else {
-                    0.0
+                    // Masked coordinates must be finite even after squaring in the Gaussian.
+                    actions.push(0.0);
+                    action_mask.push(0.0);
                 }
-            }));
+            }
             returns.push(batch.returns[i]);
             advantages.push(batch.advantages[i]);
             old_lp.push(batch.old_log_probs[i]);
@@ -589,62 +537,46 @@ impl BurnTrainer {
         &mut self,
         batch: &TrainBatch<'_>,
         idx: &[usize],
-    ) -> Result<TrainingMetrics, TrainError> {
+    ) -> Result<BatchRecord, TrainError> {
         let packing_started = Instant::now();
-        let p = self.pack(batch, idx);
+        let packed = self.pack(batch, idx);
         let packing_ms = packing_started.elapsed().as_secs_f64() as f32 * 1000.0;
+        self.train_packed(packed, packing_ms)
+    }
+
+    fn train_packed(
+        &mut self,
+        packed: PackedBatch,
+        packing_ms: f32,
+    ) -> Result<BatchRecord, TrainError> {
         let update_started = Instant::now();
-        let out = self.model.forward(p.tiers, p.globals, p.mask);
-        let (new_log_prob, entropy_per_sample) =
-            masked_log_prob_and_entropy(p.actions, out.mean, out.log_std, p.action_mask);
-
-        let eps = self.config.clip_epsilon;
-        let (policy_loss, ratio, log_ratio) =
-            clipped_surrogate(new_log_prob, p.old_log_probs, p.advantages, eps);
-        let (clip_fraction, approx_kl) = ratio_stats(ratio, log_ratio, eps);
-
-        let val_diff = out.value - p.returns;
-        let value_loss = (val_diff.clone() * val_diff).mean().mul_scalar(0.5);
-        let entropy = entropy_per_sample.mean();
-
-        let total_loss = policy_loss.clone()
-            + value_loss.clone().mul_scalar(self.config.value_loss_coeff)
-            - entropy.clone().mul_scalar(self.config.entropy_coeff);
-
-        // One read-back for the losses and the device-reduced KL and clip metrics, before any step.
+        let [rows, _] = packed.actions.dims();
+        let PpoObjective {
+            policy_surrogate,
+            squared_error,
+            entropy,
+            log_ratio,
+            total_loss,
+        } = self.ppo_objective(packed);
         let stats = host_vec(Tensor::cat(
-            vec![policy_loss, value_loss, entropy, approx_kl, clip_fraction],
+            vec![
+                policy_surrogate.reshape([rows]),
+                squared_error.reshape([rows]),
+                entropy.reshape([rows]),
+                log_ratio.reshape([rows]),
+                total_loss.clone(),
+            ],
             0,
         ))?;
-        let [p_loss, v_loss, ent, approx_kl, clip_fraction] =
-            <[f32; 5]>::try_from(stats).map_err(|v| {
-                TrainError::Tensor(format!("expected 5 PPO statistics, read {}", v.len()))
-            })?;
-        if ![p_loss, v_loss, ent, approx_kl, clip_fraction]
-            .iter()
-            .all(|v| v.is_finite())
-        {
-            return Err(TrainError::NonFinite(format!(
-                "policy loss {p_loss}, value loss {v_loss}, entropy {ent}, approx KL {approx_kl}, \
-                 clip fraction {clip_fraction}; optimizer step skipped"
-            )));
-        }
+        let attempt = Attempt::from_readback(rows, &stats, self.config.clip_epsilon)?;
+        let approx_kl = attempt.kl / rows as f64;
 
         // This divergence belongs to the model that produced the forward above.
         // Refuse the step before mutating weights, Adam moments, or the LR cursor.
-        if approx_kl > KL_STOP_FACTOR * self.config.target_kl {
-            return Ok(TrainingMetrics {
-                policy_loss: p_loss,
-                value_loss: v_loss,
-                entropy: ent,
-                approx_kl,
-                clip_fraction,
-                early_stopped: true,
-                grad_norm: 0.0,
-                packing_ms,
-                update_ms: update_started.elapsed().as_secs_f64() as f32 * 1000.0,
-            });
+        if exceeds_kl_target(approx_kl, self.config.target_kl) {
+            return Ok(BatchRecord::refused(attempt, packing_ms, update_started));
         }
+        let next_update = self.next_update_count()?;
         let grads = GradientsParams::from_grads(total_loss.backward(), &self.model);
         let (grads, grad_norm) =
             clip_global_grad_norm(grads, &self.model, self.config.max_grad_norm)?;
@@ -652,24 +584,44 @@ impl BurnTrainer {
             self.config.learning_rate,
             self.config.lr_schedule,
             self.config.lr_floor,
-            self.updates,
+            self.schedule_position(),
         );
         self.model = self
             .optimizer
             .step(f64::from(lr), self.model.clone(), grads);
-        self.updates += 1;
+        self.updates = next_update;
 
-        Ok(TrainingMetrics {
-            policy_loss: p_loss,
-            value_loss: v_loss,
-            entropy: ent,
-            approx_kl,
-            clip_fraction,
-            early_stopped: false,
+        Ok(BatchRecord::applied(
+            attempt,
             grad_norm,
             packing_ms,
-            update_ms: update_started.elapsed().as_secs_f64() as f32 * 1000.0,
-        })
+            update_started,
+        ))
+    }
+
+    fn ppo_objective(&self, p: PackedBatch) -> PpoObjective {
+        let out = self.model.forward(p.tiers, p.globals, p.mask);
+        let (new_log_prob, entropy_per_sample) =
+            masked_log_prob_and_entropy(p.actions, out.mean, out.log_std, p.action_mask);
+        let log_ratio = new_log_prob - p.old_log_probs;
+        let policy_surrogate =
+            clipped_surrogate(log_ratio.clone(), p.advantages, self.config.clip_epsilon);
+        let val_diff = out.value - p.returns;
+        let squared_error = val_diff.clone() * val_diff;
+        let value_loss = squared_error.clone().mean().mul_scalar(0.5);
+        let total_loss = -policy_surrogate.clone().mean()
+            + value_loss.mul_scalar(self.config.value_loss_coeff)
+            - entropy_per_sample
+                .clone()
+                .mean()
+                .mul_scalar(self.config.entropy_coeff);
+        PpoObjective {
+            policy_surrogate,
+            squared_error,
+            entropy: entropy_per_sample,
+            log_ratio,
+            total_loss,
+        }
     }
 
     /// Perform a single PPO clipped surrogate optimization step over the whole batch.
@@ -685,6 +637,7 @@ impl BurnTrainer {
         batch.validate(self.model.d_global, self.model.d_tier, self.max_tiers)?;
         let idx: Vec<usize> = (0..batch.len()).collect();
         self.train_indices(batch, &idx)
+            .map(BatchRecord::into_metrics)
     }
 
     /// Multi-epoch mini-batch PPO training over a rollout buffer.
@@ -710,49 +663,28 @@ impl BurnTrainer {
         let total = batch.len();
         let mb_size = self.config.mini_batch_size.min(total);
 
-        let mut sum = TrainingMetrics::default();
-        let mut num_updates = 0usize;
-        let mut stopped_kl = None;
+        let before = self.updates;
+        let mut sum = RolloutMetrics::default();
         let mut order: Vec<usize> = (0..total).collect();
 
         'epochs: for _ in 0..self.config.epochs_per_batch {
             self.shuffle.shuffle(&mut order);
             for chunk in order.chunks(mb_size) {
-                let m = self.train_indices(batch, chunk)?;
-                add_metrics(&mut sum, &m);
-                if m.early_stopped {
-                    stopped_kl = Some(m.approx_kl);
+                let record = self.train_indices(batch, chunk)?;
+                if sum.record(&record) {
                     break 'epochs;
                 }
-                num_updates += 1;
             }
         }
 
-        let denom = (num_updates + usize::from(stopped_kl.is_some())).max(1) as f32;
-        Ok(TrainingMetrics {
-            policy_loss: sum.policy_loss / denom,
-            value_loss: sum.value_loss / denom,
-            entropy: sum.entropy / denom,
-            approx_kl: stopped_kl.unwrap_or(sum.approx_kl / denom),
-            clip_fraction: sum.clip_fraction / denom,
-            early_stopped: stopped_kl.is_some(),
-            grad_norm: sum.grad_norm / num_updates.max(1) as f32,
-            packing_ms: sum.packing_ms,
-            update_ms: sum.update_ms,
-        })
+        let metrics = sum.finish();
+        if self.updates - before != metrics.applied_minibatches as u64 {
+            return Err(TrainError::InvalidConfig(
+                "PPO Adam step count mismatch".into(),
+            ));
+        }
+        Ok(metrics)
     }
-}
-
-/// Add one update's metrics into the running sums (the mean is taken by the caller).
-fn add_metrics(sum: &mut TrainingMetrics, m: &TrainingMetrics) {
-    sum.policy_loss += m.policy_loss;
-    sum.value_loss += m.value_loss;
-    sum.entropy += m.entropy;
-    sum.clip_fraction += m.clip_fraction;
-    sum.approx_kl += m.approx_kl;
-    sum.grad_norm += m.grad_norm;
-    sum.packing_ms += m.packing_ms;
-    sum.update_ms += m.update_ms;
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use super::{
         AttachmentBlob, AttachmentsError, attachment_blobs, check_attachments_encoded,
         validate_attachments,
     },
+    names::NameRules,
     numbers::{check_numbers, check_writable_numbers},
     schema::{
         CONCAVE_FRAME_V0, CONCAVE_FRAME_V1, DESIGN_FORMAT, DESIGN_VERSION_TARGET_KINDS, DesignFile,
@@ -131,6 +132,7 @@ impl std::error::Error for DesignFileError {
 
 /// The kind of document a file holds, as far as its header or name shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FileKind {
     /// A self-contained design file (`format = "pleochroma-design"`).
     Design,
@@ -238,6 +240,17 @@ pub fn validate(file: &DesignFile) -> Result<(), DesignFileError> {
 
 /// Everything [`validate`] checks except the attachments: the document's own tables and
 /// `[meta]`.
+///
+/// For a caller that decodes the attachments itself (see [`attachment_blobs`]) and so must
+/// not decode and hash them a second time.
+///
+/// # Errors
+///
+/// The same as [`validate`], except [`DesignFileError::Attachments`].
+pub fn validate_without_attachments(file: &DesignFile) -> Result<(), DesignFileError> {
+    validate_structure(file)
+}
+
 fn validate_structure(file: &DesignFile) -> Result<(), DesignFileError> {
     let teeth = file.schedule.gear_teeth.unsigned_abs();
     if teeth == 0 || teeth > AscParseError::MAX_GEAR_TEETH {
@@ -265,7 +278,7 @@ fn validate_structure(file: &DesignFile) -> Result<(), DesignFileError> {
         });
     }
     for (index, tier) in file.concave_tiers.iter().enumerate() {
-        if tier.tool.trim().is_empty() || !tier.diameter_ratio.is_finite() {
+        if tier.tool.trim().is_empty() || !crate::limits::in_range(tier.diameter_ratio) {
             return Err(DesignFileError::ConcaveTierMissingGeometry { index });
         }
     }
@@ -319,8 +332,9 @@ pub fn parse(text: &str) -> Result<DesignFile, DesignFileError> {
 /// [`parse`] that also returns the decoded attachments, in file order.
 ///
 /// Each entry is decoded
-/// and its SHA-256 checked once, and that pass produces the blobs. The file's own
-/// `attachments` tables stay as read.
+/// and its SHA-256 checked once, and that pass produces the blobs, whose names are always
+/// ones the writer accepts (see [`attachment_blobs`]). The file's own `attachments` tables
+/// stay as read.
 ///
 /// # Errors
 ///
@@ -351,7 +365,29 @@ pub fn to_string(file: &DesignFile) -> Result<String, DesignFileError> {
     check_writable_header(file)?;
     validate_structure(file)?;
     check_writable_numbers(file)?;
-    check_attachments_encoded(&file.attachments).map_err(DesignFileError::Attachments)?;
+    check_attachments_encoded(&file.attachments, NameRules::Write)
+        .map_err(DesignFileError::Attachments)?;
+    toml::to_string_pretty(file).map_err(DesignFileError::Serialize)
+}
+
+/// Serialises a document [`parse_structure`] read, for storing it with fewer attachments.
+///
+/// It checks the structure and that the attachment entries are well formed, then writes
+/// the document. It deliberately skips the checks only [`to_string`]'s writer enforces
+/// (the writable header, the writable numbers and the portable attachment names): it stores
+/// a document the reader accepted, and a stored file must not fail for a rule only the
+/// editor's writer applies.
+/// `unknown` keys and the version as read are kept, and the header comes first.
+///
+/// # Errors
+///
+/// The validation variants of [`DesignFileError`] for a document the reader would refuse,
+/// [`DesignFileError::Attachments`] for an entry it would refuse, and
+/// [`DesignFileError::Serialize`], in practice unreachable for the named fields.
+pub fn to_string_as_read(file: &DesignFile) -> Result<String, DesignFileError> {
+    validate_structure(file)?;
+    check_attachments_encoded(&file.attachments, NameRules::Read)
+        .map_err(DesignFileError::Attachments)?;
     toml::to_string_pretty(file).map_err(DesignFileError::Serialize)
 }
 
@@ -404,5 +440,75 @@ pub fn detect_kind(bytes: &[u8]) -> FileKind {
         FileKind::Design
     } else {
         FileKind::Unknown
+    }
+}
+
+/// [`detect_kind`] for the first bytes of a file: a character cut off at their end is left out.
+#[must_use]
+pub fn detect_kind_of_head(head: &[u8]) -> FileKind {
+    match std::str::from_utf8(head) {
+        Err(error) if error.error_len().is_none() => detect_kind(&head[..error.valid_up_to()]),
+        _ => detect_kind(head),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::tests::{raw_text, sample},
+        *,
+    };
+
+    #[test]
+    fn a_head_that_ends_inside_a_character_is_still_a_design_file() {
+        let mut text = raw_text(&sample());
+        let first_table = text.find("\n[").expect("a table") + 1;
+        text.insert_str(first_table, "# Caf\u{e9}\n");
+        let letter = text.find('\u{e9}').expect("the letter");
+        // One byte into the two bytes of the letter.
+        let cut_character = letter + 1;
+        let after = letter + '\u{e9}'.len_utf8();
+        let in_table = after + text[after..].find("\n[").expect("the table") + 4;
+        let with_bom = format!("\u{feff}{text}");
+        let rows: [(&[u8], FileKind); 8] = [
+            (text.as_bytes(), FileKind::Design),
+            (&text.as_bytes()[..cut_character], FileKind::Design),
+            (&text.as_bytes()[..in_table], FileKind::Design),
+            (b"\xFF\xFE", FileKind::Unknown),
+            (
+                b"format = \"pleochroma-design\"\n\xFF\nversion = 1\n",
+                FileKind::Unknown,
+            ),
+            (b"title = \"x\"\n", FileKind::Unknown),
+            (b"", FileKind::Unknown),
+            (with_bom.as_bytes(), FileKind::Design),
+        ];
+        for (number, (head, expected)) in rows.into_iter().enumerate() {
+            assert_eq!(detect_kind_of_head(head), expected, "row {number}");
+        }
+    }
+
+    /// `to_string_as_read` stores a document the reader accepted: unknown
+    /// keys and the version as read survive, the header comes first, the result reads back
+    /// equal, and a rule only the writer enforces does not refuse it.
+    #[test]
+    fn to_string_as_read_round_trips_a_read_document() {
+        let mut file = sample();
+        file.unknown
+            .insert("future_top".to_string(), toml::Value::String("kept".into()));
+        file.schedule
+            .unknown
+            .insert("future_schedule".to_string(), toml::Value::Integer(7));
+        let text = to_string_as_read(&file).expect("stores");
+        assert!(text.starts_with("format = \"pleochroma-design\"\nversion = 1\n"));
+        assert_eq!(parse_structure(&text).expect("reads back"), file);
+
+        // A frame without concave tiers: the reader accepts it, the writer refuses it.
+        let mut odd = sample();
+        odd.concave_frame = CONCAVE_FRAME_V1.to_string();
+        assert!(to_string(&odd).is_err());
+        let stored = to_string_as_read(&odd).expect("a read document is stored as read");
+        assert_eq!(stored, raw_text(&odd));
+        assert_eq!(parse_structure(&stored).expect("reads back"), odd);
     }
 }

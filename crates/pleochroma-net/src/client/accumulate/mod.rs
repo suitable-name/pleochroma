@@ -92,17 +92,24 @@
 
 #[cfg(test)]
 mod hostile_tests;
+mod lend;
+mod pictures;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     messages::{
-        DisplayEncoding, Done, ErrorMsg, FrameHeader, Preparing, PreviewHeader, Progress, Stats,
-        StreamEvent,
+        DisplayEncoding, Done, ErrorMsg, FrameHeader, LostLight, Preparing, PreviewHeader,
+        Progress, Stats, StreamEvent,
     },
     radiance::{BYTES_PER_PIXEL, PayloadDecoder, RadianceError, checked_frame_len},
 };
 use glam::Vec3;
+pub use lend::LentBuffers;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 
 /// A `PREVIEW`'s payload, decoded and kept as the accumulator's single
 /// "most recent preview" slot -- see the module doc comment on why a new one replaces
@@ -119,6 +126,8 @@ pub struct PreviewSnapshot {
     pub samples_done: u32,
     /// The decoded, reduced-resolution radiance buffer -- `width * height` long.
     pub buffer: Vec<Vec3>,
+    /// What the snapshot's samples lost to failed field solves.
+    pub lost: LostLight,
 }
 
 /// An 8-bit picture event's payload (`DISPLAY_FRAME` or `FINAL_IMAGE`), as received.
@@ -184,7 +193,7 @@ pub enum ApplyOutcome {
 
 /// The epoch-gated radiance sum for one session's remote render.
 ///
-/// Owns a `width * height` buffer sized once at construction, zeroed every time
+/// Owns a `width * height` buffer that holds zeros every time
 /// [`begin_request`](Self::begin_request) starts a new epoch.
 pub struct Accumulator {
     width: u32,
@@ -202,7 +211,10 @@ pub struct Accumulator {
     /// must start where the previous ones ended.
     contiguous: bool,
     buffer: Vec<Vec3>,
-    samples_done: u32,
+    /// Whether `buffer` holds zeros only (an empty one does).
+    clean: bool,
+    /// Shared with [`Self::progress_counter`]; only the owner of the accumulator writes it.
+    samples_done: Arc<AtomicU32>,
     last_preview: Option<PreviewSnapshot>,
     last_display_frame: Option<PictureSnapshot>,
     final_image: Option<PictureSnapshot>,
@@ -213,6 +225,8 @@ pub struct Accumulator {
     finished: bool,
     /// Pixels skipped this epoch for a non-finite or negative component.
     dropped_pixels: u64,
+    /// See [`Self::lost_light`].
+    lost: LostLight,
     /// Reusable decompression scratch for compressed payloads.
     decoder: PayloadDecoder,
 }
@@ -276,46 +290,38 @@ impl Accumulator {
     /// [`RadianceError::TooLarge`] if the frame's byte size overflows or exceeds
     /// `framing::MAX_FRAME_LEN` ([`checked_frame_len`]).
     pub fn try_new(width: u32, height: u32) -> Result<Self, RadianceError> {
-        Self::with_decoder(width, height, PayloadDecoder::new())
+        let pixels = Self::pixel_len(width, height)?;
+        let buffer = vec![Vec3::ZERO; pixels];
+        Ok(Self::build(width, height, PayloadDecoder::new(), buffer))
     }
 
-    /// [`Self::try_new`] with a decoder the caller lends, so its scratch buffer and its
-    /// decompression context survive from one accumulator to the next. Take it back with
-    /// [`Self::into_decoder`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::try_new`].
-    pub fn with_decoder(
-        width: u32,
-        height: u32,
-        decoder: PayloadDecoder,
-    ) -> Result<Self, RadianceError> {
-        let bytes =
-            checked_frame_len(width, height).ok_or(RadianceError::TooLarge { width, height })?;
-        Ok(Self {
+    /// The pixel count of a `width * height` frame that can travel as one message.
+    fn pixel_len(width: u32, height: u32) -> Result<usize, RadianceError> {
+        checked_frame_len(width, height)
+            .map(|bytes| bytes / BYTES_PER_PIXEL)
+            .ok_or(RadianceError::TooLarge { width, height })
+    }
+
+    /// An accumulator with no current request; `buffer` holds zeros only.
+    fn build(width: u32, height: u32, decoder: PayloadDecoder, buffer: Vec<Vec3>) -> Self {
+        Self {
             width,
             height,
             current_request_id: None,
             expected_range: None,
             contiguous: false,
-            buffer: vec![Vec3::ZERO; bytes / BYTES_PER_PIXEL],
-            samples_done: 0,
+            buffer,
+            clean: true,
+            samples_done: Arc::default(),
             last_preview: None,
             last_display_frame: None,
             final_image: None,
             done_stats: None,
             finished: false,
             dropped_pixels: 0,
+            lost: LostLight::NONE,
             decoder,
-        })
-    }
-
-    /// Gives back the decoder, with its scratch buffer and decompression context, to lend to
-    /// the next accumulator ([`Self::with_decoder`]).
-    #[must_use]
-    pub fn into_decoder(self) -> PayloadDecoder {
-        self.decoder
+        }
     }
 
     /// Starts a new epoch: `request_id` becomes
@@ -331,14 +337,21 @@ impl Accumulator {
         self.current_request_id = Some(request_id);
         self.expected_range = None;
         self.contiguous = false;
-        self.buffer.fill(Vec3::ZERO);
-        self.samples_done = 0;
+        let pixels = self.width as usize * self.height as usize;
+        if self.buffer.len() != pixels {
+            self.buffer = vec![Vec3::ZERO; pixels];
+        } else if !self.clean {
+            self.buffer.fill(Vec3::ZERO);
+        }
+        self.clean = true;
+        self.samples_done.store(0, Ordering::Release);
         self.last_preview = None;
         self.last_display_frame = None;
         self.final_image = None;
         self.done_stats = None;
         self.finished = false;
         self.dropped_pixels = 0;
+        self.lost = LostLight::NONE;
     }
 
     /// [`begin_request`](Self::begin_request), plus declaring the absolute sample
@@ -376,6 +389,8 @@ impl Accumulator {
 
     /// The running `width * height` radiance sum for the current epoch -- what every
     /// current-epoch `FRAME` has summed into so far (see [`ApplyOutcome::FrameSummed`]).
+    /// May be empty before the first request of an accumulator made by
+    /// [`with_lent`](Self::with_lent).
     #[must_use]
     pub fn buffer(&self) -> &[Vec3] {
         &self.buffer
@@ -383,8 +398,34 @@ impl Accumulator {
 
     /// Samples summed into [`Self::buffer`] so far for the current epoch.
     #[must_use]
-    pub const fn samples_done(&self) -> u32 {
-        self.samples_done
+    pub fn samples_done(&self) -> u32 {
+        self.samples_done.load(Ordering::Acquire)
+    }
+
+    /// The samples summed so far, readable without the accumulator's lock.
+    #[must_use]
+    pub fn progress_counter(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.samples_done)
+    }
+
+    /// Ends the accumulator and adds its sum to `total`.
+    ///
+    /// An empty `total` takes the buffer itself, without a pass, and leaves an empty one
+    /// here; else every pixel is added and zeroed here in the same pass. A later `FRAME` of this request is refused with
+    /// [`RadianceError::FrameAfterEnd`]; [`Self::samples_done`] and the last pictures stay
+    /// readable.
+    ///
+    /// Call it once, after the request ended; `total` is empty or has this frame's length.
+    pub fn move_sum_into(&mut self, total: &mut Vec<Vec3>) {
+        if total.is_empty() {
+            *total = std::mem::take(&mut self.buffer);
+        } else {
+            for (dst, src) in total.iter_mut().zip(&mut self.buffer) {
+                *dst += std::mem::take(src);
+            }
+        }
+        self.clean = self.buffer.len() <= total.len();
+        self.finished = true;
     }
 
     /// The most recent `PREVIEW` snapshot for the current epoch, if any -- replaced
@@ -494,26 +535,8 @@ impl Accumulator {
             StreamEvent::NeedAsset { content_hash } => Ok(ApplyOutcome::NeedAsset {
                 content_hash: *content_hash,
             }),
-            StreamEvent::DisplayFrame(h) => {
-                self.last_display_frame = Some(picture(
-                    h.width,
-                    h.height,
-                    h.samples_done,
-                    h.encoding,
-                    bytes.to_vec(),
-                )?);
-                Ok(ApplyOutcome::DisplayFrameReplaced)
-            }
-            StreamEvent::FinalImage(h) => {
-                self.final_image = Some(picture(
-                    h.width,
-                    h.height,
-                    h.samples_done,
-                    h.encoding,
-                    bytes.to_vec(),
-                )?);
-                Ok(ApplyOutcome::FinalImageReceived)
-            }
+            StreamEvent::DisplayFrame(h) => self.apply_display(h, bytes.to_vec()),
+            StreamEvent::FinalImage(h) => self.apply_final(h, bytes.to_vec()),
             // Batch replies belong to a `BatchRenderRequest`, which has no accumulator
             // (every item lands in its own PNG). One reaching a single-render accumulator
             // is a stray from another request on a shared connection: dropped like any
@@ -524,8 +547,7 @@ impl Accumulator {
             | StreamEvent::BatchItemDone(_)
             | StreamEvent::BatchItemFailed(_)
             | StreamEvent::BatchDone(_)
-            | StreamEvent::LivePass(_)
-            | StreamEvent::BeamTiles(_) => Ok(ApplyOutcome::StaleDropped),
+            | StreamEvent::LivePass(_) => Ok(ApplyOutcome::StaleDropped),
         }
     }
 
@@ -543,24 +565,10 @@ impl Accumulator {
     ) -> Result<ApplyOutcome, RadianceError> {
         match event {
             StreamEvent::DisplayFrame(h) if Some(h.request_id) == self.current_request_id => {
-                self.last_display_frame = Some(picture(
-                    h.width,
-                    h.height,
-                    h.samples_done,
-                    h.encoding,
-                    payload.unwrap_or_default(),
-                )?);
-                Ok(ApplyOutcome::DisplayFrameReplaced)
+                self.apply_display(h, payload.unwrap_or_default())
             }
             StreamEvent::FinalImage(h) if Some(h.request_id) == self.current_request_id => {
-                self.final_image = Some(picture(
-                    h.width,
-                    h.height,
-                    h.samples_done,
-                    h.encoding,
-                    payload.unwrap_or_default(),
-                )?);
-                Ok(ApplyOutcome::FinalImageReceived)
+                self.apply_final(h, payload.unwrap_or_default())
             }
             _ => self.apply(event, payload.as_deref()),
         }
@@ -594,6 +602,10 @@ impl Accumulator {
             );
             return Err(RadianceError::FrameAfterEnd);
         }
+        // The buffer was lent on: this epoch is given up and nobody reads the frame.
+        if self.buffer.is_empty() && self.frame_pixels() > 0 {
+            return Ok(ApplyOutcome::StaleDropped);
+        }
         if header.samples == 0 {
             tracing::warn!(
                 request_id = header.request_id,
@@ -620,7 +632,7 @@ impl Accumulator {
             }
 
             if self.contiguous {
-                let expected = start.saturating_add(self.samples_done);
+                let expected = start.saturating_add(self.samples_done());
                 if header.first_sample != expected {
                     tracing::warn!(
                         request_id = header.request_id,
@@ -639,13 +651,13 @@ impl Accumulator {
             // ranges overlap (or a lane that over-reports its own `samples`): check the
             // CUMULATIVE total against the range's own width too (module doc comment).
             let range_len = end - start;
-            let cumulative = self.samples_done.saturating_add(header.samples);
+            let cumulative = self.samples_done().saturating_add(header.samples);
             if cumulative > range_len {
                 tracing::warn!(
                     request_id = header.request_id,
                     first_sample = header.first_sample,
                     samples = header.samples,
-                    samples_done = self.samples_done,
+                    samples_done = self.samples_done(),
                     range_len,
                     "rejecting a FRAME that would push this epoch's cumulative samples_done over \
                      the requested range's width"
@@ -656,9 +668,11 @@ impl Accumulator {
                 });
             }
         }
+        Self::check_lost(header.lost, self.frame_pixels())?;
         // Decodes straight into the running sum: a raw payload is reinterpreted in
         // place, a compressed one summed from its decompressed planes -- never an owned
         // full-frame copy first.
+        self.clean = false;
         let dropped = self.decoder.decode_and_add(
             header.encoding,
             header.raw_len,
@@ -668,10 +682,11 @@ impl Accumulator {
             &mut self.buffer,
         )?;
         self.dropped_pixels = self.dropped_pixels.saturating_add(u64::from(dropped));
-        self.samples_done = self.samples_done.saturating_add(header.samples);
-        Ok(ApplyOutcome::FrameSummed {
-            samples_done: self.samples_done,
-        })
+        self.lost = self.lost.add(header.lost, self.frame_pixels());
+        // Stored after the frame was added: whoever sees the count can rely on the sum.
+        let samples_done = self.samples_done().saturating_add(header.samples);
+        self.samples_done.store(samples_done, Ordering::Release);
+        Ok(ApplyOutcome::FrameSummed { samples_done })
     }
 
     /// The current-epoch `PREVIEW` path: refuse a preview larger than the frame, decode at
@@ -697,6 +712,7 @@ impl Accumulator {
                 frame_height: self.height,
             });
         }
+        Self::check_lost(header.lost, self.frame_pixels())?;
         let buffer = self.decoder.decode_to_vec(
             header.encoding,
             header.raw_len,
@@ -709,36 +725,8 @@ impl Accumulator {
             height: header.height,
             samples_done: header.samples_done,
             buffer,
+            lost: header.lost,
         });
         Ok(ApplyOutcome::PreviewReplaced)
     }
-}
-
-/// Builds a [`PictureSnapshot`], checking what can be checked without decoding: the
-/// dimensions stay under the frame cap, and a raw RGBA8 payload is exactly
-/// `width * height * 4` bytes. A PNG is validated when it is decoded.
-fn picture(
-    width: u32,
-    height: u32,
-    samples_done: u32,
-    encoding: DisplayEncoding,
-    bytes: Vec<u8>,
-) -> Result<PictureSnapshot, RadianceError> {
-    let expected = crate::display::rgba8_len(width, height)
-        .map_err(|_| RadianceError::PictureTooLarge { width, height })?;
-    if encoding == DisplayEncoding::Rgba8 && bytes.len() != expected {
-        return Err(RadianceError::PictureLengthMismatch {
-            width,
-            height,
-            expected_bytes: expected,
-            got_bytes: bytes.len(),
-        });
-    }
-    Ok(PictureSnapshot {
-        width,
-        height,
-        samples_done,
-        encoding,
-        bytes,
-    })
 }

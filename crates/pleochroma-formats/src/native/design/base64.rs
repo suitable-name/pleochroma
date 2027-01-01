@@ -11,6 +11,8 @@ fn sextet_char(word: u32, shift: u32) -> char {
 
 /// Encodes `bytes` as padded standard base64 on a single line.
 pub(super) fn encode(bytes: &[u8]) -> String {
+    #[cfg(test)]
+    crate::native::observe::record(crate::native::observe::Work::Encode, bytes);
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     let (triples, tail) = bytes.as_chunks::<3>();
     for &[b0, b1, b2] in triples {
@@ -39,20 +41,32 @@ pub(super) fn encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Marks a byte that is not in the alphabet in [`DECODE_TABLE`].
+const INVALID: u8 = 0xFF;
+
+/// The sextet of every byte value, [`INVALID`] for a byte outside the alphabet (`=` included).
+const DECODE_TABLE: [u8; 256] = {
+    let mut table = [INVALID; 256];
+    let mut value = 0u8;
+    while value < 64 {
+        table[ALPHABET[value as usize] as usize] = value;
+        value += 1;
+    }
+    table
+};
+
 fn sextet(byte: u8) -> Option<u32> {
-    match byte {
-        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-        b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-        b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
+    match DECODE_TABLE[usize::from(byte)] {
+        INVALID => None,
+        value => Some(u32::from(value)),
     }
 }
 
 /// Decodes strict padded standard base64: no whitespace, no URL-safe characters, length
 /// a multiple of four, padding only at the end. `None` for anything else.
 pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    crate::native::observe::record(crate::native::observe::Work::Decode, text.as_bytes());
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(4) {
         return None;

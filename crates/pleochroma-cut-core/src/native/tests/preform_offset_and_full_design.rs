@@ -62,7 +62,7 @@ fn preform_y_offset_round_trips_through_save_and_load() {
 
 /// The whole-design round trip: the one design file, with NO `.asc` text anywhere in
 /// the picture, must restore every field -- tiers (angle/indices/constraint/detached),
-/// material, girdle diameter, cheater offsets and tier notes -- plus the `.asc`-only
+/// material, girdle width, cheater offsets and tier notes -- plus the `.asc`-only
 /// header fields (`meta`) a catalogue `.asc` carries.
 #[test]
 fn the_design_file_round_trips_the_full_design_with_no_asc() {
@@ -134,7 +134,7 @@ fn printed_proportions_and_history_round_trip_through_the_design_file() {
         pw: Some(0.43),
         hw: Some(0.6),
     };
-    let history = ["Set girdle diameter to 6.50mm".to_string()];
+    let history = ["Set girdle width to 6.50 mm".to_string()];
     let extras = DesignExtras {
         history_entries: &history,
         ..DesignExtras::default()
@@ -153,6 +153,6 @@ fn printed_proportions_and_history_round_trip_through_the_design_file() {
     assert_eq!(restored.hw, props.hw);
     assert_eq!(
         loaded.history_entries,
-        vec!["Set girdle diameter to 6.50mm".to_string()]
+        vec!["Set girdle width to 6.50 mm".to_string()]
     );
 }

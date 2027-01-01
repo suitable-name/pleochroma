@@ -1,8 +1,8 @@
-//! M4, the star tier: a new crown tier between the table and the lowest crown tier (blueprint 3.5).
+//! M4, the star tier: a new crown tier between the table and the lowest crown tier.
 //!
 //! The tier is appended to the design, so it is cut after the crown tiers there are and before the
 //! table (the table is always cut last). Its depth is never a free number: it is cut to a corner of
-//! the crown that the stone cut so far offers (H1), and a table that is a picked meet is picked
+//! the crown that the stone cut so far offers, and a table that is a picked meet is picked
 //! again afterwards, because the new tier may cut its corner away.
 //!
 //! This file also holds the few helpers the other two builders of this package share (`crown.rs` and
@@ -42,7 +42,7 @@ pub const STAR_MAX_CROWN_TIERS: usize = 2;
 /// A start value until the owner's calibration sessions.
 pub const MAX_CORNERS_PER_SET: usize = 2;
 
-/// The weaknesses M4 is tried for (blueprint 3.6): S3, S7, S8 and S9.
+/// The weaknesses M4 is tried for: S3, S7, S8 and S9.
 const STAR_ADDRESSES: [WeaknessKind; 4] = [
     WeaknessKind::Static,
     WeaknessKind::LowContrast,
@@ -57,7 +57,7 @@ pub struct StarTier;
 /// What one star-tier seed is built from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StarParams {
-    /// The index set of the new tier: a complete orbit on the gear (blueprint 3.4).
+    /// The index set of the new tier: a complete orbit on the gear.
     pub index_set: Vec<f64>,
     /// The angle of the new tier, in degrees above the horizontal.
     pub angle_deg: f64,
@@ -72,7 +72,7 @@ pub(super) struct Staged {
     pub(super) design: Design,
     /// The position of the new tier.
     pub(super) position: usize,
-    /// The corners of the stone cut before the new tier (H1), shallowest mast first.
+    /// The corners of the stone cut before the new tier, shallowest mast first.
     pub(super) corners: Vec<PickCorner>,
 }
 
@@ -300,7 +300,7 @@ fn eligible_corners<'a>(base: &BaseAnalysis, staged: &'a Staged) -> Vec<&'a Pick
 /// Picks the table again when it is a picked meet: the new tier may have cut its corner away.
 ///
 /// The pick is cleared, the stone is solved, and the table takes the corner it now passes through
-/// (H2's rule). `Ok(false)` when the table has no pick or passes through no named corner.
+/// (the rule of `adopt_in_place`). `Ok(false)` when the table has no pick or passes through no named corner.
 fn repick_table(design: &mut Design, table: usize) -> Result<bool, BuildRefusal> {
     if design.tier_meet_pick(table).is_none() {
         return Ok(false);

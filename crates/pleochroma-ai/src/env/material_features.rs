@@ -15,8 +15,8 @@ use pleochroma::{
     render_setup::{MaterialOverrides, apply_material_overrides},
 };
 use pleochroma_cut_core::{Design, ResolvedMaterial};
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use serde::{Deserialize, Serialize, Serializer};
+use std::sync::{Arc, OnceLock};
 
 /// Number of wavelengths used by the teacher's tone integral, including both endpoints.
 pub const MATERIAL_SPECTRUM_SAMPLES: usize = 401;
@@ -33,28 +33,45 @@ const METRIC_LINES_NM: [f32; 3] = [589.3, 486.1, 656.3];
 
 /// Immutable raw material samples for one resolved episode material.
 ///
-/// Shared through an `Arc`, so retained rollout states reuse one copy of the spectra instead
-/// of copying thousands of floats into each observation. Raw values stay in serialized
-/// observations; only [`Self::to_feature_vector`] normalizes them. `Default` is an all-zero
-/// vector for synthetic observations.
+/// The immutable capture is the cache identity: it contains the resolved spectra, oriented
+/// principal frame, indices, and path scale. The cached token belongs to this capture and
+/// uses the current layout's fixed transform. Clones share both raw samples and the token.
+/// A serialized observation carries only the raw values, so reading a saved capture starts
+/// with an empty cache. `Default` is an all-zero capture for synthetic observations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "MaterialFeaturesWire")]
 pub struct MaterialFeatures {
-    values: Arc<[f32]>,
+    values: Arc<MaterialSamples>,
+}
+
+#[derive(Debug)]
+struct MaterialSamples {
+    raw: Box<[f32]>,
+    normalized: OnceLock<Box<[f32]>>,
+}
+
+impl PartialEq for MaterialSamples {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Serialize for MaterialSamples {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.raw.serialize(serializer)
+    }
 }
 
 #[derive(Deserialize)]
 struct MaterialFeaturesWire {
-    values: Arc<[f32]>,
+    values: Vec<f32>,
 }
 
 impl TryFrom<MaterialFeaturesWire> for MaterialFeatures {
     type Error = &'static str;
 
     fn try_from(wire: MaterialFeaturesWire) -> Result<Self, Self::Error> {
-        let features = Self {
-            values: wire.values,
-        };
+        let features = Self::from_raw(wire.values);
         features.validate()?;
         Ok(features)
     }
@@ -62,15 +79,22 @@ impl TryFrom<MaterialFeaturesWire> for MaterialFeatures {
 
 impl Default for MaterialFeatures {
     fn default() -> Self {
-        Self {
-            values: vec![0.0; MATERIAL_FEATURE_DIM].into(),
-        }
+        Self::from_raw(vec![0.0; MATERIAL_FEATURE_DIM])
     }
 }
 
 impl MaterialFeatures {
     /// Width of a source or target material token suffix.
     pub const FEATURE_DIM: usize = MATERIAL_FEATURE_DIM;
+
+    fn from_raw(values: Vec<f32>) -> Self {
+        Self {
+            values: Arc::new(MaterialSamples {
+                raw: values.into_boxed_slice(),
+                normalized: OnceLock::new(),
+            }),
+        }
+    }
 
     /// Captures the principal frame, optical modes and full teacher absorption grid.
     ///
@@ -107,18 +131,14 @@ impl MaterialFeatures {
         values[SCALE_INDEX] = material.absorption_path_scale;
         values[UNIT_INDEX] = flag(material.absorption_unit == AbsorptionUnit::PerMm);
         for (axis, bands) in absorption_slots(material).into_iter().enumerate() {
+            validate_absorption(bands)?;
             for (offset, wavelength) in (380_u16..=780).enumerate() {
-                let absorption = bands
-                    .iter()
-                    .map(|band| band.evaluate(f32::from(wavelength)))
-                    .sum::<f32>();
+                let absorption = absorption_sample(bands, f32::from(wavelength))?;
                 values[MATERIAL_HEADER_DIM + axis * MATERIAL_SPECTRUM_SAMPLES + offset] =
                     absorption;
             }
         }
-        let features = Self {
-            values: values.into(),
-        };
+        let features = Self::from_raw(values);
         features.validate()?;
         Ok(features)
     }
@@ -128,14 +148,15 @@ impl MaterialFeatures {
     /// # Errors
     /// Rejects wrong dimensions, non-finite values and negative coefficients or scale.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.values.len() != MATERIAL_FEATURE_DIM {
+        let values = &self.values.raw;
+        if values.len() != MATERIAL_FEATURE_DIM {
             return Err("material feature width does not match the observation layout");
         }
-        if self.values.iter().any(|value| !value.is_finite()) {
+        if values.iter().any(|value| !value.is_finite()) {
             return Err("material features contain a non-finite value");
         }
-        if self.values[SCALE_INDEX] < 0.0
-            || self.values[MATERIAL_HEADER_DIM..]
+        if values[SCALE_INDEX] < 0.0
+            || values[MATERIAL_HEADER_DIM..]
                 .iter()
                 .any(|&value| value < 0.0)
         {
@@ -151,23 +172,36 @@ impl MaterialFeatures {
     /// Frame components and flags are already unit-scaled.
     #[must_use]
     pub fn to_feature_vector(&self) -> Vec<f32> {
-        let mut features = self.values.to_vec();
-        for index in &mut features[INDICES_START..SCALE_INDEX] {
-            *index /= 3.0;
-        }
-        features[SCALE_INDEX] = features[SCALE_INDEX].ln_1p();
-        for absorption in &mut features[MATERIAL_HEADER_DIM..] {
-            *absorption = absorption.ln_1p();
-        }
-        features
+        self.normalized().to_vec()
+    }
+
+    pub(super) fn normalized(&self) -> &[f32] {
+        self.values.normalized.get_or_init(|| {
+            let mut features = self.values.raw.clone();
+            for index in &mut features[INDICES_START..SCALE_INDEX] {
+                *index /= 3.0;
+            }
+            features[SCALE_INDEX] = features[SCALE_INDEX].ln_1p();
+            for absorption in &mut features[MATERIAL_HEADER_DIM..] {
+                *absorption = absorption.ln_1p();
+                #[cfg(test)]
+                SPECTRAL_TRANSFORMS.with(|count| count.set(count.get() + 1));
+            }
+            features
+        })
     }
 }
 
-fn flag(value: bool) -> f32 {
+#[cfg(test)]
+std::thread_local! {
+    static SPECTRAL_TRANSFORMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+const fn flag(value: bool) -> f32 {
     if value { 1.0 } else { 0.0 }
 }
 
-fn absorption_slots(material: &GemMaterial) -> [&[AbsorptionBand]; 3] {
+pub(crate) fn absorption_slots(material: &GemMaterial) -> [&[AbsorptionBand]; 3] {
     let tensor = &material.absorption;
     [
         &tensor.o_ray,
@@ -176,48 +210,108 @@ fn absorption_slots(material: &GemMaterial) -> [&[AbsorptionBand]; 3] {
     ]
 }
 
-fn validate_material(material: &GemMaterial) -> Result<(), &'static str> {
-    if !material.c_axis.is_finite()
-        || material.alpha_axis.is_some_and(|axis| !axis.is_finite())
-        || !material.birefringence_delta.is_finite()
-        || material
-            .biaxial_delta_beta_alpha
-            .is_some_and(|delta| !delta.is_finite())
-        || !material.absorption_path_scale.is_finite()
-        || material.absorption_path_scale < 0.0
-    {
-        return Err("material orientation, birefringence or absorption scale is invalid");
+/// Validate physical inputs before either reference evaluation or native admission.
+pub(crate) fn validate_material(material: &GemMaterial) -> Result<(), &'static str> {
+    let c = material
+        .c_axis
+        .try_normalize()
+        .ok_or("material c_axis is invalid")?;
+    if let Some(alpha) = material.alpha_axis {
+        let alpha = alpha
+            .try_normalize()
+            .ok_or("material alpha_axis is invalid")?;
+        if alpha.cross(c).length_squared() == 0.0 {
+            return Err("material alpha_axis must differ from the c_axis");
+        }
     }
-    if absorption_slots(material)
-        .into_iter()
-        .flatten()
-        .any(|band| {
-            !band.center_nm.is_finite()
-                || band.center_nm <= 0.0
-                || !band.width_nm.is_finite()
-                || band.width_nm <= 0.0
-                || !band.peak.is_finite()
-                || band.peak < 0.0
-        })
-    {
-        return Err("material absorption band is invalid");
+    if !material.birefringence_delta.is_finite() {
+        return Err("material birefringence_delta is non-finite");
+    }
+    if material.biaxial_delta_beta_alpha.is_some_and(|delta| {
+        !delta.is_finite() || delta < 0.0 || delta > material.birefringence_delta.abs()
+    }) {
+        return Err("material biaxial_delta_beta_alpha is outside the principal index span");
+    }
+    if !material.absorption_path_scale.is_finite() || material.absorption_path_scale < 0.0 {
+        return Err("material absorption_path_scale must be finite and non-negative");
+    }
+    if !PrincipalFrame::of_material(material).axes().is_finite() {
+        return Err("material principal frame is non-finite");
+    }
+    for wavelength in METRIC_LINES_NM {
+        principal_indices(material, wavelength)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_absorption(bands: &[AbsorptionBand]) -> Result<(), &'static str> {
+    for band in bands {
+        if !band.center_nm.is_finite() || band.center_nm <= 0.0 {
+            return Err("band center_nm must be finite and positive");
+        }
+        if !band.width_nm.is_finite() || band.width_nm <= 0.0 {
+            return Err("band width_nm must be finite and positive");
+        }
+        if !band.peak.is_finite() || band.peak < 0.0 {
+            return Err("band peak must be finite and non-negative");
+        }
+        if band.shape == pleochroma::optics::absorption::BandShape::GaussianEnergy
+            && !(1.0e7 * band.center_nm).is_finite()
+        {
+            return Err("band center_nm exceeds the energy profile's arithmetic range");
+        }
     }
     Ok(())
 }
 
 fn principal_indices(material: &GemMaterial, lambda: f32) -> Result<[f32; 3], &'static str> {
     let base = material.dispersion.evaluate(lambda);
-    let values = material.biaxial_indicatrix(lambda).map_or_else(
-        || [base, base, material.extraordinary_index_at(lambda, base)],
-        |indicatrix| [indicatrix.n_alpha, indicatrix.n_beta, indicatrix.n_gamma],
-    );
-    if values
-        .iter()
-        .any(|value| !value.is_finite() || *value <= 1.0)
-    {
-        return Err("material principal refractive index is invalid");
+    if !base.is_finite() || base <= 1.0 {
+        return Err("material dispersion refractive index must exceed one");
     }
-    Ok(values)
+    let extra = material.extraordinary_index_at(lambda, base);
+    if !extra.is_finite() || extra <= 1.0 {
+        return Err("material extraordinary refractive index must exceed one");
+    }
+    if let Some(indicatrix) = material.biaxial_indicatrix(lambda) {
+        let [a, b, g] = [indicatrix.n_alpha, indicatrix.n_beta, indicatrix.n_gamma];
+        if !indicatrix.axes.is_finite()
+            || ![a, b, g]
+                .iter()
+                .all(|index| index.is_finite() && *index > 1.0)
+            || a > b
+            || b > g
+        {
+            return Err("material biaxial principal refractive indices or axes are invalid");
+        }
+        Ok([a, b, g])
+    } else {
+        Ok([base, base, extra])
+    }
+}
+
+/// Validate channel sums on the face-up spectral grid without hiding non-finite values.
+fn absorption_sample(bands: &[AbsorptionBand], wavelength: f32) -> Result<f32, &'static str> {
+    let alpha = bands
+        .iter()
+        .map(|band| band.evaluate(wavelength))
+        .sum::<f32>();
+    if alpha.is_finite() && alpha >= 0.0 {
+        Ok(alpha)
+    } else {
+        Err("sampled absorption must be finite and non-negative")
+    }
+}
+
+/// The sum of nonnegative peaks bounds every wavelength sum in the same float order.
+pub(crate) fn validate_absorption_samples(bands: &[AbsorptionBand]) -> Result<(), &'static str> {
+    if bands.iter().map(|band| band.peak).sum::<f32>().is_finite() {
+        return Ok(());
+    }
+    for wavelength in 380_u16..=780 {
+        absorption_sample(bands, f32::from(wavelength))?;
+    }
+    Ok(())
 }
 
 /// Applies the design's crystal orientation and physical size using production helpers.
@@ -296,3 +390,68 @@ pub fn material_scope_notes(design: &Design, material: &GemMaterial) -> Vec<&'st
 #[cfg(test)]
 #[path = "material_features_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use glam::Vec3;
+
+    #[test]
+    fn material_admission_rejects_malformed_orientation_deltas_and_scale() {
+        let baseline = GemMaterial::sapphire();
+        validate_material(&baseline).expect("catalog fixture");
+        let mut candidate = baseline.clone();
+        candidate.c_axis = Vec3::ZERO;
+        assert!(
+            validate_material(&candidate)
+                .unwrap_err()
+                .contains("c_axis")
+        );
+        candidate = baseline.clone();
+        candidate.alpha_axis = Some(Vec3::splat(f32::NAN));
+        assert!(
+            validate_material(&candidate)
+                .unwrap_err()
+                .contains("alpha_axis")
+        );
+        candidate = baseline.clone();
+        candidate.biaxial_delta_beta_alpha = Some(-1.0);
+        assert!(
+            validate_material(&candidate)
+                .unwrap_err()
+                .contains("biaxial_delta_beta_alpha")
+        );
+        for scale in [f32::NAN, f32::INFINITY, -1.0] {
+            candidate = baseline.clone();
+            candidate.absorption_path_scale = scale;
+            assert!(
+                validate_material(&candidate)
+                    .unwrap_err()
+                    .contains("absorption_path_scale")
+            );
+        }
+    }
+
+    #[test]
+    fn material_admission_distinguishes_zero_alpha_and_overflowing_channels() {
+        let zero = [AbsorptionBand::new(555.0, 10.0, 0.0)];
+        validate_absorption(&zero).unwrap();
+        validate_absorption_samples(&zero).unwrap();
+        assert_eq!(
+            absorption_sample(&zero, 555.0).unwrap().to_bits(),
+            0.0_f32.to_bits()
+        );
+        let overlap = [
+            AbsorptionBand::new(555.0, 10.0, f32::MAX),
+            AbsorptionBand::new(555.0, 10.0, f32::MAX),
+        ];
+        assert!(validate_absorption_samples(&overlap).is_err());
+        let mut bad_width = zero;
+        bad_width[0].width_nm = f32::INFINITY;
+        assert!(
+            validate_absorption(&bad_width)
+                .unwrap_err()
+                .contains("width_nm")
+        );
+    }
+}

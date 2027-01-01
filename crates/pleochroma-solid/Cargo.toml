@@ -11,7 +11,7 @@ documentation = "https://docs.rs/pleochroma-solid"
 keywords = ["gemstone", "faceting", "rendering", "wasm"]
 categories = ["rendering", "graphics"]
 publish = { workspace = true }
-description = "Pure-CPU solid rasterizer and 2D faceting diagram for a design's SolidMesh: raster, diagram2d, facet_map, mesh_cache, edges_layer, pixel_font, and the pure replan planner. No GUI toolkit, no threads, no filesystem -- see the crate's own doc comment. Shared by the desktop editor and the wasm web app."
+description = "Pure-CPU solid rasterizer and 2D faceting diagram for a design's SolidMesh: raster, diagram2d, facet_map, mesh_cache, edges_layer, text, and the pure replan planner. No GUI toolkit, no threads, no filesystem -- see the crate's own doc comment. Shared by the desktop editor and the wasm web app."
 
 [dependencies]
 # `SolidMesh`/`build_solid_mesh` (the geometry `raster`/`diagram2d`/`facet_map` all
@@ -19,12 +19,23 @@ description = "Pure-CPU solid rasterizer and 2D faceting diagram for a design's 
 # `facet_map` and `live_update` read.
 pleochroma = { workspace = true }
 # `Design`/`DesignSolveError`/`SolvedTier` -- `facet_map::FacetMap::from_design` and
-# `live_update::plan_preview` both work directly against the editor-core design type
+# `live_update::plan_preview_limited` both work directly against the editor-core design type
 # rather than a locally redefined lookalike.
 pleochroma-cut-core = { workspace = true }
 glam = { workspace = true }
+# Every text the Solid raster, the diagram and the printed views draw or measure: shaping,
+# measuring and rasterizing with the fonts compiled into that crate (no system font).
+pleochroma-text = { workspace = true }
+
+[features]
+# `preview::test_pins`: the frame pins and their fixture, for the tests of the apps that run
+# the pipeline. Never enabled in a release build; the apps turn it on in their
+# dev-dependencies only.
+test-support = []
 
 [dev-dependencies]
+# The resolver-build probe (`MeetNameResolver::built_on_this_thread`) the facet-map tests read.
+pleochroma = { workspace = true, features = ["meet-resolver-probe"] }
 # `Design::concave_fixture` for this crate's tests.
 pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
 # `.asc` fixture parsing for this crate's own tests only (the "CrackOtto-Step"
@@ -39,6 +50,8 @@ pleochroma-vault = { workspace = true, features = ["test-designs"] }
 # "wasm32"))]` (this crate's own `std::fs` use is confined to that one gated test --
 # see the crate README). Never pulled into the library itself.
 image = { workspace = true, features = ["png"] }
+# The source-tree rules that `tests/rules.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
 
 [lints]
 workspace = true

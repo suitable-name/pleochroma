@@ -6,21 +6,31 @@ use std::collections::BTreeMap;
 
 use super::{
     super::{
-        EPS_INCIDENT, LEVEL_TOL, MAX_CONSTRUCTIVE_SWEEPS, MAX_REFINE_SWEEPS, MeetConstraint,
-        MeetTierInput, NamedFallback, SolveControl, SolveError, SolvePhase, SolveProgress,
-        candidates::{
-            CandidateVertex, SolvePlane, blank_planes, enumerate_candidate_vertices_cancellable,
-            filter_levels_by_instance_support, group_levels_in,
-        },
+        ConstructiveCause, ConstructiveConstraints, EPS_INCIDENT, LEVEL_TOL,
+        MAX_CONSTRUCTIVE_SWEEPS, MeetConstraint, MeetTierInput, NamedFallback, SolveControl,
+        SolveError, SolvePhase, SolveProgress, candidates::group_levels_in,
         phase1_cache::Phase1Cache,
     },
     context::{PICK_CAUSE_RANGE, SolveContext},
 };
 
-/// A block or sweep count for [`SolveProgress`], saturating (the counts are tiny; the
-/// saturation only keeps the conversion total).
+/// Minimum positive mast in the solver's power-of-two normalized frame.
+pub(super) const MIN_NORMALIZED_MAST: f64 = 1e-9;
+
+/// Maximum relative precision lost when converting into or out of the normalized frame.
+pub(super) const SCALE_ROUND_TRIP_REL_TOL: f64 = 1e-12;
+
+/// A block or sweep count for [`SolveProgress`], saturating on conversion.
 fn progress_count(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The sweep bound of phase 1 for `tier_count` tiers: [`MAX_CONSTRUCTIVE_SWEEPS`], or
+/// `2 * tier_count + 2` when that is larger. Each release of the named rule can cost
+/// two sweeps (one without progress, one that lets a single tier settle), so the bound
+/// leaves room for every tier to need its own release.
+pub(super) fn constructive_sweep_cap(tier_count: usize) -> usize {
+    MAX_CONSTRUCTIVE_SWEEPS.max(tier_count.saturating_mul(2).saturating_add(2))
 }
 
 // NOTE: no annihilation guard ("a pick must not erase another facet's corners"). It
@@ -49,13 +59,12 @@ pub(super) enum Origin {
 /// Per-block least-squares fit of `mast ~ a*cos(theta) + b*sin(theta)` over the
 /// already-settled tiers of one block, evaluated for a target tier. `theta` is
 /// recovered per tier from its first instance normal. Falls back to a pure
-/// `b*sin(theta)` fit, then to `fallback`, as data thins out.
+/// `b*sin(theta)` fit when the two-coefficient fit is underdetermined.
 pub(super) fn block_estimate(
     members: &[(f64, f64, f64)], // (cos_theta, sin_theta, mast) of settled same-block tiers
     cos_t: f64,
     sin_t: f64,
-    fallback: f64,
-) -> f64 {
+) -> Option<f64> {
     // 2x2 normal equations for [a, b].
     if members.len() >= 2 {
         let (mut cc, mut cs, mut ss, mut cm, mut sm) = (0.0_f64, 0.0, 0.0, 0.0, 0.0);
@@ -73,7 +82,7 @@ pub(super) fn block_estimate(
             let b = cm.mul_add(-cs, sm * cc) / det;
             let est = a.mul_add(cos_t, b * sin_t);
             if est.is_finite() && est > 1e-6 {
-                return est;
+                return Some(est);
             }
         }
     }
@@ -83,10 +92,10 @@ pub(super) fn block_estimate(
         let b = usable.iter().map(|(_, s, m)| m / s).sum::<f64>() / usable.len() as f64;
         let est = b * sin_t;
         if est.is_finite() && est > 1e-6 {
-            return est;
+            return Some(est);
         }
     }
-    fallback
+    None
 }
 
 /// Everything one full pipeline run (phases 1-3) produces, before it is mapped to
@@ -103,11 +112,36 @@ pub(in crate::geometry::meet_solver) struct PipelineResult {
     /// the list the phase-1 override indexes, so the repair search builds its moves from it.
     pub(in crate::geometry::meet_solver) phase1_pick: Vec<Option<(usize, usize)>>,
     pub(super) named_cause: Vec<Option<NamedFallback>>,
+    pub(super) constructive: Vec<ConstructiveConstraints>,
+    pub(super) anchors: Vec<Option<f64>>,
+    pub(super) invalid_anchor_scale: bool,
     /// Per tier with a pick the run could not use: why (starts from the context's
     /// resolution causes, and adds the corners whose mast is out of range).
     pub(super) pick_cause: Vec<Option<&'static str>>,
     pub(super) refine_sweeps: usize,
     pub(super) converged: bool,
+}
+
+/// The working state of one pipeline run, shared by its phases: the result being built,
+/// phase 1's settled flags and incremental candidate cache, and the buffers the tier loops
+/// of phases 1 and 3 refill on every visit instead of allocating them anew (on a deep
+/// design each was a block of about half a megabyte per tier and sweep; the values and
+/// their order are those of a fresh vector, so no result changes).
+struct Run {
+    res: PipelineResult,
+    settled: Vec<bool>,
+    /// Set by a constructive pass that settles no tier. The first named or picked tier that
+    /// had to wait for its references and then settles from geometry alone clears it again,
+    /// so one release lets exactly one waiting tier settle. A pass without progress while
+    /// it is set ends phase 1.
+    named_release: bool,
+    vals: Vec<f64>,
+    positive: Vec<f64>,
+    refs_settled: Vec<usize>,
+    /// Indices into the phase-1 cache's `candidates` of the feasible candidates (`violated` is
+    /// `None`).
+    /// A vector of references cannot persist, because `add_tier` borrows the cache mutably.
+    feasible_idx: Vec<usize>,
 }
 
 impl SolveContext<'_> {
@@ -118,7 +152,7 @@ impl SolveContext<'_> {
     /// cut the corner off before another reaches it.
     ///
     /// `None` when the tier has no usable pick, or the value is not finite, not above
-    /// `1e-9` or above the domination limit.
+    /// the normalized positive-mast floor or above the domination limit.
     fn picked_mast(&self, i: usize, mast: &[f64]) -> Option<f64> {
         let [(ta, ja), (tb, jb), (tc, jc)] = self.picks[i]?;
         let (na, nb, nc) = (
@@ -134,7 +168,8 @@ impl SolveContext<'_> {
             .iter()
             .map(|n| n.dot(v))
             .fold(f64::NEG_INFINITY, f64::max);
-        (value.is_finite() && value > 1e-9 && value <= self.domination_limit).then_some(value)
+        (value.is_finite() && value > MIN_NORMALIZED_MAST && value <= self.domination_limit)
+            .then_some(value)
     }
 
     // Phase 1 walks tiers in strict file order (Gauss-Seidel). `.asc` order is normally
@@ -153,28 +188,34 @@ impl SolveContext<'_> {
     // phase 1's `add_tier` (per new plane), once per refinement sweep, once per tier of a
     // refinement sweep, and inside phase 3's candidate enumeration. An unused control
     // never cancels, so the result is the infallible one.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "three sequential phases of one algorithm (constructive pass, \
-                  per-block estimate, nearest-level refinement -- see the module docs' \
-                  walkthrough) sharing one set of per-tier working vectors (mast, \
-                  origin, settled, last_pick); splitting the phases into separate \
-                  functions would just turn those shared locals into a too-many-\
-                  arguments (or a bespoke context struct) problem at each call boundary"
-    )]
     pub(in crate::geometry::meet_solver) fn run_pipeline(
         &self,
         overrides: &BTreeMap<usize, usize>,
         anchor_values: &BTreeMap<usize, f64>,
         control: &SolveControl<'_>,
     ) -> Result<PipelineResult, SolveError> {
+        let mut run = self.start_run(anchor_values);
+        self.constructive_phase(&mut run, overrides, control)?;
+        run.feasible_idx = Vec::new();
+        run.vals = Vec::new();
+        run.positive = Vec::new();
+        run.refs_settled = Vec::new();
+        #[cfg(test)]
+        {
+            use super::super::work_probe::{ArenaBytes, constructive_arena, constructive_scratch};
+            constructive_scratch(ArenaBytes::default());
+            constructive_arena(ArenaBytes::default());
+        }
+        self.estimate_phase(&mut run, control)?;
+        self.refine_phase(&mut run, overrides, control)?;
+        Ok(run.res)
+    }
+
+    /// The state a run starts from: anchor masts normalised, every other tier at the scale
+    /// prior, nothing settled but the anchors.
+    fn start_run(&self, anchor_values: &BTreeMap<usize, f64>) -> Run {
         let tiers: &[MeetTierInput] = self.tiers;
         let n = tiers.len();
-        let normals = &self.normals;
-        let blocks = &self.blocks;
-        let resolved_named = &self.resolved_named;
-        let is_anchor = &self.is_anchor;
-        let scale_norm = self.scale_norm;
         // Every anchor mast (a real `ScaleReference` value or a
         // repair-search `anchor_values` override, both in the design's real
         // absolute units) is normalised into the same order-1 neighbourhood
@@ -184,56 +225,94 @@ impl SolveContext<'_> {
         // `SolveContext::scale_norm`'s doc comment). `scale_norm == 1.0`
         // whenever the design's own scale already rounds to `2^0`, and
         // dividing/multiplying by exactly `1.0` is a bit-exact no-op.
+        let scale_norm = self.scale_norm;
         let scale_prior = self.scale_prior / scale_norm;
-        let domination_limit = self.domination_limit;
-        let mut mast: Vec<f64> = tiers
+        let anchors: Vec<Option<f64>> = tiers
             .iter()
             .enumerate()
             .map(|(i, t)| match &t.constraint {
                 MeetConstraint::ScaleReference(v) => {
-                    anchor_values.get(&i).copied().unwrap_or_else(|| v.abs()) / scale_norm
+                    Some(anchor_values.get(&i).copied().unwrap_or_else(|| v.abs()))
                 }
-                _ => scale_prior,
+                _ => None,
             })
             .collect();
-        let mut origin: Vec<Origin> = is_anchor
+        let mast: Vec<f64> = anchors
+            .iter()
+            .map(|anchor| anchor.map_or(scale_prior, |value| value / scale_norm))
+            .collect();
+        let invalid_anchor_scale = anchors.iter().zip(&mast).any(|(&anchor, &normalized)| {
+            anchor.filter(|&value| value != 0.0).is_some_and(|value| {
+                let round_trip_ratio = normalized * scale_norm / value;
+                !round_trip_ratio.is_finite()
+                    || (round_trip_ratio - 1.0).abs() > SCALE_ROUND_TRIP_REL_TOL
+            })
+        });
+        let origin: Vec<Origin> = self
+            .is_anchor
             .iter()
             .map(|&a| if a { Origin::Anchor } else { Origin::Unset })
             .collect();
-        let mut last_pick: Vec<Option<(usize, usize)>> = vec![None; n];
-        let mut phase1_pick: Vec<Option<(usize, usize)>> = vec![None; n];
-        // Why a tier with resolved named refs nevertheless settled on the rank-1
-        // prior in phase 1, for the report's detail string.
-        let mut named_cause: Vec<Option<NamedFallback>> = vec![None; n];
-        // Why a tier's pick was not used, for the report (see `PipelineResult::pick_cause`).
-        let mut pick_cause: Vec<Option<&'static str>> = self.pick_cause.clone();
+        Run {
+            res: PipelineResult {
+                mast,
+                origin,
+                last_pick: vec![None; n],
+                phase1_pick: vec![None; n],
+                // Why a tier with resolved named refs nevertheless settled on the rank-1
+                // prior in phase 1, for the report's detail string.
+                named_cause: vec![None; n],
+                constructive: self
+                    .is_anchor
+                    .iter()
+                    .map(|&anchor| ConstructiveConstraints {
+                        cause: if anchor {
+                            ConstructiveCause::Anchor
+                        } else {
+                            ConstructiveCause::Unsettled
+                        },
+                        ..ConstructiveConstraints::default()
+                    })
+                    .collect(),
+                anchors,
+                invalid_anchor_scale,
+                // Why a tier's pick was not used, for the report.
+                pick_cause: self.pick_cause.clone(),
+                refine_sweeps: 0,
+                converged: false,
+            },
+            settled: self.is_anchor.clone(),
+            named_release: false,
+            vals: Vec::new(),
+            positive: Vec::new(),
+            refs_settled: Vec::new(),
+            feasible_idx: Vec::new(),
+        }
+    }
 
-        // ---- Phase 1: constructive pass. ----
-        let mut settled: Vec<bool> = is_anchor.clone();
-        // Set after the first constructive pass that settles no tier, and never reset: every
-        // later pass lets named and picked tiers settle from geometry alone, including after
-        // progress, and a second pass without progress ends phase 1.
-        let mut named_release = false;
-        // Incremental candidate-vertex cache for phase 1 only (see `Phase1Cache`'s
-        // doc comment); seeded with whatever tiers start out settled (anchors).
-        let mut phase1_cache = Phase1Cache::new();
-        for (j, &s) in settled.iter().enumerate() {
-            if s {
-                phase1_cache.add_tier(j, &normals[j], mast[j], control)?;
+    /// Phase 1: the constructive pass. Sweeps the tiers in file order until all are settled
+    /// or a second sweep makes no progress.
+    fn constructive_phase(
+        &self,
+        run: &mut Run,
+        overrides: &BTreeMap<usize, usize>,
+        control: &SolveControl<'_>,
+    ) -> Result<(), SolveError> {
+        let n = self.tiers.len();
+        // Incremental candidate-vertex cache for phase 1 only (see `Phase1Cache`'s doc
+        // comment), owned by this phase and handed to every tier visit; seeded with whatever
+        // tiers start out settled (anchors), and only when a tier is left to settle.
+        let mut cache = Phase1Cache::new();
+        if run.settled.iter().any(|&settled| !settled) {
+            for j in 0..n {
+                if run.settled[j] {
+                    cache.add_tier(j, &self.normals[j], run.res.mast[j], control)?;
+                }
             }
         }
-        // The tier loops of phases 1 and 3 refill these on every visit instead of allocating
-        // them anew: on a deep design each was a block of about half a megabyte per tier and
-        // sweep. The values and their order are those of a fresh vector, so no result changes.
-        let mut vals: Vec<f64> = Vec::new();
-        let mut positive: Vec<f64> = Vec::new();
-        let mut refs_settled: Vec<usize> = Vec::new();
-        // Indices into `phase1_cache.candidates` of the feasible candidates (`violated` is
-        // `None`). A vector of references cannot persist, because `add_tier` borrows the
-        // cache mutably.
-        let mut feasible_idx: Vec<usize> = Vec::new();
         let mut last_constructive_sweep = 1u32;
-        for pass_idx in 0..MAX_CONSTRUCTIVE_SWEEPS {
+        let sweep_cap = constructive_sweep_cap(n);
+        for pass_idx in 0..sweep_cap {
             if control.is_cancelled() {
                 return Err(SolveError::Cancelled);
             }
@@ -241,13 +320,13 @@ impl SolveContext<'_> {
             control.report(SolveProgress {
                 phase: SolvePhase::Constructive,
                 sweep: last_constructive_sweep,
-                max_sweeps: progress_count(MAX_CONSTRUCTIVE_SWEEPS),
-                blocks_done: progress_count(settled.iter().filter(|&&s| s).count()),
+                max_sweeps: progress_count(sweep_cap),
+                blocks_done: progress_count(run.settled.iter().filter(|&&s| s).count()),
                 blocks_total: progress_count(n),
             });
             let mut progress = false;
             for i in 0..n {
-                if settled[i] {
+                if run.settled[i] {
                     continue;
                 }
                 // Also checked per unsettled tier: one pass's filtering over all of them
@@ -255,120 +334,25 @@ impl SolveContext<'_> {
                 if control.is_cancelled() {
                     return Err(SolveError::Cancelled);
                 }
-                let refs = &resolved_named[i];
-                refs_settled.clear();
-                refs_settled.extend(refs.iter().copied().filter(|&t| settled[t]));
-                // A named tier waits for its references to settle (they usually
-                // do, on a later pass); after a pass with no progress,
-                // `named_release` lets it settle from geometry alone.
-                // A picked tier also waits for the three tiers of its corner.
-                let pick_settled = self.picks[i].map(|p| p.iter().all(|&(t, _)| settled[t]));
-                if ((!refs.is_empty() && refs_settled.len() < refs.len())
-                    || pick_settled == Some(false))
-                    && !named_release
-                {
-                    continue;
-                }
-
-                // Picked corner: the tier's mast follows from the point its picked planes
-                // meet in, whatever the shallowest-level rule would choose. It takes no
-                // vertex-level pick, so the repair search leaves it alone.
-                if pick_settled == Some(true) {
-                    if let Some(value) = self.picked_mast(i, &mast) {
-                        mast[i] = value;
-                        origin[i] = Origin::ConstructivePicked;
-                        last_pick[i] = None;
-                        settled[i] = true;
-                        phase1_cache.add_tier(i, &normals[i], mast[i], control)?;
-                        progress = true;
-                        continue;
-                    }
-                    pick_cause[i] = Some(PICK_CAUSE_RANGE);
-                }
-
-                // `phase1_cache` mirrors a fresh enumeration of blanks + every
-                // settled tier's planes, kept incrementally (see its doc comment).
-                let n0 = normals[i][0];
-                feasible_idx.clear();
-                feasible_idx.extend(
-                    phase1_cache
-                        .candidates
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| c.violated.is_none())
-                        .map(|(k, _)| k),
-                );
-                vals.clear();
-                vals.extend(
-                    feasible_idx
-                        .iter()
-                        .map(|&k| n0.dot(phase1_cache.candidates[k].v)),
-                );
-                positive.clear();
-                positive.extend(vals.iter().copied().filter(|v| *v > 1e-9));
-                let levels = group_levels_in(&mut positive);
-                if levels.is_empty() {
-                    continue;
-                }
-
-                // Named rule: shallowest level with a candidate incident to every settled
-                // reference. All-or-nothing on purpose: a partial match is weak evidence that
-                // the constraint does not hold there, and a best-partial variant performs worse.
-                // Stores the *index* into `levels`, so `last_pick` needs no value re-search.
-                let mut choice: Option<(usize, Origin)> = None;
-                if let Some(&forced) = overrides.get(&i) {
-                    // Repair-search override: force this tier's pick to the given
-                    // level, bypassing both the named rule and the rank-1 prior.
-                    choice = Some((forced.min(levels.len() - 1), Origin::ConstructiveRank1));
-                } else if !refs_settled.is_empty() {
-                    let found = levels.iter().position(|&head| {
-                        feasible_idx.iter().zip(&vals).any(|(&k, &val)| {
-                            let c = &phase1_cache.candidates[k];
-                            (val - head).abs() <= LEVEL_TOL
-                                && refs_settled.iter().all(|&t| {
-                                    normals[t]
-                                        .iter()
-                                        .any(|&nr| (nr.dot(c.v) - mast[t]).abs() < EPS_INCIDENT)
-                                })
-                        })
-                    });
-                    if let Some(idx) = found {
-                        choice = Some((idx, Origin::ConstructiveNamed));
-                    }
-                    // No rescue when no level is incident to all refs: weakening the
-                    // acceptance test admits self-consistent wrong corners.
-                }
-                let (li, orig) = choice
-                    .unwrap_or_else(|| (usize::from(levels.len() >= 2), Origin::ConstructiveRank1));
-                let value = levels[li];
-                if value.is_finite() && value > 1e-9 && value <= domination_limit {
-                    if orig == Origin::ConstructiveRank1
-                        && !refs.is_empty()
-                        && !overrides.contains_key(&i)
-                    {
-                        named_cause[i] = Some(if refs_settled.len() < refs.len() {
-                            NamedFallback::RefsNotSettled
-                        } else {
-                            NamedFallback::NoIncidentLevel
-                        });
-                    }
-                    mast[i] = value;
-                    origin[i] = orig;
-                    last_pick[i] = Some((li, levels.len()));
-                    phase1_pick[i] = Some((li, levels.len()));
-                    settled[i] = true;
-                    phase1_cache.add_tier(i, &normals[i], mast[i], control)?;
-                    progress = true;
-                }
+                progress |= self.constructive_tier(i, run, &mut cache, overrides, control)?;
             }
-
             if !progress {
-                if named_release {
+                if run.named_release {
                     break;
                 }
-                named_release = true;
-            } else if settled.iter().all(|&s| s) {
+                run.named_release = true;
+            } else if run.settled.iter().all(|&s| s) {
                 break;
+            }
+        }
+        for (i, &settled) in run.settled.iter().enumerate() {
+            if !settled {
+                run.res.constructive[i].available_named.extend(
+                    self.resolved_named[i]
+                        .iter()
+                        .copied()
+                        .filter(|&tier| run.settled[tier]),
+                );
             }
         }
         // Final constructive-phase report: the loop above can `break` as soon
@@ -380,12 +364,207 @@ impl SolveContext<'_> {
         control.report(SolveProgress {
             phase: SolvePhase::Constructive,
             sweep: last_constructive_sweep,
-            max_sweeps: progress_count(MAX_CONSTRUCTIVE_SWEEPS),
-            blocks_done: progress_count(settled.iter().filter(|&&s| s).count()),
+            max_sweeps: progress_count(sweep_cap),
+            blocks_done: progress_count(run.settled.iter().filter(|&&s| s).count()),
             blocks_total: progress_count(n),
         });
+        Ok(())
+    }
 
-        // ---- Phase 2: per-block estimates for everything still unsettled. ----
+    /// One unsettled tier of a constructive sweep. `Ok(true)` when the tier settled.
+    fn constructive_tier(
+        &self,
+        i: usize,
+        run: &mut Run,
+        cache: &mut Phase1Cache,
+        overrides: &BTreeMap<usize, usize>,
+        control: &SolveControl<'_>,
+    ) -> Result<bool, SolveError> {
+        let refs = &self.resolved_named[i];
+        run.refs_settled.clear();
+        run.refs_settled
+            .extend(refs.iter().copied().filter(|&t| run.settled[t]));
+        // A named tier waits for its references to settle (they usually
+        // do, on a later pass); after a pass with no progress,
+        // `named_release` lets one waiting tier settle from geometry alone, and that tier
+        // clears the flag.
+        // A picked tier also waits for the three tiers of its corner.
+        let pick_settled = self.picks[i].map(|p| p.iter().all(|&(t, _)| run.settled[t]));
+        let waited = (!refs.is_empty() && run.refs_settled.len() < refs.len())
+            || pick_settled == Some(false);
+        if waited && !run.named_release {
+            return Ok(false);
+        }
+        let settled_now =
+            self.constructive_settle(i, pick_settled, run, cache, overrides, control)?;
+        if settled_now {
+            if waited {
+                run.named_release = false;
+            }
+            self.record_constructive(i, run, waited, overrides.contains_key(&i));
+        }
+        Ok(settled_now)
+    }
+
+    fn record_constructive(&self, i: usize, run: &mut Run, released: bool, overridden: bool) {
+        let cause = match run.res.origin[i] {
+            Origin::ConstructiveNamed => ConstructiveCause::NamedLevel,
+            Origin::ConstructivePicked => ConstructiveCause::PickedCorner,
+            _ if overridden => ConstructiveCause::RepairOverride,
+            _ => ConstructiveCause::RankOne,
+        };
+        let available_named = run.refs_settled.clone();
+        let enforced_named = if cause == ConstructiveCause::NamedLevel {
+            available_named.clone()
+        } else {
+            Vec::new()
+        };
+        let picked_planes = self.picks[i].filter(|_| cause == ConstructiveCause::PickedCorner);
+        run.res.constructive[i] = ConstructiveConstraints {
+            cause,
+            released,
+            available_named,
+            enforced_named,
+            picked_planes,
+        };
+    }
+
+    /// The settling step of [`Self::constructive_tier`]: the picked corner when its tiers
+    /// are settled, else the level rule. `Ok(true)` when the tier settled.
+    fn constructive_settle(
+        &self,
+        i: usize,
+        pick_settled: Option<bool>,
+        run: &mut Run,
+        cache: &mut Phase1Cache,
+        overrides: &BTreeMap<usize, usize>,
+        control: &SolveControl<'_>,
+    ) -> Result<bool, SolveError> {
+        // Picked corner: the tier's mast follows from the point its picked planes
+        // meet in, whatever the shallowest-level rule would choose. It takes no
+        // vertex-level pick, so the repair search leaves it alone.
+        if pick_settled == Some(true) {
+            if let Some(value) = self.picked_mast(i, &run.res.mast) {
+                run.res.mast[i] = value;
+                run.res.origin[i] = Origin::ConstructivePicked;
+                run.res.last_pick[i] = None;
+                run.settled[i] = true;
+                cache.add_tier(i, &self.normals[i], run.res.mast[i], control)?;
+                return Ok(true);
+            }
+            run.res.pick_cause[i] = Some(PICK_CAUSE_RANGE);
+        }
+        self.constructive_level_pick(i, run, cache, overrides, control)
+    }
+
+    /// Phase 1's level rule for tier `i`: the named rule, the override or the rank-1 prior
+    /// picks a level of the feasible candidates of the tiers settled so far.
+    fn constructive_level_pick(
+        &self,
+        i: usize,
+        run: &mut Run,
+        cache: &mut Phase1Cache,
+        overrides: &BTreeMap<usize, usize>,
+        control: &SolveControl<'_>,
+    ) -> Result<bool, SolveError> {
+        let normals = &self.normals;
+        let refs = &self.resolved_named[i];
+        let Run {
+            res,
+            settled,
+            vals,
+            positive,
+            refs_settled,
+            feasible_idx,
+            ..
+        } = run;
+        // `cache` mirrors a fresh enumeration of blanks + every settled tier's planes,
+        // kept incrementally (see its doc comment).
+        let n0 = normals[i][0];
+        feasible_idx.clear();
+        feasible_idx.extend(
+            cache
+                .candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.violated.is_none())
+                .map(|(k, _)| k),
+        );
+        vals.clear();
+        vals.extend(feasible_idx.iter().map(|&k| n0.dot(cache.candidates[k].v)));
+        positive.clear();
+        positive.extend(vals.iter().copied().filter(|v| *v > MIN_NORMALIZED_MAST));
+        let levels = group_levels_in(positive);
+        #[cfg(test)]
+        {
+            use super::super::work_probe::{ArenaBytes, constructive_scratch};
+            constructive_scratch(
+                ArenaBytes::vec(feasible_idx)
+                    + ArenaBytes::vec(vals)
+                    + ArenaBytes::vec(positive)
+                    + ArenaBytes::vec(refs_settled),
+            );
+        }
+        if levels.is_empty() {
+            return Ok(false);
+        }
+
+        // Named rule: shallowest level with a candidate incident to every settled
+        // reference. All-or-nothing on purpose: a partial match is weak evidence that
+        // the constraint does not hold there, and a best-partial variant performs worse.
+        // Stores the *index* into `levels`, so `last_pick` needs no value re-search.
+        let mut choice: Option<(usize, Origin)> = None;
+        if let Some(&forced) = overrides.get(&i) {
+            // Repair-search override: force this tier's pick to the given
+            // level, bypassing both the named rule and the rank-1 prior.
+            choice = Some((forced.min(levels.len() - 1), Origin::ConstructiveRank1));
+        } else if !refs_settled.is_empty() {
+            let found = levels.iter().position(|&head| {
+                feasible_idx.iter().zip(vals.iter()).any(|(&k, &val)| {
+                    let c = &cache.candidates[k];
+                    (val - head).abs() <= LEVEL_TOL
+                        && refs_settled.iter().all(|&t| {
+                            normals[t]
+                                .iter()
+                                .any(|&nr| (nr.dot(c.v) - res.mast[t]).abs() < EPS_INCIDENT)
+                        })
+                })
+            });
+            if let Some(idx) = found {
+                choice = Some((idx, Origin::ConstructiveNamed));
+            }
+            // No rescue when no level is incident to all refs: weakening the
+            // acceptance test admits self-consistent wrong corners.
+        }
+        let (li, orig) =
+            choice.unwrap_or_else(|| (usize::from(levels.len() >= 2), Origin::ConstructiveRank1));
+        let value = levels[li];
+        if !(value.is_finite() && value > 1e-9 && value <= self.domination_limit) {
+            return Ok(false);
+        }
+        if !refs.is_empty()
+            && !overrides.contains_key(&i)
+            && (orig == Origin::ConstructiveRank1 || refs_settled.len() < refs.len())
+        {
+            res.named_cause[i] = Some(if refs_settled.len() < refs.len() {
+                NamedFallback::RefsNotSettled
+            } else {
+                NamedFallback::NoIncidentLevel
+            });
+        }
+        res.mast[i] = value;
+        res.origin[i] = orig;
+        res.last_pick[i] = Some((li, levels.len()));
+        res.phase1_pick[i] = Some((li, levels.len()));
+        settled[i] = true;
+        cache.add_tier(i, &normals[i], res.mast[i], control)?;
+        Ok(true)
+    }
+
+    /// Phase 2: per-block estimates for everything still unsettled.
+    fn estimate_phase(&self, run: &mut Run, control: &SolveControl<'_>) -> Result<(), SolveError> {
+        let n = self.tiers.len();
+        let normals = &self.normals;
         if control.is_cancelled() {
             return Err(SolveError::Cancelled);
         }
@@ -397,189 +576,38 @@ impl SolveContext<'_> {
             blocks_total: progress_count(n),
         });
         for i in 0..n {
-            if settled[i] {
+            if run.settled[i] {
                 continue;
             }
             let members: Vec<(f64, f64, f64)> = (0..n)
-                .filter(|&j| settled[j] && blocks[j] == blocks[i])
+                .filter(|&j| run.settled[j] && self.blocks[j] == self.blocks[i])
                 .map(|j| {
                     let y = normals[j][0].y.abs();
-                    (y, y.mul_add(-y, 1.0).max(0.0).sqrt(), mast[j])
+                    (y, y.mul_add(-y, 1.0).max(0.0).sqrt(), run.res.mast[j])
                 })
                 .collect();
             let y = normals[i][0].y.abs();
-            mast[i] = block_estimate(&members, y, y.mul_add(-y, 1.0).max(0.0).sqrt(), scale_prior);
-            origin[i] = Origin::Estimated;
-        }
-
-        // ---- Phase 3: nearest-level refinement sweeps over the full arrangement. ----
-        let mut refine_sweeps = 0usize;
-        let mut converged = false;
-        // `vals` and `positive` are the buffers declared before phase 1.
-        for sweep_idx in 0..MAX_REFINE_SWEEPS {
-            if control.is_cancelled() {
-                return Err(SolveError::Cancelled);
-            }
-            control.report(SolveProgress {
-                phase: SolvePhase::Refine,
-                sweep: progress_count(sweep_idx + 1),
-                max_sweeps: progress_count(MAX_REFINE_SWEEPS),
-                blocks_done: 0,
-                blocks_total: progress_count(n),
-            });
-            refine_sweeps += 1;
-            // Re-enumerated from scratch each sweep; caching does not pay (see `candidates`).
-            let mut planes = blank_planes();
-            for (i, ns) in normals.iter().enumerate() {
-                for &nv in ns {
-                    planes.push(SolvePlane {
-                        n: nv,
-                        m: mast[i],
-                        owner: i,
-                    });
-                }
-            }
-            // The dominant cost. The enumeration polls `control` per outer and middle
-            // plane, so a cancel lands before the whole `O(P^3)` scan finishes.
-            let Some(cands) = enumerate_candidate_vertices_cancellable(&planes, 6, Some(control))
-            else {
-                return Err(SolveError::Cancelled);
-            };
-            let mut new_mast = mast.clone();
-            // Sized once per sweep for every candidate: on large designs nearly every one is
-            // usable for a tier (~10^5 entries). It borrows `cands`, so it lives one sweep.
-            let mut usable: Vec<&CandidateVertex> = Vec::with_capacity(cands.len());
-
-            for i in 0..n {
-                // One tier's selection is `O(candidates)`; polling per tier keeps the
-                // longest uninterrupted unit of phase 3 to that.
-                if control.is_cancelled() {
-                    return Err(SolveError::Cancelled);
-                }
-                if is_anchor[i] {
-                    continue;
-                }
-                // A picked corner is recomputed from the current masts, so the tier follows
-                // its facets between sweeps. A corner without a usable mast leaves the tier
-                // to the rules below.
-                if self.picks[i].is_some() {
-                    if let Some(value) = self.picked_mast(i, &mast) {
-                        new_mast[i] = value;
-                        origin[i] = Origin::ConstructivePicked;
-                        last_pick[i] = None;
-                        pick_cause[i] = None;
-                        continue;
-                    }
-                    pick_cause[i] = Some(PICK_CAUSE_RANGE);
-                    if origin[i] == Origin::ConstructivePicked {
-                        origin[i] = Origin::Refined;
-                    }
-                }
-                usable.clear();
-                usable.extend(cands.iter().filter(|c| {
-                    !c.owners.contains(&i) && (c.violated.is_none() || c.violated == Some(i))
-                }));
-                if usable.is_empty() {
-                    continue;
-                }
-                let n0 = normals[i][0];
-                vals.clear();
-                vals.extend(usable.iter().map(|c| n0.dot(c.v)));
-                positive.clear();
-                positive.extend(vals.iter().copied().filter(|v| *v > 1e-9));
-                let levels = group_levels_in(&mut positive);
-                let levels = filter_levels_by_instance_support(levels, &normals[i], &usable);
-                if levels.is_empty() {
-                    continue;
-                }
-
-                // Prefer the shallowest level incident to every resolved named reference, as in
-                // phase 1. Otherwise take the level nearest the current value.
-                let refs = &resolved_named[i];
-                // Index into `levels`, not the value -- see phase 1's named rule
-                // comment for why.
-                let nearest_of = || -> Option<usize> {
-                    levels
-                        .iter()
-                        .enumerate()
-                        .min_by(|&(_, a), &(_, b)| {
-                            (a - mast[i])
-                                .abs()
-                                .partial_cmp(&(b - mast[i]).abs())
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                        .map(|(idx, _)| idx)
-                };
-                // All-or-nothing, as in phase 1. An overridden tier refines by nearest level
-                // only, so the sweeps polish the forced pick instead of moving it back.
-                let named_pool: Vec<usize> = if refs.is_empty() || overrides.contains_key(&i) {
-                    Vec::new()
-                } else {
-                    levels
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &head)| {
-                            usable.iter().zip(&vals).any(|(c, &val)| {
-                                (val - head).abs() <= LEVEL_TOL
-                                    && refs.iter().all(|&t| {
-                                        normals[t]
-                                            .iter()
-                                            .any(|&nr| (nr.dot(c.v) - mast[t]).abs() < EPS_INCIDENT)
-                                    })
-                            })
-                        })
-                        .map(|(idx, _)| idx)
-                        .collect()
-                };
-                let pick = named_pool.first().copied().or_else(nearest_of);
-                if let Some(li) = pick {
-                    let v = levels[li];
-                    if v.is_finite() && v > 1e-9 && v <= domination_limit {
-                        new_mast[i] = v;
-                        last_pick[i] = Some((li, levels.len()));
-                        if origin[i] == Origin::Estimated {
-                            origin[i] = Origin::Refined;
-                        }
-                    }
-                }
-            }
-            control.report(SolveProgress {
-                phase: SolvePhase::Refine,
-                sweep: progress_count(sweep_idx + 1),
-                max_sweeps: progress_count(MAX_REFINE_SWEEPS),
-                blocks_done: progress_count(n),
-                blocks_total: progress_count(n),
-            });
-
-            // NaN-propagating fold: a plain `f64::max` would drop a NaN mast and could
-            // declare false convergence. A NaN here makes the `< 1e-12` test below false.
-            let max_rel_change = mast
-                .iter()
-                .zip(&new_mast)
-                .map(|(&old, &new)| (new - old).abs() / old.abs().max(1e-9))
-                .fold(0.0_f64, |acc, x| {
-                    if acc.is_nan() || x.is_nan() {
-                        f64::NAN
-                    } else {
-                        acc.max(x)
-                    }
-                });
-            mast = new_mast;
-            if max_rel_change < 1e-12 {
-                converged = true;
-                break;
+            if let Some(estimate) = block_estimate(&members, y, y.mul_add(-y, 1.0).max(0.0).sqrt())
+            {
+                run.res.mast[i] = estimate;
+                run.res.origin[i] = Origin::Estimated;
             }
         }
-
-        Ok(PipelineResult {
-            mast,
-            origin,
-            last_pick,
-            phase1_pick,
-            named_cause,
-            pick_cause,
-            refine_sweeps,
-            converged,
-        })
+        Ok(())
     }
 }
+
+mod refinement;
+
+#[cfg(test)]
+mod estimate_tests;
+#[cfg(test)]
+mod level_pick_tests;
+#[cfg(test)]
+mod picked_tests;
+#[cfg(test)]
+mod reuse_tests;
+#[cfg(test)]
+mod test_fixtures;
+#[cfg(test)]
+mod work_tests;

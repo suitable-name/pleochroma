@@ -4,9 +4,16 @@
 //! [`Design`] with genuine meet-derived structure (unlike the all-pinned import of
 //! [`Design::from_asc_schedule`]).
 
-use crate::{design::Design, preform::PreformSpec};
-use pleochroma::geometry::meet_solver::{
-    Block, MeetConstraint, MeetTierInput, classify_blocks, meet_tier_inputs_from_asc,
+use crate::{
+    design::{ConstraintTier, Design, ScheduleMeta},
+    preform::PreformSpec,
+};
+use pleochroma::{
+    geometry::meet_solver::{
+        Block, MeetConstraint, MeetTierInput, SolvedTier, classify_blocks,
+        meet_tier_inputs_from_asc,
+    },
+    optics::materials::GemMaterial,
 };
 use pleochroma_formats::asc::AscSchedule;
 
@@ -40,10 +47,78 @@ pub(super) fn anchored_meet_inputs(schedule: &AscSchedule) -> Vec<MeetTierInput>
 ///
 /// This is deliberately NOT what [`Design::from_asc_schedule`] produces, which pins every
 /// tier to a `ScaleReference`: a solve of such a design has nothing to derive.
-pub(super) fn design_with_real_meet_structure(name: &str, text: &str) -> Design {
+pub fn design_with_real_meet_structure(name: &str, text: &str) -> Design {
     let schedule = pleochroma_formats::asc::parse_asc(text)
         .unwrap_or_else(|e| panic!("{name}: must parse: {e}"));
     Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
+}
+
+pub use crate::test_support::PENTALUME_FREED;
+
+/// The published Pentalume Sapphire (`designs/Pentalume_Sapphire/Pentalume_Sapphire.asc`),
+/// whose depths are the meet-point re-issue's. Inlined verbatim, line endings aside. The one copy
+/// of the text: the cut-meets and cutting-sheet tests read it from here.
+pub const PENTALUME_REISSUE: &str = "\
+GemCad 5.0
+g 80 0
+y 5 y
+I 1.7680773735046387
+H Pentalume Sapphire
+H Designed by Niklas Gussek
+a -44.6 0.7320997926 0 n P1_Five_broad_mains 16 32 48 64
+a 90 1 0 n G1_Five_long_sides 16 32 48 64 G Set stone size.
+a -41.9 0.7652954996 3 n P2_Ten_culet_splits 13 19 29 35 45 51 61 67 77
+a 90 1.1280169178 8 n G2_Five_clipping_flats 24 40 56 72
+a -44.4 0.8192817262 8 n P3_Five_corner_guards 24 40 56 72
+a 37.9 0.6474728844 0 n C1_Five_broad_bezels 16 32 48 64
+a 32 0.6334255166 8 n C2_Five_corner_bezels 24 40 56 72
+a 29.9 0.5941508544 4 n C3_Ten_stars 12 20 28 36 44 52 60 68 76
+a 0 0.3662153277 n Table
+";
+
+/// The standard round brilliant on a 2 x 1 x 2 block: the one design the export and cutting sheet
+/// tests share.
+pub fn round_brilliant_design() -> Design {
+    Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        ScheduleMeta::standard_round_brilliant(),
+        ConstraintTier::standard_round_brilliant(),
+    )
+}
+
+/// A custom [`GemMaterial`] named `"My Garnet"` with the given `n_D`.
+pub fn custom_garnet(n_d: f32) -> GemMaterial {
+    let mut gem = GemMaterial::diamond();
+    gem.name = "My Garnet".to_string();
+    gem.dispersion = pleochroma::optics::dispersion::DispersionModel::Cauchy {
+        a: n_d,
+        b: 0.0,
+        c: 0.0,
+    };
+    gem
+}
+
+/// The round brilliant with its lower girdle (tier 6) cut to a corner of the girdle (tier 4) and
+/// the pavilion mains (tier 5), solved.
+pub fn brilliant_with_a_picked_lower_girdle() -> (Design, Vec<SolvedTier>) {
+    let mut design = Design::new(
+        PreformSpec::block(2.0, 1.0, 4.0),
+        ScheduleMeta::standard_round_brilliant(),
+        ConstraintTier::standard_round_brilliant(),
+    );
+    let solved = design.solve().expect("every tier is pinned");
+    let corner = design
+        .pick_corners(&solved, 6)
+        .expect("the stone closes")
+        .into_iter()
+        .find(|corner| corner.tiers == [4, 5])
+        .expect("the girdle and the pavilion mains form a corner");
+    let edit = design
+        .meet_pick_edit(6, &corner)
+        .expect("every tier at the corner is named");
+    design.apply_edit(edit).expect("the batch applies");
+    let solved = design.solve().expect("the picked design solves");
+    (design, solved)
 }
 
 /// The five real `.asc` fixtures checked by
@@ -121,7 +196,7 @@ pub(super) mod large_fixture {
     /// "PC 05.115 CrackOtto-Step" by Ottorino Invernizzi: a real `.asc` file from a design
     /// catalogue, read from the design library (`pleochroma_vault::test_designs`); `None`
     /// when the library or the design is missing, and the test skips itself.
-    pub(in crate::design::tests) fn pc_05_115_crackotto_step() -> Option<String> {
+    pub(in crate::design::tests) fn crackotto_step_pc_05_115() -> Option<String> {
         test_designs::asc(TestDesign::CrackOttoStep)
     }
 }

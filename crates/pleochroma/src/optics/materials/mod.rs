@@ -6,7 +6,7 @@
 //! the builder-style constructors, [`body_color`] the body-color presets, [`lookup`]
 //! [`GemMaterial::by_name`] and the accessors, and [`optics`] the biaxial-indicatrix,
 //! extraordinary-index and GPU-routing methods. `zoned` holds the zoned-absorption
-//! helpers; Ametrine (`ametrine`, bicolour quartz) is the only zoned built-in. `provenance`
+//! helpers; Ametrine (`ametrine`, bicolor quartz) is the only zoned built-in. `provenance`
 //! holds the published source of each built-in's dispersion curve and absorption spectrum.
 
 use super::{absorption::AbsorptionTensor, dispersion::DispersionModel};
@@ -80,14 +80,11 @@ pub use zoned::{
 
 /// A gemstone material's crystallographic system.
 ///
-/// [`OpticalCharacter`] selects the birefringence regime, but the crystal system also
-/// gates the optics path: a material is treated as anisotropic only when its system is
-/// not `Cubic` AND `|birefringence_delta| > 1e-4` (the `is_anisotropic` field built by
-/// `build_ray_material_context` in `optics::raytracer::transport::inner`, mirrored by
-/// `DispersionParams` in `renderer::buffers`' material encode). A `Cubic` system
-/// therefore forces the isotropic path whatever the stored `birefringence_delta` says;
-/// the same predicate is true for biaxial (orthorhombic) materials, which then branch
-/// on `biaxial_delta_beta_alpha` instead of the uniaxial machinery.
+/// The shared CPU and GPU material predicate uses the crystal response for a noncubic
+/// system with nonzero principal-index offsets or independent dispersion curves.
+/// An explicit `Cubic` system selects the isotropic response. Biaxial materials use
+/// their three principal indices. The other crystal materials use the ordinary and
+/// extraordinary index at the sampled wavelength.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CrystalSystem {
@@ -132,7 +129,7 @@ pub enum OpticalCharacter {
 ///   face-up look then equals the swatch at 7 mm, and a stone of width `W` mm is `W / 7` times
 ///   as dense.
 /// * [`Self::PerMm`]: the number is a physical absorption per millimetre (the physics
-///   chromophore recipes and the seven-band L*C*h / library body colours). The scale is then
+///   chromophore recipes and the seven-band L*C*h / library body colors). The scale is then
 ///   `W / model_width` millimetres per model unit, with `W` the stone width, or 7 mm when none
 ///   is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -170,6 +167,8 @@ pub struct GemMaterial {
     /// is evaluated against this axis. Defaults to `Vec3::Y`. For a biaxial material
     /// (`biaxial_delta_beta_alpha.is_some()`) this doubles as the `n_gamma` principal
     /// axis -- see `biaxial_indicatrix`.
+    ///
+    /// A unit vector: [`Self::validate`] refuses any other length.
     pub c_axis: Vec3,
     /// `n_beta - n_alpha` at the sodium D line, for the biaxial built-ins. `None` for
     /// every isotropic/uniaxial material, which keep using the
@@ -202,7 +201,7 @@ pub struct GemMaterial {
     /// needles, and clouds as a single averaged-out volumetric density.
     ///
     /// `0.0` (every built-in's own stored value, and `new_custom`'s) means no
-    /// scattering medium: `optics::raytracer::absorption::apply_absorption`'s deterministic
+    /// scattering medium: `optics::raytracer::absorption::apply_absorption_solved`'s deterministic
     /// Beer-Lambert path is taken unconditionally whenever this is `<= 0.0`. See
     /// `optics::raytracer::scattering::hg::maybe_scatter_or_extinguish` for the estimator this
     /// feeds once
@@ -253,7 +252,7 @@ pub struct GemMaterial {
     /// What the numbers of [`Self::absorption`] are measured per -- see [`AbsorptionUnit`].
     /// CPU-side metadata for `render_setup::apply_material_overrides`; the GPU material
     /// layout does not carry it. Every built-in is [`AbsorptionUnit::ModelUnit`] except
-    /// the zoned Ametrine, which is [`AbsorptionUnit::PerMm`]. Band colours
+    /// the zoned Ametrine, which is [`AbsorptionUnit::PerMm`]. Band colors
     /// ([`Self::with_body_color_bands`]) and physics chromophore absorption
     /// ([`Self::with_chromophore_absorption`]) are [`AbsorptionUnit::PerMm`] too.
     /// `#[serde(default)]` keeps an older serialized material loading as `ModelUnit`.
@@ -299,17 +298,17 @@ pub struct GemMaterial {
     /// [`Self::alpha_axis`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub biaxial_principal_dispersion: Option<[DispersionModel; 2]>,
-    /// Spatially zoned absorption (colour zoning, bicolour, watermelon).
+    /// Spatially zoned absorption (color zoning, bicolor, watermelon).
     ///
     /// `None` (every built-in except Ametrine, and every custom material) keeps the homogeneous
     /// Beer-Lambert path. `Some` makes the CPU tracer integrate the optical depth through the
-    /// zones (`optics::raytracer::absorption::apply_segment_absorption`, and
+    /// zones (`optics::raytracer::absorption::apply_segment_absorption_solved`, and
     /// `optics::raytracer::zoned` for the tables and the frame chain); [`Self::absorption`] is then
     /// ignored in favour of the base zone (see [`Self::with_zoning`]). Zoned materials are
     /// [`AbsorptionUnit::PerMm`] only and carry no fluorescence. Never serialised inside the
     /// material: zones travel in the zoning payload, so wire and file bytes are unchanged. The
-    /// colour setters ([`Self::with_body_color`], [`Self::with_body_color_bands`]) drop the zones:
-    /// a zoned material's colour is its zones.
+    /// color setters ([`Self::with_body_color`], [`Self::with_body_color_bands`]) drop the zones:
+    /// a zoned material's color is its zones.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub zoning: Option<crate::optics::zoning::ZonedAbsorption>,
     /// Oriented inclusions (silk, needles, platelets), resolved into the stone frame.
@@ -330,6 +329,8 @@ impl GemMaterial {
     /// module (see this module's own doc comment).
     #[must_use]
     pub fn all_materials() -> Vec<Self> {
+        #[cfg(test)]
+        TABLE_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let mut materials = Self::built_in_materials_diamond_through_emerald();
         materials.extend(Self::built_in_materials_zircon_through_topaz());
         materials.extend(Self::built_in_materials_spinel_through_tourmaline());
@@ -365,8 +366,34 @@ impl GemMaterial {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How many times [`GemMaterial::all_materials`] ran on this thread: the count the lookup
+    /// test reads.
+    pub(crate) static TABLE_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod built_in_table_tests {
-    use super::GemMaterial;
+    use super::{GemMaterial, TABLE_BUILDS};
+
+    /// A lookup by name, and the accessors built on it, search the shared table and build
+    /// no table of their own.
+    #[test]
+    fn a_lookup_by_name_does_not_rebuild_the_built_in_table() {
+        let _ = GemMaterial::built_in();
+        let before = TABLE_BUILDS.with(std::cell::Cell::get);
+        for name in ["Ruby", "fine blue sapphire", "Sphene Oval", "no such stone"] {
+            let _ = GemMaterial::by_name(name);
+        }
+        let _ = (
+            GemMaterial::diamond(),
+            GemMaterial::ruby(),
+            GemMaterial::sapphire(),
+            GemMaterial::emerald(),
+            GemMaterial::ametrine(),
+        );
+        assert_eq!(TABLE_BUILDS.with(std::cell::Cell::get), before);
+    }
 
     #[test]
     fn the_shared_built_in_table_equals_a_freshly_built_one() {

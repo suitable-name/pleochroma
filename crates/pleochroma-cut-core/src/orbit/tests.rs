@@ -29,6 +29,23 @@ fn tier_with(indices: &[f64], detached: &[f64]) -> ConstraintTier {
     }
 }
 
+/// The one shared `ring_distance` (the only ring-distance function of the
+/// crate: the edit apply step, the orbit edit builders and the explore moves call it) measures the
+/// shorter way round, and `SAME_POSITION_EPSILON` is the one rule for "the same position".
+#[test]
+fn the_one_ring_distance_measures_the_shorter_way_round() {
+    let gear = 96.0;
+    assert_eq!(ring_distance(0.0, 0.0, gear), 0.0);
+    assert!((ring_distance(1e-7, gear - 1e-7, gear) - 2e-7).abs() < 1e-12);
+    assert!(ring_distance(1e-7, gear - 1e-7, gear) < SAME_POSITION_EPSILON);
+    assert!(ring_distance(0.0, gear, gear) < SAME_POSITION_EPSILON);
+    assert!(ring_distance(0.0, 5e-7, gear) < SAME_POSITION_EPSILON);
+    assert!(ring_distance(0.0, 2e-6, gear) > SAME_POSITION_EPSILON);
+    assert!(ring_distance(0.0, gear - 2e-6, gear) > SAME_POSITION_EPSILON);
+    assert_eq!(ring_distance(10.0, 70.0, gear), 36.0);
+    assert_eq!(ring_distance(70.0, 10.0, gear), 36.0);
+}
+
 /// A tier holding exactly one full orbit (`sym=4`, no mirror, gear=96)
 /// must decompose into a single complete unit.
 #[test]
@@ -116,8 +133,45 @@ fn adding_one_member_expands_to_its_whole_orbit() {
     assert_eq!(design.tiers[0].indices, vec![0.0, 24.0, 48.0, 72.0]);
 }
 
-/// A file's own order of the positions survives the first added facet, and the design says when
-/// an orbit does not land on whole teeth.
+/// The flag `orbit_step_is_whole` is false exactly when `add_orbit_member` writes
+/// positions that are not whole teeth (96 teeth, order 5: step 19.2), true when it writes only
+/// whole teeth; and the position 96 and the position 0 are one tooth, never listed twice.
+#[test]
+fn the_whole_step_flag_matches_the_positions_an_added_orbit_writes() {
+    let added = |order: u32, existing: &[f64], position: f64| {
+        let design = Design::new(
+            PreformSpec::block(1.0, 1.0, 2.0),
+            meta(96, order, false),
+            vec![tier_with(existing, &[])],
+        );
+        let Edit::SetIndices { indices, .. } =
+            design.add_orbit_member(0, position).expect("tier 0")
+        else {
+            panic!("expected SetIndices");
+        };
+        (design.orbit_step_is_whole(), indices)
+    };
+    let (whole, indices) = added(4, &[], 3.0);
+    assert!(whole);
+    assert!(indices.iter().all(|p| p.fract() == 0.0), "{indices:?}");
+
+    let (whole, indices) = added(5, &[], 3.0);
+    assert!(!whole);
+    assert!(
+        indices.iter().any(|p| (p.fract()).abs() > 1e-6),
+        "an orbit of order 5 on 96 teeth lands between teeth: {indices:?}"
+    );
+
+    let (_, indices) = added(4, &[96.0, 24.0, 48.0, 72.0], 0.0);
+    assert_eq!(
+        indices,
+        vec![96.0, 24.0, 48.0, 72.0],
+        "position 0 is the tooth 96 already listed"
+    );
+}
+
+/// A file's own order of the positions survives the first added facet, and the design
+/// says when an orbit does not land on whole teeth.
 #[test]
 fn adding_a_member_keeps_a_files_own_order_and_reports_a_fractional_orbit() {
     let design = Design::new(
@@ -574,9 +628,12 @@ fn rotate_and_mirror_move_the_per_facet_annotations_with_the_facets() {
 }
 
 /// Removing an orbit drops the per-facet frosting and surface entries of the removed facets.
+///
+/// The facet's finish differs from the tier's own, so its entry states
+/// something: the surface exists before the removal, is gone after it and is back after undo.
 #[test]
 fn removing_an_orbit_drops_its_per_facet_annotations() {
-    use crate::design::{SurfaceFinish, TierFrosting, TierSurface};
+    use crate::design::{SurfaceFinish, SurfaceGrade, TierFrosting, TierSurface};
     let mut design = Design::new(
         PreformSpec::block(1.0, 1.0, 2.0),
         meta(96, 4, false),
@@ -586,13 +643,17 @@ fn removing_an_orbit_drops_its_per_facet_annotations() {
     design
         .tier_frosting
         .insert(id, TierFrosting::Facets(vec![24.0]));
-    let finish = SurfaceFinish::default();
+    let finish = SurfaceFinish::of_grade(SurfaceGrade::Commercial);
     design.tier_surfaces.insert(
         id,
         TierSurface {
-            finish,
+            finish: SurfaceFinish::default(),
             facets: vec![(24.0, finish)],
         },
+    );
+    assert!(
+        design.tier_surface(0).is_some(),
+        "the entry states a finish"
     );
     let edit = design.remove_orbit_member(0, 24.0).expect("present");
     let mut history = History::new();
@@ -601,6 +662,10 @@ fn removing_an_orbit_drops_its_per_facet_annotations() {
     assert!(design.tier_surface(0).is_none());
     assert!(history.undo(&mut design).unwrap());
     assert!(design.tier_frosting(0).is_some());
+    assert!(
+        design.tier_surface(0).is_some(),
+        "undo restores the surface"
+    );
 }
 
 /// `Design::mirror_indices` must negate (mod gear) both `indices` and

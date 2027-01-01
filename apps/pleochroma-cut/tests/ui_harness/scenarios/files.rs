@@ -1,25 +1,29 @@
-//! Scenarios: files -- Save As and reopen, a cancelled picker, `.asc` import, the Export
-//! dialog and the startup restore prompt.
+//! Scenarios: files -- Save As and reopen, a cancelled picker and `.asc` import.
 //!
 //! File pickers never open: every scenario queues the picker's answer first
 //! (`harness_support::queue_picker_path` / `queue_picker_cancel`) and checks afterwards that the
 //! queue was consumed. Files are written only below `ctx.scratch_file(..)` and the profile's
 //! settings directory.
 
+mod dialogs;
+mod export_opens;
+mod restore;
+
 use super::{
     Scenario,
     editor::{
-        Card, create_template, duplicate_first_tier, show_edit_tab, tier_count, tier_signature,
+        Card, duplicate_first_tier, expect_template_replacement, show_edit_tab, shown_design,
+        template_design, tier_count, tier_signature,
     },
     existing_install,
-    main_window::{select_render_view, select_top_tab},
 };
 use crate::support::{
-    Ctx, HarnessApp, ProfileExt,
-    app::{pump, settle},
-    sample_designs,
+    Ctx,
+    app::{pump, settle, wait_until},
+    effects::Credit,
+    library_designs,
 };
-use pleochroma_cut::{EditorModel, ExportModel, LibraryModel, harness_support};
+use pleochroma_cut::{EditorModel, LibraryModel, MainWindow, harness_support};
 use pleochroma_formats::native::design::{
     DESIGN_EXTENSION, FileKind, detect_kind, detect_kind_of_path,
 };
@@ -42,9 +46,18 @@ fn names_in(dir: &Path) -> Vec<String> {
 
 /// Queues `path` for the next picker, runs Save As and waits until the file exists. Records a
 /// finding and returns `None` when it never appears.
-fn save_as(ctx: &mut Ctx<'_>, file_name: &str) -> Option<PathBuf> {
+pub(super) fn save_as(ctx: &mut Ctx<'_>, file_name: &str) -> Option<PathBuf> {
     let path = ctx.scratch_file(file_name);
+    // Over a file that is there Save As asks first, which nothing here answers.
+    if !ctx.expect(
+        !path.exists(),
+        "save-target-new",
+        format!("{file_name} is there before the Save As that should write it"),
+    ) {
+        return None;
+    }
     harness_support::queue_picker_path(path.clone());
+    let credit = Credit::callback("EditorModel.save_native_as");
     ctx.app.ui().global::<EditorModel>().invoke_save_native_as();
     let target = path.clone();
     let written = ctx.wait_for(
@@ -56,20 +69,47 @@ fn save_as(ctx: &mut Ctx<'_>, file_name: &str) -> Option<PathBuf> {
     // writer thread and the UI tail (`finish_save_native_success`: dirty flag, saved path) lands
     // afterwards. Wait for that tail, or the next step replaces the design under a save that is
     // still in flight and the late tail marks the wrong design.
-    if written {
+    let finished = if written {
         let ui = ctx.app.ui().clone_strong();
         let wanted = path.display().to_string();
-        ctx.wait_for(
-            &format!("Save As of {file_name} finishes"),
-            Duration::from_secs(15),
-            move || ui.global::<EditorModel>().get_last_saved_path().as_str() == wanted,
-        );
-    }
+        let landed = wait_until(Duration::from_secs(15), || {
+            ui.global::<EditorModel>().get_last_saved_path().as_str() == wanted
+        });
+        if !landed {
+            report_unfinished_save(ctx, &ui, file_name);
+        }
+        landed
+    } else {
+        false
+    };
     pump(300);
-    if written {
-        crate::support::coverage::record_callback("EditorModel.save_native_as");
-    }
+    credit.judge(finished);
     written.then_some(path)
+}
+
+/// The file of a Save As is there, but the window never recorded it. A save among the
+/// `holders` is still running; without one it has landed and was dropped (another document,
+/// an older order) or failed, which the message then says.
+fn report_unfinished_save(ctx: &mut Ctx<'_>, ui: &MainWindow, file_name: &str) {
+    let editor = ui.global::<EditorModel>();
+    let holders: Vec<&str> = harness_support::live_holders()
+        .into_iter()
+        .filter(|holder| holder.contains("native_io::save"))
+        .collect();
+    ctx.expect(
+        false,
+        "timeout",
+        format!(
+            "Save As of {file_name} finishes: not reached within 15000 ms; holders {holders:?}, \
+             last saved {:?}, dirty {}, write question open {}, message ({}) {:?}, design {:?}",
+            editor.get_last_saved_path(),
+            editor.get_is_dirty(),
+            editor.get_write_confirm_open(),
+            ui.get_toast_type(),
+            ui.get_toast_message(),
+            editor.get_design_label()
+        ),
+    );
 }
 
 /// Expects `path` to hold a design file: its header says so and its name says so.
@@ -89,11 +129,16 @@ fn expect_design_file(ctx: &mut Ctx<'_>, path: &Path) {
 
 /// The scenarios of this file.
 pub fn scenarios() -> Vec<Scenario> {
-    vec![
+    let mut all = vec![
         Scenario {
             name: "save_psdd_and_reopen",
             seed: existing_install,
             run: save_psdd_and_reopen,
+        },
+        Scenario {
+            name: "save_as_writer_blocked_keeps_save_time_design",
+            seed: existing_install,
+            run: save_as_writer_blocked_keeps_save_time_design,
         },
         Scenario {
             name: "save_cancelled_changes_nothing",
@@ -105,39 +150,42 @@ pub fn scenarios() -> Vec<Scenario> {
             seed: existing_install,
             run: import_asc,
         },
-        Scenario {
-            name: "export_dialog_opens",
-            seed: existing_install,
-            run: export_dialog_opens,
-        },
-        Scenario {
-            name: "startup_restore_prompt",
-            seed: existing_install,
-            run: startup_restore_prompt,
-        },
-    ]
+    ];
+    all.extend(export_opens::scenarios());
+    let mut start_up = restore::scenarios();
+    let later = start_up.split_off(1);
+    all.extend(start_up);
+    all.extend(dialogs::scenarios());
+    all.extend(later);
+    all
 }
 
 /// Template design -> Save As `a.psdd` -> a different design -> Open `a.psdd`. Proves the file is
-/// a design file, and that reopening restores the same tier table and title.
+/// a design file, and that reopening restores the same tier table and title. The
+/// reopened design also keeps its metadata (`shown_design`).
 fn save_psdd_and_reopen(ctx: &mut Ctx<'_>) {
     show_edit_tab(ctx.app);
-    let created = create_template(ctx.app, Card::First);
-    if !ctx.expect(
-        created,
-        "template-design",
-        "no design could be created from a template",
-    ) {
+    if !template_design(ctx, Card::First) {
         return;
     }
     let ui = ctx.app.ui().clone_strong();
     let editor = ui.global::<EditorModel>();
     let tiers = tier_count(&ui);
     let signature = tier_signature(&ui);
+    let design_before = shown_design(&ui);
     let title = editor.get_design_title().to_string();
+    // Equality of two empty identities proves nothing.
+    if !ctx.expect(
+        !signature.is_empty() && !title.is_empty() && tiers > 0,
+        "document-identity",
+        format!("the saved design has no identity: title {title:?}, {tiers} tier(s)"),
+    ) {
+        return;
+    }
     let Some(path) = save_as(ctx, &format!("a.{DESIGN_EXTENSION}")) else {
         return;
     };
+    let saved_bytes = fs::read(&path).unwrap_or_default();
     expect_design_file(ctx, &path);
     ctx.expect(
         harness_support::pending_picker_answers() == 0,
@@ -152,16 +200,18 @@ fn save_psdd_and_reopen(ctx: &mut Ctx<'_>) {
     ctx.check_health("Save As");
 
     // Replace the design, then open the file.
-    let replaced = create_template(ctx.app, Card::Last);
-    if !replaced && editor.get_unsaved_dialog_open() {
-        editor.invoke_unsaved_dialog_discard();
-        pump(300);
+    if !expect_template_replacement(ctx, Card::Last, "replacement-differs") {
+        return;
     }
-    if tier_signature(&ui) == signature {
-        ctx.report
-            .note("save_psdd_and_reopen: the replacement design equals the saved one".to_owned());
-    }
+    // A replacement that equals the saved design would let the reopen
+    // check pass without the file ever being read.
+    ctx.expect(
+        tier_signature(&ui) != signature,
+        "replacement-differs",
+        "the replacement design equals the saved one",
+    );
     harness_support::queue_picker_path(path.clone());
+    let credit = Credit::callback("EditorModel.open_native");
     editor.invoke_open_native();
     pump(150);
     // The replacement design is unsaved, so Open first asks whether to discard it
@@ -170,14 +220,32 @@ fn save_psdd_and_reopen(ctx: &mut Ctx<'_>) {
         editor.invoke_unsaved_dialog_discard();
         pump(150);
     }
-    if ctx.wait_for(
+    let restored = ctx.wait_for(
         "Open restores the saved tier table",
         Duration::from_secs(15),
         || tier_signature(&ui) == signature,
-    ) {
-        crate::support::coverage::record_callback("EditorModel.open_native");
+    );
+    if restored {
+        ctx.expect(
+            shown_design(&ui) == design_before,
+            "reopen-metadata",
+            "the reopened design lost metadata or extras the saved design had",
+        );
     }
+    credit.judge(restored);
     pump(300);
+    // Replacing the design must not rewrite the originating file, and
+    // the reopened design is the saved one, not a dirty edit of it.
+    ctx.expect(
+        fs::read(&path).unwrap_or_default() == saved_bytes,
+        "saved-bytes-unchanged",
+        "the saved file changed while the design was replaced and reopened",
+    );
+    ctx.expect(
+        !editor.get_is_dirty(),
+        "reopen-clean",
+        "the reopened design is dirty",
+    );
     ctx.expect(
         tier_count(&ui) == tiers,
         "reopen-tier-count",
@@ -200,18 +268,107 @@ fn save_psdd_and_reopen(ctx: &mut Ctx<'_>) {
     ctx.sweep_main_at_sizes("Design place after reopening a saved design");
 }
 
-/// A cancelled Save As leaves the design dirty, writes no file and raises no error.
-fn save_cancelled_changes_nothing(ctx: &mut Ctx<'_>) {
+/// Save As with the real writer blocked. The design is edited and then
+/// replaced while the writer waits; after the release the file must hold the design as it was
+/// when Save As started, and opening it restores exactly that design.
+fn save_as_writer_blocked_keeps_save_time_design(ctx: &mut Ctx<'_>) {
     show_edit_tab(ctx.app);
-    let created = create_template(ctx.app, Card::First);
+    if !template_design(ctx, Card::First) {
+        return;
+    }
+    let ui = ctx.app.ui().clone_strong();
+    let editor = ui.global::<EditorModel>();
+    let signature = tier_signature(&ui);
+    let title = editor.get_design_title().to_string();
     if !ctx.expect(
-        created,
-        "template-design",
-        "no design could be created from a template",
+        !signature.is_empty() && !title.is_empty(),
+        "document-identity",
+        "the design to save has no identity",
     ) {
         return;
     }
-    duplicate_first_tier(ctx.app);
+    let gate = harness_support::NATIVE_WRITERS.block();
+    let path = ctx.scratch_file(&format!("blocked.{DESIGN_EXTENSION}"));
+    harness_support::queue_picker_path(path.clone());
+    editor.invoke_save_native_as();
+    let parked = ctx.wait_for(
+        "the Save As writer is parked on the gate",
+        Duration::from_secs(15),
+        || gate.waiting() == 1,
+    );
+    if !parked {
+        return;
+    }
+    ctx.expect(
+        !path.exists(),
+        "writer-blocked-no-file",
+        "the file exists although the writer is blocked",
+    );
+    // Edit, then replace the design, while the writer waits.
+    if let Err(why) = duplicate_first_tier(ctx.app) {
+        ctx.expect(false, "duplicate-tier", why);
+        return;
+    }
+    pump(200);
+    // The edit is unsaved, so Create asks first; the Discard button answers.
+    if !expect_template_replacement(ctx, Card::Last, "replacement-differs") {
+        return;
+    }
+    ctx.expect(
+        tier_signature(&ui) != signature,
+        "replacement-differs",
+        "the design was not replaced while the writer was blocked",
+    );
+    gate.release();
+    let target = path.clone();
+    if !ctx.wait_for(
+        "the released writer writes the file",
+        Duration::from_secs(15),
+        move || target.exists() && gate.waiting() == 0,
+    ) {
+        return;
+    }
+    pump(300);
+    expect_design_file(ctx, &path);
+    harness_support::queue_picker_path(path.clone());
+    editor.invoke_open_native();
+    pump(150);
+    if editor.get_unsaved_dialog_open() {
+        editor.invoke_unsaved_dialog_discard();
+        pump(150);
+    }
+    ctx.wait_for(
+        "Open restores the design as it was at Save As",
+        Duration::from_secs(15),
+        || tier_signature(&ui) == signature,
+    );
+    pump(300);
+    ctx.expect(
+        editor.get_design_title().as_str() == title,
+        "save-time-title",
+        format!(
+            "title {:?} after Open, at save time {title:?}",
+            editor.get_design_title()
+        ),
+    );
+    ctx.expect(
+        harness_support::pending_picker_answers() == 0,
+        "picker-consumed",
+        "Save As or Open left a picker answer unused",
+    );
+    ctx.check_health("Save As with a blocked writer");
+}
+
+/// A cancelled Save As leaves the design dirty, writes no file and raises no error.
+fn save_cancelled_changes_nothing(ctx: &mut Ctx<'_>) {
+    show_edit_tab(ctx.app);
+    if !template_design(ctx, Card::First) {
+        return;
+    }
+    if let Err(why) = duplicate_first_tier(ctx.app) {
+        ctx.expect(false, "duplicate-tier", why);
+        return;
+    }
     pump(300);
     let ui = ctx.app.ui().clone_strong();
     let editor = ui.global::<EditorModel>();
@@ -228,15 +385,12 @@ fn save_cancelled_changes_nothing(ctx: &mut Ctx<'_>) {
     editor.invoke_save_native_as();
     // Wait until the picker has consumed the cancel, then pause briefly: "nothing is written"
     // cannot be observed directly.
-    let _ = crate::support::app::wait_until(Duration::from_millis(800), || {
-        harness_support::pending_picker_answers() == 0
-    });
-    settle(200);
-    ctx.expect(
-        harness_support::pending_picker_answers() == 0,
-        "picker-consumed",
-        "Save As did not ask the file picker",
+    ctx.wait_for(
+        "the file dialog took the cancel",
+        Duration::from_secs(5),
+        || harness_support::pending_picker_answers() == 0,
     );
+    settle(200);
     let suffix = format!(".{DESIGN_EXTENSION}");
     let written = probe.parent().map_or_else(Vec::new, |dir| {
         names_in(dir)
@@ -259,11 +413,9 @@ fn save_cancelled_changes_nothing(ctx: &mut Ctx<'_>) {
 
 /// Import of an `.asc` fixture through the picker. Proves a new library row appears.
 fn import_asc(ctx: &mut Ctx<'_>) {
-    let designs = sample_designs();
+    let designs = library_designs();
     let Some(first) = designs.first() else {
-        // The fixture designs come from the design library (`sample_designs`); without them
-        // there is nothing to import, so the piece is skipped.
-        eprintln!("skipped: import_asc has no fixture design to import");
+        ctx.expect(false, "import-fixture", "there is no design to import");
         return;
     };
     let source = ctx.scratch_file(first.file_name);
@@ -279,16 +431,22 @@ fn import_asc(ctx: &mut Ctx<'_>) {
     let library = ui.global::<LibraryModel>();
     // The start-up list load lands on a worker thread: count the rows only once it has settled
     // (two reads 500 ms of real time apart agree), or the import is compared with a partial list.
-    // The start-up load first sets "Database loaded: N ..." and then lists the rows on a second
+    // The start-up load first sets "Library loaded: N ..." and then lists the rows on a second
     // worker: wait for both, so `before` is the library as it stands, not an empty first read.
-    let _ = crate::support::app::wait_until(Duration::from_secs(15), || {
-        let status = library.get_status_message();
-        let listed = status
-            .strip_prefix("Database loaded: ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|n| n.parse::<usize>().ok());
-        listed.is_some_and(|n| library.get_diagram_list().row_count() == n)
-    });
+    if !ctx.wait_for(
+        "the library list is settled",
+        Duration::from_secs(15),
+        || {
+            let status = library.get_status_message();
+            let listed = status
+                .strip_prefix("Library loaded: ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse::<usize>().ok());
+            listed.is_some_and(|n| library.get_diagram_list().row_count() == n)
+        },
+    ) {
+        return;
+    }
     let mut before = library.get_diagram_list().row_count();
     for _ in 0..20 {
         // The status above has settled; a re-read 100 ms later catches a straggler.
@@ -301,14 +459,14 @@ fn import_asc(ctx: &mut Ctx<'_>) {
         before = now;
     }
     harness_support::queue_picker_path(source);
+    let credit = Credit::callback("LibraryModel.pick_asc_file");
     library.invoke_pick_asc_file();
-    if ctx.wait_for(
+    let listed = ctx.wait_for(
         "the imported design appears in the library",
         Duration::from_secs(15),
         || library.get_diagram_list().row_count() > before,
-    ) {
-        crate::support::coverage::record_callback("LibraryModel.pick_asc_file");
-    }
+    );
+    credit.judge(listed);
     pump(300);
     ctx.expect(
         library.get_diagram_list().row_count() == before + 1,
@@ -325,137 +483,4 @@ fn import_asc(ctx: &mut Ctx<'_>) {
     );
     ctx.check_health("import .asc");
     ctx.sweep_main_at_sizes("library after importing an .asc");
-}
-
-/// Opens the Export dialog on the Design place, sweeps it and closes it. No export is run.
-fn export_dialog_opens(ctx: &mut Ctx<'_>) {
-    select_top_tab(ctx.app, 0);
-    select_render_view(ctx.app, 0);
-    let ui = ctx.app.ui().clone_strong();
-    let export = ui.global::<ExportModel>();
-    let before = ctx.app.main_view().elements().len();
-    export.set_is_open(true);
-    pump(500);
-    let after = ctx.app.main_view().elements().len();
-    ctx.expect(
-        after > before,
-        "export-dialog-drawn",
-        format!("opening the Export dialog added no elements ({before} -> {after})"),
-    );
-    ctx.check_health("Export dialog open");
-    ctx.sweep_main_at_sizes("Export dialog");
-    export.set_is_open(false);
-    pump(300);
-    let remaining = ctx.app.main_view().elements().len();
-    ctx.expect(
-        remaining < after,
-        "export-dialog-closed",
-        "closing the Export dialog removed no elements",
-    );
-    ctx.check_health("Export dialog closed");
-}
-
-/// Relaunches the app with a leftover autosave in the profile's settings directory (written
-/// after the app data wipe a plain relaunch makes). Returns the autosave's path.
-fn relaunch_with_leftover_autosave(ctx: &mut Ctx<'_>) -> Option<PathBuf> {
-    ctx.app.shutdown();
-    ctx.profile.wipe_app_data();
-    ctx.profile.seed_settings(&ctx.seed);
-    let dir = harness_support::settings_path()
-        .parent()
-        .map(Path::to_path_buf)?;
-    let leftover = dir.join(format!("untitled.autosave.{DESIGN_EXTENSION}"));
-    if !ctx.profile.contains(&leftover) {
-        ctx.expect(
-            false,
-            "profile-isolation",
-            format!(
-                "the autosave path {} is outside the profile",
-                leftover.display()
-            ),
-        );
-        return None;
-    }
-    let written = fs::create_dir_all(&dir)
-        .and_then(|()| fs::write(&leftover, "format = \"pleochroma-design\"\nversion = 1\n"));
-    if let Err(e) = written {
-        ctx.expect(false, "fixtures", format!("cannot write the autosave: {e}"));
-        return None;
-    }
-    harness_support::clear_picker_answers();
-    match HarnessApp::launch() {
-        Ok(app) => *ctx.app = app,
-        Err(e) => {
-            ctx.report
-                .add_simple("-", "launch", format!("cannot start with an autosave: {e}"));
-            return None;
-        }
-    }
-    Some(leftover)
-}
-
-/// A leftover autosave raises the "Recover Unsaved Work?" prompt at startup. Proves "Not Now"
-/// closes it and keeps the file, and "Delete" closes it and removes the file (what the code
-/// promises: the file is the user's unsaved work, only an explicit Delete discards it).
-fn startup_restore_prompt(ctx: &mut Ctx<'_>) {
-    for (button, delete) in [("Not Now", false), ("Delete", true)] {
-        let Some(leftover) = relaunch_with_leftover_autosave(ctx) else {
-            return;
-        };
-        let ui = ctx.app.ui().clone_strong();
-        let editor = ui.global::<EditorModel>();
-        let offered = ctx.wait_for(
-            "the startup restore prompt appears",
-            Duration::from_secs(5),
-            || !editor.get_startup_restore_path().is_empty(),
-        );
-        if !offered {
-            continue;
-        }
-        ctx.expect(
-            editor.get_startup_restore_is_autosave(),
-            "restore-is-autosave",
-            "the prompt does not know the leftover file is an autosave",
-        );
-        let name = leftover
-            .file_name()
-            .map_or_default(|n| n.to_string_lossy().into_owned());
-        ctx.expect(
-            editor.get_startup_restore_path().contains(name.as_str()),
-            "restore-path",
-            format!(
-                "the prompt offers {:?}, expected a path ending in {name}",
-                editor.get_startup_restore_path()
-            ),
-        );
-        if !delete {
-            ctx.sweep_main_at_sizes("startup restore prompt");
-        }
-        // The last matching button is the modal's: `click` takes the first, which may be a
-        // control behind the prompt.
-        if super::dialogs::click_button(&ctx.app.main_view(), &[button]).is_none() {
-            // GAP: the prompt's button is not reachable by label; its callback is driven.
-            if delete {
-                editor.invoke_startup_restore_delete();
-            } else {
-                editor.invoke_startup_restore_dismiss();
-            }
-        }
-        pump(300);
-        ctx.expect(
-            editor.get_startup_restore_path().is_empty(),
-            "restore-prompt-closes",
-            format!("the prompt is still showing after {button}"),
-        );
-        ctx.expect(
-            leftover.exists() != delete,
-            "restore-file",
-            format!(
-                "after {button} the autosave exists: {} (expected {})",
-                leftover.exists(),
-                !delete
-            ),
-        );
-        ctx.check_health(&format!("startup restore: {button}"));
-    }
 }

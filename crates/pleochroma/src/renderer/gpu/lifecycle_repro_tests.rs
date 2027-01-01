@@ -55,8 +55,11 @@ pub(super) fn dispatch_and_check(
         &bind_group,
         (cells.div_ceil(64), 1, 1),
         compute::SELF_TEST_WAIT_TIMEOUT,
-    );
-    let out: Vec<u32> = compute::readback(&ctx.device, &ctx.queue, &buffer, cells as usize);
+    )
+    .expect("the lifecycle repro dispatch finishes");
+    let out: Vec<u32> = ctx
+        .checked_readback(&buffer, cells as usize, name)
+        .expect("the lifecycle repro reads back");
     assert_eq!(out.len(), cells as usize, "{name}");
     for (expected, value) in (1u32..).zip(&out) {
         assert_eq!(*value, expected, "{name}: cell {}", expected - 1);

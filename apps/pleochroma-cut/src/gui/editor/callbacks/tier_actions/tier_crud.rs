@@ -1,51 +1,44 @@
-//! Tier-list structural edits: remove, duplicate, detach/reattach (and the
-//! `setup_toggle_detach_callback` wiring hub it doubles as), move, complete-orbit,
+//! Tier-list structural edits: remove, duplicate, detach/reattach, move, complete-orbit,
 //! and multi-select clear/remove.
 
+use crate::gui::messages::MessageKind;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
-use pleochroma_editor::session::RemoveTierError;
-use slint::{ComponentHandle, Model};
+use pleochroma_cut_core::TierId;
+use pleochroma_editor::session::{REMOVE_ANYWAY_TITLE, RemoveTierError};
+use slint::ComponentHandle;
 
 use super::{
-    adopt::{setup_adopt_all_callback, setup_adopt_selected_callback, setup_pin_to_mast_callback},
     concave_tier::{
         Services, concave_at, duplicate_concave_now, move_concave_now, remove_concave_now,
     },
-    facet_editing::{
-        setup_facet_add_callback, setup_facet_remove_callback, setup_facet_toggle_detach_callback,
-        setup_highlight_tooth_callback, setup_tier_mirror_indices_callback,
-        setup_tier_rotate_indices_callback,
-    },
-    facet_overlay::resubmit_facet_overlay,
     misc::{adjust_selection_after_remove, bump_form_reset_pulse},
-    tier_generation::{
-        setup_generate_step_series_callback, setup_mirror_tier_to_other_block_callback,
-    },
+    selection::push_multi_selection,
 };
 use crate::{
-    EditorModel, EditorTierItem, MainWindow,
+    EditorModel, MainWindow,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
-            auto_solve,
             native_io::ask_write_confirm,
-            relation_ui::{setup_relation_callbacks, take_cleared_relations_sentence},
-            state::{EditorState, apply_multi_selection, push_multi_selected_count, push_tiers},
-            view::{SolidLastSolved, refresh_editor_panel_stale, submit_preview_replan},
+            relation_ui::take_cleared_relations_sentence,
+            state::EditorState,
+            view::{
+                SolidLastSolved, refresh_editor_panel_stale, submit_preview_replan,
+            },
         },
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
     },
 };
 
-/// The tier-list row's own "x" button (and the tier list's Delete/Backspace, both of
-/// which call straight through `EditorModel.remove_tier`): applies
+/// The row menu's Delete and the Delete key of the tier table (both call
+/// `EditorModel.remove_tier`): applies
 /// `Edit::RemoveTier` through `EditorState::apply`, then
 /// [`adjust_selection_after_remove`] to keep `EditorModel.selected_tier_index`
 /// pointing at the right row (or nothing) once the removal has shifted everything
@@ -67,6 +60,9 @@ pub(in crate::gui::editor) fn setup_remove_tier_callback(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
             let Ok(position) = usize::try_from(index) else {
                 return;
             };
@@ -98,6 +94,56 @@ pub(in crate::gui::editor) fn setup_remove_tier_callback(
                 false,
             );
         });
+}
+
+#[derive(PartialEq, Eq)]
+struct RemoveConfirmation {
+    epoch: u64,
+    revision: u64,
+    target: Option<TierId>,
+    selected: Option<(bool, TierId)>,
+    multi_selected: BTreeSet<TierId>,
+}
+
+impl RemoveConfirmation {
+    fn capture(ui: &MainWindow, state: &EditorState, target: Option<usize>) -> Self {
+        let row = usize::try_from(ui.global::<EditorModel>().get_selected_tier_index()).ok();
+        let selected = row.and_then(|row| {
+            if let Some(&id) = state.design.tier_ids.get(row) {
+                Some((false, id))
+            } else {
+                row.checked_sub(state.design.tiers.len())
+                    .and_then(|index| state.design.concave_tier_ids.get(index))
+                    .map(|&id| (true, id))
+            }
+        });
+        Self {
+            epoch: state.design_epoch.load(Ordering::Relaxed),
+            revision: state.current_generation(),
+            target: target.and_then(|row| state.design.tier_id_at(row)),
+            selected,
+            multi_selected: state
+                .multi_selected
+                .iter()
+                .filter_map(|&row| state.design.tier_ids.get(row).copied())
+                .collect(),
+        }
+    }
+
+    fn allows(&self, ui: &MainWindow, state: &RefCell<EditorState>, target: Option<usize>) -> bool {
+        if !crate::gui::editor::drain_pending_edits(ui) {
+            return false;
+        }
+        if *self == Self::capture(ui, &state.borrow(), target) {
+            return true;
+        }
+        show_toast(
+            ui,
+            "The design or selection changed. Review the removal again.",
+            MessageKind::Warning,
+        );
+        false
+    }
 }
 
 /// Removes tier `index` (clearing other tiers' meet references to it when `cascade`)
@@ -137,18 +183,15 @@ fn remove_tier_now(
             // the session says which, and the toast repeats it.
             let freed = take_cleared_relations_sentence(&mut st);
             drop(st);
-            let plural = if removed.facet_count == 1 { "" } else { "s" };
-            let mut message = format!(
-                "Removed {} ({} facet{plural}), Undo",
-                removed.name, removed.facet_count
-            );
+            let mut message = removed.toast_text();
             if let Some(freed) = freed {
                 message.push_str(". ");
                 message.push_str(&freed);
             }
-            show_toast(ui, &message, "info");
+            show_toast(ui, &message, MessageKind::Info);
         }
         Err(error @ RemoveTierError::HasDependants { .. }) if !cascade => {
+            let confirmation = RemoveConfirmation::capture(ui, &st, Some(index));
             drop(st);
             let state = Rc::clone(state);
             let render_ctx = Arc::clone(render_ctx);
@@ -156,11 +199,14 @@ fn remove_tier_now(
             let solid_last_solved = Arc::clone(solid_last_solved);
             ask_write_confirm(
                 ui,
-                "Remove Anyway?",
+                REMOVE_ANYWAY_TITLE,
                 error.to_string(),
                 "Remove Anyway",
                 None,
                 move |ui| {
+                    if !confirmation.allows(ui, &state, Some(index)) {
+                        return;
+                    }
                     remove_tier_now(
                         ui,
                         &state,
@@ -175,7 +221,7 @@ fn remove_tier_now(
         }
         Err(error) => {
             drop(st);
-            show_toast(ui, &error.to_string(), "error");
+            show_toast(ui, &error.to_string(), MessageKind::Error);
         }
     }
 }
@@ -201,6 +247,9 @@ pub(in crate::gui::editor) fn setup_duplicate_tier_callback(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
             let Ok(position) = usize::try_from(index) else {
                 return;
             };
@@ -251,10 +300,10 @@ pub(in crate::gui::editor) fn setup_duplicate_tier_callback(
                             "Duplicated {} as {}",
                             duplicated.source_label, duplicated.duplicate_label
                         ),
-                        "info",
+                        MessageKind::Info,
                     );
                 }
-                Err(e) => show_toast(&ui, &e.to_string(), "error"),
+                Err(e) => show_toast(&ui, &e.to_string(), MessageKind::Error),
             }
         });
 }
@@ -265,23 +314,13 @@ pub(in crate::gui::editor) fn setup_duplicate_tier_callback(
 /// so one button serves both directions. An explicit, visible escape hatch: a
 /// symmetric tier's occurrences stay linked (an edit moves the whole orbit) until the
 /// user clicks this, and detaching never happens as a side effect of any other action.
-///
-/// Also wires the other tier-list callbacks that take the same arguments: move, complete orbit,
-/// multi-select clear and remove, facet editing, frosting, surface finish, adopt and pin, tooth
-/// highlight, generated series, relations and mirroring to the other block. This is the one
-/// existing call site that receives `render_ctx`, `preview_state` and `solid_last_solved`.
-pub(in crate::gui::editor) fn setup_toggle_detach_callback(
+pub(super) fn setup_toggle_detach_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
     preview_state: &Arc<SolidPreviewState>,
     solid_last_solved: &SolidLastSolved,
 ) {
-    // Stashes the render context for `auto_solve::render_ctx()`. The Solid hover and click
-    // callbacks are wired without it, and read it back to map clicks through the letterboxed pick
-    // rectangle. This runs before the event loop starts, so it is in place by then.
-    auto_solve::stash_render_ctx(render_ctx);
-
     let state_toggle = Rc::clone(state);
     let render_ctx_toggle = Arc::clone(render_ctx);
     let preview_state_toggle = Arc::clone(preview_state);
@@ -292,6 +331,9 @@ pub(in crate::gui::editor) fn setup_toggle_detach_callback(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
             let Ok(index) = usize::try_from(index) else {
                 return;
             };
@@ -324,49 +366,18 @@ pub(in crate::gui::editor) fn setup_toggle_detach_callback(
                         } else {
                             "Reattached"
                         };
-                        show_toast(&ui, &format!("{verb} {}", toggled.label), "info");
+                        show_toast(&ui, &format!("{verb} {}", toggled.label), MessageKind::Info);
                     }
                 }
-                Err(e) => show_toast(&ui, &e.to_string(), "error"),
+                Err(e) => show_toast(&ui, &e.to_string(), MessageKind::Error),
             }
         });
-
-    setup_move_tier_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_complete_orbit_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_clear_multi_select_callback(ui, state);
-    setup_remove_multi_selected_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    // Per-facet index editing.
-    setup_facet_remove_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_facet_toggle_detach_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    // Frosted tier and frosted facet: one undo step each, no replan (see `frosting`).
-    super::frosting::setup_set_tier_frosted_callback(ui, state, render_ctx, solid_last_solved);
-    super::frosting::setup_toggle_facet_frosted_callback(ui, state, render_ctx, solid_last_solved);
-    // Surface finish of a tier and of a facet: one undo step each, no replan (see `surface`).
-    super::surface::setup_surface_callbacks(ui, state, render_ctx, solid_last_solved);
-    setup_facet_add_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_tier_rotate_indices_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_tier_mirror_indices_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_adopt_all_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_adopt_selected_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_pin_to_mast_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_highlight_tooth_callback(ui, state);
-    setup_generate_step_series_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    // Tier relations: "Remove relation" and the hint for an angle that cannot be edited
-    // (the linked step series registers with the plain one just above).
-    setup_relation_callbacks(ui, state, render_ctx, preview_state, solid_last_solved);
-    setup_mirror_tier_to_other_block_callback(
-        ui,
-        state,
-        render_ctx,
-        preview_state,
-        solid_last_solved,
-    );
 }
 
 /// Row reorder (`Alt+Up`/`Alt+Down` and the tier list's move buttons): moves the tier at `index`
 /// to `index + direction` as one `Edit::MoveTier`, a single undo step. `MoveTier` renumbers every
 /// tier between the two positions, so this forces a full re-solve rather than a `dirty` set.
-fn setup_move_tier_callback(
+pub(super) fn setup_move_tier_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -383,6 +394,9 @@ fn setup_move_tier_callback(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
             let Ok(position) = usize::try_from(index) else {
                 return;
             };
@@ -432,17 +446,16 @@ fn setup_move_tier_callback(
                         i32::try_from(target).expect("tier index fits in i32"),
                     );
                 }
-                Err(e) => show_toast(&ui, &e.to_string(), "error"),
+                Err(e) => show_toast(&ui, &e.to_string(), MessageKind::Error),
             }
         });
 }
 
 /// The tier table's "Complete orbit" action, shown on a row whose
 /// [`EditorTierItem::orbit_incomplete`](crate::EditorTierItem) is set. Expands every incomplete
-/// orbit unit of the tier to its full symmetric membership. Each unit is one
-/// `Design::add_orbit_member` edit, anchored on the unit's first member, so a tier with several
-/// incomplete units takes one undo step per unit.
-fn setup_complete_orbit_callback(
+/// orbit unit of the tier to its full symmetric membership, all of them in one undo step
+/// (`EditorSession::complete_orbit`).
+pub(super) fn setup_complete_orbit_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -459,6 +472,9 @@ fn setup_complete_orbit_callback(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
             let Ok(index) = usize::try_from(index) else {
                 return;
             };
@@ -466,13 +482,11 @@ fn setup_complete_orbit_callback(
             // A symmetry order that does not divide the gear puts the added facets between
             // the teeth of the index wheel; the sentence follows the edit.
             let step_warning = st.orbit_step_warning();
-            // One `add_orbit_member` edit per incomplete unit, through the shared
-            // session -- see `pleochroma_editor::EditorSession::complete_orbit`.
             match st.complete_orbit(index) {
-                Ok(false) => {}
-                Ok(true) => {
+                Ok(None) => {}
+                Ok(Some(_)) => {
                     if let Some(sentence) = step_warning {
-                        show_toast(&ui, sentence, "warning");
+                        show_toast(&ui, sentence, MessageKind::Warning);
                     }
                     refresh_editor_panel_stale(&ui, &render_ctx, &st, &BTreeSet::from([index]));
                     submit_preview_replan(
@@ -485,7 +499,7 @@ fn setup_complete_orbit_callback(
                         false,
                     );
                 }
-                Err(e) => show_toast(&ui, &e.to_string(), "error"),
+                Err(e) => show_toast(&ui, &e.to_string(), MessageKind::Error),
             }
         });
 }
@@ -493,32 +507,30 @@ fn setup_complete_orbit_callback(
 /// The tier table header's "Clear" action on its "N selected" indicator: empties
 /// [`EditorState::multi_selected`] without touching `Design`, matching
 /// [`setup_solid_selected_tier_changed_callback`]'s own clearing path.
-fn setup_clear_multi_select_callback(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
+pub(super) fn setup_clear_multi_select_callback(
+    ui: &MainWindow,
+    state: &Rc<RefCell<EditorState>>,
+) {
     let state = Rc::clone(state);
     let ui_weak = ui.as_weak();
     ui.global::<EditorModel>().on_clear_multi_select(move || {
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        let mut st = state.borrow_mut();
-        if st.multi_selected.is_empty() {
-            return;
+        {
+            let mut st = state.borrow_mut();
+            if st.multi_selected.is_empty() {
+                return;
+            }
+            st.multi_selected.clear();
         }
-        st.multi_selected.clear();
-        let mut rows: Vec<EditorTierItem> = ui.global::<EditorModel>().get_tiers().iter().collect();
-        apply_multi_selection(&mut rows, &st.multi_selected);
-        push_tiers(&ui, rows);
-        push_multi_selected_count(&ui, 0);
-        if let Some(preview_state) = auto_solve::preview_state() {
-            resubmit_facet_overlay(&preview_state, |overlay| overlay.multi_selected.clear());
-        }
+        push_multi_selection(&ui, &state);
     });
 }
 
 /// The tier table header's "Delete" action on its "N selected" indicator. Removes every
-/// multi-selected tier, highest index first, so an index still waiting is never shifted. Each
-/// removal is its own `Edit::RemoveTier` and its own undo step.
-fn setup_remove_multi_selected_callback(
+/// multi-selected tier in one undo step (`EditorSession::remove_multi_selected_with`).
+pub(super) fn setup_remove_multi_selected_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -535,6 +547,9 @@ fn setup_remove_multi_selected_callback(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
             remove_multi_selected_now(
                 &ui,
                 &state,
@@ -559,11 +574,9 @@ fn remove_multi_selected_now(
     cascade: bool,
 ) {
     let mut st = state.borrow_mut();
-    // Highest index first, one `Edit::RemoveTier` each, the last failure reported --
-    // see `EditorSession::remove_multi_selected_with`.
     match st.remove_multi_selected_with(cascade) {
-        Ok(0) => {}
-        Ok(removed_count) => {
+        Ok(None) => {}
+        Ok(Some(removed)) => {
             // Tier count changed -- the length check falls back to a full solve
             // regardless of `dirty`.
             refresh_editor_panel_stale(ui, render_ctx, &st, &BTreeSet::new());
@@ -576,21 +589,13 @@ fn remove_multi_selected_now(
                 BTreeSet::new(),
                 false,
             );
-            let freed = take_cleared_relations_sentence(&mut st);
             drop(st);
             ui.global::<EditorModel>().set_selected_tier_index(-1);
             bump_form_reset_pulse(ui);
-            let mut message = format!(
-                "Removed {removed_count} tier{}.",
-                if removed_count == 1 { "" } else { "s" }
-            );
-            if let Some(freed) = freed {
-                message.push(' ');
-                message.push_str(&freed);
-            }
-            show_toast(ui, &message, "info");
+            show_toast(ui, &removed.sentence(), MessageKind::Info);
         }
         Err(error @ RemoveTierError::HasDependants { .. }) if !cascade => {
+            let confirmation = RemoveConfirmation::capture(ui, &st, None);
             drop(st);
             let state = Rc::clone(state);
             let render_ctx = Arc::clone(render_ctx);
@@ -598,11 +603,14 @@ fn remove_multi_selected_now(
             let solid_last_solved = Arc::clone(solid_last_solved);
             ask_write_confirm(
                 ui,
-                "Remove Anyway?",
+                REMOVE_ANYWAY_TITLE,
                 error.to_string(),
                 "Remove Anyway",
                 None,
                 move |ui| {
+                    if !confirmation.allows(ui, &state, None) {
+                        return;
+                    }
                     remove_multi_selected_now(
                         ui,
                         &state,
@@ -616,7 +624,7 @@ fn remove_multi_selected_now(
         }
         Err(error) => {
             drop(st);
-            show_toast(ui, &error.to_string(), "error");
+            show_toast(ui, &error.to_string(), MessageKind::Error);
         }
     }
 }

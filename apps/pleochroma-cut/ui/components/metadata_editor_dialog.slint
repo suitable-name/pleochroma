@@ -1,27 +1,35 @@
 import { Theme } from "../theme.slint";
 import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
 import { LibraryModel } from "../models/library.slint";
+import { MetadataField } from "../types.slint";
 import { HelpTopics } from "../models/help.slint";
 import { ConfirmActionDialog } from "confirm_action_dialog.slint";
 import { HelpButton } from "help_button.slint";
 import { IconButton } from "icon_button.slint";
 import { ActionButton } from "chip_toggle.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 
 // A captioned field of the metadata form: the caption (with the field's tooltip), the framed
-// text box, and the red line under it that says why a value will be ignored.
+// text box, and the red line under it that says why a value cannot be saved.
 component MetaField inherits VerticalLayout {
     in property <string> label;
     in property <string> hint;
     in property <string> placeholder;
     in property <string> error;
+    // Why the field is locked, "" when it is not.
+    in property <string> reason;
     in-out property <string> value;
+
+    // What the tooltips say: why the field is locked, else what it is for.
+    property <string> said: root.reason != "" ? root.reason : root.hint;
 
     horizontal-stretch: 1;
     spacing: 4px;
 
     Rectangle {
         height: caption.preferred-height;
-        Tooltip { text: @markdown("\{root.hint}"); }
+        Tooltip { TooltipText { text: @markdown("\{root.said}"); } }
         caption := Text {
             text: root.label;
             font-size: 11px;
@@ -36,76 +44,100 @@ component MetaField inherits VerticalLayout {
         border-radius: Theme.radius-sm;
         border-width: 1px;
         border-color: Theme.border-dialog;
-        Tooltip { text: @markdown("\{root.hint}"); }
         LineEdit {
             width: 100%;
             height: 100%;
             text <=> root.value;
+            enabled: root.reason == "";
             placeholder-text: root.placeholder;
             accessible-label: root.label;
+            accessible-description: root.reason != "" ? root.reason : root.error != "" ? root.error : root.hint;
         }
+        Tooltip { TooltipText { text: @markdown("\{root.said}"); } }
     }
     if root.error != "": Text {
         text: root.error;
         font-size: 9px;
         color: Theme.danger;
+        wrap: word-wrap;
         accessible-role: AccessibleRole.text;
     }
 }
 
-// Metadata editor for a design's catalogue fields: title, designer, shape, facet count, the four
-// proportion ratios and the volume. Saved by `setup_save_metadata_callback`
-// (`apps/pleochroma-cut/src/gui/library/detail/metadata.rs`), which persists through
-// `pleochroma_vault::db::sqlite::Database::update_diagram_metadata` and leaves other fields
-// untouched.
+// Metadata editor for a design of the library: title, designer, shape, facet count, the four
+// proportion ratios and the volume. `src/gui/library/detail/metadata.rs` seeds it, judges each
+// field and saves it. The save writes only the fields that were changed, and only while the row
+// is still the one the dialog was opened on.
 //
-// A modal rather than inline edits like `detail_header.slint`: there are too many fields for
-// inline chips. It uses the app's modal idiom (`material_editor_dialog.slint`).
-export component MetadataEditorDialog inherits Rectangle {
-    in-out property <string> title_draft: LibraryModel.current_detail.title;
-    in-out property <string> designer_draft: LibraryModel.current_detail.designer;
-    in property <[string]> shape_options: LibraryModel.shape_picker_options;
-    in-out property <int> shape_index: LibraryModel.shape_picker_current_index;
+// A `ModalScope` rather than inline edits like `detail_header.slint`: there are too many fields
+// for inline chips. Enter saves from every field, as the Save button does; Escape asks before it
+// discards edits.
+export component MetadataEditorDialog inherits ModalScope {
+    title: "Edit Design Metadata";
+    layer: 406;
+    // Why the dialog cannot be closed or saved right now, "" when it can.
+    property <string> held_reason: LibraryModel.metadata_editor_busy
+        ? "The details are being saved. The dialog closes when that is done." : "";
+    property <string> shape_said: root.held_reason != "" ? root.held_reason
+        : "The outline of the stone. Pick one from the list.";
+    dismissable: root.held_reason == "";
+    dismissed => { root.request_close(); }
+    can_confirm: root.form_valid && !LibraryModel.metadata_editor_busy;
+    confirmed => { root.save_draft(); }
+
+    in-out property <string> title_draft: LibraryModel.metadata_editor_seed.title;
+    in-out property <string> designer_draft: LibraryModel.metadata_editor_seed.designer;
+    in property <[string]> shape_options: LibraryModel.metadata_editor_shapes;
+    in-out property <int> shape_index: LibraryModel.metadata_editor_shape_index;
+    property <bool> shape_edited: false;
     // The design's shape verbatim. `selected_shape` falls back to it when `shape_index` is outside
     // `shape_options`, for a shape missing from the current vocabulary.
-    in-out property <string> shape_draft: LibraryModel.current_detail.shape;
-    in-out property <string> ri_draft: LibraryModel.current_detail.ri;
-    in-out property <string> gear_draft: LibraryModel.current_detail.gear;
-    in-out property <string> facets_draft: LibraryModel.current_detail.facets;
-    in-out property <string> symmetry_order_draft: LibraryModel.current_detail.symmetry_order;
-    in-out property <bool> mirror_symmetry_draft: LibraryModel.current_detail.mirror_symmetry;
-    in-out property <string> lw_ratio_draft: LibraryModel.current_detail.lw_ratio;
-    in-out property <string> hw_ratio_draft: LibraryModel.current_detail.hw_ratio;
-    in-out property <string> cw_ratio_draft: LibraryModel.current_detail.cw_ratio;
-    in-out property <string> pw_ratio_draft: LibraryModel.current_detail.pw_ratio;
-    in-out property <string> volume_draft: LibraryModel.current_detail.volume;
+    in-out property <string> shape_draft: LibraryModel.metadata_editor_seed.shape;
+    in-out property <string> facets_draft: LibraryModel.metadata_editor_seed.facets;
+    in-out property <string> lw_ratio_draft: LibraryModel.metadata_editor_seed.lw_ratio;
+    in-out property <string> hw_ratio_draft: LibraryModel.metadata_editor_seed.hw_ratio;
+    in-out property <string> cw_ratio_draft: LibraryModel.metadata_editor_seed.cw_ratio;
+    in-out property <string> pw_ratio_draft: LibraryModel.metadata_editor_seed.pw_ratio;
+    in-out property <string> volume_draft: LibraryModel.metadata_editor_seed.volume;
 
     callback close();
     close => { LibraryModel.metadata_editor_open = false; }
-    // title, designer, shape, refractive_index, index_gear, facets_count,
-    // symmetry_order, mirror_symmetry, lw_ratio, hw_ratio, cw_ratio, pw_ratio, volume
-    callback save(string, string, string, string, string, string, string, bool, string, string, string, string, string);
-    save(title, designer, shape, ri, gear, facets, symmetry_order, mirror_symmetry, lw_ratio, hw_ratio, cw_ratio, pw_ratio, volume) => {
-        LibraryModel.save_metadata(title, designer, shape, ri, gear, facets, symmetry_order, mirror_symmetry, lw_ratio, hw_ratio, cw_ratio, pw_ratio, volume);
-        LibraryModel.metadata_editor_open = false;
+
+    function save_draft() {
+        LibraryModel.save_metadata({
+            title: root.title_draft,
+            designer: root.designer_draft,
+            shape: root.selected_shape,
+            facets: root.facets_draft,
+            lw_ratio: root.lw_ratio_draft,
+            hw_ratio: root.hw_ratio_draft,
+            cw_ratio: root.cw_ratio_draft,
+            pw_ratio: root.pw_ratio_draft,
+            volume: root.volume_draft,
+        });
     }
 
-    property <string> selected_shape: (root.shape_index >= 0 && root.shape_index < root.shape_options.length)
+    property <string> selected_shape: !root.shape_edited ? root.shape_draft
+        : root.shape_index == 0 ? ""
+        : (root.shape_index > 0 && root.shape_index < root.shape_options.length)
         ? root.shape_options[root.shape_index] : root.shape_draft;
 
-    // `is_dirty` compares the editable fields with the record the dialog opened with, so a stray
-    // backdrop click asks before discarding them. Gear, RI, symmetry and mirror are not editable
-    // here and are left out.
-    property <bool> is_dirty: root.title_draft != LibraryModel.current_detail.title
-        || root.designer_draft != LibraryModel.current_detail.designer
-        || root.selected_shape != LibraryModel.current_detail.shape
-        || root.facets_draft != LibraryModel.current_detail.facets
-        || root.lw_ratio_draft != LibraryModel.current_detail.lw_ratio
-        || root.hw_ratio_draft != LibraryModel.current_detail.hw_ratio
-        || root.cw_ratio_draft != LibraryModel.current_detail.cw_ratio
-        || root.pw_ratio_draft != LibraryModel.current_detail.pw_ratio
-        || root.volume_draft != LibraryModel.current_detail.volume;
+    // `is_dirty` compares the fields with the record the dialog opened with, so a stray backdrop
+    // click asks before discarding them.
+    property <bool> is_dirty: root.title_draft != LibraryModel.metadata_editor_seed.title
+        || root.designer_draft != LibraryModel.metadata_editor_seed.designer
+        || root.selected_shape != LibraryModel.metadata_editor_seed.shape
+        || root.facets_draft != LibraryModel.metadata_editor_seed.facets
+        || root.lw_ratio_draft != LibraryModel.metadata_editor_seed.lw_ratio
+        || root.hw_ratio_draft != LibraryModel.metadata_editor_seed.hw_ratio
+        || root.cw_ratio_draft != LibraryModel.metadata_editor_seed.cw_ratio
+        || root.pw_ratio_draft != LibraryModel.metadata_editor_seed.pw_ratio
+        || root.volume_draft != LibraryModel.metadata_editor_seed.volume;
     property <bool> discard_confirm_open: false;
+    // The app's close guard reads the flag. `changed` does not run for the first value, so
+    // `init` writes it too.
+    init => { LibraryModel.metadata_editor_dirty = root.is_dirty; }
+    changed is_dirty => { LibraryModel.metadata_editor_dirty = self.is_dirty; }
 
     function request_close() {
         if root.is_dirty {
@@ -115,37 +147,18 @@ export component MetadataEditorDialog inherits Rectangle {
         }
     }
 
-    // A blank ratio means "not recorded" (Rust filters out empty strings, not zero). Otherwise it
-    // must parse as a positive, finite number, the same rule that
-    // `external_proportions_from_full_record` applies when Deep Solve reads these fields back.
-    property <bool> lw_ratio_valid: root.lw_ratio_draft == "" || root.lw_ratio_draft.to-float() > 0;
-    property <bool> hw_ratio_valid: root.hw_ratio_draft == "" || root.hw_ratio_draft.to-float() > 0;
-    property <bool> cw_ratio_valid: root.cw_ratio_draft == "" || root.cw_ratio_draft.to-float() > 0;
-    property <bool> pw_ratio_valid: root.pw_ratio_draft == "" || root.pw_ratio_draft.to-float() > 0;
-    property <bool> volume_valid: root.volume_draft == "" || root.volume_draft.to-float() > 0;
-    property <bool> form_valid: root.lw_ratio_valid && root.hw_ratio_valid && root.cw_ratio_valid
-        && root.pw_ratio_valid && root.volume_valid;
-
-    // Full viewport modal backdrop -- same idiom as `material_editor_dialog.slint`.
-    background: Theme.overlay-backdrop;
-
-    TouchArea {
-        clicked => { root.request_close(); }
-    }
-
-    // Escape asks before closing. Other keys are `accept`ed so they do not reach the design's
-    // shortcuts.
-    key_scope := FocusScope {
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                root.request_close();
-                return accept;
-            }
-            accept
-        }
-    }
-
+    // Why each field cannot be saved, "" when it can. Rust reads every text with the reader of
+    // the save.
+    property <string> title_problem: LibraryModel.metadata_problem(MetadataField.title, root.title_draft, LibraryModel.metadata_editor_seed.title);
+    property <string> facets_problem: LibraryModel.metadata_problem(MetadataField.facets, root.facets_draft, LibraryModel.metadata_editor_seed.facets);
+    property <string> lw_problem: LibraryModel.metadata_problem(MetadataField.lw-ratio, root.lw_ratio_draft, LibraryModel.metadata_editor_seed.lw_ratio);
+    property <string> hw_problem: LibraryModel.metadata_problem(MetadataField.hw-ratio, root.hw_ratio_draft, LibraryModel.metadata_editor_seed.hw_ratio);
+    property <string> cw_problem: LibraryModel.metadata_problem(MetadataField.cw-ratio, root.cw_ratio_draft, LibraryModel.metadata_editor_seed.cw_ratio);
+    property <string> pw_problem: LibraryModel.metadata_problem(MetadataField.pw-ratio, root.pw_ratio_draft, LibraryModel.metadata_editor_seed.pw_ratio);
+    property <string> volume_problem: LibraryModel.metadata_problem(MetadataField.volume, root.volume_draft, LibraryModel.metadata_editor_seed.volume);
+    property <bool> form_valid: root.title_problem == "" && root.facets_problem == ""
+        && root.lw_problem == "" && root.hw_problem == "" && root.cw_problem == ""
+        && root.pw_problem == "" && root.volume_problem == "";
 
     Rectangle {
         width: min(460px, max(240px, root.width - 24px));
@@ -159,7 +172,7 @@ export component MetadataEditorDialog inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        TouchArea {}
+        Shield {}
 
         content := VerticalLayout {
             padding: 16px;
@@ -199,6 +212,8 @@ export component MetadataEditorDialog inherits Rectangle {
                     IconButton {
                         icon: @image-url("../icons/close.svg");
                         hint: "Close without saving";
+                        enabled: root.held_reason == "";
+                        reason: root.held_reason;
                         hover_fill: Theme.surface-control-hover;
                         clicked => { root.request_close(); }
                     }
@@ -225,21 +240,22 @@ export component MetadataEditorDialog inherits Rectangle {
                     label: "Title:";
                     hint: "The name the library shows for this design.";
                     placeholder: "Design title...";
+                    error: root.title_problem;
                     value <=> root.title_draft;
+                    reason: root.held_reason;
                 }
                 MetaField {
                     label: "Designer:";
                     hint: "Who designed this stone. Shown in the library and searchable.";
                     placeholder: "Designer name...";
                     value <=> root.designer_draft;
+                    reason: root.held_reason;
                 }
             }
 
-            // Shape and facet count. Index gear, refractive index, symmetry order and mirror
-            // symmetry are edited in Design Settings (`editor_design_settings.slint`), so there is
-            // one place to change them. Their drafts are still passed through `save()`, because
-            // removing them from `LibraryModel.save_metadata` would mean editing
-            // `ui/models/library.slint`.
+            // Shape and facet count. How the design is cut is not edited here: index gear,
+            // symmetry order and mirror are under Edit... in the Tiers tab, material and
+            // refractive index in the Stone tab.
             HorizontalLayout {
                 spacing: 10px;
                 VerticalLayout {
@@ -247,7 +263,7 @@ export component MetadataEditorDialog inherits Rectangle {
                     spacing: 4px;
                     Rectangle {
                         height: shape_caption.preferred-height;
-                        Tooltip { text: @markdown("The outline of the stone: round, oval, cushion and so on. Used to group and filter designs in the library."); }
+                        Tooltip { TooltipText { text: @markdown("The outline of the stone: round, oval, cushion and so on. Used to group and filter designs in the library."); } }
                         shape_caption := Text {
                             text: "Shape:";
                             font-size: 11px;
@@ -262,26 +278,30 @@ export component MetadataEditorDialog inherits Rectangle {
                         border-radius: Theme.radius-sm;
                         border-width: 1px;
                         border-color: Theme.border-dialog;
-                        Tooltip { text: @markdown("The outline of the stone. Pick one from the list."); }
                         ComboBox {
+                            enabled: root.held_reason == "";
                             width: 100%;
                             height: 100%;
                             accessible-label: "Shape";
                             model: root.shape_options;
                             current-index <=> root.shape_index;
+                            selected => { root.shape_edited = true; }
                         }
+                        Tooltip { TooltipText { text: @markdown("\{root.shape_said}"); } }
                     }
                 }
                 MetaField {
                     label: "Facet Count:";
-                    hint: "How many facets the finished stone has, as the designer counts them (for example 57+8, the 8 being the culet facets).";
+                    hint: "How many facets the finished stone has. A second number after a plus is the girdle: 57+8 means 57 facets and 8 girdle facets.";
                     placeholder: "57+8...";
+                    error: root.facets_problem;
                     value <=> root.facets_draft;
+                    reason: root.held_reason;
                 }
             }
 
             Text {
-                text: "Index gear, refractive index, symmetry order and mirror symmetry are edited from the Tiers tab's Design Settings panel when this design is open, so the two never disagree.";
+                text: "These details do not include how the design is cut. Open the design to change that: index gear, symmetry order and mirror under Edit... in the Tiers tab (symmetry order and mirror in the Advanced interface), material and refractive index in the Stone tab.";
                 font-size: 10px;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -305,15 +325,17 @@ export component MetadataEditorDialog inherits Rectangle {
                     label: "L/W Ratio:";
                     hint: "Length divided by width. 1.0 is round or square; a higher number is a longer stone.";
                     placeholder: "1.052...";
-                    error: root.lw_ratio_valid ? "" : "Not a positive number, so it is ignored.";
+                    error: root.lw_problem;
                     value <=> root.lw_ratio_draft;
+                    reason: root.held_reason;
                 }
                 MetaField {
                     label: "H/W Ratio:";
                     hint: "Total height divided by width.";
                     placeholder: "0.612...";
-                    error: root.hw_ratio_valid ? "" : "Not a positive number, so it is ignored.";
+                    error: root.hw_problem;
                     value <=> root.hw_ratio_draft;
+                    reason: root.held_reason;
                 }
             }
 
@@ -324,15 +346,17 @@ export component MetadataEditorDialog inherits Rectangle {
                     label: "C/W Ratio:";
                     hint: "Crown height divided by width.";
                     placeholder: "0.172...";
-                    error: root.cw_ratio_valid ? "" : "Not a positive number, so it is ignored.";
+                    error: root.cw_problem;
                     value <=> root.cw_ratio_draft;
+                    reason: root.held_reason;
                 }
                 MetaField {
                     label: "P/W Ratio:";
                     hint: "Pavilion depth divided by width.";
                     placeholder: "0.440...";
-                    error: root.pw_ratio_valid ? "" : "Not a positive number, so it is ignored.";
+                    error: root.pw_problem;
                     value <=> root.pw_ratio_draft;
+                    reason: root.held_reason;
                 }
             }
 
@@ -341,8 +365,9 @@ export component MetadataEditorDialog inherits Rectangle {
                 label: "Volume (Vol/W\u{b3}):";
                 hint: "The stone's volume divided by its width cubed. A rough guide to how much it weighs for its size.";
                 placeholder: "0.420...";
-                error: root.volume_valid ? "" : "Not a positive number, so it is ignored.";
+                error: root.volume_problem;
                 value <=> root.volume_draft;
+                reason: root.held_reason;
             }
             } // end body_col
             } // end body ScrollView
@@ -354,46 +379,31 @@ export component MetadataEditorDialog inherits Rectangle {
                 spacing: 8px;
 
                 ActionButton {
-                    width: 90px;
+                    width: max(90px, self.natural_width);
                     height: 32px;
                     text: "Cancel";
                     hint: "Close without saving. If you changed anything you are asked first.";
                     ink: Theme.text-secondary;
+                    enabled: root.held_reason == "";
+                    reason: root.held_reason;
                     clicked => { root.request_close(); }
                 }
 
                 ActionButton {
                     horizontal-stretch: 1;
                     height: 32px;
-                    text: "Save Metadata";
-                    hint: root.form_valid
-                        ? "Save these details to the library."
-                        : "Fix the fields marked in red to save.";
+                    text: LibraryModel.metadata_editor_busy ? "Saving..." : "Save Metadata";
+                    hint: "Save these details to the library.";
+                    reason: root.held_reason != "" ? root.held_reason : "Fix the fields marked in red to save.";
                     icon: @image-url("../icons/check.svg");
                     weight: 700;
                     font_size: 12px;
-                    enabled: root.form_valid;
+                    enabled: root.form_valid && !LibraryModel.metadata_editor_busy;
                     fill: Theme.accent-cyan;
                     hover_fill: Theme.accent-cyan-hover;
                     ink: Theme.text-on-accent;
                     edge: Theme.accent-cyan;
-                    clicked => {
-                        root.save(
-                            root.title_draft,
-                            root.designer_draft,
-                            root.selected_shape,
-                            root.ri_draft,
-                            root.gear_draft,
-                            root.facets_draft,
-                            root.symmetry_order_draft,
-                            root.mirror_symmetry_draft,
-                            root.lw_ratio_draft,
-                            root.hw_ratio_draft,
-                            root.cw_ratio_draft,
-                            root.pw_ratio_draft,
-                            root.volume_draft
-                        );
-                    }
+                    clicked => { root.save_draft(); }
                 }
             }
         }

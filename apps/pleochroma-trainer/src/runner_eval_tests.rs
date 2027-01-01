@@ -1,3 +1,7 @@
+use pleochroma::{geometry::stone_metrics::measure_solid, optics::materials::GemMaterial};
+use pleochroma_ai::env::material_features::material_for_design;
+use pleochroma_cut_core::{Design, meet_preservation::PreservationPolicy};
+
 use super::*;
 
 fn optics(brilliance: f32) -> Optics {
@@ -17,12 +21,8 @@ struct Scores {
 
 /// A finished design: its scores, the brilliance before, the brilliance after (10 points
 /// higher) and the model's (evaluations, steps).
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "builds the Ok entries of the DesignOutcome list that reduce consumes"
-)]
-fn done(scores: &Scores, brilliance: f32, model: (usize, usize)) -> DesignOutcome {
-    Ok(DesignResult::Figures(DesignFigures {
+fn done(scores: &Scores, brilliance: f32, model: (usize, usize)) -> DesignResult {
+    DesignResult::Figures(DesignFigures {
         case: EvalCase::default(),
         base_score: scores.base,
         final_score: scores.fin,
@@ -32,7 +32,7 @@ fn done(scores: &Scores, brilliance: f32, model: (usize, usize)) -> DesignOutcom
         oracle_final_score: scores.oracle,
         model_evaluations: model.0,
         model_steps: model.1,
-    }))
+    })
 }
 
 fn scores(base: f32, fin: f32, sampled: Option<f32>, oracle: Option<f32>) -> Scores {
@@ -44,15 +44,11 @@ fn scores(base: f32, fin: f32, sampled: Option<f32>, oracle: Option<f32>) -> Sco
     }
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "builds the Ok entries of the DesignOutcome list that reduce consumes"
-)]
-fn failed(text: &str) -> DesignOutcome {
-    Ok(DesignResult::Failed(EvalCase {
+fn failed(text: &str) -> DesignResult {
+    DesignResult::Failed(EvalCase {
         failure: Some(text.to_owned()),
         ..EvalCase::default()
-    }))
+    })
 }
 
 const ALL_PASSES: EvalPasses = EvalPasses {
@@ -65,11 +61,11 @@ const ALL_PASSES: EvalPasses = EvalPasses {
 fn deployment_selection_uses_only_complete_certified_endpoints() {
     let case = |base, deployed_score| {
         let mut outcome = done(&scores(12.0, 2.0, None, None), 0.0, (1, 1));
-        if let Ok(DesignResult::Figures(figures)) = &mut outcome {
+        if let DesignResult::Figures(figures) = &mut outcome {
             figures.case.deployment_base_score = base;
             figures.case.deployed_score = deployed_score;
         }
-        outcome
+        Ok(outcome)
     };
     let report = |cases| reduce(EvalFidelity::Fast, EvalPasses::default(), cases).unwrap();
     let improved = || case(Some(12.0), Some(8.0));
@@ -90,27 +86,26 @@ fn deployment_selection_uses_only_complete_certified_endpoints() {
         );
     }
     assert_eq!(
-        report(vec![unchanged(), failed("unscorable")]).mean_deployed_score,
+        report(vec![unchanged(), Ok(failed("unscorable"))]).mean_deployed_score,
         None
     );
 }
 
 #[test]
 fn evaluation_context_reports_sampled_and_authored_physical_sizes() {
-    let mut split = DatasetSplit::fixture();
-    let entry = &mut split.entries[0];
+    let mut entry = DatasetSplit::fixture().entries[0].clone();
     let weights = pleochroma_cut_core::ObjectivePreset::Balanced.weights();
     entry.design.girdle_diameter_mm = Some(14.0);
     entry.physical_size_augmented = true;
-    let sampled = new_case(entry, None, weights, 42).unwrap();
+    let sampled = new_case(&entry, None, weights, 42).unwrap();
     assert_eq!(sampled.physical_size_mm, Some(14.0));
-    assert!(sampled.physical_size_augmented);
+    assert!(sampled.physical_size_augmented.is_augmented());
 
     entry.design.girdle_diameter_mm = Some(9.25);
     entry.physical_size_augmented = false;
-    let authored = new_case(entry, None, weights, 42).unwrap();
+    let authored = new_case(&entry, None, weights, 42).unwrap();
     assert_eq!(authored.physical_size_mm, Some(9.25));
-    assert!(!authored.physical_size_augmented);
+    assert!(!authored.physical_size_augmented.is_augmented());
     assert_eq!(sampled.source_material, authored.source_material);
 
     // Case artifacts without a scale field decode to no width rather than an invented one.
@@ -122,7 +117,7 @@ fn evaluation_context_reports_sampled_and_authored_physical_sizes() {
         .remove("physical_size_augmented");
     let restored: EvalCase = serde_json::from_value(legacy).unwrap();
     assert_eq!(restored.physical_size_mm, None);
-    assert!(!restored.physical_size_augmented);
+    assert!(!restored.physical_size_augmented.is_augmented());
 }
 
 #[test]
@@ -169,10 +164,18 @@ fn comparator_preserves_material_context_and_can_move_imported_anchors() {
 #[test]
 fn the_reduction_averages_the_designs_and_keeps_the_first_failure_in_entry_order() {
     let results = vec![
-        failed("'a': no light"),
-        done(&scores(10.0, 6.0, Some(8.0), Some(2.0)), 40.0, (90, 60)),
-        failed("'c': unsolvable"),
-        done(&scores(20.0, 12.0, Some(18.0), Some(8.0)), 60.0, (60, 60)),
+        Ok(failed("'a': no light")),
+        Ok(done(
+            &scores(10.0, 6.0, Some(8.0), Some(2.0)),
+            40.0,
+            (90, 60),
+        )),
+        Ok(failed("'c': unsolvable")),
+        Ok(done(
+            &scores(20.0, 12.0, Some(18.0), Some(8.0)),
+            60.0,
+            (60, 60),
+        )),
     ];
     let report = reduce(EvalFidelity::Fast, ALL_PASSES, results).unwrap();
     assert_eq!((report.designs, report.failed), (2, 2));
@@ -198,8 +201,8 @@ fn the_reduction_averages_the_designs_and_keeps_the_first_failure_in_entry_order
 #[test]
 fn without_the_oracle_figures_there_is_no_oracle_mean() {
     let results = vec![
-        done(&scores(10.0, 6.0, Some(8.0), None), 40.0, (60, 60)),
-        done(&scores(20.0, 12.0, Some(18.0), None), 60.0, (60, 60)),
+        Ok(done(&scores(10.0, 6.0, Some(8.0), None), 40.0, (60, 60))),
+        Ok(done(&scores(20.0, 12.0, Some(18.0), None), 60.0, (60, 60))),
     ];
     let report = reduce(
         EvalFidelity::Fast,
@@ -218,7 +221,7 @@ fn without_the_oracle_figures_there_is_no_oracle_mean() {
 
 #[test]
 fn without_a_sampled_pass_there_is_no_sampled_mean() {
-    let results = vec![done(&scores(10.0, 6.0, None, None), 40.0, (60, 60))];
+    let results = vec![Ok(done(&scores(10.0, 6.0, None, None), 40.0, (60, 60)))];
     let report = reduce(EvalFidelity::Full, EvalPasses::default(), results).unwrap();
     assert!(report.mean_improvement_sampled.is_none());
     assert!(report.mean_improvement_oracle.is_none());
@@ -231,20 +234,25 @@ fn the_evaluations_per_step_are_the_totals_over_the_designs() {
     // 120 evaluations over 70 steps, not the mean of the per-design ratios (1.5 and 3.0
     // would give 2.25).
     let results = vec![
-        done(&scores(10.0, 6.0, None, None), 40.0, (90, 60)),
-        done(&scores(20.0, 12.0, None, None), 60.0, (30, 10)),
+        Ok(done(&scores(10.0, 6.0, None, None), 40.0, (90, 60))),
+        Ok(done(&scores(20.0, 12.0, None, None), 60.0, (30, 10))),
     ];
     let report = reduce(EvalFidelity::Fast, EvalPasses::default(), results).unwrap();
     assert!((report.mean_evaluations_per_step - 120.0 / 70.0).abs() < 1e-6);
     // No steps, no ratio.
-    let none = vec![done(&scores(1.0, 1.0, None, None), 0.0, (0, 0))];
+    let none = vec![Ok(done(&scores(1.0, 1.0, None, None), 0.0, (0, 0)))];
     let report = reduce(EvalFidelity::Fast, EvalPasses::default(), none).unwrap();
     assert_eq!(report.mean_evaluations_per_step, 0.0);
 }
 
 #[test]
 fn nothing_evaluated_leaves_the_means_empty() {
-    let report = reduce(EvalFidelity::Fast, ALL_PASSES, vec![failed("'x': dead")]).unwrap();
+    let report = reduce(
+        EvalFidelity::Fast,
+        ALL_PASSES,
+        vec![Ok(failed("'x': dead"))],
+    )
+    .unwrap();
     assert_eq!((report.designs, report.failed), (0, 1));
     assert!(report.mean_improvement_sampled.is_none());
     assert!(report.mean_improvement_oracle.is_none());
@@ -259,7 +267,7 @@ fn nothing_evaluated_leaves_the_means_empty() {
 #[test]
 fn a_hard_error_is_the_first_one_in_entry_order() {
     let results = vec![
-        done(&scores(10.0, 6.0, None, None), 40.0, (60, 60)),
+        Ok(done(&scores(10.0, 6.0, None, None), 40.0, (60, 60))),
         Err(RunnerError::Data("first".into())),
         Err(RunnerError::Data("second".into())),
     ];
@@ -313,10 +321,10 @@ fn the_oracle_key_changes_with_everything_the_oracle_depends_on() {
 fn noise_reference_requires_complete_requested_case_coverage() {
     let with_noise = |noise: Option<f32>| {
         let mut outcome = done(&scores(10.0, 9.0, None, None), 0.0, (1, 1));
-        if let Ok(DesignResult::Figures(figures)) = &mut outcome {
+        if let DesignResult::Figures(figures) = &mut outcome {
             figures.case.noise_final_score = noise;
         }
-        outcome
+        Ok(outcome)
     };
     let passes = EvalPasses {
         noise: true,
@@ -379,13 +387,13 @@ fn legacy_reference_cache_decodes_but_cannot_match_current_key() {
 fn reference_reduction_distinguishes_partial_and_complete_cache_reuse() {
     let reference = |oracle_cached: bool, noise_cached: bool| {
         let mut outcome = done(&scores(10.0, 9.0, None, Some(6.0)), 0.0, (1, 1));
-        if let Ok(DesignResult::Figures(figures)) = &mut outcome {
+        if let DesignResult::Figures(figures) = &mut outcome {
             figures.case.noise_final_score = Some(8.0);
             figures.case.oracle_reference_cached = oracle_cached;
             figures.case.noise_reference_cached = noise_cached;
             figures.case.references_cached = oracle_cached || noise_cached;
         }
-        outcome
+        Ok(outcome)
     };
     let passes = EvalPasses {
         oracle: true,
@@ -424,8 +432,8 @@ fn missing_or_nonfinite_oracle_endpoints_never_produce_a_mean() {
             EvalFidelity::Fast,
             passes,
             vec![
-                done(&scores(10.0, 9.0, None, Some(6.0)), 0.0, (1, 1)),
-                done(&scores(10.0, 9.0, None, missing), 0.0, (1, 1)),
+                Ok(done(&scores(10.0, 9.0, None, Some(6.0)), 0.0, (1, 1))),
+                Ok(done(&scores(10.0, 9.0, None, missing), 0.0, (1, 1))),
             ],
         )
         .unwrap();

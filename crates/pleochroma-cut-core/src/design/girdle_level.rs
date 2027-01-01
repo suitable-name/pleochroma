@@ -45,12 +45,12 @@
 //! height, both read at the same place round the girdle (the same position seen from above,
 //! within [`corner_resolution`]). [`GirdleLevel::thickness`] is the thinnest and the thickest of
 //! those. The lowest top line corner over the highest bottom line corner
-//! ([`GirdleLevel::thickness_range`]) pairs corners that may stand on opposite sides of the
+//! (`GirdleLevel::thickness_range`, test support) pairs corners that may stand on opposite sides of the
 //! stone: it is a bound, not a thickness anyone can measure.
 
 use super::{
-    Design, cutting_order::flat_cutting_order, girdle_band::corner_resolution,
-    hinge::tier_plane_ranges, is_girdle_angle,
+    AlignedMasts, Design, cutting_order::flat_cutting_order, girdle_band::corner_resolution,
+    hinge::tier_plane_ranges_aligned, is_girdle_angle,
 };
 use glam::DVec3;
 use pleochroma::geometry::{
@@ -58,6 +58,7 @@ use pleochroma::geometry::{
     plane::tier_is_crown_side,
     stone_metrics::{SolidMesh, SolidMetrics, SolidStatus, build_solid_mesh_and_measure},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 #[cfg(test)]
@@ -77,7 +78,7 @@ const MIN_LINE_HORIZONTAL: f64 = 1e-12;
 
 /// The heights of a solved stone's girdle line, and the tiers that cut into the girdle. Built by
 /// [`Design::girdle_level`]; see the module docs for the line corners and the rule.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GirdleLevel {
     /// The lowest and the highest line corner of the girdle's top edge (where crown facets meet
     /// the girdle faces), as heights along the stone's axis (`y`), in design (mast) units.
@@ -88,7 +89,7 @@ pub struct GirdleLevel {
     /// The thinnest and the thickest girdle at a line corner, in design units: the top line
     /// height over the bottom line height at the same place round the girdle, over every
     /// place where both stand on a line corner (see the module docs, "Thickness"). When no
-    /// place has both, [`Self::thickness_range`], which bounds every such pair.
+    /// place has both, `Self::thickness_range` (test support), which bounds every such pair.
     pub thickness: (f64, f64),
     /// The stone's width, in design units: the
     /// [`pleochroma::geometry::stone_metrics::SolidMetrics::width_axis`] the proportions (and
@@ -109,6 +110,9 @@ impl GirdleLevel {
     /// The ends pair corners that need not be the same place round the girdle, so the lower
     /// bound can read thinner than any corner is. [`Self::thickness`] is the thickness a
     /// corner has; this is the bound around it.
+    ///
+    /// Test support: no product code reads this bound, only tests and fixtures do.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub const fn thickness_range(&self) -> (f64, f64) {
         (self.top.0 - self.bottom.1, self.top.1 - self.bottom.0)
@@ -161,10 +165,8 @@ impl Design {
     /// pavilion facet (there is no girdle line to judge then).
     #[must_use]
     pub fn girdle_level(&self, solved: &[SolvedTier]) -> Option<GirdleLevel> {
-        if !self.has_girdle_to_read(solved) {
-            return None;
-        }
-        let planes = self.planes_from_solved(solved);
+        let masts = self.girdle_masts(solved)?;
+        let planes = self.planes_from_aligned(&masts);
         let (SolidStatus::Closed(mesh), Some(metrics)) = build_solid_mesh_and_measure(&planes)
         else {
             return None;
@@ -172,13 +174,17 @@ impl Design {
         self.girdle_level_in(solved, &planes, &mesh, &metrics)
     }
 
-    /// Whether `solved` is aligned with the tiers and one of them is a girdle tier.
-    fn has_girdle_to_read(&self, solved: &[SolvedTier]) -> bool {
-        solved.len() == self.tiers.len()
-            && self
-                .tiers
-                .iter()
-                .any(|tier| is_girdle_angle(tier.angle_deg))
+    /// `solved` as aligned with the tiers, when one of them is a girdle tier; `None` for a list
+    /// that is not aligned or a design without a girdle tier.
+    fn girdle_masts<'a>(&self, solved: &'a [SolvedTier]) -> Option<AlignedMasts<'a>> {
+        if !self
+            .tiers
+            .iter()
+            .any(|tier| is_girdle_angle(tier.angle_deg))
+        {
+            return None;
+        }
+        AlignedMasts::new(self, solved)
     }
 
     /// [`Self::girdle_level`] over a stone the caller has already built: `planes` is this
@@ -194,9 +200,7 @@ impl Design {
         mesh: &SolidMesh,
         metrics: &SolidMetrics,
     ) -> Option<GirdleLevel> {
-        if !self.has_girdle_to_read(solved) {
-            return None;
-        }
+        let masts = self.girdle_masts(solved)?;
         let width = metrics.width_axis;
         if !(width.is_finite() && width > 0.0) {
             return None;
@@ -204,7 +208,7 @@ impl Design {
         // The planes go through `f32`, so a corner where four planes meet lies on the fourth only
         // to within the mesh's resolution.
         let resolution = corner_resolution(planes);
-        let sorted = self.girdle_planes(solved, planes);
+        let sorted = self.girdle_planes(&masts, planes);
 
         let mut top: Vec<EdgeCorner> = Vec::new();
         let mut bottom: Vec<EdgeCorner> = Vec::new();
@@ -256,12 +260,12 @@ impl Design {
     /// `planes` (this design's [`Self::planes_from_solved`] of `solved`) sorted for the girdle:
     /// the girdle tiers' planes are its faces, the other tiers' planes its crown or pavilion
     /// facets by the side they face. The preform's planes take no part.
-    fn girdle_planes(&self, solved: &[SolvedTier], planes: &[Plane]) -> GirdlePlanes {
+    fn girdle_planes(&self, masts: &AlignedMasts<'_>, planes: &[Plane]) -> GirdlePlanes {
         let mut sorted = GirdlePlanes::default();
         for (tier_index, (tier, range)) in self
             .tiers
             .iter()
-            .zip(tier_plane_ranges(self, solved))
+            .zip(tier_plane_ranges_aligned(self, masts))
             .enumerate()
         {
             for index in range {

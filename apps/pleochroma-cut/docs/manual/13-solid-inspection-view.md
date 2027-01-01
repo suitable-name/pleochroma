@@ -2,39 +2,37 @@
 
 ## What You Will Do
 
-This chapter covers the picture of the Design place: one viewport that shows your
+This chapter covers the picture of the Design place: one picture that shows your
 design's actual solved shape, flat-shaded, and the same stone as a physically based
 spectral render, in whichever view you choose. You will learn the view choices and
-combinations, how to orbit, zoom, and pick facets, how the Cut slider shows the stone
-step by step, what hover and click do, the hatched and outlined
-overlays, and what the "Not solved" banner means here versus in Chapter 5
-— including the case where an edit genuinely does not solve at all.
+combinations, how to orbit, zoom, and pick facets, how the Cut To slider shows the stone
+step by step, what hover and click do, the hatching on facets at risk, and what the
+picture shows after an edit, also when the design does not solve.
 
 ## One Picture, Several Views
 
 The traced views (Path-Traced and Ray-Traced) show a physically based render — the
 gem as light actually behaves in it, in whatever material you have chosen.
-A path-traced picture is expensive to keep exactly current, so (per Chapter 5) it only
-refreshes on an explicit Solve. The Solid view is a much cheaper,
+Such a picture takes longer to become clean, so it starts again after an edit and
+refines while you look. The Solid view is a much cheaper,
 flat-shaded rendering of the same solved geometry, built for one job:
-letting you see and pick individual facets while you edit, updated after
-almost every change — not just after Solve. All views share one camera, one
+letting you see and pick individual facets while you edit. All views share one camera, one
 toolbar and one set of side-panel tabs, so you switch between them without
 changing place.
 
 **A library design on the picture.** When you click a design in the library, it
 opens in the editor and the picture shows it. When the open design has unsaved changes,
 or an Optimize, Deep Solve or Angle Sweep is running, the clicked design is shown
-view-only instead, with a line above the Tiers tab's list that says why and the buttons
-**Back to <name>** and **Edit This Design** (Chapter 3). While the picture shows a library
+view-only instead, with a line above the tier table that says why and the buttons
+**Back to ‹name›** and **Edit This Design** (Chapter 3). While the picture shows a library
 design or a render job's view, facet hover and click, the drag handles, **Slice**,
-**Pick Meet**, the hint line, the Cut slider and the Diagram are off, because they edit
+**Pick Meet**, the hint line, the Cut To slider and the Diagram are off, because they edit
 the design open in the editor; the camera, the view switch, the toolbar and the three
 look tabs (Stone, Lighting, Render) work as usual.
 
 ## View Choices and Combinations
 
-![The Solid view mode of the inspection viewport.](../../../../assets/solid_rendering.png)
+![The Solid view of the Design place.](../../../../assets/solid_rendering.png)
 
 The view switch at the top left of the picture, on glass, has four choices:
 
@@ -45,21 +43,21 @@ The view switch at the top left of the picture, on glass, has four choices:
   won't see the facet tint or edges the Solid render draws underneath.
 - **Diagram** — a GemCAD-style flat 2D faceting diagram (crown, pavilion, and
   profile panels with the index wheel), covered in its own section below.
-- **Ray-Traced** — a deterministic lightweight image with fixed anti-aliasing taps
+- **Ray-Traced** — a deterministic lightweight image using rays at fixed places in every pixel
   and optional Fire. It uses the same geometry and camera, supports picking, and
   finishes without denoising. Tint and frost are approximate; polarization,
-  birefringent doubling, haze, zoning and edge rounding are omitted.
+  birefringent doubling, haze and edge rounding are omitted.
   Metrics keep their own analytic tracer.
 
 Keep **Solid** selected and click either **Path-Traced** or **Ray-Traced** to
 draw facet edges over that tracer's image. Both selected buttons stay lit. Click
 **Solid** again to hide the edges, or the selected tracer again to return to Solid
-alone. The two tracers are mutually exclusive. **Diagram** replaces every 3D view.
+alone. The two tracers are mutually exclusive. **Diagram** replaces the picture with a flat drawing.
 There is no separate Both button.
 
-Keys **1–4** keep Solid, Path-Traced, Solid + Path-Traced and Diagram; **5** selects Ray-Traced.
-In the Advanced interface, **Render & Output → Ray-Traced View** sets Anti-Aliasing
-(Off, 4×, 8× or 16×) and Fire.
+Keys 1–4 keep Solid, Path-Traced, Solid + Path-Traced and Diagram; 5 selects Ray-Traced.
+In the Advanced interface the card **Ray-Traced View** on the **Render** tab of the side panel
+sets the anti-aliasing (Off, 4×, 8× or 16×) and Fire.
 
 The mode you pick is saved with your settings (Chapter 1 covers where settings
 are stored generally), but it is not restored: the app always starts in Solid.
@@ -68,7 +66,9 @@ are stored generally), but it is not restored: the app always starts in Solid.
 Ray-Traced alone), the picture is left clean: no drag handles, no Cut To slider, and
 **Snap**, **Slice** and **Pick Meet** are not listed in the **Show** menu. A cut that is
 active shows a small amber badge beside **Show**. Keep Solid selected with the tracer to
-get them back.
+get them back. A new facet you have not kept yet waits: select Solid again and it is back,
+with its handles and buttons. Pick Meet ends, and the Cut To slider goes back to where it
+was.
 
 **Pause and Live.** In a traced view a status pill at the bottom right says **Live**,
 **Paused**, **Exporting** or **Paused (Batch)**, and its button pauses or resumes the
@@ -78,34 +78,37 @@ when the run ends.
 
 **The toolbar and the hint strip.** The controls float over the picture, on glass. Every
 button has a hover note that says what it does, and you can
-reach each one with the Tab key and press it with Space or Enter; the viewport itself shows
+reach each one with the Tab key and press it with Space or Enter; the picture itself shows
 a colored outline while it has the keyboard.
 
-- **Top right:** **View**, **Tilt Curve** (Advanced), **Diagnostics** (in the Path-Traced
+- **Top right:** **View**, **Tilt Chart** (Advanced), **Diagnostics** (in the Path-Traced
   views), **Export** and a round **?** that opens this chapter. **View** holds the eight
   camera poses: **Reset Camera**, **Front**, **Top**, **Bottom**, **Left**, **Right**,
   **Fit** and **Turn 90°**. On a picture narrower than about 1040 px they sit in a menu
   under the **View** button; on a wider one they are eight buttons beside it. **Fit** keeps
   the angle and changes only the distance so the whole stone fits; **Reset Camera** puts the
   camera angle, distance and light back and centers the stone. **Export** opens a menu:
-  **Picture…**, **Tilt Video…**, **Cutting Sheet (PDF)…** and **Render Jobs…** (Chapter 9).
+  **Picture...**, **Tilt Video...**, **Cutting Sheet (PDF)...** and **Render Jobs...** (Chapter 9).
   The picture has no lighting menu: lighting is the **Lighting** tab of the side panel
-  (Chapter 2).
-- **The SHOW group** (second row, left): toggles for **Preform**, **Snap**, **Crystal Axis**,
+  (Chapter 33).
+- **The SHOW group.** It is on the second row at the left, with toggles for **Tint preform faces**, **Snap**, **Crystal Axis**,
   **Surface Finish**, **Slice** and **Pick Meet**. A toggle that is on has a cyan surface.
-  Preform shows in the Solid view only; Crystal Axis only for a material that has an axis;
-  Surface Finish and Slice in every mode except Diagram; Snap, Slice and Pick Meet only while
+  Tint preform faces colors the faces of the rough that are still on the stone; the faces
+  are always drawn, the switch only tints them. It works in the Solid view only; Crystal Axis only for a material that has an axis;
+  Surface Finish in every mode except Diagram; Snap, Slice and Pick Meet only while
   Solid is selected. Below about 900 px the group folds into one **Show**
   menu, with a count of how many are on; each item says in one line what it draws.
-- **Tilt Curve** is on this toolbar and on the editor's command bar (Chapter 14); Simple
-  mode (Chapter 17) hides it. The lighting is saved from the **Lighting** tab.
-- **Bottom left:** a mouse button that opens the **gestures card** (drag, Ctrl and drag,
+- **Tilt Chart** is on this toolbar and on the command bar (Chapter 14); the Simple interface
+  (Chapter 17) leaves it out. In both interfaces **Tilt Video...** in the **Export** menu and in
+  the **Files & Downloads** place opens the same dialog, and so does **Tilt Chart** in the
+  command palette (Ctrl+K). The lighting is saved from the **Lighting** tab.
+- **Bottom left:** a mouse button that opens the gestures card (drag, Ctrl and drag,
   middle drag, scroll, right drag to move the light in a traced view, a click on a facet,
   a drag on a handle). It opens by itself the
   first time and closes when you drag in the view.
-  Next to it a short status line says when the picture is one edit behind, or that the
-  Ray-Traced view is approximate.
-- **The hint strip** under the toolbar shows what the pointer will do and carries the Slice
+  Next to it a short status line says why the picture stands still when the design does not
+  solve, or that the Ray-Traced view is approximate.
+- **The hint strip.** Under the toolbar, it shows what the pointer will do and carries the Slice
   tool's own small buttons, each with a hover note too.
 
 Banners (a problem with the design, a vanished facet, a render job's view) stack in one
@@ -113,7 +116,7 @@ slot under the toolbar.
 
 Diagram hides the camera buttons because its projections do not use the 3D camera; it shows
 **Reset View**, **Crown**, **Pavilion** and **Profile** in their place. Its pan, zoom, picking
-and profile controls remain available. Below about 760 px the toolbar takes three rows.
+and profile controls remain available. On a picture narrower than about 600 px the toolbar takes three rows.
 
 ## Orbiting
 
@@ -132,28 +135,29 @@ views, right-drag or Shift+drag moves the light.
 
 Diagram mode does not share this camera — its three panels are fixed
 orthographic projections — but dragging and scrolling still do something
-there: they pan and zoom the diagram image itself (clamped so you can't
-drag it entirely off screen), and a **Reset View** button appears in
-Diagram mode to snap both back to their defaults.
+there: scrolling up enlarges the diagram about the pointer, up to 6 times,
+scrolling down makes it smaller again, and dragging moves it. It always
+fills the view. A **Reset View** button appears in Diagram mode to put
+both back to their defaults.
 
-## The Cut slider
+## The `Cut To` Slider
 
-The small slider in the toolbar, with a short label beside it, lets you
-watch the stone being cut. It works in **Solid**, **Solid + Path-Traced** and **Solid + Ray-Traced**
-mode, and appears as soon as the design has at least one tier.
+The bar along the bottom edge of the picture, marked "CUT TO", lets you watch
+the stone being cut. It works in the Solid view, alone or over a traced picture,
+and appears as soon as the design has at least one tier. A tick stands under
+each step, with the step's code where there is room, and the block at the left
+names the step you are at.
 
-- **All the way left is the rough.** The label reads **Rough** and the
-  viewport shows the uncut starting block, before any facet exists.
-- **Each step to the right adds one tier.** The label names the tier you
-  have just cut, for example **After P1 Pavilion Main (3 of 9)**: the first
-  three tiers of the cutting steps are on the stone, the rest are not. The
-  label starts with the tier's code (C1, P2, G1, T, and so on), the same
-  label the tier list and the cutting sheet use, followed by the tier's own
-  name when it has one. The number after "of" is the total number of
-  steps, and every tier counts as one step, whether it is an ordinary
-  facet tier or a concave one (a groove or a dimple).
-- **All the way right is Finished.** The label reads **Finished** and you
-  see the complete design, as if the slider were not there. This is where
+- **All the way left is the rough.** The block reads "Rough" and the picture
+  shows the uncut starting block.
+- **Each step to the right adds one tier.** The block shows the tier's code, the
+  same code the tier table and the cutting sheet use. Point at the bar for the
+  full step, which adds the tier's own name when it has one, for example
+  "After G1 (Girdle) (1 of 8)": the first of eight steps is on the stone, the
+  rest are not. Every tier counts as one step, an ordinary facet tier as well
+  as a concave one (a groove or a dimple).
+- **All the way right is the finished stone.** The block reads "Finished" and
+  you see the complete design, as if the slider were not there. This is where
   the slider sits whenever you start or open a design.
 
 The slider moves one whole step at a time. While it is anywhere but
@@ -161,13 +165,13 @@ Finished, its border turns amber so you can tell at a glance that you are
 looking at a part of the design.
 
 **Which order are the steps in?** The order in which the stone is actually
-cut, the same order as the cutting sheet and cutting mode (Chapter 11), so
+cut, the same order as the cutting sheet and cutting mode (Chapter 36), so
 every step looks like a real stage of the work: the pavilion and girdle
 facets first, then the concave pavilion tiers, then the crown facets (the
-Table excepted), then the concave crown tiers, and the Table last. The label
-counts positions in that order, so a tier that sits early in the tier list
-can be a late step (a Table at the top of the list is the last step), while
-the tier list itself still shows the order you stored.
+Table excepted), then the concave crown tiers, and the Table last. The numbers
+count positions in that order, so a tier that sits early in the tier table
+can be a late step (a Table at the top of the table is the last step), while
+the tier table itself still shows the order you stored.
 
 **Every position is a whole stone.** A step only ever removes material from
 the rough, so even the rough and the earliest steps are closed solids you
@@ -179,10 +183,10 @@ the design and it now has fewer steps than the slider's position, the
 slider goes back to Finished rather than showing a position that no longer
 exists. If the design does not solve at all right now, the rough is still
 drawn (it needs no solved tier), with the banner naming the problem as
-described under "When an Edit Genuinely Does Not Solve" below. The later
+described under "When the Design Does Not Solve" below. The later
 positions use the last solid that closed; when there is none that still
-fits the design (you added or removed a tier since), they stay blank
-until the edit solves, and the banner says why.
+fits the design (you added or removed a tier since), the picture keeps the
+last stone that closed, dimmed, and the banner says why.
 
 **Solid + Path-Traced mode.** The path-traced picture is drawn from the same cut stone,
 but it takes a moment to catch up with each step. Until it does, **Solid + Path-Traced**
@@ -198,10 +202,10 @@ stone; they always draw the finished gem (Chapter 9).
 **Diagram mode.** The Diagram always shows the finished design, because its
 panels are a reference drawing of the whole stone. Switching to Diagram
 puts the slider back to Finished and hides it; when you switch back it
-stays at Finished. **New**, **Open** and loading a design from the library
-also put the slider back to Finished.
+stays at Finished. **New Design...**, **Open...** and loading a design from the
+library also put the slider back to Finished.
 
-**The Optimize and Retarget previews** are cut to the slider too: with the
+**The Optimize and Retarget previews.** They are cut to the slider too: with the
 slider on step 3, a candidate shows its own first three tiers.
 
 ## Diagram View
@@ -209,7 +213,7 @@ slider on step 3, a candidate shows its own first three tiers.
 Diagram mode draws your design the way a faceting reference diagram
 usually does: three flat panels side by side.
 
-![The Diagram view with its three panels and the Cutting Instructions list below.](../../../../assets/diagram_view.png)
+![The Diagram view with its three panels, beside the tier table and the inspector.](../../../../assets/diagram_view.png)
 
 - **Crown** — looking straight down at the top of the stone.
 - **Pavilion** — looking straight up at the bottom of the stone. Because
@@ -223,7 +227,7 @@ usually does: three flat panels side by side.
   is what shows you the crown angle, girdle, and pavilion angle stacked up
   the way a lapidary's reference cross-section does.
 
-The crown and pavilion panels are ringed by the **index wheel**: one tick
+The crown and pavilion panels are ringed by the index wheel: one tick
 per gear tooth, with a longer tick and the tooth number every 8th tooth (or
 every 4th on a small gear of 64 teeth or fewer). Index 0 always sits at the
 top of the wheel.
@@ -234,14 +238,12 @@ double-click, or press Escape to return to all three panels.
 
 Large enough facets are labeled with their tier name directly on the
 diagram, and the same overlays as the Solid view apply here too — a
-selected tier's facets are tinted, a critical-angle-risk facet is hatched,
-and a facet whose edit has not been folded into the shown solid yet is
-outlined in the pending color.
+selected tier's facets are tinted and a critical-angle-risk facet is hatched.
 
-Hovering and clicking work exactly like the Solid view (see above), just
+Hovering and clicking work as in the Solid view (see "Hovering and Clicking a Facet"), just
 resolved against the diagram's own layout — click a facet in any of the
-three panels and its tier is selected in the Cutting Instructions list below,
-the same as clicking the Solid render. The exact facet you clicked is
+three panels and its tier is selected in the tier table,
+the same as in the Solid view. The exact facet you clicked is
 remembered the same way too, so switching between the Diagram and the Solid
 view keeps the same facet picked, and the drag handles (see "Handles in the
 Diagram View" below) sit on it. Hovering a facet draws it on top of the
@@ -253,7 +255,7 @@ any edit, which redraws it) and clicking will work as described.
 
 ## Hovering and Clicking a Facet
 
-Move the mouse over the viewport in **Solid**, **Path-Traced**, or **Solid + Path-Traced**
+Move the mouse over the picture in **Solid**, **Path-Traced**, or **Solid + Path-Traced**
 mode and a small tooltip panel appears in the lower-left corner, naming:
 
 - the tier the facet belongs to,
@@ -261,17 +263,19 @@ mode and a small tooltip panel appears in the lower-left corner, naming:
 - its index position on the index wheel,
 - which block it is in (Crown, Pavilion, or Girdle), and
 - its margin over the critical angle at the design's current refractive
-  index (positive means safely below critical angle; see Chapter 6 for
-  what that number means for windowing).
+  index (the facet's angle minus the critical angle: positive means the
+  facet sits above the critical angle and reflects, 2° or more is the
+  comfortable "Safe" band, and negative means it is below the critical
+  angle and windows; see Chapter 6 for what that number means).
 
-**Click** a facet to select its whole tier in the Cutting Instructions list
-below — the row highlights, and every facet belonging to that tier (its
-whole symmetric orbit, not just the one you clicked) is tinted in the
-viewport. This also works in Path-Traced mode, even though the tint itself
+*Click* a facet to select its whole tier in the tier table (the **Tiers** tab
+of the side panel). The row lights up, and every facet of the tier (its
+whole symmetric orbit, not only the one you clicked) is tinted in the
+picture. This also works in Path-Traced mode, even though the tint itself
 is harder to see without the Solid render's own facet edges under it;
 enable Solid with the tracer if you want to see exactly which facet you picked. This
-works in reverse too: click a row in the tier list, and its facets tint in
-the Solid viewport, so you can always see exactly what a row in the list
+works in reverse too: click a row in the tier table, and its facets tint in
+the Solid view, so you can always see exactly what a row in the table
 corresponds to on the actual stone.
 
 A tool facet of a concave tier (a groove or a dimple) works the same way: clicking
@@ -281,38 +285,42 @@ concave form, and selecting a concave row tints all of its tool facets (Chapter 
 ## Dragging a Facet: The Angle, Depth and Index Handles
 
 Once a tier is selected (by clicking one of its facets, or by clicking its
-row in the tier list) and the design is solved, three handles grow out of
+row in the tier table) and the design is solved, three handles grow out of
 that facet's center in **Solid**, **Solid + Path-Traced** and **Solid + Ray-Traced** mode. Each
 is a colored line ending in a marker with a letter beside it, and each
-drags the **whole tier** — every facet of its symmetric orbit — not just
+drags the *whole tier* — every facet of its symmetric orbit — not just
 the facet you grabbed:
 
-- **A, the angle handle** (a cyan circle) tilts the tier. Drag it along its
+- **A**, the angle handle (a cyan circle) tilts the tier. Drag it along its
   line to make the facet steeper or shallower; the angle stays on its own
   side of zero, so a crown tier stops at 0° rather than turning into a
   pavilion tier.
-- **D, the depth handle** (a blue square) moves the tier in or out along
-  its own normal, which changes its **mast**. This *pins* the tier to that
+- **D**, the depth handle (a blue square) moves the tier in or out along
+  its own normal, which changes its *mast*. This *pins* the tier to that
   mast, replacing whatever it met before (a meet against other facets, or
-  "meet at any vertex"). When the drag ends, the toast says what the tier
+  *meet at any vertex*). When the drag ends, the toast says what the tier
   used to meet, and Undo restores it.
-- **I, the index handle** (an amber diamond) turns the tier around the
+- **I**, the index handle (an amber diamond) turns the tier around the
   index wheel, a whole number of teeth at a time. A tier with no index
   positions has no index handle.
+
+Only the handles you can drag are drawn. A handle whose line points almost
+straight at you is too short to aim and is left out: **D** on a facet you look
+at nearly head on (within about 17° of its normal), for example. Turn the
+stone and it comes back. A handle you are already dragging stays.
 
 Move the pointer onto a handle and it grows and brightens; the line under
 the toolbar says what dragging it does, and how many other tiers meet this
 one by name (and so will follow it). Press and drag to change the value. You
 see the result live: the solid re-solves as you move, and the line under the
 toolbar reads, for example, "P1 -> 41.3 deg, 3 other tiers follow". Every
-tier whose mast moves because of your drag is outlined in **orange** while
+tier whose mast moves because of your drag is outlined in *orange* while
 you drag, so you can see, before letting go, what else the change is
 pushing around. If the re-solve falls behind the pointer, the last solved
-solid stays on screen with the dragged tier outlined in the same
-"catching up" color as after any edit; nothing is lost.
+stone stays on screen until the new one is ready; nothing is lost.
 
 **Snapping.** By default an angle snaps to 0.1° and a mast to 0.01. Hold
-**Shift** while dragging for fine steps (0.01° and 0.001). The **Snap**
+Shift while dragging for fine steps (0.01° and 0.001). The **Snap**
 pill in the toolbar turns angle and depth snapping off entirely. The index
 handle always moves in whole teeth, whatever the pill says.
 
@@ -321,13 +329,14 @@ you pause, the whole gesture is a single step in the undo history: press
 **Undo** once and the tier is back where it started. When you let go, a
 toast names the result and reminds you that Undo restores it.
 
-**Escape cancels.** Press **Escape** while dragging (before you let go of
+**Escape cancels.** Press Escape while dragging (before you let go of
 the mouse button) and the design goes back exactly as it was when you
-pressed. Escape with nothing being dragged clears the selection, as before.
+pressed. With nothing being dragged, Escape goes back one step at a time and
+clears the selection last.
 
 A drag never starts on a design that is not solved yet, and a depth drag
 needs the tier's solved mast, so the hint asks you to Solve first. The
-handles are hidden while the Cut slider shows only part of the design, and
+handles are hidden while the Cut To slider shows only part of the design, and
 whenever the solid on screen is behind the design you are editing; they come
 back when the preview catches up. The Diagram view has handles of its own,
 described next.
@@ -335,20 +344,20 @@ described next.
 ## Handles in the Diagram View
 
 The same three handles work in **Diagram** mode, on the flat panels. Select a
-tier (click one of its facets in any panel, or click its row in the tier list)
+tier (click one of its facets in any panel, or click its row in the tier table)
 and, once the design is solved, the **A**, **D** and **I** handles appear on
 one of the panels. They edit the whole tier exactly as in the other views:
 the same hint line, the same orange outline on the tiers that follow, one
-undo step for the whole drag, a toast when you let go, and **Escape** while
+undo step for the whole drag, a toast when you let go, and Escape while
 dragging puts the design back as it was. The **Snap** pill is shown in
-Diagram mode too and does the same thing; hold **Shift** for fine steps.
+Diagram mode too and does the same thing; hold Shift for fine steps.
 
 ![The Diagram view with the Crown panel enlarged.](../../../../assets/diagram_view_detail.png)
 
 **One panel at a time.** The handles sit on the panel your pointer last
 entered, as long as that panel offers handles for the facet; move the pointer
 onto another panel and they move with it. They are anchored on the facet you
-clicked, or, when you picked the tier from the list, on the first facet of the
+clicked, or, when you picked the tier from the tier table, on the first facet of the
 tier that has handles anywhere. A tier whose facets are all drawn in a panel
 where they have no handle (see below) takes its handles from another panel.
 
@@ -388,12 +397,13 @@ dragging a handle, so the picture holds still under your pointer.
 
 **What is not offered here.** The **Slice** tool needs the 3D stone and is
 not available in Diagram mode. While a Slice tier is waiting to be kept or
-discarded, the Diagram view shows no handles; keep or discard it first.
+discarded, the Diagram view shows no handles; the tier waits until Solid is
+selected again.
 
 ## Slicing a New Facet with the Mouse
 
 The **Slice** pill in the toolbar (or the **S** key, once you have clicked into
-the viewport) lets you start a new tier by drawing on the stone instead of
+the picture) lets you start a new tier by drawing on the stone instead of
 typing an angle and an index. It works whenever Solid is selected: alone, or
 with a tracer (**Solid + Path-Traced**, **Solid + Ray-Traced**). While Slice is on, the pill is lit, the line under the toolbar
 explains what to do, and a left drag draws a line instead of orbiting the
@@ -401,22 +411,21 @@ stone.
 
 1. **Draw the line.** Press on one side of the stone, drag across it, and
    release. A green line with an arrow head follows the pointer, with three
-   faint ticks on the side that will be cut away: **the part to the right of
-   your drag direction is removed** (drag left to right and everything below
+   faint ticks on the side that will be cut away: *the part to the right of
+   your drag direction is removed* (drag left to right and everything below
    the line goes). Nothing is cut yet, and nothing enters the undo history.
 2. **The provisional facet.** On release, the plane through your line and the
    eye is snapped to the index wheel (the nearest whole index, and an angle
    rounded to 0.1°) and placed so it only just touches the stone. The new
-   tier appears in the viewport with a **green outline**, named with the next
+   tier appears in the picture with a *green outline*, named with the next
    free crown or pavilion name (for example C3), and the line under the
    toolbar says how many facets it has, its angle and its index. If the side
    is the wrong way round, press **Flip** (or **F**): the same line is used, the
-   other side is cut away. (The traced picture is the render
-   of the committed design, which does not include the new tier until you keep
-   it, so with a tracer the provisional facet shows only as its handles; use **Solid**
-   alone to see the cut.)
+   other side is cut away at the depth you have dragged it in. (With a tracer, the traced
+   picture is the render of the design without the new facet. The edges over it
+   are those of the stone with the facet, and a line at the bottom says so.)
 3. **Cut it in.** The provisional tier has the same three handles as any
-   other tier. Drag its **depth handle inward** to make the cut deeper; the
+   other tier. Drag its depth handle inward to make the cut deeper; the
    angle and index handles work as described above. These drags edit only
    the provisional tier: there is no toast and no undo step yet, and Escape
    while dragging puts the tier back the way it was when you pressed. A new
@@ -424,26 +433,27 @@ stone.
    line under the toolbar says "Drag the depth handle inward first", and
    **Keep** refuses (with the same message) until the facet actually touches
    the stone. You can orbit, zoom, or switch between Solid and Solid + Path-Traced
-   while you work; the provisional facet stays on screen. If the Cut slider
+   while you work; the provisional facet stays on screen. If the Cut To slider
    is set short of the new tier, the line under the toolbar asks you to move
    it to the end.
 4. **Symmetric or single.** The **Symmetric** pill (on by default) gives the
    new tier the whole symmetric set of its index under the design's symmetry
    and mirror, like any other orbit. Turn it off to cut a single index; the
    tier keeps its angle and depth when you switch.
-5. **Keep or discard.** **Keep** (or **Enter**) adds the tier to the design as
-   **one undo step**: the toast names it and says Undo removes it, its row is
-   selected in the tier list, and Slice mode ends. **Discard** (or **Escape**)
+5. **Keep or discard.** **Keep** (or Enter) adds the tier to the design as
+   one undo step: the toast names it and says Undo removes it, its row is
+   selected in the tier table, and Slice mode ends. **Discard** (or Escape)
    drops it; the design is exactly as it was. Escape with no provisional tier
    leaves Slice mode. You can also draw a second line to replace the
    provisional tier.
 
 While a provisional tier exists, the design underneath must not change. If
 anything else edits it (a nudge, an undo, opening another design), or you
-select a different tier in the tier list, the provisional tier is discarded
+select a different tier in the tier table, the provisional tier is discarded
 on its own with a short message saying so, rather than being kept against a
-design it was not cut from. Clicking a facet in the viewport selects nothing
-until you Keep or Discard.
+design it was not cut from. Clicking a facet in the picture selects nothing
+until you Keep or Discard, and neither do Escape and the arrow keys in the
+picture.
 
 ## Picking a Meet Point
 
@@ -456,12 +466,12 @@ the file and show its effect, but they have no pick mode.
 
 1. **Arm it.** Select a saved tier, then turn on **Pick Meet** in the
    toolbar's **Show** menu, press **M** once you have clicked into the
-   viewport, or click **Pick in View** on the **Meet Point** row of the tier
+   picture, or click **Pick in View** on the **Meet Point** row of the tier
    form. Pick Meet is unavailable, with the reason in its tooltip, when
    nothing is cut before the tier, when the tier sets the stone's size, or
    when it is the only tier that sets the size of its block. Slice mode
    switches off, and the drag handles are hidden.
-2. **The stone before the tier.** The **Cut position** slider moves to just
+2. **The stone before the tier.** The Cut To slider moves to just
    before the selected tier, so you see the stone as it is when the tier is
    cut. The line under the toolbar says what to do and has a **Cancel**
    button. Its earlier position comes back when pick mode ends. Orbit and
@@ -474,84 +484,56 @@ the file and show its effect, but they have no pick mode.
    under the toolbar says which tier to name before the corner can be picked.
    The corner this tier already meets is green and says "meets here". Corners
    on the far side of the stone are not drawn; orbit the stone to reach them.
-4. **Choose it.** Click a lit ring, or use **Right** and **Down** (or **Left**
-   and **Up**) to step from ring to ring and **Enter** to choose the lit one.
-   The tier is cut to that corner as **one undo step**, Meets moves to
+4. **Choose it.** Click a lit ring, or use Right and Down (or Left
+   and Up) to step from ring to ring and Enter to choose the lit one.
+   The tier is cut to that corner as one undo step, Meets moves to
    **Named Facet(s)** with the three tiers filled in, the stone is solved
-   again, a toast confirms, and the Cut position goes back where it was.
+   again, a toast confirms, and the Cut To slider goes back where it was.
 5. **Leave without choosing.** **Esc**, **Cancel**, **M**, the pill or **S**
    ends pick mode and changes nothing. Selecting another tier, switching to
-   the Diagram view, opening another design or an edit from elsewhere ends it
-   too.
+   the Diagram view or a traced view without Solid, opening another design or
+   an edit from elsewhere ends it too.
 
 **Clear** on the Meet Point row forgets the corner; the tier then meets the
 shallowest point of its names again. A tier that has no name for one of the
 facets at a corner cannot be picked there until you name it. A screen reader
 hears the lit ring as, for example, "Corner 3 of 9: P1, P2 and G1."
 
-## The Two Overlays
+## The Hatching on Risky Facets
 
-Two visual cues appear directly on the solid, independent of hover/click:
+Diagonal stripes mark a pavilion facet whose angle
+puts it at risk of windowing (light leaking straight through instead of
+reflecting) at the design's current refractive index. This is the same
+windowing check Chapter 6 and the margin mark in the rows of the tier table use,
+surfaced directly on the geometry.
 
-- **Hatched facets** — diagonal stripes mark a pavilion facet whose angle
-  puts it at risk of windowing (light leaking straight through instead of
-  reflecting) at the design's current refractive index. This is the same
-  windowing check Chapter 6 and the tier list's margin column use,
-  surfaced directly on the geometry.
-- **Outlined-in-a-different-color facets** — a facet outlined rather than
-  its usual dark edge color marks a tier whose edit has not been folded
-  into the shown solid yet (see "Live Update and the 'Not Solved' Banner"
-  below).
+## After an Edit: What the Picture Shows
 
-## Live Update and the "Not Solved" Banner
+The Solid view follows every edit. The depths are worked out in the background, so
+typing never waits, and the picture is drawn again as soon as the new stone is ready,
+normally at once. A freshly imported design, in which every tier is pinned (Chapter 8),
+needs no solve at all. A large design can take a second or more; until then the picture
+keeps the last stone.
 
-Unlike the path-traced picture, most edits *do* update the Solid view —
-a single tier's angle, name, or indices change is normally resolved and
-redrawn well within the time it takes to notice, without ever touching the
-UI thread (the actual geometry solve always runs on a background worker,
-so typing never stalls, no matter how large the design). Three things can
-happen after an edit:
+The tier table and the status strip follow in the same moment while Auto-Solve is on
+(Chapter 5). With **Auto-Solve** set to **Off** only the picture follows. The strip then reads
+"Not solved -- click Solve to compute masts and validate this design." until you press
+**Solve**.
 
-1. **Every tier pinned** (a freshly imported design, before you have
-   adopted any tier back to a real meet constraint — see Chapter 8):
-   instant, no solver call needed at all.
-2. **A small, well-understood edit** on a design with at least one free
-   tier: resolved in the background and redrawn, normally still
-   effectively instant.
-3. **Over budget**: on a very large or heavily interdependent design, a
-   background resolve can occasionally take longer than the preview's
-   short budget. When that happens, the Solid viewport keeps showing the
-   **last solved** solid rather than waiting, with the edited tier's own
-   facets outlined (see the overlay above — if your edit touched several
-   tiers at once, only the first of them is outlined this way, not all of
-   them) and this banner underneath the viewport:
+The traced views start again from the new stone. While a clean Path-Traced picture is
+still the one from before an edit, a banner over it says "This picture is from before
+your last edit.", and **Recompute** in the banner solves the design again.
 
-   > Not solved -- showing the last solved solid. Click Solve to refresh.
+## When the Design Does Not Solve
 
-   This is a different, narrower situation than Chapter 5's "Not solved"
-   banner: the Solid view is not blank or stale in the sense that nothing
-   has been computed — it is one edit behind. Press **Solve** to bring
-   everything (Solid view, tier list, and the traced views) fully
-   current.
-
-An edit whose effect on the rest of the design cannot be narrowed down
-precisely — Undo, Redo, a gear remap, or a symmetry/mirror change — always
-triggers a full background re-solve rather than guessing, so you never see
-a wrong mast value flash by; it is simply slightly more likely to show the
-"Not solved" banner briefly on a large design until that background solve
-finishes.
-
-## When an Edit Genuinely Does Not Solve
-
-The case above is about a background resolve simply taking a moment. A
-different case is an edit that does not solve at all right now — a missing
-anchor, or one that makes the design Degenerate or Unbounded (Chapter 5).
-Rather than blanking the viewport or leaving a stale image on screen with
-no visual sign anything is wrong, the Solid viewport keeps showing the
-**last solid that did close, dimmed**, so you can still see the stone's
-last good shape while you fix the edit that broke it. The banner
-underneath names the actual problem (the same wording Chapter 5's status
-strip shows), not the generic "showing the last solved solid" text above.
+An edit can leave a design that does not solve: a block without an anchor, or facets that
+do not close the stone (Chapter 5). The picture then keeps the last stone that closed,
+dimmed, so you can see what you had. A red banner under the toolbar says what is wrong.
+**Undo Last Change** takes the last edit back, a button that starts with *Select* selects
+the tier the problem is about, and the cross hides the banner until another problem comes.
+With **Auto-Solve** set to **Off** the banner comes only after you press **Solve**.
+The line at the bottom left says why the picture stands still, for example
+"Preview cannot be solved: ‹reason›."
 
 ## Next Steps
 

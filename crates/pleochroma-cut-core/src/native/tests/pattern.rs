@@ -18,12 +18,8 @@ const NAME: &str = "Patterned Gem";
 /// A two-zone pattern with every color solved by a distinct band row.
 fn solved_bicolor() -> ColorPattern {
     let mut pattern = template(TemplateId::Bicolor, PatternAxis::TABLE_NORMAL);
-    for (n, at) in pattern.unsolved_colors().into_iter().enumerate() {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a handful of zone indices, exact in f32"
-        )]
-        let centre = 40.0f32.mul_add(n as f32, 450.0);
+    for (n, at) in (0u16..).zip(pattern.unsolved_colors()) {
+        let centre = 40.0f32.mul_add(f32::from(n), 450.0);
         assert!(pattern.set_color_bands(at, vec![[centre, 30.0, 0.5]]));
     }
     pattern

@@ -1,12 +1,21 @@
+// The unit direction of a studio lookup; a zero or non-finite one is looked up as the zero
+// vector (the CPU twin is `normalize_or_zero` in `rig::direction_lighting_base`).
+fn studio_direction(v: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    if (l2 > 0.0 && l2 <= 3.402823e38) {
+        return normalize(v);
+    }
+    return vec3<f32>(0.0);
+}
 fn wt_studio_g(dir: vec3<f32>, observer: vec3<f32>) -> f32 {
-    return wt_studio_dispatch(u32(wt.studio.w), normalize(dir), 1.0, wt.studio.x,
+    return wt_studio_dispatch(u32(wt.studio.w), studio_direction(dir), 1.0, wt.studio.x,
         wt.values.w, wt.key_dir.xyz, wt.fill_dir.xyz,
-        observer, wt.shadow.xy, wt.tent, wt.extra.x, wt.values.z);
+        observer, wt.shadow.xy, wt.tent, wt.extra.x, wt.values.z, wt.sky_axis.xyz);
 }
 fn wt_studio_g_tray(dir: vec3<f32>, observer: vec3<f32>, tray: f32) -> f32 {
-    return wt_studio_dispatch(u32(wt.studio.w), normalize(dir), 1.0, wt.studio.x,
+    return wt_studio_dispatch(u32(wt.studio.w), studio_direction(dir), 1.0, wt.studio.x,
         wt.values.w, wt.key_dir.xyz, wt.fill_dir.xyz,
-        observer, wt.shadow.xy, wt.tent, wt.extra.x, tray);
+        observer, wt.shadow.xy, wt.tent, wt.extra.x, tray, wt.sky_axis.xyz);
 }
 // `w` is 1 where the tray-shadow map applies and 0 where the unchanged path is used.
 fn wt_tray_shadow_rgb(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
@@ -79,13 +88,30 @@ fn hdr_world_to_map(dir: vec3<f32>, rot: vec2<f32>) -> vec3<f32> {
     }
     return vec3<f32>(fma(rot.x, dir.x, -(rot.y * dir.z)), dir.y, fma(rot.x, dir.z, rot.y * dir.x));
 }
+fn wt_hdr_uv(dir: vec3<f32>) -> vec2<f32> {
+    // Scaling preserves the angles and keeps length calculations in range.
+    let magnitude = abs(dir);
+    let scale = max(magnitude.x, max(magnitude.y, magnitude.z));
+    if (!(scale > 0.0 && all(magnitude <= vec3<f32>(3.402823466e38)))) {
+        return vec2<f32>(0.0, 0.5);
+    }
+    let d = dir / scale;
+    let v = atan2(length(d.xz), d.y) / wt_PI;
+    // At a pole the azimuth follows the CPU's signed-zero convention.
+    var phi = 0.0;
+    if (d.x != 0.0 || d.z != 0.0) {
+        phi = atan2(d.x, d.z);
+    } else if ((bitcast<u32>(d.z) >> 31u) == 1u) {
+        phi = wt_PI;
+    }
+    return vec2<f32>(fract(phi / (2.0 * wt_PI)), v);
+}
+
 // The map's yaw (cosine, sine) rides in `key_dir.xy` in HDR mode (mode 2) only.
 fn wt_hdr(dir: vec3<f32>) -> vec3<f32> {
-    let d = normalize(hdr_world_to_map(dir, wt.key_dir.xy));
-    let v = acos(clamp(d.y, -1.0, 1.0)) / wt_PI;
-    let u = fract(atan2(d.x, d.z) / (2.0 * wt_PI));
-    let fx = fma(u, f32(wt_dims.x), -0.5);
-    let fy = fma(clamp(v, 0.0, 1.0), f32(wt_dims.y), -0.5);
+    let uv = wt_hdr_uv(hdr_world_to_map(dir, wt.key_dir.xy));
+    let fx = fma(uv.x, f32(wt_dims.x), -0.5);
+    let fy = fma(clamp(uv.y, 0.0, 1.0), f32(wt_dims.y), -0.5);
     let ix = i32(floor(fx)); let iy = i32(floor(fy));
     let tx = fx - floor(fx); let ty = fy - floor(fy);
     let a = wt_hdr_texel(ix, iy); let b = wt_hdr_texel(ix + 1, iy);
@@ -107,7 +133,8 @@ fn wt_hdr_at_exposure(rgb: vec3<f32>) -> vec3<f32> {
 fn wt_leaf(dir: vec3<f32>, observer: vec3<f32>) -> vec3<f32> {
     switch (wt.modes.y) {
         case 1u: {
-            let pos = (clamp(dir.y, -1.0, 1.0) + 1.0) * 511.5;
+            // The table is built about +Y and read at the height about the sky axis.
+            let pos = (clamp(wt_height_about(dir, wt.sky_axis.xyz), -1.0, 1.0) + 1.0) * 511.5;
             let lo = u32(pos); let f = pos - f32(lo);
             return wt_env[lo].xyz + (wt_env[min(lo + 1u, 1023u)].xyz - wt_env[lo].xyz) * f;
         }

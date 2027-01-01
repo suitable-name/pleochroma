@@ -1,4 +1,4 @@
-//! Timing tools of the fit started from a given solution (CM-13 and the fit half of CN-5).
+//! Timing tools of the fit started from a given solution.
 //!
 //! Nothing here asserts a time. Run with
 //! `cargo test --release -p pleochroma-cut-core timing_ -- --ignored --nocapture` and read the
@@ -12,6 +12,7 @@ use super::super::{
     FitConfig, ObservedView, fit_records_without_spread,
     fitter::fit_model,
     models::{ChromophoreModel, FitModel, SmoothBasisModel},
+    outer::comparable_objective,
     predict::{face_up_path_mm, zone_lab},
     problem::{Normal, Problem},
 };
@@ -56,7 +57,7 @@ fn cores() -> usize {
 }
 
 // ---------------------------------------------------------------------------------------------
-// CM-13: the final fit from a warm start
+// The final fit from a warm start
 // ---------------------------------------------------------------------------------------------
 
 /// One fixture of the final-fit measurement.
@@ -124,7 +125,7 @@ fn config_for(tourmaline: bool) -> FitConfig {
 
 /// The objective the roughness search ranks its evaluations by.
 fn comparable(problem: &Problem<'_>, normal: &Normal) -> f64 {
-    (normal.cost + problem.log_sigma_sum()) / normal.n_data.max(1) as f64
+    comparable_objective(problem, normal)
 }
 
 /// The records and the solution the roughness search hands to the final fit: the two first
@@ -178,7 +179,7 @@ fn measure_final_fit(case: &Case) {
             .expect("the fit runs")
     });
     let (c, w) = (&cold.last, &warm.last);
-    Measure::new("CM-13")
+    Measure::new("final_fit")
         .with("case", case.label)
         .with("px", scene.working_px)
         .with("views", problem.view_count())
@@ -225,7 +226,7 @@ fn measure_final_fit(case: &Case) {
         .print();
 }
 
-/// CM-13: the final multi-start fit of `fit_records` against the same fit started at the
+/// The final multi-start fit of `fit_records` against the same fit started at the
 /// solution of the skin roughness search.
 ///
 /// Fixture: a 10 mm cube seen from four orthographic cameras, 128 rays per pixel, photos made at
@@ -236,10 +237,10 @@ fn measure_final_fit(case: &Case) {
 /// 96 pixel cases as a line and extend it. Estimated run time in a release build: 1 to 3
 /// minutes.
 #[test]
-#[ignore = "timing tool: measures the final fit from its seeds against a warm start (CM-13); run with --release -- --ignored --nocapture"]
+#[ignore = "timing tool: measures the final fit from its seeds against a warm start; run with --release -- --ignored --nocapture"]
 fn timing_final_fit_warm_start() {
     println!(
-        "# CM-13: cold_fit_ms = fit_model from the seeds (the multi-start of fit_records), \
+        "# final_fit: cold_fit_ms = fit_model from the seeds (the multi-start of fit_records), \
          warm_fit_ms = the same fit started at the roughness search's solution, fit_records_ms = \
          fit_records_without_spread (lovo off, no metamer search; the full fit_records adds both), \
          cold_share = cold_fit_ms / fit_records_ms, saved_share = (cold - warm) / fit_records_ms; \
@@ -253,7 +254,7 @@ fn timing_final_fit_warm_start() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// CN-5: the fit of a refinement evaluation from the base fit
+// The fit of a refinement evaluation from the base fit
 // ---------------------------------------------------------------------------------------------
 
 /// Working pixels across each view of the refinement fixture.
@@ -264,7 +265,7 @@ const REFINE_STEP_MM: f64 = 0.15;
 /// The whitened residuals of the fit `x`, view after view, `None` where a pixel is not used.
 fn residuals(problem: &Problem<'_>, model: &dyn FitModel, x: &[f64]) -> Vec<Option<[f64; 3]>> {
     problem
-        .whitened_all(model, x)
+        .whitened_all(model, x, &AtomicBool::new(false))
         .expect("the residuals")
         .into_iter()
         .flatten()
@@ -288,10 +289,10 @@ fn difference(a: &[Option<[f64; 3]>], b: &[Option<[f64; 3]>]) -> (f64, f64) {
     (largest, (sum / count.max(1) as f64).sqrt())
 }
 
-/// CN-5: one evaluation of a refinement fits again from the seeds; this tool starts the same fit
+/// One evaluation of a refinement fits again from the seeds; this tool starts the same fit
 /// at the base geometry's solution and compares.
 ///
-/// Fixture: the bicolour (two zones, a half space at the boundary x = 0.3 mm in the photos), the
+/// Fixture: the bicolor (two zones, a half space at the boundary x = 0.3 mm in the photos), the
 /// base geometry at 0, the candidate geometry at the refinement's finite-difference step of
 /// 0.15 mm, 48 pixels across each of four views. `signal_*` is the change of the whitened residual
 /// between the base fit and the cold fit of the candidate (what a Jacobian column is made of),
@@ -299,10 +300,10 @@ fn difference(a: &[Option<[f64; 3]>], b: &[Option<[f64; 3]>]) -> (f64, f64) {
 /// harmless to the Jacobian only where the noise is far below the signal. Estimated run time in
 /// a release build: about a minute.
 #[test]
-#[ignore = "timing tool: measures a refinement evaluation's fit from the seeds against the base fit's solution (CN-5); run with --release -- --ignored --nocapture"]
+#[ignore = "timing tool: measures a refinement evaluation's fit from the seeds against the base fit's solution; run with --release -- --ignored --nocapture"]
 fn timing_refine_fit_warm_start() {
     println!(
-        "# CN-5: cold_fit_ms = fit_model of the candidate geometry from the seeds, warm_fit_ms = \
+        "# refine_fit: cold_fit_ms = fit_model of the candidate geometry from the seeds, warm_fit_ms = \
          the same fit started at the base geometry's solution, fit_records_ms = \
          fit_records_without_spread of the candidate (what one evaluation fits), cold_share = \
          cold_fit_ms / fit_records_ms; max_d_* = warm minus cold; signal_* = whitened residual \
@@ -346,8 +347,8 @@ fn timing_refine_fit_warm_start() {
     let u_warm = residuals(&cand_problem, &model, &w.x);
     let (signal_max, signal_rms) = difference(&u_cold, &u_base);
     let (noise_max, noise_rms) = difference(&u_warm, &u_cold);
-    Measure::new("CN-5")
-        .with("case", "bicolour_candidate")
+    Measure::new("refine_fit")
+        .with("case", "bicolor_candidate")
         .with("px", scene.working_px)
         .with("views", cand_problem.view_count())
         .with("pixels", cand_problem.used_pixels())

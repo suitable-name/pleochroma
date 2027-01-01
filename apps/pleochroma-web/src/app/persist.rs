@@ -3,7 +3,10 @@
 //! Where things live (`crate::storage` holds the mechanics):
 //! - [`SETTINGS_KEY`] (`pleochroma.settings.v1`, `localStorage`, JSON): a
 //!   [`SessionPayload`] (`pleochroma_web_core::settings`, where its format is tested) --
-//!   the render settings, shared by every tab. The guide's state (`editor::guide`) uses
+//!   the render settings, the Preferences dialog's choices and the Faceting Machine
+//!   preference, shared by every tab. While a design's own lighting shows, the stored
+//!   render settings keep the app's normal lighting
+//!   (`render::design_lighting::normal_payload_settings`). The guide's state (`editor::guide`) uses
 //!   the same small-key API ([`read`] / [`write`] / [`discard`]). A value found only in
 //!   `sessionStorage` is moved to `localStorage` on first read; with `localStorage`
 //!   blocked, the keys stay in `sessionStorage`.
@@ -21,8 +24,8 @@
 //! - `IndexedDB` (`storage::idb`, record `designs/current`): the same design file, always
 //!   with its attachments, plus a meta record, written [`IDB_DEBOUNCE`] after the last
 //!   change. At start-up, when `sessionStorage` holds no design, this one is restored
-//!   (toast "Restored your last design"); a record that is not a valid design file is
-//!   ignored with a console warning.
+//!   (toast "Restored your last design", with the loader's notes on the record when it has
+//!   any); a record that is not a valid design file is ignored with a console warning.
 //!
 //! Every change calls [`schedule_save`], which writes `sessionStorage` after
 //! [`PERSIST_DEBOUNCE`] of quiet and `IndexedDB` after [`IDB_DEBOUNCE`]. Start-up
@@ -37,16 +40,20 @@ use super::{
     Ctx,
     diagnostics::{console_note, console_warn},
     push::{MessageKind, push_all, show_message},
-    settings::{RenderSettings, SessionPayload},
+    settings::{RenderSettings, SessionPayload, WebPreferences},
     solve::auto_solve,
     state::{DesignSource, DesignState, WebApp},
 };
-use crate::storage::{self, idb};
+use crate::{
+    platform,
+    storage::{self, LocalFuture, idb},
+};
+use pleochroma::optics::raytracer::surface::FacetingMachine;
 use pleochroma_cut_core::native::{
-    AttachmentBlob, DesignExtras, design_from_str, design_to_string,
+    AttachmentBlob, DesignExtras, design_from_str, design_to_string_remembering, load_notes_suffix,
 };
 use pleochroma_formats::native::design::{FileKind, detect_kind};
-use pleochroma_web_core::{settings::CURRENT_SETTINGS_VERSION, tab_state::TabState};
+use pleochroma_web_core::{document_material::file_material, tab_state::TabState};
 use slint::{Timer, TimerMode};
 use std::time::Duration;
 
@@ -93,8 +100,10 @@ pub fn discard(key: &str, why: &str) {
 
 /// The stored session payload after its one-time migrations
 /// (`SessionPayload::migrated`: a record from before settings version 1 gets GPU rendering
-/// switched on, once; the next save writes the version, so a later "off" stays off), or the
-/// defaults (GPU rendering on) when nothing is stored or it is corrupt.
+/// switched on, one from before version 2 gets a camera pitch at the old drag stop as
+/// table-up or table-down, each once; the next save writes the version, so a later "off" or
+/// a later pitch stays), or the defaults (GPU rendering on) when nothing is stored or it is
+/// corrupt.
 fn restore_payload() -> SessionPayload {
     let Some(text) = read(SETTINGS_KEY) else {
         return SessionPayload::default().migrated();
@@ -137,16 +146,32 @@ pub fn restore_auto_solve_budget() -> u32 {
     restore_payload().auto_solve_budget()
 }
 
+/// The stored Preferences dialog choices, or the defaults.
+#[must_use]
+pub fn restore_preferences() -> WebPreferences {
+    restore_payload().preferences
+}
+
+/// The stored Faceting Machine preference, rebuilt through the editor's rules on load, or the
+/// plain machine.
+#[must_use]
+pub fn restore_faceting_machine() -> FacetingMachine {
+    restore_payload().faceting_machine.to_machine()
+}
+
 /// Installs `design` as the current one, marking it unsaved when it had unsaved changes.
 fn install_restored(ctx: &Ctx, design: DesignState, unsaved: bool) {
-    let mut app = ctx.state.borrow_mut();
-    app.replace_design(design);
-    if unsaved && let Some(design) = app.design.as_mut() {
-        // `replace_design` marks the replacement saved; a design that had unsaved
-        // changes before the reload still has them. Generations only grow, so
-        // `u64::MAX` reads as "never saved" until the next save.
-        design.session.saved_generation = u64::MAX;
+    {
+        let mut app = ctx.state.borrow_mut();
+        app.replace_design(design);
+        if unsaved && let Some(design) = app.design.as_mut() {
+            // `replace_design` marks the replacement saved; a design that had unsaved
+            // changes before the reload still has them, until the next save.
+            design.session.mark_unsaved_without_edit();
+        }
     }
+    // Apply the lighting the library remembers for the restored design.
+    crate::render::design_lighting::design_opened(ctx);
 }
 
 /// Restores the stored design, if any, into `ctx.state`.
@@ -162,7 +187,7 @@ pub fn restore_design(ctx: &Ctx) {
         return;
     }
     let ctx = ctx.clone();
-    wasm_bindgen_futures::spawn_local(async move { restore_from_idb(&ctx).await });
+    platform::spawn_local(async move { restore_from_idb(&ctx).await });
 }
 
 /// Restores the `sessionStorage` design `text`; `false` when it did not parse (and was
@@ -170,7 +195,9 @@ pub fn restore_design(ctx: &Ctx) {
 fn restore_from_session(ctx: &Ctx, text: &str) -> bool {
     let tab = restore_tab_state();
     match restored_design(ctx, text, tab.design_name.clone()) {
-        Ok(design) => {
+        // The tab wrote this text itself and its open message named the notes: the reload
+        // is silent.
+        Ok((design, _notes)) => {
             install_restored(ctx, design, tab.design_unsaved);
             console_note("restored the design from this tab's session");
             if storage::session::get(ATTACHMENTS_DROPPED_KEY).is_some() {
@@ -197,66 +224,76 @@ fn restore_from_session(ctx: &Ctx, text: &str) -> bool {
 /// Restores the `IndexedDB` autosave into an app that has no design yet, then refreshes
 /// everything. A missing record, an unavailable `IndexedDB` and a record that is not a
 /// valid design file all leave the app untouched (the last two with a console warning).
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-async fn restore_from_idb(ctx: &Ctx) {
-    let stored = match idb::load_design().await {
-        Ok(Some(stored)) => stored,
-        Ok(None) => return,
-        Err(e) => {
-            console_warn(&format!("could not read the autosaved design: {e}"));
+fn restore_from_idb(ctx: &Ctx) -> LocalFuture<'_, ()> {
+    Box::pin(async move {
+        let stored = match idb::load_design().await {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return,
+            Err(e) => {
+                console_warn(&format!("could not read the autosaved design: {e}"));
+                return;
+            }
+        };
+        let Ok(text) = String::from_utf8(stored.bytes) else {
+            console_warn("ignoring the autosaved design (not UTF-8 text)");
+            return;
+        };
+        if detect_kind(text.as_bytes()) != FileKind::Design {
+            console_warn("ignoring the autosaved design (not a design file)");
             return;
         }
-    };
-    let Ok(text) = String::from_utf8(stored.bytes) else {
-        console_warn("ignoring the autosaved design (not UTF-8 text)");
-        return;
-    };
-    if detect_kind(text.as_bytes()) != FileKind::Design {
-        console_warn("ignoring the autosaved design (not a design file)");
-        return;
-    }
-    let (name, unsaved) = stored.meta.map_or_else(
-        || {
-            let tab = restore_tab_state();
-            (tab.design_name, tab.design_unsaved)
-        },
-        |meta| (meta.design_name, meta.unsaved),
-    );
-    // Nothing awaits from here to the end: the check and the install are one step, so a
-    // design the user opened while the read was pending is never replaced.
-    if ctx.state.borrow().design.is_some() {
-        return;
-    }
-    match restored_design(ctx, &text, name) {
-        Ok(design) => install_restored(ctx, design, unsaved),
-        Err(e) => {
-            console_warn(&format!("ignoring the autosaved design ({e})"));
+        let (name, unsaved) = stored.meta.map_or_else(
+            || {
+                let tab = restore_tab_state();
+                (tab.design_name, tab.design_unsaved)
+            },
+            |meta| (meta.design_name, meta.unsaved),
+        );
+        // Nothing awaits from here to the end: the check and the install are one step, so a
+        // design the user opened while the read was pending is never replaced.
+        if ctx.state.borrow().design.is_some() {
             return;
         }
-    }
-    if let Some(ui) = ctx.ui.upgrade() {
-        push_all(&ui, &ctx.state.borrow());
-    }
-    crate::editor::guide::check_progress(ctx);
-    auto_solve(ctx);
-    show_message(ctx, MessageKind::Info, "Restored your last design");
+        let notes = match restored_design(ctx, &text, name) {
+            Ok((design, notes)) => {
+                install_restored(ctx, design, unsaved);
+                notes
+            }
+            Err(e) => {
+                console_warn(&format!("ignoring the autosaved design ({e})"));
+                return;
+            }
+        };
+        if let Some(ui) = ctx.ui.upgrade() {
+            push_all(&ui, &ctx.state.borrow());
+        }
+        crate::editor::guide::check_progress(ctx);
+        auto_solve(ctx);
+        if notes.is_empty() {
+            show_message(ctx, MessageKind::Info, "Restored your last design");
+        } else {
+            let text = format!("Restored your last design.{notes}");
+            show_message(ctx, MessageKind::Warning, &text);
+        }
+    })
 }
 
-/// The design stored under [`DESIGN_KEY`]: a design file, the text this build writes.
+/// The design stored under [`DESIGN_KEY`] (a design file, the text this build writes) and the
+/// loader's notes on it as [`load_notes_suffix`] words them.
 fn restored_design(
     ctx: &Ctx,
     text: &str,
     design_name: Option<String>,
-) -> Result<DesignState, String> {
-    let mut app = ctx.state.borrow_mut();
+) -> Result<(DesignState, String), String> {
+    let app = ctx.state.borrow();
     let loaded = design_from_str(text).map_err(|e| e.to_string())?;
-    let (design, _notes, _attention) = crate::io::load::design_from_design_file(
-        &mut app,
-        loaded,
-        design_name,
-        DesignSource::Restored,
-    );
-    Ok(design)
+    let file_notes = load_notes_suffix(&loaded.load_notes);
+    let (design, _notes, _attention) =
+        crate::io::load::design_from_design_file(&app, loaded, design_name, DesignSource::Restored);
+    let design = design.with_design_uuid(None, || {
+        pleochroma_web_core::design_meta::uuid_v4_from_bytes(crate::platform::random_bytes())
+    });
+    Ok((design, file_notes))
 }
 
 /// Writes both keys now. Storage failures (quota, privacy mode) are console notes,
@@ -275,13 +312,26 @@ fn save_now(app: &WebApp) {
         }
         Err(e) => console_warn(&format!("could not serialize the tab state: {e}")),
     }
+    // While a job's view shows, the person's own values are stored, not the job's.
+    let own = app
+        .job_view
+        .as_ref()
+        .map(|view| view.own_settings(&app.settings));
     let payload = SessionPayload {
-        render: app.settings.clone(),
+        // While a design's own lighting shows, the stored settings keep the normal lighting.
+        render: pleochroma_web_core::design_lighting::normal_payload_settings(
+            own.as_ref().unwrap_or(&app.settings),
+            crate::render::design_lighting::normal_lighting().as_ref(),
+        ),
         design_name: None,
         design_unsaved: false,
         auto_solve_budget_ms: app.auto_solve_budget_ms,
-        // The migrations ran when the payload was restored; the version records that.
-        settings_version: CURRENT_SETTINGS_VERSION,
+        // The migrations ran when the payload was restored; the version records that. A
+        // record of a newer build keeps its version, so that build does not migrate it
+        // a second time.
+        settings_version: restore_payload().settings_version,
+        preferences: app.preferences.clone(),
+        faceting_machine: app.faceting_machine.into(),
     };
     match payload.to_json() {
         Ok(json) => write(SETTINGS_KEY, &json),
@@ -292,7 +342,7 @@ fn save_now(app: &WebApp) {
         storage::session::remove(ATTACHMENTS_DROPPED_KEY);
         return;
     };
-    store_design(design);
+    store_design(app, design);
 }
 
 /// Writes the current design to `IndexedDB` in the background (the text is built now, on
@@ -303,7 +353,7 @@ fn save_idb(app: &WebApp) {
     let Some(design) = &app.design else {
         return;
     };
-    let text = match design_text(design, true) {
+    let text = match design_text(app, design, true) {
         Ok(text) => text,
         Err(e) => {
             console_warn(&format!("could not serialize the design: {e}"));
@@ -317,12 +367,12 @@ fn save_idb(app: &WebApp) {
     };
     let meta = idb::DesignMeta {
         title,
-        saved_at_ms: js_sys::Date::now(),
+        saved_at_ms: platform::epoch_ms(),
         generation: design.session.current_generation(),
         design_name: design.asc_filename.clone(),
         unsaved: design.session.is_dirty(),
     };
-    wasm_bindgen_futures::spawn_local(async move {
+    platform::spawn_local(async move {
         if let Err(e) = idb::save_design(text.as_bytes(), &meta).await {
             console_warn(&format!("could not autosave the design to IndexedDB: {e}"));
         }
@@ -330,22 +380,33 @@ fn save_idb(app: &WebApp) {
 }
 
 /// The design as the text stored under [`DESIGN_KEY`], with or without its attachments.
-fn design_text(design: &DesignState, with_attachments: bool) -> Result<String, String> {
-    let history = design.session.history.description_log().to_vec();
+fn design_text(
+    app: &WebApp,
+    design: &DesignState,
+    with_attachments: bool,
+) -> Result<String, String> {
+    let file = file_material(
+        &design.session.design,
+        design.embedded(),
+        &app.custom_records,
+    )?;
+    let history = design.session.history().description_log().to_vec();
     let attachments: &[AttachmentBlob] = if with_attachments {
         &design.attachments
     } else {
         &[]
     };
-    design_to_string(
-        &design.session.design,
-        design.printed_proportions.as_ref(),
+    design_to_string_remembering(
+        &file.design,
+        design.session.printed_proportions().as_ref(),
         &DesignExtras {
-            custom_material: design.custom_snapshot(),
+            custom_material: file.snapshot.as_ref(),
             history_entries: &history,
             metadata: Some(&design.metadata),
             attachments,
         },
+        false,
+        &design.compat_color,
     )
     .map_err(|e| e.to_string())
 }
@@ -356,8 +417,8 @@ fn design_text(design: &DesignState, with_attachments: bool) -> Result<String, S
 /// metadata stays). That drop is recorded under [`ATTACHMENTS_DROPPED_KEY`] so a restore
 /// can say so; the attachments are still in the opened file, and `IndexedDB` ([`save_idb`])
 /// keeps them regardless.
-fn store_design(design: &DesignState) {
-    let full = match design_text(design, true) {
+fn store_design(app: &WebApp, design: &DesignState) {
+    let full = match design_text(app, design, true) {
         Ok(text) => text,
         Err(e) => {
             console_warn(&format!("could not serialize the design: {e}"));
@@ -373,7 +434,7 @@ fn store_design(design: &DesignState) {
         return;
     }
     let stored =
-        design_text(design, false).is_ok_and(|text| storage::session::set(DESIGN_KEY, &text));
+        design_text(app, design, false).is_ok_and(|text| storage::session::set(DESIGN_KEY, &text));
     if stored {
         storage::session::set(ATTACHMENTS_DROPPED_KEY, "1");
         console_warn("stored the design in sessionStorage without its attachments (too large)");
@@ -386,6 +447,8 @@ fn store_design(design: &DesignState) {
 /// quiet, and the `IndexedDB` autosave after [`IDB_DEBOUNCE`] (restarting the same timers
 /// on every call, so a burst of changes writes once).
 pub fn schedule_save(ctx: &Ctx) {
+    // An edit of the design ends a job's view.
+    crate::render::job_view::follow_design(ctx);
     let state = ctx.state.clone();
     ctx.timers
         .persist

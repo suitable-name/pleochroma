@@ -4,13 +4,10 @@ use super::*;
 use crate::{display::MAX_EXPORT_COLOR_SPACE_INDEX, scene::OwnedScene};
 use pleochroma::{
     geometry::cuts::StandardGemCuts,
-    render_setup::{
-        MaterialOverrides, apply_material_overrides, measure_model_width,
-        resolve_material_with_override,
-    },
+    render_setup::{MaterialOverrides, apply_material_overrides, find_material, measure_model_width},
 };
 use pleochroma_cut_core::MaterialSelection;
-use pleochroma_editor::material_lookup::{EditorMaterialLookup, traced_gem_material};
+use pleochroma_editor::material_lookup::{EditorMaterialLookup, resolve_stone_material};
 
 /// A payload with only the first web build's keys (no link, denoise, HDR or auto-solve fields).
 const FIRST_BUILD_PAYLOAD: &str = r#"{"render":{"material":"Sapphire","lighting":"Light tent + black cards","exposure":1.25,"light_yaw_deg":30.0,"light_pitch_deg":60.0,"backdrop_index":2,"max_bounces":16,"target_spp":512,"camera_yaw":0.7,"camera_pitch":0.3,"camera_distance":3.0,"view_tab":1},"design_name":"round.asc","design_unsaved":true}"#;
@@ -34,9 +31,9 @@ fn a_first_build_payload_still_loads_with_the_same_values() {
     assert!(payload.design_unsaved);
     // Fields the first build did not write take the desktop defaults.
     let defaults = RenderSettings::default();
-    assert!(r.link_material && r.denoise && r.use_hdr);
+    assert!(r.link_material && r.denoise && r.light.use_hdr);
     // GPU rendering is on by default.
-    assert!(!r.frosted_girdle && !r.c_axis_override && r.gpu_enabled);
+    assert!(!r.axis.c_axis_override && r.gpu_enabled);
     assert_eq!(r.export, defaults.export);
     // Sanitising changes nothing that was in range.
     assert_eq!(&r.clone().sanitized(), r);
@@ -65,7 +62,8 @@ fn empty_partial_and_out_of_range_payloads_are_repaired() {
     assert!(SessionPayload::from_json("not json").is_err());
     let wild = SessionPayload::from_json(
         r#"{"render":{"exposure":99.0,"max_bounces":1,"target_spp":100000,"lighting":"nope",
-            "backdrop_index":9,"head_shadow_deg":80.0,"inclusion_sigma_s":-1.0,"edge_rounding_radius":1.0,
+            "backdrop_index":9,"head_shadow_deg":80.0,"frosted_girdle":true,"inclusion_position":0.5,
+            "inclusion_sigma_s":-1.0,"edge_rounding_radius":1.0,
             "stone_width_mm":50.0,"c_axis_tilt_deg":400.0,"view_tab":7,
             "export":{"long_edge":99999,"spp":1,"color_space":5}}}"#,
     )
@@ -79,8 +77,19 @@ fn empty_partial_and_out_of_range_payloads_are_repaired() {
     assert_eq!(wild.backdrop_index, Backdrop::from_index(9).index());
     assert_eq!(wild.backdrop_index, Backdrop::White.index());
     assert_eq!(wild.head_shadow_deg, HEAD_SHADOW_RANGE.1);
-    assert_eq!(wild.inclusion_sigma_s, 0.0);
-    assert_eq!(wild.edge_rounding_radius, EDGE_ROUNDING_RANGE.1);
+    // The stone effects are the design's now: the old per-browser keys load without error
+    // and are ignored, and a stored payload keeps no copy of them.
+    let written = serde_json::to_value(&wild).expect("json");
+    for gone in [
+        "frosted_girdle",
+        "inclusion_sigma_s",
+        "edge_rounding_radius",
+    ] {
+        assert!(
+            written.get(gone).is_none(),
+            "RenderSettings still stores {gone:?}"
+        );
+    }
     assert_eq!(wild.stone_width_mm, STONE_WIDTH_RANGE.1);
     assert_eq!(wild.c_axis_tilt_deg, 90.0);
     assert_eq!(wild.view_tab, 2);
@@ -236,23 +245,26 @@ fn a_linked_scene_matches_the_desktop_render_context() {
         light_pitch_deg: 89.9,
         backdrop_index: Backdrop::White.index(),
         max_bounces: 9,
-        frosted_girdle: true,
-        c_axis_override: true,
+        axis: AxisSwitches {
+            c_axis_override: true,
+            ..AxisSwitches::default()
+        },
         c_axis_tilt_deg: 30.0,
         c_axis_azimuth_deg: 45.0,
-        inclusion_sigma_s: 0.4,
-        edge_rounding_radius: 0.01,
         stone_width_mm: 3.0,
         ..RenderSettings::default()
     };
-    // The linked design's own axis is the one traced (the per-user 30/45 above is ignored
-    // while linked; here the design holds the same angles, so the desktop comparison below
-    // still reads the same vector).
+    // The linked design's own axis and stone effects are the ones traced and drawn (the
+    // per-user 30/45 above is ignored while linked; here the design holds the same angles, so
+    // the desktop comparison below still reads the same vector).
     let mut design = linked_design();
     design.render_effects = StoneRenderEffects {
         c_axis_override_enabled: true,
         c_axis_tilt_deg: 30.0,
         c_axis_azimuth_deg: 45.0,
+        inclusion_sigma_s: 0.4,
+        girdle_frosted: true,
+        edge_rounding_radius: 0.01,
         ..StoneRenderEffects::default()
     };
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -268,6 +280,7 @@ fn a_linked_scene_matches_the_desktop_render_context() {
             planes: &planes,
             material: &material,
             custom_materials: &[],
+            library: &[],
             width: 10,
             height: 7,
             hdr_id: None,
@@ -303,24 +316,101 @@ fn a_linked_scene_matches_the_desktop_render_context() {
 
     // The desktop's material: `sync_viewport_material_link`'s override, then
     // `resolve_material_and_quality` and `apply_material_overrides`.
-    let material_override = traced_gem_material(
-        "Sapphire",
-        &design.material,
-        &EditorMaterialLookup::new(&[]),
-    );
+    let named = pleochroma_cut_core::MaterialSelection {
+        name: Some("Sapphire".to_owned()),
+        ..design.material
+    };
+    let material_override =
+        resolve_stone_material(&named, f64::NAN, &EditorMaterialLookup::new(&[]))
+            .ok()
+            .map(|material| material.rendered(f64::from(overrides.stone_width_mm)));
     let desktop_material = apply_material_overrides(
-        resolve_material_with_override(
-            &GemMaterial::all_materials(),
-            &[],
-            material_override.as_ref(),
-            "Sapphire",
-        )
-        .expect("resolves"),
+        material_override
+            .or_else(|| find_material(&[], "Sapphire").cloned())
+            .expect("resolves"),
         &overrides,
         measure_model_width(&planes),
     );
     let scene = OwnedScene::build(&spec, None).expect("builds");
     assert_eq!(scene.material(), &desktop_material);
+}
+
+/// The design's stone effects reach the scene through `render_material`, linked or not.
+///
+/// A design with haze, edge rounding and a frosted girdle gives the scene those overrides
+/// and `FinishSpec::FrostedGirdle` with `link_material` true and false; without a design
+/// everything is off.
+#[test]
+fn the_design_effects_reach_the_scene_linked_or_not() {
+    let effects = StoneRenderEffects {
+        inclusion_sigma_s: 0.4,
+        edge_rounding_radius: 0.01,
+        girdle_frosted: true,
+        ..StoneRenderEffects::default()
+    };
+    let mut design = linked_design();
+    design.render_effects = effects;
+    let planes = StandardGemCuts::standard_round_brilliant();
+    for link_material in [true, false] {
+        let settings = RenderSettings {
+            link_material,
+            ..RenderSettings::default()
+        };
+        let material = render_material(&settings, Some(&design), &[]).expect("resolves");
+        assert_eq!(material.design_effects, Some(effects));
+        let spec = scene_spec(
+            &settings,
+            &SceneInputs {
+                planes: &planes,
+                material: &material,
+                custom_materials: &[],
+                library: &[],
+                width: 10,
+                height: 7,
+                hdr_id: None,
+            },
+        );
+        assert_eq!(
+            spec.material.overrides.inclusion_sigma_s.to_bits(),
+            0.4_f32.to_bits(),
+            "haze, linked {link_material}"
+        );
+        assert_eq!(
+            spec.material.overrides.edge_rounding_radius.to_bits(),
+            0.01_f32.to_bits(),
+            "edge rounding, linked {link_material}"
+        );
+        assert_eq!(
+            spec.finishes,
+            FinishSpec::FrostedGirdle,
+            "frosted girdle, linked {link_material}"
+        );
+    }
+    // Without a design the effects are off, even while the settings ask to link.
+    let settings = RenderSettings::default();
+    let material = render_material(&settings, None, &[]).expect("resolves");
+    assert_eq!(material.design_effects, None);
+    let spec = scene_spec(
+        &settings,
+        &SceneInputs {
+            planes: &planes,
+            material: &material,
+            custom_materials: &[],
+            library: &[],
+            width: 10,
+            height: 7,
+            hdr_id: None,
+        },
+    );
+    assert_eq!(
+        spec.material.overrides.inclusion_sigma_s.to_bits(),
+        0.0_f32.to_bits()
+    );
+    assert_eq!(
+        spec.material.overrides.edge_rounding_radius.to_bits(),
+        0.0_f32.to_bits()
+    );
+    assert_eq!(spec.finishes, FinishSpec::AllPolished);
 }
 
 #[test]
@@ -336,8 +426,10 @@ fn unlinked_uses_the_header_material_and_the_stone_width_control() {
         material,
         RenderMaterial {
             name: "Spinel".to_string(),
+            typed_index: None,
             linked_design: None,
             linked_effects: None,
+            design_effects: Some(linked_design().render_effects),
             stone_width_mm: 4.0,
         }
     );
@@ -350,7 +442,177 @@ fn unlinked_uses_the_header_material_and_the_stone_width_control() {
     // A linked design naming a material nobody has is refused, not substituted.
     let mut design = linked_design();
     design.material.name = Some("Unobtainium".to_string());
-    assert!(render_material(&linked, Some(&design), &[]).is_err());
+    let reason = render_material(&linked, Some(&design), &[]).expect_err("refused");
+    assert!(
+        reason.contains("Unobtainium") && reason.contains("not in the library"),
+        "{reason}"
+    );
+}
+
+/// finding: a linked design that names no material is rendered as the built-in its refractive
+/// index matches, or refused with the catalog's sentence; a typed index alone keeps its flat
+/// index as the scene material.
+#[test]
+fn a_linked_nameless_design_resolves_by_index_or_is_refused() {
+    let linked = RenderSettings::default();
+    let mut design = linked_design();
+    design.material = MaterialSelection::default();
+    design.meta.refractive_index = 2.417;
+    let guessed = render_material(&linked, Some(&design), &[]).expect("guessed");
+    assert_eq!(guessed.name, "Diamond");
+    assert_eq!(guessed.typed_index, None);
+
+    design.meta.refractive_index = 1.2;
+    let reason = render_material(&linked, Some(&design), &[]).expect_err("no match");
+    assert!(reason.contains("matches no listed material"), "{reason}");
+
+    design.material.refractive_index_override = Some(1.6);
+    let typed = render_material(&linked, Some(&design), &[]).expect("typed");
+    let flat = crate::scene::linked_override(
+        &typed.name,
+        &design.material,
+        &[],
+        f64::from(typed.stone_width_mm),
+    )
+    .expect("the typed index stands in for the unlisted name");
+    assert!((flat.dispersion.n_d() - 1.6).abs() < 1e-6);
+}
+
+const TYPED_RI_TITLE: &str = "Custom RI 1.7600";
+
+fn namesake_physics_color() -> crate::custom_material_store::StoredCustomMaterial {
+    use crate::custom_material_store::{STORED_CUSTOM_MATERIAL_VERSION, StoredCustomMaterial};
+    use pleochroma::optics::chromophore::{
+        ChromophoreCatalogue, ColorRecipe, ResolvedBands, resolve,
+    };
+    use pleochroma_cut_core::material::ColorMode;
+    use pleochroma_editor::material_editor::LibraryMaterialRecord;
+
+    let catalogue = ChromophoreCatalogue::global();
+    let mut recipe = ColorRecipe::new("corundum", catalogue.data_version);
+    recipe.set_amount("Cr", 0.5);
+    let (tensor, _) = resolve(&recipe, catalogue).expect("a ruby recipe");
+    recipe.resolved_bands = ResolvedBands::from_tensor(&tensor);
+    let json = ColorMode::physics(recipe, [0.0; 3])
+        .try_to_json()
+        .expect("the recipe serialises");
+    StoredCustomMaterial {
+        version: STORED_CUSTOM_MATERIAL_VERSION,
+        record: LibraryMaterialRecord {
+            name: TYPED_RI_TITLE.to_owned(),
+            color_recipe_json: Some(json),
+            ..LibraryMaterialRecord::default()
+        },
+        pattern_json: None,
+        zoning_json: None,
+        zoning_relative: false,
+        updated_ms: 0.0,
+    }
+}
+
+fn namesake_materials() -> [GemMaterial; 4] {
+    use glam::Vec3;
+    use pleochroma::optics::inclusions::{CrystalDir, CrystalFrame, Family, FamilyKind};
+
+    let custom = |name| GemMaterial::new_custom(name, 1.9, 0.014, 0.0, [0.0; 3]);
+    let silk = CrystalFrame::new(Vec3::Y, None).resolve(&[Family {
+        kind: FamilyKind::Needle,
+        dir: CrystalDir::AlongC,
+        sigma: 0.2,
+        p: 2,
+        lobe: 0.05,
+        rho: 0.0,
+    }]);
+    let mut zoned = GemMaterial::ametrine().with_inclusions(silk);
+    zoned.name = "My zoned gem".to_owned();
+    [
+        custom(TYPED_RI_TITLE).with_inclusions(silk),
+        custom("My plain gem"),
+        custom("custom ri 1.7600"),
+        zoned,
+    ]
+}
+
+#[test]
+fn a_linked_typed_index_bypasses_library_aliases_in_the_worker_scene() {
+    use crate::scene::{MaterialSpec, resolve_scene_material};
+    use pleochroma::optics::dispersion::DispersionModel;
+
+    let mut design = linked_design();
+    design.material = MaterialSelection {
+        refractive_index_override: Some(1.76),
+        ..MaterialSelection::default()
+    };
+    let settings = RenderSettings::default();
+    let customs = namesake_materials();
+    let library = [namesake_physics_color()];
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let scene = |settings: &RenderSettings, material: &RenderMaterial| {
+        scene_spec(
+            settings,
+            &SceneInputs {
+                planes: &planes,
+                material,
+                custom_materials: &customs,
+                library: &library,
+                width: 8,
+                height: 8,
+                hdr_id: None,
+            },
+        )
+        .material
+    };
+
+    let typed = render_material(&settings, Some(&design), &customs).expect("typed");
+    assert_eq!(typed.name, TYPED_RI_TITLE);
+    assert_eq!(typed.typed_index.map(f64::to_bits), Some(1.76_f64.to_bits()));
+    let encoded = postcard::to_allocvec(&scene(&settings, &typed)).expect("encode material");
+    let received: MaterialSpec = postcard::from_bytes(&encoded).expect("decode material");
+    assert_eq!(
+        received
+            .custom_materials
+            .iter()
+            .map(|gem| gem.name.as_str())
+            .collect::<Vec<_>>(),
+        ["My plain gem", "My zoned gem"]
+    );
+    let [None, Some(_)] = received.custom_material_inclusions.as_slice() else {
+        panic!("only the retained zoned gem carries inclusions");
+    };
+    assert_eq!(received.custom_material_zoning, [None, customs[3].zoning.clone()]);
+    assert!(received.physics_color.is_empty());
+    let resolved = resolve_scene_material(&received, &planes).expect("trace the typed index");
+    assert_eq!(
+        resolved.dispersion,
+        DispersionModel::Cauchy {
+            a: 1.76,
+            b: 0.0,
+            c: 0.0,
+        }
+    );
+
+    design.material.name = Some(TYPED_RI_TITLE.to_owned());
+    let named = render_material(&settings, Some(&design), &customs).expect("catalog host");
+    assert_eq!(named.typed_index, None);
+    let named_scene = scene(&settings, &named);
+    assert_eq!(named_scene.custom_materials.len(), customs.len());
+    assert!(!named_scene.physics_color.is_empty());
+    let resolved_named = resolve_scene_material(&named_scene, &planes).expect("trace the host");
+    assert!((resolved_named.dispersion.n_d() - 1.76).abs() < 1e-6);
+    assert_ne!(resolved_named.dispersion, resolved.dispersion);
+
+    let own = RenderSettings {
+        material: TYPED_RI_TITLE.to_owned(),
+        link_material: false,
+        ..settings
+    };
+    let unlinked = render_material(&own, Some(&design), &customs).expect("own material");
+    assert_eq!(unlinked.typed_index, None);
+    let own_scene = scene(&own, &unlinked);
+    assert!(own_scene.linked_design.is_none());
+    assert!(!own_scene.physics_color.is_empty());
+    let resolved_own = resolve_scene_material(&own_scene, &planes).expect("own catalog entry");
+    assert_eq!(resolved_own.dispersion, customs[0].dispersion);
 }
 
 #[test]
@@ -382,10 +644,10 @@ fn the_option_lists_match_the_desktop() {
         .position(|n| n == "mid custom")
         .expect("listed");
     assert_ne!(at, mixed.len() - 1);
-    assert_eq!(lighting_options()[0], LightingPreset::LightTent.label());
-    assert_eq!(lighting_options()[1], LightingPreset::IsoHemisphere.label());
-    assert_eq!(lighting_options()[2], LightingPreset::WhiteTray.label());
-    assert_eq!(lighting_options()[5], LightingPreset::DaylightDome.label());
+    assert_eq!(lighting_options()[0], LightingPreset::LightTent.title());
+    assert_eq!(lighting_options()[1], LightingPreset::IsoHemisphere.title());
+    assert_eq!(lighting_options()[2], LightingPreset::WhiteTray.title());
+    assert_eq!(lighting_options()[5], LightingPreset::DaylightDome.title());
     assert_eq!(lighting_options().len(), 13, "no UV lamp is offered");
     let uv = RenderSettings {
         lighting: LightingPreset::UvLamp365.label().to_string(),
@@ -452,7 +714,7 @@ fn a_user_who_switched_it_off_after_the_migration_stays_off() {
         .migrated();
     payload.render.gpu_enabled = false;
     let stored = payload.to_json().expect("writes");
-    assert!(stored.contains("\"settings_version\":1"), "{stored}");
+    assert!(stored.contains("\"settings_version\":2"), "{stored}");
 
     // Every later load: parse, migrate. The off stays off, however many times it loads.
     let mut loaded = SessionPayload::from_json(&stored)
@@ -488,4 +750,50 @@ fn a_record_from_a_newer_build_keeps_its_version_and_its_value() {
     };
     let after = newer.clone().migrated();
     assert_eq!(after, newer);
+}
+
+#[test]
+fn a_payload_without_the_axis_toggle_loads_the_default() {
+    // A payload written before the Crystal Axis toggle existed loads the desktop preference's
+    // default: off.
+    let payload = SessionPayload::from_json(FIRST_BUILD_PAYLOAD).expect("parses");
+    assert!(!RenderSettings::default().axis.show_crystal_axis);
+    assert!(!payload.render.axis.show_crystal_axis);
+    // Sanitising keeps it, and a partial payload without the field is off too.
+    assert!(!payload.render.sanitized().axis.show_crystal_axis);
+    let partial =
+        SessionPayload::from_json(r#"{"render":{"material":"Sapphire"}}"#).expect("parses");
+    assert!(!partial.render.axis.show_crystal_axis);
+}
+
+#[test]
+fn the_axis_toggle_round_trips() {
+    let payload = SessionPayload {
+        render: RenderSettings {
+            axis: AxisSwitches {
+                show_crystal_axis: true,
+                ..AxisSwitches::default()
+            },
+            ..RenderSettings::default()
+        },
+        ..SessionPayload::default()
+    };
+    let json = payload.to_json().expect("writes");
+    assert!(json.contains("\"show_crystal_axis\":true"), "{json}");
+    let back = SessionPayload::from_json(&json).expect("parses");
+    assert!(back.render.axis.show_crystal_axis);
+    assert_eq!(back, payload);
+
+    let off = SessionPayload {
+        render: RenderSettings {
+            axis: AxisSwitches::default(),
+            ..RenderSettings::default()
+        },
+        ..SessionPayload::default()
+    };
+    let json = off.to_json().expect("writes");
+    assert!(json.contains("\"show_crystal_axis\":false"), "{json}");
+    let back = SessionPayload::from_json(&json).expect("parses");
+    assert!(!back.render.axis.show_crystal_axis);
+    assert_eq!(back, off);
 }

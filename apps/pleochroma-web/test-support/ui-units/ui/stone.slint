@@ -1,0 +1,28 @@
+// The units of the Stone tab.
+import { StoneColorTiles } from "../../../ui/editor/stone_color_tiles.slint";
+import { StoneTab } from "../../../ui/editor/stone_tab.slint";
+import { ColorPicker } from "../../../ui/components/color_picker.slint";
+
+export component WebStoneTabUnit inherits Window {
+    width: 420px; height: 1800px; default-font-family: "FixedTestFont";
+    StoneTab {
+        width: 100%;
+    }
+}
+
+export component WebColorPickerUnit inherits Window {
+    width: 300px; height: 260px; default-font-family: "FixedTestFont";
+    picker := ColorPicker {
+        width: 100%;
+        initial: #ff0000;
+    }
+    in-out property <float> sat <=> picker.sat;
+    in-out property <float> val <=> picker.val;
+}
+
+export component WebColorTilesUnit inherits Window {
+    width: 420px; height: 200px; default-font-family: "FixedTestFont";
+    StoneColorTiles {
+        width: 100%;
+    }
+}

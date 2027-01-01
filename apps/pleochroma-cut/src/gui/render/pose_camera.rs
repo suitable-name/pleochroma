@@ -64,6 +64,8 @@ pub fn solid_camera(ctx: &RenderContext) -> CameraPose {
 ///
 /// A camera looking straight down on the table of a stone that faces it (the Face the Camera
 /// pose) lands on the pole, where the yaw is `camera.yaw` and the roll carries the turn.
+///
+/// A `camera` that makes no camera (a non-finite angle) is returned unchanged.
 #[must_use]
 pub fn inverse_pose_camera(pose: StonePose, camera: CameraPose) -> CameraPose {
     if pose.is_identity() {
@@ -72,7 +74,12 @@ pub fn inverse_pose_camera(pose: StonePose, camera: CameraPose) -> CameraPose {
     // The rotation is orthonormal, so its transpose is its inverse.
     let to_model = pose.rotation().transpose();
     // The camera's own frame at unit distance, roll included, turned into the stone's frame.
-    let seen = Camera::new(camera.yaw, camera.pitch, 1.0, DEFAULT_FOV_DEG).with_roll(camera.roll);
+    // A pose that makes no camera is returned as it is: the drawing that builds a camera from it
+    // refuses it there.
+    let Ok(seen) = Camera::new(camera.yaw, camera.pitch, 1.0, DEFAULT_FOV_DEG) else {
+        return camera;
+    };
+    let seen = seen.with_roll(camera.roll);
     let eye = to_model * seen.origin;
     let right = to_model * seen.right;
     let horizontal = eye.x.hypot(eye.z);
@@ -84,7 +91,9 @@ pub fn inverse_pose_camera(pose: StonePose, camera: CameraPose) -> CameraPose {
     };
     // The unrolled camera of that eye; the roll is the angle that turns its right and up axes
     // onto the turned right axis (`Camera::with_roll` turns them clockwise by the roll).
-    let level = Camera::new(yaw, pitch, 1.0, DEFAULT_FOV_DEG);
+    let Ok(level) = Camera::new(yaw, pitch, 1.0, DEFAULT_FOV_DEG) else {
+        return camera;
+    };
     let roll = right.dot(level.up).atan2(right.dot(level.right));
     CameraPose {
         yaw,
@@ -152,6 +161,7 @@ mod tests {
 
     fn camera_of(pose: CameraPose) -> Camera {
         Camera::new(pose.yaw, pose.pitch, pose.distance, DEFAULT_FOV_DEG)
+            .expect("the test pose is a valid camera")
             .with_roll(pose.roll)
             .with_pan(pose.pan)
     }
@@ -237,6 +247,12 @@ mod tests {
             inverse_pose_camera(beyond.clamped(), camera)
         );
     }
+
+    // The camera
+    // choice is one function, `solid_camera(&RenderContext)`; the behaviour tests above pin what
+    // it returns for a posed stone, and `gui/editor/view/viewport/camera_paths_tests.rs` drives
+    // both Edit-tab paths (the camera redraw and the replan) with a posed stone and asserts the
+    // camera each draws with.
 
     #[test]
     fn the_identity_pose_leaves_the_camera_alone() {

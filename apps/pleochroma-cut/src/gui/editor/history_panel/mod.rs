@@ -2,7 +2,7 @@
 //! with a small picture of the design at each step, and a click to go back to it.
 //!
 //! The list, the pictures and the jump all work on the editor's own history (see
-//! `pleochroma_editor::EditorSession::history_entries`, `jump_to` and `history_snapshot`);
+//! `pleochroma_editor::EditorSession::history_entries_ref`, `jump_to` and `history_snapshot`);
 //! this module is the glue to the tab (`ui/components/editor_inspector/history_tab.slint`,
 //! state in `ui/models/history.slint`).
 //!
@@ -20,15 +20,20 @@
 //!
 //! A row asks `HistoryModel.thumbnail` for its picture, and only the rows in view exist (the
 //! list is virtualised), so only the pictures you can see are drawn. The callback answers
-//! from a cache ([`thumbs::ThumbCache`], keyed by [`thumbs::ThumbKey`]: design, step,
-//! revision, words, size) and, on a miss, queues the picture for the [`worker::Worker`]
+//! from a cache ([`thumbs::ThumbCache`], keyed by [`thumbs::ThumbKey`]: the design's id and
+//! the size) and, on a miss, queues the picture for the [`worker::Worker`]
 //! thread, which works out the design at that step on a copy, solves it and draws it with
 //! the flat solid raster. Nothing here ever waits for the thread: the timer collects finished
-//! pictures and bumps `HistoryModel.thumb_version` so the visible rows ask again.
+//! pictures and bumps `HistoryModel.thumb_version` so the visible rows ask again. A row without
+//! a picture says why ([`render::NoPicture`]). The thread starts with the first picture asked
+//! for; if the system refuses it, the row says so at once, and a later request or opening the
+//! tab again tries once more.
 //!
 //! # Jump
 //!
-//! A click calls `EditorSession::jump_to_mapped` and then the same refresh Undo and Redo end
+//! A row names a design, not a step number: a click goes to where that design stands now,
+//! and is refused only when the history no longer holds it (it was undone and a new change
+//! replaced it, or a nudge was merged into it). A click calls `EditorSession::jump_to_mapped` and then the same refresh Undo and Redo end
 //! in (`refresh_after_renumbering_move`: the selected row follows its tier, then a full
 //! re-solve, selection check, preview replan). Jumping is not itself a step, so every step
 //! stays where it is and the cutter can jump back; a new change after a jump back drops the
@@ -41,6 +46,7 @@ mod tests;
 mod thumbs;
 mod worker;
 
+use crate::gui::messages::MessageKind;
 use super::{
     callbacks::{HistoryMove, refresh_after_jump},
     state::EditorState,
@@ -51,9 +57,13 @@ use crate::{
     gui::{
         show_toast,
         solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
+        thread_start::refusal_sentence,
     },
 };
-use rows::{RowSpec, build_rows};
+use pleochroma_editor::HistoryDesignId;
+use render::NoPicture;
+pub(super) use render::{ThumbRenderer, draw_design};
+use rows::{RowView, build_rows};
 use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -61,11 +71,8 @@ use std::{
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
-use thumbs::{CACHE_CAPACITY, Lookup, ThumbCache, ThumbKey, edge_px, thumb_keys};
+use thumbs::{CACHE_CAPACITY, Lookup, ThumbCache, ThumbKey, edge_px};
 use worker::{Finished, Outcome, RenderSnapshot, Worker};
-
-/// `EditorModel.inspector_tab` of the History tab.
-const HISTORY_TAB: i32 = 4;
 
 /// How often the timer looks for a changed history and finished pictures.
 const TICK: Duration = Duration::from_millis(150);
@@ -95,43 +102,86 @@ impl Signature {
         Self {
             epoch: state.design_epoch.load(Ordering::Relaxed),
             generation: state.current_generation(),
-            undo: state.history.len_undo(),
-            redo: state.history.len_redo(),
+            undo: state.history().len_undo(),
+            redo: state.history().len_redo(),
             edge_px,
         }
     }
 }
 
+/// What stands in a row's picture box while its picture is being drawn.
+const DRAWING_TEXT: &str = "Drawing";
+
 /// The picture a row shows while there is none yet.
 fn waiting_thumb() -> HistoryThumb {
     HistoryThumb {
         picture: Image::default(),
-        state: 0,
+        waiting: true,
+        text: DRAWING_TEXT.into(),
     }
 }
 
-/// The Slint row for a [`RowSpec`].
-fn to_row_data(spec: &RowSpec) -> HistoryRowData {
-    HistoryRowData {
-        position: to_i32(spec.position),
-        title: spec.title.as_str().into(),
-        detail: spec.detail.as_str().into(),
-        current: spec.current,
-        undone: spec.undone,
-        start: spec.start,
+/// A finished picture.
+fn ready_thumb(picture: Image) -> HistoryThumb {
+    HistoryThumb {
+        picture,
+        waiting: false,
+        text: slint::SharedString::default(),
     }
+}
+
+/// The row of a picture there is none of, saying why.
+fn missing_thumb(why: NoPicture) -> HistoryThumb {
+    HistoryThumb {
+        picture: Image::default(),
+        waiting: false,
+        text: why.text().into(),
+    }
+}
+
+/// The edge a row's picture is drawn at, from the height it is shown at.
+fn picture_edge(ui: &MainWindow) -> u32 {
+    edge_px(
+        ui.global::<HistoryModel>().get_picture_height(),
+        ui.window().scale_factor(),
+    )
+}
+
+/// The Slint row for a [`RowView`]; the only place that makes the row's text.
+fn to_row_data(view: &RowView<'_>) -> HistoryRowData {
+    HistoryRowData {
+        position: to_i32(view.position),
+        title: view.title.into(),
+        detail: view.detail.text().into(),
+        current: view.current,
+        undone: view.detail.undone(),
+        start: view.detail.start(),
+    }
+}
+
+/// Whether the row in the list already shows `view`.
+///
+/// A step's second line follows from its number and its undone mark; only the "Start" row's
+/// sentence is compared.
+fn shows(row: &HistoryRowData, view: &RowView<'_>) -> bool {
+    row.position == to_i32(view.position)
+        && row.title.as_str() == view.title
+        && row.current == view.current
+        && row.undone == view.detail.undone()
+        && row.start == view.detail.start()
+        && (!view.detail.start() || row.detail.as_str() == view.detail.text())
 }
 
 /// Everything the tab keeps between ticks. UI thread only.
 struct Panel {
     /// The rows the list shows.
     model: Rc<VecModel<HistoryRowData>>,
-    /// The rows as last pushed, to update only the ones that differ.
-    shown: Vec<RowSpec>,
     /// What the rows were built from.
     signature: Option<Signature>,
-    /// The key of every row's picture, indexed by position.
-    keys: Vec<ThumbKey>,
+    /// The design of every row, indexed by position.
+    designs: Vec<HistoryDesignId>,
+    /// The picture edge in physical pixels the rows were built for.
+    edge_px: u32,
     cache: ThumbCache<Image>,
     worker: Worker,
     /// `HistoryModel.thumb_version`: bumped whenever pictures may have changed.
@@ -139,43 +189,81 @@ struct Panel {
     /// `HistoryModel.current_position` and `step_count`, as last built.
     current_position: usize,
     step_count: usize,
+    /// The design the history stood at when the rows were last built.
+    current_design: Option<HistoryDesignId>,
+    /// `HistoryModel.moves`: counts up whenever the design stands somewhere else.
+    moves: i32,
+    /// The last start of the picture thread was refused.
+    refused: bool,
 }
 
 impl Panel {
     fn new(model: Rc<VecModel<HistoryRowData>>) -> Self {
         Self {
             model,
-            shown: Vec::new(),
             signature: None,
-            keys: Vec::new(),
+            designs: Vec::new(),
+            edge_px: 0,
             cache: ThumbCache::new(CACHE_CAPACITY),
-            worker: Worker::spawn(),
+            worker: Worker::new(),
             version: 0,
             current_position: 0,
             step_count: 0,
+            current_design: None,
+            moves: 0,
+            refused: false,
         }
     }
 
     /// A row's picture: from the cache, or marked as being drawn and queued. Never waits.
     fn thumbnail(&mut self, position: i32) -> HistoryThumb {
-        let Some(key) = usize::try_from(position)
+        let Some(design) = usize::try_from(position)
             .ok()
-            .and_then(|position| self.keys.get(position))
-            .cloned()
+            .and_then(|position| self.design_at(position))
         else {
             return waiting_thumb();
         };
+        let key = ThumbKey {
+            design,
+            edge_px: self.edge_px,
+        };
         match self.cache.lookup(&key) {
-            Lookup::Ready(picture) => HistoryThumb { picture, state: 1 },
-            Lookup::Failed => HistoryThumb {
-                picture: Image::default(),
-                state: 2,
-            },
+            Lookup::Ready(picture) => ready_thumb(picture),
+            Lookup::Failed(why) => missing_thumb(why),
             Lookup::Waiting => waiting_thumb(),
-            Lookup::Requested => {
-                self.worker.request(key);
+            Lookup::Requested => self.request(key),
+        }
+    }
+
+    /// Queues the picture of `key` and gives what its row shows meanwhile.
+    fn request(&mut self, key: ThumbKey) -> HistoryThumb {
+        match self.worker.request(key.clone()) {
+            Ok(()) => {
+                if self.refused {
+                    self.cache.forget_unstarted();
+                    self.refused = false;
+                }
                 waiting_thumb()
             }
+            Err(error) => {
+                tracing::warn!(
+                    "{}",
+                    refusal_sentence("The history pictures could not be drawn", &error)
+                );
+                self.cache.store_failed(key, NoPicture::NotStarted);
+                self.refused = true;
+                missing_thumb(NoPicture::NotStarted)
+            }
+        }
+    }
+
+    /// Lets the rows ask again for the pictures that were never started. Does nothing
+    /// without a refusal.
+    fn retry_unstarted(&mut self) {
+        if self.refused {
+            self.cache.forget_unstarted();
+            self.refused = false;
+            self.bump_version();
         }
     }
 
@@ -191,7 +279,7 @@ impl Panel {
                 Outcome::Ready(pixels) => self
                     .cache
                     .store_ready(key, crate::bridge::pixel_buffer::rgba_image(pixels)),
-                Outcome::CannotDraw => self.cache.store_failed(key),
+                Outcome::None(why) => self.cache.store_failed(key, why),
                 Outcome::Stale => self.cache.forget_waiting(&key),
             }
         }
@@ -199,7 +287,7 @@ impl Panel {
         true
     }
 
-    /// Rebuilds the rows, the picture keys and the worker's snapshot when `state`'s history
+    /// Rebuilds the rows, their designs and the worker's snapshot when `state`'s history
     /// differs from what they were built from, or the picture size changed.
     ///
     /// Returns whether it did.
@@ -208,41 +296,77 @@ impl Panel {
         if self.signature == Some(signature) {
             return false;
         }
-        let entries = state.history_entries();
+        let entries = state.history_entries_ref();
         let position = state.history_position();
-        self.push_rows(build_rows(&entries, position));
-        self.keys = thumb_keys(signature.epoch, &entries, edge);
-        self.cache.retain_epoch(signature.epoch);
+        self.designs = state.history_identities();
+        self.edge_px = edge;
+        // A history that has dropped nothing has no revision at its base.
+        let start_moved = self
+            .designs
+            .first()
+            .is_some_and(|start| start.revision().is_some());
+        self.push_rows(&build_rows(&entries, position, start_moved));
+        if let Some(start) = self.designs.first() {
+            self.cache.retain_document(start);
+        }
         self.worker.set_snapshot(Arc::new(RenderSnapshot::new(
-            signature.epoch,
             edge,
             state.history_snapshot(),
         )));
         self.current_position = position;
         self.step_count = entries.len();
+        let current_design = Some(state.current_design_id());
+        if self.current_design != current_design {
+            self.current_design = current_design;
+            self.moves = self.moves.wrapping_add(1);
+        }
         self.signature = Some(signature);
         self.bump_version();
         true
     }
 
-    /// Makes the list show `specs`, touching only the rows that differ, so the list keeps
-    /// its scroll position and its row components.
-    fn push_rows(&mut self, specs: Vec<RowSpec>) {
-        for (index, spec) in specs.iter().enumerate() {
-            if self.shown.get(index) == Some(spec) {
-                continue;
-            }
-            let data = to_row_data(spec);
-            if index < self.model.row_count() {
-                self.model.set_row_data(index, data);
-            } else {
-                self.model.push(data);
+    /// Makes the list show `rows`, writing only the rows that differ, so the list keeps its
+    /// scroll position and its row components. Returns how many rows were written.
+    ///
+    /// The list is newest first, so the rows are compared from the bottom and a new step is
+    /// inserted at the top: the older rows keep their elements.
+    fn push_rows(&self, rows: &[RowView<'_>]) -> usize {
+        let have = self.model.row_count();
+        let same = (0..have.min(rows.len()))
+            .take_while(|&back| {
+                self.model
+                    .row_data(have - 1 - back)
+                    .is_some_and(|row| shows(&row, &rows[rows.len() - 1 - back]))
+            })
+            .count();
+        let (old_top, new_top) = (have - same, rows.len() - same);
+        let both = old_top.min(new_top);
+        let mut written = 0;
+        for offset in 0..both {
+            let index = old_top - both + offset;
+            let view = &rows[new_top - both + offset];
+            if self
+                .model
+                .row_data(index)
+                .is_none_or(|row| !shows(&row, view))
+            {
+                self.model.set_row_data(index, to_row_data(view));
+                written += 1;
             }
         }
-        while self.model.row_count() > specs.len() {
-            self.model.remove(self.model.row_count() - 1);
+        for _ in both..old_top {
+            self.model.remove(0);
         }
-        self.shown = specs;
+        for (index, view) in rows[..new_top - both].iter().enumerate() {
+            self.model.insert(index, to_row_data(view));
+            written += 1;
+        }
+        written
+    }
+
+    /// The design of the row at `position`, as the list shows it now.
+    fn design_at(&self, position: usize) -> Option<HistoryDesignId> {
+        self.designs.get(position).cloned()
     }
 
     const fn bump_version(&mut self) {
@@ -255,22 +379,27 @@ impl Panel {
         model.set_current_position(to_i32(self.current_position));
         model.set_step_count(to_i32(self.step_count));
         model.set_thumb_version(self.version);
+        model.set_moves(self.moves);
     }
 }
 
-/// What the callbacks of the tab share.
+/// What the callbacks of the tab share. Owned by the callbacks of the window it was wired for,
+/// so the timer, the picture thread and the history snapshot go with the window: nothing here
+/// is kept in a thread-local.
 struct Deps {
     state: Rc<RefCell<EditorState>>,
     render_ctx: Arc<Mutex<RenderContext>>,
     preview_state: Arc<SolidPreviewState>,
     solid_last_solved: SolidLastSolved,
     panel: RefCell<Panel>,
+    /// The timer behind [`TICK`]; it holds this state weakly.
+    ticker: RefCell<Option<slint::Timer>>,
 }
 
 /// Whether the History tab is on screen (selected and its section not collapsed).
 fn history_tab_showing(ui: &MainWindow) -> bool {
     let editor = ui.global::<EditorModel>();
-    editor.get_inspector_tab() == HISTORY_TAB && !editor.get_inspector_collapsed()
+    editor.get_inspector_tab() == pleochroma_editor::guide::InspectorTab::History.index() && !editor.get_inspector_collapsed()
 }
 
 /// One look at the editor: collects finished pictures and, while the tab shows, rebuilds the
@@ -286,12 +415,20 @@ fn refresh(ui: &MainWindow, deps: &Deps) {
     if history_tab_showing(ui)
         && let Ok(state) = deps.state.try_borrow()
     {
-        changed |= panel.sync(&state, edge_px(ui.window().scale_factor()));
+        changed |= panel.sync(&state, picture_edge(ui));
     }
     if changed {
         panel.publish(ui);
     }
 }
+
+/// The step a click goes to: where the design of the clicked row stands now. `None` when the
+/// list showed no such row, or when the history no longer holds its design.
+fn clicked_position(clicked: Option<&HistoryDesignId>, state: &EditorState) -> Option<usize> {
+    clicked.and_then(|design| state.history_position_of(design))
+}
+
+const STALE_LIST_TEXT: &str = "The history changed. Choose the step again.";
 
 /// Goes to step `position` and refreshes everything a move along the history refreshes.
 fn jump(ui: &MainWindow, deps: &Deps, position: i32) {
@@ -300,6 +437,28 @@ fn jump(ui: &MainWindow, deps: &Deps, position: i32) {
         return;
     }
     let Ok(position) = usize::try_from(position) else {
+        return;
+    };
+    // The design of the row as the cutter saw it, before a pending edit is flushed into the
+    // history. A row names a design; it can only be gone when it was undone and a new change
+    // replaced it, or when a nudge was merged into it.
+    let clicked = deps
+        .panel
+        .try_borrow()
+        .ok()
+        .and_then(|panel| panel.design_at(position));
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
+    let target = {
+        let Ok(state) = deps.state.try_borrow() else {
+            return;
+        };
+        clicked_position(clicked.as_ref(), &state)
+    };
+    let Some(position) = target else {
+        show_toast(ui, STALE_LIST_TEXT, MessageKind::Info);
+        refresh(ui, deps);
         return;
     };
     {
@@ -315,7 +474,7 @@ fn jump(ui: &MainWindow, deps: &Deps, position: i32) {
                 show_toast(
                     ui,
                     &format!("Could not go to that step. {failure}"),
-                    "error",
+                    MessageKind::Error,
                 );
                 failure.change
             }
@@ -337,12 +496,6 @@ fn jump(ui: &MainWindow, deps: &Deps, position: i32) {
     refresh(ui, deps);
 }
 
-thread_local! {
-    /// The timer behind [`TICK`]; kept here so it lives as long as the window's callbacks.
-    /// UI-thread-only.
-    static TICKER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
-}
-
 /// Wires the History tab: its picture lookup, the jump, the "opened" refresh and the timer
 /// that keeps the list current. Called once from `setup_editor_callbacks`.
 pub(in crate::gui::editor) fn setup_history_panel(
@@ -362,6 +515,7 @@ pub(in crate::gui::editor) fn setup_history_panel(
         preview_state: Arc::clone(preview_state),
         solid_last_solved: Arc::clone(solid_last_solved),
         panel: RefCell::new(Panel::new(model)),
+        ticker: RefCell::new(None),
     });
 
     // Asked while a row is drawn, with a panel that is busy only if a refresh is in the
@@ -386,16 +540,24 @@ pub(in crate::gui::editor) fn setup_history_panel(
     let opened_weak = ui.as_weak();
     history.on_opened(move || {
         if let Some(ui) = opened_weak.upgrade() {
+            if let Ok(mut panel) = opened_deps.panel.try_borrow_mut() {
+                panel.retry_unstarted();
+                panel.publish(&ui);
+            }
             refresh(&ui, &opened_deps);
         }
     });
 
+    // The timer holds the state weakly and the state holds the timer; the window's callbacks
+    // own the state, so a released window stops the timer and the picture thread.
     let timer = slint::Timer::default();
-    let tick_weak = ui.as_weak();
+    let (tick_weak, owner) = (ui.as_weak(), Rc::downgrade(&deps));
     timer.start(slint::TimerMode::Repeated, TICK, move || {
-        if let Some(ui) = tick_weak.upgrade() {
+        if let Some(ui) = tick_weak.upgrade()
+            && let Some(deps) = owner.upgrade()
+        {
             refresh(&ui, &deps);
         }
     });
-    TICKER.with(|cell| *cell.borrow_mut() = Some(timer));
+    *deps.ticker.borrow_mut() = Some(timer);
 }

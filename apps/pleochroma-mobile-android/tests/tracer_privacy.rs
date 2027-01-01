@@ -163,8 +163,8 @@ fn state_with_sentinels(platform: Arc<dyn Platform>) -> AppState {
     state.settings.render.live_spp_compact = 8;
     state.settings.render.denoise = false;
     state.settings.render.backend = RenderBackend::DeviceCpu;
-    state.settings.remote.name = REMOTE_NAME.to_owned();
-    state.settings.remote.address = REMOTE_ADDRESS.to_owned();
+    REMOTE_NAME.clone_into(&mut state.settings.remote.name);
+    REMOTE_ADDRESS.clone_into(&mut state.settings.remote.address);
 
     let job = begin_solve(&mut state).expect("a design with no answer gets a job");
     let response = run_solve(&job, &AtomicBool::new(false));

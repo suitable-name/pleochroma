@@ -11,24 +11,37 @@
 //! is a pure function; only [`fetch_latest`] touches the network.
 //!
 //! Command-line tools use [`start_cli_check`]: a small state file ([`CliCheckState`]) holds the
-//! time of the last check and the last seen tag, the notice is printed from that cache, and the
-//! request (at most once a day) runs on its own thread so the tool never waits on the network.
+//! time of the last check, the start of the last request and the last seen tag, the notice is
+//! printed from that cache, and the request (at most once a day) runs on its own thread so the
+//! tool never waits on the network. The start of a request is recorded before the request runs:
+//! a request that did not come back (the tool ended first) is tried again after an hour, one
+//! that came back is repeated after a day.
 //!
-//! The check talks HTTPS only and trusts the bundled webpki root certificates. A network with TLS
-//! inspection (a company proxy with its own root certificate) therefore makes every check fail
-//! with [`CheckError::Network`].
+//! Several tools share the state file. Deciding that a request is due and recording its start are
+//! one step under a lock on the `update-check.lock` file next to it, so tools that start together
+//! make one request; no tool waits for another one's request. Each start gets a number, and an
+//! answer is recorded only while its number is still the latest, so a request that comes back
+//! after a retry took over changes nothing. A folder that cannot be locked or written gets no
+//! request.
+//!
+//! The check talks HTTPS only, and a redirect is followed only to another HTTPS address. It
+//! trusts the bundled webpki root certificates. A network with TLS inspection (a company proxy
+//! with its own root certificate) therefore makes every check fail with [`CheckError::Network`].
+
+mod state;
 
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
+use ureq::ResponseExt;
+
+pub use state::CliCheckState;
+use state::{Completion, claim_attempt, remove_stale_temporaries};
 
 /// The GitHub repository the releases are published in (`owner/name`).
 pub const REPOSITORY: &str = "suitable-name/pleochroma";
@@ -39,14 +52,20 @@ pub const LATEST_RELEASE_URL: &str =
 pub const RELEASE_PAGE_PREFIX: &str = "https://github.com/suitable-name/pleochroma/releases/";
 /// Seconds between two automatic checks.
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// Seconds before a request that did not come back (the tool ended first) is tried again.
+pub const ATTEMPT_RETRY_SECS: u64 = 60 * 60;
 /// Timeout of an automatic check in a GUI (the check runs on a background thread).
 pub const GUI_TIMEOUT: Duration = Duration::from_secs(5);
-/// Timeout of the check a command-line tool makes before its first line (it waits for it).
+/// Timeout of the request a command-line tool makes.
+///
+/// The tool does not wait for it: [`start_cli_check`] runs the request on a thread of its own,
+/// [`CliCheck::finish`] never waits and [`CliCheck::report_when_known`] reports from a thread of
+/// its own.
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(2);
 /// The largest response body read (2 MiB). The release JSON grows with the notes and the assets
 /// (about 1 to 2 KiB per asset); a larger answer fails as
 /// `BadResponse("the answer is too large")`.
-const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A published release newer than the running app.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,7 +166,8 @@ fn without_build(version: &Version) -> Version {
 }
 
 /// The release a tag names: `None` unless the trimmed tag is `v<version>`. The page link is built
-/// here from the tag (a semantic version, so its characters are safe in a link and a terminal).
+/// here from the tag (a semantic version: ASCII letters, digits, '.', '-' and '+' only, so the
+/// tag is safe in a link and a terminal).
 fn release_from_tag(tag: &str) -> Option<Release> {
     let tag = tag.trim();
     let version = parse_version(tag)?;
@@ -228,28 +248,56 @@ fn classify_status(status: u16, remaining: Option<&str>, has_retry_after: bool) 
 /// Asks GitHub for the latest published release. `app` names the asking app and its version for
 /// the `User-Agent` header GitHub requires (`pleochroma-cut/0.7.2`).
 ///
+/// The agent speaks HTTPS only, and an answer that was reached through a redirect to an address
+/// that is not HTTPS is refused.
+///
 /// # Errors
 ///
 /// See [`CheckError`].
 pub fn fetch_latest(app: &str, timeout: Duration) -> Result<Release, CheckError> {
-    fetch_from(LATEST_RELEASE_URL, app, timeout, true)
+    fetch_with(&production_agent(app, timeout), LATEST_RELEASE_URL)
 }
 
-/// [`fetch_latest`] against `url`. `https_only` is `true` for the real endpoint; the tests ask a
-/// local server over plain HTTP.
-fn fetch_from(
-    url: &str,
+/// The settings every agent of this crate shares: the timeout, the `User-Agent`, status codes
+/// as answers (not errors) and the redirect history that [`refuse_downgrade`] reads.
+fn agent_settings(
     app: &str,
     timeout: Duration,
-    https_only: bool,
-) -> Result<Release, CheckError> {
-    let config = ureq::Agent::config_builder()
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .user_agent(app)
-        .https_only(https_only)
         .http_status_as_error(false)
-        .build();
-    let agent = ureq::Agent::from(config);
+        .save_redirect_history(true)
+}
+
+/// The agent [`fetch_latest`] uses: it refuses a plain-HTTP address before it connects.
+fn production_agent(app: &str, timeout: Duration) -> ureq::Agent {
+    ureq::Agent::from(agent_settings(app, timeout).https_only(true).build())
+}
+
+/// Whether every address of a redirect chain after the first (the redirect targets) is HTTPS.
+fn all_targets_are_https(history: &[ureq::http::Uri]) -> bool {
+    history
+        .iter()
+        .skip(1)
+        .all(|uri| uri.scheme_str() == Some("https"))
+}
+
+/// Refuses an answer that was reached through a redirect to an address that is not HTTPS.
+fn refuse_downgrade(response: &ureq::http::Response<ureq::Body>) -> Result<(), CheckError> {
+    let history = response.get_redirect_history().unwrap_or_default();
+    if all_targets_are_https(history) {
+        Ok(())
+    } else {
+        Err(CheckError::BadResponse(
+            "redirected to an address that is not HTTPS".to_owned(),
+        ))
+    }
+}
+
+/// The latest release as `agent` gets it from `url`.
+fn fetch_with(agent: &ureq::Agent, url: &str) -> Result<Release, CheckError> {
     let mut response = agent
         .get(url)
         .header("Accept", "application/vnd.github+json")
@@ -266,6 +314,7 @@ fn fetch_from(
             headers.contains_key("retry-after"),
         ));
     }
+    refuse_downgrade(&response)?;
     let body = response
         .body_mut()
         .with_config()
@@ -316,79 +365,6 @@ pub fn take_update_check(args: &mut Vec<String>, env_value: Option<&std::ffi::Os
     args.len() == before && env_value.is_none()
 }
 
-/// For a command-line tool: the notice line when a newer release exists.
-///
-/// Asks with [`CLI_TIMEOUT`] and waits for the answer, with no daily rule; `None` when up to
-/// date or when GitHub cannot be asked (the tool then prints nothing). Call it from a thread of
-/// its own, or use [`start_cli_check`]. `app_name` is the tool's name, `current_version` its
-/// `CARGO_PKG_VERSION`.
-#[must_use]
-pub fn cli_notice(app_name: &str, current_version: &str) -> Option<String> {
-    check(app_name, current_version, CLI_TIMEOUT)
-        .ok()
-        .flatten()
-        .map(|release| notice_line(&release, current_version))
-}
-
-/// What a command-line tool remembers between runs: when it last asked GitHub and which tag it
-/// saw, so the notice is printed from this record and the request is made once a day.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CliCheckState {
-    /// Unix seconds of the last request (successful or not); 0 = never.
-    pub last_check_unix: u64,
-    /// The tag of the latest release the last successful request saw (`v0.7.3`).
-    pub last_seen_tag: Option<String>,
-}
-
-impl CliCheckState {
-    /// Whether a request is due at `now_unix`: at least [`CHECK_INTERVAL_SECS`] since the last
-    /// one (a clock set back counts as due).
-    #[must_use]
-    pub const fn is_due(&self, now_unix: u64) -> bool {
-        interval_elapsed(self.last_check_unix, now_unix)
-    }
-
-    /// The remembered release when it is newer than `current`; no request is made.
-    #[must_use]
-    pub fn cached_release(&self, current: &Version) -> Option<Release> {
-        let release = release_from_tag(self.last_seen_tag.as_deref()?)?;
-        newer(current, release)
-    }
-
-    /// Reads the record at `path`; a missing or unreadable file gives the empty record (check
-    /// due, nothing seen).
-    #[must_use]
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
-    }
-
-    /// Writes the record to `path` (through a uniquely named temporary file next to it); failures
-    /// are ignored,
-    /// the check then simply runs again next time.
-    pub fn save(&self, path: &Path) {
-        let Ok(text) = serde_json::to_string(self) else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // A name of its own per process and per call, so two tools saving at once never share a
-        // temporary file. Same folder, so the rename stays atomic.
-        let temporary = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            SAVE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        if std::fs::write(&temporary, text).is_ok() && std::fs::rename(&temporary, path).is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-    }
-}
-
 /// The default place of a command-line tool's [`CliCheckState`].
 ///
 /// That is `%LOCALAPPDATA%` on Windows,
@@ -406,12 +382,9 @@ pub fn default_state_path() -> Option<PathBuf> {
     Some(base.join("pleochroma").join("update-check.json"))
 }
 
-/// Counts the saves of this process, for the name of the temporary file of
-/// [`CliCheckState::save`].
-static SAVE_COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// The seconds since the Unix epoch (0 for a clock before it).
-fn now_unix() -> u64 {
+/// The seconds since the Unix epoch (0 for a clock before it): the clock of the daily check.
+#[must_use]
+pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -428,6 +401,14 @@ pub struct CliCheck {
 }
 
 impl CliCheck {
+    /// The notice from the remembered record, as it stands at the start: no request is made and
+    /// nothing waits. A long-running command (`serve`, `join`) logs it at start, because it never
+    /// reaches [`CliCheck::finish`] in a way a service journal would show.
+    #[must_use]
+    pub fn remembered_notice(&self) -> Option<&str> {
+        self.cached.as_deref()
+    }
+
     /// The notice line to print at exit: the answer of this run's request if it has already
     /// arrived, else the notice from the remembered record. Never waits.
     #[must_use]
@@ -437,6 +418,34 @@ impl CliCheck {
             None => self.cached,
         }
     }
+
+    /// For a program that keeps running (a window): hands the notice to `report` once and never
+    /// blocks the caller. Without a request in flight the remembered notice is reported at once,
+    /// on the calling thread. With one, a thread named "update-notice" waits for the request
+    /// thread: the fresh answer is reported if it names a newer release, nothing if it says up
+    /// to date, and the remembered notice if the request failed. When a later request of another
+    /// tool replaced this one, the notice of the record as it then stands is the answer. When the
+    /// waiting thread cannot start, nothing is reported.
+    pub fn report_when_known<F>(self, report: F)
+    where
+        F: FnOnce(String) + Send + 'static,
+    {
+        let Self { cached, receiver } = self;
+        let Some(receiver) = receiver else {
+            if let Some(line) = cached {
+                report(line);
+            }
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("update-notice".to_owned())
+            .spawn(move || {
+                let line = receiver.recv().unwrap_or(cached);
+                if let Some(line) = line {
+                    report(line);
+                }
+            });
+    }
 }
 
 /// For a command-line tool: starts the daily check without waiting on the network.
@@ -444,15 +453,73 @@ impl CliCheck {
 /// The record at `state_path` (see [`default_state_path`]) gives the cached notice at once. When a
 /// request is due (once every [`CHECK_INTERVAL_SECS`]) it runs on a thread of its own with
 /// [`CLI_TIMEOUT`], updates the record and is not joined; the tool calls [`CliCheck::finish`] when
-/// it is done and prints the line, if any. With `state_path` `None` nothing is remembered and
-/// nothing is requested. When `current_version` is not a semantic version nothing is requested
-/// and no notice is given ([`check`] reports it as [`CheckError::OwnVersion`]).
+/// it is done and prints the line, if any. The start of the request is recorded before it runs:
+/// a request that did not come back (the tool ended first) is tried again after
+/// [`ATTEMPT_RETRY_SECS`], one that came back is repeated after [`CHECK_INTERVAL_SECS`]. Of
+/// the tools that share the record only one makes a due request, and an answer that arrives
+/// after a later request started is not recorded. With
+/// `state_path` `None` nothing is remembered and nothing is requested. When `current_version` is
+/// not a semantic version nothing is requested and no notice is given ([`check`] reports it as
+/// [`CheckError::OwnVersion`]).
 #[must_use]
 pub fn start_cli_check(
     app_name: &str,
     current_version: &str,
     state_path: Option<&Path>,
 ) -> CliCheck {
+    start_cli_check_clocked(app_name, current_version, state_path, now_unix, |agent| {
+        fetch_latest(agent, CLI_TIMEOUT)
+    })
+}
+
+/// [`start_cli_check`] with a fixed time (`now`, Unix seconds) and the request (`fetch`, given
+/// the `User-Agent` text) as parameters.
+#[must_use]
+pub fn start_cli_check_with<F>(
+    app_name: &str,
+    current_version: &str,
+    state_path: Option<&Path>,
+    now: u64,
+    fetch: F,
+) -> CliCheck
+where
+    F: FnOnce(&str) -> Result<Release, CheckError> + Send + 'static,
+{
+    start_cli_check_clocked(app_name, current_version, state_path, move || now, fetch)
+}
+
+/// [`start_cli_check`] with a live clock (Unix seconds) and the request as parameters.
+///
+/// The clock is read again while the request is claimed (see [`claim_attempt`]), so a program
+/// that stalls after its start claims with the time it has then.
+#[must_use]
+pub fn start_cli_check_clocked<C, F>(
+    app_name: &str,
+    current_version: &str,
+    state_path: Option<&Path>,
+    clock: C,
+    fetch: F,
+) -> CliCheck
+where
+    C: Fn() -> u64,
+    F: FnOnce(&str) -> Result<Release, CheckError> + Send + 'static,
+{
+    start_claiming(app_name, current_version, state_path, clock, || {}, fetch)
+}
+
+/// [`start_cli_check_clocked`] with a step that runs while a due request is being claimed (see
+/// [`claim_attempt`]).
+fn start_claiming<F>(
+    app_name: &str,
+    current_version: &str,
+    state_path: Option<&Path>,
+    clock: impl Fn() -> u64,
+    before_claim: impl FnOnce(),
+    fetch: F,
+) -> CliCheck
+where
+    F: FnOnce(&str) -> Result<Release, CheckError> + Send + 'static,
+{
     let none = CliCheck {
         cached: None,
         receiver: None,
@@ -460,40 +527,59 @@ pub fn start_cli_check(
     let (Some(path), Some(current)) = (state_path, parse_version(current_version)) else {
         return none;
     };
-    let state = CliCheckState::load(path);
+    let (state, claim) = claim_attempt(path, clock, before_claim);
     let cached = state
         .cached_release(&current)
         .map(|release| notice_line(&release, current_version));
-    if !state.is_due(now_unix()) {
+    let Some(claim) = claim else {
         return CliCheck {
             cached,
             receiver: None,
         };
-    }
+    };
+    remove_stale_temporaries(path, SystemTime::now());
     let (sender, receiver) = mpsc::channel();
     let agent = format!("{app_name}/{current_version}");
     let current_text = current_version.to_owned();
     let path = path.to_path_buf();
-    std::thread::spawn(move || {
-        let fetched = fetch_latest(&agent, CLI_TIMEOUT);
-        let mut record = CliCheckState::load(&path);
-        record.last_check_unix = now_unix();
-        // A failed request keeps the remembered tag, still counts as a check and sends nothing, so
-        // the tool falls back to the cached notice.
-        let line = fetched.ok().map(|release| {
-            record.last_seen_tag = Some(release.tag.clone());
-            newer(&current, release).map(|release| notice_line(&release, &current_text))
+    let started = std::thread::Builder::new()
+        .name("update-check".to_owned())
+        .spawn(move || {
+            let fetched = fetch(&agent);
+            let seen_tag = fetched.as_ref().ok().map(|release| release.tag.as_str());
+            let notice = |release: Release| notice_line(&release, &current_text);
+            let line = match claim.complete(&path, seen_tag) {
+                // A failed request keeps the remembered tag, still counts as a check and sends
+                // nothing, so the tool falls back to the cached notice.
+                Completion::Counted => fetched
+                    .ok()
+                    .map(|release| newer(&current, release).map(notice)),
+                // This answer is obsolete: what the record says now is the answer.
+                Completion::Replaced(record) => Some(record.cached_release(&current).map(notice)),
+                Completion::Unverified => None,
+            };
+            if let Some(line) = line {
+                // The tool may have exited already; nobody is left to read the answer then.
+                let _ = sender.send(line);
+            }
         });
-        record.save(&path);
-        if let Some(line) = line {
-            // The tool may have exited already; nobody is left to read the answer then.
-            let _ = sender.send(line);
-        }
-    });
+    // A thread that cannot start means no fresh answer: the tool shows the cached notice.
     CliCheck {
         cached,
-        receiver: Some(receiver),
+        receiver: started.is_ok().then_some(receiver),
     }
+}
+
+/// The sentence about a newer release, the same in every app.
+///
+/// `Pleochroma 0.7.3 is available (this is 0.7.2)`, without a full stop, so that a caller can
+/// go on.
+#[must_use]
+pub fn notice_sentence(release: &Release, current_version: &str) -> String {
+    format!(
+        "Pleochroma {} is available (this is {current_version})",
+        release.version
+    )
 }
 
 /// The one-line notice of a newer release, the same in every app:
@@ -501,10 +587,15 @@ pub fn start_cli_check(
 #[must_use]
 pub fn notice_line(release: &Release, current_version: &str) -> String {
     format!(
-        "Pleochroma {} is available (this is {current_version}): {}",
-        release.version, release.url
+        "{}: {}",
+        notice_sentence(release, current_version),
+        release.url
     )
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_claim;
+#[cfg(test)]
+mod tests_requests;

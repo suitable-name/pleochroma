@@ -1,12 +1,13 @@
 import { TextEdit, ScrollView, ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { EditorModel } from "../models/editor.slint";
-import { RawTextModel, RawTextDiffRow } from "../models/raw_text.slint";
+import { RawTextModel } from "../models/raw_text.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
 import { IconButton } from "icon_button.slint";
 import { TipButton } from "compact_controls.slint";
 import { TipBox } from "tip_box.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 
 // The "Edit as Text" dialog (Edit > Edit as Text..., and the command palette): the open
 // design's cutting instructions as `.asc` text, exactly as Export would write them, in a box
@@ -15,15 +16,27 @@ import { TipBox } from "tip_box.slint";
 // lose. Apply turns the text into the design as one undoable change; Revert writes the text
 // again. "Compare with..." shows the text against the saved file or the snapshot, line by line.
 //
-// Mounted by `components/app/window_dialogs.slint`, inside an Escape-handling `FocusScope`,
-// like the other modal dialogs. The state lives in `RawTextModel`, driven by
-// `gui::editor::raw_text`. A click on the backdrop does nothing: a stray click must not discard
-// edits.
-export component RawTextDialog inherits Rectangle {
-    background: Theme.overlay-backdrop;
+// `RawTextModel` holds the state, driven by `gui::editor::raw_text`.
+// Escape leaves the innermost question or view
+// (`RawTextModel.step_back()`). A click on the backdrop does nothing: a stray click must not
+// discard edits.
+export component RawTextDialog inherits ModalScope {
+    title: "Edit as Text";
+    closes_outside: false;
+    focus_on_open: false;
+    dismissed => {
+        let was_choosing_source = RawTextModel.choosing_source;
+        RawTextModel.step_back();
+        if was_choosing_source && !RawTextModel.choosing_source {
+            root.focus_text_after_source();
+        }
+    }
+    came_home => {
+        if !RawTextModel.compare_open {
+            editor.focus();
+        }
+    }
 
-    // Choosing what to compare with (the footer shows the choices instead of its buttons).
-    property <bool> choosing_source: false;
     // The text cannot be edited while it is being written or when it could not be written.
     property <bool> editable: !RawTextModel.busy && RawTextModel.load_error == "";
     // Why Apply is greyed out, or what it does. The tooltip of the Apply button.
@@ -33,7 +46,21 @@ export component RawTextDialog inherits Rectangle {
             ? "Turn the text into the design. It is one change, and Undo takes it back."
             : "Nothing to apply yet: change the text so that the check below says it is fine, or fix the problem the check names.");
 
-    TouchArea {} // Swallows clicks on the backdrop.
+    // Only the active text view takes the keyboard when the source choices go away.
+    function focus_text_after_source() {
+        if !RawTextModel.compare_open && !RawTextModel.confirm_discard && !RawTextModel.confirm_revert {
+            editor.focus();
+        }
+    }
+
+    // The box takes the keyboard back when the comparison closes; when it opens,
+    // "Back to the Text" takes it.
+    property <bool> compare_shown: RawTextModel.compare_open;
+    changed compare_shown => {
+        if !self.compare_shown {
+            editor.focus();
+        }
+    }
 
     Rectangle {
         width: min(980px, parent.width - 40px);
@@ -46,7 +73,7 @@ export component RawTextDialog inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        TouchArea {} // Isolates clicks inside the dialog from the backdrop above.
+        Shield {} // Keeps clicks and the wheel on the card from the backdrop.
 
         VerticalLayout {
             padding: 16px;
@@ -94,9 +121,13 @@ export component RawTextDialog inherits Rectangle {
                 wrap: word-wrap;
             }
 
-            if !RawTextModel.compare_open: Rectangle {
-                vertical-stretch: 3;
-                min-height: 140px;
+            // The box stays mounted while the comparison shows, so the editor keeps its undo history
+            // and its cursor; it only collapses to nothing.
+            Rectangle {
+                visible: !RawTextModel.compare_open;
+                vertical-stretch: RawTextModel.compare_open ? 0 : 3;
+                min-height: RawTextModel.compare_open ? 0px : 140px;
+                max-height: RawTextModel.compare_open ? 0px : 16777215px;
 
                 TipBox {
                     width: 100%;
@@ -104,7 +135,7 @@ export component RawTextDialog inherits Rectangle {
                     hint: "The cutting instructions as .asc text. Edit it freely; the check below updates a moment after each change.";
                     editor := TextEdit {
                         text <=> RawTextModel.text;
-                        font-family: "Consolas";
+                        font-family: Theme.font-mono;
                         font-size: 12px;
                         wrap: no-wrap;
                         read-only: !root.editable;
@@ -248,14 +279,17 @@ export component RawTextDialog inherits Rectangle {
                 border-color: Theme.border-subtle;
                 clip: true;
 
-                ListView {
+                diff_list := ListView {
+                    // A row is as wide as its whole line, so the list scrolls sideways and a
+                    // long line is never cut off at the right edge.
                     for row in RawTextModel.diff_rows: Rectangle {
                         height: 18px;
+                        width: max(diff_list.visible-width, 44px + 44px + 3px + 36px + 12px + line_text.preferred-width);
 
                         accessible-role: AccessibleRole.list-item;
                         accessible-label: (row.kind == 1 ? "Added: " : (row.kind == 2 ? "Removed: " : "")) + row.text;
 
-                        // The tint behind a changed line. Colour is never the only cue: an
+                        // The tint behind a changed line. Color is never the only cue: an
                         // added line has only a new line number, a removed line only an old one.
                         Rectangle {
                             background: row.kind == 1 ? Theme.compare-added
@@ -271,7 +305,7 @@ export component RawTextDialog inherits Rectangle {
                             Text {
                                 width: 44px;
                                 text: row.old_line;
-                                font-family: "Consolas";
+                                font-family: Theme.font-mono;
                                 font-size: 11px;
                                 color: Theme.text-muted;
                                 horizontal-alignment: right;
@@ -281,7 +315,7 @@ export component RawTextDialog inherits Rectangle {
                             Text {
                                 width: 44px;
                                 text: row.new_line;
-                                font-family: "Consolas";
+                                font-family: Theme.font-mono;
                                 font-size: 11px;
                                 color: Theme.text-muted;
                                 horizontal-alignment: right;
@@ -294,10 +328,11 @@ export component RawTextDialog inherits Rectangle {
                                     : (row.kind == 2 ? Theme.compare-removed : transparent);
                             }
 
-                            Text {
+                            line_text := Text {
                                 horizontal-stretch: 1;
                                 text: row.text;
-                                font-family: "Consolas";
+                                wrap: no-wrap;
+                                font-family: Theme.font-mono;
                                 font-size: 12px;
                                 font-italic: row.kind == 3;
                                 color: row.kind == 3 ? Theme.text-muted : Theme.text-primary;
@@ -326,6 +361,7 @@ export component RawTextDialog inherits Rectangle {
                 TipButton {
                     text: "Keep Editing";
                     hint: "Go back to the text and keep your edits.";
+                    init => { self.focus(); }
                     clicked => { RawTextModel.confirm_discard = false; }
                 }
 
@@ -340,8 +376,40 @@ export component RawTextDialog inherits Rectangle {
                 }
             }
 
+            // Asking whether Revert may throw the edits away.
+            if !RawTextModel.confirm_discard && !RawTextModel.compare_open && RawTextModel.confirm_revert: HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Write the text again from the design? The edits in the box will be lost.";
+                    font-size: 12px;
+                    color: Theme.accent-amber;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                TipButton {
+                    text: "Keep Editing";
+                    hint: "Go back to the text and keep your edits.";
+                    init => { self.focus(); }
+                    clicked => { RawTextModel.confirm_revert = false; }
+                }
+
+                TipButton {
+                    text: "Revert";
+                    hint: "Throw away the edits and write the text again from the design.";
+                    primary: true;
+                    clicked => {
+                        RawTextModel.confirm_revert = false;
+                        RawTextModel.revert();
+                    }
+                }
+            }
+
             // Choosing what to compare with.
-            if !RawTextModel.confirm_discard && !RawTextModel.compare_open && root.choosing_source: HorizontalLayout {
+            if !RawTextModel.confirm_discard && !RawTextModel.compare_open && !RawTextModel.confirm_revert && RawTextModel.choosing_source: HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
 
@@ -356,28 +424,31 @@ export component RawTextDialog inherits Rectangle {
                 TipButton {
                     text: "Saved File on Disk";
                     hint: "Show the text in the box against the .psdd file last saved to disk, line by line.";
+                    init => { self.focus(); }
                     clicked => {
-                        root.choosing_source = false;
+                        RawTextModel.choosing_source = false;
                         RawTextModel.compare(0);
                     }
                 }
 
                 TipButton {
                     text: "Baseline";
-                    hint: EditorModel.has_snapshot
-                        ? "Show the text in the box against the Baseline, line by line."
-                        : "There is no Baseline yet. Set one with Set Baseline in the command bar.";
+                    hint: "Show the text in the box against the Baseline, line by line.";
+                    reason: "There is no Baseline yet. Set one with Set as Baseline in the command bar.";
                     enabled: EditorModel.has_snapshot;
                     clicked => {
-                        root.choosing_source = false;
+                        RawTextModel.choosing_source = false;
                         RawTextModel.compare(1);
                     }
                 }
 
                 TipButton {
                     text: "Cancel";
-                    hint: "Do not compare. Go back to the footer.";
-                    clicked => { root.choosing_source = false; }
+                    hint: "Return to the text without comparing.";
+                    clicked => {
+                        RawTextModel.choosing_source = false;
+                        root.focus_text_after_source();
+                    }
                 }
             }
 
@@ -390,35 +461,36 @@ export component RawTextDialog inherits Rectangle {
                     text: "Back to the Text";
                     hint: "Leave the comparison and return to the text you were editing.";
                     primary: true;
-                    clicked => { RawTextModel.compare_open = false; }
+                    init => { self.focus(); }
+                    clicked => { RawTextModel.leave_compare(); }
                 }
             }
 
             // The editing footer.
-            if !RawTextModel.confirm_discard && !RawTextModel.compare_open && !root.choosing_source: HorizontalLayout {
+            if !RawTextModel.confirm_discard && !RawTextModel.compare_open && !RawTextModel.confirm_revert && !RawTextModel.choosing_source: HorizontalLayout {
                 spacing: 8px;
 
                 TipButton {
                     text: "Compare With...";
                     hint: root.editable ? "Show the text in the box against the saved file or the Baseline, line by line." : "The text cannot be compared while it is not shown.";
                     enabled: root.editable;
-                    clicked => { root.choosing_source = true; }
+                    clicked => { RawTextModel.choosing_source = true; }
                 }
 
                 TipButton {
                     text: "Revert";
                     hint: root.editable && RawTextModel.text_differs
-                        ? "Write the text again from the design, throwing away your edits in the box."
+                        ? "Write the text again from the design, throwing away your edits in the box. You are asked first."
                         : "Nothing to revert: the text is the same as what the design writes.";
                     enabled: root.editable && RawTextModel.text_differs;
-                    clicked => { RawTextModel.revert(); }
+                    clicked => { RawTextModel.confirm_revert = true; }
                 }
 
                 Rectangle { horizontal-stretch: 1; }
 
                 TipButton {
                     text: "Close";
-                    hint: "Close Edit as Text. If the text has edits that were not applied, you are asked first. Escape does the same.";
+                    hint: "Close Edit as Text. If the text has edits that were not applied, you are asked first.";
                     clicked => { RawTextModel.request_close(); }
                 }
 

@@ -1,8 +1,14 @@
 import { LineEdit } from "std-widgets.slint";
-import { EditorTierItem } from "../../types.slint";
+import { TipBox } from "../tip_box.slint";
+import { ConcaveFormGap, EditorTierItem } from "../../types.slint";
+import { GuideModel } from "../../models/guide.slint";
 import { Theme } from "../../theme.slint";
 import { EditorModel } from "../../models/editor.slint";
-import { WarningLine } from "../warning_line.slint";
+import { TierDraft } from "../../models/tier_draft.slint";
+import { ConcaveDraft } from "../../models/concave_draft.slint";
+import { TierCommit } from "../../models/tier_commit.slint";
+import { TierDraftWarnings } from "tier_form_details.slint";
+import { ToolPicture } from "tool_picture.slint";
 import { FormRow, FormRowMetrics } from "form_row.slint";
 import { TipButton } from "../compact_controls.slint";
 import { WrapNote, WrapWarning } from "wrap_note.slint";
@@ -39,6 +45,7 @@ component ToolTile inherits Rectangle {
     fs := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.picked();
                 return accept;
@@ -105,8 +112,8 @@ export component ConcaveFormTab inherits VerticalLayout {
     in-out property <string> c_angle;
     in-out property <string> c_indices;
     in-out property <string> c_instructions;
-    // The tool tile picked: 0 CYL, 1 CON, 2 CIR, 3 DSC, 4 SPH (`EditorInspector` maps
-    // it to and from the tool code `parse_concave_tier_form` accepts).
+    // The tool tile picked: 0 CYL, 1 CON, 2 CIR, 3 DSC, 4 SPH (`ConcaveDraft.tool_code` and
+    // `ConcaveDraft.tool_index` map it).
     in-out property <int> c_tool;
     in-out property <string> c_theta;
     in-out property <string> c_x;
@@ -123,8 +130,8 @@ export component ConcaveFormTab inherits VerticalLayout {
     in property <bool> dirty_warning_refused: false;
     in property <bool> show_external_change: false;
     in property <int> pending_load_index: -1;
-    // What the form still lacks, for the note under the fields (empty when nothing).
-    in property <string> missing: "";
+    // What the form still lacks or holds wrong, by the parser's own rules.
+    in property <ConcaveFormGap> gap;
     // The form is complete and the guide allows saving: the Add/Save button is on.
     in property <bool> can_save: false;
 
@@ -132,7 +139,7 @@ export component ConcaveFormTab inherits VerticalLayout {
     callback confirm_discard_and_load();
     callback reload_from_design();
     callback dismiss_external_change();
-    // Commits the draft (Enter in a field) -- forwarded to `EditorInspector.save_form()`.
+    // Commits the draft (Enter in a field) -- forwarded to `TierCommit.save()`.
     callback save_form();
     // Gives the draft up: an "Add" draft returns to the flat form, an edit reloads the tier.
     callback cancel_form();
@@ -141,21 +148,18 @@ export component ConcaveFormTab inherits VerticalLayout {
     // disabled (and Rust rejects a value typed for them).
     property <bool> has_tool_angle: root.c_tool == 1 || root.c_tool == 3;
     property <string> field_error: EditorModel.tier_form_error_field;
-
-    // Clears a stale validation-error marker the moment the field it points at is
-    // retyped, the same rule as `TierFormTab.clear_field_error`: used from each
-    // field's own user-edit event, never a `changed` handler (which would also fire
-    // for `EditorInspector`'s own programmatic seeding).
-    function clear_field_error(field: string) {
-        if EditorModel.tier_form_error_field == field {
-            EditorModel.tier_form_error_field = "";
-            EditorModel.tier_form_error = "";
-        }
+    property <string> not_ready: root.gap.text == "" ? ""
+        : (root.loaded_tier_index < 0 ? "Not ready to add: " : "Not ready to save: ") + root.gap.text;
+    // A field is marked for a refused save, or for a value that cannot be right. A blank one is not: the cutter has
+    // not come to it yet.
+    pure function marked(field: string) -> bool {
+        return root.field_error == field || (root.gap.field == field && !root.gap.blank);
     }
+
     function pick_tool(index: int) {
         root.c_tool = index;
-        root.clear_field_error("tool");
-        root.clear_field_error("tool_angle");
+        TierCommit.clear_field_error("tool");
+        TierCommit.clear_field_error("tool_angle");
     }
 
     spacing: 10px;
@@ -198,136 +202,95 @@ export component ConcaveFormTab inherits VerticalLayout {
         color: Theme.text-muted;
         wrap: word-wrap;
     }
-    if root.show_dirty_warning: Rectangle {
-        background: Theme.bg-input;
-        border-radius: Theme.radius-sm;
-        border-width: 1px;
-        border-color: Theme.accent-amber;
-        VerticalLayout {
-            padding: 6px;
-            spacing: 4px;
-            WarningLine {
-                text: root.dirty_warning_refused
-                    ? "Your change to Tier #" + (root.loaded_tier_index + 1)
-                        + " cannot be applied (see the marked field). The table's selection has moved on, but this form still shows your draft."
-                    : "You have unsaved changes to "
-                    + (root.loaded_tier_index < 0 ? "the new tier draft" : "Tier #" + (root.loaded_tier_index + 1))
-                    + ". The table's selection has moved on, but this form still shows your draft.";
-            }
-            HorizontalLayout {
-                spacing: 6px;
-                TipButton {
-                    enabled: root.unlocked;
-                    text: "Keep Draft";
-                    hint: "Keep your unsaved changes in this form. The table's selection stays where it is.";
-                    clicked => { root.keep_draft(); }
-                }
-                TipButton {
-                    enabled: root.unlocked;
-                    text: root.pending_load_index < 0
-                        ? "Discard Draft, Start New"
-                        : "Discard Draft, Load #" + (root.pending_load_index + 1);
-                    hint: root.pending_load_index < 0
-                        ? "Throw away your unsaved changes and start a blank new tier."
-                        : "Throw away your unsaved changes and show the tier you selected in the table.";
-                    clicked => { root.confirm_discard_and_load(); }
-                }
-            }
-        }
-    }
-    if root.show_external_change && !root.show_dirty_warning: Rectangle {
-        background: Theme.bg-input;
-        border-radius: Theme.radius-sm;
-        border-width: 1px;
-        border-color: Theme.accent-amber;
-        VerticalLayout {
-            padding: 6px;
-            spacing: 4px;
-            WarningLine {
-                text: "Tier #" + (root.loaded_tier_index + 1)
-                    + " changed in the design after you started this draft. Saving writes your draft over that change.";
-            }
-            HorizontalLayout {
-                spacing: 6px;
-                TipButton {
-                    enabled: root.unlocked;
-                    text: "Reload From Design";
-                    hint: "Drop your unsaved changes and show the tier as the design now has it.";
-                    clicked => { root.reload_from_design(); }
-                }
-                TipButton {
-                    enabled: root.unlocked;
-                    text: "Keep Draft";
-                    hint: "Keep your unsaved changes and hide this notice.\nSaving writes them over the change in the design.";
-                    clicked => { root.dismiss_external_change(); }
-                }
-            }
-        }
+    if root.show_dirty_warning || root.show_external_change: TierDraftWarnings {
+        unlocked: root.unlocked;
+        show_dirty_warning: root.show_dirty_warning;
+        dirty_warning_refused: root.dirty_warning_refused;
+        show_external_change: root.show_external_change;
+        loaded_tier_index: root.loaded_tier_index;
+        pending_load_index: root.pending_load_index;
+        keep_draft => { root.keep_draft(); }
+        confirm_discard_and_load => { root.confirm_discard_and_load(); }
+        reload_from_design => { root.reload_from_design(); }
+        dismiss_external_change => { root.dismiss_external_change(); }
     }
 
     // --- The facet line: what the tier is called and where it sits on the gear.
     KitSection { label: "FACET LINE"; }
     VerticalLayout {
         spacing: 10px;
-        FormRow {
+        name_row := FormRow {
             horizontal-stretch: 1;
             label: "Name";
             label_width: 56px;
             tooltip: "Facet name. A concave tier may not reuse a flat tier's\nname, and nothing can meet it by name. See the glossary.";
-            invalid: root.field_error == "name";
-            LineEdit {
-                enabled: root.unlocked;
-                text <=> root.c_name;
-                accessible-label: "Facet Name";
-                accepted => { root.save_form(); }
-                changed has-focus => { EditorModel.text_focus = self.has-focus; }
-                edited => { root.clear_field_error("name"); }
+            invalid: root.marked("name");
+            name_field_hint := TipBox {
+                hint: name_row.tooltip;
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> root.c_name;
+                    accessible-label: "Facet Name";
+                    accessible-description: name_field_hint.said;
+                    accepted => { root.save_form(); }
+                    edited => { TierCommit.clear_field_error("name"); }
+                }
             }
         }
-        FormRow {
+        angle_row := FormRow {
             horizontal-stretch: 1;
             label: "Angle";
             label_width: 56px;
             tooltip: "Angle of the facet the tool leaves behind, in degrees from the\ngirdle plane. Type a minus sign for a facet on the pavilion\nside and none for the crown side; the tier table shows the\nplain number under a P or C label. See the glossary.";
-            invalid: Math.abs(root.c_angle.to-float()) > 90 || root.field_error == "angle";
-            LineEdit {
-                enabled: root.unlocked;
-                text <=> root.c_angle;
-                placeholder-text: "e.g. -42";
-                accessible-label: "Angle in Degrees";
-                accepted => { root.save_form(); }
-                changed has-focus => { EditorModel.text_focus = self.has-focus; }
-                edited => { root.clear_field_error("angle"); }
+            invalid: root.marked("angle");
+            angle_field_hint := TipBox {
+                hint: angle_row.tooltip;
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> root.c_angle;
+                    placeholder-text: "e.g. -42";
+                    accessible-label: "Angle in Degrees";
+                    accessible-description: angle_field_hint.said;
+                    accepted => { root.save_form(); }
+                    edited => { TierCommit.clear_field_error("angle"); }
+                }
             }
         }
     }
-    FormRow {
+    indices_row := FormRow {
         label: "Indices";
         label_width: 56px;
         tooltip: "Gear positions the tool is placed at, comma-separated.\nOne tool placement is cut at each. See the glossary.";
-        invalid: root.field_error == "indices";
-        LineEdit {
-            enabled: root.unlocked;
-            text <=> root.c_indices;
-            placeholder-text: "e.g. 0, 24, 48, 72";
-            accessible-label: "Index Positions";
-            accepted => { root.save_form(); }
-            changed has-focus => { EditorModel.text_focus = self.has-focus; }
-            edited => { root.clear_field_error("indices"); }
+        invalid: root.marked("indices");
+        indices_field_hint := TipBox {
+            hint: indices_row.tooltip;
+            LineEdit {
+                enabled: root.unlocked;
+                text <=> root.c_indices;
+                placeholder-text: "e.g. 0, 24, 48, 72";
+                accessible-label: "Index Positions";
+                accessible-description: indices_field_hint.said;
+                accepted => { root.save_form(); }
+                edited => { TierCommit.clear_field_error("indices"); }
+            }
         }
     }
-    FormRow {
+    note_row := FormRow {
         label: "Note";
         label_width: 56px;
         tooltip: "Free-text cutting instructions, printed on the facet line of the cutting sheet.";
-        LineEdit {
+        note_field_hint := TipBox {
+            hint: note_row.tooltip;
             horizontal-stretch: 1;
-            enabled: root.unlocked;
-            text <=> root.c_instructions;
-            placeholder-text: "optional";
-            accessible-label: "Cutting Instructions";
-            accepted => { root.save_form(); }
-            changed has-focus => { EditorModel.text_focus = self.has-focus; }
+            LineEdit {
+                horizontal-stretch: 1;
+                enabled: root.unlocked;
+                text <=> root.c_instructions;
+                placeholder-text: "optional";
+                accessible-label: "Note, Cutting Instructions";
+                accessible-description: note_field_hint.said;
+                accepted => { root.save_form(); }
+            }
         }
     }
 
@@ -389,144 +352,125 @@ export component ConcaveFormTab inherits VerticalLayout {
             }
         }
     }
-    // The tool against the stone: where it sits and how it is turned.
-    Rectangle {
-        height: 120px;
-        border-radius: 10px;
-        background: Theme.chart-bg;
-        border-width: 1px;
-        border-color: Theme.chart-border;
-        clip: true;
-        accessible-role: AccessibleRole.image;
-        accessible-label: "Tool on the stone";
-        accessible-description: "Turn " + (root.c_theta == "" ? "0" : root.c_theta) + " degrees, D/W " + root.c_diameter
-            + ", at X " + (root.c_x == "" ? "0" : root.c_x) + ", Y " + (root.c_y == "" ? "0" : root.c_y) + ", Z " + (root.c_z == "" ? "0" : root.c_z);
-        Text { x: 12px; y: 8px; text: "TOOL ON THE STONE"; font-size: 9px; font-weight: 700; letter-spacing: 0.8px; color: Theme.text-muted; }
-        Path {
-            x: 24px;
-            y: 28px;
-            width: parent.width * 0.5;
-            height: 78px;
-            viewbox-width: 300;
-            viewbox-height: 100;
-            commands: "M0 100 L150 10 L300 100";
-            stroke: Theme.text-secondary;
-            stroke-width: 1.4px;
-            fill: transparent;
-        }
-        Rectangle {
-            x: 24px + parent.width * 0.5 * 0.62;
-            y: 40px;
-            width: parent.width * 0.5 * 0.4;
-            height: 26px;
-            border-radius: 13px;
-            border-width: 1.5px;
-            border-color: Theme.accent-cyan;
-            background: Theme.tint-cyan;
-        }
-        Text {
-            x: parent.width * 0.5 + 40px;
-            y: 38px;
-            width: parent.width * 0.5 - 52px;
-            text: "turn " + (root.c_theta == "" ? "0" : root.c_theta) + "°  ·  D/W " + (root.c_diameter == "" ? "-" : root.c_diameter);
-            font-size: 11px;
-            color: Theme.accent-cyan;
-            overflow: elide;
-        }
-        Text {
-            x: parent.width * 0.5 + 40px;
-            y: 58px;
-            width: parent.width * 0.5 - 52px;
-            text: "at X " + (root.c_x == "" ? "0" : root.c_x) + ", Y " + (root.c_y == "" ? "0" : root.c_y) + ", Z " + (root.c_z == "" ? "0" : root.c_z);
-            font-size: 11px;
-            color: Theme.text-secondary;
-            overflow: elide;
-        }
+    // The tool against the stone, worked out from the fields with the code that places it there.
+    ToolPicture {
+        picture: TierDraft.concave_tool_picture(ConcaveDraft.draft(), EditorModel.gear_teeth);
+        values: "turn " + (root.c_theta == "" ? "0" : root.c_theta) + "°  ·  D/W " + (root.c_diameter == "" ? "-" : root.c_diameter)
+            + "  ·  at X " + (root.c_x == "" ? "0" : root.c_x) + ", Y " + (root.c_y == "" ? "0" : root.c_y) + ", Z " + (root.c_z == "" ? "0" : root.c_z);
     }
     VerticalLayout {
         spacing: 10px;
-        FormRow {
+        turn_row := FormRow {
             horizontal-stretch: 1;
             label: "Turn";
             label_width: 56px;
             tooltip: "Azimuth of the tool's axis around the stone, in degrees. Blank is 0.";
-            invalid: root.field_error == "theta";
-            LineEdit {
-                enabled: root.unlocked;
-                text <=> root.c_theta;
-                placeholder-text: "0";
-                accessible-label: "Tool Azimuth in Degrees";
-                accepted => { root.save_form(); }
-                changed has-focus => { EditorModel.text_focus = self.has-focus; }
-                edited => { root.clear_field_error("theta"); }
+            invalid: root.marked("theta");
+            turn_field_hint := TipBox {
+                hint: turn_row.tooltip;
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> root.c_theta;
+                    placeholder-text: "0";
+                    accessible-label: "Turn, Tool Azimuth in Degrees";
+                    accessible-description: turn_field_hint.said;
+                    accepted => { root.save_form(); }
+                    edited => { TierCommit.clear_field_error("theta"); }
+                }
             }
         }
-        FormRow {
+        diameter_row := FormRow {
             horizontal-stretch: 1;
             label: "D/W";
             label_width: 56px;
-            tooltip: "Tool diameter over stone width (D/W). Must be positive.";
-            invalid: root.field_error == "diameter";
-            LineEdit {
-                enabled: root.unlocked;
-                text <=> root.c_diameter;
-                placeholder-text: "e.g. 0.25";
-                accessible-label: "Tool Diameter over Stone Width";
-                accepted => { root.save_form(); }
-                changed has-focus => { EditorModel.text_focus = self.has-focus; }
-                edited => { root.clear_field_error("diameter"); }
+            tooltip: "Tool diameter over girdle width (D/W). Must be positive.";
+            invalid: root.marked("diameter");
+            diameter_field_hint := TipBox {
+                hint: diameter_row.tooltip;
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> root.c_diameter;
+                    placeholder-text: "e.g. 0.25";
+                    accessible-label: "D/W, Tool Diameter over Girdle Width";
+                    accessible-description: diameter_field_hint.said;
+                    accepted => { root.save_form(); }
+                    edited => { TierCommit.clear_field_error("diameter"); }
+                }
             }
         }
     }
     FormRow {
         label: "Position";
         label_width: 56px;
-        tooltip: "Displacement of the tool from its default position,\nas ratios of the stone width. Blank is 0.";
-        invalid: root.field_error == "x" || root.field_error == "y" || root.field_error == "z";
-        LineEdit {
+        tooltip: "Displacement of the tool from its default position,\nas ratios of the girdle width. Blank is 0.";
+        invalid: root.marked("x") || root.marked("y") || root.marked("z");
+        // `min-width: 0px`: three fields of the style's 160 px minimum do not fit a narrow dock.
+        position_x_field_hint := TipBox {
+            hint: "Move the tool along X as a ratio of the girdle width. Blank is 0.";
             horizontal-stretch: 1;
-            enabled: root.unlocked;
-            text <=> root.c_x;
-            placeholder-text: "X";
-            accessible-label: "Tool Displacement X";
-            accepted => { root.save_form(); }
-            changed has-focus => { EditorModel.text_focus = self.has-focus; }
-            edited => { root.clear_field_error("x"); }
+            min-width: 0px;
+            LineEdit {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                enabled: root.unlocked;
+                text <=> root.c_x;
+                placeholder-text: "X";
+                accessible-label: "Position X, Tool Displacement";
+                accessible-description: position_x_field_hint.said;
+                accepted => { root.save_form(); }
+                edited => { TierCommit.clear_field_error("x"); }
+            }
         }
-        LineEdit {
+        position_y_field_hint := TipBox {
+            hint: "Move the tool along Y as a ratio of the girdle width. Blank is 0.";
             horizontal-stretch: 1;
-            enabled: root.unlocked;
-            text <=> root.c_y;
-            placeholder-text: "Y";
-            accessible-label: "Tool Displacement Y";
-            accepted => { root.save_form(); }
-            changed has-focus => { EditorModel.text_focus = self.has-focus; }
-            edited => { root.clear_field_error("y"); }
+            min-width: 0px;
+            LineEdit {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                enabled: root.unlocked;
+                text <=> root.c_y;
+                placeholder-text: "Y";
+                accessible-label: "Position Y, Tool Displacement";
+                accessible-description: position_y_field_hint.said;
+                accepted => { root.save_form(); }
+                edited => { TierCommit.clear_field_error("y"); }
+            }
         }
-        LineEdit {
+        position_z_field_hint := TipBox {
+            hint: "Move the tool along Z as a ratio of the girdle width. Blank is 0.";
             horizontal-stretch: 1;
-            enabled: root.unlocked;
-            text <=> root.c_z;
-            placeholder-text: "Z";
-            accessible-label: "Tool Displacement Z";
-            accepted => { root.save_form(); }
-            changed has-focus => { EditorModel.text_focus = self.has-focus; }
-            edited => { root.clear_field_error("z"); }
+            min-width: 0px;
+            LineEdit {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                enabled: root.unlocked;
+                text <=> root.c_z;
+                placeholder-text: "Z";
+                accessible-label: "Position Z, Tool Displacement";
+                accessible-description: position_z_field_hint.said;
+                accepted => { root.save_form(); }
+                edited => { TierCommit.clear_field_error("z"); }
+            }
         }
     }
-    FormRow {
-        label: "Tool angle";
+    tool_angle_row := FormRow {
+        label: "Tool Angle";
         label_width: 56px;
         tooltip: "Included angle of a cone or disc, in degrees. Only those\ntwo tools have one; leave it blank for the others.";
-        invalid: root.field_error == "tool_angle";
-        LineEdit {
-            enabled: root.unlocked && root.has_tool_angle;
-            text <=> root.c_tool_angle;
-            placeholder-text: root.has_tool_angle ? "e.g. 60" : "n/a (cones and discs only)";
-            accessible-label: "Tool Included Angle in Degrees";
-            accepted => { root.save_form(); }
-            changed has-focus => { EditorModel.text_focus = self.has-focus; }
-            edited => { root.clear_field_error("tool_angle"); }
+        invalid: root.marked("tool_angle");
+        tool_angle_field_hint := TipBox {
+            hint: tool_angle_row.tooltip;
+            reason: !root.has_tool_angle ? "Only cones and discs take an included tool angle." : "";
+            LineEdit {
+                enabled: root.unlocked && root.has_tool_angle;
+                text <=> root.c_tool_angle;
+                placeholder-text: root.has_tool_angle ? "e.g. 60" : "n/a (cones and discs only)";
+                accessible-label: "Tool Angle, Included Angle in Degrees";
+                accessible-description: tool_angle_field_hint.said;
+                accepted => { root.save_form(); }
+                edited => { TierCommit.clear_field_error("tool_angle"); }
+            }
         }
     }
     HorizontalLayout {
@@ -536,8 +480,8 @@ export component ConcaveFormTab inherits VerticalLayout {
         KitSegmentBar {
             width: stroke_row.preferred-width + 4px;
             accessible-role: AccessibleRole.groupbox;
-            accessible-label: "Reciprocating (Stroked Back and Forth)";
-            accessible-description: "Reciprocating: the tool is stroked back and forth. Unticked, it is plunged straight in.";
+            accessible-label: "Stroke";
+            accessible-description: "Back and Forth strokes the tool along its axis (reciprocating on the cutting sheet). One Way plunges it straight in.";
             stroke_row := HorizontalLayout {
                 x: 2px;
                 padding: 2px;
@@ -569,8 +513,8 @@ export component ConcaveFormTab inherits VerticalLayout {
         ink: Theme.accent-ruby;
     }
     // What is still missing before Add or Save can be pressed.
-    if root.missing != "" && EditorModel.tier_form_error == "": WrapNote {
-        text: "To add this tier: " + root.missing;
+    if root.not_ready != "" && EditorModel.tier_form_error == "": WrapNote {
+        text: root.not_ready;
         font_size: 10px;
     }
 
@@ -602,11 +546,10 @@ export component ConcaveFormTab inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; }
         TipButton {
             text: root.loaded_tier_index < 0 ? "Add Concave Tier" : "Save Concave Tier";
-            hint: root.missing != ""
-                ? "Not ready yet: " + root.missing
-                : (root.loaded_tier_index < 0
-                    ? "Add the tier in the form to the design. It is one Undo step."
-                    : "Write the changes in the form onto the selected tier. It is one Undo\nstep; the table's mast and solve columns go stale until you Solve.");
+            hint: root.loaded_tier_index < 0
+                ? "Add the tier in the form to the design. It is one Undo step."
+                : "Write the changes in the form onto the selected tier. It is one Undo\nstep; the table's mast and solve columns go stale until you Solve.";
+            reason: root.not_ready != "" ? root.not_ready : GuideModel.locked_hint;
             primary: true;
             enabled: root.can_save;
             clicked => { root.save_form(); }

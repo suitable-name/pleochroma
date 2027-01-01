@@ -1,0 +1,134 @@
+import { Theme } from "theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { PreferencesModel } from "../models/preferences_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The Simple | Advanced pill in the header, ported from the desktop's pill
+// (`apps/pleochroma-cut/ui/components/header.slint`). It is the same switch as the
+// Preferences dialog's Interface section (`PreferencesModel.simple-mode`): the lit half is
+// the current mode. Greyed and locked while the guided tour locks the advanced group
+// (`GuideModel.allows-advanced()`), like the Preferences menu item. Actions stay gated by
+// `GuideModel.allows-advanced()`; `GuideModel.shows-advanced()` decides only what is
+// visible.
+export component ModeSwitch inherits Rectangle {
+    width: 144px;
+    height: 24px;
+    border-radius: 12px;
+    background: Theme.bg-input;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    clip: true;
+    opacity: GuideModel.allows-advanced() ? 1.0 : 0.5;
+
+    // The Simple or Advanced tutorial outlines the whole pill; `z` keeps the outline over
+    // the two halves, and it handles no pointer events.
+    if GuideModel.highlight-target == "mode_switch": Rectangle {
+        z: 5;
+        border-width: 2px;
+        border-color: Theme.accent-cyan;
+        border-radius: 12px;
+    }
+
+    // 1px of padding keeps the selected half's fill inside the pill's own outline.
+    HorizontalLayout {
+        padding: 1px;
+        Rectangle {
+            background: PreferencesModel.simple-mode ? Theme.primary : transparent;
+            border-radius: 11px;
+            border-width: simple_focus.has-focus ? 2px : 0px;
+            border-color: Theme.accent-cyan;
+            accessible-role: AccessibleRole.radio-button;
+            accessible-label: "Simple Interface";
+            accessible-description: "Show only the controls most designs need. Nothing is deleted or changed in your designs.";
+            accessible-checkable: true;
+            accessible-checked: PreferencesModel.simple-mode;
+            accessible-enabled: GuideModel.allows-advanced();
+            accessible-action-default => {
+                if GuideModel.allows-advanced() && !PreferencesModel.simple-mode {
+                    PreferencesModel.simple-mode-picked(true);
+                }
+            }
+            // Tab reaches each half; Space or Enter picks it.
+            simple_focus := FocusScope {
+                enabled: GuideModel.allows-advanced();
+                key-pressed(event) => {
+                    if !self.enabled { return reject; }
+                    if event.text == Key.Space || event.text == Key.Return {
+                        if !PreferencesModel.simple-mode {
+                            PreferencesModel.simple-mode-picked(true);
+                        }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            Text {
+                text: "Simple";
+                font-size: 11px;
+                font-weight: 600;
+                color: PreferencesModel.simple-mode ? Theme.text-on-primary : Theme.text-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                enabled: GuideModel.allows-advanced();
+                mouse-cursor: pointer;
+                clicked => {
+                    if !PreferencesModel.simple-mode {
+                        PreferencesModel.simple-mode-picked(true);
+                    }
+                }
+            }
+        }
+        Rectangle {
+            background: !PreferencesModel.simple-mode ? Theme.primary : transparent;
+            border-radius: 11px;
+            border-width: advanced_focus.has-focus ? 2px : 0px;
+            border-color: Theme.accent-cyan;
+            accessible-role: AccessibleRole.radio-button;
+            accessible-label: "Advanced Interface";
+            accessible-description: "Show every control. Nothing is deleted or changed in your designs.";
+            accessible-checkable: true;
+            accessible-checked: !PreferencesModel.simple-mode;
+            accessible-enabled: GuideModel.allows-advanced();
+            accessible-action-default => {
+                if GuideModel.allows-advanced() && PreferencesModel.simple-mode {
+                    PreferencesModel.simple-mode-picked(false);
+                }
+            }
+            advanced_focus := FocusScope {
+                enabled: GuideModel.allows-advanced();
+                key-pressed(event) => {
+                    if !self.enabled { return reject; }
+                    if event.text == Key.Space || event.text == Key.Return {
+                        if PreferencesModel.simple-mode {
+                            PreferencesModel.simple-mode-picked(false);
+                        }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            Text {
+                text: "Advanced";
+                font-size: 11px;
+                font-weight: 600;
+                color: !PreferencesModel.simple-mode ? Theme.text-on-primary : Theme.text-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                enabled: GuideModel.allows-advanced();
+                mouse-cursor: pointer;
+                clicked => {
+                    if PreferencesModel.simple-mode {
+                        PreferencesModel.simple-mode-picked(false);
+                    }
+                }
+            }
+        }
+    }
+    Tooltip { TooltipText { text: GuideModel.allows-advanced()
+        ? @markdown("Simple shows the controls most designs need. Advanced shows every control. It only hides or shows controls: your designs and settings are never changed. Change it any time.")
+        : @markdown("\{GuideModel.locked-hint}"); } }
+}

@@ -2,8 +2,8 @@
 // larger drag handles, plus the tutorial reset actions. Rust seeds these from the
 // settings file at start-up and persists every change
 // (`gui::preferences`, `AppSettings::{ui_mode, ui_scale_percent, tilt_average_range_deg, high_contrast,
-// large_handles, adaptive_viewport, path_cache_viewport, beam_viewport,
-// beam_instant_lighting, path_cache_disk_limit_gb,
+// large_handles, adaptive_viewport, path_cache_viewport,
+// path_cache_disk_limit_gb,
 // first_run_tour_done, tutorials_completed}`).
 //
 // Other components read `PreferencesModel.simple_mode` to hide the controls most designs
@@ -12,13 +12,11 @@
 export global PreferencesModel {
     // `true` shows only the controls most designs need; `false` shows every control.
     in-out property <bool> simple_mode: false;
-    // The chosen UI scale in percent: `0` follows the operating system (Automatic), else
-    // one of 75, 90, 100, 110, 125, 150, 175, 200. Applied at the next start.
-    in-out property <int> ui_scale_percent: 0;
     // The labels of the scale combo ("Automatic", "75 %", ...), pushed from Rust so the
     // list lives next to the rule that validates it.
     in property <[string]> ui_scale_options: [];
-    // Which of `ui_scale_options` is chosen; Rust keeps it in step with `ui_scale_percent`.
+    // Which of `ui_scale_options` is chosen; the first follows the operating system. Applied at
+    // the next start.
     in-out property <int> ui_scale_index: 0;
     // The labels of the Tilt Average Range combo ("±15°" ... "±90° (all tilts)"), pushed from Rust
     // so the list lives next to the rule that validates it.
@@ -36,31 +34,27 @@ export global PreferencesModel {
     // "Speed Up Still Views With a Path Cache": once the view has stood still for a while, the
     // live viewport builds a memory-only path cache for the stone. Off by default.
     in-out property <bool> path_cache_viewport: false;
-    // Whether the path cache can be used at all: Rust sets it at start-up, `false` under exit
-    // collection, the app's default estimator. The switch above is then greyed out with a note.
+    // Whether the path cache can be used at all, set by Rust at the start. `false` (under exit
+    // collection) hides the rows of the path cache; the stored values are kept.
     in property <bool> path_cache_available: true;
-    // Whether the Path-Traced view may beam trace: Rust sets it at start-up, `false` under exit
-    // collection. "Beam Tracing in Still Views" then says it serves the Ray-Traced view only.
-    in property <bool> beam_available: true;
     // "Instant Lighting Changes in the Ray-Traced View": a still Ray-Traced view keeps the stone's
     // light paths in memory and re-lights them at once when the lighting or exposure changes.
     // Off by default.
     in-out property <bool> instant_lighting: false;
-    // "Beam Tracing in Still Views": once the Path-Traced view has stood still, an eligible faceted
-    // stone is beam traced in the background. Off by default.
-    in-out property <bool> beam_viewport: false;
-    // "Instant Lighting Changes With Beams": the still view keeps its beams in memory and re-lights
-    // them at once. Off by default; the dialog enables it only while `beam_viewport` is on.
-    in-out property <bool> beam_instant_lighting: false;
     // The folder kept path caches live in (read-only here; Rust fills it in).
     in property <string> path_cache_dir: "";
-    // The most disk space kept path caches may use, in GB (`AppSettings::path_cache_disk_limit_gb`).
-    in-out property <int> path_cache_disk_limit_gb: 50;
-    // What "Clear Path Cache" last did, so the click is not silent. Empty before the first.
+    // What the field holds; Rust writes the saved limit back.
+    in-out property <string> path_cache_limit_text: "50";
+    // What the path cache buttons and the limit last did or could not do. Empty before the first.
     in property <string> path_cache_status: "";
+    in property <bool> path_cache_status_is_error: false;
     // `true` while the welcome tour is due to run (a brand-new install, or "Show the
     // Welcome Tour Again"). The tour itself reads this flag and clears it.
-    in-out property <bool> first_run_tour_pending: false;
+    in property <bool> first_run_tour_pending: false;
+    // What the last tutorial button did: "Saving...", then the success text once the settings
+    // writer confirmed it, or the failure (`tutorial_feedback_is_error`).
+    in property <string> tutorial_feedback: "";
+    in property <bool> tutorial_feedback_is_error: false;
     // Whether the Preferences dialog is open.
     in-out property <bool> dialog_open: false;
 
@@ -84,13 +78,8 @@ export global PreferencesModel {
     // The Instant Lighting Changes in the Ray-Traced View toggle changed (`instant_lighting`
     // already holds the new value).
     callback instant_lighting_changed(bool);
-    // The Beam Tracing in Still Views toggle changed (`beam_viewport` already holds the new value).
-    callback beam_viewport_changed(bool);
-    // The Instant Lighting Changes With Beams toggle changed (`beam_instant_lighting` already holds
-    // the new value).
-    callback beam_instant_lighting_changed(bool);
-    // The disk limit field changed (`path_cache_disk_limit_gb` already holds the new value).
-    callback path_cache_limit_changed(int);
+    // Enter, leaving the field or closing the dialog: apply the text.
+    callback path_cache_limit_entered();
     // "Open Folder": show the path cache folder in the file manager.
     callback open_path_cache_folder();
     // "Clear Path Cache", after the confirmation: delete every kept path cache.

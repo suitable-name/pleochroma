@@ -116,8 +116,35 @@ pub fn run_with(
     platform: &Arc<dyn Platform>,
     options: &RunOptions,
 ) -> Result<(), slint::PlatformError> {
+    run_app(platform, options, None)
+}
+
+/// [`run_with`] for the screenshot harness: after `delay`, `stage` puts the window into a state
+/// that is to be photographed (give [`RunOptions::screenshot`] a longer delay).
+///
+/// # Errors
+/// As [`run_with`].
+#[cfg(feature = "desktop-preview")]
+pub fn run_staged(
+    platform: &Arc<dyn Platform>,
+    options: &RunOptions,
+    delay: Duration,
+    stage: fn(&AppWindow),
+) -> Result<(), slint::PlatformError> {
+    run_app(platform, options, Some((delay, stage)))
+}
+
+/// What puts the window into a state that is to be photographed, and how long after the start.
+type Arrangement = (Duration, fn(&AppWindow));
+
+fn run_app(
+    platform: &Arc<dyn Platform>,
+    options: &RunOptions,
+    arrangement: Option<Arrangement>,
+) -> Result<(), slint::PlatformError> {
     // The app's fixed estimator; must be set before any frame is prepared.
     set_default_estimator(Estimator::APP_DEFAULT);
+    pleochroma_mobile_core::tasks::start_spare_thread();
     let window = AppWindow::new()?;
     if let Some((width, height)) = options.initial_size {
         window
@@ -160,6 +187,15 @@ pub fn run_with(
             None if options.view == Some(2) => screenshot_when_rendered(&window, &state, path),
             None => schedule_screenshot(&window, path, SCREENSHOT_DELAY),
         }
+    }
+
+    if let Some((delay, arrange)) = arrangement {
+        let weak = window.as_weak();
+        slint::Timer::single_shot(delay, move || {
+            if let Some(window) = weak.upgrade() {
+                arrange(&window);
+            }
+        });
     }
 
     tracing::info!("mobile app: event loop starting");

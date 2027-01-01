@@ -40,10 +40,6 @@ enum LengthPrefix {
 }
 
 /// A cursor over the file bytes that turns every short read into a typed error.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the four flags are independent parser observations, not one state"
-)]
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -53,10 +49,17 @@ struct Reader<'a> {
     saw_high_bit_length: bool,
     /// Read every string as Windows-1252, without trying UTF-8 first.
     windows_1252_only: bool,
-    /// Set when a string with non-ASCII bytes was valid UTF-8.
-    saw_utf8_text: bool,
-    /// Set when a string with non-ASCII bytes was not valid UTF-8.
-    saw_other_text: bool,
+    /// How the strings with non-ASCII bytes read so far decoded.
+    text_seen: TextSeen,
+}
+
+/// The two ways a string with non-ASCII bytes can decode.
+#[derive(Clone, Copy, Default)]
+struct TextSeen {
+    /// Some string was valid UTF-8.
+    utf8: bool,
+    /// Some string was not valid UTF-8.
+    other: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -67,8 +70,10 @@ impl<'a> Reader<'a> {
             prefix,
             saw_high_bit_length: false,
             windows_1252_only: false,
-            saw_utf8_text: false,
-            saw_other_text: false,
+            text_seen: TextSeen {
+                utf8: false,
+                other: false,
+            },
         }
     }
 
@@ -81,7 +86,7 @@ impl<'a> Reader<'a> {
     /// Whether some strings read as UTF-8 and others did not: the format is ANSI, so
     /// the file is one code page, and the UTF-8 readings are coincidences of the bytes.
     const fn mixed_encodings(&self) -> bool {
-        self.saw_utf8_text && self.saw_other_text
+        self.text_seen.utf8 && self.text_seen.other
     }
 
     const fn remaining(&self) -> usize {
@@ -141,9 +146,9 @@ impl<'a> Reader<'a> {
             // A byte-order mark is itself valid UTF-8, so the decoder borrows exactly when the
             // string is valid UTF-8.
             if matches!(text, Cow::Borrowed(_)) {
-                self.saw_utf8_text = true;
+                self.text_seen.utf8 = true;
             } else {
-                self.saw_other_text = true;
+                self.text_seen.other = true;
             }
         }
         Ok(text.into_owned())

@@ -3,16 +3,16 @@
 // The choice is stored in the metadata of the design file (`ri_min`, `ri_max`, `ri_range_source`);
 // the estimate is never stored as a number.
 //
-// Exported from `app.slint` so Rust can reach it.
+// Exported from `exports.slint` so Rust can reach it.
 
 export global RiFieldModel {
     // 0 Off, 1 From File, 2 Pleochroma estimate, 3 Type.
-    in-out property <int> source_index: 0;
+    in property <int> source_index: 0;
     // The loaded file states a range of its own (so "From File" is offered).
     in property <bool> file_states_range: false;
-    // "Type": the two ends as the user typed them.
-    in-out property <string> typed_low: "";
-    in-out property <string> typed_high: "";
+    // "Type": the two ends as the design has them; a typed text waits in `TypedDrafts`.
+    in property <string> typed_low: "";
+    in property <string> typed_high: "";
     // What the cutting sheet will print: "1.63 and up (Sapphire 1.768)".
     in property <string> preview: "";
     in property <string> error: "";
@@ -20,11 +20,14 @@ export global RiFieldModel {
     in property <bool> export_waiting: false;
 
     callback source_chosen(int);
-    // One of the two typed boxes was edited.
-    callback typed_edited();
-    // Cancel of the waiting export.
+    // Commits one typed end: "ri-low" or "ri-high" and the text. Answers "" or the sentence
+    // that says why not; it shows no message itself.
+    callback commit_ri_end(string, string) -> string;
+    // Cancel of the waiting export (button, Escape, X, backdrop): no sheet is written.
     callback cancel_export_wait();
-    // The sheet opened, was dropped with Esc, or another design is underneath: Rust writes the
-    // stored choice back into the properties above.
+    // "Export Without Range": the sheet is written without the RI range.
+    callback skip_export_wait();
+    // The sheet opened, or another design is underneath: Rust writes the stored choice back into
+    // the properties above.
     callback refresh_requested();
 }

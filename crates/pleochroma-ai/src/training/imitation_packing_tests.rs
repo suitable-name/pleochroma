@@ -255,37 +255,36 @@ fn tier_buckets_are_bounded_and_keep_small_designs_small() {
 }
 
 #[test]
-fn sentinel_padding_keeps_all_label_masks_zero_and_real_row_order() {
+fn direct_padding_keeps_all_label_masks_zero_and_real_row_order() {
     let fx = hand_built();
     let trainer = trainer(4, 0);
-    let prepared = trainer.pack_imitation_padded(&fx.batch(), &[1, 0], 4);
-    let gathered = prepared.gather_rows(&[1, 0, 1], &trainer.device);
-    assert_eq!(gathered.row_has_labels.len(), 4);
-    assert!(!gathered.row_has_labels[3]);
-    let globals = host_vec(gathered.globals).unwrap();
+    let packed = trainer.pack_imitation_padded(&fx.batch(), &[0, 1, 0], 4);
+    assert_eq!(packed.row_has_labels.len(), 4);
+    assert!(!packed.row_has_labels[3]);
+    let globals = host_vec(packed.globals).unwrap();
     assert_eq!(&globals[..GLOBAL_DIM], &fx.states[0][..GLOBAL_DIM]);
     assert_eq!(
         &globals[GLOBAL_DIM..2 * GLOBAL_DIM],
         &fx.states[1][..GLOBAL_DIM]
     );
     assert!(globals[3 * GLOBAL_DIM..].iter().all(|&v| v == 0.0));
-    let mt = gathered.mask.dims()[1];
+    let mt = packed.mask.dims()[1];
     assert!(
-        host_vec(gathered.mask).unwrap()[3 * mt..]
+        host_vec(packed.mask).unwrap()[3 * mt..]
             .iter()
             .all(|&v| v == 0.0)
     );
     assert!(
-        host_vec(gathered.labels.sens_mask).unwrap()[3 * mt * N_COMPONENTS..]
+        host_vec(packed.labels.sens_mask).unwrap()[3 * mt * N_COMPONENTS..]
             .iter()
             .all(|&v| v == 0.0)
     );
     assert!(
-        host_vec(gathered.labels.action_mask).unwrap()[3 * mt..]
+        host_vec(packed.labels.action_mask).unwrap()[3 * mt..]
             .iter()
             .all(|&v| v == 0.0)
     );
-    assert_eq!(host_vec(gathered.labels.gain_mask).unwrap()[3], 0.0);
+    assert_eq!(host_vec(packed.labels.gain_mask).unwrap()[3], 0.0);
 }
 
 #[test]
@@ -293,25 +292,24 @@ fn mini_batch_uses_its_own_tier_bucket_and_preserves_all_target_values() {
     let fx = hand_built();
     let trainer = trainer(4, 0);
     let mixed = trainer.pack_imitation_padded(&fx.batch(), &[0, 1], 4);
-    let compact = trainer.pack_imitation(&fx.batch(), &[1]);
+    let small = trainer.pack_imitation(&fx.batch(), &[1]);
     assert_eq!(mixed.mask.dims()[1], 4);
-    let small = mixed.gather_rows(&[1], &trainer.device);
     assert_eq!(small.mask.dims(), [1, 2]);
     assert_eq!(
         host_vec(small.tiers).unwrap(),
-        host_vec(compact.tiers).unwrap()
+        host_vec(mixed.tiers.narrow(0, 1, 1).narrow(1, 0, 2)).unwrap()
     );
     assert_eq!(
         host_vec(small.labels.sens_target).unwrap(),
-        host_vec(compact.labels.sens_target).unwrap()
+        host_vec(mixed.labels.sens_target.narrow(0, 1, 1).narrow(1, 0, 2)).unwrap()
     );
     assert_eq!(
         host_vec(small.labels.action_mask).unwrap(),
-        host_vec(compact.labels.action_mask).unwrap()
+        host_vec(mixed.labels.action_mask.narrow(0, 1, 1).narrow(1, 0, 2)).unwrap()
     );
     assert_eq!(
         host_vec(small.labels.gain_target).unwrap(),
-        host_vec(compact.labels.gain_target).unwrap()
+        host_vec(mixed.labels.gain_target.narrow(0, 1, 1)).unwrap()
     );
 }
 
@@ -325,12 +323,12 @@ fn masked_dummy_rows_preserve_every_loss_and_finite_optimizer_step() {
     let bucket = padded.pack_imitation_padded(&fx.batch(), &indices, 4);
     let config = single_step(3);
     let a = exact
-        .imitation_update(&plain, &[0, 1, 2], &config)
+        .reference_update(plain, &config)
         .unwrap()
         .stepped()
         .unwrap();
     let b = padded
-        .imitation_update(&bucket, &[0, 1, 2], &config)
+        .reference_update(bucket, &config)
         .unwrap()
         .stepped()
         .unwrap();
@@ -346,7 +344,6 @@ fn masked_dummy_rows_preserve_every_loss_and_finite_optimizer_step() {
         assert!((a - b).abs() <= 1.0e-4 * a.abs().max(1.0), "{a} vs {b}");
     }
     assert_eq!(padded.update_count(), 1);
-    assert_eq!(b.stages.max_minibatch_rows, 4);
 }
 
 #[test]
@@ -358,25 +355,9 @@ fn growing_small_replays_use_finite_small_row_buckets() {
             .train_imitation_epochs(&fixture.batch(), &single_step(256))
             .unwrap();
         assert_eq!(metrics.updates, 1);
-        assert_eq!(metrics.stages.max_minibatch_rows, count.next_power_of_two());
+        assert_eq!(metrics.stages.max_minibatch_rows, count);
         assert_eq!(metrics.stages.max_prepared_rows, count.next_power_of_two());
         assert_eq!(metrics.stages.prepared_windows, 1);
         assert!(metrics.stages.max_minibatch_rows < count * 2 + 1);
-    }
-}
-
-#[test]
-fn prepared_padding_never_pushes_a_fitting_minibatch_over_the_payload_budget() {
-    for (rows, dummy, capacity, expected) in [
-        (600, true, 1000, 600),
-        (512, true, 512, 512),
-        (511, true, 512, 512),
-        (500, false, 1000, 512),
-        (1200, true, 1000, 1200),
-    ] {
-        assert_eq!(prepared_row_count(rows, dummy, capacity), expected);
-        if rows <= capacity {
-            assert!(prepared_row_count(rows, dummy, capacity) <= capacity);
-        }
     }
 }

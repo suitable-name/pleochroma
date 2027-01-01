@@ -80,7 +80,7 @@ fn web_export_bytes_equal_the_desktop_export_for_a_fixed_sum() {
 /// pose and a noisy 3-sample sum low enough that the denoiser really filters.
 fn fixture_frame_parts() -> (u32, u32, Camera, Vec<GpuFacetPlane>, Vec<Vec3>) {
     let (width, height) = (24, 16);
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let sum = (0..(width * height) as usize)
         .map(|i| {
@@ -184,6 +184,20 @@ fn export_names_follow_the_desktop_default_template() {
     );
 }
 
+/// The browser's picture names follow the desktop's stem rule. Fails when a DEL
+/// character stays in the name or a long material name is not cut to 120 characters.
+#[test]
+fn export_names_use_the_shared_stem_rule() {
+    assert_eq!(
+        export_file_name("a\u{7f}b", 8, 6, 16, 5),
+        "gem_export_a_b_8x6_16spp_5.png"
+    );
+    assert_eq!(
+        export_file_name(&"m".repeat(300), 8, 6, 16, 5),
+        format!("gem_export_{}.png", "m".repeat(109))
+    );
+}
+
 #[test]
 fn export_sizes_keep_the_view_aspect_and_the_cap() {
     assert_eq!(export_size(800, 600, 1600), (1600, 1200));
@@ -203,7 +217,7 @@ fn the_last_export_color_space_index_matches_the_list() {
         MAX_EXPORT_COLOR_SPACE_INDEX as usize,
         EXPORT_COLOR_SPACES.len() - 1
     );
-    assert_eq!(color_space_label(export_color_space(2)), "Rec.2020");
+    assert_eq!(export_color_space(2).label(), "Rec.2020");
 }
 
 /// A Rec.2020 export is a PNG of the asked-for size that carries an embedded ICC profile
@@ -253,7 +267,7 @@ fn the_pill_rate_leaves_out_worker_start_up() {
 #[test]
 #[ignore = "timing probe, not a check"]
 fn denoise_timing_probe() {
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     for (width, height) in [(480_u32, 360_u32), (800, 600), (960, 720), (1600, 1200)] {
         let pixels = (width * height) as usize;

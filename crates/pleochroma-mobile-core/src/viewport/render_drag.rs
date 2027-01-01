@@ -169,5 +169,4 @@ impl LiveDrag {
 }
 
 #[cfg(test)]
-#[path = "render_drag_tests.rs"]
 mod tests;

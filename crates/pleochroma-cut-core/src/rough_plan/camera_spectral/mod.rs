@@ -50,6 +50,8 @@ pub use calibrate::{
     backlight_weights, calibrate_from_filters,
 };
 pub use fallback::MatrixXyzWhite;
+#[cfg(all(feature = "photo-decode", not(target_arch = "wasm32")))]
+pub(in crate::rough_plan) use fallback::invert3;
 pub use response::{CameraResponse, ResponseTier};
 
 /// First wavelength of the grid in nm.

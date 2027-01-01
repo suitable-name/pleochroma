@@ -10,8 +10,8 @@
 //! The lessons are `pleochroma_editor::guide`'s catalogue (`GuideCatalog`). The browser shows
 //! each lesson through the web overlay (`GuideCatalog::web_guide`): the browser's own wording,
 //! the steps it cannot do left out, its lock groups. Which lessons are offered is the shared
-//! offer table (`WebFeatures`, held by `pleochroma_web_core::guide_runner::Offers`), and the
-//! browser lists exactly those ([`offered_guides`], `editor::tutorials`). Every step is
+//! offer table (`WebLibrary`, held by `pleochroma_web_core::guide_runner::Offers`), and the
+//! browser lists exactly those ([`with_offers`], `editor::tutorials`). Every step is
 //! indexed in the web view of its lesson, never in the catalogue's (an omitted step shifts
 //! the later indices).
 //!
@@ -22,7 +22,8 @@
 //! moment before an automatic advance) and every lock: each control ANDs a
 //! `GuideModel.allows-*()` helper into its own `enabled`, driven by the current step's `allow`
 //! flags `push_guide` pushes. Rust's jobs are the content, reporting reached goals through
-//! `GuideModel.notify`, the events, the launch, and the tab session.
+//! `GuideModel.notify`, the events, the launch, and the tab session. The Render, Solid and
+//! Diagram view tabs are never locked.
 //!
 //! # Which action reports what
 //!
@@ -41,6 +42,8 @@
 //!   in the Solid view, anything not listed above);
 //! - when a step is entered (`GuideModel.step-entered`), so a goal that is already met
 //!   completes without waiting for another edit;
+//! - when Render Settings change (`render::panel::on_edited`), so choosing the renderer under
+//!   QUALITY completes a step that names it;
 //! - every 300 ms while the current step's goal reads the view tab or the inspector tab, which
 //!   change without the design changing (`GuideModel.poll`).
 //!
@@ -55,15 +58,19 @@
 //! three view tabs and five inspector tabs; `judge` maps the shared stage onto them, the panel
 //! offers the button when the window shows something else, and `apply_stage` goes there. The
 //! library panel, accordion sections, Parameters dock and camera pose are the desktop's and
-//! are ignored.
+//! are ignored. A stage that says how the Optimize tab's Keep the Design's Look switch stands
+//! sets the tick on step entry and on Show Me Where. A stage that names a History view puts
+//! the History tab on that view when it stands on another, on step entry and on Show Me
+//! Where. A stage that names an Optimize view picks that view at the top of the Optimize tab
+//! when another view is showing, on step entry (not when going Back to the step) and on Show
+//! Me Where.
 //!
 //! # Starting a lesson
 //!
 //! [`start_guide`] asks `plan_start` what the lesson begins with. A lesson that needs a design says
 //! so in a toast; a lesson that starts from a new design creates it the way the New Design dialog
 //! does (the unsaved-changes guard first) and opens when the design has arrived; a lesson on the
-//! open design opens at once. A lesson that starts from a library design (`OpenLibrary`)
-//! shows a toast instead: this build cannot open a library design.
+//! open design opens at once.
 //!
 //! # Next does it for me
 //!
@@ -80,36 +87,37 @@
 //! read back by [`restore`]. Without a v2 entry, the legacy `pleochroma.guide.v1` entry is
 //! read. The finished lessons are `editor::tutorials`'.
 
+mod launch;
 mod perform;
+mod place;
+mod stage;
 
 use crate::{
-    AppModel, AppWindow, ConfirmModel, GalleryModel, GuideAllow, GuideModel, GuideStepData,
-    InspectorModel,
+    AppModel, AppWindow, GuideAllow, GuideModel, GuideStepData, InspectorModel, OptimizeModel,
+    PreferencesModel, TutorialsModel,
     app::{
-        Ctx, persist,
-        push::{MessageKind, push_all, show_message},
-        solve::auto_solve,
-        state::{DesignSource, DesignState, SolveState, WebApp},
+        Ctx,
+        state::{SolveState, WebApp},
     },
-    editor::{tutorials, unsaved::confirm_discard},
+    editor::tutorials,
 };
-use pleochroma_cut_core::FreshDesignSpec;
-use pleochroma_editor::{
-    EditorSession,
-    guide::{
-        Group, Guide, GuideStep, LaunchStatus, NEW_DESIGN_CREATED, StartPlan, launch_status,
-        plan_start,
-    },
-    templates::template_cards,
+pub use launch::start_guide;
+use launch::{evaluate_launch, install_lesson_design, perform as perform_step, perform_tick};
+pub use place::restore;
+use place::schedule_save;
+use pleochroma_editor::guide::{
+    Group, Guide, GuideStep, HistoryView, Interface, NEW_DESIGN_CREATED, WebLibrary,
 };
 use pleochroma_web_core::{
-    guide::{GUIDE_KEY, GuideProgress},
     guide_event_log::EventLog,
-    guide_judge::{self as judge, RENDER_TAB, SOLID_TAB, Shown, UiFacts},
-    guide_runner::{AllowFlags, LAUNCH_GRACE_TICKS, Launch, Offers, observe, step_view},
-    storage_keys::{GuidePlace, guide_place_key},
+    guide_judge::{self as judge, UiFacts},
+    guide_runner::{AllowFlags, Launch, Offers, step_view},
 };
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, VecModel};
+use stage::{
+    apply_optimize_view, apply_stage, check_stage_alignment, current_lesson, current_wanted,
+    optimize_view_now,
+};
 use std::{cell::RefCell, time::Duration};
 
 /// Quiet time before a change of the guide's state is written.
@@ -128,10 +136,21 @@ const PERFORM_PATIENCE_TICKS: u32 = 20;
 /// Registered by [`register_performer`]; the step then completes the usual way once its goal holds.
 pub type Performer = fn(&Ctx, &GuideStep) -> bool;
 
+/// One step of one run of a lesson. An action that answers later carries it, and counts only
+/// while that run still stands on that step ([`raise_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LessonStep {
+    /// Which run of a lesson: every start and every restored place is a new one.
+    pub run: u64,
+    step: i32,
+}
+
 /// What the runner remembers between a lesson's steps.
 struct Runtime {
-    /// The lessons the browser offers (the catalogue and whether the web library exists, see
-    /// [`set_library_available`]).
+    /// Counts the lessons opened and restored ([`LessonStep::run`]).
+    run: u64,
+    /// The lessons the browser offers: the catalogue, whether the web library exists and the
+    /// offered lessons' web views (see [`set_library_available`]).
     offers: Offers,
     /// The running lesson as the web shows it.
     active: Option<Guide>,
@@ -148,6 +167,7 @@ struct Runtime {
 impl Runtime {
     fn new() -> Self {
         Self {
+            run: 0,
             offers: Offers::new(),
             active: None,
             events: EventLog::default(),
@@ -173,37 +193,42 @@ fn with<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
     RUNTIME.with_borrow_mut(f)
 }
 
-/// Tells the runner that the web library exists (or no longer does). The library lessons and
-/// the lessons built from a library design are offered from then on.
-pub fn set_library_available(available: bool) {
-    with(|rt| rt.offers.set_library(available));
-}
-
-/// The lessons the browser offers, as it shows them, in the learning path's order.
+/// The events reported since the current step began, oldest first.
 #[must_use]
-pub fn offered_guides() -> Vec<Guide> {
-    with(|rt| rt.offers.offered())
+pub fn reported_events() -> Vec<String> {
+    with(|rt| rt.events.as_slice().to_vec())
 }
 
-/// Lesson `id` as the browser shows it, or `None` when it is not offered.
+/// Tells the runner that the web library exists (or no longer does). The library lessons and
+/// the lessons built from a library design are offered from then on; an open tutorial browser
+/// lists them at once.
+pub fn set_library_available(ctx: &Ctx, available: bool) {
+    // The runner's borrow ends before the window is told: re-listing reads the offers.
+    let changed = with(|rt| rt.offers.set_library(available));
+    if changed && let Some(ui) = ctx.ui.upgrade() {
+        ui.global::<TutorialsModel>().invoke_refresh();
+    }
+}
+
+/// Whether the browser's library store exists (the offers' [`WebLibrary::Available`]), as the
+/// library screen's probe reported it.
+#[must_use]
+pub fn library_available() -> bool {
+    with(|rt| rt.offers.library() == WebLibrary::Available)
+}
+
+/// Runs `read` on the browser's offers ([`Offers::offered`] lists the lessons as it shows
+/// them, in the learning path's order). Nothing calls into Slint inside `read`.
+#[must_use]
+pub fn with_offers<R>(read: impl FnOnce(&Offers) -> R) -> R {
+    with(|rt| read(&rt.offers))
+}
+
+/// Lesson `id` as the browser shows it, or `None` when it is not offered. The lesson is
+/// cloned once; start, launch and restore each call it once.
 #[must_use]
 pub fn web_guide(id: &str) -> Option<Guide> {
-    with(|rt| rt.offers.web_guide(id))
-}
-
-/// Adds a lesson generated at run time (a lesson that rebuilds a library design, say) to the
-/// catalogue, so the browser lists it once the library exists and [`start_guide`] can start it.
-///
-/// # Errors
-///
-/// A lesson that is not fit to run, or whose id belongs to a built-in lesson, is refused with
-/// the reason (`GuideCatalog::add_generated`).
-#[expect(
-    dead_code,
-    reason = "the library UI lane registers its generated lessons"
-)]
-pub fn register_generated(guide: Guide) -> Result<(), String> {
-    with(|rt| rt.offers.register_generated(guide))
+    with(|rt| rt.offers.web_guide(id).cloned())
 }
 
 /// Registers the executor behind Next on a step with a recipe (`perform`, from [`wire`]).
@@ -213,21 +238,21 @@ pub fn register_performer(ui: &AppWindow, performer: Performer) {
     ui.global::<GuideModel>().set_performer_ready(true);
 }
 
-/// The lock groups a step leaves open (`pleochroma_web_core::guide_runner::allow_flags`) as the
-/// Slint `GuideAllow` struct.
+/// The lock groups a step leaves open (`pleochroma_web_core::guide_runner::AllowFlags`) as the
+/// Slint `GuideAllow` struct. The web locks no view tab, so `GuideAllow` has no field for
+/// `Group::ViewTabs`.
 const fn guide_allow(allow: AllowFlags) -> GuideAllow {
     GuideAllow {
-        new_design: allow.new_design,
-        tier_form: allow.tier_form,
-        tier_table: allow.tier_table,
-        design_settings: allow.design_settings,
-        solve: allow.solve,
-        preform_tab: allow.preform_tab,
-        advanced: allow.advanced,
-        view_tabs: allow.view_tabs,
-        file_ops: allow.file_ops,
-        history: allow.history,
-        concave_tier: allow.concave_tier,
+        new_design: allow.allows(Group::NewDesign),
+        tier_form: allow.allows(Group::TierForm),
+        tier_table: allow.allows(Group::TierTable),
+        design_settings: allow.allows(Group::DesignSettings),
+        solve: allow.allows(Group::Solve),
+        preform_tab: allow.allows(Group::PreformTab),
+        advanced: allow.allows(Group::Advanced),
+        file_ops: allow.allows(Group::FileOps),
+        history: allow.allows(Group::History),
+        concave_tier: allow.concave_tier(),
     }
 }
 
@@ -272,23 +297,14 @@ fn push_guide(ui: &AppWindow, guide: &Guide) {
 
 /// Pushes `guide`, makes it the running lesson and opens its first step. Any lesson that was
 /// open is replaced.
-fn open_guide(ui: &AppWindow, guide: &Guide) {
+pub fn open_guide(ui: &AppWindow, guide: &Guide) {
     push_guide(ui, guide);
     with(|rt| {
+        rt.run += 1;
         rt.active = Some(guide.clone());
         rt.events.clear();
         rt.perform_ticks = 0;
     });
-    // A first step that locks the Render tab is set up the way it describes, on the Solid tab.
-    let first_allows_render = guide
-        .steps
-        .first()
-        .is_none_or(|step| step.allow.contains(&Group::ViewTabs));
-    let app_model = ui.global::<AppModel>();
-    if !first_allows_render && app_model.get_view_tab() == RENDER_TAB {
-        app_model.set_view_tab(SOLID_TAB);
-        app_model.invoke_view_tab_changed(SOLID_TAB);
-    }
     ui.global::<GuideModel>().invoke_begin();
 }
 
@@ -309,11 +325,39 @@ fn ui_facts(ui: &AppWindow, app: &WebApp, step: &GuideStep) -> UiFacts {
     } else {
         None
     };
+    let m = ui.global::<OptimizeModel>();
+    let simple = ui.global::<PreferencesModel>().get_simple_mode();
+    let large_handles = ui.global::<PreferencesModel>().get_large_handles();
+    let high_contrast = ui.global::<PreferencesModel>().get_high_contrast();
+    let inspector = ui.global::<InspectorModel>();
     UiFacts {
+        multi_selected: app
+            .design
+            .as_ref()
+            .map(|d| d.session.multi_selected.clone()),
         solved_closed: closed,
         view_tab: ui.global::<AppModel>().get_view_tab(),
-        inspector_tab: ui.global::<InspectorModel>().get_tab(),
+        inspector_tab: inspector.get_tab(),
+        inspector_collapsed: inspector.get_collapsed(),
+        render_engine: app.settings.engine,
         masts,
+        optimize_aim: judge::optimize_aim_of(
+            &m.get_weight_windowing(),
+            &m.get_weight_extinction(),
+            &m.get_weight_tilt_brilliance(),
+            m.get_weight_yield(),
+        ),
+        interface: Some(if simple {
+            Interface::Simple
+        } else {
+            Interface::Advanced
+        }),
+        high_contrast: Some(high_contrast),
+        larger_handles: Some(large_handles),
+        history_view: HistoryView::from_index(inspector.get_history_view()),
+        optimize_view: optimize_view_now(ui),
+        library_narrowed: Some(crate::library::is_narrowed()),
+        rough_axis_known: crate::planner::rough_axis_known(),
     }
 }
 
@@ -341,6 +385,26 @@ pub fn raise(ctx: &Ctx, name: &str) {
         evaluate_launch(ctx);
     }
     check_now(ctx);
+}
+
+/// The step the open lesson stands on, or `None` while no lesson is open. Read it when the
+/// learner acts, before anything that answers later is started.
+#[must_use]
+pub fn current_step(ctx: &Ctx) -> Option<LessonStep> {
+    let ui = ctx.ui.upgrade()?;
+    let guide = ui.global::<GuideModel>();
+    guide.get_open().then(|| LessonStep {
+        run: with(|rt| rt.run),
+        step: guide.get_step_index(),
+    })
+}
+
+/// [`raise`] for an action that was asked for on `asked`: reported only while that run of the
+/// lesson still stands on that step, so a late answer earns nothing in another one.
+pub fn raise_for(ctx: &Ctx, asked: Option<LessonStep>, name: &str) {
+    if asked.is_some() && current_step(ctx) == asked {
+        raise(ctx, name);
+    }
 }
 
 /// Reports `key` as an event, the same as [`raise`].
@@ -386,15 +450,11 @@ fn run_check(ctx: &Ctx) -> bool {
         return false;
     };
     let design = app.design.as_ref().map(|design| &design.session.design);
+    let events = reported_events();
     let met = with(|rt| {
         let step = rt.active.as_ref()?.steps.get(index)?;
         let facts = ui_facts(&ui, &app, step);
-        Some(judge::goal_is_met(
-            step,
-            design,
-            &facts,
-            rt.events.as_slice(),
-        ))
+        Some(judge::goal_is_met(step, design, &facts, &events))
     });
     drop(app);
     if met == Some(true) {
@@ -418,62 +478,24 @@ fn check_now(ctx: &Ctx) {
     }
 }
 
-/// What the window shows of the current step's stage.
-fn shown_of(ui: &AppWindow) -> Shown {
-    let inspector = ui.global::<InspectorModel>();
-    Shown {
-        view_tab: ui.global::<AppModel>().get_view_tab(),
-        inspector_tab: inspector.get_tab(),
-        inspector_collapsed: inspector.get_collapsed(),
-        render_allowed: ui.global::<GuideModel>().invoke_allows_view_tabs(),
+/// Applies the Optimize tab's Keep the Design's Look switch when the step's stage says how it
+/// stands.
+fn apply_keep_look(ui: &AppWindow, wanted: judge::Wanted) {
+    if let Some(keep) = wanted.keep_look {
+        ui.global::<OptimizeModel>().set_keep_look(keep);
     }
 }
 
-/// What the current step asks of the window, if a lesson is open.
-fn current_wanted(ui: &AppWindow) -> Option<judge::Wanted> {
-    let model = ui.global::<GuideModel>();
-    if !model.get_open() {
-        return None;
-    }
-    let index = usize::try_from(model.get_step_index()).ok()?;
-    with(|rt| rt.active.as_ref().map(|guide| judge::wanted(guide, index)))
-}
-
-/// Tells `GuideModel` whether the window shows the tabs the current step needs, and what
-/// "Show Me Where" would do.
-fn check_stage_alignment(ui: &AppWindow) {
-    let Some(wanted) = current_wanted(ui) else {
-        return;
-    };
-    let model = ui.global::<GuideModel>();
-    match judge::mismatch(&wanted, &shown_of(ui)) {
-        Some(hint) => {
-            model.set_stage_hint(hint.into());
-            model.set_stage_mismatched(true);
-        }
-        None => model.set_stage_mismatched(false),
-    }
-}
-
-/// "Show Me Where": switches to the view tab and the inspector tab the current step needs.
-fn apply_stage(ui: &AppWindow) {
-    let Some(wanted) = current_wanted(ui) else {
-        return;
-    };
-    let (view, inspector) = judge::moves(&wanted, &shown_of(ui));
-    if let Some(tab) = view {
-        let app_model = ui.global::<AppModel>();
-        app_model.set_view_tab(tab);
-        app_model.invoke_view_tab_changed(tab);
-    }
-    if wanted.inspector_tab.is_some() {
-        let model = ui.global::<InspectorModel>();
-        if let Some(tab) = inspector {
-            model.set_tab(tab);
-        }
+/// Opens the History tab on the view a step's stage names when the tab stands on another
+/// view.
+pub(super) fn apply_history_view(ui: &AppWindow, view: HistoryView) {
+    let index = view.index();
+    let model = ui.global::<InspectorModel>();
+    if model.get_history_view() != index {
+        model.set_history_view(index);
+        model.set_tab(crate::editor::history::HISTORY_TAB);
         model.set_collapsed(false);
     }
-    check_stage_alignment(ui);
 }
 
 /// A step was entered (start, Next, an automatic advance, Back): forget the events of the step
@@ -492,6 +514,15 @@ fn step_entered(ctx: &Ctx) {
             rt.perform_ticks = 0;
         });
     }
+    if let Some(wanted) = current_wanted(&ui) {
+        apply_keep_look(&ui, wanted);
+        if let Some(view) = wanted.history_view {
+            apply_history_view(&ui, view);
+        }
+    }
+    if !revisiting && let Some((guide, index)) = current_lesson(&ui) {
+        apply_optimize_view(&ui, &guide, index);
+    }
     check_now(ctx);
 }
 
@@ -503,261 +534,6 @@ fn poll(ctx: &Ctx) {
     check_stage_alignment(&ui);
     if ui.global::<GuideModel>().get_current().watches_ui {
         run_check(ctx);
-    }
-}
-
-/// Next on an unfinished step: runs the step's recipe, then judges the goal as for any other
-/// route to it. The overlay layer's timer asks for ticks while the step is not done.
-fn perform(ctx: &Ctx, index: i32) {
-    let Some(ui) = ctx.ui.upgrade() else {
-        return;
-    };
-    let model = ui.global::<GuideModel>();
-    let found = usize::try_from(index).ok().and_then(|index| {
-        with(|rt| {
-            let step = rt.active.as_ref()?.steps.get(index)?.clone();
-            rt.perform_ticks = 0;
-            Some((step, rt.performer?))
-        })
-    });
-    let started = found.is_some_and(|(step, performer)| performer(ctx, &step));
-    if !started {
-        // Nothing to run: never promise what was not delivered.
-        model.set_perform_busy(false);
-        model.set_perform_failed(true);
-    }
-    check_now(ctx);
-}
-
-/// One tick while Next is doing a step: re-checks the goal, and gives up waiting after
-/// [`PERFORM_PATIENCE_TICKS`].
-fn perform_tick(ctx: &Ctx) {
-    check_now(ctx);
-    let Some(ui) = ctx.ui.upgrade() else {
-        return;
-    };
-    let model = ui.global::<GuideModel>();
-    if !model.get_perform_busy() {
-        return;
-    }
-    if model.get_step_done() {
-        model.set_perform_busy(false);
-        return;
-    }
-    let waited = with(|rt| {
-        rt.perform_ticks = rt.perform_ticks.saturating_add(1);
-        rt.perform_ticks
-    });
-    if waited >= PERFORM_PATIENCE_TICKS {
-        model.set_perform_busy(false);
-        model.set_perform_failed(true);
-    }
-}
-
-/// Starts lesson `id` as the browser shows it, after arranging the state it starts from. A
-/// lesson that cannot start says why in a toast and does not open.
-pub fn start_guide(ctx: &Ctx, id: &str) {
-    let Some(ui) = ctx.ui.upgrade() else {
-        return;
-    };
-    let Some(guide) = web_guide(id) else {
-        show_message(ctx, MessageKind::Error, "That tutorial is not available.");
-        return;
-    };
-    let has_design = ctx.state.borrow().design.is_some();
-    match plan_start(&guide.starting_state, has_design) {
-        StartPlan::Begin => open_guide(&ui, &guide),
-        StartPlan::Blocked(reason) => show_message(ctx, MessageKind::Info, reason),
-        StartPlan::CreateNew {
-            template_index,
-            spec,
-        } => {
-            with(|rt| {
-                rt.launch = Some(Launch {
-                    guide_id: guide.id.clone(),
-                    ticks: 0,
-                    design_arrived: false,
-                });
-            });
-            // The lesson opens when the design has arrived: at once, or after the unsaved
-            // changes question has been answered.
-            let c = ctx.clone();
-            confirm_discard(ctx, move || {
-                install_lesson_design(&c, *spec, template_index);
-            });
-            evaluate_launch(ctx);
-        }
-        StartPlan::OpenLibrary { .. } => show_message(
-            ctx,
-            MessageKind::Info,
-            "That tutorial starts from a library design, and this build cannot open one.",
-        ),
-    }
-}
-
-/// Installs the design a lesson starts from (the New Design dialog's own steps: the design
-/// replaces the open one, the dialog closes, the design is solved and saved), then reports
-/// `NEW_DESIGN_CREATED`, which opens the lesson that was waiting for it. Runs once nothing
-/// unsaved is at stake.
-fn install_lesson_design(ctx: &Ctx, spec: FreshDesignSpec, template_index: i32) {
-    let name = usize::try_from(template_index)
-        .ok()
-        .and_then(|index| template_cards().into_iter().nth(index))
-        .map_or_else(|| "Empty".to_owned(), |card| card.name);
-    let session = EditorSession::from_template(spec, template_index);
-    {
-        let mut app = ctx.state.borrow_mut();
-        app.replace_design(DesignState::new(
-            session,
-            DesignSource::Template(name.clone()),
-        ));
-        // A design the learner just created is unsaved until the first save.
-        if let Some(design) = app.design.as_mut() {
-            design.session.mark_unsaved();
-        }
-    }
-    if let Some(ui) = ctx.ui.upgrade() {
-        let gallery = ui.global::<GalleryModel>();
-        gallery.set_open(false);
-        gallery.set_selected_index(0);
-        push_all(&ui, &ctx.state.borrow());
-    }
-    auto_solve(ctx);
-    persist::schedule_save(ctx);
-    show_message(ctx, MessageKind::Success, &format!("New design: {name}."));
-    raise(ctx, NEW_DESIGN_CREATED);
-}
-
-/// Checks the launch in progress (if any): opens the lesson when its design has arrived, keeps
-/// waiting while the editor is still deciding, forgets the launch when nothing will deliver
-/// the design. Called right after the editor was asked, when the design arrives and on every
-/// `GuideModel.launch-tick`.
-fn evaluate_launch(ctx: &Ctx) {
-    let Some(ui) = ctx.ui.upgrade() else {
-        return;
-    };
-    let model = ui.global::<GuideModel>();
-    let Some(launch) = with(|rt| rt.launch.clone()) else {
-        model.set_launch_pending(false);
-        return;
-    };
-    let dialog_open = ui.global::<ConfirmModel>().get_open();
-    match launch_status(&observe(&launch, dialog_open), LAUNCH_GRACE_TICKS) {
-        LaunchStatus::Ready => {
-            with(|rt| rt.launch = None);
-            model.set_launch_pending(false);
-            if let Some(guide) = web_guide(&launch.guide_id) {
-                open_guide(&ui, &guide);
-            }
-        }
-        LaunchStatus::Waiting => {
-            with(|rt| {
-                if let Some(launch) = rt.launch.as_mut() {
-                    launch.ticks = if dialog_open {
-                        0
-                    } else {
-                        launch.ticks.saturating_add(1)
-                    };
-                }
-            });
-            model.set_launch_pending(true);
-        }
-        LaunchStatus::Abandoned => {
-            with(|rt| rt.launch = None);
-            model.set_launch_pending(false);
-        }
-    }
-}
-
-/// The guide's place as the panel holds it now.
-fn place_of(guide: &GuideModel<'_>) -> GuidePlace {
-    GuidePlace {
-        guide: guide.get_guide_id().to_string(),
-        open: guide.get_open(),
-        step: usize::try_from(guide.get_step_index()).unwrap_or(0),
-        collapsed: guide.get_collapsed(),
-        float_placed: guide.get_float_placed(),
-        float_x: guide.get_float_x(),
-        float_y: guide.get_float_y(),
-    }
-    .sanitized()
-}
-
-/// Writes the guide's place to the browser storage after a moment of quiet. Nothing is written
-/// before a lesson has been started.
-fn schedule_save(ctx: &Ctx) {
-    let weak = ctx.ui.clone();
-    SAVE.with(|timer| {
-        timer.start(TimerMode::SingleShot, SAVE_DEBOUNCE, move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let guide = ui.global::<GuideModel>();
-            if guide.get_guide_id().is_empty() {
-                return;
-            }
-            let key = guide_place_key();
-            match place_of(&guide).to_json() {
-                Ok(json) => persist::write(&key, &json),
-                Err(e) => persist::discard(&key, &e),
-            }
-        });
-    });
-}
-
-/// The stored place: the v2 entry, else the legacy `GUIDE_KEY` progress. An entry that does
-/// not parse is removed.
-fn stored_place() -> Option<GuidePlace> {
-    let key = guide_place_key();
-    if let Some(text) = persist::read(&key) {
-        return match GuidePlace::from_json(&text) {
-            Ok(place) => Some(place),
-            Err(e) => {
-                persist::discard(&key, &e);
-                None
-            }
-        };
-    }
-    let text = persist::read(GUIDE_KEY)?;
-    match GuideProgress::from_json(&text) {
-        Ok(legacy) => Some(GuidePlace::from_legacy(&legacy)),
-        Err(e) => {
-            persist::discard(GUIDE_KEY, &e);
-            None
-        }
-    }
-}
-
-/// Puts the stored place back (lesson, open, step, collapsed, panel position) and checks the
-/// restored step's goal against the restored design.
-///
-/// Call once at start-up, after the design has been restored and pushed. A lesson the browser no
-/// longer offers stays closed.
-pub fn restore(ctx: &Ctx) {
-    let Some(ui) = ctx.ui.upgrade() else {
-        return;
-    };
-    let Some(place) = stored_place() else {
-        return;
-    };
-    let Some(guide) = web_guide(&place.guide) else {
-        return;
-    };
-    push_guide(&ui, &guide);
-    let step = place.step_within(guide.steps.len());
-    with(|rt| {
-        rt.active = Some(guide);
-        rt.events.clear();
-    });
-    let model = ui.global::<GuideModel>();
-    model.set_step_index(i32::try_from(step).unwrap_or(0));
-    model.set_collapsed(place.collapsed);
-    model.set_float_placed(place.float_placed);
-    model.set_float_x(place.float_x);
-    model.set_float_y(place.float_y);
-    model.set_open(place.open);
-    if place.open {
-        step_entered(ctx);
     }
 }
 
@@ -775,7 +551,7 @@ pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     guide.on_poll(move || poll(&c));
     let c = ctx.clone();
-    guide.on_perform(move |index| perform(&c, index));
+    guide.on_perform(move |index| perform_step(&c, index));
     let c = ctx.clone();
     guide.on_perform_tick(move || perform_tick(&c));
     let c = ctx.clone();

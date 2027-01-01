@@ -1,6 +1,6 @@
 //! Deterministic geometry inputs. Exported files never trigger a library lookup.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use pleochroma::geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane, tool::ToolPrimitive};
 use std::path::Path;
 
@@ -34,28 +34,24 @@ impl Scene {
             .unwrap_or_default()
             .to_ascii_lowercase();
         ensure!(
-            matches!(extension.as_str(), "asc" | "psdd" | "pleochroma"),
+            matches!(extension.as_str(), "asc" | "psdd"),
             "{}: expected .asc or .psdd",
             path.display()
         );
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let (planes, tools) = match extension.as_str() {
-            "asc" => {
-                let text = pleochroma_formats::asc::decode_asc_bytes(&bytes);
-                let loaded = pleochroma_editor::loading::design_from_asc_text(
-                    &path.display().to_string(),
-                    &text,
-                    None,
-                )
-                .map_err(anyhow::Error::msg)?;
-                solved_geometry(&loaded.design)?
-            }
-            "psdd" | "pleochroma" => {
-                let loaded =
-                    pleochroma_cut_core::native::design_from_str(std::str::from_utf8(&bytes)?)?;
-                solved_geometry(&loaded.design)?
-            }
-            _ => bail!("{}: expected .asc or .psdd", path.display()),
+        let (planes, tools) = if extension == "asc" {
+            let text = pleochroma_formats::asc::decode_asc_bytes(&bytes);
+            let loaded = pleochroma_editor::loading::design_from_asc_text(
+                &path.display().to_string(),
+                &text,
+                None,
+            )
+            .map_err(anyhow::Error::msg)?;
+            solved_geometry(&loaded.design)?
+        } else {
+            let loaded =
+                pleochroma_cut_core::native::design_from_str(std::str::from_utf8(&bytes)?)?;
+            solved_geometry(&loaded.design)?
         };
         ensure!(!planes.is_empty(), "{} has no planes", path.display());
         ensure!(
@@ -82,12 +78,13 @@ fn solved_geometry(
         .map(|(normal, offset)| {
             // The native halfspace is n.x <= offset; GPU planes use n.x+d <= 0.
             let plane = normal.extend(-offset).as_vec4();
-            GpuFacetPlane::new(plane.truncate(), plane.w)
+            GpuFacetPlane::try_new(plane.truncate(), plane.w)
         })
-        .collect();
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok((planes, tools))
 }
 
+#[cfg(feature = "render-bench")]
 pub(super) fn checksum(bytes: &[u8]) -> String {
     let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)

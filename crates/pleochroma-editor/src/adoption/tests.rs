@@ -3,8 +3,12 @@
 //! goes through a real design (Cam's Portuguese, PC 45.140, public domain) and the solver.
 
 use super::*;
-use crate::loading::design_from_asc_text;
-use pleochroma_cut_core::{ConstraintTier, PreformSpec};
+use crate::{
+    EditorSession,
+    loading::design_from_asc_text,
+    test_support::{brilliant_session, imported as with_import, tier_with_indices, with_target},
+};
+use pleochroma_cut_core::{Edit, History, PreformSpec, TierTarget};
 
 /// Cam's Portuguese, verbatim, from the design library (`pleochroma_vault::test_designs`).
 fn cams_portuguese() -> Option<String> {
@@ -13,15 +17,15 @@ fn cams_portuguese() -> Option<String> {
 
 /// A tier pinned to `mast` whose file stated "meet the existing facets".
 fn imported(name: &str, angle_deg: f64, mast: f64) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: vec![0.0, 24.0, 48.0, 72.0],
-        constraint: MeetConstraint::ScaleReference(mast),
-        imported_meet: Some(MeetConstraint::MeetExisting),
-        original_notes: None,
-        detached: Vec::new(),
-    }
+    with_import(
+        tier_with_indices(
+            name,
+            angle_deg,
+            &[0.0, 24.0, 48.0, 72.0],
+            MeetConstraint::ScaleReference(mast),
+        ),
+        MeetConstraint::MeetExisting,
+    )
 }
 
 /// A design of the tiers `tiers`. It is never solved here: the tests hand in the masts.
@@ -69,16 +73,13 @@ fn capture_takes_the_pinned_tiers_that_have_a_meet_to_adopt() {
     ]);
 
     let baseline = AdoptionBaseline::capture(&design, None);
-    assert_eq!(
-        baseline.pinned,
-        [PinnedTier {
-            index: 0,
-            name: "P1".to_string(),
-            mast: 1.0,
-        }]
-    );
+    assert_eq!(baseline.offered.len(), 2);
+    assert_eq!(baseline.offered[0].index, 0);
+    assert_eq!(baseline.offered[0].name, "P1");
+    assert_eq!(baseline.offered[0].prior, DepthSource::Depth(1.0));
     // C1 follows another meet than the file's: adopting it has no pinned depth to compare.
-    assert_eq!(baseline.unpinned, 1);
+    assert_eq!(baseline.offered[1].index, 3);
+    assert_eq!(baseline.offered[1].prior, DepthSource::Meet);
     assert!(!baseline.is_empty());
 }
 
@@ -91,12 +92,12 @@ fn capture_keeps_to_the_positions_it_is_given() {
     ]);
     let selected = BTreeSet::from([0, 2]);
     let baseline = AdoptionBaseline::capture(&design, Some(&selected));
-    let positions: Vec<usize> = baseline.pinned.iter().map(|tier| tier.index).collect();
+    let positions: Vec<usize> = baseline.offered.iter().map(|tier| tier.index).collect();
     assert_eq!(positions, [0, 2]);
 
     let one = AdoptionBaseline::capture_one(&design, 1);
-    assert_eq!(one.pinned.len(), 1);
-    assert_eq!(one.pinned[0].name, "P2");
+    assert_eq!(one.offered.len(), 1);
+    assert_eq!(one.offered[0].name, "P2");
     assert!(AdoptionBaseline::capture_one(&design, 7).is_empty());
 }
 
@@ -196,14 +197,25 @@ fn more_than_three_moved_tiers_are_counted() {
 }
 
 #[test]
-fn an_undone_adopt_has_nothing_to_report() {
-    let design = design_of(vec![imported("P1", -43.0, 1.0)]);
-    let baseline = AdoptionBaseline::capture(&design, None);
-    // Not adopted: the tier is still pinned.
+fn an_unchanged_offer_has_nothing_to_report() {
+    let design = design_of(vec![imported("P1", -43.0, 1.0), imported("P2", -41.0, 0.9)]);
+    let baseline = AdoptionBaseline::capture_one(&design, 0);
+    assert!(!baseline.is_empty());
     assert_eq!(
-        baseline.report_at(&design, &solved_at(&[1.0]), Some(2.0), None),
+        baseline.report_at(&design, &solved_at(&[1.0, 0.9]), Some(2.0), None),
         None
     );
+}
+
+#[test]
+fn an_undone_adopt_has_nothing_to_report() {
+    let mut session = brilliant_session();
+    session.design.tiers[6].imported_meet = Some(MeetConstraint::MeetExisting);
+    let baseline = AdoptionBaseline::capture_one(&session.design, 6);
+    assert!(session.adopt_imported_meet(6).unwrap());
+    assert!(baseline.report(&session.design, &[]).is_some());
+    assert!(session.undo().unwrap().is_some());
+    assert_eq!(baseline.report(&session.design, &[]), None);
 }
 
 #[test]
@@ -227,19 +239,22 @@ fn a_tier_without_an_exact_solve_is_not_compared() {
 }
 
 #[test]
-fn a_stone_without_a_size_falls_back_to_the_pinned_depths() {
-    let mut design = design_of(vec![imported("", -43.0, 1.0)]);
-    let baseline = AdoptionBaseline::capture(&design, None);
-    adopt(&mut design, &[0]);
-    let report = baseline
-        .report_at(&design, &solved_at(&[1.1]), None, None)
-        .expect("the adopted tier is compared");
-    // Twice the largest pinned depth.
-    assert!((report.size - 2.0).abs() < 1e-12);
-    assert_eq!(
-        report.sentence(),
-        "Tier 1's meet lands 5.00 % of the stone's size shallower than its pinned depth."
-    );
+fn a_stone_without_a_measured_size_reports_mast_units() {
+    for mast in [1.0, 8.0] {
+        let mut design = design_of(vec![imported("", -43.0, mast)]);
+        let baseline = AdoptionBaseline::capture(&design, None);
+        adopt(&mut design, &[0]);
+        let report = baseline
+            .report_at(&design, &solved_at(&[mast + 0.1]), None, None)
+            .expect("the adopted tier is compared");
+        assert_eq!(report.size, 0.0);
+        assert_eq!(report.mm_per_unit, None);
+        assert!(!report.is_notable());
+        assert_eq!(
+            report.sentence(),
+            "tier 1 (P1)'s meet lands 0.1000 in mast units shallower than its pinned depth."
+        );
+    }
 }
 
 #[test]
@@ -340,8 +355,8 @@ fn a_refusal_says_which_tier_stays_pinned_and_why() {
         refusal(&design, &kept_pinned(&design, None)).expect("both blocks keep their only depth");
     assert_eq!(
         both.to_string(),
-        "Nothing is adopted: P1 and Tier 2 are the only fixed depths of their blocks, and every \
-         block needs one."
+        "Nothing is adopted: P1 and tier 2 (G1) are the only fixed depths of their blocks, and \
+         every block needs one."
     );
 }
 
@@ -355,8 +370,10 @@ fn a_real_design_reports_the_tier_it_adopts() {
         .design;
     let all = AdoptionBaseline::capture(&design, None);
     let position = all
-        .pinned
-        .last()
+        .offered
+        .iter()
+        .rev()
+        .find(|row| matches!(row.prior, DepthSource::Depth(_)))
         .expect("the file states meets, so there is a tier to adopt")
         .index;
     let baseline = AdoptionBaseline::capture_one(&design, position);
@@ -370,4 +387,202 @@ fn a_real_design_reports_the_tier_it_adopts() {
     assert_eq!(report.shifts.len() + report.unsolved, 1);
     assert!(report.size > 0.0);
     assert_ne!(report.sentence(), "");
+}
+
+#[test]
+fn a_target_tier_is_a_fixed_depth_of_its_block() {
+    let mut design = design_of(vec![imported("C1", 40.0, 1.0), imported("C2", 30.0, 0.9)]);
+    design.ensure_tier_ids();
+    let mut session = EditorSession::with_history(design, History::new());
+    with_target(&mut session, 0, TierTarget::DepthMm(1.0));
+    let design = &mut session.design;
+    design.tiers[0].constraint = MeetConstraint::MeetNamed(vec!["C2".to_string()]);
+    design.tiers[0].imported_meet = None;
+    assert_eq!(kept_pinned(design, None), [] as [(usize, Block); 0]);
+    assert_eq!(adoptable(design), [false, true]);
+    design.tiers[1].constraint = MeetConstraint::MeetExisting;
+    design.tiers[0].imported_meet = Some(MeetConstraint::MeetExisting);
+    assert_eq!(kept_pinned(design, None), [(0, Block::Crown)]);
+    assert_eq!(adoptable(design), [false, false]);
+}
+
+#[test]
+fn a_kept_tier_is_not_counted_as_adopted() {
+    let mut design = design_of(vec![imported("C1", 40.0, 1.0)]);
+    design.ensure_tier_ids();
+    let mut session = EditorSession::with_history(design, History::new());
+    with_target(&mut session, 0, TierTarget::DepthMm(1.0));
+    let baseline = AdoptionBaseline::capture(&session.design, None);
+    assert!(session.adopt_all_imported_meets().is_err());
+    let report = baseline.report(&session.design, &[]).unwrap();
+    assert_eq!(report.unpinned, 0);
+    assert_eq!(report.shifts, [] as [AdoptionShift; 0]);
+    assert_eq!(report.kept, ["C1"]);
+    assert_eq!(
+        report.sentence(),
+        "C1 stays pinned, because every block needs one fixed depth."
+    );
+}
+
+#[test]
+fn a_stated_depth_reports_its_move() {
+    let mut session = brilliant_session();
+    session.design.tiers[6].name = "P2".to_string();
+    session.design.tiers[6].constraint = MeetConstraint::ScaleReference(1.0);
+    session.design.tiers[6].imported_meet = Some(MeetConstraint::ScaleReference(0.9));
+    let baseline = AdoptionBaseline::capture_one(&session.design, 6);
+    assert!(session.adopt_imported_meet(6).unwrap());
+    let report = baseline.report(&session.design, &[]).unwrap();
+    assert_eq!(report.shifts.len(), 1);
+    assert!((report.shifts[0].shift + 0.1).abs() < 1e-12);
+    assert_eq!(
+        report.sentence(),
+        "P2's meet lands 0.1000 in mast units deeper than its pinned depth."
+    );
+}
+
+#[test]
+fn capture_counts_a_target_tier_as_unpinned() {
+    let mut session = brilliant_session();
+    with_target(&mut session, 6, TierTarget::DepthMm(1.0));
+    session.design.tiers[6].imported_meet = Some(MeetConstraint::ScaleReference(0.0));
+    let baseline = AdoptionBaseline::capture_one(&session.design, 6);
+    assert_eq!(
+        baseline.offered[0].prior,
+        DepthSource::Target(TierTarget::DepthMm(1.0))
+    );
+    assert_eq!(baseline.report(&session.design, &[]), None);
+    assert!(session.adopt_imported_meet(6).unwrap());
+    let report = baseline.report(&session.design, &[]).unwrap();
+    assert_eq!(report.unpinned, 1);
+    assert_eq!(report.shifts, [] as [AdoptionShift; 0]);
+    assert_eq!(
+        report.sentence(),
+        "1 adopted tier had no numeric mast to compare."
+    );
+    session.undo().unwrap();
+    assert_eq!(baseline.report(&session.design, &[]), None);
+}
+
+#[test]
+fn a_deleted_or_replaced_tier_cannot_inherit_an_adoption() {
+    let mut session = brilliant_session();
+    session.design.tiers[6].imported_meet = Some(MeetConstraint::MeetExisting);
+    let original = session.design.tier_id_at(6).unwrap();
+    let baseline = AdoptionBaseline::capture_one(&session.design, 6);
+    let mut replacement = session.design.tiers[6].clone();
+    replacement.constraint = MeetConstraint::MeetExisting;
+    session.apply(Edit::RemoveTier { index: 6 }).unwrap();
+    assert_eq!(baseline.report(&session.design, &[]), None);
+    session
+        .apply(Edit::AddTier {
+            index: 6,
+            tier: replacement,
+        })
+        .unwrap();
+    assert_ne!(session.design.tier_id_at(6), Some(original));
+    assert_eq!(baseline.report(&session.design, &[]), None);
+}
+
+#[test]
+fn a_failed_solve_cannot_supply_a_size_or_scale_for_an_explicit_shift() {
+    let mut session = brilliant_session();
+    session.design.girdle_diameter_mm = Some(6.5);
+    session.design.tiers[6].name = "P2".to_string();
+    let original = session.design.tiers[6].constraint.clone();
+    session.design.tiers[6].imported_meet = Some(original);
+    let mast = session.design.solve().unwrap()[6].mast;
+    session.design.tiers[6].constraint = MeetConstraint::ScaleReference(mast + 0.1);
+    let baseline = AdoptionBaseline::capture_one(&session.design, 6);
+    session.adopt_imported_meet(6).unwrap();
+    let mut solved = session.design.solve().unwrap();
+    let mm = baseline.report(&session.design, &solved).unwrap();
+    assert!(mm.size > 0.0 && mm.mm_per_unit.is_some());
+    assert!(mm.sentence().contains(" mm deeper"));
+    session.design.girdle_diameter_mm = None;
+    let percent = baseline.report(&session.design, &solved).unwrap();
+    assert_eq!(percent.mm_per_unit, None);
+    assert!(percent.sentence().contains(" % of the stone's size deeper"));
+    session.design.girdle_diameter_mm = Some(6.5);
+    solved[3].strategy = SolveStrategy::Failed;
+    let report = baseline.report(&session.design, &solved).unwrap();
+    assert_eq!(report.size, 0.0);
+    assert_eq!(report.mm_per_unit, None);
+    assert!(!report.is_notable());
+    assert_eq!(
+        report.sentence(),
+        "P2's meet lands 0.1000 in mast units deeper than its pinned depth."
+    );
+}
+
+#[test]
+fn invalid_masts_and_overflow_never_produce_a_numeric_shift() {
+    for (before, after) in [(f64::NAN, 1.0), (1.0, f64::INFINITY), (-f64::MAX, f64::MAX)] {
+        let mut design = design_of(vec![imported("P2", -43.0, before)]);
+        design.ensure_tier_ids();
+        design.tiers[0].imported_meet = Some(MeetConstraint::ScaleReference(after));
+        let baseline = AdoptionBaseline::capture(&design, None);
+        adopt(&mut design, &[0]);
+        let report = baseline.report(&design, &[]).unwrap();
+        assert_eq!(report.unpinned + report.unsolved, 1);
+        assert_eq!(report.shifts, [] as [AdoptionShift; 0]);
+        assert!(!report.sentence().contains("inf"));
+        assert!(!report.sentence().contains("NaN"));
+    }
+}
+
+#[test]
+fn an_unidentified_tier_must_match_the_original_row_apart_from_the_stated_rule() {
+    let mut design = design_of(vec![imported("P1", -43.0, 1.0), imported("P2", -41.0, 0.9)]);
+    assert_eq!(design.tier_id_at(0), None);
+    let baseline = AdoptionBaseline::capture_one(&design, 0);
+    assert!(!baseline.is_empty());
+    adopt(&mut design, &[0]);
+    let solved = solved_at(&[0.75, 0.9]);
+    assert_eq!(
+        baseline
+            .report_at(&design, &solved, None, None)
+            .unwrap()
+            .shifts[0]
+            .shift,
+        -0.25
+    );
+    design.tiers[0].angle_deg = -44.0;
+    assert_eq!(baseline.report_at(&design, &solved, None, None), None);
+}
+
+#[test]
+fn a_different_rule_and_an_unselected_switch_are_not_adoption_of_the_offered_row() {
+    let mut design = design_of(vec![imported("P1", -43.0, 1.0), imported("P2", -41.0, 0.9)]);
+    design.ensure_tier_ids();
+    let baseline = AdoptionBaseline::capture_one(&design, 0);
+    adopt(&mut design, &[1]);
+    design.tiers[0].constraint = MeetConstraint::MeetNamed(vec!["P2".to_string()]);
+    assert_eq!(baseline.report(&design, &[]), None);
+}
+
+#[test]
+fn an_unusable_solve_cannot_supply_a_plausible_meet_depth() {
+    let mut design = design_of(vec![imported("P1", -43.0, 1.0), imported("P2", -41.0, 0.9)]);
+    let baseline = AdoptionBaseline::capture_one(&design, 0);
+    adopt(&mut design, &[0]);
+    let mut rows = solved_at(&[0.95, 0.9]);
+    rows[1].strategy = SolveStrategy::Failed;
+    let report = baseline.report(&design, &rows).unwrap();
+    assert_eq!(report.shifts, [] as [AdoptionShift; 0]);
+    assert_eq!(report.unsolved, 1);
+
+    let mut design = crate::solve_policy::tests::over_the_plane_cap();
+    let raw = design.tiers[1].constraint.clone();
+    design.tiers[1].imported_meet = Some(raw);
+    design.tiers[1].constraint = MeetConstraint::ScaleReference(1.0);
+    let baseline = AdoptionBaseline::capture_one(&design, 1);
+    adopt(&mut design, &[1]);
+    let report = baseline
+        .report(&design, &solved_at(&[0.5, 0.8, 1.0]))
+        .unwrap();
+    assert_eq!(report.shifts, [] as [AdoptionShift; 0]);
+    assert_eq!(report.unsolved, 1);
+    assert_eq!(report.size, 0.0);
+    assert_eq!(report.mm_per_unit, None);
 }

@@ -22,15 +22,15 @@ use super::{
             },
             sampling::hash_u32,
         },
-        PathTermination,
-        inner::{build_ray_material_context, trace_spectral_ray_inner},
+        PathTermination, TraceRay, TraceRequest,
+        inner::{TraceSwitches, build_ray_material_context, trace_spectral_ray_inner},
         trace_spectral_ray_with_finish_soa, wrapped_hero_wavelengths,
     },
     exit_splitting_tests::paired_mean_diff,
 };
 use crate::{
-    geometry::cuts::StandardGemCuts,
-    optics::{materials::GemMaterial, polarization::StokesVector, studio_rig::StudioRig},
+    geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
+    optics::{materials::GemMaterial, polarization::StokesVector},
 };
 use glam::Vec3;
 
@@ -59,7 +59,7 @@ fn pavilion_ray() -> Ray {
 
 /// The seeded hero draw every trace of these tests uses.
 fn hero_rand(seed: u32) -> f32 {
-    (hash_u32(seed) as f32) / 4_294_967_295.0
+    crate::optics::raytracer::unit_from_u32(hash_u32(seed))
 }
 
 /// One path of `ray` under `env` through a round brilliant Diamond (12 bounces).
@@ -68,15 +68,17 @@ fn trace(env: EnvironmentSource<'_>, ray: Ray, seed: u32) -> Vec3 {
     let plane_soa = build_plane_soa(&planes);
     let diamond = GemMaterial::diamond();
     trace_spectral_ray_with_finish_soa(
-        ray,
+        TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: env,
+            rng_seed: seed,
+            hero_rand: hero_rand(seed),
+        },
         &planes,
         &plane_soa,
         &[],
         &diamond,
-        12,
-        env,
-        seed,
-        hero_rand(seed),
         None,
     )
 }
@@ -88,20 +90,22 @@ fn terminated(env: EnvironmentSource<'_>, ray: Ray, seed: u32) -> (u32, PathTerm
     let diamond = GemMaterial::diamond();
     let mut termination = (u32::MAX, PathTermination::HitCap);
     trace_spectral_ray_inner(
-        ray,
-        &planes,
-        &plane_soa,
-        &[],
+        TraceRequest::new(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: env,
+                rng_seed: seed,
+                hero_rand: hero_rand(seed),
+            },
+            StoneGeometry::planes_only(&planes),
+            &plane_soa,
+            crate::geometry::tool::PreparedTools::none(),
+            &[],
+        ),
         &diamond,
-        12,
-        env,
-        seed,
-        hero_rand(seed),
-        None,
-        true,
-        true,
-        false,
-        Some(&mut termination),
+        TraceSwitches::branching(true, true, false),
+        (None, Some(&mut termination)),
     );
     termination
 }
@@ -299,14 +303,16 @@ fn exit_event_after_transmit(
         let mut split_radiance = [0.0f32; NUM_CHANNELS];
         let mut exit_ctx = ExitSplitCtx {
             plane_soa: &plane_soa,
-            tools: &[],
+            tools: crate::geometry::tool::PreparedTools::none(),
             environment,
-            studio_rig: Some(StudioRig::new(0.0, 0.85)),
+            studio: environment.studio_lights(),
             observer: Vec3::Y,
             split_radiance: &mut split_radiance,
             enabled: true,
             compat: [u8::MAX; NUM_CHANNELS],
+            field_solve_failures: crate::optics::raytracer::FieldSolveFailures::NONE,
             split_mis_weight: 1.0,
+            rounded_edges: false,
             direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
             spectral_bases: lambdas.map(crate::renderer::env_map::SpectralBasis::at),
         };
@@ -318,6 +324,7 @@ fn exit_event_after_transmit(
         let mut state = BounceState {
             stokes: &mut stokes,
             path_pdf: &mut path_pdf,
+            hero_mode: &mut None,
         };
         let mut event = ExitEvent {
             exit: &mut exit_ctx,
@@ -460,20 +467,22 @@ fn a_stone_over_a_mirror_changes_its_light_and_both_estimators_agree() {
             .map(|i| {
                 let seed = 20_000 + i;
                 let xyz = trace_spectral_ray_inner(
-                    ray,
-                    &planes,
-                    &plane_soa,
-                    &[],
+                    TraceRequest::new(
+                        TraceRay {
+                            initial_ray: ray,
+                            max_bounces: 12,
+                            environment: env,
+                            rng_seed: seed,
+                            hero_rand: hero_rand(seed),
+                        },
+                        StoneGeometry::planes_only(&planes),
+                        &plane_soa,
+                        crate::geometry::tool::PreparedTools::none(),
+                        &[],
+                    ),
                     &diamond,
-                    12,
-                    env,
-                    seed,
-                    hero_rand(seed),
-                    None,
-                    true,
-                    split,
-                    false,
-                    None,
+                    TraceSwitches::branching(true, split, false),
+                    (None, None),
                 );
                 f64::from(xyz.y)
             })

@@ -5,7 +5,10 @@ use super::{
     super::color::illuminant_white_balance, DEFAULT_HEAD_SHADOW_DEG, LightingPreset,
     clamp_head_shadow_deg, tray_mirror::TrayMirror, tray_shadow::TrayShadowMap,
 };
-use crate::renderer::env_map::{EnvRotation, EnvironmentMap};
+use crate::renderer::{
+    env_map::{EnvRotation, EnvironmentMap},
+    unit_axis,
+};
 use glam::Vec3;
 
 /// Selects what `trace_spectral_ray` samples when a ray misses the gemstone.
@@ -26,7 +29,7 @@ pub enum EnvironmentSource<'a> {
         exposure: f32,
         light_yaw: f32,
         light_pitch: f32,
-        /// Radiance at exposure 1 of the tray below the girdle plane, seen by every escape
+        /// Radiance at exposure 1 of the tray below the horizon of the sky, seen by every escape
         /// and by the camera: a matte surface lit by the rig, `rho * E_rig / pi`, in the
         /// preset's own spectral-power units (so it renders neutral after white balance).
         /// The lighting arms apply the exposure. `0.0` = the preset's own ground (As Lit).
@@ -43,6 +46,10 @@ pub enum EnvironmentSource<'a> {
         /// in degrees (`0.0`: off; default [`DEFAULT_HEAD_SHADOW_DEG`]). `Studio` ignores it. See
         /// [`head_shadow_cosines`](super::head_shadow_cosines) and [`Self::with_head_shadow`].
         head_shadow_deg: f32,
+        /// The unit direction the zenith of the two viewer lightings points to. `Vec3::Y` is
+        /// over the table. Set for a frame by `for_viewer`; read only by `IsoHemisphere` and
+        /// `Aset`.
+        sky_axis: Vec3,
         /// The stone's shadow on the paper: per band, the ratio `T = E_with / E_open` of the
         /// light on the paper with the stone present to the open-paper light. `None` (the
         /// usual case) leaves every lookup exactly as it was without the field; read only
@@ -121,6 +128,7 @@ impl<'a> EnvironmentSource<'a> {
                 surface_glare,
                 head_shadow_deg,
                 tray_mirror,
+                sky_axis,
                 ..
             } => EnvironmentSource::Studio {
                 preset,
@@ -132,6 +140,7 @@ impl<'a> EnvironmentSource<'a> {
                 head_shadow_deg,
                 tray_shadow: shadow,
                 tray_mirror,
+                sky_axis,
             },
             Self::HdrMap {
                 map,
@@ -160,6 +169,7 @@ impl<'a> EnvironmentSource<'a> {
                 surface_glare,
                 head_shadow_deg,
                 tray_shadow,
+                sky_axis,
                 ..
             } => Self::Studio {
                 preset,
@@ -171,34 +181,44 @@ impl<'a> EnvironmentSource<'a> {
                 head_shadow_deg,
                 tray_shadow,
                 tray_mirror: mirror,
+                sky_axis,
             },
             hdr @ Self::HdrMap { .. } => hdr,
         }
     }
 
-    /// The glossy tray carried by a studio rig with paper under the stone: `Some` only for
-    /// `Studio` with `backdrop > 0.0`, so an As Lit scene or an HDR map never reflects.
+    /// The glossy tray carried by a studio rig with paper under the stone.
+    ///
+    /// `Some` only for `Studio` with `backdrop > 0.0` under a preset that
+    /// [`LightingPreset::tray_options_apply`] accepts, so an As Lit scene or an HDR map never
+    /// reflects. Every engine reads the mirror here, so a mirror attached to any other
+    /// description has no effect, in whatever order the builders ran.
     #[must_use]
     pub const fn tray_mirror(&self) -> Option<TrayMirror> {
         match *self {
             Self::Studio {
+                preset,
                 backdrop,
                 tray_mirror,
                 ..
-            } if backdrop > 0.0 => tray_mirror,
+            } if backdrop > 0.0 && preset.tray_options_apply() => tray_mirror,
             _ => None,
         }
     }
 
     /// The spectral shadow carried by a studio rig with paper under the stone.
+    ///
+    /// `Some` under the conditions of [`Self::tray_mirror`]. The paper itself (`backdrop`)
+    /// does not depend on them.
     #[must_use]
     pub const fn tray_shadow(&self) -> Option<&'a TrayShadowMap> {
         match *self {
             Self::Studio {
+                preset,
                 backdrop,
                 tray_shadow,
                 ..
-            } if backdrop > 0.0 => tray_shadow,
+            } if backdrop > 0.0 && preset.tray_options_apply() => tray_shadow,
             _ => None,
         }
     }
@@ -281,6 +301,7 @@ impl EnvironmentSource<'_> {
                 head_shadow_deg,
                 tray_shadow,
                 tray_mirror,
+                sky_axis,
                 ..
             } => Self::Studio {
                 tray_shadow,
@@ -292,6 +313,7 @@ impl EnvironmentSource<'_> {
                 surface_glare,
                 head_shadow_deg,
                 tray_mirror,
+                sky_axis,
             },
             hdr @ Self::HdrMap { .. } => hdr,
         }
@@ -312,6 +334,7 @@ impl EnvironmentSource<'_> {
                 surface_glare,
                 tray_shadow,
                 tray_mirror,
+                sky_axis,
                 ..
             } => Self::Studio {
                 tray_shadow,
@@ -323,6 +346,7 @@ impl EnvironmentSource<'_> {
                 surface_glare,
                 head_shadow_deg: clamp_head_shadow_deg(head_shadow_deg),
                 tray_mirror,
+                sky_axis,
             },
             hdr @ Self::HdrMap { .. } => hdr,
         }
@@ -356,6 +380,7 @@ impl EnvironmentSource<'_> {
                 head_shadow_deg,
                 tray_shadow,
                 tray_mirror,
+                sky_axis,
                 ..
             } => Self::Studio {
                 tray_shadow,
@@ -367,8 +392,44 @@ impl EnvironmentSource<'_> {
                 surface_glare: clamp_surface_glare(surface_glare),
                 head_shadow_deg,
                 tray_mirror,
+                sky_axis,
             },
             hdr @ Self::HdrMap { .. } => hdr,
+        }
+    }
+
+    /// This description as seen by a camera looking along `forward`.
+    ///
+    /// A studio lighting whose preset stays with the viewer
+    /// ([`LightingPreset::stays_with_viewer`]) gets `sky_axis = -forward`; every other
+    /// description, an HDR map included, is returned unchanged. `forward` is the frame
+    /// camera's unit viewing direction, so a pan leaves the result as it is. A second call
+    /// replaces the axis; it does not add a second turn.
+    #[must_use]
+    pub fn for_viewer(mut self, forward: Vec3) -> Self {
+        debug_assert!(
+            unit_axis(forward),
+            "the viewing direction is not a unit vector: {forward}"
+        );
+        if let Self::Studio {
+            preset,
+            ref mut sky_axis,
+            ..
+        } = self
+            && preset.stays_with_viewer()
+        {
+            *sky_axis = -forward;
+        }
+        self
+    }
+
+    /// The direction the zenith of the viewer lightings points to: the `Studio` field,
+    /// `Vec3::Y` for an HDR map.
+    #[must_use]
+    pub const fn sky_axis(self) -> Vec3 {
+        match self {
+            Self::Studio { sky_axis, .. } => sky_axis,
+            Self::HdrMap { .. } => Vec3::Y,
         }
     }
 
@@ -412,12 +473,11 @@ pub const fn clamp_surface_glare(value: f32) -> f32 {
 /// returns `Vec3::ONE`. The trace also skips the call for `HdrMap`: the XYZ to LMS to XYZ
 /// round trip is not exactly the identity at `Vec3::ONE` in f32, so skipping it is exact.
 /// The WGSL kernel gates the same transform on `Studio` only.
+///
+/// Declared `pub` in this private module and re-exported `pub(crate)` by `environment` for
+/// `color::metrics`, the transport code and the GPU estimator checks.
 #[inline]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "re-exported as `pub(crate)` from `environment` for color::metrics, the transport code and the GPU estimator checks"
-)]
-pub(crate) fn environment_white_balance(environment: EnvironmentSource<'_>) -> Vec3 {
+pub fn environment_white_balance(environment: EnvironmentSource<'_>) -> Vec3 {
     match environment {
         EnvironmentSource::Studio { preset, .. } => illuminant_white_balance(preset),
         EnvironmentSource::HdrMap { .. } => Vec3::ONE,

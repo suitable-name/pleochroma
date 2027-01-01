@@ -4,32 +4,33 @@
 //! number fields get sliders. Every decision is made here, as plain functions, so the
 //! desktop wiring only carries values between this module and the screen:
 //!
-//! - which side of the stone an angle belongs to, and so which range applies
-//!   ([`angle_slider_state`]);
+//! - which side of the stone an angle belongs to ([`angle_side`], the one rule the slider,
+//!   the margin bar and Save share), and so which range applies (`angle_slider_state`);
 //! - the range, the 0.05 degree step (0.01 with Shift), the 0.5 degree marks and, for a
-//!   pavilion, the band "critical angle plus 1 to plus 6 degrees" ([`angle_slider`]);
+//!   pavilion, the band "critical angle plus 1 to plus 6 degrees" (`angle_slider`);
 //! - the presets of the "Typical" menu, each a value with a one-line reason
 //!   ([`angle_presets`]);
 //! - the text a slider writes into the field ([`format_angle_text`]) and the number it
-//!   reads back out of it ([`read_angle_field`]), so the two always agree;
-//! - the Preform tab's sliders ([`preform_slider`]).
+//!   reads back out of it (`read_angle_field`), so the two always agree;
+//! - the Preform tab's sliders ([`preform_spec_data`] and `preform_slider`).
 //!
 //! The text fields stay the authority. A slider only shows what the field says and writes
 //! plain numbers into it; the field keeps its arithmetic (`41.5+0.3`). Text a slider cannot
 //! show (a relation such as `=P1-2`, or a calculation that does not work out) switches it
-//! off. Nothing here saves anything: the Tier form is a draft saved by "Save Tier", the
-//! Preform tab by "Apply Preform".
+//! off. Nothing here applies changes. The Tier form holds a draft until the cutter applies
+//! it, and the Preform tab writes its draft through "Apply Preform".
 //!
 //! # Where the numbers come from
 //!
-//! - The pavilion band is the margin over the critical angle `asin(1 / n)` of the design's
-//!   effective refractive index. Two degrees is the app's own "Safe" margin
-//!   (`pleochroma_cut_core::windowing_risk`), so the "Critical Angle + 2°" preset is always
-//!   Safe.
+//! - The pavilion band is the margin over the critical angle `asin(1 / n)` at the design's
+//!   effective refractive index (`Design::effective_refractive_index_with`). Two degrees is
+//!   the app's own "Safe" margin (`pleochroma_cut_core::windowing_risk`), so the
+//!   "Critical Angle + 2°" preset is always Safe at the index the margin bar uses.
 //! - "Standard for this material" is the middle of the reference window the proportion
 //!   chips already use (`pleochroma_cut_core::proportions_windows`: the published
-//!   AGS/GIA round-brilliant ranges for diamond, the lapidary rule of thumb for colored
-//!   stones), raised for a pavilion when that would leave less than the Safe margin.
+//!   AGS/GIA round-brilliant ranges for diamond, the lapidary rule of thumb for mid- and
+//!   low-index stones), raised for a pavilion when that would leave less than the Safe
+//!   margin.
 //! - The crown presets Low, Medium and High (25, 32 and 40 degrees) are round figures that
 //!   run from a flat to a steep crown; the "Standard" entry carries the published window.
 //! - The Preform ranges follow the app's own units: the stone's girdle half-width is 1, so
@@ -37,10 +38,14 @@
 
 use pleochroma_cut_core::{
     MaterialClass, ProportionMetric, ShapeClass, critical_angle_deg,
-    design::labelling::name_indicates_pavilion, proportions_windows::window_for,
+    design::labelling::name_indicates_pavilion, optics_hints::SAFE_MARGIN_DEG,
+    proportions_windows::window_for,
 };
 
-use crate::loading::eval_number;
+use crate::{
+    loading::eval_number,
+    session::{clamp_nudge_to_side, displayed_nudge_delta},
+};
 
 /// What a plain drag, an arrow key or a click on an angle slider snaps to, in degrees.
 pub const ANGLE_STEP_DEG: f64 = 0.05;
@@ -63,11 +68,9 @@ pub const BAND_NEAR_DEG: f64 = 1.0;
 /// Where the marked pavilion band ends: this many degrees over the critical angle.
 pub const BAND_FAR_DEG: f64 = 6.0;
 
-/// The margin over the critical angle that `pleochroma_cut_core::Risk::Safe` starts at.
-const SAFE_MARGIN_DEG: f64 = 2.0;
 /// A girdle facet (no slider): exactly 90 degrees from the girdle plane.
-const GIRDLE_DEG: f64 = 90.0;
-const GIRDLE_TOLERANCE_DEG: f64 = 1e-6;
+pub(crate) const GIRDLE_DEG: f64 = 90.0;
+pub(crate) const GIRDLE_TOLERANCE_DEG: f64 = 1e-6;
 /// The steepest angle a widened pavilion range reaches, in degrees.
 const SLIDER_CEILING_DEG: f64 = 85.0;
 /// The range of refractive indices the critical angle is worked out for.
@@ -120,12 +123,47 @@ impl AngleSide {
     }
 }
 
+/// What the Tier form holds for the Angle field's tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierKind {
+    /// A new tier not yet saved (`""` from the UI).
+    New,
+    /// A saved pavilion tier.
+    Pavilion,
+    /// A saved crown tier.
+    Crown,
+    /// A girdle tier: a facet exactly 90 degrees from the girdle plane.
+    Girdle,
+    /// A flat tier (the table, the culet).
+    Horizontal,
+    /// A tier whose angle follows a relation.
+    Driven,
+}
+
+impl TierKind {
+    /// The tier kind `name` from the UI: `""` is [`Self::New`]; `"Pavilion"`, `"Crown"`,
+    /// `"Girdle"`, `"Horizontal"` and `"Driven"` are the loaded kinds of a tier row's
+    /// block. Any other word is `None`.
+    #[must_use]
+    pub fn from_ui_name(name: &str) -> Option<Self> {
+        match name {
+            "" => Some(Self::New),
+            "Pavilion" => Some(Self::Pavilion),
+            "Crown" => Some(Self::Crown),
+            "Girdle" => Some(Self::Girdle),
+            "Horizontal" => Some(Self::Horizontal),
+            "Driven" => Some(Self::Driven),
+            _ => None,
+        }
+    }
+}
+
 /// An angle slider's scale and, for a pavilion, its marked band.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AngleSlider {
+pub(crate) struct AngleSlider {
     /// The range, steps and marks.
     pub range: SliderRange,
-    /// The critical angle at the design's refractive index; `None` when that index is
+    /// The critical angle at the design's effective index; `None` when that index is
     /// missing or not usable.
     pub critical_deg: Option<f64>,
     /// The marked band (pavilion only), in degrees from the girdle: the critical angle
@@ -148,7 +186,7 @@ pub struct AnglePreset {
 
 /// What the Angle field holds, as far as a slider is concerned.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AngleField {
+pub(crate) enum AngleField {
     /// A number or a calculation that works out, in degrees. Negative for the minus-sign
     /// convention of a pavilion angle.
     Degrees(f64),
@@ -166,8 +204,8 @@ pub struct SliderSpecData {
     pub visible: bool,
     /// Whether the field holds a number the slider can show and change.
     pub usable: bool,
-    /// `"Pavilion"` or `"Crown"` for an angle slider, otherwise empty.
-    pub side: String,
+    /// The side an angle slider is for; `None` for a preform slider.
+    pub side: Option<AngleSide>,
     /// The field's value (the magnitude for an angle); `0.0` while not usable.
     pub value: f64,
     /// The scale.
@@ -185,11 +223,6 @@ pub struct SliderSpecData {
 /// Whether `n_d` is a refractive index the critical angle makes sense for.
 fn usable_index(n_d: f64) -> bool {
     n_d.is_finite() && USABLE_INDEX.contains(&n_d)
-}
-
-/// The refractive index in a UI text such as `"1.7620"`; NaN for anything else.
-fn parse_index_text(text: &str) -> f64 {
-    text.trim().parse().unwrap_or(f64::NAN)
 }
 
 /// `value` rounded to two decimals.
@@ -236,7 +269,8 @@ fn two_decimals(value: f64) -> String {
 
 // ---- angle sliders -------------------------------------------------------------------
 
-/// The scale of the angle slider for `side` at refractive index `n_d`.
+/// The scale of the angle slider for `side` at the design's effective index
+/// `n_d`.
 ///
 /// Pavilion: 30 to 55 degrees, with the band "critical angle plus 1 to plus 6 degrees"
 /// marked. A high-index stone's band starts below 30 degrees (diamond: 25.4), so the range
@@ -244,7 +278,7 @@ fn two_decimals(value: f64) -> String {
 /// degrees, no band. Both: 0.05 degree step, 0.01 with Shift, a mark every 0.5 degree.
 /// Without a usable `n_d` there is no critical angle and no band.
 #[must_use]
-pub fn angle_slider(side: AngleSide, n_d: f64) -> AngleSlider {
+pub(crate) fn angle_slider(side: AngleSide, n_d: f64) -> AngleSlider {
     let critical_deg = usable_index(n_d).then(|| critical_angle_deg(n_d));
     let (mut min, mut max) = match side {
         AngleSide::Pavilion => (PAVILION_MIN_DEG, PAVILION_MAX_DEG),
@@ -270,10 +304,10 @@ pub fn angle_slider(side: AngleSide, n_d: f64) -> AngleSlider {
     }
 }
 
-/// What the Angle field holds. A blank field reads as 0 degrees, so a new tier's slider
-/// can be dragged from the start.
+/// What the Angle field holds. A blank field reads as 0 degrees; that is below the crown
+/// slider's lowest angle, so a blank new tier has no angle the slider can show.
 #[must_use]
-pub fn read_angle_field(text: &str) -> AngleField {
+pub(crate) fn read_angle_field(text: &str) -> AngleField {
     let trimmed = text.trim();
     if trimmed.starts_with('=') {
         return AngleField::Relation;
@@ -291,7 +325,7 @@ pub fn read_angle_field(text: &str) -> AngleField {
 ///
 /// Two decimals, with the minus sign kept when the field `like` already uses one (a
 /// pavilion angle typed as `-41`). The field then reads back as the same number
-/// ([`read_angle_field`]).
+/// (`read_angle_field`).
 #[must_use]
 pub fn format_angle_text(value_deg: f64, like: &str) -> String {
     let magnitude = round_hundredths(value_deg.abs());
@@ -306,12 +340,12 @@ pub fn format_angle_text(value_deg: f64, like: &str) -> String {
 ///
 /// Only a plain number is stepped, and a blank field steps from 0. Text that holds a
 /// calculation (`41.5+0.3`), a relation (`=P1-2`) or something that is no number gives
-/// `None`, so the field keeps what was typed. The result has two decimals, locale
-/// independent like every number the form writes ([`format_angle_text`]).
+/// `None`, so the field keeps what was typed. The result keeps the precision the text was
+/// typed at, with at least two decimals, locale independent like every number the form
+/// writes ([`format_angle_text`]).
 ///
-/// A step that lands on zero from a negative text keeps its minus sign (`-0.00`): the sign
-/// is what tells a pavilion facet at 0 degrees from a crown one, so stepping through zero
-/// must not flip the side by itself.
+/// Up makes the shown number bigger on either side; a step never crosses zero: a negative
+/// text stops at negative zero and keeps its minus, as the tier table's nudge does.
 #[must_use]
 pub fn stepped_angle_text(current: &str, delta_deg: f64) -> Option<String> {
     let trimmed = current.trim();
@@ -323,93 +357,130 @@ pub fn stepped_angle_text(current: &str, delta_deg: f64) -> Option<String> {
             .ok()
             .filter(|value| value.is_finite())?
     };
-    let stepped = round_hundredths(start + delta_deg);
+    let places = typed_decimal_places(trimmed);
+    let stepped = round_to_places(
+        clamp_nudge_to_side(start, start + displayed_nudge_delta(start, delta_deg)),
+        places,
+    );
     if !stepped.is_finite() {
         return None;
     }
-    Some(if stepped == 0.0 {
-        if trimmed.starts_with('-') {
-            "-0.00".to_owned()
-        } else {
-            "0.00".to_owned()
-        }
+    Some(if stepped == 0.0 && stepped.is_sign_negative() {
+        format!("-{:.places$}", 0.0_f64)
     } else {
-        format!("{stepped:.2}")
+        format!("{stepped:.places$}")
     })
 }
 
-/// The text the live margin bar should read for the Angle field.
-///
-/// The form shows a pavilion tier's angle as a plain positive number, but the bar tells
-/// the two sides apart by the sign, so a positive pavilion angle is handed over with a
-/// minus sign. Anything else (a crown, a negative number, a relation, text that is no
-/// number) is passed through unchanged.
-#[must_use]
-pub fn margin_preview_text(side: Option<AngleSide>, text: &str) -> String {
-    if side == Some(AngleSide::Pavilion)
-        && let AngleField::Degrees(value) = read_angle_field(text)
-        && value > 0.0
-    {
-        format!("-{value}")
-    } else {
-        text.to_owned()
-    }
+/// The decimals `trimmed` is typed at: the digits after its decimal point, at least two
+/// and at most twelve. A blank field or a whole number reads as two decimals.
+fn typed_decimal_places(trimmed: &str) -> usize {
+    let mantissa = trimmed.split(['e', 'E']).next().unwrap_or(trimmed);
+    let decimals = mantissa.split_once('.').map_or(0, |(_, fraction)| {
+        fraction.bytes().filter(u8::is_ascii_digit).count()
+    });
+    decimals.clamp(2, 12)
+}
+
+/// `value` rounded to `places` decimals.
+fn round_to_places(value: f64, places: usize) -> f64 {
+    let scale = 10_f64.powi(i32::try_from(places).unwrap_or(12));
+    (value * scale).round() / scale
 }
 
 /// The angle slider as the Tier form's current state asks for it, or `None` when there is
 /// no slider to show.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AngleSliderState {
+pub(crate) struct AngleSliderState {
     /// The side whose range applies.
     pub side: AngleSide,
-    /// The field's angle in degrees as a magnitude, or `None` while the field holds text the
-    /// slider cannot show.
+    /// The field's angle in degrees as a magnitude, or `None` while the field holds text or
+    /// an angle outside the slider's range that the slider cannot show.
     pub value_deg: Option<f64>,
     /// The scale.
     pub slider: AngleSlider,
 }
 
+/// The side of the stone a tier's angle is on: the one rule the angle slider, the margin
+/// bar and Save share. `None` for a girdle, flat or driven tier.
+///
+/// `value_deg` is the angle the field evaluates to (signed), `None` while the text is
+/// unreadable (a half-typed number such as `"-"`). A loaded [`TierKind::Pavilion`] stays a
+/// pavilion; a loaded [`TierKind::Crown`] becomes a pavilion only when the evaluated value
+/// is sign-negative; a [`TierKind::New`] tier is a pavilion when the evaluated value is
+/// sign-negative (`-0.0` included) or `name` is a pavilion name (see
+/// `name_indicates_pavilion`), otherwise a crown. Only while the text is unreadable does a
+/// leading minus of `text` count; `text` decides a loaded crown the same way then.
+#[must_use]
+pub fn angle_side(
+    kind: TierKind,
+    value_deg: Option<f64>,
+    text: &str,
+    name: &str,
+) -> Option<AngleSide> {
+    let negative =
+        value_deg.map_or_else(|| text.trim_start().starts_with('-'), f64::is_sign_negative);
+    match kind {
+        TierKind::Girdle | TierKind::Horizontal | TierKind::Driven => None,
+        TierKind::Pavilion => Some(AngleSide::Pavilion),
+        TierKind::Crown => Some(if negative {
+            AngleSide::Pavilion
+        } else {
+            AngleSide::Crown
+        }),
+        TierKind::New => Some(if negative || name_indicates_pavilion(name) {
+            AngleSide::Pavilion
+        } else {
+            AngleSide::Crown
+        }),
+    }
+}
+
 /// The slider for the Tier form's Angle field.
 ///
-/// `kind` says what the form holds: `""` for a new tier, otherwise the loaded tier's block
-/// (`"Pavilion"`, `"Crown"`, `"Girdle"`), `"Horizontal"` for a flat tier (the table, the
-/// culet) and `"Driven"` for a tier whose angle follows a relation. Girdle, flat and driven
-/// tiers have no slider, nor does a field holding a relation or exactly 90 degrees. A new
-/// tier is a pavilion when its angle is typed with a minus sign or its `name` is a
-/// pavilion name (see `name_indicates_pavilion`), otherwise a crown. `n_d` is the design's
-/// effective refractive index.
+/// `kind` is what the form holds (see [`TierKind`]: [`TierKind::New`] for a new tier,
+/// otherwise the loaded tier's block). The side is decided by [`angle_side`]: a loaded
+/// pavilion stays a pavilion; a loaded crown becomes a pavilion only when the evaluated
+/// value is sign-negative; a new tier is a pavilion when the evaluated value is
+/// sign-negative or its `name` is a pavilion name; while the text is unreadable a leading
+/// minus counts. Girdle, flat and driven tiers have no slider, nor does a field holding a
+/// relation or exactly 90 degrees. An angle outside the slider's range for its side (such as
+/// a new tier's blank field, which reads 0 degrees, or a draft beyond 90 degrees) keeps the
+/// slider shown but switched off: its `value_deg` is `None`. `n_d` is the design's effective
+/// refractive index (`Design::effective_refractive_index_with`).
+///
+/// The form's angle field is signed; the inline cell takes a magnitude (see
+/// `set_tier_angle_from_text`).
 #[must_use]
-pub fn angle_slider_state(
-    kind: &str,
+pub(crate) fn angle_slider_state(
+    kind: TierKind,
     text: &str,
     name: &str,
     n_d: f64,
 ) -> Option<AngleSliderState> {
     let value_deg = match read_angle_field(text) {
         AngleField::Relation => return None,
-        AngleField::Degrees(value) => Some(value.abs()),
+        AngleField::Degrees(value) => Some(value),
         AngleField::Unreadable => None,
     };
-    let side = match kind {
-        "Driven" | "Girdle" | "Horizontal" => return None,
-        "Pavilion" => AngleSide::Pavilion,
-        "Crown" => AngleSide::Crown,
-        _ if text.trim_start().starts_with('-') || name_indicates_pavilion(name) => {
-            AngleSide::Pavilion
-        }
-        _ => AngleSide::Crown,
-    };
-    if value_deg.is_some_and(|value| (value - GIRDLE_DEG).abs() < GIRDLE_TOLERANCE_DEG) {
+    let side = angle_side(kind, value_deg, text, name)?;
+    let magnitude = value_deg.map(f64::abs);
+    if magnitude.is_some_and(|value| (value - GIRDLE_DEG).abs() < GIRDLE_TOLERANCE_DEG) {
         return None;
     }
+    let slider = angle_slider(side, n_d);
+    // A slider only shows a value it can represent: an out-of-range angle (0 degrees on a new
+    // tier, or an invalid draft over 90 degrees) would sit clamped at an end and its step
+    // actions could never return to the original value.
+    let value_deg = magnitude.filter(|value| (slider.range.min..=slider.range.max).contains(value));
     Some(AngleSliderState {
         side,
         value_deg,
-        slider: angle_slider(side, n_d),
+        slider,
     })
 }
 
-/// A stone described for a menu entry: the material's name, or "this stone" when the design
+/// A stone described for a menu entry: the material's name, or "This Stone" when the design
 /// names none.
 fn material_label(material_name: &str) -> String {
     let name = material_name.trim();
@@ -424,7 +495,21 @@ fn material_label(material_name: &str) -> String {
 const fn class_words(class: MaterialClass) -> &'static str {
     match class {
         MaterialClass::High => "high-index stones such as diamond",
-        MaterialClass::Mid | MaterialClass::Low => "colored stones",
+        MaterialClass::Mid => "mid-index stones such as sapphire",
+        MaterialClass::Low => "low-index stones such as quartz",
+    }
+}
+
+/// A reference window edge in degrees: whole degrees without decimals ("30°"), otherwise one
+/// decimal ("34.5°").
+///
+/// The standard reasons and the crown note print every edge this way, so one window reads the
+/// same in both places.
+fn window_edge_text(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-9 {
+        format!("{value:.0}\u{b0}")
+    } else {
+        format!("{value:.1}\u{b0}")
     }
 }
 
@@ -446,9 +531,9 @@ fn pavilion_presets(n_d: f64, material_name: &str) -> Vec<AnglePreset> {
         let safe = angle_over_critical(critical, SAFE_MARGIN_DEG);
         let raised = safe > middle;
         let usual = format!(
-            "The middle of the usual {:.1}\u{b0} to {:.1}\u{b0} range for {}.",
-            window.min,
-            window.max,
+            "The middle of the usual {} to {} range for {}.",
+            window_edge_text(window.min),
+            window_edge_text(window.max),
             class_words(class)
         );
         let reason = if raised {
@@ -489,9 +574,9 @@ fn crown_presets(n_d: f64, material_name: &str) -> Vec<AnglePreset> {
             format!("Standard for {}", material_label(material_name)),
             ceil_to_step(f64::midpoint(window.min, window.max), ANGLE_STEP_DEG),
             format!(
-                "The middle of the usual {:.1}\u{b0} to {:.1}\u{b0} range for {}.",
-                window.min,
-                window.max,
+                "The middle of the usual {} to {} range for {}.",
+                window_edge_text(window.min),
+                window_edge_text(window.max),
                 class_words(class)
             ),
         ));
@@ -514,9 +599,10 @@ fn crown_presets(n_d: f64, material_name: &str) -> Vec<AnglePreset> {
     presets
 }
 
-/// The "Typical" menu for `side` at refractive index `n_d` and for the material called
-/// `material_name` (empty for none), each entry a value with a one-line reason.
+/// The "Typical" menu for `side` at the design's effective index and for the material
+/// called `material_name` (empty for none), each entry a value with a one-line reason.
 ///
+/// `n_d` is the design's effective refractive index (`Design::effective_refractive_index_with`).
 /// Pavilion: "Standard for <material>", "Critical Angle + 2°" and "Critical Angle + 4°".
 /// Every pavilion preset is a multiple of the 0.05 degree step and keeps at least the
 /// margin its label says (the step is rounded up, never down). A pavilion menu needs a
@@ -525,7 +611,9 @@ fn crown_presets(n_d: f64, material_name: &str) -> Vec<AnglePreset> {
 #[must_use]
 pub fn angle_presets(side: AngleSide, n_d: f64, material_name: &str) -> Vec<AnglePreset> {
     let mut presets = match side {
-        AngleSide::Pavilion if usable_index(n_d) => pavilion_presets(n_d, material_name),
+        AngleSide::Pavilion if usable_index(n_d) => {
+            pavilion_presets(n_d, material_name)
+        }
         AngleSide::Pavilion => Vec::new(),
         AngleSide::Crown => crown_presets(n_d, material_name),
     };
@@ -561,10 +649,10 @@ fn angle_note(side: AngleSide, slider: &AngleSlider, n_d: f64) -> String {
                 String::new,
                 |window| {
                     format!(
-                        "The usual crown range for {} is {:.0}\u{b0} to {:.0}\u{b0}.",
+                        "The usual crown range for {} is {} to {}.",
                         class_words(class),
-                        window.min,
-                        window.max
+                        window_edge_text(window.min),
+                        window_edge_text(window.max)
                     )
                 },
             )
@@ -575,12 +663,12 @@ fn angle_note(side: AngleSide, slider: &AngleSlider, n_d: f64) -> String {
 
 /// The Tier form's Angle slider as plain data.
 ///
-/// `visible` is false when there is none (see [`angle_slider_state`] for `kind`, `text`
-/// and `name`). `ri_text` is the design's effective refractive index as the UI shows it
-/// (`"1.7620"`).
+/// `visible` is false when there is none (see `angle_slider_state` for `text` and
+/// `name`); `usable` is false while the field holds unreadable text or an angle outside
+/// the slider's range. `n_d` is the design's effective refractive index
+/// (`Design::effective_refractive_index_with`).
 #[must_use]
-pub fn angle_spec_data(kind: &str, text: &str, name: &str, ri_text: &str) -> SliderSpecData {
-    let n_d = parse_index_text(ri_text);
+pub fn angle_spec_data(kind: TierKind, text: &str, name: &str, n_d: f64) -> SliderSpecData {
     let Some(AngleSliderState {
         side,
         value_deg,
@@ -592,7 +680,7 @@ pub fn angle_spec_data(kind: &str, text: &str, name: &str, ri_text: &str) -> Sli
     SliderSpecData {
         visible: true,
         usable: value_deg.is_some(),
-        side: side.name().to_owned(),
+        side: Some(side),
         value: value_deg.unwrap_or(0.0),
         range: slider.range,
         band: slider.band,
@@ -601,182 +689,10 @@ pub fn angle_spec_data(kind: &str, text: &str, name: &str, ri_text: &str) -> Sli
     }
 }
 
-/// The "Typical" menu for the side named `side` (`"Pavilion"` or `"Crown"`; anything else
-/// gives an empty menu), with `ri_text` as in [`angle_spec_data`].
-#[must_use]
-pub fn angle_presets_for(side: &str, ri_text: &str, material_name: &str) -> Vec<AnglePreset> {
-    AngleSide::from_name(side).map_or_else(Vec::new, |side| {
-        angle_presets(side, parse_index_text(ri_text), material_name)
-    })
-}
-
 // ---- preform sliders -----------------------------------------------------------------
 
-/// A number field of the Preform tab that has a slider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreformField {
-    /// Half-Width, in model units (the stone's girdle half-width is 1).
-    HalfWidth,
-    /// Length / Width, a ratio.
-    LengthOverWidth,
-    /// Depth, in model units.
-    Depth,
-    /// Girdle Y-Offset, in millimetres.
-    YOffsetMm,
-}
-
-impl PreformField {
-    /// The field named `"half_width"`, `"length_over_width"`, `"depth"` or `"y_offset"`.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "half_width" => Some(Self::HalfWidth),
-            "length_over_width" => Some(Self::LengthOverWidth),
-            "depth" => Some(Self::Depth),
-            "y_offset" => Some(Self::YOffsetMm),
-            _ => None,
-        }
-    }
-}
-
-/// A Preform slider as the fields currently ask for it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct NumberSlider {
-    /// The scale.
-    pub range: SliderRange,
-    /// The field's value, or `None` while it holds text that is no number.
-    pub value: Option<f64>,
-    /// Whether the slider can be used: the field holds a number and, for the Y-offset, the
-    /// girdle diameter that fixes its scale is set.
-    pub usable: bool,
-    /// Why the slider is off, in a line; empty while it works.
-    pub note: String,
-}
-
-const HALF_WIDTH_RANGE: SliderRange = SliderRange {
-    min: 1.0,
-    max: 3.0,
-    step: 0.05,
-    fine_step: 0.01,
-    mark: 0.25,
-};
-const LENGTH_OVER_WIDTH_RANGE: SliderRange = SliderRange {
-    min: 1.0,
-    max: 2.5,
-    step: 0.05,
-    fine_step: 0.01,
-    mark: 0.25,
-};
-const DEPTH_RANGE: SliderRange = SliderRange {
-    min: 1.0,
-    max: 3.5,
-    step: 0.05,
-    fine_step: 0.01,
-    mark: 0.5,
-};
-/// The Y-offset's range before a girdle diameter makes one: shown switched off.
-const Y_OFFSET_PLACEHOLDER_RANGE: SliderRange = SliderRange {
-    min: -1.0,
-    max: 1.0,
-    step: 0.05,
-    fine_step: 0.01,
-    mark: 0.5,
-};
-
-/// A positive, finite number in a Preform field (arithmetic allowed); `None` otherwise.
-fn positive_number(text: &str) -> Option<f64> {
-    eval_number(text, None)
-        .ok()
-        .filter(|value| value.is_finite() && *value > 0.0)
-}
-
-/// The Y-offset slider's range: plus and minus half the rough's depth, in millimetres.
-///
-/// The depth is in model units and the girdle diameter in millimetres; the stone's girdle
-/// half-width is 1 unit, so one unit is about half the diameter. The range only limits
-/// the slider: the field takes any value, and Apply converts it exactly.
-fn y_offset_range(depth_text: &str, girdle_diameter_text: &str) -> Option<SliderRange> {
-    let depth = positive_number(depth_text)?;
-    let girdle = positive_number(girdle_diameter_text)?;
-    let reach = ceil_to(depth * girdle / 4.0, 0.5).max(0.5);
-    Some(SliderRange {
-        min: -reach,
-        max: reach,
-        step: 0.05,
-        fine_step: 0.01,
-        mark: 0.5,
-    })
-}
-
-/// The slider for one Preform field.
-///
-/// `text` is the field itself; `depth_text` and `girdle_diameter_text` only matter for
-/// the Y-offset, whose range is half the depth in millimetres and so needs both. Ranges:
-/// Half-Width 1 to 3, Length / Width 1 to 2.5, Depth 1 to 3.5 (1 is the stone's own
-/// half-width: a rough is never narrower), each in steps of 0.05 (0.01 with Shift).
-/// Block and Cylinder roughs share them, because both have to enclose the same stone.
-#[must_use]
-pub fn preform_slider(
-    field: PreformField,
-    text: &str,
-    depth_text: &str,
-    girdle_diameter_text: &str,
-) -> NumberSlider {
-    let value = eval_number(text, None)
-        .ok()
-        .filter(|value| value.is_finite());
-    let (range, scale_known) = match field {
-        PreformField::HalfWidth => (HALF_WIDTH_RANGE, true),
-        PreformField::LengthOverWidth => (LENGTH_OVER_WIDTH_RANGE, true),
-        PreformField::Depth => (DEPTH_RANGE, true),
-        PreformField::YOffsetMm => y_offset_range(depth_text, girdle_diameter_text)
-            .map_or((Y_OFFSET_PLACEHOLDER_RANGE, false), |range| (range, true)),
-    };
-    let note = if scale_known {
-        String::new()
-    } else {
-        "Set a Girdle Width (Yield section below) to use this slider.".to_owned()
-    };
-    NumberSlider {
-        range,
-        value,
-        usable: value.is_some() && scale_known,
-        note,
-    }
-}
-
-/// The text a Preform slider writes into its field: two decimals, never `-0.00`.
-#[must_use]
-pub fn format_slider_number(value: f64) -> String {
-    two_decimals(value)
-}
-
-/// A Preform slider as plain data (see [`SliderSpecData`]). `field` is the name
-/// [`PreformField::from_name`] reads; an unknown name gives an invisible slider.
-#[must_use]
-pub fn preform_spec_data(
-    field: &str,
-    text: &str,
-    depth_text: &str,
-    girdle_diameter_text: &str,
-) -> SliderSpecData {
-    let Some(field) = PreformField::from_name(field) else {
-        return SliderSpecData::default();
-    };
-    let slider = preform_slider(field, text, depth_text, girdle_diameter_text);
-    SliderSpecData {
-        visible: true,
-        usable: slider.usable,
-        side: String::new(),
-        value: slider.value.unwrap_or(0.0),
-        range: slider.range,
-        band: None,
-        note: slider.note,
-        value_text: slider
-            .value
-            .map_or_else(String::new, |value| format!("{value:.2}")),
-    }
-}
+mod preform;
+pub use preform::{PreformField, format_slider_number, preform_spec_data};
 
 #[cfg(test)]
 mod tests;

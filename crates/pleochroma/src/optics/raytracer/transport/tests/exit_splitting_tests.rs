@@ -11,10 +11,11 @@ use super::super::{
     super::{
         camera::Ray, environment::EnvironmentSource, intersect::build_plane_soa, sampling::hash_u32,
     },
-    inner::trace_spectral_ray_inner,
+    TraceRay, TraceRequest,
+    inner::{TraceSwitches, trace_spectral_ray_inner},
 };
 use crate::{
-    geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane},
+    geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane, tool::StoneGeometry},
     optics::{LightingPreset, materials::GemMaterial},
 };
 use glam::Vec3;
@@ -49,23 +50,26 @@ fn paired_arms(
     };
     for i in 0..samples {
         let seed = 10_000 + i;
-        let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
+        let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+        let request = TraceRequest::new(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: env,
+                rng_seed: seed,
+                hero_rand,
+            },
+            StoneGeometry::planes_only(planes),
+            plane_soa,
+            crate::geometry::tool::PreparedTools::none(),
+            &[],
+        );
         let trace = |split: bool| {
             trace_spectral_ray_inner(
-                ray,
-                planes,
-                plane_soa,
-                &[],
+                request,
                 material,
-                12,
-                env,
-                seed,
-                hero_rand,
-                None,
-                true,
-                split,
-                false,
-                None,
+                TraceSwitches::branching(true, split, false),
+                (None, None),
             )
         };
         arms.on.push(trace(true));
@@ -137,38 +141,31 @@ fn exit_splitting_respects_bounce_budget_truncation() {
             // the on/off ratio instead of adding to it -- only a genuine bias from the
             // bounce-budget interaction with the switch state should show up here.
             let seed = 10_000 + i;
-            let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
-            sum_on += trace_spectral_ray_inner(
-                ray,
-                &planes,
+            let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
+            let request = TraceRequest::new(
+                TraceRay {
+                    initial_ray: ray,
+                    max_bounces,
+                    environment: env,
+                    rng_seed: seed,
+                    hero_rand,
+                },
+                StoneGeometry::planes_only(&planes),
                 &plane_soa,
+                crate::geometry::tool::PreparedTools::none(),
                 &[],
+            );
+            sum_on += trace_spectral_ray_inner(
+                request,
                 &material,
-                max_bounces,
-                env,
-                seed,
-                hero_rand,
-                None,
-                true,
-                true,
-                false,
-                None,
+                TraceSwitches::branching(true, true, false),
+                (None, None),
             );
             sum_off += trace_spectral_ray_inner(
-                ray,
-                &planes,
-                &plane_soa,
-                &[],
+                request,
                 &material,
-                max_bounces,
-                env,
-                seed,
-                hero_rand,
-                None,
-                true,
-                false,
-                false,
-                None,
+                TraceSwitches::branching(true, false, false),
+                (None, None),
             );
         }
         let mean_on = sum_on / SAMPLES as f32;
@@ -209,7 +206,7 @@ fn exit_splitting_respects_bounce_budget_truncation() {
 /// paired difference is the test. Only a change that multiplies the variance can fail the
 /// three-standard-error bound.
 #[test]
-#[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
+#[ignore = "over 60 s in the workspace run; run on request: scripts/run_tests_on_request.sh"]
 fn exit_splitting_keeps_the_mean_within_a_percent_and_does_not_add_variance() {
     check_exit_splitting(65_536, &["Zircon", "Rutile", "Synthetic Moissanite"]);
 }

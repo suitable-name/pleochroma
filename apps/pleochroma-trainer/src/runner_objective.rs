@@ -145,7 +145,6 @@ fn random_weights(rng: &mut Prng) -> ObjectiveWeights {
     };
     let tone_draw = rng.next_index(4);
     let tone_goal = match tone_draw {
-        0 => pleochroma_cut_core::ToneGoal::Lighter,
         1 => pleochroma_cut_core::ToneGoal::Deeper,
         _ => pleochroma_cut_core::ToneGoal::Lighter,
     };

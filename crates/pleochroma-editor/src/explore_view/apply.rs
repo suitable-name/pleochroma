@@ -1,4 +1,4 @@
-//! Applying a path: one edit, one undo step (blueprint 3.2, 5.3 and 7.1).
+//! Applying a path: one edit, one undo step.
 //!
 //! A path carries its complete design. [`plan_apply`] turns it into the single edit that makes the
 //! open design that design, through [`crate::variants::replacement_edit`], which tries the edit on
@@ -8,7 +8,10 @@
 //! up to one of its steps ([`plan_apply_step`]), as one history step named by the chain up to there.
 
 use super::text::path_title;
-use crate::{trials::TrialOrigin, variants::replacement_edit};
+use crate::{
+    trials::TrialOrigin,
+    variants::{ReplacementSource, replacement_edit},
+};
 use pleochroma_cut_core::{Design, Edit, explore::Path};
 
 /// Why a path cannot be applied.
@@ -69,12 +72,11 @@ pub fn plan_apply(current: &Design, path: &Path) -> Result<ApplyPlan, ApplyError
     plan_for(current, &path.design, apply_label(path))
 }
 
-/// The words of the history step for applying `path` up to its `step`, counted from 1.
+/// The title of `path` up to its `step`, counted from 1, as its card would read.
 ///
-/// The title is that of the chain up to the step: the Explore Further prefix and the first `step`
-/// steps of this run. The last step gives the words of [`apply_label`].
+/// The chain is the Explore Further prefix and the first `step` steps of this run.
 #[must_use]
-pub fn apply_step_label(path: &Path, step: usize) -> String {
+pub fn step_title(path: &Path, step: usize) -> String {
     let prefix = path.chain.len().saturating_sub(path.steps.len());
     let end = prefix.saturating_add(step).min(path.chain.len());
     let family = step
@@ -82,7 +84,15 @@ pub fn apply_step_label(path: &Path, step: usize) -> String {
         .and_then(|index| path.steps.get(index))
         .map_or(path.family, |entry| entry.family);
     let chain = path.chain.get(..end).unwrap_or(path.chain.as_slice());
-    format!("Apply Design Path \"{}\"", path_title(chain, family))
+    path_title(chain, family)
+}
+
+/// The words of the history step for applying `path` up to its `step`, counted from 1.
+///
+/// The title is [`step_title`]. The last step gives the words of [`apply_label`].
+#[must_use]
+pub fn apply_step_label(path: &Path, step: usize) -> String {
+    format!("Apply Design Path \"{}\"", step_title(path, step))
 }
 
 /// The plan to apply `path` up to its `step` (counted from 1) to `current`.
@@ -116,6 +126,8 @@ fn plan_for(current: &Design, target: &Design, label: String) -> Result<ApplyPla
             applied_origin: TrialOrigin::PathCandidate,
         }),
         Ok(None) => Err(ApplyError::SameDesign),
-        Err(reason) => Err(ApplyError::Refused(reason)),
+        Err(refusal) => Err(ApplyError::Refused(
+            refusal.sentence(ReplacementSource::DesignPath),
+        )),
     }
 }

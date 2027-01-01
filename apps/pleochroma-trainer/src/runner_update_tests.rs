@@ -5,7 +5,17 @@
 //! equality of the thread's PPO update with a direct call. They run on the built-in fixture with
 //! the CPU trainer.
 
-use super::{tests::fixture_runner_with, update::UpdateJob, *};
+use super::{
+    imitation::{LabelledSample, LabelledStates},
+    tests::fixture_runner_with,
+    update::{OwnedImitationBatch, UpdateJob},
+    *,
+};
+use crate::stats::{TrainingRunStats, observations::LossAvailability};
+use pleochroma_ai::{
+    env::{TeacherLabel, flat_len},
+    training::ImitationConfig,
+};
 
 /// A small imitation runner: one worker, 8 steps a rollout, every state labelled.
 fn small_imitation_runner() -> TrainingRunner {
@@ -271,4 +281,337 @@ fn synchronized_metrics_show_pending_update_then_iteration_reports_it_once() {
         runner.metric_point(0.0).update_of_iteration,
         Some(update_id)
     );
+}
+
+#[test]
+fn production_phase_delays_appear_once_in_iteration_wall_time() {
+    use crate::stats::observations::{Phase, with_phase_delay};
+    use std::time::{Duration, Instant};
+    let mut runner = fixture_runner_with(|config| {
+        config.algo = Algorithm::Ppo;
+        config.rollout_size = 8;
+        config.label_every = 0;
+        config.ppo.mini_batch_size = 8;
+        config.ppo.epochs_per_batch = 1;
+    });
+    let delay = Duration::from_millis(6);
+    let phases = [
+        Phase::Rollout,
+        Phase::Bootstrap,
+        Phase::Gae,
+        Phase::Snapshot,
+        Phase::Queue,
+        Phase::Wait,
+        Phase::Install,
+        Phase::PolicyRefresh,
+    ];
+    for phase in phases {
+        let outer = Instant::now();
+        let previous_total = runner.stats().telemetry.training_wall_secs;
+        let _ = with_phase_delay(phase, delay, || iterate_once(&mut runner));
+        let independently_observed = outer.elapsed().as_secs_f64();
+        let telemetry = &runner.stats().telemetry;
+        let timing = telemetry.last_iteration.as_ref().unwrap();
+        assert!(timing.secs >= delay.as_secs_f64() && timing.secs <= independently_observed);
+        assert!((telemetry.training_wall_secs - previous_total - timing.secs).abs() < 1e-10);
+        let injected: Vec<_> = timing
+            .phases
+            .iter()
+            .filter(|interval| interval.phase == phase && interval.secs >= delay.as_secs_f64())
+            .collect();
+        // PPO refreshes for bootstrap and after its own update; instrumented work is real in both.
+        let count = if phase == Phase::PolicyRefresh { 2 } else { 1 };
+        assert_eq!(injected.len(), count, "{phase:?}");
+        assert!(
+            injected
+                .iter()
+                .all(|span| span.start_secs.unwrap() + span.secs <= timing.secs)
+        );
+    }
+}
+
+#[test]
+fn overlap_and_explicit_final_drain_share_the_same_outer_wall_denominator() {
+    use crate::stats::observations::{Phase, with_phase_delay};
+    use std::time::{Duration, Instant};
+    let mut runner = small_imitation_runner();
+    let outer = Instant::now();
+    let _ = iterate_once(&mut runner);
+    let _ = with_phase_delay(Phase::Rollout, Duration::from_millis(6), || {
+        iterate_once(&mut runner)
+    });
+    let before_drain = runner.stats().telemetry.training_wall_secs;
+    let drain_started = Instant::now();
+    with_phase_delay(Phase::FinalDrain, Duration::from_millis(6), || {
+        runner.drain_update()
+    })
+    .unwrap();
+    let drain_outer = drain_started.elapsed().as_secs_f64();
+    let duration = outer.elapsed().as_secs_f64();
+    let telemetry = &runner.stats().telemetry;
+    let uncovered = telemetry.training_wall_secs - before_drain;
+    assert!((0.006..=drain_outer).contains(&uncovered));
+    assert!(telemetry.training_wall_secs <= duration);
+    assert_eq!(telemetry.updates.len(), 2);
+    assert!(
+        telemetry
+            .external_phases
+            .iter()
+            .any(|span| span.phase == Phase::FinalDrain)
+    );
+}
+
+#[test]
+fn first_batch_ppo_refusal_reports_attempt_without_install_or_export() {
+    let mut runner = fixture_runner_with(|config| {
+        config.algo = Algorithm::Ppo;
+        config.rollout_size = 8;
+        config.label_every = 0;
+        config.ppo.mini_batch_size = 8;
+        config.ppo.epochs_per_batch = 1;
+    });
+    let _ = runner.collect_rollout(&mut || true).unwrap().unwrap();
+    let UpdateJob::Ppo(mut batch) = runner.ppo_job().unwrap() else {
+        panic!("PPO did not build its own job");
+    };
+    for old in &mut batch.old_log_probs {
+        *old += 0.8;
+    }
+    let before = runner.net.clone();
+    runner.updater.start(0, UpdateJob::Ppo(batch)).unwrap();
+    runner.drain_update().unwrap();
+    let event = runner.stats().telemetry.updates.last().unwrap();
+    let ppo = event.ppo.as_ref().unwrap();
+    assert_eq!(ppo.attempted_minibatches, 1);
+    assert_eq!(ppo.refused_minibatches, 1);
+    assert_eq!(event.applied(), 0);
+    assert_eq!(event.weight_export_secs, 0.0);
+    assert_eq!(event.imitation_loss(), LossAvailability::Ppo);
+    assert_eq!(event.imitation_loss().value(), None);
+    assert_eq!(runner.net, before);
+    assert_eq!(runner.updater.update_count().unwrap(), 0);
+}
+
+#[test]
+fn rg14_update_events_survive_validation_save_resume_and_the_final_drain() {
+    use crate::stats::{TrainingRunStats, observations::UpdateBoundary};
+    let mut runner = fixture_runner_with(|config| {
+        config.rollout_size = 2;
+        config.imitation.updates_per_round = 1;
+        config.imitation.mini_batch_size = 2;
+        config.label_every = 1;
+    });
+    let temporary = tempfile::tempdir().unwrap();
+    let recovery = tempfile::tempdir().unwrap();
+    let id = runner.stats().telemetry.run_id.clone();
+    let mut history = Vec::new();
+    for number in 1_usize..=11 {
+        let report = iterate_once(&mut runner);
+        let mut point = runner.metric_point(0.0);
+        let source = number.checked_sub(2);
+        assert_eq!(report.update_of_iteration, source);
+        assert_eq!(point.update_of_iteration, source);
+        let recorded = (
+            point.imitation_loss,
+            point.grad_norm,
+            point.update_secs,
+            point.packing_ms,
+        );
+        if matches!(number, 9 | 10) {
+            let _ = runner.validate(1).unwrap().unwrap();
+            let validation_point = runner.metric_point(0.0);
+            point.attach_validation(&validation_point);
+            assert_eq!(
+                point.validation_identity.as_ref().unwrap().iteration,
+                number
+            );
+            assert_eq!(point.update_of_iteration, source);
+            assert_eq!(
+                recorded,
+                (
+                    point.imitation_loss,
+                    point.grad_norm,
+                    point.update_secs,
+                    point.packing_ms
+                )
+            );
+        }
+        history.push(point);
+        if number == 9 {
+            runner.save_recovery(recovery.path()).unwrap();
+            let mut resumed =
+                TrainingRunner::new_for_recovery(runner.cfg.clone(), runner.split.clone()).unwrap();
+            resumed.restore_recovery(recovery.path()).unwrap();
+            assert_eq!(resumed.stats().telemetry.run_id, id);
+            runner = resumed;
+        }
+    }
+    let captured = serde_json::to_value(&history).unwrap();
+    runner.drain_update().unwrap();
+    runner.drain_update().unwrap();
+    let stats = runner.export_stats(&history, &[]);
+    assert_eq!(
+        serde_json::to_value(&stats.metrics_history).unwrap(),
+        captured
+    );
+    let path = temporary.path().join("rg14.json");
+    stats.save_to_path(&path).unwrap();
+    let imported = TrainingRunStats::load_from_file(path.to_str().unwrap()).unwrap();
+    let telemetry = imported.telemetry.unwrap();
+    assert_eq!(telemetry.run_id, id);
+    assert_eq!(
+        telemetry
+            .updates
+            .iter()
+            .map(|event| event.rollout)
+            .collect::<Vec<_>>(),
+        (0..11).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        telemetry.updates.last().unwrap().boundary,
+        UpdateBoundary::Drain
+    );
+    for point in imported.metrics_history.iter().skip(1) {
+        let source = point.update_of_iteration.unwrap();
+        let event = &telemetry.updates[source];
+        let imitation = event.imitation.as_ref().unwrap();
+        assert_eq!(point.imitation_loss.to_bits(), imitation.loss.to_bits());
+        assert_eq!(point.grad_norm.to_bits(), imitation.grad_norm.to_bits());
+        assert_eq!(point.update_secs.to_bits(), event.host_secs.to_bits());
+    }
+}
+
+/// A labelled row with only a verified positive action on a mobile tier: no component
+/// slopes, no gain.
+fn action_only_sample() -> LabelledSample {
+    let mut state = vec![0.0; flat_len(1)];
+    state[0] = 0.25;
+    state[pleochroma_ai::env::GLOBAL_DIM + pleochroma_ai::env::MOBILITY_INDEX] = 1.0;
+    let label = TeacherLabel {
+        tiers: vec![None],
+        oracle_gain: None,
+        oracle_scale: None,
+        action_target: Some(vec![0.4]),
+        evaluations: 0,
+    };
+    LabelledSample::new(state, vec![true], &label)
+}
+
+/// MET-06: an imitation round whose rows have no support for any enabled term takes no
+/// optimizer step, exports no weights and records a no-supervision ledger event that survives
+/// a stats save and reload.
+#[test]
+fn an_imitation_round_without_supervision_reports_no_applied_step_and_keeps_recovery_truthful() {
+    let mut runner = small_imitation_runner();
+    let before = runner.net.clone();
+    let mut replay =
+        LabelledStates::with_budget(4, crate::runner::config::MAX_LABEL_BYTES, 1).unwrap();
+    replay.push(action_only_sample()).unwrap();
+    let config = ImitationConfig {
+        action_coeff: 0.0,
+        cosine_coeff: 0.0,
+        gain_coeff: 0.0,
+        mini_batch_size: 1,
+        updates_per_round: 1,
+        ..runner.cfg.imitation.clone()
+    };
+    let batch = OwnedImitationBatch::snapshot(&replay, 7, Some(1)).unwrap();
+    runner
+        .updater
+        .start(0, UpdateJob::Imitation { batch, config })
+        .unwrap();
+    runner.drain_update().unwrap();
+    let event = runner.stats().telemetry.updates.last().unwrap();
+    assert_eq!(event.rollout, 0);
+    let imitation = event.imitation.as_ref().unwrap();
+    assert_eq!(imitation.updates, 0);
+    assert_eq!(
+        imitation.attempted_minibatches, 0,
+        "the no-draw gate returns before any attempt"
+    );
+    assert_eq!(imitation.unsupported_minibatches, 0);
+    assert_eq!(event.applied(), 0);
+    assert_eq!(event.weight_export_secs, 0.0);
+    assert_eq!(runner.net, before);
+    assert_eq!(event.imitation_loss(), LossAvailability::NoSupervision);
+    assert_eq!(event.imitation_loss().value(), None);
+    assert_eq!(
+        event.counts().unwrap().describe(),
+        "0 applied / 0 attempted, 0 refused, 0 nonfinite, 0 without support"
+    );
+    let point = runner.metric_point(0.0);
+    assert_eq!(point.update_of_iteration, Some(0));
+    assert_eq!(
+        point
+            .update_counts
+            .map(crate::stats::observations::UpdateCounts::describe)
+            .as_deref(),
+        Some("0 applied / 0 attempted, 0 refused, 0 nonfinite, 0 without support")
+    );
+    let stats = runner.export_stats(std::slice::from_ref(&point), &[]);
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("no-support.json");
+    stats.save_to_path(&path).unwrap();
+    let loaded = TrainingRunStats::load_from_file(path.to_str().unwrap()).unwrap();
+    let telemetry = loaded.telemetry.unwrap();
+    let saved = telemetry.updates.last().unwrap();
+    assert_eq!(saved.rollout, 0);
+    assert_eq!(saved.imitation_loss(), LossAvailability::NoSupervision);
+    assert_eq!(saved.applied(), 0);
+    assert_eq!(saved.weight_export_secs, 0.0);
+    assert_eq!(saved.imitation.as_ref().unwrap().updates, 0);
+    assert_eq!(
+        loaded
+            .metrics_history
+            .last()
+            .unwrap()
+            .update_counts
+            .unwrap()
+            .describe(),
+        "0 applied / 0 attempted, 0 refused, 0 nonfinite, 0 without support"
+    );
+}
+
+/// MET-06: a drawn mini-batch without support is attempted and counted as unsupported while
+/// the supported mini-batch of the same round applies its single Adam step.
+#[test]
+fn an_unsupported_drawn_minibatch_is_counted_while_a_supported_one_still_applies() {
+    let mut runner = small_imitation_runner();
+    let mut replay =
+        LabelledStates::with_budget(4, crate::runner::config::MAX_LABEL_BYTES, 1).unwrap();
+    replay.push(action_only_sample()).unwrap();
+    let mut gain_state = vec![0.0; flat_len(1)];
+    gain_state[0] = 0.5;
+    let gain_label = TeacherLabel {
+        tiers: vec![None],
+        oracle_gain: Some(0.7),
+        oracle_scale: Some(1.0),
+        action_target: None,
+        evaluations: 0,
+    };
+    replay
+        .push(LabelledSample::new(gain_state, vec![true], &gain_label))
+        .unwrap();
+    let config = ImitationConfig {
+        action_coeff: 0.0,
+        cosine_coeff: 0.0,
+        gain_coeff: 0.1,
+        mini_batch_size: 1,
+        epochs_per_round: 1,
+        updates_per_round: 0,
+        ..runner.cfg.imitation.clone()
+    };
+    let batch = OwnedImitationBatch::snapshot(&replay, 11, None).unwrap();
+    runner
+        .updater
+        .start(0, UpdateJob::Imitation { batch, config })
+        .unwrap();
+    runner.drain_update().unwrap();
+    let event = runner.stats().telemetry.updates.last().unwrap();
+    let imitation = event.imitation.as_ref().unwrap();
+    assert_eq!(imitation.attempted_minibatches, 2);
+    assert_eq!(imitation.unsupported_minibatches, 1);
+    assert_eq!(imitation.updates, 1);
+    assert_eq!(event.applied(), 1);
+    assert!(event.imitation_loss().value().is_some());
 }

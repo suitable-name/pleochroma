@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # The owner's whole test round in one command: the GPU checks and measurements (exit collection,
-# path cache, GPU lifecycle, sorted wavefront) and the beam gating checks, one part after another,
-# with one summary at the end.
+# path cache, GPU lifecycle, sorted wavefront), one part after another, with one summary at the end.
 #
 # Parts (each runs even when an earlier one failed):
 #   retest        scripts/retest.sh (its header lists the steps and what was left out)
@@ -9,11 +8,10 @@
 #                 s3_small (with --bench-typical: s2_sapphire and s3_small only, on the default
 #                 engines). It builds the quick-release CLI, then runs the render_accel
 #                 benchmark: references and the fixed baseline, all with exit collection. No cache
-#                 or beam rows, and no adaptive rows unless --with-adaptive.
+#                 rows, and no adaptive rows unless --with-adaptive.
 #   cache-note    three renders that ask for the path cache without keeping it: each must print the
 #                 one-shot note and take the plain render's time; plus one job
-#                 that asks for beams: the default build renders it without them and prints the
-#                 note; and one that asks for adaptive sampling: the default build renders it
+#                 that asks for adaptive sampling: the default build renders it
 #                 without and prints "Adaptive sampling off: this build has no adaptive sampling."
 #   speed         scripts/eng_speed_experiments.sh with its default parts S and E (--speed-parts
 #                 names others). S: the megakernel against the staged kernel (PLEOCHROMA_STAGED) on
@@ -23,24 +21,15 @@
 #   m1            only with --with-m1: plain against kept-cache renders at 64, 256 and 1024 samples
 #                 on s2_sapphire and s3_small against part bench's references; it first builds
 #                 the two kept caches (about 5 minutes)
-#   ui            the cut's UI in the default build (beam controls hidden): clippy of the UI harness
+#   ui            the cut's UI in the default build: clippy of the UI harness
 #                 target, the static .slint scan and the whole UI harness (about 1-1.5 h)
-#   beam-check    scripts/run_beam_tests.sh --steps 00,00c: clippy of the beam build with
-#                 --cfg beam_tests (workspace and the cut's UI targets); builds target/beam-tests
-#                 (tens of GB, about 25-40 min)
 #   on-request    only with --with-on-request: scripts/run_tests_on_request.sh, the tests over 60 s
-#   beam-tests    only with --with-beam: scripts/run_beam_tests.sh (the beam build with --cfg
-#                 beam_tests in target/beam-tests; its own header lists the steps)
 #
-# Beam tracing is retired: the default parts build and run no beam code except retest's step 01d
-# and part beam-check, which only compile and lint the beam build. The beam tests run only with
-# --with-beam.
-#
-# Exit codes: retest.sh exits 1 only on NO TESTS RAN (and run_beam_tests.sh likewise), and clippy
+# Exit codes: retest.sh exits 1 only on NO TESTS RAN, and clippy
 # exits 0 on warnings. A red clippy or test step, or a clippy step with warnings, therefore shows as
-# part exit 0: the row "retest red steps" (and "beam-check red steps") after the part row names the
+# part exit 0: the row "retest red steps" after the part row names the
 # steps whose exit is not 0, and the warning rows of the clippy steps (retest's after each clippy
-# step, beam-check's after its part row) count their warnings; the step tables appended to the
+# step) count their warnings; the step tables appended to the
 # round summary below have the rest. A part that was not asked for is listed as skipped (opt-in) or
 # skipped (--parts), and a part that Ctrl-C, TERM or a closed terminal stopped as interrupted.
 #
@@ -50,12 +39,11 @@
 #   bash scripts/run_full_round.sh [--repo DIR] [--parts LIST] [--steps LIST] [--gate-repro N]
 #                                  [--hang-repro N] [--exit-repro N] [--bench-typical]
 #                                  [--speed-parts LIST] [--with-adaptive] [--with-m1]
-#                                  [--with-on-request] [--with-beam] [--beam-hang-repro N]
-#                                  [--with-long] [--no-beam] [--stock-driver]
+#                                  [--with-on-request] [--stock-driver]
 #
 #   --repo DIR          repository root (default: the current directory)
-#   --parts LIST        comma list of parts to run (default: retest,bench,cache-note,speed,ui,
-#                       beam-check); it replaces the defaults, including ui and beam-check, and the
+#   --parts LIST        comma list of parts to run (default: retest,bench,cache-note,speed,ui);
+#                       it replaces the defaults, including ui, and the
 #                       --with-* flags given before it. cache-note uses the CLI that part
 #                       bench builds (without bench: target/quick-release/pleochroma-cli as it is);
 #                       m1 needs part bench in the same round (its CLI and its references)
@@ -78,10 +66,6 @@
 #   --with-m1           also run part m1 (plain against kept-cache renders, about 5 minutes;
 #                       needs part bench)
 #   --with-on-request   also run part on-request (hours)
-#   --with-beam         also run the part beam-tests
-#   --beam-hang-repro N part beam-tests also runs the step 02r hang mix N times
-#   --with-long         part beam-tests also runs the long beam rows (hours); only with --with-beam
-#   --no-beam           accepted and ignored (the default parts have no beam rows)
 #   --stock-driver      every part runs without the RADV scheduler workaround
 #                       (scripts/radv_workaround.sh, which otherwise applies it on an AMD GPU as the
 #                       app does), to check whether a newer Mesa fixed its scheduler; parts retest
@@ -101,9 +85,8 @@
 set -u
 
 REPO="$(pwd)"
-PARTS=",retest,bench,cache-note,speed,ui,beam-check,"
+PARTS=",retest,bench,cache-note,speed,ui,"
 RETEST_ARGS=()
-BEAM_ARGS=()
 SPEED_ARGS=()
 BENCH_ARGS=()
 BENCH_TYPICAL=0
@@ -122,10 +105,6 @@ while [ $# -gt 0 ]; do
         --speed-parts) SPEED_ARGS+=(--parts "$2"); shift 2 ;;
         --with-m1) PARTS="${PARTS}m1,"; shift ;;
         --with-on-request) PARTS="${PARTS}on-request,"; shift ;;
-        --with-beam) PARTS="${PARTS}beam-tests,"; shift ;;
-        --beam-hang-repro) BEAM_ARGS+=(--hang-repro "$2"); shift 2 ;;
-        --with-long) BEAM_ARGS+=(--with-long); shift ;;
-        --no-beam) shift ;;
         --stock-driver)
             RADV=off
             RETEST_ARGS+=(--stock-driver)
@@ -232,7 +211,7 @@ warning_count() {
         | grep -cvE '^warning: (`[^`]+` \(.+\) generated [0-9]+ warnings?|build failed)'
 }
 
-# red_steps FOLDER: the rows of FOLDER/summary.md (a step table of retest.sh or run_beam_tests.sh)
+# red_steps FOLDER: the rows of FOLDER/summary.md (a step table of retest.sh)
 # whose exit is not 0, as "step exit" joined by "; ", or "none". Skipped rows and warning
 # counts are not red.
 red_steps() {
@@ -248,7 +227,7 @@ red_steps() {
 }
 
 # Ctrl-C, TERM or a closed terminal (HUP): the part that was running gets an "interrupted" row
-# (retest.sh and run_beam_tests.sh also kill their running step and give it a row) and the start
+# (retest.sh also kills its running step and gives it a row) and the start
 # mark goes. bash runs the trap once the part's pipeline has ended, which Ctrl-C and a closed
 # terminal do at once; a TERM sent to this script alone waits for the part (send it to the process
 # group). SIGKILL and a restarted container run no trap: the next round reports such a round.
@@ -277,7 +256,6 @@ part() {
         case "$name" in
             m1) why="opt-in: --with-m1" ;;
             on-request) why="opt-in: --with-on-request" ;;
-            beam-tests) why="opt-in: --with-beam" ;;
         esac
         echo "| $name | skipped ($why) | 0 | |" >> "$SUMMARY"
         return
@@ -301,7 +279,7 @@ part() {
 
 # cache_note_part: a render that asks for the path cache without keeping it must print the
 # one-shot note and take the plain render's time. Three renders at 8192 samples on the default
-# engines, then two jobs at 64 samples that ask for beams and for adaptive sampling, with the CLI
+# engines, then one job at 64 samples that asks for adaptive sampling, with the CLI
 # part bench built. Its folder is owner-run-logs/cache-note-<timestamp>/ (summary.md and one log
 # per scene). Every render stops after 30 minutes, so a stalled GPU cannot hold the round;
 # --foreground keeps the render in this shell's process group, where Ctrl-C reaches it.
@@ -333,7 +311,7 @@ cache_note_part() {
         timeout --foreground --kill-after=30s 30m "$cli" render "$job" ${extra[@]+"${extra[@]}"} \
             --out "$out/$scene.png" --path-cache --verbose > "$out/$scene.log" 2>&1 || status=1
         seconds=$((SECONDS - start))
-        if grep -q "Path cache: not used, it only pays" "$out/$scene.log"; then
+        if grep -q "Path cache: not used, because it is not kept" "$out/$scene.log"; then
             note=yes
         else
             note=NO
@@ -341,24 +319,7 @@ cache_note_part() {
         fi
         echo "| $scene | $seconds | $note |" >> "$out/summary.md"
     done
-    # The default build has no beam tracer: a job that asks for beams renders without them and says
-    # so (export worker `queue_beams_unavailable`). This row checks it with the CLI part bench
-    # builds (quick-release, GPU, no beam); retest 04 (the export worker) and 06d (the CLI's
-    # render_job tests) check the same in test builds.
-    job="$out/s3_small_beam.job.json"
-    jq '.kind.samples_per_pixel = 64 | .kind.accel.beam = {}' "$jobs/s3_small.job.json" > "$job"
-    start=$SECONDS
-    timeout --foreground --kill-after=30s 30m "$cli" render "$job" --out "$out/s3_small_beam.png" \
-        --verbose > "$out/s3_small_beam.log" 2>&1 || status=1
-    seconds=$((SECONDS - start))
-    if grep -q "Beam tracing off: this build has no beam tracer" "$out/s3_small_beam.log"; then
-        note=yes
-    else
-        note=NO
-        status=1
-    fi
-    echo "| s3_small, job asks for beams (64 spp) | $seconds | $note |" >> "$out/summary.md"
-    # The same for adaptive sampling (an optional feature, off in the default build): the job asks
+    # Adaptive sampling (an optional feature, off in the default build): the job asks
     # for it (AdaptiveSettings has no serde defaults, so every field is spelled), the default build
     # renders it at its own samples without adaptive sampling and says so.
     job="$out/s3_small_adaptive.job.json"
@@ -478,9 +439,8 @@ m1_part() {
     return "$status"
 }
 
-# ui_part: the cut's UI in the default build (beam controls hidden): clippy of the UI harness
-# target with the default features (the beam states are linted only by part beam-check, with
-# --all-features), the static .slint scan, then the whole UI harness (a filtered run skips its
+# ui_part: the cut's UI in the default build: clippy of the UI harness
+# target with the default features, the static .slint scan, then the whole UI harness (a filtered run skips its
 # coverage gate), bounded at 3 h (uiprobe has no per-scenario timeout). The scan and the harness
 # run the commands of the cargo aliases `ui-static` and `ui-harness` (.cargo/config.toml), written
 # out here: `.cargo` is not in git, so a clone has no aliases. Its folder is
@@ -561,26 +521,7 @@ part 3 cache-note cache-note cache_note_part
 part 4 speed eng-speed bash scripts/eng_speed_experiments.sh ${SPEED_ARGS[@]+"${SPEED_ARGS[@]}"}
 part 5 m1 m1 m1_part
 part 6 ui ui ui_part
-# The cold clippy of target/beam-tests can take longer than run_beam_tests.sh's default hard stop of
-# 45 minutes per step, so the part passes 90m; its stall detector still ends a step that prints
-# nothing for 20 minutes.
-part 7 beam-check beam-tests bash scripts/run_beam_tests.sh --steps 00,00c --timeout 90m
-# Clippy exits 0 on warnings (the workspace lints are `warn`): the red steps of part beam-check,
-# then the warnings of its two clippy logs, counted (both print them in the short format,
-# `file:line:column: warning:`); 0 means clean.
-if [[ "$PARTS" == *",beam-check,"* ]]; then
-    beam_check_folder=$(newest_folder beam-tests)
-    if [ -n "$beam_check_folder" ] && [ -f "$beam_check_folder/summary.md" ]; then
-        echo "| beam-check red steps | $(red_steps "$beam_check_folder") | | |" >> "$SUMMARY"
-    fi
-    for log in 00-clippy-beam 00c-ui-clippy-beam; do
-        [ -n "$beam_check_folder" ] && [ -f "$beam_check_folder/$log.log" ] || continue
-        echo "| beam-check $log | $(warning_count "$beam_check_folder/$log.log") warning(s) | | |" \
-            >> "$SUMMARY"
-    done
-fi
-part 8 on-request on-request bash scripts/run_tests_on_request.sh ${ON_REQUEST_ARGS[@]+"${ON_REQUEST_ARGS[@]}"}
-part 9 beam-tests beam-tests bash scripts/run_beam_tests.sh ${BEAM_ARGS[@]+"${BEAM_ARGS[@]}"}
+part 7 on-request on-request bash scripts/run_tests_on_request.sh ${ON_REQUEST_ARGS[@]+"${ON_REQUEST_ARGS[@]}"}
 
 # Each part's own summary, after the table.
 for entry in ${FOLDERS[@]+"${FOLDERS[@]}"}; do

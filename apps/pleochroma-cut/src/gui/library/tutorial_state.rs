@@ -1,66 +1,67 @@
-//! What the library tutorials wait for: a state, not "something changed".
+//! What the library tutorials wait for: the search box holding text or being emptied, the
+//! Shape and Gear drop-downs chosen, the sort order changed, a range slider changed or
+//! another filter changed.
 //!
-//! "Clear it" asks for an empty search box, and "Put everything back" for a library that no
-//! search or filter narrows. Reporting every edit would finish those steps too early. So the
-//! handlers ask [`library_is_narrowed`] after each change, and report the reset only when
-//! [`NarrowingMemory`] sees the library go from narrowed to not narrowed.
+//! The range sliders, the sort order and the other filters all report through the filter
+//! panel's one change callback, so [`filter_event`] tells them apart by comparing the panel's
+//! state before and after the change.
 
-use super::search::{read_local_only, read_range_filter, read_tag_filter};
+use super::search::{read_range_filter, read_sort_order};
 use crate::MainWindow;
 use pleochroma_editor::guide::viewing_events as events;
-use pleochroma_vault::model::filter::RangeFilter;
-use std::cell::Cell;
+use pleochroma_vault::{db::sqlite::SortOrder, model::filter::RangeFilter};
 
-/// The library's search and filters, as far as they narrow what the list shows.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Narrowing<'a> {
-    /// The search box.
-    pub(super) search: &'a str,
-    /// The Shape drop-down's text ("All Shapes" for no filter).
-    pub(super) shape: &'a str,
-    /// The Gear drop-down's text ("All Gears" for no filter).
-    pub(super) gear: &'a str,
-    /// The numeric range filters, the tilt-performance rows and "Show ignored".
-    pub(super) range: &'a RangeFilter,
-    /// Only the designs of the local library.
-    pub(super) local_only: bool,
-    /// A tag chip is chosen.
-    pub(super) tag_chosen: bool,
+/// The filter panel's four numeric range slider bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NumericBounds {
+    ri: (Option<f64>, Option<f64>),
+    lw: (Option<f64>, Option<f64>),
+    volume: (Option<f64>, Option<f64>),
+    facets: (Option<i64>, Option<i64>),
 }
 
-impl Narrowing<'_> {
-    /// Whether any of them narrows the list. The sort order is not a filter, and "Show
-    /// ignored" only widens the list, so neither counts.
-    pub(super) fn is_on(&self) -> bool {
-        let narrowing_ranges = RangeFilter {
-            include_ignored: false,
-            ..self.range.clone()
-        };
-        !self.search.trim().is_empty()
-            || !matches!(self.shape, "All Shapes" | "All" | "")
-            || !matches!(self.gear, "All Gears" | "All" | "")
-            || self.local_only
-            || self.tag_chosen
-            || narrowing_ranges != RangeFilter::default()
+impl NumericBounds {
+    /// The four sliders' bounds in `filter`. The RI Match band, the tilt-performance rows and
+    /// "Show ignored" are filters of their own, not slider bounds.
+    const fn of(filter: &RangeFilter) -> Self {
+        Self {
+            ri: (filter.ri_min, filter.ri_max),
+            lw: (filter.lw_min, filter.lw_max),
+            volume: (filter.volume_min, filter.volume_max),
+            facets: (filter.facets_min, filter.facets_max),
+        }
     }
 }
 
-/// Whether the library's search or a filter narrows the list now.
-///
-/// The search box and the Shape and Gear drop-downs come from the caller, because the model
-/// property may not have caught up yet. The range, "My designs" and tag filters are read off
-/// the window (UI thread only).
-pub(super) fn library_is_narrowed(ui: &MainWindow, search: &str, shape: &str, gear: &str) -> bool {
-    let range = read_range_filter(ui);
-    Narrowing {
-        search,
-        shape,
-        gear,
-        range: &range,
-        local_only: read_local_only(ui),
-        tag_chosen: read_tag_filter(ui).is_some(),
+/// What the filter panel showed after its last reported change: the sort order and the range
+/// sliders' bounds, so the one change callback can tell those apart from the other filters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PanelState {
+    sort: SortOrder,
+    bounds: NumericBounds,
+}
+
+impl PanelState {
+    /// Reads the panel's sort order and range slider bounds off `ui`.
+    pub(super) fn capture(ui: &MainWindow) -> Self {
+        let filter = read_range_filter(ui);
+        Self {
+            sort: read_sort_order(ui),
+            bounds: NumericBounds::of(&filter),
+        }
     }
-    .is_on()
+}
+
+/// The tutorial event for a filter-panel change from `before` to `after`: the sort order
+/// changed, a range slider bound changed, or another filter changed.
+pub(super) fn filter_event(before: &PanelState, after: &PanelState) -> &'static str {
+    if before.sort != after.sort {
+        events::LIBRARY_SORTED
+    } else if before.bounds != after.bounds {
+        events::LIBRARY_RANGE_SET
+    } else {
+        events::LIBRARY_FILTERED
+    }
 }
 
 /// The tutorial event for an edit of the search box that left `search` in it: the search box
@@ -73,104 +74,15 @@ pub(super) fn search_event(search: &str) -> &'static str {
     }
 }
 
-/// Remembers whether the library was narrowed after the last change, so that taking the last
-/// search or filter off can be told from changing one.
-#[derive(Debug, Default)]
-pub(super) struct NarrowingMemory {
-    narrowed: Cell<bool>,
-}
-
-impl NarrowingMemory {
-    /// Records whether the library is narrowed now. Returns `true` exactly when it was
-    /// narrowed after the last change and is not any more.
-    pub(super) const fn went_off(&self, narrowed_now: bool) -> bool {
-        self.narrowed.replace(narrowed_now) && !narrowed_now
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn untouched(range: &RangeFilter) -> Narrowing<'_> {
-        Narrowing {
-            search: "",
-            shape: "All Shapes",
-            gear: "All Gears",
-            range,
-            local_only: false,
-            tag_chosen: false,
+    fn panel(sort: SortOrder, filter: &RangeFilter) -> PanelState {
+        PanelState {
+            sort,
+            bounds: NumericBounds::of(filter),
         }
-    }
-
-    #[test]
-    fn an_untouched_library_is_not_narrowed() {
-        let range = RangeFilter::default();
-        assert!(!untouched(&range).is_on());
-    }
-
-    #[test]
-    fn a_search_a_shape_a_gear_my_designs_a_tag_or_a_range_narrows_it() {
-        let range = RangeFilter::default();
-        let base = untouched(&range);
-        assert!(
-            Narrowing {
-                search: "rbc",
-                ..base
-            }
-            .is_on()
-        );
-        assert!(
-            Narrowing {
-                shape: "Round",
-                ..base
-            }
-            .is_on()
-        );
-        assert!(Narrowing { gear: "96", ..base }.is_on());
-        assert!(
-            Narrowing {
-                local_only: true,
-                ..base
-            }
-            .is_on()
-        );
-        assert!(
-            Narrowing {
-                tag_chosen: true,
-                ..base
-            }
-            .is_on()
-        );
-        let narrowed = RangeFilter {
-            ri_min: Some(1.6),
-            ..RangeFilter::default()
-        };
-        assert!(untouched(&narrowed).is_on());
-    }
-
-    #[test]
-    fn spaces_in_the_box_and_the_all_entries_are_no_filter() {
-        let range = RangeFilter::default();
-        let base = untouched(&range);
-        assert!(
-            !Narrowing {
-                search: "   ",
-                shape: "All",
-                gear: "All",
-                ..base
-            }
-            .is_on()
-        );
-    }
-
-    #[test]
-    fn show_ignored_only_widens_the_list() {
-        let range = RangeFilter {
-            include_ignored: true,
-            ..RangeFilter::default()
-        };
-        assert!(!untouched(&range).is_on());
     }
 
     #[test]
@@ -182,18 +94,34 @@ mod tests {
     }
 
     #[test]
-    fn the_memory_reports_only_the_change_from_narrowed_to_not() {
-        let memory = NarrowingMemory::default();
-        // A change while nothing is narrowed (the sort order) is not a reset.
-        assert!(!memory.went_off(false));
-        // Narrowing, and narrowing further, is not a reset either.
-        assert!(!memory.went_off(true));
-        assert!(!memory.went_off(true));
-        // Taking the last one off is, once.
-        assert!(memory.went_off(false));
-        assert!(!memory.went_off(false));
-        // And again after the library is narrowed anew.
-        assert!(!memory.went_off(true));
-        assert!(memory.went_off(false));
+    fn a_sort_change_a_range_change_and_another_filter_each_report_their_event() {
+        let base = panel(SortOrder::CatalogueOrder, &RangeFilter::default());
+        let sorted = panel(SortOrder::Newest, &RangeFilter::default());
+        assert_eq!(filter_event(&base, &sorted), events::LIBRARY_SORTED);
+
+        let slider = RangeFilter {
+            ri_min: Some(1.6),
+            ..RangeFilter::default()
+        };
+        assert_eq!(
+            filter_event(&base, &panel(SortOrder::CatalogueOrder, &slider)),
+            events::LIBRARY_RANGE_SET
+        );
+
+        // The RI Match band, a tilt-performance row and another tag are filters of their own.
+        let ri_match = RangeFilter {
+            ri_tolerance: Some((1.76, 0.02)),
+            include_ignored: true,
+            ..RangeFilter::default()
+        };
+        assert_eq!(
+            filter_event(&base, &panel(SortOrder::CatalogueOrder, &ri_match)),
+            events::LIBRARY_FILTERED
+        );
+        assert_eq!(
+            filter_event(&sorted, &sorted),
+            events::LIBRARY_FILTERED,
+            "a tag or other filter change leaves sort and ranges as they were"
+        );
     }
 }

@@ -176,10 +176,11 @@ thread (`liveness.rs`) sends `PING` every 10 s to idle connections and drops one
 has been silent for 30 s. Viewers are told about joins and departures with
 `CAPABILITY_CHANGED` between requests (`viewer.rs`).
 
-A viewer's request is planned before anything is streamed (`job/plan.rs`):
+A viewer's request is planned before anything is streamed (`src/coordinator/job/plan.rs`):
 
 - **Direct** — only the own lane (`--render`) would serve it, e.g. every live-view
-  request by default. It is streamed exactly like a single worker: the tracer/emitter
+  request by default when no idle worker is joined (a live view takes the own lane
+  plus every idle worker, so with workers joined it becomes a Job). It is streamed exactly like a single worker: the tracer/emitter
   split above, no chunking.
 - **Job** — anything that takes joined workers. A `pleochroma_dispatch::LanePool`
   (from the `crates/pleochroma-dispatch` scheduler crate) hands out disjoint sample
@@ -188,7 +189,8 @@ A viewer's request is planned before anything is streamed (`job/plan.rs`):
   export-type work, smaller ones for live-view work so progress arrives often). A
   failed chunk's unfinished samples go back to the pool; a lane that keeps failing is
   retired; when every lane is gone the viewer gets `ALL_WORKERS_LOST`. The job runs on
-  a producer thread (`job/producer.rs`) feeding the same emitter the direct route uses.
+  a producer thread (`src/coordinator/job/producer.rs`) feeding the same emitter the
+  direct route uses.
 
   **Rate book.** Each lane's measured rate lives in `RateBook`
   (`coordinator::job::RateBook`), which is coordinator-**process**-wide
@@ -210,7 +212,17 @@ A viewer's request is planned before anything is streamed (`job/plan.rs`):
 Which workers a job takes: a small `Batch` request (its estimated render time on the
 fastest eligible worker is under `--whole-image-secs`, or, while no rate is measured,
 `width × height × samples` is at most `--whole-image-pixel-samples`) is one picture on
-one lane, the fastest idle eligible worker (the own lane only while none is idle). Any
+one lane, on the machine expected to finish it first. The coordinator's load book
+(`src/coordinator/job/load.rs`) holds every whole-image picture each machine has (the own
+lane, or a joined computer with all its connections) and each machine's whole throughput,
+measured from finished chunks with a clock that runs at `1/n` while `n` pictures share the
+machine. A picture takes an idle joined connection, the own lane (where it shares the GPU
+with the pictures already there), or waits for a busy joined computer when that still
+finishes it first; waiting pictures keep their order, and the earliest takes the next free
+connection. While a speed that choice weighs is not measured yet, the fastest idle eligible
+worker takes the picture, else the own lane. The whole-image test above reads the same
+measured throughput when there is one (one connection's rate from the rate book is lower
+while the computer's connections share its GPU). Any
 other export-type request (`Batch` intent with `FinalOnly` transfer, and every
 `FINAL_IMAGE_REQUEST`) takes every idle worker whose `max_pixels` accepts the image
 (and, for an HDR scene, that advertises `hdr`). A live-view request takes the own lane
@@ -224,7 +236,8 @@ whole-picture route) watches the registry: a worker that registers, or becomes i
 the job is running is checked out and given a lane within one scheduler tick (the registry's
 change notification wakes the watcher at once; a connection that merely became idle again is
 seen within 50 ms), under the same rules as at job start -- `max_pixels`, `hdr`, the
-`--interactive-workers` cap for a live view, and `width × height × 36` bytes per lane against
+`--interactive-workers` cap for a live view, and `width × height × 60` bytes per lane (its
+four frame buffers and one more frame of parked-chunk allowance) against
 `--max-job-memory-mib` (a lane that does not fit is not added). The late lane claims from the
 job's one sample cursor, requeued ranges first, and its first chunk is half-sized when its
 worker's rate is known, so it does not stampede. Joining mid-run cannot change which
@@ -237,9 +250,15 @@ lanes are all gone ends with `ALL_WORKERS_LOST` as before. A worker that reconne
 crash is a new worker with a new id and gets a new lane the same way. A finished job takes no
 more workers, and a request that was routed to the own lane alone (`Direct`) never grows lanes.
 
-Limits (`job/limits.rs`): every job reserves `width × height × 48` bytes (four
-full-resolution `Vec3` buffers) against `--max-job-memory-mib` and is refused past it;
-export-type jobs wait in a per-viewer FIFO so one viewer certificate has one such job
+Limits (`src/coordinator/job/limits.rs`): jobs are charged against `--max-job-memory-mib`.
+Each job is charged `width × height × 48` bytes (four full-resolution `Vec3` buffers),
+plus `width × height × 48` bytes for every lane, plus
+`width × height × 12` bytes for every lane and one more for chunks parked ahead of the
+merge. A viewer's contribution adds `width × height × 12` bytes, and an HDR map adds its file
+size and 12 bytes for every texel the coordinator decodes for its own lane. A job whose
+lanes do not all fit runs on fewer; one past the cap even with a single lane is refused, not queued.
+A maximum-size 8K job needs about 3800 MiB with one lane.
+Export-type jobs wait in a per-viewer FIFO so one viewer certificate has one such job
 running at a time; whole-picture jobs instead count against `--jobs-per-viewer`
 (default 8). Live-view and direct requests are exempt.
 
@@ -342,7 +361,7 @@ created at `serve` start beside the `Arc<GpuBackend>` and holds the process's si
 with a bounded sub-queue (capacity = its credits). A pump thread moves items from the
 non-empty sub-queues into the stream round-robin; a router thread reads the stream's
 outcomes (one per accepted item, in submission order) and delivers each to the connection,
-request and item that asked. The routing and the round-robin are pure (`stream_hub/mux.rs`)
+request and item that asked. The routing and the round-robin are pure (`src/serve/stream_hub/mux.rs`)
 and tested without a GPU.
 
 ```mermaid
@@ -373,9 +392,62 @@ thread from the prepared scene it kept; after a device loss the router retries
 plus the batch's fit (`admits_items`). A batch ends (`BATCH_DONE`) after its last item's
 answer.
 
+A batch session that has gone idle stays open for 10 s (the linger). If a single request
+arrives on the connection during the linger, the session hands it to the request loop
+instead of closing, so a connection that just served a batch still serves single requests.
+
+### Batch router (the coordinator)
+
+`src/coordinator/batch/` (its module doc is the reference text). A viewer sends preview
+batches to a coordinator exactly as to a plain worker. The router keeps one queue, feeds
+every machine through the batch protocol and passes the finished PNGs back unchanged.
+
+**Threads.** A viewer connection thread runs the shared batch session with a router
+pipeline. The pipeline hands each batch to the `Router`, which keeps all state behind one
+mutex and a condition variable. Lane threads do only I/O; lane events go into the router
+state, which forwards the answers into the sessions' channels. No lane writes to a session
+directly, sends never block and no lock is held across socket I/O. Each remote lane owns
+one TLS stream, held on a joined computer's connection. The own lane drives an in-process
+pipeline when the coordinator runs with `--render`. The router stops on a helper thread
+(`batch-router-stop`) after the sockets are closed.
+
+**Placement.** One FIFO per viewer connection, served round-robin. There is one batch lane
+per machine (keyed by the certificate label, else the worker id) plus the own lane. Each
+picture goes to the lane with the smallest finish time (outstanding work plus the picture,
+over the measured rate). Before any rate is known the first lane with a free credit takes
+it, joined computers first; an unmeasured idle lane takes one picture to measure itself.
+When the best lane has no free credit the picture waits. A lane never has more outstanding
+pictures than its window.
+
+**Ids.** The viewer's request and item ids stay the viewer's. Each lane request gets its
+own id, unique per lane, and holds pictures of one viewer batch only (at most 32), so a
+viewer `CANCEL` maps to lane `CANCEL`s.
+
+**Cancel and lost lanes.** A viewer cancel drops the batch's queued pictures and cancels
+its lane requests. A lost lane's unanswered pictures go back to the front of their
+viewer's queue in their original order. A picture fails after its lane was lost 3 times or
+its lane request was refused 2 times, or when no machine at all can take batches for 30 s.
+
+**Credits.** Fixed at `WELCOME`: `max(4, W / n)` per viewer connection. `W` is the sum of
+the batch lane windows the coordinator has or can open (at least 10), `n` the number of
+active router sessions plus one. A joined worker reports its own credits in a trailing
+`HELLO` field (at most 256). A lane connection goes back to the registry pool 2 s after
+its last answer; the own lane closes after 60 s idle.
+
+**Heartbeat.** A router session's `PROGRESS` total is the router-wide traced total (all
+lanes, never falling), so a viewer whose pictures wait behind other viewers is not
+cancelled by its 60 s stall rule while the coordinator makes progress. The status list
+still shows each viewer's own samples.
+
+**Logs.** At start the coordinator logs that the batch router is on, with whether it has
+an own lane and a worker port. Each finished batch logs `coordinator: served a batch` at
+`info` with `on=` naming the machines. A lost lane logs at `info`; lanes acquired or
+released and each placement log at `debug`.
+
 ### GPU
 
-Optional, off by default:
+On by default (`gpu` is part of the default features; `--no-default-features` gives the
+library-only build). To build with the GPU alone:
 
 ```
 cargo build -p pleochroma-worker --release --features gpu
@@ -435,7 +507,7 @@ environment map, say) still falls back silently for that request alone.
 summed, not averaged, so the split changes nothing about correctness, only wall
 time. That split is automatically declined (falling back to GPU-only for the rest
 of the job, with one `info`-level log line naming the measured share) whenever the
-GPU's measured throughput share exceeds a fixed cutoff, because splitting measured
+GPU's measured throughput share exceeds a fixed cutoff (`HYBRID_MAX_GPU_SHARE`, 0.7), because splitting measured
 **42% slower** than GPU-only, and each
 sub-batch has to wait for both engines to finish (`max(gpu_time, cpu_time)`, not a
 weighted average) and a ~10x-faster GPU leaves little room for that synchronisation
@@ -455,8 +527,8 @@ live Direct request) skips the probe entirely and starts from the cached decisio
 In `Hybrid` mode with a GPU adapter present, `serve` and `join` already pay that probe
 once at start-up on a representative scene (`hybrid::calibrate_now`), so the first
 real request normally hits the cache too.
-Each job still re-measures its own split from there via the 0.7-old/0.3-new moving
-average above, and the job's own final blended `gpu_frac` is written back into the
+Each job still re-measures its own split from there as a moving average
+that weights the old split 0.7 and the new measurement 0.3, and the job's own final blended `gpu_frac` is written back into the
 cache when it ends (`finalize_split_cache`), so the seed keeps improving across jobs.
 The key also carries the scene's estimator (`SceneState::estimator`, protocol 42): exit
 collection and branching cost the two engines differently, so a split measured under one
@@ -489,6 +561,6 @@ merging the result.
 The GPU port is verified against a real adapter (Tier 2 per-function ULP
 budgets at max genuine ULP = 0, energy-conservation furnace anchors, Tier 3
 statistical image comparison, uniaxial birefringence). Run
-`cargo run --release -p pleochroma --features gpu --example gpu_equivalence_harness`
+`cargo run --release -p pleochroma --features gpu,gpu-self-test --example gpu_equivalence_harness`
 to confirm on your own hardware.
 

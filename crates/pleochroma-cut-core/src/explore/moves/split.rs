@@ -1,4 +1,4 @@
-//! M2, the pavilion split (blueprint 3.5): the facets of one pavilion tier become narrower pairs.
+//! M2, the pavilion split: the facets of one pavilion tier become narrower pairs.
 //!
 //! Each facet of the tier is cut into two facets, `teeth` teeth to either side of its old azimuth.
 //! The two new facet sets are whole orbits under the design's symmetry, so they stay complete. On a
@@ -6,9 +6,10 @@
 //! keeps its place and holds both facets. Otherwise the old tier keeps one set and a new tier, cut
 //! right after it, takes the other at the same angle.
 //!
-//! Both keep the corner of the old tier: the old tier is adopted in place first (H2) when it is
+//! Both keep the corner of the old tier: the old tier is adopted in place first when it is
 //! pinned, and the new tier takes the same pick. The tiers cut after it that met its facets are
-//! adopted before the change and re-picked after it (H1, nearest mast), best effort.
+//! adopted before the change and re-picked after it (nearest corner whose facets stay real),
+//! best effort.
 //!
 //! This file also holds the small helpers that [`super::turn`] shares (the edits, the re-pick, the
 //! set arithmetic on the gear ring).
@@ -16,22 +17,23 @@
 use super::{Applicability, BuildRefusal, Move, Seed, SeedLimits};
 use crate::{
     design::{
-        ConstraintTier, Design, TierId, TierMeetPick, TierRef, is_girdle_angle, is_horizontal_angle,
+        ConstraintTier, Design, PickCorner, TierId, TierMeetPick, TierRef, is_girdle_angle,
+        is_horizontal_angle,
     },
     edit::Edit,
     explore::{
         base::{BaseAnalysis, Reading, read_stone, tier_codes},
         helpers::{
-            adopt_in_place, angle_is_safe, depth_candidates, new_angle_is_safe, next_free_name,
-            relations_hold, settle_relations,
+            adopt_in_place, angle_is_safe, corner_keeps_facets, depth_candidates,
+            new_angle_is_safe, next_free_name, relations_hold, settle_relations,
         },
         types::{GateFailure, GateFailureKind, MoveFamily, MoveParams, WeaknessKind},
     },
     manufacturability::polygon_area,
     optics_hints::SAFE_MARGIN_DEG,
-    orbit::{INDEX_TOLERANCE, expected_orbit, orbit_units},
+    orbit::{INDEX_TOLERANCE, expected_orbit, orbit_units, ring_distance},
 };
-use pleochroma::geometry::meet_solver::{Block, SolveStrategy, SolvedTier};
+use pleochroma::geometry::meet_solver::{Block, MeetConstraint, SolveStrategy, SolvedTier};
 use std::collections::BTreeSet;
 
 /// How many pavilion tiers the split's seeds act on: the ones with the largest facets.
@@ -39,18 +41,18 @@ use std::collections::BTreeSet;
 /// A start value until the calibration.
 pub const SPLIT_TIER_LIMIT: usize = 2;
 
-/// The tooth offsets of the seed grid (blueprint 3.5), in grid order.
+/// The tooth offsets of the seed grid, in grid order.
 ///
 /// A start value until the calibration. A negative offset would only swap which of the two tiers
 /// keeps the old tier's place, so the grid holds the positive ones.
 pub const SPLIT_TEETH: [i32; 3] = [1, 2, 3];
 
-/// The changes of the pair's angle in the seed grid, in degrees of steepness (blueprint 3.5).
+/// The changes of the pair's angle in the seed grid, in degrees of steepness.
 ///
 /// Positive is steeper, negative shallower. A start value until the calibration.
 pub const SPLIT_ANGLE_OFFSETS_DEG: [f64; 5] = [0.0, 0.8, -0.8, 1.6, -1.6];
 
-/// The weaknesses whose moves include the split (blueprint 3.6).
+/// The weaknesses whose moves include the split.
 const SPLIT_ADDRESSES: [WeaknessKind; 7] = [
     WeaknessKind::ViewerReflection,
     WeaknessKind::OneNoteCenter,
@@ -226,7 +228,7 @@ pub fn split_index_sets(
     }
     let touching = low.iter().any(|a| {
         high.iter()
-            .any(|b| ring_gap(*a, *b, ring) < INDEX_TOLERANCE)
+            .any(|b| ring_distance(*a, *b, ring) < INDEX_TOLERANCE)
     });
     if touching {
         return None;
@@ -542,7 +544,7 @@ fn edit_involves(edit: &Edit, id: TierId) -> bool {
     }
 }
 
-/// H2 for the tiers cut after `tier` that are pinned at a corner made with its facets.
+/// `adopt_in_place` for the tiers cut after `tier` that are pinned at a corner made with its facets.
 ///
 /// Each is turned into a picked meet at the corner it passes through, so it follows `tier` when the
 /// move changes it. Nothing moves. Returns the adopted positions.
@@ -568,7 +570,7 @@ pub(super) fn adopt_dependants(
     Ok(adopted)
 }
 
-/// H1 again for the tiers cut after `tier` whose pick names its facets, after the move changed them.
+/// `depth_candidates` again for the tiers cut after `tier` whose pick names its facets, after the move changed them.
 ///
 /// `inserted` is the number of tiers that went in right after `tier`. Returns the positions (in the
 /// candidate) of the tiers that took a new corner.
@@ -588,18 +590,89 @@ pub(super) fn repick_dependants(
         let names_tier = design
             .tier_meet_pick(position)
             .is_some_and(|pick| pick_involves(pick, id));
-        if names_tier && repick(design, position, mast_of(base, dependant))? {
+        if !names_tier {
+            continue;
+        }
+        let Some(original) = base.design.tiers.get(dependant) else {
+            continue;
+        };
+        if repick_dependant(base, design, position, mast_of(base, dependant), original)? {
             repicked.push(position);
         }
     }
     Ok(repicked)
 }
 
-/// H1: cuts `tier` to the corner of the stone cut before it whose mast is nearest `old_mast`.
+/// [`repick`] for a dependant whose pick named the changed tier and a facet the change removed
+/// from it: the stale pick is cleared and the tier's base constraint put back first, so the
+/// candidate solves while the new corners are measured. When no usable new corner lies near the
+/// old mast the restored constraint stays, and the tier is left to the gate.
+fn repick_dependant(
+    base: &BaseAnalysis,
+    design: &mut Design,
+    tier: usize,
+    old_mast: f64,
+    original: &ConstraintTier,
+) -> Result<bool, BuildRefusal> {
+    restore_dependant(design, tier, old_mast, original)?;
+    if !old_mast.is_finite() || old_mast <= 0.0 {
+        return Ok(false);
+    }
+    repick(base, design, tier, old_mast)
+}
+
+/// Puts back the base constraint of `tier` and clears its pick so the changed stone solves.
+/// Should the base constraint no longer hold after the change, the tier is pinned at `old_mast`
+/// instead, which always solves.
+fn restore_dependant(
+    design: &mut Design,
+    tier: usize,
+    old_mast: f64,
+    original: &ConstraintTier,
+) -> Result<(), BuildRefusal> {
+    apply(
+        design,
+        Edit::Batch(vec![
+            Edit::SetConstraint {
+                index: tier,
+                constraint: original.constraint.clone(),
+            },
+            Edit::SetTierMeetPick {
+                index: tier,
+                pick: None,
+            },
+        ]),
+    )?;
+    if solve_checked(design).is_ok() {
+        return Ok(());
+    }
+    if old_mast.is_finite() && old_mast > 0.0 {
+        apply(
+            design,
+            Edit::SetConstraint {
+                index: tier,
+                constraint: MeetConstraint::ScaleReference(old_mast),
+            },
+        )?;
+        if solve_checked(design).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(BuildRefusal::Gate(GateFailure::whole(
+        GateFailureKind::Solve,
+    )))
+}
+
+/// Cuts `tier` to a corner of the stone cut before it within [`REPICK_MAX_MAST_SHIFT`] of
+/// `old_mast`: the nearest one whose pick leaves the tier's facets as real as they were in
+/// `base` ([`corner_keeps_facets`]).
 ///
-/// `false` (and no change) when the tier cannot take a pick, or no corner lies within
-/// [`REPICK_MAX_MAST_SHIFT`] of the old mast, or the corner has an unnamed tier.
+/// A nearer corner is passed over when the tier's facet would vanish or shrink into a sliver
+/// there: a depth close to the old one is only worth taking when the facet stays real. `false`
+/// (and no change) when the tier cannot take a pick, no corner lies within the shift, or none of
+/// them keeps the facets.
 pub(super) fn repick(
+    base: &BaseAnalysis,
     design: &mut Design,
     tier: usize,
     old_mast: f64,
@@ -608,19 +681,25 @@ pub(super) fn repick(
         return Ok(false);
     }
     let solved = solve_checked(design)?;
-    let nearest = depth_candidates(design, &solved, tier)
+    let mut candidates: Vec<(f64, PickCorner)> = depth_candidates(design, &solved, tier)
         .into_iter()
         .map(|corner| ((corner.mast - old_mast).abs(), corner))
         .filter(|(shift, _)| *shift <= REPICK_MAX_MAST_SHIFT * old_mast)
-        .min_by(|a, b| a.0.total_cmp(&b.0));
-    let Some((_, corner)) = nearest else {
-        return Ok(false);
-    };
-    let Some(edit) = design.meet_pick_edit(tier, &corner) else {
-        return Ok(false);
-    };
-    apply(design, edit)?;
-    Ok(true)
+        .collect();
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, corner) in candidates {
+        let Some(edit) = design.meet_pick_edit(tier, &corner) else {
+            continue;
+        };
+        let mut trial = design.clone();
+        apply(&mut trial, edit.clone())?;
+        if !corner_keeps_facets(base, &trial, tier) {
+            continue;
+        }
+        apply(design, edit)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// The direct meet partners of `tier` in `design`: the tiers of its picked corner, or the tiers its
@@ -667,12 +746,6 @@ pub(super) const fn full_orbit_len(order: u32, mirror: bool) -> usize {
     }
 }
 
-/// The distance between two positions on a ring of `ring` teeth: the shorter way round.
-pub(super) fn ring_gap(left: f64, right: f64, ring: f64) -> f64 {
-    let distance = (left - right).abs().rem_euclid(ring);
-    distance.min(ring - distance)
-}
-
 /// `set` folded onto the ring, sorted ascending, with positions on one tooth merged (also across
 /// the wrap from the last to the first).
 pub(super) fn normalize(mut set: Vec<f64>, ring: f64) -> Vec<f64> {
@@ -680,12 +753,12 @@ pub(super) fn normalize(mut set: Vec<f64>, ring: f64) -> Vec<f64> {
         *value = value.rem_euclid(ring);
     }
     set.sort_by(f64::total_cmp);
-    set.dedup_by(|a, b| ring_gap(*a, *b, ring) < INDEX_TOLERANCE);
+    set.dedup_by(|a, b| ring_distance(*a, *b, ring) < INDEX_TOLERANCE);
     let wraps = set.len() > 1
         && set
             .first()
             .zip(set.last())
-            .is_some_and(|(first, last)| ring_gap(*first, *last, ring) < INDEX_TOLERANCE);
+            .is_some_and(|(first, last)| ring_distance(*first, *last, ring) < INDEX_TOLERANCE);
     if wraps {
         set.pop();
     }
@@ -698,7 +771,7 @@ pub(super) fn sets_match(left: &[f64], right: &[f64], ring: f64) -> bool {
         && left
             .iter()
             .zip(right)
-            .all(|(a, b)| ring_gap(*a, *b, ring) < INDEX_TOLERANCE)
+            .all(|(a, b)| ring_distance(*a, *b, ring) < INDEX_TOLERANCE)
 }
 
 /// The smallest gap between two neighbouring positions of `indices` on the ring.

@@ -1,9 +1,6 @@
-import { OutputRendererPicker } from "../export_dialog/renderer_picker.slint";
-import { AdaptiveSamplingControls } from "../export_dialog/adaptive_sampling.slint";
-import { BeamTracingControls } from "../export_dialog/beam_tracing.slint";
-import { PathCacheControls } from "../export_dialog/path_cache.slint";
+import { TiltVideoQuality } from "tilt_video_quality.slint";
 import { OpticalModel } from "../../models/optical.slint";
-import { ComboBox, LineEdit, SpinBox, Slider, CheckBox } from "std-widgets.slint";
+import { ComboBox, LineEdit, SpinBox, CheckBox } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { TiltModel, TiltVideoExportModel } from "../../models/tilt.slint";
 import { ExportRunModel } from "../../models/export_run.slint";
@@ -19,20 +16,31 @@ import { ChipToggle, ActionButton } from "../chip_toggle.slint";
 import { ExportModel } from "../../models/export.slint";
 // "Add to Queue" saves the video as a render job -- see `models/render_jobs.slint`.
 import { RenderJobsModel } from "../../models/render_jobs.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { TiltStepField, TiltStepChips } from "../tilt_step.slint";
+import { TipBox } from "../tip_box.slint";
+import { AdvancedNote } from "../advanced_note.slint";
+import { TiltVideoFrameOptions } from "tilt_video_frame_options.slint";
 
 // Collapsible "Export Tilt Video" section of `PerformanceGraphDialog`, below the chart. It renders
 // one frame per swept angle (`gui::tilt::video_export`), optionally overlays the performance
 // values, then muxes an MP4 or GIF. Settings live on `TiltVideoExportModel` and persist across
 // re-opens. The expanded state and the large-run confirmation belong to `PerformanceGraphDialog`
-// (`video_export_expanded`, `confirmed_large_run`), are reset on each re-open, and pass through
+// (`video_export_expanded`, `confirmed_request`), are reset on each re-open, and pass through
 // here two-way.
 //
-// Simple mode (`GuideModel.shows_advanced()`) hides the ray-bounce cap, the colour space, the
+// Simple mode (`GuideModel.shows_advanced()`) hides the ray-bounce cap, the color space, the
 // remote transfer choice and the folder-name template. They keep their saved values and still
-// apply; "Resolves to" below the folder shows the name they produce.
+// apply; "Resolves to" below the folder shows the name they produce. `AdvancedNote` says when
+// one of them is in use.
 export component TiltVideoExportSection inherits Rectangle {
     in-out property <bool> video_export_expanded: false;
-    in-out property <bool> confirmed_large_run: false;
+    // The one request a long-run confirmation was given for: `"add|"` or `"start|"` followed by
+    // `request_key` (the action and every setting that shapes the run), empty when none is armed.
+    // A press only proceeds when it finds exactly its own action and the current settings here;
+    // any edit, or the other button, finds a different key and has to confirm again. The press
+    // that proceeds clears it, so one confirmation authorizes one operation.
+    in-out property <string> confirmed_request: "";
     // Which of the four camera azimuths the export renders -- owned by
     // `PerformanceGraphDialog` (shared with the chart/axis switcher/badges
     // there), passed straight through to `TiltVideoExportModel.start_video_export`.
@@ -78,6 +86,12 @@ export component TiltVideoExportSection inherits Rectangle {
     // video does not probe before it starts.
     property <bool> remote_configured: RemoteWorkerModel.availability.configured;
 
+    // The settings are a draft while no export runs. A running export was built from the values
+    // at its start, so editing them then would show settings the video does not have.
+    property <bool> editable: !TiltVideoExportModel.is_exporting;
+    // Why every setting is greyed out; empty while they are not.
+    property <string> locked_reason: root.editable ? "" : "Wait for the video to finish or cancel it.";
+
     border-radius: Theme.radius-md;
     background: Theme.surface-sunken;
     border-width: 1px;
@@ -98,8 +112,6 @@ export component TiltVideoExportSection inherits Rectangle {
                 : "Closed. Press to show the video export settings.";
             accessible-action-default => { root.video_export_expanded = !root.video_export_expanded; }
 
-            Tooltip { text: @markdown("Show or hide the settings for saving the tilt sweep as a video."); }
-
             video_header_focus := FocusScope {
                 key-pressed(event) => {
                     if event.text == Key.Space || event.text == Key.Return {
@@ -114,6 +126,7 @@ export component TiltVideoExportSection inherits Rectangle {
                 mouse-cursor: pointer;
                 clicked => { root.video_export_expanded = !root.video_export_expanded; }
             }
+            Tooltip { TooltipText { text: @markdown("Show or hide the settings for saving the tilt sweep as a video."); } }
 
             HorizontalLayout {
                 padding-left: 10px;
@@ -158,7 +171,18 @@ export component TiltVideoExportSection inherits Rectangle {
         }
 
         if root.video_export_expanded: video_content := VerticalLayout {
-            CheckBox { enabled: TiltVideoExportModel.engine_index == 0; text: "Include Optical Diagnostics (4 Samples/Pixel)"; accessible-description: "Adds the optical diagnostics and a model caption to every frame of the video."; checked <=> OpticalModel.include_video; }
+            diagnostics_tip := TipBox {
+                property <string> why_not: root.locked_reason != "" ? root.locked_reason
+                    : (TiltVideoExportModel.engine_index == 0 ? "" : "Only a Path-Traced video can carry the diagnostics.");
+                hint: "Adds the optical diagnostics and a model caption to every frame of the video.";
+                reason: self.why_not;
+                CheckBox {
+                    enabled: root.editable && TiltVideoExportModel.engine_index == 0;
+                    text: "Include Optical Diagnostics (4 Samples/Pixel)";
+                    accessible-description: diagnostics_tip.why_not != "" ? diagnostics_tip.why_not : diagnostics_tip.hint;
+                    checked <=> OpticalModel.include_video;
+                }
+            }
             padding: 12px;
             spacing: 12px;
 
@@ -168,8 +192,10 @@ export component TiltVideoExportSection inherits Rectangle {
             // re-deriving the floor/epsilon math in Slint, so this number
             // can never disagree with how many frames the export actually
             // renders.
-            property <int> computed_frame_count: TiltVideoExportModel.frame_count(TiltVideoExportModel.start_angle_deg, TiltVideoExportModel.end_angle_deg, TiltVideoExportModel.step_deg, TiltVideoExportModel.video_axes);
-            property <int> computed_render_count: TiltVideoExportModel.rendered_frame_count(TiltVideoExportModel.start_angle_deg, TiltVideoExportModel.end_angle_deg, TiltVideoExportModel.step_deg, TiltVideoExportModel.video_axes);
+            property <int> computed_frame_count: TiltVideoExportModel.frame_count(TiltVideoExportModel.start_angle_deg, TiltVideoExportModel.end_angle_deg, TiltVideoExportModel.step_text, TiltVideoExportModel.video_axes);
+            property <int> computed_render_count: TiltVideoExportModel.rendered_frame_count(TiltVideoExportModel.start_angle_deg, TiltVideoExportModel.end_angle_deg, TiltVideoExportModel.step_text, TiltVideoExportModel.video_axes);
+            // Why the step field stops the video, empty when it holds a step.
+            property <string> step_problem: TiltVideoExportModel.step_problem(TiltVideoExportModel.step_text);
 
             // The Start and End pictures follow the axes and their order, the angles and the
             // picture shape.
@@ -180,9 +206,24 @@ export component TiltVideoExportSection inherits Rectangle {
                 + "|" + TiltVideoExportModel.resolution_preset + "|" + TiltVideoExportModel.custom_width
                 + "x" + TiltVideoExportModel.custom_height;
             changed pose_key => { TiltVideoExportModel.request_pose_previews(root.selected_axis_index); }
-            init => { TiltVideoExportModel.request_pose_previews(root.selected_axis_index); }
+            init => {
+                // A step field that went away with the keyboard cannot say so.
+                TiltVideoExportModel.step_held = false;
+                TiltVideoExportModel.request_pose_previews(root.selected_axis_index);
+                TiltVideoExportModel.check_encoder();
+            }
             property <float> estimated_seconds: video_content.computed_render_count * TiltVideoExportModel.last_frame_seconds;
-            property <bool> needs_confirmation: video_content.computed_frame_count > 2000 && !root.confirmed_large_run;
+            // Every setting of the section, from Rust (`output_defaults::tilt_run_key`).
+            property <string> request_key: TiltVideoExportModel.run_key(root.selected_axis_index);
+            property <bool> long_run: TiltVideoExportModel.asks_first(video_content.computed_frame_count);
+            property <bool> add_confirmed: root.confirmed_request == "add|" + video_content.request_key;
+            property <bool> start_confirmed: root.confirmed_request == "start|" + video_content.request_key;
+            property <bool> needs_add_confirmation: video_content.long_run && !video_content.add_confirmed;
+            property <bool> needs_start_confirmation: video_content.long_run && !video_content.start_confirmed;
+            property <string> start_label: video_content.needs_start_confirmation ? "Review " + video_content.computed_frame_count + " Frames" : "Start Video Export";
+
+            // A coordinator is set up and the Compute choice uses it.
+            property <bool> uses_coordinator: root.remote_configured && TiltVideoExportModel.compute_target_index != 0;
 
             // The material the video will use (read-only; the Stone tab changes it).
             MaterialLine {}
@@ -197,6 +238,8 @@ export component TiltVideoExportSection inherits Rectangle {
                     spacing: 6px;
                     alignment: start;
                     for label[idx] in root.axis_labels: ChipToggle {
+                        enabled: root.editable;
+                        reason: root.locked_reason;
                         text: (root.axis_on(idx) ? root.axis_rank(idx) + " · " : "") + label;
                         hint: root.axis_on(idx)
                             ? "This axis plays " + root.axis_rank(idx) + " of " + root.axis_count + " in the video. Click to take it out; the ones after it move up."
@@ -220,6 +263,8 @@ export component TiltVideoExportSection inherits Rectangle {
                     text: "Turn Stone 90°";
                     hint: "Turn every frame a quarter turn, so a long stone lies upright instead of across the picture, or the other way. The Start and End pictures show it.";
                     label_color: Theme.text-secondary;
+                    enabled: root.editable;
+                    reason: root.locked_reason;
                     checked: TiltVideoExportModel.quarter_turn;
                     toggled => { TiltVideoExportModel.quarter_turn = !TiltVideoExportModel.quarter_turn; }
                 }
@@ -237,63 +282,67 @@ export component TiltVideoExportSection inherits Rectangle {
                     VerticalLayout {
                         spacing: 2px;
                         Text { text: "Start (°)"; font-size: 10px; color: Theme.text-muted; }
-                        SpinBox {
-                            minimum: -90;
-                            maximum: 90;
-                            accessible-label: "Start Angle in Degrees";
-                            value <=> TiltVideoExportModel.start_angle_deg;
+                        start_tip := TipBox {
+                            hint: "The tilt of the first frame, in whole degrees. 0 is table up, 90 is edge-on.";
+                            reason: root.locked_reason;
+                            SpinBox {
+                                minimum: -90;
+                                maximum: 90;
+                                enabled: root.editable;
+                                accessible-label: "Start Angle in Degrees";
+                                accessible-description: root.locked_reason != "" ? root.locked_reason : start_tip.hint;
+                                value <=> TiltVideoExportModel.start_angle_deg;
+                            }
                         }
                     }
                     VerticalLayout {
                         spacing: 2px;
                         Text { text: "End (°)"; font-size: 10px; color: Theme.text-muted; }
-                        SpinBox {
-                            minimum: -90;
-                            maximum: 90;
-                            accessible-label: "End Angle in Degrees";
-                            value <=> TiltVideoExportModel.end_angle_deg;
-                        }
-                    }
-                    VerticalLayout {
-                        spacing: 2px;
-                        Text { text: "Step (°, 0.01-5.0)"; font-size: 10px; color: Theme.text-muted; }
-                        Rectangle {
-                            height: 26px;
-                            width: 84px;
-                            background: Theme.surface-chip;
-                            border-radius: Theme.radius-sm;
-                            border-width: 1px;
-                            border-color: Theme.border-dialog;
-                            LineEdit {
-                                width: 100%;
-                                height: 100%;
-                                accessible-label: "Step Between Frames in Degrees";
-                                text: "" + TiltVideoExportModel.step_deg;
-                                edited(text) => { TiltVideoExportModel.step_deg = TiltVideoExportModel.parse_step_deg(text); }
+                        end_tip := TipBox {
+                            hint: "The tilt of the last frame, in whole degrees.";
+                            reason: root.locked_reason;
+                            SpinBox {
+                                minimum: -90;
+                                maximum: 90;
+                                enabled: root.editable;
+                                accessible-label: "End Angle in Degrees";
+                                accessible-description: root.locked_reason != "" ? root.locked_reason : end_tip.hint;
+                                value <=> TiltVideoExportModel.end_angle_deg;
                             }
                         }
                     }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    for chip in [0.05, 0.1, 0.25, 0.5, 1.0]: SegmentPill {
-                        height: 24px;
-                        text: "" + chip;
-                        hint: "Step by " + chip + " degrees between frames.";
-                        selected: Math.abs(TiltVideoExportModel.step_deg - chip) < 0.001;
-                        picked => { TiltVideoExportModel.step_deg = chip; }
+                    TiltStepField {
+                        text <=> TiltVideoExportModel.step_text;
+                        held <=> TiltVideoExportModel.step_held;
+                        enabled: root.editable;
+                        reason: root.locked_reason;
                     }
                 }
-                Text {
-                    text: "Frames: " + video_content.computed_frame_count
-                        + (video_content.computed_render_count < video_content.computed_frame_count
-                            ? " (" + video_content.computed_render_count + " rendered, the way back reuses them)"
-                            : "")
-                        + "  ·  Clip: " + Math.round((video_content.computed_frame_count / Math.max(1, root.video_fps_choices[TiltVideoExportModel.fps_index])) * 10.0) / 10.0
-                        + "s @ " + root.video_fps_choices[TiltVideoExportModel.fps_index] + " fps"
-                        + (TiltVideoExportModel.last_frame_seconds > 0.0
-                            ? "  ·  Est. render: ~" + Math.round(video_content.estimated_seconds / 60.0 * 10.0) / 10.0 + " min"
-                            : "  ·  Est. render: available once rendering starts");
+                TiltStepChips {
+                    text <=> TiltVideoExportModel.step_text;
+                    enabled: root.editable;
+                    reason: root.locked_reason;
+                }
+                if video_content.step_problem != "" && !TiltVideoExportModel.step_held: Text {
+                    text: video_content.step_problem;
+                    font-size: 10px;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+                frames_line := Text {
+                    text: video_content.step_problem != ""
+                        ? "Frames: not known until the step can be read."
+                        : "Frames: " + video_content.computed_frame_count
+                            + (video_content.computed_render_count < video_content.computed_frame_count
+                                ? " (" + video_content.computed_render_count + " rendered, the way back reuses them)"
+                                : "")
+                            + "  ·  Clip: " + Math.round((video_content.computed_frame_count / Math.max(1, root.video_fps_choices[TiltVideoExportModel.fps_index])) * 10.0) / 10.0
+                            + "s @ " + root.video_fps_choices[TiltVideoExportModel.fps_index] + " fps"
+                            + (TiltVideoExportModel.last_frame_seconds > 0.0
+                                ? "  ·  Est. render: ~" + Math.round(video_content.estimated_seconds / 60.0 * 10.0) / 10.0 + " min"
+                                : "  ·  Est. render: available once rendering starts");
+                    accessible-role: AccessibleRole.text;
                     font-size: 11px;
                     color: Theme.text-muted;
                     wrap: word-wrap;
@@ -301,6 +350,12 @@ export component TiltVideoExportSection inherits Rectangle {
 
                 // What the angles mean: the solid stone at the Start and End angle of each
                 // axis, posed and framed exactly like the video's frames.
+                if TiltVideoExportModel.pose_preview_note != "": Text {
+                    text: TiltVideoExportModel.pose_preview_note;
+                    font-size: 10px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
                 if TiltVideoExportModel.pose_previews.length > 0: Text {
                     text: "Stone at the Start and End Angles";
                     font-size: 10px;
@@ -321,8 +376,8 @@ export component TiltVideoExportSection inherits Rectangle {
                         spacing: 2px;
                         Image {
                             source: preview.start;
-                            width: 120px;
-                            height: 120px * self.source.height / Math.max(1, self.source.width);
+                            width: TiltVideoExportModel.pose_edge * Math.min(1, Math.max(1, self.source.width) / Math.max(1, self.source.height));
+                            height: TiltVideoExportModel.pose_edge * Math.min(1, Math.max(1, self.source.height) / Math.max(1, self.source.width));
                             accessible-role: AccessibleRole.image;
                             accessible-label: "The stone at the start angle, " + TiltVideoExportModel.start_angle_deg + " degrees, about the " + root.axis_labels[preview.axis_index] + " axis";
                         }
@@ -333,8 +388,8 @@ export component TiltVideoExportSection inherits Rectangle {
                         spacing: 2px;
                         Image {
                             source: preview.end;
-                            width: 120px;
-                            height: 120px * self.source.height / Math.max(1, self.source.width);
+                            width: TiltVideoExportModel.pose_edge * Math.min(1, Math.max(1, self.source.width) / Math.max(1, self.source.height));
+                            height: TiltVideoExportModel.pose_edge * Math.min(1, Math.max(1, self.source.height) / Math.max(1, self.source.width));
                             accessible-role: AccessibleRole.image;
                             accessible-label: "The stone at the end angle, " + TiltVideoExportModel.end_angle_deg + " degrees, about the " + root.axis_labels[preview.axis_index] + " axis";
                         }
@@ -353,6 +408,8 @@ export component TiltVideoExportSection inherits Rectangle {
                     spacing: 4px;
                     for label[idx] in ["24 fps", "30 fps", "60 fps"]: SegmentPill {
                         height: 26px;
+                        enabled: root.editable;
+                        reason: root.locked_reason;
                         text: label;
                         hint: idx == 0
                             ? "Make the video at 24 frames a second, the look of film."
@@ -372,174 +429,72 @@ export component TiltVideoExportSection inherits Rectangle {
             VerticalLayout {
                 spacing: 6px;
                 Text { text: "Resolution"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
-                ComboBox {
-                    accessible-label: "Video Resolution";
-                    model: [
-                        "128 x 128", "256 x 256", "512 x 512", "1024 x 1024", "2048 x 2048", "4096 x 4096", "8192 x 8192",
-                        "1280 x 720 (720p)", "1920 x 1080 (1080p)", "2560 x 1440 (1440p)", "3840 x 2160 (4K)", "7680 x 4320 (8K)",
-                        "Custom"
-                    ];
-                    current-index <=> TiltVideoExportModel.resolution_preset;
+                resolution_tip := TipBox {
+                    hint: "The size of the video in pixels. Custom lets you type your own.";
+                    reason: root.locked_reason;
+                    ComboBox {
+                        enabled: root.editable;
+                        accessible-label: "Video Resolution";
+                        accessible-description: root.locked_reason != "" ? root.locked_reason : resolution_tip.hint;
+                        model: [
+                            "128 x 128", "256 x 256", "512 x 512", "1024 x 1024", "2048 x 2048", "4096 x 4096", "8192 x 8192",
+                            "1280 x 720 (720p)", "1920 x 1080 (1080p)", "2560 x 1440 (1440p)", "3840 x 2160 (4K)", "7680 x 4320 (8K)",
+                            "Custom"
+                        ];
+                        current-index <=> TiltVideoExportModel.resolution_preset;
+                    }
                 }
                 if TiltVideoExportModel.resolution_preset == TiltVideoExportModel.custom_resolution_index(): HorizontalLayout {
                     spacing: 10px;
                     VerticalLayout {
                         spacing: 2px;
                         Text { text: "Width (px)"; font-size: 10px; color: Theme.text-muted; }
-                        SpinBox {
-                            minimum: 128;
-                            maximum: 8192;
-                            step-size: 8;
-                            accessible-label: "Video Width in Pixels";
-                            value <=> TiltVideoExportModel.custom_width;
+                        width_tip := TipBox {
+                            hint: "The width of the video in pixels, 128 to 8192. An odd number is made even.";
+                            reason: root.locked_reason;
+                            SpinBox {
+                                minimum: SettingsModel.video_min_dimension;
+                                maximum: SettingsModel.export_max_dimension;
+                                step-size: 8;
+                                enabled: root.editable;
+                                accessible-label: "Video Width in Pixels";
+                                accessible-description: root.locked_reason != "" ? root.locked_reason : width_tip.hint;
+                                value <=> TiltVideoExportModel.custom_width;
+                            }
                         }
                     }
                     VerticalLayout {
                         spacing: 2px;
                         Text { text: "Height (px)"; font-size: 10px; color: Theme.text-muted; }
-                        SpinBox {
-                            minimum: 128;
-                            maximum: 8192;
-                            step-size: 8;
-                            accessible-label: "Video Height in Pixels";
-                            value <=> TiltVideoExportModel.custom_height;
+                        height_tip := TipBox {
+                            hint: "The height of the video in pixels, 128 to 8192. An odd number is made even.";
+                            reason: root.locked_reason;
+                            SpinBox {
+                                minimum: SettingsModel.video_min_dimension;
+                                maximum: SettingsModel.export_max_dimension;
+                                step-size: 8;
+                                enabled: root.editable;
+                                accessible-label: "Video Height in Pixels";
+                                accessible-description: root.locked_reason != "" ? root.locked_reason : height_tip.hint;
+                                value <=> TiltVideoExportModel.custom_height;
+                            }
                         }
                     }
+                }
+                if TiltVideoExportModel.video_size_note(TiltVideoExportModel.resolution_preset, TiltVideoExportModel.custom_width, TiltVideoExportModel.custom_height) != "": Text {
+                    text: TiltVideoExportModel.video_size_note(TiltVideoExportModel.resolution_preset, TiltVideoExportModel.custom_width, TiltVideoExportModel.custom_height);
+                    font-size: 10px;
+                    color: Theme.notice-text;
+                    wrap: word-wrap;
                 }
             }
 
             Rectangle { height: 1px; background: Theme.surface-raised; }
 
-            // Quality: the same controls as the still-image export dialog (power-of-two sample
-            // slider, bounce ladder, color space), kept as this section's own state.
-            VerticalLayout {
-                spacing: 6px;
-                OutputRendererPicker {
-                    engine_index <=> TiltVideoExportModel.engine_index;
-                    ray_taps <=> TiltVideoExportModel.ray_taps;
-                    ray_fire <=> TiltVideoExportModel.ray_fire;
-                }
-                Text { text: "Quality"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text { text: TiltVideoExportModel.engine_index == 1 ? "Anti-Aliasing:" : "Samples per Pixel:"; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; }
-                    Text { text: TiltVideoExportModel.engine_index == 1 ? TiltVideoExportModel.ray_taps : Math.round(Math.pow(2.0, Math.round(TiltVideoExportModel.sample_exponent_raw))); font-size: 12px; font-weight: 700; color: Theme.accent-cyan; }
-                }
-                if TiltVideoExportModel.engine_index == 0: Slider {
-                    minimum: SettingsModel.export_samples_min_exponent;
-                    maximum: SettingsModel.export_samples_max_exponent;
-                    step: 1;
-                    accessible-label: "Samples per Pixel, as a Power of Two";
-                    value <=> TiltVideoExportModel.sample_exponent_raw;
-                }
-
-                if SettingsModel.adaptive_sampling_build : AdaptiveSamplingControls {
-                    adaptive <=> TiltVideoExportModel.adaptive_sampling;
-                    target_index <=> TiltVideoExportModel.target_noise_index;
-                    ray_traced: TiltVideoExportModel.engine_index == 1;
-                }
-
-                // Shown only when the path cache can be used; the saved choices are kept.
-                if TiltVideoExportModel.path_cache_available : PathCacheControls {
-                    path_cache <=> TiltVideoExportModel.path_cache;
-                    keep_video_cache <=> TiltVideoExportModel.keep_video_cache;
-                    show_video_keep: true;
-                    beam: SettingsModel.beam_build && TiltVideoExportModel.beam
-                        && TiltVideoExportModel.beam_available;
-                    ray_traced: TiltVideoExportModel.engine_index == 1;
-                }
-
-                if SettingsModel.beam_build && TiltVideoExportModel.beam_available : BeamTracingControls {
-                    beam <=> TiltVideoExportModel.beam;
-                    available: TiltVideoExportModel.beam_available;
-                    ray_traced: TiltVideoExportModel.engine_index == 1;
-                }
-
-                // Advanced: the ray-bounce cap.
-                if GuideModel.shows_advanced(): Text { text: "Max Ray Bounces"; font-size: 10px; color: Theme.text-muted; }
-                if GuideModel.shows_advanced(): HorizontalLayout {
-                    spacing: 4px;
-                    for cap[idx] in SettingsModel.bounce_ladder: SegmentPill {
-                        height: 24px;
-                        text: "" + cap;
-                        hint: "Stop a light path after " + cap + " bounces.";
-                        selected: TiltVideoExportModel.selected_bounce_index == idx;
-                        picked => { TiltVideoExportModel.selected_bounce_index = idx; }
-                    }
-                }
-
-                // Advanced: the colour space.
-                if GuideModel.shows_advanced(): Text { text: "Color Space"; font-size: 10px; color: Theme.text-muted; }
-                if GuideModel.shows_advanced(): HorizontalLayout {
-                    spacing: 4px;
-                    for label[idx] in ["sRGB", "Display P3", "Rec.2020"]: SegmentPill {
-                        height: 24px;
-                        text: label;
-                        hint: idx == 0
-                            ? "Standard screen colors. The safe choice."
-                            : (idx == 1
-                                ? "Wider colors, for modern screens and phones."
-                                : "Very wide colors for HDR video. Only some screens show them.");
-                        selected: TiltVideoExportModel.selected_color_space_index == idx;
-                        picked => { TiltVideoExportModel.selected_color_space_index = idx; }
-                    }
-                }
-
-                // Compute -- only with a remote configured, the same three pills as the
-                // still-image export's. Not gated on Advanced: "Remote only" is how a long
-                // video is sent away without taking this computer's CPU and GPU.
-                if root.remote_configured: Text { text: "Compute"; font-size: 10px; color: Theme.text-muted; }
-                if root.remote_configured: HorizontalLayout {
-                    spacing: 4px;
-                    for label[idx] in ["Local Only", "Remote Only", "Local + Remote"]: SegmentPill {
-                        height: 24px;
-                        text: label;
-                        hint: idx == 0
-                            ? "Draw the picture on this computer only."
-                            : (idx == 1
-                                ? "Draw the picture on the remote worker only."
-                                : "Share the work between this computer and the remote worker.");
-                        selected: TiltVideoExportModel.compute_target_index == idx;
-                        picked => {
-                            TiltVideoExportModel.compute_target_index = idx;
-                            TiltVideoExportModel.compute_target_picked(idx);
-                        }
-                    }
-                }
-                if !root.remote_configured: Text {
-                    text: "No remote configured. Rendering locally only.";
-                    font-size: 10px;
-                    color: Theme.text-muted;
-                    wrap: word-wrap;
-                }
-                if root.remote_configured && TiltVideoExportModel.compute_target_index == 1: Text {
-                    text: "Remote Only keeps this computer free: nothing is traced here, it only receives and saves the frames. If the remote stops answering, the video stops with a message instead of continuing here.";
-                    font-size: 10px;
-                    color: Theme.text-muted;
-                    wrap: word-wrap;
-                }
-
-                // Transfer -- only with a remote configured and a Compute choice that uses
-                // it (with "Local only" there is nothing to transfer). Advanced.
-                if root.remote_configured && TiltVideoExportModel.compute_target_index != 0 && GuideModel.shows_advanced(): Text { text: "Transfer"; font-size: 10px; color: Theme.text-muted; }
-                if root.remote_configured && TiltVideoExportModel.compute_target_index != 0 && GuideModel.shows_advanced(): HorizontalLayout {
-                    spacing: 4px;
-                    for label[idx] in ["Full Data", "Final Picture Only"]: SegmentPill {
-                        height: 24px;
-                        text: label;
-                        hint: idx == 0
-                            ? "The remote sends its raw samples, so they combine with the ones traced here."
-                            : "The remote sends one finished picture per frame. Much less data travels, but this computer does not help trace.";
-                        selected: TiltVideoExportModel.transfer_index == idx;
-                        picked => { TiltVideoExportModel.transfer_index = idx; }
-                    }
-                }
-                if root.remote_configured && TiltVideoExportModel.compute_target_index != 0 && GuideModel.shows_advanced() && TiltVideoExportModel.transfer_index == 1: Text {
-                    text: "One finished PNG per frame from the remote -- far less data, but your own CPU/GPU do not help. A plain worker falls back to full data.";
-                    font-size: 10px;
-                    color: Theme.text-muted;
-                    wrap: word-wrap;
-                }
+            TiltVideoQuality {
+                remote_configured: root.remote_configured;
+                enabled: root.editable;
+                reason: root.locked_reason;
             }
 
             Rectangle { height: 1px; background: Theme.surface-raised; }
@@ -562,13 +517,14 @@ export component TiltVideoExportSection inherits Rectangle {
                         wrap: word-wrap;
                     }
                     ActionButton {
-                        width: 80px;
+                        width: max(80px, self.natural_width);
                         height: 24px;
                         text: "Change...";
                         hint: "Pick another folder to save videos and exports in. It is remembered.";
                         font_size: 10px;
                         ink: Theme.text-secondary;
-                        enabled: !TiltVideoExportModel.is_exporting;
+                        enabled: root.editable;
+                        reason: root.locked_reason;
                         clicked => { ExportModel.change_directory(); }
                     }
                 }
@@ -580,11 +536,17 @@ export component TiltVideoExportSection inherits Rectangle {
                     border-radius: Theme.radius-sm;
                     border-width: 1px;
                     border-color: Theme.border-dialog;
-                    LineEdit {
+                    template_tip := TipBox {
                         width: 100%;
                         height: 100%;
-                        accessible-label: "Video Folder Name Template";
-                        text <=> TiltVideoExportModel.filename_template;
+                        hint: "The name of the folder the video is saved in. The words in braces below are replaced by the values of the video.";
+                        reason: root.locked_reason;
+                        LineEdit {
+                            enabled: root.editable;
+                            accessible-label: "Video Folder Name Template";
+                            accessible-description: root.locked_reason != "" ? root.locked_reason : template_tip.hint;
+                            text <=> TiltVideoExportModel.filename_template;
+                        }
                     }
                 }
                 if GuideModel.shows_advanced(): Text {
@@ -594,7 +556,7 @@ export component TiltVideoExportSection inherits Rectangle {
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "Resolves to: " + TiltVideoExportModel.preview_video_folder_name(TiltVideoExportModel.filename_template, root.selected_axis_index, TiltVideoExportModel.video_axes);
+                    text: "Resolves to: " + TiltVideoExportModel.preview_video_folder_name(TiltVideoExportModel.filename_template, root.selected_axis_index, TiltVideoExportModel.video_axes, video_content.request_key);
                     font-size: 11px;
                     font-weight: 600;
                     color: Theme.accent-cyan;
@@ -604,108 +566,16 @@ export component TiltVideoExportSection inherits Rectangle {
 
             Rectangle { height: 1px; background: Theme.surface-raised; }
 
-            // Surroundings -- the two tray effects a tilt video leaves out unless asked. The
-            // stone itself stays as designed (no Stone Pose); only the shadow and the mirror image
-            // on the tray are added, from the picture's own settings.
-            VerticalLayout {
-                spacing: 6px;
-                Text { text: "Stone on the Tray"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
-                ToggleRow {
-                    text: "Stone Shadow";
-                    hint: "Let the stone cast its shadow and colored light onto the tray in every frame, as in the picture. Needs a studio light with a backdrop.";
-                    label_color: Theme.text-secondary;
-                    checked: TiltVideoExportModel.stone_shadow;
-                    toggled => { TiltVideoExportModel.stone_shadow = !TiltVideoExportModel.stone_shadow; }
-                }
-                ToggleRow {
-                    text: "Tray Reflection";
-                    hint: "Show the stone mirrored in the glossy tray in every frame, at the picture's strength (4 % if it is Off there). Needs a studio light with a backdrop.";
-                    label_color: Theme.text-secondary;
-                    checked: TiltVideoExportModel.tray_reflection;
-                    toggled => { TiltVideoExportModel.tray_reflection = !TiltVideoExportModel.tray_reflection; }
-                }
+            TiltVideoFrameOptions {
+                enabled: root.editable;
+                reason: root.locked_reason;
             }
 
-            Rectangle { height: 1px; background: Theme.surface-raised; }
-
-            // Overlay -- which tilt-performance values (if any) get drawn
-            // into every frame; the display type (numbers-only / short
-            // labels / full labels) is chosen automatically from how many
-            // are selected and the frame's own width -- see
-            // `gui::tilt::video_export::overlay::select_overlay_layout`.
-            VerticalLayout {
-                spacing: 6px;
-                ToggleRow {
-                    text: "Show Performance Values";
-                    hint: "Write the brilliance, windowing and extinction numbers of the current angle onto every frame of the video.";
-                    label_color: Theme.text-secondary;
-                    checked: TiltVideoExportModel.show_values;
-                    toggled => { TiltVideoExportModel.show_values = !TiltVideoExportModel.show_values; }
-                }
-
-                if TiltVideoExportModel.show_values: HorizontalLayout {
-                    spacing: 6px;
-
-                    ChipToggle {
-                        text: "Brilliance";
-                        hint: "Write the brilliance value on each frame.";
-                        height: 22px;
-                        active: TiltVideoExportModel.metric_brilliance;
-                        accent: Theme.accent-cyan;
-                        fill: Theme.tint-cyan;
-                        toggled => { TiltVideoExportModel.metric_brilliance = !TiltVideoExportModel.metric_brilliance; }
-                    }
-                    ChipToggle {
-                        text: "Windowing";
-                        hint: "Write the windowing value on each frame.";
-                        height: 22px;
-                        active: TiltVideoExportModel.metric_windowing;
-                        accent: Theme.accent-amber;
-                        fill: Theme.tint-amber;
-                        toggled => { TiltVideoExportModel.metric_windowing = !TiltVideoExportModel.metric_windowing; }
-                    }
-                    ChipToggle {
-                        text: "Extinction";
-                        hint: "Write the extinction value on each frame.";
-                        height: 22px;
-                        active: TiltVideoExportModel.metric_extinction;
-                        accent: Theme.chart-extinction;
-                        fill: Theme.tint-red;
-                        toggled => { TiltVideoExportModel.metric_extinction = !TiltVideoExportModel.metric_extinction; }
-                    }
-                    ChipToggle {
-                        text: "Tilt Brilliance";
-                        hint: "Write the tilt brilliance score of the whole sweep on each frame.";
-                        height: 22px;
-                        active: TiltVideoExportModel.metric_tilt_brilliance;
-                        accent: Theme.accent-purple;
-                        fill: Theme.tint-purple;
-                        toggled => { TiltVideoExportModel.metric_tilt_brilliance = !TiltVideoExportModel.metric_tilt_brilliance; }
-                    }
-                    ChipToggle {
-                        text: "Angle";
-                        hint: "Write the tilt angle on each frame.";
-                        height: 22px;
-                        active: TiltVideoExportModel.metric_angle;
-                        accent: Theme.text-primary;
-                        fill: Theme.tint-neutral;
-                        toggled => { TiltVideoExportModel.metric_angle = !TiltVideoExportModel.metric_angle; }
-                    }
-                }
-
-                ToggleRow {
-                    text: "Keep PNG Frames After Muxing";
-                    hint: "Keep the numbered picture files in the video's folder after the video is made. Off deletes them and keeps only the video.";
-                    label_color: Theme.text-secondary;
-                    checked: TiltVideoExportModel.keep_frames;
-                    toggled => { TiltVideoExportModel.keep_frames = !TiltVideoExportModel.keep_frames; }
-                }
-            }
-
-            // Large-run confirmation banner: appears once, after the first
-            // Start click on a >2000-frame run; the Start button's own
-            // label changes to prompt a second click (see below).
-            if video_content.needs_confirmation && !TiltVideoExportModel.is_exporting: Rectangle {
+            // Large-run banner: shown for every long run (`asks_first`) before any press. It names the
+            // frame count and what the next press does: the first press of Add to Queue or Start
+            // arms exactly that action for the settings on screen, the second one proceeds. A
+            // change of any setting, or the other button, starts the confirmation over.
+            if video_content.long_run && !TiltVideoExportModel.is_exporting: Rectangle {
                 height: 40px;
                 background: Theme.notice-surface;
                 border-radius: Theme.radius-sm;
@@ -716,7 +586,11 @@ export component TiltVideoExportSection inherits Rectangle {
                     padding-right: 10px;
                     alignment: center;
                     Text {
-                        text: "This will make " + video_content.computed_frame_count + " frames (" + video_content.computed_render_count + " rendered) -- click Start again to confirm.";
+                        text: video_content.add_confirmed
+                            ? "Confirmed for " + video_content.computed_frame_count + " frames: press Add to Queue again to save this video as a job."
+                            : (video_content.start_confirmed
+                                ? "Confirmed for " + video_content.computed_frame_count + " frames: press Start Video Export again to render this video now."
+                                : "This is a long run: " + video_content.computed_frame_count + " frames (" + video_content.computed_render_count + " rendered). Press " + video_content.start_label + " to confirm a start, or Add to Queue to confirm a job, then press the same button again.");
                         font-size: 10px;
                         font-weight: 600;
                         color: Theme.notice-text;
@@ -731,7 +605,13 @@ export component TiltVideoExportSection inherits Rectangle {
                 spacing: 4px;
                 HorizontalLayout {
                     alignment: space-between;
-                    Text { text: "Frame " + TiltVideoExportModel.current_frame + " / " + TiltVideoExportModel.total_frames; font-size: 11px; color: Theme.text-secondary; }
+                    Text {
+                        text: TiltVideoExportModel.encoding
+                            ? "Encoding the Video"
+                            : "Frame " + TiltVideoExportModel.current_frame + " / " + TiltVideoExportModel.total_frames;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                    }
                     Text { text: Math.round(TiltVideoExportModel.progress * 100) + "%"; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; }
                 }
                 if TiltVideoExportModel.eta_text != "": Text {
@@ -748,7 +628,7 @@ export component TiltVideoExportSection inherits Rectangle {
                     border-color: Theme.border-dialog;
                     clip: true;
                     accessible-role: AccessibleRole.progress-indicator;
-                    accessible-label: "Video Export Progress";
+                    accessible-label: TiltVideoExportModel.encoding ? "Video Encoding Progress" : "Video Export Progress";
                     accessible-value: Math.round(TiltVideoExportModel.progress * 100) + " percent";
                     Rectangle {
                         x: 0;
@@ -768,6 +648,38 @@ export component TiltVideoExportSection inherits Rectangle {
                 wrap: word-wrap;
             }
 
+            // Said before the render, so that hours are not spent for a GIF nobody wanted.
+            if TiltVideoExportModel.encoder_note != "": Rectangle {
+                background: Theme.notice-surface;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.notice-accent;
+                VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    Text {
+                        text: TiltVideoExportModel.encoder_note;
+                        font-size: 10px;
+                        font-weight: 600;
+                        color: Theme.notice-text;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                        accessible-role: AccessibleRole.text;
+                    }
+                }
+            }
+
+            // Simple hides some settings that still apply.
+            if !GuideModel.shows_advanced() && TiltVideoExportModel.advanced_in_use({
+                color_space_index: TiltVideoExportModel.selected_color_space_index,
+                bounce_index: TiltVideoExportModel.selected_bounce_index,
+                transfer_index: TiltVideoExportModel.transfer_index,
+                uses_coordinator: video_content.uses_coordinator,
+                filename_template: TiltVideoExportModel.filename_template,
+            }): AdvancedNote { }
+
             HorizontalLayout {
                 spacing: 8px;
 
@@ -785,24 +697,25 @@ export component TiltVideoExportSection inherits Rectangle {
                 // Closes the graph window and leaves the video rendering; the header's export
                 // indicator shows the progress and opens this window again.
                 if TiltVideoExportModel.is_exporting: ActionButton {
-                    width: 150px;
+                    width: max(150px, self.natural_width);
                     text: "Run in Background";
                     hint: "Close this window and keep exporting. The header shows the progress; click it to see this window again.";
                     ink: Theme.text-secondary;
                     clicked => { TiltModel.dialog_open = false; }
                 }
 
-                // Saves this video as a render job (`gui::render_jobs`), with the same
-                // large-run confirmation as Start Video Export below.
+                // Saves this video as a render job (`gui::render_jobs`), with its own large-run
+                // confirmation: a confirmation given to Start Video Export does not carry over.
                 if !TiltVideoExportModel.is_exporting: ActionButton {
-                    width: 130px;
+                    width: max(130px, self.natural_width);
                     text: "Add to Queue";
                     hint: "Save this video as a render job instead of rendering now.";
                     ink: Theme.text-secondary;
                     clicked => {
-                        if video_content.needs_confirmation {
-                            root.confirmed_large_run = true;
+                        if video_content.needs_add_confirmation {
+                            root.confirmed_request = "add|" + video_content.request_key;
                         } else {
+                            root.confirmed_request = "";
                             RenderJobsModel.add_tilt_video_job(root.selected_axis_index);
                         }
                     }
@@ -810,11 +723,11 @@ export component TiltVideoExportSection inherits Rectangle {
 
                 if !TiltVideoExportModel.is_exporting: ActionButton {
                     horizontal-stretch: 1;
-                    text: video_content.needs_confirmation ? "Review " + video_content.computed_frame_count + " Frames" : "Start Video Export";
+                    text: video_content.start_label;
                     hint: ExportRunModel.running
                         ? ExportRunModel.busy_hint
-                        : (video_content.needs_confirmation
-                            ? "This is a long run. Press once to confirm the number of frames, then press again to start."
+                        : (video_content.needs_start_confirmation
+                            ? "This is a long run. Press once to confirm the number of frames for this start, then press again to start."
                             : "Render every frame of the sweep and join them into a video.");
                     enabled: !ExportRunModel.running;
                     fill: Theme.accent-cyan;
@@ -823,9 +736,10 @@ export component TiltVideoExportSection inherits Rectangle {
                     ink: Theme.text-on-accent;
                     weight: 700;
                     clicked => {
-                        if video_content.needs_confirmation {
-                            root.confirmed_large_run = true;
+                        if video_content.needs_start_confirmation {
+                            root.confirmed_request = "start|" + video_content.request_key;
                         } else {
+                            root.confirmed_request = "";
                             TiltVideoExportModel.start_video_export(root.selected_axis_index);
                         }
                     }

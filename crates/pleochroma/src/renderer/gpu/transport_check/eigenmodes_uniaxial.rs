@@ -12,7 +12,7 @@ use crate::{
 };
 use glam::Vec3;
 
-use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult};
+use super::{InCheck, SHADER_SRC, SelfCheck, UlpAccumulator, UlpCheckResult};
 
 // ---------------------------------------------------------------------------------
 // ordinary_eigen_polarization / extraordinary_eigen_polarization
@@ -77,13 +77,17 @@ fn build_eigen_polarization_cases() -> Vec<EigenPolarizationCase> {
 
 /// Runs the eigen polarization check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_eigen_polarization(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<EigenPolarizationCase> {
+) -> SelfCheck<UlpCheckResult<EigenPolarizationCase>> {
     let cases = build_eigen_polarization_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -119,8 +123,10 @@ pub fn run_eigen_polarization(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 6);
+    )
+    .in_check("eigenmodes_uniaxial::run")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total * 6, "eigenmodes_uniaxial::run")?;
 
     let mut acc = UlpAccumulator::new(
         "eigen_polarization",
@@ -149,7 +155,7 @@ pub fn run_eigen_polarization(
             );
         }
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -279,10 +285,6 @@ fn build_theta_c_cases() -> Vec<ThetaCCase> {
 /// Appends the grazing incidences the dense sweep leaves out (`cos_i` below `1e-3`, down to
 /// exactly 0): the ray runs along the surface, and the wave normal of the first refraction
 /// iteration is almost the tangent. Both sides take `atan2` of the same sine and cosine.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the ray direction is compared with the shader's, which uses this exact arithmetic"
-)]
 fn push_grazing_theta_c_cases(
     cases: &mut Vec<ThetaCCase>,
     c_axes: &[Vec3],
@@ -292,7 +294,8 @@ fn push_grazing_theta_c_cases(
     for normal in [Vec3::Y, Vec3::new(0.3, 0.9, 0.1).normalize()] {
         let tangent = normal.any_orthonormal_vector();
         for cos_i in [0.0f32, 1e-4, 5e-4] {
-            let ray_dir = tangent * (1.0 - cos_i * cos_i).sqrt() - normal * cos_i;
+            // The same ray direction goes to both sides, so its own rounding is no concern.
+            let ray_dir = tangent * cos_i.mul_add(-cos_i, 1.0).sqrt() - normal * cos_i;
             for &c_axis in c_axes {
                 for &n_o_hero_seed in n_seeds {
                     for &birefringence_delta in deltas {
@@ -375,18 +378,26 @@ fn cpu_theta_c(c: &ThetaCCase) -> f32 {
         c.cos_i,
         c.inside_gem != 0,
         false, // is_biaxial: this bank is uniaxial; the kernel has no `is_biaxial` parameter.
-        c.n_o_hero_seed,
+        (
+            c.n_o_hero_seed,
+            material.extraordinary_index_at(mat_ctx.lambdas[mat_ctx.hero_idx], c.n_o_hero_seed),
+        ),
     );
     sin_t.atan2(cos_t)
 }
 
 /// Runs the theta c check against the CPU reference.
 ///
+/// # Errors
+///
+/// As [`run_eigen_polarization`].
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_theta_c(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<ThetaCCase> {
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
+pub fn run_theta_c(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<ThetaCCase>> {
     let cases = build_theta_c_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -418,14 +429,16 @@ pub fn run_theta_c(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<The
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("eigenmodes_uniaxial::run_absorption")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total, "eigenmodes_uniaxial::run_absorption")?;
 
     let mut acc = UlpAccumulator::new("theta_c_for_bounce", THETA_C_ULP_BUDGET, THETA_C_ABS_FLOOR);
     for (idx, case) in cases.iter().enumerate() {
         acc.record(case, "theta_c", cpu_theta_c(case), gpu_out[idx]);
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -532,11 +545,16 @@ fn cpu_walk_off(c: &WalkOffCase) -> Vec3 {
 
 /// Runs the walk off check against the CPU reference.
 ///
+/// # Errors
+///
+/// As [`run_eigen_polarization`].
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_walk_off(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<WalkOffCase> {
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
+pub fn run_walk_off(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<WalkOffCase>> {
     let cases = build_walk_off_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -568,8 +586,10 @@ pub fn run_walk_off(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Wa
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 3);
+    )
+    .in_check("eigenmodes_uniaxial::run_poynting")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total * 3, "eigenmodes_uniaxial::run_poynting")?;
 
     let mut acc = UlpAccumulator::new(
         "extraordinary_poynting_dir",
@@ -582,5 +602,32 @@ pub fn run_walk_off(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Wa
             acc.record(case, comp, cpu.to_array()[c_idx], gpu_out[idx * 3 + c_idx]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `theta_c` bank holds normal incidence (`cos_i = 1`), exact grazing
+    /// (`cos_i = 0`) and the grazing cosines below the dense sweep's `1e-3` cut, each with the
+    /// wave normal on the same side as the CPU's explicit branches expect.
+    #[test]
+    fn the_theta_c_bank_reaches_normal_and_grazing_incidence() {
+        let cases = build_theta_c_cases();
+        assert!(cases.iter().any(|c| c.cos_i == 1.0), "no cos_i = 1");
+        assert!(cases.iter().any(|c| c.cos_i == 0.0), "no cos_i = 0");
+        assert!(
+            cases.iter().any(|c| c.cos_i > 0.0 && c.cos_i < 1e-3),
+            "no cos_i between 0 and 1e-3"
+        );
+    }
+
+    /// Walk-off is compared at `n_o == n_e`, where the CPU returns early.
+    #[test]
+    fn the_walk_off_bank_holds_the_isotropic_index_pair() {
+        let cases = build_walk_off_cases();
+        assert!(cases.iter().any(|c| c.n_o == c.n_e), "no n_o == n_e case");
+        assert!(cases.iter().any(|c| (c.n_o - c.n_e).abs() > 0.1));
+    }
 }

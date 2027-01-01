@@ -1,0 +1,158 @@
+// Shared comparison model of the browser's compare surfaces: the compare dialog, the
+// Optimize comparison pane inline in the main view area (`optimizer-inline-open`) and the
+// Retarget dialog's embedded pane (`embedded-open`). Each draws both stones at one shared
+// orbit pose, in every layout, renderer and strip state. It reads this global of the
+// window it is mounted in; Rust (`src/editor/compare`) fills it.
+
+// One row of the optical-figures strip: a figure for the "before" and the "after" stone and
+// the change between them. `tone` is 0 for "about the same", 1 for a change for the better,
+// 2 for a change for the worse (what counts as better depends on the figure: less windowing
+// is better, more brilliance is better).
+export struct CompareMetricRow {
+    label: string,
+    before: string,
+    after: string,
+    change: string,
+    verdict: string,
+    tone: int,
+}
+
+export global CompareModel {
+    // Whether a comparison is live on this window's compare surface: the compare dialog, the
+    // inline Optimize pane (`optimizer-inline-open`) or the Retarget dialog's embedded pane
+    // (`embedded-open`). Set by Rust.
+    in-out property <bool> is-open: false;
+    // 0 = side by side, 1 = split slider, 2 = overlay (the difference layer over the "after"
+    // side).
+    in-out property <int> mode-index: 0;
+    // 0 Solid (instant, the default), 1 Path-Traced, 2 Ray-Traced.
+    in-out property <int> renderer-index: 0;
+    // Split slider only: where the divider sits, 0 (all "after") .. 1 (all "before"). Written
+    // by the divider's own drag; Rust only re-clamps it on open.
+    in-out property <float> split-fraction: 0.5;
+    in property <image> before-image;
+    in property <image> after-image;
+    // Overlay mode only: a transparent RGBA difference layer (removed red, added green,
+    // outlines), the same size as `after-image` and drawn over it.
+    in property <image> overlay-image;
+    in property <string> before-label;
+    in property <string> after-label;
+    // The dimmed status line ("Solid", "Tracing... 1 of 2", "Before does not solve: …").
+    in property <string> status;
+    // "Figures ignore Inclusions and Play-of-Color." naming what either side has on; "" for
+    // none.
+    in property <string> figures-note: "";
+    // Why the change cannot be applied, or "" when it can. Rust owns the reason.
+    in property <string> keep-problem;
+    out property <bool> can-keep: root.keep-problem == "";
+    // False for a snapshot comparison: only Close is offered.
+    in property <bool> show-keep-discard: true;
+    // One image slot's logical size, pushed by the view on every layout change; Rust renders
+    // at this size times the scale factor.
+    in-out property <length> image-width: 0px;
+    in-out property <length> image-height: 0px;
+
+    // The optical-figures strip (see `compare_metrics_strip.slint`).
+    // Empty `metric-rows` while the sides are still solving or when a side has no figures
+    // (`metric-note` says why).
+    in property <[CompareMetricRow]> metric-rows;
+    // The Zones (ASET-style) row: both sides' Red, Green, Blue and Dark shares (percent of
+    // the stone's face) as two stacked bars, and the words for the change ("Blue -17, Dark
+    // -15"). The row is neutral: it carries no better or worse. `has-aset` is false (and the
+    // lists empty) while a side was not traced for zones.
+    in property <bool> has-aset: false;
+    in property <[float]> aset-before: [];
+    in property <[float]> aset-after: [];
+    in property <string> aset-change: "";
+    // The sentences about what changed, one per line.
+    in property <string> metric-summary;
+    // A dimmed line: why there are no figures, or why the tilt average failed.
+    in property <string> metric-note;
+    // The "Tilt Average" button works (both sides have figures, no run is going).
+    in property <bool> tilt-available: false;
+    // A tilt average is being computed; `tilt-progress` runs from 0 to 1.
+    in property <bool> tilt-running: false;
+    in property <float> tilt-progress: 0.0;
+    // The tilt averages are in the table.
+    in property <bool> tilt-done: false;
+    // Starts again / cancels the tilt average (a few seconds of work on the figures Worker).
+    // Rust starts the first run by itself as soon as the strip is shown.
+    callback tilt-requested();
+    callback tilt-cancelled();
+
+    // The pattern rows and maps (see `compare_metrics_strip.slint`). 0 = nothing to rate (a
+    // side has no figures), 1 = the "Rate the Pattern" row and the frame, 2 = rating (the
+    // button reads "Rating..." and is disabled), 3 = rated: three rows after Contrast, the
+    // sentence and the pair.
+    in property <int> pattern-state: 0;
+    // The index in `metric-rows` before which the three pattern rows (or the "Rate the
+    // Pattern" row) stand: after Contrast, before the tilt rows.
+    in property <int> pattern-first-row: 0;
+    in property <int> pattern-row-count: 0;
+    // The short line of the "Rate the Pattern" row and its full sentence (the row's tooltip);
+    // both are empty without that row.
+    in property <string> pattern-missing: "";
+    in property <string> pattern-missing-hint: "";
+    // The sentence over the pair; empty unless both sides are rated.
+    in property <string> pattern-sentence: "";
+    // The maps of the rock stack, 256 px, "before" and "after" side.
+    in property <image> pattern-before-static;
+    in property <image> pattern-after-static;
+    in property <image> pattern-before-reflection;
+    in property <image> pattern-after-reflection;
+    // The pair's segment: 0 = Static When Rocked, 1 = Viewer's Reflection.
+    in-out property <int> pattern-layer: 0;
+    // Measures both sides again on the figures Worker (about 66 units), after a failure. Rust
+    // starts the first rating by itself as soon as the strip is shown.
+    callback pattern-requested();
+
+    // Drag in logical pixels (orbits the ONE camera both sides share).
+    callback orbit(float, float);
+    // Wheel delta in logical pixels.
+    callback zoom(float);
+    // Double-click: back to the front view at the fit distance.
+    callback reset-pose();
+    // The image area's orbit drag begins (button pressed) / ends (released or cancelled). The
+    // traced render never starts while a drag is held.
+    callback drag-begin();
+    callback drag-end();
+    // Applies the change exactly as the originating feature's Apply does after checking
+    // that the pending change is still the one compared, then closes.
+    callback keep();
+    // Closes without applying and ends the originating feature's preview. An Optimize
+    // Discard bumps `optimize-preview-reset-serial`.
+    callback discard();
+    // Closes; a pending proposal/result stays pending.
+    callback close();
+    // "Compare Against" picker (offered only while `reference-available` is true).
+    in-out property <int> reference-index: 0;
+    in property <[string]> reference-options: ["Current design"];
+    in property <bool> reference-available: false;
+    callback reference-changed(int);
+    callback mode-changed(int);
+    callback renderer-changed(int);
+    // Debounced (~100 ms) after the image slot's size settles.
+    callback size-changed(length, length);
+
+    // "Compare Visually..." on the Compare to Baseline panel opens a snapshot comparison.
+    callback open-snapshot();
+    // "Compare..." on the Optimize tab opens the Optimize comparison
+    // (`optimizer-inline-open`).
+    callback open-optimize();
+    callback inline-visibility-changed();
+    // Stage-two comparisons can wait for an after side or lack a before side.
+    in property <bool> after-waiting: false;
+    in property <bool> before-unavailable: false;
+
+    // Bumped by Rust when an Optimize "Discard Preview" or another clear of the held
+    // Optimize result happens, so a host that ticks a Preview box can untick it.
+    in property <int> optimize-preview-reset-serial: 0;
+    // The Retarget dialog's embedded pane has a live session (set by Rust).
+    in property <bool> embedded-open: false;
+    // The Optimize comparison occupies the main view area in this window (set by Rust).
+    in property <bool> optimizer-inline-open: false;
+    // (Re)opens the embedded Retarget session for the current proposal.
+    callback open-retarget-embedded();
+    // Drops the embedded session.
+    callback close-embedded();
+}

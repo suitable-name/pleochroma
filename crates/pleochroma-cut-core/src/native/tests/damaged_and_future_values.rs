@@ -3,15 +3,19 @@
 
 use super::fixtures::{design_text, simple_design};
 use crate::{
-    design::{ConcaveTier, ConcaveTool, ConstraintTier, Design, TierId, ToolMotion},
+    design::{
+        ConcaveTier, ConcaveTool, ConstraintTier, Design, SurfaceFinish, SurfaceGrade, TierId,
+        TierSurface, TierTarget, ToolMotion,
+    },
     native::{
         DesignExtras, DesignLoadError, RiRangeChoice, check_custom_snapshot, convert,
         custom_snapshot_notes, design_from_file, design_from_str, design_to_file, design_to_string,
         try_gem_material_from_custom_snapshot,
+        try_gem_material_from_custom_snapshot_keeping_recipe,
     },
     preform::PreformSpec,
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma::{geometry::meet_solver::MeetConstraint, optics::materials::MaterialProblem};
 use pleochroma_formats::native::{
     CustomMaterialSnapshot, DispersionModelDto, NativePreformShape, SurfaceColumns,
     design::{
@@ -76,8 +80,9 @@ fn is_invalid_field(result: Result<crate::native::LoadedDesign, DesignLoadError>
     }
 }
 
-// --- CD-1: what this build cannot read is written back ------------------------------------
+// --- What this build cannot read is written back ------------------------------------
 
+/// An inclusion preset this build does not know survives Open then Save.
 #[test]
 fn an_inclusion_preset_this_build_does_not_know_is_written_back() {
     let mut file = file_of(&simple_design());
@@ -99,6 +104,7 @@ fn an_inclusion_preset_this_build_does_not_know_is_written_back() {
     assert_eq!(again.render_effects, file.render_effects);
 }
 
+/// An unknown structure pattern and unknown effects keys survive Open then Save.
 #[test]
 fn an_unknown_pattern_and_unknown_keys_of_the_effects_tables_are_written_back() {
     let mut structure = StructureEffectsTable {
@@ -130,6 +136,7 @@ fn an_unknown_pattern_and_unknown_keys_of_the_effects_tables_are_written_back() 
     assert_eq!(again.render_effects, file.render_effects);
 }
 
+/// A surface grade label this build does not know survives Open then Save.
 #[test]
 fn a_surface_grade_this_build_does_not_know_is_written_back() {
     let mut file = file_of(&simple_design());
@@ -146,6 +153,7 @@ fn a_surface_grade_this_build_does_not_know_is_written_back() {
     );
 }
 
+/// A crystal axis plan with words this build does not know survives Open then Save.
 #[test]
 fn a_plan_record_with_words_this_build_does_not_know_is_written_back() {
     let mut plan = CrystalAxisPlanTable {
@@ -172,6 +180,7 @@ fn a_plan_record_with_words_this_build_does_not_know_is_written_back() {
     assert_eq!(again.crystal_axis_plan, file.crystal_axis_plan);
 }
 
+/// An attachment role and keys this build does not know survive Open then Save.
 #[test]
 fn an_attachment_role_and_keys_this_build_does_not_know_are_written_back() {
     let blobs = [AttachmentBlob::new(
@@ -204,8 +213,98 @@ fn an_attachment_role_and_keys_this_build_does_not_know_are_written_back() {
     assert_eq!(again.attachments, file.attachments);
 }
 
-// --- CD-3: numbers that are not usable ----------------------------------------------------
+/// One attachment of the rename fixtures: the name in the file, the bytes, the role this build
+/// does not know, the marker under an unknown key, and the portable name it must open under.
+type Renamed = (&'static str, &'static [u8], &'static str, i64, &'static str);
 
+/// Fails when the unknown role and keys of an attachment
+/// are looked up by its name in the file, so a renamed payload loses them or takes those of the
+/// payload that holds that name. Two Saves and Opens, in both orders.
+#[test]
+fn renamed_and_colliding_attachments_keep_their_own_unknown_role_and_keys() {
+    let fixtures: [Renamed; 4] = [
+        ("a:b", b"first", "hologram", 1, "a_b (2)"),
+        ("a_b", b"second", "lidar", 2, "a_b"),
+        ("notes:v2.txt", b"third", "sonar", 3, "notes_v2.txt"),
+        ("keep.txt", b"fourth", "radar", 4, "keep.txt"),
+    ];
+    let mut reversed = fixtures;
+    reversed.reverse();
+    for order in [fixtures, reversed] {
+        let blobs: Vec<AttachmentBlob> = order
+            .iter()
+            .enumerate()
+            .map(|(at, (_, data, ..))| {
+                AttachmentBlob::new(format!("p{at}.bin"), AttachmentRole::Other, data.to_vec())
+            })
+            .collect();
+        let extras = DesignExtras {
+            attachments: &blobs,
+            ..DesignExtras::default()
+        };
+        let mut file = design_to_file(&simple_design(), None, &extras);
+        for (table, (_, _, role, marker, _)) in file.attachments.iter_mut().zip(order) {
+            table
+                .unknown
+                .insert("role".to_owned(), toml::Value::String(role.to_owned()));
+            table
+                .unknown
+                .insert("future_key".to_owned(), toml::Value::Integer(marker));
+        }
+        let mut text = text_of(&file);
+        for (at, (name, ..)) in order.iter().enumerate() {
+            let placeholder = format!("name = \"p{at}.bin\"");
+            assert!(text.contains(&placeholder), "{text}");
+            text = text.replacen(&placeholder, &format!("name = \"{name}\""), 1);
+        }
+
+        for round in 0..2 {
+            let loaded = design_from_str(&text).expect("opens");
+            assert_eq!(loaded.load_notes.len(), order.len(), "round {round}");
+            let mut meta = loaded.metadata.clone();
+            meta.notes = format!("edited {round}");
+            let again = design_to_file(
+                &loaded.design,
+                None,
+                &DesignExtras {
+                    metadata: Some(&meta),
+                    attachments: &loaded.attachments,
+                    ..DesignExtras::default()
+                },
+            );
+            text = text_of(&again);
+        }
+
+        assert_each_payload_kept_its_entry(&text, &order);
+    }
+}
+
+/// Fails unless every fixture's bytes stand under its portable name with its own role and
+/// marker.
+fn assert_each_payload_kept_its_entry(text: &str, fixtures: &[Renamed; 4]) {
+    let (saved, blobs) = design::parse_verified(text).expect("reads");
+    assert_eq!(blobs.len(), fixtures.len());
+    for &(_, data, role, marker, name) in fixtures {
+        let table = saved
+            .attachments
+            .iter()
+            .find(|table| table.name == name)
+            .unwrap_or_else(|| panic!("no attachment {name}"));
+        let role_read = table.unknown.get("role").and_then(toml::Value::as_str);
+        assert_eq!(role_read, Some(role), "{name}");
+        let marker_read = table
+            .unknown
+            .get("future_key")
+            .and_then(toml::Value::as_integer);
+        assert_eq!(marker_read, Some(marker), "{name}");
+        let blob = blobs.iter().find(|blob| blob.name == name).expect("blob");
+        assert_eq!(blob.data, data, "{name}");
+    }
+}
+
+// --- Numbers that are not usable ----------------------------------------------------
+
+/// A legacy color triple that is not finite or is negative is refused on open.
 #[test]
 fn a_legacy_color_that_is_not_finite_or_is_negative_is_refused() {
     for triple in [
@@ -222,6 +321,7 @@ fn a_legacy_color_that_is_not_finite_or_is_negative_is_refused() {
     is_invalid_field(design_from_file(file), "material.body_color_bands_override");
 }
 
+/// The refractive index override must be finite and above one.
 #[test]
 fn a_refractive_index_override_must_be_a_finite_number_above_one() {
     for ri in [0.5, 1.0, 1e300] {
@@ -231,6 +331,7 @@ fn a_refractive_index_override_must_be_a_finite_number_above_one() {
     }
 }
 
+/// A custom material snapshot with unusable numbers is refused by the loader and writers.
 #[test]
 fn a_snapshot_with_numbers_that_are_not_usable_is_refused() {
     let usable = CustomMaterialSnapshot::new(1.62, 0.017, 0.0, None, "Cubic", "Isotropic");
@@ -247,9 +348,15 @@ fn a_snapshot_with_numbers_that_are_not_usable_is_refused() {
             "Isotropic",
         ));
     }
-    let mut colored = usable;
-    colored.absorption_rgb = Some([0.1, f64::NAN, 0.2]);
-    bad.push(colored);
+    for rgb in [
+        [0.1, f64::NAN, 0.2],
+        [0.1, -0.5, 0.2],
+        [f64::INFINITY, 0.1, 0.2],
+    ] {
+        let mut colored = usable.clone();
+        colored.absorption_rgb = Some(rgb);
+        bad.push(colored);
+    }
     for delta in [f64::NAN, -0.002] {
         let mut biaxial =
             CustomMaterialSnapshot::new(1.7, 0.02, -0.01, None, "Orthorhombic", "BiaxialNegative");
@@ -273,6 +380,33 @@ fn a_snapshot_with_numbers_that_are_not_usable_is_refused() {
     }
 }
 
+/// A snapshot whose numbers are all finite but whose built material fails
+/// `GemMaterial::validate` (an extraordinary index of 0.7) is refused by both file readers with
+/// the text of the problem; a thin but valid offset (extraordinary index 1.1) is read.
+#[test]
+fn a_design_file_material_that_fails_validate_is_refused() {
+    let thin = CustomMaterialSnapshot::new(1.2, 0.017, -0.5, None, "Hexagonal", "UniaxialPositive");
+    assert!(
+        check_custom_snapshot(&thin).is_ok(),
+        "the numbers alone pass the number check"
+    );
+    match try_gem_material_from_custom_snapshot("Thin", &thin) {
+        Err(DesignFileError::InvalidField { field, reason }) => {
+            assert_eq!(field, "material.custom");
+            assert_eq!(reason, MaterialProblem::Birefringence.to_string());
+        }
+        other => panic!("expected InvalidField for material.custom, got {other:?}"),
+    }
+    assert!(try_gem_material_from_custom_snapshot_keeping_recipe("Thin", &thin).is_err());
+
+    let control =
+        CustomMaterialSnapshot::new(1.2, 0.017, -0.1, None, "Hexagonal", "UniaxialPositive");
+    let material = try_gem_material_from_custom_snapshot("Thin", &control)
+        .expect("an extraordinary index of 1.1 is a material");
+    assert!(material.validate().is_ok());
+}
+
+/// The unusable parts of a snapshot are named in load notes.
 #[test]
 fn the_unusable_parts_of_a_snapshot_are_named() {
     let mut snapshot = CustomMaterialSnapshot::new(1.62, 0.017, 0.0, None, "Cubic", "Isotropic");
@@ -288,7 +422,7 @@ fn the_unusable_parts_of_a_snapshot_are_named() {
     assert_eq!(custom_snapshot_notes(&snapshot).len(), 1);
 }
 
-// --- CD-4: the preform ----------------------------------------------------------------------
+// --- The preform ----------------------------------------------------------------------
 
 fn planes_file(planes: Vec<[f64; 4]>) -> DesignFile {
     let mut file = file_of(&simple_design());
@@ -299,6 +433,7 @@ fn planes_file(planes: Vec<[f64; 4]>) -> DesignFile {
     file
 }
 
+/// A plane set that is too small, has a zero normal or does not close is refused.
 #[test]
 fn a_plane_set_that_does_not_close_is_refused() {
     let closed: Vec<[f64; 4]> = PreformSpec::block(1.0, 1.0, 1.0)
@@ -323,6 +458,7 @@ fn a_plane_set_that_does_not_close_is_refused() {
     );
 }
 
+/// Block and cylinder sizes must be positive.
 #[test]
 fn a_block_or_cylinder_size_must_be_positive() {
     for edit in [
@@ -336,8 +472,9 @@ fn a_block_or_cylinder_size_must_be_positive() {
     }
 }
 
-// --- CD-6 and CD-15: tier ids ---------------------------------------------------------------
+// --- Tier ids ---------------------------------------------------------------
 
+/// A flat tier id at the top of the integer range is renumbered and the design saves.
 #[test]
 fn a_tier_id_at_the_top_of_the_integer_range_does_not_make_the_design_unsavable() {
     let mut file = file_of(&simple_design());
@@ -354,6 +491,8 @@ fn a_tier_id_at_the_top_of_the_integer_range_does_not_make_the_design_unsavable(
     assert!(design_to_string(&loaded.design, None, &DesignExtras::default()).is_ok());
 }
 
+/// A flat tier without an id does not take the id a concave tier recorded, so the concave
+/// tier keeps its id (and the cutting marks that hang on it).
 #[test]
 fn a_flat_tier_without_an_id_does_not_take_the_id_a_concave_tier_recorded() {
     let mut design = crown_design();
@@ -368,8 +507,86 @@ fn a_flat_tier_without_an_id_does_not_take_the_id_a_concave_tier_recorded() {
     assert_ne!(loaded.design.tier_ids[2], TierId(0));
 }
 
-// --- CD-7: the refractive-index range ---------------------------------------------------------
+/// A concave tier id at the top of the integer range opens (no overflow of the next id)
+/// and the flat tiers still get ids the design can save.
+#[test]
+fn a_concave_tier_id_at_the_top_of_the_integer_range_opens_without_overflow() {
+    let mut design = crown_design();
+    design.concave_tiers = vec![groove("Groove")];
+    design.ensure_concave_tier_ids();
+    let mut file = file_of(&design);
+    file.concave_tiers[0].concave_tier_id = Some(u64::MAX);
+    file.tiers[2].tier_id = None;
+    let loaded = design_from_file(file).expect("opens");
+    assert!(design_to_string(&loaded.design, None, &DesignExtras::default()).is_ok());
+}
 
+/// With the tier ids out of step with the tiers, relations, targets and surfaces are all
+/// left out together (none is written by position while the ids are not).
+#[test]
+fn ids_out_of_step_leave_out_relations_targets_and_surfaces_together() {
+    let mut design = crown_design();
+    let relation = design.parse_relation("C1 - 2").expect("reads");
+    let driven = design.tier_ids[1];
+    design.tier_relations.insert(driven, relation);
+    design
+        .tier_targets
+        .insert(design.tier_ids[0], TierTarget::GirdleThicknessMm(0.3));
+    design.tier_surfaces.insert(
+        design.tier_ids[0],
+        TierSurface::of_tier(SurfaceFinish::of_grade(SurfaceGrade::Mirror)),
+    );
+    design
+        .tier_frosting
+        .insert(design.tier_ids[0], crate::design::TierFrosting::Tier);
+    let picked = |index: usize| crate::design::PickedFacet {
+        tier: design.tier_ids[index],
+        index: 0.0,
+    };
+    let pick = crate::design::TierMeetPick {
+        facets: [picked(0), picked(1), picked(2)],
+    };
+    design.tier_meet_picks.insert(design.tier_ids[2], pick);
+    let whole = design_from_file(file_of(&design)).expect("opens").design;
+    assert!(!whole.tier_frosting.is_empty());
+    assert!(!whole.tier_meet_picks.is_empty());
+    assert!(!whole.tier_relations.is_empty());
+    assert!(!whole.tier_targets.is_empty());
+    assert!(!whole.tier_surfaces.is_empty());
+
+    design.tier_ids.pop();
+    let loaded = design_from_file(file_of(&design)).expect("opens").design;
+    assert!(loaded.tier_relations.is_empty());
+    assert!(
+        loaded.tier_frosting.is_empty(),
+        "the frosting is not written"
+    );
+    assert!(loaded.tier_meet_picks.is_empty(), "the pick is not written");
+    assert!(loaded.tier_targets.is_empty(), "the target is not written");
+    assert!(
+        loaded.tier_surfaces.is_empty(),
+        "the surface is not written"
+    );
+}
+
+/// `design_from_file` runs the structure check, so a hand-built file with a symmetry of
+/// 0 or a NaN angle is refused, as `design::parse` refuses it.
+#[test]
+fn a_hand_built_file_is_checked_like_a_parsed_one() {
+    let mut file = file_of(&simple_design());
+    file.schedule.symmetry_order = 0;
+    assert!(matches!(
+        design_from_file(file),
+        Err(DesignLoadError::File(_))
+    ));
+    let mut file = file_of(&simple_design());
+    file.tiers[0].angle_deg = Some(f64::NAN);
+    assert!(design_from_file(file).is_err());
+}
+
+// --- The refractive-index range ---------------------------------------------------------
+
+/// The range choice survives a save and an open.
 #[test]
 fn the_refractive_index_range_choice_survives_a_save_and_open() {
     for choice in [
@@ -387,8 +604,40 @@ fn the_refractive_index_range_choice_survives_a_save_and_open() {
     }
 }
 
-// --- CD-8: what the checked writer checks -----------------------------------------------------
+/// Extra point of lane LA1: fails when an end of a stated range beyond the limit opens without
+/// a note, or a save drops it.
+#[test]
+fn an_unusable_end_of_a_stated_range_is_noted_and_kept_by_a_save() {
+    let mut file = file_of(&simple_design());
+    for (key, value) in [("ri_min", 1.5), ("ri_max", 1_000_001.0)] {
+        file.meta
+            .unknown
+            .insert(key.to_owned(), toml::Value::Float(value));
+    }
+    let loaded = design_from_str(&text_of(&file)).expect("opens");
+    assert_eq!(
+        loaded.design.ri_range_choice,
+        RiRangeChoice::Designer {
+            low: 1.5,
+            high: None
+        }
+    );
+    assert_eq!(loaded.load_notes.len(), 1, "{:?}", loaded.load_notes);
+    assert!(loaded.load_notes[0].contains("ri_max"));
+    let again = design_to_file(
+        &loaded.design,
+        None,
+        &DesignExtras {
+            metadata: Some(&loaded.metadata),
+            ..DesignExtras::default()
+        },
+    );
+    assert_eq!(again.meta.unknown, file.meta.unknown);
+}
 
+// --- What the checked writer checks -----------------------------------------------------
+
+/// A relation that reads a removed tier is not written.
 #[test]
 fn a_relation_that_reads_a_removed_tier_is_not_written() {
     let mut design = crown_design();
@@ -402,6 +651,7 @@ fn a_relation_that_reads_a_removed_tier_is_not_written() {
     assert!(design_to_string(&design, None, &DesignExtras::default()).is_err());
 }
 
+/// A concave tier that clashes with a flat tier is not written.
 #[test]
 fn a_concave_tier_that_clashes_with_a_flat_tier_is_not_written() {
     let mut design = crown_design();
@@ -412,8 +662,9 @@ fn a_concave_tier_that_clashes_with_a_flat_tier_is_not_written() {
     assert!(design_to_string(&design, None, &DesignExtras::default()).is_err());
 }
 
-// --- CD-9: what is brought into range --------------------------------------------------------
+// --- What is brought into range --------------------------------------------------------
 
+/// A render effect brought into range (a tilt past a quarter turn) is reported.
 #[test]
 fn a_render_effect_brought_into_range_is_reported() {
     let mut file = file_of(&simple_design());
@@ -426,8 +677,12 @@ fn a_render_effect_brought_into_range_is_reported() {
     assert_eq!(loaded.load_notes.len(), 1, "{:?}", loaded.load_notes);
 }
 
-// --- CD-11: the shortest decimal ---------------------------------------------------------------
+// --- The shortest decimal ---------------------------------------------------------------
 
+/// The stored decimal of an `f32` narrows back to the same bits; cut-core uses the
+/// guarded `stored_f64` of the formats crate (the guard itself is pinned in that crate by
+/// `choose_stored` tests). The real writer is covered by the dispersion DTO test
+/// `the_file_form_round_trips_every_kind_bit_for_bit`.
 #[test]
 fn the_stored_decimal_of_an_f32_narrows_back_to_the_same_bits() {
     assert_eq!(convert::stored_f64(0.2).to_bits(), 0.2_f64.to_bits());

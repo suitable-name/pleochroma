@@ -1,28 +1,15 @@
 //! `AppSettings::camera_pan`: where the stone sits in the picture, and the one rule every
 //! loaded or saved pan passes through.
+//!
+//! The rule's one definition is `pleochroma_vault::model::design_lighting::values`'s
+//! [`clamp_camera_pan`], shared with the browser app; this module re-exports it.
 
-use pleochroma::optics::raytracer::MAX_CAMERA_PAN;
-
-/// `pan` as every renderer takes it: each component inside `-MAX_CAMERA_PAN..=MAX_CAMERA_PAN`,
-/// and a component that is not a number centred (`0.0`). A pan already inside comes back bit
-/// for bit.
-#[must_use]
-pub const fn clamp_camera_pan(pan: [f32; 2]) -> [f32; 2] {
-    [clamp_component(pan[0]), clamp_component(pan[1])]
-}
-
-/// One component of [`clamp_camera_pan`].
-const fn clamp_component(value: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(-MAX_CAMERA_PAN, MAX_CAMERA_PAN)
-    } else {
-        0.0
-    }
-}
+pub use pleochroma_vault::model::design_lighting::values::clamp_camera_pan;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pleochroma::optics::raytracer::MAX_CAMERA_PAN;
 
     /// A pan inside the limits is kept exactly, one beyond them is limited, and damage centres
     /// only the damaged component.

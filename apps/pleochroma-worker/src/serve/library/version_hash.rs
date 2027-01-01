@@ -8,7 +8,6 @@
 //! module doc comment.
 
 use pleochroma_net::library::DesignSummary;
-use pleochroma_vault::db::sqlite::Database;
 use sha2::{Digest, Sha256};
 
 fn hash_str(hasher: &mut Sha256, s: &str) {
@@ -50,45 +49,15 @@ pub(super) fn hash_summary(s: &DesignSummary) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The vault's revision stamp of one design (`diagram_entries.updated_at`), or the fact
-/// that it could not be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Revision {
-    /// The stamp as stored; `None` for a row that predates the column and was never
-    /// re-saved.
-    Stamped(Option<i64>),
-    /// The stamp could not be read (no such row, or the query failed).
-    Unreadable,
-}
-
-impl Revision {
-    /// Reads `entry_id`'s stamp. Every write that replaces or edits a design bumps it
-    /// strictly upward, so it moves on any change to the design's entry, detail,
-    /// angle table or attachments.
-    pub(super) fn read(db: &Database, entry_id: i64) -> Self {
-        match db.entry_updated_at(entry_id) {
-            Ok(stamp) => Self::Stamped(stamp),
-            Err(e) => {
-                tracing::debug!("library: no readable revision stamp for entry {entry_id}: {e:#}");
-                Self::Unreadable
-            }
-        }
-    }
-}
-
-/// The revision token of the design at `url`: SHA-256 over a domain tag, the url and the
-/// stamp -- O(1) per design, so a whole search page carries it. A version token, not a
-/// content hash: it changes exactly when the stamp does, which is on every edit, and says
-/// nothing about what changed. All zero bytes for [`Revision::Unreadable`], which no
-/// stamped design can produce, so a client comparing it against a stored token always
-/// sees a change.
+/// The revision token of the design at `url`: SHA-256 over a domain tag, the url and its
+/// revision stamp (`diagram_entries.updated_at`, which every write that replaces or edits what a
+/// design record carries moves strictly upward; `None` for a row that predates the column and
+/// was never re-saved) -- O(1) per design, so a whole search page carries it. A version token, not
+/// a content hash: it changes exactly when the stamp does, and says nothing about what changed.
 ///
 /// Neither the server's `entry_id` (renumbering a rebuilt catalogue must not look like
 /// an edit of every design -- a mirror keys designs by `url`) nor any content goes in.
-pub(super) fn revision_token(url: &str, revision: Revision) -> [u8; 32] {
-    let Revision::Stamped(stamp) = revision else {
-        return [0u8; 32];
-    };
+pub(super) fn revision_token(url: &str, stamp: Option<i64>) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hash_str(&mut hasher, "pleochroma/design-revision/1");
     hash_str(&mut hasher, url);
@@ -103,7 +72,7 @@ pub(super) fn revision_token(url: &str, revision: Revision) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Revision, hash_summary, revision_token};
+    use super::{hash_summary, revision_token};
     use pleochroma_net::library::DesignSummary;
 
     fn summary() -> DesignSummary {
@@ -157,31 +126,14 @@ mod tests {
 
     #[test]
     fn the_token_follows_the_url_and_the_stamp_only() {
-        let a = revision_token("https://example.test/1", Revision::Stamped(Some(100)));
-        assert_eq!(
-            a,
-            revision_token("https://example.test/1", Revision::Stamped(Some(100)))
-        );
+        let a = revision_token("https://example.test/1", Some(100));
+        assert_eq!(a, revision_token("https://example.test/1", Some(100)));
+        assert_ne!(a, revision_token("https://example.test/1", Some(101)));
+        assert_ne!(a, revision_token("https://example.test/2", Some(100)));
         assert_ne!(
-            a,
-            revision_token("https://example.test/1", Revision::Stamped(Some(101)))
-        );
-        assert_ne!(
-            a,
-            revision_token("https://example.test/2", Revision::Stamped(Some(100)))
-        );
-        assert_ne!(
-            revision_token("https://example.test/1", Revision::Stamped(None)),
-            revision_token("https://example.test/1", Revision::Stamped(Some(0)))
+            revision_token("https://example.test/1", None),
+            revision_token("https://example.test/1", Some(0))
         );
         assert_ne!(a, [0u8; 32]);
-    }
-
-    #[test]
-    fn an_unreadable_revision_is_the_all_zero_token() {
-        assert_eq!(
-            revision_token("https://example.test/1", Revision::Unreadable),
-            [0u8; 32]
-        );
     }
 }

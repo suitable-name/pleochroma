@@ -3,26 +3,26 @@
 //! controls make.
 
 use crate::{
-    kit::{Sc, card_rect, rect_of},
+    frame::{ScreenRect, card_rect},
+    kit::{Sc, inspector_shot},
     nav::{CROWN_TIER, FVS},
-    support::app::pump,
+    support::{app::pump, reach},
 };
 use pleochroma_cut::{CuttingModeModel, EditorModel, HistoryModel, SweepModel, VariantsModel};
+use pleochroma_cut_test_support::shot_rules::{pictures_differ, side_nudges, variant_ready};
 use slint::{ComponentHandle, Model};
+use std::time::Duration;
 use uiprobe::screenshot::Shot;
 
 /// How many tiers the History shot changes (each its own step).
 const HISTORY_EDITS: usize = 3;
-/// The names of the two variants the Variants shot saves.
-const VARIANT_NAMES: [&str; 2] = ["Shorter Crown", "Steeper Pavilion"];
 /// How long the angle sweep may take, in seconds.
 const SWEEP_SECS: u64 = 300;
 
 /// The inspector of the Design place's Tiers tab as a picture.
-fn inspector_shot(sc: &Sc<'_, '_>) -> Result<Shot, String> {
+fn expanded_inspector_shot(sc: &Sc<'_, '_>) -> Result<Shot, String> {
     sc.expand_inspector();
-    let shot = sc.snap_main()?;
-    Ok(rect_of(&sc.view(), "EditorInspector")?.crop(&shot))
+    inspector_shot(sc)
 }
 
 /// `tier_form.png`: the inspector's Tier tab with a crown tier selected.
@@ -32,25 +32,25 @@ fn inspector_shot(sc: &Sc<'_, '_>) -> Result<Shot, String> {
 /// The design does not open, or has no crown tier.
 pub fn tier_form(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    sc.set_view_mode(0);
+    sc.set_view_mode(0)?;
     sc.set_inspector_tab(0);
     sc.select_tier(CROWN_TIER)?;
     pump(500);
-    inspector_shot(sc)
+    expanded_inspector_shot(sc)
 }
 
-/// `concave_tier_form.png`: the Tier tab on the blank form that "+ Add Concave Tier" opens.
+/// `concave_tier_form.png`: the Tier tab on the blank form that "Concave Tier" opens.
 ///
 /// # Errors
 ///
 /// The design does not open.
 pub fn concave_tier_form(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    sc.set_view_mode(0);
+    sc.set_view_mode(0)?;
     let ui = sc.ui();
     ui.global::<EditorModel>().invoke_add_concave_tier();
     pump(800);
-    inspector_shot(sc)
+    expanded_inspector_shot(sc)
 }
 
 /// Nudges the angle of `HISTORY_EDITS` different crown or pavilion tiers, one after the other,
@@ -69,16 +69,8 @@ fn make_history(sc: &Sc<'_, '_>) -> Result<(), String> {
     if positions.len() < HISTORY_EDITS {
         return Err("the design has too few crown and pavilion tiers for a history".to_owned());
     }
-    for position in positions {
-        editor.invoke_nudge_angle(position, 0.5);
-        pump(1200);
-        let solved = Sc::wait(180, || {
-            !editor.get_solve_running() && editor.get_solve_state().as_str() == "solved"
-        });
-        if !solved {
-            return Err("the design did not solve after an angle change".to_owned());
-        }
-    }
+    let nudges: Vec<(i32, f32)> = positions.into_iter().map(|at| (at, 0.5)).collect();
+    sc.nudge_tiers(&nudges)?;
     sc.ctx.app.clear_notice();
     Ok(())
 }
@@ -95,77 +87,121 @@ pub fn history_steps(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     let ui = sc.ui();
     ui.global::<VariantsModel>().set_view(0);
     let history = ui.global::<HistoryModel>();
-    let listed = Sc::wait(30, || history.get_rows().row_count() > HISTORY_EDITS);
-    if !listed {
-        sc.note("the History tab lists fewer steps than changes were made; photographed anyway");
-    }
-    // Each row's picture is drawn in the background; state 0 is "still being drawn".
-    let drawn = Sc::wait(60, || {
+    reach(
+        "a step of the History tab for each change",
+        Duration::from_secs(30),
+        || history.get_rows().row_count() > HISTORY_EDITS,
+    )?;
+    // Each row's picture is drawn in the background; `waiting` is "still being drawn".
+    sc.until_done("the pictures of the History tab", || {
         let version = history.get_thumb_version();
-        history
-            .get_rows()
+        let rows = history.get_rows();
+        let drawn = rows
             .iter()
-            .all(|row| history.invoke_thumbnail(row.position, version).state != 0)
-    });
-    if !drawn {
-        sc.note("not every History picture was drawn in 60 s; photographed anyway");
-    }
+            .filter(|row| !history.invoke_thumbnail(row.position, version).waiting)
+            .count();
+        (
+            drawn == rows.row_count(),
+            format!("{drawn} of {} drawn", rows.row_count()),
+        )
+    })?;
     pump(1500);
-    inspector_shot(sc)
+    expanded_inspector_shot(sc)
 }
 
-/// `history_variants.png`: the History tab's Variants view with two saved variants.
+/// The name and the size of the angle of every row of the tier table.
+fn tier_angles(sc: &Sc<'_, '_>) -> Result<Vec<(String, f32)>, String> {
+    let ui = sc.ui();
+    let tiers = ui.global::<EditorModel>().get_tiers();
+    tiers
+        .iter()
+        .map(|tier| {
+            let name = tier.name.to_string();
+            match tier.angle_full.trim().parse::<f32>() {
+                Ok(angle) => Ok((name, angle.abs())),
+                Err(_) => Err(format!("the angle of {name} cannot be read")),
+            }
+        })
+        .collect()
+}
+
+/// Changes every tier of the side `side` by one tangent ratio, `factor`; returns how many.
+fn tilt_side(sc: &Sc<'_, '_>, side: char, factor: f32) -> Result<usize, String> {
+    let nudges = side_nudges(&tier_angles(sc)?, side, factor)?;
+    sc.nudge_tiers(&nudges)?;
+    Ok(nudges.len())
+}
+
+/// Saves the design as the variant `name` and waits for its row and picture.
+fn save_variant(sc: &Sc<'_, '_>, name: &str) -> Result<(), String> {
+    let ui = sc.ui();
+    let variants = ui.global::<VariantsModel>();
+    variants.invoke_begin_save(-1);
+    pump(150);
+    variants.set_form_name(name.into());
+    variants.invoke_submit_form();
+    let saved = Sc::wait(60, || {
+        let rows: Vec<(String, bool)> = variants
+            .get_rows()
+            .iter()
+            .map(|row| (row.name.to_string(), row.has_picture))
+            .collect();
+        variant_ready(&rows, name)
+    });
+    if !saved {
+        return Err(format!("the variant {name:?} was not saved"));
+    }
+    pump(400);
+    Ok(())
+}
+
+/// The pixels of the picture of the variant `name`.
+fn variant_pixels(sc: &Sc<'_, '_>, name: &str) -> Option<Vec<u8>> {
+    let ui = sc.ui();
+    let rows = ui.global::<VariantsModel>().get_rows();
+    rows.iter()
+        .find(|row| row.name == name)
+        .and_then(|row| row.picture.to_rgba8())
+        .map(|pixels| pixels.as_bytes().to_vec())
+}
+
+/// `history_variants.png`: the History tab's Variants view with two saved variants, a lower
+/// crown and a steeper pavilion.
 ///
 /// # Errors
 ///
-/// The design does not open, or a variant is not saved.
+/// The design does not open or solve, a variant is not saved, Undo does not bring the angles
+/// back, or the two pictures are equal.
 pub fn history_variants(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     sc.set_inspector_tab(4);
     let ui = sc.ui();
-    let variants = ui.global::<VariantsModel>();
-    variants.set_view(1);
+    ui.global::<VariantsModel>().set_view(1);
     pump(300);
-    for (index, name) in VARIANT_NAMES.into_iter().enumerate() {
-        variants.invoke_begin_save(-1);
-        pump(150);
-        variants.set_form_name(name.into());
-        variants.invoke_submit_form();
-        let wanted = index + 1;
-        if !Sc::wait(20, || variants.get_rows().row_count() >= wanted) {
-            return Err(format!("the variant {name:?} was not saved"));
-        }
-        pump(400);
-        if index == 0 {
-            // A change between the two saves, so the variants differ.
-            make_one_change(sc)?;
-            sc.set_inspector_tab(4);
-        }
-    }
-    pump(1000);
-    inspector_shot(sc)
-}
-
-/// One angle change on the first crown or pavilion tier, and the solve after it.
-fn make_one_change(sc: &Sc<'_, '_>) -> Result<(), String> {
-    let ui = sc.ui();
+    let start = tier_angles(sc)?;
+    let changed = tilt_side(sc, 'C', 0.85)?;
+    sc.set_inspector_tab(4);
+    save_variant(sc, "Shorter Crown")?;
     let editor = ui.global::<EditorModel>();
-    let position = editor
-        .get_tiers()
-        .iter()
-        .position(|tier| tier.name.starts_with('P'))
-        .and_then(|position| i32::try_from(position).ok())
-        .ok_or_else(|| "the design has no pavilion tier".to_owned())?;
-    editor.invoke_nudge_angle(position, 0.5);
-    pump(1200);
-    let solved = Sc::wait(180, || {
-        !editor.get_solve_running() && editor.get_solve_state().as_str() == "solved"
-    });
-    if solved {
-        Ok(())
-    } else {
-        Err("the design did not solve after an angle change".to_owned())
+    for _ in 0..changed {
+        if tier_angles(sc)? == start {
+            break;
+        }
+        editor.invoke_undo();
+        sc.solved("an undo")?;
     }
+    if tier_angles(sc)? != start {
+        return Err("Undo did not bring the angles back".to_owned());
+    }
+    tilt_side(sc, 'P', 1.1)?;
+    sc.set_inspector_tab(4);
+    save_variant(sc, "Steeper Pavilion")?;
+    pictures_differ(
+        variant_pixels(sc, "Shorter Crown").as_deref(),
+        variant_pixels(sc, "Steeper Pavilion").as_deref(),
+    )?;
+    pump(1000);
+    expanded_inspector_shot(sc)
 }
 
 /// `cutting_mode.png`: Cutting Mode on the third step of the design.
@@ -175,23 +211,16 @@ fn make_one_change(sc: &Sc<'_, '_>) -> Result<(), String> {
 /// The design does not open, or cutting mode has nothing to step through.
 pub fn cutting_mode(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
+    sc.open_cutting_mode()?;
     let ui = sc.ui();
     let cutting = ui.global::<CuttingModeModel>();
-    cutting.invoke_open_cutting_mode();
-    let ready = Sc::wait(30, || {
-        !cutting.get_busy() && (cutting.get_step_count() > 0 || !cutting.get_error().is_empty())
-    });
-    if !ready || !cutting.get_error().is_empty() {
-        return Err(format!(
-            "cutting mode did not open: {}",
-            cutting.get_error()
-        ));
-    }
     for _ in 0..2 {
+        let before = cutting.get_step_index();
         cutting.invoke_next();
-        pump(700);
+        reach("the next step of cutting mode", Duration::from_secs(30), || {
+            cutting.get_step_index() != before
+        })?;
     }
-    pump(800);
     sc.snap_main()
 }
 
@@ -232,6 +261,6 @@ pub fn angle_sweep(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
         sweep.invoke_select_row(row);
     }
     pump(1000);
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(card_rect(&sc.view(), "SweepDialog")?.crop(&shot))
 }

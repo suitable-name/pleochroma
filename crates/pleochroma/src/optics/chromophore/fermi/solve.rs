@@ -153,9 +153,36 @@ pub fn shares_at(element: &FermiElementData, ef: f64, kt: f64) -> Vec<f64> {
         log_w.push(acc);
     }
     let top = log_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let w: Vec<f64> = log_w.iter().map(|l| (l - top).exp()).collect();
-    let sum: f64 = w.iter().sum();
-    w.into_iter().map(|x| x / sum).collect()
+    for weight in &mut log_w {
+        *weight = (*weight - top).exp();
+    }
+    let sum: f64 = log_w.iter().sum();
+    for weight in &mut log_w {
+        *weight /= sum;
+    }
+    log_w
+}
+
+/// Mean charge by a streaming normalized weighted sum, with no trial allocation.
+fn mean_charge(element: &FermiElementData, ef: f64, kt: f64) -> f64 {
+    let kt = kt.max(1e-6);
+    let mut level_weight = 0.0;
+    let mut maximum = 0.0;
+    let mut sum = 1.0;
+    let mut charge = f64::from(element.charges[0]);
+    for (&level, &state_charge) in element.levels_ev.iter().zip(&element.charges[1..]) {
+        level_weight += (level - ef) / kt;
+        if level_weight > maximum {
+            let scale = (maximum - level_weight).exp();
+            sum *= scale;
+            charge *= scale;
+            maximum = level_weight;
+        }
+        let weight = (level_weight - maximum).exp();
+        sum += weight;
+        charge = weight.mul_add(f64::from(state_charge), charge);
+    }
+    charge / sum
 }
 
 /// Formation energies (eV) of each charge state of a native defect at `ef`.
@@ -186,6 +213,8 @@ struct Model<'a> {
     mu_shift: f64,
     /// Dopant blocks with their density in cm^-3.
     dopants: Vec<(&'a FermiElementData, f64)>,
+    /// Native charge intercepts at zero Fermi energy, including the oxygen shift.
+    native_terms: Vec<(i32, f64, f64)>,
     nc: f64,
     nv: f64,
     /// cm^-3 per ppma of all atoms.
@@ -209,42 +238,93 @@ impl Model<'_> {
     }
 
     /// Net charge density (cm^-3 times e) at `ef`; it falls as `ef` rises.
-    fn charge(&self, ef: f64) -> f64 {
+    fn charge(&self, ef: f64, extra: Option<(&FermiElementData, f64)>) -> f64 {
         let mut q = 0.0;
-        for &(el, n) in &self.dopants {
-            let mean_charge: f64 = shares_at(el, ef, self.kt)
-                .iter()
-                .zip(&el.charges)
-                .map(|(f, &c)| f * f64::from(c))
-                .sum();
-            q = n.mul_add(mean_charge, q);
+        for &(el, density) in self.dopants.iter().chain(extra.iter()) {
+            q = density.mul_add(mean_charge(el, ef, self.kt), q);
         }
-        for states in self.natives(ef) {
-            q += states.iter().map(|&(c, n)| f64::from(c) * n).sum::<f64>();
+        for &(charge, intercept, density) in &self.native_terms {
+            let energy = f64::from(charge).mul_add(ef, intercept);
+            q = (f64::from(charge) * density).mul_add((-energy / self.kt).min(0.0).exp(), q);
         }
         let p = self.nv * (-ef / self.kt).exp();
         let n = self.nc * (-(self.fermi.band_gap_ev - ef) / self.kt).exp();
-        q + p - n
+        let net = q + p - n;
+        observe_charge(ef, net);
+        net
     }
 
     /// The Fermi level where the net charge is zero (held inside the gap).
     fn neutral_ef(&self) -> f64 {
+        self.neutral_with(None)
+    }
+
+    fn neutral_with(&self, extra: Option<(&FermiElementData, f64)>) -> f64 {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let _solve = super::super::solver::cost_tests::SolveScope::enter();
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if super::super::solver::cost_tests::redundant_trial() {
+            self.charge(0.0, extra);
+        }
         let (mut lo, mut hi) = (0.0, self.fermi.band_gap_ev);
-        if self.charge(lo) <= 0.0 {
+        if self.charge(lo, extra) <= 0.0 {
             return lo;
         }
-        if self.charge(hi) >= 0.0 {
+        if self.charge(hi, extra) >= 0.0 {
             return hi;
         }
         for _ in 0..80 {
             let mid = f64::midpoint(lo, hi);
-            if self.charge(mid) > 0.0 {
+            if mid == lo || mid == hi {
+                break;
+            }
+            if self.charge(mid, extra) > 0.0 {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
         f64::midpoint(lo, hi)
+    }
+
+    fn co_dopant_level(&self, co: &FermiElementData, extra_ppma: f64) -> f64 {
+        self.neutral_with(Some((co, self.per_ppma * extra_ppma)))
+    }
+
+    /// The extra co-dopant needed at a target energy. The charge is affine in the
+    /// added concentration at fixed energy, even though its neutrality root moves.
+    fn addition_at(&self, co: &FermiElementData, target: f64, room: f64, lower: bool) -> f64 {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let affine = !super::super::solver::cost_tests::reference();
+        #[cfg(not(all(test, not(target_arch = "wasm32"))))]
+        let affine = true;
+        if affine {
+            let charge = self.charge(target, None);
+            let slope = self.per_ppma * mean_charge(co, target, self.kt);
+            let direct = -charge / slope;
+            if slope.abs() > self.per_ppma * 1e-12 && (0.0..=room).contains(&direct) {
+                let actual = self.co_dopant_level(co, direct);
+                if (actual - target).abs() <= 32.0 * f64::EPSILON * target.abs().max(1.0) {
+                    return direct;
+                }
+            }
+        }
+        // Near a flat term, a gap endpoint, or catastrophic cancellation, retain the
+        // bracketed concentration search with the neutrality solve as its oracle.
+        let (mut lo, mut hi) = (0.0, room);
+        for _ in 0..60 {
+            let mid = f64::midpoint(lo, hi);
+            if mid == lo || mid == hi {
+                break;
+            }
+            let level = self.co_dopant_level(co, mid);
+            if (lower && level <= target) || (!lower && level >= target) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
     }
 
     /// Total native defect amount in ppma at `ef`, per defect.
@@ -255,6 +335,16 @@ impl Model<'_> {
             .collect()
     }
 }
+
+/// Shows every net-charge evaluation to the solver cost probe.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn observe_charge(ef: f64, net: f64) {
+    super::super::solver::cost_tests::count_charge(ef, net);
+}
+
+/// Nothing to observe outside the native tests.
+#[cfg(not(all(test, not(target_arch = "wasm32"))))]
+const fn observe_charge(_ef: f64, _net: f64) {}
 
 /// The ppma of all atoms of `amount` of `element` in its input unit.
 fn to_ppma(host: &HostData, element: &str, amount: f64) -> f64 {
@@ -308,6 +398,17 @@ impl<'a> Ctx<'a> {
                     (c > 0.0).then_some((e, c * self.per_ppma))
                 })
                 .collect(),
+            native_terms: self
+                .fermi
+                .natives
+                .iter()
+                .flat_map(|defect| {
+                    native_energies(defect, 0.0, self.mu_shift)
+                        .into_iter()
+                        .zip(&defect.charges)
+                        .map(move |(intercept, &charge)| (charge, intercept, defect.sites_cm3))
+                })
+                .collect(),
             nc: self.fermi.carriers.nc_300k_cm3 * scale,
             nv: self.fermi.carriers.nv_300k_cm3 * scale,
             per_ppma: self.per_ppma,
@@ -325,6 +426,7 @@ impl<'a> Ctx<'a> {
                 ef >= target
             }
         };
+        let model = self.model(ppma);
         let mut best: Option<Reach> = None;
         for co in self
             .fermi
@@ -333,29 +435,11 @@ impl<'a> Ctx<'a> {
             .filter(|e| e.co_dopant && lowers_ef(e) == want_lower)
         {
             let have = ppma.get(&co.element).copied().unwrap_or(0.0);
-            // One copy of the amounts per co-dopant: a trial only moves this element's amount.
-            let mut trial = ppma.clone();
-            trial.entry(co.element.clone()).or_insert(have);
-            let mut ef_with = |x: f64| {
-                if let Some(amount) = trial.get_mut(&co.element) {
-                    *amount = have + x;
-                }
-                self.model(&trial).neutral_ef()
-            };
             let room = (co.max_ppma - have).max(0.0);
-            if room <= 0.0 || !past(ef_with(room)) {
+            if room <= 0.0 || !past(model.co_dopant_level(co, room)) {
                 continue;
             }
-            let (mut lo, mut hi) = (0.0, room);
-            for _ in 0..60 {
-                let mid = f64::midpoint(lo, hi);
-                if past(ef_with(mid)) {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let total = have + hi;
+            let total = have + model.addition_at(co, target, room, want_lower);
             if best.as_ref().is_none_or(|b| total < b.ppma) {
                 best = Some(Reach {
                     element: co.element.clone(),
@@ -390,6 +474,7 @@ impl Ctx<'_> {
             }
         };
         // The co-dopant, the level it gives, and whether that level is the target.
+        let model = self.model(ppma);
         let mut best: Option<(Reach, f64, bool)> = None;
         for co in self
             .fermi
@@ -402,31 +487,13 @@ impl Ctx<'_> {
             if room <= 0.0 {
                 continue;
             }
-            // One copy of the amounts per co-dopant: a trial only moves this element's amount.
-            let mut trial = ppma.clone();
-            trial.entry(co.element.clone()).or_insert(have);
-            let mut ef_with = |x: f64| {
-                if let Some(amount) = trial.get_mut(&co.element) {
-                    *amount = have + x;
-                }
-                self.model(&trial).neutral_ef()
-            };
-            let at_bound = ef_with(room);
+            let at_bound = model.co_dopant_level(co, room);
             if (at_bound - natural).abs() < 1e-9 {
                 continue;
             }
             let arrives = past(at_bound);
             let (added, level) = if arrives {
-                let (mut lo, mut hi) = (0.0, room);
-                for _ in 0..60 {
-                    let mid = f64::midpoint(lo, hi);
-                    if past(ef_with(mid)) {
-                        hi = mid;
-                    } else {
-                        lo = mid;
-                    }
-                }
-                (hi, target)
+                (model.addition_at(co, target, room, want_lower), target)
             } else {
                 (room, at_bound)
             };
@@ -691,6 +758,9 @@ pub fn co_dopant_towards(
         ef_ev,
     })
 }
+
+#[cfg(test)]
+mod reference_tests;
 
 /// Fermi level of the undoped host grown by `growth` in `atmosphere` (a reference for the UI).
 #[must_use]

@@ -1,110 +1,22 @@
-//! The closed-form uniaxial internal bounce -- o<->e coupled partial reflection and
-//! uniaxial->isotropic exit transmission -- via `uniaxial_fresnel::internal_solve`.
+//! Analytical internal uniaxial transport checks and E-to-Stokes reference conversion.
 
+#[cfg(test)]
 use super::{
     ExactExtra, R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN, R_UNPOL_SELECT_MAX, R_UNPOL_SELECT_MIN,
-    context::{BounceRay, BounceState, ExitEvent, RngDraw, UniaxialBounceContext},
+    context::{BounceRay, BounceState, ExitEvent, UniaxialBounceContext},
     direction_matches, exit_leaves_via_floor,
     exit_split::try_split_exit_channel,
     geometry::snell_sin2_t,
 };
-use crate::optics::{
-    polarization::StokesVector,
-    raytracer::{
-        NUM_CHANNELS,
-        sampling::{FRESNEL_BRANCH_STREAM, discrete_draw},
-        uniaxial_fresnel,
-    },
-};
-use glam::Vec3;
-
-/// The uniaxial-crystal internal bounce -- o<->e coupled partial reflection and
-/// uniaxial->isotropic exit transmission -- via the closed-form
-/// `uniaxial_fresnel::internal_solve`. The internal-bounce analogue of
-/// [`super::uniaxial_entry::apply_uniaxial_entry_bounce`]; reached from
-/// [`super::dispatch::apply_partial_fresnel_bounce`] whenever
-/// `inside_gem && geo.uniaxial_frame.is_some()` (any uniaxial internal event
-/// that is not already hero-forced past critical angle -- that case is
-/// [`super::tir::apply_tir_bounce`]'s own uniaxial branch, reached from a different
-/// call site in `transport::dispatch_bounce`). The shared `apply_partial_reflect_bounce`/
-/// `apply_refract_bounce`/`apply_refract_channel` machinery is reached only by an
-/// isotropic or biaxial material, unaffected by this function.
-///
-/// Unlike the entry case there is only ONE incident polarization state to solve for
-/// (the propagating Stokes vector is always fully linearly polarized along the current
-/// eigenmode's own axis while inside the crystal -- see `apply_tir_bounce`'s own doc
-/// comment for why), so `internal_solve` is called once per channel (not as an (s, p)
-/// pair, unlike `entry_solve_pair`).
-///
-/// # Reflect vs. transmit
-///
-/// `r_branch` is the hero's own Poynting-flux-weighted total reflectance `R_o + R_e`
-/// (mirrors `apply_uniaxial_entry_bounce`'s `r_branch` role: drives the reflect/transmit
-/// coin flip only, never the per-channel deposit, each channel re-evaluating
-/// `internal_solve` at its own wavelength).
-///
-/// # Exit-transmission Stokes construction
-///
-/// The incident state is a coherent, fully-polarized single mode (unlike entry's
-/// general (s, p) input), so the transmitted Stokes vector for a unit incident
-/// amplitude is the standard Jones-vector-to-Stokes identity applied to the
-/// flux-normalized amplitudes `t_s' = t_s * sqrt(flux_ts / flux_inc)`, `t_p' = t_p *
-/// sqrt(flux_tp / flux_inc)` (needed because the isotropic exit side has two output
-/// channels, s and p, with generally different intrinsic flux-per-amplitude, so
-/// combining them into one coherent Stokes vector requires the same normalization
-/// before `Q`/`U`/`V` are meaningful): `i_unit = |t_s'|^2 + |t_p'|^2` is the physical
-/// power transmittance fraction for unit incident amplitude. The incident mode's own
-/// current `stokes[k].i` is then the only scale factor needed: the crystal-internal
-/// invariant above already guarantees `stokes[k]` carries no other information this
-/// event needs.
-///
-/// Returns `(new_k, new_s, new_inside_gem, is_extraordinary_update, exact_p_o)`. The
-/// last element is `Some` only on the reflect branch (o<->e coupling is a
-/// reflection-time event only): the hero channel's own `R_o / (R_o + R_e)`, fed to
-/// `transport::apply_internal_mode_coupling` as its o<->e relabeling probability.
-pub(super) fn apply_uniaxial_internal_bounce(
-    ubctx: &UniaxialBounceContext<'_, '_>,
-    is_extraordinary: bool,
-    ray: BounceRay,
-    rng: RngDraw,
-    state: &mut BounceState<'_>,
-    exit_event: &mut ExitEvent<'_, '_>,
-) -> (Vec3, Vec3, bool, Option<bool>, Option<f32>) {
-    let geo = ubctx.geo;
-    let BounceRay { k_hat, normal } = ray;
-    let RngDraw { rng_seed, bounce } = rng;
-
-    let (hero_solve, p_o_exact) = solve_hero_internal(ubctx, is_extraordinary);
-    let r_branch = hero_solve.r_branch;
-
-    let rng_bounce =
-        (discrete_draw(rng_seed, bounce, FRESNEL_BRANCH_STREAM) as f32) / 4_294_967_295.0;
-
-    if rng_bounce < r_branch {
-        apply_uniaxial_internal_reflect_channels(ubctx, &hero_solve, state);
-        let new_k = k_hat - 2.0 * k_hat.dot(normal) * normal;
-        // The energy direction is the wave normal here. The caller derives the mode's
-        // Poynting direction from `new_k` once the mode re-coupling has settled the label.
-        (new_k, new_k, true, None, Some(p_o_exact))
-    } else {
-        // Exit transmission into isotropic air -- Snell geometry matching
-        // `apply_refract_bounce`'s own non-biaxial branch, using k_hat rather than the
-        // walked-off S. `geo.n2 == 1.0` (air) and `geo.n1 == n_inc_hero` always hold
-        // here (`inside_gem` is true on every path that reaches this function).
-        let eta_dir = geo.n1 / geo.n2;
-        let sin2_t_dir = snell_sin2_t(eta_dir, geo.cos_i).min(1.0);
-        let cos_t_dir = (1.0 - sin2_t_dir).max(0.0).sqrt();
-        let refr_wave_dir =
-            (eta_dir * k_hat + f32::mul_add(eta_dir, geo.cos_i, -cos_t_dir) * normal).normalize();
-        apply_uniaxial_internal_transmit_channels(ubctx, &hero_solve, ray, state, exit_event);
-        (refr_wave_dir, refr_wave_dir, false, None, None)
-    }
-}
+#[cfg(test)]
+use crate::optics::raytracer::NUM_CHANNELS;
+use crate::optics::{polarization::StokesVector, raytracer::uniaxial_fresnel};
 
 /// The hero channel's already-solved [`uniaxial_fresnel::internal_solve`] result, shared
 /// by [`apply_uniaxial_internal_reflect_channels`] and
 /// [`apply_uniaxial_internal_transmit_channels`] so neither re-solves the hero's own
 /// boundary system a second time.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) struct HeroInternalSolve {
     pub(super) hero: usize,
@@ -119,10 +31,7 @@ pub(super) struct HeroInternalSolve {
 /// probability) and the hero's `R_o / (R_o + R_e)`, the o<->e relabeling probability of a
 /// reflection. Also used by the exit-collection path, which solves the same system without
 /// drawing a branch.
-#[expect(
-    clippy::similar_names,
-    reason = "ro_pow/re_pow are the established ordinary/extraordinary reflected-power names"
-)]
+#[cfg(test)]
 pub(super) fn solve_hero_internal(
     ubctx: &UniaxialBounceContext<'_, '_>,
     is_extraordinary: bool,
@@ -131,23 +40,23 @@ pub(super) fn solve_hero_internal(
     let hero = ctx.hero_idx;
     let c_axis = ctx.c_axis;
     let n_inc_hero = geo.n1_ch[hero];
-    let n_o_hero = geo.n_o_ch[hero];
-    let n_e_hero = geo.n_e_ch[hero];
+    let n_ord_hero = geo.n_o_ch[hero];
+    let n_ext_hero = geo.n_e_ch[hero];
 
     let sol_hero = uniaxial_fresnel::internal_solve(
         n_inc_hero,
-        n_o_hero,
-        n_e_hero,
+        n_ord_hero,
+        n_ext_hero,
         c_axis,
         frame,
         !is_extraordinary,
     );
     let flux_inc_hero = sol_hero.flux_inc.max(1e-12);
-    let ro_pow = sol_hero.r_o.norm_sqr() * sol_hero.flux_ro;
-    let re_pow = sol_hero.r_e.norm_sqr() * sol_hero.flux_re;
+    let pow_ord = sol_hero.r_o.norm_sqr() * sol_hero.flux_ro;
+    let pow_ext = sol_hero.r_e.norm_sqr() * sol_hero.flux_re;
     let r_branch =
-        ((ro_pow + re_pow) / flux_inc_hero).clamp(R_UNPOL_SELECT_MIN, R_UNPOL_SELECT_MAX);
-    let p_o_exact = ro_pow / (ro_pow + re_pow).max(1e-12);
+        ((pow_ord + pow_ext) / flux_inc_hero).clamp(R_UNPOL_SELECT_MIN, R_UNPOL_SELECT_MAX);
+    let p_o_exact = pow_ord / (pow_ord + pow_ext).max(1e-12);
     (
         HeroInternalSolve {
             hero,
@@ -160,12 +69,14 @@ pub(super) fn solve_hero_internal(
 }
 
 /// Every channel's [`uniaxial_fresnel::internal_solve`] result at one uniaxial internal event.
+#[cfg(test)]
 pub(super) type InternalChannelSolves =
     [uniaxial_fresnel::InternalPolarizationSolution; NUM_CHANNELS];
 
 /// Solves every channel's internal boundary system once, reusing the hero's solve. A caller that
 /// runs both the exit leaves and the reflect loop on one event (the exit-collection path) shares
 /// the result between them.
+#[cfg(test)]
 pub(super) fn solve_internal_channels(
     ubctx: &UniaxialBounceContext<'_, '_>,
     hero_solve: &HeroInternalSolve,
@@ -200,6 +111,7 @@ pub(super) fn solve_internal_channels(
 /// `internal_solve` result (`solves`, see [`solve_internal_channels`]) and
 /// [`compute_uniaxial_exit_transmission`] the exit branch of
 /// [`apply_uniaxial_internal_transmit_channels`] runs, called with `r_branch = 0`.
+#[cfg(test)]
 pub(super) fn uniaxial_exit_leaf_intensities(
     ubctx: &UniaxialBounceContext<'_, '_>,
     solves: &InternalChannelSolves,
@@ -221,6 +133,7 @@ pub(super) fn uniaxial_exit_leaf_intensities(
 /// same magnitude-only simplification `apply_tir_bounce`'s own uniaxial branch uses
 /// (see its doc comment), just importance-sampling-corrected by `1 / r_branch` since
 /// this reflect event is NOT forced (probability `r_branch`, not 1).
+#[cfg(test)]
 pub(super) fn apply_uniaxial_internal_reflect_channels(
     ubctx: &UniaxialBounceContext<'_, '_>,
     hero_solve: &HeroInternalSolve,
@@ -234,6 +147,7 @@ pub(super) fn apply_uniaxial_internal_reflect_channels(
 ///
 /// A channel past its own critical angle reflects all of its energy, so its `path_pdf` factor is
 /// exactly 1, as in the other reflect paths.
+#[cfg(test)]
 pub(super) fn apply_uniaxial_internal_reflect_solved(
     ubctx: &UniaxialBounceContext<'_, '_>,
     r_branch: f32,
@@ -271,21 +185,17 @@ pub(super) fn apply_uniaxial_internal_reflect_solved(
 ///
 /// Declared `pub` in this private module and re-exported `pub(crate)` by `refraction`, so the
 /// GPU transport check calls this real function.
-#[expect(
-    clippy::similar_names,
-    reason = "ts_n/tp_n are the established s/p polarisation normalised-amplitude names"
-)]
 pub fn compute_uniaxial_exit_transmission(
     sol: uniaxial_fresnel::InternalPolarizationSolution,
     r_branch: f32,
     incident_i: f32,
 ) -> (StokesVector, f32) {
     let flux_inc = sol.flux_inc.max(1e-12);
-    let ts_n = sol.t_s.scale((sol.flux_ts / flux_inc).sqrt());
-    let tp_n = sol.t_p.scale((sol.flux_tp / flux_inc).sqrt());
-    let i_unit = ts_n.norm_sqr() + tp_n.norm_sqr();
-    let q_unit = ts_n.norm_sqr() - tp_n.norm_sqr();
-    let cross = ts_n.mul(tp_n.conj());
+    let perp_n = sol.t_s.scale((sol.flux_ts / flux_inc).sqrt());
+    let par_n = sol.t_p.scale((sol.flux_tp / flux_inc).sqrt());
+    let i_unit = perp_n.norm_sqr() + par_n.norm_sqr();
+    let q_unit = perp_n.norm_sqr() - par_n.norm_sqr();
+    let cross = perp_n.mul(par_n.conj());
     let u_unit = 2.0 * cross.re;
     let v_unit = -2.0 * cross.im;
     let transmitted = StokesVector::new(
@@ -306,10 +216,7 @@ pub fn compute_uniaxial_exit_transmission(
 /// doc comment. `exit.enabled == false` reproduces plain chromatic termination exactly
 /// (channel k's own Snell direction at k's own index, compared against the hero's,
 /// zeroed on mismatch).
-#[expect(
-    clippy::similar_names,
-    reason = "n_o/n_e are the established ordinary/extraordinary index names"
-)]
+#[cfg(test)]
 pub(super) fn apply_uniaxial_internal_transmit_channels(
     ubctx: &UniaxialBounceContext<'_, '_>,
     hero_solve: &HeroInternalSolve,
@@ -380,12 +287,12 @@ pub(super) fn apply_uniaxial_internal_transmit_channels(
         let sol = if k == hero {
             sol_hero
         } else {
-            let n_o_k = geo.n_o_ch[k];
-            let n_e_k = geo.n_e_ch[k];
+            let n_ord_k = geo.n_o_ch[k];
+            let n_ext_k = geo.n_e_ch[k];
             uniaxial_fresnel::internal_solve(
                 n_inc_k,
-                n_o_k,
-                n_e_k,
+                n_ord_k,
+                n_ext_k,
                 c_axis,
                 frame,
                 !is_extraordinary,

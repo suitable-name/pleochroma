@@ -3,23 +3,26 @@ import { Theme } from "../../theme.slint";
 import { PhysicscolorModel } from "../../models/physics_color.slint";
 import { ActionButton } from "../chip_toggle.slint";
 import { TipBox } from "../tip_box.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
 
-// A small color picker: a saturation/value square over the current hue, a hue strip, a hex
-// field and Apply/Cancel. Used by the physics mode's "Pick color..." (the applied color is the
-// solver's target) and by the fantasy mode's "Pick..." -- the caller decides what `applied`
-// does. color maths stays in Slint (`Colors.hsv`, `to-hsv`); only hex text formatting/parsing
-// is Rust (`PhysicscolorModel.format_hex`/`parse_hex`).
+// A small color picker: a saturation and brightness square over the current hue, a hue strip, a
+// hex field and Apply and Cancel. Two places use it: the Physics section's "Pick Color...", where
+// the color is the solver's target, and `LchEditor`, where it sets the tone, saturation and hue.
+// The caller decides what `applied` does. The color maths stays in Slint (`Colors.hsv`,
+// `to-hsv`); only hex text formatting and parsing is Rust
+// (`PhysicscolorModel.format_hex`/`parse_hex`).
 //
 // Keyboard: Tab reaches the square, the strip, the hex field and the buttons. On the square the
 // arrow keys change the saturation (left, right) and the brightness (up, down) by 5 %; on the
 // strip left and right turn the hue by 5 degrees.
 //
-// The gradients of the square and the strip are the colour space itself, not theme colours, so
-// their literals stay (`tests/theme_tokens.rs` lists them as the only colours this file may
+// The gradients of the square and the strip are the color space itself, not theme colors, so
+// their literals stay (`tests/rules/colors.rs` lists them as the only colors this file may
 // hold).
 export component ColorPicker inherits Rectangle {
-    // The color the picker opens on.
-    in property <color> initial: #c0392b;
+    // The color the picker opens on. Every caller passes it.
+    in property <color> initial;
     in property <string> apply_label: "Apply";
     callback applied(color);
     callback cancelled();
@@ -28,10 +31,14 @@ export component ColorPicker inherits Rectangle {
     in-out property <float> sat: 0.8;
     in-out property <float> val: 0.75;
     in-out property <string> hex_text: "";
+    // What the hex field holds: 0 a color, 1 digits so far, 2 not a color. Apply and Enter
+    // act only on 0, so text that does not parse never submits the previous color.
+    property <int> hex_state: 0;
     property <color> current: Colors.hsv(root.hue, root.sat, root.val, 1.0);
 
     function sync_hex() {
         root.hex_text = PhysicscolorModel.format_hex(root.current);
+        root.hex_state = 0;
     }
     function load(c: color) {
         root.hue = c.to-hsv().hue;
@@ -47,6 +54,20 @@ export component ColorPicker inherits Rectangle {
     border-color: Theme.border-dialog;
     height: content.preferred-height;
 
+    // Escape closes the picker alone; every other key goes on.
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+
     content := VerticalLayout {
         padding: 8px;
         spacing: 8px;
@@ -58,12 +79,11 @@ export component ColorPicker inherits Rectangle {
             clip: true;
             background: Colors.hsv(root.hue, 1.0, 1.0, 1.0);
 
-            accessible-role: AccessibleRole.slider;
+            // The square is the group around two sliders, one for each of its values.
+            accessible-role: AccessibleRole.groupbox;
             accessible-label: "Saturation and Brightness";
             accessible-description: "Left and right change the saturation, up and down change the brightness.";
             accessible-value: "saturation " + Math.round(root.sat * 100) + " percent, brightness " + Math.round(root.val * 100) + " percent";
-
-            Tooltip { text: @markdown("Pick how rich (left to right) and how bright (bottom to top) the color is."); }
 
             Rectangle { background: @linear-gradient(90deg, #ffffff 0%, #ffffff00 100%); }
             Rectangle { background: @linear-gradient(180deg, #00000000 0%, #000000 100%); }
@@ -76,6 +96,27 @@ export component ColorPicker inherits Rectangle {
                 border-width: 2px;
                 border-color: #ffffff;
                 background: root.current;
+            }
+            // Transparent, below `sv_touch`, so the pointer still reaches the square.
+            Rectangle {
+                accessible-role: AccessibleRole.slider;
+                accessible-label: "Picker Saturation";
+                accessible-value: "" + Math.round(root.sat * 100);
+                accessible-value-minimum: 0;
+                accessible-value-maximum: 100;
+                accessible-value-step: 5;
+                accessible-action-increment => { root.sat = min(1.0, root.sat + 0.05); root.sync_hex(); }
+                accessible-action-decrement => { root.sat = max(0.0, root.sat - 0.05); root.sync_hex(); }
+            }
+            Rectangle {
+                accessible-role: AccessibleRole.slider;
+                accessible-label: "Picker Brightness";
+                accessible-value: "" + Math.round(root.val * 100);
+                accessible-value-minimum: 0;
+                accessible-value-maximum: 100;
+                accessible-value-step: 5;
+                accessible-action-increment => { root.val = min(1.0, root.val + 0.05); root.sync_hex(); }
+                accessible-action-decrement => { root.val = max(0.0, root.val - 0.05); root.sync_hex(); }
             }
             sv_focus := FocusScope {
                 key-pressed(event) => {
@@ -111,6 +152,7 @@ export component ColorPicker inherits Rectangle {
                     }
                 }
             }
+            Tooltip { TooltipText { text: @markdown("Pick how rich (left to right) and how bright (bottom to top) the color is."); } }
             // The focus ring, drawn over the picture.
             Rectangle {
                 border-radius: 3px;
@@ -134,8 +176,6 @@ export component ColorPicker inherits Rectangle {
             accessible-value-step: 5;
             accessible-action-increment => { root.hue = min(359.9, root.hue + 5.0); root.sync_hex(); }
             accessible-action-decrement => { root.hue = max(0.0, root.hue - 5.0); root.sync_hex(); }
-
-            Tooltip { text: @markdown("Pick the hue: the basic color, from red through green and blue and back to red."); }
 
             Rectangle {
                 x: root.hue / 360.0 * parent.width - 2px;
@@ -173,6 +213,7 @@ export component ColorPicker inherits Rectangle {
                     }
                 }
             }
+            Tooltip { TooltipText { text: @markdown("Pick the hue: the basic color, from red through green and blue and back to red."); } }
             Rectangle {
                 border-radius: 3px;
                 border-width: hue_focus.has-focus ? 2px : 0px;
@@ -200,14 +241,26 @@ export component ColorPicker inherits Rectangle {
                     placeholder-text: "#rrggbb";
                     accessible-label: "Color as Hex Digits";
                     edited(t) => {
-                        root.load(PhysicscolorModel.parse_hex(t, root.current));
+                        root.hex_state = PhysicscolorModel.hex_state(t);
+                        if root.hex_state == 0 {
+                            root.load(PhysicscolorModel.parse_hex(t, root.current));
+                        }
+                        // The typed text stays as typed (a draft is never rewritten).
                         root.hex_text = t;
+                        root.hex_state = PhysicscolorModel.hex_state(t);
+                    }
+                    accepted(t) => {
+                        KeyboardModel.take_enter();
+                        if root.hex_state == 0 {
+                            root.sync_hex();
+                            root.applied(root.current);
+                        }
                     }
                 }
             }
             Rectangle { horizontal-stretch: 1; }
             ActionButton {
-                width: 64px;
+                width: max(64px, self.natural_width);
                 height: 24px;
                 text: "Cancel";
                 hint: "Close the picker without choosing a color.";
@@ -216,18 +269,32 @@ export component ColorPicker inherits Rectangle {
                 clicked => { root.cancelled(); }
             }
             action-button-apply-label := ActionButton {
-                width: 80px;
+                width: max(80px, self.natural_width);
                 height: 24px;
                 text: root.apply_label;
-                hint: "Use the chosen color.";
+                enabled: root.hex_state == 0;
+                hint: root.hex_state == 0 ? "Use the chosen color." : "The hex digits are not a color yet. Type #rrggbb or fix the digits.";
                 fill: Theme.accent-cyan;
                 hover_fill: Theme.accent-cyan-hover;
                 ink: Theme.text-on-accent;
                 edge: Theme.accent-cyan;
                 font_size: 10px;
                 weight: 700;
-                clicked => { root.applied(root.current); }
+                clicked => {
+                    if root.hex_state == 0 {
+                        root.applied(root.current);
+                    }
+                }
             }
         }
+        // The parse feedback next to the field: only text that cannot become a color.
+        if root.hex_state == 2: Text {
+            text: "Not a color. Use #rgb or #rrggbb with the digits 0-9 and a-f.";
+            font-size: 10px;
+            color: Theme.accent-amber;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
     }
 }

@@ -181,8 +181,8 @@ fn a_turned_nee_draw_is_the_unrotated_draw_in_the_world() {
     let mut drawn = 0;
     for (u0, u1) in draws() {
         let (Some(base), Some(world)) = (
-            sample_environment_for_nee(plain, u0, u1),
-            sample_environment_for_nee(turned, u0, u1),
+            sample_environment_for_nee(plain, None, u0, u1),
+            sample_environment_for_nee(turned, None, u0, u1),
         ) else {
             continue;
         };
@@ -190,7 +190,7 @@ fn a_turned_nee_draw_is_the_unrotated_draw_in_the_world() {
         assert_eq!(bits3(world.dir), bits3(rotation.to_world(base.dir)));
         assert_eq!(world.pdf.to_bits(), base.pdf.to_bits());
         assert_eq!(rgb_bits(world.rgb), rgb_bits(base.rgb));
-        let looked_up = environment_nee_pdf(turned, world.dir);
+        let looked_up = environment_nee_pdf(turned, None, world.dir);
         assert!(
             (looked_up - world.pdf).abs() < 1e-3 * world.pdf.max(1.0),
             "u=({u0}, {u1}): the draw's pdf {} against the lookup {looked_up}",

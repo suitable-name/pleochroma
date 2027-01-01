@@ -1,23 +1,23 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../components/theme.slint";
 import { CmChip, CmScheduleRow, CmWheelMark, CmWheelScale, CuttingModeModel } from "../models/cutting_mode_model.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // The pieces of the Cutting Mode screen (`cutting_mode.slint`): the button, the index chips,
 // the index wheel, the crystal axis picture and the schedule list. The pieces know the model
 // they draw (`CuttingModeModel`) only where they call back into it; their data comes in
 // through properties.
 
-// A button for Cutting Mode: 40 px tall, sized from its label. Not a tab stop, on purpose:
-// the screen is driven by its keys (`CuttingModeModel.handle-key`) and swallows Tab so that no
-// shortcut can reach the design underneath. The buttons are the pointer's way to the same
-// actions; the key that does the same is named in `hint`.
+// A button for Cutting Mode: 40 px tall, sized from its label. Tab reaches it, Space and Return
+// press it. The screen has keys of its own for the same actions (`CuttingModeModel.handle-key`);
+// the key that does the same is named in `hint`.
 export component CmButton inherits Rectangle {
     in property <string> text;
     // One plain sentence: what the button does and which key does the same. The tooltip.
     in property <string> hint;
-    // The main action of the row, in the accent colour.
+    // The main action of the row, in the accent color.
     in property <bool> primary: false;
-    // A destructive action, in the danger colours.
+    // A destructive action, in the danger colors.
     in property <bool> danger: false;
     in property <bool> enabled: true;
     in property <length> button-h: 40px;
@@ -25,7 +25,7 @@ export component CmButton inherits Rectangle {
     callback clicked();
 
     property <color> ink: !root.enabled ? Theme.text-disabled
-        : root.primary ? #04121c
+        : root.primary ? Theme.text-on-accent
         : root.danger ? Theme.danger
         : Theme.text-primary;
 
@@ -36,31 +36,24 @@ export component CmButton inherits Rectangle {
     vertical-stretch: 0;
     height: root.button-h;
     border-radius: Theme.radius-md;
-    border-width: 1px;
-    border-color: !root.enabled ? Theme.border-subtle
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover
+        : !root.enabled ? Theme.border-subtle
         : root.primary ? Theme.accent-cyan
         : root.danger ? Theme.danger
         : Theme.border-medium;
     background: !root.enabled ? Theme.bg-input
-        : root.primary ? (touch.has-hover ? #7dd3fc : Theme.accent-cyan)
-        : (touch.has-hover ? Theme.bg-elevated : Theme.bg-card-hover);
+        : root.primary ? (press.has_hover ? Theme.accent-cyan-hover : Theme.accent-cyan)
+        : (press.has_hover ? Theme.bg-elevated : Theme.bg-card-hover);
 
     accessible-role: button;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
         }
-    }
-
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-
-    touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(); }
     }
 
     label := Text {
@@ -73,6 +66,11 @@ export component CmButton inherits Rectangle {
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -115,14 +113,19 @@ export component CmFact inherits VerticalLayout {
     in property <color> ink: Theme.text-primary;
     spacing: 2px;
 
+    // Read the two drawn texts in order. The layout itself has no repeated label.
     Text {
         text: root.label;
+        accessible-role: text;
+        accessible-label: self.text;
         font-size: 11px;
         font-weight: 600;
         color: Theme.text-muted;
     }
     Text {
         text: root.value;
+        accessible-role: text;
+        accessible-label: self.text;
         font-size: 16px;
         color: root.ink;
         wrap: word-wrap;
@@ -155,23 +158,16 @@ export component CmChips inherits Rectangle {
         width: root.chip-w;
         height: root.chip-h;
         border-radius: Theme.radius-md;
-        border-width: chip.ticked ? 2px : 1px;
-        border-color: chip.ticked ? Theme.success : (chip-touch.has-hover ? Theme.accent-cyan : Theme.border-medium);
-        background: chip.ticked ? Theme.accent-emerald.with-alpha(0.18) : (chip-touch.has-hover ? Theme.bg-card-hover : Theme.bg-input);
+        border-width: press.held || chip.ticked ? 2px : 1px;
+        border-color: press.held ? Theme.accent-cyan-hover : (chip.ticked ? Theme.success : (press.has_hover ? Theme.accent-cyan : Theme.border-medium));
+        background: chip.ticked ? Theme.accent-emerald.with-alpha(0.18) : (press.has_hover ? Theme.bg-card-hover : Theme.bg-input);
 
         accessible-role: checkbox;
         accessible-label: "Index " + chip.text;
-        accessible-description: "Tick this index off once you have cut it. Activate again to take the tick back.";
+        accessible-description: press.said;
         accessible-checkable: true;
         accessible-checked: chip.ticked;
         accessible-action-default => { root.toggled(i); }
-
-        Tooltip { text: @markdown("Tick this index off once you have cut it. Click again to take the tick back. Space or D marks the whole step done."); }
-
-        chip-touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.toggled(i); }
-        }
 
         Text {
             text: chip.ticked ? chip.text + " \u{2713}" : chip.text;
@@ -182,6 +178,17 @@ export component CmChips inherits Rectangle {
             vertical-alignment: center;
             width: parent.width;
             height: parent.height;
+        }
+        press := KitPress {
+            hint: "Tick this index off once you have cut it. Press it again to take the tick back. Space or D marks the whole step done.";
+            pressed => { root.toggled(i); }
+            changed held => {
+                if self.held {
+                    CuttingModeModel.held-chip = i;
+                } else if CuttingModeModel.held-chip == i {
+                    CuttingModeModel.held-chip = -1;
+                }
+            }
         }
     }
 }
@@ -310,7 +317,8 @@ export component CmIndexWheel inherits Rectangle {
     }
 }
 
-// The crystal axis in the stone, from above (index 0 at the right) and from the side (table up):
+// The crystal axis in the stone, from above, turned as the crown view (azimuth 0 up, clockwise),
+// and from the side (table up):
 // the first page of Cutting Mode shows it beside the sentence that says how to orient the rough.
 //
 // The strokes are SVG path commands in a 380 x 190 box (`pleochroma_editor::cutting_mode::
@@ -321,23 +329,37 @@ export component CmAxisPicture inherits Rectangle {
     in property <string> description;
     // The stone's outlines in both views and the index 0 mark.
     in property <string> frame;
-    // The crystal axis in both views.
+    // The lines of the crystal axis in both views.
     in property <string> axis;
+    // Its filled dots.
+    in property <string> dots;
     // The two optic axes of a two-axis stone, as dashes; empty for a one-axis stone.
     in property <string> optic;
+    // The number at the index mark and the middle of it, as fractions of the drawing's width and
+    // height.
+    in property <string> index-label;
+    in property <float> index-x;
+    in property <float> index-y;
 
     accessible-role: image;
     accessible-label: "Crystal Axis in the Stone";
     accessible-description: root.description;
 
-    // The box's proportions: 380 wide, 190 high, with the two captions under it (34 px).
-    property <length> picture-w: min(root.width, max(0px, root.height - 34px) * 2);
+    // The box's proportions: 380 wide, 190 high. Above it 4 px, under it the two captions and,
+    // for a two-axis stone, the legend.
+    // One more line under the captions for the legend of a two-axis stone.
+    property <length> legend-h: root.optic != "" ? 18px : 0px;
+    // What the component needs beside the drawing: 4 px above it, 40 px of captions under it,
+    // and the legend's line.
+    out property <length> chrome-h: 44px + root.legend-h;
+    property <length> origin-y: 4px;
+    property <length> picture-w: min(root.width, max(0px, root.height - root.chrome-h) * 2);
     property <length> picture-h: root.picture-w / 2;
     property <length> origin-x: (root.width - root.picture-w) / 2;
 
     Path {
         x: root.origin-x;
-        y: 0px;
+        y: root.origin-y;
         width: root.picture-w;
         height: root.picture-h;
         fit: fill;
@@ -350,7 +372,7 @@ export component CmAxisPicture inherits Rectangle {
     }
     Path {
         x: root.origin-x;
-        y: 0px;
+        y: root.origin-y;
         width: root.picture-w;
         height: root.picture-h;
         fit: fill;
@@ -359,11 +381,23 @@ export component CmAxisPicture inherits Rectangle {
         commands: root.axis;
         stroke: Theme.accent-amber;
         stroke-width: 3px;
+        fill: transparent;
+    }
+    Path {
+        x: root.origin-x;
+        y: root.origin-y;
+        width: root.picture-w;
+        height: root.picture-h;
+        fit: fill;
+        viewbox-width: 380;
+        viewbox-height: 190;
+        commands: root.dots;
         fill: Theme.accent-amber;
+        stroke-width: 0px;
     }
     if root.optic != "": Path {
         x: root.origin-x;
-        y: 0px;
+        y: root.origin-y;
         width: root.picture-w;
         height: root.picture-h;
         fit: fill;
@@ -374,18 +408,28 @@ export component CmAxisPicture inherits Rectangle {
         stroke-width: 1.5px;
         fill: transparent;
     }
+    if root.index-label != "": Text {
+        x: root.origin-x + root.index-x * root.picture-w - self.width / 2;
+        y: root.origin-y + root.index-y * root.picture-h - self.height / 2;
+        text: root.index-label;
+        font-size: 12px;
+        font-weight: 600;
+        color: Theme.text-secondary;
+    }
     if root.optic != "": Text {
-        x: root.origin-x + 4px;
-        y: 2px;
+        x: root.origin-x;
+        y: root.origin-y + root.picture-h + 40px;
+        width: root.picture-w;
+        horizontal-alignment: center;
         text: "Dashed: Optic Axes";
         font-size: 12px;
         color: Theme.accent-cyan;
     }
     Text {
         x: root.origin-x;
-        y: root.picture-h + 2px;
+        y: root.origin-y + root.picture-h + 8px;
         width: root.picture-w / 2;
-        text: "From above (index 0 at the right)";
+        text: "From above, as the crown view";
         font-size: 11px;
         color: Theme.text-muted;
         horizontal-alignment: center;
@@ -393,7 +437,7 @@ export component CmAxisPicture inherits Rectangle {
     }
     Text {
         x: root.origin-x + root.picture-w / 2;
-        y: root.picture-h + 2px;
+        y: root.origin-y + root.picture-h + 8px;
         width: root.picture-w / 2;
         text: "From the side (table up)";
         font-size: 11px;

@@ -88,7 +88,7 @@ impl std::fmt::Display for BlockSentence {
             Block::Girdle => {
                 return write!(
                     f,
-                    "Girdle has no anchor: add a tier with an exact scale value."
+                    "Girdle has no anchor: give a girdle tier a scale value or a girdle thickness."
                 );
             }
         };

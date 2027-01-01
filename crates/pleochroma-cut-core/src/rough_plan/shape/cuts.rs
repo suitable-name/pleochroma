@@ -8,7 +8,7 @@ use glam::DVec3;
 use super::{RoughBase, ShapeError};
 
 /// A face of the base's bounding box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BoxFace {
     /// The top face (+Y).
     Top,
@@ -42,7 +42,7 @@ impl BoxFace {
 }
 
 /// One cut that removes material with a single plane.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RoughCut {
     /// Chamfer the bounding-box edge shared by `faces` (two adjacent faces). `setbacks_mm[i]`
     /// is measured from the edge along `faces[i]`. Block only.

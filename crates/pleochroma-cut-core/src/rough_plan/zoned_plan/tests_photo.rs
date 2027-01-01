@@ -2,10 +2,16 @@
 //! is refused when a blob set is damaged.
 
 use super::{
-    MAX_CACHED_PIXELS, PhotoCodecError, PhotoEncoding, blobs_from_resampled, photo,
+    MAX_CACHED_PIXELS, PhotoBlob, PhotoCodecError, PhotoEncoding, blobs_from_resampled, photo,
     resampled_from_blobs,
 };
 use crate::rough_plan::photometry::{PixelMask, ResampledImage, WorkingGrid, flag};
+
+/// Reads a view from owned blobs.
+fn unpack(blobs: &[PhotoBlob]) -> Result<ResampledImage, PhotoCodecError> {
+    let borrowed: Vec<_> = blobs.iter().map(PhotoBlob::borrowed).collect();
+    resampled_from_blobs(&borrowed)
+}
 
 #[test]
 fn half_floats_round_trip_the_values_a_transmittance_takes() {
@@ -63,7 +69,7 @@ fn small_view() -> ResampledImage {
         origin: [10.25, 20.5],
         scale: 4.0,
     };
-    let mut mask = PixelMask::new(3, 2);
+    let mut mask = PixelMask::new(3, 2).expect("a small mask");
     mask.set(1, 0, flag::SATURATED);
     mask.set(2, 1, flag::OUTSIDE_OUTLINE | flag::EDGE_BAND);
     ResampledImage {
@@ -111,7 +117,7 @@ fn a_view_survives_packing_into_blobs_and_back() {
         Some(PhotoEncoding::F32)
     );
 
-    let back = resampled_from_blobs(&blobs).expect("unpacks");
+    let back = unpack(&blobs).expect("unpacks");
     assert_eq!(back.grid, image.grid);
     assert_eq!(
         back.values, image.values,
@@ -125,24 +131,34 @@ fn a_view_survives_packing_into_blobs_and_back() {
     assert_eq!(back.mask.bits(), image.mask.bits());
 }
 
+/// The transmittance is stored as f32 (half precision would add an unstated rounding
+/// term to the variance), an older half-precision blob is still read, and `Json` is refused as a
+/// sample encoding instead of giving an empty vector.
 #[test]
 fn a_transmittance_stored_in_half_precision_is_still_read() {
+    assert_eq!(
+        photo::encode_samples(&[0.5], PhotoEncoding::Json, "transmittance"),
+        Err(PhotoCodecError::Encoding("transmittance"))
+    );
     let mut image = small_view();
     // A value that half precision cannot hold: only the full-precision blob keeps it.
     image.values[0][0] = 0.1234;
     let blobs = blobs_from_resampled(&image).unwrap();
-    assert_eq!(resampled_from_blobs(&blobs).unwrap().values, image.values);
+    assert_eq!(unpack(&blobs).unwrap().values, image.values);
 
     let mut old = blobs;
     let flat: Vec<f32> = image.values.iter().flatten().copied().collect();
     old[0].encoding = PhotoEncoding::F16;
     old[0].data = photo::encode_samples(&flat, PhotoEncoding::F16, "transmittance").unwrap();
-    let back = resampled_from_blobs(&old).expect("an older view is read");
+    let back = unpack(&old).expect("an older view is read");
     assert_eq!(back.values[1], image.values[1]);
     assert!((back.values[0][0] - 0.1234).abs() <= 0.1234 * 5.0e-4);
     assert_ne!(back.values[0][0], 0.1234);
 }
 
+/// The zero-size grid and `MAX_CACHED_PIXELS`: a blob whose stored width or
+/// height differs from the grid is refused, a zero-size grid is refused on read and on write, and
+/// a grid over the pixel limit is refused before any array is looked at.
 #[test]
 fn a_blob_of_another_size_or_an_empty_grid_is_refused() {
     let blobs = blobs_from_resampled(&small_view()).unwrap();
@@ -150,7 +166,7 @@ fn a_blob_of_another_size_or_an_empty_grid_is_refused() {
     let mut wide = blobs.clone();
     wide[1].width += 1;
     assert_eq!(
-        resampled_from_blobs(&wide),
+        unpack(&wide),
         Err(PhotoCodecError::Dimensions {
             kind: "variance",
             expected: (3, 2),
@@ -161,7 +177,7 @@ fn a_blob_of_another_size_or_an_empty_grid_is_refused() {
     let mut empty = blobs;
     empty[4].data = b"{\"width\":0,\"height\":0,\"origin\":[0,0],\"scale\":1}".to_vec();
     assert!(matches!(
-        resampled_from_blobs(&empty),
+        unpack(&empty),
         Err(PhotoCodecError::Grid(_))
     ));
 
@@ -191,14 +207,14 @@ fn a_damaged_blob_set_is_refused_with_a_reason() {
     let mut missing = blobs.clone();
     missing.retain(|b| b.kind != "mask");
     assert_eq!(
-        resampled_from_blobs(&missing),
+        unpack(&missing),
         Err(PhotoCodecError::Missing("mask"))
     );
 
     let mut short = blobs.clone();
     short[0].data.pop();
     assert!(matches!(
-        resampled_from_blobs(&short),
+        unpack(&short),
         Err(PhotoCodecError::Size {
             kind: "transmittance",
             ..
@@ -208,14 +224,14 @@ fn a_damaged_blob_set_is_refused_with_a_reason() {
     let mut wrong_encoding = blobs.clone();
     wrong_encoding[2].encoding = PhotoEncoding::F32;
     assert_eq!(
-        resampled_from_blobs(&wrong_encoding),
+        unpack(&wrong_encoding),
         Err(PhotoCodecError::Encoding("coverage"))
     );
 
     let mut bad_grid = blobs;
     bad_grid[4].data = b"{\"width\":3}".to_vec();
     assert!(matches!(
-        resampled_from_blobs(&bad_grid),
+        unpack(&bad_grid),
         Err(PhotoCodecError::Grid(_))
     ));
 

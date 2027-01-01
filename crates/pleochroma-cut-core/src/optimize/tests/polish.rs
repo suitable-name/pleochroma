@@ -4,7 +4,52 @@
 //! See the parent module's "Coordinate descent stalls on diagonal ridges" section for why the stage
 //! exists.
 
-use super::super::polish;
+use super::super::polish::{self, PolishResult};
+use pleochroma::cast::f64_to_f32;
+use std::cell::RefCell;
+
+/// A [`PolishResult`] with the best point the simplex scored.
+///
+/// The run does not return its best point (production keeps the states it adopts through its
+/// own scoring closure), so the tests read it the same way: a probe on the closure records the
+/// lowest score any scored point had, the start's own included.
+struct Probed {
+    result: PolishResult,
+    point: Vec<f64>,
+    score: f32,
+}
+
+fn run_probed(
+    start: &[f64],
+    start_score: f32,
+    (start_step, max_evaluations, min_spread): (f64, usize, f64),
+    is_cancelled: &dyn Fn() -> bool,
+    f: impl Fn(&[f64]) -> f32,
+) -> Probed {
+    let best = RefCell::new((start.to_vec(), start_score));
+    let result = polish::run_polish(
+        start,
+        start_score,
+        start_step,
+        max_evaluations,
+        min_spread,
+        is_cancelled,
+        |point| {
+            let score = f(point);
+            let mut best = best.borrow_mut();
+            if score < best.1 {
+                *best = (point.to_vec(), score);
+            }
+            score
+        },
+    );
+    let (point, score) = best.into_inner();
+    Probed {
+        result,
+        point,
+        score,
+    }
+}
 
 /// The Nelder-Mead polish stage closes most of the gap on a diagonal ridge that a
 /// coordinate search stalls on.
@@ -14,13 +59,10 @@ use super::super::polish;
 /// along the valley. `(0.0, 6.0)` stands in for such a stalled point: not optimal, and not on
 /// the ridge line either.
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the optimizer scores in f32; the synthetic objective is small and well inside f32 range"
-)]
 fn polish_stage_closes_most_of_the_gap_on_a_diagonal_ridge_from_a_stalled_point() {
     let c = 10.0;
-    let f = |p: &[f64]| 0.01f64.mul_add((p[0] + p[1] - c).powi(2), (p[0] - p[1]).powi(2)) as f32;
+    let f =
+        |p: &[f64]| f64_to_f32(0.01f64.mul_add((p[0] + p[1] - c).powi(2), (p[0] - p[1]).powi(2)));
     let start = [0.0, 6.0];
     let start_score = f(&start);
 
@@ -30,7 +72,7 @@ fn polish_stage_closes_most_of_the_gap_on_a_diagonal_ridge_from_a_stalled_point(
         "fixture must actually be far from optimal, got {start_score}"
     );
 
-    let result = polish::run_polish(&start, start_score, 0.5, 300, 1e-6, &|| false, f);
+    let result = run_probed(&start, start_score, (0.5, 300, 1e-6), &|| false, f);
 
     assert!(
         result.score < start_score / 10.0,
@@ -51,15 +93,12 @@ fn polish_stage_closes_most_of_the_gap_on_a_diagonal_ridge_from_a_stalled_point(
 }
 
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the optimizer scores in f32; the synthetic objective is small and well inside f32 range"
-)]
 fn polish_stage_is_deterministic_for_identical_inputs() {
     let c = 10.0;
-    let f = |p: &[f64]| 0.01f64.mul_add((p[0] + p[1] - c).powi(2), (p[0] - p[1]).powi(2)) as f32;
+    let f =
+        |p: &[f64]| f64_to_f32(0.01f64.mul_add((p[0] + p[1] - c).powi(2), (p[0] - p[1]).powi(2)));
     let start = [0.0, 6.0];
-    let run = || polish::run_polish(&start, f(&start), 0.5, 100, 1e-6, &|| false, f);
+    let run = || run_probed(&start, f(&start), (0.5, 100, 1e-6), &|| false, f);
     let a = run();
     let b = run();
     assert_eq!(a.point, b.point);
@@ -68,19 +107,15 @@ fn polish_stage_is_deterministic_for_identical_inputs() {
         b.score.to_bits(),
         "the same inputs give the same score bit for bit"
     );
-    assert_eq!(a.evaluations, b.evaluations);
-    assert_eq!(a.cancelled, b.cancelled);
+    assert_eq!(a.result.evaluations, b.result.evaluations);
+    assert_eq!(a.result.cancelled, b.result.cancelled);
 }
 
 /// `is_cancelled` is polled at the top of the main loop, so a run cancelled from the start
 /// evaluates only the initial simplex, one point per dimension.
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the optimizer scores in f32; the synthetic objective is small and well inside f32 range"
-)]
 fn polish_stage_stops_when_cancelled() {
-    let f = |p: &[f64]| p[1].mul_add(p[1], p[0] * p[0]) as f32;
+    let f = |p: &[f64]| f64_to_f32(p[1].mul_add(p[1], p[0] * p[0]));
     let start = [10.0, 10.0];
     let result = polish::run_polish(&start, f(&start), 1.0, 1000, 1e-9, &|| true, f);
     assert!(result.cancelled);
@@ -104,18 +139,18 @@ fn polish_stage_never_evaluates_more_often_than_its_cap() {
                 f32::INFINITY
             }
         };
-        let result = polish::run_polish(&start, 0.0, 0.5, cap, 1e-6, &|| false, f);
+        let probed = run_probed(&start, 0.0, (0.5, cap, 1e-6), &|| false, f);
         assert!(
             calls.get() <= cap,
             "{} calls against a cap of {cap}",
             calls.get()
         );
-        assert_eq!(result.evaluations, calls.get());
+        assert_eq!(probed.result.evaluations, calls.get());
         assert_eq!(
-            result.point, start,
+            probed.point, start,
             "nothing but the start is ever accepted"
         );
-        assert_eq!(result.score, 0.0);
+        assert_eq!(probed.score, 0.0);
     }
 }
 
@@ -123,28 +158,27 @@ fn polish_stage_never_evaluates_more_often_than_its_cap() {
 /// |b| <= 5` box, scored `f32::INFINITY` -- exactly how
 /// `candidate::build_free_angle_candidate` treats an out-of-bounds simplex point,
 /// never clamping it back in) must never end up as `run_polish`'s own reported
-/// result, even when the unconstrained minimum lies outside that box.
+/// result, even when the unconstrained minimum lies outside that box. The best point the
+/// probe saw is inside the box, scores finitely, and is better than the start: the run moved
+/// toward the box's corner nearest the minimum instead of settling on a rejected point.
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the optimizer scores in f32; the synthetic objective is small and well inside f32 range"
-)]
 fn polish_stage_never_returns_a_point_the_evaluator_rejected() {
     let f = |p: &[f64]| {
         if p[0].abs() > 5.0 || p[1].abs() > 5.0 {
             f32::INFINITY
         } else {
-            (p[1] - 10.0).mul_add(p[1] - 10.0, (p[0] - 10.0).powi(2)) as f32
+            f64_to_f32((p[1] - 10.0).mul_add(p[1] - 10.0, (p[0] - 10.0).powi(2)))
         }
     };
     let start = [0.0, 0.0];
-    let result = polish::run_polish(&start, f(&start), 1.0, 200, 1e-6, &|| false, f);
+    let probed = run_probed(&start, f(&start), (1.0, 200, 1e-6), &|| false, f);
     assert!(
-        result.score.is_finite(),
-        "polish must never settle on a rejected (infinite-score) point"
+        probed.score.is_finite() && probed.point.iter().all(|value| value.abs() <= 5.0),
+        "polish must never settle on a rejected (infinite-score) point: {:?}",
+        probed.point
     );
     assert!(
-        result.score <= f(&start),
-        "polish must not regress on its own starting point"
+        probed.score < f(&start),
+        "polish must improve on its own starting point where it can"
     );
 }

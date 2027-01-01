@@ -1,37 +1,43 @@
 //! Explicit backend constructors for [`BurnTrainer`].
 //!
-//! CUDA is an opt-in native CubeCL backend. The default features and the WGPU/CPU constructors do
+//! CUDA is an opt-in native `CubeCL` backend. The default features and the WGPU/CPU constructors do
 //! not depend on CUDA availability.
 
 use burn::{prelude::*, tensor::TensorData};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::{
-    PpoConfig, TrainError,
-    burn_model::{BurnSetAttention, host_vec},
-    burn_ppo::{BurnTrainer, MAX_TIERS_LIMIT, ModelShape},
-};
+use super::{BurnTrainer, ModelShape, PpoConfig, TrainError, burn_model::host_vec};
 
 impl BurnTrainer {
     /// Create a trainer targeting the GPU through WebGPU / Vulkan / DX12.
     ///
     /// # Errors
     ///
-    /// [`TrainError::DeviceUnavailable`] when no usable adapter exists (checked with a one-element
-    /// tensor operation); there is no silent fallback. Use [`Self::new_auto`] to opt into one.
+    /// [`TrainError::DeviceUnavailable`] when no usable adapter exists or backend initialization
+    /// fails. Use [`Self::new_auto`] to permit CPU fallback.
     pub fn new_gpu(shape: ModelShape, config: PpoConfig) -> Result<Self, TrainError> {
-        let attempt = catch_unwind(AssertUnwindSafe(|| {
-            let device = Device::wgpu(burn::tensor::DeviceKind::default());
-            probe_device(&device).map(|()| device)
-        }));
-        match attempt {
-            Ok(Ok(device)) => Self::new(shape, config, device),
-            Ok(Err(e)) => Err(e),
-            Err(payload) => Err(TrainError::DeviceUnavailable(panic_message(
-                &payload,
-                "panic while initialising the GPU backend",
-            ))),
-        }
+        Self::with_wgpu(
+            shape,
+            config,
+            || Device::wgpu(burn::tensor::DeviceKind::default()),
+            probe_device,
+            initialize_wgpu_trainer,
+        )
+    }
+
+    fn with_wgpu(
+        shape: ModelShape,
+        config: PpoConfig,
+        select: impl FnOnce() -> Device,
+        probe: impl FnOnce(&Device) -> Result<(), TrainError>,
+        initialize: impl FnOnce(ModelShape, PpoConfig, &Device) -> Result<Self, TrainError>,
+    ) -> Result<Self, TrainError> {
+        shape.validate(&config)?;
+        let device = wgpu_phase("adapter selection", || Ok(select()))?;
+        wgpu_phase("tensor probe", || probe(&device))?;
+        wgpu_phase("model initialization", || {
+            initialize(shape, config, &device)
+        })
     }
 
     /// Create a trainer targeting CPU SIMD (Flex).
@@ -55,7 +61,16 @@ impl BurnTrainer {
         shape: ModelShape,
         config: PpoConfig,
     ) -> Result<(Self, Option<TrainError>), TrainError> {
-        match Self::new_gpu(shape, config.clone()) {
+        Self::with_auto(shape, config, Self::new_gpu)
+    }
+
+    fn with_auto(
+        shape: ModelShape,
+        config: PpoConfig,
+        build_gpu: impl FnOnce(ModelShape, PpoConfig) -> Result<Self, TrainError>,
+    ) -> Result<(Self, Option<TrainError>), TrainError> {
+        shape.validate(&config)?;
+        match build_gpu(shape, config.clone()) {
             Ok(t) => Ok((t, None)),
             Err(gpu_err @ TrainError::DeviceUnavailable(_)) => {
                 Self::new_cpu(shape, config).map(|t| (t, Some(gpu_err)))
@@ -77,7 +92,7 @@ impl BurnTrainer {
     /// [`TrainError::DeviceUnavailable`] when the CUDA feature is absent, the device probe fails,
     /// CUDA trainer initialization fails, or backend initialization panics.
     pub fn new_cuda(shape: ModelShape, config: PpoConfig) -> Result<Self, TrainError> {
-        validate_cuda_inputs(shape, &config)?;
+        shape.validate(&config)?;
 
         #[cfg(not(feature = "cuda"))]
         {
@@ -106,17 +121,53 @@ impl BurnTrainer {
     }
 }
 
-/// Validate all user-controlled settings before touching a native backend. That keeps invalid
-/// model/configuration errors distinguishable from missing hardware and runtime initialization.
-fn validate_cuda_inputs(shape: ModelShape, config: &PpoConfig) -> Result<(), TrainError> {
-    config.validate()?;
-    if shape.max_tiers == 0 || shape.max_tiers > MAX_TIERS_LIMIT {
-        return Err(TrainError::InvalidConfig(format!(
-            "max_tiers must be 1..={MAX_TIERS_LIMIT} (got {})",
-            shape.max_tiers
-        )));
+fn wgpu_phase<T>(
+    phase: &str,
+    run: impl FnOnce() -> Result<T, TrainError>,
+) -> Result<T, TrainError> {
+    match catch_unwind(AssertUnwindSafe(run)) {
+        Ok(Err(TrainError::Tensor(cause) | TrainError::DeviceUnavailable(cause))) => Err(
+            TrainError::DeviceUnavailable(format!("WGPU {phase}: {cause}")),
+        ),
+        Ok(result) => result,
+        Err(payload) => Err(TrainError::DeviceUnavailable(format!(
+            "WGPU {phase}: {}",
+            panic_message(&payload, "unknown backend panic")
+        ))),
     }
-    BurnSetAttention::check_dims(shape.d_tier, shape.d_global, shape.d_model, shape.num_heads)
+}
+
+fn initialize_wgpu_trainer(
+    shape: ModelShape,
+    config: PpoConfig,
+    device: &Device,
+) -> Result<BurnTrainer, TrainError> {
+    let trainer = BurnTrainer::new(shape, config, device.clone())?;
+    let model = trainer.rollout_model();
+    let output = model.forward(
+        Tensor::zeros([1, 1, shape.d_tier], device),
+        Tensor::zeros([1, shape.d_global], device),
+        Tensor::ones([1, 1], device),
+    );
+    // Reading each head forces the submitted forward and its lazy parameter initializers to run.
+    let values = Tensor::cat(
+        vec![
+            output.mean.reshape([1]),
+            output.log_std.reshape([1]),
+            output.value.reshape([1]),
+            output.sensitivities.reshape([crate::env::N_COMPONENTS]),
+            output.gain.reshape([1]),
+        ],
+        0,
+    );
+    let values = host_vec(values)?;
+    if values.len() != 4 + crate::env::N_COMPONENTS || !values.iter().all(|value| value.is_finite())
+    {
+        return Err(TrainError::DeviceUnavailable(
+            "initial forward returned non-finite model outputs".into(),
+        ));
+    }
+    Ok(trainer)
 }
 
 /// A native probe failure is a device-availability problem even if Burn reports it as a generic
@@ -190,4 +241,91 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>, fallback: &str) -> Str
                 .map(|value| (*value).to_owned())
         })
         .unwrap_or_else(|| fallback.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::{GLOBAL_DIM, TIER_DIM};
+
+    fn shape() -> ModelShape {
+        ModelShape {
+            d_tier: TIER_DIM,
+            d_global: GLOBAL_DIM,
+            d_model: 8,
+            num_heads: 2,
+            num_layers: 1,
+            max_tiers: 2,
+        }
+    }
+
+    #[test]
+    fn auto_falls_back_only_for_wgpu_failures_at_each_initialization_phase() {
+        for failure in ["adapter", "readback", "initialization"] {
+            let build = |shape, config| {
+                BurnTrainer::with_wgpu(
+                    shape,
+                    config,
+                    || {
+                        assert_ne!(failure, "adapter", "adapter unavailable");
+                        Device::flex()
+                    },
+                    |device| {
+                        if failure == "readback" {
+                            Err(TrainError::Tensor("bad probe readback".into()))
+                        } else {
+                            probe_device(device)
+                        }
+                    },
+                    |shape, config, device| {
+                        assert_ne!(failure, "initialization", "initialization panicked");
+                        initialize_wgpu_trainer(shape, config, device)
+                    },
+                )
+            };
+            let result = build(shape(), PpoConfig::default());
+            assert!(matches!(result, Err(TrainError::DeviceUnavailable(_))));
+            let (trainer, warning) =
+                BurnTrainer::with_auto(shape(), PpoConfig::default(), build).unwrap();
+            assert!(warning.unwrap().to_string().contains(failure));
+            let (state, counts) = (vec![vec![0.0; GLOBAL_DIM + TIER_DIM]], [1]);
+            assert!(
+                trainer
+                    .rollout_model()
+                    .forward_host(&state, &counts)
+                    .unwrap()
+                    .values[0]
+                    .is_finite()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_model_shape_and_programming_errors_are_refused() {
+        let invalid = ModelShape {
+            d_model: 0,
+            ..shape()
+        };
+        let build = |_, _| panic!("should validate before touching a GPU");
+        assert!(matches!(
+            BurnTrainer::with_auto(invalid, PpoConfig::default(), build),
+            Err(TrainError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            BurnTrainer::with_wgpu(
+                invalid,
+                PpoConfig::default(),
+                || panic!("invalid shape reached WGPU"),
+                probe_device,
+                initialize_wgpu_trainer
+            ),
+            Err(TrainError::InvalidConfig(_))
+        ));
+        let internal_error =
+            || Err::<(), _>(TrainError::ShapeMismatch("unexpected model error".into()));
+        assert!(matches!(
+            wgpu_phase("model initialization", internal_error),
+            Err(TrainError::ShapeMismatch(_))
+        ));
+    }
 }

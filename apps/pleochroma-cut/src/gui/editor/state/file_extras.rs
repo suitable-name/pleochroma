@@ -3,8 +3,12 @@
 //! unknown keys) and the byte-exact `[[attachments]]`.
 
 use super::design_identity::{fresh_design_uuid, resolve_design_uuid, resolve_file_design_uuid};
-use pleochroma_cut_core::native::{AttachmentBlob, DesignMetadata, RiRangeChoice};
-use std::path::Path;
+use pleochroma_cut_core::{
+    Design,
+    native::{AttachmentBlob, CompatColorMemo, DesignMetadata, RiRangeChoice},
+};
+use pleochroma_editor::embedded_material::EmbeddedMaterial;
+use std::{path::Path, sync::Arc};
 
 /// The `[meta]` table and attachments the open design came with.
 ///
@@ -22,13 +26,20 @@ pub(in crate::gui) struct DesignFileExtras {
     /// through `EditorState::file_extras_for_write`. Read it from the design, not from here.
     pub(in crate::gui::editor) metadata: DesignMetadata,
     /// The design file's attachments as loaded, in file order.
-    pub(in crate::gui::editor) attachments: Vec<AttachmentBlob>,
+    pub(in crate::gui::editor) attachments: Arc<Vec<AttachmentBlob>>,
+    /// The private material identities of the open document: the file's own, and those a
+    /// stored design opened into it (a variant) brought, with their original optics and
+    /// patterns. The design selects at most one.
+    embedded_materials: Vec<EmbeddedMaterial>,
     /// The range the file itself states, as `(low, high)`: what "From File" offers.
     ///
     /// Read from the metadata when the extras are built, so it is what the file said when it was
     /// opened (a `.psdd` `[meta]`, or a `.gcs` `ri_min` / `ri_max` carried in by the importer) or
     /// what the last Save wrote. Choosing Off or Estimate afterwards does not lose it.
     pub(in crate::gui::editor) file_ri_range: Option<(f64, Option<f64>)>,
+    /// The legacy color triple of the open document's color variant, solved once for every
+    /// Save and autosave of it; the clones the save workers take share it.
+    pub(in crate::gui::editor) compat_color: CompatColorMemo,
 }
 
 impl DesignFileExtras {
@@ -39,13 +50,70 @@ impl DesignFileExtras {
     ) -> Self {
         let file_ri_range = match metadata.ri_range_choice() {
             RiRangeChoice::Designer { low, high } => Some((low, high)),
-            RiRangeChoice::Off | RiRangeChoice::Estimate => None,
+            // Off, Estimate and any choice a newer format crate adds: the file states no range.
+            _ => None,
         };
         Self {
             metadata,
-            attachments,
+            attachments: Arc::new(attachments),
+            embedded_materials: Vec::new(),
             file_ri_range,
+            compat_color: CompatColorMemo::default(),
         }
+    }
+
+    pub(in crate::gui::editor) fn with_embedded_material(
+        mut self,
+        material: Option<EmbeddedMaterial>,
+    ) -> Self {
+        self.embedded_materials = material.into_iter().collect();
+        self
+    }
+
+    /// Keeps one more private material beside those the document already holds.
+    pub(in crate::gui::editor) fn add_embedded_material(&mut self, material: EmbeddedMaterial) {
+        self.embedded_materials.push(material);
+    }
+
+    /// Every private material of the document.
+    pub(in crate::gui::editor) fn embedded_materials(&self) -> &[EmbeddedMaterial] {
+        &self.embedded_materials
+    }
+
+    pub(in crate::gui::editor) fn embedded_material_mut(
+        &mut self,
+        selection_name: &str,
+    ) -> Option<&mut EmbeddedMaterial> {
+        self.embedded_materials
+            .iter_mut()
+            .find(|material| material.selection_name == selection_name)
+    }
+
+    pub(in crate::gui::editor) fn embedded_material_for(
+        &self,
+        design: &Design,
+    ) -> Option<&EmbeddedMaterial> {
+        self.embedded_materials
+            .iter()
+            .find(|material| material.is_selected_by(design))
+    }
+
+    pub(in crate::gui::editor) fn restore_native_material_name(&self, design: &mut Design) {
+        if let Some(material) = self.embedded_material_for(design) {
+            material.restore_native_name(design);
+        }
+    }
+
+    pub(in crate::gui::editor) fn with_prepared_data(
+        mut self,
+        metadata: DesignMetadata,
+        attachments: Arc<Vec<AttachmentBlob>>,
+    ) -> Self {
+        let mut prepared = Self::new(metadata, Vec::new());
+        prepared.attachments = attachments;
+        prepared.embedded_materials = std::mem::take(&mut self.embedded_materials);
+        prepared.compat_color = std::mem::take(&mut self.compat_color);
+        prepared
     }
 
     /// These extras with the design's UUID (`[meta].id`) settled: the one the file

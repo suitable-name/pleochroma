@@ -1,0 +1,11 @@
+import { RoughPill } from "../components/rough_planner/fields.slint";
+
+export component ColourReloadPill inherits RoughPill {
+    in property <bool> busy;
+    in property <string> busy_reason;
+
+    text: "Reload Stored Color";
+    hint: "Load what the saved plan holds now. It replaces the photos, zones and fit shown here.";
+    enabled: !root.busy;
+    reason: root.busy_reason;
+}

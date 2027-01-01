@@ -7,7 +7,8 @@ authors = { workspace = true }
 description = "Pleochroma for Android phones and tablets: the touch-first Slint UI over pleochroma-mobile-core, the JNI platform services (files, share, print, clipboard, keep-awake, thermal) and a desktop preview build of the same UI."
 license = { workspace = true }
 repository = { workspace = true }
-publish = { workspace = true }
+# Not on crates.io: the app ships through Google Play, and no other package depends on it.
+publish = false
 
 # `cdylib` is the `libpleochroma_mobile_android.so` the NativeActivity loads
 # (`android.app.lib_name` in the manifest); `rlib` lets the desktop preview binary and
@@ -22,7 +23,7 @@ required-features = ["desktop-preview"]
 
 [features]
 # Enables Optimize and Retarget in release builds (debug builds always have them). On by
-# default since 2026-10-19: the shared preservation regressions pass (owner's run 5).
+# default because the shared preservation regressions pass.
 validated-design-search = []
 default = ["device-gpu", "validated-design-search"]
 device-gpu = ["pleochroma-mobile-core/device-gpu"]
@@ -44,6 +45,9 @@ pleochroma-cut-core = { workspace = true }
 pleochroma-editor = { workspace = true }
 pleochroma-formats = { workspace = true }
 pleochroma-solid = { workspace = true }
+# The license text of the font (Noto Sans) for the Licenses page; the font asks that it travels
+# with every copy of the app.
+pleochroma-text = { workspace = true }
 slint = { workspace = true, features = ["std", "compat-1-18"] }
 tracing = { workspace = true }
 # Desktop preview only: the file pickers behind `platform_desktop`, the PNG writer behind
@@ -88,6 +92,16 @@ log = { workspace = true }
 log-panics = { workspace = true }
 # The logcat writer of `platform_android::logging`.
 tracing-subscriber = { workspace = true }
+
+# `EditorSession::from_template` for the tests' fixed designs.
+[dev-dependencies]
+pleochroma-editor = { workspace = true, features = ["test-fixtures"] }
+# `analysis::fixtures`, which answers a request with a result written by hand.
+pleochroma-mobile-core = { workspace = true, features = ["test-fixtures"] }
+# Read-only snapshots of an installed library for screenshot tests.
+pleochroma-vault = { workspace = true, features = ["test-designs"] }
+# The source-tree rules that `tests/rules.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
 
 [build-dependencies]
 slint-build = { workspace = true }

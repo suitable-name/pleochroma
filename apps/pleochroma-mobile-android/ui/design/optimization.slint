@@ -31,6 +31,7 @@ export global OptimizeModel {
     in-out property <string> yield-weight: "0";
     in-out property <string> tone: "0";
     in-out property <[OptimizeRange]> ranges;
+    in property <string> ranges-note;
     in property <bool> running: false;
     in property <string> status;
     in property <[string]> results;
@@ -132,15 +133,18 @@ export component OptimizeScreen inherits Rectangle {
                     Card {
                         VerticalLayout {
                             spacing: Theme.space-md;
-                            Field { label: "Custom Windowing Weight"; input-type: InputType.decimal; value <=> OptimizeModel.window-weight; }
-                            Field { label: "Custom Extinction Weight"; input-type: InputType.decimal; value <=> OptimizeModel.extinction-weight; }
-                            Field { label: "Custom Tilt Brilliance Weight"; input-type: InputType.decimal; value <=> OptimizeModel.tilt-weight; }
-                            Field { label: "Custom Yield Weight"; input-type: InputType.decimal; value <=> OptimizeModel.yield-weight; }
+                            Field { label: "Custom Windowing Weight"; value <=> OptimizeModel.window-weight; }
+                            Field { label: "Custom Extinction Weight"; value <=> OptimizeModel.extinction-weight; }
+                            Field { label: "Custom Tilt Brilliance Weight"; value <=> OptimizeModel.tilt-weight; }
+                            Field { label: "Custom Yield Weight"; value <=> OptimizeModel.yield-weight; }
                             Field { label: "Custom Tone (−3 to +3)"; value <=> OptimizeModel.tone; }
                         }
                     }
                     GroupHeader { text: "ANGLE RANGES"; }
-                    Pad { Text { text: "Angle magnitudes (degrees). Relation followers stay locked."; color: Theme.text-secondary; wrap: word-wrap; } }
+                    Pad {
+                        Text { text: "Angle magnitudes (degrees). Relation followers stay locked."; color: Theme.text-secondary; wrap: word-wrap; }
+                        if OptimizeModel.ranges-note != "": Text { text: OptimizeModel.ranges-note; color: Theme.text-secondary; wrap: word-wrap; }
+                    }
                     Card {
                         VerticalLayout {
                             spacing: Theme.space-md;
@@ -149,8 +153,8 @@ export component OptimizeScreen inherits Rectangle {
                                 Text { text: row.name + (row.locked ? " · relation follower" : ""); color: Theme.on-surface; wrap: word-wrap; }
                                 HorizontalLayout {
                                     spacing: Theme.space-sm;
-                                    TextField { compact: true; label: row.name + " minimum"; input-type: InputType.decimal; text <=> row.minimum; enabled: !row.locked; }
-                                    TextField { compact: true; label: row.name + " maximum"; input-type: InputType.decimal; text <=> row.maximum; enabled: !row.locked; }
+                                    TextField { compact: true; label: row.name + " minimum"; text <=> row.minimum; enabled: !row.locked; }
+                                    TextField { compact: true; label: row.name + " maximum"; text <=> row.maximum; enabled: !row.locked; }
                                 }
                             }
                         }

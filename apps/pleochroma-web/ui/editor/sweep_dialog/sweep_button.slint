@@ -1,0 +1,73 @@
+// A push button of the Angle Sweep dialog: a label, filled when it is the dialog's main
+// action. Like every hand-drawn button it takes Tab, Space and Enter, shows a focus ring,
+// has a tooltip and tells a screen reader its name and what it does. The desktop's
+// `sweep_dialog/sweep_button.slint` without the icons (the page draws no icon set).
+import { Theme } from "../../components/theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+export component SweepButton inherits Rectangle {
+    in property <string> text;
+    // One plain sentence: what the button does, or why it cannot be pressed now. Shown as
+    // the tooltip and read after the label.
+    in property <string> hint;
+    // The main action of the row: filled with the accent color.
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    min-width: button_row.preferred-width;
+    border-radius: Theme.radius-sm;
+    border-width: button_focus.has-focus ? 2px : (root.primary ? 0px : 1px);
+    // The ring is dark on the bright accent fill and light on the plain one, so it shows on both.
+    border-color: button_focus.has-focus
+        ? (root.primary ? Theme.text-on-accent : Theme.accent-cyan-hover)
+        : Theme.border-dialog;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.primary
+        ? (button_touch.has-hover && root.enabled ? Theme.accent-cyan-hover : Theme.accent-cyan)
+        : (button_touch.has-hover && root.enabled ? Theme.surface-raised : Theme.surface-sunken);
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-description: root.hint;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    };
+
+    button_focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    button_touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+
+    button_row := HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 700;
+            color: root.primary ? Theme.text-on-accent : Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+}

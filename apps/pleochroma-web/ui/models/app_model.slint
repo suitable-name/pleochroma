@@ -10,7 +10,7 @@ export struct TemplateCard {
 }
 
 // The New Design gallery: its cards, whether it is open, and the selected card.
-// Card `i` creates `EditorSession::from_template(.., i)` (0 is "Empty").
+// Card `i` creates `EditorSession::try_from_template(.., i)` (0 is "Empty").
 export global GalleryModel {
     in property <[TemplateCard]> templates;
     in-out property <bool> open: false;
@@ -35,6 +35,41 @@ export global AppModel {
     in property <bool> can-redo: false;
     // Set by a text field while it has focus, so Ctrl+Z / Ctrl+Y stay with the field.
     in-out property <bool> text-focus: false;
+    // A focused field that is removed never runs its `changed has-focus`, and then no item
+    // holds the keyboard. Every claiming field answers `focus-probe`; a claim nobody answers
+    // for is released and `restore-focus-pulse` asks the window to take the keys back.
+    in-out property <int> focus-probe: 0;
+    in-out property <int> restore-focus-pulse: 0;
+    // Counted up every time a field takes the keyboard. A field that was removed while it had
+    // it (a row of a virtualized list) takes it back only while no other field did since.
+    in-out property <int> claim-serial: 0;
+    property <bool> focus-answered;
+    property <bool> focus-watched;
+
+    public function report-text-focus(focused: bool) {
+        root.text-focus = focused;
+        root.focus-answered = true;
+        root.focus-watched = false;
+        if (focused) {
+            root.claim-serial += 1;
+            root.focus-probe += 1;
+        }
+    }
+
+    public function answer-text-focus() {
+        root.focus-answered = true;
+        root.focus-watched = true;
+    }
+
+    public function check-text-focus() {
+        if (root.text-focus && root.focus-watched && !root.focus-answered) {
+            root.text-focus = false;
+            root.focus-watched = false;
+            root.restore-focus-pulse += 1;
+        }
+        root.focus-answered = false;
+        root.focus-probe += 1;
+    }
 
     // -- Solve status (pushed by `push_solve_status`) -------------------------------
     in property <string> solve-status: "";
@@ -51,7 +86,9 @@ export global AppModel {
 
     // -- Render settings (pushed by `push_settings`) --------------------------------
     in property <[string]> material-options;
+    in property <int> material-choice-count;
     in-out property <int> material-index: 0;
+    in property <string> material-description;
     in property <[string]> lighting-options;
     in-out property <int> lighting-index: 5;
     // 0 Render, 1 Solid, 2 Diagram.
@@ -66,14 +103,20 @@ export global AppModel {
     // import a Rust constant, so keep them equal to it by hand.
     in-out property <float> yaw: 0.6;
     in-out property <float> pitch: 0.45;
+    // The orbit drag holds `pitch` to this either way, radians: table-up and table-down.
+    // Set from Rust (`src/app/push.rs`); until then it is 0, which no drag passes.
+    in property <float> pitch-limit: 0;
     in-out property <float> distance: 2.4;
 
     // -- Actions ------------------------------------------------------------------
     callback open-file();
     callback save-asc();
-    // Downloads the edited schedule as an experimental Gem Cut Studio `.gcs` file.
+    // Downloads the edited cutting instructions as a Gem Cut Studio `.gcs` file.
     callback save-gcs();
     callback save-design();
+    // Opens the page with the licenses of the fonts (`licenses.html`, served next to the page) in
+    // a new tab: Help > Licenses.
+    callback open-licenses();
     // The cutting sheet as the HTML page (the standard template, then renderings and further
     // details) or as the PDF (the standard template alone).
     callback download-cutting-sheet();
@@ -84,7 +127,7 @@ export global AppModel {
     callback new-design(int);
     callback undo();
     callback redo();
-    callback material-changed(int);
+    callback material-changed(int, string);
     callback lighting-changed(int);
     callback view-tab-changed(int);
     callback dismiss-message();

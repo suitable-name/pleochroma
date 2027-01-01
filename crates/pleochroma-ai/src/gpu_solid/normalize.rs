@@ -2,8 +2,7 @@
 // Copyright (c) 2026 Niklas Gussek. Full license: LICENSE-MIT.
 use glam::DVec3;
 const VERTEX_DEDUP: f64 = 1e-6;
-/// A vertex within this absolute distance of a plane counts as lying on its face.
-pub(super) const EPS_FACE: f64 = 2e-5;
+pub(super) use super::ownership::{EPS_FACE, merge_near_parallel};
 /// One deduplicated vertex of the solid.
 pub(super) struct SolidVertex {
     pub(super) v: DVec3,
@@ -47,58 +46,16 @@ impl VertexAccumulator {
     }
 }
 
-/// Drops duplicate planes so a repeated plane cannot double-count its face
-/// area. The first occurrence wins.
-///
-/// Two planes are duplicates when their normals coincide under
-/// [`normals_coincide`] (the `.asc` plane builder's rule) and their offsets
-/// differ by at most a relative `1e-9` of the larger offset magnitude (`<=`, so
-/// exact repeats at offset `0` still merge), as in the CPU twin
-/// `pleochroma::geometry::stone_metrics` `vertices.rs`.
-///
-/// The threshold only separates exact repeats from everything else. It runs before
-/// the offsets are normalised, and it is relative so that it does not grow past
-/// [`EPS_FACE`] on a small design; planes that are merely close are merged
-/// afterwards, at normalised scale, by [`merge_near_parallel`].
+/// Drops exact repeats before scaling. Keep the first authored occurrence and leave
+/// every distinct plane available to the binding-first normalized ownership pass.
 pub(super) fn dedup_planes(planes: &[(DVec3, f64)]) -> Vec<(DVec3, f64)> {
-    let mut out: Vec<(DVec3, f64)> = Vec::with_capacity(planes.len());
-    for &(n, m) in planes {
-        let dup = out.iter().any(|&(n2, m2)| {
-            normals_coincide(n, n2) && (m - m2).abs() <= 1e-9 * m.abs().max(m2.abs())
-        });
-        if !dup {
-            out.push((n, m));
+    let mut out = Vec::with_capacity(planes.len());
+    for &plane in planes {
+        if !out.contains(&plane) {
+            out.push(plane);
         }
     }
     out
-}
-
-/// Merges planes of normalised offsets whose normals coincide and whose offsets differ by
-/// less than [`EPS_FACE`], keeping the smaller offset (the binding one) at the position of
-/// the first. `origin[i]` is the caller's index of `planes[i]`; the merged plane takes the
-/// index of the plane it was kept from.
-///
-/// A face collects every vertex within [`EPS_FACE`] of its plane, so two such planes would
-/// own the same ring.
-pub(super) fn merge_near_parallel(planes: &mut Vec<(DVec3, f64)>, origin: &mut Vec<usize>) {
-    let mut kept: Vec<(DVec3, f64)> = Vec::with_capacity(planes.len());
-    let mut kept_origin: Vec<usize> = Vec::with_capacity(planes.len());
-    for (&(n, m), &o) in planes.iter().zip(origin.iter()) {
-        let twin = kept
-            .iter()
-            .position(|&(n2, m2)| normals_coincide(n, n2) && (m - m2).abs() < EPS_FACE);
-        if let Some(j) = twin {
-            if m < kept[j].1 {
-                kept[j] = (n, m);
-                kept_origin[j] = o;
-            }
-        } else {
-            kept.push((n, m));
-            kept_origin.push(o);
-        }
-    }
-    *planes = kept;
-    *origin = kept_origin;
 }
 
 pub(super) fn dedup_origin_indices(
@@ -149,9 +106,4 @@ pub(crate) fn pow2_scale_norm(scale: f64) -> f64 {
     }
     let biased_out = u64::try_from((exponent + 1023).clamp(1, 2046)).unwrap_or(1023);
     f64::from_bits(biased_out << 52)
-}
-
-fn normals_coincide(a: DVec3, b: DVec3) -> bool {
-    let (a_hat, b_hat) = (a.normalize_or_zero(), b.normalize_or_zero());
-    1.0 - a_hat.dot(b_hat) <= 2e-7
 }

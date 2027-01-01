@@ -1,22 +1,20 @@
 //! Tests of the bounce expansion: `expand_reporting` against `expand`, `expand`'s optics-table
-//! Fresnel, and `split_modes`' probability floor.
+//! Fresnel and independent normal-incidence and critical-angle crystal cases.
 
 use glam::Vec3;
 
 use super::{
-    bounce::{
-        BounceInput, Child, EventKind, MIN_PROBABILITY, PathState, expand, expand_reporting,
-        prepare_bounce, split_modes,
-    },
+    bounce::{BounceInput, Child, EventKind, PathState, expand, expand_reporting, prepare_bounce},
     build::HeroContext,
     record::{COMB_LEN, COMB_NM, REFERENCE_SLOT},
     tests_support::{Rig, glass, uniaxial_glass},
 };
 use crate::optics::{
+    materials::GemMaterial,
     polarization::{MuellerMatrix, StokesVector},
     raytracer::{
         Ray, camera::HitRecord, intersect_stone::intersect_stone_soa_side,
-        transport::PreparedMaterial,
+        refraction::InjectedFieldSolveFailure, transport::PreparedMaterial,
     },
     tables::{FRESNEL_REL_TOLERANCE, OpticsTables, fresnel_amplitudes, reflection_amplitudes},
 };
@@ -50,12 +48,19 @@ fn state_of(ray: Ray, inside: bool) -> PathState {
         inside,
         is_ext: false,
         stokes: [StokesVector::unpolarized(1.0); COMB_LEN],
+        hero_mode: None,
     }
 }
 
 /// The intersector's hit of `ray` and its verdict on entering or leaving.
 fn hit_for(rig: &Rig, ray: Ray) -> (HitRecord, Option<bool>) {
-    intersect_stone_soa_side(ray, &rig.soa, rig.planes.len(), &[]).expect("the ray meets the cube")
+    intersect_stone_soa_side(
+        ray,
+        &rig.soa,
+        rig.planes.len(),
+        crate::geometry::tool::PreparedTools::none(),
+    )
+    .expect("the ray meets the cube")
 }
 
 fn close(a: f32, b: f32, tolerance: f32) -> bool {
@@ -92,7 +97,7 @@ fn expand_reporting_returns_the_children_of_expand() {
     let hero = hero_of(&prepared);
     let ray = inside_ray();
     let (hit, side) = hit_for(&rig, ray);
-    let (input, _) = prepare_bounce(
+    let input = prepare_bounce(
         &hero,
         &rig.planes,
         state_of(ray, true),
@@ -112,7 +117,7 @@ fn tracer_reflection(
     input: &BounceInput<'_, '_>,
     k: usize,
 ) -> StokesVector {
-    let geo = &input.geo;
+    let geo = input.geo.as_ref().expect("isotropic Fresnel geometry");
     let cos_t = (1.0 - geo.sin2_t_ch[k]).max(0.0).sqrt();
     let (r_s, r_p) = reflection_amplitudes(
         hero.cache.tables.as_deref(),
@@ -130,7 +135,7 @@ fn tracer_transmission(
     input: &BounceInput<'_, '_>,
     k: usize,
 ) -> StokesVector {
-    let geo = &input.geo;
+    let geo = input.geo.as_ref().expect("isotropic Fresnel geometry");
     let (n1, n2) = (geo.n1_ch[k], geo.n2_ch[k]);
     let sin2_t = (n1 / n2).powi(2) * geo.cos_i.mul_add(-geo.cos_i, 1.0);
     let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
@@ -160,8 +165,8 @@ fn expand_follows_the_optics_tables_like_the_tracer() {
     assert!(hero_off.cache.tables.is_none());
     assert!(hero_on.cache.tables.is_some());
 
-    let (input_off, _) = prepare_bounce(&hero_off, &rig.planes, state, ray, &hit, side, None);
-    let (input_on, _) = prepare_bounce(&hero_on, &rig.planes, state, ray, &hit, side, None);
+    let input_off = prepare_bounce(&hero_off, &rig.planes, state, ray, &hit, side, None);
+    let input_on = prepare_bounce(&hero_on, &rig.planes, state, ray, &hit, side, None);
     let (children_off, children_on) = (expand(&input_off), expand(&input_on));
     assert_eq!(children_off.len(), 2);
     assert_eq!(children_on.len(), 2);
@@ -182,7 +187,7 @@ fn expand_follows_the_optics_tables_like_the_tracer() {
             "transmission, channel {k}"
         );
         // Tables off: the closed form `expand` computes inline.
-        let geo = &input_off.geo;
+        let geo = input_off.geo.as_ref().expect("isotropic Fresnel geometry");
         let (n1, n2) = (geo.n1_ch[k], geo.n2_ch[k]);
         let cos_t = (1.0 - geo.sin2_t_ch[k]).max(0.0).sqrt();
         let r_s =
@@ -214,8 +219,184 @@ fn expand_follows_the_optics_tables_like_the_tracer() {
     }
 }
 
-/// After an internal reflection in an anisotropic stone every reflected child travels along the
-/// Poynting direction of its own (post-relabel) mode, as the tracer's `dispatch_bounce` leaves it.
+fn boundary_at<'x, 'a>(
+    hero: &'x HeroContext<'a>,
+    k: Vec3,
+    normal: Vec3,
+    inside: bool,
+) -> BounceInput<'x, 'a> {
+    BounceInput {
+        hero,
+        state: state_of(
+            Ray {
+                origin: Vec3::ZERO,
+                dir: k,
+            },
+            inside,
+        ),
+        normal,
+        plane_normal: if normal == Vec3::Z {
+            Vec3::NEG_Y
+        } else {
+            Vec3::Y
+        },
+        geo: None,
+    }
+}
+
+/// At a principal-axis plane the two tangential E/H pairs decouple. Their transmitted
+/// normal flux is independently 4n/(1+n)^2 times the incoming flux of that polarization.
+#[test]
+fn normal_biaxial_entry_uses_each_polarizations_admittance() {
+    let mut material = GemMaterial::new_custom("biaxial flux probe", 1.65, 0.0, 0.5, [0.0; 3]);
+    material.biaxial_delta_beta_alpha = Some(0.25);
+    material.c_axis = Vec3::Z;
+    material.alpha_axis = Some(Vec3::X);
+    let prepared = PreparedMaterial::new(&material);
+    let hero = hero_of(&prepared);
+    let mut input = boundary_at(&hero, Vec3::NEG_Z, Vec3::Z, false);
+    input.state.stokes = [StokesVector::new(1.0, 0.5, 0.0, 0.0); COMB_LEN];
+    let (children, dropped) = expand_reporting(&input);
+    let ind = material
+        .biaxial_indicatrix(COMB_NM[REFERENCE_SLOT])
+        .expect("test biaxial indices");
+    let flux = |n: f32, power: f32| 4.0 * n * power / (1.0 + n).powi(2);
+    let (alpha, beta) = (flux(ind.n_alpha, 0.25), flux(ind.n_beta, 0.75));
+    assert_eq!(children.len(), 3);
+    assert_eq!(dropped, 0.0);
+    for channel in 0..COMB_LEN {
+        let reflected = children[0].state.stokes[channel];
+        let first = children[1].state.stokes[channel];
+        let second = children[2].state.stokes[channel];
+        assert!((first.i - alpha).abs() < 2.0e-6);
+        assert!((second.i - beta).abs() < 2.0e-6);
+        assert!((first.q + alpha).abs() < 2.0e-6);
+        assert!((second.q - beta).abs() < 2.0e-6);
+        assert!((reflected.i + alpha + beta - 1.0).abs() < 2.0e-6);
+        assert!(first.u.abs() < 2.0e-6 && second.u.abs() < 2.0e-6);
+    }
+    assert!(
+        children[1..]
+            .iter()
+            .all(|child| child.s.distance(Vec3::NEG_Z) < 2.0e-6)
+    );
+
+    // The alpha polarization has a positive physical flux below a proposal floor.
+    let q = 0.999_999_2;
+    input.state.stokes = [StokesVector::new(1.0, q, 0.0, 0.0); COMB_LEN];
+    let (children, dropped) = expand_reporting(&input);
+    let tiny = flux(ind.n_alpha, 0.5 * (1.0 - q));
+    assert!(tiny > 0.0 && tiny < 1.0e-6);
+    assert_eq!(children.len(), 3);
+    assert_eq!(dropped, 0.0);
+    assert!((children[1].state.stokes[REFERENCE_SLOT].i - tiny).abs() < 1.0e-11);
+}
+
+#[test]
+fn axial_uniaxial_entry_retains_coherent_polarization() {
+    let mut material = uniaxial_glass();
+    material.c_axis = Vec3::Z;
+    let prepared = PreparedMaterial::new(&material);
+    let hero = hero_of(&prepared);
+    let mut input = boundary_at(&hero, Vec3::NEG_Z, Vec3::Z, false);
+    let incoming = StokesVector::new(1.0, 0.25, 0.35, -0.5);
+    input.state.stokes = [incoming; COMB_LEN];
+    let children = expand(&input);
+    assert_eq!(children.len(), 2, "one coherent transmitted direction");
+    let n = hero.cache.n_o_ch[REFERENCE_SLOT];
+    let t = 4.0 * n / (1.0 + n).powi(2);
+    assert!(stokes_close(
+        &children[1].state.stokes[REFERENCE_SLOT],
+        &incoming.scale(t),
+        2.0e-6
+    ));
+    assert!(!children[1].state.is_ext);
+    assert!(children[1].state.hero_mode.is_none());
+}
+
+/// The children of `kind`, which must exist and carry energy.
+fn required(children: &[Child], kind: EventKind) -> Result<Vec<&Child>, String> {
+    let found: Vec<&Child> = children.iter().filter(|child| child.kind == kind).collect();
+    let energy: f32 = found
+        .iter()
+        .flat_map(|child| &child.state.stokes)
+        .map(|stokes| stokes.i)
+        .sum();
+    if found.is_empty() || energy.is_nan() || energy <= 0.0 {
+        return Err(format!("no {kind:?} child with energy in {children:?}"));
+    }
+    Ok(found)
+}
+
+/// Asserts that the children are exactly those of `kinds`, each kind present with energy, and
+/// that each child says `diverged`.
+fn assert_events(children: &[Child], kinds: &[EventKind], diverged: bool) {
+    let mut expected = 0;
+    for &kind in kinds {
+        let found = required(children, kind).unwrap_or_else(|error| panic!("{error}"));
+        expected += found.len();
+    }
+    assert_eq!(expected, children.len(), "no other event: {children:?}");
+    assert!(
+        children.iter().all(|child| child.diverged == diverged),
+        "{children:?}"
+    );
+}
+
+/// Ordinary incidence gives a closed-form critical test, even when reflection mixes modes.
+///
+/// Each case requires its reflected and transmitted children before their
+/// flags are read, so losing the reflected child fails here.
+#[test]
+fn uniaxial_internal_reflection_reports_divergence_like_the_transmitted_child() {
+    let material =
+        GemMaterial::new_custom("cache test dispersive uniaxial", 1.8, 0.12, 0.008, [0.0; 3]);
+    let prepared = PreparedMaterial::new(&material);
+    let (_, cache) = prepared.ray_context(COMB_NM, 0);
+    let a = cache.n_o_ch[0];
+    let b = cache.n_o_ch[COMB_LEN - 1];
+    let sin = 2.0 / (a + b);
+    let k = Vec3::new((-sin).mul_add(sin, 1.0).sqrt(), 0.0, sin).normalize();
+    let mut closed_hero_checked = false;
+    let mut open_hero_checked = false;
+    for hero_index in [0, COMB_LEN - 1] {
+        let (ctx, cache) = prepared.ray_context(COMB_NM, hero_index);
+        let hero = HeroContext { ctx, cache };
+        let input = boundary_at(&hero, k, Vec3::NEG_X, true);
+        let (children, dropped) = expand_reporting(&input);
+        let expected_closed = hero.cache.n_o_ch[hero_index] * k.z > 1.0;
+        if expected_closed {
+            assert_events(&children, &[EventKind::TotalReflect], true);
+            assert!(dropped > 0.0, "other wavelengths still transmit");
+            closed_hero_checked = true;
+        } else {
+            assert_events(&children, &[EventKind::Reflect, EventKind::Transmit], true);
+            let exit = required(&children, EventKind::Transmit).expect("hero air exit")[0];
+            for (i, s) in exit.state.stokes.iter().enumerate() {
+                assert_eq!(s.i > 0.0, hero.cache.n_o_ch[i] * k.z < 1.0);
+            }
+            open_hero_checked = true;
+        }
+    }
+    assert!(closed_hero_checked && open_hero_checked);
+
+    let hero = hero_of(&prepared);
+    let children = expand(&boundary_at(&hero, Vec3::X, Vec3::NEG_X, true));
+    assert_events(&children, &[EventKind::Reflect, EventKind::Transmit], false);
+
+    // Negative control: an empty set, and one without the required event, are not accepted.
+    assert!(required(&[], EventKind::Reflect).is_err());
+    let transmitted: Vec<Child> = children
+        .into_iter()
+        .filter(|child| child.kind == EventKind::Transmit)
+        .collect();
+    assert!(required(&transmitted, EventKind::Reflect).is_err());
+}
+
+/// After an internal reflection in a uniaxial crystal each reflected child travels along the
+/// Poynting direction of its own mode: the ordinary one along its wave normal `k`, the
+/// extraordinary one along the normal of its dispersion surface,
+/// `n_e^2 (k . c) c + n_o^2 (k - (k . c) c)` for the optic axis `c`.
 #[test]
 fn internal_reflection_children_follow_their_own_mode() {
     let rig = Rig::cube_from_above(uniaxial_glass());
@@ -223,7 +404,7 @@ fn internal_reflection_children_follow_their_own_mode() {
     let hero = hero_of(&prepared);
     let ray = inside_ray();
     let (hit, side) = hit_for(&rig, ray);
-    let (input, _) = prepare_bounce(
+    let input = prepare_bounce(
         &hero,
         &rig.planes,
         state_of(ray, true),
@@ -232,58 +413,59 @@ fn internal_reflection_children_follow_their_own_mode() {
         side,
         None,
     );
-    let children = expand(&input);
-    let mut checked = 0;
-    for child in children.iter().filter(|c| {
-        c.state.inside && matches!(c.kind, EventKind::Reflect | EventKind::TotalReflect)
-    }) {
-        let expected = crate::optics::raytracer::refraction::poynting_dir_for_mode(
-            &hero.ctx,
-            &input.geo,
-            child.state.k,
-            true,
-            child.state.is_ext,
-        );
+    let n_o = hero.cache.n_o_ch[REFERENCE_SLOT];
+    let n_e = hero.cache.n_e_ch[REFERENCE_SLOT];
+    let axis = hero.ctx.c_axis.normalize();
+
+    let (mut ordinary, mut extraordinary) = (0, 0);
+    for child in expand(&input)
+        .iter()
+        .filter(|child| child.state.inside && child.kind == EventKind::Reflect)
+    {
+        let k = child.state.k;
+        let along = axis * k.dot(axis);
+        let expected = if child.state.is_ext {
+            extraordinary += 1;
+            let s = (along * n_e.powi(2) + (k - along) * n_o.powi(2)).normalize();
+            assert!(s.distance(k) > 1.0e-4, "the case has no walk-off: {s:?}");
+            s
+        } else {
+            ordinary += 1;
+            k
+        };
         assert!(
-            (child.s - expected).length() < 1.0e-6,
-            "mode ext = {}: {:?} vs {expected:?}",
+            child.s.distance(expected) < 1.0e-5,
+            "extraordinary = {}: {:?} vs {expected:?}",
             child.state.is_ext,
             child.s
         );
-        checked += 1;
     }
-    assert!(checked > 0, "the bounce reflects at least one child");
+    assert_eq!((ordinary, extraordinary), (1, 1), "one child of each mode");
 }
 
-/// A mode below the probability floor is not a child; its energy is reported.
+/// Fails when a failed field solve of the hero is not reported as dropped power, or when a wave
+/// without incident flux (it leaves the facet's side) is dropped instead of reflected into
+/// itself with all of its light.
 #[test]
-fn a_near_zero_mode_is_dropped_and_its_energy_reported() {
-    let ray = inside_ray();
-    let base = Child {
-        state: state_of(ray, true),
-        s: ray.dir,
-        kind: EventKind::Reflect,
-        diverged: false,
-    };
-    let tiny = 1.0e-7_f32;
-    assert!(tiny < MIN_PROBABILITY);
+fn a_failed_incident_crossing_is_reported_as_unresolved_power() {
+    let material = uniaxial_glass();
+    let prepared = PreparedMaterial::new(&material);
+    let hero = hero_of(&prepared);
+    let input = boundary_at(&hero, Vec3::X, Vec3::X, true);
 
-    let mut dropped = 0.0;
-    let children = split_modes(base, tiny, &mut dropped);
-    assert_eq!(children.len(), 1, "only the extraordinary mode survives");
-    assert!(children[0].state.is_ext);
+    let (children, dropped) = expand_reporting(&input);
+    assert_events(&children, &[EventKind::TotalReflect], false);
     assert!(
-        close(dropped, tiny, 1.0e-12),
-        "the ordinary share is reported: {dropped}"
+        (children[0].state.k - Vec3::X).length() <= 1e-6,
+        "{children:?}"
     );
-
-    // Both modes expanded: nothing dropped.
-    let mut dropped = 0.0;
-    assert_eq!(split_modes(base, 0.5, &mut dropped).len(), 2);
+    for s in &children[0].state.stokes {
+        assert!((s.i - 1.0).abs() <= 1e-6, "{s:?}");
+    }
     assert_eq!(dropped, 0.0);
 
-    // A mode of probability zero carries no energy to report.
-    let mut dropped = 0.0;
-    assert_eq!(split_modes(base, 0.0, &mut dropped).len(), 1);
-    assert_eq!(dropped, 0.0);
+    let _injected = InjectedFieldSolveFailure::channel(hero.ctx.hero_idx);
+    let (children, dropped) = expand_reporting(&input);
+    assert!(children.is_empty());
+    assert_eq!(dropped, 1.0);
 }

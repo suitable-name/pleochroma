@@ -1,11 +1,12 @@
 //! Next-event-estimation sampling and pdf lookups for the analytic sun and an `HdrMap`.
 
 use super::{
-    EnvironmentSource, LightingModel, LightingPreset,
+    EnvironmentSource, LightingModel, LightingPreset, StudioLights,
+    rig::daylight_sun_effective_mis,
     sun::{SUN_SOLID_ANGLE, sun_cone_direction, sun_nee_pdf, sun_radiance_factor},
 };
+use crate::renderer::env_map::SpectralBasis;
 use glam::Vec3;
-use std::cell::Cell;
 
 /// One next-event-estimation draw toward the environment: the sampled
 /// direction, its solid-angle-measure pdf under [`EnvironmentMap::sample`]'s own
@@ -42,12 +43,17 @@ pub(in super::super) struct SunNeeRadiance {
 }
 
 impl EnvNeeSample {
-    /// This draw's spectral radiance at `lambda_nm`: the HDR texel lifted to a spectrum, or
-    /// the sun's `geometry * (spectral_power * exposure)`.
+    /// This draw's spectral radiance at `lambda_nm`: the HDR texel lifted to a spectrum with
+    /// `basis` (the spectral basis of `lambda_nm`, carried by the path), or the sun's
+    /// `geometry * (spectral_power * exposure)`.
     #[must_use]
-    pub(in super::super) fn radiance(&self, lambda_nm: f32) -> f32 {
+    pub(in super::super) fn radiance(&self, lambda_nm: f32, basis: &SpectralBasis) -> f32 {
+        debug_assert!(
+            basis.is_for(lambda_nm),
+            "the spectral basis is stale for this lambda"
+        );
         self.sun.map_or_else(
-            || crate::renderer::env_map::rgb_to_spectral_radiance(self.rgb, lambda_nm),
+            || basis.radiance(self.rgb),
             |sun| sun.geometry * (sun.preset.spectral_power(lambda_nm) * sun.exposure),
         )
     }
@@ -74,7 +80,10 @@ pub(in super::super) fn environment_supports_nee(environment: EnvironmentSource<
 ///   nothing at a pole). WGSL twin: `dist2d_sample` plus `hdr_rgb_at_exposure` at the two
 ///   NEE call sites of `transport_bounce/06_nee_sampling.wgsl`.
 /// - [`EnvironmentSource::Studio`] with [`LightingPreset::DaylightSun`]: a direction
-///   uniform over the sun disc ([`sun_cone_direction`]), `pdf = 1 / SUN_SOLID_ANGLE`.
+///   uniform over the sun disc ([`sun_cone_direction`]), `pdf = 1 / SUN_SOLID_ANGLE`, around
+///   `sun_key_dir`, the key direction the caller carries (from the trace's `StudioLights`);
+///   `None` computes it for this call, with the same bits. `None` (no draw) while the sun is
+///   switched off by the horizon fade (`sun_radiance_factor == 0`).
 /// - every other analytic rig: `None` (no light-sampling technique, see
 ///   `scattering::NeeContext`'s doc comment).
 ///
@@ -83,6 +92,7 @@ pub(in super::super) fn environment_supports_nee(environment: EnvironmentSource<
 #[must_use]
 pub(in super::super) fn sample_environment_for_nee(
     environment: EnvironmentSource<'_>,
+    sun_key_dir: Option<Vec3>,
     u0: f32,
     u1: f32,
 ) -> Option<EnvNeeSample> {
@@ -94,7 +104,12 @@ pub(in super::super) fn sample_environment_for_nee(
             light_pitch,
             ..
         } if preset.model() == LightingModel::DaylightSun => {
-            let key_dir = key_dir_cached(light_yaw, light_pitch);
+            let key_dir = sun_key_dir.unwrap_or_else(|| key_dir_only(light_yaw, light_pitch));
+            // A switched-off sun (key at or below the horizon) has no light-sampling
+            // technique: no draw, and `environment_nee_pdf` is `0.0` there too.
+            if sun_radiance_factor(key_dir) <= 0.0 {
+                return None;
+            }
             Some(EnvNeeSample {
                 dir: sun_cone_direction(key_dir, u0, u1),
                 pdf: 1.0 / SUN_SOLID_ANGLE,
@@ -125,36 +140,25 @@ pub(in super::super) fn sample_environment_for_nee(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread computed a key direction (tests count them to prove an NEE
+    /// entry point given the carried direction computes none).
+    pub(super) static KEY_DIR_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The key light's direction for a light pose, with exactly the arithmetic of
 /// `StudioRig::new`'s `key_dir` (bit-identical, pinned by a test) without building the
-/// whole rig, which the per-event NEE entry points do not need.
+/// whole rig. The NEE entry points use it only when the caller carries no direction
+/// (`sun_key_dir` is `None`).
 fn key_dir_only(light_yaw: f32, light_pitch: f32) -> Vec3 {
+    #[cfg(test)]
+    KEY_DIR_BUILDS.with(|count| count.set(count.get() + 1));
     let cos_pitch = light_pitch.cos();
     let sin_pitch = light_pitch.sin();
     let cos_yaw = light_yaw.cos();
     let sin_yaw = light_yaw.sin();
     Vec3::new(cos_pitch * sin_yaw, sin_pitch, cos_pitch * cos_yaw).normalize()
-}
-
-thread_local! {
-    /// The last light pose this thread asked [`key_dir_cached`] for, as `[yaw, pitch]` bits, and
-    /// its key direction.
-    static LAST_KEY_DIR: Cell<Option<([u32; 2], Vec3)>> = const { Cell::new(None) };
-}
-
-/// [`key_dir_only`], remembered per thread for the pose of the last call: every NEE draw and
-/// every pdf query of a frame asks for the same pose, so the four trig calls run once, and the
-/// result is the same bits.
-fn key_dir_cached(light_yaw: f32, light_pitch: f32) -> Vec3 {
-    let pose = [light_yaw.to_bits(), light_pitch.to_bits()];
-    LAST_KEY_DIR.with(|last| match last.get() {
-        Some((cached, key_dir)) if cached == pose => key_dir,
-        _ => {
-            let key_dir = key_dir_only(light_yaw, light_pitch);
-            last.set(Some((pose, key_dir)));
-            key_dir
-        }
-    })
 }
 
 /// Test hook: [`key_dir_only`] for the bit-identity test against `StudioRig`.
@@ -169,19 +173,68 @@ pub(super) fn key_dir_only_for_test(light_yaw: f32, light_pitch: f32) -> Vec3 {
 /// COMPETING (BSDF/phase) technique produced. `0.0` for every [`EnvironmentSource::Studio`]
 /// preset except [`LightingPreset::DaylightSun`] (matching [`sample_environment_for_nee`]'s
 /// `None`: no light-sampling technique exists to compete against there); for the sun it is
-/// `1 / SUN_SOLID_ANGLE` inside the disc and `0.0` outside ([`sun_nee_pdf`]).
+/// `1 / SUN_SOLID_ANGLE` inside the disc and `0.0` outside it or while the sun is switched off
+/// ([`sun_nee_pdf`]).
 #[must_use]
-pub(in super::super) fn environment_nee_pdf(environment: EnvironmentSource<'_>, dir: Vec3) -> f32 {
+pub(in super::super) fn environment_nee_pdf(
+    environment: EnvironmentSource<'_>,
+    sun_key_dir: Option<Vec3>,
+    dir: Vec3,
+) -> f32 {
     match environment {
         EnvironmentSource::Studio {
             preset,
             light_yaw,
             light_pitch,
             ..
-        } if preset.model() == LightingModel::DaylightSun => {
-            sun_nee_pdf(key_dir_cached(light_yaw, light_pitch), dir)
-        }
+        } if preset.model() == LightingModel::DaylightSun => sun_nee_pdf(
+            sun_key_dir.unwrap_or_else(|| key_dir_only(light_yaw, light_pitch)),
+            dir,
+        ),
         EnvironmentSource::Studio { .. } => 0.0,
         EnvironmentSource::HdrMap { map, rotation, .. } => map.pdf_rotated(dir, rotation),
+    }
+}
+
+/// The weight a path-sampled escape along `dir` gives its radiance when the light-sampling
+/// technique carries the balance weight `light_weight` (`balance_heuristic(phase_pdf,
+/// environment_nee_pdf(..))` of the event that sampled the path).
+///
+/// An HDR map is sampled over the whole map, so the whole radiance takes `light_weight`. The
+/// analytic sun is sampled over its disc only, so only the sun's share of the radiance takes it
+/// (`rig::daylight_sun_effective_mis`) and the sky, aureole and ground keep the weight `1.0`
+/// (nothing else samples them). `studio` is the trace's rig and head-shadow pair, `observer` the
+/// unit direction towards the eye, as for the escape lookup itself. `1.0` stays `1.0`.
+///
+/// # Panics
+///
+/// Panics when `environment` is the analytic sun, `light_weight` is not `1.0` and `studio` is
+/// `None`, as the escape lookup does.
+#[must_use]
+pub(in super::super) fn effective_light_mis(
+    environment: EnvironmentSource<'_>,
+    studio: Option<&StudioLights>,
+    observer: Vec3,
+    dir: Vec3,
+    light_weight: f32,
+) -> f32 {
+    if light_weight.to_bits() == 1.0f32.to_bits() {
+        return light_weight;
+    }
+    match environment {
+        EnvironmentSource::Studio { preset, .. }
+            if preset.model() == LightingModel::DaylightSun =>
+        {
+            let lights =
+                studio.expect("effective_light_mis: the analytic sun needs its studio lights");
+            daylight_sun_effective_mis(
+                dir,
+                lights.rig(),
+                observer,
+                lights.head_shadow(),
+                light_weight,
+            )
+        }
+        EnvironmentSource::Studio { .. } | EnvironmentSource::HdrMap { .. } => light_weight,
     }
 }

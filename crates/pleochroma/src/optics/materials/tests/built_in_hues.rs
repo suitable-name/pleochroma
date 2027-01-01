@@ -399,7 +399,7 @@ fn amethyst_is_purple_and_its_e_ray_is_the_lighter_ray() {
 
 /// Citrine: the Fe3+ charge-transfer edge, equal in both rays (the pleochroism of citrine is
 /// negligible) but stored pleochroic. The strength is 0.53 of the table (swatch L* 92 C* 51 h 94),
-/// the pale yellow of the 2026-10-27 default; the x 2 of the dealer-photo round is reverted.
+/// a pale yellow; the x 2 of a dealer-photo match is not applied.
 #[test]
 fn citrine_is_pale_yellow_with_equal_rays_stored_pleochroic() {
     let [l, c, h] = unpolarised(CITRINE, 1.0);
@@ -537,8 +537,8 @@ fn tourmaline_iron_band_is_not_dichroic_but_the_blue_edge_is() {
         (2.0..=4.0).contains(&edge_ratio),
         "edge o : e at 400 nm is {edge_ratio:.2}, measured about 2"
     );
-    // The measured GRR 1935 green crystal at 0.34 x over every band, the UV edge included (the
-    // 2026-10-27 default; the dealer-photo mix of 2026-11-03 is reverted): a light bluish green,
+    // The measured GRR 1935 green crystal at 0.34 x over every band, the UV edge included (not
+    // a dealer-photo mix): a light bluish green,
     // swatch at fit time L* 91.4 C* 20.4 h 148.1; the test holds the windows below.
     let colors = swatch(TOURMALINE, 1.0);
     let [l, c, h] = lch(&colors.unpolarised);
@@ -775,7 +775,7 @@ fn red_spinel_swatch_is_red_with_the_violet_leak_closed() {
 }
 
 #[test]
-fn colourless_built_ins_stay_empty() {
+fn colorless_built_ins_stay_empty() {
     for name in ["Diamond", "Synthetic Moissanite", "Cubic Zirconia"] {
         let t = material(name).absorption;
         assert!(

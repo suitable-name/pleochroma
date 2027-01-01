@@ -46,15 +46,25 @@ pub fn write_private_key_pem(path: &Path, pem: &str) -> Result<(), String> {
     let restrict = restrict_key_file;
     #[cfg(not(windows))]
     let restrict = |_: &Path| -> Result<(), String> { Ok(()) };
-    write_private_key_with(path, pem, restrict)
+    write_private_key_with(
+        path,
+        pem,
+        restrict,
+        || Ok(()),
+        crate::atomic_write::sync_dir,
+    )
 }
 
-/// [`write_private_key_pem`] with the permission-restricting step injected, so a failing
-/// step can be exercised on every platform.
+/// [`write_private_key_pem`] with the permission-restricting step, a step between the sync
+/// of the temporary file and the rename, and the folder sync after the rename injected, so a
+/// failing step, a crash at that point or a missing folder sync can be exercised on every
+/// platform.
 fn write_private_key_with(
     path: &Path,
     pem: &str,
     restrict: impl FnOnce(&Path) -> Result<(), String>,
+    before_rename: impl FnOnce() -> Result<(), String>,
+    sync_folder: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -63,19 +73,24 @@ fn write_private_key_with(
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
     }
     let tmp = temp_sibling(path)?;
-    let result = write_restricted(&tmp, pem, restrict).and_then(|()| {
-        std::fs::rename(&tmp, path).map_err(|e| {
-            format!(
-                "could not move {} over {}: {e}",
-                tmp.display(),
-                path.display()
-            )
-        })
-    });
+    let result = write_restricted(&tmp, pem, restrict)
+        .and_then(|()| before_rename())
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).map_err(|e| {
+                format!(
+                    "could not move {} over {}: {e}",
+                    tmp.display(),
+                    path.display()
+                )
+            })
+        });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return result;
     }
-    result
+    // The renamed entry is only durable once the folder is synced.
+    let dir = crate::atomic_write::parent_of(path);
+    sync_folder(dir).map_err(|e| format!("could not sync {}: {e}", dir.display()))
 }
 
 /// `<name>.tmp` next to `path`.
@@ -162,6 +177,33 @@ fn create_empty_private_file(path: &Path) -> Result<File, String> {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// The arguments of the `icacls` call that restricts `path` to the user with security
+/// identifier `sid`, plus `SYSTEM` and `Administrators`.
+///
+/// - `/inheritance:r` drops inherited ACEs (parent directories typically grant `Users` read
+///   access) before anything is granted back, so the end state is exactly the three grants.
+/// - The current user is granted by SID (`*S-1-5-21-...`): an account name would pass through
+///   the console code page and fail to map for a name with non-ASCII characters.
+/// - Administrators are granted by the well-known SID `S-1-5-32-544`: the localized group
+///   name varies by display language.
+#[cfg(any(windows, test))]
+fn icacls_args(path: &str, sid: &str) -> [String; 8] {
+    [
+        path.to_string(),
+        "/inheritance:r".to_string(),
+        "/grant:r".to_string(),
+        format!("*{sid}:F"),
+        "/grant:r".to_string(),
+        "SYSTEM:F".to_string(),
+        "/grant:r".to_string(),
+        "*S-1-5-32-544:F".to_string(),
+    ]
+}
+
+/// The arguments of `whoami` that print one CSV line (no header) with the current user.
+#[cfg(any(windows, test))]
+const WHOAMI_ARGS: [&str; 4] = ["/user", "/fo", "csv", "/nh"];
+
 /// Restricts `path` to the current user (plus `SYSTEM` and `Administrators`) via
 /// `icacls` -- Windows has no `chmod`, so this needs an ACL instead.
 #[cfg(windows)]
@@ -176,20 +218,10 @@ fn restrict_key_file(path: &Path) -> Result<(), String> {
         )
     })?;
 
-    let status = std::process::Command::new("icacls")
-        .arg(path_str)
-        // Drop inherited ACEs (parent dirs typically grant `Users` read access) before
-        // granting anything back, so the end state is exactly the three grants below.
-        .arg("/inheritance:r")
-        // The current user by SID (`*S-1-5-21-...`): an account name would pass through the
-        // console code page and fail to map for a name with non-ASCII characters.
-        .arg("/grant:r")
-        .arg(format!("*{sid}:F"))
-        .arg("/grant:r")
-        .arg("SYSTEM:F")
-        // Administrators by well-known SID: the localized group name varies by display language.
-        .arg("/grant:r")
-        .arg("*S-1-5-32-544:F")
+    // By full path under the system directory: the search path never picks the program.
+    let icacls = super::system_tools::system_tool("icacls")?;
+    let status = std::process::Command::new(icacls)
+        .args(icacls_args(path_str, &sid))
         // icacls's own success chatter isn't useful; the exit status is what's checked.
         .stdout(std::process::Stdio::null())
         // A GUI process must not flash a console window.
@@ -208,8 +240,9 @@ fn restrict_key_file(path: &Path) -> Result<(), String> {
 fn current_user_sid() -> Result<String, String> {
     use std::os::windows::process::CommandExt;
 
-    let output = std::process::Command::new("whoami")
-        .args(["/user", "/fo", "csv", "/nh"])
+    let whoami = super::system_tools::system_tool("whoami")?;
+    let output = std::process::Command::new(whoami)
+        .args(WHOAMI_ARGS)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("failed to run whoami: {e}"))?;
@@ -237,106 +270,244 @@ fn parse_whoami_sid(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "pleochroma-net-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
+    use crate::test_dir::TempDir;
 
     #[test]
     fn write_private_key_pem_creates_parent_dirs_and_writes_the_exact_content() {
-        let dir = temp_dir("write-key-test");
-        let path = dir.join("nested").join("client.key");
+        let guard = TempDir::new("write-key");
+        let path = guard.path().join("nested").join("client.key");
         let pem = "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n";
 
         write_private_key_pem(&path, pem).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+    }
 
-        std::fs::remove_dir_all(&dir).ok();
+    /// the production writer syncs the key's folder through the real
+    /// `atomic_write::sync_dir`, once, on the folder of the key. Fails if `write_private_key_pem`
+    /// passes a no-op closure instead.
+    #[cfg(unix)]
+    #[test]
+    fn write_private_key_pem_syncs_the_folder_once_through_the_real_sync() {
+        let guard = TempDir::new("key-folder-sync");
+        let path = guard.path().join("nested").join("client.key");
+        let _ = crate::atomic_write::sync_probe::take();
+        write_private_key_pem(&path, "key").unwrap();
+        assert_eq!(
+            crate::atomic_write::sync_probe::take(),
+            vec![path.parent().unwrap().to_path_buf()]
+        );
+    }
+
+    /// On every platform, the body of `write_private_key_pem` hands
+    /// `crate::atomic_write::sync_dir` to the writer as the folder sync (a structure row; the
+    /// Unix test above counts the sync itself).
+    #[test]
+    fn write_private_key_pem_passes_the_real_folder_sync() {
+        let text = include_str!("key_file.rs");
+        let start = text
+            .find("pub fn write_private_key_pem(")
+            .expect("the writer is in this file");
+        let rest = &text[start..];
+        let body = &rest[..rest.find("\n}").expect("the body ends")];
+        assert!(
+            body.contains("crate::atomic_write::sync_dir,"),
+            "the folder sync is atomic_write::sync_dir"
+        );
     }
 
     /// A failing permission step leaves an existing key byte-for-byte intact and removes
     /// the temporary file.
     #[test]
     fn a_failed_restrict_step_leaves_an_existing_key_intact() {
-        let dir = temp_dir("keep-key-test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let guard = TempDir::new("keep-key");
+        let dir = guard.path();
         let path = dir.join("client.key");
         std::fs::write(&path, "old key").unwrap();
 
-        let err = write_private_key_with(&path, "new key", |_| Err("acl refused".to_string()))
-            .unwrap_err();
+        let err = write_private_key_with(
+            &path,
+            "new key",
+            |_| Err("acl refused".to_string()),
+            || Ok(()),
+            crate::atomic_write::sync_dir,
+        )
+        .unwrap_err();
         assert!(err.contains("acl refused"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old key");
         assert!(!dir.join("client.key.tmp").exists());
 
-        write_private_key_with(&path, "new key", |_| Ok(())).unwrap();
+        write_private_key_with(
+            &path,
+            "new key",
+            |_| Ok(()),
+            || Ok(()),
+            crate::atomic_write::sync_dir,
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new key");
         assert!(!dir.join("client.key.tmp").exists());
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A leftover `<name>.tmp` is replaced, never written into: the key lands in a file
+    /// a crash point after the new key is written and synced and before the rename leaves the
+    /// old key whole and no temporary file (an injected fault, not a real crash).
+    #[test]
+    fn a_crash_point_before_the_rename_leaves_the_old_key_whole() {
+        let guard = TempDir::new("crash-key");
+        let dir = guard.path();
+        let path = dir.join("client.key");
+        std::fs::write(&path, "old key").unwrap();
+
+        let err = write_private_key_with(
+            &path,
+            "new key",
+            |_| Ok(()),
+            || Err("crash before the rename".to_string()),
+            crate::atomic_write::sync_dir,
+        )
+        .unwrap_err();
+        assert!(err.contains("crash before the rename"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old key");
+        assert!(!dir.join("client.key.tmp").exists());
+    }
+
+    /// a leftover `<name>.tmp` is replaced, never written into: the key lands in a file
     /// this call created.
     #[cfg(unix)]
     #[test]
     fn a_stale_temp_file_with_a_loose_mode_is_replaced_by_a_private_one() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("stale-tmp-test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let guard = TempDir::new("stale-tmp");
+        let dir = guard.path();
         let stale = dir.join("client.key.tmp");
         std::fs::write(&stale, "planted").unwrap();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let path = dir.join("client.key");
-        write_private_key_with(&path, "the key", |_| Ok(())).unwrap();
+        write_private_key_pem(&path, "the key").unwrap();
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "the key");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(!stale.exists());
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A symbolic link planted as the temporary file is not followed.
+    /// a symbolic link planted as the temporary file is not followed.
     #[cfg(unix)]
     #[test]
     fn a_symlink_in_place_of_the_temp_file_is_not_followed() {
-        let dir = temp_dir("symlink-tmp-test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let guard = TempDir::new("symlink-tmp");
+        let dir = guard.path();
         let victim = dir.join("victim");
         std::fs::write(&victim, "untouched").unwrap();
         std::os::unix::fs::symlink(&victim, dir.join("client.key.tmp")).unwrap();
 
         let path = dir.join("client.key");
-        write_private_key_with(&path, "the key", |_| Ok(())).unwrap();
+        write_private_key_pem(&path, "the key").unwrap();
 
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "the key");
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A stale temporary file is replaced on every platform.
+    /// a stale temporary file is replaced on every platform.
     #[test]
     fn a_stale_temp_file_is_replaced_not_appended_to() {
-        let dir = temp_dir("stale-content-test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let guard = TempDir::new("stale-content");
+        let dir = guard.path();
         std::fs::write(dir.join("client.key.tmp"), "a much longer stale content").unwrap();
 
         let path = dir.join("client.key");
-        write_private_key_with(&path, "key", |_| Ok(())).unwrap();
+        write_private_key_pem(&path, "key").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "key");
+    }
 
-        std::fs::remove_dir_all(&dir).ok();
+    /// The folder is synced exactly once, after the rename: when the sync runs the new key is
+    /// already in place, and the folder it is asked to sync is the one holding the key.
+    #[test]
+    fn the_folder_is_synced_once_after_the_rename() {
+        let guard = TempDir::new("sync-after-rename");
+        let dir = guard.path();
+        let path = dir.join("client.key");
+        let mut synced = Vec::new();
+        write_private_key_with(
+            &path,
+            "the key",
+            |_| Ok(()),
+            || Ok(()),
+            |folder| {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "the key");
+                synced.push(folder.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(synced, vec![dir.to_path_buf()]);
+    }
+
+    /// the key write is atomic. Fails when a crash before the rename damages
+    /// the old key or the folder is not synced after the rename.
+    #[test]
+    fn the_key_write_keeps_the_old_key_until_the_rename_and_then_syncs_the_folder() {
+        a_crash_point_before_the_rename_leaves_the_old_key_whole();
+        the_folder_is_synced_once_after_the_rename();
+
+        // Both on one key file: the stopped write, then the write that completes.
+        let guard = TempDir::new("atomic-key");
+        let dir = guard.path();
+        let path = dir.join("client.key");
+        std::fs::write(&path, "old key").unwrap();
+        write_private_key_with(
+            &path,
+            "new key",
+            |_| Ok(()),
+            || Err("crash before the rename".to_string()),
+            crate::atomic_write::sync_dir,
+        )
+        .unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old key");
+        let mut synced = Vec::new();
+        write_private_key_with(
+            &path,
+            "new key",
+            |_| Ok(()),
+            || Ok(()),
+            |folder| {
+                synced.push(folder.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(synced, vec![dir.to_path_buf()]);
+    }
+
+    /// A failed folder sync is reported, and a write that failed before the rename never
+    /// reaches the sync.
+    #[test]
+    fn a_failed_folder_sync_is_reported_and_a_failed_write_never_syncs() {
+        let guard = TempDir::new("sync-error");
+        let path = guard.path().join("client.key");
+        let err = write_private_key_with(
+            &path,
+            "the key",
+            |_| Ok(()),
+            || Ok(()),
+            |_| Err(std::io::Error::other("folder sync refused")),
+        )
+        .unwrap_err();
+        assert!(err.contains("folder sync refused"), "{err}");
+
+        let mut syncs = 0;
+        write_private_key_with(
+            &path,
+            "other",
+            |_| Ok(()),
+            || Err("crash".to_string()),
+            |_| {
+                syncs += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(syncs, 0);
     }
 
     /// The real `whoami` and `icacls` steps, run on Windows: the key is written through the
@@ -345,23 +516,49 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_real_icacls_step_restricts_a_key_file_by_sid() {
-        let dir = temp_dir("icacls-j\u{fc}rgen-test");
+        let guard = TempDir::new("icacls-j\u{fc}rgen");
+        let dir = guard.path();
         let path = dir.join("client.key");
 
         write_private_key_pem(&path, "the key").unwrap();
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "the key");
         assert!(!dir.join("client.key.tmp").exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// `whoami /user` answers with a SID this module accepts, whatever the account name is.
+    /// `whoami /user` answers with a SID this module accepts, whatever the account name
+    /// is.
     #[cfg(windows)]
     #[test]
     fn the_current_user_sid_is_read_from_the_real_whoami() {
         let sid = current_user_sid().unwrap();
         assert!(sid.starts_with("S-1-"), "{sid}");
         assert_eq!(parse_whoami_sid(&format!("\"x\",\"{sid}\"")), Some(sid));
+    }
+
+    /// the icacls call drops inheritance and grants exactly three SIDs;
+    /// the user is granted by `*SID`, never by account name.
+    #[test]
+    fn the_icacls_call_drops_inheritance_and_grants_three_sids() {
+        let args = icacls_args("C:\\keys\\j\u{fc}rgen\\client.key", "S-1-5-21-1-2-3-1001");
+        let expected = [
+            "C:\\keys\\j\u{fc}rgen\\client.key",
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-21-1-2-3-1001:F",
+            "/grant:r",
+            "SYSTEM:F",
+            "/grant:r",
+            "*S-1-5-32-544:F",
+        ];
+        assert_eq!(args, expected);
+        assert!(args[1..].iter().all(|a| !a.contains("rgen")));
+    }
+
+    /// `whoami` is asked for one CSV line without a header.
+    #[test]
+    fn whoami_is_asked_for_one_csv_line_without_a_header() {
+        assert_eq!(WHOAMI_ARGS, ["/user", "/fo", "csv", "/nh"]);
     }
 
     /// The SID is the last field; the account name before it may be damaged by the console

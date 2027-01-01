@@ -1,13 +1,18 @@
 import { Theme } from "../components/theme.slint";
 import { TierTableModel } from "tier_table_model.slint";
 import { Columns } from "tier_table_row.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// A column title with an optional tooltip.
+// A column title with an optional tooltip, standing over its column's values: in the middle of
+// the column, or at its left edge where the values begin there.
 component HeaderText inherits Rectangle {
     in property <string> text;
     in property <string> hint;
+    in property <bool> at-start: false;
     height: 100%;
     Text {
+        width: parent.width;
+        horizontal-alignment: root.at-start ? TextHorizontalAlignment.left : TextHorizontalAlignment.center;
         text: root.text;
         font-size: 10px;
         font-weight: 700;
@@ -15,7 +20,7 @@ component HeaderText inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
     }
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // The tier table's column header row. It uses the same `Columns` widths as `TierTableRow`,
@@ -32,9 +37,9 @@ export component TierTableHeader inherits Rectangle {
             text: "CODE";
             hint: "The tier's label on the cutting sheet, numbered in cutting order: P pavilion, G girdle, C crown, T table. A concave tier is marked Tool.";
         }
-        HeaderText { width: Columns.angle-width; text: "ANGLE"; }
-        HeaderText { horizontal-stretch: 1; min-width: Columns.name-min; text: "NAME"; }
-        HeaderText { horizontal-stretch: 1; min-width: Columns.indices-min; text: "INDICES"; }
+        HeaderText { width: Columns.angle-width; text: "ANGLE"; at-start: true; }
+        HeaderText { horizontal-stretch: 1; min-width: Columns.name-min; text: "NAME"; at-start: true; }
+        HeaderText { horizontal-stretch: 1; min-width: Columns.indices-min; text: "INDICES"; at-start: true; }
         HeaderText {
             width: Columns.meets-width;
             text: "MEETS";
@@ -43,16 +48,19 @@ export component TierTableHeader inherits Rectangle {
         HeaderText {
             width: Columns.mast-width;
             text: "MAST";
+            at-start: true;
             hint: "Solved mast depth, in the design's own model units (girdle half-width = 1), not millimeters.";
         }
         HeaderText {
             width: Columns.solve-width;
             text: "SOLVE";
+            at-start: true;
             hint: "How the MAST was derived: a real vertex-derived solve, or an estimate / stale value (amber).";
         }
         HeaderText {
             width: Columns.margin-width;
             text: "MARGIN";
+            at-start: true;
             hint: "Margin over the design's effective critical angle (pavilion tiers only), and the risk band it falls into.";
         }
         HeaderText {

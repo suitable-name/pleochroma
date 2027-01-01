@@ -105,7 +105,7 @@ impl RoughBlock {
 }
 
 /// The planner's inputs other than the rough and the candidate designs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlanSettings {
     /// The MAXIMUM number of different designs a layout may use (`1..=99`). It does not limit
     /// the number of stones: that is [`Self::max_stones`].
@@ -220,7 +220,7 @@ impl Default for PlanSettings {
 ///
 /// [`LayoutCaps::admits`] is the single test of both, applied before a ranking sorts,
 /// deduplicates and applies its per-set limit, so every slot goes to a qualifying layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutCaps {
     /// The most different designs a layout may use (at least one is always allowed).
     pub max_designs: usize,
@@ -265,7 +265,7 @@ impl LayoutCaps {
 /// rotation-invariant caliper pair), `height` is the y extent, and `volume`
 /// the solid's volume. All four must be finite and positive; the planner
 /// drops any candidate that is not, and swaps a reversed width/length pair.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CandidateDesign {
     /// The library entry id (also the deterministic tie-break).
     pub entry_id: i64,
@@ -285,7 +285,9 @@ pub struct CandidateDesign {
 }
 
 /// A rough axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum Axis {
     /// The x axis.
     X,
@@ -328,7 +330,9 @@ impl fmt::Display for Axis {
 }
 
 /// The order of the three saw stages (slabs, then bars, then pieces).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum CutOrder {
     /// Slabs across X, bars across Y, pieces across Z.
     Xyz,
@@ -401,7 +405,7 @@ impl fmt::Display for CutOrder {
 
 /// One finished stone and the piece of rough it comes from. All triples are
 /// `[x, y, z]` in rough coordinates, in mm.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlacedStone {
     /// The design's library entry id.
     pub entry_id: i64,
@@ -432,7 +436,7 @@ pub struct PlacedStone {
 
 /// One bar of a slab: its width (stage 2) and the lengths of its pieces
 /// (stage 3), in mm.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BarCut {
     /// Extent along the stage-2 axis, in mm.
     pub width_mm: f64,
@@ -441,7 +445,7 @@ pub struct BarCut {
 }
 
 /// One slab: its thickness (stage 1) and its bars.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SlabCut {
     /// Extent along the stage-1 axis, in mm.
     pub thickness_mm: f64,
@@ -450,7 +454,7 @@ pub struct SlabCut {
 }
 
 /// The full staged guillotine plan, in cutting order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CutPlan {
     /// The slabs, in position order along the stage-1 axis.
     pub slabs: Vec<SlabCut>,
@@ -462,7 +466,7 @@ pub struct CutPlan {
 /// matching `cut_plan` one to one: `stones.len()` equals the number of pieces
 /// in `cut_plan`. (An exact single-stone fit is a single piece holding its
 /// stone's bounding box.)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RoughLayout {
     /// The saw stages' axis order.
     pub cut_order: CutOrder,
@@ -569,7 +573,9 @@ pub enum PlanProgress {
         /// Alternatives in all.
         total: usize,
     },
-    /// The continuous refinement of the best candidates.
+    /// The continuous refinement of the best candidates. Reported before every layout a lane
+    /// takes and again before every boundary of that layout's refinement (the same event is
+    /// the stop test), so it comes many times per layout: a progress callback must be cheap.
     Refine,
     /// Fitting single stones inside the rough.
     Fit {
@@ -580,4 +586,9 @@ pub enum PlanProgress {
         /// Total units in this stage.
         total: usize,
     },
+    /// The operating system refused to start a planner thread, so the plan cannot go on. Sent
+    /// once, from the calling thread, as the last event of the plan; the answer is ignored. The
+    /// plan then returns `None` like a cancel, and [`PlanHooks::lane_spawn_failed`](super::PlanHooks::lane_spawn_failed)
+    /// tells the two apart.
+    LaneSpawnFailed,
 }

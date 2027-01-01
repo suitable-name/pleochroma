@@ -1,0 +1,22 @@
+[package]
+name = "pleochroma-figure-golden"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+description = "Internal test support of the figure golden: the data form, the measurement, the comparator and the embedded record that the native, browser and Android drivers share."
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+publish = false
+
+[dependencies]
+# `figure-cell-probe` gives the per-cell zones the blended zone shares are compared by. A
+# dev-dependency cycle like `pleochroma-vault`'s: this crate is a dev-dependency only.
+pleochroma = { workspace = true, features = ["figure-cell-probe"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+glam = { workspace = true }
+
+[lints]
+workspace = true

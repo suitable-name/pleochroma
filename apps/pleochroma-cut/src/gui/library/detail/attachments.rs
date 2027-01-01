@@ -1,200 +1,410 @@
 //! Exporting a design's attached files, from either the local database or a
 //! remote worker.
 
+use crate::gui::messages::MessageKind;
 use crate::{
-    LibraryModel, MainWindow,
-    bridge::library::source::{self as library_source, LibrarySource},
-    gui::library::read_access::with_read_db,
+    MainWindow,
+    bridge::library::{
+        client::{self as library_client, LibraryClientError},
+        source::LibrarySource,
+    },
+    gui::{
+        background::{self, Lost},
+        editor::native_io::{AttachmentDestination, approve_attachment_destination},
+        library::{
+            local::{ExportTurn, begin_export},
+            remote::client_refusal,
+            status::{self, StatusOwner},
+        },
+        show_toast, vault_desk,
+        vault_write::{VaultIdentity, VaultWriter},
+    },
     settings::WorkerSettings,
 };
 use pleochroma_net::library::{LibraryRequest, LibraryResponse};
 use pleochroma_vault::db::sqlite::Database;
-use slint::ComponentHandle;
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
-/// Exports one attached file from the LOCAL database, by exact name match, to
-/// `dest_path`. Returns a human-readable status line on success.
+/// What the worker read before the picker opens: the writer a local export reads under (`None`
+/// for a remote library, which reads through its worker) and the open catalogue file, which an
+/// export must never overwrite.
+pub(super) type ExportVault = (Option<VaultWriter>, Option<PathBuf>);
+
+/// Reads [`ExportVault`] under the database lock, so call it off the UI thread. `window` is the
+/// window's own vault for a local library.
 ///
-/// Reads the attachment list as metadata, then only the matching attachment's bytes (by
-/// id), over a read-only connection so the shared lock is held briefly. Blocking file and
-/// database I/O: call it from a worker thread.
-pub fn export_diagram_file(
-    db_mutex: &Arc<Mutex<Database>>,
-    entry_id: i64,
+/// # Errors
+///
+/// The sentence that says why `file_name` is not exported: the vault cannot be bound, or it is
+/// not the window's own vault.
+pub(super) fn export_vault(
+    db: &Arc<Mutex<Database>>,
+    window: Option<&VaultIdentity>,
     file_name: &str,
-    dest_path: &std::path::Path,
-) -> Result<String, String> {
-    let attachment = with_read_db(db_mutex, |db| {
-        let meta = db.get_diagram_full_meta(entry_id).ok().flatten()?;
-        let id = meta
-            .attached_files
-            .iter()
-            .find(|af| af.name == file_name)?
-            .id;
-        db.get_attachment_content(id).ok().flatten()
-    });
-
-    if let Some((name, content)) = attachment {
-        if let Some(parent) = dest_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::write(dest_path, &content).is_ok() {
-            return Ok(format!("Saved '{name}' to {}", dest_path.display()));
-        }
+) -> Result<ExportVault, String> {
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::note_export_vault_read();
+    let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let vault_path = guard.path().map(PathBuf::from);
+    let Some(window) = window else {
+        return Ok((None, vault_path));
+    };
+    let writer = crate::gui::library::row_write::bind(&guard);
+    drop(guard);
+    match writer {
+        Ok(writer) if *writer.identity() == *window => Ok((Some(writer), vault_path)),
+        Ok(_) => Err(format!(
+            "'{file_name}' was not exported: the library file was replaced since this window \
+             opened it. Restart the program to read the new one."
+        )),
+        Err(error) => Err(format!("'{file_name}' was not exported: {error}.")),
     }
-    Err(format!("Failed to export file '{file_name}'."))
 }
 
-/// Exports an attachment from the active library: a local worker or a remote fetch.
-///
-/// Reports through `ui` (status line and toast) rather than a return value, because the
-/// remote path is asynchronous. The Save As dialog runs first, so one prompt serves both
-/// branches and cancelling writes nothing. The dialog is seeded with `file_name` in
-/// `./exports/` when that directory exists.
-///
-/// The picker runs off the UI thread via `gui::pickers::pick`. The single caller is
-/// `gui::library::diagram_list::setup_diagram_selection_and_export_callbacks`.
+/// The sentence for a design whose coordinator (`coordinator`, its name) sent no revision.
+pub(super) fn no_revision_sentence(file_name: &str, coordinator: &str) -> String {
+    let coordinator = if coordinator.trim().is_empty() {
+        "the coordinator"
+    } else {
+        coordinator
+    };
+    format!(
+        "'{file_name}' cannot be exported: {coordinator} could not read the revision of this \
+         design. Check the library on that computer."
+    )
+}
+
+/// Exports the listed file `file_id` (`FileItem.id`) of the committed design `entry_id`: checks
+/// the library, then asks for the destination. Every early end says why. While another export
+/// is open it only says so.
 pub fn export_diagram_file_via_source(
     ui: &MainWindow,
     db_mutex: &Arc<Mutex<Database>>,
     source: &Arc<Mutex<LibrarySource>>,
     entry_id: i64,
-    file_name: &str,
+    file_id: &str,
 ) {
-    let default_dir = std::path::Path::new("exports");
-    let extension_filter = std::path::Path::new(file_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_string);
-    let db_mutex = Arc::clone(db_mutex);
-    let source = Arc::clone(source);
-    let entry_id_owned = entry_id;
-    let file_name_owned = file_name.to_string();
-    crate::gui::pickers::pick(
-        ui,
-        crate::gui::pickers::PickerRequest {
-            kind: crate::gui::pickers::PickerKind::SaveFile,
-            title: None,
-            filters: extension_filter
-                .map_or_default(|ext| vec![crate::gui::pickers::PickerFilter::single(ext)]),
-            default_file_name: Some(file_name_owned.clone()),
-            starting_dir: default_dir.is_dir().then(|| default_dir.to_path_buf()),
-        },
-        move |ui, dest_path| {
-            let Some(dest_path) = dest_path else {
-                let msg = "Export cancelled.".to_string();
-                ui.global::<LibraryModel>()
-                    .set_status_message(msg.clone().into());
-                crate::gui::show_toast(ui, &msg, "info");
-                return;
-            };
+    if let Some(turn) = begin_export(ui) {
+        export_attachment(ui, db_mutex, source, entry_id, file_id, turn);
+    }
+}
 
-            let current = source
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            match current {
-                LibrarySource::Local => {
-                    // The read and the file write run on a worker; the report comes
-                    // back through the event loop.
-                    let db_mutex = Arc::clone(&db_mutex);
-                    let file_name = file_name_owned.clone();
-                    let ui_weak = ui.as_weak();
-                    std::thread::spawn(move || {
-                        let result =
-                            export_diagram_file(&db_mutex, entry_id_owned, &file_name, &dest_path);
-                        let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
-                            Ok(msg) => {
-                                ui.global::<LibraryModel>()
-                                    .set_status_message(msg.clone().into());
-                                crate::gui::show_toast(&ui, &msg, "success");
-                            }
-                            Err(err) => {
-                                ui.global::<LibraryModel>()
-                                    .set_status_message(err.clone().into());
-                                crate::gui::show_toast(&ui, &err, "error");
-                            }
-                        });
-                    });
-                }
-                LibrarySource::Remote(worker) => {
-                    export_diagram_file_remote(
-                        ui,
-                        worker,
-                        entry_id_owned,
-                        &file_name_owned,
-                        &dest_path,
-                    );
-                }
+/// [`export_diagram_file_via_source`] for a caller that holds the window's export already.
+pub(in crate::gui::library) fn export_attachment(
+    ui: &MainWindow,
+    db_mutex: &Arc<Mutex<Database>>,
+    source: &Arc<Mutex<LibrarySource>>,
+    entry_id: i64,
+    file_id: &str,
+    turn: ExportTurn,
+) {
+    use super::target::CommittedDetail;
+    let Some(target) =
+        CommittedDetail::capture(ui).filter(|target| target.request.entry_id == entry_id)
+    else {
+        show_toast(ui, SELECTION_SENTENCE, MessageKind::Error);
+        return;
+    };
+    let Some((attachment_id, name)) = CommittedDetail::file(ui, file_id) else {
+        show_toast(ui, SELECTION_SENTENCE, MessageKind::Error);
+        return;
+    };
+    let file_name = name.to_string();
+    let original_source = source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if target.revision.len() == 64 && target.revision.bytes().all(|byte| byte == b'0') {
+        let coordinator = original_source
+            .worker()
+            .map_or("", |worker| worker.name.as_str());
+        let sentence = no_revision_sentence(&file_name, coordinator);
+        show_toast(ui, &sentence, MessageKind::Error);
+        return;
+    }
+    let window = if original_source == LibrarySource::Local {
+        match vault_desk::expected_identity() {
+            Ok(window) => Some(window),
+            Err(error) => {
+                let sentence = format!("'{file_name}' was not exported: {error}.");
+                show_toast(ui, &sentence, MessageKind::Error);
+                return;
             }
-        },
+        }
+    } else {
+        None
+    };
+    let db = Arc::clone(db_mutex);
+    let checked_name = file_name.clone();
+    let pick = PickedAttachment {
+        target,
+        attachment_id,
+        file_name,
+        source: Arc::clone(source),
+        original_source,
+        db: Arc::clone(db_mutex),
+        turn,
+    };
+    background::run_in_background(
+        "library-attachment-check",
+        ui,
+        move || export_vault(&db, window.as_deref(), &checked_name),
+        move |ui, answer| land_check(ui, pick, answer),
     );
 }
 
-/// The remote counterpart of [`export_diagram_file`].
-///
-/// `FetchAttachment` takes an id, while the attachments tab only knows the name, so this
-/// first fetches the design to resolve the name, then fetches the bytes. Two round trips
-/// are acceptable for a user-initiated export. `dest_path` is already chosen by
-/// [`export_diagram_file_via_source`], so this only writes.
-fn export_diagram_file_remote(
+/// Lands the library check: the picker opens, or the cutter reads why it does not.
+pub(super) fn land_check(
+    ui: &MainWindow,
+    pick: PickedAttachment,
+    answer: Result<Result<ExportVault, String>, Lost>,
+) {
+    match background::settled(answer, "The export could not start") {
+        Err(sentence) => show_toast(ui, &sentence, MessageKind::Error),
+        Ok(_) if !pick.target.is_current(ui) => {
+            show_toast(ui, SELECTION_SENTENCE, MessageKind::Error);
+        }
+        Ok(vault) => pick_destination(ui, pick, vault),
+    }
+}
+
+/// What the cutter is told when the selection moved on while the export waited.
+const SELECTION_SENTENCE: &str =
+    "The library selection changed. Choose the attachment again.";
+
+/// One attachment export on its way to the picker.
+pub(super) struct PickedAttachment {
+    pub(super) target: super::target::CommittedDetail,
+    pub(super) attachment_id: i64,
+    pub(super) file_name: String,
+    pub(super) source: Arc<Mutex<LibrarySource>>,
+    pub(super) original_source: LibrarySource,
+    pub(super) db: Arc<Mutex<Database>>,
+    /// The window's one export; it ends when the pick is dropped.
+    pub(super) turn: ExportTurn,
+}
+
+/// Opens the picker, asks about the destination and starts the read.
+fn pick_destination(ui: &MainWindow, pick: PickedAttachment, (writer, vault_path): ExportVault) {
+    let PickedAttachment {
+        target,
+        attachment_id,
+        file_name,
+        source,
+        original_source,
+        db,
+        turn,
+    } = pick;
+    let extension = std::path::Path::new(&file_name)
+        .extension()
+        .and_then(|ext| ext.to_str());
+    let request = crate::gui::pickers::PickerRequest {
+        kind: crate::gui::pickers::PickerKind::SaveNewFile,
+        title: None,
+        filters: extension
+            .map_or_default(|ext| vec![crate::gui::pickers::PickerFilter::single(ext.to_owned())]),
+        default_file_name: Some(crate::gui::library::local::export_file_name(&file_name)),
+        start_at: Some(crate::gui::exports_folder::exports_folder()),
+    };
+    crate::gui::pickers::pick(ui, request, move |ui, dest_path| {
+        let Some(dest_path) = dest_path else { return };
+        let current = source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != original_source || !target.is_current(ui) {
+            show_toast(ui, SELECTION_SENTENCE, MessageKind::Error);
+            return;
+        }
+        drop(current);
+        approve_attachment_destination(ui, &dest_path, vault_path, move |ui, destination| {
+            if !target.is_current(ui) {
+                show_toast(ui, SELECTION_SENTENCE, MessageKind::Error);
+                return;
+            }
+            let export = AttachmentExport {
+                target,
+                attachment_id,
+                file_name,
+                destination,
+            };
+            if let Some(writer) = writer {
+                run_export(ui, export, turn, read_local_attachment(db, writer));
+            } else if let LibrarySource::Remote(worker) = original_source {
+                read_remote_attachment(ui, worker, export, turn);
+            }
+        });
+    });
+}
+
+/// One approved export: what to read and where to write it.
+pub(super) struct AttachmentExport {
+    pub(super) target: super::target::CommittedDetail,
+    pub(super) attachment_id: i64,
+    pub(super) file_name: String,
+    pub(super) destination: AttachmentDestination,
+}
+
+/// The read of a local export, for [`run_export`].
+fn read_local_attachment(
+    db: Arc<Mutex<Database>>,
+    writer: VaultWriter,
+) -> impl FnOnce(&AttachmentExport) -> anyhow::Result<Vec<u8>> + Send + 'static {
+    move |export: &AttachmentExport| {
+        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        writer.read(&db, |conn| {
+            attachment_of_committed_row(
+                conn,
+                &export.target,
+                export.attachment_id,
+                &export.file_name,
+            )
+        })
+    }
+}
+
+/// The bytes of attachment `attachment_id` named `file_name`, read only when the stored row is
+/// still the committed `target` (same URL and revision) and the attachment belongs to it.
+pub(super) fn attachment_of_committed_row(
+    conn: &rusqlite::Connection,
+    target: &super::target::CommittedDetail,
+    attachment_id: i64,
+    file_name: &str,
+) -> anyhow::Result<Vec<u8>> {
+    use crate::gui::library::row_write::RowRevision;
+    let id = target.request.entry_id;
+    let row = RowRevision::read(conn, id)?
+        .ok_or_else(|| anyhow::anyhow!("The design no longer exists"))?;
+    anyhow::ensure!(
+        target.revision == super::target::local_revision(row.updated_at).as_str()
+            && target.url == row.url.as_str(),
+        "The design changed while exporting the attachment"
+    );
+    Database::attachment_for_export(conn, id, attachment_id, file_name)?
+        .ok_or_else(|| anyhow::anyhow!("The design no longer has this file"))
+}
+
+fn read_remote_attachment(
     ui: &MainWindow,
     worker: WorkerSettings,
-    entry_id: i64,
-    file_name: &str,
-    dest_path: &std::path::Path,
+    export: AttachmentExport,
+    turn: ExportTurn,
 ) {
-    let file_name = file_name.to_string();
-    let dest_path = dest_path.to_path_buf();
-    let worker_for_attachment = worker.clone();
-    library_source::spawn_library_request(
-        ui.as_weak(),
-        worker,
-        LibraryRequest::FetchDesign { entry_id },
-        move |ui, result| {
-            let attachment_id = match result {
-                Ok(LibraryResponse::Design(record)) => record
-                    .attachments
-                    .iter()
-                    .find(|f| f.name == file_name)
-                    .map(|f| f.id),
-                _ => None,
-            };
-            let Some(attachment_id) = attachment_id else {
-                report_export_failure(ui, &file_name);
-                return;
-            };
-            let file_name_for_failure = file_name.clone();
-            let dest_path_for_attachment = dest_path.clone();
-            library_source::spawn_library_request(
-                ui.as_weak(),
-                worker_for_attachment,
-                LibraryRequest::FetchAttachment { attachment_id },
-                move |ui, result| match result {
-                    Ok(LibraryResponse::Attachment { name, content }) => {
-                        if let Some(parent) = dest_path_for_attachment.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if std::fs::write(&dest_path_for_attachment, &content).is_ok() {
-                            let msg =
-                                format!("Saved '{name}' to {}", dest_path_for_attachment.display());
-                            ui.global::<LibraryModel>()
-                                .set_status_message(msg.clone().into());
-                            crate::gui::show_toast(ui, &msg, "success");
-                        } else {
-                            report_export_failure(ui, &file_name_for_failure);
-                        }
-                    }
-                    _ => report_export_failure(ui, &file_name_for_failure),
-                },
+    run_export(ui, export, turn, move |export| {
+        let request = LibraryRequest::FetchDesign {
+            entry_id: export.target.request.entry_id,
+        };
+        let verify = || -> anyhow::Result<()> {
+            let result = library_client::request(&worker, &request)?;
+            // One sound file of a design with damaged rows can still be exported.
+            anyhow::ensure!(
+                matches!(result, LibraryResponse::Design(record)
+                    | LibraryResponse::IncompleteDesign { record, .. }
+                    if record.entry_id == export.target.request.entry_id
+                        && record.url == export.target.url.as_str()
+                        && super::target::remote_revision(&record.version) == export.target.revision.as_str()
+                        && record.attachments.iter().any(|file| file.id == export.attachment_id && file.name == export.file_name)),
+                "The remote design changed while exporting the attachment"
             );
+            Ok(())
+        };
+        verify()?;
+        let result = library_client::request(
+            &worker,
+            &LibraryRequest::FetchAttachment {
+                attachment_id: export.attachment_id,
+            },
+        )?;
+        let LibraryResponse::Attachment { name, content } = result else {
+            anyhow::bail!("The remote attachment is unavailable");
+        };
+        anyhow::ensure!(
+            name == export.file_name,
+            "The remote attachment has changed"
+        );
+        // FetchAttachment has no revision in its response. Verify that the
+        // corresponding design and exact advertised file still exist.
+        verify()?;
+        Ok(content)
+    });
+}
+
+/// Reads the approved export's bytes and writes them. Ends with one message, whatever is
+/// selected by then.
+pub(super) fn run_export(
+    ui: &MainWindow,
+    export: AttachmentExport,
+    turn: ExportTurn,
+    read: impl FnOnce(&AttachmentExport) -> anyhow::Result<Vec<u8>> + Send + 'static,
+) {
+    let target = export.target.clone();
+    background::run_in_background(
+        "library-attachment-export",
+        ui,
+        move || read_and_write(&export, read),
+        move |ui, answer| {
+            land_export(ui, &target, answer);
+            drop(turn);
         },
     );
 }
 
-fn report_export_failure(ui: &MainWindow, file_name: &str) {
-    let msg = format!("Failed to export file '{file_name}'.");
-    ui.global::<LibraryModel>()
-        .set_status_message(msg.clone().into());
-    crate::gui::show_toast(ui, &msg, "error");
+/// The failure of an attachment export. The typed read error travels back to the window.
+#[derive(Debug)]
+pub(super) enum ExportFailure {
+    Read {
+        file_name: String,
+        error: anyhow::Error,
+    },
+    Write(String),
+}
+
+impl ExportFailure {
+    /// The toast uses the same sentence as browsing for a remote request failure.
+    pub(super) fn sentence(self) -> String {
+        match self {
+            Self::Read { file_name, error } => error
+                .downcast_ref::<LibraryClientError>()
+                .map_or_else(|| format!("'{file_name}' was not exported: {error}"), client_refusal),
+            Self::Write(sentence) => sentence,
+        }
+    }
+}
+
+/// The worker's half of [`run_export`].
+///
+/// # Errors
+///
+/// The read or write failure, before it is turned into a toast.
+pub(super) fn read_and_write(
+    export: &AttachmentExport,
+    read: impl FnOnce(&AttachmentExport) -> anyhow::Result<Vec<u8>>,
+) -> Result<String, ExportFailure> {
+    let name = &export.file_name;
+    let bytes = read(export).map_err(|error| ExportFailure::Read {
+        file_name: name.clone(),
+        error,
+    })?;
+    export.destination.write(&bytes).map_err(ExportFailure::Write)?;
+    Ok(format!("Saved '{name}' to {}", export.destination.name()))
+}
+
+/// Tells the outcome of an export. The status line is written only while the exported design is
+/// still shown, because that line belongs to it.
+pub(super) fn land_export(
+    ui: &MainWindow,
+    target: &super::target::CommittedDetail,
+    answer: Result<Result<String, ExportFailure>, Lost>,
+) {
+    let answer = answer.map(|result| result.map_err(ExportFailure::sentence));
+    let (message, kind) = match background::settled(answer, "The file could not be exported") {
+        Ok(message) => (message, MessageKind::Success),
+        Err(message) => (message, MessageKind::Error),
+    };
+    if target.is_current(ui) {
+        status::set(ui, StatusOwner::Detail, &message);
+    }
+    show_toast(ui, &message, kind);
 }

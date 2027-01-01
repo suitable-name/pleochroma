@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 import { AppModel, GalleryModel } from "../models/app_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
 
@@ -22,15 +23,17 @@ component Card inherits Rectangle {
     opacity: root.enabled ? 1.0 : 0.4;
     accessible-role: button;
     accessible-label: root.title;
-    background: touch.has-hover && root.enabled ? Theme.bg-elevated : Theme.bg-input;
-    border-radius: Theme.radius-md;
-    border-width: root.highlighted ? 2px : 1px;
-    border-color: (touch.has-hover && root.enabled) || root.highlighted ? Theme.accent-cyan : Theme.border-medium;
-    touch := TouchArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
+    accessible-enabled: root.enabled;
+    accessible-description: press.said;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
     }
-    if !root.enabled: Tooltip { text: @markdown("\{GuideModel.locked-hint}"); }
+    background: press.has_hover ? Theme.bg-elevated : Theme.bg-input;
+    border-radius: Theme.radius-md;
+    border-width: press.held || root.highlighted ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (press.has_hover || root.highlighted ? Theme.accent-cyan : Theme.border-medium);
     VerticalLayout {
         alignment: center;
         padding: 10px;
@@ -49,6 +52,15 @@ component Card inherits Rectangle {
             color: Theme.text-muted;
             horizontal-alignment: center;
             wrap: word-wrap;
+        }
+    }
+    press := KitPress {
+        enabled: root.enabled;
+        reason: GuideModel.locked-hint;
+        pressed => {
+            // A card can take the whole empty state away; the window keeps its keys.
+            if press.held { AppModel.restore-focus-pulse += 1; }
+            root.clicked();
         }
     }
 }
@@ -101,7 +113,18 @@ export component EmptyState inherits Rectangle {
                 width: walkthrough-label.preferred-width + 20px;
                 height: 26px;
                 border-radius: Theme.radius-sm;
-                background: walkthrough-touch.has-hover ? Theme.bg-elevated : transparent;
+                background: walkthrough-press.has_hover ? Theme.bg-elevated : transparent;
+                border-width: walkthrough-press.held ? 2px : 0px;
+                border-color: Theme.accent-cyan-hover;
+                accessible-role: button;
+                accessible-label: walkthrough-label.text;
+                accessible-enabled: !GuideModel.open;
+                accessible-description: walkthrough-press.said;
+                accessible-action-default => {
+                    if !GuideModel.open {
+                        GuideModel.start();
+                    }
+                }
                 walkthrough-label := Text {
                     text: GuideModel.open ? "Guided walkthrough (running)" : "New here? Take the guided walkthrough \u{2192}";
                     font-size: 11px;
@@ -110,12 +133,12 @@ export component EmptyState inherits Rectangle {
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
-                walkthrough-touch := TouchArea {
+                walkthrough-press := KitPress {
                     enabled: !GuideModel.open;
-                    mouse-cursor: pointer;
-                    clicked => { GuideModel.start(); }
+                    hint: "Build a small round stone from an empty design, one step at a time. The steps lock everything but the control each one asks for; close the guide to unlock them.";
+                    reason: "The walkthrough is running.";
+                    pressed => { GuideModel.start(); }
                 }
-                Tooltip { text: @markdown("Build a small round stone from an empty design, one step at a time. The steps lock everything but the control each one asks for; close the guide to unlock them."); }
             }
         }
 

@@ -43,7 +43,14 @@ pub(super) fn wire(window: &AppWindow, state: &Rc<RefCell<AppState>>) {
         move |width| report_width(&state, &weak, width)
     });
 
-    shell.on_toast_dismissed(push::toast::cancel);
+    shell.on_toast_dismissed({
+        let weak = window.as_weak();
+        move || {
+            if let Some(window) = weak.upgrade() {
+                push::toast::dismiss(&window);
+            }
+        }
+    });
     let weak = window.as_weak();
     shell.on_request_back(move || {
         if let Some(window) = weak.upgrade() {

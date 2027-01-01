@@ -244,7 +244,7 @@ fn the_text_is_deterministic_and_stable_under_reload() {
 fn gear_symmetry_mirror_banner_and_headers_are_real_fields() {
     let mut design = Design::fresh(PreformSpec::block(2.0, 1.0, 2.0), 80, 8, 1.54);
     design.meta.gemcad_version = "GemCad 4.2".to_string();
-    design.meta.gear_reference_angle = 2.5;
+    design.meta.gear_index_offset = 2.5;
     design.meta.mirror = false;
     design.meta.headers = vec!["Hex step".to_string(), "second line".to_string()];
     design.meta.footnotes = vec!["note A".to_string()];

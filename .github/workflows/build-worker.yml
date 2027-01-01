@@ -14,13 +14,14 @@ name: Build Worker
 # that needs an adapter (it trains `render_hybrid`, which no app calls; see the scripts' notes).
 # scalar is x86-64-v2, avx2 is x86-64-v3; AVX-512 is not built (not every runner has it).
 # Linux builds on Ubuntu 22.04, so the programs run on distributions with glibc 2.35 or newer.
-# The `.com` is the console launcher apps/pleochroma-worker/src/bin/console.rs (standard library
-# only), built with plain rustc and copied to the program's name.
+# The `.com` is the console launcher, the package apps/pleochroma-worker-console (standard
+# library and the system bindings only): cargo builds, tests and lints it like every other
+# package, and its output is copied to the program's name.
 #
 # Runs when a release is published, from the release's tag, and by hand for an existing release.
 # A run by hand builds the release's source with the build scripts (scripts/) of the branch it
 # was started on, so a script fix can rebuild an existing release without moving its tag.
-# The tag must match the workspace version (v0.12.4 for 0.12.4). One PGO build takes about
+# The tag must match the workspace version (v0.13.0 for 0.13.0). One PGO build takes about
 # 1.5 to 3 hours; the eight run in parallel.
 
 on:
@@ -145,7 +146,7 @@ jobs:
 
       - name: Install Rust with the LLVM tools
         run: |
-          rustup toolchain install stable --profile minimal --component llvm-tools
+          rustup toolchain install stable --profile minimal --component llvm-tools --component clippy
           rustup default stable
           rustc -vV
 
@@ -154,16 +155,34 @@ jobs:
           ./scripts/pgo-build.ps1 -Target worker -Cpu ${{ matrix.cpu }} -Gpu ${{ matrix.compute }} -OutDir out
           if ($LASTEXITCODE -ne 0) { throw 'The PGO build failed.' }
 
+      # The adaptive-sampling build of the worker is linted and tested like the default one, and
+      # the window harness (`tests/gui_screens.rs`, `test = false`, so no plain `cargo test`
+      # builds it) is built and linted with the debug info the harness needs.
+      - name: Lint and test the worker with adaptive sampling
+        run: |
+          cargo clippy -p pleochroma-worker --all-targets --features adaptive-sampling -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Clippy found problems with adaptive sampling.' }
+          cargo test -p pleochroma-worker --lib --features adaptive-sampling
+          if ($LASTEXITCODE -ne 0) { throw 'The worker tests failed with adaptive sampling.' }
+
+      - name: Build and lint the window harness
+        env:
+          SLINT_EMIT_DEBUG_INFO: '1'
+        run: |
+          cargo clippy -p pleochroma-worker --test gui_screens --features gui -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Clippy found problems in the window harness.' }
+          cargo test -p pleochroma-worker --test gui_screens --features gui --no-run
+          if ($LASTEXITCODE -ne 0) { throw 'The window harness does not build.' }
+
       - name: Build the console launcher
         run: |
-          rustc --edition 2024 --test apps/pleochroma-worker/src/bin/console.rs -o console-tests.exe
-          if ($LASTEXITCODE -ne 0) { throw 'The launcher tests do not compile.' }
-          ./console-tests.exe
+          cargo clippy -p pleochroma-worker-console --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Clippy found problems in the launcher.' }
+          cargo test -p pleochroma-worker-console
           if ($LASTEXITCODE -ne 0) { throw 'The launcher tests failed.' }
-          rustc --edition 2024 -C opt-level=3 -C codegen-units=1 -C strip=symbols `
-            --crate-name pleochroma_worker_console apps/pleochroma-worker/src/bin/console.rs `
-            -o pleochroma-worker-console.exe
+          cargo build --release -p pleochroma-worker-console
           if ($LASTEXITCODE -ne 0) { throw 'The launcher does not compile.' }
+          Copy-Item -Force target/release/pleochroma-worker-console.exe pleochroma-worker-console.exe
 
       - name: Attach the program and its console twin
         env:

@@ -106,7 +106,7 @@ impl AbsorptionTensor3 {
 /// products; and after internal reflections its azimuth drifts off the assigned mode's axis,
 /// because `apply_tir_bounce` scales only the magnitude.
 ///
-/// The per-channel driver is `raytracer::absorption::channel_absorption_alphas_assigned`.
+/// The per-channel driver is `raytracer::absorption::channel_absorption_alphas_solved`.
 /// An isotropic material has no meaningful eigenmode assignment, so that driver handles it
 /// without this function.
 #[must_use]
@@ -123,7 +123,7 @@ pub fn assigned_mode_alpha(tensor: &AbsorptionTensor3, e_mode_hat: Vec3) -> f32 
 /// - Extraordinary mode: the e-mode's E-field does NOT lie perpendicular to `k_hat` (that
 ///   would be D, not E) -- it lies IN the `(k_hat, c_axis)` plane, perpendicular to the
 ///   Poynting vector `S` (`S` from [`BirefringenceParams::extraordinary_poynting_dir`],
-///   evaluated at the hero channel's own `n_o_hero`/`n_e_hero` -- the walk-off direction
+///   evaluated at the hero channel's own `n_ord_hero`/`n_ext_hero` -- the walk-off direction
 ///   is a per-ray geometric quantity, not per-channel). Computed as
 ///   `normalize((k_hat x c_axis) x S)`: `k_hat x c_axis` is the ordinary axis direction
 ///   (unnormalized), so this is perpendicular to both the ordinary axis and `S`, which
@@ -135,16 +135,12 @@ pub fn assigned_mode_alpha(tensor: &AbsorptionTensor3, e_mode_hat: Vec3) -> f32 
 /// ordinary there (no birefringence along the optic axis), and the `(k_hat, c_axis)`
 /// plane itself is undefined.
 #[must_use]
-#[expect(
-    clippy::similar_names,
-    reason = "n_o_hero/n_e_hero are the established ordinary/extraordinary index pair"
-)]
 pub fn assigned_mode_e_field_uniaxial(
     k_hat: Vec3,
     c_axis: Vec3,
     is_extraordinary: bool,
-    n_o_hero: f32,
-    n_e_hero: f32,
+    n_ord_hero: f32,
+    n_ext_hero: f32,
 ) -> Vec3 {
     if !is_extraordinary {
         return BirefringenceParams::ordinary_eigen_polarization(k_hat, c_axis);
@@ -153,7 +149,7 @@ pub fn assigned_mode_e_field_uniaxial(
     if k_cross_c.length_squared() < 1e-8 {
         return BirefringenceParams::extraordinary_eigen_polarization(k_hat, c_axis);
     }
-    let s = BirefringenceParams::extraordinary_poynting_dir(k_hat, c_axis, n_o_hero, n_e_hero);
+    let s = BirefringenceParams::extraordinary_poynting_dir(k_hat, c_axis, n_ord_hero, n_ext_hero);
     k_cross_c.cross(s).normalize()
 }
 
@@ -170,8 +166,7 @@ pub fn assigned_mode_e_field_uniaxial(
 /// materials are automatically azimuth-independent with no special case needed here.
 ///
 /// Not used by the interior transport path, which calls [`assigned_mode_alpha`] instead.
-/// Kept for the unit tests and the Tier 2 GPU harness (`renderer::gpu::transport_check`),
-/// which pin [`pleochroic_channel_alpha`] (built on this) against its WGSL translation.
+/// Kept for the unit tests, which pin [`pleochroic_channel_alpha`] (built on this).
 #[must_use]
 pub fn effective_pleochroic_alpha(
     tensor: &AbsorptionTensor3,
@@ -189,6 +184,33 @@ pub fn effective_pleochroic_alpha(
     p.mul_add(alpha_polarized - alpha_unpolarized, alpha_unpolarized)
 }
 
+/// The inputs of [`pleochroic_channel_alpha`].
+///
+/// They are the material coefficients (`alpha_o`, `alpha_e`, and `alpha_beta` for a biaxial
+/// material), the axes (`c_axis`, `s_axis`), the propagation direction, the two eigenmodes and
+/// the channel's Stokes vector.
+#[derive(Clone, Copy)]
+pub struct PleochroicChannel<'a> {
+    /// Absorption coefficient of the ordinary ray.
+    pub alpha_o: f32,
+    /// Absorption coefficient of the extraordinary ray.
+    pub alpha_e: f32,
+    /// The third coefficient of a genuinely biaxial material; `None` builds the uniaxial tensor.
+    pub alpha_beta: Option<f32>,
+    /// The optic axis.
+    pub c_axis: Vec3,
+    /// The Stokes frame's reference axis.
+    pub s_axis: Vec3,
+    /// The propagation direction.
+    pub propagation_dir: Vec3,
+    /// The first eigenmode direction.
+    pub eigenmode_a: Vec3,
+    /// The second eigenmode direction.
+    pub eigenmode_b: Vec3,
+    /// The channel's own Stokes vector.
+    pub stokes: &'a StokesVector,
+}
+
 /// Beer-Lambert absorption coefficient for one spectral channel, from its own Stokes vector.
 ///
 /// The channel's electric-field direction comes from `stokes` (see
@@ -200,29 +222,20 @@ pub fn effective_pleochroic_alpha(
 /// `BiaxialIndicatrix::eigen_polarizations`. `None` builds the uniaxial tensor.
 ///
 /// Not used by the interior transport path (see [`effective_pleochroic_alpha`]). Kept for the
-/// unit tests and the Tier 2 GPU harness.
+/// unit tests.
 #[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "argument order deliberately mirrors transport_physics.wgsl's \
-              pleochroic_channel_alpha/pleochroic_channel_alpha_biaxial (alpha_o, \
-              alpha_e, [alpha_beta,] c_axis, s_axis, propagation_dir, eigen_a, eigen_b, \
-              stokes) one-for-one; bundling these into a context struct here would break \
-              that correspondence and make it harder to check the CPU and GPU paths \
-              against each other, which is the whole point of this function existing \
-              as a direct WGSL mirror"
-)]
-pub fn pleochroic_channel_alpha(
-    alpha_o: f32,
-    alpha_e: f32,
-    alpha_beta: Option<f32>,
-    c_axis: Vec3,
-    s_axis: Vec3,
-    propagation_dir: Vec3,
-    eigenmode_a: Vec3,
-    eigenmode_b: Vec3,
-    stokes: &StokesVector,
-) -> f32 {
+pub fn pleochroic_channel_alpha(channel: PleochroicChannel<'_>) -> f32 {
+    let PleochroicChannel {
+        alpha_o,
+        alpha_e,
+        alpha_beta,
+        c_axis,
+        s_axis,
+        propagation_dir,
+        eigenmode_a,
+        eigenmode_b,
+        stokes,
+    } = channel;
     let tensor = alpha_beta.map_or_else(
         || AbsorptionTensor3::uniaxial(alpha_o, alpha_e, c_axis),
         |beta| AbsorptionTensor3::biaxial(alpha_o, beta, alpha_e, c_axis),

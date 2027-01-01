@@ -1,0 +1,195 @@
+import { ScrollView } from "std-widgets.slint";
+import { FollowCombo } from "follow_controls.slint";
+import { Theme } from "../theme.slint";
+import { EditorModel } from "../models/editor.slint";
+import { GuideModel } from "../models/guide.slint";
+import { HelpTopics } from "../models/help.slint";
+import { HelpButton } from "help_button.slint";
+import { ActionButton } from "chip_toggle.slint";
+import { SettingLabel } from "settings_dialog/setting_label.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
+
+// The gear-remap confirmation, a real modal mounted by `app.slint` so it blocks
+// like every other confirmation in this app (`RetargetDialog`/`NewDesignDialog`)
+// and cannot be missed behind a collapsed "DESIGN" section or left open behind
+// other work. The Rust side refuses a stale Confirm (it compares
+// `EditorState::generation` against the value captured when the dialog opened).
+// The Rounding selector lets a cutter keep indices deliberately placed on a
+// half-tooth from being silently moved by Nearest; the Rust side recomputes the
+// preview rows (and the count of rounded ones) on change, so the preview stays honest. The Simple interface
+// leaves the Rounding selector out and keeps Nearest.
+export component GearRemapDialog inherits ModalScope {
+    title: "Confirm Index Remap";
+    layer: 404;
+    can_confirm: true;
+    accessible-description: "Every tier's indices are recomputed for the new gear. Confirm Remap applies it, Cancel keeps the old gear.";
+    confirmed => { EditorModel.gear_remap_confirm(); }
+    dismissed => { EditorModel.gear_remap_cancel(); }
+
+    // The Rounding selector's pick (0 Nearest, 1 Floor, 2 Ceil). The dialog is mounted afresh on
+    // every opening and Rust starts each remap at Nearest, so it starts at 0 too.
+    property <int> rounding_index: 0;
+
+    Rectangle {
+        width: min(560px, root.width - 40px);
+        height: min(card.preferred-height, root.height - 40px);
+        background: Theme.surface-dialog;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.modal-shadow;
+        clip: true;
+
+        Shield {}
+
+        card := VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                Text { text: "Confirm Index Remap"; font-size: 14px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    help := HelpButton {
+                        topic: HelpTopics.gear-remap;
+                        hint: "Open the manual page on changing the gear";
+                    }
+                }
+            }
+            Text {
+                text: "Index gear " + EditorModel.gear_remap_from_gear + " → " + EditorModel.gear_remap_to_gear + " teeth";
+                font-size: 11px;
+                color: Theme.text-muted;
+                accessible-role: AccessibleRole.text;
+            }
+            Text {
+                text: "Every tier's indices are renumbered for the new gear. It is one step you can undo.";
+                font-size: 11px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+
+            // The table header and the rows share one geometry: a 64px Tier column, then the Now and
+            // After columns split what is left. Children are placed by hand (not by a layout) so
+            // every row's columns sit on the same x and a wrapped list's height is exact.
+            HorizontalLayout {
+                padding-right: 12px;
+                Rectangle {
+                    height: 14px;
+                    Text { x: 0px; width: 64px; text: "Tier"; font-size: 10px; font-weight: 700; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+                    Text { x: 74px; width: (parent.width - 94px) / 2; text: "Now (" + EditorModel.gear_remap_from_gear + ")"; font-size: 10px; font-weight: 700; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+                    Text { x: 84px + (parent.width - 94px) / 2; width: (parent.width - 94px) / 2; text: "After (" + EditorModel.gear_remap_to_gear + ")"; font-size: 10px; font-weight: 700; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                min-height: 60px;
+                preferred-height: min(rows.preferred-height, 260px);
+                rows := VerticalLayout {
+                    padding-right: 12px;
+                    spacing: 0px;
+                    for row in EditorModel.gear_remap_rows: VerticalLayout {
+                        spacing: 0px;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "Tier " + row.name + ": " + row.old_indices + " becomes " + row.new_indices + (row.non_integral ? ", rounded to a whole tooth" : "");
+                        Rectangle {
+                            height: max(tier_col.preferred-height, max(old_text.preferred-height, new_text.preferred-height)) + 10px;
+                            tier_col := VerticalLayout {
+                                x: 0px;
+                                y: 5px;
+                                width: 64px;
+                                spacing: 3px;
+                                alignment: start;
+                                Text { text: row.name; font-size: 11px; font-weight: 700; color: Theme.text-primary; overflow: elide; }
+                                if row.non_integral: Rectangle {
+                                    height: badge_text.preferred-height + 2px;
+                                    width: badge_text.preferred-width + 10px;
+                                    background: Theme.accent-amber.with-alpha(0.16);
+                                    border-radius: Theme.radius-sm;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-amber;
+                                    badge_text := Text { text: "Rounded"; font-size: 9px; font-weight: 600; color: Theme.text-primary; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                            }
+                            old_text := Text { x: 74px; y: 5px; width: (parent.width - 94px) / 2; text: row.old_indices; font-size: 10px; color: Theme.text-secondary; wrap: word-wrap; }
+                            new_text := Text { x: 84px + (parent.width - 94px) / 2; y: 5px; width: (parent.width - 94px) / 2; text: row.new_indices; font-size: 10px; color: Theme.text-primary; wrap: word-wrap; }
+                        }
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                    }
+                }
+            }
+
+            // The legend and the Rounding selector: rounding only matters when a row is rounded.
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                if EditorModel.gear_remap_rounded_count > 0: Text {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    text: (EditorModel.gear_remap_rounded_count == 1 ? "1 tier falls" : EditorModel.gear_remap_rounded_count + " tiers fall")
+                        + " between two teeth of the new gear; "
+                        + (EditorModel.gear_remap_rounded_count == 1 ? "its indices are" : "their indices are")
+                        + " rounded to the "
+                        + (root.rounding_index == 1 ? "tooth below." : (root.rounding_index == 2 ? "tooth above." : "nearest tooth."));
+                    font-size: 10px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+                if GuideModel.shows_advanced() && EditorModel.gear_remap_rounded_count > 0: HorizontalLayout {
+                    spacing: 6px;
+                    SettingLabel {
+                        horizontal-stretch: 0;
+                        width: 56px;
+                        text: "Rounding";
+                        hint: "How an index that does not land on a whole tooth of the\nnew gear is rounded: to the nearest tooth (the usual),\ndown, or up. Pick Floor or Ceil to keep a position you\nplaced on a half tooth from moving the other way.";
+                    }
+                    rounding_combo := FollowCombo {
+                        width: 110px;
+                        options: ["Nearest", "Floor", "Ceil"];
+                        index: root.rounding_index;
+                        label: "Rounding";
+                        hint: "How an index between two teeth is rounded in the new gear.";
+                        picked(i) => {
+                            root.rounding_index = i;
+                            EditorModel.gear_remap_set_rounding(i);
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                cancel_button := ActionButton {
+                    width: max(84px, self.natural_width);
+                    text: "Cancel";
+                    hint: "Keep the old gear and change nothing.";
+                    fill: Theme.surface-raised;
+                    hover_fill: Theme.border-dialog;
+                    ink: Theme.text-secondary;
+                    edge: Theme.surface-raised;
+                    clicked => { EditorModel.gear_remap_cancel(); }
+                }
+                confirm_button := ActionButton {
+                    width: max(120px, self.natural_width);
+                    text: "Confirm Remap";
+                    hint: "Renumber every tier's indices for the new gear. It is one step you can undo.";
+                    weight: 700;
+                    fill: Theme.accent-cyan;
+                    hover_fill: Theme.accent-cyan-hover;
+                    ink: Theme.text-on-accent;
+                    edge: Theme.accent-cyan;
+                    clicked => { EditorModel.gear_remap_confirm(); }
+                }
+            }
+        }
+    }
+}

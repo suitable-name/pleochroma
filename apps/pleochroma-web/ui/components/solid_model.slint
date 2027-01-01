@@ -9,13 +9,12 @@ export global SolidModel {
     // The desktop's `SolidPreviewModel.status`: why nothing (or a held-over solid)
     // shows -- "Unbounded: ...", "Preview cannot be solved: ...", or "".
     in property <string> status: "";
-    // The shown solid is one edit behind the design (`frame.stale`, set in `views/present.rs`).
-    in property <bool> stale: false;
     // The facet under the pointer ("Crown Main -- index 12 of 96 ..."), or the last
     // clicked facet's label once the pointer leaves it (the desktop's rule).
     in property <string> hover-text: "";
-    // "Preform" pill: draw the rough's own bounding planes (tinted) or hide them.
-    in-out property <bool> show-preform: true;
+    // "Tint preform faces" pill: tint the faces of the rough that are still on the stone. The
+    // faces are always drawn; the switch only colors them.
+    in-out property <bool> tint-preform: true;
     // "Cut" slider, in the desktop's terms: -1 is the finished stone, -2 the rough, and
     // `n >= 0` the stone through steps 0..=n of the CUTTING ORDER (the first n + 1 steps, the
     // order Cutting Mode follows, concave tiers included). Rust writes the three properties
@@ -31,6 +30,12 @@ export global SolidModel {
     in property <string> cut-label: "Cut: Finished";
     // A small "12.3 ms" readout of the last frame's plan + raster time.
     in property <string> timing-text: "";
+    // The figures card at the left of the picture is folded to one line (the card's chevron;
+    // the desktop's `ViewportModel.figures_folded`).
+    in-out property <bool> figures-folded: false;
+    // The card's "?" popover, "How the Figures Are Measured", is open (the desktop's
+    // `ViewportModel.figures_help_open`).
+    in-out property <bool> figures-help-open: false;
 
     // -- Diagram tab (view mode 3) -----------------------------------------------
     in property <image> diagram-frame;
@@ -69,7 +74,7 @@ export global SolidModel {
     callback step-selection(int);
     // Escape in the view: nothing selected.
     callback clear-selection();
-    // `show-preform` or `enlarged-panel` changed: replan.
+    // `tint-preform` or `enlarged-panel` changed: replan.
     callback options-changed();
     // The Cut slider was moved by hand to this handle value: Rust turns it into `tier-cutoff`,
     // tells the lesson and replans.

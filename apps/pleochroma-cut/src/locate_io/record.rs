@@ -1,31 +1,35 @@
-//! A located inclusion as the session remembers it: its marks, the rig it was located with and
-//! the alignment, so that it can be solved again, for example after the rig was calibrated
-//! anew.
+//! A located inclusion as the session remembers it: its marks, the rig it was located with, as
+//! it was then, and the alignment, so that it can be solved again, for example after the rig
+//! was calibrated anew.
 //!
-//! The saved-plan format stores only an inclusion's mesh, so records live in session memory.
-//! The serde derives keep them plain data.
+//! Records live as long as the window's session; a saved plan keeps only the inclusion's mesh.
 
-use pleochroma_cut_core::rough_plan::locate::Rigid;
-use serde::{Deserialize, Serialize};
+use pleochroma_cut_core::rough_plan::{
+    locate::{RigProfile, Rigid},
+    shape::hull::ScanLineage,
+};
 
 use super::marks::MarkSet;
 
 /// One inclusion that was located from photos and added to the rough.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LocatedRecord {
-    /// The rig it was located with, by name.
-    pub rig_name: String,
-    /// The marks, in the pixels of the photos.
+    /// The rig it was located with, as it was then.
+    pub rig: RigProfile,
+    /// The marks, as fractions of the pictures.
     pub marks: MarkSet,
     /// The mesh-to-rig alignment used.
     pub alignment: Rigid,
+    /// The scan and scale the alignment was fitted to.
+    pub scan: ScanLineage,
     /// The located position in the rough's frame, in mm.
     pub position_mm: [f64; 3],
     /// The radius of the shell that was added, in mm.
     pub radius_mm: f64,
     /// The margin that was added, in mm.
     pub margin_mm: f64,
-    /// The uncertainty (RMS) when it was located, in mm.
+    /// The residual RMS of the rays when it was located, in mm (how well the rays agree; not the
+    /// position uncertainty, which near-parallel rays leave large with a residual of zero).
     pub rms_mm: f64,
 }
 
@@ -39,7 +43,7 @@ impl LocatedRecord {
             self.radius_mm,
             self.margin_mm,
             self.marks.marked_views(),
-            self.rig_name
+            self.rig.name
         )
     }
 }
@@ -47,17 +51,21 @@ impl LocatedRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::locate_io::marks::{ClickMode, MarkKind};
+    use crate::locate_io::marks::MarkLayer;
 
     fn record() -> LocatedRecord {
         let mut marks = MarkSet::new(3);
         for view in [0, 2] {
-            marks.click(view, ClickMode::Mark(MarkKind::Point), [10.0, 20.0]);
+            marks.click(view, MarkLayer::Inclusion, [10.0, 20.0]);
         }
         LocatedRecord {
-            rig_name: "Bench".to_owned(),
+            rig: RigProfile::new("Bench", Vec::new(), 1.5),
             marks,
             alignment: Rigid::IDENTITY,
+            scan: ScanLineage {
+                scan: 7,
+                scale: 1.0,
+            },
             position_mm: [1.0, 2.5, 3.0],
             radius_mm: 0.5,
             margin_mm: 0.3,
@@ -73,10 +81,11 @@ mod tests {
         );
     }
 
+    /// Fails if the session record, or the marks it keeps, get a storage format again.
     #[test]
-    fn a_record_round_trips_through_json_so_it_can_be_solved_again() {
-        let text = serde_json::to_string(&record()).expect("serialize");
-        let back: LocatedRecord = serde_json::from_str(&text).expect("deserialize");
-        assert_eq!(back, record());
+    fn a_record_has_no_storage_format() {
+        let word = concat!("ser", "de");
+        assert!(!include_str!("record.rs").contains(word));
+        assert!(!include_str!("marks.rs").contains(word));
     }
 }

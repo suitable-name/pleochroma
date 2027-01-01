@@ -8,7 +8,7 @@
 //! while it exists (`refresh::replan_provisional`).
 
 use super::{
-    VIEWS, cutoff, drag::notify_edit, place, place::pointer_to_pick, set_hint, with_views,
+    VIEWS, cutoff, drag::notify_edit, place, place::pointer_to_pick, queue, set_hint, with_views,
 };
 use crate::{
     AppWindow, ManipulateModel,
@@ -19,18 +19,17 @@ use crate::{
     editor::{edit::Dirty, guide::raise},
     views::{request_refresh, select_tier, state::ViewsState},
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{ConstraintTier, Edit};
 use pleochroma_editor::{
     guide::viewing_events as events,
     manipulate::{
-        DiscardReason, ProvisionalSlice, SliceLine, SliceSide, Snapshot,
+        DiscardReason, DrawnFrame, ProvisionalSlice, SliceLine, SliceSide, Snapshot,
         gesture::tier_label,
+        pick_mode::PickExit,
         provisional::{CornerPoints, resting_hint as resting_hint_text, session_outlives},
         text,
     },
 };
-use pleochroma_web_core::guide_events::depth_cut_completed;
 use slint::ComponentHandle;
 use std::sync::Arc;
 
@@ -43,6 +42,7 @@ pub(super) fn resting_hint(ui: &AppWindow, views: &ViewsState) {
         cutoff(ui),
         model.get_slice_mode(),
         model.get_slice_symmetric(),
+        text::InputStyle::Pointer,
     );
     set_hint(ui, &hint);
 }
@@ -53,27 +53,14 @@ pub(super) fn sync_outline(views: &mut ViewsState) -> bool {
     let Some(session) = views.manip.provisional.as_mut() else {
         return false;
     };
-    let Some((changed, ids)) = session.take_outline_update(views.geometry.as_ref()) else {
+    let drawn = DrawnFrame::of(&views.tables, views.held_over);
+    let frame = views.geometry.as_ref().map(|geometry| (geometry, drawn));
+    let Some((changed, ids)) = session.take_outline_update(frame) else {
         return false;
     };
     // The frame that just landed may be the answer to a depth edit: the new facet now reaches
     // the stone. The event is raised by `refresh` once the borrows are released.
-    let requested = session.tier().and_then(|tier| match &tier.constraint {
-        MeetConstraint::ScaleReference(mast) => Some(*mast),
-        _ => None,
-    });
-    let landed = session
-        .masts
-        .as_ref()
-        .and_then(|masts| masts.get(session.tier_index))
-        .map(|solved| solved.mast);
-    let may_keep = session.may_keep();
-    if depth_cut_completed(
-        &mut views.manip.pending_depth_mast,
-        requested,
-        landed,
-        may_keep,
-    ) {
+    if session.take_depth_cut() {
         views.manip.due_events.push(events::SLICE_CUTS_STONE);
     }
     if changed {
@@ -83,12 +70,11 @@ pub(super) fn sync_outline(views: &mut ViewsState) -> bool {
     true
 }
 
-/// Renders the provisional design again: a replan stamped `PROVISIONAL_GENERATION`
+/// Renders the provisional design again: a replan stamped with the session's provisional tag
 /// (`refresh::replan_provisional`), chained from the session's own masts.
 pub(super) fn resubmit(ctx: &Ctx) {
     with_views(|views| {
         views.force_replan = true;
-        views.manip.provisional_followup = false;
     });
     request_refresh(ctx);
 }
@@ -97,8 +83,6 @@ pub(super) fn resubmit(ctx: &Ctx) {
 /// re-renders.
 pub(super) fn restore_tier(ctx: &Ctx, snapshot: Snapshot) {
     let restored = with_views(|views| {
-        // The depth the session had is back: no frame answers the cancelled drag.
-        views.manip.pending_depth_mast = None;
         views
             .manip
             .provisional
@@ -113,13 +97,13 @@ pub(super) fn restore_tier(ctx: &Ctx, snapshot: Snapshot) {
 /// Removes the session and everything drawn for it (outline, a drag on it, the
 /// buttons), and owes the views a replan of the committed design.
 fn tear_down(ui: &AppWindow, views: &mut ViewsState) -> Option<ProvisionalSlice> {
-    let session = views.manip.provisional.take()?;
+    let session = views.manip.end_provisional()?;
     views.manip.provisional_selected = None;
-    views.manip.provisional_followup = false;
-    views.manip.pending_depth_mast = None;
     let dragging_it = views.manip.drag.as_ref().is_some_and(|d| d.provisional);
     if dragging_it {
         views.manip.drag = None;
+        // Its queued sample goes with it.
+        queue::clear();
     }
     let model = ui.global::<ManipulateModel>();
     model.set_provisional_active(false);
@@ -136,7 +120,7 @@ fn tear_down(ui: &AppWindow, views: &mut ViewsState) -> Option<ProvisionalSlice>
 
 /// Drops the provisional slice (Discard, Escape, leaving Slice mode, an edit underneath
 /// it). A no-op without a session.
-fn discard(ctx: &Ctx, reason: DiscardReason) {
+pub(super) fn discard(ctx: &Ctx, reason: DiscardReason) {
     let Some(ui) = ctx.ui.upgrade() else {
         return;
     };
@@ -207,6 +191,8 @@ fn toggled(ctx: &Ctx) {
         return;
     };
     if ui.global::<ManipulateModel>().get_slice_mode() {
+        // The two tools exclude each other: arming Slice ends pick mode first.
+        super::pick::leave(ctx, PickExit::Slice);
         with_views(|views| views.manip.hover_hint_active = false);
         // A lesson step may wait for Slice mode to be switched on.
         raise(ctx, events::SLICE_STARTED);
@@ -232,6 +218,9 @@ fn set_line(ui: &AppWindow, start: (f32, f32), end: (f32, f32)) {
 
 /// `ManipulateModel.slice-begin`: the press that starts a line.
 fn begin(ctx: &Ctx, x: f32, y: f32) {
+    if !crate::editor::settle_in_place(ctx) {
+        return;
+    }
     let Some(ui) = ctx.ui.upgrade() else {
         return;
     };
@@ -253,7 +242,7 @@ fn move_to(ctx: &Ctx, x: f32, y: f32) {
 }
 
 /// `ManipulateModel.slice-cancel`: Escape (or a cancelled pointer) mid-line.
-fn cancel_gesture(ctx: &Ctx) {
+pub(super) fn cancel_gesture(ctx: &Ctx) {
     with_views(|views| views.manip.slice_gesture = None);
     if let Some(ui) = ctx.ui.upgrade() {
         ui.global::<ManipulateModel>().set_slice_line_visible(false);
@@ -288,16 +277,23 @@ fn end(ctx: &Ctx, x: f32, y: f32) {
         set_hint(&ui, text::SLICE_NEEDS_PICTURE_HINT);
         return;
     };
-    if install(ctx, line, SliceSide::Right, corners) {
+    if install(ctx, line, SliceSide::Right, corners, false) {
         // A lesson step may wait for a line to become a provisional tier.
         raise(ctx, events::SLICE_DRAWN);
     }
 }
 
-/// Builds the session for `line` cutting away `side`, renders it and words the hint. A
-/// degenerate line leaves everything as it was and says why. Returns whether the session was
-/// built.
-fn install(ctx: &Ctx, line: SliceLine, side: SliceSide, corners: CornerPoints) -> bool {
+/// Builds the session for `line` cutting away `side`, renders it and words the hint. With
+/// `carry_depth` the depth the previous session had dragged in is kept on the new side
+/// (Flip). A degenerate line leaves everything as it was and says why. Returns whether the
+/// session was built.
+fn install(
+    ctx: &Ctx,
+    line: SliceLine,
+    side: SliceSide,
+    corners: CornerPoints,
+    carry_depth: bool,
+) -> bool {
     let Some(ui) = ctx.ui.upgrade() else {
         return false;
     };
@@ -319,18 +315,20 @@ fn install(ctx: &Ctx, line: SliceLine, side: SliceSide, corners: CornerPoints) -
             })
             .map(|session| (session, app.selected_tier))
     };
-    let Some((session, selected)) = built else {
+    let Some((mut session, selected)) = built else {
         set_hint(&ui, text::SLICE_TOO_SHORT_HINT);
         return false;
     };
-    let label = session.label().unwrap_or_default();
-    with_views(|views| {
+    let label = with_views(|views| {
         views.manip.hover_hint_active = false;
-        views.manip.provisional = Some(session);
+        if carry_depth && let Some(previous) = views.manip.provisional.as_ref() {
+            session.carry_depth_from(previous);
+        }
+        let label = session.label().unwrap_or_default();
+        views.manip.begin_provisional(session);
         views.manip.provisional_selected = selected;
-        views.manip.provisional_followup = false;
-        views.manip.pending_depth_mast = None;
         views.force_replan = true;
+        label
     });
     model.set_provisional_label(label.as_str().into());
     model.set_provisional_active(true);
@@ -354,7 +352,7 @@ fn flip(ctx: &Ctx) {
         })
     });
     if let Some((line, side, corners)) = again
-        && install(ctx, line, side, corners)
+        && install(ctx, line, side, corners, true)
     {
         // A lesson step may wait for the cut to be flipped to the other side.
         raise(ctx, events::SLICE_FLIPPED);
@@ -391,7 +389,7 @@ fn keep(ctx: &Ctx) {
     if ui.global::<ManipulateModel>().get_dragging() || expire_if_stale(ctx) {
         return;
     }
-    let Some((tier, facet_count, may_keep)) = VIEWS.with(|cell| {
+    let Some((tier, facet_count, may_keep, no_depth_hint)) = VIEWS.with(|cell| {
         cell.borrow()
             .manip
             .provisional
@@ -401,6 +399,7 @@ fn keep(ctx: &Ctx) {
                     session.tier()?.clone(),
                     session.facet_count(),
                     session.may_keep(),
+                    session.no_depth_hint(),
                 ))
             })
     }) else {
@@ -409,8 +408,8 @@ fn keep(ctx: &Ctx) {
     // A freshly sliced tier sits at the tangency mast: its facet has no area, so keeping
     // it would add a tier that cuts nothing. Enter and the button both land here.
     if !may_keep {
-        set_hint(&ui, text::SLICE_NO_DEPTH_HINT);
-        show_message(ctx, MessageKind::Info, text::SLICE_NO_DEPTH_HINT);
+        set_hint(&ui, no_depth_hint);
+        show_message(ctx, MessageKind::Info, no_depth_hint);
         return;
     }
     let applied = {
@@ -421,7 +420,7 @@ fn keep(ctx: &Ctx) {
             return;
         };
         let index = design.session.design.tiers.len();
-        design.session.history.end_coalesce_run();
+        design.session.end_coalesce_run();
         design
             .session
             .apply(Edit::AddTier {

@@ -4,79 +4,131 @@
 //! a thread-local; every control move recomputes the footer, the notes and `can_save` from it.
 //! No borrow of the session is held across a save, a picker or a measurement.
 
+use crate::gui::messages::MessageKind;
 use super::{
-    footer::{FooterFacts, first_picture_field, footer_text},
-    load::{self, load_job_for_edit},
-    material::{material_edit, material_names, resolve_job_material},
-    naming::{JobKindTag, name_from_template, reserve_excluding},
-    save::{
-        EditDeps, Requeue, SaveOutcome, deps, insert_job_after, install_deps, prepared_job,
-        save_edit,
-    },
+    curve_state::Measurement,
+    footer::{EditKind, FooterFacts, Motion, VideoChanges, first_picture_field, footer_text},
+    hdr_locate::{self, HDR_CHECKING_TEXT},
+    load::load_from,
+    material::{material_edit, resolve_job_material},
+    naming::name_from_template,
+    output::job_to_name,
+    save::{EditDeps, deps, duplicate_on, install_deps, on_job_writer},
+    save_gates::{Blocker, SaveAction, SaveFacts, SaveGates, long_run_note},
     seed::{
-        Controls, CurveKey, MeasuredCurves, Seed, curve_key, edit_from_controls, effective_axes,
-        publish_notes, publish_static, read_controls, write_controls,
+        Controls, SESSION, Seed, effective_axes, publish_notes, publish_static, read_controls,
+        step_pending, write_controls,
     },
     video_curves::spawn_measure,
 };
 use crate::{
     JobEditModel, MainWindow, RenderJobsModel,
-    bridge::render_thread::RenderContext,
+    bridge::render_thread::{RenderContext, ray_approximation_note},
     gui::{
-        pickers::{PickerFilter, PickerKind, PickerRequest, pick},
-        render_jobs::controller::is_running,
-        show_toast,
-        tilt::video_export::params::pose_count,
+        background::{Lost, Question, run_in_background, settled},
+        pickers::{PickerKind, PickerRequest, pick},
+        render_jobs::{
+            controller::{is_running, job_changed},
+            convert::job_state,
+            tray_notice::{toast_kind, with_notice},
+        },
+        show_toast, vault_desk,
+        window_local::window_local,
     },
     settings::SettingsPersister,
 };
-use pleochroma_net::messages::{content_hash, hash_hex};
+use pleochroma::optics::materials::GemMaterial;
+use pleochroma_net::scene::effects::SceneEffects;
 use pleochroma_render_jobs::{
     JobKind, RenderJobFile,
-    edit::{JobEdit, edit_rule},
-    job::OverlaySelection,
-    state::JobState,
+    edit::{EditRefusal, JobEdit, Requeue, edit_rule},
+    job::{MAX_FRAMES, MAX_TILT_AXES, OverlaySelection},
+    tilt,
 };
-use pleochroma_vault::db::sqlite::{Database, ExpectedRow};
+use pleochroma_vault::{
+    db::sqlite::ExpectedRow,
+    model::render_job::RenderJobMeta,
+};
+use saving::{Reading, do_save, read_settings};
 use slint::{ComponentHandle as _, Weak};
 use std::{
-    cell::RefCell,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
-thread_local! {
-    /// The edit that is open (UI thread only).
-    static SESSION: RefCell<Option<Seed>> = const { RefCell::new(None) };
+mod saving;
+
+window_local! {
+    /// The newest Edit or Load the Job Again.
+    pub(super) static OPENING: Question, holds: |_| false;
+}
+
+/// One of the dialog's status switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusFlag {
+    /// A curve measurement is running.
+    Measuring,
+    /// The save was refused.
+    Refused,
+    /// A press of Save Changes only confirms the long run.
+    SaveNeedsConfirmation,
+    /// A press of Save as New Job only confirms the long run.
+    SaveAsNewNeedsConfirmation,
+    /// The step is still being typed.
+    StepUnfinished,
+}
+
+impl StatusFlag {
+    /// This flag's bit in a [`StatusFlags`].
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// The dialog's status switches as a bit set over [`StatusFlag`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StatusFlags(u8);
+
+impl StatusFlags {
+    /// These flags, plus `flag` when `on`.
+    #[must_use]
+    const fn with(self, flag: StatusFlag, on: bool) -> Self {
+        if on { Self(self.0 | flag.bit()) } else { self }
+    }
+
+    /// Whether `flag` is on.
+    #[must_use]
+    const fn has(self, flag: StatusFlag) -> bool {
+        self.0 & flag.bit() != 0
+    }
 }
 
 /// The dialog's status as one refresh computed it.
 struct Status {
     footer: String,
-    can_save: bool,
-    measuring: bool,
+    gates: SaveGates,
+    flags: StatusFlags,
     message: String,
-    refused: bool,
+    /// The long-run sentence above the buttons; empty when the video is short or a still.
+    long_run_note: String,
 }
 
 /// A curve measurement a refresh asks for: the job to measure, its axes, and what it is for.
 struct MeasureRequest {
-    id: i64,
     basis: RenderJobFile,
     axes: Vec<u32>,
-    key: CurveKey,
+    ticket: Measurement,
+    /// Raised when the dialog no longer waits for the sweep.
+    stop: Arc<AtomicBool>,
 }
 
 /// Registers every `JobEditModel` callback and the rows' `edit_job` and `duplicate_job`.
 pub(in crate::gui) fn setup(
     ui: &MainWindow,
-    db: &Arc<Mutex<Database>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
     settings_store: &Arc<SettingsPersister>,
 ) {
-    load::install_db(db);
     install_deps(EditDeps {
-        db: Arc::clone(db),
         render_ctx: Arc::clone(render_ctx),
         settings_store: Arc::clone(settings_store),
     });
@@ -91,7 +143,7 @@ pub(in crate::gui) fn setup(
     });
     model.on_cancel(with_ui(ui, close));
     model.on_rename_from_template(with_ui(ui, rename_from_template));
-    model.on_locate_hdr(with_ui(ui, locate_hdr));
+    model.on_locate_hdr(with_ui(ui, hdr_locate::locate_hdr));
     let weak = ui.as_weak();
     model.on_material_chosen(move |name| {
         if let Some(ui) = weak.upgrade() {
@@ -115,7 +167,7 @@ pub(in crate::gui) fn setup(
     let weak = ui.as_weak();
     rows.on_edit_job(move |id| {
         if let Some(ui) = weak.upgrade() {
-            open_dialog(&ui, i64::from(id));
+            open_dialog(&ui, i64::from(id), |_| ());
         }
     });
     let weak = ui.as_weak();
@@ -138,72 +190,113 @@ fn with_ui(ui: &MainWindow, f: fn(&MainWindow)) -> impl Fn() + 'static {
 
 // ---- Opening and closing ---------------------------------------------------------------
 
-/// Opens the dialog on job `id`. Returns whether it opened; a refusal shows a toast.
-fn open_dialog(ui: &MainWindow, id: i64) -> bool {
+/// Asks for job `id` and opens the dialog on it when the answer lands. `on_refusal` runs when
+/// the job cannot be edited.
+fn open_dialog(ui: &MainWindow, id: i64, on_refusal: fn(&MainWindow)) {
     if id <= 0 {
-        return false;
+        return;
     }
+    let asked = OPENING.with(Question::ask);
+    vault_desk::read(
+        ui,
+        asked,
+        move |vault| vault.read(|db| load_from(db, id)),
+        move |ui: &MainWindow, answer| land_opened(ui, id, answer, on_refusal),
+    );
+}
+
+/// Opens the dialog on the loaded job; a refusal shows a toast.
+pub(super) fn land_opened(
+    ui: &MainWindow,
+    id: i64,
+    answer: Result<Result<(RenderJobMeta, RenderJobFile), String>, Lost>,
+    on_refusal: fn(&MainWindow),
+) {
     let Some(deps) = deps() else {
-        return false;
+        return;
     };
-    let (meta, job) = match load_job_for_edit(ui, id) {
+    let (meta, job) = match settled(answer, "The job could not be opened") {
         Ok(loaded) => loaded,
         Err(sentence) => {
-            show_toast(ui, &sentence, "error");
-            return false;
+            show_toast(ui, &sentence, MessageKind::Error);
+            on_refusal(ui);
+            return;
         }
     };
-    let Some(state) = JobState::parse(&meta.state) else {
-        show_toast(
-            ui,
-            "This job has a state this version does not know.",
-            "info",
-        );
-        return false;
+    let state = job_state(meta.state);
+    let refusal = match edit_rule(state) {
+        Err(refusal) => Some(refusal.to_string()),
+        Ok(_) => is_running(id).then(|| EditRefusal::Running.to_string()),
     };
-    if let Err(sentence) = edit_rule(state) {
-        show_toast(ui, sentence, "info");
-        return false;
+    if let Some(refusal) = refusal {
+        show_toast(ui, &refusal, MessageKind::Info);
+        on_refusal(ui);
+        return;
     }
-    if is_running(id) {
-        show_toast(ui, "This job is rendering. Pause it first.", "info");
-        return false;
-    }
-    let mut materials = {
-        let ctx = RenderContext::lock(&deps.render_ctx);
-        material_names(&ctx)
-    };
+    let mut materials = deps.materials().names();
     if !materials.contains(&job.scene.material.name) {
         materials.insert(0, job.scene.material.name.clone());
     }
     let expected = ExpectedRow::from_meta(&meta);
     let seed = Seed::new(id, expected, state, job, materials);
+    forget_session();
+    ui.global::<JobEditModel>().set_requeue_question_open(false);
     write_controls(ui, &seed.controls);
     publish_static(ui, &seed);
-    SESSION.with(|cell| *cell.borrow_mut() = Some(seed));
+    let map = seed
+        .job
+        .hdr_path(Path::new(&seed.job.output).parent().unwrap_or_else(|| Path::new("")));
+    let generation = seed.generation;
+    SESSION.set(Some(seed));
     refresh(ui);
     ui.global::<JobEditModel>().set_open(true);
-    true
+    if let Some(path) = map {
+        look_for_hdr_file(ui, generation, path);
+    }
 }
 
-/// Closes the dialog and forgets the session.
-fn close(ui: &MainWindow) {
-    let old = SESSION.with(|cell| cell.borrow_mut().take());
-    drop(old);
+/// Looks once, on a thread, whether the job's HDR map is there.
+fn look_for_hdr_file(ui: &MainWindow, generation: u64, path: PathBuf) {
+    run_in_background(
+        "job-hdr-file",
+        ui,
+        move || path.exists(),
+        move |ui: &MainWindow, answer| {
+            let landed = SESSION.with_mut(|cell| {
+                cell.as_mut()
+                    .filter(|seed| seed.generation == generation)
+                    .map(|seed| seed.note_hdr_file(answer))
+                    .is_some()
+            });
+            if landed {
+                refresh(ui);
+            }
+        },
+    );
+}
+
+/// Closes the dialog and forgets the session; an answer that is still on its way does not open
+/// it again.
+pub(super) fn close(ui: &MainWindow) {
+    OPENING.with(Question::withdraw);
+    forget_session();
     let model = ui.global::<JobEditModel>();
     model.set_requeue_question_open(false);
+    model.set_step_held(false);
     model.set_open(false);
+}
+
+pub(super) fn forget_session() {
+    drop(SESSION.take());
 }
 
 /// "Load the Job Again": drops the edits and seeds the dialog from the row again.
 fn load_again(ui: &MainWindow) {
-    let id = SESSION.with(|cell| cell.borrow().as_ref().map(|seed| seed.id));
+    let id = SESSION.with(|cell| cell.as_ref().map(|seed| seed.id));
     let Some(id) = id else {
         return;
     };
-    if !open_dialog(ui, id) {
-        close(ui);
-    }
+    open_dialog(ui, id, close);
 }
 
 /// Duplicate: a queued copy of job `id` right after it, with its own output.
@@ -211,21 +304,19 @@ fn duplicate(ui: &MainWindow, id: i64) {
     if id <= 0 {
         return;
     }
-    let job = match load_job_for_edit(ui, id) {
-        Ok((_, job)) => job,
-        Err(sentence) => {
-            show_toast(ui, &sentence, "error");
-            return;
-        }
-    };
-    match insert_job_after(ui, id, job) {
-        Ok(new_id) => show_toast(
-            ui,
-            &format!("Job {id} duplicated as job {new_id}."),
-            "success",
-        ),
-        Err(sentence) => show_toast(ui, &sentence, "error"),
-    }
+    on_job_writer(
+        ui,
+        move |vault| duplicate_on(vault, id),
+        move |ui: &MainWindow, answer| match settled(answer, "The job could not be duplicated") {
+            Ok((queued, notice)) => {
+                job_changed(queued.id);
+                let message = format!("Job {id} duplicated as job {}.", queued.id);
+                let kind = toast_kind(MessageKind::Success, notice.is_some());
+                show_toast(ui, &with_notice(message, notice.as_deref()), kind);
+            }
+            Err(sentence) => show_toast(ui, &sentence, MessageKind::Error),
+        },
+    );
 }
 
 // ---- Keeping the dialog in step with the controls ----------------------------------------
@@ -237,10 +328,10 @@ fn sync_material(seed: &mut Seed, now: &Controls) {
     }
     seed.material_index = now.material_index;
     seed.material_blocked = false;
+    seed.material_edit = None;
+    seed.material_note.clear();
     seed.message.clear();
     if now.material_index == seed.controls.material_index {
-        seed.material_edit = None;
-        seed.material_note.clear();
         return;
     }
     let Some(name) = usize::try_from(now.material_index)
@@ -248,32 +339,39 @@ fn sync_material(seed: &mut Seed, now: &Controls) {
         .and_then(|at| seed.materials.get(at))
         .cloned()
     else {
+        block_material(seed, "Choose an available material.".to_string());
         return;
     };
     let Some(deps) = deps() else {
+        block_material(seed, "The material list is not ready.".to_string());
         return;
     };
-    let resolved = {
-        let ctx = RenderContext::lock(&deps.render_ctx);
-        resolve_job_material(&ctx, &seed.job, &name)
-    };
+    let resolved = resolve_job_material(&deps.materials(), &seed.job, &name);
     match resolved {
         Ok(change) => {
             seed.material_note = if seed.job.engine.is_ray() {
-                "A Ray-Traced job has no color zones; its effects stay as they are.".to_string()
+                ray_material_note(&change.material, &seed.job.scene.effects)
             } else {
                 "Haze, crystal axes, inclusions and color zones are reset to the new material."
                     .to_string()
             };
             seed.material_edit = Some(material_edit(change));
         }
-        Err(sentence) => {
-            seed.material_edit = None;
-            seed.material_note.clone_from(&sentence);
-            seed.message = sentence;
-            seed.material_blocked = true;
-        }
+        Err(sentence) => block_material(seed, sentence),
     }
+}
+
+fn block_material(seed: &mut Seed, sentence: String) {
+    seed.material_note.clone_from(&sentence);
+    seed.message = sentence;
+    seed.material_blocked = true;
+}
+
+/// The note under the material combo of a Ray-Traced job: what that engine leaves out of the new
+/// material with the job's effects, or that the effects stay as they are.
+fn ray_material_note(material: &GemMaterial, effects: &SceneEffects) -> String {
+    ray_approximation_note(material, effects)
+        .unwrap_or_else(|| "The job's effects stay as they are.".to_owned())
 }
 
 /// The frames the video has after the edit; 1 for a still.
@@ -287,110 +385,149 @@ fn frames_after(seed: &Seed, now: &Controls, edit: &JobEdit) -> u32 {
     let (start, end, step) = edit
         .sweep
         .unwrap_or((video.start_deg, video.end_deg, video.step_deg));
-    let axes: Vec<usize> = effective_axes(seed, now)
-        .into_iter()
-        .map(|axis| axis as usize)
-        .collect();
-    u32::try_from(pose_count(&axes, start, end, step)).unwrap_or(u32::MAX)
+    // A sweep with more frames per axis than a job may hold is shown as the most, not counted.
+    if !u32::try_from(tilt::frame_count(start, end, step)).is_ok_and(|frames| frames <= MAX_FRAMES)
+    {
+        return u32::MAX;
+    }
+    let axes = effective_axes(seed, now);
+    u32::try_from(tilt::pose_count(&axes, start, end, step)).unwrap_or(u32::MAX)
 }
 
 /// The curve measurement this edit needs, if it has not been made or asked for yet.
-fn measurement_for(
-    seed: &mut Seed,
-    now: &Controls,
-    edit: &JobEdit,
-) -> Result<Option<MeasureRequest>, String> {
-    let key = curve_key(seed, now);
-    if seed.measuring.as_ref() == Some(&key) {
+fn measurement_for(seed: &mut Seed, edit: &JobEdit) -> Result<Option<MeasureRequest>, String> {
+    if seed.curves.is_running() {
         return Ok(None);
     }
-    if seed.measure_failed.as_ref() == Some(&key) {
-        return Err(seed.message.clone());
+    if let Some(message) = seed.curves.failed() {
+        return Err(message.to_owned());
     }
+    // Only the material decides the curves; every axis is measured, so ticking one later
+    // needs no new sweep.
     let basis_edit = JobEdit {
         material: edit.material.clone(),
-        zoning: edit.zoning.clone(),
         effects_material_inclusions: edit.effects_material_inclusions.clone(),
         fluorescence: edit.fluorescence.clone(),
-        axes: edit.axes.clone(),
         overlay: Some(OverlaySelection::default()),
         ..JobEdit::default()
     };
     let basis = basis_edit
         .apply(&seed.job)
         .map_err(|refusal| refusal.to_string())?;
-    seed.measuring = Some(key.clone());
+    let (ticket, stop) = seed.curves.begin(seed.generation);
     Ok(Some(MeasureRequest {
-        id: seed.id,
         basis,
-        axes: key.axes.clone(),
-        key,
+        axes: (0_u32..).take(MAX_TILT_AXES).collect(),
+        ticket,
+        stop,
     }))
 }
 
+/// The status switches of the dialog as `facts` and the other findings give them.
+fn status_flags(facts: &SaveFacts, measuring: bool, refused: bool, pending: bool) -> StatusFlags {
+    StatusFlags::default()
+        .with(StatusFlag::Measuring, measuring)
+        .with(StatusFlag::Refused, refused)
+        .with(StatusFlag::StepUnfinished, pending)
+        .with(
+            StatusFlag::SaveNeedsConfirmation,
+            facts.needs_confirmation(SaveAction::Save),
+        )
+        .with(
+            StatusFlag::SaveAsNewNeedsConfirmation,
+            facts.needs_confirmation(SaveAction::SaveAsNew),
+        )
+}
+
+/// The sentence under the buttons: a changed row, else why nothing can be saved, else that a
+/// map is being checked, else what the last action said.
+pub(super) fn shown_message(seed: &Seed, refusal: Option<&str>) -> String {
+    seed.refused
+        .clone()
+        .or_else(|| refusal.map(str::to_owned))
+        .unwrap_or_else(|| {
+            if seed.hdr_checking {
+                HDR_CHECKING_TEXT.to_owned()
+            } else {
+                seed.message.clone()
+            }
+        })
+}
+
 /// Works out the footer, the notes' inputs and `can_save` for the dialog as it stands.
-fn analyse(seed: &mut Seed, now: &Controls) -> (Status, Option<MeasureRequest>, u32) {
-    sync_material(seed, now);
-    let built = edit_from_controls(seed, now);
-    let (edit, mut error) = match built {
-        Ok(edit) => (edit, None),
-        Err(sentence) => (JobEdit::default(), Some(sentence)),
-    };
-    let job = &seed.job;
-    let needs_curves = error.is_none() && edit.needs_curves(job) && edit.curves.is_none();
+fn analyse(
+    seed: &mut Seed,
+    now: &Controls,
+    held: bool,
+) -> (Status, Option<MeasureRequest>, u32) {
+    let mut reading = read_settings(seed, now);
     let mut request = None;
-    if needs_curves {
-        match measurement_for(seed, now, &edit) {
+    if reading.facts.blocker == Some(Blocker::Measuring) {
+        match measurement_for(seed, &reading.edit) {
             Ok(asked) => request = asked,
-            Err(sentence) => error = Some(sentence),
+            Err(sentence) => {
+                // A measurement that cannot start is a refusal, not one that is awaited.
+                reading.facts.blocker = Some(Blocker::Refused);
+                reading.refusal = Some(sentence);
+            }
         }
     }
-    let measuring = needs_curves && error.is_none();
-    if error.is_none()
-        && !measuring
-        && let Err(sentence) = prepared_job(&seed.job, &edit)
-    {
-        error = Some(sentence);
-    }
-    let edited = *now != seed.controls || seed.hdr_path.is_some();
+    let Reading {
+        edit,
+        refusal,
+        mut facts,
+    } = reading;
+    let measuring = facts.blocker == Some(Blocker::Measuring);
     let total_frames = frames_after(seed, now, &edit);
-    let facts = FooterFacts {
+    let footer_facts = FooterFacts {
         state: seed.state,
         is_video: seed.is_video(),
         frames_done: seed.expected.frames_done,
-        edited,
-        only_label: edit.only_label_or_name(),
-        resets: edit.resets_progress(&seed.job),
-        field: first_picture_field(&seed.controls, now, seed.material_edit.is_some()),
-        samples_moved: now.sample_exponent != seed.controls.sample_exponent,
-        sweep_or_axes: edit.sweep.is_some() || edit.axes.is_some(),
-        folder_changed: seed.is_video() && (edit.output.is_some() || edit.video_name.is_some()),
+        edit: EditKind {
+            edited: facts.edited,
+            only_label: edit.only_label_or_name(),
+            resets: edit.resets_progress(&seed.job),
+        },
+        field: first_picture_field(
+            &seed.controls,
+            now,
+            seed.material_edit.is_some(),
+            seed.is_video(),
+        ),
+        video: VideoChanges {
+            samples_moved: now.sample_exponent != seed.controls.sample_exponent
+                || now.picked.samples != seed.controls.picked.samples,
+            motion: Motion::of(edit.sweep.is_some(), edit.axes.is_some()),
+            folder_changed: seed.is_video() && (edit.output.is_some() || edit.video_name.is_some()),
+        },
         measuring,
         total_frames,
     };
-    let message = seed
-        .refused
-        .clone()
-        .or_else(|| error.clone())
-        .unwrap_or_else(|| seed.message.clone());
+    let pending = step_pending(now, held, refusal.as_deref());
+    let message = shown_message(seed, refusal.as_deref().filter(|_| !pending));
+    // A long-run confirmation belongs to the settings it was given for: anything else drops
+    // it, so changing a setting and changing it back asks for the second press again.
+    facts.armed = facts.settled();
+    seed.armed_long_run.clone_from(&facts.armed);
+    let flags = status_flags(&facts, measuring, seed.refused.is_some(), pending);
     let status = Status {
-        footer: footer_text(&facts),
-        can_save: edited && error.is_none() && !measuring && !seed.material_blocked,
-        measuring,
+        footer: footer_text(&footer_facts),
+        gates: facts.gates(),
+        flags,
         message,
-        refused: seed.refused.is_some(),
+        long_run_note: long_run_note(&facts),
     };
     (status, request, total_frames)
 }
 
 /// Recomputes everything the dialog shows from its controls.
-fn refresh(ui: &MainWindow) {
+pub(super) fn refresh(ui: &MainWindow) {
     let availability = crate::gui::remote::current_availability(ui);
     let now = read_controls(ui);
-    let analysed = SESSION.with(|cell| {
-        let mut slot = cell.borrow_mut();
+    let held = ui.global::<JobEditModel>().get_step_held();
+    let analysed = SESSION.with_mut(|slot| {
         let seed = slot.as_mut()?;
-        let (status, request, total_frames) = analyse(seed, &now);
+        let (status, request, total_frames) = analyse(seed, &now, held);
         publish_notes(ui, seed, &now, availability, total_frames);
         Some((status, request))
     });
@@ -399,19 +536,26 @@ fn refresh(ui: &MainWindow) {
     };
     let model = ui.global::<JobEditModel>();
     model.set_footer_text(status.footer.as_str().into());
-    model.set_can_save(status.can_save);
-    model.set_measuring_curves(status.measuring);
+    model.set_can_save(status.gates.save);
+    model.set_can_save_as_new(status.gates.save_as_new);
+    model.set_measuring_curves(status.flags.has(StatusFlag::Measuring));
     model.set_message(status.message.as_str().into());
-    model.set_refused(status.refused);
+    model.set_refused(status.flags.has(StatusFlag::Refused));
+    model.set_step_unfinished(status.flags.has(StatusFlag::StepUnfinished));
+    model.set_long_run_note(status.long_run_note.as_str().into());
+    model.set_save_needs_confirmation(status.flags.has(StatusFlag::SaveNeedsConfirmation));
+    model.set_save_as_new_needs_confirmation(
+        status.flags.has(StatusFlag::SaveAsNewNeedsConfirmation),
+    );
     if let Some(request) = request {
         let MeasureRequest {
-            id,
             basis,
             axes,
-            key,
+            ticket,
+            stop,
         } = request;
-        spawn_measure(ui, basis, axes, move |ui, result| {
-            on_measured(ui, id, &key, result);
+        spawn_measure(ui, basis, axes, stop, move |ui, result| {
+            on_measured(ui, ticket, result);
         });
     }
 }
@@ -419,40 +563,25 @@ fn refresh(ui: &MainWindow) {
 /// A curve measurement ended: keeps its result when the dialog still wants it.
 fn on_measured(
     ui: &MainWindow,
-    id: i64,
-    key: &CurveKey,
+    ticket: Measurement,
     result: Result<Vec<pleochroma_render_jobs::job::MetricCurvesData>, String>,
 ) {
-    SESSION.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let Some(seed) = slot.as_mut() else {
-            return;
-        };
-        if seed.id != id || seed.measuring.as_ref() != Some(key) {
-            return;
-        }
-        seed.measuring = None;
-        match result {
-            Ok(sets) => {
-                seed.curves = Some(MeasuredCurves {
-                    key: key.clone(),
-                    sets,
-                });
-                seed.measure_failed = None;
-            }
-            Err(sentence) => {
-                seed.measure_failed = Some(key.clone());
-                seed.message = format!("The tilt curves could not be measured: {sentence}");
-            }
-        }
+    let now = read_controls(ui);
+    let current = SESSION.with_mut(|slot| {
+        slot.as_mut().is_some_and(|seed| {
+            seed.curves.follow(now.material_index);
+            seed.curves.accept(ticket, result)
+        })
     });
-    refresh(ui);
+    if current {
+        refresh(ui);
+    }
 }
 
 /// The material combo picked `name`.
 fn choose_material(ui: &MainWindow, name: &str) {
     let index = SESSION.with(|cell| {
-        cell.borrow().as_ref().and_then(|seed| {
+        cell.as_ref().and_then(|seed| {
             seed.materials
                 .iter()
                 .position(|candidate| candidate == name)
@@ -469,16 +598,25 @@ fn choose_material(ui: &MainWindow, name: &str) {
 
 /// The output folder picker.
 fn browse_folder(ui: &MainWindow) {
+    let generation = SESSION.with(|cell| cell.as_ref().map(|seed| seed.generation));
+    let Some(generation) = generation else {
+        return;
+    };
     let start = ui.global::<JobEditModel>().get_output_folder().to_string();
     let request = PickerRequest {
         kind: PickerKind::PickFolder,
         title: Some("Output Folder".to_string()),
         filters: Vec::new(),
         default_file_name: None,
-        starting_dir: (!start.is_empty()).then(|| PathBuf::from(start)),
+        start_at: (!start.is_empty()).then(|| PathBuf::from(start)),
     };
-    pick(ui, request, |ui, picked| {
-        if let Some(folder) = picked {
+    pick(ui, request, move |ui, picked| {
+        let current = SESSION.with(|cell| {
+            cell
+                .as_ref()
+                .is_some_and(|seed| seed.generation == generation)
+        });
+        if current && let Some(folder) = picked {
             let text = folder.to_string_lossy().into_owned();
             ui.global::<JobEditModel>()
                 .set_output_folder(text.as_str().into());
@@ -490,18 +628,16 @@ fn browse_folder(ui: &MainWindow) {
 /// Rename from Template: the file name (or video name) from the current template.
 fn rename_from_template(ui: &MainWindow) {
     let now = read_controls(ui);
-    let named = SESSION.with(|cell| {
-        cell.borrow().as_ref().map(|seed| {
-            let edited = edit_from_controls(seed, &now)
-                .ok()
-                .and_then(|edit| edit.apply(&seed.job).ok());
-            (edited.unwrap_or_else(|| seed.job.clone()), seed.is_video())
+    let named = SESSION.with_mut(|slot| {
+        slot.as_mut().map(|seed| {
+            sync_material(seed, &now);
+            (job_to_name(seed, &now), seed.is_video())
         })
     });
     let Some((job, is_video)) = named else {
         return;
     };
-    match name_from_template(ui, &job) {
+    match job.and_then(|job| name_from_template(&job)) {
         Ok(name) => {
             let model = ui.global::<JobEditModel>();
             if is_video {
@@ -517,127 +653,5 @@ fn rename_from_template(ui: &MainWindow) {
     }
 }
 
-/// Locate HDR Map: a new place is accepted only when the file has the job's hash.
-fn locate_hdr(ui: &MainWindow) {
-    let start = SESSION.with(|cell| {
-        cell.borrow().as_ref().and_then(|seed| {
-            let base = Path::new(&seed.job.output).parent()?.to_path_buf();
-            seed.job
-                .hdr_path(&base)
-                .and_then(|path| path.parent().map(Path::to_path_buf))
-        })
-    });
-    let request = PickerRequest {
-        kind: PickerKind::OpenFile,
-        title: Some("Locate HDR Map".to_string()),
-        filters: vec![PickerFilter {
-            label: "HDR map".to_string(),
-            extensions: vec!["hdr".to_string(), "exr".to_string()],
-        }],
-        default_file_name: None,
-        starting_dir: start,
-    };
-    pick(ui, request, |ui, picked| {
-        let Some(path) = picked else {
-            return;
-        };
-        let sentence = accept_hdr(&path);
-        if let Some(sentence) = sentence {
-            SESSION.with(|cell| {
-                if let Some(seed) = cell.borrow_mut().as_mut() {
-                    seed.message = sentence;
-                }
-            });
-        }
-        refresh(ui);
-    });
-}
-
-/// Stores `path` as the job's map when its hash matches; otherwise the sentence why not.
-fn accept_hdr(path: &Path) -> Option<String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) => return Some(format!("That file could not be read: {error}")),
-    };
-    let hash = hash_hex(&content_hash(&bytes));
-    SESSION.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let seed = slot.as_mut()?;
-        let matches = seed
-            .job
-            .hdr
-            .as_ref()
-            .is_some_and(|source| source.sha256_hex == hash);
-        if matches {
-            seed.hdr_path = Some(path.to_path_buf());
-            seed.message.clear();
-            None
-        } else {
-            Some("That file is not the HDR map this job was made with.".to_string())
-        }
-    })
-}
-
-// ---- Saving ------------------------------------------------------------------------------
-
-/// What a save needs, read from the session: the row, the guard values and the edit.
-fn edit_for_save(
-    seed: &Seed,
-    now: &Controls,
-    as_new: bool,
-) -> Result<(i64, ExpectedRow, JobEdit), String> {
-    let mut edit = edit_from_controls(seed, now)?;
-    if edit.needs_curves(&seed.job) && edit.curves.is_none() {
-        return Err("The tilt curves of this job's stone are not measured yet.".to_string());
-    }
-    if !as_new && let Some(wanted) = edit.output.take() {
-        let own = PathBuf::from(&seed.job.output);
-        edit.output = Some(reserve_excluding(&wanted, JobKindTag::of(&seed.job), &own));
-    }
-    Ok((seed.id, seed.expected.clone(), edit))
-}
-
-/// Save Changes (`as_new` false) or Save as New Job, with the answer to the question if asked.
-fn do_save(ui: &MainWindow, as_new: bool, requeue: Requeue) {
-    let now = read_controls(ui);
-    let built = SESSION.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|seed| edit_for_save(seed, &now, as_new))
-    });
-    let (id, expected, edit) = match built {
-        None => return,
-        Some(Err(sentence)) => {
-            ui.global::<JobEditModel>()
-                .set_message(sentence.as_str().into());
-            return;
-        }
-        Some(Ok(parts)) => parts,
-    };
-    let outcome = save_edit(ui, id, &expected, &edit, as_new, requeue);
-    match outcome {
-        SaveOutcome::Saved => {
-            close(ui);
-            show_toast(ui, &format!("Job {id} saved."), "success");
-        }
-        SaveOutcome::Created(new_id) => {
-            close(ui);
-            show_toast(ui, &format!("Saved as new job {new_id}."), "success");
-        }
-        SaveOutcome::RowChanged => {
-            SESSION.with(|cell| {
-                if let Some(seed) = cell.borrow_mut().as_mut() {
-                    seed.refused = Some(
-                        "This job changed while you were editing; nothing was changed.".to_string(),
-                    );
-                }
-            });
-            ui.global::<JobEditModel>().set_requeue_question_open(false);
-            refresh(ui);
-        }
-        SaveOutcome::AskRequeue => ui.global::<JobEditModel>().set_requeue_question_open(true),
-        SaveOutcome::Refused(sentence) => ui
-            .global::<JobEditModel>()
-            .set_message(sentence.as_str().into()),
-    }
-}
+#[cfg(test)]
+mod tests;

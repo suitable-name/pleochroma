@@ -58,11 +58,13 @@ pub(super) struct Job {
 }
 
 /// How a job ended.
-enum Outcome {
+pub(super) enum Outcome {
     Metrics(MetricsReading),
     Tilt(TiltReading),
     Cancelled,
     Failed(String),
+    /// The view could not be measured; the numbers of an earlier one go.
+    Unavailable(&'static str),
 }
 
 /// The thread body: runs jobs until the channel closes.
@@ -95,17 +97,26 @@ pub(super) fn run_loop(shared: &Shared, receiver: &Receiver<Job>) {
 }
 
 /// Runs `job` to its outcome.
-fn run(shared: &Shared, job: &Job, cache: &mut Option<MetricsCache>) -> Outcome {
+pub(super) fn run(shared: &Shared, job: &Job, cache: &mut Option<MetricsCache>) -> Outcome {
     match &job.params {
         Params::Metrics(params, hdr) => {
             let held = hdr.as_deref().map(|map| (HDR_ID, map));
-            match run_metrics_with_geometry(cache, params, held, &job.tools) {
-                SolveResponse::Metrics(data) => Outcome::Metrics(data.into()),
-                SolveResponse::AnalysisFailed { message, .. } => Outcome::Failed(message),
-                _ => Outcome::Failed("The measurement gave an unexpected answer.".to_owned()),
-            }
+            metrics_outcome(run_metrics_with_geometry(cache, params, held, &job.tools))
         }
         Params::Tilt(params) => run_sweep(shared, job, params),
+    }
+}
+
+/// The outcome of a metrics answer. A view without figures carries placeholders, which
+/// never become a reading.
+pub(super) fn metrics_outcome(response: SolveResponse) -> Outcome {
+    match response {
+        SolveResponse::Metrics(data) => data
+            .measurement
+            .absence_text()
+            .map_or_else(|| Outcome::Metrics(data.into()), Outcome::Unavailable),
+        SolveResponse::AnalysisFailed { message, .. } => Outcome::Failed(message),
+        _ => Outcome::Failed("The measurement gave an unexpected answer.".to_owned()),
     }
 }
 
@@ -141,6 +152,7 @@ fn run_sweep(shared: &Shared, job: &Job, params: &TiltParams) -> Outcome {
         cancel: &job.cancel,
         on_progress: &|_| {},
         on_sweep: &on_sweep,
+        ..SolveHooks::quiet(&job.cancel)
     };
     match run_tilt_with_geometry(params, &hooks, &job.tools, Some(1)) {
         SolveResponse::TiltCurves(data) => {
@@ -163,7 +175,10 @@ fn run_sweep(shared: &Shared, job: &Job, params: &TiltParams) -> Outcome {
 }
 
 /// Stores `outcome` when `job` is still the newest of its kind, then tells the UI.
-fn finish(shared: &Shared, job: &Job, outcome: Outcome) {
+///
+/// An older job's answer, success or failure, changes nothing. A newest answer is stored
+/// with the inputs it was asked for, and the views compare those with the app as it stands.
+pub(super) fn finish(shared: &Shared, job: &Job, outcome: Outcome) {
     {
         let mut inner = shared.lock();
         let busy = match job.kind {
@@ -192,12 +207,20 @@ fn finish(shared: &Shared, job: &Job, outcome: Outcome) {
                 }
             }
             (Kind::Metrics, Outcome::Failed(message)) => {
-                inner.metrics.busy = None;
-                inner.metrics.error = Some(message);
+                if let Some(busy) = inner.metrics.busy.take() {
+                    inner.metrics.error = Some((message, busy.key));
+                }
+            }
+            (Kind::Metrics, Outcome::Unavailable(reason)) => {
+                if let Some(busy) = inner.metrics.busy.take() {
+                    inner.metrics.result = None;
+                    inner.metrics.error = Some((reason.to_owned(), busy.key));
+                }
             }
             (Kind::Tilt, Outcome::Failed(message)) => {
-                inner.tilt.busy = None;
-                inner.tilt.error = Some(message);
+                if let Some(busy) = inner.tilt.busy.take() {
+                    inner.tilt.error = Some((message, busy.key));
+                }
             }
             // A cancelled job whose request is still the newest (nothing replaced it):
             // just stop being busy. Mismatched kinds cannot happen.

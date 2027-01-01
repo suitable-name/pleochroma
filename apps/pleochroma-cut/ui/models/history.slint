@@ -19,24 +19,30 @@ export struct HistoryRowData {
     start: bool,
 }
 
-// What one row's picture shows. `state` 0: still being drawn; 1: `picture` is ready; 2: the
-// design at that step does not solve, so there is nothing to draw.
+// What one row's picture box shows. `text` is what stands in the box while there is no picture
+// (that it is being drawn, or why there is none) and is empty when `picture` is ready.
+// `waiting`: the picture is still being drawn.
 export struct HistoryThumb {
     picture: image,
-    state: int,
+    waiting: bool,
+    text: string,
 }
 
 export global HistoryModel {
     // The list, newest first, ending with the "Start" row. Filled while the History tab is
     // showing.
     in property <[HistoryRowData]> rows;
-    // The step the design stands at (0 when nothing has been changed yet). Moves whenever
-    // the history changes, which is how the tab drops its keyboard cursor back onto it.
+    // The step the design stands at (0 when nothing has been changed yet).
     in property <int> current_position: 0;
+    // Counts up whenever the design stands at another step or a new one, which is how the tab
+    // puts its keyboard cursor back.
+    in property <int> moves: 0;
     // The newest step number; also the number of steps in the list.
     in property <int> step_count: 0;
     // Counts up whenever pictures may have changed. A row reads it so that it asks again.
     in property <int> thumb_version: 0;
+    // The height of a row's picture. Rust draws the picture from it (`history_panel/thumbs.rs`).
+    out property <length> picture_height: 48px;
 
     // A row's picture, answered from a cache and drawn in the background. Pure: it only
     // looks things up; asking for a picture that is not there yet queues it.

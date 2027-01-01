@@ -1,20 +1,13 @@
 //! `AppSettings::surface_glare`: the viewport's "Surface glare" scale, its default and
 //! the one rule every loaded or edited value passes through.
+//!
+//! The default and the rule are `pleochroma_vault::model::design_lighting::values`'s
+//! [`DEFAULT_SURFACE_GLARE`] and [`clamp_surface_glare`], shared with the browser app; this
+//! module re-exports them and keeps the slider mapping and the settings-file reader.
 
-/// Default surface glare for new settings: `1.0`, the unscaled render.
-pub const DEFAULT_SURFACE_GLARE: f32 = 1.0;
-
-/// `value` limited to `0.0..=1.0`; NaN means the default `1.0`.
-#[must_use]
-pub const fn clamp_surface_glare(value: f32) -> f32 {
-    if value.is_nan() || value >= 1.0 {
-        DEFAULT_SURFACE_GLARE
-    } else if value > 0.0 {
-        value
-    } else {
-        0.0
-    }
-}
+pub use pleochroma_vault::model::design_lighting::values::{
+    DEFAULT_SURFACE_GLARE, clamp_surface_glare,
+};
 
 /// The slider's percent (`0..=100`) as a glare fraction, snapped to steps of 5 % and
 /// limited to `0.0..=1.0` (NaN means `1.0`).
@@ -40,11 +33,7 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = <f64 as serde::Deserialize>::deserialize(deserializer)?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the stored precision; a hand-edited glare value is clamped to 0..=1 right after"
-    )]
-    let narrowed = raw as f32;
+    let narrowed = pleochroma::cast::f64_to_f32(raw);
     Ok(clamp_surface_glare(narrowed))
 }
 

@@ -5,13 +5,13 @@
 //! [`iso8601_utc_from_epoch_ms`] turns `Date.now()` into the stamp the file stores and
 //! [`uuid_v4_from_bytes`] turns 16 random bytes into a design id. [`stamped_for_save`]
 //! applies them to the metadata a design was opened with, leaving every other field
-//! (including keys this build does not know) exactly as read.
+//! (including keys this build does not know) exactly as read. [`ensure_design_id`] gives
+//! a design an id as soon as it is installed, so its saved variants can be found before
+//! its first save.
 
-use pleochroma_formats::native::design::DesignMetadata;
+use pleochroma_cut_core::rough_plan::saved::naming::civil_from_unix_seconds;
+use pleochroma_formats::native::design::{DesignMetadata, is_uuid};
 use std::fmt::Write;
-
-/// Seconds in a day.
-const SECONDS_PER_DAY: i64 = 86_400;
 
 /// The ISO-8601 UTC text (`2026-10-02T09:30:00Z`) for a time given as milliseconds since
 /// the Unix epoch (what `Date.now()` returns). A non-finite value reads as the epoch.
@@ -20,44 +20,12 @@ pub fn iso8601_utc_from_epoch_ms(epoch_ms: f64) -> String {
     let seconds = if epoch_ms.is_finite() {
         // Saturating float-to-int conversion; dates outside the representable range are
         // not a case a browser clock produces.
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "saturating float-to-int cast; a browser clock stays far inside the i64 range"
-        )]
-        let whole_seconds = (epoch_ms / 1000.0).floor() as i64;
-        whole_seconds
+        pleochroma::cast::f64_to_i64((epoch_ms / 1000.0).floor())
     } else {
         0
     };
-    let days = seconds.div_euclid(SECONDS_PER_DAY);
-    let of_day = seconds.rem_euclid(SECONDS_PER_DAY);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        of_day / 3600,
-        of_day % 3600 / 60,
-        of_day % 60
-    )
-}
-
-/// Year, month (1-12) and day (1-31) of the proleptic Gregorian date `days` after
-/// 1970-01-01.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
+    let (year, month, day, hour, minute, second) = civil_from_unix_seconds(seconds);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// A version-4 UUID string (`8-4-4-4-12` lowercase hexadecimal) from 16 random bytes: the
@@ -76,12 +44,30 @@ pub fn uuid_v4_from_bytes(mut bytes: [u8; 16]) -> String {
     text
 }
 
+/// Gives `metadata` a design id when it has none or its id is not a UUID, using
+/// [`uuid_v4_from_bytes`] of `random`; `true` when it assigned one.
+///
+/// The id is the key the library's per-design data (saved variants among it) is kept
+/// under, so the page calls this when a design is installed: every open design then has a
+/// stable id that a save writes back unchanged.
+#[must_use]
+pub fn ensure_design_id(metadata: &mut DesignMetadata, random: [u8; 16]) -> bool {
+    if is_uuid(&metadata.id) {
+        return false;
+    }
+    metadata.id = uuid_v4_from_bytes(random);
+    true
+}
+
 /// The metadata to write for a design opened with `opened`.
 ///
 /// It is the same table with `modified_at` set to `now`, `created_at` set to `now` when the
 /// file had none, an `id` from `fresh_id_bytes` when the file had none, and the tags sorted.
 /// Everything else, including unknown keys, is carried over unchanged. `fresh_id_bytes`
 /// runs only when an id is needed.
+///
+/// The attachments of the opened file are written under the names the loader gave them,
+/// which are always writable (see `pleochroma_formats::native::design::attachment_blobs`).
 #[must_use]
 pub fn stamped_for_save(
     opened: &DesignMetadata,

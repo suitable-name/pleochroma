@@ -7,9 +7,12 @@
 //! planner/rasterizer pipeline, the mesh cache and the masts of the last committed
 //! design, and decides per job whether the picture needs a **replan** (the design, its
 //! solve, the selection or the diagram layout changed), a **reproject** (only the camera,
-//! size or view mode changed) or an **overlay** pass (only highlights changed). A replan
-//! that overruns the preview budget comes back `stale` (the previous planes with the
-//! edited tiers outlined) and is followed by one more pass from the late result.
+//! size or view mode changed) or an **overlay** pass (only highlights changed). One edit
+//! costs one plan and one frame: a replan that overruns the preview budget comes back held
+//! over (the previous planes, dimmed, with a status line) and no further pass follows it;
+//! the frame stays until the next solvable edit. Every later reproject or overlay frame
+//! keeps that status and the held-over flag. A job of a new design epoch (New, Open, Load)
+//! first makes the worker forget the previous design's mesh cache, masts and planes.
 //!
 //! The worker never touches the UI. The app keeps one worker behind a mutex on a
 //! dedicated [`BackgroundQueue`](crate::tasks::BackgroundQueue) and hands every job a
@@ -27,23 +30,24 @@ use pleochroma_cut_core::Design;
 use pleochroma_editor::{
     manipulate::{
         HandleTarget,
-        target::{masts_aligned, target_for},
+        target::{DrawnFrame, handle_map, masts_aligned, target_for},
     },
     solve_policy::{SolveCostEstimate, should_solve_synchronously_for},
 };
 use pleochroma_solid::{
     diagram2d::DiagramFrame,
     facet_map::FacetMap,
-    live_update::{Clock, DEFAULT_PREVIEW_BUDGET},
+    live_update::{DirtySolver, RealSolver},
     preview::{
-        CameraPose, DEFAULT_MESH_BOUNDING_RADIUS, FacetOverlay, FrameGeometry, PickBuffer,
-        PreviewPipeline, RenderedFrame, restyle_for_theme,
+        CameraPose, DEFAULT_MESH_BOUNDING_RADIUS, FacetOverlay, FacetTables, FrameGeometry,
+        PickBuffer, PreviewPipeline, RenderedFrame, panel_kind_from_index, restyle_for_theme,
         view::{
-            RasterLimits, ReplanBasis, ReplanInputs, diagram_raster_size, facets_of_tiers,
-            plan_job, plans_without_solver, raster_size_for_view, replan_basis, with_min_aspect,
+            RasterLimits, ReplanBasis, ReplanInputs, SOLID_MIN_ASPECT, diagram_raster_size,
+            facets_of_tiers, plan_job, plans_without_solver, raster_size_for_view, replan_basis,
+            with_min_aspect,
         },
     },
-    raster::SolidStyle,
+    raster::{FontSource, SolidStyle},
 };
 
 use super::ViewMode;
@@ -71,11 +75,6 @@ pub const fn max_edge_for(compact: bool, battery_saver: bool) -> u32 {
 }
 /// The smallest raster edge, in pixels.
 pub const MIN_EDGE: u32 = 64;
-/// The narrowest aspect (width over height) the Solid raster is drawn at.
-///
-/// The camera's field of view is vertical, so a narrower raster would crop the stone's
-/// sides; a narrower view letterboxes a raster of this aspect instead.
-pub const SOLID_MIN_ASPECT: f32 = 1.6;
 /// The narrowest Diagram raster with all three panels (keeps neighbouring labels apart).
 pub const DIAGRAM_MIN_WIDTH: u32 = 1200;
 /// The narrowest Diagram raster with one enlarged panel.
@@ -95,6 +94,9 @@ pub fn raster_size(
         min_edge: MIN_EDGE,
         max_edge: max_edge.max(MIN_EDGE),
     };
+    // The viewport only stores finite view sizes (`set_view` refuses the others), so the
+    // fallback is the smallest raster and never reached from the app.
+    let smallest = (MIN_EDGE, MIN_EDGE);
     match mode {
         ViewMode::Diagram => diagram_raster_size(
             view.0,
@@ -106,12 +108,13 @@ pub fn raster_size(
             } else {
                 DIAGRAM_MIN_WIDTH
             },
-        ),
-        ViewMode::Solid | ViewMode::Render => with_min_aspect(
-            raster_size_for_view(view.0, view.1, scale_factor, limits),
-            SOLID_MIN_ASPECT,
-            MIN_EDGE,
-        ),
+        )
+        .unwrap_or(smallest),
+        ViewMode::Solid | ViewMode::Render => {
+            raster_size_for_view(view.0, view.1, scale_factor, limits).map_or(smallest, |size| {
+                with_min_aspect(size, SOLID_MIN_ASPECT, MIN_EDGE)
+            })
+        }
     }
 }
 
@@ -125,7 +128,7 @@ pub struct RasterJob {
     pub token: u64,
     /// The design to draw: the committed design, or the Slice tool's provisional clone.
     pub design: Arc<Design>,
-    /// The design generation (`PROVISIONAL_GENERATION` for a provisional design).
+    /// The design generation (a provisional tag, which carries the revision, for a provisional design).
     pub generation: u64,
     /// The masts of a solve that is current for `generation`, if there is one.
     pub solved: Option<Vec<SolvedTier>>,
@@ -158,6 +161,12 @@ pub struct RasterJob {
     /// Whether the app's theme is high contrast: the Solid view is then drawn with
     /// `SolidStyle::high_contrast()`. The library thumbnails leave it off, on purpose.
     pub high_contrast: bool,
+    /// The display scale factor the picture is shown at (raster pixels per logical pixel):
+    /// every text of the picture is sized for it. `1.0` for a picture with no display.
+    pub display_scale: f32,
+    /// The design epoch (`ViewportState::design_replaced`): a change tells the worker the
+    /// design was replaced wholesale, so it drops everything of the previous one.
+    pub design_epoch: u64,
 }
 
 /// The planner's style for `job`: the high-contrast palette when the job asks for it.
@@ -196,20 +205,25 @@ pub struct RasterFrame {
     pub pick: Option<PickBuffer>,
     /// The diagram's pick, tooth and panel tables, with its `color` emptied (Diagram view).
     pub diagram: Option<DiagramFrame>,
-    /// Facet id to the text a long press shows.
-    pub hover_text: Vec<String>,
-    /// Facet id to the tier that owns it.
-    pub facet_tier: Vec<Option<usize>>,
+    /// The facet tables of the mesh drawn: facet id to the text a long press shows
+    /// (`hover_text`) and to the tier that owns it (`facet_tier`).
+    pub tables: Arc<FacetTables>,
     /// The mesh the picture was drawn from, with the pose and size used.
     pub geometry: Option<FrameGeometry>,
     /// Where the handles go for the selected tier (committed designs only).
     pub target: Option<HandleTarget>,
     /// The masts the picture was planned from; aligned with the design's tiers.
     pub masts: Option<Vec<SolvedTier>>,
+    /// The generation [`Self::masts`] were solved for. It is older than
+    /// [`Self::generation`] when the design at that generation did not solve and the
+    /// picture was drawn from earlier masts.
+    pub masts_generation: u64,
     /// A one-line reason when the picture is not the design's current state.
     pub status: String,
-    /// The planner overran its budget: the planes are the previous solve's.
-    pub stale: bool,
+    /// The stone drawn is not the design's current result (the planner overran its budget
+    /// and the planes are the previous solve's, or the planes do not close): the picture
+    /// is dimmed.
+    pub held_over: bool,
     /// Whether a real solid was drawn.
     pub has_solid: bool,
     /// The shown solid's bounding radius.
@@ -220,7 +234,7 @@ pub struct RasterFrame {
 
 impl RasterFrame {
     /// A frame that only says the design must be solved first.
-    const fn waiting(job: &RasterJob, status: String) -> Self {
+    fn waiting(job: &RasterJob, status: String) -> Self {
         Self {
             kind: FrameKind::Waiting,
             token: job.token,
@@ -231,13 +245,13 @@ impl RasterFrame {
             rgba: Vec::new(),
             pick: None,
             diagram: None,
-            hover_text: Vec::new(),
-            facet_tier: Vec::new(),
+            tables: Arc::default(),
             geometry: None,
             target: None,
             masts: None,
+            masts_generation: 0,
             status,
-            stale: false,
+            held_over: false,
             has_solid: false,
             bounding_radius: DEFAULT_MESH_BOUNDING_RADIUS,
             took: Duration::ZERO,
@@ -303,17 +317,6 @@ impl Seen {
     }
 }
 
-/// A monotonic clock for the planner's budget check.
-struct WallClock {
-    origin: Instant,
-}
-
-impl Clock for WallClock {
-    fn now_ms(&self) -> f64 {
-        self.origin.elapsed().as_secs_f64() * 1000.0
-    }
-}
-
 /// Plans and draws jobs; see the module documentation.
 pub struct RasterWorker {
     pipeline: PreviewPipeline,
@@ -324,7 +327,14 @@ pub struct RasterWorker {
     /// The facet map of `cache`, with the revision it was built for.
     facet_map: Option<(u64, FacetMap)>,
     seen: Option<Seen>,
-    clock: WallClock,
+    /// The design epoch of the last job.
+    epoch: u64,
+    /// The solver a replan asks for masts: [`RealSolver`] in the app, a counting one in a test
+    /// ([`Self::with_solver`]).
+    solver: Arc<dyn DirtySolver + Send + Sync>,
+    /// Where the fonts of the picture's texts come from, when not the built-in ones
+    /// ([`Self::set_font_source`]); kept across a new design.
+    font_source: Option<FontSource>,
 }
 
 impl Default for RasterWorker {
@@ -333,17 +343,17 @@ impl Default for RasterWorker {
     }
 }
 
-/// The result of planning and drawing once.
-struct Pass {
-    frame: RasterFrame,
-    /// The late masts to chain a follow-up from when the pass was `stale`.
-    follow_up: Option<Vec<SolvedTier>>,
-}
-
 impl RasterWorker {
     /// A worker that has drawn nothing yet.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_solver(Arc::new(RealSolver))
+    }
+
+    /// A worker that has drawn nothing yet and asks `solver` for the masts of every replan
+    /// ([`RealSolver`] for [`Self::new`]): the seam a test counts solves through.
+    #[must_use]
+    pub fn with_solver(solver: Arc<dyn DirtySolver + Send + Sync>) -> Self {
         Self {
             pipeline: PreviewPipeline::new(),
             cache: None,
@@ -351,18 +361,53 @@ impl RasterWorker {
             cache_generation: 0,
             facet_map: None,
             seen: None,
-            clock: WallClock {
-                origin: Instant::now(),
-            },
+            epoch: 0,
+            solver,
+            font_source: None,
         }
+    }
+
+    /// Draws the texts of every picture from now on with fonts opened by `source`: a carried
+    /// value of the worker, so a font that cannot open can be handed in and its sentence reaches
+    /// the status line ([`RasterFrame::status`]).
+    pub fn set_font_source(&mut self, source: FontSource) {
+        self.font_source = Some(source);
+        self.pipeline.set_font_source(source);
+    }
+
+    /// Forgets the design drawn until now: the pipeline (mesh cache, last closed stone,
+    /// planes), the cached masts, the facet map and what the last job looked like. The
+    /// next job plans from scratch. The display scale is the job's and is set again by it.
+    fn forget_design(&mut self) {
+        self.pipeline = PreviewPipeline::new();
+        if let Some(source) = self.font_source {
+            self.pipeline.set_font_source(source);
+        }
+        self.cache = None;
+        self.cache_rev += 1;
+        self.cache_generation = 0;
+        self.facet_map = None;
+        self.seen = None;
+    }
+
+    /// Hands back a diagram the viewport no longer reads (see
+    /// `ViewportState::take_spent_diagram`): the next Diagram draw reuses its buffers.
+    pub fn recycle_diagram(&mut self, frame: DiagramFrame) {
+        self.pipeline.recycle_diagram(frame);
+    }
+
+    /// Hands back a Solid pick buffer the viewport no longer reads (see
+    /// `ViewportState::take_spent_pick`): the next Solid draw clears and fills its allocation.
+    pub fn recycle_pick(&mut self, pick: PickBuffer) {
+        self.pipeline.recycle_pick(pick);
     }
 
     /// Runs `job`.
     ///
-    /// `is_current` says whether a newer job has superseded it (checked before any work and
-    /// before a follow-up pass); `emit` receives each finished frame (one, or two when the
-    /// first was `stale`). Emits nothing for a superseded job or when nothing the picture
-    /// depends on changed.
+    /// `is_current` says whether a newer job has superseded it (checked before any work);
+    /// `emit` receives the finished frame. Emits nothing for a superseded job or when nothing
+    /// the picture depends on changed. One job costs one plan: a frame that is held over
+    /// stays until the next solvable edit.
     pub fn run(
         &mut self,
         job: &RasterJob,
@@ -372,9 +417,13 @@ impl RasterWorker {
         if !is_current() {
             return;
         }
+        if job.design_epoch != self.epoch {
+            self.epoch = job.design_epoch;
+            self.forget_design();
+        }
         let started = Instant::now();
         let now = Seen::of(job);
-        let planned_before = self.pipeline.memory().planes.is_some();
+        let planned_before = self.pipeline.memory().geometry().is_some();
         let (replan, reproject, overlay) = match &self.seen {
             Some(previous) if planned_before => (
                 previous.needs_replan(&now),
@@ -384,7 +433,7 @@ impl RasterWorker {
             _ => (true, false, false),
         };
         if replan {
-            self.replan(job, is_current, emit, started);
+            self.replan(job, emit, started);
         } else if reproject || overlay {
             if let Some(frame) = self.redraw(job, reproject, overlay, started) {
                 emit(frame);
@@ -393,34 +442,16 @@ impl RasterWorker {
         }
     }
 
-    /// The replan path: plan, draw, and, for a `stale` plan, one more pass.
-    fn replan(
-        &mut self,
-        job: &RasterJob,
-        is_current: &dyn Fn() -> bool,
-        emit: &mut dyn FnMut(RasterFrame),
-        started: Instant,
-    ) {
-        let mut chain_override: Option<(Vec<SolvedTier>, BTreeSet<usize>)> = None;
-        for pass in 0..2 {
-            let Some(done) = self.plan_and_draw(job, chain_override.take(), started) else {
-                return;
-            };
-            let waiting = done.frame.kind == FrameKind::Waiting;
-            let follow_up = done.follow_up;
-            emit(done.frame);
-            if waiting {
-                // Leave `seen` alone: the next job must try again.
-                return;
-            }
+    /// The replan path: plan and draw once.
+    fn replan(&mut self, job: &RasterJob, emit: &mut dyn FnMut(RasterFrame), started: Instant) {
+        let Some(frame) = self.plan_and_draw(job, started) else {
+            return;
+        };
+        let waiting = frame.kind == FrameKind::Waiting;
+        emit(frame);
+        if !waiting {
+            // A waiting frame leaves `seen` alone: the next job must try again.
             self.seen = Some(Seen::of(job));
-            let Some(masts) = follow_up else {
-                return;
-            };
-            if pass == 1 || !is_current() {
-                return;
-            }
-            chain_override = Some((masts, BTreeSet::new()));
         }
     }
 
@@ -433,15 +464,8 @@ impl RasterWorker {
     }
 
     /// Plans `job` and draws it. `None` when the pipeline produced no frame.
-    fn plan_and_draw(
-        &mut self,
-        job: &RasterJob,
-        chain_override: Option<(Vec<SolvedTier>, BTreeSet<usize>)>,
-        started: Instant,
-    ) -> Option<Pass> {
-        let basis = if let Some((last_solved, dirty)) = chain_override {
-            ReplanBasis::Chain { last_solved, dirty }
-        } else if job.provisional {
+    fn plan_and_draw(&mut self, job: &RasterJob, started: Instant) -> Option<RasterFrame> {
+        let basis = if job.provisional {
             job.chain
                 .clone()
                 .map_or(ReplanBasis::FullSolve, |(last_solved, dirty)| {
@@ -457,12 +481,9 @@ impl RasterWorker {
             )
         };
         if matches!(basis, ReplanBasis::FullSolve) && !Self::full_solve_allowed(&job.design) {
-            return Some(Pass {
-                frame: RasterFrame::waiting(job, WAITING_STATUS.to_owned()),
-                follow_up: None,
-            });
+            return Some(RasterFrame::waiting(job, WAITING_STATUS.to_owned()));
         }
-        let mut planned = PreviewPipeline::plan(
+        let mut planned = PreviewPipeline::plan_with(
             plan_job(ReplanInputs {
                 design: Arc::clone(&job.design),
                 generation: job.generation,
@@ -471,16 +492,14 @@ impl RasterWorker {
                 size: job.size,
                 selected_tier: job.selected_tier,
                 custom_materials: &[],
-                view_mode: job.mode.code(),
-                show_preform: true,
-                enlarged_panel: job.enlarged_panel,
-                tier_cutoff: -1,
+                view_mode: job.mode.pipeline_mode(),
+                tint_preform: true,
+                enlarged_panel: panel_kind_from_index(job.enlarged_panel),
+                cut_steps: None,
             }),
-            DEFAULT_PREVIEW_BUDGET,
-            &self.clock,
+            &*self.solver,
         );
         planned.style = style_for_job(std::mem::take(&mut planned.style), job);
-        let stale = planned.stale;
         let solved = planned
             .unsolvable_status
             .is_none()
@@ -493,47 +512,37 @@ impl RasterWorker {
             self.cache_rev += 1;
             self.cache_generation = job.generation;
         }
+        self.pipeline.set_display_scale(job.display_scale);
         let rendered = self.pipeline.render_planned(planned)?;
         let rendered = self.with_overlay(job, rendered);
         let masts = if job.provisional {
-            solved.clone()
+            solved
         } else {
             self.aligned_cache_masts(&job.design)
         };
-        let frame = self.package(job, rendered, masts, started);
-        Some(Pass {
-            frame,
-            follow_up: if stale { solved } else { None },
-        })
+        Some(self.package(job, rendered, masts, started))
     }
 
     /// The overlay a job asks for, with the multi-selection resolved to facet ids.
-    fn overlay_of(job: &RasterJob, facet_tier: &[Option<usize>]) -> FacetOverlay {
+    fn overlay_of(job: &RasterJob, tables: &FacetTables) -> FacetOverlay {
         FacetOverlay {
             hovered: None,
             selected_facet: job.selected_facet,
-            multi_selected: facets_of_tiers(facet_tier, &job.multi_selected),
+            multi_selected: facets_of_tiers(tables, job.design.tiers.len(), &job.multi_selected),
             provisional: job.provisional_facets.clone(),
             moved: job.moved_facets.clone(),
+            numbering: Some(tables.numbering()),
         }
     }
 
     /// A planned frame starts without highlights; put the job's back.
     fn with_overlay(&mut self, job: &RasterJob, frame: RenderedFrame) -> RenderedFrame {
-        let overlay = Self::overlay_of(job, &frame.facet_tier);
-        if overlay == FacetOverlay::default() {
+        let overlay = Self::overlay_of(job, &frame.tables);
+        if overlay.is_clear() {
             return frame;
         }
-        match self.pipeline.update_overlay(overlay) {
-            // An overlay frame reports neither staleness nor the planner's status; the
-            // planned frame's still describe what is on screen.
-            Some(overlaid) => RenderedFrame {
-                stale: frame.stale,
-                status: frame.status,
-                ..overlaid
-            },
-            None => frame,
-        }
+        // The overlay frame keeps the planned frame's status and dimming.
+        self.pipeline.update_overlay(overlay).unwrap_or(frame)
     }
 
     /// The reproject / overlay path: no planning.
@@ -544,20 +553,17 @@ impl RasterWorker {
         overlay: bool,
         started: Instant,
     ) -> Option<RasterFrame> {
+        self.pipeline.set_display_scale(job.display_scale);
         let mut frame = if reproject {
             let meta = &job.design.meta;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "f32 is the GPU/render precision; a gear reference angle in degrees is far inside f32's range"
-            )]
-            let gear = (meta.gear_teeth_abs(), meta.gear_reference_angle as f32);
+            let gear = (meta.gear_teeth_abs(), meta.gear_index_offset);
             self.pipeline
-                .reproject(job.camera, job.size, job.mode.code(), Some(gear))
+                .reproject(job.camera, job.size, job.mode.pipeline_mode(), Some(gear))
         } else {
             None
         };
         if overlay {
-            let overlay = Self::overlay_of(job, &self.pipeline.memory().diagram.facet_tier);
+            let overlay = Self::overlay_of(job, self.pipeline.memory().tables());
             frame = self.pipeline.update_overlay(overlay).or(frame);
         }
         let rendered = frame?;
@@ -591,9 +597,11 @@ impl RasterWorker {
             None
         };
         let (shown, size, rgba, pick, diagram) = match diagram {
-            Some(mut diagram) => {
-                let size = (diagram.width, diagram.height);
-                let rgba = std::mem::take(&mut diagram.color);
+            Some(diagram) => {
+                let size = (diagram.width(), diagram.height());
+                // A copy: the frame keeps its own color buffer, so that it is handed back
+                // whole and the next diagram draws into it without allocating one.
+                let rgba = diagram.color().to_vec();
                 (ViewMode::Diagram, size, rgba, None, Some(diagram))
             }
             None => (
@@ -604,6 +612,7 @@ impl RasterWorker {
                 None,
             ),
         };
+        let drawn = DrawnFrame::of(&rendered.tables, rendered.held_over);
         let target = if shown == ViewMode::Solid
             && job.want_handles
             && !job.provisional
@@ -612,9 +621,14 @@ impl RasterWorker {
             rendered
                 .geometry
                 .as_ref()
-                .and_then(|geometry| self.place_target(job, geometry))
+                .and_then(|geometry| self.place_target(job, geometry, drawn))
         } else {
             None
+        };
+        let masts_generation = if job.provisional {
+            job.generation
+        } else {
+            self.cache_generation
         };
         RasterFrame {
             kind: FrameKind::Image,
@@ -626,13 +640,13 @@ impl RasterWorker {
             rgba,
             pick,
             diagram,
-            hover_text: rendered.hover_text,
-            facet_tier: rendered.facet_tier,
+            tables: rendered.tables,
             geometry: rendered.geometry,
             target,
             masts,
+            masts_generation,
             status: rendered.status,
-            stale: rendered.stale,
+            held_over: rendered.held_over,
             has_solid: rendered.has_solid,
             bounding_radius: rendered.mesh_bounding_radius,
             took: started.elapsed(),
@@ -641,22 +655,34 @@ impl RasterWorker {
 
     /// Where the handles go on the selected tier of the committed design, when the
     /// facet map of the cached masts describes the frame on screen.
-    fn place_target(&mut self, job: &RasterJob, geometry: &FrameGeometry) -> Option<HandleTarget> {
+    fn place_target(
+        &mut self,
+        job: &RasterJob,
+        geometry: &FrameGeometry,
+        drawn: DrawnFrame,
+    ) -> Option<HandleTarget> {
         if self.cache_generation != job.generation {
             return None;
         }
         let tier = job.selected_tier?;
         let (design, masts) = self.cache.as_ref()?;
-        if !masts_aligned(design.tiers.len(), masts.len()) {
-            return None;
-        }
         let design = Arc::clone(design);
         if self.facet_map.as_ref().map(|(rev, _)| *rev) != Some(self.cache_rev) {
-            let map = FacetMap::from_design(&design, masts);
+            // The planner's own provenance, concave tool facets included, so the ids are the
+            // frame's; the frame's numbering stamp decides whether they still line up.
+            let map = handle_map(&design, masts)?;
             self.facet_map = Some((self.cache_rev, map));
         }
         let (_, map) = self.facet_map.as_ref()?;
-        target_for(geometry, map, &design, tier, job.remembered_facet, false)
+        target_for(
+            geometry,
+            drawn,
+            map,
+            &design,
+            tier,
+            job.remembered_facet,
+            false,
+        )
     }
 }
 

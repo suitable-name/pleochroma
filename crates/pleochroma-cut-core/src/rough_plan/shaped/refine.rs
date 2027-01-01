@@ -19,7 +19,7 @@ use super::{
 };
 use crate::rough_plan::{
     CandidateDesign, FitMesh, PASSES, PlanSettings, REL_TOL, RoughLayout, Valuer,
-    piece::{ASSIGNMENTS, Norm, min_width_floor, stone_value},
+    piece::{ASSIGNMENTS, Norm, stone_value},
     refine::{KinkFrame, optimise_boundary_samples, own_pool},
     tree::{Bar, Leaf, Slab, Tree, orient_of_pose, to_canonical},
 };
@@ -105,15 +105,15 @@ impl LeafEval<'_> {
                     planes: self.non_box,
                     violated: &work.violated,
                 };
-                match work
-                    .solver
-                    .solve_with(&region, caliper_extents(norm, orient), self.mesh)
-                {
-                    Some((k, _)) if k >= min_width_floor(self.min_width) => {
-                        // The rule's factor; an assignment it forbids is worth nothing.
-                        norm.value_at(k, orient).max(0.0)
-                    }
-                    _ => 0.0,
+                match work.solver.solve_floored(
+                    &region,
+                    caliper_extents(norm, orient),
+                    self.mesh,
+                    self.min_width,
+                ) {
+                    // The rule's factor; an assignment it forbids is worth nothing.
+                    Some((k, _)) => norm.value_at(k, orient).max(0.0),
+                    None => 0.0,
                 }
             }
         }
@@ -253,11 +253,7 @@ fn move_slab_boundary(ev: &LeafEval<'_>, t_off: f64, pair: &mut [Slab]) {
     });
     // A boundary that stays put keeps both sizes bitwise: `total - x` would not
     // give the second size back.
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact check: an unmoved boundary must keep both sizes bit for bit"
-    )]
-    let moved = x != pair[0].thickness;
+    let moved = x.to_bits() != pair[0].thickness.to_bits();
     if moved {
         pair[0].thickness = x;
         pair[1].thickness = total - x;
@@ -300,11 +296,7 @@ fn move_bar_boundary(ev: &LeafEval<'_>, frame: BarFrame, pair: &mut [Bar]) {
         ev.bar_value_at(t_off, w_off, t, x, &pair[0])
             + ev.bar_value_at(t_off, w_off + x + ev.kerf, t, total - x, &pair[1])
     });
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact check: an unmoved boundary must keep both sizes bit for bit"
-    )]
-    let moved = x != pair[0].width;
+    let moved = x.to_bits() != pair[0].width.to_bits();
     if moved {
         pair[0].width = x;
         pair[1].width = total - x;
@@ -338,11 +330,7 @@ fn move_leaf_boundary(ev: &LeafEval<'_>, frame: LeafFrame, pair: &mut [Leaf]) {
             leaf_b.orient,
         )
     });
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact check: an unmoved boundary must keep both sizes bit for bit"
-    )]
-    let moved = x != pair[0].len;
+    let moved = x.to_bits() != pair[0].len.to_bits();
     if moved {
         pair[0].len = x;
         pair[1].len = total - x;
@@ -558,6 +546,7 @@ mod tests {
         }
     }
 
+    /// An evaluator whose stop test answers `true` leaves a boundary where it is.
     #[test]
     fn a_stopped_evaluator_moves_no_boundary() {
         let mut ev = evaluator(&[box_design(1)], 0.5, 0.0);
@@ -579,6 +568,89 @@ mod tests {
         assert_eq!(pair[1].len.to_bits(), 6.0f64.to_bits());
     }
 
+    /// Two slabs of one bar of one cube piece each: 2 and 8 mm thick, so a free evaluator moves
+    /// the slab boundary (a 4 mm cube fits both at 4 and 6 mm).
+    fn two_slab_tree(design: usize) -> Tree {
+        let slab = |thickness: f64| Slab {
+            thickness,
+            bars: vec![Bar {
+                width: 4.0,
+                leaves: vec![Leaf {
+                    len: 4.0,
+                    design,
+                    orient: 0,
+                }],
+            }],
+        };
+        Tree {
+            slabs: vec![slab(2.0), slab(8.0)],
+        }
+    }
+
+    /// A stop that is asked for during the slab and bar boundary pass moves nothing; the
+    /// same pass with a free evaluator does move a boundary.
+    #[test]
+    fn a_stopped_pass_moves_no_slab_or_bar_boundary() {
+        let mut free = two_slab_tree(0);
+        refine_tree_pass(&evaluator(&[box_design(1)], 0.5, 0.0), &mut free);
+        assert_ne!(free.slabs[0].thickness.to_bits(), 2.0f64.to_bits());
+
+        let mut ev = evaluator(&[box_design(1)], 0.5, 0.0);
+        ev.should_stop = &|| true;
+        let mut tree = two_slab_tree(0);
+        refine_tree_pass(&ev, &mut tree);
+        assert!(ev.is_stopped());
+        assert_eq!(tree.slabs[0].thickness.to_bits(), 2.0f64.to_bits());
+        assert_eq!(tree.slabs[1].thickness.to_bits(), 8.0f64.to_bits());
+
+        // A bar pair: two bars of one slab, 1 and 5 mm wide.
+        let bar = |width: f64| Bar {
+            width,
+            leaves: vec![Leaf {
+                len: 4.0,
+                design: 0,
+                orient: 0,
+            }],
+        };
+        let mut bars = [bar(1.0), bar(5.0)];
+        let frame = BarFrame {
+            t_off: 0.0,
+            w_off: 0.0,
+            t: 4.0,
+        };
+        move_bar_boundary(&ev, frame, &mut bars);
+        assert_eq!(bars[0].width.to_bits(), 1.0f64.to_bits());
+        assert_eq!(bars[1].width.to_bits(), 5.0f64.to_bits());
+    }
+
+    /// A stop that is asked for during the re-pick changes no piece's design; the same
+    /// re-pick with a free evaluator does (the half-volume design gives way to the full one).
+    #[test]
+    fn a_stopped_repick_changes_no_piece() {
+        let full = box_design(1);
+        let half = CandidateDesign {
+            entry_id: 2,
+            volume: 0.5,
+            ..full
+        };
+        let pool = [full, half];
+        let mut free = two_slab_tree(1);
+        evaluator(&pool, 0.5, 0.0).repick_tree(&mut free);
+        assert_eq!(free.slabs[1].bars[0].leaves[0].design, 0);
+
+        let mut ev = evaluator(&pool, 0.5, 0.0);
+        ev.should_stop = &|| true;
+        let mut tree = two_slab_tree(1);
+        ev.repick_tree(&mut tree);
+        assert!(ev.is_stopped());
+        for slab in &tree.slabs {
+            assert_eq!(slab.bars[0].leaves[0].design, 1);
+        }
+    }
+
+    /// The refinement strictly improves a layout one cell off a hand-derived optimum (the
+    /// plan-level check that the refined value is never lower cannot fail: the input comes back
+    /// unless the refinement is strictly better).
     #[test]
     fn a_boundary_moves_to_the_hand_derived_optimum() {
         // A cube stone in a 4 x 4 cross section is as long as its piece up to 4 mm and

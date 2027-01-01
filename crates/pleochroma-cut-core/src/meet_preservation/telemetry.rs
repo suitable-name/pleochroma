@@ -9,14 +9,6 @@
 //! The counters of a run are therefore those of the work it used, whatever was computed
 //! beside it.
 
-#![cfg_attr(
-    target_os = "android",
-    expect(
-        clippy::missing_const_for_thread_local,
-        reason = "clippy false alarm on Android: the thread-local initializer is const already; the desktop steps check this lint"
-    )
-)]
-
 use std::{
     cell::RefCell,
     sync::{
@@ -109,6 +101,9 @@ pub struct Telemetry {
     iterations: AtomicU64,
     rejected: AtomicU64,
     turn_reach_fallbacks: AtomicU64,
+    /// Authoring checks made through the baseline (a counter test reads it).
+    #[cfg(test)]
+    authoring_checks: AtomicU64,
 }
 // Measurements are not part of the immutable geometry's identity.
 impl PartialEq for Telemetry {
@@ -187,6 +182,16 @@ impl Telemetry {
                     .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
             });
         }
+    }
+    /// Counts one authoring check (test builds only).
+    #[cfg(test)]
+    pub(crate) fn authoring_check(&self) {
+        self.authoring_checks.fetch_add(1, Ordering::Relaxed);
+    }
+    /// How many authoring checks were counted (test builds only).
+    #[cfg(test)]
+    pub(crate) fn authoring_checks(&self) -> u64 {
+        self.authoring_checks.load(Ordering::Relaxed)
     }
     pub(crate) fn snapshot(&self) -> SearchDiagnostics {
         SearchDiagnostics {

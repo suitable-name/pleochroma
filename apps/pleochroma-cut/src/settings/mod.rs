@@ -7,6 +7,7 @@
 
 pub mod model;
 pub mod persist;
+mod preset_identity;
 pub mod store;
 
 pub use model::{

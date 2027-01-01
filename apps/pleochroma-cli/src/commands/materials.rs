@@ -9,13 +9,13 @@
 //!
 //! This module also builds the gem data block of `info` ([`gem_block`], [`gem_data_json`]).
 
+mod detail_output;
+mod tables;
+
 use super::deliver;
 use crate::{
-    args::{
-        MarkdownTable, MaterialColumn, MaterialFilter, MaterialScale, MaterialsArgs,
-        MaterialsFormat,
-    },
-    format::{Align, csv_line, json_number, json_number32, json_text, table},
+    args::{MaterialsArgs, MaterialsFormat},
+    format::{csv_line, json_number, json_number32, json_text},
     materials::{Catalogue, resolve_scoring},
     outcome::{CliError, CommandResult},
 };
@@ -41,13 +41,11 @@ use pleochroma_cut_core::{
 use pleochroma_editor::{
     material_lookup::EditorMaterialLookup,
     material_reference::{
-        Column, DispersionScale, Filter, GemFacts, Origin, ReferenceRow, family_line, filter_rows,
-        reference_rows, sort_rows,
-        text::{DASH, column_label, sg_basis_note},
+        CleavageStrength, GemFacts, Origin, ReferenceRow, reference_rows,
+        text::{DASH, family_line_with_data, sg_basis_note},
     },
 };
 use serde_json::{Value, json};
-use std::fmt::Write as _;
 
 /// The sodium D line, nanometers: where principal indices are quoted.
 const LINE_D_NM: f32 = 589.3;
@@ -64,11 +62,11 @@ const FWHM_PER_SIGMA: f32 = 2.354_82;
 // --- Shared with `info` -------------------------------------------------------------------
 
 /// The rows of the Material Reference table for `catalogue`, in catalogue order: the built-in
-/// materials and the custom ones.
+/// materials and the custom ones, with only recorded systems in the table and search keys.
 fn all_rows(catalogue: &Catalogue) -> Vec<ReferenceRow> {
     let material_catalogue = MaterialCatalogue::build(catalogue.custom());
     let lookup = EditorMaterialLookup::new(catalogue.custom());
-    reference_rows(&material_catalogue, &lookup, &[])
+    reference_rows(&material_catalogue, &lookup, catalogue.reference_data())
 }
 
 /// The gem data of one material, as `info` and `materials NAME` print it.
@@ -94,7 +92,7 @@ pub(super) struct GemBlock {
 pub(super) fn gem_block(design: &Design, catalogue: &Catalogue) -> Option<GemBlock> {
     design.material.name.as_ref()?;
     let scoring = resolve_scoring(design, catalogue, None).ok()?;
-    let name = scoring.resolved.gem.name;
+    let name = scoring.resolved.name().to_string();
     let row = all_rows(catalogue)
         .into_iter()
         .find(|row| row.name.eq_ignore_ascii_case(&name))?;
@@ -354,7 +352,7 @@ pub(super) fn gem_data_json(block: &GemBlock) -> Value {
         "toughness": facts.toughness,
         "toughness_rank": facts.toughness_rank,
         "cleavage": facts.cleavage,
-        "cleavage_rank": facts.cleavage_rank,
+        "cleavage_rank": facts.cleavage_strength.and_then(CleavageStrength::quality_rank),
         "parting": facts.parting,
         "fracture": facts.fracture,
         "care": facts.care,
@@ -367,167 +365,6 @@ pub(super) fn gem_data_json(block: &GemBlock) -> Value {
         "specific_gravity": sg_json(block),
         "user_entered": facts.user_entered,
     })
-}
-
-// --- The command ---------------------------------------------------------------------------
-
-/// The view model's column for a `--sort` word.
-const fn column_of(column: MaterialColumn) -> Column {
-    match column {
-        MaterialColumn::Name => Column::Name,
-        MaterialColumn::CrystalSystem => Column::CrystalSystem,
-        MaterialColumn::OpticCharacter => Column::OpticCharacter,
-        MaterialColumn::Ri => Column::Ri,
-        MaterialColumn::Birefringence => Column::Birefringence,
-        MaterialColumn::Dispersion => Column::Dispersion,
-        MaterialColumn::SpecificGravity => Column::SpecificGravity,
-        MaterialColumn::Hardness => Column::Hardness,
-        MaterialColumn::Toughness => Column::Toughness,
-        MaterialColumn::Cleavage => Column::Cleavage,
-    }
-}
-
-/// The view model's filter for a `--filter` word.
-const fn filter_of(filter: MaterialFilter) -> Filter {
-    match filter {
-        MaterialFilter::All => Filter::All,
-        MaterialFilter::Natural => Filter::Natural,
-        MaterialFilter::Synthetic => Filter::Synthetic,
-        MaterialFilter::Glass => Filter::Glass,
-        MaterialFilter::Custom => Filter::Custom,
-    }
-}
-
-/// The view model's dispersion scale for a `--dispersion` word.
-const fn scale_of(scale: MaterialScale) -> DispersionScale {
-    match scale {
-        MaterialScale::Bg => DispersionScale::BG,
-        MaterialScale::Fc => DispersionScale::FC,
-    }
-}
-
-/// The dispersion text of `row` in `scale`.
-const fn dispersion_text(row: &ReferenceRow, scale: MaterialScale) -> &String {
-    match scale {
-        MaterialScale::Bg => &row.dispersion_bg_text,
-        MaterialScale::Fc => &row.dispersion_fc_text,
-    }
-}
-
-/// `text`, or the dash when it is absent.
-fn or_dash(text: Option<&String>) -> String {
-    text.cloned().unwrap_or_else(|| DASH.to_string())
-}
-
-/// The rows the options select, in the order they ask for.
-fn selected_rows(catalogue: &Catalogue, args: &MaterialsArgs) -> Vec<ReferenceRow> {
-    let mut rows = all_rows(catalogue);
-    if let Some(column) = args.sort {
-        sort_rows(&mut rows, column_of(column), args.descending);
-    } else if args.descending {
-        sort_rows(&mut rows, Column::Name, true);
-    }
-    let kept: Vec<String> = filter_rows(&rows, filter_of(args.filter), "")
-        .into_iter()
-        .map(|row| row.name.clone())
-        .collect();
-    rows.retain(|row| kept.contains(&row.name));
-    rows
-}
-
-/// The table as aligned text.
-fn text_table(rows: &[ReferenceRow], scale: MaterialScale) -> String {
-    let headings = [
-        column_label(Column::Name),
-        column_label(Column::CrystalSystem),
-        column_label(Column::OpticCharacter),
-        column_label(Column::Ri),
-        column_label(Column::Birefringence),
-        scale_of(scale).column_label(),
-        column_label(Column::SpecificGravity),
-        column_label(Column::Hardness),
-        column_label(Column::Toughness),
-        column_label(Column::Cleavage),
-    ];
-    let aligns = [
-        Align::Left,
-        Align::Left,
-        Align::Left,
-        Align::Right,
-        Align::Right,
-        Align::Right,
-        Align::Right,
-        Align::Right,
-        Align::Left,
-        Align::Left,
-    ];
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| {
-            vec![
-                row.name.clone(),
-                row.crystal_system.clone(),
-                row.optic_character.clone(),
-                row.ri_text.clone(),
-                row.birefringence_text.clone(),
-                dispersion_text(row, scale).clone(),
-                row.sg_text.clone(),
-                or_dash(row.gem.hardness.as_ref()),
-                or_dash(row.gem.toughness.as_ref()),
-                or_dash(row.gem.cleavage.as_ref()),
-            ]
-        })
-        .collect();
-    let mut text = table(&headings, &aligns, &cells);
-    let _ = writeln!(
-        text,
-        "\n{} materials. Values are typical for each species; a dash means not recorded.",
-        rows.len()
-    );
-    text
-}
-
-/// The table as CSV: one line per material with the full gem facts.
-fn csv_table(rows: &[ReferenceRow], scale: MaterialScale) -> String {
-    let dispersion = match scale {
-        MaterialScale::Bg => "dispersion_bg",
-        MaterialScale::Fc => "dispersion_fc",
-    };
-    let mut text = csv_line(&[
-        "name",
-        "origin",
-        "species",
-        "crystal_system",
-        "optic_character",
-        "refractive_index",
-        "birefringence",
-        dispersion,
-        "specific_gravity",
-        "mohs",
-        "toughness",
-        "cleavage",
-        "parting",
-        "fracture",
-    ]);
-    for row in rows {
-        text.push_str(&csv_line(&[
-            row.name.as_str(),
-            origin_word(row.origin),
-            row.species.as_str(),
-            row.crystal_system.as_str(),
-            row.optic_character.as_str(),
-            row.ri_text.as_str(),
-            row.birefringence_text.as_str(),
-            dispersion_text(row, scale).as_str(),
-            row.sg_text.as_str(),
-            row.gem.hardness.as_deref().unwrap_or(""),
-            row.gem.toughness.as_deref().unwrap_or(""),
-            row.gem.cleavage.as_deref().unwrap_or(""),
-            row.gem.parting.as_deref().unwrap_or(""),
-            row.gem.fracture.as_deref().unwrap_or(""),
-        ]));
-    }
-    text
 }
 
 /// The optics figures of `gem` as JSON numbers.
@@ -546,77 +383,9 @@ fn hex(color: &BodyColor) -> String {
     hex_of_rgb(color.srgb)
 }
 
-/// The table as JSON: every row with its numbers, gem data, sources and addresses.
-fn json_table(catalogue: &Catalogue, rows: Vec<ReferenceRow>, args: &MaterialsArgs) -> String {
-    let count = rows.len();
-    let materials: Vec<Value> = rows
-        .into_iter()
-        .map(|row| {
-            let optics = catalogue
-                .lookup_exact(&row.name)
-                .as_ref()
-                .map_or(Value::Null, optics_json);
-            let (name, swatch) = (row.name.clone(), hex_of_rgb(row.swatch));
-            let origin = origin_word(row.origin);
-            let (system, character) = (row.crystal_system.clone(), row.optic_character.clone());
-            let block = block_of(row, None);
-            json!({
-                "name": name,
-                "origin": origin,
-                "swatch": swatch,
-                "crystal_system": system,
-                "optic_character": character,
-                "optics": optics,
-                "gem_data": gem_data_json(&block),
-            })
-        })
-        .collect();
-    json_text(&json!({
-        "count": count,
-        "dispersion_scale": match args.scale {
-            MaterialScale::Bg => "bg",
-            MaterialScale::Fc => "fc",
-        },
-        "materials": materials,
-    }))
-}
-
 /// `#rrggbb` of an 8-bit color.
 fn hex_of_rgb(rgb: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
-}
-
-// --- Markdown tables of the manual ---------------------------------------------------------
-
-/// A Markdown table cell: pipes escaped, line breaks folded.
-fn cell(text: &str) -> String {
-    text.replace('|', "\\|").replace(['\n', '\r'], " ")
-}
-
-/// A Markdown table with a header row and rows of cells.
-fn markdown_rows(headings: &[&str], rows: &[Vec<String>]) -> String {
-    let mut text = format!("| {} |\n", headings.join(" | "));
-    let _ = writeln!(text, "|{}", "---|".repeat(headings.len()));
-    for row in rows {
-        let cells: Vec<String> = row.iter().map(|text| cell(text)).collect();
-        let _ = writeln!(text, "| {} |", cells.join(" | "));
-    }
-    text
-}
-
-/// The birefringence with its sign, as the manual prints it ("+0.0076", with a minus sign for a
-/// negative material), and a dash for an isotropic material.
-fn signed_birefringence(gem: &GemMaterial) -> String {
-    let magnitude = f64::from(gem.birefringence_delta).abs();
-    match gem.optical_character {
-        OpticalCharacter::Isotropic => DASH.to_string(),
-        OpticalCharacter::UniaxialPositive | OpticalCharacter::BiaxialPositive => {
-            format!("+{magnitude:.4}")
-        }
-        OpticalCharacter::UniaxialNegative | OpticalCharacter::BiaxialNegative => {
-            format!("\u{2212}{magnitude:.4}")
-        }
-    }
 }
 
 /// The Abbe number as the manual prints it: "55.3", or a dash for a material with none.
@@ -624,177 +393,6 @@ fn abbe_text(gem: &GemMaterial) -> String {
     gem.dispersion
         .abbe_number()
         .map_or_else(|| DASH.to_string(), |abbe| format!("{abbe:.1}"))
-}
-
-/// The optics table of Appendix C.
-fn markdown_optics(catalogue: &Catalogue, rows: &[ReferenceRow], scale: MaterialScale) -> String {
-    let heading = match scale {
-        MaterialScale::Bg => "Dispersion (B\u{2013}G)",
-        MaterialScale::Fc => "Dispersion (F\u{2013}C)",
-    };
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| {
-            let gem = catalogue.lookup_exact(&row.name);
-            vec![
-                row.name.clone(),
-                row.optic_character.clone(),
-                row.ri_text.clone(),
-                gem.as_ref()
-                    .map_or_else(|| row.birefringence_text.clone(), signed_birefringence),
-                dispersion_text(row, scale).clone(),
-                gem.as_ref().map_or_else(|| DASH.to_string(), abbe_text),
-            ]
-        })
-        .collect();
-    markdown_rows(
-        &[
-            "Material",
-            "Optical character",
-            "n_D",
-            "Birefringence (\u{394}n)",
-            heading,
-            "Abbe V_d",
-        ],
-        &cells,
-    )
-}
-
-/// The Mohs figure as the gem data table prints it, with the Knoop figure of a glass.
-fn mohs_cell(facts: &GemFacts) -> String {
-    match (&facts.hardness, &facts.knoop) {
-        (Some(mohs), Some(knoop)) => format!("{mohs}; {knoop}"),
-        (Some(mohs), None) => mohs.clone(),
-        (None, Some(knoop)) => knoop.clone(),
-        (None, None) => "not recorded".to_string(),
-    }
-}
-
-/// The gem data table of Appendix C.
-fn markdown_gem_data(rows: &[ReferenceRow]) -> String {
-    let cells: Vec<Vec<String>> =
-        rows.iter()
-            .map(|row| {
-                let built_in = built_in_gem_data(&row.name).is_some();
-                let facts = &row.gem;
-                let missing = if built_in { "not recorded" } else { DASH };
-                let sg = built_in_specific_gravity(&row.name)
-                    .map_or_else(|| row.sg_text.clone(), |sg| sg_text(&sg));
-                vec![
-                    row.name.clone(),
-                    mohs_cell(facts),
-                    facts.toughness.clone().unwrap_or_else(|| {
-                        (if built_in { "not graded" } else { DASH }).to_string()
-                    }),
-                    facts
-                        .cleavage
-                        .clone()
-                        .unwrap_or_else(|| missing.to_string()),
-                    facts.parting.clone().unwrap_or_else(|| DASH.to_string()),
-                    facts
-                        .fracture
-                        .clone()
-                        .unwrap_or_else(|| missing.to_string()),
-                    sg,
-                ]
-            })
-            .collect();
-    markdown_rows(
-        &[
-            "Material",
-            "Mohs",
-            "Toughness",
-            "Cleavage",
-            "Parting",
-            "Fracture",
-            "SG (range)",
-        ],
-        &cells,
-    )
-}
-
-/// The built-in material list of the materials chapter.
-fn markdown_built_in(catalogue: &Catalogue, rows: &[ReferenceRow]) -> String {
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| {
-            let gem = catalogue.lookup_exact(&row.name);
-            vec![
-                row.name.clone(),
-                row.ri_text.clone(),
-                gem.as_ref()
-                    .map_or_else(|| row.birefringence_text.clone(), signed_birefringence),
-                row.optic_character.clone(),
-                row.sg_text.clone(),
-                or_dash(row.gem.hardness.as_ref()),
-            ]
-        })
-        .collect();
-    markdown_rows(
-        &[
-            "Material",
-            "n_D",
-            "Birefringence (\u{394}n)",
-            "Optical character",
-            "SG",
-            "Hardness (Mohs)",
-        ],
-        &cells,
-    )
-}
-
-/// The source list of Appendix C: each source the gem data cites with its address, then the
-/// notes where sources differ and the basis notes of values taken from a species or derived.
-fn markdown_sources(rows: &[ReferenceRow]) -> String {
-    let mut sources: Vec<GemSource> = Vec::new();
-    for row in rows {
-        if let Some(data) = built_in_gem_data(&row.name) {
-            for source in gem_sources(data) {
-                if !sources.contains(&source) {
-                    sources.push(source);
-                }
-            }
-        }
-    }
-    let cells: Vec<Vec<String>> = sources
-        .iter()
-        .map(|source| {
-            vec![
-                source.citation(),
-                source.url().unwrap_or_else(|| DASH.to_string()),
-            ]
-        })
-        .collect();
-    let mut text = markdown_rows(&["Source", "Address"], &cells);
-    let mut notes = String::new();
-    for row in rows {
-        let Some(data) = built_in_gem_data(&row.name) else {
-            continue;
-        };
-        for note in data.notes {
-            let _ = writeln!(
-                notes,
-                "- **{}**, {}: {}",
-                row.name,
-                field_name(note.field),
-                note.text
-            );
-        }
-        match data.basis {
-            GemBasis::Species => {}
-            GemBasis::Inferred(note) | GemBasis::Derived(note) => {
-                let _ = writeln!(notes, "- **{}**: {note}", row.name);
-            }
-        }
-        if let Some(note) = sg_basis_note(&row.name) {
-            let _ = writeln!(notes, "- **{}**, specific gravity: {note}", row.name);
-        }
-    }
-    if !notes.is_empty() {
-        text.push_str("\nNotes where sources differ or a value is derived:\n\n");
-        text.push_str(&notes);
-    }
-    text
 }
 
 // --- One material --------------------------------------------------------------------------
@@ -826,7 +424,7 @@ fn principal_indices(gem: &GemMaterial, lambda_nm: f32) -> Vec<(&'static str, f3
 fn ray_labels(gem: &GemMaterial) -> Vec<&'static str> {
     if gem.absorption.beta_ray.is_some() {
         vec!["\u{3b1}", "\u{3b2}", "\u{3b3}"]
-    } else if gem.absorption.is_pleochroic {
+    } else if gem.absorption.pleochroic() {
         vec!["\u{3c9} (ordinary)", "\u{3b5} (along c)"]
     } else {
         vec!["all directions"]
@@ -871,7 +469,7 @@ fn face_up(gem: &GemMaterial, illuminant: Illuminant) -> BodyColor {
     let path = face_up_swatch_path(gem.absorption_unit, REFERENCE_WIDTH_MM);
     let frame = gem
         .absorption
-        .is_pleochroic
+        .pleochroic()
         .then(|| PrincipalFrame::of_material(gem));
     face_up_body_color(&gem.absorption, frame.as_ref(), path, illuminant)
 }
@@ -963,9 +561,14 @@ struct Detail {
 }
 
 /// What the table and the gem data know about `gem`, for one material's report.
-fn detail_of(gem: &GemMaterial, row: ReferenceRow) -> Detail {
+fn detail_of(gem: &GemMaterial, row: ReferenceRow, catalogue: &Catalogue) -> Detail {
     let name = gem.name.clone();
-    let mut family = family_line(gem, row.origin);
+    let data = catalogue
+        .reference_data()
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(&name))
+        .map(|(_, data)| data);
+    let mut family = family_line_with_data(gem, row.origin, data);
     if !row.species.is_empty() && !row.species.eq_ignore_ascii_case(&name) {
         family = format!("{} \u{b7} {family}", row.species);
     }
@@ -1088,141 +691,6 @@ fn band_lines(gem: &GemMaterial) -> Vec<RayBands> {
         .collect()
 }
 
-/// The text of one material's report.
-fn detail_text(detail: &Detail, with_bands: bool) -> String {
-    let mut text = format!("{}\n{}\n", detail.name, detail.family);
-    text.push_str("\nOptics\n");
-    for (label, value) in &detail.optics {
-        let _ = writeln!(text, "  {:<29}{value}", format!("{label}:"));
-    }
-    for (label, value) in &detail.optics_sources {
-        let _ = writeln!(text, "  {:<29}{value}", format!("Source, {label}:"));
-    }
-    text.push_str("\nColors (7 mm stone, face up)\n");
-    let width = detail
-        .colors
-        .iter()
-        .map(|(label, _, _)| label.chars().count())
-        .max()
-        .unwrap_or(0);
-    let _ = writeln!(
-        text,
-        "  {:<width$}  {:<9}  Incandescent (3200 K)",
-        "", "Daylight"
-    );
-    for (label, day, lamp) in &detail.colors {
-        let _ = writeln!(text, "  {label:<width$}  {day:<9}  {lamp}");
-    }
-    if !detail.variants.is_empty() {
-        text.push_str("\nColor variants\n");
-        for (label, swatch, source, estimated) in &detail.variants {
-            let estimate = if *estimated { " (estimated)" } else { "" };
-            let source = if source.is_empty() {
-                String::new()
-            } else {
-                format!("  {source}")
-            };
-            let _ = writeln!(text, "  {label}  {swatch}{estimate}{source}");
-        }
-    }
-    if !detail.effects.is_empty() {
-        text.push_str("\nEffects\n");
-        for (label, value) in &detail.effects {
-            let _ = writeln!(text, "  {:<18}{value}", format!("{label}:"));
-        }
-    }
-    if with_bands {
-        text.push_str("\nAbsorption bands\n");
-        for (label, bands) in &detail.bands {
-            let _ = writeln!(text, "  {label}");
-            if bands.is_empty() {
-                text.push_str("    none\n");
-            }
-            for (center, width, peak) in bands {
-                let _ = writeln!(text, "    {center:.1} nm  {width}  peak {peak:.4}");
-            }
-        }
-    }
-    text.push_str("\nDurability and weight\n");
-    for (label, value) in gem_lines(&detail.block) {
-        let _ = writeln!(text, "  {:<10}{value}", format!("{label}:"));
-    }
-    if let Some(sg) = &detail.block.sg_row
-        && let Some(line) = weight_line(sg)
-    {
-        let _ = writeln!(text, "  {:<10}{line}", "Weight:");
-    }
-    text
-}
-
-/// The JSON of one material's report.
-fn detail_json(detail: &Detail, gem: &GemMaterial, with_bands: bool) -> Value {
-    let pair = |entries: &[(String, String)]| -> Value {
-        Value::Array(
-            entries
-                .iter()
-                .map(|(label, value)| json!({ "label": label, "value": value }))
-                .collect(),
-        )
-    };
-    let bands: Value = if with_bands {
-        Value::Array(
-            detail
-                .bands
-                .iter()
-                .map(|(ray, bands)| {
-                    json!({
-                        "ray": ray,
-                        "bands": bands
-                            .iter()
-                            .map(|(center, width, peak)| json!({
-                                "center_nm": json_number32(*center, 2),
-                                "width": width,
-                                "peak": json_number32(*peak, 5),
-                            }))
-                            .collect::<Vec<_>>(),
-                    })
-                })
-                .collect(),
-        )
-    } else {
-        Value::Null
-    };
-    json!({
-        "name": detail.name,
-        "family": detail.family,
-        "optics": pair(&detail.optics),
-        "optics_figures": optics_json(gem),
-        "optics_sources": pair(&detail.optics_sources),
-        "colors": detail
-            .colors
-            .iter()
-            .map(|(ray, daylight, incandescent)| json!({
-                "ray": ray,
-                "daylight": daylight,
-                "incandescent": incandescent,
-            }))
-            .collect::<Vec<_>>(),
-        "variants": detail
-            .variants
-            .iter()
-            .map(|(label, swatch, source, estimated)| json!({
-                "label": label,
-                "swatch": swatch,
-                "source": source,
-                "estimated": estimated,
-            }))
-            .collect::<Vec<_>>(),
-        "effects": detail
-            .effects
-            .iter()
-            .map(|(label, value)| json!({ "label": label, "value": value }))
-            .collect::<Vec<_>>(),
-        "bands": bands,
-        "gem_data": gem_data_json(&detail.block),
-    })
-}
-
 /// The refractive index of every direction against wavelength, as CSV.
 fn curves_csv(gem: &GemMaterial) -> String {
     let labels: Vec<&str> = match gem.optical_character {
@@ -1265,6 +733,8 @@ fn unknown_material(name: &str, catalogue: &Catalogue) -> CliError {
 }
 
 #[cfg(test)]
+mod crystal_system_tests;
+#[cfg(test)]
 mod tests;
 
 /// Runs `materials`.
@@ -1274,34 +744,25 @@ mod tests;
 /// [`CliError`] when the library cannot be opened, or the name matches no material.
 pub fn run(args: &MaterialsArgs) -> CommandResult {
     let catalogue = Catalogue::open(args.db.as_deref(), None)?;
+    run_with_catalogue(args, &catalogue)
+}
+
+fn run_with_catalogue(args: &MaterialsArgs, catalogue: &Catalogue) -> CommandResult {
     let Some(name) = &args.name else {
-        let rows = selected_rows(&catalogue, args);
-        let report = match args.format {
-            MaterialsFormat::Text => text_table(&rows, args.scale),
-            MaterialsFormat::Csv => csv_table(&rows, args.scale),
-            MaterialsFormat::Json => json_table(&catalogue, rows, args),
-            MaterialsFormat::Markdown(MarkdownTable::Optics) => {
-                markdown_optics(&catalogue, &rows, args.scale)
-            }
-            MaterialsFormat::Markdown(MarkdownTable::GemData) => markdown_gem_data(&rows),
-            MaterialsFormat::Markdown(MarkdownTable::BuiltIn) => {
-                markdown_built_in(&catalogue, &rows)
-            }
-            MaterialsFormat::Markdown(MarkdownTable::Sources) => markdown_sources(&rows),
-        };
+        let report = tables::table_report(catalogue, args);
         return Ok(deliver(report, args.out.as_deref()));
     };
     let gem = catalogue
         .lookup_exact(name)
-        .ok_or_else(|| unknown_material(name, &catalogue))?;
-    let row = all_rows(&catalogue)
+        .ok_or_else(|| unknown_material(name, catalogue))?;
+    let row = all_rows(catalogue)
         .into_iter()
         .find(|row| row.name.eq_ignore_ascii_case(&gem.name))
-        .ok_or_else(|| unknown_material(name, &catalogue))?;
-    let detail = detail_of(&gem, row);
+        .ok_or_else(|| unknown_material(name, catalogue))?;
+    let detail = detail_of(&gem, row, catalogue);
     let report = match args.format {
-        MaterialsFormat::Json => json_text(&detail_json(&detail, &gem, args.bands)),
-        _ => detail_text(&detail, args.bands),
+        MaterialsFormat::Json => json_text(&detail_output::detail_json(&detail, &gem, args.bands)),
+        _ => detail_output::detail_text(&detail, args.bands),
     };
     let mut outcome = deliver(report, args.out.as_deref());
     if let Some(path) = &args.curves {

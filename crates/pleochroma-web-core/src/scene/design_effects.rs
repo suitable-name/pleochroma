@@ -3,8 +3,8 @@
 //! The browser app and the phone app both read the design's `[render_effects]` keys
 //! (inclusions, play-of-color, abraded edge) and its tier surface finish and send them with the
 //! scene. The record is built in one place, so a design renders the same stone on the desktop,
-//! in the browser and on the phone, and a remote worker gets the same record the local tracer
-//! applies.
+//! in the browser and on the phone for the same faceting machine, and a remote worker gets the
+//! same record the local tracer applies.
 
 use pleochroma::{
     geometry::meet_solver::SolvedTier,
@@ -24,14 +24,15 @@ use super::{EdgeSpec, EffectsSpec, MachineSpec};
 /// catalogue; `None`, or a name that resolves to nothing, leaves the Second Axis unset.
 /// `solved` is the design's current solve, which the per-facet surface words are read from: one
 /// packed word per plane of the solved stone, in plane order, and none when every plane is ideal
-/// or there is no solve. The faceting machine is the default one (neither the browser nor the
-/// phone has a machine preference).
+/// or there is no solve. `machine` is the browser's Faceting Machine preference; the phone passes
+/// the default.
 #[must_use]
 pub fn design_effects_spec(
     design: &Design,
     traced_name: Option<&str>,
     custom_materials: &[GemMaterial],
     solved: Option<&[SolvedTier]>,
+    machine: MachineSpec,
 ) -> EffectsSpec {
     let effects = &design.render_effects;
     let inclusions = effects.inclusion_spec();
@@ -75,11 +76,10 @@ pub fn design_effects_spec(
         inclusion_second_axis: second_axis,
         structure: effects.structure_spec(),
         facet_surfaces,
-        machine: MachineSpec::default(),
+        machine,
         edge: EdgeSpec::from_abrasion(&effects.edge_abrasion()),
     }
 }
 
 #[cfg(test)]
-#[path = "design_effects_tests.rs"]
 mod tests;

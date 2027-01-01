@@ -12,11 +12,16 @@
 
 use crate::{
     AppWindow, MaterialReferenceModel, RefBand, RefColorRow, RefFilterChip, RefLine, RefSeries,
-    RefSourceLine, RefTableRow, RefTick, RefVariant, app::Ctx,
+    RefSourceLine, RefTableRow, RefTick, RefVariant,
+    app::{
+        Ctx,
+        push::{MessageKind, show_message},
+    },
 };
 use pleochroma_editor::material_reference::{
     ReferenceRow,
     detail::{DetailRow, MaterialDetail, Swatch},
+    text::SEARCH_PLACEHOLDER,
 };
 use pleochroma_web_core::{
     design_color::stone_width_mm,
@@ -160,35 +165,34 @@ fn design_width_mm(ctx: &Ctx) -> f64 {
 
 /// Rebuilds every material's row from the session's custom materials.
 fn rebuild_rows(ctx: &Ctx) {
-    let rows = reference::reference_table(&ctx.state.borrow().custom_materials);
+    let rows = {
+        let app = ctx.state.borrow();
+        reference::reference_table_with_records(&app.custom_materials, &app.custom_records)
+    };
     RUNTIME.with(|rt| rt.borrow_mut().rows = rows);
 }
 
-/// Pushes the details page of the selected material for the variant the runtime holds. Returns
-/// whether there was a page to push.
-fn push_detail(ctx: &Ctx, ui: &AppWindow) -> bool {
-    let (name, variant_key) = RUNTIME.with(|rt| {
-        let rt = rt.borrow();
-        (rt.selected.clone(), rt.variant_key.clone())
-    });
-    let Some(name) = name else {
-        return false;
-    };
+/// Pushes the details page of the material `name` for the variant the runtime holds. The error
+/// is the sentence that says why there is no page.
+fn push_detail(ctx: &Ctx, ui: &AppWindow, name: &str) -> Result<(), String> {
+    let variant_key = RUNTIME.with(|rt| rt.borrow().variant_key.clone());
     let width = design_width_mm(ctx);
-    let detail = reference::detail(
-        &name,
-        &ctx.state.borrow().custom_materials,
-        width,
-        &variant_key,
-    );
-    let Some(detail) = detail else {
-        return false;
+    let detail = {
+        let app = ctx.state.borrow();
+        reference::detail_with_records(
+            name,
+            &app.custom_materials,
+            &app.custom_records,
+            width,
+            &variant_key,
+        )
     };
+    let detail = detail.map_err(|problem| problem.sentence(name))?;
     RUNTIME.with(|rt| {
         rt.borrow_mut().variant_keys = detail.variants.iter().map(|v| v.key.clone()).collect();
     });
     detail_into(&ui.global::<MaterialReferenceModel>(), &detail);
-    true
+    Ok(())
 }
 
 /// The header chips that are plain figures, joined into one line.
@@ -424,14 +428,16 @@ fn open_for(ctx: &Ctx, name: &str) {
         previous
     });
     push_table(&ui);
-    // A name the page does not know leaves the dialog, and the selection, where they were.
-    if !push_detail(ctx, &ui) {
+    // A material without a page leaves the dialog and the selection where they were and says
+    // why.
+    if let Err(sentence) = push_detail(ctx, &ui, name) {
         RUNTIME.with(|rt| {
             let mut rt = rt.borrow_mut();
             rt.selected = previous.0;
             rt.variant_key = previous.1;
         });
         push_table(&ui);
+        show_message(ctx, MessageKind::Warning, &sentence);
         return;
     }
     let model = ui.global::<MaterialReferenceModel>();
@@ -503,13 +509,16 @@ fn row_opened(ctx: &Ctx, index: i32) {
     };
     RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
-        rt.selected = Some(name);
+        rt.selected = Some(name.clone());
         rt.variant_key.clear();
     });
-    push_detail(ctx, &ui);
+    let pushed = push_detail(ctx, &ui, &name);
     let model = ui.global::<MaterialReferenceModel>();
     model.set_selected(index);
-    model.set_page(1);
+    match pushed {
+        Ok(()) => model.set_page(1),
+        Err(sentence) => show_message(ctx, MessageKind::Warning, &sentence),
+    }
 }
 
 /// Up or Down: moves the selection by `delta` rows, staying inside the table.
@@ -543,13 +552,23 @@ fn variant_selected(ctx: &Ctx, index: i32) {
     else {
         return;
     };
-    RUNTIME.with(|rt| rt.borrow_mut().variant_key = key);
-    push_detail(ctx, &ui);
+    let name = RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        rt.variant_key = key;
+        rt.selected.clone()
+    });
+    let Some(name) = name else {
+        return;
+    };
+    if let Err(sentence) = push_detail(ctx, &ui, &name) {
+        show_message(ctx, MessageKind::Warning, &sentence);
+    }
 }
 
 /// Registers the dialog's callbacks.
 pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<MaterialReferenceModel>();
+    model.set_search_placeholder(SEARCH_PLACEHOLDER.into());
     model.on_gem_summary_for(|name| reference::gem_summary_for_name(&name).into());
     model.on_gem_warns_for(|name| reference::gem_cleavage_warns_for_name(&name));
     let c = ctx.clone();

@@ -213,8 +213,8 @@ pub(super) fn surface_columns(surface: Option<&TierSurface>) -> SurfaceColumns {
 
 /// Whether the design reads all of `columns`: writing the surface it reads from them gives
 /// `columns` again (no grade label this build does not know, no value brought into range).
-pub(super) fn surface_columns_held_whole(columns: &SurfaceColumns) -> bool {
-    surface_columns(tier_surface_from_columns(columns).as_ref()) == *columns
+pub(super) fn surface_columns_held_whole(columns: &SurfaceColumns, gear: f64) -> bool {
+    surface_columns(tier_surface_from_columns(columns, gear).as_ref()) == *columns
 }
 
 /// The surface columns a save writes for a tier whose surface is `surface`. `parked` holds the
@@ -223,15 +223,22 @@ pub(super) fn surface_columns_held_whole(columns: &SurfaceColumns) -> bool {
 pub(super) fn surface_columns_to_write(
     surface: Option<&TierSurface>,
     parked: Option<&SurfaceColumns>,
+    gear: f64,
 ) -> SurfaceColumns {
     match parked {
-        Some(parked) if tier_surface_from_columns(parked).as_ref() == surface => parked.clone(),
+        Some(parked) if tier_surface_from_columns(parked, gear).as_ref() == surface => {
+            parked.clone()
+        }
         _ => surface_columns(surface),
     }
 }
 
-/// The surface a tier record's columns state, `None` when they state nothing.
-pub(super) fn tier_surface_from_columns(columns: &SurfaceColumns) -> Option<TierSurface> {
+/// The surface a tier record's columns state on a wheel of `gear` teeth (a facet stored at the
+/// gear and one stored at `0` are one facet), `None` when they state nothing.
+pub(super) fn tier_surface_from_columns(
+    columns: &SurfaceColumns,
+    gear: f64,
+) -> Option<TierSurface> {
     TierSurface {
         finish: finish_from_columns(&(
             columns.surface.clone(),
@@ -259,7 +266,7 @@ pub(super) fn tier_surface_from_columns(columns: &SurfaceColumns) -> Option<Tier
             })
             .collect(),
     }
-    .normalised()
+    .normalised_on_gear(gear)
 }
 
 /// Restores `design.tier_surfaces` from `raw` (the tiers' surface columns, captured before the
@@ -268,8 +275,9 @@ pub(super) fn tier_surface_from_columns(columns: &SurfaceColumns) -> Option<Tier
 /// after the tier ids are applied.
 pub(super) fn apply_tier_surfaces(design: &mut Design, raw: &[SurfaceColumns]) {
     design.tier_surfaces.clear();
+    let gear = f64::from(design.meta.gear_teeth_abs());
     for (columns, &id) in raw.iter().zip(&design.tier_ids) {
-        if let Some(surface) = tier_surface_from_columns(columns) {
+        if let Some(surface) = tier_surface_from_columns(columns, gear) {
             design.tier_surfaces.insert(id, surface);
         }
     }

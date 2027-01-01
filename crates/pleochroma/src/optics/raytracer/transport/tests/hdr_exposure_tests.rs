@@ -15,7 +15,7 @@ use super::super::{
         intersect::build_plane_soa,
         sampling::hash_u32,
     },
-    trace_spectral_ray_with_finish_soa,
+    TraceRay, trace_spectral_ray_with_finish_soa,
 };
 use crate::{
     geometry::cuts::StandardGemCuts, optics::materials::GemMaterial,
@@ -61,17 +61,19 @@ fn samples(material: &GemMaterial, finishes: &[FacetFinish], exposure: f32) -> V
     (0..SAMPLES)
         .map(|i| {
             let seed = 9100 + i;
-            let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
+            let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
             trace_spectral_ray_with_finish_soa(
-                ray,
+                TraceRay {
+                    initial_ray: ray,
+                    max_bounces: 12,
+                    environment,
+                    rng_seed: seed,
+                    hero_rand,
+                },
                 &planes,
                 &plane_soa,
                 finishes,
                 material,
-                12,
-                environment,
-                seed,
-                hero_rand,
                 None,
             )
         })
@@ -154,18 +156,20 @@ fn exposure_one_is_the_default_bit_for_bit() {
         dir: Vec3::new(0.18, -1.0, 0.07).normalize(),
     };
     for seed in 0..64u32 {
-        let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
+        let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
         let trace = |environment| {
             trace_spectral_ray_with_finish_soa(
-                ray,
+                TraceRay {
+                    initial_ray: ray,
+                    max_bounces: 12,
+                    environment,
+                    rng_seed: seed,
+                    hero_rand,
+                },
                 &planes,
                 &plane_soa,
                 &[],
                 &diamond,
-                12,
-                environment,
-                seed,
-                hero_rand,
                 None,
             )
         };

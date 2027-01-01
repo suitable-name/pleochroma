@@ -10,7 +10,7 @@
 //!   own index so the grouping never changes what an index means;
 //! - decides what a dialog choice builds ([`create_from_template`]): the template on
 //!   its default preform, remapped to the chosen gear, in the chosen material, at the
-//!   chosen stone width -- with the pavilion angles adapted by the retarget engine's
+//!   chosen girdle width -- with the pavilion angles adapted by the retarget engine's
 //!   Shift (the pavilion moves only as far as safety asks, the crown follows it) when
 //!   the material's index differs from the one the template was designed for and a
 //!   facet would otherwise lose its margin, and kept as authored when no angle has to
@@ -21,26 +21,33 @@
 //!
 //! Everything here is pure (no window, no thread), so the decisions are unit tested.
 
+use std::sync::Arc;
+
 use crate::{
     EditorSession,
+    loading::eval_number,
     material::GEAR_PRESETS,
+    material_lookup::{MaterialProblem, explicit_name},
     retarget::{
-        CrownShift,
-        check::{CheckInputs, check_retarget},
-        keep_meets::meets_kept,
-        plan::{build_shift_plan_from, shift_part},
-        validity::ValidityStatus,
-        view::resolved_material_from_selection,
+        CrownShift, PlanTarget, RetargetPlan,
+        check::{CheckInputs, MetricsRequest, RetargetCheck, check_retarget},
+        plan::{shift_for_target, shift_part},
+        validity::{RetargetValidity, ValidityStatus},
+        view::{missing_material, resolved_material_from_selection_for_design},
     },
 };
-use pleochroma::optics::{LightingPreset, materials::GemMaterial};
+use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{
-    Design, Edit, FreshDesignSpec, MaterialSelection, MeetTarget, PreformSpec, RemapRounding,
-    ResolvedMaterial,
+    Design, Edit, FreshDesignError, FreshDesignSpec, MaterialSelection, PreformSpec, RemapRounding,
     templates::{TEMPLATES, TemplateSpec},
 };
 
-/// One gallery card.
+const EMPTY_NAME: &str = "Empty";
+const EMPTY_SHAPE: &str = "Blank design";
+/// What the card of the empty design says.
+pub const EMPTY_DESCRIPTION: &str = "No starting tiers: you build them yourself.";
+
+/// One selectable gallery card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateCard {
     /// The card's title and the "Start From" selection text.
@@ -49,8 +56,35 @@ pub struct TemplateCard {
     pub shape: String,
     /// One sentence describing the design.
     pub description: String,
-    /// Whether the card can be selected (every card can today).
-    pub ready: bool,
+}
+
+/// The widest girdle New Design accepts, millimeters.
+pub const MAX_NEW_GIRDLE_WIDTH_MM: f64 = 200.0;
+
+/// Reads the typed girdle width: empty is "not set yet"; else a number or a calculation above 0
+/// and at most [`MAX_NEW_GIRDLE_WIDTH_MM`].
+///
+/// # Errors
+///
+/// The sentence that says why the text cannot be used.
+pub fn parse_new_girdle_width(text: &str) -> Result<Option<f64>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let width = eval_number(text, None).map_err(|error| error.message("Girdle Width", text))?;
+    if width.is_finite() && width > 0.0 && width <= MAX_NEW_GIRDLE_WIDTH_MM {
+        Ok(Some(width))
+    } else {
+        Err(format!(
+            "The girdle width must be a number above 0 and at most {MAX_NEW_GIRDLE_WIDTH_MM} mm."
+        ))
+    }
+}
+
+/// The number of gallery cards: Empty plus every template, without building them.
+#[must_use]
+pub const fn template_card_count() -> usize {
+    TEMPLATES.len() + 1
 }
 
 /// Every gallery card, in display order: "Empty" first, then every
@@ -59,17 +93,15 @@ pub struct TemplateCard {
 #[must_use]
 pub fn template_cards() -> Vec<TemplateCard> {
     let mut cards = vec![TemplateCard {
-        name: "Empty".to_string(),
-        shape: "Blank design".to_string(),
-        description: "No starting tiers -- author the schedule from scratch.".to_string(),
-        ready: true,
+        name: EMPTY_NAME.to_string(),
+        shape: EMPTY_SHAPE.to_string(),
+        description: EMPTY_DESCRIPTION.to_string(),
     }];
     for spec in pleochroma_cut_core::templates::TEMPLATES {
         cards.push(TemplateCard {
             name: spec.name.to_string(),
             shape: spec.shape.to_string(),
             description: spec.description.to_string(),
-            ready: true,
         });
     }
     cards
@@ -111,7 +143,7 @@ impl GalleryGroup {
 /// One card of the dialog's grouped gallery.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GalleryCard {
-    /// The index [`EditorSession::from_template`] takes: `0` is "Empty", `n >= 1` is
+    /// The index [`EditorSession::try_from_template`] takes: `0` is "Empty", `n >= 1` is
     /// `TEMPLATES[n - 1]`. Not the card's position in [`gallery_cards`].
     pub template_index: i32,
     /// The section the card is listed in.
@@ -196,9 +228,9 @@ pub fn gallery_cards() -> Vec<GalleryCard> {
         template_index: 0,
         group: GalleryGroup::Blank,
         slot: 0,
-        name: "Empty".to_string(),
-        shape: "Blank design".to_string(),
-        description: "No starting tiers -- author the schedule from scratch.".to_string(),
+        name: EMPTY_NAME.to_string(),
+        shape: EMPTY_SHAPE.to_string(),
+        description: EMPTY_DESCRIPTION.to_string(),
         design_ri: None,
         default_material: None,
         allowed_gears: GEAR_PRESETS.to_vec(),
@@ -211,8 +243,11 @@ pub fn gallery_cards() -> Vec<GalleryCard> {
 /// That is the template at its own gear on its own preform (a stone with a closed solid
 /// from the first frame), or for "Empty" -- and for an index with no template -- the bare
 /// legacy preform.
-#[must_use]
-pub fn gallery_design(template_index: i32) -> Design {
+///
+/// # Errors
+///
+/// [`FreshDesignError`] when the spec of the template cannot build a design.
+pub fn gallery_design(template_index: i32) -> Result<Design, FreshDesignError> {
     let spec = template_spec(template_index).map_or_else(
         || FreshDesignSpec {
             gear_teeth: 96,
@@ -223,7 +258,7 @@ pub fn gallery_design(template_index: i32) -> Design {
         },
         |template| template.fresh_spec(template.default_material_selection()),
     );
-    EditorSession::from_template(spec, template_index).design
+    EditorSession::try_from_template(spec, template_index).map(|session| session.design)
 }
 
 /// How far a material's index may sit from a template's design index before its angles move.
@@ -385,10 +420,10 @@ pub struct NewDesignChoice {
     pub gear_teeth: i32,
     /// The material the design is cut from.
     pub material: MaterialSelection,
-    /// The stone width in millimetres (the design's `girdle_diameter_mm`), if given.
+    /// The girdle width in millimetres (the design's `girdle_diameter_mm`), if given.
     pub girdle_diameter_mm: Option<f64>,
     /// The vault's custom materials, for resolving a custom material's index.
-    pub custom_materials: Vec<GemMaterial>,
+    pub custom_materials: Arc<Vec<GemMaterial>>,
 }
 
 /// A design built from a dialog choice.
@@ -399,42 +434,49 @@ pub struct CreatedDesign {
     pub adaptation: AngleAdaptation,
 }
 
+/// Template adaptation only needs the geometry verdict and the checked edit.
+fn template_check(design: &Design, plan: &RetargetPlan) -> RetargetCheck {
+    check_retarget(&CheckInputs {
+        girdle: None,
+        design,
+        plan,
+        current_gem: None,
+        metrics: MetricsRequest::Skip,
+    })
+}
+
 /// Shifts `design`'s angles from index `n_from` to `target`'s and applies them (with the
-/// re-anchored masts) when the validity gate passes. `Ok` is the gate's headline; `Err`
-/// is why nothing was applied, and `design` is then unchanged.
+/// re-anchored masts) when the validity gate passes. `Ok` is the gate's validity; `Err` is
+/// why nothing was applied, and `design` is then unchanged.
 fn adapt_angles(
     design: &mut Design,
     n_from: f64,
-    target: &ResolvedMaterial,
-) -> Result<String, String> {
-    let plan = build_shift_plan_from(design, n_from, target, CrownShift::default());
+    target: PlanTarget,
+) -> Result<RetargetValidity, String> {
+    let plan = shift_for_target(design, n_from, target, CrownShift::default())
+        .map_err(|error| error.sentence())?;
     if plan.is_empty() {
         return Err("none of the template's angles move".to_string());
     }
-    let check = check_retarget(&CheckInputs {
-        girdle: None,
-        design,
-        plan: &plan,
-        current_gem: None,
-        lighting: LightingPreset::RingLights,
-    });
+    let check = template_check(design, &plan);
     if check.validity.status != ValidityStatus::Valid {
         return Err(check.validity.headline());
     }
     let edit = check.validated_edit(design)?;
-    design
-        .apply_edit(edit)
-        .map(|_inverse| ())
-        .map_err(|error| format!("the angles could not be applied: {error}"))?;
-    Ok(check.validity.headline())
+    let applied = design.apply_edit(edit);
+    applied.map(|_inverse| ()).map_err(|error| {
+        format!(
+            "the angles could not be applied: {}",
+            crate::edit_error_text::edit_error_text(design, &error)
+        )
+    })?;
+    Ok(check.validity)
 }
 
-/// What an adapted design's headline adds when its meet points could not be kept: the angles
-/// moved, but some tiers no longer reach the point they met.
-pub const MEETS_NOT_KEPT: &str =
-    "The meet points could not be kept: some tiers no longer reach the point they met.";
+/// What an adapted design's headline adds when its meet points could not be kept.
+pub use crate::retarget::keep_meets::MEETS_NOT_KEPT;
 
-/// [`adapt_angles`], keeping the template's meet points.
+/// [`adapt_angles`], reporting the meets it could not keep.
 ///
 /// Every template is a meet-point design: each tier that is not an anchor reaches a point
 /// already on the stone when it is cut (`Design::cut_meets`). Moving the angles moves those
@@ -442,54 +484,66 @@ pub const MEETS_NOT_KEPT: &str =
 /// the same planes and judges that stone with its validity gate (`retarget::keep_meets`).
 /// The tiers change in place, with no history: the result is the starting state.
 ///
-/// The points are recorded (`Design::meet_targets`) only to tell whether they were kept.
-/// When they cannot be recorded, or a tier no longer meets its point (the new angles leave
-/// a point degenerate, or the re-anchored stone was refused and the adapted stone kept as
-/// it was), the headline ends with [`MEETS_NOT_KEPT`]. `Err` is [`adapt_angles`]'s refusal,
-/// with `design` unchanged.
+/// The validity gate measures on the adapted stone whether every tier that met a point still
+/// meets one (`retarget::keep_meets::meets_kept_in`). When a tier no longer meets its point
+/// (the new angles leave a point degenerate, or the re-anchored stone was refused and the
+/// adapted stone kept as it was), the verdict carries [`MEETS_NOT_KEPT`] as a warning and the
+/// headline ends with that sentence. `Err` is [`adapt_angles`]'s refusal, with `design`
+/// unchanged.
 fn adapt_keeping_meets(
     design: &mut Design,
     n_from: f64,
-    target: &ResolvedMaterial,
+    target: PlanTarget,
 ) -> Result<String, String> {
-    let targets: Option<Vec<MeetTarget>> = design
-        .solve()
-        .ok()
-        .and_then(|solved| design.meet_targets(&solved));
-    let headline = adapt_angles(design, n_from, target)?;
-    let kept = targets.is_some_and(|targets| meets_kept(design, &targets));
-    Ok(if kept {
-        headline
-    } else {
-        format!("{headline} {MEETS_NOT_KEPT}")
-    })
+    let validity = adapt_angles(design, n_from, target)?;
+    let headline = validity.headline();
+    Ok(
+        if validity
+            .warnings
+            .iter()
+            .any(|warning| warning == MEETS_NOT_KEPT)
+        {
+            format!("{headline} {MEETS_NOT_KEPT}")
+        } else {
+            headline
+        },
+    )
 }
 
-/// The refractive index and resolved material a design cut from `material` has: the
-/// named material's `n_D`, an override's, or -- for "(none)" -- the design's own legacy
-/// fallback index, so "no material" is never mistaken for diamond.
-fn target_material(design: &Design, custom: &[GemMaterial]) -> ResolvedMaterial {
-    let mut selection = design.material.clone();
-    if selection.name.is_none() && selection.refractive_index_override.is_none() {
-        selection.refractive_index_override = Some(design.effective_refractive_index_with(custom));
+/// A template without a material uses its actual schedule index for angles
+/// only. Leave the selection untouched and never infer optics for this case.
+fn target_material_or_own_index(
+    design: &Design,
+    custom: &[GemMaterial],
+) -> Result<PlanTarget, String> {
+    let selection = &design.material;
+    if explicit_name(selection).is_none() && selection.refractive_index_override.is_none() {
+        return PlanTarget::template_index(design.meta.refractive_index)
+            .map_err(|error| error.sentence());
     }
-    resolved_material_from_selection(&selection, custom)
+    resolved_material_from_selection_for_design(selection, custom, design)
+        .map(PlanTarget::from)
+        .map_err(|error| match error {
+            MaterialProblem::NotInCatalog(name) => missing_material(&name),
+            other => other.sentence(),
+        })
 }
 
 /// Builds the design a New Design dialog choice asks for.
 ///
 /// 1. The template on its default preform, cut from the chosen material, seeded as a
-///    starting state (no history, clean) exactly like [`EditorSession::from_template`].
+///    starting state (no history, clean) exactly like [`EditorSession::try_from_template`],
+///    with the template's name as the design's first header line (its title).
 /// 2. Remapped to the chosen gear with the gear-remap panel's own edit
 ///    (`Edit::RemapIndices`, nearest rounding, then `Edit::SetSchedule`).
-/// 3. The stone width written as the design's `girdle_diameter_mm`.
+/// 3. The girdle width written as the design's `girdle_diameter_mm`.
 /// 4. If the material's index differs from the template's
 ///    ([`TemplateSpec::design_ri`]) by more than [`RI_TOLERANCE`], the facet angles are
 ///    shifted with the retarget engine's Shift, which moves the pavilion only as far as
 ///    safety asks. When that is no angle at all (always so for a smaller critical angle)
 ///    the template is used as authored ([`AngleAdaptation::SafeAsAuthored`]). Otherwise
-///    the result is kept only when its validity
-///    gate says the stone is valid; otherwise the template's angles stay
+///    adaptation checks the geometry without tracing optical columns.
+///    An invalid result leaves the template's angles unchanged
 ///    ([`AngleAdaptation::KeptTemplateAngles`]). An adapted design keeps the template's
 ///    meet points: every tier that met a point when it was cut is put back through the
 ///    point of the same planes, or the headline says the points could not be kept
@@ -499,6 +553,8 @@ fn target_material(design: &Design, custom: &[GemMaterial]) -> ResolvedMaterial 
 ///
 /// A message when `template_index` names no template (`0`, "Empty", included), or the
 /// template cannot be remapped onto `gear_teeth` ([`TemplateSpec::allows_gear`]).
+/// A missing catalog name is refused even with an index override. An unusable
+/// index is refused before adapting the angles or returning a session.
 pub fn create_from_template(choice: &NewDesignChoice) -> Result<CreatedDesign, String> {
     let spec = template_spec(choice.template_index).ok_or_else(|| {
         format!(
@@ -513,49 +569,55 @@ pub fn create_from_template(choice: &NewDesignChoice) -> Result<CreatedDesign, S
             spec.name, choice.gear_teeth
         ));
     }
-    let mut session = EditorSession::from_template(
+    let mut session = EditorSession::try_from_template(
         spec.fresh_spec(choice.material.clone()),
         choice.template_index,
-    );
+    )
+    .map_err(|error| format!("Could not start {} from its template: {error}", spec.name))?;
+    // The template's name is the design's title line, so the title shows in the editor and
+    // survives a save and a reload (a restored design has no template source to name it).
+    if session.design.meta.headers.is_empty() {
+        session.design.meta.headers = vec![spec.name.to_owned()];
+    }
+    let target = target_material_or_own_index(&session.design, &choice.custom_materials)?;
     if choice.gear_teeth != spec.gear_teeth {
-        session
-            .design
-            .apply_edit(Edit::Batch(vec![
-                Edit::RemapIndices {
-                    from_gear: spec.gear_teeth,
-                    to_gear: choice.gear_teeth,
-                    rounding: RemapRounding::Nearest,
-                },
-                Edit::SetSchedule {
-                    gear_teeth: choice.gear_teeth,
-                    symmetry_order: spec.symmetry_order,
-                    mirror: spec.mirror,
-                },
-            ]))
-            .map(|_inverse| ())
-            .map_err(|error| {
-                format!(
-                    "Could not remap {} to {} teeth: {error}",
-                    spec.name, choice.gear_teeth
-                )
-            })?;
+        let applied = session.design.apply_edit(Edit::Batch(vec![
+            Edit::RemapIndices {
+                from_gear: spec.gear_teeth,
+                to_gear: choice.gear_teeth,
+                rounding: RemapRounding::Nearest,
+            },
+            Edit::SetSchedule {
+                gear_teeth: choice.gear_teeth,
+                symmetry_order: spec.symmetry_order,
+                mirror: spec.mirror,
+            },
+        ]));
+        applied.map(|_inverse| ()).map_err(|error| {
+            format!(
+                "Could not remap {} to {} teeth: {}",
+                spec.name,
+                choice.gear_teeth,
+                crate::edit_error_text::edit_error_text(&session.design, &error)
+            )
+        })?;
     }
     session.design.girdle_diameter_mm = choice
         .girdle_diameter_mm
         .filter(|mm| mm.is_finite() && *mm > 0.0);
-    let target = target_material(&session.design, &choice.custom_materials);
+    let n_to = target.n_d();
     // Nothing to shift is neither an adaptation nor a refusal: the Shift moves the pavilion
     // only as far as safety asks, and a material with a smaller critical angle asks nothing.
-    let adaptation = if adaptation_needed(spec.design_ri, target.n_d)
-        && shift_part(&session.design, spec.design_ri, target.n_d) <= 0.0
+    let adaptation = if adaptation_needed(spec.design_ri, n_to)
+        && shift_part(&session.design, spec.design_ri, n_to, CrownShift::default()) <= 0.0
     {
         AngleAdaptation::SafeAsAuthored {
             n_from: spec.design_ri,
-            n_to: target.n_d,
+            n_to,
         }
     } else {
-        settle_adaptation(spec.design_ri, target.n_d, || {
-            adapt_keeping_meets(&mut session.design, spec.design_ri, &target)
+        settle_adaptation(spec.design_ri, n_to, || {
+            adapt_keeping_meets(&mut session.design, spec.design_ri, target)
         })
     };
     Ok(CreatedDesign {

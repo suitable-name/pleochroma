@@ -15,8 +15,8 @@
 //! - **Who is written:** only rows the sync wrote. A design of the user's own with the same
 //!   `local://` url wins and is counted as kept.
 //! - **How it stops:** by [`MirrorHandle::cancel`] (a clean prefix of finished designs stays), or
-//!   by itself after [`FAILURE_STREAK_LIMIT`] designs in a row fail to copy, which usually means
-//!   the connection or the disk is gone.
+//!   by itself when the connection is lost, or after [`FAILURE_STREAK_LIMIT`] designs in a row
+//!   fail to copy, which usually means the disk is full.
 
 use std::collections::HashSet;
 
@@ -54,8 +54,8 @@ pub enum SyncOutcome {
     Completed(MirrorCounts),
     /// Stopped on request. Every design finished before that stays.
     Cancelled(MirrorCounts),
-    /// Stopped by itself after [`FAILURE_STREAK_LIMIT`] failed designs in a row. Carries the
-    /// reason the connection gave.
+    /// Stopped by itself: the connection was lost, or [`FAILURE_STREAK_LIMIT`] designs in a row
+    /// failed.
     Interrupted {
         /// What was done before it stopped.
         counts: MirrorCounts,
@@ -218,6 +218,10 @@ pub(super) fn settle(
             }),
         },
         MirrorOutcome::Cancelled(counts) => SyncOutcome::Cancelled(counts),
+        MirrorOutcome::Interrupted { counts, reason, .. } => SyncOutcome::Interrupted {
+            counts,
+            error: last_error.unwrap_or(RemoteLibraryError::Interrupted(reason)),
+        },
         MirrorOutcome::Failed(message) => match last_error {
             // Cancelled while the catalogue was listed: nothing was written, nothing failed.
             Some(RemoteLibraryError::Cancelled) => SyncOutcome::Cancelled(MirrorCounts::default()),
@@ -305,9 +309,9 @@ impl LibraryHandle {
             },
         );
         let written = match &outcome {
-            MirrorOutcome::Completed(counts) | MirrorOutcome::Cancelled(counts) => {
-                counts.new_count + counts.updated_count
-            }
+            MirrorOutcome::Completed(counts)
+            | MirrorOutcome::Cancelled(counts)
+            | MirrorOutcome::Interrupted { counts, .. } => counts.new_count + counts.updated_count,
             MirrorOutcome::Failed(_) => 0,
         };
         if written > 0 {

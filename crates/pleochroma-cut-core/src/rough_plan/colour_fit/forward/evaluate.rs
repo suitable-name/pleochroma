@@ -1,6 +1,6 @@
 //! Evaluating candidate absorptions on the stored records, with analytic derivatives.
 //!
-//! For view `v`, pixel `p` and colour channel `c`,
+//! For view `v`, pixel `p` and color channel `c`,
 //!
 //! ```text
 //! rgb_c = sum_pt w_c(pt) * sum_r weight_r * chroma_rc * exp(-sum_z alpha_z(lambda_pt) * lengths_rz)
@@ -12,14 +12,16 @@
 //! backlit rig, which is what the transmittance images hold. `chroma_rc` is the record's
 //! per-channel factor of the light, a table lookup of its one-byte code; a view whose light is
 //! grey stores no codes and the factor is 1 (the evaluation is then the same arithmetic as without
-//! colour).
+//! color).
 //!
 //! The derivative with respect to a model parameter `j` is
 //! `-sum_pt w_c(pt) sum_z (sum_r e_rc lengths_rz) dalpha_z(lambda_pt)/dp_j` with
 //! `e_rc = weight_r chroma_rc exp(-tau_r)`: one pass over the records collects the per-zone sums
 //! of every channel, then the parameters are contracted once per pixel.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use pleochroma::cast::f64_to_f32;
 
 use super::{
     ForwardError,
@@ -127,7 +129,7 @@ fn eval_pixel(
         let alpha = &tables.alpha[k * nz..(k + 1) * nz];
         let slice = view.pixel_records(p, point.bin, traced);
         // Three codes per record, or none when the light is grey: then one sum serves all
-        // channels (and the arithmetic is that of a record without colour).
+        // channels (and the arithmetic is that of a record without color).
         let codes = slice.chroma_codes();
         let grey = codes.is_empty();
         let mut sum = [0.0_f64; 3];
@@ -253,10 +255,7 @@ fn run_view(records: &ForwardRecords, slot: usize, tables: &Tables) -> ViewPredi
     let n = view.pixel_count();
     let chunks = n.div_ceil(CHUNK);
     let cancel = AtomicBool::new(false);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the prediction storage precision; values are in the normal float range"
-    )]
+    // f32 is the prediction storage precision; values are in the normal float range.
     let work = |chunk: usize| {
         let (first, last) = (chunk * CHUNK, ((chunk + 1) * CHUNK).min(n));
         let mut scratch = Scratch::new(records, tables);
@@ -264,7 +263,7 @@ fn run_view(records: &ForwardRecords, slot: usize, tables: &Tables) -> ViewPredi
         for p in first..last {
             if view.is_valid(p) {
                 let value = eval_pixel(records, view, p, tables, &mut scratch);
-                rgb.push([value[0] as f32, value[1] as f32, value[2] as f32]);
+                rgb.push(value.map(f64_to_f32));
             } else {
                 rgb.push([0.0; 3]);
             }
@@ -298,6 +297,17 @@ pub fn evaluate(
         .collect()
 }
 
+/// How [`fold_pixel_jacobian`] cuts and runs a pass.
+#[derive(Debug, Clone, Copy)]
+pub struct FoldPlan<'a> {
+    /// Pixels per partial (at least 1).
+    pub chunk_pixels: usize,
+    /// Threads (0 is all cores).
+    pub threads: usize,
+    /// Raised to stop the pass between chunks.
+    pub cancel: &'a AtomicBool,
+}
+
 /// Folds every valid pixel into per-chunk partials on `threads` threads (0 is all cores, as for
 /// [`ForwardOptions::threads`](super::ForwardOptions::threads); never more than there are
 /// chunks).
@@ -307,26 +317,25 @@ pub fn evaluate(
 /// so the partials depend on `chunk_pixels` only, never on `threads`: a caller that combines them
 /// in order gets the same answer for any thread count. This is the parallel form of
 /// [`for_each_pixel_jacobian`] for the normal equations, which cost about a second serially at
-/// full size. A raised `cancel` stops the fold between chunks.
+/// full size. A raised `cancel` of the plan stops the fold between chunks.
 ///
 /// # Errors
 ///
 /// [`ForwardError::BadOptions`] when `params` does not have `model.n_params()` entries;
-/// [`ForwardError::Cancelled`] when `cancel` was raised.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the fold takes the records, the point, the chunking, the cancel flag and both closures"
-)]
+/// [`ForwardError::Cancelled`] when the plan's `cancel` was raised.
 pub fn fold_pixel_jacobian<P: Send>(
     records: &ForwardRecords,
     params: &[f64],
     model: &dyn SpectralModel,
-    chunk_pixels: usize,
-    threads: usize,
-    cancel: &AtomicBool,
+    plan: &FoldPlan<'_>,
     new_partial: &(dyn Fn() -> P + Sync),
     visit: &(dyn Fn(&mut P, PixelJacobian<'_>) + Sync),
 ) -> Result<Vec<P>, ForwardError> {
+    let FoldPlan {
+        chunk_pixels,
+        threads,
+        cancel,
+    } = *plan;
     let tables = model_tables(records, params, model)?;
     let chunk_pixels = chunk_pixels.max(1);
     let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
@@ -369,22 +378,30 @@ pub fn fold_pixel_jacobian<P: Send>(
     Ok(parts.into_iter().flatten().collect())
 }
 
-/// Calls `visit` for every valid pixel of every view, in view then pixel order, with the
-/// prediction and its derivatives in `f64`. Serial and allocation-free per pixel.
+/// Calls `visit` for every valid pixel of every view, in view then pixel order.
+///
+/// The visitor gets the prediction and its derivatives in `f64`. The sweep is serial and
+/// allocation-free per pixel. `cancel` is read before every pixel, so a raised flag ends the
+/// sweep within one pixel.
 ///
 /// # Errors
 ///
-/// [`ForwardError::BadOptions`] when `params` does not have `model.n_params()` entries.
+/// [`ForwardError::BadOptions`] when `params` does not have `model.n_params()` entries;
+/// [`ForwardError::Cancelled`] when `cancel` was raised.
 pub fn for_each_pixel_jacobian(
     records: &ForwardRecords,
     params: &[f64],
     model: &dyn SpectralModel,
+    cancel: &AtomicBool,
     visit: &mut dyn FnMut(PixelJacobian<'_>),
 ) -> Result<(), ForwardError> {
     let tables = model_tables(records, params, model)?;
     let mut scratch = Scratch::new(records, &tables);
     for (slot, view) in records.views.iter().enumerate() {
         for p in 0..view.pixel_count() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ForwardError::Cancelled);
+            }
             if !view.is_valid(p) {
                 continue;
             }
@@ -406,17 +423,18 @@ pub fn for_each_pixel_jacobian(
 /// [`for_each_pixel_jacobian`] for the pixels of the view in `slot` only, in pixel order.
 ///
 /// The prediction of a pixel does not depend on the other views, so the visits are those of that
-/// view in a pass over all views.
+/// view in a pass over all views. `cancel` is read before every pixel.
 ///
 /// # Errors
 ///
 /// [`ForwardError::BadOptions`] when `params` does not have `model.n_params()` entries or `slot`
-/// is not a view of `records`.
+/// is not a view of `records`; [`ForwardError::Cancelled`] when `cancel` was raised.
 pub fn for_each_pixel_jacobian_in_view(
     records: &ForwardRecords,
     params: &[f64],
     model: &dyn SpectralModel,
     slot: usize,
+    cancel: &AtomicBool,
     visit: &mut dyn FnMut(PixelJacobian<'_>),
 ) -> Result<(), ForwardError> {
     let tables = model_tables(records, params, model)?;
@@ -425,6 +443,9 @@ pub fn for_each_pixel_jacobian_in_view(
     ))?;
     let mut scratch = Scratch::new(records, &tables);
     for p in 0..view.pixel_count() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ForwardError::Cancelled);
+        }
         if !view.is_valid(p) {
             continue;
         }

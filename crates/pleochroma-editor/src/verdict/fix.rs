@@ -7,19 +7,26 @@
 //! Every plan is checked before it is returned, and a fix that cannot be made safely is
 //! refused with a plain sentence rather than applied half-way:
 //!
-//! - **Snap to teeth** only rounds index positions; nothing needs checking.
-//! - **Remove vanished facets** removes only what the finished stone does not show, and
-//!   then checks the stone is unchanged (every other tier keeps the same number of live
-//!   facets, the girdle and the table keep their size).
+//! - **Snap to teeth** rounds index positions to the nearest gear tooth and judges the
+//!   stone like the snap to meets: it refuses a stone that breaks, and asks first when
+//!   positions merge, facets are cut away or a tier loses its meet point.
+//! - **Remove vanished facets** removes only what the finished stone does not show. Removing
+//!   a whole tier also clears its live and imported meet references in the same edit. It
+//!   then checks the stone is unchanged: every other tier keeps its live facets in place,
+//!   and the girdle and the table keep their size.
 //! - **Move after** simulates the move: it must leave fewer tiers meeting a later tier,
-//!   and the design must still solve.
-//! - **Steepen pavilion** turns the facet about its girdle corners (the hinge of
-//!   `design::hinge`, through `retarget::anchors`), so the girdle stays, and the result
-//!   must pass the Retarget validity gate (`retarget::validity::judge`).
-//! - **Add a table** tries the quick-add height first and otherwise scans heights above the
-//!   girdle for one that keeps every crown facet, nearest a table of about 56 % of the
-//!   stone's width. It judges the finished stone only (`retarget::validity::judge_stone`):
-//!   a table cuts the crown's apex away, so the meet-preservation gate does not apply.
+//!   every tier that met a point must still meet one, and the stone must pass `judge_stone`.
+//! - **Steepen pavilion** turns a pavilion tier about its girdle corners (the hinge of
+//!   `design::hinge`, through `retarget::anchors`), so the girdle stays, and the result must
+//!   pass the Retarget validity gate (`retarget::validity::judge`). A crown or girdle tier is
+//!   refused: only a pavilion facet windows.
+//! - **Add a table** checks the new tier's identity and name before trying any height. It takes
+//!   the quick-add height when its table is within 10 percentage points of 56 % of the stone's
+//!   width; otherwise the quick-add height and the scanned heights compete and the one whose
+//!   table comes nearest 56 % wins. A height must keep every crown facet, put the table on the
+//!   crown side above the girdle band, pass `retarget::validity::judge_stone` and leave every
+//!   concave tool as it was. It checks stored meet names before insertion. A table cuts the
+//!   crown's apex away.
 //! - **Snap to meets** moves each explicit-depth tier with no meet point to the nearest point
 //!   already on the stone when it is cut, where that is within
 //!   [`pleochroma_cut_core::DEFAULT_SNAP_MAX_MOVE_FRACTION`] of the stone's size
@@ -30,29 +37,43 @@
 //!   refuse it: the plan's question ([`FixPlan::confirm`]) names them before anything is
 //!   applied, and the verdict, recomputed afterwards, offers to remove them.
 //!
+//! - **Concave tools**: when the design has concave tiers, every fix that plans an edit
+//!   compares the concave-tool findings of the design and of its candidate
+//!   ([`super::fix_guard::new_tool_findings`]) and refuses a candidate that gives a tool a new
+//!   finding; a table height that does so is not a candidate.
+//!
 //! - **Explore Paths** plans no edit: [`FixAction::opens_paths`] tells the desktop to open the
 //!   Paths mode instead of planning, and [`plan_fix`] refuses it with a sentence.
 //!
 //! The planner solves the design (and candidates) itself, so a caller runs it on a worker
 //! thread. It never mutates the design it is given.
 
-use super::{FixAction, SAFE_MARGIN_DEG};
+use super::{FixAction, meets::listed};
 use crate::{
-    manipulate::{dependents::clear_dependant_edits, tiers_meeting},
+    manipulate::dependents::remove_tiers_edit,
     retarget::{
         anchors::anchored_candidate_for,
-        validity::{InvalidReason, StoneAnalysis, analyze, judge, judge_stone},
+        validity::{InvalidReason, StoneAnalysis, Subject, analyze, judge, judge_stone},
     },
+    session::EditorSession,
 };
 use pleochroma::geometry::{
-    meet_solver::MeetConstraint,
-    stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh},
+    meet_solver::{Block, MeetConstraint},
+    stone_metrics::SolidMesh,
 };
 use pleochroma_cut_core::{
-    ConstraintTier, Design, Edit, critical_angle_deg, design::hinge::FacetSide,
-    is_horizontal_angle, manufacturability::check_cut_order, optics_hints::MAX_RETARGET_ANGLE_DEG,
+    Design, Edit, History, critical_angle_deg,
+    design::cutting_order::flat_cutting_order,
+    is_horizontal_angle,
+    manufacturability::check_cut_order,
+    optics_hints::{MAX_RETARGET_ANGLE_DEG, SAFE_MARGIN_DEG},
 };
 use std::{collections::BTreeSet, ops::Range};
+
+pub use table::{QUICK_ADD_TABLE_MAST, QUICK_ADD_TABLE_TOLERANCE_PERCENT, TARGET_TABLE_PERCENT};
+pub(super) use table::has_table;
+
+pub(super) mod table;
 
 /// Shown when the design changed under the verdict (a stale tier position).
 const STALE: &str = "The design changed since this was checked. Look at the verdict again.";
@@ -64,22 +85,6 @@ const OPENS_PATHS: &str = "Explore Paths opens the Paths mode. It changes nothin
 /// check's own tolerance).
 const GEAR_EPS: f64 = 1e-9;
 
-/// The mast the tier table's quick-add gives a table. The same value, so "Add a table" here
-/// and the quick-add button agree on a design where the quick-add height works.
-pub const QUICK_ADD_TABLE_MAST: f64 = 0.32;
-
-/// The table width, as a percentage of the stone's width, the height scan aims for.
-const TARGET_TABLE_PERCENT: f64 = 56.0;
-
-/// A scanned table narrower than this (percent of the stone's width) is not offered.
-const MIN_TABLE_PERCENT: f64 = 20.0;
-
-/// A scanned table wider than this (percent of the stone's width) is not offered.
-const MAX_TABLE_PERCENT: f64 = 90.0;
-
-/// How many heights the table scan tries between the girdle and the top of the stone.
-const TABLE_SCAN_STEPS: usize = 16;
-
 /// What applying a fix does: the edit, the sentence for the toast, and the tier to select.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FixPlan {
@@ -90,20 +95,21 @@ pub struct FixPlan {
     /// The tier to select afterwards, as a position in the design AFTER the edit.
     pub select: Option<usize>,
     /// A question to ask before the edit is applied, built from what planning found: the snap
-    /// to meet points names the facets it would cut away ([`FixAction::asks_after_planning`]).
-    /// `None` for a fix that asks nothing, or whose question ([`super::Reason::confirm`]) is
-    /// asked before it is planned.
+    /// to meet points names the facets it would cut away, and the snap to teeth names merged
+    /// positions, the facets it cuts away and the tiers that lose their meet point
+    /// ([`FixAction::asks_after_planning`]). `None` for a fix that asks nothing, or whose
+    /// question ([`super::Reason::confirm`]) is asked before it is planned.
     pub confirm: Option<String>,
 }
 
-/// The angle a steepened pavilion tier gets for a material of index `n_d`: the critical angle
-/// plus [`SAFE_MARGIN_DEG`], rounded UP to 0.01 degree so the margin is never a hair short.
+/// The angle a steepened pavilion tier gets at the design's effective index `n_d`: the critical
+/// angle plus [`SAFE_MARGIN_DEG`], rounded UP to 0.01 degree so the margin is never a hair short.
 #[must_use]
 pub fn steep_target_deg(n_d: f64) -> f64 {
     ((critical_angle_deg(n_d) + SAFE_MARGIN_DEG) * 100.0).ceil() / 100.0
 }
 
-/// Plans `action` against `design` for a material of refractive index `n_d` (used by the
+/// Plans `action` against `design` at the design's effective index `n_d` (used by the
 /// windowing fix only).
 ///
 /// # Errors
@@ -111,43 +117,31 @@ pub fn steep_target_deg(n_d: f64) -> f64 {
 /// A plain sentence saying why the fix cannot be made safely (the design changed, a relation
 /// drives the angle, the result would break the stone, ...). Nothing is changed then.
 pub fn plan_fix(design: &Design, action: &FixAction, n_d: f64) -> Result<FixPlan, String> {
+    // The tier table's names, read once per plan and handed to every planner.
+    let names = crate::retarget::plan::tier_display_names(design);
     match action {
-        FixAction::SnapToTeeth { tier } => snap_to_teeth(design, *tier),
-        FixAction::RemoveVanished { tier } => remove_vanished(design, *tier),
-        FixAction::MoveAfter { tier, after } => move_after(design, *tier, *after),
-        FixAction::SteepenPavilion { tier } => steepen_pavilion(design, *tier, n_d),
-        FixAction::AddTable => add_table(design),
-        FixAction::SnapToMeets => super::snap::snap_to_meets(design),
+        FixAction::SnapToTeeth { tier } => snap_to_teeth(design, &names, *tier),
+        FixAction::RemoveVanished { tier } => remove_vanished(design, &names, *tier),
+        FixAction::MoveAfter { tier, after } => move_after(design, &names, *tier, *after),
+        FixAction::SteepenPavilion { tier } => steepen_pavilion(design, &names, *tier, n_d),
+        FixAction::AddTable => table::add_table(design),
+        FixAction::SnapToMeets => super::snap::snap_to_meets(design, &names),
         FixAction::ExplorePaths => Err(OPENS_PATHS.to_string()),
     }
 }
 
-/// The name a person reads for the tier: its own name, or its standard code for an unnamed
-/// or old-style one.
-pub(super) fn tier_label(design: &Design, tier: usize) -> String {
-    // What the tier table calls it: the tier's own name, or its standard code when the name
-    // is empty or old-style (`3`, `A`). `Tier N` only when there is no such tier.
-    crate::retarget::plan::tier_display_names(design)
-        .into_iter()
-        .nth(tier)
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| format!("Tier {}", tier + 1))
+/// The name a person reads for tier `tier`: its display name in `names`, the tier table's Name
+/// column text computed once per plan ([`crate::retarget::plan::tier_display_names`]); `tier N`
+/// for a position `names` lacks.
+pub(super) fn tier_label(names: &[String], tier: usize) -> String {
+    names
+        .get(tier)
+        .cloned()
+        .unwrap_or_else(|| crate::tier_label::position_label(tier))
 }
 
 const fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
-}
-
-/// An [`InvalidReason`] as a sentence about the CURRENT design (the gate's own wording speaks
-/// of a "retargeted" design).
-pub(super) fn invalid_text(reason: &InvalidReason) -> String {
-    match reason {
-        InvalidReason::DoesNotSolve(why) => {
-            format!("The design does not solve ({}).", why.trim_end_matches('.'))
-        }
-        InvalidReason::NotClosed => "The facets do not enclose a stone.".to_string(),
-        other => other.message(),
-    }
 }
 
 /// The set of plane indices whose face reaches the surface of `mesh`.
@@ -213,19 +207,6 @@ pub(super) fn partial_removal_edit(design: &Design, tier: usize, positions: &[us
     }
 }
 
-/// `Edit::RemoveTier`, with the other tiers' references to its name cleared first (one batch)
-/// so no tier is left meeting a name nothing bears -- what the tier table's Remove does after
-/// the cutter confirms.
-pub(super) fn remove_tier_edit(design: &Design, tier: usize) -> Edit {
-    if tiers_meeting(design, tier).is_empty() {
-        Edit::RemoveTier { index: tier }
-    } else {
-        let mut steps = clear_dependant_edits(design, tier);
-        steps.push(Edit::RemoveTier { index: tier });
-        Edit::Batch(steps)
-    }
-}
-
 /// Whether two optional percentages are the same figure.
 fn same_figure(a: Option<f64>, b: Option<f64>) -> bool {
     match (a, b) {
@@ -236,8 +217,13 @@ fn same_figure(a: Option<f64>, b: Option<f64>) -> bool {
 }
 
 /// Whether `after` shows the same stone as `before`: every tier but `removed` keeps its live
-/// facet count and the girdle and table keep their size.
-fn same_stone(before: &StoneAnalysis, after: &StoneAnalysis, removed: Option<usize>) -> bool {
+/// facets in place ([`super::fix_guard::moved_tiers`]), and the girdle and the table keep
+/// their size.
+pub(super) fn same_stone(
+    before: &StoneAnalysis,
+    after: &StoneAnalysis,
+    removed: Option<usize>,
+) -> bool {
     let kept_before: Vec<usize> = before
         .facets
         .tiers
@@ -255,57 +241,220 @@ fn same_stone(before: &StoneAnalysis, after: &StoneAnalysis, removed: Option<usi
     kept_before == kept_after
         && same_figure(before.girdle_percent, after.girdle_percent)
         && same_figure(before.table_percent, after.table_percent)
+        && super::fix_guard::moved_tiers(before, after, removed).is_empty()
 }
 
-fn snap_to_teeth(design: &Design, tier: usize) -> Result<FixPlan, String> {
+fn snap_to_teeth(design: &Design, names: &[String], tier: usize) -> Result<FixPlan, String> {
     let source = design.tiers.get(tier).ok_or_else(|| STALE.to_string())?;
-    let label = tier_label(design, tier);
-    let snap = |values: &[f64]| -> (Vec<f64>, usize) {
-        let mut out: Vec<f64> = Vec::with_capacity(values.len());
-        let mut moved = 0;
-        for &value in values {
-            let tooth = value.round();
-            let snapped = if (value - tooth).abs() > GEAR_EPS {
-                moved += 1;
-                tooth
-            } else {
-                value
-            };
-            if !out.contains(&snapped) {
-                out.push(snapped);
-            }
-        }
-        (out, moved)
-    };
-    let (indices, moved_indices) = snap(&source.indices);
-    let (detached, moved_detached) = snap(&source.detached);
-    let moved = moved_indices + moved_detached;
+    let label = tier_label(names, tier);
+    let gear = f64::from(design.meta.gear_teeth_abs());
+    if gear == 0.0 {
+        return Err("The design states no gear, so there are no teeth to snap to.".to_owned());
+    }
+    let Snapped {
+        indices,
+        detached,
+        moved,
+        merged,
+    } = snap_positions(&source.indices, &source.detached, gear).ok_or_else(|| {
+        format!(
+            "{label} has an index position that is not a number. Type it again in the tier form."
+        )
+    })?;
     if moved == 0 {
         return Err(format!(
             "Every index position of {label} is already on a gear tooth."
         ));
     }
+    let edit = Edit::SetIndices {
+        index: tier,
+        indices,
+        detached,
+    };
+    let mut parts = merge_sentences(&merged, &label);
+    if let Ok(before) = analyze(design, false) {
+        parts.extend(teeth_after_check(design, names, &before, &edit, &label)?);
+    }
+    let confirm = (!parts.is_empty()).then(|| {
+        format!(
+            "Snap {moved} index position{} of {label} to the nearest gear tooth? {}",
+            plural(moved),
+            parts.join(" ")
+        )
+    });
     Ok(FixPlan {
-        edit: Edit::SetIndices {
-            index: tier,
-            indices,
-            detached,
-        },
+        edit,
         message: format!(
             "Snapped {moved} index position{} of {label} to the nearest gear tooth.",
             plural(moved)
         ),
         select: Some(tier),
-        confirm: None,
+        confirm,
     })
 }
 
-fn remove_vanished(design: &Design, tier: usize) -> Result<FixPlan, String> {
+/// A tooth more than one authored position lands on, with those positions in order.
+type MergeGroup = (f64, Vec<f64>);
+
+struct Snapped {
+    indices: Vec<f64>,
+    detached: Vec<f64>,
+    moved: usize,
+    merged: Vec<MergeGroup>,
+}
+
+/// Group positions by their nearest physical tooth. Rounding before taking the remainder
+/// gives an exact integer key even when the retained value has round-trip noise, or the
+/// two authored positions straddle the end of the wheel.
+fn snap_positions(values: &[f64], marks: &[f64], gear: f64) -> Option<Snapped> {
+    let mut indices = Vec::with_capacity(values.len());
+    let mut groups: Vec<MergeGroup> = Vec::new();
+    let mut moved = 0;
+    for &value in values {
+        if !value.is_finite() {
+            return None;
+        }
+        let rounded = value.round();
+        let tooth = rounded.rem_euclid(gear).abs();
+        let snapped = if (value - rounded).abs() > GEAR_EPS {
+            moved += 1;
+            tooth
+        } else {
+            value
+        };
+        if let Some((_, origins)) = groups.iter_mut().find(|(key, _)| *key == tooth) {
+            origins.push(value);
+        } else {
+            indices.push(snapped);
+            groups.push((tooth, vec![value]));
+        }
+    }
+
+    // A mark must belong to an authored position before snapping. A stale mark can round
+    // to the very same tooth as a live position without ever having belonged to it.
+    let mut detached = Vec::new();
+    for &mark in marks {
+        let closest = values
+            .iter()
+            .filter(|&&value| (value - mark).abs() <= GEAR_EPS)
+            .min_by(|&&a, &&b| (a - mark).abs().total_cmp(&(b - mark).abs()));
+        if let Some(&value) = closest {
+            let tooth = value.round().rem_euclid(gear).abs();
+            let position = groups.iter().position(|(key, _)| *key == tooth)?;
+            let retained = indices[position];
+            if !detached.contains(&retained) {
+                detached.push(retained);
+            }
+        }
+    }
+    groups.retain(|(_, origins)| origins.len() > 1);
+    Some(Snapped {
+        indices,
+        detached,
+        moved,
+        merged: groups,
+    })
+}
+
+/// One sentence per merged tooth: `24.2 and 24.4 land on tooth 24, so P1 loses 1 facet.`
+fn merge_sentences(merged: &[MergeGroup], label: &str) -> Vec<String> {
+    merged
+        .iter()
+        .map(|(tooth, values)| {
+            let texts: Vec<String> = values.iter().map(ToString::to_string).collect();
+            let lost = values.len() - 1;
+            format!(
+                "{} land on tooth {tooth}, so {label} loses {lost} facet{}.",
+                listed(&texts),
+                plural(lost)
+            )
+        })
+        .collect()
+}
+
+/// What the snap to teeth does to the stone, for its question: the facets it cuts away and
+/// the tiers that lose their meet point. The candidate `edit` is applied to a clone of
+/// `design` and judged with [`judge_stone`] against `before`; the first reason that is not
+/// about facets alone ([`super::snap::is_about_facets`]) refuses the snap.
+fn teeth_after_check(
+    design: &Design,
+    names: &[String],
+    before: &StoneAnalysis,
+    edit: &Edit,
+    label: &str,
+) -> Result<Vec<String>, String> {
+    let mut candidate = design.clone();
+    candidate
+        .apply_edit(edit.clone())
+        .map_err(|error| crate::edit_error_text::edit_error_text(&candidate, &error))?;
+    let after = analyze(&candidate, false);
+    if let Some(first) = judge_stone(design, before, &after)
+        .into_iter()
+        .find(|reason| !super::snap::is_about_facets(reason))
+    {
+        return Err(format!(
+            "Snapping {label} to the gear teeth would break the stone: {} Change the index \
+             positions by hand.",
+            first.message_for(Subject::Current)
+        ));
+    }
+    let Ok(after) = &after else {
+        return Ok(Vec::new());
+    };
+    if let Some(finding) =
+        super::fix_guard::new_tool_findings(design, &before.solved, &candidate, &after.solved)
+            .first()
+    {
+        return Err(super::fix_guard::tool_refusal(
+            &format!("Snapping {label} to the gear teeth"),
+            finding,
+        ));
+    }
+    let mut parts = Vec::new();
+    let order = flat_cutting_order(&design.tiers);
+    let cut_away = super::fix_guard::cut_away_between(&order, before, after);
+    if let Some(list) = super::snap::cut_away_text(names, &cut_away) {
+        parts.push(format!("It cuts away {list}."));
+    }
+    let lost = super::fix_guard::lost_meets(design, &before.solved, &candidate, &after.solved);
+    if !lost.is_empty() {
+        let labels: Vec<String> = lost
+            .iter()
+            .map(|&position| tier_label(names, position))
+            .collect();
+        parts.push(format!(
+            "{} no longer meet{} a point.",
+            listed(&labels),
+            if labels.len() == 1 { "s" } else { "" }
+        ));
+    }
+    Ok(parts)
+}
+
+/// The sentence after removing facets of `label`.
+///
+/// `removed` of the `total` facets go; `whole` says the whole tier is removed rather than only
+/// its cut-away entries.
+pub(super) fn removal_message(label: &str, removed: usize, total: usize, whole: bool) -> String {
+    if whole && total == 1 {
+        format!("Removed {label}: its facet did not reach the stone's surface.")
+    } else if whole {
+        format!("Removed {label}: all {total} of its facets did not reach the stone's surface.")
+    } else {
+        format!(
+            "Removed {removed} cut-away facet{} of {label}; {}",
+            plural(removed),
+            super::the_others_stay(total - removed, false)
+        )
+    }
+}
+
+fn remove_vanished(design: &Design, names: &[String], tier: usize) -> Result<FixPlan, String> {
     if tier >= design.tiers.len() {
         return Err(STALE.to_string());
     }
-    let label = tier_label(design, tier);
-    let before = analyze(design, false).map_err(|reason| invalid_text(&reason))?;
+    let label = tier_label(names, tier);
+    let before = analyze(design, false).map_err(|reason| reason.message_for(Subject::Current))?;
     let facets = before
         .facets
         .tiers
@@ -313,23 +462,18 @@ fn remove_vanished(design: &Design, tier: usize) -> Result<FixPlan, String> {
         .ok_or_else(|| STALE.to_string())?;
     if facets.total == 0 || facets.alive == facets.total {
         return Err(format!(
-            "None of the facets of {label} is cut away any more."
+            "Every facet of {label} reaches the stone's surface."
         ));
     }
     let (edit, message, removed) = if facets.alive == 0 {
         (
-            remove_tier_edit(design, tier),
-            format!(
-                "Removed {label}: all {} of its facets were cut away by later tiers.",
-                facets.total
-            ),
+            remove_tiers_edit(design, &[tier])
+                .map_err(|error| crate::edit_error_text::meet_plan_error_text(design, &error))?,
+            removal_message(&label, facets.total, facets.total, true),
             Some(tier),
         )
     } else {
-        let SolidStatus::Closed(mesh) = build_solid_mesh(&before.planes) else {
-            return Err("The facets do not enclose a stone.".to_string());
-        };
-        let live = live_planes(&mesh);
+        let live = live_planes(&before.mesh);
         let positions =
             vanished_positions_in(design, &before.ranges, &live, tier).ok_or_else(|| {
                 format!(
@@ -339,25 +483,51 @@ fn remove_vanished(design: &Design, tier: usize) -> Result<FixPlan, String> {
             })?;
         (
             partial_removal_edit(design, tier, &positions),
-            format!(
-                "Removed {} cut-away facet{} of {label}; the other {} stay.",
-                positions.len(),
-                plural(positions.len()),
-                facets.total - positions.len()
-            ),
+            removal_message(&label, positions.len(), facets.total, false),
             None,
         )
     };
 
-    let mut candidate = design.clone();
-    candidate
-        .apply_edit(edit.clone())
-        .map_err(|error| error.to_string())?;
-    let after = analyze(&candidate, false).map_err(|reason| invalid_text(&reason))?;
+    // The session can fold relation updates into the edit. Measure the design
+    // that the caller will receive after applying the plan.
+    let mut candidate = EditorSession::with_history(design.clone(), History::new());
+    let applied = candidate.try_apply(edit.clone());
+    applied.map_err(|error| {
+        crate::edit_error_text::session_edit_error_text(&candidate.design, &error)
+    })?;
+    let after =
+        analyze(&candidate.design, false).map_err(|reason| reason.message_for(Subject::Current))?;
     if !same_stone(&before, &after, removed) {
-        return Err(format!(
-            "Removing the cut-away facets of {label} would change other facets, so it is not \
-             done automatically. Remove them by hand if you want to."
+        let moved = super::fix_guard::moved_tiers(&before, &after, removed);
+        let refusal = if moved.is_empty() {
+            format!(
+                "Removing the cut-away facets of {label} would change other facets, so it is \
+                 not done automatically. Remove them by hand if you want to."
+            )
+        } else {
+            let labels: Vec<String> = moved
+                .iter()
+                .map(|&position| tier_label(names, position))
+                .collect();
+            format!(
+                "Removing the cut-away facets of {label} would move {}, so it is not done \
+                 automatically. Remove them by hand if you want to.",
+                listed(&labels)
+            )
+        };
+        return Err(refusal);
+    }
+    if let Some(finding) = super::fix_guard::new_tool_findings(
+        design,
+        &before.solved,
+        &candidate.design,
+        &after.solved,
+    )
+    .first()
+    {
+        return Err(super::fix_guard::tool_refusal(
+            &format!("Removing the cut-away facets of {label}"),
+            finding,
         ));
     }
     Ok(FixPlan {
@@ -368,12 +538,60 @@ fn remove_vanished(design: &Design, tier: usize) -> Result<FixPlan, String> {
     })
 }
 
-fn move_after(design: &Design, tier: usize, after: usize) -> Result<FixPlan, String> {
+/// `analysis` of `candidate` with every tier-keyed entry re-indexed to `design`'s order.
+///
+/// A move reorders `candidate.tiers`, while `judge_stone` compares the two analyses by tier
+/// position; this puts each candidate tier's facets, flats and undersized marks back on the
+/// original tier's position (matched by `TierId`).
+fn aligned_with_design(
+    design: &Design,
+    candidate: &Design,
+    analysis: &StoneAnalysis,
+) -> StoneAnalysis {
+    let original_of: Vec<usize> = (0..candidate.tiers.len())
+        .map(|new| {
+            candidate
+                .tier_id_at(new)
+                .and_then(|id| design.index_of_tier_id(id))
+                .unwrap_or(new)
+        })
+        .collect();
+    let mut aligned = analysis.clone();
+    let mut tiers: Vec<_> = aligned
+        .facets
+        .tiers
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(new, facets)| (original_of.get(new).copied().unwrap_or(new), facets))
+        .collect();
+    tiers.sort_by_key(|(original, _)| *original);
+    aligned.facets.tiers = tiers.into_iter().map(|(_, facets)| facets).collect();
+    for flat in &mut aligned.flats {
+        flat.tier_index = original_of
+            .get(flat.tier_index)
+            .copied()
+            .unwrap_or(flat.tier_index);
+    }
+    aligned.undersized = aligned
+        .undersized
+        .iter()
+        .map(|&new| original_of.get(new).copied().unwrap_or(new))
+        .collect();
+    aligned
+}
+
+fn move_after(
+    design: &Design,
+    names: &[String],
+    tier: usize,
+    after: usize,
+) -> Result<FixPlan, String> {
     if after <= tier || after >= design.tiers.len() {
         return Err(STALE.to_string());
     }
-    let label = tier_label(design, tier);
-    let target = tier_label(design, after);
+    let label = tier_label(names, tier);
+    let target = tier_label(names, after);
     let out_of_order_before = check_cut_order(design).len();
     let edit = Edit::MoveTier {
         from: tier,
@@ -382,18 +600,75 @@ fn move_after(design: &Design, tier: usize, after: usize) -> Result<FixPlan, Str
     let mut candidate = design.clone();
     candidate
         .apply_edit(edit.clone())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| crate::edit_error_text::edit_error_text(&candidate, &error))?;
     if check_cut_order(&candidate).len() >= out_of_order_before {
         return Err(format!(
             "Moving {label} to just after {target} would put another tier out of order, so it \
              is not done automatically. Reorder the tiers by hand."
         ));
     }
-    if let Err(error) = candidate.solve() {
+    let before = analyze(design, false);
+    let after_analysis = analyze(&candidate, false);
+    if let Err(InvalidReason::DoesNotSolve(error)) = &after_analysis {
         return Err(format!(
             "Moving {label} to just after {target} would leave a design that does not solve \
              ({error}). Reorder the tiers by hand."
         ));
+    }
+    if let Err(
+        reason @ (InvalidReason::Solve(_)
+        | InvalidReason::PlaneLimit
+        | InvalidReason::Incomplete(_)),
+    ) = &after_analysis
+    {
+        return Err(format!(
+            "Moving {label} to just after {target} cannot be checked. {} Reorder the tiers by hand.",
+            reason.message_for(Subject::Current)
+        ));
+    }
+    if let Ok(before) = &before {
+        if let Ok(analysis) = &after_analysis {
+            let lost =
+                super::fix_guard::lost_meets(design, &before.solved, &candidate, &analysis.solved);
+            if !lost.is_empty() {
+                // The candidate has the moved tier at its new position, so it has its own
+                // names; only this refusal path reads them.
+                let candidate_names = crate::retarget::plan::tier_display_names(&candidate);
+                let labels: Vec<String> = lost
+                    .iter()
+                    .map(|&position| tier_label(&candidate_names, position))
+                    .collect();
+                return Err(format!(
+                    "Moving {label} to just after {target} would leave {} without a meet \
+                     point, so it is not done automatically. Reorder the tiers by hand.",
+                    listed(&labels)
+                ));
+            }
+            if let Some(finding) = super::fix_guard::new_tool_findings(
+                design,
+                &before.solved,
+                &candidate,
+                &analysis.solved,
+            )
+            .first()
+            {
+                return Err(super::fix_guard::tool_refusal(
+                    &format!("Moving {label} to just after {target}"),
+                    finding,
+                ));
+            }
+        }
+        let judged = match &after_analysis {
+            Ok(analysis) => Ok(aligned_with_design(design, &candidate, analysis)),
+            Err(reason) => Err(reason.clone()),
+        };
+        if let Some(first) = judge_stone(design, before, &judged).first() {
+            return Err(format!(
+                "Moving {label} to just after {target} would break the stone: {} Reorder the \
+                 tiers by hand.",
+                first.message_for(Subject::Current)
+            ));
+        }
     }
     Ok(FixPlan {
         edit,
@@ -403,9 +678,14 @@ fn move_after(design: &Design, tier: usize, after: usize) -> Result<FixPlan, Str
     })
 }
 
-fn steepen_pavilion(design: &Design, tier: usize, n_d: f64) -> Result<FixPlan, String> {
+fn steepen_pavilion(
+    design: &Design,
+    names: &[String],
+    tier: usize,
+    n_d: f64,
+) -> Result<FixPlan, String> {
     let source = design.tiers.get(tier).ok_or_else(|| STALE.to_string())?;
-    let label = tier_label(design, tier);
+    let label = tier_label(names, tier);
     if design.is_tier_driven(tier) {
         return Err(format!(
             "{label} follows a relation, so the relation sets its angle. Change the relation \
@@ -415,6 +695,13 @@ fn steepen_pavilion(design: &Design, tier: usize, n_d: f64) -> Result<FixPlan, S
     if is_horizontal_angle(source.angle_deg) {
         return Err(format!(
             "{label} is a flat facet and has no angle to steepen."
+        ));
+    }
+    let blocks = super::gather::blocks_of(design);
+    if blocks.get(tier) != Some(&Block::Pavilion) {
+        return Err(format!(
+            "{label} is not a pavilion tier. Only a pavilion facet is steepened to stop \
+             windowing."
         ));
     }
     if !(n_d.is_finite() && n_d > 1.0) {
@@ -436,16 +723,30 @@ fn steepen_pavilion(design: &Design, tier: usize, n_d: f64) -> Result<FixPlan, S
     }
     let new_angle = target.copysign(source.angle_deg);
 
-    let original = analyze(design, true).map_err(|reason| invalid_text(&reason))?;
+    let original = analyze(design, true).map_err(|reason| reason.message_for(Subject::Current))?;
     let (candidate_design, anchors) =
         anchored_candidate_for(design, &[(tier, new_angle)], &original)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| crate::session::relation_message(&error))?;
     let candidate = analyze(&candidate_design, false);
+    if let Ok(after) = &candidate
+        && let Some(finding) = super::fix_guard::new_tool_findings(
+            design,
+            &original.solved,
+            &candidate_design,
+            &after.solved,
+        )
+        .first()
+    {
+        return Err(super::fix_guard::tool_refusal(
+            &format!("Steepening {label} to {target:.2}\u{b0}"),
+            finding,
+        ));
+    }
     if let Some(first) = judge(design, &original, &candidate).first() {
         return Err(format!(
             "Steepening {label} to {target:.2}\u{b0} would break the stone: {} Change the \
              pavilion by hand.",
-            invalid_text(first)
+            first.message_for(Subject::Current)
         ));
     }
 
@@ -470,131 +771,4 @@ fn steepen_pavilion(design: &Design, tier: usize, n_d: f64) -> Result<FixPlan, S
         select: Some(tier),
         confirm: None,
     })
-}
-
-/// Whether the design has a table: a flat facet on the crown side.
-pub(super) fn has_table(design: &Design) -> bool {
-    design.tiers.iter().any(|tier| {
-        is_horizontal_angle(tier.angle_deg)
-            && FacetSide::of_angle_deg(tier.angle_deg) == FacetSide::Crown
-    })
-}
-
-/// "Table", or "Table 2", "Table 3", ... when the name is taken.
-pub(super) fn unique_table_name(design: &Design) -> String {
-    let taken = |name: &str| {
-        design
-            .tiers
-            .iter()
-            .any(|tier| tier.name.eq_ignore_ascii_case(name))
-    };
-    if !taken("Table") {
-        return "Table".to_string();
-    }
-    (2..1000)
-        .map(|number| format!("Table {number}"))
-        .find(|name| !taken(name))
-        .unwrap_or_else(|| "Table (new)".to_string())
-}
-
-/// The flat crown facet a table fix adds: angle 0, no index positions, pinned at `height`.
-fn table_tier(name: &str, height: f64) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg: 0.0,
-        name: name.to_string(),
-        indices: Vec::new(),
-        constraint: MeetConstraint::ScaleReference(height),
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
-    }
-}
-
-/// The table's width (percent of the stone's width) when a table at `height` is acceptable:
-/// the stone stays valid by the Retarget gate, the table is live and its width is plausible.
-fn table_width_at(
-    design: &Design,
-    original: &StoneAnalysis,
-    name: &str,
-    height: f64,
-) -> Option<f64> {
-    let mut candidate = design.clone();
-    candidate
-        .apply_edit(Edit::AddTier {
-            index: design.tiers.len(),
-            tier: table_tier(name, height),
-        })
-        .ok()?;
-    let analysis = analyze(&candidate, false);
-    // The stone alone is judged: a table cuts the crown's apex away and adds a facet, so it can
-    // never keep the original meet network, and `original` was analysed without a baseline.
-    if !judge_stone(design, original, &analysis).is_empty() {
-        return None;
-    }
-    let analysis = analysis.ok()?;
-    if analysis.facets.tiers.last()?.alive == 0 {
-        return None;
-    }
-    analysis
-        .table_percent
-        .filter(|percent| (MIN_TABLE_PERCENT..=MAX_TABLE_PERCENT).contains(percent))
-}
-
-fn add_table(design: &Design) -> Result<FixPlan, String> {
-    if has_table(design) {
-        return Err("The design already has a table.".to_string());
-    }
-    let original = analyze(design, false).map_err(|reason| invalid_text(&reason))?;
-    let name = unique_table_name(design);
-
-    let found = table_width_at(design, &original, &name, QUICK_ADD_TABLE_MAST)
-        .map(|percent| (QUICK_ADD_TABLE_MAST, percent))
-        .or_else(|| scan_table(design, &original, &name));
-    let Some((height, percent)) = found else {
-        return Err(
-            "No table height keeps every crown facet, so no table is added automatically. Add \
-             one by hand in the tier form."
-                .to_string(),
-        );
-    };
-    let index = design.tiers.len();
-    Ok(FixPlan {
-        edit: Edit::AddTier {
-            index,
-            tier: table_tier(&name, height),
-        },
-        message: format!(
-            "Added a table at height {height:.3}: {percent:.0} % of the stone's width."
-        ),
-        select: Some(index),
-        confirm: None,
-    })
-}
-
-/// The table height above the girdle that keeps every crown facet and comes nearest a table of
-/// [`TARGET_TABLE_PERCENT`], with its width. `None` when no scanned height works.
-fn scan_table(design: &Design, original: &StoneAnalysis, name: &str) -> Option<(f64, f64)> {
-    let SolidStatus::Closed(mesh) = build_solid_mesh(&original.planes) else {
-        return None;
-    };
-    let top = mesh
-        .positions
-        .iter()
-        .map(|vertex| vertex.y)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let girdle_top = original.girdle_band.map_or(0.0, |(_, high)| high);
-    if !top.is_finite() || top <= girdle_top {
-        return None;
-    }
-    (1..=TABLE_SCAN_STEPS)
-        .filter_map(|step| {
-            let fraction = step as f64 / (TABLE_SCAN_STEPS + 1) as f64;
-            let height = fraction.mul_add(top - girdle_top, girdle_top);
-            table_width_at(design, original, name, height).map(|percent| (height, percent))
-        })
-        .min_by(|a, b| {
-            (a.1 - TARGET_TABLE_PERCENT)
-                .abs()
-                .total_cmp(&(b.1 - TARGET_TABLE_PERCENT).abs())
-        })
 }

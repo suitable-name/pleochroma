@@ -47,6 +47,8 @@ pub(in crate::rough_plan) fn simplified_outer_planes(
     max_planes: usize,
     eps: f64,
 ) -> Vec<(DVec3, f64)> {
+    #[cfg(test)]
+    probe::count_call();
     let mut planes = axis_planes(points);
     let budget = max_planes.saturating_sub(planes.len());
     let weights = face_weights(points, faces);
@@ -159,6 +161,29 @@ fn cluster(
         }
     }
     Some(clusters.into_iter().map(|c| c.sum).collect())
+}
+
+/// What the tests of the cost of a refusal observe: how often a simplified outline was built
+/// on this thread.
+#[cfg(test)]
+pub(super) mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count_call() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn calls() -> usize {
+        CALLS.with(Cell::get)
+    }
+
+    pub(super) fn reset() {
+        CALLS.with(|c| c.set(0));
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +341,23 @@ mod tests {
             import_mesh(&points, &[]),
             Err(HullError::TooComplex(n)) if n > 400
         ));
+    }
+
+    /// A scan without faces that is refused for its complexity does not build the
+    /// simplified outline that the refusal throws away; a scan with a mesh does.
+    #[test]
+    fn a_refused_scan_without_faces_builds_no_simplified_outline() {
+        use crate::rough_plan::shape::HullError;
+        let (points, tris) = icosphere(3, 10.0);
+        probe::reset();
+        assert!(matches!(
+            import_mesh(&points, &[]),
+            Err(HullError::TooComplex(n)) if n > 400
+        ));
+        assert_eq!(probe::calls(), 0, "a simplified outline was built");
+        probe::reset();
+        import_mesh(&points, &tris).expect("a smooth scan imports");
+        assert_eq!(probe::calls(), 1, "a scan with a mesh keeps its outline");
     }
 
     #[test]

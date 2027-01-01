@@ -1,5 +1,5 @@
 //! The plan of a run: which move families are tried for which weakness, and how many seeds each may
-//! emit (blueprint 3.6 and 4.5).
+//! emit.
 //!
 //! The plan is a pure function of the weaknesses the base design shows, the run's options and its
 //! budget, so the CLI can print it and the app can show it before any seed is built. A run follows
@@ -8,7 +8,7 @@
 //!
 //! # The table
 //!
-//! [`moves_for`] is the fixed table of blueprint 3.6: for each weakness the families tried first.
+//! [`moves_for`] is the fixed table: for each weakness the families tried first.
 //! Fired weaknesses are taken most severe first, each asks for its families in table order, and the
 //! union in that order is the priority list. The three controls (M5, M6 and M11) are always tried,
 //! because they are cheap and show what angles alone can do; they take slots of their own out of the
@@ -29,14 +29,14 @@ use super::{
 };
 use pleochroma::geometry::meet_solver::Block;
 
-/// Seeds per family when no weakness fired ("two seeds each", blueprint 3.6).
+/// Seeds per family when no weakness fired ("two seeds each").
 pub const NOTHING_FIRED_SEEDS_PER_FAMILY: usize = 2;
 
 /// What one screening score costs, in units: the table-up core pass (1), the screening stack (5) and
 /// eight small-tilt poses (8).
 pub const SCREEN_UNITS: u32 = 14;
 
-/// What one refinement evaluation costs, in units (blueprint 4.5: 14 U per evaluation).
+/// What one refinement evaluation costs, in units (14 per evaluation).
 pub const REFINE_EVALUATION_UNITS: u32 = SCREEN_UNITS;
 
 /// What the full score of one finalist costs at the default rating range, in units.
@@ -55,7 +55,7 @@ pub const BASE_SENSE_UNITS_WIDE: u32 = 793;
 pub const CONTROL_FAMILIES: [MoveFamily; 3] =
     [MoveFamily::Crown, MoveFamily::Pavilion, MoveFamily::Pair];
 
-/// The families tried first for a weakness, in order (blueprint 3.6).
+/// The families tried first for a weakness, in order.
 ///
 /// S2, S4 and S12 share a row, and so do S3 and S9. No row names M8 (girdle facets): it is tried only
 /// in a run where nothing fired and the outline may change.
@@ -165,7 +165,7 @@ pub struct PlanCounts {
     pub later_seeds: usize,
 }
 
-/// Which families a run tries, for which weakness, with how many seeds each (blueprint 3.6, 4.5).
+/// Which families a run tries, for which weakness, with how many seeds each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplorePlan {
     /// One entry per family, in the order of [`MoveFamily::ALL`].
@@ -300,7 +300,7 @@ impl ExplorePlan {
     }
 
     /// The units of optics step 1 of this plan may spend, base sensing included, when the tilt is
-    /// rated over `tilt_rating_range_deg` (blueprint 4.5).
+    /// rated over `tilt_rating_range_deg`.
     ///
     /// The later steps are not in it: [`ExploreBudget::estimated_units`] prices the whole run.
     #[must_use]
@@ -530,18 +530,14 @@ impl ExploreBudget {
     ///
     /// The stored `total_units` of the presets are this value rounded to the nearest 1,000.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the sum is clamped to u32::MAX before the cast"
-    )]
-    pub const fn estimated_units(&self, tilt_rating_range_deg: u16) -> u32 {
+    pub fn estimated_units(&self, tilt_rating_range_deg: u16) -> u32 {
         let (sense, full_each) = if tilt_rating_range_deg >= TILT_RATING_WIDE_DEG {
             (BASE_SENSE_UNITS_WIDE, FINAL_SCORE_UNITS_WIDE)
         } else {
             (BASE_SENSE_UNITS, FINAL_SCORE_UNITS)
         };
-        let screen = SCREEN_UNITS as u64;
-        let full_each = full_each as u64;
+        let screen = u64::from(SCREEN_UNITS);
+        let full_each = u64::from(full_each);
         let families = self.families as u64;
         let kept = families.saturating_mul(self.keep_per_family as u64);
         let finish = self
@@ -552,10 +548,10 @@ impl ExploreBudget {
             .saturating_mul(self.probe_evaluations as u64);
         let solves = probe_solves.saturating_add(kept.saturating_mul(finish));
         let seeds = families.saturating_mul(self.seeds_per_family as u64);
-        let first = (sense as u64)
+        let first = u64::from(sense)
             .saturating_add(screen)
             .saturating_add(seeds.saturating_mul(screen))
-            .saturating_add(solves.saturating_mul(REFINE_EVALUATION_UNITS as u64))
+            .saturating_add(solves.saturating_mul(u64::from(REFINE_EVALUATION_UNITS)))
             .saturating_add(kept.saturating_mul(2).saturating_mul(screen));
         let later_keep = self.later_keep_per_design as u64;
         let later_solves = (self.later_probe_per_design as u64)
@@ -567,7 +563,7 @@ impl ExploreBudget {
                     .saturating_mul(self.later_seeds_per_family as u64)
                     .saturating_mul(screen),
             )
-            .saturating_add(later_solves.saturating_mul(REFINE_EVALUATION_UNITS as u64))
+            .saturating_add(later_solves.saturating_mul(u64::from(REFINE_EVALUATION_UNITS)))
             .saturating_add(later_keep.saturating_mul(2).saturating_mul(screen));
         let steps = if self.steps > MAX_STEPS {
             MAX_STEPS
@@ -580,15 +576,11 @@ impl ExploreBudget {
             designs = designs.saturating_add(self.carry[at] as u64);
             at += 1;
         }
-        let finalists = (self.final_scoring_units / FINAL_SCORE_UNITS) as u64;
+        let finalists = u64::from(self.final_scoring_units / FINAL_SCORE_UNITS);
         let total = first
             .saturating_add(designs.saturating_mul(each_later))
             .saturating_add(designs.saturating_mul(full_each))
             .saturating_add(finalists.saturating_mul(full_each));
-        if total > u32::MAX as u64 {
-            u32::MAX
-        } else {
-            total as u32
-        }
+        u32::try_from(total).unwrap_or(u32::MAX)
     }
 }

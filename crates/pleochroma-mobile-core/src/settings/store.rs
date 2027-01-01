@@ -5,7 +5,8 @@
 //! Saving is debounced: every [`SettingsStore::save`] hands a snapshot to the writer
 //! thread, which writes the newest snapshot once no newer one has arrived for 600 ms.
 //! The file is written to `settings.toml.tmp` and renamed over the target, so a crash
-//! never leaves a half-written file.
+//! never leaves a half-written file. When the system refuses the writer thread, a
+//! background queue writes every snapshot, one by one.
 
 use std::{
     fs, io,
@@ -16,7 +17,7 @@ use std::{
 };
 
 use super::MobileSettings;
-use crate::platform::AppDirs;
+use crate::{platform::AppDirs, tasks::BackgroundQueue};
 
 /// The file name below [`AppDirs::files`].
 const FILE_NAME: &str = "settings.toml";
@@ -37,6 +38,8 @@ pub struct SettingsStore {
     path: PathBuf,
     sender: Option<Sender<Message>>,
     handle: Option<JoinHandle<()>>,
+    /// Writes the snapshots when the writer thread could not start.
+    without_writer: Option<BackgroundQueue>,
 }
 
 impl SettingsStore {
@@ -45,6 +48,18 @@ impl SettingsStore {
     /// or corrupt file.
     #[must_use]
     pub fn open(dirs: &AppDirs) -> (Self, MobileSettings) {
+        Self::open_with(dirs, |writer| {
+            std::thread::Builder::new()
+                .name("settings-writer".to_owned())
+                .spawn(writer)
+        })
+    }
+
+    /// [`Self::open`] with the start of the writer thread as a parameter.
+    pub(super) fn open_with(
+        dirs: &AppDirs,
+        start: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>,
+    ) -> (Self, MobileSettings) {
         if let Err(error) = fs::create_dir_all(&dirs.files) {
             tracing::warn!(%error, dir = %dirs.files.display(), "could not create the settings directory");
         }
@@ -53,27 +68,29 @@ impl SettingsStore {
 
         let (sender, receiver) = mpsc::channel();
         let writer_path = path.clone();
-        let spawned = std::thread::Builder::new()
-            .name("settings-writer".to_owned())
-            .spawn(move || writer_loop(&receiver, &writer_path));
-        let handle = match spawned {
-            Ok(handle) => Some(handle),
+        let spawned = start(Box::new(move || writer_loop(&receiver, &writer_path)));
+        let (sender, handle, without_writer) = match spawned {
+            Ok(handle) => (Some(sender), Some(handle), None),
             Err(error) => {
-                tracing::error!(%error, "could not start the settings writer; settings will not be saved");
-                None
+                tracing::error!(%error, "could not start the settings writer; the settings are written one by one");
+                (None, None, Some(BackgroundQueue::new("settings-writer")))
             }
         };
         let store = Self {
             path,
-            sender: Some(sender),
+            sender,
             handle,
+            without_writer,
         };
         (store, settings)
     }
 
     /// Asks the writer to save `settings` once no newer request arrives for 600 ms.
     pub fn save(&self, settings: &MobileSettings) {
-        if let Some(sender) = &self.sender
+        if let Some(queue) = &self.without_writer {
+            let (path, settings) = (self.path.clone(), settings.clone());
+            queue.submit(move || write_logged(&path, &settings));
+        } else if let Some(sender) = &self.sender
             && sender
                 .send(Message::Save(Box::new(settings.clone())))
                 .is_err()
@@ -84,12 +101,18 @@ impl SettingsStore {
 
     /// Writes a pending save now and waits (at most 3 s) for the writer to confirm.
     pub fn flush(&self) {
-        let Some(sender) = &self.sender else {
-            return;
-        };
         let (ack_sender, ack_receiver) = mpsc::channel();
-        if sender.send(Message::Flush(ack_sender)).is_err() {
-            return;
+        if let Some(queue) = &self.without_writer {
+            queue.submit(move || {
+                let _ = ack_sender.send(());
+            });
+        } else {
+            let Some(sender) = &self.sender else {
+                return;
+            };
+            if sender.send(Message::Flush(ack_sender)).is_err() {
+                return;
+            }
         }
         if ack_receiver.recv_timeout(FLUSH_WAIT).is_err() {
             tracing::warn!("settings flush timed out");
@@ -110,12 +133,13 @@ impl SettingsStore {
     /// still runs: a store dropped during process exit may find the writer already gone and
     /// cannot flush.
     pub fn close(&mut self) {
-        if self.sender.is_none() {
+        if self.sender.is_none() && self.without_writer.is_none() {
             return;
         }
         self.flush();
         // Closing the channel ends the writer, which writes anything still pending.
         drop(self.sender.take());
+        drop(self.without_writer.take());
         if let Some(handle) = self.handle.take() {
             crate::tasks::join_briefly(handle, "settings-writer");
         }

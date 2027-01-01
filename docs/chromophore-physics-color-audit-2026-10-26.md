@@ -514,6 +514,8 @@ The audit could not establish which basis the original experimental coefficient 
 
 **Correction:** recover the original experimental definition, document the concentration basis and conversion, and re-establish per-band provenance before presenting absolute concentrations.
 
+**Closed:** the catalogue stores YAG / GGG per ppm of all atoms: site-ppm coefficient x 20/3 (Y, Gd) or x 4 (Al, Ga).
+
 Evidence: [GGG](C:/Users/ngussek/Dev/Rust/diagram_loader/crates/pleochroma/data/chromophores.toml:2508), [YAG](C:/Users/ngussek/Dev/Rust/diagram_loader/crates/pleochroma/data/chromophores.toml:4425), [earlier unit discussion](C:/Users/ngussek/Dev/Rust/diagram_loader/docs/chromophores/corundum_chrysoberyl_spinel_garnet-synthetics.md:663).
 
 ### S19 Plausibility checks depend on optional metadata

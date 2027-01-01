@@ -48,6 +48,7 @@ with these optical models:
 | `crates/pleochroma-update` | The new-version check of the apps against the GitHub releases (`v<version>` tags). |
 | `crates/pleochroma-cut-core` | The editor core behind `pleochroma-cut`'s Edit tab: preform, editable cutting instructions, undo/redo, design templates. |
 | `crates/pleochroma-solid` | The solid and diagram previews: the software rasteriser, the GemCAD-style three-panel diagram, facet picking and the preview pipeline. No GUI types; used by the desktop app and the browser app. |
+| [`crates/pleochroma-text`](crates/pleochroma-text/README.md) | The font for text the apps draw themselves and that must look the same on every machine: Noto Sans Regular and Bold (SIL Open Font License), compiled in. No dependencies. |
 | `crates/pleochroma-editor` | The editing logic behind the design editor with no GUI in it: the editor session, tier forms, file loading and naming, retargeting, the cutting sheet, the guided walkthrough and the mouse-manipulation math. Used by the desktop app and the browser app. |
 | `crates/pleochroma-web-core` | The compute side of the browser app (no DOM, no Slint): the Web Worker protocol, the CPU chunk tracer and its accumulation, the worker-side solve, Optimize, metrics and tilt sweeps, and the persisted settings. Tested natively. |
 | [`crates/pleochroma-formats`](crates/pleochroma-formats/README.md) | Reader/writer for GemCAD-style `.asc` cutting-instructions files. Zero runtime dependencies. |
@@ -140,17 +141,6 @@ cargo run --profile probe -p pleochroma --features gpu --example gpu_equivalence
 See [`crates/pleochroma/docs/gpu.md`](crates/pleochroma/docs/gpu.md) for what each of
 its verification tiers checks.
 
-**Beam tests never run under `cargo test`, not even with `--all-features`.** Beam
-tracing is retired (the `beam` features, see Feature flags): its code compiles with the
-features, but every beam test compiles only with `--cfg beam_tests`. Run them on request with
-
-```
-bash scripts/run_beam_tests.sh
-```
-
-The script restates the `RUSTFLAGS` of `.cargo/config.toml`, adds `--cfg beam_tests`, and
-builds into its own target directory, `target/beam-tests`, so the regular build cache is kept.
-
 Adaptive sampling is an optional build feature (`adaptive-sampling`, see Feature flags). Its
 tests compile and run whenever the feature is on, `--all-features` included.
 
@@ -159,10 +149,11 @@ workspace commands above skip them):
 
 ```
 cargo ui-harness                                                    # the UI harness: every flow, report in target/ui-harness/
-cargo ui-static                                                     # static scan of the .slint sources
 PLEOCHROMA_HARNESS_LIBRARY=facet_diagrams.sqlite cargo ui-screens   # rewrite the screenshots in assets/
-cargo ui-clippy                                                     # clippy over the four targets
+cargo ui-clippy                                                     # clippy over these targets and the static scan
 ```
+
+`cargo ui-static` runs the static scan of the `.slint` sources alone; `cargo test` runs it too.
 
 The aliases live in `.cargo/config.toml`. `ui-screens` draws with Slint's software renderer in a
 throw-away profile and photographs a copy of the library you name; add `-- main cad` to retake
@@ -267,8 +258,8 @@ host-CPU tier (`-C target-cpu=native`) instead of the generic tiers, for a quick
 
 `--experimental` (bash) / `-Experimental` (PowerShell), off by default, builds the
 experimental features in as well: each app's `experimental` feature (see
-[Feature flags](#feature-flags)), so the desktop app gets the physical color editor, beam
-tracing and adaptive sampling, and the worker beam tiles and adaptive live passes. Everything
+[Feature flags](#feature-flags)), so the desktop app gets the physical color editor and
+adaptive sampling, and the worker adaptive live passes. Everything
 of such a build carries `-experimental` in its name (build directories, profiles, binaries such
 as `pleochroma-cut-win-avx2-gpu-experimental.exe`), so it sits next to the standard build and
 never mixes profiles with it. It combines with every other option, for example:
@@ -348,9 +339,10 @@ dependencies. The workflow and packaged application still need a first macOS run
 
 The [publish workflow](.github/workflows/publish-crates.yml) publishes the workspace's
 packages to crates.io when a release is published, from the release's tag. It takes every
-workspace member that may be published, except `pleochroma-mobile-android`; members with
-`publish = false` and packages outside the workspace stay out. One `cargo publish` packages
-and builds them all with two Cargo jobs, then uploads them in dependency order. A package
+workspace member that may be published; members with `publish = false` (such as the Android
+app `pleochroma-mobile-android`) and packages outside the workspace stay out. One
+`cargo publish` packages and builds them all with one Cargo job, then uploads them in
+dependency order. A package
 whose version is on crates.io already is skipped, so a run that stopped half way is finished
 by running the workflow again by hand (**Actions > Publish Crates > Run workflow**) for the
 same release. **Dry run** packages and builds the packages of the selected branch without
@@ -372,18 +364,14 @@ All of the following are **off by default**, except `pleochroma-net`'s `compress
 | `pleochroma-net` | `render` | `SceneState`/`RenderRequest` and everything else that needs `pleochroma`'s resolved scene/material types. Off by default so a library-only `pleochroma-worker` build never compiles `pleochroma` in at all. |
 | `apps/pleochroma-cut` | `gpu` | Routes the viewport's progressive accumulation and the high-resolution export worker through `pleochroma`'s GPU megakernel, falling back to the CPU tracer per frame whenever it declines. See [`apps/pleochroma-cut/docs/gpu.md`](apps/pleochroma-cut/docs/gpu.md). |
 | `apps/pleochroma-cut` | `physical-color` | Shows the physics-based color editor in the Gem Material Editor (the Fantasy/Physics toggle and the host-crystal and element-recipe section). UI only: a material's stored color mode and recipe are kept and rendered in every build, with or without this feature; without it the editor always shows the plain Fantasy colors. Not part of the shipped builds; the PGO scripts build it only with their experimental switch. |
-| `apps/pleochroma-cut` | `experimental` | Bundle of every feature that is off in shipped builds: `physical-color`, `beam` and `adaptive-sampling`. The PGO scripts' experimental switch turns it on. |
+| `apps/pleochroma-cut` | `experimental` | Bundle of every feature that is off in shipped builds: `physical-color` and `adaptive-sampling`. The PGO scripts' experimental switch turns it on. |
 | `apps/pleochroma-worker` | `worker` | Render capacity: the coordinator's worker port and job execution on `serve`, `serve --render`, the `join` subcommand, and the `render` subcommand actually working. Turns on `pleochroma-net/render`. Without it, `pleochroma-worker` serves a read-only design library only. |
 | `apps/pleochroma-worker` | `gpu` | Implies `worker`. Routes `render`/`serve --render`/`join` tracing through `pleochroma`'s GPU megakernel, falling back to the CPU tracer whenever it declines. |
-| `pleochroma` | `beam` | The retired beam tracer of faceted stones. The code is kept and keeps compiling; off by default. Its tests run only through `scripts/run_beam_tests.sh`, never under `cargo test`, not even with `--all-features`. |
-| `apps/pleochroma-cli` | `beam` | The retired beam tracer for `render` and `tilt-video` (the `--beam*` flags). Enables `pleochroma/beam` and `pleochroma-cut/beam`, because the CLI renders through the cut executor. Off by default; without it the `--beam*` words are unknown flags. Tests only through `scripts/run_beam_tests.sh`. |
-| `apps/pleochroma-cut` | `beam` | The retired beam tracer in the app: the Beam Tracing boxes, the two beam Preferences, kept beams, remote beam tiles. Enables `pleochroma/beam`. Off by default; settings and job files keep their beam choices either way. Tests only through `scripts/run_beam_tests.sh`. |
-| `apps/pleochroma-cut` | `adaptive-sampling` | Adaptive sampling in the app: the Adaptive Sampling boxes of the export dialog and the tilt video section, and the Preferences switch "Adaptive Sampling in the Viewport". Off by default (`beam` includes it); settings and job files keep their adaptive choices either way, and a job that asks for it renders at its own samples per pixel with the note "Adaptive sampling off: this build has no adaptive sampling." |
+| `apps/pleochroma-cut` | `adaptive-sampling` | Adaptive sampling in the app: the Adaptive Sampling boxes of the export dialog and the tilt video section, and the Preferences switch "Adaptive Sampling in the Viewport". Off by default; settings and job files keep their adaptive choices either way, and a job that asks for it renders at its own samples per pixel with the note "Adaptive sampling off: this build has no adaptive sampling." |
 | `apps/pleochroma-cli` | `adaptive-sampling` | Enables `pleochroma-cut/adaptive-sampling`. Adds `--adaptive`, `--target-noise`, `--min-spp`, `--noise-metric` and `--gpu-convergence` to `render` and `tilt-video`; without it they are unknown flags. Off by default. |
 | `apps/pleochroma-worker` | `adaptive-sampling` | Implies `worker`. The adaptive live-pass rendering of a worker and coordinator. Off by default; a build without it answers live-pass requests with "unsupported request" (code 5). |
-| `apps/pleochroma-worker` | `beam` | Implies `worker`. The retired beam-tile rendering of a worker and coordinator; with `gpu` it gives the GPU beam engine. Off by default; a build without it answers beam-tile requests with "unsupported request" (code 5). Tests only through `scripts/run_beam_tests.sh`. |
-| `apps/pleochroma-worker` | `experimental` | Bundle of `beam` and `adaptive-sampling`, the worker's half of `pleochroma-cut`'s `experimental`, so an experimental desktop build finds workers that answer its beam tiles and live passes. The PGO scripts' experimental switch turns it on. |
-| `apps/pleochroma-cli` | `experimental` | Bundle of `physical-color`, `beam` and `adaptive-sampling` (and `pleochroma-cut/experimental`). A quick build with the experimental switch turns it on. |
+| `apps/pleochroma-worker` | `experimental` | Bundle of `adaptive-sampling`, the worker's half of `pleochroma-cut`'s `experimental`, so an experimental desktop build finds workers that answer its live passes. The PGO scripts' experimental switch turns it on. |
+| `apps/pleochroma-cli` | `experimental` | Bundle of `physical-color` and `adaptive-sampling` (and `pleochroma-cut/experimental`). A quick build with the experimental switch turns it on. |
 
 ## Screenshots
 
@@ -401,7 +389,7 @@ All screenshots live in [`assets/`](assets/); click one for full size.
 
 | | | |
 |---|---|---|
-| [<img src="assets/parameters_stone.png" alt="Stone tab of the Parameters dock: material, size and color of the stone" width="260">](assets/parameters_stone.png)<br>Parameters: Stone | [<img src="assets/parameters_lighting.png" alt="Lighting and Environment tab: lighting rigs and environment map" width="260">](assets/parameters_lighting.png)<br>Parameters: Lighting & Environment | [<img src="assets/parameters_render.png" alt="Render and Output tab: resolution, samples and compute target" width="260">](assets/parameters_render.png)<br>Parameters: Render & Output |
+| [<img src="assets/parameters_stone.png" alt="Stone tab of the Parameters dock: material, size and color of the stone" width="260">](assets/parameters_stone.png)<br>Parameters: Stone | [<img src="assets/parameters_lighting.png" alt="Lighting and Environment tab: lighting rigs and HDR map" width="260">](assets/parameters_lighting.png)<br>Parameters: Lighting & Environment | [<img src="assets/parameters_render.png" alt="Render and Output tab: resolution, samples and compute target" width="260">](assets/parameters_render.png)<br>Parameters: Render & Output |
 
 ### Design editor
 
@@ -411,8 +399,8 @@ All screenshots live in [`assets/`](assets/); click one for full size.
 | [<img src="assets/diagram_view_detail.png" alt="The crown panel of the diagram view, every facet labelled with its tier code" width="400">](assets/diagram_view_detail.png)<br>Crown diagram ([full diagram view](assets/diagram_view.png)) | [<img src="assets/tilt_performance_cad.png" alt="The tilt dialog opened from the editor's view bar over the diagram view" width="400">](assets/tilt_performance_cad.png)<br>Tilt curve from the editor |
 | [<img src="assets/retarget_dialog.png" alt="Retarget for Material dialog: before and after side by side, path traced" width="400">](assets/retarget_dialog.png)<br>Retarget for another material | [<img src="assets/retarget_dialog_1.png" alt="The Retarget dialog in overlay mode: the stone before (red) and after (green)" width="400">](assets/retarget_dialog_1.png)<br>Retarget overlay |
 | [<img src="assets/retarget_gear_2.png" alt="Confirm Index Remap dialog after choosing a different index gear" width="400">](assets/retarget_gear_2.png)<br>Index-gear remap | [<img src="assets/retarget_merge.png" alt="A gear change from 96 to 64 teeth, before and after" width="400">](assets/retarget_merge.png)<br>Gear change, before and after |
-| [<img src="assets/optimizer_1.png" alt="Optimize tab with the objective list open" width="400">](assets/optimizer_1.png)<br>Optimize: objectives | [<img src="assets/optimizer_2.png" alt="Optimize tab after a run: the start design and five candidates with their scores" width="400">](assets/optimizer_2.png)<br>Optimize: candidates |
-| [<img src="assets/optimizer__compare_1.png" alt="Optimize comparison in the editor viewport, overlay mode: removed facets red, added facets green" width="400">](assets/optimizer__compare_1.png)<br>Compare, overlay | [<img src="assets/optimizer__compare_2.png" alt="Optimize comparison side by side, path traced, with tilt-averaged metrics" width="400">](assets/optimizer__compare_2.png)<br>Compare, path traced |
+| [<img src="assets/optimizer_1.png" alt="Optimize tab: the tiles under AIM FOR and the Optimize button" width="400">](assets/optimizer_1.png)<br>Optimize: objectives | [<img src="assets/optimizer_2.png" alt="Optimize tab after a run: the start design and five candidates with their scores" width="400">](assets/optimizer_2.png)<br>Optimize: candidates |
+| [<img src="assets/optimizer__compare_1.png" alt="Optimize comparison on the picture, overlay mode: removed facets red, added facets green" width="400">](assets/optimizer__compare_1.png)<br>Compare, overlay | [<img src="assets/optimizer__compare_2.png" alt="Optimize comparison side by side, path traced, with tilt-averaged metrics" width="400">](assets/optimizer__compare_2.png)<br>Compare, path traced |
 
 ### Dialogs and tools
 
@@ -477,6 +465,8 @@ out. Per tutorial it writes, into one folder per tutorial category under `videos
 
 The category folders and the `<nn>` numbers follow the order of the tutorial browser, so sorting by
 name gives the upload order; `videos/playlist.md` lists every video with its category and file.
+At the start of a run existing videos take today's numbers; an older copy of a video goes to
+`superseded/`, and `playlist.md` says which videos are recorded.
 
 ```
 cargo tutorial-videos                      # every built-in tutorial
@@ -497,14 +487,17 @@ videos, ffmpeg must be on `PATH` or named by `UIPROBE_FFMPEG`; debug mode needs 
 A tutorial whose run hits a step the recorder cannot show (a step that only a direct event can
 finish), a skipped step, a timeout, a panic, an error toast or private text on screen writes no
 video: the old file stays and the run reports a finding in `target/tutorial-videos/report.md`.
-Videos are written to `<name>.mp4.part` and renamed when they are complete.
+The video is written under a hidden name in the same folder; video, captions and chapters take
+their names together when all are complete. A finished video that cannot replace the old one,
+because a player holds it open, stays as `<nn>-<id>.new.mp4`.
 
 **Debug mode** (`PLEOCHROMA_VIDEOS_DEBUG=1`) is for finding out why a video failed without
-watching it. No video is recorded (no recorder, no ffmpeg needed); each tutorial instead leaves `<out>/debug/<tutorial-id>/` with a
-`steps.md` and `steps.json` step log and, per step, before and after screenshots of every open
-window (at most 1920 pixels wide, with the clicks, cursor moves and wheel turns drawn on them).
-The privacy scan runs before every screenshot and over every logged text. The run is much faster
-than a video run. `tests/tutorial_videos/DEBUG_MODE.md` says how to read the folder.
+watching it. No video is recorded (no recorder, no ffmpeg needed); each tutorial instead leaves
+`<out>/debug/<tutorial-id>-<run-id>/` with a `steps.md` and `steps.json` step log and, per step,
+before and after screenshots of every open window (at most 1920 pixels wide, with the clicks,
+cursor moves and wheel turns drawn on them). The privacy scan runs before every screenshot and
+over every logged text. The run is much faster than a video run.
+`tests/tutorial_videos/DEBUG_MODE.md` says how to read the folder.
 
 ```
 PLEOCHROMA_VIDEOS_DEBUG=1 cargo tutorial-videos -- welcome    # debug one tutorial

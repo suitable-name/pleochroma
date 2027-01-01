@@ -11,12 +11,13 @@
 // the UI events a step may wait for (`event`), starting a lesson (`start-guide`) and saving
 // the little that must survive a reload (`state-changed`).
 import { GalleryModel } from "app_model.slint";
+import { PreferencesModel } from "preferences_model.slint";
 
 // Which groups of controls a step leaves usable while the guide is open. Every control
 // that belongs to a group ANDs the matching `GuideModel.allows-*()` helper into its own
 // `enabled` (and the matching keyboard shortcut in `app.slint` checks the same helper),
 // so the step's own action is the only thing left to click. Closing the guide lifts every
-// lock.
+// lock. The Render, Solid and Diagram view tabs are never locked.
 export struct GuideAllow {
     // New Design... (menu, the empty-state card, the dock's design section).
     new-design: bool,
@@ -31,17 +32,15 @@ export struct GuideAllow {
     solve: bool,
     // The inspector's Preform tab pill and its Apply Preform / Apply Yield Inputs.
     preform-tab: bool,
-    // Optimize (tab, button and the stale badge), Retarget, Snapshot / Compare.
+    // Optimize (tab, button and the stale badge), Retarget, Baseline / Compare.
     advanced: bool,
-    // The Render tab (Live Render). The Solid and Diagram tabs always stay usable.
-    view-tabs: bool,
     // Open, the saves, downloads and PNG export, with their shortcuts.
     file-ops: bool,
     // Undo / Redo and Ctrl+Z / Ctrl+Y.
     history: bool,
     // Concave tiers: "+ Add Concave Tier", the concave form's Save, and a concave row's
     // duplicate / move / delete. Open only when the step leaves both the tier form and the
-    // tier table open (`pleochroma_web_core::guide_runner::concave_tier_allowed`).
+    // tier table open (`pleochroma_web_core::guide_runner::AllowFlags::concave_tier`).
     concave-tier: bool,
 }
 
@@ -168,10 +167,14 @@ export global GuideModel {
     public pure function allows-solve() -> bool { return !root.open || root.current.allow.solve; }
     /// Whether the inspector's Preform tab is usable.
     public pure function allows-preform-tab() -> bool { return !root.open || root.current.allow.preform-tab; }
-    /// Whether Optimize / Retarget / Snapshot are usable.
+    /// Whether Optimize / Retarget / Baseline are usable.
     public pure function allows-advanced() -> bool { return !root.open || root.current.allow.advanced; }
-    /// Whether the Render tab is usable.
-    public pure function allows-view-tabs() -> bool { return !root.open || root.current.allow.view-tabs; }
+    /// Whether a control that Simple mode hides should be drawn: always in Advanced mode, and
+    /// in Simple mode only while an open guide step unlocks the advanced group (a tutorial
+    /// for Deep Solve, Optimize or Tilt Curves must be able to show its own control). Every
+    /// Simple-mode `if` / `visible` uses this one function instead of reading
+    /// `PreferencesModel.simple-mode` directly, so the rule lives in one place.
+    public pure function shows-advanced() -> bool { return !PreferencesModel.simple-mode || (root.open && root.current.allow.advanced); }
     /// Whether file actions (open, save, download, export) are usable.
     public pure function allows-file-ops() -> bool { return !root.open || root.current.allow.file-ops; }
     /// Whether Undo / Redo are usable.

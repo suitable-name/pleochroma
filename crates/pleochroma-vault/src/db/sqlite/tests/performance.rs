@@ -5,6 +5,8 @@
 
 use super::{super::*, fixtures::temp_db_path};
 
+mod stored_records;
+
 /// A flat (every sample identical) `TiltPerformanceCurves` for `value`, used by the
 /// performance-filter tests below (and by [`super::search`]'s combined display-plus-count
 /// test) where only the aggregate value matters. One definition, shared with the tilt-curve
@@ -31,6 +33,7 @@ fn performance_filter_matches_designs_with_curves_and_excludes_those_without() {
         &flat_tilt_curves(10.0),
         1,
         "test-fingerprint",
+        crate::model::tilt_curves::TILT_FIGURE_MODEL,
         db.entry_updated_at(good_id).unwrap(),
     )
     .unwrap();
@@ -50,6 +53,7 @@ fn performance_filter_matches_designs_with_curves_and_excludes_those_without() {
         &flat_tilt_curves(90.0),
         1,
         "test-fingerprint",
+        crate::model::tilt_curves::TILT_FIGURE_MODEL,
         db.entry_updated_at(bad_id).unwrap(),
     )
     .unwrap();
@@ -82,8 +86,6 @@ fn performance_filter_matches_designs_with_curves_and_excludes_those_without() {
         !titles.contains(&"No Curves At All"),
         "a design with no stored curves can never satisfy an active performance filter"
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -106,6 +108,7 @@ fn performance_filter_reports_how_many_designs_were_excluded_for_missing_curves(
         &flat_tilt_curves(5.0),
         1,
         "test-fingerprint",
+        crate::model::tilt_curves::TILT_FIGURE_MODEL,
         db.entry_updated_at(with_curves_id).unwrap(),
     )
     .unwrap();
@@ -150,97 +153,12 @@ fn performance_filter_reports_how_many_designs_were_excluded_for_missing_curves(
         .unwrap();
     assert_eq!(no_filter_result.excluded_for_missing_curves, 0);
     assert_eq!(no_filter_result.items.len(), 4);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A stored tilt-curve BLOB that fails to decode (wrong length --
 /// e.g. on-disk corruption, or a future format change) must not fail the whole
 /// performance-filtered search; it must be treated the same as "no curves stored" for
 /// that one design, silently excluded, leaving every other design's result unaffected.
-#[test]
-fn a_corrupt_tilt_curve_blob_is_excluded_rather_than_failing_the_whole_search() {
-    let db = Database::new(Some(":memory:")).expect("create in-memory db");
-
-    let good_id = db
-        .save_diagram_entry(
-            &FacetingDiagramEntry {
-                title: "Good Curves".to_string(),
-                url: "local://good.asc".to_string(),
-                design_id: String::new(),
-            },
-            "local-import",
-        )
-        .unwrap();
-    db.save_tilt_curves(
-        good_id,
-        &flat_tilt_curves(10.0),
-        1,
-        "test-fingerprint",
-        db.entry_updated_at(good_id).unwrap(),
-    )
-    .unwrap();
-
-    let corrupt_id = db
-        .save_diagram_entry(
-            &FacetingDiagramEntry {
-                title: "Corrupt Curves".to_string(),
-                url: "local://corrupt.asc".to_string(),
-                design_id: String::new(),
-            },
-            "local-import",
-        )
-        .unwrap();
-    // Written directly, bypassing `save_tilt_curves`, with a `curves` BLOB of the
-    // wrong length. The 6 global-extreme columns are set permissively (0..=100) so
-    // this row survives SQL-level narrowing and reaches the Rust-side decode this test
-    // targets, rather than being pruned out before `get_tilt_curves` is ever called.
-    let mut columns: Vec<String> = vec!["entry_id".into(), "curves".into(), "generated_at".into()];
-    let mut values: Vec<Box<dyn rusqlite::ToSql>> =
-        vec![Box::new(corrupt_id), Box::new(vec![0u8; 4]), Box::new(1i64)];
-    for (metric, extreme) in crate::model::performance::all_global_extreme_columns() {
-        columns.push(crate::model::performance::global_extreme_column_name(
-            metric, extreme,
-        ));
-        let bound = match extreme {
-            crate::model::performance::Extreme::Min => 0.0_f64,
-            crate::model::performance::Extreme::Max => 100.0_f64,
-        };
-        values.push(Box::new(bound));
-    }
-    let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
-    let insert_sql = format!(
-        "INSERT INTO diagram_tilt_curves ({}) VALUES ({})",
-        columns.join(", "),
-        placeholders.join(", ")
-    );
-    let bound: Vec<&dyn rusqlite::ToSql> = values.iter().map(std::convert::AsRef::as_ref).collect();
-    db.conn
-        .prepare(&insert_sql)
-        .unwrap()
-        .execute(bound.as_slice())
-        .unwrap();
-
-    let filter = RangeFilter {
-        performance: vec![crate::model::performance::PerformanceFilter {
-            metric: crate::model::performance::PerformanceMetric::Windowing,
-            bound: crate::model::performance::PerformanceBound::AtMost(90.0),
-            tilt_radius_deg: 45.0,
-            aggregate: crate::model::performance::PerformanceAggregate::Worst,
-        }],
-        ..Default::default()
-    };
-
-    let results = db
-        .search_diagrams("", None, None, &filter)
-        .expect("a corrupt curve BLOB must not fail the whole search");
-    assert_eq!(
-        results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
-        vec!["Good Curves"],
-        "the corrupt row must be silently excluded, not crash the query nor false-match"
-    );
-}
-
 #[test]
 fn performance_filters_combine_by_and() {
     let path = temp_db_path("performance_filter_and");
@@ -262,6 +180,7 @@ fn performance_filters_combine_by_and() {
         &flat_tilt_curves(10.0), // windowing 10<=20 pass, brilliance 10<50 fails AtLeast(50)
         1,
         "test-fingerprint",
+        crate::model::tilt_curves::TILT_FIGURE_MODEL,
         db.entry_updated_at(only_windowing_id).unwrap(),
     )
     .unwrap();
@@ -287,6 +206,7 @@ fn performance_filters_combine_by_and() {
         &curves,
         1,
         "test-fingerprint",
+        crate::model::tilt_curves::TILT_FIGURE_MODEL,
         db.entry_updated_at(both_id).unwrap(),
     )
     .unwrap();
@@ -314,8 +234,6 @@ fn performance_filters_combine_by_and() {
         vec!["Passes Both"],
         "combined filters must AND together, not OR"
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A tiny deterministic PRNG (xorshift64): this crate stays dependency-lean (no `rand`)
@@ -333,13 +251,17 @@ impl XorShift64 {
     }
 
     /// A pseudo-random `f32` in `[0.0, 100.0)`, matching `AxisTiltCurves`' `*_pct` scale.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the value is in [0, 100); the curves store f32"
-    )]
+    ///
+    /// The value is `top24 * 100 / 2^24`. The integer numerator (below 2^31) is turned into an
+    /// `f32` from its two 16-bit halves with one rounding, and the division by a power of two
+    /// is exact, so the result is the nearest `f32` to the exact value, as a direct conversion
+    /// gives.
     fn next_pct(&mut self) -> f32 {
-        let top_24_bits = (self.next_u64() >> 40) as u32;
-        (f64::from(top_24_bits) / f64::from(1u32 << 24) * 100.0) as f32
+        let top_24_bits = u32::try_from(self.next_u64() >> 40).unwrap();
+        let numerator = top_24_bits * 100;
+        let high = u16::try_from(numerator >> 16).unwrap();
+        let low = u16::try_from(numerator & 0xFFFF).unwrap();
+        f32::from(high).mul_add(65536.0, f32::from(low)) / 16_777_216.0
     }
 }
 
@@ -408,6 +330,7 @@ fn seed_randomised_designs(db: &Database, rng: &mut XorShift64, count: usize) ->
                 &curves,
                 1,
                 "test-fingerprint",
+                crate::model::tilt_curves::TILT_FIGURE_MODEL,
                 db.entry_updated_at(entry_id).unwrap(),
             )
             .unwrap();
@@ -587,8 +510,6 @@ fn performance_filter_sql_narrowing_matches_a_brute_force_scan_exactly() {
         "the fixture must make the SQL narrowing exclude rows (at least 3 + 3 + 3 by \
          hand), got {total_excluded_by_sql}"
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// The search's per-design check reads the stored bytes in place; for every design and every
@@ -643,6 +564,7 @@ fn a_sample_exactly_on_the_threshold_satisfies_the_bound() {
         &flat_tilt_curves(20.0),
         1,
         "test-fingerprint",
+        crate::model::tilt_curves::TILT_FIGURE_MODEL,
         db.entry_updated_at(id).unwrap(),
     )
     .unwrap();
@@ -711,6 +633,7 @@ fn a_performance_page_is_filled_across_raw_pages_that_hold_few_matches() {
             &curves,
             1,
             "test-fingerprint",
+            crate::model::tilt_curves::TILT_FIGURE_MODEL,
             db.entry_updated_at(id).unwrap(),
         )
         .unwrap();
@@ -771,6 +694,7 @@ fn a_new_angle_table_removes_the_curves_computed_from_the_old_one() {
             &flat_tilt_curves(10.0),
             1,
             "test-fingerprint",
+            crate::model::tilt_curves::TILT_FIGURE_MODEL,
             db.entry_updated_at(id).unwrap(),
         )
         .unwrap()

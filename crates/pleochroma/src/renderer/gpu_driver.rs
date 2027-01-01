@@ -8,8 +8,7 @@
 //! until a Mesa release with a fixed scheduler is confirmed.
 //!
 //! This module holds everything the desktop app and the headless worker share about it, and
-//! none of it needs a GPU or the `gpu` feature (it compiles everywhere; only
-//! [`apply`] does anything, and only on Linux):
+//! none of it needs a GPU or the `gpu` feature:
 //!
 //! * [`RADV_ACO_DEBUG`], the ONE constant naming the compiler debug value that works around
 //!   the fault. Change it here and everything else follows.
@@ -17,17 +16,17 @@
 //!   [`is_radv`](GpuDriverIdentity::is_radv) decision. `GpuContext::acquire_async` records it
 //!   once per process ([`record_adapter`]) so the desktop app can learn the driver without
 //!   touching wgpu itself ([`recorded_adapter`]).
-//! * [`plan`] / [`apply`], the start-up step: set `ACO_DEBUG` (unless the user set it) and
-//!   point Mesa's on-disk shader cache at a folder of its own, so a shader compiled WITHOUT
-//!   the workaround is never served from the cache. A user-set `ACO_DEBUG` that names the
-//!   workaround keeps its value and gets the same cache folder. Mesa reads both variables when the
-//!   Vulkan device is created, so [`apply`] must run before the first wgpu call, from
-//!   `main`, while the process is single-threaded.
-//! * [`restart_env_edits`], what a restarted child must NOT inherit from this process.
+//! * [`plan_environment`] computes the changes for a child process on Linux.
+//!   [`WorkaroundPlan::prepare`] prepares an isolated Mesa shader cache or disables the cache
+//!   if the folder cannot be created. [`PreparedWorkaround::configure_child`] puts the
+//!   planned environment on a child command before it starts.
+//! * [`apply`] is the unsafe boundary for applications that initialize Vulkan in the
+//!   current process. [`restart_env_edits`] restores the environment for their restarted child.
 
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
+    process::Command,
     sync::OnceLock,
 };
 
@@ -65,18 +64,39 @@ pub fn pipeline_cache_folder(workaround_active: bool) -> String {
     }
 }
 
+/// The path from a per-user folder variable, when it is absolute and nonempty.
+///
+/// The XDG rules treat empty and relative values as unset. Apply the same rule to
+/// `HOME`, `APPDATA` and `LOCALAPPDATA`.
+#[must_use]
+pub fn user_folder(value: Option<OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
 /// The per-user cache folder of the platform: `%LOCALAPPDATA%`, `~/Library/Caches`,
-/// `$XDG_CACHE_HOME` or `~/.cache`. `None` when none of those variables is set.
+/// `$XDG_CACHE_HOME` or `~/.cache`. `None` when none of those variables names an absolute folder.
 #[must_use]
 pub fn platform_cache_dir() -> Option<PathBuf> {
-    if cfg!(target_os = "windows") {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library").join("Caches"))
-    } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        Some(PathBuf::from(xdg))
-    } else {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
+    cache_dir_from(
+        std::env::consts::OS,
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// [`platform_cache_dir`] of the system `os` (as [`std::env::consts::OS`] names it).
+fn cache_dir_from(
+    os: &str,
+    local_app_data: Option<OsString>,
+    xdg_cache_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    match os {
+        "windows" => user_folder(local_app_data),
+        "macos" => user_folder(home).map(|home| home.join("Library").join("Caches")),
+        _ => user_folder(xdg_cache_home)
+            .or_else(|| user_folder(home).map(|home| home.join(".cache"))),
     }
 }
 
@@ -99,8 +119,8 @@ pub fn amdgpu_among<'a>(devices: impl IntoIterator<Item = (&'a str, Option<&'a s
 /// Always `false` off Linux.
 ///
 /// A machine with an AMD GPU next to another one (an AMD iGPU beside an NVIDIA card) counts:
-/// which adapter wgpu picks is not known before Vulkan starts, and the variables
-/// [`apply`] sets are read by Mesa alone, so another vendor's driver ignores them.
+/// which adapter wgpu picks is only known after Vulkan starts, and another vendor's driver
+/// ignores the Mesa variables.
 #[must_use]
 pub fn amd_gpu_present() -> bool {
     if !cfg!(target_os = "linux") {
@@ -147,7 +167,8 @@ pub fn aco_debug_has(value: &str, flag: &str) -> bool {
 /// [`apply`] or by the user) names [`RADV_ACO_DEBUG`]. Only meaningful on Linux.
 #[must_use]
 pub fn workaround_active() -> bool {
-    std::env::var(ACO_DEBUG_ENV).is_ok_and(|value| aco_debug_has(&value, RADV_ACO_DEBUG))
+    std::env::var_os(ACO_DEBUG_ENV)
+        .is_some_and(|value| aco_debug_has(&value.to_string_lossy(), RADV_ACO_DEBUG))
 }
 
 // --- The adapter ---------------------------------------------------------------------------
@@ -197,23 +218,40 @@ impl GpuDriverIdentity {
     }
 }
 
-static ADAPTER: OnceLock<GpuDriverIdentity> = OnceLock::new();
+/// The first adapter observed; later observations are ignored.
+struct AdapterRecord(OnceLock<GpuDriverIdentity>);
+
+impl AdapterRecord {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    fn record(&self, name: &str, driver: &str, driver_info: &str) {
+        let _ = self.0.set(GpuDriverIdentity {
+            name: name.to_owned(),
+            driver: driver.to_owned(),
+            driver_info: driver_info.to_owned(),
+        });
+    }
+
+    fn first(&self) -> Option<&GpuDriverIdentity> {
+        self.0.get()
+    }
+}
+
+static ADAPTER: AdapterRecord = AdapterRecord::new();
 
 /// Records the adapter this process acquired (the first one wins; later calls are ignored).
 /// Called by `GpuContext::acquire_async` right after `request_adapter`.
 pub fn record_adapter(name: &str, driver: &str, driver_info: &str) {
-    let _ = ADAPTER.set(GpuDriverIdentity {
-        name: name.to_owned(),
-        driver: driver.to_owned(),
-        driver_info: driver_info.to_owned(),
-    });
+    ADAPTER.record(name, driver, driver_info);
 }
 
 /// The adapter [`record_adapter`] recorded, or `None` while no GPU was acquired (or in a
 /// build without the `gpu` feature, which never acquires one).
 #[must_use]
 pub fn recorded_adapter() -> Option<&'static GpuDriverIdentity> {
-    ADAPTER.get()
+    ADAPTER.first()
 }
 
 // --- The start-up step ---------------------------------------------------------------------
@@ -228,7 +266,7 @@ pub enum ShaderCache {
     Disabled,
 }
 
-/// What [`plan`] / [`apply`] decided.
+/// The outcome of [`apply`], or a projection when returned by [`plan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkaroundStatus {
     /// Nobody asked for the workaround (the setting is off or not yet answered).
@@ -284,7 +322,10 @@ impl WorkaroundStatus {
     }
 }
 
-/// Decides what the start-up step does, without touching anything.
+/// Previews the startup outcome without reading or changing the environment or filesystem.
+///
+/// The returned status describes what startup would do if the cache folder is usable.
+/// Use [`plan_environment`] to obtain environment edits for a child process.
 ///
 /// * `requested`: the stored setting says `on` (or the worker was told so).
 /// * `linux`: whether this is a Linux build.
@@ -317,264 +358,272 @@ pub fn plan(
     WorkaroundStatus::Applied(cache())
 }
 
-/// What [`apply`] changed, so a restarted child can be started without it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AppliedRecord {
-    /// The user's own `ACO_DEBUG`, which [`apply`] left in place; `None` when it set the value.
-    aco_debug: Option<OsString>,
-    /// `MESA_SHADER_CACHE_DIR` before [`apply`] replaced it.
-    cache_dir: Option<OsString>,
-    /// `MESA_SHADER_CACHE_DISABLE` before [`apply`] set it.
-    cache_disable: Option<OsString>,
+/// The three Mesa variables in the child's intended environment before the workaround.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriverEnvironment {
+    /// The original `ACO_DEBUG` value.
+    pub aco_debug: Option<OsString>,
+    /// The original `MESA_SHADER_CACHE_DIR` value.
+    pub cache_dir: Option<OsString>,
+    /// The original `MESA_SHADER_CACHE_DISABLE` value.
+    pub cache_disable: Option<OsString>,
 }
 
-static APPLIED: OnceLock<AppliedRecord> = OnceLock::new();
-
-/// The start-up step: carries out the decision of [`plan`].
-///
-/// Reads the environment, creates the cache folder and sets the variables. Returns what
-/// happened; log it with [`WorkaroundStatus::log_line`] once a log subscriber exists.
-///
-/// `cache_root` is the app's own cache folder (`<platform cache>/pleochroma-cut`).
-///
-/// Call it exactly once, first thing in `main`, before any thread starts and before wgpu or
-/// Vulkan is touched: Mesa reads the variables when the Vulkan device is created, and
-/// changing the environment is only sound while the process is single-threaded.
-#[must_use]
-pub fn apply(requested: bool, cache_root: Option<&Path>) -> WorkaroundStatus {
-    let user = std::env::var_os(ACO_DEBUG_ENV);
-    let mut status = plan(
-        requested,
-        cfg!(target_os = "linux"),
-        user.as_deref(),
-        cache_root,
-    );
-    // A value the user set stays as it is; only the cache moves.
-    let own_value = matches!(status, WorkaroundStatus::UserAcoDebug(..));
-    let moved_cache = match &mut status {
-        WorkaroundStatus::Applied(cache) | WorkaroundStatus::UserAcoDebug(_, Some(cache)) => {
-            Some(cache)
-        }
-        _ => None,
-    };
-    if let Some(cache) = moved_cache {
-        // A folder that cannot be made falls back to no cache at all: correctness first.
-        if let ShaderCache::Folder(dir) = cache
-            && let Err(error) = std::fs::create_dir_all(&*dir)
-        {
-            eprintln!(
-                "pleochroma: could not create the Mesa shader cache folder {}: {error}; \
-                 the Mesa shader cache is switched off instead",
-                dir.display()
-            );
-            *cache = ShaderCache::Disabled;
-        }
-        let record = AppliedRecord {
-            aco_debug: if own_value { user } else { None },
+impl DriverEnvironment {
+    /// Reads the current process's values for a child that would inherit them.
+    #[must_use]
+    pub fn inherited() -> Self {
+        Self {
+            aco_debug: std::env::var_os(ACO_DEBUG_ENV),
             cache_dir: std::env::var_os(SHADER_CACHE_DIR_ENV),
             cache_disable: std::env::var_os(SHADER_CACHE_DISABLE_ENV),
-        };
-        // SAFETY: `apply` runs first thing in `main`, before any thread, window or subscriber
-        // exists, so nothing else reads or writes the process environment meanwhile.
-        unsafe {
-            if !own_value {
-                std::env::set_var(ACO_DEBUG_ENV, RADV_ACO_DEBUG);
-            }
-            match cache {
-                ShaderCache::Folder(dir) => std::env::set_var(SHADER_CACHE_DIR_ENV, &*dir),
-                ShaderCache::Disabled => std::env::set_var(SHADER_CACHE_DISABLE_ENV, "true"),
-            }
         }
-        let _ = APPLIED.set(record);
     }
-    status
 }
 
-/// The environment edits a restarted child process needs to start from the user's own
-/// environment again.
+/// A proposed workaround computed from the intended environment and cache root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkaroundPlan {
+    original: DriverEnvironment,
+    status: WorkaroundStatus,
+}
+
+/// Plans edits relative to the child's intended environment. This only uses its inputs.
 ///
-/// `(variable, value)` pairs where `None` means "remove it". Empty when [`apply`] changed
-/// nothing; a user-set `ACO_DEBUG` comes back as the user set it. Without these edits a child
-/// of a run with the workaround would take the inherited `ACO_DEBUG` for the user's own.
+/// ```no_run
+/// use pleochroma::renderer::gpu_driver::{DriverEnvironment, plan_environment};
+/// use std::{path::Path, process::Command};
+///
+/// let environment = DriverEnvironment::inherited();
+/// let prepared = plan_environment(
+///     true,
+///     cfg!(target_os = "linux"),
+///     &environment,
+///     Some(Path::new("/path/to/app/cache")),)
+/// .prepare();
+/// let mut renderer = Command::new("renderer");
+/// prepared.configure_child(&mut renderer);
+/// let _status = renderer.status()?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[must_use]
-pub fn restart_env_edits() -> Vec<(&'static str, Option<OsString>)> {
-    APPLIED.get().map_or_else(Vec::new, |record| {
-        vec![
-            (ACO_DEBUG_ENV, record.aco_debug.clone()),
-            (SHADER_CACHE_DIR_ENV, record.cache_dir.clone()),
-            (SHADER_CACHE_DISABLE_ENV, record.cache_disable.clone()),
-        ]
+pub fn plan_environment(
+    requested: bool,
+    linux: bool,
+    original: &DriverEnvironment,
+    cache_root: Option<&Path>,
+) -> WorkaroundPlan {
+    WorkaroundPlan {
+        status: plan(requested, linux, original.aco_debug.as_deref(), cache_root),
+        original: original.clone(),
+    }
+}
+
+/// A variable and the value a child should receive. `None` removes the variable.
+pub type EnvironmentEdit = (&'static str, Option<OsString>);
+
+/// The environment changes for starting a renderer and undoing them on restart.
+#[derive(Debug)]
+pub struct PreparedWorkaround {
+    original: DriverEnvironment,
+    additions: Vec<(&'static str, OsString)>,
+    restart: Vec<EnvironmentEdit>,
+    status: WorkaroundStatus,
+}
+
+impl WorkaroundPlan {
+    /// Prepares the isolated cache, then computes the edits from the actual cache outcome.
+    /// When cache creation fails, the edits disable Mesa's cache to avoid stale shaders.
+    #[must_use]
+    pub fn prepare(mut self) -> PreparedWorkaround {
+        let mut additions = Vec::new();
+        let mut restart = Vec::new();
+        if matches!(self.status, WorkaroundStatus::Applied(_)) {
+            additions.push((ACO_DEBUG_ENV, OsString::from(RADV_ACO_DEBUG)));
+            restart.push((ACO_DEBUG_ENV, self.original.aco_debug.clone()));
+        }
+        let cache = match &mut self.status {
+            WorkaroundStatus::Applied(cache) | WorkaroundStatus::UserAcoDebug(_, Some(cache)) => {
+                Some(cache)
+            }
+            _ => None,
+        };
+        if let Some(cache) = cache {
+            if let ShaderCache::Folder(dir) = cache {
+                // A child can start in a different working directory.
+                let folder = std::path::absolute(&*dir).and_then(|path| {
+                    std::fs::create_dir_all(&path)?;
+                    Ok(path)
+                });
+                match folder {
+                    Ok(path) => *dir = path,
+                    Err(error) => {
+                        eprintln!(
+                            "pleochroma: could not create the Mesa shader cache folder {} ({error}). \
+                             The Mesa shader cache is switched off instead.",
+                            dir.display()
+                        );
+                        *cache = ShaderCache::Disabled;
+                    }
+                }
+            }
+            match cache {
+                ShaderCache::Folder(dir) => {
+                    additions.push((SHADER_CACHE_DIR_ENV, dir.as_os_str().to_owned()));
+                    restart.push((SHADER_CACHE_DIR_ENV, self.original.cache_dir.clone()));
+                }
+                ShaderCache::Disabled => {
+                    additions.push((SHADER_CACHE_DISABLE_ENV, OsString::from("true")));
+                    restart.push((
+                        SHADER_CACHE_DISABLE_ENV,
+                        self.original.cache_disable.clone(),
+                    ));
+                }
+            }
+        }
+        PreparedWorkaround {
+            original: self.original,
+            additions,
+            restart,
+            status: self.status,
+        }
+    }
+}
+
+impl PreparedWorkaround {
+    /// The outcome the prepared edits give a child when it starts with those edits.
+    #[must_use]
+    pub const fn status(&self) -> &WorkaroundStatus {
+        &self.status
+    }
+
+    /// Variables to set in a child that already has the intended starting environment.
+    #[must_use]
+    pub fn env_edits(&self) -> &[(&'static str, OsString)] {
+        &self.additions
+    }
+
+    /// The edits needed to undo the overrides in a command that would inherit them.
+    #[must_use]
+    pub fn restart_env_edits(&self) -> &[EnvironmentEdit] {
+        &self.restart
+    }
+
+    /// Sets the three Mesa variables on a child command using the intended starting environment
+    /// and the prepared overrides. Other command variables are left alone.
+    pub fn configure_child(&self, command: &mut Command) {
+        for (key, original) in [
+            (ACO_DEBUG_ENV, &self.original.aco_debug),
+            (SHADER_CACHE_DIR_ENV, &self.original.cache_dir),
+            (SHADER_CACHE_DISABLE_ENV, &self.original.cache_disable),
+        ] {
+            if let Some(value) = original {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        command.envs(self.additions.iter().map(|(key, value)| (*key, value)));
+    }
+}
+
+#[derive(Default)]
+struct StartupApplication {
+    restoration: OnceLock<Vec<EnvironmentEdit>>,
+    status: OnceLock<WorkaroundStatus>,
+}
+
+impl StartupApplication {
+    fn completed(&self) -> Option<WorkaroundStatus> {
+        let status = self.status.get().cloned();
+        assert!(
+            status.is_some() || self.restoration.get().is_none(),
+            "a previous RADV startup application did not finish"
+        );
+        status
+    }
+
+    fn install(
+        &self,
+        prepared: PreparedWorkaround,
+        mut set: impl FnMut(&'static str, &OsStr),
+    ) -> WorkaroundStatus {
+        if let Some(status) = self.completed() {
+            return status;
+        }
+        if prepared.additions.is_empty() {
+            return prepared.status;
+        }
+        // Claim the startup operation and retain its original environment before the first write.
+        // The claim survives an interrupted installation, so partial changes cannot be retried.
+        assert!(
+            self.restoration.set(prepared.restart).is_ok(),
+            "another RADV startup application owns the environment"
+        );
+        for (key, value) in &prepared.additions {
+            set(key, value);
+        }
+        self.status.get_or_init(|| prepared.status).clone()
+    }
+}
+
+static STARTUP: StartupApplication = StartupApplication {
+    restoration: OnceLock::new(),
+    status: OnceLock::new(),
+};
+
+/// Applies the workaround to the current process at startup.
+///
+/// After the first call that changes variables, later calls return its outcome. When startup
+/// was interrupted after claiming the environment, later calls panic. Use [`plan_environment`]
+/// and [`PreparedWorkaround::configure_child`] to configure a separate renderer safely.
+///
+/// # Safety
+///
+/// The caller must guarantee exclusive process-wide access to the environment for the entire
+/// call, including against reads and writes in native code on any other thread. A Linux
+/// application can call this during single-threaded startup. A library lock cannot provide
+/// this guarantee. Call before initializing Vulkan or wgpu so Mesa reads the new values.
+///
+/// ```compile_fail,E0133
+/// use pleochroma::renderer::gpu_driver::apply;
+///
+/// let _status = apply(true, None);
+/// ```
+///
+/// ```
+/// use pleochroma::renderer::gpu_driver::{WorkaroundStatus, apply};
+/// use std::path::Path;
+///
+/// let _startup: unsafe fn(bool, Option<&Path>) -> WorkaroundStatus = apply;
+/// ```
+#[must_use]
+pub unsafe fn apply(requested: bool, cache_root: Option<&Path>) -> WorkaroundStatus {
+    if let Some(status) = STARTUP.completed() {
+        return status;
+    }
+    let prepared = plan_environment(
+        requested,
+        cfg!(target_os = "linux"),
+        &DriverEnvironment::inherited(),
+        cache_root,
+    )
+    .prepare();
+    STARTUP.install(prepared, |key, value| {
+        // SAFETY: the caller guarantees exclusive process-wide environment access.
+        unsafe { std::env::set_var(key, value) };
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn identity(name: &str, driver: &str, info: &str) -> GpuDriverIdentity {
-        GpuDriverIdentity {
-            name: name.to_owned(),
-            driver: driver.to_owned(),
-            driver_info: info.to_owned(),
-        }
-    }
-
-    #[test]
-    fn radv_is_recognised_by_driver_name_or_device_name() {
-        assert!(
-            identity(
-                "AMD Radeon 780M Graphics (RADV PHOENIX)",
-                "radv",
-                "Mesa 26.2.5"
-            )
-            .is_radv()
-        );
-        assert!(identity("anything", "RADV", "").is_radv(), "any case");
-        assert!(identity("AMD Radeon (RADV GFX1103_R1)", "", "").is_radv());
-        assert!(!identity("NVIDIA GeForce RTX 4090", "NVIDIA", "550.54").is_radv());
-        assert!(!identity("AMD Radeon RX 7900", "AMD proprietary driver", "2.0.300").is_radv());
-        assert!(
-            !identity(
-                "Intel(R) Graphics (ADL GT2)",
-                "Intel open-source Mesa driver",
-                "Mesa 26.2.5"
-            )
-            .is_radv()
-        );
-        assert!(!identity("", "", "").is_radv());
-    }
-
-    #[test]
-    fn the_version_text_loses_a_trailing_git_note() {
-        let radv = |info: &str| identity("x (RADV Y)", "radv", info);
-        assert_eq!(radv("Mesa 26.2.5").version_label(), "Mesa 26.2.5");
-        assert_eq!(
-            radv("Mesa 26.2.5 (git-1a2b3c)").version_label(),
-            "Mesa 26.2.5"
-        );
-        assert_eq!(radv("  Mesa 26.2.5  ").version_label(), "Mesa 26.2.5");
-        assert_eq!(radv("").version_label(), "");
-        assert_eq!(radv("Mesa 26.2.5").describe(), "Mesa 26.2.5 (RADV)");
-        assert_eq!(radv("").describe(), "Mesa RADV (version unknown)");
-    }
-
-    #[test]
-    fn the_workaround_value_is_one_constant_everything_follows() {
-        assert!(shader_cache_folder().ends_with(RADV_ACO_DEBUG));
-        assert!(pipeline_cache_folder(true).ends_with(RADV_ACO_DEBUG));
-        assert_eq!(pipeline_cache_folder(false), "pipeline_cache");
-        assert_ne!(pipeline_cache_folder(true), pipeline_cache_folder(false));
-    }
-
-    #[test]
-    fn only_an_amd_gpu_on_the_amdgpu_kernel_driver_counts() {
-        assert!(amdgpu_among([("0x1002\n", Some("amdgpu"))]));
-        assert!(amdgpu_among([
-            ("0x10de\n", Some("nvidia")),
-            ("0x1002\n", Some("amdgpu"))
-        ]));
-        assert!(!amdgpu_among([("0x10de\n", Some("nvidia"))]));
-        assert!(!amdgpu_among([("0x8086\n", Some("i915"))]));
-        // The `radeon` kernel driver, or no driver bound: RADV does not run there.
-        assert!(!amdgpu_among([("0x1002\n", Some("radeon"))]));
-        assert!(!amdgpu_among([("0x1002\n", None)]));
-        assert!(!amdgpu_among(std::iter::empty()));
-    }
-
-    #[test]
-    fn aco_debug_options_are_found_among_separators() {
-        assert!(aco_debug_has("nosched", "nosched"));
-        assert!(aco_debug_has("validateir,nosched", "nosched"));
-        assert!(aco_debug_has("validateir nosched", "nosched"));
-        assert!(aco_debug_has("a:nosched;b", "nosched"));
-        assert!(!aco_debug_has("noschedx", "nosched"));
-        assert!(!aco_debug_has("noopt", "nosched"));
-        assert!(!aco_debug_has("", "nosched"));
-    }
-
-    #[test]
-    fn nothing_is_done_unless_requested_on_linux() {
-        let root = Path::new("/home/u/.cache/pleochroma-cut");
-        assert_eq!(
-            plan(false, true, None, Some(root)),
-            WorkaroundStatus::NotRequested
-        );
-        assert_eq!(
-            plan(true, false, None, Some(root)),
-            WorkaroundStatus::UnsupportedPlatform
-        );
-    }
-
-    #[test]
-    fn a_requested_workaround_sets_the_constant_and_a_cache_folder_of_its_own() {
-        let root = Path::new("/home/u/.cache/pleochroma-cut");
-        let status = plan(true, true, None, Some(root));
-        assert_eq!(
-            status,
-            WorkaroundStatus::Applied(ShaderCache::Folder(root.join(shader_cache_folder())))
-        );
-        assert!(status.is_active());
-        // An empty ACO_DEBUG is not the user's own.
-        assert_eq!(plan(true, true, Some(OsStr::new("")), Some(root)), status);
-        assert!(status.log_line().contains("nosched"));
-    }
-
-    #[test]
-    fn without_a_cache_root_the_mesa_cache_is_switched_off() {
-        let status = plan(true, true, None, None);
-        assert_eq!(status, WorkaroundStatus::Applied(ShaderCache::Disabled));
-        assert!(status.is_active());
-        assert!(status.log_line().contains("cache disabled"));
-    }
-
-    #[test]
-    fn a_value_the_user_set_is_respected_and_nothing_else_is_touched() {
-        let root = Path::new("/home/u/.cache/pleochroma-cut");
-        let status = plan(true, true, Some(OsStr::new("noopt")), Some(root));
-        assert_eq!(
-            status,
-            WorkaroundStatus::UserAcoDebug("noopt".to_owned(), None)
-        );
-        assert!(!status.is_active(), "noopt is not the workaround");
-        assert!(status.log_line().contains("left alone"));
-    }
-
-    #[test]
-    fn a_user_value_naming_the_workaround_gets_the_cache_folder_of_its_own() {
-        let root = Path::new("/home/u/.cache/pleochroma-cut");
-        for value in ["nosched", "validateir,nosched"] {
-            let own = plan(true, true, Some(OsStr::new(value)), Some(root));
-            assert_eq!(
-                own,
-                WorkaroundStatus::UserAcoDebug(
-                    value.to_owned(),
-                    Some(ShaderCache::Folder(root.join(shader_cache_folder())))
-                )
-            );
-            assert!(own.is_active(), "the user already runs the workaround");
-            assert!(own.log_line().contains(SHADER_CACHE_DIR_ENV));
-        }
-        let without_root = plan(true, true, Some(OsStr::new("nosched")), None);
-        assert_eq!(
-            without_root,
-            WorkaroundStatus::UserAcoDebug("nosched".to_owned(), Some(ShaderCache::Disabled))
-        );
-        assert!(without_root.log_line().contains("cache disabled"));
-        // A value that only looks like the workaround does not move the cache.
-        assert_eq!(
-            plan(true, true, Some(OsStr::new("noschedx")), Some(root)),
-            WorkaroundStatus::UserAcoDebug("noschedx".to_owned(), None)
-        );
-    }
-
-    #[test]
-    fn the_recorded_adapter_is_the_first_one() {
-        // In a `gpu` build another test of this process may already have acquired the real GPU
-        // (and recorded it): whichever record came first must survive a later one.
-        record_adapter("first (RADV X)", "radv", "Mesa 1.0");
-        let first = recorded_adapter().expect("an adapter was recorded").clone();
-        record_adapter("second", "other", "2.0");
-        assert_eq!(recorded_adapter(), Some(&first));
-        assert_ne!(first.name, "second");
-    }
+/// The edits that restore the environment from before [`apply`] in a restarted child.
+/// A value of `None` removes a variable the workaround originally added.
+#[must_use]
+pub fn restart_env_edits() -> Vec<EnvironmentEdit> {
+    STARTUP.restoration.get().cloned().unwrap_or_default()
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod env_tests;
+
+#[cfg(test)]
+mod tests;

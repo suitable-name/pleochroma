@@ -17,6 +17,10 @@ use pleochroma_editor::EditorSession;
 use super::*;
 use crate::{app_state::AppState, platform::Platform, platform_mock::MockPlatform};
 
+mod finish;
+mod printed;
+mod removal;
+
 /// The Crown Main tier: a crown tier with eight indices that most tests edit.
 const CROWN: usize = 5;
 /// The Star tier, cut after the crown mains.
@@ -206,7 +210,14 @@ fn a_slow_last_solve_switches_auto_solve_off_for_a_big_design() {
     set_angle_from_text(&mut state, CROWN, "36").expect("edit");
     assert_eq!(should_auto_solve(&state), None);
     assert!(!should_solve_synchronously(&state));
-    assert!(status_line(&state).text.starts_with("Auto-solve off"));
+    assert_eq!(
+        status_line(&state).text,
+        pleochroma_editor::solve_policy::auto_solve_off_note(
+            Duration::from_secs(3),
+            Duration::from_millis(u64::from(state.settings.auto_solve_budget_ms)),
+        ),
+        "the status line names the slow solve, the budget it passed and the way out"
+    );
 }
 
 #[test]
@@ -455,42 +466,6 @@ fn a_plain_selection_empties_the_group_unless_select_mode_is_on() {
     assert!(state.session.multi_selected.is_empty());
 }
 
-#[test]
-fn the_selection_follows_its_tier_through_remove_undo_and_redo() {
-    let mut state = template_state();
-    let count = state.session.design.tiers.len();
-    select_tier(&mut state, Some(5), false);
-    remove(&mut state, 2, false).expect("remove");
-    assert_eq!(state.session.design.tiers.len(), count - 1);
-    assert_eq!(state.selected_tier, Some(4), "a later tier follows down");
-    undo(&mut state).expect("undo");
-    assert_eq!(state.session.design.tiers.len(), count);
-    assert_eq!(state.selected_tier, Some(5), "and back up");
-    redo(&mut state).expect("redo");
-    assert_eq!(state.selected_tier, Some(4));
-    select_tier(&mut state, Some(2), false);
-    remove(&mut state, 2, false).expect("remove the selected tier");
-    assert_eq!(state.selected_tier, None);
-}
-
-#[test]
-fn undo_and_redo_report_their_hints_and_availability() {
-    let mut state = template_state();
-    assert!(!can_undo(&state) && !can_redo(&state));
-    assert_eq!(undo_hint(&state), "");
-    set_angle_from_text(&mut state, CROWN, "39").expect("edit");
-    assert!(can_undo(&state) && !can_redo(&state));
-    assert_ne!(undo_hint(&state), "");
-    let undone = undo(&mut state).expect("undo");
-    assert!(undone.changed);
-    assert!(undone.notice.expect("notice").starts_with("Undid"));
-    assert!(can_redo(&state));
-    assert_ne!(redo_hint(&state), "");
-    redo(&mut state).expect("redo");
-    let nothing = redo(&mut state).expect("nothing left");
-    assert!(!nothing.changed);
-}
-
 // ---- structure ------------------------------------------------------------------------
 
 #[test]
@@ -631,6 +606,30 @@ fn the_orbit_tools_edit_the_indices() {
     );
 }
 
+/// Completing an orbit whose symmetry order does not divide the gear puts facets between
+/// the teeth, and the outcome's notice says so; a whole orbit carries no notice.
+#[test]
+fn completing_an_orbit_that_misses_the_teeth_says_so() {
+    let mut whole = template_state();
+    set_indices_from_text(&mut whole, CROWN, "0 24").expect("a partial orbit");
+    let done = complete_orbit(&mut whole, CROWN).expect("complete");
+    assert!(done.changed);
+    assert_eq!(done.notice, None, "the template's order divides its gear");
+
+    let mut odd = template_state();
+    set_indices_from_text(&mut odd, CROWN, "0 24").expect("a partial orbit");
+    odd.session.design.meta.symmetry_order = 7;
+    assert!(!odd.session.design.orbit_step_is_whole());
+    let done = complete_orbit(&mut odd, CROWN).expect("complete");
+    assert!(done.changed);
+    assert_eq!(
+        done.notice.as_deref(),
+        odd.session.orbit_step_warning(),
+        "the sentence the session gives for this design"
+    );
+    assert!(done.notice.is_some());
+}
+
 #[test]
 fn adopting_without_imported_meets_says_so() {
     let mut state = template_state();
@@ -745,141 +744,4 @@ fn a_typed_keypad_value_commits_through_the_angle_text() {
     let text = keypad.entry_text().expect("typed");
     set_angle_from_text(&mut state, CROWN, &text).expect("commit");
     assert!((angle(&state, CROWN) - 36.2).abs() < 1e-9);
-}
-
-// ---- finish-only edits keep the solve -------------------------------------------------
-
-fn is_solved_now(state: &AppState) -> bool {
-    state.solve.current_tiers(generation(state)).is_some()
-}
-
-#[test]
-fn a_finish_edit_on_a_solved_design_keeps_it_solved() {
-    let mut state = template_state();
-    solve_now(&mut state);
-    let tier_count = state.solve.last_tiers().expect("solved").len();
-    let before = generation(&state);
-    let revision = state.solve.revision();
-
-    assert_eq!(
-        crate::design_props::set_inclusion_haze(&mut state, 0.5),
-        Ok(true)
-    );
-    assert_ne!(
-        generation(&state),
-        before,
-        "the session still counts the edit"
-    );
-    assert!(is_solved_now(&state));
-    assert_eq!(
-        state
-            .solve
-            .current_tiers(generation(&state))
-            .map(<[_]>::len),
-        Some(tier_count)
-    );
-    assert_ne!(state.solve.revision(), revision, "the panel re-pushes");
-    assert!(state.solve.current_planes(generation(&state)).is_some());
-    assert!(tier_rows(&state).iter().all(|row| !row.is_stale));
-    assert!(matches!(
-        status_line(&state).kind,
-        StatusKind::Solved | StatusKind::Problem
-    ));
-    assert_eq!(should_auto_solve(&state), None, "nothing to solve");
-    assert!(begin_solve(&mut state).is_none());
-
-    // A frosted girdle is a finish too, and a second edit rebases again.
-    assert_eq!(
-        crate::design_props::set_frosted_girdle(&mut state, true),
-        Ok(true)
-    );
-    assert!(is_solved_now(&state));
-}
-
-#[test]
-fn undo_and_redo_of_a_finish_edit_keep_the_solve() {
-    let mut state = template_state();
-    solve_now(&mut state);
-    crate::design_props::set_inclusion_haze(&mut state, 0.5).expect("edit");
-    assert!(is_solved_now(&state));
-
-    undo(&mut state).expect("undo");
-    assert!(is_solved_now(&state), "undoing a haze edit moves no mast");
-    redo(&mut state).expect("redo");
-    assert!(is_solved_now(&state), "redoing it neither");
-    assert!(tier_rows(&state).iter().all(|row| !row.is_stale));
-}
-
-#[test]
-fn a_history_jump_over_finish_steps_keeps_the_solve() {
-    let mut state = template_state();
-    let start = state.session.history_position();
-    solve_now(&mut state);
-    crate::design_props::set_inclusion_haze(&mut state, 0.5).expect("edit");
-    crate::design_props::set_frosted_girdle(&mut state, true).expect("edit");
-    let end = state.session.history_position();
-    assert_eq!(end, start + 2);
-    assert!(is_solved_now(&state));
-
-    crate::history::jump_to(&mut state, start).expect("jump back");
-    assert!(is_solved_now(&state), "two finish steps back");
-    assert!(tier_rows(&state).iter().all(|row| !row.is_stale));
-    crate::history::jump_to(&mut state, end).expect("jump forward");
-    assert!(is_solved_now(&state), "two finish steps forward");
-}
-
-#[test]
-fn a_history_jump_over_a_geometry_step_goes_stale() {
-    let mut state = template_state();
-    let start = state.session.history_position();
-    solve_now(&mut state);
-    set_angle_from_text(&mut state, CROWN, "35").expect("edit");
-    crate::design_props::set_inclusion_haze(&mut state, 0.5).expect("edit");
-    solve_now(&mut state);
-    assert!(is_solved_now(&state));
-
-    crate::history::jump_to(&mut state, start).expect("jump back");
-    assert!(!is_solved_now(&state), "the angle step was crossed");
-    solve_now(&mut state);
-    crate::history::jump_to(&mut state, start + 2).expect("jump forward");
-    assert!(!is_solved_now(&state));
-}
-
-#[test]
-fn a_history_jump_on_a_stale_design_leaves_it_stale() {
-    let mut state = template_state();
-    let start = state.session.history_position();
-    crate::design_props::set_inclusion_haze(&mut state, 0.5).expect("edit");
-    crate::history::jump_to(&mut state, start).expect("jump");
-    assert!(!is_solved_now(&state), "never solved, so nothing to keep");
-}
-
-#[test]
-fn a_finish_edit_on_a_stale_design_leaves_it_stale() {
-    let mut state = template_state();
-    assert!(!is_solved_now(&state), "never solved");
-    crate::design_props::set_inclusion_haze(&mut state, 0.5).expect("edit");
-    assert!(!is_solved_now(&state));
-    assert_eq!(status_line(&state).text, "Not solved since the last edit.");
-
-    solve_now(&mut state);
-    set_angle_from_text(&mut state, CROWN, "35").expect("edit");
-    assert!(!is_solved_now(&state));
-    crate::design_props::set_inclusion_haze(&mut state, 0.25).expect("edit");
-    assert!(!is_solved_now(&state), "a stale solve is not revived");
-    assert!(tier_rows(&state).iter().all(|row| row.is_stale));
-}
-
-#[test]
-fn a_geometry_edit_still_goes_stale_and_so_does_its_undo() {
-    let mut state = template_state();
-    solve_now(&mut state);
-    set_angle_from_text(&mut state, CROWN, "35").expect("edit");
-    assert!(!is_solved_now(&state));
-    solve_now(&mut state);
-    undo(&mut state).expect("undo");
-    assert!(!is_solved_now(&state), "undoing an angle moves a mast");
-    solve_now(&mut state);
-    redo(&mut state).expect("redo");
-    assert!(!is_solved_now(&state));
 }

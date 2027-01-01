@@ -9,129 +9,123 @@
 //! once, and the scan runs once: its fingerprint function looks a design's own frosting, axis
 //! and effects up by the entry id.
 
-use crate::bridge::preview_render::{AxisKey, EffectsKey, frosting_hash, zones_hash};
+use super::{ScanDb, stored_materials::StoredMaterials};
+use crate::bridge::preview_render::{
+    AxisKey, EffectsKey, frosting_hash, untraceable_text, unusable_geometry_text,
+};
 use pleochroma::optics::raytracer::surface::FacetingMachine;
-use pleochroma_vault::{db::sqlite::Database, model::preview::PreviewMaterialState};
-use std::collections::BTreeMap;
+use pleochroma_vault::{
+    db::sqlite::Database,
+    model::{material_match::usable_index, preview::PreviewMaterialState},
+};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// The [`frosting_hash`] of `entry_id`'s stored frosting; `0` for a polished design and for
-/// a failed read.
-#[must_use]
-pub fn stored_frosting_hash(db: &Database, entry_id: i64) -> u64 {
-    frosting_hash(&db.diagram_frosting(entry_id).unwrap_or_default())
+mod inputs;
+#[cfg(test)]
+pub mod test_faults;
+
+pub use inputs::{
+    RefusedInputs, RenderInputs, checked_curve_inputs, checked_inputs, curve_inputs_digest_with,
+    render_inputs_digest_with, stored_material, unread_frosting,
+};
+#[cfg(test)]
+pub use inputs::{CurveInputs, stored_frosting_hash};
+
+
+/// What a scan could not read, a sentence each. A scan that has one lists nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Unread {
+    sentences: Vec<String>,
 }
 
-/// The [`EffectsKey`] of the effects that `entry_id` states in the library.
-///
-/// The effects are the surface finish, abraded edge, inclusions and play-of-color
-/// ([`EffectsKey::of_stored`] and [`EffectsKey::with_stored_inclusions`], with the user's
-/// faceting machine); [`EffectsKey::NONE`] for a design that states none and for a failed read.
-#[must_use]
-pub fn stored_effects_key(db: &Database, entry_id: i64) -> EffectsKey {
-    let surfaces = db
-        .diagram_surface_finish(entry_id)
-        .map_or(EffectsKey::NONE, |finish| {
-            EffectsKey::of_stored(&finish, &crate::settings::model::current_faceting_machine())
-        });
-    surfaces.with_stored_inclusions(
-        db.diagram_inclusion_effects(entry_id)
-            .unwrap_or_default()
-            .as_deref(),
-    )
-}
+impl Unread {
+    /// One sentence about something that could not be read.
+    #[must_use]
+    pub fn of(sentence: &str) -> Self {
+        Self {
+            sentences: vec![sentence.to_owned()],
+        }
+    }
 
-/// The [`zones_hash`] of the stored zones (`material_zoning.zoned_json`, the raw stored
-/// text) of custom material `name`; `0` for no name, no zones or a failed read.
-#[must_use]
-pub fn stored_zones_hash(db: &Database, name: Option<&str>) -> u64 {
-    name.and_then(|name| db.load_material_zoning(name).ok().flatten())
-        .map_or(0, |row| zones_hash(&row.zoned_json))
-}
-
-/// [`stored_zones_hash`] of every material that has zones, read once, keyed by lower-cased
-/// name: what a staleness scan consults per row instead of one query each.
-#[must_use]
-pub fn zones_hash_table(db: &Database) -> BTreeMap<String, u64> {
-    db.all_material_zonings()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|row| {
-            (
-                row.material_name.to_lowercase(),
-                zones_hash(&row.zoned_json),
-            )
+    /// The value of a table that was read; for one that was not, its default and a noted
+    /// sentence.
+    pub fn take<T: Default>(&mut self, table: Result<T, String>) -> T {
+        table.unwrap_or_else(|error| {
+            tracing::warn!("{error}");
+            self.sentences.push(error);
+            T::default()
         })
-        .collect()
+    }
+
+    /// # Errors
+    ///
+    /// Everything noted, when anything was.
+    pub fn check(self) -> Result<(), Self> {
+        if self.sentences.is_empty() {
+            Ok(())
+        } else {
+            Err(self)
+        }
+    }
+
+    /// The line a batch shows for a scan of `what` that could not read everything.
+    #[must_use]
+    pub fn summary_line(&self, what: &str) -> String {
+        format!(
+            "The library scan for {what} could not read everything and listed nothing: {}.",
+            self.sentences.join("; ")
+        )
+    }
 }
 
-/// A [`zones_hash_table`] entry for `name`; `0` for no name or no zones.
-#[must_use]
-pub fn zones_hash_in(table: &BTreeMap<String, u64>, name: Option<&str>) -> u64 {
-    name.and_then(|name| table.get(&name.to_lowercase()))
-        .copied()
-        .unwrap_or(0)
-}
-
-/// The default crystal axis of every custom material that stores one, keyed by lower-cased name.
+/// Runs `scan` against the library `db` reaches.
 ///
-/// A staleness scan and a save consult it, as they consult [`zones_hash_table`]. A material
-/// without a stored axis (both angles) is not listed.
-#[must_use]
-pub fn axis_key_table(db: &Database) -> BTreeMap<String, AxisKey> {
-    db.get_custom_materials()
-        .unwrap_or_default()
+/// # Errors
+///
+/// What `scan` could not read, or that the library could not be opened.
+pub(in crate::gui) fn read_or_say<T>(
+    db: &ScanDb,
+    scan: impl FnOnce(&Database) -> Result<T, Unread>,
+) -> Result<T, Unread> {
+    db.read(scan)
+        .unwrap_or_else(|| Err(Unread::of("the library could not be read")))
+}
+
+/// The designs a scan leaves alone: those marked as having nothing to be traced in, while
+/// their material and index are unchanged, and those whose geometry this build cannot draw.
+///
+/// # Errors
+///
+/// The marks cannot be read (a sentence for the scan's summary).
+pub fn still_skipped(db: &Database, materials: &StoredMaterials) -> Result<BTreeSet<i64>, String> {
+    let failed = |e: anyhow::Error| format!("the skipped designs could not be read: {e}");
+    let mut skipped: BTreeSet<i64> = db
+        .unresolved_preview_materials()
+        .map_err(failed)?
         .into_iter()
-        .filter_map(|row| {
-            let key = AxisKey::from_stored(
-                row.c_axis_tilt_deg,
-                row.c_axis_azimuth_deg,
-                row.c_axis_second_azimuth_deg,
-            )?;
-            Some((row.name.to_lowercase(), key))
+        .filter(|row| {
+            let name = row.name.as_deref();
+            let text = untraceable_text(
+                name,
+                materials.stamp(name),
+                usable_index(row.refractive_index.as_deref()),
+            );
+            row.fingerprint.as_deref() == Some(text.as_str())
         })
-        .collect()
+        .map(|row| row.entry_id)
+        .collect();
+    skipped.extend(
+        db.entries_with_preview_fingerprint(&unusable_geometry_text())
+            .map_err(failed)?,
+    );
+    Ok(skipped)
 }
 
-/// An [`axis_key_table`] entry for `name`; `None` for no name or no stored axis.
-#[must_use]
-pub fn axis_key_in(table: &BTreeMap<String, AxisKey>, name: Option<&str>) -> Option<AxisKey> {
-    name.and_then(|name| table.get(&name.to_lowercase()))
-        .copied()
-}
-
-/// The stored default axis of custom material `name`, read for one save.
-#[must_use]
-pub fn stored_axis_key(db: &Database, name: Option<&str>) -> Option<AxisKey> {
-    let name = name?;
-    axis_key_in(&axis_key_table(db), Some(name))
-}
-
-/// The crystal axis design `entry_id`'s own file sets (`Database::preview_axis`); `None` when
-/// its override is off, for a design that never set one, and for a failed read.
-#[must_use]
-pub fn stored_design_axis_key(db: &Database, entry_id: i64) -> Option<AxisKey> {
-    db.preview_axis(entry_id)
-        .unwrap_or_default()
-        .map(AxisKey::from_preview)
-}
-
-/// The crystal axis a design is drawn with, as its fingerprint names it: the design's own
-/// axis when its file turns the override on, else the stored default of the custom material
-/// `material_name` ([`stored_axis_key`]); `None` for the material's built-in axis. The
-/// writers (previews, tilt curves) use this, and the scans rebuild the same text from the
-/// same two rows (`outdated_ids` for the design's, [`axis_key_table`] for the material's).
-#[must_use]
-pub fn effective_axis_key(
-    db: &Database,
-    entry_id: i64,
-    material_name: Option<&str>,
-) -> Option<AxisKey> {
-    stored_design_axis_key(db, entry_id).or_else(|| stored_axis_key(db, material_name))
-}
 
 /// The row state a scan cannot read per row from the persisted material state: a design's
-/// frosting hash, its own crystal axis and the key of its stored surface finish.
-type DesignState = (u64, Option<AxisKey>, EffectsKey);
+/// frosting hash, its own crystal axis, the key of its stored surface finish and the hash of the
+/// material overrides its own file states (`None` while the library does not know it yet).
+type DesignState = (u64, Option<AxisKey>, EffectsKey, Option<u64>);
 
 /// The entry ids whose stored picture is outdated, with frosting and the design's own
 /// crystal axis taken into account.
@@ -141,7 +135,8 @@ type DesignState = (u64, Option<AxisKey>, EffectsKey);
 /// `entry_ids_missing_tilt_curves_with`); `fingerprint` builds a row's current fingerprint from
 /// its persisted material state, the [`frosting_hash`] of its design (`0` for none) and the
 /// crystal axis the design's own file sets (`None` for none; the caller falls back to the
-/// material's stored default). A scan that fails lists nothing, as the scans did before.
+/// material's stored default).
+#[cfg(test)]
 pub fn outdated_ids(
     db: &Database,
     fingerprint: impl Fn(&PreviewMaterialState, u64, Option<AxisKey>) -> String,
@@ -149,71 +144,114 @@ pub fn outdated_ids(
 ) -> Vec<i64> {
     outdated_ids_with_effects(
         db,
+        StoredMaterials::empty(),
+        Unread::default(),
         None,
-        |state, frosting, axis, _effects| fingerprint(state, frosting, axis),
+        |state, frosting, axis, _effects, _override| fingerprint(state, frosting, axis),
         query,
     )
+    .expect("the library reads")
 }
 
-/// [`outdated_ids`] for a picture whose fingerprint also names the stored render physics.
+/// `outdated_ids` for a picture whose fingerprint also names the stored render physics.
 ///
 /// That is the render physics a design states in the library (`machine` is `Some`): the surface
 /// finish and abraded edge the vault keeps in its side tables ([`EffectsKey::of_stored`], with
 /// the user's faceting machine). `fingerprint` receives that key as its fourth argument; a design
 /// that states none gets [`EffectsKey::NONE`], which adds nothing to the fingerprint text. With
 /// `machine` `None` no effects are read and the key is always `NONE`.
+///
+/// The fifth argument is the hash of the material overrides the design's own file states
+/// (`Database::material_override_hash`), read with the effects; `None` while the library does not
+/// know it (an old row no render has settled yet), which the caller must list as outdated. It is
+/// read whatever `machine` is.
+///
+/// `unread` holds what the caller could not read before (the materials).
+///
+/// # Errors
+///
+/// `Ok` only when everything was read; `Err` names every table that could not be, and the
+/// query did not run then.
 pub fn outdated_ids_with_effects(
     db: &Database,
+    materials: &StoredMaterials,
+    mut unread: Unread,
     machine: Option<&FacetingMachine>,
-    fingerprint: impl Fn(&PreviewMaterialState, u64, Option<AxisKey>, EffectsKey) -> String,
+    fingerprint: impl Fn(&PreviewMaterialState, u64, Option<AxisKey>, EffectsKey, Option<u64>) -> String,
     query: impl Fn(&Database, &dyn Fn(i64, &PreviewMaterialState) -> String) -> anyhow::Result<Vec<i64>>,
-) -> Vec<i64> {
+) -> Result<Vec<i64>, Unread> {
     // One query each for every frosted design and every design with an axis of its own, read
-    // before the scan; a failed read lists nothing. The scan then runs once, and the fingerprint
-    // function it is given looks the design's state up by the entry id.
+    // before the scan. All tables are tried before the scan gives up. The scan then runs once,
+    // and the fingerprint function it is given looks the design's state up by the entry id.
     let mut special: BTreeMap<i64, DesignState> = BTreeMap::new();
-    for (entry_id, rows) in db.all_diagram_frosting().unwrap_or_default() {
+    let frosting = db
+        .all_diagram_frosting()
+        .map_err(|e| format!("the frosting could not be read: {e}"));
+    for (entry_id, rows) in unread.take(frosting) {
         let hash = frosting_hash(&rows);
         if hash != 0 {
             special.entry(entry_id).or_default().0 = hash;
         }
     }
-    for (entry_id, axis) in db.all_preview_axes().unwrap_or_default() {
+    let axes = db
+        .all_preview_axes()
+        .map_err(|e| format!("the crystal axes could not be read: {e}"));
+    for (entry_id, axis) in unread.take(axes) {
         special.entry(entry_id).or_default().1 = Some(AxisKey::from_preview(axis));
     }
     if let Some(machine) = machine {
-        for (entry_id, finish) in db.all_diagram_surface_finish().unwrap_or_default() {
+        let finishes = db
+            .all_diagram_surface_finish()
+            .map_err(|e| format!("the surface finishes could not be read: {e}"));
+        for (entry_id, finish) in unread.take(finishes) {
             let key = EffectsKey::of_stored(&finish, machine);
             if key != EffectsKey::NONE {
                 special.entry(entry_id).or_default().2 = key;
             }
         }
         // ... and the inclusion and play-of-color choice the design file states.
-        for (entry_id, text) in db.all_diagram_inclusion_effects().unwrap_or_default() {
+        let inclusions = db
+            .all_diagram_inclusion_effects()
+            .map_err(|e| format!("the inclusion effects could not be read: {e}"));
+        for (entry_id, text) in unread.take(inclusions) {
             let slot = &mut special.entry(entry_id).or_default().2;
             *slot = slot.with_stored_inclusions(Some(&text));
         }
     }
-    query(db, &|entry_id, state| {
-        let (hash, axis, effects) = special.get(&entry_id).copied().unwrap_or_default();
-        fingerprint(state, hash, axis, effects)
+    // The overrides the design's own file states (a design absent here is unknown), read for
+    // every scan: the preview and the tilt key both name them.
+    let overrides = db
+        .all_material_override_hashes()
+        .map_err(|e| format!("the material overrides could not be read: {e}"));
+    for (entry_id, hash) in unread.take(overrides) {
+        special.entry(entry_id).or_default().3 = Some(hash);
+    }
+    let skipped = unread.take(still_skipped(db, materials));
+    unread.check()?;
+    let mut found = query(db, &|entry_id, state| {
+        let (hash, crystal_axis, effects, design_override) =
+            special.get(&entry_id).copied().unwrap_or_default();
+        fingerprint(state, hash, crystal_axis, effects, design_override)
     })
-    .unwrap_or_default()
+    .map_err(|e| Unread::of(&format!("the stored results could not be listed: {e}")))?;
+    found.retain(|entry_id| !skipped.contains(entry_id));
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::bridge::preview_render::{CacheKind, FingerprintMaterial, cache_fingerprint};
     use pleochroma_vault::model::{entry::FacetingDiagramEntry, frosting::StoredTierFrosting};
 
-    const PREVIEW: CacheKind = CacheKind::Preview {
+    pub(super) const PREVIEW: CacheKind = CacheKind::Preview {
         size: 160,
         spp: 4,
         max_bounces: 12,
     };
 
-    fn entry(db: &Database, name: &str) -> i64 {
+    pub(super) fn entry(db: &Database, name: &str) -> i64 {
         db.save_diagram_entry(
             &FacetingDiagramEntry {
                 title: name.to_string(),
@@ -226,7 +264,7 @@ mod tests {
     }
 
     /// Stores a preview pair for `entry_id` under the fingerprint of a design with `frosting`.
-    fn store_preview(db: &Database, entry_id: i64, frosting: u64) {
+    pub(super) fn store_preview(db: &Database, entry_id: i64, frosting: u64) {
         let state = PreviewMaterialState::default();
         let fingerprint = cache_fingerprint(
             PREVIEW,
@@ -276,7 +314,7 @@ mod tests {
         let rows = [StoredTierFrosting::whole(1)];
         db.set_diagram_frosting(frosted, &rows)
             .expect("frosting stores");
-        let hash = stored_frosting_hash(&db, frosted);
+        let hash = stored_frosting_hash(&db, frosted).expect("the frosting reads");
         assert_ne!(hash, 0);
         assert_eq!(
             scan(&db),
@@ -359,12 +397,12 @@ mod tests {
             "the picture drawn without the axis is outdated"
         );
         assert_eq!(
-            effective_axis_key(&db, oriented, None),
+            db.preview_axis(oriented).expect("design axis reads").map(AxisKey::from_preview),
             Some(AxisKey::from_preview(axis))
         );
-        assert_eq!(effective_axis_key(&db, plain, None), None);
+        assert_eq!(db.preview_axis(plain).expect("plain axis reads"), None);
 
-        store_preview_with_axis(&db, oriented, effective_axis_key(&db, oriented, None));
+        store_preview_with_axis(&db, oriented, Some(AxisKey::from_preview(axis)));
         assert_eq!(scan(&db), Vec::<i64>::new(), "stored under its own axis");
 
         db.set_preview_axis(
@@ -387,52 +425,155 @@ mod tests {
         assert_eq!(scan(&db), Vec::<i64>::new());
     }
 
-    /// The default axes of the custom materials that store one are read by name, case
-    /// ignored; a material with only one of the two angles, or none, is not listed.
+
+    /// A side table the scan cannot read is an error with a summary
+    /// line for the batch dialog, not an empty table that reads as "everything is current"; a
+    /// scan that read everything has no line.
     #[test]
-    fn the_axis_table_lists_only_materials_with_a_stored_default_axis() {
-        use pleochroma_vault::db::sqlite::CustomMaterialParams;
+    fn an_unreadable_side_table_is_a_scan_error_with_a_summary_line() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let path = dir.path().join("vault.sqlite");
+        let db = Database::new(Some(path.to_str().expect("a UTF-8 path"))).expect("opens");
+        assert_eq!(Unread::default().check(), Ok(()));
+        let mut readable = Unread::default();
+        assert_eq!(
+            readable.take(StoredMaterials::read_from(&db).map_err(|e| format!("{e:#}"))).materials(),
+            [] as [pleochroma::optics::materials::GemMaterial; 0]
+        );
+        assert_eq!(readable.check(), Ok(()));
+
+        rusqlite::Connection::open(&path)
+            .expect("a second connection opens")
+            // A missing table reads as empty (`tolerate_missing_table`), so the table is
+            // replaced by one the listing cannot read.
+            .execute_batch(
+                "DROP TABLE material_zoning; CREATE TABLE material_zoning (material_name TEXT);",
+            )
+            .expect("the table is replaced by an unreadable one");
+        let mut notes = Unread::default();
+        assert_eq!(
+            notes.take(StoredMaterials::read_from(&db).map_err(|e| format!("{e:#}"))).materials(),
+            [] as [pleochroma::optics::materials::GemMaterial; 0]
+        );
+        let line = notes
+            .check()
+            .expect_err("the failed read is reported")
+            .summary_line("previews");
+        assert!(line.contains("color zones of the library could not be read"), "{line}");
+        assert!(line.contains("listed nothing"), "{line}");
+    }
+
+    /// The function the RI range count asks leaves out the same designs as the scans do.
+    #[test]
+    fn the_scans_and_the_count_use_one_rule() {
+        let db = Database::new(Some(":memory:")).expect("in-memory database opens");
+        let no_material = entry(&db, "No material");
+        db.set_unresolved_preview_material(
+            no_material,
+            None,
+            &untraceable_text(None, None, None),
+        )
+        .expect("the mark is written");
+        let broken = entry(&db, "Broken");
+        let stamp = db.entry_updated_at(broken).expect("the stamp reads");
+        assert!(
+            db.mark_preview_fingerprint(broken, &unusable_geometry_text(), stamp)
+                .expect("the mark is written")
+        );
+        let old = entry(&db, "Old range");
+        let current = entry(&db, "Current");
+
+        assert_eq!(
+            still_skipped(&db, StoredMaterials::empty()),
+            Ok(BTreeSet::from([no_material, broken]))
+        );
+        let found = outdated_ids_with_effects(
+            &db,
+            StoredMaterials::empty(),
+            Unread::default(),
+            None,
+            |_, _, _, _, _| String::new(),
+            |_, _| Ok(vec![no_material, broken, old, current]),
+        );
+        assert_eq!(found, Ok(vec![old, current]));
+    }
+
+    /// The sentence of a refused result names every kind of input that can have changed.
+    #[test]
+    fn the_refusal_names_the_material() {
+        let db = Database::new(Some(":memory:")).expect("in-memory database opens");
+        let id = entry(&db, "refused");
+        let machine = pleochroma::optics::raytracer::surface::FacetingMachine::DEFAULT;
+        let digest =
+            render_inputs_digest_with(&db, id, None, &machine).expect("the inputs read");
+
+        let refused = checked_inputs(&db, id, None, Some(digest ^ 1), &machine);
+        assert_eq!(
+            refused,
+            Err(RefusedInputs::Changed(format!(
+                "The result for entry {id} was not stored: its frosting, crystal axis, effects \
+                 or material changed after the batch read them"
+            )))
+        );
+        assert!(checked_inputs(&db, id, None, Some(digest), &machine).is_ok());
+        assert!(checked_inputs(&db, id, None, None, &machine).is_ok());
+    }
+
+    /// Of the stored inputs beside a design's row, only a changed frosting moves the revision
+    /// stamp; the others are noticed by the comparison of the inputs alone.
+    #[test]
+    fn changing_the_frosting_moves_the_designs_stamp() {
+        use crate::gui::{batch::test_zoning, rough_colour::test_store::store_zones};
+        use pleochroma_vault::model::{
+            preview::PreviewAxis,
+            surface_finish::{StoredSurfaceFinish, StoredSurfaceGrade, StoredTierSurface},
+        };
 
         let db = Database::new(Some(":memory:")).expect("in-memory database opens");
-        let save = |name: &str, tilt: Option<f32>, azimuth: Option<f32>| {
-            db.save_custom_material(&CustomMaterialParams {
-                name,
-                refractive_index: 1.6,
-                dispersion: 0.02,
-                birefringence: 0.01,
-                absorption_rgb: [0.0; 3],
-                crystal_system: None,
-                optical_character: None,
-                biaxial_delta_beta_alpha: None,
-                per_axis_dispersion_json: None,
-                specific_gravity: None,
-                color_recipe_json: None,
-                dispersion_model_json: None,
-                absorption_bands_json: None,
-                c_axis_tilt_deg: tilt,
-                c_axis_azimuth_deg: azimuth,
-                c_axis_second_azimuth_deg: None,
-                inclusion_families_json: None,
-                structure_json: None,
-                gem_data_json: None,
-            })
-            .expect("the material saves");
+        let id = entry(&db, "stamped");
+        let moved = |write: &dyn Fn()| {
+            let before = db.entry_updated_at(id).expect("the stamp reads");
+            write();
+            db.entry_updated_at(id).expect("the stamp reads") != before
         };
-        save("Oriented", Some(30.0), Some(120.0));
-        save("Plain", None, None);
-        save("Half Set", Some(30.0), None);
+        let frosting = || {
+            db.set_diagram_frosting(id, &[StoredTierFrosting::whole(1)])
+                .expect("frosting stores");
+        };
+        assert!(moved(&frosting), "a new frosting");
+        assert!(!moved(&frosting), "the same frosting again");
 
-        let table = axis_key_table(&db);
-        assert_eq!(table.len(), 1, "{table:?}");
-        let key = axis_key_in(&table, Some("ORIENTED")).expect("matched ignoring case");
-        assert_eq!(
-            (key.tilt_deg, key.azimuth_deg, key.second_deg),
-            (30.0, 120.0, None)
-        );
-        assert_eq!(axis_key_in(&table, Some("Plain")), None);
-        assert_eq!(axis_key_in(&table, Some("Half Set")), None);
-        assert_eq!(axis_key_in(&table, None), None);
-        assert_eq!(stored_axis_key(&db, Some("oriented")), Some(key));
-        assert_eq!(stored_axis_key(&db, None), None);
+        let axis = PreviewAxis {
+            tilt_deg: 30.0,
+            azimuth_deg: 120.0,
+            second_deg: None,
+        };
+        assert!(!moved(&|| db.set_preview_axis(id, Some(axis)).expect("the axis stores")));
+        assert!(!moved(&|| {
+            db.set_diagram_inclusion_effects(id, Some("silk"))
+                .expect("the choice stores");
+        }));
+        let finish = StoredSurfaceFinish {
+            tiers: vec![StoredTierSurface {
+                tier: 1,
+                grade: StoredSurfaceGrade {
+                    surface: Some("Commercial".to_string()),
+                    ..StoredSurfaceGrade::default()
+                },
+                facets: Vec::new(),
+            }],
+            edge: None,
+        };
+        assert!(!moved(&|| {
+            db.set_diagram_surface_finish(id, &finish)
+                .expect("the finish stores");
+        }));
+        let zoning = test_zoning::zoned_diamond()
+            .zoning
+            .expect("the fixture is zoned");
+        assert!(!moved(&|| store_zones(&db, "Sapphire", &zoning)));
     }
 }
+
+#[cfg(test)]
+mod unread_tests;

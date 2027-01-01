@@ -22,7 +22,8 @@ const Z_99: f64 = 2.326_347_874_040_841;
 pub(super) fn chi_square_quantile(z: f64, df: f64) -> f64 {
     let df = df.max(1.0);
     let t = 2.0 / (9.0 * df);
-    df * (1.0 - t + z * t.sqrt()).powi(3)
+    let shift = z * t.sqrt();
+    df * (1.0 - t + shift).powi(3)
 }
 
 /// The inputs of the comparison for one model.
@@ -51,11 +52,14 @@ pub(super) fn compare(
         .max(1.0);
     let scores: Vec<ModelScore> = candidates
         .iter()
-        .map(|c| ModelScore {
-            kind: c.kind,
-            chi2: c.chi2,
-            effective_params: c.effective_params,
-            aic: c.chi2 / scale2 + 2.0 * c.effective_params,
+        .map(|c| {
+            let penalty = 2.0 * c.effective_params;
+            ModelScore {
+                kind: c.kind,
+                chi2: c.chi2,
+                effective_params: c.effective_params,
+                aic: c.chi2 / scale2 + penalty,
+            }
         })
         .collect();
     let a = candidates

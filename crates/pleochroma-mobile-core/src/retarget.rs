@@ -12,22 +12,26 @@ use pleochroma::{
     geometry::meet_solver::{SolveControl, SolvedTier},
     optics::materials::GemMaterial,
 };
-use pleochroma_cut_core::{
-    CANONICAL_LIGHTING_PRESET, Design, Edit, History, MaterialSelection, optimize::SearchStage,
-};
+use pleochroma_cut_core::{Design, Edit, History, MaterialSelection, optimize::SearchStage};
 use pleochroma_editor::{
     EditorSession,
-    optimize_view::edits_for_relation_session,
+    material_lookup::design_stone_material,
     retarget::{
         CrownShift, GirdleAllowance,
-        check::{AnalysisResult, CheckInputs, RetargetCheck, run_check},
+        check::{
+            AnalysisResult, CheckInputs, MetricsRequest, RetargetCheck, run_check_handing_over,
+        },
         plan::build_shift_plan,
+        retarget_edit,
         search::{SearchCandidate, SearchInputs, SearchSettings, run_search},
-        view::resolved_material_from_selection,
+        take_target_material,
+        view::resolved_material_from_selection_for_design,
     },
-    stone_orientation::oriented_for_effects,
 };
 use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone)]
 pub struct RetargetControls {
@@ -94,13 +98,18 @@ impl RetargetJob {
     ///
     /// # Errors
     ///
-    /// A message when the current or the target material cannot be resolved, or the design
-    /// cannot be encoded.
+    /// The catalog's sentence when the target material cannot be resolved (the current
+    /// material is checked when the run builds its plan), or a message when the design cannot
+    /// be encoded.
     pub fn capture(state: &mut AppState, controls: RetargetControls) -> Result<Self, String> {
         // Concave designs are accepted: the check and the search measure every column on
         // the stone with its tools (`measure_analysis_column`).
-        crate::operation_material::source(&state.session.design, &state.props.custom_materials)?;
-        crate::operation_material::target(&controls.target, &state.props.custom_materials)?;
+        resolved_material_from_selection_for_design(
+            &controls.target,
+            &state.props.custom_materials,
+            &state.session.design,
+        )
+        .map_err(|problem| problem.sentence())?;
         let inputs = fingerprint(state, &controls)?;
         let original_key = original_key(state)?;
         let token = state
@@ -132,40 +141,41 @@ impl RetargetJob {
             .acquire(&|| self.token.is_cancelled())
             .ok_or_else(|| "Retarget interrupted.".to_owned())?;
         let stop = || self.token.is_cancelled() || self.policy.paused();
-        // Both stones are scored in the design's own crystal axes, so the new material keeps
-        // the orientation the stone has in the rough, as on the desktop. Without axes set,
-        // both come back unchanged.
-        let effects = self.design.render_effects;
-        let mut target = resolved_material_from_selection(&self.controls.target, &self.custom);
-        target.gem = oriented_for_effects(
-            crate::operation_material::target(&self.controls.target, &self.custom)?,
-            &effects,
-        );
-        let plan = build_shift_plan(&self.design, &target, self.controls.crown, &self.custom);
+        // The target and the current material are resolved once against the catalog; both are
+        // rated on each solved stone in the design's own crystal axes, so the new material keeps
+        // the orientation the stone has in the rough, as on the desktop. An unusable target or
+        // source material is refused with the catalog's sentence, never rated as another one.
+        let target = resolved_material_from_selection_for_design(
+            &self.controls.target,
+            &self.custom,
+            &self.design,
+        )
+        .map_err(|problem| problem.sentence())?;
+        let plan = build_shift_plan(&self.design, &target, self.controls.crown, &self.custom)
+            .map_err(|problem| problem.sentence())?;
         if let Some(error) = &plan.relation_error {
             return Err(error.clone());
         }
-        let current = oriented_for_effects(
-            crate::operation_material::source(&self.design, &self.custom)?,
-            &effects,
-        );
+        // A design that names no material and matches none has no "current" optical column.
+        let current = design_stone_material(&self.design, &self.custom).ok();
         let cached = worker
             .original
             .as_ref()
             .filter(|(key, _)| *key == self.original_key)
             .map(|(_, analysis)| Arc::clone(analysis));
-        let (analysis, check) = run_check(
+        let (check, handover) = run_check_handing_over(
             &CheckInputs {
                 design: &self.design,
                 plan: &plan,
-                current_gem: Some(&current),
-                lighting: CANONICAL_LIGHTING_PRESET,
+                current_gem: current.as_ref(),
+                metrics: MetricsRequest::Measure,
                 girdle: self.controls.girdle,
             },
             cached,
             &stop,
         )
         .ok_or_else(|| "Retarget interrupted; run again to start a new calculation.".to_owned())?;
+        let analysis = Arc::clone(handover.original());
         worker.original = Some((self.original_key, Arc::clone(&analysis)));
         // The rows read what Apply commits: the checked stone's angles, which the check may
         // have turned a little from the plan's (`RetargetPlan::with_checked`).
@@ -182,9 +192,9 @@ impl RetargetJob {
                 &SearchInputs {
                     design: &self.design,
                     plan: &plan,
-                    current_gem: Some(&current),
-                    lighting: CANONICAL_LIGHTING_PRESET,
+                    current_gem: current.as_ref(),
                     settings,
+                    checked: Some(&handover),
                 },
                 self.token.cancel_flag(),
                 &|count, stage| {
@@ -311,14 +321,7 @@ fn prepare_candidate(
     target: &MaterialSelection,
 ) -> Result<(Design, Edit), String> {
     let geometry = check.validated_edit(original)?;
-    let mut edits = match geometry {
-        Edit::Batch(edits) => edits,
-        other => vec![other],
-    };
-    edits.push(Edit::SetMaterial {
-        material: Box::new(target.clone()),
-    });
-    let edit = edits_for_relation_session(original, Edit::Batch(edits));
+    let edit = retarget_edit(original, geometry, Some(target));
     let mut probe = EditorSession::with_history(original.clone(), History::new());
     probe
         .try_apply(edit.clone())
@@ -327,7 +330,7 @@ fn prepare_candidate(
         .candidate
         .clone()
         .ok_or_else(|| "No validated candidate geometry.".to_owned())?;
-    expected.material = target.clone();
+    take_target_material(&mut expected, target).map_err(|error| error.to_string())?;
     if probe.design != expected || !probe.design.tier_ids_eq(&expected) {
         return Err("The shared session could not reproduce the exact accepted candidate.".into());
     }

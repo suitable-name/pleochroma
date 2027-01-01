@@ -4,34 +4,48 @@
 //! Baseline (at the default ±90° and at ±30°) and Preferences' "Figures" section.
 //!
 //! Each function takes `small`: the `_640` shots shrink the window before the state opens. The
-//! ±30° shots set the preference through `PreferencesModel.tilt_range_changed` and set it back to
-//! ±90° (index 5) on every path, so no later shot sees the narrower range.
+//! ±30° shots set the preference through `PreferencesModel.tilt_range_changed`.
 
+mod baseline_card;
+
+use self::baseline_card::{
+    BaselineReading, BaselineTiltCard, baseline_scored, baseline_state, measured_baseline_labels,
+    reveal_baseline_tilt,
+};
 use crate::{
-    dialog_shots::{card_shot, popup_in, scroll_to_label, wait_component},
-    kit::{Rect, Sc, click_first, find_inherits, panel_rect, rect_of, size_window, sized_shots},
+    dialog_shots::{card_shot, wait_component},
+    frame::{Pane, ScreenRect, card_rect, find_inherits, heading, panel_rect},
+    kit::{
+        NARROW_SIZE, NEUTRAL_RENDER_CACHE, SMALL_SIZE, Sc, click_first, narrow_on_picture, size_window,
+        sized_shots, unfold_card,
+    },
     nav::{FVS, STUDIO},
-    support::{WindowView, app::pump},
-    window_shots::{open_compare, press_pill, settle_compare, snap_compare},
+    support::{ElementHandle, WindowView, app::pump, reach},
+    window_shots::{finish_tilt_average, open_compare, press_pill, settle_comparison, snap_compare},
 };
 use pleochroma_cut::{
     BaselineModel, CompareModel, MaterialReferenceModel, PreferencesModel, RiBatchModel,
-    RiChartModel, RiFieldModel, RiRangeModel, harness_support,
+    RiChartModel, RiFieldModel, RiRangeModel, TiltWindows, harness_support,
 };
-use slint::{ComponentHandle, Model};
+use pleochroma_cut_test_support::{
+    screen_rect::Rect,
+    shot_rules::{card_shown, hint_shown, holds_row, listed, load_by_hand, tilt_rows_shown},
+};
+use slint::{ComponentHandle, Model, platform::WindowEvent};
 use std::time::{Duration, Instant};
-use uiprobe::screenshot::{self, Shot};
+use uiprobe::{
+    AccessibleRole,
+    screenshot::{self, Shot},
+};
 
-/// The path cache folder the Preferences shot shows: the app's Linux default, without a user name.
-const NEUTRAL_RENDER_CACHE: &str = "~/.config/pleochroma-cut/render_cache";
 /// How long the trace of a design's RI range may take, in seconds.
 const RANGE_SECS: u64 = 240;
 /// How long the tilt average may take, in seconds.
 const TILT_SECS: u64 = 600;
 /// The index of "±30°" among the Tilt Average Range choices.
 const RANGE_30: i32 = 2;
-/// The index of "±90° (all tilts)", the default.
-const RANGE_90: i32 = 5;
+const TILT_TO_90: &str = "to \u{b1}90\u{b0}";
+const TILT_TO_30: &str = "to \u{b1}30\u{b0}";
 
 /// The side panel as a rectangle.
 fn dock_rect(sc: &Sc<'_, '_>) -> Result<Rect, String> {
@@ -43,22 +57,23 @@ fn chip_state(sc: &Sc<'_, '_>) -> i32 {
     sc.ui().global::<RiRangeModel>().get_chip_state()
 }
 
-/// Waits until the chip shows the traced range; a timeout is a note.
-fn wait_traced(sc: &mut Sc<'_, '_>) {
-    if !Sc::wait(RANGE_SECS, || chip_state(sc) == 2) {
-        sc.note(format!(
-            "the RI range was not traced within {RANGE_SECS} s; photographed anyway"
-        ));
-    }
+/// Waits until the chip shows the traced range.
+fn wait_traced(sc: &Sc<'_, '_>) -> Result<(), String> {
+    reach(
+        "the traced RI range",
+        Duration::from_secs(RANGE_SECS),
+        || chip_state(sc) == 2,
+    )?;
     pump(800);
+    Ok(())
 }
 
 /// `stone_ri_hint.png`: the Stone tab while the chip still shows the geometric hint.
 ///
-/// The hint shows until the trace lands. The design is opened by the click with the tab already
-/// open, and the window is captured the moment the chip leaves state 0; when the trace was faster
-/// than the poll, the shot shows the traced chip and says so.
-fn stone_ri_hint_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+/// The hint shows until the trace lands, so the trace's answer is held until the window is
+/// captured. The design is opened by the click with the tab already open.
+fn stone_ri_hint_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+    let hold = harness_support::RANGE_TRACES.hold_next();
     sc.select_row(FVS)?;
     sc.show_tab(0);
     if small {
@@ -69,24 +84,23 @@ fn stone_ri_hint_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     let editor = ui.global::<pleochroma_cut::EditorModel>();
     let start = Instant::now();
     let mut load_selected = false;
-    while chip_state(sc) == 0 {
-        if start.elapsed() > Duration::from_secs(180) {
-            return Err("the Stone tab showed no RI hint within 180 s".to_owned());
-        }
-        // The click opens the design after its rest; Load Selected opens it when the click
-        // holds back.
-        if !load_selected && !editor.get_has_design() && start.elapsed() > Duration::from_secs(10) {
-            load_selected = true;
-            editor.invoke_load_selected();
-        }
-        pump(15);
-    }
-    let state = chip_state(sc);
+    reach(
+        "the RI chip of the Stone tab",
+        Duration::from_secs(180),
+        || {
+            // The click opens the design after its rest; Load Selected opens it when the click
+            // holds back.
+            if load_by_hand(load_selected, editor.get_has_design(), start.elapsed()) {
+                load_selected = true;
+                editor.invoke_load_selected();
+            }
+            chip_state(sc) != 0
+        },
+    )?;
+    hint_shown(chip_state(sc))?;
     let shot = screenshot::capture(sc.ctx.app.ui().window())?;
     sc.privacy(&sc.view())?;
-    if state != 1 {
-        sc.note("stone_ri_hint: the trace landed before the capture; the chip shows the range");
-    }
+    drop(hold);
     Ok(dock_rect(sc)?.crop(&shot))
 }
 
@@ -98,14 +112,14 @@ sized_shots!(
 );
 
 /// `stone_ri_traced.png`: the Stone tab after the trace, with the chip "RI 1.63 and up".
-fn stone_ri_traced_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn stone_ri_traced_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     if small {
         sc.small();
     }
     sc.show_panel(1);
-    wait_traced(sc);
-    let shot = sc.snap_main()?;
+    wait_traced(sc)?;
+    let shot = sc.snap_aside()?;
     Ok(dock_rect(sc)?.crop(&shot))
 }
 
@@ -118,13 +132,12 @@ sized_shots!(
 
 /// `design_settings_ri_range.png`: the Design Settings sheet with the RI range field on
 /// "Pleochroma Estimate".
-fn design_settings_ri_range_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn design_settings_ri_range_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    wait_traced(sc);
+    wait_traced(sc)?;
     if small {
         sc.small();
     }
-    let before = sc.snap_main()?;
     if !click_first(&sc.view(), "Edit Design Settings") {
         return Err("the Tiers tab has no Edit Design Settings button".to_owned());
     }
@@ -133,11 +146,37 @@ fn design_settings_ri_range_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot,
     let field = ui.global::<RiFieldModel>();
     field.set_source_index(2);
     field.invoke_source_chosen(2);
-    pump(1000);
-    let after = sc.snap_main()?;
-    // The sheet is a popup the element queries do not reach: found by the pixels it changed,
-    // else the whole window.
-    Ok(popup_in(&before, &after).unwrap_or(after))
+    reach(
+        "the Pleochroma estimate of the RI range",
+        Duration::from_secs(RANGE_SECS),
+        || field.get_preview().contains("(Pleochroma estimate; "),
+    )?;
+    pump(800);
+    wait_component(sc, "DesignSheet")?;
+    let row = |view: &WindowView| -> Option<ElementHandle> {
+        find_inherits(view, "DesignSheet")?
+            .query_descendants()
+            .find_all()
+            .into_iter()
+            .find(|element| {
+                element
+                    .accessible_label()
+                    .is_some_and(|label| label == "RI range")
+            })
+    };
+    let ui = sc.ui();
+    let sheet = Pane::largest_in(&ui, "MainWindow", "DesignSheet")?;
+    let whole = row(&sheet.view()).is_some_and(|element| {
+        let of = Rect::of(&element);
+        sheet.visible(of).is_some_and(|part| part.h >= of.h - 1.0)
+    });
+    if !whole {
+        sheet.bring_to_top("the RI range row", row)?;
+    }
+    // The sheet's scroll area fills its card. The largest element below the sheet may be the
+    // scrolled content, which reaches past the card.
+    let shot = sc.snap_aside()?;
+    Ok(sheet.rect().crop(&shot))
 }
 
 sized_shots!(
@@ -180,9 +219,9 @@ sized_shots!(
 /// `material_reference_designs.png`: the material reference's detail page scrolled to
 /// "Designs that work here". The design is opened in the editor first, so its traced range is in
 /// the library.
-fn material_reference_designs_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn material_reference_designs_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    wait_traced(sc);
+    wait_traced(sc)?;
     sc.show_panel(1);
     pump(600);
     let opener = sc
@@ -212,23 +251,26 @@ fn material_reference_designs_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Sho
         model.invoke_row_opened(row);
     }
     pump(1000);
-    // The card is the last of the detail page: scroll down to it.
-    let view = WindowView::of("MaterialReferenceWindow", &window);
-    if let Some(area) = view
-        .root
-        .query_descendants()
-        .match_inherits("ScrollView")
-        .find_first()
-    {
-        for _ in 0..8 {
-            area.scroll(0.0, -400.0);
-            pump(150);
-        }
-    }
-    if model.get_design_rows().row_count() == 0 {
-        sc.note("material_reference_designs: the card lists no design (no range was stored)");
-    }
+    listed(
+        "the designs that work in Diamond",
+        model.get_design_rows().row_count(),
+    )?;
+    let pane = Pane::largest_in(&window, "MaterialReferenceWindow", "DetailPage")?;
+    pane.bring_to_top("the card of the designs that work here", |view| {
+        find_inherits(view, "DesignsCard")
+    })?;
     pump(500);
+    // The card can be higher than the window, so the picture is asked for its title.
+    let view = pane.view();
+    let title = heading("DESIGNS THAT WORK HERE")(&view).map(|element| Rect::of(&element));
+    let (w, h) = view.size;
+    let picture = Rect {
+        x: 0.0,
+        y: 0.0,
+        w,
+        h,
+    };
+    holds_row("the heading \"DESIGNS THAT WORK HERE\"", picture, title)?;
     sc.snap_window("MaterialReferenceWindow", &window)
 }
 
@@ -241,7 +283,7 @@ sized_shots!(
 
 /// `ri_range_batch.png`: the Compute RI Ranges dialog at its confirm step. Its Compute button is
 /// never pressed: it would trace every design of the library.
-fn ri_range_batch_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn ri_range_batch_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
     if small {
         sc.small();
@@ -252,9 +294,9 @@ fn ri_range_batch_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     if !Sc::wait(30, || batch.get_visible()) {
         return Err("the Compute RI Ranges dialog did not open".to_owned());
     }
-    if !Sc::wait(60, || batch.get_design_count() >= 0) {
-        sc.note("ri_range_batch: the designs were not counted within 60 s");
-    }
+    reach("the number of designs", Duration::from_secs(60), || {
+        batch.get_design_count() >= 0
+    })?;
     wait_component(sc, "RiRangeBatchDialog")?;
     pump(600);
     card_shot(sc, "RiRangeBatchDialog")
@@ -275,55 +317,163 @@ fn set_tilt_range(sc: &Sc<'_, '_>, index: i32) {
     pump(800);
 }
 
-/// Runs `shoot` with the range at ±30° and puts it back to ±90° on every path.
+/// Runs `shoot` with the range at ±30°.
 fn at_range_30(
     sc: &Sc<'_, '_>,
     shoot: impl FnOnce() -> Result<Shot, String>,
 ) -> Result<Shot, String> {
     set_tilt_range(sc, RANGE_30);
-    let result = shoot();
-    set_tilt_range(sc, RANGE_90);
-    result
+    shoot()
+}
+
+/// The measured layout uses one caption plus three rows, each 18 logical pixels high.
+/// This guides scrolling until their actual rectangles are available.
+const TILT_GROUP_HEIGHT: f32 = 72.0;
+
+fn tilt_caption(element: &ElementHandle) -> Option<(String, Rect)> {
+    let title = element.accessible_label()?;
+    title.starts_with("Tilt average ").then(|| (title.to_string(), Rect::of(element)))
+}
+
+fn visible_tilt_caption(view: &WindowView) -> Option<Rect> {
+    find_inherits(view, "CompareMetricsStrip")?
+        .query_descendants()
+        .find_all()
+        .iter()
+        .find_map(tilt_caption)
+        .map(|(_, rect)| rect)
+}
+
+/// The caption and the three individually identified tilt rows of the mounted metrics strip.
+struct TiltRows {
+    caption: String,
+    title: Rect,
+    rows: [Rect; 3],
+}
+
+impl TiltRows {
+    fn read(view: &WindowView) -> Result<Option<Self>, String> {
+        let Some(strip) = find_inherits(view, "CompareMetricsStrip") else {
+            return Ok(None);
+        };
+        let elements = strip.query_descendants().find_all();
+        let Some(caption) = elements.iter().find_map(tilt_caption) else {
+            return Ok(None);
+        };
+
+        let mut rows = Vec::new();
+        for element in elements {
+            if element.accessible_role() != Some(AccessibleRole::ListItem) {
+                continue;
+            }
+            if let Some(label) = element.accessible_label()
+                && let Some((name, _)) = label.split_once(": ")
+                && matches!(name, "Tilt Brilliance" | "Tilt Windowing" | "Tilt Extinction")
+            {
+                rows.push((name.to_owned(), Rect::of(&element)));
+            }
+        }
+        if rows.len() < 3 {
+            return Ok(None);
+        }
+        rows.sort_by(|(_, a), (_, b)| a.y.total_cmp(&b.y));
+        let [(brilliance, first), (windowing, second), (extinction, third)] = rows.as_slice() else {
+            return Err(format!("expected three tilt metrics, found {rows:?}"));
+        };
+        if [caption.1, *first, *second, *third].iter().any(|rect| rect.h <= 0.0 || rect.w <= 0.0)
+            || [brilliance.as_str(), windowing.as_str(), extinction.as_str()]
+            != ["Tilt Brilliance", "Tilt Windowing", "Tilt Extinction"]
+            || caption.1.bottom() > first.y + 1.0
+            || first.bottom() > second.y + 1.0
+            || second.bottom() > third.y + 1.0
+        {
+            return Err(format!("the tilt caption and rows are out of order: {caption:?}, {rows:?}"));
+        }
+        Ok(Some(Self {
+            caption: caption.0,
+            title: caption.1,
+            rows: [*first, *second, *third],
+        }))
+    }
+
+    fn bounds(&self) -> Rect {
+        self.rows.iter().copied().fold(self.title, Rect::union)
+    }
+
+    fn check(&self, range: &str, areas: [Rect; 2]) -> Result<(), String> {
+        tilt_rows_shown(range, Some((&self.caption, self.title)), &self.rows, areas)
+            .map_err(|why| format!("{why}; clip areas {areas:?}, tilt group {:?}", self.bounds()))
+    }
+}
+
+/// Scrolls the comparison to its tilt rows without changing either picture or its pose.
+fn tilt_rows_into_view(sc: &Sc<'_, '_>, range: &str) -> Result<(), String> {
+    let ui = sc.ui();
+    let outer = Pane::by_id(&ui, "MainWindow", "OptimizerComparePane::comparison_scroll")?;
+    let current = || harness_support::settled_compare_view(harness_support::CompareSurface::Pane);
+    let before = current()?;
+    let inner = outer.discover("the comparison figures pane", || {
+        Pane::by_id(&ui, "MainWindow", "CompareMetricsStrip::narrow_scroll")
+            .or_else(|_| Pane::by_id(&ui, "MainWindow", "CompareMetricsStrip::wide_scroll"))
+            .ok()
+    })?;
+    let group = |view: &WindowView| TiltRows::read(view).map(|rows| rows.map(|rows| rows.bounds()));
+    outer.discover_nested(&inner, TILT_GROUP_HEIGHT, visible_tilt_caption, group)?;
+    outer.reveal_nested(&inner, |view| {
+        group(view)?.ok_or_else(|| "scrolling clipped part of the tilt group".to_owned())
+    })?;
+    settle_comparison(sc)?;
+    if current()? != before {
+        return Err("scrolling the tilt figures changed the comparison pictures or pose".to_owned());
+    }
+    let model = ui.global::<CompareModel>();
+    if !model.get_optimizer_inline_open() || model.get_mode_index() != 0
+        || model.get_renderer_index() != 1
+        || [model.get_before_image(), model.get_after_image()]
+            .iter()
+            .any(|image| {
+                let size = image.size();
+                size.width == 0 || size.height == 0
+            })
+    {
+        return Err("the comparison does not hold both Side by Side Path-Traced pictures".to_owned());
+    }
+    let displayed = ui.global::<TiltWindows>().get_displayed();
+    if displayed.as_str() != range {
+        return Err(format!("the comparison is showing the {displayed:?} range, expected {range:?}"));
+    }
+    TiltRows::read(&sc.view())?
+        .ok_or("the caption or a tilt row left the picture before capture")?
+        .check(range, [outer.rect(), inner.rect()])
 }
 
 /// Compare with the Tilt Average measured, the pane scrolled to its tilt rows.
-fn compare_with_tilt(sc: &mut Sc<'_, '_>, small: bool) -> Result<(), String> {
+fn compare_with_tilt(sc: &Sc<'_, '_>, small: bool) -> Result<(), String> {
     open_compare(sc)?;
     press_pill(sc, "Side by Side")?;
-    press_pill(sc, "Path Traced")?;
-    settle_compare(sc);
-    let ui = sc.ui();
-    let model = ui.global::<CompareModel>();
-    // The tilt average starts by itself with the comparison; the button is only there after a
-    // Cancel or a failure.
-    if !model.get_tilt_done() && !model.get_tilt_running() {
-        if !model.get_tilt_available() {
-            return Err("the comparison offers no Tilt Average for this pair".to_owned());
-        }
-        press_pill(sc, "Tilt Average")?;
-    }
-    if !Sc::wait(TILT_SECS, || model.get_tilt_done()) {
-        return Err(format!(
-            "the Tilt Average did not finish within {TILT_SECS} s"
-        ));
-    }
+    press_pill(sc, "Path-Traced")?;
+    finish_tilt_average(sc)?;
     if small {
         // The comparison is drawn in the picture's place, and the small window shows the side
         // panel of an open design until the picture's pane is asked for.
         sc.small_on_picture();
     }
     pump(1000);
+    let (width, height) = sc.view().size;
+    if small && ((f64::from(width) - f64::from(SMALL_SIZE.0)).abs() >= 1.0
+        || (f64::from(height) - f64::from(SMALL_SIZE.1)).abs() >= 1.0)
+    {
+        return Err(format!("the narrow comparison is {width} x {height}, expected 640 x 480"));
+    }
+    // The pictures of the pane's present size, traced beside the tilt average until now.
+    settle_comparison(sc)?;
     // The tilt rows and their caption are the last of the table: at 640 x 480 they are below the
     // fold.
-    if let Some(pane) = find_inherits(&sc.view(), "OptimizerComparePane") {
-        pane.scroll(0.0, -3000.0);
-        pump(400);
-    }
-    Ok(())
+    tilt_rows_into_view(sc, TILT_TO_90)
 }
 
 /// `compare_tilt.png`: Compare after the Tilt Average, at the default ±90°.
-fn compare_tilt_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn compare_tilt_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     compare_with_tilt(sc, small)?;
     snap_compare(sc)
 }
@@ -336,9 +486,14 @@ sized_shots!(
 );
 
 /// `compare_tilt_range_30.png`: the same Compare with the preference at ±30°.
-fn compare_tilt_range_30_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn compare_tilt_range_30_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     compare_with_tilt(sc, small)?;
-    at_range_30(sc, || snap_compare(sc))
+    at_range_30(sc, || {
+        // The new range reuses the measured profiles and builds the table for the shorter span.
+        settle_comparison(sc)?;
+        tilt_rows_into_view(sc, TILT_TO_30)?;
+        snap_compare(sc)
+    })
 }
 
 sized_shots!(
@@ -348,54 +503,90 @@ sized_shots!(
     compare_tilt_range_30_at
 );
 
-/// The Design place's Baseline figures with the tilt averages measured.
-fn baseline_with_tilt(sc: &Sc<'_, '_>, small: bool) -> Result<(), String> {
+/// The Design place's Baseline figures with a fresh measurement of the requested tilt range.
+fn baseline_with_tilt(sc: &Sc<'_, '_>, small: bool, range: &str) -> Result<(), String> {
     sc.open_in_editor(FVS)?;
-    let ui = sc.ui();
-    let baseline = ui.global::<BaselineModel>();
-    let scored = Sc::wait(180, || {
-        baseline.get_has_baseline() && !baseline.get_busy() && baseline.get_cells().row_count() > 0
-    });
-    if !scored {
-        return Err("the Baseline holds no figures after 180 s".to_owned());
+    if small {
+        // The figures card is on the picture; the folded panel leaves the picture the room.
+        narrow_on_picture(sc, NARROW_SIZE);
     }
-    baseline.invoke_measure_tilt();
-    let measured = Sc::wait(TILT_SECS, || {
-        !baseline.get_measuring_tilt()
-            && baseline
-                .get_cells()
-                .iter()
-                .any(|cell| cell.name.to_lowercase().contains("tilt"))
-    });
-    if !measured {
+    let ui = sc.ui();
+    if !Sc::wait(180, || baseline_scored(&ui, range)) {
         return Err(format!(
-            "the Baseline's tilt averages were not measured within {TILT_SECS} s: {}",
-            baseline.get_note()
+            "the Baseline did not settle for {range:?} within 180 s: {}",
+            baseline_state(&ui)
         ));
     }
-    if small {
-        // The figures card is on the picture, and the small window shows the side panel of an
-        // open design until the picture's pane is asked for.
-        sc.small_on_picture();
+    let baseline = ui.global::<BaselineModel>();
+    if baseline.get_card_has_tilt() {
+        return Err(format!(
+            "the fresh Baseline already has tilt results: {}",
+            baseline_state(&ui)
+        ));
     }
-    pump(1000);
+    baseline.invoke_measure_tilt();
+    if !Sc::wait(TILT_SECS, || measured_baseline_labels(&ui, range).is_ok()) {
+        return Err(format!(
+            "the Baseline did not measure {range:?} within {TILT_SECS} s: {}",
+            baseline_state(&ui)
+        ));
+    }
     Ok(())
 }
 
-/// The Baseline figures card as a picture.
-fn snap_baseline(sc: &Sc<'_, '_>) -> Result<Shot, String> {
+/// The open Baseline figures card as a picture.
+fn snap_baseline(sc: &Sc<'_, '_>, range: &str) -> Result<Shot, String> {
+    let ui = sc.ui();
+    let folded = BaselineReading::read(&ui, range, "before unfolding")?;
+    unfold_card(sc)?;
+    exit_baseline_pointer(&ui);
+    sc.settle_picture()?;
+    let reference = BaselineReading::read(&ui, range, "after unfolding and settling the picture")?;
+    folded.check_unfolded(&reference)?;
+    let prefix = "Tilt average";
+    reveal_baseline_tilt(&ui, prefix, range, &reference.labels)?;
+    reference.check(&ui, range, "after revealing the tilt rows")?;
+    exit_baseline_pointer(&ui);
+    sc.settle_picture()?;
+    reference.check(&ui, range, "after the pointer exited the open card")?;
+    let card = BaselineTiltCard::read(&ui)?;
+    let group = card.group(prefix, range, &reference.labels)?;
+    card_shown(
+        range,
+        Some((&group.caption.0, group.caption.1)),
+        card.card,
+        card.picture,
+    )?;
     let shot = sc.snap_main()?;
-    Ok(rect_of(&sc.view(), "EditFigures")?.crop(&shot))
+    reference.check(&ui, range, "after capturing the Baseline")?;
+    let after = BaselineTiltCard::read(&ui)?;
+    let shown = after.group(prefix, range, &reference.labels)?;
+    card_shown(
+        range,
+        Some((&shown.caption.0, shown.caption.1)),
+        after.card,
+        after.picture,
+    )?;
+    if card.card != after.card || card.picture != after.picture || group != shown {
+        return Err("the Baseline tilt card or its rows moved during capture".to_owned());
+    }
+    Ok(card.card.crop(&shot))
+}
+
+fn exit_baseline_pointer(ui: &pleochroma_cut::MainWindow) {
+    ui.window().dispatch_event(WindowEvent::PointerExited);
+    pump(0);
 }
 
 /// `baseline_tilt.png`: the Baseline card after Measure Tilt, caption "Tilt average to ±90°".
 fn baseline_tilt_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
-    baseline_with_tilt(sc, small)?;
-    snap_baseline(sc)
+    baseline_with_tilt(sc, small, TILT_TO_90)?;
+    snap_baseline(sc, TILT_TO_90)
 }
 
 sized_shots!(
     "The Baseline card after Measure Tilt, at the default range.",
+    "The same state in a window 640 px wide.",
     baseline_tilt,
     baseline_tilt_640,
     baseline_tilt_at
@@ -403,12 +594,15 @@ sized_shots!(
 
 /// `baseline_tilt_range_30.png`: the same card with the preference at ±30°.
 fn baseline_tilt_range_30_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
-    baseline_with_tilt(sc, small)?;
-    at_range_30(sc, || snap_baseline(sc))
+    at_range_30(sc, || {
+        baseline_with_tilt(sc, small, TILT_TO_30)?;
+        snap_baseline(sc, TILT_TO_30)
+    })
 }
 
 sized_shots!(
     "The Baseline card after Measure Tilt, with the range at 30 degrees.",
+    "The same state in a window 640 px wide.",
     baseline_tilt_range_30,
     baseline_tilt_range_30_640,
     baseline_tilt_range_30_at
@@ -425,8 +619,11 @@ fn preferences_figures_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> 
     prefs.set_path_cache_dir(NEUTRAL_RENDER_CACHE.into());
     prefs.set_dialog_open(true);
     wait_component(sc, "PreferencesDialog")?;
-    let _ = scroll_to_label(sc, "PreferencesDialog", "Tilt Average Range")?;
+    let pane = Pane::largest_in(&ui, "MainWindow", "PreferencesDialog")?;
+    let title = pane.bring_to_top("the Figures heading", heading("Figures"))?;
     pump(500);
+    let card = card_rect(&sc.view(), "PreferencesDialog")?;
+    holds_row("the heading \"Figures\"", card, Some(title))?;
     card_shot(sc, "PreferencesDialog")
 }
 

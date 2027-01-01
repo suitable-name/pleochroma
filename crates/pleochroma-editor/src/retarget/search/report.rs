@@ -5,7 +5,7 @@
 use crate::retarget::{
     AnchorChange,
     metrics::RetargetMetrics,
-    validity::{InvalidReason, RetargetValidity},
+    validity::{InvalidReason, RetargetValidity, Subject},
 };
 use pleochroma_cut_core::{
     Design, ObjectiveComponents, meet_preservation::MeetPreservationBaseline,
@@ -19,11 +19,11 @@ pub struct CandidateNumbers {
     /// The combined score as the search ranks it: the internal loss, lower is better. A person
     /// reads [`Self::display_score`] instead.
     pub score: f32,
-    /// Percentage of light leaking straight out of the pavilion.
+    /// Share of the face that is a window, in percent.
     pub windowing_pct: f32,
     /// Percentage of light returned to the eye, averaged over the tilt scan.
     pub brilliance_pct: f32,
-    /// Percentage of light trapped or lost.
+    /// Share of the face that reads dark and is no window, in percent.
     pub extinction_pct: f32,
     /// `100 -` the share of the rough the finished stone keeps.
     pub yield_loss_pct: f32,
@@ -61,6 +61,9 @@ pub enum CandidateKind {
         /// How much of the Shift change, in percent.
         percent: u32,
     },
+    /// The stone of the whole change of the critical angle: the start of the second run that
+    /// replaced the first ([`SearchReport::whole_start()`]).
+    Whole,
     /// A result of the search.
     Optimized,
 }
@@ -104,6 +107,16 @@ pub struct SearchCandidate {
     pub design: Design,
 }
 
+/// How many results of the search are not offered besides the refusals in
+/// [`SearchReport::dropped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Removed {
+    /// Results that beat the start stone but not the design as it is.
+    pub not_better: usize,
+    /// Results whose score was not a finite number.
+    pub not_scored: usize,
+}
+
 /// Where the search started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartPoint {
@@ -120,6 +133,21 @@ pub enum StartPoint {
     /// that keeps the design's look, valid and keeping it). The two are told apart by
     /// [`SearchReport::shift_validity`]: a Shift that changes nothing is valid.
     Unchanged,
+    /// From the whole change of the critical angle: a second run from there scored a better
+    /// option than the run from the first start did ([`SearchReport::whole_start`]).
+    Whole,
+}
+
+impl StartPoint {
+    /// The start stone in a sentence: what a result of the search had to be better than.
+    const fn start_name(self) -> &'static str {
+        match self {
+            Self::Shift => "the Shift result",
+            Self::Partial { .. } => "the part of the Shift change it started from",
+            Self::Unchanged => "the design as it is",
+            Self::Whole => "the whole change of the critical angle",
+        }
+    }
 }
 
 /// What a finished search found.
@@ -129,18 +157,23 @@ pub struct SearchReport {
     pub start: StartPoint,
     /// The verdict on the full Shift result (valid or not).
     pub shift_validity: RetargetValidity,
-    /// The numbers of the start stone.
-    pub start_numbers: CandidateNumbers,
     /// The valid options. With "Keep the design's look" the options that keep the look come
     /// first, then those that change it; within each group the best comes first (lowest loss,
-    /// so the highest displayed score; the Shift result first on a tie). Whether an option
-    /// keeps the look is in its verdict (`RetargetValidity::keeps_look`).
+    /// so the highest displayed score; on a tie in score the option closer to the design's
+    /// shape comes first, and of two options equal in both only the first is kept). Whether
+    /// an option keeps the look is in its verdict (`RetargetValidity::keeps_look`).
     pub candidates: Vec<SearchCandidate>,
-    /// For every result the gate refused: its reasons.
+    /// For every result of the reported run that the gate refused: its reasons. A candidate
+    /// whose meet network fails the preservation check when the options are picked is listed
+    /// here as well.
     pub dropped: Vec<Vec<InvalidReason>>,
-    /// How many evaluations the search spent, all its runs together when it had to start again
-    /// for the look ([`Self::look_start`]) or run without the look gate
-    /// ([`Self::look_fallback`]).
+    /// How many results of the reported run were left out besides the refusals in
+    /// [`Self::dropped`]: see [`Removed`].
+    pub removed: Removed,
+    /// How many evaluations the search spent: the sum over every run when it had to start
+    /// again for the look ([`Self::look_start`]), run without the look gate
+    /// ([`Self::look_fallback`]) or start from the whole change ([`Self::whole_start`]).
+    /// At most the `most_steps` of [`SearchSettings::search_budget`](super::SearchSettings::search_budget).
     pub evaluations: usize,
     /// How many angles the search could vary.
     pub free_tiers: usize,
@@ -148,8 +181,9 @@ pub struct SearchReport {
     /// keep the look, and every option was scored with the penalty for drifting from the
     /// design's table size and crown-to-pavilion ratio.
     pub keep_look: bool,
-    /// Whether no valid option kept the look, so the search ran a second time without the look
-    /// gate and the options come from that run. Only ever `true` with [`Self::keep_look`].
+    /// Whether no valid option kept the look, so the search ran again without the look gate
+    /// (its second or third run) and the options come from that run. Only ever `true` with
+    /// [`Self::keep_look`].
     pub look_fallback: bool,
     /// Whether the options come from a second attempt to keep the look. The stone the search
     /// starts from (the Shift result, or its largest valid part) changes the design's look and
@@ -162,8 +196,7 @@ pub struct SearchReport {
     /// The original meet network the options were validated against: the operation-start
     /// baseline, captured once by the search. A front end that applies or previews an
     /// option validates it against THIS network instead of capturing the design again.
-    /// `None` only for a report that carries no validated option.
-    pub baseline: Option<Arc<MeetPreservationBaseline>>,
+    pub baseline: Arc<MeetPreservationBaseline>,
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -193,6 +226,18 @@ impl SearchReport {
             && self.shift_validity.allows_apply()
     }
 
+    /// Whether the options come from the second start at the whole change of the critical
+    /// angle ([`StartPoint::Whole`]).
+    ///
+    /// A Shift that moves the pavilion only as far as safety asks starts a descent in the basin
+    /// of that stone; the search therefore also runs from the whole change, when it is valid,
+    /// and reports that run when its best option scores better than the best option of the
+    /// first run (a tie keeps the first run). Never `true` together with [`Self::look_start`].
+    #[must_use]
+    pub fn whole_start(&self) -> bool {
+        self.start == StartPoint::Whole
+    }
+
     /// How many options are results of the search (not the Shift result).
     #[must_use]
     pub fn optimized_count(&self) -> usize {
@@ -217,16 +262,16 @@ impl SearchReport {
         };
         let options = match (options_that(true), options_that(false)) {
             (0, 0) => "",
-            (0, _) => "Every option changes the look; its details say how.",
+            (0, _) => "Every candidate changes the look; its details say how.",
             (_, 0) => {
-                "Every option keeps the design's look: each facet row keeps its share of the crown, pavilion or girdle within a fifth, and the rows keep their order."
+                "Every candidate keeps the design's look: each facet row keeps its share of the crown, pavilion or girdle within a fifth, and the rows keep their order."
             }
             _ => {
-                "Options that keep the design's look come first; the details of the others say what changes."
+                "Candidates that keep the design's look come first; the details of the others say what changes."
             }
         };
         let fallback = if self.look_fallback {
-            "A search limited to stones that keep the design's look found no valid option, so it ran again without that limit."
+            "A search limited to stones that keep the design's look found no valid candidate, so it ran again without that limit."
         } else {
             ""
         };
@@ -241,9 +286,19 @@ impl SearchReport {
     /// reason the Shift result is not valid (empty when it is).
     fn start_note(&self, why: &str) -> Option<String> {
         let invalid = format!("Shift alone is not valid here. {why}");
+        if self.start == StartPoint::Whole {
+            let lead = if self.shift_validity.allows_apply() {
+                String::new()
+            } else {
+                format!("{invalid} ")
+            };
+            return Some(format!(
+                "{lead}The candidates come from a second start at the whole change of the critical angle, which found a better stone than the first start."
+            ));
+        }
         if !self.look_start {
             return match self.start {
-                StartPoint::Shift => None,
+                StartPoint::Shift | StartPoint::Whole => None,
                 StartPoint::Partial { percent } => Some(format!(
                     "{invalid} The search started from {percent} % of the Shift change."
                 )),
@@ -271,7 +326,7 @@ impl SearchReport {
             )
         };
         let text = match self.start {
-            StartPoint::Shift => None,
+            StartPoint::Shift | StartPoint::Whole => None,
             StartPoint::Partial { percent } => Some(format!(
                 "{lead} The search started again from {percent} % of the Shift change, the largest part that {wanted}."
             )),
@@ -307,7 +362,7 @@ impl SearchReport {
             |candidate: &SearchCandidate| (candidate.numbers.display_score() * 10.0).round();
         (tenths(changed) > tenths(first)).then(|| {
             format!(
-                "The first option keeps the look and scores {:.1}; the option that changes it scores {:.1}.",
+                "The first candidate keeps the look and scores {:.1}; the candidate that changes it scores {:.1}.",
                 first.numbers.display_score(),
                 changed.numbers.display_score()
             )
@@ -353,32 +408,76 @@ impl SearchReport {
         }
         if self.keep_look && self.free_tiers > 0 {
             notes.push(
-                "Options are scored with a penalty for drifting from the design's table size and crown-to-pavilion ratio (keep the look)."
+                "Candidates are scored with a penalty for drifting from the design's table size and crown-to-pavilion ratio (keep the look)."
                     .to_string(),
             );
         }
         notes.extend(self.look_note());
-        if self.optimized_count() == 0 && self.free_tiers > 0 {
-            notes.push(match (self.candidates.is_empty(), self.start) {
-                (true, StartPoint::Unchanged) if self.shift_changes_nothing() => "The search found nothing better than the design as it is. Try a wider range, another objective or more steps.",
-                (true, _) => "The search found no valid option. Try a wider range, another objective or more steps.",
-                (false, StartPoint::Shift) => "The search found nothing better than the Shift result.",
-                (false, _) => "The search found nothing better than the part of the Shift change it started from.",
-            }
-            .to_string());
-        }
+        notes.extend(self.nothing_better_note());
+        notes.extend(self.not_scored_note());
         notes
+    }
+
+    /// The sentence about no result of the search being offered, when there is something to
+    /// search and no result is offered; `None` when the search offers a result or had no angle
+    /// to vary.
+    fn nothing_better_note(&self) -> Option<String> {
+        if self.optimized_count() > 0 || self.free_tiers == 0 {
+            return None;
+        }
+        let text = match (self.candidates.is_empty(), self.start) {
+            (true, StartPoint::Unchanged) if self.shift_changes_nothing() => "The search found nothing better than the design as it is. Try a wider range, another objective or more steps.".to_string(),
+            (true, _) => "The search found no valid candidate. Try a wider range, another objective or more steps.".to_string(),
+            (false, start) if self.removed.not_better > 0 => self.not_better_sentence(start),
+            (false, StartPoint::Shift) => "The search found nothing better than the Shift result.".to_string(),
+            (false, StartPoint::Whole) => "The search found nothing better than the whole change of the critical angle.".to_string(),
+            (false, _) => "The search found nothing better than the part of the Shift change it started from.".to_string(),
+        };
+        Some(text)
+    }
+
+    /// The sentence about results that were better than the start stone but not better than
+    /// the design as it is, so none of them is listed.
+    fn not_better_sentence(&self, start: StartPoint) -> String {
+        let count = self.removed.not_better;
+        let counted = plural(count, "result", "results");
+        let start_name = start.start_name();
+        if count == 1 {
+            format!(
+                "{counted} of the search was better than {start_name} but not better than the design as it is, so it is not listed."
+            )
+        } else {
+            format!(
+                "{counted} of the search were better than {start_name} but not better than the design as it is, so none is listed."
+            )
+        }
+    }
+
+    /// The sentence about results of the search that could not be scored, when there are any.
+    fn not_scored_note(&self) -> Option<String> {
+        let count = self.removed.not_scored;
+        if count == 0 {
+            return None;
+        }
+        let counted = plural(count, "result", "results");
+        Some(if count == 1 {
+            format!("{counted} of the search could not be scored and was left out.")
+        } else {
+            format!("{counted} of the search could not be scored and were left out.")
+        })
     }
 }
 
 /// Why a search gave no report.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SearchError {
-    /// The live design does not solve or close, so there is nothing to compare with.
+    /// The live design cannot be compared with: it does not solve or close, or its meet
+    /// network cannot be captured. Also a start stone that cannot be measured or geometry
+    /// that the optimizer refuses.
     Unusable(InvalidReason),
-    /// The search could not start (the start stone does not solve).
+    /// The optimizer failed (its message).
     Solve(String),
-    /// The cancel flag was raised.
+    /// The cancel flag was raised before the search returned.
     Cancelled,
 }
 
@@ -393,7 +492,13 @@ impl fmt::Display for SearchError {
                 f,
                 "Optimize needs a design whose facets enclose a stone. This one does not."
             ),
-            Self::Unusable(other) => write!(f, "Optimize cannot start. {}", other.message()),
+            Self::Unusable(other) => {
+                write!(
+                    f,
+                    "Optimize cannot start. {}",
+                    other.message_for(Subject::Current)
+                )
+            }
             Self::Solve(why) => write!(f, "The search could not start ({why})."),
             Self::Cancelled => write!(f, "The search was cancelled."),
         }

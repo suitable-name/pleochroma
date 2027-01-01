@@ -64,11 +64,13 @@ fn pinned(name: &str, angle_deg: f64, indices: &[f64], mast: f64) -> ConstraintT
 }
 
 /// A 96-tooth schedule with `tiers`, in a rough that does not touch the stone.
-fn on_96_teeth(tiers: Vec<ConstraintTier>) -> Design {
+fn tiers_on_96_teeth(tiers: Vec<ConstraintTier>) -> Design {
     Design::new(
         PreformSpec::block(2.0, 1.0, 4.0),
         ScheduleMeta {
             gear_teeth: 96,
+            symmetry_order: 8,
+            refractive_index: 1.54,
             ..ScheduleMeta::default()
         },
         tiers,
@@ -89,7 +91,7 @@ fn scalloped_brilliant() -> Design {
     ];
     const MAINS: [f64; 8] = [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0];
     const STARS: [f64; 8] = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0, 90.0];
-    on_96_teeth(vec![
+    tiers_on_96_teeth(vec![
         pinned("Table", 0.0, &[], 0.32),
         pinned("Star", 15.0, &STARS, 0.45),
         pinned("Crown Main", 34.5, &MAINS, 0.59),
@@ -186,15 +188,26 @@ fn a_meet_point_designs_girdle_is_level_even_off_centre() {
     // file's five-decimal masts leave the corners up to 3e-5 apart (0.0014 % of the width, far
     // inside the tolerance), so each line has a lowest and a highest corner of its own.
     assert_close("lowest top line corner", level.top.0, 0.376_740_6);
-    assert_close("highest top line corner", level.top.1, 0.376_770_5);
-    assert_close("lowest bottom line corner", level.bottom.0, 0.313_929_6);
+    // SOLID_EXTENTS_VERSION 6: the solid's face rings chain their
+    // corners from shared edges (the girdle level reads `mesh.rings`), so the highest top corner
+    // came down to the lowest one (0.376_740_7 printed) instead of standing 3e-5 above it.
+    assert_close("highest top line corner", level.top.1, 0.376_740_7);
+    // SOLID_EXTENTS_VERSION 6: the same chaining of ring corners
+    // from shared edges lifts the lowest bottom corner to 0.313_945_3 (0.376_740_7 - 0.062_795_4
+    // from the printed thickest bound), 1.6e-5 above the old 0.313_929_6, so the bottom line is
+    // level to 5e-7 like the top one.
+    assert_close("lowest bottom line corner", level.bottom.0, 0.313_945_3);
     assert_close("highest bottom line corner", level.bottom.1, 0.313_945_8);
     // The width is the computed one (2.146 525 3), not the four-decimal 2.1465: the rounding
     // would put it 2.5e-5 away, past CLOSE.
-    assert_close("width", level.width, 2.146_525_3);
+    // SOLID_EXTENTS_VERSION 6: the width (`metrics.width_axis`) comes
+    // from the rings the lead rewrote: 2.146_500_1 printed, 2.5e-5 below the old 2.146_525_3.
+    assert_close("width", level.width, 2.146_500_1);
     let (thinnest, thickest) = level.thickness_range();
     assert_close("thinnest", thinnest, 0.062_794_8);
-    assert_close("thickest", thickest, 0.062_840_9);
+    // SOLID_EXTENTS_VERSION 6: thickest = top.1 - bottom.0, both
+    // lines now level (see above): 0.062_795_4 printed against the old 0.062_840_9.
+    assert_close("thickest", thickest, 0.062_795_4);
     // Every corner is within the spread of the corners' heights.
     assert!(
         level.thickness.0 >= thinnest - CLOSE,
@@ -236,6 +249,11 @@ fn a_brilliants_v_scallop_is_not_a_cut_into_its_girdle() {
     assert!(level.is_level());
 }
 
+/// Iris's girdle thickness is read corner over corner (0.065 06 at its thinnest), not as
+/// the lowest top corner over the highest bottom corner (0.064 03, a pair at two places).
+/// `GirdleLevel::thickness_range` is test support (it
+/// returns exactly that cross-corner pairing, bounding every corner's thickness) behind
+/// `cfg(any(test, feature = "test-fixtures"))`; no product code reads it.
 #[test]
 fn iris_girdle_lines_stand_at_several_heights() {
     // The corners where two of its 24 girdle faces meet run from +0.0310 to +0.0407 above
@@ -351,7 +369,7 @@ fn there_is_no_level_without_a_girdle_an_aligned_solve_or_an_edge() {
 
     // A girdle alone in a block: its faces end on the rough, not on crown or pavilion facets,
     // so there is no girdle line to judge.
-    let lone = on_96_teeth(vec![pinned("G1", 90.0, &[0.0, 24.0, 48.0, 72.0], 1.0)]);
+    let lone = tiers_on_96_teeth(vec![pinned("G1", 90.0, &[0.0, 24.0, 48.0, 72.0], 1.0)]);
     let solved = lone.solve().expect("the girdle is pinned");
     assert_eq!(lone.girdle_level(&solved), None);
 }

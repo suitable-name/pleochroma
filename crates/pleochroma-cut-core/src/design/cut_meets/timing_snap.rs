@@ -17,7 +17,7 @@
 
 use super::{
     CutMeet, CutWalk, DEFAULT_SNAP_MAX_MOVE_FRACTION, MeetConstraint, Reach, SnapMove, SnapReport,
-    Target, Targets, TierRef, owned_planes, shared, snap_offset, split_planes,
+    Solids, Target, Targets, TierRef, owned_planes, snap_offset, split_planes,
 };
 use crate::{
     design::{
@@ -205,9 +205,7 @@ fn staged_depth(
     });
     walk.facets = facets;
     walk.schedule = owned.schedule;
-    walk.solids = timed(profile, Stage::Key, || {
-        shared(&walk.closing, &walk.facets, &walk.order, walk.size)
-    });
+    walk.solids = timed(profile, Stage::Key, || Solids::new(walk.order.len()));
 }
 
 /// `Design::snap_tier` with a clock around each stage.
@@ -285,7 +283,6 @@ fn staged_snap(
 
 /// One staged snap from an empty store of shared solids.
 fn run_staged(case: &Case) -> Option<Staged> {
-    timing_support::clear_solid_store();
     timing_support::reset_walk_counts();
     let mut design = case.design.clone();
     let start = Instant::now();
@@ -354,13 +351,9 @@ struct Baseline {
 fn baseline(case: &Case) -> Baseline {
     let (clone_ms, _) = mean_ms(|| case.design.clone());
     let (solve_ms, _) = mean_ms(|| case.design.solve());
-    let (cut_meets_ms, _) = mean_ms(|| {
-        timing_support::clear_solid_store();
-        case.design.cut_meets(&case.solved)
-    });
+    let (cut_meets_ms, _) = mean_ms(|| case.design.cut_meets(&case.solved));
     let (walk_new_ms, _) = mean_ms(|| CutWalk::new(&case.design, &case.solved).map(|w| w.size));
     let (cold_ms, _) = mean_ms(|| {
-        timing_support::clear_solid_store();
         CutWalk::new(&case.design, &case.solved).map(|walk| {
             (0..walk.order.len())
                 .map(|position| walk.targets(position).len())
@@ -368,12 +361,10 @@ fn baseline(case: &Case) -> Baseline {
         })
     });
     let (snap_total_ms, _) = mean_ms(|| {
-        timing_support::clear_solid_store();
         let mut design = case.design.clone();
         design.snap_depths_to_meets(&case.solved, case.max_move())
     });
     let (fix_total_ms, _) = mean_ms(|| {
-        timing_support::clear_solid_store();
         let solved = case.design.solve().ok();
         let meets = solved.as_ref().and_then(|s| case.design.cut_meets(s));
         let mut design = case.design.clone();
@@ -522,7 +513,6 @@ fn report_case(case: &Case) {
         );
         return;
     };
-    timing_support::clear_solid_store();
     let mut real = case.design.clone();
     let real_report = real.snap_depths_to_meets(&case.solved, case.max_move());
     let same_report = real_report.as_ref() == Some(&staged.report);

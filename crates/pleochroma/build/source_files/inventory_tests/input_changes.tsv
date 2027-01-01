@@ -1,0 +1,117 @@
+# Every earlier input that is no input any more: moved/merged <old> <new>, or removed <path or folder/> <how many> <why>.
+moved	src/color/body_color_mixing_tests.rs	src/color/body_color/mixing_tests.rs
+moved	src/color/body_color_tests.rs	src/color/body_color/tests.rs
+moved	src/color/cie1931_table.inc	src/color/cie1931/table.rs
+moved	src/color/metrics/aset_golden_tests.rs	src/color/metrics/evaluate/tests/contrast.rs
+merged	src/color/metrics/birefringent_tests.rs	src/color/metrics/evaluate/tests.rs
+moved	src/color/metrics/cache_hdr_tests.rs	src/color/metrics/cache/hdr_tests.rs
+merged	src/color/metrics/evaluate_tests.rs	src/color/metrics/evaluate/tests.rs
+moved	src/color/metrics/image_scint_tests.rs	src/color/metrics/image_scint/tests.rs
+moved	src/color/metrics/image_tests.rs	src/color/metrics/image/tests.rs
+moved	src/geometry/meet_solver/verify_fixture_tests.rs	src/geometry/meet_solver/verify/fixture_tests.rs
+moved	src/geometry/tool/gpu_twin_lost_exit_tests.rs	src/geometry/tool/gpu_twin_tests/lost_exit_tests.rs
+moved	src/optics/chromophore/reference_validation_tests.rs	src/optics/chromophore/reference_validation/tests.rs
+moved	src/optics/chromophore/resolve_tests.rs	src/optics/chromophore/resolve/tests.rs
+moved	src/optics/chromophore/resolve_treatment_tests.rs	src/optics/chromophore/resolve/treatment_tests.rs
+moved	src/optics/chromophore/solver_body_tests.rs	src/optics/chromophore/solver/body_tests.rs
+moved	src/optics/chromophore/solver_fermi_tests.rs	src/optics/chromophore/solver/fermi_tests.rs
+moved	src/optics/chromophore/solver_tests.rs	src/optics/chromophore/solver/tests.rs
+moved	src/optics/fluorescence_tests.rs	src/optics/fluorescence/tests.rs
+moved	src/optics/raytracer/absorption_o16_tests.rs	src/optics/raytracer/absorption/colorless_mechanism_tests.rs
+moved	src/optics/raytracer/absorption_tests.rs	src/optics/raytracer/absorption/inline_tests.rs
+moved	src/optics/raytracer/environment/d65_spd_380_780_10nm.inc	src/optics/raytracer/environment/spectral/d65_table.rs
+moved	src/optics/raytracer/environment/rig_channels.rs	src/optics/raytracer/environment/rig/channels.rs
+moved	src/optics/raytracer/environment/tests_baseline.rs	src/optics/raytracer/environment/tests/baseline_tests.rs
+moved	src/optics/raytracer/environment/tests_presets.rs	src/optics/raytracer/environment/tests/preset_tests.rs
+moved	src/optics/raytracer/refraction/tests_directions.rs	src/optics/raytracer/refraction/tests/directions_match_tests.rs
+moved	src/optics/raytracer/refraction/tests_eigenmode.rs	src/optics/raytracer/refraction/tests/entry_eigenmode_selection_tests.rs
+moved	src/optics/raytracer/uniaxial_fresnel/tests_bank.rs	src/optics/raytracer/uniaxial_fresnel/tests/bank_tests.rs
+moved	src/optics/raytracer/uniaxial_fresnel/tests_linalg.rs	src/optics/raytracer/uniaxial_fresnel/tests/linalg_tests.rs
+moved	src/renderer/cpu_frame_tests.rs	src/renderer/cpu_frame/tests.rs
+moved	src/renderer/env_map_distribution.rs	src/renderer/env_map/env_map_distribution.rs
+moved	src/renderer/env_map_hdr.rs	src/renderer/env_map/env_map_hdr.rs
+moved	src/renderer/env_map_levels.rs	src/renderer/env_map/env_map_levels.rs
+moved	src/renderer/env_map_rotation.rs	src/renderer/env_map/env_map_rotation.rs
+moved	src/renderer/env_map_spectrum.rs	src/renderer/env_map/env_map_spectrum.rs
+moved	src/renderer/env_map_tests.rs	src/renderer/env_map/tests.rs
+moved	src/renderer/gpu/bisect_anchor_tests.rs	src/renderer/bisect_anchor_tests.rs
+moved	src/renderer/gpu/estimator_check/image_comparison_aggregate_tests.rs	src/renderer/gpu/estimator_check/image_comparison/aggregate_tests.rs
+moved	src/renderer/gpu/estimator_check/image_comparison_tray_tests.rs	src/renderer/gpu/estimator_check/image_comparison/tray_shadow_tests.rs
+moved	src/renderer/gpu/pipeline_cache_tests.rs	src/renderer/gpu/pipeline_cache/tests.rs
+moved	src/renderer/gpu/shader_array_rule_global_tests.rs	src/renderer/shader_validation_tests/array_rule/global.rs
+moved	src/renderer/gpu/shader_array_rule_record_tests.rs	src/renderer/shader_validation_tests/array_rule/tables/records.rs
+moved	src/renderer/gpu/shader_array_rule_snippet_tests.rs	src/renderer/shader_validation_tests/array_rule/snippets.rs
+moved	src/renderer/gpu/shader_array_rule_table_tests.rs	src/renderer/shader_validation_tests/array_rule/tables.rs
+moved	src/renderer/gpu/shader_array_rule_tests.rs	src/renderer/shader_validation_tests/array_rule.rs
+moved	src/renderer/gpu/shader_hoist_parts_tests.rs	src/renderer/shader_validation_tests/hoist_parts.rs
+moved	src/renderer/gpu/shader_perf_pins_tests.rs	src/renderer/shader_validation_tests/perf_pins.rs
+moved	src/renderer/gpu/shader_scatter_units_tests.rs	src/renderer/shader_validation_tests/scatter_units.rs
+moved	src/renderer/gpu/shader_text_pins_tests.rs	src/renderer/shader_validation_tests/text_pins.rs
+moved	src/renderer/gpu/shader_tile_error_tests.rs	src/renderer/shader_validation_tests/tile_error.rs
+moved	src/renderer/gpu/shader_validation_cie_tables_tests.rs	src/renderer/shader_validation_tests/copies/cie_tables.rs
+moved	src/renderer/gpu/shader_validation_const_copies_tests.rs	src/renderer/shader_validation_tests/copies/consts.rs
+moved	src/renderer/gpu/shader_validation_constants_tests.rs	src/renderer/shader_validation_tests/constants.rs
+moved	src/renderer/gpu/shader_validation_copies_tests.rs	src/renderer/shader_validation_tests/copies.rs
+moved	src/renderer/gpu/shader_validation_ew_tests.rs	src/renderer/shader_validation_tests/ew.rs
+moved	src/renderer/gpu/shader_validation_layout_kinds_tests.rs	src/renderer/shader_validation_layout_tests/kinds.rs
+moved	src/renderer/gpu/shader_validation_layout_tests.rs	src/renderer/shader_validation_layout_tests.rs
+moved	src/renderer/gpu/shader_validation_sorted_tests.rs	src/renderer/shader_validation_sorted_tests.rs
+moved	src/renderer/gpu/shader_validation_tests.rs	src/renderer/shader_validation_tests.rs
+moved	src/renderer/gpu/shader_validation_whitted_tests.rs	src/renderer/shader_validation_whitted_tests.rs
+moved	src/renderer/gpu/shader_zone_slots_tests.rs	src/renderer/shader_validation_tests/zone_slots.rs
+moved	src/renderer/gpu/timing_tests.rs	src/renderer/gpu/timing/tests.rs
+moved	src/renderer/gpu/transport_check/p2_uniaxial_fresnel.rs	src/renderer/gpu/transport_check/uniaxial_fresnel.rs
+moved	src/renderer/gpu/transport_check/p6_exit_splitting.rs	src/renderer/gpu/transport_check/exit_splitting.rs
+moved	src/renderer/gpu/transport_check/surface_tests.rs	src/renderer/gpu/transport_check/surface/tests.rs
+moved	src/renderer/gpu/whitted/native_dispatch_tests.rs	src/renderer/gpu/whitted/native_dispatch/tests.rs
+moved	src/renderer/gpu/whitted/web_dispatch_tests.rs	src/renderer/gpu/whitted/web_dispatch/tests.rs
+moved	src/renderer/gpu/z_stats.rs	src/renderer/z_stats.rs
+moved	src/renderer/gpu/zoned_cases.rs	src/renderer/zoned_cases.rs
+moved	src/renderer/gpu_backend/warm_plan_decline_tests.rs	src/renderer/gpu_backend/warm_plan/decline_tests.rs
+moved	src/renderer/gpu_backend/whitted_native.rs	src/renderer/gpu_backend/whitted/native.rs
+moved	src/renderer/gpu_backend/whitted_native_tests.rs	src/renderer/gpu_backend/whitted/native/tests.rs
+moved	src/renderer/live_cpu_budget.rs	src/renderer/tonemap/live_cpu_budget.rs
+moved	src/renderer/path_cache/bounce_scalar.rs	src/renderer/path_cache/bounce/scalar_bounce.rs
+moved	src/renderer/path_cache/bounce_uniaxial.rs	src/renderer/path_cache/bounce/crystal_bounce.rs
+moved	src/renderer/path_cache/build_merge.rs	src/renderer/path_cache/build/merged.rs
+moved	src/renderer/path_cache/build_nodes.rs	src/renderer/path_cache/build/nodes.rs
+moved	src/renderer/path_cache/persist_create.rs	src/renderer/path_cache/persist/create_folder.rs
+moved	src/renderer/path_cache/persist_json.rs	src/renderer/path_cache/persist/json.rs
+moved	src/renderer/path_cache/persist_meta.rs	src/renderer/path_cache/persist/meta_read.rs
+moved	src/renderer/path_cache/tests_build_refusal.rs	src/renderer/path_cache/tests_build/refusal.rs
+moved	src/renderer/path_cache/tests_persist_claim.rs	src/renderer/path_cache/tests_persist/claim.rs
+moved	src/renderer/path_cache/tests_persist_tiles.rs	src/renderer/path_cache/tests_persist/tiles.rs
+moved	src/renderer/path_cache/tests_shade_residual_diagnosis.rs	src/renderer/path_cache/tests_shade_residual/diagnosis.rs
+moved	src/renderer/path_cache/tests_shade_residual_paired.rs	src/renderer/path_cache/tests_shade_residual/paired.rs
+moved	src/renderer/path_cache/tests_shade_residual_report.rs	src/renderer/path_cache/tests_shade_residual/report.rs
+moved	src/renderer/path_cache/tests_shade_residual_scan.rs	src/renderer/path_cache/tests_shade_residual/scan.rs
+moved	src/renderer/whitted/tint_tests.rs	src/renderer/whitted/tint/tests.rs
+moved	src/renderer/whitted/zoned_tint_tests.rs	src/renderer/whitted/zoned_tint/tests.rs
+removed	src/renderer/beam/	151	the beam engine is not in the tree
+removed	src/renderer/gpu/beam/	45	the beam engine is not in the tree
+removed	src/renderer/shaders/beam/	7	the beam engine is not in the tree
+removed	src/renderer/accel_beam.rs	1	the beam engine is not in the tree
+removed	src/renderer/gpu_backend/backend/beam.rs	1	the beam engine is not in the tree
+removed	src/renderer/gpu_backend/backend/beam_loss_tests.rs	1	the beam engine is not in the tree
+removed	src/renderer/gpu_backend/backend/warmup_beam_tests.rs	1	the beam engine is not in the tree
+removed	src/renderer/path_cache/persist_beam.rs	1	the beam engine is not in the tree
+removed	src/renderer/path_cache/persist_beam_tests.rs	1	the beam engine is not in the tree
+removed	src/renderer/path_cache/tests_bounce_beam.rs	1	the beam engine is not in the tree
+removed	src/renderer/path_cache/tests_key_beam.rs	1	the beam engine is not in the tree
+removed	src/color/metrics/accumulate.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	src/color/metrics/birefringent.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	src/color/metrics/classify.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	src/color/metrics/fan.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	src/color/metrics/lighting.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	src/color/metrics/ray_trace.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	src/color/metrics/scintillation.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	src/color/metrics/scintillation_pole_tests.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	src/color/metrics/visibility.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	src/renderer/adaptive/tests_offset.rs	1	the adaptive tile measure takes no noise offset
+removed	src/renderer/gpu_backend/backend/reference.rs	1	the GPU backend has no reference pass
+removed	../../Cargo.toml	1	named by an include of a test only; a hash input lies in build.rs, build, src or data
+removed	../../docs/chromophores/calibration-records.md	1	named by an include of a test only; a hash input lies in build.rs, build, src or data
+removed	../../scripts/retest.sh	1	named by an include of a test only; a hash input lies in build.rs, build, src or data
+removed	benches/tracer_cpu.rs	1	named by an include of a test only; a hash input lies in build.rs, build, src or data
+removed	docs/gpu.md	1	named by an include of a test only; a hash input lies in build.rs, build, src or data
+removed	tests/raytracer_tests/pleochroic_biaxial_wiring.rs	1	named by an include of a test only; a hash input lies in build.rs, build, src or data

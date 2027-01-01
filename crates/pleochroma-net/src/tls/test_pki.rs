@@ -14,6 +14,7 @@ pub enum Validity {
     /// Valid from yesterday to next month.
     Valid,
     /// Expired yesterday.
+    #[cfg(test)]
     Expired,
 }
 
@@ -24,6 +25,43 @@ pub struct TestCa {
     pub(crate) der: CertificateDer<'static>,
     /// The CA certificate as PEM.
     pub(crate) pem: String,
+}
+
+/// The server config of a coordinator on `127.0.0.1` for another crate's test of its connect
+/// path.
+///
+/// The client's certificate bundle (`ca.pem`, `client.pem` and `client.key`) is written into
+/// `client_dir`; the CA's key stays in memory.
+///
+/// # Panics
+///
+/// When the bundle cannot be written or the config cannot be built.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn loopback_mtls(client_dir: &std::path::Path) -> std::sync::Arc<rustls::ServerConfig> {
+    let ca = TestCa::new("pleochroma test CA");
+    let server = ca.leaf(
+        &["127.0.0.1"],
+        ExtendedKeyUsagePurpose::ServerAuth,
+        Validity::Valid,
+    );
+    let client = ca.leaf(
+        &["test-client"],
+        ExtendedKeyUsagePurpose::ClientAuth,
+        Validity::Valid,
+    );
+    for (name, pem) in [
+        ("ca.pem", &ca.pem),
+        ("client.pem", &client.pem),
+        ("client.key", &client.key_pem),
+    ] {
+        std::fs::write(client_dir.join(name), pem).expect("the client bundle is written");
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(ca.der)
+        .expect("the CA certificate is a trust anchor");
+    super::server_config(roots, vec![server.der], server.key).expect("the server config builds")
 }
 
 /// A certificate with its private key.
@@ -75,6 +113,7 @@ impl TestCa {
                 params.not_before = now - Duration::days(1);
                 params.not_after = now + Duration::days(30);
             }
+            #[cfg(test)]
             Validity::Expired => {
                 params.not_before = now - Duration::days(10);
                 params.not_after = now - Duration::days(1);

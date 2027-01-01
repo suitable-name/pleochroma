@@ -1,6 +1,8 @@
 import { ComboBox, CheckBox } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { WrappedNote } from "wrapped_note.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { FieldCaption, TipBox } from "../tip_box.slint";
 
 // The "Adaptive Sampling" check box and its "Target Noise" combo, shared by the still export
 // dialog and the tilt video section; each host binds its own persisted model properties.
@@ -16,41 +18,47 @@ export component AdaptiveSamplingControls inherits VerticalLayout {
     in-out property <int> target_index: 1;
     in property <bool> ray_traced: false;
     in property <bool> enabled: true;
+    // Why the controls are greyed out; empty while they are not.
+    in property <string> reason;
 
     spacing: 6px;
 
     property <string> box_hint: root.ray_traced
         ? "Adaptive sampling is for the path tracer."
         : "Stop each part of the picture once it is clean enough, instead of tracing every pixel to the full sample count. The samples setting becomes the most any part gets.";
+    // The box's tooltip: why it is locked, else what it does.
+    property <string> locked_hint: root.reason != "" ? root.reason : "Export settings are locked.";
+    property <string> box_tip: !root.enabled ? root.locked_hint : root.reason != "" ? root.reason : root.box_hint;
+    property <string> target_hint: "How clean each part of the picture must be before it stops. Fine takes the most samples, Draft the fewest.";
 
     Rectangle {
         height: adaptive_box.preferred-height;
-        Tooltip { text: @markdown("\{root.box_hint}"); }
         adaptive_box := CheckBox {
             text: "Adaptive Sampling";
             checked <=> root.adaptive;
             enabled: root.enabled && !root.ray_traced;
-            accessible-description: "Stops each part of the picture once it is clean enough. The samples setting becomes the maximum.";
+            accessible-description: root.box_tip;
         }
+        Tooltip { TooltipText { text: @markdown("\{root.box_tip}"); } }
     }
 
     if root.adaptive && !root.ray_traced: VerticalLayout {
         spacing: 4px;
-        Rectangle {
-            height: noise_caption.preferred-height;
-            Tooltip { text: @markdown("How clean each part of the picture must be before it stops. Fine takes the most samples, Draft the fewest."); }
-            noise_caption := Text {
-                text: "Target Noise";
-                font-size: 10px;
-                color: Theme.text-muted;
-                accessible-role: AccessibleRole.text;
-            }
+        FieldCaption {
+            font_size: 10px;
+            text: "Target Noise";
+            hint: root.target_hint;
         }
-        ComboBox {
-            accessible-label: "Target Noise";
-            model: ["Fine", "Standard", "Draft"];
-            current-index <=> root.target_index;
-            enabled: root.enabled;
+        target_tip := TipBox {
+            hint: root.target_hint;
+            reason: root.enabled ? "" : root.locked_hint;
+            ComboBox {
+                accessible-label: "Target Noise";
+                accessible-description: target_tip.said;
+                model: ["Fine", "Standard", "Draft"];
+                current-index <=> root.target_index;
+                enabled: root.enabled;
+            }
         }
     }
 

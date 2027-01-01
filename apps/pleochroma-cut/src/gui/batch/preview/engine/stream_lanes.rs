@@ -12,127 +12,73 @@
 //! the CPU itself, as the local lanes do. The router opens the stream as soon as the backend is
 //! ready and publishes its submit handle; the producers pick it up per design.
 //!
-//! A producer leaves only when the queue is empty, the remote lane is done and no item is open
-//! (submitted, queued for the CPU or being encoded): an item handed back after a device loss
-//! lands in the retry pile before it stops being open, so it is never stranded.
+//! A producer leaves only when the queue is empty and nothing can come back: every view in the
+//! stream (submitted, queued for the CPU or being encoded) holds a guard of the queue until it
+//! is finished, as every remote dispatcher does. A view handed back after a device loss lands
+//! in the retry pile before its guard drops, so it is never stranded.
 
 use super::{
-    LOCAL_IDLE_POLL, LaneShared, LocalGpu, Origin, PreviewItem, RecordRevision, ResolvedDesign,
-    catch_local_render, finish_from, job_for, panic_message,
+    LaneShared, PreviewItem, RecordRevision, ResolvedDesign,
+    local_lane::{LocalGpu, catch_local_render, cut_off},
     pipeline::{PUSH_INTERVAL, busy_percent},
-    push_progress, resolve_design,
+    progress::{BusyLane, LiveProgress, LocalLoad, Origin, push_progress},
+    resolve_design,
+    save::finish_from,
 };
 use crate::{
     MainWindow,
     bridge::preview_render::{self, PreparedView, ViewScene, finish_view},
+    gui::{
+        background::{guarded, panic_text},
+        batch::{
+            batch_queue::MayReturn,
+            lanes::{run_lane, start_up_to},
+        },
+        thread_start::start_scoped,
+    },
 };
-use glam::Vec3;
 use pleochroma::renderer::gpu_backend::{
-    GpuBackend, GpuStream, StreamConfig, StreamItem, StreamOutcome, StreamStats, StreamSubmitter,
+    GpuStream, StreamConfig, StreamItem, StreamOutcome, StreamStats, StreamSubmitter,
 };
 use slint::Weak;
 use std::{
-    collections::{HashMap, VecDeque},
     panic::{self, AssertUnwindSafe},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::RecvTimeoutError,
     },
-    thread,
+    thread::{self, Scope},
     time::{Duration, Instant},
 };
 
+mod book;
+mod post_queue;
+#[cfg(test)]
+mod tests;
+
+use book::StreamBook;
+use post_queue::{CloseOnDrop, Consumer, ConsumerGuard, PostQueue};
+
 /// Threads that encode finished pictures to PNG and save designs.
-const ENCODE_WORKERS: usize = 2;
+const ENCODE_WORKERS: u32 = 2;
 /// Threads that trace the pictures the GPU declined on the CPU (the CPU permits bound the
 /// tracer threads they start).
-const CPU_WORKERS: usize = 2;
+const CPU_WORKERS: u32 = 2;
+/// What a thread of this pipeline is called in the log.
+const STREAM_THREAD: &str = "a preview stream thread";
 /// How often the router logs the stream's counters.
 const LOG_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the router looks whether the graphics card is there.
+const ACQUIRE_POLL: Duration = Duration::from_millis(15);
 
 /// One view in flight: what to record when it finishes, and its scene for the CPU tracer.
-struct Pending {
+struct Pending<'q> {
     item: PreviewItem,
     revision: RecordRevision,
     scene: ViewScene,
-}
-
-/// Work waiting for the encode pool and for the CPU workers.
-#[derive(Default)]
-struct PostState {
-    encode: VecDeque<(Pending, Vec<Vec3>)>,
-    cpu: VecDeque<Pending>,
-    closed: bool,
-}
-
-/// The two hand-off queues behind one lock.
-#[derive(Default)]
-struct PostQueue {
-    state: Mutex<PostState>,
-    ready: Condvar,
-}
-
-impl PostQueue {
-    fn lock(&self) -> MutexGuard<'_, PostState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn push_encode(&self, pending: Pending, accum: Vec<Vec3>) {
-        self.lock().encode.push_back((pending, accum));
-        self.ready.notify_all();
-    }
-
-    fn push_cpu(&self, pending: Pending) {
-        self.lock().cpu.push_back(pending);
-        self.ready.notify_all();
-    }
-
-    /// No more work comes: the workers leave once their queue is empty.
-    fn close(&self) {
-        self.lock().closed = true;
-        self.ready.notify_all();
-    }
-
-    /// Pictures waiting for a worker.
-    fn waiting(&self) -> usize {
-        let state = self.lock();
-        state.encode.len() + state.cpu.len()
-    }
-
-    /// The next result to encode, blocking; `None` once the queue is closed and empty.
-    fn next_encode(&self) -> Option<(Pending, Vec<Vec3>)> {
-        let mut state = self.lock();
-        loop {
-            if let Some(job) = state.encode.pop_front() {
-                return Some(job);
-            }
-            if state.closed {
-                return None;
-            }
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    /// The next declined picture for the CPU, blocking; `None` once closed and empty.
-    fn next_cpu(&self) -> Option<Pending> {
-        let mut state = self.lock();
-        loop {
-            if let Some(job) = state.cpu.pop_front() {
-                return Some(job);
-            }
-            if state.closed {
-                return None;
-            }
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
+    /// The producers wait while this view may still come back to the retry pile.
+    back: MayReturn<'q, PreviewItem>,
 }
 
 /// Whether producers can submit to a GPU stream.
@@ -146,32 +92,30 @@ enum Link {
 }
 
 /// What the producers, the router and the workers share.
-struct Hub {
+struct Hub<'q> {
     link: Mutex<Link>,
     next_id: AtomicU64,
-    /// Views submitted to the stream and not answered yet, by stream id.
-    pending: Mutex<HashMap<u64, Pending>>,
-    /// Views submitted to the stream and not answered yet.
-    in_stream: AtomicUsize,
-    /// Views submitted, queued for the CPU or being encoded: the producers' exit gate.
-    open_items: AtomicUsize,
+    /// Views submitted to the stream and not answered yet, by stream id; its size is the
+    /// count of views in the stream.
+    book: StreamBook<Pending<'q>>,
     producers_alive: AtomicUsize,
     /// The one cancel flag of every stream item, raised by the router when the batch cancels.
     item_cancel: Arc<AtomicBool>,
-    post: PostQueue,
+    post: PostQueue<Pending<'q>>,
+    /// Set with the first sign of a lost device, so that it is logged once.
+    card_lost: AtomicBool,
 }
 
-impl Hub {
-    fn new(producers: usize) -> Self {
+impl Hub<'_> {
+    fn new() -> Self {
         Self {
             link: Mutex::new(Link::Opening),
             next_id: AtomicU64::new(0),
-            pending: Mutex::new(HashMap::new()),
-            in_stream: AtomicUsize::new(0),
-            open_items: AtomicUsize::new(0),
-            producers_alive: AtomicUsize::new(producers),
+            book: StreamBook::default(),
+            producers_alive: AtomicUsize::new(0),
             item_cancel: Arc::new(AtomicBool::new(false)),
             post: PostQueue::default(),
+            card_lost: AtomicBool::new(false),
         }
     }
 
@@ -186,22 +130,20 @@ impl Hub {
     fn set_link(&self, link: Link) {
         *self.link.lock().unwrap_or_else(PoisonError::into_inner) = link;
     }
-
-    fn take_pending(&self, id: u64) -> Option<Pending> {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id)
-    }
-
-    /// An item is finished, or handed back to the retry pile.
-    fn release_item(&self) {
-        self.open_items.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 /// Counts a producer out when it ends, whatever ended it.
 struct AliveGuard<'a>(&'a AtomicUsize);
+
+impl<'a> AliveGuard<'a> {
+    /// Counts a producer in. Take it before the producer's thread starts: a refused start
+    /// drops it, which counts the producer out again.
+    #[must_use = "the producer is counted out when the guard drops"]
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
 
 impl Drop for AliveGuard<'_> {
     fn drop(&mut self) {
@@ -209,82 +151,120 @@ impl Drop for AliveGuard<'_> {
     }
 }
 
-/// Runs the whole local side of one batch and returns when every view is finished.
+/// Starts the encode pool and the processor workers. A refused worker is not counted in, and
+/// with none of a kind left the thread that has a picture finishes it itself.
+fn start_workers<'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    shared: &'scope LaneShared<'_>,
+    hub: &'scope Hub<'_>,
+    ui_weak: &'scope Weak<MainWindow>,
+    lost: &'scope AtomicU32,
+) {
+    start_up_to(ENCODE_WORKERS, "preview-encoder", || {
+        let alive = hub.post.consumer(Consumer::Encode);
+        let ui = ui_weak.clone();
+        start_scoped("preview-encoder", scope, move || {
+            run_lane(lost, STREAM_THREAD, move || {
+                run_encoder(shared, hub, &ui, alive);
+            });
+        })
+    });
+    start_up_to(CPU_WORKERS, "preview-processor", || {
+        let alive = hub.post.consumer(Consumer::Cpu);
+        let ui = ui_weak.clone();
+        start_scoped("preview-processor", scope, move || {
+            run_lane(lost, STREAM_THREAD, move || {
+                run_cpu_worker(shared, hub, &ui, alive);
+            });
+        })
+    });
+}
+
+/// Runs the whole local side of one batch and returns when every view is finished. The calling
+/// thread is one of the `producers`; a thread of the pipeline that ends by a panic is counted in
+/// `lost`.
 pub(super) fn run_stream_lanes(
     shared: &LaneShared<'_>,
     gpu: &LocalGpu,
     ui_weak: &Weak<MainWindow>,
-    remote_lane_done: &AtomicBool,
     producers: usize,
+    lost: &AtomicU32,
 ) {
-    let hub = Hub::new(producers);
+    let hub = Hub::new();
     let hub = &hub;
     thread::scope(|scope| {
-        for _ in 0..ENCODE_WORKERS {
+        // Declared first, so it drops last. The body does not unwind (every thread's work runs
+        // in `run_lane`), so the queue closes only after the producers and the router were
+        // joined, and the workers then leave.
+        let _close = CloseOnDrop(&hub.post);
+        start_workers(scope, shared, hub, ui_weak, lost);
+        // Counted in before the router starts, so it cannot see zero too early.
+        let alive = AliveGuard::enter(&hub.producers_alive);
+        let end = RouterEnd {
+            shared,
+            hub,
+            ui_weak,
+        };
+        let router = start_scoped("preview-router", scope, move || {
+            run_lane(lost, STREAM_THREAD, move || run_router(end, gpu));
+        })
+        .inspect_err(|error| {
+            tracing::warn!("The preview stream router did not start: {error}");
+        })
+        .ok();
+        let others = u32::try_from(producers.saturating_sub(1)).unwrap_or(u32::MAX);
+        let lanes = start_up_to(others, "preview-producer", || {
+            let alive = AliveGuard::enter(&hub.producers_alive);
             let ui = ui_weak.clone();
-            scope.spawn(move || run_encoder(shared, hub, &ui));
-        }
-        for _ in 0..CPU_WORKERS {
-            let ui = ui_weak.clone();
-            scope.spawn(move || run_cpu_worker(shared, hub, &ui));
-        }
-        let router_ui = ui_weak.clone();
-        let router = scope.spawn(move || run_router(shared, gpu, hub, &router_ui));
-        let lanes: Vec<_> = (0..producers)
-            .map(|_| {
-                let ui = ui_weak.clone();
-                scope.spawn(move || run_producer(shared, hub, &ui, remote_lane_done))
+            start_scoped("preview-producer", scope, move || {
+                run_lane(lost, STREAM_THREAD, move || {
+                    run_producer(shared, hub, &ui, alive);
+                });
             })
-            .collect();
-        for lane in lanes {
+        });
+        run_lane(lost, STREAM_THREAD, move || {
+            run_producer(shared, hub, ui_weak, alive);
+        });
+        for lane in lanes.into_iter().chain(router) {
+            // `run_lane` has caught a panic already.
             let _ = lane.join();
         }
-        let _ = router.join();
-        hub.post.close();
     });
 }
 
 /// One producer: claims designs and prepares or renders them until nothing is left.
-fn run_producer(
-    shared: &LaneShared<'_>,
-    hub: &Hub,
+fn run_producer<'q>(
+    shared: &LaneShared<'q>,
+    hub: &Hub<'q>,
     ui_weak: &Weak<MainWindow>,
-    remote_lane_done: &AtomicBool,
+    alive: AliveGuard<'_>,
 ) {
-    let _alive = AliveGuard(&hub.producers_alive);
-    loop {
-        if shared.cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        // Both read BEFORE the claim, so an empty claim that follows them is final: a requeue
-        // lands in the retry pile before its item stops being open.
-        let remote_finished = remote_lane_done.load(Ordering::Acquire);
-        let busy = hub.open_items.load(Ordering::Acquire);
-        let items = shared
-            .queue
-            .claim_local_design(|a: &PreviewItem, b: &PreviewItem| a.entry_id == b.entry_id);
-        if items.is_empty() {
-            if remote_finished && busy == 0 {
-                break;
-            }
-            thread::sleep(LOCAL_IDLE_POLL);
-            continue;
-        }
+    let _alive = alive;
+    while let Some(items) = shared
+        .queue
+        .next_local_design(shared.cancel, |a: &PreviewItem, b: &PreviewItem| {
+            a.entry_id == b.entry_id
+        })
+    {
         produce_design(shared, hub, ui_weak, &items);
     }
 }
 
 /// Resolves one design once, then sends each of its views to the stream (or the CPU).
-fn produce_design(
-    shared: &LaneShared<'_>,
-    hub: &Hub,
+fn produce_design<'q>(
+    shared: &LaneShared<'q>,
+    hub: &Hub<'q>,
     ui_weak: &Weak<MainWindow>,
     items: &[PreviewItem],
 ) {
     let Some(first) = items.first() else {
         return;
     };
-    let Some(resolved) = resolve_design(shared.ctx, first.entry_id) else {
+    let Some(resolved) = resolve_design(shared.ctx, first.entry_id, shared.cancel) else {
+        // A material pick the cancel cut off leaves the views alone.
+        if cut_off(shared, None) {
+            return;
+        }
         for item in items {
             finish_from(
                 shared,
@@ -318,10 +298,19 @@ fn render_on_cpu(
     item: PreviewItem,
     resolved: &ResolvedDesign,
 ) {
-    let job = job_for(shared.ctx, resolved);
-    let bytes = catch_local_render(item.view, shared.ctx.gpu_retired, || {
-        preview_render::render_view(&job, item.view, &GpuBackend::disabled())
-    });
+    let job = resolved.job(shared.ctx);
+    let drawn = {
+        let _busy = BusyLane::enter(shared, ui_weak);
+        catch_local_render(item.view, || {
+            #[cfg(test)]
+            super::local_lane::note_trace(shared.ctx);
+            preview_render::render_view(&job, item.view, shared.cancel)
+        })
+    };
+    let bytes = drawn.map(|drawn| shared.tally.traced_picture(drawn));
+    if cut_off(shared, bytes.as_ref()) {
+        return;
+    }
     finish_from(
         shared,
         ui_weak,
@@ -335,25 +324,38 @@ fn render_on_cpu(
 
 /// Prepares one view and submits it to the stream; a view the GPU cannot take goes to the CPU
 /// workers.
-fn submit_view(
-    shared: &LaneShared<'_>,
-    hub: &Hub,
+fn submit_view<'q>(
+    shared: &LaneShared<'q>,
+    hub: &Hub<'q>,
     ui_weak: &Weak<MainWindow>,
     submitter: &StreamSubmitter,
     item: PreviewItem,
     resolved: &ResolvedDesign,
 ) {
-    let job = job_for(shared.ctx, resolved);
+    let job = resolved.job(shared.ctx);
     let prepared = panic::catch_unwind(AssertUnwindSafe(|| {
         preview_render::prepare_view(&job, item.view)
     }));
     let PreparedView { scene, picture } = match prepared {
-        Ok(prepared) => prepared,
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(error)) => {
+            tracing::warn!("A {:?} view has no valid camera: {error}", item.view);
+            finish_from(
+                shared,
+                ui_weak,
+                item.entry_id,
+                item.view,
+                None,
+                resolved.revision,
+                Origin::Local,
+            );
+            return;
+        }
         Err(payload) => {
             tracing::warn!(
                 "Preparing a {:?} view panicked: {}",
                 item.view,
-                panic_message(&*payload)
+                panic_text(&*payload)
             );
             finish_from(
                 shared,
@@ -371,86 +373,160 @@ fn submit_view(
         item,
         revision: resolved.revision,
         scene,
+        back: shared.queue.may_return(),
     };
-    hub.open_items.fetch_add(1, Ordering::AcqRel);
     let picture = match picture {
         Ok(picture) => picture,
         Err(decline) => {
             tracing::debug!("The GPU declines a {:?} view: {decline}", item.view);
-            hub.post.push_cpu(pending);
+            post_cpu(shared, hub, ui_weak, pending);
             return;
         }
     };
     let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
     let stream_item =
         StreamItem::new(id, picture, 0, job.spp).with_cancel(Arc::clone(&hub.item_cancel));
-    hub.in_stream.fetch_add(1, Ordering::AcqRel);
-    hub.pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(id, pending);
-    if submitter.submit(stream_item).is_err() {
-        // The stream closed under us; the item has no outcome, so the CPU takes it.
-        hub.in_stream.fetch_sub(1, Ordering::AcqRel);
-        if let Some(pending) = hub.take_pending(id) {
-            hub.post.push_cpu(pending);
+    hub.book.register(id, pending);
+    if submitter.submit_blocking(stream_item).is_err() {
+        // Admission failed, so the CPU takes the picture and completes its pending view. Only the
+        // side that removes the pending entry retires it: the router's cleanup after a lost
+        // device may have taken it already, and then it has counted it out itself.
+        if let Some(pending) = hub.book.retire(id) {
+            post_cpu(shared, hub, ui_weak, pending);
         }
     }
 }
 
-/// Records a finished view and closes its open item.
-fn finish_pending(
+/// Queues a declined picture for the CPU workers; with no CPU worker left the caller does the
+/// work itself.
+fn post_cpu<'q>(
     shared: &LaneShared<'_>,
-    hub: &Hub,
+    hub: &Hub<'q>,
     ui_weak: &Weak<MainWindow>,
-    pending: &Pending,
-    bytes: Option<Vec<u8>>,
+    pending: Pending<'q>,
 ) {
-    finish_from(
-        shared,
-        ui_weak,
-        pending.item.entry_id,
-        pending.item.view,
-        bytes,
-        pending.revision,
-        Origin::Local,
-    );
-    hub.release_item();
+    if let Some(pending) = hub.post.push_cpu(pending, shared.cancel) {
+        trace_pending(shared, ui_weak, pending);
+    }
 }
 
-/// Runs `f` under `catch_unwind`: a panic makes the view fail instead of the batch.
-fn guarded(f: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
-    panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
-        tracing::warn!("A preview view panicked: {}", panic_message(&*payload));
-        None
-    })
+/// Queues a finished GPU result for the encode pool; with no encode worker left the caller does
+/// the work itself.
+fn post_encode<'q>(
+    shared: &LaneShared<'_>,
+    hub: &Hub<'q>,
+    ui_weak: &Weak<MainWindow>,
+    pending: Pending<'q>,
+    accum: Vec<glam::Vec3>,
+) {
+    if let Some((pending, accum)) = hub.post.push_encode(pending, accum, shared.cancel) {
+        encode_pending(shared, ui_weak, pending, &accum);
+    }
+}
+
+/// Encodes a traced view and records it.
+fn encode_pending(
+    shared: &LaneShared<'_>,
+    ui_weak: &Weak<MainWindow>,
+    pending: Pending<'_>,
+    accum: &[glam::Vec3],
+) {
+    let (size, spp) = (pending.scene.size(), pending.scene.spp());
+    let bytes = guarded("encoding a preview view", || finish_view(size, accum, spp))
+        .ok()
+        .flatten();
+    finish_pending(shared, ui_weak, pending, bytes);
+}
+
+/// Traces a view on the processor and records it; a view the cancel cut off leaves no trace.
+fn trace_pending(shared: &LaneShared<'_>, ui_weak: &Weak<MainWindow>, pending: Pending<'_>) {
+    if shared.cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let (size, spp) = (pending.scene.size(), pending.scene.spp());
+    let drawn = {
+        let _busy = BusyLane::enter(shared, ui_weak);
+        guarded("tracing a preview view", || {
+            #[cfg(test)]
+            super::local_lane::note_trace(shared.ctx);
+            let (accum, lost) = pending.scene.trace_on_cpu(shared.cancel)?;
+            finish_view(size, &accum, spp).map(|png| (png, lost))
+        })
+        .ok()
+        .flatten()
+    };
+    let bytes = drawn.map(|drawn| shared.tally.traced_picture(drawn));
+    if cut_off(shared, bytes.as_ref()) {
+        return;
+    }
+    finish_pending(shared, ui_weak, pending, bytes);
+}
+
+/// Records a finished view and then counts it out. A panic while it is recorded (a failed
+/// save) is logged, the view is counted out all the same, and the worker lives on.
+fn finish_pending(
+    shared: &LaneShared<'_>,
+    ui_weak: &Weak<MainWindow>,
+    pending: Pending<'_>,
+    bytes: Option<Vec<u8>>,
+) {
+    let Pending {
+        item,
+        revision,
+        back,
+        ..
+    } = pending;
+    finish_open_item(|| {
+        finish_from(
+            shared,
+            ui_weak,
+            item.entry_id,
+            item.view,
+            bytes,
+            revision,
+            Origin::Local,
+        );
+    });
+    drop(back);
+}
+
+/// Runs `record` (the save of a finished view); a panic in it is logged instead of unwinding
+/// the worker.
+fn finish_open_item(record: impl FnOnce()) {
+    // `guarded` has logged a panic.
+    let _ = guarded("saving a preview view", record);
 }
 
 /// One encode worker: PNG-encodes the stream's results and saves finished designs.
-fn run_encoder(shared: &LaneShared<'_>, hub: &Hub, ui_weak: &Weak<MainWindow>) {
+fn run_encoder<'q>(
+    shared: &LaneShared<'_>,
+    hub: &Hub<'q>,
+    ui_weak: &Weak<MainWindow>,
+    alive: ConsumerGuard<'_, Pending<'q>>,
+) {
+    // Counts this worker out of the pool when it ends, so a push never waits for a dead one.
+    let _alive = alive;
     while let Some((pending, accum)) = hub.post.next_encode() {
-        let (size, spp) = (pending.scene.size(), pending.scene.spp());
-        let bytes = guarded(|| finish_view(size, &accum, spp));
-        finish_pending(shared, hub, ui_weak, &pending, bytes);
+        encode_pending(shared, ui_weak, pending, &accum);
     }
 }
 
 /// One CPU worker: traces the pictures the GPU declined.
-fn run_cpu_worker(shared: &LaneShared<'_>, hub: &Hub, ui_weak: &Weak<MainWindow>) {
+fn run_cpu_worker<'q>(
+    shared: &LaneShared<'_>,
+    hub: &Hub<'q>,
+    ui_weak: &Weak<MainWindow>,
+    alive: ConsumerGuard<'_, Pending<'q>>,
+) {
+    let _alive = alive;
     while let Some(pending) = hub.post.next_cpu() {
-        if shared.cancel.load(Ordering::Relaxed) {
-            hub.release_item();
-            continue;
-        }
-        let (size, spp) = (pending.scene.size(), pending.scene.spp());
-        let bytes = guarded(|| finish_view(size, &pending.scene.trace_on_cpu(), spp));
-        finish_pending(shared, hub, ui_weak, &pending, bytes);
+        trace_pending(shared, ui_weak, pending);
     }
 }
 
 /// Opens the stream once the GPU is acquired; `None` when it cannot be opened, or the batch has
 /// no producer left.
-fn open_stream(shared: &LaneShared<'_>, gpu: &LocalGpu, hub: &Hub) -> Option<GpuStream> {
+fn open_stream(shared: &LaneShared<'_>, gpu: &LocalGpu, hub: &Hub<'_>) -> Option<GpuStream> {
     let config = StreamConfig {
         size_hint: Some((
             shared.ctx.preview_size,
@@ -473,20 +549,64 @@ fn open_stream(shared: &LaneShared<'_>, gpu: &LocalGpu, hub: &Hub) -> Option<Gpu
                 }
             };
         }
-        thread::sleep(LOCAL_IDLE_POLL);
+        thread::sleep(ACQUIRE_POLL);
+    }
+}
+
+/// Writes the open card's figures, or closes them with `None`.
+fn set_card(progress: &Mutex<LiveProgress>, card: Option<LocalLoad>) {
+    progress
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .card = card;
+}
+
+/// The clock's write: the queue length always, the figures only while the card is open, so a
+/// lost card never comes back.
+fn note_card(progress: &Mutex<LiveProgress>, load: LocalLoad, waiting: u32) {
+    let mut progress = progress.lock().unwrap_or_else(PoisonError::into_inner);
+    progress.prepared_waiting = waiting;
+    if progress.card.is_some() {
+        progress.card = Some(load);
+    }
+}
+
+/// The router's end, whatever it is: the producers trace on the processor from now on, the
+/// views the stream never answered go back to the retry pile, and the card's figures leave the
+/// dialog.
+///
+/// It is a parameter of [`run_router`], which drops after every local: it settles after the
+/// stream was closed or dropped. At that moment no submit can succeed any more, and a view that
+/// is registered later is retired by its own producer (`submit_view`).
+struct RouterEnd<'a, 's, 'q> {
+    shared: &'a LaneShared<'s>,
+    hub: &'a Hub<'q>,
+    ui_weak: &'a Weak<MainWindow>,
+}
+
+impl Drop for RouterEnd<'_, '_, '_> {
+    fn drop(&mut self) {
+        self.hub.set_link(Link::Unavailable);
+        requeue_leftovers(self.shared, self.hub);
+        set_card(self.shared.progress, None);
+        push_progress(
+            self.ui_weak,
+            self.shared.design_total,
+            self.shared.local_lane_total,
+            self.shared.progress,
+        );
     }
 }
 
 /// The router: opens the stream, sends every outcome where it belongs and closes the stream.
-fn run_router(shared: &LaneShared<'_>, gpu: &LocalGpu, hub: &Hub, ui_weak: &Weak<MainWindow>) {
+fn run_router(end: RouterEnd<'_, '_, '_>, gpu: &LocalGpu) {
+    let (shared, hub, ui_weak) = (end.shared, end.hub, end.ui_weak);
     let Some(stream) = open_stream(shared, gpu, hub) else {
-        hub.set_link(Link::Unavailable);
         return;
     };
+    set_card(shared.progress, Some(LocalLoad::default()));
     hub.set_link(Link::Open(stream.submitter()));
     route_outcomes(shared, hub, ui_weak, &stream);
-    hub.set_link(Link::Unavailable);
-    requeue_leftovers(shared, hub);
     let stats = stream.close();
     tracing::info!(
         target: "pleochroma_cut::render_bench",
@@ -497,20 +617,21 @@ fn run_router(shared: &LaneShared<'_>, gpu: &LocalGpu, hub: &Hub, ui_weak: &Weak
         ring_barriers = stats.ring_barriers,
         "preview stream closed"
     );
+    drop(end);
 }
 
 /// Receives outcomes until every producer is gone and the stream holds nothing, or the stream
 /// ends (a device loss).
 fn route_outcomes(
     shared: &LaneShared<'_>,
-    hub: &Hub,
+    hub: &Hub<'_>,
     ui_weak: &Weak<MainWindow>,
     stream: &GpuStream,
 ) {
     let mut tick = Tick::new();
     loop {
         match stream.outcomes().recv_timeout(PUSH_INTERVAL) {
-            Ok(outcome) => route_one(shared, hub, outcome),
+            Ok(outcome) => route_one(shared, hub, ui_weak, outcome),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 mark_lost(shared, hub);
@@ -521,57 +642,59 @@ fn route_outcomes(
             hub.item_cancel.store(true, Ordering::Relaxed);
         }
         tick.run(shared, hub, ui_weak, stream);
-        if hub.producers_alive.load(Ordering::Acquire) == 0
-            && hub.in_stream.load(Ordering::Acquire) == 0
-        {
+        if hub.producers_alive.load(Ordering::Acquire) == 0 && hub.book.in_stream() == 0 {
             break;
         }
     }
 }
 
 /// Sends one outcome where it belongs.
-fn route_one(shared: &LaneShared<'_>, hub: &Hub, outcome: StreamOutcome) {
-    hub.in_stream.fetch_sub(1, Ordering::AcqRel);
-    let Some(pending) = hub.take_pending(outcome.id()) else {
+fn route_one(
+    shared: &LaneShared<'_>,
+    hub: &Hub<'_>,
+    ui_weak: &Weak<MainWindow>,
+    outcome: StreamOutcome,
+) {
+    // Only the side that removes the pending entry retires it (see `submit_view`).
+    let Some(pending) = hub.book.retire(outcome.id()) else {
         return;
     };
     match outcome {
-        StreamOutcome::Done { accum, .. } => hub.post.push_encode(pending, accum),
+        StreamOutcome::Done { accum, lost, .. } => {
+            // Kept and counted for the summary line, as a picture of the CPU workers is.
+            shared.tally.count_losses(&lost);
+            post_encode(shared, hub, ui_weak, pending, accum);
+        }
         StreamOutcome::Declined { reason, .. } => {
             tracing::debug!("The GPU declined a {:?} view: {reason}", pending.item.view);
-            hub.post.push_cpu(pending);
+            post_cpu(shared, hub, ui_weak, pending);
         }
-        StreamOutcome::Cancelled { .. } => hub.release_item(),
+        StreamOutcome::Cancelled { .. } => drop(pending),
         StreamOutcome::DeviceLost { .. } => {
             mark_lost(shared, hub);
+            // The view is in the retry pile before its guard drops, so a producer sees it.
             shared.queue.return_to_local(pending.item);
-            hub.release_item();
+            drop(pending.back);
         }
     }
 }
 
-/// The device is lost: retire the backend for this batch (as the local lanes do) and send the
-/// producers to the CPU.
-fn mark_lost(shared: &LaneShared<'_>, hub: &Hub) {
+/// The device is lost: end the link to the stream and send the producers to the CPU.
+fn mark_lost(shared: &LaneShared<'_>, hub: &Hub<'_>) {
     hub.set_link(Link::Unavailable);
-    if !shared.ctx.gpu_retired.swap(true, Ordering::Relaxed) {
+    // At once: outcomes of a lost device may still arrive for a while.
+    set_card(shared.progress, None);
+    if !hub.card_lost.swap(true, Ordering::Relaxed) {
         tracing::error!("The GPU stream ended; the rest of this preview batch renders on the CPU");
     }
 }
 
 /// Hands every view the stream never answered back to the retry pile, in id order.
-fn requeue_leftovers(shared: &LaneShared<'_>, hub: &Hub) {
-    let mut left: Vec<(u64, Pending)> = hub
-        .pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .drain()
-        .collect();
-    left.sort_by_key(|(id, _)| *id);
-    for (_, pending) in left {
-        hub.in_stream.fetch_sub(1, Ordering::AcqRel);
+fn requeue_leftovers(shared: &LaneShared<'_>, hub: &Hub<'_>) {
+    for (_, pending) in hub.book.drain_in_id_order() {
+        // The view is in the retry pile before its guard drops, so a producer sees it.
         shared.queue.return_to_local(pending.item);
-        hub.release_item();
+        drop(pending.back);
     }
 }
 
@@ -597,7 +720,7 @@ impl Tick {
     fn run(
         &mut self,
         shared: &LaneShared<'_>,
-        hub: &Hub,
+        hub: &Hub<'_>,
         ui_weak: &Weak<MainWindow>,
         stream: &GpuStream,
     ) {
@@ -614,17 +737,16 @@ impl Tick {
             self.busy_percent = percent;
         }
         self.previous = stats;
-        let in_flight = u32::try_from(hub.in_stream.load(Ordering::Relaxed)).unwrap_or(u32::MAX);
+        let in_flight = u32::try_from(hub.book.in_stream()).unwrap_or(u32::MAX);
         let waiting = u32::try_from(hub.post.waiting()).unwrap_or(u32::MAX);
-        {
-            let mut progress = shared
-                .progress
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            progress.local_active = in_flight;
-            progress.gpu_busy_percent = self.busy_percent;
-            progress.prepared_waiting = waiting;
-        }
+        note_card(
+            shared.progress,
+            LocalLoad {
+                active: in_flight,
+                busy_percent: self.busy_percent,
+            },
+            waiting,
+        );
         push_progress(
             ui_weak,
             shared.design_total,

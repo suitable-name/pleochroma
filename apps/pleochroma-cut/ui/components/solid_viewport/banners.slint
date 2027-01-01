@@ -1,3 +1,5 @@
+import { Theme } from "../../theme.slint";
+import { ScrollKeys } from "../scroll_keys.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { RenderJobsModel } from "../../models/render_jobs.slint";
 import { EditProblemBanner, ProblemBannerState } from "problem_banner.slint";
@@ -11,30 +13,94 @@ import { JobViewBanner } from "../render_jobs/job_view_banner.slint";
 // two banners about the editor's design (the first and the third) never show while the picture
 // is view-only.
 //
-// The host places it with explicit `x`, `y` and `width`, and `height: self.preferred-height`;
-// `room` is the height the column takes with the gap under it, 0 while no banner shows.
-export component DesignBanners inherits VerticalLayout {
-    // The most width a banner may take (the host's width less its margins).
+// The host bounds the slot between the toolbar and bottom controls. If the messages
+// together exceed that room, the column stays intact and scrolls inside the slot.
+export component DesignBanners inherits Rectangle {
     in property <length> avail: 760px;
-    out property <length> room: self.preferred-height > 0px ? self.preferred-height + 8px : 0px;
+    in property <length> height_budget: 10000px;
+    out property <length> natural_height: column.preferred-height;
+    out property <length> room: root.height > 0px ? root.height + 8px : 0px;
+    property <length> overflow_room: max(0px, root.natural_height - root.height);
+    property <bool> scrollable: root.height > 0px && root.overflow_room > 0px;
 
-    spacing: 8px;
-    alignment: start;
+    preferred-height: root.natural_height;
 
-    if !ViewportModel.view_only && ProblemBannerState.shown: HorizontalLayout {
-        alignment: center;
-        EditProblemBanner { room: root.avail; }
+    changed overflow_room => {
+        scroll.content-y = clamp(scroll.content-y, -root.overflow_room, 0px);
     }
-    if ProblemState.present: HorizontalLayout {
-        alignment: center;
-        ProblemBanner { avail: root.avail; }
+    changed natural_height => { scroll.content-y = 0px; }
+
+    function reveal_actions(top: length, row_height: length) {
+        if root.scrollable {
+            let from_top = top - root.absolute-position.y;
+            let adjustment = from_top < 0px || row_height >= root.height ? -from_top
+                : min(0px, root.height - from_top - row_height);
+            scroll.content-y = clamp(scroll.content-y + adjustment, -root.overflow_room, 0px);
+        }
     }
-    if !ViewportModel.view_only && VanishNoticeState.shown: HorizontalLayout {
-        alignment: center;
-        VanishNotice { room: root.avail; }
-    }
-    if RenderJobsModel.job_view_id >= 0: HorizontalLayout {
-        alignment: center;
-        JobViewBanner { avail: root.avail; }
+
+    scroll_keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-click: false;
+        focus-on-tab-navigation: root.scrollable;
+        key-pressed(event) => {
+            if !root.scrollable || !ScrollKeys.moves(event) { return reject; }
+            scroll.content-y = ScrollKeys.target(event, scroll.content-y,
+                scroll.content-height, scroll.height);
+            return accept;
+        }
+
+        scroll := Flickable {
+            width: parent.width;
+            height: parent.height;
+            content-width: root.width;
+            content-height: root.natural_height;
+            interactive: root.scrollable;
+            mouse-drag-pan-enabled: root.scrollable;
+
+            column := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: root.width;
+                height: self.preferred-height;
+                spacing: 8px;
+                alignment: start;
+
+                if !ViewportModel.view_only && ProblemBannerState.shown: HorizontalLayout {
+                    alignment: center;
+                    EditProblemBanner {
+                        room: root.avail;
+                        height_budget: root.height_budget;
+                        actions_focused(top, height) => { root.reveal_actions(top, height); }
+                    }
+                }
+                if ProblemState.present: HorizontalLayout {
+                    alignment: center;
+                    ProblemBanner { avail: root.avail; }
+                }
+                if !ViewportModel.view_only && VanishNoticeState.shown: HorizontalLayout {
+                    alignment: center;
+                    VanishNotice {
+                        room: root.avail;
+                        height_budget: root.height_budget;
+                        actions_focused(top, height) => { root.reveal_actions(top, height); }
+                    }
+                }
+                if RenderJobsModel.job_view_id >= 0: HorizontalLayout {
+                    alignment: center;
+                    JobViewBanner { avail: root.avail; }
+                }
+            }
+        }
+
+        if root.scrollable && scroll_keys.has-focus: Rectangle {
+            x: 8px;
+            width: max(0px, parent.width - 16px);
+            height: parent.height;
+            border-width: 2px;
+            border-radius: Theme.radius-md;
+            border-color: Theme.accent-cyan-hover;
+        }
     }
 }

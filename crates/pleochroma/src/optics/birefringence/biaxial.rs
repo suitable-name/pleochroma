@@ -2,10 +2,11 @@
 //! normals, eigenvector extraction, walk-off) and the general Poynting-direction formula.
 
 use super::{
-    helpers::{canonicalize_eigenvector_sign, cross_fma, dot_fma, stable_orthonormal_basis},
+    helpers::{canonicalize_eigenvector_sign, dot_fma, stable_orthonormal_basis},
     uniaxial::BirefringenceParams,
 };
 use glam::{Mat3, Vec3};
+#[cfg(test)]
 use std::cell::Cell;
 
 /// A biaxial crystal's optical indicatrix.
@@ -70,6 +71,7 @@ impl BiaxialIndicatrix {
 
     /// `1/n_i^2` for each principal index, in axis order -- the natural variable
     /// Fresnel's equation of the wave normals is quadratic in.
+    #[cfg(test)]
     pub(super) fn b_coeffs(&self) -> [f32; 3] {
         [
             1.0 / (self.n_alpha * self.n_alpha),
@@ -106,48 +108,52 @@ impl BiaxialIndicatrix {
     /// and the other root to `sin^2(theta)*b_e + cos^2(theta)*b_o` -- algebraically
     /// identical to `BirefringenceParams::effective_extraordinary_index`.
     ///
-    /// Near/exact degeneracy between two (or three) principal indices is detected up
-    /// front via `indices_are_degenerate` and short-circuited to the closed forms below.
-    /// They are exact and cheaper than the general solve; the threshold is the one that
-    /// keeps every uniaxial and isotropic result unchanged. Isotropic materials skip the
-    /// solve entirely; uniaxial ones (most gems in this crate's catalogue) reuse
-    /// `BirefringenceParams::effective_extraordinary_index` rather than duplicating its
-    /// algebra.
+    /// Equal principal indices take the exact isotropic or uniaxial limit. A small
+    /// nonzero difference still uses the two distinct optical eigenvalues.
     #[must_use]
     pub fn wave_indices(&self, wave_normal: Vec3) -> (f32, f32) {
+        #[cfg(test)]
+        WAVE_INDEX_SOLVES.with(|solves| solves.set(solves.get() + 1));
         let k = wave_normal.normalize_or_zero();
 
-        let alpha_beta_degenerate = Self::indices_are_degenerate(self.n_alpha, self.n_beta);
-        let beta_gamma_degenerate = Self::indices_are_degenerate(self.n_beta, self.n_gamma);
+        let alpha_beta_degenerate = self.n_alpha == self.n_beta;
+        let beta_gamma_degenerate = self.n_beta == self.n_gamma;
 
         if alpha_beta_degenerate && beta_gamma_degenerate {
             // Isotropic: all three principal indices agree, so every direction gives
             // exactly that index for both roots -- no quadratic (and no sqrt) needed.
-            let n = (self.n_alpha + self.n_beta + self.n_gamma) / 3.0;
-            return (n, n);
+            return (self.n_beta, self.n_beta);
         }
         if alpha_beta_degenerate {
             // Positive-uniaxial degeneracy: n_alpha == n_beta == n_o, n_gamma == n_e,
             // optic axis along principal axis 2 (gamma).
-            return Self::uniaxial_wave_indices(
-                k,
-                self.axes.z_axis,
-                f32::midpoint(self.n_alpha, self.n_beta),
-                self.n_gamma,
-            );
+            return Self::uniaxial_wave_indices(k, self.axes.z_axis, self.n_beta, self.n_gamma);
         }
         if beta_gamma_degenerate {
             // Negative-uniaxial degeneracy: n_beta == n_gamma == n_o, n_alpha == n_e,
             // optic axis along principal axis 0 (alpha).
-            return Self::uniaxial_wave_indices(
-                k,
-                self.axes.x_axis,
-                f32::midpoint(self.n_beta, self.n_gamma),
-                self.n_alpha,
-            );
+            return Self::uniaxial_wave_indices(k, self.axes.x_axis, self.n_beta, self.n_alpha);
         }
 
-        // Genuinely biaxial (no two principal indices numerically degenerate): the
+        // The shifted quadratic below assumes alpha <= beta <= gamma. A standalone
+        // indicatrix may permute the principal indices together with its frame.
+        if self.n_alpha > self.n_beta || self.n_beta > self.n_gamma {
+            let (_, _, m) = self.transverse_projection(k, self.coefficient_shifts());
+            let diagonal = m.x - m.z;
+            let off = 2.0 * m.y;
+            // The WGSL twin takes the square root of a fused sum, which `hypot` is not.
+            let radius_sq = diagonal.mul_add(diagonal, off * off);
+            let radius = radius_sq.sqrt();
+            let b_mid = 1.0 / (self.n_beta * self.n_beta);
+            // The WGSL twin rounds the product and the sum separately (no `fma`).
+            let half_lo = 0.5 * (m.x + m.z - radius);
+            let half_hi = 0.5 * (m.x + m.z + radius);
+            let lo = b_mid + half_lo;
+            let hi = b_mid + half_hi;
+            return (lo.max(1e-12).sqrt().recip(), hi.max(1e-12).sqrt().recip());
+        }
+
+        // Genuinely biaxial (distinct ordered principal indices): the
         // general solve in `y = x - b_beta` (see the doc comment).
         let local = self.axes.transpose() * k;
         let (a2, b2, g2) = (local.x * local.x, local.y * local.y, local.z * local.z);
@@ -195,156 +201,92 @@ impl BiaxialIndicatrix {
         (n_o.max(n_eff), n_o.min(n_eff))
     }
 
-    /// True when two principal refractive indices are closer than `sqrt(f32::EPSILON)` ~=
-    /// 3.45e-4 (scaled by their own magnitude), so `wave_indices` uses its exact closed
-    /// forms instead of the general solve.
+    /// The two transverse electric-displacement eigenvectors, in (slow, fast) index order.
     ///
-    /// The general solve does not cancel near a degeneracy; the closed forms are exact and
-    /// cheaper, and the threshold stays where it is so that no uniaxial or isotropic
-    /// result moves.
-    fn indices_are_degenerate(a: f32, b: f32) -> bool {
-        let scale = a.abs().max(b.abs()).max(1.0);
-        (a - b).abs() <= f32::EPSILON.sqrt() * scale
-    }
-
-    /// The two eigenmodes' electric-DISPLACEMENT (D) direction at `wave_normal`, in
-    /// the same (slow, fast) order as `wave_indices`.
+    /// Diagonalizes the 2-by-2 restriction of the impermeability tensor to the plane
+    /// perpendicular to the wave normal. Shifting by the beta coefficient preserves the
+    /// small anisotropic part. The fast vector is the orthogonal complement of the slow
+    /// vector, including at a repeated root.
     ///
-    /// For a root `x` of the Fresnel equation above, the D-eigenvector in the
-    /// principal frame is proportional to `(a/(x-b_alpha), b/(x-b_beta),
-    /// g/(x-b_gamma))` (Born & Wolf, same section); built via `eigenvector_world`'s
-    /// numerically-conditioned construction (see that method's doc comment).
-    ///
-    /// Uses D (not E) as the pleochroism axis fed to `AbsorptionTensor3::quadratic_form`
-    /// -- the two coincide along a principal axis and are close elsewhere, the same
-    /// approximation this renderer makes treating gem dichroism as diagonal in a fixed
-    /// crystal frame. `d_to_e_direction` below recovers E for the walk-off calculation.
+    /// At a repeated root the reference is the projected middle-index principal axis,
+    /// or another principal axis if it is longitudinal. This choice follows the
+    /// physical crystal under axis permutations and preserves distinct absorption axes.
     #[must_use]
     pub fn eigen_polarizations(&self, wave_normal: Vec3) -> (Vec3, Vec3) {
-        let k = wave_normal.normalize_or_zero();
-        let local = self.axes.transpose() * k;
-        let [b1, b2, b3] = self.b_coeffs();
-        let (n_slow, n_fast) = self.wave_indices(wave_normal);
-        let x_slow = 1.0 / (n_slow * n_slow);
-        let x_fast = 1.0 / (n_fast * n_fast);
-
-        let d_slow = self.eigenvector_world(local, [b1, b2, b3], x_slow, k);
-        let d_fast = self.eigenvector_world(local, [b1, b2, b3], x_fast, k);
-        (d_slow, d_fast)
+        let normal = wave_normal.normalize_or_zero();
+        let shifts = self.coefficient_shifts();
+        let (tangent, bitangent, projection) = self.transverse_projection(normal, shifts);
+        let diagonal = projection.x - projection.z;
+        let off = 2.0 * projection.y;
+        // The WGSL twin takes the square root of a fused sum, which `hypot` is not.
+        let radius_sq = diagonal.mul_add(diagonal, off * off);
+        let radius = radius_sq.sqrt();
+        let rounding = 4.0 * f32::EPSILON * shifts.x.abs().max(shifts.y.abs());
+        let mix = if radius <= rounding {
+            (1.0, 0.0)
+        } else {
+            // The component involving the root is evaluated as a same-sign sum.
+            let (comp_x, comp_y) = if diagonal >= 0.0 {
+                (-off, diagonal + radius)
+            } else {
+                (radius - diagonal, -off)
+            };
+            // Fused sum under the root, as in the WGSL twin; not `hypot`.
+            let length_sq = comp_x.mul_add(comp_x, comp_y * comp_y);
+            let length = length_sq.sqrt();
+            (comp_x / length, comp_y / length)
+        };
+        let slow = canonicalize_eigenvector_sign(
+            (tangent * mix.0 + bitangent * mix.1).normalize_or_zero(),
+        );
+        let fast = canonicalize_eigenvector_sign(normal.cross(slow).normalize_or_zero());
+        (slow, fast)
     }
 
-    /// Shared body of `eigen_polarizations` for a single root `x`.
-    ///
-    /// Builds the eigenvector from the symmetric transverse impermeability matrix
-    /// `Gamma = P . B . P` (`P = I - k k^T`, `B = diag(b_alpha, b_beta, b_gamma)`) in the
-    /// principal-axis frame (`local` is `k_hat`'s direction cosines there). `k` is
-    /// `Gamma`'s zero-eigenvalue eigenvector and the other two eigenvalues are `x_slow` and
-    /// `x_fast` (Yariv & Yeh, *Optical Waves in Crystals*).
-    ///
-    /// The "cleared-denominator" form `v_i = local_i * prod_{j!=i}(x-b_j)` is avoided: its
-    /// magnitude collapses near a principal `b_i`, which is common for weakly birefringent
-    /// gems. There a 1-ULP difference in `x` between CPU and GPU is amplified by `normalize`
-    /// into a different unit vector.
-    ///
-    /// Given `M = Gamma - x*I` (singular by construction), its null direction is the cross
-    /// product of any pair of rows. For a rank-2 `M` all three row-pair cross products are
-    /// (anti)parallel, so `c02`/`c12` are sign-aligned to `c01` and all three are summed.
-    /// The sum is a positive multiple of the null direction and, unlike a hard
-    /// largest-pair selection, varies continuously under a few-ULP change in `x`.
-    /// Falls back to `stable_orthonormal_basis` on the wave normal only when `M` has rank
-    /// <= 1 (the uniaxial ordinary ray), where any perpendicular direction is valid.
-    ///
-    /// Sign convention (an eigenvector is only defined up to an overall sign): the
-    /// returned vector's largest-magnitude component is made positive, deterministically
-    /// -- see `canonicalize_eigenvector_sign`. The WGSL port (`biaxial_eigenvector_world`
-    /// in `transport_physics/02_biaxial_eigenmodes.wgsl`) mirrors every operation, including
-    /// this sign policy, so CPU and GPU agree on which of the two valid signs to return.
-    ///
-    /// Near-degenerate directions amplify error in `x` by roughly `1/gap`, so
-    /// `precise_root_near` re-derives the root without the `B^2-4C` cancellation.
-    fn eigenvector_world(&self, local: Vec3, b: [f32; 3], x: f32, k_hat: Vec3) -> Vec3 {
-        let x = Self::precise_root_near(local, b, x);
-
-        let s = b[0].mul_add(
-            local.x * local.x,
-            b[1].mul_add(local.y * local.y, b[2] * local.z * local.z),
-        );
-
-        let m00 = (local.x * local.x).mul_add(2.0f32.mul_add(-b[0], s), b[0] - x);
-        let m11 = (local.y * local.y).mul_add(2.0f32.mul_add(-b[1], s), b[1] - x);
-        let m22 = (local.z * local.z).mul_add(2.0f32.mul_add(-b[2], s), b[2] - x);
-        let m01 = local.x * local.y * (s - b[0] - b[1]);
-        let m02 = local.x * local.z * (s - b[0] - b[2]);
-        let m12 = local.y * local.z * (s - b[1] - b[2]);
-
-        let row0 = Vec3::new(m00, m01, m02);
-        let row1 = Vec3::new(m01, m11, m12);
-        let row2 = Vec3::new(m02, m12, m22);
-
-        // Explicit `mul_add` cross products (rather than `Vec3::cross`) for the same
-        // reason `wave_indices`' own discriminant uses `mul_add` rather than plain
-        // `*`/`-`: a plain multiply-then-subtract chain is free to be auto-contracted
-        // into a fused multiply-add by one compiler (CPU LLVM or the GPU shader
-        // compiler) and not the other, which would round differently and silently
-        // break CPU/GPU bit-parity.
-        let c01 = cross_fma(row0, row1);
-        let c02 = cross_fma(row0, row2);
-        let c12 = cross_fma(row1, row2);
-
-        // Sign-align c02/c12 to c01 and sum (see this method's doc comment).
-        let sign02 = if dot_fma(c01, c02) < 0.0 { -1.0 } else { 1.0 };
-        let sign12 = if dot_fma(c01, c12) < 0.0 { -1.0 } else { 1.0 };
-        let v_local = c01 + c02 * sign02 + c12 * sign12;
-
-        let v_world = self.axes * v_local;
-        if v_world.length_squared() > 1e-12 {
-            canonicalize_eigenvector_sign(v_world).normalize()
-        } else {
-            stable_orthonormal_basis(k_hat).0
-        }
+    /// The alpha and gamma impermeability coefficients relative to beta.
+    fn coefficient_shifts(&self) -> glam::Vec2 {
+        let (a, b, g) = (self.n_alpha, self.n_beta, self.n_gamma);
+        let b2 = b * b;
+        glam::Vec2::new(
+            (b - a) * (b + a) / ((a * a) * b2),
+            (b - g) * (b + g) / ((g * g) * b2),
+        )
     }
 
-    /// Recomputes the biaxial Fresnel discriminant without the `B^2-4C` cancellation and
-    /// returns the root (`x_lo` or `x_hi`) nearest the input `x`.
-    ///
-    /// The input `x` is `1 / n^2` of an index from `wave_indices`. That round trip costs a few
-    /// `f32` steps of `x`: nothing for telling the two roots apart, but next to an optic axis,
-    /// where the roots are close, enough to turn the eigenvector.
-    ///
-    /// With `a = local.x^2`, `bb = local.y^2`, `cc = local.z^2` (`a+bb+cc = 1`) and
-    /// `p, q, r = b`, the discriminant satisfies, after eliminating `cc = 1-a-bb`:
-    ///   `disc^2 = (a+cc)^2 * X^2  +  2*(a - bb*cc) * X*Y  +  (a+bb)^2 * Y^2`
-    /// with `X = p-q` and `Y = r-p`. These are direct differences of the `1/n^2` values, each
-    /// exact by Sterbenz's lemma for realistic indices, so no precision is lost to
-    /// cancellation. Pinned against the expanded form `B^2 - 4C` by
-    /// `discriminant_reformulation_matches_naive_b2_minus_4c`.
-    fn precise_root_near(local: Vec3, b: [f32; 3], x: f32) -> f32 {
-        let a = local.x * local.x;
-        let bb = local.y * local.y;
-        let cc = local.z * local.z;
-        let big_b = a.mul_add(b[1] + b[2], bb.mul_add(b[0] + b[2], cc * (b[0] + b[1])));
-
-        let xdiff = b[0] - b[1]; // p - q, Sterbenz-exact
-        let ydiff = b[2] - b[0]; // r - p, Sterbenz-exact
-
-        let a_plus_c = a + cc;
-        let a_plus_bb = a + bb;
-        let two_a_minus_bc = 2.0 * bb.mul_add(-cc, a);
-
-        let disc_sq = (a_plus_c * a_plus_c).mul_add(
-            xdiff * xdiff,
-            (a_plus_bb * a_plus_bb).mul_add(ydiff * ydiff, two_a_minus_bc * xdiff * ydiff),
-        );
-        let disc = disc_sq.max(0.0).sqrt();
-
-        let x_lo = 0.5 * (big_b - disc);
-        let x_hi = f32::midpoint(big_b, disc);
-
-        if (x - x_lo).abs() <= (x - x_hi).abs() {
-            x_lo
+    fn transverse_projection(&self, normal: Vec3, shifts: glam::Vec2) -> (Vec3, Vec3, Vec3) {
+        let between = |value: f32, first: f32, second: f32| {
+            value >= first.min(second) && value <= first.max(second)
+        };
+        let (alpha, beta, gamma) = (self.n_alpha, self.n_beta, self.n_gamma);
+        let axes = self.axes;
+        let (middle, alternate) = if between(beta, alpha, gamma) {
+            (axes.y_axis, axes.x_axis)
+        } else if between(alpha, beta, gamma) {
+            (axes.x_axis, axes.y_axis)
         } else {
-            x_hi
-        }
+            (axes.z_axis, axes.x_axis)
+        };
+        let seed = if dot_fma(normal, middle).abs() < 0.9 {
+            middle
+        } else {
+            alternate
+        };
+        let bitangent = normal.cross(seed).normalize_or_zero();
+        let tangent = bitangent.cross(normal).normalize_or_zero();
+        let (ta, tg) = (
+            dot_fma(tangent, self.axes.x_axis),
+            dot_fma(tangent, self.axes.z_axis),
+        );
+        let (sa, sg) = (
+            dot_fma(bitangent, self.axes.x_axis),
+            dot_fma(bitangent, self.axes.z_axis),
+        );
+        let projection = Vec3::new(
+            shifts.x.mul_add(ta * ta, shifts.y * (tg * tg)),
+            shifts.x.mul_add(ta * sa, shifts.y * (tg * sg)),
+            shifts.x.mul_add(sa * sa, shifts.y * (sg * sg)),
+        );
+        (tangent, bitangent, projection)
     }
 
     /// Converts a D-field eigen-direction to the corresponding E-field direction via
@@ -420,19 +362,19 @@ impl BiaxialIndicatrix {
     /// One eigenmode at `wave_normal` in a single solve: its index, D and E directions and
     /// Poynting direction. `want_slow` selects the `n_slow` root, otherwise the `n_fast` one.
     ///
-    /// Solves the wave-index quadratic once and builds the one D eigenvector the mode needs;
-    /// [`Self::eigen_polarizations`] builds both. Every value is the one the separate helpers
+    /// Solves the wave-index quadratic once and builds the complementary D eigenvectors
+    /// together. Every value is the one the separate helpers
     /// ([`Self::wave_indices`], [`Self::assigned_mode_e_field`], [`Self::mode_poynting_dir`])
     /// return.
     #[must_use]
     pub fn mode_state(&self, wave_normal: Vec3, want_slow: bool) -> BiaxialModeState {
-        let k = wave_normal.normalize_or_zero();
-        let local = self.axes.transpose() * k;
-        let [b1, b2, b3] = self.b_coeffs();
         let (n_slow, n_fast) = self.wave_indices(wave_normal);
-        let index = if want_slow { n_slow } else { n_fast };
-        let x = 1.0 / (index * index);
-        let d_hat = self.eigenvector_world(local, [b1, b2, b3], x, k);
+        let (d_slow, d_fast) = self.eigen_polarizations(wave_normal);
+        let (index, d_hat) = if want_slow {
+            (n_slow, d_slow)
+        } else {
+            (n_fast, d_fast)
+        };
         let e_hat = self.d_to_e_direction(d_hat);
         BiaxialModeState {
             index,
@@ -453,48 +395,21 @@ impl BiaxialIndicatrix {
     pub fn assigned_mode_e_field(&self, wave_normal: Vec3, is_extraordinary: bool) -> Vec3 {
         self.mode_state(wave_normal, is_extraordinary).e_hat
     }
-
-    /// [`Self::mode_state`], remembered per thread for the last input. For the two callers that
-    /// ask for the hero channel's mode at the same wave normal one after the other (the energy
-    /// direction after a bounce, the field direction of the next segment); a caller that walks
-    /// several indicatrices or directions gains nothing and should call `mode_state`.
-    #[must_use]
-    pub fn mode_state_memo(&self, wave_normal: Vec3, want_slow: bool) -> BiaxialModeState {
-        let key = ModeKey {
-            indices: [self.n_alpha, self.n_beta, self.n_gamma].map(f32::to_bits),
-            axes: self.axes.to_cols_array().map(f32::to_bits),
-            wave_normal: wave_normal.to_array().map(f32::to_bits),
-            want_slow,
-        };
-        if let Some((_, stored_state)) = LAST_MODE
-            .with(Cell::get)
-            .filter(|(stored_key, _)| *stored_key == key)
-        {
-            return stored_state;
-        }
-        let state = self.mode_state(wave_normal, want_slow);
-        LAST_MODE.with(|last| last.set(Some((key, state))));
-        state
-    }
 }
 
-/// The input of one mode solve, as bit patterns: the three indices, the nine axis components,
-/// the wave normal and the mode.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ModeKey {
-    /// The principal indices `n_alpha`, `n_beta`, `n_gamma`.
-    indices: [u32; 3],
-    /// The nine components of the axis frame, column by column.
-    axes: [u32; 9],
-    /// The wave normal as passed in.
-    wave_normal: [u32; 3],
-    /// Whether the slow mode was asked for.
-    want_slow: bool,
-}
-
+#[cfg(test)]
 thread_local! {
-    /// The last mode this thread solved through [`BiaxialIndicatrix::mode_state_memo`].
-    static LAST_MODE: Cell<Option<(ModeKey, BiaxialModeState)>> = const { Cell::new(None) };
+    /// The calls of [`BiaxialIndicatrix::wave_indices`] on this thread: the count the solve-sharing
+    /// tests of the ray tracer read.
+    static WAVE_INDEX_SOLVES: Cell<u32> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+impl BiaxialIndicatrix {
+    /// How many times `wave_indices` ran on this thread so far.
+    pub(crate) fn wave_index_solves() -> u32 {
+        WAVE_INDEX_SOLVES.with(Cell::get)
+    }
 }
 
 /// One biaxial eigenmode at a wave normal, from [`BiaxialIndicatrix::mode_state`].

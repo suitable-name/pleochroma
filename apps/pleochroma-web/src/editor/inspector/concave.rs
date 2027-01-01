@@ -20,7 +20,7 @@
 //! The draft's pure parts -- the tool mapping, the Keep / Discard labels, the stale guard and the
 //! save itself -- are `pleochroma_web_core::concave_form`, tested natively.
 //!
-//! A save is `parse_concave_tier_form` -> `concave_name_clash_message` ->
+//! A save is `parse_concave_tier_form` -> `concave_name_clash` ->
 //! `concave_tier_save_edit` -> `EditorSession::apply` -> [`finish_no_tier`]: no flat mast
 //! moves, but the design is re-solved like after every web edit (the render's tools return
 //! with the solve).
@@ -39,8 +39,11 @@ use pleochroma_editor::{
     loading::{ConcaveTierFormFields, concave_tier_form_fields},
     view_model::TierRowKind,
 };
-use pleochroma_web_core::concave_form::{
-    Pending, Seed, apply_save, blank_fields, pending_label, tool_code, tool_index,
+use pleochroma_web_core::{
+    concave_form::{
+        Pending, Seed, apply_save, blank_fields, pending_label, tool_code, tool_index,
+    },
+    typed_forms::FormState,
 };
 use slint::{ComponentHandle, SharedString};
 use std::cell::RefCell;
@@ -318,7 +321,7 @@ fn push_sheet(pcx: &PushCtx<'_>, model: &InspectorModel<'_>) {
     model.set_concave_orbit_status(
         row.map_or_else(SharedString::new, |r| r.orbit_status.as_str().into()),
     );
-    model.set_concave_orbit_incomplete(row.is_some_and(|r| r.orbit_incomplete));
+    model.set_concave_orbit_incomplete(row.is_some_and(|r| r.orbit.incomplete));
     model.set_concave_warning(
         row.map_or_else(SharedString::new, |r| r.warning_text.as_str().into()),
     );
@@ -368,10 +371,11 @@ fn select_concave(app: &mut WebApp, index: usize) {
     }
 }
 
-/// Add / Save Concave Tier (and Enter in a form field).
-fn save_concave(ctx: &Ctx) {
+/// Add / Save Concave Tier (and Enter in a form field). `false`: nothing was saved, and a
+/// refusal is on screen.
+fn save_concave(ctx: &Ctx) -> bool {
     let Some(ui) = ctx.ui.upgrade() else {
-        return;
+        return false;
     };
     let model = ui.global::<InspectorModel>();
     let fields = fields_from_model(&model);
@@ -380,7 +384,7 @@ fn save_concave(ctx: &Ctx) {
     let outcome = {
         let mut app = ctx.state.borrow_mut();
         let Some(design_state) = app.design.as_mut() else {
-            return;
+            return false;
         };
         let outcome = apply_save(&mut design_state.session, &fields, index, seed.as_ref());
         if let Ok(saved) = &outcome {
@@ -395,7 +399,9 @@ fn save_concave(ctx: &Ctx) {
             // Optimistic: the values were just committed, so the form reads clean against
             // them; the refresh below re-seeds it from the design.
             snapshot_fields(&model);
-            finish_no_tier(ctx);
+            if saved.changed {
+                finish_no_tier(ctx);
+            }
             if saved.added {
                 let label = if saved.name.is_empty() {
                     "concave tier".to_owned()
@@ -404,13 +410,68 @@ fn save_concave(ctx: &Ctx) {
                 };
                 show_message(ctx, MessageKind::Info, &format!("Added {label}"));
             }
+            true
         }
         Err(error) => {
             model.set_concave_error(error.message.as_str().into());
             model.set_concave_error_field(error.field.into());
             show_message(ctx, MessageKind::Error, &error.message);
+            false
         }
     }
+}
+
+/// Saves the changed form of a concave tier that exists. `false`: it was refused, and the
+/// reason is on screen.
+pub(super) fn settle(ctx: &Ctx) -> bool {
+    let Some(ui) = ctx.ui.upgrade() else {
+        return true;
+    };
+    let model = ui.global::<InspectorModel>();
+    let form = FormState {
+        loaded: model.get_loaded_concave_index(),
+        dirty: model.get_concave_mode() && model.get_concave_dirty(),
+    };
+    if !form.settles() {
+        return true;
+    }
+    // The selection may have moved on: the save selects its own tier and drops the question.
+    let warned = model.get_concave_show_dirty_warning();
+    let pending = STATE.with(|state| state.borrow().pending);
+    if !save_concave(ctx) {
+        return false;
+    }
+    if let Some(pending) = pending.filter(|_| warned) {
+        go_on(ctx, pending);
+    }
+    true
+}
+
+/// Selects again what `pending` names and shows it, as "Discard Draft" does.
+fn go_on(ctx: &Ctx, pending: Pending) {
+    {
+        let mut app = ctx.state.borrow_mut();
+        match pending {
+            Pending::Concave(index) => select_concave(&mut app, index),
+            Pending::Flat(index) => {
+                app.selected_tier = Some(index);
+                if let Some(design) = app.design.as_mut() {
+                    design.session.selected_concave = None;
+                }
+            }
+            Pending::Blank => {
+                app.selected_tier = None;
+                if let Some(design) = app.design.as_mut() {
+                    design.session.selected_concave = None;
+                }
+            }
+            Pending::NewFlat => {}
+        }
+    }
+    STATE.with(|state| state.borrow_mut().pending = Some(pending));
+    discard_draft(ctx);
+    views::request_refresh(ctx);
+    super::refresh(ctx);
 }
 
 /// New Concave Tier: a blank draft with the selection cleared, unless a saved tier's
@@ -566,7 +627,9 @@ fn dismiss_external(ctx: &Ctx) {
 pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<InspectorModel>();
     let c = ctx.clone();
-    model.on_save_concave(move || save_concave(&c));
+    model.on_save_concave(move || {
+        let _ = save_concave(&c);
+    });
     let c = ctx.clone();
     model.on_new_concave(move || new_concave(&c));
     let c = ctx.clone();

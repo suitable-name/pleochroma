@@ -6,59 +6,67 @@
 //! parser ([`parse_optimize_weights`]), and the solved design's facet count
 //! ([`facet_count_from_solved`]).
 //!
-//! The front end's pure logic lives in four submodules, re-exported here:
+//! The front end's pure logic lives in its submodules, re-exported here:
 //! [`plan`] (the tab's state turned into a run, defaults, the time estimate),
 //! [`ranges`] (the per-tier angle ranges), [`ranking`] (the ranked candidate rows and the
-//! run's status sentence) and [`candidate_apply`] (previewing and applying one
-//! candidate, relations included).
+//! run's status sentence), [`toggles`] (the tab's check boxes), [`changes`] (the change
+//! table and the one changed-tier count the Optimize surfaces share), [`candidate_apply`]
+//! (previewing and applying one candidate, relations included) and [`look_badge`] (the
+//! "Look kept" / "Look changed" badge of a candidate row).
 
 mod candidate_apply;
+mod changes;
 mod look_badge;
 mod plan;
 mod ranges;
 mod ranking;
+mod toggles;
 
-pub use candidate_apply::{
-    apply_candidate, build_candidate_preview_design, candidate_edits, edits_for_relation_session,
-    optimize_step_label, try_build_candidate_preview_design,
+#[cfg(test)]
+pub(crate) mod test_support;
+pub use candidate_apply::{apply_candidate, build_candidate_preview_design};
+pub use changes::{
+    OptimizeChangeLine, candidate_change_count, change_rows_between, optimize_change_rows,
 };
 pub use look_badge::{
-    KEEP_LOOK_LABEL, KEEP_LOOK_TOOLTIP, LOOK_CHANGED, LOOK_KEPT, LOOK_KEPT_TOOLTIP, LookBadge,
-    attach_look_badges, look_badge, look_lines,
+    LOOK_CHANGED, LOOK_KEPT, LOOK_KEPT_TOOLTIP, LookBadge, attach_look_badges, look_badge,
+    look_lines,
 };
 pub use plan::{
     CUSTOM_PRESET_INDEX, DEFAULT_BUDGET, DEFAULT_CANDIDATES, DEFAULT_GIRDLE_FRACTION,
-    DEFAULT_STARTS, LIVELY_PRESET_INDEX, MAX_CANDIDATES, MAX_STARTS, RunForm, RunPlan,
-    build_run_plan, default_vary_anchored, estimate_pattern_run_seconds, estimate_pattern_text,
-    estimate_run_seconds, estimate_text, fill_anchor_hinges, format_duration,
-    measure_anchor_hinges, measured_ms_per_evaluation, optimize_availability, parse_budget,
-    parse_seed, parse_starts, position_without_lively, prepare_anchor_hinges, preset_description,
-    preset_index_without_lively, preset_labels, preset_labels_without_lively, weights_for_preset,
+    DEFAULT_STARTS, EstimateRequest, LIVELY_PRESET_INDEX, MAX_CANDIDATES, MAX_STARTS, MeasuredRate,
+    RunDraft, RunForm, RunPlan, build_run_plan, build_run_plan_for, default_vary_anchored,
+    estimate_pattern_text, estimate_run_seconds, estimate_text, fill_anchor_hinges,
+    format_duration, measure_anchor_hinges, measured_hinges, measured_ms_per_evaluation, optimize_availability, parse_budget,
+    parse_seed, parse_starts, planned_lanes, prepare_anchor_hinges, preset_description,
+    preset_hints, preset_index_without_lively, preset_labels, preset_labels_without_lively,
+    read_run_form, selected_scope,
+    weights_for_preset,
 };
 pub use ranges::{
     DEFAULT_RANGE_DEG, MIN_RANGE_ANGLE_DEG, RangeInput, RangeRow, default_range,
-    format_range_value, parse_range, range_bounds, range_rows, range_summary,
+    estimated_movable_tiers, format_range_value, parse_range, range_bounds, range_rows,
+    range_summary,
 };
 pub use ranking::{
-    CandidateLine, EXPLORE_PATHS_OFFER_LABEL, OFFER_SMALL_ANGLE_DEG, OFFER_SMALL_GAIN_POINTS,
-    PATTERN_ROWS_NOTE, baseline_line, candidate_lines, candidate_outcome, explore_paths_offer,
-    optimize_run_status, pattern_result_rows,
+    CandidateLine, PATTERN_ROWS_NOTE, RunEnding, applied_message, applied_status, baseline_line,
+    candidate_lines, candidate_outcome, explore_paths_offer, optimize_run_details,
+    optimize_run_status, pattern_result_rows, run_ending, run_message, run_status, tone_text,
 };
+#[cfg(test)]
+pub(crate) use test_support::certified_candidate;
+pub use toggles::{Toggle, Toggles};
 
-use crate::loading::{NumberExprError, eval_number};
-use pleochroma::{
-    color::metrics::ToneIlluminant,
-    geometry::meet_solver::{MeetConstraint, SolvedTier},
-    optics::{LightingPreset, materials::GemMaterial},
+use crate::{
+    loading::{NumberExprError, eval_number},
+    material_lookup::design_stone_material,
+    rating::{GRADING_TRAY, PreparedStone},
 };
+use pleochroma::{geometry::meet_solver::SolvedTier, optics::materials::GemMaterial};
 use pleochroma_cut_core::{
-    Design, MaterialSelection, ObjectiveWeights, OptimizeCandidate, OptimizeOutcome,
-    OptimizeResult, ToneGoal, free_tier_indices,
-    optimize::{
-        CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW, SearchStage, StartProgress, display_score,
-    },
+    Design, ObjectiveWeights, OptimizeCandidate, OptimizeOutcome, OptimizeResult, ToneGoal,
+    optimize::{MaterializeError, SearchStage, StartProgress, display_score},
 };
-use std::collections::BTreeSet;
 
 /// One row of the Optimize result table.
 ///
@@ -77,28 +85,15 @@ pub struct OptimizeResultLine {
     pub direction: i32,
 }
 
-/// One row of the "Tiers this would change" table -- see [`optimize_change_rows`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OptimizeChangeLine {
-    /// `"#N"`, 1-based.
-    pub tier_number: String,
-    /// The tier's name, `""` for an index the design no longer has.
-    pub name: String,
-    /// The starting angle, as a magnitude.
-    pub from_angle: String,
-    /// The proposed angle, as a magnitude.
-    pub to_angle: String,
-    /// The signed difference of the two magnitudes: `+` is steeper, `-` is flatter.
-    pub delta: String,
+/// `value` rounded once to `decimals` decimal places, the precision it is shown with.
+fn rounded(value: f32, decimals: i32) -> f32 {
+    let scale = 10f32.powi(decimals);
+    (value * scale).round() / scale
 }
 
-/// `1` when a change of `delta` is an improvement, `-1` when it is worse and `0` when it
-/// is lost in rounding. `higher_is_better` is the metric's own polarity.
-///
-/// `delta.abs() < f32::EPSILON` rather than `delta == 0.0`: the figures are already
-/// rounded measurements, and a difference below one ulp is not a change.
-fn direction_of(delta: f32, higher_is_better: bool) -> i32 {
-    if delta.abs() < f32::EPSILON {
+/// `1`, `-1` or `0` for a delta's sign under a metric's polarity (`higher_is_better`).
+fn signed_direction(delta: f32, higher_is_better: bool) -> i32 {
+    if delta == 0.0 {
         0
     } else if (higher_is_better && delta > 0.0) || (!higher_is_better && delta < 0.0) {
         1
@@ -107,27 +102,66 @@ fn direction_of(delta: f32, higher_is_better: bool) -> i32 {
     }
 }
 
-/// Formats one objective component's "after" cell as the raw value plus a signed
-/// delta and a plain-English verdict -- "9.25% (-3.25%, better)" rather than a bare
-/// number the cutter has to subtract by hand and remember the polarity of.
-/// `higher_is_better` distinguishes tilt brilliance (higher is better) from every
-/// other component (lower is better). The blended score is shown as
-/// [`display_score`] (higher is better) and goes through [`score_row`] instead.
-#[must_use]
-fn after_with_delta(before: f32, after: f32, higher_is_better: bool, unit: &str) -> (String, i32) {
-    let delta = after - before;
-    let direction = direction_of(delta, higher_is_better);
-    (delta_cell(after, delta, direction, unit), direction)
+/// `1` when the change from `before` to `after` is an improvement, `-1` when it is worse
+/// and `0` when both read the same at `decimals` decimal places. `higher_is_better` is the
+/// metric's own polarity.
+///
+/// Both figures are rounded once to the precision they are shown with, and the direction
+/// is the sign of their rounded difference.
+fn direction_of(before: f32, after: f32, decimals: i32, higher_is_better: bool) -> i32 {
+    signed_direction(
+        rounded(after, decimals) - rounded(before, decimals),
+        higher_is_better,
+    )
 }
 
-/// The "after" cell text: the figure, its signed delta and the verdict word for `direction`.
-fn delta_cell(after: f32, delta: f32, direction: i32, unit: &str) -> String {
-    let verdict = match direction {
+/// The verdict word of a `direction`.
+const fn verdict_word(direction: i32) -> &'static str {
+    match direction {
         1 => "better",
         -1 => "worse",
         _ => "unchanged",
-    };
-    format!("{after:.2}{unit} ({delta:+.2}{unit}, {verdict})")
+    }
+}
+
+/// `delta` with an explicit sign at `decimals` decimal places. A value that rounds to
+/// zero reads `0.00`: never `-0.00` or `+0.00`.
+fn signed_delta(delta: f32, decimals: usize) -> String {
+    if rounded(delta, i32::try_from(decimals).unwrap_or(i32::MAX)) == 0.0 {
+        format!("{:.*}", decimals, 0.0_f32)
+    } else {
+        format!("{delta:+.decimals$}")
+    }
+}
+
+/// Formats one objective component's "after" cell as the shown value plus a signed delta
+/// and a plain-English verdict -- "9.25% (-3.25%, better)" rather than a bare number the
+/// cutter has to subtract by hand and remember the polarity of.
+///
+/// `higher_is_better` distinguishes tilt brilliance (higher is better) from every other
+/// component (lower is better). Both values are rounded once to the two decimals shown,
+/// and the delta and verdict come from the rounded pair; a rounded zero delta reads
+/// "0.00" and is "unchanged". The blended score is shown as [`display_score`] (higher is
+/// better) and goes through [`score_row`] instead.
+#[must_use]
+fn after_with_delta(before: f32, after: f32, higher_is_better: bool, unit: &str) -> (String, i32) {
+    let shown_before = rounded(before, 2);
+    let shown_after = rounded(after, 2);
+    let direction = direction_of(before, after, 2, higher_is_better);
+    (
+        delta_cell(shown_after, shown_after - shown_before, direction, unit),
+        direction,
+    )
+}
+
+/// The "after" cell text: the value, its signed delta (a rounded zero reads "0.00") and
+/// the verdict word for `direction`.
+fn delta_cell(after: f32, delta: f32, direction: i32, unit: &str) -> String {
+    format!(
+        "{after:.2}{unit} ({}{unit}, {})",
+        signed_delta(delta, 2),
+        verdict_word(direction)
+    )
 }
 
 /// The Optimize result table's rows from a completed or cancelled run's
@@ -179,18 +213,46 @@ pub fn optimize_result_rows(outcome: &OptimizeOutcome) -> Vec<OptimizeResultLine
 /// The blended-score row, shown on the person's scale: `100 - loss`, higher is better.
 ///
 /// `before_loss` and `after_loss` are the internal losses ([`ObjectiveWeights::score`]).
-/// The cells and the printed delta use [`display_score`], so the arithmetic on screen adds
-/// up; the verdict and colour still come from the LOSS delta, so a clamped pair never reads
-/// "unchanged" while the optimizer saw a difference.
+/// On the 0..100 scale the cells, the printed delta and the verdict use the displayed
+/// scores (`100 - loss`), rounded once to two decimals, so the arithmetic on screen adds
+/// up. When either loss lies outside 0..=100 the shown score is clamped: the delta text
+/// reads "off the scale" (never "+0.00, better") and the verdict still follows the loss,
+/// so a clamped pair never reads "unchanged" while the optimizer saw a difference.
 fn score_row(before_loss: f32, after_loss: f32) -> OptimizeResultLine {
-    let before = display_score(before_loss);
-    let after = display_score(after_loss);
-    let direction = direction_of(after_loss - before_loss, false);
+    let before = rounded(display_score(before_loss), 2);
+    let after = rounded(display_score(after_loss), 2);
+    let direction = score_direction(before_loss, after_loss);
+    let after_text = if off_score_scale(before_loss) || off_score_scale(after_loss) {
+        format!("{after:.2} (off the scale, {})", verdict_word(direction))
+    } else {
+        delta_cell(after, after - before, direction, "")
+    };
     OptimizeResultLine {
         label: "Blended score".to_string(),
         before: format!("{before:.2}"),
-        after: delta_cell(after, after - before, direction, ""),
+        after: after_text,
         direction,
+    }
+}
+
+/// Whether `loss` lies outside the 0..=100 range the displayed score is clamped to.
+fn off_score_scale(loss: f32) -> bool {
+    !(0.0..=100.0).contains(&loss)
+}
+
+/// The direction of a blended-score change: on the displayed scores rounded to two
+/// decimals, or, when either loss is off the scale, on the loss delta itself (lower is
+/// better), because the clamped display scores carry no difference.
+fn score_direction(before_loss: f32, after_loss: f32) -> i32 {
+    if off_score_scale(before_loss) || off_score_scale(after_loss) {
+        signed_direction(after_loss - before_loss, false)
+    } else {
+        direction_of(
+            display_score(before_loss),
+            display_score(after_loss),
+            2,
+            true,
+        )
     }
 }
 
@@ -207,7 +269,7 @@ fn metric_row(
     let (after_text, direction) = after_with_delta(before, after, higher_is_better, unit);
     OptimizeResultLine {
         label: label.to_string(),
-        before: format!("{before:.2}{unit}"),
+        before: format!("{:.2}{unit}", rounded(before, 2)),
         after: after_text,
         direction,
     }
@@ -215,24 +277,35 @@ fn metric_row(
 
 /// The one-line summary shown above [`optimize_result_rows`]'s table.
 ///
-/// How many tiers changed and how many candidate evaluations it took, plus (only when
-/// true) the cancellation note and (only when the polish stage actually ran) how much of
-/// the final score it is responsible for.
+/// A cancelled run says first that it was stopped, and whether the best partial result
+/// found so far is shown or nothing was changed. A finished run says how many tiers
+/// changed or that no improving move was found, and in how many evaluations. A run whose
+/// polish stage ran adds its sentence with a real plural.
 #[must_use]
 pub fn optimize_status_text(outcome: &OptimizeOutcome) -> String {
-    let cancelled_note = cancelled_note(outcome);
-    let polish_note = polish_note(outcome);
+    let polish = polish_sentence(outcome).map_or_else(String::new, |line| format!(" {line}"));
+    if outcome.cancelled {
+        let ending = if outcome.changes.is_empty() {
+            "nothing was changed"
+        } else {
+            "showing the best result found so far"
+        };
+        return format!(
+            "Optimize was stopped {}; {ending}.{polish}",
+            after_evaluations(outcome.evaluations)
+        );
+    }
     if outcome.changes.is_empty() {
         format!(
             "Optimize found no improving move in {} evaluation{}. This design's \
              free tiers were already at (or very near) a local optimum for these \
-             weights.{cancelled_note}{polish_note}",
+             weights.{polish}",
             outcome.evaluations,
             if outcome.evaluations == 1 { "" } else { "s" }
         )
     } else {
         format!(
-            "Optimize changed {} tier{} in {} evaluation{}.{cancelled_note}{polish_note}",
+            "Optimize changed {} tier{} in {} evaluation{}.{polish}",
             outcome.changes.len(),
             if outcome.changes.len() == 1 { "" } else { "s" },
             outcome.evaluations,
@@ -241,21 +314,24 @@ pub fn optimize_status_text(outcome: &OptimizeOutcome) -> String {
     }
 }
 
-/// The note a cancelled run's status carries, `""` for a finished one.
-const fn cancelled_note(outcome: &OptimizeOutcome) -> &'static str {
-    if outcome.cancelled {
-        " (cancelled -- showing the best partial result found before the checkpoint \
-         fired)"
+/// "after N evaluations" with a real plural, or "before its first evaluation" for zero.
+fn after_evaluations(evaluations: usize) -> String {
+    if evaluations == 0 {
+        "before its first evaluation".to_string()
     } else {
-        ""
+        format!(
+            "after {evaluations} evaluation{}",
+            if evaluations == 1 { "" } else { "s" }
+        )
     }
 }
 
-/// The note on what the polish stage added, `""` when it did not run.
-fn polish_note(outcome: &OptimizeOutcome) -> String {
-    if outcome.polish_evaluations > 0 {
+/// "The polish stage added 0.42 points in 31 evaluations.", or `None` when the stage did
+/// not run.
+fn polish_sentence(outcome: &OptimizeOutcome) -> Option<String> {
+    (outcome.polish_evaluations > 0).then(|| {
         format!(
-            " (polish: +{:.2} in {} evaluation{})",
+            "The polish stage added {:.2} points in {} evaluation{}.",
             outcome.polish_improvement,
             outcome.polish_evaluations,
             if outcome.polish_evaluations == 1 {
@@ -264,9 +340,7 @@ fn polish_note(outcome: &OptimizeOutcome) -> String {
                 "s"
             }
         )
-    } else {
-        String::new()
-    }
+    })
 }
 
 /// The outcome's complete certified geometry, including angle and mast changes,
@@ -274,74 +348,76 @@ fn polish_note(outcome: &OptimizeOutcome) -> String {
 ///
 /// Never touches `History`/`Edit` at all: this is a display-only candidate, never
 /// something an Undo could need to unwind. Missing tiers, stale source identity
-/// and unpreserved meets are errors, just as for Apply.
+/// and unpreserved meets are errors, just as for Apply; a stale parameter names its
+/// tier and parameter as the tier table names them, with the sentence Apply gives.
 ///
 /// # Errors
 ///
-/// A message when the outcome is stale, carries no provenance, or fails the geometry gate.
+/// A message when the outcome is stale, lacks provenance, fails the geometry gate
+/// or leaves a delivered angle inconsistent with its relation.
 pub fn build_optimize_preview_design(
     design: &Design,
     outcome: &OptimizeOutcome,
 ) -> Result<Design, String> {
-    try_build_optimize_preview_design(design, outcome)
+    let refusal = |error: &MaterializeError| {
+        candidate_apply::materialize_refusal(
+            design,
+            error,
+            &outcome.changes,
+            outcome
+                .provenance
+                .iter()
+                .flat_map(|source| &source.masts)
+                .map(|&(index, from, _)| (index, from)),
+        )
+    };
+    let (preview, _, _) = pleochroma_cut_core::optimize::materialize_outcome(design, outcome)
+        .map_err(|error| refusal(&error))?;
+    crate::session::check_delivered_relations(&preview).map_err(|error| refusal(&error))?;
+    Ok(preview)
 }
 
-/// Fallible legacy outcome materialization, with the same gate as Apply.
-///
-/// # Errors
-///
-/// As [`build_optimize_preview_design`].
-pub fn try_build_optimize_preview_design(
-    design: &Design,
-    outcome: &OptimizeOutcome,
-) -> Result<Design, String> {
-    pleochroma_cut_core::optimize::materialize_outcome(design, outcome)
-        .map(|(preview, _, _)| preview)
-        .map_err(|error| error.to_string())
-}
+/// The most the yield weight may be: the scale of the presets (Keep Weight uses it).
+pub const MAX_YIELD_WEIGHT: f32 = 3.0;
 
 /// Parses the Optimize weight form's text fields and its yield and tone values into an
 /// [`ObjectiveWeights`].
 ///
 /// `tone` is signed: negative asks for a lighter stone face-up ([`ToneGoal::Lighter`]),
-/// positive for a stronger colour ([`ToneGoal::Deeper`]), the magnitude is the weight and
-/// `0` leaves the tone out (bit-identical results). A non-finite value is an error.
+/// positive for a stronger color ([`ToneGoal::Deeper`]), the magnitude is the weight and
+/// `0` leaves the tone out (bit-identical results). Tone must be a finite number between
+/// `-3` and `3`, yield a finite number between `0` and [`MAX_YIELD_WEIGHT`], and at least
+/// one of the five weights must be above zero unless the run has a pattern term: a request
+/// without any term would otherwise silently score with equal weights.
+///
+/// `has_pattern_term` is whether the run carries a pattern term, the Lively weight of
+/// "Custom"; it is `false` where the app has no such slider.
 ///
 /// The three text fields must be finite and non-negative. Only their ratios matter, and a
-/// negative one would silently invert that component's polarity.
-///
-/// A field may hold arithmetic (`1 + 0.5`, `4 / 2`). Plain numbers parse exactly as before,
-/// and anything else goes through [`crate::loading::eval_number`].
+/// negative one would silently invert that component's polarity. A plain number is read
+/// with the `f32` parse, so it keeps its exact bits. Arithmetic (`1 + 0.5`, `4 / 2`) goes
+/// through [`crate::loading::eval_number`]; text that is not a number is quoted back in
+/// the message.
 ///
 /// # Errors
 ///
-/// A message naming the offending field.
+/// A message naming the offending field or the range.
 pub fn parse_optimize_weights(
     windowing: &str,
     extinction: &str,
     tilt_brilliance: &str,
     yield_weight: f32,
     tone: f32,
+    has_pattern_term: bool,
 ) -> Result<ObjectiveWeights, String> {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the objective-weight storage precision; a weight is a small number"
-    )]
     fn parse_weight(label: &str, text: &str) -> Result<f32, String> {
         let trimmed = text.trim();
-        let value: f32 = match trimmed.parse::<f32>() {
-            Ok(value) => value,
-            Err(_) => match eval_number(trimmed, None) {
-                Ok(value) => value as f32,
-                Err(NumberExprError::NotANumber) => {
-                    return Err(format!("{label} weight must be a number."));
-                }
-                Err(NumberExprError::Invalid(reason)) => {
-                    return Err(format!(
-                        "{label} weight '{trimmed}' cannot be calculated: {reason}."
-                    ));
-                }
-            },
+        let value: f32 = if let Ok(value) = trimmed.parse::<f32>() {
+            value
+        } else {
+            let value = eval_number(trimmed, None)
+                .map_err(|error| error.message(&format!("{label} weight"), trimmed))?;
+            pleochroma::cast::f64_to_f32(value)
         };
         if !value.is_finite() || value < 0.0 {
             return Err(format!(
@@ -350,13 +426,30 @@ pub fn parse_optimize_weights(
         }
         Ok(value)
     }
-    if !tone.is_finite() {
-        return Err("Tone must be a number.".to_string());
+    let windowing = parse_weight("Windowing", windowing)?;
+    let extinction = parse_weight("Extinction", extinction)?;
+    let tilt_brilliance = parse_weight("Tilt brilliance", tilt_brilliance)?;
+    if !(0.0..=MAX_YIELD_WEIGHT).contains(&yield_weight) {
+        return Err(format!(
+            "Yield weight must be between 0 and {MAX_YIELD_WEIGHT}."
+        ));
+    }
+    if !tone.is_finite() || tone.abs() > 3.0 {
+        return Err("Tone must be a number between -3 and 3.".to_string());
+    }
+    if windowing == 0.0
+        && extinction == 0.0
+        && tilt_brilliance == 0.0
+        && yield_weight == 0.0
+        && tone == 0.0
+        && !has_pattern_term
+    {
+        return Err("At least one weight must be above zero.".to_string());
     }
     Ok(ObjectiveWeights {
-        windowing: parse_weight("Windowing", windowing)?,
-        extinction: parse_weight("Extinction", extinction)?,
-        tilt_brilliance: parse_weight("Tilt brilliance", tilt_brilliance)?,
+        windowing,
+        extinction,
+        tilt_brilliance,
         yield_weight,
         tone_weight: tone.abs(),
         tone_goal: if tone > 0.0 {
@@ -365,6 +458,32 @@ pub fn parse_optimize_weights(
             ToneGoal::Lighter
         },
     })
+}
+
+/// Reads one Optimize form number (`Tone`, `Yield weight`), arithmetic allowed.
+///
+/// A blank field is an error. Plain numbers are read directly as `f32`, as the weight
+/// boxes are; arithmetic (`-1 - 1`) goes through [`crate::loading::eval_number`] and the
+/// message quotes what was typed. Non-finite results are refused. There is no sign rule:
+/// the caller's range check decides.
+///
+/// # Errors
+///
+/// A message naming the field that is not a number.
+pub fn parse_form_number(label: &str, text: &str) -> Result<f32, String> {
+    let trimmed = text.trim();
+    if let Ok(value) = trimmed.parse::<f32>()
+        && value.is_finite()
+    {
+        return Ok(value);
+    }
+    let parsed = eval_number(trimmed, None).map_err(|error| error.message(label, trimmed))?;
+    let value = pleochroma::cast::f64_to_f32(parsed);
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(NumberExprError::NotANumber.message(label, trimmed))
+    }
 }
 
 /// The signed tone slider value (`-3..=3`) a set of weights stands for.
@@ -382,8 +501,8 @@ pub fn signed_tone(weights: &ObjectiveWeights) -> f32 {
     }
 }
 
-/// Whether `material` has any body colour: some absorption band of some set with a peak
-/// above zero. A colourless material gives the tone objective nothing to work on.
+/// Whether `material` has any body color: some absorption band of some set with a peak
+/// above zero. A colorless material gives the tone objective nothing to work on.
 #[must_use]
 pub fn material_has_body_color(material: &GemMaterial) -> bool {
     let tensor = &material.absorption;
@@ -407,20 +526,10 @@ pub const fn tone_sees_material(material: &GemMaterial) -> bool {
     material.zoning.is_none()
 }
 
-/// The sentence under the tone slider: what the tone objective will and will not do for
-/// this design, material and lighting.
-///
-/// A zoned material gets a refusal ("does not see color zones yet"), and a material without
-/// body colour another ("nothing to work on"). Otherwise the note says how the stone is
-/// sized (the design's girdle diameter, or the 7 mm swatch calibration when none is set)
-/// and under which light the tone is measured (the lighting preset's own, or daylight where
-/// a UV lamp has no visible white).
+/// The tone slider explains the material's limitations or the size and light used to rate it.
+/// Without a girdle width the swatch calibration assumes a 7 mm stone.
 #[must_use]
-pub fn tone_scale_note(
-    design: &Design,
-    material: &GemMaterial,
-    lighting: LightingPreset,
-) -> String {
+pub fn tone_scale_note(design: &Design, material: &GemMaterial) -> String {
     if !tone_sees_material(material) {
         return "The tone objective does not see color zones yet: it rates the base color only. \
                 Remove the stone's color pattern, or leave Tone at zero."
@@ -428,41 +537,29 @@ pub fn tone_scale_note(
     }
     if !material_has_body_color(material) {
         return "The material has no body color, so the tone objective has nothing to work on. \
-                Pick a color in Design Settings."
+                Pick a color in the Stone tab."
             .to_string();
     }
-    let size = match design.girdle_diameter_mm {
+    let light = tone_lighting_label();
+    match design.girdle_diameter_mm {
         Some(mm) if mm > 0.0 && mm.is_finite() => {
-            format!("Face-up color is worked out for a {mm:.1} mm stone (Design Settings)")
+            format!("Face-up color is worked out for a {mm:.1} mm stone (Stone tab), {light}.")
         }
-        _ => "No stone size set: the face-up color is worked out for a 7 mm stone (the swatch \
-              calibration); set the girdle diameter in Design Settings to size it"
-            .to_string(),
-    };
-    let environment = lighting.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
-    let light = if ToneIlluminant::for_environment(environment).uses_preset_light() {
-        format!(", under {} (the Live Render's lighting).", lighting.label())
-    } else {
-        ", in daylight (D65): the UV lamp has no visible white, so the tone uses daylight."
-            .to_string()
-    };
-    format!("{size}{light}")
+        _ => format!(
+            "No stone size set. Face-up color is worked out for a 7 mm stone (the swatch \
+             calibration), {light}. Set the Girdle Width in the Stone tab to size it."
+        ),
+    }
 }
 
-/// The swatch caption for the light the tone was measured under: "under Incandescent
-/// (3200K)", or "in daylight (D65) -- UV lamp" where a UV lamp fell back to daylight.
+/// The swatch caption names the light used for all tone ratings.
 #[must_use]
-pub fn tone_lighting_label(lighting: LightingPreset) -> String {
-    let environment = lighting.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
-    if ToneIlluminant::for_environment(environment).uses_preset_light() {
-        format!("under {}", lighting.label())
-    } else {
-        "in daylight (D65) -- UV lamp".to_string()
-    }
+pub fn tone_lighting_label() -> String {
+    format!("under {GRADING_TRAY}")
 }
 
 /// The two face-up tone rows of the result table for `candidate` against the start:
-/// "Face-up lightness L*" and "Face-up colour strength C*".
+/// "Face-Up Lightness L*" and "Face-Up Color Strength C*".
 ///
 /// Only the figure the run's goal pulls on is judged better or worse (lighter: L*, deeper:
 /// C*); the other row, and both rows of a run whose tone was not weighted, show the change
@@ -497,7 +594,7 @@ pub fn tone_result_rows(
 }
 
 /// One tone row: judged like [`metric_row`] when `higher_is_better` is given, else the
-/// plain figure and signed change with direction `0`.
+/// shown figures and their signed change (a rounded zero reads "0.00") with direction `0`.
 fn tone_row(
     label: &str,
     before: f32,
@@ -505,149 +602,70 @@ fn tone_row(
     higher_is_better: Option<bool>,
 ) -> OptimizeResultLine {
     higher_is_better.map_or_else(
-        || OptimizeResultLine {
-            label: label.to_string(),
-            before: format!("{before:.2}"),
-            after: format!("{after:.2} ({:+.2})", after - before),
-            direction: 0,
+        || {
+            let before = rounded(before, 2);
+            let after = rounded(after, 2);
+            OptimizeResultLine {
+                label: label.to_string(),
+                before: format!("{before:.2}"),
+                after: format!("{after:.2} ({})", signed_delta(after - before, 2)),
+                direction: 0,
+            }
         },
         |higher| metric_row(label, before, after, higher, ""),
     )
-}
-
-/// The tier name to show alongside a tier-index reference in a result table.
-///
-/// It is what the tier
-/// table shows, so the tier's own name, or its standard code (`P1`, `C2`) when the name is
-/// empty or old-style (`1`, `A`).
-///
-/// The index is a position in `design.tiers`: Optimize's variables are flat tiers only
-/// (a concave tier has no critical-angle margin to optimise), even though its objective
-/// is evaluated on the whole stone, tools included.
-///
-/// `""` (never a placeholder) for an out-of-range index, since a design edited between
-/// when a background search started and when its result landed can shrink the tier list
-/// out from under a stale row.
-#[must_use]
-pub fn tier_name_for_row(design: &Design, tier_index: usize) -> String {
-    crate::retarget::plan::tier_display_names(design)
-        .into_iter()
-        .nth(tier_index)
-        .unwrap_or_default()
-}
-
-/// One [`OptimizeChangeLine`] per angle change a pending Optimize result would apply.
-///
-/// The per-tier table behind [`optimize_result_rows`]'s aggregate rows, so a cutter can
-/// see WHICH tiers move, and by how much, before clicking Apply.
-///
-/// Both angles are magnitudes (a pavilion tier stored at -40 reads `40.00°`; the side of the
-/// girdle is the tier's). The change is the difference of those two numbers with an explicit
-/// sign, so `+1.50°` is a tier that got 1.5 degrees steeper whichever side it is on.
-#[must_use]
-pub fn optimize_change_rows(outcome: &OptimizeOutcome, design: &Design) -> Vec<OptimizeChangeLine> {
-    let names = crate::retarget::plan::tier_display_names(design);
-    outcome
-        .changes
-        .iter()
-        .map(|change| OptimizeChangeLine {
-            tier_number: format!("#{}", change.index + 1),
-            name: names.get(change.index).cloned().unwrap_or_default(),
-            from_angle: format!("{:.2}\u{b0}", change.from_deg.abs()),
-            to_angle: format!("{:.2}\u{b0}", change.to_deg.abs()),
-            delta: format!("{:+.2}\u{b0}", change.to_deg.abs() - change.from_deg.abs()),
-        })
-        .collect()
 }
 
 /// The design's total facet count after gear/symmetry expansion: the length of
 /// [`Design::planes_from_solved`] minus the preform's own bounding planes (which it
 /// always prepends).
 ///
-/// An uncut preform has zero facets, not the preform's plane count.
+/// An uncut preform has zero facets, not the preform's plane count. Zero when `solved` is
+/// not one entry per tier.
 #[must_use]
 pub fn facet_count_from_solved(design: &Design, solved: &[SolvedTier]) -> usize {
+    let Some(masts) = pleochroma_cut_core::AlignedMasts::new(design, solved) else {
+        return 0;
+    };
     design
-        .planes_from_solved(solved)
+        .planes_from_aligned(&masts)
         .len()
         .saturating_sub(design.preform.planes_offset(design.preform_y_offset).len())
 }
 
-/// Defaults an Optimize run's material selection to the design's effective RI.
-///
-/// `selection` is left unchanged when it already names a material or carries an RI
-/// override; otherwise `refractive_index_override` is set to the design's effective RI --
-/// otherwise `MaterialSelection::resolve` / `resolved_gem_material` silently fall back to
-/// diamond (`n_D` 2.42), scoring the search against the wrong RI with nothing on screen
-/// saying so. Returns the defaulted RI only when a default was actually applied, so a caller
-/// can fold it into the initial status line via [`optimize_start_status`].
-///
-/// Reads `design.effective_refractive_index_with(custom)` -- catalogue-aware, so a
-/// design on a CUSTOM material defaults to that material's own real `n_D` -- rather than
-/// the built-ins-only `Design::effective_refractive_index()`, which silently falls
-/// through to the legacy schedule RI for any design naming a custom catalogue material.
-#[must_use]
-pub fn default_optimize_material_ri(
-    design: &Design,
-    selection: &mut MaterialSelection,
-    custom: &[GemMaterial],
-) -> Option<f64> {
-    if selection.name.is_some() || selection.refractive_index_override.is_some() {
-        return None;
-    }
-    let n_d = design.effective_refractive_index_with(custom);
-    selection.refractive_index_override = Some(n_d);
-    Some(n_d)
+/// Material for an Optimize or Explore Paths run, sized once for the starting stone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptimizeMaterial {
+    /// Pass this directly to the search without applying overrides or sizing again.
+    pub gem: GemMaterial,
+    /// The source sentence for [`optimize_start_status`]. Named choices need no note.
+    pub source_note: Option<String>,
 }
 
-/// A clone of `design` with every free tier outside `keep_free` pinned at its mast.
+/// Resolve the design's own selection and size it for the supplied starting solve.
+/// A schedule match keeps the matched material's optics and leaves the selection untouched.
 ///
-/// Every FREE tier (`pleochroma_cut_core::free_tier_indices`) NOT in `keep_free` is pinned
-/// to a [`MeetConstraint::ScaleReference`] at its own CURRENT solved mast -- so
-/// `optimize_design`, which only ever moves a tier `free_tier_indices` names, cannot
-/// touch it. Every tier already in `keep_free`, and every tier that was already pinned,
-/// is left exactly as it was.
+/// # Errors
 ///
-/// Never removes or reorders a tier, so the returned design's `AngleChange::index`
-/// values from a search run against it stay valid against the CALLER's own original
-/// design with no translation needed. `solved` must have one entry per `design.tiers` in
-/// the same order (a shorter list leaves the tiers past its end alone, never a panic).
-#[must_use]
-pub fn pin_non_selected_free_tiers(
+/// Returns the catalog diagnostic or the reason the supplied solve cannot be rated.
+pub fn prepare_optimize_material(
     design: &Design,
     solved: &[SolvedTier],
-    keep_free: &BTreeSet<usize>,
-) -> Design {
-    let mut restricted = design.clone();
-    for index in free_tier_indices(design) {
-        if keep_free.contains(&index) {
-            continue;
-        }
-        let Some(mast) = solved.get(index).map(|s| s.mast) else {
-            continue;
-        };
-        if let Some(tier) = restricted.tiers.get_mut(index) {
-            tier.constraint = MeetConstraint::ScaleReference(mast);
-        }
-    }
-    restricted
+    custom: &[GemMaterial],
+) -> Result<OptimizeMaterial, String> {
+    let material = design_stone_material(design, custom).map_err(|error| error.sentence())?;
+    let stone = PreparedStone::new(design, solved)?;
+    Ok(OptimizeMaterial {
+        gem: material.rated(design, stone.finished().geometry().planes),
+        source_note: material.source_note(),
+    })
 }
 
-/// The initial "Optimizing..." status line shown before the first progress tick arrives.
-///
-/// Names the defaulted RI (see [`default_optimize_material_ri`]) when one was applied so
-/// the assumption is visible from the very first frame.
+/// The first progress line, with the source note from [`prepare_optimize_material`].
 #[must_use]
-pub fn optimize_start_status(defaulted_ri: Option<f64>) -> String {
-    defaulted_ri.map_or_else(
-        || "Optimizing... 0 evaluations, 0.0s elapsed".to_string(),
-        |n_d| {
-            format!(
-                "Optimizing (no material set -- scored for n_d={n_d:.4})... 0 \
-                 evaluations, 0.0s elapsed"
-            )
-        },
-    )
+pub fn optimize_start_status(material_note: Option<&str>) -> String {
+    const START: &str = "Optimizing... 0 evaluations, 0.0s elapsed";
+    material_note.map_or_else(|| START.to_owned(), |note| format!("{START}. {note}"))
 }
 
 /// The running "Optimizing..." status line for one progress tick.
@@ -716,52 +734,15 @@ pub fn optimize_progress_status(
     }
 }
 
-/// Whether Optimize is available for `design`, and the hint shown next to its button.
-///
-/// Unavailable when nothing is free to move (`free_tier_indices` is empty, so `optimize_design`
-/// would return its input unchanged). A freshly imported design pins every tier, which is
-/// expected, so the hint says so.
-///
-/// `max_evaluations` is the CONFIGURED coordinate-stage budget, quoted so the hint
-/// reflects what a run would actually use. The hint also names the fixed canonical
-/// light pose every evaluation scores tilt brilliance under -- not the light the
-/// viewport shows after the cutter drags it.
+/// Optimize availability for the default search with no selection or moving anchors.
+/// For a prepared run, pass its options to [`optimize_availability`].
 #[must_use]
 pub fn optimize_hint(design: &Design, max_evaluations: usize) -> (bool, String) {
-    let free = free_tier_indices(design);
-    if free.is_empty() {
-        (
-            false,
-            "Every tier is currently pinned as a scale reference -- a freshly \
-             imported design starts this way, and that is correct, not broken. \
-             Optimize has nothing free to move until you adopt at least one tier's \
-             real meet constraint (the tier list's Adopt action) or author one by \
-             hand."
-                .to_string(),
-        )
-    } else {
-        (
-            true,
-            format!(
-                "Coordinate search over {} free tier angle(s), scored on windowing, \
-                 extinction, and tilt brilliance, and the face-up tone when a tone \
-                 objective is chosen, under a FIXED canonical light pose \
-                 (not necessarily the light you see in the viewport right now -- drag \
-                 the light and these figures can disagree with the trace/HUD until you \
-                 re-run Optimize). Roughly 7 ms per evaluation on a small design, but \
-                 up to several seconds each on a large, heavily meet-derived one (a \
-                 {max_evaluations}-evaluation budget can then take minutes) -- plus two \
-                 fixed full-fidelity scorings (one before, one after the search) that \
-                 can each take over a second on their own, so even a fast run has some \
-                 up-front and trailing wait beyond the quoted per-evaluation cost. With \
-                 several starts the search also tries other starting arrangements inside \
-                 your angle ranges, shares the budget between them, and keeps the best; a \
-                 design or budget too small to afford them uses one start. Runs \
-                 off the UI thread and can be cancelled.",
-                free.len()
-            ),
-        )
-    }
+    optimize_availability(
+        design,
+        max_evaluations,
+        &pleochroma_cut_core::OptimizeOptions::default(),
+    )
 }
 
 #[cfg(test)]

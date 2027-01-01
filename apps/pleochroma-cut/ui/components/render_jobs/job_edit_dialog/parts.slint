@@ -1,0 +1,42 @@
+// The folder row of the Edit Render Job dialog.
+
+import { Theme } from "../../../theme.slint";
+import { JobEditModel } from "../../../models/job_edit.slint";
+import { ActionButton } from "../../chip_toggle.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The folder row: the current folder and Change...
+export component FolderRow inherits HorizontalLayout {
+    spacing: 6px;
+    folder_field := Rectangle {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        height: 26px;
+        background: Theme.surface-chip;
+        border-radius: Theme.radius-sm;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+        clip: true;
+        accessible-role: AccessibleRole.text;
+        accessible-label: "Output Folder: " + JobEditModel.output_folder;
+        Text {
+            x: 8px;
+            width: parent.width - 16px;
+            text: JobEditModel.output_folder == "" ? "No folder" : JobEditModel.output_folder;
+            font-size: 10px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if JobEditModel.output_folder != "": Tooltip { TooltipText { text: @markdown("\{JobEditModel.output_folder}"); } }
+    }
+    ActionButton {
+        width: max(80px, self.natural_width);
+        height: 26px;
+        text: "Change...";
+        hint: "Pick another folder for this job's output.";
+        font_size: 10px;
+        ink: Theme.text-secondary;
+        clicked => { JobEditModel.browse_folder(); }
+    }
+}

@@ -29,8 +29,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let seg = segments[i];
-    var l = zone_lengths(seg.a.xyz, seg.b.xyz);
-    for (var k: u32 = 0u; k < 5u; k = k + 1u) {
-        lengths_out[i * 8u + k] = l[k];
+    zone_lengths(seg.a.xyz, seg.b.xyz);
+    for (var k: u32 = 0u; k < ZONE_SLOTS; k = k + 1u) {
+        lengths_out[i * 8u + k] = ZONE_LEN[k];
     }
 }

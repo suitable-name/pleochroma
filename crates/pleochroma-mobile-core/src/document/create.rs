@@ -5,7 +5,7 @@
 //! Every function replaces the current design like [`super::open_picked`] does (the
 //! caller asks about unsaved changes first) and leaves it unchanged on an error.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use pleochroma_cut_core::{FreshDesignSpec, MaterialSelection, PreformSpec, templates::TEMPLATES};
 use pleochroma_editor::{
@@ -76,16 +76,18 @@ fn build_cards() -> Vec<TemplateCard> {
         index: 0,
         name: "Empty Design".to_owned(),
         description: "Blank preform".to_owned(),
-        detail: "No starting tiers -- author the schedule from scratch.".to_owned(),
+        detail: pleochroma_editor::templates::EMPTY_DESCRIPTION.to_owned(),
         facets: 0,
     }];
     for (position, spec) in TEMPLATES.iter().enumerate() {
         let index = position + 1;
-        let design = gallery_design(i32::try_from(index).unwrap_or(i32::MAX));
-        let facets = design
-            .solve()
+        let facets = gallery_design(i32::try_from(index).unwrap_or(i32::MAX))
             .ok()
-            .map_or(0, |solved| facet_count_from_solved(&design, &solved));
+            .and_then(|design| {
+                let solved = design.solve().ok()?;
+                Some(facet_count_from_solved(&design, &solved))
+            })
+            .unwrap_or(0);
         cards.push(TemplateCard {
             index,
             name: spec.name.to_owned(),
@@ -371,18 +373,25 @@ impl NewDesignForm {
 }
 
 /// Installs a blank design from `spec`.
-pub fn new_from_spec(state: &mut AppState, spec: FreshDesignSpec) {
-    install_new(state, EditorSession::from_spec(spec), DocumentOrigin::New);
+///
+/// # Errors
+/// The sentence of the [`pleochroma_cut_core::FreshDesignError`] when the
+/// spec has no gear teeth, no symmetry order or an unusable rough; the current design is
+/// unchanged then.
+pub fn new_from_spec(state: &mut AppState, spec: FreshDesignSpec) -> Result<(), String> {
+    let session = EditorSession::try_from_spec(spec).map_err(|error| error.to_string())?;
+    install_new(state, session, DocumentOrigin::New);
+    Ok(())
 }
 
 /// Installs a blank design from the Empty form, with the stone width as the design's
-/// girdle diameter.
+/// girdle width.
 ///
 /// # Errors
 /// [`NewDesignForm::to_spec`]'s sentence; the current design is unchanged then.
 pub fn new_from_form(state: &mut AppState, form: &NewDesignForm) -> Result<(), String> {
     let spec = form.to_spec()?;
-    let mut session = EditorSession::from_spec(spec);
+    let mut session = EditorSession::try_from_spec(spec).map_err(|error| error.to_string())?;
     session.design.girdle_diameter_mm = form.width_mm.filter(|mm| mm.is_finite() && *mm > 0.0);
     install_new(state, session, DocumentOrigin::New);
     Ok(())
@@ -398,11 +407,8 @@ pub fn new_from_form(state: &mut AppState, form: &NewDesignForm) -> Result<(), S
 pub fn new_from_template(state: &mut AppState, index: usize) -> Result<(), String> {
     if index == 0 {
         let spec = NewDesignForm::default().to_spec()?;
-        install_new(
-            state,
-            EditorSession::from_spec(spec),
-            DocumentOrigin::Template { index },
-        );
+        let session = EditorSession::try_from_spec(spec).map_err(|error| error.to_string())?;
+        install_new(state, session, DocumentOrigin::Template { index });
         return Ok(());
     }
     let spec = TEMPLATES
@@ -413,7 +419,7 @@ pub fn new_from_template(state: &mut AppState, index: usize) -> Result<(), Strin
         gear_teeth: spec.gear_teeth,
         material: spec.default_material_selection(),
         girdle_diameter_mm: None,
-        custom_materials: Vec::new(),
+        custom_materials: Arc::new(Vec::new()),
     })?;
     let mut session = created.session;
     session.design.meta.headers = vec![spec.name.to_owned()];
@@ -427,7 +433,7 @@ fn install_new(state: &mut AppState, session: EditorSession, origin: DocumentOri
         origin,
         ..DocumentState::default()
     };
-    install(state, session, document, None);
+    let _ = install(state, session, document, None);
     // `install` marks the replacement saved; a design the user created has no file yet.
     state.session.mark_unsaved();
 }

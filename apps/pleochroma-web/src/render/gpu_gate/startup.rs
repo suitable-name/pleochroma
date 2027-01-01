@@ -11,7 +11,6 @@ use pleochroma_web_core::{
     gpu_startup::{self, AdapterMarker, GpuState, STARTUP_KEY, Stage, StartupFacts, StartupPlan},
 };
 use slint::ComponentHandle;
-use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 
 use super::{GATE, classes, restart_deadline, show, status, stop_deadline};
 use crate::{
@@ -20,18 +19,9 @@ use crate::{
         Ctx,
         push::{MessageKind, show_message},
     },
+    platform::{self, page},
     storage::admission::{self, AdmissionRecord, AdmissionState},
 };
-
-/// Whether the browser has WebGPU (`navigator.gpu`).
-fn has_webgpu() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    let navigator: JsValue = window.navigator().into();
-    js_sys::Reflect::get(&navigator, &JsValue::from_str("gpu"))
-        .is_ok_and(|gpu| !gpu.is_undefined() && !gpu.is_null())
-}
 
 /// Removes the start-up crash marker (the run got an answer from the worker, or the
 /// adapter's own marker took over).
@@ -48,15 +38,15 @@ pub(super) fn start(ctx: &Ctx, auto: bool) {
     stop_deadline();
     GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.auto = auto;
-        g.no_webgpu = false;
-        g.blocked_at_start = false;
-        g.starting = false;
-        g.testing = false;
-        g.admitting = false;
+        g.flags.auto = auto;
+        g.limits.no_webgpu = false;
+        g.limits.blocked_at_start = false;
+        g.step.starting = false;
+        g.step.testing = false;
+        g.step.admitting = false;
         g.compiled_classes.clear();
         g.class_failed.clear();
-        g.compile_blocked = false;
+        g.failures.compile_blocked = false;
         g.keys.clear();
         g.records.clear();
         g.run_class = None;
@@ -65,7 +55,7 @@ pub(super) fn start(ctx: &Ctx, auto: bool) {
     });
     let facts = StartupFacts {
         enabled,
-        has_webgpu: has_webgpu(),
+        has_webgpu: page::has_webgpu(),
         startup_record: record.as_ref(),
     };
     match gpu_startup::plan(&facts) {
@@ -74,7 +64,7 @@ pub(super) fn start(ctx: &Ctx, auto: bool) {
             announce_now(ctx);
         }
         StartupPlan::NoWebGpu => {
-            GATE.with(|gate| gate.borrow_mut().no_webgpu = true);
+            GATE.with(|gate| gate.borrow_mut().limits.no_webgpu = true);
             show(ctx, GpuState::Off, "", false);
             announce_now(ctx);
         }
@@ -86,7 +76,7 @@ pub(super) fn start(ctx: &Ctx, auto: bool) {
 /// The run is not made by itself: the reason is shown, and (with `can_retry`) "Forget GPU
 /// Test Result" is the way to try again.
 fn block(ctx: &Ctx, reason: &str, can_retry: bool) {
-    GATE.with(|gate| gate.borrow_mut().blocked_at_start = can_retry);
+    GATE.with(|gate| gate.borrow_mut().limits.blocked_at_start = can_retry);
     show(
         ctx,
         GpuState::Failed,
@@ -98,7 +88,7 @@ fn block(ctx: &Ctx, reason: &str, can_retry: bool) {
 
 /// Spawns the GPU worker under the start-up marker.
 fn run(ctx: &Ctx, auto: bool) {
-    if GATE.with(|gate| gate.borrow().failed_in_session) {
+    if GATE.with(|gate| gate.borrow().failures.failed_in_session) {
         show(
             ctx,
             GpuState::Failed,
@@ -113,7 +103,7 @@ fn run(ctx: &Ctx, auto: bool) {
     // remembered, and nothing is started by itself.
     let marker = AdmissionRecord {
         state: AdmissionState::Probing,
-        when: iso8601_utc_from_epoch_ms(js_sys::Date::now()),
+        when: iso8601_utc_from_epoch_ms(platform::epoch_ms()),
         ..AdmissionRecord::default()
     };
     if !admission::save(STARTUP_KEY, &marker) {
@@ -121,7 +111,7 @@ fn run(ctx: &Ctx, auto: bool) {
         return;
     }
     begin_run(ctx, auto);
-    GATE.with(|gate| gate.borrow_mut().starting = true);
+    GATE.with(|gate| gate.borrow_mut().step.starting = true);
     set_stage(ctx, Stage::Adapter);
     status::refresh(ctx);
 
@@ -138,7 +128,7 @@ fn run(ctx: &Ctx, auto: bool) {
         }
     };
     pool.render().set_gpu_enabled(true);
-    if GATE.with(|gate| gate.borrow().starting) {
+    if GATE.with(|gate| gate.borrow().step.starting) {
         restart_deadline(ctx);
     }
 }
@@ -150,17 +140,17 @@ pub(super) fn fail_start(ctx: &Ctx, reason: &str, keep_marker: bool) {
     stop_deadline();
     GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.starting = false;
-        g.testing = false;
-        g.admitting = false;
+        g.step.starting = false;
+        g.step.testing = false;
+        g.step.admitting = false;
         g.compiled_classes.clear();
-        g.failed_in_session = true;
+        g.failures.failed_in_session = true;
     });
     if keep_marker {
         let lost = AdmissionRecord {
             state: AdmissionState::Failed,
             reason: Some(reason.to_string()),
-            when: iso8601_utc_from_epoch_ms(js_sys::Date::now()),
+            when: iso8601_utc_from_epoch_ms(platform::epoch_ms()),
             ..AdmissionRecord::default()
         };
         admission::save(STARTUP_KEY, &lost);
@@ -190,8 +180,8 @@ pub(super) fn forget_and_restart(ctx: &Ctx) {
 pub(super) fn begin_run(ctx: &Ctx, auto: bool) {
     GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.auto = auto;
-        g.announce_pending = true;
+        g.flags.auto = auto;
+        g.flags.announce_pending = true;
     });
     if let Some(ui) = ctx.ui.upgrade() {
         let model = ui.global::<RenderModel>();
@@ -205,7 +195,7 @@ pub(super) fn begin_run(ctx: &Ctx, auto: bool) {
 pub(super) fn set_stage(ctx: &Ctx, stage: Stage) {
     let (adapter, with_self_check, class) = GATE.with(|gate| {
         let g = gate.borrow();
-        (g.adapter_name.clone(), g.with_self_check, g.run())
+        (g.adapter_name.clone(), g.flags.with_self_check, g.run())
     });
     let label = classes::stage_label(stage, adapter.as_deref(), class);
     if let Some(ui) = ctx.ui.upgrade() {
@@ -223,7 +213,7 @@ pub(super) fn set_stage(ctx: &Ctx, stage: Stage) {
 /// The run is over (passed, failed, blocked or given up): the overlay goes, the texts are
 /// refreshed, and the message says what the app renders with.
 pub(super) fn end_run(ctx: &Ctx) {
-    let pending = GATE.with(|gate| std::mem::take(&mut gate.borrow_mut().announce_pending));
+    let pending = GATE.with(|gate| std::mem::take(&mut gate.borrow_mut().flags.announce_pending));
     if let Some(ui) = ctx.ui.upgrade() {
         ui.global::<RenderModel>().set_startup_active(false);
     }
@@ -235,7 +225,7 @@ pub(super) fn end_run(ctx: &Ctx) {
 
 /// An outcome that needed no run (off, no WebGPU, blocked): the message is still said.
 fn announce_now(ctx: &Ctx) {
-    GATE.with(|gate| gate.borrow_mut().announce_pending = true);
+    GATE.with(|gate| gate.borrow_mut().flags.announce_pending = true);
     end_run(ctx);
 }
 
@@ -264,7 +254,7 @@ fn announce(ctx: &Ctx) {
 /// markers it wrote are put back, so the next load does not read an ended run as a crash.
 pub(super) fn abandon(ctx: &Ctx) {
     release_markers();
-    GATE.with(|gate| gate.borrow_mut().announce_pending = false);
+    GATE.with(|gate| gate.borrow_mut().flags.announce_pending = false);
     if let Some(ui) = ctx.ui.upgrade() {
         ui.global::<RenderModel>().set_startup_active(false);
     }
@@ -279,7 +269,7 @@ fn release_markers() {
     let owned = GATE.with(|gate| {
         gate.try_borrow().ok().map(|g| {
             (
-                gpu_startup::release_markers(g.starting, g.testing, g.admitting),
+                gpu_startup::release_markers(g.step.starting, g.step.testing, g.step.admitting),
                 g.run_key(),
                 g.run_record(),
             )
@@ -302,41 +292,25 @@ fn release_markers() {
     }
 }
 
-/// Installs the `pagehide` listener once, for the page's lifetime (the closure is leaked
-/// with `forget()`): reloading or closing the tab while
-/// the run is still going ends it on purpose, so its markers are released and the next load
+/// Installs the `pagehide` listener once, for the page's lifetime: reloading or closing the
+/// tab while the run is still going ends it on purpose, so its markers are released and the next load
 /// tests again instead of reading a lost GPU. A real GPU-process crash fires no such event
 /// from the page, so its markers stay.
 pub(super) fn install_pagehide() {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let on_pagehide =
-        Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| release_markers());
-    if window
-        .add_event_listener_with_callback("pagehide", on_pagehide.as_ref().unchecked_ref())
-        .is_err()
-    {
+    if page::on_pagehide(release_markers).is_err() {
         crate::app::diagnostics::console_warn("could not install the GPU start-up pagehide guard");
     }
-    on_pagehide.forget();
 
     // A page the browser kept in its back/forward cache comes back with its Workers and its
     // run, but `pagehide` cleared the markers: put them back for the rest of the run.
-    let on_pageshow = Closure::<dyn FnMut(web_sys::PageTransitionEvent)>::new(
-        move |event: web_sys::PageTransitionEvent| {
-            if event.persisted() {
-                rearm_markers();
-            }
-        },
-    );
-    if window
-        .add_event_listener_with_callback("pageshow", on_pageshow.as_ref().unchecked_ref())
-        .is_err()
-    {
+    let on_pageshow = page::on_pageshow(|persisted| {
+        if persisted {
+            rearm_markers();
+        }
+    });
+    if on_pageshow.is_err() {
         crate::app::diagnostics::console_warn("could not install the GPU start-up pageshow guard");
     }
-    on_pageshow.forget();
 }
 
 /// Writes again the markers [`release_markers`] cleared, for the phase that is still running
@@ -346,7 +320,7 @@ fn rearm_markers() {
     let owned = GATE.with(|gate| {
         gate.try_borrow().ok().map(|g| {
             (
-                gpu_startup::rearm_markers(g.starting, g.testing, g.admitting),
+                gpu_startup::rearm_markers(g.step.starting, g.step.testing, g.step.admitting),
                 g.run_key(),
                 g.run_record(),
             )
@@ -358,7 +332,7 @@ fn rearm_markers() {
     if rearm.startup {
         let marker = AdmissionRecord {
             state: AdmissionState::Probing,
-            when: iso8601_utc_from_epoch_ms(js_sys::Date::now()),
+            when: iso8601_utc_from_epoch_ms(platform::epoch_ms()),
             ..AdmissionRecord::default()
         };
         admission::save(STARTUP_KEY, &marker);

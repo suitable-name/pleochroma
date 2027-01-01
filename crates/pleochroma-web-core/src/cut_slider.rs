@@ -14,9 +14,8 @@
 //! ([`CutSlider::cut_steps`]) derives from that one decoding, so they cannot disagree. The
 //! Finished stone is `cut_steps: None`, the planner's untruncated path.
 //!
-//! The tier index is never handed to the planner: `ThroughTier(n)` truncates by stored table
-//! position, which is not the cutting order for a design stored top-down or one with concave
-//! tiers.
+//! The tier index is never handed to the planner: truncating by stored table position is
+//! not the cutting order for a design stored top-down or one with concave tiers.
 
 use pleochroma_solid::cut_position::CutPosition;
 
@@ -46,7 +45,7 @@ impl CutSlider {
 
     /// The slider for a handle value (rounded to the nearest step, clamped to the ends).
     #[must_use]
-    pub const fn from_handle(value: f32, step_count: usize) -> Self {
+    pub fn from_handle(value: f32, step_count: usize) -> Self {
         Self {
             step_count,
             position: CutPosition::from_slider_value(value, step_count),
@@ -85,7 +84,7 @@ impl CutSlider {
         match self.position {
             CutPosition::Finished => "Cut: Finished".to_string(),
             CutPosition::Rough => "Cut: Rough".to_string(),
-            CutPosition::After(steps) => format!("Cut: {steps}/{}", self.step_count),
+            CutPosition::After(steps) => format!("Cut: {}/{}", steps.get(), self.step_count),
         }
     }
 }
@@ -237,9 +236,9 @@ mod tests {
             assert_eq!(shown, expected, "after {steps} steps");
 
             // Truncating by table row draws a different stone at every partial position.
-            let by_table = display_geometry(&design, &solved, CutLimit::ThroughTier(steps - 1));
+            let by_table = design.planes_through_tier(&solved, steps - 1);
             assert_ne!(
-                shown, by_table.planes,
+                shown, by_table,
                 "after {steps} steps the table-order stone is a different stone"
             );
         }

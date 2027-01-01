@@ -1,0 +1,60 @@
+// What the Rust side and every page share about the window. It lives in its own file, which
+// imports nothing, so `parts.slint` (and through it every dialog) can read it without an import
+// cycle with `frame.slint`; `frame.slint` re-exports `ShellState` for the pages.
+//
+// `page`: 0 Overview, 1 Devices, 2 Render computers, 3 Jobs, 4 Library, 5 Settings, 6 Log,
+// 7 Help another coordinator, 8 Tools. Any page may set it (a link to another page).
+export global ShellState {
+    /// The page shown.
+    in-out property <int> page: 0;
+    /// The status pill's text and color level (0 green, 1 amber, 2 red, 3 muted).
+    in property <string> status-text: "Starting…";
+    in property <int> status-level: 1;
+    /// True while the coordinator runs: the top-bar button reads Stop, otherwise Start.
+    in property <bool> running: false;
+    /// True when this computer runs a coordinator (the Run setting is "here"). Otherwise
+    /// (Monitor or Helping another coordinator) the top bar shows no Start: the status pill
+    /// says what this computer does and "Run a coordinator here" switches back.
+    in property <bool> runs-here: true;
+    /// True while it is starting or stopping: Start/Stop and Connect a phone are disabled.
+    in property <bool> busy: true;
+    /// True when a pairing code can be made now (the coordinator runs and the caller may).
+    in property <bool> can-pair: false;
+    /// The coordinator the sidebar names, and where it runs.
+    in property <string> coordinator-name: "This computer";
+    in property <string> coordinator-place: "This computer";
+    /// True while the pages show another computer's coordinator. The top bar then offers
+    /// Disconnect instead of Stop, and what only the local coordinator can do is hidden.
+    in property <bool> remote: false;
+    /// Why an action is greyed out for this access level ("You have monitor access…"); empty
+    /// for the local coordinator. Pages use it as the hint of a greyed button.
+    in property <string> denied-reason: "";
+    /// Sidebar counters; an empty text hides the badge.
+    in property <string> devices-badge: "";
+    in property <string> jobs-badge: "";
+    /// A generic strip under the top bar. Empty text hides it. Tone: 0 information,
+    /// 1 warning, 2 problem. Rust and any page may set both; the close button clears the text.
+    in-out property <string> banner-text: "";
+    in property <int> banner-tone: 0;
+    /// True while a whole-window overlay (pairing, wizard, add a coordinator, forget) is open.
+    /// `Shell` mirrors its own `modal-open` here through `note-modal` (the window checks read it).
+    out property <bool> modal-open: false;
+    public function note-modal(open: bool) { modal-open = open; }
+    /// The window's size; `Shell` keeps it current. A `Modal` covers exactly this.
+    in-out property <length> window-width: 0px;
+    in-out property <length> window-height: 0px;
+    /// Counts the coordinator changes. The Rust shell adds one whenever another coordinator is
+    /// shown; every open `Modal` closes itself then.
+    in property <int> coordinator-epoch: 0;
+    /// The top-bar Stop or Start button.
+    callback stop-start();
+    /// The top-bar "Run a coordinator here" (shown instead of Start while this computer runs
+    /// none): the Rust side asks first while this computer helps another coordinator.
+    callback run-here();
+    /// The top bar's Disconnect while a remote coordinator is shown: back to this computer.
+    callback disconnect();
+    /// The "More" menu's Open data folder.
+    callback open-data-folder();
+    /// The "More" menu's Quit: stops the coordinator and ends the program.
+    callback quit();
+}

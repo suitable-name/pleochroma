@@ -1,14 +1,13 @@
-//! The rows of the Trials table: figures, change against the Baseline, best marks.
+//! The rows of the Trials table: figures, change against the Baseline, and best marks among
+//! the trials of the current material, compared as the table shows them.
 
-use super::{TrialList, TrialSort};
+use super::{Trial, TrialList, TrialSort, trial_material_part};
 use crate::{
-    live_deltas::{DeltaFigure, DeltaTone, figure_deltas, signed},
+    best_marks::best_in_column,
+    figure_change::signed,
+    live_deltas::{DeltaFigure, DeltaTone, figure_deltas},
     sweep::RowMetrics,
 };
-
-/// Two figures closer than this read the same at the table's one decimal, so both are the
-/// best when they tie for it.
-const TIE_TOLERANCE: f64 = 0.005;
 
 /// In which figures one trial is the best of the list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -24,9 +23,10 @@ impl BestMarks {
 
 /// For every entry, in which figures it is the best of the list.
 ///
-/// Only entries with the figure compete. An entry is best when it is within 0.005 of the
-/// best value, and a figure that is the same in every entry marks none: nothing stands out
-/// in it (the rule of the sweep table's best marks).
+/// Only entries with the figure compete. An entry is best when its figure reads the same
+/// as the best at the figure's shown decimals ([`DeltaFigure::cell_text`]: one decimal,
+/// the warning count whole), and a figure whose shown values are all equal marks none:
+/// nothing stands out in it (the rule of the sweep table's best marks).
 #[must_use]
 pub fn best_marks(metrics: &[Option<RowMetrics>]) -> Vec<BestMarks> {
     let mut marks = vec![BestMarks::default(); metrics.len()];
@@ -35,18 +35,9 @@ pub fn best_marks(metrics: &[Option<RowMetrics>]) -> Vec<BestMarks> {
             .iter()
             .map(|entry| entry.as_ref().and_then(|m| figure.value(m)))
             .collect();
-        let (low, high) = values
-            .iter()
-            .flatten()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &value| {
-                (low.min(value), high.max(value))
-            });
-        if high - low <= TIE_TOLERANCE {
-            continue;
-        }
-        let best = if figure.higher_is_better() { high } else { low };
-        for (mark, value) in marks.iter_mut().zip(&values) {
-            if value.is_some_and(|value| (value - best).abs() <= TIE_TOLERANCE) {
+        let best = best_in_column(&values, figure.higher_is_better(), figure.decimals());
+        for (mark, best) in marks.iter_mut().zip(best) {
+            if best {
                 mark.0[figure.index()] = true;
             }
         }
@@ -88,6 +79,9 @@ pub struct TrialRowView {
     pub starred: bool,
     /// The material the figures were scored in.
     pub material_key: String,
+    /// Scored in the current material; a row that is not shows its figures grey, with no
+    /// change and no best mark.
+    pub comparable: bool,
     /// Whether the trial has scored figures at all.
     pub has_metrics: bool,
     /// The figure cells, in the order of [`DeltaFigure::ALL`]; the figures the trial lacks
@@ -99,38 +93,62 @@ pub struct TrialRowView {
 
 /// The table rows in trial-number order; see [`trial_rows_sorted`].
 #[must_use]
-pub fn trial_rows(list: &TrialList, baseline: Option<&RowMetrics>) -> Vec<TrialRowView> {
-    trial_rows_sorted(list, baseline, TrialSort::Number)
+pub fn trial_rows(
+    list: &TrialList,
+    baseline: Option<&RowMetrics>,
+    current_key: &str,
+) -> Vec<TrialRowView> {
+    trial_rows_sorted(list, baseline, TrialSort::Number, current_key)
 }
 
 /// The table rows in the order of `sort`.
 ///
 /// Each figure is judged against `baseline` by [`figure_deltas`] (so the thresholds are the
-/// Live Deltas'), with the best of every column marked over all the list's trials.
+/// Live Deltas'), with the best of every column marked. Only the trials scored in the
+/// material of `current_key` ([`trial_material_part`]) compete for the best marks and the
+/// figure order; a trial of another material has no change, no best mark and its
+/// [`TrialRowView::comparable`] is `false`.
 #[must_use]
 pub fn trial_rows_sorted(
     list: &TrialList,
     baseline: Option<&RowMetrics>,
     sort: TrialSort,
+    current_key: &str,
 ) -> Vec<TrialRowView> {
-    let metrics: Vec<Option<RowMetrics>> = list.iter().map(|trial| trial.metrics).collect();
+    let material = trial_material_part(current_key);
+    let same_material = |trial: &Trial| trial_material_part(&trial.material_key) == material;
+    let metrics: Vec<Option<RowMetrics>> = list
+        .iter()
+        .map(|trial| {
+            if same_material(trial) {
+                trial.metrics
+            } else {
+                None
+            }
+        })
+        .collect();
     let marks: Vec<(u32, BestMarks)> = list
         .iter()
         .map(|trial| trial.number)
         .zip(best_marks(&metrics))
         .collect();
-    list.sort_by(sort)
+    list.sort_by(sort, current_key)
         .into_iter()
         .map(|trial| {
+            let comparable = same_material(trial);
             let best = marks
                 .iter()
                 .find(|(number, _)| *number == trial.number)
                 .map_or_default(|&(_, marks)| marks);
-            let deltas = trial
-                .metrics
-                .as_ref()
-                .zip(baseline)
-                .map_or_default(|(now, was)| figure_deltas(was, now));
+            let deltas = if comparable {
+                trial
+                    .metrics
+                    .as_ref()
+                    .zip(baseline)
+                    .map_or_default(|(now, was)| figure_deltas(was, now))
+            } else {
+                Vec::new()
+            };
             let cells = trial.metrics.as_ref().map_or_else(Vec::new, |m| {
                 DeltaFigure::ALL
                     .iter()
@@ -157,6 +175,7 @@ pub fn trial_rows_sorted(
                 origin: trial.origin.label(),
                 starred: trial.starred,
                 material_key: trial.material_key.clone(),
+                comparable,
                 has_metrics: trial.metrics.is_some(),
                 cells,
             }

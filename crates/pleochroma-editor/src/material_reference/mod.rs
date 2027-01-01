@@ -23,10 +23,13 @@ pub mod text;
 mod tests;
 
 pub use curves::index_curve_path;
-pub use detail::{DetailContext, MaterialDetail, material_detail, material_detail_for_variant};
-pub use facts::{CustomGemData, GemFacts};
+pub use detail::{
+    DetailContext, DetailProblem, MaterialDetail, material_detail, material_detail_for_variant,
+    weight_of,
+};
+pub use facts::{CleavageStrength, CustomGemData, GemFacts};
 pub use rows::{
     Column, DispersionScale, Filter, Origin, ReferenceRow, SortKeys, filter_counts, filter_rows,
     reference_rows, sort_rows, table_text,
 };
-pub use text::{dispersion_chip_text, family_line};
+pub use text::{MaterialIdentity, dispersion_chip_text, family_line, material_identity};

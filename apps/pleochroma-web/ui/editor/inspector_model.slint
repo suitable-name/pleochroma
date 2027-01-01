@@ -8,7 +8,7 @@ export struct ChipRow {
     detached: bool,
 }
 
-// One row of the Schedule tab (`pleochroma_editor::view_model::CuttingRow`).
+// One row of the Cutting Instructions tab (`pleochroma_editor::view_model::CuttingRow`).
 export struct ScheduleRow {
     facet: string,
     angle: string,
@@ -69,10 +69,16 @@ export struct PreformReadout {
 }
 
 export global InspectorModel {
+    // The loaded tier uses a value the Simple interface hides.
+    in property <bool> hides-values: false;
     // -- Shell ---------------------------------------------------------------------
     // 0 Tier, 1 Preform, 2 Optimize, 3 Schedule, 4 History.
     in-out property <int> tab: 0;
     in-out property <bool> collapsed: false;
+    // Another tab or History view opens: Rust applies what was typed and not entered.
+    callback place-left();
+    changed tab => { root.place-left(); }
+    changed history-view => { root.place-left(); }
     // A request to put the keyboard cursor in a Tier-tab field ("angle" or "constraint"):
     // Rust sets `focus-target`, raises `focus-pending` and bumps `focus-serial`; the tab
     // focuses the field (as it appears, or at once when it is already there) and clears
@@ -98,6 +104,9 @@ export global InspectorModel {
     in property <string> loaded-indices: "";
     // The tier the form represents; -1 = "Add Tier" draft.
     in property <int> loaded-tier-index: -1;
+    // `TierRow::relation_note` of the loaded tier, "" when its angle is free or no tier is
+    // loaded.
+    in property <string> loaded-relation-note: "";
     out property <bool> form-dirty: root.tier-angle != root.loaded-angle
         || root.tier-constraint-kind != root.loaded-constraint-kind
         || root.tier-constraint-text != root.loaded-constraint-text
@@ -128,7 +137,9 @@ export global InspectorModel {
     callback new-tier();
     callback keep-draft();
     callback discard-draft();
-    // The angle field was edited (or stepped): refresh the live margin bar.
+    // Stop the loaded tier following its relation; it keeps its current angle.
+    callback remove-relation(int);
+    // The Angle or the Name field was edited: the margin bar is worked out again.
     callback angle-edited();
     callback facet-toggle-detach(float);
     callback facet-remove(float);
@@ -138,6 +149,26 @@ export global InspectorModel {
     callback mirror();
     callback apply-cheater();
     callback apply-note();
+    // Every keystroke in the field.
+    callback cheater-typed(string);
+    callback note-typed(string);
+    // The keyboard has left the offset or the note.
+    callback annotation-left();
+
+    // -- Tier tab: Meet Point --------------------------------------------------------
+    // The Meet Point row stands for the stored tier `meet-pick-tier` (the selected tier,
+    // -1 when none is selected); the row shows while the form has that tier loaded.
+    // `views::manip::pick` pushes these from `meet_pick_panel`.
+    // `meet-pick-state`: 0 none, 1 met, 2 dormant, 3 off the stone, 4 lost, 5 waiting for
+    // a solve, 6 unavailable.
+    in property <int> meet-pick-tier: -1;
+    in property <int> meet-pick-state: 0;
+    in property <string> meet-pick-chip: "";
+    in property <string> meet-pick-note: "";
+    in property <string> meet-pick-button-hint: "";
+    in property <string> meet-pick-clear-hint: "";
+    // Forget the picked corner of the tier at this index.
+    callback meet-pick-clear(int);
 
     // -- Tier tab: the concave form --------------------------------------------------
     // A concave tier (a separate list from the flat tiers, cut by a tool) has its own form,
@@ -146,7 +177,7 @@ export global InspectorModel {
     // `new-concave()` runs, and off when a flat tier is selected; nothing else needs to set
     // it. Like the flat form the fields are a scratch draft: nothing commits until
     // `save-concave()`. Every field is text and Rust parses it
-    // (`parse_concave_tier_form`), prefixing each error with its field.
+    // (`parse_concave_tier_form`); each error names its field as the form shows it.
     in-out property <bool> concave-mode: false;
     // Facet line.
     in-out property <string> c-name: "";
@@ -245,10 +276,14 @@ export global InspectorModel {
     callback apply-preform();
     callback apply-yield();
 
-    // -- Schedule tab ----------------------------------------------------------------
+    // -- Cutting Instructions tab ----------------------------------------------------
     in property <[ScheduleRow]> schedule-rows: [];
 
     // -- History tab -------------------------------------------------------------------
+    // The History view showing, numbered as on the desktop (`VariantsModel.view`):
+    // 0 Steps, 1 Variants, 2 Trials. The Advanced interface draws the segment bar that picks
+    // it; Simple shows the steps alone and keeps it 0.
+    in-out property <int> history-view: 0;
     // What each undo step did, newest first (`EditorSession::history_entries`, reversed).
     // Step `n` of `history-labels.length` is row `length - n`; step 0 is "Start".
     in property <[string]> history-labels: [];

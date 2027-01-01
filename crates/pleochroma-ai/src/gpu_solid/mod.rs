@@ -1,6 +1,6 @@
 //! Native CUDA f64 solid arrangements shared by training mesh and width metrics.
 //!
-//! Numerical/topology code is adapted from pleochroma's MIT stone_metrics code;
+//! Numerical/topology code is adapted from pleochroma's MIT `stone_metrics` code;
 //! see LICENSE-MIT. CUDA owns large pair/triple feasibility scans and tool-face
 //! clipping. Host code preserves stable plane/vertex ordering, face rings,
 //! calipers and dynamic concave edge visibility. Driver/numerical errors are
@@ -8,7 +8,7 @@
 use glam::DVec3;
 use pleochroma::geometry::{
     stone_metrics::{SolidMetrics, SolidStatus},
-    tool::ToolPrimitive,
+    tool::{MAX_TOOL_PRIMITIVES, ToolPrimitive},
 };
 #[cfg(feature = "cuda")]
 use std::collections::VecDeque;
@@ -33,8 +33,50 @@ mod concave;
 mod cuda;
 #[cfg(feature = "cuda")]
 mod normalize;
-#[cfg(feature = "cuda")]
-pub(crate) use cuda::REAL_PLANE_LIMIT;
+#[cfg(any(test, feature = "cuda"))]
+mod ownership;
+const MAX_PLANES: usize = 4096;
+/// The CUDA enumerator reserves six planes for its artificial bounding box.
+pub(crate) const REAL_PLANE_LIMIT: usize = MAX_PLANES - 6;
+pub(crate) const ENUMERATION_CANCELLED: &str = "CUDA solid enumeration cancelled";
+
+/// A feasible arrangement triple and its intersection vertex.
+pub type FeasibleTriple = ([usize; 3], DVec3);
+
+fn check_cancellation(cancelled: bool) -> Result<(), String> {
+    if cancelled {
+        Err(ENUMERATION_CANCELLED.into())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn geometry_limit(planes: usize, tools: usize) -> Option<String> {
+    if planes > REAL_PLANE_LIMIT {
+        Some(format!(
+            "{planes} facet planes exceed the native limit of {REAL_PLANE_LIMIT}"
+        ))
+    } else if tools > MAX_TOOL_PRIMITIVES {
+        Some(format!(
+            "{tools} tools exceed the native limit of {MAX_TOOL_PRIMITIVES}"
+        ))
+    } else {
+        None
+    }
+}
+
+fn validate_planes(planes: &[(DVec3, f64)], tools: usize) -> Result<(), String> {
+    if let Some(reason) = geometry_limit(planes.len(), tools) {
+        return Err(reason);
+    }
+    if planes
+        .iter()
+        .any(|&(n, m)| !n.is_finite() || n == DVec3::ZERO || !m.is_finite())
+    {
+        return Err("invalid solid facet plane".into());
+    }
+    Ok(())
+}
 #[cfg(feature = "cuda")]
 pub(crate) use normalize::pow2_scale_norm;
 #[cfg(all(test, feature = "cuda"))]
@@ -105,7 +147,7 @@ pub struct SolidDiagnostics {
     pub cpu_fallback_reasons: BTreeMap<String, u64>,
     /// Native driver, compiler, capacity or numerical failures.
     pub cuda_failures: u64,
-    /// First native failure, also returned by check().
+    /// First native failure, also returned by `check()`.
     pub last_failure: Option<String>,
 }
 
@@ -130,6 +172,7 @@ pub struct GpuSolid {
     runtime: cuda::Runtime,
     counters: Counters,
     failure: Mutex<Option<String>>,
+    cancellation: Arc<AtomicBool>,
     #[cfg(feature = "cuda")]
     widths: Mutex<VecDeque<WidthEntry>>,
     #[cfg(feature = "cuda")]
@@ -155,6 +198,13 @@ impl GpuSolid {
     /// # Errors
     /// Returns CUDA initialization/NVRTC failure or missing-feature error.
     pub fn new_cuda(ordinal: usize) -> Result<Arc<Self>, String> {
+        Self::new_cuda_scoped(ordinal, Arc::default())
+    }
+
+    pub(crate) fn new_cuda_scoped(
+        ordinal: usize,
+        cancellation: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>, String> {
         #[cfg(feature = "cuda")]
         {
             let runtime = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -172,27 +222,33 @@ impl GpuSolid {
                 runtime,
                 counters: Counters::default(),
                 failure: Mutex::default(),
+                cancellation,
                 widths: Mutex::default(),
                 build_widths: Mutex::default(),
             }))
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = ordinal;
+            let _ = (ordinal, cancellation);
             Err("CUDA solid geometry requires the pleochroma-ai cuda feature".into())
         }
     }
 
     /// Share one arrangement and each face ring across mesh and metric consumers.
     /// # Errors
-    /// Returns and latches native CUDA/capacity failures. Invalid physical solids
-    /// are returned as SolidStatus::Unbounded/Degenerate without a runtime error.
+    /// Returns input/capacity errors locally and latches native execution failures. Invalid physical solids
+    /// are returned as `SolidStatus::Unbounded/Degenerate` without a runtime error.
     pub fn build_and_measure(
         &self,
         planes: &[(DVec3, f64)],
         tools: &[ToolPrimitive],
     ) -> Result<SolidResult, String> {
         self.check()?;
+        check_cancellation(self.cancelled())?;
+        validate_planes(planes, tools.len())?;
+        for tool in tools {
+            tool.validate().map_err(|error| error.to_string())?;
+        }
         #[cfg(feature = "cuda")]
         let result = self.build_inner(planes, tools);
         #[cfg(not(feature = "cuda"))]
@@ -205,11 +261,13 @@ impl GpuSolid {
 
     /// Axis width with production normalization, feasibility and positive-volume
     /// validity rules. To match optical fan absorption, pass f32-normalized fan
-    /// planes widened to f64 and negate their d offsets, exactly as render_setup.
+    /// planes widened to f64 and negate their d offsets, exactly as `render_setup`.
     /// # Errors
-    /// Returns and latches native CUDA/capacity failures.
+    /// Returns input/capacity errors locally and latches native execution failures.
     pub fn measure_width(&self, planes: &[(DVec3, f64)]) -> Result<Option<f64>, String> {
-        Ok(self.measure_extent(planes, &NEVER_CANCELLED)?.map(|extent| extent.width))
+        Ok(self
+            .measure_extent(planes, &NEVER_CANCELLED)?
+            .map(|extent| extent.width))
     }
 
     /// Axis width and bounding radius, measured together under the rules of
@@ -217,15 +275,18 @@ impl GpuSolid {
     /// that holds every vertex of the arrangement. `cancel` is polled once per enumerated
     /// tile, so a cancelled run can interrupt the enumeration instead of waiting it out.
     /// # Errors
-    /// Returns and latches native CUDA/capacity failures and cancellations.
+    /// Returns input and cancellation errors locally and latches native execution failures.
     pub fn measure_extent(
         &self,
         planes: &[(DVec3, f64)],
         cancel: &AtomicBool,
     ) -> Result<Option<SolidExtent>, String> {
         self.check()?;
+        validate_planes(planes, 0)?;
+        let cancelled = || self.cancelled() || cancel.load(Ordering::Relaxed);
+        check_cancellation(cancelled())?;
         #[cfg(feature = "cuda")]
-        let result = self.width_inner(planes, cancel);
+        let result = self.width_inner(planes, &cancelled);
         #[cfg(not(feature = "cuda"))]
         let result = {
             let _ = (planes, cancel);
@@ -243,8 +304,13 @@ impl GpuSolid {
         &self,
         planes: &[(DVec3, f64)],
         scale_floor: f64,
-    ) -> Result<Option<Vec<([usize; 3], DVec3)>>, String> {
+    ) -> Result<Option<Vec<FeasibleTriple>>, String> {
         self.check()?;
+        validate_planes(planes, 0)?;
+        check_cancellation(self.cancelled())?;
+        if !scale_floor.is_finite() || scale_floor < 0.0 {
+            return Err("invalid solid normalization floor".into());
+        }
         #[cfg(feature = "cuda")]
         let result = self.triples_inner(planes, scale_floor);
         #[cfg(not(feature = "cuda"))]
@@ -307,8 +373,14 @@ impl GpuSolid {
         d
     }
 
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancellation.load(Ordering::Relaxed)
+    }
+
     fn latch<T>(&self, result: Result<T, String>) -> Result<T, String> {
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && error != ENUMERATION_CANCELLED
+        {
             self.counters.failures.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut failure) = self.failure.lock()
                 && failure.is_none()
@@ -323,7 +395,7 @@ impl GpuSolid {
     fn arrange(
         &self,
         planes: &[(DVec3, f64)],
-        cancel: &AtomicBool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Result<topology::Arrangement, SolidStatus>, String> {
         let deduped = normalize::dedup_planes(planes);
         let mut origin = normalize::dedup_origin_indices(planes, &deduped);
@@ -340,7 +412,7 @@ impl GpuSolid {
         let scale = normalize::pow2_scale_norm(max);
         let mut deduped: Vec<_> = deduped.into_iter().map(|(n, m)| (n, m / scale)).collect();
         normalize::merge_near_parallel(&mut deduped, &mut origin);
-        let enumeration = self.runtime.enumerate(&deduped, cancel)?;
+        let enumeration = self.runtime.enumerate(&deduped, cancelled)?;
         let c = &self.counters;
         let w = &enumeration.work;
         c.arrangements.fetch_add(1, Ordering::Relaxed);
@@ -376,11 +448,6 @@ impl GpuSolid {
         planes: &[(DVec3, f64)],
         scale_floor: f64,
     ) -> Result<Option<Vec<([usize; 3], DVec3)>>, String> {
-        let floor = if scale_floor.is_finite() {
-            scale_floor
-        } else {
-            0.0
-        };
         let max = planes
             .iter()
             .map(|&(_, m)| m.abs())
@@ -391,9 +458,9 @@ impl GpuSolid {
                     acc.max(v)
                 }
             });
-        let scale = normalize::pow2_scale_norm(max.max(floor));
+        let scale = normalize::pow2_scale_norm(max.max(scale_floor));
         let normalized: Vec<_> = planes.iter().map(|&(n, m)| (n, m / scale)).collect();
-        let enumeration = self.runtime.triples(&normalized)?;
+        let enumeration = self.runtime.triples(&normalized, &|| self.cancelled())?;
         let c = &self.counters;
         let w = &enumeration.work;
         c.arrangements.fetch_add(1, Ordering::Relaxed);
@@ -421,7 +488,7 @@ impl GpuSolid {
         planes: &[(DVec3, f64)],
         tools: &[ToolPrimitive],
     ) -> Result<SolidResult, String> {
-        let arr = match self.arrange(planes, &NEVER_CANCELLED)? {
+        let arr = match self.arrange(planes, &|| self.cancelled())? {
             Ok(arr) => arr,
             Err(status) => {
                 Self::cache_width(&self.build_widths, planes, None);
@@ -437,6 +504,7 @@ impl GpuSolid {
         let (mut metrics, vertices) = measured.map_or((None, Vec::new()), |(m, v)| (Some(m), v));
         let planar_extent = metrics.as_ref().map(|m| SolidExtent::of(m, &vertices));
         let mut status = topology::mesh_from_arrangement(&arr, &rings);
+        check_cancellation(self.cancelled())?;
         if !tools.is_empty()
             && let SolidStatus::Closed(mesh) = &status
         {
@@ -449,6 +517,7 @@ impl GpuSolid {
         if !matches!(status, SolidStatus::Closed(_)) {
             metrics = None;
         }
+        check_cancellation(self.cancelled())?;
         Self::cache_width(&self.build_widths, planes, planar_extent);
         Ok(SolidResult {
             status,
@@ -461,7 +530,7 @@ impl GpuSolid {
     fn width_inner(
         &self,
         planes: &[(DVec3, f64)],
-        cancel: &AtomicBool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<SolidExtent>, String> {
         let key = plane_key(planes);
         // Optical widths have their own cache, so build results cannot evict them.
@@ -472,12 +541,13 @@ impl GpuSolid {
                 .iter()
                 .find_map(|entry| (entry.key == key).then_some(entry.extent));
             if let Some(extent) = hit {
+                check_cancellation(cancelled())?;
                 self.counters.width_hits.fetch_add(1, Ordering::Relaxed);
                 Self::cache_width(&self.widths, planes, extent);
                 return Ok(extent);
             }
         }
-        let extent = match self.arrange(planes, cancel)? {
+        let extent = match self.arrange(planes, cancelled)? {
             Err(_) => None,
             Ok(arr) => {
                 let rings = topology::face_rings(&arr);
@@ -485,6 +555,7 @@ impl GpuSolid {
                     .map(|(m, vertices)| SolidExtent::of(&m, &vertices))
             }
         };
+        check_cancellation(cancelled())?;
         Self::cache_width(&self.widths, planes, extent);
         Ok(extent)
     }

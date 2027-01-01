@@ -215,18 +215,42 @@ fn the_diagram_highlights_the_tier_being_cut() {
     let scene = diagram_scene(&state).expect("a solved template closes");
     // Tier 0 is the Pavilion Main, tier 2 the Lower Girdle: both show on the pavilion panel.
     let pavilion = diagram::panel_for(StepSide::Pavilion);
-    let plain = scene.render(None, pavilion, 400, 400);
+    let render = |tier| {
+        scene
+            .render(tier, pavilion, 400, 400)
+            .expect("an allowed frame size")
+    };
+    let plain = render(None);
     assert_eq!((plain.width, plain.height), (400, 400));
     assert_eq!(plain.rgba.len(), 400 * 400 * 4);
-    let first = scene.render(Some(0), pavilion, 400, 400);
-    let second = scene.render(Some(2), pavilion, 400, 400);
+    let first = render(Some(0));
+    let second = render(Some(2));
     assert_ne!(plain.rgba, first.rgba, "the highlight changes the picture");
     assert_ne!(
         first.rgba, second.rgba,
         "another tier highlights other facets"
     );
     // The same request draws the same picture.
-    assert_eq!(first, scene.render(Some(0), pavilion, 400, 400));
+    assert_eq!(first, render(Some(0)));
+}
+
+/// A diagram size over the frame limit is the typed size error, not
+/// an empty `0 x 0` picture.
+///
+/// Fails while the mode diagram draws the refused size as an empty frame.
+#[test]
+fn a_diagram_over_the_frame_limit_is_refused() {
+    let state = open_state();
+    let scene = diagram_scene(&state).expect("a solved template closes");
+    let pavilion = diagram::panel_for(StepSide::Pavilion);
+    let refused = scene.render(None, pavilion, 20_000, 20_000);
+    assert_eq!(
+        refused.err(),
+        Some(pleochroma_solid::raster::FrameSizeError {
+            width: 20_000,
+            height: 20_000
+        })
+    );
 }
 
 #[test]
@@ -259,6 +283,19 @@ fn the_details_line_lists_depth_and_the_cutters_note() {
     assert_eq!(lines[2], "Depth 2.25 mm  ·  mast 0.5000");
 }
 
+/// The phone writes plain lines without labels, so it says "Tool" itself.
+#[test]
+fn the_details_line_names_a_tool_step() {
+    let mut state = open_state();
+    let mode = state.cutting.mode.as_mut().expect("open");
+    mode.steps[0].tool_line = Some("CYL  \u{b7}  azimuth +0.00\u{b0}".into());
+    let page = view(&state).expect("open");
+    assert_eq!(
+        page.notes.lines().next_back(),
+        Some("Tool CYL  \u{b7}  azimuth +0.00\u{b0}")
+    );
+}
+
 /// The first step carries the small axis picture of the printed sheet; no other step does.
 #[test]
 fn the_first_step_carries_the_axis_picture() {
@@ -279,6 +316,47 @@ fn the_first_step_carries_the_axis_picture() {
     // Diamond is isotropic: its axis is hidden, so is the picture.
     state.session.design.material.name = Some("Diamond".to_owned());
     assert!(axis_picture(&state).is_none());
+}
+
+#[test]
+fn the_vertical_axis_picture_keeps_the_gear_reference() {
+    let mut state = open_state();
+    state.session.design.material.name = Some("Sapphire".to_owned());
+    state.session.design.render_effects = pleochroma_cut_core::StoneRenderEffects {
+        c_axis_override_enabled: true,
+        c_axis_tilt_deg: 0.0,
+        c_axis_azimuth_deg: 0.0,
+        ..pleochroma_cut_core::StoneRenderEffects::default()
+    };
+    assert_eq!(state.session.design.meta.gear_teeth_abs(), 96);
+
+    // Four teeth on this gear turn the mark 15 degrees clockwise from up.
+    for (offset, mark) in [
+        (0.0, "M 95.0 98.0 L 95.0 20.0 "),
+        (4.0, "M 95.0 98.0 L 115.2 22.7 "),
+    ] {
+        state.session.design.meta.gear_index_offset = offset;
+        let picture = axis_picture(&state).expect("the first step shows the vertical axis");
+        assert!(
+            picture.frame.contains(mark),
+            "index mark at offset {offset}: {}",
+            picture.frame
+        );
+        assert!(
+            picture.axis.starts_with(
+                "M 89.0 98.0 A 6.0 6.0 0 1 1 101.0 98.0 A 6.0 6.0 0 1 1 89.0 98.0 Z "
+            ),
+            "centered axis ring at offset {offset}: {}",
+            picture.axis
+        );
+        assert!(
+            picture.axis_dots.starts_with(
+                "M 93.0 98.0 A 2.0 2.0 0 1 1 97.0 98.0 A 2.0 2.0 0 1 1 93.0 98.0 Z "
+            ),
+            "centered dot at offset {offset}: {}",
+            picture.axis_dots
+        );
+    }
 }
 
 /// The orientation sentence appears once on the first step, however it got there.

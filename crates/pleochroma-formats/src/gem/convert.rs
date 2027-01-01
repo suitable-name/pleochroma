@@ -1,19 +1,18 @@
 //! [`gem_to_asc_schedule`]: a decoded `.gem` design as `.asc` cutting instructions.
 
 use super::model::{GemDesign, GemFacet};
-use crate::asc::{
-    AscLineEnding, AscParseError, AscSchedule, AscTier, DEFAULT_GEAR_TEETH,
-    DEFAULT_REFRACTIVE_INDEX, DEFAULT_SYMMETRY_ORDER, one_line,
+use crate::{
+    asc::{
+        AscLineEnding, AscParseError, AscSchedule, AscTier, DEFAULT_GEAR_TEETH,
+        DEFAULT_REFRACTIVE_INDEX, DEFAULT_SYMMETRY_ORDER, one_line,
+    },
+    limits::{MAX_MAGNITUDE, in_range},
 };
 use std::collections::HashMap;
 
 /// The gear used when the file's tooth count is zero or beyond
 /// [`AscParseError::MAX_GEAR_TEETH`]: the shared `.asc` default, as the signed gear.
-#[expect(
-    clippy::cast_possible_wrap,
-    reason = "the default gear is 96, far inside i32"
-)]
-const DEFAULT_GEAR: i32 = DEFAULT_GEAR_TEETH as i32;
+const DEFAULT_GEAR: i32 = DEFAULT_GEAR_TEETH.cast_signed();
 
 /// A tooth position within this distance of a whole tooth is written as that
 /// whole tooth; anything further off is a fractional ("cheater") position.
@@ -56,7 +55,7 @@ pub fn snap_index(raw: f64, teeth: f64) -> f64 {
 /// - `notes` = the first non-empty instructions of the tier.
 ///
 /// The signed gear goes to `gear_teeth`, the gear offset to
-/// `gear_reference_angle`, non-empty headings to `headers` and non-empty footnotes
+/// `gear_index_offset`, non-empty headings to `headers` and non-empty footnotes
 /// to `footnotes`; `gemcad_version` is `"5.0"`. A preform section is not
 /// converted; a warning records that it was present.
 ///
@@ -66,9 +65,10 @@ pub fn snap_index(raw: f64, teeth: f64) -> f64 {
 /// The schedule parses back through [`crate::asc::parse_asc`] once written, as long as the
 /// design has a facet: a gear of zero teeth or beyond [`AscParseError::MAX_GEAR_TEETH`]
 /// becomes 96, a symmetry order of zero or less, or beyond the same bound, becomes 1, a
-/// refractive index that is missing, not finite or not above 1 becomes 1.54, a gear
-/// offset that is not finite becomes 0, and a tier angle, mast or index that is not
-/// finite becomes 0 (an index: tooth 0, written as the gear's tooth count). Each
+/// refractive index that is missing, not finite, beyond 1e6 or not above 1 becomes 1.54, a
+/// gear offset that is not finite or beyond 1e6 becomes 0, and a tier angle, mast or index
+/// that is not finite or beyond 1e6 becomes 0 (an index: tooth 0, written as the gear's
+/// tooth count). Each
 /// substitution is named in `warnings`, and the tier indices are computed with the
 /// substituted gear. A design without facets converts to a schedule without tiers, which
 /// `parse_asc` rejects; a warning says so.
@@ -83,14 +83,14 @@ pub fn gem_to_asc_schedule(design: &GemDesign) -> AscSchedule {
     for (k, tier) in tiers.iter_mut().enumerate() {
         for field in tier.replace_non_finite(f64::from(header.gear.unsigned_abs())) {
             warnings.push(format!(
-                "tier #{k} ({}): the {field} is not finite; 0 assumed",
+                "tier #{k} ({}): the {field} is not finite or beyond 1e6; 0 assumed",
                 tier.name
             ));
         }
     }
     if tiers.is_empty() {
         warnings.push(
-            "the .gem file has no facets; the schedule has no tiers, so it cannot be read back"
+            "the .gem file has no facets, so the design has no tiers and cannot be read back"
                 .to_string(),
         );
     }
@@ -104,7 +104,7 @@ pub fn gem_to_asc_schedule(design: &GemDesign) -> AscSchedule {
     AscSchedule {
         gemcad_version: "5.0".to_string(),
         gear_teeth: header.gear,
-        gear_reference_angle: header.offset,
+        gear_index_offset: header.offset,
         symmetry_order: header.symmetry,
         mirror: design.mirror,
         refractive_index: header.refractive_index,
@@ -138,10 +138,14 @@ fn checked_header(design: &GemDesign, warnings: &mut Vec<String>) -> CheckedHead
         ));
         DEFAULT_GEAR
     };
-    let offset = if design.gear_offset.is_finite() {
+    // Replaced here, before any tooth is computed from it.
+    let offset = if in_range(design.gear_offset) {
         design.gear_offset
     } else {
-        warnings.push("the .gem file's gear offset is not finite; 0 assumed".to_string());
+        warnings.push(format!(
+            "the .gem file's gear offset {:e} is not finite or beyond 1e6; 0 assumed",
+            design.gear_offset
+        ));
         0.0
     };
     let symmetry = match u32::try_from(design.symmetry) {
@@ -157,8 +161,14 @@ fn checked_header(design: &GemDesign, warnings: &mut Vec<String>) -> CheckedHead
         }
     };
     let ri = design.refractive_index;
-    let refractive_index = if ri.is_finite() && ri > 1.0 {
+    let refractive_index = if in_range(ri) && ri > 1.0 {
         ri
+    } else if ri > MAX_MAGNITUDE {
+        warnings.push(format!(
+            "the .gem file states a refractive index of {ri:e}, beyond 1e6; \
+             {DEFAULT_REFRACTIVE_INDEX} assumed"
+        ));
+        DEFAULT_REFRACTIVE_INDEX
     } else {
         warnings.push(format!(
             "the .gem file states a refractive index of {ri}, not above 1; \
@@ -185,13 +195,13 @@ fn one_line_non_empty(slots: &[String]) -> Vec<String> {
 
 /// A facet's plane setting: its signed angle and its distance from the centre.
 #[derive(Clone, Copy)]
-struct Setting {
+pub(super) struct Setting {
     angle: f64,
     distance: f64,
 }
 
 impl Setting {
-    fn of(facet: &GemFacet) -> Self {
+    pub(super) fn of(facet: &GemFacet) -> Self {
         Self {
             angle: facet.angle_deg(),
             distance: facet.distance(),
@@ -200,7 +210,7 @@ impl Setting {
 
     /// `true` when `self` and `other` describe the same plane setting (angle and
     /// distance).
-    fn matches(self, other: Self) -> bool {
+    pub(super) fn matches(self, other: Self) -> bool {
         (self.angle - other.angle).abs() <= SAME_TIER_EPS
             && self.angle.is_sign_negative() == other.angle.is_sign_negative()
             && (self.distance - other.distance).abs() <= SAME_TIER_EPS
@@ -208,19 +218,30 @@ impl Setting {
 }
 
 /// The cell of a setting value on a grid of [`SAME_TIER_EPS`]: two values within the
-/// tolerance of each other lie in the same or in neighboring cells.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a finite angle (at most 90) or distance (at most 1e6) over 1e-9 fits i64 far inside its range"
-)]
-fn setting_cell(value: f64) -> i64 {
-    (value / SAME_TIER_EPS).floor() as i64
+/// tolerance of each other lie in the same or in neighboring cells. The cell is the floored
+/// quotient itself (a whole number as `f64`), so no integer cast is needed; adding `0.0`
+/// turns a `-0.0` into `0.0`, so equal cells have equal bits.
+fn setting_cell(value: f64) -> f64 {
+    (value / SAME_TIER_EPS).floor() + 0.0
 }
 
-/// The key of the cell a facet's setting lies in: its tier number, the sign of its angle and
-/// the cells of its angle and its distance. `None` for a setting that is not finite, which
-/// matches no other and so starts a group of its own.
-fn setting_key(tier: i32, setting: Setting) -> Option<(i32, bool, i64, i64)> {
+/// A cell key: tier number, sign of the angle, and the bits of the angle and distance cells.
+type CellKey = (i32, bool, u64, u64);
+
+/// The key of the cell with the given angle and distance cell numbers.
+fn cell_key(tier: i32, negative: bool, angle: f64, distance: f64) -> CellKey {
+    (
+        tier,
+        negative,
+        (angle + 0.0).to_bits(),
+        (distance + 0.0).to_bits(),
+    )
+}
+
+/// The cells of a facet's setting: its tier number, the sign of its angle and the cells of
+/// its angle and its distance. `None` for a setting that is not finite, which matches no other
+/// and so starts a group of its own.
+fn setting_key(tier: i32, setting: Setting) -> Option<(i32, bool, f64, f64)> {
     (setting.angle.is_finite() && setting.distance.is_finite()).then(|| {
         (
             tier,
@@ -236,32 +257,39 @@ fn setting_key(tier: i32, setting: Setting) -> Option<(i32, bool, i64, i64)> {
 /// their first facet's setting (the cell of the facet and its eight neighbors), and a facet
 /// joins the first group of its tier number whose first facet has the same setting.
 fn group_tiers(facets: &[GemFacet]) -> Vec<Vec<usize>> {
+    group_tiers_by(facets, Setting::matches)
+}
+
+/// [`group_tiers`] with the setting comparison given, so a test can count the comparisons.
+pub(super) fn group_tiers_by(
+    facets: &[GemFacet],
+    same_setting: impl Fn(Setting, Setting) -> bool,
+) -> Vec<Vec<usize>> {
     let settings: Vec<Setting> = facets.iter().map(Setting::of).collect();
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut groups_of_cell: HashMap<(i32, bool, i64, i64), Vec<usize>> = HashMap::new();
+    let mut groups_of_cell: HashMap<CellKey, Vec<usize>> = HashMap::new();
     for (k, facet) in facets.iter().enumerate() {
         let key = setting_key(facet.tier, settings[k]);
         let existing = key.and_then(|(tier, negative, angle, distance)| {
-            (-1..=1_i64)
-                .flat_map(|da| (-1..=1_i64).map(move |dd| (da, dd)))
+            [-1.0_f64, 0.0, 1.0]
+                .into_iter()
+                .flat_map(|da| [-1.0_f64, 0.0, 1.0].map(move |dd| (da, dd)))
                 .filter_map(|(da, dd)| {
-                    groups_of_cell.get(&(
-                        tier,
-                        negative,
-                        angle.saturating_add(da),
-                        distance.saturating_add(dd),
-                    ))
+                    groups_of_cell.get(&cell_key(tier, negative, angle + da, distance + dd))
                 })
                 .flatten()
                 .copied()
-                .filter(|&g| settings[groups[g][0]].matches(settings[k]))
+                .filter(|&g| same_setting(settings[groups[g][0]], settings[k]))
                 .min()
         });
         if let Some(g) = existing {
             groups[g].push(k);
         } else {
-            if let Some(key) = key {
-                groups_of_cell.entry(key).or_default().push(groups.len());
+            if let Some((tier, negative, angle, distance)) = key {
+                groups_of_cell
+                    .entry(cell_key(tier, negative, angle, distance))
+                    .or_default()
+                    .push(groups.len());
             }
             groups.push(vec![k]);
         }

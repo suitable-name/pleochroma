@@ -1,8 +1,15 @@
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
 import { Theme } from "theme.slint";
-import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { MessageStack } from "components/message_stack.slint";
+import { SelectRow } from "components/select_row.slint";
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { RigPicker } from "components/locate/rig_picker.slint";
+import { FollowField } from "components/follow_controls.slint";
 import { RoughPill, RoughField, ElidedText } from "components/rough_planner/fields.slint";
 import { TipBox } from "components/tip_box.slint";
 import { PhotoCanvas, CanvasMarker, CanvasPath, PhotoSlot, ReportRow } from "components/locate/photo_canvas.slint";
+import { MarkTools } from "components/locate/mark_tools.slint";
+import { MessageLine } from "components/locate/message_line.slint";
 
 // A heading of one step of the window's left column.
 component StepTitle inherits Rectangle {
@@ -62,7 +69,7 @@ export component LocateWindow inherits Window {
 
     // The rig.
     in property <[string]> rig_names;
-    in-out property <int> rig_index: -1;
+    in property <int> rig_index: -1;
     // The views' photo slots.
     in property <[PhotoSlot]> slots;
     // The view on the canvas.
@@ -73,8 +80,14 @@ export component LocateWindow inherits Window {
     in property <bool> has_photo: false;
     in property <[CanvasMarker]> markers;
     in property <[CanvasPath]> paths;
-    in-out property <int> mode_index: 0;
+    // The active tool, written by Rust.
+    in property <int> mode_index: 0;
     in-out property <int> zoom: 1;
+    // The crystal axis is drawn over the photo.
+    in property <bool> axis_shown: false;
+    // What the colors over the photo mean.
+    out property <string> legend_text: "White: the outline of the stone. Cyan: your marks. Hollow green: where the solution appears in this photo, with its distance from your mark; a solved line or polygon is a green line. Hollow amber: where a reflected copy of the point would appear."
+        + (root.axis_shown ? " Purple: the crystal axis of the rough." : "");
     // The alignment.
     in property <[string]> axis_names;
     in-out property <int> axis_z_index: 4;
@@ -93,6 +106,7 @@ export component LocateWindow inherits Window {
     in property <[string]> records;
     // State of the window.
     in property <bool> busy: false;
+    property <string> wait: "Wait until the running step has ended.";
     in property <string> busy_text;
     in property <string> error_text;
     in property <string> status_text;
@@ -102,6 +116,7 @@ export component LocateWindow inherits Window {
     callback load_photo(int);
     callback select_view(int);
     callback canvas_clicked(float, float);
+    // The cutter chose a tool; Rust answers with `mode_index`.
     callback mode_changed(int);
     callback undo_click();
     callback clear_view();
@@ -111,12 +126,23 @@ export component LocateWindow inherits Window {
     callback solve();
     callback accept_inclusion();
     callback reopen_record(int);
+    // Escape hides the window as its title bar does.
+    callback close_window();
 
-    Rectangle {
+    window_keys := KeyboardSurface {
         x: 0px;
         y: 0px;
         width: root.width;
         height: root.height;
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close_window();
+                return accept;
+            }
+            return reject;
+        }
 
         VerticalLayout {
             x: 0px;
@@ -126,29 +152,17 @@ export component LocateWindow inherits Window {
             padding: 10px;
             spacing: 8px;
 
-            // The rig and the window's messages.
+            // The rig.
             HorizontalLayout {
                 height: 28px;
                 spacing: 8px;
 
-                Text {
-                    text: "Rig:";
-                    font-size: 12px;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
-                }
-
-                TipBox {
-                    width: 220px;
+                RigPicker {
+                    names: root.rig_names;
+                    index: root.rig_index;
+                    busy: root.busy;
                     hint: "The camera rig the photos were taken on: the views, the stone's refractive index and the calibration. Edit Rigs... creates and changes them.";
-                    ComboBox {
-                        min-width: 0px;
-                        model: root.rig_names;
-                        current-index <=> root.rig_index;
-                        enabled: !root.busy && root.rig_names.length > 0;
-                        accessible-label: "Camera Rig";
-                        selected(value) => { root.rig_selected(root.rig_index); }
-                    }
+                    picked(i) => { root.rig_selected(i); }
                 }
 
                 RoughPill {
@@ -157,14 +171,17 @@ export component LocateWindow inherits Window {
                     clicked => { root.edit_rigs(); }
                 }
 
-                Text {
+                Rectangle {
                     horizontal-stretch: 1;
-                    text: root.busy ? root.busy_text : (root.error_text != "" ? root.error_text : root.status_text);
-                    font-size: 11px;
-                    color: root.busy ? Theme.text-secondary : (root.error_text != "" ? Theme.danger : Theme.text-secondary);
-                    vertical-alignment: center;
-                    overflow: elide;
                 }
+            }
+
+            // The window's messages.
+            MessageLine {
+                busy: root.busy;
+                busy_text: root.busy_text;
+                error_text: root.error_text;
+                status_text: root.status_text;
             }
 
             HorizontalLayout {
@@ -192,41 +209,25 @@ export component LocateWindow inherits Window {
                             alignment: start;
 
                             StepTitle { text: "1. PHOTOS"; }
-                            Note { text: "Load one photo per view. Photos are read from where they are and are never copied. Click a row to show its photo."; }
-                            for slot[i] in root.slots: Rectangle {
-                                height: 38px;
-                                border-radius: Theme.radius-sm;
-                                background: slot.active ? Theme.surface-selected : (slot_touch.has-hover ? Theme.bg-card-hover : Theme.bg-card);
-                                slot_touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.select_view(i); }
+                            Note { text: "Load one photo per view. Photos are read from where they are and are never copied. Choose a row to show its photo."; }
+                            for slot[i] in root.slots: HorizontalLayout {
+                                spacing: 6px;
+                                SelectRow {
+                                    title: slot.name;
+                                    detail: slot.problem != "" ? slot.problem : (slot.file == "" ? "no photo" : (slot.status == "" ? slot.file : slot.file + " \u{2014} " + slot.status));
+                                    detail_color: slot.problem != "" ? Theme.accent-amber : Theme.text-muted;
+                                    selected: slot.active;
+                                    hint: "Show the photo of this view.";
+                                    picked => { root.select_view(i); }
                                 }
-                                HorizontalLayout {
-                                    padding: 4px;
-                                    spacing: 6px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-                                        ElidedText {
-                                            text: slot.name;
-                                            font_size: 11px;
-                                            font_weight: 700;
-                                            text_color: slot.active ? Theme.accent-cyan : Theme.text-primary;
-                                        }
-                                        ElidedText {
-                                            text: slot.file == "" ? "no photo" : (slot.status == "" ? slot.file : slot.file + " \u{2014} " + slot.status);
-                                            font_size: 10px;
-                                            text_color: Theme.text-muted;
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        rough-pill-loaded := RoughPill {
-                                            text: slot.loaded ? "Replace..." : "Load...";
-                                            hint: "Pick the photo of this view (PNG or JPEG).";
-                                            enabled: !root.busy;
-                                            clicked => { root.load_photo(i); }
-                                        }
+                                VerticalLayout {
+                                    alignment: center;
+                                    rough-pill-loaded := RoughPill {
+                                        text: slot.loaded ? "Replace..." : "Load...";
+                                        hint: "Pick the photo of this view (PNG or JPEG).";
+                                        enabled: !root.busy;
+                                        reason: root.wait;
+                                        clicked => { root.load_photo(i); }
                                     }
                                 }
                             }
@@ -242,14 +243,16 @@ export component LocateWindow inherits Window {
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
                                 }
-                                TipBox {
+                                axis_z_tip := TipBox {
                                     hint: "Which axis of the scan points up in the rig (along rig +Z).";
+                                    reason: root.busy ? root.wait : "";
                                     ComboBox {
                                         min-width: 0px;
                                         model: root.axis_names;
                                         current-index <=> root.axis_z_index;
                                         enabled: !root.busy;
                                         accessible-label: "Mesh Axis Along Rig Z";
+                                        accessible-description: axis_z_tip.said;
                                         selected(value) => { root.axes_changed(); }
                                     }
                                 }
@@ -259,14 +262,16 @@ export component LocateWindow inherits Window {
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
                                 }
-                                TipBox {
+                                axis_x_tip := TipBox {
                                     hint: "Which axis of the scan points along rig +X. It must not lie along the up axis.";
+                                    reason: root.busy ? root.wait : "";
                                     ComboBox {
                                         min-width: 0px;
                                         model: root.axis_names;
                                         current-index <=> root.axis_x_index;
                                         enabled: !root.busy;
                                         accessible-label: "Mesh Axis Along Rig X";
+                                        accessible-description: axis_x_tip.said;
                                         selected(value) => { root.axes_changed(); }
                                     }
                                 }
@@ -280,16 +285,14 @@ export component LocateWindow inherits Window {
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
                                 }
-                                TipBox {
+                                line-edit-l286 := FollowField {
                                     width: 80px;
                                     hint: "A fine adjustment of the starting position. The alignment refines it. Empty means 0.";
-                                    line-edit-l286 := LineEdit {
-                                        min-width: 0px;
-                                        text: root.nudge_texts[i];
-                                        enabled: !root.busy;
-                                        accessible-label: label;
-                                        edited(t) => { root.nudge_edited(i, t); }
-                                    }
+                                    value: root.nudge_texts[i];
+                                    label: label;
+                                    enabled: !root.busy;
+                                    reason: root.wait;
+                                    edited(t) => { root.nudge_edited(i, t); }
                                 }
                             }
                             HorizontalLayout {
@@ -300,6 +303,7 @@ export component LocateWindow inherits Window {
                                     hint: "Fit the scan to the outlines drawn in the photos. Needs outlines in at least two views.";
                                     active: true;
                                     enabled: !root.busy;
+                                    reason: root.wait;
                                     clicked => { root.align(); }
                                 }
                             }
@@ -317,6 +321,7 @@ export component LocateWindow inherits Window {
                                     hint: "Trace every mark through the surface into the stone and find the point they agree on.";
                                     active: true;
                                     enabled: !root.busy;
+                                    reason: root.wait;
                                     clicked => { root.solve(); }
                                 }
                             }
@@ -331,12 +336,14 @@ export component LocateWindow inherits Window {
                                     label: "Radius (mm)";
                                     hint: "The size of the shell that stands for the inclusion, as a radius in millimeters. The photos give a position, so set the radius to the size of the blob you saw.";
                                     editable: !root.busy;
+                                    reason: root.wait;
                                     value <=> root.radius_text;
                                 }
                                 RoughField {
                                     label: "Margin (mm)";
                                     hint: "How far stones keep away from the inclusion. It starts at the larger of 0.3 mm and twice the uncertainty of the solution.";
                                     editable: !root.busy;
+                                    reason: root.wait;
                                     value <=> root.margin_text;
                                 }
                             }
@@ -348,6 +355,7 @@ export component LocateWindow inherits Window {
                                     hint: root.accept_hint;
                                     active: true;
                                     enabled: root.can_accept && !root.busy;
+                                    reason: root.busy ? root.wait : root.accept_hint;
                                     clicked => { root.accept_inclusion(); }
                                 }
                             }
@@ -364,6 +372,7 @@ export component LocateWindow inherits Window {
                                     text: "Re-Open";
                                     hint: "Bring this inclusion's marks and rig back to solve them again.";
                                     enabled: !root.busy;
+                                    reason: root.wait;
                                     clicked => { root.reopen_record(i); }
                                 }
                             }
@@ -376,77 +385,20 @@ export component LocateWindow inherits Window {
                     horizontal-stretch: 1;
                     spacing: 6px;
 
-                    HorizontalLayout {
-                        height: 22px;
-                        spacing: 6px;
-
-                        ElidedText {
-                            text: root.view_title;
-                            font_size: 12px;
-                            font_weight: 700;
-                        }
-                        RoughPill {
-                            text: "Point";
-                            hint: "Click once per view where the inclusion shows.";
-                            active: root.mode_index == 0;
-                            clicked => { root.mode_index = 0; root.mode_changed(0); }
-                        }
-                        RoughPill {
-                            text: "Line";
-                            hint: "Click along a feather or silk bundle seen edge-on: the same vertices in the same order in every view.";
-                            active: root.mode_index == 1;
-                            clicked => { root.mode_index = 1; root.mode_changed(1); }
-                        }
-                        RoughPill {
-                            text: "Polygon";
-                            hint: "Click around a flat inclusion: the same corners in the same order in every view.";
-                            active: root.mode_index == 2;
-                            clicked => { root.mode_index = 2; root.mode_changed(2); }
-                        }
-                        RoughPill {
-                            text: "Outline";
-                            hint: "Click around the outline of the stone in this photo. The alignment fits the scan to these outlines.";
-                            active: root.mode_index == 3;
-                            clicked => { root.mode_index = 3; root.mode_changed(3); }
-                        }
-                        RoughPill {
-                            text: "Undo Click";
-                            hint: "Take back the last click of the chosen tool in this view.";
-                            clicked => { root.undo_click(); }
-                        }
-                        RoughPill {
-                            text: "Clear";
-                            hint: "Remove everything the chosen tool marked in this view.";
-                            clicked => { root.clear_view(); }
-                        }
-                        RoughPill {
-                            text: "1x";
-                            hint: "Show the whole photo.";
-                            active: root.zoom == 1;
-                            clicked => { root.zoom = 1; }
-                        }
-                        RoughPill {
-                            text: "2x";
-                            hint: "Zoom in twice. Scroll to move around.";
-                            active: root.zoom == 2;
-                            clicked => { root.zoom = 2; }
-                        }
-                        RoughPill {
-                            text: "4x";
-                            hint: "Zoom in four times. Scroll to move around.";
-                            active: root.zoom == 4;
-                            clicked => { root.zoom = 4; }
-                        }
-                        RoughPill {
-                            text: "8x";
-                            hint: "Zoom in eight times. Scroll to move around.";
-                            active: root.zoom == 8;
-                            clicked => { root.zoom = 8; }
-                        }
+                    MarkTools {
+                        view_title: root.view_title;
+                        mode_index: root.mode_index;
+                        busy: root.busy;
+                        wait: root.wait;
+                        zoom <=> root.zoom;
+                        mode_changed(tool) => { root.mode_changed(tool); }
+                        undo_click => { root.undo_click(); }
+                        clear_view => { root.clear_view(); }
                     }
 
                     PhotoCanvas {
                         vertical-stretch: 1;
+                        label: "Photo, " + root.view_title;
                         photo: root.photo;
                         image_w: root.image_w;
                         image_h: root.image_h;
@@ -454,11 +406,12 @@ export component LocateWindow inherits Window {
                         markers: root.markers;
                         paths: root.paths;
                         zoom: root.zoom;
+                        enabled: !root.busy;
                         clicked(fx, fy) => { root.canvas_clicked(fx, fy); }
                     }
 
                     Text {
-                        text: "Cyan: your marks. Hollow green: where the solution appears in this photo, with its distance from your mark. Hollow amber: where a reflected copy of the point would appear.";
+                        text: root.legend_text;
                         font-size: 10px;
                         color: Theme.text-muted;
                         wrap: word-wrap;
@@ -466,5 +419,14 @@ export component LocateWindow inherits Window {
                 }
             }
         }
+    }
+
+    KeyboardWatch { at_rest: window_keys.has-focus; }
+
+    MessageStack {
+        cap_width: min(460px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 16px;
+        z: 700;
     }
 }

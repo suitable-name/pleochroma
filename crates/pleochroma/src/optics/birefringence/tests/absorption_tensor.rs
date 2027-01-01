@@ -4,7 +4,7 @@
 
 use crate::optics::{
     birefringence::{
-        AbsorptionTensor3, BirefringenceParams, effective_pleochroic_alpha,
+        AbsorptionTensor3, BirefringenceParams, PleochroicChannel, effective_pleochroic_alpha,
         pleochroic_channel_alpha,
     },
     polarization::{StokesVector, electric_field_direction},
@@ -233,7 +233,7 @@ mod absorption_tensor_tests {
         );
 
         // Propagation exactly perpendicular to c_axis, with a stable orthonormal frame
-        // built the same way `apply_absorption` builds its eigenmodes.
+        // built the same way `apply_absorption_solved` builds its eigenmodes.
         let propagation_dir = if c_axis.x.abs() > 0.9 {
             Vec3::Y
         } else {
@@ -257,17 +257,17 @@ mod absorption_tensor_tests {
             "test premise: this Stokes vector's field direction must be parallel to c_axis, \
              got {e_parallel:?} vs c_axis {c_axis:?}"
         );
-        let alpha_measured_parallel = pleochroic_channel_alpha(
+        let alpha_measured_parallel = pleochroic_channel_alpha(PleochroicChannel {
             alpha_o,
             alpha_e,
-            None,
+            alpha_beta: None,
             c_axis,
             s_axis,
             propagation_dir,
-            eigen_a,
-            eigen_b,
-            &stokes_parallel,
-        );
+            eigenmode_a: eigen_a,
+            eigenmode_b: eigen_b,
+            stokes: &stokes_parallel,
+        });
         assert!(
             (alpha_measured_parallel - alpha_e).abs() < 1e-4,
             "E-parallel-c fully-polarized probe ({alpha_measured_parallel}) must equal the \
@@ -282,17 +282,17 @@ mod absorption_tensor_tests {
             "test premise: this Stokes vector's field direction must be perpendicular to \
              c_axis, got {e_perp:?} vs c_axis {c_axis:?}"
         );
-        let alpha_measured_perp = pleochroic_channel_alpha(
+        let alpha_measured_perp = pleochroic_channel_alpha(PleochroicChannel {
             alpha_o,
             alpha_e,
-            None,
+            alpha_beta: None,
             c_axis,
             s_axis,
             propagation_dir,
-            eigen_a,
-            eigen_b,
-            &stokes_perp,
-        );
+            eigenmode_a: eigen_a,
+            eigenmode_b: eigen_b,
+            stokes: &stokes_perp,
+        });
         assert!(
             (alpha_measured_perp - alpha_o).abs() < 1e-4,
             "E-perp-c fully-polarized probe ({alpha_measured_perp}) must equal the o-ray band \

@@ -5,14 +5,17 @@
 //! with `c_axis` in the table plane, and Sapphire's side-on hue rotates toward green relative
 //! to face-up. Each test discriminates the sign, which a simple "looks dark" check cannot.
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use pleochroma::{
     color::body_color::{lab_to_lch, xyz_to_lab},
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::{
         birefringence::{AbsorptionTensor3, BirefringenceParams},
         materials::GemMaterial,
-        raytracer::{LightingPreset, Ray, cie_1931_cmf, spectral_absorption},
+        raytracer::{
+            LightingPreset, Ray, TraceRay, cie_1931_cmf, hash_u32, spectral_absorption,
+            trace_spectral_ray,
+        },
     },
 };
 
@@ -37,8 +40,11 @@ fn average_luminance(
 /// c-axis, because face-up down the closed ("dark ray", o-ray) axis is its worst view.
 ///
 /// The test discriminates sign: it collapses or flips if the o-ray and e-ray naming were
-/// swapped, or if the Mueller frame-rotation mirror regressed, since both change WHICH direction
-/// reads dark.
+/// swapped, since that changes WHICH direction reads dark. It does not test the Mueller frame
+/// rotation (see the oblique test below): at exact normal incidence `k x normal` is zero, so
+/// `rotate_stokes_to_plane_of_incidence`'s `current_plane_normal` is zero and the rotation is not
+/// reachable on this ray. The frame rotation is pinned by the unit tests in
+/// `optics/raytracer/absorption/inline_tests.rs` (`frame_rotation_sign_tests`).
 ///
 /// The same cut, lighting and face-up ray are used for the real material and a clone forced to
 /// `c_axis = Vec3::Y`. There the wave normal is parallel to `c_axis`, and the polarization
@@ -47,8 +53,8 @@ fn average_luminance(
 ///
 /// The ray runs along the axis, table to culet at normal incidence: a two-interface slab with
 /// no total internal reflection and no change of the plane of incidence.
-/// `tourmaline_oblique_ray_luminance_is_unchanged_by_the_c_axis_sign` covers the frame handling
-/// on an oblique path, where no darker-or-brighter sign is guaranteed.
+/// `tourmaline_oblique_ray_luminance_follows_the_scene_and_tells_the_axes_apart` runs an oblique
+/// path, where no darker-or-brighter sign is guaranteed.
 #[test]
 fn tourmaline_face_up_is_darker_with_c_axis_along_view_axis_than_in_table_plane() {
     const SAMPLES: u32 = 20_000;
@@ -100,19 +106,117 @@ fn tourmaline_face_up_is_darker_with_c_axis_along_view_axis_than_in_table_plane(
     );
 }
 
-/// Tourmaline on an oblique ray, the one `(0.18, -1, 0.07)` the other files use: it enters the
-/// table off axis and reaches the pavilion at oblique incidence, so the internal bounces change
-/// the plane of incidence and the Mueller frame, which the on-axis ray never reaches.
+/// Average CIE Y as `average_luminance`, with the studio light at `light_yaw` (the sibling of
+/// `average_luminance`, which uses the yaw 0.85 of `fixed_ray_mean_xyz`).
+fn average_luminance_at_yaw(
+    material: &GemMaterial,
+    planes: &[GpuFacetPlane],
+    ray: Ray,
+    lighting_preset: LightingPreset,
+    light_yaw: f32,
+    samples: u32,
+    seed_salt: u32,
+) -> f32 {
+    let mut sum = 0.0;
+    for i in 0..samples {
+        let seed = hash_u32(seed_salt ^ hash_u32(i ^ 0x9E37_79B9));
+        sum += trace_spectral_ray(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: lighting_preset.studio(1.0, light_yaw, 0.95),
+                rng_seed: seed,
+                hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+            },
+            planes,
+            material,
+            None,
+        )
+        .y;
+    }
+    sum / samples as f32
+}
+
+/// The planes turned by `angle` about +Y (normals only; the offsets `d` are rotation invariant).
+fn rotated_about_y(planes: &[GpuFacetPlane], angle: f32) -> Vec<GpuFacetPlane> {
+    let turn = Quat::from_rotation_y(angle);
+    planes
+        .iter()
+        .map(|plane| {
+            GpuFacetPlane::try_new(turn * Vec3::from_array(plane.normal), plane.d)
+                .expect("a turned unit normal stays valid")
+        })
+        .collect()
+}
+
+/// The relative bound within which the turned scene reads the same luminance.
+const TURNED_SCENE_TOLERANCE: f32 = 2e-3;
+
+/// The mean of the two eigenmodes' absorption coefficients of `material` for a wave travelling
+/// along `wave_normal`, at `lambda` nm: each mode's own quadratic form at the material's
+/// `c_axis`, what the interior transport assigns to a path (`assigned_mode_alpha`).
+fn mean_mode_absorption(material: &GemMaterial, wave_normal: Vec3, lambda: f32) -> f32 {
+    let tensor = AbsorptionTensor3::uniaxial(
+        spectral_absorption(&material.absorption.o_ray, lambda),
+        spectral_absorption(&material.absorption.e_ray, lambda),
+        material.c_axis,
+    );
+    let o_hat = BirefringenceParams::ordinary_eigen_polarization(wave_normal, material.c_axis);
+    let e_hat = BirefringenceParams::extraordinary_eigen_polarization(wave_normal, material.c_axis);
+    f32::midpoint(tensor.quadratic_form(o_hat), tensor.quadratic_form(e_hat))
+}
+
+/// Fails unless the mean mode absorption at 550 nm along `wave_normal` differs by more than
+/// 10 percent between `along_x` (`c_axis = X`) and `along_y` (`c_axis = Y`), the table-plane
+/// axis engaging the weaker extraordinary absorption.
+fn assert_oblique_ray_tells_the_axes_apart(
+    along_x: &GemMaterial,
+    along_y: &GemMaterial,
+    wave_normal: Vec3,
+) {
+    let alpha_x = mean_mode_absorption(along_x, wave_normal, 550.0);
+    let alpha_y = mean_mode_absorption(along_y, wave_normal, 550.0);
+    assert!(
+        alpha_x > 0.0 && alpha_y > 0.0 && (alpha_y - alpha_x).abs() > 0.1 * alpha_y,
+        "an oblique ray must tell c_axis=Y from c_axis=X: mean mode absorption at 550 nm \
+         {alpha_x:.6} (X) vs {alpha_y:.6} (Y)"
+    );
+    assert!(
+        alpha_x < alpha_y,
+        "the table-plane axis engages the weaker extraordinary absorption: {alpha_x:.6} (X) \
+         vs {alpha_y:.6} (Y)"
+    );
+}
+
+/// This test runs the off-axis ray (the others are on-axis), where the internal
+/// bounces change the plane of incidence, which the on-axis ray never does. It pins what the
+/// path does there, in three claims that a regression of the Mueller frame rotation or the
+/// axis handling moves:
 ///
-/// After the pavilion bounce the path runs across the stone, where `c_axis = X` is the strongly
-/// absorbing direction, so no darker-or-brighter sign is guaranteed between `c_axis = X` and
-/// `c_axis = Y`; that sign is the claim of the on-axis test only. What an oblique path does
-/// guarantee is that the axis sign does not matter: absorption and indices are quadratic in
-/// the axis, so `c_axis = X` and `c_axis = -X` give the same luminance (relative difference
-/// below 1 percent with the same seeds). The `c_axis = Y` luminance is printed for information.
+/// - The scene is its own frame: the stone, the ray and the `c_axis` turned together with the
+///   studio light about +Y by 0.6458 rad give the same luminance (within
+///   [`TURNED_SCENE_TOLERANCE`] relative) for `c_axis = X` and `c_axis = Y`. A rotation that
+///   depends on the frame instead of the geometry breaks it. The guard: a stone turned without
+///   its `c_axis` differs by more than that bound (0.54 percent measured), so the check can
+///   tell the two scenes apart.
+/// - An oblique ray tells `c_axis = Y` from `c_axis = X`. That is asserted on a deterministic
+///   quantity, the mean of the two eigenmodes' absorption coefficients at 550 nm along the ray
+///   (`mean_mode_absorption`): with `c_axis = X` the ray is nearly perpendicular to the axis and
+///   the extraordinary mode is engaged, with `c_axis = Y` it is nearly along the axis and both
+///   modes read the ordinary absorption, so the two means differ by more than 10 percent. The
+///   traced luminance ratio of the two axes is only printed: at this sample count it is a noisy
+///   estimate (it moved between 0.998 and 1.012 under unrelated changes, and an absorption-free
+///   stone read 1.012), so it is neither pinned nor used as a discriminator.
+/// - The axis sign does not matter: absorption and indices are quadratic in the axis, so
+///   `c_axis = X` and `c_axis = -X` give the same luminance (below 1 percent, same seeds).
+///
+/// The frame rotation itself is pinned by `optics/raytracer/absorption/inline_tests.rs`
+/// (`frame_rotation_sign_tests`).
 #[test]
-fn tourmaline_oblique_ray_luminance_is_unchanged_by_the_c_axis_sign() {
+fn tourmaline_oblique_ray_luminance_follows_the_scene_and_tells_the_axes_apart() {
     const SAMPLES: u32 = 20_000;
+    const LIGHT_YAW: f32 = 0.85;
+    const TURN: f32 = 0.6458;
     let planes = StandardGemCuts::standard_round_brilliant();
     let tourmaline_real =
         GemMaterial::by_name("Tourmaline").expect("Tourmaline must be a built-in material");
@@ -126,41 +230,96 @@ fn tourmaline_oblique_ray_luminance_is_unchanged_by_the_c_axis_sign() {
         dir: Vec3::new(0.18, -1.0, 0.07).normalize(),
     };
 
-    let lum_real = average_luminance(
+    let at = |material: &GemMaterial, planes: &[GpuFacetPlane], ray: Ray, yaw: f32| {
+        average_luminance_at_yaw(
+            material,
+            planes,
+            ray,
+            LightingPreset::RingLights,
+            yaw,
+            SAMPLES,
+            0xB007_0004,
+        )
+    };
+    let lum_real = at(&tourmaline_real, &planes, ray, LIGHT_YAW);
+    let lum_wrong_way = at(&tourmaline_wrong_way, &planes, ray, LIGHT_YAW);
+    let lum_flipped = at(&tourmaline_flipped, &planes, ray, LIGHT_YAW);
+
+    // The whole scene turned about +Y: stone, ray direction, `c_axis` and the light yaw.
+    let turn = Quat::from_rotation_y(TURN);
+    let turned_planes = rotated_about_y(&planes, TURN);
+    let turned_ray = Ray {
+        origin: ray.origin,
+        dir: turn * ray.dir,
+    };
+    let mut turned_real = tourmaline_real.clone();
+    turned_real.c_axis = turn * tourmaline_real.c_axis;
+    let mut turned_wrong_way = tourmaline_wrong_way.clone();
+    turned_wrong_way.c_axis = turn * tourmaline_wrong_way.c_axis;
+    let lum_real_turned = at(&turned_real, &turned_planes, turned_ray, LIGHT_YAW + TURN);
+    let lum_wrong_turned = at(
+        &turned_wrong_way,
+        &turned_planes,
+        turned_ray,
+        LIGHT_YAW + TURN,
+    );
+    // Guard: the turned stone with its original `c_axis` is a different scene.
+    let lum_unturned_axis = at(
         &tourmaline_real,
-        &planes,
-        ray,
-        LightingPreset::RingLights,
-        SAMPLES,
-        0xB007_0004,
+        &turned_planes,
+        turned_ray,
+        LIGHT_YAW + TURN,
     );
-    let lum_wrong_way = average_luminance(
-        &tourmaline_wrong_way,
-        &planes,
-        ray,
-        LightingPreset::RingLights,
-        SAMPLES,
-        0xB007_0004,
-    );
-    let lum_flipped = average_luminance(
-        &tourmaline_flipped,
-        &planes,
-        ray,
-        LightingPreset::RingLights,
-        SAMPLES,
-        0xB007_0004,
-    );
+
+    let ratio = lum_wrong_way / lum_real;
     println!(
         "[tourmaline oblique orientation] luminance c_axis=X (real) = {lum_real:.6}, c_axis=-X \
-         (flipped) = {lum_flipped:.6}, c_axis=Y (forced, information only) = {lum_wrong_way:.6}"
+         (flipped) = {lum_flipped:.6}, c_axis=Y = {lum_wrong_way:.6}; turned by {TURN}: X = \
+         {lum_real_turned:.6}, Y = {lum_wrong_turned:.6}, X axis left unturned = \
+         {lum_unturned_axis:.6}; ratio Y/X = {ratio:.6}"
     );
-    let relative_difference = (lum_flipped - lum_real).abs() / lum_real;
+    assert_luminances_finite_and_positive(&[
+        ("real", lum_real),
+        ("flipped", lum_flipped),
+        ("c_axis=Y", lum_wrong_way),
+        ("real turned", lum_real_turned),
+        ("c_axis=Y turned", lum_wrong_turned),
+        ("axis unturned", lum_unturned_axis),
+    ]);
+
+    let relative = |a: f32, b: f32| (a - b).abs() / b;
+    assert!(
+        relative(lum_real_turned, lum_real) < TURNED_SCENE_TOLERANCE,
+        "the turned scene (c_axis=X) must read the same: {lum_real_turned:.6} vs {lum_real:.6}"
+    );
+    assert!(
+        relative(lum_wrong_turned, lum_wrong_way) < TURNED_SCENE_TOLERANCE,
+        "the turned scene (c_axis=Y) must read the same: {lum_wrong_turned:.6} vs \
+         {lum_wrong_way:.6}"
+    );
+    assert!(
+        relative(lum_unturned_axis, lum_real) > TURNED_SCENE_TOLERANCE,
+        "a stone turned without its c_axis must read differently: {lum_unturned_axis:.6} vs \
+         {lum_real:.6}"
+    );
+    assert_oblique_ray_tells_the_axes_apart(&tourmaline_real, &tourmaline_wrong_way, ray.dir);
+    let relative_difference = relative(lum_flipped, lum_real);
     assert!(
         relative_difference < 0.01,
         "an oblique ray must read the same luminance with c_axis=X and c_axis=-X -- got \
          luminance(-X)={lum_flipped:.6} vs luminance(X)={lum_real:.6} (relative difference \
          {relative_difference:.5})"
     );
+}
+
+/// Fails unless every named luminance is finite and above zero.
+fn assert_luminances_finite_and_positive(values: &[(&str, f32)]) {
+    for &(name, value) in values {
+        assert!(
+            value.is_finite() && value > 0.0,
+            "the {name} luminance is {value}"
+        );
+    }
 }
 
 /// `[L*, C*, h]` of the unpolarised light that `material` transmits over `units` model units of
@@ -369,6 +528,9 @@ fn alexandrite_face_up_is_brighter_than_with_green_gamma_axis_rotated_into_table
     );
 }
 
+/// The side-on reference is the mean of the two transmittances, cross-checked against
+/// `face_up_lch` (the interior model) for a clone with `c_axis = X`.
+///
 /// Sapphire's face-up view is dominated by `alpha_o` (E perpendicular to c). With `c_axis` =
 /// `Vec3::Y`, straight-down propagation is parallel to `c_axis`, the degenerate direction where
 /// the ordinary and extraordinary eigenmodes coincide, so `AbsorptionTensor3::quadratic_form`
@@ -379,7 +541,7 @@ fn alexandrite_face_up_is_brighter_than_with_green_gamma_axis_rotated_into_table
 /// than tracing a full polyhedron. A raytraced side-on ray is confounded: walk-off moves the
 /// extraordinary ray onto another facet path, and Fresnel and background terms dominate at many
 /// entry angles. The integral still uses the same `spectral_absorption` that
-/// `raytracer::apply_absorption` calls on every bounce, at several path lengths.
+/// `raytracer::absorption::apply_absorption_solved` calls on every bounce, at several path lengths.
 ///
 /// The side-on transmittance is the mean of the two eigenmodes' Beer-Lambert transmittances,
 /// `0.5 exp(-alpha_o L) + 0.5 exp(-alpha_e L)`: unpolarized light perpendicular to `c_axis`
@@ -399,7 +561,7 @@ fn sapphire_side_on_hue_rotates_toward_green_relative_to_face_up() {
 
     let sapphire = GemMaterial::by_name("Sapphire").expect("Sapphire must be a built-in material");
     let o_bands = sapphire.absorption.o_ray.clone();
-    let e_bands = sapphire.absorption.e_ray;
+    let e_bands = sapphire.absorption.e_ray.clone();
 
     for path_len in [0.5f32, 1.0, 1.5, 2.0] {
         let (x_face, y_face) =
@@ -410,6 +572,43 @@ fn sapphire_side_on_hue_rotates_toward_green_relative_to_face_up() {
                 (-spectral_absorption(&e_bands, l) * path_len).exp(),
             )
         });
+
+        // The reference is the interior model's own: `face_up_lch` of a clone with `c_axis = X`
+        // (wave normal -Y perpendicular to c) must give the same L*, C* and hue as this
+        // spectral mean. A reference `exp(-(0.5 alpha_o + 0.5 alpha_e) L)` is smaller than the
+        // mean of the exponentials (Jensen) wherever the alphas differ, and differs from it by
+        // more than the 0.05 bound here at the longer paths. Fails when the o and e
+        // transmittances are swapped (the face-up and side-on chromaticities trade places).
+        let mut xyz = [0.0f64; 3];
+        let mut white = [0.0f64; 3];
+        for step in 0..=(780 - 380) {
+            let lambda = 380.0f32 + step as f32;
+            let t = f32::midpoint(
+                (-spectral_absorption(&o_bands, lambda) * path_len).exp(),
+                (-spectral_absorption(&e_bands, lambda) * path_len).exp(),
+            );
+            for ((x, w), c) in xyz
+                .iter_mut()
+                .zip(white.iter_mut())
+                .zip(cie_1931_cmf(lambda).to_array())
+            {
+                *x += f64::from(c * t);
+                *w += f64::from(c);
+            }
+        }
+        let spectral_lch = lab_to_lch(xyz_to_lab(xyz, white));
+        let mut side_on = sapphire.clone();
+        side_on.c_axis = Vec3::X;
+        let model_lch = face_up_lch(&side_on, path_len);
+        for (name, a, b) in [
+            ("L*", spectral_lch[0], model_lch[0]),
+            ("C*", spectral_lch[1], model_lch[1]),
+        ] {
+            assert!(
+                (a - b).abs() < 0.05,
+                "path_len={path_len}: side-on {name} {a:.3} differs from the interior model's {b:.3}"
+            );
+        }
 
         println!(
             "[sapphire hue shift] path_len={path_len:.2}  face-up=({x_face:.5},{y_face:.5})  \

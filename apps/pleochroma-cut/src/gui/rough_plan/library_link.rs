@@ -1,39 +1,39 @@
 //! Links out of the planner window: into the design library and into the manual.
 //!
-//! - selecting a design (a design name in a result) opens it in the main window's
-//!   library, and the planner stays open;
-//! - "Show in Library" narrows the library to the designs of one result, or of all
-//!   results, with a banner that says where the narrowing comes from;
+//! - a design name in a layout, and **Show in Library** in the menu of its card, select
+//!   that design in the main window's library; the planner stays open;
+//! - **Show in Library** of a layout narrows the library to its designs, the one under
+//!   the list to the designs of all layouts; a banner says where the narrowing comes from;
 //! - the help button opens the manual chapter on planning a rough.
 //!
 //! None of the library links works while a remote library is active: the ids belong to
 //! the local database.
 
+use crate::gui::messages::MessageKind;
 use super::{
+    colour_link::saved_plan,
     counts::{is_remote, refresh_counts},
-    host::{Host, on_host},
-    inputs::FilterSnapshot,
-    run::{DesignStatus, ResultsSource},
+    host::{Host, answer, on_host},
 };
 use crate::{
     LibraryModel, MainWindow, RoughPlanModel,
     bridge::library::source::LibrarySource,
-    gui::{library::local::refresh_after_library_change, show_toast},
+    gui::{
+        library::{local::refresh_after_library_change, search::FilterSnapshot},
+        window_front,
+    },
 };
-use pleochroma_cut_core::rough_plan::RoughLayout;
-use pleochroma_vault::{db::sqlite::Database, model::filter::RangeFilter};
+use pleochroma_editor::rough_planner::{
+    library_link::{HELP_FALLBACK, label_for_all, label_for_result, narrowed_label},
+    results::local_design_ids,
+};
+use pleochroma_vault::db::sqlite::Database;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
-    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::{Arc, Mutex},
 };
 use tracing::debug;
-
-/// Shown in the view's hint line when the help window cannot be opened.
-const HELP_FALLBACK: &str = "Planning a rough: model the rough (base and cuts) on the left, press Plan, and \
-     pick a result to see its cuts in 3D. Tick results to save them; Ctrl+S saves, Ctrl+O lists \
-     the saved plans.";
 
 /// Registers the library link callbacks and the help button on the planner window.
 pub(super) fn setup_link_callbacks(host: &Rc<Host>) {
@@ -51,10 +51,9 @@ fn select_from_planner(host: &Rc<Host>, entry_id: i32) {
         return;
     }
     if let Some(main) = host.main.upgrade() {
-        select_design(&main, i64::from(entry_id));
         // The planner is a separate window and may be covering the library.
-        main.window().set_minimized(false);
-        let _ = main.window().show();
+        window_front::bring_main_forward(&main);
+        select_design(&main, i64::from(entry_id));
     }
 }
 
@@ -69,59 +68,6 @@ pub fn select_design(main: &MainWindow, entry_id: i64) {
     } else {
         debug!("Rough planner: design {entry_id} is beyond the library's id range");
     }
-}
-
-/// "designs" with its count: "1 design", "17 designs".
-fn designs_text(count: usize) -> String {
-    format!("{count} design{}", if count == 1 { "" } else { "s" })
-}
-
-/// The start of a banner: "Rough plan", or `Saved plan "name"` for a loaded plan.
-pub(super) fn label_prefix(saved_name: Option<&str>) -> String {
-    saved_name.map_or_else(
-        || "Rough plan".to_string(),
-        |name| format!("Saved plan \"{name}\""),
-    )
-}
-
-/// The banner for the designs of one result: "Rough plan · result #3 (4 designs)".
-#[must_use]
-pub fn label_for_result(saved_name: Option<&str>, result_number: usize, designs: usize) -> String {
-    format!(
-        "{} \u{b7} result #{result_number} ({})",
-        label_prefix(saved_name),
-        designs_text(designs)
-    )
-}
-
-/// The banner for the designs of every result: "Rough plan · all 10 results (17 designs)".
-#[must_use]
-pub fn label_for_all(saved_name: Option<&str>, results: usize, designs: usize) -> String {
-    format!(
-        "{} \u{b7} all {results} result{} ({})",
-        label_prefix(saved_name),
-        if results == 1 { "" } else { "s" },
-        designs_text(designs)
-    )
-}
-
-/// The library entry ids of the designs `layouts` use, sorted and without duplicates.
-/// Designs that are gone from the library are left out; designs found again under their
-/// title count as the design they resolved to.
-fn library_ids<'a>(
-    layouts: impl IntoIterator<Item = &'a RoughLayout>,
-    statuses: &BTreeMap<i64, DesignStatus>,
-) -> Vec<i64> {
-    let ids: BTreeSet<i64> = layouts
-        .into_iter()
-        .flat_map(|layout| layout.stones.iter().map(|stone| stone.entry_id))
-        .filter_map(|id| match statuses.get(&id) {
-            Some(DesignStatus::Deleted) => None,
-            Some(DesignStatus::MatchedByTitle { resolved_entry_id }) => Some(*resolved_entry_id),
-            _ => Some(id),
-        })
-        .collect();
-    ids.into_iter().collect()
 }
 
 /// The ids as the library's `int` filter holds them, sorted and without duplicates. An
@@ -140,30 +86,6 @@ fn filter_ids(ids: &[i64]) -> Vec<i32> {
     out
 }
 
-/// Whether the library's search text or filters (the design-id restriction aside)
-/// narrow what the library shows. "Show ignored" only widens, so it does not count.
-#[must_use]
-fn other_filters_active(filters: &FilterSnapshot) -> bool {
-    let narrowing_ranges = RangeFilter {
-        include_ignored: false,
-        ..filters.range.clone()
-    };
-    !filters.search.trim().is_empty()
-        || filters.shape != "All"
-        || filters.gear != "All"
-        || filters.local_only
-        || filters.tag_name.is_some()
-        || narrowing_ranges != RangeFilter::default()
-}
-
-/// `label` with the note that the library's own search and filters still apply. The
-/// designs are shown through the id restriction and those filters, so the banner's count
-/// is an upper bound while the note shows.
-#[must_use]
-fn narrowed_label(label: &str) -> String {
-    format!("{label} \u{b7} within the current search and filters")
-}
-
 /// Sets the library panel's filter to the given design ids with a banner `label`.
 ///
 /// The library's own search text and filters keep applying on top of the ids; when any
@@ -171,7 +93,8 @@ fn narrowed_label(label: &str) -> String {
 /// the banner counts.
 ///
 /// Returns `false`, changing nothing, when no id is left to show (an empty filter would
-/// show the whole library under a banner that says otherwise).
+/// show the whole library under a banner that says otherwise). Brings the main window
+/// forward first when there is something to show.
 pub fn show_designs_in_library(
     main: &MainWindow,
     db: &Arc<Mutex<Database>>,
@@ -183,7 +106,8 @@ pub fn show_designs_in_library(
     if id_items.is_empty() {
         return false;
     }
-    let label = if other_filters_active(&FilterSnapshot::read(main)) {
+    window_front::bring_main_forward(main);
+    let label = if FilterSnapshot::capture(main).narrows_beside_ids() {
         narrowed_label(&label)
     } else {
         label
@@ -192,8 +116,6 @@ pub fn show_designs_in_library(
     model.set_recent_import_filter(ModelRc::new(VecModel::from(id_items)));
     model.set_id_filter_label(label.into());
     refresh_after_library_change(main, db, source);
-    main.window().set_minimized(false);
-    let _ = main.window().show();
     true
 }
 
@@ -203,21 +125,15 @@ struct LinkTarget {
     label: String,
 }
 
-/// The name of the loaded plan whose results are on screen, if any.
-fn loaded_name(source: &ResultsSource) -> Option<&str> {
-    match source {
-        ResultsSource::Loaded { name, .. } => Some(name),
-        ResultsSource::Planned => None,
-    }
-}
-
 /// The ids and banner for result row `index`.
 fn target_of_result(host: &Host, index: usize) -> Option<LinkTarget> {
     let session = host.session.borrow();
     let run = &session.run;
-    let layout = run.layouts.get(index)?;
-    let ids = library_ids([layout], &run.statuses);
-    let label = label_for_result(loaded_name(&run.source), index + 1, ids.len());
+    let layout = run.shown.layouts.get(index)?;
+    let ids = local_design_ids([layout], &run.shown.statuses);
+    let plan = saved_plan(&session);
+    let name = plan.as_ref().map(|(_, name)| name.as_str());
+    let label = label_for_result(name, index + 1, ids.len());
     Some(LinkTarget { ids, label })
 }
 
@@ -225,11 +141,13 @@ fn target_of_result(host: &Host, index: usize) -> Option<LinkTarget> {
 fn target_of_all(host: &Host) -> Option<LinkTarget> {
     let session = host.session.borrow();
     let run = &session.run;
-    if run.layouts.is_empty() {
+    if run.shown.layouts.is_empty() {
         return None;
     }
-    let ids = library_ids(&run.layouts, &run.statuses);
-    let label = label_for_all(loaded_name(&run.source), run.layouts.len(), ids.len());
+    let ids = local_design_ids(&run.shown.layouts, &run.shown.statuses);
+    let plan = saved_plan(&session);
+    let name = plan.as_ref().map(|(_, name)| name.as_str());
+    let label = label_for_all(name, run.shown.layouts.len(), ids.len());
     Some(LinkTarget { ids, label })
 }
 
@@ -243,7 +161,11 @@ fn apply_target(host: &Host, target: Option<LinkTarget>) {
     };
     let shown = show_designs_in_library(&main, &host.db, &host.source, &target.ids, target.label);
     if !shown {
-        show_toast(&main, "None of these designs is in the library.", "info");
+        answer(
+            host,
+            "None of these designs is in the library.",
+            MessageKind::Info,
+        );
         return;
     }
     // A tutorial step may wait for the designs of the results to be shown in the library.
@@ -253,7 +175,7 @@ fn apply_target(host: &Host, target: Option<LinkTarget>) {
     );
     if !host.window.global::<RoughPlanModel>().get_running() {
         // "Current library filter" now means exactly these designs; its count follows.
-        refresh_counts(&main, &host.window, &host.db, &host.source, &host.session);
+        refresh_counts(&main, host);
     }
 }
 
@@ -282,155 +204,221 @@ fn open_help(host: &Rc<Host>) {
     if let Err(message) =
         crate::gui::help::open_topic(&main, crate::gui::help::topics::ROUGH_PLANNER)
     {
-        host.window
-            .global::<RoughPlanModel>()
-            .set_view_hint(HELP_FALLBACK.into());
-        show_toast(&main, &message, "error");
+        help_failed(host, &message);
     }
+}
+
+/// The help window did not open: the hint line holds the short help and the planner says why.
+fn help_failed(host: &Host, message: &str) {
+    host.window
+        .global::<RoughPlanModel>()
+        .set_view_hint(HELP_FALLBACK.into());
+    answer(host, message, MessageKind::Error);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma_cut_core::rough_plan::{Axis, CutOrder, CutPlan, PlacedStone, fit::StonePose};
-
-    fn layout_of(ids: &[i64]) -> RoughLayout {
-        let stone = |entry_id| PlacedStone {
-            entry_id,
-            piece_origin_mm: [0.0; 3],
-            piece_size_mm: [1.0; 3],
-            stone_size_mm: [1.0; 3],
-            table_axis: Axis::Y,
-            carat: 0.1,
-            volume_mm3: 1.0,
-            pose: StonePose {
-                center_mm: [0.5; 3],
-                axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                mm_per_unit: 1.0,
-            },
-        };
-        RoughLayout {
-            cut_order: CutOrder::Xyz,
-            stones: ids.iter().map(|&id| stone(id)).collect(),
-            cut_plan: CutPlan { slabs: Vec::new() },
-            total_carat: 0.1,
-            total_volume_mm3: 1.0,
-            yield_fraction: 0.1,
-            exact_fit: false,
-        }
-    }
-
-    #[test]
-    fn the_banners_read_as_the_plan_specifies() {
-        assert_eq!(
-            label_for_result(None, 3, 4),
-            "Rough plan \u{b7} result #3 (4 designs)"
-        );
-        assert_eq!(
-            label_for_all(None, 10, 17),
-            "Rough plan \u{b7} all 10 results (17 designs)"
-        );
-        assert_eq!(
-            label_for_result(Some("Aqua pebble"), 2, 3),
-            "Saved plan \"Aqua pebble\" \u{b7} result #2 (3 designs)"
-        );
-        assert_eq!(
-            label_for_all(None, 1, 1),
-            "Rough plan \u{b7} all 1 result (1 design)"
-        );
-    }
-
-    fn unfiltered() -> FilterSnapshot {
-        FilterSnapshot {
-            search: String::new(),
-            shape: "All".to_string(),
-            gear: "All".to_string(),
-            range: RangeFilter::default(),
-            local_only: false,
-            tag_name: None,
-            id_filter: None,
-        }
-    }
-
-    #[test]
-    fn only_a_narrowing_search_or_filter_counts_as_another_filter() {
-        assert!(!other_filters_active(&unfiltered()));
-        // A design-id restriction is what the planner itself sets; blanks are no search.
-        let restricted = FilterSnapshot {
-            search: "  ".to_string(),
-            id_filter: Some(vec![1, 2]),
-            ..unfiltered()
-        };
-        assert!(!other_filters_active(&restricted));
-        // "Show ignored" widens the list.
-        let ignored = FilterSnapshot {
-            range: RangeFilter {
-                include_ignored: true,
-                ..RangeFilter::default()
-            },
-            ..unfiltered()
-        };
-        assert!(!other_filters_active(&ignored));
-        let narrowing = [
-            FilterSnapshot {
-                search: "oval".to_string(),
-                ..unfiltered()
-            },
-            FilterSnapshot {
-                shape: "Round".to_string(),
-                ..unfiltered()
-            },
-            FilterSnapshot {
-                gear: "96".to_string(),
-                ..unfiltered()
-            },
-            FilterSnapshot {
-                local_only: true,
-                ..unfiltered()
-            },
-            FilterSnapshot {
-                tag_name: Some("favourite".to_string()),
-                ..unfiltered()
-            },
-            FilterSnapshot {
-                range: RangeFilter {
-                    ri_min: Some(1.5),
-                    ..RangeFilter::default()
+    use crate::{
+        MessageModel,
+        gui::{
+            rough_plan::{
+                editor_link::tests::memory_db,
+                host::{close_planner_window, host_for_test},
+                run::{DesignStatus, ResultsSource},
+                saved::{
+                    fixtures::{plain_block, sample_layout},
+                    tests_db::library as saved_library,
                 },
-                ..unfiltered()
             },
-        ];
-        for filters in &narrowing {
-            assert!(other_filters_active(filters), "{filters:?}");
-        }
+            window_front::raised_windows,
+        },
+        settings::WorkerSettings,
+    };
+    use slint::Model;
+    use std::{cell::RefCell, collections::BTreeMap};
+
+    #[test]
+    fn a_link_names_the_saved_plan_of_the_layouts() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (_main, host) = host_for_test(&memory_db());
+            {
+                let mut session = host.session.borrow_mut();
+                session.run.shown.layouts = vec![sample_layout()];
+                session.run.shown.source = ResultsSource::Planned;
+                session
+                    .saved
+                    .bind_for_test(&saved_library(), 9, "Aqua", plain_block());
+            }
+            let label = || target_of_all(&host).expect("a target").label;
+            assert_eq!(label(), label_for_all(Some("Aqua"), 1, 2));
+            host.session.borrow_mut().run.shown.source = ResultsSource::Detached;
+            assert_eq!(label(), label_for_all(None, 1, 2));
+            close_planner_window();
+        });
     }
 
     #[test]
-    fn the_banner_says_when_the_library_filters_still_apply() {
-        assert_eq!(
-            narrowed_label(&label_for_all(None, 10, 17)),
-            "Rough plan \u{b7} all 10 results (17 designs) \u{b7} within the current search and filters"
-        );
+    fn a_design_link_raises_the_main_window_before_it_selects() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (main, host) = host_for_test(&memory_db());
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let store = Rc::clone(&seen);
+            main.global::<LibraryModel>()
+                .on_select_diagram(move |id| {
+                    store.borrow_mut().push((id, raised_windows().len()));
+                });
+            host.session.borrow_mut().run.shown.layouts = vec![sample_layout()];
+
+            select_from_planner(&host, 2);
+            assert_eq!(raised_windows(), ["MainWindow"]);
+            assert_eq!(*seen.borrow(), [(2, 1)]);
+
+            show_all_in_library(&host);
+            assert_eq!(raised_windows().len(), 2);
+            let model = main.global::<LibraryModel>();
+            let label = label_for_all(None, 1, 2);
+            assert_eq!(model.get_id_filter_label().as_str(), label);
+            let ids: Vec<i32> = model.get_recent_import_filter().iter().collect();
+            assert_eq!(ids, [1, 2]);
+
+            let nothing =
+                show_designs_in_library(&main, &host.db, &host.source, &[], "x".to_string());
+            assert!(!nothing);
+            assert_eq!(raised_windows().len(), 2);
+            assert_eq!(model.get_id_filter_label().as_str(), label);
+
+            *host.source.lock().expect("the source") =
+                LibrarySource::Remote(WorkerSettings::default());
+            select_from_planner(&host, 1);
+            assert_eq!(raised_windows().len(), 2);
+            assert_eq!(seen.borrow().len(), 1);
+
+            *host.source.lock().expect("the source") = LibrarySource::Local;
+            // A shown window keeps itself alive, so it is closed before its handle goes.
+            main.hide().expect("the main window hides");
+            drop(main);
+            select_from_planner(&host, 1);
+            assert_eq!(raised_windows(), ["MainWindow", "MainWindow"]);
+            close_planner_window();
+        });
     }
 
     #[test]
-    fn the_ids_of_a_result_are_sorted_unique_and_skip_deleted_designs() {
-        let layouts = [layout_of(&[9, 4, 9, 7]), layout_of(&[4, 12])];
-        let statuses = BTreeMap::from([
-            (7, DesignStatus::Deleted),
-            (
-                12,
-                DesignStatus::MatchedByTitle {
-                    resolved_entry_id: 40,
-                },
-            ),
-            (4, DesignStatus::Changed),
-        ]);
-        assert_eq!(library_ids(&layouts, &statuses), vec![4, 9, 40]);
-        assert_eq!(library_ids(&layouts[..1], &statuses), vec![4, 9]);
-        assert_eq!(library_ids([], &statuses), Vec::<i64>::new());
-        let only_deleted = [layout_of(&[7])];
-        assert_eq!(library_ids(&only_deleted, &statuses), Vec::<i64>::new());
+    fn a_library_link_that_shows_nothing_says_so_in_the_planner() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (main, host) = host_for_test(&memory_db());
+            slint::ComponentHandle::show(&host.window).expect("the planner shows");
+            let planner = host.window.global::<MessageModel>();
+            let hint = || host.window.global::<RoughPlanModel>().get_view_hint();
+            {
+                let mut session = host.session.borrow_mut();
+                session.run.shown.layouts = vec![sample_layout()];
+                session.run.shown.statuses =
+                    BTreeMap::from([(1, DesignStatus::Deleted), (2, DesignStatus::Deleted)]);
+            }
+
+            show_all_in_library(&host);
+            assert_eq!(
+                planner.get_text().as_str(),
+                "None of these designs is in the library."
+            );
+            assert_eq!(planner.get_kind().as_str(), "info");
+            assert_eq!(raised_windows(), [] as [&str; 0]);
+            planner.invoke_dismiss_newest();
+
+            show_result_in_library(&host, 5);
+            show_result_in_library(&host, -1);
+            assert_eq!(planner.get_text().as_str(), "");
+
+            host.session.borrow_mut().run.shown.layouts = Vec::new();
+            show_all_in_library(&host);
+            assert_eq!(planner.get_text().as_str(), "");
+
+            host.session.borrow_mut().run.shown.layouts = vec![sample_layout()];
+            *host.source.lock().expect("the source") =
+                LibrarySource::Remote(WorkerSettings::default());
+            show_all_in_library(&host);
+            assert_eq!(planner.get_text().as_str(), "");
+            *host.source.lock().expect("the source") = LibrarySource::Local;
+
+            help_failed(&host, "No window.");
+            assert_eq!(planner.get_text().as_str(), "No window.");
+            assert_eq!(planner.get_kind().as_str(), "error");
+            assert_eq!(hint().as_str(), HELP_FALLBACK);
+            planner.invoke_dismiss_newest();
+            assert_eq!(main.get_toast_message().as_str(), "");
+
+            host.window
+                .global::<RoughPlanModel>()
+                .set_view_hint("".into());
+            drop(main);
+            open_help(&host);
+            assert_eq!(hint().as_str(), HELP_FALLBACK);
+            assert_eq!(planner.get_text().as_str(), "");
+            close_planner_window();
+        });
+    }
+
+    #[test]
+    fn a_successful_link_counts_again_only_when_no_plan_runs() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (_main, host) = host_for_test(&memory_db());
+            let model = host.window.global::<RoughPlanModel>();
+            host.session.borrow_mut().run.shown.layouts = vec![sample_layout()];
+            model.set_filter_count(7);
+            model.set_running(true);
+            show_all_in_library(&host);
+            assert_eq!(model.get_filter_count(), 7);
+            model.set_running(false);
+            show_all_in_library(&host);
+            assert_eq!(model.get_filter_count(), -1);
+            close_planner_window();
+        });
+    }
+
+    #[test]
+    fn each_library_link_shows_what_it_names() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (main, host) = host_for_test(&memory_db());
+            let mut one = sample_layout();
+            for stone in &mut one.stones {
+                stone.entry_id = 1;
+            }
+            host.session.borrow_mut().run.shown.layouts = vec![sample_layout(), one];
+            let library = main.global::<LibraryModel>();
+            let selected = Rc::new(RefCell::new(Vec::new()));
+            let store = Rc::clone(&selected);
+            library.on_select_diagram(move |id| store.borrow_mut().push(id));
+            let model = host.window.global::<RoughPlanModel>();
+            let shown = || {
+                (
+                    library.get_id_filter_label().to_string(),
+                    library.get_recent_import_filter().iter().collect::<Vec<i32>>(),
+                )
+            };
+
+            model.invoke_show_result_in_library(0);
+            assert_eq!(shown(), (label_for_result(None, 1, 2), vec![1, 2]));
+
+            model.invoke_show_result_in_library(1);
+            let second = (label_for_result(None, 2, 1), vec![1]);
+            assert_eq!(shown(), second);
+
+            model.invoke_show_result_in_library(2);
+            model.invoke_show_result_in_library(-1);
+            assert_eq!(shown(), second);
+
+            library.set_search_text("oval".into());
+            model.invoke_show_result_in_library(0);
+            let narrowed = (narrowed_label(&label_for_result(None, 1, 2)), vec![1, 2]);
+            assert_eq!(shown(), narrowed);
+
+            model.invoke_select_design(2);
+            assert_eq!(shown(), narrowed);
+            assert_eq!(*selected.borrow(), [2]);
+            close_planner_window();
+        });
     }
 
     #[test]

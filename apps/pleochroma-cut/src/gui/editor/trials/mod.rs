@@ -1,12 +1,18 @@
 //! Trials: the designs a cutter kept to compare or come back to, with their figures. The History
 //! tab's third view (`ui/components/editor_inspector/trials_view.slint`, state in
-//! `ui/models/trials.slint`); the list, its rules and its table rows are
-//! `pleochroma_editor::trials`.
+//! `ui/models/trials.slint`). The list, its rules, its keys and its view are
+//! `pleochroma_editor::trials`; this module is the desktop's part: the Slint model, the clock,
+//! the threads and the library's facts about custom materials.
+//!
+//! The stone's preview of a picked trial belongs to `gui::editor::stone_preview`, which alone
+//! knows what the stone shows. This module keeps the pick (`TrialBook::selected` and the design
+//! it was made over) and asks `status_of` for the words. A pick ends with a second click on the
+//! row, Delete, Restore, an edit, an Undo, another design, or when the view leaves the screen.
 //!
 //! A trial is the design with its solved masts, its figures (the Baseline strip's score, under
 //! the Grading tray), the material those figures were scored in and the design it belongs to.
 //! The list lives only in this session: [`clear`] empties it whenever another design opens
-//! (`EditorState::replace_wholesale`), [`release_window_state`] lets go of it with the window, and
+//! (`EditorState::replace_wholesale`), the registry releases it with the window, and
 //! "Save as Variant..." is the way to keep one.
 //!
 //! # Recording
@@ -16,61 +22,86 @@
 //! - The hooks: an Optimize apply records the design before it and the candidate applied, a
 //!   Retarget apply records the design before it ([`hold`], [`record_held`], [`record_design`]),
 //!   and Use This Angle records the design after its edit ([`record_after_apply`]).
-//! - Record Every Change (off by default): the timer below looks at the history for a revision it
-//!   has not seen, which is what a committed edit is and what an Undo, a Redo and a jump never
-//!   make ([`record::EditWatch`]), and records at most one trial a second.
+//! - Record Every Change (off by default): when the design moved since the last look at the
+//!   history, or an edit is still owed, the timer below looks for a revision it has not seen,
+//!   which is what a committed edit is and what an Undo, a Redo and a jump never make
+//!   (`TrialBook::wants_edit_trial`), and records at most one trial a second.
 //!
 //! A trial recorded before the strip scored its design has no figures yet: the timer files them
-//! when the strip delivers them for that design generation. Trials scored in another material, or
-//! not at all, show grey until "Re-score Trials" ([`rescore`]).
+//! when the strip delivers them for that design generation. Trials scored in another material, with
+//! other optics, under another crystal axis, or not at all, show grey until "Re-score Trials"
+//! ([`rescore`]); a figure that differs only in its effects stays grey, with no Re-score.
 //!
 //! # Threads
 //!
 //! Everything runs on the UI thread except the re-scoring and "Measure the Pattern", which have a
-//! thread of their own that the timer polls. A measured pattern belongs to the material and the
-//! Baseline it was made against; when either changes it is dropped, and a run under way stops. The state is one [`Hub`] per window in a `thread_local!`, like the Baseline's; no
-//! borrow of it is held across a call into the editor or into Slint, except the timer's own
-//! pushes, which call nothing that comes back here.
+//! thread of their own that the timer polls, and the library's news about custom materials,
+//! which the timer asks for on the vault desk ([`Catalogue::follow`]). A look of the timer
+//! compares a few numbers ([`look`]): the history is read and the key built only when the
+//! design or the library's facts changed, and the view only when one of its inputs did. A
+//! measured pattern belongs to the material and the
+//! Baseline it was made against; when either changes it is dropped, and a run under way stops.
+//! The state is one [`Hub`] per window in a window holder, like the Baseline's; no borrow of it
+//! is held across a call into the editor or into Slint, except the timer's own pushes, which call
+//! nothing that comes back here.
 
 mod actions;
 mod default_axis;
+mod entry;
+#[cfg(test)]
+mod hub_tests;
+mod look;
+#[cfg(test)]
+mod optics_tests;
 mod pattern_measure;
 mod present;
 mod record;
 mod rescore;
 #[cfg(test)]
+pub(in crate::gui::editor) mod test_support;
+#[cfg(test)]
 mod tests;
 
-pub(in crate::gui::editor) use default_axis::register_vault;
+pub(in crate::gui::editor) use default_axis::Catalogue;
+pub(in crate::gui::editor) use entry::{
+    can_record, clear, hold, record_after_apply, record_design, record_held, record_trial,
+    register_vault, set_pattern, window_catalogue,
+};
 pub(in crate::gui::editor) use pleochroma_editor::trials::TrialOrigin;
-pub(in crate::gui::editor) use record::{Held, hold, hold_design};
+
+use look::{Moment, Snap, ViewSeen};
 
 use crate::{
-    BaselineModel, EditorModel, MainWindow, VariantsModel,
+    BaselineModel, EditorModel, MainWindow, TrialsModel, VariantsModel,
     bridge::render_thread::RenderContext,
     gui::{
+        background::{JobPoll, Lost},
         editor::{
             baseline,
             callbacks::{baseline_clone, baseline_marker},
             state::EditorState,
-            view::submit_preview_replan,
+            stone_preview::{self, PreviewStatus},
+            variants::VariantsHandle,
         },
+        messages::MessageKind,
         show_toast,
         solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
     },
 };
-use pleochroma::geometry::meet_solver::SolvedTier;
+use pleochroma::color::metrics::PatternFigures;
 use pleochroma_cut_core::Design;
 use pleochroma_editor::{
-    sweep::RowMetrics,
-    trials::{Trial, TrialDraft, TrialList, TrialPattern, trial_label, trial_rows_sorted},
+    HistoryDesignId,
+    guide::{HistoryView, InspectorTab},
+    stone_preview::PreviewOwner,
+    trials::{
+        HeldTrial, PatternStamp, TRIAL_GONE_TEXT, TrialBook, TrialsView, ViewInputs,
+        checked_note, comparable_baseline, revisions_of, unscored_text,
+    },
 };
-use present::View;
-use record::{EditWatch, RecordGate};
-use slint::{ComponentHandle, Timer, TimerMode, Weak};
+use slint::{ComponentHandle, Model, SharedString, Timer, TimerMode, Weak};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashSet},
     rc::Rc,
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
@@ -79,15 +110,9 @@ use std::{
 /// How often the timer looks at the history, the strip's figures and the re-scoring.
 const TICK: Duration = Duration::from_millis(250);
 
-/// `EditorModel.inspector_tab` of the History tab, which hosts the Trials view.
-const HISTORY_TAB: i32 = 4;
-
-/// `VariantsModel.view` of the Trials view.
-const TRIALS_VIEW: i32 = 2;
-
-thread_local! {
-    /// The window's trials; see the module doc comment for why it is a `thread_local!`.
-    static HUB: RefCell<Hub> = RefCell::new(Hub::new());
+crate::gui::window_local::window_local! {
+    /// The window's trials.
+    static HUB: Hub, holds: |hub| hub.deps.is_some();
 }
 
 /// The handles the actions and the timer need.
@@ -96,485 +121,526 @@ struct Deps {
     render_ctx: Arc<Mutex<RenderContext>>,
     preview_state: Arc<SolidPreviewState>,
     solid_last_solved: SolidLastSolved,
+    /// The window's Variants state, for "Save as Variant...".
+    variants: VariantsHandle,
 }
 
-/// The editor as one look at it found it.
-struct Snap {
-    /// The design epoch (another one is another design).
-    epoch: u64,
-    generation: u64,
-    /// The material key of the design now.
-    key: String,
-    /// The history's `(revision, undone)` pairs.
-    revisions: Vec<(u64, bool)>,
-    has_design: bool,
-}
-
-impl Snap {
-    fn of(state: &EditorState) -> Self {
-        Self {
-            epoch: state.design_epoch.load(Ordering::Relaxed),
-            generation: state.current_generation(),
-            key: record::trial_key(
-                &state.design.material,
-                &state.design.render_effects,
-                default_axis::of(&state.design.material),
-            ),
-            revisions: record::revisions_of(state),
-            has_design: state.has_design,
-        }
-    }
-}
-
-/// What a pattern measurement of a trial was made against: the material part of the design's
-/// trial key and the Baseline's epoch. Another material or another Baseline makes it stale.
-type Stamp = (String, u64);
-
-/// The design the stone shows as a preview of a selected trial, and when it stops being the
-/// right thing to show.
-#[derive(Debug, Clone, Copy)]
-struct PreviewMark {
-    epoch: u64,
-    generation: u64,
+/// What a click on a row of the list does.
+#[derive(Debug)]
+pub(super) enum Choice {
+    /// The row is the picked one: the pick ends.
+    Unpick,
+    /// The row's design is previewed on the stone.
+    Preview(Box<Design>),
+    /// The list holds no such trial.
+    Gone,
 }
 
 /// What the window's Trials view knows.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent UI-session flags, not a state machine"
-)]
 struct Hub {
     ui: Option<Weak<MainWindow>>,
     deps: Option<Rc<Deps>>,
     /// Calls [`tick_now`]; stopped (dropped) with the window.
     timer: Timer,
     started: Instant,
-    list: TrialList,
-    /// The drop-down's entry.
-    sort_index: i32,
-    /// The selected trial's number.
-    selected: Option<u32>,
-    /// Set while the stone shows the selected trial.
-    preview: Option<PreviewMark>,
-    every_change: bool,
-    watch: EditWatch,
-    gate: RecordGate,
-    /// An edit landed that "Record Every Change" has not recorded yet (the gate was shut).
-    owed: bool,
-    /// The next edit the watch sees is one a hook recorded itself (an Optimize or Retarget
-    /// apply), not one to record again.
-    skip_edit: bool,
-    /// Trials waiting for the strip's figures: `(number, design generation)`.
-    pending: Vec<(u32, u64)>,
-    /// Trials a re-score found to give no stone: scored, with nothing to show.
-    no_stone: HashSet<u32>,
+    /// The trials and their rules, shared with the browser.
+    book: TrialBook,
+    /// The design the picked row was picked over; `None` without a pick.
+    picked_over: Option<HistoryDesignId>,
     rescoring: Option<rescore::Run>,
     /// The running "Measure the Pattern" (one at a time), and what it was started against.
     pattern_run: Option<pattern_measure::Run>,
-    pattern_stamp: Stamp,
-    /// What each trial's measured pattern was made against; a trial whose entry differs from
-    /// [`Hub::current_stamp`] shows as not measured.
-    measured: BTreeMap<u32, Stamp>,
-    /// The material key of the design now, as last seen.
-    current_key: String,
+    pattern_stamp: PatternStamp,
+    /// The key the measured trial's figures were filed under when the run started.
+    pattern_filed: String,
+    /// The Baseline's pattern figures (`None`: it gives no stone, or there is no Baseline) and
+    /// what they were made against.
+    baseline_pattern: Option<(PatternStamp, Option<PatternFigures>)>,
+    /// The trials the running re-score could not score.
+    unscored: Vec<u32>,
     design_open: bool,
-    last_view: Option<View>,
+    last_view: Option<TrialsView>,
+    /// The library's custom materials as this window's keys see them.
+    catalogue: Catalogue,
+    /// The last snapshot of the editor, with the moment it was taken at.
+    seen: Option<(Moment, Rc<Snap>)>,
+    /// The moment of the last look at the history for "Record Every Change".
+    watched: Option<Moment>,
+    /// The inputs of the last built view; `None` while the view is hidden.
+    seen_view: Option<ViewSeen>,
+    /// The list changed since the view was last built.
+    book_changed: bool,
+    /// How many snapshots were built.
+    #[cfg(test)]
+    snaps: u32,
+    /// How many times a built view was noted.
+    #[cfg(test)]
+    views: u32,
 }
 
-impl Hub {
-    fn new() -> Self {
+impl Default for Hub {
+    fn default() -> Self {
         Self {
             ui: None,
             deps: None,
             timer: Timer::default(),
             started: Instant::now(),
-            list: TrialList::new(),
-            sort_index: 0,
-            selected: None,
-            preview: None,
-            every_change: false,
-            watch: EditWatch::default(),
-            gate: RecordGate::default(),
-            owed: false,
-            skip_edit: false,
-            pending: Vec::new(),
-            no_stone: HashSet::new(),
+            book: TrialBook::new(),
+            picked_over: None,
             rescoring: None,
             pattern_run: None,
             pattern_stamp: (String::new(), 0),
-            measured: BTreeMap::new(),
-            current_key: String::new(),
+            pattern_filed: String::new(),
+            baseline_pattern: None,
+            unscored: Vec::new(),
             design_open: false,
             last_view: None,
+            catalogue: Catalogue::default(),
+            seen: None,
+            watched: None,
+            seen_view: None,
+            book_changed: false,
+            #[cfg(test)]
+            snaps: 0,
+            #[cfg(test)]
+            views: 0,
         }
     }
+}
 
+impl Hub {
     /// Another design opened: the trials of the one before are gone. The stone is about to show
     /// the new design, so nothing here puts the old one back.
     fn clear_for_new_design(&mut self) {
-        self.list.clear();
-        self.selected = None;
-        self.preview = None;
-        self.watch.reset();
-        self.owed = false;
-        self.skip_edit = false;
-        self.pending.clear();
-        self.no_stone.clear();
+        self.book.clear_for_new_design();
+        self.picked_over = None;
         self.rescoring = None;
+        self.unscored.clear();
         // What was measured belongs to the old design's trials; a running measurement stops.
         self.pattern_run = None;
-        self.measured.clear();
+        self.baseline_pattern = None;
+        self.book_changed = true;
+    }
+
+    /// The Baseline for a measurement started now: the figures kept under the current stamp,
+    /// else `subject` to be traced, else nothing.
+    fn baseline_job(
+        &self,
+        subject: Option<pattern_measure::Subject>,
+    ) -> pattern_measure::BaselineJob {
+        use pattern_measure::BaselineJob;
+        match &self.baseline_pattern {
+            Some((stamp, figures)) if *stamp == self.current_stamp() => {
+                BaselineJob::Known(figures.map(Box::new))
+            }
+            _ => subject.map_or(BaselineJob::Known(None), |subject| {
+                BaselineJob::Trace(Box::new(subject))
+            }),
+        }
     }
 
     /// What a pattern measurement started now is made against.
-    fn current_stamp(&self) -> Stamp {
-        (
-            record::material_part(&self.current_key).to_owned(),
-            baseline_marker().0,
-        )
+    fn current_stamp(&self) -> PatternStamp {
+        self.book.current_stamp(baseline_marker().0)
     }
 
     /// Adds `held` to the list and returns its number.
-    fn push(&mut self, held: Held) -> u32 {
-        let label = held.label.unwrap_or_else(|| self.auto_label(&held.design));
-        let number = self.list.push(TrialDraft {
-            design: held.design,
-            solved: held.solved,
-            metrics: held.metrics,
-            material_key: held.key,
-            design_epoch: held.epoch,
-            label,
-            origin: held.origin,
-        });
-        if let Some(generation) = held.awaiting {
-            self.pending.push((number, generation));
+    fn push(&mut self, held: HeldTrial) -> u32 {
+        let baseline = baseline_clone().map(|(_, snapshot)| snapshot.design);
+        self.book.push(held, baseline.as_ref())
+    }
+
+    /// Keeps the typed note of the trial `number` names; `Err` is the sentence for the cutter.
+    fn keep_note(&mut self, number: &str, text: &str) -> Result<(), String> {
+        let Ok(number) = number.parse::<u32>() else {
+            return Err(TRIAL_GONE_TEXT.to_owned());
+        };
+        let note = checked_note(text)?;
+        if self.book.set_note(number, &note) {
+            self.book_changed = true;
+            Ok(())
+        } else {
+            Err(TRIAL_GONE_TEXT.to_owned())
         }
-        if held.scored_no_stone {
-            // Scored already, and the design gives no stone: "Re-score Trials" has nothing to do.
-            self.no_stone.insert(number);
+    }
+
+    /// The stored note, `None` when `number` names no trial in the list.
+    fn note_of(&self, number: &str) -> Option<&str> {
+        let number = number.parse::<u32>().ok()?;
+        self.book.list.get(number).map(|trial| trial.note.as_str())
+    }
+
+    /// Picks trial `number` over the design `over`; `None, None` clears the pick.
+    fn pick(&mut self, number: Option<u32>, over: Option<HistoryDesignId>) {
+        self.book.select(number);
+        self.picked_over = over;
+    }
+
+    /// The open design is `now`: a pick made over another design ends. Whether it ended.
+    fn design_moved(&mut self, now: &HistoryDesignId) -> bool {
+        if self.picked_over.as_ref().is_none_or(|over| over == now) {
+            return false;
         }
-        // A hook records its own change (an apply); the edit it made is not another trial. Tune's
-        // Accept and a hand-kept trial make no edit of their own.
-        if !matches!(held.origin, TrialOrigin::Manual | TrialOrigin::Tune) {
-            self.skip_edit = true;
+        self.pick(None, None);
+        true
+    }
+
+    /// The view left the screen (`showing` is `false`) with a row picked: the pick ends, and
+    /// the answer names the preview that has to end.
+    fn leave_when_hidden(&mut self, showing: bool) -> Option<PreviewOwner> {
+        if showing {
+            return None;
         }
-        number
+        let number = self.book.selected?;
+        self.pick(None, None);
+        Some(PreviewOwner::Trial { number })
     }
 
-    /// The label from the tier diff against the trial before, or the Baseline when there is
-    /// none.
-    fn auto_label(&self, design: &Design) -> String {
-        let previous = self
-            .list
-            .iter()
-            .last()
-            .map(|trial| trial.design.clone())
-            .or_else(|| baseline_clone().map(|(_, snapshot)| snapshot.design));
-        previous.map_or_else(
-            || "First trial".to_owned(),
-            |previous| trial_label(&previous, design),
-        )
+    /// What a click on the row of trial `number` does.
+    fn choice(&self, number: u32) -> Choice {
+        if self.book.selected == Some(number) {
+            return Choice::Unpick;
+        }
+        self.book.list.get(number).map_or(Choice::Gone, |trial| {
+            Choice::Preview(Box::new(trial.design.clone()))
+        })
     }
 
-    /// Whether any trial would change by "Re-score Trials": scored in another material than
-    /// `key`, or not scored at all (and not waiting for the strip's figures).
-    fn needs_rescore(&self, key: &str) -> bool {
-        !key.is_empty() && self.list.iter().any(|trial| self.wants_rescore(trial, key))
+    /// Removes the picked trial and stops its pattern measurement; its number, or `None`
+    /// without a pick.
+    fn delete_picked(&mut self) -> Option<u32> {
+        let number = self.book.selected?;
+        self.book.remove(number);
+        if self
+            .pattern_run
+            .as_ref()
+            .is_some_and(|run| run.number() == number)
+        {
+            // The trial is gone: its measurement stops.
+            self.pattern_run = None;
+        }
+        self.picked_over = None;
+        Some(number)
     }
 
-    /// Whether `trial`'s figures are for another material than `key`, or are missing and not
-    /// on their way.
-    fn wants_rescore(&self, trial: &Trial, key: &str) -> bool {
-        // Only the material part: a trial is scored in its own orientation, whatever the design's
-        // is now, so another Crystal Axis alone never makes a trial wait for a re-score.
-        record::material_part(&trial.material_key) != record::material_part(key)
-            || (trial.metrics.is_none()
-                && !self.no_stone.contains(&trial.number)
-                && !self
-                    .pending
-                    .iter()
-                    .any(|(number, _)| *number == trial.number))
-    }
-
-    /// The trials "Re-score Trials" scores: the ones [`Self::needs_rescore`] names.
-    fn items_to_rescore(&self, key: &str) -> Vec<rescore::Item> {
-        self.list
-            .iter()
-            .filter(|trial| self.wants_rescore(trial, key))
-            .map(|trial| rescore::Item {
-                number: trial.number,
-                design: trial.design.clone(),
-                solved: trial.solved.clone(),
+    /// The trials "Re-score Trials" scores, each with the key its figures are filed under: the
+    /// material and optics of `now` (the design now), the trial's own effects and the axis of
+    /// `now`.
+    fn rescore_items(&self, now: &Design) -> Vec<rescore::Item> {
+        let key = record::key_of_design(&self.catalogue, now);
+        self.book
+            .items_to_rescore(&key, now)
+            .into_iter()
+            .map(|item| {
+                let filed_under = self.catalogue.key_of(
+                    &now.material,
+                    &item.design.render_effects,
+                    now.meta.refractive_index,
+                );
+                rescore::Item {
+                    number: item.number,
+                    design: item.design,
+                    filed_under,
+                    solved: item.solved,
+                }
             })
             .collect()
     }
 
-    /// One look at everything; see the module doc comment.
-    fn tick(&mut self, now: Instant) {
-        let Some(ui) = self.ui.as_ref().and_then(Weak::upgrade) else {
-            return;
-        };
-        let Some(deps) = self.deps.clone() else {
-            return;
-        };
-        let snap = deps.state.try_borrow().ok().map(|state| Snap::of(&state));
-        self.keep_preview_honest(&ui, &deps, snap.as_ref());
-        self.fill_pending(snap.as_ref());
-        self.poll_rescore();
-        self.poll_pattern(&ui);
-        self.record_edits(&deps, snap.as_ref(), now);
-        self.refresh(&ui, snap.as_ref());
-    }
-
-    /// Ends the stone's preview when it stopped being right: the design changed under it, or
-    /// the Trials view is not on screen any more.
-    fn keep_preview_honest(&mut self, ui: &MainWindow, deps: &Deps, snap: Option<&Snap>) {
-        let Some(mark) = self.preview else {
-            return;
-        };
-        let moved =
-            snap.is_some_and(|snap| snap.epoch != mark.epoch || snap.generation != mark.generation);
-        if !moved && trials_showing(ui) {
-            return;
+    /// One look at everything; see the module doc comment. The answer names the preview that
+    /// has to end because the view left the screen; the caller ends it with the hub free.
+    fn tick(&mut self, now: Instant) -> Option<(MainWindow, PreviewOwner)> {
+        let ui = self.ui.as_ref().and_then(Weak::upgrade)?;
+        let deps = self.deps.clone()?;
+        let materials = self.catalogue.held_revision();
+        let snap = self.snap_of(&deps.state, materials);
+        let leave = self.leave_when_hidden(trials_showing(&ui));
+        self.fill_pending(snap.as_deref(), &baseline::design_figures);
+        if let Some(problem) = self.poll_rescore() {
+            show_toast(&ui, &problem, MessageKind::Error);
         }
-        self.preview = None;
-        self.selected = None;
-        // An edit's own replan already put the real design back.
-        if !moved {
-            show_real_design(ui, deps);
+        if let Some((kind, problem)) = self.poll_pattern() {
+            show_toast(&ui, &problem, kind);
         }
+        self.record_edits(&deps.state, now);
+        self.refresh(&ui, snap.as_deref(), false);
+        leave.map(|owner| (ui, owner))
     }
 
     /// Files the figures the strip scored for trials that were recorded before it had them.
-    fn fill_pending(&mut self, snap: Option<&Snap>) {
-        let Some(snap) = snap else {
-            return;
-        };
-        let list = &mut self.list;
-        self.pending.retain(|&(number, generation)| {
-            if let Some((selection, metrics)) = baseline::design_figures(generation) {
-                // Scored in the orientation of the design the trial recorded.
-                let key = list.get(number).map_or_else(
-                    || record::material_key(&selection),
-                    |trial| {
-                        record::trial_key(
-                            &selection,
-                            &trial.design.render_effects,
-                            default_axis::of(&selection),
-                        )
-                    },
-                );
-                list.set_metrics(number, metrics, &key);
-                return false;
-            }
-            // The design moved on without the strip scoring that generation: "Re-score Trials"
-            // does it.
-            snap.generation == generation && list.get(number).is_some()
-        });
+    fn fill_pending(
+        &mut self,
+        snap: Option<&Snap>,
+        figures_of: &dyn Fn(u64) -> Option<(String, Option<pleochroma_editor::sweep::RowMetrics>)>,
+    ) {
+        if self
+            .book
+            .fill_pending(snap.map(|snap| snap.generation), figures_of)
+        {
+            self.book_changed = true;
+        }
     }
 
-    /// Files the figures a re-score has delivered.
-    fn poll_rescore(&mut self) {
-        let Some(run) = &self.rescoring else {
-            return;
-        };
-        let over = run.is_over();
-        for (number, metrics, key) in run.drain() {
-            if metrics.is_none() {
-                self.no_stone.insert(number);
+    /// Files the results a re-score has delivered. The answer is the sentence to show once the
+    /// run has ended, when trials could not be scored or the thread died.
+    fn poll_rescore(&mut self) -> Option<String> {
+        let run = self.rescoring.as_mut()?;
+        // Polled before the drain, so that the drain after the end takes everything.
+        let end = run.job.poll();
+        for scored in run.drain() {
+            self.book_changed = true;
+            match scored.outcome {
+                rescore::Outcome::Figures(metrics) => {
+                    self.book
+                        .file_rescored(scored.number, Some(*metrics), &scored.filed_under);
+                }
+                rescore::Outcome::NoStone => {
+                    self.book
+                        .file_rescored(scored.number, None, &scored.filed_under);
+                }
+                rescore::Outcome::Failed => {
+                    if self.book.file_failed(scored.number, &run.asked_under) {
+                        self.unscored.push(scored.number);
+                    }
+                }
             }
-            // Filed under the key of the orientation the trial was scored in (its own).
-            self.list.set_metrics(number, metrics, &key);
         }
-        if over {
-            self.rescoring = None;
+        let died = match end {
+            JobPoll::Running { .. } => return None,
+            JobPoll::Finished(()) => false,
+            JobPoll::Died(_) => true,
+        };
+        // The run ends, and its ticket with it.
+        drop(self.rescoring.take().and_then(|run| run.ticket));
+        let unscored = std::mem::take(&mut self.unscored);
+        if died {
+            return Some(Lost::Panicked.sentence("The trials could not be scored"));
         }
+        (!unscored.is_empty()).then(|| Lost::Panicked.sentence(&unscored_text(&unscored)))
     }
 
     /// Files the pattern figures a "Measure the Pattern" has delivered. A measurement started
     /// against another material or another Baseline than the ones now is dropped unread.
-    fn poll_pattern(&mut self, ui: &MainWindow) {
-        if self.pattern_run.is_none() {
-            return;
-        }
+    /// Returns the sentence to show for a trial that has no pattern figures, with its kind.
+    fn poll_pattern(&mut self) -> Option<(MessageKind, String)> {
+        self.pattern_run.as_ref()?;
         if self.pattern_stamp != self.current_stamp() {
             self.pattern_run = None;
-            return;
+            return None;
         }
-        let Some(run) = &self.pattern_run else {
-            return;
-        };
-        if !run.is_over() {
-            return;
-        }
-        match run.take() {
-            Some((number, Some(measured))) => {
-                if self
-                    .list
-                    .set_pattern(number, TrialPattern::Measured(Box::new(measured)))
-                {
-                    self.measured.insert(number, self.pattern_stamp.clone());
-                }
+        let run = self.pattern_run.as_mut()?;
+        let number = run.number();
+        let end = run.job.poll();
+        let result = match end {
+            JobPoll::Running { .. } => return None,
+            JobPoll::Finished(result) => result,
+            JobPoll::Died(_) => {
+                self.pattern_run = None;
+                let sentence = Lost::Panicked.sentence("The pattern could not be measured");
+                return Some((MessageKind::Error, sentence));
             }
-            Some((_, None)) => show_toast(
-                ui,
-                "This design does not close into a stone, so it has no pattern to measure.",
-                "info",
-            ),
-            None => {}
-        }
-        self.pattern_run = None;
-    }
-
-    /// The figures block of `trial`: a measured pattern made against another material or Baseline
-    /// than the ones now is not shown.
-    fn figures_of(&self, trial: &Trial, baseline: Option<&RowMetrics>) -> present::FiguresBlock {
-        let stale = self
-            .measured
-            .get(&trial.number)
-            .is_some_and(|made| *made != self.current_stamp());
-        if stale {
-            let mut shown = trial.clone();
-            shown.pattern = None;
-            present::figures_block(&shown, baseline)
-        } else {
-            present::figures_block(trial, baseline)
+        };
+        // The run ends, and its ticket with it.
+        drop(self.pattern_run.take().and_then(|run| run.ticket));
+        match result {
+            Ok(measured) => {
+                self.baseline_pattern = Some((self.pattern_stamp.clone(), measured.baseline));
+                self.book.file_pattern(
+                    number,
+                    measured,
+                    self.pattern_stamp.clone(),
+                    self.pattern_filed.clone(),
+                );
+                self.book_changed = true;
+                None
+            }
+            Err(why) => why
+                .problem()
+                .map(|problem| (MessageKind::Info, problem.to_owned())),
         }
     }
 
-    /// "Record Every Change": records the design when a committed edit landed.
-    fn record_edits(&mut self, deps: &Deps, snap: Option<&Snap>, now: Instant) {
-        let Some(snap) = snap else {
+    /// "Record Every Change": records the design when a committed edit landed. It looks at the
+    /// history of the last snapshot when its moment is not the one looked at before, or an edit
+    /// is still owed.
+    fn record_edits(&mut self, state: &RefCell<EditorState>, now: Instant) {
+        let Some((moment, snap)) = self
+            .seen
+            .as_ref()
+            .map(|(moment, snap)| (*moment, Rc::clone(snap)))
+        else {
             return;
         };
-        let landed = self.watch.observe(snap.epoch, &snap.revisions);
-        if self.skip_edit && landed {
-            // A hook recorded this change itself.
-            self.skip_edit = false;
+        if self.watched == Some(moment) && self.book.owed.is_none() {
             return;
         }
-        if !self.every_change || !snap.has_design {
+        let Ok(state) = state.try_borrow() else {
             return;
-        }
-        self.owed |= landed;
-        if !self.owed {
-            return;
-        }
+        };
+        self.watched = Some(moment);
         let millis =
             u64::try_from(now.duration_since(self.started).as_millis()).unwrap_or(u64::MAX);
-        let Ok(state) = deps.state.try_borrow() else {
-            return;
-        };
-        if self.gate.allow(millis) {
-            self.owed = false;
-            let held = record::hold(&state, TrialOrigin::Manual, None);
+        if self
+            .book
+            .wants_edit_trial(snap.epoch, &snap.revisions, snap.has_design, millis)
+        {
+            let held = record::hold(&self.catalogue, &state, TrialOrigin::Manual, None);
             self.push(held);
+            self.book_changed = true;
         }
     }
 
-    /// Works out what the view shows now and pushes what changed.
-    fn refresh(&mut self, ui: &MainWindow, snap: Option<&Snap>) {
+    /// Works out what the view shows now and pushes what changed. The view is built when
+    /// [`Self::view_due`] says so, and always when `forced` (an action).
+    fn refresh(&mut self, ui: &MainWindow, snap: Option<&Snap>, forced: bool) {
         if let Some(snap) = snap {
-            self.current_key.clone_from(&snap.key);
+            self.book.current_key.clone_from(&snap.key);
             self.design_open = snap.has_design;
         }
-        let view = self.build_view(ui);
-        if self.last_view.as_ref() != Some(&view) {
+        let showing = trials_showing(ui);
+        if !showing {
+            // The one figure other views read, whether a design is open, is still kept current.
+            ui.global::<TrialsModel>().set_design_open(self.design_open);
+            self.seen_view = None;
+            return;
+        }
+        let seen = self.view_seen(ui);
+        if !forced && !self.view_due(showing, &seen) {
+            return;
+        }
+        if let Some(view) = self.next_view(showing, |hub| hub.build_view(ui)) {
             present::push(ui, &view, self.last_view.as_ref());
             self.last_view = Some(view);
         }
+        self.view_built(seen);
+    }
+
+    /// The view to push, or `None` when there is nothing to push. Hidden (`showing` false), the
+    /// view is not even built, so nothing is sorted or formatted for it; shown, it is built
+    /// once and kept only where it differs from the last push.
+    fn next_view(
+        &self,
+        showing: bool,
+        build: impl FnOnce(&Self) -> TrialsView,
+    ) -> Option<TrialsView> {
+        if !showing {
+            return None;
+        }
+        let view = build(self);
+        (self.last_view.as_ref() != Some(&view)).then_some(view)
     }
 
     /// The view: the rows against the Baseline, and the selected trial's details.
-    fn build_view(&self, ui: &MainWindow) -> View {
-        let key = self.current_key.as_str();
-        // The Baseline's figures count only in the material they were scored in; the strip
-        // re-scores it when the material changes. They are scored in the Baseline's own
-        // orientation, so the material part of the key decides, not the axis.
-        let baseline_metrics = baseline::baseline_figures()
-            .filter(|(selection, _)| record::material_key(selection) == record::material_part(key))
-            .and_then(|(_, metrics)| metrics);
-        let rows = trial_rows_sorted(
-            &self.list,
-            baseline_metrics.as_ref(),
-            present::sort_for(self.sort_index),
-        )
-        .iter()
-        .map(|row| present::row_of(row, key))
-        .collect();
+    fn build_view(&self, ui: &MainWindow) -> TrialsView {
         let strip = ui.global::<BaselineModel>();
         let label = if strip.get_has_baseline() {
             strip.get_label().to_string()
         } else {
             String::new()
         };
-        let selected = self.selected.and_then(|number| self.list.get(number));
-        let (figures, pattern_missing) = selected.map_or((Vec::new(), false), |trial| {
-            let block = self.figures_of(trial, baseline_metrics.as_ref());
-            (block.groups, block.pattern_missing)
-        });
-        View {
-            rows,
-            baseline: present::baseline_row_of(&label, baseline_metrics.as_ref()),
-            selected: selected.map_or(-1, |trial| i32::try_from(trial.number).unwrap_or(-1)),
-            selected_label: selected.map_or_else(String::new, |trial| {
-                format!("Trial {}: {}", trial.number, trial.label)
-            }),
-            selected_note: selected.map_or_else(String::new, |trial| trial.note.clone()),
-            empty_text: if self.list.is_empty() {
-                present::EMPTY_TEXT.to_owned()
-            } else {
-                String::new()
-            },
+        let key = self.book.current_key.as_str();
+        let baseline_metrics = comparable_baseline(baseline::baseline_figures(), key);
+        self.book.view(ViewInputs {
+            current_key: key,
             design_open: self.design_open,
-            rescore_needed: self.needs_rescore(key),
+            baseline_label: &label,
+            baseline_metrics: baseline_metrics.as_ref(),
+            stamp_now: self.current_stamp(),
             rescoring: self.rescoring.is_some(),
-            figures,
-            pattern_missing,
             pattern_measuring: self.pattern_run.is_some(),
-        }
+        })
     }
 }
 
 /// Runs `action` on the window's [`Hub`]; `None` when it is in use (which cannot happen on one
 /// thread unless a callback of ours pumped the event loop).
 fn with_hub<R>(action: impl FnOnce(&mut Hub) -> R) -> Option<R> {
-    HUB.with(|cell| cell.try_borrow_mut().ok().map(|mut hub| action(&mut hub)))
+    HUB.try_with_mut(action)
+}
+
+/// Trial identities in the active window, including when its Trials view is closed.
+#[cfg(feature = "ui-harness")]
+#[must_use]
+pub fn harness_trial_numbers() -> Option<Vec<u32>> {
+    HUB.with(|hub| {
+        hub.deps.as_ref()?;
+        Some(hub.book.list.iter().map(|trial| trial.number).collect())
+    })
 }
 
 /// The timer's callback.
 fn tick_now() {
-    let _ = with_hub(|hub| hub.tick(Instant::now()));
+    let now = Instant::now();
+    if let Some((ui, owner)) = with_hub(|hub| hub.tick(now)).flatten() {
+        stone_preview::end(&ui, &owner);
+    }
+    follow_library(now);
+}
+
+/// Lets the catalogue ask the library for news, with the hub free.
+fn follow_library(now: Instant) {
+    let handles = with_hub(|hub| {
+        let ui = hub.ui.as_ref().and_then(Weak::upgrade)?;
+        Some((ui, hub.deps.clone()?, hub.catalogue.clone()))
+    })
+    .flatten();
+    if let Some((ui, deps, catalogue)) = handles {
+        catalogue.follow(&ui, &RenderContext::custom_catalog(&deps.render_ctx), now);
+    }
+}
+
+/// A window of the app got the focus back: another program may have changed the library.
+#[cfg(any(test, not(feature = "ui-harness")))]
+pub(in crate::gui) fn window_came_back() {
+    let _ = with_hub(|hub| hub.catalogue.library_may_have_moved());
 }
 
 /// Whether the Trials view is on screen: the History tab is selected, not collapsed, and showing
 /// its Trials.
 fn trials_showing(ui: &MainWindow) -> bool {
     let editor = ui.global::<EditorModel>();
-    editor.get_inspector_tab() == HISTORY_TAB
+    editor.get_inspector_tab() == InspectorTab::History.index()
         && !editor.get_inspector_collapsed()
-        && ui.global::<VariantsModel>().get_view() == TRIALS_VIEW
+        && ui.global::<VariantsModel>().get_view() == HistoryView::Trials.index()
 }
 
-/// Puts the real design back on the stone after a trial's preview.
-fn show_real_design(ui: &MainWindow, deps: &Deps) {
-    let Ok(state) = deps.state.try_borrow() else {
-        return;
-    };
-    submit_preview_replan(
-        ui,
-        &deps.render_ctx,
-        &deps.preview_state,
-        &deps.solid_last_solved,
-        &state,
-        BTreeSet::new(),
-        false,
-    );
+/// What the stone shows of the picked trial. Without a pick it is `Off`, and `ask` is not
+/// called.
+fn status_of_pick(
+    picked: Option<u32>,
+    ask: impl FnOnce(&PreviewOwner) -> PreviewStatus,
+) -> PreviewStatus {
+    picked.map_or(PreviewStatus::Off, |number| {
+        ask(&PreviewOwner::Trial { number })
+    })
 }
 
-/// Shows what changed in the list, with `snap` as the editor now (`None`: the last look).
+/// Shows what changed in the list, with `snap` as the editor now (`None`: the last look), and
+/// what the stone shows of the picked trial.
 fn refresh_with(ui: &MainWindow, snap: Option<&Snap>) {
-    let _ = with_hub(|hub| hub.refresh(ui, snap));
+    let picked = with_hub(|hub| hub.book.selected).flatten();
+    let status = status_of_pick(picked, |owner| stone_preview::status_of(ui, owner));
+    let _ = with_hub(|hub| hub.refresh(ui, snap, true));
+    present::push_preview(ui, status);
+}
+
+/// The stone's preview changed: the card says again what the stone shows.
+pub(in crate::gui::editor) fn preview_changed(ui: &MainWindow) {
+    actions::refresh_now(ui);
+}
+
+/// The open design is `design` now: a pick made over another design ends.
+pub(in crate::gui::editor) fn design_moved(ui: &MainWindow, design: &HistoryDesignId) {
+    if with_hub(|hub| hub.design_moved(design)).unwrap_or(false) {
+        actions::refresh_now(ui);
+    }
+}
+
+/// The newest edit of `state` was made by a hook that records its own trials.
+pub(in crate::gui::editor) fn own_edit_recorded(state: &EditorState) {
+    let epoch = state.design_epoch.load(Ordering::Relaxed);
+    let revisions = revisions_of(&state.session);
+    let _ = with_hub(|hub| hub.book.own_edit_recorded(epoch, &revisions));
 }
 
 /// Wires the Trials view's callbacks and starts the timer that watches the history, files the
@@ -585,15 +651,20 @@ pub(super) fn setup_trials(
     render_ctx: &Arc<Mutex<RenderContext>>,
     preview_state: &Arc<SolidPreviewState>,
     solid_last_solved: &SolidLastSolved,
+    variants: &VariantsHandle,
 ) {
     let _ = with_hub(|hub| {
-        *hub = Hub::new();
+        // The library was registered before or after this; the window's catalogue is kept.
+        let catalogue = hub.catalogue.clone();
+        *hub = Hub::default();
+        hub.catalogue = catalogue;
         hub.ui = Some(ui.as_weak());
         hub.deps = Some(Rc::new(Deps {
             state: Rc::clone(state),
             render_ctx: Arc::clone(render_ctx),
             preview_state: Arc::clone(preview_state),
             solid_last_solved: Arc::clone(solid_last_solved),
+            variants: variants.clone(),
         }));
         hub.timer.start(TimerMode::Repeated, TICK, tick_now);
     });
@@ -601,77 +672,16 @@ pub(super) fn setup_trials(
     actions::wire(ui);
 }
 
-/// Lets go of the window's trials (timer, list, the running re-score). See
-/// `gui::window_release`.
-pub(super) fn release_window_state() {
-    let _ = with_hub(|hub| *hub = Hub::new());
-}
-
-/// Names this module's holder in `out` while it is set. See `gui::window_release::live_holders`.
-#[cfg(feature = "ui-harness")]
-pub(super) fn note_holders(out: &mut Vec<&'static str>) {
-    if with_hub(|hub| hub.deps.is_some()).unwrap_or(false) {
-        out.push("editor::trials HUB (editor state, render context, timer)");
+/// The stored note of the trial `number` names, for the draft store; `None`: the trial is gone.
+/// While the hub is in use the list on screen answers, so that "in use" never reads as "gone".
+pub(in crate::gui::editor) fn saved_note(ui: &MainWindow, number: &str) -> Option<SharedString> {
+    if let Some(note) = with_hub(|hub| hub.note_of(number).map(SharedString::from)) {
+        return note;
     }
-}
-
-/// Empties the list: another design opened (`EditorState::replace_wholesale`).
-pub(in crate::gui::editor) fn clear() {
-    let _ = with_hub(Hub::clear_for_new_design);
-}
-
-/// Records `held` as a trial and shows the list; the trial's number.
-pub(in crate::gui::editor) fn record_held(
-    ui: &MainWindow,
-    state: &EditorState,
-    held: Held,
-) -> Option<u32> {
-    let number = with_hub(|hub| hub.push(held))?;
-    refresh_with(ui, Some(&Snap::of(state)));
-    Some(number)
-}
-
-/// Records the design `state` holds now as a trial of `origin`; `label` replaces the
-/// automatic one from the tier diff.
-pub(in crate::gui::editor) fn record_trial(
-    ui: &MainWindow,
-    state: &EditorState,
-    origin: TrialOrigin,
-    label: Option<String>,
-) -> Option<u32> {
-    record_held(ui, state, hold(state, origin, label))
-}
-
-/// Records the design `state` holds now, after a change that was applied to it (Use This
-/// Angle, Use These Angles), as a trial of `origin`.
-pub(in crate::gui::editor) fn record_after_apply(
-    ui: &MainWindow,
-    state: &EditorState,
-    origin: TrialOrigin,
-) {
-    record_trial(ui, state, origin, None);
-}
-
-/// Records another design of the open document as a trial of `origin` (the design before a
-/// Retarget Apply). Its figures are not known: "Re-score Trials" scores them.
-pub(in crate::gui::editor) fn record_design(
-    ui: &MainWindow,
-    state: &EditorState,
-    design: Design,
-    solved: Option<Vec<SolvedTier>>,
-    origin: TrialOrigin,
-    label: Option<String>,
-) -> Option<u32> {
-    record_held(ui, state, hold_design(state, design, solved, origin, label))
-}
-
-/// Gives trial `number` the pattern figures a Paths run measured (the Paths lane calls this after
-/// it recorded the trial). The view shows them at the next tick.
-pub(in crate::gui::editor) fn set_pattern(number: u32, pattern: TrialPattern) {
-    let _ = with_hub(|hub| {
-        if hub.list.set_pattern(number, pattern) {
-            // Not an on-demand measurement any more: nothing to go stale.
-            hub.measured.remove(&number);
-        }
-    });
+    let number = number.parse::<i32>().ok()?;
+    ui.global::<TrialsModel>()
+        .get_rows()
+        .iter()
+        .find(|row| row.number == number)
+        .map(|row| row.note)
 }

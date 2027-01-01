@@ -4,9 +4,7 @@ export global ShaderCacheModel {
     // The card is up: a kernel is compiling from source and the build has run past its first
     // moments, or the build has just finished. A start that only loads the cache never shows it.
     in property <bool> visible: false;
-    // The build runs.
-    in property <bool> running: false;
-    in property <string> title: "Building the Shader Cache";
+    in property <string> title: "";
     // Why the renderers need the cache, and whether it outlasts a restart.
     in property <string> note: "";
     // The Ray-Traced row: its state ("Compiling", "Ready"), the bar's fill, and whether the bar
@@ -17,5 +15,7 @@ export global ShaderCacheModel {
     // The Path-Traced row: its steps ("3 of 9", "Ready") and the bar's fill.
     in property <string> path_text: "Waiting";
     in property <float> path_fraction: 0.0;
+    // The device is being opened and the number of steps is not known yet: the bar pulses.
+    in property <bool> path_busy: false;
     callback hide();
 }

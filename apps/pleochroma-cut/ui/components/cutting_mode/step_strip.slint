@@ -1,0 +1,177 @@
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { Theme } from "../../theme.slint";
+import { CuttingModeModel, CmScheduleRow } from "../../models/cutting_mode.slint";
+import { ControlRules } from "../../models/control_rules.slint";
+
+// One step. A narrow cell shows its code alone and the mark in its corner.
+component CmStripCell inherits Rectangle {
+    in property <CmScheduleRow> step;
+    in property <int> number;
+    in property <bool> current;
+    in property <bool> focused;
+    callback picked();
+    property <bool> roomy: root.width >= 72px;
+
+    border-radius: 6px;
+    background: root.step.state == 1 ? Theme.badge-emerald-bg : root.step.state == 2 ? Theme.badge-amber-bg
+        : root.current ? Theme.accent-cyan-surface : Theme.bg-input;
+    border-width: root.current || root.focused ? 2px : 1px;
+    border-color: root.focused ? Theme.accent-cyan-hover
+        : root.current ? Theme.accent-cyan : Theme.border-subtle;
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: "Go to Step " + root.number + ", " + root.step.code;
+    accessible-description: CuttingModeModel.step_words(root.step);
+    accessible-action-default => { root.picked(); }
+
+    code_text := Text {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        text: root.step.code;
+        font-size: root.width < 40px ? 12px : 13px;
+        font-weight: 700;
+        color: root.step.state == 2 ? Theme.accent-amber : (root.current ? Theme.text-primary : Theme.text-secondary);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if root.step.state == 1: Image {
+        source: @image-url("../../icons/check.svg");
+        colorize: Theme.success;
+        width: root.roomy ? 14px : 9px;
+        height: self.width;
+        x: root.roomy ? 6px : root.width - self.width - 2px;
+        y: root.roomy ? (root.height - self.height) / 2 : 2px;
+    }
+    if root.step.state == 2: change_mark := Text {
+        text: "!";
+        font-size: root.roomy ? 14px : 9px;
+        font-weight: 800;
+        color: Theme.accent-amber;
+        x: root.roomy ? 8px : root.width - self.width - 3px;
+        y: root.roomy ? (root.height - self.height) / 2 : 1px;
+    }
+    // The side of the stone: pavilion violet, girdle grey, crown cyan.
+    Rectangle {
+        x: 5px;
+        y: parent.height - 4px;
+        width: parent.width - 10px;
+        height: 2px;
+        border-radius: 1px;
+        background: root.step.side == 0 ? Theme.accent-purple : (root.step.side == 1 ? Theme.text-muted : Theme.accent-cyan);
+    }
+    TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.picked(); }
+    }
+    // In front of the click area, which would keep the pointer from it.
+    Tooltip { TooltipText { text: @markdown("Step \{root.number}: \{root.step.code}, \{CuttingModeModel.step_words(root.step)}"); } }
+}
+
+// The progress line and one named cell per step. When not all of them fit, or above 20 steps, it
+// shows a window around the step the keyboard rests on, else around the current step, with a "…" cell at each cut end. The arithmetic is
+// `ControlRules`', which a test reads too.
+export component CmStepStrip inherits Rectangle {
+    // The second line, while there is something to say, can widen the column of the text.
+    property <length> text_w: CuttingModeModel.changed_text == "" ? 230px : Math.clamp(changed_measure.preferred-width + 8px, 230px, 320px);
+    // What the tooltip of the two lines says.
+    property <string> told: CuttingModeModel.progress_text + "." + (CuttingModeModel.changed_text == "" ? "" : " " + CuttingModeModel.changed_text + ".");
+    property <int> n: max(1, CuttingModeModel.schedule.length);
+    // Cells are at least 30 px plus a 4 px gap. How many fit the real width beside the progress
+    // text: without the "..." cells (`fit_plain`) and with both (`fit_marked`). Above 20 steps, or
+    // whenever they do not fit, a window of up to 18 shows, so the run never reaches the marker
+    // after it.
+    property <int> fit_plain: ControlRules.fit_plain(root.width, root.text_w);
+    property <int> fit_marked: ControlRules.fit_marked(root.width, root.text_w, root.mark_w);
+    property <bool> windowed: root.n > root.fit_plain;
+    property <int> vis: root.windowed ? root.fit_marked : root.n;
+    // The window follows the ring while it rests on a step, else the current step.
+    property <int> start: root.windowed ? ControlRules.strip_start(CuttingModeModel.focused_step >= 0 ? CuttingModeModel.focused_step : CuttingModeModel.step_index, root.vis, root.n) : 0;
+    property <bool> more_before: root.start > 0;
+    property <bool> more_after: root.start + root.vis < root.n;
+    property <length> mark_w: 34px;
+    property <length> cells_x: root.text_w + 12px + (root.more_before ? root.mark_w + 4px : 0px);
+    property <length> cells_w: max(0px, root.width - root.cells_x - (root.more_after ? root.mark_w + 4px : 0px));
+    property <length> cell_w: Math.clamp((root.cells_w - (root.vis - 1) * 4px) / root.vis, 30px, 96px);
+
+    changed_measure := Text {
+        visible: false;
+        text: CuttingModeModel.changed_text;
+        font-size: 12px;
+        accessible-role: none;
+    }
+    Rectangle {
+        x: 0px;
+        width: root.text_w;
+        height: 100%;
+        Tooltip { TooltipText { text: @markdown("\{root.told}"); } }
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: CuttingModeModel.progress_text;
+                font-size: 15px;
+                font-weight: 600;
+                color: CuttingModeModel.done_count >= CuttingModeModel.step_count && CuttingModeModel.step_count > 0 ? Theme.success : Theme.text-primary;
+                overflow: elide;
+            }
+            if CuttingModeModel.changed_text != "": Text {
+                text: CuttingModeModel.changed_text;
+                font-size: 12px;
+                color: Theme.accent-amber;
+                overflow: elide;
+            }
+        }
+    }
+    if root.more_before: Rectangle {
+        x: root.text_w + 12px;
+        width: root.mark_w;
+        height: parent.height;
+        border-radius: 6px;
+        background: Theme.bg-input;
+        accessible-role: AccessibleRole.button;
+        accessible-label: "Earlier Steps";
+        accessible-description: "Show the steps before the ones in view.";
+        accessible-action-default => { CuttingModeModel.jump_to(root.start - 1); }
+        Text { width: 100%; height: 100%; text: "…"; font-size: 15px; font-weight: 700; color: Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { CuttingModeModel.jump_to(root.start - 1); }
+        }
+        Tooltip { TooltipText { text: @markdown("Show the steps before the ones in view."); } }
+    }
+    for entry[i] in CuttingModeModel.schedule: Rectangle {
+        x: root.cells_x + (i - root.start) * (root.cell_w + 4px);
+        width: root.cell_w;
+        height: parent.height;
+
+        if i >= root.start && i < root.start + root.vis: CmStripCell {
+            width: parent.width;
+            height: parent.height;
+            step: entry;
+            number: i + 1;
+            current: i == CuttingModeModel.step_index;
+            focused: CuttingModeModel.focused_step == i;
+            picked => { CuttingModeModel.jump_to(i); }
+        }
+    }
+    if root.more_after: Rectangle {
+        x: parent.width - root.mark_w;
+        width: root.mark_w;
+        height: parent.height;
+        border-radius: 6px;
+        background: Theme.bg-input;
+        accessible-role: AccessibleRole.button;
+        accessible-label: "Later Steps";
+        accessible-description: "Show the steps after the ones in view.";
+        accessible-action-default => { CuttingModeModel.jump_to(root.start + root.vis); }
+        Text { width: 100%; height: 100%; text: "…"; font-size: 15px; font-weight: 700; color: Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { CuttingModeModel.jump_to(root.start + root.vis); }
+        }
+        Tooltip { TooltipText { text: @markdown("Show the steps after the ones in view."); } }
+    }
+}

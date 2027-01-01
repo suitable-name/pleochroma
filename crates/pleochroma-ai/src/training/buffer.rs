@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::TrainError;
+use super::{TrainError, ppo::validate_unit_interval};
 
 /// Magnitude a scaled reward is clipped to before GAE.
 ///
@@ -58,7 +58,8 @@ impl ReturnNormalizer {
             self.count += 1;
             let delta = *ret - self.mean;
             self.mean += delta / self.count as f64;
-            self.m2 += delta * (*ret - self.mean);
+            let correction = delta * (*ret - self.mean);
+            self.m2 += correction;
         }
         if ended {
             *ret = 0.0;
@@ -204,16 +205,16 @@ impl RolloutBuffer {
     ///
     /// `reward_scale` (from [`ReturnNormalizer::scale`]; `1.0` for raw rewards) multiplies every
     /// stored reward before the deltas, and the result is clipped to
-    /// `+-`[`SCALED_REWARD_CLIP`]. The values, bootstrap values and returns are therefore in
+    /// `+-` [`SCALED_REWARD_CLIP`]. The values, bootstrap values and returns are therefore in
     /// scaled units, and `returns` is what the critic regresses on. The stored `steps[].reward`
     /// stay raw.
     ///
     /// # Errors
     ///
-    /// [`TrainError::InvalidConfig`] when `reward_scale` is not finite and positive,
-    /// [`TrainError::ShapeMismatch`] when `last_values` does not cover every worker id in the
-    /// buffer, [`TrainError::NonFinite`] when a stored reward, value or bootstrap value is NaN or
-    /// infinite.
+    /// [`TrainError::InvalidConfig`] for coefficients outside [0, 1] or a reward scale that
+    /// is not finite and positive. [`TrainError::ShapeMismatch`] for inconsistent columns or
+    /// missing worker tail values. [`TrainError::NonFinite`] for non-finite inputs or a derived
+    /// return or advantage outside the finite f32 range. Outputs are installed together.
     pub fn compute_gae_per_worker(
         &mut self,
         last_values: &[f32],
@@ -221,69 +222,90 @@ impl RolloutBuffer {
         lambda: f32,
         reward_scale: f32,
     ) -> Result<(), TrainError> {
+        validate_unit_interval("gamma", gamma)?;
+        validate_unit_interval("gae_lambda", lambda)?;
         if !(reward_scale.is_finite() && reward_scale > 0.0) {
             return Err(TrainError::InvalidConfig(format!(
                 "reward_scale must be finite and > 0 (got {reward_scale})"
             )));
         }
         let n = self.steps.len();
-        let n_workers = self.worker_ids.iter().copied().max().map_or(0, |m| m + 1);
-        if last_values.len() < n_workers {
-            return Err(TrainError::ShapeMismatch(format!(
-                "last_values has {} entries but the buffer holds steps of {n_workers} workers",
-                last_values.len()
-            )));
-        }
         if self.ends.len() != n || self.worker_ids.len() != n {
             return Err(TrainError::ShapeMismatch(
                 "worker_ids / ends are not parallel to steps".into(),
             ));
         }
-
-        let mut per_worker: Vec<Vec<usize>> = vec![Vec::new(); n_workers];
-        for (i, &w) in self.worker_ids.iter().enumerate() {
-            per_worker[w].push(i);
+        let mut per_worker = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        for (index, &worker) in self.worker_ids.iter().enumerate() {
+            if worker >= last_values.len() {
+                return Err(TrainError::ShapeMismatch(format!(
+                    "last_values has {} entries but the buffer holds steps of worker {worker}",
+                    last_values.len()
+                )));
+            }
+            per_worker.entry(worker).or_default().push(index);
         }
 
-        self.advantages = vec![0.0; n];
-        self.returns = vec![0.0; n];
-
-        for (w, list) in per_worker.iter().enumerate() {
-            let mut gae = 0.0f32;
-            for (pos, &t) in list.iter().enumerate().rev() {
-                let step = &self.steps[t];
-                if !step.reward.is_finite() || !step.value.is_finite() {
+        let mut advantages = vec![0.0; n];
+        let mut returns = vec![0.0; n];
+        let gamma = f64::from(gamma);
+        let lambda = f64::from(lambda);
+        let reward_scale = f64::from(reward_scale);
+        let reward_clip = f64::from(SCALED_REWARD_CLIP);
+        for (&worker, indices) in &per_worker {
+            let mut next_return = 0.0;
+            for (position, &index) in indices.iter().enumerate().rev() {
+                let step = &self.steps[index];
+                let successor = indices.get(position + 1);
+                let (next_value, mix_return) = match self.ends[index] {
+                    EpisodeEnd::Terminated => (0.0, false),
+                    EpisodeEnd::Truncated { next_value } => (next_value, false),
+                    EpisodeEnd::Continue => (
+                        successor.map_or(last_values[worker], |&next| self.steps[next].value),
+                        successor.is_some(),
+                    ),
+                };
+                if ![step.reward, step.value, next_value]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
                     return Err(TrainError::NonFinite(format!(
-                        "worker {w} step {pos}: reward {} / value {}",
+                        "worker {worker} step {position}: reward {}, value {}, bootstrap {next_value}",
                         step.reward, step.value
                     )));
                 }
-                let (next_val, trace) = match self.ends[t] {
-                    EpisodeEnd::Terminated => (0.0, 0.0),
-                    EpisodeEnd::Truncated { next_value } => (next_value, 0.0),
-                    EpisodeEnd::Continue => {
-                        let nv = match list.get(pos + 1) {
-                            Some(&next) => self.steps[next].value,
-                            None => last_values[w],
-                        };
-                        (nv, 1.0)
-                    }
-                };
-                if !next_val.is_finite() {
-                    return Err(TrainError::NonFinite(format!(
-                        "worker {w} step {pos}: bootstrap value {next_val}"
-                    )));
-                }
                 let reward =
-                    (step.reward * reward_scale).clamp(-SCALED_REWARD_CLIP, SCALED_REWARD_CLIP);
-                let delta = gamma.mul_add(next_val, reward) - step.value;
-                gae = (gamma * lambda * trace).mul_add(gae, delta);
-                self.advantages[t] = gae;
-                self.returns[t] = gae + step.value;
+                    (f64::from(step.reward) * reward_scale).clamp(-reward_clip, reward_clip);
+                let next_value = f64::from(next_value);
+                let bootstrap = if mix_return {
+                    lambda.mul_add(next_return, (1.0 - lambda) * next_value)
+                } else {
+                    next_value
+                };
+                // Compute the return directly so subtracting a large critic value from
+                // the advantage cannot erase a small, otherwise representable return.
+                next_return = gamma.mul_add(bootstrap, reward);
+                let advantage = next_return - f64::from(step.value);
+                checked_gae_output(advantage, "raw advantage", index)?;
+                returns[index] = checked_gae_output(next_return, "return", index)?;
+                advantages[index] = advantage;
             }
         }
 
-        self.standardize_advantages();
+        if n > 1 {
+            let mean = advantages.iter().sum::<f64>() / n as f64;
+            let std = (population_variance(&advantages) + 1e-8).sqrt();
+            for advantage in &mut advantages {
+                *advantage = (*advantage - mean) / std;
+            }
+        }
+        let advantages = advantages
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| checked_gae_output(value, "standardized advantage", index))
+            .collect::<Result<_, _>>()?;
+        self.advantages = advantages;
+        self.returns = returns;
         Ok(())
     }
 
@@ -293,7 +315,7 @@ impl RolloutBuffer {
     ///
     /// Call after [`Self::compute_gae_per_worker`]; the values are the stored `steps[].value`.
     /// `None` with fewer than two steps, when `returns` is not parallel to the steps, or when the
-    /// returns have no variance (the ratio is undefined). A value loss alone does not show whether
+    /// returns have no variance or the ratio cannot be represented. A value loss alone does not show whether
     /// the critic learns anything; this does.
     #[must_use]
     pub fn explained_variance(&self) -> Option<f32> {
@@ -309,25 +331,22 @@ impl RolloutBuffer {
             .map(|(step, &r)| r - f64::from(step.value))
             .collect();
         let var_returns = population_variance(&returns);
-        (var_returns > 1e-12).then(|| (1.0 - population_variance(&residual) / var_returns) as f32)
-    }
-
-    /// Standardise advantages to zero mean and unit variance for training stability.
-    fn standardize_advantages(&mut self) {
-        let n = self.advantages.len();
-        if n > 1 {
-            let mean = self.advantages.iter().sum::<f32>() / n as f32;
-            let var = self
-                .advantages
-                .iter()
-                .map(|&a| (a - mean).powi(2))
-                .sum::<f32>()
-                / n as f32;
-            let std = (var + 1e-8).sqrt();
-            for a in &mut self.advantages {
-                *a = (*a - mean) / std;
-            }
+        if var_returns <= 1e-12 {
+            return None;
         }
+        let explained = 1.0 - population_variance(&residual) / var_returns;
+        (explained.is_finite() && explained.abs() <= f64::from(f32::MAX))
+            .then_some(explained as f32)
+    }
+}
+
+fn checked_gae_output(value: f64, field: &str, index: usize) -> Result<f32, TrainError> {
+    if value.is_finite() && value.abs() <= f64::from(f32::MAX) {
+        Ok(value as f32)
+    } else {
+        Err(TrainError::NonFinite(format!(
+            "GAE {field} at step {index} exceeds finite f32 range ({value})"
+        )))
     }
 }
 
@@ -355,7 +374,8 @@ mod tests {
         let n = steps.len();
         let mut adv = vec![0.0; n];
         let mut ret = vec![0.0; n];
-        let mut gae = 0.0;
+        let mut gae = 0.0f64;
+        let (gamma, lambda) = (f64::from(gamma), f64::from(lambda));
         for t in (0..n).rev() {
             let (r, v, end) = steps[t];
             let (nv, trace) = match end {
@@ -363,9 +383,13 @@ mod tests {
                 EpisodeEnd::Truncated { next_value } => (next_value, 0.0),
                 EpisodeEnd::Continue => (if t + 1 < n { steps[t + 1].1 } else { last }, 1.0),
             };
-            gae = (gamma * lambda * trace).mul_add(gae, gamma.mul_add(nv, r) - v);
-            adv[t] = gae;
-            ret[t] = gae + v;
+            let discounted = gamma * f64::from(nv);
+            let delta = f64::from(r) + discounted - f64::from(v);
+            let decay = gamma * lambda * trace;
+            let weighted = decay * gae;
+            gae = delta + weighted;
+            adv[t] = gae as f32;
+            ret[t] = (gae + f64::from(v)) as f32;
         }
         (adv, ret)
     }
@@ -549,6 +573,58 @@ mod tests {
                 Err(TrainError::InvalidConfig(_))
             ));
         }
+    }
+
+    #[test]
+    fn invalid_coefficients_and_overflow_do_not_commit_partial_outputs() {
+        let mut buffer = RolloutBuffer::default();
+        buffer.push_worker_step(0, step(1.0, 0.0), EpisodeEnd::Terminated);
+        buffer.push_worker_step(1, step(2.0, 0.0), EpisodeEnd::Terminated);
+        buffer
+            .compute_gae_per_worker(&[0.0, 0.0], 1.0, 1.0, 1.0)
+            .unwrap();
+        let initial = (buffer.advantages.clone(), buffer.returns.clone());
+        for invalid in [-0.1, 1.1, f32::INFINITY, f32::NAN] {
+            for (gamma, lambda) in [(invalid, 0.5), (0.5, invalid)] {
+                assert!(matches!(
+                    buffer.compute_gae_per_worker(&[0.0, 0.0], gamma, lambda, 1.0),
+                    Err(TrainError::InvalidConfig(_))
+                ));
+            }
+        }
+        buffer.steps[1].value = -f32::MAX;
+        buffer.ends[1] = EpisodeEnd::Truncated {
+            next_value: f32::MAX,
+        };
+        assert!(matches!(
+            buffer.compute_gae_per_worker(&[0.0, 0.0], 1.0, 1.0, 1.0),
+            Err(TrainError::NonFinite(_))
+        ));
+        assert_eq!((buffer.advantages, buffer.returns), initial);
+    }
+
+    #[test]
+    fn direct_return_preserves_small_rewards_and_normalization_handles_extreme_scales() {
+        let mut buffer = RolloutBuffer::default();
+        buffer.push_worker_step(0, step(1.0, 1e30), EpisodeEnd::Terminated);
+        buffer
+            .compute_gae_per_worker(&[f32::NAN], 0.99, 0.95, 1.0)
+            .unwrap();
+        assert_eq!(buffer.returns, [1.0]);
+        assert_eq!(buffer.advantages, [-1e30]);
+        buffer.push_worker_step(1, step(2.0, 1e30), EpisodeEnd::Terminated);
+        buffer
+            .compute_gae_per_worker(&[f32::NAN; 2], 0.99, 0.95, 1.0)
+            .unwrap();
+        assert_eq!(buffer.returns, [1.0, 2.0]);
+        assert_eq!(buffer.advantages, [0.0, 0.0]);
+
+        buffer.steps[1].value = -1e30;
+        buffer
+            .compute_gae_per_worker(&[f32::NAN; 2], 0.99, 0.95, 1.0)
+            .unwrap();
+        assert_eq!(buffer.advantages, [-1.0, 1.0]);
+        assert_eq!(buffer.explained_variance(), None);
     }
 
     #[test]

@@ -8,7 +8,9 @@ use pleochroma::{
     optics::{
         absorption::AbsorptionBand,
         materials::GemMaterial,
-        raytracer::{LightingPreset, Ray, hash_u32, spectral_absorption, trace_spectral_ray},
+        raytracer::{
+            LightingPreset, Ray, TraceRay, hash_u32, spectral_absorption, trace_spectral_ray,
+        },
     },
 };
 
@@ -115,26 +117,15 @@ fn test_colorless_materials_have_zero_absorption_everywhere() {
         dir: Vec3::new(0.18, -1.0, 0.07).normalize(),
     };
     for seed in [1u32, 2, 3, 4242] {
-        let xyz_a = trace_spectral_ray(
-            ray,
-            &planes,
-            &diamond,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
-        let xyz_b = trace_spectral_ray(
-            ray,
-            &planes,
-            &diamond_forced_zero,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
+        let trace_ray = TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+            rng_seed: seed,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+        };
+        let xyz_a = trace_spectral_ray(trace_ray, &planes, &diamond, None);
+        let xyz_b = trace_spectral_ray(trace_ray, &planes, &diamond_forced_zero, None);
         assert_eq!(
             xyz_a, xyz_b,
             "Diamond's actual (empty) absorption bands must render bit-identically to an explicitly-zeroed AbsorptionTensor (seed={seed})"

@@ -1,7 +1,8 @@
 //! Shared parts of the render-effects lessons (`surface_finish.rs` and `render_effects.rs`).
 //!
-//! They hold the groups these lessons unlock, the steps they share, and the goals that read the
-//! design's surface finish, inclusions and play-of-color.
+//! They hold the groups these lessons unlock and the goals that read the design's surface
+//! finish, inclusions and play-of-color. The steps the materials lessons share live in
+//! `viewing.rs`.
 //!
 //! What these lessons wait for is in the design, so the goals are [`check`]s on it: every route
 //! to the result counts (the tier table's menu, the inspector, the Stone tab, Undo), and no new
@@ -9,13 +10,10 @@
 //! Machine in Preferences) leaves no trace in the design, so the lessons keep those as reading
 //! steps.
 
-use super::{VIEWPORT, path_traced_view};
-use crate::guide::{Goal, GoalContext, Group, GuideStep, Perform};
+use super::tier_row;
+use crate::guide::{GoalContext, Group};
 use pleochroma::optics::inclusions::bragg::{DEFAULT_SEED, StructurePattern, StructureSpec};
 use pleochroma_cut_core::{Design, StructureEffects, SurfaceGrade, TierSurface};
-
-/// The Stone tab's controls (the `DesignSettings` group gates them) and Undo.
-pub(super) const EFFECTS: &[Group] = &[Group::DesignSettings, Group::History];
 
 /// The tier table, the Tier tab of the inspector (its Surface Finish section is an Advanced
 /// control, which the Simple interface hides unless a step unlocks the group) and Undo.
@@ -26,53 +24,11 @@ pub(super) const SURFACE: &[Group] = &[
     Group::History,
 ];
 
-/// The step that picks `material` in the Stone tab (the step every lesson of these files opens
-/// its action steps with).
-pub(super) fn pick_material(material: &str, intro: &'static str, why: &'static str) -> GuideStep {
-    GuideStep::new(format!("Choose {material}"), intro)
-        .actions([
-            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1)."
-                .to_owned(),
-            format!("Set Material to {material}. It applies at once."),
-        ])
-        .check(format!("The Stone tab shows {material}."))
-        .why(why)
-        .goal(
-            Goal::Material(material.to_owned()),
-            format!("the material set to {material}"),
-        )
-        .highlight("stone_tab")
-        .allow(EFFECTS)
-}
-
-/// The step that switches the Path-Traced view on, where polish, silk and flashes of color show.
-pub(super) fn path_traced(intro: &'static str) -> GuideStep {
-    GuideStep::new("Look at it in Path-Traced", intro)
-        .actions([
-            "Click Path-Traced in the row of view pills above the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
-        ])
-        .check("The picture shows the stone lit with traced light, and the pills show Path-Traced as chosen, with Solid chosen as well or on its own.")
-        .why("The Solid view is flat-shaded and shows none of this. From Solid, the click gives Solid combined with Path-Traced, which shows it too; click Solid to turn the flat layer off. The traced picture also measures the light in the stone, so the verdict can turn to Problem and a red banner can appear for a stone that loses much light. That is the verdict at work, not an error in this lesson.")
-        .goal(path_traced_view(), "The Path-Traced view")
-        .perform(Perform::ViewMode(1))
-        .highlight("view_modes")
-        .allow(VIEWPORT)
-}
-
 // --- Surface finish ---------------------------------------------------------------------
-
-/// The row of the tier called `name` (case and surrounding spaces do not matter).
-fn tier_index(design: &Design, name: &str) -> Option<usize> {
-    design.tiers.iter().position(|tier| {
-        tier.names()
-            .iter()
-            .any(|known| known.trim().eq_ignore_ascii_case(name))
-    })
-}
 
 /// The surface finish stored for the tier called `name`, `None` for an ideal tier.
 pub(super) fn tier_surface_of<'a>(design: &'a Design, name: &str) -> Option<&'a TierSurface> {
-    design.tier_surface(tier_index(design, name)?)
+    design.tier_surface(tier_row(design, name)?)
 }
 
 /// The grade of the tier called `name`; `None` when it has no finish (the ideal polish).
@@ -113,12 +69,17 @@ pub(super) const fn inclusions_chosen(ctx: &GoalContext<'_>) -> bool {
     ctx.design.render_effects.inclusions.is_some()
 }
 
-/// The inclusions have a Silk Turn of their own.
-pub(super) fn silk_turned(ctx: &GoalContext<'_>) -> bool {
+/// How far a drag must move Silk Turn from 0 degrees before the turn counts: the switch writes
+/// 0 degrees, a drag moves it.
+const SILK_TURN_SLACK_DEG: f64 = 0.5;
+
+/// The Silk Turn was dragged away from 0 degrees.
+pub(super) fn silk_dragged(ctx: &GoalContext<'_>) -> bool {
     ctx.design
         .render_effects
         .inclusions
-        .is_some_and(|inclusions| inclusions.turn_deg.is_some())
+        .and_then(|inclusions| inclusions.turn_deg)
+        .is_some_and(|turn| turn.abs() > SILK_TURN_SLACK_DEG)
 }
 
 /// The design has the Cat's-Eye Silk preset.

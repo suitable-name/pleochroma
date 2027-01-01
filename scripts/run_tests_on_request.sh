@@ -7,9 +7,12 @@
 # Which tests: the test binaries list their ignored tests (`--ignored --list`), so the macro-made
 # ones (zoning_validation's recovery matrix) are found too. Left out are the ignored tests that are
 # tools, not checks: their #[ignore] reason names a manual probe, a diagnostic, a writer or printer,
-# the network, a corpus folder, special hardware (CUDA), a release build or the retired beam tracer
-# (scripts/check_tool.py not-checks has the rule). The list of what ran and what was left out is
-# kept with the logs (selected.txt, left-out.txt).
+# the network, a corpus folder, special hardware (CUDA), or a release build
+# (scripts/check_tool.py select has the rule). A test is told apart by package, target and full
+# path, so a tool never takes a check of the same name with it, and each test binary gets its own
+# names (scripts/check_tool.py runner). The list of what ran and what was left out is kept with
+# the logs (selected.txt, left-out.txt; a test whose reason cannot be told goes to
+# ambiguous.txt and makes the round red).
 #
 # Usage (from the repository root, or with --repo):
 #   bash scripts/run_tests_on_request.sh [--repo DIR] [--only TEXT] [--exclude TEXT]
@@ -64,26 +67,21 @@ done
 checks_setup on-request
 
 # The same cargo selection as run_all_checks.sh's `test` step, so its build is reused.
-TEST_ARGS=(--workspace --features "$MAIN_FEATURES" --lib --bins --tests --profile quick-release)
+TEST_ARGS=("${BUILD_ARGS[@]}" --lib --bins --tests)
 
-# 1. Every ignored test of the build, by its full name.
-step list-ignored cargo test "${TEST_ARGS[@]}" -- --ignored --list
-sed -n 's/^\(.*\): test$/\1/p' "$OUT_DIR/list-ignored.log" | sort -u > "$OUT_DIR/ignored.txt"
+# 1. Every ignored test of the build, by its target and full name.
+check_runner -
+step list-ignored env "$RUNNER_ENV" cargo test "${TEST_ARGS[@]}" -- --ignored --list
 
-# 2. Minus the tools (by function name, the last segment of the test's path), then --only.
-python3 "$REPO/scripts/check_tool.py" not-checks > "$OUT_DIR/not-checks.txt"
+# 2. Minus the tools, then --exclude and --only.
 : > "$OUT_DIR/selected.txt"
 : > "$OUT_DIR/left-out.txt"
 : > "$OUT_DIR/excluded.txt"
-while IFS= read -r test; do
-    if grep -qxF "${test##*::}" "$OUT_DIR/not-checks.txt"; then
-        echo "$test" >> "$OUT_DIR/left-out.txt"
-    elif [ -n "$EXCLUDE" ] && [[ "$test" == *"$EXCLUDE"* ]]; then
-        echo "$test" >> "$OUT_DIR/excluded.txt"
-    elif [ -z "$ONLY" ] || [[ "$test" == *"$ONLY"* ]]; then
-        echo "$test" >> "$OUT_DIR/selected.txt"
-    fi
-done < "$OUT_DIR/ignored.txt"
+if ! python3 "$REPO/scripts/check_tool.py" select "$OUT_DIR/list-ignored.log" "$OUT_DIR" \
+    --only "$ONLY" --exclude "$EXCLUDE"; then
+    RED=1
+    echo "| selection | 1 | - | tests that cannot be told to be checks or tools (ambiguous.txt) |" >> "$SUMMARY"
+fi
 mapfile -t TESTS < "$OUT_DIR/selected.txt"
 echo
 echo "== ${#TESTS[@]} long tests selected, $(wc -l < "$OUT_DIR/left-out.txt") ignored tools left out"
@@ -106,7 +104,7 @@ if [ "${#TESTS[@]}" -eq 0 ]; then
     checks_finish
 fi
 
-# 3. All of them in one run, each by its exact name (every test binary runs the ones it has).
+# 3. All of them in one run, each test binary with the exact names of its own tests.
 #
 # A stall kills the run with tests still queued. The tests that were running then (the harness
 # names each after 60 s, and a stall is far longer) go to stalled.txt, and what neither finished
@@ -118,33 +116,24 @@ pass=1
 while :; do
     name=long
     [ "$pass" -eq 1 ] || name="long-$pass"
-    test_step "$name" cargo test "${TEST_ARGS[@]}" --no-fail-fast -- --ignored --exact \
-        --test-threads "$THREADS" "${TESTS[@]}"
+    check_runner "$OUT_DIR/plan.json"
+    test_step "$name" env "$RUNNER_ENV" cargo test "${TEST_ARGS[@]}" --no-fail-fast -- \
+        --ignored --test-threads "$THREADS"
     case "$STEP_NOTE" in
         stalled*) ;;
         *) break ;;
     esac
-    log="$OUT_DIR/$name.log"
     # Finished: every test with a result line. Running: named as over 60 s, without a result.
-    sed -n 's/^test \(.*\) \.\.\. .*$/\1/p' "$log" | sort -u > "$OUT_DIR/finished.tmp"
-    sed -n 's/^test \(.*\) has been running for over [0-9]* seconds$/\1/p' "$log" | sort -u \
-        | grep -vxFf "$OUT_DIR/finished.tmp" > "$OUT_DIR/running.tmp"
-    if [ ! -s "$OUT_DIR/running.tmp" ]; then
-        echo "== $name: stalled with no test named as running; not run again"
-        break
-    fi
-    cat "$OUT_DIR/running.tmp" >> "$OUT_DIR/stalled.txt"
-    printf '%s\n' "${TESTS[@]}" | grep -vxFf "$OUT_DIR/finished.tmp" \
-        | grep -vxFf "$OUT_DIR/stalled.txt" > "$OUT_DIR/remaining.tmp"
-    mapfile -t TESTS < "$OUT_DIR/remaining.tmp"
+    # Both leave the plan; 0 is left when no test was named as running.
+    left=$(python3 "$REPO/scripts/check_tool.py" remaining "$OUT_DIR" "$OUT_DIR/$name.log") || break
     pass=$(( pass + 1 ))
-    if [ "${#TESTS[@]}" -eq 0 ] || [ "$pass" -gt "$MAX_PASSES" ]; then
+    if [ "$left" -eq 0 ] || [ "$pass" -gt "$MAX_PASSES" ]; then
+        echo "== $name: stalled; not run again"
         break
     fi
     echo
-    echo "== $(wc -l < "$OUT_DIR/running.tmp") test(s) stalled; ${#TESTS[@]} not yet run, run $pass follows"
+    echo "== $name stalled; $left not yet run, run $pass follows"
 done
-rm -f "$OUT_DIR/finished.tmp" "$OUT_DIR/running.tmp" "$OUT_DIR/remaining.tmp"
 if [ -s "$OUT_DIR/stalled.txt" ]; then
     RED=1
     echo "| stalled | - | - | $(wc -l < "$OUT_DIR/stalled.txt") test(s) were running when a run stalled (stalled.txt) |" >> "$SUMMARY"

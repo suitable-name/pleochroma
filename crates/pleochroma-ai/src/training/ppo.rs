@@ -34,9 +34,11 @@ impl LrSchedule {
     }
 }
 
-/// The learning rate an update actually applies: the schedule value at `update_index`, floored
-/// at `floor * base`, so a linear decay ends at the floor instead of zero (a floor of `1.0`
-/// keeps the base rate over the whole run). Shared by the PPO and imitation update bodies.
+/// The learning rate an update actually applies.
+///
+/// It is the schedule value at `update_index`, floored at `floor * base`, so a linear decay
+/// ends at the floor instead of zero (a floor of `1.0` keeps the base rate over the whole run).
+/// Shared by the PPO and imitation update bodies.
 #[must_use]
 pub fn effective_learning_rate(
     base: f32,
@@ -114,6 +116,16 @@ impl Default for PpoConfig {
     }
 }
 
+pub(super) fn validate_unit_interval(name: &str, value: f32) -> Result<(), TrainError> {
+    if (0.0..=1.0).contains(&value) {
+        Ok(())
+    } else {
+        Err(TrainError::InvalidConfig(format!(
+            "{name} must lie in [0, 1] (got {value})"
+        )))
+    }
+}
+
 impl PpoConfig {
     /// Reject out-of-range hyperparameters instead of silently clamping them.
     ///
@@ -130,19 +142,10 @@ impl PpoConfig {
                 )))
             }
         }
-        fn unit(name: &str, v: f32) -> Result<(), TrainError> {
-            if v.is_finite() && (0.0..=1.0).contains(&v) {
-                Ok(())
-            } else {
-                Err(TrainError::InvalidConfig(format!(
-                    "{name} must lie in [0, 1] (got {v})"
-                )))
-            }
-        }
         positive("learning_rate", self.learning_rate)?;
-        unit("lr_floor", self.lr_floor)?;
-        unit("gamma", self.gamma)?;
-        unit("gae_lambda", self.gae_lambda)?;
+        validate_unit_interval("lr_floor", self.lr_floor)?;
+        validate_unit_interval("gamma", self.gamma)?;
+        validate_unit_interval("gae_lambda", self.gae_lambda)?;
         positive("clip_epsilon", self.clip_epsilon)?;
         if self.clip_epsilon >= 1.0 {
             return Err(TrainError::InvalidConfig(format!(
@@ -188,9 +191,44 @@ impl PpoConfig {
     }
 }
 
-/// Mean PPO losses and cumulative host phase timings for one training call.
+/// PPO sample-weighted attempt metrics and optimizer-step diagnostics for one call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PpoSampleMetrics {
+    /// Number of real rollout rows evaluated, including repeated epochs.
+    pub samples: usize,
+    /// Mean clipped policy objective.
+    pub policy_loss: f32,
+    /// Mean value objective.
+    pub value_loss: f32,
+    /// Mean of each row's free-tier mean entropy.
+    pub entropy: f32,
+    /// Fraction of rollout rows triggering clipping.
+    pub clip_fraction: f32,
+    /// Mean pre-step KL across the evaluated rows.
+    pub mean_kl: f64,
+}
+
+/// Mean PPO losses over finite attempts and cumulative host phase timings for one call.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrainingMetrics {
+    /// All attempted mini-batches, including KL refusals and numerical skips.
+    #[serde(default)]
+    pub attempted_minibatches: usize,
+    /// Adam steps committed by this call.
+    #[serde(default)]
+    pub applied_minibatches: usize,
+    /// Mini-batches skipped after a non-finite result.
+    #[serde(default)]
+    pub skipped_minibatches: usize,
+    /// Mini-batches refused by the pre-step KL guard.
+    #[serde(default)]
+    pub refused_minibatches: usize,
+    /// Rows represented in the finite attempt means below.
+    #[serde(default)]
+    pub measured_samples: usize,
+    /// The sample population that produced committed Adam steps.
+    #[serde(default)]
+    pub applied_samples: Option<PpoSampleMetrics>,
     /// Mean policy clipping loss.
     pub policy_loss: f32,
     /// Mean critic value MSE loss.
@@ -198,8 +236,14 @@ pub struct TrainingMetrics {
     /// Mean policy entropy per free tier (real, unpinned, non-flat, inside their envelope),
     /// averaged over the samples.
     pub entropy: f32,
-    /// Approximate KL divergence between old and updated policy.
+    /// Pre-update KL of the refusal, or sample-weighted KL of finite attempts.
     pub approx_kl: f32,
+    /// Mean raw-ratio divergence across finite attempted rows, including a refusal.
+    #[serde(default)]
+    pub mean_attempted_kl: f64,
+    /// Raw-ratio divergence of the first refused mini-batch.
+    #[serde(default)]
+    pub refused_kl: Option<f64>,
     /// Fraction of samples triggering clip threshold.
     pub clip_fraction: f32,
     /// Whether the epoch loop stopped early because a mini-batch's KL exceeded `1.5 * target_kl`.
@@ -217,8 +261,89 @@ pub struct TrainingMetrics {
     pub update_ms: f32,
 }
 
+pub(super) fn exceeds_kl_target(kl: f64, target: f32) -> bool {
+    kl > 1.5 * f64::from(target)
+}
+
+/// The unclamped PPO divergence, evaluated on the host in f64 before any optimizer step.
+pub(super) fn ratio_sums(log_ratios: &[f32], eps: f32) -> Result<(usize, f64), TrainError> {
+    let mut divergence = 0.0;
+    let mut clipped = 0;
+    for &ratio in log_ratios {
+        let d = f64::from(ratio);
+        if !d.is_finite() {
+            return Err(TrainError::NonFinite(format!("PPO log ratio {d}")));
+        }
+        let exp_delta = d.exp_m1();
+        // Taylor through degree four has relative truncation error below 2e-14 here.
+        let term = if d.abs() < 1e-4 {
+            let square = d * d;
+            let tail = d / 24.0;
+            let inner = 1.0 / 6.0 + tail;
+            let scaled = d * inner;
+            let bracketed = 0.5 + scaled;
+            square * bracketed
+        } else {
+            exp_delta - d
+        };
+        divergence += term;
+        clipped += usize::from(exp_delta.abs() > f64::from(eps));
+    }
+    let count = log_ratios.len().max(1);
+    let kl = divergence / count as f64;
+    if !kl.is_finite() || kl > f64::from(f32::MAX) {
+        return Err(TrainError::NonFinite(format!("PPO divergence {kl}")));
+    }
+    Ok((clipped, divergence))
+}
+
+#[cfg(test)]
+fn ratio_stats(log_ratios: &[f32], eps: f32) -> Result<(f32, f64), TrainError> {
+    let (clipped, divergence) = ratio_sums(log_ratios, eps)?;
+    let count = log_ratios.len().max(1);
+    Ok((clipped as f32 / count as f32, divergence / count as f64))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kl_stop_uses_a_strict_threshold_in_f64() {
+        let target = 0.02;
+        let threshold = 1.5 * f64::from(target);
+        assert!(!super::exceeds_kl_target(threshold, target));
+        assert!(super::exceeds_kl_target(threshold.next_up(), target));
+        assert!(!super::exceeds_kl_target(f64::from(f32::MAX), f32::MAX));
+    }
+
+    #[test]
+    fn unclamped_divergence_matches_reference_for_extremes() {
+        let mut ratios = [0.0; 512];
+        ratios[99] = -30.0;
+        let (clipped, kl) = super::ratio_stats(&ratios, 0.2).unwrap();
+        assert_eq!(clipped, 1.0 / 512.0);
+        let expected = ((-30.0f64).exp() + 29.0) / 512.0;
+        assert!((kl - expected).abs() < 1e-14);
+        assert!(kl > 0.03);
+        for d in [-200.0f32, 30.0] {
+            let (_, kl) = super::ratio_stats(&[d], 0.2).unwrap();
+            let d = f64::from(d);
+            let exponential = d.exp();
+            let minus_one = exponential - 1.0;
+            assert!((kl - (minus_one - d)).abs() <= kl * 1e-14);
+        }
+        for d in [-1e-9f32, 1e-9] {
+            let (_, kl) = super::ratio_stats(&[d], 0.2).unwrap();
+            let d = f64::from(d);
+            assert!((kl - d.powi(2) / 2.0).abs() < 2e-28);
+        }
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 100.0, 1000.0] {
+            assert!(matches!(
+                super::ratio_stats(&[invalid], 0.2),
+                Err(super::TrainError::NonFinite(_))
+            ));
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -10,12 +10,12 @@
 //!
 //! A corner is drawn when
 //!
-//! 1. it is a corner point of the shown mesh ([`FrameGeometry::corner_points`], within
-//!    [`CORNER_MATCH_FRACTION`] of the bounding radius): a corner that a concave tool removed
-//!    from the stone is not offered,
-//! 2. it projects in front of the camera, and
-//! 3. it is not hidden: the pick buffer holds a facet of one of the corner's tiers within
-//!    [`VISIBLE_RADIUS_PX`] of its pixel.
+//! 1. it has a unique nearest corner of the shown mesh ([`FrameGeometry::corner_points`], within
+//!    [`CORNER_MATCH_FRACTION`] of the bounding radius),
+//! 2. it projects into the frame in front of the camera, and
+//! 3. the pick buffer shows a facet incident on that mesh corner ([`FrameGeometry::corner_facets`])
+//!    within [`VISIBLE_RADIUS_PX`] of the projection. Only facets owned by one of the corner's
+//!    visible tiers count. These ids also supply the outline of a lit ring ([`PickRing::facets`]).
 //!
 //! # Order
 //!
@@ -28,7 +28,7 @@ use super::{
     projection::{ScreenPoint, ScreenSize, project},
     target::camera_for_pose,
 };
-use glam::Vec3;
+use glam::{DVec3, UVec2, Vec2, Vec3};
 use pleochroma_cut_core::{MeetPickBlock, PickCorner, TierMeetPick};
 use pleochroma_solid::preview::{FrameGeometry, PickBuffer};
 use std::cmp::Ordering;
@@ -51,7 +51,7 @@ pub enum PickRingKind {
     Valid,
     /// A corner where a tier has no name, so the names rule cannot say it. Shown, not pickable.
     Unnamed,
-    /// The corner the tier is already cut to.
+    /// The corner the tier is already cut to. Accepting it exits without a cut.
     Current,
 }
 
@@ -80,17 +80,20 @@ pub struct PickRing {
     pub kind: PickRingKind,
     /// The tiers whose facets meet at the corner, in cutting order.
     pub tiers: Vec<usize>,
-    /// The names of `tiers` (an unnamed tier reads `tier N`).
+    /// Name column text in cutting order, including display codes for blank or legacy names.
     pub names: Vec<String>,
     /// The tier without a name at this corner, if any.
     pub unnamed_tier: Option<usize>,
+    /// Visible facet ids incident on this corner and owned by its tiers, each once in the
+    /// pick buffer's scan order. Outlined while the ring is lit.
+    pub facets: Vec<u32>,
 }
 
 impl PickRing {
     /// Whether clicking or accepting this ring cuts the tier to it.
     #[must_use]
     pub const fn pickable(&self) -> bool {
-        !matches!(self.kind, PickRingKind::Unnamed)
+        matches!(self.kind, PickRingKind::Valid)
     }
 
     /// The corner's tier names joined for a plate: `P1 · P2 · G1`.
@@ -100,80 +103,94 @@ impl PickRing {
     }
 }
 
-/// The name of tier `index` for text: its name, or `tier N` when it has none or `tier_names`
-/// does not reach it.
-#[must_use]
-pub fn tier_name(tier_names: &[String], index: usize) -> String {
-    match tier_names.get(index) {
-        Some(name) if !name.is_empty() => name.clone(),
-        _ => format!("tier {}", index + 1),
+/// An incomplete list of display names can still identify a tier by its table position.
+fn pick_label(shown: &[String], index: usize) -> String {
+    shown
+        .get(index)
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .unwrap_or_else(|| format!("#{}", index.saturating_add(1)))
+}
+
+/// Compare the complete facet triple, including equivalent wheel positions.
+fn is_current(corner: &PickCorner, current: Option<&TierMeetPick>, gear_teeth: u32) -> bool {
+    current.is_some_and(|stored| stored.same_corner(&corner.pick, gear_teeth))
+}
+
+/// Match before looking for visible facets. A farther corner inside the tolerance cannot
+/// lend its facets to the nearest one, even when the nearest one has no incidence data.
+fn incident_facets(frame: &FrameGeometry, point: DVec3) -> Option<&[u32]> {
+    let tolerance = CORNER_MATCH_FRACTION * frame.bounding_radius;
+    let mut best = f64::INFINITY;
+    let mut nearest = None;
+    for (i, vertex) in frame.corner_points.iter().enumerate() {
+        let distance = vertex.as_dvec3().distance_squared(point);
+        if !distance.is_finite() || distance > tolerance * tolerance {
+            continue;
+        }
+        match distance.total_cmp(&best) {
+            Ordering::Less => {
+                best = distance;
+                nearest = Some(i);
+            }
+            Ordering::Equal => nearest = None,
+            Ordering::Greater => {}
+        }
     }
+    let ids = frame.corner_facets.get(nearest?)?;
+    // Each id must name a ring in this mesh. Its centroid alone cannot prove incidence.
+    if ids.is_empty()
+        || ids
+            .iter()
+            .any(|&id| !matches!(frame.facet_centroids.get(id as usize), Some(Some(_))))
+    {
+        return None;
+    }
+    Some(ids)
 }
 
-/// Whether `current` is the corner `corner` offers: every facet of the stored pick is one of
-/// the corner's three, whatever their order.
-fn is_current(corner: &PickCorner, current: Option<&TierMeetPick>) -> bool {
-    current.is_some_and(|stored| {
-        stored.facets.iter().all(|facet| {
-            corner
-                .pick
-                .facets
-                .iter()
-                .any(|offered| offered.tier == facet.tier && offered.index == facet.index)
-        })
-    })
-}
-
-/// Whether the pick buffer holds a facet of `tiers` within [`VISIBLE_RADIUS_PX`] of `at`.
-fn is_visible(
+/// Scan the pixel centres within [`VISIBLE_RADIUS_PX`] of the unrounded projection in row order.
+fn facets_at(
     pick: &PickBuffer,
     at: ScreenPoint,
-    tiers: &[usize],
-    tier_of: &impl Fn(u32) -> Option<usize>,
-) -> bool {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a pixel coordinate of a frame that fits in memory is far below i32::MAX"
-    )]
-    let (cx, cy) = (at.x.round() as i32, at.y.round() as i32);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the window radius is a small whole number of pixels"
-    )]
-    let reach = VISIBLE_RADIUS_PX.ceil() as i32;
-    let limit = VISIBLE_RADIUS_PX * VISIBLE_RADIUS_PX;
-    for dy in -reach..=reach {
-        for dx in -reach..=reach {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "the offsets are within a few pixels"
-            )]
-            let dist2 = (dx * dx + dy * dy) as f32;
-            if dist2 > limit {
-                continue;
-            }
-            let (Ok(x), Ok(y)) = (u32::try_from(cx + dx), u32::try_from(cy + dy)) else {
-                continue;
-            };
-            if let Some(facet) = pick.facet_at(x, y)
-                && tier_of(facet).is_some_and(|tier| tiers.contains(&tier))
+    incident: &[u32],
+    belongs: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    let centre = Vec2::new(at.x, at.y);
+    let radius = Vec2::splat(VISIBLE_RADIUS_PX);
+    let min = (centre - radius).ceil().as_uvec2();
+    let max = (centre + radius).floor().as_uvec2();
+    let mut ids = Vec::new();
+    for y in min.y..=max.y {
+        for x in min.x..=max.x {
+            let pixel = UVec2::new(x, y).as_vec2();
+            if pixel.distance_squared(centre) <= VISIBLE_RADIUS_PX * VISIBLE_RADIUS_PX
+                && let Some(facet) = pick.facet_at(x, y)
+                && incident.contains(&facet)
+                && !ids.contains(&facet)
+                && belongs(facet)
             {
-                return true;
+                ids.push(facet);
             }
         }
     }
-    false
+    ids
 }
 
 /// The rings of `corners` on `frame`, in the stable keyboard order (see the module docs).
 ///
 /// - `pick` is the pick buffer of the frame; a corner it does not show is dropped.
-/// - `tier_names[i]` is the name of tier `i` (empty for none).
+/// - `tier_names` is [`crate::shown_tier_names`], indexed by flat tier position.
 /// - `tier_of` maps a facet id of the frame to its flat tier (`FacetMap::tier_of`).
 /// - `current` is the pick the tier being edited already has; its corner gets
-///   [`PickRingKind::Current`].
+///   [`PickRingKind::Current`] even when a name has since been lost.
+/// - `gear_teeth` is the schedule's absolute wheel size.
 ///
-/// A corner whose tier has no name gets [`PickRingKind::Unnamed`] and is not pickable.
+/// The caller must take `frame`, `pick` and `tier_of` from the same draw. [`PickBuffer`] carries
+/// dimensions but no frame identity, so a stale buffer of the same size cannot be detected here.
+/// Missing or ambiguous corner incidence leaves the corner unavailable.
+/// Only [`PickCorner::unnamed_tier`] decides whether a tier lacks a stored name. A display
+/// code never makes such a corner pickable.
 #[must_use]
 pub fn pick_rings(
     corners: &[PickCorner],
@@ -182,34 +199,52 @@ pub fn pick_rings(
     tier_names: &[String],
     tier_of: impl Fn(u32) -> Option<usize>,
     current: Option<&TierMeetPick>,
+    gear_teeth: u32,
 ) -> Vec<PickRing> {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "frame sizes are far below the f32 integer limit"
-    )]
-    let size = ScreenSize::new(frame.size.0 as f32, frame.size.1 as f32);
-    let camera = camera_for_pose(frame.camera);
-    let corner_tol = CORNER_MATCH_FRACTION * frame.bounding_radius;
+    let extent = UVec2::new(frame.size.0, frame.size.1).as_vec2();
+    let size = ScreenSize::new(extent.x, extent.y);
+    if !size.is_valid()
+        || frame.size != (pick.width(), pick.height())
+        || frame.diagram.is_some()
+        || !frame.bounding_radius.is_finite()
+        || frame.bounding_radius <= 0.0
+        || frame.corner_points.len() != frame.corner_facets.len()
+    {
+        return Vec::new();
+    }
+    // A frame whose pose makes no camera shows no corners to pick.
+    let Some(camera) = camera_for_pose(frame.camera) else {
+        return Vec::new();
+    };
+    let visible_owner = |facet| {
+        let tier = tier_of(facet)?;
+        if let Some(visible) = &frame.visible_tiers
+            && !visible.get(tier).copied().unwrap_or(false)
+        {
+            return None;
+        }
+        Some(tier)
+    };
     let mut rings: Vec<PickRing> = corners
         .iter()
         .enumerate()
         .filter_map(|(corner, c)| {
-            let point: Vec3 = c.point.as_vec3();
-            let on_mesh = frame
-                .corner_points
-                .iter()
-                .any(|p| f64::from(p.distance(point)) <= corner_tol);
-            if !on_mesh {
-                return None;
-            }
+            let incident = incident_facets(frame, c.point)?;
+            let point = c.point.as_vec3();
             let at = project(&camera, point, size)?;
-            if !is_visible(pick, at, &c.tiers, &tier_of) {
+            if !(0.0..size.width).contains(&at.x) || !(0.0..size.height).contains(&at.y) {
                 return None;
             }
-            let kind = if c.unnamed_tier.is_some() {
-                PickRingKind::Unnamed
-            } else if is_current(c, current) {
+            let facets = facets_at(pick, at, incident, |id| {
+                visible_owner(id).is_some_and(|tier| c.tiers.contains(&tier))
+            });
+            if facets.is_empty() {
+                return None;
+            }
+            let kind = if is_current(c, current, gear_teeth) {
                 PickRingKind::Current
+            } else if c.unnamed_tier.is_some() {
+                PickRingKind::Unnamed
             } else {
                 PickRingKind::Valid
             };
@@ -219,8 +254,9 @@ pub fn pick_rings(
                 depth: (point - camera.origin).dot(camera.forward),
                 kind,
                 tiers: c.tiers.clone(),
-                names: c.tiers.iter().map(|&t| tier_name(tier_names, t)).collect(),
+                names: c.tiers.iter().map(|&t| pick_label(tier_names, t)).collect(),
                 unnamed_tier: c.unnamed_tier,
+                facets,
             })
         })
         .collect();
@@ -289,14 +325,6 @@ pub fn join_names(names: &[String]) -> String {
     }
 }
 
-/// `tier N` with its first letter capitalized, for the start of a sentence.
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 /// The hint strip while armed and a ring is on screen.
 #[must_use]
 pub fn hint_armed(tier: &str) -> String {
@@ -316,20 +344,25 @@ pub fn hint_none_visible(tier: &str) -> String {
 /// corner cannot be picked.
 #[must_use]
 pub fn hint_ring(ring: &PickRing, tier: &str, tier_names: &[String]) -> String {
-    ring.unnamed_tier.map_or_else(
-        || {
-            format!(
-                "Corner of {}. Click to cut {tier} to it.",
-                join_names(&ring.names)
-            )
-        },
-        |unnamed| {
-            format!(
-                "{} has no name. Name it to pick this corner.",
-                capitalized(&tier_name(tier_names, unnamed))
-            )
-        },
-    )
+    match ring.kind {
+        PickRingKind::Valid => format!(
+            "Corner of {}. Click to cut {tier} to it.",
+            join_names(&ring.names)
+        ),
+        PickRingKind::Current => format!(
+            "{tier} already meets the corner of {}. Esc leaves pick mode.",
+            join_names(&ring.names)
+        ),
+        PickRingKind::Unnamed => ring.unnamed_tier.map_or_else(
+            || plate_detail(ring, tier),
+            |unnamed| {
+                format!(
+                    "{} has no name. Name it to pick this corner.",
+                    pick_label(tier_names, unnamed)
+                )
+            },
+        ),
+    }
 }
 
 /// The second line of the plate over a lit ring (the first is [`PickRing::plate_title`]).

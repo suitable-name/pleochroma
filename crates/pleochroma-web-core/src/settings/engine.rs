@@ -12,7 +12,7 @@ impl RenderSettings {
             engine: RenderEngine::from_index(u8::try_from(self.engine).unwrap_or(0)),
             ray: RayOptions {
                 aa_taps: u8::try_from(self.ray_taps.clamp(1, 16)).unwrap_or(8),
-                fire: self.ray_fire,
+                fire: self.light.ray_fire,
             }
             .sanitized(),
         }

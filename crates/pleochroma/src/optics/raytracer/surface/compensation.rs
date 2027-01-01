@@ -10,7 +10,8 @@
 //! stone). Anisotropic lobes use their geometric-mean width.
 //!
 //! The table is a deterministic stratified quadrature over the visible-normal sampling square,
-//! built lazily on first use. The GPU reads the same values from the `dist_func` buffer (see
+//! built once per process, by [`prepare_table`] in the setup of a CPU frame that can take the
+//! ground arm (or lazily on first use). The GPU reads the same values from the `dist_func` buffer (see
 //! `renderer::env_map_gpu`).
 
 use std::sync::OnceLock;
@@ -18,9 +19,11 @@ use std::sync::OnceLock;
 use glam::Vec3;
 
 use super::{
+    EdgeAbrasion,
     ggx::GgxLobe,
     micro::{fresnel_unpolarized, reflect_about, refract_about},
 };
+use crate::optics::raytracer::camera::FacetFinish;
 
 /// The roughness nodes of the table.
 pub const ALPHA_NODES: [f32; 10] = [0.05, 0.1, 0.2, 0.3, 0.4, 0.45, 0.5, 0.6, 0.8, 1.0];
@@ -43,13 +46,10 @@ const QUADRATURE: usize = 40;
 /// The lowest albedo a division is allowed to use, capping the boost at 20x.
 const MIN_ALBEDO: f32 = 0.05;
 
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-)]
 fn node_eta(index: usize) -> f32 {
     let t = index as f32 / (ETA_NODES - 1) as f32;
-    ETA_MAX.powf(2.0 * t - 1.0)
+    let doubled = 2.0 * t;
+    ETA_MAX.powf(doubled - 1.0)
 }
 
 fn node_angle_rad(index: usize) -> f32 {
@@ -106,8 +106,61 @@ pub fn table_values() -> &'static [f32] {
     table()
 }
 
+/// The table, built by the first caller of [`table_values`], [`prepare_table`] or
+/// [`ground_albedo`].
+static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+
+/// Builds the table now if it is not built yet.
+///
+/// The build is about 4.35 million visible-normal samples, and every thread that needs the
+/// table while it is built waits for it. A CPU frame calls this once in its setup, before the
+/// first sample, when [`scene_needs_table`] says a facet can take the ground arm, so the cost is
+/// paid there and not inside the first ground bounce of whichever pixel gets there first. The GPU
+/// path builds it in `env_map_gpu` through [`table_values`].
+pub fn prepare_table() {
+    #[cfg(test)]
+    PREPARE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    table();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`prepare_table`] ran on this thread: a frame-level test reads it to see
+    /// that a frame's setup asked for the table before its first sample, whatever the
+    /// process-wide table already held.
+    pub(crate) static PREPARE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `true` once the table is built.
+#[must_use]
+pub fn table_is_built() -> bool {
+    TABLE.get().is_some()
+}
+
+/// `true` when a frame can take the ground arm, the only reader of the table.
+///
+/// That is a frosted finish in the merged facet finishes (a ground word is merged in as frosted)
+/// or a ground band in the abraded-edge setting.
+#[must_use]
+pub fn scene_needs_table(finishes: &[FacetFinish], edge: &EdgeAbrasion) -> bool {
+    edge.ground_active() || finishes.contains(&FacetFinish::Frosted)
+}
+
+/// [`prepare_table`] when [`scene_needs_table`] holds for the frame; nothing otherwise.
+pub fn prepare_table_for_scene(finishes: &[FacetFinish], edge: &EdgeAbrasion) {
+    if scene_needs_table(finishes, edge) {
+        prepare_table();
+    }
+}
+
+/// Prepare the ground compensation table from the frame's resolved policy.
+pub(crate) fn prepare_table_for_policy(surface: &super::PreparedSurface<'_, '_>) {
+    if surface.needs_ground_arm() {
+        prepare_table();
+    }
+}
+
 fn table() -> &'static [f32] {
-    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut values = Vec::with_capacity(ALPHA_NODES.len() * ANGLE_NODES * ETA_NODES);
         for alpha in ALPHA_NODES {
@@ -142,16 +195,6 @@ fn bracket(nodes: &[f32], x: f32) -> (usize, f32) {
 /// The inputs are roughness `alpha`, incidence cosine `cos_i` and index ratio
 /// `eta_rel = n2 / n1`. Never below [`MIN_ALBEDO`], so dividing by it stays bounded.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    clippy::manual_midpoint,
-    reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-)]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the node coordinates are clamped to the table before they are floored"
-)]
 pub fn ground_albedo(alpha: f32, cos_i: f32, eta_rel: f32) -> f32 {
     let values = table();
     let (a0, ta) = bracket(&ALPHA_NODES, alpha);
@@ -159,18 +202,23 @@ pub fn ground_albedo(alpha: f32, cos_i: f32, eta_rel: f32) -> f32 {
     let angle =
         cos_i.clamp(0.0, 1.0).acos().to_degrees() / MAX_ANGLE_DEG * (ANGLE_NODES - 1) as f32;
     let angle = angle.clamp(0.0, (ANGLE_NODES - 1) as f32);
-    let c0 = (angle.floor() as usize).min(ANGLE_NODES - 2);
+    // The node coordinates are clamped to the table before they are floored.
+    let c0 = crate::cast::f32_to_usize(angle.floor()).min(ANGLE_NODES - 2);
     let tc = angle - c0 as f32;
-    let eta = (eta_rel.max(1e-3).ln() / ETA_MAX.ln() + 1.0) * 0.5 * (ETA_NODES - 1) as f32;
+    let ln_eta = eta_rel.max(1e-3).ln();
+    let ln_max = ETA_MAX.ln();
+    let log_ratio = ln_eta / ln_max + 1.0;
+    let eta = log_ratio * 0.5 * (ETA_NODES - 1) as f32;
     let eta = eta.clamp(0.0, (ETA_NODES - 1) as f32);
-    let e0 = (eta.floor() as usize).min(ETA_NODES - 2);
+    let e0 = crate::cast::f32_to_usize(eta.floor()).min(ETA_NODES - 2);
     let te = eta - e0 as f32;
     let at = |ai: usize, ci: usize, ei: usize| values[(ai * ANGLE_NODES + ci) * ETA_NODES + ei];
     let mut total = 0.0f32;
     for (da, wa) in [(0, 1.0 - ta), (1, ta)] {
         for (dc, wc) in [(0, 1.0 - tc), (1, tc)] {
             for (de, we) in [(0, 1.0 - te), (1, te)] {
-                total += wa * wc * we * at(a0 + da, c0 + dc, e0 + de);
+                let term = wa * wc * we * at(a0 + da, c0 + dc, e0 + de);
+                total += term;
             }
         }
     }
@@ -196,6 +244,69 @@ mod tests {
     /// The index ratio at the fractional eta node `index`.
     fn eta_at_index(index: f32) -> f32 {
         ETA_MAX.powf(2.0 * index / (ETA_NODES - 1) as f32 - 1.0)
+    }
+
+    /// A frame builds the compensation table in its setup when a facet can take the ground
+    /// arm (a frosted finish, a ground word merged as frosted, or a ground band) and not
+    /// otherwise, and `prepare_table` leaves the table built.
+    #[test]
+    fn the_table_is_prepared_for_a_frame_that_can_take_the_ground_arm() {
+        let none = EdgeAbrasion::NONE;
+        let polished = [FacetFinish::Polished; 4];
+        assert!(!scene_needs_table(&[], &none));
+        assert!(!scene_needs_table(&polished, &none));
+        let mut frosted = polished;
+        frosted[2] = FacetFinish::Frosted;
+        assert!(scene_needs_table(&frosted, &none));
+        let band = EdgeAbrasion {
+            width: 0.01,
+            alpha: 0.3,
+            ..EdgeAbrasion::NONE
+        };
+        assert!(scene_needs_table(&polished, &band));
+        // A boost without a ground band reads no table.
+        let boost = EdgeAbrasion {
+            width: 0.01,
+            halo_rq_nm: 20.0,
+            ..EdgeAbrasion::NONE
+        };
+        assert!(!scene_needs_table(&polished, &boost));
+
+        prepare_table();
+        assert!(table_is_built());
+        assert_eq!(table_values().len(), TABLE_LEN);
+    }
+
+    /// A NaN or infinite roughness reaches the node bracket without panicking (a NaN once
+    /// fell through both guards into `upper - 1` on a zero `upper`), and every non-finite input
+    /// of the lookup returns a finite albedo of at least [`MIN_ALBEDO`].
+    #[test]
+    fn non_finite_inputs_give_a_finite_albedo_above_the_floor() {
+        assert_eq!(bracket(&ALPHA_NODES, f32::NAN), (0, 0.0));
+        assert_eq!(bracket(&ALPHA_NODES, f32::NEG_INFINITY), (0, 0.0));
+        assert_eq!(
+            bracket(&ALPHA_NODES, f32::INFINITY),
+            (ALPHA_NODES.len() - 2, 1.0)
+        );
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for &alpha in &bad {
+            for &cos_i in &bad {
+                for &eta in &bad {
+                    for (a, c, e) in [
+                        (alpha, 0.5, 1.5),
+                        (0.3, cos_i, 1.5),
+                        (0.3, 0.5, eta),
+                        (alpha, cos_i, eta),
+                    ] {
+                        let got = ground_albedo(a, c, e);
+                        assert!(
+                            got.is_finite() && got >= MIN_ALBEDO,
+                            "({a}, {c}, {e}) gave {got}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Between nodes the albedo is the trilinear interpolation of the eight surrounding table

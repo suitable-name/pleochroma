@@ -7,7 +7,7 @@ use crate::{
     AppWindow, SolidModel,
     app::state::{SolveState, WebApp},
 };
-use pleochroma_solid::preview::RenderedFrame;
+use pleochroma_solid::preview::{RenderedFrame, ViewMode};
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 use std::time::Duration;
 
@@ -22,23 +22,28 @@ fn image_from_rgba(rgba: &[u8], width: u32, height: u32) -> Image {
 }
 
 /// Keeps `frame`'s pick buffers and tables in `views` and shows its image and
-/// status in the view `view_mode` names (0 Solid, 3 Diagram).
-pub fn show_frame(ui: &AppWindow, views: &mut ViewsState, frame: RenderedFrame, view_mode: u8) {
+/// status in the view `view_mode` names (Solid or Diagram).
+pub fn show_frame(
+    ui: &AppWindow,
+    views: &mut ViewsState,
+    frame: RenderedFrame,
+    view_mode: ViewMode,
+) {
     let model = ui.global::<SolidModel>();
-    views.pick = Some(frame.pick);
-    views.hover_text = frame.hover_text;
-    views.facet_tier = frame.facet_tier;
+    views.keep_pick(frame.pick);
+    views.tables = frame.tables;
     views.bounding_radius = frame.mesh_bounding_radius;
     views.geometry = frame.geometry;
     views.frame_generation = frame.generation;
-    if view_mode == 3 {
-        views.diagram = frame.diagram;
+    views.held_over = frame.held_over;
+    if view_mode.is_diagram() {
+        views.keep_diagram(frame.diagram);
         match &views.diagram {
             Some(diagram) => {
                 model.set_diagram_frame(image_from_rgba(
-                    &diagram.color,
-                    diagram.width,
-                    diagram.height,
+                    diagram.color(),
+                    diagram.width(),
+                    diagram.height(),
                 ));
                 model.set_has_diagram(true);
             }
@@ -49,15 +54,17 @@ pub fn show_frame(ui: &AppWindow, views: &mut ViewsState, frame: RenderedFrame, 
         model.set_frame(image_from_rgba(views.pipeline.solid_rgba(), width, height));
         model.set_has_solid(frame.has_solid);
     }
+    super::input::refresh_readouts(ui, views);
+    // The status is the frame's own: a held-over stone says why it is held over (the
+    // toolbar shows it as it is).
     model.set_status(frame.status.into());
-    model.set_stale(frame.stale);
 }
 
 /// The status while the views wait for a solve they cannot run here (the last
 /// frame stays on screen): the solver's message if the solve failed, otherwise a
 /// "solving" note.
 pub fn show_waiting(ui: &AppWindow, app: &WebApp, generation: u64) {
-    let text = match &app.solve {
+    let text = match app.drawn_solve() {
         SolveState::Failed {
             generation: failed,
             message,
@@ -66,7 +73,6 @@ pub fn show_waiting(ui: &AppWindow, app: &WebApp, generation: u64) {
     };
     let model = ui.global::<SolidModel>();
     model.set_status(text.into());
-    model.set_stale(false);
 }
 
 /// The "12.3 ms" readout: the last update's plan + raster time on the main thread.

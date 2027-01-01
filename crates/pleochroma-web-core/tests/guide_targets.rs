@@ -1,7 +1,7 @@
 //! Guards the on-screen hooks of the lessons the browser offers (`GuideCatalog::web_guides`):
 //!
 //! - every UI event a lesson waits for is raised somewhere in `apps/pleochroma-web/src`: a Rust
-//!   call (`guide::raise` or `guide::notify` with the constant, or the quoted name) or a Slint
+//!   call (`guide::raise`, `guide::raise_for` or `guide::notify` with the constant, or the quoted name) or a Slint
 //!   call of `GuideModel.event("name")`. An event nobody raises is a step that never completes;
 //! - every highlight target a lesson names is drawn by some `.slint` file under
 //!   `apps/pleochroma-web/ui` (a component that compares `GuideModel.highlight-target` with it),
@@ -11,20 +11,24 @@
 //! The runner's own files (`src/editor/guide.rs` and `src/editor/guide/`) are not raise sites:
 //! they mention event names to judge steps, not because a user acted.
 //!
-//! It only reads the sources as text, like `apps/pleochroma-cut/tests/guide_highlights.rs`.
+//! It only reads the sources as text, like `apps/pleochroma-cut/tests/rules/guide_hooks.rs`.
 //! Each failure message lists every missing event or target with the first lesson that needs it.
 //!
-//! The sources are found next to this crate (`../../apps/pleochroma-web`); a copy of the crate
-//! without them (a packaged crate) skips the checks.
+//! The sources are read through `common`: they are found next to this crate
+//! (`../../apps/pleochroma-web`), and a copy of the crate without them (a packaged crate)
+//! skips the checks.
 
 use pleochroma_editor::guide::{
-    GuideCatalog, HIGHLIGHT_TARGETS, TIERS_MULTI_SELECTED, WEB_ONLY_TARGETS, WEB_TEXT_ONLY_TARGETS,
-    WebFeatures, viewing_events::TIER_SELECTED,
+    Group, GuideCatalog, HIGHLIGHT_TARGETS, TIERS_MULTI_SELECTED, WEB_ONLY_TARGETS,
+    WEB_TEXT_ONLY_TARGETS, WebLibrary, solving_events::OPTIMIZE_FINISHED,
+    viewing_events::TIER_SELECTED,
 };
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+mod common;
+mod user_guide;
+
+use common::{sources, web_app};
+use std::{fs, path::Path};
+use user_guide::read_source;
 
 /// Names (events or targets), each with the first offered lesson that needs it.
 type Needs = Vec<(String, String)>;
@@ -33,49 +37,7 @@ type Needs = Vec<(String, String)>;
 type Files = [(String, String)];
 
 /// Calls that hand an event name to the lesson runner, as the Rust sources spell them.
-const RAISE_CALLS: &[&str] = &["raise(", "guide::notify(", ".event("];
-
-/// The web app's folder, or `None` when this crate was built without the workspace around it.
-fn web_app() -> Option<PathBuf> {
-    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/pleochroma-web");
-    app.join("src").is_dir().then_some(app)
-}
-
-/// Every file under `dir` with the extension `extension`, appended to `found`.
-fn collect(dir: &Path, extension: &str, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect(&path, extension, found);
-        } else if path.extension().is_some_and(|ext| ext == extension) {
-            found.push(path);
-        }
-    }
-}
-
-/// The text of every file with `extension` under `folder` of the web app, with its path
-/// relative to the app and `/` as the separator.
-fn sources(app: &Path, folder: &str, extension: &str) -> Vec<(String, String)> {
-    let mut paths = Vec::new();
-    collect(&app.join(folder), extension, &mut paths);
-    assert!(!paths.is_empty(), "no .{extension} files under {folder}/");
-    paths
-        .iter()
-        .map(|path| {
-            let text = fs::read_to_string(path)
-                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-            let relative = path
-                .strip_prefix(app)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            (relative, text)
-        })
-        .collect()
-}
+const RAISE_CALLS: &[&str] = &["raise(", "raise_for(", "guide::notify(", ".event("];
 
 /// Whether `word` occurs in `text` as a whole identifier (no letter, digit or `_` next to it).
 fn contains_word(text: &str, word: &str) -> bool {
@@ -99,21 +61,35 @@ fn is_runner_file(relative: &str) -> bool {
 /// names no event itself.
 const CORE_EVENT_MODULES: &[&str] = &["guide_events"];
 
-/// The code of the `CORE_EVENT_MODULES` files of this crate (their `#[cfg(test)]` part cut off),
-/// as `(path relative to the crate, text)`.
+/// The editor crate's modules that decide which events a change raises beside the web-core
+/// ones: the page calls `stone_look::look_events` and raises its answers with the same
+/// `raise(ctx, name)` loop.
+const EDITOR_EVENT_MODULES: &[&str] = &["../pleochroma-editor/src/stone_look.rs"];
+
+/// The code of the `CORE_EVENT_MODULES` files of this crate and the `EDITOR_EVENT_MODULES`
+/// files of the editor crate (their `#[cfg(test)]` part cut off), as `(path, text)`.
 fn core_event_modules() -> Vec<(String, String)> {
-    sources(Path::new(env!("CARGO_MANIFEST_DIR")), "src", "rs")
-        .into_iter()
-        .filter(|(path, _)| {
-            CORE_EVENT_MODULES
-                .iter()
-                .any(|module| *path == format!("src/{module}.rs"))
-        })
-        .map(|(path, text)| {
-            let code = text.split("#[cfg(test)]").next().unwrap_or_default();
-            (path, code.to_owned())
-        })
-        .collect()
+    let mut modules: Vec<(String, String)> =
+        sources(Path::new(env!("CARGO_MANIFEST_DIR")), "src", "rs")
+            .into_iter()
+            .filter(|(path, _)| {
+                CORE_EVENT_MODULES
+                    .iter()
+                    .any(|module| *path == format!("src/{module}.rs"))
+            })
+            .map(|(path, text)| {
+                let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+                (path, code.to_owned())
+            })
+            .collect();
+    for path in EDITOR_EVENT_MODULES {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        let text = fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", file.display()));
+        let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+        modules.push(((*path).to_owned(), code.to_owned()));
+    }
+    modules
 }
 
 /// Whether the Rust source `text` makes a raising call.
@@ -121,10 +97,42 @@ fn makes_raising_call(text: &str) -> bool {
     RAISE_CALLS.iter().any(|call| text.contains(call))
 }
 
+/// Whether `name` is the Optimize run's event and a page file outside the runner takes it from
+/// `solving_events::optimize_run_event` and raises what that returns.
+fn run_event_raised(name: &str, rust: &Files) -> bool {
+    name == OPTIMIZE_FINISHED
+        && rust.iter().any(|(path, text)| {
+            !is_runner_file(path)
+                && text.contains("= optimize_run_event(")
+                && text.contains("raise(ctx, event)")
+        })
+}
+
+/// The Optimize run's event counts where the producer's answer is raised, and nowhere else.
+#[test]
+fn the_optimize_event_counts_only_where_its_answer_is_raised() {
+    let file = |path: &str, text: &str| vec![(path.to_owned(), text.to_owned())];
+    let raised = "if let Some(event) = optimize_run_event(can) { guide::raise(ctx, event); }";
+    let dropped = "let event = optimize_run_event(can);";
+    let optimize = "src/editor/optimize/mod.rs";
+    assert!(run_event_raised(OPTIMIZE_FINISHED, &file(optimize, raised)));
+    assert!(!run_event_raised(TIER_SELECTED, &file(optimize, raised)));
+    assert!(!run_event_raised(
+        OPTIMIZE_FINISHED,
+        &file(optimize, dropped)
+    ));
+    assert!(!run_event_raised(
+        OPTIMIZE_FINISHED,
+        &file("src/editor/guide.rs", raised)
+    ));
+}
+
 /// Whether `name` is raised: some Rust file outside the runner names it (its constant in
 /// `UPPER_SNAKE_CASE` or the quoted name) and makes a raising call, or a Slint file calls
 /// `.event("name")`, or a web-core event module (`core`) names it and a page file outside the
-/// runner both uses a function of that module whose body names it and makes a raising call.
+/// runner both uses a function of that module whose body names it and makes a raising call, or
+/// a page file calls a preset event producer and makes a raising call (`axis_card`), or it
+/// raises the answer of the Optimize run's event producer.
 fn is_raised(name: &str, rust: &Files, slint: &Files, core: &Files) -> bool {
     let constant = name.to_ascii_uppercase();
     let quoted = format!("\"{name}\"");
@@ -148,7 +156,11 @@ fn is_raised(name: &str, rust: &Files, slint: &Files, core: &Files) -> bool {
                 })
             })
     });
-    in_rust || through_core || slint.iter().any(|(_, text)| text.contains(&slint_call))
+    in_rust
+        || through_core
+        || axis_card::produced_event_raised(name, rust)
+        || run_event_raised(name, rust)
+        || slint.iter().any(|(_, text)| text.contains(&slint_call))
 }
 
 /// Whether some component compares the open step's highlight target with `target`.
@@ -160,12 +172,56 @@ fn is_drawn(target: &str, slint: &Files) -> bool {
         .any(|(_, text)| text.contains(&kebab) || text.contains(&snake))
 }
 
+/// The control groups the web UI locks around the control it outlines for `target`.
+///
+/// Every Slint line that compares `GuideModel.highlight-target == "<target>"` is read with the
+/// three lines above and below it; each `GuideModel.allows-<name>()` found there names a group
+/// the outlined control is locked by.
+fn lock_groups_of(target: &str, slint: &Files) -> Vec<Group> {
+    let needle = format!("highlight-target == \"{target}\"");
+    let mut groups: Vec<Group> = Vec::new();
+    for (_, text) in slint {
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            if !line.contains(&needle) {
+                continue;
+            }
+            let from = at.saturating_sub(3);
+            let to = (at + 4).min(lines.len());
+            for near in &lines[from..to] {
+                let mut rest = *near;
+                while let Some(found) = rest.find("GuideModel.allows-") {
+                    rest = &rest[found + "GuideModel.allows-".len()..];
+                    let name = rest.split('(').next().unwrap_or_default();
+                    let group = match name {
+                        "new-design" => Group::NewDesign,
+                        "tier-form" => Group::TierForm,
+                        "tier-table" => Group::TierTable,
+                        "design-settings" => Group::DesignSettings,
+                        "solve" => Group::Solve,
+                        "preform-tab" => Group::PreformTab,
+                        "advanced" => Group::Advanced,
+                        "file-ops" => Group::FileOps,
+                        "history" => Group::History,
+                        "view-tabs" => Group::ViewTabs,
+                        _ => continue,
+                    };
+                    if !groups.contains(&group) {
+                        groups.push(group);
+                    }
+                }
+            }
+        }
+    }
+    groups
+}
+
 /// Every event the goals of the offered lessons wait for, and every target they outline, each
 /// with the first lesson that needs it.
 fn offered_hooks() -> (Needs, Needs) {
     let mut events = Needs::new();
     let mut targets = Needs::new();
-    for guide in GuideCatalog::new().web_guides(WebFeatures::ALL) {
+    for guide in GuideCatalog::new().web_guides(WebLibrary::Available) {
         for step in &guide.steps {
             for name in step.goal.events() {
                 if !events.iter().any(|(seen, _)| seen == name) {
@@ -191,8 +247,8 @@ fn every_event_of_an_offered_lesson_is_raised_by_the_browser() {
     let core = core_event_modules();
     assert_eq!(
         core.len(),
-        CORE_EVENT_MODULES.len(),
-        "a web-core event module is missing from src/"
+        CORE_EVENT_MODULES.len() + EDITOR_EVENT_MODULES.len(),
+        "an event module is missing"
     );
     let (events, _) = offered_hooks();
     assert!(
@@ -248,10 +304,6 @@ fn every_target_of_an_offered_lesson_is_one_the_catalogue_knows() {
                 || WEB_ONLY_TARGETS.contains(&target.as_str()),
             "{lesson} outlines {target}, which is neither a catalog target nor a web-only one"
         );
-        assert_ne!(
-            target, "stone_tab",
-            "{lesson} still outlines the desktop's Stone tab: the web view aliases it to design_settings"
-        );
     }
 }
 
@@ -263,6 +315,79 @@ fn a_text_only_target_is_one_the_catalogue_knows() {
             "{target} is a text-only web target but not a catalog target"
         );
     }
+}
+
+/// A step may outline only a control the lesson leaves usable: a lock group on the outlined
+/// control is in the step's allow list, or the learner is told to use a locked control.
+#[test]
+fn an_offered_step_leaves_the_control_it_outlines_usable() {
+    let Some(app) = web_app() else {
+        return;
+    };
+    let slint = sources(&app, "ui", "slint");
+    for guide in GuideCatalog::new().web_guides(WebLibrary::Available) {
+        for step in &guide.steps {
+            let target = step.highlight_target.as_str();
+            if target.is_empty() || WEB_TEXT_ONLY_TARGETS.contains(&target) {
+                continue;
+            }
+            for group in lock_groups_of(target, &slint) {
+                assert!(
+                    step.allow.contains(&group),
+                    "{} / {:?} outlines {target}, whose control the lesson locks by {group:?}",
+                    guide.id,
+                    step.title
+                );
+            }
+        }
+    }
+}
+
+/// The text of `source` from the first `from` up to the next `to`.
+fn block_between<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
+    let start = source.find(from).unwrap_or_else(|| panic!("no {from:?}"));
+    let rest = &source[start..];
+    let end = rest
+        .find(to)
+        .unwrap_or_else(|| panic!("no {to:?} after {from:?}"));
+    &rest[..end]
+}
+
+/// No view tab of the browser reads a lesson's lock. Fails when a step's lock group
+/// reaches Render, Solid or Diagram, the pill they share or Alt+1/2/3.
+#[test]
+fn no_view_tab_of_the_browser_is_locked_by_a_lesson() {
+    let Some(app) = web_app() else {
+        return;
+    };
+    let slint = sources(&app, "ui", "slint");
+    let rust = sources(&app, "src", "rs");
+    for target in ["view_modes", "live_render_tab"] {
+        assert_eq!(
+            lock_groups_of(target, &slint),
+            [] as [Group; 0],
+            "{target}: a view tab is locked"
+        );
+    }
+    for (path, text) in slint.iter().chain(&rust) {
+        assert!(
+            !text.contains("allows-view-tabs") && !text.contains("allows_view_tabs"),
+            "{path} reads a view tab lock"
+        );
+    }
+    let header = read_source(&app, "ui/components/header.slint");
+    let pill = block_between(&header, "component TabPill", "component LightingCombo");
+    let tabs = block_between(&header, "component ViewTabs", "// The Cutting Mode entry");
+    for lock in ["GuideModel.allows-", "enabled", "locked"] {
+        assert!(!pill.contains(lock), "the view tab pill reads {lock:?}");
+        assert!(!tabs.contains(lock), "a view tab reads {lock:?}");
+    }
+    let window = read_source(&app, "ui/app.slint");
+    let keys = block_between(&window, "// Alt+1/2/3", "return accept;");
+    assert!(
+        !keys.contains("GuideModel"),
+        "Alt+1/2/3 asks a lesson: {keys}"
+    );
 }
 
 #[test]
@@ -329,6 +454,11 @@ fn the_helpers_find_what_they_look_for() {
             .to_owned(),
     )];
     assert!(is_raised("tier_selected", &rust, &slint, &[]));
+    let late = vec![(
+        "src/render/add.rs".to_owned(),
+        "guide::raise_for(&ctx, asked, RENDER_JOB_ADDED);".to_owned(),
+    )];
+    assert!(is_raised("render_job_added", &late, &slint, &[]));
     assert!(is_raised("shortcuts_opened", &rust, &slint, &[]));
     assert!(!is_raised("slice_started", &rust, &slint, &[]));
     assert!(!is_raised("library_searched", &rust, &slint, &[]));
@@ -356,4 +486,23 @@ fn the_helpers_find_what_they_look_for() {
     assert!(is_runner_file("src/editor/guide.rs"));
     assert!(is_runner_file("src/editor/guide/judge.rs"));
     assert!(!is_runner_file("src/editor/guided.rs"));
+
+    let locked = vec![(
+        "ui/locked.slint".to_owned(),
+        "locked: !GuideModel.allows-design-settings();\n\
+         highlighted: GuideModel.highlight-target == \"design_settings\";"
+            .to_owned(),
+    )];
+    assert_eq!(
+        lock_groups_of("design_settings", &locked),
+        [Group::DesignSettings]
+    );
 }
+
+mod axis_card;
+mod clarity_card;
+mod pattern_card;
+mod pick_corner;
+mod planner_raises;
+mod stone_effects;
+mod structure_card;

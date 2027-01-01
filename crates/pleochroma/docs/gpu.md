@@ -58,15 +58,18 @@ section means by "uniaxial birefringence runs on both CPU and GPU."
 ## Running the harness
 
 ```
-cargo run --profile probe -p pleochroma --features gpu --example gpu_equivalence_harness
+cargo run --profile probe -p pleochroma --features gpu,gpu-self-test,stone-shadow --example gpu_equivalence_harness
 ```
+
+`stone-shadow` is part of the command: without it the three tray-shadow checks are left out
+and listed as skipped.
 
 Add `-- --json <path> --date <YYYY-MM-DD>` to record the run (see
 [The recorded run](#the-recorded-run)).
 
 Needs a real GPU adapter — this is why it's an example with `required-features =
-["gpu"]`, not a `cargo test` target: `cargo check`/`cargo test` without
-`--features gpu` skip building it entirely. It prints `pleochroma::BUILD_ID` first for
+["gpu", "gpu-self-test"]`, not a `cargo test` target: `cargo check`/`cargo test` without
+`--features gpu-self-test` skip building it entirely. It prints `pleochroma::BUILD_ID` first for
 traceability, and **exits nonzero on any check failure, or if no GPU adapter is
 available at all** (a distinct exit code for "clean skip, nothing was tested" vs.
 an actual divergence — read the printed message rather than just the exit code):
@@ -91,7 +94,11 @@ compared:
   maximum raw ULP (including the exempted ones) and the budget, and aggregates the
   maximum genuine ULP per tier. The budget exists for honesty about what CPU/GPU
   floating point is and isn't guaranteed to do; what a given build actually
-  measures is in the recorded run below, not in this prose.
+  measures is in the recorded run below, not in this prose. The D65 lookup
+  checks both spectral segments, their shared 380 nm endpoint and their outer
+  clamps at zero ULP without an absolute floor. Both shaders read the same
+  table values as Rust and explicitly round both divisions to a single-precision
+  result.
 - **Furnace anchors** — a uniform environment checked against an *analytically
   computable* expected result, not merely CPU-vs-GPU agreement. This is what catches the case
   where CPU and GPU agree with each other but both disagree with the actual physics. There
@@ -119,24 +126,41 @@ facet-index comparison for intersection results, with a documented allowance for
 legitimate edge-grazing rays where two facets are within tolerance of the same
 hit distance).
 
-Checks that build a `GpuFrameRenderer` (exit collection, chunk equivalence, the lighting and
-pipeline checks) run its default staged chunk loop unless `PLEOCHROMA_STAGED=0`; the JSON
-records that variable as `pleochroma_staged_env` (`examples/gpu_equivalence_harness/summary.rs`).
+The chunk-equivalence, lighting and pipeline checks that use `GpuFrameRenderer` run its default
+staged chunk loop unless `PLEOCHROMA_STAGED=0`. The JSON records that variable as
+`pleochroma_staged_env` (`examples/gpu_equivalence_harness/summary.rs`). The exit-estimator checks
+select the megakernel and record the actual route, estimator and class in the dispatch probes.
 The sorted wavefront is opt-in (`PLEOCHROMA_SORTED`), the harness never sets it, and only its
 unit tests cover it.
 
 ## The recorded run
 
 The harness is not a `cargo test` target, so nothing in a default `cargo test` run
-proves the GPU still matches the CPU. The repository therefore keeps one artefact of
-the last harness run, `crates/pleochroma/docs/gpu_harness_last_run.json`, and **the
-owner commits a fresh one with each physics change** (a change to anything under
-`optics/raytracer/`, `renderer/shaders/`, or the color pipeline). Only that file's
-recorded verdict (`passed`) and its `build_id` count as evidence for a build.
+proves the GPU still matches the CPU. A harness run is evidence for a build only through
+`renderer::harness_record::qualifies`: the record must be of the current schema (5), a full run
+that passed and qualified, with no skipped required check and no diagnostic shader build, and its
+`build_id`, `version`, `source_hash`, WGSL unit digests, adapter driver and driver info must equal
+the ones the reader expects. A record of another schema, of an edited source or of another driver
+is refused. The owner commits a fresh record with each physics change (a change to anything under
+`optics/raytracer/`, `renderer/shaders/`, or the color pipeline).
+
+Schema 5 requires matched-draw and paired exit-estimator checks for Diamond and Zircon with both
+Branching and Exit Collection. The matched checks use the same fixed production draws for the
+first batch and for the full frame. Paired checks measure signed GPU minus CPU differences across
+randomly selected production draw blocks. They apply the same XYZ budgets for the whole stone,
+quadrants, the tail and every pixel. The paired intervals use the nominal Student t model across
+eight planned looks. They describe the sampled production draw window. A required failure or an
+inconclusive terminal look prevents qualification. Schema 4 remains readable as historical
+evidence of its original protocol and cannot qualify a build.
+
+The committed file `crates/pleochroma/docs/gpu_harness_last_run.json` is a record of schema 1. It
+carries no source hash, version, unit digests or driver, so it is historical only and counts as no
+evidence; its `blackbody_spectrum` line is an impossible ULP tuple and unverifiable. The next run
+the owner makes replaces it.
 
 ```
-cargo run --profile probe -p pleochroma --features gpu --example gpu_equivalence_harness \
-    -- --json crates/pleochroma/docs/gpu_harness_last_run.json --date 2026-09-30
+cargo run --profile probe -p pleochroma --features gpu,gpu-self-test,stone-shadow --example gpu_equivalence_harness \
+    -- --json crates/pleochroma/docs/gpu_harness_last_run.json --date <YYYY-MM-DD>
 ```
 
 `--date` is required with `--json` and is recorded verbatim (the harness never reads
@@ -145,22 +169,46 @@ is never written when no adapter was found. It contains:
 
 | Key | Content |
 |---|---|
-| `schema`, `date`, `build_id`, `adapter` | format version, the `--date` value, `pleochroma::BUILD_ID` (Rust and WGSL source hash), the adapter's name / device type / backend |
+| `schema`, `date`, `build_id`, `adapter` | format version, the `--date` value, `pleochroma::BUILD_ID` (a hash of the crate version), the adapter's name / device type / backend |
+| `version`, `source_hash`, `shader_unit_digests`, `adapter_driver`, `adapter_driver_info`, `adapter_features`, `enabled_features` | `pleochroma::VERSION`, `pleochroma::SOURCE_HASH` (the content hash of the crate's Rust and WGSL sources, the data files they include and the locked glam version; no doc, run record or file outside the crate), the digest of every WGSL unit, the adapter's driver, driver info and feature names, the cargo features of the harness build |
 | `passed` | the overall verdict (every check group passed) |
 | `groups` | one `{name, passed}` entry per check group (Phase 0/1, Phase 2, uniaxial, biaxial, inclusion scattering, frosted girdle, edge rounding, absorption path scale, lighting models, chunked dispatch, wavefront pipeline, kernel specialisation, HDR NEE) |
 | `tiers` | per ULP family (`tier2_per_function`, `furnace_per_tuple`): number of checks, `max_genuine_ulp`, `max_raw_ulp`, `within_budget` |
 | `ulp_checks` | every ULP comparison: tier, label, comparisons, `max_genuine_ulp`, `max_raw_ulp`, exempted count, budget (`null` when the check reports none), passed |
-| `image_comparisons` | every Tier 3 comparison: label, size, samples per pixel per side, mean z, `\|z\|>3` pixel count and its binomial expectation, max `\|z\|`, largest connected cluster, passed |
+| `image_comparisons` | every Tier 3 comparison: label, size, samples per pixel per side, mean z, `\|z\|>3` pixel count and its binomial expectation, max `\|z\|`, largest connected cluster, the XYZ components that fail, passed |
 
 Bit-exact tiers (Tier 0 determinism, Tier 1 integer and layout checks) appear only as
 pass/fail in `groups`. "Genuine" ULP excludes comparisons the check's absolute-difference
 floor exempts (values that legitimately cross zero); the raw figure includes them.
-Review the `tiers` block, not this prose, to know what the port measures.
+A ULP tuple no accumulator can produce (a raw maximum below the genuine one, unequal maxima with no
+exempted value, more exempted values than comparisons, a pass over its budget, no comparison) fails
+its probe. Review the `tiers` block, not this prose, to know what the port measures.
+
+## Raw frames of the exit estimators
+
+With `PLEOCHROMA_EXIT_SAMPLES` set to a folder (an absolute path), the exit-collection group
+can also capture the legacy comparison inputs for review. These contain the GPU mean, the first
+matched GPU and CPU frames, 32 independently salted CPU reference batches, the stone mask,
+the CPU seed root, `BUILD_ID`, the adapter and the driver
+(`examples/gpu_equivalence_harness/exit_collection_checks/samples.rs`). This command replays
+the legacy gates and prints each verdict beside the historical one:
+
+```text
+PLEOCHROMA_EXIT_SAMPLES=<folder> cargo test -p pleochroma --features gpu,gpu-self-test,stone-shadow --example gpu_equivalence_harness \
+    -- --ignored --nocapture kept_samples_are_evaluated
+```
+
+The same command with `kept_samples_worst_pixels` traces the worst pixel of every probe whose
+per-pixel gate is not a pass, and each pixel definitely over the budget, on the CPU over all
+production draws. It prints both means and the largest single samples and fails when GPU and CPU
+disagree. If they agree at a failed pixel, the original independently sampled comparison may
+reflect sampling variation, such as a rare bright path.
 
 ## Hardware unit tests
 
-A few `#[test]` functions need a real adapter: the seven in
-`renderer/gpu/frame/gpu_hardware_tests.rs`, the merge test in
+A few `#[test]` functions need a real adapter: the thirteen in
+`renderer/gpu/frame/gpu_hardware_tests.rs`, the one in its
+child `renderer/gpu/frame/gpu_hardware_tests/retire.rs` (it builds only with `gpu-self-test`), the merge test in
 `renderer/gpu/merge_tests.rs`, and the ones in `renderer/gpu_backend/tests.rs`. On a
 machine without an adapter they print `skipping <test>: no GPU adapter` and pass. Set
 `PLEOCHROMA_REQUIRE_GPU=1` and a missing adapter fails them instead, which is how a CI
@@ -177,7 +225,8 @@ aborts the test process with the name of the stuck phase when waiting for the tu
 device take over 120 s or one pipeline compilation over 30 minutes (`renderer/gpu/test_support.rs`).
 There `PLEOCHROMA_GPU_TEST_GATE=0` makes the turn a pass-through; `PLEOCHROMA_GPU_TEST_WATCHDOG=0`
 switches the watchdog off, for example under a debugger, and `=report` makes it report (already
-after 60 s) without aborting; `PLEOCHROMA_GPU_TEST_PIN=1` keeps one instance alive for the process.
+after 60 s) without aborting. Nothing is kept alive for the process except the shared context of
+`require_gpu`.
 
 What they assert with an adapter is narrow (no error, some non-zero radiance, the
 renderer's poisoning rules, the reduction's non-finite rule, a statistical merge test);
@@ -203,7 +252,7 @@ still declines a stone with tools, for callers that do not pass the tools along.
 (`pleochroma-mobile-core`, `render/backend.rs`) does pass them: it routes with `cpu_only_reason`
 over the planes and the tools and calls `GpuBackend::try_accumulate_geom_cancellable` with
 `scene.tools()`. The event-wavefront kernels read the same `planes` binding and
-`scene_plane_count()` but are not yet bound to tool records. Verification:
+`scene_plane_count()` and, through `accumulate_with_tools`, the tool records (below). Verification:
 `geometry/tool/gpu_twin_tests.rs` (host: the scan algorithm against `intersect_stone`) and, with an
 adapter, `renderer/gpu/tool_check.rs` (probe kernel against the CPU per tool kind and sweep, and a
 CPU-vs-GPU frame).
@@ -215,7 +264,7 @@ existing `planes` binding (slot 3), sizes `facet_finishes` to the packed entry c
 `GpuTransportParams::num_tools` per chunk and binds both at `SceneBuffers::planes_len` entries
 (`chunk::scene_binding_bytes`), never at the buffer's grown capacity. No kernel gained a binding
 slot (`chunk/bindings.rs::kernel_slots` is unchanged; every kernel still reaches at most 8 storage
-buffers, so the browser's `>= 8 per stage` gate holds and `WAVEFRONT_STORAGE_BUFFERS` stays 27); the
+buffers, so the browser's `>= 8 per stage` gate holds and `WAVEFRONT_STORAGE_BUFFERS` stays 28); the
 tool logic is the shared prelude and bounce text, so it is the megakernel's. More than
 `GPU_MAX_TOOL_PRIMITIVES` tools is `EwError::TooManyTools`; the browser's eligibility check
 (`pleochroma_web_core::gpu_admission::gpu_ineligibility_reason_with_tools`) declines it first.
@@ -239,24 +288,27 @@ shadow probes, `try_split_exit_channel`) only read `hit`, as on the CPU. The hos
 `geometry/tool/gpu_twin_tests.rs` (the scan with the flag against the CPU carve, plus the rim-wedge
 case) and the `a[3]` side code of the tool probe in `renderer/gpu/tool_check.rs`.
 
-**The render-physics layouts: `GpuGemMaterial` is 3104 bytes.** The zone table still ends the old
-material at byte 2720 (`zones` 592..2720). After it come `GpuBiaxialCurves` (80 B, 2720..2800:
+**The render-physics layouts: `GpuGemMaterial` is 3552 bytes.** The zone table still ends the old
+material at byte 3168 (`zones` 592..3168; the table is 2576 B, its `sides` 384 B the prism side normals
+as `(cos, sin)` pairs, so the shader calls no `sin` or `cos` on them, and its last 64 B `gauss` the
+eight `(node, weight)` pairs of the Gauss-Legendre rule of the soft bands, so the kernel holds no
+copy of the constants). After it come `GpuBiaxialCurves` (80 B, 3168..3248:
 `types: vec4<u32>` = alpha type, gamma type, has, 0; then `alpha_a`, `alpha_b`, `gamma_a`, `gamma_b`
 as `vec4<f32>`, the Sellmeier or Cauchy parameters of the principal-index curves of a biaxial stone)
-and `GpuInclusionBlock` (304 B, 2800..3104: `header` `vec4<u32>` = family count, structure flag,
-domain seed, `lattice_posed` at 2800; `fam_dir[4]` at 2816, direction xyz and kind in w;
-`fam_params[4]` at 2880, sigma, p, lobe, rho; `haze` at 2944; `structure[3]` at 2960; `edge` at
-3008; `lattice[3]` at 3024 (the columns of `lattice_from_world`, zero unless the structure is
-posed); `scratch_up` at 3072 (`[up.xyz, posed]`); `scratch_side` at 3088 (the fallback side
+and `GpuInclusionBlock` (304 B, 3248..3552: `header` `vec4<u32>` = family count, structure flag,
+domain seed, `lattice_posed` at 3248; `fam_dir[4]` at 3264, direction xyz and kind in w;
+`fam_params[4]` at 3328, sigma, p, lobe, rho; `haze` at 3392; `structure[3]` at 3408; `edge` at
+3456; `lattice[3]` at 3472 (the columns of `lattice_from_world`, zero unless the structure is
+posed); `scratch_up` at 3520 (`[up.xyz, posed]`); `scratch_side` at 3536 (the fallback side
 direction of the scratches)). The block that can grow, the inclusion block, is last, so nothing
 after it ever moves. The Rust side is `renderer/buffers/material.rs` (the `offset_of!` and `size_of`
 asserts), `buffers/inclusions.rs` (the encoder and the `with_structure`, `with_edge` setters) and
 `gpu/layout_check.rs` (`field_name_at_offset` and the echo of the new blocks, with
 `layout_echo.wgsl` extended in lockstep). The default WGSL `GpuGemMaterial` stops at
 `extraordinary_param_b`; `build.rs::zoned_bounce_shared` is the patch that adds `zones`, then
-`biaxial_curves` and `inclusions`, to the megakernel and wavefront text, so a block past byte 2720
+`biaxial_curves` and `inclusions`, to the megakernel and wavefront text, so a block past byte 3168
 is reachable only in those variants and is pinned by the text tests of `shader_validation_tests.rs`
-and `shader_validation_ew_tests.rs`. The storage buffer may be larger than the WGSL struct, so
+and `shader_validation_tests/ew.rs`. The storage buffer may be larger than the WGSL struct, so
 unpatched shaders keep working. The inclusion block is filled as: structure row 0 = cell size,
 `lambda_low`, `lambda_high`, purity; row 1 = coverage, mosaic, kappa, majorant; row 2 = the lamella
 normal. `haze.zw` carries the sweep range (a, b) of the faceting machine and `edge` the abraded
@@ -275,8 +327,8 @@ scratch angle code (degrees x 1023/180, used with the Custom Angle bit), bit 30 
 see identical parameters; Scratch Strength is folded into the anisotropy when the word is built and
 is not stored. The WGSL sites that test frosting (`06_nee_sampling.wgsl`, `08c_surface.wgsl`,
 `08f_dispatch_split_tail_step.wgsl`) read the kind bits of the word (`surf_kind` and
-`surf_is_ground` in `13_surface_ggx.wgsl`; `FACET_FINISH_KIND_MASK` in `02_scene_bindings.wgsl` is
-the mask), never compare the whole word, since the kind is a field of it;
+`surf_is_ground` in `13_surface_ggx.wgsl`, which also defines the mask `FACET_FINISH_KIND_MASK`),
+never compare the whole word, since the kind is a field of it;
 `girdle_finish.rs::encode_facet_surfaces` is the encoder.
 
 **The surface scene is uploaded per request.** `GpuSurfaceScene`
@@ -335,7 +387,7 @@ per stage or cannot dispatch indirectly; the path cache's passes and the browser
 Units: `sorted_wavefront.generated.wgsl` (the megakernel's prelude and bounce text,
 `event_wavefront/00_common.wgsl`, `event_wavefront/ew_surface.wgsl`, `sorted_queues.wgsl`,
 `sorted_wavefront.wgsl`) and `sorted_prepare.generated.wgsl`; neither enters `KERNEL_SET_HASH`.
-Tests: `renderer/gpu/frame/sorted_tests.rs`, `renderer/gpu/shader_validation_sorted_tests.rs`;
+Tests: `renderer/gpu/frame/sorted_tests.rs`, `renderer/shader_validation_sorted_tests.rs`;
 speed: part E of `scripts/eng_speed_experiments.sh`. The harness tiers do not run it: it is covered
 by `sorted_tests.rs` and `shader_validation_sorted_tests.rs` only.
 
@@ -356,8 +408,7 @@ at 5, and a cap of 5 or less runs the megakernel. `PLEOCHROMA_STAGED=0` keeps th
 `1` (or unset) the default ends, and a comma list of up to three ascending bounce counts sets other
 ends. Android and Apple builds keep the megakernel unless the variable is set to `1` or a list (they
 were never measured), and the browser build always does (it cannot set one), as do the optics
-tables, the stone shadow, the tray reflection, the adaptive passes, the path cache, the beam
-reference kernels, the legacy wavefront and a device that binds fewer than 13 storage buffers (18 in
+tables, the stone shadow, the tray reflection, the adaptive passes, the path cache, the legacy wavefront and a device that binds fewer than 13 storage buffers (18 in
 all) per stage or cannot dispatch indirectly. It is the default because part S of
 `scripts/eng_speed_experiments.sh` (GPU only, M samples/s after the first pass) measured it faster
 than the megakernel on an A100 and a Radeon 780M, with every staged 8-bit picture byte-equal to the
@@ -415,9 +466,12 @@ no Tray Reflection) returns `GpuFrameError::LegacyWavefrontCollect`, which the b
 any other decline (the CPU tracer, which collects, traces the frame). The reference pass of the
 backend always asks for `Branching`. Tests: `gpu_backend/estimator_tests.rs`.
 
-**Ray-Traced on the GPU** gets one new last uniform row for the reflection:
-`GpuWhittedParams.tray_mirror = (on 0/1, plane_y, R0, 0)`, so the parameter block grows by 16 bytes,
-from 2464 to 2480, with the row at offset 2464. `wt_floor` is the WGSL twin of `TrayMirror::hit` and
+**Ray-Traced on the GPU** ends its parameter block with two uniform rows:
+`GpuWhittedParams.tray_mirror = (on 0/1, plane_y, R0, 0)` at offset 2464 for the reflection, and
+`GpuWhittedParams.sky_axis = (x, y, z, 0)` at offset 2480, the axis the dome of the Grading tray
+and the zones of the Contrast view are measured from. The block is 2496 bytes. The Path-Traced
+engines read the same axis from `GpuTransportParams.sky_axis` at offset 128 of their 144-byte
+uniform. `wt_floor` is the WGSL twin of `TrayMirror::hit` and
 `wt_floor_escape` the twin of `resolve_escape`; at the emit site and at the branch miss the kernel
 adds `(1 − F)` times the leaf and pushes the reflected branch with factor `F` onto its worklist. A
 leaf leaving a stone with tools is still traced for re-entry; only a convex stone's leaf (or an
@@ -436,24 +490,35 @@ over-budget pass renders those pixels there instead of declining the whole pass.
 
 ## Streaming batches
 
-`GpuBackend::open_stream` (`gpu_backend/stream.rs`; native builds with the `gpu` feature, the stub
-answers `StreamUnavailable::NoGpu`) traces a flow of pictures that is not known up front: the
-desktop preview batch and the worker's batched previews use it. The older batch call,
-`try_accumulate_batch_cancellable`, takes a borrowed list and reports when the whole list is done;
-it stays for callers that hold their pictures together. Both keep several chunks queued across
-picture boundaries, so a picture's first chunk is queued before the previous picture's last chunk is
-read back, and both take the renderer's turn like any other caller.
+`GpuBackend::open_stream` (`gpu_backend/stream.rs`, native builds with the `gpu` feature) traces
+pictures as they arrive. The desktop preview batch and worker previews use this interface.
+`try_accumulate_batch_cancellable` takes a borrowed list and calls its completion callback for
+each picture in order. Both can overlap chunks from successive pictures. A batch drains its
+queued chunks and releases the renderer turn before invoking callbacks. A callback can start a
+nested render or cancel work that has yet to complete.
 
-**The stream.** One feeder thread (`pleochroma-gpu-stream`) takes `StreamItem`s from a bounded
-queue (`StreamConfig::capacity`, 0 for `2 * ring + 4`; `submit` blocks when it is full, `try_submit`
-hands the item back as `TrySubmitError::Full`) and reports one `StreamOutcome` per picture on
-`outcomes()`: `Done { id, accum }` with the picture's summed XYZ (`width * height` pixels),
-`Declined`, `Cancelled` or `DeviceLost`. Every accepted item gets exactly one outcome, in
-submission order, even when a later picture is declined first. `StreamSubmitter` (from
-`submitter()`) is the cloneable handle for producer threads. The feeder keeps its turn while nobody
-else waits, and after every `CHUNKS_PER_TURN` chunks it reads everything back and rejoins the
-queue when another request is waiting, so a single-picture call completes during a stream; an
-idle stream holds no turn.
+One feeder thread accepts pictures in submission order. `StreamConfig::capacity` limits the
+total outstanding pictures, with a default of `2 * ring + 4`. Each stream also reserves at most
+512 MiB of accumulation storage, using the checked pixel count times the size of one XYZ sum.
+Credits cover the input queue, work in flight, ordered outcomes and unread results. A zero-sample
+picture uses a descriptor until the receiver or sink takes delivery. The receiver releases its
+credit at dequeue or the feeder releases it at sink transfer. The host byte limit covers
+accumulation payloads. Prepared scene storage and the renderer's device buffers have their own
+lifetimes.
+
+`submit` and `try_submit` return ownership of the item on `Full`, `TooLarge` or `Closed`.
+Producers with a separate receiver or sink can call `submit_blocking` on a cloned
+`StreamSubmitter`. The stream's own feeder returns `Full` instead of waiting when its sink
+re-enters a saturated stream. `outcomes()` returns a `StreamReceiver` with the usual receive,
+timeout and iteration methods. `take_outcomes()` transfers that receiver to another owner.
+Dropping the receiver or closing the stream wakes blocked producers. A configured sink receives
+callbacks after the turn is released. If it panics, the feeder closes admission and attempts to
+deliver the remaining dispositions in order. Failed transfers are counted in
+`StreamStats::undelivered`.
+
+The feeder keeps its turn while nobody waits. After `CHUNKS_PER_TURN` dispatches, including a
+picture's final chunk, it checks for waiting requests before dispatching more work. It drains its
+ring and rejoins at the back when a caller is waiting. An idle stream releases its turn.
 
 **The CPU and GPU split.** `PreparedPicture::build(scene, tools, surface)`
 (`renderer/gpu/frame/prepared.rs`) is pure CPU and `Send`: it packs the planes and tools, encodes
@@ -462,8 +527,14 @@ owns the result, with the surface scene in its owned form (`OwnedSurfaceScene`, 
 behind an `Arc`). Producer threads call it. `GpuFrameRenderer::bind_prepared` is the part that
 needs the device: the tray shadow and tables upload, the capacity growers and the scene buffers'
 `write_buffer`. Only the feeder calls it, with the picture's sample range. `prepare_turn` is
-`PreparedData::compute` followed by the same bind, so the interactive path has the same bytes in
-the same order as before.
+`PreparedData::compute` followed by the same bind, so the interactive path and the batch path
+upload the same bytes in the same order.
+
+A picture keeps its effective kernel family, estimator, engine settings and chunk byte limit
+through every turn. After yielding, it binds the same prepared scene against that generation
+before dispatching the next pixel range. A device replacement invalidates the paused generation,
+so the picture reports a failure before any samples can be taken from the new device. A later
+picture can select the current configuration.
 
 **The ring of R chunks.** The output, reduced-pixel, staging and params buffers and the host
 scratch form a ring of `R` slots, `R` from 2 to 4: 3 on a discrete adapter, 2 on an integrated one
@@ -477,9 +548,12 @@ default of the renderer's constructors; the browser build is fixed at 2). On the
 single-picture calls share the renderer with the hub's stream, they run with the stream's `R` and
 its timing mode: chunk sizing only, not bits.
 
-**`size_hint` and the ring barrier.** The batch call sizes its ring once for the largest picture of
-its list; a stream cannot know it. `StreamConfig::size_hint` (`(width, height, spp)` of the largest
-expected picture) sizes the ring when the stream opens. A picture that needs more than the ring
+**`size_hint` and the ring barrier.** Batches check the next picture's ring needs before binding.
+They stage at most 512 MiB of accumulation scratch per batch, draining completed pictures before
+admitting another one when needed. The backend's separate idle scratch pool retains at most two
+buffers, and a batch takes only an exact-capacity match. Streams allocate exact-sized host sums
+without holding idle buffers. A stream can use `StreamConfig::size_hint` (`(width, height, spp)` of
+the largest expected picture) to size the ring when it opens. A picture that needs more than the ring
 holds (`ring_holds` is false) makes the feeder read back every queued chunk, add them up as usual,
 call `grow_ring` with nothing in flight and go on, still holding its turn. This is the ring
 barrier, counted in `StreamStats::ring_barriers`; sizing an empty ring for the first picture is not
@@ -503,11 +577,10 @@ A picture that takes over a timing another picture measured (a Coarse hit, or a 
 slot) starts at half the predicted chunk: the estimate doubles and the growth cap halves, until its
 own first chunk is measured, after which the usual growth (at most twice the last chunk) applies;
 chunks of other pictures that drain meanwhile are ignored. A key with no timing at all keeps the
-full budget, guarded by the 30 s wait. The chunk target (`TARGET_CHUNK_MS`) and the ceiling are
-unchanged. Every path gets one fix: a chunk drained after the next picture was bound (the normal
-case with chunks queued across pictures) now books its time into the memory slot of its own scene
-key instead of being discarded, so the last chunk of a picture is no longer lost
-(`PendingChunk::timing_owner` names the picture that queued it).
+full budget, guarded by the 30 s wait. The chunk target is `TARGET_CHUNK_MS`. A chunk drained
+after the next picture was bound (the normal case with chunks queued across pictures) books its
+time into the memory slot of its own scene key (`PendingChunk::timing_owner` names the picture
+that queued it), so the last chunk of a picture counts for that picture.
 
 **Declines.** Whole-picture declines are decided by the producer, in `PreparedPicture::build`,
 which returns `Err(DeclineReason)`: more than `GPU_MAX_TOOL_PRIMITIVES` tools, a play-of-color

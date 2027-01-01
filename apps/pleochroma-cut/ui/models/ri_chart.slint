@@ -2,10 +2,13 @@
 // refractive indices. Rust-driven: `gui::editor::ri_chart` fills everything the view shows; the
 // view (`components/ri_chart/`) only draws it.
 //
-// Positions are percent of the plot's width (0 is RI 1.40, 100 is RI 2.70) and, for heights,
+// Positions are percent of the plot's width (0 is `axis_low`, 100 is `axis_high`) and, for heights,
 // percent of the plot's height from the top. A negative position means "not shown".
 //
-// Exported from `app.slint` so Rust can reach it.
+// Exported from `exports.slint` so Rust can reach it.
+
+import { EditorModel } from "editor.slint";
+import { ViewportModel } from "viewport.slint";
 
 // One chart line as SVG path data in a 0..100 by 0..100 viewbox. `series`: 0 windowing tilted,
 // 1 windowing table up (dashed), 2 brilliance tilted, 3 extinction tilted, 4 the uncalibrated
@@ -39,8 +42,10 @@ export struct RiChartChipRow {
 export global RiChartModel {
     in-out property <bool> open: false;
     // The material check set (the design in several materials) can be queued as render jobs.
-    // Rust keeps it true while an editable design is open.
-    in property <bool> can_queue_check_set: false;
+    // The check set renders the open design, so it needs one, and the picture must show it.
+    out property <bool> can_queue_check_set: EditorModel.has_design && ViewportModel.shows_editor_design;
+    // The rows for the material names under the plot. Rust places the names in as many.
+    out property <int> label_rows: 4;
 
     // True once a traced range is shown; false while it is still computing (`computing`) or
     // when the design has none (`message` says why).
@@ -62,7 +67,7 @@ export global RiChartModel {
     // The design's own index and "Current: Sapphire".
     in property <float> current_x: -1;
     in property <string> current_text: "";
-    // The windowing limit: its height in percent from the top, and "Windowing limit 15 %".
+    // The windowing reference line: its height in percent from the top and the formatted limit.
     in property <float> limit_y: -1;
     in property <string> limit_text: "";
 
@@ -86,6 +91,8 @@ export global RiChartModel {
 
     callback open_chart();
     callback plot_resized();
+    // The drawn width of the name of tick `index`; Rust places the names by it.
+    callback label_measured(index: int, width: length);
     // Queues one job per material of the check set (the footer button of the chart, the menu of
     // the material card and the command palette).
     callback queue_check_set();

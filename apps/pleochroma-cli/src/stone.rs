@@ -8,10 +8,10 @@
 use crate::outcome::CliError;
 use pleochroma::geometry::{
     meet_solver::{SolveStrategy, SolvedTier},
-    stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh},
+    stone_metrics::{SolidIncompleteReason, SolidMesh, SolidStatus, build_solid_mesh},
 };
 use pleochroma_cut_core::{
-    DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, ManufacturabilityWarning,
+    AlignedMasts, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, ManufacturabilityWarning,
     manufacturability::check_manufacturability_available,
 };
 
@@ -24,6 +24,8 @@ pub enum Closure {
     Unbounded,
     /// Bounded, but no usable volume.
     Degenerate,
+    /// Reconstruction stopped before the stone could be classified.
+    Incomplete(SolidIncompleteReason),
     /// There is no stone to look at: the design did not solve, or the solver could not place a
     /// tier.
     NotSolved,
@@ -37,6 +39,7 @@ impl Closure {
             Self::Closed => "closed",
             Self::Unbounded => "not closed",
             Self::Degenerate => "degenerate",
+            Self::Incomplete(_) => "incomplete",
             Self::NotSolved => "not solved",
         }
     }
@@ -102,33 +105,62 @@ pub fn analyze(design: &Design) -> Analysis {
             warnings,
         };
     }
-    let planes = design.planes_from_solved(&solved);
-    let (closure, mesh, failure) = match build_solid_mesh(&planes) {
-        SolidStatus::Closed(mesh) => (Closure::Closed, Some(mesh), None),
-        SolidStatus::Unbounded { escaping } => (
-            Closure::Unbounded,
-            None,
-            Some(format!(
-                "{} of the facets run off without closing the stone",
-                escaping.len()
-            )),
-        ),
-        SolidStatus::Degenerate { .. } => (
-            Closure::Degenerate,
-            None,
-            Some("the facets enclose no usable volume".to_string()),
-        ),
+    let masts = match AlignedMasts::try_new(design, &solved) {
+        Ok(masts) => masts,
+        Err(mismatch) => {
+            return Analysis {
+                failure: Some(mismatch.to_string()),
+                solved: Some(solved),
+                closure: Closure::NotSolved,
+                mesh: None,
+                warnings,
+            };
+        }
     };
-    Analysis {
-        solved: Some(solved),
-        failure,
-        closure,
-        mesh,
-        warnings,
-    }
+    let planes = design.planes_from_aligned(&masts);
+    Analysis::with_status(solved, warnings, || build_solid_mesh(&planes))
 }
 
 impl Analysis {
+    fn with_status(
+        solved: Vec<SolvedTier>,
+        warnings: Vec<ManufacturabilityWarning>,
+        build_status: impl FnOnce() -> SolidStatus,
+    ) -> Self {
+        let status = warnings
+            .iter()
+            .find_map(ManufacturabilityWarning::incomplete_geometry_reason)
+            .map_or_else(build_status, |reason| SolidStatus::Incomplete { reason });
+        let (closure, mesh, failure) = match status {
+            SolidStatus::Closed(mesh) => (Closure::Closed, Some(mesh), None),
+            SolidStatus::Unbounded { escaping } => (
+                Closure::Unbounded,
+                None,
+                Some(format!(
+                    "{} of the facets run off without closing the stone",
+                    escaping.len()
+                )),
+            ),
+            SolidStatus::Degenerate { .. } => (
+                Closure::Degenerate,
+                None,
+                Some("the facets enclose no usable volume".to_string()),
+            ),
+            SolidStatus::Incomplete { reason } => (
+                Closure::Incomplete(reason),
+                None,
+                Some(format!("solid reconstruction did not finish ({reason})")),
+            ),
+        };
+        Self {
+            solved: Some(solved),
+            failure,
+            closure,
+            mesh,
+            warnings,
+        }
+    }
+
     /// Whether the facets enclose a stone.
     #[must_use]
     pub const fn is_closed(&self) -> bool {
@@ -229,11 +261,52 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_reconstruction_cannot_be_used_as_a_closed_stone() {
+        let design = testing::template();
+        let solved = design.solve().expect("template must solve");
+        let reason = SolidIncompleteReason::ResourceLimit;
+        let analysis =
+            Analysis::with_status(solved, Vec::new(), || SolidStatus::Incomplete { reason });
+
+        assert_eq!(analysis.closure, Closure::Incomplete(reason));
+        assert!(analysis.mesh.is_none());
+        assert!(!analysis.is_closed());
+        let problem = analysis.problem(&design).expect("a reconstruction problem");
+        assert!(problem.contains(&reason.to_string()), "{problem}");
+        assert!(analysis.require_stone(&design).is_err());
+    }
+
+    #[test]
+    fn incomplete_checks_cannot_publish_a_mesh_even_when_the_flat_stone_closes() {
+        let design = testing::template();
+        let complete = analyze(&design);
+        assert!(complete.is_closed());
+        let mesh = complete.mesh.expect("closed reference mesh");
+        let solved = complete.solved.expect("reference tiers solve");
+        let reason = SolidIncompleteReason::ResourceLimit;
+        let mut built = false;
+        let analysis = Analysis::with_status(
+            solved,
+            vec![ManufacturabilityWarning::GeometryIncomplete { reason }],
+            || {
+                built = true;
+                SolidStatus::Closed(mesh)
+            },
+        );
+
+        assert!(!built, "the failed check must not trigger a retry");
+        assert_eq!(analysis.closure, Closure::Incomplete(reason));
+        assert!(analysis.mesh.is_none());
+        assert!(analysis.require_stone(&design).is_err());
+    }
+
+    #[test]
     fn the_closure_words_are_distinct() {
         let words = [
             Closure::Closed.word(),
             Closure::Unbounded.word(),
             Closure::Degenerate.word(),
+            Closure::Incomplete(SolidIncompleteReason::ResourceLimit).word(),
             Closure::NotSolved.word(),
         ];
         for (i, a) in words.iter().enumerate() {

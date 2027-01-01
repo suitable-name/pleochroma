@@ -10,15 +10,18 @@
 //! color of each direction.
 //!
 //! The rows are built by pure functions ([`rows_for`], [`copy_of`]) so the rules are unit-testable
-//! without a window; [`setup`] wires them to `ColorVariantsModel`. The vault is never waited for
-//! on the UI thread: a read that finds it busy keeps the saved colors last read, a write says it
-//! is busy ([`with_vault`]).
+//! without a window; [`setup`] wires them to `ColorVariantsModel`. The library is read and
+//! written on the vault desk; the built-in rows are there at once. A read that fails is said in
+//! the note; "nothing saved" is said only after a read that found nothing.
 
+use crate::gui::messages::MessageKind;
 use std::{
     cell::RefCell,
-    sync::{Arc, Mutex, TryLockError},
+    rc::Rc,
+    sync::{Arc, Mutex},
 };
 
+use pleochroma::render_setup::find_material;
 use pleochroma::{
     color::body_color::{BodyColor, BodyColors, Illuminant, body_colors},
     optics::materials::{
@@ -31,20 +34,33 @@ use pleochroma::{
 };
 use pleochroma_cut_core::material::pattern::per_mm_rows;
 use pleochroma_editor::lch_color::{axis_rows, color_family, lch_of_body_color};
-use pleochroma_vault::db::sqlite::Database;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use pleochroma_vault::db::sqlite::{ColorVariantListing, Database};
+use slint::{ComponentHandle, SharedString};
 
 use super::color_variant_store::{
-    delete_user_color_variant, estimated_note, rename_user_color_variant, save_user_color_variant,
-    unique_label, user_color_variants,
+    VariantEdit, edit_user_color_variant_if_current, estimated_note, save_user_color_variant,
+    saved_variants_changed, unique_label,
 };
 use crate::{
-    ColorVariantRow, ColorVariantsModel, MainWindow, bridge::render_thread::RenderContext,
-    gui::show_toast,
+    ColorVariantRow, ColorVariantsModel, MainWindow,
+    bridge::render_thread::RenderContext,
+    gui::{
+        background::{self, Question},
+        model_sync::{set_options, sync_rows},
+        show_toast, vault_desk,
+    },
 };
 
-/// The sentence for a vault a worker holds right now.
-const VAULT_BUSY: &str = "The saved colors are busy right now. Try again in a moment.";
+mod targets;
+
+use targets::{Target, Targets};
+
+/// The sentence when the prompt's displayed target no longer matches the library.
+const STALE_TARGET: &str =
+    "This variant was changed or deleted meanwhile. Close the question and choose it again.";
+
+/// The start of the sentence for a list that could not be read.
+const UNREAD: &str = "The saved variants could not be read";
 
 /// One row of the list, as plain values.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,13 +80,14 @@ struct Row {
 }
 
 /// The color of each direction of `variant` as a sentence: "Along the Axis: Blue / Across the
-/// Axis: Green" for a pleochroic one, "Face-up color: Blue." otherwise.
+/// Axis: Green" for a pleochroic one, "Face-up color: Blue." otherwise. A direction whose
+/// color has no finite `[L*, C*, h]` is called "Unknown".
 fn directions_line(variant: &ColorVariant, colors: &BodyColors) -> String {
     let tensor = &variant.absorption;
-    if !tensor.is_pleochroic {
+    if !tensor.pleochroic() {
         return format!(
             "Face-up color: {}.",
-            color_family(lch_of_body_color(&colors.unpolarised))
+            color_family(lch_of_body_color(&colors.unpolarised)).unwrap_or("Unknown")
         );
     }
     let mut rays: Vec<&BodyColor> = vec![&colors.o_ray];
@@ -81,7 +98,13 @@ fn directions_line(variant: &ColorVariant, colors: &BodyColors) -> String {
     axis_rows(tensor_rank(tensor))
         .iter()
         .zip(rays)
-        .map(|(row, color)| format!("{}: {}", row.label, color_family(lch_of_body_color(color))))
+        .map(|(row, color)| {
+            format!(
+                "{}: {}",
+                row.label,
+                color_family(lch_of_body_color(color)).unwrap_or("Unknown")
+            )
+        })
         .collect::<Vec<_>>()
         .join(" / ")
 }
@@ -154,7 +177,8 @@ fn rows_for(host: &GemMaterial, saved: &[ColorVariant]) -> Vec<Row> {
 /// Every saved variant is per millimeter: a per-model-unit source (a Material Default) is
 /// converted with the render's own factor (`pattern::per_mm_rows`), and the copy is calibrated for
 /// the 7 mm stone those numbers are tuned to. A per-millimeter source keeps its tensor and its
-/// width bit for bit.
+/// width bit for bit. The store accepts the copy of every shipped row:
+/// `ColorVariant::validate_for` accepts a shipped band wherever it is found.
 fn copy_of(variant: &ColorVariant, taken: &[String]) -> ColorVariant {
     let reference_path_mm = match variant.unit {
         AbsorptionUnit::ModelUnit => MATERIAL_DEFAULT_REFERENCE_PATH_MM,
@@ -192,512 +216,427 @@ fn index_of(names: &[String], wanted: &str) -> usize {
 /// The material called `name` among `custom` and the built-in ones (a one-color stand-in when it
 /// is none of them, which only the chips of its rows need).
 fn host_of(name: &str, custom: &[GemMaterial]) -> GemMaterial {
-    custom
-        .iter()
-        .chain(GemMaterial::built_in())
-        .find(|material| material.name.eq_ignore_ascii_case(name))
+    find_material(custom, name)
         .cloned()
         .unwrap_or_else(|| GemMaterial::new_custom(name, 1.5, 0.0, 0.0, [0.0; 3]))
 }
 
-/// What the section lists now.
+/// What is known about the saved variants of the listed material.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Listing {
+    /// The read is under way.
+    #[default]
+    Reading,
+    /// The read answered; `unreadable` rows of the material are not listed.
+    Read {
+        /// The rows this version cannot read.
+        unreadable: usize,
+    },
+    /// The read failed, with the sentence to show.
+    Failed(String),
+}
+
+/// What one window's section lists now.
+#[derive(Default)]
 struct Shown {
     /// The materials in the combo.
     materials: Vec<String>,
     /// The custom materials of the render context when the section was opened.
-    custom: Vec<GemMaterial>,
-    /// The material whose variants are listed.
+    custom: Arc<Vec<GemMaterial>>,
+    /// The material whose variants are listed, using its vault name as the key.
     material: String,
-    /// The saved variants last read from the vault (kept while a worker holds it).
+    /// The saved variants last read from this window's library.
     saved: Vec<ColorVariant>,
-    /// The variants behind the rows, in row order.
-    variants: Vec<ColorVariant>,
+    /// Whether `saved` is read, under way or unreadable.
+    listing: Listing,
+    /// The exact revisions of the saved variants that were shown.
+    targets: Targets,
 }
 
 impl Shown {
-    /// Nothing listed yet.
-    const fn empty() -> Self {
-        Self {
-            materials: Vec::new(),
-            custom: Vec::new(),
-            material: String::new(),
-            saved: Vec::new(),
-            variants: Vec::new(),
+    fn select_material(&mut self, material: String) {
+        self.material = material;
+        self.saved.clear();
+        self.targets.clear();
+        self.listing = Listing::Reading;
+    }
+
+    /// Takes the answer of a read. A failed one keeps the rows.
+    fn land(&mut self, answer: Result<ColorVariantListing, String>) {
+        match answer {
+            Ok(found) => {
+                let (saved, undecoded) = self.targets.refresh(found.rows);
+                self.saved = saved;
+                self.listing = Listing::Read {
+                    unreadable: found.damaged + undecoded,
+                };
+            }
+            Err(sentence) => self.listing = Listing::Failed(sentence),
         }
+    }
+
+    /// [`Self::land`] for a read of `material`: nothing changes when another material is listed.
+    fn land_for(&mut self, material: &str, answer: Result<ColorVariantListing, String>) -> bool {
+        let listed = self.material.eq_ignore_ascii_case(material);
+        if listed {
+            self.land(answer);
+        }
+        listed
     }
 }
 
-thread_local! {
-    /// The section's list as the Slint thread last pushed it, so a row index resolves against the
-    /// list the cutter actually saw.
-    static SHOWN: RefCell<Shown> = const { RefCell::new(Shown::empty()) };
-}
-
-/// The variant behind row `index` of the list last pushed.
-fn shown_variant(index: i32) -> Option<ColorVariant> {
-    let at = usize::try_from(index).ok()?;
-    SHOWN.with_borrow(|shown| shown.variants.get(at).cloned())
-}
-
-/// The material listed now.
-fn shown_material() -> String {
-    SHOWN.with_borrow(|shown| shown.material.clone())
+/// Each callback owns the window's section state.
+#[derive(Default)]
+struct Section {
+    shown: RefCell<Shown>,
+    /// The read of the list that is under way.
+    question: Question,
 }
 
 /// The sentence under the combo: why the list is short.
-fn note_for(rows: &[Row]) -> &'static str {
-    if rows.iter().any(|row| row.saved) {
-        ""
-    } else if rows.len() <= 1 {
-        "This material has no color variants yet. Set a color for a design in the Stone tab and use Save as Variant to keep it here."
+fn note_for(rows: &[Row], listing: &Listing) -> String {
+    let unreadable = match listing {
+        Listing::Failed(sentence) => return sentence.clone(),
+        Listing::Reading => return "Reading your saved variants...".to_owned(),
+        Listing::Read { unreadable } => *unreadable,
+    };
+    match unreadable {
+        0 => {}
+        1 => {
+            return "1 saved variant of this material cannot be read by this version and is not listed."
+                .to_owned();
+        }
+        count => {
+            return format!(
+                "{count} saved variants of this material cannot be read by this version and are not listed."
+            );
+        }
+    }
+    let lead = if rows.iter().any(|row| row.saved) {
+        return String::new();
+    } else if rows.is_empty() {
+        "This material has no variants yet."
+    } else if rows
+        .iter()
+        .all(|row| row.variant.provenance == VariantProvenance::MaterialDefault)
+    {
+        "No variants besides the material's own color yet."
     } else {
-        "None saved yet. Set a color for a design in the Stone tab and use Save as Variant to keep it here."
+        "You have saved no variants of this material yet."
+    };
+    format!(
+        "{lead} Set a color for a design in the Stone tab and use Save as Variant to keep it here."
+    )
+}
+
+fn renamed_text(old: &str, new: &str) -> String {
+    format!("Renamed the variant '{old}' to '{new}'.")
+}
+
+fn deleted_text(name: &str) -> String {
+    format!("Deleted the variant '{name}'. Designs that use it keep their own copy.")
+}
+
+fn duplicated_text(name: &str) -> String {
+    format!("Saved the variant '{name}'. You can rename or delete it here.")
+}
+
+/// The saved variants of `material`, or the sentence for a list that could not be read.
+fn read_rows(db: &Database, material: &str) -> Result<ColorVariantListing, String> {
+    db.color_variants()
+        .listing(material)
+        .map_err(|error| format!("{UNREAD}: {error:#}."))
+}
+
+/// Whether the prompt open for the row `key` ("" for none) still has that row in `rows`.
+fn prompt_stays(key: &str, rows: &[ColorVariantRow]) -> bool {
+    key.is_empty() || rows.iter().any(|row| row.key == key)
+}
+
+/// The window's row of `row`; `token` is the revision of the stored row behind it, which only a
+/// saved variant hands on.
+fn window_row(row: &Row, token: Option<&str>) -> ColorVariantRow {
+    ColorVariantRow {
+        key: row.variant.key.as_str().into(),
+        edit_token: token.filter(|_| row.saved).unwrap_or_default().into(),
+        label: row.variant.label.as_str().into(),
+        detail: row.detail.as_str().into(),
+        swatch: slint::Color::from_rgb_u8(row.swatch[0], row.swatch[1], row.swatch[2]),
+        estimated: row.estimated,
+        tip: row.tip.as_str().into(),
     }
 }
 
-/// Runs `work` on the vault without waiting for it: the UI thread never blocks on a vault a worker
-/// holds (it answers [`VAULT_BUSY`] instead). A failure is returned as the sentence to show.
-fn with_vault<T>(
-    db: &Mutex<Database>,
-    work: impl FnOnce(&Database) -> anyhow::Result<T>,
-) -> Result<T, String> {
-    let guard = match db.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(TryLockError::WouldBlock) => return Err(VAULT_BUSY.to_owned()),
+/// Shows the rows and the note of the material now listed.
+fn present(ui: &MainWindow, section: &Section) {
+    let (model_rows, note, listing) = {
+        let shown = section.shown.borrow();
+        let rows = rows_for(&host_of(&shown.material, &shown.custom), &shown.saved);
+        let model_rows = rows
+            .iter()
+            .map(|row| window_row(row, shown.targets.get(&row.variant.key).map(Target::token)))
+            .collect::<Vec<_>>();
+        let note = note_for(&rows, &shown.listing);
+        (model_rows, note, shown.listing.clone())
     };
-    work(&guard).map_err(|error| format!("{error:#}"))
+    let model = ui.global::<ColorVariantsModel>();
+    if !prompt_stays(&model.get_prompt_key(), &model_rows) {
+        model.set_prompt_key(SharedString::new());
+    }
+    sync_rows(
+        &model.get_rows(),
+        model_rows,
+        |row| row.key.clone(),
+        |rows| model.set_rows(rows),
+    );
+    model.set_note(note.into());
+    model.set_note_urgent(matches!(listing, Listing::Failed(_)));
+    model.set_reading(listing == Listing::Reading);
 }
 
-/// Pushes the rows of the material now listed.
-///
-/// The saved variants are read without waiting for the vault ([`with_vault`]); a busy vault keeps
-/// the list last read, so opening the dialog never freezes the window.
-fn push_rows(ui: &MainWindow, db: &Mutex<Database>) {
-    let material = shown_material();
-    let read = with_vault(db, |db| user_color_variants(db, &material));
-    let (host, saved) = SHOWN.with_borrow_mut(|shown| {
-        if let Ok(list) = read {
-            shown.saved = list;
+/// Puts the answer of a read on screen.
+fn land_read(ui: &MainWindow, section: &Section, answer: Result<ColorVariantListing, String>) {
+    section.shown.borrow_mut().land(answer);
+    present(ui, section);
+}
+
+/// Reads the saved variants of the listed material over the vault desk.
+fn ask(ui: &MainWindow, section: &Rc<Section>) {
+    let material = section.shown.borrow().material.clone();
+    let asked = section.question.ask();
+    let section = Rc::clone(section);
+    vault_desk::read(
+        ui,
+        asked,
+        move |vault| vault.read(|db| read_rows(db, &material)),
+        move |ui: &MainWindow, answer| {
+            land_read(ui, &section, background::settled(answer, UNREAD));
+        },
+    );
+}
+
+/// What a finished write leaves on screen: `rows` is the material's list read by the same job.
+fn land_write<T>(
+    ui: &MainWindow,
+    section: &Section,
+    material: &str,
+    answer: Result<(T, Result<ColorVariantListing, String>), String>,
+    told: impl FnOnce(&MainWindow, T),
+) {
+    ui.global::<ColorVariantsModel>().set_saving(false);
+    match answer {
+        Err(sentence) => show_toast(ui, &sentence, MessageKind::Error),
+        Ok((value, rows)) => {
+            let listed = section.shown.borrow_mut().land_for(material, rows);
+            if listed {
+                // A read asked before this write may hold the list as it was.
+                section.question.withdraw();
+                present(ui, section);
+            }
+            saved_variants_changed(ui, material);
+            told(ui, value);
         }
-        (host_of(&material, &shown.custom), shown.saved.clone())
-    });
-    let rows = rows_for(&host, &saved);
-    let note = note_for(&rows);
+    }
+}
+
+/// Runs `edit` as one library write and lists the material again from the same job. It does
+/// nothing while another write is under way. `what` is said when the job is lost.
+fn write<T: Send + 'static>(
+    ui: &MainWindow,
+    section: &Rc<Section>,
+    what: &'static str,
+    edit: impl FnOnce(&Database) -> anyhow::Result<T> + Send + 'static,
+    told: impl FnOnce(&MainWindow, T) + 'static,
+) {
     let model = ui.global::<ColorVariantsModel>();
-    model.set_rows(ModelRc::new(VecModel::from(
-        rows.iter()
-            .map(|row| ColorVariantRow {
-                label: row.variant.label.as_str().into(),
-                detail: row.detail.as_str().into(),
-                swatch: slint::Color::from_rgb_u8(row.swatch[0], row.swatch[1], row.swatch[2]),
-                saved: row.saved,
-                estimated: row.estimated,
-                tip: row.tip.as_str().into(),
+    if model.get_saving() {
+        return;
+    }
+    model.set_saving(true);
+    let material = section.shown.borrow().material.clone();
+    let read_for = material.clone();
+    let section = Rc::clone(section);
+    vault_desk::write(
+        ui,
+        move |vault| {
+            vault.write(|db| {
+                let value = edit(db).map_err(|error| format!("{error:#}"))?;
+                Ok::<_, String>((value, read_rows(db, &read_for)))
             })
-            .collect::<Vec<_>>(),
-    )));
-    model.set_note(note.into());
-    SHOWN.with_borrow_mut(|shown| {
-        shown.variants = rows.into_iter().map(|row| row.variant).collect();
-    });
+        },
+        move |ui: &MainWindow, answer| {
+            land_write(
+                ui,
+                &section,
+                &material,
+                background::settled(answer, what),
+                told,
+            );
+        },
+    );
 }
 
 /// Lists the materials, selects `wanted` (the first when it is not listed) and pushes its rows.
 fn open(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    db: &Mutex<Database>,
+    section: &Rc<Section>,
     wanted: &str,
 ) {
-    let custom = RenderContext::lock(render_ctx).custom_materials.clone();
+    let custom = RenderContext::custom_catalog(render_ctx);
     let names = material_names(&custom);
     let at = index_of(&names, wanted);
     let model = ui.global::<ColorVariantsModel>();
-    model.set_materials(ModelRc::new(VecModel::from(
-        names
-            .iter()
-            .map(|name| SharedString::from(name.as_str()))
-            .collect::<Vec<_>>(),
-    )));
-    model.set_material_index(i32::try_from(at).unwrap_or(0));
-    SHOWN.with_borrow_mut(|shown| {
-        shown.material = names.get(at).cloned().unwrap_or_default();
-        shown.materials = names;
-        shown.custom = Arc::unwrap_or_clone(custom);
-        shown.saved.clear();
+    let entries: Vec<SharedString> = names
+        .iter()
+        .map(|name| SharedString::from(name.as_str()))
+        .collect();
+    set_options(&model.get_materials(), &entries, |materials| {
+        model.set_materials(materials);
     });
-    push_rows(ui, db);
+    model.set_material_index(i32::try_from(at).unwrap_or(0));
+    {
+        let mut shown = section.shown.borrow_mut();
+        shown.select_material(names.get(at).cloned().unwrap_or_default());
+        shown.materials = names;
+        shown.custom = custom;
+    }
+    present(ui, section);
+    ask(ui, section);
 }
 
 /// Registers the callbacks of `ColorVariantsModel`.
-pub(in crate::gui) fn setup(
-    ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    db: &Arc<Mutex<Database>>,
-) {
+pub(in crate::gui) fn setup(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
     let model = ui.global::<ColorVariantsModel>();
 
-    let (weak, ctx, vault) = (ui.as_weak(), Arc::clone(render_ctx), Arc::clone(db));
+    let section = Rc::new(Section::default());
+    let (weak, ctx, opened) = (ui.as_weak(), Arc::clone(render_ctx), Rc::clone(&section));
     model.on_opened(move |wanted| {
         if let Some(ui) = weak.upgrade() {
-            open(&ui, &ctx, &vault, wanted.as_str());
+            open(&ui, &ctx, &opened, wanted.as_str());
         }
     });
 
-    let (weak, vault) = (ui.as_weak(), Arc::clone(db));
+    let (weak, selected) = (ui.as_weak(), Rc::clone(&section));
     model.on_material_selected(move |index| {
         let Some(ui) = weak.upgrade() else {
             return;
         };
+        let mut shown = selected.shown.borrow_mut();
         let chosen = usize::try_from(index)
             .ok()
-            .and_then(|at| SHOWN.with_borrow(|shown| shown.materials.get(at).cloned()));
+            .and_then(|at| shown.materials.get(at).cloned());
         if let Some(name) = chosen {
-            SHOWN.with_borrow_mut(|shown| shown.material = name);
-            push_rows(&ui, &vault);
+            if name != shown.material {
+                shown.select_material(name);
+            }
+            drop(shown);
+            present(&ui, &selected);
+            ask(&ui, &selected);
         }
     });
 
-    setup_rename(ui, db);
-    setup_delete(ui, db);
-    setup_duplicate(ui, db);
+    setup_rename(ui, &section);
+    setup_delete(ui, &section);
+    setup_duplicate(ui, &section);
 }
 
-/// Registers "Rename" of a saved row.
-fn setup_rename(ui: &MainWindow, db: &Arc<Mutex<Database>>) {
-    let (weak, vault) = (ui.as_weak(), Arc::clone(db));
+/// What a finished rename or delete says: `changed` is false when the row the prompt named is
+/// not the stored one any more.
+fn land_edit(ui: &MainWindow, changed: bool, done: &str, kind: MessageKind) {
+    if !changed {
+        show_toast(ui, STALE_TARGET, MessageKind::Error);
+        return;
+    }
+    show_toast(ui, done, kind);
+    let model = ui.global::<ColorVariantsModel>();
+    model.set_edits_done(model.get_edits_done().wrapping_add(1));
+}
+
+/// An editable copy of the listed variant `key`, built in or saved; `None` for an unknown key.
+fn copy_for(shown: &Shown, key: &str) -> Option<ColorVariant> {
+    let built_in = built_in_variants(&shown.material);
+    let listed: Vec<&ColorVariant> = built_in.iter().chain(&shown.saved).collect();
+    let variant = listed.iter().find(|variant| variant.key == key)?;
+    let taken: Vec<String> = listed.iter().map(|listed| listed.label.clone()).collect();
+    Some(copy_of(variant, &taken))
+}
+
+/// Registers "Rename" of a saved revision.
+fn setup_rename(ui: &MainWindow, section: &Rc<Section>) {
+    let (weak, section) = (ui.as_weak(), Rc::clone(section));
     ui.global::<ColorVariantsModel>()
-        .on_rename_requested(move |index, name| {
+        .on_rename_requested(move |key, token, name| {
             let Some(ui) = weak.upgrade() else {
-                return false;
+                return;
             };
-            let Some(variant) = shown_variant(index).filter(is_saved) else {
-                return false;
+            let target = section.shown.borrow().targets.resolve(&key, &token).cloned();
+            let Some(target) = target else {
+                show_toast(&ui, STALE_TARGET, MessageKind::Error);
+                return;
             };
-            let result = with_vault(&vault, |db| {
-                rename_user_color_variant(db, &variant.key, name.as_str())
-            });
-            match result {
-                Ok(()) => {
-                    push_rows(&ui, &vault);
-                    show_toast(
-                        &ui,
-                        &format!(
-                            "Renamed the color '{}' to '{}'.",
-                            variant.label,
-                            name.trim()
-                        ),
-                        "success",
-                    );
-                    true
-                }
-                Err(message) => {
-                    show_toast(&ui, &message, "error");
-                    false
-                }
-            }
+            let name = name.trim().to_owned();
+            let done = renamed_text(target.label(), &name);
+            let row = target.row().clone();
+            write(
+                &ui,
+                &section,
+                "The variant could not be renamed",
+                move |db| {
+                    edit_user_color_variant_if_current(db, &row, VariantEdit::Rename(&name))
+                },
+                move |ui, changed| land_edit(ui, changed, &done, MessageKind::Success),
+            );
         });
 }
 
-/// Registers "Delete" of a saved row.
-fn setup_delete(ui: &MainWindow, db: &Arc<Mutex<Database>>) {
-    let (weak, vault) = (ui.as_weak(), Arc::clone(db));
+/// Registers "Delete" of a saved revision.
+fn setup_delete(ui: &MainWindow, section: &Rc<Section>) {
+    let (weak, section) = (ui.as_weak(), Rc::clone(section));
     ui.global::<ColorVariantsModel>()
-        .on_delete_requested(move |index| {
+        .on_delete_requested(move |key, token| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let Some(variant) = shown_variant(index).filter(is_saved) else {
+            let target = section.shown.borrow().targets.resolve(&key, &token).cloned();
+            let Some(target) = target else {
+                show_toast(&ui, STALE_TARGET, MessageKind::Error);
                 return;
             };
-            match with_vault(&vault, |db| delete_user_color_variant(db, &variant.key)) {
-                Ok(_) => {
-                    push_rows(&ui, &vault);
-                    show_toast(
-                        &ui,
-                        &format!(
-                            "Deleted the color '{}'. Designs that use it keep their own copy.",
-                            variant.label
-                        ),
-                        "info",
-                    );
-                }
-                Err(message) => show_toast(&ui, &message, "error"),
-            }
+            let done = deleted_text(target.label());
+            let row = target.row().clone();
+            write(
+                &ui,
+                &section,
+                "The variant could not be deleted",
+                move |db| edit_user_color_variant_if_current(db, &row, VariantEdit::Delete),
+                move |ui, changed| land_edit(ui, changed, &done, MessageKind::Info),
+            );
         });
 }
 
 /// Registers "Duplicate" of any row.
-fn setup_duplicate(ui: &MainWindow, db: &Arc<Mutex<Database>>) {
-    let (weak, vault) = (ui.as_weak(), Arc::clone(db));
+fn setup_duplicate(ui: &MainWindow, section: &Rc<Section>) {
+    let (weak, section) = (ui.as_weak(), Rc::clone(section));
     ui.global::<ColorVariantsModel>()
-        .on_duplicate_requested(move |index| {
+        .on_duplicate_requested(move |key| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let Some(variant) = shown_variant(index) else {
+            let copy = copy_for(&section.shown.borrow(), &key);
+            let Some(copy) = copy else {
                 return;
             };
-            let taken: Vec<String> = SHOWN.with_borrow(|shown| {
-                shown
-                    .variants
-                    .iter()
-                    .map(|listed| listed.label.clone())
-                    .collect()
-            });
-            let copy = copy_of(&variant, &taken);
-            match with_vault(&vault, |db| save_user_color_variant(db, &copy)) {
-                Ok(_) => {
-                    push_rows(&ui, &vault);
-                    show_toast(
-                        &ui,
-                        &format!("Saved '{}'. You can rename or delete it here.", copy.label),
-                        "success",
-                    );
-                }
-                Err(message) => show_toast(&ui, &message, "error"),
-            }
+            let done = duplicated_text(&copy.label);
+            write(
+                &ui,
+                &section,
+                "The variant could not be saved",
+                move |db| save_user_color_variant(db, &copy),
+                move |ui, _key| show_toast(ui, &done, MessageKind::Success),
+            );
         });
 }
 
-/// Whether `variant` is a saved one (its row offers rename and delete).
-fn is_saved(variant: &ColorVariant) -> bool {
-    variant.provenance == VariantProvenance::User
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma::optics::{
-        absorption::{AbsorptionBand, AbsorptionTensor},
-        materials::AbsorptionUnit,
-    };
-
-    fn sapphire_host() -> GemMaterial {
-        GemMaterial::sapphire()
-    }
-
-    fn host_named(name: &str) -> GemMaterial {
-        GemMaterial::new_custom(name, 1.5, 0.01, 0.0, [0.0; 3])
-    }
-
-    /// A saved Sapphire variant.
-    fn saved(key: &str, label: &str) -> ColorVariant {
-        ColorVariant {
-            key: key.to_owned(),
-            label: label.to_owned(),
-            material: "Sapphire".to_owned(),
-            absorption: AbsorptionTensor::uniaxial(
-                vec![AbsorptionBand::energy(540.0, 3000.0, 0.6)],
-                vec![AbsorptionBand::energy(450.0, 3000.0, 0.3)],
-            ),
-            unit: AbsorptionUnit::PerMm,
-            reference_path_mm: 7.0,
-            provenance: VariantProvenance::User,
-        }
-    }
-
-    #[test]
-    fn the_material_default_leads_and_the_saved_variants_follow_the_built_in_ones() {
-        let rows = rows_for(&sapphire_host(), &[saved("user.1", "Mine")]);
-        assert_eq!(rows[0].variant.label, "Material Default");
-        assert!(!rows[0].saved, "the material's own color is read-only");
-        assert_eq!(rows[0].detail, "The material's own color");
-        let last = rows.last().expect("rows");
-        assert_eq!(last.variant.key, "user.1");
-        assert!(last.saved && !last.estimated);
-        assert_eq!(last.detail, "Saved by you");
-        assert!(
-            rows[..rows.len() - 1].iter().all(|row| !row.saved),
-            "built-in rows are never offered rename or delete"
-        );
-    }
-
-    #[test]
-    fn a_saved_variant_of_another_material_is_not_listed() {
-        let mut other = saved("user.2", "Rubies");
-        other.material = "Ruby".to_owned();
-        let rows = rows_for(&sapphire_host(), &[other]);
-        assert!(rows.iter().all(|row| row.variant.key != "user.2"));
-    }
-
-    #[test]
-    fn a_saved_variant_that_no_longer_fits_the_material_is_still_listed() {
-        // An isotropic color on a pleochroic material would not be offered in the combo, but it
-        // must stay reachable here so it can be renamed or deleted.
-        let mut flat = saved("user.3", "Flat");
-        flat.absorption = AbsorptionTensor::isotropic(flat.absorption.o_ray.clone());
-        let rows = rows_for(&sapphire_host(), &[flat]);
-        assert!(rows.iter().any(|row| row.variant.key == "user.3"));
-    }
-
-    #[test]
-    fn a_custom_material_lists_only_its_saved_variants() {
-        let mut mine = saved("user.4", "Mine");
-        mine.material = "My Own Corundum".to_owned();
-        let rows = rows_for(&host_named("My Own Corundum"), &[mine]);
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].saved);
-    }
-
-    #[test]
-    fn every_row_has_a_tooltip_and_a_swatch_and_a_pleochroic_one_names_its_directions() {
-        for row in rows_for(&sapphire_host(), &[saved("user.1", "Mine")]) {
-            assert!(!row.tip.is_empty(), "{}", row.variant.label);
-            assert!(!row.tip.contains("colour"), "{}", row.variant.label);
-        }
-        let mine = row_of(&sapphire_host(), &saved("user.1", "Mine"));
-        assert!(mine.tip.contains("Along the Axis: "), "{}", mine.tip);
-        assert!(mine.tip.contains(" / Across the Axis: "));
-        let diamond = rows_for(&GemMaterial::diamond(), &[]);
-        assert!(diamond[0].tip.starts_with("Face-up color: "));
-    }
-
-    #[test]
-    fn an_estimated_built_in_is_marked_and_names_its_source() {
-        let mut variant = saved("sapphire.estimated", "Estimated One");
-        variant.provenance = VariantProvenance::BuiltIn {
-            sources: vec!["Fe3+ bands of the corundum host; estimated".to_owned()],
-            fit_record: None,
-            estimated: true,
-        };
-        let row = row_of(&sapphire_host(), &variant);
-        assert!(row.estimated && !row.saved);
-        assert_eq!(row.detail, "Fe3+ bands of the corundum host; estimated");
-        assert!(
-            row.tip
-                .ends_with("Estimated: Fe3+ bands of the corundum host; estimated"),
-            "{}",
-            row.tip
-        );
-        // A measured built-in carries its source but no mark.
-        variant.provenance = VariantProvenance::BuiltIn {
-            sources: vec!["Rossman spectrum".to_owned()],
-            fit_record: None,
-            estimated: false,
-        };
-        let measured = row_of(&sapphire_host(), &variant);
-        assert!(!measured.estimated);
-        assert!(!measured.tip.contains("Estimated"));
-    }
-
-    #[test]
-    fn duplicating_makes_an_editable_copy_with_a_unique_name() {
-        let builtin = rows_for(&sapphire_host(), &[])[0].variant.clone();
-        let copy = copy_of(&builtin, &["Material Default".to_owned()]);
-        assert_eq!(copy.key, "", "the store gives it a key");
-        assert_eq!(copy.label, "Material Default Copy");
-        assert_eq!(copy.provenance, VariantProvenance::User);
-        assert_eq!(copy.material, builtin.material);
-        // Sapphire's own color is per model unit; its saved copy is per millimeter at the 7 mm
-        // width, in the same pleochroic form.
-        assert_eq!(builtin.unit, AbsorptionUnit::ModelUnit);
-        assert_eq!(copy.unit, AbsorptionUnit::PerMm);
-        assert!((copy.reference_path_mm - 7.0).abs() < 1e-6);
-        assert!(copy.absorption.is_pleochroic);
-        assert_eq!(
-            tensor_rank(&copy.absorption),
-            tensor_rank(&builtin.absorption)
-        );
-        let again = copy_of(&builtin, &["Material Default Copy".to_owned()]);
-        assert_eq!(again.label, "Material Default Copy 2");
-        let of_saved = copy_of(&saved("user.1", "Mine"), &[]);
-        assert_eq!(of_saved.label, "Mine Copy");
-    }
-
-    /// The copy looks like the original in a 7 mm stone: the conversion keeps the color.
-    #[test]
-    fn a_converted_copy_has_the_color_of_the_original() {
-        let host = sapphire_host();
-        let original = rows_for(&host, &[])[0].variant.clone();
-        let copy = copy_of(&original, &[]);
-        let before = face_up_swatch(&original.absorption, original.unit, 7.0, &host).srgb;
-        let after = face_up_swatch(&copy.absorption, copy.unit, 7.0, &host).srgb;
-        for (b, a) in before.iter().zip(after) {
-            assert!(b.abs_diff(a) <= 1, "{before:?} vs {after:?}");
-        }
-        // A per-millimeter source is copied bit for bit, width included.
-        let mut mine = saved("user.1", "Mine");
-        mine.reference_path_mm = 10.0;
-        let again = copy_of(&mine, &[]);
-        assert_eq!(again.absorption, mine.absorption);
-        assert_eq!(again.unit, AbsorptionUnit::PerMm);
-        assert!((again.reference_path_mm - 10.0).abs() < 1e-6);
-    }
-
-    /// A row's chip is the face-up color for the stone width the variant carries.
-    #[test]
-    fn a_rows_chip_is_the_face_up_color_at_its_calibrated_width() {
-        let host = sapphire_host();
-        let mut light = saved("user.1", "Mine");
-        light.absorption = AbsorptionTensor::uniaxial(
-            vec![AbsorptionBand::energy(540.0, 3000.0, 0.03)],
-            vec![AbsorptionBand::energy(450.0, 3000.0, 0.02)],
-        );
-        for width in [7.0_f32, 12.0] {
-            light.reference_path_mm = width;
-            let expected = face_up_swatch(&light.absorption, light.unit, f64::from(width), &host);
-            assert_eq!(row_of(&host, &light).swatch, expected.srgb, "{width} mm");
-        }
-    }
-
-    /// A vault a worker holds is not waited for: the answer is the busy sentence.
-    #[test]
-    fn a_busy_vault_is_reported_not_waited_for() {
-        let vault = Mutex::new(Database::new(Some(":memory:")).expect("in-memory vault"));
-        let held = vault.lock().expect("free");
-        let busy = with_vault(&vault, |db| user_color_variants(db, "Sapphire"));
-        assert_eq!(busy, Err(VAULT_BUSY.to_owned()));
-        drop(held);
-        let free = with_vault(&vault, |db| user_color_variants(db, "Sapphire"));
-        assert_eq!(free, Ok(Vec::new()));
-    }
-
-    #[test]
-    fn a_duplicate_of_a_built_in_is_saved_and_listed_as_a_saved_variant() {
-        let db = Database::new(Some(":memory:")).expect("in-memory vault");
-        let original = rows_for(&sapphire_host(), &[])[0].variant.clone();
-        let copy = copy_of(&original, &[]);
-        let key = save_user_color_variant(&db, &copy).expect("saved");
-        let listed = user_color_variants(&db, "Sapphire").expect("read");
-        let rows = rows_for(&sapphire_host(), &listed);
-        let row = rows.last().expect("rows");
-        assert_eq!(row.variant.key, key);
-        assert!(row.saved);
-        assert_eq!(row.variant.label, "Material Default Copy");
-        // Renamed and deleted like any saved variant.
-        rename_user_color_variant(&db, &key, "Renamed").expect("renamed");
-        assert_eq!(
-            user_color_variants(&db, "Sapphire").expect("read")[0].label,
-            "Renamed"
-        );
-        assert!(delete_user_color_variant(&db, &key).expect("deleted"));
-        assert_eq!(
-            user_color_variants(&db, "Sapphire").expect("read"),
-            [] as [ColorVariant; 0]
-        );
-    }
-
-    #[test]
-    fn the_material_list_has_the_custom_ones_first_and_finds_a_name_ignoring_case() {
-        let custom = vec![GemMaterial::new_custom("My Own", 1.5, 0.01, 0.0, [0.0; 3])];
-        let names = material_names(&custom);
-        assert_eq!(names[0], "My Own");
-        assert!(names.iter().any(|name| name == "Sapphire"));
-        assert_eq!(index_of(&names, "my own"), 0);
-        let sapphire = index_of(&names, " sapphire ");
-        assert_eq!(names[sapphire], "Sapphire");
-        assert_eq!(index_of(&names, "No Such Material"), 0);
-    }
-
-    #[test]
-    fn the_note_explains_an_empty_saved_list() {
-        let none = rows_for(&sapphire_host(), &[]);
-        assert!(note_for(&none).contains("Save as Variant"));
-        let one = rows_for(&sapphire_host(), &[saved("user.1", "Mine")]);
-        assert_eq!(note_for(&one), "");
-        let custom_none = rows_for(&host_named("No Such Material"), &[]);
-        assert!(note_for(&custom_none).contains("no color variants yet"));
-    }
-}
+mod tests;

@@ -54,7 +54,7 @@ pub fn hdr_route(
         return if assets.is_some() {
             HdrRoute::Serve
         } else {
-            refuse("this server does not render HDR environments (it keeps no asset cache)")
+            refuse("this server does not render HDR maps (it keeps no asset cache)")
         };
     };
     let coordinator = &session.coordinator;
@@ -71,14 +71,16 @@ pub fn hdr_route(
         return HdrRoute::Serve;
     }
     refuse(
-        "no render lane of this coordinator renders HDR environments: it has no own lane (--render) and \
+        "no render lane of this coordinator renders HDR maps: it has no own lane (--render) and \
          no joined worker with an asset cache",
     )
 }
 
-/// Whether a coordinator with joined `workers` advertises `hdr` to viewers: it holds an
-/// asset cache (`holds_assets`) and its own lane renders HDR (`own.hdr`) or at least one
-/// joined worker does.
+/// Whether a coordinator advertises `hdr` to viewers.
+///
+/// It does when it holds an asset cache (`holds_assets`) and its own lane renders HDR
+/// (`own.hdr`) or at least one of its joined `workers` does (an empty [`Capacity`] when none
+/// joined).
 #[must_use]
 pub fn coordinator_advertises_hdr(
     own: Option<&RenderCapability>,

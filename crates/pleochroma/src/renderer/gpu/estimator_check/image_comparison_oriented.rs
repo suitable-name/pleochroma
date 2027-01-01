@@ -10,6 +10,8 @@ use crate::optics::{
     raytracer::LightingPreset,
 };
 
+use crate::renderer::gpu::self_check_error::SelfCheck;
+
 use super::image_comparison::{
     ImageComparisonResult, run_image_comparison_for, run_image_comparison_hdr_for,
 };
@@ -28,10 +30,13 @@ pub(super) fn with_preset(material: GemMaterial, preset_owner: &str, preset: &st
 /// # Panics
 ///
 /// Panics if `"Ruby"` or its `"Star Silk"` preset is ever removed.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_image_comparison_star_ruby(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> ImageComparisonResult {
+) -> SelfCheck<ImageComparisonResult> {
     let ruby = GemMaterial::by_name("Ruby")
         .expect("\"Ruby\" is a built-in material in GemMaterial::all_materials()");
     let material = with_preset(ruby, "Ruby", "Star Silk");
@@ -44,10 +49,13 @@ pub fn run_image_comparison_star_ruby(
 /// # Panics
 ///
 /// Panics if `"Ruby"` or its `"Star Silk"` preset is ever removed.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_image_comparison_star_ruby_hdr(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> ImageComparisonResult {
+) -> SelfCheck<ImageComparisonResult> {
     let ruby = GemMaterial::by_name("Ruby")
         .expect("\"Ruby\" is a built-in material in GemMaterial::all_materials()");
     run_image_comparison_hdr_for(ctx, &with_preset(ruby, "Ruby", "Star Silk"))
@@ -68,10 +76,13 @@ fn with_default_structure(name: &str) -> GemMaterial {
 /// # Panics
 ///
 /// Panics if `"Precious Opal (White)"` is ever removed.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_image_comparison_opal_hdr(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> ImageComparisonResult {
+) -> SelfCheck<ImageComparisonResult> {
     run_image_comparison_hdr_for(ctx, &with_default_structure("Precious Opal (White)"))
 }
 
@@ -81,41 +92,53 @@ pub fn run_image_comparison_opal_hdr(
 /// # Panics
 ///
 /// Panics if `"Labradorite"` is ever removed.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_image_comparison_labradorite_hdr(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> ImageComparisonResult {
+) -> SelfCheck<ImageComparisonResult> {
     run_image_comparison_hdr_for(ctx, &with_default_structure("Labradorite"))
 }
 
 /// The zoned dichroic rim (a uniaxial zoned host) with corundum's Star Silk: the one kind of
 /// stone whose pipeline keeps the zoned oriented estimator compiled in (`ZONED_ORIENTED`).
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_image_comparison_star_zoned_rim(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> ImageComparisonResult {
+) -> SelfCheck<ImageComparisonResult> {
     let rim = crate::renderer::gpu::zoned_cases::ZonedImageCase::DichroicRim.material();
     let material = with_preset(rim, "Sapphire", "Star Silk");
     run_image_comparison_for(ctx, &material, &[], LightingPreset::Daylight)
 }
 
-/// The bicolour zoned opal (a zoned host that also holds a Bragg domain structure).
+/// The bicolor zoned opal (a zoned host that also holds a Bragg domain structure).
 ///
 /// The zoned Bragg estimator renders it (`bounce_scatter_sample_zoned_bragg`): the zoned and the
 /// structure paths together, under the Daylight studio rig.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_image_comparison_zoned_opal(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> ImageComparisonResult {
+) -> SelfCheck<ImageComparisonResult> {
     let material = crate::renderer::gpu::zoned_cases::zoned_opal_material();
     run_image_comparison_for(ctx, &material, &[], LightingPreset::Daylight)
 }
 
 /// [`run_image_comparison_zoned_opal`] under the non-uniform HDR map.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_image_comparison_zoned_opal_hdr(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> ImageComparisonResult {
+) -> SelfCheck<ImageComparisonResult> {
     let material = crate::renderer::gpu::zoned_cases::zoned_opal_material();
     run_image_comparison_hdr_for(ctx, &material)
 }
@@ -126,10 +149,13 @@ pub fn run_image_comparison_zoned_opal_hdr(
 /// # Panics
 ///
 /// Panics if `"Diamond"` or corundum's `"Star Silk"` preset is ever removed.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_image_comparison_star_diamond(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> ImageComparisonResult {
+) -> SelfCheck<ImageComparisonResult> {
     let diamond = GemMaterial::by_name("Diamond")
         .expect("\"Diamond\" is a built-in material in GemMaterial::all_materials()");
     let material = with_preset(diamond, "Sapphire", "Star Silk");

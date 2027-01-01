@@ -1,7 +1,6 @@
-//! M7, break facets: a new tier between the girdle and the mains, on the crown or the pavilion side
-//! (blueprint 3.5).
+//! M7, break facets: a new tier between the girdle and the mains, on the crown or the pavilion side.
 //!
-//! The tier is appended to its block and cut to a corner on the girdle line (H1): a corner where a
+//! The tier is appended to its block and cut to a corner on the girdle line: a corner where a
 //! girdle tier meets tiers of the tier's own side. That keeps the girdle level; steps 4 and 5 of
 //! the gate are the test, and a break that scallops the girdle is dropped there.
 
@@ -41,7 +40,7 @@ pub const BREAK_MIN_MAIN_SHARE: f64 = 0.10;
 /// A point is on a girdle wall when its distance from the wall plane is at most this, in design units.
 const GIRDLE_TOUCH_TOLERANCE: f64 = 1e-4;
 
-/// The weaknesses M7 is tried for (blueprint 3.6): S3, S5, S6 and S9.
+/// The weaknesses M7 is tried for: S3, S5, S6 and S9.
 const BREAK_ADDRESSES: [WeaknessKind; 4] = [
     WeaknessKind::Static,
     WeaknessKind::SmallTiltWindow,
@@ -58,7 +57,7 @@ pub struct BreakFacets;
 pub struct BreakParams {
     /// The side of the girdle the new tier is on: the crown or the pavilion.
     pub block: Block,
-    /// The index set of the new tier: a complete orbit on the gear (blueprint 3.4).
+    /// The index set of the new tier: a complete orbit on the gear.
     pub index_set: Vec<f64>,
     /// The angle of the new tier, signed: positive on the crown, negative on the pavilion.
     pub angle_deg: f64,

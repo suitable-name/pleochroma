@@ -1,5 +1,6 @@
 use crate::model::{
-    angle::AngleSetting, field_set::FieldSet, file::AttachedFile, frosting::StoredTierFrosting,
+    angle::AngleSetting, damaged::DamagedRow, field_set::FieldSet, file::AttachedFile,
+    frosting::StoredTierFrosting,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +63,15 @@ pub struct DiagramListItem {
     /// the query cost.
     #[serde(default)]
     pub ignored: bool,
+    /// The revision stamp of the row (`diagram_entries.updated_at`), read in the same statement
+    /// as the rest of the row so a reply built from a list is one snapshot. `None` for a row that
+    /// predates the column and for a row built outside the database.
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+    /// How many of the design's tiers are concave (`diagram_details.concave_tiers`); `0` for a
+    /// planar design and for a row built outside the database.
+    #[serde(default)]
+    pub concave_tiers: u32,
 }
 
 /// One attachment's metadata -- id, name, url, and byte size -- WITHOUT its content.
@@ -93,6 +103,9 @@ pub struct AttachedFileMeta {
 /// [`FullDiagramRecord`], since it must never carry attachment content), so dropping
 /// these fields here would blank the matching `apps/pleochroma-cut` detail-pane chips
 /// for every remote-browsed design.
+///
+/// This is the BROWSING form of a design: it may be incomplete ([`Self::damaged`]). No save
+/// method takes it, and a save over a design with damaged rows is refused.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullDiagramMeta {
     /// Identifier of the library entry.
@@ -157,6 +170,11 @@ pub struct FullDiagramMeta {
     /// tiers ascending; empty for a design without frosting.
     #[serde(default)]
     pub frosting: Vec<StoredTierFrosting>,
+    /// The attachment and angle rows that do not decode and are therefore missing from
+    /// [`Self::attached_files`] and [`Self::angle_settings`]; empty for a complete record. An
+    /// empty list beside an empty attachment list means the design has no attachments.
+    #[serde(default)]
+    pub damaged: Vec<DamagedRow>,
 }
 
 /// Carries every `diagram_details` column [`crate::model::detail::FacetingDiagramDetail`] has.

@@ -14,7 +14,7 @@
 //! cargo test -p pleochroma-cut-core --lib --release -- --ignored inclusion_edit_timings --nocapture
 //! ```
 //!
-//! Each mesh prints one `MEASURE CJ-11` line for the import (`import_ms`, `root_mb` the bytes
+//! Each mesh prints one `MEASURE inclusion` line for the import (`import_ms`, `root_mb` the bytes
 //! the imported root holds) and one line per edit count. The columns of an edit line:
 //!
 //! - `case`, `triangles` (of the mesh before any edit), `inclusion_triangles` (of each edit),
@@ -208,7 +208,7 @@ fn print_row(label: &str, triangles: usize, edits: &[Edit], count: usize) {
     let added: usize = part.iter().map(|e| e.root_bytes).sum();
     let shared: usize = part.iter().map(|e| e.shared_bytes).sum();
     println!(
-        "MEASURE CJ-11 case={label} triangles={triangles} inclusion_triangles={INCLUSION_TRIANGLES} \
+        "MEASURE inclusion case={label} triangles={triangles} inclusion_triangles={INCLUSION_TRIANGLES} \
          edits={count} total_ms={:.3} mean_ms={:.3} first_ms={:.3} last_ms={:.3} \
          registry_added_mb={:.3} shared_with_previous_mb={:.3} last_root_mb={:.3} held_mb={:.3}",
         ms(total),
@@ -231,7 +231,7 @@ fn measure_mesh(label: &str, segments: usize, rings: usize) {
     let import = start.elapsed();
     let (root, _) = root_bytes(&base);
     println!(
-        "MEASURE CJ-11 case={label} triangles={} vertices={} import_ms={:.3} root_mb={:.3}",
+        "MEASURE inclusion case={label} triangles={} vertices={} import_ms={:.3} root_mb={:.3}",
         tris.len(),
         points.len(),
         ms(import),
@@ -249,7 +249,7 @@ fn measure_mesh(label: &str, segments: usize, rings: usize) {
 #[ignore = "timing tool: measures the time and the bytes of inclusion edits on a large mesh rough; run with --release -- --ignored --nocapture"]
 fn inclusion_edit_timings() {
     println!(
-        "MEASURE CJ-11 columns: per mesh the import time and the bytes of its root, then per edit \
+        "MEASURE inclusion columns: per mesh the import time and the bytes of its root, then per edit \
          count the summed, mean, first and last time of add_inclusion_points in ms, the megabytes \
          of the combined meshes of the edits (what registering each as a root would hold), the \
          part of them that equals the previous mesh's arrays, the megabytes of the last combined \

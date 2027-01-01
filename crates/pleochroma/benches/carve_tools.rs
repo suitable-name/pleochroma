@@ -8,16 +8,16 @@
 //!
 //! Cases:
 //!
-//! - `g8_carve_one_ball`: one ball, the cost of a single tool.
-//! - `g8_carve_balls_same_size`: eight balls of one radius (a faces cache per size would build the
-//!   faces once).
-//! - `g8_carve_balls_mixed_sizes`: eight balls of six different radii (a cache per size builds
-//!   them six times, so a fix saves less here than on the same-size case).
-//! - `g8_carve_swept_balls`: eight balls swept across their axis (capsules: 320 icosphere planes
+//! - `carve_one_ball`: one ball, the cost of a single tool.
+//! - `carve_balls_same_size`: eight balls of one radius (every tool builds the faces of an
+//!   identical polytope).
+//! - `carve_balls_mixed_sizes`: eight balls of six different radii (every tool builds the
+//!   faces of its own polytope, six distinct ones among the eight).
+//! - `carve_swept_balls`: eight balls swept across their axis (capsules: 320 icosphere planes
 //!   plus the flats of the stroke).
-//! - `g8_tessellate_balls`: `tessellate_tool` alone for the eight same-size balls (the polytope
+//! - `tessellate_balls`: `tessellate_tool` alone for the eight same-size balls (the polytope
 //!   without its faces).
-//! - `g8_tool_bounds_balls`: `tool_bounds` alone for the eight same-size balls (the call the cut
+//! - `tool_bounds_balls`: `tool_bounds` alone for the eight same-size balls (the call the cut
 //!   core makes per tool and per pair).
 //!
 //! The carve cases reach `concave::build` in `geometry/stone_metrics/concave.rs`, which calls
@@ -27,7 +27,7 @@
 //! there, so those two cases cost little and show that the volume-constant part is cheap.
 //!
 //! Run: `cargo bench -p pleochroma --bench carve_tools`; one case:
-//! `cargo bench -p pleochroma --bench carve_tools -- g8_carve_balls_same_size`.
+//! `cargo bench -p pleochroma --bench carve_tools -- carve_balls_same_size`.
 //!
 //! Profile, on the Linux server: `cargo bench -p pleochroma --bench carve_tools --no-run` (cargo
 //! prints the path of the bench binary), then
@@ -104,10 +104,10 @@ fn carve(bencher: divan::Bencher, tools: &[ToolPrimitive]) {
 
 /// One ball: the cost of a single tool's polytope, faces and clipping.
 ///
-/// Serves the carved-mesh finding (tessellation data rebuilt per tool). A faces cache changes
-/// nothing here (one tool, one size); it is the unit the other carve cases are read in.
+/// Measures the carved mesh (tessellation data built per tool). One tool, one size: it is
+/// the unit the other carve cases are read in.
 #[divan::bench(sample_count = 20)]
-fn g8_carve_one_ball(bencher: divan::Bencher) {
+fn carve_one_ball(bencher: divan::Bencher) {
     carve(
         bencher,
         &[ToolPrimitive::ball(Vec3::new(0.0, 1.1, 0.0), 0.4)],
@@ -116,31 +116,29 @@ fn g8_carve_one_ball(bencher: divan::Bencher) {
 
 /// Eight balls of one radius.
 ///
-/// Serves the carved-mesh finding. Every tool rebuilds the 320 faces of an identical polytope;
-/// a faces cache per tool size should make this case the cost of one build plus eight cheap
-/// scaled copies, the largest saving of the carve cases.
+/// Measures the carved mesh. Every tool builds the 320 faces of an identical polytope, eight
+/// builds in all.
 #[divan::bench(sample_count = 20)]
-fn g8_carve_balls_same_size(bencher: divan::Bencher) {
+fn carve_balls_same_size(bencher: divan::Bencher) {
     carve(bencher, &same_size_balls());
 }
 
 /// Eight balls of six different radii.
 ///
-/// Serves the carved-mesh finding. A cache per tool size builds the faces six times here, so
-/// its saving is smaller than on the same-size case; if the fix scales the unit faces instead,
-/// the two cases cost the same afterwards.
+/// Measures the carved mesh. Every tool builds the faces of its own polytope; the eight
+/// tools have six distinct polytopes.
 #[divan::bench(sample_count = 20)]
-fn g8_carve_balls_mixed_sizes(bencher: divan::Bencher) {
+fn carve_balls_mixed_sizes(bencher: divan::Bencher) {
     carve(bencher, &balls(&MIXED_RADII));
 }
 
 /// Eight balls swept across their axis by 0.1 along `x`.
 ///
-/// Serves the carved-mesh finding for the swept ball (the capsule's 368 planes, each face clipped
-/// against 367 others). Every ball has the same radius (0.35), so a cache per size and sweep
-/// builds the faces once.
+/// Measures the carved mesh for the swept ball (the capsule's 368 planes, each face clipped
+/// against 367 others). Every ball has the same radius (0.35) and the same sweep, so the eight
+/// polytopes are identical.
 #[divan::bench(sample_count = 10)]
-fn g8_carve_swept_balls(bencher: divan::Bencher) {
+fn carve_swept_balls(bencher: divan::Bencher) {
     let tools: Vec<ToolPrimitive> = balls(&[0.35; 8])
         .into_iter()
         .map(|tool| tool.with_sweep(ToolSweep::AcrossAxis, 0.1, Vec3::X))
@@ -150,11 +148,11 @@ fn g8_carve_swept_balls(bencher: divan::Bencher) {
 
 /// `tessellate_tool` for the eight same-size balls: the polytope's planes, not its faces.
 ///
-/// Serves the carved-mesh finding (the icosphere and its volume constant per tool). Both sit in
+/// Measures the carved mesh (the icosphere and its volume constant per tool). Both sit in
 /// a `LazyLock`, so this case stays small; it bounds the saving a cache can still bring on the
 /// polytope side.
 #[divan::bench(sample_count = 30)]
-fn g8_tessellate_balls(bencher: divan::Bencher) {
+fn tessellate_balls(bencher: divan::Bencher) {
     let tools = same_size_balls();
     bencher.bench_local(|| {
         for tool in black_box(&tools) {
@@ -165,11 +163,11 @@ fn g8_tessellate_balls(bencher: divan::Bencher) {
 
 /// `tool_bounds` for the eight same-size balls.
 ///
-/// Serves the carved-mesh finding (the bounds call needs the same volume constant). The cut core
+/// Measures the carved mesh (the bounds call needs the same volume constant). The cut core
 /// calls this per tool and per pair of tools in its manufacturability checks; the case shows the
 /// price of one such call.
 #[divan::bench(sample_count = 30)]
-fn g8_tool_bounds_balls(bencher: divan::Bencher) {
+fn tool_bounds_balls(bencher: divan::Bencher) {
     let tools = same_size_balls();
     bencher.bench_local(|| {
         for tool in black_box(&tools) {

@@ -28,15 +28,18 @@
 //! a block) is not modelled, and the white frame's own block offsets are not estimated (the
 //! flat white frame is averaged over several exposures).
 
+use pleochroma::cast::f64_to_f32;
+
 use super::{
     demosaic::demosaic_variance_factor,
-    linear::{LinearImage, PhotometryError, SourceKind},
+    frame_stack::{CalibrationBuilder, CalibrationOptions},
+    linear::{FrameFacts, LinearImage, PhotometryError},
     mask::{PixelMask, flag},
-    noise::{NoiseModel, NoiseOptions, estimate_noise},
+    noise::{NoiseModel, NoiseOptions},
     resample::{ResampleOptions, ResampleSource, ResampledImage, WorkingGrid, resample},
     srgb::{
-        COMPRESSION_SIGMA_ENCODED, JPEG_BLOCK, StoneCompression, block_dc_variance,
-        encoding_variance_with, estimate_compression_sigma, estimate_stone_compression,
+        COMPRESSION_SIGMA_ENCODED, CompressionSums, JPEG_BLOCK, StoneCompression,
+        block_dc_variance, encoding_variance_with, estimate_stone_compression,
     },
 };
 
@@ -50,75 +53,40 @@ pub struct CalibrationFrames {
     pub dark: Vec<LinearImage>,
 }
 
-/// The mean of several frames of one size, and how many there were.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the pixel storage precision; the per-channel mean is a normal-range float"
-)]
-fn average(frames: &[LinearImage]) -> Result<(LinearImage, usize), PhotometryError> {
-    let first = frames.first().ok_or(PhotometryError::NoFrames)?;
-    let mut sum = vec![[0.0_f64; 3]; first.pixels.len()];
-    for frame in frames {
-        first.require_same_size(frame)?;
-        for (acc, pixel) in sum.iter_mut().zip(&frame.pixels) {
-            for c in 0..3 {
-                acc[c] += f64::from(pixel[c]);
-            }
-        }
-    }
-    let n = frames.len() as f64;
-    // The metadata of the first frame, the mean pixels: no copy of the first frame's pixels.
-    let mean = LinearImage {
-        width: first.width,
-        height: first.height,
-        pixels: sum
-            .iter()
-            .map(|s| [(s[0] / n) as f32, (s[1] / n) as f32, (s[2] / n) as f32])
-            .collect(),
-        variance: None,
-        full_scale: first.full_scale,
-        source: first.source,
-        non_linear_source: first.non_linear_source,
-        meta: first.meta.clone(),
-        colour: first.colour.clone(),
-        demosaiced: first.demosaiced,
-        non_srgb_profile: first.non_srgb_profile,
-    };
-    Ok((mean, frames.len()))
+#[cfg(test)]
+thread_local! {
+    /// How many mean frames this thread has built.
+    static MEAN_FRAME_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The number of mean frames this thread has built so far: the mechanism a test counts,
+/// so that a transmittance that averages the white stack again is seen.
+#[cfg(test)]
+pub(super) fn mean_frame_builds() -> u64 {
+    MEAN_FRAME_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Counts one mean frame (tests only).
+#[cfg(test)]
+pub(super) fn count_mean_frame_build() {
+    MEAN_FRAME_BUILDS.with(|count| count.set(count.get() + 1));
+}
+
+/// Counts one mean frame (tests only; nothing in a normal build).
+#[cfg(not(test))]
+pub(super) const fn count_mean_frame_build() {}
+
 impl CalibrationFrames {
-    /// The mean white frame and the number of frames averaged.
-    ///
-    /// # Errors
-    ///
-    /// [`PhotometryError::NoFrames`] without a white frame; a size error for mixed sizes.
-    pub fn mean_white(&self) -> Result<(LinearImage, usize), PhotometryError> {
-        average(&self.white)
-    }
-
-    /// The mean dark frame and the number of frames averaged; an all-zero frame of the white
-    /// frame's size (counted as one frame) when there is no dark frame, since RAW black levels
-    /// are already removed.
-    ///
-    /// # Errors
-    ///
-    /// [`PhotometryError::NoFrames`] without a white frame and no dark frame (the size comes
-    /// from the first white frame); a size error for mixed dark frame sizes.
-    pub fn mean_dark(&self) -> Result<(LinearImage, usize), PhotometryError> {
-        if self.dark.is_empty() {
-            // The size only: the white frames are not averaged again for it.
-            let white = self.white.first().ok_or(PhotometryError::NoFrames)?;
-            let zero = LinearImage::filled(white.width, white.height, [0.0; 3], SourceKind::Raw)?;
-            return Ok((zero, 1));
-        }
-        average(&self.dark)
-    }
-
-    /// All the frames, white first, for the noise estimate.
+    /// The size and shooting data of every white frame.
     #[must_use]
-    pub fn all_frames(&self) -> Vec<&LinearImage> {
-        self.white.iter().chain(&self.dark).collect()
+    pub fn white_facts(&self) -> Vec<FrameFacts> {
+        self.white.iter().map(LinearImage::facts).collect()
+    }
+
+    /// The size and shooting data of every dark frame.
+    #[must_use]
+    pub fn dark_facts(&self) -> Vec<FrameFacts> {
+        self.dark.iter().map(LinearImage::facts).collect()
     }
 }
 
@@ -128,16 +96,11 @@ pub struct TransmittanceOptions {
     /// A pixel is masked when `white - dark` is below this many standard deviations of its own
     /// noise in any channel (default 3).
     pub min_snr: f32,
-    /// Saturation limit as a fraction of each frame's full scale (default 0.98).
-    pub saturation_fraction: f32,
 }
 
 impl Default for TransmittanceOptions {
     fn default() -> Self {
-        Self {
-            min_snr: 3.0,
-            saturation_fraction: 0.98,
-        }
+        Self { min_snr: 3.0 }
     }
 }
 
@@ -190,12 +153,7 @@ impl TransmittanceImage {
             let factors = [0, 1, 2].map(|c| demosaic_variance_factor(c, grid.scale));
             for variance in &mut image.variance {
                 for c in 0..3 {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "f32 is the image-variance storage precision; the factor is in 1..=8"
-                    )]
-                    let factor = factors[c] as f32;
-                    variance[c] *= factor;
+                    variance[c] *= f64_to_f32(factors[c]);
                 }
             }
         }
@@ -235,11 +193,7 @@ impl TransmittanceImage {
         // The independent average of the block variance is `var_dc / N`; the correlated one is
         // `var_dc * min(1, 64 / N)`, i.e. a factor `min(N, 64)` on top.
         let photo_pixels = grid.scale * grid.scale;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the factor is in 1..=64; f32 is the image-variance storage precision"
-        )]
-        let factor = photo_pixels.min((JPEG_BLOCK * JPEG_BLOCK) as f64).max(1.0) as f32;
+        let factor = f64_to_f32(photo_pixels.min((JPEG_BLOCK * JPEG_BLOCK) as f64).max(1.0));
         for (total, dc) in image.variance.iter_mut().zip(&block.variance) {
             for c in 0..3 {
                 total[c] = dc[c].mul_add(factor, total[c]);
@@ -249,17 +203,25 @@ impl TransmittanceImage {
     }
 }
 
-/// The calibration of one view: its frames, the noise model estimated from them, and their two
-/// mean frames.
+/// The calibration of one view: the two mean frames, the noise model and what else the
+/// transmittance needs of the white and dark frames. The frames themselves are not kept.
 ///
 /// The mean white and dark frames are averaged once, when the calibration is built, and every
 /// transmittance, white-frame level image and mean level of the view reads them from here.
+/// [`CalibrationBuilder`] makes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewCalibration {
-    frames: CalibrationFrames,
-    noise: NoiseModel,
-    white: (LinearImage, usize),
-    dark: (LinearImage, usize),
+    pub(super) noise: NoiseModel,
+    pub(super) white: (LinearImage, usize),
+    pub(super) dark: (LinearImage, usize),
+    pub(super) white_facts: Vec<FrameFacts>,
+    pub(super) dark_facts: Vec<FrameFacts>,
+    /// A bit per channel of every pixel clipped in any white frame.
+    pub(super) clipped: Vec<u8>,
+    /// Of the first white frame.
+    pub(super) compression: Option<CompressionSums>,
+    /// Saturation limit as a fraction of each frame's full scale.
+    pub(super) saturation_fraction: f32,
 }
 
 impl ViewCalibration {
@@ -268,13 +230,16 @@ impl ViewCalibration {
     /// # Errors
     ///
     /// [`PhotometryError::NoFrames`] without a white frame, a size error for frames of mixed
-    /// sizes, and the errors of [`estimate_noise`].
+    /// sizes, and the errors of [`estimate_noise`](super::estimate_noise).
     pub fn new(frames: CalibrationFrames, options: &NoiseOptions) -> Result<Self, PhotometryError> {
         if frames.white.is_empty() {
             return Err(PhotometryError::NoFrames);
         }
-        let noise = estimate_noise(&frames.all_frames(), options)?;
-        Self::from_parts(frames, noise)
+        let builder = CalibrationBuilder::new(CalibrationOptions {
+            noise: *options,
+            ..CalibrationOptions::default()
+        })?;
+        Self::fed(builder, frames)
     }
 
     /// The calibration of a view from its frames and a noise model that is already known.
@@ -287,20 +252,34 @@ impl ViewCalibration {
         frames: CalibrationFrames,
         noise: NoiseModel,
     ) -> Result<Self, PhotometryError> {
-        let white = frames.mean_white()?;
-        let dark = frames.mean_dark()?;
-        Ok(Self {
-            frames,
-            noise,
-            white,
-            dark,
-        })
+        let fraction = CalibrationOptions::default().saturation_fraction;
+        Self::fed(CalibrationBuilder::with_noise(noise, fraction), frames)
     }
 
-    /// The white and dark frames.
+    /// `builder` with all of `frames`, finished.
+    fn fed(
+        mut builder: CalibrationBuilder,
+        frames: CalibrationFrames,
+    ) -> Result<Self, PhotometryError> {
+        for frame in frames.white {
+            builder.add_white(frame)?;
+        }
+        for frame in frames.dark {
+            builder.add_dark(frame)?;
+        }
+        builder.finish()
+    }
+
+    /// The size and shooting data of the white frames.
     #[must_use]
-    pub const fn frames(&self) -> &CalibrationFrames {
-        &self.frames
+    pub fn white_frames(&self) -> &[FrameFacts] {
+        &self.white_facts
+    }
+
+    /// The size and shooting data of the dark frames.
+    #[must_use]
+    pub fn dark_frames(&self) -> &[FrameFacts] {
+        &self.dark_facts
     }
 
     /// The noise model of the view.
@@ -316,14 +295,14 @@ impl ViewCalibration {
     }
 
     /// The mean dark frame and the number of frames averaged; all zero and counted as one frame
-    /// when the view has no dark frame (see [`CalibrationFrames::mean_dark`]).
+    /// when the view has no dark frame, since RAW black levels are already removed.
     #[must_use]
     pub const fn mean_dark(&self) -> (&LinearImage, usize) {
         (&self.dark.0, self.dark.1)
     }
 
     /// The mean over the pixels of the mean white frame minus the mean dark frame (not below
-    /// zero), per colour channel: the camera RGB of the empty backlight.
+    /// zero), per color channel: the camera RGB of the empty backlight.
     #[must_use]
     pub fn mean_signal_rgb(&self) -> [f64; 3] {
         let (white, dark) = (&self.white.0, &self.dark.0);
@@ -359,10 +338,6 @@ impl ViewCalibration {
     ///
     /// As [`transmittance`](Self::transmittance), and [`PhotometryError::SizeMismatch`] when the
     /// mask and the stone photo differ in size.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one straight-line pipeline (validate, linearise, divide, propagate variance); splitting adds plumbing only"
-    )]
     pub fn transmittance_masked(
         &self,
         stone: &LinearImage,
@@ -381,31 +356,16 @@ impl ViewCalibration {
                 found: [mask.width(), mask.height()],
             });
         }
-        let (n_w, n_d) = (n_white as f32, n_dark as f32);
-        // The compression error of an 8-bit source. The stone's own term comes from the
-        // stone frame (a robust Laplacian: a flat frame compresses almost perfectly, a textured
-        // stone does not); the white and dark frames use the local variance of the first white
-        // frame, which is correctly tiny for a flat frame. The assumed constant only where the
-        // frame offers no usable estimate.
-        let compression_white = self
-            .frames
-            .white
-            .first()
-            .and_then(|frame| {
-                estimate_compression_sigma(frame, &self.noise, options.saturation_fraction)
-            })
-            .unwrap_or([COMPRESSION_SIGMA_ENCODED; 3]);
-        let compression_stone = if stone.variance.is_some() {
-            StoneCompression {
-                ac: compression_white,
-                block_dc: [0.0; 3],
-            }
-        } else {
-            estimate_stone_compression(stone, &self.noise, stone_mask, options.saturation_fraction)
-                .unwrap_or(StoneCompression {
-                    ac: [COMPRESSION_SIGMA_ENCODED; 3],
-                    block_dc: [0.0; 3],
-                })
+        let (compression_white, compression_stone) = self.compression_terms(stone, stone_mask);
+        let terms = PixelTerms {
+            white,
+            dark,
+            n_w: n_white as f32,
+            n_d: n_dark as f32,
+            compression_white,
+            compression_stone,
+            stone_limit: stone.full_scale * self.saturation_fraction,
+            white_limit: white.full_scale * self.saturation_fraction,
         };
         let count = stone.pixels.len();
         let mut values = Vec::with_capacity(count);
@@ -414,86 +374,20 @@ impl ViewCalibration {
         let has_block_term = compression_stone.block_dc.iter().any(|&v| v > 0.0);
         let mut block_variance = Vec::with_capacity(if has_block_term { count } else { 0 });
         let mut any_block = false;
-        let mut mask = PixelMask::new(stone.width, stone.height);
-        let stone_limit = stone.full_scale * options.saturation_fraction;
-        let white_limit = white.full_scale * options.saturation_fraction;
-        for (i, ((s, w), d)) in stone
-            .pixels
-            .iter()
-            .zip(&white.pixels)
-            .zip(&dark.pixels)
-            .enumerate()
-        {
+        let mut mask = stone.clear_mask();
+        for i in 0..count {
             let (x, y) = (i % stone.width, i / stone.width);
             let mut t = [0.0_f32; 3];
             let mut var = [f32::INFINITY; 3];
             let mut block = [0.0_f32; 3];
             let mut bits = 0_u8;
             for c in 0..3 {
-                // A clip in any one of the averaged white frames counts, not only in the mean.
-                if s[c] >= stone_limit
-                    || w[c] >= white_limit
-                    || self
-                        .frames
-                        .white
-                        .iter()
-                        .any(|f| f.pixels[i][c] >= f.full_scale * options.saturation_fraction)
-                {
-                    bits |= flag::SATURATED;
-                }
-                let span = w[c] - d[c];
-                // The sensor noise plus, for a source that went through an assumed transfer
-                // curve, the quantisation and compression variance of the encoding.
-                // A merged stone (HDR) brings its own sensor variance; the encoding of an
-                // 8-bit source adds to it exactly as it does to a single frame.
-                let sensor_s = stone
-                    .variance
-                    .as_ref()
-                    .map_or_else(|| self.noise.variance(c, s[c]), |v| v[i][c]);
-                let var_s = sensor_s
-                    + encoding_variance_with(
-                        stone.source,
-                        stone.non_linear_source,
-                        s[c],
-                        compression_stone.ac[c],
-                    );
-                let var_w = (self.noise.variance(c, w[c])
-                    + encoding_variance_with(
-                        white.source,
-                        white.non_linear_source,
-                        w[c],
-                        compression_white[c],
-                    ))
-                    / n_w;
-                let var_d = (self.noise.variance(c, d[c])
-                    + encoding_variance_with(
-                        dark.source,
-                        dark.non_linear_source,
-                        d[c],
-                        compression_white[c],
-                    ))
-                    / n_d;
-                let var_span = var_w + var_d;
-                if span <= 0.0 || span < options.min_snr * var_span.sqrt() {
-                    bits |= flag::BELOW_NOISE;
-                }
-                if span > 0.0 {
-                    t[c] = (s[c] - d[c]) / span;
-                    let one_minus = 1.0 - t[c];
-                    var[c] = (one_minus * one_minus)
-                        .mul_add(var_d, (t[c] * t[c]).mul_add(var_w, var_s))
-                        / (span * span);
-                    // The stone frame's block-DC error, divided by the span like the rest.
-                    let dc = block_dc_variance(
-                        stone.source,
-                        stone.non_linear_source,
-                        s[c],
-                        compression_stone.block_dc[c],
-                    ) / (span * span);
-                    block[c] = dc;
-                    any_block |= dc > 0.0;
-                    var[c] += dc;
-                }
+                let result = self.channel_of(&terms, stone, *options, i, c);
+                bits |= result.bits;
+                t[c] = result.t;
+                var[c] = result.var;
+                block[c] = result.block;
+                any_block |= result.block > 0.0;
             }
             if bits != 0 {
                 mask.set(x, y, bits);
@@ -514,4 +408,137 @@ impl ViewCalibration {
             demosaiced: stone.demosaiced,
         })
     }
+
+    /// The compression error of an 8-bit source, as `(white and dark frames, stone)`. The
+    /// stone's own term comes from the stone frame (a robust Laplacian: a flat frame compresses
+    /// almost perfectly, a textured stone does not); the white and dark frames use the local
+    /// variance of the first white frame, which is correctly tiny for a flat frame. The assumed
+    /// constant only where the frame offers no usable estimate.
+    fn compression_terms(
+        &self,
+        stone: &LinearImage,
+        stone_mask: Option<&PixelMask>,
+    ) -> ([f32; 3], StoneCompression) {
+        let compression_white = self
+            .compression
+            .and_then(|sums| sums.sigma(&self.noise))
+            .unwrap_or([COMPRESSION_SIGMA_ENCODED; 3]);
+        let compression_stone = if stone.variance.is_some() {
+            StoneCompression {
+                ac: compression_white,
+                block_dc: [0.0; 3],
+            }
+        } else {
+            estimate_stone_compression(stone, &self.noise, stone_mask, self.saturation_fraction)
+                .unwrap_or(StoneCompression {
+                    ac: [COMPRESSION_SIGMA_ENCODED; 3],
+                    block_dc: [0.0; 3],
+                })
+        };
+        (compression_white, compression_stone)
+    }
+
+    /// Channel `channel` of pixel `pixel`: the transmittance, its variance, the block-DC part of
+    /// it and the mask bits.
+    fn channel_of(
+        &self,
+        terms: &PixelTerms<'_>,
+        stone: &LinearImage,
+        options: TransmittanceOptions,
+        pixel: usize,
+        channel: usize,
+    ) -> ChannelResult {
+        let (stone_value, white_value, dark_value) = (
+            stone.pixels[pixel][channel],
+            terms.white.pixels[pixel][channel],
+            terms.dark.pixels[pixel][channel],
+        );
+        let mut result = ChannelResult {
+            t: 0.0,
+            var: f32::INFINITY,
+            block: 0.0,
+            bits: 0,
+        };
+        // A clip in any one of the averaged white frames counts, not only in the mean.
+        if stone_value >= terms.stone_limit
+            || white_value >= terms.white_limit
+            || self.clipped[pixel] & (1 << channel) != 0
+        {
+            result.bits |= flag::SATURATED;
+        }
+        let span = white_value - dark_value;
+        // The sensor noise plus, for a source that went through an assumed transfer curve, the
+        // quantisation and compression variance of the encoding. A merged stone (HDR) brings its
+        // own sensor variance; the encoding of an 8-bit source adds to it exactly as it does to
+        // a single frame.
+        let sensor_s = stone.variance.as_ref().map_or_else(
+            || self.noise.variance(channel, stone_value),
+            |variance| variance[pixel][channel],
+        );
+        let var_s = sensor_s
+            + encoding_variance_with(
+                stone.source,
+                stone.non_linear_source,
+                stone_value,
+                terms.compression_stone.ac[channel],
+            );
+        let var_w = (self.noise.variance(channel, white_value)
+            + encoding_variance_with(
+                terms.white.source,
+                terms.white.non_linear_source,
+                white_value,
+                terms.compression_white[channel],
+            ))
+            / terms.n_w;
+        let var_d = (self.noise.variance(channel, dark_value)
+            + encoding_variance_with(
+                terms.dark.source,
+                terms.dark.non_linear_source,
+                dark_value,
+                terms.compression_white[channel],
+            ))
+            / terms.n_d;
+        let var_span = var_w + var_d;
+        if span <= 0.0 || span < options.min_snr * var_span.sqrt() {
+            result.bits |= flag::BELOW_NOISE;
+        }
+        if span > 0.0 {
+            result.t = (stone_value - dark_value) / span;
+            let one_minus = 1.0 - result.t;
+            result.var = (one_minus * one_minus)
+                .mul_add(var_d, (result.t * result.t).mul_add(var_w, var_s))
+                / (span * span);
+            // The stone frame's block-DC error, divided by the span like the rest.
+            let dc = block_dc_variance(
+                stone.source,
+                stone.non_linear_source,
+                stone_value,
+                terms.compression_stone.block_dc[channel],
+            ) / (span * span);
+            result.block = dc;
+            result.var += dc;
+        }
+        result
+    }
+}
+
+/// What every pixel of one transmittance shares: the mean frames, their counts, the compression
+/// terms and the saturation limits.
+struct PixelTerms<'a> {
+    white: &'a LinearImage,
+    dark: &'a LinearImage,
+    n_w: f32,
+    n_d: f32,
+    compression_white: [f32; 3],
+    compression_stone: StoneCompression,
+    stone_limit: f32,
+    white_limit: f32,
+}
+
+/// One channel of one pixel of a transmittance.
+struct ChannelResult {
+    t: f32,
+    var: f32,
+    block: f32,
+    bits: u8,
 }

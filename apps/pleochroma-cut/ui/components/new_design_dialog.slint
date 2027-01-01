@@ -9,6 +9,10 @@ import { HelpButton } from "help_button.slint";
 import { ActionButton } from "chip_toggle.slint";
 import { ToggleRow } from "toggle_switch.slint";
 import { TipBox } from "tip_box.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { FollowCombo } from "follow_controls.slint";
+import { NewDesignField } from "../types.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 
 // A small caption above a field, carrying the field's tooltip.
 component FieldCaption inherits Rectangle {
@@ -16,7 +20,7 @@ component FieldCaption inherits Rectangle {
     in property <string> hint;
 
     height: caption.preferred-height;
-    Tooltip { text: @markdown("\{root.hint}"); }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     caption := Text {
         text: root.text;
         font-size: 9px;
@@ -29,6 +33,7 @@ component FieldCaption inherits Rectangle {
 component FieldError inherits Text {
     font-size: 8px;
     color: Theme.danger;
+    wrap: word-wrap;
     accessible-role: AccessibleRole.text;
 }
 
@@ -45,31 +50,40 @@ component FieldError inherits Text {
 //   `pleochroma_editor::loading::parse_new_design_form` on `EditorModel.new_design_create`.
 //   The worked-example guide starts here.
 //
-// Same full-viewport modal backdrop and centred card as `metadata_editor_dialog.slint`,
-// `material_editor_dialog.slint` and `export_dialog.slint`.
+// A `ModalScope`: Escape and a click beside the card cancel, Enter creates from the dialog and
+// from every text field while the form is valid.
 //
 // Every field shows in Simple mode too: the Empty form is what the worked-example guide walks
 // through, and a template needs no advanced field.
-export component NewDesignDialog inherits Rectangle {
+export component NewDesignDialog inherits ModalScope {
+    title: "New Design";
+    layer: 400;
+    can_confirm: root.form_valid;
+    confirmed => { root.do_create(); }
+    dismissed => { root.cancel(); }
+
     // Whether a template (index 1 or more; `0` is Empty) is selected.
     property <bool> from_template: EditorModel.new_template_index >= 1;
 
-    // Slint-side validity for the free-text numeric fields. Full parsing stays in Rust
-    // (`pleochroma_editor::loading::parse_preform_form` and `parse_new_design_form` for the Empty
-    // form, the create callback for the girdle width), which reports failures in a toast on
-    // Create. These mirror those rules so the offending field is marked before Create.
-    property <bool> half_width_valid: EditorModel.new_preform_half_width.to-float() > 0;
-    property <bool> length_over_width_valid: EditorModel.new_preform_length_over_width.to-float() > 0;
-    property <bool> depth_valid: EditorModel.new_preform_depth.to-float() > 0;
-    property <bool> custom_gear_valid: EditorModel.new_gear_index != 6 || EditorModel.new_gear_custom_text.to-float() > 0;
-    property <bool> symmetry_valid: EditorModel.new_symmetry_order_text.to-float() >= 1;
-    property <bool> empty_form_valid: root.half_width_valid && root.length_over_width_valid && root.depth_valid && root.custom_gear_valid && root.symmetry_valid;
+    // Rust reads each field with the reader Create uses.
+    property <string> half_width_problem:
+        EditorModel.new_design_problem(NewDesignField.half-width, EditorModel.new_preform_half_width);
+    property <string> length_over_width_problem:
+        EditorModel.new_design_problem(NewDesignField.length-over-width, EditorModel.new_preform_length_over_width);
+    property <string> depth_problem:
+        EditorModel.new_design_problem(NewDesignField.depth, EditorModel.new_preform_depth);
+    property <string> gear_problem: EditorModel.new_gear_index != EditorModel.gear_custom_index ? ""
+        : EditorModel.new_design_problem(NewDesignField.gear-teeth, EditorModel.new_gear_custom_text);
+    property <string> symmetry_problem:
+        EditorModel.new_design_problem(NewDesignField.symmetry-order, EditorModel.new_symmetry_order_text);
+    property <bool> empty_form_valid: root.half_width_problem == "" && root.length_over_width_problem == ""
+        && root.depth_problem == "" && root.gear_problem == "" && root.symmetry_problem == "";
 
-    // The girdle width: empty means "not set yet"; otherwise a number above 0 and at
-    // most 200 mm (the same range Rust accepts).
-    property <bool> width_valid: TemplateGalleryModel.width_text == ""
-        || (TemplateGalleryModel.width_text.to-float() > 0 && TemplateGalleryModel.width_text.to-float() <= 200);
+    // Rust reads the girdle width (empty means "not set yet") and says why it cannot be used.
+    property <string> width_problem: TemplateGalleryModel.width_problem(TemplateGalleryModel.width_text);
+    property <bool> width_valid: root.width_problem == "";
     property <bool> template_form_valid: root.width_valid
+        && TemplateGalleryModel.material_index >= 0
         && TemplateGalleryModel.gear_options.length > 0
         && TemplateGalleryModel.material_options.length > 0;
     property <bool> form_valid: root.from_template ? root.template_form_valid : root.empty_form_valid;
@@ -78,10 +92,9 @@ export component NewDesignDialog inherits Rectangle {
         EditorModel.new_dialog_open = false;
     }
 
-    // `public` so `GlobalDialogsOverlay`'s wrapping `FocusScope`
-    // (`components/app/global_dialogs.slint`) routes its Return key through this
-    // same `form_valid` gate instead of calling `new_design_create` itself.
-    public function do_create() {
+    // Create, from the button and from Enter (`confirmed`). `can_confirm` and the button hold
+    // the same gate, `form_valid`; the check here keeps a call from anywhere else honest.
+    function do_create() {
         if !root.form_valid {
             return;
         }
@@ -116,33 +129,11 @@ export component NewDesignDialog inherits Rectangle {
     // the selected template and starts drawing the thumbnails it has not drawn yet.
     init => { TemplateGalleryModel.dialog_shown(); }
 
-    background: Theme.overlay-backdrop;
-
-    TouchArea {
-        clicked => { root.cancel(); }
-    }
-
     // The worked-example guide's step 1 targets this dialog --
     // `GuideModel.highlight_target == "new_design_dialog"` while that step is
     // current (the command bar's New Design... button and the empty state's
     // New Design... card carry the same outline until the dialog is open).
     property <bool> guide_highlighted: GuideModel.highlight_target == "new_design_dialog";
-
-    // Enter creates (while the form is valid), Escape cancels. Every other key is `accept`ed so it
-    // cannot reach the design's shortcuts: Ctrl+S would otherwise save the design underneath.
-    key_scope := FocusScope {
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Return {
-                root.do_create();
-                return accept;
-            } else if event.text == Key.Escape {
-                root.cancel();
-                return accept;
-            }
-            accept
-        }
-    }
 
     // How far the card has been dragged from the centre by its title row. The dialog is
     // mounted afresh on every opening (an `if` in `GlobalDialogsOverlay`), so this starts
@@ -167,7 +158,7 @@ export component NewDesignDialog inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        TouchArea {}
+        Shield {}
 
         content := VerticalLayout {
             padding: 16px;
@@ -220,7 +211,7 @@ export component NewDesignDialog inherits Rectangle {
                     Text {
                         text: root.from_template
                             ? "Pick a shape, then choose what to cut it from. The facet angles are set for the material, and the stone arrives ready to cut."
-                            : "A fresh design starts as a rough preform, cut on an index gear with the given symmetry. Preform dimensions are in mast units -- 1.0 is where the finished girdle will sit, so give it some headroom above that.";
+                            : "A fresh design starts as a rough preform, cut on an index gear with the given symmetry. Preform dimensions are in mast units: 1.0 is where the finished girdle will sit, so give it some headroom above that.";
                         font-size: 10px;
                         color: Theme.text-muted;
                         wrap: word-wrap;
@@ -229,7 +220,7 @@ export component NewDesignDialog inherits Rectangle {
 
                     FieldCaption {
                         text: "Start From";
-                        hint: "Pick a ready-made stone, or Blank to author the schedule from scratch.";
+                        hint: "Pick a ready-made stone, or Empty to build the tiers yourself.";
                     }
                     TemplateGallery {}
 
@@ -258,14 +249,14 @@ export component NewDesignDialog inherits Rectangle {
                                     text: "Material";
                                     hint: "The material the stone is cut from. Its refractive index decides how steep the pavilion must be: a material with a lower index than the one the shape was designed for gets a steeper pavilion where it needs one to stay safe, and the crown follows. See the glossary.";
                                 }
-                                TipBox {
+                                FollowCombo {
+                                    label: "Material";
                                     hint: "The material the stone is cut from. The line below says what another material does to the facet angles.";
-                                    ComboBox {
-                                        min-width: 0px;
-                                        accessible-label: "Material";
-                                        model: TemplateGalleryModel.material_options;
-                                        current-index <=> TemplateGalleryModel.material_index;
-                                        selected(value) => { TemplateGalleryModel.material_chosen(self.current-index); }
+                                    options: TemplateGalleryModel.material_options;
+                                    index: TemplateGalleryModel.material_index;
+                                    picked(i) => {
+                                        TemplateGalleryModel.material_index = i;
+                                        TemplateGalleryModel.material_chosen(i);
                                     }
                                 }
                             }
@@ -298,17 +289,16 @@ export component NewDesignDialog inherits Rectangle {
                                     hint: "The finished stone's width across the girdle, in millimeters. It scales weights and the cutting instructions; leave it empty to set it later in the Stone tab.";
                                 }
                                 TipBox {
-                                    hint: "The finished stone's width in millimeters. Leave empty to set it later.";
+                                    hint: "The finished stone's width in millimeters. Leave empty to set it later. You can type a calculation, for example 13/2.";
                                     LineEdit {
                                         min-width: 0px;
                                         // As tall as the Material and Index Gear boxes beside it.
                                         height: max(gear-box.min-height, gear-box.preferred-height);
                                         accessible-label: "Girdle Width in Millimeters";
                                         text <=> TemplateGalleryModel.width_text;
-                                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
                                     }
                                 }
-                                FieldError { text: root.width_valid ? "" : "Use a number above 0 and up to 200."; }
+                                FieldError { text: root.width_problem; }
                             }
                         }
 
@@ -329,7 +319,7 @@ export component NewDesignDialog inherits Rectangle {
                         }
                     }
 
-                    // ---- The full form, for Blank ----------------------------------------
+                    // ---- The full form, for Empty ----------------------------------------
                     if !root.from_template: VerticalLayout {
                         spacing: 10px;
 
@@ -354,54 +344,57 @@ export component NewDesignDialog inherits Rectangle {
                                 spacing: 2px;
                                 FieldCaption {
                                     text: "Half-Width";
-                                    hint: "Half the rough's width, in mast units -- the same scale a facet's own mast offset uses (1.0 = where the finished girdle will sit).";
+                                    hint: "Half the rough's width, in mast units, the same scale a facet's own mast offset uses. 1.0 is where the finished girdle will sit. You can type a calculation, for example 3/2.";
                                 }
                                 TipBox {
-                                    hint: "Half the rough's width, in mast units. 1.0 is where the girdle will sit.";
+                                    hint: "Half the rough's width, in mast units. 1.0 is where the girdle will sit. You can type a calculation, for example 3/2.";
                                     LineEdit {
                                         min-width: 0px;
                                         accessible-label: "Half-Width of the Rough";
+                                        accessible-description: root.half_width_problem != "" ? root.half_width_problem
+                                            : "Half the rough's width, in mast units. 1.0 is where the girdle will sit. You can type a calculation, for example 3/2.";
                                         text <=> EditorModel.new_preform_half_width;
-                                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
                                     }
                                 }
-                                FieldError { text: root.half_width_valid ? "" : "Use a number above 0."; }
+                                FieldError { text: root.half_width_problem; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 2px;
                                 FieldCaption {
                                     text: "Length / Width";
-                                    hint: "Ratio of the rough's length to its width -- 1.0 is square or round, higher values give an elongated oval or rectangular rough.";
+                                    hint: "The rough's length divided by its width. 1.0 is square or round; higher values give an elongated oval or rectangular rough. You can type a calculation, for example 3/2.";
                                 }
                                 TipBox {
-                                    hint: "The rough's length divided by its width. 1.0 is square or round.";
+                                    hint: "The rough's length divided by its width. 1.0 is square or round. You can type a calculation, for example 3/2.";
                                     LineEdit {
                                         min-width: 0px;
                                         accessible-label: "Length over Width of the Rough";
+                                        accessible-description: root.length_over_width_problem != "" ? root.length_over_width_problem
+                                            : "The rough's length divided by its width. 1.0 is square or round. You can type a calculation, for example 3/2.";
                                         text <=> EditorModel.new_preform_length_over_width;
-                                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
                                     }
                                 }
-                                FieldError { text: root.length_over_width_valid ? "" : "Use a number above 0."; }
+                                FieldError { text: root.length_over_width_problem; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 2px;
                                 FieldCaption {
                                     text: "Depth";
-                                    hint: "The rough's total top-to-bottom extent (table to culet), in the same mast units as Half-Width.";
+                                    hint: "The rough's total top-to-bottom extent (table to culet), in the same mast units as Half-Width. You can type a calculation, for example 3/2.";
                                 }
                                 TipBox {
-                                    hint: "The rough's height from table to culet, in mast units.";
+                                    hint: "The rough's height from table to culet, in mast units. You can type a calculation, for example 3/2.";
                                     LineEdit {
                                         min-width: 0px;
                                         accessible-label: "Depth of the Rough";
+                                        accessible-description: root.depth_problem != "" ? root.depth_problem
+                                            : "The rough's height from table to culet, in mast units. You can type a calculation, for example 3/2.";
                                         text <=> EditorModel.new_preform_depth;
-                                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
                                     }
                                 }
-                                FieldError { text: root.depth_valid ? "" : "Use a number above 0."; }
+                                FieldError { text: root.depth_problem; }
                             }
                         }
 
@@ -414,19 +407,19 @@ export component NewDesignDialog inherits Rectangle {
                                 spacing: 2px;
                                 FieldCaption {
                                     text: "Index Gear";
-                                    hint: "The index-gear tooth count -- how many positions the wheel that cuts facets around the stone has. See the glossary.";
+                                    hint: "The index-gear tooth count: how many positions the wheel that cuts facets around the stone has. See the glossary.";
                                 }
                                 TipBox {
                                     hint: "The number of teeth on the index gear. 96 is the most common.";
                                     ComboBox {
                                         min-width: 0px;
                                         accessible-label: "Index Gear";
-                                        model: ["96", "80", "77", "72", "64", "120", "Custom"];
+                                        model: EditorModel.gear_options;
                                         current-index <=> EditorModel.new_gear_index;
                                     }
                                 }
                             }
-                            if EditorModel.new_gear_index == 6: VerticalLayout {
+                            if EditorModel.new_gear_index == EditorModel.gear_custom_index: VerticalLayout {
                                 spacing: 2px;
                                 FieldCaption {
                                     text: "Custom Teeth";
@@ -437,11 +430,12 @@ export component NewDesignDialog inherits Rectangle {
                                     LineEdit {
                                         min-width: 0px;
                                         accessible-label: "Teeth on the Custom Gear";
+                                        accessible-description: root.gear_problem != "" ? root.gear_problem
+                                            : "How many teeth your own index gear has.";
                                         text <=> EditorModel.new_gear_custom_text;
-                                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
                                     }
                                 }
-                                FieldError { text: root.custom_gear_valid ? "" : "Use a number above 0."; }
+                                FieldError { text: root.gear_problem; }
                             }
                         }
                         HorizontalLayout {
@@ -451,17 +445,18 @@ export component NewDesignDialog inherits Rectangle {
                                 spacing: 2px;
                                 FieldCaption {
                                     text: "Symmetry Order";
-                                    hint: "How many repeats the design has around the stone -- an 8-fold design repeats every 45 degrees. See the glossary.";
+                                    hint: "How many repeats the design has around the stone. An 8-fold design repeats every 45 degrees. See the glossary.";
                                 }
                                 TipBox {
                                     hint: "How many times the pattern repeats around the stone. 8 repeats every 45 degrees.";
                                     LineEdit {
                                         accessible-label: "Symmetry Order";
+                                        accessible-description: root.symmetry_problem != "" ? root.symmetry_problem
+                                            : "How many times the pattern repeats around the stone. 8 repeats every 45 degrees.";
                                         text <=> EditorModel.new_symmetry_order_text;
-                                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
                                     }
                                 }
-                                FieldError { text: root.symmetry_valid ? "" : "Use a whole number, 1 or more."; }
+                                FieldError { text: root.symmetry_problem; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
@@ -480,10 +475,10 @@ export component NewDesignDialog inherits Rectangle {
 
                         FieldCaption {
                             text: "Starting Material";
-                            hint: "A starting material -- change it any time afterward in the Tiers tab's Design Settings panel or the Stone tab, including custom catalog materials.";
+                            hint: "The material the new design starts with. You can change it at any time in the Stone tab, also to a material of your own.";
                         }
                         TipBox {
-                            hint: "The material the new design starts with. You can change it later in Design Settings.";
+                            hint: "The material the new design starts with. You can change it later in the Stone tab.";
                             ComboBox {
                                 accessible-label: "Starting Material";
                                 // `EditorModel.new_material_options` comes from
@@ -501,7 +496,7 @@ export component NewDesignDialog inherits Rectangle {
                 spacing: 8px;
                 alignment: end;
                 ActionButton {
-                    width: 84px;
+                    width: max(84px, self.natural_width);
                     text: "Cancel";
                     hint: "Close this dialog without making a design.";
                     fill: Theme.surface-raised;
@@ -511,10 +506,11 @@ export component NewDesignDialog inherits Rectangle {
                     clicked => { root.cancel(); }
                 }
                 ActionButton {
-                    width: 84px;
+                    width: max(84px, self.natural_width);
                     text: "Create";
-                    hint: root.form_valid
-                        ? "Make the new design from these choices."
+                    hint: "Make the new design from these choices.";
+                    reason: root.from_template && TemplateGalleryModel.material_index < 0
+                        ? TemplateGalleryModel.material_note
                         : "Fix the fields marked in red to create the design.";
                     weight: 700;
                     enabled: root.form_valid;

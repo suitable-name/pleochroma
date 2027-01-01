@@ -1,0 +1,10 @@
+// The Design sheet: whether it is open, and where the Design row stands in the window.
+export global DesignSheetModel {
+    in-out property <bool> open: false;
+    in-out property <length> row_x;
+    in-out property <length> row_width;
+    in-out property <length> row_bottom;
+    // The sheet is closing and drops what was typed and not used: the gear tooth count and the
+    // symmetry order, "" for none.
+    callback proposals_dropped(string, string);
+}

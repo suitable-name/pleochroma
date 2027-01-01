@@ -1,0 +1,13 @@
+# Crate-local spectral payload fixture for package content policy
+source
+data/chromophores.toml
+data/color_variants.toml
+data/color_variants/beryl_topaz_tourmaline_andalusite.toml
+data/color_variants/corundum_spinel_chrysoberyl.toml
+data/color_variants/diamond.toml
+data/color_variants/garnet_peridot_zircon_benitoite_tanzanite.toml
+data/color_variants/nanosital.toml
+data/color_variants/quartz_diamond_opal_synthetics_glass.toml
+data/cie_illum_leds_5nm.csv
+src/color/cie1931/table.rs
+src/optics/raytracer/environment/spectral/d65_table.rs

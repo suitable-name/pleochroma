@@ -1,7 +1,7 @@
 //! Storage for `design_cut_progress`: the steps of a design a cutter marked done.
 //!
-//! Kept per design UUID. See `Database::migrate_design_cut_progress_table`'s doc comment
-//! (in `super::migrations`) for the schema, and `crate::model::cut_progress` for the model.
+//! Kept per design UUID. See `DESIGN_CUT_PROGRESS_TABLE_SQL`
+//! (in `super::migrations::schema`) for the schema, and `crate::model::cut_progress` for the model.
 //!
 //! None of this touches `diagram_entries`.
 
@@ -54,6 +54,43 @@ impl Database {
             )
             .with_context(|| format!("Failed to mark step '{step_key}' of design {key} as done"))?;
         Ok(())
+    }
+
+    /// Runs `writes` as one group. If a write or the final release fails, rolls back
+    /// the group without undoing earlier work in a surrounding transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the write or savepoint error, with additional context if rollback fails.
+    pub fn cut_progress_atomically<T>(&self, writes: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let outermost = self.conn.is_autocommit();
+        self.conn
+            .execute_batch("SAVEPOINT cut_progress_group")
+            .context("Failed to start a group of cutting-progress writes")?;
+        let result = writes(self).and_then(|value| {
+            self.conn
+                .execute_batch("RELEASE cut_progress_group")
+                .context("Failed to finish a group of cutting-progress writes")?;
+            Ok(value)
+        });
+        result.map_err(|error| {
+            // A failed outer RELEASE can leave the transaction open. Roll it back
+            // directly so cleanup never needs to retry that commit.
+            if self.conn.is_autocommit() {
+                return error;
+            }
+            let rollback = if outermost {
+                "ROLLBACK"
+            } else {
+                "ROLLBACK TO cut_progress_group; RELEASE cut_progress_group"
+            };
+            match self.conn.execute_batch(rollback) {
+                Ok(()) => error,
+                Err(cleanup) => error.context(format!(
+                    "Failed to roll back cutting-progress writes ({cleanup})"
+                )),
+            }
+        })
     }
 
     /// Removes the done mark of step `step_key`. Returns how many rows were deleted: 0
@@ -117,5 +154,68 @@ impl Database {
                 params![key],
             )
             .with_context(|| format!("Failed to clear the cutting progress of design {key}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Database, Result};
+
+    const DESIGN: &str = "0b9e6a4e-5f1d-4c7a-9a52-1e3f7d8c2b10";
+
+    #[test]
+    fn failed_release_restores_marks_and_allows_retry() -> Result<()> {
+        let db = Database::new(Some(":memory:"))?;
+        db.mark_step_done(DESIGN, "tier-1", "legacy", 10)?;
+        let prior = db.cut_progress(DESIGN)?;
+        db.conn.execute_batch(
+            "CREATE TEMP TABLE parents (id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE children (
+                 parent_id INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+             );",
+        )?;
+
+        let error = db
+            .cut_progress_atomically(|group| {
+                group.mark_step_done(DESIGN, "tier-1", "upgraded", 10)?;
+                group
+                    .conn
+                    .execute("INSERT INTO children VALUES (1)", [])
+                    .expect("foreign key enforcement is deferred until release");
+                Ok(())
+            })
+            .expect_err("the deferred constraint must fail at release");
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_extended_error_code),
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
+        );
+        assert_eq!(db.cut_progress(DESIGN)?, prior);
+        assert!(db.conn.is_autocommit());
+
+        db.cut_progress_atomically(|group| group.mark_step_done(DESIGN, "tier-1", "upgraded", 10))?;
+        assert!(db.conn.is_autocommit());
+        assert_eq!(db.cut_progress(DESIGN)?[0].step_signature, "upgraded");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_nested_write_keeps_the_callers_transaction_open() -> Result<()> {
+        let db = Database::new(Some(":memory:"))?;
+        let outer = db.conn.unchecked_transaction()?;
+        db.mark_step_done(DESIGN, "tier-1", "original", 10)?;
+        let prior = db.cut_progress(DESIGN)?;
+        let error = db
+            .cut_progress_atomically(|group| {
+                group.clear_cut_progress(DESIGN)?;
+                group.mark_step_done(DESIGN, "tier-2", "", 20)
+            })
+            .expect_err("a blank signature must fail");
+        assert_eq!(error.to_string(), "The step signature must not be blank");
+        assert!(!db.conn.is_autocommit());
+        outer.commit()?;
+        assert_eq!(db.cut_progress(DESIGN)?, prior);
+        Ok(())
     }
 }

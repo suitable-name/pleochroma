@@ -1,9 +1,13 @@
-import { ComboBox, ScrollView, SpinBox } from "std-widgets.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { FollowField } from "follow_controls.slint";
+import { LiveText } from "live_text.slint";
 import { ConfirmActionDialog } from "confirm_action_dialog.slint";
-import { ScrollFade } from "rough_planner/fields.slint";
+import { ScrollFade } from "kit/kit.slint";
 import { Theme } from "../theme.slint";
 import { PreferencesModel } from "../models/preferences.slint";
 import { SettingsModel } from "../models/settings.slint";
+import { BatchModel } from "../models/batch.slint";
 import { ManipulateModel } from "../models/manipulate.slint";
 import { UpdateModel } from "../models/update.slint";
 import { RadvWorkaroundModel } from "../models/radv_workaround.slint";
@@ -13,6 +17,9 @@ import { IconButton } from "icon_button.slint";
 import { TipButton } from "compact_controls.slint";
 import { TipBox } from "tip_box.slint";
 import { FacetingMachineSection } from "faceting_machine_section.slint";
+import { GuideModel } from "../models/guide.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { WrapNote } from "editor_inspector/wrap_note.slint";
 
 // One section heading with a hairline under it.
 component SectionHeading inherits Rectangle {
@@ -58,28 +65,17 @@ component ModeChoice inherits Rectangle {
 
     height: 44px;
     border-radius: Theme.radius-sm;
-    background: choice_touch.has-hover ? Theme.surface-control-hover : Theme.surface-control;
-    border-width: choice_focus.has-focus ? 2px : 1px;
-    border-color: choice_focus.has-focus ? Theme.accent-cyan-hover
+    background: press.has_hover ? Theme.surface-control-hover : Theme.surface-control;
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover
         : (root.selected ? Theme.accent-cyan : Theme.border-control);
 
     accessible-role: AccessibleRole.radio-button;
-    accessible-label: root.title + ". " + root.detail;
+    accessible-label: root.title;
+    accessible-description: root.detail + " " + press.said;
     accessible-checkable: true;
     accessible-checked: root.selected;
     accessible-action-default => { root.picked(); }
-
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-
-    choice_focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.picked();
-                return accept;
-            }
-            return reject;
-        }
-    }
 
     HorizontalLayout {
         padding-left: 12px;
@@ -128,50 +124,44 @@ component ModeChoice inherits Rectangle {
         }
     }
 
-    choice_touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.picked(); }
+    press := KitPress {
+        hint: root.hint;
+        takes_click: true;
+        pressed => { root.picked(); }
     }
 }
 
 // One on/off row: a title, a line of explanation and a switch on the right. The whole row
 // is the target, which suits touch screens. Tab reaches it, Space or Enter flips it.
-component PreferenceSwitch inherits Rectangle {
+export component PreferenceSwitch inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     // The tooltip: a sentence on what the switch does and when it takes effect.
     in property <string> hint;
     in property <bool> checked;
-    // `false` greys the switch out and ignores clicks and keys; `hint` should say why.
+    // `false` greys the switch out and ignores clicks and keys; `reason` says why.
     in property <bool> enabled: true;
+    // Why it is greyed out, one sentence with its full stop.
+    in property <string> reason;
     callback toggled();
 
     // 40px for a one-line detail; taller when the detail wraps.
     height: max(40px, text_col.preferred-height + 12px);
     opacity: root.enabled ? 1.0 : 0.5;
     border-radius: Theme.radius-sm;
-    background: switch_touch.has-hover ? Theme.surface-control-hover : transparent;
-    border-width: switch_focus.has-focus ? 2px : 0px;
+    background: press.has_hover ? Theme.surface-control-hover : transparent;
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
 
     accessible-role: AccessibleRole.checkbox;
-    accessible-label: root.title + ". " + root.detail;
+    accessible-label: root.title;
+    accessible-description: root.detail + " " + press.said;
+    accessible-checkable: true;
     accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.toggled();
-        }
-    }
-
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-
-    switch_focus := FocusScope {
-        key-pressed(event) => {
-            if root.enabled && (event.text == Key.Space || event.text == Key.Return) {
-                root.toggled();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -223,31 +213,31 @@ component PreferenceSwitch inherits Rectangle {
         }
     }
 
-    switch_touch := TouchArea {
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => {
-            if root.enabled {
-                root.toggled();
-            }
-        }
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.toggled(); }
     }
 }
 
-// The Preferences dialog (Edit > Preferences..., Ctrl+Comma): app-wide choices that are
-// not about one design. Mounted by `GlobalDialogsOverlay`, which also closes it on Escape.
+// Preferences holds app-wide choices. Escape and a click beside the card close it.
 // Every control writes `PreferencesModel` (or `ManipulateModel` for Snap) and calls the
 // matching `*_changed` callback; `gui::preferences` saves the choice and applies it.
-export component PreferencesDialog inherits Rectangle {
-    background: Theme.overlay-backdrop;
+export component PreferencesDialog inherits ModalScope {
+    title: "Preferences";
+    dismissed => { root.close(); }
 
-    // What the last tutorial button did, so the click is not silent.
-    property <string> tutorial_feedback: "";
     // Clearing the path cache deletes files, so it asks first.
     property <bool> confirm_clear_cache_open: false;
 
-    // The backdrop: a click outside the card closes the dialog.
-    TouchArea {
-        clicked => { PreferencesModel.dialog_open = false; }
+    // Every close route calls this one function, so a lesson step waiting for
+    // `preferences_closed` hears every way the dialog closed.
+    function close() {
+        PreferencesModel.dialog_open = false;
+        // A removed field reports no focus loss, so the disk limit is entered here.
+        PreferencesModel.path_cache_limit_entered();
+        GuideModel.event("preferences_closed");
     }
 
     Rectangle {
@@ -261,8 +251,7 @@ export component PreferencesDialog inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        // Isolates clicks inside the card from the backdrop above.
-        TouchArea {}
+        Shield {}
 
         VerticalLayout {
             padding: 16px;
@@ -287,7 +276,7 @@ export component PreferencesDialog inherits Rectangle {
                         icon: @image-url("../icons/close.svg");
                         hint: "Close the preferences";
                         tint: Theme.text-secondary;
-                        clicked => { PreferencesModel.dialog_open = false; }
+                        clicked => { close(); }
                     }
                 }
             }
@@ -411,7 +400,7 @@ export component PreferencesDialog inherits Rectangle {
                             }
                             TipBox {
                                 width: 150px;
-                                hint: "How far from table up the tilt averages reach, on each of the four tilt axes. ±90° covers every tilt, down to edge-on. The choice applies at once to the tilt rows of Compare and of the Baseline figures; nothing is measured again. Optimize, Angle Sweep, Retarget and Tune always rate all tilts to ±90°.";
+                                hint: "How far from table up the tilt averages reach, on each of the four tilt axes. ±90° covers every tilt, down to edge-on. The choice applies at once to the tilt rows of Compare, of the Baseline figures and of a Design Path's detail page. Compare and Baseline measure nothing again; the detail page may measure once when the range gets wider. Optimize, Angle Sweep, Retarget and Tune always rate all tilts to ±90°.";
                                 ComboBox {
                                     model: PreferencesModel.tilt_range_options;
                                     current-index <=> PreferencesModel.tilt_range_index;
@@ -426,11 +415,45 @@ export component PreferencesDialog inherits Rectangle {
                             padding-left: 8px;
                             Text {
                                 horizontal-stretch: 1;
-                                text: "Applies to Compare and the Baseline figures. Optimize and Angle Sweep always rate all tilts to ±90°.";
+                                text: "Applies to Compare, the Baseline figures and the details of a Design Path. Optimize and Angle Sweep always rate all tilts to ±90°.";
                                 font-size: 10px;
                                 color: Theme.text-secondary;
                                 wrap: word-wrap;
                                 accessible-role: AccessibleRole.text;
+                            }
+                        }
+                    }
+
+                    // --- Library -----------------------------------------------------
+                    VerticalLayout {
+                        spacing: 6px;
+                        SectionHeading { text: "Library"; }
+                        HorizontalLayout {
+                            height: 30px;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 12px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Previews After an Import";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                accessible-role: AccessibleRole.text;
+                            }
+                            import_tip := TipBox {
+                                width: 150px;
+                                hint: "What happens after an import: ask each time, or make the preview images in this way without asking. Skip makes none.";
+                                import_choice := ComboBox {
+                                    model: ["Ask Me", "Full Render", "Quick (Solid)", "Skip", "Quick (Ray-Traced)"];
+                                    current-index <=> BatchModel.preview_import_choice;
+                                    accessible-label: "Previews After an Import";
+                                    accessible-description: import_tip.hint;
+                                    selected(val) => {
+                                        BatchModel.import_choice_picked(BatchModel.preview_import_choice);
+                                    }
+                                }
                             }
                         }
                     }
@@ -444,7 +467,7 @@ export component PreferencesDialog inherits Rectangle {
                         if SettingsModel.adaptive_sampling_build : PreferenceSwitch {
                             title: "Adaptive Sampling in the Viewport";
                             detail: "Stops refining the parts of the view that are already clean.";
-                            hint: "While the stone stands still, the live viewport stops adding samples to the tiles of the picture that are already clean and spends them on the noisy ones, so the picture cleans up sooner. It applies to the Path-Traced renderer on this computer; moving the stone or changing the design, the lighting or the size starts the picture over, as always.";
+                            hint: "While the stone stands still, the picture stops adding samples to the tiles of the picture that are already clean and spends them on the noisy ones, so the picture cleans up sooner. It applies to the Path-Traced renderer on this computer; moving the stone or changing the design, the lighting or the size starts the picture over, as always.";
                             checked: PreferencesModel.adaptive_viewport;
                             toggled => {
                                 PreferencesModel.adaptive_viewport = !PreferencesModel.adaptive_viewport;
@@ -456,7 +479,7 @@ export component PreferencesDialog inherits Rectangle {
                         if PreferencesModel.path_cache_available : PreferenceSwitch {
                             title: "Speed Up Still Views With a Path Cache";
                             detail: "Reuses the stone's light paths once the view stands still.";
-                            hint: "While the stone stands still, the live viewport builds a path cache for it in memory and shades the stone from it, so the picture cleans up sooner. The cache is never written to disk; moving the stone or changing the design, the material or the size drops it at once. It applies to the Path-Traced renderer.";
+                            hint: "While the stone stands still, the picture builds a path cache for it in memory and shades the stone from it, so the picture cleans up sooner. The cache is never written to disk; moving the stone or changing the design, the material or the size drops it at once. It applies to the Path-Traced renderer.";
                             checked: PreferencesModel.path_cache_viewport;
                             toggled => {
                                 PreferencesModel.path_cache_viewport = !PreferencesModel.path_cache_viewport;
@@ -465,39 +488,12 @@ export component PreferencesDialog inherits Rectangle {
                         }
                         PreferenceSwitch {
                             title: "Instant Lighting Changes in the Ray-Traced View";
-                            detail: "Re-lights a still stone instantly from its stored light paths; the stone then follows the path tracer's physics.";
-                            hint: "While the Ray-Traced view stands still, the program keeps the stone's light paths in memory (never on disk). Changing the lighting preset, the light direction or the exposure then re-lights the stone at once instead of tracing it again. The re-lit stone follows the path tracer's physics, so it can differ slightly from the Ray-Traced look. Moving the stone or changing the design, the material or the size drops the paths; the background is still drawn by the Ray-Traced renderer.";
+                            detail: "Re-lights a still stone instantly from its stored light paths; the stone then follows the physics of the Path-Traced renderer.";
+                            hint: "While the Ray-Traced view stands still, the program keeps the stone's light paths in memory (never on disk). Changing the lighting preset, the light direction or the exposure then re-lights the stone at once instead of tracing it again. The re-lit stone follows the physics of the Path-Traced renderer, so it can differ slightly from the Ray-Traced look. Moving the stone or changing the design, the material or the size drops the paths; the background is still drawn by the Ray-Traced renderer. With the Stone Shadow, the Tray Reflection or a remote machine in the live view, the view is traced again.";
                             checked: PreferencesModel.instant_lighting;
                             toggled => {
                                 PreferencesModel.instant_lighting = !PreferencesModel.instant_lighting;
                                 PreferencesModel.instant_lighting_changed(PreferencesModel.instant_lighting);
-                            }
-                        }
-                        if SettingsModel.beam_build : PreferenceSwitch {
-                            title: "Beam Tracing in Still Views";
-                            detail: PreferencesModel.beam_available
-                                ? "Follows the light through a faceted stone once the view stands still."
-                                : "Ray-Traced view only: exit collection, the default estimator, does not use beam tracing.";
-                            hint: !PreferencesModel.beam_available
-                                ? "Exit collection, the default estimator, does not use beam tracing, so the Path-Traced view never beam traces. The switch still lets Instant Lighting Changes With Beams re-light a still Ray-Traced view."
-                                : "Once the Path-Traced view has stood still for a while, an eligible faceted stone is beam traced in the background, tile by tile, and the finished tiles replace the grainy picture while the rest keeps refining. Moving the stone or changing the design, the material, the size or the renderer stops it at once. Stones with rounded edges or tools stay with the ordinary picture. The beams are kept in memory only, never on disk.";
-                            checked: PreferencesModel.beam_viewport;
-                            toggled => {
-                                PreferencesModel.beam_viewport = !PreferencesModel.beam_viewport;
-                                PreferencesModel.beam_viewport_changed(PreferencesModel.beam_viewport);
-                            }
-                        }
-                        if SettingsModel.beam_build : PreferenceSwitch {
-                            title: "Instant Lighting Changes With Beams";
-                            detail: "Re-lights a beam-traced still stone at once when the lighting changes.";
-                            hint: PreferencesModel.beam_viewport
-                                ? "The still view keeps the stone's beams in memory (never on disk). Changing the lighting preset, the light direction or the exposure then re-lights the stone at once instead of tracing it again, and the result matches a fresh beam render under the new lighting."
-                                : "Turn on Beam Tracing in Still Views first: this switch re-lights the beams that switch builds.";
-                            checked: PreferencesModel.beam_instant_lighting;
-                            enabled: PreferencesModel.beam_viewport;
-                            toggled => {
-                                PreferencesModel.beam_instant_lighting = !PreferencesModel.beam_instant_lighting;
-                                PreferencesModel.beam_instant_lighting_changed(PreferencesModel.beam_instant_lighting);
                             }
                         }
                         if PreferencesModel.path_cache_available : VerticalLayout {
@@ -533,17 +529,15 @@ export component PreferencesDialog inherits Rectangle {
                                 vertical-alignment: center;
                                 accessible-role: AccessibleRole.text;
                             }
-                            TipBox {
+                            FollowField {
                                 width: 110px;
-                                hint: "The most disk space kept path caches may use. When it is full, the caches used longest ago are deleted first.";
-                                SpinBox {
-                                    minimum: 1;
-                                    maximum: 100000;
-                                    value <=> PreferencesModel.path_cache_disk_limit_gb;
-                                    accessible-label: "Path Cache Disk Limit in Gigabytes";
-                                    edited(value) => {
-                                        PreferencesModel.path_cache_limit_changed(value);
-                                    }
+                                value: PreferencesModel.path_cache_limit_text;
+                                label: "Path Cache Disk Limit in Gigabytes";
+                                hint: "The most disk space kept path caches may use. When it is full, the caches used longest ago are deleted first. Applied when you leave the field.";
+                                edited(text) => { PreferencesModel.path_cache_limit_text = text; }
+                                committed(text) => {
+                                    PreferencesModel.path_cache_limit_text = text;
+                                    PreferencesModel.path_cache_limit_entered();
                                 }
                             }
                         }
@@ -566,12 +560,14 @@ export component PreferencesDialog inherits Rectangle {
                         }
                         if PreferencesModel.path_cache_available : HorizontalLayout {
                             padding-left: 8px;
-                            Text {
+                            LiveText {
+                                horizontal-stretch: 1;
                                 text: PreferencesModel.path_cache_status;
+                                urgent: PreferencesModel.path_cache_status_is_error;
                                 font-size: 10px;
-                                color: Theme.success;
+                                color: PreferencesModel.path_cache_status_is_error ? Theme.danger : Theme.success;
+                                wrap: word-wrap;
                                 visible: PreferencesModel.path_cache_status != "";
-                                accessible-role: AccessibleRole.text;
                             }
                         }
                     }
@@ -593,9 +589,9 @@ export component PreferencesDialog inherits Rectangle {
                         // The same setting as the Solid view toolbar's Snap button
                         // (`ManipulateModel.snap_off`, inverted), so the two stay in step.
                         PreferenceSwitch {
-                            title: "Snap to Gear Steps When Dragging";
+                            title: "Snap Angle and Depth When Dragging";
                             detail: "Same as the Snap button in the Solid view toolbar.";
-                            hint: "While you drag a handle, jump from one index-gear step to the next instead of moving freely. It is the same switch as the Snap button in the Solid view toolbar.";
+                            hint: "Snap the angle and depth handles while you drag them: 0.1 degree and 0.01 of depth, finer while you hold Shift, freely when this is off. The index handle always moves in whole teeth. It is the same switch as Snap in the Solid view.";
                             checked: !ManipulateModel.snap_off;
                             toggled => {
                                 ManipulateModel.snap_off = !ManipulateModel.snap_off;
@@ -653,9 +649,10 @@ export component PreferencesDialog inherits Rectangle {
                     }
 
                     // --- Graphics Driver (Linux only) ---------------------------------
-                    // Shown only where Mesa's AMD driver can exist (`RadvWorkaroundModel.available`,
-                    // set by Rust). The choice is read when the graphics device is created, so it
-                    // takes effect after a restart.
+                    // The Preferences section shows only in a build that can use the workaround
+                    // (Linux, drawing on the GPU); set by Rust (`RadvWorkaroundModel.available`).
+                    // The choice is read when the graphics device is created, so it takes effect
+                    // after a restart.
                     if RadvWorkaroundModel.available: VerticalLayout {
                         spacing: 6px;
                         SectionHeading { text: "Graphics Driver"; }
@@ -707,28 +704,22 @@ export component PreferencesDialog inherits Rectangle {
                             TipButton {
                                 text: "Reset Tutorial Progress";
                                 hint: "Forget which tutorials you have finished, so every one shows as new again.";
-                                clicked => {
-                                    PreferencesModel.reset_tutorials();
-                                    root.tutorial_feedback = "Tutorial progress was reset.";
-                                }
+                                clicked => { PreferencesModel.reset_tutorials(); }
                             }
                             TipButton {
                                 text: "Show the Welcome Tour Again";
-                                hint: "Show the short welcome tour again the next time you start the program.";
-                                clicked => {
-                                    PreferencesModel.show_tour_again();
-                                    root.tutorial_feedback = "The welcome tour will show again.";
-                                }
+                                hint: "Show the welcome dialog again as soon as you close Preferences.";
+                                clicked => { PreferencesModel.show_tour_again(); }
                             }
                         }
                         HorizontalLayout {
                             padding-left: 8px;
-                            Text {
-                                text: root.tutorial_feedback;
-                                font-size: 10px;
-                                color: Theme.success;
-                                visible: root.tutorial_feedback != "";
-                                accessible-role: AccessibleRole.text;
+                            padding-right: 8px;
+                            if PreferencesModel.tutorial_feedback != "": WrapNote {
+                                horizontal-stretch: 1;
+                                text: PreferencesModel.tutorial_feedback;
+                                font_size: 10px;
+                                ink: PreferencesModel.tutorial_feedback_is_error ? Theme.danger : Theme.success;
                             }
                         }
                     }
@@ -738,8 +729,9 @@ export component PreferencesDialog inherits Rectangle {
                 ScrollFade {
                     y: parent.height - self.height;
                     width: parent.width - 14px;
-                    tint: Theme.surface-dialog;
-                    more: pref_scroll.content-height + pref_scroll.content-y - pref_scroll.visible-height > 2px;
+                    chevron: true;
+                    tone: Theme.surface-dialog;
+                    active: pref_scroll.content-height + pref_scroll.content-y - pref_scroll.visible-height > 2px;
                 }
             }
 
@@ -749,7 +741,7 @@ export component PreferencesDialog inherits Rectangle {
                     text: "Done";
                     hint: "Close the preferences. Every choice is already saved.";
                     primary: true;
-                    clicked => { PreferencesModel.dialog_open = false; }
+                    clicked => { close(); }
                 }
             }
         }

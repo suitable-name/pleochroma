@@ -61,8 +61,13 @@ export global TrialsModel {
     in property <[TrialRow]> rows;
     // The names of the figure columns: "Bril.", "Wind.", "Ext.", "Fire", "Yield".
     in property <[string]> columns;
-    // The trial that is selected (and previewed on the stone); -1 for none.
-    in-out property <int> selected: -1;
+    // The trial that is picked (its card is open); -1 for none. `selected_preview` says whether
+    // the stone shows it.
+    in property <int> selected: -1;
+    // What the stone shows of the picked trial; empty when it shows something else.
+    in property <string> selected_preview;
+    // The hint of the picked row.
+    in property <string> selected_hint;
     // The selected trial's label and note, for the note field under the table.
     in property <string> selected_label;
     in property <string> selected_note;
@@ -77,8 +82,8 @@ export global TrialsModel {
     in property <TrialRow> baseline_row;
     // A design is open, so a trial can be kept.
     in property <bool> design_open: false;
-    // Some trials were scored in another material, or not at all, and "Re-score Trials" would
-    // score them now.
+    // Some trials were scored in another material, with other optics, under another crystal
+    // axis, or not at all, and "Re-score Trials" would score them now.
     in property <bool> rescore_needed: false;
     // Trials are being scored.
     in property <bool> rescoring: false;
@@ -88,6 +93,12 @@ export global TrialsModel {
     in property <bool> pattern_missing: false;
     // The pattern of the selected trial is being measured.
     in property <bool> pattern_measuring: false;
+    // The longest trial note that is kept, in characters; set by the Rust side.
+    in property <int> note_limit: 0;
+    // The heading of the changes in the figures block.
+    in property <string> figures_against;
+    // How to read the chips; under the list.
+    in property <string> legend_text;
 
     // Selects the trial with this number and previews it on the stone; the selected one again
     // clears the selection and puts the real design back.
@@ -100,20 +111,22 @@ export global TrialsModel {
     callback set_as_baseline();
     // Opens the variant save for the selected trial's design.
     callback save_as_variant();
-    // Removes the selected trial.
-    callback delete();
+    // Removes the picked trial. Answers the number of the trial that now stands in its place, -1
+    // when there is none.
+    callback delete() -> int;
     // Flips the star of the trial with this number.
     callback toggle_star(int);
-    // Sets the note of the trial with this number.
-    callback set_note(int, string);
+    // The trial's number as text, the typed note. Answers "" when it is kept, else the sentence
+    // that says why not; shows no message.
+    callback commit_trial_note(string, string) -> string;
     // The cutter picked an entry of `sort_options`.
     callback sort_changed(int);
     // The "Record Every Change" box was ticked or cleared.
     callback record_every_change_toggled(bool);
     // Keeps the design as it is now as a trial (the button, Ctrl+Shift+K, the palette).
     callback keep_trial();
-    // Scores the trials that were scored in another material, or not at all, under the design's
-    // material.
+    // Scores the trials that were scored in another material, with other optics, under another
+    // crystal axis, or not at all, under the design's material, optics and axis.
     callback rescore();
     // Traces the pattern of the selected trial (and of the Baseline's design) under the grading tray.
     callback measure_pattern();

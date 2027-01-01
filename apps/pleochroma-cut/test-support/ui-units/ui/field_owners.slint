@@ -1,0 +1,183 @@
+// A real scrolling repeater with identical field sites and independently named rows.
+import { ComboBox, ScrollView, SpinBox } from "std-widgets.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/parts.slint";
+import { KitMenu, KitMenuItem } from "@pleochroma-kit/components/kit/menu.slint";
+
+export struct FieldOwnerProbeRow {
+    owner: string,
+    number: int,
+    has_field: bool,
+}
+
+component OwnerRow inherits Rectangle {
+    in property <FieldOwnerProbeRow> probe_data;
+    height: 74px;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: root.probe_data.owner;
+    if root.probe_data.has_field: number := SpinBox {
+        x: 8px;
+        y: 30px;
+        width: 140px;
+        height: 28px;
+        minimum: 0;
+        maximum: 100;
+        value: root.probe_data.number;
+        accessible-label: "Repeated Number";
+    }
+}
+
+export component FieldOwnerProbeUnit inherits Window {
+    width: root.show_menu_probe ? 440px : 280px;
+    height: 270px;
+    in property <[FieldOwnerProbeRow]> rows;
+    in property <length> shown_height: 245px;
+    in property <bool> show_combos;
+    in property <bool> keep_detail_hidden_after_pick;
+    property <bool> detail_removed;
+    in-out property <int> leading_choice;
+    in-out property <int> controlling_choice;
+    in-out property <int> dependent_choice;
+    callback choice_changed(string, int);
+
+    in property <bool> show_menu_probe;
+    private property <int> background_number: 12;
+    private property <int> popup_number: 37;
+    callback menu_value_changed(string, int);
+    callback menu_action(string);
+
+    if root.show_menu_probe: Rectangle {
+        background_menu := KitMenu {
+            title: "Field Menu";
+            x: 228px;
+            y: 52px;
+            width: 200px;
+            height: self.wanted_height;
+            SpinBox {
+                accessible-label: "Repeated Number";
+                minimum: 0;
+                maximum: 100;
+                value <=> root.background_number;
+                changed value => { root.menu_value_changed("background", self.value); }
+            }
+            KitMenuItem {
+                text: "Repeated Action";
+                activated => { root.menu_action("background"); }
+            }
+        }
+
+        KitButton {
+            x: 12px;
+            y: 4px;
+            text: "Open Field Menu";
+            clicked => { field_menu.show(); }
+        }
+
+        field_menu := PopupWindow {
+            x: 12px;
+            y: 52px;
+            width: 210px;
+            height: picked_menu.wanted_height;
+            close-policy: close-on-click-outside;
+            picked_menu := KitMenu {
+                title: "Field Menu";
+                close => { field_menu.close(); }
+                SpinBox {
+                    accessible-label: "Repeated Number";
+                    minimum: 0;
+                    maximum: 100;
+                    value <=> root.popup_number;
+                    changed value => { root.menu_value_changed("popup", self.value); }
+                }
+                KitMenuItem {
+                    text: "Repeated Action";
+                    activated => { root.menu_action("popup"); }
+                }
+                KitMenuItem {
+                    text: "Open Other Menu";
+                    activated => { other_menu.show(); }
+                }
+            }
+        }
+
+        other_menu := PopupWindow {
+            x: 32px;
+            y: 86px;
+            width: 170px;
+            height: other_list.wanted_height;
+            close-policy: close-on-click-outside;
+            other_list := KitMenu {
+                title: "Other Menu";
+                close => { other_menu.close(); }
+                KitMenuItem { text: "Other Action"; }
+            }
+        }
+    }
+
+    viewport := ScrollView {
+        visible: !root.show_menu_probe;
+        x: 12px;
+        y: 8px;
+        width: 230px;
+        height: root.shown_height;
+        content-width: self.visible-width;
+        content-height: rows_layout.preferred-height;
+
+        rows_layout := VerticalLayout {
+            spacing: 4px;
+            alignment: start;
+            for entry in root.rows: OwnerRow {
+                probe_data: entry;
+            }
+            if root.show_combos: Rectangle {
+                height: 74px;
+                accessible-role: AccessibleRole.groupbox;
+                accessible-label: "Leading Choice Owner";
+                ComboBox {
+                    x: 8px;
+                    y: 30px;
+                    width: 140px;
+                    height: 28px;
+                    model: ["North", "South"];
+                    current-index <=> root.leading_choice;
+                    accessible-label: "Leading Choice";
+                    selected => { root.choice_changed("leading", self.current-index); }
+                }
+            }
+            if root.show_combos: Rectangle {
+                height: 74px;
+                accessible-role: AccessibleRole.groupbox;
+                accessible-label: "Controlling Choice Owner";
+                ComboBox {
+                    x: 8px;
+                    y: 30px;
+                    width: 140px;
+                    height: 28px;
+                    model: ["Also show detail", "Hide detail"];
+                    current-index <=> root.controlling_choice;
+                    accessible-label: "Controlling Choice";
+                    selected => {
+                        if root.keep_detail_hidden_after_pick && self.current-index == 1 {
+                            root.detail_removed = true;
+                        }
+                        root.choice_changed("controlling", self.current-index);
+                    }
+                }
+            }
+            if root.show_combos: Rectangle {
+                height: 74px;
+                accessible-role: AccessibleRole.groupbox;
+                accessible-label: "Dependent Choice Owner";
+                if root.controlling_choice == 0 && !root.detail_removed: ComboBox {
+                    x: 8px;
+                    y: 30px;
+                    width: 140px;
+                    height: 28px;
+                    model: ["Detail One", "Detail Two"];
+                    current-index <=> root.dependent_choice;
+                    accessible-label: "Dependent Choice";
+                    selected => { root.choice_changed("dependent", self.current-index); }
+                }
+            }
+        }
+    }
+}

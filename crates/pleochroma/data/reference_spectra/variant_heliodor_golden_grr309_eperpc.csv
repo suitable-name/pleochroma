@@ -6,7 +6,7 @@
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/Beryl/beryl_GRR%20309.a.txt; downloaded 2026-10-27; wavelengths sorted ascending, duplicate wavelengths dropped, rows above 1300 nm dropped, values unchanged
 # caltech_header: Beryl, GRR309, Goyaz, Brazil, golden yellow | 3.306 mm, E perp c, baseline corrected
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech
-# note: file headers say baseline corrected; sparse digitised trace (87 and 112 rows); written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md)
+# note: Retained E perpendicular c rows: 118 full; 114 in [380, 1300] nm inclusive. Upstream full count unverified. Prior local note quoted 87 parallel and 112 perpendicular; upstream header says baseline corrected. Written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md)
 lambda_nm,A
 374.20,0.90760
 375.10,0.88170

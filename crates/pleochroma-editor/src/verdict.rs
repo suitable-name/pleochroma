@@ -9,12 +9,12 @@
 //!
 //! - [`gather()`] reads the inputs off a design and the solve that goes with it (no extra
 //!   solve: the caller hands in the mast list it already has).
-//! - [`plan_fix`] turns a reason's [`FixAction`] into one [`Edit`], validated against the
-//!   same gate Retarget uses (`retarget::validity`), so a fix never trades one problem for a
-//!   worse one. It solves the design (and a candidate) itself, so a caller runs it off the UI
-//!   thread. The caller applies the edit through the session, which makes it ONE undo step,
-//!   and re-solves; the verdict is recomputed from that solve. A plan may carry a question
-//!   ([`FixPlan::confirm`]) to ask before it is applied.
+//! - [`plan_fix`] turns a reason's [`FixAction`] into one [`Edit`] and judges the stone it would
+//!   make before it is offered: each fix's check is listed in `verdict::fix`. It solves the
+//!   design (and a candidate) itself, so a caller runs it off the UI thread. The caller applies
+//!   the edit through the session, which makes it ONE undo step, and re-solves; the verdict is
+//!   recomputed from that solve. A plan may carry a question ([`FixPlan::confirm`]) to ask
+//!   before it is applied.
 //! - [`judge_snap`] is the snap to meet points' safety rule, shared by its fix and the CLI.
 //!
 //! - [`pattern_note()`] is the note of Design Paths: when a caller hands in a stored sensing
@@ -23,20 +23,22 @@
 //!   [`FixAction::ExplorePaths`]. It is a note, never a Check, and it never changes the level.
 //!
 //! The optical figures (windowing, extinction, brilliance with the table up) take a few
-//! milliseconds to measure and so are an OPTIONAL input: a caller measures them off the UI
-//! thread and re-evaluates when they arrive.
+//! milliseconds to measure. Call [`measure_optics`] off the UI thread, then re-evaluate
+//! with [`VerdictInputs::with_optics`] when the optional figures arrive.
 //!
 //! # Thresholds
 //!
-//! The optical thresholds below are named constants. Windowing: above 15 % is a Check, above
-//! 30 % a Problem (at 30 % a third of the stone is a see-through window). Extinction and
-//! brilliance are deliberately loose, so only a clearly off stone is flagged; they are not
-//! measured limits.
+//! The optical thresholds are named constants of [`crate::figure_limits`]: windowing and
+//! extinction above a Check or a Problem limit, brilliance below one. The constants record
+//! how the limits were calibrated on the paired design-library readings.
 
 mod axis;
+mod facts;
 mod fix;
+mod fix_guard;
 mod fix_text;
 mod gather;
+mod gear;
 mod measured;
 mod meets;
 mod pattern_note;
@@ -45,65 +47,31 @@ mod snap;
 mod tests;
 mod vanish_notice;
 
-use crate::retarget::metrics::MetricColumn;
 use pleochroma_cut_core::ManufacturabilityWarning;
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{cmp::Reverse, collections::BTreeMap};
 
-pub use axis::{AxisFact, axis_fact};
-pub use fix::{FixPlan, QUICK_ADD_TABLE_MAST, plan_fix, steep_target_deg};
-pub use gather::gather;
-pub use meets::{FloatingTier, GirdleLevelFact, LostPick, MeetFacts};
+pub use axis::{AxisFact, AxisMeasured, axis_fact};
+pub use facts::{ProportionFact, SolveFacts, TierWindowing, TiltWindowing, VerdictInputs};
+pub use fix::{
+    FixPlan, QUICK_ADD_TABLE_MAST, QUICK_ADD_TABLE_TOLERANCE_PERCENT, TARGET_TABLE_PERCENT,
+    plan_fix, steep_target_deg,
+};
+pub use gather::{gather, gather_with};
+pub use measured::measure_optics;
+pub use meets::{FloatingTier, GirdleLevelFact, MeetFacts, PickTrouble};
 pub use pattern_note::{
     PATTERN_NOTE_HEADLINE_TAIL, PATTERN_NOTE_KINDS, PatternNote, feeds_pattern_note, pattern_note,
 };
-pub use snap::{CutAway, SnapOutcome, SnapRefusal, judge_snap};
+pub use snap::{CutAway, SnapOutcome, SnapRefusal, judge_snap, judge_snap_with};
 pub use vanish_notice::{
     VanishEntry, VanishNotice, VanishSnapshot, vanish_notice, vanish_snapshot,
 };
 
-/// Windowing above this many percent of the stone is worth a look.
-///
-/// Light that leaks straight out of the pavilion is lost to the eye, so a stone that shows it
-/// over a seventh of its face is worth a second look.
-pub const WINDOWING_CHECK_PCT: f32 = 15.0;
-
-/// Windowing above this many percent is a real problem: a third of the stone is a window.
-pub const WINDOWING_PROBLEM_PCT: f32 = 30.0;
-
-/// Whether the windowing Check also reads the 10 degree tilt mean and takes the larger of the
-/// two readings.
-///
-/// Off until the calibration shows the tilt limits raise no Check on known-good designs.
-pub const WINDOWING_CHECK_READS_TILT: bool = false;
-
-/// The tilted windowing reading above this many percent is worth a look.
-pub const WINDOWING_TILT_CHECK_PCT: f32 = 15.0;
-
-/// The tilted windowing reading above this many percent is a real problem.
-pub const WINDOWING_TILT_PROBLEM_PCT: f32 = 30.0;
-
-/// Extinction above this many percent is worth a look: two fifths of the light trapped or
-/// lost is a stone that reads dark. Set loosely (see the module docs).
-pub const EXTINCTION_CHECK_PCT: f32 = 40.0;
-
-/// Extinction above this many percent is a real problem (three fifths of the light lost).
-pub const EXTINCTION_PROBLEM_PCT: f32 = 60.0;
-
-/// Brilliance (light returned to the eye, table up) below this many percent is worth a look:
-/// a quarter of the light returned or less is a dull stone. Set loosely (see the module docs).
-pub const BRILLIANCE_CHECK_BELOW_PCT: f32 = 25.0;
-
-/// Brilliance below this many percent is a real problem (one tenth of the light returned).
-pub const BRILLIANCE_PROBLEM_BELOW_PCT: f32 = 10.0;
-
-/// A steepened pavilion facet ends this many degrees above the critical angle.
-///
-/// Two degrees is the lower edge of `Risk::Safe` in `pleochroma_cut_core::optics_hints`, so the
-/// tier table stops badging the facet once it is fixed.
-pub const SAFE_MARGIN_DEG: f64 = 2.0;
+pub use crate::figure_limits::{
+    BRILLIANCE_CHECK_BELOW_PCT, BRILLIANCE_PROBLEM_BELOW_PCT, EXTINCTION_CHECK_PCT,
+    EXTINCTION_PROBLEM_PCT, WINDOWING_CHECK_PCT, WINDOWING_CHECK_READS_TILT, WINDOWING_PROBLEM_PCT,
+    WINDOWING_TILT_CHECK_PCT, WINDOWING_TILT_PROBLEM_PCT,
+};
 
 /// At most this many windowing tiers are listed one by one; the rest are summed up in one line.
 pub const MAX_LISTED_WINDOWING_TIERS: usize = 4;
@@ -150,13 +118,15 @@ pub enum ReasonKind {
     DoesNotSolve,
     /// It solves, but the facets do not enclose a stone.
     NotClosed,
-    /// A tier has facets that later tiers cut away.
+    /// Solid reconstruction stopped before the geometry could be classified.
+    IncompleteSolid,
+    /// A tier has facets that do not reach the stone's surface.
     Vanished,
     /// A tier has facets too small to polish.
     Undersized,
-    /// A tier has index positions between gear teeth.
+    /// A tier has fractional or invalid index positions.
     OffGear,
-    /// A tier meets a tier that is cut later.
+    /// A tier meets a tier that is cut later, or lists itself as a facet to meet.
     OutOfOrder,
     /// When a tier is cut, its facets reach no point already on the stone, so the cutter has to
     /// set its depth by measurement ([`pleochroma_cut_core::Design::cut_meets`]).
@@ -176,7 +146,7 @@ pub enum ReasonKind {
     Proportion,
     /// Too much of the stone windows (measured).
     OpticalWindowing,
-    /// Too much light is lost (measured).
+    /// Too much of the face reads dark (measured).
     OpticalExtinction,
     /// Too little light returns to the eye (measured).
     OpticalBrilliance,
@@ -192,31 +162,36 @@ pub enum ReasonKind {
 /// undo step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixAction {
-    /// Move every index position of the tier to the nearest gear tooth.
+    /// Move every index position of the tier to the nearest gear tooth. The plan is judged
+    /// on the finished stone: it refuses a stone the snap breaks, and asks first when
+    /// positions merge, facets are cut away or a tier loses its meet point.
     SnapToTeeth {
         /// The tier's position in `design.tiers`.
         tier: usize,
     },
-    /// Remove the facets of the tier that later tiers cut away (the whole tier when all of
+    /// Remove the facets of the tier that do not reach the stone's surface (the whole tier when all of
     /// them are).
     RemoveVanished {
         /// The tier's position in `design.tiers`.
         tier: usize,
     },
-    /// Move the tier to just after the latest tier it meets.
+    /// Move the tier to just after the latest tier it meets. The plan is refused when a tier
+    /// that met a point would no longer meet one, or when the moved stone breaks.
     MoveAfter {
         /// The tier's position in `design.tiers`.
         tier: usize,
         /// The position of the tier it must come after.
         after: usize,
     },
-    /// Steepen the pavilion tier to the critical angle plus [`SAFE_MARGIN_DEG`], turning it
-    /// about its girdle corners so the girdle outline stays.
+    /// Steepen a pavilion tier to the critical angle plus
+    /// [`pleochroma_cut_core::optics_hints::SAFE_MARGIN_DEG`], turning it about its girdle
+    /// corners so the girdle outline stays.
     SteepenPavilion {
         /// The tier's position in `design.tiers`.
         tier: usize,
     },
-    /// Add a flat table facet to the crown.
+    /// Add a flat table facet to the crown, at the height whose table comes nearest 56 % of the
+    /// stone's width.
     AddTable,
     /// Move the depth of every explicit-depth tier that has no meet point, and is close enough
     /// to one, to the nearest point already on the stone when it is cut
@@ -242,9 +217,10 @@ pub struct Reason {
     pub tier: Option<usize>,
     /// The fix, where a safe tool exists.
     pub fix: Option<FixAction>,
-    /// A question to ask before the fix runs (a removal, a snap to meet points), `None` when it
-    /// needs none. [`FixAction::confirm_heading`] and [`FixAction::confirm_button`] give the
-    /// dialog's other words.
+    /// A question to ask before a Fix runs (a removal), `None` when it needs none and `None`
+    /// for a fix whose question comes with its plan ([`FixAction::asks_after_planning`]).
+    /// [`FixAction::confirm_heading`] and [`FixAction::confirm_button`] give the dialog's other
+    /// words.
     pub confirm: Option<String>,
 }
 
@@ -275,147 +251,12 @@ impl Verdict {
     }
 }
 
-/// Whether, and how well, the design solves.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum SolveFacts {
-    /// The design has no tiers yet: there is nothing to judge.
-    #[default]
-    Empty,
-    /// It does not solve; the sentence says why.
-    DoesNotSolve(String),
-    /// It solves, but the facets do not enclose a stone; the sentence says what is wrong.
-    NotClosed(String),
-    /// It solves and closes.
-    Closed,
-}
-
-/// A tier whose facets let light out: a pavilion tier below the critical angle for the
-/// design's material, or a crown tier the crown-aware estimate says leaks through the crown.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TierWindowing {
-    /// The tier's position in `design.tiers`.
-    pub tier: usize,
-    /// The tier's name (may be empty).
-    pub name: String,
-    /// The tier's angle from the horizontal, degrees, as a magnitude.
-    pub angle_deg: f64,
-    /// The critical angle for the material, degrees.
-    pub critical_deg: f64,
-    /// The margin past the critical angle (negative here): `angle_deg - critical_deg` for a
-    /// pavilion tier, the crown-window margin for a crown tier.
-    pub margin_deg: f64,
-    /// `true` for a crown tier, whose margin is the crown-aware ESTIMATE (it follows one ray
-    /// through the crown facet onto the design's main pavilion facet on the same side, so it
-    /// assumes the design's main pavilion angle and nothing else about the stone). The reason
-    /// text says so. No fix is offered for those.
-    pub crown_estimate: bool,
-    /// Whether [`FixAction::SteepenPavilion`] is offered for it (a pavilion tier that no
-    /// relation drives and that can reach the safe angle).
-    pub fixable: bool,
-}
-
-/// One proportion judged against the reference windows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProportionFact {
-    /// What was judged, as the start of a sentence ("The table width").
-    pub label: &'static str,
-    /// `0` within, `1` near, `2` outside, `-1` nothing to judge.
-    pub level: i32,
-    /// The reference window's explanation.
-    pub reason: String,
-}
-
-/// Everything [`evaluate`] reads.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct VerdictInputs {
-    /// Whether the design solves and closes.
-    pub solve: SolveFacts,
-    /// The manufacturability findings (the mast-free ones only while the design does not
-    /// solve).
-    pub warnings: Vec<ManufacturabilityWarning>,
-    /// Tiers where only some facets vanish and the vanished ones can be told apart, so
-    /// [`FixAction::RemoveVanished`] can drop just those.
-    pub partial_vanish_fixable: BTreeSet<usize>,
-    /// Pavilion tiers below the critical angle.
-    pub windowing: Vec<TierWindowing>,
-    /// The proportions judged (empty unless the design is a round brilliant family).
-    pub proportions: Vec<ProportionFact>,
-    /// The crown has facets but no table.
-    pub missing_table: bool,
-    /// The measured table-up optics, when they are known.
-    pub optics: Option<MetricColumn>,
-    /// The windowing mean over the eight 10 degree tilted poses at the design's own index, in
-    /// percent, when the range worker has measured it. Read only while
-    /// [`WINDOWING_CHECK_READS_TILT`] is on.
-    pub small_tilt_windowing_pct: Option<f32>,
-    /// What a person reads for every tier, in schedule order: the tier's own name, or its
-    /// standard code (`P2`, `C1`) when the name is empty or old-style (`3`, `A`)
-    /// ([`crate::retarget::plan::tier_display_names`]). The reasons call a tier by this. Empty
-    /// (the default) falls back to the name each finding carries.
-    pub tier_names: Vec<String>,
-    /// How the crystal axis stands against the material's orientation rule, when the material
-    /// has one: an informational note, see [`axis_fact`].
-    pub axis: Option<AxisFact>,
-    /// The note about the pattern, when a stored sensing result of this design generation was
-    /// handed in and one of its weaknesses feeds the note ([`pattern_note()`]).
-    pub pattern: Option<PatternNote>,
-    /// The tiers with no point to cut to, when the stone closes.
-    pub meets: Option<MeetFacts>,
-    /// The girdle, when it is not level.
-    pub girdle_level: Option<GirdleLevelFact>,
-    /// Millimetres per design unit, from the design's girdle diameter (the yield report's
-    /// scale); `None` without one, and the reasons give percentages instead.
-    pub mm_per_unit: Option<f64>,
-}
-
-impl VerdictInputs {
-    /// These inputs with the crystal-axis note filled in (the material is known on the worker).
-    #[must_use]
-    pub fn with_axis(&self, axis: Option<AxisFact>) -> Self {
-        Self {
-            axis,
-            ..self.clone()
-        }
-    }
-
-    /// What the reasons call tier number `tier` (0-based) whose own name is `name`: the
-    /// display name in [`Self::tier_names`] when there is one, otherwise [`label_of`].
-    fn label(&self, name: &str, tier: usize) -> String {
-        self.tier_names
-            .get(tier)
-            .filter(|shown| !shown.trim().is_empty())
-            .map_or_else(|| label_of(name, tier), Clone::clone)
-    }
-
-    /// These inputs with `optics` filled in (the measurement arrived after the rest).
-    #[must_use]
-    pub fn with_optics(&self, optics: Option<MetricColumn>) -> Self {
-        Self {
-            optics,
-            ..self.clone()
-        }
-    }
-
-    /// These inputs with the 10 degree windowing mean filled in (it arrives after the rest).
-    #[must_use]
-    pub fn with_small_tilt_windowing(&self, small_tilt_windowing_pct: Option<f32>) -> Self {
-        Self {
-            small_tilt_windowing_pct,
-            ..self.clone()
-        }
-    }
-
-    /// `true` when there is nothing to judge (the design has no tiers).
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        matches!(self.solve, SolveFacts::Empty)
-    }
-}
-
-/// The tier's name, or "Tier N" for an unnamed one.
+/// The tier's own name, or `tier N` when it has none (or only an old-style label) and no
+/// precomputed table name is at hand.
 fn label_of(name: &str, tier: usize) -> String {
-    if name.trim().is_empty() {
-        format!("Tier {}", tier + 1)
+    let trimmed = name.trim();
+    if trimmed.is_empty() || pleochroma_cut_core::is_legacy_123_abc(trimmed) {
+        crate::tier_label::position_label(tier)
     } else {
         name.to_string()
     }
@@ -446,6 +287,19 @@ const fn reason(kind: ReasonKind, level: Level, text: String) -> Reason {
     }
 }
 
+/// `The other one stays.` or `The other {count} stay.` for the facets of a tier that remain
+/// after some are removed.
+///
+/// Lower case mid-sentence when `capital` is false.
+pub(super) fn the_others_stay(count: usize, capital: bool) -> String {
+    let text = if count == 1 {
+        "the other one stays.".to_string()
+    } else {
+        format!("the other {count} stay.")
+    };
+    if capital { capitalised(&text) } else { text }
+}
+
 /// The reasons the structural findings give: one per vanished tier.
 fn vanished_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
     inputs
@@ -465,11 +319,14 @@ fn vanished_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
             let label = inputs.label(tier_name, *tier_index);
             let all_gone = vanished >= total;
             let text = if all_gone && *total == 1 {
-                format!("{label}: its facet is cut away by a later tier.")
+                format!("{label}: its facet does not reach the stone's surface.")
             } else if all_gone {
-                format!("{label}: all {total} of its facets are cut away by later tiers.")
+                format!("{label}: all {total} of its facets do not reach the stone's surface.")
             } else {
-                format!("{label}: {vanished} of {total} facets are cut away by later tiers.")
+                format!(
+                    "{label}: {vanished} of {total} facets {} not reach the stone's surface.",
+                    if *vanished == 1 { "does" } else { "do" }
+                )
             };
             let fixable = all_gone || inputs.partial_vanish_fixable.contains(tier_index);
             let mut found = reason(ReasonKind::Vanished, Level::Check, text);
@@ -477,12 +334,12 @@ fn vanished_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
             if fixable {
                 found.fix = Some(FixAction::RemoveVanished { tier: *tier_index });
                 found.confirm = Some(if all_gone {
-                    format!("Remove {label} from the schedule? It adds nothing to the stone.")
+                    format!("Remove {label} from the design? It adds nothing to the stone.")
                 } else {
                     format!(
-                        "Remove the {vanished} cut-away facet{} of {label}? The other {} stay.",
+                        "Remove the {vanished} cut-away facet{} of {label}? {}",
                         plural(*vanished),
-                        total - vanished
+                        the_others_stay(total - vanished, true)
                     )
                 });
             }
@@ -539,47 +396,35 @@ fn undersized_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
         .collect()
 }
 
-/// The reasons for index positions between gear teeth, one per tier.
+/// One reason per tier. An invalid index takes precedence over any fractional positions.
 fn off_gear_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
-    // tier -> (name, how many, the first nearest tooth)
-    let mut groups: BTreeMap<usize, (String, usize, f64)> = BTreeMap::new();
+    let mut groups: BTreeMap<usize, (&str, gear::OffGear)> = BTreeMap::new();
     for warning in &inputs.warnings {
         if let ManufacturabilityWarning::FractionalIndex {
             tier_index,
             tier_name,
+            requested,
             achievable,
             ..
         } = warning
         {
-            let entry = groups
+            let (_, group) = groups
                 .entry(*tier_index)
-                .or_insert_with(|| (tier_name.clone(), 0, *achievable));
-            entry.1 += 1;
+                .or_insert_with(|| (tier_name.as_str(), gear::OffGear::default()));
+            group.record(*requested, *achievable);
         }
     }
     groups
         .into_iter()
-        .map(|(tier, (name, count, tooth))| {
-            let label = inputs.label(&name, tier);
-            let text = if count == 1 {
-                format!(
-                    "{label}: an index position sits between gear teeth (the nearest tooth is {tooth})."
-                )
-            } else {
-                format!("{label}: {count} index positions sit between gear teeth.")
-            };
-            let mut found = reason(ReasonKind::OffGear, Level::Check, text);
-            found.tier = Some(tier);
-            found.fix = Some(FixAction::SnapToTeeth { tier });
-            found
-        })
+        .map(|(tier, (name, group))| group.reason(&inputs.label(name, tier), tier))
         .collect()
 }
 
-/// The reasons for a tier that meets a tier cut later, one per tier.
+/// The reasons for a tier that meets a tier cut later or lists itself as a facet to meet,
+/// one per tier.
 fn out_of_order_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
-    // tier -> (name, how many, the latest target and its name)
-    let mut groups: BTreeMap<usize, (String, usize, usize, String)> = BTreeMap::new();
+    // tier -> (name, how many later tiers, lists itself, the latest target and its name)
+    let mut groups: BTreeMap<usize, (String, usize, bool, usize, String)> = BTreeMap::new();
     for warning in &inputs.warnings {
         if let ManufacturabilityWarning::OutOfOrderMeet {
             tier_index,
@@ -589,34 +434,51 @@ fn out_of_order_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
             ..
         } = warning
         {
-            let entry = groups.entry(*tier_index).or_insert_with(|| {
-                (
-                    tier_name.clone(),
-                    0,
-                    *target_tier_index,
-                    target_tier_name.clone(),
-                )
-            });
-            entry.1 += 1;
-            if *target_tier_index > entry.2 {
-                entry.2 = *target_tier_index;
-                entry.3.clone_from(target_tier_name);
+            let entry = groups
+                .entry(*tier_index)
+                .or_insert_with(|| (tier_name.clone(), 0, false, *tier_index, String::new()));
+            if *target_tier_index == *tier_index {
+                entry.2 = true;
+            } else {
+                entry.1 += 1;
+                if *target_tier_index > entry.3 {
+                    entry.3 = *target_tier_index;
+                    entry.4.clone_from(target_tier_name);
+                }
             }
         }
     }
     groups
         .into_iter()
-        .map(|(tier, (name, count, latest, latest_name))| {
+        .map(|(tier, (name, later, names_itself, latest, latest_name))| {
             let label = inputs.label(&name, tier);
             let target = inputs.label(&latest_name, latest);
-            let text = if count == 1 {
-                format!("{label} meets {target}, which is cut later.")
+            let text = if later == 0 {
+                format!(
+                    "{label} lists itself as a facet to meet. Remove its own name from its Meets \
+                     list."
+                )
             } else {
-                format!("{label} meets {count} tiers that are cut later (the last is {target}).")
+                let cut = if later == 1 {
+                    format!("{label} meets {target}, which is cut later.")
+                } else {
+                    format!(
+                        "{label} meets {later} tiers that are cut later (the last is {target})."
+                    )
+                };
+                if names_itself {
+                    format!(
+                        "{cut} It also lists itself as a facet to meet; remove its own name from \
+                         its Meets list."
+                    )
+                } else {
+                    cut
+                }
             };
             let mut found = reason(ReasonKind::OutOfOrder, Level::Check, text);
             found.tier = Some(tier);
-            // A tier that names itself cannot be moved after itself.
+            // A tier that names itself cannot be moved after itself; `latest` is the last of
+            // the other tiers it meets.
             if latest > tier {
                 found.fix = Some(FixAction::MoveAfter {
                     tier,
@@ -628,7 +490,8 @@ fn out_of_order_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
         .collect()
 }
 
-/// The reasons for the findings that have no fix: unsafe meet names and concave tools.
+/// The reasons for the findings that have no fix: unsafe meet names and concave tools, in the
+/// order the checks report them.
 fn other_warning_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
     inputs
         .warnings
@@ -641,17 +504,42 @@ fn other_warning_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
                 ..
             } => {
                 let label = inputs.label(tier_name, *tier_index);
+                let named: Vec<String> = unsafe_names
+                    .iter()
+                    .map(|name| {
+                        if name.trim().is_empty() {
+                            "an empty name".to_string()
+                        } else {
+                            format!("\"{name}\"")
+                        }
+                    })
+                    .collect();
+                let (subject, pronoun) = if named.len() == 1 {
+                    ("the meet name", "it")
+                } else {
+                    ("the meet names", "them")
+                };
                 let mut found = reason(
                     ReasonKind::NameNotSafe,
                     Level::Check,
                     format!(
-                        "{label}: the meet name(s) {} would not survive saving as plain .asc text. \
-                         Rename them without spaces, commas or semicolons.",
-                        unsafe_names.join(", ")
+                        "{label}: {subject} {} would not survive saving as plain .asc text. \
+                         Rename {pronoun} with a letter or digit at the start and the end, and \
+                         without spaces, commas or semicolons.",
+                        meets::listed(&named)
                     ),
                 );
                 found.tier = Some(*tier_index);
                 Some(found)
+            }
+            ManufacturabilityWarning::GeometryIncomplete { reason: why } => {
+                (!matches!(inputs.solve, SolveFacts::Incomplete(_))).then(|| {
+                    reason(
+                        ReasonKind::IncompleteSolid,
+                        Level::Problem,
+                        pleochroma_solid::mesh_cache::incomplete_sentence(*why),
+                    )
+                })
             }
             // About the export, not the stone.
             ManufacturabilityWarning::ConcaveTiersOmittedFromExport { .. }
@@ -744,10 +632,12 @@ fn headline_for(level: Level, reasons: &[Reason], with_optics: bool) -> String {
         }
         Level::Check => format!("Check {things} thing{}.", plural(things)),
         Level::Problem => {
-            if let Some(first) = reasons
-                .first()
-                .filter(|r| matches!(r.kind, ReasonKind::DoesNotSolve | ReasonKind::NotClosed))
-            {
+            if let Some(first) = reasons.first().filter(|r| {
+                matches!(
+                    r.kind,
+                    ReasonKind::DoesNotSolve | ReasonKind::NotClosed | ReasonKind::IncompleteSolid
+                )
+            }) {
                 return first.text.clone();
             }
             let problems = reasons.iter().filter(|r| r.level == Level::Problem).count();
@@ -777,7 +667,11 @@ fn capitalised(text: &str) -> String {
 ///
 /// Reasons are ordered worst first, and in a fixed order within a level: solving, closing,
 /// vanished facets, small facets, off-gear indices, cut order, meet points, the girdle's level,
-/// names, concave tools, windowing, the table, proportions, then the measured optics.
+/// then meet names and concave tools in the order the checks report them, windowing, the table,
+/// proportions, then the measured optics.
+///
+/// A measured column with a non-finite figure means the optics were not measured: it adds no
+/// optical reason and the headline is the unmeasured one.
 #[must_use]
 pub fn evaluate(inputs: &VerdictInputs) -> Verdict {
     if inputs.is_empty() {
@@ -798,6 +692,11 @@ pub fn evaluate(inputs: &VerdictInputs) -> Verdict {
             ReasonKind::NotClosed,
             Level::Problem,
             format!("Does not close: {}", sentence(why)),
+        )),
+        SolveFacts::Incomplete(why) => reasons.push(reason(
+            ReasonKind::IncompleteSolid,
+            Level::Problem,
+            pleochroma_solid::mesh_cache::incomplete_sentence(*why),
         )),
         SolveFacts::Empty | SolveFacts::Closed => {}
     }
@@ -829,10 +728,14 @@ pub fn evaluate(inputs: &VerdictInputs) -> Verdict {
             ),
         ));
     }
-    if let Some(optics) = &inputs.optics {
+    let measured_optics = inputs
+        .optics
+        .as_ref()
+        .filter(|c| measured::figures_are_finite(c));
+    if let Some(optics) = measured_optics {
         reasons.extend(measured::optics_reasons(
             optics,
-            inputs.small_tilt_windowing_pct,
+            inputs.small_tilt_windowing,
         ));
     }
     // Informational notes at `Level::Good`: sorted last (the pattern note before the crystal
@@ -846,7 +749,7 @@ pub fn evaluate(inputs: &VerdictInputs) -> Verdict {
     // Stable: the order above survives within a level.
     reasons.sort_by_key(|r| Reverse(r.level));
     let level = reasons.first().map_or(Level::Good, |r| r.level);
-    let headline = headline_for(level, &reasons, inputs.optics.is_some());
+    let headline = headline_for(level, &reasons, measured_optics.is_some());
     Verdict {
         level,
         headline,

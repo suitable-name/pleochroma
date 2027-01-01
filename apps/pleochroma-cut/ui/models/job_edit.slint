@@ -1,17 +1,15 @@
-// The Edit Job dialog (Render Jobs window > a row's Edit...): one queued, running, failed or
-// finished job changed in place. Rust-driven: `gui::render_jobs::edit` seeds every property
+// The Edit Job dialog (Render Jobs window > a row's Edit...): one waiting, paused, failed,
+// finished or cancelled job changed in place. Rust-driven: `gui::render_jobs::edit` seeds every property
 // below from the job, recomputes the footer, the notes and `can_save` when `edited()` fires,
 // and writes the job back on `save`.
 //
 // The index properties mean what the Export dialog's same control means
-// (`models/export.slint`). Exported from `app.slint` so Rust can reach it.
+// (`models/export.slint`). Exported from `exports.slint` so Rust can reach it.
 
 export global JobEditModel {
     // --- Frame ---
-    in-out property <bool> open: false;
-    // The job being edited.
-    in property <int> job_id: -1;
-    // "Edit Job 7"
+    in property <bool> open: false;
+    // "Job 7"
     in property <string> title: "";
     // A tilt video job (otherwise a still picture).
     in property <bool> is_video: false;
@@ -23,9 +21,13 @@ export global JobEditModel {
     // --- Compute ---
     // 0 Local Only, 1 Remote Only, 2 Local + Remote.
     in-out property <int> compute_index: 0;
-    // 0 automatic, 1 always send the files, 2 the worker already has them.
+    // 0 Full Data, 1 Final Picture Only (`render_jobs::edit::seed::transfer_index_of`).
     in-out property <int> transfer_index: 0;
+    // Whether this machine renders a share of a final picture: the switch as it was when the job
+    // was queued.
+    in property <bool> contribute_local: true;
     in property <bool> remote_configured: false;
+    // What the compute choice means while no coordinator is set up; empty with one.
     in property <string> remote_note: "";
 
     // --- Picture (stills) ---
@@ -33,22 +35,32 @@ export global JobEditModel {
     in-out property <int> size_preset: 0;
     in-out property <int> custom_width: 1920;
     in-out property <int> custom_height: 1080;
-    // "Different from the live view shape. Load Job View to frame it again."
+    // "The stone was framed for the old aspect. Load Job View to frame it again."
     in property <string> aspect_note: "";
     // The samples slider exponent (samples are 2^n).
     in-out property <int> sample_exponent: 10;
-    // The samples of the job are not on the slider: show them as text.
+    // Set when a step of the samples slider is picked while the job's own count is off the
+    // slider (`samples_from_job`): the step then replaces that count even when it is the one
+    // the slider already showed. Rust seeds it false.
+    in-out property <bool> samples_picked: false;
+    // The same for the bounce pills (`bounces_from_job`).
+    in-out property <bool> bounces_picked: false;
+    // The samples of the job are not on the slider: show them as they are.
     in property <bool> samples_from_job: false;
-    in property <string> samples_from_job_text: "";
+    // The job's own sample count. Shown while `samples_from_job`.
+    in property <int> job_samples;
     in-out property <int> bounce_index: 0;
     in property <bool> bounces_from_job: false;
-    in property <string> bounces_from_job_text: "";
+    // The job's own bounce limit. Named while `bounces_from_job`.
+    in property <int> job_bounces;
     in-out property <int> color_space_index: 0;
     in-out property <int> ray_taps_index: 0;
+    // The samples per pixel that follow from the taps.
+    in property <int> ray_samples: 1;
     in-out property <bool> ray_fire: false;
 
     // --- Output ---
-    in-out property <string> output_folder: "";
+    in property <string> output_folder: "";
     in-out property <string> file_name: "";
     in-out property <string> label: "";
     // "D:\Renders\rb57_sapphire_4k.png": where Save will write the result (empty: not shown).
@@ -64,7 +76,6 @@ export global JobEditModel {
     in property <string> material_note: "";
 
     // --- Renderer ---
-    in property <string> renderer_text: "";
     in property <string> renderer_hint: "";
 
     // --- Video ---
@@ -73,7 +84,12 @@ export global JobEditModel {
     in-out property <string> video_name: "";
     in-out property <int> start_deg: 0;
     in-out property <int> end_deg: 0;
-    in-out property <float> step_deg: 1;
+    // The step as typed. Rust reads it.
+    in-out property <string> step_text: "1";
+    // The step field has the keyboard.
+    in-out property <bool> step_held: false;
+    // The step is being typed and is no number yet: nothing can be saved, and no error shows.
+    in property <bool> step_unfinished: false;
     in-out property <bool> axis_0: false;
     in-out property <bool> axis_1: false;
     in-out property <bool> axis_2: false;
@@ -83,19 +99,29 @@ export global JobEditModel {
     in-out property <bool> overlay_extinction: false;
     in-out property <bool> overlay_tilt_brilliance: false;
     in-out property <bool> overlay_angle: false;
-    // "181 frames per axis"
+    // "181 frames in all"
     in property <string> frames_text: "";
 
     // --- Status ---
-    // A line under the form: "This job changed while you edited it." and the like.
+    // A line under the form: "This job changed while you were editing; nothing was changed."
+    // and the like.
     in property <string> message: "";
     // The one-line summary of what Save will do.
     in property <string> footer_text: "";
-    // The job cannot be edited now (a refusal, shown in place of the form).
+    // The job changed while it was edited: the message says so and Load the Job Again shows
+    // under the form.
     in property <bool> refused: false;
     // Curves for a video are being measured off the UI thread.
     in property <bool> measuring_curves: false;
     in property <bool> can_save: false;
+    // Save as New Job: the same blockers as `can_save`, without the need for an edit.
+    in property <bool> can_save_as_new: false;
+    // A long tilt video needs a second, matching press: the banner names the frames and says
+    // which button saves on the next press; empty for a still, a short video or blocked settings.
+    in property <string> long_run_note: "";
+    // The next press of the button only confirms the long run for the settings on screen.
+    in property <bool> save_needs_confirmation: false;
+    in property <bool> save_as_new_needs_confirmation: false;
     // The "Render this job again?" question of a done or cancelled job (`global_dialogs.slint`).
     in-out property <bool> requeue_question_open: false;
 

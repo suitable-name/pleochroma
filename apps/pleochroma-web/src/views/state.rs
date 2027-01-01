@@ -1,77 +1,42 @@
 //! What the views keep between frames: the pipeline, the solve cache it chains
 //! from, the last frame's pick buffers and tables, and the signature of the app
 //! state the frame reflects.
+//!
+//! [`Seen`], [`view_mode_for_tab`] and the Diagram hand-back ([`keep_diagram`]) live in
+//! `pleochroma_web_core::views_state`, where they are tested; they are re-exported here so the
+//! page's call sites stay.
 
 use super::manip::ManipState;
+use crate::AppWindow;
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::Design;
+use pleochroma_editor::{manipulate::crystal_axis::AxisLines, surface_finish::PlacedMark};
 use pleochroma_solid::{
     diagram2d::DiagramFrame,
-    preview::{CameraPose, FacetOverlay, FrameGeometry, PickBuffer, PreviewPipeline},
+    preview::{
+        FacetOverlay, FacetTables, FrameGeometry, PickBuffer, PreviewPipeline, camera::OrbitDrag,
+        view::ContainFit,
+    },
 };
-use std::{collections::BTreeSet, sync::Arc};
+use pleochroma_web_core::solid_refresh::ReplacementTracker;
+pub use pleochroma_web_core::views_state::{
+    PreviewNotice, Seen, keep_diagram, keep_pick, view_mode_for_tab,
+};
+use std::{rc::Rc, sync::Arc};
 
-/// The desktop's view mode for a header tab: Solid (tab 1) is `0`, Diagram
-/// (tab 2) is `3`; the Render tab has none.
-#[must_use]
-pub const fn view_mode_for_tab(tab: i32) -> Option<u8> {
-    match tab {
-        1 => Some(0),
-        2 => Some(3),
-        _ => None,
-    }
-}
-
-/// The part of the app state a frame depends on -- compared by [`super::refresh`]
-/// to decide between a replan, a reproject, an overlay update, or nothing.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Seen {
-    /// The design generation.
-    pub generation: u64,
-    /// `(solved, failed)` generations of the app's `SolveState`, if any.
-    pub solve: (Option<u64>, Option<u64>),
-    /// The selected tier.
-    pub selected_tier: Option<usize>,
-    /// The Ctrl+click multi-selection.
-    pub multi_selected: BTreeSet<usize>,
-    /// How many custom materials are registered (the refractive index may change).
-    pub custom_materials: usize,
-    /// The Preform toggle.
-    pub show_preform: bool,
-    /// The Cut slider (`-1` for all).
-    pub tier_cutoff: i32,
-    /// The cutting-order limit Cutting Mode shows (`None` outside it and for the finished stone).
-    pub cut_steps: Option<usize>,
-    /// The enlarged diagram panel (`-1` for three).
-    pub enlarged_panel: i32,
-    /// The view mode (0 Solid, 3 Diagram).
-    pub view_mode: u8,
-    /// The orbit camera.
-    pub camera: CameraPose,
-    /// The raster size.
-    pub size: (u32, u32),
-}
-
-impl Seen {
-    /// Whether going from `self` to `now` needs a replan (the planned style,
-    /// masts or planes may change) rather than just a reproject or overlay.
-    #[must_use]
-    pub fn needs_replan(&self, now: &Self) -> bool {
-        self.generation != now.generation
-            || self.solve != now.solve
-            || self.selected_tier != now.selected_tier
-            || self.custom_materials != now.custom_materials
-            || self.show_preform != now.show_preform
-            || self.tier_cutoff != now.tier_cutoff
-            || self.cut_steps != now.cut_steps
-            || self.enlarged_panel != now.enlarged_panel
-    }
-
-    /// Whether only the pose, size or view mode moved (a reproject).
-    #[must_use]
-    pub fn needs_reproject(&self, now: &Self) -> bool {
-        self.view_mode != now.view_mode || self.camera != now.camera || self.size != now.size
-    }
+/// A design previewed on the stone instead of the open design: a Design Paths preview
+/// (`editor::paths`) or a Trials row preview (`editor::trials`), carrying the design and the
+/// masts it was solved with.
+pub struct Candidate {
+    /// The previewed design.
+    pub design: Rc<Design>,
+    /// The solved masts of `design`, aligned with its tiers.
+    pub masts: Vec<SolvedTier>,
+    /// Whether the candidate's first shown frame raises `PATHS_PREVIEWED` (a Design Paths
+    /// preview) or no lesson event (a Trials row preview).
+    pub notice: PreviewNotice,
+    /// Whether a frame of this candidate was shown already.
+    pub announced: bool,
 }
 
 /// The views' state (one per page, in `super::VIEWS`).
@@ -93,23 +58,28 @@ pub struct ViewsState {
     /// The geometry of the mesh the last frame was drawn from, with the pose and size
     /// the raster used: what the drag handles are placed and hit-tested with.
     pub geometry: Option<FrameGeometry>,
-    /// The generation the last frame reflects (`PROVISIONAL_GENERATION` for a Slice
+    /// The generation the last frame reflects (a provisional tag for a Slice
     /// tool frame).
     pub frame_generation: u64,
+    /// Whether the last frame shows a stone held over from an earlier solve (or the last
+    /// closed stone): the drag handles are hidden on it.
+    pub held_over: bool,
     /// The direct-manipulation tools' state (`super::manip`).
-    pub manip: ManipState,
+    pub(super) manip: ManipState,
     /// The cutting-order limit of the stone Cutting Mode shows: `Some(k)` draws the stone
     /// after the first `k` steps and wins over the Cut slider; `None` leaves the slider in
     /// charge (see `super::show_cut_step`).
     pub cut_steps: Option<usize>,
+    /// The preview candidate: while set, the views draw this design from its masts instead
+    /// of the open design (`super::show_candidate`, `super::end_candidate`).
+    pub candidate: Option<Candidate>,
     /// What the last frame reflects; `None` before the first one.
     pub seen: Option<Seen>,
-    /// A replan is owed regardless of [`Seen`] (a `Stale` frame's follow-up).
+    /// A replan is owed regardless of [`Seen`] (the Slice tool changed its provisional tier).
     pub force_replan: bool,
-    /// The generation a `Stale` follow-up was already scheduled for (once each).
-    pub followup_for: Option<u64>,
-    /// The generation a solve was already requested for (once each).
-    pub solve_requested_for: Option<u64>,
+    /// The design replacement the frames reflect (`WebApp::design_epoch`) and the generations
+    /// a solve was already requested for (once each).
+    pub replacements: ReplacementTracker,
     /// The hover/click/multi-select highlight, merged (the desktop's
     /// `FACET_OVERLAY`).
     pub overlay: FacetOverlay,
@@ -119,20 +89,121 @@ pub struct ViewsState {
     pub pick: Option<PickBuffer>,
     /// The last Diagram frame (its pick, tooth and panel buffers).
     pub diagram: Option<DiagramFrame>,
-    /// Facet id -> hover text, from the last frame.
-    pub hover_text: Vec<String>,
-    /// Facet id -> owning tier, from the last frame.
-    pub facet_tier: Vec<Option<usize>>,
-    /// The last clicked facet's label, shown once the pointer leaves it (Solid).
-    pub selected_label: String,
-    /// The same for the Diagram.
-    pub diagram_selected_label: String,
+    /// The facet tables (hover text, owning tier) of the mesh the last frame drew.
+    pub tables: Arc<FacetTables>,
+    /// The orbit drag in progress (which way up the picture was at its first step).
+    pub orbit_drag: Option<OrbitDrag>,
+    /// The clicked facet of the current numbering in Solid.
+    pub(super) solid_pick: Option<u32>,
+    /// The clicked facet of the current numbering in Diagram.
+    pub(super) diagram_pick: Option<u32>,
+    /// The pointer's last reported position in the active view, with the Diagram flag.
+    pub(super) pointer: Option<(bool, (f32, f32))>,
     /// The shown solid's bounding radius (zoom clamp, "Fit"); `0.0` before the
     /// first frame -- read it through [`Self::radius`].
     pub bounding_radius: f64,
+    /// The Show Surface Finish marks last written into `SurfaceModel` and the letterbox they
+    /// were mapped through (`None` while nothing is drawn), so a refresh that computes the
+    /// same marks writes nothing.
+    pub surface_marks: Option<(ContainFit, Vec<PlacedMark>)>,
+    /// The Crystal Axis overlay's last placed lines in the view's logical coordinates (the
+    /// Diagram view's unzoomed ones), `None` while nothing is drawn: what the handles' hit
+    /// test reads (`super::manip::axis_drag`; the lines themselves are placed by
+    /// `super::axis_overlay`).
+    pub axis_lines: Option<AxisLines>,
 }
 
 impl ViewsState {
+    /// Clears the old frame's input and labels when New, Open or Load replaces the design.
+    pub(super) fn observe_design(&mut self, epoch: u64, ui: Option<&AppWindow>) {
+        if self.replacements.observe(epoch, &mut self.pipeline) {
+            self.forget_design();
+            if let Some(ui) = ui {
+                super::input::refresh_readouts(ui, self);
+            }
+        }
+    }
+
+    /// Drops the solve cache, preview candidate, pick tables and input of the old design.
+    fn forget_design(&mut self) {
+        self.cache = None;
+        self.cache_rev += 1;
+        self.cache_generation = 0;
+        self.geometry = None;
+        self.frame_generation = 0;
+        self.held_over = false;
+        self.seen = None;
+        self.force_replan = false;
+        self.candidate = None;
+        self.forget_picked_facet();
+        self.overlay = FacetOverlay::default();
+        self.overlay_dirty = false;
+        self.pick = None;
+        self.diagram = None;
+        self.tables = Arc::default();
+        self.orbit_drag = None;
+        self.pointer = None;
+        self.bounding_radius = 0.0;
+        self.surface_marks = None;
+        self.axis_lines = None;
+    }
+
+    /// Forgets the facet clicked last: its light, its label in both readouts and the facet the
+    /// drag handles sit on.
+    pub const fn forget_picked_facet(&mut self) {
+        self.overlay.selected_facet = None;
+        self.manip.remember_facet(None);
+        self.solid_pick = None;
+        self.diagram_pick = None;
+    }
+
+    /// The current label of the clicked facet, if it is still in this numbering.
+    pub(super) fn facet_text(&self, facet: Option<u32>) -> String {
+        facet
+            .and_then(|id| self.tables.hover_text.get(id as usize))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Drops picks that the incoming facet table no longer describes.
+    pub(super) fn retain_picks(&mut self, tables: &FacetTables) {
+        let exists = |id: &u32| tables.hover_text.get(*id as usize).is_some();
+        self.solid_pick = self.solid_pick.filter(exists);
+        self.diagram_pick = self.diagram_pick.filter(exists);
+        self.overlay.hovered = self.overlay.hovered.filter(exists);
+        if self.overlay.selected_facet.is_some_and(|id| !exists(&id)) {
+            self.overlay.selected_facet = None;
+            self.manip.remember_facet(None);
+        }
+    }
+
+    /// Another tier was selected: a facet picked on a tier other than `tier` is no pick any
+    /// more. Says whether it dropped one.
+    pub fn follow_selected_tier(&mut self, tier: Option<usize>) -> bool {
+        let Some(facet) = self.overlay.selected_facet else {
+            return false;
+        };
+        let owner = self.tables.facet_tier.get(facet as usize).copied().flatten();
+        if owner == tier {
+            return false;
+        }
+        self.forget_picked_facet();
+        self.overlay_dirty = true;
+        true
+    }
+
+    /// Keeps `frame` as the Diagram the pick buffers are read from, handing the one it
+    /// replaces back to the pipeline ([`keep_diagram`]).
+    pub fn keep_diagram(&mut self, frame: Option<DiagramFrame>) {
+        keep_diagram(&mut self.pipeline, &mut self.diagram, frame);
+    }
+
+    /// Keeps `pick` as the Solid pick buffer lookups read, handing the one it replaces back to
+    /// the pipeline ([`keep_pick`]).
+    pub fn keep_pick(&mut self, pick: PickBuffer) {
+        keep_pick(&mut self.pipeline, &mut self.pick, pick);
+    }
+
     /// The shown solid's bounding radius, or the desktop's default before any
     /// frame (`DEFAULT_MESH_BOUNDING_RADIUS`).
     #[must_use]

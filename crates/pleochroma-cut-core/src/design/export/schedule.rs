@@ -8,16 +8,37 @@
 use crate::{
     cutting_sheet::format_index,
     design::{ConcaveTier, ConstraintTier, Design, DesignSolveError, SolveMismatch, TierRef},
-    manufacturability::{ManufacturabilityWarning, facet_plane_boundaries},
+    manufacturability::ManufacturabilityWarning,
 };
 use pleochroma::{
-    geometry::{
-        cuts::StandardGemCuts,
-        meet_solver::{MeetConstraint, SolvedTier},
-    },
+    geometry::meet_solver::{MeetConstraint, SolvedTier},
     optics::materials::GemMaterial,
 };
 use pleochroma_formats::asc::{AscLineEnding, AscSchedule, AscTier};
+
+// How many full schedules (names, notes, headers and the material's `I` line) this thread has
+// built: the test-only witness that a plane count or a plane range does not build one.
+#[cfg(test)]
+thread_local! {
+    static FULL_SCHEDULE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INDEX_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Design {
+    /// How many times the calling thread has resolved a design's effective refractive index
+    /// (a material lookup) for the `I` line of a schedule.
+    pub(crate) fn index_lookup_count() -> usize {
+        INDEX_LOOKUPS.with(std::cell::Cell::get)
+    }
+
+    /// How many full schedules the calling thread has built so far, through
+    /// [`Self::try_to_asc_schedule_from_solved_with`] (which every other `to_asc_schedule*`
+    /// entry point ends in).
+    pub(crate) fn full_schedule_build_count() -> usize {
+        FULL_SCHEDULE_BUILDS.with(std::cell::Cell::get)
+    }
+}
 
 impl Design {
     /// Builds a real [`AscSchedule`] from this design's current state: every
@@ -140,12 +161,60 @@ impl Design {
         solved: &[SolvedTier],
         custom: &[GemMaterial],
     ) -> Result<AscSchedule, SolveMismatch> {
+        self.schedule_from_solved(solved, || {
+            // The effective RI (see `Self::effective_refractive_index_with`), not the
+            // raw legacy field -- catalogue-aware when `custom` names a match.
+            #[cfg(test)]
+            INDEX_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+            self.effective_refractive_index_with(custom)
+        })
+    }
+
+    /// The schedule of [`Self::try_to_asc_schedule_from_solved`] for a path that reads only
+    /// the facet planes of it (the geometry: planes, provenance, boundaries, finishes). Its
+    /// `I` line is the legacy [`ScheduleMeta::refractive_index`](crate::design::ScheduleMeta)
+    /// as stored: no material is looked up for a number the planes never read. Tiers,
+    /// angles, masts, indices and names are the very ones of the full schedule, so every plane
+    /// built from it is bit for bit the same.
+    pub(crate) fn try_geometry_schedule_from_solved(
+        &self,
+        solved: &[SolvedTier],
+    ) -> Result<AscSchedule, SolveMismatch> {
+        self.schedule_from_solved(solved, || self.meta.refractive_index)
+    }
+
+    /// [`Self::try_geometry_schedule_from_solved`] with the alignment contract of
+    /// [`Self::to_asc_schedule_from_solved`].
+    ///
+    /// # Panics
+    ///
+    /// Same alignment contract as [`Self::to_asc_schedule_from_solved`].
+    pub(crate) fn geometry_schedule_from_solved(&self, solved: &[SolvedTier]) -> AscSchedule {
+        self.try_geometry_schedule_from_solved(solved)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "geometry_schedule_from_solved: `solved` ({} masts) is not aligned with this \
+                     design's current {} tier(s)",
+                    e.got_tiers, e.expected_tiers
+                )
+            })
+    }
+
+    /// The one construction of a schedule from a solve; `refractive_index` gives the `I` line,
+    /// and runs only once the alignment is checked.
+    fn schedule_from_solved(
+        &self,
+        solved: &[SolvedTier],
+        refractive_index: impl FnOnce() -> f64,
+    ) -> Result<AscSchedule, SolveMismatch> {
         if solved.len() != self.tiers.len() {
             return Err(SolveMismatch {
                 expected_tiers: self.tiers.len(),
                 got_tiers: solved.len(),
             });
         }
+        #[cfg(test)]
+        FULL_SCHEDULE_BUILDS.with(|builds| builds.set(builds.get() + 1));
         // The tier that sets the stone's size, the same one the cutting instructions name: the
         // first explicit-depth girdle tier in cutting order (the template's convention).
         let sizing_tier = self.sizing_tier();
@@ -154,26 +223,25 @@ impl Design {
             .iter()
             .zip(solved)
             .enumerate()
-            .map(|(k, (tier, solved))| AscTier {
-                angle_deg: tier.angle_deg,
-                mast: solved.mast,
-                name: tier.name.clone(),
-                indices: tier.indices.clone(),
+            .map(|(k, (tier, solved))| {
                 // A design keeps only the folded tier name; the writer puts it
                 // after the first index, GemCAD's default label placement.
-                index_names: Vec::new(),
-                notes: constraint_notes(tier, Some(k) == sizing_tier),
+                AscTier::new(
+                    tier.angle_deg,
+                    solved.mast,
+                    tier.name.clone(),
+                    tier.indices.clone(),
+                )
+                .with_notes(constraint_notes(tier, Some(k) == sizing_tier))
             })
             .collect();
         Ok(AscSchedule {
             gemcad_version: self.meta.gemcad_version.clone(),
             gear_teeth: self.meta.gear_teeth,
-            gear_reference_angle: self.meta.gear_reference_angle,
+            gear_index_offset: self.meta.gear_index_offset,
             symmetry_order: self.meta.symmetry_order,
             mirror: self.meta.mirror,
-            // The effective RI (see `Self::effective_refractive_index_with`), not the
-            // raw legacy field -- catalogue-aware when `custom` names a match.
-            refractive_index: self.effective_refractive_index_with(custom),
+            refractive_index: refractive_index(),
             headers: self.meta.headers.clone(),
             footnotes: self.meta.footnotes.clone(),
             tiers,
@@ -202,6 +270,49 @@ impl Design {
         let mut schedule = self.to_asc_schedule_from_solved_with_cheater_offsets(solved, &[]);
         self.append_concave_footnotes(&mut schedule);
         schedule
+    }
+
+    /// [`Self::to_asc_schedule_for_export`] for a design on a custom catalogue (the `I` line
+    /// takes the custom material's own index), for a caller whose `solved` is aligned with the
+    /// tiers by construction.
+    ///
+    /// # Panics
+    ///
+    /// Same alignment contract as [`Self::to_asc_schedule_from_solved`].
+    #[must_use]
+    pub fn to_asc_schedule_for_export_with(
+        &self,
+        solved: &[SolvedTier],
+        custom: &[GemMaterial],
+    ) -> AscSchedule {
+        self.try_to_asc_schedule_for_export_with(solved, custom)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "to_asc_schedule_for_export_with: `solved` ({} masts) is not aligned with \
+                     this design's current {} tier(s)",
+                    e.got_tiers, e.expected_tiers
+                )
+            })
+    }
+
+    /// [`Self::to_asc_schedule_for_export`] for a design on a custom catalogue (the `I` line
+    /// takes the custom material's own index, see [`Self::effective_refractive_index_with`]),
+    /// returning [`SolveMismatch`] instead of panicking. The one schedule every file-writing
+    /// export (desktop, command line, browser) builds, so each writes the cheater offsets into
+    /// the indices and the concave tiers as footnotes alike.
+    ///
+    /// # Errors
+    ///
+    /// [`SolveMismatch`] when `solved.len() != self.tiers.len()`.
+    pub fn try_to_asc_schedule_for_export_with(
+        &self,
+        solved: &[SolvedTier],
+        custom: &[GemMaterial],
+    ) -> Result<AscSchedule, SolveMismatch> {
+        let mut schedule = self.try_to_asc_schedule_from_solved_with(solved, custom)?;
+        self.bake_cheater_offsets_into_indices(&mut schedule);
+        self.append_concave_footnotes(&mut schedule);
+        Ok(schedule)
     }
 
     /// Appends two `F` footnotes per concave tier to `schedule`, in
@@ -306,28 +417,47 @@ impl Design {
             return;
         }
         let gear_teeth = f64::from(self.meta.gear_teeth_abs());
-        // The geometry drops a facet that repeats an earlier plane and rotates the plane that
-        // is kept once, by the offset of the tier that owns it. A facet that is an alias of
-        // another tier's plane is therefore exported with that tier's shift, so the file holds
-        // the facet the model has.
-        let provenance = StandardGemCuts::asc_plane_provenance(schedule);
-        let ends = facet_plane_boundaries(schedule);
-        let shift_of = |tier: usize, slot: usize| -> f64 {
-            let owner = provenance
-                .get(tier)
-                .and_then(|slots| slots.get(slot))
-                .map_or(tier, |&plane| ends.partition_point(|&end| end <= plane));
-            self.cheater_offset_deg(owner)
-                .map_or(0.0, |deg| deg / 360.0 * gear_teeth)
-        };
-        for (tier_index, tier) in schedule.tiers.iter_mut().enumerate() {
-            for (slot, idx) in tier.indices.iter_mut().enumerate() {
-                let shift = shift_of(tier_index, slot);
-                if shift == 0.0 {
-                    continue;
-                }
-                *idx = wrap_onto_wheel(*idx + shift, gear_teeth);
-            }
+        // The geometry drops a facet that repeats an earlier plane (as drawn, turns included)
+        // and draws the plane that is kept once, at the retained facet's index turned by the
+        // retained tier's offset. A facet that is an alias of another tier's plane is therefore
+        // exported as the retained facet (its index and its tier's shift), so the file draws
+        // the plane the model has.
+        let built = self.turned_asc_planes(schedule);
+        let positions: Vec<Vec<f64>> = schedule
+            .tiers
+            .iter()
+            .enumerate()
+            .map(|(tier_index, tier)| {
+                tier.indices
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &own)| {
+                        let (owner_tier, owner_slot) = built
+                            .provenance
+                            .get(tier_index)
+                            .and_then(|slots| slots.get(slot))
+                            .and_then(|&plane| built.owners.get(plane))
+                            .map_or((tier_index, slot), |owner| (owner.tier, owner.slot));
+                        let base = schedule
+                            .tiers
+                            .get(owner_tier)
+                            .and_then(|owner| owner.indices.get(owner_slot))
+                            .copied()
+                            .unwrap_or(own);
+                        let shift = self
+                            .cheater_offset_deg(owner_tier)
+                            .map_or(0.0, |deg| deg / 360.0 * gear_teeth);
+                        if shift == 0.0 {
+                            base
+                        } else {
+                            wrap_onto_wheel(base + shift, gear_teeth)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for (tier, row) in schedule.tiers.iter_mut().zip(positions) {
+            tier.indices = row;
         }
     }
 }
@@ -532,7 +662,7 @@ fn legacy_footnotes(tier: &ConcaveTier) -> [String; 2] {
 ///
 /// That is each line ending with [`CONCAVE_FOOTNOTE_MARKER`] (what
 /// [`Design::append_concave_footnotes`] writes, two per concave tier), and the unmarked lines an
-/// earlier version wrote for one of `tiers` (byte-equal to what it would have written for that
+/// older file holds for one of `tiers` (byte-equal to what it would have written for that
 /// tier). Anything else is a user's footnote and stays, in order -- including one shaped exactly
 /// like a tool line.
 ///

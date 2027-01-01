@@ -2,527 +2,697 @@
 //!
 //! For every tier, pins every other tier at its recorded mast and asks whether the tier's own
 //! recorded mast is realized as a vertex of the arrangement of the other tiers' planes. Also
-//! runs the incremental and global-solve ceiling experiments, which `main.rs` documents.
+//! runs the incremental and global-solve ceiling experiments, which `main.rs` documents; those
+//! live in `ceilings.rs`.
 
 use glam::DVec3;
-use pleochroma_formats::asc::{self, MeetInstruction};
+use pleochroma::geometry::brep::{DistinctCorner, distinct_corners_checked};
+use pleochroma_formats::asc::{self, AscSchedule, MeetInstruction};
 
 use crate::{
-    candidates::{enumerate_candidates, group_levels, side_and_normals},
-    linalg::{rank4, solve_normal_equations, total_degeneracy},
+    candidates::{arrangement_planes, enumerate_candidates, group_levels, side_and_normals},
+    ceilings::{compare_with_solver, global_solve_errors, mark_reachability},
     types::{
-        AscRow, BLANK, Cand, DesignResult, EPS_INCIDENT, LEVEL_TOL, MATCH_REL, MAX_PLANES, Plane,
-        TierStats,
+        AscRow, Cand, DesignResult, DesignStatus, EPS_INCIDENT, LEVEL_TOL, MATCH_REL, MAX_PLANES,
+        MIN_DET, Plane, TierStats,
     },
 };
 
+/// One design prepared for analysis: its schedule, facet normals, recorded masts and anchors.
+pub struct Design<'a> {
+    /// The parsed schedule.
+    pub schedule: &'a AscSchedule,
+    /// Facet normals per tier, one per index instance.
+    pub normals: Vec<Vec<DVec3>>,
+    /// Absolute recorded mast per tier.
+    pub masts: Vec<f64>,
+    /// Scale anchors (stated, or bootstrapped per block): not meet-derived.
+    pub is_anchor: Vec<bool>,
+    planes: Vec<Plane>,
+}
+
+impl Design<'_> {
+    /// Number of tiers.
+    pub const fn tier_count(&self) -> usize {
+        self.masts.len()
+    }
+
+    /// Whether a plane of `tier` passes through `vertex` at the tier's recorded mast.
+    pub fn is_incident(&self, tier: usize, vertex: DVec3) -> bool {
+        self.normals[tier]
+            .iter()
+            .any(|&normal| (normal.dot(vertex) - self.masts[tier]).abs() < EPS_INCIDENT)
+    }
+}
+
+/// One vertex that realizes a tier's recorded mast, with every plane through it.
+#[derive(Clone)]
+pub struct Realizing {
+    /// The vertex position.
+    pub position: DVec3,
+    /// The incident (tier, instance) pairs.
+    pub incident: Vec<(usize, usize)>,
+}
+
 /// Runs the full oracle analysis for one design.
-#[allow(
-    clippy::too_many_lines,
-    reason = "straight-line per-design analysis in a probe; splitting it would scatter the pipeline"
-)]
 pub fn analyze_one(row: &AscRow) -> DesignResult {
     let mut out = DesignResult::default();
     let text = String::from_utf8_lossy(&row.content);
     let Ok(schedule) = asc::parse_asc(&text) else {
         return out;
     };
-    out.parsed = true;
-    let nt = schedule.tiers.len();
-    if nt == 0 {
-        out.degenerate = true;
-        return out;
-    }
-
-    let (_is_crown, normals) = side_and_normals(&schedule);
-    let masts: Vec<f64> = schedule.tiers.iter().map(|t| t.mast.abs()).collect();
-
-    // Plane list: 6 blank planes first, then every tier instance.
-    let mut planes: Vec<Plane> = [
-        DVec3::X,
-        DVec3::NEG_X,
-        DVec3::Y,
-        DVec3::NEG_Y,
-        DVec3::Z,
-        DVec3::NEG_Z,
-    ]
-    .into_iter()
-    .map(|n| Plane {
-        n,
-        m: BLANK,
-        owner: usize::MAX,
-    })
-    .collect();
-    for (i, ns) in normals.iter().enumerate() {
-        for &n in ns {
-            planes.push(Plane {
-                n,
-                m: masts[i],
-                owner: i,
-            });
+    let (design, cands) = match prepare(&schedule) {
+        Ok(prepared) => prepared,
+        Err(status) => {
+            out.status = status;
+            return out;
         }
+    };
+    out.status = DesignStatus::Analyzed;
+
+    let halfspaces: Vec<_> = design
+        .planes
+        .iter()
+        .map(|plane| (plane.n, plane.m))
+        .collect();
+    let corners = match distinct_corners_checked(&halfspaces) {
+        Ok(corners) => corners,
+        Err(error) => {
+            out.corner_error = Some(error);
+            Vec::new()
+        }
+    };
+    let (mut tier_stats, realizing) = score_tiers(&design, &cands, &corners);
+    mark_reachability(&design, &mut tier_stats, &realizing, &mut out);
+    global_solve_errors(&design, &mut tier_stats, &realizing);
+    compare_with_solver(&design, &mut out);
+    out.tiers = tier_stats;
+    out
+}
+
+/// Builds the plane arrangement of a parsed schedule, or says why the design cannot be analysed.
+fn prepare(schedule: &AscSchedule) -> Result<(Design<'_>, Vec<Cand>), DesignStatus> {
+    if schedule.tiers.is_empty() {
+        return Err(DesignStatus::Degenerate);
     }
-    if planes.len() > MAX_PLANES {
-        out.skipped_too_big = true;
-        return out;
+    let (_is_crown, normals) = side_and_normals(schedule);
+    let masts: Vec<f64> = schedule.tiers.iter().map(|tier| tier.mast.abs()).collect();
+    if masts.iter().any(|mast| !mast.is_finite())
+        || normals.iter().flatten().any(|normal| !normal.is_finite())
+    {
+        return Err(DesignStatus::Degenerate);
     }
 
+    let planes = arrangement_planes(&normals, &masts);
+    if planes.len() > MAX_PLANES {
+        return Err(DesignStatus::TooBig);
+    }
     let cands = enumerate_candidates(&planes, 6);
     if cands.is_empty() {
-        out.degenerate = true;
-        return out;
+        return Err(DesignStatus::Degenerate);
     }
+    let is_anchor = scale_anchors(schedule, &normals);
+    Ok((
+        Design {
+            schedule,
+            normals,
+            masts,
+            is_anchor,
+            planes,
+        },
+        cands,
+    ))
+}
 
-    // Scale anchors (not meet-derived): the classification of `meet_tier_inputs_from_asc`.
+/// Scale anchors (not meet-derived): the classification of `meet_tier_inputs_from_asc`.
+///
+/// Per-block anchors: the crown (normal.y > 0), pavilion (normal.y < 0) and girdle
+/// (normal.y ~ 0) blocks each float as a unit, since a uniform y-shift of one block keeps
+/// every vertex incidence. Each block present needs one anchor, so the first tier of a
+/// block without a stated anchor is bootstrapped.
+fn scale_anchors(schedule: &AscSchedule, normals: &[Vec<DVec3>]) -> Vec<bool> {
     let mut is_anchor: Vec<bool> = schedule
         .tiers
         .iter()
-        .map(|t| {
+        .map(|tier| {
             matches!(
-                t.meet_instruction(),
+                tier.meet_instruction(),
                 Some(MeetInstruction::ScaleReference | MeetInstruction::LevelGirdle)
             )
         })
         .collect();
-    // Per-block anchors: the crown (normal.y > 0), pavilion (normal.y < 0) and girdle
-    // (normal.y ~ 0) blocks each float as a unit, since a uniform y-shift of one block keeps
-    // every vertex incidence. Each block present needs one anchor, so the first tier of a
-    // block without a stated anchor is bootstrapped.
-    for class_of in [
-        |y: f64| y > 1e-6,        // crown
-        |y: f64| y < -1e-6,       // pavilion
-        |y: f64| y.abs() <= 1e-6, // girdle
+    for in_block in [
+        |height: f64| height > 1e-6,        // crown
+        |height: f64| height < -1e-6,       // pavilion
+        |height: f64| height.abs() <= 1e-6, // girdle
     ] {
-        let members: Vec<usize> = (0..nt).filter(|&i| class_of(normals[i][0].y)).collect();
-        if !members.is_empty() && !members.iter().any(|&i| is_anchor[i]) {
+        let members: Vec<usize> = normals
+            .iter()
+            .enumerate()
+            .filter(|(_, tier_normals)| in_block(tier_normals[0].y))
+            .map(|(tier, _)| tier)
+            .collect();
+        if !members.is_empty() && !members.iter().any(|&tier| is_anchor[tier]) {
             is_anchor[members[0]] = true;
         }
     }
+    is_anchor
+}
 
-    // Name resolution (exact match only, first tier wins).
-    let resolve = |name: &str| -> Option<usize> {
-        schedule
-            .tiers
-            .iter()
-            .position(|t| t.names().contains(&name))
+/// The per-tier statistics and, per tier, the vertices that realize its recorded mast.
+fn score_tiers(
+    design: &Design<'_>,
+    cands: &[Cand],
+    corners: &[DistinctCorner],
+) -> (Vec<TierStats>, Vec<Vec<Realizing>>) {
+    let mut stats = Vec::with_capacity(design.tier_count());
+    let mut realizing = Vec::with_capacity(design.tier_count());
+    for tier in 0..design.tier_count() {
+        let (tier_stats, tier_realizing) = score_tier(design, cands, corners, tier);
+        stats.push(tier_stats);
+        realizing.push(tier_realizing);
+    }
+    (stats, realizing)
+}
+
+/// Relative error of the value nearest to `mast`.
+fn nearest_rel_err(vals: &[f64], mast: f64) -> f64 {
+    vals.iter()
+        .map(|&val| (val - mast).abs() / mast)
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Statistics of one tier, and the vertices realizing its recorded mast.
+///
+/// Covers the errors, the levels and ranks, the deepest safe cut, the named references and the
+/// selection rules.
+fn score_tier(
+    design: &Design<'_>,
+    cands: &[Cand],
+    corners: &[DistinctCorner],
+    tier: usize,
+) -> (TierStats, Vec<Realizing>) {
+    let mut stats = TierStats::default();
+    let mast = design.masts[tier];
+    if design.is_anchor[tier] || !mast.is_finite() || mast < 1e-6 {
+        return (stats, Vec::new());
+    }
+    stats.scored = true;
+
+    // Candidates usable for this tier: none of the forming planes owned by it, and the vertex
+    // violates at most this tier.
+    let usable: Vec<&Cand> = cands
+        .iter()
+        .filter(|cand| {
+            !cand.owners.contains(&tier) && (cand.violated.is_none() || cand.violated == Some(tier))
+        })
+        .collect();
+    if usable.is_empty() {
+        stats.err0 = f64::INFINITY;
+        stats.err_worst = f64::INFINITY;
+        return (stats, Vec::new());
+    }
+
+    // Per-instance value lists.
+    let inst_vals: Vec<Vec<f64>> = design.normals[tier]
+        .iter()
+        .map(|&normal| usable.iter().map(|cand| normal.dot(cand.v)).collect())
+        .collect();
+    stats.err0 = nearest_rel_err(&inst_vals[0], mast);
+    stats.err_worst = inst_vals
+        .iter()
+        .map(|vals| nearest_rel_err(vals, mast))
+        .fold(0.0_f64, f64::max);
+
+    let levels0 = group_levels(inst_vals[0].clone());
+    fill_levels_and_ranks(&mut stats, (&inst_vals, &levels0), mast);
+    stats.deepest_safe_rank = deepest_safe_rank(
+        &design.planes,
+        &design.normals[tier],
+        tier,
+        corners,
+        &levels0,
+    );
+    let resolved_refs = named_references(design, tier, &usable, &mut stats);
+    let rules = RuleInputs {
+        usable: &usable,
+        vals0: &inst_vals[0],
+        levels0: &levels0,
+        resolved_refs: &resolved_refs,
     };
+    selection_rules(&mut stats, design, tier, &rules);
+    let realizing = realizing_vertices(design, &usable, &inst_vals[0], tier);
+    (stats, realizing)
+}
 
-    // Per-tier realizing vertices for the reachability simulation: (position,
-    // incident (tier, instance) pairs).
-    #[allow(
-        clippy::type_complexity,
-        reason = "one-off nested tuple for a local accumulator; a named type adds nothing"
-    )]
-    let mut realizing_vertices: Vec<Vec<(DVec3, Vec<(usize, usize)>)>> = vec![Vec::new(); nt];
-
-    let mut tier_stats: Vec<TierStats> = Vec::new();
-    for i in 0..nt {
-        let mut st = TierStats::default();
-        let m = masts[i];
-        if is_anchor[i] || m < 1e-6 {
-            tier_stats.push(st);
-            continue;
-        }
-        st.scored = true;
-
-        // Candidates usable for tier i: none of the forming planes owned by i, and
-        // the vertex violates at most tier i.
-        let usable: Vec<&Cand> = cands
+/// Levels and rank of instance 0, and the symmetry-intersected rank.
+///
+/// The symmetry-intersected rank keeps the instance-0 levels that appear (within
+/// `4 * LEVEL_TOL`) in every other instance's value list.
+fn fill_levels_and_ranks(
+    stats: &mut TierStats,
+    (inst_vals, levels0): (&[Vec<f64>], &[f64]),
+    mast: f64,
+) {
+    let matches_mast = |&level: &f64| (level - mast).abs() / mast < MATCH_REL;
+    stats.n_levels = levels0.len();
+    // The highest projection is over pre-cut witnesses feasible for the other tiers.
+    // Repeating a witness at the same projection cannot change this maximum.
+    let max_pre_cut = inst_vals[0]
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .reduce(f64::max);
+    stats.tangency_ratio = tangency(max_pre_cut, mast);
+    stats.rank = levels0.iter().position(matches_mast);
+    if inst_vals.len() > 1 {
+        let common: Vec<f64> = levels0
             .iter()
-            .filter(|c| !c.owners.contains(&i) && (c.violated.is_none() || c.violated == Some(i)))
-            .collect();
-        if usable.is_empty() {
-            st.err0 = f64::INFINITY;
-            st.err_worst = f64::INFINITY;
-            tier_stats.push(st);
-            continue;
-        }
-
-        // Per-instance value lists.
-        let inst_vals: Vec<Vec<f64>> = normals[i]
-            .iter()
-            .map(|&n| usable.iter().map(|c| n.dot(c.v)).collect())
-            .collect();
-
-        // Relative error for instance 0 and for the worst instance.
-        let err_of = |vals: &[f64]| -> f64 {
-            vals.iter()
-                .map(|&d| (d - m).abs() / m)
-                .fold(f64::INFINITY, f64::min)
-        };
-        st.err0 = err_of(&inst_vals[0]);
-        st.err_worst = inst_vals
-            .iter()
-            .map(|vals| err_of(vals))
-            .fold(0.0_f64, f64::max);
-
-        // Levels and rank, instance 0.
-        let levels0 = group_levels(inst_vals[0].clone());
-        st.n_levels = levels0.len();
-        st.tangency_ratio = levels0.first().copied().unwrap_or(f64::NAN) / m;
-        let true_level = levels0.iter().position(|&d| (d - m).abs() / m < MATCH_REL);
-        st.rank = true_level;
-
-        // Symmetry-intersected rank: keep instance-0 levels that appear (within
-        // 4 * LEVEL_TOL) in every other instance's value list.
-        if normals[i].len() > 1 {
-            let common: Vec<f64> = levels0
-                .iter()
-                .copied()
-                .filter(|&d| {
-                    inst_vals[1..]
-                        .iter()
-                        .all(|vals| vals.iter().any(|&x| (x - d).abs() <= LEVEL_TOL * 4.0))
+            .copied()
+            .filter(|&level| {
+                inst_vals[1..].iter().all(|vals| {
+                    vals.iter()
+                        .any(|&val| (val - level).abs() <= LEVEL_TOL * 4.0)
                 })
-                .collect();
-            st.rank_sym = common.iter().position(|&d| (d - m).abs() / m < MATCH_REL);
-        } else {
-            st.rank_sym = st.rank;
-        }
-
-        // Deepest-safe rank: cutting all of tier i's instances at level d removes
-        // every candidate vertex with n_ij . v > d for any j. Another tier t's facet
-        // keeps a corner vertex v (incident to t, feasible for the full others-solid)
-        // iff v survives. Deepest safe level = last level (descending) at which every
-        // other scored tier keeps >= 3 corners.
-        {
-            // Corner vertices per other tier: indices into `usable`.
-            let mut corners: Vec<Vec<usize>> = vec![Vec::new(); nt];
-            for (ci, c) in usable.iter().enumerate() {
-                if c.violated.is_some() {
-                    continue; // not a vertex of the others-solid interior region
-                }
-                for t in 0..nt {
-                    if t == i {
-                        continue;
-                    }
-                    let inc = normals[t]
-                        .iter()
-                        .any(|&n| (n.dot(c.v) - masts[t]).abs() < EPS_INCIDENT);
-                    if inc {
-                        corners[t].push(ci);
-                    }
-                }
-            }
-            let survives = |ci: usize, d: f64| -> bool {
-                let v = usable[ci].v;
-                normals[i].iter().all(|&n| n.dot(v) <= d + LEVEL_TOL)
-            };
-            let mut deepest: Option<usize> = None;
-            for (li, &d) in levels0.iter().enumerate() {
-                let safe = (0..nt).all(|t| {
-                    if t == i || corners[t].is_empty() {
-                        return true;
-                    }
-                    corners[t].iter().filter(|&&ci| survives(ci, d)).count() >= 3
-                });
-                if safe {
-                    deepest = Some(li);
-                } else {
-                    break; // annihilation is monotone in depth
-                }
-            }
-            st.deepest_safe_rank = deepest;
-        }
-
-        // Stated meet names, resolved to tier indices.
-        let mut resolved_refs: Vec<usize> = Vec::new();
-        if let Some(MeetInstruction::Meet(names)) = schedule.tiers[i].meet_instruction() {
-            let total = names.len();
-            let refs: Vec<usize> = {
-                let mut r: Vec<usize> = names
-                    .iter()
-                    .filter_map(|nm| resolve(nm))
-                    .filter(|&t| t != i)
-                    .collect();
-                r.sort_unstable();
-                r.dedup();
-                r
-            };
-            st.named_resolved = Some((refs.len(), total));
-            if !refs.is_empty() {
-                let n0 = normals[i][0];
-                let e4 = usable
-                    .iter()
-                    .filter(|c| {
-                        refs.iter().all(|&t| {
-                            normals[t]
-                                .iter()
-                                .any(|&n| (n.dot(c.v) - masts[t]).abs() < EPS_INCIDENT)
-                        })
-                    })
-                    .map(|c| (n0.dot(c.v) - m).abs() / m)
-                    .fold(f64::INFINITY, f64::min);
-                st.e4_err = Some(e4);
-            }
-            resolved_refs = refs;
-        }
-
-        // ------------------------------------------------------------------
-        // Selection-rule experiments (all other tiers at truth). Each rule picks a
-        // predicted mast; a hit is a prediction within MATCH_REL of the true mast.
-        // ------------------------------------------------------------------
-        {
-            let hit = |pred: Option<f64>| pred.is_some_and(|p| (p - m).abs() / m < MATCH_REL);
-
-            // Per-candidate degeneracy degree: number of distinct OTHER tiers with a
-            // plane through the candidate vertex.
-            let degrees: Vec<usize> = usable
-                .iter()
-                .map(|c| {
-                    (0..nt)
-                        .filter(|&t| {
-                            t != i
-                                && normals[t]
-                                    .iter()
-                                    .any(|&n| (n.dot(c.v) - masts[t]).abs() < EPS_INCIDENT)
-                        })
-                        .count()
-                })
-                .collect();
-            // Per-level max degree, over the first few levels.
-            let level_degree: Vec<usize> = levels0
-                .iter()
-                .map(|&head| {
-                    usable
-                        .iter()
-                        .enumerate()
-                        .filter(|(ci, _)| (inst_vals[0][*ci] - head).abs() <= LEVEL_TOL)
-                        .map(|(ci, _)| degrees[ci])
-                        .max()
-                        .unwrap_or(0)
-                })
-                .collect();
-
-            // Rule "rank1": always pick level 1 (fall back to level 0 if only one).
-            let rank1_pred = levels0.get(1).or_else(|| levels0.first()).copied();
-            st.hit_rank1 = hit(rank1_pred);
-
-            // Named rule: the shallowest level with a candidate incident to every resolved
-            // ref, since the true value is unknown at solve time.
-            let named_pred: Option<f64> = if resolved_refs.is_empty() {
-                None
-            } else {
-                levels0
-                    .iter()
-                    .find(|&&head| {
-                        usable
-                            .iter()
-                            .enumerate()
-                            .filter(|(ci, _)| (inst_vals[0][*ci] - head).abs() <= LEVEL_TOL)
-                            .any(|(_, c)| {
-                                resolved_refs.iter().all(|&t| {
-                                    normals[t]
-                                        .iter()
-                                        .any(|&n| (n.dot(c.v) - masts[t]).abs() < EPS_INCIDENT)
-                                })
-                            })
-                    })
-                    .copied()
-            };
-            st.hit_named_rank1 = hit(named_pred.or(rank1_pred));
-            st.named_rank1_err = named_pred.or(rank1_pred).map(|p| (p - m).abs() / m);
-
-            // Degree rule: among the first 4 levels, the highest degeneracy degree; ties go to
-            // the shallower level.
-            let degree_pred: Option<f64> = {
-                let span = levels0.len().min(4);
-                (0..span)
-                    .max_by_key(|&li| (level_degree[li], std::cmp::Reverse(li)))
-                    .map(|li| levels0[li])
-            };
-            st.hit_degree = hit(degree_pred);
-            st.hit_named_degree = hit(named_pred.or(degree_pred));
-        }
-
-        // Realizing vertices for reachability: any usable candidate whose instance-0
-        // value matches the true mast. For each, record every incident plane as
-        // (tier, instance) pairs -- including tier i's own sibling instances, which
-        // share the unknown mast and still help pin the vertex down. Dedup vertices
-        // by position.
-        for (ci, c) in usable.iter().enumerate() {
-            if (inst_vals[0][ci] - m).abs() / m < MATCH_REL {
-                let dup = realizing_vertices[i]
-                    .iter()
-                    .any(|(v, _)| (*v - c.v).abs().max_element() < 1e-6);
-                if dup {
-                    continue;
-                }
-                let mut incident: Vec<(usize, usize)> = Vec::new();
-                for (t, ns) in normals.iter().enumerate() {
-                    for (j, &n) in ns.iter().enumerate() {
-                        if (n.dot(c.v) - masts[t]).abs() < EPS_INCIDENT {
-                            incident.push((t, j));
-                        }
-                    }
-                }
-                realizing_vertices[i].push((c.v, incident));
-            }
-        }
-
-        tier_stats.push(st);
-    }
-
-    // Reachability simulation: known = anchors; a tier becomes known when some
-    // realizing vertex is pinned down by planes of known tiers plus the tier's own
-    // instances (which share the one unknown mast). "Pinned down" = the stacked
-    // system over unknowns (v, m) -- rows [n, 0] for a known tier's incident plane,
-    // [n, -1] for one of tier i's own incident instances -- has rank 4.
-    let mut known: Vec<bool> = is_anchor.clone();
-    loop {
-        let mut progress = false;
-        for i in 0..nt {
-            if known[i] || !tier_stats[i].scored {
-                continue;
-            }
-            let ok = realizing_vertices[i].iter().any(|(_, incident)| {
-                let mut rows: Vec<[f64; 4]> = Vec::with_capacity(incident.len());
-                for &(t, j) in incident {
-                    let n = normals[t][j];
-                    if t == i {
-                        rows.push([n.x, n.y, n.z, -1.0]);
-                    } else if known[t] {
-                        rows.push([n.x, n.y, n.z, 0.0]);
-                    }
-                }
-                rank4(&mut rows) == 4
-            });
-            if ok {
-                known[i] = true;
-                progress = true;
-            }
-        }
-        if !progress {
-            break;
-        }
-    }
-    let mut all_reachable = true;
-    for i in 0..nt {
-        if tier_stats[i].scored {
-            out.any_scored = true;
-            tier_stats[i].reachable = known[i];
-            if !known[i] {
-                all_reachable = false;
-            }
-        }
-    }
-    out.all_reachable = all_reachable && out.any_scored;
-
-    // ------------------------------------------------------------------
-    // Global-solve ceiling: with the TRUE incidence structure known (each scored
-    // tier's realizing vertex and the planes through it), is the whole design's
-    // mast vector uniquely determined by the anchors alone? Unknowns: one 3-vector
-    // per realizing vertex plus one mast per scored tier. Rows: every incident
-    // plane of every realizing vertex. Anchor masts (and near-zero masts) go to
-    // the right-hand side. Solved by regularized normal equations; a rank-deficient
-    // system collapses to minimum-norm and shows up as mast error.
-    // ------------------------------------------------------------------
-    {
-        let scored: Vec<usize> = (0..nt).filter(|&i| tier_stats[i].scored).collect();
-        // Best realizing vertex per scored tier (min instance-0 error).
-        let best_vertex: Vec<Option<usize>> = (0..nt)
-            .map(|i| {
-                if !tier_stats[i].scored {
-                    return None;
-                }
-                let n0 = normals[i][0];
-                realizing_vertices[i]
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, (va, _)), (_, (vb, _))| {
-                        let ea = (n0.dot(*va) - masts[i]).abs();
-                        let eb = (n0.dot(*vb) - masts[i]).abs();
-                        ea.total_cmp(&eb)
-                    })
-                    .map(|(idx, _)| idx)
             })
             .collect();
+        stats.rank_sym = common.iter().position(matches_mast);
+    } else {
+        stats.rank_sym = stats.rank;
+    }
+}
 
-        let mut mast_col: Vec<Option<usize>> = vec![None; nt];
-        let mut n_unknowns = 0usize;
-        for &i in &scored {
-            mast_col[i] = Some(n_unknowns);
-            n_unknowns += 1;
-        }
-        let mut vert_col: Vec<Option<usize>> = vec![None; nt];
-        for &i in &scored {
-            if best_vertex[i].is_some() {
-                vert_col[i] = Some(n_unknowns);
-                n_unknowns += 3;
-            }
-        }
+fn tangency(projected: Option<f64>, mast: f64) -> Option<f64> {
+    let ratio = projected? / mast;
+    (mast > 0.0 && mast.is_finite() && ratio.is_finite()).then_some(ratio)
+}
 
-        let mut rows: Vec<Vec<f64>> = Vec::new();
-        let mut rhs: Vec<f64> = Vec::new();
-        for &i in &scored {
-            let Some(bv) = best_vertex[i] else { continue };
-            let vc = vert_col[i].expect("vertex column allocated above");
-            let (_, incident) = &realizing_vertices[i][bv];
-            for &(t, j) in incident {
-                let n = normals[t][j];
-                let mut row = vec![0.0f64; n_unknowns];
-                row[vc] = n.x;
-                row[vc + 1] = n.y;
-                row[vc + 2] = n.z;
-                let b = if let Some(mc) = mast_col[t] {
-                    row[mc] = -1.0;
-                    0.0
-                } else {
-                    masts[t] // anchor or near-zero tier: known constant
-                };
-                rows.push(row);
-                rhs.push(b);
-            }
-        }
-
-        let sol = solve_normal_equations(&rows, &rhs, n_unknowns);
-        if let Some(sol) = sol {
-            for &i in &scored {
-                let mc = mast_col[i].expect("scored tier has a mast column");
-                let got = sol[mc];
-                let rel = (got - masts[i]).abs() / masts[i];
-                tier_stats[i].global_err = Some(rel);
+/// True when a corner can already be defined by an independent triple of other
+/// real facet planes. Use the complete incidence of the welded component.
+fn defined_without_tier(planes: &[Plane], corner: &DistinctCorner, tier: usize) -> bool {
+    let normals: Vec<_> = corner
+        .incident
+        .iter()
+        .filter_map(|&index| {
+            let plane = planes[index];
+            (plane.owner != tier && plane.owner != usize::MAX).then_some(plane.n)
+        })
+        .collect();
+    for (first, &a) in normals.iter().enumerate() {
+        for (second, &b) in normals.iter().enumerate().skip(first + 1) {
+            let axis = a.cross(b);
+            if normals[second + 1..]
+                .iter()
+                .any(|&c| axis.dot(c).abs() >= MIN_DET)
+            {
+                return true;
             }
         }
     }
+    false
+}
 
-    // ------------------------------------------------------------------
-    // Degeneracy signal: does total vertex degeneracy separate the true mast
-    // vector from the solver's (possibly wrong but self-consistent) output?
-    // D = sum over feasible vertices of (incident plane count - 3), computed on
-    // deduplicated vertices. Also record the solver's per-design median error for
-    // correlation.
-    // ------------------------------------------------------------------
-    {
-        let mut inputs = pleochroma::geometry::meet_solver::meet_tier_inputs_from_asc(&schedule);
-        for (i, anchored) in is_anchor.iter().enumerate() {
-            if *anchored {
-                inputs[i].constraint =
-                    pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference(
-                        schedule.tiers[i].mast,
-                    );
+/// The deepest cut leaving three distinct preexisting corners on each other facet.
+/// Incidence-only supports with fewer than three corners do not define a facet.
+fn deepest_safe_rank(
+    planes: &[Plane],
+    normals: &[DVec3],
+    tier: usize,
+    corners: &[DistinctCorner],
+    levels: &[f64],
+) -> Option<usize> {
+    let mut by_plane = vec![Vec::new(); planes.len()];
+    let supported: Vec<_> = corners
+        .iter()
+        .map(|corner| defined_without_tier(planes, corner, tier))
+        .collect();
+    for (index, corner) in corners.iter().enumerate() {
+        for &plane in &corner.incident {
+            if planes[plane].owner != tier && planes[plane].owner != usize::MAX {
+                by_plane[plane].push(index);
             }
         }
-        let solved = pleochroma::geometry::meet_solver::solve_meet_points(
-            schedule.gear_teeth_abs(),
-            &inputs,
-        );
-        let solved_masts: Vec<f64> = solved.iter().map(|s| s.mast.abs()).collect();
-        let mut errs: Vec<f64> = (0..nt)
-            .filter(|&i| !is_anchor[i] && masts[i] > 1e-6)
-            .map(|i| (solved_masts[i] - masts[i]).abs() / masts[i])
-            .collect();
-        errs.sort_by(f64::total_cmp);
-        out.solver_median_err = match errs.len() {
-            0 => None,
-            n if n % 2 == 1 => Some(errs[n / 2]),
-            n => Some(f64::midpoint(errs[n / 2 - 1], errs[n / 2])),
+    }
+    let facets: Vec<_> = by_plane
+        .iter()
+        .filter(|indices| indices.len() >= 3)
+        .collect();
+    if facets.is_empty() {
+        return None;
+    }
+    let survives = |index: usize, level: f64| {
+        supported[index]
+            && normals
+                .iter()
+                .all(|&normal| normal.dot(corners[index].position) <= level + LEVEL_TOL)
+    };
+    levels
+        .iter()
+        .take_while(|&&level| {
+            facets.iter().all(|indices| {
+                indices
+                    .iter()
+                    .filter(|&&index| survives(index, level))
+                    .take(3)
+                    .count()
+                    == 3
+            })
+        })
+        .count()
+        .checked_sub(1)
+}
+
+/// Resolves the stated meet names of a tier, and returns the resolved tier indices.
+///
+/// Names match exactly, first tier wins. Records how many resolved and the error restricted to
+/// vertices incident to every resolved reference.
+fn named_references(
+    design: &Design<'_>,
+    tier: usize,
+    usable: &[&Cand],
+    stats: &mut TierStats,
+) -> Vec<usize> {
+    let Some(MeetInstruction::Meet(names)) = design.schedule.tiers[tier].meet_instruction() else {
+        return Vec::new();
+    };
+    let resolve = |name: &str| -> Option<usize> {
+        design
+            .schedule
+            .tiers
+            .iter()
+            .position(|other| other.names().contains(&name))
+    };
+    let mut refs: Vec<usize> = names
+        .iter()
+        .filter_map(|name| resolve(name))
+        .filter(|&other| other != tier)
+        .collect();
+    refs.sort_unstable();
+    refs.dedup();
+    stats.named_resolved = Some((refs.len(), names.len()));
+    if !refs.is_empty() {
+        let normal0 = design.normals[tier][0];
+        let mast = design.masts[tier];
+        let e4 = usable
+            .iter()
+            .filter(|cand| refs.iter().all(|&other| design.is_incident(other, cand.v)))
+            .map(|cand| (normal0.dot(cand.v) - mast).abs() / mast)
+            .fold(f64::INFINITY, f64::min);
+        stats.e4_err = Some(e4);
+    }
+    refs
+}
+
+/// What the selection rules of one tier look at.
+struct RuleInputs<'a> {
+    usable: &'a [&'a Cand],
+    /// Instance-0 value of every usable candidate.
+    vals0: &'a [f64],
+    levels0: &'a [f64],
+    resolved_refs: &'a [usize],
+}
+
+/// Selection-rule experiments (all other tiers at truth).
+///
+/// Each rule picks a predicted mast; a hit is a prediction within `MATCH_REL` of the true mast.
+fn selection_rules(
+    stats: &mut TierStats,
+    design: &Design<'_>,
+    tier: usize,
+    rules: &RuleInputs<'_>,
+) {
+    let mast = design.masts[tier];
+    let RuleInputs {
+        usable,
+        vals0,
+        levels0,
+        resolved_refs,
+    } = *rules;
+    let hit = |pred: Option<f64>| pred.is_some_and(|pred| (pred - mast).abs() / mast < MATCH_REL);
+    let on_level = move |head: f64| {
+        usable
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| (vals0[*index] - head).abs() <= LEVEL_TOL)
+    };
+
+    // Per-candidate degeneracy degree: number of distinct OTHER tiers with a plane through the
+    // candidate vertex.
+    let degrees: Vec<usize> = usable
+        .iter()
+        .map(|cand| {
+            (0..design.tier_count())
+                .filter(|&other| other != tier && design.is_incident(other, cand.v))
+                .count()
+        })
+        .collect();
+    // Per-level max degree, over the first few levels.
+    let level_degree: Vec<usize> = levels0
+        .iter()
+        .map(|&head| {
+            on_level(head)
+                .map(|(index, _)| degrees[index])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+
+    // Rule "rank1": always pick level 1 (fall back to level 0 if only one).
+    let rank1_pred = levels0.get(1).or_else(|| levels0.first()).copied();
+    stats.rank1.plain = hit(rank1_pred);
+
+    // Named rule: the shallowest level with a candidate incident to every resolved ref, since
+    // the true value is unknown at solve time.
+    let named_pred: Option<f64> = if resolved_refs.is_empty() {
+        None
+    } else {
+        levels0
+            .iter()
+            .find(|&&head| {
+                on_level(head).any(|(_, cand)| {
+                    resolved_refs
+                        .iter()
+                        .all(|&other| design.is_incident(other, cand.v))
+                })
+            })
+            .copied()
+    };
+    stats.rank1.named = hit(named_pred.or(rank1_pred));
+    stats.named_rank1_err = named_pred
+        .or(rank1_pred)
+        .map(|pred| (pred - mast).abs() / mast);
+
+    // Degree rule: among the first 4 levels, the highest degeneracy degree; ties go to the
+    // shallower level.
+    let span = levels0.len().min(4);
+    let degree_pred: Option<f64> = (0..span)
+        .max_by_key(|&level| (level_degree[level], std::cmp::Reverse(level)))
+        .map(|level| levels0[level]);
+    stats.degree.plain = hit(degree_pred);
+    stats.degree.named = hit(named_pred.or(degree_pred));
+}
+
+/// The usable candidates whose instance-0 value matches the tier's true mast, for reachability.
+///
+/// For each, records every incident plane as (tier, instance) pairs -- including the tier's own
+/// sibling instances, which share the unknown mast and still help pin the vertex down. Vertices
+/// are deduplicated by position.
+fn realizing_vertices(
+    design: &Design<'_>,
+    usable: &[&Cand],
+    vals0: &[f64],
+    tier: usize,
+) -> Vec<Realizing> {
+    let mast = design.masts[tier];
+    let mut found: Vec<Realizing> = Vec::new();
+    for (index, cand) in usable.iter().enumerate() {
+        if (vals0[index] - mast).abs() / mast >= MATCH_REL {
+            continue;
+        }
+        let dup = found
+            .iter()
+            .any(|known| (known.position - cand.v).abs().max_element() < 1e-6);
+        if dup {
+            continue;
+        }
+        let mut incident: Vec<(usize, usize)> = Vec::new();
+        for (other, normals) in design.normals.iter().enumerate() {
+            for (instance, &normal) in normals.iter().enumerate() {
+                if (normal.dot(cand.v) - design.masts[other]).abs() < EPS_INCIDENT {
+                    incident.push((other, instance));
+                }
+            }
+        }
+        found.push(Realizing {
+            position: cand.v,
+            incident,
+        });
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pyramid_planes() -> Vec<Plane> {
+        vec![
+            Plane {
+                n: DVec3::new(0.6, 0.8, 0.0),
+                m: 0.8,
+                owner: 0,
+            },
+            Plane {
+                n: DVec3::new(-0.6, 0.8, 0.0),
+                m: 0.8,
+                owner: 1,
+            },
+            Plane {
+                n: DVec3::new(0.0, 0.8, 0.6),
+                m: 0.8,
+                owner: 2,
+            },
+            Plane {
+                n: DVec3::new(0.0, 0.8, -0.6),
+                m: 0.8,
+                owner: 3,
+            },
+            Plane {
+                n: DVec3::NEG_Y,
+                m: 1.0,
+                owner: 4,
+            },
+        ]
+    }
+
+    fn from_planes(planes: &[Plane]) -> Vec<DistinctCorner> {
+        let halfspaces: Vec<_> = planes.iter().map(|plane| (plane.n, plane.m)).collect();
+        distinct_corners_checked(&halfspaces).expect("the labelled pyramid closes")
+    }
+
+    fn apex_index(corners: &[DistinctCorner]) -> usize {
+        corners
+            .iter()
+            .position(|corner| (corner.position - DVec3::Y).length() < 1e-12)
+            .expect("the labelled apex exists")
+    }
+
+    #[test]
+    fn geometric_apex_counts_once_and_preserves_every_support_under_permutation() {
+        let planes = pyramid_planes();
+        let corners = from_planes(&planes);
+        assert_eq!(corners.len(), 5);
+        assert_eq!(corners[apex_index(&corners)].incident, [0, 1, 2, 3]);
+
+        let mut with_supports = planes;
+        with_supports.push(Plane {
+            n: DVec3::Y,
+            m: 1.0,
+            owner: 5,
+        });
+        with_supports.push(Plane {
+            n: DVec3::Y,
+            m: 2.0,
+            owner: 6,
+        });
+        let normal = DVec3::new(1.0, 0.0, 1.0).normalize();
+        let levels = [4.0, 0.1];
+        for rotation in 0..with_supports.len() {
+            if rotation > 0 {
+                with_supports.rotate_left(1);
+            }
+            let mut corners = from_planes(&with_supports);
+            assert_eq!(corners.len(), 5);
+            let apex = apex_index(&corners);
+            let mut labels: Vec<_> = corners[apex]
+                .incident
+                .iter()
+                .map(|&index| with_supports[index].owner)
+                .collect();
+            labels.sort_unstable();
+            assert_eq!(labels, [0, 1, 2, 3, 5]);
+            assert!(corners.iter().all(|corner| {
+                corner
+                    .incident
+                    .iter()
+                    .all(|&index| with_supports[index].owner != 6)
+            }));
+            assert_eq!(
+                deepest_safe_rank(&with_supports, &[normal], 99, &corners, &levels),
+                Some(0)
+            );
+
+            // Feeding a triple multiset lets the surviving apex replace the lost base
+            // corner on two side facets and inflates the safe cut.
+            for _ in 0..3 {
+                corners.push(DistinctCorner {
+                    position: corners[apex].position,
+                    incident: corners[apex]
+                        .incident
+                        .iter()
+                        .copied()
+                        .filter(|&index| with_supports[index].owner != 5)
+                        .collect(),
+                });
+            }
+            assert_eq!(
+                deepest_safe_rank(&with_supports, &[normal], 99, &corners, &levels),
+                Some(1)
+            );
+        }
+    }
+
+    #[test]
+    fn no_feasible_contact_is_unavailable_and_a_real_zero_is_measured() {
+        let schedule = asc::parse_asc("g 96 0.0\ny 8 y\nI 1.54\na 60.0 1.0 0\n").unwrap();
+        let design = Design {
+            schedule: &schedule,
+            normals: vec![vec![DVec3::Y]],
+            masts: vec![1.0],
+            is_anchor: vec![false],
+            planes: Vec::new(),
         };
-
-        out.degeneracy_truth = Some(total_degeneracy(&normals, &masts));
-        out.degeneracy_solved = Some(total_degeneracy(&normals, &solved_masts));
+        let (stats, realizing) = score_tier(&design, &[], &[], 0);
+        assert!(stats.scored);
+        assert_eq!(stats.tangency_ratio, None);
+        assert_eq!(stats.deepest_safe_rank, None);
+        assert!(realizing.is_empty());
+        let witness = || Cand {
+            v: DVec3::X,
+            violated: None,
+            owners: [1, 2, 3],
+        };
+        let single = score_tier(&design, &[witness()], &[], 0).0;
+        let repeated: [Cand; 4] = std::array::from_fn(|_| witness());
+        let repeated = score_tier(&design, &repeated, &[], 0).0;
+        assert_eq!(
+            single.tangency_ratio.map(f64::to_bits),
+            Some(0.0_f64.to_bits())
+        );
+        assert_eq!(repeated.tangency_ratio, single.tangency_ratio);
     }
 
-    out.tiers = tier_stats;
-    out
+    /// An unparsable file is a parse failure and not a degenerate design, so `main`'s
+    /// `parse_failed` and `degenerate` counts stay apart.
+    #[test]
+    fn an_unparsable_file_is_a_parse_failure_not_a_degenerate_design() {
+        let row = AscRow {
+            detail_id: 1,
+            content: b"\xff not a schedule".to_vec(),
+        };
+        assert_eq!(analyze_one(&row).status, DesignStatus::ParseFailed);
+    }
+
+    /// A one-tier design has no triple of tier planes, so it is counted as degenerate
+    /// (parsed, not too big), not dropped from the denominators without a line in the report.
+    #[test]
+    fn a_design_without_a_candidate_vertex_is_degenerate() {
+        let row = AscRow {
+            detail_id: 1,
+            content: b"g 96 0.0\ny 8 y\nI 1.54\na -90.00 1.0 0\n".to_vec(),
+        };
+        let result = analyze_one(&row);
+        assert_eq!(result.status, DesignStatus::Degenerate);
+        assert!(result.tiers.is_empty());
+    }
 }

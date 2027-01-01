@@ -18,7 +18,7 @@ const BAR: f64 = 2e-6;
 /// The octahedron with three of its four crown facets' masts off by quantisation-sized amounts
 /// (at most half a five-decimal quantum): the apexes they meet are four-plane meets that now
 /// miss by a few millionths of the stone.
-fn quantised_octahedron() -> Design {
+pub(in crate::meet_preservation) fn quantised_octahedron() -> Design {
     let mut design = octahedron();
     for (name, miss) in [("C1", 4e-6), ("C2", -3e-6), ("C3", 2e-6)] {
         let tier = design
@@ -81,6 +81,8 @@ fn a_damaged_near_meet_is_still_refused() {
     );
 }
 
+/// A junction with a miss of its own is accepted up to that miss plus the reproduction
+/// bar, so a stretched or turned quantised import is not refused as a detached junction.
 #[test]
 fn a_changed_quantised_import_keeps_its_own_miss_and_is_accepted() {
     let design = quantised_octahedron();

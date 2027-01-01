@@ -6,14 +6,15 @@
 // `docs/manual/appendix-b-keyboard-shortcuts.md` -- see that module's own doc
 // comment for how the two are kept from drifting apart.
 import { GuideModel } from "guide.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
 
 export struct ShortcutItem {
     /// The key combination, exactly as shown in the manual (e.g. "Ctrl+Shift+S").
     keys: string,
     /// What the shortcut does.
     action: string,
-    /// The display heading for this shortcut's group -- "Global", "The tier list",
-    /// "The Solid viewport" or "Angle fields".
+    /// The display heading for this shortcut's group -- "Global", "The Tier Table",
+    /// "The Picture", "Angle Fields" or "Cutting Mode".
     /// (`gui::editor::shortcuts::Context::heading`). Rows of one group are adjacent.
     context: string,
     /// A short hint shown after the group's heading, e.g. "click into it first"; empty
@@ -33,9 +34,11 @@ export global ShortcutsModel {
         }
     }
 
+    // The keyboard is called home at once, so a key pressed next is not lost.
     callback close();
     close => {
         root.open = false;
+        KeyboardModel.call_home();
     }
 
     // Copies the Markdown table that `docs/manual/appendix-b-keyboard-shortcuts.md` is checked

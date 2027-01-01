@@ -1,4 +1,4 @@
-//! Timing tool for the two axial tries of every coordinate sweep: how long one optimizer run
+//! Timing tool for the axial line search of every coordinate sweep: how long one optimizer run
 //! takes with the default budget, how that time splits by stage, and what share the axial tries
 //! have in it.
 //!
@@ -213,7 +213,7 @@ fn timed_run(design: &Design, serial: bool, cap: Duration) -> Option<Run> {
 
 fn print_header() {
     println!(
-        "MEASURE columns (CF-9): one optimizer run, default budget and options. threads=1: the \
+        "MEASURE columns (axial): one optimizer run, default budget and options. threads=1: the \
          two candidates of a pair run one after the other and no projection takes a helper \
          thread; threads=default: the pair on two threads and the probes of every projection \
          shared between the machine's threads, as in the app \
@@ -268,7 +268,7 @@ fn report_run(case: &str, design: &Design, threads: &str, run: &Run) {
         finish: final_ms,
     } = *stages;
     println!(
-        "MEASURE CF-9 case={case} tiers={tiers} free={free} threads={threads} cores={cores} \
+        "MEASURE axial case={case} tiers={tiers} free={free} threads={threads} cores={cores} \
          evals={evaluations} coord_evals={coord_evals} polish_evals={polish_evaluations} \
          cancelled={cancelled} after_score={after_score:.4} wall_ms={wall_ms:.3} \
          prelude_ms={prelude_ms:.3} baseline_scoring_ms={baseline_scoring_ms:.3} \
@@ -288,7 +288,7 @@ fn report_run(case: &str, design: &Design, threads: &str, run: &Run) {
         .join(" ");
     let (iterations, rejected) = (run.iterations, run.rejected);
     println!(
-        "MEASURE CF-9 case={case} threads={threads} diag {phases} iterations={iterations} \
+        "MEASURE axial case={case} threads={threads} diag {phases} iterations={iterations} \
          rejected={rejected}"
     );
 }
@@ -307,7 +307,7 @@ fn run_case(case: &str, design: &Design, cap: Duration) {
         }
         match timed_run(design, serial, cap) {
             Some(run) => report_run(case, design, threads, &run),
-            None => println!("MEASURE CF-9 case={case} threads={threads} skipped=does_not_solve"),
+            None => println!("MEASURE axial case={case} threads={threads} skipped=does_not_solve"),
         }
     }
 }
@@ -335,6 +335,6 @@ fn timing_axial_tries_103_tiers() {
         return;
     };
     print_header();
-    let design = design_with_real_meet_structure(&text);
+    let design = design_with_real_meet_structure("the design", &text);
     run_case("crackotto_step_103", &design, LARGE_CAP);
 }

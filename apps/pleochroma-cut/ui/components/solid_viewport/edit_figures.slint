@@ -6,25 +6,28 @@ import { TrialsModel } from "../../models/trials.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { EditorModel } from "../../models/editor.slint";
 import { TiltModel } from "../../models/tilt.slint";
-import { TiltWindows } from "../../shared/tilt_windows.slint";
+import { TiltWindows } from "../../models/tilt_windows.slint";
 import { ExportModel } from "../../models/export.slint";
-import { KitFigure, KitFigures } from "../kit/kit.slint";
+import { CrystalAxisModel } from "../../models/crystal_axis.slint";
+import { KitFigure, KitFigures, PleoLightSize } from "../kit/kit.slint";
 import { FiguresHelp } from "../gem_viewport/figures_help.slint";
 
 // The figures card of the editor's design: the same `KitFigures` and the same figure order as the
 // view-only card (`gem_viewport/live_figures.slint`: brilliance, fire, scintillation, windowing,
 // extinction, then Contrast, yield, warnings and the tilt averages), here with the change since the
-// Baseline beside every figure (`BaselineModel.cells`, which Rust already orders that way). "Keep as
+// Baseline beside every figure (`BaselineModel.card_open`, which Rust already orders that way). "Keep as
 // Trial" is its action.
 //
 // Open by default; folded to one line when `ViewportModel.figures_folded` says so (the same saved
-// choice as the view-only card) and by itself on a narrow view (`narrow`, not remembered) and on
+// choice as the view-only card) and by itself on a narrow view (`narrow`) and on
 // a view too short for the open card (`room`: in the narrow stack the view is 140-260 px tall,
-// and the open card lay over the Cut slider). The two states are two instances (`if`), as in
-// `LiveFigures`.
+// and the open card lay over the Cut slider). The two states are two instances (`if`), each
+// binding `folded` two-way to its own state, as in `LiveFigures`.
 //
 // The Simple interface shows the figures without their changes and without Keep as Trial, and the
 // card reads "FACE-UP", as the view-only card does.
+//
+// A stone with a crystal axis adds the card CRYSTAL AXIS under it.
 export component EditFigures inherits Rectangle {
     in property <bool> narrow: false;
     // The height the viewport has for the card, from the card's top to the viewport's bottom row.
@@ -33,132 +36,187 @@ export component EditFigures inherits Rectangle {
     // margin, and the top of its bottom row.
     in property <length> view_right: 0px;
     in property <length> view_bottom: 0px;
+    // The top of that viewport (window coordinates).
+    in property <length> view_top: 0px;
+    in property <string> unfold_reason;
+    // Mirrors `ViewportModel.figures_folded` into local states the cards are two-way bound to,
+    // so a card follows a later change of the preference even after the person folded it by hand.
+    property <bool> tracked_folded: ViewportModel.figures_folded;
+    property <bool> wide_folded: false;
+    // A tight view starts folded; a later change of the preference, or the card's own fold
+    // button, opens or folds it like the wide card.
+    property <bool> narrow_folded: true;
+    changed tracked_folded => {
+        root.wide_folded = root.tracked_folded;
+        root.narrow_folded = root.tracked_folded;
+    }
     // The card's current height, for the viewport's framing of the stone
     // (`DesignOverlays.top_cover`). Written from `changed`, not bound to `height`, so the card's own
     // folding never feeds back into its layout.
     in-out property <length> card_height: 0px;
-    init => { self.card_height = self.height; }
+    // The same of its width, for the gestures card beside it.
+    in-out property <length> card_width: 0px;
+    init => {
+        self.card_height = self.height;
+        self.card_width = self.width;
+        root.wide_folded = ViewportModel.figures_folded;
+    }
     changed height => { self.card_height = self.height; }
-
-    property <bool> wide_folded: ViewportModel.figures_folded;
-    property <bool> narrow_open: false;
-    property <int> n: BaselineModel.cells.length;
+    changed width => { self.card_width = self.width; }
+    // The rows come from Rust as typed rows (`BaselineModel.card_open` / `card_folded`): one row per
+    // figure, however many there are, found by the typed figure id and not by a display name.
+    property <int> n: BaselineModel.card_open.length;
     property <bool> deltas: GuideModel.shows_advanced();
+    // The card draws the change since the Baseline beside each figure.
+    property <bool> compared: root.deltas && BaselineModel.card_compared;
+    // The tooltip's sentences about these changes; empty while there are none.
+    out property <string> change_note: root.compared ? " Beside each figure is its change since the Baseline: a triangle up is better, a triangle down is worse, a dash is about the same. Within the noise threshold counts as the same." : "";
+    // The sentence under the figures. Simple shows no Baseline and no talk about one.
+    property <string> sentence: root.deltas || !BaselineModel.note_names_baseline ? BaselineModel.note : "";
+    // Its height at a width no card is narrower than, so the card's own is never more.
+    note_probe := Text { visible: false; accessible-role: AccessibleRole.none; width: 170px; text: root.sentence; wrap: word-wrap; font-size: 10px; }
     // The open card's height, worked out from its rows and not read from the card: the card's
     // own height changes when it folds, and reading it here would be a binding loop. 41 px of
-    // padding and header, 23 px a row (the last without its 3 px gap), 7 px for each of the two
-    // dividers and 15 px for the tilt caption (`KitFigures`).
-    property <length> open_height: 38px + 23px * max(5, min(root.n, 11))
-        + (root.n >= 8 ? 14px : 0px) + (root.has_tilt ? 15px : 0px);
+    // padding and header, 23 px a row (the last without its 3 px gap), 7 px for each divider drawn,
+    // 15 px for the tilt caption and 17 px for the line under the title (`KitFigures`), and in
+    // the Advanced interface the block "Where the light goes" after the last row.
+    property <length> open_height: 38px + 23px * root.n
+        + (root.sentence != "" ? note_probe.preferred-height + 3px : 0px)
+        + (BaselineModel.card_subtitle != "" ? 17px : 0px)
+        + (BaselineModel.card_divider_a >= 0 ? 7px : 0px) + (BaselineModel.card_divider_b >= 0 ? 7px : 0px)
+        + (root.has_tilt ? 15px : 0px)
+        + (root.deltas ? PleoLightSize.card_extra(BaselineModel.card_light) : 0px)
+        + root.axis_height;
+    // The stone has a crystal axis: a second card shows its angle and the Doubling of the picture.
+    property <bool> axis_set: CrystalAxisModel.axis_angle_text != "";
+    // That card with the gap above it: 6 px, 38 px of padding and header, 17 px for the line under
+    // the title and 23 px for each of its two rows. Constant, so the framing of the stone never moves.
+    property <length> axis_height: root.axis_set ? 107px : 0px;
+    // In a low view it needs room under the header of the figures card (64 px, the least height of a
+    // `KitFigures`).
+    property <bool> axis_fits: !root.tight || root.room >= 64px + root.axis_height;
+    property <bool> axis_shown: root.axis_set && root.axis_fits && root.unfold_reason == ""
+        && !(root.tight ? root.narrow_folded : root.wide_folded);
+    property <[KitFigure]> axis_list: [
+        { name: "Axis", value: CrystalAxisModel.axis_angle_text, ink: Theme.accent-purple },
+        { name: "Doubling", value: CrystalAxisModel.doubling_text, ink: Theme.accent-emerald },
+    ];
+    property <string> axis_copy: "Axis " + CrystalAxisModel.axis_angle_text
+        + (CrystalAxisModel.doubling_text != "" ? "\nDoubling " + CrystalAxisModel.doubling_text : "");
+    // The second sentence of the tooltip's Extinction line, with its gap; empty while the
+    // share is not known.
+    property <string> extinction_note: BaselineModel.card_extinction_note == "" ? "" : " " + BaselineModel.card_extinction_note;
+    // A tooltip's text reaches no screen reader, so the card carries the sentence as text.
+    accessible-role: AccessibleRole.text;
+    accessible-label: BaselineModel.card_extinction_note;
     // Starts folded: the view is narrow, or too short to show the open card.
     property <bool> tight: root.narrow || root.room < root.open_height;
 
-    // A cell as a figure: `trend` 1 better, -1 worse, 0 about the same.
-    pure function fig(i: int) -> KitFigure {
-        return {
-            name: BaselineModel.cells[i].name,
-            value: BaselineModel.cells[i].value,
-            delta: BaselineModel.cells[i].delta,
-            part: 0.0,
-            ink: Theme.text-secondary,
-            trend: BaselineModel.cells[i].tone == 1 ? 1 : (BaselineModel.cells[i].tone == 2 ? -1 : 0),
-            flag: BaselineModel.cells[i].flag,
-        };
-    }
-    // The same with the short name, for the folded line.
-    pure function sfig(i: int) -> KitFigure {
-        return {
-            name: BaselineModel.cells[i].short_label,
-            value: BaselineModel.cells[i].value,
-            delta: BaselineModel.cells[i].delta,
-            part: 0.0,
-            ink: Theme.text-secondary,
-            trend: BaselineModel.cells[i].tone == 1 ? 1 : (BaselineModel.cells[i].tone == 2 ? -1 : 0),
-            flag: BaselineModel.cells[i].flag,
-        };
-    }
-    pure function blank(name: string) -> KitFigure {
-        return { name: name, value: "—", delta: "", part: 0.0, ink: Theme.text-secondary, trend: 0, flag: false };
-    }
-
-    // Nothing scored yet: the five names with a dash.
-    property <[KitFigure]> placeholder: [blank("Brilliance"), blank("Fire"), blank("Scintillation"), blank("Windowing"), blank("Extinction")];
-    property <[KitFigure]> open_list: root.n >= 11 ? [fig(0), fig(1), fig(2), fig(3), fig(4), fig(5), fig(6), fig(7), fig(8), fig(9), fig(10)]
-        : root.n == 10 ? [fig(0), fig(1), fig(2), fig(3), fig(4), fig(5), fig(6), fig(7), fig(8), fig(9)]
-        : root.n == 9 ? [fig(0), fig(1), fig(2), fig(3), fig(4), fig(5), fig(6), fig(7), fig(8)]
-        : root.n == 8 ? [fig(0), fig(1), fig(2), fig(3), fig(4), fig(5), fig(6), fig(7)]
-        : root.n == 7 ? [fig(0), fig(1), fig(2), fig(3), fig(4), fig(5), fig(6)]
-        : root.n == 6 ? [fig(0), fig(1), fig(2), fig(3), fig(4), fig(5)]
-        : root.n == 5 ? [fig(0), fig(1), fig(2), fig(3), fig(4)]
-        : root.placeholder;
-    // Folded, the line names the first three, in the view-only card's folded order: Bril, Wind, Ext.
-    property <[KitFigure]> folded_list: root.n >= 5 ? [sfig(0), sfig(3), sfig(4), sfig(1), sfig(2)] : [blank("Bril"), blank("Wind"), blank("Ext"), blank("Fire"), blank("Scint")];
-
-    // Contrast sits right after the five (cell 5) when the design's zones were measured.
-    property <bool> has_contrast: root.n >= 6 && BaselineModel.cells[5].name == "Contrast";
-    // The three tilt averages are the last three cells (Rust puts them there); a caption names their window,
-    // since the 82 px name column cannot.
-    property <bool> has_tilt: root.n >= 8 && BaselineModel.cells[root.n - 1].name == "Tilt Extinction";
+    // Which tilt averages the cells carry, the dividers and the copied text are all worked out by
+    // Rust from the typed figure ids; the card only draws them. The three tilt averages are the last
+    // cells; a caption names their window, since the 82 px name column cannot.
+    property <bool> has_tilt: BaselineModel.card_has_tilt;
     property <string> tilt_caption: "Tilt average " + TiltWindows.displayed;
-    // What a click copies: the five numbers with their names, and Contrast when it is measured.
-    property <string> copy_text: root.n >= 5
-        ? (fig(0).name + " " + fig(0).value + "\n" + fig(1).name + " " + fig(1).value + "\n" + fig(2).name + " " + fig(2).value + "\n" + fig(3).name + " " + fig(3).value + "\n" + fig(4).name + " " + fig(4).value
-            + (root.has_contrast ? "\n" + fig(5).name + " " + fig(5).value : ""))
-        : "";
+    property <[KitFigure]> open_list: BaselineModel.card_open;
+    property <[KitFigure]> folded_list: BaselineModel.card_folded;
+    property <string> copy_text: BaselineModel.card_copy;
 
     width: figures_lay.preferred-width;
     height: figures_lay.preferred-height;
-    opacity: BaselineModel.stale ? 0.7 : 1.0;
 
-    Tooltip { text: @markdown("Click to copy these figures. Contrast is how finely the viewer's own shadow is broken up across the face, 0 to 100; more is better. Beside each figure is its change since the Baseline: a triangle up is better, a triangle down is worse, a dash is about the same. Within the noise threshold counts as the same. See the glossary."); }
+    // What the figures mean. The card shows it as its tooltip, behind its own controls.
+    property <styled-text> tip: @markdown("Click to copy these figures. **Brilliance**: Light that comes back through the stone to your eye. 100 % is a sheet of white paper in the same light. **Fire**: Light that comes back able to show a spectral color under a small lamp. **Scintillation**: How much a spot of the face changes between bright and dark when the stone rocks by 3\u{b0}. **Windowing**: Part of the face that is see-through: most of its light leaves through the pavilion. **Extinction**: Part of the face that reads dark and is not a window.\{root.extinction_note} **Contrast**: How strongly neighboring spots differ in lightness, 0 to 100. Not a grade.\{root.change_note} See the glossary.");
 
-    figures_lay := HorizontalLayout {
+    figures_lay := VerticalLayout {
         alignment: start;
+        spacing: 6px;
+        // Folded, the sentence is drawn only while it explains the dashes.
         if root.tight: KitFigures {
-            title: root.deltas ? (BaselineModel.has_baseline ? "VS BASELINE" : "FIGURES") : "FACE-UP";
-            figures: !root.narrow_open ? root.folded_list : root.open_list;
-            folded: !root.narrow_open;
+            opacity: BaselineModel.stale ? 0.7 : 1.0;
+            unfold_reason: root.unfold_reason;
+            note: self.showing_folded && root.copy_text != "" ? "" : root.sentence;
+            title: root.compared ? "VS BASELINE" : (root.deltas ? "FIGURES" : "FACE-UP");
+            show_tip: true;
+            tip: root.tip;
+            subtitle: BaselineModel.card_subtitle;
+            light: BaselineModel.card_light;
+            show_light: root.deltas;
+            figures: self.showing_folded ? root.folded_list : root.open_list;
+            copy_enabled: root.copy_text != "";
+            folded <=> root.narrow_folded;
             show_bars: false;
-            show_deltas: root.deltas && BaselineModel.has_baseline;
-            divider_a: root.n >= 8 ? (root.has_contrast ? 5 : 4) : -1;
-            divider_b: root.has_tilt ? root.n - 4 : (root.n >= 8 ? (root.has_contrast ? 7 : 6) : -1);
-            caption_after: root.has_tilt ? root.n - 4 : -1;
+            show_deltas: root.compared;
+            divider_a: BaselineModel.card_divider_a;
+            divider_b: BaselineModel.card_divider_b;
+            caption_after: root.has_tilt ? BaselineModel.card_divider_b : -1;
             caption_text: root.tilt_caption;
             show_help: true;
             help => { ViewportModel.figures_help_open = !ViewportModel.figures_help_open; }
             action_text: root.deltas && GuideModel.allows_history() && EditorModel.enabled ? "Keep as Trial" : "";
             copy => { LibraryModel.copy_text(root.copy_text); }
             action => { TrialsModel.keep_trial(); }
-            fold_toggled(f) => { root.narrow_open = !f; }
+            // Only the setter writes the preference; the two-way binding on `folded` keeps the
+            // card following a later change of the preference.
+            fold_toggled(f) => { ViewportModel.figures_folded_set(f); }
+            // Opened by hand in a short view, it scrolls inside it.
+            room: root.room - (root.axis_shown ? root.axis_height : 0px);
         }
         if !root.tight: KitFigures {
-            title: root.deltas ? (BaselineModel.has_baseline ? "VS BASELINE" : "FIGURES") : "FACE-UP";
-            figures: root.wide_folded ? root.folded_list : root.open_list;
-            folded: root.wide_folded;
+            opacity: BaselineModel.stale ? 0.7 : 1.0;
+            unfold_reason: root.unfold_reason;
+            note: self.showing_folded && root.copy_text != "" ? "" : root.sentence;
+            title: root.compared ? "VS BASELINE" : (root.deltas ? "FIGURES" : "FACE-UP");
+            show_tip: true;
+            tip: root.tip;
+            subtitle: BaselineModel.card_subtitle;
+            light: BaselineModel.card_light;
+            show_light: root.deltas;
+            figures: self.showing_folded ? root.folded_list : root.open_list;
+            copy_enabled: root.copy_text != "";
+            folded <=> root.wide_folded;
             show_bars: false;
-            show_deltas: root.deltas && BaselineModel.has_baseline;
-            divider_a: root.n >= 8 ? (root.has_contrast ? 5 : 4) : -1;
-            divider_b: root.has_tilt ? root.n - 4 : (root.n >= 8 ? (root.has_contrast ? 7 : 6) : -1);
-            caption_after: root.has_tilt ? root.n - 4 : -1;
+            show_deltas: root.compared;
+            divider_a: BaselineModel.card_divider_a;
+            divider_b: BaselineModel.card_divider_b;
+            caption_after: root.has_tilt ? BaselineModel.card_divider_b : -1;
             caption_text: root.tilt_caption;
             show_help: true;
             help => { ViewportModel.figures_help_open = !ViewportModel.figures_help_open; }
             action_text: root.deltas && GuideModel.allows_history() && EditorModel.enabled ? "Keep as Trial" : "";
             copy => { LibraryModel.copy_text(root.copy_text); }
             action => { TrialsModel.keep_trial(); }
-            fold_toggled(f) => {
-                root.wide_folded = f;
-                ViewportModel.figures_folded_set(f);
-            }
+            // Only the setter writes the preference; the two-way binding on `folded` keeps the
+            // card following a later change of the preference.
+            fold_toggled(f) => { ViewportModel.figures_folded_set(f); }
+        }
+        if root.axis_shown: KitFigures {
+            title: "CRYSTAL AXIS";
+            subtitle: "Doubling in this view";
+            figures: root.axis_list;
+            folded: false;
+            show_bars: false;
+            copy => { LibraryModel.copy_text(root.axis_copy); }
+            // Folds both cards; this one leaves the screen.
+            fold_toggled(f) => { root.wide_folded = f; root.narrow_folded = f; ViewportModel.figures_folded_set(f); }
         }
     }
 
-    // The same popover as the view-only card's "?", beside the card: its right edge plus 12 px, the same top.
+    // The same popover as the view-only card's "?", with this card's values, placed by the same
+    // rule: beside the card, over it where there is no room beside, and risen above the card's
+    // top in a view too short for it below.
+    property <length> help_room: root.view_right - root.absolute-position.x - root.width - 12px;
+    property <bool> help_over: root.help_room < 280px;
+    property <length> help_floor: min(240px, root.view_bottom + 52px - root.view_top);
     if ViewportModel.figures_help_open && !TiltModel.dialog_open && !ExportModel.is_open: FiguresHelp {
-        x: root.width + 12px;
-        y: 0px;
-        width: min(460px, max(280px, root.view_right - root.absolute-position.x - root.width - 12px));
-        height: min(self.content_height, max(200px, root.view_bottom - root.absolute-position.y));
+        caption: BaselineModel.card_subtitle;
+        light: BaselineModel.card_light;
+        comparison: BaselineModel.card_comparison;
+        x: root.help_over ? 0px : root.width + 12px;
+        y: min(0px, root.view_bottom + 52px - root.absolute-position.y - self.height);
+        width: root.help_over
+            ? max(200px, min(460px, root.view_right - root.absolute-position.x))
+            : min(460px, root.help_room);
+        height: min(self.content_height, max(root.help_floor, root.view_bottom - root.absolute-position.y));
     }
 
     // The guide's Keep Trials lesson outlines the card.

@@ -104,7 +104,7 @@ impl LibraryHandle {
     }
 
     /// The values the filter sheet offers: the shapes and gears the library has designs
-    /// of and every tag.
+    /// of and the tags its designs carry, including those marked ignored.
     ///
     /// # Errors
     /// A sentence when the database cannot be read.
@@ -142,7 +142,7 @@ impl LibraryHandle {
         gears.sort_unstable();
         gears.dedup();
         let tags = database
-            .list_tags()
+            .tags_in_use()
             .map_err(db_error("The tags could not be read"))?
             .into_iter()
             .map(|tag| tag.name)
@@ -199,5 +199,60 @@ fn card_of(
         synced,
         ignored: item.ignored,
         updated_unix,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pleochroma_vault::{local::LOCAL_SOURCE_ID, model::entry::FacetingDiagramEntry};
+
+    use crate::library::tests::Fixture;
+
+    #[test]
+    fn only_tags_that_a_design_carries_are_offered() {
+        let fixture = Fixture::new();
+        let library = fixture.h();
+        let (first, second, tag) = {
+            let db = library.lock();
+            let add = |title: &str| {
+                db.save_diagram_entry(
+                    &FacetingDiagramEntry {
+                        title: title.to_owned(),
+                        url: format!("local://{title}.asc"),
+                        design_id: String::new(),
+                    },
+                    LOCAL_SOURCE_ID,
+                )
+                .expect("save design")
+            };
+            let first = add("A");
+            let second = add("B");
+            let tag = db.add_tag_to_entry(first, "keep").expect("tag");
+            db.add_tag_to_entry(second, "keep").expect("link tag");
+            drop(db);
+            (first, second, tag)
+        };
+        let offered = || library.filter_options().expect("filter options").tags;
+        assert_eq!(offered(), ["keep"]);
+        {
+            let db = library.lock();
+            db.remove_tag_from_entry(first, tag.id).expect("unlink A");
+            db.set_diagram_ignored(second, true).expect("ignore B");
+        }
+        assert_eq!(offered(), ["keep"]);
+
+        library
+            .lock()
+            .remove_tag_from_entry(second, tag.id)
+            .expect("unlink B");
+        assert_eq!(offered(), [] as [String; 0]);
+        let revived = library
+            .lock()
+            .add_tag_to_entry(first, "KEEP")
+            .expect("reattach");
+        assert_eq!(revived, tag);
+        assert_eq!(offered(), ["keep"]);
+        library.lock().delete_diagram_entry(first).expect("delete A");
+        assert_eq!(offered(), [] as [String; 0]);
     }
 }

@@ -12,9 +12,9 @@
 
 use super::{
     SAME_SET_CAP,
+    parallel::{even_chunks, run_lanes_dynamic},
     pareto::sanitize,
     piece::{ASSIGNMENTS, Norm, stone_value, usable_rough},
-    shaped::parallel::{even_chunks, run_lanes_dynamic},
     tree::{Bar, Leaf, Slab, Tree, layout_from_tree},
     types::{CandidateDesign, CutOrder, PlanProgress, PlanSettings, RoughBlock, RoughLayout},
 };

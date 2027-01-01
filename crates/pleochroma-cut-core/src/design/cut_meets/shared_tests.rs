@@ -1,12 +1,11 @@
-//! Tests of the shared solids: every call that walks the stone cut so far builds each position's
-//! solid once between them, gives the answer it gives on its own, and never reads a solid of a
-//! stone that is not its own.
+//! Tests of the solids a walk holds: one `StoneWalk` builds each position's solid once for all
+//! the calls asked of it, every `Design` method gives the answer the walk gives, and a walk never
+//! reads a solid of a stone that is not its own (the solids belong to the walk; there is no
+//! store beyond it).
 //!
-//! The crate's own tests keep one store of solids per thread (see `solids`), and the counters of
-//! `timing_support` are per thread too, so another test that runs at the same time can neither
-//! warm nor evict the store of a test here, nor add to its counts. Each test empties its store
-//! first. The designs are the 8-tier brilliant and the 9-tier Pentalume: a few solids each, so
-//! every test runs in well under a second.
+//! The counters of `timing_support` are per thread, so another test that runs at the same time
+//! cannot add to the counts of a test here. The designs are the 8-tier brilliant and the 9-tier
+//! Pentalume: a few solids each, so every test runs in well under a second.
 
 use super::{
     DEFAULT_SNAP_MAX_MOVE_FRACTION,
@@ -15,7 +14,7 @@ use super::{
 use crate::{
     design::{
         ConstraintTier, Design, ScheduleMeta,
-        timing_support::{clear_solid_store, reset_walk_counts, take_walk_counts},
+        timing_support::{reset_walk_counts, take_walk_counts},
     },
     preform::PreformSpec,
 };
@@ -57,72 +56,102 @@ fn picked() -> (Design, Vec<SolvedTier>) {
     (design, solved)
 }
 
-/// The four calls of an editor refresh, one after the other from an empty store, build each
-/// position's solid once in all (as many as `cut_meets` alone builds) and give what each gives
-/// from an empty store on its own.
+/// The four `Design` calls of an editor refresh each make a walk of their own and
+/// build their own solids (nothing is kept between them), and each gives the answer the one
+/// walk gives.
 #[test]
-fn the_calls_of_a_refresh_build_each_solid_once_and_agree_with_their_cold_answers() {
+fn the_design_calls_of_a_refresh_each_walk_and_agree_with_one_walk() {
     let (design, solved) = picked();
 
-    clear_solid_store();
     reset_walk_counts();
     let meets = design.cut_meets(&solved);
     let targets = design.meet_targets(&solved);
     let states = design.meet_pick_states(&solved);
     let corners = design.pick_corners(&solved, LOWER_GIRDLE);
-    let shared = take_walk_counts();
-    assert_eq!(shared.walks, 4, "each call makes its own walk");
-
-    clear_solid_store();
-    reset_walk_counts();
-    assert_eq!(design.cut_meets(&solved), meets);
-    let alone = take_walk_counts();
-    assert!(
-        !alone.positions.is_empty(),
-        "cut_meets builds a solid for every tier after the first"
-    );
-    assert_eq!(
-        shared.positions.len(),
-        alone.positions.len(),
-        "the other three calls build nothing the first did not"
-    );
-    let mut distinct = shared.positions.clone();
+    let separate = take_walk_counts();
+    assert_eq!(separate.walks, 4, "each call makes its own walk");
+    let mut distinct = separate.positions.clone();
     distinct.sort_unstable();
     distinct.dedup();
-    assert_eq!(
-        distinct.len(),
-        shared.positions.len(),
-        "no position was built twice: {:?}",
-        shared.positions
+    assert!(
+        distinct.len() < separate.positions.len(),
+        "a solid is built again by the call that needs it (no store between walks): {:?}",
+        separate.positions
     );
 
-    clear_solid_store();
-    assert_eq!(design.meet_targets(&solved), targets);
-    clear_solid_store();
-    assert_eq!(design.meet_pick_states(&solved), states);
-    clear_solid_store();
-    assert_eq!(design.pick_corners(&solved, LOWER_GIRDLE), corners);
+    let walk = design.stone_walk(&solved).expect("the stone closes");
+    assert_eq!(Some(walk.cut_meets()), meets);
+    assert_eq!(Some(walk.meet_targets()), targets);
+    assert_eq!(walk.meet_pick_states(), states);
+    assert_eq!(walk.pick_corners(LOWER_GIRDLE), corners);
     assert!(targets.is_some_and(|found| !found.is_empty()));
     assert!(!states.is_empty(), "the stored pick has a state");
     assert!(corners.is_some_and(|found| !found.is_empty()));
 }
 
-/// A snap that moves tiers gives the same report from an empty store and from a store warmed by
-/// `cut_meets` on the unmoved design, and `cut_meets` of the moved design equals its answer from
-/// an empty store: the walk after a move reads the solids of the moved stone.
+/// `meet_pick_states` builds the finished stone's solid with its walk and one solid per
+/// picked tier (k picked tiers, k + 1 solids), and none when no tier has a pick.
+#[test]
+fn the_pick_states_build_the_finished_stone_and_one_solid_per_picked_tier() {
+    let (design, solved) = picked();
+    let picked_tiers = design.tier_meet_picks.len();
+    assert!(picked_tiers > 0, "the fixture stores a pick");
+
+    reset_walk_counts();
+    let states = design.meet_pick_states(&solved);
+    let counts = take_walk_counts();
+    assert!(!states.is_empty(), "the stored pick has a state");
+    assert_eq!(counts.walks, 1, "the finished stone is built once");
+    assert_eq!(
+        counts.positions.len(),
+        picked_tiers,
+        "one solid per picked tier: {:?}",
+        counts.positions
+    );
+
+    let mut bare = design;
+    bare.tier_meet_picks.clear();
+    reset_walk_counts();
+    assert_eq!(bare.meet_pick_states(&solved).len(), 0);
+    let none = take_walk_counts();
+    assert_eq!((none.walks, none.positions.len()), (0, 0));
+}
+
+/// Two different designs asked in turn in one process never share a stale walk: every
+/// answer equals the answer of a fresh, never-used design of the same content, and two calls of
+/// the same design agree.
+#[test]
+fn alternating_two_designs_never_reads_a_stale_walk() {
+    let first = design_from_asc(PENTALUME_FREED);
+    let first_solved = first.solve().expect("every imported tier is pinned");
+    let mut second = first.clone();
+    second.tiers[PENTALUME_P3].constraint =
+        MeetConstraint::ScaleReference(first_solved[PENTALUME_P3].mast * 0.995);
+    let second_solved = second.solve().expect("the changed design solves");
+
+    let fresh_first = first.cut_meets(&first_solved);
+    let fresh_second = second.cut_meets(&second_solved);
+    assert_ne!(fresh_first, fresh_second, "the two stones differ");
+    for _ in 0..2 {
+        assert_eq!(first.cut_meets(&first_solved), fresh_first);
+        assert_eq!(second.cut_meets(&second_solved), fresh_second);
+    }
+}
+
+/// A snap that moves tiers gives the same report whether or not `cut_meets` ran on the unmoved
+/// design first, and `cut_meets` of the moved design equals a fresh answer: the walk after a
+/// move reads the solids of the moved stone.
 #[test]
 fn a_snap_reads_no_solid_of_the_stone_before_the_move() {
     let design = design_from_asc(PENTALUME_FREED);
     let solved = design.solve().expect("every imported tier is pinned");
     let max_move = units(0.3);
 
-    clear_solid_store();
     let mut cold = design.clone();
     let cold_report = cold
         .snap_depths_to_meets(&solved, max_move)
         .expect("the stone closes");
 
-    clear_solid_store();
     design.cut_meets(&solved).expect("the stone closes");
     let mut warm = design;
     let warm_report = warm
@@ -136,14 +165,12 @@ fn a_snap_reads_no_solid_of_the_stone_before_the_move() {
     let resolved = warm.solve().expect("the snapped design solves");
     let after = warm.cut_meets(&resolved).expect("the stone closes");
     let size = after.size;
-    clear_solid_store();
     assert_eq!(warm.cut_meets(&resolved), Some(after));
-    // A second snap on the warmed store and on an empty one agree as well.
+    // A second snap after those calls and on a fresh clone agree as well.
     let mut fresh = warm.clone();
     let again = warm
         .snap_depths_to_meets(&resolved, DEFAULT_SNAP_MAX_MOVE_FRACTION * size)
         .expect("the stone closes");
-    clear_solid_store();
     assert_eq!(
         fresh.snap_depths_to_meets(&resolved, DEFAULT_SNAP_MAX_MOVE_FRACTION * size),
         Some(again)
@@ -151,7 +178,7 @@ fn a_snap_reads_no_solid_of_the_stone_before_the_move() {
 }
 
 /// Two designs that differ in one mast do not share a position's targets: the second builds every
-/// solid it needs, as many as it builds from an empty store, and gives its own answer.
+/// solid it needs, as many as it builds on its own, and gives its own answer.
 #[test]
 fn designs_that_differ_in_one_mast_share_no_solid() {
     let first = design_from_asc(PENTALUME_FREED);
@@ -161,7 +188,6 @@ fn designs_that_differ_in_one_mast_share_no_solid() {
         MeetConstraint::ScaleReference(solved[PENTALUME_P3].mast * 0.995);
     let second_solved = second.solve().expect("the changed design solves");
 
-    clear_solid_store();
     reset_walk_counts();
     let cold = second.cut_meets(&second_solved);
     let cold_counts = take_walk_counts();
@@ -170,11 +196,65 @@ fn designs_that_differ_in_one_mast_share_no_solid() {
         "the changed design builds solids"
     );
 
-    clear_solid_store();
     first.cut_meets(&solved).expect("the stone closes");
     reset_walk_counts();
     let warm = second.cut_meets(&second_solved);
     let warm_counts = take_walk_counts();
     assert_eq!(warm_counts.positions, cold_counts.positions);
     assert_eq!(warm, cold);
+}
+
+/// One `StoneWalk` answers the calls of an editor refresh with one walk over the stone
+/// (the `Design` methods make one each, four above), builds no position's solid twice, and gives
+/// what each `Design` method gives on its own.
+#[test]
+fn one_stone_walk_serves_the_calls_of_a_refresh_and_gives_their_cold_answers() {
+    let (design, solved) = picked();
+
+    reset_walk_counts();
+    let walk = design.stone_walk(&solved).expect("the stone closes");
+    let meets = walk.cut_meets();
+    let targets = walk.meet_targets();
+    let states = walk.meet_pick_states();
+    let corners = walk.pick_corners(LOWER_GIRDLE);
+    let by_tier = walk.pick_corners_by_tier();
+    let size = walk.size();
+    let shared = take_walk_counts();
+    assert_eq!(shared.walks, 1, "the handle is the one walk of the refresh");
+    let mut distinct = shared.positions.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        shared.positions.len(),
+        "no position was built twice: {:?}",
+        shared.positions
+    );
+    assert!(
+        !shared.positions.is_empty(),
+        "the stone has solids to build"
+    );
+
+    assert_eq!(design.cut_meets(&solved).as_ref(), Some(&meets));
+    assert_eq!(size.to_bits(), meets.size.to_bits());
+    assert_eq!(design.meet_targets(&solved), Some(targets.clone()));
+    assert_eq!(design.meet_pick_states(&solved), states);
+    assert_eq!(design.pick_corners(&solved, LOWER_GIRDLE), corners);
+    assert_eq!(design.pick_corners_by_tier(&solved), Some(by_tier));
+    assert_ne!(targets, [] as [super::reanchor::MeetTarget; 0]);
+    assert!(!states.is_empty(), "the stored pick has a state");
+    assert!(corners.is_some_and(|found| !found.is_empty()));
+}
+
+/// A stone that cannot be walked has no handle, exactly where the `Design` calls answer
+/// `None`: masts that are not one per tier.
+#[test]
+fn a_stone_that_cannot_be_walked_has_no_walk() {
+    let (design, solved) = picked();
+    assert!(design.stone_walk(&solved[..3]).is_none());
+    assert!(design.stone_walk(&[]).is_none());
+    assert_eq!(design.cut_meets(&solved[..3]), None);
+    assert_eq!(design.meet_targets(&solved[..3]), None);
+    assert_eq!(design.pick_corners_by_tier(&solved[..3]), None);
+    assert!(design.stone_walk(&solved).is_some());
 }

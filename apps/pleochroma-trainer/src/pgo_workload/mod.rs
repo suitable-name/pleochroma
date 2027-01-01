@@ -25,7 +25,7 @@ struct Summary<'a> {
     error: Option<String>,
 }
 
-pub(super) fn main(raw: &[String]) -> ExitCode {
+pub fn main(raw: &[String]) -> ExitCode {
     if matches!(raw, [help] if help == "--help" || help == "-h") {
         print!("{}", args::HELP);
         return ExitCode::SUCCESS;
@@ -47,6 +47,7 @@ pub(super) fn main(raw: &[String]) -> ExitCode {
 }
 
 fn run(mut config: args::Config) -> Result<()> {
+    config.resolve_paths()?;
     config.create_output()?;
     let binary = fs::canonicalize(std::env::current_exe()?)?;
     let summary_path = config.output_dir.join("workload-summary.json");

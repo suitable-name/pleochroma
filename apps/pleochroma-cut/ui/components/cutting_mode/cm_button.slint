@@ -1,10 +1,12 @@
 import { Theme } from "../../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A button for cutting mode: 44 px tall, sized from its label and icon, with an optional icon
-// before or after the label. Not a tab stop, on purpose: cutting mode is driven
-// by its keys (`CuttingModeModel.handle_key`), and the screen swallows Tab so that no shortcut
-// can reach the design underneath. These buttons are the pointer's way to the same actions; the
-// key that does the same is named in `hint`, which a screen reader also reads after the label.
+// before or after the label. Not a tab stop of the platform, on purpose: cutting mode is a
+// modal key scope of its own (`CuttingModeModel.handle_key`), and the screen swallows Tab so
+// that no shortcut can reach the design underneath. Its own cycle (`focus_index`: Tab, Backtab,
+// Enter or Space) rests on these buttons and `focused` draws the ring. The key that does the
+// same is named in `hint`, which a screen reader also reads after the label.
 //
 // Laid out by hand rather than with a layout: the label and icon are centred as one group from
 // the label's own preferred width, so the button needs no layout to size itself.
@@ -20,11 +22,14 @@ export component CmButton inherits Rectangle {
     in property <bool> icon_after: false;
     // Turns the icon (a right-pointing chevron turned half a circle points left).
     in property <angle> icon_rotation: 0deg;
-    // The main action of the row, in the accent colour.
+    // The main action of the row, in the accent color.
     in property <bool> primary: false;
-    // A destructive action, in the danger colours.
+    // A destructive action, in the danger colors.
     in property <bool> danger: false;
     in property <bool> enabled: true;
+    // The keyboard rests on this button (`CuttingModeModel.focus_index`): a thick ring. Not a
+    // real focus, because the screen is a modal key scope of its own.
+    in property <bool> focused: false;
     in property <length> font_size: 16px;
     // The height: 44 px in the footer, the header's row of small controls sets its own.
     in property <length> button_h: 44px;
@@ -49,8 +54,9 @@ export component CmButton inherits Rectangle {
     vertical-stretch: 0;
     height: root.button_h;
     border-radius: Theme.radius-md;
-    border-width: 1px;
-    border-color: !root.enabled ? Theme.border-subtle
+    border-width: root.focused ? 3px : 1px;
+    border-color: root.focused ? Theme.accent-cyan-hover
+        : !root.enabled ? Theme.border-subtle
         : root.primary ? Theme.primary
         : root.danger ? Theme.danger-border
         : Theme.border-control;
@@ -69,13 +75,12 @@ export component CmButton inherits Rectangle {
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.clicked(); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 
     if root.has_icon && !root.icon_after: Image {
         source: root.icon;

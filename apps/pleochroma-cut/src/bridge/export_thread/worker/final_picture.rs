@@ -6,7 +6,7 @@
 //! - **Final picture only**: one `FinalImageRequest`; the remote renders and tone-maps
 //!   with the same `pleochroma::renderer::tonemap::tonemap_accumulation`, the viewer
 //!   decodes the PNG to RGBA8. The local lanes do not take part -- UNLESS `contribution_allowed`
-//!   says the viewer may contribute its own reserved-tail share (protocol v16), in which case
+//!   says the viewer may contribute its own reserved-tail share, in which case
 //!   [`final_picture`] forks: the local lanes trace that tail concurrently while the
 //!   remote handles the rest, and the sum is uploaded for the server to fold in before
 //!   tone-mapping. Either way one finished PNG comes back.
@@ -14,37 +14,44 @@
 //! Either way the caller writes the RGBA through its own PNG writer, so ICC embedding
 //! and file layout never depend on which side tone-mapped.
 
+mod plan;
+mod share_thread;
+
+use self::{
+    plan::planned_transfer,
+    share_thread::{coordinator_rate, coordinator_rate_after, run_contribution},
+};
+#[cfg(doc)]
+use crate::bridge::export_thread::remote::record_split_rates;
 use super::{
-    core::{render_accumulation, render_local_share},
+    core::{RenderSetup, ShareCarry, render_accumulation, render_local_share},
+    export::DIAGNOSTICS_NEED_PATH_TRACED,
+    final_picture_note::{picture_lost_light, share_failure_note},
     taps::LinearImageKind,
     types::{Accumulation, AccumulationCarry, AccumulationOutcome, FinalPictureTransferMemory},
 };
 use crate::{
-    bridge::{
-        export_thread::{
-            ExportProgress,
-            params::{ComputeTarget, ExportParams, RemoteSelection},
-            remote::{
-                self, FinalPictureFollowUp, LocalShare, TransferPlan, final_picture_follow_up,
-                final_picture_refused, plan_export_transfer, record_split_rates,
-                remember_final_picture_refused, run_final_image_request, split_rates, viewer_share,
-            },
-            scene_snapshot::SceneSnapshot,
-            tonemap_png::tonemap_accumulation,
+    bridge::export_thread::{
+        ExportProgress, TracingTick,
+        params::{ComputeTarget, ExportParams, LocalPart, RemoteSelection},
+        progress::said_once,
+        remote::{
+            self, Decline, FinalPictureFollowUp, FinalPictureStamp, LocalShare, MEASURED_SAMPLES,
+            TransferPlan, final_picture_follow_up, planned_viewer_share,
+            remember_final_picture_refused, run_final_image_request, split_rates, wants_measuring,
         },
-        remote::{hdr_asset, inclusions_refusal, remote_can_render},
+        scene_snapshot::SceneSnapshot,
+        tonemap_png::tonemap_accumulation,
     },
-    settings::{LocalComputeTarget, WorkerSettings},
+    gui::background::CancelOnDrop,
+    settings::{ExportTransfer, WorkerSettings},
 };
-use pleochroma::{color::ColorSpace, renderer::gpu_backend::GpuBackend};
+use pleochroma::color::ColorSpace;
 use pleochroma_net::SceneState;
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc,
-    },
-    thread,
+    cell::RefCell,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Instant,
 };
 
@@ -54,35 +61,51 @@ pub enum RenderedImage {
     Rgba(Vec<u8>),
     /// `cancel` was observed before the image finished.
     Cancelled,
-    /// The image failed outright (only reachable under `ComputeTarget::RemoteOnly`).
+    /// The picture could not be rendered; the text says why. Under every compute choice: a
+    /// scene or sample range that is refused, a CPU refusal. With Remote Only also a lost
+    /// coordinator, because no local lane takes over.
     Failed(String),
 }
 
 /// Renders one image at `(cam_yaw, cam_pitch)` to RGBA8 for `color_space`.
 ///
-/// [`plan_export_transfer`] chooses the transfer and [`final_picture_follow_up`] says what a
+/// [`planned_transfer`] chooses the transfer and [`final_picture_follow_up`] says what a
 /// failed final picture falls back to. `gpu` and `carry` are the caller's, as for
 /// [`render_accumulation`], so a multi-frame video keeps its calibration and its record that a
-/// remote refused final pictures.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the same per-image identity `render_accumulation` takes (scene, pose, \
-              params, remote selection, GPU backend, local compute, carry, cancel, \
-              progress) plus the output color space; bundling would only move the count"
-)]
+/// coordinator refused final pictures.
 pub fn render_image_rgba(
-    scene: &SceneSnapshot,
-    cam_yaw: f32,
-    cam_pitch: f32,
-    params: ExportParams,
+    setup: RenderSetup<'_>,
     color_space: ColorSpace,
     remote: &RemoteSelection,
-    gpu: &GpuBackend,
-    local_compute: LocalComputeTarget,
+    carry: &mut AccumulationCarry,
+    cancel: &AtomicBool,
+    report_progress: impl FnMut(ExportProgress),
+) -> RenderedImage {
+    // A still has a fresh carry, so a sentence is said once per picture; a video keeps its
+    // carry, so once per sweep.
+    let mut said = std::mem::take(&mut carry.notes_said);
+    let image = render_image(
+        setup,
+        color_space,
+        remote,
+        carry,
+        cancel,
+        said_once(&mut said, report_progress),
+    );
+    carry.notes_said = said;
+    image
+}
+
+/// [`render_image_rgba`] with every message passed on, also a repeated note.
+fn render_image(
+    setup: RenderSetup<'_>,
+    color_space: ColorSpace,
+    remote: &RemoteSelection,
     carry: &mut AccumulationCarry,
     cancel: &AtomicBool,
     mut report_progress: impl FnMut(ExportProgress),
 ) -> RenderedImage {
+    let RenderSetup { scene, params, .. } = setup;
     let selected_scene;
     let scene = if scene.engine == params.engine {
         scene
@@ -98,70 +121,56 @@ pub fn render_image_rgba(
         samples_per_pixel: params.engine.target_samples(params.samples_per_pixel),
         ..params
     };
-    if params.engine.is_ray() && scene.optical_diagnostics.is_some() {
-        return RenderedImage::Failed(
-            "Optical Diagnostics require Path-Traced rendering.".to_string(),
-        );
-    }
-    if let Some(reason) = super::export_ray::refusal(scene) {
+    if let Some(reason) = refusal_before_render(scene, params, carry.taps.sample_offset) {
         return RenderedImage::Failed(reason);
     }
-    // An adaptive render runs its own pass loop (`render_adaptive_on_ctx`, which also drives the
-    // remote lane through live passes, protocol v37). A finished picture from the remote would be
-    // rendered without the adaptive taps altogether, so it never takes that transfer. The same
-    // goes for beam tracing, whose tiles are split over the workers instead.
-    if carry.taps.adaptive.is_some() || carry.taps.beam.is_some() {
-        return full_data(
-            scene,
-            (cam_yaw, cam_pitch),
-            params,
-            color_space,
-            remote,
-            gpu,
-            local_compute,
-            carry,
-            cancel,
-            report_progress,
-        );
+    let setup = RenderSetup {
+        scene,
+        params,
+        ..setup
+    };
+    if let Some(note) = carry.taps.settle_for_this_build() {
+        report_note(&mut report_progress, note.to_owned());
     }
     let worker = remote.worker.as_ref();
-    let plan = plan_export_transfer(
-        remote.transfer,
-        remote.compute_target,
-        worker.is_some(),
-        // Only a map that cannot be sent at all rules final pictures out up front; a
-        // remote's own HDR support is checked against its WELCOME when the request is
-        // dispatched (a remote without it fails the attempt, which falls back).
-        remote_can_render(scene.env_map.as_ref(), true).is_err()
-            || inclusions_refusal(scene.engine.is_ray(), &scene.material, &scene.effects).is_err(),
-        carry.final_picture_transfer.declined() || worker.is_some_and(final_picture_refused),
-    );
-    match (plan, worker) {
-        (TransferPlan::FinalPicture, Some(worker)) => {
+    carry.bind_final_picture_worker(worker);
+    let planned = planned_transfer(scene, remote, carry);
+    if let Some(note) = planned.note {
+        report_note(&mut report_progress, note.to_owned());
+    }
+    match (planned.plan, worker.zip(carry.final_picture_worker.as_ref())) {
+        (TransferPlan::FinalPicture, Some((worker, stamp))) => {
             let outcome = final_picture(
-                scene,
-                (cam_yaw, cam_pitch),
-                params,
+                setup,
                 color_space,
-                remote.compute_target,
-                remote.contribute_local,
-                worker,
-                gpu,
-                local_compute,
-                &mut carry.hybrid_frac,
+                (remote, worker, stamp),
+                &mut ShareCarry {
+                    hybrid_frac: &mut carry.hybrid_frac,
+                    ray_gpu: &mut carry.ray_gpu,
+                    without_share: &mut carry.without_share,
+                },
                 cancel,
                 &mut report_progress,
             );
             match final_picture_follow_up(outcome, remote.compute_target) {
-                FinalPictureFollowUp::Use(rgba) => return RenderedImage::Rgba(rgba),
+                FinalPictureFollowUp::Use(rgba) => {
+                    return if cancel.load(Ordering::Acquire) {
+                        RenderedImage::Cancelled
+                    } else {
+                        RenderedImage::Rgba(rgba)
+                    };
+                }
                 FinalPictureFollowUp::Cancelled => return RenderedImage::Cancelled,
                 FinalPictureFollowUp::Fail(message) => return RenderedImage::Failed(message),
-                FinalPictureFollowUp::FallBackToFullData { note, remember } => {
-                    if remember {
-                        remember_final_picture_refused(worker);
+                FinalPictureFollowUp::FallBackToFullData { note, decline } => {
+                    if decline == Decline::Session {
+                        remember_final_picture_refused(stamp);
                     }
-                    carry.final_picture_transfer = FinalPictureTransferMemory::Declined;
-                    report_note(&mut report_progress, params.samples_per_pixel, note);
+                    carry.final_picture_transfer = carry
+                        .final_picture_transfer
+                        .after_failure(decline != Decline::Once);
+                    report_progress(restarted(params.samples_per_pixel));
+                    report_note(&mut report_progress, note);
                 }
             }
         }
@@ -169,52 +178,46 @@ pub fn render_image_rgba(
             carry.final_picture_transfer = FinalPictureTransferMemory::RefusalNoted;
             report_note(
                 &mut report_progress,
-                params.samples_per_pixel,
-                "The remote does not support final-picture transfer; using full data.".to_string(),
+                "The coordinator does not support Final Picture Only; using Full Data.".to_owned(),
             );
         }
         _ => {}
     }
-    full_data(
-        scene,
-        (cam_yaw, cam_pitch),
-        params,
-        color_space,
-        remote,
-        gpu,
-        local_compute,
-        carry,
-        cancel,
-        report_progress,
-    )
+    full_data(setup, color_space, remote, carry, cancel, report_progress)
+}
+
+/// Why this picture is refused before anything is traced or asked for.
+fn refusal_before_render(
+    scene: &SceneSnapshot,
+    params: ExportParams,
+    first_sample: u32,
+) -> Option<String> {
+    if first_sample
+        .checked_add(params.samples_per_pixel)
+        .is_none()
+    {
+        return Some("The requested sample range is too large.".to_owned());
+    }
+    if params.engine.is_ray() && scene.optical_diagnostics.is_some() {
+        return Some(DIAGNOSTICS_NEED_PATH_TRACED.to_owned());
+    }
+    super::export_ray::refusal(scene)
 }
 
 /// The full-data transfer: [`render_accumulation`] then `tonemap_accumulation`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "forwards `render_image_rgba`'s own arguments unchanged"
-)]
 fn full_data(
-    scene: &SceneSnapshot,
-    (cam_yaw, cam_pitch): (f32, f32),
-    params: ExportParams,
+    setup: RenderSetup<'_>,
     color_space: ColorSpace,
     remote: &RemoteSelection,
-    gpu: &GpuBackend,
-    local_compute: LocalComputeTarget,
     carry: &mut AccumulationCarry,
     cancel: &AtomicBool,
     report_progress: impl FnMut(ExportProgress),
 ) -> RenderedImage {
+    let params = setup.params;
     match render_accumulation(
-        scene,
-        cam_yaw,
-        cam_pitch,
-        params,
+        setup,
         remote.compute_target,
         remote.worker.as_ref(),
-        gpu,
-        local_compute,
         carry,
         cancel,
         report_progress,
@@ -224,17 +227,20 @@ fn full_data(
         AccumulationOutcome::Completed(Accumulation {
             accum,
             samples_per_pixel,
-            #[cfg(feature = "adaptive-sampling")]
+            #[cfg(any(test, feature = "adaptive-sampling"))]
             adaptive,
         }) => {
+            if cancel.load(Ordering::Acquire) {
+                return RenderedImage::Cancelled;
+            }
             dump_linear_xyz(params.width, params.height, samples_per_pixel, &accum);
             // An adaptive render's samples per pixel and per-pixel counts (only a build with
-            // the `adaptive-sampling` feature runs one).
-            #[cfg(feature = "adaptive-sampling")]
+            // the `adaptive-sampling` feature, or a unit test build, runs one).
+            #[cfg(any(test, feature = "adaptive-sampling"))]
             let counted = adaptive
                 .as_ref()
                 .map(|stats| (stats.samples_done, stats.counts.as_slice()));
-            #[cfg(not(feature = "adaptive-sampling"))]
+            #[cfg(not(any(test, feature = "adaptive-sampling")))]
             let counted: Option<(u32, &[u32])> = None;
             match counted {
                 // Each pixel's mean with its own count; the tone map below divides by the
@@ -298,39 +304,34 @@ fn dump_linear_xyz(width: u32, height: u32, samples_per_pixel: u32, accum: &[gla
 /// slot the full-data transfer's `PreviewThrottle` fills, so the export dialog shows a
 /// live look either way.
 ///
-/// # The viewer's own contribution (protocol v16)
+/// # The viewer's own contribution
 ///
 /// When [`contribution_allowed`] says yes, this reserves a tail of the sample budget
-/// for the viewer's own local lanes ([`viewer_share`]) and forks: one thread traces that
+/// for the viewer's own local lanes ([`planned_viewer_share`]) and forks: one thread traces that
 /// tail locally ([`render_local_share`]) while THIS thread dispatches the
 /// `FinalImageRequest` for the server's own (smaller) share and uploads the local sum
 /// the moment it's ready (`run_final_image_request`'s own `LocalShare` polling). Either
-/// way the server tone-maps and returns one finished picture -- a declined/failed
-/// contribution guard, or the local share simply not finishing in time, only ever costs
+/// way the server tone-maps and returns one finished picture -- no share, a failed one,
+/// or the local share simply not finishing in time, only ever costs
 /// some fraction of the sample budget being rendered by the remote instead of the
 /// viewer, never the export itself.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the export's own identity (scene, pose, output params, the remote \
-              selection's compute-target/contribute-local choice, GPU backend, local \
-              compute choice, the carried hybrid-split estimate, cancel and progress) -- \
-              the v16 fork needs every one of `render_accumulation`'s own local-side \
-              inputs in addition to what this function already took"
-)]
+///
+/// A computer whose measured rate leaves it no share is measured again at growing intervals
+/// ([`measure_now`]), beside a request that reserves nothing.
 fn final_picture(
-    scene: &SceneSnapshot,
-    pose: (f32, f32),
-    params: ExportParams,
+    setup: RenderSetup<'_>,
     color_space: ColorSpace,
-    compute_target: ComputeTarget,
-    contribute_local: bool,
-    worker: &WorkerSettings,
-    gpu: &GpuBackend,
-    local_compute: LocalComputeTarget,
-    hybrid_frac: &mut Option<f64>,
+    (remote, worker, stamp): (&RemoteSelection, &WorkerSettings, &FinalPictureStamp),
+    kept: &mut ShareCarry<'_>,
     cancel: &AtomicBool,
     report_progress: &mut impl FnMut(ExportProgress),
 ) -> remote::FinalPictureOutcome {
+    let RenderSetup {
+        scene,
+        pose,
+        params,
+        ..
+    } = setup;
     let (cam_yaw, cam_pitch) = pose;
     let ExportParams {
         width,
@@ -341,118 +342,183 @@ fn final_picture(
     let state = remote::scene_state_from_snapshot(scene, width, height, cam_yaw, cam_pitch);
     let pixels = width.saturating_mul(height);
 
-    let viewer = if contribution_allowed(
-        scene,
-        pose,
-        width,
-        height,
-        &state,
-        compute_target,
-        contribute_local,
-    ) {
-        let (local_rate, remote_rate) = split_rates(worker, pixels);
-        viewer_share(samples_per_pixel, local_rate, remote_rate)
+    let allowed = contribution_allowed(remote.compute_target, remote.contribute_local);
+    let viewer = if allowed {
+        planned_viewer_share(stamp, pixels, samples_per_pixel)
     } else {
         0
     };
+    let fork = if viewer > 0 {
+        *kept.without_share = 0;
+        Some(Fork::share(samples_per_pixel, viewer))
+    } else {
+        let wanted = wants_measuring(stamp, pixels, samples_per_pixel);
+        measure_now(allowed, wanted, kept.without_share)
+            .then(|| Fork::measurement(samples_per_pixel))
+    };
 
-    if viewer == 0 {
-        return run_final_image_request(
-            worker,
-            state,
-            samples_per_pixel,
+    let Some(fork) = fork else {
+        let outcome = picture_of_the_coordinator(
+            (worker, state),
+            remote.compute_target,
             color_space,
+            samples_per_pixel,
             cancel,
-            None,
-            |remote_done, local_done, preview| {
-                report_combined_progress(
-                    report_progress,
-                    remote_done,
-                    local_done,
-                    samples_per_pixel,
-                    preview,
-                );
-            },
+            report_progress,
         );
-    }
+        if picture_lost_light(false, &outcome) {
+            report_progress(ExportProgress::LostLight);
+        }
+        return outcome;
+    };
 
     let outcome = final_picture_with_local_share(
-        scene,
-        pose,
-        params,
+        setup,
         color_space,
-        worker,
-        state,
-        gpu,
-        local_compute,
-        hybrid_frac,
-        viewer,
-        pixels,
+        ViewerFork {
+            worker,
+            stamp,
+            state,
+            fork,
+        },
+        kept,
         cancel,
         report_progress,
     );
     if let remote::FinalPictureOutcome::Completed {
         reclaimed_samples, ..
     } = &outcome
-        && *reclaimed_samples > 0
+        && let Some(note) = reclaimed_note(*reclaimed_samples, viewer)
     {
-        report_note(
-            report_progress,
-            samples_per_pixel,
-            format!(
-                "The coordinator rendered {reclaimed_samples} of this machine's {viewer} \
-                 samples itself (the local share was not ready in time)."
-            ),
-        );
+        report_note(report_progress, note);
     }
     outcome
 }
 
-/// Whether the viewer may contribute its own local samples to this final-picture export
-/// (v16) -- every failure just means `viewer_share` is never even asked for and
-/// `viewer_samples` stays `0`, falling back to today's pure remote-tone-mapped picture;
-/// nothing here is fatal to the export.
-///
-/// - (a) `contribute_local` must be on, and `compute_target` must be `Both` --
-///   `RemoteOnly` has no local lane to contribute from at all.
-/// - (b) The local tracer's `SceneState` and the one actually sent to the remote must be
-///   the EXACT same bytes -- comparing the wire-encoded form is simpler, and stays
-///   correct automatically if `SceneState` ever grows a field, than comparing every
-///   field by hand.
-/// - (c) HDR: the local tracer must be able to render this environment at all
-///   (`remote_can_render`, the same guard `render_image_rgba` already applies), AND the
-///   request's own `environment` must be the exact map the local tracer would resolve
-///   for this scene -- otherwise a stale/different local map would light the
-///   viewer-rendered tail differently from a server rendering the request's own.
-/// - (d) Material resolution is NOT checked here: a `&SceneSnapshot` exists only after
-///   `SceneSnapshot::capture` returned `Ok`, which already refuses an unresolved
-///   material (see that function's own doc comment) -- every `SceneSnapshot` this
-///   function ever sees already satisfies it, by construction.
-fn contribution_allowed(
-    scene: &SceneSnapshot,
-    (cam_yaw, cam_pitch): (f32, f32),
-    width: u32,
-    height: u32,
-    state: &SceneState,
+/// The picture without a share of this computer. With Remote Only nothing else can render it,
+/// so a failed request is sent again; else Full Data takes the picture over after one.
+fn picture_of_the_coordinator(
+    (worker, state): (&WorkerSettings, SceneState),
     compute_target: ComputeTarget,
-    contribute_local: bool,
-) -> bool {
-    if !contribute_local || !matches!(compute_target, ComputeTarget::Both) {
+    color_space: ColorSpace,
+    samples: u32,
+    cancel: &AtomicBool,
+    report_progress: &mut impl FnMut(ExportProgress),
+) -> remote::FinalPictureOutcome {
+    let report = RefCell::new(report_progress);
+    let request = |state: SceneState| {
+        run_final_image_request(
+            worker,
+            state,
+            samples,
+            color_space,
+            cancel,
+            None,
+            |remote_done, local_done, preview| {
+                report_combined_progress(
+                    &mut **report.borrow_mut(),
+                    remote_done,
+                    local_done,
+                    samples,
+                    preview,
+                );
+            },
+        )
+    };
+    if !matches!(compute_target, ComputeTarget::RemoteOnly) {
+        return request(state);
+    }
+    remote::picture_with_retries(
+        || request(state.clone()),
+        |note| {
+            // The next request starts the picture again from nothing.
+            let report_progress = &mut **report.borrow_mut();
+            report_progress(restarted(samples));
+            report_note(report_progress, note);
+        },
+        |total| remote::cancellable_pause(cancel, total),
+    )
+}
+
+/// The progress of a picture that starts again from nothing.
+const fn restarted(samples_total: u32) -> ExportProgress {
+    ExportProgress::Tracing(TracingTick {
+        fraction: 0.0,
+        samples_done: 0,
+        samples_total,
+        preview: None,
+    })
+}
+
+/// What the cutter reads when the coordinator rendered a part of the reserved samples itself.
+/// The count comes from another computer, so it never exceeds what was reserved.
+fn reclaimed_note(reclaimed: u32, viewer: u32) -> Option<String> {
+    let taken = reclaimed.min(viewer);
+    (taken > 0).then(|| {
+        format!(
+            "The coordinator rendered {taken} of the {viewer} samples reserved for this \
+             computer itself."
+        )
+    })
+}
+
+/// Whether this computer renders a share of a final picture ([`ComputeTarget::local_part`]). A map
+/// the coordinator cannot get and an unresolved material never come this far.
+const fn contribution_allowed(compute_target: ComputeTarget, contribute_local: bool) -> bool {
+    matches!(
+        compute_target.local_part(ExportTransfer::FinalPicture, contribute_local),
+        LocalPart::Share
+    )
+}
+
+/// Whether this picture measures a computer without a share: the 1st, 2nd, 4th, 8th .. one in a
+/// row.
+const fn measure_now(allowed: bool, wanted: bool, without: &mut u32) -> bool {
+    if !(allowed && wanted) {
         return false;
     }
-    let local_state = remote::scene_state_from_snapshot(scene, width, height, cam_yaw, cam_pitch);
-    let mut local_bytes = Vec::new();
-    let mut remote_bytes = Vec::new();
-    if pleochroma_net::messages::write_message(&mut local_bytes, &local_state).is_err()
-        || pleochroma_net::messages::write_message(&mut remote_bytes, state).is_err()
-        || local_bytes != remote_bytes
-    {
-        return false;
+    *without = without.saturating_add(1);
+    without.is_power_of_two()
+}
+
+/// What this computer does beside a forked request.
+#[derive(Clone, Copy)]
+struct Fork {
+    /// The samples per pixel the request leaves to this computer; `0` for a measurement.
+    reserved: u32,
+    /// The first sample the local lanes trace.
+    first: u32,
+    /// How many samples they trace.
+    count: u32,
+}
+
+impl Fork {
+    /// The reserved tail of `viewer` samples.
+    const fn share(samples: u32, viewer: u32) -> Self {
+        Self {
+            reserved: viewer,
+            first: samples - viewer,
+            count: viewer,
+        }
     }
-    if remote_can_render(scene.env_map.as_ref(), true).is_err() {
-        return false;
+
+    /// A few samples that nobody waits for and that go nowhere.
+    fn measurement(samples: u32) -> Self {
+        Self {
+            reserved: 0,
+            first: 0,
+            count: MEASURED_SAMPLES.min(samples),
+        }
     }
-    state.environment == hdr_asset::scene_environment(scene.env_map.as_ref())
+}
+
+/// What the forked request adds to the render's own setup: the remote worker, the scene state
+/// already built for it (so it is not rebuilt), and what the local lanes do beside it.
+struct ViewerFork<'a> {
+    worker: &'a WorkerSettings,
+    stamp: &'a FinalPictureStamp,
+    state: SceneState,
+    fork: Fork,
 }
 
 /// The viewer's own contribution forks the request: its local lanes trace the reserved tail
@@ -460,94 +526,105 @@ fn contribution_allowed(
 /// dispatches the `FinalImageRequest` for the server's own share, uploading the local
 /// sum the moment it's ready. Also records this attempt's measured local/remote rates
 /// ([`record_split_rates`]) so the NEXT final-picture export against the same remote
-/// starts [`viewer_share`] from a real split instead of the default guess.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "forwards `final_picture`'s own arguments, plus the already-built `state` \
-              (so it isn't rebuilt), `viewer`'s share and the export's pixel count -- \
-              splitting further would only move field access into yet another struct"
-)]
+/// starts [`planned_viewer_share`] from a real split instead of the default guess.
+///
+/// A measurement ([`Fork::measurement`]) goes the same way, but its request reserves nothing
+/// and the sum is dropped.
 fn final_picture_with_local_share(
-    scene: &SceneSnapshot,
-    pose: (f32, f32),
-    params: ExportParams,
+    setup: RenderSetup<'_>,
     color_space: ColorSpace,
-    worker: &WorkerSettings,
-    state: SceneState,
-    gpu: &GpuBackend,
-    local_compute: LocalComputeTarget,
-    hybrid_frac: &mut Option<f64>,
-    viewer: u32,
-    pixels: u32,
+    fork: ViewerFork<'_>,
+    kept: &mut ShareCarry<'_>,
     cancel: &AtomicBool,
     report_progress: &mut impl FnMut(ExportProgress),
 ) -> remote::FinalPictureOutcome {
-    let samples_per_pixel = params.samples_per_pixel;
-    let first = samples_per_pixel - viewer;
-    let stop = AtomicBool::new(false);
-    let done = AtomicU32::new(0);
-    let (tx, rx) = mpsc::channel();
-    let start = Instant::now();
-    let mut frac = *hybrid_frac;
-    // Set the instant `remote_done` (the SERVER's own progress) first reaches `first`
-    // -- the server's whole share is finished -- timed from `start`; `None` if that
-    // point is never observed (the export ends before/without a fresh `PROGRESS` at
-    // or past it).
-    let mut remote_rate: Option<f64> = None;
-
-    let outcome = thread::scope(|s| {
-        s.spawn(|| {
-            if let Some(sum) = render_local_share(
-                scene,
-                pose,
-                params,
+    let ViewerFork {
+        worker,
+        stamp,
+        state,
+        fork:
+            Fork {
+                reserved,
                 first,
-                viewer,
-                gpu,
-                local_compute,
-                &mut frac,
-                &stop,
-                &done,
-            ) {
-                let _ = tx.send((sum, start.elapsed()));
-            }
-        });
-        let local_share = LocalShare {
-            samples: viewer,
-            done: &done,
-            result: rx,
-            stop: &stop,
-        };
-        let outcome = run_final_image_request(
-            worker,
-            state,
-            samples_per_pixel,
-            color_space,
-            cancel,
-            Some(&local_share),
-            |remote_done, local_done, preview| {
-                if remote_rate.is_none() && remote_done >= first {
-                    remote_rate = Some(f64::from(first) / start.elapsed().as_secs_f64().max(1e-9));
-                }
-                report_combined_progress(
-                    report_progress,
-                    remote_done,
-                    local_done,
-                    samples_per_pixel,
-                    preview,
-                );
+                count,
             },
-        );
-        stop.store(true, Ordering::Relaxed);
-        outcome
-    });
-
-    *hybrid_frac = frac;
-    let local_done = done.load(Ordering::Relaxed);
-    let local_rate =
-        (local_done > 0).then(|| f64::from(local_done) / start.elapsed().as_secs_f64().max(1e-9));
-    record_split_rates(worker, pixels, local_rate, remote_rate);
-
+    } = fork;
+    let params = setup.params;
+    let pixels = params.width.saturating_mul(params.height);
+    let samples_per_pixel = params.samples_per_pixel;
+    // The samples the coordinator traces itself.
+    let remote_samples = samples_per_pixel - reserved;
+    let stop = CancelOnDrop::new();
+    let flag = stop.shared();
+    let done = AtomicU32::new(0);
+    let start = Instant::now();
+    let mut share_lost = false;
+    let (outcome, failure) = run_contribution(
+        stamp,
+        (pixels, reserved, samples_per_pixel),
+        &done,
+        stop,
+        || render_local_share(setup, first, count, kept, &flag, &done, &mut share_lost),
+        |result| {
+            let local_share = LocalShare {
+                samples: reserved,
+                done: &done,
+                result,
+                stop: &flag,
+            };
+            let mut remote_rate: Option<f64> = None;
+            let outcome = run_final_image_request(
+                worker,
+                state,
+                samples_per_pixel,
+                color_space,
+                cancel,
+                (reserved > 0).then_some(&local_share),
+                |remote_done, local_done, preview| {
+                    if remote_rate.is_none() {
+                        remote_rate = coordinator_rate(
+                            remote_done,
+                            remote_samples,
+                            samples_per_pixel,
+                            start.elapsed(),
+                        );
+                    }
+                    report_combined_progress(
+                        report_progress,
+                        remote_done,
+                        local_done,
+                        samples_per_pixel,
+                        preview,
+                    );
+                },
+            );
+            if let remote::FinalPictureOutcome::Completed {
+                reclaimed_samples, ..
+            } = &outcome
+            {
+                remote_rate = coordinator_rate_after(
+                    remote_rate,
+                    split_rates(stamp, pixels).1,
+                    remote_samples
+                        .saturating_add(*reclaimed_samples)
+                        .min(samples_per_pixel),
+                    start.elapsed(),
+                );
+            }
+            (outcome, remote_rate)
+        },
+        Instant::now,
+    );
+    // What a measurement traced is in no picture, and no share was promised for it.
+    if picture_lost_light(share_lost && reserved > 0, &outcome) {
+        report_progress(ExportProgress::LostLight);
+    }
+    if reserved > 0
+        && let Some(note) = share_failure_note(failure.as_deref(), &outcome)
+    {
+        tracing::warn!("{note}");
+        report_note(report_progress, note);
+    }
     outcome
 }
 
@@ -555,8 +632,9 @@ fn final_picture_with_local_share(
 /// share's running total into ONE progress tick. `min` covers the very end of a request
 /// with a local share in play: the coordinator's own `PROGRESS` only includes the folded-in
 /// contribution once it has actually merged, so the raw sum can transiently exceed
-/// `samples` right at completion. Reduces to `remote_done` alone (already `<= samples`)
-/// whenever there is no local share (`local_done` is always `0` then).
+/// `samples` right at completion. Reduces to `remote_done` alone whenever there is no local
+/// share (`local_done` is always `0` then). `remote_done` comes from another computer and is
+/// therefore limited here.
 fn report_combined_progress(
     report_progress: &mut impl FnMut(ExportProgress),
     remote_done: u32,
@@ -564,110 +642,22 @@ fn report_combined_progress(
     samples: u32,
     preview: Option<SharedPixelBuffer<Rgba8Pixel>>,
 ) {
-    let done = (remote_done + local_done).min(samples);
-    report_progress(ExportProgress {
+    let done = remote_done
+        .min(samples)
+        .saturating_add(local_done)
+        .min(samples);
+    report_progress(ExportProgress::Tracing(TracingTick {
         fraction: done as f32 / samples.max(1) as f32,
         samples_done: done,
         samples_total: samples,
         preview,
-        note: None,
-        #[cfg(feature = "beam")]
-        beam: None,
-    });
+    }));
 }
 
 /// Surfaces a one-off transfer note through the ordinary progress channel.
-fn report_note(report_progress: &mut impl FnMut(ExportProgress), total: u32, note: String) {
-    report_progress(ExportProgress {
-        fraction: 0.0,
-        samples_done: 0,
-        samples_total: total,
-        preview: None,
-        note: Some(note),
-        #[cfg(feature = "beam")]
-        beam: None,
-    });
+fn report_note(report_progress: &mut impl FnMut(ExportProgress), note: String) {
+    report_progress(ExportProgress::Note(note));
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bridge::render_thread::RenderContext;
-    use std::sync::Mutex;
-
-    fn scene() -> SceneSnapshot {
-        SceneSnapshot::capture(&Mutex::new(RenderContext::default())).expect("Diamond resolves")
-    }
-
-    /// A Remote Only render and a switched-off toggle are both refused, and so is a request whose
-    /// `environment` differs from the one the local tracer resolves for this scene (a stale or
-    /// foreign HDR content hash). A viewer-rendered tail lit by the wrong map would corrupt the
-    /// picture. Only a matching, HDR-free `Both` render with the toggle on is allowed.
-    #[test]
-    fn contribution_guard_refuses_remote_only_toggle_off_and_mismatched_hdr_hash() {
-        let scene = scene();
-        let (width, height) = (8, 6);
-        let pose = (0.3_f32, 0.2_f32);
-        let state = remote::scene_state_from_snapshot(&scene, width, height, pose.0, pose.1);
-
-        assert!(
-            !contribution_allowed(
-                &scene,
-                pose,
-                width,
-                height,
-                &state,
-                ComputeTarget::RemoteOnly,
-                true
-            ),
-            "RemoteOnly has no local lane to contribute from"
-        );
-        assert!(
-            !contribution_allowed(
-                &scene,
-                pose,
-                width,
-                height,
-                &state,
-                ComputeTarget::Both,
-                false
-            ),
-            "the settings toggle being off must refuse"
-        );
-        assert!(
-            contribution_allowed(
-                &scene,
-                pose,
-                width,
-                height,
-                &state,
-                ComputeTarget::Both,
-                true
-            ),
-            "Both + the toggle on + a matching, HDR-free scene must be allowed"
-        );
-
-        let mismatched_hdr = SceneState {
-            environment: pleochroma_net::scene::SceneEnvironment::Hdr(
-                pleochroma_net::scene::HdrEnvironment {
-                    content_hash: [7; 32],
-                    width: 4,
-                    height: 2,
-                },
-            ),
-            ..state
-        };
-        assert!(
-            !contribution_allowed(
-                &scene,
-                pose,
-                width,
-                height,
-                &mismatched_hdr,
-                ComputeTarget::Both,
-                true
-            ),
-            "a request environment the local tracer does not itself resolve to must refuse"
-        );
-    }
-}
+mod tests;

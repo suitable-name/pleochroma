@@ -1,22 +1,20 @@
 //! Viewport tests: the raster pipeline on a template design, picking, and the gestures
 //! end to end (tap, orbit, pinch, handle drag, slice).
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use pleochroma_cut_core::{FreshDesignSpec, MaterialSelection, PreformSpec};
-use pleochroma_editor::{
-    EditorSession,
-    manipulate::{DiscardReason, text},
-};
+use pleochroma_editor::EditorSession;
+use pleochroma_solid::preview::{ViewMode as PipelineMode, view::SOLID_MIN_ASPECT};
 
 use super::{
-    Env, JobInputs, Outcome, Pinch, Pointer, ViewMode, ViewportState,
+    Env, JobInputs, Outcome, Pointer, ViewMode, ViewportState,
     frame::{self, FrameKind, RasterWorker},
     gesture::Button,
-    pinch_distance,
 };
 
-const VIEW: (f32, f32) = (320.0, 200.0);
+/// The view size every rig starts with (the gesture and slice tests in the sibling files use it).
+pub(super) const VIEW: (f32, f32) = (320.0, 200.0);
 
 fn template_session(index: i32) -> EditorSession {
     EditorSession::from_template(
@@ -32,15 +30,15 @@ fn template_session(index: i32) -> EditorSession {
 }
 
 /// A viewport, a session and a selection, the way the app holds them.
-struct Rig {
-    viewport: ViewportState,
-    session: EditorSession,
-    selected: Option<usize>,
+pub(super) struct Rig {
+    pub(super) viewport: ViewportState,
+    pub(super) session: EditorSession,
+    pub(super) selected: Option<usize>,
     now: Duration,
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut viewport = ViewportState::default();
         viewport.set_view(VIEW.0, VIEW.1, 1.0, false);
         Self {
@@ -51,7 +49,7 @@ impl Rig {
         }
     }
 
-    fn inputs(&self) -> JobInputs {
+    pub(super) fn inputs(&self) -> JobInputs {
         JobInputs {
             design: Arc::new(self.session.design.clone()),
             generation: self.session.current_generation(),
@@ -63,14 +61,14 @@ impl Rig {
     }
 
     /// Plans and draws the current state on a fresh worker and lands the frame.
-    fn render(&mut self) {
+    pub(super) fn render(&mut self) {
         let job = self.viewport.job(1, self.inputs());
         let frame = frame::render(&job).expect("a frame");
         assert_eq!(frame.kind, FrameKind::Image);
         self.viewport.land(frame);
     }
 
-    fn step(
+    pub(super) fn step(
         &mut self,
         action: impl FnOnce(&mut ViewportState, &mut Env<'_>) -> Outcome,
     ) -> Outcome {
@@ -82,15 +80,15 @@ impl Rig {
         action(&mut self.viewport, &mut env)
     }
 
-    fn advance(&mut self, millis: u64) {
+    pub(super) fn advance(&mut self, millis: u64) {
         self.now += Duration::from_millis(millis);
     }
 
-    fn pointer(&mut self, event: Pointer) -> Outcome {
+    pub(super) fn pointer(&mut self, event: Pointer) -> Outcome {
         self.step(|viewport, env| viewport.pointer(event, env))
     }
 
-    fn tap(&mut self, x: f32, y: f32) -> Outcome {
+    pub(super) fn tap(&mut self, x: f32, y: f32) -> Outcome {
         self.pointer(Pointer::Down {
             finger: 1,
             button: Button::Left,
@@ -102,7 +100,7 @@ impl Rig {
     }
 
     /// The index of a tier on the crown with a free angle.
-    fn crown_tier(&self) -> usize {
+    pub(super) fn crown_tier(&self) -> usize {
         self.session
             .design
             .tiers
@@ -112,6 +110,64 @@ impl Rig {
     }
 }
 
+/// The height of the caption ink of a 800 x 800 three-panel Diagram picture drawn for display
+/// scale factor `scale`: the rows of non-background pixels below the panels.
+fn caption_ink_height(scale: f32) -> u32 {
+    let rig = Rig::new();
+    rig.viewport.note_scale_factor(scale);
+    let mut job = rig.viewport.job(1, rig.inputs());
+    assert!(
+        (job.display_scale - scale).abs() < 1e-6,
+        "the job carries the display scale"
+    );
+    job.mode = ViewMode::Diagram;
+    job.enlarged_panel = -1;
+    job.size = (800, 800);
+    let frame = frame::render(&job).expect("a frame");
+    assert_eq!(frame.size, (800, 800));
+    let at = |x: u32, y: u32| {
+        let i = (y as usize * 800 + x as usize) * 4;
+        [frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]]
+    };
+    let background = at(0, 799);
+    // Only the crown caption's own rectangle (the layout's, one source with the drawing pass)
+    // counts: the panel pictures are out of the measure, whatever the scale does to them.
+    let crown = frame
+        .diagram
+        .as_ref()
+        .expect("the diagram's layout")
+        .layout
+        .panels
+        .iter()
+        .find(|panel| panel.kind == pleochroma_solid::diagram2d::PanelKind::Crown)
+        .expect("a crown panel");
+    let (left, top, right, bottom) = crown.caption;
+    let (left, top) = (left.max(0).cast_unsigned(), top.max(0).cast_unsigned());
+    let (right, bottom) = (
+        right.min(799).cast_unsigned(),
+        bottom.min(799).cast_unsigned(),
+    );
+    let rows: Vec<u32> = (top..=bottom)
+        .filter(|&y| (left..=right).any(|x| at(x, y) != background))
+        .collect();
+    assert!(!rows.is_empty(), "the captions are drawn at scale {scale}");
+    rows.last().copied().unwrap_or(0) - rows.first().copied().unwrap_or(0) + 1
+}
+
+/// The text of the mobile picture follows the display scale factor of the job: at 2.0 the
+/// capitals of the panel captions are twice as high as at 1.0 (within the anti-aliased edge).
+///
+/// Fails when the job drops the scale (the picture is drawn at 1.0 on every density).
+#[test]
+fn a_job_at_scale_2_draws_its_captions_twice_as_high() {
+    let (one, two) = (caption_ink_height(1.0), caption_ink_height(2.0));
+    assert!(one >= 7, "the capitals are never under 7 px: {one}");
+    assert!(
+        two.abs_diff(2 * one) <= 2,
+        "scale 2.0 gave {two} rows, scale 1.0 gave {one}"
+    );
+}
+
 #[test]
 fn the_raster_size_follows_view_mode_and_caps() {
     let solid = frame::raster_size(ViewMode::Solid, false, (320.0, 200.0), 1.0, 1280);
@@ -119,7 +175,7 @@ fn the_raster_size_follows_view_mode_and_caps() {
     // A tall phone view is letterboxed to the minimum aspect.
     let tall = frame::raster_size(ViewMode::Solid, false, (400.0, 400.0), 1.0, 1280);
     assert_eq!(tall.0, 400);
-    assert!(tall.1 < tall.0 && tall.0 as f32 / tall.1 as f32 >= frame::SOLID_MIN_ASPECT - 0.02);
+    assert!(tall.1 < tall.0 && tall.0 as f32 / tall.1 as f32 >= SOLID_MIN_ASPECT - 0.02);
     // Density is honored up to 3x and the long edge is capped.
     let dense = frame::raster_size(ViewMode::Solid, false, (800.0, 500.0), 3.0, 1280);
     assert!(dense.0.max(dense.1) <= 1280);
@@ -154,7 +210,7 @@ fn a_template_renders_a_frame_of_the_requested_size() {
         .pick
         .as_ref()
         .expect("a solid frame has a pick buffer");
-    assert_eq!((pick.width, pick.height), (320, 200));
+    assert_eq!((pick.width(), pick.height()), (320, 200));
     assert!(frame.masts.is_some());
     rig.viewport.land(frame);
     assert!(
@@ -247,6 +303,55 @@ fn a_second_job_on_the_same_worker_only_reprojects() {
     assert_eq!(frames.len(), 2);
 }
 
+/// The inputs of the rig's design after one edit of the crown tier's angle.
+fn edited_inputs(rig: &Rig) -> JobInputs {
+    let mut inputs = rig.inputs();
+    let mut design = (*inputs.design).clone();
+    design.tiers[rig.crown_tier()].angle_deg += 1.0;
+    inputs.solved = design.solve().ok();
+    inputs.design = Arc::new(design);
+    inputs.generation += 1;
+    inputs
+}
+
+/// One edit is one plan and one frame: there is no follow-up pass behind a frame that is
+/// held over, and a later orbit keeps the status and the held-over flag of the plan.
+#[test]
+fn an_edit_costs_one_frame_and_an_orbit_keeps_its_status() {
+    let mut rig = Rig::new();
+    let mut worker = RasterWorker::new();
+    let mut frames = Vec::new();
+    worker.run(&rig.viewport.job(1, rig.inputs()), &|| true, &mut |f| {
+        frames.push(f);
+    });
+    assert_eq!(frames.len(), 1);
+
+    worker.run(
+        &rig.viewport.job(2, edited_inputs(&rig)),
+        &|| true,
+        &mut |f| {
+            frames.push(f);
+        },
+    );
+    assert_eq!(frames.len(), 2, "one edit, one frame: no second pass");
+    let planned = frames.pop().expect("the edit's frame");
+
+    rig.viewport.orbit(40.0, 10.0);
+    worker.run(
+        &rig.viewport.job(3, edited_inputs(&rig)),
+        &|| true,
+        &mut |f| {
+            frames.push(f);
+        },
+    );
+    let orbit = frames.pop().expect("the orbit's frame");
+    assert_eq!(
+        orbit.status, planned.status,
+        "the status stays through an orbit"
+    );
+    assert_eq!(orbit.held_over, planned.held_over);
+}
+
 #[test]
 fn a_superseded_job_is_skipped() {
     let rig = Rig::new();
@@ -276,171 +381,170 @@ fn the_diagram_view_renders_a_wide_picture_and_picks() {
     assert!(found, "the diagram has facets to pick");
 }
 
-#[test]
-fn tapping_a_facet_selects_its_tier_and_tapping_nothing_clears_it() {
-    let mut rig = Rig::new();
-    rig.viewport.set_standard_view(1);
-    rig.render();
-    let out = rig.tap(VIEW.0 / 2.0, VIEW.1 / 2.0);
-    let Some(Some(tier)) = out.select else {
-        panic!("the tap selects a tier: {out:?}");
-    };
-    assert_eq!(rig.selected, Some(tier));
-    assert!(out.refresh && out.redraw);
-    // The corner of the picture is background.
-    rig.advance(800);
-    let out = rig.tap(2.0, 2.0);
-    assert_eq!(out.select, Some(None));
-    assert_eq!(rig.selected, None);
+/// Runs one Diagram job of `rig` on `worker` and returns the single frame it emits.
+fn diagram_frame(rig: &Rig, worker: &mut RasterWorker, token: u64) -> frame::RasterFrame {
+    let job = rig.viewport.job(token, rig.inputs());
+    let mut frames = Vec::new();
+    worker.run(&job, &|| true, &mut |frame| frames.push(frame));
+    assert_eq!(frames.len(), 1, "one frame per changed job");
+    frames.remove(0)
 }
 
-#[test]
-fn a_tap_clears_the_multi_selection() {
-    let mut rig = Rig::new();
-    rig.session.multi_selected = BTreeSet::from([0, 1]);
-    rig.viewport.set_standard_view(1);
-    rig.render();
-    rig.tap(VIEW.0 / 2.0, VIEW.1 / 2.0);
-    assert!(rig.session.multi_selected.is_empty());
+/// A font source whose fonts never open (a damaged font file).
+fn damaged_fonts() -> Result<pleochroma_solid::text::Typesetter, pleochroma_solid::text::TextError>
+{
+    Err(pleochroma_solid::text::TextError::Font(
+        "the font file is damaged".to_string(),
+    ))
 }
 
+/// A Diagram picture whose fonts do not open
+/// says so on the viewport's status line, with the reason.
+///
+/// Fails when the worker does not carry the font source into its pipeline, or the viewport drops
+/// the frame's text sentence.
 #[test]
-fn a_double_tap_resets_the_camera() {
-    let mut rig = Rig::new();
-    rig.render();
-    rig.viewport.orbit(120.0, 40.0);
-    assert_ne!(rig.viewport.camera, super::RESET_POSE);
-    rig.tap(100.0, 100.0);
-    rig.advance(100);
-    rig.tap(101.0, 100.0);
-    assert_eq!(rig.viewport.camera, super::RESET_POSE);
-}
-
-#[test]
-fn a_one_finger_drag_orbits_without_selecting() {
-    let mut rig = Rig::new();
-    rig.render();
-    let before = rig.viewport.camera;
-    rig.pointer(Pointer::Down {
-        finger: 1,
-        button: Button::Left,
-        x: 100.0,
-        y: 100.0,
-    });
-    rig.advance(20);
-    let moved = rig.pointer(Pointer::Move { x: 140.0, y: 110.0 });
-    assert!(moved.redraw);
-    rig.advance(20);
-    let up = rig.pointer(Pointer::Up {
-        finger: 1,
-        x: 140.0,
-        y: 110.0,
-    });
-    assert_eq!(up.select, None);
-    assert_ne!(rig.viewport.camera.yaw, before.yaw);
-    assert!(rig.viewport.camera.pitch > before.pitch);
-}
-
-#[test]
-fn a_pinch_changes_the_distance_within_bounds() {
-    let mut rig = Rig::new();
-    rig.render();
-    let before = rig.viewport.camera.distance;
-    rig.step(|vp, env| vp.pinch(Pinch::Begin { x: 160.0, y: 100.0 }, env));
-    rig.step(|vp, env| {
-        vp.pinch(
-            Pinch::Update {
-                scale: 1.25,
-                x: 160.0,
-                y: 100.0,
-            },
-            env,
-        )
-    });
-    rig.step(|vp, env| vp.pinch(Pinch::End, env));
-    assert!(
-        rig.viewport.camera.distance < before,
-        "pinching out moves closer"
-    );
-    // The distance never leaves the bounds of the solid.
-    let radius = rig.viewport.bounding_radius();
-    let (min, max) = pleochroma_solid::preview::camera::orbit_distance_bounds(radius);
-    assert_eq!(pinch_distance(before, 1000.0, radius), min);
-    assert_eq!(pinch_distance(before, 0.0001, radius), max);
-    assert_eq!(pinch_distance(before, f32::NAN, radius), before);
-}
-
-#[test]
-fn the_wheel_zooms_and_the_right_button_pans() {
-    let mut rig = Rig::new();
-    rig.render();
-    let before = rig.viewport.camera.distance;
-    rig.step(|vp, env| vp.wheel(120.0, 160.0, 100.0, env));
-    assert!(rig.viewport.camera.distance < before);
-    rig.pointer(Pointer::Down {
-        finger: 0,
-        button: Button::Right,
-        x: 150.0,
-        y: 100.0,
-    });
-    rig.pointer(Pointer::Move { x: 170.0, y: 100.0 });
-    assert!(rig.viewport.solid_view.pan_x > 0.0);
-}
-
-#[test]
-fn the_diagram_zooms_between_one_and_six() {
+fn a_font_that_does_not_open_shows_its_sentence_on_the_viewport_status() {
     let mut rig = Rig::new();
     rig.viewport.set_mode(ViewMode::Diagram);
-    rig.render();
-    rig.step(|vp, env| vp.wheel(400.0, 160.0, 100.0, env));
-    let zoomed = rig.viewport.diagram_view.zoom;
-    assert!(zoomed > 1.0 && zoomed <= 6.0);
-    for _ in 0..30 {
-        rig.step(|vp, env| vp.wheel(400.0, 160.0, 100.0, env));
+    let mut worker = RasterWorker::new();
+    worker.set_font_source(damaged_fonts);
+    let frame = diagram_frame(&rig, &mut worker, 1);
+    rig.viewport.land(frame);
+    assert!(
+        rig.viewport.status.contains("The labels cannot be drawn")
+            && rig.viewport.status.contains("the font file is damaged"),
+        "{:?}",
+        rig.viewport.status
+    );
+    let mut healthy = RasterWorker::new();
+    let frame = diagram_frame(&rig, &mut healthy, 2);
+    rig.viewport.land(frame);
+    assert!(
+        !rig.viewport.status.contains("labels cannot be drawn"),
+        "the built-in fonts open: {:?}",
+        rig.viewport.status
+    );
+}
+
+/// The replaced frame's diagram goes back to the worker, the diagram on screen never does,
+/// and the frame after that is drawn into the first one's buffers.
+#[test]
+fn a_replaced_diagram_goes_back_to_the_worker_and_the_held_one_keeps_answering() {
+    let mut rig = Rig::new();
+    rig.viewport.set_mode(ViewMode::Diagram);
+    let mut worker = RasterWorker::new();
+
+    let first = diagram_frame(&rig, &mut worker, 1);
+    let first_pick = first.diagram.as_ref().expect("a diagram").pick().as_ptr();
+    rig.viewport.land(first);
+    assert!(
+        rig.viewport.take_spent_diagram().is_none(),
+        "the diagram on screen is not spent"
+    );
+
+    rig.viewport.orbit(40.0, 10.0);
+    let second = diagram_frame(&rig, &mut worker, 2);
+    let second_pick = second.diagram.as_ref().expect("a diagram").pick().as_ptr();
+    assert_ne!(second_pick, first_pick, "the first is still held");
+    rig.viewport.land(second);
+
+    // The held frame still answers.
+    let held = rig.viewport.frame.as_ref().and_then(|f| f.diagram.as_ref());
+    let held = held.expect("the second frame is held");
+    assert_eq!(held.pick().as_ptr(), second_pick);
+    assert!(held.panel_at(10, 10).is_some());
+    assert!(
+        // The picture is raster-sized (wide), not the 320 x 200 view: scan all of it.
+        (0..held.height()).any(|y| (0..held.width()).any(|x| held.pick_at(x, y).is_some())),
+        "the held diagram has facets to pick"
+    );
+
+    let spent = rig
+        .viewport
+        .take_spent_diagram()
+        .expect("the first is spent");
+    assert_eq!(spent.pick().as_ptr(), first_pick);
+    assert!(rig.viewport.take_spent_diagram().is_none(), "taken once");
+    worker.recycle_diagram(spent);
+
+    rig.viewport.orbit(40.0, 10.0);
+    let third = diagram_frame(&rig, &mut worker, 3);
+    assert_eq!(
+        third.diagram.as_ref().expect("a diagram").pick().as_ptr(),
+        first_pick,
+        "the handed-back diagram's buffer was reused"
+    );
+}
+
+/// The replaced Solid frame's pick buffer goes back to the worker,
+/// the one on screen never does, and the frame after that fills the first one's allocation.
+///
+/// Fails while the viewport drops the replaced frame's pick buffer (every Solid frame then
+/// allocates a new one).
+#[test]
+fn a_replaced_solid_pick_buffer_goes_back_to_the_worker() {
+    let mut rig = Rig::new();
+    rig.viewport.set_mode(ViewMode::Solid);
+    let mut worker = RasterWorker::new();
+    let pick_of = |frame: &frame::RasterFrame| {
+        frame
+            .pick
+            .as_ref()
+            .expect("a solid pick buffer")
+            .pick()
+            .as_ptr()
+    };
+
+    let first = diagram_frame(&rig, &mut worker, 1);
+    let first_pick = pick_of(&first);
+    rig.viewport.land(first);
+    assert!(
+        rig.viewport.take_spent_pick().is_none(),
+        "the one on screen is not spent"
+    );
+
+    rig.viewport.orbit(40.0, 10.0);
+    let second = diagram_frame(&rig, &mut worker, 2);
+    assert_ne!(pick_of(&second), first_pick, "the first is still held");
+    rig.viewport.land(second);
+
+    let spent = rig.viewport.take_spent_pick().expect("the first is spent");
+    assert_eq!(spent.pick().as_ptr(), first_pick);
+    assert!(rig.viewport.take_spent_pick().is_none(), "taken once");
+    worker.recycle_pick(spent);
+
+    rig.viewport.orbit(40.0, 10.0);
+    let third = diagram_frame(&rig, &mut worker, 3);
+    assert_eq!(
+        pick_of(&third),
+        first_pick,
+        "the handed-back buffer was filled again"
+    );
+}
+
+/// The outbox is one slot: a second spent diagram before the first was taken replaces it.
+#[test]
+fn the_spent_diagram_slot_never_grows() {
+    let mut rig = Rig::new();
+    rig.viewport.set_mode(ViewMode::Diagram);
+    let mut worker = RasterWorker::new();
+    let mut picks = Vec::new();
+    for token in 1..=3 {
+        rig.viewport.orbit(20.0, 5.0);
+        let frame = diagram_frame(&rig, &mut worker, token);
+        picks.push(frame.diagram.as_ref().expect("a diagram").pick().as_ptr());
+        rig.viewport.land(frame);
     }
-    assert!((rig.viewport.diagram_view.zoom - 6.0).abs() < 1e-4);
-    // A double tap restores the unzoomed layout, with or without a panel under the finger.
-    rig.tap(5.0, 5.0);
-    rig.advance(100);
-    rig.tap(5.0, 5.0);
-    assert!((rig.viewport.diagram_view.zoom - 1.0).abs() < 1e-4);
-}
-
-#[test]
-fn a_long_press_opens_the_text_card_of_the_facet() {
-    let mut rig = Rig::new();
-    rig.viewport.set_standard_view(1);
-    rig.render();
-    rig.pointer(Pointer::Down {
-        finger: 1,
-        button: Button::Left,
-        x: VIEW.0 / 2.0,
-        y: VIEW.1 / 2.0,
-    });
-    rig.advance(500);
-    let out = rig.step(super::ViewportState::long_press_tick);
-    assert!(out.redraw);
-    let text = rig.viewport.info.clone().expect("a text card");
-    assert_ne!(text.len(), 0);
-    assert!(rig.viewport.close_info());
-    assert!(rig.viewport.info.is_none());
-}
-
-#[test]
-fn edge_presses_do_not_orbit_on_a_compact_window() {
-    let mut rig = Rig::new();
-    rig.viewport.set_view(VIEW.0, VIEW.1, 1.0, true);
-    rig.render();
-    let before = rig.viewport.camera;
-    rig.pointer(Pointer::Down {
-        finger: 1,
-        button: Button::Left,
-        x: 6.0,
-        y: 100.0,
-    });
-    rig.advance(20);
-    rig.pointer(Pointer::Move { x: 90.0, y: 100.0 });
-    assert_eq!(rig.viewport.camera, before);
+    let spent = rig.viewport.take_spent_diagram().expect("one is spent");
+    assert_eq!(
+        spent.pick().as_ptr(),
+        picks[1],
+        "the newer spent diagram won"
+    );
+    assert!(rig.viewport.take_spent_diagram().is_none());
+    let held = rig.viewport.frame.as_ref().and_then(|f| f.diagram.as_ref());
+    assert_eq!(held.expect("held").pick().as_ptr(), picks[2]);
 }
 
 fn key_of(rig: &Rig, solved: bool) -> super::FrameKey {
@@ -474,210 +578,6 @@ fn the_frame_key_tracks_what_the_picture_depends_on() {
 }
 
 #[test]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "test positions along a unit direction; unfused multiply-add is exact enough"
-)]
-fn dragging_the_angle_handle_edits_the_tier_as_one_undo_step() {
-    let mut rig = Rig::new();
-    let tier = rig.crown_tier();
-    rig.selected = Some(tier);
-    rig.render();
-    let overlay = rig.viewport.handle_overlay(rig.selected);
-    assert!(overlay.visible, "the selected crown tier carries handles");
-    let before = rig.session.design.tiers[tier].angle_deg;
-
-    let tip = overlay.angle;
-    let (dx, dy) = (tip.0 - overlay.anchor.0, tip.1 - overlay.anchor.1);
-    let length = dx.hypot(dy).max(1e-3);
-    let dir = (dx / length, dy / length);
-
-    rig.pointer(Pointer::Down {
-        finger: 1,
-        button: Button::Left,
-        x: tip.0,
-        y: tip.1,
-    });
-    assert!(rig.viewport.is_dragging(), "the press grabbed the handle");
-    let mut live = false;
-    for step in 1..=4 {
-        rig.advance(20);
-        let out = rig.pointer(Pointer::Move {
-            x: tip.0 + dir.0 * 8.0 * step as f32,
-            y: tip.1 + dir.1 * 8.0 * step as f32,
-        });
-        live |= out.live_edit;
-    }
-    assert!(live, "moves apply live edits");
-    rig.advance(20);
-    let end = rig.pointer(Pointer::Up {
-        finger: 1,
-        x: tip.0 + dir.0 * 32.0,
-        y: tip.1 + dir.1 * 32.0,
-    });
-    assert!(end.edited && end.refresh);
-    assert!(end.toast.is_some());
-    assert!(!rig.viewport.is_dragging());
-    let after = rig.session.design.tiers[tier].angle_deg;
-    assert!((after - before).abs() > 1e-6, "the angle changed");
-    // The whole gesture is one undo step.
-    rig.session
-        .undo()
-        .expect("undo works")
-        .expect("an edit to undo");
-    assert!((rig.session.design.tiers[tier].angle_deg - before).abs() < 1e-9);
-}
-
-#[test]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "test positions along a unit direction; unfused multiply-add is exact enough"
-)]
-fn cancelling_a_handle_drag_restores_the_design() {
-    let mut rig = Rig::new();
-    let tier = rig.crown_tier();
-    rig.selected = Some(tier);
-    rig.render();
-    let overlay = rig.viewport.handle_overlay(rig.selected);
-    let before = rig.session.design.tiers[tier].angle_deg;
-    let tip = overlay.angle;
-    rig.pointer(Pointer::Down {
-        finger: 1,
-        button: Button::Left,
-        x: tip.0,
-        y: tip.1,
-    });
-    rig.advance(20);
-    let (dx, dy) = (tip.0 - overlay.anchor.0, tip.1 - overlay.anchor.1);
-    let length = dx.hypot(dy).max(1e-3);
-    rig.pointer(Pointer::Move {
-        x: tip.0 + dx / length * 30.0,
-        y: tip.1 + dy / length * 30.0,
-    });
-    assert_ne!(rig.session.design.tiers[tier].angle_deg, before);
-    let out = rig.pointer(Pointer::Cancel);
-    assert!(out.edited);
-    assert!((rig.session.design.tiers[tier].angle_deg - before).abs() < 1e-9);
-}
-
-#[test]
-fn handles_are_hidden_for_other_tiers_and_when_switched_off() {
-    let mut rig = Rig::new();
-    let tier = rig.crown_tier();
-    rig.selected = Some(tier);
-    rig.render();
-    assert!(rig.viewport.handle_overlay(Some(tier)).visible);
-    assert!(!rig.viewport.handle_overlay(Some(tier + 1)).visible);
-    assert!(!rig.viewport.handle_overlay(None).visible);
-    rig.viewport.handles_on = false;
-    assert!(!rig.viewport.handle_overlay(Some(tier)).visible);
-}
-
-fn draw_line(rig: &mut Rig) -> Outcome {
-    rig.pointer(Pointer::Down {
-        finger: 1,
-        button: Button::Left,
-        x: 60.0,
-        y: 70.0,
-    });
-    rig.advance(20);
-    rig.pointer(Pointer::Move { x: 160.0, y: 85.0 });
-    rig.advance(20);
-    rig.pointer(Pointer::Up {
-        finger: 1,
-        x: 260.0,
-        y: 100.0,
-    })
-}
-
-#[test]
-fn a_slice_line_makes_a_provisional_tier_that_can_be_discarded() {
-    let mut rig = Rig::new();
-    rig.render();
-    rig.step(|vp, _| vp.set_slice_mode(true));
-    assert!(rig.viewport.slice.mode);
-    draw_line(&mut rig);
-    assert!(rig.viewport.slice.session.is_some(), "the line made a tier");
-    let tiers = rig.session.design.tiers.len();
-
-    // The provisional design is what the next job draws.
-    let job = rig.viewport.job(2, rig.inputs());
-    assert!(job.provisional);
-    assert_eq!(job.design.tiers.len(), tiers + 1);
-    let frame = frame::render(&job).expect("a provisional frame");
-    assert_eq!(frame.kind, FrameKind::Image);
-    assert!(frame.provisional);
-    rig.viewport.land(frame);
-
-    // Keep refuses a facet that does not touch the stone yet, or commits it as one edit.
-    let kept = rig.step(super::ViewportState::slice_keep);
-    if kept.edited {
-        assert_eq!(rig.session.design.tiers.len(), tiers + 1);
-        assert_eq!(rig.selected, Some(tiers));
-        assert!(!rig.viewport.slice.mode);
-        rig.session.undo().expect("undo works").expect("an edit");
-        assert_eq!(rig.session.design.tiers.len(), tiers);
-    } else {
-        assert_eq!(rig.session.design.tiers.len(), tiers);
-        assert_eq!(kept.toast.as_deref(), Some(text::SLICE_NO_DEPTH_HINT));
-        let dropped = rig.step(|vp, _| vp.slice_discard(DiscardReason::User));
-        assert!(rig.viewport.slice.session.is_none());
-        assert!(
-            dropped
-                .toast
-                .is_some_and(|toast| toast.starts_with("Discarded"))
-        );
-    }
-}
-
-#[test]
-fn leaving_slice_mode_and_edits_underneath_end_the_session() {
-    let mut rig = Rig::new();
-    rig.render();
-    rig.step(|vp, _| vp.set_slice_mode(true));
-    draw_line(&mut rig);
-    assert!(rig.viewport.slice.session.is_some());
-    let generation = rig.session.current_generation();
-
-    // Nothing moved: the session lives.
-    let same = rig.viewport.check_expiry(generation, rig.selected);
-    assert!(same.toast.is_none());
-    assert!(rig.viewport.slice.session.is_some());
-
-    // The design moved on.
-    let changed = rig.viewport.check_expiry(generation + 1, rig.selected);
-    assert_eq!(changed.toast.as_deref(), Some(text::SLICE_CHANGED_TOAST));
-    assert!(rig.viewport.slice.session.is_none());
-
-    // Leaving Slice mode drops a fresh session too.
-    draw_line(&mut rig);
-    assert!(rig.viewport.slice.session.is_some());
-    let left = rig.step(|vp, _| vp.set_slice_mode(false));
-    assert!(left.toast.is_some());
-    assert!(rig.viewport.slice.session.is_none());
-}
-
-#[test]
-fn a_too_short_slice_line_says_so() {
-    let mut rig = Rig::new();
-    rig.render();
-    rig.step(|vp, _| vp.set_slice_mode(true));
-    rig.pointer(Pointer::Down {
-        finger: 1,
-        button: Button::Left,
-        x: 100.0,
-        y: 100.0,
-    });
-    rig.pointer(Pointer::Up {
-        finger: 1,
-        x: 100.0,
-        y: 100.0,
-    });
-    assert!(rig.viewport.slice.session.is_none());
-    assert_eq!(rig.viewport.hint, text::SLICE_TOO_SHORT_HINT);
-}
-
-#[test]
 fn camera_pills_reset_the_pan() {
     let mut vp = ViewportState::default();
     vp.set_view(VIEW.0, VIEW.1, 1.0, false);
@@ -700,15 +600,15 @@ fn view_mode_indices_round_trip() {
         ViewMode::Solid
     );
     assert_eq!(ViewMode::from_index(7), ViewMode::Solid);
-    assert_eq!(ViewMode::Solid.code(), 0);
-    assert_eq!(ViewMode::Diagram.code(), 3);
+    assert_eq!(ViewMode::Solid.pipeline_mode(), PipelineMode::Solid);
+    assert_eq!(ViewMode::Diagram.pipeline_mode(), PipelineMode::Diagram);
     // The Render mode is the third segment and shares the Solid raster.
     assert_eq!(
         ViewMode::from_index(ViewMode::Render.index()),
         ViewMode::Render
     );
     assert_eq!(ViewMode::Render.index(), 2);
-    assert_eq!(ViewMode::Render.code(), 0);
+    assert_eq!(ViewMode::Render.pipeline_mode(), PipelineMode::Solid);
     assert_eq!(ViewMode::Render.raster_mode(), ViewMode::Solid);
     assert_eq!(ViewMode::Diagram.raster_mode(), ViewMode::Diagram);
     assert!(ViewMode::Render.is_render() && !ViewMode::Solid.is_render());

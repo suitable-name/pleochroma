@@ -1,18 +1,23 @@
 //! [`SheetDetails`]: the words a printed cutting sheet carries that the geometry does not --
-//! title, subtitle, author, date, shape, comments and the two optional ranges.
+//! title, subtitle, author, date, shape, comments and the optional RI range.
 //!
 //! Everything here is plain data. Nothing reads a clock or a file: the caller (the desktop,
 //! the command line) decides what the export date is and where the rest comes from.
 
 use crate::ri_range::{RiSource, RiStatement};
+use pleochroma_formats::asc::is_marker_header;
 use pleochroma_cut_core::{
     Design,
+    design::{CONCAVE_FOOTNOTE_MARKER, strip_generated_concave_footnotes},
     native::{DesignMetadata, RiRangeChoice},
+};
+use pleochroma_vault::local::{
+    SOURCE_ENTRY_FOOTNOTE_PREFIX, is_source_stamp_footnote, parse_source_entry_footnote,
 };
 
 /// What a cutting sheet prints besides the design's own geometry.
 ///
-/// An empty text field, an empty comment list and a `None` range are simply not printed;
+/// An empty text field, an empty comment list and a `None` RI range are simply not printed;
 /// nothing is invented to fill a gap. [`Self::from_design`] is the fallback every caller
 /// starts from, and [`Self::from_metadata`] layers a native file's own details over it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -34,8 +39,6 @@ pub struct SheetDetails {
     /// The "RI range" row prints it on two lines: the range, then the material and the design's
     /// own index, with "Pleochroma estimate" there when [`RiSource::Estimate`] stated it.
     pub ri_range: Option<RiStatement>,
-    /// The size range the design suits, in millimetres, small to large.
-    pub size_range_mm: Option<(f64, f64)>,
 }
 
 /// The text after a leading `by ` (any case) of `line`, trimmed; `None` for any other line or
@@ -50,20 +53,46 @@ fn author_of(line: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Filter a copy so printing leaves the original export records intact.
+fn sheet_comments(design: &Design) -> Vec<String> {
+    let mut comments = design.meta.footnotes.clone();
+    for line in &mut comments {
+        // Ignore padding after a marker, but compare unmarked legacy lines byte for byte.
+        let end = line.trim_end();
+        if end.ends_with(CONCAVE_FOOTNOTE_MARKER) {
+            line.truncate(end.len());
+        }
+    }
+    strip_generated_concave_footnotes(&mut comments, &design.concave_tiers);
+    comments.retain_mut(|line| {
+        let trimmed = line.trim();
+        if trimmed.len() != line.len() {
+            *line = trimmed.to_owned();
+        }
+        // The vault's replacement predicate checks prefixes alone. An entry-id label
+        // followed by prose is a comment, whereas catalogue and design IDs are opaque.
+        if line.starts_with(SOURCE_ENTRY_FOOTNOTE_PREFIX) {
+            return parse_source_entry_footnote(std::slice::from_ref(line)).is_none();
+        }
+        !line.is_empty() && !is_source_stamp_footnote(line)
+    });
+    comments
+}
+
 impl SheetDetails {
     /// The details a design carries on its own, from its `.asc` header and footnote lines.
     ///
-    /// The title is the first non-blank header line that is not a "by ..." line, the author is
-    /// the first header line starting with "by " (what follows it), and the comments are the
-    /// non-blank footnote lines. Subtitle, date, shape and both ranges stay empty: nothing is
-    /// invented.
+    /// The title is the first non-blank header line that is no marker and not a "by ..." line,
+    /// the author is the first header line starting with "by " (what follows it), and the
+    /// comments are the non-blank footnotes in order, trimmed and without source stamps or
+    /// generated concave records. Subtitle, date, shape and the RI range stay empty.
     #[must_use]
     pub fn from_design(design: &Design) -> Self {
         let headers = &design.meta.headers;
         let title = headers
             .iter()
             .map(|line| line.trim())
-            .find(|line| !line.is_empty() && author_of(line).is_none())
+            .find(|line| !line.is_empty() && !is_marker_header(line) && author_of(line).is_none())
             .unwrap_or_default()
             .to_string();
         let author = headers
@@ -71,17 +100,10 @@ impl SheetDetails {
             .find_map(|line| author_of(line))
             .unwrap_or_default()
             .to_string();
-        let comments = design
-            .meta
-            .footnotes
-            .iter()
-            .map(|line| line.trim().to_string())
-            .filter(|line| !line.is_empty())
-            .collect();
         Self {
             title,
             author,
-            comments,
+            comments: sheet_comments(design),
             ..Self::default()
         }
     }

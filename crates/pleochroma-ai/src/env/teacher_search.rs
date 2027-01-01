@@ -2,7 +2,7 @@
 
 use super::{
     CoordinateProbe, EnvCore, MEAN_BOUND, TeacherLabel, TierProbe, action_from_direction,
-    assemble_label, direction_from_slopes, on_pool_worker, score_slopes, usable_scales,
+    direction_from_slopes, label_from_total, on_pool_worker, score_slopes, usable_scales,
 };
 use rayon::prelude::*;
 
@@ -113,37 +113,35 @@ impl EnvCore {
             || !h_deg.is_finite()
             || h_deg <= 0.0
             || probes.iter().enumerate().any(|(tier, probe)| {
-                probe.sensitivity.is_some_and(|value| {
-                    !value.score.is_finite()
-                        || value.components.iter().any(|value| value.is_infinite())
-                }) || probe.best_action.is_some_and(|value| {
-                    value.tier != tier
-                        || !valid_coordinate(value, count)
-                        || !self.policy_coordinate(tier).mobile
-                })
+                probe.evaluations > 2
+                    || ((probe.sensitivity.is_some() || probe.evaluations > 0)
+                        && !self.policy_coordinate(tier).mobile)
+                    || probe.sensitivity.is_some_and(|value| {
+                        !value.score.is_finite()
+                            || value.components.iter().any(|value| value.is_infinite())
+                    })
+                    || probe.best_action.is_some_and(|value| {
+                        value.tier != tier
+                            || !valid_coordinate(value, count)
+                            || !self.policy_coordinate(tier).mobile
+                    })
             })
         {
             return (
-                assemble_label(vec![None; count], 0, super::OracleOutcome::default()),
+                label_from_total(vec![None; count], 0, super::OracleOutcome::default()),
                 None,
                 Vec::new(),
                 None,
             );
         }
         let tiers = probes.iter().map(|probe| probe.sensitivity).collect();
-        let label = assemble_label(
+        let label = label_from_total(
             tiers,
             probes.iter().map(|probe| probe.evaluations).sum(),
             super::OracleOutcome::default(),
         );
         let scales: Vec<_> = usable_scales(scales).collect();
-        if scales.is_empty()
-            || !self
-                .space
-                .free()
-                .iter()
-                .any(|&tier| self.policy_coordinate(tier).mobile)
-        {
+        if scales.is_empty() || self.free_tiers().is_empty() {
             return (label, None, Vec::new(), None);
         }
         let execution_scale = scales[0];
@@ -304,13 +302,7 @@ impl EnvCore {
         probes: &[TierProbe],
         measured: &[Winner],
     ) -> Vec<Winner> {
-        let mut tiers: Vec<_> = self
-            .space
-            .free()
-            .iter()
-            .copied()
-            .filter(|&tier| self.policy_coordinate(tier).mobile)
-            .collect();
+        let mut tiers = self.free_tiers().to_vec();
         let strength = |tier: usize| {
             probes[tier]
                 .sensitivity

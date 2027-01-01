@@ -11,7 +11,9 @@ use crate::{
     renderer::{engine::RayOptions, frame_scene::FrameScene},
 };
 
-use super::{WhittedDecline, env::WhittedEnv, frost, tint::BinnedAbsorption};
+use super::{
+    WhittedDecline, env::WhittedEnv, frost, tint::BinnedAbsorption, zoned_tint::ZonedTint,
+};
 
 /// The deepest chain [`WhittedPrep::new`] prepares.
 ///
@@ -52,6 +54,9 @@ pub struct WhittedPrep<'a> {
     pub chain_count: u8,
     /// The material's spectral absorption, binned (see [`BinnedAbsorption`]).
     pub absorption: BinnedAbsorption,
+    /// The zone-resolved absorption of a zoned material; when set it replaces `absorption` in
+    /// the chain, and the GPU kernel, which has no zone tables, declines the scene.
+    pub zoned: Option<ZonedTint>,
     /// Deterministic environment sampler.
     pub env: WhittedEnv<'a>,
     /// Scale of polished primary reflection only.
@@ -66,6 +71,8 @@ pub struct WhittedPrep<'a> {
     pub max_depth: u32,
     /// Sanitized fixed AA tap count.
     pub taps: u8,
+    /// The zenith of the sky the preparation was built for; see [`Self::is_for`].
+    pub(super) sky_axis: Vec3,
 }
 
 impl<'a> WhittedPrep<'a> {
@@ -104,8 +111,14 @@ impl<'a> WhittedPrep<'a> {
             }; 3]
         };
         let absorption = super::tint::binned_absorption_for(material, scene.environment);
+        let zoned = ZonedTint::new(material, scene.environment);
         let env = WhittedEnv::new(scene.environment);
-        let frost = frost::prepare(scene, &env);
+        let surface = crate::optics::raytracer::surface::PreparedSurface::new(
+            scene.facet_finishes,
+            crate::optics::raytracer::surface::SurfaceScene::IDEAL,
+            scene.planes.len(),
+        );
+        let frost = frost::prepare(scene, &surface, &env);
         let white_balance = match scene.environment {
             EnvironmentSource::Studio { preset, .. } if preset.uses_white_balance() => {
                 Some(environment_white_balance(scene.environment))
@@ -116,6 +129,7 @@ impl<'a> WhittedPrep<'a> {
             chains,
             chain_count: if three { 3 } else { 1 },
             absorption,
+            zoned,
             env,
             glare: scene.environment.surface_glare(),
             frost,
@@ -123,7 +137,26 @@ impl<'a> WhittedPrep<'a> {
             white_balance,
             max_depth: scene.max_bounces.min(MAX_DEPTH),
             taps: ray.sanitized().aa_taps,
+            sky_axis: scene.environment.sky_axis(),
         })
+    }
+
+    /// The zenith of the sky this preparation was built for
+    /// (`EnvironmentSource::sky_axis` of the scene's description).
+    #[must_use]
+    pub const fn sky_axis(&self) -> Vec3 {
+        self.sky_axis
+    }
+
+    /// Whether this preparation was built for the sky axis of `environment`, bit for bit.
+    ///
+    /// The sampler keeps the axis of the description it was built from, so a preparation
+    /// kept across a camera turn under a viewer lighting draws the old sky. A cache that
+    /// keeps a preparation asks this before each use and builds it again on `false`.
+    #[must_use]
+    pub fn is_for(&self, environment: &EnvironmentSource<'_>) -> bool {
+        self.sky_axis.to_array().map(f32::to_bits)
+            == environment.sky_axis().to_array().map(f32::to_bits)
     }
 
     /// Makes preparation cacheable beside owned scene data without self-references.
@@ -144,6 +177,7 @@ impl<'a> WhittedPrep<'a> {
             chains: self.chains,
             chain_count: self.chain_count,
             absorption: self.absorption,
+            zoned: self.zoned,
             env: self.env.into_owned_with_hdr(shared),
             glare: self.glare,
             frost: self.frost,
@@ -151,6 +185,7 @@ impl<'a> WhittedPrep<'a> {
             white_balance: self.white_balance,
             max_depth: self.max_depth,
             taps: self.taps,
+            sky_axis: self.sky_axis,
         }
     }
 
@@ -160,6 +195,7 @@ impl<'a> WhittedPrep<'a> {
             chains: [Chain { n, mask: Vec3::ONE }; 3],
             chain_count: 1,
             absorption: BinnedAbsorption::rgb_for_tests(alpha),
+            zoned: None,
             env: WhittedEnv::for_tests(env_rgb),
             glare: 1.0,
             frost: Vec::new(),
@@ -172,6 +208,7 @@ impl<'a> WhittedPrep<'a> {
             }
             .sanitized()
             .aa_taps,
+            sky_axis: Vec3::Y,
         }
     }
 }

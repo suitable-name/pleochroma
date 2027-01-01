@@ -1,0 +1,135 @@
+// The Color Pattern card of the Stone tab: the zones of the stone's color and the typical ones of
+// its species.
+
+import { Theme } from "../../../theme.slint";
+import { SettingsModel } from "../../../models/settings.slint";
+import { GuideModel } from "../../../models/guide.slint";
+import { Zoning } from "../../../models/zoning.slint";
+import { CrystalAxisModel } from "../../../models/crystal_axis.slint";
+import { TipButton } from "../../compact_controls.slint";
+import { ChipToggle } from "../../chip_toggle.slint";
+import { KitCard } from "../../kit/kit.slint";
+
+// A small picture of the stone's color pattern: three bands along the axis, in the stone's color.
+component PatternThumb inherits Rectangle {
+    in property <color> tone;
+    width: 40px;
+    height: 40px;
+    border-radius: 8px;
+    clip: true;
+    background: Theme.swatch-empty;
+    Rectangle { background: root.tone; }
+    Rectangle { x: 13px; width: 14px; height: parent.height; background: Theme.text-primary.with-alpha(0.35); }
+    Rectangle { x: 0px; width: 6px; height: parent.height; background: Theme.surface-sunken.with-alpha(0.45); }
+    Rectangle { x: 34px; width: 6px; height: parent.height; background: Theme.surface-sunken.with-alpha(0.45); }
+    Rectangle { border-radius: 8px; border-width: 1px; border-color: Theme.chip-edge; }
+}
+
+export component PatternCard inherits KitCard {
+    in property <bool> unlocked;
+    // The design's color face up.
+    in property <color> tone;
+    property <string> lock_reason: root.unlocked ? "" : GuideModel.locked_hint;
+    property <string> pattern_reason: root.lock_reason != ""
+        ? root.lock_reason
+        : (Zoning.pattern_editor_open
+            ? "Close the Color Pattern window first."
+            : (Zoning.typical_pattern_busy ? "The pattern is being matched to this stone." : Zoning.stone_pattern_hint));
+
+    height: pat_card.preferred-height;
+
+    pat_card := VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            PatternThumb { tone: root.tone; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: "Color Pattern";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: Zoning.stone_pattern_hint;
+                    font-size: 10px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                TipButton {
+                    enabled: root.unlocked && Zoning.stone_pattern_enabled && !Zoning.pattern_editor_open;
+                    reason: root.pattern_reason;
+                    text: "Edit...";
+                    reader_label: "Color Pattern...";
+                    hint: Zoning.stone_pattern_hint;
+                    clicked => { Zoning.edit_stone_pattern(); }
+                }
+            }
+        }
+
+        // The typical zoning of the stone's species: one click each, in the stone's own color.
+        if Zoning.typical_pattern_labels.length > 0: VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: Zoning.typical_pattern_busy ? "Matching..." : "Typical Zoning for " + Zoning.typical_pattern_species;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                for entry[i] in Zoning.typical_pattern_labels: ChipToggle {
+                    text: entry;
+                    hint: "Zone this stone the way a " + Zoning.typical_pattern_species + " is typically zoned: " + entry + ".\nIt uses the stone's own color, replaces its zones and can be undone.\nEdit it afterward with Color Pattern.";
+                    active: Zoning.typical_pattern_index == i;
+                    enabled: root.unlocked && Zoning.stone_pattern_enabled && !Zoning.pattern_editor_open && !Zoning.typical_pattern_busy;
+                    reason: root.pattern_reason;
+                    toggled => { Zoning.apply_typical_pattern(i); }
+                }
+            }
+        }
+
+        // Layers across the Crystal Axis lie flat while the axis runs through the table: one
+        // color in the crown, another in the pavilion, blended face up. One tap lays the axis
+        // in the table plane, the way such stones are cut.
+        if Zoning.pattern_layers_across_axis && (SettingsModel.c_axis_override_enabled ? SettingsModel.c_axis_tilt_deg : Zoning.material_axis_tilt_deg) < 30: VerticalLayout {
+            spacing: 3px;
+            Text {
+                text: "The color layers lie parallel to the table, so face up the colors blend. Lay the Crystal Axis in the table plane to show them side by side.";
+                font-size: 10px;
+                color: Theme.accent-amber;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            TipButton {
+                enabled: root.unlocked;
+                reason: root.lock_reason;
+                text: "Lay Axis in Table Plane";
+                hint: "Set this stone's Crystal Axis to In the Table Plane.\nThe color layers then stand upright and show side by side face up.";
+                clicked => { CrystalAxisModel.geometry_preset_chosen(1); }
+            }
+        }
+        if Zoning.stone_pattern_overridden: HorizontalLayout {
+            alignment: start;
+            TipButton {
+                enabled: root.unlocked && !Zoning.pattern_editor_open;
+                reason: root.pattern_reason;
+                text: "Reset to Material Pattern";
+                hint: "Remove this stone's pattern override and use\nits material's original color and zones.";
+                clicked => { Zoning.reset_stone_pattern(); }
+            }
+        }
+    }
+}

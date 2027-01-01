@@ -1,9 +1,13 @@
 import { Slider, ComboBox, Switch, SpinBox, Button, ScrollView, CheckBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { KitIconButton, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 import { AppModel } from "../models/app_model.slint";
 import { RenderModel } from "render_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
-import { DesignSettingsModel } from "../editor/design_settings.slint";
+import { DesignLightingModel } from "../models/design_lighting_model.slint";
+import { AdvancedNote } from "advanced_note.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A section caption.
 component Caption inherits Text {
@@ -12,8 +16,9 @@ component Caption inherits Text {
     color: Theme.text-muted;
 }
 
-// A label with its current value on the right.
-component ValueRow inherits HorizontalLayout {
+// A label with its current value on the right. Shared with the Stone tab's MATERIAL EFFECTS
+// rows.
+export component ValueRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> value;
     in property <bool> active: true;
@@ -48,20 +53,21 @@ export component Pills inherits HorizontalLayout {
         property <int> value: root.values.length > i ? root.values[i] : i;
         accessible-role: button;
         accessible-label: label;
+        accessible-enabled: root.enabled;
+        accessible-description: press.said;
+        accessible-action-default => {
+            if root.enabled {
+                root.selected = self.value;
+                root.chosen(self.value);
+            }
+        }
         horizontal-stretch: 1;
         height: 24px;
         opacity: root.enabled ? 1.0 : 0.5;
         border-radius: Theme.radius-sm;
-        background: root.selected == value ? Theme.accent-cyan : (touch.has-hover ? Theme.bg-elevated : Theme.bg-input);
-        border-width: 1px;
-        border-color: root.selected == value ? Theme.accent-cyan : Theme.border-medium;
-        touch := TouchArea {
-            enabled: root.enabled;
-            clicked => {
-                root.selected = value;
-                root.chosen(value);
-            }
-        }
+        background: root.selected == value ? Theme.accent-cyan : (press.has_hover ? Theme.bg-elevated : Theme.bg-input);
+        border-width: press.held ? 2px : 1px;
+        border-color: press.held ? Theme.accent-cyan-hover : (root.selected == value ? Theme.accent-cyan : Theme.border-medium);
         Text {
             text: label;
             font-size: 11px;
@@ -70,16 +76,28 @@ export component Pills inherits HorizontalLayout {
             horizontal-alignment: center;
             vertical-alignment: center;
         }
+        press := KitPress {
+            enabled: root.enabled;
+            takes_click: true;
+            pressed => {
+                root.selected = value;
+                root.chosen(value);
+            }
+        }
     }
 }
 
 // The render settings: lighting, exposure, light direction, backdrop, HDR, quality, GPU and
-// the material controls. Each control writes its `RenderModel` property and calls
-// `RenderModel.settings-edited()`; Rust reads them all back (`src/render/panel.rs`). Two
-// exceptions: the Surface Glare slider reports through `RenderModel.surface-glare-edited`
-// (`src/app/callbacks.rs`), and the Body Color combo is the Design Settings dialog's own
-// state (`DesignSettingsModel`). The lighting combo shares `AppModel.lighting-index` with
-// the header.
+// the material controls (Linked to Design, stone size and crystal axis). The design's stone
+// effects (frosted girdle, inclusion haze and edge rounding) are edited on the inspector's
+// Stone tab, in the design's own render effects. Each control writes its `RenderModel` property and calls
+// `RenderModel.settings-edited()`; Rust reads them all back (`src/render/panel.rs`). The
+// Surface Glare slider reports through `RenderModel.surface-glare-edited`
+// (`src/app/callbacks.rs`). The lighting combo shares `AppModel.lighting-index` with
+// the header. The Simple interface (`GuideModel.shows-advanced()`) hides the Head Shadow and
+// Surface Glare rows, Anti-Aliasing, Fire, Bounces, GPU Rendering and the GPU test buttons;
+// the note at the top says when one of their settings is off its default
+// (`RenderModel.advanced-in-use`).
 export component RenderSettingsPanel inherits Rectangle {
     background: Theme.bg-card;
     border-radius: Theme.radius-md;
@@ -109,32 +127,28 @@ export component RenderSettingsPanel inherits Rectangle {
                     horizontal-stretch: 1;
                     vertical-alignment: center;
                 }
-                Rectangle {
-                    width: 20px;
-                    height: 20px;
-                    border-radius: Theme.radius-sm;
-                    background: close.has-hover ? Theme.overlay-hover : transparent;
-                    accessible-role: button;
-                    accessible-label: "Close the Render Settings";
-                    close := TouchArea {
-                        clicked => { RenderModel.panel-open = false; }
-                    }
-                    Tooltip { text: @markdown("Close the render settings."); }
-                    Text {
-                        text: "\u{00D7}";
-                        font-size: 15px;
-                        color: Theme.text-secondary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                close := KitIconButton {
+                    d: KitIcons.close;
+                    size: 20px;
+                    icon-size: 12px;
+                    label: "Close the Render Settings";
+                    hint: "Close the render settings.";
+                    clicked => {
+                        // The cross goes with the panel; the window keeps its keys.
+                        if self.held { AppModel.restore-focus-pulse += 1; }
+                        RenderModel.panel-open = false;
                     }
                 }
             }
+
+            if !GuideModel.shows-advanced() && RenderModel.advanced-in-use: AdvancedNote {}
 
             Caption { text: "LIGHTING"; }
             ComboBox {
                 height: 26px;
                 model: AppModel.lighting-options;
                 current-index <=> AppModel.lighting-index;
+                accessible-label: "Lighting Rig";
                 selected(value) => { AppModel.lighting-changed(self.current-index); }
             }
             ValueRow {
@@ -146,33 +160,39 @@ export component RenderSettingsPanel inherits Rectangle {
                 maximum: 2.5;
                 step: 0.05;
                 value <=> RenderModel.exposure;
+                accessible-label: "Exposure";
                 changed => { RenderModel.settings-edited(); }
             }
-            ValueRow {
-                label: "Head Shadow";
-                value: Math.round(RenderModel.head-shadow-deg) == 0 ? "Off" : Math.round(RenderModel.head-shadow-deg) + "\u{b0}";
-                active: RenderModel.head-shadow-used;
-            }
-            Slider {
-                enabled: RenderModel.head-shadow-used;
-                minimum: 0;
-                maximum: 30;
-                step: 1;
-                value <=> RenderModel.head-shadow-deg;
-                changed => { RenderModel.settings-edited(); }
+            if GuideModel.shows-advanced(): VerticalLayout {
+                spacing: 6px;
+                ValueRow {
+                    label: "Head Shadow";
+                    value: Math.round(RenderModel.head-shadow-deg) == 0 ? "Off" : Math.round(RenderModel.head-shadow-deg) + "\u{b0}";
+                    active: RenderModel.head-shadow-used;
+                }
+                Slider {
+                    enabled: RenderModel.head-shadow-used;
+                    minimum: 0;
+                    maximum: 30;
+                    step: 1;
+                    value <=> RenderModel.head-shadow-deg;
+                    accessible-label: "Head Shadow";
+                    changed => { RenderModel.settings-edited(); }
+                }
             }
             // Surface glare scales the white mirror image of the light on the table, so the
             // inner facets stay visible (0 % keeps only light that entered the stone). It
             // belongs to the built-in lighting rigs: hidden while an HDR map lights the scene.
-            if !(AppModel.hdr-name != "" && RenderModel.use-hdr): ValueRow {
+            if GuideModel.shows-advanced() && !(AppModel.hdr-name != "" && RenderModel.use-hdr): ValueRow {
                 label: "Surface Glare";
                 value: Math.round(RenderModel.surface-glare-percent / 5) * 5 + " %";
             }
-            if !(AppModel.hdr-name != "" && RenderModel.use-hdr): Slider {
+            if GuideModel.shows-advanced() && !(AppModel.hdr-name != "" && RenderModel.use-hdr): Slider {
                 minimum: 0;
                 maximum: 100;
                 step: 5;
                 value <=> RenderModel.surface-glare-percent;
+                accessible-label: "Surface Glare";
                 changed => { RenderModel.surface-glare-edited(Math.round(self.value / 5) * 5); }
             }
             if !root.hdr-lit: VerticalLayout {
@@ -183,6 +203,7 @@ export component RenderSettingsPanel inherits Rectangle {
                     active: RenderModel.light-direction-used;
                 }
                 Slider {
+                    accessible-label: "Light Azimuth";
                     enabled: RenderModel.light-direction-used;
                     minimum: 0;
                     maximum: 360;
@@ -195,6 +216,7 @@ export component RenderSettingsPanel inherits Rectangle {
                     active: RenderModel.light-direction-used;
                 }
                 Slider {
+                    accessible-label: "Light Elevation";
                     enabled: RenderModel.light-direction-used;
                     minimum: 10;
                     maximum: 90;
@@ -214,6 +236,7 @@ export component RenderSettingsPanel inherits Rectangle {
                     minimum: 0;
                     maximum: 360;
                     value <=> RenderModel.hdr-yaw-deg;
+                    accessible-label: "Map Rotation";
                     changed => { RenderModel.settings-edited(); }
                 }
                 Switch {
@@ -247,8 +270,33 @@ export component RenderSettingsPanel inherits Rectangle {
                 toggled => { RenderModel.settings-edited(); }
             }
             Button {
-                text: AppModel.hdr-name != "" ? "Load another HDR..." : "Load HDR environment...";
+                text: AppModel.hdr-name != "" ? "Load Another HDR Map..." : "Load HDR Map...";
                 clicked => { RenderModel.load-hdr(); }
+            }
+
+            // The design's own lighting: saved in the library on this browser, keyed by the
+            // design's UUID, never in the design file. The status line always shows.
+            Text {
+                text: "Lighting This Design Opens With";
+                font-size: 11px;
+                font-weight: 600;
+                color: Theme.text-secondary;
+            }
+            Text {
+                text: !DesignLightingModel.available ? "Open or create a design to save lighting for it." : (DesignLightingModel.has-saved ? DesignLightingModel.summary : "Nothing saved. This design uses your normal lighting.");
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+            Button {
+                text: "Use This Lighting for This Design";
+                primary: true;
+                enabled: DesignLightingModel.available;
+                clicked => { DesignLightingModel.use-for-design(); }
+            }
+            if DesignLightingModel.has-saved: Button {
+                text: "Forget for This Design";
+                clicked => { DesignLightingModel.forget-for-design(); }
             }
 
             Caption { text: "QUALITY"; }
@@ -259,26 +307,29 @@ export component RenderSettingsPanel inherits Rectangle {
             }
             if RenderModel.engine == 1: VerticalLayout {
                 spacing: 4px;
-                Text { text: "Anti-Aliasing"; color: Theme.text-secondary; font-size: 11px; }
-                Pills {
-                    labels: ["Off", "4×", "8×", "16×"];
-                    selected: RenderModel.ray-taps == 1 ? 0 : RenderModel.ray-taps == 4 ? 1 : RenderModel.ray-taps == 8 ? 2 : 3;
-                    chosen(index) => {
-                        RenderModel.ray-taps = index == 0 ? 1 : index == 1 ? 4 : index == 2 ? 8 : 16;
-                        RenderModel.settings-edited();
+                if GuideModel.shows-advanced(): VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Anti-Aliasing"; color: Theme.text-secondary; font-size: 11px; }
+                    Pills {
+                        labels: ["Off", "4×", "8×", "16×"];
+                        selected: RenderModel.ray-taps == 1 ? 0 : RenderModel.ray-taps == 4 ? 1 : RenderModel.ray-taps == 8 ? 2 : 3;
+                        chosen(index) => {
+                            RenderModel.ray-taps = index == 0 ? 1 : index == 1 ? 4 : index == 2 ? 8 : 16;
+                            RenderModel.settings-edited();
+                        };
+                    }
+                    Switch {
+                        text: "Fire";
+                        checked <=> RenderModel.ray-fire;
+                        toggled => { RenderModel.settings-edited(); }
+                    }
+                    Text {
+                        text: "Approximate tint and frost; no polarization, birefringent doubling, scattering or edge rounding. Metrics keep their own tracer.";
+                        font-size: 10px; color: Theme.text-muted; wrap: word-wrap;
                     }
                 }
-                Switch {
-                    text: "Fire";
-                    checked <=> RenderModel.ray-fire;
-                    toggled => { RenderModel.settings-edited(); }
-                }
-                Text {
-                    text: "Approximate tint and frost; no polarization, birefringent doubling, scattering, zoning or edge rounding. Metrics keep their own tracer.";
-                    font-size: 10px; color: Theme.text-muted; wrap: word-wrap;
-                }
             }
-            HorizontalLayout {
+            if GuideModel.shows-advanced(): HorizontalLayout {
                 spacing: 6px;
                 Text {
                     text: "Bounces";
@@ -292,6 +343,7 @@ export component RenderSettingsPanel inherits Rectangle {
                     minimum: 4;
                     maximum: 24;
                     value <=> RenderModel.bounces;
+                    accessible-label: "Max Ray Bounces";
                     edited => { RenderModel.settings-edited(); }
                 }
             }
@@ -310,6 +362,7 @@ export component RenderSettingsPanel inherits Rectangle {
                     maximum: 1024;
                     step-size: 64;
                     value <=> RenderModel.target-spp;
+                    accessible-label: "Target Samples";
                     edited => { RenderModel.settings-edited(); }
                 }
             }
@@ -318,7 +371,7 @@ export component RenderSettingsPanel inherits Rectangle {
                 checked <=> RenderModel.denoise;
                 toggled => { RenderModel.settings-edited(); }
             }
-            CheckBox {
+            if GuideModel.shows-advanced(): CheckBox {
                 text: "GPU Rendering";
                 checked <=> RenderModel.gpu-enabled;
                 toggled => { RenderModel.settings-edited(); }
@@ -345,11 +398,11 @@ export component RenderSettingsPanel inherits Rectangle {
                 color: Theme.text-muted;
                 wrap: word-wrap;
             }
-            if RenderModel.gpu-state == 1: Button {
+            if GuideModel.shows-advanced() && RenderModel.gpu-state == 1: Button {
                 text: "Test GPU";
                 clicked => { RenderModel.gpu-test-clicked(); }
             }
-            if RenderModel.gpu-state == 4 && RenderModel.gpu-can-forget: Button {
+            if GuideModel.shows-advanced() && RenderModel.gpu-state == 4 && RenderModel.gpu-can-forget: Button {
                 text: "Forget GPU Test Result";
                 clicked => { RenderModel.gpu-forget-clicked(); }
             }
@@ -359,61 +412,6 @@ export component RenderSettingsPanel inherits Rectangle {
                 text: "Linked to Design";
                 checked <=> RenderModel.link-material;
                 toggled => { RenderModel.settings-edited(); }
-            }
-            // A quick copy of the Design Settings color combo (the same state, the same
-            // Apply Material edit, one undo step): the stone's body color follows the design
-            // while it is linked. "Custom..." opens Design Settings on the color editor.
-            if AppModel.has-design && DesignSettingsModel.color-options.length > 0: VerticalLayout {
-                spacing: 2px;
-                Text {
-                    text: "Body Color";
-                    font-size: 11px;
-                    font-weight: 600;
-                    color: RenderModel.link-material ? Theme.text-secondary : Theme.text-muted;
-                }
-                ComboBox {
-                    height: 26px;
-                    enabled: RenderModel.link-material && GuideModel.allows-design-settings();
-                    model: DesignSettingsModel.color-options;
-                    current-index <=> DesignSettingsModel.color-index;
-                    selected(value) => {
-                        if self.current-index == DesignSettingsModel.color-options.length - 1 {
-                            DesignSettingsModel.color-picker-open = true;
-                            DesignSettingsModel.lch-open();
-                            DesignSettingsModel.open = true;
-                        } else {
-                            DesignSettingsModel.color-picker-open = false;
-                            DesignSettingsModel.apply-material();
-                        }
-                    }
-                }
-            }
-            Switch {
-                text: "Frosted Girdle";
-                checked <=> RenderModel.frosted-girdle;
-                toggled => { RenderModel.settings-edited(); }
-            }
-            ValueRow {
-                label: RenderModel.engine == 1 ? "Inclusion Haze (not shown in Ray-Traced)" : "Inclusion Haze";
-                value: RenderModel.inclusion-sigma-s <= 0 ? "Off" : Math.round(RenderModel.inclusion-sigma-s * 100) / 100 + "";
-            }
-            Slider {
-                minimum: 0;
-                maximum: 1;
-                step: 0.01;
-                value <=> RenderModel.inclusion-position;
-                changed => { RenderModel.settings-edited(); }
-            }
-            ValueRow {
-                label: RenderModel.engine == 1 ? "Edge Rounding (not shown in Ray-Traced)" : "Edge Rounding";
-                value: RenderModel.edge-rounding <= 0 ? "Off" : Math.round(RenderModel.edge-rounding * 1000) / 1000 + "";
-            }
-            Slider {
-                minimum: 0;
-                maximum: 0.03;
-                step: 0.001;
-                value <=> RenderModel.edge-rounding;
-                changed => { RenderModel.settings-edited(); }
             }
             ValueRow {
                 label: RenderModel.link-material ? "Stone size (from the design)" : "Stone size";
@@ -426,6 +424,7 @@ export component RenderSettingsPanel inherits Rectangle {
                 maximum: 20;
                 step: 0.1;
                 value <=> RenderModel.stone-width-mm;
+                accessible-label: "Stone Size";
                 changed => { RenderModel.settings-edited(); }
             }
             Switch {
@@ -444,6 +443,7 @@ export component RenderSettingsPanel inherits Rectangle {
                 minimum: 0;
                 maximum: 90;
                 value <=> RenderModel.c-axis-tilt-deg;
+                accessible-label: "Axis Tilt";
                 changed => { RenderModel.settings-edited(); }
             }
             ValueRow {
@@ -456,6 +456,7 @@ export component RenderSettingsPanel inherits Rectangle {
                 minimum: 0;
                 maximum: 360;
                 value <=> RenderModel.c-axis-azimuth-deg;
+                accessible-label: "Axis Azimuth";
                 changed => { RenderModel.settings-edited(); }
             }
             if RenderModel.c-axis-biaxial-text != "": Text {
@@ -478,6 +479,7 @@ export component RenderSettingsPanel inherits Rectangle {
                 minimum: 0;
                 maximum: 180;
                 value <=> RenderModel.c-axis-second-deg;
+                accessible-label: "Second Axis Turn";
                 changed => { RenderModel.settings-edited(); }
             }
         }

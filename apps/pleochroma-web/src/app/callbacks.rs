@@ -8,12 +8,19 @@
 use super::{
     Ctx,
     persist::schedule_save,
-    push::{MessageKind, push_all, push_design, show_message},
-    settings::material_options,
+    push::{MessageKind, push_all, show_message},
     solve::auto_solve,
     state::{DesignSource, DesignState, StepKind},
 };
-use crate::{AppModel, AppWindow, RenderModel, editor::guide, io, render::viewport};
+use crate::{
+    AppModel, AppWindow, RenderModel,
+    editor::{
+        edit::{Dirty, finish_edit_after_solve},
+        guide,
+    },
+    io,
+    render::viewport,
+};
 use pleochroma::optics::raytracer::LightingPreset;
 use pleochroma_cut_core::FreshDesignSpec;
 use pleochroma_editor::{
@@ -23,9 +30,13 @@ use pleochroma_editor::{
         viewing_events::{DESIGN_REPLACED, LIGHTING_PRESET_CHOSEN, LIVE_RENDER_OPENED},
     },
     loading::{parse_new_design_form, parse_preform_form},
-    templates::template_cards,
+    templates::{template_cards, template_spec},
 };
-use pleochroma_web_core::settings::surface_glare_from_percent;
+use pleochroma_render_jobs::job_view::EndReason;
+use pleochroma_web_core::{
+    advanced_in_use, interface_scale,
+    settings::surface_glare_from_percent,
+};
 use slint::{ComponentHandle, TimerMode};
 
 /// The desktop New Design dialog's preform defaults (`ui/models/editor.slint`:
@@ -38,10 +49,7 @@ const NEW_PREFORM: (i32, &str, &str, &str, usize) = (1, "1.50", "1.00", "1.50", 
 fn new_design_spec(template_index: i32) -> Result<FreshDesignSpec, String> {
     let (shape, half_width, lw, depth, sides) = NEW_PREFORM;
     let preform = parse_preform_form(shape, half_width, lw, depth, sides)?;
-    let template = usize::try_from(template_index - 1)
-        .ok()
-        .and_then(|i| pleochroma_cut_core::templates::TEMPLATES.get(i));
-    let (gear, symmetry, mirror) = template.map_or((96, 8, true), |t| {
+    let (gear, symmetry, mirror) = template_spec(template_index).map_or((96, 8, true), |t| {
         (t.gear_teeth, t.symmetry_order, t.mirror)
     });
     parse_new_design_form(gear, preform, &symmetry.to_string(), mirror, 0)
@@ -68,18 +76,33 @@ fn install_new_design(ctx: &Ctx, template_index: i32) {
         .into_iter()
         .nth(usize::try_from(template_index).unwrap_or(0))
         .map_or_else(|| "Empty".to_string(), |card| card.name);
-    let session = EditorSession::from_template(spec, template_index);
+    let session = match EditorSession::try_from_template(spec, template_index) {
+        Ok(session) => session,
+        Err(error) => {
+            show_message(ctx, MessageKind::Error, &error.to_string());
+            return;
+        }
+    };
     {
         let mut app = ctx.state.borrow_mut();
-        app.replace_design(DesignState::new(
-            session,
-            DesignSource::Template(name.clone()),
-        ));
+        app.replace_design(
+            DesignState::new(session, DesignSource::Template(name.clone())).with_design_uuid(
+                None,
+                || {
+                    pleochroma_web_core::design_meta::uuid_v4_from_bytes(
+                        crate::platform::random_bytes(),
+                    )
+                },
+            ),
+        );
         // A design the user just created is unsaved until the first save.
         if let Some(design) = app.design.as_mut() {
             design.session.mark_unsaved();
         }
     }
+    // The Rough Planner hides when a new design replaces the open one.
+    crate::planner::hide(ctx);
+    crate::editor::sweep::design_changed(ctx);
     if let Some(ui) = ctx.ui.upgrade() {
         push_all(&ui, &ctx.state.borrow());
     }
@@ -88,6 +111,9 @@ fn install_new_design(ctx: &Ctx, template_index: i32) {
     show_message(ctx, MessageKind::Success, &format!("New design: {name}."));
     // The design was replaced wholesale (the New Design dialog's path reports the same event).
     guide::raise(ctx, DESIGN_REPLACED);
+    // Apply the lighting the library remembers for the new design (or bring back the normal one).
+    crate::render::design_lighting::design_opened(ctx);
+    crate::editor::raw_text::design_moved(ctx);
     // The guided walkthrough's first step waits for exactly this event.
     guide::notify(ctx, NEW_DESIGN_CREATED);
 }
@@ -114,14 +140,9 @@ fn undo_redo(ctx: &Ctx, redo: bool) {
             } else {
                 StepKind::Undone
             });
-            if let Some(ui) = ctx.ui.upgrade() {
-                push_design(&ui, &ctx.state.borrow());
-            }
-            auto_solve(ctx);
-            schedule_save(ctx);
-            // Undo / redo can reach a step's goal, or leave it (the desktop's rule: goals
-            // are judged from the design, whichever route led there).
-            guide::check_progress(ctx);
+            // A step through the history changes the design like any edit, so it ends like one:
+            // the views, the results made for the old design and the lesson's goal follow it.
+            finish_edit_after_solve(ctx, Dirty::All);
         }
         Ok(None) => {}
         Err(e) => show_message(
@@ -137,25 +158,71 @@ fn wire_file_actions(model: &AppModel<'_>, ctx: &Ctx) {
     let c = ctx.clone();
     model.on_open_file(move || io::picker::pick_and_open(&c));
     let c = ctx.clone();
-    model.on_save_asc(move || io::save::save_asc(&c));
+    model.on_save_asc(move || {
+        if crate::editor::settle_typed(&c) {
+            io::save::save_asc(&c);
+        }
+    });
     let c = ctx.clone();
-    model.on_save_gcs(move || io::save::save_gcs(&c));
+    model.on_save_gcs(move || {
+        if crate::editor::settle_typed(&c) {
+            io::save::save_gcs(&c);
+        }
+    });
     let c = ctx.clone();
-    model.on_save_design(move || io::save::save_design(&c));
+    model.on_save_design(move || {
+        if crate::editor::settle_typed(&c) {
+            io::save::save_design(&c);
+        }
+    });
     let c = ctx.clone();
-    model.on_download_cutting_sheet(move || io::save::download_cutting_sheet(&c));
+    model.on_download_cutting_sheet(move || {
+        if crate::editor::settle_typed(&c) {
+            io::save::download_cutting_sheet(&c);
+        }
+    });
     let c = ctx.clone();
-    model.on_download_cutting_sheet_pdf(move || io::save::download_cutting_sheet_pdf(&c));
+    model.on_download_cutting_sheet_pdf(move || {
+        if crate::editor::settle_typed(&c) {
+            io::save::download_cutting_sheet_pdf(&c);
+        }
+    });
     let c = ctx.clone();
-    model.on_download_diagram(move || io::save::download_diagram(&c));
+    model.on_download_diagram(move || {
+        if crate::editor::settle_typed(&c) {
+            io::save::download_diagram(&c);
+        }
+    });
     let c = ctx.clone();
-    model.on_export_png(move || crate::render::open_export_dialog(&c));
+    model.on_open_licenses(move || {
+        if let Err(e) = crate::platform::out::open_tab(io::download::LICENSES_URL) {
+            show_message(
+                &c,
+                MessageKind::Error,
+                &format!("Cannot open the licenses: {e}"),
+            );
+        }
+    });
+    let c = ctx.clone();
+    model.on_export_png(move || {
+        if crate::editor::settle_typed(&c) {
+            crate::render::open_export_dialog(&c);
+        }
+    });
     let c = ctx.clone();
     model.on_new_design(move |index| create_new_design(&c, index));
     let c = ctx.clone();
-    model.on_undo(move || undo_redo(&c, false));
+    model.on_undo(move || {
+        if crate::editor::settle_typed(&c) {
+            undo_redo(&c, false);
+        }
+    });
     let c = ctx.clone();
-    model.on_redo(move || undo_redo(&c, true));
+    model.on_redo(move || {
+        if crate::editor::settle_typed(&c) {
+            undo_redo(&c, true);
+        }
+    });
     let c = ctx.clone();
     model.on_dismiss_message(move || {
         c.timers.toast.stop();
@@ -169,21 +236,21 @@ fn wire_file_actions(model: &AppModel<'_>, ctx: &Ctx) {
 /// persisted. The renderer re-renders on these.
 fn wire_settings(model: &AppModel<'_>, ctx: &Ctx) {
     let c = ctx.clone();
-    model.on_material_changed(move |index| {
-        {
-            let mut app = c.state.borrow_mut();
-            let options = material_options(&app.custom_materials);
-            if let Some(name) = usize::try_from(index).ok().and_then(|i| options.get(i)) {
-                app.settings.material.clone_from(name);
-            }
-        }
-        schedule_save(&c);
+    model.on_material_changed(move |index, label| {
+        crate::render::live::header_material::choose(&c, index, label.as_str());
     });
     let c = ctx.clone();
     model.on_lighting_changed(move |index| {
-        c.state.borrow_mut().settings.lighting =
-            LightingPreset::from_index(index).label().to_string();
+        let rig = LightingPreset::from_index(index).label();
+        // A chosen lighting ends a job's view; the new look counts from the person's own.
+        let ended = crate::render::job_view::end(&c, EndReason::LightingChosen);
+        c.state.borrow_mut().settings.lighting = rig.to_string();
+        // A rig picked from the list is the new normal lighting.
+        crate::render::design_lighting::normal_lighting_chosen(rig);
         schedule_save(&c);
+        if ended {
+            crate::render::job_view::push_look(&c);
+        }
         // A lesson step may wait for a lighting rig to be chosen (the header's list and the
         // Render Settings panel's list both report here).
         guide::raise(&c, LIGHTING_PRESET_CHOSEN);
@@ -196,6 +263,14 @@ fn wire_settings(model: &AppModel<'_>, ctx: &Ctx) {
         if tab == 0 {
             guide::raise(&c, LIVE_RENDER_OPENED);
         }
+        // Show Surface Finish follows the tab: the Render and Solid tabs draw it, the
+        // Diagram tab none (`views::surface_overlay`).
+        if let Some(ui) = c.ui.upgrade() {
+            crate::views::surface_overlay::refresh(&ui, &c);
+            crate::views::axis_overlay::refresh(&c);
+        }
+        // A lesson step may wait for the view, whichever route chose it.
+        guide::check_progress(&c);
     });
 }
 
@@ -208,12 +283,16 @@ fn wire_surface_glare(ui: &AppWindow, ctx: &Ctx) {
     ui.global::<RenderModel>()
         .on_surface_glare_edited(move |percent| {
             let glare = surface_glare_from_percent(percent);
-            {
+            let hidden = {
                 let mut app = c.state.borrow_mut();
                 if app.settings.surface_glare.to_bits() == glare.to_bits() {
                     return;
                 }
                 app.settings.surface_glare = glare;
+                advanced_in_use::render(&app.settings)
+            };
+            if let Some(ui) = c.ui.upgrade() {
+                ui.global::<RenderModel>().set_advanced_in_use(hidden);
             }
             schedule_save(&c);
         });
@@ -221,7 +300,9 @@ fn wire_surface_glare(ui: &AppWindow, ctx: &Ctx) {
 
 /// Orbit and viewport size: kept in `WebApp::view` for the renderer; the
 /// camera is also persisted with the settings. Resizes are debounced and clamped
-/// (`crate::render::viewport`).
+/// (`crate::render::viewport`). Both the Solid tab's camera moves and the Render tab's orbit
+/// raise `camera-changed`, and each move redraws the Show Surface Finish marks and the
+/// Crystal Axis overlay.
 fn wire_viewport(model: &AppModel<'_>, ctx: &Ctx) {
     let c = ctx.clone();
     model.on_camera_changed(move |yaw, pitch, distance| {
@@ -235,9 +316,14 @@ fn wire_viewport(model: &AppModel<'_>, ctx: &Ctx) {
             app.settings.camera_distance = distance;
         }
         schedule_save(&c);
+        if let Some(ui) = c.ui.upgrade() {
+            crate::views::surface_overlay::refresh(&ui, &c);
+            crate::views::axis_overlay::refresh(&c);
+        }
     });
     let c = ctx.clone();
     model.on_render_size_changed(move |logical_width, logical_height| {
+        c.state.borrow_mut().render_view_size = (logical_width, logical_height);
         let settle = c.clone();
         c.timers.resize.start(
             TimerMode::SingleShot,
@@ -246,15 +332,24 @@ fn wire_viewport(model: &AppModel<'_>, ctx: &Ctx) {
                 let Some(ui) = settle.ui.upgrade() else {
                     return;
                 };
-                let scale = ui.window().scale_factor();
+                let percent = settle.state.borrow().preferences.ui_scale_percent;
+                let ui_ratio = if percent == 0 {
+                    1.0
+                } else {
+                    f32::from(percent) / 100.0
+                };
+                let raster_ratio =
+                    interface_scale::raster_ratio(ui.window().scale_factor(), ui_ratio);
                 let (width, height) =
-                    viewport::clamp_render_dims(logical_width, logical_height, scale);
+                    viewport::clamp_render_dims(logical_width, logical_height, raster_ratio);
                 {
                     let mut app = settle.state.borrow_mut();
                     app.view.render_width = width;
                     app.view.render_height = height;
                 }
                 crate::render::request_sync(&settle);
+                crate::views::surface_overlay::refresh(&ui, &settle);
+                crate::views::axis_overlay::refresh(&settle);
             },
         );
     });

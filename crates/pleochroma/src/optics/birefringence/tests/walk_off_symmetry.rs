@@ -82,6 +82,36 @@ mod walk_off_symmetry_tests {
         }
     }
 
+    /// One mode at one wave normal costs one wave-index solve, however many of its values
+    /// (index, D and E direction, Poynting direction) the caller reads; the helpers that return
+    /// one of them share that single solve instead of building both eigenvectors.
+    #[test]
+    fn one_biaxial_mode_costs_one_wave_index_solve() {
+        let axes = glam::Mat3::IDENTITY;
+        let indicatrix =
+            crate::optics::birefringence::BiaxialIndicatrix::new(1.60, 1.65, 1.75, axes);
+        let k = Vec3::new(0.3, 0.8, 0.5).normalize();
+        for want_slow in [true, false] {
+            let before = crate::optics::birefringence::BiaxialIndicatrix::wave_index_solves();
+            let state = indicatrix.mode_state(k, want_slow);
+            let after_state = crate::optics::birefringence::BiaxialIndicatrix::wave_index_solves();
+            assert_eq!(after_state - before, 1);
+            let poynting = indicatrix.mode_poynting_dir(k, want_slow);
+            let e_hat = indicatrix.assigned_mode_e_field(k, want_slow);
+            let after_helpers =
+                crate::optics::birefringence::BiaxialIndicatrix::wave_index_solves();
+            assert_eq!(after_helpers - after_state, 2);
+            assert_eq!(
+                poynting.to_array().map(f32::to_bits),
+                state.poynting.to_array().map(f32::to_bits)
+            );
+            assert_eq!(
+                e_hat.to_array().map(f32::to_bits),
+                state.e_hat.to_array().map(f32::to_bits)
+            );
+        }
+    }
+
     /// A wave normal 45 degrees from the optic axis in a calcite-like negative uniaxial
     /// material (`n_o`=1.658, `n_e`=1.486) must walk off to 51.23 degrees from the axis, for
     /// either `c_axis` or `-c_axis` (see the symmetry test above).

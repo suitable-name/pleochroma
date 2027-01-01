@@ -1,0 +1,82 @@
+// The material facts under the identity chips of the Stone tab.
+
+import { Theme } from "../../../theme.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { GuideModel } from "../../../models/guide.slint";
+import { ViewportModel } from "../../../models/viewport.slint";
+import { KitIcon, KitIcons } from "../../kit/kit.slint";
+import { StoneChip } from "../../kit/stone.slint";
+import { TextLink } from "../parts.slint";
+
+// The material facts under the identity chips: SG, Mohs and Toughness as the same chips, one
+// cleavage line (a warning when it is a cutting risk: perfect, good or distinct), and for a
+// custom material with no data one muted line that leads to the Material Editor. A value no source
+// fills is left out, never "Not recorded". Care, fracture and sources live on the details page.
+export component GemFacts inherits VerticalLayout {
+    // Whether there is a design whose material can be edited.
+    in property <bool> linked: true;
+    // Whether that design may be edited now.
+    in property <bool> unlocked: true;
+    spacing: 8px;
+    // SG and Mohs share a row; Toughness (the longest text) has its own, so no value is elided.
+    if EditorModel.gem_sg != "" || EditorModel.gem_mohs != "": HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        if EditorModel.gem_sg != "": StoneChip {
+            text: "SG " + EditorModel.gem_sg;
+            label: "Specific gravity " + EditorModel.gem_sg;
+            hint: "Specific gravity: the density of the material compared with water. It sets the carat weight.";
+        }
+        if EditorModel.gem_mohs != "": StoneChip {
+            text: "Mohs " + EditorModel.gem_mohs;
+            label: "Mohs hardness " + EditorModel.gem_mohs;
+            hint: "Mohs is an order of scratch hardness, not a measure.";
+        }
+    }
+    if EditorModel.gem_toughness != "": HorizontalLayout {
+        alignment: start;
+        StoneChip {
+            text: EditorModel.gem_toughness;
+            label: EditorModel.gem_toughness;
+            hint: "How well the stone resists chipping and breaking.";
+        }
+    }
+    if EditorModel.gem_cleavage != "": HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        accessible-role: AccessibleRole.text;
+        accessible-label: "Cleavage: " + EditorModel.gem_cleavage;
+        if EditorModel.gem_cleavage_warns: VerticalLayout {
+            alignment: center;
+            KitIcon { d: KitIcons.warn; size: 13px; ink: Theme.accent-amber; }
+        }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: "Cleavage: " + EditorModel.gem_cleavage;
+            font-size: 11px;
+            color: EditorModel.gem_cleavage_warns ? Theme.accent-amber : Theme.text-muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    if EditorModel.gem_empty: HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        Text {
+            text: "No gem data yet" + (root.linked ? " \u{2014}" : "");
+            font-size: 11px;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
+        if root.linked: TextLink {
+            text: "add it in the Material Editor";
+            size: 11px;
+            ink: Theme.accent-cyan;
+            enabled: root.unlocked;
+            reason: GuideModel.locked_hint;
+            hint: "Open the Material Editor to enter this material's hardness, toughness, cleavage, fracture, care and source.";
+            clicked => { ViewportModel.open_material_editor(); }
+        }
+    }
+}

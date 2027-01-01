@@ -1,5 +1,5 @@
 //! The undo step a removed tier's own pick needs, and the gear-remap step that moves the facet
-//! positions of every picked corner. Split from `apply` to keep that file readable.
+//! positions of every picked corner. Kept beside `apply` to keep that file readable.
 
 use super::{
     apply::remap_index,

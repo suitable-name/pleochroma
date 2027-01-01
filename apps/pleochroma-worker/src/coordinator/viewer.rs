@@ -5,15 +5,15 @@
 //! that has made a stream request: a library session or a one-shot request expects a single
 //! reply and must not find an event in its place).
 
-use super::{Capacity, ViewerSession, viewer_render_capability};
+use super::{Subscription, ViewerSession, viewer_render_capability};
 use crate::stream_emit::{FRAME_REMAINDER_TIMEOUT, TimeoutCache, TimeoutRead};
 use pleochroma_net::{
-    framing::{FramingError, IDLE_READ_TIMEOUT},
+    framing::FramingError,
     messages::{ClientMessage, NetError, RenderCapability, StreamEvent},
 };
 use std::{
     io::{Read, Write},
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -25,13 +25,18 @@ const IDLE_POLL: Duration = Duration::from_millis(250);
 ///
 /// The watch starts silent: until [`Self::start_listening`] is called it only remembers that
 /// the capacity changed. The dispatcher starts it when the connection makes a request that
-/// is answered with `StreamEvent`s (a render stream, a final image, a batch, a live pass or
-/// beam tiles), never for a request with a single reply (the library, tilt curves, an RI
+/// is answered with `StreamEvent`s (a render stream, a final image, a batch or a live pass),
+/// never for a request with a single reply (the library, tilt curves, an RI
 /// range, a job).
 pub struct CapabilityWatch {
-    changes: mpsc::Receiver<Capacity>,
-    registry: Arc<super::Registry>,
+    /// Capacity changes of the worker registry (`None` without a worker port).
+    changes: Option<Subscription>,
+    registry: Option<Arc<super::Registry>>,
+    coordinator: Arc<super::Coordinator>,
+    /// The own lane's capability as the watch last read it.
     own: Option<RenderCapability>,
+    /// The own lane's generation `own` was read at (`None`: not read yet).
+    seen_lane: Option<u64>,
     advertised: Option<RenderCapability>,
     /// The coordinator keeps an HDR asset cache (it holds HDR jobs' maps for joined
     /// workers).
@@ -44,15 +49,20 @@ pub struct CapabilityWatch {
 }
 
 impl CapabilityWatch {
-    /// A watch for `session`, or `None` when the coordinator has no worker port (its
-    /// capability can never change).
+    /// A watch for `session`, or `None` when the coordinator has neither a worker port nor an
+    /// own lane that can be switched while it runs (its capability can never change).
     #[must_use]
     pub fn new(session: &ViewerSession) -> Option<Self> {
-        let registry = Arc::clone(session.coordinator.registry()?);
+        let registry = session.coordinator.registry().cloned();
+        if registry.is_none() && !session.coordinator.own_slot().is_switchable() {
+            return None;
+        }
         Some(Self {
-            changes: registry.subscribe(),
+            changes: registry.as_ref().map(|registry| registry.subscribe()),
             registry,
+            coordinator: Arc::clone(&session.coordinator),
             own: session.own_capability.clone(),
+            seen_lane: session.own_generation,
             advertised: session.advertised.clone(),
             holds_assets: session.coordinator.assets().is_some(),
             listening: false,
@@ -74,16 +84,21 @@ impl CapabilityWatch {
     ///
     /// [`NetError`] if the write fails.
     pub fn flush<S: Write>(&mut self, stream: &mut S) -> Result<(), NetError> {
-        while self.changes.try_recv().is_ok() {
+        while self
+            .changes
+            .as_ref()
+            .is_some_and(|changes| changes.try_recv().is_ok())
+        {
             self.pending = true;
         }
+        self.follow_own_lane();
         if !self.listening || !self.pending {
             return Ok(());
         }
         self.pending = false;
         let render = viewer_render_capability(
             self.own.as_ref(),
-            Some(self.registry.capacity()),
+            self.registry.as_ref().map(|registry| registry.capacity()),
             self.holds_assets,
         );
         if render == self.advertised {
@@ -100,6 +115,50 @@ impl CapabilityWatch {
         self.advertised = render;
         Ok(())
     }
+
+    /// Reads the own lane again when it changed since the last look (switched on or off, other
+    /// engines or threads), and counts that as a change of capability like a registry change.
+    /// What the viewer was told is compared in [`Self::flush`], so a change that leaves
+    /// `WELCOME.render` as it was sends nothing.
+    fn follow_own_lane(&mut self) {
+        let lane = self.coordinator.own_slot().state();
+        let first_look = self.seen_lane.is_none();
+        if self.seen_lane == Some(lane.generation) {
+            return;
+        }
+        self.seen_lane = Some(lane.generation);
+        if first_look {
+            // No baseline came with the session: the lane as it is now is the baseline.
+            return;
+        }
+        self.own = lane.enabled.then(|| RenderCapability {
+            hdr: self.holds_assets,
+            ..crate::serve::local_render_capability(&lane.setup.gpu, lane.setup.threads)
+        });
+        self.pending = true;
+    }
+}
+
+/// The marker inside the I/O error of a viewer that sent nothing for the idle bound: it
+/// tells an idle connection from a read that timed out inside a frame (a failure).
+#[derive(Debug)]
+struct IdleTimeout;
+
+impl std::fmt::Display for IdleTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("idle timeout: the viewer sent no message")
+    }
+}
+
+impl std::error::Error for IdleTimeout {}
+
+/// True if `error` is the idle timeout [`read_message_watching`] reports, as opposed to a read
+/// that timed out inside a frame.
+#[must_use]
+pub fn is_idle_timeout(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<IdleTimeout>)
 }
 
 /// Reads the viewer's next message, sending capability changes while it waits (see
@@ -107,38 +166,47 @@ impl CapabilityWatch {
 ///
 /// The first byte is awaited with `framing::poll_frame`, so a timeout can only land before a
 /// message starts; the rest is read under [`FRAME_REMAINDER_TIMEOUT`], and is bounded by
-/// `MAX_CONTROL_FRAME_LEN`. The read timeout is back to blocking when this returns.
+/// `MAX_CONTROL_FRAME_LEN`. The read timeout is `idle` (the connection's
+/// `ConnectionTimeouts::idle_read`) when this returns, never blocking.
 ///
 /// # Errors
 ///
 /// [`NetError`] for a transport or decoding failure, including a connection that ends
-/// inside a frame. A viewer that sends nothing for [`IDLE_READ_TIMEOUT`] yields a
-/// `TimedOut` I/O error, which the caller treats as an idle close.
-pub fn read_message_watching<S: Read + Write + TimeoutRead>(
+/// inside a frame. A viewer that sends nothing for `idle` yields a
+/// `TimedOut` I/O error marked as such ([`is_idle_timeout`]), which the caller treats as an idle
+/// close; any other timeout is a failure inside a frame.
+pub fn read_message_watching<S: Read + Write + TimeoutRead + crate::stream_emit::TimeoutWrite>(
     stream: &mut S,
     watch: &mut CapabilityWatch,
+    idle: Duration,
+    replies: &crate::serve::ReplyWrites,
 ) -> Result<Option<ClientMessage>, NetError> {
-    let result = read_watching(stream, watch);
-    let _ = stream.set_read_timeout(None);
+    let result = read_watching(stream, watch, idle, replies);
+    // Not blocking: a payload frame the caller reads next (an asset, a job upload) must not hang
+    // on a viewer that stalls.
+    let _ = stream.set_read_timeout(Some(idle));
     result
 }
 
-fn read_watching<S: Read + Write + TimeoutRead>(
+fn read_watching<S: Read + Write + TimeoutRead + crate::stream_emit::TimeoutWrite>(
     stream: &mut S,
     watch: &mut CapabilityWatch,
+    idle: Duration,
+    replies: &crate::serve::ReplyWrites,
 ) -> Result<Option<ClientMessage>, NetError> {
     let waiting_since = Instant::now();
     let mut timeouts = TimeoutCache::new();
     loop {
         watch.flush(stream)?;
-        if waiting_since.elapsed() >= IDLE_READ_TIMEOUT {
+        if waiting_since.elapsed() >= idle {
             return Err(NetError::Framing(FramingError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "idle timeout: the viewer sent no message",
+                IdleTimeout,
             ))));
         }
         let frame = crate::poll::poll_control_frame(
             stream,
+            replies,
             IDLE_POLL,
             FRAME_REMAINDER_TIMEOUT,
             |stream, timeout| timeouts.apply(stream, timeout),
@@ -157,3 +225,6 @@ fn read_watching<S: Read + Write + TimeoutRead>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

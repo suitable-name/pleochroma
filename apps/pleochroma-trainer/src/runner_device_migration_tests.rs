@@ -23,16 +23,20 @@ fn add_reference_label(runner: &mut TrainingRunner) {
         vec![None; slot.obs.tiers.len()],
         0,
         OracleOutcome::default(),
-    );
+    )
+    .expect("fixture evaluation counts fit");
     slot.label_cache
         .put(slot.env.current_design(), 0.1, &[1.0], label.clone());
-    runner.aggregate.push(LabelledSample::new(
-        slot.obs
-            .try_flatten(runner.split.max_tiers)
-            .expect("observation"),
-        slot.obs.free_tier_mask(),
-        &label,
-    ));
+    runner
+        .aggregate
+        .push(LabelledSample::new(
+            slot.obs
+                .try_flatten(runner.split.max_tiers)
+                .expect("observation"),
+            slot.obs.free_tier_mask(),
+            &label,
+        ))
+        .unwrap();
     runner.stats.labelled_samples = runner.aggregate.len();
 }
 

@@ -164,7 +164,7 @@ fn a_run_is_deterministic() {
 }
 
 /// The pass ends of a run that never converges (one noisy tile), with or without growing passes.
-fn pass_ends(settings: AdaptiveSettings, growing: bool) -> Vec<u32> {
+fn pass_ends(settings: AdaptiveSettings, growing: bool, longest: Option<u32>) -> Vec<u32> {
     let run = AdaptiveRun::new(settings, 16, 16).expect("valid");
     let mut run = if growing {
         run.with_growing_passes()
@@ -174,7 +174,14 @@ fn pass_ends(settings: AdaptiveSettings, growing: bool) -> Vec<u32> {
     let value = |x: u32, y: u32, s: u32| Vec3::splat(unit(y * 16 + x, s));
     let (mut sum, mut half) = (vec![Vec3::ZERO; 256], vec![Vec3::ZERO; 256]);
     let mut ends = Vec::new();
-    while let Some(pass) = run.next_pass() {
+    loop {
+        let next = match longest {
+            Some(longest) => run.next_pass_within(longest),
+            None => run.next_pass(),
+        };
+        let Some(pass) = next else {
+            break;
+        };
         assert!(pass.spp <= run.largest_pass(), "pass {} too long", pass.spp);
         trace_pass(&pass, 16, &value, &mut sum, &mut half);
         run.finish_pass(&sum, &half, 1.0);
@@ -193,7 +200,7 @@ fn growing_passes_double_to_the_minimum_then_take_an_eighth_of_an_octave() {
             expected.push(done);
         }
     }
-    let ends = pass_ends(settings(16, 512, 8192, 1e-6), true);
+    let ends = pass_ends(settings(16, 512, 8192, 1e-6), true, None);
     assert_eq!(ends.len(), 38);
     assert_eq!(ends, expected);
 }
@@ -208,12 +215,15 @@ fn growing_passes_with_a_pass_as_long_as_the_minimum() {
             expected.push(done);
         }
     }
-    assert_eq!(pass_ends(settings(64, 64, 8192, 1e-6), true), expected);
+    assert_eq!(
+        pass_ends(settings(64, 64, 8192, 1e-6), true, None),
+        expected
+    );
 }
 
 #[test]
 fn growing_passes_stay_multiples_of_an_odd_pass_size_and_end_at_the_cap() {
-    let ends = pass_ends(settings(5, 15, 60, 1e-6), true);
+    let ends = pass_ends(settings(5, 15, 60, 1e-6), true, None);
     let mut before = 0;
     for &end in &ends {
         assert_eq!((end - before) % 5, 0, "pass ending at {end}");
@@ -236,14 +246,30 @@ fn a_one_pixel_frame_has_one_tile_of_one_pixel() {
     assert_eq!(pass.live.tile_rect(0), (0, 0, 1, 1));
 }
 
+/// An index past the last tile gives a clipped rectangle with
+/// no area. Fails when an invalid index gets a real tile's rectangle (wrapped or clamped), or
+/// when the last tile is not cut at the frame edge.
 #[test]
 fn a_tile_index_far_outside_the_frame_gives_a_clipped_rectangle() {
-    let live = LiveTiles::all(WIDTH, HEIGHT, 16);
-    let (x0, y0, x1, y1) = live.tile_rect(u32::MAX);
-    assert!(x0 <= x1 && x1 <= WIDTH, "x {x0}..{x1}");
-    assert!(y0 <= y1 && y1 <= HEIGHT, "y {y0}..{y1}");
+    // 40 x 20 pixels in tiles of 16: three columns and two rows, the last 8 x 4 pixels.
+    let live = LiveTiles::all(40, 20, 16);
+    let first = live.tile_rect(0);
+    let last = live.tile_rect(5);
+    assert_eq!(first, (0, 0, 16, 16));
+    assert_eq!(last, (32, 16, 40, 20));
+    let area = |(x0, y0, x1, y1): (u32, u32, u32, u32)| u64::from(x1 - x0) * u64::from(y1 - y0);
+    assert_eq!((area(first), area(last)), (256, 32));
+    for index in [6, 7, 8, u32::MAX] {
+        let rect = live.tile_rect(index);
+        let (x0, y0, x1, y1) = rect;
+        assert!(x0 <= x1 && x1 <= 40, "tile {index}: x {x0}..{x1}");
+        assert!(y0 <= y1 && y1 <= 20, "tile {index}: y {y0}..{y1}");
+        assert_eq!(area(rect), 0, "tile {index}: {rect:?}");
+    }
 }
 
+/// The run ends at the sample-index overflow step and its tiles stay live; an unchecked
+/// add wraps and continues.
 #[test]
 fn a_run_stops_before_the_sample_index_overflows_and_keeps_its_tiles_live() {
     let mut run = AdaptiveRun::new(settings(16, 16, 64, 0.05), 16, 16)
@@ -261,7 +287,123 @@ fn a_run_stops_before_the_sample_index_overflows_and_keeps_its_tiles_live() {
 
 #[test]
 fn without_growing_passes_every_pass_is_pass_spp_long() {
-    let ends = pass_ends(settings(16, 512, 8192, 1e-6), false);
+    let ends = pass_ends(settings(16, 512, 8192, 1e-6), false, None);
     assert_eq!(ends.len(), 512);
     assert!(ends.iter().zip(1_u32..).all(|(&end, k)| end == 16 * k));
+}
+
+#[test]
+fn a_limit_shortens_growing_passes_in_whole_steps() {
+    let limited = |longest| pass_ends(settings(16, 512, 8192, 1e-6), true, longest);
+
+    let ends = limited(Some(100));
+    let mut before = 0;
+    for &end in &ends {
+        assert!(end - before <= 96, "pass ending at {end}");
+        assert_eq!((end - before) % 16, 0, "pass ending at {end}");
+        before = end;
+    }
+    assert_eq!(
+        ends.get(..9),
+        Some(&[16, 32, 64, 128, 224, 320, 416, 512, 576][..])
+    );
+    assert_eq!(ends.last(), Some(&8192));
+
+    for longest in [0, 15] {
+        let ends = limited(Some(longest));
+        assert_eq!(ends.len(), 512, "limit {longest}");
+        assert!(ends.iter().zip(1_u32..).all(|(&end, k)| end == 16 * k));
+    }
+
+    let free = limited(None);
+    assert_eq!(free.len(), 38);
+    assert_eq!(limited(Some(u32::MAX)), free);
+
+    // Asked again with another limit before the pass is finished.
+    let mut run = AdaptiveRun::new(settings(16, 512, 8192, 1e-6), 16, 16)
+        .expect("valid")
+        .with_growing_passes();
+    for _ in 0..3 {
+        run.next_pass().expect("a pass");
+        run.finish_pass_with_tile_errors(&[]);
+    }
+    assert_eq!(run.samples_done(), 64);
+    let short = run.next_pass_within(0).expect("a short pass");
+    assert_eq!((short.first_sample, short.spp), (64, 16));
+    let long = run.next_pass().expect("the run's own pass");
+    assert_eq!((long.first_sample, long.spp), (64, 64));
+    run.finish_pass_with_tile_errors(&[]);
+    assert_eq!(run.samples_done(), 128);
+}
+
+#[test]
+fn a_new_cap_continues_the_run_and_keeps_stopped_tiles_stopped() {
+    let mut run = AdaptiveRun::new(settings(16, 16, 64, 0.05), WIDTH, HEIGHT).expect("valid");
+    let pixels = (WIDTH * HEIGHT) as usize;
+    let (mut sum, mut half) = (vec![Vec3::ZERO; pixels], vec![Vec3::ZERO; pixels]);
+    while let Some(pass) = run.next_pass() {
+        trace_pass(&pass, WIDTH, &clean_left_noisy_right, &mut sum, &mut half);
+        run.finish_pass(&sum, &half, 1.0);
+    }
+    assert!(run.next_pass().is_none());
+
+    assert_eq!(run.set_max_spp(96), Ok(()));
+    let pass = run.next_pass().expect("the run goes on");
+    assert_eq!((pass.first_sample, pass.spp), (64, 16));
+    assert_eq!(pass.live.indices(), [1, 2]);
+    assert_eq!(run.pixel_spp(0, 0), 16);
+
+    assert_eq!(
+        run.set_max_spp(8),
+        Err(AdaptiveSettingsError::SampleCounts {
+            pass_spp: 16,
+            min_spp: 16,
+            max_spp: 8,
+        })
+    );
+    assert_eq!(run.settings().max_spp, 96);
+    assert_eq!(run.next_pass(), Some(pass));
+
+    assert_eq!(run.set_max_spp(96), Ok(()));
+    run.finish_pass(&sum, &half, 1.0);
+    assert_eq!(run.samples_done(), 64, "the pending pass was dropped");
+}
+
+#[test]
+fn the_running_sum_gives_every_pixel_its_own_mean_at_one_count() {
+    let mut run = AdaptiveRun::new(settings(16, 16, 64, 0.05), WIDTH, HEIGHT).expect("valid");
+    let pixels = (WIDTH * HEIGHT) as usize;
+    let (mut sum, mut half) = (vec![Vec3::ZERO; pixels], vec![Vec3::ZERO; pixels]);
+    while let Some(pass) = run.next_pass() {
+        trace_pass(&pass, WIDTH, &clean_left_noisy_right, &mut sum, &mut half);
+        run.finish_pass(&sum, &half, 1.0);
+    }
+
+    let mut out = Vec::new();
+    run.running_sum_into(&sum, &mut out);
+    let storage = out.as_ptr();
+    run.running_sum_into(&sum, &mut out);
+    assert_eq!(out.as_ptr(), storage, "the storage is reused");
+
+    assert_eq!(out.len(), 768);
+    for (index, (total, mean)) in out.iter().zip(run.resolve(&sum)).enumerate() {
+        let got = *total / 64.0;
+        assert!(
+            (got - mean).abs().max_element() <= 1e-5 * mean.abs().max_element(),
+            "pixel {index}: {got} vs {mean}"
+        );
+    }
+    assert_eq!(out[3], Vec3::splat(32.0));
+    let width = WIDTH as usize;
+    for (index, (total, own)) in out.iter().zip(&sum).enumerate() {
+        if index % width >= 16 {
+            assert_eq!(total, own, "pixel {index} of a live tile");
+        }
+    }
+
+    let fresh = AdaptiveRun::new(settings(16, 16, 64, 0.05), WIDTH, HEIGHT).expect("valid");
+    fresh.running_sum_into(&sum, &mut out);
+    assert_eq!(out, sum, "no pass yet: copied");
+    run.running_sum_into(&sum[..10], &mut out);
+    assert_eq!(out.len(), 10);
 }

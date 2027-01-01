@@ -50,7 +50,8 @@ pub struct RangeFilter {
     pub include_ignored: bool,
     /// Zero or more tilt-performance predicates (see `crate::model::performance`),
     /// combined by `AND`. Empty (default) means no performance filtering. A design with
-    /// no stored tilt curves can never satisfy an active filter and is excluded exactly
+    /// no current tilt curves (none stored, or only those of another figure model) can never
+    /// satisfy an active filter and is excluded exactly
     /// as if it failed the predicate -- see
     /// `Database::search_diagrams_with_performance_exclusions` for the count of those.
     pub performance: Vec<PerformanceFilter>,
@@ -82,7 +83,7 @@ impl RangeFilter {
 /// The result of `Database::search_diagrams_with_performance_exclusions`.
 ///
 /// The normal search results plus how many otherwise-matching designs were dropped
-/// because they have no stored tilt curves to test an active
+/// because they have no current tilt curves to test an active
 /// [`RangeFilter::performance`] predicate against. A separate type, so `search_diagrams`
 /// keeps its return type.
 #[derive(Debug, Clone)]
@@ -90,7 +91,7 @@ pub struct PerformanceSearchResult {
     /// Rows of the current page.
     pub items: Vec<DiagramListItem>,
     /// How many designs matched every active filter *except* the performance ones, but
-    /// were excluded for having no stored tilt curves -- `0` whenever
+    /// were excluded for having no current tilt curves -- `0` whenever
     /// `RangeFilter::performance` is empty. Does NOT count designs that have curves but
     /// genuinely failed the performance predicate -- those are ordinary non-matches.
     pub excluded_for_missing_curves: usize,
@@ -105,7 +106,7 @@ pub struct PerformanceSearchResult {
 /// `Database::get_attribute_ranges`/`RANGE_BOUND_PERCENTILE`) so a handful of
 /// data-entry errors can't compress the rest of the catalogue into a sliver of the
 /// slider's travel. Rows beyond this bound are not excluded from search.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AttributeRanges {
     /// Observed (min, max) refractive index.
     pub ri: (f64, f64),
@@ -115,4 +116,7 @@ pub struct AttributeRanges {
     pub volume: (f64, f64),
     /// Observed (min, max) facet count.
     pub facets: (i64, i64),
+    /// The stored values that are not numbers and are left out of the bounds above; empty when
+    /// the bounds cover every design. Non-empty marks the bounds as incomplete.
+    pub left_out: Vec<crate::model::damaged::DamagedRow>,
 }

@@ -46,14 +46,61 @@ pub fn brush_radius_mm(radius_px: f64, extent_mm: f64) -> f64 {
     (radius * extent * EXTENT_PER_BRUSH_PIXEL).max(0.1)
 }
 
+/// The centre of every triangle of the rough's own surface, sorted by the centre's x; an
+/// inclusion is never painted.
+///
+/// Built once per mesh, so a brush click looks at the triangles whose centre is within the
+/// radius along x only, not at every triangle of the mesh.
+#[derive(Debug, Clone)]
+pub struct PickIndex {
+    centres: Vec<DVec3>,
+    /// `(centre x, triangle)`, ascending by x then by triangle.
+    by_x: Vec<(f64, u32)>,
+}
+
+impl PickIndex {
+    /// The index of `mesh`.
+    #[must_use]
+    pub fn new(mesh: &RoughMesh) -> Self {
+        let vertices = mesh.vertices();
+        // The outer triangles come first, so their numbers are those of the whole mesh.
+        let centres: Vec<DVec3> = mesh
+            .outer_triangles()
+            .iter()
+            .map(|tri| {
+                let [a, b, c] = tri.map(|i| vertices[i as usize]);
+                (a + b + c) / 3.0
+            })
+            .collect();
+        let mut by_x: Vec<(f64, u32)> = (0_u32..).zip(&centres).map(|(i, c)| (c.x, i)).collect();
+        by_x.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        Self { centres, by_x }
+    }
+
+    /// The triangles whose centre x lies in `lo..=hi`, in the index's order.
+    fn candidates(&self, lo: f64, hi: f64) -> impl Iterator<Item = u32> + '_ {
+        let start = self.by_x.partition_point(|(x, _)| *x < lo);
+        self.by_x[start..]
+            .iter()
+            .take_while(move |(x, _)| *x <= hi)
+            .map(|(_, i)| *i)
+    }
+}
+
 /// The triangles a brush of `radius_mm` paints for a click along `ray`.
 ///
 /// The triangle the ray hits first, and every triangle whose centre lies within the radius of
 /// the hit point, close to the hit triangle's plane and facing the same way (so the brush does
-/// not reach through a thin stone to its back). Ascending triangle numbers; empty when the ray
-/// misses.
+/// not reach through a thin stone to its back). Only the rough's own surface is painted; an
+/// inclusion is never painted. Ascending triangle numbers; empty when the ray misses. `index`
+/// is [`PickIndex::new`] of `mesh`.
 #[must_use]
-pub fn triangles_under_brush(mesh: &RoughMesh, ray: &MeshRay, radius_mm: f64) -> Vec<u32> {
+pub fn triangles_under_brush(
+    mesh: &RoughMesh,
+    index: &PickIndex,
+    ray: &MeshRay,
+    radius_mm: f64,
+) -> Vec<u32> {
     if !(ray.dir.is_finite() && ray.origin.is_finite() && ray.dir.length() > 0.0) {
         return Vec::new();
     }
@@ -62,20 +109,21 @@ pub fn triangles_under_brush(mesh: &RoughMesh, ray: &MeshRay, radius_mm: f64) ->
     };
     let point = ray.origin + ray.dir * hit.t;
     let radius = radius_mm.max(0.0);
-    let vertices = mesh.vertices();
     let mut out = vec![hit.triangle];
-    for (index, tri) in (0_u32..).zip(mesh.triangles().iter()) {
-        if index == hit.triangle {
+    for triangle in index.candidates(point.x - radius, point.x + radius) {
+        if triangle == hit.triangle {
             continue;
         }
-        let [a, b, c] = tri.map(|i| vertices[i as usize]);
-        let centre = (a + b + c) / 3.0;
-        let normal = (b - a).cross(c - a).normalize_or_zero();
-        if (centre - point).length() <= radius
+        let at = triangle as usize;
+        let Some(centre) = index.centres.get(at) else {
+            continue;
+        };
+        let normal = mesh.triangle_plane(triangle).0;
+        if (*centre - point).length() <= radius
             && normal.dot(hit.normal) >= MIN_FACING
-            && hit.normal.dot(centre - point).abs() <= 0.5 * radius
+            && hit.normal.dot(*centre - point).abs() <= 0.5 * radius
         {
-            out.push(index);
+            out.push(triangle);
         }
     }
     out.sort_unstable();
@@ -85,36 +133,78 @@ pub fn triangles_under_brush(mesh: &RoughMesh, ray: &MeshRay, radius_mm: f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::rough_colour::wizard::fitwork::{SurfaceChoice, surface_map};
+    use crate::gui::rough_colour::wizard::{
+        fitwork::{SurfaceChoice, surface_map},
+        test_fixtures::{cube, cube_at},
+    };
+    use std::sync::Arc;
+
+    /// The production call with an index built for the mesh (shadows the glob import).
+    fn triangles_under_brush(mesh: &RoughMesh, ray: &MeshRay, radius_mm: f64) -> Vec<u32> {
+        super::triangles_under_brush(mesh, &PickIndex::new(mesh), ray, radius_mm)
+    }
+
+    /// The indexed brush paints exactly the triangles a scan of every outer triangle would, and
+    /// the index offers only the triangles within the radius along x.
+    #[test]
+    fn the_pick_index_gives_what_a_full_scan_gives_and_looks_at_few_triangles() {
+        for mesh in [Arc::unwrap_or_clone(cube()), cube_with_inclusion()] {
+            check_index_against_a_scan(&mesh);
+        }
+    }
+
+    fn check_index_against_a_scan(mesh: &RoughMesh) {
+        let index = PickIndex::new(mesh);
+        for (ray, radius) in [
+            (ray_at_plus_z(1.0, -1.0), 0.01),
+            (ray_at_plus_z(1.0, -1.0), 20.0),
+            (ray_at_plus_z(4.5, 0.0), 6.0),
+            (ray_at_plus_z(-3.0, 2.0), 3.0),
+        ] {
+            let hit = mesh.first_hit(ray.origin, ray.dir, 0.0).expect("a hit");
+            let point = ray.origin + ray.dir * hit.t;
+            let mut scanned = vec![hit.triangle];
+            for (i, tri) in (0_u32..).zip(mesh.outer_triangles().iter()) {
+                let [a, b, c] = tri.map(|v| mesh.vertices()[v as usize]);
+                let centre = (a + b + c) / 3.0;
+                let normal = mesh.triangle_plane(i).0;
+                if i != hit.triangle
+                    && (centre - point).length() <= radius
+                    && normal.dot(hit.normal) >= MIN_FACING
+                    && hit.normal.dot(centre - point).abs() <= 0.5 * radius
+                {
+                    scanned.push(i);
+                }
+            }
+            scanned.sort_unstable();
+            assert_eq!(
+                super::triangles_under_brush(mesh, &index, &ray, radius),
+                scanned
+            );
+        }
+        let looked_at = index.candidates(4.9, 5.1).count();
+        assert!(looked_at < 12, "{looked_at} of 12 triangles looked at");
+    }
+
+    #[test]
+    fn the_brush_never_paints_an_inclusion_under_the_surface() {
+        let mesh = cube_with_inclusion();
+        assert_eq!(mesh.triangles().len(), 24);
+        assert_eq!(mesh.outer_triangles().len(), 12);
+        let top: Vec<u32> = top_face(&mesh).into_iter().filter(|&t| t < 12).collect();
+        assert_eq!(top.len(), 2);
+        let small = triangles_under_brush(&mesh, &ray_at_plus_z(1.0, -1.0), 4.0);
+        assert!(small.iter().all(|&t| t < 12), "{small:?}");
+        let large = triangles_under_brush(&mesh, &ray_at_plus_z(1.0, -1.0), 20.0);
+        assert_eq!(large, top);
+    }
     use pleochroma_cut_core::rough_plan::colour_fit::forward::SurfaceClass;
     use std::collections::BTreeSet;
 
-    /// An axis-aligned cube of edge 10 mm centred on the origin, two triangles per face, wound
-    /// outward.
-    fn cube() -> RoughMesh {
-        let h = 5.0;
-        let points: Vec<DVec3> = (0..8)
-            .map(|i| {
-                DVec3::new(
-                    if i & 1 == 0 { -h } else { h },
-                    if i & 2 == 0 { -h } else { h },
-                    if i & 4 == 0 { -h } else { h },
-                )
-            })
-            .collect();
-        let quads: [[u32; 4]; 6] = [
-            [1, 3, 7, 5], // +x
-            [0, 4, 6, 2], // -x
-            [2, 6, 7, 3], // +y
-            [0, 1, 5, 4], // -y
-            [4, 5, 7, 6], // +z
-            [0, 2, 3, 1], // -z
-        ];
-        let tris: Vec<[u32; 3]> = quads
-            .iter()
-            .flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]])
-            .collect();
-        RoughMesh::new(&points, &tris).expect("a closed cube")
+    /// The cube of edge 10 mm with a small one inside, its top 0.3 mm under the +z face.
+    fn cube_with_inclusion() -> RoughMesh {
+        let inner = Arc::unwrap_or_clone(cube_at(0.4, DVec3::new(0.0, 0.0, 4.3)));
+        RoughMesh::with_inclusions(&cube(), &[inner]).expect("it lies inside")
     }
 
     /// The triangles of the +z face, found by their planes (the mesh may number them its own way).

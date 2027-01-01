@@ -1,196 +1,382 @@
-//! A single background thread fed through a one-slot "latest request wins" mailbox.
+//! A lazy background worker with one waiting request and a flag for overtaken work.
 
-use std::{
-    any::Any,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, PoisonError, mpsc},
+use super::{
+    background::guarded,
+    thread_start::{start_thread, start_view_worker},
 };
-use tracing::error;
+use std::{
+    fmt, io,
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-/// A single background thread fed through a one-slot "latest request wins"
-/// mailbox. Dropping it drops the wake-up sender, which ends the thread once it
-/// finishes whatever it is processing.
-///
-/// A panic inside the handler is caught and logged; the thread keeps serving later
-/// requests, so one bad job never silences the worker.
-pub struct LatestWorker<R: Send + 'static> {
-    slot: Arc<Mutex<Option<R>>>,
-    wake: mpsc::Sender<()>,
+/// A worker's view of whether a newer request or a cancellation overtook it.
+pub struct Turn {
+    superseded: Arc<AtomicBool>,
 }
 
-/// The readable text of a panic payload.
-fn panic_text(payload: &(dyn Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("a payload that is not text")
+impl Turn {
+    #[must_use]
+    pub fn superseded(&self) -> bool {
+        self.flag().load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn flag(&self) -> &AtomicBool {
+        &self.superseded
+    }
+
+    /// The same flag, for an answer that will land after this turn has ended.
+    #[must_use]
+    pub fn shared(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.superseded)
+    }
+}
+
+/// A request whose worker could not start.
+pub struct Refused<R> {
+    pub request: Box<R>,
+    pub error: io::Error,
+}
+
+impl<R> fmt::Debug for Refused<R> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("Refused")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Queue<R> {
+    pending: Option<R>,
+    // The last turn stays reachable after work ended, until the next turn begins.
+    running: Option<Arc<AtomicBool>>,
+    started: bool,
+    closed: bool,
+}
+
+impl<R> Queue<R> {
+    fn mark_overtaken(&self) {
+        if let Some(flag) = &self.running {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn cancel(&mut self) -> Option<R> {
+        self.mark_overtaken();
+        self.pending.take()
+    }
+}
+
+type Handler<R> = Box<dyn FnMut(R, &Turn) + Send>;
+
+struct Shared<R> {
+    queue: Mutex<Queue<R>>,
+    wake: Condvar,
+    handle: Mutex<Handler<R>>,
+}
+
+impl<R> Shared<R> {
+    fn next(&self) -> Option<(R, Turn)> {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self.wake
+            .wait_while(queue, |queue| !queue.closed && queue.pending.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        if queue.closed {
+            return None;
+        }
+        let request = queue.pending.take()?;
+        let turn = Turn { superseded: Arc::new(AtomicBool::new(false)) };
+        queue.running = Some(turn.shared());
+        drop(queue);
+        Some((request, turn))
+    }
+
+    fn run(&self) {
+        while let Some((request, turn)) = self.next() {
+            let mut handle = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+            handle(request, &turn);
+        }
+    }
+}
+
+enum Ownership {
+    Detached,
+    View,
+}
+
+/// One worker thread with at most one waiting request, started on the first submit.
+///
+/// Dropping it drops the waiting request and raises the flag of the running one. The thread
+/// ends when the running request returns. The harness joins workers owned by a view.
+pub struct LatestWorker<R: Send + 'static> {
+    name: &'static str,
+    ownership: Ownership,
+    shared: Arc<Shared<R>>,
 }
 
 impl<R: Send + 'static> LatestWorker<R> {
-    /// Spawns the thread, running `handle` for each request it picks up. A panic in
-    /// `handle` is logged and the thread carries on with the next request; `on_panic`
-    /// runs on the worker thread after such a panic. The owner posts whatever it needs
-    /// to the UI thread from there (for example an error for the request that was
-    /// lost). A panic inside `on_panic` is caught and logged as well.
-    pub fn spawn_with_panic_hook(
-        name: &str,
-        mut handle: impl FnMut(R) + Send + 'static,
-        on_panic: impl Fn() + Send + Sync + 'static,
+    /// Keeps the handler ready for the first request. The failure callback receives the
+    /// request's key when the handler panics, and the worker carries on.
+    pub fn new<K>(
+        name: &'static str,
+        key: impl Fn(&R) -> K + Send + 'static,
+        mut handle: impl FnMut(R, &Turn) + Send + 'static,
+        mut failed: impl FnMut(K, &str) + Send + 'static,
     ) -> Self {
-        let slot: Arc<Mutex<Option<R>>> = Arc::new(Mutex::new(None));
-        let (wake, rx) = mpsc::channel::<()>();
-        let thread_slot = Arc::clone(&slot);
-        let thread_name = name.to_string();
-        let spawned = std::thread::Builder::new()
-            .name(name.to_string())
-            .spawn(move || {
-                for () in rx {
-                    let request = thread_slot
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take();
-                    let Some(request) = request else { continue };
-                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handle(request))) {
-                        error!(
-                            "The {thread_name} thread panicked on a request ({}); it keeps running.",
-                            panic_text(payload.as_ref())
-                        );
-                        if let Err(hook_payload) = catch_unwind(AssertUnwindSafe(&on_panic)) {
-                            error!(
-                                "The {thread_name} panic hook panicked too ({}).",
-                                panic_text(hook_payload.as_ref())
-                            );
-                        }
-                    }
-                }
-            });
-        if let Err(spawn_error) = spawned {
-            error!("Could not start the {name} thread: {spawn_error}");
+        let handle: Handler<R> = Box::new(move |request, turn: &Turn| {
+            let key = guarded(name, || key(&request));
+            if let Err(text) = guarded(name, || handle(request, turn))
+                && let Ok(key) = key
+            {
+                let _ = guarded(name, || failed(key, &text));
+            }
+        });
+        Self {
+            name,
+            ownership: Ownership::Detached,
+            shared: Arc::new(Shared {
+                queue: Mutex::new(Queue { pending: None, running: None, started: false, closed: false }),
+                wake: Condvar::new(),
+                handle: Mutex::new(handle),
+            }),
         }
-        Self { slot, wake }
     }
 
-    /// Replaces any not-yet-started request with `request` and wakes the thread.
-    /// Returns `false` when the thread is gone (it never started), so nothing will
-    /// ever handle the request.
-    pub fn submit(&self, request: R) -> bool {
-        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
-        self.wake.send(()).is_ok()
+    /// Starts this worker in the current window's registry so its child workers
+    /// belong to that same window.
+    pub fn new_for_view<K>(
+        name: &'static str,
+        key: impl Fn(&R) -> K + Send + 'static,
+        handle: impl FnMut(R, &Turn) + Send + 'static,
+        failed: impl FnMut(K, &str) + Send + 'static,
+    ) -> Self {
+        let mut worker = Self::new(name, key, handle, failed);
+        worker.ownership = Ownership::View;
+        worker
+    }
+
+    /// Makes a worker whose thread is always refused.
+    #[cfg(test)]
+    pub(crate) fn without_thread() -> Self {
+        let worker = Self::new("no-worker", |_| (), |_, _| {}, |(), _| {});
+        worker.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        worker
+    }
+
+    /// Marks running work overtaken and returns any waiting request this one replaced.
+    ///
+    /// # Errors
+    ///
+    /// When the thread cannot start, returns the request to the caller. A later submit tries
+    /// again.
+    pub fn submit(&self, request: R) -> Result<Option<R>, Refused<R>> {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.closed {
+            return Err(Refused {
+                request: Box::new(request),
+                error: io::Error::other("the worker thread is closed"),
+            });
+        }
+        if !queue.started {
+            let shared = Arc::clone(&self.shared);
+            let run = move || shared.run();
+            let start = match self.ownership {
+                Ownership::Detached => start_thread(self.name, run).map(drop),
+                Ownership::View => start_view_worker(self.name, run),
+            };
+            if let Err(error) = start {
+                return Err(Refused { request: Box::new(request), error });
+            }
+            queue.started = true;
+        }
+        queue.mark_overtaken();
+        let old = queue.pending.replace(request);
+        drop(queue);
+        self.shared.wake.notify_one();
+        Ok(old)
+    }
+
+    /// Marks running work cancelled and takes the waiting request, if any.
+    pub fn cancel(&self) -> Option<R> {
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).cancel()
+    }
+}
+
+impl<R: Send + 'static> Drop for LatestWorker<R> {
+    fn drop(&mut self) {
+        let pending = {
+            let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.closed = true;
+            queue.cancel()
+        };
+        self.shared.wake.notify_one();
+        drop(pending);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::harness_support::refuse_next_thread;
+    use std::{sync::mpsc, time::Duration};
 
-    /// Long enough for a loaded machine, short enough that a hang fails the test.
     const WAIT: Duration = Duration::from_secs(10);
 
-    /// A worker whose panic hook does nothing.
-    fn plain(name: &str, handle: impl FnMut(u32) + Send + 'static) -> LatestWorker<u32> {
-        LatestWorker::spawn_with_panic_hook(name, handle, || {})
-    }
-
     #[test]
-    fn a_panicking_request_does_not_stop_the_next_one() {
-        let (seen_tx, seen_rx) = mpsc::channel::<u32>();
-        let (hook_tx, hook_rx) = mpsc::channel::<()>();
-        let worker = LatestWorker::spawn_with_panic_hook(
-            "test-panic",
-            move |n: u32| {
-                assert_ne!(n, 0, "the first request panics on purpose");
-                let _ = seen_tx.send(n);
+    fn a_newer_request_flags_the_running_one_and_comes_back_when_replaced() {
+        let (start_tx, start_rx) = mpsc::channel();
+        let (open, gate) = mpsc::channel();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let worker = LatestWorker::new(
+            "t",
+            |n: &u32| *n,
+            move |n, turn| {
+                start_tx.send((n, turn.shared())).expect("the test observes the request");
+                if n == 0 || n == 3 {
+                    gate.recv_timeout(WAIT).expect("the gate opens");
+                    seen_tx.send((n, turn.superseded())).expect("the test observes the flag");
+                }
             },
-            move || {
-                let _ = hook_tx.send(());
-            },
+            |_, _| {},
         );
-        assert!(worker.submit(0));
-        hook_rx
-            .recv_timeout(WAIT)
-            .expect("the panic hook runs after the handler panicked");
-        assert!(worker.submit(1));
-        assert_eq!(seen_rx.recv_timeout(WAIT), Ok(1));
+
+        assert_eq!(worker.submit(0).expect("worker starts"), None);
+        let (started, flag) = start_rx.recv_timeout(WAIT).expect("request begins");
+        assert_eq!(started, 0);
+        assert!(!flag.load(Ordering::Acquire));
+        assert_eq!(worker.submit(1).expect("request waits"), None);
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(worker.submit(2).expect("new request wins"), Some(1));
+        open.send(()).expect("the first gate opens");
+        assert_eq!(seen_rx.recv_timeout(WAIT), Ok((0, true)));
+        assert_eq!(start_rx.recv_timeout(WAIT).expect("latest request").0, 2);
+
+        worker.submit(3).expect("next request");
+        let (started, flag) = start_rx.recv_timeout(WAIT).expect("cancellable request begins");
+        assert_eq!(started, 3);
+        assert!(!flag.load(Ordering::Acquire));
+        assert_eq!(worker.submit(4).expect("a request waits"), None);
+        assert_eq!(worker.cancel(), Some(4));
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(worker.cancel(), None);
+        open.send(()).expect("the second gate opens");
+        assert_eq!(seen_rx.recv_timeout(WAIT), Ok((3, true)));
+        worker.submit(5).expect("request after cancellation");
+        assert_eq!(start_rx.recv_timeout(WAIT).expect("request after cancellation").0, 5);
     }
 
     #[test]
-    fn the_plain_spawn_also_survives_a_panic() {
-        let (seen_tx, seen_rx) = mpsc::channel::<u32>();
-        let (first_tx, first_rx) = mpsc::channel::<()>();
-        let worker = plain("test-plain-panic", move |n: u32| {
-            if n == 0 {
-                let _ = first_tx.send(());
-                panic!("the first request panics on purpose");
-            }
-            let _ = seen_tx.send(n);
-        });
-        assert!(worker.submit(0));
-        first_rx.recv_timeout(WAIT).expect("the first request ran");
-        assert!(worker.submit(1));
-        assert_eq!(seen_rx.recv_timeout(WAIT), Ok(1));
+    fn the_flag_of_a_finished_request_is_still_raised_by_the_next_one() {
+        let (flag_tx, flag_rx) = mpsc::channel();
+        let worker = LatestWorker::new(
+            "t",
+            |n: &u32| *n,
+            move |n, turn| flag_tx.send((n, turn.shared())).expect("the test observes the flag"),
+            |_, _| {},
+        );
+        worker.submit(5).expect("first request");
+        let (first, flag5) = flag_rx.recv_timeout(WAIT).expect("first flag");
+        assert_eq!(first, 5);
+        drop(worker.shared.handle.lock().expect("first handler has returned"));
+        assert!(!flag5.load(Ordering::Acquire));
+
+        worker.submit(6).expect("second request");
+        let (second, flag6) = flag_rx.recv_timeout(WAIT).expect("second flag");
+        assert_eq!(second, 6);
+        drop(worker.shared.handle.lock().expect("second handler has returned"));
+        assert!(flag5.load(Ordering::Acquire));
+        assert!(!flag6.load(Ordering::Acquire));
+        assert_eq!(worker.cancel(), None);
+        assert!(flag6.load(Ordering::Acquire));
     }
 
     #[test]
-    fn only_the_latest_waiting_request_is_handled() {
-        let (seen_tx, seen_rx) = mpsc::channel::<u32>();
-        let (started_tx, started_rx) = mpsc::channel::<()>();
-        let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let worker = plain("test-latest", move |n: u32| {
-            let _ = seen_tx.send(n);
-            if n == 0 {
-                let _ = started_tx.send(());
-                let _ = gate_rx.recv();
-            }
-        });
-        assert!(worker.submit(0));
-        started_rx
-            .recv_timeout(WAIT)
-            .expect("the first request started");
-        // The handler is blocked inside request 0; these 100 replace one another in the
-        // one-slot mailbox, so only the last of them (100) is ever picked up.
-        for n in 1..=100 {
-            assert!(worker.submit(n));
+    fn a_refused_start_hands_the_request_back_and_the_next_submit_starts() {
+        let (send, receive) = mpsc::channel();
+        let worker = LatestWorker::new(
+            "t",
+            |n: &u32| *n,
+            move |n, _| send.send(n).expect("the test observes the request"),
+            |_, _| {},
+        );
+        assert!(!worker.shared.queue.lock().expect("queue").started);
+        let fault = refuse_next_thread("t");
+        assert!(!fault.reached());
+        let refused = worker.submit(1).expect_err("the start is refused");
+        assert!(fault.reached());
+        assert_eq!(*refused.request, 1);
+        assert_eq!(refused.error.to_string(), "refused by the UI harness");
+        assert_eq!(receive.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(worker.submit(2).expect("the second start works"), None);
+        assert_eq!(receive.recv_timeout(WAIT), Ok(2));
+
+        let closed = LatestWorker::<u32>::without_thread();
+        for n in [3, 4] {
+            assert_eq!(*closed.submit(n).expect_err("there is no thread").request, n);
         }
-        gate_tx.send(()).expect("the handler is waiting");
-        assert_eq!(seen_rx.recv_timeout(WAIT), Ok(0));
-        assert_eq!(seen_rx.recv_timeout(WAIT), Ok(100));
-        assert_eq!(
-            seen_rx.recv_timeout(Duration::from_millis(200)),
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "nothing else was handled"
-        );
     }
 
     #[test]
     fn dropping_the_worker_ends_its_thread() {
-        let (alive_tx, alive_rx) = mpsc::channel::<()>();
-        let worker = plain("test-drop", move |_: u32| {
-            // Holding the sender in the handler ties its lifetime to the thread's.
-            let _ = &alive_tx;
-        });
-        assert_eq!(
-            alive_rx.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "the thread is alive while the worker is"
+        let (send, receive) = mpsc::channel();
+        let worker = LatestWorker::new(
+            "t",
+            |n: &u32| *n,
+            move |n, _| send.send(n).expect("the test observes the request"),
+            |_, _| {},
         );
+        worker.submit(1).expect("worker starts");
+        assert_eq!(receive.recv_timeout(WAIT), Ok(1));
         drop(worker);
         assert_eq!(
-            alive_rx.recv_timeout(WAIT),
-            Err(mpsc::RecvTimeoutError::Disconnected),
-            "the handler, and with it the sender, is gone once the thread ended"
+            receive.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
         );
     }
 
     #[test]
-    fn submitting_to_a_worker_without_a_thread_reports_it() {
-        let (wake, rx) = mpsc::channel::<()>();
-        drop(rx);
-        let worker = LatestWorker::<u32> {
-            slot: Arc::new(Mutex::new(None)),
-            wake,
-        };
-        assert!(!worker.submit(1));
+    fn a_panic_reports_its_own_request_and_nothing_runs_after_the_drop() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (failed_tx, failed_rx) = mpsc::channel();
+        let (open, gate) = mpsc::channel();
+        let worker = LatestWorker::new(
+            "t",
+            |n: &u32| *n,
+            move |n, turn| match n {
+                6 | 7 => panic!("boom"),
+                _ => {
+                    started_tx.send((n, turn.shared())).expect("test receiver");
+                    if n == 1 {
+                        gate.recv_timeout(WAIT).expect("gate opens after drop");
+                    }
+                }
+            },
+            move |key, text| {
+                failed_tx.send((key, text.to_owned())).expect("test receiver");
+                assert_ne!(key, 6, "the failure handler panics too");
+            },
+        );
+
+        worker.submit(7).expect("the panicking request starts");
+        assert_eq!(failed_rx.recv_timeout(WAIT), Ok((7, "boom".to_owned())));
+        worker.submit(8).expect("a request after panic");
+        assert_eq!(started_rx.recv_timeout(WAIT).expect("first recovery").0, 8);
+        worker.submit(6).expect("a request whose failure handler panics");
+        assert_eq!(failed_rx.recv_timeout(WAIT), Ok((6, "boom".to_owned())));
+        worker.submit(9).expect("a request after the callback panic");
+        assert_eq!(started_rx.recv_timeout(WAIT).expect("second recovery").0, 9);
+        assert_eq!(failed_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        worker.submit(1).expect("a blocked request");
+        let (started, flag) = started_rx.recv_timeout(WAIT).expect("blocked request starts");
+        assert_eq!(started, 1);
+        worker.submit(2).expect("a request waits");
+        drop(worker);
+        assert!(flag.load(Ordering::Acquire));
+        open.send(()).expect("release the blocked request");
+        assert!(matches!(started_rx.recv_timeout(WAIT), Err(mpsc::RecvTimeoutError::Disconnected)));
     }
 }

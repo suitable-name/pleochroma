@@ -304,6 +304,9 @@ fn sort_orders() {
 }
 
 /// The title sort places an accented title by its base letter, like the SQL `sort_key()`.
+///
+/// The in-memory title sort is accent-aware, so
+/// the accented "Emeraude" sorts between "Diamond" and "Fancy", not after "Zircon".
 #[test]
 fn the_title_sort_places_an_accented_title_by_its_base_letter() {
     let records = [
@@ -395,6 +398,54 @@ fn the_text_match_without_a_copy_agrees_with_lowercasing() {
     assert_eq!(run(&records, "cut ang"), vec![1]);
     assert_eq!(run(&records, "GR\u{c4}"), vec![1]);
     assert_eq!(run(&records, "gr\u{e4}"), Vec::<i64>::new());
+}
+
+/// A record that fails a cheap predicate (shape, ignored, id) never reaches the text
+/// test, which is the only step that writes the scratch buffer.
+#[test]
+fn the_text_test_runs_after_the_cheap_predicates() {
+    let mut hit = record(1, "Emerald cut");
+    hit.shape = Some("Round".to_owned());
+    let mut wrong_shape = hit.clone();
+    wrong_shape.shape = Some("Oval".to_owned());
+    let mut ignored = hit.clone();
+    ignored.ignored = true;
+    let range = RangeFilter::default();
+    let filter = Filter::new("emerald", "Round", "All", &range, SearchOptions::default());
+
+    let mut scratch = String::from("SENTINEL");
+    assert!(!filter.accepts(&wrong_shape, &mut scratch));
+    assert!(!filter.accepts(&ignored, &mut scratch));
+    assert_eq!(scratch, "SENTINEL", "the text test must not have run");
+
+    assert!(filter.accepts(&hit, &mut scratch));
+    assert_eq!(
+        scratch, "emerald cut",
+        "the accepted record was folded in the scratch"
+    );
+}
+
+/// The text test builds every folded field in one reused buffer, so a walk over many
+/// records allocates nothing per record once the buffer is large enough.
+#[test]
+fn the_text_test_reuses_one_scratch_buffer_for_every_record() {
+    let records: Vec<SearchRecord> = (0..200)
+        .map(|id| {
+            let mut r = record(id, "Some Long Title Of A Design");
+            r.designer_info = Some("A Designer; A Citation".to_owned());
+            r.notes = vec!["note one".to_owned(), "note two".to_owned()];
+            r
+        })
+        .collect();
+    let range = RangeFilter::default();
+    let filter = Filter::new("zzz", "All", "All", &range, SearchOptions::default());
+    let mut scratch = String::with_capacity(256);
+    let (pointer, capacity) = (scratch.as_ptr(), scratch.capacity());
+    for r in &records {
+        assert!(!filter.accepts(r, &mut scratch));
+    }
+    assert_eq!(scratch.as_ptr(), pointer, "the buffer was reallocated");
+    assert_eq!(scratch.capacity(), capacity);
 }
 
 #[test]

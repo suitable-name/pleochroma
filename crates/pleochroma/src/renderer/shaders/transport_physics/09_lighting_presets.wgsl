@@ -26,12 +26,19 @@ fn observer_visibility(d: vec3<f32>, observer: vec3<f32>, shadow: vec2<f32>) -> 
     return 1.0 - smoothstep_f32(shadow.x, shadow.y, dot(d, observer));
 }
 
-fn horizon_blend(d: vec3<f32>) -> f32 {
-    return smoothstep_f32(-0.05, 0.05, d.y);
+// `rig::horizon_blend_cos`: the blend of a direction whose cosine to the zenith is `c`.
+fn horizon_blend_cos(c: f32) -> f32 {
+    return smoothstep_f32(-0.05, 0.05, c);
 }
 
-fn sample_iso_hemisphere(d: vec3<f32>, spec_power: f32, exposure: f32, observer: vec3<f32>, shadow: vec2<f32>, tray: f32) -> f32 {
-    let horizon = horizon_blend(d);
+// The blend about the table's zenith `+y`, for the lightings that do not follow the viewer.
+fn horizon_blend(d: vec3<f32>) -> f32 {
+    return horizon_blend_cos(d.y);
+}
+
+// `sky_axis` is the unit zenith of the dome (`rig::height_about`).
+fn sample_iso_hemisphere(d: vec3<f32>, spec_power: f32, exposure: f32, observer: vec3<f32>, shadow: vec2<f32>, tray: f32, sky_axis: vec3<f32>) -> f32 {
+    let horizon = horizon_blend_cos(dot(d, sky_axis));
     let vis = observer_visibility(d, observer, shadow);
     if (tray > 0.0) {
         // Lit tray below the horizon: `fma((1 - h) * vis, tray, h * vis)`.
@@ -69,7 +76,8 @@ fn sample_daylight_dome(
 
 // ASET-style contrast view (model id 4): `optics::raytracer::environment::rig::aset_radiance`.
 // `spec_power` is the wavelength in nm here (the callers pass it for model 4), not an
-// illuminant power. Zones by `d.y` = sin(elevation): green 0-45, red 45-75, blue 75-90.
+// illuminant power. Zones by `dot(d, sky_axis)` = sin(elevation) about the sky axis: green
+// 0-45, red 45-75, blue 75-90.
 const ASET_RED_NM: f32 = 610.0;
 const ASET_GREEN_NM: f32 = 540.0;
 const ASET_BLUE_NM: f32 = 460.0;
@@ -96,10 +104,12 @@ fn aset_radiance(
     shadow: vec2<f32>,
     tray: f32,
     d65: f32,
+    sky_axis: vec3<f32>,
 ) -> f32 {
-    let horizon = horizon_blend(d);
-    let s45 = smoothstep_f32(ASET_EDGE_45_LO, ASET_EDGE_45_HI, d.y);
-    let s75 = smoothstep_f32(ASET_EDGE_75_LO, ASET_EDGE_75_HI, d.y);
+    let height = dot(d, sky_axis);
+    let horizon = horizon_blend_cos(height);
+    let s45 = smoothstep_f32(ASET_EDGE_45_LO, ASET_EDGE_45_HI, height);
+    let s75 = smoothstep_f32(ASET_EDGE_75_LO, ASET_EDGE_75_HI, height);
     let red = (s45 * (1.0 - s75)) * horizon;
     let green = (1.0 - s45) * horizon;
     let blue = s75 * horizon;
@@ -129,7 +139,7 @@ const SUN_RADIANCE: f32 = 40000.0;
 
 // `rig::sun_radiance_factor`.
 fn daylight_sun_factor(key_dir: vec3<f32>) -> f32 {
-    return SUN_RADIANCE * horizon_blend(key_dir);
+    return SUN_RADIANCE * smoothstep_f32(0.0, 0.05, key_dir.y);
 }
 
 fn daylight_sun_radiance(
@@ -192,10 +202,44 @@ fn daylight_sun_cone_direction(key_dir: vec3<f32>, u0: f32, u1: f32) -> vec3<f32
 }
 
 // `rig::sun_nee_pdf`: the solid-angle pdf of `daylight_sun_cone_direction` at the unit
-// direction `dir` -- 1 / solid angle inside the disc, 0 outside.
+// direction `dir` -- 1 / solid angle inside the disc, 0 outside it and while the horizon fade has
+// switched the sun off (no light-sampling technique then).
 fn daylight_sun_nee_pdf(dir: vec3<f32>, key_dir: vec3<f32>) -> f32 {
-    if (dot(dir, key_dir) >= SUN_DISC_COS) {
+    if (dot(dir, key_dir) >= SUN_DISC_COS && daylight_sun_factor(key_dir) > 0.0) {
         return 1.0 / SUN_SOLID_ANGLE;
     }
     return 0.0;
+}
+
+// `rig::daylight_sun_effective_mis`: the weight a path-sampled escape along the unit
+// direction `d` gives its radiance in the daylight-sun model when the sun's light sampling has the
+// balance weight `light_weight`. Light sampling draws the sun disc only, so only the sun's share
+// of the radiance takes it: (rest + w * sun) / (rest + sun), with rest = sky + aureole + ground.
+// Outside the disc, or with the sun switched off by the horizon fade, the weight is 1.
+fn daylight_sun_effective_mis(
+    light_weight: f32,
+    d: vec3<f32>,
+    key_dir: vec3<f32>,
+    observer: vec3<f32>,
+    shadow: vec2<f32>,
+) -> f32 {
+    let sun_dot = dot(d, key_dir);
+    if (sun_dot < SUN_DISC_COS) {
+        return 1.0;
+    }
+    let sun = daylight_sun_factor(key_dir);
+    if (sun <= 0.0) {
+        return 1.0;
+    }
+    let horizon = horizon_blend(d);
+    let sky = fma(0.08, 1.0 - max(d.y, 0.0), 0.10);
+    let glow = max(sun_dot, 0.0);
+    let glow2 = glow * glow;
+    let glow4 = glow2 * glow2;
+    let aureole = (glow4 * glow4) * 0.30;
+    let vis = observer_visibility(d, observer, shadow);
+    let above = (sky + aureole) * (horizon * vis);
+    let ground = 0.04 * (1.0 - horizon);
+    let rest = above + ground;
+    return fma(light_weight, sun, rest) / (rest + sun);
 }

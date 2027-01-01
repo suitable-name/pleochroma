@@ -138,7 +138,8 @@ mod tests {
                 scale: Some(0.25),
                 evaluations: 2,
             },
-        );
+        )
+        .expect("fixture evaluation counts fit");
         measured.action_target = Some(vec![0.3]);
         measured
     }
@@ -193,7 +194,8 @@ mod tests {
     #[test]
     fn unusable_labels_are_cached_without_inventing_targets() {
         let state = design(42.0);
-        let missing = assemble_label(vec![None], 0, OracleOutcome::default());
+        let missing = assemble_label(vec![None], 0, OracleOutcome::default())
+            .expect("fixture evaluation counts fit");
         let mut cache = LabelCache::default();
         cache.put(&state, 0.1, &[1.0], missing.clone());
         assert_eq!(cache.get(&state, 0.1, &[1.0]), Some(missing));

@@ -1,5 +1,290 @@
 use crate::{outcome::EXIT_USAGE, testing};
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// The manual's appendix whose two material tables the command prints.
+const APPENDIX: &str =
+    include_str!("../../../../pleochroma-cut/docs/manual/appendix-c-render-materials.md");
+
+/// What a cell of the manual may add to the program's value, besides a remark in brackets.
+const REMARKS: [&str; 3] = [", derived", ", rarely seen", ", 2V 27\u{b0}"];
+
+/// The cells of one line of a table.
+fn cells(line: &str) -> Vec<String> {
+    let inner = line.strip_prefix('|').unwrap_or(line);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner
+        .split(" | ")
+        .map(|cell| cell.trim().to_owned())
+        .collect()
+}
+
+/// The rows of the first table behind the line `heading` (empty: from the start), without the
+/// header and the line of dashes.
+fn table_after(text: &str, heading: &str) -> Vec<Vec<String>> {
+    let mut lines = text.lines();
+    if !heading.is_empty() {
+        let _ = lines.find(|line| *line == heading);
+    }
+    let rows: Vec<Vec<String>> = lines
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| line.starts_with('|'))
+        .skip(2)
+        .map(cells)
+        .collect();
+    assert_ne!(
+        rows,
+        [] as [Vec<String>; 0],
+        "no table under heading {heading:?}"
+    );
+    rows
+}
+
+/// The rows by their first cell without a final `*`.
+fn keyed(rows: Vec<Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    let mut by_name = BTreeMap::new();
+    for row in rows {
+        let first = row[0].as_str();
+        let name = first.strip_suffix('*').unwrap_or(first).to_owned();
+        assert!(
+            by_name.insert(name.clone(), row).is_none(),
+            "{name:?} comes twice"
+        );
+    }
+    by_name
+}
+
+/// Whether the manual's cell is the printed value, alone or with a known remark.
+fn agrees(manual: &str, printed: &str) -> bool {
+    manual.strip_prefix(printed).is_some_and(|rest| {
+        rest.is_empty()
+            || REMARKS.contains(&rest)
+            || (rest.starts_with(" (") && rest.ends_with(')'))
+    })
+}
+
+/// The cells behind the name, one for each of `columns`, in which the manual differs.
+fn differences(
+    manual: &BTreeMap<String, Vec<String>>,
+    printed: &BTreeMap<String, Vec<String>>,
+    columns: &[&str],
+) -> Vec<String> {
+    let mut found = Vec::new();
+    for (name, row) in printed {
+        for (at, column) in (1..).zip(columns) {
+            let agreed = manual
+                .get(name)
+                .and_then(|cells| cells.get(at))
+                .is_some_and(|cell| agrees(cell, &row[at]));
+            if !agreed {
+                found.push(format!("{name}, {column}: | {} |", row.join(" | ")));
+            }
+        }
+    }
+    found
+}
+
+/// The table that `--markdown` prints, by material.
+fn printed_table(args: &[&str]) -> BTreeMap<String, Vec<String>> {
+    let mut line = vec!["materials", "--markdown"];
+    line.extend_from_slice(args);
+    keyed(table_after(&testing::run(&line).stdout, ""))
+}
+
+#[test]
+fn appendix_c_prints_the_optics_of_the_program() {
+    let printed = printed_table(&["optics"]);
+    let manual = keyed(table_after(APPENDIX, "## Optics and Color"));
+    assert_eq!(printed.len(), 40);
+    assert_eq!(
+        manual.keys().collect::<Vec<_>>(),
+        printed.keys().collect::<Vec<_>>()
+    );
+    for (name, row) in &manual {
+        assert_eq!(row.len(), 7, "{name}: {row:?}");
+        assert_ne!(row[6], "", "{name}: no color");
+    }
+    let columns = [
+        "Optical character",
+        "n_D",
+        "Birefringence",
+        "Dispersion",
+        "Abbe V_d",
+    ];
+    assert_eq!(
+        differences(&manual, &printed, &columns),
+        [] as [String; 0]
+    );
+    assert_eq!(printed["Peridot"][5], "57.8");
+    assert_eq!(printed["Benitoite"][5], "33.2");
+    assert_eq!(printed["Diamond"][4], "0.0444");
+}
+
+#[test]
+fn appendix_c_prints_the_gem_data_of_the_program() {
+    let printed = printed_table(&["gem-data"]);
+    let manual = keyed(table_after(APPENDIX, "## Gem Data"));
+    assert_eq!(printed.len(), 40);
+    assert_eq!(
+        manual.keys().collect::<Vec<_>>(),
+        printed.keys().collect::<Vec<_>>()
+    );
+    let columns = [
+        "Mohs",
+        "Toughness",
+        "Cleavage",
+        "Parting",
+        "Fracture",
+        "SG (range)",
+    ];
+    assert_eq!(
+        differences(&manual, &printed, &columns),
+        [] as [String; 0]
+    );
+    assert_eq!(printed["Almandine Garnet"][6], "4.19 (3.95\u{2013}4.31)");
+    assert_eq!(printed["Moonstone"][3], "Perfect {001}, {010}");
+}
+
+#[test]
+fn a_table_cell_agrees_only_with_its_value_and_a_known_remark() {
+    struct Case {
+        manual: &'static str,
+        printed: &'static str,
+        agreed: bool,
+    }
+    let case = |manual, printed, agreed| Case {
+        manual,
+        printed,
+        agreed,
+    };
+    for Case {
+        manual,
+        printed,
+        agreed,
+    } in [
+        case("57.8", "57.8", true),
+        case("1.669 (n\u{3b2}, model value)", "1.669", true),
+        case(
+            "2.86 (2.80\u{2013}2.91), derived",
+            "2.86 (2.80\u{2013}2.91)",
+            true,
+        ),
+        case("{110}, rarely seen", "{110}", true),
+        case("Biaxial (+), 2V 27\u{b0}", "Biaxial (+)", true),
+        case("0.0444", "0.044", false),
+        case("Perfect {001}, good {010}", "Perfect {001}", false),
+        case("1.669 (n\u{3b2}", "1.669", false),
+        case("56.5", "57.8", false),
+        case("", "57.8", false),
+    ] {
+        assert_eq!(agrees(manual, printed), agreed, "{manual:?}, {printed:?}");
+    }
+
+    let rows = table_after("x\n| A | B |\n|---|---|\n| a* | 1 |\n\ny", "x");
+    assert_eq!(rows, [["a*", "1"]]);
+    assert_eq!(keyed(rows).keys().collect::<Vec<_>>(), ["a"]);
+
+    let message = |panicked: Box<dyn std::any::Any + Send>| {
+        panicked.downcast_ref::<String>().cloned().unwrap_or_default()
+    };
+    let missing = std::panic::catch_unwind(|| table_after("x", "z"))
+        .err()
+        .map(message);
+    assert!(
+        missing.as_ref().is_some_and(|text| text.contains("\"z\"")),
+        "{missing:?}"
+    );
+    let twice = std::panic::catch_unwind(|| {
+        keyed(vec![vec!["a".to_owned()], vec!["a*".to_owned()]])
+    })
+    .err()
+    .map(message);
+    assert!(
+        twice.as_ref().is_some_and(|text| text.contains("\"a\"")),
+        "{twice:?}"
+    );
+}
+
+#[test]
+fn the_optics_table_has_four_places_in_both_scales() {
+    assert_eq!(printed_table(&["optics"])["Diamond"][4], "0.0444");
+    let fc = testing::run(&[
+        "materials",
+        "--markdown",
+        "optics",
+        "--dispersion",
+        "fc",
+    ]);
+    let heading = fc.stdout.lines().next().expect("a header");
+    assert!(heading.contains("Dispersion (F\u{2013}C)"), "{heading}");
+    assert_eq!(
+        keyed(table_after(&fc.stdout, ""))["Diamond"][4],
+        "0.0256"
+    );
+    let plain = testing::run(&["materials"]);
+    let diamond = plain
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("Diamond"))
+        .expect("a Diamond line");
+    assert!(diamond.contains(" 0.044"), "{diamond}");
+    assert!(!diamond.contains("0.0444"), "{diamond}");
+}
+
+/// The two ends of a published figure: "0.044" or "0.058\u{2013}0.066".
+fn published(cell: &str) -> (f64, f64) {
+    let mut ends = cell
+        .split('\u{2013}')
+        .map(|figure| figure.parse::<f64>().expect("a figure"));
+    let low = ends.next().expect("a figure");
+    (low, ends.next().unwrap_or(low))
+}
+
+#[test]
+fn the_published_dispersions_stand_beside_the_models() {
+    let start = APPENDIX
+        .find("**Published dispersion values.**")
+        .expect("the paragraph");
+    let from = &APPENDIX[start..];
+    let section = from.split_once("\n## ").map_or(from, |(section, _)| section);
+    let rows = table_after(section, "");
+    let optics = printed_table(&["optics"]);
+
+    let materials: Vec<&str> = rows.iter().map(|row| row[0].as_str()).collect();
+    assert_eq!(
+        materials,
+        [
+            "Diamond",
+            "Synthetic moissanite",
+            "Synthetic rutile",
+            "Synthetic corundum",
+            "Synthetic spinel",
+            "YAG",
+            "GGG",
+            "Cubic zirconia",
+        ]
+    );
+    let models: Vec<&str> = rows.iter().map(|row| row[3].as_str()).collect();
+    assert_eq!(
+        models,
+        [
+            "0.0444", "0.1117", "0.3123", "0.0181", "0.0202", "0.0272", "0.0445", "0.0604"
+        ]
+    );
+    let mut far = Vec::new();
+    for row in &rows {
+        let entry = row[2].as_str();
+        assert_eq!(row[3], optics[entry][4], "{entry}");
+        let value: f64 = optics[entry][4].parse().expect("a dispersion");
+        let (low, high) = published(&row[1]);
+        if (low - value).max(value - high).max(0.0) > 0.001 {
+            far.push(entry);
+        }
+    }
+    assert_eq!(far, ["Synthetic Moissanite", "Rutile"]);
+    assert!(section.contains("Six of the entries agree"), "{section}");
+    assert!(!section.contains("three of the synthetics"), "{section}");
+}
 
 /// The data lines of the text table: header and rule skipped, the footer dropped.
 fn table_rows(text: &str) -> Vec<&str> {
@@ -34,7 +319,7 @@ fn the_table_lists_the_forty_built_ins_with_a_header_and_a_footer() {
     assert!(outcome.stdout.lines().all(|line| line == line.trim_end()));
 }
 
-/// T-L3: sorting by hardness, hardest first, starts with Diamond.
+/// Sorting by hardness, hardest first, starts with Diamond.
 #[test]
 fn sorting_by_hardness_descending_starts_with_diamond() {
     let outcome = testing::run(&["materials", "--sort", "hardness", "--desc"]);
@@ -176,7 +461,7 @@ fn the_sources_table_gives_every_address_and_the_notes() {
     );
 }
 
-/// T-L3: the details of Topaz with its bands.
+/// The details of Topaz with its bands.
 #[test]
 fn one_material_with_its_bands_lists_them() {
     let outcome = testing::run(&["materials", "Topaz", "--bands"]);

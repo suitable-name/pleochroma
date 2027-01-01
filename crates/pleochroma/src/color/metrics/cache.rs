@@ -1,23 +1,23 @@
-//! The gemological-metrics cache: recomputing [`super::evaluate_gem_optical_metrics`] /
-//! [`super::evaluate_angular_profile`] is expensive (single-threaded analytical raytracing), and
-//! their results depend only on a handful of inputs that do not change between
-//! progressive-accumulation samples -- see [`compute_or_reuse_metrics`].
+//! The gemological-metrics cache: recomputing [`super::evaluate_gem_optical_metrics`] is
+//! expensive (single-threaded analytical raytracing), and its result depends only on a handful
+//! of inputs that do not change between progressive-accumulation samples -- see
+//! [`compute_or_reuse_pose_metrics`].
 //!
-//! Shared by the desktop's render thread and the browser app's solve Worker, so both
+//! Shared by the desktop's metrics worker and the browser app's solve Worker, so both
 //! recompute on exactly the same changes.
 
 use super::{
     GemOpticalMetrics,
-    evaluate::evaluate_gem_optical_metrics_finished,
+    evaluate::{MetricsWanted, observe_under},
     finished::FinishedStone,
-    profile::{evaluate_angular_profile_finished, evaluate_angular_profile_finished_stepped},
-    visibility::head_shadow_cone_cos,
+    ledger::picture_has_head,
+    model::{FACE_GRID, FIGURE_MODEL_VERSION},
 };
 use crate::{
     geometry::{plane::GpuFacetPlane, tool::StoneGeometry},
     optics::{
         materials::{GemMaterial, material_fingerprint},
-        raytracer::{EnvironmentSource, FacetFinish, LightingModel, LightingPreset},
+        raytracer::{EnvironmentSource, FacetFinish, LightingPreset},
     },
     render_setup::hash_geometry,
 };
@@ -26,28 +26,50 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-/// The part of an [`EnvironmentSource`] the metrics depend on.
+/// The part of an [`EnvironmentSource`] the figures depend on.
 ///
-/// The exposure and backdrop of a studio environment are left out: neither changes which
-/// directions count as illuminated, so changing them must not recompute anything. The
-/// head-shadow size is in as the cosine of the cone the metrics actually apply: the lit
-/// models follow the scene's slider, so a change moves their scores, while a `Studio` rig
-/// (and an HDR map) always uses the fixed cone and keeps one key.
+/// In, because a figure reads it:
+///
+/// - the preset, which picks the sky ([`metric_sky`](super::metric_sky));
+/// - the light yaw and pitch of a rig, which place its lights and set its white paper;
+/// - the head-shadow angle where the lighting has a head (the dome of the Grading tray and of
+///   the Contrast view, and the pictures of the light tent, the daylight dome and the daylight
+///   sun), and 0 where it has none (the studio rigs);
+/// - an HDR map, by its identity, and its turn.
+///
+/// Out, because no figure reads it:
+///
+/// - the exposure and the backdrop. A figure is a ratio to white: the white of a dome, or
+///   white paper in the same light, and a rig is read at exposure 1 and without the tray. The
+///   user's tray is no part of the light: a leaf through a down-facing facet reads nothing, so
+///   a stone that is one big window has a low Brilliance on every tray;
+/// - the stone's shadow on the tray and the glossy tray, for the same reason;
+/// - the surface glare, which scales the glare of the picture; the figures report it in full;
+/// - the sky axis, the zenith of one frame of the picture; a figure builds its dome about the
+///   eye of the pose it rates;
+/// - under the Grading tray and the Contrast view, the light yaw and pitch (their dome reads
+///   none) and which of the two it is (both give the standard sky).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum EnvironmentKey {
-    /// An analytic studio rig: the preset selects the radiance model, the pose places its
-    /// lights.
-    Studio {
+    /// A lighting that stays with the viewer ([`LightingPreset::stays_with_viewer`]).
+    Viewer {
+        /// Bits of the scene's head-shadow angle in degrees.
+        head_deg_bits: u32,
+    },
+    /// Any other analytic rig.
+    Rig {
         preset: LightingPreset,
         light_yaw: f32,
         light_pitch: f32,
-        /// Bits of `head_shadow_cone_cos` for this preset and head-shadow size.
-        head_shadow_cos_bits: u32,
+        /// Bits of the scene's head-shadow angle in degrees where the picture of the preset
+        /// has a head, of 0 where it has none.
+        head_deg_bits: u32,
     },
     /// A loaded HDR panorama, by [`EnvironmentMap::id`](crate::renderer::env_map::EnvironmentMap::id) (the map is immutable, so one id is
     /// one set of texels), turned by the bits of its
     /// [`EnvRotation`](crate::renderer::env_map::EnvRotation) (`[cos, sin]`; an unturned map
-    /// carries the identity's bits), because the metrics look the map up along rotated directions.
+    /// carries the identity's bits), because the figures look the map up along rotated
+    /// directions. A map has no head.
     Hdr {
         map_id: u64,
         rotation_bits: [u32; 2],
@@ -55,22 +77,30 @@ enum EnvironmentKey {
 }
 
 impl EnvironmentKey {
-    fn new(environment: EnvironmentSource<'_>) -> Self {
+    const fn new(environment: EnvironmentSource<'_>) -> Self {
         match environment {
+            EnvironmentSource::Studio {
+                preset,
+                head_shadow_deg,
+                ..
+            } if preset.stays_with_viewer() => Self::Viewer {
+                head_deg_bits: head_shadow_deg.to_bits(),
+            },
             EnvironmentSource::Studio {
                 preset,
                 light_yaw,
                 light_pitch,
+                head_shadow_deg,
                 ..
-            } => Self::Studio {
+            } => Self::Rig {
                 preset,
                 light_yaw,
                 light_pitch,
-                head_shadow_cos_bits: head_shadow_cone_cos(
-                    preset.model() == LightingModel::Studio,
-                    environment.head_shadow_deg(),
-                )
-                .to_bits(),
+                head_deg_bits: if picture_has_head(preset) {
+                    head_shadow_deg.to_bits()
+                } else {
+                    0.0_f32.to_bits()
+                },
             },
             EnvironmentSource::HdrMap { map, rotation, .. } => Self::Hdr {
                 map_id: map.id(),
@@ -101,30 +131,31 @@ pub fn finishes_hash(finishes: &[FacetFinish]) -> u64 {
     hasher.finish().max(1)
 }
 
-/// Inputs that fully determine `evaluate_gem_optical_metrics`.
+/// Inputs that fully determine the figures of one pose.
 ///
-/// The gemological metrics depend only on these -- not on exposure, target sample count,
-/// dimensions, distance, etc. -- so they only need recomputing when one of these fields
-/// actually changes. The lighting is part of the key: the same stone scores differently
-/// under a different preset, light pose or HDR map. So are the facet finishes: a frosted
-/// facet scatters the traced light, so frosting a facet changes every figure.
+/// They are the camera pose, the lighting (the fields `EnvironmentKey` names), the material, the
+/// stone with its tools and facet finishes, the figure model and the face grid. Nothing else
+/// enters, so the figures only need recomputing when one of these changes.
 #[derive(Clone, PartialEq, Debug)]
 pub struct MetricsCacheKey {
     yaw: f32,
     pitch: f32,
-    /// The environment the metrics were scored under (preset and light pose, or the map).
+    /// The lighting the figures were scored under.
     environment: EnvironmentKey,
     /// [`material_fingerprint`] of the resolved material itself, NOT just its name -- a
     /// custom material can be edited in place and re-saved under the same name, changing
-    /// the refractive index that drives `sin_crit` while leaving the name untouched.
-    /// Keying on the name alone would serve stale metrics after such an edit. A
-    /// fingerprint rather than a clone keeps the key (and each comparison of keys) small.
+    /// the refractive index while leaving the name untouched. A fingerprint rather than a
+    /// clone keeps the key (and each comparison of keys) small.
     material_fingerprint: u64,
     planes_hash: u64,
     /// [`finishes_hash`] of the facet finishes, `0` for a stone with no frosted facet.
     ///
     /// [`hash_geometry`] is not changed to carry this: other caches share it.
     finishes_hash: u64,
+    /// The number of the figure model ([`FIGURE_MODEL_VERSION`]).
+    model: u32,
+    /// The cells a side of the face grid the pose was rated on.
+    grid: u16,
 }
 
 impl MetricsCacheKey {
@@ -176,75 +207,97 @@ impl MetricsCacheKey {
         pitch: f32,
         environment: EnvironmentSource<'_>,
     ) -> Self {
-        Self {
-            yaw,
-            pitch,
-            environment: EnvironmentKey::new(environment),
-            material_fingerprint: material_fingerprint(material),
-            planes_hash: hash_geometry(stone.geom),
-            finishes_hash: finishes_hash(stone.finishes),
-        }
-    }
-
-    /// The part of the key the angular profile depends on: the camera does not enter it
-    /// (the profile sweeps the camera itself).
-    fn same_profile_inputs(&self, other: &Self) -> bool {
-        self.environment == other.environment
-            && self.planes_hash == other.planes_hash
-            && self.material_fingerprint == other.material_fingerprint
-            && self.finishes_hash == other.finishes_hash
+        Rating::shown(stone, material, [yaw, pitch], environment).key()
     }
 }
 
-/// The 19-point (5 degree step) angular profile: brilliance, extinction, windowing.
-type Profile = ([f32; 19], [f32; 19], [f32; 19]);
+/// One rating of a pose: what is rated, under which lighting and by which figures.
+#[derive(Clone, Copy)]
+struct Rating<'a> {
+    stone: FinishedStone<'a>,
+    material: &'a GemMaterial,
+    yaw: f32,
+    pitch: f32,
+    environment: EnvironmentSource<'a>,
+    /// The number of the figure model the figures are computed by.
+    model: u32,
+    /// The cells a side of the face grid.
+    grid: u16,
+}
 
-/// The pose metrics followed by the angular profile (brilliance, extinction, windowing).
-type MetricsWithProfile = (GemOpticalMetrics, [f32; 19], [f32; 19], [f32; 19]);
+impl<'a> Rating<'a> {
+    /// The rating this process shows: its figure model, on [`FACE_GRID`].
+    const fn shown(
+        stone: FinishedStone<'a>,
+        material: &'a GemMaterial,
+        [yaw, pitch]: [f32; 2],
+        environment: EnvironmentSource<'a>,
+    ) -> Self {
+        Self {
+            stone,
+            material,
+            yaw,
+            pitch,
+            environment,
+            model: FIGURE_MODEL_VERSION,
+            grid: FACE_GRID,
+        }
+    }
+
+    fn key(self) -> MetricsCacheKey {
+        MetricsCacheKey {
+            yaw: self.yaw,
+            pitch: self.pitch,
+            environment: EnvironmentKey::new(self.environment),
+            material_fingerprint: material_fingerprint(self.material),
+            planes_hash: hash_geometry(self.stone.geometry()),
+            finishes_hash: finishes_hash(self.stone.finishes()),
+            model: self.model,
+            grid: self.grid,
+        }
+    }
+
+    /// The figures, computed: the full set.
+    fn evaluate(self) -> GemOpticalMetrics {
+        observe_under(
+            self.stone,
+            self.material,
+            (self.yaw, self.pitch),
+            self.grid,
+            self.environment,
+            MetricsWanted::ALL,
+        )
+        .into_display()
+    }
+}
 
 /// Cached result of the (expensive, single-threaded) gemological metrics evaluation.
 ///
 /// Keyed on the inputs that determine it, and reused across progressive-accumulation
 /// frames where the camera, light, material, and geometry haven't moved.
-/// The angular profile is cached separately, under the key it was computed for: it does
-/// not depend on the camera, so orbiting recomputes only the pose metrics.
 pub struct MetricsCache {
     key: MetricsCacheKey,
     metrics: GemOpticalMetrics,
-    /// The profile and the key it was computed for; `None` until a caller asks for one.
-    profile: Option<(MetricsCacheKey, Profile)>,
 }
 
-/// The cache entry for this pose, evaluating the pose metrics only when the entry on
-/// hand was computed for other inputs. A profile already cached is kept either way: it is
-/// only used when its own key still matches.
-fn ensure_pose<'a>(
-    slot: &'a mut Option<MetricsCache>,
-    stone: FinishedStone<'_>,
-    current_mat: &GemMaterial,
-    pose: [f32; 2],
-    environment: EnvironmentSource<'_>,
-) -> &'a mut MetricsCache {
-    let [yaw, pitch] = pose;
-    let key = MetricsCacheKey::new_finished(stone, current_mat, yaw, pitch, environment);
-    // An entry for other inputs is dropped first (keeping its profile), so the entry is
-    // then either the matching one or empty, and one `get_or_insert_with` serves both.
-    let kept_profile = if slot.as_ref().is_some_and(|cache| cache.key != key) {
-        slot.take().and_then(|cache| cache.profile)
-    } else {
-        None
-    };
-    slot.get_or_insert_with(|| MetricsCache {
-        metrics: evaluate_gem_optical_metrics_finished(stone, current_mat, yaw, pitch, environment),
-        key,
-        profile: kept_profile,
-    })
+/// The figures of `rating`: those on hand when the entry in `slot` was computed for the same
+/// key, else what `evaluate` gives, which then replaces the entry.
+fn reuse_or_evaluate<'a>(
+    slot: &mut Option<MetricsCache>,
+    rating: Rating<'a>,
+    evaluate: impl FnOnce(Rating<'a>) -> GemOpticalMetrics,
+) -> GemOpticalMetrics {
+    let key = rating.key();
+    if let Some(cache) = slot.as_ref().filter(|cache| cache.key == key) {
+        return cache.metrics;
+    }
+    let metrics = evaluate(rating);
+    *slot = Some(MetricsCache { key, metrics });
+    metrics
 }
 
 /// Evaluates (or reuses, from `metrics_cache`) the gemological metrics for one pose under
 /// `environment`.
-///
-/// The angular profile is not touched; see [`compute_or_reuse_metrics`] for both.
 pub fn compute_or_reuse_pose_metrics(
     metrics_cache: &mut Option<MetricsCache>,
     active_planes: &[GpuFacetPlane],
@@ -295,146 +348,20 @@ pub fn compute_or_reuse_pose_metrics_finished(
     pitch: f32,
     environment: EnvironmentSource<'_>,
 ) -> GemOpticalMetrics {
-    ensure_pose(metrics_cache, stone, current_mat, [yaw, pitch], environment).metrics
+    let rating = Rating::shown(stone, current_mat, [yaw, pitch], environment);
+    reuse_or_evaluate(metrics_cache, rating, Rating::evaluate)
 }
 
-/// Evaluates (or reuses, from `metrics_cache`) the gemological metrics and the angular
-/// profile graphs for the current frame's inputs, scored under `environment`.
-pub fn compute_or_reuse_metrics(
-    metrics_cache: &mut Option<MetricsCache>,
-    active_planes: &[GpuFacetPlane],
-    current_mat: &GemMaterial,
-    yaw: f32,
-    pitch: f32,
-    environment: EnvironmentSource<'_>,
-) -> (GemOpticalMetrics, [f32; 19], [f32; 19], [f32; 19]) {
-    compute_or_reuse_metrics_geom(
-        metrics_cache,
-        StoneGeometry::planes_only(active_planes),
-        current_mat,
-        yaw,
-        pitch,
-        environment,
-    )
-}
+#[cfg(test)]
+mod hdr_tests;
 
-/// [`compute_or_reuse_metrics`] for a stone with tools.
-pub fn compute_or_reuse_metrics_geom(
-    metrics_cache: &mut Option<MetricsCache>,
-    geom: StoneGeometry<'_>,
-    current_mat: &GemMaterial,
-    yaw: f32,
-    pitch: f32,
-    environment: EnvironmentSource<'_>,
-) -> (GemOpticalMetrics, [f32; 19], [f32; 19], [f32; 19]) {
-    compute_or_reuse_metrics_finished(
-        metrics_cache,
-        FinishedStone::polished(geom),
-        current_mat,
-        yaw,
-        pitch,
-        environment,
-    )
-}
-
-/// [`compute_or_reuse_metrics_geom`] for a stone with facet finishes.
-///
-/// The pose entry and the profile are both keyed on the finishes (see [`finishes_hash`]); the
-/// profile is still reused across camera moves while the finishes stay equal.
-pub fn compute_or_reuse_metrics_finished(
-    metrics_cache: &mut Option<MetricsCache>,
-    stone: FinishedStone<'_>,
-    current_mat: &GemMaterial,
-    yaw: f32,
-    pitch: f32,
-    environment: EnvironmentSource<'_>,
-) -> (GemOpticalMetrics, [f32; 19], [f32; 19], [f32; 19]) {
-    let cache = ensure_pose(metrics_cache, stone, current_mat, [yaw, pitch], environment);
-    // Without a hook the profile sweep is never stopped, so it is always `Some`; the
-    // all-placeholder profile keeps this total without a panic path.
-    let profile = profile_for(cache, stone, current_mat, environment, None)
-        .unwrap_or(([0.0; 19], [0.0; 19], [0.0; 19]));
-    (cache.metrics, profile.0, profile.1, profile.2)
-}
-
-/// [`compute_or_reuse_metrics_geom`] whose angular-profile sweep can be abandoned.
-///
-/// The pose metrics are evaluated (or reused) exactly as there -- one pose, cheap, and
-/// its cache entry is complete whatever happens next. The 19-pose profile, when the
-/// cached one does not match, asks `keep_going` before each pose; the first `false` returns
-/// `None` and leaves `profile` in the cache untouched (a partial profile is never cached
-/// or returned). Uncancelled, the answer is bit-identical to
-/// [`compute_or_reuse_metrics_geom`]'s.
-pub fn compute_or_reuse_metrics_geom_cancellable(
-    metrics_cache: &mut Option<MetricsCache>,
-    geom: StoneGeometry<'_>,
-    current_mat: &GemMaterial,
-    yaw: f32,
-    pitch: f32,
-    environment: EnvironmentSource<'_>,
-    keep_going: &mut dyn FnMut() -> bool,
-) -> Option<MetricsWithProfile> {
-    compute_or_reuse_metrics_finished_cancellable(
-        metrics_cache,
-        FinishedStone::polished(geom),
-        current_mat,
-        yaw,
-        pitch,
-        environment,
-        keep_going,
-    )
-}
-
-/// [`compute_or_reuse_metrics_geom_cancellable`] for a stone with facet finishes.
-///
-/// Keyed on the finishes like [`compute_or_reuse_metrics_finished`]; the abandon rules are
-/// those of the polished call.
-pub fn compute_or_reuse_metrics_finished_cancellable(
-    metrics_cache: &mut Option<MetricsCache>,
-    stone: FinishedStone<'_>,
-    current_mat: &GemMaterial,
-    yaw: f32,
-    pitch: f32,
-    environment: EnvironmentSource<'_>,
-    keep_going: &mut dyn FnMut() -> bool,
-) -> Option<MetricsWithProfile> {
-    let cache = ensure_pose(metrics_cache, stone, current_mat, [yaw, pitch], environment);
-    let profile = profile_for(cache, stone, current_mat, environment, Some(keep_going))?;
-    Some((cache.metrics, profile.0, profile.1, profile.2))
-}
-
-/// The angular profile for `cache`'s inputs: the cached one when its key still matches,
-/// else a fresh sweep (stoppable through `step`) that is stored on completion only.
-fn profile_for(
-    cache: &mut MetricsCache,
-    stone: FinishedStone<'_>,
-    current_mat: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-    step: Option<&mut dyn FnMut() -> bool>,
-) -> Option<Profile> {
-    if let Some((key, profile)) = &cache.profile
-        && key.same_profile_inputs(&cache.key)
-    {
-        return Some(*profile);
-    }
-    let profile = match step {
-        Some(step) => {
-            evaluate_angular_profile_finished_stepped(stone, current_mat, environment, step)?
-        }
-        None => evaluate_angular_profile_finished(stone, current_mat, environment),
-    };
-    cache.profile = Some((cache.key.clone(), profile));
-    Some(profile)
-}
+#[cfg(test)]
+mod key_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        color::metrics::{evaluate_angular_profile, evaluate_gem_optical_metrics},
-        geometry::cuts::StandardGemCuts,
-        renderer::env_map::EnvironmentMap,
-    };
+    use crate::{color::metrics::evaluate_gem_optical_metrics, geometry::cuts::StandardGemCuts};
 
     /// The environment the cache tests score under unless a test varies it.
     const fn studio() -> EnvironmentSource<'static> {
@@ -472,94 +399,10 @@ mod tests {
                 .with_surface_glare(0.0)),
             "exposure, backdrop and surface glare do not change the metrics"
         );
-        // A lit model follows the scene's head-shadow size, so it is part of the key; a
-        // Studio rig ignores it, so the same change must not invalidate anything.
-        assert_ne!(
-            key(LightingPreset::LightTent
-                .studio(1.0, 0.85, 0.95)
-                .with_head_shadow(30.0)),
-            key(LightingPreset::LightTent.studio(1.0, 0.85, 0.95)),
-            "a lit model's head shadow must invalidate the metrics cache"
-        );
-        assert_eq!(
-            key(LightingPreset::RingLights
-                .studio(1.0, 0.85, 0.95)
-                .with_head_shadow(30.0)),
-            key(LightingPreset::RingLights.studio(1.0, 0.85, 0.95)),
-            "a Studio rig ignores the head shadow"
-        );
-    }
-
-    /// An HDR map is part of the key by identity, and is not mistaken for a studio rig. Two maps
-    /// of one size that agree on most texels (one small light moved) are two keys.
-    #[test]
-    fn metrics_cache_key_follows_the_hdr_map() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let diamond = GemMaterial::diamond();
-        let dim = EnvironmentMap::uniform(8, 4, [0.1, 0.1, 0.1]);
-        let bright = EnvironmentMap::uniform(8, 4, [2.0, 2.0, 2.0]);
-        let key = |environment| MetricsCacheKey::new(&planes, &diamond, 0.60, 0.45, environment);
-
-        let mut texels = vec![[0.1_f32; 3]; 32];
-        let plain = EnvironmentMap::from_rgb(8, 4, texels.clone()).expect("a valid map");
-        texels[5] = [40.0; 3];
-        let with_light = EnvironmentMap::from_rgb(8, 4, texels).expect("a valid map");
-        assert_ne!(
-            key(EnvironmentSource::hdr(&plain)),
-            key(EnvironmentSource::hdr(&with_light))
-        );
-
-        let same_content = dim.clone();
-        assert_eq!(
-            key(EnvironmentSource::hdr(&dim)),
-            key(EnvironmentSource::hdr(&same_content))
-        );
-        assert_ne!(
-            key(EnvironmentSource::hdr(&dim)),
-            key(EnvironmentSource::hdr(&bright))
-        );
-        assert_ne!(
-            key(EnvironmentSource::hdr(&dim)),
-            key_for(&diamond, &planes)
-        );
-    }
-
-    /// The map's yaw is part of the key by its bits: a turn invalidates the metrics, while every
-    /// way of spelling no turn keeps the entry.
-    #[test]
-    fn metrics_cache_key_follows_the_hdr_rotation() {
-        use crate::renderer::env_map::EnvRotation;
-
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let diamond = GemMaterial::diamond();
-        let map = EnvironmentMap::uniform(8, 4, [0.1, 0.1, 0.1]);
-        let key = |rotation| {
-            MetricsCacheKey::new(
-                &planes,
-                &diamond,
-                0.60,
-                0.45,
-                EnvironmentSource::hdr(&map).with_hdr_rotation(rotation),
-            )
-        };
-
-        let plain =
-            MetricsCacheKey::new(&planes, &diamond, 0.60, 0.45, EnvironmentSource::hdr(&map));
-        assert_eq!(key(EnvRotation::IDENTITY), plain);
-        assert_eq!(key(EnvRotation::from_yaw(-0.0)), plain);
-        assert_ne!(key(EnvRotation::from_yaw(0.5)), plain);
-        assert_ne!(
-            key(EnvRotation::from_yaw(0.5)),
-            key(EnvRotation::from_yaw(0.6))
-        );
-        assert_eq!(
-            key(EnvRotation::from_yaw(0.5)),
-            key(EnvRotation::from_yaw(0.5))
-        );
     }
 
     /// A custom material can be edited in place and re-saved under the SAME name. The
-    /// refractive index drives `sin_crit`, so a key capturing only the material name
+    /// refractive index drives the trace, so a key capturing only the material name
     /// would hit the cache and serve stale numbers after such an edit.
     #[test]
     fn metrics_cache_key_distinguishes_same_named_material_with_different_optics() {
@@ -654,16 +497,8 @@ mod tests {
         ]
     }
 
-    fn profile_bits(p: &Profile) -> Vec<u32> {
-        p.0.iter()
-            .chain(&p.1)
-            .chain(&p.2)
-            .map(|v| v.to_bits())
-            .collect()
-    }
-
-    /// Whatever the cache reuses, the answer is what the direct calls give -- across an
-    /// orbit (profile reused), a light move (profile recomputed) and a repeated pose.
+    /// Whatever the cache reuses, the answer is what the direct call gives -- across an
+    /// orbit, a light move and a repeated pose.
     #[test]
     fn cached_answers_equal_the_direct_calls() {
         let planes = StandardGemCuts::standard_round_brilliant();
@@ -678,135 +513,16 @@ mod tests {
             (0.60, 0.45, LightingPreset::RingLights, 0.85, 0.95),
         ] {
             let environment = preset.studio(1.0, light_yaw, light_pitch);
-            let (m, b, e, w) =
-                compute_or_reuse_metrics(&mut cache, &planes, &material, yaw, pitch, environment);
+            let cached = compute_or_reuse_pose_metrics(
+                &mut cache,
+                &planes,
+                &material,
+                yaw,
+                pitch,
+                environment,
+            );
             let direct = evaluate_gem_optical_metrics(&planes, &material, yaw, pitch, environment);
-            let profile = evaluate_angular_profile(&planes, &material, environment);
-            assert_eq!(metric_bits(&m), metric_bits(&direct));
-            assert_eq!(profile_bits(&(b, e, w)), profile_bits(&profile));
+            assert_eq!(metric_bits(&cached), metric_bits(&direct));
         }
-    }
-
-    /// The pose-only call leaves the profile out, and a later full call fills it in
-    /// without redoing the pose.
-    #[test]
-    fn the_pose_only_call_and_the_full_call_share_one_cache() {
-        let planes = StandardGemCuts::emerald_cut();
-        let material = GemMaterial::diamond();
-        let mut cache = None;
-        let environment = LightingPreset::RingLights.studio(1.0, 0.8, 0.9);
-        let pose =
-            compute_or_reuse_pose_metrics(&mut cache, &planes, &material, 0.6, 0.4, environment);
-        assert!(cache.as_ref().is_some_and(|c| c.profile.is_none()));
-        let (m, ..) =
-            compute_or_reuse_metrics(&mut cache, &planes, &material, 0.6, 0.4, environment);
-        assert_eq!(metric_bits(&pose), metric_bits(&m));
-        assert!(cache.as_ref().is_some_and(|c| c.profile.is_some()));
-    }
-
-    /// Orbiting changes the pose but not the profile's inputs, so the profile is served from
-    /// the entry (its stored key still names the pose it was first computed for) and equals
-    /// the direct call; a head-shadow change under a lit model does recompute it.
-    #[test]
-    fn profile_is_reused_across_poses_under_the_same_lighting() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let tent = LightingPreset::LightTent.studio(1.0, 0.85, 0.95);
-        let mut cache = None;
-        let geom = StoneGeometry::planes_only(&planes);
-        let (_, b0, e0, w0) =
-            compute_or_reuse_metrics_geom(&mut cache, geom, &material, 0.60, 0.45, tent);
-        let (_, b1, e1, w1) =
-            compute_or_reuse_metrics_geom(&mut cache, geom, &material, 0.75, 0.30, tent);
-        assert_eq!(profile_bits(&(b0, e0, w0)), profile_bits(&(b1, e1, w1)));
-        let stored = cache.as_ref().and_then(|c| c.profile.as_ref()).unwrap();
-        assert_eq!(
-            stored.0.yaw.to_bits(),
-            0.60f32.to_bits(),
-            "the second pose must reuse the profile instead of recomputing it"
-        );
-
-        let (_, b2, e2, w2) = compute_or_reuse_metrics_geom(
-            &mut cache,
-            geom,
-            &material,
-            0.75,
-            0.30,
-            tent.with_head_shadow(30.0),
-        );
-        let direct = evaluate_angular_profile(&planes, &material, tent.with_head_shadow(30.0));
-        assert_eq!(profile_bits(&(b2, e2, w2)), profile_bits(&direct));
-        let stored = cache.as_ref().and_then(|c| c.profile.as_ref()).unwrap();
-        assert_eq!(
-            stored.0.yaw.to_bits(),
-            0.75f32.to_bits(),
-            "a new head shadow under a lit model must recompute the profile"
-        );
-    }
-
-    /// A cancelled profile is neither returned nor cached, while the pose entry it built on
-    /// stays complete; the next uncancelled call computes the profile once, and a third
-    /// call (profile now cached) never asks the hook.
-    #[test]
-    fn a_cancelled_profile_is_not_cached_and_the_retry_computes_it_once() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let geom = StoneGeometry::planes_only(&planes);
-        let environment = studio();
-        let mut cache = None;
-
-        let mut asked = 0;
-        let cancelled = compute_or_reuse_metrics_geom_cancellable(
-            &mut cache,
-            geom,
-            &material,
-            0.6,
-            0.4,
-            environment,
-            &mut || {
-                asked += 1;
-                asked < 3
-            },
-        );
-        assert!(cancelled.is_none());
-        assert_eq!(asked, 3);
-        let entry = cache.as_ref().expect("the pose entry survives a cancel");
-        assert!(entry.profile.is_none(), "a partial profile is never cached");
-
-        let mut asked = 0;
-        let (metrics, b, e, w) = compute_or_reuse_metrics_geom_cancellable(
-            &mut cache,
-            geom,
-            &material,
-            0.6,
-            0.4,
-            environment,
-            &mut || {
-                asked += 1;
-                true
-            },
-        )
-        .expect("an agreeing hook completes");
-        assert_eq!(asked, 19, "the retry sweeps the 19 poses once");
-        let (plain_metrics, pb, pe, pw) =
-            compute_or_reuse_metrics_geom(&mut None, geom, &material, 0.6, 0.4, environment);
-        assert_eq!(metric_bits(&metrics), metric_bits(&plain_metrics));
-        assert_eq!(profile_bits(&(b, e, w)), profile_bits(&(pb, pe, pw)));
-
-        let mut asked = 0;
-        let again = compute_or_reuse_metrics_geom_cancellable(
-            &mut cache,
-            geom,
-            &material,
-            0.6,
-            0.4,
-            environment,
-            &mut || {
-                asked += 1;
-                true
-            },
-        );
-        assert!(again.is_some());
-        assert_eq!(asked, 0, "the cached profile is served without a sweep");
     }
 }

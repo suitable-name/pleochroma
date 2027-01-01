@@ -4,7 +4,7 @@
 //! [`apply_refract_channel`]'s per-channel exit-splitting-aware chromatic termination.
 
 use super::{
-    ExactExtra, R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN,
+    ExactExtra, R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN, SolvedHeroMode,
     context::{BounceContext, BounceRay, BounceState, ExitEvent, narrow_compat},
     direction_matches, exit_leaves_via_floor,
     exit_split::{
@@ -40,14 +40,10 @@ pub(super) struct RefractSelection {
 /// When the material is non-dispersive, every channel's matrix is identical to the
 /// hero's, reducing to a plain unweighted result. Reflects the wave normal `k_hat` and
 /// returns the reflected wave normal `k'`; the caller derives `S'` via
-/// [`super::geometry::poynting_dir_for_mode`] and sets `current_ray.origin` itself.
+/// `super::geometry::poynting_dir_for_mode` and sets `current_ray.origin` itself.
 ///
 /// `tables` is the render's optics lookup tables (`None`, the default, computes the reflection
 /// amplitudes by the closed forms).
-#[expect(
-    clippy::similar_names,
-    reason = "r_s_k/r_p_k are the established s/p polarisation Fresnel names"
-)]
 pub(super) fn apply_partial_reflect_bounce(
     geo: &BounceRefractionGeometry,
     r_unpol: f32,
@@ -71,15 +67,15 @@ pub(super) fn apply_partial_reflect_bounce(
             MuellerMatrix::tir_retardation(delta_k)
         } else {
             let cos_t_k = (1.0 - geo.sin2_t_ch[k]).max(0.0).sqrt();
-            let (r_s_k, r_p_k) = reflection_amplitudes(tables, n1k, n2k, geo.cos_i, cos_t_k);
+            let (r_perp_k, r_par_k) = reflection_amplitudes(tables, n1k, n2k, geo.cos_i, cos_t_k);
             // Channel k's own probability of choosing reflect here, using k's own
             // unpolarized reflectance (not the hero's r_unpol). Reflection direction
             // never depends on wavelength, so no chromatic-termination check applies
             // at a reflect event.
-            let r_unpol_k =
-                (0.5 * r_p_k.mul_add(r_p_k, r_s_k * r_s_k)).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+            let r_unpol_k = (0.5 * r_par_k.mul_add(r_par_k, r_perp_k * r_perp_k))
+                .clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
             path_pdf[k] *= r_unpol_k;
-            MuellerMatrix::fresnel_reflection(r_s_k, r_p_k)
+            MuellerMatrix::fresnel_reflection(r_perp_k, r_par_k)
         };
         stokes[k] = stokes[k].apply_matrix(&refl_matrix_k).scale(1.0 / r_unpol);
     }
@@ -179,10 +175,11 @@ pub(super) fn apply_refract_bounce(
         let cos_t_dir = (1.0 - sin2_t_dir).max(0.0).sqrt();
         let refr_wave_dir =
             (eta_dir * k_hat + f32::mul_add(eta_dir, geo.cos_i, -cos_t_dir) * normal).normalize();
-        (
-            refr_wave_dir,
-            ind.mode_poynting_dir(refr_wave_dir, use_extraordinary),
-        )
+        // The solve is the path's hero mode at the new wave normal: the next segment's
+        // absorption reads it from the carry.
+        let solved = SolvedHeroMode::solve(&ind, refr_wave_dir, use_extraordinary);
+        *state.hero_mode = Some(solved);
+        (refr_wave_dir, solved.poynting())
     } else {
         let n2_hero_dir = if entering_anisotropic && !use_extraordinary {
             geo.n_o_hero
@@ -368,10 +365,6 @@ struct ChannelTransmitMatchInputs {
 
 /// The matching-direction branch of [`apply_refract_channel`], split out for its
 /// line-count lint; see [`apply_refract_bounce`] for the physical rationale.
-#[expect(
-    clippy::similar_names,
-    reason = "s/p polarisation pairs (t_s_k/t_p_k, r_s_k/r_p_k) are the established Fresnel names"
-)]
 fn apply_channel_transmission_match(
     inputs: &ChannelTransmitMatchInputs,
     stokes_k: &mut StokesVector,
@@ -391,10 +384,10 @@ fn apply_channel_transmission_match(
     // The four amplitudes come from the optics lookup tables when they serve this interface,
     // else from the closed forms.
     let amplitudes = fresnel_amplitudes(tables, n1k, n2k, cos_i, cos_t_k);
-    let t_s_k = amplitudes.t_s;
-    let t_p_k = amplitudes.t_p;
+    let t_perp_k = amplitudes.t_s;
+    let t_par_k = amplitudes.t_p;
     let trans_matrix_k =
-        MuellerMatrix::fresnel_transmission(n1k, n2k, cos_i, cos_t_k, t_s_k, t_p_k);
+        MuellerMatrix::fresnel_transmission(n1k, n2k, cos_i, cos_t_k, t_perp_k, t_par_k);
     // Project this channel's incident Stokes state onto the selected eigenmode
     // before transmission -- see `entry_eigenmode_selection`'s doc comment for the
     // full derivation. The transmitted state becomes fully linearly polarized
@@ -427,10 +420,10 @@ fn apply_channel_transmission_match(
     // ordinary mode is selected instead, `n2k` is genuinely different, so
     // `r_unpol_k` is not `r_unpol` there -- still the physically correct
     // probability for the mode actually selected.
-    let r_s_k = amplitudes.r_s;
-    let r_p_k = amplitudes.r_p;
-    let r_unpol_k =
-        (0.5 * r_p_k.mul_add(r_p_k, r_s_k * r_s_k)).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+    let r_perp_k = amplitudes.r_s;
+    let r_par_k = amplitudes.r_p;
+    let r_unpol_k = (0.5 * r_par_k.mul_add(r_par_k, r_perp_k * r_perp_k))
+        .clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
     // `path_pdf`'s role is `spectral_mis_weight`'s per-channel weight,
     // `N * path_pdf[hero] / sum(path_pdf)`, which is scale-invariant under
     // multiplying every channel's `path_pdf` by the same uniform factor -- so no

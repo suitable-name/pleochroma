@@ -4,11 +4,16 @@
 //! 2D faceting diagram (PNG bytes). All of them share one rendering pipeline.
 //!
 //! Everything here is a pure function of `&Design` + `&[SolvedTier]` and the caller's
-//! [`SheetDetails`]: [`render_cut_diagram`] and [`render_cut_views`] (mesh ->
+//! [`SheetDetails`]: [`try_render_cut_diagram`] and [`try_render_cut_views`] (mesh ->
 //! `pleochroma_solid::diagram2d` raster -> PNG bytes), [`render_vector_cut_views`] (the same
 //! views as line drawings), [`cutting_sheet_document_with`] (HTML) and [`cutting_sheet_pdf_with`]
-//! (PDF bytes), both written from [`SheetLayout`]. Nothing touches a file system, dialog or
+//! ([`SheetPdf`]), both written from [`SheetLayout`]. Nothing touches a file system, dialog or
 //! clock: the caller writes the bytes and supplies the export date as text.
+//!
+//! Each export requires one usable mast per tier. After that check, HTML names an
+//! open stone or unresolved concave cuts in place of its views. All drawings use
+//! the finished stone, including every concave tool. Each export prepares one
+//! mesh and shares its measurements across the layout and all views.
 //!
 //! # Layout
 //!
@@ -35,28 +40,55 @@
 
 mod details;
 mod diagram;
+mod error;
 mod html;
 mod layout;
 mod orientation;
 mod pdf;
 mod pdf_font;
+mod scale;
 mod summary;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_comments;
+#[cfg(test)]
+mod tests_figures;
+#[cfg(test)]
+mod tests_font;
+#[cfg(test)]
 mod tests_layout;
 #[cfg(test)]
+mod tests_layout_sheet;
+#[cfg(test)]
+mod tests_materials;
+#[cfg(test)]
+mod tests_notes;
+#[cfg(test)]
+mod tests_orientation;
+#[cfg(test)]
 mod tests_pdf;
+#[cfg(test)]
+mod tests_solve;
+#[cfg(test)]
+mod tests_views;
+mod web_font;
 
+pub use crate::material_lookup::SheetMaterials;
 pub use details::{SheetDetails, month_year_text};
 pub use diagram::{
     CutViews, DiagramImage, render_cut_diagram, render_cut_views, render_vector_cut_views,
+    try_render_cut_diagram, try_render_cut_views,
 };
+pub use error::SheetError;
 pub use html::{cutting_sheet_html, cutting_sheet_html_with, cutting_sheet_html_with_default};
 pub use layout::{
-    BlockCount, FacetData, LINE_BREAK, NO_VALUE, SectionLine, SheetLayout, SizeData,
-    UNTITLED_HEADING, template_instruction, template_instruction_on_gear,
+    BlockCount, FacetData, LINE_BREAK, NO_VALUE, SectionLine, SheetLayout, SizeData, ri_range_text,
+    UNTITLED_HEADING, template_instruction_on_gear,
 };
+pub(crate) use layout::{row_blocks, tool_width_mm};
+#[cfg(test)]
+pub(crate) use orientation::test_block;
 pub use orientation::{AxisDiagram, AxisLine, axis_diagram};
 pub use summary::{StoneSummary, SummaryRow};
 
@@ -92,44 +124,55 @@ pub const VECTOR_VIEW_HEIGHT: u32 = 600;
 pub const DIAGRAM_EXPORT_WIDTH: u32 = 1800;
 /// See [`DIAGRAM_EXPORT_WIDTH`].
 pub const DIAGRAM_EXPORT_HEIGHT: u32 = 720;
+/// The width, in points, the diagram export is printed at: [`DIAGRAM_EXPORT_WIDTH`] at 150 DPI
+/// (12 in). Its labels are sized for this placement.
+const DIAGRAM_EXPORT_PLACEMENT_PT: f32 = 864.0;
 
-/// The message a sheet or diagram export gives for a design that does not close to a solid.
-const NOT_CLOSED: &str = "This design does not currently close to a solid -- nothing to draw.";
-
-/// The mismatch of a `solved` list that does not have one entry per tier of `design`.
-///
-/// Every export here checks it before anything is drawn: the drawing functions of [`diagram`]
-/// keep the alignment contract of `Design::planes_from_solved` and panic on such a list.
-const fn check_aligned(
+/// Check before any drawing, measurement or cutting instruction. Keep the
+/// specific mismatch sentence even when the solve has other problems.
+fn check_solve(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
-) -> Result<(), SolveMismatch> {
-    if solved.len() == design.tiers.len() {
-        Ok(())
-    } else {
-        Err(SolveMismatch {
+) -> Result<(), SheetError> {
+    if solved.len() != design.tiers.len() {
+        return Err(SheetError::Solve(SolveMismatch {
             expected_tiers: design.tiers.len(),
             got_tiers: solved.len(),
-        })
+        }));
     }
+    if !crate::solve_policy::usable_geometry(design, solved) {
+        return Err(SheetError::Unresolved);
+    }
+    Ok(())
 }
 
 /// The complete cutting instructions as the HTML string a caller writes or downloads.
 ///
-/// With the four views when the design currently closes, and the header words from
-/// [`SheetDetails::from_design`]: exactly [`cutting_sheet_document_with`] with those details.
-/// `custom` is threaded through to the printed refractive index.
+/// The page shows the four views or explains why the stone does not close or its
+/// concave tiers cannot be cut. The header comes from [`SheetDetails::from_design`],
+/// as in [`cutting_sheet_document_with`] with those details.
+/// `materials` resolves the refractive index, the orientation and the carat estimate.
 ///
 /// # Errors
 ///
-/// [`SolveMismatch`], the one [`pleochroma_cut_core::Design::try_cutting_sheet`] returns:
-/// `solved` must have one entry per tier `design` currently has, in the same order.
+/// [`SheetError::Solve`] with the [`SolveMismatch`] that
+/// [`pleochroma_cut_core::Design::try_cutting_sheet`] returns: `solved` must have one entry per
+/// tier `design` currently has, in the same order. [`SheetError::Font`] when the font the page
+/// is measured with cannot be embedded. [`SheetError::Unresolved`] for a failed mast,
+/// a nonfinite mast or a design above the plane limit. [`SheetError::Incomplete`] if
+/// flat reconstruction stops early. Drawing, raster and PNG failures keep their causes
+/// as in [`render_vector_cut_views`] and [`try_render_cut_views`].
 pub fn cutting_sheet_document(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
-    custom: &[pleochroma::optics::materials::GemMaterial],
-) -> Result<String, SolveMismatch> {
-    cutting_sheet_document_with(design, solved, custom, &SheetDetails::from_design(design))
+    materials: SheetMaterials<'_>,
+) -> Result<String, SheetError> {
+    cutting_sheet_document_with(
+        design,
+        solved,
+        materials,
+        &SheetDetails::from_design(design),
+    )
 }
 
 /// [`cutting_sheet_document`] with explicit header `details` (title, author, date, shape,
@@ -142,10 +185,10 @@ pub fn cutting_sheet_document(
 pub fn cutting_sheet_document_with(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
-    custom: &[pleochroma::optics::materials::GemMaterial],
+    materials: SheetMaterials<'_>,
     details: &SheetDetails,
-) -> Result<String, SolveMismatch> {
-    cutting_sheet_document_with_default(design, solved, custom, None, details)
+) -> Result<String, SheetError> {
+    cutting_sheet_document_with_default(design, solved, materials, None, details)
 }
 
 /// [`cutting_sheet_document_with`] with the stored default orientation of the design's material.
@@ -163,36 +206,79 @@ pub fn cutting_sheet_document_with(
 pub fn cutting_sheet_document_with_default(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
-    custom: &[pleochroma::optics::materials::GemMaterial],
+    materials: SheetMaterials<'_>,
     stored_default: Option<pleochroma_cut_core::CrystalOrientation>,
     details: &SheetDetails,
-) -> Result<String, SolveMismatch> {
-    check_aligned(design, solved)?;
-    let views = render_cut_views(design, solved, SHEET_VIEW_WIDTH, SHEET_VIEW_HEIGHT);
-    cutting_sheet_html_with_default(
-        design,
-        solved,
-        views.as_ref(),
-        custom,
-        stored_default,
-        details,
-    )
+) -> Result<String, SheetError> {
+    html::sheet_page(design, solved, materials, stored_default, details, None)
 }
 
-/// The complete cutting instructions as PDF bytes, with the header words from
-/// [`SheetDetails::from_design`]: exactly [`cutting_sheet_pdf_with`] with those details.
+/// The exported cutting sheet and any characters its embedded fonts could not print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetPdf {
+    /// The complete PDF file to save or download.
+    pub bytes: Vec<u8>,
+    /// Non-whitespace characters in clusters with a missing glyph, once each in Unicode order.
+    pub missing_characters: Vec<char>,
+}
+
+impl SheetPdf {
+    /// A short notice for the cutter, or `None` if [`Self::missing_characters`] is empty.
+    /// The notice lists up to 12 characters and gives the count of any others.
+    #[must_use]
+    pub fn notice(&self) -> Option<String> {
+        const LIMIT: usize = 12;
+        if self.missing_characters.is_empty() {
+            return None;
+        }
+        let list = self
+            .missing_characters
+            .iter()
+            .take(LIMIT)
+            .map(char::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let list = if self.missing_characters.len() > LIMIT {
+            let more = self.missing_characters.len() - LIMIT;
+            format!("{list} and {more} more")
+        } else {
+            list
+        };
+        Some(format!(
+            "The PDF's font has no letters for {list}, so they print as boxes. The HTML sheet shows them."
+        ))
+    }
+}
+
+/// The complete cutting instructions as a PDF.
+///
+/// The header words come from [`SheetDetails::from_design`], as in [`cutting_sheet_pdf_with`]
+/// with those details.
+/// Characters the font lacks print as boxes and remain available for copying and searching.
+/// [`SheetPdf::notice`] explains the boxes when any are present.
 ///
 /// # Errors
 ///
-/// When `design` does not currently close to a solid: the template's four views would be
-/// empty, so nothing is written rather than a sheet without its drawings. Also when `solved`
-/// does not have one entry per tier `design` currently has (the [`SolveMismatch`] sentence).
+/// [`SheetError::NotClosed`] when `design` does not currently close to a solid: the template's
+/// four views would be empty, so nothing is written rather than a sheet without its drawings.
+/// [`SheetError::Solve`] when `solved` does not have one entry per tier `design` currently has.
+/// [`SheetError::Unresolved`] if those entries cannot supply the cutting depths.
+/// [`SheetError::Concave`] when the concave tools cannot be placed or cut.
+/// [`SheetError::Incomplete`] if flat reconstruction stops early.
+/// [`SheetError::Drawing`] when the stone closes but its views cannot be drawn (a coordinate
+/// that is not finite). [`SheetError::Font`] when the sheet's font cannot be opened or cut (the
+/// compiled-in files make this unreachable). Each has its own sentence.
 pub fn cutting_sheet_pdf(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
-    custom: &[pleochroma::optics::materials::GemMaterial],
-) -> Result<Vec<u8>, String> {
-    cutting_sheet_pdf_with(design, solved, custom, &SheetDetails::from_design(design))
+    materials: SheetMaterials<'_>,
+) -> Result<SheetPdf, SheetError> {
+    cutting_sheet_pdf_with(
+        design,
+        solved,
+        materials,
+        &SheetDetails::from_design(design),
+    )
 }
 
 /// [`cutting_sheet_pdf`] with explicit header `details`. Pure: it reads no clock.
@@ -203,18 +289,25 @@ pub fn cutting_sheet_pdf(
 pub fn cutting_sheet_pdf_with(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
-    custom: &[pleochroma::optics::materials::GemMaterial],
+    materials: SheetMaterials<'_>,
     details: &SheetDetails,
-) -> Result<Vec<u8>, String> {
-    cutting_sheet_pdf_with_default(design, solved, custom, None, details)
+) -> Result<SheetPdf, SheetError> {
+    cutting_sheet_pdf_with_default(design, solved, materials, None, details)
 }
 
 /// The cutting instructions as a PDF: the official template on US Letter pages.
 ///
 /// It is drawn from the same [`SheetLayout`] as [`cutting_sheet_document_with_default`]'s main
-/// part, the four views as vector line drawings, Helvetica text (the standard PDF fonts, nothing
-/// embedded). The Pavilion and Crown lines continue on further pages when they do not fit on the
-/// first.
+/// part, the four views as vector line drawings, text in Noto Sans Regular and Bold embedded as
+/// subsets of the glyphs the sheet shows. The four views stay on the first page. Long header
+/// fields, data rows, comments and cutting instructions continue on later pages as needed.
+/// A title that exceeds three lines at 6 pt ends with an ellipsis in the heading and appears
+/// in full at the start of Comments.
+///
+/// The export succeeds even when the font lacks a character. It prints as a box, and the PDF
+/// keeps the original text for copying and searching. After saving [`SheetPdf::bytes`], show
+/// the cutter the message from [`SheetPdf::notice`] if present. [`SheetPdf::missing_characters`]
+/// gives the complete list of affected characters.
 ///
 /// The PDF holds the template only: the shaded renderings, the Orientation block and the mast
 /// table are in the HTML sheet's additional information. Deterministic: no date and no document
@@ -226,16 +319,26 @@ pub fn cutting_sheet_pdf_with(
 pub fn cutting_sheet_pdf_with_default(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
-    custom: &[pleochroma::optics::materials::GemMaterial],
+    materials: SheetMaterials<'_>,
     stored_default: Option<pleochroma_cut_core::CrystalOrientation>,
     details: &SheetDetails,
-) -> Result<Vec<u8>, String> {
-    check_aligned(design, solved).map_err(|mismatch| mismatch.to_string())?;
-    let views = render_vector_cut_views(design, solved, VECTOR_VIEW_WIDTH, VECTOR_VIEW_HEIGHT)
-        .ok_or_else(|| NOT_CLOSED.to_string())?;
-    let layout = SheetLayout::build_with_default(design, solved, custom, stored_default, details)
-        .map_err(|mismatch| mismatch.to_string())?;
-    Ok(pdf::sheet_pdf(&layout, &views))
+) -> Result<SheetPdf, SheetError> {
+    let (layout, geometry) =
+        SheetLayout::prepare(design, solved, materials, stored_default, details)?;
+    let stone = diagram::Stone::from_prepared(design, geometry)?;
+    // The drawings are made for the scale the page places them at: the sheet measures its left
+    // column first and asks for them at the scale of the cell they go into.
+    let (bytes, typesetter) = pdf::sheet_pdf(
+        &layout,
+        |scale| {
+            diagram::draw_vector_views(design, &stone, VECTOR_VIEW_WIDTH, VECTOR_VIEW_HEIGHT, scale)
+        },
+        pdf_font::Typesetter::new()?,
+    )?;
+    Ok(SheetPdf {
+        bytes,
+        missing_characters: typesetter.missing_characters(),
+    })
 }
 
 /// The cutting instructions as plain text, under plain headings.
@@ -245,14 +348,14 @@ pub fn cutting_sheet_pdf_with_default(
 ///
 /// # Errors
 ///
-/// See [`cutting_sheet_document`].
+/// See [`SheetLayout::build`].
 pub fn cutting_sheet_text_with(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
-    custom: &[pleochroma::optics::materials::GemMaterial],
+    materials: SheetMaterials<'_>,
     details: &SheetDetails,
-) -> Result<String, SolveMismatch> {
-    Ok(SheetLayout::build(design, solved, custom, details)?.to_text())
+) -> Result<String, SheetError> {
+    Ok(SheetLayout::build(design, solved, materials, details)?.to_text())
 }
 
 /// The standalone diagram export: the 2D diagram alone at print resolution
@@ -260,17 +363,29 @@ pub fn cutting_sheet_text_with(
 ///
 /// # Errors
 ///
-/// When `design` does not currently close to a solid, so there is nothing to draw. Also when
-/// `solved` does not have one entry per tier `design` currently has (the [`SolveMismatch`]
-/// sentence).
+/// The message of [`try_diagram_export_png`]'s error.
 pub fn diagram_export_png(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
 ) -> Result<Vec<u8>, String> {
-    check_aligned(design, solved).map_err(|mismatch| mismatch.to_string())?;
-    render_cut_diagram(design, solved, DIAGRAM_EXPORT_WIDTH, DIAGRAM_EXPORT_HEIGHT)
-        .map(|image| image.png_bytes)
-        .ok_or_else(|| {
-            "This design does not currently close to a solid -- nothing to diagram.".to_string()
-        })
+    try_diagram_export_png(design, solved).map_err(|error| error.to_string())
+}
+
+/// The print-resolution PNG of [`diagram_export_png`] with the typed export error.
+///
+/// # Errors
+///
+/// As for [`try_render_cut_diagram`].
+pub fn try_diagram_export_png(
+    design: &pleochroma_cut_core::Design,
+    solved: &[pleochroma::geometry::meet_solver::SolvedTier],
+) -> Result<Vec<u8>, SheetError> {
+    try_render_cut_diagram(
+        design,
+        solved,
+        DIAGRAM_EXPORT_WIDTH,
+        DIAGRAM_EXPORT_HEIGHT,
+        DIAGRAM_EXPORT_PLACEMENT_PT,
+    )
+    .map(|image| image.png_bytes)
 }

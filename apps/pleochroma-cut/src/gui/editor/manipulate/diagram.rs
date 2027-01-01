@@ -9,11 +9,12 @@
 //! `solid_viewport.slint` zooms and pans the diagram image on its own and Rust does not
 //! know the pan, so the pointer callbacks it makes in Diagram mode carry UNZOOMED logical
 //! coordinates (where the point would be at zoom 1, pan 0 -- the space the diagram's pick
-//! buffer is indexed in, times the scale factor). Hit tests and drags work in that space,
-//! and `show` hands the handle positions to `ManipulateModel` in it too: the overlay maps
-//! them back to the zoomed screen when it draws (`ManipulateOverlay`). The one number Rust
-//! needs from the zoom is `ManipulateModel.view_zoom`, because a marker is a fixed size on
-//! screen: its hit radius is `1 / zoom` as big in the unzoomed space ([`hit_radius`]).
+//! buffer is indexed in). `pointer_to_pick` maps them into the frame's pixels with the scale
+//! and margin of the frame on screen. Hit tests and drags work on those pixels,
+//! and `show` hands the handle positions to `ManipulateModel` in unzoomed coordinates too:
+//! the overlay maps them back to the zoomed screen when it draws (`ManipulateOverlay`). The
+//! one number Rust needs from the zoom is `ManipulateModel.view_zoom`, because a marker is
+//! a fixed size on screen: its hit radius is `1 / zoom` as big in the unzoomed space ([`hit_radius`]).
 //!
 //! # One panel at a time
 //!
@@ -24,7 +25,10 @@
 //! over to the next facet of the tier, so a girdle selected from the tier table lands on
 //! one of its edge-on facets in the profile.
 
-use super::{SESSION, Shared, Target, handles, tier_label};
+use super::{
+    SESSION, Shared, Target,
+    handles::{self, Hidden},
+};
 use crate::{
     EditorModel, MainWindow, ManipulateModel, SolidPreviewModel,
     gui::{
@@ -35,7 +39,7 @@ use crate::{
 use glam::Vec3;
 use pleochroma_cut_core::Design;
 use pleochroma_editor::manipulate::{
-    HandleAvailability, IndexRotation, candidate_facets, facet_frame, place_handles,
+    IndexRotation, candidate_facets, facet_frame, gesture::tier_label, place_handles,
     zoomed_hit_radius,
 };
 use slint::ComponentHandle as _;
@@ -46,8 +50,6 @@ use std::sync::PoisonError;
 pub(super) struct DiagramPlacement {
     /// The panel the handles sit on.
     pub(super) panel: PanelKind,
-    /// Which handles that panel offers for the facet.
-    pub(super) available: HandleAvailability,
     /// The index handle's rotation about the panel centre (crown and pavilion panels).
     pub(super) rotation: Option<IndexRotation>,
 }
@@ -77,12 +79,13 @@ fn centroid_of(centroids: &[Option<Vec3>], facet_id: u32) -> Option<Vec3> {
 
 /// The handle target on `tier` of `design` for the Diagram frame `geometry`.
 ///
-/// `map` numbers the frame's facets. The target is the first facet of [`candidate_facets`] that
-/// some panel carries handles for, on the `preferred` panel when that one offers them. `None`
-/// when the map and the frame hold different facet-id spaces, the frame has no diagram layout,
-/// or no facet of the tier offers a handle.
+/// `map` numbers the frame's facets (the frame is numbered as `drawn` says). The target is the
+/// first facet of [`candidate_facets`] that some panel carries handles for, on the `preferred`
+/// panel when that one offers them. `None` when the map does not number the frame's facets, the
+/// frame is held over, the frame has no diagram layout, or no facet of the tier offers a handle.
 pub(super) fn target_for(
     geometry: &FrameGeometry,
+    drawn: handles::DrawnFrame,
     map: &FacetMap,
     design: &Design,
     tier: usize,
@@ -92,7 +95,7 @@ pub(super) fn target_for(
     let layout = geometry.diagram.as_deref()?;
     let tier_data = design.tiers.get(tier)?;
     let centroids = geometry.facet_centroids.as_slice();
-    if !handles::ids_aligned(map.facet_count(), centroids.len()) {
+    if !handles::ids_aligned(map, drawn, centroids.len()) {
         return None;
     }
     let candidates = candidate_facets(remembered, tier, map.facets_of_tier(tier), |id| {
@@ -100,9 +103,13 @@ pub(super) fn target_for(
     });
     candidates.into_iter().find_map(|facet_id| {
         let centroid = centroid_of(centroids, facet_id)?;
+        // The frame of the facet as drawn: its exact index (none for a facet without one,
+        // which then has no index handle) and its cheater offset, so the normal is the
+        // drawn plane's.
         let frame = facet_frame(
             tier_data,
-            f64::from(map.index_on_gear(facet_id as usize)),
+            map.index_on_gear(facet_id as usize),
+            map.cheater_offset_deg(facet_id as usize),
             layout,
             centroid,
         );
@@ -113,9 +120,9 @@ pub(super) fn target_for(
             layout: placed.layout,
             label: tier_label(tier_data, tier),
             provisional: false,
+            facet: Some(facet_id),
             diagram: Some(DiagramPlacement {
                 panel: placed.panel,
-                available: placed.available,
                 rotation: placed.rotation,
             }),
         })
@@ -124,25 +131,38 @@ pub(super) fn target_for(
 
 /// The handles for the current selection on the Diagram frame `geometry`.
 ///
-/// `None` when they should be hidden: nothing selected, an unsolved or misaligned design, a
-/// provisional Slice tier on screen (the Diagram view shows the committed design), or no panel
-/// offering a handle for any facet of the tier.
-pub(super) fn place(ui: &MainWindow, ctx: &Shared, geometry: &FrameGeometry) -> Option<Target> {
+/// The error says why they should be hidden: a provisional Slice tier (the Diagram view shows
+/// the committed design), a frame of a 3D view, nothing selected, an unsolved or misaligned
+/// design, or no panel offering a handle for any facet of the tier.
+pub(super) fn place(
+    ui: &MainWindow,
+    ctx: &Shared,
+    geometry: &FrameGeometry,
+) -> Result<Target, Hidden> {
     if super::slice::is_active() {
-        return None;
+        return Err(Hidden::SliceInDiagram);
     }
-    let tier = usize::try_from(ui.global::<EditorModel>().get_selected_tier_index()).ok()?;
-    let st = ctx.state.try_borrow().ok()?;
-    let map = handles::facet_map_for(ctx, st.current_generation(), &st.design)?;
-    let preferred = SESSION.with(|cell| cell.borrow().diagram_panel);
+    // The view was just switched and the frame on screen is still a 3D one.
+    if geometry.diagram.is_none() {
+        return Err(Hidden::FrameOfOtherView);
+    }
+    let tier = usize::try_from(ui.global::<EditorModel>().get_selected_tier_index())
+        .map_err(|_| Hidden::NothingSelected)?;
+    let st = ctx.state.try_borrow().map_err(|_| Hidden::EditorBusy)?;
+    let map = handles::facet_map_for(ctx, st.current_generation(), &st.design)
+        .ok_or(Hidden::MastsOfOtherDesign)?;
+    let preferred = SESSION.with(|cell| cell.diagram_panel);
+    let drawn = handles::drawn_frame().ok_or(Hidden::NoFrame)?;
     target_for(
         geometry,
+        drawn,
         &map,
         &st.design,
         tier,
         selected_facet_id(),
         preferred,
     )
+    .ok_or(Hidden::NoFacetToHold)
 }
 
 /// The panel of the Diagram frame `geometry` that contains the unzoomed logical pointer
@@ -175,8 +195,7 @@ pub(super) fn follow_pointer(ui: &MainWindow, ctx: &Shared, x: f32, y: f32) -> b
     else {
         return false;
     };
-    let changed = SESSION.with(|cell| {
-        let mut session = cell.borrow_mut();
+    let changed = SESSION.with_mut(|session| {
         let changed = session.diagram_panel != Some(entered);
         session.diagram_panel = Some(entered);
         changed
@@ -191,13 +210,14 @@ pub(super) fn follow_pointer(ui: &MainWindow, ctx: &Shared, x: f32, y: f32) -> b
 mod tests {
     use super::*;
     use crate::gui::solid_preview::{
-        diagram2d::{DiagramConfig, DiagramStyle, render_diagram},
+        diagram2d::{DiagramConfig, DiagramStyle, try_render_diagram_prepared},
         facet_map::FacetMap,
         mesh_cache::MeshCache,
     };
     use pleochroma::geometry::meet_solver::MeetConstraint;
     use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
-    use pleochroma_editor::manipulate::FacetFrame;
+    use pleochroma_editor::manipulate::{FacetFrame, handle_map};
+    use pleochroma_solid::preview::numbering_of_map;
     use std::sync::Arc;
 
     /// The tier numbers of [`pinned_design`].
@@ -237,7 +257,7 @@ mod tests {
             ScheduleMeta {
                 gemcad_version: "GemCad 5.0".to_string(),
                 gear_teeth: 96,
-                gear_reference_angle: 0.0,
+                gear_index_offset: 0.0,
                 symmetry_order: 8,
                 mirror: true,
                 refractive_index: 1.54,
@@ -261,33 +281,27 @@ mod tests {
     fn diagram_geometry(design: &Design) -> (FrameGeometry, FacetMap) {
         let solved = design.solve().expect("every tier is pinned");
         let planes = design.planes_from_solved(&solved);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "plane offsets are small distances; f32 is the mesh-cache precision"
-        )]
         let halfspaces: Vec<(Vec3, f32)> = planes
             .iter()
-            .map(|&(normal, offset)| (normal.as_vec3(), offset as f32))
+            .map(|&(normal, offset)| (normal.as_vec3(), pleochroma::cast::f64_to_f32(offset)))
             .collect();
         let mut cache = MeshCache::default();
         let cached = cache
-            .get_or_build(&halfspaces)
+            .get_or_build_with_preform(&halfspaces, design.preform.plane_count())
             .expect("the pinned round brilliant closes");
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the gear reference angle (radians) is stored as f32 in DiagramConfig"
-        )]
         let config = DiagramConfig {
             width: 700,
             height: 360,
             gear_teeth: design.meta.gear_teeth_abs(),
-            gear_reference_angle: design.meta.gear_reference_angle as f32,
+            gear_index_offset: design.meta.gear_index_offset,
             symmetry_order: 8,
             mirror: true,
         };
-        let frame = render_diagram(&cached.mesh, &config, &DiagramStyle::default());
+        let frame = try_render_diagram_prepared(cached, &config, &DiagramStyle::default())
+            .expect("the test frame size is allowed");
         let geometry = FrameGeometry {
             corner_points: Arc::clone(&cached.corner_points),
+            corner_facets: Arc::clone(&cached.corner_facets),
             facet_centroids: Arc::clone(&cached.facet_centroids),
             bounding_radius: cached.bounding_radius(),
             camera: crate::gui::solid_preview::preview_state::CameraPose {
@@ -301,8 +315,36 @@ mod tests {
             diagram: Some(Arc::new(frame.layout)),
             visible_tiers: None,
         };
-        let map = FacetMap::from_design(design, &solved);
+        let map = handle_map(design, &solved).expect("aligned");
         (geometry, map)
+    }
+
+    /// The numbering of the (current, not held over) frame `map` numbers.
+    fn drawn_as(map: &FacetMap) -> handles::DrawnFrame {
+        handles::DrawnFrame {
+            numbering: numbering_of_map(map),
+            held_over: false,
+        }
+    }
+
+    /// [`super::target_for`] on the frame `map` numbers.
+    fn target_for(
+        geometry: &FrameGeometry,
+        map: &FacetMap,
+        design: &Design,
+        tier: usize,
+        remembered: Option<u32>,
+        preferred: Option<PanelKind>,
+    ) -> Option<Target> {
+        super::target_for(
+            geometry,
+            drawn_as(map),
+            map,
+            design,
+            tier,
+            remembered,
+            preferred,
+        )
     }
 
     #[test]
@@ -313,8 +355,9 @@ mod tests {
             .expect("the crown mains offer handles");
         let placement = target.diagram.expect("a diagram target");
         assert_eq!(placement.panel, PanelKind::Crown);
-        assert!(placement.available.angle && placement.available.depth);
-        assert!(placement.available.index && placement.rotation.is_some());
+        let available = target.layout.draggable();
+        assert!(available.angle && available.depth);
+        assert!(available.index && placement.rotation.is_some());
         assert_eq!(target.tier, CROWN_MAIN);
         assert!(!target.provisional);
     }
@@ -338,8 +381,9 @@ mod tests {
             .expect("an edge-on girdle facet offers handles in the profile");
         let placement = target.diagram.expect("a diagram target");
         assert_eq!(placement.panel, PanelKind::Profile);
-        assert!(placement.available.angle && placement.available.depth);
-        assert!(!placement.available.index && placement.rotation.is_none());
+        let available = target.layout.draggable();
+        assert!(available.angle && available.depth);
+        assert!(!available.index && placement.rotation.is_none());
     }
 
     #[test]
@@ -350,15 +394,10 @@ mod tests {
             .expect("the table offers an angle handle");
         let placement = target.diagram.expect("a diagram target");
         assert_eq!(placement.panel, PanelKind::Crown);
-        assert!(placement.available.angle);
-        assert!(
-            !placement.available.depth,
-            "its normal points at the viewer"
-        );
-        assert!(
-            !placement.available.index,
-            "the table has no index positions"
-        );
+        let available = target.layout.draggable();
+        assert!(available.angle);
+        assert!(!available.depth, "its normal points at the viewer");
+        assert!(!available.index, "the table has no index positions");
     }
 
     #[test]
@@ -400,7 +439,7 @@ mod tests {
             .facets_of_tier(CROWN_MAIN)
             .iter()
             .copied()
-            .find(|&id| map.index_on_gear(id as usize) == 0)
+            .find(|&id| map.is_on_tooth(id as usize, 0))
             .expect("the crown mains include index 0");
         let main = target_for(
             &geometry,
@@ -415,44 +454,66 @@ mod tests {
     }
 
     /// The 3D handles follow the same azimuth rule as the Diagram view's: a design with a
-    /// gear reference angle has its facets turned by it, and the handles' frame must point
+    /// gear index offset has its facets turned by it, and the handles' frame must point
     /// where the facet's own plane does. Lives here for the closed round brilliant
     /// `diagram_geometry` builds.
     #[test]
-    fn the_3d_handles_sit_on_the_facet_whatever_the_gear_reference_angle() {
+    fn the_3d_handles_sit_on_the_facet_whatever_the_gear_index_offset() {
         for reference in [0.0, 3.0, 1.5] {
             let mut design = pinned_design();
-            design.meta.gear_reference_angle = reference;
+            design.meta.gear_index_offset = reference;
             let (geometry, map) = diagram_geometry(&design);
-            let solved = design.solve().expect("every tier is pinned");
-            let planes = design.planes_from_solved(&solved);
             let mut checked = 0;
             for tier in [CROWN_MAIN, PAVILION_MAIN] {
                 for &id in map.facets_of_tier(tier) {
                     // A facet the turned stone no longer shows has no centroid, no handles.
-                    let Some(target) =
-                        handles::target_for(&geometry, &map, &design, tier, Some(id), false)
-                    else {
+                    let Some(target) = handles::target_for(
+                        &geometry,
+                        drawn_as(&map),
+                        &map,
+                        &design,
+                        tier,
+                        Some(id),
+                        false,
+                    ) else {
                         continue;
                     };
+                    // The editor anchors the handles on the remembered facet when it faces the
+                    // camera, else on the nearest usable one; the anchored facet is the one the
+                    // frame belongs to.
+                    let anchored = pleochroma_editor::manipulate::target_for(
+                        &geometry,
+                        drawn_as(&map),
+                        &map,
+                        &design,
+                        tier,
+                        Some(id),
+                        false,
+                    )
+                    .and_then(|shared| shared.facet)
+                    .expect("a 3D facet target anchors on a facet");
                     checked += 1;
-                    let expected = planes[id as usize].0.as_vec3();
+                    let expected = map
+                        .facet_normal(anchored as usize)
+                        .expect("the anchored facet is drawn")
+                        .as_vec3();
                     let miss = (target.frame.normal - expected).length();
                     assert!(
                         miss < 1e-4,
-                        "reference {reference}, tier {tier}, facet {id}: the frame is off by {miss}"
+                        "reference {reference}, tier {tier}, facet {anchored}: the frame is off by {miss}"
                     );
                     if reference > 0.0 {
                         let plain = FacetFrame::from_tier(
                             &design.tiers[tier],
-                            f64::from(map.index_on_gear(id as usize)),
+                            map.index_on_gear(anchored as usize)
+                                .expect("a crown main has an index"),
                             design.meta.gear_teeth_abs(),
                             target.frame.centroid,
                         );
                         let plain_miss = (plain.normal - expected).length();
                         assert!(
                             plain_miss > 0.04,
-                            "reference {reference}, facet {id}: the plain frame would be off by only {plain_miss}"
+                            "reference {reference}, facet {anchored}: the plain frame would be off by only {plain_miss}"
                         );
                     }
                 }
@@ -475,12 +536,39 @@ mod tests {
     #[test]
     fn a_map_of_another_arrangement_hides_the_handles() {
         let design = pinned_design();
-        let (geometry, _) = diagram_geometry(&design);
+        let (geometry, map) = diagram_geometry(&design);
         // The same design with its last tiers left out has fewer facets than the frame.
         let solved = design.solve().expect("every tier is pinned");
         let first_four: Vec<bool> = (0..design.tiers.len()).map(|tier| tier < 4).collect();
-        let shorter = FacetMap::from_design_cut(&design, &solved, &[], Some(&first_four));
+        let masts = pleochroma_cut_core::AlignedMasts::new(&design, &solved).expect("aligned");
+        let shorter = FacetMap::from_design_cut(&design, &masts, &[], Some(&first_four));
         assert_ne!(shorter.facet_count(), geometry.facet_centroids.len());
-        assert!(target_for(&geometry, &shorter, &design, CROWN_MAIN, None, None).is_none());
+        // The frame is numbered as the full map numbers it, so the shorter map is refused.
+        assert!(
+            super::target_for(
+                &geometry,
+                drawn_as(&map),
+                &shorter,
+                &design,
+                CROWN_MAIN,
+                None,
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_held_over_frame_has_no_handles() {
+        let design = pinned_design();
+        let (geometry, map) = diagram_geometry(&design);
+        let held_over = handles::DrawnFrame {
+            held_over: true,
+            ..drawn_as(&map)
+        };
+        assert!(
+            super::target_for(&geometry, held_over, &map, &design, CROWN_MAIN, None, None)
+                .is_none()
+        );
     }
 }

@@ -1,7 +1,7 @@
 # pleochroma-worker
 
 The Pleochroma coordinator: a window by default, and a headless server and command line
-for a `pleochroma` design library. Wire protocol **47**: every app, the coordinator and
+for a `pleochroma` design library. Wire protocol **53**: every app, the coordinator and
 every worker must run the same version.
 
 Started with no arguments, the program opens the coordinator window (see
@@ -11,7 +11,8 @@ Started with no arguments, the program opens the coordinator window (see
 `serve` is the **coordinator**. It always answers read-only catalogue queries —
 search, filter options, fetch a design, fetch an attachment — over mutual TLS, so a
 viewer on another machine can browse or mirror the library. Rendering is *optional*
-on top of that, behind an off-by-default `worker` feature: a `worker` build also
+on top of that, behind the `worker` feature (on in the default build, since `gui` and
+`gpu` imply it): a `worker` build also
 accepts render workers that `join` it on a separate worker port, spreads viewers'
 render requests over them, and — only when started with `--render` — renders with
 its own CPU/GPU too. `WELCOME` tells a client what this instance actually offers, so
@@ -30,16 +31,19 @@ enrollment tokens so a viewer never needs a bundle copied to it by hand. `join`
 | Feature | Default | Adds |
 |---|---|---|
 | *(none)* | always | Library server, `cert`, mutual TLS, enrollment |
-| `worker` | off alone | Render capacity — `RenderRequest`, `render`, `join`, the coordinator's worker port, `Backend` advertisement |
+| `worker` | **default** (implied by `gui` and `gpu`) | Render capacity — `RenderRequest`, `render`, `join`, the coordinator's worker port, `Backend` advertisement |
 | `gpu` | **default** | GPU tracing; implies `worker`, since GPU without render capacity is meaningless |
 | `gui` | **default** | The coordinator window, its tray or menu-bar item and pairing with a QR code; implies `worker` |
-| `adaptive-sampling` | off | Adaptive live passes of protocol v37 on the own lane and through a coordinator; implies `worker`; an optional, parked feature. Without it a render connection answers every `LivePassRequest` `UNSUPPORTED_REQUEST` and keeps serving, and a coordinator refuses them instead of forwarding. `beam` implies it |
-| `beam` | off | Whole beam tiles of protocol v38 on the own lane and through a coordinator; implies `worker`; retired. Without it a render connection answers every beam-tile request `UNSUPPORTED_REQUEST` and keeps serving, and a coordinator does not forward them |
+| `adaptive-sampling` | off | Adaptive live passes of protocol v37 on the own lane and through a coordinator; implies `worker`; an optional, parked feature. Without it a render connection answers every `LivePassRequest` `UNSUPPORTED_REQUEST` and keeps serving, and a coordinator refuses them instead of forwarding |
+| `experimental` | off | The worker's half of `pleochroma-cut`'s experimental bundle: `adaptive-sampling`, so an experimental desktop build finds workers that answer its live passes |
 
-The default features are `gui,gpu`. A headless server build, without the window and its
-dependencies, is `cargo build -p pleochroma-worker --release --no-default-features --features worker`
-(add `gpu` for GPU tracing). A build without `gui` always runs headless, with or without the
-flag.
+The default features are `gui,gpu`, so a plain `cargo build` already has `worker`: it serves
+the library, accepts joined workers and renders. A headless server build, without the window and
+its dependencies, is `cargo build -p pleochroma-worker --release --no-default-features --features worker`
+(add `gpu` for GPU tracing). `--no-default-features` alone builds the library-only server. A
+build without `gui` always runs headless, with or without the flag. The window is built for
+Windows, macOS and Linux; on any other system the `gui` feature stops the build with a message,
+and the headless build above is the one to use.
 
 ## Icon, and the Windows console twin
 
@@ -50,7 +54,8 @@ distinguishable from `pleochroma-cut`'s cyan at a glance. Regenerate both with
 With the `gui` feature the Windows binary is a Windows-subsystem program, like
 `pleochroma-cut`: double-clicking it opens the window with no console behind it. That would
 detach stdout from a terminal, so a second, tiny program ships beside it:
-`pleochroma-worker-console` (built by the same `cargo build`). Packaging renames it to
+`pleochroma-worker-console` (the package `apps/pleochroma-worker-console`, built with
+`cargo build -p pleochroma-worker-console`). Packaging renames it to
 `pleochroma-worker.com`, and `cmd` and PowerShell try `.com` before `.exe`, so typing
 `pleochroma-worker` in a terminal starts the twin. It runs the real program with the same
 arguments and streams, waits for it, and returns its exit code. See
@@ -76,6 +81,7 @@ in a command reference:
 - [`docs/architecture.md`](docs/architecture.md) — how it works inside. The
   tracer/emitter split, cancellation and `request_id` epochs, the threading model, the
   coordinator's job execution over joined workers, and the GPU backend, with diagrams.
+- [`docs/testing.md`](docs/testing.md) — how the tests are laid out and how to run them.
 
 ## Install / build
 
@@ -90,13 +96,10 @@ the built binary directly if you prefer.
 A worker that also serves adaptive live passes (optional, see the feature table) builds with
 `--features adaptive-sampling`, or `--features gpu,adaptive-sampling` for the GPU live passes.
 
-A worker that also serves beam tiles (retired, see the feature table) builds with
-`--features beam`, or `--features gpu,beam` for the GPU beam engine.
-
 ## The coordinator window
 
 Run the program with no arguments (or double-click it) and it opens the **coordinator
-window**. This is the default since 0.12.0 and needs a `gui` build (the default features).
+window**. This is the default and needs a `gui` build (the default features).
 
 ```
 pleochroma-worker
@@ -123,8 +126,12 @@ pleochroma-worker --config <file>  # use another settings file
   between this coordinator and others you added.
 - **Tray and menu bar.** The window keeps the coordinator running when closed (Windows and
   Linux tray; where a Linux desktop has no tray host, closing minimizes instead). The menu
-  has Open, the status, Connect a phone and Quit. One coordinator window runs per user and
-  folder: starting a second brings the first forward and exits.
+  has Open Pleochroma Coordinator, the status, Connect a phone and Quit. One coordinator window runs per data
+  folder: the first start locks the file `instance.lock` in that folder and writes where a
+  second start can reach it, with a secret token, to a file only the folder's owner can
+  read. The folder is resolved first, so a relative path, a link or a trailing separator is the same folder. A second start
+  brings the first window forward and exits; if the first has not answered after 2 seconds,
+  the second starts without the check.
 - **Where it keeps things.** Settings in `%APPDATA%\Pleochroma\coordinator.toml`
   (`~/Library/Application Support/Pleochroma/` on macOS, `$XDG_CONFIG_HOME/pleochroma/` or
   `~/.config/pleochroma/` on Linux); keys, certificates (`pki/`), jobs, the asset cache and
@@ -136,7 +143,7 @@ pleochroma-worker --config <file>  # use another settings file
 
 ### macOS
 
-In 0.12.4 the window runs from the plain binary, with a menu-bar item. Packaging it as an
+The window runs from the plain binary, with a menu-bar item. Packaging it as an
 app bundle, signing and notarizing it, and the Info.plist entries are the owner's work and
 are not part of the source tree. One entry is needed for pairing and discovery to work from
 a bundle: macOS asks the user before an app may talk to devices on the local network and
@@ -154,7 +161,7 @@ Because the coordinator announces `_pleochroma._tcp`, the bundle also needs
 file needs it**: `pleochroma-worker --headless serve ...`, `--headless render ...`,
 `--headless join ...`, `--headless cert ...`. The flag may stand anywhere on the line.
 
-- **Deprecation.** A command given without `--headless` still runs in 0.12.4, with one
+- **Deprecation.** A command given without `--headless` still runs, with one
   warning on standard error: `warning: "serve" without --headless is deprecated; add --headless`.
   Change scripts, service files and shortcuts now. A bare
   line with no command, or only `--minimized`, `--config <file>`, `--no-update-check` or
@@ -162,7 +169,13 @@ file needs it**: `pleochroma-worker --headless serve ...`, `--headless render ..
 - **Services.** Use `--headless` in every service. The Linux templates already do (see
   [`packaging/README.md`](packaging/README.md)).
 - **Global flags** (anywhere on the line): `--headless`; `--minimized` (window only);
-  `--config <file>`, the settings file.
+  `--config <file>`, the settings file. With a command it does this: `serve` starts from the
+  settings in the file, as the window does (name, ports, switches, library, limits; a flag on
+  the line wins over the file, and a missing or invalid file is reported in the log and the
+  defaults of the settings are used); `serve` and `join` also keep their daily log file in the
+  data folder that settings file names; `cert issue-token` takes the coordinator's name and ports for
+  the pairing link from it. Nothing else reads it headless. `serve` without `--config` reads no
+  file.
 
 ### The Windows console twin
 
@@ -172,8 +185,8 @@ and loses the output and the exit code. `pleochroma-worker.com` sits next to
 so `pleochroma-worker --headless serve ...` typed in a terminal runs through it, with the
 output, Ctrl-C and the exit code of the real program. The twin never adds `--headless`
 itself: a line with a command, `--headless`, `--help` or `--version` is waited for, and a
-bare line opens the window detached so the prompt returns. Cargo builds it as
-`pleochroma-worker-console.exe`; packaging renames it to `pleochroma-worker.com` and ships
+bare line opens the window detached so the prompt returns. Cargo builds it as the package
+`pleochroma-worker-console`, whose output is `pleochroma-worker-console.exe`; packaging renames it to `pleochroma-worker.com` and ships
 both files in the same folder.
 
 ## Command reference
@@ -182,8 +195,8 @@ Every command line below needs `--headless` added in front of the command (shown
 `pleochroma-worker --headless render ...`, and so on); the examples carry it.
 
 Argument parsing is hand-rolled (no `clap`) — `-h`/`--help` anywhere in the
-argument list, or no arguments at all, prints help and exits; this is verified
-behavior, not a guess. Help is split by topic rather than one combined blob:
+argument list prints help and exits (no arguments at all does too in a build without `gui`; a
+`gui` build opens the window). Help is split by topic rather than one combined blob:
 `pleochroma-worker --help` prints a short page listing the four subcommands,
 `pleochroma-worker render --help` / `serve --help` / `join --help` / `cert --help`
 print only that subcommand's own flags, and `pleochroma-worker cert <sub-command> --help` drills
@@ -191,26 +204,26 @@ one level further into `cert`'s five sub-subcommands. The combined usage lines
 below are a README convenience, not what any single `--help` invocation prints.
 
 ```
-pleochroma-worker --headless render --scene <scene.json> --out <render.png> --width <px> --height <px> --samples <n> [--threads <n>] [--only-gpu | --only-cpu]
-pleochroma-worker --headless serve  [--bind <host:port>] [--allow-remote] [--db <path>] [--max-connections <n>] [--max-preauth-per-ip <n>]
+pleochroma-worker --headless render --scene <scene.json> --out <render.png> --width <px> --height <px> --samples <n> [--threads <n>] [--only-gpu | --only-cpu] [--engine <path|ray>]
+pleochroma-worker --headless serve  [--bind <ip:port>] [--allow-remote] [--db <path> | --no-library] [--max-connections <n>] [--max-preauth-per-ip <n>]
                      [--render] [--threads <n>] [--only-gpu | --only-cpu]
                      --ca <ca.pem> --cert <server.pem> --key <server.key> [--allowlist <path>] [--trust-any-client-cert]
-                     [--enroll-bind <host:port>] [--no-enroll]
-                     [--worker-bind <host:port>] [--worker-enroll-bind <host:port>] [--worker-allowlist <path>] [--no-workers]
+                     [--enroll-bind <ip:port>] [--no-enroll]
+                     [--worker-bind <ip:port>] [--worker-enroll-bind <ip:port>] [--worker-allowlist <path>] [--no-workers]
                      [--interactive-workers <n|all>] [--pin-interactive-worker <label>] [--max-job-memory-mib <n>]
                      [--whole-image-secs <secs>] [--whole-image-pixel-samples <n>] [--jobs-per-viewer <n>]
                      [--payload-encoding <auto|raw|lz4|zstd[:LEVEL]>] [--allow-remote-admin]
-pleochroma-worker --headless serve  [--bind <host:port>] [--render] [--threads <n>] [--only-gpu | --only-cpu] [--db <path>] [--max-connections <n>] --insecure-no-tls
+pleochroma-worker --headless serve  [--bind <ip:port>] [--render] [--threads <n>] [--only-gpu | --only-cpu] [--db <path>] [--max-connections <n>] --insecure-no-tls
 pleochroma-worker --headless join   <coordinator-host:port> [--cert-dir <dir>] [--slots <k>] [--threads <n>] [--only-gpu | --only-cpu]
                          [--payload-encoding <auto|raw|lz4|zstd[:LEVEL]>]
-                         [--token <GW1-...> [--enroll-addr <host:port>]]
+                         [(--token <GW1-...> | --token - | --token-file <path>) [--enroll-addr <host:port>]]
 
 pleochroma-worker --headless cert init         --dir <pki-dir>
-pleochroma-worker --headless cert issue-server --dir <pki-dir> --host <name> [--host <name> ...] --ip <addr> [--ip <addr> ...]
+pleochroma-worker --headless cert issue-server --dir <pki-dir> (--host <name> | --ip <addr>) [--host <name> ...] [--ip <addr> ...]
 pleochroma-worker --headless cert issue-client --dir <pki-dir> --name <label> --out <bundle-dir> [--role viewer|worker]
 pleochroma-worker --headless cert issue-token  --ca <ca.pem> --admin-addr <host:port> --name <label> [--role viewer|worker|monitor|admin]
                                     [--address <ip:port> ...] [--no-qr]
-pleochroma-worker --headless cert claim        --token <token> --addr <host:port> --out <bundle-dir>
+pleochroma-worker --headless cert claim        (--token <token> | --token - | --token-file <path>) --addr <host:port> --out <bundle-dir>
 ```
 
 ### `render` — trace a scene straight to a PNG, no networking
@@ -218,12 +231,13 @@ pleochroma-worker --headless cert claim        --token <token> --addr <host:port
 | Flag | Required | Meaning |
 |---|---|---|
 | `--scene <path>` | yes | JSON-encoded `pleochroma_net::SceneState`. Its own `width`/`height` fields, if present, are **ignored** — `--width`/`--height` are authoritative, so the same `scene.json` can be re-rendered at different resolutions without editing it. |
-| `--out <path>` | yes | Output PNG path. Parent directories are created if missing. |
+| `--out <path>` | yes | Output PNG path. Parent directories are created if missing. The picture is always a PNG; a name with another extension than `.png` is refused. The folder is made and the file opened before the trace starts, and the finished picture is moved into place, so a failed run leaves no half-written file. |
 | `--width <px>` | yes | Output image width. |
 | `--height <px>` | yes | Output image height. |
 | `--samples <n>` | yes | Total samples per pixel to trace. Capped at 1,000,000 (a fat-finger guard, not a real limit — traced once, locally, by an invocation you already trust). |
 | `--threads <n>` | no | CPU threads to use. Default (`0`, or omitted): all available cores. |
 | `--only-gpu` / `--only-cpu` | no | Force a single engine — GPU only (rejected without the `gpu` feature) or CPU only. Mutually exclusive. Default (neither given): hybrid CPU+GPU — see SERVE's `--only-gpu` entry below for what that means. |
+| `--engine <path\|ray>` | no | Trace with the Path-Traced (`path`) or the Ray-Traced (`ray`) engine instead of the one the scene file names (default: the scene's own choice). With `ray`, `--samples` counts anti-aliasing taps: 1, 4, 8 or 16. More in [`docs/scene.md`](docs/scene.md). |
 
 `render` deliberately exists as the simpler path, built and tested before
 `serve`: it exercises the whole trace → validate → tone-map → PNG pipeline with
@@ -235,35 +249,26 @@ planes and a real material, never a name or a database id — see `pleochroma-ne
 README for why). In practice you get one by exporting from the `pleochroma-cut`
 editor, or by constructing one programmatically with `pleochroma`'s public API and
 serializing it. Every field after `planes` has a serde default, so a `scene.json`
-written by an older build (without `tools`, `head_shadow_deg` or
-`frosted_planes`) still loads:
+written by an older build still loads. The example below therefore names only the
+fields up to `planes` and leaves the rest to their defaults, so it stays valid when a
+scene gains a field (`pleochroma-net`'s `scene` module lists every field):
 
 ```rust
 use pleochroma::{
     geometry::cuts::StandardGemCuts,
     optics::{materials::GemMaterial, raytracer::LightingPreset},
 };
-use pleochroma_net::{SceneState, scene::{SceneEnvironment, default_head_shadow_deg}};
+use pleochroma_net::SceneState;
 
-let scene = SceneState {
-    engine: Default::default(), // Path-Traced; opt into Ray-Traced explicitly
-    width: 800, height: 600,
-    yaw: 0.4, pitch: 0.3, distance: 3.0,
-    light_yaw: 0.85, light_pitch: 0.95, exposure: 1.0,
-    max_bounces: 6,
-    lighting_preset: LightingPreset::Daylight,
-    material: GemMaterial::diamond(),
-    planes: StandardGemCuts::standard_round_brilliant(),
-    girdle_frosted: false,
-    backdrop: 0.0,
-    environment: SceneEnvironment::Studio,
-    surface_glare: 1.0, // 0.0..=1.0 scale of the first-surface reflection
-    tools: Vec::new(), // concave-facet tool primitives; empty for a convex stone
-    head_shadow_deg: default_head_shadow_deg(), // 0.0..=30.0 degrees; 16.0 by default
-    frosted_planes: Vec::new(), // indices into `planes` of authored frosted facets
-    stone_shadow: false, // optional shadow and colored caustics on a studio backdrop
-    tray_reflection: 0.0, // 0.0..=1.0 head-on reflectance of the tray under the stone; 0.0 = off
-};
+let scene: SceneState = serde_json::from_value(serde_json::json!({
+    "width": 800, "height": 600,
+    "yaw": 0.4, "pitch": 0.3, "distance": 3.0,
+    "light_yaw": 0.85, "light_pitch": 0.95, "exposure": 1.0,
+    "max_bounces": 6,
+    "lighting_preset": LightingPreset::Daylight,
+    "material": GemMaterial::diamond(),
+    "planes": StandardGemCuts::standard_round_brilliant(),
+}))?;
 std::fs::write("scene.json", serde_json::to_string_pretty(&scene)?)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -297,85 +302,17 @@ When workers join or leave, a connected viewer is told between requests
 (`CAPABILITY_CHANGED`). The worker port needs a `worker` build and mutual TLS (it
 stays closed under `--insecure-no-tls` or `--no-workers`).
 
-**How a viewer's request is executed** (`worker` builds):
-
-- An **export-type** request (a still export, a tilt-video frame, a batch item, a
-  "final picture" request) is split into sample chunks over every idle joined worker
-  whose pixel limit accepts the image, plus the own lane with `--render`. Chunk sums
-  are merged in a fixed order, so the result does not depend on which lane finished
-  first. Each viewer certificate has one such job active at a time; further ones wait
-  their turn. A small one is not split at all, see **Small pictures** below.
-- A **live-view** request runs on the own lane and every idle joined worker that
-  accepts the image, so the live view uses all the hardware by default. Without
-  `--render` it runs on the joined workers alone.
-  `--interactive-workers <n>` caps that at the `n` fastest idle workers (`0` keeps the
-  live view on the own lane alone, the lowest-latency path over a slow link; without
-  `--render` it then takes the single fastest idle worker), and
-  `--pin-interactive-worker <label>` prefers one specific worker (both advanced; see
-  the table below).
-- A lost worker's unfinished chunk goes back to the pool and is retried on another
-  lane; a job whose lanes are all gone ends with `ALL_WORKERS_LOST`. With no lane at
-  all (no `--render`, no joined worker), a render request is refused with
-  `NO_RENDER_CAPACITY`.
-- **Live display frames.** For a viewer that asks for finished pictures of the live
-  view ("Live Transfer: Final picture" in the GUI), the coordinator averages the merged
-  sum, denoises it with the same À-Trous denoiser and guide buffers the GUI uses
-  (`pleochroma::renderer::frame_denoise`, guides from
-  `pleochroma::renderer::guide_pass`'s primary-ray prepass) and sends tone-mapped
-  8-bit frames. A "final picture" export is tone-mapped with the GUI export's own
-  function and sent as one lossless PNG.
-- **Compression.** Radiance payloads and display pictures are compressed losslessly,
-  adaptively: each connection measures how fast its writes drain and picks the codec
-  (byte shuffle + zstd on slow links, LZ4 in between, raw on fast ones) for what it
-  measured, changing it on the fly if the link changes. A loopback peer always gets raw.
-  Nothing needs configuring; `--payload-encoding auto|raw|lz4|zstd[:LEVEL]` on `serve`
-  and `join` pins one encoding instead. See `docs/architecture.md`, "Adaptive payload
-  compression".
-
-**Small pictures** (`worker` builds). Splitting a picture that takes a fast GPU a
-fraction of a second only makes the job wait for the slowest lane, so a small `Batch`
-request is rendered whole on **one** lane: the fastest idle joined worker that accepts
-the image, and the own lane only while no worker is idle. "Small" is an estimate: the
-render time on the fastest eligible worker from the rates the coordinator has measured
-(`--whole-image-secs`, default 2 s), or, before any rate is known, `width × height ×
-samples` of at most `--whole-image-pixel-samples` (default 67108864). The request's log
-line says `whole_image=true` and how many `lanes` it ran on.
-
-Whole-picture jobs do not queue behind each other in the viewer's one-job-at-a-time
-turn: one viewer certificate runs up to `--jobs-per-viewer` of them at once (default 8),
-each on its own worker connection, so a desktop batch that keeps several pictures in
-flight keeps several workers busy. They still count against `--max-job-memory-mib`.
-`--whole-image-secs 0 --whole-image-pixel-samples 0` turns the routing off.
-
-**Batched previews.** A plain worker (and a coordinator's own render lane)
-also serves `BatchRenderRequest`: up to 32 pictures per request on one persistent
-connection, each picture answered with a finished sRGB PNG (byte-identical to the
-desktop's own preview). The pipeline is a streaming one: the worker hands out **credits** in `WELCOME.batch_credits` (the pictures the
-connection may have outstanding at once; protocol 47), the desktop keeps that many in
-flight across any number of requests, and each picture is prepared (pose, tray, camera,
-surfaces), traced and answered on its own, so the GPU never waits for a whole request to
-finish. All connections share one GPU stream (the stream hub): each connection has a
-bounded queue of its credits and the hub serves the queues round-robin, so one desktop
-cannot starve another. The credits are `2R + 4` per connection (`R` is the ring depth the
-stream really uses: 3 on a discrete GPU, 2 on an integrated one, or
-`PLEOCHROMA_STREAM_RING`; 3 where no GPU stream exists), but never more than four times
-that split among the active connections, and never fewer than 4. Concave and GPU-declined pictures, and every picture after a device
-loss, are traced on a CPU thread of the connection; PNG encoding runs on its own thread.
-The session stays open until the desktop closes the socket or the connection has been idle
-for 10 s.
-Each finished request is logged at `info`, with the hub's statistics line while the hub is
-running. HDR scenes stay refused in batches. A worker's measured R and Coarse timing
-persist across requests.
-A coordinator does not forward a batch to its joined workers (batches do not count against
-`--jobs-per-viewer`): a coordinator with no render lane of its own answers
-`UNSUPPORTED_REQUEST` and the desktop sends the pictures one at a time instead.
+How a viewer's request is executed (export-type and live-view requests, lost workers,
+display frames, compression, small pictures, batched previews and the coordinator's
+batch forwarding) is described in [`docs/protocol.md`](docs/protocol.md).
 
 Requires **mutual TLS by default** — both sides must present a certificate
 signed by the same private CA (see [Workflow A](#workflow-a--manual-bundle-copy-verified-end-to-end)
 below).
 
-What one instance offers depends on how it was built. A default build serves the
-**library** protocol only; a `worker` build serves both. `WELCOME` advertises this
+What one instance offers depends on how it was built. A build with `--no-default-features`
+serves the **library** protocol only; a `worker` build (the default build is one) serves both.
+`WELCOME` advertises this
 (`library: bool`, `render: Option<RenderCapability>`) so a client checks rather than
 guesses — and a `RenderRequest` arriving at a library-only server is answered with a
 protocol error rather than a dropped connection, since nothing stops a peer sending
@@ -383,23 +320,24 @@ one regardless of what was advertised.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--bind <host:port>` | `127.0.0.1:7878` | Listen address. Loopback-only unless `--allow-remote` is also given. |
+| `--bind <ip:port>` | `127.0.0.1:7878` | Listen address, an IP address and a port (a host name such as `localhost` is refused), IPv6 in brackets (`[::1]:7878`). Loopback-only unless `--allow-remote` is also given. |
 | `--render` | off | Render viewers' requests with this machine's own CPU/GPU lane. Without it no GPU is acquired and no sample is traced here. `--only-gpu`/`--only-cpu` imply it. `worker` builds only. |
 | `--threads <n>` | `0` (all cores) | CPU threads used **per render request**. Governs only the CPU tracer — the GPU path is a single dispatch, not a thread fan-out — but still applies to its CPU fallback. `worker` builds only. |
 | `--db <path>` | `facet_diagrams.sqlite` in the working directory | The design library to serve. Opened **read-only**; this role never writes. The default is deliberate — it matches where the viewer looks — and `--db` exists for long-running servers that shouldn't depend on their launch directory. |
+| `--no-library` | off | Serve no design library at all (rendering only). Nothing is opened or created for the library; the jobs and cache folders live in the folder above the one holding `--ca`, or in the working directory without `--ca`. Cannot be combined with `--db`. |
 | `--only-gpu` | off | Implies `--render`. GPU only — never splits work onto the CPU tracer for any request, even when the hybrid split would otherwise have been offered one. Still falls back to the CPU tracer for a request/sub-batch the GPU itself declines. Rejected at parse time on a binary built without the `gpu` feature. Mutually exclusive with `--only-cpu`. |
 | `--only-cpu` | off | Implies `--render`. Force the CPU tracer even on a `gpu` build with a working adapter. For A/B comparison, or routing around a misbehaving one. `WELCOME` then honestly reports `Backend::Cpu`. Mutually exclusive with `--only-gpu`. Default (neither flag given): hybrid CPU+GPU — CPU and GPU trace concurrently whenever the measured split is worth it, automatically falling back to GPU-only when it isn't (see [Architecture](docs/architecture.md#gpu)). |
-| `--enroll-bind <host:port>` | `--bind`'s host, one port up | Listener for token enrollment (see `cert issue-token` / `cert claim`). Same loopback / `--allow-remote` gate as `--bind`. Ignored with `--insecure-no-tls` — there is no CA to enroll against. |
+| `--enroll-bind <ip:port>` | `--bind`'s address, one port up | Listener for token enrollment (see `cert issue-token` / `cert claim`): an IP address and a port, such as `[::1]:7879`. Same loopback / `--allow-remote` gate as `--bind`. Ignored with `--insecure-no-tls` — there is no CA to enroll against. |
 | `--no-enroll` | off | Open neither enrollment listener (viewer or worker). The manual `cert issue-client` bundle-copy path still works. |
-| `--worker-bind <host:port>` | `--bind`'s host, two ports up (7880) | The worker port `join` dials. Worker certificates only. Same loopback / `--allow-remote` gate as `--bind`. |
-| `--worker-enroll-bind <host:port>` | the worker port's host, one port up (7881) | Worker token enrollment (`cert issue-token --role worker`, claimed by `join --token`). |
+| `--worker-bind <ip:port>` | `--bind`'s address, two ports up (7880) | The worker port `join` dials: an IP address and a port, such as `[::1]:7880`. Worker certificates only. Same loopback / `--allow-remote` gate as `--bind`. |
+| `--worker-enroll-bind <ip:port>` | the worker port's address, one port up (7881) | Worker token enrollment (`cert issue-token --role worker`, claimed by `join --token`): an IP address and a port, such as `[::1]:7881`. |
 | `--worker-allowlist <path>` | `allowlist-workers.txt` next to `--ca` | SHA-256 fingerprints of trusted **worker** certificates. May not exist yet — every worker is then refused until one is enrolled. Re-read on every connection. |
 | `--no-workers` | off | Don't open the worker port or its enrollment listener. |
 | `--max-connections <n>` | 64 | Authenticated connections handled at once, counted separately for viewers and joined workers. A connection past the cap gets a definitive error reply rather than hanging. At least 1. |
 | `--max-preauth-per-ip <n>` | 8 | Most viewer-port connections one source IP address may have open that have not finished authenticating. A connection counts only until its TLS handshake and allowlist check succeed, and from then on only against `--max-connections`; an over-cap connection is closed at once and logged (`refusing -- this address already has … connection(s) that have not finished authenticating`). A wider global cap of 4 × `--max-connections` on such connections also applies. Raise it for many viewers behind one NAT address. At least 1. |
-| `--max-job-memory-mib <n>` | 2048 | Cap on the buffers of all in-flight multi-lane jobs (jobs spread over joined workers). Each job is charged `width × height × 48` bytes (a 4K job is about 380 MiB), plus `width × height × 36` bytes for every lane (each joined worker and the coordinator's own lane hold three more frame buffers while a chunk runs), plus its HDR map and any viewer contribution. A job whose lanes do not all fit runs on as many as do; one past the cap even with a single lane is refused, not queued, and the viewer treats that like any other failed remote request. A maximum-size 8K job needs about 2700 MiB with one lane, so raise the cap for 8K exports. `worker` builds only. |
-| `--whole-image-secs <secs>` | 2 | A `Batch` request estimated to render in less than this on the fastest eligible joined worker is rendered whole on one lane (the fastest idle worker, the own lane only while none is idle) instead of being split. `0` never qualifies. `worker` builds only. |
-| `--whole-image-pixel-samples <n>` | 67108864 | The same decision by size while no eligible worker has a measured rate yet: `width × height × samples` of at most `n`. `0` never qualifies. `worker` builds only. |
+| `--max-job-memory-mib <n>` | 2048 | Cap on the buffers of all in-flight multi-lane jobs (jobs spread over joined workers). Each job is charged `width × height × 48` bytes (a 4K job is about 380 MiB), plus `width × height × 48` bytes for every lane (a joined worker holds up to four frame buffers while a chunk runs and the coordinator's own lane three; every lane is charged four), plus `width × height × 12` bytes for every lane and one more for chunks parked ahead of the merge. A viewer's contribution adds `width × height × 12` bytes, and an HDR map adds its file size and 12 bytes for every texel the coordinator decodes for its own lane. A job whose lanes do not all fit runs on fewer; one past the cap even with a single lane is refused, not queued, and the viewer treats that like any other failed remote request. A maximum-size 8K job needs about 3800 MiB with one lane, so raise the cap for 8K exports. `worker` builds only. |
+| `--whole-image-secs <secs>` | 2 | A `Batch` request estimated to render in less than this on the fastest eligible joined worker is rendered whole on one lane instead of being split: an idle joined worker, the own lane, or a busy joined worker it waits for, whichever is expected to finish it first (pictures on one machine share its GPU; one that waits keeps its place in line). `0` never qualifies. `worker` builds only. |
+| `--whole-image-pixel-samples <n>` | 64000000 | The same decision by size while no eligible worker has a measured rate yet: `width × height × samples` of at most `n`. `0` never qualifies. `worker` builds only. |
 | `--jobs-per-viewer <n>` | 8 | Most whole-image jobs one viewer certificate has running at once; the next waits for a free slot. At least 1. Other jobs of the viewer still run one at a time. `worker` builds only. |
 | `--payload-encoding <auto\|raw\|lz4\|zstd[:LEVEL]>` | `auto` | How the radiance and picture payloads sent to each viewer are compressed. `auto` follows each connection's measured write speed (zstd or LZ4 on slow links, raw on fast ones; a loopback peer always gets raw); the others pin one encoding on every link, loopback included, when the viewer accepts it (zstd level 1 to 22, bare `zstd` is level 1). `worker` builds only. |
 | `--interactive-workers <n\|all>` | `all` | **Advanced.** How many of the fastest idle joined workers a live-view request takes besides the own lane: `all` is every idle one that accepts the image. `0` keeps the live view on the own lane alone (or, without `--render`, on the single fastest idle worker) — the lowest-latency path over a slow link. `worker` builds only. |
@@ -436,7 +374,7 @@ issue-client` runs have added to it.)
 
 ```
 pleochroma-worker --headless join coordinator.example:7880 --cert-dir worker-cert [--slots 2] [--only-cpu]
-pleochroma-worker --headless join --coordinator coordinator.example:7880 --token GW1-... --cert-dir worker-cert
+pleochroma-worker --headless join --coordinator coordinator.example:7880 --token-file <token-file> --cert-dir worker-cert
 ```
 
 Dials the coordinator's **worker port** over mutual TLS with a **worker** certificate
@@ -444,15 +382,19 @@ Dials the coordinator's **worker port** over mutual TLS with a **worker** certif
 `HELLO`, receives a `worker_id` in `WELCOME.registration`, and then serves the
 coordinator's render requests on that same connection (the worker is the TLS client
 but the protocol server; it answers the coordinator's `PING`s with `PONG`). No inbound
-port is needed on the worker, so NAT and cloud VMs work. Every slot reconnects forever
+port is needed on the worker, so NAT and cloud VMs work. It also serves the preview batches
+the coordinator forwards on this computer's GPU stream (one stream hub shared by every slot)
+and reports its batch credits in the `HELLO`; with `--only-cpu` or no adapter there is no hub
+and the items run on the connection's CPU thread. Every slot reconnects forever
 with jittered backoff (1 s doubling to 60 s); the coordinator drops a connection after
 30 s without traffic and the worker gives up on an idle one after 45 s.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `<host:port>` / `--coordinator` | — | The coordinator's worker port. |
-| `--cert-dir <dir>` | `worker-cert` | `ca.pem`, `client.pem`, `client.key` of a worker certificate (`cert issue-client --role worker`). A viewer certificate is refused before dialling. |
-| `--token <GW1-...>` | — | Claim a worker enrollment token (`cert issue-token --role worker`, issued on the coordinator host) into `--cert-dir` first. |
+| `--cert-dir <dir>` | `worker-cert` | `ca.pem`, `client.pem`, `client.key` of a worker certificate (`cert issue-client --role worker`); other files in the folder stay as they are. A viewer certificate is refused before dialling. |
+| `--token <GW1-...>` | — | Claim a worker enrollment token (`cert issue-token --role worker`, issued on the coordinator host) into `--cert-dir` first. `--token -` reads the token from standard input; a token typed as a value stays in the shell history and shows to other users, so it prints a warning. |
+| `--token-file <path>` | — | Read that token from the first line of a file instead. |
 | `--enroll-addr <host:port>` | coordinator host, worker port + 1 (7881) | The worker enrollment listener. |
 | `--slots <k>` | 2 | Parallel connections, one request stream each (at most 64). A second slot keeps a chunk in flight while the first one's transfer/decode gap would otherwise leave this worker idle between chunks — measured as an underused fast remote worker (e.g. an A100) behind a much slower coordinator lane, so it helps a GPU worker too, not only a CPU-only machine. Bump further only for a CPU-only machine juggling many small chunks. |
 | `--payload-encoding <auto\|raw\|lz4\|zstd[:LEVEL]>` | `auto` | How the frames sent to the coordinator are compressed: `auto` follows the measured speed of each connection (a loopback coordinator gets raw); the others pin one encoding. As for `serve`. |
@@ -471,7 +413,7 @@ with jittered backoff (1 s doubling to 60 s); the coordinator drops a connection
    issue-token --role worker` against 7881 ([Workflow C](#workflow-c--joining-a-render-worker-to-a-coordinator)),
    or a bundle with `cert issue-client --role worker` copied by hand.
 4. On the render machine: `join <coordinator-host>:7880 --cert-dir worker-cert`
-   (`--token GW1-…` the first time). It stays connected and reconnects by itself.
+   (`--token-file <file holding the token>` the first time). It stays connected and reconnects by itself.
 5. Point the viewer at the coordinator's **viewer** port (7878) with a **viewer**
    certificate. Its "Test connection" then reports `coordinator (N workers)`.
 
@@ -490,6 +432,11 @@ Every node keeps a bounded on-disk cache of such files, keyed by hash:
 | `PLEOCHROMA_ASSET_CACHE_DIR` | `asset-cache` next to the anchor above | Cache directory for every node started with it set. |
 | `PLEOCHROMA_ASSET_CACHE_MIB` | 2048 | Size cap in MiB; least recently used files go first, and a single map larger than the whole cap is refused. |
 
+Each setting is read in this order: the environment variable, then the settings file (the
+folder and size set in the coordinator window, in a build that has it), then the default
+above. A variable whose value is not a whole number is ignored with a warning in the log,
+and the next source applies.
+
 Cached files are named by their hash only and re-verified when read, so a corrupt
 file is dropped and fetched again. A cache that cannot be created or listed turns
 HDR off on that node (logged at startup) — set `PLEOCHROMA_ASSET_CACHE_DIR` to a
@@ -503,6 +450,22 @@ a joined worker) renders HDR. A viewer sends an HDR-lit scene only to a remote t
 advertises HDR, and renders it locally otherwise. Every node decodes the map with the
 same builder the viewer uses, so remote samples are lit identically; HDR maps trace on
 the GPU as well as the CPU.
+
+#### Durable jobs
+
+A `serve --render` coordinator renders still pictures on its own schedule and keeps them for
+the viewer that submitted them. Each job's file, state and picture live in the `jobs` folder
+next to `--db`, and a finished job is deleted after a retention time:
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `PLEOCHROMA_JOB_DIR` | `jobs` next to `--db` | Job folder. |
+| `PLEOCHROMA_JOB_RETENTION_HOURS` | 168 | Hours a finished job is kept. |
+
+The order is the same: the environment variable, then the settings file, then the default. A
+retention that is not a positive whole number is ignored with a warning in the log.
+
+A server without `--render` answers every job request `UNSUPPORTED_REQUEST`.
 
 ### `cert` — manage an in-process private CA for `serve`'s mutual TLS
 
@@ -520,10 +483,10 @@ transits the wire.
 | Subcommand | Required flags | Does |
 |---|---|---|
 | `cert init` | `--dir <pki-dir>` | Generates a new CA keypair + self-signed certificate (10-year lifetime) in `--dir`. **Refuses to run if `--dir` already has one** (regenerating it would invalidate every certificate already issued from it) — there is no `--force`. |
-| `cert issue-server` | `--dir <pki-dir>`, at least one of `--host <name>` / `--ip <addr>` (both repeatable) | Issues the server's own certificate — the one `serve` presents on its viewer and worker ports (5-year lifetime), signed by the CA in `--dir`. `--host`/`--ip` become Subject Alternative Names — TLS ignores Common Name entirely, so a viewer connecting by IP address specifically needs an `--ip` SAN, not just a `--host` DNS name. |
-| `cert issue-client` | `--dir <pki-dir>`, `--name <label>`, `--out <bundle-dir>`, optional `--role viewer\|worker` | Issues one client certificate (5-year lifetime), signed by the CA in `--dir`, and writes a self-contained bundle (`ca.pem`, `client.pem`, `client.key`) to `--out` for copying to that machine. Also computes the certificate's SHA-256 fingerprint and appends it to the role's allowlist: `<pki-dir>/allowlist-viewers.txt` (default role; or a pre-role `allowlist.txt` while only that exists) or `<pki-dir>/allowlist-workers.txt` (`--role worker`, Common Name `worker:<label>`). A viewer `--name` may not start with `worker:`. |
+| `cert issue-server` | `--dir <pki-dir>`, at least one of `--host <name>` / `--ip <addr>` (both repeatable) | Issues the server's own certificate — the one `serve` presents on its viewer and worker ports (5-year lifetime), signed by the CA in `--dir`. `--host`/`--ip` become Subject Alternative Names — TLS ignores Common Name entirely, so a viewer connecting by IP address specifically needs an `--ip` SAN, not just a `--host` DNS name. With `--config <settings file>` the names are also kept in the coordinator's settings (the extra certificate names), the one place every later certificate takes its names from: a name removed there is gone from the next certificate. |
+| `cert issue-client` | `--dir <pki-dir>`, `--name <label>`, `--out <bundle-dir>`, optional `--role viewer\|worker` | Issues one client certificate (5-year lifetime), signed by the CA in `--dir`, and writes a self-contained bundle (`ca.pem`, `client.pem`, `client.key`) to `--out` for copying to that machine. Also computes the certificate's SHA-256 fingerprint and appends it to the role's allowlist: `<pki-dir>/allowlist-viewers.txt` (default role; or a pre-role `allowlist.txt` while only that exists) or `<pki-dir>/allowlist-workers.txt` (`--role worker`, Common Name `worker:<label>`). A viewer `--name` may not start with `worker:`, `monitor:` or `admin:`. |
 | `cert issue-token` | `--ca <ca.pem>`, `--admin-addr <host:port>`, `--name <label>`, optional `--role viewer\|worker\|monitor\|admin`, `--address <ip:port>` (up to 3), `--no-qr` | Asks a **running** `serve` for a one-time, **180-second** enrollment token and prints it, together with a `pleochroma://pair` link and a QR code of the link (`--no-qr` prints the code and link only; all of it goes to the terminal, never a log). `--address` names the coordinator addresses to put in the link; without it the link carries this machine's LAN addresses on the coordinator port (the enrollment port minus one). `--admin-addr` is the viewer enrollment listener (7879) for viewer, monitor and admin codes and the worker one (7881) for `--role worker`; each listener refuses a token for the other role. A `monitor` (look only) or `admin` (look and change) code works only while the coordinator runs with `serve --allow-remote-admin`; it yields a certificate named `monitor:<label>` or `admin:<label>`. The certificate is minted immediately but held in that process's memory — nothing on disk, nothing in the allowlist, until it is claimed. Honoured only from a loopback peer that also presents the operator secret in `<pki-dir>/issue.secret` (created by `serve` on first start, owner-only); the command reads it from the directory holding `--ca`, so run it as a user who can read that directory. |
-| `cert claim` | `--token <token>`, `--addr <host:port>`, `--out <bundle-dir>` | Redeems a token on the machine being enrolled, writing the same three-file bundle `issue-client` would. Verifies the enrollment listener against the CA fingerprint carried in the token **before** sending the secret. Single use. (A render worker normally claims through `join --token` instead, which does the same and then joins.) |
+| `cert claim` | `--token <token>` (or `--token -` for standard input, or `--token-file <path>`; a token typed as a value prints a warning), `--addr <host:port>`, `--out <bundle-dir>` | Redeems a token on the machine being enrolled, writing the same three-file bundle `issue-client` would; other files in the folder stay as they are. Verifies the enrollment listener against the CA fingerprint carried in the token **before** sending the secret. Single use. (A render worker normally claims through `join --token` instead, which does the same and then joins.) |
 
 **Directory layout** (`--dir`):
 
@@ -621,8 +584,9 @@ pleochroma-worker --headless serve --ca pki\ca.pem --cert pki\server.pem --key p
 pleochroma-worker --headless cert issue-token --ca pki\ca.pem --admin-addr 127.0.0.1:7879 --name my-laptop
 # GW1-XXXXX-XXXXX-...   (valid 180 seconds, single use)
 
-# On the machine being enrolled, within 180 seconds (or use the GUI's token field):
-pleochroma-worker --headless cert claim --token GW1-XXXXX-XXXXX-... --addr coordinator.example:7879 --out certs
+# On the machine being enrolled, within 180 seconds (or use the GUI's token field), with the
+# token saved as the first line of a file (a token typed on the line stays in the shell history):
+pleochroma-worker --headless cert claim --token-file <token-file> --addr coordinator.example:7879 --out certs
 # writes certs/{ca.pem,client.pem,client.key} -- the same layout Workflow A produces,
 # so pleochroma-cut's WorkerSettings.cert_dir works unchanged either way
 ```
@@ -647,8 +611,9 @@ the PKI directory.
 pleochroma-worker --headless cert issue-token --ca pki\ca.pem --admin-addr 127.0.0.1:7881 --name gpu-box --role worker
 # GW1-XXXXX-...   (valid 180 seconds, single use)
 
-# On the render machine, within 180 seconds -- claims, stores the bundle, then joins:
-pleochroma-worker --headless join --coordinator coordinator.example:7880 --token GW1-XXXXX-... --cert-dir worker-cert
+# On the render machine, within 180 seconds, with the token saved as the first line of a file
+# -- claims, stores the bundle, then joins:
+pleochroma-worker --headless join --coordinator coordinator.example:7880 --token-file <token-file> --cert-dir worker-cert
 # later restarts need no token:
 pleochroma-worker --headless join coordinator.example:7880 --cert-dir worker-cert
 ```
@@ -701,6 +666,12 @@ work — set the variable before running either subcommand:
 RUST_LOG=debug pleochroma-worker --headless serve --insecure-no-tls
 ```
 
+Which stream carries the log depends on the kind of command. A command that prints a result
+and ends (`render`, every `cert` command, `--help`, `--version`) keeps standard output for that
+result alone, so a script can read it: its log lines go to standard error. `serve` and `join`
+run for a long time and write their log to standard output. The log is scrubbed of tokens,
+pairing links and private keys on both streams.
+
 The default `info` level already surfaces the events most worth seeing —
 accept-loop and TLS-handshake failures, allowlist rejections, and validation
 errors are all logged at `warn` or above (see
@@ -709,19 +680,29 @@ touching `RUST_LOG` at all). `debug` adds the finer-grained, per-connection
 detail `info` leaves out, such as `serve` receiving a `CANCEL` for a
 `request_id` that isn't currently streaming on that connection (logged and
 ignored rather than treated as an error — see
-[Cancellation](#cancellation)). Module-scoped filters work too (e.g.
+[Cancellation](docs/architecture.md#cancellation)). Module-scoped filters work too (e.g.
 `RUST_LOG=pleochroma_worker::serve=debug` to raise only the accept loop and
 connection handler without the rest of the crate), since `EnvFilter` accepts
 the usual `tracing_subscriber` filter syntax.
 
 ### New-version notice
 
-At start, before the command runs, the worker asks GitHub's release list (one request, at
-most 2 s) whether a newer Pleochroma release exists. Only then it logs one `info` line,
-`Pleochroma 0.7.3 is available (this is 0.7.2): <release page>`; up to date, offline or any
-failure logs nothing. Nothing is downloaded. `--no-update-check` (accepted with every
-command) or the environment variable `PLEOCHROMA_NO_UPDATE_CHECK` (any value) skips the
-request, e.g. on a machine without internet access.
+The worker asks GitHub's release list whether a newer Pleochroma release exists and logs one
+`info` line, `Pleochroma 0.7.3 is available (this is 0.7.2): <release page>`; up to date,
+offline or any failure logs nothing. Nothing is downloaded.
+
+- **The window** asks at most once every 24 hours, on a thread of its own (at most 2 s), and
+  logs the line when the answer comes; at the other starts it logs the remembered notice.
+- **A command** asks at most once every 24 hours, on a thread of its own (at most 2 s), and
+  remembers the answer in `update-check.json` (in `%LOCALAPPDATA%\pleochroma`,
+  `$XDG_STATE_HOME/pleochroma` or `~/.local/state/pleochroma`). `serve` and `join` log the
+  remembered notice at start, with no request on that path, so a service journal shows it. A
+  command that prints a result and ends logs the notice at its end: the answer of this run
+  if it has arrived, else the remembered one.
+
+`--no-update-check` (accepted with every command) or the environment variable
+`PLEOCHROMA_NO_UPDATE_CHECK` (any value) skips the request, e.g. on a machine without internet
+access; so does the `update_check` setting turned off in the settings file.
 
 ## Troubleshooting
 
@@ -731,9 +712,10 @@ request, e.g. on a machine without internet access.
   `--allow-remote`, or bind to `127.0.0.1`.
 - **Worker refuses to pair with a viewer (build/protocol mismatch)** — the
   `HELLO`/`WELCOME` handshake compares `pleochroma::BUILD_ID` and the wire protocol
-  version; any mismatch is refused unconditionally, with no "close enough" tier.
-  Rebuild both sides from the same source tree. See `pleochroma-net`'s README for why
-  this check can't be relaxed. The same applies to a `join`ed worker and its
+  version; a different protocol version or crate version is refused unconditionally, with no
+  "close enough" tier (a different source hash of the physics code only logs a warning, see
+  [`docs/security.md`](docs/security.md)). Install the same release on both sides. See
+  `pleochroma-net`'s README for why this check can't be relaxed. The same applies to a `join`ed worker and its
   coordinator.
 - **`ROLE_REFUSED`** — a viewer certificate was presented on the worker port, or a
   worker certificate (Common Name `worker:<name>`) on the viewer port. Viewers dial
@@ -749,7 +731,8 @@ request, e.g. on a machine without internet access.
 - **`coordinator busy: this job needs … MiB`** — in-flight jobs already use the
   `--max-job-memory-mib` budget. Wait, or raise the cap on a machine with memory to
   spare.
-- **`rejecting client certificate <fingerprint>: not present in <allowlist path>`**
+- **`rejecting viewer certificate <fingerprint>: not present in <allowlist path>`**
+  (`rejecting worker certificate …` on the worker port)
   — run `cert issue-client` for that viewer (which also adds its fingerprint to
   the allowlist), or pass `--trust-any-client-cert` to skip the check entirely
   (loses per-client revocability). This is logged at `warn`, and the allowlist
@@ -770,7 +753,10 @@ request, e.g. on a machine without internet access.
   instance is torn down (the WGL and EGL context guards unwrap), and the wavefront
   kernel needs more storage buffers than GL offers. A machine with OpenGL only
   renders on the CPU tracer. Setting `WGPU_BACKEND=gl` tries OpenGL anyway, at your
-  own risk.
+  own risk. On a Linux server under the shipped service units (which set
+  `NoNewPrivileges`), an NVIDIA card is only found when its device nodes already exist:
+  create them at boot with `nvidia-persistenced` or a udev rule, because the service
+  cannot load the driver or create the nodes itself.
 - **Wrong pictures on a Linux server with an AMD GPU (Mesa RADV)** — Mesa's RADV driver
   mis-schedules the GPU kernel: zoned stones and stones with oriented inclusions come out too
   bright or with errors. On a machine with an AMD GPU on the `amdgpu` kernel driver (read from
@@ -782,6 +768,10 @@ request, e.g. on a machine without internet access.
   `PLEOCHROMA_RADV_WORKAROUND=off` starts without it; `on` forces it. An `ACO_DEBUG` you set
   yourself is left alone. Other GPUs and other platforms are not affected.
 
+## Licenses
+
+`pleochroma-worker --licenses` prints the license of the worker and the SIL Open Font License of the Noto Sans font that draws the text in pictures (the file `crates/pleochroma-text/fonts/OFL.txt`).
+
 ## Testing
 
 ```
@@ -789,85 +779,13 @@ cargo test -p pleochroma-worker
 ```
 
 Run it once per feature set (`cargo test -p pleochroma-worker --features worker`, and
-`--features gpu` on a machine with an adapter) — most of the crate only compiles with
-`worker`. A few tests are `#[ignore]`d because they need a real GPU adapter or are
-long-running reproductions; `cargo test` skips them unless you pass `--ignored`.
-The live-pass tests (`serve::tests::live_pass`, `coordinator::tests::live_pass`,
-`render_core::live`, `render_core::live_cache`) compile and run with
-`--features worker,adaptive-sampling`; a build without that feature runs
-`serve::tests::live_pass_off` and the `live_pass_refusal_tests` of `serve::connection::requests`
-instead, which check that every live pass is refused.
-The beam-tile tests (`serve::tests::beam_tiles`, `coordinator::tests::beam_tiles`,
-`coordinator::beam_tiles`, `render_core::beam`) compile only with `--features beam` and
-`RUSTFLAGS="--cfg beam_tests"` (`scripts/run_beam_tests.sh`), so not even
-`--all-features` runs them.
-Coverage is inline `#[cfg(test)]` throughout the crate, not concentrated in one or two
-files:
+`--features gpu` on a machine with an adapter). The feature sets each test group needs and
+what every module's tests cover are in [`docs/testing.md`](docs/testing.md).
 
-| Module | Builds | Covers |
-|---|---|---|
-| `cli/` | all | argument parsing for every subcommand (`render`, `serve`, `join`, `cert`), per-topic `-h`/`--help` resolution, error messages for missing/malformed flags |
-| `serve/` | all (render paths: `worker`) | the `HELLO`/`WELCOME` handshake (including a build-hash mismatch and role refusal), request validation keeping the connection open, real loopback round trips, `FinalOnly` still emitting `PROGRESS`, `CANCEL` mid-stream, stale `request_id` identifiability, the pipelined-`RenderRequest`-as-implicit-cancel path, the `TILT_CURVES` family, the v14 message set, HDR assets over the request loop, mutual TLS with real throwaway certificates, the connection limiter, and the library request/response dispatch |
-| `coordinator/` | `worker` | the joined-worker registry and advertisement, and end-to-end runs of a real coordinator on ephemeral loopback ports with real TLS, `join`, enrollment tokens and liveness: job splitting, whole-picture routing and concurrent small jobs, per-viewer queues and the memory cap, pinned interactive workers, final pictures and display frames, HDR maps forwarded to joined workers |
-| `assets/` | `worker` | the bounded on-disk cache (hash naming, verification, eviction, atomic writes), the HDR routing policy, and the resolve order |
-| `join/` | `worker` | reconnect backoff and the default enrollment address |
-| `validate/` | `worker` | every limit in the table above, both accepted and rejected |
-| `stream_emit/` | `worker` | delta coalescing, adaptive sub-batch sizing, preview downsampling, cadence, liveness heartbeats, display frames, and the write-timeout/backpressure paths |
-| `render_core/` | `worker` | including that single- and multi-threaded traces agree bit-exactly, that splitting a sample range across two calls sums to the same result as one, and the CPU+GPU hybrid split |
-| `enroll/` | all | the token registry: single use, expiry, wrong token, allowlist-only-after-claim, loopback-only issuing, the pending cap, role mismatch, and that a claim connection cannot serve a render request |
-| `pki/` | all | the certificate workflow and certificate roles |
-| `render_cmd/` | `worker` | including a real, fast end-to-end smoke test running the full JSON-load → validate → trace → tone-map → PNG-encode path at 8×8 @ 4spp |
-| `enroll_client/` | all | real loopback-TLS round trips through the actual pinning verifier — one successful claim, one refusing a token whose CA fingerprint does not match the server |
-| `png_out/` | `worker` | PNG encoding of a traced buffer |
+## Scene and protocol reference
 
-The `GW1-` token codec and the CA-pinning claim client live in `crates/pleochroma-net`
-(`token`, `enroll`), shared with the viewer, and are tested there.
-
-Much of this needs no real I/O: `serve/`'s tests mostly drive `handle_connection` over
-an in-memory duplex double or a loopback `TcpStream` with TLS skipped, and `pki/`
-exercises certificate generation and ACL-setting without starting `serve`.
-
-The exceptions are deliberate. `enroll_client/`, `serve/`'s mutual-TLS tests and the
-coordinator's end-to-end tests perform **real loopback TLS handshakes**, because the
-thing under test is the TLS behaviour itself — the pinning verifier, the role and
-allowlist checks, a real `join`. Mocking the handshake there would test the mock. They
-still need no external network and no provisioned certificates — every CA and
-certificate is generated in-process, and every listener binds an ephemeral loopback
-port.
-
-### Ray-Traced Engine
-
-`render --engine ray --samples 8` selects deterministic Ray-Traced rendering; use
-1, 4, 8 or 16 anti-aliasing taps. `--engine path` selects the existing spectral
-path tracer. Without `--engine`, the scene JSON choice is preserved. Legacy JSON
-without `engine` keeps Path-Traced. Ray-Traced approximates tint and frost, and omits polarization, double images,
-scattering, zones and rounding. Optical metrics keep their own spectral tracer.
-
-Each scene carries the engine, "Stone Shadow" and "Tray Reflection" settings (protocol 41). Older peers are refused
-at the handshake. Ray-Traced uses the independent four-storage-buffer GPU kernel
-when permitted, with complete CPU fallback; `--only-cpu` never probes that kernel.
-It skips spectral hybrid calibration and denoising. Remote live views, exports,
-preview batches and durable still jobs use disjoint absolute AA tap ranges.
-With "Stone Shadow" off and "Tray Reflection" at 0, durable Ray-Traced jobs use format 2 and Path-Traced jobs use format 1.
-The shadow alone makes a still job use format 3; any job with "Tray Reflection" above 0 uses format 4, with or without the shadow.
-A job whose stone has color zones uses format 5 (the zones travel in the job file). Durable worker jobs never carry zones, so format 5 belongs to the desktop app's queue and its exported scripts; a Ray-Traced job never carries zones.
-A job lit by a turned HDR map (a map rotation above 0 or "Turns with the Camera" on) uses format 6, whatever else it carries; an unturned HDR job keeps its format.
-A job whose camera puts the stone off-centre (`SceneState::camera_pan` not `[0, 0]`) uses format 7, whatever else it carries, so an older reader refuses it instead of rendering the stone centred.
-A job whose stone stands in a Stone Pose (`SceneState::stone_pose` not `[0, 0, 0]`) uses format 8, which wins over format 7 and every other format, so an older reader refuses it instead of rendering the stone as designed.
-
-The stone estimator travels with each scene (`SceneState::estimator`, protocol 42). The worker renders with the estimator the viewer sends, never with its own process default,
-on every CPU and GPU path (live view, final images, batches, jobs, live passes, tilt, the coordinator's lanes and `render`),
-so a frame split between the viewer and workers runs one estimator. The apps send exit collection; a scene without the field
-reads as branching. Where exit collection does not apply (an HDR map, Daylight with a Sun, a non-ideal surface,
-the Tray Reflection, a stone with tools) the library renders branching on both engines. A worker's own path cache is not used
-for a scene that runs exit collection, and the hybrid calibration cache keeps the two estimators apart.
-
-The camera pan travels with each scene (`SceneState::camera_pan`, protocol 43): where the stone sits in the picture, in image half-heights (`[0, 0]` is centred). Every camera the worker builds from a scene applies it (`Camera::with_pan`, after the roll), on every CPU and GPU path, so a frame split between the viewer and workers is framed alike. A non-finite component or one beyond `MAX_CAMERA_PAN` (4.0) is refused.
-
-The Stone Pose travels with each scene (`SceneState::stone_pose`, protocol 44; `"stone_pose"` in a scene file, left out while it is `[0, 0, 0]`): the stone's tilt (0 to 180), turn and spin (0 to 360) in degrees, a rotation of the stone alone about the model origin while the tray, the lights, the environment map and the camera stay put. The tray follows the posed stone's lowest vertex. A non-finite component is refused ("stone pose must be finite"); any other value is clamped (tilt) or wrapped (turn, spin) into its range. The scene's planes stay as designed on the wire; a worker applies the pose once per request, after validation, and traces the posed scene: the planes and concave tools are rotated, the material carries its crystal axes, color zones and inclusions rotated with the stone (the inclusions stay in memory, so the scene's inclusion, play-of-color and second-axis effects are cleared and nothing is applied twice), the girdle frosting is resolved on the stone as designed into explicit frosted planes, and the facet scratches keep their direction relative to the stone. Every path that traces applies it: streamed and coordinator-own-lane renders, batch items, live passes, beam tiles, durable jobs and `render`. The Stone Shadow and the Tray Reflection are resolved from the posed stone. A coordinator forwards the scene as received, so each joined worker poses its own copy. Tilt-curve requests ignore the pose and use the stone as designed. A scene without the field reads as unposed and renders as before.
-
-Release note, protocol 47: `WELCOME` carries `batch_credits` (`0` from a server that takes no batches), and a batch is admitted while its items fit the credits left. Update the desktop and every worker together: a peer on another protocol version is refused at the handshake.
-
-"Stone Shadow" is off by default. Workers build the map locally, once per request, at the quality the request's intent picks: Preview for a `RenderRequest` with the `Interactive` intent (the live viewport, whose samples are summed with the viewer's own Preview half) and Final for a `RenderRequest` with the `Batch` intent, final images, batch items, jobs and live passes (the adaptive export's chunks). The requesting render retains the map while tracing; the protocol carries only the setting. It requires studio lighting with a backdrop, and a stone that is closed: a request whose map cannot be built is refused with an error naming the reason, never rendered without the shadow. A graphics card that cannot sample the map leaves the render to the CPU. Beam tracing refuses the stone shadow (in a `beam` build; a worker without the feature refuses every beam-tile request), and the path cache declines it (the pass is still rendered, with the shadow, only without the cache).
-
-"Tray Reflection" (`tray_reflection`, 0 to 1, default 0 = off) is the head-on reflectance of the surface under the stone; about 0.04 looks like black acrylic with the Black backdrop, 1 is a mirror, and glancing views reflect more. It works together with the Stone Shadow and has the same scope: a studio light with a backdrop, a closed stone. The worker validates the value as finite and within 0 to 1, builds the mirror from the stone's own geometry once per request, and refuses a request it cannot serve with an error naming the reason ("Tray reflection needs a studio light with a backdrop." or "Tray reflection needs a closed, nondegenerate stone."). Beam tracing refuses it (in a `beam` build; "Beam tracing off: the tray reflection is traced without beams."), the path cache declines it ("Path cache off: the tray reflection needs paths the cache does not keep."), and with the Spectral GPU renderer a graphics card that cannot run it leaves the render to the CPU ("Tray reflection is traced on the CPU on this graphics card."); Ray-Traced GPU rendering always runs it.
+- [`docs/scene.md`](docs/scene.md) — what a scene carries and how the worker renders it: the
+  Ray-Traced engine and the durable job formats, the estimator, the camera pan, the Stone
+  Pose, the Stone Shadow and the Tray Reflection.
+- [`docs/protocol.md`](docs/protocol.md) — how a coordinator executes a viewer's requests,
+  and what the wire carries.

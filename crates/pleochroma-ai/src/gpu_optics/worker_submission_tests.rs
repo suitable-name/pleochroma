@@ -83,3 +83,48 @@ fn disconnected_queue_and_cancelled_preparation_are_explicit_errors() {
     ));
     assert_eq!(worker.counters.queued.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn scoped_cancellation_resolves_queued_and_backpressured_requests_once() {
+    let (sender, receive) = mpsc::sync_channel(2);
+    let counters = Arc::new(Counters::default());
+    let owner = Worker {
+        sender: Some(sender),
+        counters: Arc::clone(&counters),
+        handle: None,
+    };
+    let scope = Arc::new(AtomicBool::new(false));
+    let mut live = prepare(&owner);
+    let mut queued = prepare(&owner);
+    let mut backpressured = prepare(&owner);
+    queued.set_scope(&scope);
+    backpressured.set_scope(&scope);
+    assert!(owner.try_submit(&mut live).unwrap());
+    assert!(owner.try_submit(&mut queued).unwrap());
+    assert!(!owner.try_submit(&mut backpressured).unwrap());
+
+    scope.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        owner.try_submit(&mut backpressured),
+        Err(OpticalError::Cancelled)
+    ));
+    let first = receive.try_recv().unwrap();
+    let batch = collect_fast_batch(first, &receive, &mut VecDeque::new(), 2, 0, &counters);
+    assert_eq!(batch.len(), 1);
+    assert!(matches!(queued.complete(), Err(OpticalError::Cancelled)));
+    assert_eq!(counters.completed.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.queued.load(Ordering::Relaxed), 1);
+    assert!(counters.error().is_none());
+
+    let valid = batch.into_iter().next().unwrap();
+    counters.dequeue(1);
+    valid.reply.send(Ok(ScoredOptics::no_geometry())).unwrap();
+    assert!(live.complete().is_ok());
+    let mut fresh = prepare(&owner);
+    assert!(owner.try_submit(&mut fresh).unwrap());
+    let next = receive.try_recv().unwrap();
+    counters.dequeue(1);
+    next.reply.send(Ok(ScoredOptics::no_geometry())).unwrap();
+    assert!(fresh.complete().is_ok());
+    assert_eq!(counters.queued.load(Ordering::Relaxed), 0);
+}

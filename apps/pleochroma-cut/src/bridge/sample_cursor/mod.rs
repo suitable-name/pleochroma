@@ -15,5 +15,5 @@ pub mod live;
 #[cfg(test)]
 pub(in crate::bridge) mod tests;
 
-pub use live::{ChunkEnd, LiveEpoch};
+pub use live::{ChunkEnd, LiveEpoch, SumsCopy};
 pub use pleochroma_dispatch::SampleCursor;

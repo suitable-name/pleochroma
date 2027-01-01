@@ -12,42 +12,66 @@
 //! Deviation from `Ctx::check_health`: an error toast after a row is only a note here. Rows
 //! call handlers with empty arguments ("select a design first" toasts are the correct
 //! answer); a panic, an unexpected file dialog and a closed main window are findings.
+//!
+//! A panic or dialog belongs to the setup or row that produced it, also when it arrives after
+//! that one settled (`harness_effects::intervals`); `interval_check.rs` drives this file's
+//! host with injected ones. A capture on the clipboard or opener belongs to the row that made it
+//! too, and each row says what it promises (`harness_effects::judges::captures`).
+//!
+//! A callback whose row failed does not count as covered.
 
 use super::{Piece, existing_install};
 use crate::support::{
-    Ctx, Finding,
+    Ctx,
     app::{pump, settle, wait_until},
-    coverage,
-    smoke::take_panics,
+    coverage, effects,
 };
-use pleochroma_cut::{EditorModel, harness_support};
-use slint::ComponentHandle;
+use pleochroma_cut::{
+    harness_effects::{
+        intervals::{Diagnostics, Incident, IntervalHost, Owner, run_intervals},
+        judges::captures::Captures,
+    },
+    harness_support::{
+        self,
+        captures::{CaptureKind, CaptureScope},
+    },
+};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     time::Duration,
 };
-use uiprobe::timing;
+use uiprobe::{take_panics, timing};
 
 #[macro_use]
 mod table;
-mod overlay_states;
-mod overlays;
-mod planner_axis;
+pub(super) mod common;
+mod helper_check;
+mod interval_check;
+pub(super) mod overlay_states;
+pub(super) mod overlays;
+pub(super) mod planner_axis;
 mod reach_presses;
 mod rows_axis;
+mod rows_cancel;
 mod rows_checked;
-mod rows_color;
+mod rows_checked_state;
+pub(super) mod rows_color;
+mod rows_compare_click;
 mod rows_editor;
+mod rows_editor_actions;
 mod rows_gaps_editor;
 mod rows_gaps_planner;
 mod rows_library;
 mod rows_physics;
+mod rows_preform_drawing;
 mod rows_radv;
+mod rows_settings_recovery;
 mod rows_shader_cache;
 mod rows_startup;
 mod rows_ui_round1;
+mod rows_window_safety;
 mod rows_windows;
-mod setups;
+pub(super) mod setups;
 mod states_axis;
 mod states_color;
 mod states_dialogs;
@@ -57,12 +81,15 @@ mod states_gaps_planner;
 mod states_gaps_sweep;
 mod states_more;
 mod states_paths;
+mod states_perf;
 mod states_physics;
 mod states_popups;
 mod states_radv;
 mod states_reach;
+mod states_simple_trims;
+mod windows_materials;
 mod windows_more;
-mod windows_reach;
+pub(in crate::scenarios) mod windows_reach;
 
 use table::{Invoke, Row, Setup};
 
@@ -79,17 +106,32 @@ pub fn pieces() -> Vec<Piece> {
     all.extend(states_editor::pieces());
     all.extend(states_dialogs::pieces());
     all.extend(states_reach::pieces());
+    all.extend(states_perf::pieces());
     all.extend(states_axis::pieces());
     all.extend(states_color::pieces());
     all.extend(states_physics::pieces());
     all.extend(states_popups::pieces());
     all.extend(states_radv::pieces());
+    all.extend(rows_settings_recovery::pieces());
+    all.extend(rows_window_safety::pieces());
+    all.extend(rows_compare_click::pieces());
     all.extend(states_gaps_editor::pieces());
     all.extend(windows_reach::pieces());
+    all.extend(windows_materials::pieces());
     all.extend(states_gaps_planner::pieces());
     all.extend(states_gaps_sweep::pieces());
     all.extend(states_paths::pieces());
     all.extend(reach_presses::pieces());
+    all.extend(rows_editor_actions::pieces());
+    all.extend(rows_preform_drawing::pieces());
+    all.extend(helper_check::pieces());
+    all.extend(interval_check::pieces());
+    all.extend(overlay_states::pieces());
+    all.push(Piece::new(
+        "coverage_rejects_expired_waits",
+        existing_install,
+        expired_waits_fail,
+    ));
     all.extend(invoke_pieces());
     all
 }
@@ -120,7 +162,17 @@ fn state_pieces(
                 move |ctx| {
                     let all = states();
                     if let Some(state) = all.get(index) {
+                        let shortcuts_capture = (state.name == "Shortcuts").then(|| {
+                            CaptureScope::enter("the Shortcuts overlay", CaptureKind::Checked)
+                        });
                         overlays::run_states(ctx, std::slice::from_ref(state));
+                        if let Some(capture) = shortcuts_capture {
+                            reach_presses::check_shortcuts_copy(
+                                ctx,
+                                "the Shortcuts overlay",
+                                &capture.scope(),
+                            );
+                        }
                     }
                 },
             )
@@ -128,9 +180,27 @@ fn state_pieces(
         .collect()
 }
 
+/// Reads persisted evidence on its own thread while the scenario keeps pumping the window.
+fn read_back<T: Send + 'static>(
+    name: &str,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let worker = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(read)
+        .map_err(|why| format!("could not start {name}: {why}"))?;
+    if !wait_until(Duration::from_secs(10), || worker.is_finished()) {
+        return Err(format!("{name} did not finish within 10 seconds"));
+    }
+    worker.join().map_err(|_| format!("{name} panicked"))?
+}
+
 /// Rows per direct-invoke chunk: a group with more rows is cut into chunks of this size, so no
 /// chunk runs much longer than a minute.
 const CHUNK: usize = 40;
+
+/// Default cancels for a row that does not supply picker paths of its own.
+const DEFAULT_PICKER_CANCELS: usize = 3;
 
 /// The rows of `setup`, in the order the group runs them (shared-state rows first, then the
 /// `fresh` ones; the sort is stable). Chunk `n` is rows `n * CHUNK ..` of this list, computed
@@ -154,8 +224,28 @@ fn chunk_todo(setup: Setup, chunk: usize) -> Vec<&'static Row> {
         .unwrap_or_default()
         .iter()
         .copied()
-        .filter(|row| !already.contains(&row.key()))
+        .filter(|row| must_run(row, |key| already.contains(key)))
         .collect()
+}
+
+/// Prints the coverage totals and records any pending findings.
+fn reconcile_counts(ctx: &mut Ctx<'_>) {
+    println!("ui-harness:   coverage counts: {}", effects::summary());
+    for detail in effects::take_findings() {
+        ctx.report.add_simple("-", "coverage", detail);
+    }
+}
+
+/// Whether `row` runs in this chunk. A checked row asserts an effect, so
+/// an earlier hit on its key (another piece, a pre-marked key) never skips it; a generated row
+/// only fills coverage, so it runs when nothing reached its key yet. The rule itself is the
+/// ungated [`effects::must_run`], unit-tested in `src/harness_effects/tests.rs`.
+fn must_run(row: &Row, reached: impl Fn(&str) -> bool) -> bool {
+    effects::must_run(
+        matches!(row.invoke, Invoke::Checked(_)),
+        &row.key(),
+        reached,
+    )
 }
 
 /// The direct-invoke chunks: `coverage_invoke:<group>:<n>`, registered as `last` pieces. In a
@@ -181,60 +271,29 @@ fn invoke_pieces() -> Vec<Piece> {
             );
         }
     }
+    pieces.push(Piece::new("coverage_reconcile", existing_install, reconcile_counts).last());
     pieces
 }
 
-/// Every row, in file order (the order inside a group follows from it). A checked row
-/// (`rows_checked.rs`: valid arguments and an asserted effect) replaces the generated row with the
-/// same key, whose arguments are only the empty values of the parameter types.
+/// Every row, in file order (the order inside a group follows from it). A key has generated rows
+/// or checked rows, never both; the rule test `no_generated_row_has_a_checked_twin` holds that.
 fn all_rows() -> Vec<&'static Row> {
-    let mut checked = rows_checked::rows();
-    checked.extend(rows_color::rows());
-    let replaced: Vec<String> = checked.iter().map(|row| row.key()).collect();
     let mut rows = rows_startup::rows();
     rows.extend(rows_library::rows());
     rows.extend(rows_editor::rows());
     rows.extend(rows_windows::rows());
     rows.extend(rows_radv::rows());
+    rows.extend(rows_settings_recovery::rows());
     rows.extend(rows_shader_cache::rows());
     rows.extend(rows_axis::rows());
     rows.extend(rows_physics::rows());
     rows.extend(rows_gaps_editor::rows());
     rows.extend(rows_gaps_planner::rows());
     rows.extend(rows_ui_round1::rows());
-    rows.retain(|row| !replaced.contains(&row.key()));
-    rows.extend(checked);
+    rows.extend(rows_checked::rows());
+    rows.extend(rows_cancel::rows());
+    rows.extend(rows_color::rows());
     rows
-}
-
-/// Callbacks that copy to the clipboard, with whether a default-argument row must capture text.
-/// The harness build captures the text instead of starting the OS clipboard tool. `false`: the
-/// callback needs data none of the groups has (a finished sweep), so a capture is not demanded.
-const COPY_ROWS: &[(&str, bool)] = &[
-    ("LibraryModel.copy_text", true),
-    ("LibraryModel.copy_cutting_table", true),
-    ("LibraryModel.copy_cutting_row", true),
-    ("ViewportModel.copy_metrics", true),
-    ("TiltModel.copy_curve_data", true),
-    ("ShortcutsModel.copy_markdown", true),
-    ("SweepModel.copy_csv", false),
-];
-
-/// Callbacks that open a URL, folder or file, with whether a row must capture a target. `false`:
-/// the callback needs a finished render job, which no group creates.
-const OPEN_ROWS: &[(&str, bool)] = &[
-    ("LibraryModel.open_diagram_url", true),
-    ("HelpModel.open_manual_files", true),
-    ("EditorModel.reveal_last_saved_path", true),
-    ("RenderJobsModel.show_result", false),
-];
-
-/// The expectation table entry of `key` in `table`, if it has one.
-fn expectation(table: &[(&str, bool)], key: &str) -> Option<bool> {
-    table
-        .iter()
-        .find(|(entry, _)| *entry == key)
-        .map(|(_, must)| *must)
 }
 
 /// Invokes the callbacks of one chunk of one group that no other piece reached.
@@ -254,204 +313,333 @@ fn invoke_chunk(ctx: &mut Ctx<'_>, setup: Setup, chunk: usize) {
         "ui-harness:   coverage group {} chunk {chunk}: {invoked} callback(s) invoked directly",
         setup.name()
     );
-}
-
-/// Prepares `setup`, recording a finding when that fails.
-fn prepare(ctx: &mut Ctx<'_>, setup: Setup) -> bool {
-    match timing::time(format!("setup:{}", setup.name()), || {
-        setups::prepare(ctx, setup)
-    }) {
-        Ok(()) => {
-            let _ = take_panics();
-            harness_support::clear_picker_answers();
-            let _ = harness_support::take_picker_failures();
-            true
-        }
-        Err(message) => {
-            ctx.report.add_simple(
-                "-",
-                "coverage",
-                format!("direct-invoke setup `{}` failed: {message}", setup.name()),
-            );
-            false
-        }
-    }
+    reconcile_counts(ctx);
 }
 
 /// Runs the rows of one group; returns how many were invoked.
-fn run_group(ctx: &mut Ctx<'_>, setup: Setup, rows: &[&Row]) -> usize {
-    let mut ready = prepare(ctx, setup);
-    if !ready {
-        return 0;
-    }
-    let mut invoked = 0;
+fn run_group(ctx: &mut Ctx<'_>, setup: Setup, rows: &[&'static Row]) -> usize {
     // Shared-state rows first, then the `fresh` ones (the table is written in that order, the
     // sort is stable).
-    let mut ordered: Vec<&Row> = rows.to_vec();
+    let mut ordered = rows.to_vec();
     ordered.sort_by_key(|row| row.fresh);
-    for row in ordered {
-        if row.fresh || !ready {
-            ready = prepare(ctx, setup);
-            if !ready {
-                return invoked;
-            }
-        }
-        invoked += 1;
-        run_row(ctx, row);
-        ready = setups::still_usable(ctx, setup);
-    }
+    let mut host = GroupHost::new(ctx, setup);
+    let invoked = run_intervals(&mut host, &ordered);
+    host.charge_late_captures();
     invoked
 }
 
-/// Invokes one row and checks what it left behind.
-fn run_row(ctx: &mut Ctx<'_>, row: &Row) {
-    let key = row.key();
-    let _ = take_panics();
-    let _ = harness_support::take_picker_failures();
-    let _ = harness_support::take_clipboard_writes();
-    let _ = harness_support::take_opened();
-    // A handler that opens a file dialog gets "cancelled"; a few in a row cover chains.
-    for _ in 0..3 {
-        harness_support::queue_picker_cancel();
-    }
-    let ui = ctx.app.ui();
-    if key == "EditorModel.reveal_last_saved_path" {
-        // The button only exists once something was saved; point it at the profile's folder.
-        if let Ok(dir) = std::env::current_dir() {
-            let saved = dir.join("saved.psdd").to_string_lossy().into_owned();
-            ui.global::<EditorModel>()
-                .set_last_saved_path(saved.as_str().into());
-        }
-    }
-    let outcome = catch_unwind(AssertUnwindSafe(|| call(row, ui)));
-    // 60 ms of mock time lets the debounce timers run, then 20 ms of real time for a worker
-    // thread the handler may have started. Nothing is observable per row in general (the copy
-    // and opener rows wait in `check_captures`). Events a worker queues later are drained by
-    // the next row's pumps; a worker panic after the pause can be missed.
-    pump(60);
-    settle(20);
-    check_captures(ctx, &key);
-    match &outcome {
-        // The window the row needs was gone: nothing ran, so nothing is recorded.
-        Ok(Ok(false)) => {
-            ctx.report.add_simple(
-                "-",
-                "coverage",
-                format!("{key}: the window its group needs was not open when the row ran"),
-            );
-        }
-        Ok(Ok(true)) | Err(_) => coverage::record_callback(&key),
-        // The handler ran, but its observable effect was not there.
-        Ok(Err(message)) => {
-            coverage::record_callback(&key);
-            ctx.report
-                .add_simple("MainWindow", "coverage-effect", format!("{key}: {message}"));
-        }
-    }
-    harness_support::clear_picker_answers();
+/// The app behind one direct-invoke group.
+struct GroupHost<'h, 'c> {
+    ctx: &'h mut Ctx<'c>,
+    setup: Setup,
+    /// Called inside a setup's interval and after a row settled; `interval_check.rs` injects
+    /// failures there.
+    probe: fn(&Owner),
+    /// Whether the rows are part of the run. The check of the intervals sets it to false: then
+    /// no credit is made, and neither the counts nor the coverage record know its rows.
+    ledger: bool,
+    /// The owner of every failed outcome so far.
+    failed: Vec<Owner>,
+    /// The credit of the row between `run` and `close`.
+    credit: Option<effects::Credit>,
+    /// The key of the row that ran last, for the probe.
+    last: Option<String>,
+    /// Rows still eligible to receive a late clipboard or opener receipt.
+    judged: Vec<(String, Captures, CaptureScope)>,
+}
 
-    let panics = take_panics();
-    if outcome.is_err() || !panics.is_empty() {
-        let first = panics.first().map_or("panic payload lost", String::as_str);
-        let detail: String = first.chars().take(300).collect();
-        ctx.report.add(Finding::new(
-            "MainWindow",
-            key.clone(),
-            "panic",
-            format!("direct invoke with default arguments: {detail}"),
-        ));
+impl<'h, 'c> GroupHost<'h, 'c> {
+    fn new(ctx: &'h mut Ctx<'c>, setup: Setup) -> Self {
+        Self {
+            ctx,
+            setup,
+            probe: |_| {},
+            ledger: true,
+            failed: Vec::new(),
+            credit: None,
+            last: None,
+            judged: Vec::new(),
+        }
     }
-    if !harness_support::take_picker_failures().is_empty() {
-        ctx.report.note(format!(
-            "coverage pass: {key} opened more file dialogs than the three cancels queued"
-        ));
+
+    /// Charges late effects to their dispatching rows, including workers that outlast a row.
+    fn charge_late_captures(&mut self) {
+        for (key, captures, scope) in std::mem::take(&mut self.judged) {
+            let remaining = scope.take();
+            for problem in captures.late_problems(&remaining.copies, &remaining.opens) {
+                self.fail_row(&key, "coverage-capture", &problem);
+            }
+            if remaining.pending > 0 {
+                self.judged.push((key, captures, scope));
+            }
+        }
     }
-    if !ctx.app.is_open() {
-        ctx.report.add(Finding::new(
-            "MainWindow",
-            key.clone(),
-            "main-closed",
-            "the main window is no longer shown after the direct invoke",
-        ));
-        return;
+
+    /// One finding and one failed outcome of the row `key`.
+    fn fail_row(&mut self, key: &str, check: &'static str, message: &str) {
+        self.fail(Incident {
+            owner: Owner::Row(key.to_owned()),
+            check,
+            detail: format!("{key}: {message}"),
+        });
     }
-    let ui = ctx.app.ui();
-    if ui.get_toast_visible() {
-        let kind = ui.get_toast_type().to_string();
-        if kind == "error" || kind == "warning" {
-            ctx.report.note(format!(
-                "coverage pass: {key} raised a {kind} toast with default arguments: {}",
-                ui.get_toast_message()
+
+    /// What the row left in the window: a closed main window, or a toast (only a note).
+    fn check_window(&mut self, key: &str) -> bool {
+        if !self.ctx.app.is_open() {
+            self.fail_row(
+                key,
+                "main-closed",
+                "the main window is no longer shown after the direct invoke",
+            );
+            return false;
+        }
+        let ui = self.ctx.app.ui();
+        if ui.get_toast_visible() {
+            let kind = ui.get_toast_type().to_string();
+            if kind == "error" || kind == "warning" {
+                self.ctx.report.note(format!(
+                    "coverage pass: {key} raised a {kind} toast with default arguments: {}",
+                    ui.get_toast_message()
+                ));
+            }
+            ui.set_toast_visible(false);
+        }
+        true
+    }
+}
+
+impl IntervalHost for GroupHost<'_, '_> {
+    type Row = &'static Row;
+
+    fn setup_name(&self) -> String {
+        self.setup.name().to_owned()
+    }
+
+    fn key(&self, row: &Self::Row) -> String {
+        row.key()
+    }
+
+    fn fresh(&self, row: &Self::Row) -> bool {
+        row.fresh
+    }
+
+    fn prepare(&mut self) -> Result<(), String> {
+        self.charge_late_captures();
+        let setup = self.setup;
+        let capture = CaptureScope::enter(format!("setup:{}", setup.name()), CaptureKind::Checked);
+        let ctx = &mut *self.ctx;
+        let result = timing::time(format!("setup:{}", setup.name()), || {
+            setups::prepare(ctx, setup)
+        });
+        harness_support::clear_picker_answers();
+        let left = self.ctx.app.take_shutdown_problems();
+        (self.probe)(&Owner::Setup(setup.name().to_owned()));
+        let receipts = capture.scope().take();
+        result?;
+        if !receipts.copies.is_empty() || !receipts.opens.is_empty() {
+            return Err(format!(
+                "setup copied {} time(s) and opened {} target(s)",
+                receipts.copies.len(),
+                receipts.opens.len()
             ));
         }
-        ui.set_toast_visible(false);
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the app did not shut down cleanly: {}",
+                left.join("; ")
+            ))
+        }
+    }
+
+    fn drain(&mut self) -> Diagnostics {
+        Diagnostics {
+            panics: take_panics().len(),
+            pickers: harness_support::take_picker_failures().len(),
+        }
+    }
+
+    /// Invokes one row and checks what it left behind.
+    fn run(&mut self, row: &Self::Row) -> bool {
+        let key = row.key();
+        self.last = Some(key.clone());
+        self.charge_late_captures();
+        if !window_open(row) {
+            // Nothing ran, so nothing is recorded.
+            self.fail_row(&key, "coverage", WINDOW_GONE);
+            self.check_window(&key);
+            return false;
+        }
+        let capture = CaptureScope::enter(key.clone(), CaptureKind::Direct(row.captures));
+        // Most rows use fallback cancels, including handlers that can open a chain of dialogs.
+        if !owns_picker_answers(row) {
+            for _ in 0..DEFAULT_PICKER_CANCELS {
+                harness_support::queue_picker_cancel();
+            }
+        }
+        self.credit = self.ledger.then(|| effects::Credit::callback(&key));
+        let ui = self.ctx.app.ui();
+        let outcome = catch_unwind(AssertUnwindSafe(|| call(row, ui)));
+        // 60 ms of mock time lets the debounce timers run, then 20 ms of real time for a
+        // worker thread the handler may have started. Nothing is observable per row in general
+        // (the copy and opener rows wait in `check_captures`). Later worker receipts keep this
+        // row's capture scope even when a new row has started.
+        pump(60);
+        settle(20);
+        let mut held = true;
+        for problem in check_captures(row.captures, Duration::from_secs(3)) {
+            self.fail_row(&key, "coverage-capture", &problem);
+            held = false;
+        }
+        self.judged
+            .push((key.clone(), row.captures, capture.scope()));
+        match &outcome {
+            Ok(Ok(())) => {}
+            Err(_) => held = false,
+            Ok(Err(message)) => {
+                self.fail_row(&key, "coverage-effect", message);
+                held = false;
+            }
+        }
+        harness_support::clear_picker_answers();
+        self.check_window(&key) && held
+    }
+
+    fn close(&mut self, row: &Self::Row, passed: bool) {
+        if let Some(credit) = self.credit.take() {
+            match effects::row_end(matches!(row.invoke, Invoke::Checked(_)), passed) {
+                effects::RowEnd::Verified => credit.verified(),
+                effects::RowEnd::Reached => credit.reached(),
+                effects::RowEnd::Failed => credit.failed(),
+            }
+        }
+    }
+
+    fn usable(&mut self) -> bool {
+        let usable = setups::still_usable(self.ctx, self.setup);
+        if let Some(key) = self.last.take() {
+            let capture = self
+                .judged
+                .last()
+                .filter(|(row, _, _)| row == &key)
+                .map(|(_, _, capture)| capture);
+            let owner = Owner::Row(key);
+            if let Some(capture) = capture {
+                capture.within(|| (self.probe)(&owner));
+            } else {
+                (self.probe)(&owner);
+            }
+        }
+        usable
+    }
+
+    fn fail(&mut self, incident: Incident) {
+        let label = incident.owner.label();
+        let window = match &incident.owner {
+            Owner::Row(_) => "MainWindow",
+            Owner::Setup(_) => "-",
+        };
+        self.ctx
+            .report
+            .add_simple(window, incident.check, incident.detail);
+        if self.ledger && self.credit.is_none() {
+            effects::failure(&label);
+        }
+        self.failed.push(incident.owner);
     }
 }
 
-/// A copy row must have put non-empty text on the (captured) clipboard and an opener row must
-/// have handed a target to the (captured) opener, when its setup has the data for it. The copy
-/// runs on a worker thread, so this waits for the capture.
-fn check_captures(ctx: &mut Ctx<'_>, key: &str) {
-    let copy = expectation(COPY_ROWS, key);
-    let open = expectation(OPEN_ROWS, key);
-    let want_copy = copy == Some(true);
-    let want_open = open == Some(true);
-    let mut writes: Vec<String> = Vec::new();
+/// These checked rows open a particular native fixture and supply their own picker answers.
+fn owns_picker_answers(row: &Row) -> bool {
+    rows_color::owns_picker_answers(row)
+        || (row.setup == Setup::Editor
+            && row.fresh
+            && matches!(row.invoke, Invoke::Checked(_))
+            && row.model == "EditorModel"
+            && row.callback == "invoke_solve")
+}
+
+/// Waits for the clipboard or opener receipt the row promised, then judges what arrived.
+fn check_captures(captures: Captures, timeout: Duration) -> Vec<String> {
+    let mut copies: Vec<String> = Vec::new();
     let mut opened: Vec<String> = Vec::new();
-    let _ = wait_until(Duration::from_secs(3), || {
-        writes.extend(harness_support::take_clipboard_writes());
+    let settled = wait_until(timeout, || {
+        copies.extend(harness_support::take_clipboard_writes());
         opened.extend(harness_support::take_opened());
-        (!want_copy || !writes.is_empty()) && (!want_open || !opened.is_empty())
+        captures.settled(copies.len(), opened.len())
     });
-    if want_copy && writes.is_empty() {
-        ctx.report.add(Finding::new(
-            "MainWindow",
-            key.to_owned(),
-            "coverage-capture",
-            "a copy callback put nothing on the (captured) clipboard",
-        ));
-    } else if want_copy && writes.iter().all(|text| text.trim().is_empty()) {
-        ctx.report.add(Finding::new(
-            "MainWindow",
-            key.to_owned(),
-            "coverage-capture",
-            "a copy callback copied only empty text",
-        ));
+    let mut problems = captures.problems(&copies, &opened);
+    if !settled {
+        let detail = format!(
+            "Timed out after {timeout:?} waiting for {captures:?}: {} clipboard writes, {} opener targets. Check that the callback delivered its receipt.",
+            copies.len(),
+            opened.len(),
+        );
+        // Judge the missing receipt on its own so an unrelated capture keeps its own finding.
+        let missing = captures.problems(&[], &[]);
+        if let [missing] = missing.as_slice()
+            && let Some(problem) = problems
+                .iter_mut()
+                .find(|problem| problem.as_str() == missing.as_str())
+        {
+            problem.push_str(". ");
+            problem.push_str(&detail);
+        } else {
+            problems.push(detail);
+        }
     }
-    if want_open && opened.is_empty() {
-        ctx.report.add(Finding::new(
-            "MainWindow",
-            key.to_owned(),
-            "coverage-capture",
-            "an opener callback handed no target to the (captured) opener",
-        ));
+    problems
+}
+
+fn expired_waits_fail(ctx: &mut Ctx<'_>) {
+    let _capture = CaptureScope::enter("missing opener receipt", CaptureKind::Checked);
+    let problems = check_captures(Captures::Opens, Duration::from_millis(10));
+    ctx.expect(
+        matches!(
+            problems.as_slice(),
+            [problem] if problem.starts_with("an opener callback handed no target to the (captured) opener")
+                && problem.contains("Timed out after 10ms waiting for Opens: 0 clipboard writes, 0 opener targets")
+        ),
+        "capture-timeout",
+        format!("the missing opener receipt gave {problems:?}"),
+    );
+    rows_checked::check_missing_third_tier(ctx);
+    rows_library::check_uncommitted_attachment_selection(ctx);
+}
+
+/// What a row says when the secondary window it needs was closed.
+const WINDOW_GONE: &str = "the window its group needs was not open when the row ran";
+
+/// Whether the window the row calls into is there (an earlier row may have closed it).
+fn window_open(row: &Row) -> bool {
+    match row.invoke {
+        Invoke::Planner(_) => harness_support::rough_planner_window().is_some(),
+        Invoke::Compare(_) => harness_support::compare_window().is_some(),
+        Invoke::Help(_) => harness_support::help_window().is_some(),
+        Invoke::Main(_) | Invoke::Checked(_) => true,
     }
 }
 
-/// The call itself. `Ok(false)` when the secondary window the row needs is not open (closed by
-/// an earlier row), in which case nothing was invoked; `Err` is the failed effect check of a
-/// [`Invoke::Checked`] row (the callback did run).
-fn call(row: &Row, ui: &pleochroma_cut::MainWindow) -> Result<bool, String> {
-    Ok(match row.invoke {
+/// The call itself. `Err` is the failed effect check of a [`Invoke::Checked`] row (the callback
+/// did run), or a window that is gone.
+fn call(row: &Row, ui: &pleochroma_cut::MainWindow) -> Result<(), String> {
+    let gone = || WINDOW_GONE.to_owned();
+    match row.invoke {
         Invoke::Main(f) => {
             f(ui);
-            true
+            Ok(())
         }
-        Invoke::Checked(f) => {
-            f(ui)?;
-            true
-        }
-        Invoke::Planner(f) => harness_support::rough_planner_window().is_some_and(|w| {
-            f(&w);
-            true
-        }),
-        Invoke::Compare(f) => harness_support::compare_window().is_some_and(|w| {
-            f(&w);
-            true
-        }),
-        Invoke::Help(f) => harness_support::help_window().is_some_and(|w| {
-            f(&w);
-            true
-        }),
-    })
+        Invoke::Checked(f) => f(ui),
+        Invoke::Planner(f) => harness_support::rough_planner_window()
+            .map(|w| f(&w))
+            .ok_or_else(gone),
+        Invoke::Compare(f) => harness_support::compare_window()
+            .map(|w| f(&w))
+            .ok_or_else(gone),
+        Invoke::Help(f) => harness_support::help_window()
+            .map(|w| f(&w))
+            .ok_or_else(gone),
+    }
 }

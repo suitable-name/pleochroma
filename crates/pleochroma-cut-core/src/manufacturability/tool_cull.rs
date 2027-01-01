@@ -10,14 +10,145 @@
 //!   inside adds nothing to the intersection, so it is left out of the arrangement)?
 //!
 //! Each answer is exact up to the box being at least as big as the body it bounds, so a
-//! test only ever says "cannot touch" when that is true; it never changes a result, it only
-//! avoids computing it.
+//! test only ever says "cannot touch" when that is true. Balls also use their analytic
+//! radius to distinguish grazing from an apparent cut by the enlarged tessellation.
 
 use glam::DVec3;
 use pleochroma::geometry::stone_metrics::ToolBounds;
 
 /// A half-space `n . x <= m`.
 pub(super) type Plane = (DVec3, f64);
+
+/// A ball can only graze or miss when even the nearer end of its full stroke
+/// is at least one radius beyond a separating plane. Test the actual tool:
+/// the equal-volume icosphere has vertices outside the sphere.
+pub(super) fn ball_misses(
+    tool: &pleochroma::geometry::tool::ToolPrimitive,
+    planes: &[Plane],
+) -> bool {
+    use pleochroma::geometry::tool::{ToolKind, ToolSweep};
+
+    if tool.kind() != Some(ToolKind::Ball) || tool.validate().is_err() {
+        return false;
+    }
+    let xyz = |[x, y, z, _]: [f32; 4]| DVec3::new(f64::from(x), f64::from(y), f64::from(z));
+    let centre = xyz(tool.origin);
+    let radius = f64::from(tool.origin[3]);
+    let direction = match tool.sweep() {
+        Some(ToolSweep::None) => DVec3::ZERO,
+        Some(ToolSweep::AlongAxis) => xyz(tool.axis).normalize(),
+        Some(ToolSweep::AcrossAxis) => xyz(tool.sweep_dir).normalize(),
+        None => return false,
+    };
+    let travel = direction * f64::from(tool.profile[2]);
+    let ball = Ball {
+        centre,
+        travel,
+        radius,
+    };
+    if planes.iter().any(|&(n, m)| ball.separated(n, m)) {
+        return true;
+    }
+    // A stroke passing through the stone always removes material.
+    if planes.iter().all(|&(n, m)| n.dot(centre) <= m) {
+        return false;
+    }
+    // Only constraints that can clip the tessellated tool can matter to an
+    // apparent cut. Avoid constructing any mesh for a proven separation.
+    let Some(bounds) = pleochroma::geometry::stone_metrics::tool_bounds(
+        tool,
+        pleochroma::geometry::stone_metrics::TOOL_SEGMENTS,
+    ) else {
+        return false;
+    };
+    let near: Vec<_> = planes
+        .iter()
+        .copied()
+        .filter(|&(n, m)| Bound::Obb(&bounds).max_along(n) >= m)
+        .collect();
+    for (i, &a) in near.iter().enumerate() {
+        for (j, &b) in near.iter().enumerate().skip(i + 1) {
+            if ball.outside_edge(a, b)
+                || near[j + 1..].iter().any(|&c| ball.outside_corner(a, b, c))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A ball swept over the segment from `centre - travel` to `centre + travel`.
+struct Ball {
+    centre: DVec3,
+    travel: DVec3,
+    radius: f64,
+}
+
+impl Ball {
+    /// A nonnegative combination of stone constraints is itself a stone
+    /// constraint. A graze on an edge or vertex can need two or three of them.
+    fn separated(&self, n: DVec3, m: f64) -> bool {
+        let gap = n.dot(self.centre) - m - n.dot(self.travel).abs();
+        gap > 0.0 && gap * gap >= self.radius * self.radius * n.length_squared()
+    }
+
+    /// At an endpoint, project onto the line of both faces by solving the
+    /// normals' Gram system. Inside the stroke the separator must instead
+    /// be perpendicular to the travel. No division by a small determinant.
+    fn outside_edge(&self, (a, first_offset): Plane, (b, second_offset): Plane) -> bool {
+        let separates = |first_weight: f64, second_weight: f64| {
+            first_weight >= 0.0
+                && second_weight >= 0.0
+                && self.separated(
+                    first_weight * a + second_weight * b,
+                    first_weight.mul_add(first_offset, second_weight * second_offset),
+                )
+        };
+        let first_travel = a.dot(self.travel);
+        let second_travel = b.dot(self.travel);
+        if separates(second_travel, -first_travel) || separates(-second_travel, first_travel) {
+            return true;
+        }
+        let at = |point: DVec3| {
+            let first_gap = a.dot(point) - first_offset;
+            let second_gap = b.dot(point) - second_offset;
+            separates(
+                b.length_squared()
+                    .mul_add(first_gap, -(a.dot(b) * second_gap)),
+                a.length_squared()
+                    .mul_add(second_gap, -(a.dot(b) * first_gap)),
+            )
+        };
+        at(self.centre - self.travel)
+            || (self.travel != DVec3::ZERO && at(self.centre + self.travel))
+    }
+
+    /// The separating normal at a corner points towards the nearest position
+    /// of the ball. Express it in the basis of the three outward normals.
+    fn outside_corner(
+        &self,
+        (a, first_offset): Plane,
+        (b, second_offset): Plane,
+        (c, third_offset): Plane,
+    ) -> bool {
+        let basis = glam::DMat3::from_cols(a, b, c);
+        if basis.determinant().abs() <= f64::EPSILON {
+            return false;
+        }
+        let inverse = basis.inverse();
+        let offsets = DVec3::new(first_offset, second_offset, third_offset);
+        let delta = self.centre - inverse.transpose() * offsets;
+        let length = self.travel.length_squared();
+        let closest = if length > 0.0 {
+            delta - self.travel * (delta.dot(self.travel) / length).clamp(-1.0, 1.0)
+        } else {
+            delta
+        };
+        let weights = inverse * closest;
+        weights.min_element() >= 0.0 && self.separated(basis * weights, offsets.dot(weights))
+    }
+}
 
 /// A convex region known to contain a body: the stone's axis-aligned box or a tool's
 /// oriented box.

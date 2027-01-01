@@ -8,20 +8,21 @@
 use super::{
     super::{
         NUM_CHANNELS,
-        absorption::channel_absorption_alphas_assigned,
+        absorption::channel_absorption_alphas_solved,
         camera::{FacetFinish, Ray},
         color::{integrate_channels_to_xyz, integrate_channels_to_xyz_families},
-        environment::EnvironmentSource,
-        refraction::{RayMaterialContext, RayWavelengthCache},
-        sampling::{DISTANCE_SAMPLE_STREAM, PHASE_DIR_U_STREAM, PHASE_DIR_V_STREAM, hash_u32},
-        transport::apply_russian_roulette,
-        zoned::{ZoneAlphas, ZonedCache, local_extinction, optical_depths},
+        refraction::{DirectionMatch, RayMaterialContext, RayWavelengthCache, SolvedHeroMode},
+        sampling::{DISTANCE_SAMPLE_STREAM, PHASE_DIR_U_STREAM, PHASE_DIR_V_STREAM, unit_draw},
+        surface::FacetSurface,
+        zoned::{ZoneAlphas, ZonedCache, survival_weights},
     },
     NeeContext, frosted_orthonormal_basis,
-    hg_nee::{ShadowAlphas, nee_contribution_hg_scatter},
-    oriented_zoned::zoned_hero_free_flight,
+    hg_nee::{NeeScatterPoint, ShadowAlphas, ShadowDeposit, nee_contribution_hg_bounded},
 };
-use crate::optics::{materials::GemMaterial, polarization::StokesVector};
+use crate::{
+    geometry::plane::GpuFacetPlane,
+    optics::{materials::GemMaterial, polarization::StokesVector},
+};
 use glam::Vec3;
 
 /// The largest `|g|` the scattering code uses: at `|g| == 1` the phase function is a delta and
@@ -58,7 +59,7 @@ pub(crate) const fn clamped_sigma_s(sigma_s: f32) -> f32 {
 /// pattern [`apply_partial_fresnel_bounce`]/[`apply_refract_channel`] use for every
 /// other stochastic decision in this module tree.
 ///
-/// `alphas` is the caller's precomputed [`channel_absorption_alphas_assigned`] result
+/// `alphas` is the caller's precomputed [`channel_absorption_alphas_solved`] result
 /// (computed once in `try_scatter_step` below) rather than derived internally, so
 /// `shaders/transport_physics/04_scattering.wgsl`'s WGSL translation can share this exact
 /// signature.
@@ -66,8 +67,8 @@ pub(crate) const fn clamped_sigma_s(sigma_s: f32) -> f32 {
 /// # The estimator
 ///
 /// 1. **Extinction, not absorption.** `sigma_t = sigma_a + sigma_s` (`sigma_a` is this
-///    channel's chromatic [`channel_absorption_alphas_assigned`] value, unchanged from
-///    [`apply_absorption`]; `sigma_s` is the material's achromatic
+///    channel's chromatic [`channel_absorption_alphas_solved`] value, unchanged from
+///    `apply_absorption_solved`; `sigma_s` is the material's achromatic
 ///    [`GemMaterial::scattering_sigma_s`]). A scattering event REDIRECTS the path
 ///    rather than destroying its energy -- loss happens only through `sigma_a`.
 /// 2. **Every stochastic decision divides by the SAME value that drove it.** One
@@ -80,7 +81,7 @@ pub(crate) const fn clamped_sigma_s(sigma_s: f32) -> f32 {
 ///    technique density for the final `spectral_mis_weight` combination. For
 ///    `k == hero_idx` both branches collapse to `sigma_s / sigma_t_hero` (the
 ///    single-scattering albedo) and exactly `1.0` -- the standard unbounded-free-path-
-///    sampling identities. The estimator's shape differs from `apply_absorption`'s
+///    sampling identities. The estimator's shape differs from `apply_absorption_solved`'s
 ///    deterministic `exp(-alpha * path_len)`, so it runs only for a material that
 ///    scatters (`GemMaterial::scatters`: haze or oriented inclusions).
 /// 3. **HG phase/pdf cancellation.** [`sample_henyey_greenstein_direction`]
@@ -98,7 +99,7 @@ pub(crate) const fn clamped_sigma_s(sigma_s: f32) -> f32 {
 ///
 /// # Depolarization
 ///
-/// Like [`apply_frosted_bounce`](super::apply_frosted_bounce), every channel's Stokes
+/// Like `apply_frosted_bounce` (the frosted reference, compiled for tests only), every channel's Stokes
 /// vector collapses to `StokesVector::unpolarized` at a scatter event: incoherent
 /// scattering off an inclusion's internal structure scrambles the phase relationship
 /// polarization depends on.
@@ -109,28 +110,26 @@ pub(crate) const fn clamped_sigma_s(sigma_s: f32) -> f32 {
 /// must redirect `current_ray` from `t_free` along its OLD direction, not advance all
 /// the way to the facet); `None` if the path survived to the facet boundary
 /// (`stokes`/`path_pdf` already carry that survival's extinction weight -- the caller
-/// must NOT also call [`apply_absorption`] for this same segment).
+/// must NOT also call `apply_absorption_solved` for this same segment).
 ///
 /// `pub(crate)`: `renderer::gpu::transport_check`'s Tier 2 ULP check calls this real
 /// function directly, comparing against the WGSL translation. Visibility only.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "argument list mirrors transport_physics.wgsl's own maybe_scatter_or_extinguish \
-              one-for-one; bundling into a struct would break that direct correspondence"
-)]
 pub(crate) fn maybe_scatter_or_extinguish(
-    alphas: &[f32; NUM_CHANNELS],
-    sigma_s_model: f32,
-    g: f32,
-    hero_idx: usize,
-    ray_dir: Vec3,
-    hit_t: f32,
-    path_scale: f32,
-    rng_seed: u32,
-    bounce: u32,
+    params: HazeScatterParams<'_>,
     stokes: &mut [StokesVector; NUM_CHANNELS],
     path_pdf: &mut [f32; NUM_CHANNELS],
 ) -> Option<(f32, Vec3)> {
+    let HazeScatterParams {
+        alphas,
+        sigma_s_model,
+        g,
+        hero_idx,
+        ray_dir,
+        hit_t,
+        path_scale,
+        rng_seed,
+        bounce,
+    } = params;
     // `sigma_s_model` is per MODEL unit and independent of the stone's size
     // (`GemMaterial::scattering_sigma_s`); `alphas` are per absorption-length unit. Express the
     // scattering coefficient in absorption-length units too, so the extinction below stays one
@@ -139,8 +138,7 @@ pub(crate) fn maybe_scatter_or_extinguish(
     let sigma_s = sigma_s_model / path_scale;
     let sigma_t_hero = alphas[hero_idx] + sigma_s;
 
-    let dist_rand =
-        (hash_u32(rng_seed ^ hash_u32(bounce ^ DISTANCE_SAMPLE_STREAM)) as f32) / 4_294_967_295.0;
+    let dist_rand = unit_draw(rng_seed, bounce, DISTANCE_SAMPLE_STREAM);
     // Unbounded exponential free-path sample (see point 2 of the doc). `one_minus_u` is
     // reused as `pdf_hero` below (`exp(-sigma_t_hero * t_free) == one_minus_u`
     // algebraically) rather than recomputing the exponential. `t_free` is in
@@ -156,7 +154,7 @@ pub(crate) fn maybe_scatter_or_extinguish(
     if t_free < hit_t_scaled {
         let pdf_hero = sigma_t_hero * one_minus_u;
         // Vectorized Beer-Lambert; exp_f32x8 is a few-ULP polynomial exponential, NOT
-        // bit-identical to f32::exp -- see apply_absorption's comment / src/simd.rs.
+        // bit-identical to f32::exp -- see apply_absorption_solved's comment / src/simd.rs.
         let mut tr_args = [0f32; NUM_CHANNELS];
         for k in 0..NUM_CHANNELS {
             tr_args[k] = -(alphas[k] + sigma_s) * t_free;
@@ -169,10 +167,8 @@ pub(crate) fn maybe_scatter_or_extinguish(
             stokes[k] = StokesVector::unpolarized(stokes[k].intensity() * weight);
             path_pdf[k] *= sigma_t_k * tr_k;
         }
-        let u1 =
-            (hash_u32(rng_seed ^ hash_u32(bounce ^ PHASE_DIR_U_STREAM)) as f32) / 4_294_967_295.0;
-        let u2 =
-            (hash_u32(rng_seed ^ hash_u32(bounce ^ PHASE_DIR_V_STREAM)) as f32) / 4_294_967_295.0;
+        let u1 = unit_draw(rng_seed, bounce, PHASE_DIR_U_STREAM);
+        let u2 = unit_draw(rng_seed, bounce, PHASE_DIR_V_STREAM);
         let new_dir = sample_henyey_greenstein_direction(u1, u2, g, ray_dir);
         // Convert back to MODEL units (`ray_dir` is a unit vector in model space) before
         // the caller advances `current_ray.origin` along it. `path_scale == 1.0` makes
@@ -199,6 +195,27 @@ pub(crate) fn maybe_scatter_or_extinguish(
     }
 }
 
+/// The per-ray inputs of [`maybe_scatter_or_extinguish`], in the order of the WGSL twin's own
+/// argument list; the per-channel state (`stokes`, `path_pdf`) stays separate.
+#[derive(Clone, Copy)]
+pub(crate) struct HazeScatterParams<'a> {
+    /// The caller's [`channel_absorption_alphas_solved`] result, per absorption-length unit.
+    pub(crate) alphas: &'a [f32; NUM_CHANNELS],
+    /// `GemMaterial::scattering_sigma_s`, per MODEL unit.
+    pub(crate) sigma_s_model: f32,
+    /// `GemMaterial::scattering_g`.
+    pub(crate) g: f32,
+    pub(crate) hero_idx: usize,
+    /// The unit direction of the segment (`current_ray.dir`).
+    pub(crate) ray_dir: Vec3,
+    /// Distance to the facet just hit, model units.
+    pub(crate) hit_t: f32,
+    /// `GemMaterial::absorption_path_scale`.
+    pub(crate) path_scale: f32,
+    pub(crate) rng_seed: u32,
+    pub(crate) bounce: u32,
+}
+
 /// The inputs of [`maybe_scatter_or_extinguish_zoned`] that are not the per-channel state:
 /// bundled to keep its argument count down.
 pub(in super::super) struct ZonedScatterParams {
@@ -220,10 +237,9 @@ pub(in super::super) struct ZonedScatterParams {
 /// [`maybe_scatter_or_extinguish`] for a zoned medium: the same estimator
 /// with the position-dependent extinction `sigma_t(x) = alpha_z(x) + sigma_s`.
 ///
-/// Along the segment the hero optical depth `tau_h(t)` is piecewise linear and increasing, so
-/// the free-flight sample inverts it: the draw `u` gives the target `-ln(1 - u)`, a scatter
-/// happens before the facet exactly when `tau_h(hit_t)` exceeds it, and `t_free` is the root
-/// of `tau_h(t) = target` (bisection on the kernel's cumulative lengths, 48 halvings at most).
+/// The free-flight draw `u` sets the target optical depth `-ln(1 - u)`. A single
+/// prepared segment gives the cumulative depth and the local rate at its inverse,
+/// with a closed-form flight for sharp intervals and integrated weights for soft zones.
 /// Every weight is the homogeneous one with `tau_k(t)` in place of `sigma_t_k * t` and the
 /// local `sigma_t_k(x)` at the scatter point in place of `sigma_t_k`:
 ///
@@ -233,9 +249,9 @@ pub(in super::super) struct ZonedScatterParams {
 /// * survive: `survive_k = exp(-tau_k(hit_t))`, normalised by the hero's;
 ///   `path_pdf[k] *= survive_k`.
 ///
-/// For a single zone covering the segment this reduces to [`maybe_scatter_or_extinguish`] up to
-/// the bisection's rounding. `zone_alphas` are the per-zone per-channel coefficients of
-/// `ZonedCache::zone_alphas`. The caller disables scattering-point NEE for a zoned medium (its
+/// For a single zone covering the segment this reduces to [`maybe_scatter_or_extinguish`].
+/// `zone_alphas` are the per-zone per-channel coefficients of
+/// `ZonedCache::zone_alphas_solved`. The caller disables scattering-point NEE for a zoned medium (its
 /// shadow-ray transmittance would need the zone lengths of the shadow probe), which keeps the
 /// phase-sampled continuation at full weight and the estimator unbiased.
 pub(in super::super) fn maybe_scatter_or_extinguish_zoned(
@@ -256,52 +272,34 @@ pub(in super::super) fn maybe_scatter_or_extinguish_zoned(
         bounce,
     } = *params;
     // Per absorption-length unit, like the homogeneous estimator.
-    let sigma_s = sigma_s_model / path_scale;
-    let depth_to = |t: f32| -> [f32; NUM_CHANNELS] {
-        let lengths = zoned.lengths_mm(ray.origin, ray.dir, 0.0, t, path_scale);
-        optical_depths(zone_alphas, &lengths, sigma_s)
-    };
+    let sigma_s = f64::from(sigma_s_model) / f64::from(path_scale);
+    let extinction = zoned.extinction(
+        ray,
+        hit_t,
+        path_scale,
+        zone_alphas,
+        &[sigma_s; NUM_CHANNELS],
+    );
 
-    let dist_rand =
-        (hash_u32(rng_seed ^ hash_u32(bounce ^ DISTANCE_SAMPLE_STREAM)) as f32) / 4_294_967_295.0;
-    let one_minus_u = (1.0 - dist_rand).max(1e-7);
-    let target = -(one_minus_u.ln());
+    let dist_rand = unit_draw(rng_seed, bounce, DISTANCE_SAMPLE_STREAM);
+    let target = -(1.0 - dist_rand).ln();
 
-    let depth_full = depth_to(hit_t);
-    // Invert the hero's piecewise-linear optical depth.
-    if let Some(t_free) =
-        zoned_hero_free_flight(&depth_to, hero_idx, hit_t, target, depth_full[hero_idx])
-    {
-        let sigma_t_local =
-            local_extinction(zoned, zone_alphas, ray, t_free, hit_t, path_scale, sigma_s);
-        let pdf_hero = (sigma_t_local[hero_idx] * one_minus_u).max(1e-12);
-        let depth_free = depth_to(t_free);
-        let mut tr_args = [0f32; NUM_CHANNELS];
-        for (a, d) in tr_args.iter_mut().zip(&depth_free) {
-            *a = -d;
-        }
-        let tr = crate::simd::exp_f32x8(tr_args);
+    if let Some(sample) = extinction.invert(hero_idx, target) {
         for k in 0..NUM_CHANNELS {
-            let weight = tr[k] * sigma_s / pdf_hero;
+            let weight = sample.event_weight(hero_idx, k, sigma_s);
             stokes[k] = StokesVector::unpolarized(stokes[k].intensity() * weight);
-            path_pdf[k] *= sigma_t_local[k] * tr[k];
+            path_pdf[k] *= sample.event_pdf(k);
         }
-        let u1 =
-            (hash_u32(rng_seed ^ hash_u32(bounce ^ PHASE_DIR_U_STREAM)) as f32) / 4_294_967_295.0;
-        let u2 =
-            (hash_u32(rng_seed ^ hash_u32(bounce ^ PHASE_DIR_V_STREAM)) as f32) / 4_294_967_295.0;
+        let u1 = unit_draw(rng_seed, bounce, PHASE_DIR_U_STREAM);
+        let u2 = unit_draw(rng_seed, bounce, PHASE_DIR_V_STREAM);
         let new_dir = sample_henyey_greenstein_direction(u1, u2, g, ray.dir);
-        Some((t_free, new_dir))
+        Some((sample.t_model, new_dir))
     } else {
-        let mut survive_args = [0f32; NUM_CHANNELS];
-        for (a, d) in survive_args.iter_mut().zip(&depth_full) {
-            *a = -d;
-        }
-        let survive = crate::simd::exp_f32x8(survive_args);
-        let survive_hero = survive[hero_idx];
+        let depths = extinction.full_depths();
         for k in 0..NUM_CHANNELS {
-            stokes[k] = stokes[k].scale(survive[k] / survive_hero.max(1e-30));
-            path_pdf[k] *= survive[k];
+            let (weight, survival) = survival_weights(depths, hero_idx, k);
+            stokes[k] = stokes[k].scale(weight);
+            path_pdf[k] *= survival;
         }
         None
     }
@@ -337,15 +335,17 @@ fn scatter_or_survive(
     } = segment;
     let Some((zoned_cache, zone_alphas)) = zoned else {
         return maybe_scatter_or_extinguish(
-            alphas,
-            clamped_sigma_s(material.scattering_sigma_s),
-            clamped_asymmetry(material.scattering_g),
-            hero_idx,
-            ray.dir,
-            hit_t,
-            material.absorption_path_scale,
-            rng_seed,
-            bounce,
+            HazeScatterParams {
+                alphas,
+                sigma_s_model: clamped_sigma_s(material.scattering_sigma_s),
+                g: clamped_asymmetry(material.scattering_g),
+                hero_idx,
+                ray_dir: ray.dir,
+                hit_t,
+                path_scale: material.absorption_path_scale,
+                rng_seed,
+                bounce,
+            },
             stokes,
             path_pdf,
         );
@@ -376,38 +376,210 @@ fn scatter_or_survive(
 pub(in super::super) enum ScatterStepOutcome {
     /// `material.scattering_sigma_s <= 0.0` -- skipped entirely (no RNG draw, no
     /// extinction applied). Caller falls through to the plain facet-dispatch code,
-    /// including its own `apply_absorption` call.
+    /// including its own `apply_absorption_solved` call.
     NotApplicable,
     /// No scatter event fired: the path survived to the facet boundary, and
     /// `maybe_scatter_or_extinguish` already applied this segment's extinction weight.
-    /// Caller falls through to facet-dispatch but must NOT also call `apply_absorption`.
+    /// Caller falls through to facet-dispatch but must NOT also call `apply_absorption_solved`.
     ReachedBoundary,
     /// A scatter event fired and the path survived Russian roulette (or wasn't yet
     /// eligible). Caller should `continue` the bounce loop.
     ///
-    /// Carries the Henyey-Greenstein phase function's own value at the sampled
-    /// continuation direction, paired with that continuation direction itself --
-    /// `Some` only when [`NeeContext::enabled`], `None` otherwise (including every
-    /// trace with NEE disabled). The caller stashes this as the
-    /// pending complementary MIS weight, consumed by whichever LATER bounce-loop
-    /// iteration first either escapes directly or dispatches a transmit-out event at
-    /// the (necessarily convex) polyhedron's exit facet -- see `transport::dispatch_bounce`'s
-    /// doc comment for why the carry must survive that intervening polished-exit
-    /// refraction rather than being read only the very next iteration: a scattering
-    /// point is strictly interior, so its very next iteration always hits the exit
-    /// facet first, never escapes directly there. Once an eventual direct escape
-    /// consumes it, that escape is weighted by the balance heuristic against
-    /// [`nee_contribution_hg_scatter`]'s own light-sampling technique (evaluated at the
-    /// carried INTERIOR direction, the same measure NEE sampled in), rather than
-    /// double-counting the same direct-lighting contribution both ways. If a bounce
-    /// happens instead while the carry is live -- a reflect, a TIR, another scatter
-    /// event, or any hit while still inside the gem -- the pending weight is dropped:
-    /// that path has no competing NEE sample left to weigh itself against, so it
-    /// counts at full weight.
+    /// Carries the phase density and initial interior direction only when the corresponding
+    /// light probe can represent the complete escape path. Polished transmissions preserve
+    /// the pair through cavity exits and re-entries. Any new direction draw ends that carry.
     ScatteredAndSurvived(Option<(f32, Vec3)>),
     /// A scatter event fired and Russian roulette terminated the path. Caller should
     /// `break` the bounce loop.
     ScatteredAndTerminated,
+}
+
+/// What a scatter step reads and does not change: the fixed-for-the-trace contexts (`ctx`,
+/// `cache`, `nee`), this bounce's own state (`hit_t`, `rng_seed`, `bounce`, `is_extraordinary`)
+/// and the inputs of the NEE contribution. `lambdas` and the family-integration inputs
+/// (`enable_exit_splitting`, this moment's `compat` snapshot) are threaded through rather than
+/// bundled into `nee`, since they vary in a way [`NeeContext`] (fixed for the whole trace)
+/// deliberately does not; `facet_finishes` (the per-facet surface finish) is threaded the same
+/// way so the GPU Tier 2 harness's `NeeContext` literals stay independent of it.
+#[derive(Clone, Copy)]
+pub(in super::super) struct ScatterStep<'a> {
+    pub(in super::super) ctx: &'a RayMaterialContext<'a>,
+    pub(in super::super) cache: &'a RayWavelengthCache,
+    pub(in super::super) material: &'a GemMaterial,
+    /// The eigenmode this path was assigned to at its most recent air->crystal entry.
+    pub(in super::super) is_extraordinary: bool,
+    /// The hero mode the path already solved for its wave normal and `is_extraordinary`, if
+    /// any; the segment's absorption reads it instead of solving it again.
+    pub(in super::super) solved: Option<&'a SolvedHeroMode>,
+    /// The distance to the facet just hit.
+    pub(in super::super) hit_t: f32,
+    pub(in super::super) rng_seed: u32,
+    pub(in super::super) bounce: u32,
+    pub(in super::super) nee: NeeContext<'a>,
+    /// Wavelengths for scattering, refraction and illumination.
+    pub(in super::super) lambdas: &'a [f32; NUM_CHANNELS],
+    /// Wavelengths of the camera sample, used only for the XYZ response.
+    pub(in super::super) camera_lambdas: &'a [f32; NUM_CHANNELS],
+    /// Sampling rate of the competing wavelength-shift clock per unit absorption length.
+    pub(in super::super) fluorescence_sampling_rate: f32,
+    pub(in super::super) enable_exit_splitting: bool,
+    pub(in super::super) compat: [u8; NUM_CHANNELS],
+    pub(in super::super) facet_finishes: &'a [FacetFinish],
+    pub(in super::super) facet_surfaces: &'a [FacetSurface],
+    pub(in super::super) planes: &'a [GpuFacetPlane],
+    pub(in super::super) remaining_bounces: u32,
+    pub(in super::super) direction_match: DirectionMatch,
+    #[cfg(test)]
+    pub(in super::super) roulette_override: Option<f32>,
+}
+
+impl ScatterStep<'_> {
+    pub(super) fn scatter_survives(
+        &self,
+        stokes: &mut [StokesVector; NUM_CHANNELS],
+        split_radiance: &mut [f32; NUM_CHANNELS],
+    ) -> bool {
+        if self.bounce <= 4 {
+            return true;
+        }
+        #[cfg(test)]
+        if let Some(draw) = self.roulette_override {
+            return super::super::transport::apply_russian_roulette_draw(
+                draw,
+                stokes,
+                split_radiance,
+            );
+        }
+        super::super::transport::apply_russian_roulette(
+            self.bounce,
+            self.rng_seed,
+            stokes,
+            split_radiance,
+        )
+    }
+
+    /// A scatter at distance s is observed only when the independent wavelength-shift
+    /// clock survives to s. Its probability is `exp(-rate * scaled_s)`, so the inverse
+    /// multiplies the event before either the direct deposit or continuation roulette.
+    /// The clock is common to the camera's replicated single-wavelength channels, so
+    /// the factor cancels in their relative path densities.
+    pub(super) fn compensate_scatter_survival(
+        &self,
+        t_model: f32,
+        stokes: &mut [StokesVector; NUM_CHANNELS],
+    ) {
+        if self.fluorescence_sampling_rate > 0.0 {
+            let t_scaled = t_model * self.material.absorption_path_scale;
+            let inverse_probability = (self.fluorescence_sampling_rate * t_scaled).exp();
+            for s in stokes {
+                *s = s.scale(inverse_probability);
+            }
+        }
+    }
+}
+
+/// The per-ray state a scatter step can mutate. `nee_xyz` is the XYZ output's NEE accumulator
+/// (`trace_spectral_ray_inner`'s): the deposit is integrated to XYZ with the event's own
+/// `path_pdf`/`compat`, not the final ones of the whole path.
+pub(in super::super) struct ScatterRayState<'s> {
+    pub(in super::super) current_ray: &'s mut Ray,
+    pub(in super::super) current_k: &'s mut Vec3,
+    pub(in super::super) stokes: &'s mut [StokesVector; NUM_CHANNELS],
+    pub(in super::super) path_pdf: &'s mut [f32; NUM_CHANNELS],
+    pub(in super::super) split_radiance: &'s mut [f32; NUM_CHANNELS],
+    pub(in super::super) nee_xyz: &'s mut Vec3,
+}
+
+/// The direct light sample from a Henyey-Greenstein scattering point, MIS-weighted against the
+/// phase-sampled continuation, integrated to XYZ. A no-op (no RNG draw, a zero deposit)
+/// whenever `!nee.enabled`.
+///
+/// # NEE spectral weighting
+///
+/// The deposit is a self-contained direct-lighting sample, so it is combined into XYZ with
+/// `path_pdf`/`compat` as they stand now (this event's own technique densities), not the final
+/// values after the rest of the path. The caller adds it to `nee_xyz` unconditionally: Russian
+/// roulette rescales `stokes`/`split_radiance` only, never `nee_xyz`.
+///
+/// `alphas` belongs to the segment that led HERE (evaluated at the direction the ray arrived
+/// along), which is not the direction the shadow ray travels: an anisotropic material's
+/// assigned-mode coefficients are re-evaluated at the shadow direction inside, exactly as the
+/// next loop iteration re-evaluates them at the new direction for the phase-sampled
+/// continuation (see `ShadowAlphas`). An isotropic material's coefficients do not depend on
+/// direction, so its array is reused as it is and such a trace stays bit-identical.
+fn hg_scatter_nee_xyz(
+    step: &ScatterStep<'_>,
+    nee: &NeeContext<'_>,
+    alphas: &[f32; NUM_CHANNELS],
+    (scatter_point, old_dir): (Vec3, Vec3),
+    stokes: &[StokesVector; NUM_CHANNELS],
+    path_pdf: &[f32; NUM_CHANNELS],
+) -> Vec3 {
+    let ScatterStep {
+        ctx: mat_ctx,
+        cache,
+        material,
+        is_extraordinary,
+        rng_seed,
+        bounce,
+        lambdas,
+        camera_lambdas,
+        enable_exit_splitting,
+        compat,
+        facet_finishes,
+        ..
+    } = *step;
+    let mut nee_deposit = [0.0f32; NUM_CHANNELS];
+    let mut nee_path_pdf = *path_pdf;
+    let shadow_alphas = if mat_ctx.is_anisotropic {
+        ShadowAlphas::AssignedMode {
+            ctx: mat_ctx,
+            cache,
+            is_extraordinary,
+        }
+    } else {
+        ShadowAlphas::Fixed(alphas)
+    };
+    nee_contribution_hg_bounded(
+        &NeeScatterPoint {
+            nee: *nee,
+            n_inside_hero: cache.n_o_ch[mat_ctx.hero_idx],
+            scatter_point,
+            scatter_dir_in: old_dir,
+            rng_seed,
+            bounce,
+            shadow_alphas,
+            facet_finishes,
+        },
+        lambdas,
+        clamped_asymmetry(material.scattering_g),
+        stokes,
+        ShadowDeposit {
+            radiance: &mut nee_deposit,
+            path_pdf: Some(&mut nee_path_pdf),
+        },
+        (
+            clamped_sigma_s(material.scattering_sigma_s),
+            material.absorption_path_scale,
+        ),
+        step.shadow_policy(),
+    );
+    if enable_exit_splitting {
+        integrate_channels_to_xyz_families(
+            &nee_deposit,
+            camera_lambdas,
+            &nee_path_pdf,
+            mat_ctx.hero_idx,
+            compat,
+        )
+    } else {
+        integrate_channels_to_xyz(
+            &nee_deposit,
+            camera_lambdas,
+            &nee_path_pdf,
+            mat_ctx.hero_idx,
+        )
+    }
 }
 
 /// Attempts a Henyey-Greenstein scattering event on the segment from `current_ray`'s
@@ -434,52 +606,33 @@ pub(in super::super) enum ScatterStepOutcome {
 /// distinction left to carry past it.
 ///
 /// `is_extraordinary` names which eigenmode this path was assigned to at its most recent
-/// air->crystal entry -- see [`channel_absorption_alphas_assigned`]'s doc comment. Does
+/// air->crystal entry -- see [`channel_absorption_alphas_solved`]'s doc comment. Does
 /// not need `prev_plane_normal`: the assigned-mode absorption this calls reads no
 /// Stokes-frame azimuth at all.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bundles the fixed-for-the-trace contexts (mat_ctx, cache, nee), this \
-              bounce's own state, the RNG stream identity, and the per-ray state a \
-              scatter event can mutate -- the same shape dispatch_bounce's reason \
-              explains in transport.rs; `lambdas`/`nee_xyz` are the HDR-map NEE \
-              contribution's inputs/output, threaded through rather than bundled \
-              into `nee` since they vary in a way `NeeContext` (fixed for the whole \
-              trace) deliberately does not; `enable_exit_splitting`/`compat` are this \
-              moment's own family-integration inputs (see `nee_xyz`'s own doc comment); \
-              `facet_finishes` (the per-facet surface finish) is threaded the same way \
-              rather than added to `NeeContext` so the GPU Tier 2 harness's \
-              `NeeContext` literals stay independent of it"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scatter step: sample, weight, split and NEE in sequence"
-)]
 pub(in super::super) fn try_scatter_step(
-    mat_ctx: &RayMaterialContext,
-    cache: &RayWavelengthCache,
-    material: &GemMaterial,
-    is_extraordinary: bool,
-    current_ray: &mut Ray,
-    current_k: &mut Vec3,
-    hit_t: f32,
-    rng_seed: u32,
-    bounce: u32,
-    stokes: &mut [StokesVector; NUM_CHANNELS],
-    path_pdf: &mut [f32; NUM_CHANNELS],
-    split_radiance: &mut [f32; NUM_CHANNELS],
-    nee: NeeContext<'_>,
-    lambdas: &[f32; NUM_CHANNELS],
-    // The XYZ output's NEE accumulator (`trace_spectral_ray_inner`'s `nee_xyz`). The
-    // deposit is integrated to XYZ here with this event's own `path_pdf`/`compat`, not the
-    // final ones of the whole path; see the "NEE spectral weighting" note below.
-    nee_xyz: &mut Vec3,
-    // `trace_spectral_ray_inner`'s own `enable_exit_splitting` parameter and this
-    // moment's `exit_split_ctx.compat` snapshot -- see `nee_xyz`'s doc comment above.
-    enable_exit_splitting: bool,
-    compat: [u8; NUM_CHANNELS],
-    facet_finishes: &[FacetFinish],
+    step: &ScatterStep<'_>,
+    state: ScatterRayState<'_>,
 ) -> ScatterStepOutcome {
+    let ScatterStep {
+        ctx: mat_ctx,
+        cache,
+        material,
+        is_extraordinary,
+        solved,
+        hit_t,
+        rng_seed,
+        bounce,
+        nee,
+        ..
+    } = *step;
+    let ScatterRayState {
+        current_ray,
+        current_k,
+        stokes,
+        path_pdf,
+        split_radiance,
+        nee_xyz,
+    } = state;
     if !material.scatters() {
         return ScatterStepOutcome::NotApplicable;
     }
@@ -487,41 +640,32 @@ pub(in super::super) fn try_scatter_step(
     if let Some(set) = material.oriented_inclusions() {
         return super::oriented::try_scatter_step_oriented(
             set,
-            mat_ctx,
-            cache,
-            material,
-            is_extraordinary,
-            current_ray,
-            current_k,
-            hit_t,
-            rng_seed,
-            bounce,
-            stokes,
-            path_pdf,
-            split_radiance,
-            nee,
-            lambdas,
-            nee_xyz,
-            enable_exit_splitting,
-            compat,
-            facet_finishes,
+            step,
+            ScatterRayState {
+                current_ray,
+                current_k,
+                stokes,
+                path_pdf,
+                split_radiance,
+                nee_xyz,
+            },
         );
     }
-    let alphas = channel_absorption_alphas_assigned(mat_ctx, cache, *current_k, is_extraordinary);
+    let alphas =
+        channel_absorption_alphas_solved(mat_ctx, cache, *current_k, is_extraordinary, solved);
     // A zoned medium: the position-dependent estimator, and no scattering-point NEE (the shadow
     // ray's transmittance would need its own zone lengths); with `nee.enabled` false the
     // phase-sampled continuation keeps full weight, exactly as for an analytic sun.
-    let zoned_alphas = cache
-        .zoned
-        .as_ref()
-        .map(|zoned| zoned.zone_alphas(mat_ctx, cache, *current_k, is_extraordinary));
+    let zoned_alphas = cache.zoned.as_ref().map(|zoned| {
+        zoned.zone_alphas_solved(mat_ctx, cache, *current_k, is_extraordinary, solved)
+    });
     let nee = if zoned_alphas.is_some() {
         NeeContext {
             enabled: false,
             ..nee
         }
     } else {
-        nee
+        step.with_shadow_policy(nee)
     };
     let scatter = scatter_or_survive(
         cache.zoned.as_ref().zip(zoned_alphas.as_ref()),
@@ -542,62 +686,16 @@ pub(in super::super) fn try_scatter_step(
     };
     let old_dir = current_ray.dir;
     let scatter_point = current_ray.origin + t_free * old_dir;
+    step.compensate_scatter_survival(t_free, stokes);
 
-    // Direct light sample from the scattering point, MIS-weighted against
-    // the phase-sampled continuation below. A no-op (no RNG draw, no accumulator touch)
-    // whenever `!nee.enabled`.
-    //
-    // # NEE spectral weighting
-    //
-    // This deposit is a self-contained direct-lighting sample, so it is combined into XYZ
-    // with `path_pdf`/`compat` as they stand now (this event's own technique densities),
-    // not the final values after the rest of the path. It is added to `nee_xyz`
-    // unconditionally: Russian roulette rescales `stokes`/`split_radiance` only, never
-    // `nee_xyz`.
-    let mut nee_deposit = [0.0f32; NUM_CHANNELS];
-    // The shadow ray's own extinction. `alphas` above belongs to the segment that led
-    // HERE (evaluated at `*current_k`, the direction the ray arrived along), which is not
-    // the direction the shadow ray travels: an anisotropic material's assigned-mode
-    // coefficients are re-evaluated at the shadow direction inside, exactly as the next
-    // loop iteration re-evaluates them at `new_dir` for the phase-sampled continuation
-    // (see `ShadowAlphas`). An isotropic material's coefficients do not depend on
-    // direction, so its array is reused as it is and such a trace stays bit-identical.
-    let shadow_alphas = if mat_ctx.is_anisotropic {
-        ShadowAlphas::AssignedMode {
-            ctx: mat_ctx,
-            cache,
-            is_extraordinary,
-        }
-    } else {
-        ShadowAlphas::Fixed(&alphas)
-    };
-    nee_contribution_hg_scatter(
-        nee,
-        lambdas,
-        cache.n_o_ch[mat_ctx.hero_idx],
-        scatter_point,
-        old_dir,
-        clamped_asymmetry(material.scattering_g),
-        rng_seed,
-        bounce,
+    *nee_xyz += hg_scatter_nee_xyz(
+        step,
+        &nee,
+        &alphas,
+        (scatter_point, old_dir),
         stokes,
-        &mut nee_deposit,
-        shadow_alphas,
-        clamped_sigma_s(material.scattering_sigma_s),
-        material.absorption_path_scale,
-        facet_finishes,
+        path_pdf,
     );
-    *nee_xyz += if enable_exit_splitting {
-        integrate_channels_to_xyz_families(
-            &nee_deposit,
-            lambdas,
-            path_pdf,
-            mat_ctx.hero_idx,
-            compat,
-        )
-    } else {
-        integrate_channels_to_xyz(&nee_deposit, lambdas, path_pdf, mat_ctx.hero_idx)
-    };
 
     current_ray.origin = scatter_point;
     current_ray.dir = new_dir;
@@ -610,19 +708,18 @@ pub(in super::super) fn try_scatter_step(
     // `balance_heuristic`, so a density of 0 must be carried as `None`, as
     // `oriented::mis_phase_carry` does). The Henyey-Greenstein density is positive for
     // every `|g| < 1`.
-    let phase_pdf_for_mis =
-        (nee.enabled && matches!(nee.environment, EnvironmentSource::HdrMap { .. })).then(|| {
-            (
-                henyey_greenstein_phase(
-                    new_dir.dot(old_dir),
-                    clamped_asymmetry(material.scattering_g),
-                ),
-                new_dir,
-            )
-        });
+    let phase_pdf_for_mis = step.phase_path_is_shared(&nee, *current_ray).then(|| {
+        (
+            henyey_greenstein_phase(
+                new_dir.dot(old_dir),
+                clamped_asymmetry(material.scattering_g),
+            ),
+            new_dir,
+        )
+    });
     // `split_radiance` rides along on this same survival rescale, exactly like the
     // bounce loop's own trailing Russian-roulette call -- see `apply_russian_roulette`.
-    if bounce > 4 && !apply_russian_roulette(bounce, rng_seed, stokes, split_radiance) {
+    if !step.scatter_survives(stokes, split_radiance) {
         return ScatterStepOutcome::ScatteredAndTerminated;
     }
     ScatterStepOutcome::ScatteredAndSurvived(phase_pdf_for_mis)
@@ -669,7 +766,7 @@ pub(crate) fn henyey_greenstein_phase(cos_theta: f32, g: f32) -> f32 {
 /// 2*g*u1))^2) / (2*g)`, with the isotropic special case `mu = 1 - 2*u1` near `g == 0`
 /// (the general formula divides by `g` twice and is unstable there). `phi` is uniform
 /// (no azimuthal dependence); the direction reuses [`frosted_orthonormal_basis`], the
-/// same basis [`cosine_weighted_hemisphere`](super::cosine_weighted_hemisphere) uses,
+/// same basis `cosine_weighted_hemisphere` (the frosted reference) uses,
 /// for a line-for-line WGSL translation.
 ///
 /// Because this samples exactly [`henyey_greenstein_phase`]'s own distribution,

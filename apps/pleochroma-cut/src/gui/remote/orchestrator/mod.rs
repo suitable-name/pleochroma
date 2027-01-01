@@ -8,7 +8,7 @@
 //!
 //! `poll_tick` (in [`tick`]) is also the one place that decides "is the camera
 //! currently moving" for `bridge::render_thread::local_preview`. It writes
-//! `RenderContext::camera_moving` from this same `HandoffMachine` state every tick, so both
+//! `RenderContext::holds.camera_moving` from this same `HandoffMachine` state every tick, so both
 //! features share one definition of "settled".
 //!
 //! Every tick also checks whether the live remote lane may transmit
@@ -17,12 +17,16 @@
 //! (`tick::poll::suspend_live_remote`), independently of the settle and redispatch
 //! decisions. See [`tick`] for the suspend and resume mechanics.
 //!
-//! Submodules: [`generation`] runs the two background passes, [`compositing`] turns a remote
+//! Submodules: [`generation`] runs the guide prepass and holds the pending passes,
+//! [`denoise_worker`] runs the denoise passes, one at a time, [`compositing`] turns a remote
 //! accumulator's sum into a denoised image, and [`tick`] holds the state and the timer tick
-//! that drives both. `tick` depends on `generation`, which depends on `compositing`.
+//! that drives them.
 
 mod compositing;
+mod denoise_worker;
 mod generation;
 mod tick;
 
+#[cfg(feature = "ui-harness")]
+pub use tick::probe_live_dispatch;
 pub use tick::{RemoteOrchestratorHandle, setup_remote_rendering};

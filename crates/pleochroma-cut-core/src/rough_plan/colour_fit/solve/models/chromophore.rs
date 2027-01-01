@@ -247,7 +247,8 @@ fn radical_inverse(mut n: u64, base: u64) -> f64 {
     let (mut factor, mut result) = (1.0, 0.0);
     while n > 0 {
         factor /= base as f64;
-        result += factor * (n % base) as f64;
+        let digit_term = factor * (n % base) as f64;
+        result += digit_term;
         n /= base;
     }
     result
@@ -301,7 +302,8 @@ impl FitModel for ChromophoreModel {
         let mut zone = Vec::with_capacity(self.elements.len());
         for i in 0..self.elements.len() {
             let u = radical_inverse(index as u64 + 1, HALTON_BASES[i % HALTON_BASES.len()]);
-            zone.push(lo[i] + u * (hi[i] - lo[i]));
+            let advance = u * (hi[i] - lo[i]);
+            zone.push(lo[i] + advance);
         }
         (0..self.zones).flat_map(|_| zone.clone()).collect()
     }

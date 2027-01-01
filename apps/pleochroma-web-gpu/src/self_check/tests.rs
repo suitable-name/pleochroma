@@ -3,17 +3,20 @@ use super::*;
 const SIDE: u32 = 16;
 const STRIDE: usize = 16;
 
+/// A pixel position of the test picture as a float.
+fn coordinate(position: u32) -> f32 {
+    f32::from(u16::try_from(position).expect("the picture is small"))
+}
+
 /// A frame with a bright, off-centre, colored blob on a dim background: asymmetric, so a
 /// mirrored copy is a different picture.
 fn blob() -> Vec<[f32; 3]> {
     let mut frame = Vec::new();
     for y in 0..SIDE {
         for x in 0..SIDE {
-            let dx = f64::from(x) - 4.0;
-            let dy = f64::from(y) - 5.0;
-            let glow = (-dx.mul_add(dx, dy * dy) / 18.0).exp();
-            #[expect(clippy::cast_possible_truncation, reason = "a test picture")]
-            let level = glow as f32;
+            let dx = coordinate(x) - 4.0;
+            let dy = coordinate(y) - 5.0;
+            let level = (-dx.mul_add(dx, dy * dy) / 18.0).exp();
             frame.push([
                 level.mul_add(2.0, 0.2),
                 level.mul_add(1.0, 0.2),
@@ -31,7 +34,6 @@ fn noisy(frame: &[[f32; 3]], spread: f32) -> Vec<[f32; 3]> {
         .iter()
         .map(|pixel| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            #[expect(clippy::cast_precision_loss, reason = "a test noise source")]
             let unit = (state >> 8) as f32 / 16_777_216.0;
             let factor = unit.mul_add(2.0, -1.0).mul_add(spread, 1.0);
             [pixel[0] * factor, pixel[1] * factor, pixel[2] * factor]

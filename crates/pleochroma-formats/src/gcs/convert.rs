@@ -1,12 +1,13 @@
 //! [`gcs_to_asc_schedule`]: a parsed `.gcs` design as `.asc` cutting instructions.
 
-use super::{design::GcsDesign, tier::GcsTier};
+use super::{design::GcsDesign, metadata::GcsInfo, tier::GcsTier};
 use crate::{
     asc::{
         AscLineEnding, AscParseError, AscSchedule, AscTier, DEFAULT_GEAR_TEETH,
         DEFAULT_REFRACTIVE_INDEX, DEFAULT_SYMMETRY_ORDER, one_line,
     },
     gem::snap_index,
+    limits::{MAX_MAGNITUDE, in_range},
     native::design::RiRangeChoice,
 };
 
@@ -37,7 +38,14 @@ fn checked_gear(gear: u32, warnings: &mut Vec<String>) -> u32 {
 /// [`DEFAULT_REFRACTIVE_INDEX`] with a line pushed onto `warnings`.
 fn checked_refractive_index(design: &GcsDesign, warnings: &mut Vec<String>) -> f64 {
     match design.render.as_ref().map(|r| r.refractive_index) {
-        Some(ri) if ri.is_finite() && ri > 1.0 => ri,
+        Some(ri) if in_range(ri) && ri > 1.0 => ri,
+        Some(ri) if ri > MAX_MAGNITUDE => {
+            warnings.push(format!(
+                "the .gcs file states a refractive index of {ri:e}, beyond 1e6; \
+                 {DEFAULT_REFRACTIVE_INDEX} assumed"
+            ));
+            DEFAULT_REFRACTIVE_INDEX
+        }
         Some(ri) if ri.is_finite() && ri > 0.0 => {
             warnings.push(format!(
                 "the .gcs file states a refractive index of {ri}, not above 1; \
@@ -51,6 +59,36 @@ fn checked_refractive_index(design: &GcsDesign, warnings: &mut Vec<String>) -> f
             ));
             DEFAULT_REFRACTIVE_INDEX
         }
+    }
+}
+
+/// Names the `<info>` attributes that do not reach the converted design: an `ri_min` or
+/// `ri_max` beyond the magnitude bound, and those `.asc` has no home for.
+fn warn_unused_info(info: &GcsInfo, warnings: &mut Vec<String>) {
+    for (name, value) in [("ri_min", &info.ri_min), ("ri_max", &info.ri_max)] {
+        let beyond = value
+            .as_deref()
+            .and_then(|text| text.trim().parse::<f64>().ok())
+            .is_some_and(|value| value > MAX_MAGNITUDE);
+        if beyond {
+            warnings.push(format!(
+                "the .gcs <info> {name} is beyond 1e6 and is not used"
+            ));
+        }
+    }
+    let dropped: Vec<&str> = [
+        ("shape", &info.shape),
+        ("size_min", &info.size_min),
+        ("size_max", &info.size_max),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.as_ref().map(|_| name))
+    .collect();
+    if !dropped.is_empty() {
+        warnings.push(format!(
+            "the .gcs <info> attribute(s) {} are not carried into .asc",
+            dropped.join(", ")
+        ));
     }
 }
 
@@ -71,12 +109,13 @@ fn convert_tier(tier: &GcsTier, gear: u32) -> AscTier {
     }
 }
 
-/// A positive, finite refractive index read from an `<info>` attribute's text.
+/// A positive refractive index within the magnitude bound, read from an `<info>`
+/// attribute's text.
 fn info_index(text: &str) -> Option<f64> {
     text.trim()
         .parse::<f64>()
         .ok()
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| in_range(*value) && *value > 0.0)
 }
 
 /// The refractive-index range the `<info>` element states, as the designer's own statement.
@@ -113,7 +152,7 @@ pub fn gcs_ri_range_choice(design: &GcsDesign) -> RiRangeChoice {
 /// `indices` from [`super::GcsFacet::index`] rounded like `.gem` indices, `name`,
 /// and `notes` = the instructions on one line.
 ///
-/// `gear_teeth` = the index gear (never negative), `gear_reference_angle` = 0,
+/// `gear_teeth` = the index gear (never negative), `gear_index_offset` = 0,
 /// `symmetry_order`/`mirror` from the `<index>` UI state (symmetry as is, mirror
 /// `true` when the mirror offset is non-zero; both are UI state, see
 /// [`super::GcsIndex`]: the `y` line is a best guess from that state and may not match the
@@ -184,7 +223,7 @@ pub fn gcs_to_asc_schedule(design: &GcsDesign) -> AscSchedule {
     for (k, tier) in tiers.iter_mut().enumerate() {
         for field in tier.replace_non_finite(f64::from(gear)) {
             warnings.push(format!(
-                "tier #{k} ({}): the {field} is not finite; 0 assumed",
+                "tier #{k} ({}): the {field} is not finite or beyond 1e6; 0 assumed",
                 tier.name
             ));
         }
@@ -197,31 +236,18 @@ pub fn gcs_to_asc_schedule(design: &GcsDesign) -> AscSchedule {
         }
     }
     if let Some(info) = design.info.as_ref() {
-        let dropped: Vec<&str> = [
-            ("shape", &info.shape),
-            ("size_min", &info.size_min),
-            ("size_max", &info.size_max),
-        ]
-        .into_iter()
-        .filter_map(|(name, value)| value.as_ref().map(|_| name))
-        .collect();
-        if !dropped.is_empty() {
-            warnings.push(format!(
-                "the .gcs <info> attribute(s) {} are not carried into .asc",
-                dropped.join(", ")
-            ));
-        }
+        warn_unused_info(info, &mut warnings);
     }
     if tiers.is_empty() {
         warnings.push(
-            "the .gcs file has no tiers; the schedule has none, so it cannot be read back"
+            "the .gcs file has no tiers, so the design cannot be read back"
                 .to_string(),
         );
     }
     AscSchedule {
         gemcad_version: "5.0".to_string(),
         gear_teeth: i32::try_from(gear).unwrap_or(i32::MAX),
-        gear_reference_angle: 0.0,
+        gear_index_offset: 0.0,
         symmetry_order,
         mirror: design.index.mirror != 0,
         refractive_index,

@@ -8,59 +8,40 @@
 //!
 //! One transaction ([`Database::save_material_pattern_with_zoning`]): the material row (its
 //! band column is the BASE zone's band rows, so a build that knows no zones shows the base color),
-//! the `material_pattern` row, and the `material_zoning` row (the resolved zones, deleted for a
-//! pattern without shaped zones). The zone geometry is stored as the pattern holds it: unit-wide
+//! the `material_pattern` row, and the `material_zoning` row (the resolved zones; it is deleted
+//! only for a pattern with neither shaped zones nor a Two- or Three-Color base, because the base
+//! zone's directional colors live in that row). The zone geometry is stored as the pattern holds it: unit-wide
 //! when the pattern is relative to the stone, millimeters otherwise.
 //!
 //! # Function index
 //!
 //! | area | functions |
 //! |---|---|
-//! | material pattern | [`save_pattern`], [`load_pattern`], [`remove_pattern`], [`copy_pattern`] |
-//! | material dialog | [`write_back_pattern_base`] |
-//! | presets | [`save_preset`], [`load_presets`], [`delete_preset`] |
+//! | material pattern | `save_pattern` (tests), [`load_pattern`], `remove_pattern` (tests) |
+//! | presets | [`save_preset`], [`replace_preset`], [`preset_lists`], [`delete_preset`], [`delete_and_reload`] |
 
-use anyhow::{Context, Result, bail};
-use pleochroma_cut_core::{
-    material::{
-        absorption_bands_to_json,
-        pattern::{
-            ColorPattern, ColorRef, ColorSlot, PatternColor, PatternError, ZoneColor,
-            bands_from_rows, decode_pattern, encode_pattern, rows_from_bands,
-        },
-    },
-    rough_plan::zoned_plan::{ZONING_FORMAT_VERSION, encode_zoned, resolve_relative},
+use anyhow::{Context, Result, anyhow, bail};
+use pleochroma::optics::materials::{GemMaterial, variants::TensorRank};
+use pleochroma_cut_core::material::pattern::{
+    ColorPattern, PATTERN_FORMAT_VERSION, PatternCodecError, decode_pattern, encode_pattern,
+    zone_rank_fit,
 };
+use pleochroma_editor::color_pattern::{
+    form::rank_text,
+    presets::{PresetState, newer_preset_sentence},
+    records::{PatternRows, pattern_rows},
+};
+#[cfg(test)]
+use pleochroma_vault::db::sqlite::CustomMaterialParams;
 use pleochroma_vault::{
-    db::sqlite::{CustomMaterialParams, Database},
+    db::sqlite::Database,
     model::zoning::{ColorPatternPresetRow, MaterialPatternRow, MaterialZoningRow},
 };
 use tracing::warn;
 
-/// The band rows of the pattern's base zone, as the material row stores them: the Single color,
-/// or the Along (Alpha) color of a Two- or Three-Color base, or the `o_ray` set of a variant base.
-/// Rows the material model cannot use are dropped (a stored column holding one would be ignored as
-/// a whole).
-fn base_rows(pattern: &ColorPattern) -> Vec<[f32; 3]> {
-    let color = match &pattern.base.color {
-        PatternColor::Single(color) => color,
-        PatternColor::Dichroic { along, .. } => along,
-        PatternColor::Trichroic { alpha, .. } => alpha,
-        PatternColor::Variant { absorption, .. } => {
-            let bands: Vec<_> = absorption
-                .o_ray
-                .iter()
-                .map(pleochroma::optics::materials::variants::VariantBandRow::to_band)
-                .collect();
-            return rows_from_bands(&bands);
-        }
-    };
-    rows_from_bands(&bands_from_rows(&color.bands))
-}
-
 /// Stores `pattern` as the pattern of the saved custom material `material_name`.
 ///
-/// The material row is rebuilt from its CURRENT row (like `adopt_stone`) with the base zone's band
+/// The material row is rebuilt from its CURRENT row (like `stage_adoption`) with the base zone's band
 /// rows; a color recipe or legacy triple would take precedence over those bands, so both are
 /// cleared. `stone_width_mm` is the width a relative pattern must resolve at (not positive: not
 /// checked).
@@ -70,54 +51,22 @@ fn base_rows(pattern: &ColorPattern) -> Vec<[f32; 3]> {
 /// A color is not solved yet, the pattern cannot become zones, the material is not saved in the
 /// vault, a relative pattern does not resolve at `stone_width_mm`, or the vault write fails (the
 /// transaction is then rolled back and nothing changed).
+#[cfg(test)]
 pub fn save_pattern(
     db: &Database,
     material_name: &str,
     pattern: &ColorPattern,
     stone_width_mm: f64,
 ) -> Result<()> {
-    if let Some(at) = pattern.unsolved_colors().first() {
-        return Err(PatternError::NeedsColor {
-            zone: pattern
-                .zone(at.zone)
-                .map_or_default(|zone| zone.name.clone()),
-        }
-        .into());
-    }
-    let zoned = pattern.to_zoned()?;
     let Some(row) = db.get_custom_material(material_name)? else {
         bail!("Save the material '{material_name}' before giving it a color pattern");
     };
     let name = row.name.as_str();
-
-    let zoning_row = match &zoned {
-        Some(zoned) => {
-            if pattern.relative_to_stone
-                && stone_width_mm.is_finite()
-                && stone_width_mm > 0.0
-                && resolve_relative(zoned, stone_width_mm).is_none()
-            {
-                bail!(
-                    "The pattern zones of '{name}' cannot be scaled to a stone width of {stone_width_mm} mm"
-                );
-            }
-            Some(MaterialZoningRow {
-                material_name: name.to_string(),
-                zoned_json: encode_zoned(zoned)
-                    .with_context(|| format!("The color zones of '{name}' could not be saved"))?,
-                relative_to_stone: pattern.relative_to_stone,
-                version: ZONING_FORMAT_VERSION,
-            })
-        }
-        None => None,
-    };
-    let pattern_row = MaterialPatternRow {
-        material_name: name.to_string(),
-        pattern_json: encode_pattern(pattern)
-            .with_context(|| format!("The color pattern of '{name}' could not be saved"))?,
-        version: pattern.format_version(),
-    };
-    let bands_json = absorption_bands_to_json(&base_rows(pattern));
+    let PatternRecords {
+        pattern: pattern_row,
+        zoning: zoning_row,
+        bands_json,
+    } = pattern_records(name, pattern, stone_width_mm)?;
     db.save_material_pattern_with_zoning(
         &CustomMaterialParams {
             name,
@@ -146,6 +95,69 @@ pub fn save_pattern(
     .with_context(|| format!("The color pattern of '{name}' could not be saved"))
 }
 
+/// Refuses a pattern whose colors the host material cannot show: a cubic host with a
+/// dichroic or trichroic base, a uniaxial host with three colors, a variant that fails the
+/// host's rules. Nothing is written; the sentence names the host and the zone. `allowed` is the
+/// highest rank the host takes (`allowed_rank`).
+///
+/// # Errors
+///
+/// A zone color does not fit the host.
+pub fn ensure_host_accepts(
+    name: &str,
+    pattern: &ColorPattern,
+    host: &GemMaterial,
+    allowed: TensorRank,
+) -> Result<()> {
+    for zone in std::iter::once(&pattern.base).chain(&pattern.zones) {
+        if !zone_rank_fit(&zone.color, host, allowed).is_usable() {
+            bail!(
+                "The color of the zone '{}' does not fit the material '{}' ({}). The pattern of '{name}' was not saved.",
+                zone.name,
+                host.name,
+                rank_text(allowed),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct PatternRecords {
+    pub(super) pattern: MaterialPatternRow,
+    pub(super) zoning: Option<MaterialZoningRow>,
+    pub(super) bands_json: Option<String>,
+}
+
+/// The vault rows of the shared pattern-to-record conversion ([`pattern_rows`]).
+pub(super) fn pattern_records(
+    name: &str,
+    pattern: &ColorPattern,
+    stone_width_mm: f64,
+) -> Result<PatternRecords> {
+    let PatternRows {
+        pattern_json,
+        pattern_version,
+        zoning,
+        bands_json,
+    } = pattern_rows(name, pattern, stone_width_mm).map_err(|sentence| anyhow!(sentence))?;
+    Ok(PatternRecords {
+        pattern: MaterialPatternRow {
+            material_name: name.to_string(),
+            pattern_json,
+            version: pattern_version,
+        },
+        zoning: zoning.map(
+            |(zoned_json, relative_to_stone, version)| MaterialZoningRow {
+                material_name: name.to_string(),
+                zoned_json,
+                relative_to_stone,
+                version,
+            },
+        ),
+        bands_json,
+    })
+}
+
 /// The pattern stored for custom material `material_name`, or `None` when it has none.
 ///
 /// # Errors
@@ -166,82 +178,64 @@ pub fn load_pattern(db: &Database, material_name: &str) -> Result<Option<ColorPa
 /// # Errors
 ///
 /// The vault write fails.
+#[cfg(test)]
 pub fn remove_pattern(db: &Database, material_name: &str) -> Result<()> {
     db.delete_material_pattern_and_zoning(material_name)
 }
 
-/// Copies the pattern of `from` to `to` (a save under a new name), unless `to` has a pattern of
-/// its own or `from` has none. Returns whether a pattern was copied. The zones are copied by the
-/// material save itself.
-///
-/// # Errors
-///
-/// The vault read or write fails.
-pub fn copy_pattern(db: &Database, from: &str, to: &str) -> Result<bool> {
-    if from.eq_ignore_ascii_case(to) || db.load_material_pattern(to)?.is_some() {
-        return Ok(false);
-    }
-    let Some(row) = db.load_material_pattern(from)? else {
-        return Ok(false);
-    };
-    db.save_material_pattern(&MaterialPatternRow {
-        material_name: to.to_string(),
-        ..row
-    })?;
-    Ok(true)
-}
-
-/// Writes an edited body color into the stored pattern's base zone: the band rows `bands`, and
-/// `lch` (the sliders the dialog used) when it has them, else the old sliders stay.
-///
-/// Returns whether the stored pattern changed (`false`: no pattern, a Two-Color base, which is
-/// edited in the pattern editor only, or the same color).
-///
-/// # Errors
-///
-/// A band is not a number, the stored pattern cannot be read, or the vault write fails.
-pub fn write_back_pattern_base(
-    db: &Database,
-    name: &str,
-    bands: &[[f32; 3]],
-    lch: Option<[f64; 3]>,
-) -> Result<bool> {
-    let Some(mut pattern) = load_pattern(db, name)? else {
-        return Ok(false);
-    };
-    if bands.iter().any(|row| row.iter().any(|v| !v.is_finite())) {
-        bail!("The body color of '{name}' has a band that is not a number");
-    }
-    let base = ColorRef {
-        zone: 0,
-        slot: ColorSlot::Single,
-    };
-    let Some(current) = pattern.color(base) else {
-        return Ok(false);
-    };
-    let rows = rows_from_bands(&bands_from_rows(bands));
-    let lch = lch.unwrap_or(current.lch);
-    if current.is_solved() && current.bands == rows && current.lch == lch {
-        return Ok(false);
-    }
-    pattern.set_color(base, ZoneColor::solved(lch, rows));
-    db.save_material_pattern(&MaterialPatternRow {
-        material_name: name.to_string(),
-        pattern_json: encode_pattern(&pattern)
-            .with_context(|| format!("The color pattern of '{name}' could not be saved"))?,
-        version: pattern.format_version(),
-    })?;
-    Ok(true)
-}
-
 // ---- presets ---------------------------------------------------------------------------------
 
-/// Stores (replaces) the preset called `name` (trimmed; ASCII case is ignored).
+/// The stored preset a save under `name` would replace (trimmed; ASCII case is ignored), over
+/// every stored row: a row a newer build wrote, or a damaged one, counts too.
 ///
 /// # Errors
 ///
-/// The name is blank, the pattern cannot be stored, or the vault write fails.
+/// The vault read fails.
+pub fn preset_conflict(db: &Database, name: &str) -> Result<Option<ColorPatternPresetRow>> {
+    let name = name.trim();
+    Ok(db
+        .load_color_pattern_presets()?
+        .into_iter()
+        .find(|row| row.name.eq_ignore_ascii_case(name)))
+}
+
+/// Stores the new preset called `name` (trimmed). A name that is taken (ASCII case is ignored)
+/// is refused: [`replace_preset`] is the explicit replacement.
+///
+/// # Errors
+///
+/// The name is blank or taken, the pattern cannot be stored, or the vault write fails.
 pub fn save_preset(db: &Database, name: &str, pattern: &ColorPattern) -> Result<()> {
+    if let Some(taken) = preset_conflict(db, name)? {
+        bail!(
+            "A preset called '{}' exists already. Replace it explicitly.",
+            taken.name
+        );
+    }
+    store_preset(db, name, pattern)
+}
+
+/// Replaces the preset called `name` (trimmed; ASCII case is ignored) by `pattern`, or stores it
+/// when there is none. The stored row keeps its own spelling of the name. A stored row this
+/// build cannot read (a newer format, or damaged text) is never replaced.
+///
+/// # Errors
+///
+/// The name is blank, the stored preset cannot be read by this build, the pattern cannot be
+/// stored, or the vault write fails.
+pub fn replace_preset(db: &Database, name: &str, pattern: &ColorPattern) -> Result<()> {
+    if let Some(taken) = preset_conflict(db, name)?
+        && read_preset(&taken).is_err()
+    {
+        bail!(
+            "The preset '{}' was saved by a newer version or is damaged, so it is kept.",
+            taken.name
+        );
+    }
+    store_preset(db, name, pattern)
+}
+
+fn store_preset(db: &Database, name: &str, pattern: &ColorPattern) -> Result<()> {
     let name = name.trim();
     if name.is_empty() {
         bail!("Give the preset a name");
@@ -254,28 +248,74 @@ pub fn save_preset(db: &Database, name: &str, pattern: &ColorPattern) -> Result<
     })
 }
 
-/// Deletes the saved preset called `name`; returns whether there was one.
+/// The pattern of a stored preset, or why this build cannot use it. A version column above this
+/// build's format counts even when the text still decodes: a newer program may give known fields
+/// a new meaning.
+pub(super) fn read_preset(row: &ColorPatternPresetRow) -> Result<ColorPattern, PresetState> {
+    if row.version > PATTERN_FORMAT_VERSION {
+        return Err(PresetState::Newer);
+    }
+    decode_pattern(&row.pattern_json).map_err(|error| match error {
+        PatternCodecError::UnsupportedVersion(_) => PresetState::Newer,
+        _ => PresetState::Damaged,
+    })
+}
+
+/// Deletes the saved preset called `name` (the row stored under exactly that name, byte for
+/// byte); returns whether there was one. A row a newer Pleochroma wrote is refused; a damaged
+/// row is deleted, which is the only way to remove it.
 ///
 /// # Errors
 ///
-/// The vault write fails.
+/// The vault read or write fails, or the row was written by a newer Pleochroma.
 pub fn delete_preset(db: &Database, name: &str) -> Result<bool> {
-    Ok(db.delete_color_pattern_preset(name.trim())? > 0)
+    let Some(row) = db
+        .load_color_pattern_presets()?
+        .into_iter()
+        .find(|row| row.name == name)
+    else {
+        return Ok(false);
+    };
+    if matches!(read_preset(&row), Err(PresetState::Newer)) {
+        bail!("{}", newer_preset_sentence(&row.name));
+    }
+    Ok(db.delete_color_pattern_preset(&row.name)? > 0)
 }
 
-/// Every saved preset, by name. A preset that can no longer be read (a newer build wrote it, or
-/// its text is damaged) is skipped with a log line.
+/// The readable presets and the unreadable ones, each by name.
+pub type PresetLists = (Vec<(String, ColorPattern)>, Vec<(String, PresetState)>);
+
+/// Deletes the preset `name` (see [`delete_preset`]) and returns whether there was one, with the
+/// presets as they are now.
+///
+/// # Errors
+///
+/// The vault fails, or the row was written by a newer Pleochroma.
+pub fn delete_and_reload(db: &Database, name: &str) -> Result<(bool, PresetLists)> {
+    let deleted = delete_preset(db, name)?;
+    Ok((deleted, preset_lists(db)?))
+}
+
+/// The readable presets and the unreadable ones, each by name, from one pass over the rows. The
+/// gallery lists the unreadable ones too, so they can be reached.
 ///
 /// # Errors
 ///
 /// The vault read fails.
-pub fn load_presets(db: &Database) -> Result<Vec<(String, ColorPattern)>> {
-    let mut presets = Vec::new();
+pub fn preset_lists(db: &Database) -> Result<PresetLists> {
+    let mut readable = Vec::new();
+    let mut unreadable = Vec::new();
     for row in db.load_color_pattern_presets()? {
-        match decode_pattern(&row.pattern_json) {
-            Ok(pattern) => presets.push((row.name, pattern)),
-            Err(error) => warn!("Color pattern preset '{}' was skipped: {error}", row.name),
+        match read_preset(&row) {
+            Ok(pattern) => readable.push((row.name, pattern)),
+            Err(state) => {
+                warn!(
+                    "Color pattern preset '{}' cannot be used: {state:?}",
+                    row.name
+                );
+                unreadable.push((row.name, state));
+            }
         }
     }
-    Ok(presets)
+    Ok((readable, unreadable))
 }

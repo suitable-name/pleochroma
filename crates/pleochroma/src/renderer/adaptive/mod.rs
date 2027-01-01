@@ -85,6 +85,10 @@ pub struct AdaptiveSettings {
 /// Why an [`AdaptiveSettings`] value was rejected.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AdaptiveSettingsError {
+    /// A frame invariant failed.
+    Scene(crate::renderer::frame_scene::SceneError),
+    /// A dense tile list or convergence map cannot be allocated.
+    TileCapacity,
     /// `target_noise` is not finite or not in `0 < target_noise < 1` (relative) or
     /// `0 < target_noise` (absolute).
     TargetNoise(f32),
@@ -111,6 +115,8 @@ pub enum AdaptiveSettingsError {
 impl fmt::Display for AdaptiveSettingsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::Scene(error) => write!(f, "{error}"),
+            Self::TileCapacity => f.write_str("Unable to allocate the dense adaptive tile grid"),
             Self::TargetNoise(value) => write!(
                 f,
                 "target noise {value} is out of range (above 0, and below 1 for the relative metric)"
@@ -193,34 +199,63 @@ impl AdaptiveSettings {
 ///
 /// Tiles at the right and bottom edges may be partial; [`Self::tile_rect`] clips them to the
 /// frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LiveTiles {
     width: u32,
     height: u32,
     tile: u32,
     indices: Vec<u32>,
+    /// The real pixel list of these tiles, built once on first use and shared by every clone, also
+    /// one made before the build ([`Self::pixel_list_with`]). Derived from the fields above, so it
+    /// takes no part in equality.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pixels: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<[u32]>>>,
 }
+
+impl PartialEq for LiveTiles {
+    fn eq(&self, other: &Self) -> bool {
+        (self.width, self.height, self.tile, &self.indices)
+            == (other.width, other.height, other.tile, &other.indices)
+    }
+}
+
+impl Eq for LiveTiles {}
 
 impl LiveTiles {
     /// Every tile of a `width` x `height` frame, live.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dense tile grid cannot be allocated. Use [`Self::try_all`] for input sizes.
     #[must_use]
     pub fn all(width: u32, height: u32, tile: u32) -> Self {
-        let tile = tile.max(1);
-        let count = width.div_ceil(tile) * height.div_ceil(tile);
-        Self {
-            width,
-            height,
-            tile,
-            indices: (0..count).collect(),
-        }
+        Self::try_all(width, height, tile).expect("a dense adaptive tile grid")
+    }
+
+    /// Builds the dense live tile list after checking the frame and reserving its storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the dense grid is unrepresentable or cannot be reserved.
+    pub fn try_all(width: u32, height: u32, tile: u32) -> Result<Self, AdaptiveSettingsError> {
+        let mut frame = Self::from_indices(width, height, tile, Vec::new());
+        let count = frame.dense_tile_count()?;
+        frame
+            .indices
+            .try_reserve_exact(count)
+            .map_err(|_| AdaptiveSettingsError::TileCapacity)?;
+        frame
+            .indices
+            .extend(0..u32::try_from(count).map_err(|_| AdaptiveSettingsError::TileCapacity)?);
+        Ok(frame)
     }
 
     /// The given tiles, live; `indices` are sorted and deduplicated, out-of-frame ones dropped.
     #[must_use]
     pub fn from_indices(width: u32, height: u32, tile: u32, mut indices: Vec<u32>) -> Self {
         let tile = tile.max(1);
-        let count = width.div_ceil(tile) * height.div_ceil(tile);
-        indices.retain(|&index| index < count);
+        let count = u64::from(width.div_ceil(tile)) * u64::from(height.div_ceil(tile));
+        indices.retain(|&index| u64::from(index) < count);
         indices.sort_unstable();
         indices.dedup();
         Self {
@@ -228,7 +263,27 @@ impl LiveTiles {
             height,
             tile,
             indices,
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            pixels: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// The real pixel list of these tiles, made by `build` the first time and handed out again
+    /// (shared, not copied) for every later pass over the same tiles, whoever asks.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `build` returns; nothing is kept then.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub(crate) fn pixel_list_with<E>(
+        &self,
+        build: impl FnOnce(&Self) -> Result<Vec<u32>, E>,
+    ) -> Result<std::sync::Arc<[u32]>, E> {
+        if let Some(list) = self.pixels.get() {
+            return Ok(std::sync::Arc::clone(list));
+        }
+        let list: std::sync::Arc<[u32]> = build(self)?.into();
+        Ok(std::sync::Arc::clone(self.pixels.get_or_init(|| list)))
     }
 
     /// Frame width in pixels.
@@ -276,15 +331,34 @@ impl LiveTiles {
     /// `true` when every tile of the frame is live.
     #[must_use]
     pub const fn is_full(&self) -> bool {
-        self.indices.len() == (self.tiles_x() * self.tiles_y()) as usize
+        self.indices.len() as u64 == self.tile_count_wide()
+    }
+
+    const fn tile_count_wide(&self) -> u64 {
+        self.tiles_x() as u64 * self.tiles_y() as u64
+    }
+
+    fn dense_tile_count(&self) -> Result<usize, AdaptiveSettingsError> {
+        crate::renderer::scene_admission::FrameLayout::new(self.width, self.height)
+            .map_err(AdaptiveSettingsError::Scene)?;
+        crate::renderer::scene_admission::FrameLayout::tile_count(
+            self.width,
+            self.height,
+            self.tile,
+        )
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or(AdaptiveSettingsError::TileCapacity)
     }
 
     /// Pixel rectangle `(x0, y0, x1, y1)` (end-exclusive, clipped to the frame) of tile `index`.
     #[must_use]
     pub fn tile_rect(&self, index: u32) -> (u32, u32, u32, u32) {
+        // An index outside the frame gives an empty rectangle at the frame corner; it is
+        // refused before any tile origin is computed from it.
+        if u64::from(index) >= self.tile_count_wide() {
+            return (self.width, self.height, self.width, self.height);
+        }
         let tiles_x = self.tiles_x().max(1);
-        // An index outside the frame gives an empty rectangle at the frame edge, never an
-        // inverted one.
         let x0 = ((index % tiles_x).saturating_mul(self.tile)).min(self.width);
         let y0 = ((index / tiles_x).saturating_mul(self.tile)).min(self.height);
         (
@@ -314,8 +388,6 @@ mod tests;
 mod tests_map;
 #[cfg(test)]
 mod tests_metric;
-#[cfg(test)]
-mod tests_offset;
 #[cfg(test)]
 mod tests_render;
 #[cfg(test)]

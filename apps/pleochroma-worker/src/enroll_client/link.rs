@@ -3,11 +3,12 @@
 //! Everything here is pure except [`coordinator_name`] and [`coordinator_port`] (read the
 //! loaded settings and the computer's name), [`with_terminal_escapes`] (asks the console) and
 //! the LAN lookup the caller passes in, so the tests need no network. The link and the code inside
-//! it are secrets: nothing here logs them, and no type here implements `Debug`.
+//! it are secrets: nothing here logs them, and they travel only as plain `String`s through the
+//! functions below (the one type with a `Debug` impl, [`QrStyle`], holds a drawing choice only).
 
 use pleochroma_net::{
     messages::PeerRole,
-    pairing::{MAX_ADDRS, MAX_NAME_BYTES, PairingLink},
+    pairing::{MAX_ADDRS, PairingLink},
 };
 use qrcode::{Color, EcLevel, QrCode};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -138,25 +139,23 @@ fn escapes_on_terminal<R>(draw: impl FnOnce(QrStyle) -> R) -> R {
 /// Windows: asks the console for `ENABLE_VIRTUAL_TERMINAL_PROCESSING` and restores its mode.
 #[cfg(windows)]
 fn escapes_on_terminal<R>(draw: impl FnOnce(QrStyle) -> R) -> R {
-    use std::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetStdHandle(id: u32) -> *mut c_void;
-        fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
-        fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
-    }
-    /// `STD_OUTPUT_HANDLE`, which is -11 as an unsigned value.
-    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
-    /// `ENABLE_VIRTUAL_TERMINAL_PROCESSING`.
-    const ENABLE_VT: u32 = 0x0004;
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::Console::{
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING as ENABLE_VT, GetConsoleMode, GetStdHandle,
+            STD_OUTPUT_HANDLE, SetConsoleMode,
+        },
+    };
 
     let mut mode = 0_u32;
     // SAFETY: both calls only read or set the mode of the standard output handle; `mode` is a
     // valid pointer to a `u32` for the whole call.
     let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
     // SAFETY: as above.
-    if handle.is_null() || unsafe { GetConsoleMode(handle, &raw mut mode) } == 0 {
+    if handle.is_null()
+        || handle == INVALID_HANDLE_VALUE
+        || unsafe { GetConsoleMode(handle, &raw mut mode) } == 0
+    {
         // Not a console after all (a redirected handle): a file or a pipe.
         return draw(QrStyle::Plain);
     }
@@ -169,20 +168,20 @@ fn escapes_on_terminal<R>(draw: impl FnOnce(QrStyle) -> R) -> R {
     }
     let result = draw(QrStyle::BlackOnWhite);
     // SAFETY: as above; this puts the console back as it was.
-    unsafe { SetConsoleMode(handle, mode) };
+    if unsafe { SetConsoleMode(handle, mode) } == 0 {
+        tracing::debug!(
+            "the console mode was not put back: {}",
+            std::io::Error::last_os_error()
+        );
+    }
     result
 }
 
-/// Strips control characters, trims, and cuts `raw` to [`MAX_NAME_BYTES`] on a character
-/// boundary. An empty result becomes "Pleochroma".
+/// The shared label rule ([`pleochroma_net::tls::sanitize_allowlist_label`]: line breaks, `#`
+/// and path separators become `_`, other control characters are dropped, the text is trimmed
+/// and cut to `MAX_NAME_BYTES` on a character boundary). An empty result becomes "Pleochroma".
 fn clean_name(raw: &str) -> String {
-    let mut name = String::new();
-    for c in raw.trim().chars().filter(|c| !c.is_control()) {
-        if name.len() + c.len_utf8() > MAX_NAME_BYTES {
-            break;
-        }
-        name.push(c);
-    }
+    let name = pleochroma_net::tls::sanitize_allowlist_label(raw);
     if name.is_empty() {
         "Pleochroma".to_string()
     } else {
@@ -331,11 +330,13 @@ mod tests {
 
     #[test]
     fn names_are_cleaned_and_cut_on_a_character_boundary() {
-        assert_eq!(clean_name("  Studio PC\n"), "Studio PC");
+        assert_eq!(clean_name("  Studio PC \t"), "Studio PC");
+        // The shared rule turns every line break into `_`, a trailing one too.
+        assert_eq!(clean_name("Studio PC\n"), "Studio PC_");
         assert_eq!(clean_name(""), "Pleochroma");
         let long = "\u{e9}".repeat(100);
         let cut = clean_name(&long);
-        assert!(cut.len() <= MAX_NAME_BYTES);
+        assert!(cut.len() <= pleochroma_net::pairing::MAX_NAME_BYTES);
         assert!(cut.chars().all(|c| c == '\u{e9}'));
     }
 
@@ -380,8 +381,8 @@ mod tests {
     #[test]
     fn the_ansi_qr_wraps_every_line_in_black_on_white() {
         let text = "pleochroma://pair?v=1";
-        let coloured = half_block_qr(text, QrStyle::BlackOnWhite).unwrap();
-        for line in coloured.lines() {
+        let colored = half_block_qr(text, QrStyle::BlackOnWhite).unwrap();
+        for line in colored.lines() {
             assert!(line.starts_with(ANSI_BLACK_ON_WHITE), "{line:?}");
             assert!(line.ends_with(ANSI_RESET), "{line:?}");
         }

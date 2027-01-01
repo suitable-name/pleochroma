@@ -3,17 +3,28 @@
 //! dispatch [`dispatch_render`] that drives it.
 
 use super::{
-    super::types::{
-        ConnectionCommand, CurrentRequest, RemoteConnectionHandle, RemoteError, RemoteStream,
-        RemoteUpdate, RenderCommand,
+    super::{
+        commands::{ConnectionCommand, ConnectionCommands, RenderCommand},
+        types::{
+            Down, FailureCause, RemoteConnectionHandle, RemoteError, RemoteStream, RemoteUpdate,
+        },
     },
-    handshake::connect_and_handshake,
-    stream_io::try_read_stream_event,
+    CurrentRequest,
+    asset_upload::AssetAsk,
+    check_capability,
+    handshake::connect_while,
+    link::{Link, payload_bound},
+    stream_io::CoordinatorFrame,
 };
-use crate::settings::WorkerSettings;
+use crate::{
+    gui::{background::guarded, thread_start::start_thread},
+    settings::WorkerSettings,
+};
+use pleochroma_net::messages::{ContentHash, EventPoll, StreamEvent, Welcome};
 use std::{
-    sync::mpsc::{self, TryRecvError},
-    thread,
+    collections::VecDeque,
+    io,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -24,130 +35,366 @@ use std::{
 ///
 /// Connects lazily, on the first render call, so a worker that is configured but never used
 /// costs only an idle thread and channel.
-#[must_use]
-pub fn spawn_remote_connection(worker: WorkerSettings) -> RemoteConnectionHandle {
-    let (tx, rx) = mpsc::channel();
+pub fn spawn_remote_connection(
+    worker: WorkerSettings,
+    is_current: impl Fn() -> bool + Send + Sync + 'static,
+) -> io::Result<RemoteConnectionHandle> {
+    let commands = Arc::new(ConnectionCommands::new(is_current));
     let worker_for_thread = worker.clone();
-    thread::spawn(move || run_connection(&worker_for_thread, &rx, super::LIVENESS_TIMEOUT));
-    RemoteConnectionHandle {
-        worker,
-        commands: tx,
+    let commands_for_thread = Arc::clone(&commands);
+    start_thread("live-remote", move || {
+        serve(&commands_for_thread, || {
+            run_connection(
+                &worker_for_thread,
+                &commands_for_thread,
+                super::LIVENESS_TIMEOUT,
+            );
+        });
+    })?;
+    Ok(RemoteConnectionHandle { worker, commands })
+}
+
+/// Runs the body of the connection thread and closes its commands, also after a panic.
+fn serve(commands: &ConnectionCommands, run: impl FnOnce()) {
+    let _ = guarded("the remote connection", run);
+    commands.close();
+}
+
+struct Transport {
+    link: Link,
+    welcome: Welcome,
+}
+
+/// A request on the wire whose `DONE` or `ERROR` has not arrived.
+struct Owed {
+    request_id: u32,
+    /// The largest payload its pictures can have.
+    max_payload: u32,
+    cancel_sent_at: Option<Instant>,
+}
+
+/// Takes a terminal event into the list: its request and all older ones are over, because the
+/// coordinator serves the requests of one connection in order. `true` when one was removed.
+fn settle_owed(owed: &mut VecDeque<Owed>, event: &StreamEvent) -> bool {
+    let ended = match event {
+        StreamEvent::Done(done) => done.request_id,
+        StreamEvent::Error(error) => match error.request_id {
+            Some(id) => id,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let Some(at) = owed.iter().position(|entry| entry.request_id == ended) else {
+        return false;
+    };
+    owed.drain(..=at);
+    true
+}
+
+/// Whether a newer request may follow on the same connection: the cancel of the oldest request
+/// is not yet [`super::LATE_CANCEL`] late.
+fn keeps_transport(owed: &VecDeque<Owed>, now: Instant) -> bool {
+    owed.front()
+        .and_then(|entry| entry.cancel_sent_at)
+        .is_none_or(|sent| now.saturating_duration_since(sent) <= super::LATE_CANCEL)
+}
+
+/// How long the cancel of the oldest request has waited, once that is too long.
+fn overdue_cancel(owed: &VecDeque<Owed>, now: Instant) -> Option<Duration> {
+    let sent = owed.front()?.cancel_sent_at?;
+    super::cancel_ack_overdue(Some(sent), now, super::CANCEL_ACK_TIMEOUT)
+        .then(|| now.saturating_duration_since(sent))
+}
+
+/// Until when the connection may sleep when nothing has arrived; `None` without a limit.
+/// `running` is the last sign of life and the silence allowed to the current request.
+fn sleep_limit(
+    running: Option<(Instant, Duration)>,
+    cancel_sent_at: Option<Instant>,
+    reading: Option<Instant>,
+) -> Option<Instant> {
+    match running {
+        Some((last_event, silence)) => Some(super::next_look(
+            last_event,
+            silence,
+            cancel_sent_at,
+            reading,
+        )),
+        None => cancel_sent_at
+            .map(|sent| sent + super::CANCEL_ACK_TIMEOUT)
+            .into_iter()
+            .chain(reading)
+            .min(),
     }
 }
 
-/// The background loop behind [`spawn_remote_connection`]: owns `worker`'s connection
-/// (lazily -- `stream`/`welcome` start `None`) for as long as `commands` stays open,
-/// reconnecting transparently whenever it's found dead rather than exiting after one
-/// request the way `super::one_shot::run` does. Mirrors that function's
-/// read-and-interleave-commands loop shape; the difference is entirely at the top
-/// level -- no `DONE` here ever ends the loop, only `commands` disconnecting (the
-/// handle was dropped) does.
-///
-/// `liveness_timeout` is [`super::LIVENESS_TIMEOUT`] via [`spawn_remote_connection`] in
-/// production; threaded as a parameter so `super::tests`'s `check_liveness` tests can
-/// exercise the decision with a much shorter deadline.
-fn run_connection(
-    worker: &WorkerSettings,
-    commands: &mpsc::Receiver<ConnectionCommand>,
-    liveness_timeout: Duration,
-) {
-    let mut stream: Option<RemoteStream> = None;
-    let mut welcome: Option<pleochroma_net::messages::Welcome> = None;
-    let mut current: Option<CurrentRequest> = None;
-    // Reset on every received event and every dispatch (a reconnect or a request on a reused
-    // connection both count as a sign of life); see `LIVENESS_TIMEOUT`.
-    let mut last_event = Instant::now();
-    // Whether the current request has produced an event yet. Selects `FIRST_EVENT_TIMEOUT`
-    // or `liveness_timeout` via `liveness_deadline`, as in `one_shot::run`. Reset on every
-    // dispatch, so each request gets its own first-event grace.
-    let mut seen_first_event = false;
+struct Connection {
+    transport: Option<Transport>,
+    current: Option<CurrentRequest>,
+    last_event: Instant,
+    seen_first_event: bool,
+    /// The requests the coordinator has not ended, oldest first.
+    owed: VecDeque<Owed>,
+}
 
-    loop {
-        match commands.try_recv() {
-            Ok(ConnectionCommand::Render(cmd)) => {
-                dispatch_render(worker, &mut stream, &mut welcome, &mut current, *cmd);
-                last_event = Instant::now();
-                seen_first_event = false;
+impl Connection {
+    fn new() -> Self {
+        Self {
+            transport: None,
+            current: None,
+            last_event: Instant::now(),
+            seen_first_event: false,
+            owed: VecDeque::new(),
+        }
+    }
+
+    /// Closes the connection; nothing is owed on a closed one.
+    fn drop_transport(&mut self) {
+        self.transport = None;
+        self.owed.clear();
+    }
+
+    fn fail(&mut self, error: &RemoteError) {
+        self.drop_transport();
+        fail_current(&mut self.current, error.cause(), error.to_string());
+    }
+
+    /// Bounds the next payload by the largest one any owed request can still send.
+    fn allow_owed(&mut self) {
+        let largest = self.owed.iter().map(|entry| entry.max_payload).max();
+        if let Some(transport) = &mut self.transport {
+            transport.link.allow(largest.unwrap_or(0));
+        }
+    }
+
+    fn cancel_request(&mut self, request_id: u32) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|cur| cur.request_id == request_id)
+        {
+            self.cancel();
+        }
+    }
+
+    fn cancel(&mut self) {
+        let Some(request_id) = self.current.as_ref().map(|cur| cur.request_id) else {
+            return;
+        };
+        if self
+            .owed
+            .iter()
+            .any(|entry| entry.request_id == request_id && entry.cancel_sent_at.is_some())
+        {
+            return;
+        }
+        let stream = self
+            .transport
+            .as_mut()
+            .map(|transport| transport.link.stream());
+        if cancel_current_with(&mut self.current, |request_id| {
+            let stream = stream
+                .ok_or_else(|| "The connection to the coordinator closed during the cancel.".to_owned())?;
+            pleochroma_net::client::send_cancel(stream, request_id)
+                .map_err(|error| error.to_string())
+        }) {
+            let now = Instant::now();
+            if let Some(entry) = self
+                .owed
+                .iter_mut()
+                .find(|entry| entry.request_id == request_id)
+            {
+                entry.cancel_sent_at.get_or_insert(now);
             }
-            Ok(ConnectionCommand::Cancel { request_id }) => {
-                // A no-op if `request_id` isn't (or is no longer) the current request --
-                // see `ConnectionCommand::Cancel`'s own doc comment for why that's safe.
-                if current.as_ref().is_some_and(|c| c.request_id == request_id)
-                    && let Some(s) = stream.as_mut()
-                    && pleochroma_net::client::send_cancel(s, request_id).is_err()
-                {
-                    // The connection is dead -- the next Render dispatch reconnects
-                    // fully rather than trying to salvage this write.
-                    stream = None;
-                    welcome = None;
+        } else {
+            self.drop_transport();
+        }
+    }
+
+    /// Fails on a clock that has run out, else handles what has arrived; with nothing there it
+    /// sleeps until data or a command comes, or the next clock runs out.
+    fn read_event(&mut self, commands: &ConnectionCommands, liveness_timeout: Duration) {
+        if let Some(waited) = overdue_cancel(&self.owed, Instant::now()) {
+            self.fail(&RemoteError::CancelUnacknowledged(waited));
+            return;
+        }
+        let deadline = super::liveness_deadline(self.seen_first_event, liveness_timeout);
+        if super::check_liveness(
+            &mut self.current,
+            self.last_event,
+            Instant::now(),
+            deadline,
+        ) {
+            self.drop_transport();
+            return;
+        }
+        let Some((event, payload)) = self.next_event(commands, deadline) else {
+            return;
+        };
+        if commands.is_open_and_current() {
+            self.take_event(&event, payload);
+        }
+    }
+
+    /// Polls the link once, and sleeps when nothing was there.
+    fn next_event(
+        &mut self,
+        commands: &ConnectionCommands,
+        deadline: Duration,
+    ) -> Option<(StreamEvent, Option<Vec<u8>>)> {
+        let running = self.current.is_some().then_some((self.last_event, deadline));
+        let cancel_sent_at = self.owed.front().and_then(|entry| entry.cancel_sent_at);
+        let transport = self.transport.as_mut()?;
+        match transport.link.poll(super::POLL_INTERVAL) {
+            Ok(EventPoll::Event(event, payload)) => return Some((event, payload)),
+            Ok(EventPoll::Reading) => {
+                // Only a picture on its way counts as a sign of life.
+                if transport.link.mid_payload() {
+                    self.last_event = Instant::now();
                 }
             }
-            Err(TryRecvError::Empty) => {}
-            // The handle was dropped, so no caller can observe a reply: exit at once
-            // instead of draining as `super::one_shot::run` does.
-            Err(TryRecvError::Disconnected) => return,
+            Ok(EventPoll::Quiet) => {
+                let until = sleep_limit(running, cancel_sent_at, transport.link.next_deadline());
+                transport.link.wait(commands.wake(), until);
+            }
+            Err(error) => self.fail(&RemoteError::from(error)),
+        }
+        None
+    }
+
+    fn take_event(&mut self, event: &StreamEvent, payload: Option<Vec<u8>>) {
+        let current_id = self.current.as_ref().map(|cur| cur.request_id);
+        let oldest_id = self.owed.front().map(|entry| entry.request_id);
+        let is_of = |id: Option<u32>| id.is_some() && event.request_id() == id;
+        // The oldest request is the one the coordinator works on.
+        if is_of(oldest_id) || is_of(current_id) {
+            self.last_event = Instant::now();
+        }
+        if is_of(current_id) {
+            self.seen_first_event = true;
+        }
+        if settle_owed(&mut self.owed, event) {
+            self.allow_owed();
+            // The request before the current one ended: the current one's turn starts.
+            if current_id.is_some() && self.owed.front().map(|entry| entry.request_id) == current_id
+            {
+                self.last_event = Instant::now();
+            }
         }
 
-        let Some(s) = stream.as_mut() else {
-            // Nothing connected (never dialed yet, or just found dead above/below) and
-            // nothing queued to prompt a dial -- avoid busy-looping `try_recv` against a
-            // socket that doesn't exist.
-            thread::sleep(super::POLL_INTERVAL);
-            continue;
-        };
+        match event {
+            StreamEvent::NeedAsset { content_hash } => self.need_asset(content_hash),
+            // Capacity can change on an open coordinator connection; apply its build check
+            // before reporting the change or using the new capability for a later request.
+            StreamEvent::CapabilityChanged { render } => {
+                let Some(transport) = self.transport.as_mut() else {
+                    return;
+                };
+                match pleochroma_net::client::apply_capability_change(
+                    &mut transport.welcome,
+                    render.as_ref(),
+                ) {
+                    Ok(()) => super::route_event(&mut self.current, event, payload),
+                    Err(error) => self.fail(&RemoteError::from(error)),
+                }
+            }
+            // Nobody can tell which request such an error ended.
+            StreamEvent::Error(error) if error.request_id.is_none() => {
+                super::route_event(&mut self.current, event, payload);
+                self.drop_transport();
+            }
+            _ => super::route_event(&mut self.current, event, payload),
+        }
+    }
 
-        match try_read_stream_event(s, super::POLL_INTERVAL) {
-            Ok(Some((event, payload))) => {
-                last_event = Instant::now();
-                seen_first_event = true;
-                // The server needs the scene's HDR map first -- send it inline.
-                // A map this viewer cannot send fails the request and drops the
-                // connection (the server would otherwise wait for bytes that never come).
-                if let pleochroma_net::messages::StreamEvent::NeedAsset { content_hash } = &event {
-                    if !answer_need_asset(s, content_hash, &mut current) {
-                        stream = None;
-                        welcome = None;
-                    }
-                    last_event = Instant::now();
-                    continue;
-                }
-                // A coordinator re-advertises its capacity mid-connection. Keep the cached
-                // WELCOME current so the next dispatch checks the new capability.
-                if let pleochroma_net::messages::StreamEvent::CapabilityChanged { render } = &event
-                    && let Some(w) = welcome.as_mut()
-                {
-                    w.render.clone_from(render);
-                }
-                super::route_event(&mut current, &event, payload.as_deref());
+    /// `NEED_ASSET` carries no request id and comes before every other event of its request,
+    /// so it belongs to the oldest request that has not ended.
+    fn need_asset(&mut self, content_hash: &ContentHash) {
+        self.last_event = Instant::now();
+        let oldest_id = self.owed.front().map(|entry| entry.request_id);
+        let wanted = self
+            .current
+            .as_ref()
+            .is_some_and(|cur| !cur.cancel_requested && oldest_id == Some(cur.request_id));
+        let Some(transport) = self.transport.as_mut().filter(|_| wanted) else {
+            // The server ends its wait when it reads the cancel or the next request.
+            tracing::debug!("a request that is no longer wanted asked for the HDR map");
+            return;
+        };
+        if !answer_need_asset(transport.link.stream(), content_hash, &mut self.current) {
+            self.drop_transport();
+        }
+        self.last_event = Instant::now();
+        self.seen_first_event = false;
+    }
+}
+
+fn run_connection(
+    worker: &WorkerSettings,
+    commands: &ConnectionCommands,
+    liveness_timeout: Duration,
+) {
+    let mut connection = Connection::new();
+    loop {
+        if !commands.is_current() {
+            connection.cancel();
+            return;
+        }
+        // A request is not written while a large picture is arriving: both sides could then
+        // wait for each other to read.
+        let render_allowed = connection
+            .transport
+            .as_ref()
+            .is_none_or(|transport| !transport.link.mid_payload());
+        match commands.next(render_allowed) {
+            Ok(Some(ConnectionCommand::Render(cmd))) => {
+                dispatch_render(worker, commands, &mut connection, *cmd);
             }
-            Ok(None) => {
-                // Nothing pending within this poll -- if a request has been waiting
-                // this long for ANY sign of life (the currently-applicable deadline --
-                // see `liveness_deadline`'s own doc comment for why that's not always
-                // `liveness_timeout`), give up on it (see `check_liveness`'s own doc
-                // comment) and drop the connection so the next dispatch reconnects
-                // rather than reusing a worker that's gone quiet.
-                let deadline = super::liveness_deadline(seen_first_event, liveness_timeout);
-                if super::check_liveness(&mut current, last_event, deadline) {
-                    stream = None;
-                    welcome = None;
-                }
+            Ok(Some(ConnectionCommand::Cancel { request_id })) => {
+                connection.cancel_request(request_id);
             }
-            Err(e) => {
-                // A transport error mid-stream: report it for whatever was in flight
-                // (matching `super::one_shot::run`'s own top-level `Err` ->
-                // `RemoteUpdate::Failed` handling) and drop the connection -- the NEXT
-                // Render dispatch reconnects rather than this thread ever retrying on
-                // its own; see `RemoteConnectionHandle`'s "Reconnection" doc section.
-                if let Some(mut cur) = current.take() {
-                    (cur.on_update)(RemoteUpdate::Failed {
-                        request_id: cur.request_id,
-                        message: RemoteError::from(e).to_string(),
-                    });
-                }
-                stream = None;
-                welcome = None;
+            Ok(None) if connection.transport.is_some() => {
+                connection.read_event(commands, liveness_timeout);
             }
+            // Without a transport nothing arrives: only a command ends the wait.
+            Ok(None) => commands.wake().wait_until(None),
+            Err(()) => {
+                connection.cancel();
+                return;
+            }
+        }
+    }
+}
+
+fn fail_current(current: &mut Option<CurrentRequest>, cause: FailureCause, message: String) {
+    if let Some(mut cur) = current.take() {
+        (cur.on_update)(RemoteUpdate::Failed {
+            request_id: cur.request_id,
+            cause,
+            message,
+        });
+    }
+}
+
+/// When cancellation cannot travel, retire the pending request along with its connection.
+fn cancel_current_with(
+    current: &mut Option<CurrentRequest>,
+    send_cancel: impl FnOnce(u32) -> Result<(), String>,
+) -> bool {
+    let Some(cur) = current.as_mut() else {
+        return true;
+    };
+    if cur.cancel_requested {
+        return true;
+    }
+    match send_cancel(cur.request_id) {
+        Ok(()) => {
+            cur.cancel_requested = true;
+            true
+        }
+        Err(error) => {
+            fail_current(current, FailureCause::Down(Down::NoAnswer), error);
+            false
         }
     }
 }
@@ -160,14 +407,17 @@ fn answer_need_asset(
     hash: &pleochroma_net::messages::ContentHash,
     current: &mut Option<CurrentRequest>,
 ) -> bool {
-    let Err(reason) = super::asset_upload::send_requested_asset(stream, hash) else {
+    let Some(cur) = current.as_mut() else {
+        return true;
+    };
+    let Err(reason) = cur.asset.answer(stream, hash) else {
         return true;
     };
     if let Some(mut cur) = current.take() {
-        (cur.on_update)(RemoteUpdate::Failed {
-            request_id: cur.request_id,
-            message: RemoteError::Asset(reason).to_string(),
-        });
+        (cur.on_update)(RemoteUpdate::failed(
+            cur.request_id,
+            &RemoteError::Asset(reason),
+        ));
     }
     false
 }
@@ -215,103 +465,112 @@ fn begin_accumulating(
     }
 }
 
-/// Handles one [`ConnectionCommand::Render`]: supersedes whatever was previously
-/// current, connects/reconnects on demand, checks render capacity, and sends the
-/// request -- everything `super::one_shot::run` does once per call, except this can run
-/// many times against the same `stream`/`welcome` across the life of `run_connection`'s
-/// loop.
 fn dispatch_render(
     worker: &WorkerSettings,
-    stream: &mut Option<RemoteStream>,
-    welcome: &mut Option<pleochroma_net::messages::Welcome>,
-    current: &mut Option<CurrentRequest>,
-    cmd: RenderCommand,
+    commands: &ConnectionCommands,
+    connection: &mut Connection,
+    mut cmd: RenderCommand,
 ) {
+    connection.cancel();
+    // The superseded request's callback and accumulator are not touched again. Its events
+    // still arrive on this connection and are dropped by the accumulator's epoch check.
+    connection.current = None;
+    if !keeps_transport(&connection.owed, Instant::now()) {
+        connection.drop_transport();
+    }
+    let request_id = cmd.request.request_id;
+    if commands.superseded_while_dialing(request_id) {
+        (cmd.on_update)(RemoteUpdate::Done {
+            request_id,
+            cancelled: true,
+        });
+        return;
+    }
+    if connection.transport.is_none() {
+        match connect_while(worker, || commands.is_open_and_current()) {
+            Ok((stream, welcome)) => {
+                let mut link = Link::new(stream);
+                link.attach(commands.wake());
+                connection.transport = Some(Transport { link, welcome });
+            }
+            Err(error) => {
+                (cmd.on_update)(RemoteUpdate::failed(request_id, &error));
+                return;
+            }
+        }
+    }
+    if commands.superseded_while_dialing(request_id) {
+        (cmd.on_update)(RemoteUpdate::Done {
+            request_id,
+            cancelled: true,
+        });
+        return;
+    }
+    let transport = connection.transport.as_mut().expect("connected above");
+    let max_payload = payload_bound(cmd.request.scene.width, cmd.request.scene.height);
+    let (result, transport_failed) =
+        send_render(&transport.welcome, transport.link.stream(), commands, cmd);
+    if let Some(sent) = &result {
+        connection.owed.push_back(Owed {
+            request_id: sent.request_id,
+            max_payload,
+            cancel_sent_at: None,
+        });
+    }
+    connection.current = result;
+    if transport_failed {
+        connection.drop_transport();
+    }
+    connection.allow_owed();
+    connection.last_event = Instant::now();
+    connection.seen_first_event = false;
+}
+
+fn send_render(
+    welcome: &Welcome,
+    writer: &mut impl io::Write,
+    commands: &ConnectionCommands,
+    mut cmd: RenderCommand,
+) -> (Option<CurrentRequest>, bool) {
+    let request_id = cmd.request.request_id;
+    (cmd.on_update)(RemoteUpdate::Connected {
+        request_id,
+        info: welcome.clone().into(),
+    });
+    let capability = match check_capability(welcome, &cmd.request.scene) {
+        Ok(capability) => capability,
+        Err(error) => {
+            (cmd.on_update)(RemoteUpdate::failed(request_id, &error));
+            return (None, false);
+        }
+    };
     let RenderCommand {
         request,
         accumulator,
         mut on_update,
     } = cmd;
-    let request_id = request.request_id;
-
-    // Supersede whatever is still in flight: a best-effort CANCEL on the wire, then drop the
-    // old `on_update` and accumulator so nothing reports for it again. The new accumulator's
-    // epoch is what actually rejects late replies (see `RemoteConnectionHandle::render`).
-    if let Some(previous) = current.take()
-        && let Some(s) = stream.as_mut()
-    {
-        let _ = pleochroma_net::client::send_cancel(s, previous.request_id);
-    }
-
-    if stream.is_none() {
-        match connect_and_handshake(worker) {
-            Ok((s, w)) => {
-                *stream = Some(s);
-                *welcome = Some(w);
-            }
-            Err(e) => {
-                on_update(RemoteUpdate::Failed {
-                    request_id,
-                    message: e.to_string(),
-                });
-                return; // this request never started -- `current` stays `None`
-            }
-        }
-    }
-    let w = welcome
-        .as_ref()
-        .expect("stream is Some at this point, and the two are always set together");
-    on_update(RemoteUpdate::Connected {
-        request_id,
-        info: w.clone().into(),
-    });
-
-    let Some(capability) = w.render.as_ref() else {
-        on_update(RemoteUpdate::Failed {
-            request_id,
-            message: RemoteError::NoRenderCapacity.to_string(),
-        });
-        return;
-    };
-    // HDR guard: never send an HDR scene to a remote that does not advertise HDR support.
-    if request.scene.hdr().is_some() && !capability.hdr {
-        on_update(RemoteUpdate::Failed {
-            request_id,
-            message: RemoteError::HdrUnsupported.to_string(),
-        });
-        return;
-    }
-    // Zoning guard: a zoned scene goes only to a remote that advertised the
-    // capability (the zones travel in a separate message a default peer cannot decode); the
-    // chunk fails like an HDR scene's does and the picture renders locally.
-    if crate::bridge::remote::zoned_scene_refusal(
-        !request.scene.engine.is_ray() && request.scene.material.zoning.is_some(),
-        w.zoning,
-    )
-    .is_err()
-    {
-        on_update(RemoteUpdate::Failed {
-            request_id,
-            message: RemoteError::ZoningUnsupported.to_string(),
-        });
-        return;
-    }
-
+    let mut stream = live_stream_config(
+        &request.worker,
+        capability.min_cadence_ms,
+        request.width,
+        request.height,
+        request.display_only,
+    );
+    let coordinator_frame = CoordinatorFrame::for_render(
+        &capability.backend,
+        &mut stream,
+        request.first_sample,
+        request.samples,
+    );
+    let asset = AssetAsk::for_scene(&request.scene);
     let render_request = pleochroma_net::messages::RenderRequest {
         request_id,
-        scene: request.scene,
+        scene: Arc::unwrap_or_clone(request.scene),
         first_sample: request.first_sample,
         samples: request.samples,
-        stream: live_stream_config(
-            worker,
-            capability.min_cadence_ms,
-            request.width,
-            request.height,
-            request.display_only,
-        ),
+        stream,
         intent: request.intent,
     };
-
     begin_accumulating(
         &accumulator,
         &capability.backend,
@@ -319,28 +578,35 @@ fn dispatch_render(
         request.first_sample,
         request.samples,
     );
-
-    let s = stream
-        .as_mut()
-        .expect("just connected above if this was None");
-    match pleochroma_net::client::send_render_request_for_peer(s, &render_request, w.zoning) {
-        Ok(()) => {
-            *current = Some(CurrentRequest {
+    if commands.superseded_while_dialing(request_id) {
+        on_update(RemoteUpdate::Done {
+            request_id,
+            cancelled: true,
+        });
+        return (None, false);
+    }
+    match pleochroma_net::client::send_render_request_for_peer(
+        writer,
+        &render_request,
+        welcome.zoning,
+    ) {
+        Ok(()) => (
+            Some(CurrentRequest {
                 request_id,
                 accumulator,
                 on_update,
-            });
-        }
-        Err(e) => {
-            // The write failed -- the connection is dead. Drop it (the next dispatch
-            // reconnects) and report failure now rather than leaving `current` pointing
-            // at a request that was never actually sent.
-            *stream = None;
-            *welcome = None;
-            on_update(RemoteUpdate::Failed {
-                request_id,
-                message: RemoteError::from(e).to_string(),
-            });
+                coordinator_frame,
+                cancel_requested: false,
+                asset,
+            }),
+            false,
+        ),
+        Err(error) => {
+            on_update(RemoteUpdate::failed(request_id, &RemoteError::from(error)));
+            (None, true)
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

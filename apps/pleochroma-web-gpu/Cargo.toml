@@ -38,7 +38,7 @@ web-sys = { version = "0.3.107", default-features = false, features = [
     "WorkerGlobalScope",
     "console",
 ] }
-wgpu = { workspace = true, features = ["wgsl", "webgpu"] }
+wgpu = { workspace = true, features = ["std", "wgsl", "webgpu", "fragile-send-sync-non-atomic-wasm"] }
 
 [lints]
 workspace = true

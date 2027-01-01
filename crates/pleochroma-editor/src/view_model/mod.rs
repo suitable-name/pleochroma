@@ -8,20 +8,26 @@
 //! Split by responsibility: [`curve_path`] (tilt curves as SVG path data),
 //! [`girdle_reading`] (the girdle thickness at the girdle line, for every girdle figure a
 //! person reads), [`live_margin`] (the Angle field's live critical-angle bar),
-//! [`row_format`] (per-tier text/formatting helpers), [`meet_pick_row`] (the tier form's Meet
-//! Point row), [`rows`] (the tier-row builders), [`yield_report`] (yield/proportion texts,
-//! proportion verdicts, the cut-order rows) and [`solid_status`] (the
-//! validation-banner text and the viewport-plane conversion).
+//! [`ri_hint`] (the geometric refractive-index hint's texts), [`ri_traced`] (the traced
+//! range's chip and hover), [`row_format`] (per-tier text/formatting helpers),
+//! [`meet_pick_row`] (the tier form's Meet Point row), [`rows`]
+//! (the tier-row builders), [`yield_report`] (yield/proportion texts, proportion verdicts,
+//! the cut-order rows), [`solved_readout`] (the Preform tab's figures of one solve) and
+//! [`solid_status`] (the validation-banner text and the viewport-plane conversion).
 
 pub mod curve_path;
 pub mod girdle_reading;
 pub mod live_margin;
 pub mod meet_pick_row;
 pub mod ri_hint;
+pub mod ri_traced;
 pub mod row_format;
 pub mod rows;
 pub mod solid_status;
+pub mod solved_readout;
 pub mod yield_report;
+
+pub use rows::TierSolveState;
 
 #[cfg(test)]
 mod tests;
@@ -40,23 +46,33 @@ pub enum TierRowKind {
     Concave,
 }
 
-/// One tier-table row. Field for field the desktop's `EditorTierItem` (see
-/// `ui/types.slint` for how each is displayed); the integer fields keep that type's
-/// `i32` so an adapter is a plain copy.
+/// The two switches of a tier's orbit reading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OrbitState {
+    /// The orbit summary should be flagged (`"6/8 orbit"`).
+    pub incomplete: bool,
+    /// Any occurrence is detached from its orbit.
+    pub detached: bool,
+}
+
+/// One tier-table row: the values a tier table shows, the Tier form's Angle seed
+/// ([`Self::angle_seed`]) and relation banner ([`Self::relation_note`]). The integer fields
+/// keep the desktop `EditorTierItem`'s `i32`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the desktop's Slint EditorTierItem field for field; the flags are independent switches"
-)]
 pub struct TierRow {
     /// The tier's position in `design.tiers`, or in `design.concave_tiers` for a
     /// [`TierRowKind::Concave`] row.
     pub index: i32,
     /// The angle, two decimals (see [`row_format::format_angle_cell`]).
     pub angle_deg: String,
-    /// The angle, full precision -- what an inline editor or form re-seeds from, so a
-    /// re-save never rounds a value the design still holds exactly.
+    /// The angle, full precision -- what an inline editor re-seeds from and what
+    /// [`Self::angle_seed`] holds for a free tier, so a re-save never rounds a value the
+    /// design still holds exactly.
     pub angle_full: String,
+    /// What the Tier form's Angle field shows: `=` followed by [`Self::relation_text`]
+    /// for a driven tier, else [`Self::angle_full`] (see
+    /// [`row_format::tier_form_fields`]); empty for a concave row.
+    pub angle_seed: String,
     /// The tier's name.
     pub name: String,
     /// The tier's code in cutting order (`P1`, `G1`, `C1`, `T`, `Culet`, a concave tier's
@@ -87,14 +103,16 @@ pub struct TierRow {
     pub strategy_detail: String,
     /// Whether this tier is one a missing anchor names.
     pub needs_anchor: bool,
+    /// Where the tier stands after the last solve (see [`Self::state_text`]).
+    pub solve_state: TierSolveState,
     /// What the source `.asc` said this facet meets, `""` when nothing to adopt.
     pub imported_meet_text: String,
     /// The orbit summary (`"orbit x8"`, `"6/8 orbit"`, ...).
     pub orbit_status: String,
-    /// Whether the orbit summary should be flagged.
-    pub orbit_incomplete: bool,
-    /// Whether any occurrence is detached from its orbit.
-    pub is_detached: bool,
+    /// Whether the orbit summary is flagged, and whether an occurrence is detached from the
+    /// orbit: the two switches of one orbit reading, kept together so the row stays within the
+    /// lint's bound of three plain flags.
+    pub orbit: OrbitState,
     /// `"Crown"`/`"Pavilion"`/`"Girdle"`.
     pub block: String,
     /// The critical-angle margin text, `""` when not applicable.
@@ -120,8 +138,13 @@ pub struct TierRow {
     pub tool_line: String,
     /// The relation that drives this tier's angle, as a cutter reads it (`"C1 - 4"`),
     /// or empty when the angle is free. A non-empty text is what the tier table's link
-    /// badge and the inspector's "Follows a relation" note are built from.
+    /// badge is built from; the inspector's relation banner and the Angle field's seed
+    /// are [`Self::relation_note`] and [`Self::angle_seed`].
     pub relation_text: String,
+    /// The inspector's relation banner for a driven tier: `Follows a relation. The angle
+    /// is now {angle_deg}°.` with [`Self::angle_deg`] (two decimals, the magnitude);
+    /// empty when the angle is free or for a concave row.
+    pub relation_note: String,
     /// How the design frosts this tier, as the table says it (`"Frosted"`,
     /// `"Frosted: 2 of 8"`), or empty for a polished tier -- what the table's frost mark and
     /// the inspector's Frosted toggle are built from.
@@ -148,15 +171,21 @@ pub struct CuttingRow {
     /// `1` crown, `-1` pavilion, `0` girdle.
     pub side: i32,
     /// The tier's code in cutting order (`P1`, `G1`, `C1`, `T`), as the printed cutting sheet
-    /// writes it; the name (or `"#N"`) only if no code exists.
+    /// writes it.
     pub facet: String,
     /// The angle, two decimals.
     pub angle: String,
     /// The index list as the cutting sheet prints it: dash-joined, zero-padded (`96-08-16`),
     /// `"-"` when empty.
     pub index_val: String,
+    /// The indices one by one, each as the cutting sheet prints it (`96`, `08`, `11.50`); empty
+    /// for a tier without an index. Joined with `-` they are `index_val`.
+    pub index_texts: Vec<String>,
     /// The tier's notes.
     pub notes: String,
+    /// The tier's row in the tier table: the flat tiers first, the concave tiers after them (as
+    /// `CuttingStep::table_row`).
+    pub table_row: usize,
     /// A concave tier's tool line, one string per column (tool, theta, displacement,
     /// details) from
     /// [`pleochroma_cut_core::design::ConcaveTier::second_line_fields`], shown under

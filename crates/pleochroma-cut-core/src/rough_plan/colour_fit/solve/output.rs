@@ -1,4 +1,4 @@
-//! The result types of the fit. Everything is plain data and serialisable; [`ColourFit::version`]
+//! The result types of the fit. Everything is plain data and serialisable; the `version` of the fit
 //! is [`FIT_VERSION`], bumped whenever a field changes meaning.
 
 use pleochroma::{
@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 use super::predict::face_up_width_mm;
 use crate::rough_plan::locate::Rigid;
 
-/// The version of the serialised [`ColourFit`].
+/// The version of the serialised fit.
 ///
 /// - 1: every [`ZonePrediction`] was computed over twice the face-up path of the stone width it
 ///   names (`path_mm` holds the path used).
 /// - 2: over the face-up path itself. A report of version 1 is read as one of version 2 by
-///   [`ColourFit::upgraded`].
+///   `upgraded` of the fit.
 pub const FIT_VERSION: u32 = 2;
 
 /// The Birge ratio above which the covariance and the radii are inflated.
@@ -41,18 +41,18 @@ impl ModelKind {
     }
 }
 
-/// The predicted face-up colour of a stone made of one zone, with its 1 sigma uncertainty.
+/// The predicted face-up color of a stone made of one zone, with its 1 sigma uncertainty.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ZonePrediction {
     /// The zone (0 is the base zone).
     pub zone: usize,
-    /// The stone width the colour is predicted for, mm.
+    /// The stone width the color is predicted for, mm.
     pub size_mm: f64,
     /// The mean face-up light path used, mm.
     pub path_mm: f64,
     /// The illuminant.
     pub illuminant: Illuminant,
-    /// The predicted CIELAB colour (relative to the illuminant's own white).
+    /// The predicted CIELAB color (relative to the illuminant's own white).
     pub lab: [f64; 3],
     /// The 1 sigma standard deviation of each Lab component.
     pub lab_sigma: [f64; 3],
@@ -149,7 +149,7 @@ pub struct ModelFit {
     pub seed_costs: Vec<f64>,
     /// Names of parameters sitting on a bound.
     pub at_bound: Vec<String>,
-    /// The predicted face-up colours: every zone, every size, every illuminant.
+    /// The predicted face-up colors: every zone, every size, every illuminant.
     pub predictions: Vec<ZonePrediction>,
 }
 
@@ -273,7 +273,7 @@ pub struct LikelihoodRatio {
 /// The comparison of the fitted models.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelComparison {
-    /// The scores, in the order of [`ColourFit::fits`].
+    /// The scores, in the order of the `fits` of the fit.
     pub scores: Vec<ModelScore>,
     /// The common noise scale (a variance factor, at least 1): the data may be noisier than the
     /// noise model says.
@@ -318,7 +318,7 @@ pub struct LovoEntry {
     pub view: usize,
     /// The pixels the comparison used.
     pub pixels: usize,
-    /// CIEDE2000 between the held-out view's mean colour and the prediction of the fit of the remaining views,
+    /// CIEDE2000 between the held-out view's mean color and the prediction of the fit of the remaining views,
     /// with the view's gain estimated from that view alone.
     pub delta_e: f64,
     /// The same with the gain the full fit found for the view.
@@ -383,7 +383,7 @@ pub enum WarningKind {
     /// noise model says, and the uncertainties were inflated accordingly.
     NoiseUnderestimated,
     /// The fitted spectrum of the smooth basis (14 bands) was refitted onto the 7-band GPU basis
-    /// and the refit changes a face-up colour noticeably. The message carries the largest
+    /// and the refit changes a face-up color noticeably. The message carries the largest
     /// CIEDE2000 and absorption difference.
     ExportRefit,
     /// The Gauss-Newton matrix of a model is singular: a direction of the parameters is
@@ -405,7 +405,55 @@ pub struct FitWarning {
     pub message: String,
 }
 
-/// The result of a colour fit.
+/// The model of the skin a fit was made with.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum FitSurface {
+    /// Every triangle polished.
+    Polished,
+    /// Frosted with this GGX alpha.
+    Frosted {
+        /// The GGX alpha.
+        alpha: f32,
+    },
+    /// Frosted; the roughness was searched.
+    FrostedSearched,
+}
+
+/// How a fit was made, for its report: what the window held when it started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FitSetupRecord {
+    /// The rough's name.
+    pub rough_name: String,
+    /// The rig's name.
+    pub rig_name: String,
+    /// By rig view index.
+    pub view_names: Vec<String>,
+    /// One note for the mask of each fitted view.
+    pub mask_notes: Vec<String>,
+    /// The surface model.
+    pub surface: FitSurface,
+    /// How far behind the stone the backlight panel is, mm.
+    pub panel_setback_mm: f64,
+    /// The panel's side, mm.
+    pub panel_size_mm: f64,
+    /// The edge band in working pixels.
+    pub edge_band_px: usize,
+    /// Notes about filter spectra that cover only part of the range.
+    pub coverage_notes: Vec<String>,
+}
+
+impl FitSetupRecord {
+    /// Whether the roughness and the panel numbers are finite.
+    const fn numbers_are_finite(&self) -> bool {
+        let alpha = match self.surface {
+            FitSurface::Frosted { alpha } => alpha.is_finite(),
+            FitSurface::Polished | FitSurface::FrostedSearched => true,
+        };
+        alpha && self.panel_setback_mm.is_finite() && self.panel_size_mm.is_finite()
+    }
+}
+
+/// The result of a color fit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColourFit {
     /// [`FIT_VERSION`].
@@ -419,9 +467,9 @@ pub struct ColourFit {
     pub chosen_index: usize,
     /// The comparison.
     pub comparison: ModelComparison,
-    /// The roughness search (only from `fit_colour` with a search configured).
+    /// The roughness search (only from the whole fit with a search configured).
     pub roughness: Option<RoughnessReport>,
-    /// The alignment refinement (only from `fit_colour` with it enabled).
+    /// The alignment refinement (only from the whole fit with it enabled).
     pub alignment: Option<AlignmentReport>,
     /// The cross-validation of the chosen model.
     pub lovo: Option<LovoReport>,
@@ -436,6 +484,10 @@ pub struct ColourFit {
     pub suggest_zoning: bool,
     /// Warnings.
     pub warnings: Vec<FitWarning>,
+    /// How the fit was made. `None` for a fit whose maker did not say; a report stored before
+    /// the field existed reads so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<FitSetupRecord>,
 }
 
 impl ColourFit {
@@ -461,14 +513,15 @@ impl ColourFit {
             residual_rms: self.residual_rms,
             suggest_zoning: self.suggest_zoning,
             warnings: self.warnings.clone(),
+            setup: self.setup.clone(),
         }
     }
 
     /// This report with the meaning its fields have at [`FIT_VERSION`]; a report of a newer
     /// version is returned as it is.
     ///
-    /// Version 1 computed every predicted colour over twice the face-up path of the stone width
-    /// it names. The colour, its uncertainty and `path_mm` belong together and are kept;
+    /// Version 1 computed every predicted color over twice the face-up path of the stone width
+    /// it names. The color, its uncertainty and `path_mm` belong together and are kept;
     /// `size_mm` becomes the width whose face-up path `path_mm` is (twice the stored width for
     /// a fit made with the settings of that time).
     #[must_use]
@@ -569,6 +622,11 @@ impl ColourFit {
             .any(|map| !map.moran.is_finite() || !map.rms.is_finite())
         {
             return Err("a residual map holds a figure that is not finite".to_owned());
+        }
+        if let Some(setup) = &self.setup
+            && !setup.numbers_are_finite()
+        {
+            return Err("a number of the fit's setup is not finite".to_owned());
         }
         Ok(())
     }

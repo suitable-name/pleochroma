@@ -4,7 +4,7 @@
 use super::Database;
 use crate::model::mirror::MirrorState;
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tracing::{debug, info};
 
 impl Database {
@@ -101,29 +101,7 @@ impl Database {
     ///
     /// Returns an error if the underlying upsert fails.
     pub fn upsert_mirror_state(&self, state: &MirrorState) -> Result<()> {
-        self.conn
-            .execute(
-                "INSERT INTO library_mirror_state
-                    (url, source_id, summary_version, design_version, deleted_locally)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(url) DO UPDATE SET
-                    source_id = excluded.source_id,
-                    summary_version = excluded.summary_version,
-                    design_version = excluded.design_version,
-                    deleted_locally = excluded.deleted_locally",
-                params![
-                    state.url,
-                    state.source_id,
-                    state.summary_version.to_vec(),
-                    state.design_version.to_vec(),
-                    state.deleted_locally,
-                ],
-            )
-            .context(format!(
-                "Failed to upsert mirror state for url: {}",
-                state.url
-            ))?;
-        Ok(())
+        write_mirror_state(&self.conn, state)
     }
 
     /// How many `library_mirror_state` rows have no matching `diagram_entries.url`: designs the
@@ -152,6 +130,32 @@ impl Database {
     }
 }
 
+/// [`Database::upsert_mirror_state`] on `conn`, which may be inside a transaction.
+pub(super) fn write_mirror_state(conn: &Connection, state: &MirrorState) -> Result<()> {
+    conn.execute(
+        "INSERT INTO library_mirror_state
+            (url, source_id, summary_version, design_version, deleted_locally)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(url) DO UPDATE SET
+            source_id = excluded.source_id,
+            summary_version = excluded.summary_version,
+            design_version = excluded.design_version,
+            deleted_locally = excluded.deleted_locally",
+        params![
+            state.url,
+            state.source_id,
+            state.summary_version.to_vec(),
+            state.design_version.to_vec(),
+            state.deleted_locally,
+        ],
+    )
+    .context(format!(
+        "Failed to upsert mirror state for url: {}",
+        state.url
+    ))?;
+    Ok(())
+}
+
 /// `library_mirror_state.summary_version`/`design_version` are always written as exactly
 /// 32 bytes by [`Database::upsert_mirror_state`] (a `[u8; 32]` SHA-256 digest). Any other
 /// length (a hand-edited or foreign row) is `None`, never padded or truncated into a
@@ -164,26 +168,21 @@ fn hash_from_blob(bytes: &[u8]) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
 
-    /// An in-memory database: nothing is written to disk, so the returned path is empty and
-    /// removing it does nothing.
-    fn temp_db() -> (Database, std::path::PathBuf) {
-        (
-            Database::new(Some(":memory:")).unwrap(),
-            std::path::PathBuf::new(),
-        )
+    /// An in-memory database: nothing is written to disk, so there is no file to remove.
+    fn temp_db() -> Database {
+        Database::new(Some(":memory:")).unwrap()
     }
 
     #[test]
     fn unknown_url_has_no_mirror_state() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         assert_eq!(db.get_mirror_state("https://example.test/1").unwrap(), None);
         drop(db);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn upsert_then_get_round_trips() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         let state = MirrorState {
             url: "https://example.test/1".to_string(),
             source_id: "worker.local:9443".to_string(),
@@ -195,12 +194,11 @@ mod tests {
         let loaded = db.get_mirror_state(&state.url).unwrap().unwrap();
         assert_eq!(loaded, state);
         drop(db);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn count_mirror_states_without_entry_counts_only_orphaned_rows() {
-        let (db, path) = temp_db();
+        let db = temp_db();
 
         // A mirrored design still present locally: not orphaned.
         let entry_id = db
@@ -245,12 +243,11 @@ mod tests {
         );
 
         drop(db);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn upsert_overwrites_the_previous_state_for_the_same_url() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         let url = "https://example.test/1".to_string();
         db.upsert_mirror_state(&MirrorState {
             url: url.clone(),
@@ -272,12 +269,11 @@ mod tests {
         assert_eq!(loaded.summary_version, [9u8; 32]);
         assert_eq!(loaded.design_version, [9u8; 32]);
         drop(db);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn deleting_a_mirrored_entry_tombstones_its_state_and_an_unmirrored_one_leaves_none() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         let mirrored_url = "https://example.test/mirrored";
         let entry = |title: &str, url: &str| crate::model::entry::FacetingDiagramEntry {
             title: title.to_string(),
@@ -320,12 +316,11 @@ mod tests {
                 .deleted_locally
         );
         drop(db);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn a_short_stored_hash_is_an_error_not_a_zero_padded_state() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         db.conn
             .execute(
                 "INSERT INTO library_mirror_state (url, source_id, summary_version, design_version)
@@ -335,12 +330,11 @@ mod tests {
             .unwrap();
         assert!(db.get_mirror_state("https://example.test/short").is_err());
         drop(db);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn the_tombstone_migration_flags_states_whose_design_is_already_gone() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         let mirror = |url: &str| MirrorState {
             url: url.to_string(),
             source_id: "w".to_string(),
@@ -379,6 +373,5 @@ mod tests {
         assert!(!kept.deleted_locally);
         assert!(gone.deleted_locally);
         drop(db);
-        std::fs::remove_file(&path).ok();
     }
 }

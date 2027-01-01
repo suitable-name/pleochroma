@@ -152,10 +152,6 @@ impl GaussianPolicy {
     /// Draw one raw (pre-`tanh`) action per tier from `N(mean, std^2)`.
     ///
     /// Returns the draw with its summed log-probability under this policy.
-    #[allow(
-        clippy::suboptimal_flops,
-        reason = "operation order mirrors the Burn model; the equivalence test depends on it"
-    )]
     pub fn sample_raw(&self, rng: &mut Prng) -> (Vec<f32>, f32) {
         self.sample_raw_inner(rng, None)
     }
@@ -169,15 +165,13 @@ impl GaussianPolicy {
         self.sample_raw_inner(rng, Some(free))
     }
 
-    #[allow(
-        clippy::suboptimal_flops,
-        reason = "operation order mirrors the Burn model; the equivalence test depends on it"
-    )]
     fn sample_raw_inner(&self, rng: &mut Prng, free: Option<&[bool]>) -> (Vec<f32>, f32) {
         let mut raw = Vec::with_capacity(self.mean.len());
         for (i, &m) in self.mean.iter().enumerate() {
             if is_free(free, i) {
-                raw.push(m + self.std(i) * rng.standard_normal());
+                // Round the sampled perturbation before adding the policy mean.
+                let perturbation = self.std(i) * rng.standard_normal();
+                raw.push(m + perturbation);
             } else {
                 raw.push(m);
             }
@@ -199,10 +193,6 @@ impl GaussianPolicy {
         self.log_prob_inner(raw, Some(free))
     }
 
-    #[allow(
-        clippy::suboptimal_flops,
-        reason = "operation order mirrors the Burn model; the equivalence test depends on it"
-    )]
     fn log_prob_inner(&self, raw: &[f32], free: Option<&[bool]>) -> f32 {
         let mut total = 0.0f32;
         for (i, (&x, &m)) in raw.iter().zip(&self.mean).enumerate() {
@@ -211,7 +201,9 @@ impl GaussianPolicy {
             }
             let log_std = self.log_std[i].clamp(LOG_STD_MIN, LOG_STD_MAX);
             let z = (x - m) / log_std.exp();
-            total += -0.5 * z * z - log_std - HALF_LN_2PI;
+            let quadratic = (-0.5 * z) * z;
+            let density = quadratic - log_std;
+            total += density - HALF_LN_2PI;
         }
         total
     }
@@ -311,6 +303,27 @@ mod tests {
         assert_eq!(p.log_prob_masked(&a, &[true; 4]), p.log_prob(&a));
         // Nothing free: zero.
         assert_eq!(p.log_prob_masked(&a, &[false; 4]), 0.0);
+    }
+
+    #[test]
+    fn sampling_rounds_the_perturbation_before_cancellation() {
+        let mut policy = GaussianPolicy {
+            mean: vec![0.0],
+            log_std: vec![0.2],
+        };
+        let std = policy.std(0);
+        let (seed, rounded) = (0..32)
+            .find_map(|seed| {
+                let normal = Prng::new(seed).standard_normal();
+                let rounded = (f64::from(std) * f64::from(normal)) as f32;
+                (std.mul_add(normal, -rounded) != 0.0).then_some((seed, rounded))
+            })
+            .expect("at least one seeded draw distinguishes rounded and fused arithmetic");
+        policy.mean[0] = -rounded;
+
+        let (raw, density) = policy.sample_raw(&mut Prng::new(seed));
+        assert_eq!(raw, [0.0]);
+        assert_eq!(density, policy.log_prob(&raw));
     }
 
     #[test]
@@ -452,7 +465,7 @@ mod tests {
 
     #[test]
     fn compose_mean_of_nothing_or_of_zeros_is_zero_and_never_nan() {
-        assert!(compose_mean(&[], &[0.25; N_COMPONENTS]).is_empty());
+        assert_eq!(compose_mean(&[], &[0.25; N_COMPONENTS]), Vec::<f32>::new());
         let zeros = compose_mean(&[[0.0; N_COMPONENTS]; 3], &[0.25; N_COMPONENTS]);
         assert_eq!(zeros.len(), 3);
         assert!(zeros.iter().all(|&m| m == 0.0 && !m.is_nan()));
@@ -480,11 +493,15 @@ mod tests {
         let sens: Vec<[f32; N_COMPONENTS]> = (0..9)
             .map(|k| {
                 let x = k as f32;
+                let slope_a = x * 0.7;
+                let slope_b = x * 1.3;
+                let slope_c = x * 0.4;
+                let slope_d = x * 0.9;
                 row4(
-                    (x * 0.7 + 0.1).sin(),
-                    (x * 1.3 + 0.2).cos() * 0.5,
-                    (x * 0.4 - 0.3).sin() * 2.0,
-                    (x * 0.9 + 0.5).cos(),
+                    (slope_a + 0.1).sin(),
+                    (slope_b + 0.2).cos() * 0.5,
+                    (slope_c - 0.3).sin() * 2.0,
+                    (slope_d + 0.5).cos(),
                 )
             })
             .collect();
@@ -513,7 +530,8 @@ mod tests {
         let mut row = [0.0; N_COMPONENTS];
         row[0] = SLOPE_NORM_FLOOR * 0.25;
         let mean = compose_mean(&[row], &[1.0; N_COMPONENTS]);
-        assert!((mean[0] + MEAN_BOUND * 0.25).abs() < 1e-6, "{}", mean[0]);
+        let quarter = MEAN_BOUND * 0.25;
+        assert!((mean[0] + quarter).abs() < 1e-6, "{}", mean[0]);
         let h = SLOPE_NORM_FLOOR * 0.001;
         let mut upper = row;
         let mut lower = row;

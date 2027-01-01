@@ -163,6 +163,30 @@ pub struct CutSheetRow {
     /// tier). [`Self::instruction`] says so, so the text and HTML sheets and Cutting mode
     /// all tell the cutter not to polish it.
     pub frosting: Option<TierFrosting>,
+    /// The note the cutter typed for this tier ([`crate::design::Design::typed_note`]);
+    /// `None` without one, and for every concave tier. The sheets print it after the
+    /// instruction ([`with_typed_note`]); Cutting mode shows it on a line of its own.
+    pub note: Option<String>,
+}
+
+/// `instruction` followed by the cutter's typed `note`.
+///
+/// The note is trimmed and never re-worded, and the instruction ends as a sentence before it.
+/// Without a note (`None` or blank) the instruction comes back as it is; a blank instruction
+/// gives the note alone. Every sheet and table that prints both joins them here.
+#[must_use]
+pub fn with_typed_note(instruction: &str, note: Option<&str>) -> String {
+    let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) else {
+        return instruction.to_owned();
+    };
+    let lead = instruction.trim_end();
+    if lead.is_empty() {
+        note.to_owned()
+    } else if lead.ends_with(['.', '!', '?']) {
+        format!("{lead} {note}")
+    } else {
+        format!("{lead}. {note}")
+    }
 }
 
 impl CutSheetRow {
@@ -200,7 +224,7 @@ impl CutSheetRow {
 
     /// The instruction text of the row: [`Self::meet_instruction`], with the tier's
     /// descriptive name in front when it has one (`Crown Main: Meet P1, P2`). The text and
-    /// HTML sheets and Cutting mode all print this.
+    /// HTML sheets and Cutting mode all print this; the sheets add the typed [`Self::note`].
     ///
     /// A frosted tier says so at the end: `Crown Main: Meet P1, P2 (Frosted)`, or
     /// `... (Frosted facets: 12, 36)` when only some of its facets are frosted. A polished
@@ -243,7 +267,7 @@ impl CutSheetRow {
 pub struct CuttingSheet {
     /// Schedule-wide context a cutter needs before the first tier: material,
     /// effective refractive index, index-gear tooth count and symmetry, and
-    /// the real-world girdle diameter when one is set. One entry per printed
+    /// the real-world girdle width when one is set. One entry per printed
     /// line, in this order -- see [`crate::design::Design::try_cutting_sheet`] for exactly what
     /// populates it.
     pub header: Vec<String>,
@@ -327,7 +351,9 @@ impl CutSheetRow {
         if let Some(depth_mm) = self.depth_mm {
             let _ = write!(out, "  depth {:>6.2} mm", depth_mm.abs());
         }
-        let _ = write!(out, "  meet: {}", self.instruction_on_gear(gear_teeth));
+        let instruction = self.instruction_on_gear(gear_teeth);
+        let noted = with_typed_note(&instruction, self.note.as_deref());
+        let _ = write!(out, "  meet: {noted}");
         if let Some(cheater) = self.cheater_offset_deg {
             let _ = write!(out, "  cheater: {cheater:+.2} deg");
         }
@@ -349,7 +375,7 @@ impl CutSheetRow {
 
 /// Formats a tier's whole index list for the printed sheets (the text sheet and the HTML sheet).
 ///
-/// `"-"` for an empty list (a single facet at azimuth 0), else each position through
+/// `"-"` for an empty list (the tier lists no position), else each position through
 /// [`format_sheet_index`] joined with `"-"`, as the cutting-instructions template writes
 /// them: `96-08-16-24`.
 #[must_use]
@@ -370,14 +396,11 @@ pub fn format_sheet_indices(indices: &[f64]) -> String {
 /// `"120"`), a fractional position keeps two decimals with its whole part padded the same way
 /// (`"03.50"`, `"11.50"`).
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "index is within 1e-9 of a whole index-wheel tooth count, far inside the i64 range"
-)]
 pub fn format_sheet_index(index: f64) -> String {
     if (index - index.round()).abs() < 1e-9 {
-        // Through an integer so a `-0.0` prints as `00`, not `-0`.
-        format!("{:02}", index.round() as i64)
+        // Adding `0.0` turns a rounded `-0.0` into `0.0`, so it prints as `00`, not `-0`.
+        let whole = index.round() + 0.0;
+        format!("{whole:02.0}")
     } else {
         format!("{index:05.2}")
     }

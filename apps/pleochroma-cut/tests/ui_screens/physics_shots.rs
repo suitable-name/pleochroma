@@ -9,21 +9,20 @@
 //! `scenarios/coverage/rows_physics.rs` drives its callbacks instead.
 
 use crate::{
-    axis_shots::section_into_view,
-    dialog_shots::{card_shot, open_material_editor, scroll_to_label, wait_component},
-    kit::{Rect, Sc, click_first, find_inherits, rect_of},
+    dialog_shots::{card_shot, open_material_editor, wait_component},
+    frame::{Pane, ScreenRect, card_rect, find_inherits, heading, rect_of, stone_card_to_top},
+    kit::{INSPECTOR_SCROLL, Sc, click_first},
     nav::{CROWN_TIER, FVS, STUDIO},
-    support::app::pump,
+    support::{ElementHandle, WindowView, app::pump},
 };
 use pleochroma_cut::{
     EditorModel, FacetingMachineModel, ParametersModel, PhysicscolorModel, PreferencesModel,
     RenderEffectsModel, SurfaceModel,
 };
+use pleochroma_cut_test_support::shot_rules::holds_row;
 use slint::{ComponentHandle, Model};
 use uiprobe::screenshot::Shot;
 
-/// How far one wheel step scrolls a dialog, in logical pixels.
-const WHEEL_STEP: f32 = 300.0;
 /// The edge band these shots set, in model units, and its wear.
 const SHOWN_EDGE: (f32, f32) = (0.05, 0.4);
 /// The grade index the surface shots give the selected tier (2 is Fine).
@@ -51,18 +50,13 @@ fn choose_first_preset(sc: &Sc<'_, '_>) -> Result<(), String> {
 }
 
 /// Widens the edge band so the wear slider shows.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "a `prepare` step of `stone_group`, which all return a result"
-)]
-fn widen_edges(sc: &Sc<'_, '_>) -> Result<(), String> {
+fn widen_edges(sc: &Sc<'_, '_>) {
     let ui = sc.ui();
     let effects = ui.global::<RenderEffectsModel>();
     effects.set_edge_width(SHOWN_EDGE.0);
     effects.set_edge_wear(SHOWN_EDGE.1);
     effects.invoke_edges_edited();
     pump(800);
-    Ok(())
 }
 
 /// Turns the Play-of-Color / Schiller group on.
@@ -79,16 +73,16 @@ fn structure_on(sc: &Sc<'_, '_>) -> Result<(), String> {
     Ok(())
 }
 
-/// The Stone tab of a design in `material`, prepared by `prepare`, scrolled to the section
-/// `component`, cropped to the side panel.
+/// The Stone tab of a design in `material`, prepared by `prepare`, scrolled to the card `card`
+/// (`None`: the Play-of-Color card, whose title follows the material), cropped to the side panel.
 fn stone_group(
     sc: &Sc<'_, '_>,
     material: &str,
-    component: &str,
-    prepare: fn(&Sc<'_, '_>) -> Result<(), String>,
+    card: Option<&str>,
+    prepare: impl Fn(&Sc<'_, '_>) -> Result<(), String>,
 ) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
-    sc.show_design();
+    sc.show_design()?;
     sc.choose_material(material)?;
     // The Stone tab's folding cards (Crystal Axis, Girdle & Edges, Clarity, Play-of-Color) are read
     // when the tab mounts: open them all, then mount the tab again through another one.
@@ -101,8 +95,17 @@ fn stone_group(
     pump(1000);
     prepare(sc)?;
     pump(1000);
-    let panel = section_into_view(sc, component)?;
-    let shot = sc.snap_main()?;
+    let card = card.map_or_else(
+        || {
+            ui.global::<RenderEffectsModel>()
+                .get_structure_title()
+                .to_string()
+        },
+        str::to_owned,
+    );
+    let (panel, title) = stone_card_to_top(sc, &card)?;
+    holds_row(&format!("the heading {card:?}"), panel, Some(title))?;
+    let shot = sc.snap_aside()?;
     Ok(panel.crop(&shot))
 }
 
@@ -112,7 +115,7 @@ fn stone_group(
 ///
 /// The design or the material is missing, or the section is not on screen.
 pub fn stone_inclusions(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    stone_group(sc, "sapphire", "InclusionsSection", choose_first_preset)
+    stone_group(sc, "Sapphire", Some("Clarity"), choose_first_preset)
 }
 
 /// `physics_stone_edges.png`: the Stone tab's Abraded Edges group with a band and its wear.
@@ -121,7 +124,10 @@ pub fn stone_inclusions(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 ///
 /// As [`stone_inclusions`].
 pub fn stone_edges(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    stone_group(sc, "sapphire", "EdgesSection", widen_edges)
+    stone_group(sc, "Sapphire", Some("Girdle & Edges"), |sc| {
+        widen_edges(sc);
+        Ok(())
+    })
 }
 
 /// `physics_stone_play_of_color.png`: the Stone tab of a precious opal with Play-of-Color on.
@@ -130,12 +136,7 @@ pub fn stone_edges(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 ///
 /// As [`stone_inclusions`], or the material has no Play-of-Color group.
 pub fn stone_play_of_color(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    stone_group(
-        sc,
-        "precious opal (white)",
-        "StructureSection",
-        structure_on,
-    )
+    stone_group(sc, "Precious Opal (White)", None, structure_on)
 }
 
 /// `physics_stone_schiller.png`: the Stone tab of a labradorite with Schiller on.
@@ -144,7 +145,7 @@ pub fn stone_play_of_color(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 ///
 /// As [`stone_play_of_color`].
 pub fn stone_schiller(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    stone_group(sc, "labradorite", "StructureSection", structure_on)
+    stone_group(sc, "Labradorite", None, structure_on)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -176,27 +177,17 @@ pub fn surface_inspector(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.set_inspector_tab(0);
     sc.expand_inspector();
     grade_selected_tier(sc)?;
-    let mut section = None;
-    for _ in 0..30 {
-        section = find_inherits(&sc.view(), "SurfaceFinishSection");
-        if section.is_some() {
-            break;
-        }
-        let view = sc.view();
-        if let Some(inspector) = find_inherits(&view, "EditorInspector") {
-            let area = inspector
-                .query_descendants()
-                .match_inherits("ScrollView")
-                .find_first();
-            area.as_ref().unwrap_or(&inspector).scroll(0.0, -WHEEL_STEP);
-        }
-        pump(150);
-    }
-    let section =
-        section.ok_or_else(|| "the Surface Finish section never came into view".to_owned())?;
+    let ui = sc.ui();
+    let pane = Pane::by_id(&ui, "MainWindow", INSPECTOR_SCROLL)?;
+    let section = pane.bring_to_top("the Surface Finish section", |view| {
+        find_inherits(view, "SurfaceFinishSection")
+    })?;
     pump(300);
-    let shot = sc.snap_main()?;
-    Ok(Rect::of(&section).crop(&shot))
+    let shot = sc.snap_aside()?;
+    let shown = pane
+        .visible(section)
+        .ok_or_else(|| "the Surface Finish section is not in the picture".to_owned())?;
+    Ok(shown.crop(&shot))
 }
 
 /// `physics_surface_overlay.png`: the Design place in Solid shading with Show Surface Finish on.
@@ -208,7 +199,7 @@ pub fn surface_overlay(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     sc.select_tier(CROWN_TIER)?;
     grade_selected_tier(sc)?;
-    sc.set_view_mode(0);
+    sc.set_view_mode(0)?;
     let ui = sc.ui();
     let surface = ui.global::<SurfaceModel>();
     surface.set_show_overlay(true);
@@ -241,36 +232,31 @@ pub fn faceting_machine(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     machine.set_mast_distance_mm(35.0);
     machine.invoke_value_changed();
     pump(500);
-    scroll_to_label(sc, "PreferencesDialog", "Reset to the Plain Machine")?;
+    let pane = Pane::largest_in(&ui, "MainWindow", "PreferencesDialog")?;
+    let title = pane.bring_to_top("the Faceting Machine heading", heading("Faceting Machine"))?;
     pump(300);
+    let card = card_rect(&sc.view(), "PreferencesDialog")?;
+    holds_row("the heading \"Faceting Machine\"", card, Some(title))?;
     card_shot(sc, "PreferencesDialog")
 }
 
-/// Scrolls the scroll area of the dialog `component` on by `dy` logical pixels.
-fn scroll_dialog(sc: &Sc<'_, '_>, component: &str, dy: f32) {
-    let view = sc.view();
-    if let Some(root) = find_inherits(&view, component) {
-        let area = root
-            .query_descendants()
-            .match_inherits("ScrollView")
-            .find_first();
-        area.as_ref().unwrap_or(&root).scroll(0.0, -dy);
-    }
-    pump(300);
-}
-
-/// The Gem Material Editor on a sapphire, scrolled to the control labelled `anchor`, and on by
-/// `extra` logical pixels so the section's rows show; `then` runs once the anchor is on screen.
+/// The Gem Material Editor on a sapphire with the heading `name` (found by `title`) at the top of
+/// its scroll area; `then` runs once the heading is on screen.
 fn material_section(
     sc: &Sc<'_, '_>,
-    anchor: &str,
-    extra: f32,
+    name: &str,
+    title: impl Fn(&WindowView) -> Option<ElementHandle>,
     then: impl FnOnce(&Sc<'_, '_>) -> Result<(), String>,
 ) -> Result<Shot, String> {
-    open_material_editor(sc, "sapphire")?;
-    scroll_to_label(sc, "MaterialEditorDialog", anchor)?;
+    open_material_editor(sc, "Sapphire")?;
+    let ui = sc.ui();
+    let pane = Pane::largest_in(&ui, "MainWindow", "MaterialEditorDialog")?;
+    pane.bring_to_top(name, &title)?;
     then(sc)?;
-    scroll_dialog(sc, "MaterialEditorDialog", extra);
+    let row = pane.bring_to_top(name, &title)?;
+    pump(300);
+    let card = card_rect(&sc.view(), "MaterialEditorDialog")?;
+    holds_row(&format!("the heading {name:?}"), card, Some(row))?;
     card_shot(sc, "MaterialEditorDialog")
 }
 
@@ -283,9 +269,8 @@ fn press(sc: &Sc<'_, '_>, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Sets the prefill of `PhysicscolorModel` for a sapphire, a doubly refracting material. A
-/// built-in material otherwise opens with the Cubic / Isotropic defaults, which hide the
-/// Per-Axis Curves section.
+/// Prefill a doubly refracting sapphire so the Per-Axis Curves section is visible.
+/// The editor's initial isotropic character hides the section.
 fn propose_sapphire_optics(sc: &Sc<'_, '_>) {
     let ui = sc.ui();
     let physics = ui.global::<PhysicscolorModel>();
@@ -309,11 +294,17 @@ fn propose_sapphire_optics(sc: &Sc<'_, '_>) {
 ///
 /// The design or the material is missing, or the section does not come into view.
 pub fn material_curves(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    open_material_editor(sc, "sapphire")?;
+    open_material_editor(sc, "Sapphire")?;
     propose_sapphire_optics(sc);
-    scroll_to_label(sc, "MaterialEditorDialog", "Per-Axis Curves:")?;
+    let ui = sc.ui();
+    let pane = Pane::largest_in(&ui, "MainWindow", "MaterialEditorDialog")?;
+    let name = "Per-Axis Curves:";
+    pane.bring_to_top(name, heading("Per-Axis Curves:"))?;
     press(sc, "Curves")?;
-    scroll_dialog(sc, "MaterialEditorDialog", WHEEL_STEP);
+    let title = pane.bring_to_top(name, heading("Per-Axis Curves:"))?;
+    pump(300);
+    let card = card_rect(&sc.view(), "MaterialEditorDialog")?;
+    holds_row("the heading \"Per-Axis Curves:\"", card, Some(title))?;
     card_shot(sc, "MaterialEditorDialog")
 }
 
@@ -323,10 +314,15 @@ pub fn material_curves(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 ///
 /// As [`material_curves`].
 pub fn material_families(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    material_section(sc, "Inclusion Families:", WHEEL_STEP, |sc| {
-        press(sc, "Add Family")?;
-        press(sc, "Add Family")
-    })
+    material_section(
+        sc,
+        "Inclusion Families:",
+        heading("Inclusion Families:"),
+        |sc| {
+            press(sc, "Add Family")?;
+            press(sc, "Add Family")
+        },
+    )
 }
 
 /// `physics_material_structure.png`: the Play-of-Color section with the switch on.
@@ -335,7 +331,7 @@ pub fn material_families(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 ///
 /// As [`material_curves`].
 pub fn material_structure(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    material_section(sc, "Play-of-Color", WHEEL_STEP * 2.0, |sc| {
+    material_section(sc, "Play-of-Color", heading("Play-of-Color"), |sc| {
         press(sc, "Play-of-Color")
     })
 }

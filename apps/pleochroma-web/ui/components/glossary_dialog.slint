@@ -1,0 +1,209 @@
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { KitIconButton, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
+import { GlossaryModel } from "../models/glossary_model.slint";
+
+// The glossary dialog (Help > Glossary): every term of Appendix A of the manual, with a
+// search box that narrows the list as you type. Ported from the desktop's dialog in the
+// browser's widgets, without the manual buttons. Mounted by `app.slint` while
+// `GlossaryModel.open`; Rust (`src/app/glossary.rs`) fills `rows`, `total` and `status`.
+export component GlossaryDialog inherits Rectangle {
+    background: Theme.overlay-backdrop;
+
+    // The search box takes the keyboard as soon as the dialog opens.
+    init => { glossary_search.focus(); }
+
+    // The backdrop: a click outside the card closes the dialog.
+    TouchArea {
+        clicked => { GlossaryModel.open = false; }
+    }
+
+    // Wraps the card so Escape closes the dialog wherever the focus is inside it. Anything
+    // else the search box does not take is left alone, so Tab still moves between controls.
+    card_keys := FocusScope {
+        width: min(600px, root.width - 40px);
+        height: min(660px, root.height - 40px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                GlossaryModel.open = false;
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            background: Theme.bg-card;
+            border-radius: Theme.radius-md;
+            border-width: 1px;
+            border-color: Theme.border-medium;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: Theme.toast-shadow;
+            clip: true;
+
+            // Isolates clicks inside the card from the backdrop behind, and hands the
+            // keyboard back to the search box after a click on the card.
+            TouchArea {
+                clicked => { glossary_search.focus(); }
+            }
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Glossary";
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: GlossaryModel.status == 0 ? "Loading..."
+                            : GlossaryModel.status == 1
+                            ? (GlossaryModel.rows.length == GlossaryModel.total
+                            ? GlossaryModel.total + " terms"
+                            : GlossaryModel.rows.length + " of " + GlossaryModel.total + " terms")
+                            : "";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    KitIconButton {
+                        d: KitIcons.close;
+                        size: 26px;
+                        icon-size: 14px;
+                        label: "Close the glossary (Esc)";
+                        hint: "Close the glossary (Esc)";
+                        clicked => { GlossaryModel.open = false; }
+                    }
+                }
+
+                Text {
+                    text: "The words the program uses for cutting and for optics.";
+                    font-size: 11px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 28px;
+                    background: Theme.bg-input;
+                    border-radius: Theme.radius-sm;
+                    border-width: 1px;
+                    border-color: glossary_search.has-focus ? Theme.accent-cyan : Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+
+                        Text {
+                            text: "\u{1F50D}";
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+
+                            glossary_search := LineEdit {
+                                height: 22px;
+                                text <=> GlossaryModel.query;
+                                placeholder-text: "Search the terms";
+                                accessible-label: "Search the Terms";
+                                edited => { GlossaryModel.search(self.text); }
+                            }
+                        }
+
+                        if GlossaryModel.query != "": KitIconButton {
+                            d: KitIcons.close;
+                            size: 20px;
+                            icon-size: 10px;
+                            label: "Clear the Search";
+                            hint: "Clear the search and list every term again.";
+                            clicked => {
+                                // The button goes with the text; the field takes the keys.
+                                if self.held { glossary_search.focus(); }
+                                GlossaryModel.query = "";
+                                GlossaryModel.search("");
+                            }
+                        }
+                    }
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    // The content is laid out at the visible width, so the explanations wrap.
+                    content-width: self.visible-width;
+
+                    VerticalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        if GlossaryModel.status == 0: Text {
+                            text: "Loading the glossary...";
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                        }
+
+                        if GlossaryModel.status == 2: Text {
+                            text: "The glossary could not be loaded. Check the connection and open it again.";
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+
+                        if GlossaryModel.status == 1 && GlossaryModel.rows.length == 0: Text {
+                            text: "No term matches \"" + GlossaryModel.query + "\".";
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+
+                        for entry in GlossaryModel.rows: VerticalLayout {
+                            spacing: 2px;
+
+                            Text {
+                                text: entry.term;
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.accent-cyan;
+                                wrap: word-wrap;
+                            }
+
+                            StyledText {
+                                text: entry.text;
+                                default-color: Theme.text-secondary;
+                                default-font-size: 12px;
+                                link-color: Theme.accent-cyan;
+                                accessible-role: text;
+                                accessible-label: entry.words;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    Button {
+                        text: "Close";
+                        primary: true;
+                        clicked => { GlossaryModel.open = false; }
+                    }
+                }
+            }
+        }
+    }
+}

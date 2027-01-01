@@ -2,6 +2,7 @@
 
 use crate::cli::{
     GlobalFlags, HelpTopic, LaunchMode, launch_mode, parse, requests_window, take_global_flags,
+    wants_version,
 };
 use std::path::PathBuf;
 
@@ -9,105 +10,116 @@ fn argv(items: &[&str]) -> Vec<String> {
     items.iter().map(std::string::ToString::to_string).collect()
 }
 
+/// Root, render, serve and join invocations from before the global flags.
+const BASE_INVOCATIONS: &[&[&str]] = &[
+    &[],
+    &["--help"],
+    &["-h"],
+    &["--version"],
+    &["frobnicate"],
+    &["render", "--help"],
+    &[
+        "render",
+        "--scene",
+        "s.json",
+        "--out",
+        "o.png",
+        "--width",
+        "64",
+        "--height",
+        "48",
+        "--samples",
+        "4",
+        "--threads",
+        "2",
+        "--only-cpu",
+    ],
+    &["render", "--scene", "s.json"],
+    &["serve", "--insecure-no-tls"],
+    &[
+        "serve",
+        "--bind",
+        "127.0.0.1:7900",
+        "--ca",
+        "ca.pem",
+        "--cert",
+        "server.pem",
+        "--key",
+        "server.key",
+        "--render",
+        "--max-connections",
+        "8",
+    ],
+    &["serve", "--help"],
+    &["serve", "--no-such-flag"],
+    &["join", "127.0.0.1:7880", "--slots", "3"],
+    &[
+        "join",
+        "--coordinator",
+        "127.0.0.1:7880",
+        "--token",
+        "GW1-abc",
+    ],
+    &["join", "--help"],
+];
+
+/// Certificate commands from the same parser, including help and invalid commands.
+const CERT_INVOCATIONS: &[&[&str]] = &[
+    &["cert", "init", "--dir", "pki"],
+    &[
+        "cert",
+        "issue-server",
+        "--dir",
+        "pki",
+        "--host",
+        "box",
+        "--ip",
+        "10.0.0.2",
+    ],
+    &[
+        "cert",
+        "issue-client",
+        "--dir",
+        "pki",
+        "--name",
+        "laptop",
+        "--out",
+        "bundle",
+        "--role",
+        "worker",
+    ],
+    &[
+        "cert",
+        "issue-token",
+        "--ca",
+        "pki/ca.pem",
+        "--admin-addr",
+        "127.0.0.1:7879",
+        "--name",
+        "phone",
+    ],
+    &[
+        "cert",
+        "claim",
+        "--token",
+        "GV1-abc",
+        "--addr",
+        "127.0.0.1:7879",
+        "--out",
+        "bundle",
+    ],
+    &["cert", "claim", "--help"],
+    &["cert", "bogus"],
+];
+
 /// Every command line the parser knew before the global flags: good ones, bad ones, help.
 fn old_invocations() -> Vec<Vec<String>> {
-    let lines: &[&[&str]] = &[
-        &[],
-        &["--help"],
-        &["-h"],
-        &["--version"],
-        &["frobnicate"],
-        &["render", "--help"],
-        &[
-            "render",
-            "--scene",
-            "s.json",
-            "--out",
-            "o.png",
-            "--width",
-            "64",
-            "--height",
-            "48",
-            "--samples",
-            "4",
-            "--threads",
-            "2",
-            "--only-cpu",
-        ],
-        &["render", "--scene", "s.json"],
-        &["serve", "--insecure-no-tls"],
-        &[
-            "serve",
-            "--bind",
-            "127.0.0.1:7900",
-            "--ca",
-            "ca.pem",
-            "--cert",
-            "server.pem",
-            "--key",
-            "server.key",
-            "--render",
-            "--max-connections",
-            "8",
-        ],
-        &["serve", "--help"],
-        &["serve", "--no-such-flag"],
-        &["join", "127.0.0.1:7880", "--slots", "3"],
-        &[
-            "join",
-            "--coordinator",
-            "127.0.0.1:7880",
-            "--token",
-            "GW1-abc",
-        ],
-        &["join", "--help"],
-        &["cert", "init", "--dir", "pki"],
-        &[
-            "cert",
-            "issue-server",
-            "--dir",
-            "pki",
-            "--host",
-            "box",
-            "--ip",
-            "10.0.0.2",
-        ],
-        &[
-            "cert",
-            "issue-client",
-            "--dir",
-            "pki",
-            "--name",
-            "laptop",
-            "--out",
-            "bundle",
-            "--role",
-            "worker",
-        ],
-        &[
-            "cert",
-            "issue-token",
-            "--ca",
-            "pki/ca.pem",
-            "--admin-addr",
-            "127.0.0.1:7879",
-            "--name",
-            "phone",
-        ],
-        &[
-            "cert",
-            "claim",
-            "--token",
-            "GV1-abc",
-            "--addr",
-            "127.0.0.1:7879",
-            "--out",
-            "bundle",
-        ],
-        &["cert", "claim", "--help"],
-        &["cert", "bogus"],
-    ];
-    lines.iter().map(|items| argv(items)).collect()
+    BASE_INVOCATIONS
+        .iter()
+        .chain(CERT_INVOCATIONS)
+        .copied()
+        .map(argv)
+        .collect()
 }
 
 /// `--headless` at the front, in every middle position and at the end leaves `argv`
@@ -308,7 +320,7 @@ fn version_is_a_command_of_its_own() {
 /// it needs no more than the line itself: this is the rule `main` applies first.
 #[test]
 fn a_version_request_is_known_before_anything_starts() {
-    use crate::cli::{version_line, wants_version};
+    use crate::cli::version_line;
     assert!(wants_version(&argv(&["--version"])));
     assert!(wants_version(&argv(&["-V"])));
     // After the global flags are taken out, and with the start-up switches before it.
@@ -329,6 +341,31 @@ fn a_version_request_is_known_before_anything_starts() {
         format!("pleochroma-worker {}", env!("CARGO_PKG_VERSION"))
     );
     assert!(!text.contains('\n'));
+}
+
+/// `--licenses` is accepted by the parser, is answered before anything starts (like
+/// `--version`), is on the help page and prints both licenses.
+#[test]
+fn the_licenses_flag_prints_the_program_and_the_font_license() {
+    use crate::cli::{Command, licenses_text, program_license_first_line, wants_licenses};
+    assert_eq!(parse(&argv(&["--licenses"])), Ok(Command::Licenses));
+    assert!(wants_licenses(&argv(&["--licenses"])));
+    assert!(wants_licenses(&argv(&["--no-update-check", "--licenses"])));
+    assert!(wants_licenses(&argv(&[
+        "--radv-workaround",
+        "off",
+        "--licenses"
+    ])));
+    assert!(!wants_licenses(&argv(&["--licenses", "--help"])));
+    assert!(!wants_licenses(&argv(&["serve", "--licenses"])));
+    assert!(!wants_licenses(&argv(&["--version"])));
+    assert!(!wants_version(&argv(&["--licenses"])));
+    assert!(!requests_window(&argv(&["--licenses"])));
+    assert!(HelpTopic::Root.usage().contains("--licenses"));
+    let text = licenses_text();
+    assert!(text.contains(program_license_first_line()), "{text}");
+    assert!(text.contains("Noto Sans 2.015"), "{text}");
+    assert!(text.contains("SIL OPEN FONT LICENSE Version 1.1"), "{text}");
 }
 
 #[test]

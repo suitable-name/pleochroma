@@ -1,8 +1,8 @@
-//! Choosing the final set for diversity (blueprint 4.4).
+//! Choosing the final set for diversity.
 //!
 //! Input: every finalist, fully scored, as a [`Contender`]. Output: at most N paths, by index into
 //! the input, in the order shown. The selection is a pure function of figures, so it is tested
-//! without a search. The steps are the blueprint's:
+//! without a search. The steps are:
 //!
 //! 1. **Admission.** A finalist is admitted when its utility is positive. When nothing fired (a
 //!    "what else could this be" run) one that is not worse than the base, utility 0 or more, is
@@ -42,43 +42,43 @@ pub const MIN_STEP_GAIN: f32 = 0.05;
 
 /// The weight of the similarity penalty in the greedy pick.
 ///
-/// Start value until the calibration (blueprint 4.4: 0.5).
+/// Start value until the calibration (0.5).
 pub const DIVERSITY_LAMBDA: f32 = 0.5;
 
 /// The most paths of one family a result holds.
 ///
-/// Start value until the calibration (blueprint 4.4: 2).
+/// Start value until the calibration (2).
 pub const MAX_PER_FAMILY: usize = 2;
 
 /// The weight of the family one-hot in the descriptor.
 ///
-/// Start value until the calibration (blueprint 4.4: 1.0).
+/// Start value until the calibration (1.0).
 pub const DESCRIPTOR_FAMILY_WEIGHT: f32 = 1.0;
 
 /// The change of the center's share of the viewer's reflection that counts as one unit in the
 /// descriptor, in percentage points.
 ///
-/// Placeholder start value (the blueprint names none) until the calibration.
+/// Start value until the calibration.
 pub const DESCRIPTOR_OBSERVER_SCALE_PCT: f32 = 10.0;
 
 /// The change of the center's light mix (0 to 1) that counts as one unit in the descriptor.
 ///
-/// Placeholder start value (the blueprint names none) until the calibration.
+/// Start value until the calibration.
 pub const DESCRIPTOR_LIGHT_MIX_SCALE: f32 = 0.15;
 
 /// The change of the face's lit-edge share that counts as one unit in the descriptor, in
 /// percentage points.
 ///
-/// Placeholder start value (the blueprint names none) until the calibration.
+/// Start value until the calibration.
 pub const DESCRIPTOR_SPARKLE_SCALE_PCT: f32 = 5.0;
 
 /// The change of the face's static area that counts as one unit in the descriptor, in percentage
 /// points.
 ///
-/// Placeholder start value (the blueprint names none) until the calibration.
+/// Start value until the calibration.
 pub const DESCRIPTOR_STATIC_SCALE_PCT: f32 = 10.0;
 
-/// How many figure deltas the descriptor holds (blueprint 4.4, step 3).
+/// How many figure deltas the descriptor holds.
 pub const DELTA_COUNT: usize = 8;
 
 /// The length of a descriptor: the family one-hot, the three blocks, the facet-count sign and the
@@ -130,7 +130,7 @@ pub struct SelectionRules<'a> {
     pub weakness_order: &'a [WeaknessKind],
 }
 
-/// The normalised changes of eight figures from `base` to `candidate` (blueprint 4.4, step 3).
+/// The normalised changes of eight figures from `base` to `candidate`.
 ///
 /// The figures are table-up brilliance, table-up windowing, rated tilt brilliance, the center's viewer's reflection,
 /// the center's light mix, the face's sparkle, the face's static area and the yield, each divided
@@ -142,11 +142,32 @@ pub fn figure_deltas(base: &PathFigures, candidate: &PathFigures) -> [f32; DELTA
         (Some(was), Some(now)) if was > 0.0 => relative_percent(was, now),
         _ => 0.0,
     };
+    // Placeholder figures of a stone with no geometry are not compared: no change.
+    let comparable = before.table_up.measured && after.table_up.measured;
+    let table_up_change = |after_pct: f32, before_pct: f32, scale: f32| {
+        if comparable {
+            (after_pct - before_pct) / scale
+        } else {
+            0.0
+        }
+    };
     [
-        (after.table_up.brilliance_pct - before.table_up.brilliance_pct)
-            / TABLE_UP_BRILLIANCE_SCALE,
-        (after.table_up.windowing_pct - before.table_up.windowing_pct) / TABLE_UP_WINDOWING_SCALE,
-        (after.tilt_means.brilliance - before.tilt_means.brilliance) / RATED_TILT_BRILLIANCE_SCALE,
+        table_up_change(
+            after.table_up.brilliance_pct,
+            before.table_up.brilliance_pct,
+            TABLE_UP_BRILLIANCE_SCALE,
+        ),
+        table_up_change(
+            after.table_up.windowing_pct,
+            before.table_up.windowing_pct,
+            TABLE_UP_WINDOWING_SCALE,
+        ),
+        // The tilt means of a stone with no geometry hold no reading (see `trace_small_tilts`).
+        table_up_change(
+            after.tilt_means.brilliance,
+            before.tilt_means.brilliance,
+            RATED_TILT_BRILLIANCE_SCALE,
+        ),
         (after.pattern.center.observer_pct - before.pattern.center.observer_pct)
             / DESCRIPTOR_OBSERVER_SCALE_PCT,
         (after.pattern.center.zone_evenness - before.pattern.center.zone_evenness)
@@ -159,15 +180,11 @@ pub fn figure_deltas(base: &PathFigures, candidate: &PathFigures) -> [f32; DELTA
 }
 
 /// The relative change from `was` to `now`, in percent.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a relative percentage fits f32 easily; the figures are stored as f32"
-)]
 fn relative_percent(was: f64, now: f64) -> f32 {
-    (100.0 * (now - was) / was) as f32
+    pleochroma::cast::f64_to_f32(100.0 * (now - was) / was)
 }
 
-/// The descriptor of a finalist (blueprint 4.4, step 3).
+/// The descriptor of a finalist.
 ///
 /// It holds the families (multi-hot: every family of the chain sets its slot to
 /// [`DESCRIPTOR_FAMILY_WEIGHT`]), the blocks touched (crown, pavilion, girdle), the sign of the

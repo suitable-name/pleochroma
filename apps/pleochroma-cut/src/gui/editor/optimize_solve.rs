@@ -1,6 +1,6 @@
 //! The cancellable "Optimize" action, run off the UI thread.
 //!
-//! It follows the shape of `deep_solve.rs`: `thread::spawn`, an `Arc<AtomicBool>` cancel
+//! It follows the shape of `deep_solve.rs`: a worker thread, an `Arc<AtomicBool>` cancel
 //! flag and `Weak::upgrade_in_event_loop` progress.
 //!
 //! [`spawn_optimize_run`] is the Optimize tab's entry point. Retarget's Optimize mode has
@@ -30,45 +30,49 @@
 //!
 //! A run that varies anchored tiers needs each tier's hinge, which needs a solved design.
 //! The worker solves once and measures them, because the UI thread must never solve
-//! synchronously and its cached solve may be a frame behind the design.
+//! synchronously and its cached solve may be a frame behind the design. The angle ranges, the
+//! number of movable tiers and the lanes of the run are planned from that one solve too.
 //!
 //! # Cancellation is a real mid-search checkpoint
 //!
 //! `optimize_design` polls `cancel` once per tier decision, so the search stops within one
-//! `evaluate_candidate_pair` call. The accepted end point of a run that changed something is
-//! then still scored in full (a validating solve and one tilt sweep), and that scoring cannot be
-//! interrupted, so the result arrives after that scoring and not at once. Unlike `deep_solve`, a
-//! cancelled run keeps its partial [`OptimizeRunOutcome::Cancelled`] result rather than
-//! discarding it.
+//! `evaluate_candidate_pair` call. The final scoring of the end point (a validating solve and one
+//! tilt sweep) polls the flag too, so the result arrives at once. A run cancelled before its end
+//! point was scored reports the design unchanged. Unlike `deep_solve`, a cancelled run keeps its
+//! [`OptimizeRunOutcome::Cancelled`] result rather than discarding it.
+//!
+//! The callbacks in `callbacks::solve_actions` start a run. The candidate the cutter keeps is
+//! applied by `pleochroma_editor::optimize_view::apply_candidate` as one undo step, with the
+//! tiers that follow a relation, never straight into `Design`.
 
-// Started by the `setup_optimize_*` callbacks in `callbacks::solve_actions`. A kept result
-// goes through `pleochroma_editor::optimize_view::apply_candidate` (one undoable
-// `Edit::ModifyTier` per changed tier), never straight into `Design`, so it stays in the
-// undo history like every other edit.
+mod ticker;
 
-use super::material_lookup::{EditorMaterialLookup, resolved_gem_material};
+#[cfg(test)]
+mod manual_tests;
+
+use crate::gui::{
+    background::panic_text,
+    thread_start::{refusal_sentence, start_thread},
+};
 use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{
-    Design, DesignSolveError, MaterialSelection, OptimizeConfig, OptimizeOptions, OptimizeResult,
-    SearchHooks, free_tier_indices_with,
+    Design, DesignSolveError, OptimizeResult, SearchHooks, free_tier_indices_with,
     optimize::{SearchStage, StartProgress, inclusive_max_evaluations_for},
     optimize_design_with,
 };
-use pleochroma_editor::{
-    material_lookup::{optimize_needs_model_width, sized_material_for_optimize},
-    optimize_view::measure_anchor_hinges,
-    solve_policy::design_to_gpu_planes_from_solved,
+use pleochroma_editor::optimize_view::{
+    RunDraft, RunPlan, optimize_availability, planned_lanes, prepare_optimize_material,
 };
 use slint::{ComponentHandle, Weak};
 use std::{
-    collections::BTreeSet,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use ticker::{TickerFeeds, finish_run, spawn_ticker};
 
 /// Progress redraw interval. Cheap next to a search that takes hundreds of milliseconds to
 /// hundreds of seconds (see `pleochroma_cut_core::optimize`'s "Cost first" section).
@@ -103,32 +107,57 @@ pub struct OptimizeSolveProgress {
     pub elapsed: Duration,
 }
 
-/// The latest [`StartProgress`] as atomics the worker's hook writes and the ticker reads.
-/// `count == 0` means no report yet.
+/// The latest [`StartProgress`], published as one value under a mutex so the ticker never
+/// reads an index, count and score from different reports (three
+/// independently relaxed atomics did not publish one coherent tuple). `None` means no report
+/// yet.
 #[derive(Default)]
 struct StartCell {
-    index: AtomicUsize,
-    count: AtomicUsize,
-    best_bits: AtomicU32,
+    latest: Mutex<Option<StartProgress>>,
 }
 
 impl StartCell {
     fn store(&self, progress: StartProgress) {
-        self.index.store(progress.index, Ordering::Relaxed);
-        self.best_bits
-            .store(progress.best_fast_score.to_bits(), Ordering::Relaxed);
-        // Written last: a reader that sees a count sees an index no older than it.
-        self.count.store(progress.count, Ordering::Relaxed);
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(progress);
     }
 
     fn load(&self) -> Option<StartProgress> {
-        let count = self.count.load(Ordering::Relaxed);
-        (count > 0).then(|| StartProgress {
-            index: self.index.load(Ordering::Relaxed),
-            count,
-            best_fast_score: f32::from_bits(self.best_bits.load(Ordering::Relaxed)),
-        })
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// Runs the worker's `work`, turning a panic into its message so the caller can still finish
+/// the run (stop the ticker, deliver an outcome). Without it a panicking
+/// worker leaves the ticker running and the UI busy forever.
+fn catch_worker<R>(work: impl FnOnce() -> R) -> Result<R, String> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|payload| panic_text(payload.as_ref()).to_owned())
+}
+
+/// Makes the worker panic once when the UI harness armed it, so a
+/// scenario can watch the run end with `Panicked` instead of leaving the ticker and the busy
+/// flag behind. The payload is unwound without the panic hook, as a real panic's message is
+/// carried by [`catch_worker`].
+#[cfg(feature = "ui-harness")]
+fn injected_worker_panic() {
+    if crate::harness_support::take_optimize_panic() {
+        std::panic::resume_unwind(Box::new("injected Optimize worker panic"));
+    }
+}
+
+/// Without the harness there is nothing to inject.
+#[cfg(not(feature = "ui-harness"))]
+const fn injected_worker_panic() {}
+
+/// Whether a progress tick delivered on the UI thread may still paint: not after the run's
+/// cancel flag was raised.
+fn tick_may_paint(cancel: &AtomicBool) -> bool {
+    !cancel.load(Ordering::Relaxed)
 }
 
 /// The "start K of N" report worth showing at `stage`: dropped once the polish (and the final
@@ -148,31 +177,50 @@ const fn start_for_stage(
 /// the ranked candidates and the mast changes).
 pub enum OptimizeRunOutcome {
     /// The search finished.
-    Completed { result: OptimizeResult },
-    /// Cancelled. `result` is the partial result found before the checkpoint fired.
-    Cancelled { result: OptimizeResult },
+    Completed { run: SearchedRun },
+    /// Cancelled. `run` holds the partial result found before the checkpoint fired.
+    Cancelled { run: SearchedRun },
+    /// Cancelled before the search produced anything: the baseline solve or scoring saw the
+    /// cancel flag. Nothing was searched, so no result is held and no error is shown.
+    CancelledBeforeResult,
     /// `design` did not solve: a block lacks a
     /// [`pleochroma_cut_core::design::MeetConstraint::ScaleReference`] anchor, or a
     /// [`pleochroma_cut_core::TierTarget`] cannot be resolved. The search never started.
     Failed { error: DesignSolveError },
+    /// The design's material cannot be rated (not in the catalog, an untraceable refractive
+    /// index, or no material at all), or the settings leave nothing to run. `message` is the
+    /// editor's own sentence. The search never started, and no other material stands in for an
+    /// unusable one.
+    Refused { message: String },
+    /// The worker thread could not be created; `sentence` is the whole message for the screen.
+    NotStarted { sentence: String },
+    /// The worker thread panicked; `message` is the panic text. The run is over and nothing
+    /// was searched to the end.
+    Panicked { message: String },
+}
+
+/// What a search that ran found, and the lanes it used.
+pub struct SearchedRun {
+    /// The best outcome, the ranked candidates and the mast changes.
+    pub result: OptimizeResult,
+    /// How many lanes the run used.
+    pub lanes: usize,
 }
 
 /// Everything [`spawn_optimize_run`]'s worker thread needs, moved onto it. Bundled so the
 /// function signature stays short.
 pub struct OptimizeRunRequest {
-    pub design: Design,
-    pub material_selection: MaterialSelection,
+    /// The design to search. Its own material selection is what the objective rates.
+    pub design: Arc<Design>,
     /// The catalogue's custom materials when Optimize was launched. The objective uses the
-    /// same resolved material as the viewport (via [`resolved_gem_material`]), including any
+    /// same resolved material as the viewport (via `design_stone_material`), including any
     /// `refractive_index_override`.
-    pub custom_materials: Vec<GemMaterial>,
-    pub config: OptimizeConfig,
-    /// What may change beyond the search knobs. With `vary_anchored` on, the worker fills
-    /// `anchor_hinges` itself.
-    pub options: OptimizeOptions,
-    /// The tiers anchored variation is limited to ("Only selected tiers"); `None` means
-    /// every tier that may vary.
-    pub only_tiers: Option<BTreeSet<usize>>,
+    pub custom_materials: Arc<Vec<GemMaterial>>,
+    /// The read form: the search knobs, what may change, the selection and the typed ranges.
+    /// The worker completes it with the hinges of its solve.
+    pub draft: RunDraft,
+    /// How many threads the machine offers, for the lanes of the run.
+    pub available_threads: usize,
 }
 
 /// Spawns the search worker and its progress ticker off the UI thread.
@@ -207,346 +255,170 @@ where
     // Covers screening, the coordinate stage and each kept start's polish. The worker
     // refines the free-tier count once the hinges are known.
     let max_evaluations = Arc::new(AtomicUsize::new(inclusive_max_evaluations_for(
-        &request.config,
-        request.options.keep_candidates,
-        free_tier_indices_with(&request.design, &request.options).len(),
+        &request.draft.config,
+        request.draft.options.keep_candidates,
+        free_tier_indices_with(&request.design, &request.draft.options).len(),
     )));
     let max_evaluations_ticker = Arc::clone(&max_evaluations);
 
-    // Ticker: throttles UI redraws. It reads the real evaluation count, never an estimate.
-    thread::spawn(move || {
-        let start = Instant::now();
-        loop {
-            thread::sleep(TICK_INTERVAL);
-            if done_ticker.load(Ordering::Relaxed) || cancel_ticker.load(Ordering::Relaxed) {
-                break;
-            }
-            let stage = SearchStage::from_code(stage_ticker.load(Ordering::Relaxed));
-            let progress = OptimizeSolveProgress {
-                evaluations: evaluations_ticker.load(Ordering::Relaxed),
-                max_evaluations: max_evaluations_ticker.load(Ordering::Relaxed),
-                stage,
-                start: start_for_stage(stage, start_ticker.load()),
-                elapsed: start.elapsed(),
-            };
-            let on_progress = on_progress.clone();
-            let _ = ticker_ui.upgrade_in_event_loop(move |ui| {
-                on_progress(&ui, progress);
-            });
-        }
-    });
+    let ticker = TickerFeeds {
+        cancel: cancel_ticker,
+        done: done_ticker,
+        stage: stage_ticker,
+        evaluations: evaluations_ticker,
+        max_evaluations: max_evaluations_ticker,
+        start: start_ticker,
+    };
+    // Both sides can take `on_done`, so a refused thread still ends the run.
+    let on_done = Arc::new(Mutex::new(Some(on_done)));
+    let refusal = (
+        ui_weak.clone(),
+        Arc::clone(&on_done),
+        Arc::clone(&done_flag),
+    );
 
-    thread::spawn(move || {
-        let OptimizeRunRequest {
-            design,
-            material_selection,
-            custom_materials,
-            config,
-            mut options,
-            only_tiers,
-        } = request;
-        let lookup = EditorMaterialLookup::new(&custom_materials);
-        let material = resolved_gem_material(&material_selection, &lookup);
-        let hooks = SearchHooks {
-            cancel: Some(&cancel_worker),
-            on_progress: Some(&|evaluations: usize, stage: SearchStage| {
-                evaluations_done.store(evaluations, Ordering::Relaxed);
-                stage_done.store(stage.to_code(), Ordering::Relaxed);
-            }),
-            on_start: Some(&|progress: StartProgress| start_done.store(progress)),
-        };
-        let result = prepare_run_inputs(&design, material, &mut options, only_tiers.as_ref())
-            .and_then(|material| {
-                max_evaluations.store(
-                    inclusive_max_evaluations_for(
-                        &config,
-                        options.keep_candidates,
-                        free_tier_indices_with(&design, &options).len(),
-                    ),
-                    Ordering::Relaxed,
-                );
-                optimize_design_with(&design, &material, &config, &options, &hooks)
+    let started = spawn_ticker(ticker_ui, ticker, on_progress).and_then(|()| {
+        start_thread("optimize-search", move || {
+            let hooks = SearchHooks {
+                cancel: Some(&cancel_worker),
+                on_progress: Some(&|evaluations: usize, stage: SearchStage| {
+                    evaluations_done.store(evaluations, Ordering::Relaxed);
+                    stage_done.store(stage.to_code(), Ordering::Relaxed);
+                }),
+                on_start: Some(&|progress: StartProgress| start_done.store(progress)),
+            };
+            let guarded = catch_worker(|| {
+                injected_worker_panic();
+                plan_and_search(request, &hooks, &max_evaluations)
             });
-        done_flag.store(true, Ordering::Relaxed);
-        let cancelled = cancel_worker.load(Ordering::Relaxed);
-        let outcome = run_outcome_for(cancelled, result);
-        let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-            on_done(&ui, outcome);
-        });
+            // Set on every path, a panic included, so the ticker stops.
+            done_flag.store(true, Ordering::Relaxed);
+            let cancelled = cancel_worker.load(Ordering::Relaxed);
+            let outcome = match guarded {
+                Ok(result) => run_outcome_for(cancelled, result),
+                Err(message) => OptimizeRunOutcome::Panicked { message },
+            };
+            let _ = ui_weak.upgrade_in_event_loop(move |ui| finish_run(&ui, &on_done, outcome));
+        })
+        .map(|_| ())
     });
+    if let Err(error) = started {
+        let (ui_refused, on_done, ticker_done) = refusal;
+        // Stops a ticker that did start.
+        ticker_done.store(true, Ordering::Relaxed);
+        let sentence = refusal_sentence("Optimize cannot start", &error);
+        let _ = ui_refused.upgrade_in_event_loop(move |ui| {
+            finish_run(&ui, &on_done, OptimizeRunOutcome::NotStarted { sentence });
+        });
+    }
 
     OptimizeSolveHandle { cancel }
 }
 
-/// The worker's one solve. Measures the hinges a run varying anchored tiers needs, and sizes
-/// `material` by the design's girdle diameter as the render does (see
-/// [`sized_material_for_optimize`]), so the tone objective's face-up color matches the render.
-/// The solve is skipped when neither is needed.
+/// Why a run produced nothing to search with.
+#[derive(Debug, Clone)]
+enum RunFailure {
+    /// The design does not solve.
+    Solve(DesignSolveError),
+    /// The design's material cannot be rated; the editor's sentence.
+    Material(String),
+    /// The settings cannot be run (no hinges, or nothing to move); the editor's sentence.
+    Settings(String),
+}
+
+/// What the worker's one solve prepares for the search.
+#[derive(Debug)]
+struct PreparedRun {
+    plan: RunPlan,
+    material: GemMaterial,
+    lanes: usize,
+}
+
+/// Plans the run on the worker and searches it, telling the ticker the final evaluation count.
+fn plan_and_search(
+    request: OptimizeRunRequest,
+    hooks: &SearchHooks<'_>,
+    max_evaluations: &AtomicUsize,
+) -> Result<SearchedRun, RunFailure> {
+    let OptimizeRunRequest {
+        design,
+        custom_materials,
+        draft,
+        available_threads,
+    } = request;
+    let PreparedRun {
+        plan,
+        material,
+        lanes,
+    } = prepare_run_inputs(&design, &custom_materials, draft, available_threads)?;
+    max_evaluations.store(
+        inclusive_max_evaluations_for(
+            &plan.config,
+            plan.options.keep_candidates,
+            plan.movable_tiers,
+        ),
+        Ordering::Relaxed,
+    );
+    optimize_design_with(&design, &material, &plan.config, &plan.options, hooks)
+        .map(|result| SearchedRun { result, lanes })
+        .map_err(RunFailure::Solve)
+}
+
+/// The worker's one solve. It rates the design's own material on the starting stone's planes as
+/// the render does (see `prepare_optimize_material`), so the tone objective's face-up color
+/// matches the render, then completes the draft with the hinges and ranges and counts the lanes.
 ///
 /// # Errors
 ///
-/// [`DesignSolveError`] when the design does not solve, the same error the search would give.
+/// In this order: [`RunFailure::Solve`] when the design does not solve, the same error the search
+/// would give; [`RunFailure::Material`] when the material is unusable: it is refused, never
+/// replaced; [`RunFailure::Settings`] when the draft cannot be prepared or nothing can move.
 fn prepare_run_inputs(
     design: &Design,
-    material: GemMaterial,
-    options: &mut OptimizeOptions,
-    only: Option<&BTreeSet<usize>>,
-) -> Result<GemMaterial, DesignSolveError> {
-    options.only_tiers = only.cloned();
-    let wants_size = design
-        .girdle_diameter_mm
-        .is_some_and(|mm| mm > 0.0 && mm.is_finite());
-    if !options.vary_anchored && !wants_size {
-        // Skip the solve unless the material reads the model width. Every unit reads it today,
-        // so `optimize_needs_model_width` is always true and this shortcut is never taken; the
-        // gate stays for a unit that stops needing the width. A color pattern makes the
-        // material per-mm, so it is judged after the pattern.
-        if !optimize_needs_model_width(&material, design) {
-            return Ok(sized_material_for_optimize(material, design, &[]));
-        }
+    custom: &[GemMaterial],
+    draft: RunDraft,
+    available_threads: usize,
+) -> Result<PreparedRun, RunFailure> {
+    let solved = design.solve().map_err(RunFailure::Solve)?;
+    let material = prepare_optimize_material(design, &solved, custom)
+        .map_err(RunFailure::Material)?
+        .gem;
+    let plan = draft
+        .prepare(design, Some(&solved))
+        .map_err(RunFailure::Settings)?;
+    let (available, reason) =
+        optimize_availability(design, plan.config.max_evaluations, &plan.options);
+    if !available {
+        return Err(RunFailure::Settings(reason));
     }
-    let solved = design.solve()?;
-    if options.vary_anchored {
-        measure_anchor_hinges(options, design, &solved, only);
-    }
-    let planes = design_to_gpu_planes_from_solved(design, &solved);
-    Ok(sized_material_for_optimize(material, design, &planes))
+    let lanes = planned_lanes(&plan.config, plan.movable_tiers, available_threads);
+    Ok(PreparedRun {
+        plan,
+        material,
+        lanes,
+    })
 }
 
 /// Maps the worker's result to the UI outcome. A cancelled run keeps its partial
-/// [`OptimizeResult`]. A solve failure wins even when cancelled, since it was never searched.
+/// [`OptimizeResult`]. A cancel that stopped the baseline solve or scoring is
+/// [`OptimizeRunOutcome::CancelledBeforeResult`], not a failure. Any other solve failure wins
+/// even when cancelled, since it was never searched.
 fn run_outcome_for(
     cancelled: bool,
-    result: Result<OptimizeResult, DesignSolveError>,
+    result: Result<SearchedRun, RunFailure>,
 ) -> OptimizeRunOutcome {
     match result {
-        Err(error) => OptimizeRunOutcome::Failed { error },
-        Ok(result) if cancelled => OptimizeRunOutcome::Cancelled { result },
-        Ok(result) => OptimizeRunOutcome::Completed { result },
+        Err(RunFailure::Solve(error)) if cancelled && error.is_cancelled() => {
+            OptimizeRunOutcome::CancelledBeforeResult
+        }
+        Err(RunFailure::Solve(error)) => OptimizeRunOutcome::Failed { error },
+        Err(RunFailure::Material(message) | RunFailure::Settings(message)) => {
+            OptimizeRunOutcome::Refused { message }
+        }
+        Ok(run) if cancelled => OptimizeRunOutcome::Cancelled { run },
+        Ok(run) => OptimizeRunOutcome::Completed { run },
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma_cut_core::{AngleChange, MissingAnchor, ObjectiveComponents, OptimizeOutcome};
-
-    #[test]
-    fn the_start_prefix_is_dropped_during_polish_and_kept_for_coordinate() {
-        let start = Some(StartProgress {
-            index: 2,
-            count: 5,
-            best_fast_score: 1.0,
-        });
-        assert!(start_for_stage(SearchStage::Coordinate, start).is_some());
-        assert!(start_for_stage(SearchStage::Screening, start).is_some());
-        assert!(start_for_stage(SearchStage::Polish, start).is_none());
-        assert!(start_for_stage(SearchStage::FinalFull, start).is_none());
-    }
-
-    fn dummy_outcome(changed: bool) -> OptimizeOutcome {
-        let components = ObjectiveComponents {
-            windowing_pct: 10.0,
-            extinction_pct: 10.0,
-            tilt_brilliance_pct: 80.0,
-        };
-        OptimizeOutcome {
-            provenance: None,
-            before: components,
-            before_score: 10.0,
-            before_yield_loss_pct: 0.0,
-            after: components,
-            after_score: 10.0,
-            after_yield_loss_pct: 0.0,
-            evaluations: 4,
-            changes: if changed {
-                vec![AngleChange {
-                    index: 0,
-                    from_deg: 30.0,
-                    to_deg: 31.0,
-                }]
-            } else {
-                Vec::new()
-            },
-            cancelled: false,
-            polish_evaluations: 0,
-            polish_improvement: 0.0,
-        }
-    }
-
-    fn dummy_result(changed: bool) -> OptimizeResult {
-        OptimizeResult {
-            outcome: dummy_outcome(changed),
-            mast_changes: Vec::new(),
-            candidates: Vec::new(),
-            tone_before: None,
-            tone_goal: None,
-            lighting: pleochroma_cut_core::CANONICAL_LIGHTING_PRESET,
-            starts_run: 1,
-            best_start: 0,
-            keep_look: false,
-        }
-    }
-
-    // --- OptimizeSolveHandle::cancel ---
-
-    #[test]
-    fn cancel_sets_the_flag_the_worker_and_ticker_threads_poll() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let handle = OptimizeSolveHandle {
-            cancel: Arc::clone(&flag),
-        };
-        assert!(!flag.load(Ordering::Relaxed));
-        handle.cancel();
-        assert!(flag.load(Ordering::Relaxed));
-    }
-
-    // --- run_outcome_for ---
-
-    #[test]
-    fn run_outcome_for_reports_failed_regardless_of_cancelled_when_the_design_does_not_solve() {
-        // A `MissingAnchor` can happen whether or not the user also cancelled --
-        // solve failure takes priority since there is no partial search outcome to
-        // report at all in that case.
-        let error = DesignSolveError::MissingAnchor(MissingAnchor {
-            blocks: vec![pleochroma::geometry::meet_solver::Block::Crown],
-        });
-        for cancelled in [true, false] {
-            let outcome = run_outcome_for(cancelled, Err(error.clone()));
-            assert!(matches!(outcome, OptimizeRunOutcome::Failed { .. }));
-        }
-    }
-
-    #[test]
-    fn run_outcome_for_preserves_the_real_partial_result_when_cancelled() {
-        let outcome = run_outcome_for(true, Ok(dummy_result(true)));
-        match outcome {
-            OptimizeRunOutcome::Cancelled { result } => {
-                assert_eq!(result.outcome.changes.len(), 1);
-                assert_eq!(result.outcome.evaluations, 4);
-            }
-            _ => panic!("expected Cancelled"),
-        }
-    }
-
-    #[test]
-    fn run_outcome_for_reports_completed_when_not_cancelled() {
-        let outcome = run_outcome_for(false, Ok(dummy_result(false)));
-        assert!(matches!(outcome, OptimizeRunOutcome::Completed { .. }));
-    }
-
-    // The hinge measurement itself (`prepare_anchor_hinges`) is shared with the command line
-    // and is tested in `pleochroma_editor::optimize_view`.
-
-    // --- the girdle-diameter size rule ---
-
-    #[test]
-    fn optimize_job_sizes_the_material_by_the_girdle_diameter() {
-        let mut design = pleochroma_editor::EditorSession::fresh().design;
-        let coloured = || {
-            GemMaterial::sapphire().with_body_color(
-                pleochroma::optics::materials::body_color::BODY_COLOR_PRESETS[1].absorption_rgb,
-            )
-        };
-        let mut options = OptimizeOptions::default();
-        let unsized_material = prepare_run_inputs(&design, coloured(), &mut options, None)
-            .expect("the fresh design solves");
-        let face_up = f64::from(pleochroma::render_setup::MODEL_UNIT_FACE_UP_PATH);
-        // A per-model-unit scale is `(mm / 7) / K * (REFERENCE_MODEL_WIDTH / w)`. The measured
-        // width `w` (near the reference 2.0) sets the expectation, not a bare `1 / K`.
-        let solved = design.solve().expect("the fresh design solves");
-        let planes = design_to_gpu_planes_from_solved(&design, &solved);
-        let width = pleochroma::render_setup::measure_model_width(&planes)
-            .expect("the fresh design measures");
-        let ratio = pleochroma::render_setup::REFERENCE_MODEL_WIDTH / width;
-        let close = |actual: f32, wanted: f64| (f64::from(actual) - wanted).abs() <= 1e-6 * wanted;
-        // No girdle diameter: the unset size is the 7 mm the colour was tuned for, so `7 / 7`.
-        assert!(
-            close(unsized_material.absorption_path_scale, ratio / face_up),
-            "{}",
-            unsized_material.absorption_path_scale
-        );
-
-        design.girdle_diameter_mm = Some(6.5);
-        let sized = prepare_run_inputs(&design, coloured(), &mut options, None)
-            .expect("the fresh design solves");
-        // A per-model-unit colour is tuned for 7 mm: 6.5 mm renders 6.5/7 as dense, on top of the
-        // face-up calibration `1 / K` and the width rescale.
-        assert!(
-            close(sized.absorption_path_scale, 6.5 / 7.0 / face_up * ratio),
-            "{}",
-            sized.absorption_path_scale
-        );
-    }
-
-    #[test]
-    fn a_patterned_stone_is_sized_by_the_model_width_even_without_a_girdle_diameter() {
-        use pleochroma_cut_core::material::pattern::{PatternAxis, TemplateId, template};
-        let mut design = pleochroma_editor::EditorSession::fresh().design;
-        let coloured = || {
-            GemMaterial::sapphire().with_body_color(
-                pleochroma::optics::materials::body_color::BODY_COLOR_PRESETS[1].absorption_rgb,
-            )
-        };
-        // The pattern's zones are per-mm, so the stone is sized like a per-mm material although
-        // the base material above is per-model-unit.
-        let mut pattern = template(TemplateId::Watermelon, PatternAxis::TABLE_NORMAL);
-        for at in pattern.unsolved_colors() {
-            assert!(pattern.set_color_bands(at, vec![[480.0, 2100.0, 0.22], [620.0, 38.0, 0.05]]));
-        }
-        design.material.color_pattern_override = Some(pattern);
-        design.girdle_diameter_mm = None;
-        let mut options = OptimizeOptions::default();
-        assert!(
-            !options.vary_anchored,
-            "the no-solve shortcut is the path under test"
-        );
-        assert!(optimize_needs_model_width(&coloured(), &design));
-
-        let solved = design.solve().expect("the fresh design solves");
-        let planes = design_to_gpu_planes_from_solved(&design, &solved);
-        let expected = sized_material_for_optimize(coloured(), &design, &planes);
-        let got = prepare_run_inputs(&design, coloured(), &mut options, None)
-            .expect("the fresh design solves");
-        assert!(
-            (got.absorption_path_scale - expected.absorption_path_scale).abs() < 1e-7,
-            "{} against {}",
-            got.absorption_path_scale,
-            expected.absorption_path_scale
-        );
-        // Not the per-model-unit scale the unpatterned base would have got.
-        let model_unit = 1.0 / pleochroma::render_setup::MODEL_UNIT_FACE_UP_PATH;
-        assert!((got.absorption_path_scale - model_unit).abs() > 1e-6);
-    }
-
-    // --- OptimizeSolveProgress ---
-
-    #[test]
-    fn progress_is_copy_not_just_clone() {
-        // `spawn_optimize_run`'s ticker thread hands each tick a fresh
-        // `OptimizeSolveProgress` by value across the `upgrade_in_event_loop`
-        // boundary -- `Copy` (not just `Clone`) is load-bearing there, same as
-        // `deep_solve::DeepSolveProgress`.
-        let progress = OptimizeSolveProgress {
-            evaluations: 12,
-            max_evaluations: 200,
-            stage: SearchStage::Coordinate,
-            start: None,
-            elapsed: Duration::from_secs(1),
-        };
-        let copied = progress;
-        assert_eq!(copied.evaluations, progress.evaluations);
-    }
-
-    // --- material resolution (via `super::material_lookup::resolved_gem_material`) ---
-
-    #[test]
-    fn optimize_job_resolves_no_material_selection_to_diamond() {
-        // A new design's `MaterialSelection::none()` has no name, so the objective must still
-        // resolve to a real material: diamond, via `MaterialSelection::resolve`'s fallback.
-        // The run must not fail over this.
-        let lookup = EditorMaterialLookup::new(&[]);
-        let material = resolved_gem_material(&MaterialSelection::none(), &lookup);
-        assert_eq!(material.name, GemMaterial::diamond().name);
-    }
-}
+mod tests;

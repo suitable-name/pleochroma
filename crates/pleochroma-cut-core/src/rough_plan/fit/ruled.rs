@@ -8,11 +8,14 @@
 //! - **Required**: the orientation tables are filtered to the cone of the rule BEFORE the spins
 //!   (a table direction is kept or dropped as a whole, the order of the rest is unchanged, so
 //!   the result is deterministic), and the polish rejects every step that leaves the cone.
-//! - **Preferred**: the unrestricted fit runs as always, and so does the restricted one (the
-//!   cone of the rule at its tolerance, a small part of the orientations, so it is cheap);
-//!   per design the pose with the larger `volume * factor` is kept, and designs are ranked by
-//!   that value ([`merge_fits_scored`]). A pose inside the tolerance has factor 1, so the
-//!   restricted fit competes at its true volume against a larger fit that pays the penalty.
+//! - **Preferred**: the cone pass and a scored pass over every orientation that ranks poses,
+//!   basins and designs by `volume * factor` in every stage (screening, shortlist, exact search,
+//!   polish); a pose in the penalty zone past the tolerance is searched too. The cone pass is
+//!   the cone of the rule at its tolerance, a small part of the orientations, so it is cheap; it
+//!   also gives a tight cone the table directions the coarse grid lacks. Per design the pose
+//!   with the larger `volume * factor` is kept, and designs are ranked by that value
+//!   ([`merge_fits_scored`]). A pose inside the tolerance has factor 1, so the cone fit competes
+//!   at its true volume against a larger fit that pays the penalty.
 //!
 //! With no rule every entry point here is the plain fit, bit for bit.
 
@@ -20,9 +23,9 @@ use glam::DVec3;
 
 use super::{
     Check, DesignHull, FitMesh, SingleFit, StonePose, fit_shortlisted_over, merge_fits,
+    objective::Objective,
     orient::{
-        EXACT_SPINS, Orientation, SCREEN_SPINS, generate_orientations, orientations_for,
-        screening_orientations,
+        Orientation, SCREEN_SPINS, generate_orientations, orientations_for, screening_orientations,
     },
     screen_designs_over, shortlist,
     support::{StoneGuard, SupportWorkspace},
@@ -37,22 +40,27 @@ use crate::{
 };
 
 /// What a fit must satisfy besides the convex region: the rough's mesh and, for a rule-restricted
-/// fit, the cone of its Required orientation rule.
+/// fit, the cone of its Required orientation rule; and what it maximises.
 #[derive(Clone, Copy)]
 pub(super) struct FitLimits<'a> {
     /// The rough's mesh, when it is not convex.
     pub(super) mesh: Option<FitMesh<'a>>,
     /// The cone a pose must stay in.
     pub(super) cone: Option<&'a ResolvedRule>,
+    /// What the search ranks poses by.
+    pub(super) objective: Objective<'a>,
 }
 
-/// What one pose must satisfy while it is polished: the mesh guard of its design and the cone.
+/// What one pose must satisfy while it is polished: the mesh guard of its design and the cone;
+/// and what the polish maximises.
 #[derive(Clone, Copy)]
 pub(super) struct PoseLimits<'a, 'g> {
     /// The mesh check of the design.
     pub(super) guard: Option<&'a StoneGuard<'g>>,
     /// The cone a pose must stay in.
     pub(super) cone: Option<&'a ResolvedRule>,
+    /// What the polish ranks poses by.
+    pub(super) objective: Objective<'a>,
 }
 
 impl PoseLimits<'_, '_> {
@@ -93,6 +101,25 @@ const _: () = assert!(AZIMUTH_TOP_UP_SPINS.is_power_of_two() && AZIMUTH_TOP_UP_S
 /// topped up with the rule's own table normals.
 const MIN_TABLE_DIRECTIONS: usize = 16;
 
+/// The number of distinct table directions (runs of equal table normals) in `orients`.
+pub(super) fn table_direction_count(orients: &[Orientation]) -> usize {
+    let mut directions = 0;
+    let mut previous: Option<[f64; 3]> = None;
+    for orient in orients {
+        if previous != Some(orient.axes[1]) {
+            directions += 1;
+            previous = Some(orient.axes[1]);
+        }
+    }
+    directions
+}
+
+/// Whether a table with `directions` distinct table directions is too small for the search and
+/// is topped up (fewer than [`MIN_TABLE_DIRECTIONS`]; a count of directions, whatever the spins).
+pub(super) const fn table_is_starved(directions: usize) -> bool {
+    directions < MIN_TABLE_DIRECTIONS
+}
+
 /// `orients` (a table of `spins` spins per table direction) without the orientations the rule's
 /// cone does not allow (order kept).
 ///
@@ -106,15 +133,7 @@ pub(super) fn within_cone(
     spins: usize,
 ) -> Vec<Orientation> {
     orients.retain(|orient| cone.factor_for_exact_axes(&orient.axes) > 0.0);
-    let mut directions = 0;
-    let mut previous: Option<[f64; 3]> = None;
-    for orient in &orients {
-        if previous != Some(orient.axes[1]) {
-            directions += 1;
-            previous = Some(orient.axes[1]);
-        }
-    }
-    if directions < MIN_TABLE_DIRECTIONS {
+    if table_is_starved(table_direction_count(&orients)) {
         let top_up_spins = if cone.needs_azimuth() {
             spins.max(AZIMUTH_TOP_UP_SPINS)
         } else {
@@ -134,29 +153,59 @@ pub(super) fn within_cone(
     orients
 }
 
+/// One pass of the fit of a design under an orientation rule.
+///
+/// A pass differs in the orientations it searches and in what it ranks poses by (volume or
+/// volume times the rule's factor).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FitPass {
+    /// Every orientation, ranked by volume: the plain fit, bit for bit.
+    Plain,
+    /// The cone of a Required rule (the rule held as Required), ranked by volume; the polish
+    /// stays inside the cone.
+    Cone(ResolvedRule),
+    /// Every orientation, ranked by `volume * factor` of the Preferred rule in every stage
+    /// (screening, shortlist, exact search, polish), so a pose in the penalty zone is searched.
+    Scored(ResolvedRule),
+}
+
+impl FitPass {
+    /// The cone the pass stays in, if it is a cone pass.
+    const fn cone(&self) -> Option<&ResolvedRule> {
+        match self {
+            Self::Cone(cone) => Some(cone),
+            Self::Plain | Self::Scored(_) => None,
+        }
+    }
+
+    /// What the pass ranks poses by.
+    const fn objective(&self) -> Objective<'_> {
+        match self {
+            Self::Scored(rule) => Objective::Scored(rule),
+            Self::Plain | Self::Cone(_) => Objective::Volume,
+        }
+    }
+}
+
 /// One fit pass: screening, shortlist and exact fit with polish of every design of
-/// `input.hulls`, inside the cone of `cone` (a Required rule) or unrestricted (`None`, the plain
-/// fit, bit for bit).
+/// `input.hulls` under `pass` ([`FitPass::Plain`] is the plain fit, bit for bit).
 ///
 /// The fits are one per design that fits, not ranked and not cut to `input.keep`: the caller
 /// merges them ([`merge_fits`], or [`merge_fits_scored`] for a Preferred rule, which must see
 /// every fit of every pass before it cuts).
 pub(super) fn fit_pass(
     input: &FitInput<'_>,
-    cone: Option<&ResolvedRule>,
+    pass: &FitPass,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
     if input.hulls.is_empty() || input.keep == 0 {
         return Some(Vec::new());
     }
-    let screening = cone.map_or_else(screening_orientations, |cone| {
-        within_cone(screening_orientations(), cone, SCREEN_SPINS)
-    });
-    let scores = screen_designs_over(
+    let scores = screen_designs_for_pass(
         input.coarse_region,
         input.hulls,
         input.mesh,
-        &screening,
+        pass,
         on_progress,
     )?;
     let mut chosen = shortlist(&scores, input.keep);
@@ -167,18 +216,12 @@ pub(super) fn fit_pass(
         .filter(|hull| chosen.binary_search(&hull.entry_id).is_ok())
         .cloned()
         .collect();
-    let exact = generate_orientations(super::EXACT_LEVEL, EXACT_SPINS);
-    let exact = match cone {
-        Some(cone) => within_cone(exact, cone, EXACT_SPINS),
-        None => exact,
-    };
-    fit_shortlisted_over(
+    fit_shortlisted_for_pass(
         input.region,
         &subset,
         input.settings,
         input.mesh,
-        &exact,
-        cone,
+        pass,
         on_progress,
     )
 }
@@ -204,58 +247,74 @@ pub fn merge_pass_fits(
 
 /// The orientation passes a design under `rule` is fitted with.
 ///
-/// Each pass is a cone (a Required rule at the rule's tolerance) or `None` for the unrestricted
-/// fit: no rule is one unrestricted pass, a Required rule one pass in its cone, a Preferred rule
-/// the pass in its cone and the unrestricted one. [`fit_single_stones_ruled`] runs exactly these;
-/// the parallel fit of the window runs them chunk by chunk with [`screen_designs_in_cone`] and
-/// [`fit_shortlisted_in_cone`] and joins the passes with [`merge_rule_passes`].
+/// Each pass is a [`FitPass`]: no rule is one plain pass, a Required rule one pass in its cone
+/// (the rule at its tolerance), a Preferred rule the pass in its cone and a scored pass over
+/// every orientation. [`fit_single_stones_ruled`] runs exactly these; the parallel fit of the
+/// window runs them chunk by chunk with [`screen_designs_for_pass`] and
+/// [`fit_shortlisted_for_pass`] and joins the passes with [`merge_rule_passes`].
 #[must_use]
-pub fn rule_passes(rule: Option<&ResolvedRule>) -> Vec<Option<ResolvedRule>> {
+pub fn rule_passes(rule: Option<&ResolvedRule>) -> Vec<FitPass> {
     rule.map_or_else(
-        || vec![None],
+        || vec![FitPass::Plain],
         |rule| match rule.hold {
-            RuleHold::Required => vec![Some(rule.as_required())],
-            RuleHold::Preferred { .. } => vec![Some(rule.as_required()), None],
+            RuleHold::Required => vec![FitPass::Cone(rule.as_required())],
+            RuleHold::Preferred { .. } => {
+                vec![FitPass::Cone(rule.as_required()), FitPass::Scored(*rule)]
+            }
         },
     )
 }
 
-/// [`screen_designs_in_mesh`](super::screen_designs_in_mesh) restricted to the cone `cone`.
+/// [`screen_designs_in_mesh`](super::screen_designs_in_mesh) under `pass`: restricted to the cone
+/// of a cone pass, ranking poses by `volume * factor` in a scored pass.
 ///
-/// `None` is the plain screening. The scores of several chunks of designs can be concatenated.
+/// The plain pass is the plain screening. The scores of several chunks of designs can be
+/// concatenated.
 #[must_use]
-pub fn screen_designs_in_cone(
+pub fn screen_designs_for_pass(
     coarse_region: &[(DVec3, f64)],
     hulls: &[DesignHull],
     mesh: Option<FitMesh<'_>>,
-    cone: Option<&ResolvedRule>,
+    pass: &FitPass,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<(i64, f64)>> {
-    let table = cone.map_or_else(screening_orientations, |cone| {
+    let table = pass.cone().map_or_else(screening_orientations, |cone| {
         within_cone(screening_orientations(), cone, SCREEN_SPINS)
     });
-    screen_designs_over(coarse_region, hulls, mesh, &table, on_progress)
+    screen_designs_over(
+        coarse_region,
+        hulls,
+        mesh,
+        &table,
+        pass.objective(),
+        on_progress,
+    )
 }
 
-/// [`fit_shortlisted_with`](super::fit_shortlisted_with) restricted to the cone `cone`.
+/// [`fit_shortlisted_with`](super::fit_shortlisted_with) under `pass`.
 ///
-/// `None` is the plain exact fit; with a cone the polish stays in it too. The fits of several
-/// chunks can be concatenated.
+/// The plain pass is the plain exact fit; with a cone the polish stays in it too; a scored pass
+/// searches and polishes by `volume * factor`. The fits of several chunks can be concatenated.
 #[must_use]
-pub fn fit_shortlisted_in_cone(
+pub fn fit_shortlisted_for_pass(
     region: &[(DVec3, f64)],
     hulls: &[DesignHull],
     settings: &PlanSettings,
     mesh: Option<FitMesh<'_>>,
-    cone: Option<&ResolvedRule>,
+    pass: &FitPass,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
     let table = generate_orientations(super::EXACT_LEVEL, super::EXACT_SPINS);
-    let table = match cone {
+    let table = match pass.cone() {
         Some(cone) => within_cone(table, cone, super::EXACT_SPINS),
         None => table,
     };
-    fit_shortlisted_over(region, hulls, settings, mesh, &table, cone, on_progress)
+    let limits = FitLimits {
+        mesh,
+        cone: pass.cone(),
+        objective: pass.objective(),
+    };
+    fit_shortlisted_over(region, hulls, settings, &table, limits, on_progress)
 }
 
 /// Joins the fits of the passes of [`rule_passes`] into the result of the rule.
@@ -344,7 +403,7 @@ pub fn merge_fits_scored(
 /// `input.keep` results. `None` when cancelled.
 ///
 /// With `rule == None` this IS the plain fit. A Required rule fits inside its cone only; a
-/// Preferred one runs the plain fit and the cone fit and keeps, per design, the pose with the
+/// Preferred one runs the cone pass and the scored pass and keeps, per design, the pose with the
 /// larger `volume * factor` (see the module documentation). The fits keep their true volume;
 /// the ranking uses the value with the factor.
 pub fn fit_single_stones_ruled(
@@ -353,17 +412,16 @@ pub fn fit_single_stones_ruled(
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
     let Some(rule) = rule else {
-        let fits = fit_pass(input, None, on_progress)?;
+        let fits = fit_pass(input, &FitPass::Plain, on_progress)?;
         return Some(merge_fits(fits, input.keep));
     };
-    let cone = rule.as_required();
-    let restricted = fit_pass(input, Some(&cone), on_progress)?;
+    let restricted = fit_pass(input, &FitPass::Cone(rule.as_required()), on_progress)?;
     match rule.hold {
         RuleHold::Required => Some(merge_fits(restricted, input.keep)),
         RuleHold::Preferred { .. } => {
-            // Neither pass is cut before the scored merge: the cut by raw volume could drop a
+            // Neither pass is cut before the scored merge: a cut by raw volume could drop a
             // design that belongs in the top `keep` by `volume * factor`.
-            let mut all = fit_pass(input, None, on_progress)?;
+            let mut all = fit_pass(input, &FitPass::Scored(*rule), on_progress)?;
             all.extend(restricted);
             let own = *rule;
             Some(merge_fits_scored(all, input.keep, &move |_| Some(own)))

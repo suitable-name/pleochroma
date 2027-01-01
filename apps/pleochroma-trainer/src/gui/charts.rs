@@ -1,144 +1,168 @@
-//! Chart data: a ring of per-iteration metric points and their scaling into SVG paths.
-//!
-//! Every chart is drawn by the Slint `Path` element in a 1000 x 400 viewbox (larger values higher,
-//! x = iteration). Rust owns the scaling so the UI only strokes a string; a figure that does not
-//! exist in a point (`None`, NaN) leaves a gap instead of a zero.
+//! Immutable imported histories and the live chart ring. Geometry is materialized on demand
+//! for visible charts only, and the two sources have independent revisions and render caches.
 
-use std::{collections::VecDeque, fmt::Write};
+use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc};
 
+use super::chart_plot::{Plot, Sample, plot};
 use crate::{
     ChartData,
-    stats::{IterationMetricPoint, drop_ratio},
+    stats::{IterationMetricPoint, TrainingRunStats, drop_ratio, observations::UpdateEvent},
     ui_state::RATIO_GOAL,
 };
 
-/// Points kept per run.
+/// Points kept per live run.
 pub const MAX_POINTS: usize = 2000;
-/// Viewbox width of the chart paths.
-pub const VIEW_W: f32 = 1000.0;
-/// Viewbox height of the chart paths.
-pub const VIEW_H: f32 = 400.0;
-/// Direction-cosine goal, drawn as the reference line of the cosine chart.
-pub const COSINE_GOAL: f32 = 0.7;
-/// Half the width of the tick drawn for a lone point.
-const TICK: f32 = 6.0;
+const COSINE_GOAL: f32 = 0.7;
+const RECENT_ITERATIONS: usize = 200;
+const MAX_COLUMNS: usize = 8192;
 
-/// Where a chart's numbers came out.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Plot {
-    pub commands: String,
-    pub reference: String,
-    pub y_min: f32,
-    pub y_max: f32,
-    pub x_first: f32,
-    pub x_last: f32,
-    pub latest: f32,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChartKind {
+    Reward,
+    Loss,
+    Cosine,
+    Accepted,
+    Ratio,
+    Evals,
+    Seconds,
 }
 
-/// Scales a series into path commands. `None` when there is no finite value to draw.
-///
-/// The y range is the data range extended to include `reference`; a flat series gets a symmetric
-/// margin so it draws as a centred line. A `step` series holds each value until the next x (for
-/// figures that only change at a validation pass).
-pub fn plot(xs: &[f32], ys: &[Option<f32>], reference: Option<f32>, step: bool) -> Option<Plot> {
-    let samples: Vec<(f32, Option<f32>)> = xs
-        .iter()
-        .zip(ys)
-        .filter(|(x, _)| x.is_finite())
-        .map(|(&x, &y)| (x, y.filter(|v| v.is_finite())))
-        .collect();
-    let valid: Vec<(f32, f32)> = samples
-        .iter()
-        .filter_map(|&(x, y)| y.map(|y| (x, y)))
-        .collect();
-    let latest = valid.last()?.1;
-    let mut lo = valid.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
-    let mut hi = valid.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
-    if let Some(goal) = reference.filter(|r| r.is_finite()) {
-        lo = lo.min(goal);
-        hi = hi.max(goal);
-    }
-    if hi - lo < 1e-9 {
-        let pad = if lo.abs() > 1e-6 { lo.abs() * 0.1 } else { 1.0 };
-        lo -= pad;
-        hi += pad;
-    }
-    let x_lo = valid.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
-    let x_hi = valid.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
-    let x_span = x_hi - x_lo;
-    let x_of = |x: f32| {
-        if x_span > 1e-9 {
-            (x - x_lo) / x_span * VIEW_W
-        } else {
-            VIEW_W / 2.0
-        }
-    };
-    let y_of = |v: f32| VIEW_H * (1.0 - (v - lo) / (hi - lo));
+impl ChartKind {
+    pub(super) const GRID: [Self; 6] = [
+        Self::Loss,
+        Self::Cosine,
+        Self::Accepted,
+        Self::Ratio,
+        Self::Evals,
+        Self::Seconds,
+    ];
+    pub(super) const ALL: [Self; 7] = [
+        Self::Reward,
+        Self::Loss,
+        Self::Cosine,
+        Self::Accepted,
+        Self::Ratio,
+        Self::Evals,
+        Self::Seconds,
+    ];
 
-    let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
-    let mut open = false;
-    for &(x, y) in &samples {
-        match y {
-            Some(v) => {
-                if !open {
-                    runs.push(Vec::new());
-                    open = true;
-                }
-                if let Some(run) = runs.last_mut() {
-                    run.push((x_of(x), y_of(v)));
-                }
-            }
-            None => open = false,
+    pub(super) fn from_index(index: i32) -> Option<Self> {
+        Self::ALL.get(usize::try_from(index).ok()?).copied()
+    }
+
+    pub(super) const fn index(self) -> usize {
+        self as usize
+    }
+
+    fn value(self, point: &IterationMetricPoint) -> Option<f32> {
+        match self {
+            Self::Reward => Some(point.mean_step_reward),
+            Self::Loss => point.measured_imitation_loss(),
+            Self::Cosine => point.train_cosine,
+            Self::Accepted => Some(point.accepted_frac * 100.0),
+            Self::Ratio => ratio_of(point),
+            Self::Evals => point.evaluations_per_sec(),
+            Self::Seconds => iteration_secs(point),
         }
     }
-    let reference = reference
-        .filter(|r| r.is_finite())
-        .map(|goal| {
-            let y = y_of(goal);
-            format!("M 0 {y:.1} L {VIEW_W:.0} {y:.1}")
-        })
-        .unwrap_or_default();
-    Some(Plot {
-        commands: runs_to_path(&runs, step),
-        reference,
-        y_min: lo,
-        y_max: hi,
-        x_first: x_lo,
-        x_last: x_hi,
-        latest,
-    })
+
+    fn spec(self, latest: Option<&IterationMetricPoint>) -> Spec {
+        let after_iteration = "Appears after the first iteration";
+        let (title, unit, empty, help, guide) = match self {
+            Self::Reward => (
+                "Mean Reward per Step",
+                "",
+                after_iteration,
+                "Smoothed mean reward per environment step; higher is better.",
+                Some((0.0, "Zero")),
+            ),
+            Self::Loss => (
+                "Imitation Loss",
+                "",
+                "Appears after the first supervised update",
+                "Mean imitation loss by source rollout. Lower is better.",
+                None,
+            ),
+            Self::Cosine => (
+                "Direction Cosine",
+                "",
+                "Appears after the first update",
+                "Cosine between the model's direction and the measured one; higher is better, above 0.7 within 50 rounds is the goal.",
+                Some((COSINE_GOAL, "Goal 0.7")),
+            ),
+            Self::Accepted => (
+                "Accepted Steps",
+                "%",
+                after_iteration,
+                "Share of steps that changed the design; higher means fewer wasted candidates.",
+                None,
+            ),
+            Self::Ratio => (
+                "Model / Oracle Ratio",
+                "",
+                "Appears after the first validation",
+                "Validation score drop of the model divided by the oracle's; higher is better, above 0.8 is the goal.",
+                Some((RATIO_GOAL, "Goal 0.8")),
+            ),
+            Self::Evals => (
+                "Evaluations per Second",
+                "/s",
+                after_iteration,
+                "Candidate evaluations per second of one iteration; higher is faster.",
+                None,
+            ),
+            Self::Seconds => ("Seconds per Iteration", "s", after_iteration, "", None),
+        };
+        Spec {
+            title,
+            unit,
+            empty,
+            help: if self == Self::Seconds {
+                phase_help(latest)
+            } else {
+                help.to_owned()
+            },
+            guide,
+            step: self == Self::Ratio,
+        }
+    }
 }
 
-/// SVG path commands for the runs of drawn points (one `M` per run).
-fn runs_to_path(runs: &[Vec<(f32, f32)>], step: bool) -> String {
-    let mut path = String::new();
-    for run in runs {
-        if !path.is_empty() {
-            path.push(' ');
+struct Spec {
+    title: &'static str,
+    unit: &'static str,
+    empty: &'static str,
+    help: String,
+    guide: Option<(f32, &'static str)>,
+    step: bool,
+}
+
+impl Spec {
+    fn chart(&self, plot: Option<Plot>) -> ChartData {
+        let mut chart = ChartData {
+            title: self.title.into(),
+            unit: self.unit.into(),
+            empty_text: self.empty.into(),
+            help: self.help.as_str().into(),
+            ..ChartData::default()
+        };
+        if let Some(plot) = plot {
+            chart.has_data = true;
+            chart.commands = plot.commands.into();
+            chart.reference = plot.reference.into();
+            chart.reference_label = self.guide.map_or("", |(_, label)| label).into();
+            chart.latest = format_figure(f64::from(plot.latest)).into();
+            chart.y_min = format_figure(plot.y_min).into();
+            chart.y_max = format_figure(plot.y_max).into();
+            chart.x_first = plot.x_first.to_string().into();
+            chart.x_last = plot.x_last.to_string().into();
         }
-        match run.as_slice() {
-            [] => {}
-            [(x, y)] => {
-                let _ = write!(path, "M {:.1} {y:.1} L {:.1} {y:.1}", x - TICK, x + TICK);
-            }
-            [(x0, y0), rest @ ..] => {
-                let _ = write!(path, "M {x0:.1} {y0:.1}");
-                let mut previous_y = *y0;
-                for &(x, y) in rest {
-                    if step {
-                        let _ = write!(path, " L {x:.1} {previous_y:.1}");
-                    }
-                    let _ = write!(path, " L {x:.1} {y:.1}");
-                    previous_y = y;
-                }
-            }
-        }
+        chart
     }
-    path
 }
 
 /// A figure for an axis label or a card: enough digits to tell neighbours apart.
-pub fn format_figure(value: f32) -> String {
+pub fn format_figure(value: f64) -> String {
     let magnitude = value.abs();
     if !value.is_finite() {
         "—".to_owned()
@@ -157,50 +181,6 @@ pub fn format_figure(value: f32) -> String {
     }
 }
 
-/// What a chart is called, explained and when it has nothing to show.
-struct Spec {
-    title: &'static str,
-    unit: &'static str,
-    empty_text: &'static str,
-    help: String,
-    reference: Option<(f32, String)>,
-    step: bool,
-}
-
-/// Builds the chart for one series of the points.
-fn build_chart(
-    spec: &Spec,
-    points: &[&IterationMetricPoint],
-    value: impl Fn(&IterationMetricPoint) -> Option<f32>,
-) -> ChartData {
-    let xs: Vec<f32> = points.iter().map(|p| p.iteration as f32).collect();
-    let ys: Vec<Option<f32>> = points.iter().map(|&p| value(p)).collect();
-    let goal = spec.reference.as_ref().map(|(value, _)| *value);
-    let mut chart = ChartData {
-        title: spec.title.into(),
-        unit: spec.unit.into(),
-        empty_text: spec.empty_text.into(),
-        help: spec.help.as_str().into(),
-        ..ChartData::default()
-    };
-    if let Some(plot) = plot(&xs, &ys, goal, spec.step) {
-        chart.has_data = true;
-        chart.commands = plot.commands.into();
-        chart.reference = plot.reference.into();
-        chart.reference_label = spec
-            .reference
-            .as_ref()
-            .map_or_else(String::new, |(_, label)| label.clone())
-            .into();
-        chart.latest = format_figure(plot.latest).into();
-        chart.y_min = format_figure(plot.y_min).into();
-        chart.y_max = format_figure(plot.y_max).into();
-        chart.x_first = format!("{:.0}", plot.x_first).into();
-        chart.x_last = format!("{:.0}", plot.x_last).into();
-    }
-    chart
-}
-
 /// The model's share of the oracle's validation drop in a point (`None` before a validation).
 pub fn ratio_of(point: &IterationMetricPoint) -> Option<f32> {
     point
@@ -217,160 +197,356 @@ fn iteration_secs(point: &IterationMetricPoint) -> Option<f32> {
 
 /// The sentence under the seconds chart: where the latest iteration's time went.
 fn phase_help(latest: Option<&IterationMetricPoint>) -> String {
-    let base =
-        "Wall time of one iteration (rollout plus the wait for the update); lower is faster.";
+    let base = "Wall time of one complete iteration, including the uncovered optimizer wait.";
     latest.map_or_else(
         || base.to_owned(),
         |p| {
             format!(
                 "{base} Latest: rollout {:.1} s (of which labels {:.1} s), update {:.1} s \
-                 (waited {:.1} s).",
-                p.rollout_secs, p.label_secs, p.update_secs, p.update_wait_secs
+                 (waited {:.1} s).{}",
+                p.rollout_secs,
+                p.label_secs,
+                p.update_secs,
+                p.update_wait_secs,
+                if p.timing.is_none() {
+                    " Imported legacy total covers rollout and wait only."
+                } else {
+                    ""
+                },
             )
         },
     )
 }
 
-/// The live points of the current run and, optionally, an imported run shown instead.
+/// Read-only access to the primary values. The telemetry ledger, when supplied, takes
+/// precedence for loss and includes final-drain updates without adding a fake rollout point.
+enum Series<'a> {
+    Live(ChartKind, &'a VecDeque<IterationMetricPoint>),
+    Imported(ChartKind, &'a [IterationMetricPoint]),
+    LiveLoss(&'a VecDeque<Sample>),
+    ImportedLoss(&'a [UpdateEvent]),
+}
+
+impl Series<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Live(_, points) => points.len(),
+            Self::Imported(_, points) => points.len(),
+            Self::LiveLoss(updates) => updates.len(),
+            Self::ImportedLoss(updates) => updates.len(),
+        }
+    }
+
+    fn sample(&self, index: usize) -> Sample {
+        match self {
+            Self::Live(kind, points) => (points[index].iteration, kind.value(&points[index])),
+            Self::Imported(kind, points) => (points[index].iteration, kind.value(&points[index])),
+            Self::LiveLoss(updates) => updates[index],
+            Self::ImportedLoss(updates) => {
+                let event = &updates[index];
+                (event.display_rollout(), event.imitation_loss().value())
+            }
+        }
+    }
+
+    fn samples(&self) -> impl DoubleEndedIterator<Item = Sample> + '_ {
+        (0..self.len()).map(move |index| self.sample(index))
+    }
+
+    fn nearest(
+        &self,
+        (first, last): (usize, usize),
+        fraction: f32,
+        ordered: bool,
+    ) -> Option<Sample> {
+        let target = (last - first) as f64 * f64::from(fraction.clamp(0.0, 1.0));
+        let delta = |x: usize| {
+            if x < first {
+                -((first - x) as f64)
+            } else {
+                (x - first) as f64
+            }
+        };
+        let in_bounds = |(x, _): &Sample| (first..=last).contains(x);
+        let nearer = |a: &Sample, b: &Sample| {
+            (delta(a.0) - target)
+                .abs()
+                .total_cmp(&(delta(b.0) - target).abs())
+        };
+        if !ordered {
+            return self.samples().rev().filter(in_bounds).min_by(nearer);
+        }
+        let mut low = 0;
+        let mut high = self.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if delta(self.sample(mid).0) <= target {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        [low.checked_sub(1), (low < self.len()).then_some(low)]
+            .into_iter()
+            .flatten()
+            .map(|index| self.sample(index))
+            .filter(in_bounds)
+            .min_by(nearer)
+    }
+}
+
+struct ImportedHistory {
+    raw: Arc<TrainingRunStats>,
+    points_ordered: bool,
+    updates_ordered: bool,
+}
+
+impl ImportedHistory {
+    fn new(raw: Arc<TrainingRunStats>) -> Self {
+        let points_ordered = raw
+            .metrics_history
+            .is_sorted_by_key(|point| point.iteration);
+        let updates_ordered = raw.telemetry.as_ref().is_none_or(|ledger| {
+            ledger
+                .updates
+                .is_sorted_by_key(UpdateEvent::display_rollout)
+        });
+        Self {
+            raw,
+            points_ordered,
+            updates_ordered,
+        }
+    }
+
+    fn updates(&self) -> Option<&[UpdateEvent]> {
+        self.raw
+            .telemetry
+            .as_ref()
+            .map(|ledger| ledger.updates.as_slice())
+            .filter(|events| !events.is_empty())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Live,
+    LiveLoss,
+    Import,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChartView {
+    // Logical size and scale both participate, even when they round to the same physical size.
+    pub logical: (u32, u32),
+    pub physical: (u32, u32),
+    pub scale_bits: u32,
+    pub recent: bool,
+}
+
+impl ChartView {
+    fn columns(self) -> NonZeroUsize {
+        let width = usize::try_from(self.physical.0)
+            .unwrap_or(MAX_COLUMNS)
+            .clamp(1, MAX_COLUMNS);
+        NonZeroUsize::new(width).expect("positive column count")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RenderKey {
+    source: Source,
+    revision: u64,
+    view: ChartView,
+}
+
+struct CachedChart {
+    key: RenderKey,
+    chart: ChartData,
+    bounds: Option<(usize, usize)>,
+}
+
 #[derive(Default)]
-pub struct ChartStore {
+pub(super) struct ChartStore {
     live: VecDeque<IterationMetricPoint>,
-    imported: Option<Vec<IterationMetricPoint>>,
+    imported: Option<ImportedHistory>,
+    live_updates: VecDeque<Sample>,
     generation: Option<u64>,
+    live_revision: u64,
+    loss_revision: u64,
+    import_revision: u64,
+    live_cache: [Option<CachedChart>; 7],
+    import_cache: [Option<CachedChart>; 7],
+    published: [Option<RenderKey>; 7],
+    #[cfg(test)]
+    pub(super) import_renders: usize,
 }
 
 impl ChartStore {
     /// Appends a live point; the oldest falls out beyond [`MAX_POINTS`].
     pub fn push(&mut self, point: IterationMetricPoint) {
-        self.live.push_back(point);
-        while self.live.len() > MAX_POINTS {
-            self.live.pop_front();
-        }
+        push_live(&mut self.live, point);
+        self.live_revision = self.live_revision.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
         self.live.clear();
+        self.live_updates.clear();
+        self.live_revision = self.live_revision.wrapping_add(1);
+        self.loss_revision = self.loss_revision.wrapping_add(1);
     }
 
-    /// Records the run generation of a snapshot; returns true (and clears the live points) when
-    /// it differs from the previous one.
+    pub fn push_update(&mut self, rollout: usize, loss: Option<f32>) {
+        push_live(&mut self.live_updates, (rollout, loss));
+        self.loss_revision = self.loss_revision.wrapping_add(1);
+    }
+
+    /// Records a generation change before new live points arrive.
     pub fn note_generation(&mut self, generation: u64) -> bool {
-        let changed = self.generation.is_some_and(|g| g != generation);
+        let changed = self.generation.is_some_and(|old| old != generation);
         self.generation = Some(generation);
         if changed {
-            self.live.clear();
+            self.clear();
         }
         changed
     }
 
-    pub fn set_imported(&mut self, points: Option<Vec<IterationMetricPoint>>) {
-        self.imported = points;
+    pub fn set_imported(&mut self, run: Option<Arc<TrainingRunStats>>) {
+        self.imported = run.map(ImportedHistory::new);
+        self.import_revision = self.import_revision.wrapping_add(1);
+        self.import_cache = std::array::from_fn(|_| None);
+    }
+
+    pub fn imported_run(&self) -> Option<&Arc<TrainingRunStats>> {
+        self.imported.as_ref().map(|imported| &imported.raw)
+    }
+
+    fn key(&self, kind: ChartKind, view: ChartView) -> RenderKey {
+        let (source, revision) = if self.imported.is_some() {
+            (Source::Import, self.import_revision)
+        } else if kind == ChartKind::Loss && !self.live_updates.is_empty() {
+            (Source::LiveLoss, self.loss_revision)
+        } else {
+            (Source::Live, self.live_revision)
+        };
+        RenderKey {
+            source,
+            revision,
+            view,
+        }
+    }
+
+    fn series(&self, kind: ChartKind) -> Series<'_> {
+        if let Some(imported) = &self.imported {
+            if kind == ChartKind::Loss
+                && let Some(updates) = imported.updates()
+            {
+                return Series::ImportedLoss(updates);
+            }
+            return Series::Imported(kind, &imported.raw.metrics_history);
+        }
+        if kind == ChartKind::Loss && !self.live_updates.is_empty() {
+            return Series::LiveLoss(&self.live_updates);
+        }
+        Series::Live(kind, &self.live)
+    }
+
+    fn build(&self, kind: ChartKind, key: RenderKey) -> CachedChart {
+        let latest = self.imported.as_ref().map_or_else(
+            || self.live.back(),
+            |imported| imported.raw.metrics_history.last(),
+        );
+        let spec = kind.spec(latest);
+        let series = self.series(kind);
+        let first = if key.view.recent {
+            series
+                .samples()
+                .map(|(x, _)| x)
+                .max()
+                .unwrap_or(0)
+                .saturating_sub(RECENT_ITERATIONS - 1)
+        } else {
+            0
+        };
+        let plot = plot(
+            || series.samples().map(|(x, y)| (x, y.filter(|_| x >= first))),
+            spec.guide.map(|(value, _)| value),
+            spec.step,
+            matches!(series, Series::Live(_, _) | Series::Imported(_, _)),
+            Some(key.view.columns()),
+        );
+        let bounds = plot.as_ref().map(|plot| (plot.x_first, plot.x_last));
+        CachedChart {
+            key,
+            chart: spec.chart(plot),
+            bounds,
+        }
+    }
+
+    fn cached(&self, kind: ChartKind, source: Source) -> Option<&CachedChart> {
+        if source == Source::Import {
+            self.import_cache[kind.index()].as_ref()
+        } else {
+            self.live_cache[kind.index()].as_ref()
+        }
+    }
+
+    /// Returns geometry and labels only when the visible Slint property needs a new revision.
+    pub fn refresh(&mut self, kind: ChartKind, view: ChartView) -> Option<ChartData> {
+        let key = self.key(kind, view);
+        let index = kind.index();
+        if self.published[index] == Some(key) {
+            return None;
+        }
+        self.published[index] = Some(key);
+        if let Some(cached) = self
+            .cached(kind, key.source)
+            .filter(|cached| cached.key == key)
+        {
+            return Some(cached.chart.clone());
+        }
+        let cached = self.build(kind, key);
+        let chart = cached.chart.clone();
+        if key.source == Source::Import {
+            self.import_cache[index] = Some(cached);
+            #[cfg(test)]
+            {
+                self.import_renders += 1;
+            }
+        } else {
+            self.live_cache[index] = Some(cached);
+        }
+        Some(chart)
+    }
+
+    pub fn tooltip(&self, kind: ChartKind, fraction: f32) -> Option<String> {
+        let key = self.published[kind.index()]?;
+        if self.key(kind, key.view) != key || !fraction.is_finite() {
+            return None;
+        }
+        let bounds = self.cached(kind, key.source)?.bounds?;
+        let series = self.series(kind);
+        let ordered = self.imported.as_ref().is_some_and(|imported| match series {
+            Series::ImportedLoss(_) => imported.updates_ordered,
+            _ => imported.points_ordered,
+        });
+        let (iteration, value) = series.nearest(bounds, fraction, ordered)?;
+        let value = value
+            .filter(|value| value.is_finite())
+            .map_or_else(|| "No measurement".to_owned(), |value| value.to_string());
+        Some(format!("Iteration {iteration} · {value}"))
     }
 
     #[cfg(test)]
     pub fn live_len(&self) -> usize {
         self.live.len()
     }
+}
 
-    /// The reward chart and the six charts of the grid for what is on screen.
-    pub fn render(&self) -> (ChartData, Vec<ChartData>) {
-        let points: Vec<&IterationMetricPoint> = self.imported.as_ref().map_or_else(
-            || self.live.iter().collect(),
-            |imported| imported.iter().collect(),
-        );
-        let spec = |title, unit, empty_text, help: &str| Spec {
-            title,
-            unit,
-            empty_text,
-            help: help.to_owned(),
-            reference: None,
-            step: false,
-        };
-        let after_iteration = "Appears after the first iteration";
-        let reward = build_chart(
-            &Spec {
-                reference: Some((0.0, "Zero".to_owned())),
-                ..spec(
-                    "Mean Reward per Step",
-                    "",
-                    after_iteration,
-                    "Smoothed mean reward per environment step; higher is better.",
-                )
-            },
-            &points,
-            |p| Some(p.mean_step_reward),
-        );
-        let loss = build_chart(
-            &spec(
-                "Imitation Loss",
-                "",
-                "Appears after the first update",
-                "Mean imitation loss of the update; lower is better.",
-            ),
-            &points,
-            |p| {
-                (p.imitation_loss.is_finite() && p.imitation_loss > 0.0).then_some(p.imitation_loss)
-            },
-        );
-        let cosine = build_chart(
-            &Spec {
-                reference: Some((COSINE_GOAL, format!("Goal {COSINE_GOAL}"))),
-                ..spec(
-                    "Direction Cosine",
-                    "",
-                    "Appears after the first update",
-                    "Cosine between the model's direction and the measured one; higher is better, above 0.7 within 50 rounds is the goal.",
-                )
-            },
-            &points,
-            |p| p.train_cosine,
-        );
-        let accepted = build_chart(
-            &spec(
-                "Accepted Steps",
-                "%",
-                after_iteration,
-                "Share of steps that changed the design; higher means fewer wasted candidates.",
-            ),
-            &points,
-            |p| Some(p.accepted_frac * 100.0),
-        );
-        let ratio = build_chart(
-            &Spec {
-                reference: Some((RATIO_GOAL, format!("Goal {RATIO_GOAL}"))),
-                step: true,
-                ..spec(
-                    "Model / Oracle Ratio",
-                    "",
-                    "Appears after the first validation",
-                    "Validation score drop of the model divided by the oracle's; higher is better, above 0.8 is the goal.",
-                )
-            },
-            &points,
-            ratio_of,
-        );
-        let evals = build_chart(
-            &spec(
-                "Evaluations per Second",
-                "/s",
-                after_iteration,
-                "Candidate evaluations per second of one iteration; higher is faster.",
-            ),
-            &points,
-            IterationMetricPoint::evaluations_per_sec,
-        );
-        let seconds = build_chart(
-            &spec(
-                "Seconds per Iteration",
-                "s",
-                after_iteration,
-                &phase_help(points.last().copied()),
-            ),
-            &points,
-            iteration_secs,
-        );
-        (reward, vec![loss, cosine, accepted, ratio, evals, seconds])
+fn push_live<T>(ring: &mut VecDeque<T>, value: T) {
+    if ring.len() == MAX_POINTS {
+        ring.pop_front();
     }
+    ring.push_back(value);
 }
 
 /// A point with every required field set, for the tests of this module tree.
@@ -386,175 +562,26 @@ pub fn test_point(iteration: usize) -> IterationMetricPoint {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn some(values: &[f32]) -> Vec<Option<f32>> {
-        values.iter().copied().map(Some).collect()
-    }
-
-    #[test]
-    fn a_rising_series_runs_from_bottom_left_to_top_right() {
-        let plot = plot(&[0.0, 10.0], &some(&[0.0, 1.0]), None, false).expect("plot");
-        assert_eq!(plot.commands, "M 0.0 400.0 L 1000.0 0.0");
-        assert_eq!((plot.y_min, plot.y_max), (0.0, 1.0));
-        assert_eq!((plot.x_first, plot.x_last), (0.0, 10.0));
-        assert_eq!(plot.latest, 1.0);
-        assert_eq!(plot.reference, "");
-    }
-
-    #[test]
-    fn nothing_to_draw_gives_none() {
-        assert!(plot(&[], &[], None, false).is_none());
-        assert!(plot(&[1.0, 2.0], &[None, Some(f32::NAN)], None, false).is_none());
-    }
-
-    #[test]
-    fn gaps_start_a_new_run() {
-        let ys = vec![Some(1.0), Some(2.0), None, Some(3.0), Some(4.0)];
-        let plot = plot(&[0.0, 1.0, 2.0, 3.0, 4.0], &ys, None, false).expect("plot");
-        assert_eq!(plot.commands.matches('M').count(), 2);
-    }
-
-    #[test]
-    fn nan_values_leave_gaps_like_none() {
-        let ys = vec![Some(1.0), Some(f32::NAN), Some(2.0), Some(3.0)];
-        let plot = plot(&[0.0, 1.0, 2.0, 3.0], &ys, None, false).expect("plot");
-        assert_eq!(plot.commands.matches('M').count(), 2);
-        assert_eq!(plot.latest, 3.0);
-    }
-
-    #[test]
-    fn a_single_point_is_a_centred_tick() {
-        let plot = plot(&[5.0], &some(&[2.0]), None, false).expect("plot");
-        assert_eq!(plot.commands, "M 494.0 200.0 L 506.0 200.0");
-        assert_eq!((plot.x_first, plot.x_last), (5.0, 5.0));
-    }
-
-    #[test]
-    fn a_flat_series_gets_a_symmetric_margin() {
-        let plot = plot(&[0.0, 1.0, 2.0], &some(&[4.0, 4.0, 4.0]), None, false).expect("plot");
-        assert!(plot.y_min < 4.0 && plot.y_max > 4.0);
-        assert!(plot.commands.contains("200.0"));
-        let zero = super::plot(&[0.0, 1.0], &some(&[0.0, 0.0]), None, false).expect("plot");
-        assert_eq!((zero.y_min, zero.y_max), (-1.0, 1.0));
-    }
-
-    #[test]
-    fn the_reference_extends_the_range_and_is_drawn() {
-        let plot = plot(&[0.0, 1.0], &some(&[0.2, 0.4]), Some(0.8), false).expect("plot");
-        assert_eq!(plot.y_max, 0.8);
-        assert_eq!(plot.reference, "M 0 0.0 L 1000 0.0");
-        let inside = super::plot(&[0.0, 1.0], &some(&[0.0, 1.0]), Some(0.5), false).expect("plot");
-        assert_eq!(inside.reference, "M 0 200.0 L 1000 200.0");
-    }
-
-    #[test]
-    fn step_series_hold_the_value_until_the_next_x() {
-        let plot = plot(&[0.0, 10.0], &some(&[0.0, 1.0]), None, true).expect("plot");
-        assert_eq!(plot.commands, "M 0.0 400.0 L 1000.0 400.0 L 1000.0 0.0");
-    }
-
-    #[test]
-    fn figures_keep_a_useful_number_of_digits() {
-        assert_eq!(format_figure(0.0), "0");
-        assert_eq!(format_figure(1234.56), "1235");
-        assert_eq!(format_figure(123.456), "123.5");
-        assert_eq!(format_figure(std::f32::consts::PI), "3.14");
-        assert_eq!(format_figure(0.12345), "0.123");
-        assert_eq!(format_figure(0.000_123_4), "1.2e-4");
-        assert_eq!(format_figure(f32::NAN), "—");
-    }
-
-    #[test]
-    fn the_store_keeps_at_most_max_points() {
-        let mut store = ChartStore::default();
-        for i in 0..MAX_POINTS + 25 {
-            store.push(test_point(i));
-        }
-        assert_eq!(store.live_len(), MAX_POINTS);
-        assert_eq!(store.live.front().map(|p| p.iteration), Some(25));
-    }
-
-    #[test]
-    fn a_new_generation_clears_the_live_points() {
-        let mut store = ChartStore::default();
-        assert!(!store.note_generation(1));
-        store.push(test_point(1));
-        assert!(!store.note_generation(1));
-        assert_eq!(store.live_len(), 1);
-        assert!(store.note_generation(2));
-        assert_eq!(store.live_len(), 0);
-    }
-
-    #[test]
-    fn rendering_shows_empty_states_without_data() {
-        let store = ChartStore::default();
-        let (reward, grid) = store.render();
-        assert!(!reward.has_data);
-        assert_eq!(grid.len(), 6);
-        assert!(
-            grid.iter()
-                .all(|chart| !chart.has_data && !chart.empty_text.is_empty())
-        );
-    }
-
-    #[test]
-    fn rendering_draws_what_the_points_hold() {
-        let mut store = ChartStore::default();
-        for i in 1..=3 {
-            let mut point = test_point(i);
-            point.imitation_loss = 1.0 / i as f32;
-            point.train_cosine = (i > 1).then_some(0.5);
-            store.push(point);
-        }
-        let (reward, grid) = store.render();
-        assert!(reward.has_data);
-        assert!(grid[0].has_data, "loss");
-        assert!(grid[1].has_data, "cosine");
-        assert_eq!(grid[1].reference_label.as_str(), "Goal 0.7");
-        assert!(!grid[3].has_data, "no validation yet");
-        assert!(!grid[5].has_data, "no timings recorded");
-    }
-
-    #[test]
-    fn an_imported_run_replaces_the_live_one_on_screen() {
-        let mut store = ChartStore::default();
-        store.push(test_point(1));
-        store.set_imported(Some(Vec::new()));
-        assert!(!store.render().0.has_data);
-        store.set_imported(None);
-        assert!(store.render().0.has_data);
-    }
-
-    #[test]
-    fn the_ratio_needs_a_validation_and_a_usable_oracle() {
-        let mut point = test_point(1);
-        assert_eq!(ratio_of(&point), None);
-        point.val_improvement = Some(4.0);
-        point.val_improvement_oracle = Some(5.0);
-        assert_eq!(ratio_of(&point), Some(0.8));
-        point.val_improvement_oracle = Some(0.0);
-        assert_eq!(ratio_of(&point), None);
-    }
-
-    #[test]
-    fn the_phase_help_names_the_latest_timings() {
-        assert!(phase_help(None).starts_with("Wall time"));
-        let mut point = test_point(1);
-        point.rollout_secs = 2.0;
-        point.label_secs = 0.5;
-        point.update_secs = 1.0;
-        let text = phase_help(Some(&point));
-        assert!(text.contains("rollout 2.0 s") && text.contains("update 1.0 s"));
-        // Without update_of_iteration the update time adds to the rollout time.
-        assert_eq!(iteration_secs(&point), Some(3.0));
-        // An overlapping update: only the wait adds to the rollout.
-        point.update_secs = 6.0;
-        point.update_wait_secs = 0.5;
-        point.update_of_iteration = Some(0);
-        let text = phase_help(Some(&point));
-        assert!(text.contains("update 6.0 s (waited 0.5 s)"), "{text}");
-        assert_eq!(iteration_secs(&point), Some(2.5));
-    }
+pub(super) fn test_run(points: Vec<IterationMetricPoint>) -> TrainingRunStats {
+    let mut run: TrainingRunStats = serde_json::from_value(serde_json::json!({
+        "version": crate::stats::STATS_VERSION,
+        "timestamp_rfc3339": "2026-10-13T08:30:00Z",
+        "mode": "Optimizer", "model_tier": "M", "device": "CPU",
+        "active_design_title": "Test", "active_design_filename": "test.asc",
+        "target_material": "Diamond", "total_iterations": 0, "total_episodes": 0,
+        "total_steps": 0, "final_return": 0.0, "baseline_brilliance": 0.0,
+        "baseline_windowing": 0.0, "baseline_extinction": 0.0, "baseline_yield_pct": 0.0,
+        "final_brilliance": 0.0, "final_windowing": 0.0, "final_extinction": 0.0,
+        "final_yield_pct": 0.0, "train_designs_count": 0, "val_designs_count": 0,
+        "test_designs_count": 0, "legacy_evaluation_counts": false, "algo": "imitation",
+        "recent_rewards": [], "metrics_history": [], "event_logs": [],
+    }))
+    .expect("minimal run");
+    run.total_iterations = points.last().map_or(0, |point| point.iteration);
+    run.metrics_history = points;
+    run
 }
+
+#[cfg(test)]
+#[path = "chart_tests.rs"]
+mod tests;

@@ -6,9 +6,10 @@ import { TouchButton } from "touch_button.slint";
 // or the tilt video) runs, whether or not its popup is open: "Exporting video -- frame 37 of
 // 181 · about 2 min left", a thin progress bar along the bottom edge, and a cross that cancels.
 // Under Local only and Local + Remote a second line says the live view is paused. Clicking the
-// chip asks for the full progress popup again (`show_progress`; `app.slint` opens it). The header
-// sizes its cell from `preferred-width`, capped so the chip never crowds the search box; the
-// text elides, and the tooltip carries all of it. All state is read from `ExportRunModel`.
+// chip asks for the full progress popup again (`show_progress`; `app.slint` opens it). Its cell
+// in the header is as wide as `preferred-width` when the row has that much room; else the header
+// gives it less, down to 72 px. The text elides, and the tooltip carries all of it. All state is
+// read from `ExportRunModel`.
 export component ExportChip inherits Rectangle {
     callback show_progress();
 

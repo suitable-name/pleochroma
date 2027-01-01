@@ -11,14 +11,16 @@
 
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
-    stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh},
+    stone_metrics::{SolidStatus, build_solid_mesh_owned},
 };
-use pleochroma_cut_core::Design;
+use pleochroma_cut_core::{AlignedMasts, Design};
 use pleochroma_editor::cutting_mode::StepSide;
 use pleochroma_solid::{
     diagram2d::{self, DiagramConfig, DiagramStyle, PanelKind},
     facet_map::FacetMap,
+    mesh_cache::CachedMesh,
 };
+use std::sync::Arc;
 
 /// The highlight color of the tier being cut (RGB): a vivid orange that reads on the
 /// diagram's dark background and next to the default light facet fill.
@@ -49,48 +51,59 @@ pub struct DiagramPixels {
 /// The step-independent part of the diagram of one solved design.
 #[derive(Debug, Clone)]
 pub struct DiagramScene {
-    mesh: SolidMesh,
+    /// The solid with its prepared rings, built once and shared by every clone of the scene,
+    /// so each step only draws.
+    mesh: Arc<CachedMesh>,
     facet_map: FacetMap,
     labels: Vec<String>,
-    index_on_gear: Vec<u32>,
+    index_on_gear: Vec<Option<f64>>,
     gear_teeth: u32,
-    gear_reference_angle: f32,
+    gear_index_offset: f64,
     symmetry_order: u32,
     mirror: bool,
+    /// The display scale factor the picture is shown at; every text of the diagram is sized
+    /// for it.
+    display_scale: f32,
 }
 
 impl DiagramScene {
+    /// This scene drawing its text for a display of scale factor `display_scale` (the density
+    /// of the screen the picture is shown on). A value that is not a positive number counts
+    /// as `1.0`.
+    #[must_use]
+    pub const fn with_display_scale(mut self, display_scale: f32) -> Self {
+        self.display_scale = display_scale;
+        self
+    }
+
     /// The scene of `design` at its solved masts `solved` (one per flat tier).
     ///
     /// `None` when `solved` does not fit the design's tiers, or the planes do not close
     /// to a real solid: there is no diagram to draw for a stone that is not closed.
     #[must_use]
     pub fn build(design: &Design, solved: &[SolvedTier]) -> Option<Self> {
-        if solved.len() != design.tiers.len() {
-            return None;
-        }
-        let planes = design.planes_from_solved(solved);
-        let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+        let masts = AlignedMasts::new(design, solved)?;
+        let planes = design.planes_from_aligned(&masts);
+        // A cut plane in a preform wall owns that face, as the facet map reads it.
+        let SolidStatus::Closed(mesh) =
+            build_solid_mesh_owned(&planes, design.preform.plane_count())
+        else {
             return None;
         };
-        let facet_map = FacetMap::from_design(design, solved);
+        let facet_map = FacetMap::from_design(design, &masts);
         let count = facet_map.facet_count();
         let labels = (0..count).map(|id| facet_map.facet_label(id)).collect();
         let index_on_gear = (0..count).map(|id| facet_map.index_on_gear(id)).collect();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the render precision; a gear reference angle is a small degree value"
-        )]
-        let gear_reference_angle = design.meta.gear_reference_angle as f32;
         Some(Self {
-            mesh,
+            mesh: Arc::new(CachedMesh::from_mesh(mesh).ok()?),
             facet_map,
             labels,
             index_on_gear,
             gear_teeth: design.meta.gear_teeth_abs(),
-            gear_reference_angle,
+            gear_index_offset: design.meta.gear_index_offset,
             symmetry_order: design.meta.symmetry_order,
             mirror: design.meta.mirror,
+            display_scale: 1.0,
         })
     }
 
@@ -98,19 +111,23 @@ impl DiagramScene {
     /// the facets of flat tier `tier` (an index into `design.tiers`) highlighted; no
     /// highlight for `None` or for a tier the diagram has no facet for (a concave tier).
     /// A cutter sees one panel at a time: [`panel_for`] picks the one that shows a step.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`pleochroma_solid::raster::FrameSizeError`] when `width x height` is over the frame limit;
+    /// nothing is drawn.
     pub fn render(
         &self,
         tier: Option<usize>,
         panel: PanelKind,
         width: u32,
         height: u32,
-    ) -> DiagramPixels {
+    ) -> Result<DiagramPixels, pleochroma_solid::raster::FrameSizeError> {
         let config = DiagramConfig {
             width,
             height,
             gear_teeth: self.gear_teeth,
-            gear_reference_angle: self.gear_reference_angle,
+            gear_index_offset: self.gear_index_offset,
             symmetry_order: self.symmetry_order,
             mirror: self.mirror,
         };
@@ -118,6 +135,7 @@ impl DiagramScene {
             selected_color: STEP_COLOR,
             facet_labels: self.labels.clone(),
             facet_index_on_gear: self.index_on_gear.clone(),
+            display_scale: self.display_scale,
             ..DiagramStyle::default()
         };
         if let Some(tier) = tier {
@@ -129,11 +147,13 @@ impl DiagramScene {
             }
             style.selected = selected;
         }
-        let frame = diagram2d::render_diagram_single_panel(&self.mesh, &config, &style, panel);
-        DiagramPixels {
-            width: frame.width,
-            height: frame.height,
-            rgba: frame.color,
-        }
+        let frame = diagram2d::try_render_diagram_single_panel_prepared(
+            &self.mesh, &config, &style, panel,
+        )?;
+        Ok(DiagramPixels {
+            width: frame.width(),
+            height: frame.height(),
+            rgba: frame.into_color(),
+        })
     }
 }

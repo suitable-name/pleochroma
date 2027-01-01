@@ -5,11 +5,14 @@ import { GuideModel } from "../../models/guide.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { ActionButton } from "../chip_toggle.slint";
 import { WrappedNote } from "wrapped_note.slint";
+import { FieldCaption } from "../tip_box.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// The export directory (picked with a native folder dialog, see `ExportModel.export_directory`)
+// The export directory (picked with a native folder dialog, see `ExportModel.directory`)
 // and the filename template that every file of an export resolves its name from, including each
-// fanned-out preset render. The variable list, sanitising and collision rules are in the module
-// doc of `bridge::export_thread::filename_template`. Driven entirely by `ExportModel`.
+// fanned-out preset render. The variables and the cleaning of names are in the module doc of
+// `bridge::export_thread::filename_template`; an occupied name gets a number when the file is
+// published (`bridge::export_thread::publication`). Driven entirely by `ExportModel`.
 //
 // In Simple mode the list of `{placeholders}` and the note about `{preset}` are left out; the
 // template field itself and its "Resolves to" line stay, so the file name can still be set.
@@ -20,22 +23,19 @@ export component ExportOutputLocation inherits VerticalLayout {
     in property <int> out_spp;
     in property <int> out_bounces;
     in property <int> out_color_space;
+    // The whole folder, for the tooltip of the field that shortens it.
+    property <string> folder_hint: ExportModel.directory == "" ? "The first export asks for a folder." : ExportModel.directory;
     spacing: 6px;
-    Rectangle {
-        height: output_location_lbl.preferred-height;
-        Tooltip { text: @markdown("The folder new exports are saved in. It is remembered after the first choice."); }
-        output_location_lbl := Text {
-            text: "Output Location";
-            font-size: 11px;
-            font-weight: 600;
-            color: Theme.text-secondary;
-            accessible-role: AccessibleRole.text;
-        }
+    FieldCaption {
+        weight: 600;
+        ink: Theme.text-secondary;
+        text: "Output Location";
+        hint: "The folder new exports are saved in. It is remembered after the first choice.";
     }
 
     HorizontalLayout {
         spacing: 6px;
-        Rectangle {
+        folder_field := Rectangle {
             horizontal-stretch: 1;
             height: 26px;
             background: Theme.surface-sunken;
@@ -56,29 +56,25 @@ export component ExportOutputLocation inherits VerticalLayout {
                 width: parent.width - 16px;
                 overflow: elide;
             }
+            Tooltip { TooltipText { text: @markdown("\{root.folder_hint}"); } }
         }
 
         ActionButton {
-            width: 80px;
+            width: max(80px, self.natural_width);
             height: 26px;
             text: "Change...";
             hint: "Pick another folder to save exports in.";
             font_size: 10px;
             ink: Theme.text-secondary;
-            enabled: !ExportModel.is_exporting;
+            enabled: !ExportModel.settings_locked;
             clicked => { ExportModel.change_directory(); }
         }
     }
 
-    Rectangle {
-        height: template_caption.preferred-height;
-        Tooltip { text: @markdown("The name of each exported file. Words in curly brackets, like {design}, are replaced by the real value."); }
-        template_caption := Text {
-            text: "Filename Template:";
-            font-size: 10px;
-            color: Theme.text-muted;
-            accessible-role: AccessibleRole.text;
-        }
+    FieldCaption {
+        font_size: 10px;
+        text: "Filename Template:";
+        hint: "The name of each exported file. Words in curly brackets, like {design}, are replaced by the real value.";
     }
     Rectangle {
         height: 26px;
@@ -89,8 +85,6 @@ export component ExportOutputLocation inherits VerticalLayout {
         border-width: 1px;
         border-color: Theme.border-dialog;
 
-        Tooltip { text: @markdown("The name of each exported file. Words in curly brackets, like {design}, are replaced by the real value."); }
-
         LineEdit {
             // Fills the bordered `Rectangle`. A plain `Rectangle` is not a layout, so the field
             // needs an explicit size; without one it shrinks to its narrow default width. The
@@ -99,9 +93,10 @@ export component ExportOutputLocation inherits VerticalLayout {
             height: 100%;
             accessible-label: "Filename Template";
             text <=> ExportModel.filename_template;
-            enabled: !ExportModel.is_exporting;
+            enabled: !ExportModel.settings_locked;
             edited(text) => { ExportModel.filename_template_changed(text); }
         }
+        Tooltip { TooltipText { text: @markdown("The name of each exported file. Words in curly brackets, like {design}, are replaced by the real value. {date} and {time} are this computer's clock when the export starts."); } }
     }
     if GuideModel.shows_advanced(): Text {
         text: "{design} {designer} {shape} {material} {ri} {width} {height} {spp} {bounces} {colorspace} {preset} {lighting} {yaw} {pitch} {distance} {exposure} {date} {time} {timestamp}";
@@ -116,7 +111,7 @@ export component ExportOutputLocation inherits VerticalLayout {
     // additional file -- see `bridge::export_thread`'s module doc
     // comment). Every other placeholder resolves for every export.
     if GuideModel.shows_advanced(): WrappedNote {
-        text: "{preset} only fills in when preset fan-out below is selected -- it stays empty for this design's own current-view render.";
+        text: "{preset} is the name of the saved lighting. It stays empty for the picture of the current view.";
         font-size: 11px;
         font-italic: true;
         color: Theme.text-muted;
@@ -145,7 +140,7 @@ export component ExportOutputLocation inherits VerticalLayout {
         accessible-role: AccessibleRole.text;
     }
     if unknown_placeholders != "": WrappedNote {
-        text: "Unrecognised placeholder(s), kept literal in the filename: " + unknown_placeholders;
+        text: "Unrecognized placeholder(s), kept literal in the filename: " + unknown_placeholders;
         font-size: 11px;
         font-weight: 600;
         color: Theme.accent-amber;

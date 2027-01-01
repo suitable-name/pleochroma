@@ -1,0 +1,133 @@
+// The elements of the recipe: Undo, Redo and Add, the rows, the view choice and the total amount.
+
+import { Theme } from "../../../theme.slint";
+import { PhysicscolorModel } from "../../../models/physics_color.slint";
+import { PopupPlace } from "../../../models/popup_place.slint";
+import { KitMenu, KitMenuItem, KitMenuCaption } from "@pleochroma-kit/components/kit/menu.slint";
+import { Chip, PhysSlider } from "parts.slint";
+import { PhysicsRowItem } from "recipe_row.slint";
+
+export component ElementsSection inherits VerticalLayout {
+    spacing: 10px;
+
+    // ---- Elements ----
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text { text: "Elements"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; vertical-alignment: center; horizontal-stretch: 1; }
+            Chip {
+                text: "Undo";
+                hint: "Undo the last change to the recipe. Fifty steps are kept while this dialog is open. Ctrl+Z does the same.";
+                enabled: PhysicscolorModel.can_undo;
+                clicked => { PhysicscolorModel.undo(); }
+            }
+            Chip {
+                text: "Redo";
+                hint: "Redo the change you undid. Ctrl+Y does the same.";
+                enabled: PhysicscolorModel.can_redo;
+                clicked => { PhysicscolorModel.redo(); }
+            }
+            add_chip := Chip {
+                text: "+ Add";
+                hint: "Add an element or end-member to the recipe.";
+                // Selection can move this chip after the popup has restored its old focus.
+                // Reveal and focus it after the close and the recipe's layout change.
+                property <bool> add_popup_open: add_popup.is-open;
+                changed add_popup_open => {
+                    if !self.add_popup_open {
+                        self.ensure-visible(ScrollBehavior.instant);
+                        self.focus_chip();
+                    }
+                }
+                clicked => {
+                    add_chip.focus_chip();
+                    add_popup.show();
+                }
+                add_popup := PopupWindow {
+                    x: 0px;
+                    y: PopupPlace.offset_y(add_chip.absolute-position.y, add_chip.height, self.height, 4px);
+                    width: 280px;
+                    height: PopupPlace.fit_height(add_chip.absolute-position.y, add_chip.height, add_list.wanted_height, 4px);
+                    close-policy: close-on-click-outside;
+                    add_list := KitMenu {
+                        title: "Add an Element";
+                        close => { add_popup.close(); }
+                        for opt in PhysicscolorModel.add_options : KitMenuItem {
+                            text: opt.label;
+                            detail: opt.enabled ? "" : opt.reason;
+                            hint: "Add " + opt.label + " to this recipe.";
+                            reason: opt.reason;
+                            enabled: opt.enabled;
+                            activated => {
+                                let picked = opt.id;
+                                add_popup.close();
+                                PhysicscolorModel.add_item(picked);
+                            }
+                        }
+                        if PhysicscolorModel.add_options.length == 0 : KitMenuCaption {
+                            text: "Every item offered for this host is already in the recipe.";
+                            height: 34px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+        for r in PhysicscolorModel.rows : PhysicsRowItem {
+            item: r;
+            fractions: PhysicscolorModel.view_fractions;
+        }
+        if PhysicscolorModel.rows.length == 0 || PhysicscolorModel.note_text != "" : Text {
+            text: PhysicscolorModel.note_text != "" ? PhysicscolorModel.note_text : "No elements yet \u{2014} add one or pick a color.";
+            font-size: 10px;
+            color: Theme.text-muted;
+        }
+    }
+
+    // ---- View toggle ----
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Text { text: "View:"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; vertical-alignment: center; }
+        Chip {
+            text: "Strength + Fractions";
+            hint: "Show one overall strength and each item's share of the recipe.";
+            on: PhysicscolorModel.view_fractions;
+            checkable: true;
+            clicked => {
+                PhysicscolorModel.view_fractions = true;
+                PhysicscolorModel.view_changed(true);
+            }
+        }
+        Chip {
+            text: "Absolute Amounts";
+            hint: "Show the real amount of every item, for example in weight percent.";
+            on: !PhysicscolorModel.view_fractions;
+            checkable: true;
+            clicked => {
+                PhysicscolorModel.view_fractions = false;
+                PhysicscolorModel.view_changed(false);
+            }
+        }
+    }
+
+    // ---- Total amount of the shares (growth chemistry): the shares stay, the total moves ----
+    if PhysicscolorModel.growth_on && PhysicscolorModel.view_fractions && PhysicscolorModel.total_text != "" : HorizontalLayout {
+        spacing: 6px;
+        Text {
+            text: PhysicscolorModel.total_text;
+            font-size: 10px;
+            font-weight: 600;
+            color: Theme.accent-cyan;
+            width: 120px;
+            vertical-alignment: center;
+        }
+        PhysSlider {
+            label: "Total Amount of All Items";
+            value: PhysicscolorModel.total_slider;
+            changed(v) => { PhysicscolorModel.total_changed(v); }
+            released => { PhysicscolorModel.amount_released(); }
+        }
+    }
+}

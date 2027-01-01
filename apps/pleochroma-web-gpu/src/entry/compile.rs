@@ -1,7 +1,7 @@
 //! The GPU Worker's `GpuCompile` handling: a test dispatch per kernel under error scopes,
 //! so a bad shader or a stalling driver is reported to the page.
 //!
-//! The shared state, `post` and `timeout_race` live in the parent module.
+//! The shared state and `post` live in the parent module.
 
 use std::{
     cell::{Cell, RefCell},
@@ -9,14 +9,17 @@ use std::{
     rc::Rc,
 };
 
-use pleochroma::renderer::gpu::event_wavefront::{EwError, EwKernel};
+use pleochroma::renderer::gpu::event_wavefront::{
+    EventWavefrontRenderer, EwKernel,
+    clock::{Raced, race_deadline},
+};
 use pleochroma_web_core::{
     gpu_admission,
     protocol::{FromWorker, WorkerRole},
 };
 
 use super::{
-    COMPILE_BLOCKED, GpuWorkerState, RaceResult, block_compile, now_ms, post, timeout_race,
+    COMPILE_BLOCKED, DEVICE_GENERATION, GpuWorkerState, LocalFuture, block_compile, now_ms, post,
 };
 
 /// The kernel the page (`Tail`) or the shader entry point (`ew_tail`) names.
@@ -51,14 +54,12 @@ fn parse_event_kernel_name(name: &str) -> Option<EwKernel> {
 /// A future that resolves once the queue has finished all work submitted so far.
 fn wait_submitted_work_done(
     queue: &wgpu::Queue,
-) -> impl std::future::Future<Output = ()> + 'static {
+) -> impl std::future::Future<Output = bool> + 'static {
     let (tx, rx) = futures_channel::oneshot::channel();
     queue.on_submitted_work_done(move || {
         let _ = tx.send(());
     });
-    async move {
-        let _ = rx.await;
-    }
+    async move { rx.await.is_ok() }
 }
 
 /// Posts `GpuCompileFailed` for `kernel`.
@@ -71,212 +72,138 @@ fn report_failure(kernel: &str, class: u32, reason: String, ms: f64) {
     });
 }
 
-/// Pushes the validation and the internal error scope on the renderer's device. Posts a
-/// failure and gives `None` when there is no renderer.
-fn push_error_scopes(
-    state_rc: &Rc<RefCell<GpuWorkerState>>,
-    kernel_name: &str,
-    class: u32,
-) -> Option<(wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard)> {
-    let state = state_rc.borrow();
-    let Some(renderer) = &state.renderer else {
-        report_failure(
-            kernel_name,
-            class,
-            "renderer is not initialized".to_string(),
-            0.0,
-        );
-        return None;
-    };
-    let device = &renderer.context().device;
-    Some((
-        device.push_error_scope(wgpu::ErrorFilter::Validation),
-        device.push_error_scope(wgpu::ErrorFilter::Internal),
-    ))
+/// Holds the renderer without retaining a `RefCell` borrow while WebGPU resolves the scopes.
+struct CompileRenderer<'a> {
+    state: &'a RefCell<GpuWorkerState>,
+    generation: u32,
+    renderer: Option<EventWavefrontRenderer>,
 }
 
-/// Runs the renderer's test dispatch of `kernel` for compile `unit`.
-///
-/// The pipeline is the browser variant of the unit's material class
-/// (`gpu_admission::browser_pipeline_class`: no oriented inclusions, no zoning), the one a pass
-/// traces with. This is the only place the Worker compiles an event-wavefront kernel for a
-/// class, so the all-features variant, whose `Scatter` kernel exceeds the compile deadline, is
-/// never built.
-fn test_dispatch(
-    state_rc: &Rc<RefCell<GpuWorkerState>>,
+impl<'a> CompileRenderer<'a> {
+    fn take(state: &'a RefCell<GpuWorkerState>) -> Option<Self> {
+        let renderer = state.borrow_mut().renderer.take()?;
+        Some(Self {
+            state,
+            generation: DEVICE_GENERATION.with(Cell::get),
+            renderer: Some(renderer),
+        })
+    }
+
+    fn is_current(&self) -> bool {
+        DEVICE_GENERATION.with(Cell::get) == self.generation
+    }
+}
+
+impl Drop for CompileRenderer<'_> {
+    fn drop(&mut self) {
+        if self.is_current() && !super::device_lost() {
+            let mut state = self.state.borrow_mut();
+            if state.role == Some(WorkerRole::Gpu) && state.renderer.is_none() {
+                state.renderer = self.renderer.take();
+            }
+        }
+    }
+}
+
+/// Compiles the same effective class the browser traces, submits the probe, then bounds
+/// settlement of its error scopes separately once the queue finishes.
+async fn test_dispatch(
+    renderer: &mut EventWavefrontRenderer,
     kernel: EwKernel,
     unit: u32,
-) -> Result<(), EwError> {
+) -> Result<(), String> {
     let pipeline_class = gpu_admission::browser_pipeline_class(gpu_admission::unit_class(unit));
-    let mut state = state_rc.borrow_mut();
-    state.renderer.as_mut().map_or_else(
-        || {
-            Err(EwError::DeviceLost(
-                "renderer is not initialized".to_string(),
-            ))
-        },
-        |renderer| renderer.test_dispatch_kernel(kernel, pipeline_class),
-    )
-}
-
-/// Pops both error scopes after a finished dispatch and judges the compile: an unresolved
-/// scope, a shader error or a compile slower than `soft_ms` fails (and blocks every later
-/// compile); otherwise the kernel is reported compiled.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-async fn settle_compile(
-    kernel_name: &str,
-    class: u32,
-    soft_ms: u32,
-    start_ms: f64,
-    (int_guard, val_guard): (wgpu::ErrorScopeGuard, wgpu::ErrorScopeGuard),
-) -> ControlFlow<()> {
-    let popped = timeout_race(
-        async {
-            let int_err = int_guard.pop().await;
-            let val_err = val_guard.pop().await;
-            (int_err, val_err)
-        },
-        1000.0,
-    )
-    .await;
-    let elapsed_ms = now_ms() - start_ms;
-    let RaceResult::Completed((int_err, val_err)) = popped else {
-        block_compile();
-        report_failure(
-            kernel_name,
-            class,
-            "error scope did not resolve".to_string(),
-            elapsed_ms,
-        );
-        return ControlFlow::Break(());
-    };
-
-    if let Some(err) = val_err.or(int_err) {
-        block_compile();
-        report_failure(
-            kernel_name,
-            class,
-            format!("shader compile error: {err}"),
-            elapsed_ms,
-        );
-        return ControlFlow::Break(());
+    renderer
+        .ensure_pipeline_async(kernel, pipeline_class)
+        .await
+        .map_err(|error| format!("shader compile error: {error}"))?;
+    let scopes = renderer.test_dispatch_prepared_kernel(kernel, pipeline_class);
+    if !wait_submitted_work_done(&renderer.context().queue).await {
+        return Err("GPU queue completion callback was dropped".to_owned());
     }
-
-    if elapsed_ms > f64::from(soft_ms) {
-        block_compile();
-        report_failure(
-            kernel_name,
-            class,
-            format!("compile duration {elapsed_ms:.1} ms exceeded soft limit of {soft_ms} ms"),
-            elapsed_ms,
-        );
-        return ControlFlow::Break(());
+    match race_deadline(scopes, 1000.0).await {
+        Raced::TimedOut => Err("error scope did not resolve".to_owned()),
+        Raced::Done(result) => result.map_err(|error| format!("test dispatch failed: {error}")),
     }
-
-    post(&FromWorker::GpuCompiled {
-        kernel: kernel_name.to_string(),
-        class,
-        ms: elapsed_ms,
-    });
-    ControlFlow::Continue(())
 }
 
 /// Test-compiles one kernel. `Break` means no further kernel is tried (a failure was
 /// reported, or the renderer is gone).
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-async fn compile_kernel(
-    state_rc: &Rc<RefCell<GpuWorkerState>>,
-    kernel_name: &str,
+fn compile_kernel<'a>(
+    state_rc: &'a Rc<RefCell<GpuWorkerState>>,
+    kernel_name: &'a str,
     class: u32,
     soft_ms: u32,
     hard_ms: u32,
-) -> ControlFlow<()> {
-    let Some(kernel) = parse_kernel_name(kernel_name) else {
-        report_failure(
-            kernel_name,
-            class,
-            format!("unknown kernel name: {kernel_name}"),
-            0.0,
-        );
-        return ControlFlow::Break(());
-    };
-    let WorkerKernel::Event(kernel) = kernel else {
-        return if super::ray::compile(state_rc, class, soft_ms, hard_ms).await {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        };
-    };
-
-    let start_ms = now_ms();
-    let Some((val_guard, int_guard)) = push_error_scopes(state_rc, kernel_name, class) else {
-        return ControlFlow::Break(());
-    };
-
-    if let Err(e) = test_dispatch(state_rc, kernel, class) {
-        // Report first; the scope pops may never resolve on a sick device.
-        block_compile();
-        report_failure(
-            kernel_name,
-            class,
-            format!("test dispatch failed: {e}"),
-            now_ms() - start_ms,
-        );
-        let _ = timeout_race(
-            async {
-                let _ = int_guard.pop().await;
-                let _ = val_guard.pop().await;
-            },
-            1000.0,
-        )
-        .await;
-        return ControlFlow::Break(());
-    }
-
-    let done_fut = {
-        let state = state_rc.borrow();
-        let Some(renderer) = state.renderer.as_ref() else {
-            return ControlFlow::Break(());
-        };
-        wait_submitted_work_done(&renderer.context().queue)
-    };
-
-    match timeout_race(done_fut, f64::from(hard_ms)).await {
-        RaceResult::TimedOut => {
-            // Report at once. The scope pops resolve in queue order and
-            // would never resolve behind a stuck compile, so the guards
-            // are leaked instead of awaited; no further compile starts.
-            block_compile();
+) -> LocalFuture<'a, ControlFlow<()>> {
+    Box::pin(async move {
+        let Some(kernel) = parse_kernel_name(kernel_name) else {
             report_failure(
                 kernel_name,
                 class,
-                format!("compile timed out after {hard_ms} ms"),
-                f64::from(hard_ms),
+                format!("unknown kernel name: {kernel_name}"),
+                0.0,
             );
-            std::mem::forget(int_guard);
-            std::mem::forget(val_guard);
-            ControlFlow::Break(())
-        }
-        RaceResult::Completed(()) => {
-            let flow = settle_compile(
+            return ControlFlow::Break(());
+        };
+        let WorkerKernel::Event(kernel) = kernel else {
+            return if super::ray::compile(state_rc, class, soft_ms, hard_ms).await {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            };
+        };
+
+        let start_ms = now_ms();
+        let Some(mut checkout) = CompileRenderer::take(state_rc) else {
+            report_failure(
                 kernel_name,
                 class,
-                soft_ms,
-                start_ms,
-                (int_guard, val_guard),
-            )
-            .await;
-            if flow.is_continue() {
-                // Remembered for the kind of the unit's class: a pass is traced only when every
-                // kernel it builds was compiled here (`trace::take_pass_inputs`).
-                state_rc
-                    .borrow_mut()
-                    .compiled
-                    .record(gpu_admission::unit_class(class), &ew_kernel_name(kernel));
-            }
-            flow
+                "renderer is not initialized".to_owned(),
+                0.0,
+            );
+            return ControlFlow::Break(());
+        };
+        let renderer = checkout.renderer.as_mut().expect("checked out a renderer");
+        let result =
+            race_deadline(test_dispatch(renderer, kernel, class), f64::from(hard_ms)).await;
+        if !checkout.is_current() {
+            return ControlFlow::Break(());
         }
-    }
+        drop(checkout);
+
+        let elapsed_ms = now_ms() - start_ms;
+        let failure = match result {
+            Raced::TimedOut => Some(format!("compile timed out after {hard_ms} ms")),
+            Raced::Done(Err(error)) => Some(error),
+            Raced::Done(Ok(())) if elapsed_ms > f64::from(hard_ms) => {
+                Some(format!("compile timed out after {hard_ms} ms"))
+            }
+            Raced::Done(Ok(())) if super::device_lost() => {
+                Some("GPU device lost during compilation".to_owned())
+            }
+            Raced::Done(Ok(())) if elapsed_ms > f64::from(soft_ms) => Some(format!(
+                "compile duration {elapsed_ms:.1} ms exceeded soft limit of {soft_ms} ms"
+            )),
+            Raced::Done(Ok(())) => None,
+        };
+        if let Some(reason) = failure {
+            block_compile();
+            report_failure(kernel_name, class, reason, elapsed_ms);
+            return ControlFlow::Break(());
+        }
+
+        state_rc
+            .borrow_mut()
+            .compiled
+            .record(gpu_admission::unit_class(class), &ew_kernel_name(kernel));
+        post(&FromWorker::GpuCompiled {
+            kernel: kernel_name.to_owned(),
+            class,
+            ms: elapsed_ms,
+        });
+        ControlFlow::Continue(())
+    })
 }
 
 /// Handles `GpuCompile`: test-compiles `kernels` in order, stopping at the first failure.
@@ -285,36 +212,37 @@ async fn compile_kernel(
 /// `class` is the compile unit (`gpu_admission::feature_unit`): a material class for a base
 /// set, or a feature of a class. It is echoed in every answer; each kernel that compiled is
 /// recorded in the Worker's ledger for the unit's material kind.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub(super) async fn handle_compile(
-    state_rc: &Rc<RefCell<GpuWorkerState>>,
+pub(super) fn handle_compile<'a>(
+    state_rc: &'a Rc<RefCell<GpuWorkerState>>,
     class: u32,
-    kernels: &[String],
+    kernels: &'a [String],
     soft_ms: u32,
     hard_ms: u32,
-) {
-    if state_rc.borrow().role != Some(WorkerRole::Gpu) {
-        post(&FromWorker::Error {
-            message: "GpuCompile before a successful Init".to_string(),
-        });
-        return;
-    }
-    if COMPILE_BLOCKED.with(Cell::get) {
-        report_failure(
-            kernels.first().map_or("", String::as_str),
-            class,
-            "compilation disabled after an earlier failure".to_string(),
-            0.0,
-        );
-        return;
-    }
-
-    for kernel_name in kernels {
-        if compile_kernel(state_rc, kernel_name, class, soft_ms, hard_ms)
-            .await
-            .is_break()
-        {
+) -> LocalFuture<'a, ()> {
+    Box::pin(async move {
+        if state_rc.borrow().role != Some(WorkerRole::Gpu) {
+            post(&FromWorker::Error {
+                message: "GpuCompile before a successful Init".to_string(),
+            });
             return;
         }
-    }
+        if COMPILE_BLOCKED.with(Cell::get) {
+            report_failure(
+                kernels.first().map_or("", String::as_str),
+                class,
+                "compilation disabled after an earlier failure".to_string(),
+                0.0,
+            );
+            return;
+        }
+
+        for kernel_name in kernels {
+            if compile_kernel(state_rc, kernel_name, class, soft_ms, hard_ms)
+                .await
+                .is_break()
+            {
+                return;
+            }
+        }
+    })
 }

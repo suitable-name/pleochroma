@@ -4,16 +4,16 @@
 export global UpdateModel {
     // `true` while the "Check for New Versions?" question is still to be asked. The main window
     // shows the question only when no other dialog is open (`MainWindow.update_consent_open`).
-    in-out property <bool> consent_pending: false;
+    in property <bool> consent_pending: false;
     // The Preferences switch: whether the daily automatic check is on.
     in-out property <bool> check_enabled: false;
     // A check is running right now (the Check Now button waits for it).
-    in-out property <bool> checking: false;
+    in property <bool> checking: false;
     // One line for the result of the last "Check Now" (empty before the first one).
-    in-out property <string> status_text: "";
+    in property <string> status_text: "";
     // The notice under the header: a newer release exists.
-    in-out property <bool> notice_visible: false;
-    in-out property <string> notice_text: "";
+    in property <bool> notice_visible: false;
+    in property <string> notice_text: "";
 
     // The question was answered: `true` = "Check Daily", `false` = "Don't Check".
     callback consent_answered(bool);

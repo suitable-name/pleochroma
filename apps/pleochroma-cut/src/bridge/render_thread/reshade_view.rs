@@ -27,6 +27,7 @@ use super::{
     gpu_backend::BackendFrame,
     local_preview::RenderPhase,
     viewport_cache::{CacheWanted, VIEWPORT_CACHE_AFTER_SPP, ViewportCache},
+    whitted_scanline::RelitPicture,
 };
 use glam::Vec3;
 use pleochroma::{
@@ -34,11 +35,15 @@ use pleochroma::{
     optics::{
         fluorescence::Fluorescence,
         materials::GemMaterial,
-        raytracer::{Camera, EnvironmentSource, FacetFinish},
+        raytracer::{
+            Camera, EnvironmentSource, FacetFinish,
+            surface::{FacetSurface, merged_facet_finishes},
+        },
     },
     renderer::{
         engine::EngineSpec,
         env_map::EnvironmentMap,
+        frame_scene::StoneExtras,
         path_cache::{ReshadeError, reshade},
         tonemap::live_cpu_budget,
     },
@@ -77,10 +82,10 @@ pub(super) struct ReshadeWanted {
 pub(super) enum Relight {
     /// `accum` holds the re-lit picture, as the sum of `taps` taps.
     Done,
-    /// The frame's cancellation fired; `accum` is partly written.
+    /// The frame's cancellation fired; `accum` may hold a part of the picture.
     Cancelled,
-    /// There is nothing to re-light from (no cache, or the engine declined); `accum` is
-    /// untouched, and the ordinary Ray-Traced pass runs.
+    /// There is nothing to re-light from (no cache, or the engine declined). The content of
+    /// `accum` does not count, and the ordinary Ray-Traced pass runs.
     Unavailable,
 }
 
@@ -96,15 +101,23 @@ pub(super) struct RayView<'a> {
     pub(super) tools: &'a [ToolPrimitive],
     pub(super) fluorescence: &'a Fluorescence,
     pub(super) facet_finishes: &'a [FacetFinish],
+    /// The requested surface words; a ground word is a frosted facet.
+    pub(super) surface_words: &'a [FacetSurface],
     pub(super) material: &'a GemMaterial,
     pub(super) max_bounces: u32,
     pub(super) environment: EnvironmentSource<'a>,
+    /// `RenderContext::scene_generation` of the frame.
+    pub(super) scene_generation: u64,
 }
 
 impl RayView<'_> {
-    /// Runs `run` with the backend frame of this view for `spp` taps from `sample_offset`. The
-    /// Ray-Traced engine ignores the design's render physics, so the frame carries none, exactly
-    /// as the live loop builds it for that engine.
+    /// Runs `run` with the backend frame of this view for `spp` taps from `sample_offset`.
+    ///
+    /// The Ray-Traced engine ignores the design's polish roughness, scratches and abraded edge,
+    /// so the frame's surface scene is the ideal one. The requested surface words ride along
+    /// as `ray_surface_words`, and the finish list is the view's with every ground word folded
+    /// in as a frosted facet ([`merged_facet_finishes`]), the list the Ray-Traced engine and the
+    /// path cache read.
     pub(super) fn with_frame<R>(
         &self,
         (spp, sample_offset): (u32, u32),
@@ -113,6 +126,7 @@ impl RayView<'_> {
         let no_effects = SceneEffects::default();
         let material = no_effects.apply_to_material(self.material);
         let surfaces = no_effects.surfaces();
+        let merged = merged_facet_finishes(self.facet_finishes, self.surface_words);
         let frame = BackendFrame {
             width: self.width,
             height: self.height,
@@ -123,13 +137,15 @@ impl RayView<'_> {
             planes: self.planes,
             tools: self.tools,
             fluorescence: self.fluorescence,
-            facet_finishes: self.facet_finishes,
+            facet_finishes: &merged,
             surface: no_effects.surface_scene(&surfaces),
+            ray_surface_words: self.surface_words,
             material: &material,
             max_bounces: self.max_bounces,
             environment: self.environment,
             spp,
             sample_offset,
+            scene_generation: Some(self.scene_generation),
         };
         run(&frame)
     }
@@ -212,6 +228,9 @@ impl ReshadeView {
     /// Writes the picture of `view` under its (new) lighting into `accum`, as the sum of
     /// `job.taps` taps: the stone from the stored light paths, every other pixel from the
     /// Ray-Traced engine.
+    ///
+    /// Writes every pixel of `accum`. The content counts only when the answer is `Done`: a
+    /// cancel in the middle leaves a part of the picture in it, so the caller hands in a stage.
     pub(super) fn relight(
         &mut self,
         view: &RayView<'_>,
@@ -227,40 +246,40 @@ impl ReshadeView {
                 let _lease = live_cpu_budget::single_core_lease();
                 let _trace_lease = live_cpu_budget::trace_lease();
                 let threads = live_cpu_budget::partition().0.max(1);
-                Some(reshade(cache, &frame_scene(frame), threads, cancel))
+                let extras = StoneExtras {
+                    tools: frame.tools,
+                    fluorescence: frame.fluorescence,
+                    surface: frame.surface,
+                };
+                Some(reshade(cache, &frame_scene(frame), extras, threads, cancel))
             });
             let image = match shaded {
-                Some(Ok(image)) if image.xyz.len() == accum.len() => image,
+                Some(Ok(image)) => image,
                 Some(Err(ReshadeError::Cancelled)) => return Relight::Cancelled,
                 _ => return Relight::Unavailable,
             };
-            let outcome = engine::accumulate_uncovered(
+            let Some(picture) = RelitPicture::new(&image.pixels, accum) else {
+                return Relight::Unavailable;
+            };
+            let outcome = engine::accumulate_relit(
                 ray_engine,
                 job.engine,
                 (job.generation, job.shared_hdr),
                 frame,
-                (&image.covered, &mut *accum),
+                picture,
                 cancel,
             );
             match outcome {
-                Ok(true) => {}
-                Ok(false) => return Relight::Cancelled,
+                Ok(true) => Relight::Done,
+                Ok(false) => Relight::Cancelled,
                 Err(reason) => {
                     tracing::debug!(
                         reason = reason.message(),
                         "instant lighting: engine declined"
                     );
-                    return Relight::Unavailable;
+                    Relight::Unavailable
                 }
             }
-            // A tap count is a handful (the engine's `aa_taps` is a `u8`).
-            let scale = f32::from(u16::try_from(taps).unwrap_or(u16::MAX));
-            for ((slot, xyz), &covered) in accum.iter_mut().zip(&image.xyz).zip(&image.covered) {
-                if covered {
-                    *slot = *xyz * scale;
-                }
-            }
-            Relight::Done
         })
     }
 }

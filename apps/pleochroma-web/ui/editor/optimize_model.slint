@@ -16,6 +16,8 @@ export struct OptimizeChangeRow {
     name: string,
     from-angle: string,
     to-angle: string,
+    // "follows <relation>" for a tier whose angle follows a relation, else empty.
+    follows: string,
 }
 
 export global OptimizeModel {
@@ -30,6 +32,13 @@ export global OptimizeModel {
     in-out property <bool> only-selected: false;
     // "Keep the Design's Look": fine-tune angles only, every facet keeps its place and size.
     in-out property <bool> keep-look: true;
+    // Vary Anchored Tiers; Rust sets it to `default_vary_anchored` until the cutter touches it.
+    in-out property <bool> vary-anchored: false;
+    // The design's own starting state for Vary Anchored Tiers, which Rust pushes on every
+    // refresh: the tick counts as changed only when it differs from this.
+    in-out property <bool> vary-default: false;
+    // The cutter ticked or unticked it; a new design clears this.
+    in-out property <bool> vary-touched: false;
 
     // -- State ----------------------------------------------------------------------------
     // Whether any tier is free to move, and the explanatory hint either way.
@@ -46,6 +55,8 @@ export global OptimizeModel {
     in property <float> progress: -1;
     in property <[OptimizeResultRow]> result-rows: [];
     in property <[OptimizeChangeRow]> change-rows: [];
+    // Why the list of changed tiers cannot be shown; empty when it can.
+    in property <string> change-note;
     // A current (not stale) result with changes is waiting for Apply.
     in property <bool> can-apply: false;
     // The result on screen was computed for an older design: the tab badges it "Stale: Design
@@ -57,4 +68,8 @@ export global OptimizeModel {
     callback run();
     callback cancel();
     callback apply();
+    callback vary-toggled();
+    // A view of the Optimize tab was picked: 0 Search, 1 Tune, 2 Paths. The segment and the
+    // guide's Optimize-view stage and recipes go through this one.
+    callback view-picked(int);
 }

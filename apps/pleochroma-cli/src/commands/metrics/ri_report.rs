@@ -6,6 +6,9 @@
 //! both bounds, so the owner can calibrate the thresholds against known designs. The high bound
 //! is marked "uncalibrated" while `HIGH_BOUND_CALIBRATED` is false: it is printed, but a sheet or
 //! a chip does not state it.
+//!
+//! All three forms name the figure model the range was traced with. In the CSV it is the last
+//! column.
 
 use crate::{
     format::{
@@ -15,20 +18,17 @@ use crate::{
     materials::Scoring,
     outcome::CliError,
 };
-use pleochroma::{
-    color::metrics::FinishedStone,
-    geometry::{StoneGeometry, meet_solver::SolvedTier},
-};
-use pleochroma_cut_core::Design;
+use pleochroma::{color::metrics::FIGURE_MODEL_VERSION, geometry::meet_solver::SolvedTier};
+use pleochroma_cut_core::{AlignedMasts, Design};
 use pleochroma_editor::{
     ri_range::{self, HIGH_BOUND_CALIBRATED, RiGridRow, RiRange, SMALL_TILT_DEG, range_text},
-    solve_policy::design_to_gpu_planes_from_solved,
+    solved_stone::SolvedStone,
 };
 use serde_json::{Value, json};
 use std::{fmt::Write as _, sync::atomic::AtomicBool};
 
 /// The columns of the CSV report, in order.
-pub(super) const CSV_COLUMNS: [&str; 13] = [
+pub(super) const CSV_COLUMNS: [&str; 14] = [
     "design",
     "material",
     "refractive_index",
@@ -42,6 +42,7 @@ pub(super) const CSV_COLUMNS: [&str; 13] = [
     "windowing_tilt_pct",
     "brilliance_tilt_pct",
     "extinction_tilt_pct",
+    "figure_model",
 ];
 
 /// Traces the range of refractive indices of the stone of `design`, whose solve is `solved`.
@@ -55,20 +56,21 @@ pub(super) fn trace(
     solved: &[SolvedTier],
     scoring: &Scoring,
 ) -> Result<RiRange, CliError> {
-    let planes_gpu = design_to_gpu_planes_from_solved(design, solved);
-    let planes = design.planes_from_solved(solved);
-    let tools = design.tools_for_scoring(&planes);
-    let finishes = design.facet_finishes_from_solved(solved, &planes_gpu);
-    let stone = FinishedStone::new(
-        StoneGeometry {
-            planes: &planes_gpu,
-            tools: &tools,
-        },
-        &finishes,
-    );
+    // Asked first for the sentence that names both lengths.
+    let masts = AlignedMasts::try_new(design, solved)
+        .map_err(|mismatch| CliError::design(mismatch.to_string()))?;
+    let untraceable = || CliError::design("the range of refractive indices could not be traced");
+    design
+        .concave_tools_from_planes(&design.planes_from_aligned(&masts))
+        .map_err(|error| {
+            CliError::design(format!(
+                "the range of refractive indices could not be traced, because the concave tools \
+                 cannot be placed: {error}"
+            ))
+        })?;
+    let stone = SolvedStone::new(design, solved).ok_or_else(untraceable)?;
     let cancel = AtomicBool::new(false);
-    ri_range::compute(stone, scoring.n_d(), &cancel)
-        .ok_or_else(|| CliError::design("the range of refractive indices could not be traced"))
+    ri_range::compute(stone.finished(), scoring.n_d(), &cancel).ok_or_else(untraceable)
 }
 
 /// The high bound as the text report prints it, marked while it is not calibrated.
@@ -106,6 +108,7 @@ pub(super) fn text(range: &RiRange) -> String {
         ("Stated as", stated),
         ("Design's own index", fixed(range.n0, INDEX_DECIMALS)),
         ("Threshold version", range.threshold_version.to_string()),
+        ("Figure model", FIGURE_MODEL_VERSION.to_string()),
     ];
     let width = pairs
         .iter()
@@ -153,6 +156,7 @@ pub(super) fn json(range: &RiRange) -> Value {
     let index_decimals = i32::try_from(INDEX_DECIMALS).unwrap_or(4);
     json!({
         "threshold_version": range.threshold_version,
+        "figure_model": FIGURE_MODEL_VERSION,
         "refractive_index": json_number(range.n0, index_decimals),
         "tilt_deg": json_number32(SMALL_TILT_DEG, 1),
         "low": json_optional(range.n_low, index_decimals),
@@ -188,7 +192,47 @@ pub(super) fn csv(name: &str, material: &str, lighting: &str, range: &RiRange) -
             kind.to_string(),
         ];
         cells.extend(row_cells(row));
+        cells.push(FIGURE_MODEL_VERSION.to_string());
         text.push_str(&csv_line(&cells));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trace;
+    use crate::{materials::Catalogue, testing::template};
+    use pleochroma_cut_core::{AlignedMasts, Design};
+
+    #[test]
+    fn unplaceable_concave_tools_are_named_as_the_reason() {
+        let mut design = Design::concave_fixture();
+        let solved = design.solve().expect("the fixture solves");
+        let scoring = crate::materials::resolve_scoring(&design, &Catalogue::default(), None)
+            .expect("the fixture's material resolves");
+        design.concave_tiers[1].diameter_ratio = 0.0;
+        let refused = trace(&design, &solved, &scoring).expect_err("no finished stone");
+        assert!(
+            refused.message.starts_with(
+                "the range of refractive indices could not be traced, because the concave tools \
+                 cannot be placed: "
+            ),
+            "{}",
+            refused.message
+        );
+    }
+
+    #[test]
+    fn metrics_ri_range_reports_the_same_range() {
+        let design = template();
+        let solved = design.solve().expect("the template solves");
+        let scoring = crate::materials::resolve_scoring(&design, &Catalogue::default(), None)
+            .expect("the template's material resolves");
+        let expected = AlignedMasts::try_new(&design, &solved[..1])
+            .map(|_| ())
+            .expect_err("one mast does not fit")
+            .to_string();
+        let refused = trace(&design, &solved[..1], &scoring).expect_err("a short list");
+        assert_eq!(refused.message, expected);
+    }
 }

@@ -14,10 +14,13 @@ use aes_gcm::{
     Aes256Gcm, KeyInit,
     aead::{Aead, Nonce, Payload},
 };
+use archive::{Entry, damaged, decode, encode};
 use argon2::{Algorithm, Argon2, Params, Version};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+mod archive;
 
 /// The first bytes of every backup file.
 const MAGIC: &[u8; 8] = b"PLEOBAK1";
@@ -39,6 +42,14 @@ const MAX_FILE_BYTES: u64 = 1 << 20;
 
 /// The most files a backup takes.
 const MAX_FILES: usize = 256;
+
+/// The largest backup file there can be: the header, the tag, and the most files of the most
+/// bytes with their names and lengths. A bigger file is not a backup and is not read.
+///
+/// 64 bytes for the header and the tag, 4 for the file count, and for each of 257 files (256 and
+/// the settings) its bytes and 150 for its name length, name (at most `pki/` and 128), and size;
+/// a test pins the figures to [`HEADER_LEN`] and [`MAX_FILES`].
+const MAX_BACKUP_BYTES: u64 = 64 + 4 + 257 * (MAX_FILE_BYTES + 150);
 
 /// The name of the settings file inside the archive.
 const SETTINGS_ENTRY: &str = "coordinator.toml";
@@ -66,10 +77,18 @@ impl Kdf {
         lanes: 1,
     };
 
+    /// The most memory a backup file may ask for: four times [`Self::STRONG`] (256 MiB). More is
+    /// a damaged or hostile header: Argon2 would allocate it up front, and on a small computer
+    /// that is an allocation failure of the whole process, which is also the running `serve`.
+    const MAX_MEMORY_KIB: u32 = Self::STRONG.memory_kib * 4;
+
+    /// The most passes a backup file may ask for: four times [`Self::STRONG`].
+    const MAX_PASSES: u32 = Self::STRONG.passes * 4;
+
     /// Refuses costs a damaged or hostile file could use to exhaust memory or time.
     fn check(self) -> Result<Self, String> {
-        let ok = (8..=1_048_576).contains(&self.memory_kib)
-            && (1..=16).contains(&self.passes)
+        let ok = (8..=Self::MAX_MEMORY_KIB).contains(&self.memory_kib)
+            && (1..=Self::MAX_PASSES).contains(&self.passes)
             && (1..=16).contains(&self.lanes);
         if ok {
             Ok(self)
@@ -77,14 +96,6 @@ impl Kdf {
             Err("This backup file is damaged.".to_owned())
         }
     }
-}
-
-/// One file of the archive.
-struct Entry {
-    /// `coordinator.toml` or `pki/<file>`.
-    name: String,
-    /// The file's bytes (a private key among them): overwritten when the entry is dropped.
-    data: Zeroizing<Vec<u8>>,
 }
 
 /// Writes a backup of this coordinator (the live settings file and the certificate folder of
@@ -99,21 +110,38 @@ pub fn export_backup(out: &Path, password: &str) -> Result<(), String> {
     export_with(&settings_file, &data_dir, out, password, Kdf::STRONG)
 }
 
-/// Restores the backup at `file` into this coordinator's data folder and settings file, then
-/// reloads the settings.
+/// Restores the backup at `file` into this coordinator's data folder and settings file, and
+/// makes the restored settings the live ones.
 ///
-/// The certificate folder and the settings file that were there are kept next to their place as
-/// `*.before-restore-<stamp>`. The coordinator must be restarted to use the restored certificates.
+/// The certificates go to the data folder in use on this computer, and the restored settings
+/// keep naming that same folder (the backup's own data folder is the other computer's and is
+/// dropped), so the certificates are where the settings say. The settings are written and made
+/// live as one change under the settings store's writer lock ([`store::replace`]). The
+/// certificate folder and the settings file that were there are kept next to their place as
+/// `*.before-restore-<stamp>`.
+///
+/// The coordinator must not run while this does: the caller stops it first and starts it again
+/// afterwards, so it comes up on the restored certificates and settings.
 ///
 /// # Errors
 ///
 /// A message in plain words: a wrong password or a file that is not a backup (nothing is
 /// changed), or a file that cannot be written.
-pub fn import_backup(file: &Path, password: &str) -> Result<(), String> {
+///
+/// On success, the folder the previous certificates were set aside in (`None` when there were
+/// none). It holds the previous private keys and stays until the owner deletes it; the restore
+/// deletes nothing by itself, so the window names the folder to the owner.
+pub fn import_backup(file: &Path, password: &str) -> Result<Option<PathBuf>, String> {
     let (settings_file, data_dir) = live_paths()?;
-    import_with(file, &settings_file, &data_dir, password)?;
-    store::reload()?;
-    Ok(())
+    let data_folder = store::with_current(|live| live.data_folder.clone());
+    import_with(
+        file,
+        &settings_file,
+        &data_dir,
+        data_folder,
+        password,
+        &store::replace,
+    )
 }
 
 /// The settings file and the data folder of the live coordinator.
@@ -131,6 +159,26 @@ fn export_with(
     password: &str,
     kdf: Kdf,
 ) -> Result<(), String> {
+    export_through(
+        settings_file,
+        data_dir,
+        out,
+        password,
+        kdf,
+        std::io::Write::write_all,
+    )
+}
+
+/// The export owns the atomic replacement. Only the step that fills its temporary
+/// file is injectable, so tests can fail that step after writing a partial backup.
+fn export_through(
+    settings_file: &Path,
+    data_dir: &Path,
+    out: &Path,
+    password: &str,
+    kdf: Kdf,
+    fill: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD_CHARS {
         return Err(format!(
             "The password needs at least {MIN_PASSWORD_CHARS} characters."
@@ -143,17 +191,22 @@ fn export_with(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create the folder for the backup: {e}"))?;
     }
-    std::fs::write(out, sealed).map_err(|e| format!("Could not write the backup: {e}"))
+    crate::blocks::atomic_write::write_atomic_with(out, |file| fill(file, &sealed))
+        .map_err(|e| format!("Could not write the backup: {e}"))
 }
 
-/// [`import_backup`] for explicit places; it does not reload the live settings.
+/// [`import_backup`] for explicit places. `data_folder` is the data folder this computer's
+/// settings choose (`None` for the default one); the restored settings get it in place of the
+/// backup's. `write` puts the restored settings in place (the live store, or a file in a test).
 fn import_with(
     file: &Path,
     settings_file: &Path,
     data_dir: &Path,
+    data_folder: Option<PathBuf>,
     password: &str,
-) -> Result<(), String> {
-    let blob = std::fs::read(file).map_err(|e| format!("Could not read the backup file: {e}"))?;
+    write: &dyn Fn(CoordinatorSettings) -> Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
+    let blob = read_backup_file(file)?;
     let archive = Zeroizing::new(open(&blob, password)?);
     let entries = decode(&archive)?;
     if !entries
@@ -168,14 +221,15 @@ fn import_with(
         let mut settings: CoordinatorSettings =
             toml::from_str(text).map_err(|_| "This backup file is damaged.".to_owned())?;
         settings.validate()?;
-        // The restored data lands in this computer's data folder.
-        settings.data_folder = None;
+        // The restored certificates land in this computer's data folder, so the settings name
+        // that one and not the folder of the computer the backup came from.
+        settings.data_folder = data_folder;
         Some(settings)
     } else {
         None
     };
 
-    let stamp = stamp();
+    let stamp = super::utc_stamp();
     let aside = swap_in_certificates(data_dir, &entries, &stamp)?;
     if let Some(settings) = settings {
         let kept_note = aside.as_ref().map_or_else(String::new, |aside| {
@@ -190,11 +244,54 @@ fn import_with(
                 )
             })?;
         }
-        settings.save(settings_file).map_err(|e| {
+        write(settings).map_err(|e| {
             format!("The certificates were restored, but the settings could not be written: {e}{kept_note}")
         })?;
     }
-    Ok(())
+    Ok(aside)
+}
+
+/// What a file that is no backup answers.
+const NOT_A_BACKUP: &str = "This file is not a Pleochroma backup.";
+
+/// Reads the backup file `file`, after it has looked like one: not larger than a backup can be
+/// (judged by its size, before a byte is read), and a header with the magic and a key-derivation
+/// cost within bounds. The owner who picks the wrong file with the filter off gets a plain
+/// answer, not a read of gigabytes.
+fn read_backup_file(file: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let read_error = |e: std::io::Error| format!("Could not read the backup file: {e}");
+    let mut input = std::fs::File::open(file).map_err(read_error)?;
+    let len = input.metadata().map_err(read_error)?.len();
+    if len > MAX_BACKUP_BYTES || len < u64::try_from(HEADER_LEN + 16).unwrap_or(u64::MAX) {
+        return Err(NOT_A_BACKUP.to_owned());
+    }
+    let mut blob = Vec::with_capacity(usize::try_from(len).map_err(|_| NOT_A_BACKUP.to_owned())?);
+    let mut header = [0_u8; HEADER_LEN];
+    input.read_exact(&mut header).map_err(read_error)?;
+    header_kdf(&header)?;
+    blob.extend_from_slice(&header);
+    input
+        .take(MAX_BACKUP_BYTES)
+        .read_to_end(&mut blob)
+        .map_err(read_error)?;
+    Ok(blob)
+}
+
+/// The key-derivation cost in a backup header, after the magic and the bounds are checked.
+fn header_kdf(header: &[u8]) -> Result<Kdf, String> {
+    if header.len() < HEADER_LEN || &header[..8] != MAGIC {
+        return Err(NOT_A_BACKUP.to_owned());
+    }
+    let word = |at: usize| {
+        u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    Kdf {
+        memory_kib: word(8),
+        passes: word(12),
+        lanes: word(16),
+    }
+    .check()
 }
 
 /// Puts the certificate files of `entries` in `<data_dir>/pki`, all or nothing: they are written
@@ -317,10 +414,12 @@ fn is_secret_file(name: &str) -> bool {
         || lower.contains("secret")
 }
 
-/// Writes a certificate-folder file. A secret (a private key, the operator secret) is created
-/// readable by its owner only where the system has such a notion, never with default
-/// permissions first: the key goes through `write_private_key_pem` (a restricted temporary file,
-/// then a rename), and on Unix any other secret is created with mode 0600.
+/// Writes a certificate-folder file through the shared atomic writers
+/// ([`crate::blocks::atomic_write`]: synced, renamed, folder synced). A secret (a private key,
+/// the operator secret) is created readable by its owner only where the system has such a
+/// notion, never with default permissions first: a key goes through `write_private_key_atomic`,
+/// and on Unix any other (binary) secret is created with mode 0600. That last case is the one
+/// write that is not atomic: the file sits in the staging folder that is swapped in whole.
 fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     let fail = |e: &dyn std::fmt::Display| format!("Could not write {}: {e}", path.display());
     let secret = path
@@ -328,10 +427,10 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
         .and_then(std::ffi::OsStr::to_str)
         .is_some_and(is_secret_file);
     if !secret {
-        return std::fs::write(path, data).map_err(|e| fail(&e));
+        return crate::blocks::atomic_write::write_atomic(path, data).map_err(|e| fail(&e));
     }
     if let Ok(text) = std::str::from_utf8(data) {
-        return pleochroma_net::tls::write_private_key_pem(path, text);
+        return crate::blocks::atomic_write::write_private_key_atomic(path, text);
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -342,87 +441,6 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     let mut file = options.open(path).map_err(|e| fail(&e))?;
     std::io::Write::write_all(&mut file, data).map_err(|e| fail(&e))
-}
-
-/// Encodes the entries: a count, then per entry a `u16` name length, the name, a `u64` data
-/// length and the data (all little-endian). The bytes hold the keys, so they are zeroized when
-/// dropped.
-fn encode(entries: &[Entry]) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut out = Zeroizing::new(Vec::new());
-    let count = u32::try_from(entries.len()).map_err(|_| "Too many files.".to_owned())?;
-    out.extend_from_slice(&count.to_le_bytes());
-    for entry in entries {
-        let name = entry.name.as_bytes();
-        let name_len =
-            u16::try_from(name.len()).map_err(|_| "A file name is too long.".to_owned())?;
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(name);
-        let data_len =
-            u64::try_from(entry.data.len()).map_err(|_| "A file is too large.".to_owned())?;
-        out.extend_from_slice(&data_len.to_le_bytes());
-        out.extend_from_slice(&entry.data);
-    }
-    Ok(out)
-}
-
-/// A cursor over the archive bytes.
-struct Reader<'a> {
-    /// What is left to read.
-    rest: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    /// The next `n` bytes, or the "damaged" error.
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.rest.len() < n {
-            return Err(damaged());
-        }
-        let (head, tail) = self.rest.split_at(n);
-        self.rest = tail;
-        Ok(head)
-    }
-}
-
-/// The "damaged file" sentence.
-fn damaged() -> String {
-    "This backup file is damaged.".to_owned()
-}
-
-/// Decodes [`encode`]'s bytes and checks every name: only `coordinator.toml` and flat files
-/// under `pki/`, each once.
-fn decode(bytes: &[u8]) -> Result<Vec<Entry>, String> {
-    let mut reader = Reader { rest: bytes };
-    let count = u32::from_le_bytes(reader.take(4)?.try_into().map_err(|_| damaged())?);
-    let count = usize::try_from(count).map_err(|_| damaged())?;
-    if count > MAX_FILES + 1 {
-        return Err(damaged());
-    }
-    let mut entries: Vec<Entry> = Vec::with_capacity(count);
-    for _ in 0..count {
-        let name_len = u16::from_le_bytes(reader.take(2)?.try_into().map_err(|_| damaged())?);
-        let name = std::str::from_utf8(reader.take(usize::from(name_len))?)
-            .map_err(|_| damaged())?
-            .to_owned();
-        let data_len = u64::from_le_bytes(reader.take(8)?.try_into().map_err(|_| damaged())?);
-        if data_len > MAX_FILE_BYTES {
-            return Err(damaged());
-        }
-        let data = Zeroizing::new(
-            reader
-                .take(usize::try_from(data_len).map_err(|_| damaged())?)?
-                .to_vec(),
-        );
-        let allowed =
-            name == SETTINGS_ENTRY || name.strip_prefix(PKI_PREFIX).is_some_and(safe_file_name);
-        if !allowed || entries.iter().any(|e| e.name == name) {
-            return Err(damaged());
-        }
-        entries.push(Entry { name, data });
-    }
-    if !reader.rest.is_empty() {
-        return Err(damaged());
-    }
-    Ok(entries)
 }
 
 /// The key for `password`, derived with Argon2id.
@@ -474,16 +492,10 @@ fn seal(plain: &[u8], password: &str, kdf: Kdf) -> Result<Vec<u8>, String> {
 
 /// Opens what [`seal`] made.
 fn open(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
-    if blob.len() < HEADER_LEN + 16 || &blob[..8] != MAGIC {
-        return Err("This file is not a Pleochroma backup.".to_owned());
+    if blob.len() < HEADER_LEN + 16 {
+        return Err(NOT_A_BACKUP.to_owned());
     }
-    let word = |at: usize| u32::from_le_bytes([blob[at], blob[at + 1], blob[at + 2], blob[at + 3]]);
-    let kdf = Kdf {
-        memory_kib: word(8),
-        passes: word(12),
-        lanes: word(16),
-    }
-    .check()?;
+    let kdf = header_kdf(blob)?;
     let salt = &blob[20..20 + SALT_LEN];
     let nonce = &blob[20 + SALT_LEN..HEADER_LEN];
     let key = derive_key(password, salt, kdf)?;
@@ -502,218 +514,8 @@ fn open(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| "The password is wrong, or the backup file is damaged.".to_owned())
 }
 
-/// `YYYYMMDD-HHMMSS` in UTC, for the names of the things a restore sets aside.
-fn stamp() -> String {
-    let now = time::OffsetDateTime::now_utc();
-    format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        now.year(),
-        u8::from(now.month()),
-        now.day(),
-        now.hour(),
-        now.minute(),
-        now.second()
-    )
-}
+#[cfg(test)]
+mod hardening_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A cost small enough for tests (the format stores it in the file).
-    const TEST_KDF: Kdf = Kdf {
-        memory_kib: 8,
-        passes: 1,
-        lanes: 1,
-    };
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("pleochroma-backup-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
-
-    /// A data folder with a fake certificate folder and a settings file.
-    fn fake_coordinator(dir: &Path) -> (PathBuf, PathBuf) {
-        let data = dir.join("data");
-        std::fs::create_dir_all(data.join("pki")).expect("pki");
-        std::fs::write(data.join("pki").join("ca.pem"), b"CA CERT").expect("ca");
-        std::fs::write(data.join("pki").join("ca.key"), b"CA PRIVATE KEY").expect("key");
-        std::fs::write(data.join("pki").join("allowlist-viewers.txt"), b"abcd\n").expect("list");
-        let settings = dir.join("coordinator.toml");
-        CoordinatorSettings {
-            name: "Studio PC".to_owned(),
-            data_folder: Some(PathBuf::from("/somewhere/else")),
-            ..CoordinatorSettings::default()
-        }
-        .save(&settings)
-        .expect("settings");
-        (settings, data)
-    }
-
-    #[test]
-    fn a_backup_round_trips_and_a_wrong_password_fails() {
-        let dir = temp_dir("round-trip");
-        let (settings, data) = fake_coordinator(&dir);
-        let file = dir.join("studio.pleobackup");
-        export_with(&settings, &data, &file, "correct horse", TEST_KDF).expect("export");
-
-        // The file is sealed: neither the key nor the name shows in it.
-        let bytes = std::fs::read(&file).expect("read");
-        assert!(bytes.starts_with(MAGIC));
-        assert!(!bytes.windows(14).any(|w| w == b"CA PRIVATE KEY"));
-        assert!(!bytes.windows(9).any(|w| w == b"Studio PC"));
-
-        // A wrong password changes nothing.
-        let other = dir.join("other");
-        std::fs::create_dir_all(&other).expect("other");
-        let other_settings = other.join("coordinator.toml");
-        let err = import_with(
-            &file,
-            &other_settings,
-            &other.join("data"),
-            "wrong password",
-        )
-        .expect_err("wrong password");
-        assert!(err.contains("password is wrong"));
-        assert!(!other.join("data").exists());
-        assert!(!other_settings.exists());
-
-        // The right one restores the certificates and the settings.
-        import_with(&file, &other_settings, &other.join("data"), "correct horse").expect("import");
-        assert_eq!(
-            std::fs::read(other.join("data/pki/ca.key")).expect("key"),
-            b"CA PRIVATE KEY"
-        );
-        assert_eq!(
-            std::fs::read(other.join("data/pki/allowlist-viewers.txt")).expect("list"),
-            b"abcd\n"
-        );
-        let restored = CoordinatorSettings::load(&other_settings);
-        assert_eq!(restored.notice, None);
-        assert_eq!(restored.settings.name, "Studio PC");
-        assert_eq!(restored.settings.data_folder, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_restore_sets_the_old_certificates_aside() {
-        let dir = temp_dir("aside");
-        let (settings, data) = fake_coordinator(&dir);
-        let file = dir.join("b.pleobackup");
-        export_with(&settings, &data, &file, "password one", TEST_KDF).expect("export");
-        std::fs::write(data.join("pki").join("ca.key"), b"NEWER KEY").expect("change");
-        import_with(&file, &settings, &data, "password one").expect("import");
-        assert_eq!(
-            std::fs::read(data.join("pki/ca.key")).expect("restored"),
-            b"CA PRIVATE KEY"
-        );
-        let aside = std::fs::read_dir(&data)
-            .expect("data")
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .find(|n| n.starts_with("pki.before-restore-"))
-            .expect("set aside");
-        assert_eq!(
-            std::fs::read(data.join(aside).join("ca.key")).expect("old key"),
-            b"NEWER KEY"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The new certificates are staged in `pki.restore-tmp` and renamed into place: nothing is
-    /// left behind, and a failure before the swap leaves the current folder alone.
-    #[test]
-    fn a_restore_stages_the_certificates_and_leaves_no_staging_folder() {
-        let dir = temp_dir("staging");
-        let (settings, data) = fake_coordinator(&dir);
-        let file = dir.join("s.pleobackup");
-        export_with(&settings, &data, &file, "password one", TEST_KDF).expect("export");
-        // A leftover of an earlier failed restore is cleared first.
-        let staging = data.join("pki.restore-tmp");
-        std::fs::create_dir_all(&staging).expect("leftover");
-        std::fs::write(staging.join("stale.pem"), b"stale").expect("stale");
-        import_with(&file, &settings, &data, "password one").expect("import");
-        assert!(!staging.exists());
-        assert!(!data.join("pki/stale.pem").exists());
-        assert_eq!(
-            std::fs::read(data.join("pki/ca.key")).expect("restored"),
-            b"CA PRIVATE KEY"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn keys_and_secrets_are_recognized_by_name() {
-        for secret in ["ca.key", "server.key", "SERVER.KEY", "issue.secret"] {
-            assert!(is_secret_file(secret), "{secret}");
-        }
-        for plain in ["ca.pem", "server.pem", "allowlist-viewers.txt"] {
-            assert!(!is_secret_file(plain), "{plain}");
-        }
-    }
-
-    #[test]
-    fn short_passwords_and_missing_certificates_are_refused() {
-        let dir = temp_dir("refuse");
-        let (settings, data) = fake_coordinator(&dir);
-        let file = dir.join("c.pleobackup");
-        assert!(export_with(&settings, &data, &file, "short", TEST_KDF).is_err());
-        assert!(!file.exists());
-        let empty = dir.join("empty-data");
-        std::fs::create_dir_all(&empty).expect("empty");
-        assert!(export_with(&settings, &empty, &file, "long enough", TEST_KDF).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_damaged_or_foreign_file_is_refused() {
-        let dir = temp_dir("damaged");
-        let (settings, data) = fake_coordinator(&dir);
-        let file = dir.join("d.pleobackup");
-        export_with(&settings, &data, &file, "long enough", TEST_KDF).expect("export");
-        let mut bytes = std::fs::read(&file).expect("read");
-
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0x01;
-        assert!(open(&bytes, "long enough").is_err());
-        bytes[last] ^= 0x01;
-        // The header is authenticated: a changed salt fails like a wrong password.
-        bytes[25] ^= 0x01;
-        assert!(open(&bytes, "long enough").is_err());
-        bytes[25] ^= 0x01;
-        assert!(open(&bytes, "long enough").is_ok());
-
-        assert!(open(b"not a backup at all, just some text bytes", "x").is_err());
-        let mut hostile = bytes.clone();
-        hostile[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(open(&hostile, "long enough").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_archive_refuses_names_outside_the_certificate_folder() {
-        let good = vec![
-            Entry {
-                name: "pki/ca.pem".to_owned(),
-                data: Zeroizing::new(vec![1, 2, 3]),
-            },
-            Entry {
-                name: SETTINGS_ENTRY.to_owned(),
-                data: Zeroizing::new(vec![]),
-            },
-        ];
-        let bytes = encode(&good).expect("encode");
-        assert_eq!(decode(&bytes).expect("decode").len(), 2);
-        for bad in ["pki/../x", "../x", "pki/a/b", "other.txt", "pki/"] {
-            let entries = vec![Entry {
-                name: bad.to_owned(),
-                data: Zeroizing::new(vec![]),
-            }];
-            assert!(decode(&encode(&entries).expect("encode")).is_err(), "{bad}");
-        }
-        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
-    }
-}
+mod tests;

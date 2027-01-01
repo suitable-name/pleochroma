@@ -42,14 +42,8 @@ impl Credits {
     }
 
     /// Items sent and not yet answered.
+    #[cfg(test)]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the dispatcher reads `room`; the ledger tests read this"
-        )
-    )]
     pub(super) const fn outstanding(&self) -> usize {
         self.outstanding
     }
@@ -87,11 +81,6 @@ impl Credits {
     pub(super) const fn returned(&mut self, items: usize) {
         self.outstanding = self.outstanding.saturating_sub(items);
     }
-
-    /// The connection is gone: nothing it carried is outstanding any more.
-    pub(super) const fn reset_outstanding(&mut self) {
-        self.outstanding = 0;
-    }
 }
 
 /// Whether the look-ahead request may be built: only while the shared pool holds more than
@@ -99,6 +88,15 @@ impl Credits {
 #[must_use]
 pub(super) const fn lookahead_allowed(shared_len: usize, credits: usize) -> bool {
     shared_len > credits.saturating_mul(2)
+}
+
+/// How many pictures the next look-ahead step claims: one design's worth (`1` claims the first
+/// picture and its sibling view), and none once the look-ahead holds a full request. Building the
+/// look-ahead a design at a time keeps the run's polling of replies and deadlines responsive:
+/// a build that resolves a whole request before the next poll would stall the lane.
+#[must_use]
+pub(super) fn lookahead_step_claim(ready_items: usize, request_cap: usize) -> usize {
+    usize::from(ready_items < request_cap)
 }
 
 /// How many leading items of a request to keep so that it holds only whole designs and at
@@ -210,8 +208,6 @@ mod tests {
         // A late over-return never underflows.
         credits.returned(3);
         assert_eq!(credits.outstanding(), 0);
-        credits.sent(5);
-        credits.reset_outstanding();
         assert_eq!(credits.room(), 12);
     }
 
@@ -223,6 +219,15 @@ mod tests {
             "exactly twice leaves the tail to local lanes"
         );
         assert!(lookahead_allowed(25, 12));
+    }
+
+    /// The look-ahead grows one design per step and stops at a full request.
+    #[test]
+    fn the_lookahead_is_built_one_design_per_step_up_to_a_full_request() {
+        assert_eq!(lookahead_step_claim(0, 10), 1);
+        assert_eq!(lookahead_step_claim(9, 10), 1);
+        assert_eq!(lookahead_step_claim(10, 10), 0);
+        assert_eq!(lookahead_step_claim(12, 10), 0);
     }
 
     #[test]

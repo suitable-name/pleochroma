@@ -9,7 +9,8 @@
 //     white balance, surface glare and chunk bookkeeping are the live pass's;
 //   - `out_xyz` (binding 4): one XYZ triple per (pixel, sample) tuple, read by the reduce kernel;
 //   - `hdr_texels` / `hdr_env_dims` (bindings 10, 11): the HDR map;
-//   - `material` (binding 2): the absorption bands, read through `spectral_absorption`;
+//   - `material` (binding 2): the absorption bands, read through `material_absorption_o`,
+//     `material_absorption_e` and `material_absorption_beta`;
 //   - the RNG, camera-ray, environment, CMF and white-balance helpers and the spectrum constants.
 //
 // Own bindings are 180..184, unused by any shader unit: the packed tiles of a slab, the word
@@ -60,6 +61,10 @@ const PCB_MIN_INDEX_STEP: f32 = 1.0e-7;
 const PCB_RECORD_WORDS: u32 = 11u;
 // Word offset of a record's first optical-depth coefficient (`ExitRecord::depth_bits`).
 const PCB_DEPTH_WORD: u32 = 8u;
+// Bit position and mask of a record's 3-bit wavelength bin in its flags word
+// (`record::BIN_SHIFT`, `record::BIN_MASK`).
+const PCB_BIN_SHIFT: u32 = 8u;
+const PCB_BIN_MASK: u32 = 7u;
 // Bit position of a record's 8-bit interior bounce count in its flags word.
 const PCB_BOUNCE_SHIFT: u32 = 16u;
 
@@ -110,15 +115,21 @@ fn pcb_unpack_oct(word: u32) -> vec2<f32> {
     return vec2<f32>(fma(x, 2.0, -1.0), fma(y, 2.0, -1.0));
 }
 
+// `record::signed_like`: `magnitude` with the sign of `sign_of`, where zero of either sign counts
+// as positive.
+fn pcb_signed_like(magnitude: f32, sign_of: f32) -> f32 {
+    return select(-magnitude, magnitude, sign_of >= 0.0);
+}
+
 // `record::reflect_into_square`: a position outside [-1, 1]^2 continues at the mirrored point
 // across the edge it left, and is clamped if it is still outside.
 fn pcb_reflect_into_square(p: vec2<f32>) -> vec2<f32> {
     var q = p;
     if (abs(q.x) > 1.0) {
-        q = vec2<f32>(select(-2.0f, 2.0f, q.x >= 0.0) - q.x, -q.y);
+        q = vec2<f32>(pcb_signed_like(2.0, q.x) - q.x, -q.y);
     }
     if (abs(q.y) > 1.0) {
-        q = vec2<f32>(-q.x, select(-2.0f, 2.0f, q.y >= 0.0) - q.y);
+        q = vec2<f32>(-q.x, pcb_signed_like(2.0, q.y) - q.y);
     }
     return clamp(q, vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0));
 }
@@ -131,7 +142,7 @@ fn pcb_oct_decode(position: vec2<f32>) -> vec3<f32> {
     if (z < 0.0) {
         let a = 1.0 - abs(p.y);
         let b = 1.0 - abs(p.x);
-        v = vec3<f32>(select(-a, a, p.x >= 0.0), select(-b, b, p.y >= 0.0), z);
+        v = vec3<f32>(pcb_signed_like(a, p.x), pcb_signed_like(b, p.y), z);
     }
     let len = length(v);
     if (len > 0.0) {
@@ -171,7 +182,7 @@ fn pcb_weight_slot(rec: u32, i: u32) -> f32 {
 fn pcb_weight_at(rec: u32, lambda_nm: f32) -> f32 {
     let flags = pcb_words[rec + 6u];
     if ((flags & PCB_FLAG_PER_BIN) != 0u) {
-        let bin = (flags >> 8u) & 7u;
+        let bin = (flags >> PCB_BIN_SHIFT) & PCB_BIN_MASK;
         let bin_of = u32(clamp(floor((lambda_nm - PCB_BIN_ORIGIN_NM) / PCB_COMB_STEP_NM), 0.0, 7.0));
         if (bin_of == bin) {
             return pcb_weight_slot(rec, bin);
@@ -192,7 +203,7 @@ fn pcb_covers_hero(rec: u32, lambda_hero: f32) -> bool {
     if ((flags & PCB_FLAG_PER_BIN) == 0u) {
         return true;
     }
-    let bin = (flags >> 8u) & 7u;
+    let bin = (flags >> PCB_BIN_SHIFT) & PCB_BIN_MASK;
     let bin_of = u32(clamp(floor((lambda_hero - PCB_BIN_ORIGIN_NM) / PCB_COMB_STEP_NM), 0.0, 7.0));
     return bin_of == bin;
 }
@@ -214,11 +225,11 @@ fn pcb_optical_depth(rec: u32, alphas: vec3<f32>) -> f32 {
 // `build::principal_alphas` for one wavelength: the ordinary, extraordinary and beta absorption
 // coefficients, from the megakernel's own band sums (`transport_generate_ray` hoists the same).
 fn pcb_principal_alphas(lambda_nm: f32) -> vec3<f32> {
-    let alpha_o = spectral_absorption(material.o_ray_bands, material.o_ray_band_count, lambda_nm);
-    let alpha_e = spectral_absorption(material.e_ray_bands, material.e_ray_band_count, lambda_nm);
+    let alpha_o = material_absorption_o(lambda_nm);
+    let alpha_e = material_absorption_e(lambda_nm);
     var alpha_beta: f32 = 0.0;
     if (material.has_beta_ray != 0u) {
-        alpha_beta = spectral_absorption(material.beta_ray_bands, material.beta_ray_band_count, lambda_nm);
+        alpha_beta = material_absorption_beta(lambda_nm);
     }
     return vec3<f32>(alpha_o, alpha_e, alpha_beta);
 }
@@ -273,6 +284,133 @@ fn pcb_locate(pixel: u32) -> PcbPixel {
     return PcbPixel(position_offsets, residuals, records, first_position, position_total);
 }
 
+// The sample's eight wavelengths as two vec4 halves (channels 0..4 and 4..8): the principal
+// absorption coefficients and the direction shifts.
+struct PcbSpectral {
+    alpha_o_lo: vec4<f32>,
+    alpha_o_hi: vec4<f32>,
+    alpha_e_lo: vec4<f32>,
+    alpha_e_hi: vec4<f32>,
+    alpha_beta_lo: vec4<f32>,
+    alpha_beta_hi: vec4<f32>,
+    shift_lo: vec4<f32>,
+    shift_hi: vec4<f32>,
+}
+
+// The radiance of the eight channels as two vec4 halves.
+struct PcbRadiance {
+    lo: vec4<f32>,
+    hi: vec4<f32>,
+}
+
+// The principal absorption coefficients of the sample's eight wavelengths, and their direction
+// shift (`DispersionShift`): the index step from the reference wavelength, in units of the index
+// step between the neighbour wavelengths.
+fn pcb_spectral_setup(lambda_hero: f32) -> PcbSpectral {
+    var s = PcbSpectral(
+        vec4<f32>(0.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 0.0),
+        vec4<f32>(0.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 0.0),
+        vec4<f32>(0.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 0.0),
+        vec4<f32>(0.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 0.0),
+    );
+    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
+        let alphas = pcb_principal_alphas(pcb_lambda(lambda_hero, k));
+        if (k < 4u) {
+            s.alpha_o_lo[k] = alphas.x;
+            s.alpha_e_lo[k] = alphas.y;
+            s.alpha_beta_lo[k] = alphas.z;
+        } else {
+            s.alpha_o_hi[k - 4u] = alphas.x;
+            s.alpha_e_hi[k - 4u] = alphas.y;
+            s.alpha_beta_hi[k - 4u] = alphas.z;
+        }
+    }
+    let n_low = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, PCB_REFERENCE_NM - PCB_DERIVATIVE_SPAN_NM / 2.0);
+    let n_high = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, PCB_REFERENCE_NM + PCB_DERIVATIVE_SPAN_NM / 2.0);
+    let n_ref = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, PCB_REFERENCE_NM);
+    let index_span = n_high - n_low;
+    let shift_linear = abs(index_span) < PCB_MIN_INDEX_STEP;
+    var inv_span: f32 = 0.0;
+    if (!shift_linear) {
+        inv_span = 1.0 / index_span;
+    }
+    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
+        let channel_shift = pcb_dispersion_shift(pcb_lambda(lambda_hero, k), n_ref, inv_span, shift_linear);
+        if (k < 4u) {
+            s.shift_lo[k] = channel_shift;
+        } else {
+            s.shift_hi[k - 4u] = channel_shift;
+        }
+    }
+    return s;
+}
+
+// The radiance of the eight channels summed over the records `first_record..last_record` of one
+// position; `ray_dir` is the camera ray, the direction of a record that reads the environment
+// straight.
+fn pcb_position_radiance(
+    records: u32, first_record: u32, last_record: u32, lambda_hero: f32, spectral: PcbSpectral,
+    glare_scale: f32, ray_dir: vec3<f32>, key_dir: vec3<f32>, fill_dir: vec3<f32>, sin_lp: f32,
+    observer: vec3<f32>,
+) -> PcbRadiance {
+    var radiance_lo = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var radiance_hi = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var r: u32 = first_record; r < last_record; r = r + 1u) {
+        let rec = records + r * PCB_RECORD_WORDS;
+        let flags = pcb_words[rec + 6u];
+        var scale: f32 = 1.0;
+        if ((flags & PCB_FLAG_GLARE) != 0u) {
+            scale = glare_scale;
+        }
+        let direct = (flags & PCB_FLAG_DIRECT) != 0u;
+        let absorbs = pcb_has_depth(rec);
+        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
+            let lambda = pcb_lambda(lambda_hero, k);
+            var weight: f32 = pcb_weight_at(rec, lambda) * scale;
+            if (absorbs && weight > 0.0) {
+                var alphas = vec3<f32>(spectral.alpha_o_lo[k % 4u], spectral.alpha_e_lo[k % 4u], spectral.alpha_beta_lo[k % 4u]);
+                if (k >= 4u) {
+                    alphas = vec3<f32>(spectral.alpha_o_hi[k - 4u], spectral.alpha_e_hi[k - 4u], spectral.alpha_beta_hi[k - 4u]);
+                }
+                weight = weight * exp(-pcb_optical_depth(rec, alphas));
+            }
+            if (weight > 0.0) {
+                var dir = ray_dir;
+                if (!direct) {
+                    var channel_shift = spectral.shift_lo[k % 4u];
+                    if (k >= 4u) {
+                        channel_shift = spectral.shift_hi[k - 4u];
+                    }
+                    dir = pcb_record_direction(rec, channel_shift);
+                }
+                let env = sample_environment_with_rig(dir, lambda, key_dir, fill_dir, sin_lp, observer);
+                if (k < 4u) {
+                    radiance_lo[k] = fma(weight, env, radiance_lo[k]);
+                } else {
+                    radiance_hi[k - 4u] = fma(weight, env, radiance_hi[k - 4u]);
+                }
+            }
+        }
+    }
+    return PcbRadiance(radiance_lo, radiance_hi);
+}
+
+// The equal-density sum of the eight channels against the CIE matching functions.
+fn pcb_integrate_xyz(lambda_hero: f32, radiance: PcbRadiance) -> vec3<f32> {
+    var xyz = vec3<f32>(0.0, 0.0, 0.0);
+    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
+        var radiance_k: f32 = 0.0;
+        if (k < 4u) {
+            radiance_k = radiance.lo[k];
+        } else {
+            radiance_k = radiance.hi[k - 4u];
+        }
+        let cmf = cie_1931_cmf(pcb_lambda(lambda_hero, k));
+        xyz = xyz + cmf * (radiance_k * NORM_FACTOR);
+    }
+    return xyz;
+}
+
 @compute @workgroup_size(64)
 fn pcb_phase_b_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -280,6 +418,8 @@ fn pcb_phase_b_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx >= total) {
         return;
     }
+    // No boundary is solved here: the tuple lost no light unless the completion pass says so.
+    out_xyz[total * 3u + idx] = 0.0;
     let virtual_pixel = idx / camera.num_samples + params.pixel_offset;
     let pixel = pcb_pixels[virtual_pixel];
     let sample_num = (idx % camera.num_samples) + params.sample_offset;
@@ -317,104 +457,20 @@ fn pcb_phase_b_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         glare_scale = clamp(params.surface_glare, 0.0, 1.0);
     }
 
-    // The principal absorption coefficients of the sample's eight wavelengths.
-    var alpha_o_lo = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var alpha_o_hi = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var alpha_e_lo = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var alpha_e_hi = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var alpha_beta_lo = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var alpha_beta_hi = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        let alphas = pcb_principal_alphas(pcb_lambda(lambda_hero, k));
-        if (k < 4u) {
-            alpha_o_lo[k] = alphas.x;
-            alpha_e_lo[k] = alphas.y;
-            alpha_beta_lo[k] = alphas.z;
-        } else {
-            alpha_o_hi[k - 4u] = alphas.x;
-            alpha_e_hi[k - 4u] = alphas.y;
-            alpha_beta_hi[k - 4u] = alphas.z;
-        }
-    }
-
-    // The direction shift of the sample's eight wavelengths (`DispersionShift`): the index step
-    // from the reference wavelength, in units of the index step between the neighbour wavelengths.
-    let n_low = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, PCB_REFERENCE_NM - PCB_DERIVATIVE_SPAN_NM / 2.0);
-    let n_high = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, PCB_REFERENCE_NM + PCB_DERIVATIVE_SPAN_NM / 2.0);
-    let n_ref = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, PCB_REFERENCE_NM);
-    let index_span = n_high - n_low;
-    let shift_linear = abs(index_span) < PCB_MIN_INDEX_STEP;
-    var inv_span: f32 = 0.0;
-    if (!shift_linear) {
-        inv_span = 1.0 / index_span;
-    }
-    var shift_lo = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var shift_hi = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        let channel_shift = pcb_dispersion_shift(pcb_lambda(lambda_hero, k), n_ref, inv_span, shift_linear);
-        if (k < 4u) {
-            shift_lo[k] = channel_shift;
-        } else {
-            shift_hi[k - 4u] = channel_shift;
-        }
-    }
+    // The absorption coefficients and direction shifts of the sample's eight wavelengths.
+    let spectral = pcb_spectral_setup(lambda_hero);
 
     // 4. Every record of the position.
     let first_record = pcb_words[px.position_offsets + position];
     let last_record = pcb_words[px.position_offsets + position + 1u];
-    var radiance_lo = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var radiance_hi = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    for (var r: u32 = first_record; r < last_record; r = r + 1u) {
-        let rec = px.records + r * PCB_RECORD_WORDS;
-        let flags = pcb_words[rec + 6u];
-        var scale: f32 = 1.0;
-        if ((flags & PCB_FLAG_GLARE) != 0u) {
-            scale = glare_scale;
-        }
-        let direct = (flags & PCB_FLAG_DIRECT) != 0u;
-        let absorbs = pcb_has_depth(rec);
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            let lambda = pcb_lambda(lambda_hero, k);
-            var weight: f32 = pcb_weight_at(rec, lambda) * scale;
-            if (absorbs && weight > 0.0) {
-                var alphas = vec3<f32>(alpha_o_lo[k % 4u], alpha_e_lo[k % 4u], alpha_beta_lo[k % 4u]);
-                if (k >= 4u) {
-                    alphas = vec3<f32>(alpha_o_hi[k - 4u], alpha_e_hi[k - 4u], alpha_beta_hi[k - 4u]);
-                }
-                weight = weight * exp(-pcb_optical_depth(rec, alphas));
-            }
-            if (weight > 0.0) {
-                var dir = ray.dir;
-                if (!direct) {
-                    var channel_shift = shift_lo[k % 4u];
-                    if (k >= 4u) {
-                        channel_shift = shift_hi[k - 4u];
-                    }
-                    dir = pcb_record_direction(rec, channel_shift);
-                }
-                let env = sample_environment_with_rig(dir, lambda, key_dir, fill_dir, sin_lp, observer);
-                if (k < 4u) {
-                    radiance_lo[k] = fma(weight, env, radiance_lo[k]);
-                } else {
-                    radiance_hi[k - 4u] = fma(weight, env, radiance_hi[k - 4u]);
-                }
-            }
-        }
-    }
+    let radiance = pcb_position_radiance(
+        px.records, first_record, last_record, lambda_hero, spectral, glare_scale,
+        ray.dir, key_dir, fill_dir, sin_lp, observer,
+    );
 
     // 5. Equal-density spectral integration (`integrate_channels_to_xyz_family` with every
     // `path_pdf` 1 and every family complete has balance weight 1), white balance, clamp.
-    var xyz = vec3<f32>(0.0, 0.0, 0.0);
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        var radiance_k: f32 = 0.0;
-        if (k < 4u) {
-            radiance_k = radiance_lo[k];
-        } else {
-            radiance_k = radiance_hi[k - 4u];
-        }
-        let cmf = cie_1931_cmf(pcb_lambda(lambda_hero, k));
-        xyz = xyz + cmf * (radiance_k * NORM_FACTOR);
-    }
+    var xyz = pcb_integrate_xyz(lambda_hero, radiance);
     if (params.env_mode == 1u) {
         xyz = apply_von_kries_white_balance(xyz, params.white_balance);
     }
@@ -429,7 +485,7 @@ fn pcb_phase_b_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (residual >= PCB_RESIDUAL_FLOOR) {
             let probability = min(residual * PCB_RESIDUAL_FIRE_GAIN, 1.0);
             let seed0 = hash_u32((pixel * 0x9e3779b9u) ^ (sample_num * 0x85ebca6bu));
-            let draw = f32(hash_u32(seed0 ^ hash_u32(0u ^ PCB_RESIDUAL_FIRE_STREAM))) / 4294967295.0;
+            let draw = unit_from_u32(hash_u32(seed0 ^ hash_u32(0u ^ PCB_RESIDUAL_FIRE_STREAM)));
             if (!(draw > probability)) {
                 let slot = atomicAdd(&pcb_fired.count, 1u);
                 if (slot < pcb.fired_capacity) {

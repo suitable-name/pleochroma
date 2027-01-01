@@ -337,8 +337,17 @@ mod tests {
         }
     }
 
+    /// A rule of kind `None` survives the table, also with an empty Reason (the record is
+    /// not dropped and a second save equals the first).
     #[test]
     fn a_rule_of_kind_none_and_no_rule_are_two_different_words() {
+        let silent = plan(OrientationRuleKind::None, RuleStrength::Required, "");
+        assert!(!silent.is_blank());
+        let table = silent.to_table();
+        assert_eq!(table.rule, "rule_none");
+        let back = CrystalAxisPlan::from_table(&table);
+        assert_eq!(back, silent);
+        assert_eq!(back.to_table(), table);
         let ruled = plan(OrientationRuleKind::None, RuleStrength::Required, "kept");
         assert_eq!(ruled.to_table().rule, "rule_none");
         assert_eq!(CrystalAxisPlan::from_table(&ruled.to_table()), ruled);
@@ -377,6 +386,7 @@ mod tests {
         );
     }
 
+    /// A number of the plan table that is brought into range or left out is named.
     #[test]
     fn numbers_brought_into_range_are_named() {
         let base = plan(

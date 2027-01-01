@@ -1,0 +1,274 @@
+import { Button, ScrollView } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { UserGuideModel } from "../components/user_guide_dialog.slint";
+import { CompareModel } from "../models/compare_model.slint";
+import { ActionButton } from "paths_controls.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+// What a row says about its tier (`pleochroma_editor::snapshot::DiffStatus`).
+export enum BaselineDiffStatus { same, changed, moved, added, removed }
+
+// One row of the comparison (`pleochroma_editor::snapshot::DiffRowView`).
+export struct DiffRow {
+    // The tier's number as a person reads it ("Tier #1"), written in Rust.
+    place: string,
+    name: string,
+    old-angle: string,
+    new-angle: string,
+    mast-delta: string,
+    status-label: string,
+    status: BaselineDiffStatus,
+}
+
+// The Baseline held earlier, set against the design now tier position by tier position.
+// Pushed by `src/editor/baseline/compare.rs`.
+export global BaselineCompareModel {
+    // The comparison panel is showing.
+    in-out property <bool> compare-open: false;
+    // The labels of the Baseline and of the design now, shown under the title.
+    in property <string> compare-label: "";
+    // One row per tier position: its name, its Before and After angles, the signed change of its
+    // mast and its Same, Changed, Moved, Added or Removed status.
+    in property <[DiffRow]> rows: [];
+    // The words under the labels: the count of changes by status (for example "2 Same, 1 Changed"),
+    // or empty.
+    in property <string> summary: "";
+    callback close();
+}
+
+// A column heading of the table, with its hint as a tooltip.
+component CompareHeading inherits Text {
+    in property <string> hint;
+    font-size: 9px;
+    font-weight: 700;
+    color: Theme.text-muted;
+    horizontal-alignment: right;
+    vertical-alignment: center;
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// A small square button of the panel's header: a glyph and its hint.
+component HeaderButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> hint;
+    callback clicked();
+
+    width: 22px;
+    height: 22px;
+    border-radius: Theme.radius-sm;
+    background: press.has_hover ? Theme.bg-card-hover : Theme.bg-card;
+    border-width: press.held ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    accessible-role: button;
+    accessible-label: root.hint;
+    accessible-description: press.said;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        text: root.glyph;
+        font-size: 11px;
+        font-weight: 700;
+        color: Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    press := KitPress {
+        hint: root.hint;
+        pressed => { root.clicked(); }
+    }
+}
+
+// The standard button with a tooltip; the standard button has no tooltip of its own.
+component TipButton inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> primary: false;
+    callback clicked();
+
+    min-width: tip_button.min-width;
+    min-height: tip_button.min-height;
+    preferred-width: tip_button.preferred-width;
+    preferred-height: tip_button.preferred-height;
+
+    tip_button := Button {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        primary: root.primary;
+        accessible-label: root.text;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// The Compare to Baseline panel; mounted by `app.slint` while
+// `BaselineCompareModel.compare-open`. The title, columns, hints and Close button are the
+// desktop's (`apps/pleochroma-cut/ui/components/retarget_dialog/baseline_compare.slint`).
+export component BaselineCompare inherits Rectangle {
+    background: Theme.overlay-backdrop;
+
+    // The color of a status, picked from the theme so that High Contrast reaches it.
+    pure function status-ink(status: BaselineDiffStatus) -> color {
+        if status == BaselineDiffStatus.changed {
+            return Theme.accent-amber;
+        }
+        if status == BaselineDiffStatus.moved {
+            return Theme.accent-purple;
+        }
+        if status == BaselineDiffStatus.added {
+            return Theme.accent-cyan;
+        }
+        if status == BaselineDiffStatus.removed {
+            return Theme.accent-ruby;
+        }
+        return Theme.accent-emerald;
+    }
+
+    TouchArea {
+        clicked => { BaselineCompareModel.close(); }
+    }
+
+    FocusScope {
+        // Lies over the backdrop: a press must reach its TouchArea at the first click.
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                BaselineCompareModel.close();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    Rectangle {
+        width: min(600px, root.width - 32px);
+        height: min(560px, root.height - 32px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.bg-card;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-medium;
+        drop-shadow-blur: 20px;
+        drop-shadow-color: Theme.toast-shadow;
+        clip: true;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Compare to Baseline";
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                HeaderButton {
+                    glyph: "?";
+                    hint: "Open the manual page on comparing a design with its Baseline";
+                    clicked => { UserGuideModel.open = true; }
+                }
+                HeaderButton {
+                    glyph: "\u{2715}";
+                    hint: "Close the Baseline comparison";
+                    clicked => { BaselineCompareModel.close(); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            Text {
+                text: BaselineCompareModel.compare-label;
+                font-size: 11px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            Text {
+                text: BaselineCompareModel.summary;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+
+            // Number columns are sized to their longest values, with a right gutter. The rows
+            // below use the same widths.
+            HorizontalLayout {
+                spacing: 8px;
+                padding-left: 6px;
+                padding-right: 16px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Tier";
+                    font-size: 9px;
+                    font-weight: 700;
+                    color: Theme.text-muted;
+                    accessible-description: "The facet, named as on the cutting diagram.";
+                }
+                CompareHeading { width: 72px; text: "Before"; hint: "The facet's angle in the Baseline."; }
+                CompareHeading { width: 72px; text: "After"; hint: "The facet's angle in the design now."; }
+                CompareHeading { width: 84px; text: "Mast \u{394}"; hint: "How much the mast reading changed. The mast is the distance of this facet from the stone's center; it sets the depth."; }
+                CompareHeading { width: 84px; text: "Status"; hint: "Same, Changed, Moved, Added or Removed since the Baseline."; }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 2px;
+                    for row in BaselineCompareModel.rows: Rectangle {
+                        height: 24px;
+                        border-radius: Theme.radius-sm;
+                        background: Theme.bg-darkest;
+
+                        accessible-role: AccessibleRole.list-item;
+                        accessible-label: row.name + ": " + row.old-angle + " before, " + row.new-angle + " after, mast change " + row.mast-delta + ", " + row.status-label;
+
+                        Tooltip { TooltipText { text: @markdown("\{row.place} \"\{row.name}\""); } }
+
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 16px;
+                            spacing: 8px;
+                            Text { horizontal-stretch: 1; text: row.name; font-size: 11px; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+                            Text { width: 72px; text: row.old-angle; font-size: 11px; color: Theme.text-secondary; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 72px; text: row.new-angle; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 84px; text: row.mast-delta; font-size: 11px; color: Theme.text-secondary; horizontal-alignment: right; vertical-alignment: center; }
+                            Text { width: 84px; text: row.status-label; font-size: 11px; font-weight: 700; color: root.status-ink(row.status); horizontal-alignment: right; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                ActionButton {
+                    horizontal-stretch: 1;
+                    height: 32px;
+                    text: "Compare Visually...";
+                    hint: "Open the Baseline and the design as two rendered stones, side by side. This only looks; nothing changes.";
+                    fill: Theme.surface-control;
+                    hover_fill: Theme.surface-control-hover;
+                    font_size: 12px;
+                    weight: 700;
+                    clicked => { CompareModel.open_snapshot(); }
+                }
+                TipButton {
+                    text: "Close";
+                    hint: "Close the Baseline comparison.";
+                    primary: true;
+                    clicked => { BaselineCompareModel.close(); }
+                }
+            }
+        }
+    }
+}

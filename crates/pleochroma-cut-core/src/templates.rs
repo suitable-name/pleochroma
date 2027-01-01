@@ -271,7 +271,7 @@ impl TemplateSpec {
             // `GemCad ` prefix.
             gemcad_version: "5.0".to_string(),
             gear_teeth: self.gear_teeth,
-            gear_reference_angle: 0.0,
+            gear_index_offset: 0.0,
             symmetry_order: self.symmetry_order,
             mirror: self.mirror,
             refractive_index: Design::LEGACY_DEFAULT_REFRACTIVE_INDEX,
@@ -398,9 +398,9 @@ fn shallow_pavilion_tiers() -> Vec<ConstraintTier> {
     tiers
 }
 
-/// A deeper pavilion (mains at -43.5, lower girdle at -44.5) -- closer to a
-/// typical critical angle than the standard template, useful for demonstrating
-/// a "Marginal"/"Windows" risk band in the guide/inspector. The same meet-point
+/// A deeper pavilion (mains at -43.5, lower girdle at -44.5). In quartz every
+/// pavilion facet clears the critical angle, and light entering through the crown
+/// still leaks: the example of a pavilion that is too steep. The same meet-point
 /// design as the standard template; the pavilion mains are cut to the standard's
 /// girdle line, so the girdle and the crown are the standard's.
 fn deep_pavilion_tiers() -> Vec<ConstraintTier> {
@@ -552,7 +552,7 @@ pub const TEMPLATES: &[TemplateSpec] = &[
         gear_teeth: 96,
         symmetry_order: 8,
         mirror: true,
-        description: "The standard round brilliant with a deeper pavilion main, closer to a typical critical angle -- a teaching example for the Marginal/Windows risk bands.",
+        description: "The standard round brilliant with a deeper pavilion main. Every pavilion facet stays above quartz's critical angle, yet in quartz the Windowing reads high table up: a pavilion that is too steep leaks too.",
         family: ShapeFamily::Round,
         featured: false,
         design_ri: RI_QUARTZ,

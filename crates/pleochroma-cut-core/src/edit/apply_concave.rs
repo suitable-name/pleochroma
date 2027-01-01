@@ -1,4 +1,4 @@
-//! The concave-tier halves of [`Design::apply_edit`], split from `apply.rs` so that file stays
+//! The concave-tier halves of [`Design::apply_edit`], beside `apply.rs` so that file stays
 //! focused on the flat-tier edits.
 //!
 //! [`Design::check_edit`] has already checked each edit (a position that exists, a tier that
@@ -16,7 +16,7 @@ impl Design {
     /// [`ConcaveTier::validate`] against this design's gear and does not reuse a
     /// flat tier's name.
     ///
-    /// Two concave tiers may share a name: the form refuses it (`concave_name_clash_message`
+    /// Two concave tiers may share a name: the form refuses it (`concave_name_clash`
     /// in `pleochroma-editor`), but the edit does not. Refusing it here would also refuse the
     /// replays that rebuild a design, such as a saved variant, for files already holding a
     /// repeated name. Those tiers stay distinguishable by id.

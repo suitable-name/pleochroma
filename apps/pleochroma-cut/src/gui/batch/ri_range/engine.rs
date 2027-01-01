@@ -3,7 +3,7 @@
 //!
 //! A design is judged stale by what it stores, not by a list made beforehand: each claimed
 //! design is resolved ([`resolve_entry`]), its geometry hashed with
-//! `pleochroma_editor::ri_range::planes_hash`, its own index taken from the material it is shown
+//! `pleochroma_editor::ri_range::stored_key`, its own index taken from the material it is shown
 //! in (`pleochroma_editor::ri_range::n0_key`), and both compared with the stored row. A row of
 //! the current `THRESHOLD_VERSION`, the same hash and the same index is skipped, so a cancelled
 //! run resumes where it stopped, and an edited design or one shown in another material is
@@ -14,23 +14,30 @@
 //! The local lanes run here ([`run_local_lane`]); the remote dispatchers are in
 //! `super::remote_lane`, the request and the round trip in `super::remote`.
 
-use super::{
-    remote::{RemoteReply, fetch_range_remote},
-    remote_lane::run_remote_lane,
-};
+use super::{remote::RemoteReply, remote_lane::run_remote_lane};
 use crate::{
     MainWindow, RiBatchModel,
     gui::{
+        background::guarded,
         batch::{
             batch_queue::{LanePlan, WorkQueue},
-            catalogue_material::catalogue_material,
+            lanes::{run_lane, start_up_to},
+            design_tally::{Outcome, Tally},
+            failures::{BatchFailures, FailureKind},
+            catalogue_material::{
+                CheckedMaterial, RiPick, catalogue_material_checked,
+            },
+            stored_materials::StoredMaterials,
             preview::target_ri_for_design,
             record_planes_with_frosting_for_batch,
-            remote_dispatch::{DispatcherGroup, RemoteStatus},
+            remote_dispatch::{LaneClock, RemoteStatus, RemoteStep},
+            remote_peer::RemotePeer,
+            remote_phases::raised,
+            skipped_designs::{SkippedDesigns, skip_geometry},
         },
         progress_eta::{EtaEstimator, batch_eta_label},
+        thread_start::start_scoped,
     },
-    settings::WorkerSettings,
 };
 use pleochroma::{
     color::metrics::FinishedStone,
@@ -41,7 +48,7 @@ use pleochroma::{
     },
     optics::materials::GemMaterial,
 };
-use pleochroma_editor::ri_range::{RiRange, THRESHOLD_VERSION, compute, n0_key, planes_hash};
+use pleochroma_editor::ri_range::{RiRange, THRESHOLD_VERSION, compute, n0_key, stored_key};
 use pleochroma_net::messages::RiRangeResult;
 use pleochroma_vault::{
     db::sqlite::Database,
@@ -49,33 +56,14 @@ use pleochroma_vault::{
 };
 use slint::{ComponentHandle as _, Weak};
 use std::{
-    any::Any,
     collections::BTreeSet,
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::Duration,
 };
 use tracing::warn;
-
-/// How long a local lane sleeps when the queue is empty but a remote dispatcher may still requeue
-/// a design (see `gui::batch::batch_queue`'s module doc). Short, so the batch ends promptly.
-const LOCAL_IDLE_POLL: Duration = Duration::from_millis(15);
-
-/// What became of one design.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
-    /// The range was traced and stored.
-    Computed,
-    /// The stored range is of the current version and geometry.
-    UpToDate,
-    /// The design could not be resolved, traced or stored.
-    Failed,
-    /// The batch was cancelled while this design was traced; nothing was stored.
-    Cancelled,
-}
 
 /// Read-only data shared by every design of a batch.
 pub(super) struct BatchContext<'a> {
@@ -83,28 +71,38 @@ pub(super) struct BatchContext<'a> {
     pub(super) db: &'a Mutex<Database>,
     /// The built-in materials the refractive-index pick chooses among.
     pub(super) material_candidates: &'a [RiPresetCandidate],
-    /// The vault's custom materials, read once per batch.
-    pub(super) custom_materials: &'a [GemMaterial],
+    /// The library's material and optics snapshot captured at launch.
+    pub(super) materials: &'a StoredMaterials,
+    pub(super) skipped: SkippedDesigns,
+    /// Why designs failed.
+    pub(super) failures: BatchFailures,
     /// The designs whose geometry came from the angle table (a set, so a design counts once).
     pub(super) angle_table_entries: &'a Mutex<BTreeSet<i64>>,
 }
 
-/// Running totals, updated by every lane.
-#[derive(Default)]
-pub(super) struct Tally {
-    /// Designs traced and stored.
-    pub(super) computed: AtomicU32,
-    /// Designs skipped because their stored range is current.
-    pub(super) up_to_date: AtomicU32,
-    /// Designs that could not be done.
-    pub(super) failed: AtomicU32,
+#[cfg(test)]
+impl<'a> BatchContext<'a> {
+    /// A context with no candidates, no custom materials and no zones: a test names the fields it
+    /// cares about and takes the rest from here (`..BatchContext::for_tests(..)`), so a new field
+    /// never breaks every test.
+    pub(super) fn for_tests(
+        db: &'a Mutex<Database>,
+        angle_table_entries: &'a Mutex<BTreeSet<i64>>,
+    ) -> Self {
+        Self {
+            db,
+            material_candidates: &[],
+            materials: StoredMaterials::empty(),
+            skipped: SkippedDesigns::default(),
+            failures: BatchFailures::default(),
+            angle_table_entries,
+        }
+    }
 }
 
 /// Live progress, shared by the lanes.
 #[derive(Default)]
 pub(super) struct Progress {
-    /// Designs fully accounted for, by any lane.
-    completed: u32,
     /// Local lanes with a design claimed.
     local_active: u32,
     /// The remote dispatchers' side: how many run and how many designs are on the remote. Changed
@@ -121,8 +119,12 @@ pub(super) struct LaneShared<'a> {
     pub(super) tally: &'a Tally,
     pub(super) progress: &'a Mutex<Progress>,
     pub(super) cancel: &'a AtomicBool,
-    /// Whether the "remote paused" toast was shown yet: once per batch, not once per dispatcher.
-    pub(super) sit_out_toasted: &'a AtomicBool,
+    /// What the batch knows about its remote.
+    pub(super) peer: &'a RemotePeer,
+    /// Asks the remote to trace one design; `None` without a coordinator.
+    pub(super) fetch: Option<&'a RangeFetch<'a>>,
+    /// The time and the waiting of the dispatchers.
+    pub(super) clock: LaneClock<'a>,
     /// Designs in the batch.
     pub(super) design_total: u32,
     /// Local lanes spawned for the batch (`0` when only the remote computes).
@@ -165,7 +167,14 @@ pub(super) struct ResolvedDesign {
     pub(super) hash: i64,
     /// `n0` as stored (`n0_key`).
     pub(super) n0_e4: i64,
+    /// The design's revision stamp after the material's own writes: the range is stored only
+    /// while the design still carries it (`Database::put_ri_range_at_stamp`).
+    pub(super) stamp: Option<i64>,
 }
+
+/// Asks the remote to trace one design's range, or says why it did not.
+pub(super) type RangeFetch<'a> =
+    dyn Fn(&ResolvedDesign, &AtomicBool) -> RemoteReply + Sync + 'a;
 
 /// What [`resolve_entry`] found.
 pub(super) enum Resolve {
@@ -173,8 +182,16 @@ pub(super) enum Resolve {
     UpToDate,
     /// The design must be traced.
     Ready(Box<ResolvedDesign>),
-    /// The design could not be resolved.
+    /// The design could not be resolved; `BatchContext::failures` holds the reason.
     Failed,
+    /// The design was deleted after the batch listed it.
+    Gone,
+    /// No usable material or geometry.
+    Skipped,
+    /// The design changed while its material was resolved: nothing was written.
+    Stale,
+    /// The batch was cancelled while the material was chosen.
+    Cancelled,
 }
 
 /// Resolves `entry_id` for tracing, or finds its stored range current.
@@ -186,20 +203,46 @@ pub(super) enum Resolve {
 /// The material is chosen even for a design whose range may be current, because its index is part
 /// of the rule. That is cheap once the design has a preview material (a read); the first batch
 /// that meets a catalog design with none stores the index pick as its preview material (see
-/// `catalogue_material`), which traces a few rays WITHOUT the database lock.
-pub(super) fn resolve_entry(ctx: &BatchContext<'_>, entry_id: i64) -> Resolve {
-    let full = {
+/// `catalogue_material_checked`), which traces a few rays WITHOUT the database lock.
+pub(super) fn resolve_entry(
+    ctx: &BatchContext<'_>,
+    entry_id: i64,
+    cancel: &AtomicBool,
+) -> Resolve {
+    // The record and its revision stamp are read under one lock hold, so the stamp describes
+    // exactly this record.
+    let read = {
         let guard = ctx.db.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.get_diagram_full(entry_id)
+        match guard.get_diagram_full(entry_id) {
+            Ok(Some(full)) => match guard.entry_updated_at(entry_id) {
+                Ok(updated_at) => Ok(Some((full, updated_at))),
+                Err(error) => Err((full.title, format!("{error:#}"))),
+            },
+            Ok(None) => Ok(None),
+            // The record holds the frosting: an unreadable frosting is named as the reason.
+            Err(error) => Err(crate::gui::batch::frosting_scan::unread_frosting(
+                &guard, entry_id,
+            )
+            .unwrap_or_else(|| (String::new(), format!("{error:#}")))),
+        }
     };
-    let Ok(Some(full)) = full else {
-        return Resolve::Failed;
+    let (full, updated_at) = match read {
+        Ok(Some(found)) => found,
+        Ok(None) => return Resolve::Gone,
+        Err((title, reason)) => {
+            ctx.failures
+                .note(FailureKind::Unread, entry_id, &title, &reason);
+            return Resolve::Failed;
+        }
     };
-    let Some((resolved, frosted)) =
-        record_planes_with_frosting_for_batch(&full, ctx.angle_table_entries)
-    else {
-        return Resolve::Failed;
-    };
+    let (resolved, frosted) =
+        match record_planes_with_frosting_for_batch(&full, ctx.angle_table_entries) {
+            Ok(planes) => planes,
+            Err(why) => {
+                skip_geometry(ctx.db, &ctx.skipped, &full, updated_at, &why);
+                return Resolve::Skipped;
+            }
+        };
     let finishes = facet_finishes_with_frosted(&resolved.planes, false, &frosted);
     let stone = FinishedStone::new(
         StoneGeometry {
@@ -208,27 +251,52 @@ pub(super) fn resolve_entry(ctx: &BatchContext<'_>, entry_id: i64) -> Resolve {
         },
         &finishes,
     );
-    let hash = stored_hash(planes_hash(stone));
+    let hash = stored_hash(stored_key(stone));
     let stored = {
         let guard = ctx.db.lock().unwrap_or_else(PoisonError::into_inner);
         guard.ri_range(entry_id)
     };
+    if let Err(error) = &stored {
+        warn!("Could not read the stored RI range of entry {entry_id}: {error:#}");
+    }
 
-    // `catalogue_material` takes the database lock itself, only for its reads and writes: the
+    // `catalogue_material_checked` takes the database lock itself, only for its reads and writes: the
     // refractive-index pick traces rays and must not hold it.
-    let chosen = catalogue_material(
+    //
+    // The checked path compares the stamp read above before each of its writes and returns the
+    // stamp after them, which the range is stored under: a design reimported meanwhile (even with
+    // the same id and another material) is skipped, never given the old geometry's material or
+    // range.
+    let cancelled = raised(cancel);
+    let chosen = catalogue_material_checked(
         ctx.db,
         entry_id,
+        updated_at,
         &resolved,
-        ctx.custom_materials,
-        ctx.material_candidates,
-        target_ri_for_design(&full),
+        ctx.materials,
+        RiPick {
+            candidates: ctx.material_candidates,
+            target_ri: target_ri_for_design(&full),
+            cancel: &cancelled,
+        },
     );
-    let material = match chosen {
-        Ok(Some(chosen)) => chosen.material,
-        Ok(None) => return Resolve::Failed,
+    let (material, stamp) = match chosen {
+        Ok(CheckedMaterial::Material { material, stamp }) => (material.material, stamp),
+        Ok(CheckedMaterial::Untraceable(why)) => {
+            ctx.skipped.note(entry_id, why);
+            return Resolve::Skipped;
+        }
+        Ok(CheckedMaterial::Cancelled) => return Resolve::Cancelled,
+        Ok(CheckedMaterial::Moved) => {
+            warn!(
+                "The design of entry {entry_id} changed while its RI-range material was resolved"
+            );
+            return Resolve::Stale;
+        }
         Err(error) => {
-            warn!("Could not choose the RI-range material for entry {entry_id}: {error}");
+            let reason = format!("{error:#}");
+            ctx.failures
+                .note(FailureKind::NoMaterial, entry_id, &full.title, &reason);
             return Resolve::Failed;
         }
     };
@@ -246,6 +314,7 @@ pub(super) fn resolve_entry(ctx: &BatchContext<'_>, entry_id: i64) -> Resolve {
         material,
         hash,
         n0_e4,
+        stamp,
     }))
 }
 
@@ -297,24 +366,36 @@ pub(super) fn stored_row(
     }
 }
 
-/// Stores a traced range through `put_ri_range`: the one write of the batch, for a range traced
-/// on this computer and for one a worker traced.
+/// Stores a traced range through `put_ri_range_at_stamp`: the one write of the batch, for a range
+/// traced on this computer and for one a worker traced. The range is written only while the design
+/// still carries `stamp` ([`ResolvedDesign::stamp`]); otherwise it is [`Outcome::Stale`] and
+/// nothing is stored.
 pub(super) fn store_range(
     ctx: &BatchContext<'_>,
     entry_id: i64,
+    title: &str,
     hash: i64,
     n0_e4: i64,
+    stamp: Option<i64>,
     bounds: RangeBounds,
 ) -> Outcome {
     let row = stored_row(entry_id, hash, n0_e4, bounds);
     let saved = {
         let guard = ctx.db.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.put_ri_range(&row)
+        guard.put_ri_range_at_stamp(&row, stamp)
     };
     match saved {
-        Ok(()) => Outcome::Computed,
+        Ok(true) => Outcome::Computed,
+        Ok(false) => {
+            warn!(
+                "The design of entry {entry_id} changed while its RI range was traced; not stored"
+            );
+            Outcome::Stale
+        }
         Err(error) => {
-            warn!("Could not store the RI range of entry {entry_id}: {error}");
+            let reason = format!("{error:#}");
+            ctx.failures
+                .note(FailureKind::NotStored, entry_id, title, &reason);
             Outcome::Failed
         }
     }
@@ -323,9 +404,13 @@ pub(super) fn store_range(
 /// Resolves, traces and stores `entry_id`'s RI range on this computer, or skips it when the stored
 /// one is current.
 pub(super) fn process_entry(ctx: &BatchContext<'_>, entry_id: i64, cancel: &AtomicBool) -> Outcome {
-    let design = match resolve_entry(ctx, entry_id) {
+    let design = match resolve_entry(ctx, entry_id, cancel) {
         Resolve::UpToDate => return Outcome::UpToDate,
         Resolve::Failed => return Outcome::Failed,
+        Resolve::Gone => return Outcome::Gone,
+        Resolve::Skipped => return Outcome::Skipped,
+        Resolve::Stale => return Outcome::Stale,
+        Resolve::Cancelled => return Outcome::Cancelled,
         Resolve::Ready(design) => design,
     };
     let finishes = facet_finishes_with_frosted(&design.planes, false, &design.frosted);
@@ -336,78 +421,71 @@ pub(super) fn process_entry(ctx: &BatchContext<'_>, entry_id: i64, cancel: &Atom
         },
         &finishes,
     );
+    // `compute` answers `None` only for a cancel.
     let Some(range) = compute(stone, design.n0, cancel) else {
-        return if cancel.load(Ordering::Relaxed) {
-            Outcome::Cancelled
-        } else {
-            Outcome::Failed
-        };
+        return Outcome::Cancelled;
     };
     store_range(
         ctx,
         entry_id,
+        &design.title,
         design.hash,
         design.n0_e4,
+        design.stamp,
         RangeBounds::from(&range),
     )
 }
 
-/// What a remote dispatcher's attempt on one design came to.
-pub(super) enum RemoteStep {
-    /// Settled without a local retry: a stored range found current, a design that cannot be
-    /// resolved, a range the worker traced and the vault took (or refused), or a cancel.
-    Settled(Outcome),
-    /// The remote itself fell short (no worker, a connection or handshake failure, a bad reply, a
-    /// lost worker, a timeout): the design goes back to the local lanes and the failure counts
-    /// toward the remote's backoff.
-    Shortfall(String),
-    /// The remote answered with a per-design refusal (a busy coordinator, a refused scene, a
-    /// panicked trace, other thresholds): the design goes back to the local lanes, and the remote
-    /// is not counted as failing.
-    Refused(String),
-}
-
-/// Resolves `entry_id` and asks `worker` to trace its range, storing what comes back.
+/// Resolves `entry_id` and asks the remote (`fetch`) to trace its range, storing what comes back.
 ///
 /// It reports the design's title as soon as it is known. A design whose stored range is current
-/// never reaches the network. With no worker (`None`) it is an immediate shortfall.
+/// never reaches the network.
 pub(super) fn process_remote_entry(
     ctx: &BatchContext<'_>,
-    worker: Option<&WorkerSettings>,
+    fetch: &RangeFetch<'_>,
     entry_id: i64,
     cancel: &AtomicBool,
     mut on_title: impl FnMut(&str),
 ) -> RemoteStep {
-    let design = match resolve_entry(ctx, entry_id) {
-        Resolve::UpToDate => return RemoteStep::Settled(Outcome::UpToDate),
-        Resolve::Failed => return RemoteStep::Settled(Outcome::Failed),
+    let design = match resolve_entry(ctx, entry_id, cancel) {
+        Resolve::UpToDate => return RemoteStep::Unsent(Outcome::UpToDate),
+        Resolve::Failed => return RemoteStep::Unsent(Outcome::Failed),
+        Resolve::Gone => return RemoteStep::Unsent(Outcome::Gone),
+        Resolve::Skipped => return RemoteStep::Unsent(Outcome::Skipped),
+        Resolve::Stale => return RemoteStep::Unsent(Outcome::Stale),
+        Resolve::Cancelled => return RemoteStep::Unsent(Outcome::Cancelled),
         Resolve::Ready(design) => design,
     };
     on_title(&design.title);
-    let Some(worker) = worker else {
-        return RemoteStep::Shortfall("no remote worker is configured".to_string());
-    };
-    match fetch_range_remote(worker, &design, cancel) {
-        RemoteReply::Range(result) => RemoteStep::Settled(store_range(
+    match fetch(&design, cancel) {
+        RemoteReply::Range(result) => RemoteStep::Answered(store_range(
             ctx,
             entry_id,
+            &design.title,
             design.hash,
             design.n0_e4,
+            design.stamp,
             RangeBounds::from(&result),
         )),
-        RemoteReply::Cancelled => RemoteStep::Settled(Outcome::Cancelled),
-        RemoteReply::Failed(why) => RemoteStep::Shortfall(why),
-        RemoteReply::Refused(why) => RemoteStep::Refused(why),
+        RemoteReply::Cancelled => RemoteStep::Unsent(Outcome::Cancelled),
+        RemoteReply::Short(short) => RemoteStep::Short {
+            title: design.title,
+            short,
+        },
     }
 }
 
-/// The message of a panic payload, for the log.
-pub(super) fn panic_message(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_string())
+/// Runs `work`, the local trace of `entry_id`; a panic counts the design as failed.
+fn settle_local(
+    ctx: &BatchContext<'_>,
+    entry_id: i64,
+    work: impl FnOnce() -> Outcome,
+) -> Outcome {
+    guarded("an RI range", work).unwrap_or_else(|text| {
+        ctx.failures
+            .note(FailureKind::Internal, entry_id, "", &text);
+        Outcome::Failed
+    })
 }
 
 /// Sends a snapshot of the progress to the UI thread.
@@ -415,19 +493,19 @@ pub(super) fn panic_message(payload: &(dyn Any + Send)) -> String {
 /// "Lanes" counts what works at once: the busy local lanes plus the designs on the remote, out of
 /// the local lanes plus the remote dispatchers.
 pub(super) fn push_progress(ui_weak: &Weak<MainWindow>, shared: &LaneShared<'_>) {
-    let (completed, lanes_active, eta_text) = {
+    let completed = shared.tally.counts().completed();
+    let (lanes_active, eta_text) = {
         let mut p = shared
             .progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let now = std::time::Instant::now();
         if shared.design_total > 0 {
-            let fraction = f64::from(p.completed) / f64::from(shared.design_total);
+            let fraction = f64::from(completed) / f64::from(shared.design_total);
             p.eta.observe(now, fraction);
         }
-        let eta_text = batch_eta_label(p.completed, shared.design_total, p.eta.eta(now));
+        let eta_text = batch_eta_label(completed, shared.design_total, p.eta.eta(now));
         (
-            p.completed,
             p.local_active.saturating_add(p.remote.in_flight()),
             eta_text,
         )
@@ -463,314 +541,86 @@ fn adjust_local_active(progress: &Mutex<Progress>, delta: i32) {
     p.local_active = p.local_active.saturating_add_signed(delta);
 }
 
-/// Tallies and counts a settled design. A cancelled one is neither done nor failed: it stays
-/// outstanding for the next run.
-pub(super) fn account_outcome(shared: &LaneShared<'_>, outcome: Outcome) {
-    match outcome {
-        Outcome::Computed => {
-            shared.tally.computed.fetch_add(1, Ordering::Relaxed);
-        }
-        Outcome::UpToDate => {
-            shared.tally.up_to_date.fetch_add(1, Ordering::Relaxed);
-        }
-        Outcome::Failed => {
-            shared.tally.failed.fetch_add(1, Ordering::Relaxed);
-        }
-        Outcome::Cancelled => return,
-    }
-    shared
-        .progress
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .completed += 1;
-}
-
 /// Runs one LOCAL lane: claims designs (requeued remote shortfalls first, then fresh ones) until
-/// both piles are empty and `remote_lane_done` says no more work is coming, or the batch is
-/// cancelled. One bad design counts as failed and never ends its lane.
-fn run_local_lane(
-    shared: &LaneShared<'_>,
-    ui_weak: &Weak<MainWindow>,
-    remote_lane_done: &AtomicBool,
-) {
-    loop {
-        if shared.cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        // Read BEFORE the claim: a remote dispatcher raises the flag only after its last requeue,
-        // so a claim that follows an observed `true` sees every requeue and an empty answer is
-        // final (see `gui::batch::batch_queue`'s module doc).
-        let remote_finished = remote_lane_done.load(Ordering::Acquire);
-        let Some(entry_id) = shared.queue.claim_local() else {
-            if remote_finished {
-                break;
-            }
-            thread::sleep(LOCAL_IDLE_POLL);
-            continue;
-        };
+/// nothing is left and nothing can come back, or the batch is cancelled. One bad design counts
+/// as failed and never ends its lane.
+fn run_local_lane(shared: &LaneShared<'_>, ui_weak: &Weak<MainWindow>) {
+    while let Some(entry_id) = shared.queue.next_local(shared.cancel) {
         adjust_local_active(shared.progress, 1);
         push_progress(ui_weak, shared);
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let outcome = settle_local(shared.ctx, entry_id, || {
             process_entry(shared.ctx, entry_id, shared.cancel)
-        }));
-        let outcome = result.unwrap_or_else(|payload| {
-            warn!(
-                "RI range computation panicked for a design: {}",
-                panic_message(&*payload)
-            );
-            Outcome::Failed
         });
 
-        account_outcome(shared, outcome);
+        shared.tally.account(outcome);
         adjust_local_active(shared.progress, -1);
         push_progress(ui_weak, shared);
     }
 }
 
+/// What a lane of this batch is called in the log.
+const LANE: &str = "an RI range lane";
+
 /// Runs every lane of one batch in a `std::thread::scope` and blocks until all end: the local
-/// lanes of `plan` and its remote dispatchers, all claiming from `shared.queue`.
+/// lanes of `plan` and its remote dispatchers, all claiming from `shared.queue`. The calling
+/// thread takes one share of the work itself, so a refused thread costs speed only. Returns the
+/// number of lanes that ended by a panic.
 ///
-/// `remote_lane_done` is raised when the last dispatcher ends (pre-set by the caller when none
-/// runs), which is what lets the local lanes stop waiting for requeues.
+/// Each dispatcher holds a guard of the queue while it runs, which is what keeps the local
+/// lanes waiting for requeues.
 pub(super) fn run_lanes(
     shared: &LaneShared<'_>,
     plan: LanePlan,
-    worker: Option<&WorkerSettings>,
     ui_weak: &Weak<MainWindow>,
-    remote_lane_done: &AtomicBool,
-) {
-    // Built before the scope: the scoped dispatchers borrow it for the scope's whole lifetime.
-    let dispatchers = DispatcherGroup::new(shared.remote_lane_total as usize, remote_lane_done);
-    let dispatchers = &dispatchers;
+) -> u32 {
+    let lost = AtomicU32::new(0);
+    let lost = &lost;
     thread::scope(|scope| {
-        if plan.run_remote {
-            for _ in 0..shared.remote_lane_total {
-                let remote_ui_weak = ui_weak.clone();
-                scope.spawn(move || {
-                    run_remote_lane(
-                        shared,
-                        &remote_ui_weak,
-                        worker,
-                        plan.fallback_to_local,
-                        dispatchers,
-                    );
-                });
-            }
-        }
+        // Held until every dispatcher is started, and made before the first local lane.
+        let launcher = plan.run_remote.then(|| shared.queue.may_return());
+        let remote_count = if plan.run_remote {
+            shared
+                .remote_lane_total
+                .saturating_sub(u32::from(!plan.run_local))
+        } else {
+            0
+        };
+        let mut lanes = shared.fetch.map_or_else(Vec::new, |fetch| {
+            start_up_to(remote_count, "ri-dispatcher", || {
+                let dispatcher = shared.queue.may_return();
+                let ui = ui_weak.clone();
+                start_scoped("ri-dispatcher", scope, move || {
+                    run_lane(lost, LANE, move || {
+                        run_remote_lane(shared, &ui, fetch, dispatcher);
+                    });
+                })
+            })
+        });
         if plan.run_local {
-            for _ in 0..shared.local_lane_total {
-                let local_ui_weak = ui_weak.clone();
-                scope.spawn(move || run_local_lane(shared, &local_ui_weak, remote_lane_done));
-            }
+            let helpers = shared.local_lane_total.saturating_sub(1);
+            lanes.extend(start_up_to(helpers, "ri-lane", || {
+                let ui = ui_weak.clone();
+                start_scoped("ri-lane", scope, move || {
+                    run_lane(lost, LANE, || run_local_lane(shared, &ui));
+                })
+            }));
+            drop(launcher);
+            run_lane(lost, LANE, || {
+                run_local_lane(shared, ui_weak);
+            });
+        } else if let (Some(fetch), Some(launcher)) = (shared.fetch, launcher) {
+            run_lane(lost, LANE, move || {
+                run_remote_lane(shared, ui_weak, fetch, launcher);
+            });
+        }
+        for lane in lanes {
+            // `run_lane` has caught a panic already.
+            let _ = lane.join();
         }
     });
+    lost.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma_editor::ri_range::RiGridRow;
-    use pleochroma_vault::model::entry::FacetingDiagramEntry;
-
-    /// The index of a quartz-like stone, as stored.
-    const N0_E4: i64 = 15_446;
-
-    fn row(version: i64, hash: i64) -> StoredRiRange {
-        StoredRiRange {
-            entry_id: 1,
-            planes_hash: hash,
-            threshold_version: version,
-            n_low: Some(1.63),
-            n_high: None,
-            n0_e4: Some(N0_E4),
-        }
-    }
-
-    /// A traced range with the given bounds and nothing else.
-    fn local_range(n_low: Option<f64>, n_high: Option<f64>) -> RiRange {
-        let own = RiGridRow {
-            n: 1.77,
-            windowing_table_up: 3.0,
-            windowing_tilt: 4.0,
-            brilliance_tilt: 60.0,
-            extinction_tilt: 20.0,
-        };
-        RiRange {
-            n0: 1.77,
-            own,
-            rows: vec![own],
-            n_low,
-            n_high,
-            threshold_version: THRESHOLD_VERSION,
-        }
-    }
-
-    /// A row of the current version and hash is current; another version or hash is stale.
-    #[test]
-    fn a_row_is_current_only_for_its_version_geometry_and_index() {
-        let version = i64::from(THRESHOLD_VERSION);
-        assert!(is_current(&row(version, 7), 7, N0_E4));
-        assert!(
-            !is_current(&row(version, 7), 8, N0_E4),
-            "the geometry changed"
-        );
-        assert!(
-            !is_current(&row(version + 1, 7), 7, N0_E4),
-            "the thresholds changed"
-        );
-        assert!(
-            !is_current(&row(version - 1, 7), 7, N0_E4),
-            "an older version"
-        );
-        assert!(
-            !is_current(&row(version, 7), 7, n0_key(1.77)),
-            "the design is shown in another material"
-        );
-        let old = StoredRiRange {
-            n0_e4: None,
-            ..row(version, 7)
-        };
-        assert!(!is_current(&old, 7, N0_E4), "a row stored without an index");
-    }
-
-    /// The stored hash keeps all 64 bits.
-    #[test]
-    fn the_stored_hash_keeps_every_bit() {
-        assert_eq!(stored_hash(0), 0);
-        assert_eq!(stored_hash(u64::MAX), -1);
-        assert_eq!(stored_hash(1 << 63).cast_unsigned(), 1 << 63);
-    }
-
-    /// A range traced here and the same range answered by a worker make the same vault row.
-    #[test]
-    fn a_remote_range_is_stored_as_the_same_row_as_a_local_one() {
-        for (n_low, n_high) in [(Some(1.63), Some(2.31)), (Some(1.63), None), (None, None)] {
-            let local = RangeBounds::from(&local_range(n_low, n_high));
-            let remote = RangeBounds::from(&RiRangeResult {
-                request_id: 1,
-                n_low,
-                n_high,
-                threshold_version: THRESHOLD_VERSION,
-            });
-            assert_eq!(local, remote);
-            assert_eq!(
-                stored_row(9, -5, N0_E4, local),
-                stored_row(9, -5, N0_E4, remote)
-            );
-        }
-        let row = stored_row(
-            9,
-            -5,
-            N0_E4,
-            RangeBounds::from(&local_range(Some(1.63), Some(2.31))),
-        );
-        assert_eq!(row.entry_id, 9);
-        assert_eq!(row.planes_hash, -5);
-        assert_eq!(row.threshold_version, i64::from(THRESHOLD_VERSION));
-        assert_eq!((row.n_low, row.n_high), (Some(1.63), Some(2.31)));
-        assert_eq!(row.n0_e4, Some(N0_E4));
-        assert!(
-            is_current(&row, -5, N0_E4),
-            "the skip rule reads what was stored"
-        );
-        assert!(!is_current(&row, -6, N0_E4));
-        assert!(!is_current(&row, -5, N0_E4 + 1));
-    }
-
-    /// `store_range` writes the row `stored_row` describes, with the geometry hash and the
-    /// threshold version, so the next run skips the design and an edit does not.
-    #[test]
-    fn store_range_writes_the_vault_row_for_the_hash_and_version() {
-        let db = Mutex::new(Database::new(Some(":memory:")).expect("in-memory database opens"));
-        let entry_id = db
-            .lock()
-            .expect("the database lock is never poisoned in a test")
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: "Stored".to_string(),
-                    url: "local://stored.asc".to_string(),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .expect("the entry saves");
-        let angle_table_entries = Mutex::new(BTreeSet::new());
-        let ctx = BatchContext {
-            db: &db,
-            material_candidates: &[],
-            custom_materials: &[],
-            angle_table_entries: &angle_table_entries,
-        };
-        let bounds = RangeBounds {
-            n_low: Some(1.63),
-            n_high: None,
-            threshold_version: THRESHOLD_VERSION,
-        };
-        assert_eq!(
-            store_range(&ctx, entry_id, 77, N0_E4, bounds),
-            Outcome::Computed
-        );
-        let stored = db
-            .lock()
-            .expect("the database lock is never poisoned in a test")
-            .ri_range(entry_id)
-            .expect("the lookup runs")
-            .expect("a row was stored");
-        assert_eq!(stored, stored_row(entry_id, 77, N0_E4, bounds));
-        assert!(is_current(&stored, 77, N0_E4));
-        assert!(
-            !is_current(&stored, 78, N0_E4),
-            "an edited design is traced again"
-        );
-        assert!(
-            !is_current(&stored, 77, N0_E4 + 100),
-            "a design in another material is traced again"
-        );
-        // A design that is not in the vault cannot be stored: a failure, not a panic.
-        assert_eq!(
-            store_range(&ctx, 999_999, 77, N0_E4, bounds),
-            Outcome::Failed
-        );
-    }
-
-    /// An entry that is not in the vault fails cleanly and stores nothing.
-    #[test]
-    fn a_missing_entry_fails_without_storing() {
-        let db = Mutex::new(Database::new(Some(":memory:")).expect("in-memory database opens"));
-        let angle_table_entries = Mutex::new(BTreeSet::new());
-        let ctx = BatchContext {
-            db: &db,
-            material_candidates: &[],
-            custom_materials: &[],
-            angle_table_entries: &angle_table_entries,
-        };
-        let cancel = AtomicBool::new(false);
-        assert_eq!(process_entry(&ctx, 999_999, &cancel), Outcome::Failed);
-        let stored = db
-            .lock()
-            .expect("the database lock is never poisoned in a test")
-            .ri_range(999_999)
-            .expect("the lookup runs");
-        assert!(stored.is_none());
-    }
-
-    /// The remote path resolves through the same function, so a missing entry settles as failed
-    /// without a worker being asked or the local lanes being given a retry.
-    #[test]
-    fn a_missing_entry_settles_as_failed_on_the_remote_path_too() {
-        let db = Mutex::new(Database::new(Some(":memory:")).expect("in-memory database opens"));
-        let angle_table_entries = Mutex::new(BTreeSet::new());
-        let ctx = BatchContext {
-            db: &db,
-            material_candidates: &[],
-            custom_materials: &[],
-            angle_table_entries: &angle_table_entries,
-        };
-        let cancel = AtomicBool::new(false);
-        let mut titled = false;
-        let step = process_remote_entry(&ctx, None, 999_999, &cancel, |_| titled = true);
-        assert!(matches!(step, RemoteStep::Settled(Outcome::Failed)));
-        assert!(!titled, "nothing resolved, so no title and nothing sent");
-    }
-}
+mod tests;

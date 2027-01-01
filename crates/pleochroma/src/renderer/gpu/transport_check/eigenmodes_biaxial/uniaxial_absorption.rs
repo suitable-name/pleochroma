@@ -3,9 +3,8 @@
 //! Such a stone's absorption tensor is the two-coefficient `AbsorptionTensor::uniaxial(o, e)`.
 //! The megakernel still takes the biaxial mode field (the eigen polarization of the biaxial
 //! indicatrix) for it, with the ordinary coefficient standing in for the middle one
-//! (`transport_hoist_ray_constants`, then `scatter_alpha_anisotropic`; `bounce_surface` has the
-//! same branch inline). The CPU does the same in `channel_absorption_alphas_assigned`: the
-//! hero's `assigned_mode_e_field` against the cached tensor.
+//! Both surface schedules and zoned and unzoned absorption share the segment geometry.
+//! The reference resolves each wavelength's field independently against its tensor.
 //!
 //! The probe is appended to the generated megakernel source, as `tool_check` does, so the check
 //! calls the production hoist and the production alpha function on the production `material`
@@ -26,6 +25,7 @@ use crate::{
         buffers::{GpuGemMaterial, GpuTransportParams},
         gpu::{
             compute,
+            self_check_error::{InCheck, SelfCheck},
             transport_check::{UlpAccumulator, UlpCheckResult},
         },
     },
@@ -62,10 +62,13 @@ fn uniaxial_absorption_biaxial_main(@builtin(global_invocation_id) gid: vec3<u32
         return;
     }
     let c = ua_cases[idx];
-    let lambdas = array<f32, 8>(450.0, 475.0, 500.0, 525.0, 550.0, 575.0, 600.0, 625.0);
-    let rc = transport_hoist_ray_constants(lambdas);
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        ua_out[idx * 8u + k] = scatter_alpha_anisotropic(rc, k, c.k, c.is_extraordinary != 0u);
+        RAY_LAMBDAS[k] = 450.0 + 25.0 * f32(k);
+    }
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
+    let alpha = segment_alpha_values(c.k, c.is_extraordinary != 0u, rc);
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        ua_out[idx * 8u + k] = alpha[k >> 2u][k & 3u];
     }
 }
 ";
@@ -119,11 +122,7 @@ fn build_cases(indicatrix: &BiaxialIndicatrix) -> Vec<UniaxialAbsorptionBiaxialC
     ] {
         let angle = degrees.to_radians();
         let normal = indicatrix.axes.z_axis * angle.cos() + indicatrix.axes.x_axis * angle.sin();
-        let (n_slow, n_fast) = indicatrix.wave_indices(normal);
-        // Not on an optic axis, where the two modes are degenerate and the field is arbitrary.
-        if (n_slow - n_fast) / n_slow >= 1e-4 {
-            normals.push(normal);
-        }
+        normals.push(normal);
     }
     let mut cases = Vec::new();
     for normal in normals {
@@ -137,16 +136,14 @@ fn build_cases(indicatrix: &BiaxialIndicatrix) -> Vec<UniaxialAbsorptionBiaxialC
     cases
 }
 
-/// The CPU reference per channel: the hero's biaxial mode field against the tensor
-/// `AbsorptionTensor3::uniaxial(o, e)` of each channel (`channel_absorption_alphas_assigned`).
-fn cpu_alphas(
-    material: &GemMaterial,
-    indicatrix: &BiaxialIndicatrix,
-    case: &UniaxialAbsorptionBiaxialCase,
-) -> [f32; 8] {
-    let e_hat =
-        indicatrix.assigned_mode_e_field(Vec3::from_array(case.k), case.is_extraordinary != 0);
+/// The independently reapplied biaxial field against each channel's uniaxial tensor.
+fn cpu_alphas(material: &GemMaterial, case: &UniaxialAbsorptionBiaxialCase) -> [f32; 8] {
     std::array::from_fn(|k| {
+        let indicatrix = material
+            .biaxial_indicatrix(LAMBDAS[k])
+            .expect("test_material is biaxial");
+        let e_hat =
+            indicatrix.assigned_mode_e_field(Vec3::from_array(case.k), case.is_extraordinary != 0);
         let tensor = AbsorptionTensor3::uniaxial(
             spectral_absorption(&material.absorption.o_ray, LAMBDAS[k]),
             spectral_absorption(&material.absorption.e_ray, LAMBDAS[k]),
@@ -158,14 +155,18 @@ fn cpu_alphas(
 
 /// Runs the uniaxial-absorption check of a biaxial stone against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches,
-/// or if the built-in "Topaz" is no longer a biaxial material.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches, or if
+/// the built-in "Topaz" is no longer a biaxial material.
 pub fn run_uniaxial_absorption_biaxial(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<UniaxialAbsorptionBiaxialCase> {
+) -> SelfCheck<UlpCheckResult<UniaxialAbsorptionBiaxialCase>> {
     let material = test_material();
     let indicatrix = material
         .biaxial_indicatrix(LAMBDAS[0])
@@ -174,7 +175,15 @@ pub fn run_uniaxial_absorption_biaxial(
     let total = cases.len();
 
     let device = &ctx.device;
-    let params = GpuTransportParams::new(0, 1, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, [1.0; 3]);
+    let params = GpuTransportParams::new(
+        0,
+        1,
+        0,
+        0,
+        0.0,
+        crate::renderer::buffers::StudioLight::NONE,
+        [1.0; 3],
+    );
     let params_buf = compute::upload(
         device,
         "uniaxial absorption params",
@@ -227,8 +236,13 @@ pub fn run_uniaxial_absorption_biaxial(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(device, &ctx.queue, &out_buf, total * 8);
+    )
+    .in_check("eigenmodes_biaxial::uniaxial_absorption")?;
+    let gpu_out: Vec<f32> = ctx.checked_readback(
+        &out_buf,
+        total * 8,
+        "eigenmodes_biaxial::uniaxial_absorption",
+    )?;
 
     let mut acc = UlpAccumulator::new(
         "uniaxial_absorption_biaxial",
@@ -236,12 +250,12 @@ pub fn run_uniaxial_absorption_biaxial(
         UNIAXIAL_ABSORPTION_ABS_FLOOR,
     );
     for (idx, case) in cases.iter().enumerate() {
-        let cpu = cpu_alphas(&material, &indicatrix, case);
+        let cpu = cpu_alphas(&material, case);
         for (channel, &cpu_alpha) in cpu.iter().enumerate() {
             acc.record(case, "alpha", cpu_alpha, gpu_out[idx * 8 + channel]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 #[cfg(test)]
@@ -253,27 +267,39 @@ mod tests {
     /// that took the uniaxial field for this stone would miss the CPU reference by more than the
     /// bank's budget somewhere.
     #[test]
-    #[expect(
-        clippy::similar_names,
-        reason = "n_o and n_e are the ordinary and extraordinary indices"
-    )]
     fn the_bank_tells_the_biaxial_field_from_the_uniaxial_approximation() {
-        let material = test_material();
+        let mut material = test_material();
+        let n = material.dispersion.evaluate(LAMBDAS[0]);
+        material.dispersion = crate::optics::dispersion::DispersionModel::Cauchy {
+            a: n,
+            b: 0.0,
+            c: 0.0,
+        };
+        material.biaxial_principal_dispersion = None;
+        let fixed = |lambda| {
+            let frame = material.biaxial_indicatrix(lambda).expect("fixed frame");
+            [frame.n_alpha, frame.n_beta, frame.n_gamma].map(f32::to_bits)
+        };
+        assert!(
+            LAMBDAS
+                .into_iter()
+                .all(|lambda| fixed(lambda) == fixed(LAMBDAS[0]))
+        );
         let indicatrix = material
             .biaxial_indicatrix(LAMBDAS[0])
             .expect("test_material is biaxial");
-        let n_o_hero = material.dispersion.evaluate(LAMBDAS[0]);
-        let n_e_hero = material.extraordinary_index_at(LAMBDAS[0], n_o_hero);
+        let ordinary_hero = material.dispersion.evaluate(LAMBDAS[0]);
+        let extra_hero = material.extraordinary_index_at(LAMBDAS[0], ordinary_hero);
         let c_axis = indicatrix.axes.z_axis;
         let mut widest = 0.0f32;
         for case in build_cases(&indicatrix) {
-            let biaxial = cpu_alphas(&material, &indicatrix, &case);
+            let biaxial = cpu_alphas(&material, &case);
             let e_hat = assigned_mode_e_field_uniaxial(
                 Vec3::from_array(case.k),
                 c_axis,
                 case.is_extraordinary != 0,
-                n_o_hero,
-                n_e_hero,
+                ordinary_hero,
+                extra_hero,
             );
             for (k, &biaxial_alpha) in biaxial.iter().enumerate() {
                 let tensor = AbsorptionTensor3::uniaxial(

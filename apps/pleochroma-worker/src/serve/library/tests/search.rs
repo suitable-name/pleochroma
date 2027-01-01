@@ -3,7 +3,10 @@
 //! single-record lookup tests.
 
 use super::fixtures::populated_temp_db;
-use crate::serve::library::{handle_request, handlers::sort_order_from_wire};
+use crate::serve::library::{
+    handle_request,
+    handlers::{PageWindow, search_page, sort_order_from_wire},
+};
 use pleochroma_net::library::{
     LibraryRequest, LibraryResponse, PerformanceAggregateWire, PerformanceBoundWire,
     PerformanceFilterWire, PerformanceMetricWire, RangeFilterWire, SortOrderWire,
@@ -12,6 +15,8 @@ use pleochroma_vault::{
     db::sqlite::{Database, SortOrder},
     model::entry::FacetingDiagramEntry,
 };
+
+mod match_count;
 
 #[test]
 fn search_returns_the_seeded_design_with_a_version_hash() {
@@ -32,10 +37,12 @@ fn search_returns_the_seeded_design_with_a_version_hash() {
     let LibraryResponse::SearchResults {
         items,
         excluded_for_missing_curves,
+        matched_count,
     } = response
     else {
         panic!("expected SearchResults, got {response:?}");
     };
+    assert_eq!(matched_count, 1);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].title, "Round Brilliant");
     assert_ne!(items[0].version, [0u8; 32]);
@@ -256,10 +263,12 @@ fn search_with_a_valid_performance_filter_reaches_the_database() {
     let LibraryResponse::SearchResults {
         items,
         excluded_for_missing_curves,
+        matched_count,
     } = response
     else {
         panic!("expected SearchResults, got {response:?}");
     };
+    assert_eq!(matched_count, 0);
     assert!(
         items.is_empty(),
         "the seeded design has no tilt curves, so it can never satisfy an active \
@@ -308,6 +317,80 @@ fn search_reports_an_ignored_design_as_ignored_when_include_ignored_is_set() {
 
     drop(ro);
     std::fs::remove_file(&path).ok();
+}
+
+/// A request over a text limit is refused with the validation code before any database
+/// work (a limit other than the tilt radius).
+#[test]
+fn a_search_text_over_the_request_limit_is_refused_with_the_validation_code() {
+    let db = Database::new(Some(":memory:")).unwrap();
+    let response = handle_request(
+        &LibraryRequest::Search {
+            query: "q".repeat(pleochroma_net::library::MAX_REQUEST_TEXT_BYTES + 1),
+            shape_filter: "All".to_string(),
+            gear_filter: "All".to_string(),
+            range: RangeFilterWire::default(),
+            order: SortOrderWire::Title,
+            tag_filter: None,
+        },
+        &db,
+    );
+    let LibraryResponse::Error(error) = response else {
+        panic!("expected Error, got {response:?}");
+    };
+    assert_eq!(
+        error.code,
+        crate::serve::library::LIBRARY_VALIDATION_ERROR_CODE
+    );
+    assert!(error.message.contains("query"), "{}", error.message);
+}
+
+/// `RecentlyEdited` end to end. The design edited last comes first, and the
+/// row's `design_version` is the token `FetchDesign` carries, taken from the same row.
+#[test]
+fn recently_edited_order_puts_the_last_edited_design_first_with_its_token() {
+    let db = Database::new(Some(":memory:")).unwrap();
+    let mut ids = Vec::new();
+    for title in ["Alpha", "Beta", "Gamma"] {
+        ids.push(
+            db.save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: title.to_string(),
+                    url: format!("https://example.test/diagram/{title}"),
+                    design_id: String::new(),
+                },
+                "facetdiagrams.org",
+            )
+            .unwrap(),
+        );
+    }
+    // The first design is edited last: its stamp moves strictly above the other two.
+    db.rename_diagram_entry(ids[0], "Alpha edited").unwrap();
+
+    let LibraryResponse::SearchResults { items, .. } = handle_request(
+        &LibraryRequest::Search {
+            query: String::new(),
+            shape_filter: "All".to_string(),
+            gear_filter: "All".to_string(),
+            range: RangeFilterWire::default(),
+            order: SortOrderWire::RecentlyEdited,
+            tag_filter: None,
+        },
+        &db,
+    ) else {
+        panic!("expected SearchResults");
+    };
+    assert_eq!(items[0].entry_id, ids[0]);
+    assert_eq!(items[0].title, "Alpha edited");
+
+    let LibraryResponse::Design(record) =
+        handle_request(&LibraryRequest::FetchDesign { entry_id: ids[0] }, &db)
+    else {
+        panic!("expected Design");
+    };
+    assert_eq!(items[0].design_version, record.version);
+    assert_ne!(items[0].design_version, [0u8; 32]);
+    assert_ne!(items[0].design_version, items[1].design_version);
 }
 
 /// A `Search` with `order: Title` must return results sorted by title, not in the
@@ -456,6 +539,121 @@ fn search_page_with_tag_filter_walks_only_the_tagged_designs() {
     std::fs::remove_file(&path).ok();
 }
 
+/// A page of `limit` tagged designs from `cursor`, through the handler the dispatcher calls with
+/// the page cap (a small `limit` stands in for the 1000 of production, so a walk needs a few rows,
+/// not a thousand).
+pub(super) fn tagged_page(
+    db: &Database,
+    tag: &str,
+    cursor: Option<i64>,
+    limit: i64,
+) -> (Vec<i64>, Option<i64>) {
+    let response = search_page(
+        db,
+        "",
+        "All",
+        "All",
+        &RangeFilterWire::default(),
+        PageWindow { cursor, limit },
+        Some(tag),
+    );
+    let LibraryResponse::SearchResultsPage {
+        results,
+        next_cursor,
+        ..
+    } = response
+    else {
+        panic!("expected SearchResultsPage, got {response:?}");
+    };
+    (
+        results.iter().map(|summary| summary.entry_id).collect(),
+        next_cursor,
+    )
+}
+
+/// `count` tagged designs with an untagged one after every second of them, in id order.
+pub(super) fn tagged_walk_db(tag: &str, count: i64) -> (Database, Vec<i64>) {
+    let db = Database::new(Some(":memory:")).unwrap();
+    let mut tagged = Vec::new();
+    for n in 0..count {
+        let entry_id = db
+            .save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: format!("Tagged {n}"),
+                    url: format!("https://example.test/tagged/{n}"),
+                    design_id: format!("T-{n}"),
+                },
+                "facetdiagrams.org",
+            )
+            .unwrap();
+        db.add_tag_to_entry(entry_id, tag).unwrap();
+        tagged.push(entry_id);
+        if n % 2 == 0 {
+            db.save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: format!("Plain {n}"),
+                    url: format!("https://example.test/plain/{n}"),
+                    design_id: format!("P-{n}"),
+                },
+                "facetdiagrams.org",
+            )
+            .unwrap();
+        }
+    }
+    (db, tagged)
+}
+
+/// A tagged `SearchPage` walk is the same keyset walk as an untagged one: a full page
+/// hands out its last id as the cursor, the next page continues above it, and the walk ends with
+/// the first page that is not full. Untagged designs between the tagged ones are never in a page.
+#[test]
+fn a_tagged_search_page_walk_returns_every_tagged_design_across_pages() {
+    let (db, tagged) = tagged_walk_db("Walk", 7);
+
+    let mut seen = Vec::new();
+    let mut cursors = Vec::new();
+    let mut cursor = None;
+    loop {
+        let (ids, next_cursor) = tagged_page(&db, "Walk", cursor, 3);
+        seen.extend(ids);
+        cursors.push(next_cursor);
+        match next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(
+        cursors,
+        [Some(tagged[2]), Some(tagged[5]), None],
+        "pages of 3, 3, then 1"
+    );
+    assert_eq!(seen, tagged, "every tagged design, once, in id order");
+}
+
+/// A full page carries the last row's id as `next_cursor`, whether or not anything follows: a
+/// walk over an exact multiple of the page size ends with one empty page (documented on
+/// `search_page`; cheaper than a COUNT query).
+#[test]
+fn a_full_page_hands_out_its_last_id_and_an_exact_multiple_ends_with_an_empty_page() {
+    let (db, tagged) = tagged_walk_db("Exact", 4);
+
+    let (first, first_cursor) = tagged_page(&db, "Exact", None, 4);
+    assert_eq!(first, tagged);
+    assert_eq!(
+        first_cursor,
+        Some(tagged[3]),
+        "a full page names its last row"
+    );
+
+    let (rest, rest_cursor) = tagged_page(&db, "Exact", first_cursor, 4);
+    assert_eq!(rest, Vec::<i64>::new());
+    assert_eq!(rest_cursor, None, "the empty page ends the walk");
+
+    let (short, short_cursor) = tagged_page(&db, "Exact", None, 5);
+    assert_eq!(short, tagged);
+    assert_eq!(short_cursor, None, "a page under its limit is the last one");
+}
+
 /// A `tag_filter` naming a tag this worker's catalogue has never seen
 /// must resolve to no restriction (every design matches), the same tolerance
 /// `apps/pleochroma-cut`'s own tag-chip lookup has for an unknown tag -- not an
@@ -487,6 +685,53 @@ fn search_with_an_unknown_tag_name_applies_no_restriction() {
 
     drop(db);
     std::fs::remove_file(&path).ok();
+}
+
+/// The titles a `Search` of every design returns in `order`.
+fn titles_in_order(db: &Database, order: SortOrderWire) -> Vec<String> {
+    let response = handle_request(
+        &LibraryRequest::Search {
+            query: String::new(),
+            shape_filter: "All".to_string(),
+            gear_filter: "All".to_string(),
+            range: RangeFilterWire::default(),
+            order,
+            tag_filter: None,
+        },
+        db,
+    );
+    let LibraryResponse::SearchResults { items, .. } = response else {
+        panic!("expected SearchResults, got {response:?}");
+    };
+    items.into_iter().map(|item| item.title).collect()
+}
+
+/// `Newest` orders by when a design was added, newest first, through the real query: the design
+/// saved last leads, which the alphabetical `Title` order (the same designs) does not give.
+#[test]
+fn search_in_newest_order_lists_the_last_saved_design_first() {
+    let db = Database::new(Some(":memory:")).unwrap();
+    for title in ["Alpha", "Zircon"] {
+        db.save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: title.to_string(),
+                url: format!("https://example.test/diagram/{title}"),
+                design_id: String::new(),
+            },
+            "facetdiagrams.org",
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        titles_in_order(&db, SortOrderWire::Newest),
+        ["Zircon", "Alpha"]
+    );
+    assert_eq!(
+        titles_in_order(&db, SortOrderWire::Title),
+        ["Alpha", "Zircon"],
+        "the two orders differ on these designs, so `Newest` is not a title sort"
+    );
 }
 
 /// [`sort_order_from_wire`] maps all four [`SortOrderWire`] variants to the matching

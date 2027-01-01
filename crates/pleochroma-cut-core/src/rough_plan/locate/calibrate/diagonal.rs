@@ -15,10 +15,10 @@ use crate::rough_plan::locate::{
 /// Whether `point` (mesh frame) is seen through the glass from `view`: the straight line of
 /// sight to it meets the surface before the point does.
 pub(in super::super) fn seen_through(scene: &Scene<'_>, view: usize, point: DVec3) -> bool {
-    let Some(pose) = scene.rig.views.get(view) else {
+    let Some(pose) = scene.rig().views.get(view) else {
         return false;
     };
-    let Some(pixel) = pose.project(scene.alignment.to_rig(point)) else {
+    let Some(pixel) = pose.project(scene.alignment().to_rig(point)) else {
         return false;
     };
     let Some((origin, dir)) = scene.camera_ray(view, pixel) else {
@@ -27,7 +27,7 @@ pub(in super::super) fn seen_through(scene: &Scene<'_>, view: usize, point: DVec
     let along = (point - origin).dot(dir);
     let slack = 1e-6 * scene.mesh_scale();
     scene
-        .mesh
+        .mesh()
         .first_hit(origin, dir, 0.0)
         .is_some_and(|hit| hit.t < along - slack)
 }
@@ -124,12 +124,11 @@ pub(in super::super) fn check_diagonal(
     edge_mm: f64,
     lines: &[DiagonalLine],
 ) -> Result<DiagonalCheck, CalibrationError> {
-    rig.validate().map_err(CalibrationError::Rig)?;
     cube.check()?;
     let mesh = CubeSpec::mesh(edge_mm).map_err(CalibrationError::Mesh)?;
     let mut glass = rig.clone();
     glass.stone_n = cube.n_d;
-    let scene = Scene::new(&mesh, &glass, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &glass, Rigid::IDENTITY).map_err(CalibrationError::Rig)?;
     let corners = cube.diagonal_corners(edge_mm);
     let (plane_point, plane_normal) = (corners[0], cube.diagonal_normal());
     let mut edges = Vec::new();

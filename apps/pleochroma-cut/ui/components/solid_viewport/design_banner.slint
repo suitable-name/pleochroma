@@ -1,0 +1,128 @@
+import { Theme } from "../../theme.slint";
+import { CommandModel } from "../../models/commands.slint";
+import { EditorModel } from "../../models/editor.slint";
+import { KitButton, KitGlass, KitIcon, KitIconButton, KitIcons } from "../kit/kit.slint";
+
+// A banner about the editor's design: an icon, a message and the buttons "Select <tier>" (while
+// the message is about a tier), an Undo and a cross.
+//
+// Keep a single line when it fits. The usual wrapped layout puts the actions on the next row.
+// When the viewport is short, wrap beside the actions if that saves height.
+export component DesignBanner inherits KitGlass {
+    in property <length> room: 760px;
+    in property <length> height_budget: 10000px;
+    // What a screen reader calls the banner.
+    in property <string> name;
+    // The message.
+    in property <string> words;
+    // The color of the icon.
+    in property <color> ink;
+    // The tier row the message is about, or -1, and the name its "Select" button carries.
+    in property <int> tier: -1;
+    in property <string> tier_name;
+    in property <string> select_hint;
+    in property <string> undo_text;
+    in property <string> undo_hint;
+    in property <string> close_label;
+    in property <string> close_hint;
+    // The cross was pressed.
+    callback closed();
+    // In a scrolling slot, reveal the row when one of its buttons takes the keyboard.
+    callback actions_focused(length, length);
+
+    function reveal_actions() {
+        root.actions_focused(acts.absolute-position.y, acts.height);
+    }
+
+    property <length> msg_w: measure.preferred-width;
+    property <length> acts_w: acts.preferred-width;
+    property <length> inline_w: 38px + root.msg_w + 10px + root.acts_w + 6px;
+    property <bool> inline: root.inline_w <= root.room;
+    property <length> stacked_h: 8px + stacked_measure.preferred-height + 8px + 28px + 6px;
+    property <length> side_w: max(0px, root.room - 30px - 8px - root.acts_w - 6px);
+    property <length> side_h: max(28px, side_measure.preferred-height) + 4px;
+    property <bool> side: !root.inline && root.stacked_h > root.height_budget
+        && root.side_w >= 116px && root.side_h < root.stacked_h;
+
+    width: root.inline ? root.inline_w : root.room;
+    height: root.inline ? 44px : (root.side ? root.side_h : root.stacked_h);
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: root.name;
+    accessible-description: root.words;
+
+    measure := Text {
+        visible: false;
+        accessible-role: none;
+        text: root.words;
+        font-size: 12px;
+    }
+    stacked_measure := Text {
+        visible: false;
+        accessible-role: none;
+        text: root.words;
+        font-size: 12px;
+        width: max(0px, root.room - 38px - 12px);
+        wrap: TextWrap.word-wrap;
+    }
+    side_measure := Text {
+        visible: false;
+        accessible-role: none;
+        text: root.words;
+        font-size: 12px;
+        width: root.side_w;
+        wrap: TextWrap.word-wrap;
+    }
+
+    KitIcon {
+        x: root.side ? 8px : 12px;
+        y: root.side ? (root.height - 16px) / 2 : (root.inline ? 14px : 10px);
+        d: KitIcons.warn;
+        size: 16px;
+        ink: root.ink;
+    }
+    // The banner's description says the message.
+    msg := Text {
+        x: root.side ? 30px : 38px;
+        y: root.inline ? 0px : (root.side ? 2px : 8px);
+        width: root.inline ? root.msg_w : (root.side ? root.side_w : stacked_measure.width);
+        height: root.inline ? 44px : (root.side ? root.side_h - 4px : stacked_measure.preferred-height);
+        accessible-role: none;
+        text: root.words;
+        font-size: 12px;
+        color: Theme.text-primary;
+        vertical-alignment: root.inline || root.side ? center : top;
+        wrap: root.inline ? TextWrap.no-wrap : TextWrap.word-wrap;
+    }
+    acts := HorizontalLayout {
+        x: max(6px, root.width - 6px - root.acts_w);
+        y: root.inline || root.side ? (root.height - 28px) / 2 : root.height - 34px;
+        height: 28px;
+        spacing: 10px;
+        if root.tier >= 0: select := KitButton {
+            text: "Select " + root.tier_name;
+            h: 28px;
+            hint: root.select_hint;
+            changed held => { if self.held { root.reveal_actions(); } }
+            clicked => { EditorModel.pick_tier(root.tier); }
+        }
+        undo := KitButton {
+            text: root.undo_text;
+            kind: 1;
+            h: 28px;
+            enabled: CommandModel.can("edit.undo");
+            hint: root.undo_hint;
+            reason: CommandModel.why_not("edit.undo");
+            changed held => { if self.held { root.reveal_actions(); } }
+            clicked => { CommandModel.run("edit.undo"); }
+        }
+        hide := KitIconButton {
+            d: KitIcons.close;
+            label: root.close_label;
+            hint: root.close_hint;
+            size: 28px;
+            icon_size: 14px;
+            changed held => { if self.held { root.reveal_actions(); } }
+            clicked => { root.closed(); }
+        }
+    }
+}

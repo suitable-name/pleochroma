@@ -26,6 +26,7 @@ pub(super) fn solve2(a: [[Cplx; 2]; 2], b: [Cplx; 2]) -> [Cplx; 2] {
 ///
 /// Near the optic axis the two crystal modes coincide: the total transmitted power is
 /// meaningful, the split between `t_o` and `t_e` depends on the mode basis.
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub(super) fn solve2_two_rhs(
     a: [[Cplx; 2]; 2],
     b1: [Cplx; 2],
@@ -129,4 +130,26 @@ pub(super) fn solve4_two_rhs(
         }
     }
     (b1, b2)
+}
+
+#[cfg(test)]
+mod division_count_tests {
+    use super::{super::complex::division_count, *};
+
+    /// A boundary solve takes one complex division (one reciprocal of the determinant),
+    /// also for two right-hand sides, not one division per matrix element.
+    #[test]
+    fn a_two_by_two_boundary_solve_takes_one_complex_division() {
+        let c = |re: f32, im: f32| Cplx { re, im };
+        let a = [[c(3.0, 0.5), c(0.2, -0.1)], [c(-0.4, 0.3), c(2.5, -0.2)]];
+        let (b1, b2) = ([c(1.0, 0.0), c(0.5, 0.5)], [c(-0.3, 0.2), c(0.7, -0.9)]);
+
+        let before = division_count();
+        let _ = solve2(a, b1);
+        assert_eq!(division_count() - before, 1, "solve2");
+
+        let before = division_count();
+        let _ = solve2_two_rhs(a, b1, b2);
+        assert_eq!(division_count() - before, 1, "solve2_two_rhs");
+    }
 }

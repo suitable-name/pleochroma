@@ -2,11 +2,9 @@
 //! can be set from measured runs instead of by hand.
 //!
 //! Each anchor in the default suite compares one furnace mean with the analytic radiance
-//! at a tolerance of 1 to 3 percent, read from the anchor tests' own constants (the two
-//! anchors that live in `src` are copied, see [`anchors`]). The anchors in `tests/`
-//! average over the pixels whose primary ray enters the stone; the two in `src` average over
-//! every pixel of the furnace grid, and are measured the same way. Two things sit inside
-//! that tolerance. The first is
+//! at the tolerance of the anchor test's own constant, which this run derives. Every anchor
+//! averages over the pixels whose primary ray enters the stone (`furnace_stone_run`), and is
+//! measured the same way. Two things sit inside that tolerance. The first is
 //! the bounce cap: a path still inside the gem when the cap is reached is dropped with
 //! its energy, so a furnace traced at cap 12 or 16 reads low by a systematic fraction
 //! (about one to two percent here), while the same scene at [`HIGH_CAP`] reads the
@@ -19,20 +17,34 @@
 //! (their standard deviation) and the worst single run; then the truncation loss (the
 //! bias at the anchor's cap less the bias at the high cap), the cross-cap drift the
 //! existing drift check would see, and the tolerance the measurements justify at the
-//! anchor's own settings (`|bias| + 4 sigma`). It fails on three findings only: a bias
-//! at the high cap beyond four standard errors (a real energy error, not truncation),
+//! anchor's own settings (`|bias| + 4 sigma`). It fails on four findings only: a measured
+//! value that is not finite (or a negative noise), a bias
+//! at the high cap beyond four standard errors, at every sample count measured at that cap
+//! (a real energy error, not truncation),
 //! noise that does not fall with the square root of the sample count (the extrapolation
-//! would be invalid), or a justified tolerance above the one the anchor's test uses.
+//! would be invalid), or a tolerance of the anchor's test outside `[floor, 3 x floor]` of the
+//! justified one (eight anchors, one per furnace test).
 //!
 //! The seed salts differ above the sample-index bits: the fixture combines the salt and
 //! the sample index by exclusive-or, so salts that differed only in their low bits would
 //! permute the samples' seeds instead of changing them, and every run would be the same.
 //!
+//! The concave anchor's gate is on the mean with the dropped exit-split energy added back,
+//! which needs the counter that exists only when `debug_assertions` are on; a release run
+//! without them skips that anchor and says so. The release run that measures it
+//! therefore turns the assertions on with `RUSTFLAGS='-C debug-assertions=on'` (the counter
+//! is compiled in, the optimiser still runs) and uses its own `CARGO_TARGET_DIR`, because
+//! changed rustflags would otherwise rebuild the normal release target directory and rebuild it
+//! again on the next ordinary run.
+//!
 //! Ignored by default (minutes in release, hours unoptimised). Run it with
 //!
 //! ```text
-//! cargo test -p pleochroma --release --test raytracer_tests -- furnace_noise_floor --ignored --nocapture
+//! CARGO_TARGET_DIR=target/noise-floor RUSTFLAGS='-C debug-assertions=on' cargo test -p pleochroma --release --test raytracer_tests -- furnace_noise_floor --ignored --nocapture
 //! ```
+
+mod verdict;
+mod verdict_tests;
 
 use std::thread;
 
@@ -43,8 +55,9 @@ use pleochroma::{
         fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            EnvironmentSource, FacetFinish, Ray, intersect_polyhedron, intersect_stone,
-            trace_spectral_ray, trace_spectral_ray_geom, trace_spectral_ray_with_finish,
+            EnvironmentSource, FacetFinish, Ray, TraceRay, intersect_polyhedron, intersect_stone,
+            refraction::exit_split_truncated_energy_take, trace_spectral_ray,
+            trace_spectral_ray_geom, trace_spectral_ray_with_finish,
         },
     },
     renderer::env_map::EnvironmentMap,
@@ -52,7 +65,7 @@ use pleochroma::{
 
 use crate::{
     fixtures::{
-        bruted_girdle_finishes, concave_groove_tools, furnace_mean_xyz, furnace_stone_run,
+        FurnaceHero, bruted_girdle_finishes, concave_groove_tools, furnace_stone_run_with_hero,
         uniform_furnace_target,
     },
     material_equivalence_finish::{
@@ -61,10 +74,20 @@ use crate::{
     white_furnace_energy_conservation::{
         BIREFRINGENT_ANALYTIC_TOLERANCE, BIREFRINGENT_CAP, BIREFRINGENT_CROSS_CAP_TOLERANCE,
         BIREFRINGENT_SAMPLES_PER_PIXEL, CONCAVE_CAP, CONCAVE_SAMPLES_PER_PIXEL, CONCAVE_TOLERANCE,
-        FROSTED_BIREFRINGENT_CAP, FROSTED_BIREFRINGENT_SAMPLES_PER_PIXEL,
-        FROSTED_BIREFRINGENT_TOLERANCE,
+        CONCAVE_TRUNCATED_CEILING, FROSTED_BIREFRINGENT_CAP,
+        FROSTED_BIREFRINGENT_SAMPLES_PER_PIXEL, FROSTED_BIREFRINGENT_TOLERANCE,
+        FURNACE_ANCHOR_TESTS, POLISHED_ISOTROPIC_CAP, POLISHED_ISOTROPIC_SAMPLES_PER_PIXEL,
+        POLISHED_ISOTROPIC_TOLERANCE, add_back_truncated_energy, polished_isotropic_material,
+    },
+    white_furnace_stone_anchors::{
+        DISPERSIVE_LOSSLESS_SCATTERING_TOLERANCE, DISPERSIVE_SCATTERING_HERO,
+        DISPERSIVE_SCATTERING_SAMPLES_PER_PIXEL, EDGE_ROUNDING_TOLERANCE,
+        LOSSLESS_SCATTERING_TOLERANCE, STONE_ANCHOR_CAP, STONE_ANCHOR_SAMPLES_PER_PIXEL,
+        dispersive_scattering_material, edge_rounding_material, lossless_scattering_material,
     },
 };
+
+use self::verdict::{Level, check, justified_tolerance, round_up, summarise};
 
 /// Radiance of the uniform environment, as in every anchor.
 const L0: f32 = 2.5;
@@ -83,37 +106,21 @@ struct Anchor {
     /// Short name for the report.
     name: &'static str,
     /// The default-suite test whose tolerance this measures.
-    test: &'static str,
+    test_name: &'static str,
     /// That test's tolerance on the relative error.
     tolerance: f32,
     /// That test's samples per pixel.
     spp: u32,
+    /// That test's hero draw.
+    hero: FurnaceHero,
     /// That test's bounce cap.
     max_bounces: u32,
     /// The material.
     material: GemMaterial,
     /// Per-facet finishes, `None` for all polished.
     finishes: Option<Vec<FacetFinish>>,
-    /// Whether the mean is over the stone pixels only, as the anchors in `tests/` take it,
-    /// or over every furnace pixel, as the two anchors in `src` take it.
-    stone_only: bool,
     /// Whether the stone carries the table groove of the concave anchor.
     concave: bool,
-}
-
-/// Bias, noise and worst run of the relative error at one cap and sample count.
-#[derive(Clone, Copy)]
-struct Level {
-    /// Bounce cap of every run at this level.
-    max_bounces: u32,
-    /// Samples per pixel of every run at this level.
-    spp: u32,
-    /// Mean signed relative error over the seeds, per XYZ component.
-    bias: [f32; 3],
-    /// Sample standard deviation of the signed relative error, per component.
-    noise: [f32; 3],
-    /// Largest absolute relative error of any single run, per component.
-    worst: [f32; 3],
 }
 
 /// A colorless, non-dispersive custom material with birefringence `delta`.
@@ -123,51 +130,50 @@ fn probe(name: &'static str, delta: f32) -> GemMaterial {
 
 /// The anchors, with the caps, sample counts and tolerances their tests use.
 ///
-/// The first four read their numbers from the anchor tests' constants. The two `src` anchors
-/// (`intersect::tests` and `scattering::tests`) cannot be imported, so their numbers are
-/// copied: tolerance 0.02 and 0.03, 96 samples per pixel, cap 16.
+/// Every number is read from the anchor tests' constants and material builders (the
+/// edge-rounding and lossless-scattering anchors live in `tests/` too, so nothing is copied).
 fn anchors(plane_count: usize) -> Vec<Anchor> {
     let frosted = || Some(bruted_girdle_finishes(plane_count));
     vec![
         Anchor {
             name: "birefringent",
-            test: "birefringent_white_furnace_energy_conservation_holds",
+            test_name: "birefringent_white_furnace_energy_conservation_holds",
             tolerance: BIREFRINGENT_ANALYTIC_TOLERANCE,
             spp: BIREFRINGENT_SAMPLES_PER_PIXEL,
+            hero: FurnaceHero::Hashed,
             max_bounces: BIREFRINGENT_CAP,
             material: probe("birefringent furnace probe", 0.03),
             finishes: None,
-            stone_only: true,
             concave: false,
         },
         Anchor {
             name: "frosted girdle, birefringent",
-            test: "frosted_girdle_birefringent_white_furnace_energy_conservation_holds",
+            test_name: "frosted_girdle_birefringent_white_furnace_energy_conservation_holds",
             tolerance: FROSTED_BIREFRINGENT_TOLERANCE,
             spp: FROSTED_BIREFRINGENT_SAMPLES_PER_PIXEL,
+            hero: FurnaceHero::Hashed,
             max_bounces: FROSTED_BIREFRINGENT_CAP,
             material: probe("frosted birefringent furnace probe", 0.03),
             finishes: frosted(),
-            stone_only: true,
             concave: false,
         },
         Anchor {
             name: "frosted girdle, isotropic",
-            test: "frosted_girdle_white_furnace_energy_conservation_still_holds",
+            test_name: "frosted_girdle_white_furnace_energy_conservation_still_holds",
             tolerance: FROSTED_ISOTROPIC_TOLERANCE,
             spp: FROSTED_ISOTROPIC_SAMPLES_PER_PIXEL,
+            hero: FurnaceHero::Hashed,
             max_bounces: FROSTED_ISOTROPIC_CAP,
             material: probe("frosted furnace probe", 0.0),
             finishes: frosted(),
-            stone_only: true,
             concave: false,
         },
         Anchor {
             name: "concave groove",
-            test: "concave_fixture_white_furnace_energy_conservation_holds (after the dropped \
-                   exit-split energy is added back)",
+            test_name: "concave_fixture_white_furnace_energy_conservation_holds",
             tolerance: CONCAVE_TOLERANCE,
             spp: CONCAVE_SAMPLES_PER_PIXEL,
+            hero: FurnaceHero::Hashed,
             max_bounces: CONCAVE_CAP,
             material: GemMaterial::new_custom(
                 "Concave furnace probe",
@@ -177,36 +183,58 @@ fn anchors(plane_count: usize) -> Vec<Anchor> {
                 [0.0, 0.0, 0.0],
             ),
             finishes: None,
-            stone_only: true,
             concave: true,
         },
         Anchor {
             name: "edge rounding",
-            test: "intersect::tests::edge_rounding_white_furnace_energy_conservation_holds",
-            tolerance: 0.02,
-            spp: 96,
-            max_bounces: 16,
-            material: probe("edge rounding furnace probe", 0.0).with_edge_rounding(0.03),
+            test_name: "edge_rounding_white_furnace_energy_conservation_holds",
+            tolerance: EDGE_ROUNDING_TOLERANCE,
+            spp: STONE_ANCHOR_SAMPLES_PER_PIXEL,
+            max_bounces: STONE_ANCHOR_CAP,
+            hero: FurnaceHero::Hashed,
+            material: edge_rounding_material(),
             finishes: None,
-            stone_only: false,
             concave: false,
         },
         Anchor {
             name: "lossless scattering",
-            test: "scattering::tests::lossless_scattering_white_furnace_energy_conservation_holds",
-            tolerance: 0.03,
-            spp: 96,
-            max_bounces: 16,
-            material: probe("scattering furnace probe", 0.0).with_scattering(1.2, 0.4),
+            test_name: "lossless_scattering_white_furnace_energy_conservation_holds",
+            tolerance: LOSSLESS_SCATTERING_TOLERANCE,
+            spp: STONE_ANCHOR_SAMPLES_PER_PIXEL,
+            max_bounces: STONE_ANCHOR_CAP,
+            hero: FurnaceHero::Hashed,
+            material: lossless_scattering_material(),
             finishes: None,
-            stone_only: false,
+            concave: false,
+        },
+        Anchor {
+            name: "polished isotropic",
+            test_name: "polished_isotropic_white_furnace_energy_conservation_holds",
+            tolerance: POLISHED_ISOTROPIC_TOLERANCE,
+            spp: POLISHED_ISOTROPIC_SAMPLES_PER_PIXEL,
+            hero: FurnaceHero::Hashed,
+            max_bounces: POLISHED_ISOTROPIC_CAP,
+            material: polished_isotropic_material(),
+            finishes: None,
+            concave: false,
+        },
+        Anchor {
+            name: "dispersive scattering",
+            test_name: "dispersive_lossless_scattering_white_furnace_energy_conservation_holds",
+            tolerance: DISPERSIVE_LOSSLESS_SCATTERING_TOLERANCE,
+            spp: DISPERSIVE_SCATTERING_SAMPLES_PER_PIXEL,
+            hero: DISPERSIVE_SCATTERING_HERO,
+            max_bounces: STONE_ANCHOR_CAP,
+            material: dispersive_scattering_material(),
+            finishes: None,
             concave: false,
         },
     ]
 }
 
 /// Mean XYZ of one furnace run of `anchor` at `max_bounces` with `spp` samples per pixel
-/// and the seed `salt`.
+/// and the seed `salt`. Over stone pixels only (`furnace_stone_run`). The second value
+/// is the truncated share the concave anchor added back (zero for the others).
 fn furnace_mean(
     anchor: &Anchor,
     planes: &[GpuFacetPlane],
@@ -214,73 +242,86 @@ fn furnace_mean(
     max_bounces: u32,
     spp: u32,
     salt: u32,
-) -> Vec3 {
+) -> (Vec3, f64) {
     if anchor.concave {
         let tools = concave_groove_tools();
         let geom = StoneGeometry {
             planes,
             tools: &tools,
         };
-        return furnace_stone_run(
+        // The counter is per thread and this run stays on one, so reset it first.
+        let _ = exit_split_truncated_energy_take();
+        let run = furnace_stone_run_with_hero(
             spp,
             salt,
+            anchor.hero,
             |ray| intersect_stone(ray, geom).map(|hit| hit.facet_idx),
             |ray, seed, hero| {
                 trace_spectral_ray_geom(
-                    ray,
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces,
+                        environment: EnvironmentSource::hdr(env),
+                        rng_seed: seed,
+                        hero_rand: hero,
+                    },
                     geom,
                     &anchor.material,
                     Fluorescence::none(),
-                    max_bounces,
-                    EnvironmentSource::hdr(env),
-                    seed,
-                    hero,
                     None,
                 )
             },
-        )
-        .mean;
+        );
+        // The anchor's gate is on the mean with the dropped exit-split energy added back.
+        return add_back_truncated_energy(
+            run.mean,
+            uniform_furnace_target(L0),
+            run.samples,
+            exit_split_truncated_energy_take(),
+        );
     }
     let trace = |ray: Ray, seed: u32, hero: f32| {
         anchor.finishes.as_deref().map_or_else(
             || {
                 trace_spectral_ray(
-                    ray,
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces,
+                        environment: EnvironmentSource::hdr(env),
+                        rng_seed: seed,
+                        hero_rand: hero,
+                    },
                     planes,
                     &anchor.material,
-                    max_bounces,
-                    EnvironmentSource::hdr(env),
-                    seed,
-                    hero,
                     None,
                 )
             },
             |finishes| {
                 trace_spectral_ray_with_finish(
-                    ray,
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces,
+                        environment: EnvironmentSource::hdr(env),
+                        rng_seed: seed,
+                        hero_rand: hero,
+                    },
                     planes,
                     finishes,
                     &anchor.material,
-                    max_bounces,
-                    EnvironmentSource::hdr(env),
-                    seed,
-                    hero,
                     None,
                 )
             },
         )
     };
-    if anchor.stone_only {
-        furnace_stone_run(
-            spp,
-            salt,
-            |ray| intersect_polyhedron(ray, planes).map(|hit| hit.facet_idx),
-            trace,
-        )
-        .mean
-    } else {
-        furnace_mean_xyz(spp, salt, trace).0
-    }
+    let mean = furnace_stone_run_with_hero(
+        spp,
+        salt,
+        anchor.hero,
+        |ray| intersect_polyhedron(ray, planes).map(|hit| hit.facet_idx),
+        trace,
+    )
+    .mean;
+    (mean, 0.0)
 }
 
 /// Signed relative error of each component of `mean` against `target`.
@@ -304,40 +345,21 @@ fn measure(
     max_bounces: u32,
     spp: u32,
 ) -> Level {
-    let errors: [[f32; 3]; SEEDS] = thread::scope(|scope| {
+    let runs: [([f32; 3], f64); SEEDS] = thread::scope(|scope| {
         let runs: [_; SEEDS] = std::array::from_fn(|seed| {
             // Above the sample-index bits, see the module doc.
             let salt =
                 0x4E46_0000 ^ ((u32::try_from(seed).expect("a seed index fits in u32") + 1) << 16);
             scope.spawn(move || {
-                relative_error(
-                    furnace_mean(anchor, planes, env, max_bounces, spp, salt),
-                    target,
-                )
+                let (mean, truncated) = furnace_mean(anchor, planes, env, max_bounces, spp, salt);
+                (relative_error(mean, target), truncated)
             })
         });
         runs.map(|run| run.join().expect("a furnace run finishes"))
     });
-    let n = SEEDS as f32;
-    let mut level = Level {
-        max_bounces,
-        spp,
-        bias: [0.0; 3],
-        noise: [0.0; 3],
-        worst: [0.0; 3],
-    };
-    for c in 0..3 {
-        let mean = errors.iter().map(|e| e[c]).sum::<f32>() / n;
-        let variance = errors
-            .iter()
-            .map(|e| e[c] - mean)
-            .fold(0.0f32, |acc, d| d.mul_add(d, acc))
-            / (n - 1.0);
-        level.bias[c] = mean;
-        level.noise[c] = variance.sqrt();
-        level.worst[c] = errors.iter().map(|e| e[c].abs()).fold(0.0, f32::max);
-    }
-    level
+    let errors: [[f32; 3]; SEEDS] = std::array::from_fn(|seed| runs[seed].0);
+    let truncated = runs.iter().map(|run| run.1).sum::<f64>() / SEEDS as f64;
+    summarise(&errors, truncated, max_bounces, spp)
 }
 
 /// The report line of one level.
@@ -349,21 +371,6 @@ fn describe(level: &Level) -> String {
         "cap {:>3} spp {:>5}: bias ({bx:+.4}, {by:+.4}, {bz:+.4})  noise ({nx:.4}, {ny:.4}, \
          {nz:.4})  worst ({wx:.4}, {wy:.4}, {wz:.4})",
         level.max_bounces, level.spp
-    )
-}
-
-/// `value` rounded up to the next 0.005.
-fn round_up(value: f32) -> f32 {
-    (value / 0.005).ceil() * 0.005
-}
-
-/// The tolerance the measurements at the anchor's own settings justify: the largest
-/// `|bias| + SIGMA * noise` over the components, rounded up to the next 0.005.
-fn justified_tolerance(own: &Level) -> f32 {
-    round_up(
-        (0..3)
-            .map(|c| SIGMA.mul_add(own.noise[c], own.bias[c].abs()))
-            .fold(0.0, f32::max),
     )
 }
 
@@ -382,46 +389,17 @@ fn justified_drift(own: &Level, high: &Level) -> f32 {
     )
 }
 
-/// Records what the levels of `anchor` say against its test: an energy error at the
-/// high cap beyond the noise, noise that does not fall with the square root of the
-/// sample count, or a tolerance below what the measurements need.
-fn check(anchor: &Anchor, levels: &[Level], high: &Level, findings: &mut Vec<String>) {
-    let own = &levels[0];
-    let deepest = levels.last().expect("a level");
-    for c in 0..3 {
-        let standard_error = high.noise[c] / (SEEDS as f32).sqrt();
-        if high.bias[c].abs() > SIGMA * standard_error {
-            findings.push(format!(
-                "{}: component {c} bias {:+.4} at cap {HIGH_CAP} exceeds {SIGMA} standard errors \
-                 ({standard_error:.4}): an energy error beyond the truncation loss",
-                anchor.name, high.bias[c]
-            ));
-        }
-        // Sixteen times the samples should divide the noise by four; the ratio of two
-        // estimated standard deviations scatters by about a quarter of itself, so the
-        // window is wide, and a broken law would still show as a ratio near one.
-        let ratio = own.noise[c] / deepest.noise[c].max(1e-9);
-        if !(1.5..=10.0).contains(&ratio) {
-            findings.push(format!(
-                "{}: component {c} noise ratio {ratio:.2} between {} and {} spp is not near the \
-                 expected 4",
-                anchor.name, own.spp, deepest.spp
-            ));
-        }
-    }
-    let justified = justified_tolerance(own);
-    if justified > anchor.tolerance {
-        findings.push(format!(
-            "{}: the measurements need {justified:.3}, above the tolerance {:.3} its test uses",
-            anchor.name, anchor.tolerance
-        ));
-    }
+/// The truncation loss of one component: the bias at the anchor's own cap less the bias at the
+/// high cap. It is negative when the own cap reads low, which is what a dropped path does.
+fn truncation_loss(own: f64, high: f64) -> f64 {
+    own - high
 }
 
 /// Prints the summary lines of one anchor: truncation loss, cross-cap drift and the
 /// justified tolerance.
 fn report(anchor: &Anchor, own: &Level, high: &Level) {
-    let [tx, ty, tz] = [0, 1, 2].map(|c| own.bias[c] - high.bias[c]);
+    let [tx, ty, tz] =
+        [0, 1, 2].map(|c| truncation_loss(f64::from(own.bias[c]), f64::from(high.bias[c])));
     println!(
         "    truncation loss at cap {}: ({tx:+.4}, {ty:+.4}, {tz:+.4})",
         anchor.max_bounces
@@ -436,8 +414,16 @@ fn report(anchor: &Anchor, own: &Level, high: &Level) {
         anchor.tolerance,
         justified_tolerance(own)
     );
+    if anchor.concave {
+        println!(
+            "    truncated fraction {:.6e} (mean over the seeds), ceiling {CONCAVE_TRUNCATED_CEILING:.6e}",
+            own.truncated
+        );
+    }
 }
 
+/// The measurement of every furnace anchor: eight anchors, each tolerance
+/// within `[floor, 3 x floor]` of the one its measurements justify.
 #[test]
 #[ignore = "a measurement over millions of samples: run it in release with --ignored \
             --nocapture, see the module doc"]
@@ -447,9 +433,20 @@ fn furnace_noise_floor_and_the_tolerances_it_justifies() {
     let target = uniform_furnace_target(L0);
     let mut findings = Vec::new();
     for anchor in anchors(planes.len()) {
+        if anchor.concave && !cfg!(debug_assertions) {
+            // The dropped-energy counter exists only with debug assertions, so a release mean
+            // would carry the uncorrected truncation, a different quantity than the gate.
+            pleochroma_vault::test_designs::report_skip(&format!(
+                "furnace_noise_floor [{}]: its gate needs the exit-split counter, which exists only with \
+                 debug assertions. Run the release build with RUSTFLAGS='-C debug-assertions=on' \
+                 and its own CARGO_TARGET_DIR (see the module doc)",
+                anchor.name
+            ));
+            continue;
+        }
         println!(
             "[{}] pins `{}` at tolerance {:.3} with cap {} and {} spp",
-            anchor.name, anchor.test, anchor.tolerance, anchor.max_bounces, anchor.spp
+            anchor.name, anchor.test_name, anchor.tolerance, anchor.max_bounces, anchor.spp
         );
         let levels: Vec<Level> = LADDER
             .iter()
@@ -474,48 +471,120 @@ fn furnace_noise_floor_and_the_tolerances_it_justifies() {
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
 
-/// The text of the test `name` in `source`: from its `fn` line to the next `#[test]` (or the end).
-fn test_text<'a>(source: &'a str, name: &str) -> &'a str {
-    let start = source
-        .find(&format!("fn {name}("))
-        .unwrap_or_else(|| panic!("`{name}` is not in the source"));
-    let rest = &source[start..];
-    let end = rest.find("#[test]").unwrap_or(rest.len());
-    &rest[..end]
+/// The names of the furnace tests of `source`: a `#[test]` function whose name holds
+/// `white_furnace_energy_conservation` and ends in `holds`.
+fn furnace_test_names(source: &str) -> Vec<String> {
+    let mut after_test = false;
+    let mut names = Vec::new();
+    for line in source.lines().map(str::trim) {
+        if line == "#[test]" {
+            after_test = true;
+        } else if let Some(rest) = line.strip_prefix("fn ") {
+            let name = rest.split('(').next().unwrap_or_default();
+            if after_test
+                && name.contains("white_furnace_energy_conservation")
+                && name.ends_with("holds")
+            {
+                names.push(name.to_string());
+            }
+            after_test = false;
+        } else if line.starts_with('}') {
+            after_test = false;
+        }
+    }
+    names
 }
 
-/// The two anchors that live in `src` cannot be imported (an integration test sees no
-/// `#[cfg(test)]` items), so `anchors` copies their tolerance and samples per pixel. This reads
-/// their sources and pins the copies.
+/// Every furnace test of the two furnace files has exactly one anchor in
+/// `anchors()` and one row of `FURNACE_ANCHOR_TESTS`, and the anchor's tolerance is the row's
+/// constant (bit for bit), so a furnace test added without an anchor, or an anchor with a
+/// copied tolerance, turns this red.
 #[test]
-fn the_copied_src_anchor_numbers_match_their_sources() {
-    let anchors = anchors(StandardGemCuts::standard_round_brilliant().len());
-    for (anchor_name, source, test) in [
-        (
-            "edge rounding",
-            include_str!("../../src/optics/raytracer/intersect.rs"),
-            "edge_rounding_white_furnace_energy_conservation_holds",
-        ),
-        (
-            "lossless scattering",
-            include_str!("../../src/optics/raytracer/scattering/tests.rs"),
-            "lossless_scattering_white_furnace_energy_conservation_holds",
-        ),
-    ] {
+fn every_furnace_test_has_a_noise_floor_anchor_with_its_own_tolerance() {
+    let mut found: Vec<String> = [
+        include_str!("white_furnace_energy_conservation.rs"),
+        include_str!("white_furnace_stone_anchors.rs"),
+        include_str!("material_equivalence_finish.rs"),
+    ]
+    .into_iter()
+    .flat_map(furnace_test_names)
+    .collect();
+    found.sort();
+    let mut listed: Vec<String> = FURNACE_ANCHOR_TESTS
+        .iter()
+        .map(|(name, _)| (*name).to_string())
+        .collect();
+    listed.sort();
+    assert!(found.len() >= 8, "only {} furnace tests found", found.len());
+    assert_eq!(
+        found, listed,
+        "the furnace tests and FURNACE_ANCHOR_TESTS differ"
+    );
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let anchors = anchors(planes.len());
+    assert_eq!(
+        anchors.len(),
+        FURNACE_ANCHOR_TESTS.len(),
+        "one anchor per row"
+    );
+    for (name, tolerance) in FURNACE_ANCHOR_TESTS {
         let anchor = anchors
             .iter()
-            .find(|anchor| anchor.name == anchor_name)
-            .unwrap_or_else(|| panic!("no `{anchor_name}` anchor"));
-        let text = test_text(source, test);
-        let tolerance = format!("const TOLERANCE: f32 = {:?};", anchor.tolerance);
-        let samples = format!("const SAMPLES_PER_PIXEL: u32 = {};", anchor.spp);
-        assert!(
-            text.contains(&tolerance),
-            "`{test}` no longer has `{tolerance}`: update the `{anchor_name}` anchor copy"
-        );
-        assert!(
-            text.contains(&samples),
-            "`{test}` no longer has `{samples}`: update the `{anchor_name}` anchor copy"
+            .find(|anchor| anchor.test_name == name)
+            .unwrap_or_else(|| panic!("`{name}` has no anchor"));
+        assert_eq!(
+            anchor.tolerance.to_bits(),
+            tolerance.to_bits(),
+            "`{name}`: the anchor's tolerance is not the test's constant"
         );
     }
+}
+
+/// The truncation loss is the bias at the anchor's cap less the bias at the high
+/// cap, negative when the own cap reads low and positive when it reads high.
+#[test]
+fn truncation_loss_is_the_gap_between_the_caps() {
+    assert!(
+        (truncation_loss(-0.012, 0.0) + 0.012).abs() < 1e-12,
+        "a low own cap is a negative loss"
+    );
+    assert!(
+        (truncation_loss(-0.012, -0.002) + 0.010).abs() < 1e-12,
+        "the loss is measured from the high cap's bias, not from zero"
+    );
+    assert!(
+        (truncation_loss(0.003, -0.001) - 0.004).abs() < 1e-12,
+        "a high own cap is positive"
+    );
+    assert!(
+        truncation_loss(0.007, 0.007).abs() < 1e-12,
+        "equal caps lose nothing"
+    );
+}
+
+/// The module doc names the way to measure the concave anchor (the release run with
+/// `debug-assertions=on`, since the exit-split counter exists only with debug assertions), and
+/// the skip message says the same.
+#[test]
+fn the_module_doc_names_the_debug_assertions_run() {
+    let source = include_str!("furnace_noise_floor.rs");
+    let doc: String = source
+        .lines()
+        .take_while(|line| line.starts_with("//!"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        doc.contains("RUSTFLAGS='-C debug-assertions=on'") && doc.contains("CARGO_TARGET_DIR"),
+        "the module doc must give the release run with debug assertions and its own target dir"
+    );
+    let skip = source
+        .lines()
+        .skip_while(|line| !line.contains("its gate needs the exit-split"))
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        skip.contains("debug-assertions=on"),
+        "the skip message must name the debug-assertions run"
+    );
 }

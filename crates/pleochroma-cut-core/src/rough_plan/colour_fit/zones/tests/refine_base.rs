@@ -34,6 +34,9 @@ fn serial_of(evaluation: &Evaluation) -> usize {
     starts.entries[0].1.len() - 1
 }
 
+/// Every evaluation of a refinement after the first is handed the evaluation it is a trial
+/// of, with the solution of its fit, so the inner fit starts warm (`warm_fits` counts them)
+/// instead of repeating the whole multi-start; the base moves only when a step is accepted.
 #[test]
 fn the_closure_gets_no_base_first_and_the_current_base_for_every_trial() {
     let mut seen: Vec<Option<usize>> = Vec::new();

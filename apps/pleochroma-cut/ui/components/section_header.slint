@@ -1,4 +1,5 @@
 import { Theme } from "../theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // Collapsible-section header: a 24px row with a chevron, an uppercase title and an optional
 // right-side slot (`@children`) for controls that stay reachable while the section is collapsed
@@ -13,6 +14,10 @@ import { Theme } from "../theme.slint";
 // The header is a button for the keyboard and a screen reader: Tab reaches it, Space or Enter
 // toggles it, a visible ring shows the focus, and it says whether the section is expanded.
 // The controls in the right-side slot are separate stops of their own.
+//
+// The role, the name and the expanded state sit on `head`, which contains the focus scope of
+// `KitPress`: a screen reader reports the nearest element with a role at or above the focused one.
+// The slot lies outside `head`, so its controls are not inside a button.
 export component SectionHeader inherits Rectangle {
     in property <string> title;
     in property <bool> collapsed: false;
@@ -22,31 +27,25 @@ export component SectionHeader inherits Rectangle {
     callback toggled();
 
     height: 24px;
-    background: touch.has-hover ? Theme.bg-card-hover : transparent;
+    background: press.has_hover ? Theme.bg-card-hover : transparent;
     border-radius: Theme.radius-sm;
-    border-width: header_focus.has-focus ? 2px : 0px;
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
 
-    header_focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.toggled();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    touch := TouchArea {
+    head := Rectangle {
+        width: 100%;
+        height: 100%;
         accessible-role: AccessibleRole.button;
         accessible-label: root.title;
-        accessible-description: root.hint;
+        accessible-description: press.said;
         accessible-expandable: true;
         accessible-expanded: !root.collapsed;
         accessible-action-default => { root.toggled(); }
-        clicked => { root.toggled(); }
 
-        Tooltip { text: @markdown("\{root.hint}"); }
+        press := KitPress {
+            hint: root.hint;
+            pressed => { root.toggled(); }
+        }
     }
 
     HorizontalLayout {
@@ -76,6 +75,7 @@ export component SectionHeader inherits Rectangle {
 
         Text {
             text: root.title;
+            accessible-role: none;
             font-size: 10px;
             font-weight: 700;
             letter-spacing: 0.5px;

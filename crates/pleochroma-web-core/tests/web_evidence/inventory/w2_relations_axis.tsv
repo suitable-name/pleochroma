@@ -1,0 +1,56 @@
+8e60d23ab3641c46	W2.relations	WEB-80	pick-mode-shared	required	Arming, corner choice, leaving, hints and the corner cache are the shared pick mode
+8e60d23ab3641c46	W2.relations	WEB-80	meet-row-words	required	The Meet Point row says what the desktop row said
+8e60d23ab3641c46	W2.relations	WEB-80	stored-pick-keeps-ring	required	The desktop keeps the resting ring of a stored pick
+a953ec70f52cc729	W2.relations	WEB-81	pick-mode-on-solid	required	The Solid view has corner rings, the Pick Meet pill and its keys as the desktop
+8ae9e65cbc648862	W2.relations	WEB-82	meet-row-mirrors	required	The Tier tab has the Meet Point row with the desktop properties and words
+2c3824a8733255c0	W2.relations	WEB-83	pick-corner-lesson	required	The Pick the Corner lesson is offered and its goals read the design
+2c3824a8733255c0	W2.relations	WEB-83	pick-corner-recipes	required	Do It For Me does the lesson's picks and its targets are drawn
+89fe5d918be4708d	W2.relations	WEB-84	ladder-and-relation-texts	required	Ladder and Remove Relation toasts have one source
+89fe5d918be4708d	W2.relations	WEB-84	driven-row-says-relation	required	A driven row seeds its relation into the Tier form and says so
+097359da92c1c8cf	W2.relations	WEB-85	keep-linked-and-remove	required	Keep Linked and Remove Relation work in the browser with the desktop words
+0128aac0758b2063	W2.relations	WEB-86	relation-lessons-offered	required	The Keep Linked and Tier Relations lessons are offered and quote the angle cell
+0128aac0758b2063	W2.relations	WEB-86	step-ladder-as-written	required	Generate Steps runs as the desktop writes it
+0128aac0758b2063	W2.relations	WEB-86	relation-goals-and-recipes	required	Their goals read the design and Do It For Me links and unlinks
+3a1997838075bcc0	W2.axis	WEB-100	crystal-axis-logic-shared	required	One Crystal Axis logic serves desktop, Android and browser
+3a1997838075bcc0	W2.axis	WEB-100	axis-texts-one-home	required	The crystal axis texts have one home
+3a1997838075bcc0	W2.axis	WEB-100	set-for-stone-starts-from-material-axis	required	Set for This Stone starts from the material's own axis and an isotropic material has none
+3a1997838075bcc0	W2.axis	WEB-100	geometry-preset-keeps-second-axis	required	A geometry preset leaves the Second Axis alone
+3a1997838075bcc0	W2.axis	WEB-100	along-width-needs-solved-width	required	Along the Width waits for the width of the solved stone
+3a1997838075bcc0	W2.axis	WEB-100	isotropic-refuses-axis-edits	required	An isotropic material refuses every axis edit with the shared sentence
+3a1997838075bcc0	W2.axis	WEB-100	second-axis-note	required	The Second Axis note shows only while the axis is set without a Second Axis
+3a1997838075bcc0	W2.axis	WEB-100	axis-edits-keep-render-physics	required	An axis edit leaves every other render effect untouched
+3a1997838075bcc0	W2.axis	WEB-100	android-uses-the-editor-rules	required	The Android preset rows apply the editor's rules and refusals
+71e9d54b8ef769d4	W2.axis	WEB-101	inclusions-logic-shared	required	One Inclusions logic with its notes in one home
+71e9d54b8ef769d4	W2.axis	WEB-101	preset-waits-for-second-axis	required	A preset that needs a Second Axis is blocked until the axis is set with one and changes nothing
+71e9d54b8ef769d4	W2.axis	WEB-101	preset-switch-keeps-values	required	A preset switch keeps the controls and None clears the inclusions
+71e9d54b8ef769d4	W2.axis	WEB-101	silk-turns-with-axis	required	The silk directions follow the crystal axis
+1bba3bff15893813	W2.axis	WEB-102	overlay-geometry-shared	required	Axis overlay geometry and handle drag are shared and the lock holds
+1bba3bff15893813	W2.axis	WEB-102	scene-camera-is-spec-camera	required	The overlay camera is the render's camera
+1bba3bff15893813	W2.axis	WEB-102	handle-press-no-jump	required	A press on either handle holds it without a jump in every view
+1bba3bff15893813	W2.axis	WEB-102	second-handle-turns-alone	required	The second handle turns only the Second Axis and a press beside both grabs nothing
+36cfda7a568bdafd	W2.axis	WEB-103	axis-card	required	The Crystal Axis card follows the design
+36cfda7a568bdafd	W2.axis	WEB-103	axis-card-raises-events	required	Each button of the card raises the desktop's lesson event
+36cfda7a568bdafd	W2.axis	WEB-103	axis-card-in-simple-mode	required	The card is not Advanced only
+36cfda7a568bdafd	W2.axis	WEB-103	axis-card-locks-and-names-unlinked	required	A locked step disables the card and an unlinked picture is named on it
+36cfda7a568bdafd	W2.axis	WEB-103	event-guard-follows-raiser	required	An event counts as raised where its function is called
+e9ae35ea92224429	W2.axis	WEB-104	clarity-card	required	The Clarity card offers the material's inclusion presets and shows the chosen one
+e9ae35ea92224429	W2.axis	WEB-104	silk-directions-view-aid	required	Show Silk Directions draws the silk lines and is not saved
+e9ae35ea92224429	W2.axis	WEB-104	clarity-slider-one-step	required	A Clarity slider gesture is one undo step bound to its design
+3164c7b2dc30b8db	W2.axis	WEB-105	axis-toggle-stored	required	The Crystal Axis toggle persists
+3164c7b2dc30b8db	W2.axis	WEB-105	axis-payload-default	required	An older payload loads the toggle's default
+3164c7b2dc30b8db	W2.axis	WEB-105	axis-set-shows-for-session	required	Setting the axis shows the line for the session without saving
+3164c7b2dc30b8db	W2.axis	WEB-105	axis-overlay-drawn	required	The axis lines follow the link over every tab
+3164c7b2dc30b8db	W2.axis	WEB-105	axis-figures-in-metrics	required	The metrics show Axis and Doubling for the traced material
+25cbf4acb2242304	W2.axis	WEB-106	axis-drag-one-undo	required	A handle drag is one undo step
+25cbf4acb2242304	W2.axis	WEB-106	axis-drag-events	required	The drag raises its events
+25cbf4acb2242304	W2.axis	WEB-106	axis-drag-escape	required	Escape puts the axis back to the start of the drag
+25cbf4acb2242304	W2.axis	WEB-106	axis-drag-lock-refuses	required	A locked step refuses the handle
+25cbf4acb2242304	W2.axis	WEB-106	axis-hover-hints	required	Hovering a handle lights it and shows its hint
+25cbf4acb2242304	W2.axis	WEB-106	axis-drag-holds-still	required	A pointer held still does not split the gesture
+25cbf4acb2242304	W2.axis	WEB-106	axis-drag-drops-queued-move	required	A queued move is dropped when the design changed under the drag
+b838674c7019c81a	W2.axis	WEB-107	shared-stone-steps	required	The Stone tab lessons share steps that name no desktop place
+f1145ebb30d7e543	W2.axis	WEB-108	sapphire-lesson	required	The sapphire orientation lesson is offered and follows the browser's edits
+f11bd9960cb35f67	W2.axis	WEB-109	tourmaline-lesson	required	The tourmaline lesson is offered and follows the browser's edits
+88b3447e8122d1bb	W2.axis	WEB-110	tanzanite-lesson	required	The tanzanite lesson is offered and quotes the note the card shows
+a5c377f2db182f14	W2.axis	WEB-111	set-axis-lesson	required	The set axis lesson is offered and its undo step follows the drag
+ca04765e75ad3f21	W2.axis	WEB-112	silk-lesson	required	The silk lesson is offered and follows the browser's edits

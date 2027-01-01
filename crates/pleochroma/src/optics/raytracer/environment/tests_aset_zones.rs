@@ -1,13 +1,8 @@
 //! Pins for `aset_zone_amplitudes`: the renderer's ASET radiance is built from it bit for bit,
 //! and its zone bounds and blends are the ones the Contrast view and the zone shares rely on.
 
-#![allow(
-    clippy::cast_precision_loss,
-    reason = "sweep indices are far below 2^24"
-)]
-
 use super::{
-    LightingPreset, aset_zone_amplitudes, d65_relative_spectral_power,
+    LightingPreset, ShadowTray, aset_zone_amplitudes, d65_relative_spectral_power,
     sample_studio_environment_with_rig_shadow_tray,
 };
 use crate::optics::studio_rig::StudioRig;
@@ -74,8 +69,11 @@ fn rendered(rig: &StudioRig, d: Vec3, lambda_nm: f32, exposure: f32, tray: f32) 
         exposure,
         rig,
         Vec3::ZERO,
-        super::DEFAULT_HEAD_SHADOW_COSINES,
-        tray,
+        ShadowTray {
+            shadow: super::DEFAULT_HEAD_SHADOW_COSINES,
+            tray,
+            sky_axis: Vec3::Y,
+        },
     )
 }
 

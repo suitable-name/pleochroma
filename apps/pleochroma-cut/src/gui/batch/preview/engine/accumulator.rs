@@ -20,8 +20,9 @@ pub(in crate::gui::batch::preview) enum RecordRevision {
     /// No item of the design reported the revision it resolved from.
     Unknown,
     /// Every reporting item resolved the record at this `updated_at` (`None` being a
-    /// row that was never stamped).
-    Stamp(Option<i64>),
+    /// row that was never stamped), with these stored render inputs
+    /// (`frosting_scan::render_inputs_digest_with`).
+    Stamp(Option<i64>, u64),
     /// Two items resolved the record at different revisions.
     Conflicting,
 }
@@ -32,7 +33,7 @@ impl RecordRevision {
     fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Unknown, known) | (known, Self::Unknown) => known,
-            (Self::Stamp(a), Self::Stamp(b)) if a == b => Self::Stamp(a),
+            (Self::Stamp(a, x), Self::Stamp(b, y)) if a == b && x == y => Self::Stamp(a, x),
             _ => Self::Conflicting,
         }
     }
@@ -40,7 +41,7 @@ impl RecordRevision {
 
 /// One design's front/top views as they trickle in from (possibly) two different
 /// lanes, plus how many of its (always 2) items are still outstanding. Lives in
-/// `super::spawn_preview_batch`'s shared `design_state` map for exactly as long as at
+/// `preview::wiring::spawn_preview_batch`'s shared `design_state` map for exactly as long as at
 /// least one of a design's two items hasn't finished yet -- [`record_item_result`]
 /// removes the entry the moment `remaining` reaches `0` and hands the finished pair to
 /// its caller for saving.
@@ -58,6 +59,29 @@ pub(super) struct FinishedViews {
     pub(super) front: Option<Vec<u8>>,
     pub(super) top: Option<Vec<u8>>,
     pub(super) revision: RecordRevision,
+}
+
+/// How a finished design's pair ended, for the batch tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PairOutcome {
+    /// Both views were stored: the design is complete.
+    Complete,
+    /// Only one view was stored. The design still counts as missing a preview
+    /// (`scan::scan_missing_preview_ids`), so it is reported apart, never as generated.
+    Partial,
+    /// Nothing was stored.
+    Failed,
+}
+
+impl FinishedViews {
+    /// How this pair ended, given whether `save_finished_design` stored it.
+    pub(super) const fn outcome(&self, saved: bool) -> PairOutcome {
+        match (saved, self.front.is_some(), self.top.is_some()) {
+            (true, true, true) => PairOutcome::Complete,
+            (true, true, false) | (true, false, true) => PairOutcome::Partial,
+            _ => PairOutcome::Failed,
+        }
+    }
 }
 
 /// Records one item's result (`bytes`, `None` on any failure) and the record `revision`
@@ -101,20 +125,25 @@ mod tests {
 
     #[test]
     fn merge_defers_to_the_known_side_and_conflicts_on_unequal_stamps() {
-        let seen = RecordRevision::Stamp(Some(5));
+        let seen = RecordRevision::Stamp(Some(5), 0);
         assert_eq!(RecordRevision::Unknown.merge(seen), seen);
         assert_eq!(seen.merge(RecordRevision::Unknown), seen);
         assert_eq!(
             RecordRevision::Unknown.merge(RecordRevision::Unknown),
             RecordRevision::Unknown
         );
-        assert_eq!(seen.merge(RecordRevision::Stamp(Some(5))), seen);
+        assert_eq!(seen.merge(RecordRevision::Stamp(Some(5), 0)), seen);
         assert_eq!(
-            seen.merge(RecordRevision::Stamp(Some(6))),
+            seen.merge(RecordRevision::Stamp(Some(6), 0)),
             RecordRevision::Conflicting
         );
         assert_eq!(
-            seen.merge(RecordRevision::Stamp(None)),
+            seen.merge(RecordRevision::Stamp(Some(5), 1)),
+            RecordRevision::Conflicting,
+            "other stored render inputs are another version"
+        );
+        assert_eq!(
+            seen.merge(RecordRevision::Stamp(None, 0)),
             RecordRevision::Conflicting,
             "an unstamped row is a different version from a stamped one"
         );
@@ -131,7 +160,7 @@ mod tests {
     #[test]
     fn record_item_result_hands_back_the_pair_once_with_the_merged_revision() {
         let state = Mutex::new(HashMap::new());
-        let revision = RecordRevision::Stamp(Some(5));
+        let revision = RecordRevision::Stamp(Some(5), 0);
         assert!(
             record_item_result(&state, 7, PreviewView::Top, Some(vec![2]), revision).is_none(),
             "the front view is still outstanding"
@@ -155,17 +184,33 @@ mod tests {
             7,
             PreviewView::Front,
             Some(vec![1]),
-            RecordRevision::Stamp(Some(5)),
+            RecordRevision::Stamp(Some(5), 0),
         );
         let done = record_item_result(
             &state,
             7,
             PreviewView::Top,
             Some(vec![2]),
-            RecordRevision::Stamp(Some(6)),
+            RecordRevision::Stamp(Some(6), 0),
         )
         .expect("both items are in");
         assert_eq!(done.revision, RecordRevision::Conflicting);
+    }
+
+    /// A pair with one stored view is partial, not generated: the
+    /// missing-preview scan still lists the design.
+    #[test]
+    fn a_pair_with_one_stored_view_is_partial_and_not_generated() {
+        let pair = |front: bool, top: bool| FinishedViews {
+            front: front.then(|| vec![1]),
+            top: top.then(|| vec![2]),
+            revision: RecordRevision::Unknown,
+        };
+        assert_eq!(pair(true, true).outcome(true), PairOutcome::Complete);
+        assert_eq!(pair(true, false).outcome(true), PairOutcome::Partial);
+        assert_eq!(pair(false, true).outcome(true), PairOutcome::Partial);
+        assert_eq!(pair(false, false).outcome(true), PairOutcome::Failed);
+        assert_eq!(pair(true, true).outcome(false), PairOutcome::Failed);
     }
 
     #[test]
@@ -177,10 +222,10 @@ mod tests {
             7,
             PreviewView::Top,
             Some(vec![2]),
-            RecordRevision::Stamp(Some(5)),
+            RecordRevision::Stamp(Some(5), 0),
         )
         .expect("both items are in");
         assert_eq!(done.front, None);
-        assert_eq!(done.revision, RecordRevision::Stamp(Some(5)));
+        assert_eq!(done.revision, RecordRevision::Stamp(Some(5), 0));
     }
 }

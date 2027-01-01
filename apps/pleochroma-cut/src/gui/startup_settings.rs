@@ -5,61 +5,72 @@
 //! `resolution_index`, `local_preview_scale_index`/`from_index`,
 //! `local_compute_target_index`/`from_index`, `color_space_from_index`, `find_option_index`). It
 //! also holds the option-list refreshers ([`refresh_lighting_preset_options`],
-//! [`refresh_material_options`]) and [`env_map_status_text`]/[`is_c_axis_override_available`],
+//! [`refresh_material_options`]) and [`is_c_axis_override_available`],
 //! which a user-initiated callback shares. This lives apart from `gui::mod` to keep that file
 //! small.
 
+use crate::gui::messages::MessageKind;
 use crate::{
-    EditorModel, LibraryModel, LightingPresetItem, MainWindow, RemoteWorkerModel, SettingsModel,
-    SolidPreviewModel, ViewportModel,
-    bridge::render_thread::{RenderContext, load_env_map, resolve_material},
+    EditorModel, LibraryModel, LightingPresetItem, LightingRigRow, MainWindow, RemoteWorkerModel,
+    SettingsModel, SolidPreviewModel, ViewportModel,
+    bridge::render_thread::RenderContext,
     gui::{
+        model_sync::{push_rows, sync_rows},
         optics::offered_lighting::{
-            offered_from_label, rig_blurb, rig_group, rig_kind, rig_short_name,
+            offered_from_label, rig_blurb, rig_group,
         },
         remote::live_compute_target_index,
-        render::sample_scale::count_to_exponent,
+        render::design_lighting::{MapLine, remember_map_path, show_map_line},
         show_toast,
     },
     settings::{
         LightingPreset as SavedLightingPreset, LocalComputeTarget, LocalPreviewScale, SettingsFile,
         model::{
-            EXPOSURE_RANGE, LightingValues, PITCH_RANGE_RAD, clamp_head_shadow_deg,
+            DEFAULT_MATERIAL, EXPOSURE_RANGE, LightingValues, PITCH_RANGE_RAD, clamp_head_shadow_deg,
             clamp_surface_glare, percent_from_surface_glare,
         },
     },
 };
 use pleochroma::{
     color::ColorSpace,
+    render_setup::find_material,
     optics::{
         LightingPreset,
         materials::{GemMaterial, OpticalCharacter},
         raytracer::LightingModel,
     },
 };
+use pleochroma_editor::rating::lighting_short_name;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::sync::{Arc, Mutex};
 
-#[path = "startup_settings/material_options.rs"]
 mod material_options;
-pub(in crate::gui) use material_options::refresh_material_options;
+pub(in crate::gui) use material_options::{refresh_material_options, show_traced_material};
+mod own_materials;
+pub(in crate::gui) use own_materials::OwnMaterialsAtStart;
+use own_materials::missing_material_notice;
+mod saved_hdr;
+#[cfg(test)]
+pub(in crate::gui) use saved_hdr::land_saved_hdr;
+use saved_hdr::reload_saved_hdr;
+pub(in crate::gui) use saved_hdr::saved_hdr_failure_status;
 
-/// The material every session falls back to when a persisted `selected_material`
-/// is not found. Matches `RenderContext::default()`'s starting material.
-const DEFAULT_MATERIAL_NAME: &str = "Diamond";
-
-/// Applies settings loaded from disk into the render context and into the UI's own
-/// mirrored properties (`target_samples_exponent`, `resolution_index`, `bounce_index`,
-/// `exposure_val`, `light_yaw_deg`, `light_pitch_deg` -- hoisted onto `MainWindow` for exactly
-/// this reason, see the comment beside them in `app.slint`). The stone's size and render effects
-/// are the open design's, not the file's. Called once at startup, before the render
-/// thread or any callback is wired up, so there is no risk of a callback firing
-/// mid-application and racing this.
+/// Applies settings loaded from disk to the render context and to the models whose controls
+/// mirror them.
+///
+/// The stone's size and render effects are the open design's, not the file's. Called once at the
+/// start, before the render thread and the callbacks exist, so nothing reacts half-way.
+///
+/// Returns the name that replaced the remembered material, `None` when that was found or the
+/// library may still hold it.
 pub(super) fn apply_loaded_settings(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     loaded: &SettingsFile,
-) {
+    own: &OwnMaterialsAtStart,
+) -> Option<&'static str> {
+    // The placeholder stone has no width of its own.
+    crate::gui::render::stone_width::push_shown_width(ui, 0.0);
     let s = &loaded.settings;
     super::startup_ray::apply(ui, render_ctx, s);
     // The upload compression setting has no UI mirror: the connection layer reads it.
@@ -78,16 +89,13 @@ pub(super) fn apply_loaded_settings(
     let effective_material_name: &str = if material_found {
         &s.selected_material
     } else {
-        DEFAULT_MATERIAL_NAME
+        DEFAULT_MATERIAL
     };
 
     apply_loaded_render_context(render_ctx, s, lighting_preset, effective_material_name);
     apply_loaded_ui_mirrors(ui, s, lighting_preset);
 
-    if let Some(idx) = find_option_index(&material_options, effective_material_name) {
-        ui.global::<ViewportModel>()
-            .set_selected_material_index(idx);
-    }
+    show_traced_material(ui, effective_material_name);
     // The Stone tab's material facts for the library view's starting material.
     let (custom, custom_gem, custom_sg) = {
         let ctx = RenderContext::lock(render_ctx);
@@ -104,46 +112,31 @@ pub(super) fn apply_loaded_settings(
         &custom_gem,
         &custom_sg,
     );
-    if !material_found {
-        show_toast(
-            ui,
-            &format!(
-                "Material '{}' no longer exists; using {DEFAULT_MATERIAL_NAME}.",
-                s.selected_material
-            ),
-            "info",
-        );
+    let notice = missing_material_notice(&s.selected_material, material_found, own);
+    let replaced = notice.as_ref().map(|_| DEFAULT_MATERIAL);
+    if let Some(notice) = notice {
+        show_toast(ui, &notice, MessageKind::Info);
     }
     // The crystal-axis control's enabled state depends on the STARTING material, so it is set
-    // here too: `on_material_changed` only fires on a later change. `resolve_material` returns
+    // here too: `on_material_changed` only fires on a later change. `find_material` returns
     // `Option`, so a `None` falls back to Diamond for these two UI defaults only, the same way
     // `render::material::setup_material_changed_callback` does. Nothing that reaches the
     // tracer uses that fallback.
-    let starting_material = resolve_material(
-        &GemMaterial::all_materials(),
-        &RenderContext::lock(render_ctx).custom_materials,
-        effective_material_name,
-    );
-    ui.global::<SettingsModel>().set_c_axis_override_available(
-        starting_material
-            .as_ref()
-            .is_some_and(is_c_axis_override_available),
-    );
+    let custom = RenderContext::custom_catalog(render_ctx);
+    let starting_material = find_material(&custom, effective_material_name);
+    ui.global::<SettingsModel>()
+        .set_c_axis_override_available(starting_material.is_some_and(is_c_axis_override_available));
     // The RI-tolerance filter default is pushed here for the same reason: without it, a
     // session restored on any starting material would show the `.slint` placeholder RI
-    // until the material changes. `ri_tolerance_center` is seeded to the same value, so the
-    // tolerance band starts centred on the loaded material.
-    let ri_default = starting_material.as_ref().map_or_else(
+    // until the material changes. The center starts at the loaded material's index; turning
+    // RI Match on takes the index of the material on screen then.
+    let ri_default = starting_material.map_or_else(
         || crate::bridge::preview_render::material_ri_at_sodium_d(&GemMaterial::diamond()),
         crate::bridge::preview_render::material_ri_at_sodium_d,
     );
     // `ri_default` is an f64; Slint's `float` property type is f32 -- a lossy but
     // harmless narrowing for a display/filter-default value in the 1.0-3.0 RI range.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Slint float properties are f32; the refractive index is in the 1.0-3.0 range"
-    )]
-    let ri_default_f32 = ri_default as f32;
+    let ri_default_f32 = pleochroma::cast::f64_to_f32(ri_default);
     ui.global::<LibraryModel>()
         .set_ri_material_default(ri_default_f32);
     ui.global::<LibraryModel>()
@@ -152,35 +145,26 @@ pub(super) fn apply_loaded_settings(
     // Reload the last-loaded HDR environment map, if any. This runs before any callback is
     // wired up, so a failure here only toasts. `s.env_map_path` is kept either way, so a
     // transient failure (an unmounted drive, say) does not forget the path.
-    ui.global::<SettingsModel>()
-        .set_env_map_path(s.env_map_path.clone().into());
-    if s.env_map_path.is_empty() {
-        ui.global::<SettingsModel>().set_env_map_loaded(false);
-        ui.global::<SettingsModel>()
-            .set_env_map_status(String::new().into());
-    } else {
-        match load_env_map(&s.env_map_path) {
-            Ok(map) => {
-                let status = env_map_status_text(&map, &s.env_map_path);
-                ui.global::<ViewportModel>()
-                    .set_env_map_name(env_map_name_from_status(&status).into());
-                ui.global::<SettingsModel>()
-                    .set_env_map_status(status.into());
-                ui.global::<SettingsModel>().set_env_map_loaded(true);
-                RenderContext::lock(render_ctx).env_map = Some(map);
-            }
-            Err(err) => {
-                ui.global::<SettingsModel>().set_env_map_loaded(false);
-                ui.global::<SettingsModel>()
-                    .set_env_map_status(String::new().into());
-                show_toast(
-                    ui,
-                    &format!("Could not reload saved HDR environment: {err}"),
-                    "error",
-                );
-            }
-        }
+    // The file dialog opens where the last map was, also when that map cannot be read now.
+    remember_map_path(&s.env_map_path);
+    show_map_line(ui, MapLine::Studio);
+    if !s.env_map_path.is_empty() {
+        reload_saved_hdr(ui, render_ctx, &s.env_map_path);
     }
+    replaced
+}
+
+/// Whether the start stores the default material in place of the remembered one.
+///
+/// Only for a replaced name that cannot exist any more, in a library that is not temporary:
+/// otherwise storing it would forget the cutter's choice for a passing fault.
+#[must_use]
+pub(in crate::gui) const fn stores_fallback(
+    replaced: bool,
+    may_exist: bool,
+    temporary: bool,
+) -> bool {
+    replaced && !may_exist && !temporary
 }
 
 /// The `RenderContext` half of [`apply_loaded_settings`]: writes every
@@ -228,24 +212,22 @@ fn apply_loaded_render_context(
     );
     ctx.distance = s.camera_distance.clamp(min_distance, max_distance);
     ctx.material_name = material_name.to_string();
-    ctx.denoise_enabled = s.denoise_enabled;
+    ctx.switches.denoise_enabled = s.lighting_flags.denoise_enabled;
     ctx.backdrop = s.backdrop;
     ctx.surface_glare = clamp_surface_glare(s.surface_glare);
-    ctx.stone_shadow = s.stone_shadow;
+    ctx.switches.stone_shadow = s.lighting_flags.stone_shadow;
     ctx.tray_reflection = crate::settings::model::clamp_tray_reflection(s.tray_reflection);
     ctx.head_shadow_deg = clamp_head_shadow_deg(s.head_shadow_deg);
     // The HDR map's turn: wrapped, and a damaged value reads as the map as loaded.
     let hdr = pleochroma::renderer::env_map::HdrOrientation {
         yaw: s.env_map_yaw_deg.to_radians(),
-        follows_camera: s.env_map_follows_camera,
+        follows_camera: s.lighting_flags.env_map_follows_camera,
     }
     .sanitized();
     ctx.hdr_yaw = hdr.yaw;
-    ctx.hdr_follows_camera = hdr.follows_camera;
+    ctx.follows.hdr_follows_camera = hdr.follows_camera;
     // The cutter's faceting machine (a per-user preference, never in a design).
-    ctx.set_faceting_machine(crate::settings::model::set_current_faceting_machine(
-        &s.faceting_machine,
-    ));
+    ctx.set_faceting_machine(s.faceting_machine.to_machine());
     // Local preview and the live compute targets. `camera_moving` keeps its default
     // (`false`): `gui::remote::poll_tick` derives it from camera polling within the first
     // tick after the window opens, so a settings file has no say in it.
@@ -253,28 +235,13 @@ fn apply_loaded_render_context(
     ctx.live_compute_target = s.live_compute_target;
     ctx.local_compute_target = s.local_compute_target;
     // The Preferences switch for adaptive sampling of a still view (off by default).
-    ctx.adaptive_viewport = s.adaptive_viewport;
-    ctx.path_cache_viewport = s.path_cache_viewport;
+    ctx.options.adaptive_viewport = s.viewport_flags.adaptive_viewport;
+    ctx.options.path_cache_viewport = s.viewport_flags.path_cache_viewport;
     // The Preferences switch for instant lighting changes in the Ray-Traced view (off by default).
-    ctx.instant_lighting = s.instant_lighting;
-    // The beam switches (both off by default); the second counts only with the first. Without
-    // the `beam` feature the keys stay in the settings file but never reach the render context.
-    // A block, because stable Rust takes no `cfg` on an assignment statement.
-    #[cfg(feature = "beam")]
-    {
-        ctx.beam_viewport = s.beam_viewport;
-        ctx.beam_instant_lighting = super::preferences::effective_beam_instant_lighting(
-            s.beam_viewport,
-            s.beam_instant_lighting,
-        );
-    }
+    ctx.options.instant_lighting = s.viewport_flags.instant_lighting;
     ctx.dirty = true;
 }
 
-/// The UI-mirrored-properties half of [`apply_loaded_settings`]: pushes every
-/// `SettingsModel`/`LibraryModel`/`SolidPreviewModel`/
-/// `EditorModel`/`ViewportModel` property this settings load restores. Split out
-/// purely to keep that function under clippy's function-length lint.
 /// The HDR map's turn (sanitized as the render loop reads it) and its follow-the-camera switch.
 fn apply_loaded_env_map_mirrors(ui: &MainWindow, s: &crate::settings::model::AppSettings) {
     ui.global::<SettingsModel>().set_env_map_yaw_deg(
@@ -287,33 +254,24 @@ fn apply_loaded_env_map_mirrors(ui: &MainWindow, s: &crate::settings::model::App
         .to_degrees(),
     );
     ui.global::<SettingsModel>()
-        .set_env_map_follows_camera(s.env_map_follows_camera);
+        .set_env_map_follows_camera(s.lighting_flags.env_map_follows_camera);
 }
 
+/// Shows every value of the settings file that a control mirrors: the models of the settings, the
+/// library, the Solid view, the editor and the viewport.
 fn apply_loaded_ui_mirrors(
     ui: &MainWindow,
     s: &crate::settings::model::AppSettings,
     lighting_preset: LightingPreset,
 ) {
-    // The slider stores an exponent and the settings file a sample count; see
-    // `gui::render::sample_scale` for the conversion and its inverse.
-    ui.global::<SettingsModel>()
-        .set_target_samples_exponent(count_to_exponent(s.target_samples) as f32);
-    ui.global::<SettingsModel>()
-        .set_resolution_index(resolution_index(s.render_width, s.render_height));
+    push_quality_controls(ui, s);
     ui.global::<SettingsModel>()
         .set_preview_size_val(s.preview_size as f32);
     ui.global::<SettingsModel>()
         .set_thumbnail_renderer_index(i32::from(s.thumbnail_renderer.index()));
-    ui.global::<SettingsModel>()
-        .set_thumbnail_backdrop_index(s.thumbnail_backdrop.index());
-    crate::bridge::preview_render::set_thumbnail_backdrop_index(s.thumbnail_backdrop.index());
+    crate::gui::batch::preview::apply_thumbnail_backdrop(ui, s.thumbnail_backdrop);
     ui.global::<SettingsModel>()
         .set_preview_spp_val(s.preview_spp as f32);
-    ui.global::<SettingsModel>()
-        .set_bounce_index(bounces_index(s.max_bounces));
-    ui.global::<SettingsModel>()
-        .set_quality_preset_index(s.quality_preset_shown().index());
     // Clamped identically to `apply_loaded_render_context`'s own write into
     // `RenderContext` (same bounds the live handlers use) -- so a hand-edited or
     // stale out-of-range value shows the slider at the value ACTUALLY being traced,
@@ -327,7 +285,7 @@ fn apply_loaded_ui_mirrors(
     ui.global::<SettingsModel>()
         .set_head_shadow_deg(clamp_head_shadow_deg(s.head_shadow_deg));
     ui.global::<SettingsModel>()
-        .set_stone_shadow(s.stone_shadow);
+        .set_stone_shadow(s.lighting_flags.stone_shadow);
     ui.global::<SettingsModel>().set_tray_reflection_pct(
         crate::settings::model::percent_from_tray_reflection(s.tray_reflection),
     );
@@ -345,7 +303,7 @@ fn apply_loaded_ui_mirrors(
     ui.global::<SettingsModel>()
         .set_local_compute_target_index(local_compute_target_index(s.local_compute_target));
     ui.global::<SettingsModel>()
-        .set_contribute_to_final_picture(s.contribute_to_final_picture);
+        .set_contribute_to_final_picture(s.remote_flags.contribute_to_final_picture);
     // The tilt-video section opens with the settings of its last run, and the Render & Output
     // tab shows the remembered output defaults (the still export dialog seeds itself each time
     // it opens). This also sets the section's compute pill from the persisted choice.
@@ -367,7 +325,7 @@ fn apply_loaded_ui_mirrors(
     );
     // Restore the library panel's collapsed/expanded state.
     ui.global::<LibraryModel>()
-        .set_panel_collapsed(s.library_panel_collapsed);
+        .set_panel_collapsed(s.panel_flags.library_panel_collapsed);
     // The picture always starts in Solid mode (0), whatever
     // `AppSettings::solid_view_mode` remembers. The stored value is kept and still follows
     // the user's in-session choice; it is only not applied at startup. 0 is also the
@@ -378,88 +336,40 @@ fn apply_loaded_ui_mirrors(
         .set_auto_solve_budget_ms(i32::try_from(s.editor_auto_solve_budget_ms).unwrap_or(i32::MAX));
     ui.global::<ViewportModel>()
         .set_selected_lighting_index(lighting_preset.index());
-    ui.global::<ViewportModel>()
-        .set_lighting_supports_stone_shadow(ModelRc::new(VecModel::from(
-            LightingPreset::ALL
-                .iter()
-                .map(|preset| *preset != LightingPreset::Aset && !preset.is_uv_lamp())
-                .collect::<Vec<bool>>(),
-        )));
-    // Which combo entries are Studio rigs (parallel to `LightingPreset::ALL`): the Optimize
-    // tab's "measured against this rig's light sources" note keys on it.
-    ui.global::<ViewportModel>()
-        .set_lighting_is_studio(ModelRc::new(VecModel::from(
-            LightingPreset::ALL
-                .iter()
-                .map(|preset| preset.model() == LightingModel::Studio)
-                .collect::<Vec<bool>>(),
-        )));
-    // The rig picture kind, group, short name and blurb of every combo entry (parallel to
-    // `LightingPreset::ALL`): the viewport's rig menu and the Lighting tab's rig card and gallery.
+    // The rig table (names, picture kind, group, blurb, Studio and Stone Shadow flags of every
+    // rig, in `LightingPreset::ALL` order): the viewport's rig menu, the Lighting tab's rig card
+    // and the gallery all read it.
     push_lighting_rig_tables(ui);
     // The two viewport hints the cutter has dealt with (shown once; never reset by a tab reset).
     ui.global::<ViewportModel>()
-        .set_gestures_seen(s.gestures_seen);
+        .set_gestures_seen(s.panel_flags.gestures_seen);
     ui.global::<ViewportModel>()
-        .set_figures_folded(s.figures_folded);
-    // File > Open Recent (`MainWindow.recent_native_files`, a root property of `ui/app.slint`).
+        .set_figures_folded(s.panel_flags.figures_folded);
+    // File > Open Recent (`MainWindow.recent_native_files`, a root property of `ui/app.slint`)
+    // and the start card (`RecentDesignsModel`).
     // `gui::editor::native_io` keeps it current on every Save and Open through the same
     // `SettingsPersister` snapshot seeded from `s`, so the list on screen matches the list
     // written on exit. This seeds it once, before those callbacks are wired.
-    ui.set_recent_native_files(ModelRc::new(VecModel::from(
-        s.recent_native_files
-            .iter()
-            .cloned()
-            .map(SharedString::from)
-            .collect::<Vec<_>>(),
-    )));
-    // The Simple/Advanced switch, UI scale, high contrast, larger handles and the
-    // Solid viewport's remembered Snap/Slice pills -- see `gui::preferences`.
-    crate::gui::preferences::apply_loaded(ui, s);
-}
-
-/// The Lighting tab's "Loaded: <file> (`WxH`)" status line for a decoded
-/// [`pleochroma::renderer::env_map::EnvironmentMap`] -- shared by the startup
-/// reload in `apply_loaded_settings` and the user-initiated load in
-/// `setup_environment_map_callbacks` so both report the map identically. Shows the
-/// file name alone (not the full path, which can be long and is already visible in the
-/// path field above it).
-pub(in crate::gui) fn env_map_status_text(
-    map: &pleochroma::renderer::env_map::EnvironmentMap,
-    path: &str,
-) -> String {
-    let name = std::path::Path::new(path)
-        .file_name()
-        .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
-    format!("Loaded: {name} ({}\u{d7}{})", map.width(), map.height())
+    crate::gui::recent_designs::push(ui, &s.recent_native_files);
 }
 
 /// Whether the crystal-axis orientation override has any effect on
 /// `material` -- `false` for an isotropic material (Diamond, Spinel, Cubic Zirconia,
 /// and any custom material with `birefringence_delta == 0.0`), whose optic axis is
 /// physically meaningless: there is no birefringence to orient. Drives
-/// `MainWindow.c_axis_override_available`, which the side panel uses to grey
+/// `SettingsModel.c_axis_override_available`, which the side panel uses to grey
 /// out the control and explain why, rather than silently letting the user drag a
 /// slider that does nothing.
 pub(in crate::gui) fn is_c_axis_override_available(material: &GemMaterial) -> bool {
     material.optical_character != OpticalCharacter::Isotropic
 }
 
-/// Index of the bounce-count pill (4/8/12/24/64/128 at indices 0-5) that `bounces`
-/// highlights. An exact match maps directly. Any other value, such as a hand-edited one,
-/// picks the nearest rung of `settings::model::BOUNCE_LADDER` by absolute distance. The
-/// ladder is uneven (24 to 64 is a 40-bounce gap), so a fixed fallback would misplace
-/// values such as 40 or 96. Only the highlight uses this: the stored `max_bounces` is never
-/// clamped (see `on_bounces_changed` in `render::quality`).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    reason = "the result is an index into the bounce ladder, a handful of rungs"
-)]
-const fn bounces_index(bounces: u32) -> i32 {
-    // The ladder and the nearest-rung rule are Rust's one copy
-    // (`settings::model::BOUNCE_LADDER`); Slint reads the same ladder.
-    crate::settings::model::bounce_index(bounces) as i32
+/// Index of the bounce choice that `bounces` highlights, or -1 for any other value.
+///
+/// The choices are 4, 8, 12, 24, 64, 128 at 0 to 5. For -1 the list shows the number as a custom
+/// one. The stored `max_bounces` is never changed by this.
+fn bounces_index(bounces: u32) -> i32 {
+    crate::settings::model::exact_bounce_index(bounces)
 }
 
 /// Pushes every Render & Output tab value of `s` into the render context and the controls
@@ -482,31 +392,27 @@ pub(in crate::gui) fn apply_render_output_settings(
         ctx.local_preview_scale = s.local_preview_scale;
         ctx.local_compute_target = s.local_compute_target;
         if ctx.live_compute_target != s.live_compute_target {
-            if ctx.remote_active || ctx.live_epoch.is_some() {
+            if ctx.remote.active || ctx.live_epoch.is_some() {
                 ctx.release_remote();
             }
             ctx.live_compute_target = s.live_compute_target;
         }
-        ctx.denoise_enabled = s.denoise_enabled;
+        ctx.switches.denoise_enabled = s.lighting_flags.denoise_enabled;
         ctx.redisplay_requested = true;
         ctx.dirty = true;
     }
     let settings = ui.global::<SettingsModel>();
-    settings.set_target_samples_exponent(count_to_exponent(s.target_samples) as f32);
-    settings.set_resolution_index(resolution_index(s.render_width, s.render_height));
+    push_quality_controls(ui, s);
     settings.set_preview_size_val(s.preview_size as f32);
     settings.set_thumbnail_renderer_index(i32::from(s.thumbnail_renderer.index()));
-    settings.set_thumbnail_backdrop_index(s.thumbnail_backdrop.index());
-    crate::bridge::preview_render::set_thumbnail_backdrop_index(s.thumbnail_backdrop.index());
+    crate::gui::batch::preview::apply_thumbnail_backdrop(ui, s.thumbnail_backdrop);
     settings.set_preview_spp_val(s.preview_spp as f32);
-    settings.set_bounce_index(bounces_index(s.max_bounces));
-    settings.set_quality_preset_index(s.quality_preset_shown().index());
     settings.set_local_preview_scale_index(local_preview_scale_index(s.local_preview_scale));
     settings.set_live_compute_target_index(live_compute_target_index(s.live_compute_target));
     settings.set_local_compute_target_index(local_compute_target_index(s.local_compute_target));
-    settings.set_contribute_to_final_picture(s.contribute_to_final_picture);
+    settings.set_contribute_to_final_picture(s.remote_flags.contribute_to_final_picture);
     ui.global::<RemoteWorkerModel>()
-        .set_denoise_enabled(s.denoise_enabled);
+        .set_denoise_enabled(s.lighting_flags.denoise_enabled);
     crate::gui::render::output_defaults::seed_tilt_dialog(ui, s);
     crate::gui::render::output_defaults::publish_summaries(
         ui,
@@ -522,23 +428,41 @@ pub(in crate::gui) fn push_quality_controls(
     ui: &MainWindow,
     s: &crate::settings::model::AppSettings,
 ) {
-    let settings = ui.global::<SettingsModel>();
-    settings.set_target_samples_exponent(count_to_exponent(s.target_samples) as f32);
-    settings.set_resolution_index(resolution_index(s.render_width, s.render_height));
-    settings.set_bounce_index(bounces_index(s.max_bounces));
-    settings.set_quality_preset_index(s.quality_preset_shown().index());
+    push_sample_controls(ui, s.target_samples);
+    push_resolution_controls(ui, s.render_width, s.render_height);
+    push_bounce_controls(ui, s.max_bounces);
+    ui.global::<SettingsModel>()
+        .set_quality_preset_index(s.quality_preset_shown().index());
 }
 
-/// Index of the "Render Resolution" pill (640x480, 800x600, 1280x720, 1920x1080 at indices
-/// 0-3), used only to highlight the closest pill at startup. Any other pair, such as a
-/// hand-edited value, highlights 800x600 (index 1), the default. The stored size is never
-/// clamped by this (see `AppSettings::render_width`).
+pub(in crate::gui) fn push_sample_controls(ui: &MainWindow, samples: u32) {
+    let model = ui.global::<SettingsModel>();
+    let safe_count = u16::try_from(samples).unwrap_or(u16::MAX);
+    model.set_target_samples_count(i32::from(safe_count));
+    model.set_target_samples_exponent(f32::from(safe_count.max(1)).log2());
+}
+
+pub(in crate::gui) fn push_resolution_controls(ui: &MainWindow, width: u32, height: u32) {
+    let model = ui.global::<SettingsModel>();
+    model.set_resolution_index(resolution_index(width, height));
+    model.set_resolution_width(i32::try_from(width).unwrap_or(i32::MAX));
+    model.set_resolution_height(i32::try_from(height).unwrap_or(i32::MAX));
+}
+
+pub(in crate::gui) fn push_bounce_controls(ui: &MainWindow, bounces: u32) {
+    let model = ui.global::<SettingsModel>();
+    model.set_bounce_index(bounces_index(bounces));
+    model.set_bounce_count(i32::try_from(bounces).unwrap_or(i32::MAX));
+}
+
+/// Index of an exact resolution preset, or the custom display.
 const fn resolution_index(width: u32, height: u32) -> i32 {
     match (width, height) {
         (640, 480) => 0,
+        (800, 600) => 1,
         (1280, 720) => 2,
         (1920, 1080) => 3,
-        _ => 1, // 800x600 and anything unrecognized
+        _ => -1,
     }
 }
 
@@ -592,7 +516,7 @@ pub(in crate::gui) const fn local_compute_target_from_index(index: i32) -> Local
 /// (material, lighting rig) from persisted names. Returns `None` when the name is absent,
 /// for example a deleted custom material.
 ///
-/// Case-insensitive, like the other material and lighting name lookups (`resolve_material`).
+/// Case-insensitive, like the other material and lighting name lookups (`find_material`).
 #[must_use]
 pub(in crate::gui) fn find_option_index(
     options: &ModelRc<SharedString>,
@@ -606,9 +530,9 @@ pub(in crate::gui) fn find_option_index(
     })
 }
 
-/// Rebuilds the `MainWindow.lighting_presets` model from the settings store's current
-/// preset list. Called after startup load and after every create/rename/delete so the
-/// Lighting tab's preset rows stay in sync with what's actually persisted.
+/// Brings `ViewportModel.lighting_presets` up to the settings store's preset list, changing the
+/// model in place so the rows of the Lighting tab keep the keyboard. Called after startup load
+/// and after every create, rename, delete and export choice.
 pub(in crate::gui) fn refresh_lighting_preset_options(
     ui: &MainWindow,
     presets: &[SavedLightingPreset],
@@ -616,9 +540,10 @@ pub(in crate::gui) fn refresh_lighting_preset_options(
     let items: Vec<LightingPresetItem> = presets
         .iter()
         .map(|p| LightingPresetItem {
+            id: p.key().into(),
             name: p.name.clone().into(),
-            built_in: p.built_in,
-            export_usable: p.export_usable,
+            built_in: p.flags.built_in,
+            export_usable: p.flags.export_usable,
             has_env_map: p.env_map_path.is_some(),
             // Not export-dialog state -- see `LightingPresetItem.selected`'s own doc
             // comment; this list is the Lighting tab's, which never reads it.
@@ -627,13 +552,20 @@ pub(in crate::gui) fn refresh_lighting_preset_options(
         .collect();
     let kinds: Vec<i32> = presets
         .iter()
-        .map(|p| rig_kind(offered_from_label(&p.lighting_rig)))
+        .map(|p| offered_from_label(&p.lighting_rig).index())
         .collect();
     let design_index = crate::gui::render::design_lighting::design_values()
         .map_or(-1, |values| design_preset_index(presets, &values));
     let viewport = ui.global::<ViewportModel>();
-    viewport.set_lighting_presets(ModelRc::new(VecModel::from(items)));
-    viewport.set_lighting_preset_kinds(ModelRc::new(VecModel::from(kinds)));
+    sync_rows(
+        &viewport.get_lighting_presets(),
+        items,
+        |row| row.id.clone(),
+        |model| viewport.set_lighting_presets(model),
+    );
+    push_rows(&viewport.get_lighting_preset_kinds(), kinds, |model| {
+        viewport.set_lighting_preset_kinds(model);
+    });
     viewport.set_design_lighting_preset(design_index);
 }
 
@@ -670,51 +602,35 @@ fn same_lighting(a: &LightingValues, b: &LightingValues) -> bool {
         && a.env_map_follows_camera == b.env_map_follows_camera
 }
 
-/// Fills the four rig tables of `ViewportModel` (kind, group, short name, blurb), one entry per
-/// `LightingPreset::ALL`, in the same order as `lighting_options`.
+/// The row of `preset` in `ViewportModel.lighting_rigs`: every field comes from the preset
+/// and its tables (`gui::optics::offered_lighting`), so a rig has one row and one definition.
+fn lighting_rig_row(preset: LightingPreset) -> LightingRigRow {
+    LightingRigRow {
+        full_name: SharedString::from(preset.title()),
+        short_name: SharedString::from(lighting_short_name(preset)),
+        blurb: SharedString::from(rig_blurb(preset)),
+        kind: preset.index(),
+        group: rig_group(preset),
+        studio: preset.model() == LightingModel::Studio,
+        stone_shadow: preset.tray_options_apply(),
+        stays_with_viewer: preset.stays_with_viewer(),
+    }
+}
+
+/// Fills `ViewportModel.lighting_rigs`, one row per offered `LightingPreset::ALL` entry in that
+/// order (the index `lighting_changed` carries).
 fn push_lighting_rig_tables(ui: &MainWindow) {
-    let viewport = ui.global::<ViewportModel>();
-    viewport.set_lighting_kinds(ModelRc::new(VecModel::from(
-        LightingPreset::ALL
-            .iter()
-            .map(|p| rig_kind(*p))
-            .collect::<Vec<i32>>(),
-    )));
-    viewport.set_lighting_groups(ModelRc::new(VecModel::from(
-        LightingPreset::ALL
-            .iter()
-            .map(|p| rig_group(*p))
-            .collect::<Vec<i32>>(),
-    )));
-    viewport.set_lighting_short_names(ModelRc::new(VecModel::from(
-        LightingPreset::ALL
-            .iter()
-            .map(|p| SharedString::from(rig_short_name(*p)))
-            .collect::<Vec<_>>(),
-    )));
-    viewport.set_lighting_blurbs(ModelRc::new(VecModel::from(
-        LightingPreset::ALL
-            .iter()
-            .map(|p| SharedString::from(rig_blurb(*p)))
-            .collect::<Vec<_>>(),
-    )));
+    let rows = crate::gui::optics::offered_lighting::offered_presets(
+        crate::gui::optics::physics_state::PHYSICS_COLOR_UI,
+    )
+    .into_iter()
+    .map(lighting_rig_row)
+    .collect::<Vec<_>>();
+    ui.global::<ViewportModel>()
+        .set_lighting_rigs(ModelRc::new(VecModel::from(rows)));
 }
 
-/// The file name an HDR map's status line names ("Loaded: sky.hdr (4096x2048)" gives "sky.hdr"),
-/// or "" when no map is loaded. [`env_map_status_text`] writes the line; this is its inverse, so
-/// one `SettingsModel.env_map_status` handler covers every place that loads or clears a map.
-#[must_use]
-pub(in crate::gui) fn env_map_name_from_status(status: &str) -> String {
-    let Some(rest) = status.strip_prefix("Loaded: ") else {
-        return String::new();
-    };
-    // The size is the last parenthesis; a file name may hold parentheses of its own.
-    rest.rfind(" (")
-        .map_or(rest, |cut| &rest[..cut])
-        .to_string()
-}
-
-/// Inverse of `export_dialog.slint`'s colour space pill selector (sRGB, Display P3,
+/// Inverse of `export_dialog.slint`'s color space pill selector (sRGB, Display P3,
 /// Rec.2020 at indices 0-2), with the same fallback as [`local_preview_scale_from_index`].
 /// Falls back to `ColorSpace::Srgb`, index 0, for any value the pill can never send.
 ///
@@ -729,186 +645,4 @@ pub(in crate::gui) const fn color_space_from_index(index: i32) -> ColorSpace {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_env_map_name_is_read_back_from_the_status_line() {
-        assert_eq!(
-            env_map_name_from_status("Loaded: sky.hdr (4096\u{d7}2048)"),
-            "sky.hdr"
-        );
-        assert_eq!(
-            env_map_name_from_status("Loaded: studio (v2).hdr (64\u{d7}32)"),
-            "studio (v2).hdr"
-        );
-        assert_eq!(env_map_name_from_status(""), "");
-        assert_eq!(env_map_name_from_status("something else"), "");
-    }
-
-    #[test]
-    fn the_design_preset_is_the_saved_lighting_with_equal_lighting_fields() {
-        let design = LightingValues::default();
-        let mut moved = design.clone();
-        moved.light_yaw_deg += 20.0;
-        let mut with_camera = design.clone();
-        with_camera.camera_yaw = Some(0.5);
-        with_camera.camera_pitch = Some(0.2);
-        assert!(same_lighting(&design, &with_camera));
-        assert!(!same_lighting(&design, &moved));
-        assert_eq!(design_preset_index(&[], &design), -1);
-    }
-
-    #[test]
-    fn bounces_index_round_trips_all_six_pill_values() {
-        assert_eq!(bounces_index(4), 0);
-        assert_eq!(bounces_index(8), 1);
-        assert_eq!(bounces_index(12), 2);
-        assert_eq!(bounces_index(24), 3);
-        assert_eq!(bounces_index(64), 4);
-        assert_eq!(bounces_index(128), 5);
-    }
-
-    /// The start-up pill index and the `nearest_bounce_cap` lookup are both views of
-    /// `BOUNCE_LADDER`: index -> rung -> index is the identity for every rung.
-    #[test]
-    fn bounces_index_and_the_cap_lookup_agree_with_the_one_ladder() {
-        use crate::settings::model::{BOUNCE_LADDER, nearest_bounce_cap};
-        for (i, rung) in BOUNCE_LADDER.iter().enumerate() {
-            let index = i32::try_from(i).expect("a small index");
-            assert_eq!(bounces_index(*rung), index);
-            assert_eq!(nearest_bounce_cap(index), *rung);
-        }
-    }
-
-    #[test]
-    fn bounces_index_picks_the_nearest_rung_for_unknown_values() {
-        // 16 is not a rung: 4 away from 12 and 8 away from 24, so the nearest rung is 12.
-        assert_eq!(bounces_index(16), 2);
-        // Below the lowest rung and above the highest rung both clamp to the nearest
-        // end of the ladder rather than falling back to the default (12).
-        assert_eq!(bounces_index(1), 0);
-        assert_eq!(bounces_index(999), 5);
-        // Equidistant between 24 and 64 (20 either way): the tie resolves to the lower rung.
-        assert_eq!(bounces_index(44), 3);
-    }
-
-    #[test]
-    fn resolution_index_round_trips_all_four_pill_values() {
-        assert_eq!(resolution_index(640, 480), 0);
-        assert_eq!(resolution_index(800, 600), 1);
-        assert_eq!(resolution_index(1280, 720), 2);
-        assert_eq!(resolution_index(1920, 1080), 3);
-    }
-
-    #[test]
-    fn resolution_index_falls_back_to_800x600_for_unknown_values() {
-        assert_eq!(resolution_index(1, 1), 1);
-        assert_eq!(resolution_index(3840, 2160), 1);
-        // A mismatched pair (e.g. a hand-edited file with one dimension changed but not
-        // the other) must not accidentally match a pill via one coordinate alone.
-        assert_eq!(resolution_index(640, 600), 1);
-    }
-
-    #[test]
-    fn local_preview_scale_index_round_trips_all_three_pill_values() {
-        for scale in [
-            LocalPreviewScale::Off,
-            LocalPreviewScale::Half,
-            LocalPreviewScale::Quarter,
-        ] {
-            let idx = local_preview_scale_index(scale);
-            assert_eq!(
-                local_preview_scale_from_index(idx),
-                scale,
-                "scale={scale:?}"
-            );
-        }
-        assert_eq!(local_preview_scale_index(LocalPreviewScale::Off), 0);
-        assert_eq!(local_preview_scale_index(LocalPreviewScale::Half), 1);
-        assert_eq!(local_preview_scale_index(LocalPreviewScale::Quarter), 2);
-    }
-
-    #[test]
-    fn local_preview_scale_from_index_falls_back_to_off_for_unknown_values() {
-        assert_eq!(local_preview_scale_from_index(-1), LocalPreviewScale::Off);
-        assert_eq!(local_preview_scale_from_index(99), LocalPreviewScale::Off);
-    }
-
-    #[test]
-    fn local_compute_target_index_round_trips_all_three_pill_values() {
-        for target in [
-            LocalComputeTarget::Cpu,
-            LocalComputeTarget::CpuGpu,
-            LocalComputeTarget::Gpu,
-        ] {
-            let idx = local_compute_target_index(target);
-            assert_eq!(
-                local_compute_target_from_index(idx),
-                target,
-                "target={target:?}"
-            );
-        }
-        assert_eq!(local_compute_target_index(LocalComputeTarget::Cpu), 0);
-        assert_eq!(local_compute_target_index(LocalComputeTarget::CpuGpu), 1);
-        assert_eq!(local_compute_target_index(LocalComputeTarget::Gpu), 2);
-    }
-
-    #[test]
-    fn local_compute_target_from_index_falls_back_to_cpu_gpu_for_unknown_values() {
-        assert_eq!(
-            local_compute_target_from_index(-1),
-            LocalComputeTarget::CpuGpu
-        );
-        assert_eq!(
-            local_compute_target_from_index(99),
-            LocalComputeTarget::CpuGpu
-        );
-    }
-
-    #[test]
-    fn color_space_from_index_maps_all_three_pill_values() {
-        assert_eq!(color_space_from_index(0), ColorSpace::Srgb);
-        assert_eq!(color_space_from_index(1), ColorSpace::DisplayP3);
-        assert_eq!(color_space_from_index(2), ColorSpace::Rec2020);
-    }
-
-    #[test]
-    fn color_space_from_index_falls_back_to_srgb_for_unknown_values() {
-        assert_eq!(color_space_from_index(-1), ColorSpace::Srgb);
-        assert_eq!(color_space_from_index(99), ColorSpace::Srgb);
-    }
-
-    #[test]
-    fn find_option_index_locates_an_exact_match() {
-        let options: ModelRc<SharedString> = ModelRc::new(VecModel::from(vec![
-            SharedString::from("Diamond"),
-            SharedString::from("Sapphire"),
-            SharedString::from("Ruby"),
-        ]));
-        assert_eq!(find_option_index(&options, "Sapphire"), Some(1));
-        assert_eq!(find_option_index(&options, "Ruby"), Some(2));
-    }
-
-    #[test]
-    fn find_option_index_matches_case_insensitively() {
-        let options: ModelRc<SharedString> =
-            ModelRc::new(VecModel::from(vec![SharedString::from("My Sapphire")]));
-        assert_eq!(find_option_index(&options, "my sapphire"), Some(0));
-        assert_eq!(find_option_index(&options, "MY SAPPHIRE"), Some(0));
-    }
-
-    #[test]
-    fn find_option_index_returns_none_when_absent_rather_than_guessing() {
-        let options: ModelRc<SharedString> =
-            ModelRc::new(VecModel::from(vec![SharedString::from("Diamond")]));
-        assert_eq!(find_option_index(&options, "Moissanite"), None);
-    }
-
-    #[test]
-    fn find_option_index_on_an_empty_model_returns_none() {
-        let options: ModelRc<SharedString> =
-            ModelRc::new(VecModel::from(Vec::<SharedString>::new()));
-        assert_eq!(find_option_index(&options, "anything"), None);
-    }
-}
+mod tests;

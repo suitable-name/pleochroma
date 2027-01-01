@@ -3,11 +3,12 @@
 //!
 //! The runs score yield only (all three optical weights zero), like `look`: yield is pure
 //! geometry, so a run is certain to want to move. The maps and the points the stage builds are
-//! tested beside it, in `search/rows_tests.rs`.
+//! tested beside it, in `search/rows/tests.rs`.
 
 use super::{
     anchored::anchored_options,
     fixtures::{imported_rbc, yield_only_weights},
+    stand_ins::{imported, on_each},
 };
 use crate::{
     design::{Design, DesignSolveError},
@@ -121,13 +122,15 @@ fn reports_of(log: &[(usize, SearchStage)], stage: SearchStage) -> (usize, usize
 
 #[test]
 fn the_row_stage_spends_at_most_its_share_and_the_run_stays_inside_its_total() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let options = row_options(&design);
-    let config = config(100);
-    let (result, log) = run_logged(&design, &options, &config);
+    on_each(imported(), imported_rbc(), check_row_share);
+}
 
+fn check_row_share(design: &Design) {
+    let options = row_options(design);
+    let config = config(100);
+    let (result, log) = run_logged(design, &options, &config);
+
+    assert!(result.outcome.evaluations > 0, "the run searched");
     assert!(result.keep_look);
     let (reports, largest) = reports_of(&log, SearchStage::Rows);
     assert!(reports > 0, "the stage ran: {log:?}");
@@ -137,7 +140,7 @@ fn the_row_stage_spends_at_most_its_share_and_the_run_stays_inside_its_total() {
         "one report per evaluation, counting from one"
     );
 
-    let free = free_tier_indices_with(&design, &options).len();
+    let free = free_tier_indices_with(design, &options).len();
     // The coordinate stage's own soft cap may pass its budget by one candidate pair.
     let total = inclusive_max_evaluations_for(&config, options.keep_candidates, free) + 2;
     assert!(
@@ -153,14 +156,20 @@ fn the_row_stage_spends_at_most_its_share_and_the_run_stays_inside_its_total() {
 
 #[test]
 fn two_identical_keep_look_runs_give_equal_results() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let options = row_options(&design);
-    let config = config(80);
-    let (first, first_log) = run_logged(&design, &options, &config);
-    let (second, second_log) = run_logged(&design, &options, &config);
+    on_each(imported(), imported_rbc(), check_identical_runs);
+}
 
+fn check_identical_runs(design: &Design) {
+    let options = row_options(design);
+    let config = config(80);
+    let (first, first_log) = run_logged(design, &options, &config);
+    let (second, second_log) = run_logged(design, &options, &config);
+
+    assert!(first.outcome.evaluations > 0, "the run searched");
+    assert!(
+        reports_of(&first_log, SearchStage::Rows).0 > 0,
+        "the row stage is part of what is compared: {first_log:?}"
+    );
     assert_eq!(first_log, second_log);
     assert_eq!(first.outcome.changes, second.outcome.changes);
     assert_eq!(first.outcome.evaluations, second.outcome.evaluations);
@@ -179,14 +188,15 @@ fn two_identical_keep_look_runs_give_equal_results() {
 
 #[test]
 fn only_a_keep_look_run_that_asks_for_it_reports_the_row_stage() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
+    on_each(imported(), imported_rbc(), check_who_reports_rows);
+}
+
+fn check_who_reports_rows(design: &Design) {
     // The budget at which the row stage is known to run when it is asked for (the first test of
     // this file), so a stage that ran against the rule would show. The runs are stopped as soon
     // as they are past where it would have reported.
     let config = config(100);
-    let free = free_options(&design);
+    let free = free_options(design);
     let badged = free.clone().with_look_mode(false);
     let kept = free.clone().with_look_mode(true);
     assert_eq!(
@@ -203,8 +213,11 @@ fn only_a_keep_look_run_that_asks_for_it_reports_the_row_stage() {
         ("keep-look as the mode sets it", &kept),
         ("a row search without a look guard", &rows_without_guard),
     ] {
-        let log = run_until_past_the_rows(&design, options, &config);
-        assert!(!log.is_empty(), "{name}: the run reports progress");
+        let log = run_until_past_the_rows(design, options, &config);
+        assert!(
+            log.iter().any(|&(evaluations, _)| evaluations > 0),
+            "{name}: the run evaluates: {log:?}"
+        );
         assert_eq!(
             reports_of(&log, SearchStage::Rows).0,
             0,
@@ -213,7 +226,7 @@ fn only_a_keep_look_run_that_asks_for_it_reports_the_row_stage() {
     }
     // The same stop on a run that asks for the rows does see them, so the check above is not
     // empty.
-    let asked = run_until_past_the_rows(&design, &row_options(&design), &config);
+    let asked = run_until_past_the_rows(design, &row_options(design), &config);
     assert!(
         reports_of(&asked, SearchStage::Rows).0 > 0,
         "a keep-look run that asks for the row search reports it: {asked:?}"
@@ -222,11 +235,13 @@ fn only_a_keep_look_run_that_asks_for_it_reports_the_row_stage() {
 
 #[test]
 fn the_evaluation_counter_never_falls_from_the_rows_to_the_polish() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let options = row_options(&design);
-    let (_, log) = run_logged(&design, &options, &config(100));
+    on_each(imported(), imported_rbc(), check_counter);
+}
+
+fn check_counter(design: &Design) {
+    let options = row_options(design);
+    let (result, log) = run_logged(design, &options, &config(100));
+    assert!(result.outcome.evaluations > 0, "the run searched");
 
     let stages = [
         SearchStage::Rows,

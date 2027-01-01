@@ -10,6 +10,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme, ShellState, KitIcon, KitIcons, KitButton, KitCard, CIcons, H1, H2, Sub, Muted } from "../frame.slint";
 import { PairState } from "../pair_dialog.slint";
 import { ShaderCacheCard, ShaderCardState } from "../shader_card.slint";
+import { Bar } from "../parts.slint";
 
 /// One render running now: an interactive render of a device or a running job. The Rust side
 /// formats every text.
@@ -74,45 +75,16 @@ export global OverviewState {
     in property <string> jobs-sub;
 
     /// Renders running now.
-    in-out property <[OvLiveRow]> live;
+    in property <[OvLiveRow]> live;
     /// "2 active" or "nothing active".
     in property <string> live-note: "nothing active";
     /// The newest event first.
-    in-out property <[OvActivityRow]> activity;
+    in property <[OvActivityRow]> activity;
     /// Problems and warnings, one card each.
-    in-out property <[string]> warnings;
+    in property <[string]> warnings;
 
     /// What the signed-in role may do; the Connect buttons grey out when false.
     in property <bool> can-pair: false;
-}
-
-// A thin progress bar. With `determinate: false` a short segment sweeps along it instead.
-component Bar inherits Rectangle {
-    in property <float> value: 0;
-    in property <bool> determinate: true;
-    in property <color> ink: Theme.accent-cyan;
-    height: 6px;
-    border-radius: 3px;
-    background: Theme.bg-input;
-    clip: true;
-    accessible-role: AccessibleRole.progress-indicator;
-    accessible-label: "Progress";
-    accessible-value: root.determinate ? "" + Math.round(max(0.0, min(1.0, root.value)) * 100) + " percent" : "in progress";
-    if root.determinate: Rectangle {
-        x: 0px;
-        width: parent.width * max(0, min(1, root.value));
-        height: parent.height;
-        border-radius: 3px;
-        background: root.ink;
-    }
-    if !root.determinate: Rectangle {
-        // The segment is 30 % of the bar and travels from off the left edge to off the right.
-        width: parent.width * 0.3;
-        x: (Math.mod(animation-tick() / 1600ms, 1.0) * 1.3 - 0.3) * parent.width;
-        height: parent.height;
-        border-radius: 3px;
-        background: root.ink;
-    }
 }
 
 // A card heading: small capitals on the left, a note on the right.
@@ -194,7 +166,8 @@ component LiveRow inherits Rectangle {
         spacing: 12px;
         VerticalLayout {
             alignment: center;
-            KitIcon { d: CIcons.phone; size: 18px; ink: Theme.accent-cyan; }
+            // The owner may be a phone or a computer: the icon shows a render, not a device.
+            KitIcon { d: CIcons.chip; size: 18px; ink: Theme.accent-cyan; }
         }
         VerticalLayout {
             horizontal-stretch: 1;
@@ -333,11 +306,14 @@ export component OverviewPage inherits Rectangle {
             }
 
             // The shader cache, while the graphics card builds it (and a moment after).
-            if ShaderCardState.visible && !ShaderCardState.dismissed: ShaderCacheCard { }
+            if ShaderCardState.visible: ShaderCacheCard { }
+
+            if !OverviewState.loaded: Muted { text: "Loading…"; }
 
             // Status hero.
             KitCard {
-                height: 88px;
+                // The card grows with a long "Problem: <reason>" instead of cutting it.
+                height: max(88px, hero-text.preferred-height + 32px);
                 accessible-role: AccessibleRole.text;
                 accessible-label: OverviewState.hero-title + ". " + OverviewState.hero-sub + ". Address " + OverviewState.address + ". Uptime " + OverviewState.uptime;
                 HorizontalLayout {
@@ -356,13 +332,13 @@ export component OverviewPage inherits Rectangle {
                             KitIcon { x: 12px; y: 12px; d: CIcons.wifi; size: 24px; ink: root.hero-ink; }
                         }
                     }
-                    VerticalLayout {
+                    hero-text := VerticalLayout {
                         horizontal-stretch: 1;
                         min-width: 60px;
                         alignment: center;
                         spacing: 4px;
-                        H2 { text: OverviewState.hero-title; height: 22px; overflow: elide; }
-                        Muted { text: OverviewState.hero-sub; height: 14px; overflow: elide; }
+                        H2 { text: OverviewState.hero-title; wrap: word-wrap; }
+                        Muted { text: OverviewState.hero-sub; wrap: word-wrap; }
                     }
                     if OverviewState.address != "": Rectangle { width: 1px; background: Theme.border-subtle; }
                     if OverviewState.address != "": VerticalLayout {

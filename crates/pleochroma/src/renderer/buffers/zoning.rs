@@ -36,6 +36,15 @@
 //! * [`GpuZoneShape`] (112 bytes) x [`MAX_ZONES`]: one flattened shape, the numbers of
 //!   [`ExportedZone`](crate::optics::zoning::ExportedZone).
 //! * [`GpuZoneAbsorption`] (400 bytes) x [`MAX_ZONES`]: the band sets of zone `i + 1`.
+//! * `sides` ([`ZONE_SIDE_VECS`] x [`MAX_ZONES`] 16-byte vectors, 384 bytes), last in the table
+//!   so every earlier offset stays: two `(cos, sin)` pairs per vector, entry
+//!   `j * ZONE_SIDE_VECS + k / 2` holding side `k` of zone `j` (`.xy` for even `k`, `.zw` for
+//!   odd `k`), the side normals of a prism zone as the f32 kernel evaluates them. The shader
+//!   reads them and calls no `sin` or `cos`. Unused entries are zero.
+//! * `gauss` ([`ZONE_GAUSS_POINTS`] `(node, weight)` pairs, 64 bytes), the last field: the
+//!   8-point Gauss-Legendre rule of the soft bands, from [`ZoneKernelF32::GAUSS_NODES`] and
+//!   [`ZoneKernelF32::GAUSS_WEIGHTS`], so the shader holds no copy of the constants. The
+//!   whole table is 2576 bytes.
 //!
 //! The BASE zone's bands are not in the table: the zoning's base tensor is written into the
 //! material's ordinary `o_ray_bands`/`e_ray_bands`/`beta_ray_bands` by
@@ -48,8 +57,9 @@ use core::mem::offset_of;
 use super::material::{GpuAbsorptionBand, MAX_ABSORPTION_BANDS, empty_bands, encode_bands};
 use crate::optics::{
     absorption::AbsorptionTensor,
-    materials::{AbsorptionUnit, GemMaterial},
-    zoning::{MAX_ZONES, SOFT_SUBDIV, ZoneKernelF32, ZoneShape, ZonedAbsorption},
+    materials::{GemMaterial, MaterialProblem},
+    raytracer::zoned::zoned_path_scale,
+    zoning::{MAX_PRISM_SIDES, MAX_ZONES, ZoneKernelF32, ZoneShape, ZonedAbsorption},
 };
 
 /// Gauss-Legendre pieces per boundary band on the GPU (the `SOFT_SUBDIV` of the CPU kernel).
@@ -58,17 +68,23 @@ use crate::optics::{
 /// shader edit. It stays at the CPU value so both kernels integrate the boundary alike. To
 /// trade accuracy for speed, lower it (8, then 4) and re-run the soft-boundary GPU-vs-CPU
 /// comparisons (`estimator_check::run_image_comparison_zoned` with
-/// `ZonedImageCase::SoftBicolour` and `SoftWatermelon`) after each step.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "const context cannot use try_from; SOFT_SUBDIV is a small subdivision count (16)"
-)]
-pub const GPU_SOFT_SUBDIV: u32 = SOFT_SUBDIV as u32;
+/// `ZonedImageCase::SoftBicolor` and `SoftWatermelon`) after each step.
+///
+/// A literal, because a `const` cannot convert `SOFT_SUBDIV` without a truncating cast; the test
+/// `the_gpu_soft_subdivision_is_the_cpu_one` keeps the two equal.
+pub const GPU_SOFT_SUBDIV: u32 = 16;
 
 /// `GpuZoneShape::flags` bit: sector span above pi.
 pub const ZONE_FLAG_WIDE: u32 = 1;
 /// `GpuZoneShape::flags` bit: sector span of a full turn.
 pub const ZONE_FLAG_FULL: u32 = 2;
+
+/// 16-byte vectors of the side table per zone: two `(cos, sin)` pairs each, so half of
+/// [`MAX_PRISM_SIDES`].
+pub const ZONE_SIDE_VECS: usize = MAX_PRISM_SIDES as usize / 2;
+
+/// Points of the Gauss-Legendre rule of the soft bands (`ZONE_GL_POINTS` of the WGSL table).
+pub const ZONE_GAUSS_POINTS: usize = ZoneKernelF32::GAUSS_NODES.len();
 
 /// The table header; see the module docs.
 #[repr(C)]
@@ -142,6 +158,12 @@ pub struct GpuZoneTable {
     pub shapes: [GpuZoneShape; MAX_ZONES],
     /// The shaped zones' band sets.
     pub absorption: [GpuZoneAbsorption; MAX_ZONES],
+    /// The prism side normals: entry `j * ZONE_SIDE_VECS + k / 2` holds the `(cos, sin)` of
+    /// side `k` of zone `j` (`.xy` for even `k`, `.zw` for odd `k`); see the module docs.
+    pub sides: [[f32; 4]; MAX_ZONES * ZONE_SIDE_VECS],
+    /// The Gauss-Legendre rule of the soft bands, `(node, weight)` per point: the f32 kernel's
+    /// [`ZoneKernelF32::GAUSS_NODES`] and [`ZoneKernelF32::GAUSS_WEIGHTS`]. Zero when unzoned.
+    pub gauss: [[f32; 2]; ZONE_GAUSS_POINTS],
 }
 
 const _: () = {
@@ -175,7 +197,12 @@ const _: () = {
     assert!(offset_of!(GpuZoneTable, header) == 0);
     assert!(offset_of!(GpuZoneTable, shapes) == 80);
     assert!(offset_of!(GpuZoneTable, absorption) == 528);
-    assert!(size_of::<GpuZoneTable>() == 2128);
+    assert!(offset_of!(GpuZoneTable, sides) == 2128);
+    assert!(ZONE_SIDE_VECS == 6);
+    assert!(offset_of!(GpuZoneTable, gauss) == 2512);
+    assert!(ZONE_GAUSS_POINTS == 8);
+    assert!(size_of::<GpuZoneTable>() == 2512 + 8 * 8);
+    assert!(size_of::<GpuZoneTable>() == 2576);
     // The WGSL struct alignment of the table is 16: its size must be a multiple of that.
     assert!(size_of::<GpuZoneTable>().is_multiple_of(16));
 };
@@ -189,19 +216,35 @@ pub enum GpuZoneDecline {
     Scattering,
     /// [`ZonedAbsorption::validate`] failed.
     Invalid,
+    /// A zoned material needs per-millimetre absorption and a positive finite path scale.
+    InvalidPathScale,
+    /// The material violates the shared physics invariants.
+    InvalidMaterial(MaterialProblem),
     /// A band set (of the material or of a zone) has more than [`MAX_ABSORPTION_BANDS`] bands
     /// (the GPU would truncate it).
     TooManyBands,
 }
 
-impl core::fmt::Display for GpuZoneDecline {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
+impl GpuZoneDecline {
+    /// The constraint that prevents encoding the material.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
             Self::MeshShell => "a mesh-shell zone is CPU only",
             Self::Scattering => "a zoned stone with a scattering haze is CPU only",
             Self::Invalid => "the zoning is invalid",
+            Self::InvalidPathScale => {
+                "the zoning requires per-millimetre absorption and a positive finite path scale"
+            }
+            Self::InvalidMaterial(_) => "the material is invalid",
             Self::TooManyBands => "the material has more absorption bands than the GPU holds",
-        })
+        }
+    }
+}
+
+impl core::fmt::Display for GpuZoneDecline {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.message())
     }
 }
 
@@ -220,14 +263,14 @@ const fn pad4(v: [f32; 3]) -> [f32; 4] {
     [v[0], v[1], v[2], 0.0]
 }
 
-fn encode_absorption(tensor: &AbsorptionTensor) -> GpuZoneAbsorption {
-    let (o_ray_bands, o_ray_band_count) = encode_bands(&tensor.o_ray);
-    let (e_ray_bands, e_ray_band_count) = encode_bands(&tensor.e_ray);
+fn encode_absorption(tensor: &AbsorptionTensor) -> Result<GpuZoneAbsorption, GpuZoneDecline> {
+    let (o_ray_bands, o_ray_band_count) = encode_bands(&tensor.o_ray)?;
+    let (e_ray_bands, e_ray_band_count) = encode_bands(&tensor.e_ray)?;
     let (beta_ray_bands, beta_ray_band_count) = tensor
         .beta_ray
         .as_deref()
-        .map_or_else(empty_bands, encode_bands);
-    GpuZoneAbsorption {
+        .map_or_else(|| Ok(empty_bands()), encode_bands)?;
+    Ok(GpuZoneAbsorption {
         o_ray_band_count,
         e_ray_band_count,
         has_beta_ray: u32::from(tensor.beta_ray.is_some()),
@@ -235,7 +278,7 @@ fn encode_absorption(tensor: &AbsorptionTensor) -> GpuZoneAbsorption {
         o_ray_bands,
         e_ray_bands,
         beta_ray_bands,
-    }
+    })
 }
 
 impl GpuZoneTable {
@@ -249,24 +292,11 @@ impl GpuZoneTable {
     /// # Panics
     /// Panics if the zone count exceeds `u32::MAX`, which the capped GPU table never allows.
     pub fn encode(zoning: &ZonedAbsorption) -> Result<Self, GpuZoneDecline> {
-        if zoning
-            .zones
-            .iter()
-            .any(|zone| matches!(zone.shape, ZoneShape::MeshShell { .. }))
-        {
-            return Err(GpuZoneDecline::MeshShell);
-        }
-        if zoning.validate().is_err() {
-            return Err(GpuZoneDecline::Invalid);
-        }
-        if !tensor_fits(&zoning.base.tensor)
-            || zoning
-                .zones
-                .iter()
-                .any(|z| !tensor_fits(&z.absorption.tensor))
-        {
-            return Err(GpuZoneDecline::TooManyBands);
-        }
+        check_zoning(zoning)?;
+        Self::encode_validated(zoning)
+    }
+
+    fn encode_validated(zoning: &ZonedAbsorption) -> Result<Self, GpuZoneDecline> {
         let kernel = ZoneKernelF32::new(zoning).ok_or(GpuZoneDecline::MeshShell)?;
         let ex = kernel.export();
 
@@ -293,93 +323,127 @@ impl GpuZoneTable {
                 x: pad4(zone.x),
                 e: [zone.e0[0], zone.e0[1], zone.e1[0], zone.e1[1]],
             };
-            table.absorption[i] = encode_absorption(&zoning.zones[i].absorption.tensor);
+            table.absorption[i] = encode_absorption(&zoning.zones[i].absorption.tensor)?;
+            for (k, side) in zone.sides.iter().enumerate() {
+                let vector = &mut table.sides[i * ZONE_SIDE_VECS + k / 2];
+                let at = (k % 2) * 2;
+                vector[at] = side[0];
+                vector[at + 1] = side[1];
+            }
+        }
+        for (slot, (&node, &weight)) in table.gauss.iter_mut().zip(
+            ZoneKernelF32::GAUSS_NODES
+                .iter()
+                .zip(ZoneKernelF32::GAUSS_WEIGHTS.iter()),
+        ) {
+            *slot = [node, weight];
         }
         Ok(table)
     }
 }
 
-/// Why `material` cannot be rendered on the GPU because of its zones, or `None` when it has
-/// no zones or the GPU can render them.
-///
-/// This is the zone-only half of
-/// [`gpu_material_decline`], which `GemMaterial::gpu_supported` consults.
-#[must_use]
-pub fn gpu_zoning_decline(material: &GemMaterial) -> Option<GpuZoneDecline> {
-    zone_upload(material).err()
+fn check_zoning(zoning: &ZonedAbsorption) -> Result<(), GpuZoneDecline> {
+    if zoning
+        .zones
+        .iter()
+        .any(|zone| matches!(zone.shape, ZoneShape::MeshShell { .. }))
+    {
+        return Err(GpuZoneDecline::MeshShell);
+    }
+    if !tensor_fits(&zoning.base.tensor)
+        || zoning
+            .zones
+            .iter()
+            .any(|zone| !tensor_fits(&zone.absorption.tensor))
+    {
+        return Err(GpuZoneDecline::TooManyBands);
+    }
+    zoning.validate().map_err(|_| GpuZoneDecline::Invalid)?;
+    Ok(())
 }
 
-/// The one decision behind the zone upload: the absorption tensor and zone table `material` is
-/// uploaded with, or why its zones cannot be rendered on the GPU.
-///
-/// A material without zones uploads its own tensor and an all-zero table. A zoned material
-/// uploads the zoning's BASE tensor and the encoded table, unless a scattering host without
-/// oriented inclusions (a haze that is NaN counts as one) or the encoder declines it.
-/// [`gpu_zoning_decline`] is the `Err` of this function and [`material_parts`] its `Ok` or the
-/// unzoned fallback, so the two cannot disagree.
-pub(super) fn zone_upload(
-    material: &GemMaterial,
-) -> Result<(&AbsorptionTensor, GpuZoneTable), GpuZoneDecline> {
+/// Why the material's positional absorption profile cannot be rendered on the GPU.
+#[must_use]
+pub fn gpu_zoning_decline(material: &GemMaterial) -> Option<GpuZoneDecline> {
+    checked_zoning(material).err()
+}
+
+fn checked_zoning(material: &GemMaterial) -> Result<Option<&ZonedAbsorption>, GpuZoneDecline> {
     let Some(zoning) = material.zoning.as_ref() else {
-        return Ok((&material.absorption, GpuZoneTable::zeroed()));
+        return Ok(None);
     };
-    // The CPU tracer builds no zone cache for a material that is not per-millimetre (the zones
-    // are in millimetres), so it traces it unzoned; the upload does the same.
-    if material.absorption_unit != AbsorptionUnit::PerMm {
-        return Ok((&material.absorption, GpuZoneTable::zeroed()));
+    if zoned_path_scale(material).is_none() {
+        return Err(GpuZoneDecline::InvalidPathScale);
     }
     if !(material.scattering_sigma_s <= 0.0 || material.oriented_inclusions().is_some()) {
         return Err(GpuZoneDecline::Scattering);
     }
-    GpuZoneTable::encode(zoning).map(|table| (&zoning.base.tensor, table))
+    check_zoning(zoning)?;
+    Ok(Some(zoning))
 }
 
-/// Why `material` cannot be rendered on the GPU, or `None` when it can.
-///
-/// Its own band sets must fit [`MAX_ABSORPTION_BANDS`] (the material encoder truncates a longer
-/// set, so the GPU would render fewer bands than the CPU), then [`gpu_zoning_decline`] runs for
-/// the zones. `GemMaterial::gpu_supported` is `true` exactly when this is `None`.
+fn checked_material(material: &GemMaterial) -> Result<Option<&ZonedAbsorption>, GpuZoneDecline> {
+    if !tensor_fits(&material.absorption) {
+        return Err(GpuZoneDecline::TooManyBands);
+    }
+    let zoning = checked_zoning(material)?;
+    material
+        .validate()
+        .map_err(GpuZoneDecline::InvalidMaterial)?;
+    Ok(zoning)
+}
+
+/// Why a material cannot be rendered on the GPU, shared with the direct encoder.
 #[must_use]
 pub fn gpu_material_decline(material: &GemMaterial) -> Option<GpuZoneDecline> {
-    if !tensor_fits(&material.absorption) {
-        return Some(GpuZoneDecline::TooManyBands);
-    }
-    gpu_zoning_decline(material)
+    checked_material(material).err()
 }
 
-/// The absorption tensor and zone table a material is uploaded with: for a renderable zoned
-/// material the zoning's BASE tensor (so the shader's hoisted per-ray arrays are the base
-/// zone's, whatever `GemMaterial::absorption` holds) and the encoded table; otherwise the
-/// material's own tensor and an all-zero table (`zone_count == 0`, i.e. unzoned).
-pub(super) fn material_parts(material: &GemMaterial) -> (&AbsorptionTensor, GpuZoneTable) {
-    zone_upload(material).unwrap_or_else(|_| (&material.absorption, GpuZoneTable::zeroed()))
+/// The tensor and zone table used by the GPU upload after checking material capability.
+pub(super) fn material_parts(
+    material: &GemMaterial,
+) -> Result<(&AbsorptionTensor, GpuZoneTable), GpuZoneDecline> {
+    checked_material(material)?.map_or_else(
+        || Ok((&material.absorption, GpuZoneTable::zeroed())),
+        |zoning| GpuZoneTable::encode_validated(zoning).map(|table| (&zoning.base.tensor, table)),
+    )
 }
+
+#[cfg(all(test, feature = "gpu"))]
+mod band_limits_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::GpuGemMaterial, *};
     use crate::optics::{
         absorption::AbsorptionBand,
         zoning::{
-            K_CYL, K_HALF, K_NONE, K_PRISM, K_SECTOR, K_SLAB, Zone, ZoneAbsorption, ZoneFrame,
+            K_CYL, K_HALF, K_NONE, K_PRISM, K_SECTOR, K_SLAB, SOFT_SUBDIV, Zone, ZoneAbsorption,
+            ZoneFrame,
         },
     };
     use glam::DVec3;
 
     const TABLE_WGSL: &str = include_str!("../shaders/zoning/01_zone_table.wgsl");
 
+    /// The GPU's boundary-band piece count is the CPU kernel's.
+    #[test]
+    fn the_gpu_soft_subdivision_is_the_cpu_one() {
+        assert_eq!(usize::try_from(GPU_SOFT_SUBDIV).ok(), Some(SOFT_SUBDIV));
+    }
+
     fn tensor(peak: f32) -> AbsorptionTensor {
         AbsorptionTensor::isotropic(vec![AbsorptionBand::new(560.0, 60.0, peak)])
     }
 
-    fn half_space(normal: DVec3, offset: f64, peak: f32) -> Zone {
+    pub(super) fn half_space(normal: DVec3, offset: f64, peak: f32) -> Zone {
         Zone {
             shape: ZoneShape::HalfSpace { normal, offset },
             absorption: ZoneAbsorption::per_mm(tensor(peak)),
         }
     }
 
-    fn zoning_with(zones: Vec<Zone>) -> ZonedAbsorption {
+    pub(super) fn zoning_with(zones: Vec<Zone>) -> ZonedAbsorption {
         ZonedAbsorption {
             frame: ZoneFrame::IDENTITY,
             base: ZoneAbsorption::per_mm(tensor(0.05)),
@@ -418,7 +482,7 @@ mod tests {
     #[test]
     fn an_unzoned_material_gets_an_all_zero_table_and_its_own_bands() {
         let material = GemMaterial::diamond();
-        let (absorption, table) = material_parts(&material);
+        let (absorption, table) = material_parts(&material).expect("valid plain material");
         assert_eq!(absorption, &material.absorption);
         assert_eq!(table.header.zone_count, 0);
         assert!(bytemuck::bytes_of(&table).iter().all(|&b| b == 0));
@@ -451,6 +515,19 @@ mod tests {
             0.7f32.to_bits()
         );
         assert_eq!(table.absorption[2].o_ray_band_count, 0);
+        assert_eq!(table.gauss.len(), ZONE_GAUSS_POINTS);
+        for (g, pair) in table.gauss.iter().enumerate() {
+            assert_eq!(
+                pair[0].to_bits(),
+                ZoneKernelF32::GAUSS_NODES[g].to_bits(),
+                "node {g}"
+            );
+            assert_eq!(
+                pair[1].to_bits(),
+                ZoneKernelF32::GAUSS_WEIGHTS[g].to_bits(),
+                "weight {g}"
+            );
+        }
     }
 
     #[test]
@@ -459,21 +536,36 @@ mod tests {
             GemMaterial::diamond().with_zoning(zoning_with(vec![half_space(DVec3::X, 0.0, 0.4)]));
         // Make the plain tensor disagree with the base zone: the GPU must follow the zones.
         material.absorption = tensor(9.0);
-        let (absorption, table) = material_parts(&material);
+        let (absorption, table) = material_parts(&material).expect("valid zoned material");
         assert_eq!(absorption, &tensor(0.05));
         assert_eq!(table.header.zone_count, 1);
     }
 
     #[test]
-    fn a_zoned_material_that_is_not_per_millimetre_uploads_unzoned() {
-        let mut material =
+    fn invalid_zoned_units_or_path_scales_decline_without_an_upload() {
+        use crate::optics::materials::AbsorptionUnit;
+        let material =
             GemMaterial::diamond().with_zoning(zoning_with(vec![half_space(DVec3::X, 0.0, 0.4)]));
-        material.absorption_unit = AbsorptionUnit::ModelUnit;
-        material.absorption = tensor(9.0);
-        let (absorption, table) = material_parts(&material);
-        assert_eq!(absorption, &tensor(9.0));
-        assert_eq!(table.header.zone_count, 0);
-        assert_eq!(gpu_zoning_decline(&material), None);
+        assert!(GpuGemMaterial::try_encode(&material).is_ok());
+        for (unit, scale) in [
+            (AbsorptionUnit::ModelUnit, 1.0),
+            (AbsorptionUnit::PerMm, 0.0),
+            (AbsorptionUnit::PerMm, -1.0),
+            (AbsorptionUnit::PerMm, f32::NAN),
+            (AbsorptionUnit::PerMm, f32::INFINITY),
+        ] {
+            let mut invalid = material.clone();
+            invalid.absorption_unit = unit;
+            invalid.absorption_path_scale = scale;
+            assert_eq!(
+                gpu_material_decline(&invalid),
+                Some(GpuZoneDecline::InvalidPathScale)
+            );
+            assert!(matches!(
+                GpuGemMaterial::try_encode(&invalid),
+                Err(GpuZoneDecline::InvalidPathScale)
+            ));
+        }
     }
 
     #[test]
@@ -504,7 +596,7 @@ mod tests {
             Some(GpuZoneDecline::Scattering)
         );
 
-        // A haze that is NaN is declined, and uploads unzoned like any other declined material.
+        // A haze that is NaN cannot produce a zone upload.
         let mut nan_haze =
             GemMaterial::diamond().with_zoning(zoning_with(vec![half_space(DVec3::X, 0.0, 0.4)]));
         nan_haze.scattering_sigma_s = f32::NAN;
@@ -512,7 +604,10 @@ mod tests {
             gpu_zoning_decline(&nan_haze),
             Some(GpuZoneDecline::Scattering)
         );
-        assert_eq!(material_parts(&nan_haze).1.header.zone_count, 0);
+        assert!(matches!(
+            GpuGemMaterial::try_encode(&nan_haze),
+            Err(GpuZoneDecline::Scattering)
+        ));
 
         let many = AbsorptionTensor::isotropic(
             (0..=MAX_ABSORPTION_BANDS)
@@ -532,14 +627,24 @@ mod tests {
         assert_eq!(gpu_zoning_decline(&fine), None);
         assert!(fine.gpu_supported());
         assert!(!with_mesh.gpu_supported());
+        assert!(matches!(
+            GpuGemMaterial::try_encode(&too_many),
+            Err(GpuZoneDecline::TooManyBands)
+        ));
+        assert!(matches!(
+            GpuGemMaterial::try_encode(&with_mesh),
+            Err(GpuZoneDecline::MeshShell)
+        ));
     }
 
-    fn rows(count: usize) -> Vec<[f32; 3]> {
+    pub(super) fn rows(count: usize) -> Vec<[f32; 3]> {
         (0..count)
             .map(|i| [10.0f32.mul_add(i as f32, 450.0), 20.0, 0.1])
             .collect()
     }
 
+    /// `gpu_supported` is a real predicate, not "unconditionally true": a material with
+    /// more bands than the GPU encoding holds is declined, and exactly the capacity is not.
     #[test]
     fn nine_bands_on_an_unzoned_material_route_to_the_cpu() {
         let nine =
@@ -564,7 +669,7 @@ mod tests {
                 .map(|i| AbsorptionBand::new(10.0f32.mul_add(i as f32, 450.0), 20.0, 0.1))
                 .collect()
         };
-        let mut material = GemMaterial::diamond();
+        let mut material = GemMaterial::by_name("Peridot").expect("biaxial host");
         material.absorption = AbsorptionTensor {
             o_ray: bands(1),
             e_ray: bands(1),
@@ -625,5 +730,68 @@ mod tests {
         assert_eq!(table.shapes[1].kind, K_SECTOR);
         assert_eq!(table.shapes[1].flags & ZONE_FLAG_WIDE, ZONE_FLAG_WIDE);
         assert_eq!(table.shapes[1].flags & ZONE_FLAG_FULL, 0);
+    }
+
+    /// The prism side normals the shader reads are the host's. For prisms of 3, 5 and 12
+    /// sides with a non-zero phase (in zone slot 1, behind a half space), every encoded
+    /// `(cos, sin)` is bit-equal to the f32 kernel's own side normal
+    /// (`phase + 2 pi k / n_sides`, evaluated in f32 as `ZoneKernelF32` does), the unused
+    /// entries and the other zones' entries are zero, and the shader has no `sin` or `cos`
+    /// left to disagree with.
+    #[test]
+    fn the_encoded_prism_sides_are_the_f32_kernels_sides() {
+        const TWO_PI: f32 = 2.0 * std::f32::consts::PI;
+        assert_eq!(MAX_PRISM_SIDES, 12);
+        let phase = 0.37_f32;
+        for n_sides in [3_u8, 5, 12] {
+            let prism = Zone {
+                shape: ZoneShape::CoaxialPrism {
+                    axis_point: DVec3::ZERO,
+                    axis_dir: DVec3::Z,
+                    n_sides: u32::from(n_sides),
+                    r_in: 0.0,
+                    r_out: 1.0,
+                    phase: f64::from(phase),
+                },
+                absorption: ZoneAbsorption::per_mm(tensor(0.3)),
+            };
+            let zoning = zoning_with(vec![half_space(DVec3::X, 0.0, 0.4), prism]);
+            let table = GpuZoneTable::encode(&zoning).expect("encodable");
+            let exported = ZoneKernelF32::new(&zoning).expect("no mesh").export();
+            let side = |zone: usize, k: usize| -> [f32; 2] {
+                let vector = table.sides[zone * ZONE_SIDE_VECS + k / 2];
+                let at = (k % 2) * 2;
+                [vector[at], vector[at + 1]]
+            };
+            for (k, exported_side) in exported.zones[1]
+                .sides
+                .iter()
+                .enumerate()
+                .take(MAX_PRISM_SIDES as usize)
+            {
+                let want = if k < usize::from(n_sides) {
+                    let k_f32 = f32::from(u8::try_from(k).expect("at most 12 sides"));
+                    let angle = phase + TWO_PI * k_f32 / f32::from(n_sides);
+                    [angle.cos(), angle.sin()]
+                } else {
+                    [0.0, 0.0]
+                };
+                assert_eq!(
+                    side(1, k).map(f32::to_bits),
+                    want.map(f32::to_bits),
+                    "side {k} of {n_sides}"
+                );
+                assert_eq!(
+                    side(1, k).map(f32::to_bits),
+                    exported_side.map(f32::to_bits),
+                    "side {k} of {n_sides} against the kernel's export"
+                );
+                for other in [0, 2, 3] {
+                    assert_eq!(side(other, k), [0.0, 0.0], "zone {other}, side {k}");
+                }
+            }
+        }
+        let kernel = include_str!("../shaders/zoning/02_zone_kernel.wgsl");
+        assert!(!kernel.contains("sin(") && !kernel.contains("cos("));
     }
 }

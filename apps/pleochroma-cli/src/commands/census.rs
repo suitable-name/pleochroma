@@ -21,7 +21,9 @@
 //! `--out-dir` writes the retargeted `.psdd` of every Valid row, so any row can be opened in
 //! the editor and the Compare window. Progress (one line per design) goes to standard error.
 
-mod load;
+#[cfg(test)]
+mod diagnostics_tests;
+pub(super) mod load;
 mod measure;
 mod percentiles;
 mod report;
@@ -73,7 +75,7 @@ fn collect(
             dir.display()
         )));
     }
-    let probe = gallery_design(1);
+    let probe = gallery_design(1).map_err(|error| CliError::design(error.to_string()))?;
     for target in &args.targets {
         resolve_scoring(&probe, &catalogue, Some(target))?;
     }
@@ -86,6 +88,9 @@ fn collect(
     let (mut rows, mut files) = (Vec::new(), Vec::new());
     for (number, source) in sources.iter().enumerate() {
         let subject = load::open_subject(source, library.as_ref());
+        if let Some(loaded) = &subject.loaded {
+            let _ = write!(progress, "{}", loaded.all_note_lines());
+        }
         let output = catch_unwind(AssertUnwindSafe(|| process(&subject, &context)))
             .unwrap_or_else(|payload| panicked(&subject, &*payload));
         let Output {

@@ -18,6 +18,8 @@ struct GpuWhittedParams {
     bin_weights: array<vec4<f32>, 40>,
     tray_shadow: vec4<f32>, tray_shadow_layout: vec4<u32>,
     tray_mirror: vec4<f32>,
+    // The zenith of the sky (not the optic axis, which is `axis`).
+    sky_axis: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> wt_camera: WtCamera;
 @group(0) @binding(1) var<uniform> wt: GpuWhittedParams;
@@ -83,6 +85,9 @@ fn wt_transmission(length: f32, axial: f32) -> vec3<f32> {
     return sum * (1.0 / f32(modes));
 }
 fn wt_max_weight(weight: vec3<f32>) -> f32 { return max(max(weight.x, weight.y), weight.z); }
+// whitted::MAX_DEPTH twin: the chain never runs deeper, whatever the uniform says.
+const WT_MAX_DEPTH: u32 = 128u;
+fn wt_depth_cap() -> u32 { return min(wt.modes.z, WT_MAX_DEPTH); }
 fn wt_keeps(weight: vec3<f32>, depth: u32) -> bool {
-    return depth <= wt.modes.z && wt_max_weight(weight) >= wt.values.y;
+    return depth <= wt_depth_cap() && wt_max_weight(weight) >= wt.values.y;
 }

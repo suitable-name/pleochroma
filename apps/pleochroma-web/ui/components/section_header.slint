@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // A 24px collapsible-section header: chevron, muted title and a right-side `@children`
 // slot. Owns no state: the caller drives `collapsed` and hides its own body.
@@ -8,11 +9,21 @@ export component SectionHeader inherits Rectangle {
     callback toggled();
 
     height: 24px;
-    background: touch.has-hover ? Theme.bg-card-hover : transparent;
+    background: press.has_hover ? Theme.bg-card-hover : transparent;
     border-radius: Theme.radius-sm;
+    border-width: press.held ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-description: press.said;
+    accessible-action-default => {
+        root.toggled();
+    }
 
-    touch := TouchArea {
-        clicked => { root.toggled(); }
+    // First: what the caller puts into the heading lies above it.
+    press := KitPress {
+        hint: root.collapsed ? "Open this section." : "Fold this section.";
+        pressed => { root.toggled(); }
     }
 
     HorizontalLayout {

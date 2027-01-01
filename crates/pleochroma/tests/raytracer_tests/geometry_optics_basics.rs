@@ -12,6 +12,7 @@ use pleochroma::{
     },
 };
 
+/// The exact plane count (74), not a lower bound.
 #[test]
 fn test_standard_round_brilliant_planes() {
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -71,9 +72,10 @@ fn test_ray_polyhedron_intersection_from_inside_exits() {
     );
 }
 
+/// The orbit is checked at a nonzero yaw and pitch, not only at yaw 0, pitch 0.
 #[test]
 fn test_camera_generation_and_orbit() {
-    let cam = Camera::new(0.0, 0.0, 3.0, 45.0);
+    let cam = Camera::new(0.0, 0.0, 3.0, 45.0).expect("a fixed pose is a valid camera");
     let ray = cam.generate_ray(400.0, 300.0, 800.0, 600.0, 0.0, 0.0);
     assert!((ray.origin.z - 3.0).abs() < 1e-3);
     assert!((ray.dir.z - (-1.0)).abs() < 1e-3);
@@ -81,7 +83,7 @@ fn test_camera_generation_and_orbit() {
     // An orbited pose: the eye sits on the sphere of radius 3 at the given yaw and pitch and
     // the centre ray looks at the origin.
     let (yaw, pitch) = (0.5f32, 0.3f32);
-    let cam = Camera::new(yaw, pitch, 3.0, 45.0);
+    let cam = Camera::new(yaw, pitch, 3.0, 45.0).expect("a fixed pose is a valid camera");
     let ray = cam.generate_ray(400.0, 300.0, 800.0, 600.0, 0.0, 0.0);
     let want_origin = Vec3::new(
         3.0 * pitch.cos() * yaw.sin(),
@@ -126,6 +128,7 @@ fn test_stokes_mueller_brewster_polarization() {
     );
 }
 
+/// The walk-off has an upper bound (2 degrees) as well as a lower one.
 #[test]
 fn test_birefringent_walk_off_moissanite() {
     let moissanite = GemMaterial::by_name("Synthetic Moissanite").unwrap();

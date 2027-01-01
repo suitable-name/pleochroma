@@ -1,7 +1,9 @@
 // Optical metrics globals (`src/metrics`): the Render tab's HUD and the Tilt Performance
 // dialog. Exported from `app.slint` so Rust can use them as types.
 
-// The five metrics of the rendered frame, computed in the analysis Worker.
+// The five metrics of the rendered frame, computed in the analysis Worker, and the HUD's
+// figures from the render settings: the traced material's Crystal Axis angle and whether it
+// doubles.
 export global MetricsModel {
     // Numbers below are valid.
     in property <bool> has-metrics: false;
@@ -10,18 +12,37 @@ export global MetricsModel {
     in property <bool> pending: false;
     // Why there are none ("" when there are, or when nothing is being measured).
     in property <string> status-text: "";
-    // What the numbers were scored under when that is not the preset the viewport shows:
-    // "Scored under the HDR map", or the fallback naming the preset when the analysis
-    // Worker holds no map ("" otherwise).
+    // The figures cards' caption for what these numbers were scored under: "Under ..., head
+    // shadow n degrees", with ", map not loaded" after a map the analysis Worker did not
+    // hold (`MetricsResultData::read_out_caption`).
     in property <string> scored-under-text: "";
+    // The sentence about a glowing material, on its own line ("" otherwise).
+    in property <string> glow-note-text: "";
     in property <float> brilliance-pct: 0;
     in property <float> fire-index: 0;
     in property <float> scintillation-pct: 0;
+    // Whether Fire and Scintillation were measured; the HUD draws the kit's sign for one that
+    // was not.
+    in property <bool> fire-measured: true;
+    in property <bool> scintillation-measured: true;
     in property <float> windowing-pct: 0;
     in property <float> extinction-pct: 0;
+    // The figures above which the HUD flags Windowing and Extinction, set at startup from
+    // `pleochroma_editor::figure_limits`.
+    in property <float> windowing-flag-pct;
+    in property <float> extinction-flag-pct;
+    out property <bool> windowing-flagged: windowing-pct > windowing-flag-pct;
+    out property <bool> extinction-flagged: extinction-pct > extinction-flag-pct;
+    // The angle between the stone's shown crystal axis and the table normal ("12°"), empty
+    // for an isotropic material or while no material resolves
+    // (`pleochroma_web_core::settings::axis::axis_angle_text`).
+    in property <string> axis-text: "";
     // The mean angular separation of the two images in a birefringent stone, arcminutes
-    // (0 for an isotropic one: the HUD shows the line only above 0).
+    // (shown in the HUD while `doubling-shown`: the traced material is anisotropic).
     in property <float> doubling-arcmin: 0;
+    // Whether the HUD shows Doubling: the traced material is anisotropic (a uniaxial or
+    // biaxial stone doubles; an isotropic one never does).
+    in property <bool> doubling-shown: false;
     // The pattern Contrast, 0 to 100 (shown only when `has-aset`: the Worker measured it).
     in property <float> contrast: 0;
     // Contrast and the zones line below are valid.
@@ -60,13 +81,16 @@ export global TiltModel {
     in property <[string]> brilliance-paths: [];
     in property <[string]> extinction-paths: [];
     in property <[string]> windowing-paths: [];
+    // The Tilt to Window badge of the curves on screen; empty (no badge) while a sweep runs,
+    // after one that did not finish, over stale curves and where the sweep could not tell.
+    in property <string> tilt-to-window: "";
 
     // The dialog was opened: Rust starts a sweep if there are no current curves.
     callback opened();
     callback run();
     callback cancel();
 
-    // The Tilt Curve pills' shared open/close.
+    // The Tilt Chart pills' shared open/close.
     public function toggle-dialog() {
         open = !open;
         if open {

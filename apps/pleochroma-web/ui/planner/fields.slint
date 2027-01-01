@@ -1,0 +1,111 @@
+import { Theme } from "../components/theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { WrapText } from "@pleochroma-kit/components/kit/wrap_text.slint";
+
+// Small text and scroll parts of the Rough Planner screen, taken from the desktop's
+// `components/rough_planner/fields.slint`.
+//
+// - `NoteText`: the answer to an action, colored by its level and read out by a screen reader.
+// - `Chevron`: an expander chevron drawn with Path.
+// - `ScrollFade`: the soft fade at the bottom of a scrolling area that has more below.
+// - `ElidedText`: a single line of text that shows an ellipsis instead of pushing its row wider.
+
+// The answer to an action. Level: 0 neutral, 1 good, 2 weak, 3 error, which is said at once.
+export component NoteText inherits WrapText {
+    in property <int> level;
+    font_size: 11px;
+    text_color: root.level == 3 ? Theme.danger
+        : (root.level == 2 ? Theme.accent-amber
+        : (root.level == 1 ? Theme.success : Theme.text-secondary));
+    live: true;
+    urgent: root.level == 3;
+}
+
+// An expander chevron drawn with Path (never unicode glyphs).
+export component Chevron inherits Rectangle {
+    in property <bool> open: false;
+    in property <color> stroke_color: Theme.text-secondary;
+    width: 8px;
+    height: 8px;
+
+    if root.open: Path {
+        width: 100%;
+        height: 100%;
+        stroke: root.stroke_color;
+        stroke-width: 1.5px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 8;
+        viewbox-height: 8;
+        MoveTo { x: 1; y: 2; }
+        LineTo { x: 4; y: 6; }
+        LineTo { x: 7; y: 2; }
+    }
+
+    if !root.open: Path {
+        width: 100%;
+        height: 100%;
+        stroke: root.stroke_color;
+        stroke-width: 1.5px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 8;
+        viewbox-height: 8;
+        MoveTo { x: 2; y: 1; }
+        LineTo { x: 6; y: 4; }
+        LineTo { x: 2; y: 7; }
+    }
+}
+
+// The soft fade at the bottom edge of a scrolling area that has more below the fold: the cue
+// that a block cut off at the edge goes on. It takes no clicks. Put it over the scroll view
+// (the parent must be as large as the scroll view) and bind `more` to "content extends past
+// the bottom"; `tint` is the color of the surface behind.
+export component ScrollFade inherits Rectangle {
+    in property <bool> more;
+    in property <color> tint: Theme.bg-dark;
+
+    height: 34px;
+    visible: root.more;
+    background: @linear-gradient(180deg, root.tint.transparentize(1.0) 0%, root.tint 70%);
+
+    // A down chevron on the fade: a row cut at the edge now reads as "scroll for more", not
+    // as a clipped control.
+    Chevron {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 4px;
+        open: true;
+        stroke_color: Theme.text-secondary;
+    }
+}
+
+// A single line of text that shows an ellipsis instead of pushing its row wider.
+// It is a wrapper with a fixed-size `Text` inside because that is what lets a
+// stretching row shrink below the text's natural width.
+export component ElidedText inherits Rectangle {
+    in property <string> text;
+    in property <length> font_size: 11px;
+    in property <int> font_weight: 400;
+    in property <color> text_color: Theme.text-primary;
+    in property <TextHorizontalAlignment> alignment: TextHorizontalAlignment.left;
+    // Show the whole text as a tooltip: for a value that may be cut short.
+    in property <bool> tip: false;
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    min-height: root.font_size + 5px;
+
+    if root.tip && root.text != "": Tooltip { TooltipText { text: @markdown("\{root.text}"); } }
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: root.font_size;
+        font-weight: root.font_weight;
+        color: root.text_color;
+        horizontal-alignment: root.alignment;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}

@@ -7,29 +7,36 @@
 //!
 //! - [`setup_update_check`] seeds the model from the saved [`UpdatePreferences`], wires every
 //!   `UpdateModel` callback and starts the automatic check when one is due;
-//! - the network request runs on its own thread ([`start_check`]) and its answer comes back
-//!   through `upgrade_in_event_loop`; nothing here blocks the UI thread, and no request is made
-//!   before the user said yes;
+//! - the network request runs as a background job ([`start_check`]) and its answer lands on
+//!   the window thread ([`land_check`]); nothing here blocks the UI thread, and no request is
+//!   made before the user said yes;
 //! - what an answer means (notice, status line, silence) is the pure [`presentation`].
 
-use crate::{MainWindow, UpdateModel, gui::show_toast, settings::SettingsPersister};
-use pleochroma_update::{CheckError, GUI_TIMEOUT, Release, UpdatePreferences};
-use slint::ComponentHandle;
-use std::{
-    cell::RefCell,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+use crate::gui::{
+    background::{Lost, run_in_background},
+    messages::MessageKind,
 };
+use crate::{MainWindow, UpdateModel, gui::show_toast, settings::SettingsPersister};
+use pleochroma_update::{
+    CheckError, GUI_TIMEOUT, Release, UpdatePreferences, notice_sentence, now_unix,
+};
+use slint::ComponentHandle;
+use std::sync::Arc;
 use tracing::{info, warn};
 
 /// The name the request announces itself with (`pleochroma-cut/<version>` in the `User-Agent`).
 const APP_NAME: &str = "pleochroma-cut";
 /// This app's own version.
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What could not be done when the check's job is lost.
+const NOT_CHECKED: &str = "New versions could not be checked";
 
-thread_local! {
+/// The answer of the check's job: when it ran and what it found.
+type CheckAnswer = (u64, Result<Option<Release>, CheckError>);
+
+crate::gui::window_local::window_local! {
     /// The release the notice on screen announces (UI thread only, like every Slint handle).
-    static ANNOUNCED: RefCell<Option<Release>> = const { RefCell::new(None) };
+    static ANNOUNCED: Option<Release>, holds: |_| false;
 }
 
 /// What an answer of the check shows.
@@ -43,14 +50,6 @@ enum Presentation {
     Status(String),
 }
 
-/// The notice text of a newer release.
-fn notice_text(release: &Release, current: &str) -> String {
-    format!(
-        "Pleochroma {} is available (you have {current}).",
-        release.version
-    )
-}
-
 /// What `result` shows. `manual` is "Check Now": it reports every outcome and announces a
 /// skipped version again; an automatic check stays silent about failures and about the
 /// version the user skipped.
@@ -62,7 +61,8 @@ fn presentation(
 ) -> Presentation {
     match result {
         Ok(Some(release)) if manual || prefs.should_notify(&release) => {
-            Presentation::Notice(notice_text(&release, current), release)
+            let text = format!("{}.", notice_sentence(&release, current));
+            Presentation::Notice(text, release)
         }
         Ok(None) if manual => Presentation::Status(format!("Pleochroma {current} is up to date.")),
         Ok(Some(_) | None) => Presentation::Nothing,
@@ -90,13 +90,6 @@ const fn answered(prefs: &mut UpdatePreferences, check_daily: bool) {
 /// The preferences after the user skipped `release`.
 fn skipped(prefs: &mut UpdatePreferences, release: &Release) {
     prefs.skipped_version = Some(release.version.to_string());
-}
-
-/// Seconds since the Unix epoch (0 if the clock is before it).
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// The saved update preferences.
@@ -142,7 +135,7 @@ pub(super) fn setup_update_check(ui: &MainWindow, settings_store: &Arc<SettingsP
             return;
         };
         ui.global::<UpdateModel>().set_consent_pending(false);
-        if on && saved(&store).is_due(unix_now()) {
+        if on && saved(&store).is_due(now_unix()) {
             start_check(&ui, false);
         }
     });
@@ -156,13 +149,13 @@ pub(super) fn setup_update_check(ui: &MainWindow, settings_store: &Arc<SettingsP
 
     let ui_weak = ui.as_weak();
     model.on_view_release(move || {
-        let url = ANNOUNCED.with_borrow(|release| release.as_ref().map(|r| r.url.clone()));
+        let url = ANNOUNCED.with(|release| release.as_ref().map(|r| r.url.clone()));
         let (Some(url), Some(ui)) = (url, ui_weak.upgrade()) else {
             return;
         };
         if let Err(message) = super::external_links::open_external_url(&url) {
             warn!("{message}");
-            show_toast(&ui, &message, "error");
+            show_toast(&ui, &message, MessageKind::Error);
         }
     });
 
@@ -178,7 +171,7 @@ pub(super) fn setup_update_check(ui: &MainWindow, settings_store: &Arc<SettingsP
     let ui_weak = ui.as_weak();
     model.on_later(move || hide_notice(&ui_weak));
 
-    if prefs.is_due(unix_now()) {
+    if prefs.is_due(now_unix()) {
         start_check(ui, false);
     }
 }
@@ -202,18 +195,39 @@ fn start_check(ui: &MainWindow, manual: bool) {
     if manual {
         model.set_status_text("Checking...".into());
     }
-    let ui_weak = ui.as_weak();
-    let spawned = std::thread::Builder::new()
-        .name("update-check".to_owned())
-        .spawn(move || {
-            let result = pleochroma_update::check(APP_NAME, CURRENT_VERSION, GUI_TIMEOUT);
-            let now = unix_now();
-            // The closure's failure to run (the window is gone) needs no handling.
-            let _ = ui_weak.upgrade_in_event_loop(move |ui| finish_check(&ui, manual, now, result));
-        });
-    if let Err(error) = spawned {
-        warn!("The check for a new version could not start: {error}");
-        model.set_checking(false);
+    run_in_background(
+        "update-check",
+        ui,
+        move || {
+            (
+                now_unix(),
+                pleochroma_update::check(APP_NAME, CURRENT_VERSION, GUI_TIMEOUT),
+            )
+        },
+        move |ui, answer| land_check(ui, manual, answer),
+    );
+}
+
+/// Ends a check with its job's answer, or with the loss of the job (UI thread).
+fn land_check(ui: &MainWindow, manual: bool, answer: Result<CheckAnswer, Lost>) {
+    match answer {
+        Ok((now, result)) => finish_check(ui, manual, now, result),
+        Err(lost) => {
+            // "Checking..." is replaced, the retry is enabled again.
+            ui.global::<UpdateModel>().set_checking(false);
+            warn!("{}", lost.sentence(NOT_CHECKED));
+            show_presentation(ui, manual, lost_presentation(manual, &lost));
+        }
+    }
+}
+
+/// What a check without an answer shows: a manual one says so under "Check Now", a
+/// background one stays silent, like every other failure of [`presentation`].
+fn lost_presentation(manual: bool, lost: &Lost) -> Presentation {
+    if manual {
+        Presentation::Status(lost.sentence(NOT_CHECKED))
+    } else {
+        Presentation::Nothing
     }
 }
 
@@ -233,7 +247,17 @@ fn finish_check(
             saved(&store)
         },
     );
-    match presentation(&prefs, manual, CURRENT_VERSION, result) {
+    show_presentation(
+        ui,
+        manual,
+        presentation(&prefs, manual, CURRENT_VERSION, result),
+    );
+}
+
+/// Puts what a check shows on screen (UI thread).
+fn show_presentation(ui: &MainWindow, manual: bool, shown: Presentation) {
+    let model = ui.global::<UpdateModel>();
+    match shown {
         Presentation::Nothing => {
             if manual {
                 model.set_status_text(String::new().into());
@@ -273,12 +297,96 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_manual_start_says_so_and_a_background_one_is_silent() {
+        for (lost, text) in [
+            (
+                Lost::NotStarted("no threads".into()),
+                "New versions could not be checked: the worker thread could not be created \
+                 (no threads).",
+            ),
+            (
+                Lost::Panicked,
+                "New versions could not be checked: the work stopped because of an internal \
+                 error.",
+            ),
+        ] {
+            assert_eq!(
+                lost_presentation(true, &lost),
+                Presentation::Status(text.to_owned())
+            );
+            assert_eq!(lost_presentation(false, &lost), Presentation::Nothing);
+        }
+    }
+
+    #[test]
+    fn every_end_of_a_check_ends_the_checking() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window");
+            let model = ui.global::<UpdateModel>();
+            let begin = || {
+                model.set_checking(true);
+                model.set_status_text("Checking...".into());
+                model.set_notice_visible(false);
+            };
+            let lost_text = "New versions could not be checked: the work stopped because of an \
+                             internal error.";
+            let up_to_date = format!("Pleochroma {CURRENT_VERSION} is up to date.");
+
+            begin();
+            land_check(&ui, true, Ok((5, Ok(None))));
+            assert!(!model.get_checking());
+            assert_eq!(model.get_status_text().as_str(), up_to_date);
+
+            begin();
+            land_check(&ui, true, Err(Lost::Panicked));
+            assert!(!model.get_checking());
+            assert_eq!(model.get_status_text().as_str(), lost_text);
+
+            begin();
+            land_check(&ui, false, Err(Lost::Panicked));
+            assert!(!model.get_checking());
+            assert_eq!(model.get_status_text().as_str(), "Checking...");
+
+            begin();
+            land_check(&ui, true, Ok((5, Ok(Some(release("99.0.0"))))));
+            assert!(!model.get_checking());
+            let notice = format!(
+                "Pleochroma 99.0.0 is available (this is {CURRENT_VERSION})."
+            );
+            assert_eq!(model.get_status_text().as_str(), notice);
+            assert_eq!(model.get_notice_text().as_str(), notice);
+            assert!(model.get_notice_visible());
+
+            let folder = tempfile::tempdir().expect("a folder");
+            let (store, _) = SettingsPersister::load(folder.path().join("settings.toml"))
+                .expect("the settings open");
+            let store = Arc::new(store);
+            SettingsPersister::install_for_this_thread(&store);
+            let before = saved(&store).last_check_unix;
+            begin();
+            land_check(&ui, true, Err(Lost::Panicked));
+            assert!(!model.get_checking());
+            assert_eq!(saved(&store).last_check_unix, before);
+            begin();
+            land_check(&ui, true, Ok((5, Ok(None))));
+            assert!(!model.get_checking());
+            assert_eq!(saved(&store).last_check_unix, 5);
+
+            // A check that is running already is not doubled.
+            model.set_checking(true);
+            model.set_status_text("x".into());
+            start_check(&ui, true);
+            assert_eq!(model.get_status_text().as_str(), "x");
+        });
+    }
+
+    #[test]
     fn a_newer_release_is_announced_with_both_versions() {
         let shown = presentation(&enabled(), false, "0.7.2", Ok(Some(release("0.7.3"))));
         assert_eq!(
             shown,
             Presentation::Notice(
-                "Pleochroma 0.7.3 is available (you have 0.7.2).".to_owned(),
+                "Pleochroma 0.7.3 is available (this is 0.7.2).".to_owned(),
                 release("0.7.3")
             )
         );
@@ -331,6 +439,15 @@ mod tests {
     }
 
     #[test]
+    fn the_announced_release_goes_with_its_window() {
+        ANNOUNCED.set(Some(release("0.7.3")));
+        assert_eq!(ANNOUNCED.with(Clone::clone), Some(release("0.7.3")));
+        crate::gui::window_local::release_all();
+        assert_eq!(ANNOUNCED.with(Clone::clone), None);
+        assert_eq!(ANNOUNCED.take(), None);
+    }
+
+    #[test]
     fn the_answer_to_the_question_is_stored_and_ends_the_asking() {
         let mut prefs = UpdatePreferences::default();
         assert!(prefs.needs_consent());
@@ -338,6 +455,6 @@ mod tests {
         assert!(!prefs.needs_consent());
         assert!(!prefs.is_due(u64::MAX), "Don't Check never checks");
         answered(&mut prefs, true);
-        assert!(prefs.is_due(unix_now()));
+        assert!(prefs.is_due(now_unix()));
     }
 }

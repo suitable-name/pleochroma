@@ -20,7 +20,7 @@
 //! The scheduling ([`schedule`]) knows nothing of devices: it takes closures that run one step on
 //! the lane, on a helper, or load one on the lane, so its rules are tested without a GPU.
 
-use super::{GpuAccumulate, GpuBackend, GpuSceneRef, GpuWarmFamilies};
+use super::{GpuBackend, GpuSceneRef, GpuWarmFamilies, GpuWarmUp};
 use crate::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts, tool::StoneGeometry},
     optics::{
@@ -50,6 +50,10 @@ const THREADS_AUTO_MAX: usize = 4;
 const STAND_IN_SIZE: u32 = 16;
 /// Head-on reflectance of the stand-in tray.
 const STAND_IN_REFLECTION: f32 = 0.5;
+/// Failure reason: the tray mirror of the stand-in scene could not be built.
+const DECLINE_STAND_IN_TRAY: &str = "The tray mirror of the stand-in scene could not be built";
+/// Failure reason: the warm-up has no step to run.
+const DECLINE_NO_STEP: &str = "The warm-up has no step to run";
 /// The studio light of the stand-in scenes (yaw and pitch, radians); only the tray changes the
 /// kernels, the rest keeps the stand-in close to a real render.
 const STAND_IN_LIGHT: (f32, f32) = (0.85, 0.95);
@@ -89,12 +93,16 @@ pub struct StandInScene {
     camera: Camera,
     planes: Vec<GpuFacetPlane>,
     material: GemMaterial,
-    /// `None` when the tray mirror could not be built: the step declines.
+    /// `None` when the tray mirror could not be built: the step fails.
     environment: Option<EnvironmentSource<'static>>,
 }
 
 impl StandInScene {
     /// The scene of `step`.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the fixed pose is a valid camera.
     #[must_use]
     pub fn new(step: &WarmStep) -> Self {
         let camera = Camera::new(
@@ -102,7 +110,8 @@ impl StandInScene {
             DEFAULT_POSE.pitch,
             DEFAULT_POSE.distance,
             DEFAULT_FOV_DEG,
-        );
+        )
+        .expect("a fixed pose is a valid camera");
         let planes = StandardGemCuts::standard_round_brilliant();
         let studio = LightingPreset::default()
             .studio(1.0, STAND_IN_LIGHT.0, STAND_IN_LIGHT.1)
@@ -130,17 +139,18 @@ impl StandInScene {
     }
 
     /// [`GpuBackend::warm_pipelines_cancellable`] on this scene: no tools, an ideal surface.
-    /// Declines when the tray mirror could not be built.
+    /// Fails when the tray mirror could not be built.
     pub fn warm(
         &self,
         gpu: &GpuBackend,
         families: GpuWarmFamilies,
         cancel: &AtomicBool,
-    ) -> GpuAccumulate {
+    ) -> GpuWarmUp {
         let Some(environment) = self.environment else {
-            return GpuAccumulate::Declined;
+            return GpuWarmUp::Failed(DECLINE_STAND_IN_TRAY);
         };
         let scene = GpuSceneRef {
+            interior_extent: None,
             camera: &self.camera,
             width: STAND_IN_SIZE,
             height: STAND_IN_SIZE,
@@ -179,11 +189,11 @@ fn threads_for(variable: Option<&str>, cores: usize) -> usize {
 pub struct StepDone {
     /// The step's index in the list given to [`warm_in_parallel`].
     pub index: usize,
-    /// What the step did. [`GpuAccumulate::Cancelled`] when the cancel flag stopped it.
-    pub outcome: GpuAccumulate,
+    /// What the step did. [`GpuWarmUp::Cancelled`] when the cancel flag stopped it.
+    pub outcome: GpuWarmUp,
     /// The step compiled a kernel from source instead of loading it from the disk cache, or its
     /// device keeps no disk cache at all. Exact per step, whatever the thread count. Never set
-    /// for a step that was declined or cancelled.
+    /// for a step that was not built.
     pub fresh: bool,
     /// The step ran on the lane device, not on a helper.
     pub on_lane: bool,
@@ -192,7 +202,7 @@ pub struct StepDone {
 /// What running one step on one device returned.
 #[derive(Debug, Clone, Copy)]
 struct StepResult {
-    outcome: GpuAccumulate,
+    outcome: GpuWarmUp,
     fresh: bool,
 }
 
@@ -261,7 +271,7 @@ fn schedule(
     // otherwise compile all at once.
     let first = (runners.lane_step)(0);
     report(0, first, true);
-    if first.outcome == GpuAccumulate::Cancelled {
+    if first.outcome == GpuWarmUp::Cancelled {
         return;
     }
     let next = AtomicUsize::new(1);
@@ -282,7 +292,7 @@ fn schedule(
         while let Some(index) = take() {
             let result = (runners.lane_step)(index);
             report(index, result, true);
-            if result.outcome == GpuAccumulate::Cancelled {
+            if result.outcome == GpuWarmUp::Cancelled {
                 break;
             }
         }
@@ -296,11 +306,11 @@ fn schedule(
                 lock(&handed_back).push(index);
                 break;
             };
-            if result.outcome == GpuAccumulate::Done {
+            if result.outcome == GpuWarmUp::Built {
                 lock(&helped).push(index);
             }
             report(index, result, false);
-            if result.outcome == GpuAccumulate::Cancelled {
+            if result.outcome == GpuWarmUp::Cancelled {
                 break;
             }
         }
@@ -346,7 +356,7 @@ fn run_step(
 ) -> StepResult {
     let Some(step) = step else {
         return StepResult {
-            outcome: GpuAccumulate::Declined,
+            outcome: GpuWarmUp::Failed(DECLINE_NO_STEP),
             fresh: false,
         };
     };
@@ -357,14 +367,14 @@ fn run_step(
         outcome,
         // A device that keeps no disk cache compiles everything from source. A step that did not
         // finish built nothing.
-        fresh: outcome == GpuAccumulate::Done && (compiled || !device.persists_pipelines()),
+        fresh: outcome == GpuWarmUp::Built && (compiled || !device.persists_pipelines()),
     }
 }
 
 /// What a helper reports for a finished step: `None` hands the step back when the helper's device
-/// declined it, so the lane or another helper runs it.
+/// failed it, so the lane or another helper runs it.
 fn helper_report(result: StepResult) -> Option<StepResult> {
-    (result.outcome != GpuAccumulate::Declined).then_some(result)
+    (!matches!(result.outcome, GpuWarmUp::Failed(_))).then_some(result)
 }
 
 /// Warms `steps` on `lane` and, when the lane keeps a disk cache, on `threads - 1` helper devices
@@ -381,6 +391,10 @@ fn helper_report(result: StepResult) -> Option<StepResult> {
 ///
 /// `cancel` is checked before each step and inside it ([`StandInScene::warm`]); the load pass
 /// checks it too.
+///
+/// Returns the indices (ascending) of the steps a helper built that the lane then declined to
+/// load: they are reported `Built` by the helper, yet the lane, the device that renders, does not
+/// hold them, so the caller must not call the warm-up ready for the lane on their account.
 pub fn warm_in_parallel(
     lane: &GpuBackend,
     steps: &[WarmStep],
@@ -388,8 +402,8 @@ pub fn warm_in_parallel(
     threads: usize,
     cancel: &AtomicBool,
     on_step: impl Fn(StepDone) + Sync,
-) {
-    warm_steps(lane, steps, families, threads, cancel, &on_step, true);
+) -> Vec<usize> {
+    warm_steps(lane, steps, families, threads, cancel, &on_step, true)
 }
 
 /// [`warm_in_parallel`] for a `lane` that is a device of its own, dropped afterwards: the steps
@@ -402,7 +416,10 @@ pub fn fill_disk_cache_in_parallel(
     cancel: &AtomicBool,
     on_step: impl Fn(StepDone) + Sync,
 ) {
-    warm_steps(lane, steps, families, threads, cancel, &on_step, false);
+    // Nothing is loaded on the lane here, so there is nothing to hand back.
+    drop(warm_steps(
+        lane, steps, families, threads, cancel, &on_step, false,
+    ));
 }
 
 /// The body of [`warm_in_parallel`] and [`fill_disk_cache_in_parallel`]; `load_on_lane` says
@@ -415,7 +432,8 @@ fn warm_steps(
     cancel: &AtomicBool,
     on_step: &(dyn Fn(StepDone) + Sync),
     load_on_lane: bool,
-) {
+) -> Vec<usize> {
+    let loads = LaneLoads::default();
     let helpers = helper_count(threads, lane.persists_pipelines(), steps.len());
     let lane_step = |index: usize| run_step(lane, steps.get(index), families, cancel);
     let lane_load = |index: usize| {
@@ -424,7 +442,8 @@ fn warm_steps(
         }
         if let Some(step) = steps.get(index) {
             // The disk cache has it: this only loads it into the lane's device.
-            StandInScene::new(step).warm(lane, families, cancel);
+            let outcome = StandInScene::new(step).warm(lane, families, cancel);
+            loads.note(index, outcome);
         }
     };
     let open_helper = || {
@@ -450,336 +469,38 @@ fn warm_steps(
         },
         on_step,
     );
+    loads.into_declined()
+}
+
+/// What the lane's quiet load pass of the helpers' steps found: the steps its device declined.
+#[derive(Default)]
+struct LaneLoads {
+    declined: Mutex<Vec<usize>>,
+}
+
+impl LaneLoads {
+    /// Notes the lane's outcome for step `index`; everything but `Built` (a loaded step) and
+    /// `Cancelled` (the caller's own) counts.
+    fn note(&self, index: usize, outcome: GpuWarmUp) {
+        // Whatever the reason, the lane does not hold the step.
+        if !matches!(outcome, GpuWarmUp::Built | GpuWarmUp::Cancelled) {
+            lock(&self.declined).push(index);
+        }
+    }
+
+    /// The declined steps, ascending.
+    fn into_declined(self) -> Vec<usize> {
+        let mut declined = self
+            .declined
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        declined.sort_unstable();
+        declined
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU32;
+mod tests;
 
-    fn done(fresh: bool) -> StepResult {
-        StepResult {
-            outcome: GpuAccumulate::Done,
-            fresh,
-        }
-    }
-
-    /// What a scheduling test recorded.
-    #[derive(Default)]
-    struct Log {
-        reports: Mutex<Vec<StepDone>>,
-        loaded: Mutex<Vec<usize>>,
-    }
-
-    impl Log {
-        fn report(&self, step: StepDone) {
-            lock(&self.reports).push(step);
-        }
-
-        fn indices(&self) -> Vec<usize> {
-            let mut all: Vec<usize> = lock(&self.reports).iter().map(|s| s.index).collect();
-            all.sort_unstable();
-            all
-        }
-    }
-
-    /// Runs the scheduler with devices that finish every step; `helper_opens` says whether the
-    /// helpers get a device.
-    fn run_all(count: usize, helpers: usize, helper_opens: bool, cancel: &AtomicBool) -> Log {
-        let log = Log::default();
-        let lane_step = |_: usize| done(false);
-        let lane_load = |index: usize| lock(&log.loaded).push(index);
-        let open = || {
-            if helper_opens {
-                Some(boxed(|_: usize| Some(done(true))))
-            } else {
-                None
-            }
-        };
-        schedule(
-            count,
-            helpers,
-            cancel,
-            &Runners {
-                lane_step: &lane_step,
-                lane_load: &lane_load,
-                open_helper: &open,
-            },
-            &|step| log.report(step),
-        );
-        log
-    }
-
-    #[test]
-    fn every_step_is_reported_exactly_once() {
-        for helpers in [0, 1, 3, 8] {
-            let log = run_all(40, helpers, true, &AtomicBool::new(false));
-            assert_eq!(log.indices(), (0..40).collect::<Vec<_>>(), "{helpers}");
-        }
-    }
-
-    #[test]
-    fn the_first_step_runs_on_the_lane_before_any_helper_starts() {
-        let started = AtomicBool::new(false);
-        let early = AtomicBool::new(false);
-        let log = Log::default();
-        let lane_step = |index: usize| {
-            if index == 0 {
-                started.store(true, Ordering::SeqCst);
-            }
-            done(false)
-        };
-        let open = || {
-            if !started.load(Ordering::SeqCst) {
-                early.store(true, Ordering::SeqCst);
-            }
-            Some(boxed(|_: usize| Some(done(true))))
-        };
-        schedule(
-            12,
-            3,
-            &AtomicBool::new(false),
-            &Runners {
-                lane_step: &lane_step,
-                lane_load: &|_| {},
-                open_helper: &open,
-            },
-            &|step| log.report(step),
-        );
-        assert!(!early.load(Ordering::SeqCst), "a helper started too early");
-        let reports = lock(&log.reports);
-        assert_eq!(
-            reports.first().map(|s| (s.index, s.on_lane)),
-            Some((0, true))
-        );
-    }
-
-    #[test]
-    fn a_helper_without_a_device_leaves_every_step_to_the_lane() {
-        let log = run_all(10, 3, false, &AtomicBool::new(false));
-        assert_eq!(log.indices(), (0..10).collect::<Vec<_>>());
-        assert!(lock(&log.reports).iter().all(|s| s.on_lane));
-        assert!(lock(&log.loaded).is_empty(), "nothing to load");
-    }
-
-    #[test]
-    fn the_steps_of_a_helper_that_fails_go_to_the_others() {
-        // Every helper opens, then fails at its first step: each hands the step back.
-        let log = Log::default();
-        let failed = AtomicU32::new(0);
-        let lane_step = |_: usize| done(false);
-        let open = || {
-            Some(boxed(|_: usize| {
-                failed.fetch_add(1, Ordering::SeqCst);
-                None
-            }))
-        };
-        schedule(
-            9,
-            2,
-            &AtomicBool::new(false),
-            &Runners {
-                lane_step: &lane_step,
-                lane_load: &|_| {},
-                open_helper: &open,
-            },
-            &|step| log.report(step),
-        );
-        assert_eq!(log.indices(), (0..9).collect::<Vec<_>>());
-        assert!(lock(&log.reports).iter().all(|s| s.on_lane));
-    }
-
-    #[test]
-    fn without_helpers_the_lane_runs_every_step_in_order() {
-        let log = run_all(6, 0, true, &AtomicBool::new(false));
-        let order: Vec<usize> = lock(&log.reports).iter().map(|s| s.index).collect();
-        assert_eq!(order, vec![0, 1, 2, 3, 4, 5]);
-        assert!(lock(&log.reports).iter().all(|s| s.on_lane));
-    }
-
-    #[test]
-    fn threads_and_the_disk_cache_decide_the_helpers() {
-        assert_eq!(helper_count(1, true, 40), 0, "one thread is serial");
-        assert_eq!(helper_count(0, true, 40), 0);
-        assert_eq!(helper_count(4, false, 40), 0, "no disk cache, no helpers");
-        assert_eq!(helper_count(4, true, 40), 3);
-        assert_eq!(
-            helper_count(4, true, 2),
-            1,
-            "never more than the other steps"
-        );
-        assert_eq!(helper_count(4, true, 1), 0);
-        assert_eq!(helper_count(4, true, 0), 0);
-    }
-
-    #[test]
-    fn a_cancel_stops_new_steps() {
-        let cancel = AtomicBool::new(true);
-        assert_eq!(run_all(10, 2, true, &cancel).indices(), [] as [usize; 0]);
-
-        // Cancelled after the third step, serially: no fourth step starts.
-        let cancel = AtomicBool::new(false);
-        let log = Log::default();
-        let ran = AtomicU32::new(0);
-        let lane_step = |_: usize| {
-            if ran.fetch_add(1, Ordering::SeqCst) == 2 {
-                cancel.store(true, Ordering::SeqCst);
-            }
-            done(false)
-        };
-        schedule(
-            10,
-            0,
-            &cancel,
-            &Runners {
-                lane_step: &lane_step,
-                lane_load: &|index| lock(&log.loaded).push(index),
-                open_helper: &|| None,
-            },
-            &|step| log.report(step),
-        );
-        assert_eq!(log.indices(), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn a_cancelled_step_is_reported_and_ends_the_run() {
-        let log = Log::default();
-        let lane_step = |index: usize| StepResult {
-            outcome: if index == 2 {
-                GpuAccumulate::Cancelled
-            } else {
-                GpuAccumulate::Done
-            },
-            fresh: false,
-        };
-        schedule(
-            10,
-            0,
-            &AtomicBool::new(false),
-            &Runners {
-                lane_step: &lane_step,
-                lane_load: &|_| {},
-                open_helper: &|| None,
-            },
-            &|step| log.report(step),
-        );
-        assert_eq!(log.indices(), vec![0, 1, 2]);
-        assert_eq!(
-            lock(&log.reports).last().map(|s| s.outcome),
-            Some(GpuAccumulate::Cancelled)
-        );
-    }
-
-    #[test]
-    fn the_lane_loads_exactly_the_steps_the_helpers_built_without_reporting_them_again() {
-        let log = run_all(30, 3, true, &AtomicBool::new(false));
-        let mut helped: Vec<usize> = lock(&log.reports)
-            .iter()
-            .filter(|s| !s.on_lane)
-            .map(|s| s.index)
-            .collect();
-        helped.sort_unstable();
-        let mut loaded = lock(&log.loaded).clone();
-        loaded.sort_unstable();
-        assert_eq!(loaded, helped);
-        assert_eq!(log.indices(), (0..30).collect::<Vec<_>>(), "reported once");
-    }
-
-    #[test]
-    fn a_cancel_during_the_load_pass_stops_it() {
-        let cancel = AtomicBool::new(false);
-        let log = Log::default();
-        let lane_step = |_: usize| done(false);
-        let open = || Some(boxed(|_: usize| Some(done(true))));
-        schedule(
-            30,
-            3,
-            &cancel,
-            &Runners {
-                lane_step: &lane_step,
-                lane_load: &|index| {
-                    lock(&log.loaded).push(index);
-                    cancel.store(true, Ordering::SeqCst);
-                },
-                open_helper: &open,
-            },
-            &|step| log.report(step),
-        );
-        assert!(lock(&log.loaded).len() <= 1);
-    }
-
-    #[test]
-    fn the_thread_count_follows_the_variable_and_the_cores() {
-        assert_eq!(threads_for(None, 16), 4, "half the cores, at most 4");
-        assert_eq!(threads_for(None, 8), 4);
-        assert_eq!(threads_for(None, 6), 3);
-        assert_eq!(threads_for(None, 2), 1);
-        assert_eq!(threads_for(None, 1), 1, "never below one");
-        assert_eq!(threads_for(Some("6"), 2), 6, "the variable wins");
-        assert_eq!(threads_for(Some(" 16 "), 2), 16);
-        assert_eq!(threads_for(Some("99"), 2), 16, "at most 16");
-        assert_eq!(threads_for(Some("0"), 8), 1, "at least 1");
-        assert_eq!(threads_for(Some("many"), 8), 4, "not a number: ignored");
-        assert_eq!(threads_for(Some(""), 8), 4);
-    }
-
-    #[test]
-    fn the_catalogue_has_every_class_plain_first_then_on_the_tray() {
-        let steps = catalogue_steps(None);
-        let classes = GpuBackend::warm_up_materials(None).len();
-        assert_eq!(steps.len(), 2 * classes);
-        assert!(steps[..classes].iter().all(|s| !s.tray));
-        assert!(steps[classes..].iter().all(|s| s.tray));
-        for (plain, tray) in steps[..classes].iter().zip(&steps[classes..]) {
-            assert_eq!(plain.material.name, tray.material.name);
-        }
-    }
-
-    #[test]
-    fn a_stand_in_scene_without_a_gpu_declines_cleanly() {
-        let backend = GpuBackend::disabled();
-        let cancel = AtomicBool::new(false);
-        for step in catalogue_steps(None).iter().take(2) {
-            let scene = StandInScene::new(step);
-            assert_eq!(
-                scene.warm(&backend, GpuWarmFamilies::default(), &cancel),
-                GpuAccumulate::Declined
-            );
-        }
-    }
-
-    #[test]
-    fn a_disabled_backend_warms_nothing_in_parallel() {
-        let backend = GpuBackend::disabled();
-        let steps = catalogue_steps(None);
-        let reports = Mutex::new(Vec::new());
-        warm_in_parallel(
-            &backend,
-            &steps,
-            GpuWarmFamilies::default(),
-            4,
-            &AtomicBool::new(false),
-            |step| lock(&reports).push(step),
-        );
-        let reports = lock(&reports);
-        assert_eq!(reports.len(), steps.len(), "serial, each reported once");
-        assert!(
-            reports
-                .iter()
-                .all(|s| s.on_lane && !s.fresh && s.outcome == GpuAccumulate::Declined),
-            "a declined step is not a fresh build"
-        );
-        drop(reports);
-    }
-
-    #[test]
-    fn a_helper_hands_back_a_declined_step_only() {
-        let result = |outcome| StepResult {
-            outcome,
-            fresh: false,
-        };
-        assert!(helper_report(result(GpuAccumulate::Declined)).is_none());
-        assert!(helper_report(result(GpuAccumulate::Done)).is_some());
-        assert!(helper_report(result(GpuAccumulate::Cancelled)).is_some());
-    }
-}
+#[cfg(test)]
+mod decline_tests;

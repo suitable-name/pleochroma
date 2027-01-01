@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pleochroma::geometry::{
     meet_solver::{
-        SolveControl, SolveError, SolvePhase, SolveProgress, VerifiedSolveReport,
-        solve_meet_points_verified_with,
+        SolveControl, SolveError, SolvePhase, SolveProgress, VerificationScore, VerificationScores,
+        VerifiedSolveReport, solve_meet_points_verified_with,
     },
     stone_metrics::ExternalProportions,
 };
@@ -36,6 +36,9 @@ use pleochroma_editor::deep_solve::availability;
 use serde::{Deserialize, Serialize};
 
 use super::{SolveResponse, SolvedTierData};
+
+mod wire;
+use wire::ScoreWire;
 
 /// `ExternalProportions` as plain data (it has no serde of its own): the five printed
 /// figures, each independently optional.
@@ -86,6 +89,74 @@ pub struct DeepSolveParams {
     pub targets: PrintedTargetsData,
 }
 
+/// `VerificationScores` as plain data.
+///
+/// The typed score of each committed search stage, with its measured value and coverage (the
+/// meet solver's type has serde but no equality). On the wire it is three plain scores
+/// (`wire`): the typed observations use `serde(flatten)`, which postcard cannot write.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(into = "ScoresWire", try_from = "ScoresWire")]
+pub struct VerificationScoresData {
+    /// The plain unrepaired configuration.
+    pub initial: VerificationScore,
+    /// The configuration after anchor calibration.
+    pub calibrated: VerificationScore,
+    /// The returned configuration.
+    pub final_score: VerificationScore,
+}
+
+/// The postcard layout of [`VerificationScoresData`]: its three scores, in field order.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct ScoresWire {
+    initial: ScoreWire,
+    calibrated: ScoreWire,
+    final_score: ScoreWire,
+}
+
+impl From<VerificationScoresData> for ScoresWire {
+    fn from(scores: VerificationScoresData) -> Self {
+        Self {
+            initial: scores.initial.into(),
+            calibrated: scores.calibrated.into(),
+            final_score: scores.final_score.into(),
+        }
+    }
+}
+
+impl TryFrom<ScoresWire> for VerificationScoresData {
+    type Error = String;
+
+    fn try_from(wire: ScoresWire) -> Result<Self, String> {
+        Ok(Self {
+            initial: wire.initial.try_into()?,
+            calibrated: wire.calibrated.try_into()?,
+            final_score: wire.final_score.try_into()?,
+        })
+    }
+}
+
+impl From<VerificationScores> for VerificationScoresData {
+    fn from(scores: VerificationScores) -> Self {
+        Self {
+            initial: scores.initial,
+            calibrated: scores.calibrated,
+            final_score: scores.final_score,
+        }
+    }
+}
+
+impl VerificationScoresData {
+    /// The `VerificationScores` this came from; converts back losslessly.
+    #[must_use]
+    pub const fn to_scores(self) -> VerificationScores {
+        VerificationScores {
+            initial: self.initial,
+            calibrated: self.calibrated,
+            final_score: self.final_score,
+        }
+    }
+}
+
 /// `VerifiedSolveReport` as plain data (it has no serde of its own).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VerifiedReportData {
@@ -103,6 +174,9 @@ pub struct VerifiedReportData {
     pub anchor_moves_applied: u32,
     /// Pipeline runs spent.
     pub pipeline_runs: u32,
+    /// The typed scores and coverage behind the three numbers above. Last on the wire, so
+    /// the bytes before it are those of the report without scores.
+    pub scores: VerificationScoresData,
 }
 
 impl From<&VerifiedSolveReport> for VerifiedReportData {
@@ -116,6 +190,7 @@ impl From<&VerifiedSolveReport> for VerifiedReportData {
             overrides_applied: count(report.overrides_applied),
             anchor_moves_applied: count(report.anchor_moves_applied),
             pipeline_runs: count(report.pipeline_runs),
+            scores: report.scores.into(),
         }
     }
 }
@@ -125,6 +200,7 @@ impl VerifiedReportData {
     #[must_use]
     pub const fn to_report(self) -> VerifiedSolveReport {
         VerifiedSolveReport {
+            scores: self.scores.to_scores(),
             initial_score: self.initial_score,
             score_after_calibration: self.score_after_calibration,
             final_score: self.final_score,

@@ -1,0 +1,17 @@
+import { RoughPill } from "../rough_planner/fields.slint";
+
+// The marking of a zone boundary on the photos: on or off, undo a point, clear all.
+export component MarkTools inherits HorizontalLayout {
+    in property <bool> busy;
+    in-out property <bool> mark_mode;
+    callback undo();
+    callback clear();
+
+    property <string> busy_reason: "A step is running. Wait for it or press Cancel.";
+
+    spacing: 6px;
+
+    rough-pill-mark-mode := RoughPill { text: root.mark_mode ? "Marking On" : "Marking Off"; hint: "While on, clicks on the picture add boundary points to this view."; choice: true; active: root.mark_mode; clicked => { root.mark_mode = !root.mark_mode; } }
+    RoughPill { text: "Undo Point"; hint: "Take back the last point in this view."; enabled: !root.busy; reason: root.busy_reason; clicked => { root.undo(); } }
+    RoughPill { text: "Clear Marks"; hint: "Remove all marks."; enabled: !root.busy; reason: root.busy_reason; clicked => { root.clear(); } }
+}

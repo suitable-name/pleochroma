@@ -3,9 +3,11 @@
 //! the written file and back into a library row, and what the file must NOT carry.
 
 use super::{
+    autosave::encode_autosave_design,
+    catalogue::DesignRow,
     design_meta::{
         RowState, assemble, assemble_metadata, check_attachment_budget, iso8601_utc,
-        merge_attachments, new_design_id, row_attachments,
+        merge_attachment_blobs, new_design_id, row_attachment_blobs,
     },
     save_helpers::design_file_text,
 };
@@ -19,9 +21,11 @@ use pleochroma_cut_core::{
 };
 use pleochroma_formats::native::design::{MAX_ATTACHMENT_BYTES, is_iso8601_utc, is_uuid};
 use pleochroma_vault::{
+    db::sqlite::Database,
     local::{apply_imported_extras, import_native_design},
     model::{design_key::catalogue_design_uuid, entry::FullDiagramRecord, file::AttachedFile},
 };
+use std::sync::{Arc, Mutex};
 
 const NOW: &str = "2026-10-02T09:30:00Z";
 const ID: &str = "0b5f0a8e-5a43-4d52-9c1f-7c8f3a1e2d90";
@@ -180,6 +184,33 @@ fn tags_are_written_sorted_and_deduplicated_whatever_order_the_row_gave() {
 }
 
 #[test]
+fn a_large_unchanged_blob_keeps_its_buffer_through_a_mixed_row_and_receipt() {
+    let row = row(&[], false, false);
+    let extra = AttachmentBlob::new(
+        "evidence.bin",
+        AttachmentRole::Other,
+        vec![23; 2 * 1024 * 1024],
+    );
+    let record = row.record_for_test();
+    let image = record
+        .diagram_image_name
+        .as_deref()
+        .zip(record.diagram_image_data.as_deref());
+    let row_blobs = row_attachment_blobs(&record.attached_files, image);
+    let already_merged: Vec<AttachmentBlob> = merge_attachment_blobs(&[extra], row_blobs)
+        .into_iter()
+        .map(std::borrow::Cow::into_owned)
+        .collect();
+    let base = DesignFileExtras::new(DesignMetadata::default(), already_merged);
+    let captured = base.clone();
+    let result = assemble(&captured, Some(&row), NOW, || ID.to_owned()).expect("mixed attachments");
+    assert!(Arc::ptr_eq(&base.attachments, &captured.attachments));
+    assert!(Arc::ptr_eq(&base.attachments, &result.attachments));
+    let installed = captured.with_prepared_data(result.metadata, result.attachments);
+    assert!(Arc::ptr_eq(&base.attachments, &installed.attachments));
+}
+
+#[test]
 fn identical_inputs_write_identical_bytes() {
     let prepared = |()| {
         assemble(
@@ -203,7 +234,7 @@ fn identical_inputs_write_identical_bytes() {
 #[test]
 fn row_attachments_skip_design_files_keep_one_asc_and_add_the_diagram_image() {
     let rec = record();
-    let blobs = row_attachments(&rec.attached_files, Some(("capps.png", &[1u8, 2, 3][..])));
+    let blobs = row_attachment_blobs(&rec.attached_files, Some(("capps.png", &[1u8, 2, 3][..])));
     let summary: Vec<(&str, AttachmentRole)> =
         blobs.iter().map(|b| (b.name.as_str(), b.role)).collect();
     assert_eq!(
@@ -235,7 +266,7 @@ fn row_attachment_names_pass_the_design_file_write_rules() {
         file("report.PDF"),
         file(".."),
     ];
-    let blobs = row_attachments(&files, None);
+    let blobs = row_attachment_blobs(&files, None);
     let names: Vec<&str> = blobs.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(
         names,
@@ -271,7 +302,7 @@ fn a_row_attachment_replaces_the_session_one_of_the_same_name_and_the_single_rol
         AttachmentBlob::new("capps.asc", AttachmentRole::Asc, b"new".to_vec()),
         AttachmentBlob::new("capps.pdf", AttachmentRole::Pdf, b"fresh".to_vec()),
     ];
-    let merged = merge_attachments(&base, row_side);
+    let merged = merge_attachment_blobs(&base, row_side);
     let names: Vec<&str> = merged.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, ["capps.asc", "capps.pdf", "notes.txt"]);
     assert_eq!(merged[1].data, b"fresh");
@@ -332,7 +363,7 @@ fn metadata_survives_save_then_open_and_save_again_unchanged() {
     // Open: the loaded metadata and attachments are the ones written.
     let loaded = design_from_str(&text).expect("opens");
     assert_eq!(loaded.metadata, prepared.metadata);
-    assert_eq!(loaded.attachments, prepared.attachments);
+    assert_eq!(&loaded.attachments, prepared.attachments.as_ref());
 
     // Save again with no row and the same clock: the same bytes (an untouched design
     // round-trips unchanged, unknown keys included).
@@ -383,7 +414,7 @@ fn a_saved_file_imports_back_into_a_row_with_its_marks_and_every_attachment() {
     assert!(imported.extras.planner_excluded);
     assert!(!imported.extras.ignored);
 
-    let db = pleochroma_vault::db::sqlite::Database::new(Some(":memory:")).expect("db");
+    let db = Database::new(Some(":memory:")).expect("db");
     let id = db
         .save_design(&imported.entry, &imported.detail, "local-import")
         .expect("saves");
@@ -458,7 +489,7 @@ fn the_uuid_assigned_when_a_design_opens_is_what_every_write_carries() {
 
     // Save As elsewhere, later, from the metadata the first Save left in the state: a copy
     // of the same design, so the same UUID (and so the same variants and progress).
-    let after_first_save = DesignFileExtras::new(first.metadata, first.attachments);
+    let after_first_save = DesignFileExtras::new(first.metadata, first.attachments.to_vec());
     let second = assemble(
         &after_first_save,
         Some(&row(&["a"], false, false)),
@@ -468,11 +499,19 @@ fn the_uuid_assigned_when_a_design_opens_is_what_every_write_carries() {
     .expect("assembles");
     assert_eq!(second.metadata.id, uuid);
 
-    // Autosave writes the state's metadata as it is, with no assembly step.
-    let autosave = written(&DesignExtras {
-        metadata: Some(&after_first_save.metadata),
-        ..DesignExtras::default()
-    });
+    // An autosave of the state the first Save left, through the shipped encoder.
+    let vault = Arc::new(Mutex::new(
+        Database::new(Some(":memory:")).expect("an in-memory library"),
+    ));
+    let autosave = encode_autosave_design(
+        round_brilliant(),
+        None,
+        &[],
+        &after_first_save,
+        &DesignRow::None,
+        &vault,
+    )
+    .expect("encodes");
     assert_eq!(design_from_str(&autosave).expect("opens").metadata.id, uuid);
 
     // Reopening the saved file keeps the id it carries.
@@ -558,6 +597,7 @@ fn a_save_writes_the_ri_range_choice_and_the_estimate_never_gets_a_number() {
                 assert!(!text.contains("ri_min") && !text.contains("ri_max"));
             }
             RiRangeChoice::Designer { .. } => assert!(text.contains("ri_min")),
+            other => panic!("the test does not know the choice {other:?}"),
         }
     }
 }

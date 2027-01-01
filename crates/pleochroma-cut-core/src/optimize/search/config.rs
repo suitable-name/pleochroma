@@ -11,8 +11,11 @@ use super::{SearchHooks, optimize_design, run_search};
 #[cfg(doc)]
 use crate::optimize::options::OptimizeOptions;
 
-/// User-visible search configuration. `seed` is required rather than taken from the clock,
-/// so one input always gives one result (see the parent module's "Determinism" section).
+/// User-visible search configuration.
+///
+/// `seed` is required rather than taken from the clock,
+/// so one input always gives one result (see the "Determinism" section of the `optimize` module
+/// docs, in `optimize/mod.rs`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OptimizeConfig {
     /// Weights blended into the objective score.
@@ -48,10 +51,11 @@ pub struct OptimizeConfig {
     /// evaluation per free tier) plus a modest number of reflect/expand/contract
     /// iterations. Has no effect when the polish stage is disabled.
     pub polish_max_evaluations: Option<usize>,
-    /// The lighting preset every design is scored under, before, during and after the
-    /// search: the metrics describe the image a preset lights, and the result records the
-    /// preset it was measured under. Defaults to [`CANONICAL_LIGHTING_PRESET`], which the
-    /// desktop app passes for every run so scores stay comparable between runs.
+    /// The lighting the run toned under: the face-up tone is computed under this preset, and
+    /// the result records it. Every figure and pattern term of the search is rated under the
+    /// standard whatever it is, so it reaches a score only through a tone weight. Defaults to
+    /// [`CANONICAL_LIGHTING_PRESET`], which the desktop app passes for every run, so that
+    /// scores stay comparable between runs.
     pub lighting: LightingPreset,
     /// How many different starting arrangements the search tries; `0` and `1` (the
     /// default) run the single descent from the design itself, bit for bit as before
@@ -109,7 +113,7 @@ impl OptimizeConfig {
 /// How many starts a run with `config` and `free_tier_count` free tiers really uses.
 ///
 /// [`OptimizeConfig::starts`] capped so every start gets at least `8 * free_tier_count`
-/// evaluations (a little under four sweeps), and never below one. `1` means the run is exactly the
+/// evaluations (fewer than four sweeps), and never below one. `1` means the run is exactly the
 /// single-start search.
 #[must_use]
 pub fn effective_starts(config: &OptimizeConfig, free_tier_count: usize) -> usize {

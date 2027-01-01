@@ -19,21 +19,20 @@ const MARGIN_X: f64 = 2.0;
 const MARGIN_Y: f64 = 6.0;
 
 /// The width the lines use inside the margins, percent.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "a layout constant: kept as a plain multiply and add so its value does not move in the last bit"
-)]
-const PLOT_WIDTH: f64 = 100.0 - 2.0 * MARGIN_X;
+/// Two subtractions of exact values: the same 96 as `100 - 2 * MARGIN_X`.
+const PLOT_WIDTH: f64 = 100.0 - MARGIN_X - MARGIN_X;
 
 /// The height the lines use inside the margins, percent.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "a layout constant: kept as a plain multiply and add so its value does not move in the last bit"
-)]
-const PLOT_HEIGHT: f64 = 100.0 - 2.0 * MARGIN_Y;
+/// Two subtractions of exact values: the same 88 as `100 - 2 * MARGIN_Y`.
+const PLOT_HEIGHT: f64 = 100.0 - MARGIN_Y - MARGIN_Y;
 
 /// Two values this close are the same height.
 const FLAT_SPAN: f64 = 1e-9;
+
+/// Half the width, in viewbox percent, of the level tick drawn for a valid row with no
+/// valid neighbour (a lone point, which would otherwise be a bare move command that strokes
+/// nothing).
+const POINT_TICK: f64 = 0.8;
 
 /// Where `angle_deg` sits on the x axis, in 0..100. The axis runs over magnitudes, so a
 /// pavilion tier's `-41` sits between its `-40` and `-42` the way a person counts them.
@@ -88,9 +87,10 @@ fn value_extent(rows: &[SweepRow], metric: SweepMetric) -> Option<(f64, f64)> {
 /// The SVG path data (`M x y L x y ...`) of `metric`'s line.
 ///
 /// The viewbox is 0..100 by 0..100 with y growing downward. Rows without the figure break
-/// the line. The line is scaled so the lowest value is at the bottom and the highest at
-/// the top; a figure that is the same in every row is a line across the middle. Empty when
-/// no row has the figure.
+/// the line; a point with no neighbour is drawn as a short level tick so it shows. The
+/// line is scaled so the lowest value is at the bottom and the highest at the top; a figure
+/// that is the same in every row is a line across the middle. Empty when no row has the
+/// figure.
 #[must_use]
 pub fn chart_path(rows: &[SweepRow], metric: SweepMetric) -> String {
     let (Some((angle_low, angle_high)), Some((low, high))) =
@@ -99,42 +99,86 @@ pub fn chart_path(rows: &[SweepRow], metric: SweepMetric) -> String {
         return String::new();
     };
     let span = high - low;
+    let points: Vec<Option<(f64, f64)>> = rows
+        .iter()
+        .map(|row| {
+            let value = metric.value(row)?;
+            let x = x_percent(row.angle_deg, angle_low, angle_high);
+            let y = if span < FLAT_SPAN {
+                50.0
+            } else {
+                ((value - low) / span).mul_add(-PLOT_HEIGHT, 100.0 - MARGIN_Y)
+            };
+            Some((x, y))
+        })
+        .collect();
     let mut commands = String::new();
-    let mut pen_down = false;
-    for row in rows {
-        let Some(value) = metric.value(row) else {
-            pen_down = false;
+    let mut start = 0;
+    while start < points.len() {
+        let Some((x, y)) = points[start] else {
+            start += 1;
             continue;
         };
-        let x = x_percent(row.angle_deg, angle_low, angle_high);
-        let y = if span < FLAT_SPAN {
-            50.0
-        } else {
-            ((value - low) / span).mul_add(-PLOT_HEIGHT, 100.0 - MARGIN_Y)
-        };
-        if !commands.is_empty() {
-            commands.push(' ');
+        let mut end = start + 1;
+        while end < points.len() && points[end].is_some() {
+            end += 1;
         }
-        let command = if pen_down { 'L' } else { 'M' };
-        let _ = write!(commands, "{command} {x:.2} {y:.2}");
-        pen_down = true;
+        if end == start + 1 {
+            // A lone point: a short level tick clamped to the viewbox.
+            push_point(&mut commands, 'M', (x - POINT_TICK).max(0.0), y);
+            push_point(&mut commands, 'L', (x + POINT_TICK).min(100.0), y);
+        } else {
+            let run: Vec<(f64, f64)> = points[start..end].iter().flatten().copied().collect();
+            for (position, &(x, y)) in run.iter().enumerate() {
+                push_point(&mut commands, if position == 0 { 'M' } else { 'L' }, x, y);
+            }
+        }
+        start = end;
     }
     commands
 }
 
-/// The row nearest to `fraction` (0 at the left edge of the plot, 1 at the right edge).
+/// Adds one `command x y` segment to `commands`, separated by a space from what came
+/// before.
+fn push_point(commands: &mut String, command: char, x: f64, y: f64) {
+    if !commands.is_empty() {
+        commands.push(' ');
+    }
+    let _ = write!(commands, "{command} {x:.2} {y:.2}");
+}
+
+/// The row nearest to `fraction` (0 at the left plot edge, 1 at the right), if any.
+///
+/// `None` when the pointer is over a gap of the chart: farther than half the sweep's step from every
+/// row, where a sample is missing and the hover must not take a neighbour's figures across it.
+/// A row that is not valid is still a row: it is the one to say why.
 #[must_use]
 pub fn nearest_row(rows: &[SweepRow], fraction: f64) -> Option<usize> {
     let (low, high) = angle_extent(rows)?;
-    let target = fraction.clamp(0.0, 1.0) * 100.0;
-    rows.iter()
+    // The 2 percent margins on both sides hold no sample and no gap: a pointer over one belongs
+    // to the end row, however dense the rows are.
+    let target = (fraction.clamp(0.0, 1.0) * 100.0).clamp(MARGIN_X, 100.0 - MARGIN_X);
+    let (index, distance) = rows
+        .iter()
         .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            let da = (x_percent(a.angle_deg, low, high) - target).abs();
-            let db = (x_percent(b.angle_deg, low, high) - target).abs();
-            da.total_cmp(&db)
-        })
-        .map(|(index, _)| index)
+        .map(|(index, row)| (index, (x_percent(row.angle_deg, low, high) - target).abs()))
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))?;
+    (distance <= half_step(rows, low, high)).then_some(index)
+}
+
+/// Half the smallest distance between two neighbouring rows on the x axis, percent: how far
+/// from a row the pointer still belongs to it. Unbounded for fewer than two distinct angles.
+fn half_step(rows: &[SweepRow], low: f64, high: f64) -> f64 {
+    let mut xs: Vec<f64> = rows
+        .iter()
+        .map(|row| x_percent(row.angle_deg, low, high))
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    xs.windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|gap| *gap > FLAT_SPAN)
+        .reduce(f64::min)
+        .map_or(f64::INFINITY, |gap| gap / 2.0 + FLAT_SPAN)
 }
 
 /// The readout for row `index`: its angle (a magnitude) and the figures of the lines on

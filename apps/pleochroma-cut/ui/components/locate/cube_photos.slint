@@ -1,0 +1,39 @@
+import { RoughPill } from "../rough_planner/fields.slint";
+import { SelectRow } from "../select_row.slint";
+import { PhotoSlot } from "photo_canvas.slint";
+import { Theme } from "../../theme.slint";
+
+// The cube photos of the Calibrate tab: one row per view to choose it, and beside it the button
+// that loads its photo.
+export component CubePhotos inherits VerticalLayout {
+    in property <[PhotoSlot]> slots;
+    in property <bool> busy;
+    callback pick(int);
+    callback load(int);
+
+    property <string> busy_reason: "A calibration is running. Wait for it to finish.";
+
+    spacing: 6px;
+
+    for slot[i] in root.slots: HorizontalLayout {
+        spacing: 6px;
+        SelectRow {
+            title: slot.name;
+            detail: slot.problem != "" ? slot.problem : (slot.file == "" ? "no photo" : (slot.status == "" ? slot.file : slot.file + " \u{2014} " + slot.status));
+            detail_color: slot.problem != "" ? Theme.accent-amber : Theme.text-muted;
+            selected: slot.active;
+            hint: "Show this view's photo.";
+            picked => { root.pick(i); }
+        }
+        VerticalLayout {
+            alignment: center;
+            rough-pill-loaded := RoughPill {
+                text: slot.loaded ? "Replace..." : "Load...";
+                hint: "Pick the cube photo of this view (PNG or JPEG).";
+                enabled: !root.busy;
+                reason: root.busy_reason;
+                clicked => { root.load(i); }
+            }
+        }
+    }
+}

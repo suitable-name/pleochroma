@@ -40,7 +40,7 @@ export struct TierItem {
     shape: string,
 }
 
-// One library design of the design picker. `split`: "Train", "Validation", "Test" or "Skipped".
+// One library design of the design picker. `split` can also be "Shared smoke" for the fixture.
 export struct DesignItem {
     index: int,
     title: string,
@@ -91,6 +91,11 @@ export global TrainingController {
     in-out property <string> import_label: "";
     // True while the close prompt is shown (training or unsaved weights when the window closes).
     in-out property <bool> close_prompt: false;
+    in-out property <bool> database_prompt: false;
+    in-out property <string> checkpoint_selection;
+    in-out property <bool> checkpoint_confirmable: false;
+    in-out property <bool> file_pending: false;
+    in-out property <bool> run_pending: false;
 
     // ---- New-version check -----------------------------------------------------------------
     // True while the consent question is shown (asked once; the answer is remembered).
@@ -130,6 +135,7 @@ export global TrainingController {
     in-out property <bool> is_corpus_mode: true;
     // Title of the stone the optics panel describes (worker 0's).
     in-out property <string> display_design_title: "";
+    in-out property <string> training_focus_title: "";
 
     // ---- Model and materials ---------------------------------------------------------------
     // 0 = Optimizer (the design's own material), 1 = Retarget (a target material).
@@ -141,9 +147,9 @@ export global TrainingController {
     in-out property <string> spectrum_text: "";
     in-out property <bool> is_universal_spectrum: true;
     in-out property <string> source_material: "";
-    in-out property <float> source_ri: 0.0;
+    in-out property <string> source_ri;
     in-out property <string> target_material: "";
-    in-out property <float> target_ri: 0.0;
+    in-out property <string> target_ri;
 
     // ---- Counters and rates ----------------------------------------------------------------
     in-out property <int> iteration: 0;
@@ -191,6 +197,10 @@ export global TrainingController {
     // oracle ratio, evaluations per second, seconds per phase).
     in-out property <ChartData> reward_chart;
     in-out property <[ChartData]> charts: [];
+    in-out property <bool> chart_recent: false;
+    in-out property <bool> exporting_import: false;
+    callback chart_size(int, float, float);
+    callback chart_tooltip(int, float) -> string;
 
     // ---- Hyperparameters -------------------------------------------------------------------
     // The form's text fields are seeded from the applied values when editing starts; Rust
@@ -243,8 +253,9 @@ export global TrainingController {
     callback toggle_corpus_mode();
     // Files: each opens a native dialog on the Rust side (save dialogs ask before overwriting).
     callback save_weights();
-    // The UI confirms first when `weights_dirty`.
+    // Choose a checkpoint, then confirm only after the worker validates the candidate.
     callback load_weights();
+    callback resolve_checkpoint(bool);
     callback import_run();
     callback export_run();
     callback return_to_live();
@@ -269,4 +280,7 @@ export global TrainingController {
     callback close_save();
     callback close_discard();
     callback close_cancel();
+    callback database_save();
+    callback database_discard();
+    callback database_cancel();
 }

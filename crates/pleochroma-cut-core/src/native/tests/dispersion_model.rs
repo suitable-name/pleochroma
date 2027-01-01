@@ -56,14 +56,11 @@ fn a_dispersion_model_survives_a_save_and_open() {
     assert_eq!(rebuilt.dispersion, model, "the curve is not flattened");
     assert_eq!(rebuilt.dispersion.n_d().to_bits(), model.n_d().to_bits());
     // The plain numbers alone would have built a different curve.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "GemMaterial stores f32; the snapshot values are small material constants"
-    )]
+    let narrow = crate::native::convert::narrow;
     let plain = GemMaterial::new_custom(
         NAME,
-        restored.mean_ri as f32,
-        restored.dispersion_delta as f32,
+        narrow(restored.mean_ri),
+        narrow(restored.dispersion_delta),
         0.0,
         [0.0; 3],
     );
@@ -96,7 +93,7 @@ fn an_unusable_model_in_a_file_falls_back_to_the_plain_numbers() {
     assert_eq!(rebuilt, expected);
 }
 
-/// The birefringence and colour of a model-based material come from the same rules as a
+/// The birefringence and color of a model-based material come from the same rules as a
 /// plain one's.
 #[test]
 fn a_model_based_snapshot_keeps_birefringence_and_colour() {

@@ -5,23 +5,22 @@
 //! frosted-girdle classification and stone-width measurement for fixed designs, the
 //! `Backdrop` settings representation, and the sample-count slider mapping.
 //!
-//! The pinned values are read through the desktop's own paths, which re-export the helpers.
+//! The pinned values are read through the desktop's own paths, which re-export the helpers;
+//! the ICC profile comes from `pleochroma` directly.
 //! Hashes are 64-bit FNV-1a over a stable byte form (the raw bytes, or the `Debug` dump for
 //! a struct), so they do not depend on `std`'s hasher.
 
-use super::{icc_profile, tonemap_png::save_png};
+use super::tonemap_png::save_png;
 use crate::{
     bridge::{
         frame_cache::{girdle_finish::GirdleFinishCache, stone_width::StoneWidthCache},
-        render_thread::{
-            MaterialOverrides, apply_material_overrides, hash_planes, resolve_material,
-            resolve_material_with_override,
-        },
+        render_thread::{MaterialOverrides, RenderContext, apply_material_overrides, hash_planes},
     },
     gui::render::sample_scale,
     settings::model::Backdrop,
 };
 use glam::Vec3;
+use pleochroma::render_setup::{find_material, icc_profile};
 use pleochroma::{
     color::ColorSpace,
     geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane},
@@ -79,7 +78,6 @@ fn override_combos() -> [MaterialOverrides; 6] {
 
 /// One `Debug` dump per (material name x override combo), hashed per combo.
 fn material_dump_hashes() -> Vec<u64> {
-    let materials = GemMaterial::all_materials();
     let mut custom = GemMaterial::emerald();
     custom.name = "Custom Green".to_string();
     let customs = vec![custom];
@@ -98,9 +96,9 @@ fn material_dump_hashes() -> Vec<u64> {
                 "custom green",
                 "no such stone",
             ] {
-                // `resolve_material` returns `None` for an unknown name instead of
+                // `find_material` returns `None` for an unknown name instead of
                 // substituting a material. The refusal is pinned as a marker, not a dump.
-                match resolve_material(&materials, &customs, name) {
+                match find_material(&customs, name).cloned() {
                     Some(base) => {
                         let applied = apply_material_overrides(
                             base,
@@ -113,9 +111,12 @@ fn material_dump_hashes() -> Vec<u64> {
                     None => dump.push_str("<unresolved>\n"),
                 }
             }
-            let base =
-                resolve_material_with_override(&materials, &customs, Some(&forced), "Diamond")
-                    .expect("an explicit forced override always resolves");
+            let context = RenderContext {
+                material_name: "Diamond".to_owned(),
+                material_override: Some(forced.clone()),
+                ..RenderContext::default()
+            };
+            let base = context.base_material().expect("forced override").clone();
             let applied =
                 apply_material_overrides(base, overrides, &planes, &mut StoneWidthCache::new());
             let _ = writeln!(dump, "{applied:?}");
@@ -163,13 +164,14 @@ fn icc_profile_bytes_are_pinned() {
             (bytes.len(), fnv1a(&bytes))
         })
         .collect();
-    // The profile's copyright text names the crate, so a crate rename changes these bytes.
+    // The profile's copyright text names the crate and its description is the color space's
+    // label, so a change of either changes these bytes.
     assert_eq!(
         got,
         [
             (2580, 6_563_937_239_482_988_125),
             (2588, 4_153_491_096_910_666_361),
-            (2584, 1_159_254_923_716_320_874),
+            (2584, 16_311_898_375_820_874_990),
             (2584, 12_113_861_983_055_148_996),
         ]
     );
@@ -181,28 +183,23 @@ fn save_png_bytes_are_pinned() {
     let rgba: Vec<u8> = (0..width * height * 4)
         .map(|i| (i * 37 + 11).to_le_bytes()[0])
         .collect();
-    let dir = std::env::temp_dir().join(format!(
-        "pleochroma-cut-render-setup-pins-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let got: Vec<(usize, u64)> = SPACES
         .iter()
         .map(|&space| {
-            let path = dir.join(format!("{space:?}.png"));
+            let path = dir.path().join(format!("{space:?}.png"));
             save_png(&path, width, height, &rgba, space).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             (bytes.len(), fnv1a(&bytes))
         })
         .collect();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         got,
         [
             // The sRGB file embeds no profile; the others carry the crate name, as above.
             (213, 10_826_987_011_992_901_810),
             (2598, 6_763_436_604_264_667_206),
-            (2613, 6_256_208_830_315_254_101),
+            (2612, 5_642_398_510_924_865_844),
             (2617, 12_985_920_966_433_960_175),
         ]
     );
@@ -255,7 +252,11 @@ fn girdle_finish_and_stone_width_outputs_are_pinned() {
             (
                 74,
                 13_475_232_019_886_019_249,
-                Some(4_611_686_018_452_307_957)
+                // The core's pinned brilliant `width_caliper` (0x3fff_ffff_e989_4f9c in the
+                // `stone_metrics` measure tests): 2 - 8.4e-8, inside the f32 plane rounding.
+                // SOLID_EXTENTS_VERSION 6: the figure is the core pin's brilliant one, two ulps from
+                // the core pin's value (StoneWidthCache::ensure runs the core measure).
+                Some(4_611_686_018_050_510_748)
             ),
             (
                 34,
@@ -327,45 +328,32 @@ fn backdrop_albedos_indices_default_and_settings_form_are_pinned() {
     }
 }
 
-/// Prints the resolved tray radiance (bits and value) of every choice under the preview
-/// rig/pose and the live default rig/pose, to read off and pin. Ignored: the values are
-/// measurements of the tray model
-/// (`pleochroma::optics::raytracer::tray_radiance`), not decisions. Run with
-/// `cargo test -p pleochroma-cut backdrop_resolved_trays_print -- --ignored --nocapture`.
+/// Black, Grey and White are trays of rising albedo, so a lighter backdrop is a brighter tray
+/// under every light; As Lit adds none. The values themselves follow the tray model.
 #[test]
-#[ignore = "prints the resolved tray radiance per choice for the owner to pin"]
-fn backdrop_resolved_trays_print() {
+fn a_lighter_backdrop_is_a_brighter_tray_under_every_light() {
     use pleochroma::optics::raytracer::LightingPreset;
-    let poses = [
+    for (preset, yaw, pitch) in [
+        (LightingPreset::WhiteTray, 0.85, 0.95),
+        (LightingPreset::IsoHemisphere, 0.85, 0.95),
         (
-            "preview WhiteTray 0.85/0.95",
-            LightingPreset::WhiteTray,
-            0.85,
-            0.95,
-        ),
-        (
-            "preview-pose IsoHemisphere",
-            LightingPreset::IsoHemisphere,
-            0.85,
-            0.95,
-        ),
-        (
-            "live default LightTent 48/72 deg",
             LightingPreset::default(),
             48.0_f32.to_radians(),
             72.0_f32.to_radians(),
         ),
-    ];
-    for (name, preset, yaw, pitch) in poses {
-        for backdrop in [
+    ] {
+        let [as_lit, black, gray, white] = [
             Backdrop::AsLit,
+            Backdrop::Black,
             Backdrop::Grey,
             Backdrop::White,
-            Backdrop::Black,
-        ] {
-            let tray = backdrop.resolve(preset, yaw, pitch);
-            println!("{name} {backdrop:?}: {tray} bits={}", tray.to_bits());
-        }
+        ]
+        .map(|backdrop| backdrop.resolve(preset, yaw, pitch));
+        assert_eq!(as_lit.to_bits(), 0.0_f32.to_bits(), "{preset:?}");
+        assert!(
+            0.0 < black && black < gray && gray < white && white.is_finite(),
+            "{preset:?}: {black} {gray} {white}"
+        );
     }
 }
 

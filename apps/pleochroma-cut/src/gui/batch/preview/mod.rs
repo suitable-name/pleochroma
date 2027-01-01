@@ -1,79 +1,49 @@
-//! Background batch generation of the two cached catalogue-preview images (front +
-//! top) for one or many designs at once -- the orchestration layer that sits on top of
-//! `bridge::preview_render` (the actual rendering) and `pleochroma_vault`'s storage
-//! (`Database::get_preview_images`/`save_preview_images`/`ensure_preview_material`).
+//! Generates the two preview images (front and top) of library designs in the background.
 //!
-//! Split into [`scan`] (missing-previews library scan), [`engine`] (per-item
-//! resolve/render/progress and the local/remote lane runners), and [`wiring`] (the
-//! public `spawn_preview_batch`/`setup_preview_batch_callbacks` UI glue).
+//! [`scan`] lists the designs whose pictures are missing or outdated. [`wiring`] opens the
+//! question, starts a batch and shows how it ended. [`launch`] decides the lanes before the first
+//! picture.
+//! [`engine`] resolves, draws and saves on this computer; [`remote_lane`] sends pictures to the
+//! coordinator. [`offer_quality`] counts an open question again after a quality change,
+//! [`import_choice`] remembers the answer given after an import, [`quality_controls`] wires the
+//! picture settings and [`thumbnail_backdrop`] applies the backdrop the pictures are drawn on.
 //!
-//! Cancellation is checked between items, never mid-render (a render is ~1-2s, too
-//! short for finer-grained cancellation to matter) -- designs already written via
-//! `Database::save_preview_images` stay written, nothing rolls back.
+//! The unit of work is one view of one design ([`engine::PreviewItem`]): one view can fail while the
+//! other is stored. All lanes claim from one [`WorkQueue`](super::batch_queue::WorkQueue), whose
+//! module says who may take what. The local lanes, the producers of the stream and the batched
+//! remote mode claim whole designs and resolve each once. The single-picture remote mode claims one
+//! view at a time and resolves the design for it.
 //!
-//! Every single-view render ([`engine::render_item_local`]/`_remote`) is wrapped in its
-//! own `catch_unwind`, as `catch_file_panic` does for imports. One item's panic cannot take
-//! down the rest of the batch or the other view of the same design, matching
-//! `PreviewImages`'s "one view can fail while the other succeeds" contract. An
-//! unconditional `Drop` guard (the same `BusyGuard` pattern as `spawn_import`) clears
-//! `RenderContext::export_active` and `preview_batch_running` regardless of panics.
+//! There are two local pipelines (`engine::pipeline_for`). Stream draws the path-traced batches of a
+//! build with the `gpu` feature: a few producers prepare views, one graphics card stream traces
+//! them, a pool encodes them. Lanes draw everything else, one design per lane.
 //!
-//! `RenderContext::export_active` is held for the whole batch's lifetime, the same flag
-//! and reasoning `gui::render::render_export` uses for a high-res export: this is also
-//! CPU/GPU-hungry background rendering that must not fight the live viewport for
-//! raytracing capacity.
+//! `LiveComputeTarget` is read when a batch starts and gives the
+//! [`LanePlan`](super::batch_queue::LanePlan); a solid batch and a Ray-Traced draft run on this
+//! computer only. Under `RemoteOnly` nothing is ever drawn here instead.
 //!
-//! `settings::model::LiveComputeTarget` (the same choice behind the viewport's "Live
-//! Compute" pill) is read fresh each time a batch starts and governs lane count:
-//! `RemoteOnly` runs [`batch_queue::remote_lane_count`] remote dispatchers; `LocalOnly`
-//! runs [`batch_queue::local_lane_count`] local lanes; `Both` runs both, pulling from
-//! one shared [`batch_queue::WorkQueue`] (see that module's doc comment for the queue
-//! design). The unit handed out is one [`engine::PreviewItem`] -- a single view (front
-//! or top) of one design, not both bundled -- since `PreviewImages` already allows the
-//! two views to succeed/fail independently, unlike the tilt batch's per-design item
-//! (whose 4 axes are all-or-nothing). `RemoteOnly` never falls back to local on failure
-//! (tallied `failed` instead, so a remote-only user is never silently served a local
-//! render); `Both` requeues a remote failure for guaranteed local processing instead
-//! (see `batch_queue`'s doc comment for why that's local-only, never back to remote).
+//! Cancel stops the claims and the picture being traced. A view that was cut off is neither made
+//! nor failed; its design counts as not reached. What is stored stays stored.
 //!
-//! The local side has two pipelines, chosen by the kind of batch (`engine::pipeline_for`).
-//! Stream, for a path-traced batch in a build with the `gpu` feature, runs a few producer
-//! threads that claim a whole design (`WorkQueue::claim_local_design`), prepare each view on the
-//! CPU and submit it to one GPU stream; one router sends each outcome to the encode pool (done),
-//! the CPU workers (declined) or the retry pile (device lost). See `engine::stream_lanes`. The
-//! lanes, one picture per lane, draw the solid stand-ins, the Ray-Traced batches and every batch
-//! of a build without the `gpu` feature. In Stream mode
-//! `preview_batch_local_active` counts the GPU pictures in flight and the dialog also shows the
-//! GPU's busy share.
+//! A panic while a design is resolved, drawn or saved fails this design or view only. The batch
+//! is owned by the window and posts its final summary while the window remains open.
+//! For as long as it runs, the batch holds one claim in `RenderContext::export_active_count`,
+//! which pauses the live view.
 //!
-//! The remote side runs `AppSettings::remote_batch_lanes` dispatchers at once, each keeping
-//! one whole picture in flight on the remote. A single dispatcher would wait out every round
-//! trip and leave a fast remote mostly idle. They all claim from the one queue (`claim_shared`
-//! is safe under any number of claimants), each keeps its own failure backoff, and the batch's
-//! "remote lane done" flag is raised when the LAST one ends (`gui::batch::remote_dispatch`).
-//!
-//! [`engine::resolve_design`] resolves per ITEM, not once per design behind a shared
-//! cache: since a design's two views may be claimed by different lanes, there is no
-//! single thread to naturally own a per-design resolve, and the duplicated
-//! `get_diagram_full`/`catalogue_material` cost (~1ms) is negligible next to a
-//! ~1-2s render -- not worth a lock-guarded cache to save it. The material a design is
-//! drawn in, and the stone size it is drawn at, are the design file's own (else the
-//! refractive-index pick): see `gui::batch::catalogue_material`.
-//!
-//! Progress is reported as a COMPLETED COUNT (`preview_batch_design_index`), not a
-//! current index, since local and remote lanes may each be mid-item on different
-//! designs simultaneously. With N local lanes running concurrently, no single "current
-//! title" can describe them, so `preview_batch_local_active` reports how many of
-//! `preview_batch_local_lane_total` currently have an item claimed. The remote side is
-//! several dispatchers too, so it reports how many items are on the remote
-//! (`preview_batch_remote_in_flight`) and keeps `preview_batch_remote_title` as the item
-//! a dispatcher started most recently.
+//! Progress is the number of finished designs (`preview_design_index` of `preview_design_total`),
+//! because lanes work on several designs at once. `preview_local_active` of
+//! `preview_local_lane_total` says how many threads of this computer draw; while
+//! `preview_stream_mode` is on it is the card's pictures in flight, with
+//! `preview_gpu_busy_percent`. `preview_remote_in_flight` counts the pictures on the remote, and
+//! `preview_remote_title` names the one started last.
 
 mod engine;
 #[cfg(test)]
 mod frosting_tests;
 mod import_choice;
+mod launch;
 mod offer_quality;
+mod quality_controls;
 mod remote_lane;
 mod scan;
 mod thumbnail_backdrop;
@@ -81,9 +51,8 @@ mod wiring;
 
 pub use engine::{RI_MATCH_TOLERANCE, target_ri_for_design};
 pub use import_choice::offer_import_previews;
-#[cfg(feature = "ui-harness")]
-pub(in crate::gui) use wiring::note_holders;
-pub(in crate::gui) use wiring::release_window_state;
+pub(in crate::gui) use import_choice::setup_import_choice;
+pub(in crate::gui) use thumbnail_backdrop::{apply_thumbnail_backdrop, redraw_on_new_backdrop};
 pub use wiring::{offer_regeneration, setup_preview_batch_callbacks};
 
 #[cfg(test)]
@@ -97,28 +66,18 @@ mod tests {
     use pleochroma_vault::{db::sqlite::Database, model::entry::FullDiagramRecord};
     use std::{
         collections::BTreeSet,
-        sync::{Mutex, atomic::AtomicBool},
+        sync::Mutex,
     };
 
     /// The preview engine's own geometry step for `full`, plus the ids its batch
     /// context counted as angle-table fallbacks.
     fn preview_planes(full: &FullDiagramRecord) -> (Option<Vec<GpuFacetPlane>>, BTreeSet<i64>) {
         let db = Mutex::new(Database::new(Some(":memory:")).expect("in-memory database opens"));
-        let gpu_retired = AtomicBool::new(false);
         let angle_table_entries = Mutex::new(BTreeSet::new());
-        let ctx = BatchContext {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            ray_draft: false,
-            db: &db,
-            material_candidates: &[],
-            custom_materials: &[],
-            preview_size: 1,
-            preview_spp: 1,
-            solid: false,
-            gpu_retired: &gpu_retired,
-            angle_table_entries: &angle_table_entries,
-        };
-        let planes = record_planes_with_frosting(&ctx, full).map(|(resolved, _)| resolved.planes);
+        let ctx = BatchContext::for_tests(&db, &angle_table_entries);
+        let planes = record_planes_with_frosting(&ctx, full)
+            .ok()
+            .map(|(resolved, _)| resolved.planes);
         let fallbacks = angle_table_entries
             .into_inner()
             .expect("the fallback set is never poisoned in a test");
@@ -148,7 +107,7 @@ mod tests {
         let full = record_with("design.asc", ASC_TEXT.as_bytes().to_vec());
         let (planes, fallbacks) = preview_planes(&full);
         let planes = planes.expect("the .asc yields planes");
-        assert!(has_plane_at(&planes, ASC_MAST));
+        assert!(has_plane_at(&planes, f64::from(ASC_MAST)));
         assert_ne!(planes, angle_table_planes(&full));
         assert!(fallbacks.is_empty());
     }
@@ -175,22 +134,12 @@ mod tests {
         )
         .expect("the fixture serializes");
         let db = Mutex::new(Database::new(Some(":memory:")).expect("in-memory database opens"));
-        let gpu_retired = AtomicBool::new(false);
         let angle_table_entries = Mutex::new(BTreeSet::new());
-        let ctx = BatchContext {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            ray_draft: false,
-            db: &db,
-            material_candidates: &[],
-            custom_materials: &[],
-            preview_size: 1,
-            preview_spp: 1,
-            solid: false,
-            gpu_retired: &gpu_retired,
-            angle_table_entries: &angle_table_entries,
-        };
+        let ctx = BatchContext::for_tests(&db, &angle_table_entries);
         let tools_of = |full: &FullDiagramRecord| {
-            record_planes_with_frosting(&ctx, full).map(|(resolved, _)| resolved.render_tools)
+            record_planes_with_frosting(&ctx, full)
+                .ok()
+                .map(|(resolved, _)| resolved.render_tools)
         };
         let carved = tools_of(&record_with("fixture.psdd", text.into_bytes()))
             .expect("the fixture yields planes");
@@ -198,12 +147,13 @@ mod tests {
         assert_eq!(tools_of(&gem_record()), Some(Vec::new()));
     }
 
-    /// A corrupt `.gem` falls back to the angle table without panicking.
+    /// A corrupt `.gem` is not the designed stone (`GeometryFidelity::Approximate`): the batch
+    /// skips it, without panicking, and does not count it as an angle-table fallback.
     #[test]
-    fn preview_batch_falls_back_to_the_angle_table_for_a_corrupt_gem() {
+    fn preview_batch_skips_a_corrupt_gem_instead_of_drawing_a_placeholder() {
         let full = record_with("broken.gem", vec![1, 2, 3]);
         let (planes, fallbacks) = preview_planes(&full);
-        assert_eq!(planes, Some(angle_table_planes(&full)));
-        assert_eq!(fallbacks, BTreeSet::from([ENTRY_ID]));
+        assert_eq!(planes, None);
+        assert!(fallbacks.is_empty());
     }
 }

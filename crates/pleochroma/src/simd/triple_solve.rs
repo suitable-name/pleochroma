@@ -302,21 +302,30 @@ mod tests {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            (((state >> 33) as f64) / f64::from(u32::MAX)).mul_add(2.0, -1.0)
+            (((state >> 32) as f64) / f64::from(u32::MAX)).mul_add(2.0, -1.0)
         };
-        for _round in 0..50 {
+        let mut octants = [0; 8];
+        let mut determinant_signs = [0; 2];
+        let mut lanes_compared = 0;
+        for round in 0..50 {
             let mut batch = TripleBatch::default();
             let mut refs: Vec<(f64, DVec3)> = Vec::new();
-            for _lane in 0..TRIPLE_LANES {
+            for _lane in 0..=(round % TRIPLE_LANES) {
                 let a = (DVec3::new(next(), next(), next()).normalize(), next());
                 let b = (DVec3::new(next(), next(), next()).normalize(), next());
                 let c = (DVec3::new(next(), next(), next()).normalize(), next());
-                refs.push(solve_triple_lane_reference(
-                    a.0,
-                    b.0,
-                    c.0,
-                    DVec3::new(a.1, b.1, c.1),
-                ));
+                for n in [a.0, b.0, c.0] {
+                    let octant = usize::from(n.x > 0.0)
+                        | (usize::from(n.y > 0.0) << 1)
+                        | (usize::from(n.z > 0.0) << 2);
+                    octants[octant] += 1;
+                }
+                let reference =
+                    solve_triple_lane_reference(a.0, b.0, c.0, DVec3::new(a.1, b.1, c.1));
+                assert!(reference.0.is_finite() && reference.0 != 0.0);
+                determinant_signs[usize::from(reference.0 > 0.0)] += 1;
+                refs.push(reference);
+                lanes_compared += 1;
                 batch.push(a, b, c);
             }
             let check = |sol: &TripleSolution| {
@@ -340,6 +349,27 @@ mod tests {
                     unsafe { check(&solve_triple_batch_avx512(&batch)) };
                 }
             }
+        }
+        assert_eq!(lanes_compared, 219);
+        assert_eq!(octants.iter().sum::<usize>(), 3 * lanes_compared);
+        assert!(octants.iter().all(|&count| count > 0), "{octants:?}");
+        assert!(determinant_signs.iter().all(|&count| count > 0));
+    }
+
+    #[test]
+    fn signed_orthogonal_triples_recover_the_position_in_each_partial_lane() {
+        let mut batch = TripleBatch::default();
+        for octant in 0..TRIPLE_LANES {
+            let sign = |axis: usize| if octant & (1 << axis) == 0 { -1.0 } else { 1.0 };
+            let pos = DVec3::new(sign(0), sign(1) * 2.0, sign(2) * 4.0);
+            let rows = [(DVec3::X, pos.x), (DVec3::Y, pos.y), (DVec3::Z, pos.z)];
+            batch.push(rows[1], rows[0], rows[2]);
+            let solved = solve_triple_batch(&batch);
+            let actual = DVec3::new(solved.vx[octant], solved.vy[octant], solved.vz[octant]);
+            assert_eq!(solved.det[octant], -1.0);
+            assert_eq!(actual, pos);
+            assert_ne!(actual, DVec3::new(pos.y, pos.x, pos.z));
+            assert_ne!(actual, -pos);
         }
     }
 

@@ -27,7 +27,11 @@ mod tests {
             "Set surface finish of P1 to Commercial"
         );
         let with_facet = commercial
-            .with_facet(12.0, Some(SurfaceFinish::of_grade(SurfaceGrade::Prepolish)))
+            .with_facet(
+                12.0,
+                Some(SurfaceFinish::of_grade(SurfaceGrade::Prepolish)),
+                96.0,
+            )
             .expect("states a finish");
         assert_eq!(
             describe_surface("C2", Some(&with_facet)),

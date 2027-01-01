@@ -262,15 +262,61 @@ pub fn to_rgba8(raw: &[u8]) -> Vec<u8> {
         for c in px.as_chunks::<4>().0 {
             let v = f32::from_le_bytes(*c).max(0.0);
             let mapped = (1.0 - (-1.5 * v).exp()).powf(1.0 / 2.2);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "mapped is in 0..=1, so the rounded 8-bit value is in 0..=255; `as` saturates"
-            )]
-            let byte = mapped.mul_add(255.0, 0.5) as u8;
-            out.push(byte);
+            out.push(floor_byte(mapped.mul_add(255.0, 0.5)));
         }
         out.push(255);
     }
     out
+}
+
+/// `floor(scaled)` as a byte, saturating at 0 and 255 (NaN is 0): the largest `k` in `0..=255`
+/// with `k <= scaled`, found by bisection, so no float-to-integer cast is needed.
+fn floor_byte(scaled: f32) -> u8 {
+    let (mut low, mut high) = (0_u8, u8::MAX);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if f32::from(mid) <= scaled {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The byte conversion that replaced an `as` cast keeps the cast's meaning:
+    /// truncation toward zero, saturation at both ends, NaN as 0.
+    #[test]
+    fn floor_byte_truncates_saturates_and_maps_nan_to_zero() {
+        let cases = [
+            (f32::NAN, 0),
+            (-1.0, 0),
+            (0.0, 0),
+            (0.99, 0),
+            (1.0, 1),
+            (1.5, 1),
+            (127.9, 127),
+            (254.99, 254),
+            (255.0, 255),
+            (255.5, 255),
+            (1000.0, 255),
+            (f32::INFINITY, 255),
+            (f32::NEG_INFINITY, 0),
+        ];
+        for (scaled, byte) in cases {
+            assert_eq!(floor_byte(scaled), byte, "floor_byte({scaled})");
+        }
+    }
+
+    /// A radiance of zero maps to black and a huge one to white, alpha opaque.
+    #[test]
+    fn to_rgba8_maps_black_and_white_with_opaque_alpha() {
+        let pixel = |v: f32| -> Vec<u8> { (0..3).flat_map(|_| v.to_le_bytes()).collect() };
+        assert_eq!(to_rgba8(&pixel(0.0)), [0, 0, 0, 255]);
+        assert_eq!(to_rgba8(&pixel(1.0e6)), [255, 255, 255, 255]);
+    }
 }

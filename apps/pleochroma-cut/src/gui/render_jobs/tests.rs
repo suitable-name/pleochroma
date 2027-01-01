@@ -1,31 +1,32 @@
-//! Tests of the job core: the snapshot round trip, resumable videos, the frame-folder
-//! guards, the HDR checks and the still executor. Every render is CPU-only and tiny.
+//! Tests of the job core: the snapshot round trip, the frozen render settings, the compute
+//! choices and the HDR fixtures. The accelerations are in `tests/accel`, the executor in
+//! `tests/executor`. Every render is CPU-only and tiny.
 
 use super::{
     convert::{self, StillJobInputs},
-    execute::{ExecContext, execute_job, remote_selection_for},
+    execute::ExecContext,
 };
 use crate::{
     bridge::{
-        export_thread::{ExportOutcome, ExportParams, RemoteSelection, SceneSnapshot, run_export},
+        export_thread::{
+            ExportOutcome, ExportParams, RemoteSelection, SceneSnapshot, StillExport, run_export,
+        },
         render_thread::RenderContext,
     },
-    gui::tilt::video_export::{frames, metrics, run::VideoExportRequest},
+    gui::tilt::video_export::{metrics, run::VideoExportRequest},
     settings::LocalComputeTarget,
 };
 use pleochroma::{
     color::ColorSpace,
-    optics::{dispersion::DispersionModel, materials::GemMaterial},
+    optics::{LightingPreset, dispersion::DispersionModel, materials::GemMaterial},
 };
 use pleochroma_net::{
     messages::hash_hex,
     scene::{HdrEnvironment, SceneEnvironment},
 };
 use pleochroma_render_jobs::{
-    ComputeChoice, FailureKind, JobOutcome, JobProgress, JobSink, RenderJobFile, TransferChoice,
-    codec,
+    RenderJobFile, codec,
     job::{DesignInfo, HdrSource},
-    paths::{FRAME_MARKER_FILE, marker_text},
 };
 use std::{
     path::{Path, PathBuf},
@@ -34,6 +35,11 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+
+mod accel;
+mod executor;
+mod scene;
+mod video_ownership;
 
 /// A fresh, empty folder for one test.
 pub(super) fn test_dir(name: &str) -> PathBuf {
@@ -65,7 +71,10 @@ fn custom_context() -> RenderContext {
     );
     RenderContext {
         material_override: Some(material),
-        girdle_frosted: true,
+        switches: crate::bridge::render_thread::PictureSwitches {
+            girdle_frosted: true,
+            ..Default::default()
+        },
         surface_glare: 0.25,
         ..RenderContext::default()
     }
@@ -88,7 +97,6 @@ fn still_inputs<'a>(
         preset_label: String::new(),
         adaptive: None,
         path_cache: None,
-        beam: None,
     }
 }
 
@@ -130,13 +138,20 @@ fn assert_snapshots_equal(a: &SceneSnapshot, b: &SceneSnapshot) {
 }
 
 pub(super) fn render_png(scene: &SceneSnapshot, path: &Path) -> Vec<u8> {
+    render_png_with(scene, path, tiny_params())
+}
+
+/// [`render_png`] with the given export parameters (the engine included).
+fn render_png_with(scene: &SceneSnapshot, path: &Path, params: ExportParams) -> Vec<u8> {
     let outcome = run_export(
-        scene,
-        tiny_params(),
-        ColorSpace::Srgb,
-        path,
-        &RemoteSelection::local_only(),
-        LocalComputeTarget::Cpu,
+        StillExport {
+            scene,
+            params,
+            color_space: ColorSpace::Srgb,
+            output_path: path,
+            remote: &RemoteSelection::local_only(),
+            local_compute: LocalComputeTarget::Cpu,
+        },
         &AtomicBool::new(false),
         |_| {},
     );
@@ -150,7 +165,7 @@ pub(super) fn render_png(scene: &SceneSnapshot, path: &Path) -> Vec<u8> {
 /// A scene frozen into a job file and rebuilt renders the same picture, byte for byte, for
 /// the default material and for a custom one with a frosted girdle.
 #[test]
-fn j3_t1_the_snapshot_round_trip_renders_identically() {
+fn the_snapshot_round_trip_renders_identically() {
     let dir = test_dir("t1");
     for (name, ctx) in [
         ("default", RenderContext::default()),
@@ -330,6 +345,27 @@ fn the_render_physics_survive_the_job_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every lighting comes back from the job file as it was stored, also one that this build does
+/// not offer for a new picture.
+#[test]
+fn a_job_is_rendered_under_the_lighting_it_stores() {
+    let remote = RemoteSelection::local_only();
+    let output = std::env::temp_dir().join("lighting-job.png");
+    for preset in LightingPreset::ALL {
+        let mut original = capture(RenderContext::default());
+        original.lighting_preset = preset;
+        let job = convert::build_still_job(
+            &still_inputs(&original, tiny_params(), &remote, &output),
+            1_791_302_580,
+        )
+        .expect("the job builds");
+        let back = codec::from_text(&codec::to_text(&job).expect("the job encodes"))
+            .expect("the job decodes");
+        let rebuilt = convert::snapshot_from_job(&back, None);
+        assert_eq!(rebuilt.lighting_preset, preset);
+    }
+}
+
 /// The stone's color zones are frozen into the job file (format 5), come back from its text, and
 /// the runner's snapshot carries them again, so it renders the picture the zoned capture does.
 #[test]
@@ -382,12 +418,64 @@ fn the_color_zones_survive_the_capture_job_file_and_runner_path() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Ray-Traced still keeps the stone's color zones in the job file (format 10),
+/// and the runner's snapshot renders the zoned picture, not the base color alone.
+#[test]
+fn the_color_zones_survive_a_ray_traced_job() {
+    use pleochroma::renderer::engine::{EngineSpec, RayOptions, RenderEngine};
+    let dir = test_dir("ray-zoning");
+    let ray = EngineSpec {
+        engine: RenderEngine::RayTraced,
+        ray: RayOptions {
+            aa_taps: 4,
+            fire: false,
+        },
+    };
+    let params = ExportParams {
+        engine: ray,
+        samples_per_pixel: 4,
+        ..tiny_params()
+    };
+    let zoning = pleochroma::optics::materials::ametrine_zoning();
+    let mut zoned = capture(RenderContext::default());
+    zoned.engine = ray;
+    zoned.material = zoned.material.with_zoning(zoning.clone());
+    let remote = RemoteSelection::local_only();
+    let output = dir.join("ray-zoned-job.png");
+    let job = convert::build_still_job(
+        &still_inputs(&zoned, params, &remote, &output),
+        1_791_302_580,
+    )
+    .expect("the job builds");
+    assert!(job.engine.is_ray());
+    assert_eq!(job.zoning.as_ref(), Some(&zoning));
+    assert!(job.scene.material.zoning.is_none(), "the scene holds none");
+    assert_eq!(job.format, 10, "Ray-Traced zones make the job format 10");
+    let back =
+        codec::from_text(&codec::to_text(&job).expect("the job encodes")).expect("the job decodes");
+    assert_eq!(back, job, "the zones survive the file text");
+
+    let rebuilt = convert::snapshot_from_job(&back, None);
+    assert_eq!(rebuilt.material.zoning.as_ref(), Some(&zoning));
+    let a = render_png_with(&zoned, &dir.join("ray-zoned-a.png"), params);
+    let b = render_png_with(&rebuilt, &dir.join("ray-zoned-b.png"), params);
+    assert_eq!(a, b, "the runner renders the zoned Ray-Traced picture");
+
+    let mut unzoned = zoned;
+    unzoned.material.zoning = None;
+    let c = render_png_with(&unzoned, &dir.join("ray-unzoned.png"), params);
+    assert_ne!(a, c, "the zones change the Ray-Traced picture");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A queue row written before format 5 holds its zones only in the side table: the job queue
 /// (when it starts the row) and the script export complete the job from it with
 /// `complete_job_zoning`, and a job that already holds zones is left alone.
 #[test]
 fn a_row_queued_before_format_five_gets_its_zones_from_the_side_table() {
-    use crate::gui::rough_colour::store::{complete_job_zoning, save_job_zoning};
+    use crate::gui::rough_colour::{
+        store::complete_job_zoning, test_store::save_legacy_job_zoning,
+    };
     let db = pleochroma_vault::db::sqlite::Database::new(Some(":memory:")).expect("vault");
     let zoning = pleochroma::optics::materials::ametrine_zoning();
     let mut zoned = capture(RenderContext::default());
@@ -406,7 +494,7 @@ fn a_row_queued_before_format_five_gets_its_zones_from_the_side_table() {
     legacy.zoning = None;
     legacy.format = pleochroma_render_jobs::format_for(&legacy);
     assert_eq!(legacy.format, 1);
-    assert!(save_job_zoning(&db, 5, &zoned.material).expect("saves"));
+    save_legacy_job_zoning(&db, 5, &zoned.material);
 
     let mut completed = legacy.clone();
     assert!(complete_job_zoning(&db, 5, &mut completed).expect("completes"));
@@ -429,419 +517,6 @@ fn a_row_queued_before_format_five_gets_its_zones_from_the_side_table() {
     assert!(!complete_job_zoning(&db, 5, &mut whole).expect("completes"));
     assert_eq!(whole, current);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The dialog's adaptive-sampling choice is frozen into a still job and a video job, comes back
-/// from the file, and a job without it is the job it was.
-#[test]
-fn adaptive_sampling_is_frozen_into_still_and_video_jobs_and_off_adds_nothing() {
-    use pleochroma::renderer::adaptive::{AdaptiveSettings, TARGET_NOISE_PRESETS};
-    let dir = test_dir("adaptive-freeze");
-    let scene = capture(RenderContext::default());
-    let remote = RemoteSelection::local_only();
-    let output = dir.join("adaptive-job.png");
-    let plain = convert::build_still_job(
-        &still_inputs(&scene, tiny_params(), &remote, &output),
-        1_791_302_580,
-    )
-    .expect("the job builds");
-    let plain_text = codec::to_text(&plain).expect("the job encodes");
-    assert!(
-        !plain_text.contains("accel"),
-        "off writes no acceleration key"
-    );
-
-    let draft = AdaptiveSettings {
-        target_noise: TARGET_NOISE_PRESETS[2].1,
-        ..AdaptiveSettings::provisional(2)
-    };
-    let mut inputs = still_inputs(&scene, tiny_params(), &remote, &output);
-    inputs.adaptive = Some(draft);
-    let job = convert::build_still_job(&inputs, 1_791_302_580).expect("the job builds");
-    let back = codec::from_text(&codec::to_text(&job).expect("the job encodes")).expect("decodes");
-    let pleochroma_render_jobs::JobKind::Still(still) = &back.kind else {
-        unreachable!("a still stays a still")
-    };
-    assert_eq!(still.accel.adaptive, Some(draft));
-
-    // The executor's own reading of the file caps the stored settings at the job's samples.
-    assert_eq!(
-        super::execute::job_adaptive_settings(&back).map(|settings| settings.max_spp),
-        Some(2)
-    );
-    assert_eq!(super::execute::job_adaptive_settings(&plain), None);
-
-    // A video, through its request and back into the request the executor builds.
-    let video = video_job(&dir.join("clip-off"), false);
-    assert_eq!(super::execute::job_adaptive_settings(&video), None);
-    let mut request = VideoExportRequest {
-        scene: capture(RenderContext::default()),
-        axes: vec![0],
-        start_deg: -2.0,
-        end_deg: 2.0,
-        step_deg: 2.0,
-        total_frames: 3,
-        fps: 30,
-        width: 16,
-        height: 16,
-        samples_per_pixel: 2,
-        color_space: ColorSpace::Srgb,
-        out_dir: dir.join("clip-on"),
-        out_name: "clip".to_string(),
-        selection: metrics::MetricSelection::default(),
-        curves: Vec::new(),
-        keep_frames: false,
-        remote: RemoteSelection::local_only(),
-        local_compute: LocalComputeTarget::Cpu,
-        adaptive: Some(draft),
-        path_cache: None,
-        beam: None,
-    };
-    let video = convert::build_video_job(
-        &request,
-        "Test video".to_string(),
-        DesignInfo::default(),
-        "clip".to_string(),
-        0,
-    )
-    .expect("the video job builds");
-    let video = codec::from_text(&codec::to_text(&video).expect("encodes")).expect("decodes");
-    let pleochroma_render_jobs::JobKind::TiltVideo(frozen) = &video.kind else {
-        unreachable!("a video stays a video")
-    };
-    assert_eq!(frozen.accel.adaptive, Some(draft));
-    assert!(!frozen.keep_path_cache);
-    let rebuilt = convert::video_request_from_job(
-        &video,
-        frozen,
-        capture(RenderContext::default()),
-        dir.join("clip-on"),
-        RemoteSelection::local_only(),
-        LocalComputeTarget::Cpu,
-    );
-    assert_eq!(
-        rebuilt.adaptive,
-        Some(AdaptiveSettings {
-            max_spp: 2,
-            ..draft
-        })
-    );
-    request.adaptive = None;
-    let off = convert::build_video_job(
-        &request,
-        "Test video".to_string(),
-        DesignInfo::default(),
-        "clip".to_string(),
-        0,
-    )
-    .expect("the video job builds");
-    assert!(!codec::to_text(&off).expect("encodes").contains("accel"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The job list's detail line says "adaptive" with the Target Noise entry, and says nothing for
-/// an ordinary job.
-#[cfg(feature = "adaptive-sampling")]
-#[test]
-fn the_detail_line_names_adaptive_sampling_and_its_target_noise() {
-    use pleochroma::renderer::adaptive::{AdaptiveSettings, NoiseMetric, TARGET_NOISE_PRESETS};
-    assert_eq!(convert::adaptive_detail(None), "");
-    for (label, target) in TARGET_NOISE_PRESETS {
-        let settings = AdaptiveSettings {
-            target_noise: target,
-            ..AdaptiveSettings::provisional(1024)
-        };
-        assert_eq!(
-            convert::adaptive_detail(Some(&settings)),
-            format!(" \u{b7} adaptive ({label})")
-        );
-    }
-    let odd = AdaptiveSettings {
-        target_noise: 0.0123,
-        ..AdaptiveSettings::provisional(1024)
-    };
-    assert_eq!(
-        convert::adaptive_detail(Some(&odd)),
-        " \u{b7} adaptive (Custom)"
-    );
-    let absolute = AdaptiveSettings {
-        metric: NoiseMetric::AbsoluteDeltaE,
-        target_noise: 1.0,
-        ..AdaptiveSettings::provisional(1024)
-    };
-    assert_eq!(
-        convert::adaptive_detail(Some(&absolute)),
-        " \u{b7} adaptive (Custom)"
-    );
-}
-
-/// Without the `adaptive-sampling` feature no adaptive pass renders, so the job list never
-/// says "adaptive", even for a job file that asks for it.
-#[cfg(not(feature = "adaptive-sampling"))]
-#[test]
-fn the_detail_line_says_nothing_about_adaptive_sampling_in_a_build_without_it() {
-    use pleochroma::renderer::adaptive::AdaptiveSettings;
-    assert_eq!(convert::adaptive_detail(None), "");
-    let settings = AdaptiveSettings::provisional(1024);
-    assert_eq!(convert::adaptive_detail(Some(&settings)), "");
-}
-
-/// The dialog's path-cache choice is frozen into a still job and a video job, comes back from
-/// the file as the taps the executor builds, and a job without it adds nothing.
-#[test]
-fn the_path_cache_is_frozen_into_still_and_video_jobs_and_off_adds_nothing() {
-    use pleochroma::renderer::accel::PathCacheSettings;
-    let dir = test_dir("cache-freeze");
-    let scene = capture(RenderContext::default());
-    let remote = RemoteSelection::local_only();
-    let output = dir.join("cache-job.png");
-    let plain = convert::build_still_job(
-        &still_inputs(&scene, tiny_params(), &remote, &output),
-        1_791_302_580,
-    )
-    .expect("the job builds");
-    assert_eq!(super::execute::job_path_cache_settings(&plain), None);
-    assert!(
-        !codec::to_text(&plain)
-            .expect("the job encodes")
-            .contains("path_cache")
-    );
-
-    let kept = PathCacheSettings {
-        persist: true,
-        ..PathCacheSettings::default()
-    };
-    let mut inputs = still_inputs(&scene, tiny_params(), &remote, &output);
-    inputs.path_cache = Some(kept);
-    let job = convert::build_still_job(&inputs, 1_791_302_580).expect("the job builds");
-    let back = codec::from_text(&codec::to_text(&job).expect("the job encodes")).expect("decodes");
-    assert_eq!(super::execute::job_path_cache_settings(&back), Some(kept));
-
-    // A video: the frame caches reach the disk only with "Keep Path Cache for This Video".
-    let mut request = VideoExportRequest {
-        scene: capture(RenderContext::default()),
-        axes: vec![0],
-        start_deg: -2.0,
-        end_deg: 2.0,
-        step_deg: 2.0,
-        total_frames: 3,
-        fps: 30,
-        width: 16,
-        height: 16,
-        samples_per_pixel: 2,
-        color_space: ColorSpace::Srgb,
-        out_dir: dir.join("clip"),
-        out_name: "clip".to_string(),
-        selection: metrics::MetricSelection::default(),
-        curves: Vec::new(),
-        keep_frames: false,
-        remote: RemoteSelection::local_only(),
-        local_compute: LocalComputeTarget::Cpu,
-        adaptive: None,
-        path_cache: Some(PathCacheSettings::default()),
-        beam: None,
-    };
-    for keep in [false, true] {
-        request.path_cache = Some(PathCacheSettings {
-            persist: keep,
-            ..PathCacheSettings::default()
-        });
-        let video = convert::build_video_job(
-            &request,
-            "Test video".to_string(),
-            DesignInfo::default(),
-            "clip".to_string(),
-            0,
-        )
-        .expect("the video job builds");
-        let video = codec::from_text(&codec::to_text(&video).expect("encodes")).expect("decodes");
-        let pleochroma_render_jobs::JobKind::TiltVideo(frozen) = &video.kind else {
-            unreachable!("a video stays a video")
-        };
-        assert_eq!(frozen.keep_path_cache, keep);
-        assert!(frozen.accel.path_cache.is_some());
-        assert_eq!(
-            super::execute::job_path_cache_settings(&video).map(|cache| cache.persist),
-            Some(keep)
-        );
-        let rebuilt = convert::video_request_from_job(
-            &video,
-            frozen,
-            capture(RenderContext::default()),
-            dir.join("clip"),
-            RemoteSelection::local_only(),
-            LocalComputeTarget::Cpu,
-        );
-        assert_eq!(rebuilt.path_cache.map(|cache| cache.persist), Some(keep));
-    }
-    request.path_cache = None;
-    let off = convert::build_video_job(
-        &request,
-        "Test video".to_string(),
-        DesignInfo::default(),
-        "clip".to_string(),
-        0,
-    )
-    .expect("the video job builds");
-    assert!(!codec::to_text(&off).expect("encodes").contains("accel"));
-    assert_eq!(super::execute::job_path_cache_settings(&off), None);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The job list's detail line says "path cache" when it is on and nothing when it is off.
-#[test]
-fn the_detail_line_names_the_path_cache() {
-    use pleochroma::renderer::accel::PathCacheSettings;
-    assert_eq!(convert::path_cache_detail(None), "");
-    assert_eq!(
-        convert::path_cache_detail(Some(&PathCacheSettings::default())),
-        " \u{b7} path cache"
-    );
-}
-
-/// The dialog's beam-tracing choice is frozen into a still job and a video job (`accel.beam`),
-/// comes back from the file as the taps the executor builds, and a job without it adds nothing.
-#[cfg(all(feature = "beam", beam_tests))]
-#[test]
-fn the_beam_choice_is_frozen_into_still_and_video_jobs_and_off_adds_nothing() {
-    use pleochroma::renderer::accel_beam::BeamSettings;
-    // The job text is checked through its structure (`kind.accel`), not by searching it: the
-    // output path is part of the text, and its folder name must not decide the check.
-    let dir = test_dir("freeze-choice");
-    let has_accel = |job: &RenderJobFile| {
-        let text = codec::to_text(job).expect("the job encodes");
-        let value: serde_json::Value = serde_json::from_str(&text).expect("the text is JSON");
-        value
-            .get("kind")
-            .and_then(|kind| kind.get("accel"))
-            .is_some()
-    };
-    let scene = capture(RenderContext::default());
-    let remote = RemoteSelection::local_only();
-    let output = dir.join("freeze-job.png");
-    let plain = convert::build_still_job(
-        &still_inputs(&scene, tiny_params(), &remote, &output),
-        1_791_302_580,
-    )
-    .expect("the job builds");
-    assert_eq!(super::execute::job_beam_settings(&plain), None);
-    assert!(
-        !has_accel(&plain),
-        "a job without beams writes no accel record"
-    );
-
-    let mut inputs = still_inputs(&scene, tiny_params(), &remote, &output);
-    inputs.beam = Some(BeamSettings::default());
-    let job = convert::build_still_job(&inputs, 1_791_302_580).expect("the job builds");
-    let back = codec::from_text(&codec::to_text(&job).expect("the job encodes")).expect("decodes");
-    assert_eq!(
-        super::execute::job_beam_settings(&back),
-        Some(BeamSettings::default())
-    );
-
-    // A video: the same setting, and back into the request the frame loop runs.
-    let mut request = VideoExportRequest {
-        scene: capture(RenderContext::default()),
-        axes: vec![0],
-        start_deg: -2.0,
-        end_deg: 2.0,
-        step_deg: 2.0,
-        total_frames: 3,
-        fps: 30,
-        width: 16,
-        height: 16,
-        samples_per_pixel: 2,
-        color_space: ColorSpace::Srgb,
-        out_dir: dir.join("clip"),
-        out_name: "clip".to_string(),
-        selection: metrics::MetricSelection::default(),
-        curves: Vec::new(),
-        keep_frames: false,
-        remote: RemoteSelection::local_only(),
-        local_compute: LocalComputeTarget::Cpu,
-        adaptive: None,
-        path_cache: None,
-        beam: Some(BeamSettings::default()),
-    };
-    let video = convert::build_video_job(
-        &request,
-        "Test video".to_string(),
-        DesignInfo::default(),
-        "clip".to_string(),
-        0,
-    )
-    .expect("the video job builds");
-    let video = codec::from_text(&codec::to_text(&video).expect("encodes")).expect("decodes");
-    let pleochroma_render_jobs::JobKind::TiltVideo(frozen) = &video.kind else {
-        unreachable!("a video stays a video")
-    };
-    assert_eq!(frozen.accel.beam, Some(BeamSettings::default()));
-    assert_eq!(
-        super::execute::job_beam_settings(&video),
-        Some(BeamSettings::default())
-    );
-    let rebuilt = convert::video_request_from_job(
-        &video,
-        frozen,
-        capture(RenderContext::default()),
-        dir.join("clip"),
-        RemoteSelection::local_only(),
-        LocalComputeTarget::Cpu,
-    );
-    assert_eq!(rebuilt.beam, Some(BeamSettings::default()));
-
-    request.beam = None;
-    let off = convert::build_video_job(
-        &request,
-        "Test video".to_string(),
-        DesignInfo::default(),
-        "clip".to_string(),
-        0,
-    )
-    .expect("the video job builds");
-    assert!(
-        !has_accel(&off),
-        "a video job without beams writes no accel record"
-    );
-    assert_eq!(super::execute::job_beam_settings(&off), None);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// "Keep Beams for Re-Renders" is frozen into the job as `accel.beam.keep_leaves` and comes back
-/// from the file; without it the flag stays off.
-#[cfg(all(feature = "beam", beam_tests))]
-#[test]
-fn keep_beams_is_frozen_into_the_job_as_keep_leaves() {
-    use pleochroma::renderer::accel_beam::BeamSettings;
-    let dir = test_dir("beam-keep-freeze");
-    let scene = capture(RenderContext::default());
-    let remote = RemoteSelection::local_only();
-    let output = dir.join("beam-keep-job.png");
-    for keep in [false, true] {
-        let mut inputs = still_inputs(&scene, tiny_params(), &remote, &output);
-        inputs.beam = Some(BeamSettings {
-            keep_leaves: keep,
-            ..BeamSettings::default()
-        });
-        let job = convert::build_still_job(&inputs, 1_791_302_580).expect("the job builds");
-        let back =
-            codec::from_text(&codec::to_text(&job).expect("the job encodes")).expect("decodes");
-        let beam = super::execute::job_beam_settings(&back).expect("the job keeps its beams");
-        assert_eq!(beam.keep_leaves, keep);
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The job list's detail line says "beams" when beam tracing is on and nothing when it is off.
-#[cfg(all(feature = "beam", beam_tests))]
-#[test]
-fn the_detail_line_names_the_beams() {
-    use pleochroma::renderer::accel_beam::BeamSettings;
-    assert_eq!(convert::beam_detail(None), "");
-    assert_eq!(
-        convert::beam_detail(Some(&BeamSettings::default())),
-        " \u{b7} beams"
-    );
 }
 
 #[test]
@@ -899,7 +574,7 @@ fn context(dir: &Path) -> ExecContext {
 }
 
 /// A three-frame, 16 x 16, one-sample video job writing into `dir`.
-fn video_job(dir: &Path, keep_frames: bool) -> RenderJobFile {
+pub(in crate::gui::render_jobs) fn video_job(dir: &Path, keep_frames: bool) -> RenderJobFile {
     video_job_with(dir, keep_frames, RemoteSelection::local_only())
 }
 
@@ -926,7 +601,6 @@ fn video_job_with(dir: &Path, keep_frames: bool, remote: RemoteSelection) -> Ren
         local_compute: LocalComputeTarget::Cpu,
         adaptive: None,
         path_cache: None,
-        beam: None,
     };
     convert::build_video_job(
         &request,
@@ -942,8 +616,7 @@ fn video_job_with(dir: &Path, keep_frames: bool, remote: RemoteSelection) -> Ren
 /// `reflection` set the way the section's switches would leave them.
 fn effects_video_request(shadow: bool, reflection: f32) -> VideoExportRequest {
     let mut scene = capture(RenderContext::default());
-    scene.stone_shadow = shadow;
-    scene.tray_reflection = reflection;
+    scene.set_tray_options(shadow, reflection);
     VideoExportRequest {
         scene,
         axes: vec![0],
@@ -965,7 +638,6 @@ fn effects_video_request(shadow: bool, reflection: f32) -> VideoExportRequest {
         local_compute: LocalComputeTarget::Cpu,
         adaptive: None,
         path_cache: None,
-        beam: None,
     }
 }
 
@@ -987,7 +659,11 @@ fn a_tilt_video_job_keeps_the_stone_shadow_its_request_draws() {
     assert_eq!(job.format, 3, "the stone shadow is job format 3");
     let text = codec::to_text(&job).expect("encodes");
     let back = codec::from_text(&text).expect("decodes");
-    assert!(convert::snapshot_from_job(&back, None).stone_shadow);
+    assert!(
+        convert::snapshot_from_job(&back, None)
+            .tray
+            .stone_shadow()
+    );
 
     let plain = convert::build_video_job(
         &effects_video_request(false, 0.0),
@@ -1020,7 +696,8 @@ fn a_tilt_video_job_keeps_the_tray_reflection_its_request_draws() {
     let back = codec::from_text(&text).expect("decodes");
     assert_eq!(
         convert::snapshot_from_job(&back, None)
-            .tray_reflection
+            .tray
+            .reflection()
             .to_bits(),
         0.04f32.to_bits()
     );
@@ -1047,7 +724,7 @@ fn a_still_jobs_scene_carries_the_tray_reflection_both_ways() {
     let scene = convert::scene_from_snapshot(&snapshot, 16, 16);
     assert_eq!(scene.tray_reflection.to_bits(), 0.04f32.to_bits());
     let restored = convert::snapshot_from_scene(&scene, None);
-    assert_eq!(restored.tray_reflection.to_bits(), 0.04f32.to_bits());
+    assert_eq!(restored.tray.reflection().to_bits(), 0.04f32.to_bits());
 
     // The built job file is the format that carries the reflection, and it keeps the value.
     let remote = RemoteSelection::local_only();
@@ -1059,162 +736,6 @@ fn a_still_jobs_scene_carries_the_tray_reflection_both_ways() {
     .expect("the job builds");
     assert_eq!(job.format, 4, "the tray reflection is job format 4");
     assert_eq!(job.scene.tray_reflection.to_bits(), 0.04f32.to_bits());
-}
-
-/// Records what the executor reports, and can raise `cancel` after a given frame.
-struct Recorder<'a> {
-    finished: Vec<u32>,
-    progress_ticks: usize,
-    cancel_after: Option<(u32, &'a AtomicBool)>,
-}
-
-impl<'a> Recorder<'a> {
-    const fn new() -> Self {
-        Self {
-            finished: Vec::new(),
-            progress_ticks: 0,
-            cancel_after: None,
-        }
-    }
-
-    const fn cancelling_after(frames: u32, cancel: &'a AtomicBool) -> Self {
-        Self {
-            finished: Vec::new(),
-            progress_ticks: 0,
-            cancel_after: Some((frames, cancel)),
-        }
-    }
-}
-
-impl JobSink for Recorder<'_> {
-    fn progress(&mut self, _progress: &JobProgress) {
-        self.progress_ticks += 1;
-    }
-
-    fn frame_finished(&mut self, frames_done: u32, _frames_total: u32) {
-        self.finished.push(frames_done);
-        if let Some((after, cancel)) = self.cancel_after
-            && frames_done == after
-        {
-            cancel.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-/// A video stopped after one frame keeps it, and the next run renders only the missing
-/// frames, leaving the first frame's file untouched.
-#[test]
-fn j3_t2_a_resumed_video_skips_the_frames_already_on_disk() {
-    let dir = test_dir("t2");
-    let job = video_job(&dir, true);
-    let ctx = context(&dir);
-
-    let cancel = AtomicBool::new(false);
-    let mut first = Recorder::cancelling_after(1, &cancel);
-    let outcome = execute_job(&job, &ctx, &cancel, &mut first);
-    assert_eq!(outcome, JobOutcome::Stopped { frames_done: 1 });
-    assert_eq!(frames::existing_frames(&dir, 3), vec![true, false, false]);
-    assert!(
-        dir.join(FRAME_MARKER_FILE).is_file(),
-        "the marker names the job"
-    );
-    let frame_one = frames::frame_path(&dir, 0, 3);
-    let bytes = std::fs::read(&frame_one).unwrap();
-    let modified = std::fs::metadata(&frame_one).unwrap().modified().unwrap();
-
-    let mut second = Recorder::new();
-    let outcome = execute_job(&job, &ctx, &AtomicBool::new(false), &mut second);
-    let JobOutcome::Done { result, .. } = outcome else {
-        panic!("the resumed video must finish, got {outcome:?}");
-    };
-    assert_eq!(
-        second.finished,
-        vec![2, 3],
-        "only the missing frames render"
-    );
-    assert!(second.progress_ticks > 0);
-    assert!(
-        result.exists(),
-        "the video, the GIF or the frame folder is reported"
-    );
-    assert_eq!(std::fs::read(&frame_one).unwrap(), bytes);
-    assert_eq!(
-        std::fs::metadata(&frame_one).unwrap().modified().unwrap(),
-        modified,
-        "the first frame must not be written again"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The frame folder guards and the restart.
-#[test]
-fn j3_t3_the_frame_folder_guards_protect_other_exports() {
-    // Another job's marker.
-    let dir = test_dir("t3_marker");
-    let job = video_job(&dir, true);
-    std::fs::write(
-        dir.join(FRAME_MARKER_FILE),
-        marker_text("ffffffffffffffffffffffffffffffff"),
-    )
-    .unwrap();
-    let outcome = execute_job(
-        &job,
-        &context(&dir),
-        &AtomicBool::new(false),
-        &mut Recorder::new(),
-    );
-    assert!(
-        matches!(&outcome, JobOutcome::Failed { kind: FailureKind::Input, message, .. }
-            if message.contains("belongs to another render job")),
-        "{outcome:?}"
-    );
-
-    // Frames from another export, no marker.
-    let dir = test_dir("t3_foreign");
-    let job = video_job(&dir, true);
-    let foreign = frames::frame_path(&dir, 0, 3);
-    std::fs::write(&foreign, b"not a picture").unwrap();
-    let outcome = execute_job(
-        &job,
-        &context(&dir),
-        &AtomicBool::new(false),
-        &mut Recorder::new(),
-    );
-    assert!(
-        matches!(&outcome, JobOutcome::Failed { kind: FailureKind::Input, message, .. }
-            if message.contains("already holds frames from another export")),
-        "{outcome:?}"
-    );
-    assert_eq!(std::fs::read(&foreign).unwrap(), b"not a picture");
-
-    // The same folder with a restart: the old frames go, the video renders.
-    let restart = ExecContext {
-        restart_frames: true,
-        ..context(&dir)
-    };
-    let outcome = execute_job(
-        &job,
-        &restart,
-        &AtomicBool::new(false),
-        &mut Recorder::new(),
-    );
-    assert!(matches!(outcome, JobOutcome::Done { .. }), "{outcome:?}");
-    assert!(
-        image::open(&foreign).is_ok(),
-        "the foreign frame was replaced"
-    );
-
-    // A stray partial frame of this job's own folder is removed.
-    let dir = test_dir("t3_partial");
-    let job = video_job(&dir, true);
-    std::fs::write(dir.join(FRAME_MARKER_FILE), marker_text(&job.token)).unwrap();
-    let partial = dir.join("frame_1.png.partial");
-    std::fs::write(&partial, b"half a frame").unwrap();
-    let stopped = AtomicBool::new(true);
-    let outcome = execute_job(&job, &context(&dir), &stopped, &mut Recorder::new());
-    assert_eq!(outcome, JobOutcome::Stopped { frames_done: 0 });
-    assert!(!partial.exists(), "the partial frame must be removed");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 pub(super) fn write_test_hdr(dir: &Path) -> PathBuf {
@@ -1255,173 +776,4 @@ pub(super) fn hdr_job(path: &Path, hash: &[u8; 32]) -> RenderJobFile {
     });
     job.validate().expect("the HDR job is consistent");
     job
-}
-
-/// A missing HDR map and a changed one fail the job with a plain sentence.
-#[test]
-fn j3_t4_a_missing_or_changed_hdr_map_fails_the_job() {
-    let dir = test_dir("t4");
-
-    let missing = dir.join("missing.hdr");
-    let job = hdr_job(&missing, &[7; 32]);
-    let (kind, message) = convert::load_hdr(&job, &dir).unwrap_err();
-    assert_eq!(kind, FailureKind::Input);
-    assert_eq!(
-        message,
-        format!("The HDR map {} is missing.", missing.display())
-    );
-    let outcome = execute_job(
-        &job,
-        &context(&dir),
-        &AtomicBool::new(false),
-        &mut Recorder::new(),
-    );
-    assert!(
-        matches!(&outcome, JobOutcome::Failed { kind: FailureKind::Input, message, .. }
-            if message.ends_with("is missing.")),
-        "{outcome:?}"
-    );
-
-    let path = write_test_hdr(&dir);
-    let bytes = std::fs::read(&path).unwrap();
-    let hash = pleochroma_net::messages::content_hash(&bytes);
-    let job = hdr_job(&path, &hash);
-    let loaded = convert::load_hdr(&job, &dir).expect("the unchanged map loads");
-    assert!(loaded.is_some());
-
-    let mut changed = bytes;
-    changed.push(0);
-    std::fs::write(&path, changed).unwrap();
-    let (kind, message) = convert::load_hdr(&job, &dir).unwrap_err();
-    assert_eq!(kind, FailureKind::Input);
-    assert!(
-        message.contains("changed since the job was added"),
-        "{message}"
-    );
-
-    let mut no_hdr = job;
-    no_hdr.hdr = None;
-    no_hdr.scene.environment = SceneEnvironment::Studio;
-    assert!(convert::load_hdr(&no_hdr, &dir).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_still_job_renders_and_never_overwrites_an_existing_picture() {
-    let dir = test_dir("still");
-    let remote = RemoteSelection::local_only();
-    let output = dir.join("gem.png");
-    let job = convert::build_still_job(
-        &still_inputs(
-            &capture(RenderContext::default()),
-            tiny_params(),
-            &remote,
-            &output,
-        ),
-        0,
-    )
-    .unwrap();
-    let ctx = context(&dir);
-
-    let mut recorder = Recorder::new();
-    let outcome = execute_job(&job, &ctx, &AtomicBool::new(false), &mut recorder);
-    assert_eq!(
-        outcome,
-        JobOutcome::Done {
-            result: output.clone(),
-            note: None
-        }
-    );
-    assert!(recorder.progress_ticks > 0);
-
-    let outcome = execute_job(&job, &ctx, &AtomicBool::new(false), &mut Recorder::new());
-    let JobOutcome::Done { result, .. } = outcome else {
-        panic!("the second run must finish");
-    };
-    assert_eq!(result, dir.join("gem (2).png"));
-    assert!(output.is_file() && result.is_file());
-
-    let stopped = execute_job(&job, &ctx, &AtomicBool::new(true), &mut Recorder::new());
-    assert_eq!(stopped, JobOutcome::Stopped { frames_done: 0 });
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A video queued with "Remote only" freezes that choice, keeps it through the job file's
-/// text, and runs as `RemoteOnly` with the worker read at run time (never stored in the job).
-#[test]
-fn a_queued_video_keeps_its_compute_choice_through_the_job_file() {
-    use crate::bridge::export_thread::ComputeTarget;
-    let dir = test_dir("video_compute");
-    let remote = RemoteSelection {
-        compute_target: ComputeTarget::RemoteOnly,
-        worker: None,
-        transfer: crate::settings::ExportTransfer::FullData,
-        contribute_local: false,
-    };
-    let job = video_job_with(&dir, false, remote);
-    assert_eq!(job.compute.target, ComputeChoice::Remote);
-    let back =
-        codec::from_text(&codec::to_text(&job).expect("the job encodes")).expect("the job decodes");
-    assert_eq!(back.compute.target, ComputeChoice::Remote);
-
-    let worker = crate::settings::WorkerSettings {
-        address: "render-box.local:7878".to_string(),
-        ..crate::settings::WorkerSettings::default()
-    };
-    let ctx = ExecContext {
-        worker: Some(worker.clone()),
-        ..context(&dir)
-    };
-    let selection = remote_selection_for(&back, &ctx);
-    assert_eq!(selection.compute_target, ComputeTarget::RemoteOnly);
-    assert_eq!(selection.worker, Some(worker));
-
-    // The default for a local video stays local.
-    assert_eq!(video_job(&dir, false).compute.target, ComputeChoice::Local);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn overrides_replace_the_jobs_compute_choices_and_the_worker_comes_from_the_context() {
-    let dir = test_dir("override");
-    let remote = RemoteSelection::local_only();
-    let output = dir.join("gem.png");
-    let job = convert::build_still_job(
-        &still_inputs(
-            &capture(RenderContext::default()),
-            tiny_params(),
-            &remote,
-            &output,
-        ),
-        0,
-    )
-    .unwrap();
-    assert_eq!(job.compute.target, ComputeChoice::Local);
-
-    let plain = remote_selection_for(&job, &context(&dir));
-    assert_eq!(plain, remote);
-
-    let worker = crate::settings::WorkerSettings {
-        address: "render-box.local:7878".to_string(),
-        ..crate::settings::WorkerSettings::default()
-    };
-    let ctx = ExecContext {
-        worker: Some(worker.clone()),
-        compute_override: Some(ComputeChoice::Remote),
-        transfer_override: Some(TransferChoice::FinalPicture),
-        contribute_local_override: Some(true),
-        ..context(&dir)
-    };
-    let overridden = remote_selection_for(&job, &ctx);
-    assert_eq!(
-        overridden.compute_target,
-        crate::bridge::export_thread::ComputeTarget::RemoteOnly
-    );
-    assert_eq!(
-        overridden.transfer,
-        crate::settings::ExportTransfer::FinalPicture
-    );
-    assert!(overridden.contribute_local);
-    assert_eq!(overridden.worker, Some(worker));
-    let _ = std::fs::remove_dir_all(&dir);
 }

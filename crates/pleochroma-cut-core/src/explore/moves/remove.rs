@@ -1,11 +1,11 @@
-//! M10, the removal of a weak tier (blueprint 3.5), and the helpers M8, M9 and M11 share.
+//! M10, the removal of a weak tier, and the helpers M8, M9 and M11 share.
 //!
 //! A tier is weak when each of its facets is below three times the undersize floor, or (when the
 //! sensing names cuttability or a dark pocket) when it is among the smallest tiers of the stone.
 //! Removing it is `Edit::RemoveTier` with the cascade of the editor's `remove_tier_with`: every tier
 //! that meets the removed tier by name loses that name. Pinned tiers that passed through a corner of
-//! the removed tier are turned into picked meets first (H2), and every picked corner the removal
-//! cut away is picked again (H1), on the corner nearest to the depth the tier had.
+//! the removed tier are turned into picked meets first, and every picked corner the removal
+//! cut away is picked again, on the corner nearest to the depth the tier had.
 //!
 //! The `pub(super)` functions are the shared half: the girdle, merge and pair builders call them
 //! through `super::remove`. They are candidates for `helpers.rs`.
@@ -27,7 +27,7 @@ use crate::{
     manufacturability::{DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, polygon_area},
 };
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolveStrategy, SolvedTier};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::atomic::AtomicBool};
 
 /// A facet below this many times the undersize floor is weak.
 ///
@@ -38,15 +38,6 @@ pub const WEAK_FACET_FLOOR_FACTOR: f64 = 3.0;
 ///
 /// A start value until the calibration.
 pub const REMOVE_MAX_SEEDS: usize = 4;
-
-/// Two index positions closer than this (in teeth) are the same tooth.
-pub(super) const SAME_TOOTH: f64 = 1e-6;
-
-/// The distance between two positions on a ring of `ring` teeth: the shorter way round.
-pub(super) fn ring_gap(a: f64, b: f64, ring: f64) -> f64 {
-    let gap = (a - b).abs().rem_euclid(ring);
-    gap.min(ring - gap)
-}
 
 /// What one tier of the base shows of its facets, in squares of the stone's width.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -170,9 +161,13 @@ pub(super) fn refine_set(design: &Design, ids: &[TierId]) -> BTreeSet<usize> {
 /// # Errors
 ///
 /// A gate refusal of step 1 when the design does not solve or a tier's solve failed.
-pub(super) fn solve_checked(design: &Design) -> Result<Vec<SolvedTier>, BuildRefusal> {
+pub(super) fn solve_checked_with(
+    design: &Design,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<SolvedTier>, BuildRefusal> {
     let refusal = || BuildRefusal::Gate(GateFailure::whole(GateFailureKind::Solve));
-    let solved = design.solve().map_err(|_| refusal())?;
+    let solved = cancel.map_or_else(|| design.solve(), |flag| design.solve_while(flag))
+        .map_err(|_| refusal())?;
     if solved.len() != design.tiers.len()
         || solved
             .iter()
@@ -388,7 +383,7 @@ pub(super) fn cascade_edits(
         .collect()
 }
 
-/// H2 for every pinned tier that passes through a corner of the `touched` tiers.
+/// `adopt_in_place` for every pinned tier that passes through a corner of the `touched` tiers.
 ///
 /// Each is turned into a picked meet at the corner it passes through (`adopt_in_place`), before the
 /// move changes what that corner is. Nothing moves. Girdle tiers stay as they are. Returns the ids
@@ -458,7 +453,7 @@ pub(super) fn nearest_corner(
         .min_by(|a, b| (a.mast - target).abs().total_cmp(&(b.mast - target).abs()))
 }
 
-/// H1 for the tiers of `watch` whose picked corner the move cut away.
+/// Picks again for the tiers of `watch` whose picked corner the move cut away.
 ///
 /// Walks the tiers in cutting order: a watched tier whose pick is no longer met is cut to the
 /// corner nearest to the depth it had in the base. Returns the ids of the tiers picked again.
@@ -473,9 +468,18 @@ pub(super) fn repick_unmet(
     design: &mut Design,
     watch: &BTreeSet<TierId>,
 ) -> Result<Vec<TierId>, BuildRefusal> {
+    repick_unmet_with(base, design, watch, None)
+}
+
+pub(super) fn repick_unmet_with(
+    base: &BaseAnalysis,
+    design: &mut Design,
+    watch: &BTreeSet<TierId>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<TierId>, BuildRefusal> {
     let mut repicked: Vec<TierId> = Vec::new();
     for _ in 0..=design.tiers.len() {
-        let solved = solve_checked(design)?;
+        let solved = solve_checked_with(design, cancel)?;
         let states = design.meet_pick_states(&solved);
         let unmet = flat_cutting_order(design).into_iter().find(|&tier| {
             design
@@ -543,9 +547,9 @@ fn removal_partners(base: &BaseAnalysis, design: &Design, tier: usize) -> Vec<Ti
 
 /// Builds the seed that removes `params.tier` from the base design.
 ///
-/// Pinned tiers that met the removed tier are adopted first (H2), the names of the removed tier are
+/// Pinned tiers that met the removed tier are adopted first, the names of the removed tier are
 /// taken out of the tiers that met it, and every picked corner that was cut away is picked again
-/// (H1). Does not run the gate.
+/// (`depth_candidates`). Does not run the gate.
 ///
 /// # Errors
 ///

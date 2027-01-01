@@ -4,14 +4,10 @@
 //! so a queued job, a job run from a script and a picture exported directly all go through
 //! the same code:
 //!
-//! - a **still** is `bridge::export_thread::run_export`, the function the immediate export
-//!   runs;
-//! - a **tilt video** is `video_export::frames::render_frames`, the direct export's frame
-//!   loop, run with `skip_existing` so a paused or interrupted video continues at its
-//!   first missing frame.
-//!
-//! A video's frame folder carries a marker file naming the job (`FRAME_MARKER_FILE`), so
-//! a resume only trusts frames that this job wrote, and never mixes in another export's.
+//! - a **still** is rendered and written by `run_export_tapped`, the export dialog's own
+//!   function;
+//! - a **tilt video** locks its folder from the ownership check to the final encode. The frame
+//!   loop renders only the frames that are not recorded for the run's revision.
 //!
 //! # The estimator
 //!
@@ -19,25 +15,35 @@
 //! the app or per run by the command line). [`job_for_estimator`] lays the job out for it before
 //! anything renders:
 //!
-//! - when the estimator differs from the one the job recorded (`scene.estimator`), the job's token
-//!   becomes `changed_token(token, "estimator=<word>")`, so a tilt video never mixes frames made
-//!   with two estimators, and the scene records the new one (a remote worker renders with the
-//!   estimator its scene carries);
-//! - under exit collection the job's own path cache and beams are dropped
-//!   ([`accel_for_estimator`]), each with a note, because both replay coin-flip paths.
+//! - the effective estimator is part of the frame revision. A tilt video's owner token
+//!   remains stable when the estimator changes; a still keeps its estimator-derived token;
+//! - under exit collection the job's own path cache is dropped ([`accel_for_estimator`]) with a
+//!   note, because it replays coin-flip paths.
 
-use super::{convert, headless::changed_token};
+use super::{
+    convert,
+    edit::video_curves::{Unmeasured, with_current_curves},
+    headless::changed_token,
+    video_revision::frame_revision,
+};
 use crate::{
-    bridge::export_thread::{
-        ExportOutcome, ExportParams, ExportProgress, RemoteSelection, RenderTaps, SceneSnapshot,
-        run_export_tapped,
+    bridge::{
+        export_thread::{
+            ExportOutcome, ExportParams, ExportProgress, RemoteSelection, RenderTaps,
+            SceneSnapshot, StillExport, run_export_tapped,
+        },
+        solve_note::with_solve_note,
     },
     gui::{
-        progress_eta::EtaEstimator,
+        background::panic_text,
+        picture_timeline::PictureTimeline,
         tilt::video_export::{
-            encode::{self, EncodeOutcome},
-            frames::{self, FrameReporter, FramesOutcome},
-            params,
+            encode::{self, EncodeOutcome, Mp4Support, mp4_support},
+            finish::{encode_outcome_message, settle_frames},
+            frames::{self, FramesOutcome},
+            ownership::{OwnedFrames, VideoFolder},
+            params::FramePlan,
+            run::VideoExportRequest,
         },
     },
     settings::{LocalComputeTarget, WorkerSettings},
@@ -46,20 +52,31 @@ use pleochroma::{
     optics::raytracer::{Estimator, default_estimator},
     renderer::{
         accel::{PathCacheSettings, RenderAccel},
-        accel_beam::BeamSettings,
         adaptive::AdaptiveSettings,
+        path_cache::EXIT_COLLECTION_NOTE,
     },
 };
 use pleochroma_render_jobs::{
-    ComputeChoice, FailureKind, JobKind, JobOutcome, JobProgress, JobSink, RenderJobFile, StillJob,
-    TiltVideoJob, TransferChoice,
-    paths::{FRAME_MARKER_FILE, marker_text, marker_token, reserve_unique_file},
+    ComputeChoice, FailureKind, JobKind, JobOutcome, JobProgress, JobSink, RenderJobFile,
+    StillJob, TiltVideoJob, TransferChoice,
 };
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::Instant,
 };
+#[cfg(test)]
+use crate::gui::{
+    progress_eta::{EtaEstimator, PercentSteps},
+    tilt::video_export::frames::{FrameProgress, FrameReporter},
+};
+#[cfg(test)]
+use pleochroma_render_jobs::JobStage;
+
+mod reporter;
+
+use reporter::SinkReporter;
 
 /// Where and how one job runs on this machine: everything that is machine configuration
 /// rather than render content, plus the command line's overrides.
@@ -78,7 +95,7 @@ pub struct ExecContext {
     pub contribute_local_override: Option<bool>,
     /// A still: the PNG path. A video: the frame folder. Replaces the job's own.
     pub output_override: Option<PathBuf>,
-    /// A video: delete this job's frames first and render from frame one.
+    /// A video: deliberately commit a fresh frame generation before rendering.
     pub restart_frames: bool,
 }
 
@@ -105,18 +122,7 @@ pub fn execute_job_catching_tapped(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         execute_job_tapped(job, ctx, taps, cancel, sink)
     }))
-    .unwrap_or_else(|payload| {
-        let message = payload
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "the render worker panicked".to_string());
-        failed(
-            FailureKind::Render,
-            format!("The render stopped unexpectedly: {message}"),
-            0,
-        )
-    })
+    .unwrap_or_else(|payload| panic_failure(&*payload, None))
 }
 
 /// Renders `job` and reports how it ended. Cancelling through `cancel` ends the run as
@@ -140,6 +146,9 @@ pub fn execute_job(
 /// `taps.sink`. With [`RenderTaps::default`] the render is the untapped one, byte for byte.
 /// Cancelling through `cancel` ends the run as [`JobOutcome::Stopped`] at the next sample batch
 /// (still) or the next frame (video).
+///
+/// A video whose tilt curves are stale is measured again first, on a copy of the job
+/// ([`with_current_curves`]); a job that cannot be measured writes nothing.
 pub fn execute_job_tapped(
     job: &RenderJobFile,
     ctx: &ExecContext,
@@ -147,108 +156,74 @@ pub fn execute_job_tapped(
     cancel: &AtomicBool,
     sink: &mut dyn JobSink,
 ) -> JobOutcome {
-    if let Err(e) = job.validate() {
-        return failed(FailureKind::Input, e.to_string(), 0);
-    }
-    // The estimator rule comes first, so the scene, the token and the accelerations of the whole
-    // run (the local and the remote parts alike) are the ones of the estimator it renders with.
-    let EstimatorJob { job, change, notes } = job_for_estimator(job, default_estimator());
-    let job = &job;
-    let env_map = match convert::load_hdr(job, &ctx.base_dir) {
-        Ok(env_map) => env_map,
-        Err((kind, message)) => return failed(kind, message, 0),
+    let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let current = match with_current_curves(job, &mut |_| !stopped()) {
+        Ok(current) => current,
+        Err(Unmeasured::Stopped) => return JobOutcome::Stopped { frames_done: None },
+        Err(Unmeasured::Failed(message)) => return failed(FailureKind::Input, message, None),
     };
-    // The job's color zones ride beside its scene; this puts them back on the material.
-    let mut scene = convert::snapshot_from_job(job, env_map);
-    scene.engine = job.engine;
-    scene.optical_diagnostics = job
-        .optical_diagnostics
-        .map(convert::diagnostic_presentation);
-    // Before anything renders: a job file can carry a combination the live dialogs refuse.
-    if let Some(reason) = crate::bridge::optical_overlay::export::refusal(&scene) {
-        return failed(FailureKind::Input, reason.to_string(), 0);
+    let job: &RenderJobFile = &current;
+    if let Err(e) = job.validate() {
+        return failed(FailureKind::Input, e.to_string(), None);
     }
-    let remote = remote_selection_for(job, ctx);
-    let taps = &taps_with_job_adaptive(job, taps);
-    announce_notes(job, &notes, sink);
+    let EstimatorJob { job, notes, .. } = job_for_estimator(job, default_estimator());
+    let taps = &taps_with_job_adaptive(&job, taps);
+    let scope = RunScope {
+        job: &job,
+        ctx,
+        taps,
+        cancel,
+    };
     match &job.kind {
+        JobKind::TiltVideo(video) => execute_video(&scope, video, &notes, sink),
         JobKind::Still(still) => {
-            execute_still(job, still, ctx, &scene, &remote, taps, cancel, sink)
+            let scene = match load_scene(&scope) {
+                Ok(scene) => scene,
+                Err((kind, message)) => return failed(kind, message, Some(0)),
+            };
+            let remote = remote_selection_for(&job, ctx);
+            announce_notes(&job, &notes, sink, 0);
+            execute_still(&scope, still, &scene, &remote, sink)
         }
-        JobKind::TiltVideo(video) => execute_video(
-            job,
-            video,
-            ctx,
-            scene,
-            remote,
-            taps,
-            change.as_ref(),
-            cancel,
-            sink,
-        ),
     }
 }
 
-/// The note shown when exit collection drops the job's own path cache.
-pub(super) const PATH_CACHE_OFF_NOTE: &str =
-    "Path cache off: exit collection, the default estimator, does not use it.";
-
-/// The note shown when exit collection drops the job's own beam tracing.
-#[cfg(feature = "beam")]
-pub(super) const BEAM_OFF_NOTE: &str =
-    "Beam tracing off: exit collection, the default estimator, does not use it.";
-
 /// The accelerations a job renders with under `estimator`, and a note for each one dropped.
 ///
-/// Exit collection does not use the path cache or beam tracing, which replay coin-flip paths:
-/// under it the path cache is dropped, and so are the beams in a build with the `beam` feature.
-/// In a build without that feature `beam` stays as it is, so the render's own note "Beam tracing
-/// off: this build has no beam tracer" still says why there are no beams (one beam note, never
-/// two). Under [`Estimator::Branching`] nothing changes. Adaptive sampling is never touched.
+/// Exit collection does not use the path cache, which replays coin-flip paths: under it the path
+/// cache is dropped. Under [`Estimator::Branching`] nothing changes. Adaptive sampling is never
+/// touched.
 pub(super) fn accel_for_estimator(
     accel: &RenderAccel,
     estimator: Estimator,
 ) -> (RenderAccel, Vec<&'static str>) {
     let mut accel = accel.clone();
     let mut notes = Vec::new();
-    if estimator == Estimator::ExitCollection {
-        if accel.path_cache.take().is_some() {
-            notes.push(PATH_CACHE_OFF_NOTE);
-        }
-        #[cfg(feature = "beam")]
-        if accel.beam.take().is_some() {
-            notes.push(BEAM_OFF_NOTE);
-        }
+    if estimator == Estimator::ExitCollection && accel.path_cache.take().is_some() {
+        notes.push(EXIT_COLLECTION_NOTE);
     }
     (accel, notes)
 }
 
-/// A job laid out for one estimator: see [`job_for_estimator`].
+/// A job laid out for one estimator.
 pub(super) struct EstimatorJob {
-    /// The job to render: its token, scene estimator and accelerations follow the estimator.
     pub(super) job: RenderJobFile,
-    /// What the estimator rule did to the token, when the job file recorded another estimator.
+    #[cfg(test)]
     pub(super) change: Option<TokenChange>,
-    /// The notes of the accelerations that were dropped ([`accel_for_estimator`]).
     pub(super) notes: Vec<&'static str>,
 }
 
-/// The estimator rule changed a job's token: the estimator and the token the job file's own
-/// estimator gives its frames.
+#[cfg(test)]
 pub(super) struct TokenChange {
-    /// The estimator the job file recorded.
     pub(super) recorded: Estimator,
-    /// The job's token before the rule changed it.
     pub(super) old_token: String,
 }
 
 /// `job` laid out for a run that renders with `estimator`.
 ///
-/// When `estimator` differs from the one the job recorded in `scene.estimator`, the token becomes
-/// `changed_token(token, "estimator=<word>")` (the word is [`Estimator::cli_word`]) and the scene
-/// records `estimator`. A job recorded with the same estimator keeps its token. The job's
-/// accelerations follow [`accel_for_estimator`]; a tilt video also stops keeping its path cache
-/// when the estimator does not use one.
+/// The scene records the effective estimator. A still's token follows it when overridden.
+/// A video's stable owner stays the same and its effective frame revision changes instead.
+/// Its accelerations follow [`accel_for_estimator`].
 ///
 /// The Ray-Traced engine has no estimator and caches no light paths: its job comes back as it was,
 /// with no token change and no notes.
@@ -257,16 +232,20 @@ pub(super) fn job_for_estimator(job: &RenderJobFile, estimator: Estimator) -> Es
     if job.engine.is_ray() {
         return EstimatorJob {
             job,
+            #[cfg(test)]
             change: None,
             notes: Vec::new(),
         };
     }
+    #[cfg(test)]
     let change = (job.scene.estimator != estimator).then(|| TokenChange {
         recorded: job.scene.estimator,
         old_token: job.token.clone(),
     });
-    if change.is_some() {
-        job.token = changed_token(&job.token, &format!("estimator={}", estimator.cli_word()));
+    if job.scene.estimator != estimator {
+        if matches!(job.kind, JobKind::Still(_)) {
+            job.token = changed_token(&job.token, &format!("estimator={}", estimator.cli_word()));
+        }
         job.scene.estimator = estimator;
     }
     let notes = match &mut job.kind {
@@ -284,42 +263,31 @@ pub(super) fn job_for_estimator(job: &RenderJobFile, estimator: Estimator) -> Es
             notes
         }
     };
-    EstimatorJob { job, change, notes }
-}
-
-/// What a refused frame folder is told when the estimator rule changed the job's token: the folder
-/// may hold frames of the estimator the job file recorded.
-pub(super) fn estimator_change_hint(recorded: Estimator, now: Estimator) -> String {
-    let mut hint = format!(
-        " This run renders with the {} estimator but the job was made with the {} estimator, \
-         which gives the frames a token of their own.",
-        now.cli_word(),
-        recorded.cli_word()
-    );
-    if recorded == Estimator::ExitCollection {
-        hint.push_str(
-            " To continue them, run without --path-cache, --persist-cache and the --beam flags;",
-        );
+    EstimatorJob {
+        job,
+        #[cfg(test)]
+        change,
+        notes,
     }
-    hint.push_str(" --restart renders them again (in the app, use Restart).");
-    hint
 }
 
 /// Shows each of `notes` (the accelerations the estimator dropped) to `sink` before the render
 /// starts.
-fn announce_notes(job: &RenderJobFile, notes: &[&'static str], sink: &mut dyn JobSink) {
-    let frames_total = match &job.kind {
-        JobKind::Still(_) => 1,
-        JobKind::TiltVideo(video) => video.total_frames,
-    };
+fn announce_notes(
+    job: &RenderJobFile,
+    notes: &[&'static str],
+    sink: &mut dyn JobSink,
+    frames_done: u32,
+) {
+    let frames_total = job.frames_total();
     for note in notes {
         sink.progress(&JobProgress {
-            frames_done: 0,
+            frames_done,
             frames_total,
-            fraction: 0.0,
+            fraction: frames_done as f32 / frames_total.max(1) as f32,
             eta_secs: None,
+            stage: None,
             note: Some((*note).to_string()),
-            beam_phase: None,
         });
     }
 }
@@ -327,12 +295,8 @@ fn announce_notes(job: &RenderJobFile, notes: &[&'static str], sink: &mut dyn Jo
 /// The adaptive-sampling settings a job asks for, capped at the job's own samples per pixel.
 #[must_use]
 pub fn job_adaptive_settings(job: &RenderJobFile) -> Option<AdaptiveSettings> {
-    let (accel, samples) = match &job.kind {
-        JobKind::Still(still) => (&still.accel, still.samples_per_pixel),
-        JobKind::TiltVideo(video) => (&video.accel, video.samples_per_pixel),
-    };
-    accel.adaptive.map(|settings| AdaptiveSettings {
-        max_spp: samples,
+    job.accel().adaptive.map(|settings| AdaptiveSettings {
+        max_spp: job.samples_per_pixel(),
         ..settings
     })
 }
@@ -350,16 +314,7 @@ pub fn job_path_cache_settings(job: &RenderJobFile) -> Option<PathCacheSettings>
     }
 }
 
-/// The beam-tracing settings a job asks for (`accel.beam` of a still or a tilt video).
-#[must_use]
-pub const fn job_beam_settings(job: &RenderJobFile) -> Option<BeamSettings> {
-    match &job.kind {
-        JobKind::Still(still) => still.accel.beam,
-        JobKind::TiltVideo(video) => video.accel.beam,
-    }
-}
-
-/// `taps`, with the job's own adaptive, path-cache and beam settings when the caller (the command
+/// `taps`, with the job's own adaptive and path-cache settings when the caller (the command
 /// line) set none: flags override the job. A job with none returns `taps` unchanged.
 fn taps_with_job_adaptive(job: &RenderJobFile, taps: &RenderTaps) -> RenderTaps {
     let mut effective = taps.clone();
@@ -369,9 +324,6 @@ fn taps_with_job_adaptive(job: &RenderJobFile, taps: &RenderTaps) -> RenderTaps 
     if effective.path_cache.is_none() {
         effective.path_cache = job_path_cache_settings(job);
     }
-    if effective.beam.is_none() {
-        effective.beam = job_beam_settings(job);
-    }
     effective
 }
 
@@ -380,7 +332,7 @@ fn count_u32(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-const fn failed(kind: FailureKind, message: String, frames_done: u32) -> JobOutcome {
+const fn failed(kind: FailureKind, message: String, frames_done: Option<u32>) -> JobOutcome {
     JobOutcome::Failed {
         kind,
         message,
@@ -415,20 +367,45 @@ fn output_of(job: &RenderJobFile, ctx: &ExecContext) -> PathBuf {
 
 // ---- Still ---------------------------------------------------------------------------
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the job, its context and scene, the remote selection, the taps, cancellation and the sink"
-)]
+/// What every kind of run shares: the job, its context, the taps and the cancel flag.
+#[derive(Clone, Copy)]
+struct RunScope<'a> {
+    job: &'a RenderJobFile,
+    ctx: &'a ExecContext,
+    taps: &'a RenderTaps,
+    cancel: &'a AtomicBool,
+}
+
+/// The job progress of one message of a still, received at `now`.
+fn still_progress(
+    timeline: &mut PictureTimeline,
+    now: Instant,
+    message: ExportProgress,
+) -> JobProgress {
+    timeline.take(now, &message);
+    JobProgress {
+        frames_done: 0,
+        frames_total: 1,
+        fraction: timeline.fraction(),
+        eta_secs: timeline.time_left(now).map(|left| left.as_secs_f64()),
+        stage: timeline.stage(),
+        note: message.into_note(),
+    }
+}
+
 fn execute_still(
-    job: &RenderJobFile,
+    scope: &RunScope<'_>,
     still: &StillJob,
-    ctx: &ExecContext,
     scene: &SceneSnapshot,
     remote: &RemoteSelection,
-    taps: &RenderTaps,
-    cancel: &AtomicBool,
     sink: &mut dyn JobSink,
 ) -> JobOutcome {
+    let RunScope {
+        job,
+        ctx,
+        taps,
+        cancel,
+    } = *scope;
     let params = ExportParams {
         engine: job.engine,
         width: job.scene.width,
@@ -436,302 +413,271 @@ fn execute_still(
         samples_per_pixel: still.samples_per_pixel,
         max_bounces: job.scene.max_bounces,
     };
-    let mut out = output_of(job, ctx);
-    if out.exists() {
-        out = reserve_unique_file(&out, &[], &|path| path.exists());
-    }
-    let mut eta = EtaEstimator::default();
+    let out = output_of(job, ctx);
+    let mut timeline = PictureTimeline::default();
+    let mut lost_light = false;
     let outcome = run_export_tapped(
-        scene,
-        params,
-        convert::color_space_of(still.color_space),
-        &out,
-        remote,
-        ctx.local_compute,
+        StillExport {
+            scene,
+            params,
+            color_space: convert::color_space_of(still.color_space),
+            output_path: &out,
+            remote,
+            local_compute: ctx.local_compute,
+        },
         taps,
         cancel,
-        |progress: ExportProgress| {
-            let now = Instant::now();
-            #[cfg(feature = "beam")]
-            let eta_secs = {
-                // A render that gave up its beams starts over as an ordinary render: its estimate
-                // must not be fitted through the probe's reports too.
-                eta.observe_stretch(now, f64::from(progress.fraction), progress.beam.is_some());
-                // A beam report carries the renderer's own estimate (per-batch rate plus the batch
-                // in progress). The fraction regression is for the plain render.
-                progress
-                    .beam
-                    .map_or_else(|| eta.eta(now), |beam| beam.eta)
-                    .map(|left| left.as_secs_f64())
-            };
-            #[cfg(not(feature = "beam"))]
-            let eta_secs = {
-                eta.observe(now, f64::from(progress.fraction));
-                eta.eta(now).map(|left| left.as_secs_f64())
-            };
-            sink.progress(&JobProgress {
-                frames_done: 0,
-                frames_total: 1,
-                fraction: progress.fraction,
-                eta_secs,
-                note: progress.note,
-                #[cfg(feature = "beam")]
-                beam_phase: progress.beam.map(|beam| beam.phase),
-                #[cfg(not(feature = "beam"))]
-                beam_phase: None,
-            });
+        |message: ExportProgress| {
+            lost_light |= matches!(message, ExportProgress::LostLight);
+            sink.progress(&still_progress(&mut timeline, Instant::now(), message));
         },
     );
     match outcome {
-        ExportOutcome::Completed(result) => JobOutcome::Done { result, note: None },
-        ExportOutcome::Cancelled => JobOutcome::Stopped { frames_done: 0 },
-        ExportOutcome::Failed(message) => {
-            let kind = if message.starts_with("Could not create output directory")
-                || message.starts_with("Failed to write PNG")
-            {
-                FailureKind::Output
-            } else {
-                FailureKind::Render
-            };
-            failed(kind, message, 0)
-        }
+        ExportOutcome::Completed(result) => JobOutcome::Done {
+            result,
+            note: with_solve_note(None, lost_light).map(Cow::into_owned),
+        },
+        ExportOutcome::Cancelled => JobOutcome::Stopped {
+            frames_done: Some(0),
+        },
+        ExportOutcome::Failed(failure) => failed(failure.kind, failure.message, Some(0)),
     }
 }
 
 // ---- Tilt video ----------------------------------------------------------------------
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the job, its context and scene, remote, taps, token change, cancellation, sink"
-)]
 fn execute_video(
-    job: &RenderJobFile,
+    scope: &RunScope<'_>,
     video: &TiltVideoJob,
-    ctx: &ExecContext,
-    scene: SceneSnapshot,
-    remote: RemoteSelection,
-    taps: &RenderTaps,
-    change: Option<&TokenChange>,
-    cancel: &AtomicBool,
+    notes: &[&'static str],
     sink: &mut dyn JobSink,
 ) -> JobOutcome {
-    let dir = output_of(job, ctx);
-    let total = video.total_frames as usize;
-    let axes: Vec<usize> = video.axes().into_iter().map(|axis| axis as usize).collect();
-    if params::pose_count(&axes, video.start_deg, video.end_deg, video.step_deg) != total {
-        return failed(
-            FailureKind::Input,
-            "The tilt range and step do not give the number of frames the job names.".to_string(),
-            0,
-        );
-    }
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return failed(
-            FailureKind::Output,
-            format!("Could not create the folder {}: {e}", dir.display()),
-            0,
-        );
-    }
-    let folder_rule = FolderRule {
-        token: &job.token,
-        restart: ctx.restart_frames,
-        change,
-        estimator: job.scene.estimator,
+    let dir = output_of(scope.job, scope.ctx);
+    let folder = match VideoFolder::acquire(&dir, &scope.job.token) {
+        Ok(folder) => folder,
+        Err(error) => return folder_failure(&dir, &error),
     };
-    if let Err(outcome) = prepare_frame_folder(&dir, &folder_rule) {
-        return outcome;
+    let revision = match frame_revision(scope.job, video, scope.taps) {
+        Ok(revision) => revision,
+        Err(error) => return failed(FailureKind::Input, error.to_string(), None),
+    };
+    if scope.ctx.restart_frames
+        && let Err(error) = folder.restart()
+    {
+        return folder_failure(&dir, &error);
     }
+    let axes: Vec<usize> = video.axes_iter().map(|axis| axis as usize).collect();
+    // A plan that does not have `video.total_frames` frames is refused by the frame loop.
+    let plan = FramePlan::of(&axes, video.start_deg, video.end_deg, video.step_deg);
+    let (owned, existing) = match folder.frames(&revision, &plan) {
+        Ok(prepared) => prepared,
+        Err(error) => return folder_failure(&dir, &error),
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_video(scope, video, (&folder, &owned), existing, notes, sink)
+    }));
+    result.unwrap_or_else(|payload| {
+        let frames_done = count_u32(owned.verified_count(&plan));
+        panic_failure(&*payload, Some(frames_done))
+    })
+}
 
-    let request =
-        convert::video_request_from_job(job, video, scene, dir.clone(), remote, ctx.local_compute);
-    let frames_on_disk = frames::existing_frames(&dir, total)
-        .into_iter()
-        .filter(|exists| *exists)
-        .count();
-    let mut reporter = SinkReporter {
-        sink,
-        eta: EtaEstimator::default(),
-        frames_done: frames_on_disk,
-        work: None,
+fn folder_failure(dir: &Path, error: &std::io::Error) -> JobOutcome {
+    let kind = if error.kind() == std::io::ErrorKind::PermissionDenied {
+        FailureKind::Input
+    } else {
+        FailureKind::Output
     };
-    // A resumed video shows where it continues from before its first frame is done.
+    failed(
+        kind,
+        format!("Could not use the video folder {}: {error}", dir.display()),
+        None,
+    )
+}
+
+/// Commits explicit restart intent under the same lock used by every video writer.
+pub(super) fn restart_video_output(token: &str, path: &Path) -> std::io::Result<VideoFolder> {
+    let folder = VideoFolder::acquire(path, token)?;
+    folder.restart()?;
+    Ok(folder)
+}
+
+fn panic_failure(payload: &(dyn std::any::Any + Send), frames_done: Option<u32>) -> JobOutcome {
+    let message = panic_text(payload);
+    failed(
+        FailureKind::Render,
+        format!("The render stopped unexpectedly: {message}"),
+        frames_done,
+    )
+}
+
+fn count_existing(existing: &[bool]) -> u32 {
+    count_u32(existing.iter().filter(|&&present| present).count())
+}
+
+fn load_scene(scope: &RunScope<'_>) -> Result<SceneSnapshot, (FailureKind, String)> {
+    let job = scope.job;
+    let env_map = convert::load_hdr(job, &scope.ctx.base_dir)?;
+    let scene = convert::snapshot_from_job(job, env_map);
+    if let Some(reason) = crate::bridge::optical_overlay::export::refusal(&scene) {
+        return Err((FailureKind::Input, reason.to_string()));
+    }
+    Ok(scene)
+}
+
+fn run_video(
+    scope: &RunScope<'_>,
+    video: &TiltVideoJob,
+    (folder, owned): (&VideoFolder, &OwnedFrames<'_>),
+    existing: Vec<bool>,
+    notes: &[&'static str],
+    sink: &mut dyn JobSink,
+) -> JobOutcome {
+    let found = count_existing(&existing);
+    if scope.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return JobOutcome::Stopped {
+            frames_done: Some(found),
+        };
+    }
+    let scene = match load_scene(scope) {
+        Ok(scene) => scene,
+        Err((kind, message)) => return failed(kind, message, Some(found)),
+    };
+    let total = video.total_frames as usize;
+    let remote = remote_selection_for(scope.job, scope.ctx);
+    let request = convert::video_request_from_job(
+        scope.job,
+        video,
+        scene,
+        owned.dir().to_path_buf(),
+        remote,
+        scope.ctx.local_compute,
+    );
+    announce_notes(scope.job, notes, sink, found);
+    remove_earlier_frames(scope, (folder, owned), found, sink);
+    let mut reporter = SinkReporter::starting(sink, found as usize, &Instant::now);
     reporter.report(
-        frames_on_disk,
+        found as usize,
         total,
-        frames_on_disk as f32 / total.max(1) as f32,
+        found as f32 / total.max(1) as f32,
+        None,
         None,
     );
-
-    match frames::render_frames_tapped(&request, true, taps, cancel, &mut reporter) {
-        FramesOutcome::Done(paths) => finish_video(video, &dir, &paths, total),
+    let frames = frames::render_frames_tapped(
+        &request,
+        owned,
+        existing,
+        scope.taps,
+        scope.cancel,
+        &mut reporter,
+    );
+    match frames {
+        FramesOutcome::Done(paths) => {
+            let ended = finish_video(
+                video,
+                &request,
+                folder.root(),
+                (owned, &paths, &request.plan()),
+                mp4_support,
+                scope.cancel,
+                &mut reporter,
+            );
+            match ended {
+                JobOutcome::Done { result, note } => JobOutcome::Done {
+                    result,
+                    note: with_solve_note(note.map(Cow::Owned), reporter.lost_light)
+                        .map(Cow::into_owned),
+                },
+                other => other,
+            }
+        }
         FramesOutcome::Cancelled { frames_done } => JobOutcome::Stopped {
-            frames_done: count_u32(frames_done),
+            frames_done: Some(count_u32(frames_done)),
         },
         FramesOutcome::Failed {
             message,
             frames_done,
-        } => failed(FailureKind::Render, message, count_u32(frames_done)),
+        } => failed(FailureKind::Render, message, Some(count_u32(frames_done))),
     }
 }
 
-/// What decides whether a tilt video may use its frame folder.
-pub(super) struct FolderRule<'a> {
-    /// The token of this run (the estimator rule already applied).
-    pub(super) token: &'a str,
-    /// A restart was asked for.
-    pub(super) restart: bool,
-    /// What the estimator rule did to the token, if it changed it.
-    pub(super) change: Option<&'a TokenChange>,
-    /// The estimator this run renders with.
-    pub(super) estimator: Estimator,
-}
-
-impl FolderRule<'_> {
-    /// Whether `owner`, the token a folder's marker names, is the job's own token before the
-    /// estimator rule changed it: the folder holds frames of the estimator the job file recorded.
-    fn holds_recorded_estimators_frames(&self, owner: Option<&str>) -> bool {
-        self.change
-            .is_some_and(|change| owner == Some(change.old_token.as_str()))
+/// Removes the frames of older generations, which no run can use again. The scene is loaded and
+/// no frame is drawn yet. Many gigabytes are read for their hash, so the row says what it waits
+/// for. A removal that fails leaves files behind and the run goes on.
+fn remove_earlier_frames(
+    scope: &RunScope<'_>,
+    (folder, owned): (&VideoFolder, &OwnedFrames<'_>),
+    found: u32,
+    sink: &mut dyn JobSink,
+) {
+    if owned.number() == 0 {
+        return;
     }
-
-    /// Whether the folder of the marker owner `owner` is refused: another job's folder is, except
-    /// that a restart takes over the frames of the job's own file under its recorded estimator.
-    pub(super) fn refuses(&self, owner: Option<&str>) -> bool {
-        let takeover = self.restart && self.holds_recorded_estimators_frames(owner);
-        owner != Some(self.token) && !takeover
-    }
-
-    /// The sentence a refusal adds when the folder holds frames of the recorded estimator.
-    pub(super) fn hint(&self, owner: Option<&str>) -> String {
-        self.change
-            .filter(|_| self.holds_recorded_estimators_frames(owner))
-            .map_or_else(String::new, |change| {
-                estimator_change_hint(change.recorded, self.estimator)
-            })
-    }
-}
-
-/// Checks the frame folder belongs to this job (or is fresh), clears it when a restart was
-/// asked for, removes the leftovers of an interrupted frame and writes the marker. A folder of
-/// another job is refused; when it holds the frames of the estimator the job file recorded, the
-/// message names the way out.
-fn prepare_frame_folder(dir: &Path, rule: &FolderRule<'_>) -> Result<(), JobOutcome> {
-    let (token, restart) = (rule.token, rule.restart);
-    let marker = dir.join(FRAME_MARKER_FILE);
-    if marker.exists() {
-        let text = std::fs::read_to_string(&marker).ok();
-        let owner = text.as_deref().and_then(marker_token);
-        if rule.refuses(owner) {
-            return Err(failed(
-                FailureKind::Input,
-                format!(
-                    "The folder {} belongs to another render job.{}",
-                    dir.display(),
-                    rule.hint(owner)
-                ),
-                0,
-            ));
-        }
-    } else if frames::holds_frames(dir) && !restart {
-        return Err(failed(
-            FailureKind::Input,
-            format!(
-                "The folder {} already holds frames from another export. Choose another \
-                 folder or delete those frames.",
-                dir.display()
-            ),
-            0,
-        ));
-    }
-    if restart && let Err(e) = frames::clear_frames(dir) {
-        return Err(failed(
-            FailureKind::Output,
-            format!("Could not clear the old frames in {}: {e}", dir.display()),
-            0,
-        ));
-    }
-    frames::remove_partials(dir);
-    std::fs::write(&marker, marker_text(token)).map_err(|e| {
-        failed(
-            FailureKind::Output,
-            format!("Could not write in the folder {}: {e}", dir.display()),
-            0,
-        )
-    })
-}
-
-/// Encodes the finished frames. A video that was made (and not asked to keep its frames)
-/// takes the frames and the marker with it.
-fn finish_video(video: &TiltVideoJob, dir: &Path, paths: &[PathBuf], total: usize) -> JobOutcome {
-    let outcome = encode::encode(
-        dir,
-        paths,
-        params::frame_number_digits(total),
-        video.fps,
-        &video.video_name,
+    announce_notes(
+        scope.job,
+        &["Removing this video's earlier frames"],
+        sink,
+        found,
     );
-    let (result, message) = frames::encode_outcome_message(&outcome, dir);
-    if !video.keep_frames && matches!(outcome, EncodeOutcome::Mp4(_) | EncodeOutcome::Gif { .. }) {
-        for path in paths {
-            let _ = std::fs::remove_file(path);
-        }
-        let _ = std::fs::remove_file(dir.join(FRAME_MARKER_FILE));
+    if let Err(error) = folder.drop_superseded(owned.number(), scope.cancel) {
+        tracing::warn!(folder = %folder.root().display(), %error, "older video frames could not be removed");
     }
-    let note = match outcome {
-        EncodeOutcome::Mp4(_) => None,
-        EncodeOutcome::Gif { .. } | EncodeOutcome::FramesOnly { .. } => Some(message),
+}
+
+/// The note of a finished video: `message` when the video is not an MP4 in the asked size.
+fn finished_note(outcome: &EncodeOutcome, message: String) -> Option<String> {
+    matches!(
+        outcome,
+        EncodeOutcome::Gif { .. }
+            | EncodeOutcome::Mp4 {
+                reduced_to: Some(_),
+                ..
+            }
+    )
+    .then_some(message)
+}
+
+fn finish_video(
+    video: &TiltVideoJob,
+    request: &VideoExportRequest,
+    dir: &Path,
+    (owned, paths, plan): (&OwnedFrames<'_>, &[PathBuf], &FramePlan),
+    support: fn() -> Mp4Support,
+    cancel: &AtomicBool,
+    reporter: &mut SinkReporter<'_>,
+) -> JobOutcome {
+    let job = encode::EncodeJob {
+        out_dir: dir,
+        frame_paths: paths,
+        fps: video.fps,
+        size: (request.width, request.height),
+        color_space: request.color_space,
+        out_name: &video.video_name,
     };
+    let outcome = encode::encode(&job, cancel, support, &mut |share| {
+        reporter.encode_progress(share);
+    });
+    let frames_done = count_u32(paths.len());
+    if matches!(outcome, EncodeOutcome::Cancelled) {
+        return JobOutcome::Stopped {
+            frames_done: Some(frames_done),
+        };
+    }
+    let kept = match settle_frames(owned, &job, &outcome, video.keep_frames, plan) {
+        Ok(kept) => kept,
+        Err(text) => return failed(FailureKind::Output, text, Some(frames_done)),
+    };
+    let (result, message) = encode_outcome_message(&outcome, kept.as_ref(), owned.dir());
+    if matches!(outcome, EncodeOutcome::FramesOnly { .. }) {
+        return failed(FailureKind::Output, message, Some(frames_done));
+    }
+    let note = finished_note(&outcome, message);
     JobOutcome::Done { result, note }
 }
 
-/// Forwards the frame loop's progress to a job sink.
-struct SinkReporter<'a> {
-    sink: &'a mut dyn JobSink,
-    eta: EtaEstimator,
-    /// Frames on disk, including the ones that were there before this run.
-    frames_done: usize,
-    /// This run's rendering work done as of the next saved frame
-    /// (`frames::FrameReporter::work_done`): the time estimate follows it, since copied
-    /// frames cost nothing.
-    work: Option<f64>,
-}
-
-impl SinkReporter<'_> {
-    fn report(&mut self, frames_done: usize, total: usize, fraction: f32, note: Option<String>) {
-        let eta_secs = self.eta.eta(Instant::now()).map(|left| left.as_secs_f64());
-        self.sink.progress(&JobProgress {
-            frames_done: count_u32(frames_done),
-            frames_total: count_u32(total),
-            fraction,
-            eta_secs,
-            note,
-            beam_phase: None,
-        });
-    }
-}
-
-impl FrameReporter for SinkReporter<'_> {
-    fn frame_progress(&mut self, _index: usize, total: usize, fraction: f32, note: Option<String>) {
-        let overall = (self.frames_done as f32 + fraction) / total.max(1) as f32;
-        self.report(self.frames_done, total, overall, note);
-    }
-
-    fn frame_saved(&mut self, _index: usize, frames_done: usize, total: usize, _secs: f32) {
-        self.frames_done = frames_done;
-        let by_count = frames_done as f64 / total.max(1) as f64;
-        let work = self.work.take().unwrap_or(by_count);
-        self.eta.observe(Instant::now(), work);
-        self.report(
-            frames_done,
-            total,
-            frames_done as f32 / total.max(1) as f32,
-            None,
-        );
-        self.sink
-            .frame_finished(count_u32(frames_done), count_u32(total));
-    }
-
-    fn work_done(&mut self, fraction: f64) {
-        self.work = Some(fraction);
-    }
-}
+#[cfg(test)]
+mod progress_tests;
+#[cfg(test)]
+mod reporter_tests;
+#[cfg(test)]
+mod tests;

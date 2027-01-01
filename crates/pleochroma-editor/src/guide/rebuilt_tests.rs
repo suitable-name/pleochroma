@@ -82,14 +82,80 @@ fn a_fresh_design_goal_wants_no_tiers_and_this_gear() {
 }
 
 #[test]
-fn a_concave_tier_goal_counts_the_concave_tiers() {
+fn a_concave_tier_goal_matches_by_content() {
     let mut design = design_with(&[]);
-    let goal = Goal::ConcaveTiersAtLeast(2);
+    let goal = Goal::ConcaveTierMatches {
+        tier: Box::new(concave("Groove")),
+        tol_deg: 0.02,
+    };
     assert!(!met(&goal, &design, None));
     design.concave_tiers.push(concave("Groove"));
-    assert!(!met(&goal, &design, None));
-    design.concave_tiers.push(concave("Dimple"));
     assert!(met(&goal, &design, None));
+    let mut other = design.clone();
+    other.concave_tiers[0].tool = ConcaveTool::Sphere;
+    assert!(!met(&goal, &other, None));
+    other.concave_tiers[0].tool = ConcaveTool::Cylinder;
+    other.concave_tiers[0].angle_deg -= 0.5;
+    assert!(!met(&goal, &other, None));
+    other.concave_tiers[0].angle_deg += 0.5;
+    assert!(met(&goal, &other, None));
+    other.concave_tiers[0].diameter_ratio += 1e-4;
+    assert!(!met(&goal, &other, None));
+}
+
+#[test]
+fn the_rebuilt_goal_compares_concave_tiers_by_content() {
+    let mut target = original();
+    target.concave_tiers.push(concave("Groove"));
+    let goal = rebuilt(target.clone(), &MASTS);
+    assert!(met(&goal, &target, Some(&MASTS)));
+    let mut other = target.clone();
+    other.concave_tiers[0].diameter_ratio = 0.5;
+    assert!(!met(&goal, &other, Some(&MASTS)));
+    other.concave_tiers[0].diameter_ratio = 0.25;
+    other.concave_tiers[0].tool = ConcaveTool::Sphere;
+    assert!(!met(&goal, &other, Some(&MASTS)));
+    other.concave_tiers[0].tool = ConcaveTool::Cylinder;
+    other.concave_tiers[0].instructions = "cut first".to_owned();
+    assert!(!met(&goal, &other, Some(&MASTS)));
+    other.concave_tiers.clear();
+    assert!(!met(&goal, &other, Some(&MASTS)));
+    assert!(!met(&rebuilt(original(), &MASTS), &target, Some(&MASTS)));
+    let mut spaced = target.clone();
+    spaced.concave_tiers[0].name = " groove ".to_owned();
+    assert!(met(&goal, &spaced, Some(&MASTS)));
+}
+
+#[test]
+fn the_rebuilt_goal_compares_the_index_offset_and_cheater_offsets() {
+    let mut target = original();
+    target.meta.gear_index_offset = 2.5;
+    target.cheater_offsets_deg.insert(1, 1.5);
+    let goal = rebuilt(target.clone(), &MASTS);
+    assert!(met(&goal, &target, Some(&MASTS)));
+    let mut other = target.clone();
+    other.meta.gear_index_offset = 2.0;
+    assert!(!met(&goal, &other, Some(&MASTS)));
+    other.meta.gear_index_offset = 2.5;
+    assert!(met(&goal, &other, Some(&MASTS)));
+    other.cheater_offsets_deg.clear();
+    assert!(!met(&goal, &other, Some(&MASTS)));
+    other.cheater_offsets_deg.insert(1, 1.5);
+    assert!(met(&goal, &other, Some(&MASTS)));
+    // The offset belongs to the tier, not to its row: moving the tiers keeps the match.
+    let mut moved = design_with(&[
+        tier("P1", -40.0, &EIGHT_FOLD_INDICES),
+        tier("G1", 90.0, &EIGHT_FOLD_INDICES),
+        tier("C1", 34.5, &EIGHT_FOLD_INDICES),
+        tier("T", 0.0, &[]),
+    ]);
+    moved.meta.gear_index_offset = 2.5;
+    moved.cheater_offsets_deg.insert(0, 1.5);
+    assert!(met(&goal, &moved, Some(&[0.7, 1.0, 0.6, 0.35])));
+    let mut wrong_tier = target.clone();
+    wrong_tier.cheater_offsets_deg.clear();
+    wrong_tier.cheater_offsets_deg.insert(0, 1.5);
+    assert!(!met(&goal, &wrong_tier, Some(&MASTS)));
 }
 
 #[test]
@@ -264,11 +330,17 @@ fn a_goal_that_asks_for_solved_masts_says_so_even_inside_all_and_any() {
     assert!(Goal::Any(vec![with_masts]).wants_solved_masts());
     assert!(!rebuilt(original(), &[]).wants_solved_masts());
     assert!(!Goal::SolvedClosed.wants_solved_masts());
-    assert!(!Goal::ConcaveTiersAtLeast(1).wants_solved_masts());
+    assert!(
+        !Goal::ConcaveTierMatches {
+            tier: Box::new(concave("Groove")),
+            tol_deg: 0.02,
+        }
+        .wants_solved_masts()
+    );
 }
 
 #[test]
-fn the_new_goals_say_what_is_wrong_with_them() {
+fn the_rebuild_goals_say_what_is_wrong_with_them() {
     assert_eq!(rebuilt(original(), &MASTS).problem(), None);
     assert_eq!(rebuilt(original(), &[]).problem(), None);
     assert!(rebuilt(original(), &MASTS[..3]).problem().is_some());
@@ -293,8 +365,66 @@ fn the_new_goals_say_what_is_wrong_with_them() {
     };
     assert!(negative.problem().is_some());
 
-    assert!(Goal::ConcaveTiersAtLeast(0).problem().is_some());
-    assert_eq!(Goal::ConcaveTiersAtLeast(1).problem(), None);
+    assert!(Goal::GearIndexOffset(f64::NAN).problem().is_some());
+    assert_eq!(Goal::GearIndexOffset(2.5).problem(), None);
+    assert!(
+        Goal::CheaterOffset {
+            tier: " ".to_owned(),
+            offset_deg: 1.5,
+        }
+        .problem()
+        .is_some()
+    );
+    assert!(
+        Goal::CheaterOffset {
+            tier: "P1".to_owned(),
+            offset_deg: f64::INFINITY,
+        }
+        .problem()
+        .is_some()
+    );
+    assert_eq!(
+        Goal::CheaterOffset {
+            tier: "P1".to_owned(),
+            offset_deg: 1.5,
+        }
+        .problem(),
+        None
+    );
+    let mut bad_angle = concave("Groove");
+    bad_angle.angle_deg = f64::NAN;
+    assert!(
+        Goal::ConcaveTierMatches {
+            tier: Box::new(bad_angle),
+            tol_deg: 0.02,
+        }
+        .problem()
+        .is_some()
+    );
+    assert!(
+        Goal::ConcaveTierMatches {
+            tier: Box::new(concave(" ")),
+            tol_deg: 0.02,
+        }
+        .problem()
+        .is_some()
+    );
+    assert!(
+        Goal::ConcaveTierMatches {
+            tier: Box::new(concave("Groove")),
+            tol_deg: f64::NAN,
+        }
+        .problem()
+        .is_some()
+    );
+    assert_eq!(
+        Goal::ConcaveTierMatches {
+            tier: Box::new(concave("Groove")),
+            tol_deg: 0.02,
+        }
+        .problem(),
+        None
+    );
     let no_gear = Goal::FreshDesign {
         gear_teeth: 0,
         symmetry_order: 8,
@@ -307,9 +437,9 @@ fn the_new_goals_say_what_is_wrong_with_them() {
         mirror: true,
     };
     assert_eq!(fine.problem(), None);
-    // Inside All the new goals are checked like any other.
+    // Inside All these goals are checked like any other.
     assert!(
-        Goal::All(vec![Goal::ConcaveTiersAtLeast(0)])
+        Goal::All(vec![Goal::GearIndexOffset(f64::NAN)])
             .problem()
             .is_some()
     );

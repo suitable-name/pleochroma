@@ -1,6 +1,11 @@
-use glam::{DVec3, Vec3};
+use glam::{Mat3, Vec3};
+use pleochroma_formats::asc::parse_asc;
+use pleochroma_vault::test_designs::{self, TestDesign};
 
-use super::{WhittedDecline, WhittedEnv, WhittedPrep, frost, tint, tint::BinnedAbsorption};
+use super::{
+    WhittedDecline, WhittedEnv, WhittedPrep, frost, tests_frost::reference_mean, tint,
+    tint::BinnedAbsorption,
+};
 use crate::{
     color::{
         ColorSpace,
@@ -14,10 +19,7 @@ use crate::{
         materials::GemMaterial,
         raytracer::{
             Camera, EnvironmentSource, LightingPreset, apply_von_kries_white_balance,
-            environment::{
-                sample_studio_environment_with_rig_shadow,
-                sample_studio_environment_with_rig_shadow_tray,
-            },
+            camera::FACE_UP_PITCH, environment::sample_studio_environment_with_rig_shadow,
         },
         studio_rig::StudioRig,
     },
@@ -25,7 +27,18 @@ use crate::{
     renderer::{engine::RayOptions, env_map::EnvironmentMap, frame_scene::FrameScene},
 };
 
-fn close(actual: Vec3, expected: Vec3, tolerance: f32) {
+/// The scoped-thread examples (`exit_collection_checks`, `bounce_cost`) share a
+/// prepared material, a Ray-Traced prep and a frame scene across threads, so each must stay
+/// `Sync`. A field that is not (a `Cell`, an `Rc`) fails the build of this test.
+#[test]
+fn the_shared_render_inputs_stay_sync() {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<WhittedPrep<'static>>();
+    assert_sync::<FrameScene<'static>>();
+    assert_sync::<crate::optics::raytracer::transport::PreparedMaterial<'static>>();
+}
+
+pub(super) fn close(actual: Vec3, expected: Vec3, tolerance: f32) {
     let error = (actual - expected).abs();
     assert!(
         error.max_element() <= tolerance,
@@ -33,7 +46,7 @@ fn close(actual: Vec3, expected: Vec3, tolerance: f32) {
     );
 }
 
-fn integrated_rgb(spectrum: impl Fn(f32) -> f32) -> Vec3 {
+pub(super) fn integrated_rgb(spectrum: impl Fn(f32) -> f32) -> Vec3 {
     let mut sum = Vec3::ZERO;
     for wavelength in (380_u16..=780).step_by(5) {
         let wavelength = f32::from(wavelength);
@@ -110,11 +123,11 @@ fn the_tint_matches_the_independent_body_color_reference() {
         let path_mm = f64::from(material.absorption_path_scale * MODEL_UNIT_FACE_UP_PATH);
         let colors = body_colors(&material.absorption, path_mm, Illuminant::D65);
         let reference = |xyz: [f64; 3]| {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "f64 reference to f32 render"
-            )]
-            let xyz = Vec3::new(xyz[0] as f32, xyz[1] as f32, xyz[2] as f32);
+            let xyz = Vec3::new(
+                crate::cast::f64_to_f32(xyz[0]),
+                crate::cast::f64_to_f32(xyz[1]),
+                crate::cast::f64_to_f32(xyz[2]),
+            );
             ColorSpace::Srgb.xyz_to_linear(xyz)
         };
         let tinted = |bands: &[AbsorptionBand]| {
@@ -238,7 +251,7 @@ fn the_studio_leaf_is_g_times_the_illuminant() {
 /// wide in `y`, so interpolation alone differs from the integral at an arbitrary `y` inside an
 /// edge by up to 9e-3 on a blue channel of 5.0. At a row itself the reference is the integral at
 /// that `y`.
-fn aset_table_reference(y: f32, spectrum: impl Fn(Vec3, f32) -> f32) -> Vec3 {
+pub(super) fn aset_table_reference(y: f32, spectrum: impl Fn(Vec3, f32) -> f32) -> Vec3 {
     let at_row = |row: f32| {
         let row_y = (row / 1023.0).mul_add(2.0, -1.0);
         let dir = Vec3::new(row_y.mul_add(-row_y, 1.0).max(0.0).sqrt(), row_y, 0.0);
@@ -272,6 +285,233 @@ fn the_aset_table_matches_the_spectral_integral() {
         });
         close(env.leaf(dir, Vec3::Z), reference, 2.0e-3);
     }
+}
+
+/// The contrast view's table is built about `+Y` and read at the height about the sky
+/// axis. Under a sky tipped 40 degrees a direction reads what the table-up sky reads for that
+/// direction tipped back. Fails if the lookup keeps `dir.y`, and if the axis is applied twice
+/// (a table built about the axis and read about it again reads the direction tipped back
+/// twice).
+#[test]
+fn the_aset_table_is_read_about_the_axis() {
+    let tip = Mat3::from_rotation_x(40.0_f32.to_radians());
+    let upright = LightingPreset::Aset.studio(1.0, 0.85, 0.95);
+    // `for_viewer` takes the viewing direction, the negative of the axis.
+    let tipped = upright.for_viewer(-(tip * Vec3::Y));
+    assert!((tipped.sky_axis() - tip * Vec3::Y).length() < 1e-6);
+    let (upright, tipped) = (
+        WhittedEnv::new(upright),
+        WhittedEnv::new(tipped).into_owned(),
+    );
+    let (mut ignored, mut doubled) = (0.0_f32, 0.0_f32);
+    for step in 0..360_u16 {
+        let angle = f32::from(step).to_radians();
+        // A circle tilted out of the plane of the tip, so every height of both skies occurs.
+        let dir = Vec3::new(0.6 * angle.sin(), angle.cos(), 0.8 * angle.sin());
+        let got = tipped.leaf(dir, Vec3::Z);
+        close(got, upright.leaf(tip.transpose() * dir, Vec3::Z), 1.0e-3);
+        ignored = ignored.max((got - upright.leaf(dir, Vec3::Z)).abs().max_element());
+        let twice = upright.leaf(tip.transpose() * (tip.transpose() * dir), Vec3::Z);
+        doubled = doubled.max((got - twice).abs().max_element());
+    }
+    assert!(ignored > 0.05, "the control without the axis: {ignored}");
+    assert!(doubled > 0.05, "the control with the axis twice: {doubled}");
+}
+
+/// A preparation belongs to the sky axis it was built for. A pan keeps the axis, a turn
+/// of the camera does not: `is_for` says so in every build, which is what a cache asks before
+/// it uses a kept preparation; a debug build also catches the use itself.
+#[test]
+fn a_preparation_is_for_one_axis() {
+    let material = GemMaterial::diamond();
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let still = Camera::new(0.35, 0.9, 5.0, 18.0).expect("a fixed pose is a valid camera");
+    let panned = Camera::new(0.35, 0.9, 5.0, 18.0)
+        .expect("a fixed pose is a valid camera")
+        .with_pan([0.4, -0.3]);
+    let turned = Camera::new(0.35, 0.5, 5.0, 18.0).expect("a fixed pose is a valid camera");
+    for preset in [LightingPreset::IsoHemisphere, LightingPreset::Aset] {
+        let scene = |camera| {
+            FrameScene {
+                camera,
+                width: 4,
+                height: 4,
+                planes: &planes,
+                facet_finishes: &[],
+                material: &material,
+                max_bounces: 4,
+                environment: preset.studio(1.0, 0.85, 0.95),
+            }
+            .lit_for_viewer()
+        };
+        let built_for = scene(&still);
+        let prep = WhittedPrep::new(&built_for, Fluorescence::none(), RayOptions::default())
+            .expect("prepared")
+            .into_owned();
+        assert_eq!(prep.sky_axis(), -still.forward);
+        assert!(prep.is_for(&built_for.environment));
+        assert!(
+            prep.is_for(&scene(&panned).environment),
+            "{preset:?}: a pan"
+        );
+        assert!(
+            !prep.is_for(&scene(&turned).environment),
+            "{preset:?}: a turn"
+        );
+        #[cfg(debug_assertions)]
+        assert_stale_use_panics(&scene(&turned), &prep);
+    }
+    // A lighting that does not follow the viewer: any camera fits.
+    let tent = |camera| {
+        FrameScene {
+            camera,
+            width: 4,
+            height: 4,
+            planes: &planes,
+            facet_finishes: &[],
+            material: &material,
+            max_bounces: 4,
+            environment: LightingPreset::LightTent.studio(1.0, 0.85, 0.95),
+        }
+        .lit_for_viewer()
+    };
+    let prep = WhittedPrep::new(&tent(&still), Fluorescence::none(), RayOptions::default())
+        .expect("prepared");
+    assert!(prep.is_for(&tent(&turned).environment));
+}
+
+/// Every checked use of `prep` with `stale`, a scene of another axis, panics.
+#[cfg(debug_assertions)]
+fn assert_stale_use_panics(scene: &FrameScene<'_>, prep: &WhittedPrep<'_>) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let soa = crate::optics::raytracer::build_plane_soa(scene.planes);
+    let tools = crate::geometry::tool::PreparedTools::none();
+    let tap = catch_unwind(AssertUnwindSafe(|| {
+        super::whitted_tap_xyz(scene, tools, &soa, prep, 0, 0, None)
+    }));
+    assert!(tap.is_err(), "one tap took a stale preparation");
+    let frame = catch_unwind(AssertUnwindSafe(|| {
+        let range = crate::renderer::frame_scene::SampleRange::new(0, 1);
+        super::whitted_pixels_interleaved_geom(scene, &[], &soa, prep, 0, 1, range)
+    }));
+    assert!(frame.is_err(), "a partition took a stale preparation");
+    #[cfg(feature = "gpu")]
+    {
+        let uniform = catch_unwind(AssertUnwindSafe(|| {
+            crate::renderer::buffers::whitted::GpuWhittedParams::new(scene, 0, prep)
+        }));
+        assert!(uniform.is_err(), "the uniform took a stale preparation");
+    }
+}
+
+/// With the camera table up the grading tray lit for the viewer draws the picture
+/// of the tray over the table, within 1e-6 per channel: the axis differs from `+Y` by the
+/// rounding of the quarter turn only. The brilliant always, a library design when the library
+/// is there.
+#[test]
+fn the_table_up_camera_draws_todays_grading_tray() {
+    let mut stones = vec![StandardGemCuts::standard_round_brilliant()];
+    if let Some(text) = test_designs::asc(TestDesign::RoundTrichecker12) {
+        let schedule = parse_asc(&text).expect("the library design parses");
+        stones.push(StandardGemCuts::from_asc_schedule(&schedule));
+    }
+    let camera = Camera::new(0.0, FACE_UP_PITCH, 5.0, 25.0).expect("a fixed pose is valid");
+    let material = GemMaterial::diamond();
+    let ray = RayOptions::default().sanitized();
+    for planes in &stones {
+        let today = FrameScene {
+            camera: &camera,
+            width: 48,
+            height: 48,
+            planes,
+            facet_finishes: &[],
+            material: &material,
+            max_bounces: 24,
+            environment: LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95),
+        };
+        let soa = crate::optics::raytracer::build_plane_soa(planes);
+        let draw = |scene: FrameScene<'_>| {
+            let prep = WhittedPrep::new(&scene, Fluorescence::none(), ray).expect("prepared");
+            let range = crate::renderer::frame_scene::SampleRange::new(0, 1);
+            super::whitted_pixels_interleaved_geom(&scene, &[], &soa, &prep, 0, 1, range)
+        };
+        let lit = today.lit_for_viewer();
+        assert!((lit.environment.sky_axis() - Vec3::Y).length() < 1e-6);
+        for (pixel, (a, b)) in draw(today).into_iter().zip(draw(lit)).enumerate() {
+            close(b, a, 1.0e-6);
+            assert!(a.is_finite(), "pixel {pixel}");
+        }
+    }
+}
+
+/// The Ray-Traced uniform carries the sky axis on every path, `+y` for an HDR map and
+/// the test constant, beside the optic axis and the tray mirror, which are other fields. No
+/// device is needed. Fails if a path leaves the axis zero or writes it over another field.
+#[cfg(feature = "gpu")]
+#[test]
+fn the_uniform_writes_the_sky_axis_on_every_path() {
+    use crate::{
+        optics::raytracer::environment::TrayMirror, renderer::buffers::whitted::GpuWhittedParams,
+    };
+
+    /// A one-pixel frame without a stone, under `environment`.
+    fn one_pixel_scene<'a>(
+        camera: &'a Camera,
+        material: &'a GemMaterial,
+        environment: EnvironmentSource<'a>,
+    ) -> FrameScene<'a> {
+        FrameScene {
+            camera,
+            width: 1,
+            height: 1,
+            planes: &[],
+            facet_finishes: &[],
+            material,
+            max_bounces: 1,
+            environment,
+        }
+    }
+
+    let camera = Camera::new(0.35, 0.9, 5.0, 18.0).expect("a fixed pose is a valid camera");
+    let material = GemMaterial::by_name("Ruby").expect("built-in material");
+    let map = EnvironmentMap::uniform(4, 2, [1.0; 3]);
+    let uniform = |environment: EnvironmentSource<'_>| {
+        let scene = one_pixel_scene(&camera, &material, environment);
+        let prep = WhittedPrep::new(&scene, Fluorescence::none(), RayOptions::default())
+            .expect("prepared");
+        let params = GpuWhittedParams::new(&scene, 0, &prep);
+        let optic = prep.absorption.axis.extend(0.0).to_array();
+        assert_eq!(params.axis.map(f32::to_bits), optic.map(f32::to_bits));
+        params
+    };
+    let bits = |v: [f32; 4]| v.map(f32::to_bits);
+    let up = bits([0.0, 1.0, 0.0, 0.0]);
+    let axis = Vec3::new(2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0);
+    for preset in [LightingPreset::IsoHemisphere, LightingPreset::Aset] {
+        let params = uniform(preset.studio(1.0, 0.85, 0.95).for_viewer(-axis));
+        assert_eq!(bits(params.sky_axis), bits([axis.x, axis.y, axis.z, 0.0]));
+        assert_ne!(bits(params.sky_axis), bits(params.axis), "{preset:?}");
+        assert_eq!(bits(params.tray_mirror), [0; 4], "{preset:?}");
+        assert_eq!(bits(uniform(preset.studio(1.0, 0.85, 0.95)).sky_axis), up);
+    }
+    let mirror = TrayMirror::new(-1.0, 0.5).expect("a valid mirror");
+    let tent = uniform(
+        LightingPreset::LightTent
+            .studio(1.0, 0.85, 0.95)
+            .with_backdrop(0.81)
+            .with_tray_mirror(Some(mirror)),
+    );
+    assert_eq!(bits(tent.sky_axis), up);
+    assert_eq!(bits(tent.tray_mirror), bits([1.0, -1.0, 0.5, 0.0]));
+    assert_eq!(bits(uniform(EnvironmentSource::hdr(&map)).sky_axis), up);
+    // The test constant: a preparation of its own, for a scene about `+y`.
+    let constant = WhittedPrep::for_tests(1.5, Vec3::ZERO, Vec3::ONE, 1, 1);
+    let tent_sky = LightingPreset::LightTent.studio(1.0, 0.85, 0.95);
+    let tent_scene = one_pixel_scene(&camera, &material, tent_sky);
+    let params = GpuWhittedParams::new(&tent_scene, 0, &constant);
+    assert_eq!(params.modes[1], 3);
+    assert_eq!(bits(params.sky_axis), up);
 }
 
 #[test]
@@ -309,235 +549,9 @@ fn the_hdr_leaf_is_lit_at_the_scene_exposure() {
     );
 }
 
-/// A camera ray that misses the stone and a ray that leaves it both use `leaf`, which sees the
-/// lit tray below the horizon.
-#[test]
-fn the_primary_miss_equals_the_leaf() {
-    let preset = LightingPreset::IsoHemisphere;
-    let tray = 0.81;
-    let source = preset.studio(1.3, 0.85, 0.95).with_backdrop(tray);
-    let env = WhittedEnv::new(source);
-    // Straight down is far below the horizon band and outside the head-shadow cone.
-    close(
-        env.leaf(Vec3::NEG_Y, Vec3::Y),
-        tint::illuminant_rgb(source) * (tray * 1.3),
-        1.0e-5,
-    );
-    // The whole chain: a 1x1 frame with no stone looks along the camera's forward axis.
-    let camera = Camera::new(0.6, std::f32::consts::FRAC_PI_2 - 0.01, 3.0, 42.0);
-    let material = GemMaterial::diamond();
-    let scene = FrameScene {
-        camera: &camera,
-        width: 1,
-        height: 1,
-        planes: &[],
-        facet_finishes: &[],
-        material: &material,
-        max_bounces: 12,
-        environment: source,
-    };
-    let prep = WhittedPrep::new(
-        &scene,
-        Fluorescence::none(),
-        RayOptions {
-            aa_taps: 1,
-            fire: false,
-        },
-    )
-    .expect("prep");
-    let soa = crate::optics::raytracer::build_plane_soa(&[]);
-    let pixel = super::whitted_tap_xyz(&scene, &[], &soa, &prep, 0, 0, None);
-    let expected = prep.rgb_to_xyz * WhittedEnv::new(source).leaf(camera.forward, -camera.forward);
-    close(pixel, expected, expected.abs().max_element() * 1.0e-3);
-}
-
-/// Under the grading dome the lit tray replaces the empty ground below the girdle: pixels the
-/// stone covers gain light and none loses any. The surround is the tray itself.
-#[test]
-fn a_window_shows_the_backdrop() {
-    let planes = StandardGemCuts::emerald_cut();
-    let soa = crate::optics::raytracer::build_plane_soa(&planes);
-    let material = GemMaterial::new_custom("clear", 1.57, 0.0, 0.0, [0.0; 3]);
-    let camera = Camera::new(0.0, std::f32::consts::FRAC_PI_2 - 0.01, 3.2, 42.0);
-    let tray = 0.9;
-    let lit = |backdrop: f32| {
-        let environment = LightingPreset::IsoHemisphere
-            .studio(1.0, 0.85, 0.95)
-            .with_backdrop(backdrop);
-        let scene = FrameScene {
-            camera: &camera,
-            width: 32,
-            height: 32,
-            planes: &planes,
-            facet_finishes: &[],
-            material: &material,
-            max_bounces: 64,
-            environment,
-        };
-        let prep = WhittedPrep::new(
-            &scene,
-            Fluorescence::none(),
-            RayOptions {
-                aa_taps: 1,
-                fire: false,
-            },
-        )
-        .expect("prep");
-        (0..32_u32 * 32)
-            .map(|pixel| {
-                let mut hit = None;
-                let xyz =
-                    super::whitted_tap_xyz(&scene, &[], &soa, &prep, pixel, 0, Some(&mut hit));
-                (xyz.y, hit.is_some())
-            })
-            .collect::<Vec<_>>()
-    };
-    let as_lit = lit(0.0);
-    let tray_lit = lit(tray);
-    let mut stone = 0_usize;
-    let (mut as_lit_sum, mut tray_sum) = (0.0_f32, 0.0_f32);
-    let (mut surround_sum, mut as_lit_surround) = (0.0_f32, 0.0_f32);
-    let mut surround = 0_usize;
-    for (dark, bright) in as_lit.iter().zip(&tray_lit) {
-        assert_eq!(dark.1, bright.1, "the tray never moves the silhouette");
-        assert!(
-            bright.0 >= dark.0.abs().mul_add(-1.0e-5, dark.0),
-            "a pixel lost light: {} -> {}",
-            dark.0,
-            bright.0
-        );
-        if bright.1 {
-            stone += 1;
-            as_lit_sum += dark.0;
-            tray_sum += bright.0;
-        } else {
-            surround += 1;
-            surround_sum += bright.0;
-            as_lit_surround += dark.0;
-        }
-    }
-    assert!(
-        stone > 100 && surround > 20,
-        "{stone} stone, {surround} surround"
-    );
-    #[expect(clippy::cast_precision_loss, reason = "pixel counts are tiny")]
-    let (stone_f, surround_f) = (stone as f32, surround as f32);
-    assert!(
-        tray_sum / stone_f > 1.005 * (as_lit_sum / stone_f),
-        "windows must show the tray: {} vs {}",
-        tray_sum / stone_f,
-        as_lit_sum / stone_f
-    );
-    // As Lit has no light below the girdle, so the surround must read dark.
-    assert!(
-        as_lit_surround / surround_f < 0.01 * (surround_sum / surround_f),
-        "As Lit has nothing below the girdle: {as_lit_surround} vs {surround_sum}"
-    );
-    // Looking straight down the surround is the tray; a window must read at least a fifth of it.
-    assert!(
-        tray_sum / stone_f > 0.2 * (surround_sum / surround_f),
-        "windows read as light, not as holes: {} vs {}",
-        tray_sum / stone_f,
-        surround_sum / surround_f
-    );
-}
-
-/// Under a tray the Ray-Traced leaf equals the CPU rig's `_tray` lookup for every lit model and
-/// Studio rig, in the head-shadow settings the scene can carry, below, inside and above the
-/// horizon band.
-#[test]
-fn the_studio_leaf_with_a_tray_is_g_times_the_illuminant() {
-    let rig = StudioRig::new(0.85, 0.95);
-    let observer = Vec3::new(0.6, 0.4, 1.0).normalize();
-    for preset in LightingPreset::ALL {
-        if preset == LightingPreset::Aset || preset.is_uv_lamp() {
-            continue;
-        }
-        for shadow_degrees in [0.0, 18.0, 45.0] {
-            for tray in [0.05, 0.81, 3.2] {
-                let source = preset
-                    .studio(1.3, 0.85, 0.95)
-                    .with_head_shadow(shadow_degrees)
-                    .with_backdrop(tray);
-                let env = WhittedEnv::new(source);
-                for k in 0_u16..37 {
-                    let y = f32::from(k).mul_add(2.0 / 36.0, -1.0);
-                    let phi = f32::from(k) * 2.399_963_1;
-                    let r = y.mul_add(-y, 1.0).max(0.0).sqrt();
-                    let dir = Vec3::new(r * phi.cos(), y, r * phi.sin());
-                    let reference = integrated_rgb(|w| {
-                        sample_studio_environment_with_rig_shadow_tray(
-                            dir,
-                            w,
-                            preset,
-                            1.3,
-                            &rig,
-                            observer,
-                            crate::optics::raytracer::head_shadow_cosines(shadow_degrees),
-                            tray,
-                        )
-                    });
-                    close(
-                        env.leaf(dir, observer),
-                        reference,
-                        reference.abs().max_element().max(1.0e-5) * 1.0e-3,
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// The ASET table is built from the tray-aware lookup, so its below-horizon rows read the tray.
-#[test]
-fn the_aset_table_shows_the_tray_below_the_horizon() {
-    let preset = LightingPreset::Aset;
-    let tray = 0.81;
-    let env = WhittedEnv::new(preset.studio(1.0, 0.85, 0.95).with_backdrop(tray));
-    let as_lit = WhittedEnv::new(preset.studio(1.0, 0.85, 0.95));
-    let rig = StudioRig::new(0.85, 0.95);
-    for y in [-0.9_f32, -0.5, -0.2, 0.0, 0.2, 0.6, 0.98] {
-        let dir = Vec3::new(y.mul_add(-y, 1.0).sqrt(), y, 0.0);
-        let reference = aset_table_reference(y, |dir, w| {
-            sample_studio_environment_with_rig_shadow_tray(
-                dir,
-                w,
-                preset,
-                1.0,
-                &rig,
-                Vec3::ZERO,
-                crate::optics::raytracer::DEFAULT_HEAD_SHADOW_COSINES,
-                tray,
-            )
-        });
-        close(env.leaf(dir, Vec3::Z), reference, 2.0e-3);
-    }
-    assert!(env.leaf(Vec3::NEG_Y, Vec3::Z).max_element() > 0.1);
-    close(as_lit.leaf(Vec3::NEG_Y, Vec3::Z), Vec3::ZERO, 1.0e-6);
-}
-
-/// A frosted facet pointing down averages the environment over its cosine lobe, which includes
-/// the tray.
-#[test]
-fn frost_of_a_downward_facet_sees_the_tray() {
-    let tray = 0.81;
-    let source = LightingPreset::IsoHemisphere
-        .studio(1.0, 0.85, 0.95)
-        .with_backdrop(tray);
-    let env = WhittedEnv::new(source);
-    let mean = frost::mean(&env, Vec3::NEG_Y, Vec3::Y);
-    close(
-        mean,
-        tint::illuminant_rgb(source) * tray,
-        tint::illuminant_rgb(source).max_element() * tray * 0.03,
-    );
-    let as_lit = WhittedEnv::new(LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95));
-    assert!(frost::mean(&as_lit, Vec3::NEG_Y, Vec3::Y).max_element() < 0.05);
-}
-
 #[test]
 fn white_balance_matches_the_tracer() {
-    let camera = Camera::new(0.6, 0.45, 3.5, 42.0);
+    let camera = Camera::new(0.6, 0.45, 3.5, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let planes = StandardGemCuts::standard_round_brilliant();
     let environment = LightingPreset::Incandescent.studio(1.0, 0.85, 0.95);
@@ -563,7 +577,7 @@ fn white_balance_matches_the_tracer() {
 
 #[test]
 fn uv_lamps_and_fluorescence_decline() {
-    let camera = Camera::new(0.6, 0.45, 3.5, 42.0);
+    let camera = Camera::new(0.6, 0.45, 3.5, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let scene = |environment| FrameScene {
         camera: &camera,
@@ -614,37 +628,36 @@ fn frost_of_a_uniform_environment_is_the_environment() {
     }
 }
 
-/// The cosine-weighted mean of `env.leaf` over the hemisphere of `normal`, by brute force on a
-/// 1 degree grid (midpoints in the polar angle and the azimuth, solid-angle weights).
-fn cosine_mean_reference(env: &WhittedEnv<'_>, normal: Vec3, observer: Vec3) -> Vec3 {
-    let normal = normal.as_dvec3();
-    let mut sum = DVec3::ZERO;
-    let mut weights = 0.0_f64;
-    for polar in 0_u16..180 {
-        let theta = (f64::from(polar) + 0.5).to_radians();
-        let (sin_theta, cos_theta) = theta.sin_cos();
-        for azimuth in 0_u16..360 {
-            let phi = (f64::from(azimuth) + 0.5).to_radians();
-            let direction = DVec3::new(sin_theta * phi.cos(), cos_theta, sin_theta * phi.sin());
-            let cosine = direction.dot(normal);
-            if cosine <= 0.0 {
-                continue;
-            }
-            let weight = cosine * sin_theta;
-            sum += env.leaf(direction.as_vec3(), observer).as_dvec3() * weight;
-            weights += weight;
-        }
-    }
-    (sum / weights).as_vec3()
-}
-
 /// The frosted facet's 256-direction quadrature against the brute-force integral, on lit
 /// environments that are not uniform: a smooth Studio preset, a Studio preset with lights, and a
 /// smooth HDR map. The bounds are relative to the largest channel of the reference: the 256
 /// golden-spiral directions resolve the smooth sources to a few percent and the lights to about a
-/// tenth; they are first-run bounds, not measured ones.
+/// tenth. Each bound is 1.5 times the worst error measured on Linux, rounded
+/// up to two significant digits.
+///
+/// The importance-sampled quadrature of the frosted mean has to keep these bounds; the
+/// smoothness under a turning map is pinned by `tests_frost`.
 #[test]
 fn frost_quadrature_matches_a_brute_force_cosine_integral_on_lit_environments() {
+    for (label, worst, bound) in quadrature_worst_relative() {
+        assert!(
+            worst <= bound,
+            "{label}: the quadrature is {worst} off the integral, relative (allowed {bound})"
+        );
+    }
+}
+
+// measured 0.0141 on Linux; bound = 1.5 x, rounded up to two significant digits.
+const ISO_HEMISPHERE_BOUND: f32 = 0.022;
+// measured 0.0119 on Linux; bound = 1.5 x, rounded up to two significant digits.
+const LIGHT_TENT_BOUND: f32 = 0.018;
+// measured 0.0083 on Linux; bound = 1.5 x, rounded up to two significant digits.
+const HDR_MAP_BOUND: f32 = 0.013;
+
+/// For each lit source of the quadrature test: its label, the worst error of the frosted mean
+/// against the brute-force integral over the test normals (relative to the larger of the
+/// reference's largest channel and 1e-3), and the bound the test allows.
+fn quadrature_worst_relative() -> [(&'static str, f32, f32); 3] {
     let observer = Vec3::Z;
     let normals = [
         Vec3::Y,
@@ -672,28 +685,28 @@ fn frost_quadrature_matches_a_brute_force_cosine_integral_on_lit_environments() 
         (
             "iso hemisphere",
             LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95),
-            0.03,
+            ISO_HEMISPHERE_BOUND,
         ),
         (
             "light tent",
             LightingPreset::LightTent.studio(1.0, 0.85, 0.95),
-            0.12,
+            LIGHT_TENT_BOUND,
         ),
-        ("hdr map", EnvironmentSource::hdr(&map), 0.03),
+        ("hdr map", EnvironmentSource::hdr(&map), HDR_MAP_BOUND),
     ];
-    for (label, source, relative) in sources {
+    sources.map(|(label, source, bound)| {
         let env = WhittedEnv::new(source);
-        for normal in normals {
-            let reference = cosine_mean_reference(&env, normal, observer);
-            let quadrature = frost::mean(&env, normal, observer);
-            let allowed = reference.abs().max_element().max(1.0e-3) * relative;
-            let error = (quadrature - reference).abs().max_element();
-            assert!(
-                error <= allowed,
-                "{label}, normal {normal:?}: {quadrature:?} vs {reference:?} (allowed {allowed})"
-            );
-        }
-    }
+        let worst = normals
+            .iter()
+            .map(|&normal| {
+                let reference = reference_mean(&env, normal, observer);
+                let quadrature = frost::mean(&env, normal, observer);
+                let error = (quadrature - reference).abs().max_element();
+                error / reference.abs().max_element().max(1.0e-3)
+            })
+            .fold(0.0_f32, f32::max);
+        (label, worst, bound)
+    })
 }
 
 /// A NaN path scale is no absorption, not a black stone; zero and negative are none as well, and
@@ -720,7 +733,7 @@ fn the_fire_probe_constants_are_pinned() {
 
 #[test]
 fn one_chain_when_fire_is_off_or_dispersion_is_negligible() {
-    let camera = Camera::new(0.6, 0.45, 3.5, 42.0);
+    let camera = Camera::new(0.6, 0.45, 3.5, 42.0).expect("a fixed pose is a valid camera");
     let dispersive = GemMaterial::diamond();
     let constant = GemMaterial::new_custom("Constant", 1.5, 0.0, 0.0, [0.0; 3]);
     for (material, fire, expected) in [
@@ -755,9 +768,12 @@ fn one_chain_when_fire_is_off_or_dispersion_is_negligible() {
     }
 }
 
+/// A `max_bounces` of `u32::MAX` is clamped to `MAX_DEPTH`, so a branch trapped in total
+/// internal reflection ends on the CPU, and in the shader through `WT_MAX_DEPTH`
+/// (`wt_depth_cap`), which `the_shader_depth_limit_is_the_cpu_depth_limit` pins.
 #[test]
 fn an_unbounded_bounce_count_is_clamped_to_the_chain_depth_limit() {
-    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let scene = FrameScene {
         camera: &camera,
@@ -777,59 +793,4 @@ fn an_unbounded_bounce_count_is_clamped_to_the_chain_depth_limit() {
     };
     let prep = WhittedPrep::new(&scene, Fluorescence::none(), RayOptions::default()).unwrap();
     assert_eq!(prep.max_depth, 12);
-}
-
-#[test]
-fn the_approximation_list_names_what_the_engine_leaves_out() {
-    use crate::optics::raytracer::{
-        FacetFinish,
-        surface::{FacetSurface, SurfaceScene},
-    };
-
-    fn frame<'a>(camera: &'a Camera, material: &'a GemMaterial) -> FrameScene<'a> {
-        FrameScene {
-            camera,
-            width: 1,
-            height: 1,
-            planes: &[],
-            facet_finishes: &[],
-            material,
-            max_bounces: 12,
-            environment: LightingPreset::LightTent.studio(1.0, 0.0, 0.0),
-        }
-    }
-
-    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
-    let clear = GemMaterial::new_custom("clear", 1.57, 0.0, 0.0, [0.0; 3]);
-    let clear_frame = frame(&camera, &clear);
-    assert_eq!(
-        super::approximations(&clear_frame, &SurfaceScene::IDEAL),
-        [] as [super::WhittedApproximation; 0]
-    );
-
-    let ametrine = GemMaterial::by_name("Ametrine").expect("zoned built-in");
-    let listed = super::approximations(&frame(&camera, &ametrine), &SurfaceScene::IDEAL);
-    assert!(listed.contains(&super::WhittedApproximation::Zoning));
-
-    // A ground word renders once folded into the finishes; a polish roughness is listed.
-    let ground = [FacetSurface::ground(0.3, 0.0)];
-    let surface = SurfaceScene {
-        facet_surfaces: &ground,
-        ..SurfaceScene::IDEAL
-    };
-    let merged = super::merged_finishes(&clear_frame, &surface);
-    assert_eq!(merged.as_ref(), [FacetFinish::Frosted]);
-    assert_eq!(
-        super::approximations(&clear_frame, &surface),
-        [] as [super::WhittedApproximation; 0]
-    );
-    let rough = [FacetSurface::polished(50.0, 1.0)];
-    let surface = SurfaceScene {
-        facet_surfaces: &rough,
-        ..SurfaceScene::IDEAL
-    };
-    assert_eq!(
-        super::approximations(&clear_frame, &surface),
-        [super::WhittedApproximation::SurfaceFinish]
-    );
 }

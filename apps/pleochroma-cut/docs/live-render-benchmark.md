@@ -17,13 +17,13 @@ workspace's optimized diagnostic profile. Compilation time is outside the
 reported measurements. Keep the profile consistent between comparisons; use
 `--release` instead of `--profile probe` when comparing release builds.
 
-Ray Traced, two resolutions, first use and warm design switches:
+Ray-Traced, two resolutions, first use and warm design switches:
 
 ```text
 cargo run --profile probe -p pleochroma-cut --features gpu,render-bench --example live_render_bench -- --engines ray --backend gpu --resolutions 800x600,1920x1080 --ray-aa 8 --passes 3 --repeats 2 --json live-ray.json
 ```
 
-Path Traced, the reported sample targets, with and without denoising:
+Path-Traced, the reported sample targets, with and without denoising:
 
 ```text
 cargo run --profile probe -p pleochroma-cut --features gpu,render-bench --example live_render_bench -- --engines path --backend gpu --resolutions 800x600,1920x1080 --path-targets 128,1024 --denoise both --passes 3 --repeats 2 --json live-path.json
@@ -35,8 +35,10 @@ The default ten-second case budget is checked between passes: **one slow pass
 or shader compilation can exceed it**. It is not a watchdog and does not kill a
 GPU operation.
 
-Phase starts and completions are flushed to stderr as they happen. The JSON
-report is updated after each completed case. Capture stderr alongside the report
+Phase starts and completions are flushed to stderr as they happen.
+The JSON report is written once, after the last case.
+Each line names the case and, inside a pass, the pass; the entry of that pass in
+the report has the same number. Capture stderr alongside the report
 if a run stalls: the last phase start identifies the operation in progress,
 even when that case has not returned. Pipeline compilation and backend logs also
 appear there; avoid enabling verbose Naga/WGPU debugging during timing runs.
@@ -85,8 +87,8 @@ cargo run --profile probe -p pleochroma-cut --features gpu,render-bench --exampl
 ```
 
 This can take substantially longer. The per-pass records show committed sample
-counts and costs throughout the run. Ray Traced converges to `--ray-aa` (1, 4, 8
-or 16), independently of the Path Traced target.
+counts and costs throughout the run. Ray-Traced converges to `--ray-aa` (1, 4, 8
+or 16), independently of the Path-Traced target.
 
 For a CPU reference, repeat a small case with `--backend cpu`. Use
 `--backend cpu-gpu` to exercise the desktop's hybrid policy. Read the **observed
@@ -111,13 +113,13 @@ backend; this alone is not a failure to exercise the policy.
 ### GPU timing breakdown (opt-in)
 
 Set `PLEOCHROMA_GPU_TIMING=1` (any value but empty or `0`, read once at start) to split
-a Path Traced GPU pass into its dispatch, wait, readback, turn-boundary and scratch
+a Path-Traced GPU pass into its dispatch, wait, readback, turn-boundary and scratch
 costs. Each pass record then carries a `gpu_timing` object (totals in milliseconds and
 the decision percentages), and stderr carries one `gpu_timing chunk`, one
 `gpu_timing turn` and one `gpu_timing pass` line per chunk, turn and pass on the
 `pleochroma_cut::render_bench` target. Off by default; it adds clock reads around the
 GPU calls, so compare `trace_ms` only between runs that both have it on or both off.
-It covers the megakernel Path route (not Ray Traced or Whitted) and assumes one GPU
+It covers the megakernel Path route (not Ray-Traced or Whitted) and assumes one GPU
 request in flight, as in this harness. The field list is the `PassSummary` struct in
 `crates/pleochroma/src/renderer/gpu/timing.rs`.
 
@@ -144,7 +146,7 @@ an uncancellable driver compilation; it is outside the rendered-case timings.
 
 Compare the same case configuration across reports. A 1080p image contains 4.32
 times as many pixels as 800×600; compare both absolute latency and per-pixel
-cost. Raising the final Path Traced target should not enlarge a fresh view's
+cost. Raising the final Path-Traced target should not enlarge a fresh view's
 first one-sample pass. If first-pass latency changes with target alone, compare
 the recorded route, cache state and stage timings before attributing the change
 to the target.

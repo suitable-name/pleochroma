@@ -32,7 +32,7 @@ Applies to every entry below; the per-entry sections were corrected where the da
 | `color_change_garnet__pyrope_spessartine_.malaya` | Color-Change Garnet (Pyrope-Spessartine) | yes | Strength chosen for a typical face-up color; spectrum measured (GRR 1267). | 58.8 / 64.3 / 61 | 58.8 / 64.3 / 61 |
 | `color_change_garnet__pyrope_spessartine_.weaker_change` | Color-Change Garnet (Pyrope-Spessartine) | yes | Tunduru spectrum (GRR 2225) with only the 581 nm band scaled; no such stone measured. | 68.1 / 19.4 / 120 | 68.1 / 19.4 / 120 |
 | `color_change_garnet__pyrope_spessartine_.stronger_change` | Color-Change Garnet (Pyrope-Spessartine) | yes | Tunduru spectrum (GRR 2225) with only the 581 nm band scaled; no such stone measured. | 43.5 / 28.6 / 236 | 43.5 / 28.6 / 236 |
-| `peridot.deep_green` | Peridot | yes | Scaled copy of the Peridot Material Default (GRR 418) at a chosen strength; no deeper stone measured. | 67.2 / 73.3 / 109 | 69.0 / 72.0 / 110 |
+| `peridot.deep_green` | Peridot | yes | Scaled copy of the Peridot Material Default (GRR 418) at a chosen strength; no deeper stone measured. | 64.6 / 75.5 / 108 | - |
 | `zircon.blue` | Zircon | yes | Strength chosen for a typical face-up color (3.5 times the slab); spectrum measured (GRR 1898). | 60.1 / 56.3 / 250 | 74.4 / 32.1 / 246 |
 | `zircon.golden_brown` | Zircon | yes | Strength chosen for a typical face-up color; spectrum measured (GRR 3106 brown region). | 62.2 / 31.1 / 71 | 61.6 / 33.7 / 77 |
 | `zircon.red_brown` | Zircon | yes | Strength chosen for a typical face-up color; spectrum measured (GRR 1844). | 50.5 / 71.8 / 52 | 50.5 / 71.3 / 52 |
@@ -94,7 +94,7 @@ Applies to every entry below; the per-entry sections were corrected where the da
 | Malaya (Color-Change Garnet (Pyrope-Spessartine)) | `color_change_garnet__pyrope_spessartine_.malaya` | yes | k 0.35 | 8 | 58.8 / 64.3 / 61 | 0.01 |
 | Weaker Change (Color-Change Garnet (Pyrope-Spessartine)) | `color_change_garnet__pyrope_spessartine_.weaker_change` | yes | V x 0.6 | 7 | 68.1 / 19.4 / 120 | - |
 | Stronger Change (Color-Change Garnet (Pyrope-Spessartine)) | `color_change_garnet__pyrope_spessartine_.stronger_change` | yes | V x 1.8 | 7 | 43.5 / 28.6 / 236 | - |
-| Deep Green (Peridot) | `peridot.deep_green` | yes | x 1.4 of default | 6/6/6 | 69.0 / 72.0 / 110 | 0.00 |
+| Deep Green (Peridot) | `peridot.deep_green` | yes | x 1.4 of the crystal (1.4 / 0.6 of default) | 6/6/6 | 64.6 / 75.5 / 108 | - |
 | Blue (Zircon) | `zircon.blue` | yes | k 3.5 | 7/6 | 74.4 / 32.1 / 246 | 0.00 |
 | Golden Brown (Zircon) | `zircon.golden_brown` | yes | k 0.9 | 8/8 | 61.6 / 33.7 / 77 | 0.00 |
 | Red-Brown (Zircon) | `zircon.red_brown` | yes | k 0.75 | 3/4 | 50.5 / 71.3 / 52 | 0.02 |
@@ -456,17 +456,17 @@ all rays (o = e):
 
 Key `peridot.deep_green`, estimated: **yes**.
 
-* **Sources.** Material Default of Peridot (Caltech GRR 418 San Carlos alpha / beta / gamma, fitted 2026-10-19; docs/chromophores/calibration-records.md#peridot) with every peak x 1.4, converted to per mm by the 9.905 mm face-up path; estimated; docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 3.1 (Fe2+ scaling with the fayalite content, Report p. 46; Cr3+ and Ni2+ of the deepest Burmese and Pakistani stones are not modelled)
+* **Sources.** Material Default of Peridot (Caltech GRR 418 San Carlos alpha / beta / gamma, fitted 2026-10-19; docs/chromophores/calibration-records.md#peridot) with every peak of the GRR 418 fit x 1.4 / 8.8: 1.4 times the San Carlos crystal per mm (the fit is an optical depth over 0.88 cm), where the Material Default is 0.6 times the crystal; estimated; docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 3.1 (Fe2+ scaling with the fayalite content, Report p. 46; Cr3+ and Ni2+ of the deepest Burmese and Pakistani stones are not modelled)
 * **Cause.** Fe2+ on M1 / M2 (NIR bands whose flank blocks the red, 403-490 and 635 nm bands, UV edge) at a higher fayalite content.
-* **Spectrum and baseline.** None new: the default's 6 bands per ray, peaks x 1.4 / 9.905 (per mm).
+* **Spectrum and baseline.** None new: the default's 6 bands per ray, peaks x 1.4 / 8.8 (per mm).
 * **Scaling.** x 1.4 (Fo 86 against an assumed Fo 90 for San Carlos); estimated, no fayalite analysis is published for GRR 418.
-* **Target.** Rich yellowish green, face-up L* 69 C* 72 h 110.
-* **Colors (D65, 9.905 mm), reached by the stored bands versus the target (data at k, or the scaled default):**
-  * face-up: reached 69.0 / 72.0 / 110; target 69.0 / 72.0 / 110; dE00 0.00
-  * o / alpha: reached 79.0 / 78.9 / 109; target 79.0 / 78.9 / 109; dE00 0.00
-  * beta: reached 50.6 / 70.8 / 109; target 50.6 / 70.8 / 109; dE00 0.00
-  * e / gamma: reached 72.3 / 70.5 / 112; target 72.3 / 70.5 / 112; dE00 0.01
-* **Pleochroism.** Alpha L* 79, beta L* 51 (darkest), gamma L* 72, hue 108-113 in every ray: the pleochroism is in strength, not hue, as documented (trichroic, weak).
+* **Target.** None: a rich yellowish green chosen as a scaled copy of the default; no deeper stone is measured.
+* **Colors (D65, 9.905 mm), reached by the stored bands (the pinned colors of the entry test):**
+  * face-up (oriented, alpha and beta): 64.6 / 75.5 / 108
+  * o / alpha: 76.9 / 82.9 / 108
+  * beta: 46.5 / 70.3 / 108
+  * e / gamma: 69.6 / 73.4 / 112
+* **Pleochroism.** Alpha L* 76.9, beta L* 46.5 (darkest), gamma L* 69.6, hue 108-112 in every ray: the pleochroism is in strength, not hue, as documented (trichroic, weak).
 
 Bands (per mm):
 
@@ -474,34 +474,34 @@ o / alpha:
 
 | center nm | sigma cm^-1 | FWHM cm^-1 | peak per mm |
 |---|---|---|---|
-| 345.00 | 4287.4 | 10096 | 0.7604 |
-| 455.00 | 598.8 | 1410 | 0.07491 |
-| 490.00 | 917.3 | 2160 | 0.06219 |
-| 637.00 | 732.1 | 1724 | 0.1131 |
-| 840.00 | 1391.2 | 3276 | 0.6728 |
-| 1000.00 | 1076.1 | 2534 | 4.975 |
+| 345.00 | 4287.4 | 10096 | 0.8559 |
+| 455.00 | 598.8 | 1410 | 0.08432 |
+| 490.00 | 917.3 | 2160 | 0.07 |
+| 637.00 | 732.1 | 1724 | 0.1273 |
+| 840.00 | 1391.2 | 3276 | 0.7573 |
+| 1000.00 | 1076.1 | 2534 | 5.6 |
 
 beta:
 
 | center nm | sigma cm^-1 | FWHM cm^-1 | peak per mm |
 |---|---|---|---|
-| 341.00 | 5095.9 | 12000 | 0.9583 |
-| 465.00 | 1072.7 | 2526 | 0.1512 |
-| 500.00 | 1274.0 | 3000 | 0.06643 |
-| 635.00 | 1061.7 | 2500 | 0.188 |
-| 840.00 | 1698.6 | 4000 | 0.6007 |
-| 1000.00 | 1019.6 | 2401 | 4.975 |
+| 341.00 | 5095.9 | 12000 | 1.079 |
+| 465.00 | 1072.7 | 2526 | 0.1702 |
+| 500.00 | 1274.0 | 3000 | 0.07477 |
+| 635.00 | 1061.7 | 2500 | 0.2116 |
+| 840.00 | 1698.6 | 4000 | 0.6761 |
+| 1000.00 | 1019.6 | 2401 | 5.6 |
 
 gamma:
 
 | center nm | sigma cm^-1 | FWHM cm^-1 | peak per mm |
 |---|---|---|---|
-| 376.00 | 1408.6 | 3317 | 0.6742 |
-| 440.00 | 1245.5 | 2933 | 0.3166 |
-| 500.00 | 1274.0 | 3000 | 0.1117 |
-| 627.00 | 1061.7 | 2500 | 0.1088 |
-| 840.00 | 1698.6 | 4000 | 0.3307 |
-| 1000.00 | 1555.5 | 3663 | 1.795 |
+| 376.00 | 1408.6 | 3317 | 0.7589 |
+| 440.00 | 1245.5 | 2933 | 0.3564 |
+| 500.00 | 1274.0 | 3000 | 0.1257 |
+| 627.00 | 1061.7 | 2500 | 0.1225 |
+| 840.00 | 1698.6 | 4000 | 0.3722 |
+| 1000.00 | 1555.5 | 3663 | 2.02 |
 
 
 ### F3-14 Zircon: Blue

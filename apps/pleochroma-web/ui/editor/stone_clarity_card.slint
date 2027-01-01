@@ -1,0 +1,338 @@
+import { Slider, Switch } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { GuideLockTip } from "../components/guide_lock.slint";
+import { Pills, ValueRow } from "../components/render_settings_panel.slint";
+import { ClarityModel } from "stone_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+// The Stone tab's Inclusions group inside the Clarity card (`StoneClarityCard`): the silk,
+// needles or platelets the stone's material is known for, as a preset from the catalogue with a
+// strength (Density), a Silk Turn about the crystal axis, a Sheen (how wide the glint cone is)
+// and a Silk Color. Every choice is saved in the design as one undoable step; "None" is the
+// plain render. A material the catalogue has no preset for says so and offers nothing.
+// The words are the desktop's
+// (`apps/pleochroma-cut/ui/components/parameters_panel/inclusions_section.slint`); the card is
+// pushed by `src/editor/stone/clarity.rs` from `pleochroma_web_core::stone_tab::clarity_card`
+// and the shared `pleochroma_editor::inclusions` rules. Every control that edits the design is
+// gated by `GuideModel.allows-design-settings()` and none is behind Advanced; Show Silk
+// Directions is a view aid and stays usable.
+
+// A field label with the hint as its tooltip (the desktop's SettingLabel).
+component ClarityLabel inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+
+    height: label-text.preferred-height;
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    label-text := Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: 10px;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+    }
+}
+
+// A switch with a tooltip: the text it shows, the hint that explains it (the locked hint while
+// the guide locks design settings) and whether it is enabled.
+component ClaritySwitch inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in-out property <bool> checked;
+    callback toggled(bool);
+
+    preferred-height: clarity-switch.preferred-height;
+    preferred-width: clarity-switch.preferred-width;
+    clarity-switch := Switch {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        enabled: root.enabled;
+        checked <=> root.checked;
+        toggled => { root.toggled(root.checked); }
+    }
+    if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+}
+
+// A slider row: its label and value above the slider (`changed` fires on every move of the
+// knob, `released` when the pointer is let go), with the tooltip and the locked hint.
+component ClaritySlider inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value-text;
+    in property <string> hint;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step;
+    in property <bool> enabled: true;
+    in-out property <float> value;
+    callback changed(float);
+    callback released();
+
+    spacing: 2px;
+    ValueRow {
+        label: root.label;
+        value: root.value-text;
+        active: root.enabled;
+    }
+    Rectangle {
+        preferred-height: clarity-slider.preferred-height;
+        preferred-width: clarity-slider.preferred-width;
+        clarity-slider := Slider {
+            accessible-label: root.label;
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            enabled: root.enabled;
+            minimum: root.minimum;
+            maximum: root.maximum;
+            step: root.step;
+            value <=> root.value;
+            changed(value) => { root.changed(value); }
+            released(value) => { root.released(); }
+        }
+        if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+    }
+}
+
+// One inclusion preset button: its label, the hint as its tooltip, lit while the design uses
+// it. A blocked preset (one that waits for a Second Axis) is dimmed, cannot be clicked and
+// shows the desktop's blocked hint; `enabled` is the guide's design-settings gate.
+component ClarityPresetButton inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> lit: false;
+    in property <bool> enabled: true;
+    in property <bool> available: true;
+    callback clicked();
+
+    height: 28px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled && root.available ? 1.0 : 0.45;
+    background: root.lit
+        ? Theme.primary
+        : (press.has_hover ? Theme.bg-elevated : Theme.bg-input);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.lit ? Theme.accent-cyan : Theme.border-subtle);
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-description: press.said;
+    accessible-checkable: true;
+    accessible-checked: root.lit;
+    accessible-enabled: root.enabled && root.available;
+    accessible-action-default => {
+        if root.enabled && root.available {
+            root.clicked();
+        }
+    };
+
+    Text {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: root.height;
+        text: root.text;
+        font-size: 12px;
+        font-weight: 600;
+        color: root.lit ? Theme.text-on-primary : Theme.text-secondary;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    press := KitPress {
+        enabled: root.enabled && root.available;
+        hint: root.hint;
+        reason: root.enabled ? root.hint : GuideModel.locked-hint;
+        takes_click: true;
+        pressed => { root.clicked(); }
+    }
+}
+
+// The Stone tab's Inclusions group inside the Clarity card, drawn under the Inclusion Haze row.
+export component StoneClarityCard inherits VerticalLayout {
+    // The closing sentence of the hints: where the value lives. The browser shows no view-only
+    // library design on the Stone tab.
+    property <string> saved-note: "\nSaved in the design.";
+
+    spacing: 8px;
+
+    Text {
+        text: "INCLUSIONS";
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+        color: Theme.text-muted;
+        accessible-role: AccessibleRole.text;
+    }
+
+    if ClarityModel.names.length == 0 && ClarityModel.own-count == 0: Text {
+        text: ClarityModel.note != ""
+            ? ClarityModel.note
+            : "This material has no inclusion presets.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+
+    // A custom material's own families: shown, never edited here.
+    if ClarityModel.own-count > 0: VerticalLayout {
+        spacing: 3px;
+        Text {
+            text: ClarityModel.own-text;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        Text {
+            text: "They are part of the material and are edited in the Material Editor.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        if ClarityModel.ray-traced: Text {
+            text: "Ray-Traced ignores Inclusions. Switch to Path-Traced to see them.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+
+    if ClarityModel.names.length > 0: VerticalLayout {
+        spacing: 8px;
+
+        VerticalLayout {
+            spacing: 4px;
+            ClarityLabel {
+                text: "Preset";
+                hint: "The inclusions this stone is known for, drawn\ninside it: fine silk, rutile needles, growth tubes,\na cat's-eye band. None keeps the plain stone." + root.saved-note;
+            }
+            ClarityPresetButton {
+                text: "None";
+                hint: "No inclusions: the plain stone.";
+                lit: ClarityModel.preset == "";
+                enabled: GuideModel.allows-design-settings();
+                clicked => { ClarityModel.preset-chosen(""); }
+            }
+            for name[index] in ClarityModel.names: ClarityPresetButton {
+                text: name;
+                hint: ClarityModel.blocked[index]
+                    ? "Not available yet: this preset needs a Second Axis. Set the\nCrystal Axis for this stone and set its Second Axis first."
+                    : "Draw this inclusion preset inside the stone." + root.saved-note;
+                lit: ClarityModel.preset == name;
+                enabled: GuideModel.allows-design-settings();
+                available: !ClarityModel.blocked[index];
+                clicked => { ClarityModel.preset-chosen(name); }
+            }
+        }
+
+        if ClarityModel.preset != "": VerticalLayout {
+            spacing: 8px;
+
+            ClaritySlider {
+                label: "Density";
+                hint: "Density: how many inclusions the stone holds, from 0 (none) to\n1 (packed). About 0.35 is the usual amount for the preset." + root.saved-note;
+                value-text: Math.round(ClarityModel.density * 100.0) / 100.0 + "";
+                minimum: 0.0;
+                maximum: 1.0;
+                step: 0.01;
+                enabled: GuideModel.allows-design-settings();
+                value <=> ClarityModel.density;
+                changed(value) => { ClarityModel.density-moved(value); }
+                released => { ClarityModel.density-released(); }
+            }
+
+            ClaritySwitch {
+                text: "Set Silk Turn";
+                hint: "Silk Turn: turn the inclusions about the crystal\naxis. Off follows the stone's Second Axis." + root.saved-note;
+                enabled: GuideModel.allows-design-settings();
+                checked <=> ClarityModel.turn-set;
+                toggled(on) => { ClarityModel.turn-set-toggled(on); }
+            }
+
+            if ClarityModel.turn-set: ClaritySlider {
+                label: "Silk Turn";
+                hint: "Silk Turn: how far the inclusions are turned\nabout the crystal axis, from 0 to 180 degrees." + root.saved-note;
+                value-text: Math.round(ClarityModel.turn) + "°";
+                minimum: 0.0;
+                maximum: 180.0;
+                step: 0.01;
+                enabled: GuideModel.allows-design-settings();
+                value <=> ClarityModel.turn;
+                changed(value) => { ClarityModel.turn-moved(value); }
+                released => { ClarityModel.turn-released(); }
+            }
+
+            VerticalLayout {
+                spacing: 3px;
+                ClarityLabel {
+                    text: "Sheen";
+                    hint: "Sheen: how widely the light spreads off the\ninclusions. Soft is a diffuse glow, Sharp is a\nnarrow streak. Preset's Own keeps the preset's width." + root.saved-note;
+                }
+                Rectangle {
+                    height: 24px;
+                    Pills {
+                        enabled: GuideModel.allows-design-settings();
+                        labels: ["Preset's Own", "Soft", "Sharp"];
+                        selected <=> ClarityModel.sheen;
+                        chosen(i) => { ClarityModel.sheen-chosen(i); }
+                    }
+                    GuideLockTip { locked: !GuideModel.allows-design-settings(); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 3px;
+                ClarityLabel {
+                    text: "Silk Color";
+                    hint: "Silk Color: the color of the light the inclusions scatter.\nGray is white, Slightly Blue and Blue are the bluish look\nof fine silk. Preset's Own keeps the preset's color." + root.saved-note;
+                }
+                Rectangle {
+                    height: 24px;
+                    Pills {
+                        enabled: GuideModel.allows-design-settings();
+                        labels: ["Preset's Own", "Gray", "Slightly Blue", "Blue"];
+                        selected <=> ClarityModel.silk-color;
+                        chosen(i) => { ClarityModel.silk-color-chosen(i); }
+                    }
+                    GuideLockTip { locked: !GuideModel.allows-design-settings(); }
+                }
+            }
+
+            ClaritySwitch {
+                text: "Show Silk Directions";
+                hint: "Draw the directions of the inclusions over the stone as lines,\nso you can see which way they run. A view aid: it is not saved.";
+                checked <=> ClarityModel.show-silk-directions;
+                toggled(on) => { ClarityModel.show-silk-toggled(on); }
+            }
+        }
+
+        if ClarityModel.note != "": Text {
+            text: ClarityModel.note;
+            font-size: 10px;
+            color: Theme.accent-amber;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+
+        if ClarityModel.ray-traced && ClarityModel.preset != "": Text {
+            text: "Ray-Traced ignores Inclusions. Switch to Path-Traced to see them.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+}

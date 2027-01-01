@@ -1,7 +1,7 @@
 //! The cache key: a 128-bit identity of everything the cached geometry depends on.
 //!
 //! Two renders may share a cache only if they agree on the solved stone, its material (including
-//! the crystal axis and zoning), the camera and the stone's transform, the frame size, and every
+//! the crystal axis; a zoned stone is never cached), the camera, the frame size, and every
 //! setting that changes what phase A writes. Lighting, exposure, tone mapping, the sample count,
 //! adaptive-sampling settings and the background are not inputs of phase A and are not part of the
 //! key.
@@ -22,7 +22,6 @@
 //! | finishes | count of non-default finishes (`u32`), then per entry plane index (`u32`) and the finish name (length-prefixed) |
 //! | material | the crystal axis `c_axis` (3 `f32` bits), the `alpha_axis` (flag byte, then 3 `f32` bits), then the full [`GemMaterial`] (length-prefixed `Debug` text, which holds every parameter, the zoning and the inclusions) |
 //! | camera | `origin`, `forward`, `right`, `up` (3 `f32` bits each), `fov_tan` |
-//! | transform | the stone transform, 16 `f32` bits, column major |
 //! | frame | width, height, `max_bounces` (`u32`) |
 //! | build | tile, `k0`, `k_max` (`u32`), cutoff, reference wavelength, dispersion gate, target noise (`f32` bits), metric tag (`u8`) |
 //! | code | [`CODE_VERSION`], the crate version and source hash (length-prefixed) |
@@ -33,8 +32,6 @@
 //! highlight rule, so the rule is part of the key whenever it is not the default.
 
 use std::fmt;
-
-use glam::Mat4;
 
 use super::{positions::BuildSettings, record::REFERENCE_NM};
 use crate::{
@@ -49,7 +46,10 @@ use crate::{
 };
 
 /// Version of the cache contents; bump it whenever phase A would write different bytes.
-pub const CACHE_FORMAT_VERSION: u32 = 4;
+///
+/// 5: path cache frames verify the canonical source state when reloading persisted tiles.
+/// 6: crystal paths record coupled boundary directions and flux-normalized weights.
+pub const CACHE_FORMAT_VERSION: u32 = 6;
 
 /// The identity of this build's code, part of every key: the crate version and the source hash
 /// ([`crate::SOURCE_HASH`]) written as `<version>+<hash>`.
@@ -58,7 +58,7 @@ pub const CACHE_FORMAT_VERSION: u32 = 4;
 /// caches an earlier build left on disk: a new crate version or any change to the hashed sources
 /// is a new key, whether or not [`CACHE_FORMAT_VERSION`] was bumped with it. The hash is the
 /// string `unknown` when the build script found no sources; the version still separates
-/// releases then. The same value serves the beam variant of the key.
+/// releases then.
 pub const CODE_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+",
@@ -158,8 +158,6 @@ pub struct CacheKeyInputs<'s> {
     pub material: &'s GemMaterial,
     /// The camera pose and projection.
     pub camera: &'s Camera,
-    /// The stone's transform; [`Mat4::IDENTITY`] when the planes are already in world space.
-    pub stone_transform: Mat4,
     /// Frame width in pixels.
     pub width: u32,
     /// Frame height in pixels.
@@ -179,17 +177,12 @@ impl<'s> CacheKeyInputs<'s> {
     /// The optics-table mode is the process default, which is what `PreparedMaterial::new` reads
     /// for the render; [`Self::with_optics_tables`] overrides it.
     #[must_use]
-    pub fn from_scene(
-        scene: &FrameScene<'s>,
-        stone_transform: Mat4,
-        settings: &'s BuildSettings,
-    ) -> Self {
+    pub fn from_scene(scene: &FrameScene<'s>, settings: &'s BuildSettings) -> Self {
         Self {
             planes: scene.planes,
             facet_finishes: scene.facet_finishes,
             material: scene.material,
             camera: scene.camera,
-            stone_transform,
             width: scene.width,
             height: scene.height,
             max_bounces: scene.max_bounces,
@@ -257,11 +250,6 @@ impl Encoder {
         self.u32(value.to_bits());
     }
 
-    #[cfg(feature = "beam")]
-    fn f64(&mut self, value: f64) {
-        self.0.extend_from_slice(&value.to_bits().to_le_bytes());
-    }
-
     fn vec3(&mut self, value: glam::Vec3) {
         for component in value.to_array() {
             self.f32(component);
@@ -286,6 +274,13 @@ const fn metric_tag(metric: NoiseMetric) -> u8 {
 /// The canonical byte encoding of the inputs, documented in the module docs.
 #[must_use]
 pub fn canonical_bytes(inputs: &CacheKeyInputs<'_>) -> Vec<u8> {
+    canonical_bytes_with_rule(inputs, highlight_rule())
+}
+
+pub(super) fn canonical_bytes_with_rule(
+    inputs: &CacheKeyInputs<'_>,
+    rule: HighlightRule,
+) -> Vec<u8> {
     let settings = inputs.settings.sanitized();
     let mut out = Encoder(Vec::with_capacity(256 + inputs.planes.len() * 16));
     out.bytes(MAGIC);
@@ -302,7 +297,7 @@ pub fn canonical_bytes(inputs: &CacheKeyInputs<'_>) -> Vec<u8> {
     out.u8(metric_tag(settings.metric));
     out.text(CODE_VERSION);
     encode_tables(&mut out, inputs.optics_tables);
-    encode_highlight_rule(&mut out, highlight_rule());
+    encode_highlight_rule(&mut out, rule);
     out.0
 }
 
@@ -341,89 +336,9 @@ fn encode_scene(out: &mut Encoder, inputs: &CacheKeyInputs<'_>) {
     out.vec3(camera.up);
     out.f32(camera.fov_tan);
 
-    for value in inputs.stone_transform.to_cols_array() {
-        out.f32(value);
-    }
-
     out.u32(inputs.width);
     out.u32(inputs.height);
     out.u32(inputs.max_bounces);
-}
-
-/// First bytes of the canonical encoding of a beam leaf-cache key.
-#[cfg(feature = "beam")]
-const BEAM_MAGIC: &[u8; 7] = b"PCBKEY1";
-
-/// Tag of a region mode in the beam key encoding; a fixed number per variant, never reused.
-#[cfg(feature = "beam")]
-const fn region_mode_tag(mode: crate::renderer::beam::RegionMode) -> u8 {
-    match mode {
-        crate::renderer::beam::RegionMode::EndIntersection => 0,
-        crate::renderer::beam::RegionMode::PerNode => 1,
-    }
-}
-
-/// The canonical byte encoding of a beam leaf-cache key (beam guide section 14.10).
-///
-/// The scene part is the one of [`canonical_bytes`] (so no lighting), followed by the beam
-/// settings that change leaves and the beam format version. The path-cache build settings
-/// (`K0`, `K_MAX`, noise target) are not part of it.
-///
-/// | Part | Content |
-/// |---|---|
-/// | magic | `PCBKEY1` (7 bytes) |
-/// | format | `BEAM_CACHE_FORMAT_VERSION`, then [`CACHE_FORMAT_VERSION`] (`u32` each) |
-/// | scene | planes, finishes, material, camera, transform, frame (as in [`canonical_bytes`]) |
-/// | beam | `tile` (`u32`), `dir_tolerance_rad`, `chord_tolerance_px` (`f64` bits), `weight_tolerance`, `cutoff`, `lighting_tolerance` (`f32` bits), `spectral_nodes`, `absorption_subnodes`, `max_split_depth` (`u32`), region mode tag (`u8`) |
-/// | code | [`CODE_VERSION`] (length-prefixed) |
-/// | tables | only with the optics tables on: `OT`, [`OPTICS_TABLES_REVISION`] |
-#[cfg(feature = "beam")]
-#[must_use]
-pub fn beam_canonical_bytes(
-    inputs: &CacheKeyInputs<'_>,
-    beam: &crate::renderer::beam::BeamSettings,
-    tile: u32,
-) -> Vec<u8> {
-    let mut out = Encoder(Vec::with_capacity(256 + inputs.planes.len() * 16));
-    out.bytes(BEAM_MAGIC);
-    out.u32(crate::renderer::beam::leaf_cache::BEAM_CACHE_FORMAT_VERSION);
-    out.u32(CACHE_FORMAT_VERSION);
-    encode_scene(&mut out, inputs);
-
-    out.u32(tile);
-    out.f64(beam.dir_tolerance_rad);
-    out.f64(beam.chord_tolerance_px);
-    out.f32(beam.weight_tolerance);
-    out.f32(beam.cutoff);
-    // Kept leaves are handed back without refinement, so a finer lighting tolerance must
-    // trace afresh.
-    out.f32(beam.lighting_tolerance);
-    out.u32(beam.spectral_nodes);
-    out.u32(beam.absorption_subnodes);
-    out.u32(beam.max_split_depth);
-    out.u8(region_mode_tag(beam.region_mode));
-    out.text(CODE_VERSION);
-    encode_tables(&mut out, inputs.optics_tables);
-    out.0
-}
-
-/// The key of a beam leaf cache (beam guide section 14.10): the lighting-independent scene of
-/// `inputs`, the beam settings that change leaves and `BEAM_CACHE_FORMAT_VERSION`.
-///
-/// `tile` is the adaptive tile size in pixels. A pose, design, material or resolution change
-/// changes the key; a lighting, exposure or background change does not. The path-cache build
-/// settings of `inputs` are ignored. Its [`Display`](fmt::Display) form is the folder name, shared
-/// with path-cache folders under one root.
-#[cfg(feature = "beam")]
-#[must_use]
-pub fn beam_cache_key(
-    inputs: &CacheKeyInputs<'_>,
-    beam: &crate::renderer::beam::BeamSettings,
-    tile: u32,
-) -> CacheKey {
-    let mut hasher = StableHasher::new();
-    hasher.write(&beam_canonical_bytes(inputs, beam, tile));
-    CacheKey(hasher.finish())
 }
 
 /// Writes the non-default finishes by plane index, so a short slice and a padded one agree.
@@ -452,24 +367,19 @@ impl CacheKey {
     /// The key of these inputs.
     #[must_use]
     pub fn new(inputs: &CacheKeyInputs<'_>) -> Self {
+        Self::of_bytes(&canonical_bytes(inputs))
+    }
+
+    pub(super) fn of_bytes(source: &[u8]) -> Self {
         let mut hasher = StableHasher::new();
-        hasher.write(&canonical_bytes(inputs));
+        hasher.write(source);
         Self(hasher.finish())
     }
 
-    /// The key of a frame scene built with `settings`; `stone_transform` is the identity when the
-    /// planes are already in world space.
+    /// The key of a frame scene built with `settings`.
     #[must_use]
-    pub fn from_scene(
-        scene: &FrameScene<'_>,
-        stone_transform: Mat4,
-        settings: &BuildSettings,
-    ) -> Self {
-        Self::new(&CacheKeyInputs::from_scene(
-            scene,
-            stone_transform,
-            settings,
-        ))
+    pub fn from_scene(scene: &FrameScene<'_>, settings: &BuildSettings) -> Self {
+        Self::new(&CacheKeyInputs::from_scene(scene, settings))
     }
 
     /// A key from its 16 bytes, for example read back from a folder name.

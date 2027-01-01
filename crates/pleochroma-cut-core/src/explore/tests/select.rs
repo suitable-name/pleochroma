@@ -334,6 +334,28 @@ fn the_figure_deltas_are_changes_over_their_scales() {
     assert!(deltas[4].abs() < 1e-6 && deltas[5].abs() < 1e-6 && deltas[6].abs() < 1e-6);
 }
 
+/// No change is formed between a measured stone and one with no geometry, in the table-up
+/// figures or in the rated tilt, whose means come from the same traces.
+#[test]
+fn figure_deltas_form_no_change_against_placeholder_figures() {
+    let base = healthy_inputs().figures;
+    let mut moved = base.clone();
+    moved.table_up.brilliance_pct += 5.0;
+    moved.table_up.windowing_pct -= 4.0;
+    moved.tilt_means.brilliance += 10.0;
+    moved.pattern.center.observer_pct -= 10.0;
+    let measured = figure_deltas(&base, &moved);
+    assert!(measured[0] > 0.0 && measured[2] > 0.0, "control");
+
+    moved.table_up.measured = false;
+    let unmeasured = figure_deltas(&base, &moved);
+    assert_eq!(&unmeasured[..3], &[0.0, 0.0, 0.0]);
+    assert!(
+        (unmeasured[3] - measured[3]).abs() < f32::EPSILON,
+        "the pattern figures are still compared"
+    );
+}
+
 /// A chain contender of `steps` steps that starts with `lead` and ends with `last`.
 fn chain(
     lead: MoveFamily,

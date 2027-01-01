@@ -34,18 +34,20 @@ use std::{
 };
 
 use glam::Vec3;
-use pleochroma::{diag, renderer::tonemap::tonemap_to_rgba_with_threads};
+use pleochroma::diag;
 use pleochroma_web_core::{
-    display::{DenoiseFrame, Denoiser},
-    render::{Accumulator, ChunkAssignment, ChunkOutcome, ChunkPlanner, ChunkRange},
+    display::Denoiser,
+    render::{Accumulator, ChunkAssignment, ChunkOutcome, ChunkPlanner, ChunkRange, ChunkTrace},
     scene::OwnedScene,
 };
 
 use super::{
-    PauseReason, RenderFrame, RenderStatus,
+    PauseReason, RenderStatus,
     backend::{BackendManager, TraceBackend},
 };
-use crate::{settings::RenderBackend, viewport::render_view::PreparationTime};
+use crate::settings::RenderBackend;
+use frames::FrameSlot;
+use preparation::{PrepTrack, preparing_status};
 
 /// How long an idle worker sleeps before it looks for work again (a wake-up is also sent
 /// whenever work may have appeared).
@@ -167,6 +169,8 @@ struct Inner {
     samples: u32,
     target: u32,
     epoch: Option<Epoch>,
+    /// Whether the Remote computer's samples of the current epoch lost light.
+    remote_lost: bool,
     /// The planner of the epoch before, kept for its measured chunk times.
     prev_planner: Option<ChunkPlanner>,
     /// Measured pixel-samples per millisecond of one thread.
@@ -283,25 +287,6 @@ impl Inner {
     }
 }
 
-/// What Render Details needs to know about the latest GPU preparation.
-#[derive(Default)]
-struct PrepTrack {
-    /// `process_ms()` when a preparing status was first seen, while one is on.
-    began_ms: Option<u64>,
-    /// The step, and its counts, seen last while preparing.
-    last_step: Option<(diag::PrepareStep, u32, u32)>,
-    /// The preparation that ended, or was abandoned.
-    last: Option<PreparationTime>,
-}
-
-/// The newest frame and what was published last, for the "never go backwards" rule.
-#[derive(Default)]
-struct FrameSlot {
-    latest: Option<RenderFrame>,
-    /// `(epoch, samples, denoised)` of the newest frame ever published.
-    last: Option<(u64, u32, bool)>,
-}
-
 /// The state every render thread and the owning `RenderState` share.
 pub(super) struct Shared {
     pub(super) backend: BackendManager,
@@ -354,6 +339,7 @@ impl Shared {
                 target: 0,
                 epoch: None,
                 prev_planner: None,
+                remote_lost: false,
                 rate: None,
             }),
             wake: Condvar::new(),
@@ -371,75 +357,6 @@ impl Shared {
             #[cfg(test)]
             denoise_calls: AtomicU64::new(0),
         }
-    }
-
-    /// Notes that the `render-aux` queue entered a scene preparation. Returns the token the
-    /// matching [`Self::end_aux_prepare`] must present.
-    pub(super) fn begin_aux_prepare(&self) -> u64 {
-        let token = self.aux_token.load(Ordering::Acquire);
-        self.aux_preparing.store(true, Ordering::Release);
-        token
-    }
-
-    /// Notes that the preparation of `token` ended. An abandoned preparation that ends late
-    /// presents an old token and changes nothing.
-    pub(super) fn end_aux_prepare(&self, token: u64) {
-        if self.aux_token.load(Ordering::Acquire) == token {
-            self.aux_preparing.store(false, Ordering::Release);
-        }
-    }
-
-    /// Whether the `render-aux` queue is inside a scene preparation.
-    #[cfg(test)]
-    pub(super) fn aux_preparing(&self) -> bool {
-        self.aux_preparing.load(Ordering::Acquire)
-    }
-
-    /// Gives up the scene preparation in flight: its token is void from now on. Returns
-    /// whether there was one.
-    pub(super) fn abandon_aux_prepare(&self) -> bool {
-        let was = self.aux_preparing.swap(false, Ordering::AcqRel);
-        if was {
-            self.aux_token.fetch_add(1, Ordering::AcqRel);
-        }
-        was
-    }
-
-    /// The render thread indexes that are inside a GPU trace now.
-    pub(super) fn gpu_workers(&self) -> Vec<usize> {
-        self.worker_gpu
-            .iter()
-            .enumerate()
-            .filter(|(_, busy)| busy.load(Ordering::Acquire))
-            .map(|(index, _)| index)
-            .collect()
-    }
-
-    /// Marks thread `index` as inside (or out of) a GPU trace, if `generation` still owns it.
-    pub(super) fn set_worker_gpu(&self, index: usize, generation: u64, busy: bool) {
-        if self.worker_generation(index) == generation
-            && let Some(flag) = self.worker_gpu.get(index)
-        {
-            flag.store(busy, Ordering::Release);
-        }
-    }
-
-    /// The generation of the thread that owns render thread `index` (0 for the first).
-    pub(super) fn worker_generation(&self, index: usize) -> u64 {
-        self.worker_generation
-            .get(index)
-            .map_or(0, |generation| generation.load(Ordering::Acquire))
-    }
-
-    /// Gives render thread `index` to a new thread: the old one leaves its loop when its
-    /// trace ends. Returns the new generation.
-    pub(super) fn supersede_worker(&self, index: usize) -> u64 {
-        if let Some(flag) = self.worker_gpu.get(index) {
-            flag.store(false, Ordering::Release);
-        }
-        self.worker_generation.get(index).map_or(0, |generation| {
-            generation.fetch_add(1, Ordering::AcqRel) + 1
-        })
     }
 
     /// Remembers that a start was asked for while the probe held renders back.
@@ -474,6 +391,7 @@ impl Shared {
                 epoch.obsolete.store(true, Ordering::Release);
             }
             inner.epoch = None;
+            inner.remote_lost = false;
             inner.phase = Phase::Idle;
         }
         self.clear_frames();
@@ -485,10 +403,6 @@ impl Shared {
         self.is_closed()
             || self.halt.load(Ordering::Acquire)
             || self.current_epoch.load(Ordering::Acquire) != epoch
-    }
-
-    fn clear_frames(&self) {
-        *relock(&self.frames) = FrameSlot::default();
     }
 
     /// Changes the controls under the lock, refreshes the halt flag and wakes the threads.
@@ -526,6 +440,7 @@ impl Shared {
             inner.phase = Phase::Active;
             inner.samples = 0;
             inner.target = target;
+            inner.remote_lost = false;
             inner.control.denoise = denoise;
             self.halt
                 .store(inner.control.paused_reason().is_some(), Ordering::Release);
@@ -585,60 +500,8 @@ impl Shared {
         self.wake.notify_all();
     }
 
-    /// Remote display images are published independently of the local radiance ledger.
-    pub(super) fn remote_frame(
-        &self,
-        id: u64,
-        width: u32,
-        height: u32,
-        target: u32,
-        update: crate::remote::rendering::FrameUpdate,
-    ) {
-        if !self.is_current(id) || update.samples > target {
-            return;
-        }
-        {
-            let mut inner = relock(&self.inner);
-            if !self.is_current(id) {
-                return;
-            }
-            inner.samples = inner.samples.max(update.samples);
-            if update.done {
-                inner.phase = Phase::Done;
-            }
-        }
-        if let Some(rgba) = update.rgba {
-            if rgba.len() != width as usize * height as usize * 4 {
-                return;
-            }
-            self.publish(
-                RenderFrame {
-                    epoch: id,
-                    width,
-                    height,
-                    rgba,
-                    samples: update.samples,
-                    target,
-                    denoised: update.denoised,
-                },
-                false,
-            );
-        }
-    }
     pub(super) fn remote_failed(&self, id: u64, message: &str) {
         self.fail(id, message);
-    }
-
-    /// A remote session starts over from sample zero (a reconnect): the sample count and
-    /// the newest-frame guard, which drops frames with fewer samples than the last one,
-    /// are reset so the restarted render is shown from its first picture. The previous
-    /// picture stays visible until then.
-    pub(super) fn remote_restarted(&self, id: u64) {
-        if !self.is_current(id) {
-            return;
-        }
-        relock(&self.inner).samples = 0;
-        relock(&self.frames).last = None;
     }
 
     /// Cancels the epoch and goes idle, keeping the threads.
@@ -686,51 +549,6 @@ impl Shared {
         status
     }
 
-    /// Notes what `status` says about a preparation: when it began, and its time once it
-    /// ended. The UI's polling of the status is what drives it, so the time is as exact as
-    /// the poll interval.
-    fn track_preparation(&self, status: &RenderStatus) {
-        let now = diag::process_ms();
-        let mut track = relock(&self.preparation);
-        if let RenderStatus::Preparing {
-            step, done, total, ..
-        } = status
-        {
-            track.began_ms.get_or_insert(now);
-            track.last_step = Some((*step, *done, *total));
-        } else if let Some(began) = track.began_ms.take() {
-            track.last_step = None;
-            track.last = Some(PreparationTime {
-                seconds: u32::try_from(now.saturating_sub(began) / 1000).unwrap_or(u32::MAX),
-                stopped_in: None,
-            });
-        }
-    }
-
-    /// Records that the preparation in flight was abandoned, with the step it stopped in.
-    pub(super) fn note_preparation_abandoned(&self) {
-        let now = diag::process_ms();
-        let progress = diag::prepare_progress();
-        let mut track = relock(&self.preparation);
-        let began = track.began_ms.take().unwrap_or(progress.start_ms);
-        let stopped_in = track.last_step.take().or_else(|| {
-            (progress.step != diag::PrepareStep::Idle).then_some((
-                progress.step,
-                progress.done,
-                progress.total,
-            ))
-        });
-        track.last = Some(PreparationTime {
-            seconds: u32::try_from(now.saturating_sub(began) / 1000).unwrap_or(u32::MAX),
-            stopped_in,
-        });
-    }
-
-    /// The latest preparation that ended or was abandoned.
-    pub(super) fn last_preparation(&self) -> Option<PreparationTime> {
-        relock(&self.preparation).last.clone()
-    }
-
     /// [`Self::status`] for a given snapshot of the GPU preparation; `held` says the preview
     /// holds a frozen preparing state on show.
     pub(super) fn status_with(&self, progress: &diag::PrepareProgress, held: bool) -> RenderStatus {
@@ -771,110 +589,6 @@ impl Shared {
     /// The measured rate of one thread in pixel-samples per millisecond.
     pub(super) fn rate_per_thread(&self) -> Option<f64> {
         relock(&self.inner).rate
-    }
-
-    /// The newest frame of the current epoch, once.
-    pub(super) fn take_frame(&self) -> Option<RenderFrame> {
-        let current = self.current_epoch.load(Ordering::Acquire);
-        relock(&self.frames)
-            .latest
-            .take()
-            .filter(|frame| frame.epoch == current)
-    }
-
-    /// Switches denoise. Returns the settled frame to re-show when the epoch is done.
-    pub(super) fn set_denoise(&self, on: bool) -> Option<Follow> {
-        let mut inner = relock(&self.inner);
-        inner.control.denoise = on;
-        if inner.phase == Phase::Done {
-            inner.snapshot()
-        } else {
-            None
-        }
-    }
-
-    /// Shows the settled picture of `follow`, denoised or plain, whatever was shown.
-    pub(super) fn show_settled(&self, follow: &Follow, denoised: bool) {
-        if denoised && follow.scene.engine().denoises() {
-            self.show_denoised(follow, true);
-        } else {
-            self.publish(plain_frame(follow), true);
-        }
-    }
-
-    /// Publishes `frame` unless a newer picture of its epoch was published before.
-    fn publish(&self, frame: RenderFrame, force: bool) {
-        let mut slots = relock(&self.frames);
-        if self.current_epoch.load(Ordering::Acquire) != frame.epoch {
-            return;
-        }
-        if !force
-            && let Some((epoch, samples, denoised)) = slots.last
-            && epoch == frame.epoch
-            && (samples > frame.samples
-                || (samples == frame.samples && denoised && !frame.denoised))
-        {
-            return;
-        }
-        slots.last = Some((frame.epoch, frame.samples, frame.denoised));
-        slots.latest = Some(frame);
-    }
-
-    /// Denoises and publishes the settled picture of `follow`, unless its epoch ended.
-    ///
-    /// The epoch's `obsolete` flag is checked while waiting for the permit, again after
-    /// the `denoiser` lock is won (a newer request therefore never works for an obsolete
-    /// one), and inside the denoise itself: the owner of an obsolete epoch lets go of the
-    /// permit and the lock within one guide row or one filter block, and publishes nothing.
-    fn show_denoised(&self, follow: &Follow, force: bool) {
-        let obsolete =
-            || follow.obsolete.load(Ordering::Acquire) || !self.is_current(follow.epoch_id);
-        let Some(_permit) = self.policy.acquire(&obsolete) else {
-            return;
-        };
-        let picture = catch_unwind(AssertUnwindSafe(|| {
-            let mut denoiser = relock(&self.denoiser);
-            if obsolete() {
-                return None;
-            }
-            #[cfg(test)]
-            self.denoise_calls.fetch_add(1, Ordering::Relaxed);
-            denoiser.denoised_rgba_cancellable(
-                &DenoiseFrame {
-                    guide_key: follow.epoch_id,
-                    width: follow.width,
-                    height: follow.height,
-                    camera: follow.scene.camera(),
-                    planes: follow.scene.planes(),
-                    tools: follow.scene.tools(),
-                    n_d: follow.scene.material().dispersion.n_d(),
-                    sample_count: follow.samples,
-                    sum: &follow.sum,
-                },
-                &follow.obsolete,
-            )
-        }));
-        match picture {
-            Ok(Some(rgba)) => self.publish(
-                RenderFrame {
-                    rgba,
-                    denoised: true,
-                    ..plain_frame_without_pixels(follow)
-                },
-                force,
-            ),
-            // Cancelled: the epoch is over, there is nothing to publish.
-            Ok(None) => {}
-            Err(_) => tracing::warn!("the denoiser panicked; the plain picture stays"),
-        }
-    }
-
-    /// Shows a merged pass: the plain picture, then the denoised one when it is the last.
-    fn show(&self, follow: &Follow) {
-        self.publish(plain_frame(follow), false);
-        if follow.last && follow.denoise {
-            self.show_denoised(follow, false);
-        }
     }
 
     /// Takes the result of a traced chunk and shows what it completed.
@@ -940,44 +654,6 @@ impl Shared {
     }
 }
 
-/// The status of a GPU step in flight: its step, counts and whole seconds so far.
-fn preparing_status(progress: &diag::PrepareProgress) -> RenderStatus {
-    let elapsed_ms = diag::process_ms().saturating_sub(progress.start_ms);
-    RenderStatus::Preparing {
-        step: progress.step,
-        done: progress.done,
-        total: progress.total,
-        elapsed_s: u32::try_from(elapsed_ms / 1000).unwrap_or(u32::MAX),
-    }
-}
-
-/// The tone-mapped mean of the merged sum.
-fn mean_rgba(sum: &[Vec3], samples: u32) -> Vec<u8> {
-    // One thread: the pool's own threads are what the governor budgets.
-    tonemap_to_rgba_with_threads(sum, 1.0 / samples.max(1) as f32, 1)
-}
-
-/// The plain picture of `follow`.
-fn plain_frame(follow: &Follow) -> RenderFrame {
-    RenderFrame {
-        rgba: mean_rgba(&follow.sum, follow.samples),
-        ..plain_frame_without_pixels(follow)
-    }
-}
-
-/// A frame record of `follow` with no pixels yet.
-const fn plain_frame_without_pixels(follow: &Follow) -> RenderFrame {
-    RenderFrame {
-        epoch: follow.epoch_id,
-        width: follow.width,
-        height: follow.height,
-        rgba: Vec::new(),
-        samples: follow.samples,
-        target: follow.target,
-        denoised: false,
-    }
-}
-
 /// The body of render thread `index`: trace chunks until the pool closes, or until a newer
 /// thread took the index over (`generation` is no longer the index's own).
 pub(super) fn worker_loop(shared: &Shared, index: usize, generation: u64) {
@@ -996,21 +672,34 @@ pub(super) fn worker_loop(shared: &Shared, index: usize, generation: u64) {
             let _permit = shared.policy.acquire(&aborted)?;
             // Only a thread that holds its permit can be stuck in a GPU compile.
             shared.set_worker_gpu(index, generation, on_gpu);
-            shared.backend.trace(
+            Some(shared.backend.trace(
                 &job.backend,
                 &job.scene,
                 range,
                 &job.cancel,
                 &aborted,
                 job.epoch_id,
-            )
+            ))
         }));
         shared.set_worker_gpu(index, generation, false);
         let elapsed = started.elapsed();
         // Merging and showing the chunk can panic too (a tone-map or accumulator bug); it
         // must not end this thread, or the pool would shrink with every such panic.
-        let finished = traced.and_then(|sums| {
-            catch_unwind(AssertUnwindSafe(|| shared.complete(&job, sums, elapsed)))
+        let finished = traced.and_then(|outcome| {
+            catch_unwind(AssertUnwindSafe(|| match outcome {
+                // A refused scene is a failed render with its reason, never an empty chunk.
+                Some(ChunkTrace::Declined(decline)) => {
+                    tracing::error!(%decline, "the scene was refused by the CPU tracer");
+                    shared.fail(job.epoch_id, decline.message());
+                }
+                Some(ChunkTrace::Traced(sums)) => shared.complete(&job, Some(sums), elapsed),
+                // The picture keeps the valid sums.
+                Some(ChunkTrace::Incomplete(sums, report)) => {
+                    shared.note_failed_solves(job.epoch_id, report.solve_count());
+                    shared.complete(&job, Some(sums), elapsed);
+                }
+                Some(ChunkTrace::Aborted) | None => shared.complete(&job, None, elapsed),
+            }))
         });
         if finished.is_err() {
             tracing::error!("a render thread panicked while tracing");
@@ -1018,6 +707,10 @@ pub(super) fn worker_loop(shared: &Shared, index: usize, generation: u64) {
         }
     }
 }
+
+mod frames;
+mod preparation;
+mod remote_reports;
 
 #[cfg(test)]
 mod denoise_cancel_tests;

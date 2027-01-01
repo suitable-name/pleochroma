@@ -10,8 +10,8 @@ use super::{
     RigLighting, SpectralModel, SpectralSetup, StoneIndex, SurfaceClass, SurfaceMap, ViewRecords,
     ViewTraceInput, WhiteFrame, build_spectral, cache,
     compress::{CompressScratch, compress},
-    evaluate, for_each_pixel_jacobian,
-    parallel::{run_indexed, thread_count},
+    evaluate, for_each_pixel_jacobian, for_each_pixel_jacobian_in_view,
+    parallel::{run_indexed, thread_count, thread_count_calls},
     rng::{PixelSequence, Rng},
     tests::{Fixture, bicolour, centre_grid, colour_rig, cube_fixture, mean_channel, ortho_pose},
     trace_rig,
@@ -65,6 +65,7 @@ fn furnace_records(roughness: f32) -> ForwardRecords {
     fixture.trace()
 }
 
+/// A smooth frosted plate in a white furnace conserves energy.
 #[test]
 fn a_frosted_plate_in_a_white_furnace_conserves_energy() {
     // Everything that enters comes out again, either reflected towards the camera or
@@ -137,7 +138,8 @@ fn the_jacobian_matches_finite_differences() {
     let params = [0.10, 0.04, 0.35, -0.05];
 
     let mut rows: Vec<([f64; 3], Vec<f64>)> = Vec::new();
-    for_each_pixel_jacobian(&records, &params, &TiltModel, &mut |pixel| {
+    let never = AtomicBool::new(false);
+    for_each_pixel_jacobian(&records, &params, &TiltModel, &never, &mut |pixel| {
         if rows.len() < 6 {
             rows.push((pixel.rgb, pixel.jacobian.to_vec()));
         }
@@ -151,7 +153,7 @@ fn the_jacobian_matches_finite_differences() {
             let mut p = params;
             p[j] += delta;
             let mut out: Vec<[f64; 3]> = Vec::new();
-            for_each_pixel_jacobian(&records, &p, &TiltModel, &mut |pixel| {
+            for_each_pixel_jacobian(&records, &p, &TiltModel, &never, &mut |pixel| {
                 if out.len() < 6 {
                     out.push(pixel.rgb);
                 }
@@ -183,7 +185,44 @@ fn the_jacobian_matches_finite_differences() {
     for c in 0..3 {
         assert!((f64::from(plain[0].rgb[first_valid][c]) - rgb[c]).abs() < 1e-5);
     }
-    assert!(for_each_pixel_jacobian(&records, &params[..3], &TiltModel, &mut |_| {}).is_err());
+    assert!(
+        for_each_pixel_jacobian(&records, &params[..3], &TiltModel, &never, &mut |_| {}).is_err()
+    );
+}
+
+/// A serial sweep over the pixels reads the cancel flag before every pixel, so a raised
+/// flag ends it with `Cancelled` before any pixel is visited (not after the whole pass), and a
+/// flag raised from inside the visitor stops the sweep at the next pixel.
+#[test]
+fn a_serial_pixel_sweep_stops_at_the_next_pixel_once_cancel_is_raised() {
+    let mut fixture = cube_fixture(DVec3::new(-100.0, 0.0, 0.0), 1.5, 1.0);
+    fixture.zones = Some(bicolour());
+    fixture.options.samples = 8;
+    let records = fixture.trace();
+    let params = [0.10, 0.04, 0.35, -0.05];
+
+    let raised = AtomicBool::new(true);
+    let mut visited = 0_usize;
+    let result = for_each_pixel_jacobian(&records, &params, &TiltModel, &raised, &mut |_| {
+        visited += 1;
+    });
+    assert_eq!(result.err(), Some(super::ForwardError::Cancelled));
+    assert_eq!(visited, 0, "a raised flag visits no pixel");
+
+    let flag = AtomicBool::new(false);
+    let mut visited = 0_usize;
+    let result = for_each_pixel_jacobian(&records, &params, &TiltModel, &flag, &mut |_| {
+        visited += 1;
+        if visited == 3 {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    assert_eq!(result.err(), Some(super::ForwardError::Cancelled));
+    assert_eq!(visited, 3, "the sweep ends at the pixel after the raise");
+
+    let in_view =
+        for_each_pixel_jacobian_in_view(&records, &params, &TiltModel, 0, &raised, &mut |_| {});
+    assert_eq!(in_view.err(), Some(super::ForwardError::Cancelled));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -224,17 +263,16 @@ fn counter_based_numbers_depend_only_on_their_key() {
         assert!(
             (0.0..1.0).contains(&px) && (0.0..1.0).contains(&py) && (0.0..1.0).contains(&lambda)
         );
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "px and py are asserted to be in 0..1 just above, so the cell indices are in 0..4"
-        )]
-        let cell = (px * 4.0) as usize * 4 + (py * 4.0) as usize;
+        // px and py are asserted to be in 0..1 just above, so the cell indices are in 0..4.
+        let cell =
+            pleochroma::cast::f64_to_usize(px * 4.0) * 4 + pleochroma::cast::f64_to_usize(py * 4.0);
         cells[cell] = true;
     }
     assert!(cells.iter().all(|&hit| hit), "64 points reach all 16 cells");
 }
 
+/// The results come back in order for any thread count, and the thread count rule is
+/// applied once per `run_indexed` call (see the next test).
 #[test]
 fn indexed_runs_return_results_in_order_for_any_thread_count() {
     let cancel = AtomicBool::new(false);
@@ -247,6 +285,33 @@ fn indexed_runs_return_results_in_order_for_any_thread_count() {
     let stop = AtomicBool::new(true);
     let none = run_indexed(5, 2, &stop, &|i| i, &mut |_| {});
     assert!(none.iter().all(Option::is_none));
+}
+
+/// The thread count is worked out once per `run_indexed` call, and a rig trace makes one
+/// such call; a second application of the rule on the way (such as clamping the count in
+/// the caller and again inside `run_indexed`) raises the counter above one. This replaces the
+/// idempotence assertion, which the old double application passed too, because the rule gives the
+/// same number when applied to its own result.
+#[test]
+fn the_thread_count_is_applied_once_per_indexed_run() {
+    let cancel = AtomicBool::new(false);
+    let before = thread_count_calls();
+    let _ = run_indexed(9, 4, &cancel, &|i| i, &mut |_| {});
+    assert_eq!(
+        thread_count_calls() - before,
+        1,
+        "one application per run_indexed"
+    );
+
+    let fixture = cube_fixture(DVec3::new(-100.0, 0.0, 0.0), 1.5, 1.0);
+    let before = thread_count_calls();
+    let traced = trace_rig(&fixture.input(), &cancel, &mut |_| {});
+    assert!(traced.is_ok(), "the cube traces");
+    assert_eq!(
+        thread_count_calls() - before,
+        1,
+        "trace_rig applies the thread count once, in its one run_indexed call"
+    );
 }
 
 #[test]
@@ -372,6 +437,53 @@ fn convergence_is_judged_on_the_clear_stone_transmittance() {
         );
     }
     assert!(valid > 0, "the block leaves usable pixels");
+}
+
+/// Without some or all of its helpers a run gives the same list, and it stops asking at the
+/// first refusal.
+#[test]
+fn a_refused_lane_changes_no_result() {
+    use pleochroma::share_out::refuse_helpers;
+    use std::{
+        collections::HashSet,
+        sync::{Mutex, PoisonError, atomic::Ordering},
+        thread::{self, ThreadId},
+    };
+
+    for (after, stop_at_nine) in [
+        (None, false),
+        (Some(1), false),
+        (Some(0), false),
+        (Some(0), true),
+    ] {
+        let cancel = AtomicBool::new(false);
+        let threads: Mutex<HashSet<ThreadId>> = Mutex::new(HashSet::new());
+        let work = |i: usize| {
+            threads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(thread::current().id());
+            if stop_at_nine && i == 9 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            i * i
+        };
+        let refused = after.map(refuse_helpers);
+        let mut reports = Vec::new();
+        let results = run_indexed(50, 4, &cancel, &work, &mut |done| reports.push(done));
+        let row = (after, stop_at_nine);
+        let done = if stop_at_nine { 10 } else { 50 };
+        let expected: Vec<Option<usize>> = (0..50).map(|i| (i < done).then_some(i * i)).collect();
+        assert_eq!(results, expected, "{row:?}");
+        if let Some(refused) = &refused {
+            assert_eq!(refused.refused(), 1, "{row:?}");
+        }
+        if row == (Some(0), false) {
+            let threads = threads.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(*threads, HashSet::from([thread::current().id()]));
+            assert_eq!(reports, (1..=50).collect::<Vec<_>>());
+        }
+    }
 }
 
 mod light;

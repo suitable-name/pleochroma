@@ -20,14 +20,13 @@ use super::{TIERS_MULTI_SELECTED, tiers};
 use crate::{
     EditorSession,
     guide::{
-        EVENTS, Goal, GoalContext, Guide, GuideCategory, StartingState, goal_met, start,
-        static_guides,
+        EVENTS, Goal, GoalContext, Guide, GuideCategory, GuideFacts, StartingState, goal_met,
+        start, static_guides, tier_position,
     },
-    loading::{TierFormFields, parse_tier_form, parse_tier_target},
-    tier_save::{other_tier_names_excluding, tier_save_edit_with_target},
+    tier_save::{TierFormInput, plan_tier_save, prepare_tier_form},
+    view_model::row_format::tier_form_fields,
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::{ConstraintTier, Design, Edit, EditError};
+use pleochroma_cut_core::{Design, Edit, EditError};
 use std::time::Duration;
 
 /// Every tiers tutorial, in the order the browser lists them. A new lesson must be added here
@@ -71,8 +70,8 @@ struct Sim {
 #[derive(Clone, Debug)]
 struct Form {
     angle: String,
-    /// The Meets drop-down: 0 unspecified, 1 named, 2 exact scale, 3 depth (mm), 4 girdle
-    /// thickness (mm), 5 table width (mm).
+    /// The Meets segment bar: 0 Unspecified Vertex, 1 Named Facet(s), 2 Exact Scale Value,
+    /// 3 Cut to Depth (mm), 4 Girdle Thickness, 5 Table Width, 6 Center Point.
     kind: i32,
     text: String,
     name: String,
@@ -88,27 +87,6 @@ impl Form {
             text: text.to_owned(),
             name: name.to_owned(),
             indices: indices.to_owned(),
-        }
-    }
-
-    /// The form as the inspector fills it when a row is picked.
-    fn of(tier: &ConstraintTier) -> Self {
-        let (kind, text) = match &tier.constraint {
-            MeetConstraint::MeetExisting => (0, String::new()),
-            MeetConstraint::MeetNamed(names) => (1, names.join(", ")),
-            MeetConstraint::ScaleReference(value) => (2, value.to_string()),
-        };
-        Self {
-            angle: tier.angle_deg.to_string(),
-            kind,
-            text,
-            name: tier.name.clone(),
-            indices: tier
-                .indices
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
         }
     }
 }
@@ -145,7 +123,9 @@ impl Sim {
             // A lesson about an imported design is played over the Rich Teaching Design;
             // its first move makes the design an imported one.
             StartingState::RequiresOpenDesign => started_session(&StartingState::Template(5)),
-            other => panic!("the tiers tutorials do not start from {other:?}"),
+            StartingState::CurrentDesign => {
+                panic!("the tiers tutorials do not start from CurrentDesign")
+            }
         };
         Self {
             session,
@@ -156,21 +136,19 @@ impl Sim {
 
     /// Whether `goal` holds in the editor as it is now.
     fn met(&self, goal: &Goal) -> bool {
-        let context = GoalContext::new(&self.session.design).events(&self.events);
+        let facts = GuideFacts {
+            multi_selected: Some(self.session.multi_selected.clone()),
+            ..GuideFacts::UNKNOWN
+        };
+        let context = GoalContext::new(&self.session.design)
+            .events(&self.events)
+            .facts(&facts);
         goal_met(goal, &context)
     }
 
     /// The row of the tier called `name`.
     fn row(&self, name: &str) -> usize {
-        self.session
-            .design
-            .tiers
-            .iter()
-            .position(|tier| {
-                tier.names()
-                    .iter()
-                    .any(|known| known.trim().eq_ignore_ascii_case(name))
-            })
+        tier_position(&self.session.design, name)
             .unwrap_or_else(|| panic!("no tier is called {name:?}"))
     }
 
@@ -201,24 +179,30 @@ impl Sim {
     /// The tier form's apply on row `index` (Enter on the desktop), or Add This Tier for `-1`.
     fn save(&mut self, index: i32, form: &Form) {
         let design = &self.session.design;
-        let current = usize::try_from(index)
-            .ok()
-            .and_then(|at| design.tiers.get(at));
-        let tier = parse_tier_form(TierFormFields {
-            angle: &form.angle,
-            constraint_kind: form.kind,
-            constraint_text: &form.text,
-            name: &form.name,
-            indices: &form.indices,
-            gear_teeth_abs: design.meta.gear_teeth_abs(),
-            imported_meet: current.and_then(|found| found.imported_meet.clone()),
-            original_notes: current.and_then(|found| found.original_notes.clone()),
-            other_tier_names: other_tier_names_excluding(design, index),
-        })
-        .unwrap_or_else(|message| panic!("the tier form is refused: {message}"));
-        let target = parse_tier_target(form.kind, &form.text).expect("the target reads");
-        let (_, edit) = tier_save_edit_with_target(design, index, tier, target, None);
-        self.apply(edit);
+        let prepared = prepare_tier_form(
+            design,
+            TierFormInput {
+                index,
+                angle: &form.angle,
+                constraint_kind: form.kind,
+                constraint_text: &form.text,
+                name: &form.name,
+                indices: &form.indices,
+            },
+        )
+        .expect("the tier form reads");
+        let planned = plan_tier_save(
+            design,
+            index,
+            prepared.tier,
+            prepared.relation_text.as_deref(),
+            prepared.target,
+            None,
+        )
+        .expect("the save preserves existing meets");
+        if let Some((_, edit)) = planned {
+            self.apply(edit);
+        }
     }
 
     /// The tier form's Add This Tier.
@@ -229,9 +213,16 @@ impl Sim {
     /// Picks the row called `name`, changes the form, and applies it as Enter does.
     fn edit_tier(&mut self, name: &str, change: impl FnOnce(&mut Form)) {
         let row = self.row(name);
-        let mut form = Form::of(&self.session.design.tiers[row]);
+        let fields = tier_form_fields(&self.session.design, row).expect("the row has a form");
+        let mut form = Form {
+            angle: fields.angle,
+            kind: fields.constraint_kind,
+            text: fields.constraint_text,
+            name: fields.name,
+            indices: fields.indices,
+        };
         change(&mut form);
-        self.save(i32::try_from(row).expect("a small row"), &form);
+        self.save(fields.index, &form);
     }
 
     /// An orbit edit of the tier called `name`, as the facet chips make it.
@@ -271,13 +262,18 @@ fn guide_named(id: &str) -> Guide {
 /// leaves it, for a test that wants to look at the result.
 fn walk(id: &str, moves: Vec<Move>) -> Sim {
     let guide = guide_named(id);
+    walk_from(&guide, Sim::start(&guide.starting_state), moves)
+}
+
+/// Play the same steps on a session with extra data to track through the edits.
+fn walk_from(guide: &Guide, mut sim: Sim, moves: Vec<Move>) -> Sim {
+    let id = &guide.id;
     assert_eq!(guide.problem(), None, "{id} is not fit to run");
     assert_eq!(
         moves.len(),
         guide.steps.len(),
         "{id} needs one move for each of its steps"
     );
-    let mut sim = Sim::start(&guide.starting_state);
     for (number, (step, play)) in guide.steps.iter().zip(moves).enumerate() {
         let at = number + 1;
         sim.events.clear();
@@ -370,4 +366,72 @@ fn a_check_goal_is_judged_by_its_test_and_needs_a_label() {
         test: |_| true,
     };
     assert!(unlabelled.problem().is_some());
+}
+
+/// The tiers lessons use the screen's own words: the Tier tab, the angle of a row, the exact
+/// labels of the form's Meets list, the removal toast, the removal question and the buttons'
+/// captions as the desktop draws them.
+#[test]
+fn the_tiers_lessons_use_the_screen_words() {
+    const STALE: &[&str] = &[
+        "In the Tiers tab,",
+        "ANGLE cell",
+        "up and down buttons",
+        "worked example cuts",
+        "Continue with the lessons on",
+        "Tier relations lesson",
+        "meets the anchor you give",
+        "the field is empty",
+        "Pick Scale (Exact Scale Value)",
+        "one tier each with an exact scale value",
+        "Cut to depth (mm)",
+        "Table width (mm)",
+        "Girdle thickness (mm)",
+        "Remove anyway?",
+        "Removed Table, Undo",
+        "Angle (deg): -",
+        "Tool Angle says",
+    ];
+    let mut stale = Vec::new();
+    for guide in tiers::guides() {
+        for text in [&guide.title, &guide.summary] {
+            for &bad in STALE {
+                if text.contains(bad) {
+                    stale.push(format!("{}: {bad:?} in {text:?}", guide.id));
+                }
+            }
+        }
+        for step in &guide.steps {
+            for text in [
+                &step.title,
+                &step.intro,
+                &step.check,
+                &step.why,
+                &step.waiting,
+            ]
+            .into_iter()
+            .chain(&step.actions)
+            {
+                for &bad in STALE {
+                    if text.contains(bad) {
+                        stale.push(format!(
+                            "{} / {:?}: {bad:?} in {text:?}",
+                            guide.id, step.title
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(stale.is_empty(), "{}", stale.join("\n"));
+}
+
+/// The walk's row lookup follows the same name rule as the goals: any of the tier's names,
+/// ignoring case and surrounding spaces.
+#[test]
+fn the_walk_row_lookup_ignores_case_and_surrounding_spaces() {
+    let sim = Sim::start(&StartingState::Template(5));
+    let row = sim.row("Pavilion Main");
+    assert_eq!(sim.row(" pavilion main "), row);
+    assert_eq!(sim.row("PAVILION MAIN"), row);
 }

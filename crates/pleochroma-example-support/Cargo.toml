@@ -1,0 +1,22 @@
+[package]
+name = "pleochroma-example-support"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+description = "Internal support of the pleochroma examples: the parts that an example and a test of the pleochroma crate both run (catalogue readers, ray sets, exit rules)."
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+publish = false
+
+[dependencies]
+glam = { workspace = true }
+# Only the two catalogue readers use it, as the examples that read the design catalogue did.
+rusqlite = { workspace = true }
+# `simd_bench_rays` traces rays through the library. A dev-dependency cycle like
+# `pleochroma-vault`'s: this crate is a dev-dependency of `pleochroma` only.
+pleochroma = { workspace = true }
+
+[lints]
+workspace = true

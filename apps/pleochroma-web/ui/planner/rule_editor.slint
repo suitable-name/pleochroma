@@ -1,0 +1,163 @@
+import { Theme } from "../components/theme.slint";
+import { RoughPlanModel } from "../models/rough_plan_model.slint";
+import { KitCombo, KitSegment, KitSegmentBar } from "@pleochroma-kit/components/kit/kit.slint";
+import { PlanField } from "parts.slint";
+
+// The rule stones are oriented to the crystal axis by: Material Default (or Follow Plan for a
+// design), Ignore the Axis, or a rule of your own (a kind, how far a stone may be off, and
+// whether the rule is Preferred, with a weight, or Required). The plan's rule and the rule of one
+// design use this editor with different fields of `RoughPlanModel`; every edit goes to Rust with
+// `rule_edit(entry, field, text)` and is one undo step. Rust pushes the values back, so the
+// fields always show the rule that applies.
+export component RuleEditor inherits VerticalLayout {
+    // -1 for the plan's rule, else the entry id of the design.
+    in property <int> entry: -1;
+    // What the ids of the refused fields start with: "plan" or "design".
+    in property <string> id_prefix;
+    // The label of the first choice: "Material Default" for the plan, "Follow Plan" for a design.
+    in property <string> follow_text: "Material Default";
+    in property <string> follow_hint: "Use the rule the material starts with.";
+    in property <int> choice: 0;
+    in-out property <int> kind: 0;
+    in property <int> hold: 0;
+    in-out property <string> tolerance;
+    in-out property <string> weight;
+    in-out property <string> tilt;
+    in-out property <string> azimuth;
+    in-out property <string> reason;
+    in property <[string]> kind_names;
+    in property <bool> editable: true;
+
+    spacing: 8px;
+
+    KitSegmentBar {
+        HorizontalLayout {
+            padding: 1px;
+            spacing: 2px;
+            alignment: start;
+            KitSegment {
+                text: root.entry < 0 ? "Default" : "Follow Plan";
+                accessible-label: root.follow_text;
+                hint: root.follow_hint;
+                on: root.choice == 0;
+                enabled: root.editable;
+                picked => { RoughPlanModel.rule_edit(root.entry, 0, "0"); }
+            }
+            KitSegment {
+                text: "Ignore the Axis";
+                hint: "Do not orient stones to the crystal axis here. The planner cuts for the most weight.";
+                on: root.choice == 1;
+                enabled: root.editable;
+                picked => { RoughPlanModel.rule_edit(root.entry, 0, "1"); }
+            }
+            KitSegment {
+                text: "Set";
+                hint: "Choose the rule yourself: how the stone sits to the axis, how far it may be off, and how hard the rule holds.";
+                on: root.choice == 2;
+                enabled: root.editable;
+                picked => { RoughPlanModel.rule_edit(root.entry, 0, "2"); }
+            }
+        }
+    }
+
+    if root.choice == 2: VerticalLayout {
+        spacing: 8px;
+
+        VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "Rule";
+                font-size: 11px;
+                color: Theme.text-secondary;
+            }
+            KitCombo {
+                model: root.kind_names;
+                current_index <=> root.kind;
+                enabled: root.editable;
+                label: "Kind of Orientation Rule";
+                hint: "How the stone sits to the crystal axis: the axis across the table, in the table plane, at a custom angle, or the way that shows one of the material's colors face-up.";
+                selected(i) => { RoughPlanModel.rule_edit(root.entry, 1, "" + root.kind); }
+            }
+        }
+
+        KitSegmentBar {
+            HorizontalLayout {
+                padding: 1px;
+                spacing: 2px;
+                alignment: start;
+                KitSegment {
+                    text: "Preferred";
+                    hint: "A stone off the rule still counts, but its value drops for every degree beyond the tolerance. The planner trades weight for orientation.";
+                    on: root.hold == 0;
+                    enabled: root.editable;
+                    picked => { RoughPlanModel.rule_edit(root.entry, 2, "0"); }
+                }
+                KitSegment {
+                    text: "Required";
+                    hint: "No stone may be off the rule by more than the tolerance.";
+                    on: root.hold == 1;
+                    enabled: root.editable;
+                    picked => { RoughPlanModel.rule_edit(root.entry, 2, "1"); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            PlanField {
+                field: root.id_prefix + "-tolerance";
+                label: "Tolerance";
+                alabel: "Tolerance (deg)";
+                unit: "\u{00B0}";
+                hint: "How many degrees a stone may be off the rule before it counts as off.";
+                editable: root.editable;
+                value <=> root.tolerance;
+                committed => { RoughPlanModel.rule_edit(root.entry, 3, root.tolerance); }
+            }
+            if root.hold == 0: PlanField {
+                field: root.id_prefix + "-weight";
+                label: "Weight";
+                alabel: "Weight (% per deg)";
+                unit: "% / \u{00B0}";
+                hint: "How much of a stone's value is lost for each degree beyond the tolerance, in percent.";
+                editable: root.editable;
+                value <=> root.weight;
+                committed => { RoughPlanModel.rule_edit(root.entry, 4, root.weight); }
+            }
+        }
+
+        if root.kind == 2: HorizontalLayout {
+            spacing: 6px;
+            PlanField {
+                field: root.id_prefix + "-tilt";
+                label: "Tilt";
+                alabel: "Tilt (deg)";
+                unit: "\u{00B0}";
+                hint: "The angle between the crystal axis and the table normal that the rule asks for, 0 to 90 degrees.";
+                editable: root.editable;
+                value <=> root.tilt;
+                committed => { RoughPlanModel.rule_edit(root.entry, 5, root.tilt); }
+            }
+            PlanField {
+                field: root.id_prefix + "-turn";
+                label: "Turn";
+                alabel: "Turn (deg)";
+                unit: "\u{00B0}";
+                hint: "The direction of the axis around the table normal, 0 to 360 degrees. Leave it empty when the direction does not matter.";
+                placeholder: "any";
+                editable: root.editable;
+                value <=> root.azimuth;
+                committed => { RoughPlanModel.rule_edit(root.entry, 6, root.azimuth); }
+            }
+        }
+    }
+
+    PlanField {
+        label: "Reason";
+        hint: "Why this differs from the default. It is saved with the plan and printed on the cutting sheet.";
+        placeholder: "e.g. cut for color";
+        editable: root.editable;
+        value <=> root.reason;
+        committed => { RoughPlanModel.rule_edit(root.entry, 7, root.reason); }
+    }
+}

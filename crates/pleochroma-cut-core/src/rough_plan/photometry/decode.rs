@@ -9,7 +9,7 @@
 //! - 32-bit float sources are linear light by definition and are taken as they are.
 //! - A profile of an 8-bit or 16-bit source that does not name itself sRGB is recorded in
 //!   [`LinearImage::non_srgb_profile`]: the values are still decoded with the sRGB curve.
-//! - Nothing is clamped, white-balanced or colour-converted.
+//! - Nothing is clamped, white-balanced or color-converted.
 
 use std::path::Path;
 
@@ -20,7 +20,9 @@ use super::raw::decode_raw_file;
 use super::{
     codes::{from_rgb16, from_srgb8, icc_is_linear, icc_names_srgb},
     exif::parse_image_exif,
-    linear::{CaptureMeta, LinearImage, PhotometryError, SourceKind},
+    linear::{
+        CaptureMeta, LinearImage, MAX_PHOTO_PIXELS, PhotometryError, SourceKind, check_photo_size,
+    },
 };
 
 /// Decodes a photo file, choosing the decoder from its extension.
@@ -41,34 +43,60 @@ pub fn decode_file(path: &Path) -> Result<LinearImage, PhotometryError> {
         "jpg" | "jpeg" | "png" | "tif" | "tiff" => decode_standard_file(path),
         #[cfg(not(target_arch = "wasm32"))]
         _ => decode_raw_file(path)
-            .or_else(|raw_error| decode_standard_file(path).map_err(|_| raw_error)),
+            .or_else(|raw_error| after_raw(raw_error, || decode_standard_file(path))),
         #[cfg(target_arch = "wasm32")]
         _ => decode_standard_file(path),
     }
+}
+
+/// What a file gives after the RAW decoder refused it with `raw_error`: the picture of
+/// `standard`, or else the RAW error. A photo that is too large stays refused, because such a
+/// file may also hold a small preview picture that would be read in its place.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn after_raw(
+    raw_error: PhotometryError,
+    standard: impl FnOnce() -> Result<LinearImage, PhotometryError>,
+) -> Result<LinearImage, PhotometryError> {
+    if matches!(raw_error, PhotometryError::TooLarge { .. }) {
+        return Err(raw_error);
+    }
+    standard().map_err(|_| raw_error)
 }
 
 /// Decodes a JPEG, PNG or TIFF file.
 ///
 /// # Errors
 ///
-/// [`PhotometryError::Io`] or [`PhotometryError::Decode`].
+/// [`PhotometryError::Io`], [`PhotometryError::Decode`] or [`PhotometryError::TooLarge`].
 pub fn decode_standard_file(path: &Path) -> Result<LinearImage, PhotometryError> {
     let bytes = std::fs::read(path).map_err(|e| PhotometryError::Io(e.to_string()))?;
     decode_standard_bytes(&bytes)
+}
+
+/// The limits of the `image` decoders: enough for a photo of [`MAX_PHOTO_PIXELS`] pixels in four
+/// 32-bit channels, with room for the decoder's own buffers.
+pub(super) fn photo_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_PHOTO_PIXELS as u64 * 16 + 256 * 1024 * 1024);
+    limits
 }
 
 /// Decodes the bytes of a JPEG, PNG or TIFF file.
 ///
 /// # Errors
 ///
-/// [`PhotometryError::Decode`].
+/// [`PhotometryError::Decode`], or [`PhotometryError::TooLarge`] for a photo of more than
+/// [`MAX_PHOTO_PIXELS`] pixels.
 pub fn decode_standard_bytes(bytes: &[u8]) -> Result<LinearImage, PhotometryError> {
-    let reader = ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| PhotometryError::Io(e.to_string()))?;
+    reader.limits(photo_limits());
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotometryError::Decode(e.to_string()))?;
+    let (width, height) = decoder.dimensions();
+    check_photo_size(width as usize, height as usize)?;
     let icc = decoder.icc_profile().ok().flatten();
     let picture =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotometryError::Decode(e.to_string()))?;

@@ -20,24 +20,28 @@
 //! a stone whose Crystal Axis is set; its lines are part of the header, so the text sheet prints
 //! them, and the HTML sheet draws them with a small top and side diagram.
 //!
-//! [`diff_tiers`] is a positional before/after tier comparison (e.g. a saved snapshot against a
-//! design's current state) for a "compare two designs" view.
+//! [`diff_concave_tiers`] is a positional before/after comparison of the concave tiers, and
+//! [`same_position_set`] the position-set test the compare views share. The flat-tier
+//! comparison of the "compare two designs" view is `pleochroma_editor::snapshot::compare_rows`.
 
 mod build;
 mod diff;
 mod orientation;
+mod prepared;
 mod sheet;
 
 #[cfg(test)]
 mod tests;
 
-pub use diff::{ConcaveTierDelta, TierDelta, diff_concave_tiers, diff_tiers};
+pub use diff::{ConcaveTierDelta, diff_concave_tiers, same_position_set};
 pub use orientation::{
     OPTIC_AXIS_WAVELENGTH_NM, SheetOrientation, SheetRuleCheck, biaxial_axes_text,
     optic_axis_angle_deg, optic_axis_angle_from_indices,
 };
+pub use prepared::{PreparedDrawing, PreparedSheet};
 pub(crate) use sheet::format_index;
 pub use sheet::{
     ConcaveRowInfo, CutSheetRow, CuttingSheet, SHEET_NAME_WIDTH, format_sheet_index,
     format_sheet_index_on_gear, format_sheet_indices, format_sheet_indices_on_gear,
+    with_typed_note,
 };

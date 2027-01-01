@@ -4,7 +4,7 @@
 use glam::DVec3;
 
 use super::{
-    HullError, MeshError, RoughBase, RoughMesh, RoughModel,
+    HullError, InclusionSet, MeshError, RoughBase, RoughCut, RoughMesh, RoughModel,
     hull::{
         add_inclusion_mesh, add_inclusion_points, import_hull, import_mesh_with_inclusions,
         inclusion_list, remove_inclusion, source_frame,
@@ -146,6 +146,8 @@ fn the_margin_pads_the_inclusion_and_is_refused_when_it_does_not_fit() {
     );
 }
 
+/// An inclusion that wraps an existing one is refused as an overlap, and the rough
+/// stays usable and reads back.
 #[test]
 fn an_inclusion_that_wraps_an_existing_one_is_refused_and_the_rough_stays_usable() {
     let one = add(&cube_rough(), 8.0, 12.0, 0.0).expect("the first fits");
@@ -185,6 +187,7 @@ fn an_inclusion_that_wraps_an_existing_one_is_refused_and_the_rough_stays_usable
     assert!(!one_mesh.contains_point(DVec3::splat(10.0)));
 }
 
+/// The combined build refuses a margin that is negative or not a number.
 #[test]
 fn a_margin_that_is_negative_or_not_a_number_is_refused() {
     let base = cube_rough();
@@ -401,4 +404,101 @@ fn a_files_coordinates_map_into_the_rough_frame_and_scale_with_it() {
         import_mesh_with_inclusions(&verts, &tris, &[cube(8.0, 12.0)], None).expect("reads back");
     let frame = source_frame(id_of(&plain)).expect("registered");
     assert!((frame.apply(DVec3::splat(5.0)) - DVec3::splat(5.0)).length() < 1e-9);
+}
+
+/// The volume of the material and the volume of its inclusion are bit for bit the same
+/// whatever order the cuts are listed in. The test bites: the clipping itself, handed the same
+/// planes in different orders, ends in different bits for at least one order.
+#[test]
+fn the_inclusion_volume_of_a_mesh_rough_does_not_depend_on_the_order_of_its_cuts() {
+    let with = add(&cube_rough(), 8.0, 12.0, 0.0).expect("the inclusion fits");
+    // Four slanted cuts, each a little past or short of the centre of the cube, so every one
+    // of them clips the inclusion or the material around it.
+    let cuts: Vec<RoughCut> = [
+        ([1.0, 0.8, 0.3], 15.47),
+        ([-0.7, 1.0, 0.5], 16.98),
+        ([0.4, -1.0, 0.9], 15.59),
+        ([0.9, 0.6, -1.0], 16.77),
+    ]
+    .into_iter()
+    .map(|(normal, depth_mm)| RoughCut::Face { normal, depth_mm })
+    .collect();
+    let rough =
+        |order: [usize; 4]| RoughModel::new(with, order.iter().map(|&i| cuts[i].clone()).collect());
+    let reference = rough([0, 1, 2, 3]);
+    let first = reference.measure().expect("measures");
+    assert!(
+        first.inclusion_mm3 > 0.0 && first.inclusion_mm3 < 64.0,
+        "the cuts clip the inclusion: {first:?}"
+    );
+    let mesh = reference.mesh().expect("an inclusion makes a mesh rough");
+    let raw = |model: &RoughModel| {
+        let planes = model.cut_planes().expect("planes");
+        (
+            mesh.volume_within(&planes).to_bits(),
+            mesh.inclusion_volume_within(&planes).to_bits(),
+        )
+    };
+    let raw_first = raw(&reference);
+    let mut raw_differs = false;
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    if a == b || a == c || a == d || b == c || b == d || c == d {
+                        continue;
+                    }
+                    let other = rough([a, b, c, d]);
+                    let measure = other.measure().expect("measures");
+                    let order = [a, b, c, d];
+                    assert_eq!(
+                        first.volume_mm3.to_bits(),
+                        measure.volume_mm3.to_bits(),
+                        "volume, {order:?}"
+                    );
+                    assert_eq!(
+                        first.inclusion_mm3.to_bits(),
+                        measure.inclusion_mm3.to_bits(),
+                        "inclusion, {order:?}"
+                    );
+                    raw_differs |= raw(&other) != raw_first;
+                }
+            }
+        }
+    }
+    assert!(
+        raw_differs,
+        "the unsorted clipping gives the same bits in every order: the test would not bite"
+    );
+}
+
+/// An inclusion set that cannot be scaled is refused as a set, and a model holding it
+/// is refused as a whole, though its base would scale.
+#[test]
+fn an_inclusion_set_that_cannot_be_scaled_refuses_the_whole_model() {
+    let (points, tris) = cube(8.0, 12.0);
+    let shell = RoughMesh::new(&points, &tris).expect("a cube shell");
+    let set = InclusionSet::from_meshes(vec![shell]).expect("one inclusion");
+    assert!(set.try_scaled(1.5).is_some());
+    for factor in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
+        assert_eq!(set.try_scaled(factor), None, "factor {factor}");
+    }
+    assert_eq!(
+        InclusionSet::EMPTY.try_scaled(2.0),
+        Some(InclusionSet::EMPTY)
+    );
+
+    let block = RoughBase::Block {
+        x_mm: 20.0,
+        y_mm: 20.0,
+        z_mm: 20.0,
+    };
+    let mut rough = model(block);
+    rough.inclusions = set;
+    assert!(rough.try_scaled(1.5).is_some());
+    // The block scales by this factor; the shell's volume underflows to nothing and cannot.
+    let tiny = 1e-200;
+    assert!(block.try_scaled(tiny).is_some());
+    assert!(rough.inclusions.try_scaled(tiny).is_none());
+    assert_eq!(rough.try_scaled(tiny), None);
 }

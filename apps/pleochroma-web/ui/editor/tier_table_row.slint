@@ -1,8 +1,11 @@
 import { Theme } from "../components/theme.slint";
 import { GuideModel } from "../models/guide_model.slint";
+import { AppModel } from "../models/app_model.slint";
 import { TableStyle } from "tier_table_style.slint";
 import { TierRowData, TierTableModel } from "tier_table_model.slint";
 import { TierAngleCell } from "tier_table_angle_cell.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // The column widths, shared by the header and every row so they can never drift apart.
 // NAME and INDICES stretch (with a minimum); everything else is fixed. The row's natural
@@ -16,7 +19,7 @@ export global Columns {
     out property <length> angle-width: 96px;
     out property <length> name-min: 64px;
     out property <length> indices-min: 64px;
-    out property <length> meets-width: 66px;
+    out property <length> meets-width: 76px;
     out property <length> mast-width: 48px;
     out property <length> solve-width: 84px;
     out property <length> margin-width: 48px;
@@ -47,9 +50,20 @@ component CellButton inherits Rectangle {
     in property <length> font-size: 10px;
     in property <bool> enabled: true;
     callback clicked();
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-description: press.said;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
     opacity: root.enabled ? 1.0 : 0.4;
-    background: touch.has-hover && root.enabled ? Theme.primary-glow : Theme.bg-card-hover;
+    background: press.has_hover ? Theme.primary-glow : Theme.bg-card-hover;
     border-radius: 3px;
+    border-width: press.held ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
     Text {
         text: root.text;
         font-size: root.font-size;
@@ -59,18 +73,24 @@ component CellButton inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
     }
-    touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        clicked => { root.clicked(); }
+        hint: root.hint;
+        reason: GuideModel.locked-hint;
+        pressed => {
+            // An edit builds the row anew, without this button; the window keeps its keys.
+            if press.held { AppModel.restore-focus-pulse += 1; }
+            root.clicked();
+        }
     }
-    if root.hint != "" || !root.enabled: Tooltip { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); }
 }
 
 // One row of the tier table: the multi-select check or row number, the warning badge, the
 // code (a click flips a 0-degree facet's side), the inline-editable angle, name, indices,
 // the constraint, the solved mast, the solve strategy, the critical-angle margin, the orbit
 // badge and the Adopt / Pin / Detach / Add Anchor chips with the move, duplicate and
-// delete buttons.
+// delete buttons. The Simple interface (`GuideModel.shows-advanced()`) hides the Adopt,
+// Pin and Detach / Reattach chips and the orbit cell's Complete Orbit click.
 //
 // Problem tints: ruby for a tier the solver could not place (no anchor yet / blocked /
 // a failed strategy), amber for a tier with a manufacturability warning. Both sit under
@@ -89,7 +109,7 @@ export component TierTableRow inherits Rectangle {
     // A concave row's move / duplicate / delete follow the concave-tier group.
     property <bool> unlocked: root.item.is-concave ? GuideModel.allows-concave-tier() : GuideModel.allows-tier-table();
     property <bool> selected: root.item.index == TierTableModel.selected-index;
-    property <bool> problem: root.item.needs-anchor || root.item.strategy == "blocked" || root.item.strategy == "no anchor yet" || root.item.strategy == "FAILED (untrusted)";
+    property <bool> problem: root.item.problem;
     property <bool> visible-in-filter: TierTableModel.filter-text == ""
         || TierTableModel.matches-filter(
             root.item.name + " " + root.item.code + " " + root.item.indices + " " + root.item.block + " " + root.item.strategy + " " + root.item.constraint-text + " " + root.item.tool-line,
@@ -109,6 +129,18 @@ export component TierTableRow inherits Rectangle {
     // focus; amber marks a multi-select member so it is never confused with the cursor.
     border-width: (root.selected && root.table-focused) ? 1.5px : (root.item.multi-selected ? 1px : 0px);
     border-color: (root.selected && root.table-focused) ? Theme.accent-cyan : Theme.accent-amber;
+    // One row of the table for a screen reader, worded as the desktop's table words it.
+    accessible-role: AccessibleRole.list-item;
+    accessible-label: "Tier " + (root.item.index + 1) + ", " + (root.item.name == "" ? "unnamed" : root.item.name)
+        + ", angle " + root.item.angle-deg + ", " + root.item.block
+        + (root.item.is-concave ? ", concave" : "")
+        + (root.item.multi-selected ? ", in the selection" : "");
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => {
+        root.request-focus-return();
+        TierTableModel.select-tier(root.item.index);
+    }
 
     // The modifiers of the LAST press, so `clicked` (which carries none) can tell a plain
     // click from a Ctrl or Shift click.
@@ -173,14 +205,14 @@ export component TierTableRow inherits Rectangle {
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
-            if root.item.warning-text != "": Tooltip { text: @markdown("\{root.item.warning-text}"); }
+            if root.item.warning-text != "": Tooltip { TooltipText { text: @markdown("\{root.item.warning-text}"); } }
         }
 
         // The tier's code in cutting order (P1, G1, C1, T, Culet; a concave tier's P4, ...),
         // the label the cutting sheet prints; a row with no code shows its block's one
         // letter. At exactly 0 degrees the side cannot be seen from the angle, so a click
         // flips it; never for a concave row.
-        Rectangle {
+        code-cell := Rectangle {
             property <bool> zero-angle: !root.item.is-concave && (root.item.angle-deg == "0.00" || root.item.angle-deg == "-0.00");
             property <string> code-text: root.item.code != "" ? root.item.code
                 : (root.item.block == "Crown" ? "C" : (root.item.block == "Pavilion" ? "P" : "G"));
@@ -204,7 +236,7 @@ export component TierTableRow inherits Rectangle {
                 enabled: parent.zero-angle && root.unlocked;
                 clicked => { TierTableModel.flip-block(root.item.index, root.item.block == "Pavilion"); }
             }
-            Tooltip { text: (root.unlocked || !parent.zero-angle) ? @markdown("\{parent.flip-hint} The code is the tier's label on the cutting sheet: P is pavilion, G is girdle, C is crown and T is the table, numbered in cutting order.") : @markdown("\{GuideModel.locked-hint}"); }
+            Tooltip { TooltipText { text: (root.unlocked || !code-cell.zero-angle) ? @markdown("\{code-cell.flip-hint} The code is the tier's label on the cutting sheet: P is pavilion, G is girdle, C is crown and T is the table, numbered in cutting order.") : @markdown("\{GuideModel.locked-hint}"); } }
         }
 
         angle-cell := TierAngleCell {
@@ -213,6 +245,7 @@ export component TierTableRow inherits Rectangle {
             full-value: root.item.angle-full;
             proposed: root.item.proposed-angle;
             index: root.item.index;
+            identity: root.item.identity;
             focus-target: root.inline-edit-target;
             focus-pulse: root.inline-edit-pulse;
             // A concave tier's angle is edited in the concave form, not inline.
@@ -223,7 +256,7 @@ export component TierTableRow inherits Rectangle {
                 root.request-focus-return();
                 TierTableModel.select-tier(root.item.index);
             }
-            commit(text) => { TierTableModel.commit-angle(root.item.index, text); }
+            commit(text) => { return TierTableModel.commit-angle(root.item.index, text); }
             nudge(idx, delta) => { TierTableModel.nudge(idx, delta); }
             closed => { root.request-focus-return(); }
         }
@@ -249,7 +282,7 @@ export component TierTableRow inherits Rectangle {
                     overflow: elide;
                 }
             }
-            if root.item.is-concave && root.item.tool-line != "": Tooltip { text: @markdown("\{root.item.tool-line}"); }
+            if root.item.is-concave && root.item.tool-line != "": Tooltip { TooltipText { text: @markdown("\{root.item.tool-line}"); } }
         }
         Text {
             horizontal-stretch: 1;
@@ -282,7 +315,7 @@ export component TierTableRow inherits Rectangle {
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
-                Tooltip { text: @markdown("\{root.item.tool-line}"); }
+                Tooltip { TooltipText { text: @markdown("\{root.item.tool-line}"); } }
             }
             if !root.item.is-concave: Text {
                 text: root.item.constraint-kind == 2 ? ("\u{1F4CC} " + root.item.constraint-text)
@@ -292,20 +325,25 @@ export component TierTableRow inherits Rectangle {
                     : root.item.constraint-kind == 5 ? ("\u{2192} table " + root.item.constraint-text + (root.item.constraint-share ? "%" : " mm"))
                     : root.item.constraint-kind == 6 ? "\u{2192} center point"
                     : "meet";
+                // The width of the cell: without it the text keeps its own width and runs into
+                // the indices instead of ending in an ellipsis.
+                width: parent.width;
                 font-size: 10px;
                 color: Theme.text-muted;
                 overflow: elide;
+                horizontal-alignment: center;
                 vertical-alignment: center;
             }
-            if root.item.meet-partners-text != "": Tooltip { text: @markdown("\{root.item.meet-partners-text}"); }
+            if root.item.meet-partners-text != "": Tooltip { TooltipText { text: @markdown("\{root.item.meet-partners-text}"); } }
         }
 
         // The solved mast in model units; the tooltip has millimetres.
         Rectangle {
             width: Columns.mast-width;
             height: 100%;
-            if root.item.mast-mm != "": Tooltip { text: @markdown("\{root.item.mast-mm}"); }
+            if root.item.mast-mm != "": Tooltip { TooltipText { text: @markdown("\{root.item.mast-mm}"); } }
             Text {
+                width: parent.width;
                 text: root.item.mast;
                 font-size: 11px;
                 color: root.item.strategy-is-uncertain ? Theme.text-muted : Theme.text-secondary;
@@ -315,12 +353,13 @@ export component TierTableRow inherits Rectangle {
         }
 
         // The solve strategy; amber when the mast is an estimate, stale or missing, ruby
-        // when the solver could not place the tier. The solver's detail is the tooltip.
+        // when the solver could not place the tier. The row's state sentence is the tooltip.
         Rectangle {
             width: Columns.solve-width;
             height: 100%;
-            if root.item.strategy-detail != "": Tooltip { text: @markdown("\{root.item.strategy-detail}"); }
+            Tooltip { TooltipText { text: @markdown("\{root.item.state-text}"); } }
             Text {
+                width: parent.width;
                 text: root.item.strategy;
                 font-size: 10px;
                 font-weight: root.item.strategy-is-uncertain ? 700 : 400;
@@ -344,11 +383,14 @@ export component TierTableRow inherits Rectangle {
             vertical-alignment: center;
         }
 
-        // The orbit shape; clickable ("Complete orbit") while amber and not detached.
+        // The orbit shape; clickable ("Complete Orbit") while amber and not detached, in the
+        // Advanced interface only (`GuideModel.shows-advanced()`), like the desktop's row menu.
         Rectangle {
             width: Columns.orbit-width;
             height: 100%;
             Text {
+                width: parent.width;
+                horizontal-alignment: center;
                 text: root.item.orbit-status == "" ? "" : (root.item.is-detached ? root.item.orbit-status + " *" : root.item.orbit-status);
                 font-size: 10px;
                 font-weight: (root.item.orbit-incomplete && !root.item.is-detached) ? 700 : 400;
@@ -357,19 +399,17 @@ export component TierTableRow inherits Rectangle {
                 overflow: elide;
                 vertical-alignment: center;
             }
-            if root.item.orbit-incomplete && !root.item.is-detached && !root.item.is-concave: TouchArea {
+            if GuideModel.shows-advanced() && root.item.orbit-incomplete && !root.item.is-detached && !root.item.is-concave: TouchArea {
                 enabled: root.unlocked;
                 clicked => { TierTableModel.complete-orbit(root.item.index); }
             }
-            if root.item.orbit-incomplete && !root.item.is-detached && !root.item.is-concave: Tooltip {
-                text: root.unlocked ? @markdown("Click to complete this tier's orbit (adds the missing symmetric facets).") : @markdown("\{GuideModel.locked-hint}");
-            }
+            if GuideModel.shows-advanced() && root.item.orbit-incomplete && !root.item.is-detached && !root.item.is-concave: Tooltip { TooltipText { text: root.unlocked ? @markdown("Complete Orbit: click to add this tier's missing symmetric facets.") : @markdown("\{GuideModel.locked-hint}"); } }
         }
 
         // Adopt: switch this pinned tier to the meet the file actually stated.
         Rectangle {
             width: Columns.adopt-width;
-            if root.item.imported-meet-text != "": CellButton {
+            if GuideModel.shows-advanced() && root.item.imported-meet-text != "": CellButton {
                 text: "Adopt";
                 enabled: root.unlocked;
                 hint: "File says this tier " + root.item.imported-meet-text + ". Click Adopt to switch to it so the solver and Optimize can move this facet. A message then says how far the meet lands from the pinned depth.";
@@ -382,10 +422,10 @@ export component TierTableRow inherits Rectangle {
         // estimate or stale (pinning it would freeze the wrong number).
         Rectangle {
             width: Columns.pin-width;
-            if !root.item.is-concave && root.item.constraint-kind != 2 && root.item.constraint-kind < 3 && root.item.constraint-kind != 6 && !root.item.strategy-is-uncertain: CellButton {
+            if GuideModel.shows-advanced() && !root.item.is-concave && root.item.constraint-kind != 2 && root.item.constraint-kind < 3 && root.item.constraint-kind != 6 && !root.item.strategy-is-uncertain: CellButton {
                 text: "Pin";
                 enabled: root.unlocked;
-                hint: "Pin this tier's current solved mast (" + root.item.mast-full + ") as an exact scale-reference anchor.";
+                hint: "Pin this tier's current solved mast (" + root.item.mast-full + ") as an anchor at an exact scale value.";
                 clicked => { TierTableModel.pin(root.item.index); }
             }
         }
@@ -393,7 +433,7 @@ export component TierTableRow inherits Rectangle {
         // Detach / Reattach the tier's facets from its orbit.
         Rectangle {
             width: Columns.detach-width;
-            if root.item.orbit-status != "" && !root.item.is-concave: CellButton {
+            if GuideModel.shows-advanced() && root.item.orbit-status != "" && !root.item.is-concave: CellButton {
                 text: root.item.is-detached ? "Reattach" : "Detach";
                 accent: root.item.is-detached ? Theme.accent-cyan : Theme.text-secondary;
                 font-size: 9px;
@@ -433,7 +473,7 @@ export component TierTableRow inherits Rectangle {
                     TouchArea { enabled: root.unlocked; clicked => { TierTableModel.move-tier(root.item.index, 1); } }
                 }
             }
-            Tooltip { text: root.unlocked ? (root.item.is-concave ? @markdown("Move this concave tier up/down among the concave tiers (Alt+Up / Alt+Down).") : @markdown("Move this tier up/down in cutting order (Alt+Up / Alt+Down).")) : @markdown("\{GuideModel.locked-hint}"); }
+            Tooltip { TooltipText { text: root.unlocked ? (root.item.is-concave ? @markdown("Move this concave tier up/down among the concave tiers (Alt+Up / Alt+Down).") : @markdown("Move this tier up/down in cutting order (Alt+Up / Alt+Down).")) : @markdown("\{GuideModel.locked-hint}"); } }
         }
 
         Rectangle {
@@ -442,7 +482,7 @@ export component TierTableRow inherits Rectangle {
             opacity: root.unlocked ? 1.0 : 0.4;
             Text { text: "+"; font-size: 14px; font-weight: 700; color: Theme.accent-cyan; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { enabled: root.unlocked; clicked => { TierTableModel.duplicate-tier(root.item.index); } }
-            Tooltip { text: root.unlocked ? @markdown("Duplicate this tier, inserted right after it (Ctrl+D).") : @markdown("\{GuideModel.locked-hint}"); }
+            Tooltip { TooltipText { text: root.unlocked ? @markdown("Duplicate this tier, inserted right after it (Ctrl+D).") : @markdown("\{GuideModel.locked-hint}"); } }
         }
         Rectangle {
             width: Columns.remove-width;
@@ -450,7 +490,7 @@ export component TierTableRow inherits Rectangle {
             opacity: root.unlocked ? 1.0 : 0.4;
             Text { text: "\u{00D7}"; font-size: 14px; color: TableStyle.ruby; horizontal-alignment: center; vertical-alignment: center; }
             TouchArea { enabled: root.unlocked; clicked => { TierTableModel.remove-tier(root.item.index); } }
-            Tooltip { text: root.unlocked ? @markdown("Remove this tier (Delete).") : @markdown("\{GuideModel.locked-hint}"); }
+            Tooltip { TooltipText { text: root.unlocked ? @markdown("Remove this tier (Delete).") : @markdown("\{GuideModel.locked-hint}"); } }
         }
     }
 }

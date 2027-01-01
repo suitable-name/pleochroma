@@ -42,13 +42,13 @@ use crate::{
     editor::{edit::Dirty, guide::raise, inspector::finish},
     workers,
 };
-use pleochroma_cut_core::Design;
+use pleochroma_cut_core::{Design, TierId};
 use pleochroma_editor::{
     deep_solve::availability,
     guide::solving_events::{DEEP_SOLVE_FINISHED, DEEP_SOLVE_STARTED},
 };
 use pleochroma_web_core::{
-    deep_summary::{PinCheck, Summary, failure_status, pin_check, summarize},
+    deep_summary::{PinCheck, Summary, failure_status, pin_check, restamped_generation, summarize},
     solve::{
         DeepSolveParams, DeepSolveResultData, PrintedTargetsData, SolveRequest, SolveResponse,
         design_to_toml,
@@ -66,8 +66,8 @@ struct Shown {
     /// The design generation the result describes: the one the run started at, moved
     /// forward by each of this result's own pins so the other rows stay pinnable.
     generation: u64,
-    /// `(tier index, verified mast)` for every row.
-    masts: Vec<(usize, f64)>,
+    /// `(tier index, tier id in the solved design, verified mast)` for every row.
+    masts: Vec<(usize, TierId, f64)>,
 }
 
 #[derive(Default)]
@@ -82,12 +82,6 @@ thread_local! {
     static POLL: Timer = Timer::default();
 }
 
-/// The generation a shown result carries after a finish-only edit moved the design from `before`
-/// to `now`: `now` when the result was current at `before`, else unchanged (it was already stale).
-const fn restamped(shown: u64, before: u64, now: u64) -> u64 {
-    if shown == before { now } else { shown }
-}
-
 /// Keeps the shown result current after a finish-only edit (`Edit::keeps_masts`: effects,
 /// material, frosting, surface, note, RI range) took the design from generation `before` to
 /// `now`. Deep Solve checks geometry against the printed proportions, so such an edit cannot
@@ -95,7 +89,7 @@ const fn restamped(shown: u64, before: u64, now: u64) -> u64 {
 pub fn keep_current(before: u64, now: u64) {
     RUNTIME.with(|rt| {
         if let Some(shown) = rt.borrow_mut().shown.as_mut() {
-            shown.generation = restamped(shown.generation, before, now);
+            shown.generation = restamped_generation(shown.generation, before, now);
         }
     });
 }
@@ -112,9 +106,9 @@ fn capture(ctx: &Ctx) -> Result<Start, String> {
     let app = ctx.state.borrow();
     let design_state = app.design.as_ref().ok_or("No design loaded.")?;
     let design = design_state.session.design.clone();
-    let printed = design_state.printed_proportions.as_ref();
-    let (available, hint) = availability(&design, printed);
-    let Some(printed) = printed.filter(|_| available) else {
+    let printed = design_state.session.printed_proportions();
+    let (available, hint) = availability(&design, printed.as_ref());
+    let Some(printed) = printed.as_ref().filter(|_| available) else {
         return Err(hint);
     };
     Ok(Start {
@@ -201,7 +195,7 @@ fn run(ctx: &Ctx) {
     raise(ctx, DEEP_SOLVE_STARTED);
     let ctx = ctx.clone();
     let (design, generation) = (start.design, start.generation);
-    wasm_bindgen_futures::spawn_local(async move {
+    crate::platform::spawn_local(async move {
         let result = future.await;
         finish_run(&ctx, epoch, &design, generation, result);
     });
@@ -310,7 +304,7 @@ fn show_outcome(
             generation,
             masts: rows
                 .iter()
-                .map(|row| (row.tier_index, row.verified_mast))
+                .map(|row| (row.tier_index, row.tier_id, row.verified_mast))
                 .collect(),
         });
     });
@@ -414,7 +408,13 @@ fn pin(ctx: &Ctx, tier_index: i32) {
         )
     });
     let current = ctx.state.borrow().generation();
-    let mast = match pin_check(shown, current, &masts, tier) {
+    let live_id = ctx
+        .state
+        .borrow()
+        .design
+        .as_ref()
+        .and_then(|design_state| design_state.session.design.tier_id_at(tier));
+    let mast = match pin_check(shown, current, &masts, tier, live_id) {
         PinCheck::Ready(mast) => mast,
         PinCheck::Stale => {
             show_message(
@@ -455,8 +455,8 @@ fn pin(ctx: &Ctx, tier_index: i32) {
                 }
             });
             finish(ctx, Dirty::All);
-            let replaced = if pinned.replaced_meet.is_some() {
-                " It replaced the tier's meet constraint; Undo restores it."
+            let replaced = if pinned.replaced.is_some() {
+                " It replaced the tier's previous depth rule; Undo restores it."
             } else {
                 ""
             };
@@ -494,7 +494,7 @@ fn refresh(ctx: &Ctx) {
         app.design.as_ref().map(|design_state| {
             let (available, hint) = availability(
                 &design_state.session.design,
-                design_state.printed_proportions.as_ref(),
+                design_state.session.printed_proportions().as_ref(),
             );
             (available, hint, design_state.session.current_generation())
         })
@@ -530,27 +530,22 @@ fn clear(model: &DeepSolveModel<'_>) {
 pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<DeepSolveModel>();
     let c = ctx.clone();
-    model.on_run(move || run(&c));
+    model.on_run(move || {
+        if crate::editor::settle_typed(&c) {
+            run(&c);
+        }
+    });
     let c = ctx.clone();
     model.on_cancel(move || cancel(&c));
     let c = ctx.clone();
-    model.on_pin(move |tier| pin(&c, tier));
+    model.on_pin(move |tier| {
+        if crate::editor::settle_typed(&c) {
+            pin(&c, tier);
+        }
+    });
     let c = ctx.clone();
     POLL.with(|timer| {
         timer.start(TimerMode::Repeated, POLL_INTERVAL, move || refresh(&c));
     });
     refresh(ctx);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::restamped;
-
-    /// A verdict that was current when a finish-only edit landed follows it; a stale one stays so.
-    #[test]
-    fn a_finish_edit_moves_only_a_current_verdict() {
-        assert_eq!(restamped(4, 4, 5), 5);
-        assert_eq!(restamped(3, 4, 5), 3, "already stale");
-        assert_eq!(restamped(6, 4, 5), 6, "ahead of the edit");
-    }
 }

@@ -24,7 +24,7 @@ fn a_half_space_meets_a_cube_in_a_closed_square_loop() {
 fn the_overlay_of_a_front_view_is_a_straight_line_at_the_expected_pixels() {
     let mesh = box_mesh(DVec3::splat(5.0)).expect("a cube");
     let rig = RigProfile::new("rig", vec![front_pose(), oblique_pose()], 1.5);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let overlay = project_overlay(&bicolour(0.0), &scene, &OverlayOptions::default());
     assert_eq!(overlay.len(), 2);
     let front = &overlay[0];
@@ -67,11 +67,39 @@ fn the_overlay_of_a_front_view_is_a_straight_line_at_the_expected_pixels() {
     }
 }
 
+/// With a non-identity alignment (the mesh turned 90 degrees about X and shifted by
+/// (1, 0, 2) mm into the rig) the overlay goes through `alignment.to_rig` for the points and
+/// `dir_to_rig` for the facing test. By hand: the trace of the plane `x = 0` on the top face
+/// (mesh z = 5, normal +Z, which the turn makes face the front camera) has the mesh points
+/// `(0, y, 5)`, rig points `(1, -5, y + 2)`, so `u = 100 + 10 * 1 = 110` and
+/// `v = 100 - 10 * (y + 2)`, from 30 (y = 5) to 130 (y = -5). No other face looks at the camera.
+#[test]
+fn the_overlay_of_a_turned_and_shifted_mesh_lands_on_hand_computed_pixels() {
+    let mesh = box_mesh(DVec3::splat(5.0)).expect("a cube");
+    let rig = RigProfile::new("rig", vec![front_pose()], 1.5);
+    let alignment = Rigid::from_parts(DQuat::from_rotation_x(PI / 2.0), DVec3::new(1.0, 0.0, 2.0));
+    let scene = Scene::try_new(&mesh, &rig, alignment).expect("a sound rig");
+    let overlay = project_overlay(&bicolour(0.0), &scene, &OverlayOptions::default());
+    assert_eq!(overlay[0].polylines.len(), 1, "only the top face is drawn");
+    let line = &overlay[0].polylines[0];
+    assert!(!line.closed && line.zone == 1);
+    for [u, _] in &line.pixels {
+        assert!((u - 110.0).abs() < 1e-6, "u = {u}");
+    }
+    let rows: Vec<f64> = line.pixels.iter().map(|p| p[1]).collect();
+    let v_min = rows.iter().copied().fold(f64::INFINITY, f64::min);
+    let v_max = rows.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (v_min - 30.0).abs() < 1e-6 && (v_max - 130.0).abs() < 1e-6,
+        "{v_min} {v_max}"
+    );
+}
+
 #[test]
 fn an_oblique_overlay_projects_the_traced_points_through_the_camera() {
     let mesh = box_mesh(DVec3::splat(5.0)).expect("a cube");
     let rig = RigProfile::new("rig", vec![oblique_pose()], 1.5);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let zoned = bicolour(0.0);
     let overlay = project_overlay(&zoned, &scene, &OverlayOptions::default());
     let traces = surface_traces(&zoned, &mesh, &OverlayOptions::default());

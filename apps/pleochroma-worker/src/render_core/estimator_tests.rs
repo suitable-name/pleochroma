@@ -5,9 +5,12 @@
 //! branching picture. An HDR scene asked to collect is the branching picture. Jobs that differ only
 //! by estimator never share a calibration.
 
-use super::{tests::tiny_scene, *};
-use crate::{assets::TrayRef, cli::ComputeMode};
-use pleochroma::optics::raytracer::Estimator;
+use super::*;
+use crate::{assets::TrayRef, cli::ComputeMode, test_support::scene as sized_scene};
+use pleochroma::optics::raytracer::{
+    Estimator, build_plane_soa, surface::merged_facet_finishes,
+    transport::trace_spectral_ray_prepared,
+};
 use pleochroma_net::scene::{HdrEnvironment, SceneEnvironment};
 
 /// A frame with enough stone pixels for the two estimators to differ.
@@ -16,25 +19,28 @@ fn frame(estimator: Estimator) -> SceneState {
         width: 24,
         height: 24,
         estimator,
-        ..tiny_scene()
+        ..sized_scene(8, 8)
     }
 }
 
 /// The CPU reference: the worker's per-pixel recipe, single-threaded, over a material prepared
 /// for exit collection explicitly.
 fn collect_reference(scene: &SceneState, first_sample: u32, samples: u32) -> Vec<Vec3> {
-    let camera = Camera::new(scene.yaw, scene.pitch, scene.distance, DEFAULT_FOV_DEG)
-        .with_roll(scene.camera_roll)
-        .with_pan(scene.camera_pan);
+    let camera = scene_camera(scene).expect("the test scene's camera is valid");
     let hdr_map = crate::assets::resolved_hdr_map(scene);
-    let environment = crate::assets::environment_for(scene, hdr_map.as_deref(), TrayRef::default());
+    let environment =
+        crate::assets::environment_for(scene, hdr_map.as_deref(), TrayRef::default(), &camera);
     let geom = stone_geometry(scene);
     let surfaces = scene.effects.surfaces();
     let resolved = resolve_facet_finishes(scene);
     let finishes = merged_facet_finishes(&resolved, &surfaces);
     let material = scene.traced_material();
-    let prepared = PreparedMaterial::new(&material).with_estimator(Estimator::ExitCollection);
+    let prepared = PreparedMaterial::try_new(&material)
+        .expect("the test scene's material prepares")
+        .with_estimator(Estimator::ExitCollection);
     let plane_soa = build_plane_soa(geom.planes);
+    let prepared_tools = pleochroma::geometry::tool::PreparedTools::new(geom.tools);
+    let lights = environment.studio_lights();
     let width = scene.width as usize;
     let mut out = vec![Vec3::ZERO; width * scene.height as usize];
     for (index, pixel) in out.iter_mut().enumerate() {
@@ -53,16 +59,22 @@ fn collect_reference(scene: &SceneState, first_sample: u32, samples: u32) -> Vec
                 draws.jitter_y,
             );
             let sample = trace_spectral_ray_prepared(
-                ray,
-                geom,
-                &plane_soa,
-                &finishes,
+                TraceRequest {
+                    ray: TraceRay {
+                        initial_ray: ray,
+                        max_bounces: scene.max_bounces,
+                        environment,
+                        rng_seed: draws.seed,
+                        hero_rand: draws.hero_rand,
+                    },
+                    geom,
+                    plane_soa: &plane_soa,
+                    prepared_tools: &prepared_tools,
+                    facet_finishes: &finishes,
+                    fluorescence: &scene.fluorescence,
+                    studio_lights: lights.as_ref(),
+                },
                 &prepared,
-                &scene.fluorescence,
-                scene.max_bounces,
-                environment,
-                draws.seed,
-                draws.hero_rand,
                 None,
                 scene.effects.surface_scene(&surfaces),
             );

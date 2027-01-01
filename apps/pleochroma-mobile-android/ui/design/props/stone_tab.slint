@@ -28,7 +28,8 @@ import { ListRow } from "../../shell/list_row.slint";
 import { Toggle } from "../../shell/toggle.slint";
 import { TextField } from "../../shell/inputs.slint";
 import { Chip } from "../../shell/chips.slint";
-import { PrimaryButton, TonalButton, TextButton } from "../../shell/buttons.slint";
+import { TonalButton } from "../../shell/buttons.slint";
+import { CustomForm } from "custom_material_form.slint";
 import { InfoButton } from "../../shell/info.slint";
 import { MaterialItem, PropsModel } from "props_model.slint";
 import { SectionHeader, SettingBlock, NumberField, SliderBlock, PickerRow, Card, FoldCard, Swatch, FactChip } from "props_parts.slint";
@@ -355,7 +356,7 @@ component StoneSettings inherits PageScroll {
 
             InfoButton {
                 info-title: "Girdle Width";
-                info-body: "The width of the stone across the girdle in millimeters, the short side of a long outline. A bigger stone is physically deeper in color (twice the width, twice the optical density); the built-in colors are tuned for about 7 mm. It is saved in the design, you can undo it, and it is the same value as the Girdle Width on the Checks tab. Use Clear Value to leave it unset.";
+                info-body: "The width of the stone across the girdle in millimeters, the short side of a long outline. A bigger stone is physically deeper in color (twice the width, twice the optical density); the built-in colors are tuned for about 7 mm. It is saved in the design, you can undo it, and it is the same value as the Girdle Width on the Checks tab. The width is measured along the design's own axes, so a design turned about its vertical axis reports its axis-aligned extent. Use Clear Value to leave it unset.";
             }
 
             NumberField {
@@ -637,139 +638,6 @@ component PickerPage inherits Rectangle {
                 selected: item.selected;
                 clicked => {
                     root.picked(index, item.name);
-                }
-            }
-        }
-    }
-}
-
-// The compact custom-material form: the fields that decide the optics, and a color.
-component CustomForm inherits Rectangle {
-    VerticalLayout {
-        TopBar {
-            title: "New Custom Material";
-            show-back: true;
-            background: transparent;
-            back-clicked => {
-                PropsModel.open-page(0);
-            }
-        }
-
-        PageScroll {
-            SettingBlock {
-                title: "Name";
-
-                TextField {
-                    text <=> PropsModel.custom-name;
-                    placeholder-text: "Material name";
-                    label: "Material name";
-                }
-            }
-
-            SettingBlock {
-                title: "Refractive Index";
-                info-body: "How strongly the material bends light, at the sodium D line. From 1.30 to 3.20 (diamond is 2.42).";
-
-                NumberField {
-                    key: "custom-ri";
-                    caption: "Refractive Index";
-                    clearable: false;
-                    text <=> PropsModel.custom-ri;
-                    placeholder: "for example 1.76";
-                }
-            }
-
-            SettingBlock {
-                title: "Dispersion";
-                info-body: "The spread of the index between blue and red light (n_F minus n_C), which makes the fire of a stone. From 0 to 0.12; blank is 0 (diamond is 0.044).";
-
-                NumberField {
-                    key: "custom-dispersion";
-                    caption: "Dispersion";
-                    text <=> PropsModel.custom-dispersion;
-                    placeholder: "blank is 0";
-                }
-            }
-
-            SettingBlock {
-                title: "Birefringence";
-                info-body: "How much the index differs between the two crystal directions. From -0.05 to 0.10; blank is 0 (single refracting, like glass or diamond).";
-
-                NumberField {
-                    key: "custom-birefringence";
-                    caption: "Birefringence";
-                    text <=> PropsModel.custom-birefringence;
-                    placeholder: "blank is 0";
-                }
-            }
-
-            SettingBlock {
-                title: "Specific Gravity";
-                info-body: "Used only for the carat weight estimate. Blank means not recorded.";
-
-                NumberField {
-                    key: "custom-sg";
-                    caption: "Specific Gravity";
-                    text <=> PropsModel.custom-sg;
-                    placeholder: "blank is not recorded";
-                }
-            }
-
-            SettingBlock {
-                title: "Color";
-
-                Flickable {
-                    horizontal-stretch: 1;
-                    height: Theme.touch;
-                    content-width: chips.preferred-width;
-
-                    chips := HorizontalLayout {
-                        x: 0px;
-                        y: 0px;
-                        width: self.preferred-width;
-                        height: parent.height;
-                        spacing: Theme.space-xs;
-
-                        for name[index] in PropsModel.color-names: Chip {
-                            text: name;
-                            selected: index == PropsModel.custom-color;
-                            clicked => {
-                                PropsModel.custom-color = index;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if PropsModel.custom-error != "": HorizontalLayout {
-                padding-left: Theme.space-lg;
-                padding-right: Theme.space-lg;
-
-                Text {
-                    text: PropsModel.custom-error;
-                    color: Theme.error;
-                    font-size: Theme.text-body;
-                    wrap: word-wrap;
-                }
-            }
-
-            HorizontalLayout {
-                padding: Theme.space-lg;
-                spacing: Theme.space-sm;
-                alignment: end;
-
-                TextButton {
-                    text: "Cancel";
-                    clicked => {
-                        PropsModel.open-page(0);
-                    }
-                }
-
-                PrimaryButton {
-                    text: "Save and Use";
-                    clicked => {
-                        PropsModel.save-custom();
-                    }
                 }
             }
         }

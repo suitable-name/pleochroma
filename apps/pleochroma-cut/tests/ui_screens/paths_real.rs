@@ -1,28 +1,31 @@
-//! The real result of Design Paths for the gallery shots: the Rich Teaching Design on the bench, a
-//! Quick run through the model's callbacks, and the traced pictures the cards show.
+//! The real results of Design Paths for the shots: the Rich Teaching Design on the bench, a look
+//! and a Quick run through the model's callbacks, and the traced pictures the cards show.
 //!
-//! The shots `paths_3_gallery`, `paths_4_detail`, `paths_6_popout` and `paths_9_preview_bar` call
-//! [`result`] first and then one of [`open_detail`], [`start_preview`] or [`popout`]. The app is
-//! relaunched on a fresh profile before every shot, so each shot makes the design and runs the
-//! search again. The flow is the lesson's (`optimizing-explore-paths`): "Look at This Design", the
-//! Quick size, "Explore Paths", with the model's callbacks in place of the pointer.
+//! The shots `paths_3_gallery`, `paths_4_detail`, `paths_6_popout` and `paths_9_preview_bar`, at
+//! both sizes, call [`result`] first and then one of [`open_detail`], [`start_preview`] or
+//! [`popout`]; `paths_2_sensed` and `paths_7_live_layers` stop after the look
+//! ([`create_design`], [`look_at_design`]). The app is relaunched on a fresh profile before every
+//! shot, so each shot makes the design and runs the search again. The flow is the lesson's
+//! (`optimizing-explore-paths`): "Look at This Design", the Quick size, "Explore Paths", with the
+//! model's callbacks in place of the pointer. The pop-out shot shows the program's own window.
 
 use crate::{
-    kit::{Sc, size_window},
-    support::app::pump,
+    kit::{Sc, WIDE_SIZE, size_window},
+    support::{app::pump, reach},
 };
 use pleochroma_cut::{
-    EditorModel, PathsModel, PathsWindow, SolidPreviewModel, TemplateGalleryModel,
+    CommandModel, EditorModel, PathsModel, SolidPreviewModel, TemplateGalleryModel, harness_support,
 };
+use pleochroma_cut_test_support::{screens_gate::exact_name, shot_rules::gallery_shown};
 use slint::{ComponentHandle, Model};
-use std::fmt::Write as _;
+use std::{fmt::Write as _, time::Duration};
 use uiprobe::screenshot::Shot;
 
-/// The wide window of these shots, logical pixels.
-const WIDE: (u32, u32) = (1440, 900);
 /// The pop-out window's size, logical pixels.
-const POPOUT_SIZE: (u32, u32) = (1100, 760);
-/// The words every shot's design is found by in the New Design dialog.
+pub const POPOUT_SIZE: (u32, u32) = (1100, 760);
+/// How long the pop-out window may take to open, in seconds.
+const WINDOW_SECS: u64 = 15;
+/// The name of every shot's template card in the New Design dialog.
 const TEMPLATE_TITLE: &str = "Rich Teaching Design";
 /// The Optimize tab's index in the inspector.
 const OPTIMIZE_TAB: i32 = 2;
@@ -40,10 +43,6 @@ const CREATE_SECS: u64 = 180;
 const SENSE_SECS: u64 = 120;
 /// How long a Quick run may take, in seconds.
 const EXPLORE_SECS: u64 = 600;
-/// How long the pictures of the cards may take to be traced, in seconds.
-const PICTURE_SECS: u64 = 180;
-/// How long the detail page may take to measure its figures, in seconds.
-const DETAIL_SECS: u64 = 120;
 /// How long a preview may take to come on, in seconds.
 const PREVIEW_SECS: u64 = 30;
 
@@ -51,8 +50,13 @@ const PREVIEW_SECS: u64 = 30;
 // The design and the run
 // ---------------------------------------------------------------------------------------------
 
-/// Creates the Rich Teaching Design from the New Design dialog's model and waits until it is solved.
-fn create_design(sc: &Sc<'_, '_>) -> Result<(), String> {
+/// Creates the Rich Teaching Design from the New Design dialog's model and waits until it is
+/// solved.
+///
+/// # Errors
+///
+/// The dialog lists no template, or the design is not created and solved.
+pub fn create_design(sc: &Sc<'_, '_>) -> Result<(), String> {
     let ui = sc.ui();
     let editor = ui.global::<EditorModel>();
     let gallery = ui.global::<TemplateGalleryModel>();
@@ -74,16 +78,8 @@ fn create_design(sc: &Sc<'_, '_>) -> Result<(), String> {
         .chain(gallery.get_blank().iter())
         .map(|card| (card.name.to_string(), card.template_index))
         .collect();
-    let Some(index) = titles
-        .iter()
-        .find(|(name, _)| name.contains(TEMPLATE_TITLE))
-        .map(|(_, index)| *index)
-    else {
-        let seen: Vec<&str> = titles.iter().map(|(name, _)| name.as_str()).collect();
-        return Err(format!(
-            "no template called {TEMPLATE_TITLE:?} in the New Design dialog; titles seen: {seen:?}"
-        ));
-    };
+    let names: Vec<String> = titles.iter().map(|(name, _)| name.clone()).collect();
+    let index = titles[exact_name("template", &names, TEMPLATE_TITLE)?].1;
     editor.set_new_template_index(index);
     gallery.invoke_template_chosen(index);
     pump(200);
@@ -109,24 +105,21 @@ fn create_design(sc: &Sc<'_, '_>) -> Result<(), String> {
         ));
     }
     let solid = ui.global::<SolidPreviewModel>();
-    let _ = Sc::wait(60, || solid.get_has_solid());
+    reach("the solid picture", Duration::from_secs(60), || {
+        solid.get_has_solid()
+    })?;
     editor.invoke_material_suggestion_dismiss();
     pump(600);
     sc.ctx.app.clear_notice();
     Ok(())
 }
 
-/// Opens the Paths view of the Optimize tab (the segment's work).
-fn open_paths(sc: &Sc<'_, '_>) {
-    let ui = sc.ui();
-    let model = ui.global::<PathsModel>();
-    model.set_active(true);
-    model.invoke_mode_changed();
-    pump(500);
-}
-
 /// "Look at This Design": waits until the sensing has landed.
-fn look_at_design(sc: &Sc<'_, '_>) -> Result<(), String> {
+///
+/// # Errors
+///
+/// The sensing does not land.
+pub fn look_at_design(sc: &Sc<'_, '_>) -> Result<(), String> {
     let ui = sc.ui();
     let model = ui.global::<PathsModel>();
     model.invoke_look_at_design();
@@ -170,12 +163,15 @@ fn explore_quick(sc: &Sc<'_, '_>) -> Result<(), String> {
     let ui = sc.ui();
     let model = ui.global::<PathsModel>();
     model.set_size(QUICK);
-    model.invoke_size_picked(QUICK);
+    model.invoke_size_picked();
     pump(300);
-    if !model.get_can_explore() {
+    let commands = ui.global::<CommandModel>();
+    if !commands.invoke_can("solve.explore_paths".into()) {
         return Err(format!(
             "Explore Paths is not offered: {:?}",
-            model.get_explore_hint().to_string()
+            commands
+                .invoke_why_not("solve.explore_paths".into())
+                .to_string()
         ));
     }
     model.invoke_explore();
@@ -205,20 +201,23 @@ fn still_tracing(model: &PathsModel<'_>) -> bool {
             .any(|pictures| !pictures.tag.is_empty())
 }
 
-/// Waits until every picture is traced; a timeout is a note, not an error.
-fn wait_for_pictures(sc: &mut Sc<'_, '_>) {
-    let ui = sc.ui();
-    let model = ui.global::<PathsModel>();
-    let traced = Sc::wait(PICTURE_SECS, || {
+/// Waits until every picture of `model` is traced.
+///
+/// # Errors
+///
+/// The pictures stand still.
+pub fn wait_for_pictures(sc: &Sc<'_, '_>, model: &PathsModel<'_>) -> Result<(), String> {
+    sc.until_done("the pictures of the paths", || {
         let cards = model.get_cards().row_count();
-        cards > 0 && model.get_card_pictures().row_count() == cards && !still_tracing(&model)
-    });
-    if !traced {
-        sc.note(format!(
-            "the pictures of the paths were still being traced after {PICTURE_SECS} s; photographed anyway"
-        ));
-    }
+        let pictures = model.get_card_pictures();
+        let traced = pictures.iter().filter(|picture| picture.tag.is_empty()).count();
+        (
+            cards > 0 && pictures.row_count() == cards && !still_tracing(model),
+            format!("{traced} of {cards} cards without a tracing tag"),
+        )
+    })?;
     pump(500);
+    Ok(())
 }
 
 /// The Rich Teaching Design with a finished Quick run and the gallery open.
@@ -229,15 +228,16 @@ fn wait_for_pictures(sc: &mut Sc<'_, '_>) {
 ///
 /// # Errors
 ///
-/// The design is not created, the run does not land, or it finds no path.
-pub fn result(sc: &mut Sc<'_, '_>) -> Result<(), String> {
+/// The design is not created, the run does not land, it finds no path, or its pictures are not
+/// traced.
+pub fn result(sc: &Sc<'_, '_>) -> Result<(), String> {
     create_design(sc)?;
-    size_window(sc.ctx.app.ui(), WIDE);
+    size_window(sc.ctx.app.ui(), WIDE_SIZE);
     sc.set_inspector_tab(OPTIMIZE_TAB);
-    open_paths(sc);
+    sc.open_paths();
     look_at_design(sc)?;
     explore_quick(sc)?;
-    wait_for_pictures(sc);
+    wait_for_pictures(sc, &sc.ui().global::<PathsModel>())?;
     let ui = sc.ui();
     let model = ui.global::<PathsModel>();
     if !model.get_gallery_open() {
@@ -255,27 +255,24 @@ pub fn result(sc: &mut Sc<'_, '_>) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// There is no first path.
-pub fn open_detail(sc: &mut Sc<'_, '_>) -> Result<(), String> {
+/// There is no first path, or its figures are not measured.
+pub fn open_detail(sc: &Sc<'_, '_>) -> Result<(), String> {
     let ui = sc.ui();
     let model = ui.global::<PathsModel>();
     if model.get_cards().row_count() == 0 {
         return Err("the result has no first path to open".to_owned());
     }
-    model.set_selected(0);
     model.invoke_select(0);
     model.invoke_open_detail(0);
-    model.set_detail_open(true);
     pump(300);
-    let measured = Sc::wait(DETAIL_SECS, || {
+    sc.until_done("the figures of the detail page", || {
         let groups = model.get_detail_groups();
-        groups.row_count() > 0 && !groups.iter().any(|group| group.measuring)
-    });
-    if !measured {
-        sc.note(format!(
-            "the detail page was still measuring its figures after {DETAIL_SECS} s; photographed anyway"
-        ));
-    }
+        let measured = groups.iter().filter(|group| !group.measuring).count();
+        (
+            groups.row_count() > 0 && measured == groups.row_count(),
+            format!("{measured} of {} groups measured", groups.row_count()),
+        )
+    })?;
     pump(500);
     Ok(())
 }
@@ -291,7 +288,6 @@ pub fn start_preview(sc: &mut Sc<'_, '_>) -> Result<(), String> {
     if model.get_cards().row_count() == 0 {
         return Err("the result has no first path to preview".to_owned());
     }
-    model.set_selected(0);
     model.invoke_select(0);
     model.invoke_preview(0);
     let on = Sc::wait(PREVIEW_SECS, || model.get_previewed() == 0);
@@ -306,13 +302,12 @@ pub fn start_preview(sc: &mut Sc<'_, '_>) -> Result<(), String> {
         sc.note(format!(
             "the gallery is in mode {mode} (split or window), so the preview shows no bar over a lone viewport"
         ));
-    } else {
-        model.set_preview_alone(true);
     }
-    crate::explore_shots::hide_gestures(sc);
     pump(500);
     let solid = ui.global::<SolidPreviewModel>();
-    let _ = Sc::wait(60, || solid.get_has_solid());
+    reach("the solid picture", Duration::from_secs(60), || {
+        solid.get_has_solid()
+    })?;
     pump(1000);
     Ok(())
 }
@@ -321,71 +316,24 @@ pub fn start_preview(sc: &mut Sc<'_, '_>) -> Result<(), String> {
 // The pop-out window
 // ---------------------------------------------------------------------------------------------
 
-/// Copies the base tile, the cards and their pictures, and the lines of the gallery.
-fn copy_cards(source: &PathsModel<'_>, target: &PathsModel<'_>) {
-    target.set_has_sensing(source.get_has_sensing());
-    target.set_weaknesses(source.get_weaknesses());
-    target.set_has_base(source.get_has_base());
-    target.set_base_tile(source.get_base_tile());
-    target.set_base_pictures(source.get_base_pictures());
-    target.set_has_result(source.get_has_result());
-    target.set_cards(source.get_cards());
-    target.set_card_pictures(source.get_card_pictures());
-    target.set_notice(source.get_notice());
-    target.set_tried_line(source.get_tried_line());
-    target.set_tried_rows(source.get_tried_rows());
-    target.set_held_back(source.get_held_back());
-    target.set_held_back_link(source.get_held_back_link());
-    target.set_stopped_early(source.get_stopped_early());
-    target.set_summary(source.get_summary());
-    target.set_footer_text(source.get_footer_text());
-    target.set_scored_on(source.get_scored_on());
-    target.set_rated_tilt(source.get_rated_tilt());
-}
-
-/// Copies the selection, the preview and the remaining state the gallery and its cards read.
-fn copy_state(source: &PathsModel<'_>, target: &PathsModel<'_>) {
-    target.set_can_refresh_pictures(source.get_can_refresh_pictures());
-    target.set_hover_label(source.get_hover_label());
-    target.set_dismissed_count(source.get_dismissed_count());
-    target.set_breadcrumb(source.get_breadcrumb());
-    target.set_tried_open(source.get_tried_open());
-    target.set_selected(source.get_selected());
-    target.set_previewed(source.get_previewed());
-    target.set_previewed_title(source.get_previewed_title());
-    target.set_running(source.get_running());
-    target.set_status(source.get_status());
-    target.set_status_tone(source.get_status_tone());
-    target.set_size(source.get_size());
-    target.set_size_details(source.get_size_details());
-    target.set_gallery_open(true);
-    target.set_window_advanced(true);
-}
-
-/// The gallery with the real result in its own window of 1100 x 760 logical pixels.
-///
-/// The app keeps its own window out of reach, so this one is made and given the main window's
-/// data: the cards, the pictures, the base tile, the summary and the footer lines. The properties
-/// that only the Slint side derives (`progress`, `base_card`, `inline_run_line`) are not copied:
-/// `base_card` follows `base_tile`, and the other two are not read by the gallery's cards.
+/// The gallery with the real result in the program's own window of `size` logical pixels, opened
+/// the way "Pop Out" does it.
 ///
 /// # Errors
 ///
-/// The window cannot be made or shown, or the capture fails.
-pub fn popout(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
+/// The window does not open, lists no path or has not laid out its cards, or the capture fails.
+pub fn popout(sc: &Sc<'_, '_>, size: (u32, u32)) -> Result<Shot, String> {
     let ui = sc.ui();
-    let source = ui.global::<PathsModel>();
-    if still_tracing(&source) {
-        sc.note("the pictures were still being traced when the pop-out was copied");
-    }
-    let window = PathsWindow::new().map_err(|error| error.to_string())?;
-    let target = window.global::<PathsModel>();
-    copy_cards(&source, &target);
-    copy_state(&source, &target);
-    window.show().map_err(|error| error.to_string())?;
-    size_window(&window, POPOUT_SIZE);
+    ui.global::<PathsModel>().invoke_pop_out();
+    reach("the Paths window", Duration::from_secs(WINDOW_SECS), || {
+        harness_support::paths_window().is_some()
+    })?;
+    let window =
+        harness_support::paths_window().ok_or_else(|| "the Paths window is gone".to_owned())?;
+    size_window(&window, size);
     pump(500);
-    let shot = sc.snap_window("PathsWindow", &window);
-    let _ = window.hide();
-    shot
+    let model = window.global::<PathsModel>();
+    wait_for_pictures(sc, &model)?;
+    gallery_shown(model.get_cards().row_count(), model.get_grid_cols())?;
+    sc.snap_window("PathsWindow", &window)
 }

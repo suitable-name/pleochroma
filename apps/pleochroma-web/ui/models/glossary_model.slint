@@ -1,0 +1,34 @@
+// The glossary dialog's state (Help > Glossary): the terms of Appendix A of the manual. The
+// dialog is `ui/components/glossary_dialog.slint`; `src/app/glossary.rs` fetches the
+// manual's glossary file from next to the page, parses it with
+// `pleochroma_editor::help::glossary` and fills these properties.
+//
+// Named in `app.slint`'s export block, which is what makes it a Rust type.
+
+// One term of the glossary dialog.
+export struct GlossaryRow {
+    term: string,
+    // The explanation, with its bold, links and code.
+    text: styled-text,
+    // `text` without formatting, for a screen reader.
+    words: string,
+}
+
+export global GlossaryModel {
+    // Whether the dialog is showing.
+    in-out property <bool> open: false;
+    // The words in the dialog's search box; Rust narrows `rows` as it changes.
+    in-out property <string> query: "";
+    // The terms that match `query`.
+    in property <[GlossaryRow]> rows: [];
+    // How many terms the glossary has.
+    in property <int> total: 0;
+    // 0 while the glossary is loading, 1 when it is ready, 2 when it could not be loaded.
+    in property <int> status: 0;
+
+    // The dialog opened: Rust loads the glossary, or lists the terms again for `query`.
+    callback opened();
+    // The search box changed: Rust narrows the list and raises `glossary_searched` when
+    // the query has words.
+    callback search(string);
+}

@@ -12,9 +12,9 @@
 //! cone, ball and disc (bicone), each as a plunge (no sweep) and with the along-axis and
 //! across-axis reciprocating sweeps, plus one scene holding several tools at once.
 //!
-//! GPU and CPU run the same operations but the GPU may contract `a * b + c` into an FMA
-//! (WGSL cannot forbid it), so values are compared with a relative tolerance, not bit for
-//! bit. Rays that are knife-edge on the CPU itself (a 2e-5 rad nudge changes the facet, `t` or
+//! The GPU uses compensated f32 operations where the CPU uses f64. The
+//! comparison uses a distance tolerance. Rays that are knife-edge on the
+//! CPU itself (a 2e-5 rad nudge changes the facet, `t` or
 //! the entry/exit side) are excluded and counted: for those the two implementations may
 //! legitimately pick different sides of a tie. The scenarios also hold restart rays across the
 //! rim where a tool meets a facet, and shading probes in the facet plane around each plane hit.
@@ -29,35 +29,32 @@
 //! Skips (prints, passes) without an adapter; with `PLEOCHROMA_REQUIRE_GPU=1` that is a
 //! failure instead, like every other GPU test in this crate.
 
-use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
 use crate::{
     geometry::{
         GpuFacetPlane,
         cuts::StandardGemCuts,
-        tool::{StoneGeometry, ToolKind, ToolPrimitive, ToolSweep, pack_planes_and_tools},
+        tool::{PreparedTools, StoneGeometry, ToolKind, ToolPrimitive, ToolSweep},
     },
-    optics::{
-        fluorescence::Fluorescence,
-        materials::GemMaterial,
-        raytracer::{
-            Camera, HitRecord, LightingPreset, Ray, build_plane_soa, intersect_stone,
-            intersect_stone::intersect_stone_soa_side, shading_normal_near_edge,
-        },
+    optics::raytracer::{
+        HitRecord, Ray, build_plane_soa, intersect_stone,
+        intersect_stone::intersect_stone_soa_side, shading_normal_near_edge,
     },
-    renderer::{
-        buffers::GpuTransportParams,
-        cpu_frame::trace_pixels_interleaved_geom,
-        gpu::{
-            GpuContext, GpuFrameRenderer, compute,
-            frame::{GpuFrameScene, SHADER_SRC},
-        },
+    renderer::gpu::{
+        GpuContext,
+        self_check_error::{InCheck, SelfCheck},
     },
 };
 
-/// The probe kernel, appended to [`SHADER_SRC`].
-const PROBE_WGSL: &str = include_str!("../shaders/tool_probe.wgsl");
+mod image;
+pub use image::{ImageComparison, image_check_tools, run_image_comparison};
+
+pub(in crate::renderer::gpu) mod probe;
+use probe::{ProbeCase, ProbeOut, ToolProbe};
+
+#[cfg(test)]
+mod cutter_regressions;
 
 /// Relative tolerance on `t` (GPU FMA contraction and a different `sqrt`/division
 /// implementation move it by a few ULP; a wrong carve moves it by geometry).
@@ -75,59 +72,8 @@ const KEPT_MISMATCHES: usize = 24;
 /// Rounding radius used for the shading-normal queries.
 const ROUNDING_RADIUS: f32 = 0.04;
 
-/// Absolute tolerance per component of the planar edge rounding against the CPU's
-/// `shading_normal_near_edge`: the smoothstep blend moves by up to ~37 per unit of plane
-/// distance, so GPU FMA contraction in the four distances reaches a few 1e-6.
-const PLANAR_ROUNDING_TOLERANCE: f32 = 5e-5;
-
-/// One probe query, 48 bytes -- `ToolProbeCase` in `tool_probe.wgsl`.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ProbeCase {
-    origin: [f32; 4],
-    dir: [f32; 4],
-    mode: [u32; 4],
-}
-
-/// One probe answer, 32 bytes -- `ToolProbeOut` in `tool_probe.wgsl`. For an intersection,
-/// `a = (hit, t, facet_idx, side)` with `side` the `HIT_SIDE_*` code of `HitInfo`.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ProbeOut {
-    a: [f32; 4],
-    b: [f32; 4],
-}
-
-impl ProbeCase {
-    const fn intersect(ray: Ray) -> Self {
-        Self {
-            origin: [ray.origin.x, ray.origin.y, ray.origin.z, 0.0],
-            dir: [ray.dir.x, ray.dir.y, ray.dir.z, 0.0],
-            mode: [0; 4],
-        }
-    }
-
-    const fn contains(p: Vec3) -> Self {
-        Self {
-            origin: [p.x, p.y, p.z, 0.0],
-            dir: [0.0; 4],
-            mode: [1, 0, 0, 0],
-        }
-    }
-
-    fn shading(point: Vec3, facet: usize, normal: Vec3) -> Self {
-        Self {
-            origin: [point.x, point.y, point.z, ROUNDING_RADIUS],
-            dir: [normal.x, normal.y, normal.z, 0.0],
-            mode: [
-                2,
-                u32::try_from(facet).expect("a facet index fits u32"),
-                0,
-                0,
-            ],
-        }
-    }
-}
+mod planar;
+use planar::{PLANAR_ROUNDING_TOLERANCE, nearest_plane_is_stable};
 
 /// Outcome of the Tier 2 check over every scenario.
 #[derive(Debug, Clone, Default)]
@@ -182,14 +128,11 @@ impl Rng {
     }
 
     /// Uniform in `[lo, hi)`.
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "test inputs only, but the seeded rays are part of the measured scenario \
-                  (knife-edge counts, tool-hit counts); a fused multiply-add would move the \
-                  last bit of every generated ray"
-    )]
     fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * 0.5 * (self.signed() + 1.0)
+        // The unfused product: the seeded rays are part of the measured scenario (knife-edge
+        // counts, tool-hit counts), so the last bit of every generated ray stays.
+        let scaled = (hi - lo) * 0.5 * (self.signed() + 1.0);
+        lo + scaled
     }
 
     fn unit_vec(&mut self) -> Vec3 {
@@ -200,88 +143,6 @@ impl Rng {
                 return v / l;
             }
         }
-    }
-}
-
-/// The probe pipeline: the megakernel source plus `tool_probe.wgsl`, compiled once.
-struct ToolProbe<'a> {
-    ctx: &'a GpuContext,
-    pipeline: wgpu::ComputePipeline,
-}
-
-impl<'a> ToolProbe<'a> {
-    fn new(ctx: &'a GpuContext) -> Self {
-        let source = format!("{SHADER_SRC}\n{PROBE_WGSL}");
-        let pipeline = compute::create_compute_pipeline(
-            &ctx.device,
-            "concave tool probe",
-            &source,
-            "tool_probe_main",
-        );
-        Self { ctx, pipeline }
-    }
-
-    /// Runs `cases` against the stone `planes` minus `tools`, packed exactly as the renderer
-    /// packs them.
-    fn run(
-        &self,
-        planes: &[GpuFacetPlane],
-        tools: &[ToolPrimitive],
-        cases: &[ProbeCase],
-    ) -> Vec<ProbeOut> {
-        if cases.is_empty() {
-            return Vec::new();
-        }
-        let device = &self.ctx.device;
-        let packed = pack_planes_and_tools(planes, tools);
-        let params = GpuTransportParams::new(0, 1, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, [1.0; 3])
-            .with_tool_count(u32::try_from(tools.len()).expect("a few tools"));
-        let params_buf = compute::upload(
-            device,
-            "tool probe params",
-            std::slice::from_ref(&params),
-            wgpu::BufferUsages::UNIFORM,
-        );
-        let planes_buf = compute::upload(
-            device,
-            "tool probe planes + tools",
-            &packed[..],
-            wgpu::BufferUsages::STORAGE,
-        );
-        let cases_buf = compute::upload(
-            device,
-            "tool probe cases",
-            cases,
-            wgpu::BufferUsages::STORAGE,
-        );
-        let out_buf = compute::zeroed_buffer::<ProbeOut>(
-            device,
-            "tool probe output",
-            cases.len(),
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        );
-        let bind_group = compute::bind_buffers(
-            device,
-            "tool probe bind group",
-            &self.pipeline,
-            &[
-                (1, &params_buf),
-                (3, &planes_buf),
-                (90, &cases_buf),
-                (91, &out_buf),
-            ],
-        );
-        let workgroups = u32::try_from(cases.len())
-            .expect("a few thousand cases")
-            .div_ceil(64);
-        compute::dispatch_and_wait(
-            device,
-            &self.ctx.queue,
-            &self.pipeline,
-            &bind_group,
-            (workgroups, 1, 1),
-        );
-        compute::readback(device, &self.ctx.queue, &out_buf, cases.len())
     }
 }
 
@@ -326,11 +187,6 @@ fn make_tool(kind: ToolKind, sweep: ToolSweep, centre: Vec3, axis: Vec3) -> Tool
 /// Every scenario: each kind x sweep alone, then several mixed tools at once.
 ///
 /// Also the scene table of the event-wavefront tool tests (`event_wavefront::tool_tests`).
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "scene table shared with the GPU probe and the event-wavefront tests: the tool \
-              centres stay the unfused products the scenarios were written and measured with"
-)]
 pub(crate) fn scenarios() -> Vec<(String, Vec<ToolPrimitive>)> {
     let axis = Vec3::new(0.3, 0.9, 0.4).normalize();
     let mut out = Vec::new();
@@ -346,7 +202,9 @@ pub(crate) fn scenarios() -> Vec<(String, Vec<ToolPrimitive>)> {
         for (j, (_, sweep)) in SWEEPS.iter().enumerate() {
             if (i + j) % 2 == 0 {
                 let (fi, fj) = (i as f32, j as f32);
-                let centre = Vec3::new(-0.45 + 0.28 * fi, 0.1 + 0.08 * fj, -0.3 + 0.3 * fj);
+                // Unfused products: the centres the scenarios were written and measured with.
+                let (px, py, pz) = (0.28 * fi, 0.08 * fj, 0.3 * fj);
+                let centre = Vec3::new(-0.45 + px, 0.1 + py, -0.3 + pz);
                 mixed.push(make_tool(*kind, *sweep, centre, axis));
             }
         }
@@ -466,7 +324,7 @@ fn cpu_hit_is_stable(
     ray: Ray,
     geom: StoneGeometry<'_>,
     base: Option<HitRecord>,
-    soa: &crate::simd::PlanesSoA32,
+    (soa, prepared): (&crate::simd::PlanesSoA32, &PreparedTools),
     base_side: Option<bool>,
 ) -> bool {
     let dir = ray.dir.normalize();
@@ -477,7 +335,7 @@ fn cpu_hit_is_stable(
             origin: ray.origin,
             dir: (dir + side * NUDGE).normalize(),
         };
-        let nudged_side = intersect_stone_soa_side(nudged, soa, geom.planes.len(), geom.tools)
+        let nudged_side = intersect_stone_soa_side(nudged, soa, geom.planes.len(), prepared)
             .and_then(|(_, entering)| entering);
         nudged_side == base_side
             && match (base, intersect_stone(nudged, geom)) {
@@ -529,12 +387,8 @@ fn compare_hit(
             gpu.a[1], gpu.a[2]
         )),
         (Some(c), true) => {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the probe writes a small non-negative facet id as an exact float"
-            )]
-            let facet = gpu.a[2] as usize;
+            // The probe writes a small non-negative facet id as an exact float.
+            let facet = crate::cast::f32_to_usize(gpu.a[2]);
             let t = gpu.a[1];
             let normal = Vec3::new(gpu.b[0], gpu.b[1], gpu.b[2]);
             if facet != c.facet_idx {
@@ -590,9 +444,10 @@ fn check_scenario(
     tools: &[ToolPrimitive],
     rng: &mut Rng,
     result: &mut ToolCheckResult,
-) {
+) -> SelfCheck<()> {
     let geom = StoneGeometry { planes, tools };
     let soa = build_plane_soa(planes);
+    let prepared = PreparedTools::new(tools);
 
     // Intersection. The rim-wedge restart rays start `5e-5` outside a tool, closer than the
     // `1e-4` containment nudge, so only the ordinary rays need a stable origin; each wedge ray is
@@ -609,10 +464,10 @@ fn check_scenario(
     for (ray, is_wedge) in candidates {
         let cpu = intersect_stone(ray, geom);
         // The side the CPU bounce loop adopts (`intersect_stone_soa_side`).
-        let side = intersect_stone_soa_side(ray, &soa, planes.len(), tools)
+        let side = intersect_stone_soa_side(ray, &soa, planes.len(), &prepared)
             .and_then(|(_, entering)| entering);
         let origin_stable = is_wedge || contains_is_stable(tools, ray.origin);
-        if origin_stable && cpu_hit_is_stable(ray, geom, cpu, &soa, side) {
+        if origin_stable && cpu_hit_is_stable(ray, geom, cpu, (&soa, &prepared), side) {
             rays.push(ray);
             expected.push((cpu, side));
             wedge_flags.push(is_wedge);
@@ -621,7 +476,7 @@ fn check_scenario(
         }
     }
     let cases: Vec<ProbeCase> = rays.iter().copied().map(ProbeCase::intersect).collect();
-    let outs = probe.run(planes, tools, &cases);
+    let outs = probe.run(planes, tools, &cases)?;
     for (((ray, (cpu, side)), out), is_wedge) in
         rays.iter().zip(&expected).zip(&outs).zip(&wedge_flags)
     {
@@ -649,7 +504,7 @@ fn check_scenario(
         }
     }
     let cases: Vec<ProbeCase> = points.iter().copied().map(ProbeCase::contains).collect();
-    let outs = probe.run(planes, tools, &cases);
+    let outs = probe.run(planes, tools, &cases)?;
     for (p, out) in points.iter().zip(&outs) {
         result.compared += 1;
         let cpu = any_tool_contains(tools, *p);
@@ -662,15 +517,15 @@ fn check_scenario(
     }
 
     // Shading normal at the hits found above, and at in-plane points around each plane hit.
-    let hits: Vec<(Vec3, usize, Vec3)> = rays
+    let hits: Vec<(Vec3, usize, Vec3, Vec3)> = rays
         .iter()
         .zip(&expected)
         .filter_map(|(ray, (cpu, _))| {
-            cpu.map(|h| (ray.origin + ray.dir * h.t, h.facet_idx, h.normal))
+            cpu.map(|h| (ray.origin + ray.dir * h.t, h.facet_idx, h.normal, ray.dir))
         })
         .take(600)
         .collect();
-    check_shading(probe, name, planes, tools, &hits, result);
+    check_shading(probe, name, planes, tools, &hits, result)
 }
 
 /// In-plane offsets of the extra shading probes, in rounding radii: just inside and just beyond
@@ -678,8 +533,10 @@ fn check_scenario(
 /// radii away.
 const SHADING_RING_FACTORS: [f32; 4] = [0.5, 0.95, 1.05, 1.5];
 
-/// The shading-normal queries at `hits` (point, facet, geometric normal) and, for every plane
-/// hit, at points [`SHADING_RING_FACTORS`] radii away in the facet's plane.
+/// The shading-normal queries at `hits` (point, facet, geometric normal, travel direction)
+/// and, for every plane hit, at points [`SHADING_RING_FACTORS`] radii away in the facet's
+/// plane, each with the hit's direction and with one that runs almost along the facet, so that
+/// some bent normals face away from it.
 ///
 /// A tool hit and a plane hit near a tool keep the geometric normal; any other plane hit gets
 /// the planar edge rounding.
@@ -688,26 +545,42 @@ fn check_shading(
     name: &str,
     planes: &[GpuFacetPlane],
     tools: &[ToolPrimitive],
-    hits: &[(Vec3, usize, Vec3)],
+    hits: &[(Vec3, usize, Vec3, Vec3)],
     result: &mut ToolCheckResult,
-) {
+) -> SelfCheck<()> {
     let mut queries = hits.to_vec();
-    for &(p, facet, n) in hits.iter().filter(|(_, facet, _)| *facet < planes.len()) {
+    for &(p, facet, n, travel) in hits.iter().filter(|hit| hit.1 < planes.len()) {
         let basis: [Vec3; 2] = in_plane_basis(n).into();
         for factor in SHADING_RING_FACTORS {
             for dir in basis {
-                queries.push((p + dir * (factor * ROUNDING_RADIUS), facet, n));
+                let at = p + dir * (factor * ROUNDING_RADIUS);
+                queries.push((at, facet, n, travel));
+                queries.push((at, facet, n, (dir - 0.05 * n).normalize()));
             }
         }
     }
     let cases: Vec<ProbeCase> = queries
         .iter()
-        .map(|&(p, facet, n)| ProbeCase::shading(p, facet, n))
+        .map(|&(p, facet, n, travel)| ProbeCase::shading(p, facet, n, travel))
         .collect();
-    let with_tools = probe.run(planes, tools, &cases);
-    for (&(p, facet, n), got) in queries.iter().zip(&with_tools) {
+    let with_tools = probe.run(planes, tools, &cases)?;
+    for (&(p, facet, n, travel), got) in queries.iter().zip(&with_tools) {
         // A probe point within 1e-4 of a tool boundary may land on either side on the GPU.
         if facet < planes.len() && !tools_clear_of_probes(tools, p, n) {
+            result.excluded_knife_edge += 1;
+            continue;
+        }
+        // A point about equally near two neighbour planes may blend toward either one.
+        if facet < planes.len()
+            && !near_tool(tools, p, n)
+            && !nearest_plane_is_stable(planes, p, facet)
+        {
+            result.excluded_knife_edge += 1;
+            continue;
+        }
+        // A ray about perpendicular to the bent normal may land on either side of the
+        // facing limit on the GPU.
+        if facet < planes.len() && near_facing_limit(planes, p, facet, n, travel) {
             result.excluded_knife_edge += 1;
             continue;
         }
@@ -715,15 +588,7 @@ fn check_shading(
         let got = Vec3::new(got.b[0], got.b[1], got.b[2]);
         // The planar rounding is the CPU's `shading_normal_near_edge`, not the same kernel run
         // without tools: an error in the megakernel's rounding must not agree with itself.
-        let (expected, why, tolerance) = if facet >= planes.len() || near_tool(tools, p, n) {
-            (n, "the geometric normal", 1e-5)
-        } else {
-            (
-                shading_normal_near_edge(planes, p, facet, n, ROUNDING_RADIUS),
-                "the planar edge rounding",
-                PLANAR_ROUNDING_TOLERANCE,
-            )
-        };
+        let (expected, why, tolerance) = shading_expectation(planes, tools, (p, facet, n, travel));
         if (got - expected).abs().max_element() > tolerance {
             result.note(
                 name,
@@ -731,6 +596,41 @@ fn check_shading(
             );
         }
     }
+    Ok(())
+}
+
+/// What the megakernel's `shading_normal_for_hit` must answer at a hit (point `p`, `facet`,
+/// geometric normal `n`), its description and the per-component tolerance. A tool hit and a plane
+/// hit near a tool keep the geometric normal; any other plane hit gets the CPU's
+/// `shading_normal_near_edge` (never the same kernel run without tools).
+fn shading_expectation(
+    planes: &[GpuFacetPlane],
+    tools: &[ToolPrimitive],
+    (p, facet, n, travel): (Vec3, usize, Vec3, Vec3),
+) -> (Vec3, &'static str, f32) {
+    if facet >= planes.len() || near_tool(tools, p, n) {
+        (n, "the geometric normal", 1e-5)
+    } else {
+        (
+            shading_normal_near_edge(planes, p, facet, n, ROUNDING_RADIUS, travel),
+            "the planar edge rounding",
+            PLANAR_ROUNDING_TOLERANCE,
+        )
+    }
+}
+
+/// Whether `travel` is so close to perpendicular to the bent normal at `p` that rounding
+/// decides which normal is used.
+fn near_facing_limit(
+    planes: &[GpuFacetPlane],
+    p: Vec3,
+    facet: usize,
+    n: Vec3,
+    travel: Vec3,
+) -> bool {
+    // A ray along `-n` faces every bent normal of this facet, so this is the bent one.
+    let bent = shading_normal_near_edge(planes, p, facet, n, ROUNDING_RADIUS, -n);
+    travel.dot(bent).abs() < 1e-4
 }
 
 /// Whether every shading probe point is clear (by `1e-4` in any axis nudge) of a tool
@@ -744,151 +644,25 @@ fn tools_clear_of_probes(tools: &[ToolPrimitive], point: Vec3, normal: Vec3) -> 
 
 /// Runs the Tier 2 check over every scenario against a live GPU.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when a probe dispatch or readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse.
-#[must_use]
-pub fn run(ctx: &GpuContext) -> ToolCheckResult {
+/// On `wgpu` API misuse.
+pub fn run(ctx: &GpuContext) -> SelfCheck<ToolCheckResult> {
     let planes = StandardGemCuts::standard_round_brilliant();
     let probe = ToolProbe::new(ctx);
     let mut rng = Rng(0x7001_C0DE);
     let mut result = ToolCheckResult::default();
     for (name, tools) in scenarios() {
-        check_scenario(&probe, &name, &planes, &tools, &mut rng, &mut result);
+        check_scenario(&probe, &name, &planes, &tools, &mut rng, &mut result)
+            .in_check("tool_check::run")?;
     }
-    ctx.assert_no_failure("tool_check::run");
-    result
-}
-
-// ---- Tier 3 ----
-
-/// Numbers from [`run_image_comparison`].
-#[derive(Debug, Clone, Copy)]
-pub struct ImageComparison {
-    /// Mean Y of the planar stone, CPU.
-    pub cpu_flat_mean: f64,
-    /// Mean Y of the concave stone, CPU.
-    pub cpu_cut_mean: f64,
-    /// Mean Y of the planar stone, GPU.
-    pub gpu_flat_mean: f64,
-    /// Mean Y of the concave stone, GPU.
-    pub gpu_cut_mean: f64,
-    /// The CPU tool effect (cut minus flat mean Y) per image quadrant, in the order top-left,
-    /// top-right, bottom-left, bottom-right (row 0 on top).
-    pub cpu_quadrant_effect: [f64; 4],
-    /// The GPU tool effect per image quadrant, same order as `cpu_quadrant_effect`.
-    pub gpu_quadrant_effect: [f64; 4],
-}
-
-impl ImageComparison {
-    /// The tool effect (cut minus flat) on the CPU.
-    #[must_use]
-    pub fn cpu_effect(&self) -> f64 {
-        self.cpu_cut_mean - self.cpu_flat_mean
-    }
-
-    /// The tool effect on the GPU.
-    #[must_use]
-    pub fn gpu_effect(&self) -> f64 {
-        self.gpu_cut_mean - self.gpu_flat_mean
-    }
-}
-
-fn mean_y(sums: &[Vec3], spp: u32) -> f64 {
-    let total: f64 = sums.iter().map(|v| f64::from(v.y)).sum();
-    total / (sums.len() as f64 * f64::from(spp))
-}
-
-/// Mean Y per quadrant of a row-major `size` x `size` image of per-pixel sums, in the order
-/// top-left, top-right, bottom-left, bottom-right.
-fn quadrant_mean_y(sums: &[Vec3], size: u32, spp: u32) -> [f64; 4] {
-    let size = size as usize;
-    let half = size / 2;
-    let mut totals = [0.0f64; 4];
-    for (pixel, sum) in sums.iter().enumerate() {
-        let (x, y) = (pixel % size, pixel / size);
-        let quadrant = usize::from(y >= half) * 2 + usize::from(x >= half);
-        totals[quadrant] += f64::from(sum.y);
-    }
-    let per_quadrant = (half * half) as f64 * f64::from(spp);
-    totals.map(|total| total / per_quadrant)
-}
-
-/// The concave stone of the image check: a ball dimple in the table and a cylinder groove
-/// across the crown.
-#[must_use]
-pub fn image_check_tools() -> Vec<ToolPrimitive> {
-    vec![
-        ToolPrimitive::ball(Vec3::new(0.25, 0.32, 0.1), 0.22),
-        ToolPrimitive::cylinder(
-            Vec3::new(-0.3, 0.2, -0.2),
-            Vec3::new(1.0, 0.0, 0.2).normalize(),
-            0.08,
-            0.5,
-        ),
-    ]
-}
-
-/// Renders the round brilliant with and without [`image_check_tools`] on the GPU and the
-/// CPU, same samples.
-///
-/// # Errors
-///
-/// Whatever the GPU renderer returns.
-///
-/// # Panics
-///
-/// Panics if the built-in Diamond material is missing.
-pub fn run_image_comparison(
-    renderer: &mut GpuFrameRenderer,
-) -> Result<ImageComparison, crate::renderer::gpu::GpuFrameError> {
-    const SIZE: u32 = 48;
-    const SPP: u32 = 48;
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let tools = image_check_tools();
-    let material = GemMaterial::by_name("Diamond").expect("Diamond is a built-in material");
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-    let scene = GpuFrameScene {
-        camera: &camera,
-        width: SIZE,
-        height: SIZE,
-        planes: &planes,
-        facet_finishes: &[],
-        material: &material,
-        max_bounces: 8,
-        environment: LightingPreset::LightTent
-            .studio(1.0, 0.4, 0.35)
-            // The backdrop is set to 0.0 explicitly: this scene measures the tools' effect on
-            // the light that leaks through the pavilion, which must meet the Light tent's own
-            // dark ground. A lit tray would replace that ground with a grey close to the
-            // stone's own mean radiance and wash the effect out.
-            .with_backdrop(0.0),
-    };
-    let soa = build_plane_soa(&planes);
-    let cpu = |tools: &[ToolPrimitive]| {
-        trace_pixels_interleaved_geom(&scene, tools, Fluorescence::none(), &soa, 0, 1, 0, SPP)
-    };
-    let pixels = (SIZE * SIZE) as usize;
-    let mut gpu_flat = vec![Vec3::ZERO; pixels];
-    let mut gpu_cut = vec![Vec3::ZERO; pixels];
-    renderer.accumulate_with_tools(&scene, &[], 0, SPP, &mut gpu_flat)?;
-    renderer.accumulate_with_tools(&scene, &tools, 0, SPP, &mut gpu_cut)?;
-    let (cpu_flat, cpu_cut) = (cpu(&[]), cpu(&tools));
-    let effect = |cut: &[Vec3], flat: &[Vec3]| -> [f64; 4] {
-        let (cut, flat) = (
-            quadrant_mean_y(cut, SIZE, SPP),
-            quadrant_mean_y(flat, SIZE, SPP),
-        );
-        std::array::from_fn(|q| cut[q] - flat[q])
-    };
-    Ok(ImageComparison {
-        cpu_flat_mean: mean_y(&cpu_flat, SPP),
-        cpu_cut_mean: mean_y(&cpu_cut, SPP),
-        gpu_flat_mean: mean_y(&gpu_flat, SPP),
-        gpu_cut_mean: mean_y(&gpu_cut, SPP),
-        cpu_quadrant_effect: effect(&cpu_cut, &cpu_flat),
-        gpu_quadrant_effect: effect(&gpu_cut, &gpu_flat),
-    })
+    ctx.check_no_failure("tool_check::run")?;
+    Ok(result)
 }
 
 #[cfg(test)]

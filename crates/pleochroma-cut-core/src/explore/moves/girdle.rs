@@ -1,19 +1,19 @@
-//! M8, more or fewer girdle facets (blueprint 3.5), the only move that changes the outline.
+//! M8, more or fewer girdle facets, the only move that changes the outline.
 //!
 //! Two builds. **Add** doubles the girdle: a new girdle tier (`ConstraintTier::girdle`) takes an
 //! index set that sits between the facets the girdle has, at the half-width of the girdle tier it
 //! doubles, so the polygon gets more sides and no new depth is made up. **Remove** takes a clipping
 //! tier (a girdle tier besides the one that holds the polygon) away. Pinned tiers that met a girdle
-//! corner are adopted first (H2) and every picked corner the change cut away is picked again (H1).
+//! corner are adopted first and every picked corner the change cut away is picked again.
 //! The search offers the move only while the option "Keep the outline" is off; the gate then marks
 //! the candidate "Outline changed".
 
 use super::{
     Applicability, BuildRefusal, Move, Seed, SeedLimits,
     remove::{
-        SAME_TOOTH, adopt_dependants, apply_all, block_keeps_anchor, cascade_edits, code_of,
-        dependants_of, ids_of, met_picks, number_seeds, positions_of, refine_set, repick_unmet,
-        ring_gap, sorted_indices, touches_relation,
+        adopt_dependants, apply_all, block_keeps_anchor, cascade_edits, code_of, dependants_of,
+        ids_of, met_picks, number_seeds, positions_of, refine_set, repick_unmet, sorted_indices,
+        touches_relation,
     },
 };
 use crate::{
@@ -24,7 +24,7 @@ use crate::{
         helpers::{index_candidates, next_free_name},
         types::{MoveFamily, MoveParams},
     },
-    orbit::{OrbitUnit, orbit_units},
+    orbit::{OrbitUnit, SAME_POSITION_EPSILON, orbit_units, ring_distance},
 };
 use pleochroma::geometry::meet_solver::Block;
 
@@ -102,7 +102,7 @@ fn disjoint(set: &[f64], existing: &[f64], ring: f64) -> bool {
     set.iter().all(|&value| {
         existing
             .iter()
-            .all(|&other| ring_gap(value, other, ring) >= OVERLAP_TEETH)
+            .all(|&other| ring_distance(value, other, ring) >= OVERLAP_TEETH)
     })
 }
 
@@ -162,7 +162,7 @@ fn checked_set(base: &BaseAnalysis, index_set: &[f64]) -> Result<Vec<f64>, Build
     let ring = f64::from(base.design.meta.gear_teeth_abs());
     let mut set = index_set.to_vec();
     set.sort_by(f64::total_cmp);
-    set.dedup_by(|a, b| (*a - *b).abs() < SAME_TOOTH);
+    set.dedup_by(|a, b| (*a - *b).abs() < SAME_POSITION_EPSILON);
     if set.is_empty() || ring <= 0.0 || set.iter().any(|value| !value.is_finite()) {
         return Err(BuildRefusal::NoIndexSet);
     }

@@ -1,0 +1,78 @@
+import { Theme } from "../theme.slint";
+import { RoughPill, ElidedText } from "../components/rough_planner/fields.slint";
+import { ReportRow } from "../components/locate/photo_canvas.slint";
+import { StepTitle, Note, Rows } from "../components/rough_colour/parts.slint";
+import { ChipItem } from "../components/rough_colour/types.slint";
+
+export component ColourCompareStep inherits VerticalLayout {
+    in property <string> zoned_prompt;
+    in property <bool> busy;
+    in property <string> busy_reason;
+    in property <string> compare_stats;
+    in property <[ReportRow]> lovo_rows;
+    in property <[ReportRow]> model_rows;
+    in property <[ChipItem]> chips;
+    in property <[ReportRow]> warning_rows;
+
+    callback add_zones_from_prompt();
+
+    spacing: 6px;
+    if root.zoned_prompt != "": Rectangle {
+        preferred-height: prompt_text.preferred-height + 12px;
+        border-radius: Theme.radius-sm;
+        background: Theme.notice-surface;
+        prompt_text := Text {
+            x: 6px;
+            width: parent.width - 12px;
+            text: root.zoned_prompt;
+            font-size: 10px;
+            color: Theme.notice-text;
+            wrap: word-wrap;
+        }
+    }
+    if root.zoned_prompt != "": HorizontalLayout {
+        alignment: start;
+        RoughPill {
+            text: "Add Zones...";
+            hint: "Go back to the Fit step to add zones.";
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => {
+                root.add_zones_from_prompt();
+            }
+        }
+    }
+    StepTitle { text: "HOW WELL IT FITS"; }
+    Note {
+        text: root.compare_stats;
+        text_color: Theme.text-secondary;
+    }
+    Rows { rows: root.lovo_rows; }
+    StepTitle { text: "MODELS"; }
+    Rows { rows: root.model_rows; }
+    StepTitle { text: "PREDICTED COLORS"; }
+    for chip in root.chips: HorizontalLayout {
+        spacing: 6px;
+        Rectangle {
+            width: 22px;
+            height: 22px;
+            border-radius: 3px;
+            background: chip.swatch;
+        }
+        VerticalLayout {
+            ElidedText {
+                text: chip.label;
+                font_size: 10px;
+                font_weight: 700;
+                tip: true;
+            }
+            ElidedText {
+                text: chip.text;
+                font_size: 10px;
+                text_color: Theme.text-muted;
+                tip: true;
+            }
+        }
+    }
+    Rows { rows: root.warning_rows; }
+}

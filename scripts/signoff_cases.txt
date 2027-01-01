@@ -1,0 +1,40 @@
+# The cases a sign-off round has to run, read by `scripts/check_tool.py signoff`
+# (scripts/run_all_checks.sh --parts clippy,signoff).
+#
+#   TARGET  FEATURES  case         NAME    the exact test is listed and passes
+#   TARGET  FEATURES  family       PREFIX  all listed members finish and at least one passes
+#   TARGET  FEATURES  conditional  NAME    a possible skip requires a named receipt
+#
+# FEATURES identifies the Cargo selection (default features and the explicitly requested ones).
+# An explicitly required conditional case must pass with a reached receipt. A family may
+# include an explicitly skipped or ignored member if another member genuinely passed.
+#
+# TARGET is the package folder and the root file of the target. A change of a module path
+# changes it here too (crates/pleochroma/tests/check_tool_facts/signoff.rs holds the names of
+# pleochroma to the sources).
+
+# The generated shaders.
+crates/pleochroma:src/lib.rs default,pleochroma/gpu family renderer::shader_validation_tests::
+crates/pleochroma:src/lib.rs default,pleochroma/gpu family renderer::shader_validation_layout_tests::
+crates/pleochroma:src/lib.rs default,pleochroma/gpu family renderer::shader_validation_sorted_tests::
+crates/pleochroma:src/lib.rs default,pleochroma/gpu family renderer::shader_validation_whitted_tests::
+crates/pleochroma:src/lib.rs default,pleochroma/gpu case renderer::shader_validation_tests::array_rule::global::no_function_holds_passes_or_returns_an_array
+
+# Device tests within the generated-shader family.
+crates/pleochroma:src/lib.rs default,pleochroma/gpu conditional renderer::shader_validation_tests::array_rule::tables::hoist_reset::probe::a_disabled_part_clears_all_eight_lanes_of_its_tables_on_the_device
+crates/pleochroma:src/lib.rs default,pleochroma/gpu conditional renderer::shader_validation_tests::halo_frame::device::each_halo_site_draws_only_for_an_anisotropic_lobe_on_the_device
+crates/pleochroma:src/lib.rs default,pleochroma/gpu conditional renderer::shader_validation_tests::oriented_ir::device::an_empty_medium_changes_the_oriented_scatter_and_not_the_plain_haze
+crates/pleochroma:src/lib.rs default,pleochroma/gpu conditional renderer::shader_validation_tests::text_pins::zero_inputs::device::a_zero_refraction_vector_stays_zero_on_the_device
+crates/pleochroma:src/lib.rs default,pleochroma/gpu conditional renderer::shader_validation_tests::text_pins::zero_inputs::device::zero_tray_extents_take_the_fallback_on_the_device
+crates/pleochroma:src/lib.rs default,pleochroma/gpu conditional renderer::shader_validation_tests::zone_slots::wgsl_annular_boundary_runs_own_the_same_slots_as_the_point_rule
+crates/pleochroma:src/lib.rs default,pleochroma/gpu conditional renderer::shader_validation_tests::zone_slots::wgsl_soft_opaque_gradient_agrees_with_a_closed_form_event_rate
+crates/pleochroma:src/lib.rs default,pleochroma/gpu conditional renderer::shader_validation_tests::zone_slots::wgsl_thin_layer_preserves_companion_depth_when_position_rounds_to_the_boundary
+
+# The interior extent limits.
+crates/pleochroma:src/lib.rs default,pleochroma/gpu case renderer::gpu_backend::limits::tests::the_play_of_color_decline_keeps_no_memory_between_calls
+crates/pleochroma:src/lib.rs default,pleochroma/gpu case renderer::gpu_backend::limits::tests::the_play_of_color_decline_uses_the_extent_of_the_scene
+
+# The thread locals, one test per crate.
+crates/pleochroma:tests/thread_locals_are_listed.rs default,pleochroma/gpu case every_thread_local_of_this_crate_is_listed_with_its_reason
+crates/pleochroma-formats:tests/thread_locals_are_listed.rs default,pleochroma/gpu case every_thread_local_of_this_crate_is_listed_with_its_reason
+crates/pleochroma-update:tests/thread_locals_are_listed.rs default,pleochroma/gpu case every_thread_local_of_this_crate_is_listed_with_its_reason

@@ -1,35 +1,30 @@
 //! Off-UI-thread computation of the Tilt Performance dialog's full-axis (±90°, 1° step)
 //! sweeps for all four `pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG` axes.
 //!
-//! One sample point (`evaluate_gem_optical_metrics`, round brilliant/diamond, release,
-//! single-threaded) measures ~1.875 ms, so one full single-threaded sweep (181 points on each
-//! of four axes) costs ~1.36 seconds. The sweep is threaded and skips the Fire/scintillation
-//! tracing it never reads, so it finishes well under that on a multi-core machine. The
-//! single-thread cost is still a visible wait on small machines, which is why:
+//! A full 721-pose sweep took about 29.5 s in the 16-thread Linux optical-model-2 reference
+//! run on a 12-tier rutile design. The matching one-thread run took about 252 s. The sweep
+//! traces the three figures the dialog needs and skips fire and scintillation.
 //!
-//! - This work runs on its own `std::thread::spawn` worker, never the UI thread.
-//! - `AxesCacheKey`/`launched_key` short-circuit re-opening the dialog (or a `changed`
-//!   re-fire with unchanged inputs) against a second ~1.4s sweep. `AxesCacheKey` keys on the
+//! - This work runs on one dedicated worker thread ([`sweep_worker`]), never the UI thread. The
+//!   worker has a single pending slot, so a burst of edits never has more than one sweep running
+//!   and one waiting, and a running sweep stops at its next pose batch once it is superseded.
+//! - [`SweepLedger`] reuses the measured curves when the dialog reopens or a `changed`
+//!   handler runs with the same inputs. `AxesCacheKey` keys on the
 //!   fully resolved [`GemMaterial`], not its display name: a custom material can be edited
 //!   (RI, birefringence, dispersion, ...) while a tier keeps its name, and a name-only key would
-//!   show curves for a material the stone no longer has. [`should_recompute_axes`] is the pure
-//!   dedup decision.
-//! - The `generation` counter abandons a stale in-flight sweep: a superseded sweep landing
+//!   show curves for a material the stone no longer has.
+//! - The ledger's launch number abandons a stale in-flight sweep: a superseded sweep landing
 //!   after the user changed material, orbited or reopened against other geometry would be a
-//!   visible glitch.
-//! - `PerformanceGraphDialog.extra_axes_loading` shows for the whole sweep, which takes over
-//!   a second.
+//!   visible glitch. An input that cannot be measured (no solve, no geometry, a scene that
+//!   does not capture) abandons the running and pending sweeps too ([`SweepState::withdraw`]),
+//!   so an earlier sweep cannot land afterwards and mark the curves of another design fresh.
+//! - `TiltModel.extra_axes_loading` shows for the whole sweep, and the status strip shows
+//!   the share of the poses.
 //!
-//! All four axes are swept the same way, axis 0 included, rather than reusing the live render
-//! thread's positive-half value (`graph_brilliance` and friends, still computed every frame for
-//! the side panel's mini tilt chart): that value cannot supply the negative half a
-//! full-axis sweep needs. One code path, one cache key and one generation counter avoid reusing
-//! a value that may be mid-update, at the cost of one redundant positive-half sweep of axis 0
-//! (~12% of the ~724 raytrace evaluations per run).
+//! All four axes are swept the same way, axis 0 included, through one code path, one cache key
+//! and one launch number.
 //!
-//! The curves are scored under the tilt standard
-//! ([`pleochroma_cut_core::optimize::canonical_environment`]: the grading preset at the canonical
-//! light pose with the default 16-degree head shadow), never under the viewport's lighting, light
+//! The curves are scored under the tilt standard, never under the viewport's lighting, light
 //! pose, head-shadow size or HDR map. So the curves of two designs compare, they equal the
 //! library's stored curves for the same stone, and changing the view does not re-launch a sweep.
 //! The cache key is therefore only the stone and its resolved material.
@@ -39,14 +34,24 @@
 //! `FinishedStone` and into the cache key ([`stone_key`]), so the curves describe the frosted
 //! stone the viewport draws and a frosting change re-launches them.
 
+use crate::gui::messages::MessageKind;
+use super::{
+    extras::{self, SweepExtras},
+    measurements::TiltMeasurements,
+    tilt_hover_preview::HoverPreview,
+};
 #[cfg(test)]
-use crate::bridge::render_thread::resolve_material_with_override;
+use pleochroma::render_setup::find_material;
 use crate::{
-    ActivityModel, MainWindow, TiltModel, bridge::render_thread::RenderContext,
-    gui::optics::curve_path::full_axis_curve_path, settings::SettingsPersister,
+    ActivityModel, LibraryModel, MainWindow, TiltModel,
+    bridge::render_thread::{PlanesOwner, RenderContext},
+    settings::SettingsPersister,
 };
 use pleochroma::{
-    color::metrics::{FinishedStone, evaluate_all_axes_profiles_finished_threaded},
+    color::metrics::{
+        AxisProfile, FinishedStone, SweepProgress, WorkerSpawnError,
+        evaluate_all_axes_profiles_stepped_finished_threaded,
+    },
     geometry::{
         plane::GpuFacetPlane,
         tool::{StoneGeometry, ToolPrimitive},
@@ -54,36 +59,17 @@ use pleochroma::{
     optics::{materials::GemMaterial, raytracer::FacetFinish},
     render_setup::hash_geometry,
 };
-use pleochroma_cut_core::optimize::canonical_environment;
 use pleochroma_solid::preview::StoneGeometryBuf;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, SharedString};
 use std::{
+    cell::Cell,
     hash::{DefaultHasher, Hash, Hasher},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    rc::Rc,
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicU64},
+    time::Duration,
 };
-
-/// Cheap identity for "would recomputing the four full-axis sweeps produce a different
-/// result": the stone and its resolved material. The lighting is the fixed tilt standard, so no
-/// view setting is part of it (see this module's doc comment).
-#[derive(Clone, PartialEq)]
-struct AxesCacheKey {
-    /// The fully resolved material (`resolve_material`'s output), not its display name:
-    /// `GemMaterial`'s field-by-field `PartialEq` makes an edit to a custom material's optics
-    /// under the same name a cache-key change.
-    material: GemMaterial,
-    planes_hash: u64,
-}
-
-/// Whether a fresh four-axis sweep for `requested` is needed, given what was last launched
-/// (`current`). `true` means the ~1.36s sweep must run; `false` means the `graph_*_extra_axes`
-/// data already describes exactly this material and geometry. Kept pure so it is testable.
-#[must_use]
-fn should_recompute_axes(current: Option<&AxesCacheKey>, requested: &AxesCacheKey) -> bool {
-    current != Some(requested)
-}
+use ledger::{AxesCacheKey, SweepLedger, Wanted, locked};
+use sweep_worker::{SweepJob, SweepTicket, SweepWorker};
 
 /// The identity of the stone a sweep describes: [`hash_geometry`] of its planes and tools,
 /// extended by which facets are frosted when any are.
@@ -110,25 +96,59 @@ fn stone_key(geom: StoneGeometry<'_>, finishes: &[FacetFinish]) -> u64 {
 /// full 181-point ±90° profile.
 pub(in crate::gui) type AxisCurveRows = Vec<[f32; 181]>;
 
+/// How a sweep of the four axes ended.
+#[derive(Debug)]
+pub(in crate::gui) enum Swept {
+    /// The four axes with their extras.
+    Axes(Vec<AxisProfile>),
+    /// A newer request stopped the sweep.
+    Superseded,
+    /// The system refused a worker thread; why.
+    NotStarted(String),
+}
+
+/// The sweep's own answer as a [`Swept`].
+fn swept(result: Result<Option<Vec<AxisProfile>>, WorkerSpawnError>) -> Swept {
+    match result {
+        Ok(Some(axes)) => Swept::Axes(axes),
+        Ok(None) => Swept::Superseded,
+        Err(error) => Swept::NotStarted(error.to_string()),
+    }
+}
+
 /// Sweeps all four [`pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG`] axes, each a full
-/// 181-point ±90° profile,
-/// returning `(brilliance, extinction, windowing)` rows in axis order.
+/// 181-point ±90° profile, returning the axes in order with their extras; [`split_axes`] gives
+/// the `(brilliance, extinction, windowing)` rows of them.
 ///
 /// `stone` carries the facet finishes of the stone on screen (the frosted-girdle toggle and the
 /// design's authored frosting), so the curves describe the frosted stone the viewport shows.
-/// Scored under the tilt standard ([`canonical_environment`]), whatever the viewport shows.
-pub(in crate::gui) fn sweep_all_axes(
+/// Scored under the tilt standard, whatever the viewport shows.
+///
+/// A stone with no geometry has no measured curve: [`split_axes`] gives three empty row
+/// sets, never the placeholder curves of the sweep.
+///
+/// `step` gets the progress before every pose and stops the sweep with `false`.
+/// `Superseded` when it did; `NotStarted` when the system refused a worker thread.
+pub(in crate::gui) fn sweep_all_axes_while(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
-) -> (AxisCurveRows, AxisCurveRows, AxisCurveRows) {
+    step: &mut dyn FnMut(SweepProgress) -> bool,
+) -> Swept {
     // The sweep itself lives in `pleochroma::color::metrics` (the browser app's Worker
-    // runs the same one); this only splits its axes into the dialog's three row sets.
-    let axes = evaluate_all_axes_profiles_finished_threaded(
-        stone,
-        material,
-        canonical_environment(),
-        None,
-    );
+    // runs the same one).
+    swept(evaluate_all_axes_profiles_stepped_finished_threaded(
+        stone, material, None, step,
+    ))
+}
+
+/// Splits the four measured axes into the dialog's three row sets; none when any axis was not
+/// measured.
+pub(in crate::gui) fn split_axes(
+    axes: Vec<AxisProfile>,
+) -> (AxisCurveRows, AxisCurveRows, AxisCurveRows) {
+    if !axes.iter().all(|axis| axis.measured) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let mut brilliance_rows: AxisCurveRows = Vec::with_capacity(axes.len());
     let mut extinction_rows: AxisCurveRows = Vec::with_capacity(axes.len());
     let mut windowing_rows: AxisCurveRows = Vec::with_capacity(axes.len());
@@ -140,16 +160,44 @@ pub(in crate::gui) fn sweep_all_axes(
     (brilliance_rows, extinction_rows, windowing_rows)
 }
 
-/// Handles `on_request_tilt_profile_axes`: checks `launched_key` for a duplicate request, then
-/// spawns the background sweep and pushes its results back to the UI thread once done (a result
-/// superseded by a newer request via `generation` is dropped). See
-/// [`setup_tilt_profile_callback`] for the full behaviour.
+/// Handles a request for the curves: asks the ledger whether these inputs need a sweep, then
+/// launches it on the worker and pushes its results back to the UI thread once done (a result
+/// superseded by a newer request is dropped). `again` sweeps also when the curves on screen
+/// describe the inputs already. The module doc has the full behaviour.
 fn handle_request_tilt_profile_axes(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    launched_key: &Arc<Mutex<Option<AxesCacheKey>>>,
-    completed_key: &Arc<Mutex<Option<AxesCacheKey>>>,
-    generation: &Arc<AtomicU64>,
+    state: &SweepState,
+    again: bool,
+) {
+    // Every claim of new planes with the dialog open comes through here.
+    if let Some(hover) = &state.hover {
+        hover.scene_moved();
+    }
+    ask_for_curves(
+        ui,
+        render_ctx,
+        state,
+        again,
+        crate::gui::editor::finished_stone_then,
+    );
+}
+
+/// What runs before a solve of the finished stone is waited for.
+type WhileSolving = Box<dyn FnOnce(&MainWindow)>;
+/// What gets the finished stone.
+type WithStone = Box<dyn FnOnce(&MainWindow, crate::gui::editor::Finished)>;
+
+/// Asks for the finished stone with `ask` ([`finished_stone_then`] in the app) and goes on with
+/// its answer.
+///
+/// [`finished_stone_then`]: crate::gui::editor::finished_stone_then
+fn ask_for_curves(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    state: &SweepState,
+    again: bool,
+    ask: impl FnOnce(&MainWindow, &Arc<Mutex<RenderContext>>, WhileSolving, WithStone),
 ) {
     // The curves describe the FINISHED gem, whatever the Cut slider says: they are printed
     // on the tilt video, which shows the finished gem (`gui::editor::finished_stone`). Asked
@@ -157,27 +205,85 @@ fn handle_request_tilt_profile_axes(
     // cut back and no current solve in the editor's cache, the stone comes from the solve
     // worker and the rest of this request runs when it lands (never a solve on this
     // thread); the request is the same one, so the dedup keys below still apply.
+    if !can_measure(ui, render_ctx) {
+        state.withdraw(ui);
+        return;
+    }
     let render_ctx_later = Arc::clone(render_ctx);
-    let launched_key = Arc::clone(launched_key);
-    let completed_key = Arc::clone(completed_key);
-    let generation = Arc::clone(generation);
-    crate::gui::editor::finished_stone_then(
+    let state = state.clone();
+    // The number of the wait that was shown; stays `None` when the stone is there at once.
+    let waiting = Rc::new(Cell::new(None));
+    let shown = Rc::clone(&waiting);
+    let waiter = state.clone();
+    ask(
         ui,
         render_ctx,
-        |_| {},
-        move |ui, finished| match axes_step(finished) {
-            AxesStep::Sweep(finished) => request_axes_for_stone(
+        Box::new(move |ui: &MainWindow| shown.set(Some(waiter.wait_for_solve(ui)))),
+        Box::new(move |ui: &MainWindow, finished| {
+            continue_request(
                 ui,
                 &render_ctx_later,
-                &launched_key,
-                &completed_key,
-                &generation,
-                finished.as_ref(),
-            ),
-            AxesStep::MarkStale => ui.global::<TiltModel>().set_curves_stale(true),
-            AxesStep::Skip => {}
-        },
+                &state,
+                axes_step(finished),
+                waiting.get(),
+                again,
+            );
+        }),
     );
+}
+
+/// What the dialog does with the finished stone's outcome. `waiting` is the number of the wait
+/// that [`SweepState::wait_for_solve`] showed, `None` when the stone was there at once.
+fn continue_request(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    state: &SweepState,
+    step: AxesStep,
+    waiting: Option<u64>,
+    again: bool,
+) {
+    if waiting.is_some_and(|number| !state.lock().is_newest(number)) {
+        return;
+    }
+    match step {
+        AxesStep::Sweep(finished) => {
+            request_axes_for_stone(ui, render_ctx, state, finished.as_ref(), again);
+        }
+        AxesStep::MarkStale { told } => {
+            state.withdraw(ui);
+            if let Some(told) = told {
+                crate::gui::show_toast(ui, &told, MessageKind::Error);
+            }
+        }
+        AxesStep::Skip => {
+            let ended = end_of_skip(&state.lock(), waiting);
+            if ended {
+                ui.global::<TiltModel>().set_extra_axes_loading(false);
+            }
+        }
+        AxesStep::Later => {
+            let number = state.withdraw(ui);
+            let weak = ui.as_weak();
+            let render_ctx = Arc::clone(render_ctx);
+            let state = state.clone();
+            // In the next turn of the event loop no callback of the editor is running.
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                let current = state.lock().is_newest(number);
+                if current
+                    && let Some(ui) = weak.upgrade()
+                    && ui.global::<TiltModel>().get_dialog_open()
+                {
+                    handle_request_tilt_profile_axes(&ui, &render_ctx, &state, again);
+                }
+            });
+        }
+    }
+}
+
+/// Whether a solve that was skipped ends the wait with the number `waiting`: after a newer
+/// request the dialog's state belongs to that one.
+fn end_of_skip(ledger: &SweepLedger, waiting: Option<u64>) -> bool {
+    waiting.is_some_and(|number| ledger.is_newest(number))
 }
 
 /// What a tilt-curve request does once the finished stone's outcome is known.
@@ -186,18 +292,19 @@ enum AxesStep {
     /// Dedup against the last launch and sweep this stone (`None`: the render context
     /// already holds the finished stone).
     Sweep(Option<StoneGeometryBuf>),
-    /// There is no finished stone to sweep (the design does not solve): the curves on screen
-    /// no longer describe the design, so say so. The viewport's own banner tells the cutter
-    /// why.
-    MarkStale,
-    /// The design changed while its stone was being solved. The newer edit's own viewport
-    /// push has already asked for ITS sweep; launching one for the superseded design would
-    /// bump the sweep generation and make that newer sweep land as "superseded", leaving the
-    /// dialog showing the curves of the design one edit ago as if they were current. Does
-    /// nothing at all, so the generation counter is not touched. The same for a solve the
-    /// worker displaced for a newer request: no stone came back, and the next viewport push
-    /// asks again.
+    /// There is no finished stone to sweep (the design does not solve, or its solve could not
+    /// start): the curves on screen may not describe the design, so say so. For a design that
+    /// does not solve, the viewport's own banner tells the cutter why.
+    MarkStale {
+        /// The sentence still to be told: why the solve could not start.
+        told: Option<String>,
+    },
+    /// The design changed while its stone was being solved, or the solve was displaced. The
+    /// newer edit asks for its own sweep. If none follows, the wait ends here with the curves
+    /// marked stale. The same for a window that is closing.
     Skip,
+    /// The editor was busy: the request is repeated in the next turn of the event loop.
+    Later,
 }
 
 /// The decision of [`handle_request_tilt_profile_axes`]' continuation, pure so it can be
@@ -206,12 +313,21 @@ fn axes_step(finished: crate::gui::editor::Finished) -> AxesStep {
     use crate::gui::editor::Withheld;
     match finished {
         Ok(stone) => AxesStep::Sweep(stone),
-        Err(Withheld::Stale | Withheld::Displaced) => AxesStep::Skip,
-        Err(Withheld::Unsolvable(_)) => AxesStep::MarkStale,
+        Err(
+            Withheld::Stale
+            | Withheld::Displaced
+            | Withheld::ViewportMoved
+            | Withheld::WindowClosed,
+        ) => AxesStep::Skip,
+        Err(Withheld::Busy) => AxesStep::Later,
+        Err(Withheld::Unsolvable(_)) => AxesStep::MarkStale { told: None },
+        Err(Withheld::NotStarted(sentence)) => AxesStep::MarkStale {
+            told: Some(sentence),
+        },
     }
 }
 
-/// The material the tilt sweep traces: the resolved one (`resolve_material_with_override`),
+/// The material the tilt sweep traces: the resolved one,
 /// sized by the stone-size rule of the render's own override step
 /// (`render_setup::material_for_stone`), so the curves are scored in the absorption the render
 /// shows and a sized Emerald sweeps as dark as it renders. `None` when nothing resolves.
@@ -227,12 +343,9 @@ fn tilt_sweep_material(
     stone_width_mm: f32,
     planes: &[GpuFacetPlane],
 ) -> Option<GemMaterial> {
-    let material = resolve_material_with_override(
-        &GemMaterial::all_materials(),
-        custom_materials,
-        material_override,
-        material_name,
-    )?;
+    let material = material_override
+        .or_else(|| find_material(custom_materials, material_name))?
+        .clone();
     Some(pleochroma::render_setup::material_for_stone(
         material,
         stone_width_mm,
@@ -246,11 +359,14 @@ fn tilt_sweep_material(
 fn request_axes_for_stone(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    launched_key: &Arc<Mutex<Option<AxesCacheKey>>>,
-    completed_key: &Arc<Mutex<Option<AxesCacheKey>>>,
-    generation: &Arc<AtomicU64>,
+    state: &SweepState,
     finished: Option<&StoneGeometryBuf>,
+    again: bool,
 ) {
+    if !can_measure(ui, render_ctx) {
+        state.withdraw(ui);
+        return;
+    }
     let scene =
         match crate::bridge::export_thread::SceneSnapshot::capture_finished(render_ctx, finished) {
             Ok(scene) => scene,
@@ -258,94 +374,157 @@ fn request_axes_for_stone(
                 // The curves on screen no longer describe this design, so say so instead of
                 // dropping the request silently.
                 tracing::warn!(%reason, "tilt curves: the scene could not be captured");
-                ui.global::<TiltModel>().set_curves_stale(true);
+                state.withdraw(ui);
                 return;
             }
         };
     if scene.active_planes.is_empty() {
         // No geometry: a sweep would return the neutral placeholders, which are not curves of
         // any stone, so the curves on screen are marked stale instead.
-        ui.global::<TiltModel>().set_curves_stale(true);
+        state.withdraw(ui);
         return;
     }
     let planes = Arc::new(scene.active_planes);
     let tools = Arc::new(scene.tools);
     let facet_finishes = Arc::new(scene.facet_finishes);
     let material = scene.material;
-    let key = AxesCacheKey {
-        material: material.clone(),
-        // `hash_geometry` is `hash_planes` for a planar stone, so its keys are unchanged; a
-        // frosted stone's finishes are mixed in (`stone_key`), so frosting a facet or toggling
-        // the frosted girdle re-launches the sweep.
-        planes_hash: stone_key(
-            StoneGeometry {
-                planes: &planes,
-                tools: &tools,
-            },
-            &facet_finishes,
-        ),
+    let key = measurement_key(&planes, &tools, &facet_finishes, &material);
+    // Whether the curves on screen (the last sweep that FINISHED) describe these inputs.
+    // Pushed also when nothing is launched below: a stale curve stays stale until a fresh
+    // sweep lands. The further curves and the tilt to window are shown for the inputs they
+    // were measured for, or not at all.
+    let (stale_now, landed_extras) = {
+        let ledger = state.lock();
+        let outdated = !ledger.describes(&key);
+        let extras = ledger
+            .landed()
+            .filter(|_| !outdated)
+            .and_then(|landed| landed.extras.clone());
+        drop(ledger);
+        (outdated, extras)
     };
-    // Whether the curves already on screen (`completed_key`, the last sweep that
-    // actually FINISHED and pushed `graph_*` rows -- as opposed to `launched_key`
-    // below, which flips as soon as a sweep merely STARTS) still describe these
-    // exact inputs. Pushed unconditionally, even when the dedup check just below
-    // decides nothing needs to run: a stale curve stays stale until a fresh sweep
-    // actually completes, it doesn't clear itself just because nothing new was
-    // launched this time.
-    let stale_now = should_recompute_axes(
-        completed_key
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref(),
-        &key,
-    );
     ui.global::<TiltModel>().set_curves_stale(stale_now);
-    {
-        let mut launched = launched_key.lock().unwrap();
-        if !should_recompute_axes(launched.as_ref(), &key) {
-            // Already computed (or currently computing) for these exact inputs.
+    publish_extras(ui, &state.ledger, landed_extras.as_ref());
+    // Each guard ends with its statement: no window call runs under the ledger's lock.
+    let wanted = state.lock().request(&key, again);
+    let my_generation = match wanted {
+        Wanted::OnScreen => {
+            state.worker.cancel(ui);
+            let model = ui.global::<TiltModel>();
+            model.set_extra_axes_loading(false);
+            model.set_curves_problem(SharedString::new());
             return;
         }
-        *launched = Some(key.clone());
-    }
-
-    let my_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let generation = generation.clone();
+        Wanted::Running => return,
+        Wanted::Launch(number) => number,
+    };
+    let newest = state.lock().newest();
     ui.global::<TiltModel>().set_extra_axes_loading(true);
-    // This ~1.36s sweep reports no completion fraction (see the module doc
-    // comment), so it registers indeterminate -- `ui/models/activity.slint`'s own
-    // doc comment on `start_external`/`finish_external` explains why this crosses
-    // through the Slint global rather than `gui::editor::activity::
-    // ActivityRegistry` directly (this module is outside `gui::editor`'s module
-    // tree). Not cancellable: the sweep has no cancel probe of its own, only
-    // supersession via `generation`.
+    // Before the launch: a refused one writes the reason again.
+    ui.global::<TiltModel>()
+        .set_curves_problem(SharedString::new());
+    // The strip shows the share of the poses, and a newer request stops the sweep.
+    // The entry crosses through the Slint global because this
+    // module is outside `gui::editor`'s module tree (`ui/models/activity.slint`).
     let activity_id = ui.global::<ActivityModel>().invoke_start_external(
         "tilt_curve".into(),
         "Computing tilt curves".into(),
         false,
     );
-    let ui_weak_bg = ui.as_weak();
-
-    spawn_tilt_profile_sweep(
-        SweepRequest {
+    let job = SweepJob {
+        request: SweepRequest {
             planes,
             tools,
             finishes: facet_finishes,
             material,
             key,
         },
-        SweepBookkeeping {
-            generation,
-            my_generation,
-            completed_key: Arc::clone(completed_key),
-            activity_id,
+        ticket: SweepTicket {
+            ui: ui.as_weak(),
+            bookkeeping: SweepBookkeeping {
+                ledger: Arc::clone(&state.ledger),
+                newest,
+                my_generation,
+                activity_id,
+            },
         },
-        ui_weak_bg,
-    );
+    };
+    if let Some((ticket, reason)) = state.worker.submit(ui, job) {
+        ticket.show_failure(ui, &reason);
+    }
 }
 
-/// The per-sweep inputs of [`spawn_tilt_profile_sweep`], bundled to keep its signature short;
-/// see [`SweepBookkeeping`] for the rest.
+/// The sweep bookkeeping of one dialog, shared by its callbacks.
+#[derive(Clone)]
+struct SweepState {
+    /// Which sweep is under way and which one is on screen. Behind a mutex because a landing
+    /// travels through the event loop.
+    ledger: Arc<Mutex<SweepLedger>>,
+    worker: Arc<SweepWorker>,
+    /// The hover pictures of the same dialog, which follow the stone with the curves.
+    hover: Option<Rc<HoverPreview>>,
+}
+
+impl SweepState {
+    fn new() -> Self {
+        Self::with_worker(SweepWorker::new())
+    }
+
+    fn with_worker(worker: SweepWorker) -> Self {
+        Self {
+            ledger: Arc::default(),
+            worker: Arc::new(worker),
+            hover: None,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SweepLedger> {
+        locked(&self.ledger)
+    }
+
+    /// An input that cannot be measured: every launched sweep is abandoned (it stops at its
+    /// next batch and lands nowhere), and the curves on screen no longer describe the design,
+    /// so say so, take down the further curves and the tilt to window, and stop the loading
+    /// indicator of the abandoned sweep (which no longer lands to stop it). Returns the number
+    /// of the withdrawal.
+    fn withdraw(&self, ui: &MainWindow) -> u64 {
+        let number = self.cancel_pending(ui);
+        let model = ui.global::<TiltModel>();
+        model.set_extra_axes_loading(false);
+        model.set_curves_stale(true);
+        model.set_curves_problem(SharedString::new());
+        publish_extras(ui, &self.ledger, None);
+        number
+    }
+
+    fn cancel_pending(&self, ui: &MainWindow) -> u64 {
+        let number = self.lock().withdraw();
+        self.worker.cancel(ui);
+        number
+    }
+
+    /// Shows that the curves wait for the finished stone: they are stale and the dialog is
+    /// loading. Returns the number of the wait.
+    fn wait_for_solve(&self, ui: &MainWindow) -> u64 {
+        let number = self.withdraw(ui);
+        ui.global::<TiltModel>().set_extra_axes_loading(true);
+        number
+    }
+}
+
+/// Writes `wanted` into the window's model unless the model holds it already.
+fn publish_extras(
+    ui: &MainWindow,
+    ledger: &Mutex<SweepLedger>,
+    wanted: Option<&Arc<SweepExtras>>,
+) {
+    let changed = locked(ledger).show(wanted.cloned());
+    if changed {
+        extras::publish(ui, wanted.map(Arc::as_ref));
+    }
+}
+
+/// The per-sweep inputs of a [`SweepJob`]; see [`SweepBookkeeping`] for the rest.
 struct SweepRequest {
     planes: Arc<Vec<GpuFacetPlane>>,
     /// The concave tools cut out of `planes`; empty for a planar stone.
@@ -353,22 +532,19 @@ struct SweepRequest {
     /// The per-facet finishes of the stone on screen; empty when no facet is frosted.
     finishes: Arc<Vec<FacetFinish>>,
     material: GemMaterial,
-    /// The exact [`AxesCacheKey`] this sweep was launched for -- stamped into
-    /// [`SweepBookkeeping::completed_key`] once the sweep actually lands, so a
-    /// later staleness check (`request_axes_for_stone`'s own
-    /// `stale_now`) compares against what ACTUALLY finished, not merely what was
-    /// last launched.
+    /// The exact [`AxesCacheKey`] this sweep was launched for, which the ledger keeps once the
+    /// sweep lands.
     key: AxesCacheKey,
 }
 
-/// The generation/activity/cache-key bookkeeping [`spawn_tilt_profile_sweep`] needs
-/// beyond the sweep's own inputs -- see [`SweepRequest`].
+/// The ledger, launch number and activity a [`SweepJob`] needs beyond the sweep's own
+/// inputs -- see [`SweepRequest`].
+#[derive(Clone)]
 struct SweepBookkeeping {
-    generation: Arc<AtomicU64>,
+    ledger: Arc<Mutex<SweepLedger>>,
+    /// The number of the newest launch or withdrawal, shared with the ledger.
+    newest: Arc<AtomicU64>,
     my_generation: u64,
-    /// Set to `Some(request.key)` once this sweep's results are actually pushed --
-    /// see [`SweepRequest::key`]'s own doc comment.
-    completed_key: Arc<Mutex<Option<AxesCacheKey>>>,
     /// The [`crate::ActivityModel`] id [`request_axes_for_stone`]
     /// registered for this sweep via `invoke_start_external` -- finished here
     /// regardless of whether the result is applied or dropped as stale (an
@@ -377,199 +553,225 @@ struct SweepBookkeeping {
     activity_id: i32,
 }
 
-/// The background-thread half of [`request_axes_for_stone`]: runs the four-curve sweep off the
-/// UI thread, then pushes the results back via `upgrade_in_event_loop`, dropping a result that a
-/// newer request superseded (see `generation` on [`setup_tilt_profile_callback`]).
-fn spawn_tilt_profile_sweep(
-    request: SweepRequest,
-    bookkeeping: SweepBookkeeping,
-    ui_weak_bg: slint::Weak<MainWindow>,
-) {
-    let SweepRequest {
-        planes,
-        tools,
-        finishes,
-        material,
-        key,
-    } = request;
-    let SweepBookkeeping {
-        generation,
-        my_generation,
-        completed_key,
-        activity_id,
-    } = bookkeeping;
-    std::thread::spawn(move || {
-        let (brilliance_rows, extinction_rows, windowing_rows) = sweep_all_axes(
-            FinishedStone::new(
-                StoneGeometry {
-                    planes: &planes,
-                    tools: &tools,
-                },
-                &finishes,
-            ),
-            &material,
-        );
-
-        let brilliance_paths: Vec<SharedString> = brilliance_rows
-            .iter()
-            .map(|row| full_axis_curve_path(row).into())
-            .collect();
-        let extinction_paths: Vec<SharedString> = extinction_rows
-            .iter()
-            .map(|row| full_axis_curve_path(row).into())
-            .collect();
-        let windowing_paths: Vec<SharedString> = windowing_rows
-            .iter()
-            .map(|row| full_axis_curve_path(row).into())
-            .collect();
-
-        let to_model_rows = |rows: Vec<[f32; 181]>| -> ModelRc<ModelRc<f32>> {
-            ModelRc::new(VecModel::from(
-                rows.into_iter()
-                    .map(|row| ModelRc::new(VecModel::from(row.to_vec())))
-                    .collect::<Vec<_>>(),
-            ))
-        };
-
-        let _ = ui_weak_bg.upgrade_in_event_loop(move |ui| {
-            // Finished regardless of whether this result is superseded below --
-            // an abandoned sweep still stops "running" from the status strip's
-            // point of view.
-            ui.global::<ActivityModel>()
-                .invoke_finish_external(activity_id);
-            if generation.load(Ordering::SeqCst) != my_generation {
-                // Superseded by a newer request -- drop this stale result rather
-                // than overwriting whatever the newer computation lands.
-                return;
-            }
-            ui.global::<TiltModel>()
-                .set_graph_brilliance_extra_axes(to_model_rows(brilliance_rows));
-            ui.global::<TiltModel>()
-                .set_graph_extinction_extra_axes(to_model_rows(extinction_rows));
-            ui.global::<TiltModel>()
-                .set_graph_windowing_extra_axes(to_model_rows(windowing_rows));
-            ui.global::<TiltModel>()
-                .set_graph_brilliance_extra_paths(ModelRc::new(VecModel::from(brilliance_paths)));
-            ui.global::<TiltModel>()
-                .set_graph_extinction_extra_paths(ModelRc::new(VecModel::from(extinction_paths)));
-            ui.global::<TiltModel>()
-                .set_graph_windowing_extra_paths(ModelRc::new(VecModel::from(windowing_paths)));
-            ui.global::<TiltModel>().set_extra_axes_loading(false);
-            // See `SweepRequest::key`'s own doc comment: this is what a LATER
-            // sweep's own staleness check compares against.
-            *completed_key
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
-            ui.global::<TiltModel>().set_curves_stale(false);
-        });
-    });
-}
-
-/// Wires `MainWindow::request_tilt_profile_axes` to a background computation of all four
-/// full-axis (±90°, 1° step) tilt-elevation sweeps, pushing the results into
-/// `graph_*_extra_axes`/`graph_*_extra_paths` (and `extra_axes_loading` around the computation)
-/// once done.
+/// Wires the callbacks of `TiltModel` that sweep, recompute and copy the tilt curves.
 pub(in crate::gui) fn setup_tilt_profile_callback(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     settings_store: &Arc<SettingsPersister>,
+    hover: &Rc<HoverPreview>,
 ) {
-    // `Some(key)` once a request for exactly these inputs has been launched (whether
-    // or not it has finished yet) -- deduplicates re-opening the dialog against the
-    // same geometry/material/light without a second ~1.36s background sweep.
-    let launched_key: Arc<Mutex<Option<AxesCacheKey>>> = Arc::new(Mutex::new(None));
-    // Cloned out before `on_request_tilt_profile_axes` moves the original in below --
-    // `on_rerender_curve_with_current_material` needs its own handle to force a fresh
-    // sweep regardless of what the dedup check thinks.
-    let launched_key_for_rerender = Arc::clone(&launched_key);
-    // `Some(key)` once a sweep for exactly these inputs has actually LANDED (as
-    // opposed to `launched_key`, which flips the instant one merely starts) --
-    // see `TiltModel.curves_stale`'s own staleness check in
-    // `request_axes_for_stone`.
-    let completed_key: Arc<Mutex<Option<AxesCacheKey>>> = Arc::new(Mutex::new(None));
-    // Bumped on every newly-launched computation; a background thread checks its own
-    // snapshot against the latest value before applying results, so a stale
-    // computation is silently dropped instead of overwriting fresher data.
-    let generation = Arc::new(AtomicU64::new(0));
+    // The dialog's callbacks share one ledger and worker, released with the window.
+    let state = SweepState {
+        hover: Some(Rc::clone(hover)),
+        ..SweepState::new()
+    };
+    wire_requests(ui, render_ctx, &state);
+    wire_close(ui, &state);
 
-    let ui_weak = ui.as_weak();
-    // `render_ctx` is cloned into its OWN binding for the closure below, rather
-    // than shadowing the outer `render_ctx`: shadowing it would move the outer
-    // binding into the closure, leaving nothing for `setup_video_export_callback`
-    // below to borrow.
-    let render_ctx_axes = render_ctx.clone();
+    // The words of the dialog's Tilt to Window badge, shared with the browser's dialog.
     ui.global::<TiltModel>()
-        .on_request_tilt_profile_axes(move || {
-            let Some(ui) = ui_weak.upgrade() else {
-                return;
-            };
-            handle_request_tilt_profile_axes(
-                &ui,
-                &render_ctx_axes,
-                &launched_key,
-                &completed_key,
-                &generation,
-            );
-        });
-
-    // The decision-logic callback `performance_graph_dialog.slint`'s `cache_is_stale`
-    // property calls into. `cached` arrives from `MainWindow::cached_curve_material`,
-    // pushed by `gui::detail::load_diagram_detail`/`_remote` on every design selection.
-    ui.global::<TiltModel>().on_is_cached_curve_material_stale(
-        |cached: SharedString, current: SharedString| {
-            let cached = if cached.is_empty() {
-                None
-            } else {
-                Some(cached.as_str())
-            };
-            cached_curve_material_is_stale(cached, &current)
-        },
-    );
-
-    // Re-renders the tilt curve fresh against the current material -- the "discard the
-    // stale cached curve, sweep a fresh one" action the stale-cache banner promises.
-    // `invoke_request_tilt_profile_axes` alone dedupes against `launched_key` exactly
-    // like a dialog-open re-fire does, so clicking this while the live inputs still
-    // hash to the last-launched `AxesCacheKey` would silently do nothing. This button
-    // means "redo it now regardless," so it clears `launched_key` first, forcing the
-    // next call to treat this as a brand-new request.
-    let ui_weak_rerender = ui.as_weak();
-    ui.global::<TiltModel>()
-        .on_rerender_curve_with_current_material(move || {
-            if let Some(ui) = ui_weak_rerender.upgrade() {
-                *launched_key_for_rerender.lock().unwrap() = None;
-                ui.global::<TiltModel>().invoke_request_tilt_profile_axes();
-            }
-        });
+        .on_tilt_to_window_text(extras::badge_text);
 
     // The tilt-video export's own wiring is registered from here rather than
-    // `gui::mod::run_gui` directly, piggy-backing on the fact that
+    // `build_main_window` directly, piggy-backing on the fact that
     // `setup_tilt_profile_callback` is already invoked once from there at
     // startup -- see `video_export`'s own module doc comment.
+    setup_copy_measurements(ui, render_ctx);
     super::video_export::setup_video_export_callback(ui, render_ctx, settings_store);
 }
 
-/// Whether the tilt-curve/preview data currently cached for this design was rendered
-/// under a different `GemMaterial` than the one the viewport currently has loaded, and
-/// the dialog should therefore offer to re-render fresh rather than silently show a
-/// stale-colored cached curve/image.
-///
-/// `cached_material_name` is `None` whenever there is no cached curve to compare
-/// against at all (e.g. no preview generated yet, or browsing a remote library whose
-/// wire protocol carries no preview-material field), in which case this always
-/// returns `false`: "no cached data" is not "stale cached data". Names compare ignoring ASCII
-/// case, as `resolve_material` does.
-///
-/// The caller (`gui::detail::load_diagram_detail`) sources `cached_material_name` from
-/// `Database::get_preview_images(entry_id).material`.
-#[must_use]
-pub fn cached_curve_material_is_stale(
-    cached_material_name: Option<&str>,
-    current_material_name: &str,
-) -> bool {
-    cached_material_name.is_some_and(|cached| !cached.eq_ignore_ascii_case(current_material_name))
+fn wire_close(ui: &MainWindow, state: &SweepState) {
+    let weak = ui.as_weak();
+    let state = state.clone();
+    ui.global::<TiltModel>().on_cancel_sweep(move || {
+        if let Some(ui) = weak.upgrade() {
+            state.cancel_pending(&ui);
+            ui.global::<TiltModel>().set_extra_axes_loading(false);
+        }
+    });
 }
 
+/// Connects the two requests for the curves: the normal one, and Recompute, which sweeps also
+/// when nothing changed.
+fn wire_requests(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>, state: &SweepState) {
+    let weak = ui.as_weak();
+    let context = Arc::clone(render_ctx);
+    let own = state.clone();
+    ui.global::<TiltModel>()
+        .on_request_tilt_profile_axes(move || {
+            if let Some(ui) = weak.upgrade() {
+                handle_request_tilt_profile_axes(&ui, &context, &own, false);
+            }
+        });
+    let weak = ui.as_weak();
+    let context = Arc::clone(render_ctx);
+    let own = state.clone();
+    ui.global::<TiltModel>().on_recompute_curves(move || {
+        if let Some(ui) = weak.upgrade() {
+            handle_request_tilt_profile_axes(&ui, &context, &own, true);
+        }
+    });
+}
+
+fn measurement_key(
+    planes: &[GpuFacetPlane],
+    tools: &[ToolPrimitive],
+    finishes: &[FacetFinish],
+    material: &GemMaterial,
+) -> AxesCacheKey {
+    AxesCacheKey {
+        material: material.clone(),
+        planes_hash: stone_key(StoneGeometry { planes, tools }, finishes),
+    }
+}
+
+fn can_measure(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) -> bool {
+    let model = ui.global::<LibraryModel>();
+    if model.get_requested_entry_id() != model.get_selected_entry_id() {
+        return false;
+    }
+    let ctx = RenderContext::lock(render_ctx);
+    match ctx.planes_owner {
+        PlanesOwner::Builtin => false,
+        PlanesOwner::Catalogue { entry_id } => {
+            model.get_detail_geometry_measured()
+                && i64::from(model.get_selected_entry_id()) == entry_id
+        }
+        _ => true,
+    }
+}
+
+struct InstalledMeasurements {
+    owner: slint::Weak<MainWindow>,
+    key: AxesCacheKey,
+    measurements: TiltMeasurements,
+}
+
+crate::gui::window_local::window_local! {
+    static MEASUREMENTS: Vec<InstalledMeasurements>, holds: |_| false;
+}
+
+fn store_measurements(ui: &MainWindow, key: AxesCacheKey, measurements: TiltMeasurements) {
+    MEASUREMENTS.with_mut(|cache| {
+        cache.retain(|entry| {
+            entry
+                .owner
+                .upgrade()
+                .is_some_and(|owner| !std::ptr::eq(owner.window(), ui.window()))
+        });
+        cache.push(InstalledMeasurements {
+            owner: ui.as_weak(),
+            key,
+            measurements,
+        });
+    });
+}
+
+/// Resolves the current finished scene again. A curve's shape or a model's row count alone
+/// cannot identify which design, material and finishes the values describe.
+///
+/// The curves on screen are accepted only when the sweep that produced them was measured for
+/// exactly this scene (stone, material and finishes); rows left from another design, or a sweep
+/// still running, give `None`.
+pub(in crate::gui) fn current_measurements(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    finished: Option<&StoneGeometryBuf>,
+) -> Option<TiltMeasurements> {
+    if !can_measure(ui, render_ctx) {
+        return None;
+    }
+    let scene =
+        crate::bridge::export_thread::SceneSnapshot::capture_finished(render_ctx, finished).ok()?;
+    let key = measurement_key(
+        &scene.active_planes,
+        &scene.tools,
+        &scene.facet_finishes,
+        &scene.material,
+    );
+    MEASUREMENTS.with(|cache| {
+        let own = cache.iter().filter(|entry| {
+            entry
+                .owner
+                .upgrade()
+                .is_some_and(|owner| std::ptr::eq(owner.window(), ui.window()))
+        });
+        measurements_for_key(own.map(|entry| (&entry.key, &entry.measurements)), &key)
+    })
+}
+
+/// The installed measurements that describe exactly `key` (the current stone and material), or
+/// none: a sweep of another design, material or finish is never offered as the current data.
+fn measurements_for_key<'a>(
+    mut installed: impl Iterator<Item = (&'a AxesCacheKey, &'a TiltMeasurements)>,
+    key: &AxesCacheKey,
+) -> Option<TiltMeasurements> {
+    installed
+        .find(|(installed_key, _)| *installed_key == key)
+        .map(|(_, measurements)| measurements.clone())
+}
+
+/// What to do when the finished-stone request for Copy Curve Data answers.
+pub(in crate::gui) enum CurveDataCopy {
+    Copy(TiltMeasurements),
+    Tell(String),
+    Silent,
+}
+
+/// Decide what to copy or say, looking up measurements only after the stone is ready.
+pub(in crate::gui) fn curve_data_copy(
+    finished: &crate::gui::editor::Finished,
+    lookup: impl FnOnce(Option<&StoneGeometryBuf>) -> Option<TiltMeasurements>,
+) -> CurveDataCopy {
+    use crate::gui::editor::{Refused, Withheld};
+    match finished {
+        Ok(stone) => lookup(stone.as_ref()).map_or_else(
+            || CurveDataCopy::Tell("Current measured tilt data is unavailable.".to_owned()),
+            CurveDataCopy::Copy,
+        ),
+        Err(Withheld::WindowClosed) => CurveDataCopy::Silent,
+        Err(withheld) => CurveDataCopy::Tell(withheld.message(Refused::CopyCurves)),
+    }
+}
+
+fn setup_copy_measurements(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
+    let weak = ui.as_weak();
+    let context = Arc::clone(render_ctx);
+    ui.global::<TiltModel>().on_copy_curve_data(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let later = Arc::clone(&context);
+        crate::gui::editor::finished_stone_then(
+            &ui,
+            &context,
+            |_| {},
+            move |ui, finished| {
+                let action =
+                    curve_data_copy(&finished, |stone| current_measurements(ui, &later, stone));
+                match action {
+                    CurveDataCopy::Copy(measurements) => {
+                        let (csv, summary) = measurements.csv();
+                        crate::gui::library::clipboard::copy_to_clipboard_with_toast(
+                            ui,
+                            csv,
+                            summary.to_owned(),
+                        );
+                    }
+                    CurveDataCopy::Tell(sentence) => {
+                        crate::gui::show_toast(ui, &sentence, MessageKind::Info);
+                    }
+                    CurveDataCopy::Silent => {}
+                }
+            },
+        );
+    });
+}
+
+mod ledger;
+mod sweep_worker;
+
 #[cfg(test)]
-#[path = "tilt_profile_tests.rs"]
+pub(super) mod bench;
+#[cfg(test)]
+mod dialog_tests;
+#[cfg(test)]
 mod tests;

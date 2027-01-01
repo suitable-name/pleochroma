@@ -79,7 +79,8 @@ pub fn job_label(title: &str) -> String {
         .collect()
 }
 
-/// One line for a job list row: label, phase with progress, and size.
+/// One line for a job list row: label, phase with progress, size, and the server's note about
+/// the job (lost light, for one), if it has one.
 #[must_use]
 pub fn describe(info: &JobInfo) -> String {
     let label = if info.label.is_empty() {
@@ -96,7 +97,12 @@ pub fn describe(info: &JobInfo) -> String {
         ),
         phase => phase.label().to_owned(),
     };
-    format!("{label} · {progress} · {} x {} px", info.width, info.height)
+    let row = format!("{label} · {progress} · {} x {} px", info.width, info.height);
+    if info.note.is_empty() {
+        row
+    } else {
+        format!("{row} · {}", info.note)
+    }
 }
 
 /// Reads the next response and turns the server's `Error` into a [`RunError::Failed`].
@@ -205,8 +211,8 @@ fn submit_once(
         asset,
         ..
     } = session;
-    if !scene.engine.is_ray() && scene.material.zoning.is_some() {
-        return Err("Server jobs do not support color-zoned materials. Render this design on the device or as a live remote render.".into());
+    if let Some(refusal) = job_zoning_refusal(&scene) {
+        return Err(refusal.into());
     }
     let submit = JobSubmit {
         client_token: token,
@@ -379,6 +385,16 @@ pub fn fetch(
     Ok((*info, png))
 }
 
+/// The sentence that refuses a server job whose material has color zones (either engine);
+/// `None` when the scene may be submitted.
+pub(super) fn job_zoning_refusal(
+    scene: &pleochroma_net::scene::SceneState,
+) -> Option<&'static str> {
+    scene.material.zoning.is_some().then_some(
+        "Server jobs do not support color-zoned materials. Render this design on the device or as a live remote render.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +442,18 @@ mod tests {
         let mut unnamed = info(JobPhase::Failed);
         unnamed.label.clear();
         assert!(describe(&unnamed).starts_with("Untitled · Failed"));
+    }
+
+    /// Fails when a finished job's note, which is where a lossy picture is told, is not
+    /// on its row.
+    #[test]
+    fn a_jobs_note_is_on_its_row() {
+        let mut noted = info(JobPhase::Done);
+        noted.note = "2 pixels are missing light".into();
+        assert_eq!(
+            describe(&noted),
+            "Round brilliant · Done · 1024 x 768 px · 2 pixels are missing light"
+        );
     }
 
     #[test]

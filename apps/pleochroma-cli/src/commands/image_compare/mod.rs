@@ -39,7 +39,7 @@ use crate::{
     raw_image::RawImage,
 };
 use pleochroma::color::ColorSpace;
-use pleochroma_render_jobs::{JobColorSpace, JobKind, codec};
+use pleochroma_render_jobs::{JobColorSpace, codec};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -134,11 +134,7 @@ fn job_color_space(path: &Path) -> Result<ColorSpace, CliError> {
         .map_err(|error| CliError::io(format!("cannot read {}: {error}", path.display())))?;
     let job = codec::from_text(&text)
         .map_err(|error| CliError::design(format!("{}: {error}", path.display())))?;
-    let space = match &job.kind {
-        JobKind::Still(still) => still.color_space,
-        JobKind::TiltVideo(video) => video.color_space,
-    };
-    Ok(match space {
+    Ok(match job.color_space() {
         JobColorSpace::Srgb => ColorSpace::Srgb,
         JobColorSpace::DisplayP3 => ColorSpace::DisplayP3,
         JobColorSpace::Rec2020 => ColorSpace::Rec2020,

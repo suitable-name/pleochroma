@@ -4,29 +4,33 @@
 //! grid (columns are the angles of the first tier, rows the angles of the second) and
 //! refuses what cannot be swept; [`sweep_two_tier_angles`] runs it on the same scoring
 //! path as the one-tier sweep (`score_clone`), cancellable and parallel over the cells, the
-//! cells coming back in row-major order whatever the number of workers;
-//! [`refine_around`] makes a finer grid around one cell; [`apply_sweep_angles`] makes a
-//! cell's pair of angles real as one undo step; [`sweep2d_csv`] writes the cells as CSV.
+//! cells coming back in row-major order whatever the number of workers. The current cell
+//! is scored first, so a stopped sweep keeps its baseline cell as soon as one cell is
+//! finished. The calling thread is always one worker and the extra workers are started
+//! best effort; a panic in a worker stops the sweep and is raised again on the calling
+//! thread. [`refine_around`] makes a finer grid around one cell; [`apply_sweep_angles`]
+//! makes a cell's pair of angles real as one undo step; [`sweep2d_csv`] writes the cells
+//! as CSV.
 //!
 //! Angles are signed as the tiers store them (a pavilion tier's are negative) and shown as
 //! magnitudes, exactly as in the one-tier sweep.
 
 use super::{
-    MAX_SWEEP_ANGLE_DEG, MIN_SWEEP_ANGLE_DEG, RowMetrics, SweepError, SweepMetric, SweepOptions,
-    SweepRange, SweepScene,
-    csv::{APPENDED_COLUMNS, LINE_END, appended_fields, escape, loop_metrics, number, yes_no},
+    MAX_SWEEP_ANGLE_DEG, MIN_SWEEP_ANGLE_DEG, MIN_SWEEP_STEP_DEG, RowMetrics, SweepError,
+    SweepOptions, SweepRange,
+    csv::{data_line, escape, header_line, yes_no},
     estimate_seconds, plan_sweep,
-    score::{Cancelled, score_clone},
+    rows::note_lost_girdles,
+    score::{Cancelled, Place, SweepInputs, score_clone},
+    workers::{active_workers, run_claimed, tilt_threads_for},
 };
 use crate::{
-    EditChange, EditorSession, session::SessionEditError, solve_policy::SolveCostEstimate,
+    EditChange, EditorSession, material_lookup::StoneMaterial, session::SessionEditError,
+    solve_policy::SolveCostEstimate,
 };
 use pleochroma::geometry::stone_metrics::measure_solid;
 use pleochroma_cut_core::{Design, Edit, EditError, design::snap_noise};
-use std::{
-    fmt,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-};
+use std::{fmt, sync::atomic::AtomicBool};
 
 /// The most cells one two-tier sweep takes (30 by 30).
 pub const MAX_SWEEP_CELLS: usize = 900;
@@ -56,6 +60,14 @@ pub enum Sweep2dError {
         /// The most a two-tier sweep takes.
         max: usize,
     },
+    /// A refinement factor is not greater than 1, so it would not make the grid finer.
+    NotFiner {
+        /// The factor asked for.
+        factor: f64,
+    },
+    /// Both axes' steps are already the smallest step a sweep takes ([`MIN_SWEEP_STEP_DEG`]),
+    /// so the grid cannot be refined any further.
+    AtFinestStep,
 }
 
 impl fmt::Display for Sweep2dError {
@@ -70,6 +82,14 @@ impl fmt::Display for Sweep2dError {
                 f,
                 "That is {cells} angle pairs, and a two-tier sweep takes at most {max}. Use a \
                  larger step or a shorter range."
+            ),
+            Self::NotFiner { .. } => f.write_str(
+                "Refine Around This needs a grid at least a little finer: the factor must be more \
+                 than 1.",
+            ),
+            Self::AtFinestStep => write!(
+                f,
+                "The grid is already at the finest step a sweep takes ({MIN_SWEEP_STEP_DEG} degrees)."
             ),
         }
     }
@@ -93,6 +113,9 @@ pub struct Sweep2dPlan {
     pub current_a_deg: f64,
     /// Its angles, signed as stored, ascending magnitude: the columns.
     pub angles_a: Vec<f64>,
+    /// The across step the range was made with, in degrees: the distance between grid angles.
+    /// The current angle may sit between two.
+    pub step_a_deg: f64,
     /// The position of the current angle in `angles_a`.
     pub current_col: usize,
     /// The down tier.
@@ -103,6 +126,9 @@ pub struct Sweep2dPlan {
     pub current_b_deg: f64,
     /// Its angles, signed as stored, ascending magnitude: the rows.
     pub angles_b: Vec<f64>,
+    /// The down step the range was made with, in degrees: the distance between grid angles.
+    /// The current angle may sit between two.
+    pub step_b_deg: f64,
     /// The position of the current angle in `angles_b`.
     pub current_row: usize,
 }
@@ -152,7 +178,8 @@ pub struct Sweep2dCell {
     pub angle_b: f64,
     /// The figures; `None` when the pair does not give a stone (see `notes`).
     pub metrics: Option<RowMetrics>,
-    /// Plain-English remarks: why the cell is invalid, or what to watch at this pair.
+    /// Plain-English remarks: why the cell is invalid, or what to watch at this pair of
+    /// angles, including a concave tool that misses the stone or sits inside it.
     pub notes: Vec<String>,
     /// Whether this is the design's own pair of angles.
     pub is_current: bool,
@@ -226,8 +253,9 @@ impl Sweep2dOutcome {
 /// Works out the grid of a sweep of `tier_a` over `range_a` (the columns) and `tier_b` over
 /// `range_b` (the rows). Never solves.
 ///
-/// Each axis is [`plan_sweep`]'s, so the current pair of angles is always a cell. On top
-/// of an axis's own refusals it refuses the same tier twice, and a grid of more than
+/// Each axis is [`plan_sweep`]'s, so the current pair of angles is always a cell and a
+/// step below [`MIN_SWEEP_STEP_DEG`] is refused on its axis. On top of an axis's
+/// own refusals it refuses the same tier twice, and a grid of more than
 /// [`MAX_SWEEP_CELLS`] cells. A tier whose angle follows a relation is refused as an axis
 /// ([`SweepError::Driven`]), which covers one tier driving the other.
 ///
@@ -267,49 +295,57 @@ pub fn plan_sweep_2d(
         tier_a_name: plan_a.tier_name,
         current_a_deg: plan_a.current_deg,
         angles_a: plan_a.angles,
+        step_a_deg: plan_a.step_deg,
         current_col: plan_a.current_row,
         tier_b,
         tier_b_name: plan_b.tier_name,
         current_b_deg: plan_b.current_deg,
         angles_b: plan_b.angles,
+        step_b_deg: plan_b.step_deg,
         current_row: plan_b.current_row,
     })
 }
 
 /// A finer grid around the cell `(column, row)` of `plan`, with about the same number of cells.
 ///
-/// Each axis is centered on the cell's angle, its step is the local step of the plan (the
-/// distance to the nearer neighbour) divided by `factor`, and the range is kept between the
-/// flattest and the steepest angle a sweep takes. The design's own pair stays a cell (an axis
-/// may gain one angle for it).
+/// Each axis is centered on the cell's angle, its step is the plan's own grid step
+/// ([`Sweep2dPlan::step_a_deg`], [`Sweep2dPlan::step_b_deg`]) divided by `times_finer` but
+/// never below [`MIN_SWEEP_STEP_DEG`], and the range is kept between the flattest and the
+/// steepest angle a sweep takes. The design's own pair stays a cell (an axis may gain one
+/// angle for it). `times_finer` must be more than 1, so the new step is never coarser than
+/// the plan's and a refinement can never coarsen the grid.
 ///
 /// An axis with a single angle stays a single angle.
 ///
 /// # Errors
 ///
-/// [`Sweep2dError::Axis`] with [`SweepError::StepNotPositive`] for a `factor` that is not
-/// more than 0, the axis's own refusals if the tier cannot be swept any more, and
+/// [`Sweep2dError::NotFiner`] for a `times_finer` that is not finite or not more than 1,
+/// [`Sweep2dError::AtFinestStep`] when both axes' grid steps are already
+/// [`MIN_SWEEP_STEP_DEG`], the axis's own refusals if the tier cannot be swept any more, and
 /// [`Sweep2dError::TooManyCells`] when the extra current angles push the grid over
 /// [`MAX_SWEEP_CELLS`].
 pub fn refine_around(
     plan: &Sweep2dPlan,
     design: &Design,
     cell: (usize, usize),
-    factor: f64,
+    times_finer: f64,
 ) -> Result<Sweep2dPlan, Sweep2dError> {
-    if !(factor.is_finite() && factor > 0.0) {
-        return Err(Sweep2dError::Axis {
-            across: true,
-            error: SweepError::StepNotPositive,
+    if !(times_finer.is_finite() && times_finer > 1.0) {
+        return Err(Sweep2dError::NotFiner {
+            factor: times_finer,
         });
     }
-    let range_a = refined_range(&plan.angles_a, cell.0, factor);
-    let range_b = refined_range(&plan.angles_b, cell.1, factor);
+    if plan.step_a_deg <= MIN_SWEEP_STEP_DEG && plan.step_b_deg <= MIN_SWEEP_STEP_DEG {
+        return Err(Sweep2dError::AtFinestStep);
+    }
+    let range_a = refined_range(&plan.angles_a, cell.0, plan.step_a_deg, times_finer);
+    let range_b = refined_range(&plan.angles_b, cell.1, plan.step_b_deg, times_finer);
     plan_sweep_2d(design, plan.tier_a, &range_a, plan.tier_b, &range_b)
 }
 
-/// The range of one axis of a finer grid around `angles[at]` (see [`refine_around`]).
-fn refined_range(angles: &[f64], at: usize, factor: f64) -> SweepRange {
+/// The range of one axis of a finer grid around `angles[at]`: `grid_step` divided by
+/// `times_finer` but never below [`MIN_SWEEP_STEP_DEG`] (see [`refine_around`]).
+fn refined_range(angles: &[f64], at: usize, grid_step: f64, times_finer: f64) -> SweepRange {
     let at = at.min(angles.len().saturating_sub(1));
     let centre = angles
         .get(at)
@@ -322,14 +358,7 @@ fn refined_range(angles: &[f64], at: usize, factor: f64) -> SweepRange {
             step_deg: 1.0,
         };
     }
-    let before = (at > 0).then(|| (angles[at].abs() - angles[at - 1].abs()).abs());
-    let after = (at + 1 < count).then(|| (angles[at + 1].abs() - angles[at].abs()).abs());
-    let local = match (before, after) {
-        (Some(b), Some(a)) => b.min(a),
-        (Some(only), None) | (None, Some(only)) => only,
-        (None, None) => 1.0,
-    };
-    let step = snap_noise(local / factor);
+    let step = snap_noise((grid_step / times_finer).max(MIN_SWEEP_STEP_DEG));
     let span = step * (count - 1) as f64;
     let mut low = centre - span / 2.0;
     let mut high = centre + span / 2.0;
@@ -353,50 +382,58 @@ fn refined_range(angles: &[f64], at: usize, factor: f64) -> SweepRange {
 struct Shared<'a> {
     design: &'a Design,
     plan: &'a Sweep2dPlan,
-    scene: &'a SweepScene<'a>,
+    material: &'a StoneMaterial,
     options: &'a SweepOptions,
     /// The rough's volume, for the yield.
     preform_volume: Option<f64>,
     cancel: &'a AtomicBool,
-    progress: &'a (dyn Fn(usize, usize) + Sync),
-    /// The next cell (row-major index) to claim.
-    next: AtomicUsize,
-    /// How many cells are finished.
-    done: AtomicUsize,
+    /// The threads a cell's tilt average gets (see [`tilt_threads_for`]).
+    tilt_threads: Option<usize>,
 }
 
-/// Sweeps the grid of `plan`: every cell is solved and scored on its own clone of
-/// `design`.
+/// Sweeps the grid of `plan`, solving and scoring each cell on its own clone of `design`.
+///
+/// Resolve `material` once before the sweep. Each cell sizes absorption
+/// using the planes of its own angle pair and the design's physical girdle width.
 ///
 /// The cells are in row-major order (rows are the down tier's angles, columns the across
 /// tier's) whatever `options.workers` is, and a cell is a pure function of its pair of
-/// angles, so the result does not depend on the number of workers. `progress(done, total)`
-/// is called after each finished cell, from whichever worker finished it. Setting `cancel`
-/// stops the sweep: the cells finished so far come back with
-/// [`Sweep2dOutcome::cancelled`] set. With `options.tilt_average` each cell's tilt average
-/// runs on its worker's thread, so the cell workers are the only pool.
+/// angles, so the result does not depend on the number of workers. The current cell is
+/// scored first, so a stopped sweep keeps its baseline cell as soon as one cell is
+/// finished. `progress(done, total)` is called after each finished cell, from whichever
+/// worker finished it. Setting `cancel` stops the sweep: the cells finished so far come
+/// back with [`Sweep2dOutcome::cancelled`] set. The calling thread is always one of the
+/// workers.
+/// When tilt averaging is on, one native sweep worker may use the tracer's pool. With
+/// several sweep workers, each traces its own cells inline. On `wasm32`, both loops run
+/// inline. A panic in a worker stops the sweep and is raised again on the calling thread.
 #[must_use]
 pub fn sweep_two_tier_angles(
     design: &Design,
     plan: &Sweep2dPlan,
+    material: &StoneMaterial,
     options: &SweepOptions,
-    scene: &SweepScene<'_>,
     cancel: &AtomicBool,
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Sweep2dOutcome {
+    let workers = active_workers(plan.len(), options.workers);
     let shared = Shared {
         design,
         plan,
-        scene,
+        material,
         options,
         preform_volume: measure_solid(&design.preform.planes()).map(|solid| solid.volume),
         cancel,
-        progress,
-        next: AtomicUsize::new(0),
-        done: AtomicUsize::new(0),
+        tilt_threads: tilt_threads_for(workers),
     };
-    let workers = options.workers.clamp(1, plan.len().max(1));
-    let mut found = run_workers(&shared, workers);
+    let mut found = run_claimed(
+        plan.len(),
+        workers,
+        Some(plan.index_of(plan.current_col, plan.current_row)),
+        cancel,
+        progress,
+        &|index| evaluate_cell(&shared, index),
+    );
     found.sort_by_key(|(index, _)| *index);
     let mut cells: Vec<Sweep2dCell> = found.into_iter().map(|(_, cell)| cell).collect();
     note_lost_girdles(&mut cells);
@@ -407,53 +444,6 @@ pub fn sweep_two_tier_angles(
         tilt_average: options.tilt_average,
         cells,
     }
-}
-
-/// Runs the claim loop on `workers` scoped threads and gathers what they finished.
-#[cfg(not(target_arch = "wasm32"))]
-fn run_workers(shared: &Shared<'_>, workers: usize) -> Vec<(usize, Sweep2dCell)> {
-    if workers <= 1 {
-        return claim_cells(shared);
-    }
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| claim_cells(shared)));
-        }
-        let mut found = Vec::new();
-        for handle in handles {
-            found.extend(handle.join().expect("a sweep worker must not panic"));
-        }
-        found
-    })
-}
-
-/// The `wasm32` arm of [`run_workers`]: no thread to spawn, the same loop inline.
-#[cfg(target_arch = "wasm32")]
-fn run_workers(shared: &Shared<'_>, _workers: usize) -> Vec<(usize, Sweep2dCell)> {
-    claim_cells(shared)
-}
-
-/// One worker: claims the next cell until none is left or the sweep is cancelled.
-fn claim_cells(shared: &Shared<'_>) -> Vec<(usize, Sweep2dCell)> {
-    let total = shared.plan.len();
-    let mut finished = Vec::new();
-    loop {
-        if shared.cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let index = shared.next.fetch_add(1, Ordering::Relaxed);
-        if index >= total {
-            break;
-        }
-        let Some(cell) = evaluate_cell(shared, index) else {
-            break;
-        };
-        finished.push((index, cell));
-        let done = shared.done.fetch_add(1, Ordering::Relaxed) + 1;
-        (shared.progress)(done, total);
-    }
-    finished
 }
 
 /// Solves and scores one cell on a clone of the design; `None` when cancelled.
@@ -473,7 +463,7 @@ fn evaluate_cell(shared: &Shared<'_>, index: usize) -> Option<Sweep2dCell> {
     let mut scratch = shared.design.clone();
     // Both angles are written before the relations are evaluated, so a relation that
     // reads both tiers never sees a half-moved pair.
-    if let Err(message) = set_angles(
+    if let Err(message) = super::rows::set_angles(
         &mut scratch,
         &[(plan.tier_a, cell.angle_a), (plan.tier_b, cell.angle_b)],
     ) {
@@ -482,10 +472,13 @@ fn evaluate_cell(shared: &Shared<'_>, index: usize) -> Option<Sweep2dCell> {
     }
     match score_clone(
         &scratch,
-        shared.scene,
+        shared.material,
         shared.options,
-        shared.preform_volume,
-        Some(1),
+        SweepInputs {
+            preform_volume: shared.preform_volume,
+            tilt_threads: shared.tilt_threads,
+            place: Place::Pair,
+        },
         shared.cancel,
         &mut cell.notes,
     ) {
@@ -497,45 +490,45 @@ fn evaluate_cell(shared: &Shared<'_>, index: usize) -> Option<Sweep2dCell> {
     }
 }
 
-/// Sets both tiers' angles on the clone, then lets every tier whose angle follows a relation
-/// follow, as a real edit does.
-///
-/// Unlike `rows::set_swept_angle`, every angle is written before the relations are evaluated,
-/// once, so a relation reading both tiers sees the pair. The error is the relation's
-/// plain-English message.
-fn set_angles(scratch: &mut Design, angles: &[(usize, f64)]) -> Result<(), String> {
-    for &(tier, angle_deg) in angles {
-        if let Some(swept) = scratch.tiers.get_mut(tier) {
-            swept.angle_deg = angle_deg;
-        }
-    }
-    let updates = scratch
-        .evaluate_relations()
-        .map_err(|error| error.to_string())?;
-    for (position, deg) in updates {
-        if let Some(driven) = scratch.tiers.get_mut(position) {
-            driven.angle_deg = deg;
-        }
-    }
-    Ok(())
+/// Why applying a pair of sweep angles was refused.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SweepApplyError {
+    /// Both entries name the same tier, so one tier cannot take both angles.
+    RepeatedTier {
+        /// The tier named twice.
+        tier: usize,
+    },
+    /// The session refused the edit.
+    Edit(SessionEditError),
 }
 
-/// Says "the girdle band is gone" on every valid cell that lost the band the current
-/// cell has (the one-tier sweep's rule).
-fn note_lost_girdles(cells: &mut [Sweep2dCell]) {
-    let had_girdle = cells
-        .iter()
-        .find(|cell| cell.is_current)
-        .and_then(|cell| cell.metrics)
-        .is_some_and(|metrics| metrics.has_girdle);
-    if !had_girdle {
-        return;
-    }
-    for cell in cells.iter_mut().filter(|cell| !cell.is_current) {
-        if cell.metrics.is_some_and(|metrics| !metrics.has_girdle) {
-            cell.notes
-                .push("The girdle band is gone at this angle.".to_owned());
+impl fmt::Display for SweepApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RepeatedTier { tier } => {
+                let number = tier.saturating_add(1);
+                write!(
+                    f,
+                    "Tier {number} is named twice. Pick two different tiers to sweep together."
+                )
+            }
+            Self::Edit(error) => fmt::Display::fmt(error, f),
         }
+    }
+}
+
+impl std::error::Error for SweepApplyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::RepeatedTier { .. } => None,
+            Self::Edit(error) => Some(error),
+        }
+    }
+}
+
+impl From<SessionEditError> for SweepApplyError {
+    fn from(error: SessionEditError) -> Self {
+        Self::Edit(error)
     }
 }
 
@@ -546,27 +539,30 @@ fn note_lost_girdles(cells: &mut [Sweep2dCell]) {
 ///
 /// # Errors
 ///
-/// [`SessionEditError::Edit`] for a tier the design does not have, or the same tier twice;
-/// [`SessionEditError::Driven`] if a tier has come to follow a relation since the sweep
-/// ran; [`SessionEditError::Relation`] when a relation cannot be satisfied at the angles.
-/// The design is untouched on `Err`.
+/// [`SweepApplyError::RepeatedTier`] when both entries name the same tier, and
+/// [`SweepApplyError::Edit`] for the session's own refusal: a tier the design does not have,
+/// a tier that has come to follow a relation since the sweep ran
+/// ([`SessionEditError::Driven`]), or a relation that cannot be satisfied at the angles
+/// ([`SessionEditError::Relation`]). The design is untouched on `Err`.
 pub fn apply_sweep_angles(
     session: &mut EditorSession,
     a: (usize, f64),
     b: (usize, f64),
-) -> Result<Option<EditChange>, SessionEditError> {
+) -> Result<Option<EditChange>, SweepApplyError> {
+    if a.0 == b.0 {
+        return Err(SweepApplyError::RepeatedTier { tier: a.0 });
+    }
     let tier_count = session.design.tiers.len();
     let mut changes = Vec::with_capacity(2);
     for (tier, new_deg) in [a, b] {
         let Some(old_deg) = session.design.tiers.get(tier).map(|t| t.angle_deg) else {
-            return Err(SessionEditError::Edit(EditError::at(tier, tier_count)));
+            return Err(SweepApplyError::Edit(SessionEditError::Edit(
+                EditError::at(tier, tier_count),
+            )));
         };
         if (old_deg - new_deg).abs() >= 1e-9 {
             changes.push((tier, old_deg, new_deg));
         }
-    }
-    if a.0 == b.0 {
-        return Err(SessionEditError::Edit(EditError::at(a.0, tier_count)));
     }
     if changes.is_empty() {
         return Ok(None);
@@ -574,6 +570,7 @@ pub fn apply_sweep_angles(
     session
         .try_apply(Edit::RetargetAngles { changes })
         .map(Some)
+        .map_err(SweepApplyError::from)
 }
 
 /// A rough guess, in seconds, of how long a two-tier sweep of `cells` cells takes: the
@@ -593,27 +590,23 @@ pub fn estimate_seconds_2d(
 /// A header, then one line per finished cell in row-major order (the down tier's angle changes
 /// slowest). Angles are magnitudes, like the table; the format is the one-tier CSV's (point
 /// decimals, four decimals, empty field for a missing figure, CRLF line ends). The tilt-average
-/// columns are there only when the sweep asked for them. Contrast and the six Zones (ASET-style)
-/// shares follow `notes`.
+/// columns are there only when the sweep asked for them. Contrast, the six Zones (ASET-style)
+/// shares and the figure model follow `notes`.
 #[must_use]
 pub fn sweep2d_csv(outcome: &Sweep2dOutcome) -> String {
-    let metrics: Vec<SweepMetric> = loop_metrics(outcome.tilt_average);
-    let mut header: Vec<&str> = vec![
-        "tier_a",
-        "tier_b",
-        "angle_a_deg",
-        "angle_b_deg",
-        "current",
-        "valid",
-    ];
-    header.extend(metrics.iter().map(|metric| metric.csv_name()));
-    header.push("problem_facets");
-    header.push("notes");
-    header.extend(APPENDED_COLUMNS);
-    let mut text = header.join(",");
-    text.push_str(LINE_END);
+    let mut text = header_line(
+        &[
+            "tier_a",
+            "tier_b",
+            "angle_a_deg",
+            "angle_b_deg",
+            "current",
+            "valid",
+        ],
+        outcome.tilt_average,
+    );
     for cell in &outcome.cells {
-        let mut fields = vec![
+        let leading = vec![
             escape(&outcome.plan.tier_a_name),
             escape(&outcome.plan.tier_b_name),
             format!("{:.4}", cell.angle_a.abs()),
@@ -621,19 +614,12 @@ pub fn sweep2d_csv(outcome: &Sweep2dOutcome) -> String {
             yes_no(cell.is_current),
             yes_no(cell.is_valid()),
         ];
-        fields.extend(
-            metrics
-                .iter()
-                .map(|metric| number(metric.value_of(cell.metrics.as_ref()))),
-        );
-        fields.push(
-            cell.metrics
-                .map_or_else(String::new, |figures| figures.warning_count.to_string()),
-        );
-        fields.push(escape(&cell.notes_text()));
-        fields.extend(appended_fields(cell.metrics.as_ref()));
-        text.push_str(&fields.join(","));
-        text.push_str(LINE_END);
+        text.push_str(&data_line(
+            leading,
+            cell.metrics.as_ref(),
+            &cell.notes_text(),
+            outcome.tilt_average,
+        ));
     }
     text
 }

@@ -21,6 +21,8 @@
 //! [`DocumentOrigin::Library`]; "Save" then writes it back to its entry.
 
 mod autosave;
+#[cfg(test)]
+mod carried_tests;
 mod create;
 mod library;
 #[cfg(test)]
@@ -31,13 +33,23 @@ mod stamp;
 #[cfg(test)]
 mod tests;
 
-use pleochroma::{geometry::stone_metrics::ExternalProportions, optics::materials::GemMaterial};
+use std::sync::Arc;
+
+use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{
     Design,
-    native::{AttachmentBlob, CustomMaterialSnapshot, DesignMetadata},
+    crystal_axis::ColorPresetMemo,
+    native::{AttachmentBlob, CompatColorMemo, CustomMaterialSnapshot, DesignMetadata},
 };
-use pleochroma_editor::{EditorSession, files::suggested_asc_file_name};
-use pleochroma_web_core::custom_material::{builtin_name_conflict, builtin_name_message};
+use pleochroma_editor::{
+    EditorSession,
+    embedded_material::{EmbeddedMaterial, held_with},
+    files::suggested_asc_file_name,
+};
+use pleochroma_web_core::{
+    custom_material::builtin_name_conflict,
+    document_material::{CarriedMaterial, carry_file_material},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
@@ -109,21 +121,24 @@ pub struct DocumentState {
     pub asc_filename: Option<String>,
     /// The opened `.asc`'s exact text, kept to regenerate the catalogue `.asc` on save.
     pub original_asc_text: Option<String>,
-    /// The printed proportions a design file carried in its `[source]` table.
-    pub printed_proportions: Option<ExternalProportions>,
-    /// The custom-material snapshot a design file carried, written back on the next save
-    /// while the design still names a custom material.
-    pub custom_material: Option<CustomMaterialSnapshot>,
+    /// The custom materials this document holds under selection names of their own, listed
+    /// with the session's materials while it is open: the opened file's, and those variants
+    /// brought in. Empty when every material is a built-in or one the session holds with the
+    /// same data.
+    pub carried: Vec<EmbeddedMaterial>,
     /// The `[meta]` table a design file carried (empty for any other source), written
     /// back on the next save with a fresh `modified_at`; unknown keys included.
     pub metadata: DesignMetadata,
     /// The attachments a design file carried, kept byte for byte and written back.
     pub attachments: Vec<AttachmentBlob>,
-    /// Custom materials carried by opened design files, by name. [`custom_catalogue`] merges
-    /// them with the session's own.
-    pub custom_materials: Vec<GemMaterial>,
     /// What the autosave last wrote, see the `autosave` module.
     pub(crate) autosaved: autosave::Mark,
+    /// The legacy color triple of the document's color variant, solved once for the saves
+    /// and autosaves of this document.
+    pub compat_color: CompatColorMemo,
+    /// The color-named Crystal Axis presets of the document's material, worked out once for
+    /// the preset buttons and a tap on one.
+    pub color_presets: ColorPresetMemo,
 }
 
 impl DocumentState {
@@ -134,45 +149,11 @@ impl DocumentState {
         suggested_asc_file_name(self.asc_filename.as_deref(), &design.meta.headers)
     }
 
-    /// The custom-material snapshot a native save should carry: [`Self::custom_material`]
-    /// while `design`'s material is a custom one, `None` once it names a built-in (a
-    /// snapshot left over from a material the design no longer uses must not be written
-    /// under the new name).
-    #[must_use]
-    pub fn custom_snapshot(&self, design: &Design) -> Option<&CustomMaterialSnapshot> {
-        let name = design.material.name.as_deref()?;
-        if builtin_name_conflict(name).is_some() {
-            return None;
-        }
-        self.custom_material.as_ref()
-    }
-
     /// Whether the Design page has a design to show: the design has tiers, or the user
     /// opened or created one (an Empty design is a design too).
     #[must_use]
     pub fn has_design(&self, design: &Design) -> bool {
         !design.tiers.is_empty() || self.origin != DocumentOrigin::Startup
-    }
-
-    /// Registers (or replaces, by case-insensitive name) a custom material.
-    ///
-    /// # Errors
-    /// The refusal text when `material`'s name is a built-in material's: a custom
-    /// material under it would silently shadow the built-in everywhere it is selected.
-    pub fn register_custom_material(&mut self, material: GemMaterial) -> Result<(), String> {
-        if let Some(builtin) = builtin_name_conflict(&material.name) {
-            return Err(builtin_name_message(&material.name, &builtin));
-        }
-        if let Some(existing) = self
-            .custom_materials
-            .iter_mut()
-            .find(|known| known.name.eq_ignore_ascii_case(&material.name))
-        {
-            *existing = material;
-        } else {
-            self.custom_materials.push(material);
-        }
-        Ok(())
     }
 }
 
@@ -195,9 +176,9 @@ pub fn display_title(state: &AppState) -> String {
 
 /// The custom-material snapshot a native save of `state`'s design carries.
 ///
-/// Resolved by name from the session catalogue, which holds the materials of opened files
-/// and the ones made in the Stone tab. The opened document's own snapshot is not used: it
-/// may belong to a material the working design no longer uses.
+/// Resolved by name from the session catalogue, which holds the material the opened file
+/// carries and the ones made in the Stone tab. Carried data this build cannot use is in no
+/// catalogue and is written back as it was read.
 #[must_use]
 pub fn save_snapshot(state: &AppState) -> Option<CustomMaterialSnapshot> {
     let design = &state.session.design;
@@ -205,58 +186,175 @@ pub fn save_snapshot(state: &AppState) -> Option<CustomMaterialSnapshot> {
     if builtin_name_conflict(name).is_some() {
         return None;
     }
-    state.props.snapshot_for(name).cloned()
+    snapshot_named(state, name)
 }
 
-/// Every custom material of the session, by name, without duplicates: those the opened
-/// files brought (`document`) and those made in the Stone tab (`props`).
+/// The data of the material selected as `name`: the session's, else the document's own.
 #[must_use]
-pub fn custom_catalogue(state: &AppState) -> Vec<GemMaterial> {
-    // The live, editable catalogue supersedes recipes retained by older documents.
-    let mut all = state.props.custom_materials.clone();
-    for material in &state.document.custom_materials {
-        if !all
-            .iter()
-            .any(|known| known.name.eq_ignore_ascii_case(&material.name))
-        {
-            all.push(material.clone());
+pub(crate) fn snapshot_named(state: &AppState, name: &str) -> Option<CustomMaterialSnapshot> {
+    state
+        .props
+        .snapshot_for(name)
+        .cloned()
+        .or_else(|| carried_named(state, name).map(|carried| carried.snapshot.as_ref().clone()))
+}
+
+/// The document's own material selected as `name`.
+fn carried_named<'a>(state: &'a AppState, name: &str) -> Option<&'a EmbeddedMaterial> {
+    state
+        .document
+        .carried
+        .iter()
+        .find(|carried| carried.selection_name == name)
+}
+
+/// The carried material the open design is cut from, with its data as the session holds it now
+/// (the material form may have changed it since the file was opened).
+#[must_use]
+pub(crate) fn selected_carried(state: &AppState) -> Option<EmbeddedMaterial> {
+    let carried = carried_named(state, state.session.design.material.name.as_deref()?)?;
+    let mut current = carried.clone();
+    if let Some(snapshot) = state.props.snapshot_for(&current.selection_name) {
+        current.snapshot = Arc::new(snapshot.clone());
+    }
+    Some(current)
+}
+
+/// The open design with its material under the name files and sheets state.
+#[must_use]
+pub(crate) fn native_named_design(state: &AppState) -> Design {
+    native_named(state, state.session.design.clone())
+}
+
+/// `design`, the open one or a variant of it, with its material under the name files state.
+#[must_use]
+pub(crate) fn native_named(state: &AppState, mut design: Design) -> Design {
+    for carried in &state.document.carried {
+        carried.restore_native_name(&mut design);
+    }
+    design
+}
+
+/// Gives the open document the material `data` a stored design (a variant) carries, naming
+/// `design`'s material as the document selects it. Returns the selection name when the
+/// document did not hold that material yet.
+pub(crate) fn hold_stored_material(
+    state: &mut AppState,
+    design: &mut Design,
+    data: Option<CustomMaterialSnapshot>,
+) -> Option<String> {
+    let data = data?;
+    let name = design.material.name.clone()?;
+    if builtin_name_conflict(&name).is_some() || state.props.snapshot_for(&name) == Some(&data) {
+        return None;
+    }
+    if let Some(held) = held_with(&state.document.carried, &name, &data) {
+        design.material.name = Some(held.selection_name.clone());
+        return None;
+    }
+    let catalogue = custom_catalogue(state);
+    let width = design.girdle_diameter_mm;
+    let carried = carry_file_material(name, data, &[], &catalogue, width, stamp::fresh_id)?;
+    let CarriedMaterial { embedded, optics } = carried.material;
+    let selected = embedded.selection_name.clone();
+    design.material.name = Some(selected.clone());
+    register_carried(state, &embedded, optics);
+    state.document.carried.push(embedded);
+    Some(selected)
+}
+
+/// Takes a material [`hold_stored_material`] added out of the document again.
+pub(crate) fn release_stored_material(state: &mut AppState, selection_name: &str) {
+    state
+        .document
+        .carried
+        .retain(|carried| carried.selection_name != selection_name);
+    state.props.forget_custom(selection_name);
+}
+
+/// Lists a document's own material in the Stone tab; data this build cannot use is not listed.
+fn register_carried(
+    state: &mut AppState,
+    embedded: &EmbeddedMaterial,
+    optics: Option<GemMaterial>,
+) {
+    if let Some(optics) = optics
+        && let Err(message) = state
+            .props
+            .register_custom(optics, Some(embedded.snapshot.as_ref().clone()))
+    {
+        tracing::warn!(%message, "a file's material was not offered in the Stone tab");
+    }
+}
+
+/// Takes the closing document's carried material out of the session and the new file's data
+/// in; returns the open message's sentence and whether it is a warning.
+///
+/// A file whose data equals the session's material of its name uses that material. Any other
+/// data is the document's own, selected as "<name> (from design file)".
+fn exchange_carried_material(
+    state: &mut AppState,
+    session: &mut EditorSession,
+    document: &mut DocumentState,
+    data: Option<CustomMaterialSnapshot>,
+) -> Option<(String, bool)> {
+    for old in std::mem::take(&mut state.document.carried) {
+        if data.is_none() && old.is_selected_by(&session.design) {
+            document.carried.push(old);
+        } else {
+            state.props.forget_custom(&old.selection_name);
         }
     }
-    all
+    let snapshot = data?;
+    let name = session.design.material.name.clone()?;
+    if state.props.snapshot_for(&name) == Some(&snapshot) {
+        return None;
+    }
+    let catalogue = custom_catalogue(state);
+    let carried = carry_file_material(
+        name,
+        snapshot,
+        &[],
+        &catalogue,
+        session.design.girdle_diameter_mm,
+        stamp::fresh_id,
+    )?;
+    let CarriedMaterial { embedded, optics } = carried.material;
+    session.design.material.name = Some(embedded.selection_name.clone());
+    register_carried(state, &embedded, optics);
+    document.carried.push(embedded);
+    Some((carried.note, carried.problem))
+}
+
+/// Every custom material of the session, by name: those made in the Stone tab and the open
+/// document's own.
+#[must_use]
+pub fn custom_catalogue(state: &AppState) -> Vec<GemMaterial> {
+    state.props.custom_materials.clone()
 }
 
 /// Replaces the open design: continues the generation counter (so any job in flight
 /// sees the change), forgets the old solve and the tier selection, and installs
-/// `document` with the custom materials the old document had registered plus `restored`.
+/// `document` with the material data its file carries (`data`). Returns what the open message
+/// adds about that data.
 pub(crate) fn install(
     state: &mut AppState,
-    session: EditorSession,
+    mut session: EditorSession,
     mut document: DocumentState,
-    restored: Option<GemMaterial>,
-) {
-    let mut catalogue = std::mem::take(&mut state.document.custom_materials);
-    document.custom_materials.append(&mut catalogue);
-    if let Some(material) = restored {
-        // The Stone tab's catalogue (`design_props`) lists and selects custom materials,
-        // so a material restored from the file is registered there too, with the
-        // snapshot the next save must carry.
-        if let Err(message) = state
-            .props
-            .register_custom(material.clone(), document.custom_material.clone())
-        {
-            tracing::warn!(%message, "a restored custom material was not offered in the Stone tab");
-        }
-        if let Err(message) = document.register_custom_material(material) {
-            tracing::warn!(%message, "a restored custom material was not registered");
-        }
-    }
+    data: Option<CustomMaterialSnapshot>,
+) -> Option<(String, bool)> {
+    let said = exchange_carried_material(state, &mut session, &mut document, data);
     state.session.replace_with(session);
     state.operations.replace_document();
     state.document = document;
+    // The generation counter continues, so the viewport's raster worker is told the stone
+    // changed: it drops the previous design's mesh cache.
+    state.viewport.design_replaced();
     // `invalidate` (not `Default`) bumps the solve revision, so a solve still running
     // for the old design is recognised as stale when it lands.
     state.solve.invalidate();
     state.selected_tier = None;
+    said
 }
 
 /// Closes the open design.
@@ -269,7 +367,8 @@ pub(crate) fn install(
 /// them.
 ///
 /// Afterwards [`DocumentState::has_design`] is false and the Design page offers
-/// "Start a Design" again. Custom materials registered in the session stay available.
+/// "Start a Design" again. Custom materials made in the session stay available; the
+/// material the closed design's file carried goes with it.
 pub fn close_design(state: &mut AppState) {
     install(
         state,

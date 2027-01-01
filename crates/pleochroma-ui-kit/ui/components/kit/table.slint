@@ -1,5 +1,6 @@
 import { Theme } from "../../theme.slint";
 import { KitIcon } from "icons.slint";
+import { TooltipText } from "../../shared/tooltip.slint";
 
 // Table parts: a sortable column heading and a table row. Both draw from `Theme`, take the
 // keyboard focus ring of the other kit controls and carry their accessible names.
@@ -25,7 +26,6 @@ export component KitSortHeader inherits Rectangle {
     accessible-description: root.hint + (root.sorted ? (root.descending ? " Currently sorted descending." : " Currently sorted ascending.") : "");
     accessible-action-default => { root.clicked(); }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     fs := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -63,6 +63,7 @@ export component KitSortHeader inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // A table row, 30 px tall. Even rows are sunken and odd rows one step lighter; the selected row is

@@ -6,9 +6,14 @@
 //! and this module's own test comparing that output against the file's generated
 //! block -- so the two cannot drift.
 //!
-//! Every [`SHORTCUTS`] row names a key binding that the Slint code reads: the
-//! `global_shortcuts` `FocusScope` in `ui/app.slint`, the `table_focus` `FocusScope` in
-//! `editor_tier_table.slint`, and the inline `LineEdit` of `TierAngleCell`.
+//! Every [`SHORTCUTS`] row names keys that one of these handlers reads:
+//!
+//! - `global_shortcuts`, the `ShortcutScope` of `ui/components/app/shortcut_scope.slint`;
+//! - `table_focus` (`ui/components/editor_tier_table.slint`);
+//! - `viewport_focus` (`ui/components/solid_viewport.slint`);
+//! - the `LineEdit` of `TierAngleCell`
+//!   (`ui/components/editor_tier_table/tier_angle_cell.slint`);
+//! - `handle_key` (`ui/models/cutting_mode.slint`).
 
 /// One keyboard shortcut: the literal key combination, what it does, and which
 /// context it applies in (groups the in-app overlay into sections and picks
@@ -26,8 +31,8 @@ pub struct Shortcut {
     pub context: Context,
 }
 
-/// Grouping for [`Shortcut::context`]. `Global` matches `ui/app.slint`'s
-/// `global_shortcuts` `FocusScope` (active anywhere in the window, unless a text
+/// Grouping for [`Shortcut::context`]. `Global` matches `global_shortcuts`
+/// (`ui/components/app/shortcut_scope.slint`, active anywhere in the window, unless a text
 /// field has focus); `TierList` matches `editor_tier_table.slint`'s own
 /// `table_focus` `FocusScope` (active only once the tier list has keyboard
 /// focus).
@@ -62,8 +67,8 @@ impl Context {
     pub const fn heading(self) -> &'static str {
         match self {
             Self::Global => "Global",
-            Self::TierList => "The Tier List",
-            Self::Viewport => "The Solid Viewport",
+            Self::TierList => "The Tier Table",
+            Self::Viewport => "The Picture",
             Self::AngleField => "Angle Fields",
             Self::CuttingMode => "Cutting Mode",
         }
@@ -116,17 +121,17 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "Ctrl+K / Ctrl+Shift+P",
-        action: "Open the command palette: type to search every action in the app, Enter runs the highlighted one. Works even while a text field has focus.",
+        action: "Open the command palette: type to search the commands of the page on screen, Enter runs the highlighted one. Works even while a text field has focus.",
         context: Context::Global,
     },
     Shortcut {
         keys: "Ctrl+Shift+K",
-        action: "Keep the design as it is now as a trial (History tab, Trials view), to compare or restore later. Works even while a text field has focus.",
+        action: "Keep the design as it is now as a trial (Advanced interface: History tab, Trials view), to compare or restore later. Works even while a text field has focus.",
         context: Context::Global,
     },
     Shortcut {
         keys: "Ctrl+E",
-        action: "Fold or unfold the side panel of the Design place; from Cutting Instructions or Files & Downloads, go to Design. **Not** Export -- \"Export Edited .asc\" has no keyboard shortcut of its own.",
+        action: "Fold or unfold the side panel of the Design place; from Cutting Instructions or Files & Downloads, go to Design. Not Export -- \"Export Edited .asc\" has no keyboard shortcut of its own.",
         context: Context::Global,
     },
     Shortcut {
@@ -136,7 +141,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "Ctrl+Shift+F",
-        action: "Focus the tier list's own filter box. The Tiers tab of the side panel is opened first.",
+        action: "Focus the tier table's filter box (Advanced interface). From Cutting Instructions or Files & Downloads, go to Design first. The Tiers tab of the side panel is opened.",
         context: Context::Global,
     },
     Shortcut {
@@ -151,7 +156,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "1 / 2 / 3 / 4 / 5",
-        action: "Solid / Path-Traced / Solid + Path-Traced / Diagram / Ray-Traced view of the picture. Only while the Design place is on screen and no text field has focus; a short window that shows one pane at a time switches to the 3D view. The Diagram needs the design open in the editor.",
+        action: "Solid / Path-Traced / Solid + Path-Traced / Diagram / Ray-Traced view of the picture. Only while the Design place is on screen and no text field has focus; a short window that shows one pane at a time switches to the picture. The Diagram needs the design open in the editor.",
         context: Context::Global,
     },
     Shortcut {
@@ -166,12 +171,17 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "F1",
-        action: "Help for this screen -- opens the manual at the page for what is on screen (the open tab of the side panel in the Design place, the Cutting Instructions tab). Works while a text field has focus.",
+        action: "Help for this screen -- opens the manual at the page for what is on screen (the open tab of the side panel in the Design place, or the Cutting Instructions place). Works while a text field has focus.",
+        context: Context::Global,
+    },
+    Shortcut {
+        keys: "F6",
+        action: "Move between a dialog and the guide card, while a lesson is open",
         context: Context::Global,
     },
     Shortcut {
         keys: "Esc",
-        action: "Clear the current tier selection and dismiss whatever toast is showing",
+        action: "On the Design place go back one step as the picture does, and dismiss the newest message; elsewhere only dismiss the message",
         context: Context::Global,
     },
     Shortcut {
@@ -201,7 +211,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "Delete",
-        action: "Remove the highlighted row (**not** Backspace -- that key is left alone here, since it is the universal \"delete the previous character\" key in every text field elsewhere in the app)",
+        action: "Remove the highlighted row (not Backspace -- that key is left alone here, since it deletes the previous character in every text field of the app)",
         context: Context::TierList,
     },
     Shortcut {
@@ -216,7 +226,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "F2",
-        action: "Open the highlighted row's **angle** cell for inline editing (name and other fields have no shortcut of their own)",
+        action: "Open the highlighted row's angle cell for inline editing (name and other fields have no shortcut of their own)",
         context: Context::TierList,
     },
     Shortcut {
@@ -235,18 +245,28 @@ pub const SHORTCUTS: &[Shortcut] = &[
         context: Context::TierList,
     },
     Shortcut {
-        keys: "Escape (list focused, nothing else open)",
-        action: "Clear the current tier selection",
+        keys: "Esc (list focused, nothing else open)",
+        action: "Close an enlarged Diagram panel or the explanation of the figures; with neither open, clear the current tier selection",
         context: Context::TierList,
     },
     Shortcut {
         keys: "S",
-        action: "Turn the Slice tool on or off (not in the Diagram view, and not while a handle or a slice line is being dragged)",
+        action: "Turn the Slice tool on or off (while Solid is selected, and not while a handle or a slice line is being dragged)",
         context: Context::Viewport,
     },
     Shortcut {
         keys: "M",
-        action: "Pick the corner the selected tier is cut to, or leave pick mode (not in the Diagram view)",
+        action: "Pick the corner the selected tier is cut to, or leave pick mode (while Solid is selected)",
+        context: Context::Viewport,
+    },
+    Shortcut {
+        keys: "Right / Down / Left / Up (in pick mode)",
+        action: "Step to the next or the previous corner ring",
+        context: Context::Viewport,
+    },
+    Shortcut {
+        keys: "Enter (in pick mode)",
+        action: "Cut the tier to the corner of the lit ring",
         context: Context::Viewport,
     },
     Shortcut {
@@ -261,12 +281,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "Esc",
-        action: "Cancel what is in progress, innermost first: a handle drag, Pick mode, a slice line being drawn, a slice tier not yet kept, Slice mode itself, an enlarged Diagram panel. With none of those, clear the tier selection.",
+        action: "Go back one step: a handle drag or a slice line being drawn, an enlarged Diagram panel, the explanation of the figures, Pick mode, a slice tier not yet kept, Slice mode. With none of those, clear the tier selection.",
         context: Context::Viewport,
     },
     Shortcut {
         keys: "Up / Down",
-        action: "Select the previous/next tier",
+        action: "Select the previous/next tier (not while a slice tier waits to be kept)",
         context: Context::Viewport,
     },
     Shortcut {
@@ -296,17 +316,17 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "Mouse wheel",
-        action: "Change the angle by 0.1 degrees. Over the tier list's angle cell this only works while the cell is open for editing, or while you hold Ctrl; otherwise the wheel scrolls the list.",
+        action: "Change the angle by 0.1 degrees. Over the tier table's angle cell this only works while the cell is open for editing, or while you hold Ctrl; otherwise the wheel scrolls the table.",
         context: Context::AngleField,
     },
     Shortcut {
         keys: "Enter",
-        action: "Commit the value and close the cell (the tier list's inline cell only)",
+        action: "Commit the value and close the cell (the tier table's inline cell only)",
         context: Context::AngleField,
     },
     Shortcut {
-        keys: "Escape",
-        action: "Close the cell without committing (the tier list's inline cell only)",
+        keys: "Esc",
+        action: "Close the cell without committing (the tier table's inline cell only)",
         context: Context::AngleField,
     },
     Shortcut {
@@ -317,6 +337,11 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         keys: "Page Up / Page Down",
         action: "Go to the previous/next cutting step",
+        context: Context::CuttingMode,
+    },
+    Shortcut {
+        keys: "Up / Down",
+        action: "Scroll the page",
         context: Context::CuttingMode,
     },
     Shortcut {
@@ -347,10 +372,10 @@ pub fn render_markdown_section(context: Context) -> String {
     out
 }
 
-/// Pushes [`SHORTCUTS`] into `ShortcutsModel.shortcuts` once, at startup, from
-/// `gui::editor::setup_editor_callbacks`. The overlay's open and close state lives in
-/// `ui/models/shortcuts.slint`, so it needs no Rust callback.
-pub(in crate::gui::editor) fn setup_shortcuts_overlay(ui: &crate::MainWindow) {
+/// Pushes [`SHORTCUTS`] into `ShortcutsModel.shortcuts` once, at startup, before the library is
+/// opened (`main_window::callbacks::setup_without_library`). The overlay's open and close state
+/// lives in `ui/models/shortcuts.slint`, so it needs no Rust callback.
+pub(in crate::gui) fn setup_shortcuts_overlay(ui: &crate::MainWindow) {
     use slint::{ComponentHandle as _, ModelRc, VecModel};
     // Grouped by context, in `Context::ALL` order: the overlay starts a new heading
     // whenever the context changes from one row to the next.
@@ -400,156 +425,9 @@ fn setup_shortcuts_copy_markdown(ui: &crate::MainWindow) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod escape_tests;
+#[cfg(test)]
+mod overlay_tests;
 
-    /// The manual chapter with `\r\n` folded to `\n`, once. A CRLF checkout would otherwise
-    /// miss every `<!-- NAME:BEGIN -->\n` marker, so the blocks are compared without `\r`.
-    static MANUAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        include_str!("../../../docs/manual/appendix-b-keyboard-shortcuts.md").replace("\r\n", "\n")
-    });
-
-    /// Extracts the text strictly between a `<!-- NAME:BEGIN -->` and
-    /// `<!-- NAME:END -->` marker pair, panicking with a clear message if
-    /// either marker (or their expected order) is missing -- a missing marker
-    /// means the manual's own generated block was edited by hand and needs
-    /// restoring, not that this test should silently pass.
-    fn generated_block(marker: &str) -> &'static str {
-        let begin = format!("<!-- {marker}:BEGIN -->\n");
-        let end = format!("<!-- {marker}:END -->");
-        let manual: &'static str = MANUAL.as_str();
-        let start = manual
-            .find(&begin)
-            .unwrap_or_else(|| panic!("appendix B is missing the {marker}:BEGIN marker"))
-            + begin.len();
-        let stop = manual[start..]
-            .find(&end)
-            .unwrap_or_else(|| panic!("appendix B is missing the {marker}:END marker"));
-        manual[start..start + stop].trim_end_matches('\n')
-    }
-
-    /// The whole point of this module: `docs/manual/appendix-b-keyboard-shortcuts.md`'s
-    /// generated blocks must be exactly [`render_markdown_section`]'s output
-    /// for their own context, so the manual and the in-app overlay cannot
-    /// silently drift apart. Run this after editing [`SHORTCUTS`] and paste
-    /// the new output back between the matching markers.
-    #[test]
-    fn appendix_b_generated_blocks_match_the_shortcut_table() {
-        assert_eq!(
-            generated_block("SHORTCUTS_GLOBAL"),
-            render_markdown_section(Context::Global),
-            "appendix B's global shortcuts block is out of date -- regenerate it from SHORTCUTS"
-        );
-        assert_eq!(
-            generated_block("SHORTCUTS_TIER_LIST"),
-            render_markdown_section(Context::TierList),
-            "appendix B's tier-list shortcuts block is out of date -- regenerate it from SHORTCUTS"
-        );
-        assert_eq!(
-            generated_block("SHORTCUTS_VIEWPORT"),
-            render_markdown_section(Context::Viewport),
-            "appendix B's Solid viewport shortcuts block is out of date -- regenerate it from SHORTCUTS"
-        );
-        assert_eq!(
-            generated_block("SHORTCUTS_ANGLE_FIELD"),
-            render_markdown_section(Context::AngleField),
-            "appendix B's angle-field shortcuts block is out of date -- regenerate it from SHORTCUTS"
-        );
-        assert_eq!(
-            generated_block("SHORTCUTS_CUTTING_MODE"),
-            render_markdown_section(Context::CuttingMode),
-            "appendix B's cutting-mode shortcuts block is out of date -- regenerate it from SHORTCUTS"
-        );
-    }
-
-    /// Every context has rows, so no overlay heading or manual block is empty.
-    #[test]
-    fn every_context_lists_at_least_one_shortcut() {
-        for context in Context::ALL {
-            assert!(
-                SHORTCUTS.iter().any(|row| row.context == context),
-                "{context:?} has no shortcuts"
-            );
-            assert_ne!(context.heading(), "");
-        }
-    }
-
-    /// The key combinations a table row stands for: `"Up / Down"` is two, and a
-    /// parenthesised alternative such as `"Ctrl+Y (or Ctrl+Shift+Z)"` or a spelled-out
-    /// name such as `"Ctrl+, (Ctrl+Comma)"` is dropped.
-    fn key_combinations(keys: &str) -> Vec<String> {
-        let mut plain = String::new();
-        let mut depth = 0_u32;
-        for c in keys.chars() {
-            match c {
-                '(' => depth += 1,
-                ')' => depth = depth.saturating_sub(1),
-                _ if depth == 0 => plain.push(c),
-                _ => {}
-            }
-        }
-        plain
-            .split('/')
-            .map(|part| part.trim().to_owned())
-            .collect()
-    }
-
-    #[test]
-    fn key_combinations_split_on_slashes_and_ignore_parentheses() {
-        assert_eq!(key_combinations("Up / Down"), ["Up", "Down"]);
-        assert_eq!(key_combinations("Ctrl+Y (or Ctrl+Shift+Z)"), ["Ctrl+Y"]);
-        assert_eq!(key_combinations("Ctrl+, (Ctrl+Comma)"), ["Ctrl+,"]);
-        assert_eq!(
-            key_combinations("1 / 2 / 3 / 4 / 5"),
-            ["1", "2", "3", "4", "5"]
-        );
-        assert_eq!(key_combinations("?"), ["?"]);
-    }
-
-    /// The command palette shows each command's key combination beside it. Each one must
-    /// be a real row of this table, so the palette cannot advertise a shortcut that does
-    /// not exist (or that was renamed here).
-    #[test]
-    fn every_shortcut_shown_in_the_command_palette_is_in_the_shortcut_table() {
-        let known: Vec<String> = SHORTCUTS
-            .iter()
-            .flat_map(|row| key_combinations(row.keys))
-            .collect();
-        let mut shown = 0;
-        for command in crate::gui::commands::COMMANDS {
-            if let Some(shortcut) = command.shortcut {
-                shown += 1;
-                assert!(
-                    known.iter().any(|keys| keys == shortcut),
-                    "command {} shows {shortcut:?}, which is not a row of SHORTCUTS",
-                    command.id
-                );
-            }
-        }
-        assert!(shown >= 15, "only {shown} palette commands show a shortcut");
-    }
-
-    /// Every shortcut needs a non-empty key label and action text, and no two
-    /// rows in the same context should share a key combination (the overlay
-    /// and the manual would both show two conflicting rows for the same key).
-    #[test]
-    fn every_shortcut_is_well_formed_and_unique_within_its_context() {
-        // `SHORTCUTS` is a non-empty const, so an emptiness check would be trivially true
-        // (clippy::const_is_empty). The per-row checks below do the work.
-        for row in SHORTCUTS {
-            assert_ne!(row.keys, "");
-            assert_ne!(row.action, "");
-        }
-        for (i, a) in SHORTCUTS.iter().enumerate() {
-            for b in &SHORTCUTS[i + 1..] {
-                if a.context == b.context {
-                    assert_ne!(
-                        a.keys, b.keys,
-                        "duplicate key binding {:?} in context {:?}",
-                        a.keys, a.context
-                    );
-                }
-            }
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

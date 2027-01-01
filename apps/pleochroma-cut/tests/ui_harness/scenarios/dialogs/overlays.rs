@@ -1,52 +1,68 @@
 //! Scenarios: the overlay table and the main window's overlays (editor, library and data-free
-//! ones), the Preferences Updates section, the update notice and the side panel in a narrow window.
+//! ones) and the update notice.
 
-use super::{click_button, create_template_design, labels_like};
+mod sections;
+mod walking;
+
+pub(in crate::scenarios) use self::walking::{click_backdrop, open_overlay};
+pub(super) use self::walking::{run_overlay, run_overlays};
+
+use self::sections::{narrow_side_panel, preferences_updates_section};
+use super::job_overlays::{job_dialog_overlays, queue_jobs, ri_batch_overlays, ri_chart_overlays};
+use super::press_last_or_report;
+use crate::scenarios::editor::{Card, template_design};
 use crate::support::{
-    Ctx, HarnessApp,
-    app::{DEFAULT_SIZE, MINIMUM_SIZE, pump, wait_until},
-    coverage, sample_designs,
+    self, Ctx, HarnessApp,
+    app::pump,
+    waits::WORKER,
 };
 use pleochroma_cut::{
-    BatchModel, CommandPaletteModel, CuttingModeModel, EditorModel, HelpModel, LibraryModel,
-    MainWindow, ParametersModel, PreferencesModel, RawTextModel, RenderJobsModel, RetargetModel,
-    ShortcutsModel, SweepModel, TiltModel, TutorialsModel, UpdateModel, ViewportModel,
+    harness_effects::judges::dialogs::{gear_remap_problem, metadata_problem, other_gear},
+    BatchModel, CommandPaletteModel, CuttingModeModel, DesignSheetModel, EditorModel, ExportModel,
+    HelpModel, JobEditModel, LibraryModel, MainWindow, PreferencesModel, RawTextModel,
+    RemoteWorkerModel, RenderJobsModel, RetargetModel, ShortcutsModel, SweepModel, TiltModel,
+    TutorialsModel, UpdateModel, ViewportModel, harness_support,
 };
 use slint::{
-    ComponentHandle, LogicalPosition,
-    platform::{PointerEventButton, WindowEvent},
+    ComponentHandle, LogicalPosition, Model,
+    platform::WindowEvent,
 };
 use std::time::Duration;
+use uiprobe::AccessibleRole;
 
 // ---------------------------------------------------------------------------------------------
 // The overlay table
 // ---------------------------------------------------------------------------------------------
 
 /// One overlay of the main window and how to drive it.
-pub(super) struct Overlay {
+pub(in crate::scenarios) struct Overlay {
     /// Name used in findings.
-    pub(super) name: &'static str,
-    /// Its normal open route (a global's `invoke_*` or, where the route runs through the library
-    /// or a data-bound button, the global flag the route sets).
-    pub(super) open: fn(&MainWindow),
+    pub(in crate::scenarios) name: &'static str,
+    /// The type name of the dialog's root; empty for a surface that is no `ModalScope`.
+    pub(in crate::scenarios) component: &'static str,
+    /// Its normal route: the callback or function its button calls, or its flag where the button
+    /// does nothing else. The error says why the route did not get there.
+    pub(in crate::scenarios) open: fn(&MainWindow) -> Result<(), String>,
     /// Its open flag.
-    pub(super) is_open: fn(&MainWindow) -> bool,
+    pub(in crate::scenarios) is_open: fn(&MainWindow) -> bool,
     /// Closes it behind a failed test so later checks start clean.
-    pub(super) force_close: fn(&MainWindow),
+    pub(in crate::scenarios) force_close: fn(&MainWindow),
     /// Close/cancel buttons, as label prefixes in order of preference; empty: none exists.
-    pub(super) close_buttons: &'static [&'static str],
+    pub(in crate::scenarios) close_buttons: &'static [&'static str],
 }
 
 /// An overlay that is a boolean property of a global: `get` reads it, `set(true)` opens it.
 macro_rules! flag_overlay {
-    ($name:expr, $model:ty, $get:ident, $set:ident, $buttons:expr) => {
-        flag_overlay!($name, $model, $get, $set, $buttons, |ui: &MainWindow| ui
-            .global::<$model>()
-            .$set(true))
+    ($name:expr, $component:expr, $model:ty, $get:ident, $set:ident, $buttons:expr) => {
+        flag_overlay!($name, $component, $model, $get, $set, $buttons, |ui: &MainWindow| {
+            ui.global::<$model>().$set(true);
+            Ok(())
+        })
     };
-    ($name:expr, $model:ty, $get:ident, $set:ident, $buttons:expr, $open:expr) => {
+    ($name:expr, $component:expr, $model:ty, $get:ident, $set:ident, $buttons:expr, $open:expr) => {
         Overlay {
             name: $name,
+            component: $component,
             open: $open,
             is_open: |ui: &MainWindow| ui.global::<$model>().$get(),
             force_close: |ui: &MainWindow| ui.global::<$model>().$set(false),
@@ -55,11 +71,59 @@ macro_rules! flag_overlay {
     };
 }
 
+/// Opens the Gear Remap dialog as the design sheet does, by asking for another gear, and checks
+/// that it shows that step.
+fn open_gear_remap(ui: &MainWindow) -> Result<(), String> {
+    let (teeth, _) = harness_support::editor_tiers().ok_or("there is no design in the editor")?;
+    let to = other_gear(teeth);
+    let from = i32::try_from(teeth).map_err(|error| error.to_string())?;
+    let editor = ui.global::<EditorModel>();
+    editor.invoke_gear_apply(to.to_string().into());
+    support::reach("the Gear Remap dialog opens", Duration::from_secs(5), || {
+        editor.get_gear_remap_open()
+    })?;
+    let shown = (
+        editor.get_gear_remap_from_gear(),
+        editor.get_gear_remap_to_gear(),
+    );
+    let rows = editor.get_gear_remap_rows().row_count();
+    gear_remap_problem(shown, rows, (from, to)).map_or(Ok(()), Err)
+}
+
+/// Opens the Material Editor by the function its button calls, which reads the values again.
+fn open_material_editor(ui: &MainWindow) -> Result<(), String> {
+    let viewport = ui.global::<ViewportModel>();
+    viewport.invoke_open_material_editor();
+    support::reach("the Material Editor opens", WORKER, || {
+        viewport.get_material_editor_open()
+    })
+}
+
+/// Opens the metadata editor for the first library design, as its button does, and checks that
+/// it holds that design.
+pub(in crate::scenarios) fn open_metadata_editor(ui: &MainWindow) -> Result<(), String> {
+    let library = ui.global::<LibraryModel>();
+    let row = library
+        .get_diagram_list()
+        .row_data(0)
+        .ok_or("the library lists no design")?;
+    library.invoke_select_diagram(row.id);
+    support::reach("the design is selected", WORKER, || {
+        library.get_selected_entry_id() == row.id
+    })?;
+    library.invoke_open_metadata_editor();
+    support::reach("the metadata editor opens", WORKER, || {
+        library.get_metadata_editor_open()
+    })?;
+    metadata_problem(library.get_metadata_editor_seed().id, row.id).map_or(Ok(()), Err)
+}
+
 /// The overlays that need a design in the editor.
 fn editor_overlays() -> Vec<Overlay> {
-    vec![
+    let mut overlays = vec![
         flag_overlay!(
             "New Design",
+            "NewDesignDialog",
             EditorModel,
             get_new_dialog_open,
             set_new_dialog_open,
@@ -67,36 +131,49 @@ fn editor_overlays() -> Vec<Overlay> {
         ),
         flag_overlay!(
             "Retarget",
+            "RetargetDialog",
             RetargetModel,
             get_is_open,
             set_is_open,
             &["Cancel", "Close"],
-            |ui: &MainWindow| ui.global::<RetargetModel>().invoke_open()
+            |ui: &MainWindow| {
+                ui.global::<RetargetModel>().invoke_open();
+                Ok(())
+            }
         ),
         flag_overlay!(
             "Gear remap",
+            "GearRemapDialog",
             EditorModel,
             get_gear_remap_open,
             set_gear_remap_open,
-            &["Cancel"]
+            &["Cancel"],
+            open_gear_remap
         ),
         flag_overlay!(
             "Material editor",
+            "MaterialEditorDialog",
             ViewportModel,
             get_material_editor_open,
             set_material_editor_open,
-            &["Cancel"]
+            &["Cancel"],
+            open_material_editor
         ),
         flag_overlay!(
             "Performance graph",
+            "PerformanceGraphDialog",
             TiltModel,
             get_dialog_open,
             set_dialog_open,
             &["Close"],
-            |ui: &MainWindow| ui.global::<TiltModel>().invoke_toggle_dialog()
+            |ui: &MainWindow| {
+                ui.global::<TiltModel>().invoke_toggle_dialog();
+                Ok(())
+            }
         ),
         flag_overlay!(
             "Anchor explainer",
+            "AnchorExplainer",
             EditorModel,
             get_anchor_explainer_open,
             set_anchor_explainer_open,
@@ -104,27 +181,109 @@ fn editor_overlays() -> Vec<Overlay> {
         ),
         flag_overlay!(
             "Edit as Text",
+            "RawTextDialog",
             RawTextModel,
             get_is_open,
             set_is_open,
             &["Close", "Cancel"],
-            |ui: &MainWindow| ui.global::<RawTextModel>().invoke_open()
+            |ui: &MainWindow| {
+                ui.global::<RawTextModel>().invoke_open();
+                Ok(())
+            }
         ),
         flag_overlay!(
             "Angle Sweep",
+            "SweepDialog",
             SweepModel,
             get_dialog_open,
             set_dialog_open,
             &["Close the angle sweep", "Close"],
-            |ui: &MainWindow| ui.global::<SweepModel>().invoke_open_dialog()
+            |ui: &MainWindow| {
+                ui.global::<SweepModel>().invoke_open_dialog();
+                Ok(())
+            }
         ),
+    ];
+    overlays.extend(cutting_sheet_and_export_overlays());
+    overlays
+}
+
+/// Cutting mode, the Design sheet and the Export dialog, the last of the editor's overlays.
+fn cutting_sheet_and_export_overlays() -> Vec<Overlay> {
+    vec![
         flag_overlay!(
             "Cutting mode",
+            "",
             CuttingModeModel,
             get_open,
             set_open,
             &["Close"],
-            |ui: &MainWindow| ui.global::<CuttingModeModel>().invoke_open_cutting_mode()
+            |ui: &MainWindow| {
+                ui.global::<CuttingModeModel>().invoke_open_cutting_mode();
+                Ok(())
+            }
+        ),
+        flag_overlay!(
+            "Design sheet",
+            "DesignSheet",
+            DesignSheetModel,
+            get_open,
+            set_open,
+            &["Close Design Settings"]
+        ),
+        flag_overlay!(
+            "Export",
+            "ExportDialog",
+            ExportModel,
+            get_is_open,
+            set_is_open,
+            &["Close"]
+        ),
+    ]
+}
+
+/// Covers the recovery, write and requeue questions with both close routes.
+pub(in crate::scenarios) fn keyboard_questions(ctx: &mut Ctx<'_>) {
+    run_overlays(ctx, &question_overlays());
+}
+
+/// The questions that need nothing behind them.
+fn question_overlays() -> Vec<Overlay> {
+    vec![
+        flag_overlay!(
+            "Write confirm",
+            "ConfirmActionDialog",
+            EditorModel,
+            get_write_confirm_open,
+            set_write_confirm_open,
+            &["Cancel"],
+            |ui: &MainWindow| {
+                let editor = ui.global::<EditorModel>();
+                editor.set_write_confirm_heading("Write this design?".into());
+                editor.set_write_confirm_message("This design has an open surface.".into());
+                editor.set_write_confirm_open(true);
+                Ok(())
+            }
+        ),
+        Overlay {
+            name: "Start-up restore",
+            component: "ConfirmActionDialog",
+            open: |ui| {
+                ui.global::<EditorModel>()
+                    .set_startup_restore_path("previous.pleo".into());
+                Ok(())
+            },
+            is_open: |ui| !ui.global::<EditorModel>().get_startup_restore_path().is_empty(),
+            force_close: |ui| ui.global::<EditorModel>().set_startup_restore_path("".into()),
+            close_buttons: &["Not Now"],
+        },
+        flag_overlay!(
+            "Render this job again?",
+            "ConfirmActionDialog",
+            JobEditModel,
+            get_requeue_question_open,
+            set_requeue_question_open,
+            &["Cancel"]
         ),
     ]
 }
@@ -134,13 +293,16 @@ fn library_overlays() -> Vec<Overlay> {
     vec![
         flag_overlay!(
             "Metadata editor",
+            "MetadataEditorDialog",
             LibraryModel,
             get_metadata_editor_open,
             set_metadata_editor_open,
-            &["Cancel"]
+            &["Cancel"],
+            open_metadata_editor
         ),
         flag_overlay!(
             "Preview batch",
+            "PreviewBatchDialog",
             BatchModel,
             get_preview_visible,
             set_preview_visible,
@@ -151,10 +313,12 @@ fn library_overlays() -> Vec<Overlay> {
                 batch.set_preview_confirming(true);
                 batch.set_preview_offer_count(2);
                 batch.set_preview_visible(true);
+                Ok(())
             }
         ),
         flag_overlay!(
             "Tilt batch",
+            "TiltBatchDialog",
             BatchModel,
             get_tilt_visible,
             set_tilt_visible,
@@ -164,14 +328,24 @@ fn library_overlays() -> Vec<Overlay> {
                 batch.set_tilt_confirming(true);
                 batch.set_tilt_offer_count(2);
                 batch.set_tilt_visible(true);
+                Ok(())
             }
         ),
         flag_overlay!(
             "Render Jobs",
+            "RenderJobsPanel",
             RenderJobsModel,
             get_panel_open,
             set_panel_open,
             &["Close the render jobs"]
+        ),
+        flag_overlay!(
+            "Import Designs",
+            "ImportDialog",
+            LibraryModel,
+            get_import_open,
+            set_import_open,
+            &["Close the import panel"]
         ),
     ]
 }
@@ -181,6 +355,7 @@ fn app_overlays() -> Vec<Overlay> {
     vec![
         flag_overlay!(
             "Shortcuts",
+            "ShortcutOverlay",
             ShortcutsModel,
             get_open,
             set_open,
@@ -188,6 +363,7 @@ fn app_overlays() -> Vec<Overlay> {
         ),
         flag_overlay!(
             "Preferences",
+            "PreferencesDialog",
             PreferencesModel,
             get_dialog_open,
             set_dialog_open,
@@ -198,146 +374,94 @@ fn app_overlays() -> Vec<Overlay> {
         // the first two.
         flag_overlay!(
             "Command palette",
+            "",
             CommandPaletteModel,
             get_open,
             set_open,
             &[],
-            |ui: &MainWindow| ui.global::<CommandPaletteModel>().invoke_open_palette()
+            |ui: &MainWindow| {
+                ui.global::<CommandPaletteModel>().invoke_open_palette();
+                Ok(())
+            }
         ),
         flag_overlay!(
             "Glossary",
+            "GlossaryDialog",
             HelpModel,
             get_glossary_open,
             set_glossary_open,
             &["Close the glossary", "Close"],
-            |ui: &MainWindow| ui.global::<HelpModel>().invoke_open_glossary("".into())
+            |ui: &MainWindow| {
+                ui.global::<HelpModel>().invoke_open_glossary("".into());
+                Ok(())
+            }
         ),
         flag_overlay!(
             "Tutorial browser",
+            "TutorialBrowser",
             TutorialsModel,
             get_browser_open,
             set_browser_open,
             &["Close"],
-            |ui: &MainWindow| ui.global::<TutorialsModel>().invoke_open_browser()
+            |ui: &MainWindow| {
+                ui.global::<TutorialsModel>().invoke_open_browser();
+                Ok(())
+            }
+        ),
+        // Its open flag has no setter, so the entry is written out.
+        Overlay {
+            name: "Remote Coordinator",
+            component: "RemoteWorkerDialog",
+            open: |ui: &MainWindow| {
+                ui.global::<RemoteWorkerModel>().invoke_open_dialog();
+                Ok(())
+            },
+            is_open: |ui: &MainWindow| ui.global::<RemoteWorkerModel>().get_dialog_open(),
+            force_close: |ui: &MainWindow| ui.global::<RemoteWorkerModel>().invoke_close_dialog(),
+            close_buttons: &["Close this panel"],
+        },
+        flag_overlay!(
+            "Welcome",
+            "WelcomeDialog",
+            PreferencesModel,
+            get_first_run_tour_pending,
+            set_first_run_tour_pending,
+            &["Not Now"]
         ),
     ]
 }
 
-/// Opens `overlay` and expects its flag; a failure also closes whatever half-opened.
-fn open_overlay(ctx: &mut Ctx<'_>, overlay: &Overlay) -> bool {
-    let ui = ctx.app.ui().clone_strong();
-    if (overlay.is_open)(&ui) {
-        // The app opened it on its own (the start-up scans offer the preview and tilt batches
-        // for a library without pictures). A dialog that is already up never takes the
-        // keyboard again when the opener sets its flag once more, so start from closed.
-        (overlay.force_close)(&ui);
-        pump(200);
-    }
-    (overlay.open)(&ui);
-    pump(250);
-    let open = (overlay.is_open)(&ui);
-    if !open {
-        (overlay.force_close)(&ui);
-    }
-    ctx.expect(
-        open,
-        "overlay-opens",
-        format!(
-            "{}: its open flag is false after the normal open route",
-            overlay.name
-        ),
-    )
+/// What a set of overlays needs behind it.
+#[derive(Clone, Copy)]
+pub(in crate::scenarios) enum Behind {
+    Design,
+    QueuedJobs,
+    Library,
 }
 
-/// After a close attempt: the flag is false, and the keyboard is back on the main scope (a
-/// following Ctrl+K opens the command palette).
-fn settle_closed(ctx: &mut Ctx<'_>, overlay: &Overlay, how: &str) {
-    pump(200);
-    let ui = ctx.app.ui().clone_strong();
-    let closed = !(overlay.is_open)(&ui);
-    ctx.expect(
-        closed,
-        "overlay-closes",
-        format!("{}: still open after closing it with {how}", overlay.name),
-    );
-    if !closed {
-        (overlay.force_close)(&ui);
-        pump(200);
-    }
-    ctx.press("Ctrl+K");
-    let palette = ui.global::<CommandPaletteModel>().get_open();
-    ctx.expect(
-        palette,
-        "focus-returns",
-        format!(
-            "{}: after closing it with {how}, Ctrl+K did not open the command palette (the keyboard is not back on the main window)",
-            overlay.name
-        ),
-    );
-    ui.global::<CommandPaletteModel>().invoke_close_palette();
-    pump(150);
-    ctx.check_health(&format!("{} closed with {how}", overlay.name));
+/// Every overlay of the main window, in the order in which the sets can be prepared.
+pub(in crate::scenarios) fn overlay_sets() -> Vec<(Behind, Vec<Overlay>)> {
+    let mut design = editor_overlays();
+    design.extend(ri_chart_overlays());
+    design.extend(app_overlays());
+    design.extend(question_overlays());
+    let mut library = library_overlays();
+    library.extend(ri_batch_overlays());
+    vec![
+        (Behind::Design, design),
+        (Behind::QueuedJobs, job_dialog_overlays()),
+        (Behind::Library, library),
+    ]
 }
 
-/// A pointer press and release on the backdrop in the window's bottom-left corner, which no dialog
-/// card reaches (a card is centred and at least 16 px from every edge). Not the top-left corner:
-/// the window's menu bar (drawn by Slint where there is no native one) sits above all content in
-/// the top 40 px, so a click there lands on its first menu item.
-pub(super) fn click_backdrop(app: &HarnessApp) {
-    let window = app.ui().window();
-    let size = window.size().to_logical(window.scale_factor());
-    let at = LogicalPosition::new(6.0, size.height - 6.0);
-    window.dispatch_event(WindowEvent::PointerMoved { position: at });
-    window.dispatch_event(WindowEvent::PointerPressed {
-        position: at,
-        button: PointerEventButton::Left,
-    });
-    window.dispatch_event(WindowEvent::PointerReleased {
-        position: at,
-        button: PointerEventButton::Left,
-    });
-    pump(150);
-}
-
-/// Opens, sweeps, closes with Esc; opens again and closes with the close button (or, for an
-/// overlay without one, with a click outside its card).
-pub(super) fn run_overlay(ctx: &mut Ctx<'_>, overlay: &Overlay) {
-    if open_overlay(ctx, overlay) {
-        ctx.sweep_main_at_sizes(overlay.name);
-        ctx.press("Escape");
-        settle_closed(ctx, overlay, "Esc");
-    }
-    if overlay.close_buttons.is_empty() {
-        // No close button exists: the other close route is a click on the backdrop.
-        if open_overlay(ctx, overlay) {
-            click_backdrop(ctx.app);
-            settle_closed(ctx, overlay, "a click outside its card");
+/// Prepares the app for a set; `false`: the finding is made.
+pub(in crate::scenarios) fn prepare_behind(ctx: &mut Ctx<'_>, behind: Behind) -> bool {
+    match behind {
+        Behind::Design => template_design(ctx, Card::First),
+        Behind::QueuedJobs => queue_jobs(ctx),
+        Behind::Library => {
+            ctx.relaunch_with_library(&support::library_designs())
         }
-        return;
-    }
-    if open_overlay(ctx, overlay) {
-        let view = ctx.app.main_view();
-        if click_button(&view, overlay.close_buttons).is_some() {
-            settle_closed(ctx, overlay, "its close button");
-        } else {
-            let near = labels_like(&view, &["close", "cancel", "done", "not now", "got it"]);
-            ctx.expect(
-                false,
-                "overlay-close-button",
-                format!(
-                    "{}: no enabled Button labelled {:?}; similar labels: {near:?}",
-                    overlay.name, overlay.close_buttons
-                ),
-            );
-            (overlay.force_close)(ctx.app.ui());
-            pump(150);
-        }
-    }
-}
-
-pub(super) fn run_overlays(ctx: &mut Ctx<'_>, overlays: &[Overlay]) {
-    for overlay in overlays {
-        run_overlay(ctx, overlay);
     }
 }
 
@@ -346,11 +470,11 @@ pub(super) fn run_overlays(ctx: &mut Ctx<'_>, overlays: &[Overlay]) {
 // ---------------------------------------------------------------------------------------------
 
 /// With a template design in the editor, every editor overlay (New Design, Retarget, Gear remap,
-/// Material editor, Performance graph, Anchor explainer, Edit as Text, Angle Sweep, Cutting mode)
-/// opens, sweeps, and closes with Esc and with its button; then the side panel in a narrow window
-/// shows each tab, sweeps and folds away with its button and with Ctrl+E.
+/// Material editor, Performance graph, Anchor explainer, Edit as Text, Angle Sweep, Cutting mode,
+/// Design sheet, Export) opens, sweeps, and closes with Esc and with its button; then the side
+/// panel in a narrow window shows each tab, sweeps and folds away with its button and with Ctrl+E.
 pub(super) fn dialogs_editor_overlays(ctx: &mut Ctx<'_>) {
-    if !create_template_design(ctx) {
+    if !template_design(ctx, Card::First) {
         return;
     }
     ctx.check_health("template design for the overlays");
@@ -359,41 +483,109 @@ pub(super) fn dialogs_editor_overlays(ctx: &mut Ctx<'_>) {
     narrow_side_panel(ctx);
 }
 
-/// A library without pictures makes the start-up scans offer the preview and tilt batches
-/// (full-window dialogs). While one is up, `MainWindow.other_overlay_open` stays true and no other
-/// dialog's close hands the keyboard back (`window_state.slint`), and the dialog sits over the
-/// whole window. Waits briefly for the offers, then declines them as "Not Now" does.
-fn dismiss_batch_offers(ctx: &Ctx<'_>) {
+/// A library without preview images makes the start-up scan offer to make them. While the offer
+/// is up, no other dialog's close hands the keyboard back. Declines it as Not Now does.
+fn decline_the_preview_offer(ctx: &mut Ctx<'_>) -> bool {
     let ui = ctx.app.ui().clone_strong();
     let batch = ui.global::<BatchModel>();
-    let _ = wait_until(Duration::from_secs(3), || {
-        batch.get_preview_visible() || batch.get_tilt_visible()
-    });
-    for _ in 0..3 {
-        if batch.get_preview_visible() {
-            batch.invoke_preview_dismiss_offer();
-        }
-        if batch.get_tilt_visible() {
-            batch.invoke_tilt_dismiss_offer();
-        }
-        pump(200);
+    if !ctx.wait_for("the start-up scan for preview images ends", WORKER, || {
+        !harness_support::startup_preview_scan_pending()
+    }) {
+        return false;
     }
+    if !ctx.expect(
+        batch.get_preview_visible() || batch.get_preview_confirming(),
+        "preview-offer",
+        "a library without preview images got no offer",
+    ) {
+        return false;
+    }
+    batch.invoke_preview_dismiss_offer();
+    ctx.wait_for(
+        "the preview offer is declined",
+        Duration::from_secs(5),
+        || !batch.get_preview_visible() && !batch.get_preview_confirming(),
+    )
 }
 
-/// With the sample library behind it, the library overlays (Metadata editor, Preview batch, Tilt
-/// batch, Render Jobs) open, sweep and close with Esc and with their buttons.
+/// Closes the start-up offer for preview images with its own button, for a state without it.
+///
+/// The offer covers the window, so a pass over the whole window would press nothing but it. An
+/// offer that did not come is fine.
+///
+/// # Errors
+///
+/// The scan did not end, the button is missing or the offer stayed.
+pub(in crate::scenarios) fn close_preview_offer(app: &HarnessApp) -> Result<(), String> {
+    support::reach("the start-up scan for preview images ends", WORKER, || {
+        !harness_support::startup_preview_scan_pending()
+    })?;
+    let ui = app.ui().clone_strong();
+    let batch = ui.global::<BatchModel>();
+    if !batch.get_preview_visible() {
+        return Ok(());
+    }
+    let button = pleochroma_cut::harness_routes::control::Control::named("Not Now")
+        .inside_component("PreviewBatchDialog");
+    let credit = support::driving::press(app, button)?;
+    let closed = support::reach("the preview offer is closed", WORKER, || {
+        !batch.get_preview_visible()
+    });
+    credit.judge(closed.is_ok());
+    closed
+}
+
+/// With a library behind it, the library overlays (Metadata editor, Preview batch, Tilt batch,
+/// Render Jobs) open, sweep and close with Esc and with their buttons.
 pub(super) fn dialogs_library_overlays(ctx: &mut Ctx<'_>) {
-    if !ctx.relaunch_with_library(&sample_designs()) {
+    if !ctx.relaunch_with_library_offered(&support::library_designs()) {
         return;
     }
-    dismiss_batch_offers(ctx);
+    if !decline_the_preview_offer(ctx) {
+        return;
+    }
     run_overlays(ctx, &library_overlays());
     super::job_overlays::run_ri_batch(ctx);
 }
 
-/// The data-free overlays (Shortcuts, Preferences, Command palette, Glossary, Tutorial browser)
-/// open, sweep and close; the Preferences "Updates" section is present and shows the answered
-/// "Don't Check" state; the update banner sweeps clean and hides on Later. Neither "Check Now" nor
+/// The confirm step of the tilt batch counts the designs without current tilt curves, in
+/// words for one design and for two. Fails when the sentence speaks of curves never computed
+/// only, which an outdated design is not.
+pub(super) fn the_tilt_batch_offer_says_no_current_curves(ctx: &mut Ctx<'_>) {
+    let ui = ctx.app.ui().clone_strong();
+    let batch = ui.global::<BatchModel>();
+    for (count, sentence) in [
+        (
+            2,
+            "2 designs have no current tilt curves. Compute their full \u{b1}90\u{b0} sweeps now?",
+        ),
+        (
+            1,
+            "1 design has no current tilt curves. Compute its full \u{b1}90\u{b0} sweep now?",
+        ),
+    ] {
+        batch.set_tilt_offer_count(count);
+        batch.set_tilt_confirming(true);
+        batch.set_tilt_visible(true);
+        pump(250);
+        let shown = ctx.app.main_view().elements().into_iter().any(|element| {
+            element.accessible_role() == Some(AccessibleRole::Text)
+                && element.accessible_label().as_deref() == Some(sentence)
+        });
+        ctx.expect(
+            shown,
+            "tilt-offer-sentence",
+            format!("the confirm step for {count} design(s) does not read {sentence:?}"),
+        );
+    }
+    batch.invoke_tilt_dismiss_offer();
+    pump(150);
+    ctx.check_health("tilt batch offer sentence");
+}
+
+/// The data-free overlays (Shortcuts, Preferences, Command palette, Glossary, Tutorial browser,
+/// Remote Coordinator, Welcome) open, sweep and close; the Preferences "Updates" section is
+/// present and shows the answered "Don't Check" state; the update banner sweeps clean and hides on Later. Neither "Check Now" nor
 /// "Check Daily" is ever pressed (no network request).
 pub(super) fn dialogs_app_overlays(ctx: &mut Ctx<'_>) {
     run_overlays(ctx, &app_overlays());
@@ -403,7 +595,11 @@ pub(super) fn dialogs_app_overlays(ctx: &mut Ctx<'_>) {
 
 /// Scrolls the scroll area inside the dialog `scope` with the mouse wheel (to the top first, then
 /// down in steps) until a control labelled `label` is enumerable.
-pub(super) fn scroll_dialog_until_visible(app: &HarnessApp, scope: &str, label: &str) {
+pub(in crate::scenarios) fn scroll_dialog_until_visible(
+    app: &HarnessApp,
+    scope: &str,
+    label: &str,
+) {
     let mut delta = 3000.0_f32;
     for _ in 0..20 {
         if app.main_view().has(label) {
@@ -439,37 +635,6 @@ pub(super) fn scroll_dialog_until_visible(app: &HarnessApp, scope: &str, label: 
     }
 }
 
-/// Preferences > Updates: the section exists, shows the answered state and is not clicked.
-fn preferences_updates_section(ctx: &mut Ctx<'_>) {
-    let ui = ctx.app.ui().clone_strong();
-    ui.global::<PreferencesModel>().set_dialog_open(true);
-    pump(300);
-    // The Updates section sits mid-dialog: a control scrolled out of a `ScrollView` is not
-    // enumerated, so the area is scrolled until the button shows.
-    scroll_dialog_until_visible(ctx.app, "PreferencesDialog", "Check Now");
-    let view = ctx.app.main_view();
-    ctx.expect(
-        view.has("Check Now"),
-        "preferences-updates",
-        "the Preferences Updates section has no Check Now button (not pressed here)",
-    );
-    let update = ui.global::<UpdateModel>();
-    ctx.expect(
-        !update.get_check_enabled() && !update.get_consent_pending(),
-        "preferences-updates-state",
-        "an existing install is seeded as Don't Check, but the daily check is on or the question pending",
-    );
-    ctx.expect(
-        update.get_status_text().is_empty() && !update.get_checking(),
-        "preferences-updates-idle",
-        "a check ran or is running although nothing asked for one",
-    );
-    ctx.sweep_main_at_sizes("Preferences with the Updates section");
-    ui.global::<PreferencesModel>().set_dialog_open(false);
-    pump(150);
-    ctx.check_health("Preferences Updates section");
-}
-
 /// The update notice under the header: shown by setting its model, swept, hidden by Later.
 fn update_banner(ctx: &mut Ctx<'_>) {
     let ui = ctx.app.ui().clone_strong();
@@ -485,85 +650,14 @@ fn update_banner(ctx: &mut Ctx<'_>) {
         "the update notice lacks its three buttons",
     );
     ctx.sweep_main_at_sizes("update notice");
-    let _ = click_button(&ctx.app.main_view(), &["Later"]);
-    pump(250);
-    let hidden = !update.get_notice_visible();
-    ctx.expect(
-        hidden,
-        "update-banner-later",
-        "the update notice is still visible after Later",
-    );
-    if hidden {
-        coverage::record_callback("UpdateModel.later");
+    if let Some(later) = press_last_or_report(ctx, &["Later"], "update-banner-button") {
+        let later = later.drives("UpdateModel.later");
+        pump(250);
+        later.judge(ctx.expect(
+            !update.get_notice_visible(),
+            "update-banner-later",
+            "the update notice is still visible after Later",
+        ));
     }
     ctx.check_health("update notice");
-}
-
-/// The label prefix of the side panel's fold button.
-const FOLD_BUTTON: &str = "Fold the panel away";
-
-/// The side panel in a narrow window, where it lies under the picture: every tab shows and
-/// sweeps; the panel folds to its strip with its fold button and with Ctrl+E and unfolds with
-/// Ctrl+E. In the short one-pane layout (the minimum window) the pane switch decides what shows:
-/// every tab shows and sweeps, and the panel has no fold button.
-fn narrow_side_panel(ctx: &mut Ctx<'_>) {
-    const STACKED: (u32, u32) = (MINIMUM_SIZE.0, 800);
-    let ui = ctx.app.ui().clone_strong();
-    let panel = ui.global::<ParametersModel>();
-    for (size, name, foldable) in [
-        (STACKED, "narrow stack", true),
-        (MINIMUM_SIZE, "one-pane layout", false),
-    ] {
-        ctx.app.set_size(size.0, size.1);
-        pump(300);
-        for tab in 0..=3 {
-            panel.invoke_show_panel(tab);
-            pump(300);
-            ctx.expect(
-                panel.get_open() && panel.get_panel_tab() == tab,
-                "side-panel-open",
-                format!("{name}: side panel tab {tab} did not open after show_panel"),
-            );
-            let view = ctx.app.main_view();
-            ctx.sweep_view(&view, &format!("side panel tab {tab}, {name}"));
-            ctx.check_health(&format!("side panel tab {tab}, {name}"));
-        }
-        let view = ctx.app.main_view();
-        let has_button = click_button(&view, &[FOLD_BUTTON]).is_some();
-        ctx.expect(
-            has_button == foldable,
-            "side-panel-fold-button",
-            format!("{name}: fold button present={has_button}, expected {foldable}"),
-        );
-        if !foldable {
-            continue;
-        }
-        pump(250);
-        ctx.expect(
-            !panel.get_open(),
-            "side-panel-folds",
-            format!("{name}: still open after its fold button"),
-        );
-        let folded_view = ctx.app.main_view();
-        ctx.sweep_view(&folded_view, &format!("side panel folded, {name}"));
-        ctx.press("Ctrl+E");
-        pump(250);
-        ctx.expect(
-            panel.get_open(),
-            "side-panel-unfolds",
-            format!("{name}: still folded after Ctrl+E"),
-        );
-        ctx.press("Ctrl+E");
-        pump(250);
-        ctx.expect(
-            !panel.get_open(),
-            "side-panel-folds-by-key",
-            format!("{name}: still open after Ctrl+E"),
-        );
-        if !panel.get_open() {
-            panel.invoke_show_panel(0);
-        }
-        ctx.check_health(&format!("side panel folded and unfolded, {name}"));
-    }
-    ctx.app.set_size(DEFAULT_SIZE.0, DEFAULT_SIZE.1);
 }

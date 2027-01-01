@@ -10,22 +10,23 @@
 //! designs and is never re-counted.
 //!
 //! The values themselves are persisted by the same `SettingsModel` callbacks the Render &
-//! Output tab uses (registered in `wiring`), and `start_batch` reads the settings snapshot when
-//! Generate is pressed, so the batch always uses the values on screen.
+//! Output tab uses (registered in `quality_controls::setup`), and `start_batch` reads the
+//! settings snapshot when Generate is pressed, so the batch always uses the values on screen.
 
 use super::{
-    scan::spawn_missing_preview_scan,
-    wiring::{slint_id, slint_len},
+    scan::{WantedPictures, spawn_missing_preview_scan},
+    wiring::{land_regeneration, slint_len},
 };
 use crate::{
     BatchModel, MainWindow,
     gui::batch::regenerate_all::{
-        ScopeKind, missing_among, missing_choice_label, next_scope_generation, scope_is_current,
+        Counted, OfferScope, ScopeKind, missing_choice_label, next_scope_generation, offered_ids,
+        scope_is_current, set_offered_ids,
     },
     settings::SettingsPersister,
 };
 use pleochroma_vault::db::sqlite::Database;
-use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
+use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use std::{
     rc::Rc,
     sync::{Arc, Mutex},
@@ -65,40 +66,13 @@ impl OfferKind {
     }
 }
 
-/// What a finished re-count changes in the offer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Recount {
-    /// The offer's new design list (startup offers only; a Regenerate offer keeps all of
-    /// its designs and only its "missing" subset changes).
-    pub offer_ids: Option<Vec<i64>>,
-    /// The number of designs the new settings would render.
-    pub count: usize,
-    /// The "missing or outdated only" subset (Regenerate offers only).
-    pub missing_ids: Vec<i64>,
-}
-
-/// The offer's new state from a whole-library scan done with the new settings. `all` is the
-/// designs the offer was opened for.
-pub(super) fn recount_from_scan(kind: OfferKind, all: &[i64], scanned: Vec<i64>) -> Recount {
-    match kind {
-        OfferKind::Startup => Recount {
-            count: scanned.len(),
-            offer_ids: Some(scanned),
-            missing_ids: Vec::new(),
-        },
-        OfferKind::Regenerate => {
-            let missing_ids = missing_among(all, &scanned);
-            Recount {
-                offer_ids: None,
-                count: missing_ids.len(),
-                missing_ids,
-            }
-        }
-        OfferKind::Import => Recount {
-            offer_ids: None,
-            count: all.len(),
-            missing_ids: Vec::new(),
-        },
+/// The designs a new count lists. A regeneration whose list has landed counts that list again;
+/// everything else lists the library, so a count that replaces the first one still finds it.
+fn recount_scope(kind: OfferKind, offer_count: i32, offered: Vec<i64>) -> OfferScope {
+    if kind == OfferKind::Regenerate && offer_count >= 0 {
+        OfferScope::Designs(offered)
+    } else {
+        OfferScope::Library
     }
 }
 
@@ -114,20 +88,18 @@ fn open_kind(ui: &MainWindow) -> Option<OfferKind> {
 }
 
 /// Writes a finished re-count into the dialog and ends its "counting" state.
-fn publish(ui: &MainWindow, kind: OfferKind, recount: &Recount) {
-    let model = ui.global::<BatchModel>();
-    if let Some(ids) = &recount.offer_ids {
-        let ids: Vec<i32> = ids.iter().map(|&id| slint_id(id)).collect();
-        model.set_preview_offer_ids(ModelRc::new(VecModel::from(ids)));
-        model.set_preview_offer_count(slint_len(recount.count));
+fn publish(ui: &MainWindow, kind: OfferKind, counted: &Counted) {
+    match kind {
+        OfferKind::Regenerate => land_regeneration(ui, counted),
+        OfferKind::Startup => {
+            set_offered_ids(ui, ScopeKind::Preview, &counted.missing);
+            let model = ui.global::<BatchModel>();
+            model.set_preview_offer_count(slint_len(counted.missing.len()));
+            model.set_preview_offer_counting(false);
+        }
+        // An import offer is exact and never counted again.
+        OfferKind::Import => {}
     }
-    if kind == OfferKind::Regenerate {
-        model.set_preview_offer_missing_count(slint_len(recount.count));
-        model.set_preview_offer_missing_label(missing_choice_label(Some(recount.count)).into());
-        let missing: Vec<i32> = recount.missing_ids.iter().map(|&id| slint_id(id)).collect();
-        model.set_preview_offer_missing_ids(ModelRc::new(VecModel::from(missing)));
-    }
-    model.set_preview_offer_counting(false);
 }
 
 /// Starts the background count with the settings as they are NOW.
@@ -145,27 +117,27 @@ fn start_scan(
     if !kind.recounts() {
         return;
     }
-    let all: Vec<i64> = ui
-        .global::<BatchModel>()
-        .get_preview_offer_ids()
-        .iter()
-        .map(i64::from)
-        .collect();
-    let generation = next_scope_generation(ScopeKind::Preview);
+    let scope = recount_scope(
+        kind,
+        ui.global::<BatchModel>().get_preview_offer_count(),
+        offered_ids(&ui, ScopeKind::Preview).0,
+    );
+    let generation = next_scope_generation(&ui, ScopeKind::Preview);
     let settings = settings_store.snapshot().settings;
     spawn_missing_preview_scan(
         ui_weak.clone(),
         Arc::clone(db),
-        settings.preview_size,
-        settings.preview_spp,
-        super::wiring::thumbnail_engine(&settings),
-        move |ui, scanned| {
+        WantedPictures::of(&settings),
+        scope,
+        Some(generation),
+        move |ui, counted| {
             // Dropped when a newer change or a newer dialog superseded this count, or the
             // question was answered meanwhile.
-            if !scope_is_current(ScopeKind::Preview, generation) || open_kind(ui) != Some(kind) {
+            if !scope_is_current(ui, ScopeKind::Preview, generation) || open_kind(ui) != Some(kind)
+            {
                 return;
             }
-            publish(ui, kind, &recount_from_scan(kind, &all, scanned));
+            publish(ui, kind, &counted);
         },
     );
 }
@@ -207,7 +179,7 @@ impl OfferRecount {
         }
         // The list on screen is stale from this moment: a count still running was made with
         // older values, and Generate stays off until the new count lands.
-        let _ = next_scope_generation(ScopeKind::Preview);
+        let _ = next_scope_generation(&ui, ScopeKind::Preview);
         let model = ui.global::<BatchModel>();
         model.set_preview_offer_counting(true);
         if kind == OfferKind::Regenerate {
@@ -228,6 +200,73 @@ impl OfferRecount {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::batch::preview::wiring::open_offer;
+    use pleochroma_cut_ui_units::on_ui_thread;
+
+    #[test]
+    fn a_recount_replaces_the_offer_of_its_kind() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window builds");
+            let model = ui.global::<BatchModel>();
+            let recounted = |kind: OfferKind, missing: Vec<i64>| {
+                open_offer(&ui, &[1, 2, 3], false);
+                model.set_preview_offer_regenerate(kind == OfferKind::Regenerate);
+                model.set_preview_offer_counting(true);
+                let counted = Counted {
+                    all: vec![5, 6, 7],
+                    missing,
+                };
+                publish(&ui, kind, &counted);
+                offered_ids(&ui, ScopeKind::Preview)
+            };
+
+            assert_eq!(
+                recounted(OfferKind::Startup, vec![7, 5]),
+                (vec![7, 5], vec![])
+            );
+            assert_eq!(model.get_preview_offer_count(), 2);
+            assert!(!model.get_preview_offer_counting());
+
+            recounted(OfferKind::Startup, Vec::new());
+            assert_eq!(model.get_preview_offer_count(), 0);
+            assert!(!model.get_preview_offer_counting());
+
+            assert_eq!(
+                recounted(OfferKind::Regenerate, vec![7, 5]),
+                (vec![5, 6, 7], vec![7, 5])
+            );
+            assert_eq!(model.get_preview_offer_count(), 3);
+            assert_eq!(model.get_preview_offer_missing_count(), 2);
+            assert!(!model.get_preview_offer_counting());
+
+            assert_eq!(
+                recounted(OfferKind::Import, vec![7, 5]),
+                (vec![1, 2, 3], vec![])
+            );
+            assert!(model.get_preview_offer_counting());
+        });
+    }
+
+    #[test]
+    fn a_quality_change_during_the_count_still_lists_the_library() {
+        use OfferKind::{Regenerate, Startup};
+        assert_eq!(
+            recount_scope(Regenerate, -1, Vec::new()),
+            OfferScope::Library
+        );
+        assert_eq!(
+            recount_scope(Regenerate, 2, vec![5, 6]),
+            OfferScope::Designs(vec![5, 6])
+        );
+        assert_eq!(
+            recount_scope(Regenerate, 0, Vec::new()),
+            OfferScope::Designs(Vec::new())
+        );
+        assert_eq!(
+            recount_scope(Startup, 4, vec![1, 2, 3, 4]),
+            OfferScope::Library
+        );
+    }
 
     #[test]
     fn the_kind_follows_the_dialog_flags() {
@@ -237,42 +276,5 @@ mod tests {
         assert!(OfferKind::Startup.recounts());
         assert!(OfferKind::Regenerate.recounts());
         assert!(!OfferKind::Import.recounts(), "an import offer is exact");
-    }
-
-    #[test]
-    fn a_startup_offer_becomes_the_new_scan() {
-        let recount = recount_from_scan(OfferKind::Startup, &[1, 2, 3], vec![7, 9]);
-        assert_eq!(recount.offer_ids, Some(vec![7, 9]));
-        assert_eq!(recount.count, 2);
-        assert_eq!(recount.missing_ids, [] as [i64; 0]);
-    }
-
-    #[test]
-    fn a_startup_offer_can_become_empty() {
-        let recount = recount_from_scan(OfferKind::Startup, &[1, 2], Vec::new());
-        assert_eq!(recount.offer_ids, Some(Vec::new()));
-        assert_eq!(recount.count, 0, "nothing to render at these settings");
-    }
-
-    #[test]
-    fn a_regenerate_offer_keeps_its_designs_and_narrows_the_missing_set() {
-        let recount = recount_from_scan(OfferKind::Regenerate, &[5, 6, 7], vec![7, 100, 5]);
-        assert_eq!(recount.offer_ids, None, "the chosen designs stay");
-        assert_eq!(recount.missing_ids, vec![5, 7], "in the offer's order");
-        assert_eq!(recount.count, 2);
-    }
-
-    #[test]
-    fn a_regenerate_offer_ignores_missing_designs_outside_its_set() {
-        let recount = recount_from_scan(OfferKind::Regenerate, &[1, 2], vec![50, 60]);
-        assert_eq!(recount.count, 0);
-        assert_eq!(recount.missing_ids, [] as [i64; 0]);
-    }
-
-    #[test]
-    fn an_import_offer_is_never_changed() {
-        let recount = recount_from_scan(OfferKind::Import, &[4, 5], vec![9]);
-        assert_eq!(recount.offer_ids, None);
-        assert_eq!(recount.count, 2);
     }
 }

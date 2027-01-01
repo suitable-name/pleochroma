@@ -12,13 +12,12 @@ use crate::{
     cli::{self, Command},
     pki,
     serve::{self, ServeHandle},
+    test_support::TempDir,
 };
 use pleochroma_net::{
     admin::{
         protocol::{AdminError, AdminPush, AdminReply, AdminRequest},
-        status::{
-            CoordinatorEvent, CoordinatorStatus, JobId, LogLevel, SettingsPatch, TokenId, WorkerId,
-        },
+        status::{CoordinatorEvent, CoordinatorStatus, JobId, LogLevel, SettingsPatch, TokenId},
     },
     client::ClientError,
     handshake::UNKNOWN_BUILD_HASH,
@@ -31,42 +30,36 @@ use rustls::pki_types::ServerName;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    sync::{Arc, PoisonError},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-type Client = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+mod client_end_warning;
+mod devices;
+#[cfg(feature = "worker")]
+mod headless;
+mod log_resume;
+mod oversize;
+mod oversize_request;
+mod sink_and_idle;
 
-fn unique_dir(label: &str) -> PathBuf {
-    // The count keeps the folders of one process apart. The tests start together and every
-    // fixture asks with the same label, and two of them have read the same nanosecond: both
-    // then wrote their certificates into one folder.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "pleochroma-worker-admin-test-{label}-{}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+type Client = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 /// A coordinator with TLS on loopback and its certificate folder.
 struct Fixture {
     root: PathBuf,
     pki: PathBuf,
     handle: ServeHandle,
+    /// Removes the folder when the fixture goes (after the coordinator is shut down).
+    _dir: TempDir,
 }
 
 impl Fixture {
     /// Starts `serve` with remote administration `remote_admin` and the enrollment listener
     /// when `enroll`.
     fn start(remote_admin: bool, enroll: bool) -> Self {
-        let root = unique_dir("fixture");
+        let dir = TempDir::new("admin-fixture");
+        let root = dir.path().to_path_buf();
         let pki = root.join("pki");
         pki::init(&pki).unwrap();
         pki::issue_server(
@@ -108,8 +101,16 @@ impl Fixture {
         let Ok(Command::Serve(args)) = cli::parse(&words) else {
             panic!("the serve arguments parse");
         };
-        let handle = serve::start(&args).expect("the coordinator starts");
-        Self { root, pki, handle }
+        // A fixture is a headless coordinator whatever another test loaded into this process:
+        // its settings sink is its own from the start, so its start writes into no other test's
+        // settings file. `saved` tests switch it to the store afterwards.
+        let handle = serve::start_headless(&args).expect("the coordinator starts");
+        Self {
+            root,
+            pki,
+            handle,
+            _dir: dir,
+        }
     }
 
     fn addr(&self) -> SocketAddr {
@@ -127,7 +128,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = self.handle.shutdown(Duration::from_secs(10));
-        std::fs::remove_dir_all(&self.root).ok();
     }
 }
 
@@ -188,7 +188,7 @@ fn ask(
 }
 
 /// The first push matching `what`: from `seen` or from the connection (up to ten seconds).
-fn wait_for(
+fn next_push_matching(
     client: &mut Client,
     seen: &mut Vec<AdminPush>,
     what: impl Fn(&AdminPush) -> bool,
@@ -210,7 +210,7 @@ fn wait_for(
 
 fn status_of(client: &mut Client, seen: &mut Vec<AdminPush>) -> CoordinatorStatus {
     match ask(client, &AdminRequest::Status { req_id: 1 }, seen) {
-        Ok(AdminReply::Status(status)) => status,
+        Ok(AdminReply::Status(status)) => *status,
         other => panic!("expected a status, got {other:?}"),
     }
 }
@@ -274,9 +274,7 @@ fn with_remote_administration_on_the_hello_must_match_the_certificate_and_the_li
 
 #[test]
 fn an_admin_session_answers_status_pushes_after_subscribe_and_denies_never_remote_requests() {
-    let _hook = restart::TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _hook = crate::blocks::lock::lock(&restart::TEST_LOCK);
     restart::clear_hook();
     let fx = Fixture::start(true, false);
     let bundle = fx.device("ops", PeerRole::Admin);
@@ -297,20 +295,29 @@ fn an_admin_session_answers_status_pushes_after_subscribe_and_denies_never_remot
     );
 
     // Subscribe: Done, then a status push (and nothing is pushed twice while it is unchanged).
+    // The status request above built its answer on the session's thread; the pushes that follow
+    // read the snapshot the coordinator's refresher stored and build none.
+    let built_before = fx.handle.status_board().builds_outside_the_refresher();
     let subscribed = ask(
         &mut client,
         &AdminRequest::Subscribe {
             req_id: 2,
             status_ms: 1000,
             level: Some(LogLevel::Info),
+            after: None,
         },
         &mut seen,
     );
     assert_eq!(subscribed, Ok(AdminReply::Done));
-    let pushed = wait_for(&mut client, &mut seen, |p| {
+    let pushed = next_push_matching(&mut client, &mut seen, |p| {
         matches!(p, AdminPush::Status(_))
     });
     assert!(matches!(pushed, AdminPush::Status(s) if s.remote_admin_enabled));
+    assert_eq!(
+        fx.handle.status_board().builds_outside_the_refresher(),
+        built_before,
+        "the session's status push built a snapshot of its own"
+    );
 
     // A never-remote request is denied in plain words, and nothing changes.
     let denied = ask(
@@ -367,18 +374,23 @@ fn an_admin_session_answers_status_pushes_after_subscribe_and_denies_never_remot
     );
     assert!(!restart_error.is_denied());
 
-    // The job calls refuse in plain words on a coordinator that keeps no jobs here.
+    assert_job_calls_refuse_in_plain_words(&mut client, &mut seen);
+}
+
+/// The job calls refuse in plain words (and are not denials) on a coordinator that keeps no jobs
+/// here.
+fn assert_job_calls_refuse_in_plain_words(client: &mut Client, seen: &mut Vec<AdminPush>) {
     let job = JobId([5; 16]);
     for request in [
         AdminRequest::CancelJob { req_id: 7, id: job },
         AdminRequest::DeleteJob { req_id: 8, id: job },
         AdminRequest::DisconnectWorker {
             req_id: 9,
-            id: WorkerId(3),
+            fingerprint: "cd".repeat(32),
         },
         AdminRequest::FetchResult { req_id: 10, job },
     ] {
-        let error = ask(&mut client, &request, &mut seen).unwrap_err();
+        let error = ask(client, &request, seen).unwrap_err();
         assert!(!error.is_denied(), "{error:?}");
         assert_ne!(error.message, "");
     }
@@ -404,6 +416,7 @@ fn every_command_is_audited_for_the_event_stream_and_the_subscriber() {
                 req_id: 1,
                 status_ms: 1000,
                 level: None,
+                after: None,
             },
             &mut seen
         ),
@@ -452,15 +465,15 @@ fn every_command_is_audited_for_the_event_stream_and_the_subscriber() {
     }
     assert_eq!(
         (audited[0].1.as_str(), audited[0].2.as_str()),
-        ("rename device", "laptop to Studio laptop")
+        ("renamed device", "laptop to Studio laptop")
     );
-    assert_eq!(audited[1].1, "cancel pairing code");
+    assert_eq!(audited[1].1, "cancelled pairing code");
 
     // The subscribed administrator hears the same events.
-    let pushed = wait_for(
+    let pushed = next_push_matching(
         &mut client,
         &mut seen,
-        |p| matches!(p, AdminPush::Event(CoordinatorEvent::AdminAction { action, .. }) if action == "cancel pairing code"),
+        |p| matches!(p, AdminPush::Event(CoordinatorEvent::AdminAction { action, .. }) if action == "cancelled pairing code"),
     );
     assert!(matches!(pushed, AdminPush::Event(_)));
 }
@@ -483,6 +496,7 @@ fn a_monitor_may_read_and_every_command_is_denied() {
                 req_id: 2,
                 status_ms: 1000,
                 level: None,
+                after: None,
             },
             &mut seen
         ),
@@ -520,7 +534,7 @@ fn a_monitor_may_read_and_every_command_is_denied() {
         },
         AdminRequest::DisconnectWorker {
             req_id: 16,
-            id: WorkerId(1),
+            fingerprint: "ab".repeat(32),
         },
         AdminRequest::ApplySettings {
             req_id: 17,
@@ -530,6 +544,8 @@ fn a_monitor_may_read_and_every_command_is_denied() {
             },
         },
         AdminRequest::Restart { req_id: 18 },
+        // The picture of a job is a customer's work, not state: administrators only.
+        AdminRequest::FetchResult { req_id: 19, job },
     ];
     for command in commands {
         let action = command.action();
@@ -541,238 +557,138 @@ fn a_monitor_may_read_and_every_command_is_denied() {
             error.message
         );
     }
-
-    // Reading a picture is allowed; this coordinator has none, and says so without denying.
-    let fetch = ask(
-        &mut client,
-        &AdminRequest::FetchResult { req_id: 19, job },
-        &mut seen,
-    )
-    .unwrap_err();
-    assert!(!fetch.is_denied(), "{fetch:?}");
 }
 
-// ---- Settings on a coordinator without a settings file -----------------------------------
+/// A monitor's request the permission table refuses is audited through the
+/// real session, as `refused: <action>` with who asked, and written to the log.
+#[test]
+fn a_monitor_asking_for_a_picture_is_audited_as_a_refusal() {
+    let fx = Fixture::start(true, false);
+    let events = fx.handle.events();
+    let bundle = fx.device("wall", PeerRole::Monitor);
+    let mut client = admit(fx.addr(), &bundle, PeerRole::Monitor).expect("a monitor is admitted");
+    let mut seen = Vec::new();
+    let request = AdminRequest::FetchResult {
+        req_id: 5,
+        job: JobId([3; 16]),
+    };
+    assert!(
+        ask(&mut client, &request, &mut seen)
+            .unwrap_err()
+            .is_denied()
+    );
 
-/// A headless coordinator takes the live knobs and refuses everything else whole.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut audited = None;
+    while audited.is_none() && Instant::now() < deadline {
+        if let Ok(CoordinatorEvent::AdminAction {
+            who,
+            action,
+            target,
+        }) = events.recv_timeout(Duration::from_millis(200))
+        {
+            audited = Some((who, action, target));
+        }
+    }
+    let (who, action, target) = audited.expect("the refusal is audited");
+    assert!(who.starts_with("wall ("), "{who}");
+    assert_eq!(action, "refused: fetch picture");
+    assert_eq!(target, "");
+}
+
+/// An administrator session still gets the picture of a finished job, bytes and all,
+/// from a coordinator that keeps jobs. (A monitor is refused: see the monitor test above.)
 #[cfg(feature = "worker")]
 #[test]
-fn a_headless_coordinator_applies_only_live_settings_and_announces_the_change() {
-    let _hook = restart::TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+fn an_administrator_still_fetches_a_finished_pictures() {
+    use crate::{
+        jobs::unix_now,
+        test_support::{scene, server::wait_for},
+    };
+    use pleochroma_net::messages::{JobPhase, JobSubmit, WireColorSpace};
+
+    let _hook = crate::blocks::lock::lock(&restart::TEST_LOCK);
     restart::clear_hook();
-    if crate::settings::settings_file().is_some() {
-        // Another test of this process loaded a settings file: this one is about its absence.
-        return;
-    }
     let fx = Fixture::start(true, false);
     let bundle = fx.device("ops", PeerRole::Admin);
     let mut client = admit(fx.addr(), &bundle, PeerRole::Admin).expect("an admin is admitted");
     let mut seen = Vec::new();
-    assert_eq!(
-        ask(
-            &mut client,
-            &AdminRequest::Subscribe {
-                req_id: 1,
-                status_ms: 1000,
-                level: None,
-            },
-            &mut seen
-        ),
-        Ok(AdminReply::Done)
-    );
 
-    // A mixed patch is refused as a whole, in plain words; the live knob is not half applied.
-    let mixed = ask(
-        &mut client,
-        &AdminRequest::ApplySettings {
-            req_id: 2,
-            patch: SettingsPatch {
-                whole_image_seconds: Some(33),
-                job_retention_days: Some(30),
-                ..SettingsPatch::default()
-            },
-        },
-        &mut seen,
-    )
-    .unwrap_err();
-    assert!(
-        mixed.message.contains("without a settings file"),
-        "{}",
-        mixed.message
-    );
-    assert!(
-        fx.handle
-            .coordinator
-            .as_ref()
-            .is_some_and(|c| c.job_config().whole_image_secs != 33.0),
-        "a refused patch changes nothing"
-    );
-
-    // Only live fields: applied, and the activity feed hears about it.
-    let live = SettingsPatch {
-        whole_image_seconds: Some(33),
+    // The own lane on, on the processor only: the coordinator opens its job store.
+    let lane = SettingsPatch {
+        render_enabled: Some(true),
+        render_mode: Some(pleochroma_net::admin::status::RenderMode::CpuOnly),
         ..SettingsPatch::default()
     };
     assert_eq!(
         ask(
             &mut client,
             &AdminRequest::ApplySettings {
-                req_id: 3,
-                patch: live.clone(),
+                req_id: 1,
+                patch: lane
             },
             &mut seen
         ),
         Ok(AdminReply::Done)
     );
-    let pushed = wait_for(&mut client, &mut seen, |push| {
-        matches!(
-            push,
-            AdminPush::Event(CoordinatorEvent::SettingsChanged { .. })
-        )
-    });
-    assert!(matches!(pushed, AdminPush::Event(_)));
-
-    // The same value again changes nothing and is still a success, not a refusal.
-    assert_eq!(
-        ask(
-            &mut client,
-            &AdminRequest::ApplySettings {
-                req_id: 4,
-                patch: live,
-            },
-            &mut seen
-        ),
-        Ok(AdminReply::Done)
-    );
-}
-
-// ---- Revoking a connected administrator ---------------------------------------------------
-
-#[test]
-fn removing_an_administrator_closes_its_open_session() {
-    let fx = Fixture::start(true, false);
-    let first = fx.device("first", PeerRole::Admin);
-    let second = fx.device("second", PeerRole::Admin);
-    let mut gone = admit(fx.addr(), &first, PeerRole::Admin).expect("the first is admitted");
-    let mut remover = admit(fx.addr(), &second, PeerRole::Admin).expect("the second is admitted");
-    let mut seen = Vec::new();
-    let mut other = Vec::new();
-    status_of(&mut gone, &mut other);
-
-    let revoke_reply = ask(
-        &mut remover,
-        &AdminRequest::Revoke {
-            req_id: 1,
-            fingerprint: fingerprint_of(&first),
-        },
-        &mut seen,
-    );
-    assert_eq!(revoke_reply, Ok(AdminReply::Done));
-
-    // The first administrator's connection ends (it leaves the coordinator's table of live
-    // connections); a new one is refused.
-    let first_fp = pleochroma_net::tls::fingerprint_from_hex(&fingerprint_of(&first)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline
-        && !fx
-            .handle
-            .connections()
-            .for_fingerprint(&first_fp)
-            .is_empty()
-    {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        fx.handle
-            .connections()
-            .for_fingerprint(&first_fp)
-            .is_empty(),
-        "the removed administrator's connection must close"
-    );
-    assert!(admit(fx.addr(), &first, PeerRole::Admin).is_err());
-    drop(gone);
-}
-
-// ---- Codes for monitors and administrators --------------------------------------------------
-
-#[test]
-fn monitor_and_admin_codes_are_made_locally_only_while_remote_administration_is_on() {
-    let off = Fixture::start(false, true);
-    for role in [PeerRole::Monitor, PeerRole::Admin] {
-        let error = off.handle.issue_token(role, "Wall").unwrap_err();
-        assert!(error.contains("switched off"), "{error}");
-    }
-    // Everything else still works as it did.
-    assert!(off.handle.issue_token(PeerRole::Viewer, "Phone").is_ok());
-    assert!(
-        !pleochroma_net::admin::status::CoordinatorStatus::minimal(
-            "x",
-            "0",
-            45,
-            pleochroma_net::admin::status::CoordinatorState::Running,
-        )
-        .remote_admin_enabled
-    );
-
-    let on = Fixture::start(true, true);
-    for role in [PeerRole::Monitor, PeerRole::Admin] {
-        let issued = on.handle.issue_token(role, "Wall").expect("a code is made");
-        let link = pleochroma_net::pairing::PairingLink::parse(&issued.link).unwrap();
-        assert_eq!(link.role, role);
-        assert_eq!(
-            link.enroll_port,
-            on.handle.viewer_enroll_addr.unwrap().port()
-        );
-        assert_eq!(link.addrs, vec![on.addr()]);
-        assert!(!format!("{issued:?}").contains(&issued.token));
-        on.handle.cancel_token(issued.id);
-    }
-}
-
-#[test]
-fn a_claimed_admin_code_opens_a_session_and_a_claimed_monitor_code_only_reads() {
-    let fx = Fixture::start(true, true);
-    let enroll_addr = fx
+    let jobs = fx
         .handle
-        .viewer_enroll_addr
-        .expect("the enrollment listener runs");
-
-    for role in [PeerRole::Admin, PeerRole::Monitor] {
-        let issued = fx
-            .handle
-            .issue_token(role, "Remote")
-            .expect("a code is made");
-        let outcome = pleochroma_net::enroll::claim_any(&issued.token, &[enroll_addr])
-            .expect("the code claims");
-        let bundle = fx
-            .root
-            .join(format!("claimed-{}", pki::role::role_name(role)));
-        crate::enroll_client::write_bundle(&bundle, &outcome.bundle).unwrap();
-
-        // The Common Name carries the role prefix and the certificate is on the role's list.
-        let certs = pleochroma_net::tls::load_certs(&bundle.join(pki::CLIENT_CERT_FILE)).unwrap();
-        assert_eq!(pki::role_of_certificate(&certs[0]).unwrap(), role);
-        let list = pleochroma_net::tls::Allowlist::load(&pki::allowlist_in(&fx.pki, role)).unwrap();
-        assert!(list.contains(&fingerprint(&certs[0])));
-
-        let mut client = admit(fx.addr(), &bundle, role).expect("the claimed device is admitted");
-        let mut seen = Vec::new();
-        let status = status_of(&mut client, &mut seen);
-        assert!(status.devices.iter().any(|d| d.role == role && d.online));
-
-        let command = ask(
-            &mut client,
-            &AdminRequest::CancelToken {
-                req_id: 2,
-                id: TokenId(1),
+        .job_admin()
+        .expect("the lane opened the job store");
+    let store = jobs.service().store();
+    let owner = "viewer-of-a-customer";
+    let submitted = store
+        .submit(
+            owner,
+            &JobSubmit {
+                client_token: [7; 16],
+                label: "A customer's picture".to_owned(),
+                // The job gate's smallest picture (render-jobs MIN_DIM).
+                scene: scene(16, 16),
+                samples: 1,
+                color_space: WireColorSpace::Srgb,
             },
-            &mut seen,
-        );
-        match role {
-            PeerRole::Monitor => assert!(command.unwrap_err().is_denied()),
-            _ => assert_eq!(command, Ok(AdminReply::Done)),
+            unix_now(),
+        )
+        .expect("the job is stored");
+    let job = submitted.job_id;
+    assert!(
+        wait_for(Duration::from_secs(120), || store
+            .status(owner, &job)
+            .is_ok_and(|info| info.phase.is_terminal())),
+        "the job ends"
+    );
+    let info = store.status(owner, &job).expect("the job is there");
+    assert_eq!(info.phase, JobPhase::Done, "{}", info.note);
+    let (_, stored) = store.result(owner, &job).expect("the stored picture");
+    assert!(stored.starts_with(b"\x89PNG"));
+
+    // The administrator gets the same bytes, in order, the last piece flagged.
+    write_message(
+        &mut client,
+        &AdminRequest::FetchResult {
+            req_id: 2,
+            job: JobId(job),
+        },
+    )
+    .unwrap();
+    let mut received = Vec::new();
+    loop {
+        match read_push(&mut client, Duration::from_secs(10)).expect("a piece of the picture") {
+            AdminPush::Response {
+                req_id: 2,
+                result: Ok(AdminReply::ResultChunk { data, last, .. }),
+            } => {
+                received.extend_from_slice(&data);
+                if last {
+                    break;
+                }
+            }
+            AdminPush::Response {
+                req_id: 2, result, ..
+            } => panic!("the picture was refused: {result:?}"),
+            _ => {}
         }
     }
+    assert_eq!(received, stored);
 }

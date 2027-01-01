@@ -31,6 +31,7 @@ pub const MAX_PLANES: usize = 4096;
 use pleochroma::{
     geometry::{GpuFacetPlane, ToolPrimitive},
     optics::{fluorescence::Fluorescence, materials::GemMaterial, raytracer::LightingPreset},
+    render_setup::TrayLight,
     renderer::env_map::HdrOrientation,
 };
 
@@ -60,7 +61,10 @@ pub struct SceneState {
     pub light_yaw: f32,
     /// Key light pitch, radians.
     pub light_pitch: f32,
-    /// Tone-mapping exposure multiplier.
+    /// Exposure multiplier of the scene's light, `0.0..=MAX_EXPOSURE`: the studio rig and an
+    /// HDR panorama are both lit at it (the worker passes it to `EnvironmentSource`), it is not
+    /// a tone-mapping step. [`SceneState::validate`] refuses a value outside the range
+    /// (`the_exposure_is_within_zero_and_its_maximum`).
     pub exposure: f32,
     /// Maximum ray bounce depth.
     pub max_bounces: u32,
@@ -81,8 +85,10 @@ pub struct SceneState {
     /// field still deserializes, defaulting to `false` (all-polished).
     #[serde(default)]
     pub girdle_frosted: bool,
-    /// Tray radiance at exposure 1 of the surface below the girdle plane, seen by every
-    /// escape (a primary miss and an exit at any bounce), resolved by the sender with
+    /// Tray radiance at exposure 1 of the ground, every direction below the horizon of the
+    /// lighting (the girdle plane, or the plane across the line of sight for a lighting that
+    /// stays with the viewer), seen by every escape (a primary miss and an exit at any
+    /// bounce), resolved by the sender with
     /// `pleochroma::render_setup::Backdrop::resolve` from this scene's own preset and
     /// light pose; `0.0` = the preset's own ground (As Lit) --
     /// `EnvironmentSource::Studio::backdrop`. `#[serde(default)]` for the same on-disk
@@ -110,17 +116,21 @@ pub struct SceneState {
     /// decodes by field count, so omitting an empty `Vec` on write would make the reader
     /// run off the end of the struct (or into the next message field). `#[serde(default)]`
     /// is for the self-describing `scene.json`, so one predating this field still loads.
-    /// Bounded by `pleochroma::geometry::MAX_TOOL_PRIMITIVES` and validated by the worker.
+    /// Bounded by `pleochroma::geometry::MAX_TOOL_PRIMITIVES` and validated by
+    /// [`SceneState::validate`] (`the_tool_list_is_bounded_by_the_shared_cap`).
     #[serde(default)]
     pub tools: Vec<ToolPrimitive>,
     /// The material's fluorescent emitters, beside [`Self::material`] rather than
     /// inside it; empty for a non-fluorescent material, which then costs one zero length
     /// byte on the wire and renders bit-identically to a build without the field. A
-    /// scene with any emitter (or a UV lamp preset) is traced on the CPU only.
+    /// scene with any emitter (or a UV lamp preset) is not offered to the GPU
+    /// (`pleochroma::renderer::gpu_backend::scene_decline_with_tools`) and the Ray-traced
+    /// engine refuses it.
     ///
     /// Appended last for the same postcard reason as [`Self::tools`], and
     /// `#[serde(default)]` for the same `scene.json` reason. Bounded and validated by
-    /// the worker (`Fluorescence::validate`).
+    /// [`SceneState::validate`] through `Fluorescence::validate`
+    /// (`an_invalid_fluorescent_emitter_is_refused`).
     #[serde(default)]
     pub fluorescence: Fluorescence,
     /// Angular radius in degrees of the viewer's head shadow on the lit presets,
@@ -194,16 +204,19 @@ pub struct SceneState {
     /// camera, bit-identical to a build without the field. Appended last for positional
     /// postcard decoding (eight bytes, always written on the wire); `#[serde(default)]`, and
     /// left out of human-readable output while centred: an old JSON scene or job reads as
-    /// centred. A worker refuses a non-finite component or one above
-    /// `pleochroma::optics::raytracer::MAX_CAMERA_PAN`.
+    /// centred. [`SceneState::validate`] refuses a non-finite component or one above
+    /// `pleochroma::optics::raytracer::MAX_CAMERA_PAN`
+    /// (`scene_numbers_the_worker_used_to_check_are_still_refused`).
     #[serde(default)]
     pub camera_pan: [f32; 2],
     /// The stone's pose on the tray in degrees: tilt, turn and spin
     /// (`pleochroma::render_setup::StonePose`). `[0.0, 0.0, 0.0]` is the stone as designed,
     /// bit-identical to a build without the field. Appended last for positional postcard
     /// decoding (twelve bytes, always written on the wire); `#[serde(default)]`, and left out of
-    /// human-readable output at identity: an old JSON scene or job reads as identity. A worker
-    /// refuses a non-finite component and clamps the rest into the pose ranges.
+    /// human-readable output at identity: an old JSON scene or job reads as identity.
+    /// [`SceneState::validate`] refuses a non-finite component
+    /// (`scene_numbers_the_worker_used_to_check_are_still_refused`); a worker clamps the rest
+    /// into the pose ranges.
     #[serde(default)]
     pub stone_pose: [f32; 3],
 }
@@ -240,19 +253,42 @@ impl SceneState {
         }
     }
 
-    /// Whether this scene is lit by a studio light with a backdrop: not an HDR panorama, the
-    /// backdrop above zero, and a lighting preset that is neither the Aset lamp nor a UV lamp.
+    /// Whether this scene has what the two tray options need.
     ///
-    /// This is the scope of the Stone Shadow (`stone_shadow`) and of the Tray Reflection
-    /// (`tray_reflection`): both need paper under the stone to cast onto or to reflect, lit by
-    /// the analytic rig, so every other lighting is refused for a scene that asks for either.
+    /// The analytic rig (no HDR panorama), a backdrop above zero and a lighting preset that
+    /// [`LightingPreset::tray_options_apply`] accepts, as [`TrayLight`] judges them. This is the
+    /// scope of the Stone Shadow (`stone_shadow`) and of the Tray Reflection
+    /// (`tray_reflection`): [`Self::validate`] refuses a scene outside it that asks for either.
     #[must_use]
-    pub fn lit_by_studio_backdrop(&self) -> bool {
-        let unlit = self.hdr().is_some()
-            || self.backdrop <= 0.0
-            || self.lighting_preset == LightingPreset::Aset
-            || self.lighting_preset.is_uv_lamp();
-        !unlit
+    pub const fn lit_by_studio_backdrop(&self) -> bool {
+        TrayLight {
+            hdr: self.hdr().is_some(),
+            preset: self.lighting_preset,
+            backdrop: self.backdrop,
+        }
+        .is_lit()
+    }
+
+    /// Clears the tray options a scene built from a viewer's preferences cannot carry, and
+    /// says whether it cleared one.
+    ///
+    /// Outside [`Self::lit_by_studio_backdrop`] the Stone Shadow and the Tray Reflection are
+    /// switched off; inside it nothing changes. The preferences the scene was built from are
+    /// not touched, so the choice is back under a light that takes it. A reflectance outside
+    /// `0.0..=1.0` is no preference and stays, so [`Self::validate`] still refuses it.
+    ///
+    /// This is for the sender of a preference. A scene that was received, or one that asks
+    /// for an option explicitly, is checked with [`Self::validate`] as it is.
+    pub fn drop_tray_options_out_of_scope(&mut self) -> bool {
+        if self.lit_by_studio_backdrop() {
+            return false;
+        }
+        let shadow_dropped = std::mem::take(&mut self.stone_shadow);
+        let reflection_dropped = self.tray_reflection > 0.0 && self.tray_reflection <= 1.0;
+        if reflection_dropped {
+            self.tray_reflection = 0.0;
+        }
+        shadow_dropped || reflection_dropped
     }
 }
 

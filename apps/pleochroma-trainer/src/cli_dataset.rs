@@ -61,13 +61,7 @@ pub fn load_design_directory(path: &Path) -> Result<Vec<DbDesignRecord>, String>
 }
 
 fn directory_id(stem: &str) -> i64 {
-    let hash = stem
-        .to_lowercase()
-        .as_bytes()
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
+    let hash = crate::hash::fnv1a64(stem.to_lowercase().as_bytes().iter().copied());
     -i64::try_from(hash & (i64::MAX as u64))
         .expect("masked to i64")
         .max(1)

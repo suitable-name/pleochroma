@@ -4,7 +4,10 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
-use super::limits::{MAX_PERFORMANCE_FILTERS, MAX_REQUEST_TEXT_BYTES};
+use super::limits::{
+    MAX_ASC_TEXT_BYTES, MAX_ATTACHMENT_CONTENT_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_FROSTED_TIERS,
+    MAX_PERFORMANCE_FILTERS, MAX_REQUEST_TEXT_BYTES,
+};
 use super::{
     filter::{AttributeRangesWire, RangeFilterWire, SortOrderWire},
     record::{DesignRecord, DesignSummary, FrostedTierWire},
@@ -21,9 +24,10 @@ pub enum LibraryRequest {
     /// List/search designs -- mirrors
     /// `pleochroma_vault::db::sqlite::Database::search_diagrams_display`'s filters
     /// one-for-one: the sort order and tag chip are carried on this variant, not
-    /// silently dropped. Capped at the vault's `SEARCH_RESULT_CAP` (1000 rows);
-    /// see [`Self::SearchPage`] for the paginated form a full-catalogue walk needs
-    /// instead.
+    /// silently dropped. The reply carries at most the vault's `SEARCH_RESULT_CAP` (1000
+    /// rows) and states how many designs match in all
+    /// ([`LibraryResponse::SearchResults::matched_count`]); see [`Self::SearchPage`] for the
+    /// paginated form a full-catalogue walk needs instead.
     ///
     /// # Deliberately NOT on the wire: `local_only`, `id_filter`
     ///
@@ -106,6 +110,11 @@ pub enum LibraryRequest {
 
 /// A worker's reply to one [`LibraryRequest`].
 ///
+/// A reply is read under [`super::MAX_LIBRARY_REPLY_LEN`], and the serving side calls
+/// [`Self::validate`] before it writes one: rows, files, names and texts have size limits (the
+/// `MAX_*` constants of this module). A client reads with
+/// [`crate::client::recv_library_response`], which applies both.
+///
 /// `Design` is boxed to keep this enum's stack footprint close to its other, smaller
 /// variants rather than every [`LibraryResponse`] paying for [`DesignRecord`]'s size;
 /// serde boxes/unboxes it transparently, so the wire encoding is unaffected.
@@ -119,6 +128,9 @@ pub enum LibraryResponse {
     SearchResults {
         items: Vec<DesignSummary>,
         excluded_for_missing_curves: u32,
+        /// How many designs match the request. `items` holds the first of them, at most
+        /// [`super::MAX_SEARCH_ROWS`].
+        matched_count: u32,
     },
     FilterOptions {
         shapes: Vec<String>,
@@ -168,9 +180,9 @@ pub enum LibraryResponse {
     /// Reply to [`LibraryRequest::FetchDesignSource`]: `entry_id`'s real, attached `.asc`
     /// file, decoded as UTF-8 (lossily, same as the client's own local load path -- see
     /// `gui::editor::loading::design_from_full_record`). `file_name` is that attachment's
-    /// bare file name, `asc_text` its exact original text. It is bounded by the per-message
-    /// [`crate::framing::MAX_FRAME_LEN`] cap like every other reply (including
-    /// [`Self::Attachment`]); no separate size limit applies.
+    /// bare file name, `asc_text` its exact original text. Both are bounded by
+    /// [`Self::validate`]: `file_name` by [`MAX_ATTACHMENT_NAME_BYTES`], `asc_text` by
+    /// [`MAX_ASC_TEXT_BYTES`], `frosting` by [`MAX_FROSTED_TIERS`] entries.
     ///
     /// `frosting` is what the design states as frosted, by tier position and facet
     /// slot of the schedule `asc_text` describes: `.asc` cannot carry it, so it travels
@@ -193,8 +205,8 @@ pub enum LibraryResponse {
     /// Reply to [`LibraryRequest::FetchDesignNative`]: `entry_id`'s native design file.
     /// `content` is the attachment's raw bytes, undecoded -- the client parses it with
     /// the same reader a local file goes through, so a design loads identically either
-    /// way. Bounded by the transport-level `crate::framing::MAX_FRAME_LEN`, like
-    /// [`Self::Attachment`].
+    /// way. `content` is bounded by [`MAX_ATTACHMENT_CONTENT_BYTES`] and `file_name` by
+    /// [`MAX_ATTACHMENT_NAME_BYTES`], like [`Self::Attachment`] (see [`Self::validate`]).
     DesignNative {
         entry_id: i64,
         file_name: String,
@@ -203,4 +215,21 @@ pub enum LibraryResponse {
     /// `entry_id` names a real catalogue entry that has no native design-file
     /// attachment (the counterpart of [`Self::DesignSourceNotAvailable`]).
     DesignNativeNotAvailable,
+    /// Reply to [`LibraryRequest::FetchDesign`] for a design with stored rows that do not
+    /// decode: the record without them. `left_out` names each missing row. The record is for
+    /// showing only: a client must never write a design from it, which is why it does not
+    /// travel as [`Self::Design`]. Appended last; a sound design is answered with [`Self::Design`].
+    IncompleteDesign {
+        record: Box<DesignRecord>,
+        left_out: Vec<String>,
+    },
+    /// Reply to [`LibraryRequest::FilterOptions`] when stored values that do not decode are
+    /// left out of `ranges`. `left_out` names each of them. Appended last; the other fields are
+    /// those of [`Self::FilterOptions`].
+    IncompleteFilterOptions {
+        shapes: Vec<String>,
+        gears: Vec<String>,
+        ranges: AttributeRangesWire,
+        left_out: Vec<String>,
+    },
 }

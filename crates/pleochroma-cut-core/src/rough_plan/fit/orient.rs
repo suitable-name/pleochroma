@@ -34,7 +34,11 @@ pub const EXACT_SPINS: usize = 32;
 #[cfg(test)]
 pub const EXACT_ORIENTATIONS: usize = direction_count(EXACT_LEVEL) * EXACT_SPINS;
 
-/// Private quaternion for exact-fit 3D orientations.
+/// Unit quaternion for exact-fit 3D orientations.
+///
+/// The type is `pub` inside the private `orient` module, so only the fit module names it; the
+/// orientation tables hold unit quaternions only, and the product of two of them is one again
+/// (up to rounding).
 ///
 /// Uses only IEEE floating-point arithmetic and `sqrt` (no transcendental libm trigonometry).
 #[derive(Debug, Clone, Copy, PartialEq)]

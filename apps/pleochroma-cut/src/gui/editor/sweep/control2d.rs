@@ -3,45 +3,40 @@
 //! the figure choice, "Use These Angles", "Refine Around This" and the two CSV buttons.
 //!
 //! One Tier's answers are in `mod.rs`; the two modes share the dialog, the tier list, the
-//! tilt option, the progress bar and the status line, and keep their own results.
+//! tilt option and the progress bar, and keep their own results and status lines.
 
 use super::{
-    Controller, DESIGN_MOVED_ON, POLL_INTERVAL,
-    form::Fields,
-    heatmap::cell_at,
-    present2d,
-    run2d::{Job2d, Poll2d, RunHandle2d, start_2d},
-    state2d::{
-        Checked2d, SavedForm, axis_fields, check_2d, default_b_choice, default_fields_2d,
-        needs_tilt_confirm, refusal_text, tilt_question,
-    },
+    Controller, POLL_INTERVAL, csv, present, present2d,
+    run2d::{Job2d, start_2d},
+    state::is_swept_pair,
 };
 use crate::{
     MainWindow, SweepModel,
     gui::{
+        background::{JobPoll, PolledJob},
         editor::{relation_ui::refresh_with_followers, state::EditorState},
         library::clipboard::copy_to_clipboard_with_toast,
-        pickers::{PickerFilter, PickerKind, PickerRequest, pick},
-        render::render_hold::{self, HoldReason},
+        long_jobs::{self, JobTicket},
+        messages::MessageKind,
         show_toast,
         tutorial_events::raise,
     },
 };
-use pleochroma_cut_core::CANONICAL_LIGHTING_PRESET;
 use pleochroma_editor::{
+    ResultBasis,
     guide::solving_events as events,
-    optimize_view::default_optimize_material_ri,
     solve_policy::SolveCostEstimate,
     sweep::{
-        Sweep2dPlan, SweepOptions, apply_sweep_angles, estimate_seconds_2d, refine_around,
-        sweep2d_csv,
+        CSV_COPIED, Checked2d, DESIGN_MOVED_ON, Fields, NO_CHANGE, REFINE_TIMES_FINER, STOPPING,
+        SWEEP_STOPPED_UNEXPECTEDLY, SavedForm, Sweep2dOutcome, Sweep2dPlan, apply_sweep_angles,
+        axis_fields, cell_at, check_2d, csv_file_name_2d, default_b_choice, default_fields_2d,
+        dialog2d::{finished_status, running_status},
+        estimate_seconds_2d, needs_tilt_confirm, pair_used_text, refine_around, refine_combos,
+        refusal_text, sweep2d_csv, tilt_question,
     },
 };
 use slint::{ComponentHandle, TimerMode};
-use std::{rc::Rc, sync::PoisonError};
-
-/// How much finer "Refine Around This" makes the grid's step around the chosen pair.
-const REFINE_FACTOR: f64 = 0.5;
+use std::rc::Rc;
 
 /// Puts the two tiers' ranges into the six number fields.
 fn push_fields_2d(ui: &MainWindow, across: &Fields, down: &Fields) {
@@ -63,16 +58,31 @@ impl Controller {
     /// sweep is stopped and One Tier is shown.
     pub(super) fn reset_two_tier(&self, ui: &MainWindow) {
         self.timer_2d.stop();
+        // A Two Tiers sweep still running ends with its job.
+        self.end_job_2d(ui);
         // Dropping the run handle stops the sweep.
         self.two.borrow_mut().reset();
-        // Opening and closing the dialog both come through here, whichever mode ran.
-        render_hold::end(ui, &self.render_ctx, HoldReason::AngleSweep);
         let model = ui.global::<SweepModel>();
         model.set_mode(0);
         model.set_confirm_tilt_text("".into());
         model.set_cells_summary("".into());
         model.set_form_ok_2d(false);
-        present2d::push_results(ui, &self.two.borrow());
+        present2d::push_results(ui, &self.two.borrow(), false);
+        present::push_status(ui, &self.dialog.borrow(), &self.two.borrow());
+    }
+
+    /// Ends the Two Tiers sweep's job: its chip, its hold of the picture and the running flag.
+    fn end_job_2d(&self, ui: &MainWindow) {
+        let ticket = self.two.borrow_mut().ticket.take();
+        if let Some(ticket) = ticket {
+            ticket.finish(ui);
+        }
+    }
+
+    /// Keeps `text` as the Two Tiers status line and shows the line of the mode on screen.
+    fn say_2d(&self, ui: &MainWindow, text: String) {
+        self.two.borrow_mut().status = text;
+        present::push_status(ui, &self.dialog.borrow(), &self.two.borrow());
     }
 
     /// A mode pill was clicked (`SweepModel.mode` holds the new mode).
@@ -80,11 +90,19 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        if ui.global::<SweepModel>().get_mode() == 1 {
+        let two_tiers = ui.global::<SweepModel>().get_mode() == 1;
+        // A click on the pill of the mode already shown changes nothing: saving or restoring the
+        // Two Tiers form then would empty or revert its fields.
+        if self.two.borrow().shown == two_tiers {
+            return;
+        }
+        self.two.borrow_mut().shown = two_tiers;
+        if two_tiers {
             self.enter_two_tier(&ui);
         } else {
             self.leave_two_tier(&ui);
         }
+        present::push_status(&ui, &self.dialog.borrow(), &self.two.borrow());
     }
 
     /// Going to Two Tiers: the form as it was left, else the starting form.
@@ -96,7 +114,7 @@ impl Controller {
             model.set_tier_b_index(saved.b_index);
             push_fields_2d(ui, &saved.a, &saved.b);
         } else {
-            let tiers = self.dialog.borrow().tiers.clone();
+            let tiers = self.dialog.borrow().tiers();
             let a_choice = usize::try_from(model.get_tier_index()).unwrap_or(0);
             let Some(&a_tier) = tiers.get(a_choice) else {
                 return;
@@ -143,12 +161,8 @@ impl Controller {
     fn read_form_2d(&self, ui: &MainWindow) -> Option<FormRead> {
         let model = ui.global::<SweepModel>();
         let dialog = self.dialog.borrow();
-        let across = *dialog
-            .tiers
-            .get(usize::try_from(model.get_tier_index()).ok()?)?;
-        let down = *dialog
-            .tiers
-            .get(usize::try_from(model.get_tier_b_index()).ok()?)?;
+        let across = dialog.tier_at(model.get_tier_index())?;
+        let down = dialog.tier_at(model.get_tier_b_index())?;
         let fields_a = Fields {
             from: model.get_from_text().to_string(),
             to: model.get_to_text().to_string(),
@@ -163,7 +177,7 @@ impl Controller {
     }
 
     /// Says what the form comes to, and drops a question the form no longer matches.
-    fn check_two_tier(&self, ui: &MainWindow) {
+    pub(super) fn check_two_tier(&self, ui: &MainWindow) {
         let model = ui.global::<SweepModel>();
         model.set_confirm_tilt_text("".into());
         self.two.borrow_mut().pending = None;
@@ -240,29 +254,12 @@ impl Controller {
 
     /// Everything a two-tier sweep of `plan` reads, taken from the design now.
     fn job_2d(&self, st: &EditorState, plan: Sweep2dPlan, tilt_average: bool) -> Job2d {
-        let custom_materials = self
-            .render_ctx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .custom_materials
-            .as_ref()
-            .clone();
-        // A design that names no material is scored at its own refractive index, not as
-        // diamond -- the same defaulting Optimize does.
-        let mut material = st.design.material.clone();
-        let _ = default_optimize_material_ri(&st.design, &mut material, &custom_materials);
+        let (custom_materials, options) = self.reads(tilt_average);
         Job2d {
             design: st.design.clone(),
             plan,
-            material,
             custom_materials,
-            // Rated under the grading tray like Optimize and Retarget, whatever lighting
-            // the viewport shows, so a cell and an Optimize candidate compare directly.
-            lighting: CANONICAL_LIGHTING_PRESET,
-            options: SweepOptions {
-                tilt_average,
-                workers: self.workers,
-            },
+            options,
         }
     }
 
@@ -273,6 +270,9 @@ impl Controller {
             return;
         };
         if self.two.borrow().run.is_some() {
+            return;
+        }
+        if !crate::gui::editor::drain_pending_edits(&ui) {
             return;
         }
         let Some((across, fields_a, down, fields_b, tilt_average)) = self.read_form_2d(&ui) else {
@@ -290,7 +290,7 @@ impl Controller {
         };
         match checked {
             Checked2d::Ready { plan, .. } => self.request_run(&ui, plan, tilt_average),
-            Checked2d::Refused(message) => show_toast(&ui, &message, "error"),
+            Checked2d::Refused(message) => show_toast(&ui, &message, MessageKind::Error),
         }
     }
 
@@ -307,7 +307,8 @@ impl Controller {
                     SolveCostEstimate::of(&st.design),
                 )
             };
-            self.two.borrow_mut().pending = Some(plan);
+            let asked_on = self.editor.borrow().current_design_id();
+            self.two.borrow_mut().pending = Some((plan, asked_on));
             ui.global::<SweepModel>()
                 .set_confirm_tilt_text(tilt_question(seconds).into());
             return;
@@ -328,43 +329,54 @@ impl Controller {
             return;
         }
         self.two.borrow_mut().tilt_confirmed = true;
-        if let Some(plan) = pending {
+        let Some((plan, asked_on)) = pending else {
+            return;
+        };
+        let now = self.editor.borrow().current_design_id();
+        if asked_on == now {
             self.begin_2d(&ui, plan, model.get_tilt_average());
+        } else {
+            // The design moved on: plan from the form as it is now.
+            self.run_2d();
         }
     }
 
     /// Starts the sweep of `plan` and shows the dialog as running.
     fn begin_2d(self: &Rc<Self>, ui: &MainWindow, plan: Sweep2dPlan, tilt_average: bool) {
-        let (job, generation) = {
+        let (job, basis) = {
             let st = self.editor.borrow();
             (
                 self.job_2d(&st, plan, tilt_average),
-                st.current_generation(),
+                ResultBasis::of(&st.session),
             )
+        };
+        // No sweep of this mode runs here, so a job left over from one has ended.
+        self.end_job_2d(ui);
+        let Some(ticket) = self.begin_job(ui) else {
+            return;
         };
         let total = job.plan.len();
         let handle = match start_2d(job) {
             Ok(handle) => handle,
             Err(message) => {
-                show_toast(ui, &message, "error");
+                ticket.finish(ui);
+                show_toast(ui, &message, MessageKind::Error);
                 return;
             }
         };
         {
             let mut two = self.two.borrow_mut();
             two.clear_results();
-            two.generation = generation;
+            two.basis = Some(basis);
             two.pending = None;
             two.run = Some(handle);
+            two.ticket = Some(ticket);
         }
-        // The live render waits for the sweep; every way it ends lets go of it again.
-        render_hold::begin(ui, &self.render_ctx, HoldReason::AngleSweep);
         let model = ui.global::<SweepModel>();
         model.set_confirm_tilt_text("".into());
-        model.set_running(true);
         model.set_progress(0.0);
-        model.set_status_text(present2d::running_status(0, total).into());
-        present2d::push_results(ui, &self.two.borrow());
+        self.say_2d(ui, running_status(0, total));
+        present2d::push_results(ui, &self.two.borrow(), self.cells_are_old());
         let weak = Rc::downgrade(self);
         self.timer_2d
             .start(TimerMode::Repeated, POLL_INTERVAL, move || {
@@ -375,53 +387,78 @@ impl Controller {
     }
 
     /// The timer's tick: progress while the sweep runs, the cells when it is over.
-    fn poll_2d(&self) {
+    pub(super) fn poll_2d(&self) {
         let Some(ui) = self.ui.upgrade() else {
             self.timer_2d.stop();
             return;
         };
         let polled = {
             let mut two = self.two.borrow_mut();
-            two.run
-                .as_mut()
-                .map(|run: &mut RunHandle2d| (run.poll(), run.total()))
+            two.run.as_mut().map(|run| (run.poll(), run.total()))
         };
-        let model = ui.global::<SweepModel>();
         match polled {
             None => self.timer_2d.stop(),
-            Some((Poll2d::Running { done }, total)) => {
-                model.set_progress(done as f32 / total.max(1) as f32);
-                model.set_status_text(present2d::running_status(done, total).into());
-            }
-            Some((Poll2d::Finished(outcome), _)) => {
-                self.timer_2d.stop();
-                let status = present2d::finished_status(&outcome);
-                let has_cells = !outcome.cells.is_empty();
-                {
-                    let mut two = self.two.borrow_mut();
-                    two.run = None;
-                    two.clear_results();
-                    // A sweep stopped before its first pair has nothing to show.
-                    two.outcome = (!outcome.cells.is_empty()).then_some(*outcome);
+            Some((polled, total)) => self.landed_2d(&ui, polled, total),
+        }
+    }
+
+    /// One answer of a running two-tier sweep of `total` angle pairs.
+    pub(super) fn landed_2d(
+        &self,
+        ui: &MainWindow,
+        polled: JobPoll<Sweep2dOutcome>,
+        total: usize,
+    ) {
+        let model = ui.global::<SweepModel>();
+        match polled {
+            JobPoll::Running { done } => {
+                let fraction = done as f32 / total.max(1) as f32;
+                model.set_progress(fraction);
+                let (job, stopping) = {
+                    let two = self.two.borrow();
+                    (
+                        two.ticket.as_ref().map(JobTicket::id),
+                        two.run.as_ref().is_some_and(PolledJob::is_cancelled),
+                    )
+                };
+                if let Some(job) = job {
+                    long_jobs::progress(job, fraction);
                 }
-                render_hold::end(&ui, &self.render_ctx, HoldReason::AngleSweep);
-                model.set_running(false);
-                model.set_progress(1.0);
-                model.set_status_text(status.into());
-                present2d::push_results(&ui, &self.two.borrow());
-                // The Two Tiers lesson waits for a finished sweep.
-                if has_cells {
-                    raise(&ui, events::TWO_TIER_SWEEP_RUN);
+                if !stopping {
+                    self.say_2d(ui, running_status(done, total));
                 }
             }
-            Some((Poll2d::Died, _)) => {
+            JobPoll::Finished(outcome) => self.finish_2d(ui, outcome),
+            JobPoll::Died(_) => {
                 self.timer_2d.stop();
                 self.two.borrow_mut().run = None;
-                render_hold::end(&ui, &self.render_ctx, HoldReason::AngleSweep);
-                model.set_running(false);
-                model.set_status_text("The sweep stopped unexpectedly.".into());
-                show_toast(&ui, "The sweep stopped unexpectedly.", "error");
+                self.end_job_2d(ui);
+                self.say_2d(ui, SWEEP_STOPPED_UNEXPECTEDLY.to_owned());
+                show_toast(ui, SWEEP_STOPPED_UNEXPECTEDLY, MessageKind::Error);
             }
+        }
+    }
+
+    /// A two-tier sweep is over (finished or stopped): shows its cells.
+    pub(super) fn finish_2d(&self, ui: &MainWindow, outcome: Sweep2dOutcome) {
+        self.timer_2d.stop();
+        let status = finished_status(&outcome);
+        let has_cells = !outcome.cells.is_empty();
+        {
+            let mut two = self.two.borrow_mut();
+            two.run = None;
+            two.clear_results();
+            // A sweep stopped before its first pair has nothing to show.
+            two.outcome = has_cells.then_some(outcome);
+        }
+        self.end_job_2d(ui);
+        let model = ui.global::<SweepModel>();
+        model.set_progress(1.0);
+        self.say_2d(ui, status);
+        present2d::push_results(ui, &self.two.borrow(), self.cells_are_old());
+        // The Two Tiers lesson waits for a finished sweep.
+        if has_cells {
+            raise(ui, events::TWO_TIER_SWEEP_RUN);
         }
     }
 
@@ -433,11 +470,10 @@ impl Controller {
             .borrow()
             .run
             .as_ref()
-            .map(RunHandle2d::cancel)
+            .map(PolledJob::cancel)
             .is_some();
         if stopping {
-            ui.global::<SweepModel>()
-                .set_status_text("Stopping...".into());
+            self.say_2d(ui, STOPPING.to_owned());
         }
     }
 
@@ -464,7 +500,7 @@ impl Controller {
             }
         };
         if changed {
-            present2d::push_marks(&ui, &self.two.borrow());
+            present2d::push_marks(&ui, &self.two.borrow(), self.cells_are_old());
         }
     }
 
@@ -486,7 +522,7 @@ impl Controller {
         };
         let moved = self.two.borrow_mut().step_selection(dcol, drow);
         if moved {
-            present2d::push_marks(&ui, &self.two.borrow());
+            present2d::push_marks(&ui, &self.two.borrow(), self.cells_are_old());
         }
     }
 
@@ -498,7 +534,7 @@ impl Controller {
         let index = usize::try_from(ui.global::<SweepModel>().get_heat_figure_index());
         let changed = index.is_ok_and(|index| self.two.borrow_mut().set_figure_index(index));
         if changed {
-            present2d::push_results(&ui, &self.two.borrow());
+            present2d::push_results(&ui, &self.two.borrow(), self.cells_are_old());
         }
     }
 
@@ -508,7 +544,15 @@ impl Controller {
             return;
         };
         self.two.borrow_mut().contour = ui.global::<SweepModel>().get_contour();
-        present2d::push_results(&ui, &self.two.borrow());
+        present2d::push_results(&ui, &self.two.borrow(), self.cells_are_old());
+    }
+
+    /// Whether the tiers at the swept positions still carry the names the sweep ran for.
+    fn still_swept(&self, st: &EditorState, tiers: (usize, usize)) -> bool {
+        let two = self.two.borrow();
+        let name = |tier| pleochroma_editor::retarget::plan::tier_display_name(&st.design, tier);
+        let (now_a, now_b) = (name(tiers.0), name(tiers.1));
+        is_swept_pair(two.swept_pair_names(), (now_a.as_str(), now_b.as_str()))
     }
 
     /// "Use These Angles": the selected pair becomes the two tiers' angles, as one undo step.
@@ -516,20 +560,26 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        let (pick, generation) = {
+        if !crate::gui::editor::drain_pending_edits(&ui) {
+            return;
+        }
+        let pick = {
             let two = self.two.borrow();
             if two.run.is_some() {
                 return;
             }
-            (two.pick(), two.generation)
+            two.pick()
         };
         let Some(pick) = pick else {
             return;
         };
         let mut st = self.editor.borrow_mut();
-        if st.current_generation() != generation {
+        // The design and the pair behind the cells are what Use is about to edit.
+        let moved_on = self.two.borrow().is_old(&st.current_design_id())
+            || !self.still_swept(&st, (pick.tier_a, pick.tier_b));
+        if moved_on {
             drop(st);
-            show_toast(&ui, DESIGN_MOVED_ON, "error");
+            show_toast(&ui, DESIGN_MOVED_ON, MessageKind::Error);
             return;
         }
         let name_a = pleochroma_editor::retarget::plan::tier_display_name(&st.design, pick.tier_a);
@@ -553,34 +603,23 @@ impl Controller {
                     &st,
                     crate::gui::editor::trials::TrialOrigin::TwoTierSweep,
                 );
-                let after = st.current_generation();
-                let choices = super::form::tier_choices(&st.design);
+                let after = ResultBasis::of(&st.session);
                 drop(st);
-                self.refresh_tier_labels(&ui, choices);
-                {
-                    let mut two = self.two.borrow_mut();
-                    two.mark_applied(pick.col, pick.row, after);
-                }
-                present2d::push_marks(&ui, &self.two.borrow());
-                show_toast(
-                    &ui,
-                    &format!(
-                        "{name_a} is now {:.2}\u{b0} and {name_b} is now {:.2}\u{b0}. Undo \
-                         (Ctrl+Z) puts them back.",
-                        pick.angle_a.abs(),
-                        pick.angle_b.abs()
-                    ),
-                    "success",
-                );
+                self.two
+                    .borrow_mut()
+                    .mark_applied(pick.col, pick.row, after);
+                present2d::push_marks(&ui, &self.two.borrow(), self.cells_are_old());
+                let text = pair_used_text(&name_a, pick.angle_a, &name_b, pick.angle_b);
+                show_toast(&ui, &text, MessageKind::Success);
                 raise(&ui, events::TWO_TIER_APPLIED);
             }
             Ok(None) => {
                 drop(st);
-                show_toast(&ui, "No change.", "info");
+                show_toast(&ui, NO_CHANGE, MessageKind::Info);
             }
             Err(error) => {
                 drop(st);
-                show_toast(&ui, &error.to_string(), "error");
+                show_toast(&ui, &error.to_string(), MessageKind::Error);
             }
         }
     }
@@ -591,28 +630,52 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
+        if self.two.borrow().run.is_some() {
+            return;
+        }
+        if !crate::gui::editor::drain_pending_edits(&ui) {
+            return;
+        }
         let (plan, cell) = {
             let two = self.two.borrow();
-            if two.run.is_some() {
-                return;
-            }
             let (Some(outcome), Some(cell)) = (&two.outcome, two.selected) else {
                 return;
             };
             (outcome.plan.clone(), cell)
         };
+        // The results belong to the design as it was when they ran, and to the pair they were
+        // run for, not to what the combos show now.
+        let moved_on = {
+            let st = self.editor.borrow();
+            self.two.borrow().is_old(&st.current_design_id())
+                || !self.still_swept(&st, (plan.tier_a, plan.tier_b))
+        };
+        if moved_on {
+            show_toast(&ui, DESIGN_MOVED_ON, MessageKind::Error);
+            return;
+        }
+        let model = ui.global::<SweepModel>();
+        let choices = {
+            let dialog = self.dialog.borrow();
+            refine_combos(&dialog.tiers(), plan.tier_a, plan.tier_b)
+        };
+        let Some((across_choice, down_choice)) = choices else {
+            show_toast(&ui, DESIGN_MOVED_ON, MessageKind::Error);
+            return;
+        };
+        model.set_tier_index(across_choice);
+        model.set_tier_b_index(down_choice);
         let refined = {
             let st = self.editor.borrow();
-            refine_around(&plan, &st.design, cell, REFINE_FACTOR)
+            refine_around(&plan, &st.design, cell, REFINE_TIMES_FINER)
         };
         let refined = match refined {
             Ok(refined) => refined,
             Err(error) => {
-                show_toast(&ui, &refusal_text(&error), "error");
+                show_toast(&ui, &refusal_text(&error), MessageKind::Error);
                 return;
             }
         };
-        let model = ui.global::<SweepModel>();
         let across = axis_fields(&refined.angles_a, model.get_step_text().as_str());
         let down = axis_fields(&refined.angles_b, model.get_step_b_text().as_str());
         push_fields_2d(&ui, &across, &down);
@@ -621,7 +684,7 @@ impl Controller {
     }
 
     /// The shown cells as CSV text.
-    fn csv_text_2d(&self) -> Option<String> {
+    pub(super) fn csv_text_2d(&self) -> Option<String> {
         self.two.borrow().outcome.as_ref().map(sweep2d_csv)
     }
 
@@ -631,7 +694,7 @@ impl Controller {
             return;
         };
         if let Some(csv) = self.csv_text_2d() {
-            copy_to_clipboard_with_toast(&ui, csv, "Copied the sweep as CSV.".to_owned());
+            copy_to_clipboard_with_toast(&ui, csv, CSV_COPIED.to_owned());
         }
     }
 
@@ -654,40 +717,7 @@ impl Controller {
                     outcome.plan.tier_b_name.clone(),
                 )
             });
-        let design_title = self
-            .editor
-            .borrow()
-            .design
-            .meta
-            .headers
-            .first()
-            .cloned()
-            .unwrap_or_default();
-        let request = PickerRequest {
-            kind: PickerKind::SaveFile,
-            title: Some("Save the Angle Sweep as CSV".to_owned()),
-            filters: vec![PickerFilter::single("csv")],
-            default_file_name: Some(present2d::csv_file_name_2d(&design_title, &name_a, &name_b)),
-            starting_dir: None,
-        };
-        pick(&ui, request, move |ui, picked| {
-            // A dismissed dialog is the cutter's own cancel: no toast.
-            let Some(path) = picked else {
-                return;
-            };
-            let ui_weak = ui.as_weak();
-            std::thread::spawn(move || {
-                let result = std::fs::write(&path, csv.as_bytes())
-                    .map_err(|error| format!("Failed to write {}: {error}", path.display()));
-                let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
-                    Ok(()) => show_toast(
-                        &ui,
-                        &format!("Saved the sweep to {}.", path.display()),
-                        "success",
-                    ),
-                    Err(message) => show_toast(&ui, &message, "error"),
-                });
-            });
-        });
+        let file_name = csv_file_name_2d(&self.design_title(), &name_a, &name_b);
+        csv::save(&ui, csv, file_name);
     }
 }

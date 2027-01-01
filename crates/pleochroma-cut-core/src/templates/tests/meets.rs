@@ -81,6 +81,7 @@ fn every_template_is_listed_as_a_meet_point_design() {
     assert_eq!(MEET_POINT_TEMPLATES.len(), TEMPLATES.len());
 }
 
+/// The first tier is pinned to one outcome (`NothingToMeet`).
 /// The three round brilliants, cut in order on their own rough, reach a point at every tier
 /// that is not an anchor ([`Design::cut_meets`]): the pavilion mains come first, the girdle sets
 /// the stone size, the lower girdles meet the mains and the girdle at the girdle-face corners,
@@ -142,7 +143,7 @@ fn the_round_brilliants_sheet_names_a_meet_for_every_tier() {
         .collect();
     let (first, rest) = rows.split_first().expect("eight rows");
     assert_eq!(first.0, "P1");
-    // Nothing to meet at the first tier, and the template has no girdle diameter, so the sheet
+    // Nothing to meet at the first tier, and the template has no girdle width, so the sheet
     // prints the mast.
     assert_eq!(first.1, "Set to mast depth 0.6700", "{first:?}");
     assert_eq!(
@@ -617,4 +618,158 @@ fn the_other_shapes_float_off_their_points_on_other_gears_within_snap_reach() {
             }
         }
     }
+}
+
+/// The module documentation of `templates.rs`, one line per sentence-run (`//!` prefixes gone).
+const TEMPLATES_SOURCE: &str = include_str!("../../templates.rs");
+
+/// The text of `rows.rs`, whose doc comments carry the oval's figures.
+const ROWS_SOURCE: &str = include_str!("../rows.rs");
+
+/// The gear-remap paragraph of the module doc names every template that floats on the
+/// other gears (the oval, the cushion, the princess and the three round brilliants, the same
+/// filter as the float test above), says the emerald keeps its meets, and names gears 80 and 64,
+/// which each of those templates offers.
+#[test]
+fn the_gear_remap_paragraph_names_every_template_that_floats_on_gears_80_and_64() {
+    let doc: String = TEMPLATES_SOURCE
+        .lines()
+        .take_while(|line| line.starts_with("//!"))
+        .map(|line| line.trim_start_matches("//!").trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let start = doc.find("A remap to another gear").expect("the paragraph");
+    let end = doc[start..].find("# Metadata").expect("the next section");
+    let paragraph = &doc[start..start + end];
+    assert!(paragraph.contains("gears 80 and 64"), "{paragraph}");
+    assert_eq!(ROUND_BRILLIANTS.len(), 3);
+    assert!(paragraph.contains("three round brilliants"), "{paragraph}");
+    let mut floating = 0;
+    for spec in TEMPLATES.iter().filter(|spec| {
+        (is_strict(spec) || ROUND_BRILLIANTS.contains(&spec.name))
+            && !EXACT_ON_EVERY_GEAR.contains(&spec.name)
+    }) {
+        floating += 1;
+        assert!(
+            spec.allows_gear(80) && spec.allows_gear(64),
+            "{}",
+            spec.name
+        );
+        let word = match spec.family {
+            ShapeFamily::Round => "round brilliants".to_string(),
+            family => family.label().to_lowercase(),
+        };
+        assert!(paragraph.contains(&word), "{}: {paragraph}", spec.name);
+    }
+    // The oval, the cushion, the princess and the three round brilliants.
+    assert_eq!(floating, 6);
+    for name in EXACT_ON_EVERY_GEAR {
+        let family = template_named(name).family.label().to_lowercase();
+        assert!(
+            paragraph.contains(&format!("the {family} (indices")),
+            "{name}"
+        );
+    }
+}
+
+/// The refractive index and the index tables of the templates are the library's own, not
+/// typed again. Every `refractive_index:` of the template source is `LEGACY_DEFAULT_REFRACTIVE_INDEX`
+/// (no `1.54` typed), the four index tables come from `design::tier` (structure facts of the
+/// text, the value of the index being checked on every schedule), and the standard round brilliant template carries exactly the index
+/// lists of `ConstraintTier::standard_round_brilliant` tier by tier, its angles too except the
+/// star (27 degrees, the meet-point crown, against the fixture's 15).
+#[test]
+fn the_templates_take_the_refractive_index_and_the_index_tables_from_the_library() {
+    let typed: Vec<&str> = TEMPLATES_SOURCE
+        .lines()
+        .filter(|line| line.contains("refractive_index:"))
+        .collect();
+    assert_ne!(typed.len(), 0);
+    assert!(
+        typed
+            .iter()
+            .all(|line| line.contains("Design::LEGACY_DEFAULT_REFRACTIVE_INDEX")),
+        "a template schedule types its refractive index again: {typed:?}"
+    );
+    assert!(
+        TEMPLATES_SOURCE.contains(
+            "tier::{BREAK_INDICES, GIRDLE_INDICES, MAIN_INDICES, STAR_INDICES, scale_tier}"
+        )
+    );
+    for table in [
+        "BREAK_INDICES",
+        "GIRDLE_INDICES",
+        "MAIN_INDICES",
+        "STAR_INDICES",
+    ] {
+        assert!(
+            !TEMPLATES_SOURCE.contains(&format!("const {table}")),
+            "templates.rs defines {table} again"
+        );
+    }
+    for spec in TEMPLATES {
+        assert_eq!(
+            spec.schedule_meta().refractive_index.to_bits(),
+            Design::LEGACY_DEFAULT_REFRACTIVE_INDEX.to_bits(),
+            "{}",
+            spec.name
+        );
+    }
+    let fixture = ConstraintTier::standard_round_brilliant();
+    let template = template_named("Standard Round Brilliant").tiers();
+    assert_eq!(template.len(), fixture.len());
+    for tier in &template {
+        let same = fixture
+            .iter()
+            .find(|candidate| candidate.name == tier.name)
+            .unwrap_or_else(|| panic!("the fixture has no tier {:?}", tier.name));
+        assert_eq!(tier.indices, same.indices, "{}", tier.name);
+        let expected = if tier.name == "Star" {
+            27.0
+        } else {
+            same.angle_deg
+        };
+        assert_eq!(
+            tier.angle_deg.to_bits(),
+            expected.to_bits(),
+            "{}",
+            tier.name
+        );
+    }
+}
+
+/// The oval's doc in `rows.rs` says its girdle line is about 2.75 % of the width thick at
+/// the corners and crosses Girdle 1 at 2.744 % where a crown main sits at its rounded angle. The
+/// figure the doc names is read out of the text and compared with the computed girdle line of the
+/// Oval Brilliant, one of whose two ends is that crossing.
+#[test]
+fn the_oval_docs_girdle_line_figures_are_the_computed_ones() {
+    let doc = ROWS_SOURCE.replace("\r\n", "\n").replace("\n/// ", " ");
+    let marker = "crosses Girdle 1 at ";
+    let at = doc.find(marker).expect("the oval doc names the crossing") + marker.len();
+    let named: f64 = doc[at..]
+        .split(' ')
+        .next()
+        .expect("a figure")
+        .parse()
+        .expect("a number");
+    // The value is 2.744 (computed 2.7441) with the solid's face rings taking
+    // their corners from shared edges (SOLID_EXTENTS_VERSION 6).
+    assert!((named - 2.744).abs() < 1e-12, "{named}");
+    let (design, solved) = solved_on_its_rough(template_named("Oval Brilliant"));
+    let level = design.girdle_level(&solved).expect("a girdle tier");
+    let range: [f64; 2] = level.thickness_range().into();
+    let percents = range.map(|thickness| 100.0 * thickness / level.width);
+    assert!(
+        percents
+            .iter()
+            .any(|percent| (percent - named).abs() < 0.0005),
+        "no end of the girdle line is {named} %: {percents:?}"
+    );
+    assert!(
+        percents
+            .iter()
+            .any(|percent| (percent - 2.75).abs() < 0.005),
+        "no end of the girdle line is about 2.75 %: {percents:?}"
+    );
 }

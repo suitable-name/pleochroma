@@ -52,8 +52,10 @@ struct EntryRow {
     peak: f32,
     shape: VariantBandShape,
     /// A band that stands in for a broad pedestal or an edge and lies outside the bounds every
-    /// other band keeps (centre range, sigma below the energy of the centre); the bounds are not
-    /// applied to it.
+    /// other band keeps (centre range, sigma below the energy of the centre), or for the UV edge
+    /// of a ray that no spectrum in the repository determines; the bounds are not
+    /// applied to it. A `User` variant that carries the same band is accepted too
+    /// (`validate::check_user_band`), so a saved copy of the entry stays valid.
     #[serde(default)]
     stand_in: bool,
 }
@@ -92,6 +94,18 @@ impl EntryTensor {
             beta_ray: self.beta_ray.as_deref().map(Self::rows_of),
             pleochroic: self.pleochroic,
         }
+    }
+
+    /// Whether the entry is isotropic (`pleochroic = false`) while its two band sets differ: the
+    /// renderer reads one set for every direction then, so the other would be silently ignored.
+    fn isotropic_rays_differ(&self) -> bool {
+        !self.pleochroic
+            && (self.o_ray.len() != self.e_ray.len()
+                || self
+                    .o_ray
+                    .iter()
+                    .zip(&self.e_ray)
+                    .any(|(o, e)| o.row() != e.row()))
     }
 
     /// The first bound a band not marked `stand_in` breaks. The numbers must be finite and above
@@ -199,12 +213,53 @@ pub(super) fn parse_all(files: &[(&str, &str)]) -> Result<Vec<ColorVariant>, Str
     Ok(out)
 }
 
+/// Whether a key name (`ruby.pigeons_blood` has `pigeons_blood`) is made of the words of the
+/// label it belongs to, in any order: the words are the label's letters and digits split at
+/// every other character, apostrophes dropped. A qualifier in brackets (`Titanium Pink (Lab)`)
+/// may be left out of the name. A key that names another stone than its label is a typo.
+pub(super) fn key_follows_label(name: &str, label: &str) -> bool {
+    let (mut all, mut outside): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let (mut word, mut depth) = (String::new(), 0_u32);
+    let mut flush = |word: &mut String, depth: u32| {
+        if !word.is_empty() {
+            all.push(word.clone());
+            if depth == 0 {
+                outside.push(word.clone());
+            }
+            word.clear();
+        }
+    };
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() {
+            word.push(c.to_ascii_lowercase());
+        } else if c != '\'' {
+            flush(&mut word, depth);
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    flush(&mut word, depth);
+    let mut key: Vec<String> = name
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    key.sort_unstable();
+    all.sort_unstable();
+    outside.sort_unstable();
+    key == all || key == outside
+}
+
 /// Parses and validates variant data from TOML source text.
 ///
 /// Validation: the data version, a built-in material of exactly that name for every entry, the
 /// key `<slug>.<name>` with `<slug>` the material's slug and `<name>` neither empty nor the
-/// reserved `default`, unique keys, a nonempty label and at least one source, and
-/// [`ColorVariant::validate_for`] against the material.
+/// reserved `default` and made of the words of the label ([`key_follows_label`]), unique keys,
+/// a nonempty label and at least one source, an isotropic entry with equal `o_ray` and
+/// `e_ray`, and [`ColorVariant::validate_for`] against the material.
 ///
 /// # Errors
 ///
@@ -242,6 +297,18 @@ pub(super) fn parse(src: &str) -> Result<Vec<ColorVariant>, String> {
                 entry.key
             ));
         }
+        if !key_follows_label(name, &entry.label) {
+            return Err(format!(
+                "{}: the key name {name:?} is not made of the words of the label {:?}",
+                entry.key, entry.label
+            ));
+        }
+        if entry.absorption.isotropic_rays_differ() {
+            return Err(format!(
+                "{}: an isotropic entry (pleochroic = false) needs o_ray equal to e_ray",
+                entry.key
+            ));
+        }
         let entry_bounds = entry.absorption.bounds_problem();
         let variant = ColorVariant {
             key: entry.key,
@@ -263,6 +330,32 @@ pub(super) fn parse(src: &str) -> Result<Vec<ColorVariant>, String> {
             return Err(format!("{}: {problem}", variant.key));
         }
         out.push(variant);
+    }
+    Ok(out)
+}
+
+/// The bands a data file marks `stand_in = true`, for the tests (the parsed entries drop the
+/// flag): entry key, ray name (`"o_ray"`, `"e_ray"`, `"beta_ray"`) and centre of each.
+///
+/// # Errors
+///
+/// A message when the text is not a variant file.
+#[cfg(test)]
+pub(super) fn stand_in_bands(src: &str) -> Result<Vec<(String, &'static str, f32)>, String> {
+    let file: File = toml::from_str(src).map_err(|e| format!("TOML parse error: {e}"))?;
+    let mut out = Vec::new();
+    for entry in file.variants {
+        let tensor = &entry.absorption;
+        let rays = [
+            ("o_ray", Some(&tensor.o_ray)),
+            ("e_ray", Some(&tensor.e_ray)),
+            ("beta_ray", tensor.beta_ray.as_ref()),
+        ];
+        for (ray, rows) in rays {
+            for row in rows.into_iter().flatten().filter(|r| r.stand_in) {
+                out.push((entry.key.clone(), ray, row.center_nm));
+            }
+        }
     }
     Ok(out)
 }

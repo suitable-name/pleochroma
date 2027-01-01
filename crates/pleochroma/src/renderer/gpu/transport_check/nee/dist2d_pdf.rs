@@ -1,4 +1,5 @@
-//! Tier 2 check for `EnvironmentMap::pdf`'s piecewise-constant lookup (`dist2d_pdf`).
+//! Tier 2 check for `EnvironmentMap::pdf`'s piecewise-constant lookup (the shipped `dist2d_pdf`,
+//! called through `shaders/nee_probe.wgsl`).
 
 use glam::Vec3;
 
@@ -7,7 +8,8 @@ use crate::renderer::{
     env_map_gpu::HdrEnvGpuData,
     gpu::{
         compute,
-        transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
+        self_check_error::{InCheck, SelfCheck},
+        transport_check::{UlpAccumulator, UlpCheckResult},
     },
 };
 
@@ -91,56 +93,74 @@ fn build_dist2d_pdf_cases() -> Vec<Dist2dPdfCase> {
 /// Runs the Tier 2 check for
 /// [`EnvironmentMap::pdf`](crate::renderer::env_map::EnvironmentMap::pdf).
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when a dispatch or a readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_dist2d_pdf(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Dist2dPdfCase> {
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
+pub fn run_dist2d_pdf(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<Dist2dPdfCase>> {
     let map = synthetic_test_map();
-    let gpu_data = HdrEnvGpuData::upload(&ctx.device, &map);
+    let gpu_data = HdrEnvGpuData::upload(&ctx.device, &map)?;
     let cases = build_dist2d_pdf_cases();
-    let total = cases.len();
-
-    let in_buf = compute::upload(
-        &ctx.device,
-        "dist2d pdf in",
-        &cases,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let out_buf = compute::zeroed_buffer::<f32>(
-        &ctx.device,
-        "dist2d pdf out",
-        total,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
     let pipeline = compute::create_compute_pipeline(
         &ctx.device,
         "dist2d_pdf_main",
-        SHADER_SRC,
+        &super::probe_source(),
         "dist2d_pdf_main",
     );
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "dist2d pdf bind group",
-        &pipeline,
-        &[
-            (62, &gpu_data.dist_func),
-            (64, &gpu_data.dist_dims),
-            (71, &in_buf),
-            (72, &out_buf),
-        ],
-    );
-    let workgroups = u32::try_from(total)
-        .expect("the case count fits u32")
-        .div_ceil(64);
-    compute::dispatch_and_wait(
-        &ctx.device,
-        &ctx.queue,
-        &pipeline,
-        &bind_group,
-        (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    // The shipped `dist2d_pdf` reads the map's yaw from `params` (`hdr_rot()`): the unrotated and
+    // the rotated half of the case table are two dispatches.
+    let half = cases.len() / 2;
+    let mut gpu_out: Vec<f32> = Vec::with_capacity(cases.len());
+    for (rotation, part) in [
+        (EnvRotation::IDENTITY, &cases[..half]),
+        (EnvRotation::from_yaw(ROTATED_HALF_YAW), &cases[half..]),
+    ] {
+        let total = part.len();
+        let params_buf = super::upload_probe_params(&ctx.device, &super::probe_params(rotation));
+        let in_buf = compute::upload(
+            &ctx.device,
+            "dist2d pdf in",
+            part,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let out_buf = compute::zeroed_buffer::<f32>(
+            &ctx.device,
+            "dist2d pdf out",
+            total,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let bind_group = compute::bind_buffers(
+            &ctx.device,
+            "dist2d pdf bind group",
+            &pipeline,
+            &[
+                (1, &params_buf),
+                (12, &gpu_data.dist_func),
+                (14, &gpu_data.dist_dims),
+                (71, &in_buf),
+                (72, &out_buf),
+            ],
+        );
+        let workgroups = u32::try_from(total)
+            .expect("the case count fits u32")
+            .div_ceil(64);
+        compute::dispatch_and_wait(
+            &ctx.device,
+            &ctx.queue,
+            &pipeline,
+            &bind_group,
+            (workgroups, 1, 1),
+        )
+        .in_check("nee::dist2d_pdf")?;
+        let part_out: Vec<f32> = ctx.checked_readback(&out_buf, total, "nee::dist2d_pdf")?;
+        gpu_out.extend(part_out);
+    }
 
     let mut acc = UlpAccumulator::new("dist2d_pdf", DIST2D_PDF_ULP_BUDGET, DIST2D_PDF_ABS_FLOOR);
     let rotated_from = cases.len() / 2;
@@ -154,5 +174,135 @@ pub fn run_dist2d_pdf(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
         let cpu = map.pdf_rotated(Vec3::from_array(case.dir), rotation);
         acc.record(case, "pdf", cpu, gpu_out[idx]);
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+#[cfg(test)]
+mod numerical_contract_tests {
+    use super::*;
+    use crate::renderer::gpu::test_support::require_gpu;
+
+    const DIRECTION_CASES: [[f32; 4]; 10] = [
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, -1.0, -0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [1e-4, 1.0, 0.0, 0.0],
+        [1e-4, -1.0, 0.0, 0.0],
+        [1e30, 1e30, 0.0, 0.0],
+        [1e-30, 1e-30, 0.0, 0.0],
+    ];
+
+    fn expected_coordinates() -> [[f64; 2]; DIRECTION_CASES.len()] {
+        // The small-angle cases are right triangles with a horizontal leg of 1e-4 and
+        // a unit vertical leg. The signs in the remaining fixtures give quarter turns.
+        let polar_offset = f64::from(DIRECTION_CASES[6][0]).atan() / std::f64::consts::PI;
+        [
+            [0.0, 0.5],
+            [0.0, 0.0],
+            [0.5, 1.0],
+            [0.25, 0.5],
+            [0.75, 0.5],
+            [0.5, 0.5],
+            [0.25, polar_offset],
+            [0.25, 1.0 - polar_offset],
+            [0.25, 0.25],
+            [0.25, 0.25],
+        ]
+    }
+
+    fn assert_coordinates(label: &str, observed: &[[f32; 2]], tolerance: f64) {
+        let expected = expected_coordinates();
+        assert_eq!(observed.len(), expected.len());
+        for (i, (actual, target)) in observed.iter().zip(expected).enumerate() {
+            for (a, b) in actual.iter().zip(target) {
+                assert!(
+                    (f64::from(*a) - b).abs() <= tolerance,
+                    "{label} case {i}: got {actual:?}, expected {target:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_hdr_angles_match_cardinals_poles_and_scale_extremes() {
+        let Some(ctx) = require_gpu() else {
+            return;
+        };
+        let cases = compute::upload(
+            &ctx.device,
+            "HDR angle cases",
+            &DIRECTION_CASES,
+            wgpu::BufferUsages::STORAGE,
+        );
+        for (name, unit, function) in [
+            (
+                "transport",
+                super::super::MEGAKERNEL_SRC,
+                "hdr_direction_to_uv",
+            ),
+            (
+                "staged transport",
+                include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/spectral_transport_staged.generated.wgsl"
+                )),
+                "hdr_direction_to_uv",
+            ),
+            (
+                "sorted wavefront",
+                include_str!(concat!(env!("OUT_DIR"), "/sorted_wavefront.generated.wgsl")),
+                "hdr_direction_to_uv",
+            ),
+            (
+                "event wavefront NEE",
+                include_str!(concat!(env!("OUT_DIR"), "/ew_nee_hg.generated.wgsl")),
+                "hdr_direction_to_uv",
+            ),
+            (
+                "environment check",
+                include_str!(concat!(env!("OUT_DIR"), "/environment.generated.wgsl")),
+                "hdr_direction_to_uv",
+            ),
+            (
+                "Whitted",
+                include_str!(concat!(env!("OUT_DIR"), "/whitted.generated.wgsl")),
+                "wt_hdr_uv",
+            ),
+        ] {
+            let output = compute::upload(
+                &ctx.device,
+                "HDR angle results",
+                &[[f32::NAN; 2]; DIRECTION_CASES.len()],
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
+            let source = format!(
+                "{unit}\n
+                @group(0) @binding(250) var<storage, read> angles_in: array<vec4<f32>>;
+                @group(0) @binding(251) var<storage, read_write> angles_out: array<vec2<f32>>;
+                @compute @workgroup_size(64)
+                fn hdr_angles(@builtin(global_invocation_id) id: vec3<u32>) {{
+                    if (id.x < arrayLength(&angles_in)) {{
+                        angles_out[id.x] = {function}(angles_in[id.x].xyz);
+                    }}
+                }}"
+            );
+            let pipeline =
+                compute::create_compute_pipeline(&ctx.device, name, &source, "hdr_angles");
+            let bindings = compute::bind_buffers(
+                &ctx.device,
+                name,
+                &pipeline,
+                &[(250, &cases), (251, &output)],
+            );
+            compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bindings, (1, 1, 1))
+                .expect("HDR angle dispatch");
+            let observed: Vec<[f32; 2]> = ctx
+                .checked_readback(&output, DIRECTION_CASES.len(), name)
+                .expect("HDR angle readback");
+            assert_coordinates(name, &observed, 2e-6);
+        }
+    }
 }

@@ -15,23 +15,18 @@
 
 use std::fmt;
 
-use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{
-    Design, History,
-    native::{
-        CustomMaterialSnapshot, LoadedDesign, MaterialResolution, design_from_str,
-        try_gem_material_from_custom_snapshot,
-    },
+    Design,
+    native::{CustomMaterialSnapshot, LoadedDesign, MaterialResolution, design_from_str},
 };
 use pleochroma_editor::{
     EditorSession,
-    files::{InputFileKind, convert_foreign_design},
+    files::{InputFileKind, convert_foreign_design, converted_refusal},
     loading::design_from_asc_text,
 };
 use pleochroma_formats::asc::decode_asc_bytes;
 use pleochroma_web_core::{
-    custom_material::{builtin_name_conflict, builtin_name_message},
-    input::MAX_DESIGN_FILE_BYTES,
+    document_material::load_notes_sentence, input::MAX_DESIGN_FILE_BYTES,
     open_route::asc_name_for_design_file,
 };
 
@@ -118,12 +113,14 @@ pub(super) struct Loaded {
     pub(super) session: EditorSession,
     /// The document state that goes with it.
     pub(super) document: DocumentState,
-    /// A custom material restored from the file, to register.
-    pub(super) restored: Option<GemMaterial>,
+    /// The custom-material data the file carries, to take into the document.
+    pub(super) restored: Option<CustomMaterialSnapshot>,
     /// Sentences for the open message.
     pub(super) notes: Vec<String>,
     /// Whether a note needs the user's attention.
     pub(super) attention: bool,
+    /// What the loader set aside or repaired; worded once the material's sentence is known.
+    pub(super) load_notes: Vec<String>,
 }
 
 /// Opens the best design among `files` and makes it the current design.
@@ -158,7 +155,7 @@ pub(super) fn open_files(
         }
         match InputFileKind::classify(&file.display_name, &file.bytes) {
             Some(InputFileKind::Hdr) => skipped.push(format!(
-                "\"{}\" is an environment map, not a design.",
+                "\"{}\" is an HDR map, not a design.",
                 file.display_name
             )),
             Some(kind) => designs.push((kind, file)),
@@ -181,11 +178,21 @@ pub(super) fn open_files(
         session,
         document,
         restored,
-        notes,
-        attention,
+        mut notes,
+        mut attention,
+        load_notes,
     } = loaded;
     let recent_name = document.display_name.clone().filter(|_| record_recent);
-    install(state, session, document, restored);
+    let said = install(state, session, document, restored);
+    notes.extend(load_notes_sentence(
+        &load_notes,
+        said.as_ref().map(|(note, _)| note.as_str()),
+    ));
+    attention |= !load_notes.is_empty();
+    if let Some((note, problem)) = said {
+        notes.insert(0, note);
+        attention |= problem;
+    }
     if let Some(display_name) = recent_name {
         let title = display_title(state);
         state.update_settings(|settings| {
@@ -246,10 +253,9 @@ fn load_best(
     Ok((loaded, label, ignored))
 }
 
-/// A session over a freshly loaded design, with the desktop's plain history (the
-/// desktop's Open paths build `History::new()` too).
+/// A session over a freshly loaded design, with an empty undo history.
 fn session_of(design: Design) -> EditorSession {
-    EditorSession::with_history(design, History::new())
+    EditorSession::opened(design)
 }
 
 /// The document state of a design read from the file called `display_name`.
@@ -275,7 +281,7 @@ fn load_asc(file: &PickedFile) -> Result<Loaded, String> {
     let text = decode_asc_bytes(&file.bytes);
     let loaded = design_from_asc_text(&file.display_name, &text, None).map_err(|error| {
         format!(
-            "\"{}\" is not a readable .asc cutting schedule: {error}",
+            "\"{}\" does not hold readable .asc cutting instructions: {error}",
             file.display_name
         )
     })?;
@@ -287,6 +293,7 @@ fn load_asc(file: &PickedFile) -> Result<Loaded, String> {
         restored: None,
         notes: Vec::new(),
         attention: false,
+        load_notes: Vec::new(),
     })
 }
 
@@ -298,7 +305,7 @@ fn load_converted(file: &PickedFile, kind: InputFileKind) -> Result<Loaded, Stri
         .map_err(|error| format!("Cannot open \"{name}\": {error}"))?;
     let mut loaded = design_from_asc_text(&converted.asc_file_name, &converted.asc_text, None)
         .map_err(|error| {
-            format!("Cannot open \"{name}\": the converted schedule does not parse: {error}")
+            format!("Cannot open \"{name}\": {}", converted_refusal(&error))
         })?;
     loaded.design.apply_imported_frosting(&converted.frosting);
     let mut document = document_for(name, loaded.asc_filename);
@@ -324,66 +331,8 @@ fn load_converted(file: &PickedFile, kind: InputFileKind) -> Result<Loaded, Stri
         restored: None,
         notes,
         attention,
+        load_notes: Vec::new(),
     })
-}
-
-/// What restoring a file's custom material came to.
-struct MaterialRestore {
-    /// The material to register.
-    material: Option<GemMaterial>,
-    /// The snapshot to keep for the next save.
-    snapshot: Option<CustomMaterialSnapshot>,
-    /// The sentence to tell the user.
-    note: Option<String>,
-    /// Whether the design still names a material this build cannot resolve.
-    unresolved: bool,
-}
-
-/// Decides what to do with the custom-material snapshot a file carries; a snapshot never
-/// replaces a built-in of the same name.
-fn restore_material(
-    name: Option<&str>,
-    resolution: MaterialResolution,
-    snapshot: Option<CustomMaterialSnapshot>,
-) -> MaterialRestore {
-    if let (Some(snapshot), Some(name)) = (snapshot, name) {
-        // A built-in's name: the file's data is not registered (it would replace the
-        // built-in everywhere), and the design keeps naming a material this build
-        // resolves on its own.
-        if let Some(builtin) = builtin_name_conflict(name) {
-            return MaterialRestore {
-                material: None,
-                snapshot: None,
-                note: Some(builtin_name_message(name, &builtin)),
-                unresolved: true,
-            };
-        }
-        return match try_gem_material_from_custom_snapshot(name, &snapshot) {
-            Ok(material) => MaterialRestore {
-                material: Some(material),
-                snapshot: Some(snapshot),
-                note: Some(format!(
-                    "'{name}' was restored from this file's own saved material data."
-                )),
-                unresolved: false,
-            },
-            Err(error) => MaterialRestore {
-                material: None,
-                snapshot: None,
-                note: Some(format!(
-                    "'{name}' could not be restored from this file's saved material data: {error}"
-                )),
-                unresolved: true,
-            },
-        };
-    }
-    let unresolved = matches!(resolution, MaterialResolution::Unresolved);
-    MaterialRestore {
-        material: None,
-        snapshot: None,
-        note: unresolved.then(|| resolution.to_string()),
-        unresolved,
-    }
 }
 
 /// A design file already parsed by `design_from_str` (an opened `.psdd` file, or
@@ -395,17 +344,16 @@ pub(super) fn from_design_file(
     display_name: &str,
 ) -> Loaded {
     let draft = loaded.draft;
-    let restore = restore_material(
-        loaded.design.material.name.as_deref(),
-        loaded.material_resolution,
-        loaded.restorable_custom_material,
-    );
+    // With data the install says what became of it; without, a custom name stays unresolved.
+    let unresolved = loaded.restorable_custom_material.is_none()
+        && matches!(loaded.material_resolution, MaterialResolution::Unresolved);
     let mut document = document_for(display_name, asc_filename);
-    document.printed_proportions = loaded.printed_proportions;
     document.metadata = loaded.metadata;
     document.attachments = loaded.attachments;
-    document.custom_material = restore.snapshot;
-    let mut notes: Vec<String> = restore.note.into_iter().collect();
+    let mut notes: Vec<String> = unresolved
+        .then(|| loaded.material_resolution.to_string())
+        .into_iter()
+        .collect();
     if draft {
         notes.push(
             "It was saved as a draft because it did not solve at the time; solve it again \
@@ -413,12 +361,15 @@ pub(super) fn from_design_file(
                 .to_owned(),
         );
     }
+    let mut session = session_of(loaded.design);
+    session.seed_printed_proportions(loaded.printed_proportions);
     Loaded {
-        session: session_of(loaded.design),
+        session,
         document,
-        restored: restore.material,
+        restored: loaded.restorable_custom_material,
         notes,
-        attention: restore.unresolved || draft,
+        attention: unresolved || draft,
+        load_notes: loaded.load_notes,
     }
 }
 

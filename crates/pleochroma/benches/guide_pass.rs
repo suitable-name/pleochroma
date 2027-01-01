@@ -26,7 +26,7 @@ fn main() {
 
 /// Pose the cut app's default view uses (see the unit tests of the pass).
 fn camera() -> Camera {
-    Camera::new(0.60, 0.45, 2.4, 42.0)
+    Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera")
 }
 
 /// One guide pass at `width` x `height` with reference index `n_d`.
@@ -74,7 +74,7 @@ fn w800_nd0(bencher: divan::Bencher) {
     run(bencher, 800, 600, 0.0);
 }
 
-/// 800x600, path signature (index 1.76, a typical coloured corundum or garnet).
+/// 800x600, path signature (index 1.76, a typical colored corundum or garnet).
 #[divan::bench(sample_count = 20)]
 fn w800_nd176(bencher: divan::Bencher) {
     run(bencher, 800, 600, 1.76);

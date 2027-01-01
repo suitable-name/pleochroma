@@ -6,14 +6,21 @@ use glam::Vec3;
 use crate::{
     optics::raytracer::{
         DEFAULT_HEAD_SHADOW_COSINES, DEFAULT_HEAD_SHADOW_DEG, LightingModel, LightingPreset,
-        TentParams, head_shadow_cosines, sample_studio_environment_with_rig_shadow_tray,
+        ShadowTray, TentParams, head_shadow_cosines,
+        sample_studio_environment_with_rig_shadow_tray,
     },
-    renderer::gpu::compute,
+    renderer::gpu::{
+        cie_tables::CIE_TABLES_BINDING,
+        compute,
+        self_check_error::{InCheck, SelfCheck},
+    },
 };
 
 use super::{
     SHADER_SRC, UlpAccumulator, UlpCheckResult, fibonacci_sphere, is_degenerate_direction,
 };
+
+mod sky_axis;
 
 /// One input case for the studio env check.
 #[repr(C)]
@@ -53,6 +60,9 @@ pub struct StudioEnvCase {
     tent: [f32; 4],
     /// [`TentParams::flat`] (the fifth tent value); same role as `tent`.
     tent_flat: f32,
+    /// The unit zenith of the two viewer lightings (`EnvironmentSource::sky_axis`), at
+    /// offsets 100, 104 and 108.
+    sky_axis: [f32; 3],
 }
 
 impl StudioEnvCase {
@@ -66,7 +76,11 @@ impl StudioEnvCase {
     }
 }
 
-const _: () = assert!(size_of::<StudioEnvCase>() == 100);
+const _: () = assert!(core::mem::offset_of!(StudioEnvCase, sky_axis) == 100);
+const _: () = assert!(size_of::<StudioEnvCase>() == 112);
+
+/// The sky axis of a case that is measured from the table.
+const TABLE_UP: [f32; 3] = [0.0, 1.0, 0.0];
 
 /// The light tent's own parameters, for every case that is not a tent variant.
 const DEFAULT_TENT: [f32; 4] = TentParams::DEFAULT.to_array();
@@ -150,6 +164,7 @@ pub fn build_studio_env_cases() -> Vec<StudioEnvCase> {
                                 _pad3: 0.0,
                                 tent: params.tent.to_array(),
                                 tent_flat: params.tent.flat,
+                                sky_axis: TABLE_UP,
                             });
                         }
                     }
@@ -173,6 +188,8 @@ pub fn build_studio_env_cases() -> Vec<StudioEnvCase> {
     push_adversarial_rig_cases(&mut cases, &adversarial_poses);
     push_tray_cases(&mut cases);
     push_degenerate_direction_cases(&mut cases);
+    // After the degenerate cases, which take the last case before them as a template.
+    sky_axis::push_sky_axis_cases(&mut cases);
 
     cases
 }
@@ -199,10 +216,8 @@ fn push_degenerate_direction_cases(cases: &mut Vec<StudioEnvCase>) {
 /// and a ring-light-bright one), two poses and two exposures, with and without an observer;
 /// the ASET tray additionally exercises the D65 table at both ends of its range. Then
 /// [`push_tray_observer_dip_cases`] puts the head-shadow cone across the horizon.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the case directions feed the GPU harness; operation order mirrors the WGSL twin"
-)]
+///
+/// The case directions feed the GPU harness; the operation order mirrors the WGSL twin.
 fn push_tray_cases(cases: &mut Vec<StudioEnvCase>) {
     // `d.y` values: well below, just below, the band edges and middle, just above, well above.
     let ys = [
@@ -232,7 +247,8 @@ fn push_tray_cases(cases: &mut Vec<StudioEnvCase>) {
                 for &exposure in &exposures {
                     for &tray in &trays {
                         for &y in &ys {
-                            let r = (1.0 - y * y).max(0.0).sqrt();
+                            let y_squared = y * y;
+                            let r = (1.0 - y_squared).max(0.0).sqrt();
                             for &azimuth in &azimuths {
                                 let (sin_a, cos_a) = azimuth.sin_cos();
                                 for &lambda_nm in &lambdas {
@@ -255,6 +271,7 @@ fn push_tray_cases(cases: &mut Vec<StudioEnvCase>) {
                                         _pad3: 0.0,
                                         tent: params.tent.to_array(),
                                         tent_flat: params.tent.flat,
+                                        sky_axis: TABLE_UP,
                                     });
                                 }
                             }
@@ -302,6 +319,7 @@ fn push_tray_observer_dip_cases(cases: &mut Vec<StudioEnvCase>, preset: Lighting
                         _pad3: 0.0,
                         tent: params.tent.to_array(),
                         tent_flat: params.tent.flat,
+                        sky_axis: TABLE_UP,
                     }
                     .with_head_shadow(shadow_deg),
                 );
@@ -338,6 +356,7 @@ fn push_adversarial_rig_cases(cases: &mut Vec<StudioEnvCase>, poses: &[(f32, f32
                 _pad3: 0.0,
                 tent: DEFAULT_TENT,
                 tent_flat: TentParams::DEFAULT.flat,
+                sky_axis: TABLE_UP,
             });
         }
         // Just outside / just inside the ring spark threshold (`dot(dir, ring0) > 0.96`): the
@@ -368,6 +387,7 @@ fn push_adversarial_rig_cases(cases: &mut Vec<StudioEnvCase>, poses: &[(f32, f32
                 _pad3: 0.0,
                 tent: DEFAULT_TENT,
                 tent_flat: TentParams::DEFAULT.flat,
+                sky_axis: TABLE_UP,
             });
         }
     }
@@ -410,6 +430,7 @@ fn push_aset_cases(cases: &mut Vec<StudioEnvCase>) {
                 _pad3: 0.0,
                 tent: DEFAULT_TENT,
                 tent_flat: TentParams::DEFAULT.flat,
+                sky_axis: TABLE_UP,
             });
         }
     }
@@ -481,6 +502,7 @@ fn push_head_shadow_cases(cases: &mut Vec<StudioEnvCase>, preset: LightingPreset
                     _pad3: 0.0,
                     tent: params.tent.to_array(),
                     tent_flat: params.tent.flat,
+                    sky_axis: TABLE_UP,
                 }
                 .with_head_shadow(shadow_deg),
             );
@@ -490,12 +512,18 @@ fn push_head_shadow_cases(cases: &mut Vec<StudioEnvCase>, preset: LightingPreset
 
 /// Runs the `sample_studio_environment` ULP-budget self-test against a live GPU.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc
-/// comment for the same rationale).
-#[must_use]
-pub fn run_studio_env(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<StudioEnvCase> {
+/// On `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc comment for the
+/// same rationale).
+pub fn run_studio_env(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<StudioEnvCase>> {
     let cases = build_studio_env_cases();
     let total = cases.len();
 
@@ -521,7 +549,11 @@ pub fn run_studio_env(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
         &ctx.device,
         "studio_env bind group",
         &pipeline,
-        &[(4, &in_buf), (5, &out_buf)],
+        &[
+            (4, &in_buf),
+            (5, &out_buf),
+            (CIE_TABLES_BINDING, &ctx.cie_tables),
+        ],
     );
     let workgroups = u32::try_from(total)
         .expect("a check case count fits u32")
@@ -532,8 +564,10 @@ pub fn run_studio_env(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("environment_check::studio_env")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total, "environment_check::studio_env")?;
 
     let mut acc = UlpAccumulator::new(
         "sample_studio_environment",
@@ -541,33 +575,37 @@ pub fn run_studio_env(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
         STUDIO_ENV_ABS_FLOOR,
     );
     for (idx, case) in cases.iter().enumerate() {
-        let rig = crate::optics::studio_rig::StudioRig::new(case.light_yaw, case.light_pitch);
-        let cpu = sample_studio_environment_with_rig_shadow_tray(
-            Vec3::from_array(case.dir),
-            case.lambda_nm,
-            preset_for_case(case),
-            case.exposure,
-            &rig,
-            Vec3::from_array(case.observer),
-            head_shadow_cosines(case.head_shadow_deg),
-            case.tray,
-        );
+        let cpu = cpu_radiance(case);
         if is_degenerate_direction(Vec3::from_array(case.dir)) {
             acc.record_degenerate(case, "radiance", cpu, gpu_out[idx]);
         } else {
             acc.record(case, "radiance", cpu, gpu_out[idx]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+/// The CPU reference of one case.
+fn cpu_radiance(case: &StudioEnvCase) -> f32 {
+    let rig = crate::optics::studio_rig::StudioRig::new(case.light_yaw, case.light_pitch);
+    sample_studio_environment_with_rig_shadow_tray(
+        Vec3::from_array(case.dir),
+        case.lambda_nm,
+        preset_for_case(case),
+        case.exposure,
+        &rig,
+        Vec3::from_array(case.observer),
+        ShadowTray {
+            shadow: head_shadow_cosines(case.head_shadow_deg),
+            tray: case.tray,
+            sky_axis: Vec3::from_array(case.sky_axis),
+        },
+    )
 }
 
 fn preset_for_case(case: &StudioEnvCase) -> LightingPreset {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "case.model holds a small non-negative whole model id (0..=6)"
-    )]
-    let model_id = case.model as u32;
+    // `case.model` holds a small non-negative whole model id (0..=6).
+    let model_id = crate::cast::f32_to_u32(case.model);
     match model_id {
         1 => LightingPreset::IsoHemisphere,
         2 => tent_preset_for(case),

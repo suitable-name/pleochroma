@@ -7,7 +7,7 @@
 //! 1. claims up to `LaneShared::remote_batch_size` pictures from the shared queue, taking
 //!    BOTH views of a design together (`WorkQueue::claim_shared_batch`),
 //! 2. resolves each design once and sends the pictures as one `BatchRenderRequest` on its
-//!    one [`BatchClient`] connection,
+//!    one `BatchClient` connection,
 //! 3. keeps as many pictures outstanding as the worker's batch credits allow, claiming and
 //!    sending the next request the moment enough credits are free, and
 //! 4. saves each picture as its PNG arrives (`finish_item_at_revision`, the same path a
@@ -24,61 +24,95 @@
 //! is just a send; it is built only while the shared pool holds more than twice the credits,
 //! so the local producers keep the tail. The credits are known only after the first connect,
 //! so the opening request is claimed at the batch size and trimmed to the credits. A server
-//! that grants no credits takes no batches.
+//! that grants no credits takes no batches; a coordinator's grant works the same as a worker's.
 //!
 //! # Failure policy
 //!
-//! A picture that comes back failed, a batch that ends with pictures unanswered, a refused
-//! request, a dead connection and a missed deadline all hand the affected pictures back
-//! exactly as a failed single request does: to the local pile under `Both`, counted failed
-//! under `RemoteOnly` (`dispose_unrendered`). The backoff counts per BATCH failure, not per
-//! picture; a picture the worker merely failed (an invalid scene, say) is logged and handed
-//! back without touching the backoff, because the connection itself is healthy.
+//! A picture that comes back failed, a batch that ends with pictures unanswered and a request
+//! refused for any reason but being unsupported hand the affected pictures back to the local
+//! pile under `Both` and count them failed under `RemoteOnly` (`dispose_unrendered`) unless the
+//! batch was cancelled. The pictures of a lost connection or a missed deadline go back to the
+//! shared pool once under `RemoteOnly` (`retry_or_dispose`); without a connection a picture was
+//! never sent and goes back as it is. A dispatcher that gives the remote up there
+//! (`LaneShared::remote_over`) leaves what is unsent not reached. A picture that is not a
+//! readable PNG of the batch's size is handled like one the worker failed. A picture the batch request cannot carry (a zoned
+//! picture for a worker without the zoning capability, an item alone over one request) is no failure
+//! of the remote, and neither is a request that was refused on this computer: under `Both` it goes
+//! to the local pile, under `RemoteOnly` to a single-picture remote request (`refuse_for_batch`,
+//! served by `serve_singles` once no flight is outstanding). A `Run` hands back whatever it still
+//! holds when it is dropped, an unwind included (`release_all`): the pictures in the air are
+//! disposed of and the unsent ones go back to the shared pool (`settle_unsent`). The look-ahead is built one
+//! design per pass of the run loop (`lookahead_step`), after the poll and the deadline check. The
+//! backoff counts one failure for a lost connection, whatever it carried, and one for each batch
+//! the server ended or refused; a picture the worker merely failed (an invalid scene, say) is
+//! logged and handed back without touching the backoff, because the connection itself is
+//! healthy. While the backoff asks for a rest no request is sent; the flights in the air are
+//! polled on.
 //!
 //! # Deadlines and cancel
 //!
-//! [`BatchWatch`] holds the stall window (no item event or growing heartbeat total for 60
-//! s) and a wall allowance per batch scaled by its picture count, started when the batch
+//! [`BatchWatch`] holds the stall window (no item event, and no heartbeat whose samples or
+//! image rows grew, for 60 s) and a wall allowance per batch scaled by its picture count, started when the batch
 //! reaches the front of the worker's queue. A missed deadline cancels every outstanding
 //! batch, gives the worker `PREVIEW_CANCEL_ACK_WAIT` to answer, then drops the connection.
-//! The batch's Cancel does the same, minus the failure: pictures that finished before it
-//! are kept, the rest return to the pool.
+//! The batch's Cancel does the same, minus the failure: a design whose two pictures came back
+//! before it is stored, the pictures in the air have no outcome, and the unsent ones go back to
+//! the pool.
 //!
 //! # Workers that cannot take a batch
 //!
-//! A coordinator spreads single requests over its joined workers and does not take batches
-//! (`BatchClient::takes_batches`); a server that grants no batch credits, or answers
-//! `UNSUPPORTED_REQUEST`, is treated the same. Either way the dispatcher returns [`BatchExit::UseSingle`] and the parent
-//! module serves the remaining pictures one at a time, exactly as before.
+//! A server that grants no batch credits (`BatchClient::takes_batches`), or answers
+//! `UNSUPPORTED_REQUEST`, takes no batch. Either way the dispatcher returns
+//! [`BatchExit::UseSingle`] and the parent module serves the remaining pictures one at a
+//! time. The pictures of a batch refused that way are not failures (`retire_refused_batch`):
+//! the ones still unanswered go to the local pile under `Both` and to one request each, made by
+//! the single-picture loop, under `RemoteOnly`.
 
 use super::{
-    LaneHealth,
-    credits::{Credits, lookahead_allowed, whole_designs_within},
-    dispose_unrendered, note_failure, note_success, wait_out_failures,
+    LaneHealth, MetServer, RemoteSide, dispose_unrendered, is_over, note_failure, note_success,
+    render_item_remote, show_rest, wait_out_failures,
 };
 use crate::{
     MainWindow,
     bridge::{
-        preview_render::{self, PreviewJob},
-        preview_wait::{PREVIEW_CANCEL_ACK_WAIT, RemoteShortfall},
-        remote::remote_render::{
-            BatchClient, BatchEvent, BatchWatch, MAX_BATCH_REQUEST_BYTES, items_fitting,
-        },
+        preview_render::{self, PreviewView},
+        preview_wait::RemoteShortfall,
+        remote::remote_render::{BatchEvent, BatchWatch, RemoteError},
     },
-    gui::batch::preview::engine::{
-        LaneShared, PREVIEW_MAX_BOUNCES, PreviewItem, RecordRevision, ResolvedDesign,
-        finish_item_at_revision, push_progress, resolve_design, update_remote,
+    gui::batch::{
+        preview::engine::{
+            BatchContext, LaneShared, PreviewItem, RecordRevision, ResolvedDesign,
+            finish_item_at_revision, push_progress, update_remote,
+        },
+        remote_backoff::{REMOTE_WAIT_SLICE, wait_unless},
     },
     settings::WorkerSettings,
 };
-use pleochroma_net::messages::{BatchItem, MAX_BATCH_ITEMS, error_codes};
+use pleochroma::optics::raytracer::FrameSolveReport;
+use pleochroma_net::messages::{BATCH_ITEMS_BUDGET, BatchItem, error_codes};
 use slint::Weak;
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::atomic::Ordering,
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tracing::{info, warn};
+
+mod build;
+mod connection;
+mod endings;
+mod handback;
+mod link;
+mod queue_ops;
+#[cfg(test)]
+mod refusal_tests;
+#[cfg(test)]
+mod run_tests;
+#[cfg(test)]
+mod script;
+
+use connection::Connection;
+use link::{BatchLink, connect_client};
 
 /// How long one poll for the next reply waits.
 const POLL: Duration = Duration::from_millis(100);
@@ -88,19 +122,15 @@ const POLL: Duration = Duration::from_millis(100);
 pub(super) enum BatchExit {
     /// The shared queue is drained (or the batch cancelled); nothing is left to do.
     Finished,
-    /// The worker cannot take batches; serve the rest one picture at a time.
+    /// The server takes no batches (no credits, or `UNSUPPORTED_REQUEST`); serve the rest one
+    /// picture at a time.
     UseSingle,
 }
 
-/// Probes `worker` with one handshake: whether it traces on a GPU. `false` when it cannot be
-/// reached (the dispatchers then report the failure the usual way).
-pub(in crate::gui::batch::preview) fn remote_is_gpu(worker: &WorkerSettings) -> bool {
-    BatchClient::connect(worker).is_ok_and(|client| client.is_gpu())
-}
-
 /// One picture ready to send: the queue item, its wire item, the design revision it was
-/// resolved at and the design's title.
-type Sendable = (PreviewItem, BatchItem, RecordRevision, String);
+/// resolved at, the design's title and the wire item's serialized length, measured once when
+/// it is built.
+type Sendable = (PreviewItem, BatchItem, RecordRevision, String, usize);
 
 /// One picture of a batch in flight.
 struct FlightItem {
@@ -123,11 +153,75 @@ enum Launch {
     Sent(Flight),
     /// Nothing was left to send (every picture was handed back already).
     NothingSent,
-    /// The worker cannot take batches; the claim went back to the queue.
+    /// The server takes no batches (no credits); the claim went back to the queue.
     UseSingle,
     /// The connection failed; the claim was handed back and the failure noted.
     Failed,
 }
+
+/// How a batched run makes its connection to the worker.
+type Connect<'a> =
+    dyn Fn(&WorkerSettings, &AtomicBool) -> Result<Box<dyn BatchLink>, RemoteError> + 'a;
+
+/// Waits this long, or until the closure says stop.
+type Pause<'a> = dyn Fn(Duration, &dyn Fn() -> bool) + 'a;
+
+/// How one picture is rendered on a connection of its own.
+pub(super) type RenderSingle<'a> = dyn Fn(
+        &BatchContext<'_>,
+        &WorkerSettings,
+        &ResolvedDesign,
+        PreviewView,
+        &AtomicBool,
+    ) -> Result<(Vec<u8>, FrameSolveReport), RemoteShortfall>
+    + 'a;
+
+/// What a remote dispatcher reaches its server and its clock through: [`REAL_IO`], or a test's
+/// script.
+#[derive(Clone, Copy)]
+pub(super) struct RemoteIo<'a> {
+    /// Makes the batch connection.
+    connect: &'a Connect<'a>,
+    /// Renders one picture on its own connection.
+    render: &'a RenderSingle<'a>,
+    /// The run's clock, read by every deadline and by the back-off.
+    clock: &'a dyn Fn() -> Instant,
+    /// Waits out a rest.
+    pause: &'a Pause<'a>,
+    /// The bytes the items of one request may take together.
+    request_budget: usize,
+}
+
+impl<'a> RemoteIo<'a> {
+    /// The single-picture renderer.
+    pub(super) const fn render(&self) -> &'a RenderSingle<'a> {
+        self.render
+    }
+
+    /// The clock's time.
+    pub(super) fn now(&self) -> Instant {
+        (self.clock)()
+    }
+
+    /// Waits `total`, or until `stop` says so.
+    pub(super) fn pause(&self, total: Duration, stop: &dyn Fn() -> bool) {
+        (self.pause)(total, stop);
+    }
+}
+
+/// The pause of [`REAL_IO`]: a sliced sleep.
+fn real_pause(total: Duration, stop: &dyn Fn() -> bool) {
+    wait_unless(total, REMOTE_WAIT_SLICE, stop);
+}
+
+/// The real connection, renderer, clock and pause.
+pub(super) const REAL_IO: RemoteIo<'static> = RemoteIo {
+    connect: &connect_client,
+    render: &render_item_remote,
+    clock: &Instant::now,
+    pause: &real_pause,
+    request_budget: BATCH_ITEMS_BUDGET,
+};
 
 /// The state of one dispatcher's batched run.
 struct Run<'r, 's> {
@@ -136,46 +230,56 @@ struct Run<'r, 's> {
     worker: &'r WorkerSettings,
     fallback_to_local: bool,
     health: &'r mut LaneHealth,
-    client: Option<BatchClient>,
-    flights: VecDeque<Flight>,
-    watch: Option<BatchWatch>,
-    /// When the user's Cancel was passed on to the worker.
-    cancel_sent: Option<Instant>,
+    /// Whom to tell about the first connection; taken once.
+    met: Option<&'r MetServer<'r>>,
+    /// How the server is reached, and the clock.
+    io: RemoteIo<'r>,
+    /// The batch connection and what lives with it; `None` before the first request and after
+    /// a loss.
+    connection: Option<Connection>,
     /// A worker answered `UNSUPPORTED_REQUEST`: finish what is in flight, then go single.
     unsupported: bool,
-    /// The connection's outstanding-item ledger (inactive until the first connect).
-    credits: Credits,
     /// The look-ahead: claimed, resolved and size-checked pictures waiting for credits. Empty
     /// until the first connect; handed back whenever the run ends.
     ready: Vec<Sendable>,
+    /// Pictures the batch request cannot carry under `RemoteOnly` (no local lane to take them): they
+    /// go to the single-picture remote path once no flight is outstanding, never counted failed
+    /// unsent.
+    singles: VecDeque<PreviewItem>,
+    /// The number of failures the status line speaks of while the sending rests.
+    rest_shown: Option<u32>,
 }
 
 /// Runs the batched mode for one dispatcher until the queue is drained, the batch is
 /// cancelled or the worker turns out not to take batches.
-pub(super) fn run_batch_loop(
-    shared: &LaneShared<'_>,
-    ui_weak: &Weak<MainWindow>,
-    worker: &WorkerSettings,
-    fallback_to_local: bool,
-    health: &mut LaneHealth,
+pub(super) fn run_batch_loop<'r>(
+    shared: &'r LaneShared<'_>,
+    ui_weak: &'r Weak<MainWindow>,
+    side: RemoteSide<'r>,
+    health: &'r mut LaneHealth,
+    met: Option<&'r MetServer<'r>>,
+    io: RemoteIo<'r>,
 ) -> BatchExit {
     let mut run = Run {
         shared,
         ui_weak,
-        worker,
-        fallback_to_local,
+        worker: side.worker,
+        fallback_to_local: side.fallback_to_local,
         health,
-        client: None,
-        flights: VecDeque::new(),
-        watch: None,
-        cancel_sent: None,
+        met,
+        io,
+        connection: None,
         unsupported: false,
-        credits: Credits::default(),
         ready: Vec::new(),
+        singles: VecDeque::new(),
+        rest_shown: None,
     };
     let exit = run.run();
-    run.settle_ready(exit);
+    run.settle_unsent();
     exit
+    // `run` is dropped here -- or by an unwind anywhere above -- and its `Drop` hands back every
+    // picture still unsettled, so no exit path leaves a flight, the look-ahead or a refused picture
+    // unaccounted for.
 }
 
 impl Run<'_, '_> {
@@ -188,28 +292,57 @@ impl Run<'_, '_> {
         );
     }
 
+    /// The run's clock.
+    fn now(&self) -> Instant {
+        self.io.now()
+    }
+
     fn cancelled(&self) -> bool {
         self.shared.cancel.load(Ordering::Relaxed)
     }
 
+    fn nothing_in_the_air(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_none_or(|connection| connection.flights.is_empty())
+    }
+
+    /// How long the back-off still asks to leave the remote alone; `None` when a request may go
+    /// out.
+    fn rest(&self) -> Option<Duration> {
+        self.health.backoff.wait_needed(self.now())
+    }
+
+    /// Without a local lane, whether the run still holds pictures nobody else will draw.
+    fn holds_work(&self) -> bool {
+        !(self.fallback_to_local || self.singles.is_empty() && self.ready.is_empty())
+    }
+
     fn run(&mut self) -> BatchExit {
         loop {
-            if self.flights.is_empty() {
+            if self.nothing_in_the_air() {
                 if self.unsupported {
                     return BatchExit::UseSingle;
                 }
-                if self.fallback_to_local {
-                    wait_out_failures(self.shared, self.ui_weak, &self.health.backoff);
-                }
-                if self.cancelled() {
+                wait_out_failures(
+                    self.shared,
+                    self.ui_weak,
+                    &self.health.backoff,
+                    &self.io,
+                    self.holds_work(),
+                );
+                if is_over(self.shared) {
                     return BatchExit::Finished;
                 }
+                self.serve_singles();
             }
             if let Some(exit) = self.top_up() {
                 return exit;
             }
-            if self.flights.is_empty() {
-                if self.cancelled() || self.shared.queue.shared_is_empty() {
+            if self.nothing_in_the_air() {
+                if is_over(self.shared)
+                    || (self.shared.queue.shared_is_empty() && !self.holds_work())
+                {
                     return BatchExit::Finished;
                 }
                 continue;
@@ -217,22 +350,24 @@ impl Run<'_, '_> {
             self.pass_on_cancel();
             self.poll_once();
             self.check_deadlines();
+            // After the poll and the deadlines: the look-ahead grows one design per pass, so
+            // replies and deadlines are never held up by a whole request's worth of resolving.
+            self.lookahead_step();
         }
     }
 
     /// Claims and sends requests while the worker has credits for them. `Some(exit)` ends the
     /// run.
     ///
-    /// Until the first connect the ledger is inactive, so the opening request is claimed at the
-    /// batch size (and trimmed to the credits once the handshake grants them); after that the
-    /// worker is topped up by items.
+    /// Without a connection the next request is claimed at the batch size (and trimmed to the
+    /// credits once the handshake grants them); with one the worker is topped up by items.
     fn top_up(&mut self) -> Option<BatchExit> {
-        if !self.credits.active()
+        if self.connection.is_none()
             && let Some(exit) = self.open()
         {
             return Some(exit);
         }
-        if self.credits.active() {
+        if self.connection.is_some() {
             self.top_up_credits()
         } else {
             None
@@ -242,7 +377,11 @@ impl Run<'_, '_> {
     /// The opening request of the run: claims one request of the batch size and sends it,
     /// which connects and learns the worker's credits.
     fn open(&mut self) -> Option<BatchExit> {
-        if self.cancelled() || self.unsupported || !self.flights.is_empty() {
+        if is_over(self.shared)
+            || self.unsupported
+            || self.rest().is_some()
+            || !self.nothing_in_the_air()
+        {
             return None;
         }
         let claimed = self.claim_request(self.shared.remote_batch_size.max(1));
@@ -250,7 +389,7 @@ impl Run<'_, '_> {
             return None;
         }
         match self.launch(claimed) {
-            Launch::Sent(flight) => self.push_flight(flight),
+            Launch::Sent(flight) => self.record(flight),
             Launch::NothingSent | Launch::Failed => {}
             Launch::UseSingle => return Some(BatchExit::UseSingle),
         }
@@ -260,35 +399,43 @@ impl Run<'_, '_> {
     /// The credit rule: sends a request whenever the free credits reach one, then rebuilds
     /// the look-ahead so the next refill is just a send.
     fn top_up_credits(&mut self) -> Option<BatchExit> {
-        while !self.cancelled() && !self.unsupported {
-            let Some(want) = self.credits.want(self.shared.remote_batch_size) else {
+        while !is_over(self.shared) && !self.unsupported {
+            if let Some(delay) = self.rest() {
+                let failures = self.health.backoff.consecutive_failures();
+                if self.rest_shown != Some(failures) {
+                    show_rest(self.shared, self.ui_weak, failures, delay);
+                    self.rest_shown = Some(failures);
+                }
+                break;
+            }
+            self.rest_shown = None;
+            let batch_size = self.shared.remote_batch_size;
+            let Some(want) = self
+                .connection
+                .as_ref()
+                .and_then(|connection| connection.credits.want(batch_size))
+            else {
                 break;
             };
             let Some(sendable) = self.take_request(want) else {
                 break;
             };
             match self.launch_sendable(sendable) {
-                Launch::Sent(flight) => {
-                    self.push_flight(flight);
-                    self.refill_lookahead();
-                }
+                Launch::Sent(flight) => self.record(flight),
                 Launch::NothingSent => {}
                 Launch::UseSingle => return Some(BatchExit::UseSingle),
                 Launch::Failed => break,
             }
         }
-        self.refill_lookahead();
         None
     }
 
-    /// Records a sent flight: starts the watch when it is the only one and counts its items
-    /// against the credits.
-    fn push_flight(&mut self, flight: Flight) {
-        if self.flights.is_empty() {
-            self.watch = Some(BatchWatch::new(Instant::now(), flight.items.len()));
+    /// Records a sent flight on the connection that carried it.
+    fn record(&mut self, flight: Flight) {
+        let now = self.now();
+        if let Some(connection) = self.connection.as_mut() {
+            connection.push(flight, now);
         }
-        self.credits.sent(flight.items.len());
-        self.flights.push_back(flight);
     }
 
     /// Claims up to `max` pictures from the shared pool, both views of a design together.
@@ -298,86 +445,6 @@ impl Run<'_, '_> {
             .claim_shared_batch(max, |a: &PreviewItem, b: &PreviewItem| {
                 a.entry_id == b.entry_id
             })
-    }
-
-    /// The next request of about `want` pictures: the look-ahead's leading designs when it
-    /// holds any, otherwise a fresh claim, resolved and size-checked. `None` when nothing is
-    /// left to claim; `Some` of an empty list when every claimed picture was disposed of.
-    fn take_request(&mut self, want: usize) -> Option<Vec<Sendable>> {
-        if self.ready.is_empty() {
-            let claimed = self.claim_request(want);
-            if claimed.is_empty() {
-                return None;
-            }
-            let mut sendable = self.build_sendable(claimed);
-            self.trim_to_request_cap(&mut sendable);
-            return Some(sendable);
-        }
-        let designs: Vec<i64> = self.ready.iter().map(|s| s.0.entry_id).collect();
-        let keep = whole_designs_within(&designs, want);
-        let rest = self.ready.split_off(keep);
-        Some(std::mem::replace(&mut self.ready, rest))
-    }
-
-    /// Builds the look-ahead request (resolve, wire items, size check) on this thread, right
-    /// after a send. Only on a credits connection, only while the pool holds more than twice
-    /// the credits, and never while a cancel is pending.
-    fn refill_lookahead(&mut self) {
-        if !self.credits.active()
-            || !self.ready.is_empty()
-            || self.cancelled()
-            || self.unsupported
-            || !lookahead_allowed(self.shared.queue.shared_len(), self.credits.total())
-        {
-            return;
-        }
-        let claimed = self.claim_request(self.credits.request_cap(self.shared.remote_batch_size));
-        if claimed.is_empty() {
-            return;
-        }
-        let mut sendable = self.build_sendable(claimed);
-        self.trim_to_request_cap(&mut sendable);
-        self.ready = sendable;
-    }
-
-    /// Puts the look-ahead back at the front of the shared pool (the connection is lost or the
-    /// worker takes no batches: someone else may take them).
-    fn return_ready_to_queue(&mut self) {
-        if self.ready.is_empty() {
-            return;
-        }
-        let items: Vec<PreviewItem> = std::mem::take(&mut self.ready)
-            .into_iter()
-            .map(|(item, ..)| item)
-            .collect();
-        self.shared.queue.return_to_shared_front(items);
-    }
-
-    /// Settles the look-ahead when the run ends: back to the pool for a worker that takes no
-    /// batches (the single loop serves it), otherwise handed back like any unsent picture.
-    fn settle_ready(&mut self, exit: BatchExit) {
-        if exit == BatchExit::UseSingle {
-            self.return_ready_to_queue();
-            return;
-        }
-        for (item, ..) in std::mem::take(&mut self.ready) {
-            dispose_unrendered(self.shared, self.ui_weak, item, self.fallback_to_local);
-        }
-    }
-
-    /// Keeps a credits request within the free credits, whole designs only; the rest goes
-    /// back to the front of the pool for the next request.
-    fn trim_to_credits(&self, sendable: &mut Vec<Sendable>) {
-        let designs: Vec<i64> = sendable.iter().map(|s| s.0.entry_id).collect();
-        let keep = whole_designs_within(&designs, self.credits.room().min(MAX_BATCH_ITEMS));
-        if keep < sendable.len() {
-            let trimmed: Vec<PreviewItem> = sendable
-                .split_off(keep)
-                .into_iter()
-                .map(|(item, ..)| item)
-                .collect();
-            self.shared.queue.return_to_shared_front(trimmed);
-        }
     }
 
     /// Resolves the claim's designs, builds and sends the request.
@@ -396,50 +463,40 @@ impl Run<'_, '_> {
             return Launch::NothingSent;
         }
 
-        if self.client.is_none() {
-            match BatchClient::connect(self.worker) {
-                Ok(client) if client.takes_batches() && client.batch_credits() > 0 => {
-                    self.credits = Credits::new(client.batch_credits());
-                    self.client = Some(client);
-                }
-                Ok(_) => {
-                    info!("preview batch: the remote takes no batches; sending pictures singly");
-                    let items: Vec<PreviewItem> = sendable.into_iter().map(|(i, ..)| i).collect();
-                    self.shared.queue.return_to_shared_front(items);
-                    return Launch::UseSingle;
-                }
+        if self.connection.is_none() {
+            let client = match (self.io.connect)(self.worker, self.shared.cancel) {
+                Ok(client) => client,
                 Err(e) => {
+                    self.health.failed_dials = self.health.failed_dials.saturating_add(1);
                     return self.fail_launch(sendable, &RemoteShortfall::Failed(e.to_string()));
                 }
+            };
+            self.health.failed_dials = 0;
+            if !client.takes_batches() {
+                info!("preview batch: the remote takes no batches; sending pictures singly");
+                let items: Vec<PreviewItem> = sendable.into_iter().map(|(i, ..)| i).collect();
+                self.shared.queue.return_to_shared_front(items);
+                // Told after the claim is back, so the dispatchers this starts find it.
+                if let Some(met) = self.met.take() {
+                    met(client.streams_batches());
+                }
+                return Launch::UseSingle;
             }
+            self.connection = Some(Connection::new(client));
         }
 
-        // A zoned picture goes only to a worker that advertised the zoning
-        // capability (otherwise it would render as its base zone). The others are handed back
-        // like any picture the remote cannot take -- to the local pile under `Both`, counted
-        // failed under `RemoteOnly` -- without touching the failure backoff: nothing is wrong
-        // with the connection.
-        let mut sendable = match self.client.as_ref() {
-            Some(client) if !client.takes_zoning() => {
-                let (zoned, plain): (Vec<_>, Vec<_>) =
-                    sendable.into_iter().partition(|(_, batch_item, ..)| {
-                        !batch_item.scene.engine.is_ray()
-                            && batch_item.scene.material.zoning.is_some()
-                    });
-                for (item, ..) in zoned {
-                    warn!(
-                        entry_id = item.entry_id,
-                        "preview batch: worker has no zoning support; this picture is not sent"
-                    );
-                    dispose_unrendered(self.shared, self.ui_weak, item, self.fallback_to_local);
-                }
-                plain
-            }
-            _ => sendable,
-        };
+        // A zoned picture goes only to a worker that advertised the zoning capability.
+        let mut sendable = self.without_unsupported_zoned(sendable);
         // The request never exceeds the free credits (the opening request was claimed before
         // they were known).
         self.trim_to_credits(&mut sendable);
+        // Told once, after the excess of the opening claim is back in the pool, so the
+        // dispatchers this starts find it.
+        if let Some(connection) = &self.connection
+            && let Some(met) = self.met.take()
+        {
+            met(connection.link.streams_batches());
+        }
         if sendable.is_empty() {
             return Launch::NothingSent;
         }
@@ -447,87 +504,16 @@ impl Run<'_, '_> {
         self.send_request(sendable)
     }
 
-    /// Resolves each claimed design once and builds the batch items for the pictures that can
-    /// be sent; the others are disposed of on the spot.
-    fn build_sendable(
-        &self,
-        claimed: Vec<PreviewItem>,
-    ) -> Vec<(PreviewItem, BatchItem, RecordRevision, String)> {
-        let ctx = self.shared.ctx;
-        // One resolve per design, however many of its views were claimed.
-        let mut resolved: HashMap<i64, Option<ResolvedDesign>> = HashMap::new();
-        for item in &claimed {
-            resolved
-                .entry(item.entry_id)
-                .or_insert_with(|| resolve_design(ctx, item.entry_id));
-        }
-
-        let mut sendable: Vec<(PreviewItem, BatchItem, RecordRevision, String)> = Vec::new();
-        for item in claimed {
-            let Some(Some(design)) = resolved.get(&item.entry_id) else {
-                // No geometry or material: says nothing about the remote.
-                dispose_unrendered(self.shared, self.ui_weak, item, self.fallback_to_local);
-                continue;
-            };
-            let job = PreviewJob {
-                engine: ctx.engine,
-                planes: &design.planes,
-                tools: &design.tools,
-                frosted: &design.frosted,
-                effects: &design.effects,
-                material: &design.material,
-                size: ctx.preview_size,
-                spp: ctx.preview_spp,
-                max_bounces: PREVIEW_MAX_BOUNCES,
-            };
-            // `item_id` is the picture's index in the request, assigned below.
-            match preview_render::remote_batch_item(0, &job, item.view) {
-                Ok(batch_item) => {
-                    sendable.push((item, batch_item, design.revision, design.title.clone()));
-                }
-                Err(shortfall) => {
-                    warn!(entry_id = item.entry_id, %shortfall, "preview batch: not sent");
-                    dispose_unrendered(self.shared, self.ui_weak, item, self.fallback_to_local);
-                }
-            }
-        }
-        sendable
-    }
-
-    /// Keeps the request under the worker's control-frame cap; the rest goes back to the
-    /// front of the queue for the next request.
-    fn trim_to_request_cap(
-        &self,
-        sendable: &mut Vec<(PreviewItem, BatchItem, RecordRevision, String)>,
-    ) {
-        let sizes: Vec<usize> = sendable
-            .iter()
-            .map(|(_, batch_item, _, _)| postcard::to_allocvec(batch_item).map_or(0, |v| v.len()))
-            .collect();
-        let keep = items_fitting(&sizes, MAX_BATCH_REQUEST_BYTES);
-        if keep < sendable.len() {
-            let trimmed: Vec<PreviewItem> = sendable
-                .split_off(keep)
-                .into_iter()
-                .map(|(item, ..)| item)
-                .collect();
-            self.shared.queue.return_to_shared_front(trimmed);
-        }
-    }
-
     /// Builds the request from the pictures that remain, sends it and records the flight.
-    fn send_request(
-        &mut self,
-        sendable: Vec<(PreviewItem, BatchItem, RecordRevision, String)>,
-    ) -> Launch {
+    fn send_request(&mut self, sendable: Vec<Sendable>) -> Launch {
         let titles: Vec<String> = sendable
             .iter()
-            .map(|(_, _, _, title)| title.clone())
+            .map(|(_, _, _, title, _)| title.clone())
             .collect();
         let mut flight_items = Vec::with_capacity(sendable.len());
         let mut batch_items = Vec::with_capacity(sendable.len());
         let mut handed_back = Vec::new();
-        for (index, (item, mut batch_item, revision, _)) in sendable.into_iter().enumerate() {
+        for (index, (item, mut batch_item, revision, ..)) in sendable.into_iter().enumerate() {
             let item_id =
                 u32::try_from(index).expect("a batch holds far fewer than u32::MAX items");
             batch_item.item_id = item_id;
@@ -540,10 +526,10 @@ impl Run<'_, '_> {
                 answered: false,
             });
         }
-        let Some(client) = self.client.as_mut() else {
-            unreachable!("connected above")
-        };
-        let sent = client.send(batch_items);
+        let sent = self.connection.as_mut().map_or_else(
+            || Err(RemoteError::Io(std::io::ErrorKind::NotConnected.into())),
+            |connection| connection.link.send(batch_items),
+        );
         match sent {
             Ok(batch_id) => {
                 info!(
@@ -560,121 +546,118 @@ impl Run<'_, '_> {
                     items: flight_items,
                 })
             }
-            Err(e) => {
-                self.client = None;
-                let shortfall = RemoteShortfall::Failed(e.to_string());
-                note_failure(
-                    self.shared,
-                    self.health,
-                    self.ui_weak,
-                    handed_back[0],
-                    &shortfall,
-                    self.fallback_to_local,
-                );
+            Err(error) if error.connection_is_intact() => {
+                warn!(%error, pictures = handed_back.len(), "preview batch: the request was not sent");
                 for item in handed_back {
-                    dispose_unrendered(self.shared, self.ui_weak, item, self.fallback_to_local);
+                    self.refuse_for_batch(item);
                 }
+                Launch::NothingSent
+            }
+            Err(error) => {
+                self.end_connection(handed_back, &RemoteShortfall::Failed(error.to_string()));
                 Launch::Failed
             }
         }
     }
 
-    /// A connection that could not be made: notes it once and hands the claim back.
-    fn fail_launch(
-        &mut self,
-        sendable: Vec<(PreviewItem, BatchItem, RecordRevision, String)>,
-        shortfall: &RemoteShortfall,
-    ) -> Launch {
-        self.client = None;
-        if let Some((first, ..)) = sendable.first() {
+    /// A connection that could not be made: notes it once and hands the claim back, without a
+    /// local lane to the shared pool as it was (nothing was sent).
+    fn fail_launch(&mut self, sendable: Vec<Sendable>, shortfall: &RemoteShortfall) -> Launch {
+        let items: Vec<PreviewItem> = sendable.into_iter().map(|(item, ..)| item).collect();
+        if !items.is_empty() {
+            let now = self.now();
             note_failure(
                 self.shared,
                 self.health,
                 self.ui_weak,
-                *first,
+                &items,
                 shortfall,
                 self.fallback_to_local,
+                now,
             );
         }
-        for (item, ..) in sendable {
-            dispose_unrendered(self.shared, self.ui_weak, item, self.fallback_to_local);
+        if self.fallback_to_local {
+            for item in items {
+                dispose_unrendered(self.shared, self.ui_weak, item, self.fallback_to_local);
+            }
+        } else {
+            self.shared.queue.return_to_shared_front(items);
         }
         Launch::Failed
     }
 
     /// Forwards the user's Cancel to the worker once.
     fn pass_on_cancel(&mut self) {
-        if self.cancel_sent.is_some() || !self.cancelled() {
+        if !self.cancelled() {
             return;
         }
-        self.cancel_sent = Some(Instant::now());
-        self.cancel_all_flights();
-    }
-
-    fn cancel_all_flights(&mut self) {
-        let ids: Vec<u32> = self.flights.iter().map(|f| f.batch_id).collect();
-        if let Some(client) = self.client.as_mut() {
-            for id in ids {
-                let _ = client.cancel(id);
-            }
+        let now = self.now();
+        if let Some(connection) = self.connection.as_mut() {
+            connection.pass_on_cancel(now);
         }
     }
 
     /// Reads at most one reply and applies it.
     fn poll_once(&mut self) {
-        let Some(client) = self.client.as_mut() else {
-            // No connection but flights outstanding cannot happen; clear defensively.
-            self.fail_all(&RemoteShortfall::Failed(
-                "the connection was lost".to_owned(),
-            ));
-            return;
-        };
-        match client.poll(POLL) {
+        let polled = self
+            .connection
+            .as_mut()
+            .map_or(Ok(None), |connection| connection.link.poll(POLL));
+        match polled {
             Ok(Some(event)) => self.apply(event),
             Ok(None) => {}
             Err(e) => {
-                self.fail_all(&RemoteShortfall::Failed(e.to_string()));
+                self.end_connection(Vec::new(), &RemoteShortfall::Failed(e.to_string()));
             }
         }
     }
 
+    /// The watch of the oldest flight, while there is one.
+    fn watch_mut(&mut self) -> Option<&mut BatchWatch> {
+        self.connection.as_mut()?.watch.as_mut()
+    }
+
     fn apply(&mut self, event: BatchEvent) {
-        let now = Instant::now();
+        let now = self.now();
         match event {
             BatchEvent::ItemProgress { .. } => {
-                if let Some(watch) = self.watch.as_mut() {
+                if let Some(watch) = self.watch_mut() {
                     watch.item_event(now);
                 }
             }
             // The worker is building its shader cache: alive, so the stall clock restarts and
             // the time does not count toward the batch's wall allowance.
             BatchEvent::Preparing => {
-                if let Some(watch) = self.watch.as_mut() {
+                if let Some(watch) = self.watch_mut() {
                     watch.preparing(now);
                 }
             }
-            BatchEvent::Heartbeat { samples_done } => {
-                if let Some(watch) = self.watch.as_mut() {
-                    watch.heartbeat(samples_done, now);
+            BatchEvent::Heartbeat {
+                samples_done,
+                rows_done,
+            } => {
+                if let Some(watch) = self.watch_mut() {
+                    watch.heartbeat(samples_done, rows_done, now);
                 }
             }
             BatchEvent::ItemDone {
                 batch_id,
                 item_id,
                 png,
+                lost_light,
                 ..
             } => {
-                if let Some(watch) = self.watch.as_mut() {
+                if let Some(watch) = self.watch_mut() {
                     watch.item_event(now);
                 }
-                self.settle_picture(batch_id, item_id, Ok(png));
+                self.settle_picture(batch_id, item_id, Ok((png, lost_light)));
             }
             BatchEvent::ItemFailed {
                 batch_id,
                 item_id,
                 reason,
             } => {
-                if let Some(watch) = self.watch.as_mut() {
+                if let Some(watch) = self.watch_mut() {
                     watch.item_event(now);
                 }
                 self.settle_picture(batch_id, item_id, Err(reason));
@@ -683,8 +666,10 @@ impl Run<'_, '_> {
                 batch_id,
                 cancelled,
             } => {
-                let shortfall = if self.cancelled() || cancelled {
+                let shortfall = if self.cancelled() {
                     RemoteShortfall::Cancelled
+                } else if cancelled {
+                    RemoteShortfall::Failed("the remote ended the batch by itself".to_owned())
                 } else {
                     RemoteShortfall::Failed("the batch ended with pictures unanswered".to_owned())
                 };
@@ -692,49 +677,55 @@ impl Run<'_, '_> {
             }
             BatchEvent::Refused {
                 batch_id: Some(batch_id),
-                code,
+                code: error_codes::UNSUPPORTED_REQUEST,
                 message,
-            } => {
-                let shortfall = if code == error_codes::UNSUPPORTED_REQUEST {
-                    self.unsupported = true;
-                    RemoteShortfall::Unsupported(message)
-                } else {
-                    RemoteShortfall::Failed(message)
-                };
-                self.finish_flight(batch_id, &shortfall);
-            }
+            } => self.retire_refused_batch(batch_id, &message),
+            BatchEvent::Refused {
+                batch_id: Some(batch_id),
+                message,
+                ..
+            } => self.finish_flight(batch_id, &RemoteShortfall::Failed(message)),
             BatchEvent::Refused {
                 batch_id: None,
                 message,
                 ..
-            } => self.fail_all(&RemoteShortfall::Failed(message)),
+            } => self.end_connection(Vec::new(), &RemoteShortfall::Failed(message)),
         }
     }
 
     /// Settles one picture: saves its PNG, or hands a failed one back.
-    fn settle_picture(&mut self, batch_id: u32, item_id: u32, outcome: Result<Vec<u8>, String>) {
-        let Some(flight) = self.flights.iter_mut().find(|f| f.batch_id == batch_id) else {
+    fn settle_picture(
+        &mut self,
+        batch_id: u32,
+        item_id: u32,
+        outcome: Result<(Vec<u8>, bool), String>,
+    ) {
+        let Some(connection) = self.connection.as_mut() else {
             return;
         };
-        let Some(picture) = flight
-            .items
-            .iter_mut()
-            .find(|i| i.item_id == item_id && !i.answered)
-        else {
+        let Some(picture) = connection.unanswered(batch_id, item_id) else {
             return;
         };
         picture.answered = true;
         let (item, revision) = (picture.item, picture.revision);
         // The answered item's credit is free again; the run loop tops up on its next pass,
         // before it polls for anything else.
-        self.credits.returned(1);
+        connection.credits.returned(1);
         update_remote(
             self.shared.progress,
             crate::gui::batch::remote_dispatch::RemoteStatus::item_ended,
         );
+        let outcome = outcome.and_then(|(png, lost_light)| {
+            preview_render::checked_preview_png(png, self.shared.ctx.preview_size)
+                .map(|png| (png, lost_light))
+                .map_err(|why| format!("the remote sent a picture that cannot be used: {why}"))
+        });
         match outcome {
-            Ok(png) => {
+            Ok((png, lost_light)) => {
                 note_success(self.health);
+                if lost_light {
+                    self.shared.tally.count_lost_picture();
+                }
                 finish_item_at_revision(
                     self.shared,
                     self.ui_weak,
@@ -757,125 +748,14 @@ impl Run<'_, '_> {
         self.push();
     }
 
-    /// Ends `batch_id`: whatever it left unanswered is handed back under `shortfall`.
-    fn finish_flight(&mut self, batch_id: u32, shortfall: &RemoteShortfall) {
-        let Some(position) = self.flights.iter().position(|f| f.batch_id == batch_id) else {
-            return;
-        };
-        let Some(mut flight) = self.flights.remove(position) else {
-            return;
-        };
-        // A batch that ends (done, cancelled or refused) returns the credits of the items it
-        // never answered.
-        self.credits
-            .returned(flight.items.iter().filter(|i| !i.answered).count());
-        self.hand_back_unanswered(&mut flight, shortfall);
-        let now = Instant::now();
-        if position == 0
-            && let (Some(watch), Some(front)) = (self.watch.as_mut(), self.flights.front())
-        {
-            watch.next_front(now, front.items.len());
-        }
-        if self.flights.is_empty() {
-            self.watch = None;
-            self.cancel_sent = None;
-        }
-    }
+}
 
-    /// Hands every unanswered picture of `flight` back, noting one failure for the batch
-    /// unless it was a cancel.
-    fn hand_back_unanswered(&mut self, flight: &mut Flight, shortfall: &RemoteShortfall) {
-        let pending: Vec<PreviewItem> = flight
-            .items
-            .iter_mut()
-            .filter(|i| !i.answered)
-            .map(|i| {
-                i.answered = true;
-                i.item
-            })
-            .collect();
-        let Some(&first) = pending.first() else {
-            return;
-        };
-        note_failure(
-            self.shared,
-            self.health,
-            self.ui_weak,
-            first,
-            shortfall,
-            self.fallback_to_local,
-        );
-        for _ in &pending {
-            update_remote(
-                self.shared.progress,
-                crate::gui::batch::remote_dispatch::RemoteStatus::item_ended,
-            );
-        }
-        for item in pending {
-            dispose_unrendered(self.shared, self.ui_weak, item, self.fallback_to_local);
-        }
-        self.push();
-    }
-
-    /// The connection is gone or untrustworthy: every outstanding picture is handed back
-    /// and the connection dropped.
-    fn fail_all(&mut self, shortfall: &RemoteShortfall) {
-        let mut flights = std::mem::take(&mut self.flights);
-        for flight in &mut flights {
-            self.hand_back_unanswered(flight, shortfall);
-        }
-        self.client = None;
-        self.watch = None;
-        self.cancel_sent = None;
-        // A new connection starts with nothing outstanding; the look-ahead goes back to the
-        // pool so a sit-out never holds it hostage.
-        self.credits.reset_outstanding();
-        self.return_ready_to_queue();
-    }
-
-    /// Applies the stall, wall-clock and cancel-acknowledgement deadlines.
-    fn check_deadlines(&mut self) {
-        let now = Instant::now();
-        if let Some(sent) = self.cancel_sent
-            && now.saturating_duration_since(sent) > PREVIEW_CANCEL_ACK_WAIT
-        {
-            warn!("preview batch: the remote did not acknowledge the cancel; dropping it");
-            self.fail_all(&RemoteShortfall::Cancelled);
-            return;
-        }
-        let verdict = self.watch.as_ref().and_then(|watch| watch.verdict(now));
-        if let Some(shortfall) = verdict {
-            warn!(%shortfall, "preview batch: the remote missed a deadline; cancelling");
-            self.cancel_all_flights();
-            self.drain_after_cancel();
-            self.fail_all(&shortfall);
-        }
-    }
-
-    /// After a Cancel: waits up to [`PREVIEW_CANCEL_ACK_WAIT`] for the worker to end its
-    /// batches, discarding what arrives -- the caller already knows why it gave up.
-    fn drain_after_cancel(&mut self) {
-        let deadline = Instant::now() + PREVIEW_CANCEL_ACK_WAIT;
-        while Instant::now() < deadline {
-            let Some(client) = self.client.as_mut() else {
-                return;
-            };
-            if client.outstanding() == 0 {
-                return;
-            }
-            if client.poll(POLL).is_err() {
-                return;
-            }
-        }
+/// The cleanup guard of a run: however the run ends -- an exit, or an unwind from a panic in a
+/// resolve, a save or a send -- the pictures it still holds are handed back, so the batch's
+/// accounting never waits for a picture nobody owns any more.
+impl Drop for Run<'_, '_> {
+    fn drop(&mut self) {
+        self.release_all();
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_exit_kinds_are_distinct() {
-        assert_ne!(BatchExit::Finished, BatchExit::UseSingle);
-    }
-}

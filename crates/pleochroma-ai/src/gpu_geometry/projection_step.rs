@@ -1,41 +1,41 @@
-//! Adapted from cut-core optimize/projection_step.rs: bounded QR correction, CPU reference.
+//! Adapted from cut-core `optimize/projection_step.rs`: bounded QR correction, CPU reference.
 //!
 //! Redundant contacts and production-plane rounding make a finite-difference
 //! Jacobian inconsistent away from the solution. Solve its least-squares problem
 //! instead of rejecting such a linearization as an impossible authored design.
 
-/// Damped QR in physical trust-region units, without forming J^T J.
-///
-/// Derivatives are never normalized by their own magnitude: doing so amplifies rounding-only
-/// directions. Final geometry validation remains the caller's responsibility.
-pub(super) fn correction(
+const DAMPING: f64 = 1e-8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CorrectionFailure {
+    InvalidInput,
+    Stationary,
+    Nonconvergent,
+    IterationLimit,
+}
+
+/// Damped QR in trust-region units, using the augmented residual of the
+/// accumulated correction. Each column has its own orthogonal damping row.
+fn solve_free(
     columns: &[Vec<f64>],
     residual: &[f64],
-    parameter_scales: &[f64],
+    scales: &[f64],
+    displacement: &[f64],
+    free: &[usize],
 ) -> Option<Vec<f64>> {
-    const DAMPING: f64 = 1e-8;
-    let n = columns.len();
+    let n = free.len();
     let m = residual.len();
-    if n == 0 || parameter_scales.len() != n || residual.iter().any(|r| !r.is_finite()) {
-        return None;
-    }
+    let damping = DAMPING.sqrt();
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(n);
     let mut triangular = vec![vec![0.0; n]; n];
     let mut rhs = Vec::with_capacity(n);
-    for (j, column) in columns.iter().enumerate() {
-        if column.len() != m || column.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        let scale = parameter_scales[j];
-        if !scale.is_finite() || scale <= 0.0 {
-            return None;
-        }
+    for (j, &index) in free.iter().enumerate() {
+        let scale = scales[index];
         let mut q = vec![0.0; m + n];
-        for (dst, value) in q.iter_mut().zip(column) {
+        for (dst, value) in q.iter_mut().zip(&columns[index]) {
             *dst = value * scale;
         }
-        q[m + j] = DAMPING.sqrt();
-        // Reorthogonalization avoids losing small independent directions.
+        q[m + j] = damping;
         for _ in 0..2 {
             for (i, previous) in basis.iter().enumerate() {
                 let dot: f64 = q.iter().zip(previous).map(|(a, b)| a * b).sum();
@@ -45,7 +45,7 @@ pub(super) fn correction(
                 }
             }
         }
-        let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let norm = q.iter().fold(0.0_f64, |norm, &value| norm.hypot(value));
         if !norm.is_finite() || norm <= 0.0 {
             return None;
         }
@@ -53,7 +53,12 @@ pub(super) fn correction(
         for value in &mut q {
             *value /= norm;
         }
-        rhs.push(-q.iter().zip(residual).map(|(a, b)| a * b).sum::<f64>());
+        let damping_dot: f64 = q[m..]
+            .iter()
+            .zip(free)
+            .map(|(value, &i)| value * damping * (displacement[i] / scales[i]))
+            .sum();
+        rhs.push(-q.iter().zip(residual).map(|(a, b)| a * b).sum::<f64>() - damping_dot);
         basis.push(q);
     }
     let mut step = vec![0.0; n];
@@ -61,70 +66,174 @@ pub(super) fn correction(
         let later: f64 = ((i + 1)..n).map(|j| triangular[i][j] * step[j]).sum();
         step[i] = (rhs[i] - later) / triangular[i][i];
     }
-    for (value, scale) in step.iter_mut().zip(parameter_scales) {
-        *value *= scale;
+    for (value, &index) in step.iter_mut().zip(free) {
+        *value *= scales[index];
     }
     step.iter().all(|v| v.is_finite()).then_some(step)
 }
 
-/// Shorten the whole direction to the intersection of the original trust box and
-/// actual authored bounds. Keep every coupled angle/depth ratio intact.
-pub(super) fn bound_correction(
-    step: &mut [f64],
+#[cfg(test)]
+fn correction(columns: &[Vec<f64>], residual: &[f64], limits: &[f64]) -> Option<Vec<f64>> {
+    if columns.len() != limits.len()
+        || limits
+            .iter()
+            .any(|&limit| !limit.is_finite() || limit <= 0.0)
+        || columns.iter().any(|column| {
+            column.len() != residual.len() || column.iter().any(|value| !value.is_finite())
+        })
+        || residual.iter().any(|value| !value.is_finite())
+    {
+        return None;
+    }
+    let free: Vec<_> = (0..columns.len()).collect();
+    solve_free(columns, residual, limits, &vec![0.0; columns.len()], &free)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Free,
+    Lower,
+    Upper,
+    Fixed,
+}
+
+fn feasible_box(
     current: &[f64],
     origin: &[f64],
     limits: &[f64],
     bounds: &[(f64, f64)],
-) -> Option<()> {
-    if [current.len(), origin.len(), limits.len(), bounds.len()]
-        .into_iter()
-        .any(|n| n != step.len())
-    {
-        return None;
-    }
-    let mut fraction = 1.0_f64;
-    for ((((delta, value), start), limit), &(lo, hi)) in
-        step.iter().zip(current).zip(origin).zip(limits).zip(bounds)
-    {
-        if !delta.is_finite()
-            || !value.is_finite()
-            || !start.is_finite()
-            || !limit.is_finite()
-            || *limit <= 0.0
-            || lo.is_nan()
-            || hi.is_nan()
-            || lo > hi
-            || *value < lo
-            || *value > hi
-        {
-            return None;
-        }
-        if *delta != 0.0 {
-            let room = if *delta > 0.0 {
-                (start + limit).min(hi) - value
-            } else {
-                value - (start - limit).max(lo)
-            };
-            fraction = fraction.min(room.max(0.0) / delta.abs());
-        }
-    }
-    if fraction <= 0.0 {
-        return None;
-    }
-    for value in step {
-        *value *= fraction;
-    }
-    Some(())
+) -> Option<Vec<(f64, f64)>> {
+    current
+        .iter()
+        .zip(origin)
+        .zip(limits)
+        .zip(bounds)
+        .map(|(((&value, &start), &limit), &(lo, hi))| {
+            let lower = (start - limit).max(lo);
+            let upper = (start + limit).min(hi);
+            (value.is_finite()
+                && start.is_finite()
+                && limit.is_finite()
+                && limit > 0.0
+                && !lo.is_nan()
+                && !hi.is_nan()
+                && lower.is_finite()
+                && upper.is_finite()
+                && lower <= value
+                && value <= upper
+                && (lower - value).is_finite()
+                && (upper - value).is_finite())
+            .then_some((lower, upper))
+        })
+        .collect()
 }
 
-/// Computes a damped-QR step in the subspace allowed by active bounds.
-///
-/// Zeroes Jacobian columns whose step components point outside an active boundary
-/// (room <= 1e-12), re-solves the coupled least-squares system on the remaining free
-/// variables, then scales the resulting feasible direction to the trust-region box.
-///
-/// Returns `Ok(step)` on success, `Err(false)` for an invalid correction, and
-/// `Err(true)` when no feasible direction remains.
+fn shifted_residual(columns: &[Vec<f64>], residual: &[f64], step: &[f64]) -> Vec<f64> {
+    let mut shifted = residual.to_vec();
+    for (column, &movement) in columns.iter().zip(step) {
+        for (row, &derivative) in shifted.iter_mut().zip(column) {
+            *row = derivative.mul_add(movement, *row);
+        }
+    }
+    shifted
+}
+
+/// Follow the coupled free direction to the first blocking bound. A subsequent
+/// solve can change that direction as more variables enter or leave the active set.
+fn advance(
+    values: &mut [f64],
+    activity: &mut [Activity],
+    bounds: &[(f64, f64)],
+    free: &[usize],
+    direction: &[f64],
+) -> bool {
+    let mut fraction = 1.0;
+    let mut blocker = None;
+    for (&index, &delta) in free.iter().zip(direction) {
+        let (lo, hi) = bounds[index];
+        let (endpoint, side) = if delta > 0.0 {
+            (hi, Activity::Upper)
+        } else if delta < 0.0 {
+            (lo, Activity::Lower)
+        } else {
+            continue;
+        };
+        let room = (endpoint - values[index]) / delta;
+        if room < fraction {
+            fraction = room;
+            blocker = Some((index, endpoint, side));
+        }
+    }
+    for (&index, &delta) in free.iter().zip(direction) {
+        let (lo, hi) = bounds[index];
+        let movement = fraction * delta;
+        values[index] = (values[index] + movement).clamp(lo, hi);
+    }
+    if let Some((index, endpoint, side)) = blocker {
+        values[index] = endpoint;
+        activity[index] = side;
+        return true;
+    }
+    false
+}
+
+fn release_index(
+    columns: &[Vec<f64>],
+    residual: &[f64],
+    shifted: &[f64],
+    displacement: &[f64],
+    scales: &[f64],
+    activity: &[Activity],
+) -> Result<Option<usize>, CorrectionFailure> {
+    // Use A^T(r + A z) + lambda z from the original scaled columns, including
+    // fixed contributions. Scale its roundoff tolerance by the dot-product
+    // magnitudes, also accounting for cancellation in the shifted residual.
+    let mut uncertainty: Vec<_> = residual.iter().map(|value| value.abs()).collect();
+    for (column, &delta) in columns.iter().zip(displacement) {
+        for (magnitude, &derivative) in uncertainty.iter_mut().zip(column) {
+            *magnitude += (derivative * delta).abs();
+        }
+    }
+    let mut best = None;
+    let mut best_violation = 0.0;
+    for (index, side) in activity.iter().enumerate() {
+        if *side == Activity::Fixed {
+            continue;
+        }
+        let damping = DAMPING * (displacement[index] / scales[index]);
+        let mut gradient = damping;
+        let mut magnitude = damping.abs();
+        for ((&derivative, &value), &error) in columns[index].iter().zip(shifted).zip(&uncertainty)
+        {
+            let scaled = derivative * scales[index];
+            gradient = scaled.mul_add(value, gradient);
+            magnitude = scaled.abs().mul_add(error, magnitude);
+        }
+        if !gradient.is_finite() || !magnitude.is_finite() {
+            return Err(CorrectionFailure::InvalidInput);
+        }
+        let tolerance = 64.0 * f64::EPSILON * magnitude;
+        let violation = match side {
+            Activity::Lower => -gradient,
+            Activity::Upper => gradient,
+            Activity::Free => {
+                if gradient.abs() > tolerance {
+                    return Err(CorrectionFailure::Nonconvergent);
+                }
+                continue;
+            }
+            Activity::Fixed => unreachable!(),
+        };
+        if violation > tolerance && violation > best_violation {
+            best_violation = violation;
+            best = Some(index);
+        }
+    }
+    Ok(best)
+}
+
+/// Minimize ||r + J dx||² + lambda ||dx / limits||² over the authored/trust box.
+/// A stationary result describes the local linear model only.
 pub(super) fn bounded_qr_correction(
     columns: &[Vec<f64>],
     residual: &[f64],
@@ -132,59 +241,83 @@ pub(super) fn bounded_qr_correction(
     origin: &[f64],
     limits: &[f64],
     bounds: &[(f64, f64)],
-) -> Result<Vec<f64>, bool> {
+) -> Result<Vec<f64>, CorrectionFailure> {
     let n = columns.len();
-    if [current.len(), origin.len(), limits.len(), bounds.len()]
-        .into_iter()
-        .any(|len| len != n)
+    if n == 0
+        || [current.len(), origin.len(), limits.len(), bounds.len()]
+            .into_iter()
+            .any(|len| len != n)
+        || columns.iter().any(|column| {
+            column.len() != residual.len() || column.iter().any(|value| !value.is_finite())
+        })
+        || residual.iter().any(|value| !value.is_finite())
     {
-        return Err(false);
+        return Err(CorrectionFailure::InvalidInput);
     }
-    let mut active_columns = columns.to_vec();
-    let mut pinned = vec![false; n];
-    // Every nonterminal pass pins at least one additional coordinate, so at
-    // most n pinning passes and one final free-subspace solve are needed.
-    for _pass in 0..=n {
-        let Some(mut step) = correction(&active_columns, residual, limits) else {
-            return Err(false);
-        };
-        for j in 0..n {
-            if pinned[j] {
-                step[j] = 0.0;
-            }
-        }
-        let mut newly_pinned = false;
-        for j in 0..n {
-            let delta = step[j];
-            if delta == 0.0 || pinned[j] {
-                continue;
-            }
-            let value = current[j];
-            let start = origin[j];
-            let limit = limits[j];
-            let (lo, hi) = bounds[j];
-            let room = if delta > 0.0 {
-                (start + limit).min(hi) - value
+    let legal =
+        feasible_box(current, origin, limits, bounds).ok_or(CorrectionFailure::InvalidInput)?;
+    let step_bounds: Vec<_> = legal
+        .iter()
+        .zip(current)
+        .map(|(&(lo, hi), &old)| (lo - old, hi - old))
+        .collect();
+    let mut step = vec![0.0; n];
+    let mut activity: Vec<_> = step_bounds
+        .iter()
+        .map(|&(lo, hi)| {
+            if lo == hi {
+                Activity::Fixed
+            } else if lo == 0.0 {
+                Activity::Lower
+            } else if hi == 0.0 {
+                Activity::Upper
             } else {
-                value - (start - limit).max(lo)
-            };
-            if room <= 1e-12 {
-                pinned[j] = true;
-                active_columns[j].fill(0.0);
-                newly_pinned = true;
+                Activity::Free
             }
+        })
+        .collect();
+    for _ in 0..n.saturating_mul(16).saturating_add(32) {
+        let shifted = shifted_residual(columns, residual, &step);
+        let free: Vec<_> = (0..n).filter(|&i| activity[i] == Activity::Free).collect();
+        let direction = solve_free(columns, &shifted, limits, &step, &free)
+            .ok_or(CorrectionFailure::InvalidInput)?;
+        if advance(&mut step, &mut activity, &step_bounds, &free, &direction) {
+            continue;
         }
-        if !newly_pinned {
-            if bound_correction(&mut step, current, origin, limits, bounds).is_some() {
-                return Ok(step);
-            }
-            return Err(true);
-        }
-        if pinned.iter().all(|&p| p) {
-            return Err(true);
+        let shifted = shifted_residual(columns, residual, &step);
+        if let Some(index) = release_index(columns, residual, &shifted, &step, limits, &activity)? {
+            activity[index] = Activity::Free;
+        } else {
+            return feasible_representation(step, current, &legal);
         }
     }
-    Err(true)
+    Err(CorrectionFailure::IterationLimit)
+}
+
+fn feasible_representation(
+    mut step: Vec<f64>,
+    current: &[f64],
+    legal: &[(f64, f64)],
+) -> Result<Vec<f64>, CorrectionFailure> {
+    let model_moves = step.iter().any(|&value| value != 0.0);
+    for ((dx, &old), &(lo, hi)) in step.iter_mut().zip(current).zip(legal) {
+        let next = old + *dx;
+        if next < lo {
+            *dx = (lo - old).next_up();
+        } else if next > hi {
+            *dx = (hi - old).next_down();
+        }
+        if !(lo..=hi).contains(&(old + *dx)) {
+            return Err(CorrectionFailure::Nonconvergent);
+        }
+    }
+    if step.iter().zip(current).any(|(&dx, &old)| old + dx != old) {
+        Ok(step)
+    } else if model_moves {
+        Err(CorrectionFailure::Nonconvergent)
+    } else {
+        Err(CorrectionFailure::Stationary)
+    }
 }
 
 /// A one-sided finite difference inside the *actual* legal interval.
@@ -236,7 +369,7 @@ pub(super) fn backtrack_factor(index: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKTRACK_STEPS, backtrack_factor, bound_correction, bounded_qr_correction, correction,
+        BACKTRACK_STEPS, CorrectionFailure, backtrack_factor, bounded_qr_correction, correction,
         difference_step,
     };
 
@@ -286,37 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn correction_uses_remaining_trust_room_without_changing_its_direction() {
-        let mut step = [20.0, -0.2];
-        bound_correction(
-            &mut step,
-            &[3.0, 0.0],
-            &[0.0, 0.0],
-            &[5.0, 0.1],
-            &[(-5.0, 5.0), (-0.1, 0.1)],
-        )
-        .unwrap();
-        assert!((step[0] - 2.0).abs() < 1e-12);
-        assert!((step[1] + 0.02).abs() < 1e-12);
-    }
-
-    #[test]
-    fn correction_respects_narrow_actual_box_without_changing_coupled_ratios() {
-        let mut step = [1.0, -0.1];
-        bound_correction(
-            &mut step,
-            &[2.0, 1.0],
-            &[2.0, 1.0],
-            &[5.0, 0.1],
-            &[(1.0, 2.01), (0.9, 1.1)],
-        )
-        .unwrap();
-        assert!(step[0] <= 0.01 && step[0] > 0.0);
-        assert!((step[1] / step[0] + 0.1).abs() < 1e-12);
-        assert!(2.0 + step[0] <= 2.01);
-    }
-
-    #[test]
     fn differences_use_available_room_and_represented_changes() {
         let value = 45.0_f64;
         let high = value + 0.0001;
@@ -341,30 +443,6 @@ mod tests {
             factors
                 .windows(2)
                 .all(|pair| pair[0] > pair[1] && pair[1] > 0.0)
-        );
-    }
-
-    #[test]
-    fn diagnostic_active_bound_blocks_the_whole_current_unconstrained_direction() {
-        let mut step =
-            correction(&[vec![1.0, 0.0], vec![0.0, 1.0]], &[-1.0, 1.0], &[5.0, 5.0]).unwrap();
-        let bounds = [(0.0, 1.0), (-5.0, 5.0)];
-        assert!(step[0] > 0.0 && step[1] < 0.0);
-        assert!(
-            bound_correction(&mut step, &[1.0, 0.0], &[0.0, 0.0], &[5.0, 5.0], &bounds).is_none()
-        );
-        // Uniform clipping alone cannot recover this direction. The active-set
-        // solver below must retain the second coordinate's bounded descent.
-        let mut feasible = [0.0, -1.0];
-        assert!(
-            bound_correction(
-                &mut feasible,
-                &[1.0, 0.0],
-                &[0.0, 0.0],
-                &[5.0, 5.0],
-                &bounds
-            )
-            .is_some()
         );
     }
 
@@ -404,7 +482,7 @@ mod tests {
         bounds[n - 1] = (-1.0, 0.0);
         assert_eq!(
             bounded_qr_correction(&columns, &residual, &current, &current, &limits, &bounds),
-            Err(true)
+            Err(CorrectionFailure::Stationary)
         );
     }
 
@@ -421,7 +499,7 @@ mod tests {
         let mut previous_shift = 0.0;
         let mut shift = 1.0 / n as f64;
         for (i, value) in target.iter_mut().enumerate().take(n - 1).skip(1) {
-            *value = (previous_shift + shift) / 2.0;
+            *value = f64::midpoint(previous_shift, shift);
             pinned_sum -= *value;
             previous_shift = shift;
             shift = pinned_sum / (n - i) as f64;
@@ -455,7 +533,10 @@ mod tests {
             bounded_qr_correction(&columns, &residual, &current, &current, &limits, &bounds)
                 .unwrap();
         assert!(actual[..n - 1].iter().all(|&value| value == 0.0));
-        assert_eq!(actual[n - 1], free_solution[n - 1]);
+        assert!((actual[n - 1] - free_solution[n - 1]).abs() < 1e-10);
         assert!(actual[n - 1] > 0.0);
     }
 }
+#[cfg(test)]
+#[path = "projection_step_oracle.rs"]
+mod oracle_tests;

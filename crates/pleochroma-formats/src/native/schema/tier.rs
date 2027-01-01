@@ -69,7 +69,7 @@ pub struct TierTable {
     /// one. Mirrors `pleochroma_cut_core::design::TierFrosting::Tier`. A polished tier
     /// writes no key. No version bump: an older build keeps the key in [`Self::unknown`]
     /// and writes it back unchanged.
-    #[serde(default, skip_serializing_if = "super::is_false")]
+    #[serde(default, skip_serializing_if = "super::is_default")]
     pub frosted: bool,
     /// Index-wheel positions of the frosted facets when only some are frosted. Mirrors
     /// `pleochroma_cut_core::design::TierFrosting::Facets`. Empty when the tier is polished
@@ -96,7 +96,7 @@ pub struct TierTable {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_aniso: Option<f64>,
     /// Whether the fan of scratch directions is collapsed to the machine's nominal angle.
-    #[serde(default, skip_serializing_if = "super::is_false")]
+    #[serde(default, skip_serializing_if = "super::is_default")]
     pub surface_no_sweep: bool,
     /// The GGX roughness of a ground finish, and of a frosted tier; absent is the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,7 +164,7 @@ pub struct SurfaceFacetTable {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aniso: Option<f64>,
     /// See [`TierTable::surface_no_sweep`].
-    #[serde(default, skip_serializing_if = "super::is_false")]
+    #[serde(default, skip_serializing_if = "super::is_default")]
     pub no_sweep: bool,
     /// See [`TierTable::ground_alpha`].
     #[serde(default, skip_serializing_if = "Option::is_none")]

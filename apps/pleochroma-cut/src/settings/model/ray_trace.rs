@@ -20,6 +20,16 @@ impl Default for RaySettings {
     }
 }
 impl RaySettings {
+    /// These settings with hand-edited values brought to what the renderer accepts.
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        let options = self.options();
+        Self {
+            live_taps: options.aa_taps,
+            fire: options.fire,
+        }
+    }
+
     /// The shared validated renderer contract, including hand-edited settings.
     #[must_use]
     pub const fn options(self) -> RayOptions {

@@ -183,7 +183,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Blue part measured (GRR 1488) at a chosen strength; the Fe3+ amount is estimated.",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 1488 Lajes Pintada, 5.531 mm (data/reference_spectra/caltech_aquamarine_grr1488_{eperpc,eparc}_5p531mm.csv) refitted per mm for the Fe2+ / Fe2+-Fe3+ blue; GRR 309 golden heliodor (variant_heliodor_golden_grr309_*.csv) for the added Fe3+ absorption",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 1488 Lajes Pintada, 5.531 mm (data/reference_spectra/caltech_aquamarine_grr1488_{eperpc,eparc}_5p531mm.csv) refitted per mm for the Fe2+ / Fe2+-Fe3+ blue; GRR 309 golden heliodor (data/reference_spectra/variant_heliodor_golden_grr309_*.csv) for the added Fe3+ absorption",
   "Estimated: the Fe3+ amount of a greenish aquamarine is a free parameter (GIA: unheated aquamarine leans greenish; Caltech GRR 1754: heating turns greenish-yellow to blue)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#aquamarine-greenish"
@@ -290,7 +290,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Built from the bands of a different beryl (red beryl GRR 602) and published positions; strength estimated.",
-  "no digital morganite spectrum exists (Caltech GRR 508 and 2536b are figures). Mn3+ band shapes (visible bands only, no absorption edge below 400 nm) from the measured red beryl GRR 602 (variant_red_beryl_grr602_*.csv); Mn3+ band at 560-567 nm from the Caltech GRR 2536b page text and GIA Gems & Gemology Fall 2024 GNI",
+  "no digital morganite spectrum exists (Caltech GRR 508 and 2536b are figures). Mn3+ band shapes (visible bands only, no absorption edge below 400 nm) from the measured red beryl GRR 602 (data/reference_spectra/variant_red_beryl_grr602_*.csv); Mn3+ band at 560-567 nm from the Caltech GRR 2536b page text and GIA Gems & Gemology Fall 2024 GNI",
   "A trace of the heliodor Fe3+ edge (GRR 309) is added to the o-ray so the hue is pink rather than purple; the e-ray keeps only the Mn3+ band and the absorption edge below 400 nm (the heliodor 404 nm band turned it peach, the documented e-ray is light violet). The color is defined relative to the c axis (o = E perpendicular to c, e = E parallel to c): the stone's own c axis decides the face-up look",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#morganite-pink"
@@ -420,7 +420,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Two measured topaz spectra (Cr3+ pink, brown GRR 515a) combined at chosen strengths; no imperial spectrum exists.",
-  "Estimated combination of two measured parts: Cr3+ from the Ural pink topaz (variant_topaz_pink_cr_ural_bobrovka_*.csv) and the brown color center of GRR 515 (variant_topaz_brown_natural_grr515_*.csv); no imperial topaz spectrum exists on the Caltech server",
+  "Estimated combination of two measured parts: Cr3+ from the Ural pink topaz (data/reference_spectra/variant_topaz_pink_cr_ural_bobrovka_*.csv) and the brown color center of GRR 515 (data/reference_spectra/variant_topaz_brown_natural_grr515_*.csv); no imperial topaz spectrum exists on the Caltech server",
   "The cause is disputed (Cr3+ plus color centers versus Cr4+, RSC Advances 2025, article d5ra02029h, https://pubs.rsc.org/en/content/articlehtml/2025/ra/d5ra02029h (Cr3+ gives pink to purple, Cr4+ red-orange)); modelled as Cr3+ plus a brown center. GIA: medium reddish orange to orange-red",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#topaz-imperial"
@@ -459,7 +459,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 515a, gamma taken equal to beta).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: topaz GRR 515a, natural brown, Thomas Mountains, Utah, 7.00 mm, E parallel alpha and beta only (variant_topaz_brown_natural_grr515_{alpha,beta}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: topaz GRR 515a, natural brown, Thomas Mountains, Utah, 7.00 mm, E parallel alpha and beta only (data/reference_spectra/variant_topaz_brown_natural_grr515_{alpha,beta}.csv)",
   "Unstable hole-type color centers, brown (bleach below 250 C or in sunlight); gamma has no data and is set equal to beta (a documented estimate for that ray)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#topaz-sherry"
@@ -488,7 +488,7 @@ reference_path_mm = 7.0
 estimated = false
 sources = [
   "Measured spectrum of a Cr-bearing pink topaz.",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: topaz, Bobrovka, Ural (M. N. Taran), 3.0 mm, Cr2O3 0.36, FeO 0.03, MnO 0.02 wt%, E parallel alpha / beta / gamma (variant_topaz_pink_cr_ural_bobrovka_{alpha,beta,gamma}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: topaz, Bobrovka, Ural (M. N. Taran), 3.0 mm, Cr2O3 0.36, FeO 0.03, MnO 0.02 wt%, E parallel alpha / beta / gamma (data/reference_spectra/variant_topaz_pink_cr_ural_bobrovka_{alpha,beta,gamma}.csv)",
   "Cr3+ 4T2 near 530-560 nm and 4T1 near 390-410 nm; Katlang pink topaz has Cr2O3 0.01-0.03 wt% (Gubelin et al. 1986, G&G 22(3)): the crystal is 12-36 times stronger than a pink gem",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#topaz-pink"
@@ -521,7 +521,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GIA 3828).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: GIA 3828, natural blue topaz, Zimbabwe, E parallel alpha 13.31 mm, beta 13.31 mm, gamma 9.28 mm (variant_topaz_blue_natural_gia3828_{alpha,beta,gamma}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: GIA 3828, natural blue topaz, Zimbabwe, E parallel alpha 13.31 mm, beta 13.31 mm, gamma 9.28 mm (data/reference_spectra/variant_topaz_blue_natural_gia3828_{alpha,beta,gamma}.csv)",
   "O- hole color center near 660 nm (RSC Advances 2025, article d5ra02029h, https://pubs.rsc.org/en/content/articlehtml/2025/ra/d5ra02029h: the O- concentration follows the 620 nm absorption); blue absorbs most along alpha (E parallel a), beta nearly zero (R2 section 0.2 item 2); the header thickness was used (the index page plots another)",
   "Gamma ray refitted 2026-10-27 with three bands (edge, 410 nm, 630 nm; the old two-band fit had the 400-450 nm absorption 4 times too weak); ONE factor 1.5 over every band",
 ]
@@ -540,7 +540,8 @@ fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.
     { center_nm = 633.7, width_nm = 2223.0, peak = 0.0255, shape = "energy" },
   ]
   beta_ray = [
-    { center_nm = 285.0, width_nm = 3500.0, peak = 0.3232, shape = "energy" },
+    # Unreviewed UV edge. Model / reference 0.595 0.431 0.294 0.202 0.130 0.082 at 380..430 nm against the fit's constant (-0.010 per mm); the trace falls from A -0.011 at 444 nm to -0.090 at 1050 nm without a band, so its zero is not known to the 0.01 per mm of the comparison.
+    { center_nm = 285.0, width_nm = 3500.0, peak = 0.3232, shape = "energy", stand_in = true },
   ]
 
 [[variant]]
@@ -552,7 +553,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1632).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: topaz GRR 1632, neutron-irradiated blue, Nigeria, 3.462 mm, three rays (variant_topaz_blue_irradiated_grr1632_{alpha,beta,gamma}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: topaz GRR 1632, neutron-irradiated blue, Nigeria, 3.462 mm, three rays (data/reference_spectra/variant_topaz_blue_irradiated_grr1632_{alpha,beta,gamma}.csv)",
   "Refitted 2026-10-27 as London (the three-ray fit of the Topaz Material Default); ONE factor 0.46 over every band. Swiss is a trade shade between the natural Sky and the irradiated London strength",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#topaz-swiss"
@@ -586,7 +587,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1632).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: topaz GRR 1632, neutron-irradiated blue, Nigeria, 3.462 mm, three rays (variant_topaz_blue_irradiated_grr1632_{alpha,beta,gamma}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: topaz GRR 1632, neutron-irradiated blue, Nigeria, 3.462 mm, three rays (data/reference_spectra/variant_topaz_blue_irradiated_grr1632_{alpha,beta,gamma}.csv)",
   "Refitted 2026-10-27: the three-ray fit of the Topaz Material Default (4 / 3 / 4 bands, model / data 1.00 +- 3 percent on alpha and gamma, beta within 5 percent from 400 to 650 nm); ONE factor 0.85 over every band",
   "O- hole color center near 620-720 nm; London blue is a deep, steely blue at high dose",
 ]
@@ -696,7 +697,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 3770).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite GRR 3770, pure blue, 2.00 mm (variant_tourmaline_indicolite_grr3770_{eperpc,eparc}.csv), checked against GRR 1935 blue, Usakos, 3.641 mm (variant_tourmaline_indicolite_grr1935_blue_*.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite GRR 3770, pure blue, 2.00 mm (data/reference_spectra/variant_tourmaline_indicolite_grr3770_{eperpc,eparc}.csv), checked against GRR 1935 blue, Usakos, 3.641 mm (data/reference_spectra/variant_tourmaline_indicolite_grr1935_blue_*.csv)",
   "Refitted 2026-10-27 (absorption edge below 400 nm, a weak 640 nm shoulder, Fe2+ 720 nm, near-infrared Fe2+ band per ray) with the visible floor (A 0.394 o / 0.341 e) removed; ONE factor 3.0 over every band, the edge included. The measured crystal is a teal green (face-up hue about 155), greener than the trade name suggests; the factor gives a saleable face-up lightness",
   "Fe2+ at 713-720 nm and 1120 nm; the Fe2+ band is almost unpolarized in both crystals (o:e 0.95:0.94 and 0.91:0.98), unlike the 3:1 of the Tourmaline built-in (R2 section 0.2). The o and e sets are stored separately (pleochroic) but nearly equal in the Fe2+ band",
 ]
@@ -726,8 +727,8 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1935 green).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite GRR 1935, small green crystal, Usakos, Namibia, 3.645 mm, baseline corrected (variant_tourmaline_verdelite_grr1935_green_{eperpc,eparc}.csv)",
-  "Refitted 2026-10-27 with four bands per ray (absorption edge below 400 nm, 525-620 nm shoulder, Fe2+ 711 nm, near-infrared Fe2+), the fit of the Tourmaline Material Default (model / data 0.94-1.03 at 550-750 nm); ONE factor 1.4 over every band. The earlier yellow-green hue (h 136) is not reachable from this crystal: its face-up hue is about 154",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite GRR 1935, small green crystal, Usakos, Namibia, 3.645 mm, baseline corrected (data/reference_spectra/variant_tourmaline_verdelite_grr1935_green_{eperpc,eparc}.csv)",
+  "Refitted 2026-10-27 with four bands per ray (absorption edge below 400 nm, 525-620 nm shoulder, Fe2+ 711 nm, near-infrared Fe2+), the fit of the Tourmaline Material Default (model / data 0.94-1.03 at 550-750 nm); ONE factor 1.4 over every band. A yellow-green hue (h 136) is not reachable from this crystal: its face-up hue is about 154",
   "Fe2+ near 712 nm plus Fe2+-Ti4+ charge transfer and a short-wavelength absorption edge reaching into the blue (Caltech tourmaline index page)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#tourmaline-verdelite"
@@ -781,7 +782,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GIA R030, a thin Cu-rich section scaled down).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57 and Rossman, Fritsch and Shigley 1991, Am. Mineral. 76:1479: GIA R030, Sao Jose da Batalha, 0.200 mm thin section (variant_tourmaline_paraiba_r030_{eperpc,eparc}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57 and Rossman, Fritsch and Shigley 1991, Am. Mineral. 76:1479: GIA R030, Sao Jose da Batalha, 0.200 mm thin section (data/reference_spectra/variant_tourmaline_paraiba_r030_{eperpc,eparc}.csv)",
   "Cu2+ (about 700 nm and 900-950 nm, strongest E parallel c; Merkel and Breeding 2009, G&G 45(2)); the o-ray is baseline corrected, the e-ray is not (pedestal fitted and removed)",
   "Single factor 0.31 over every fitted band, the edge included. The e-ray plateau (0.4 mm^-1 raw, visible 700-1000 nm) is deconvolved into three bands and a 1100 nm plateau; the thin section's fit RMS (0.47 mm^-1) equals the visible signal there, so the e-ray is the least certain part",
 ]
@@ -811,7 +812,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (Mn-Cu elbaite).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite with Cu and Mn, pink, 1.84 mm (M. N. Taran; variant_tourmaline_paraiba_mn_cu_pink_{eperpc,eparc}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite with Cu and Mn, pink, 1.84 mm (M. N. Taran; data/reference_spectra/variant_tourmaline_paraiba_mn_cu_pink_{eperpc,eparc}.csv)",
   "Cu2+ plus Mn3+ (about 520 nm): violet Paraiba (GIA: intense violetish blue; Mn3+ gives violet)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#tourmaline-paraiba-violet"
@@ -841,7 +842,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1935 yellow, a very pale crystal scaled up about tenfold).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite GRR 1935, very pale yellow, Usakos, 5.353 mm (variant_tourmaline_yellow_grr1935_yellow_{eperpc,eparc}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite GRR 1935, very pale yellow, Usakos, 5.353 mm (data/reference_spectra/variant_tourmaline_yellow_grr1935_yellow_{eperpc,eparc}.csv)",
   "Mn2+-Ti4+ charge transfer (band at 325 nm, Rossman and Mattson 1986, Am. Mineral. 71:599) with a tail into the visible; the polarized bands at 397 nm (o) and 375 nm (e) are not assigned by Caltech",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#tourmaline-yellow"
@@ -852,7 +853,8 @@ fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.
     { center_nm = 386.6, width_nm = 1745.1, peak = 4.759, shape = "energy" },
   ]
   e_ray = [
-    { center_nm = 367.9, width_nm = 1553.2, peak = 3.385, shape = "energy" },
+    # Unreviewed UV edge. Model / reference 0.956 0.966 1.026 1.122 1.506 at 380..420 nm against the fit's constant (-0.006 per mm = A -0.014); the trace lies at A -0.045 to -0.061 from 440 to 600 nm, below that constant, so the reference beyond 415 nm is not determined.
+    { center_nm = 367.9, width_nm = 1553.2, peak = 3.385, shape = "energy", stand_in = true },
   ]
 
 [[variant]]
@@ -864,7 +866,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Measured Fe-Ti spectrum plus an estimated Mn3+ part, both at chosen strengths.",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: andalusite, color-zoned crystal, Brazil, FeO 0.35 wt% (M. N. Taran), light zone, normalized 1.0 cm, E parallel c = alpha, b = beta, a = gamma (variant_andalusite_fe_ti_brazil_light_zone_{alpha,beta,gamma}.csv): Fe2+-Ti4+ in alpha",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: andalusite, color-zoned crystal, Brazil, FeO 0.35 wt% (M. N. Taran), light zone, normalized 1.0 cm, E parallel c = alpha, b = beta, a = gamma (data/reference_spectra/variant_andalusite_fe_ti_brazil_light_zone_{alpha,beta,gamma}.csv): Fe2+-Ti4+ in alpha",
   "Estimated: Mn3+ on the Al1 site, bands at 702, 455 and 426 nm (Halenius 1978, Can. Mineral. 16:567); widths and polarization from the Report (secondary); the viridine spectra GRR 305 are not available (404 on the server)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#andalusite-greener"
@@ -905,7 +907,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (Llano, Texas).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: andalusite, Llano uplift, Texas, GRR 3467, 0.110 mm, V2O3 about 0.81 and Cr2O3 about 0.09 wt% (Carlson and Rossman 1988, Am. Mineral. 73:1366), alpha / beta / gamma (variant_andalusite_v_cr_llano_{alpha,beta,gamma}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: andalusite, Llano uplift, Texas, GRR 3467, 0.110 mm, V2O3 about 0.81 and Cr2O3 about 0.09 wt% (Carlson and Rossman 1988, Am. Mineral. 73:1366), alpha / beta / gamma (data/reference_spectra/variant_andalusite_v_cr_llano_{alpha,beta,gamma}.csv)",
   "V3+ bands at 418 nm (strongest in alpha) and 557-575 nm; the crystal is a reddish-brown thin section, so the scale is set to a trace of V2O3",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#andalusite-vanadian"

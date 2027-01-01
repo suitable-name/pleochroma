@@ -6,16 +6,27 @@
 //! it touches the catalogue: [`web_view`] copies the desktop guide and applies the overlay to the
 //! copy, so the desktop sees its lessons exactly as written.
 //!
-//! Two rules apply to every web guide, overlay or not: the highlight aliases of
-//! [`web_target`], and unlocking the Render tab (group `ViewTabs`) on a step that is about it.
+//! One rule applies to every web guide, overlay or not: the Stone tab place rule of
+//! [`STONE_TAB_PLACES`] moves the desktop's way to the tab to the inspector's.
 
-use crate::guide::{Goal, Group, Guide, GuideStep, Perform, default_perform};
+mod edits;
+mod generated;
+#[cfg(test)]
+mod generated_tests;
+#[cfg(test)]
+mod markup_tests;
+
+use crate::guide::{
+    Goal, Group, Guide, GuideStep, GuideText, Perform, StepField, default_perform,
+    label::marks_problem,
+};
+use edits::{Written, edit_step, prepare, report_missing, valid_heading};
 use std::sync::OnceLock;
 
 /// Highlight targets only the browser build has; a desktop guide may not name them.
 ///
 /// `schedule_cutting_sheet` and `schedule_diagram` are the Cutting Sheet (HTML) and Diagram (PNG)
-/// buttons of the Schedule tab: the nearest controls that can be outlined, since the File menu
+/// buttons of the Cutting Instructions tab: the nearest controls that can be outlined, since the File menu
 /// items they stand in for are native menu entries that cannot be. `live_render_tab` is the
 /// browser's Render tab and `lighting_combo` its Lighting list; the desktop has neither.
 pub const WEB_ONLY_TARGETS: &[&str] = &[
@@ -40,26 +51,12 @@ pub const WEB_TEXT_ONLY_TARGETS: &[&str] = &[
     "export_menu",
 ];
 
-/// Highlight targets the desktop names that the web draws on a control of another name.
-const TARGET_ALIASES: &[(&str, &str)] = &[
-    // The material lives in the Design Settings panel on the web, not in a Stone tab.
-    ("stone_tab", "design_settings"),
-];
-
-/// The highlight target the web build draws for the catalogue's `target`: the same name, unless
-/// the web has the control under another one.
-#[must_use]
-pub fn web_target(target: &str) -> &str {
-    TARGET_ALIASES
-        .iter()
-        .find(|(from, _)| *from == target)
-        .map_or(target, |(_, to)| *to)
-}
-
 /// One change to the text of a step.
 ///
 /// A text is the intro, the "look for" line, the explanation, the "waiting for" text or one
 /// action line. A step's title is changed with [`StepOverlay::retitle`] only.
+/// Find and replacement strings are authored text. Use [`Self::Material`] for
+/// material names, since their brackets are data on both sides of the edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextEdit {
     /// Replaces every text that is exactly `from` with `to`.
@@ -81,6 +78,11 @@ pub enum TextEdit {
     Drop {
         /// The desktop line, word for word.
         line: String,
+    },
+    /// Reword the material instruction while retaining its literal name.
+    Material {
+        /// The exact material name, including any brackets.
+        material: String,
     },
 }
 
@@ -115,6 +117,10 @@ impl TextEdit {
             Self::Line { from, .. } => format!("line {from:?}"),
             Self::Sub { find, .. } => format!("fragment {find:?}"),
             Self::Drop { line } => format!("dropped line {line:?}"),
+            Self::Material { material } => {
+                let fragment = format!("Set Material to {material}. It applies at once.");
+                format!("fragment {fragment:?}")
+            }
         }
     }
 }
@@ -143,7 +149,7 @@ pub struct StepOverlay {
     pub edits: Vec<TextEdit>,
     /// A goal to replace the step's own.
     pub goal: Option<GoalFix>,
-    /// The highlight target on the web, instead of the catalogue's (or its alias).
+    /// The highlight target on the web, instead of the catalogue's.
     pub highlight: Option<String>,
     /// Control groups the web step leaves usable in addition to the catalogue's.
     pub allow_add: Vec<Group>,
@@ -205,6 +211,23 @@ impl StepOverlay {
             goal,
             waiting: waiting.into(),
             perform: None,
+        });
+        self
+    }
+
+    /// Replaces the step's goal and its "waiting for" text, with Next's recipe fixed to
+    /// `perform`.
+    #[must_use]
+    pub fn goal_with_perform(
+        mut self,
+        goal: Goal,
+        waiting: impl Into<String>,
+        perform: Perform,
+    ) -> Self {
+        self.goal = Some(GoalFix {
+            goal,
+            waiting: waiting.into(),
+            perform: Some(perform),
         });
         self
     }
@@ -298,24 +321,18 @@ impl GuideOverlay {
     }
 }
 
-/// The text changes that turn the desktop's "pick a material" lines into the web's.
-///
-/// The desktop opens the Stone tab of the side panel and sets the material at once; the web
-/// sets it in Design Settings and applies it with a button. The three changes are guide-wide, so a
-/// lesson adds them once for every step that names the material.
+/// The desktop's toasts are the browser's messages. A fragment edit: it fixes only text
+/// already in the lesson, never the output of another edit.
 #[must_use]
-pub fn material_edits(material: &str) -> Vec<TextEdit> {
-    vec![
-        TextEdit::line(
-            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
-            "Open Design Settings: click Design Settings in the dock, or choose Design > Design Settings...",
-        ),
-        TextEdit::sub(
-            format!("Set Material to {material}. It applies at once."),
-            format!("Set Material to {material}, then click Apply Material."),
-        ),
-        TextEdit::sub("the Stone tab shows", "Design Settings shows"),
-    ]
+pub(super) fn toast_is_message() -> TextEdit {
+    TextEdit::sub("toast", "message")
+}
+
+/// The Render tab's goal, whatever QUALITY says: Path-Traced (view mode 1) or Ray-Traced
+/// (view mode 4).
+#[must_use]
+pub(super) fn render_tab_goal() -> Goal {
+    Goal::Any(vec![Goal::ViewMode(1), Goal::ViewMode(4)])
 }
 
 /// Every overlay, built once.
@@ -326,16 +343,23 @@ fn overlays() -> &'static [GuideOverlay] {
         all.extend(super::data_tiers::overlays());
         all.extend(super::data_solving::overlays());
         all.extend(super::data_viewing::overlays());
+        all.extend(super::data_variants::overlays());
+        all.extend(super::data_structure::overlays());
+        all.extend(super::data_app::overlays());
         all.extend(super::data_features::overlays());
+        all.extend(super::data_improving::overlays());
+        all.extend(super::data_materials::overlays());
+        all.extend(super::data_planner::overlays());
+        all.extend(super::data_render_jobs::overlays());
         all
     })
 }
 
-/// The wording that puts the browser's older controls back into lessons the desktop redesign
-/// reworded, built once. Applied after the lesson's own overlay.
-fn desktop_ui_reverts() -> &'static [GuideOverlay] {
-    static REVERTS: OnceLock<Vec<GuideOverlay>> = OnceLock::new();
-    REVERTS.get_or_init(super::data_desktop_ui::overlays)
+/// The overlays that name the browser's controls where the desktop's differ (`data_desktop_ui`),
+/// built once. Applied after the lesson's own overlay.
+fn control_overlays() -> &'static [GuideOverlay] {
+    static OVERLAYS: OnceLock<Vec<GuideOverlay>> = OnceLock::new();
+    OVERLAYS.get_or_init(super::data_desktop_ui::overlays)
 }
 
 /// The overlay of lesson `id`, if it has one.
@@ -349,110 +373,150 @@ pub(super) fn all_overlays() -> &'static [GuideOverlay] {
     overlays()
 }
 
+/// The control overlay of lesson `id`, if it has one.
+pub(super) fn control_overlay_for(id: &str) -> Option<&'static GuideOverlay> {
+    control_overlays()
+        .iter()
+        .find(|overlay| overlay.guide == id)
+}
+
+/// Every control overlay, for the tests that check them against the catalogue.
+#[cfg(test)]
+pub(super) fn all_control_overlays() -> &'static [GuideOverlay] {
+    control_overlays()
+}
+
 /// `guide` as the browser build shows it.
 ///
-/// A lesson without an overlay is shown as written, apart from the two rules that apply to every
-/// web guide (highlight aliases, the Render tab's lock group).
+/// A lesson without a lesson overlay still gets its control wording and the platform rules
+/// (the Stone tab place rule).
 #[must_use]
 pub fn web_view(guide: &Guide) -> Guide {
     web_adapt(guide).0
 }
 
-/// `guide` as the browser build shows it, and a sentence for every part of its overlay that
-/// matched nothing in `guide` (the catalogue's wording moved on, so the overlay is stale).
+/// `guide` as the browser build shows it, with diagnostics for invalid edits,
+/// ambiguous matches and stale overlay wording in either pass.
 ///
-/// The list is empty for a lesson without an overlay and for a healthy overlay.
+/// The list is empty for a healthy overlay and for a lesson with no overlay of either pass.
 #[must_use]
 pub fn web_adapt(guide: &Guide) -> (Guide, Vec<String>) {
-    let mut view = guide.clone();
-    let mut unmatched = Vec::new();
-    if let Some(overlay) = overlay_for(&guide.id) {
-        apply_overlay(&mut view, overlay, &mut unmatched);
-    }
-    if let Some(revert) = desktop_ui_reverts()
-        .iter()
-        .find(|revert| revert.guide == guide.id)
-    {
-        apply_overlay(&mut view, revert, &mut unmatched);
-    }
-    for step in &mut view.steps {
-        apply_platform_rules(step);
-    }
-    (view, unmatched)
+    adapt_with_overlays(
+        guide,
+        overlay_for(&guide.id)
+            .into_iter()
+            .chain(control_overlay_for(&guide.id)),
+    )
 }
 
-fn apply_overlay(guide: &mut Guide, overlay: &GuideOverlay, unmatched: &mut Vec<String>) {
-    if let Some(title) = &overlay.title {
-        guide.title.clone_from(title);
+/// `guide` as the browser build shows it once `overlays` are applied on top of the generated
+/// lesson wording and the platform rules, with diagnostics for invalid edits, ambiguous matches
+/// and stale overlay wording.
+pub(super) fn adapt_with_overlays<'a>(
+    guide: &Guide,
+    overlays: impl IntoIterator<Item = &'a GuideOverlay>,
+) -> (Guide, Vec<String>) {
+    let (view, problems, _) = adapt_traced(guide, overlays);
+    (view, problems)
+}
+
+/// [`adapt_with_overlays`], with the order dependences between the edits as a third list: each
+/// match that reached into text an earlier edit of the same step and field wrote, in any pass.
+pub(super) fn adapt_traced<'a>(
+    guide: &Guide,
+    overlays: impl IntoIterator<Item = &'a GuideOverlay>,
+) -> (Guide, Vec<String>, Vec<String>) {
+    let mut view = guide.clone();
+    let mut problems = Vec::new();
+    let mut written = vec![Written::default(); view.steps.len()];
+    generated::adapt(&mut view, &mut written, &mut problems);
+    for overlay in overlays {
+        apply_overlay(&mut view, overlay, &mut written, &mut problems);
     }
-    if let Some(summary) = &overlay.summary {
-        guide.summary.clone_from(summary);
+    let id = view.id.clone();
+    for step in &mut view.steps {
+        apply_platform_rules(step, &id, &mut problems);
+    }
+    let dependencies = written
+        .into_iter()
+        .flat_map(|step| step.dependencies)
+        .collect();
+    (view, problems, dependencies)
+}
+
+/// Applies `overlay` to `guide`; `written` holds one entry for each step, and loses the
+/// omitted ones with them.
+fn apply_overlay(
+    guide: &mut Guide,
+    overlay: &GuideOverlay,
+    written: &mut Vec<Written>,
+    problems: &mut Vec<String>,
+) {
+    let id = &overlay.guide;
+    if let Some(title) = &overlay.title
+        && valid_heading(title, &format!("{id} title"), problems)
+    {
+        guide.set_title(title);
+    }
+    if let Some(summary) = &overlay.summary
+        && valid_heading(summary, &format!("{id} summary"), problems)
+    {
+        guide.set_summary(summary);
     }
     let titles: Vec<String> = guide.steps.iter().map(|step| step.title.clone()).collect();
     let mut omitted = vec![false; titles.len()];
-    for step_overlay in &overlay.steps {
-        let Some(at) = titles.iter().position(|title| *title == step_overlay.step) else {
-            unmatched.push(format!(
-                "{}: no step is titled {:?}",
-                overlay.guide, step_overlay.step
-            ));
+    for change in &overlay.steps {
+        let location = format!("{id} / {:?}", change.step);
+        // Diagnose invalid authored text even if the step has gone away.
+        let mut edits = prepare(&change.edits, &location, problems);
+        let title = change
+            .retitle
+            .as_ref()
+            .filter(|title| valid_heading(title, &format!("{location} title"), problems));
+        let goal = change.goal.as_ref().filter(|fix| {
+            marks_problem(&fix.waiting).is_none_or(|problem| {
+                problems.push(format!("{location} waiting: {problem}"));
+                false
+            })
+        });
+        let Some(at) = titles.iter().position(|title| *title == change.step) else {
+            problems.push(format!("{id}: no step is titled {:?}", change.step));
             continue;
         };
-        if step_overlay.omit {
+        if change.omit {
             omitted[at] = true;
-        } else {
-            apply_step(
-                &mut guide.steps[at],
-                step_overlay,
-                &overlay.guide,
-                unmatched,
-            );
+            continue;
+        }
+        let step = &mut guide.steps[at];
+        edit_step(step, &mut edits, id, &mut written[at], problems);
+        report_missing(&edits, &location, problems);
+        if let Some(title) = title {
+            step.set_text(StepField::Title, title);
+        }
+        if let Some(fix) = goal {
+            step.goal = fix.goal.clone();
+            let replaced = 0..step.waiting.len();
+            if step.set_text(StepField::Waiting, &fix.waiting) {
+                written[at].wrote(StepField::Waiting, &replaced, step.waiting.len());
+            }
+            step.perform = fix.perform.clone().or_else(|| default_perform(&fix.goal));
+        }
+        apply_controls(step, change);
+    }
+    let mut edits = prepare(&overlay.edits, id, problems);
+    for ((step, written), gone) in guide.steps.iter_mut().zip(written.iter_mut()).zip(&omitted) {
+        if !gone {
+            edit_step(step, &mut edits, id, written, problems);
         }
     }
-    let mut hits = vec![false; overlay.edits.len()];
-    for (at, step) in guide.steps.iter_mut().enumerate() {
-        if !omitted[at] {
-            edit_step(step, &overlay.edits, &mut hits);
-        }
-    }
-    for (edit, hit) in overlay.edits.iter().zip(hits) {
-        if !hit {
-            unmatched.push(format!(
-                "{}: {} matched nothing",
-                overlay.guide,
-                edit.describe()
-            ));
-        }
-    }
-    let mut keep = omitted.into_iter().map(|gone| !gone);
+    report_missing(&edits, id, problems);
+    let mut keep = omitted.iter().map(|gone| !gone);
     guide.steps.retain(|_| keep.next().unwrap_or(true));
+    let mut keep = omitted.iter().map(|gone| !gone);
+    written.retain(|_| keep.next().unwrap_or(true));
 }
 
-fn apply_step(
-    step: &mut GuideStep,
-    overlay: &StepOverlay,
-    guide_id: &str,
-    unmatched: &mut Vec<String>,
-) {
-    let mut hits = vec![false; overlay.edits.len()];
-    edit_step(step, &overlay.edits, &mut hits);
-    for (edit, hit) in overlay.edits.iter().zip(hits) {
-        if !hit {
-            unmatched.push(format!(
-                "{guide_id} / {:?}: {} matched nothing",
-                overlay.step,
-                edit.describe()
-            ));
-        }
-    }
-    if let Some(title) = &overlay.retitle {
-        step.title.clone_from(title);
-    }
-    if let Some(fix) = &overlay.goal {
-        step.goal = fix.goal.clone();
-        step.waiting.clone_from(&fix.waiting);
-        step.perform = fix.perform.clone().or_else(|| default_perform(&fix.goal));
-    }
+fn apply_controls(step: &mut GuideStep, overlay: &StepOverlay) {
     if let Some(target) = &overlay.highlight {
         step.highlight_target.clone_from(target);
     }
@@ -465,83 +529,82 @@ fn apply_step(
         .retain(|group| !overlay.allow_remove.contains(group));
 }
 
-/// The texts of a step that a [`TextEdit`] reaches: the intro, the "look for" line, the
-/// explanation, the "waiting for" text and every action line.
-fn texts_mut(step: &mut GuideStep) -> impl Iterator<Item = &mut String> {
-    [
-        &mut step.intro,
-        &mut step.check,
-        &mut step.why,
-        &mut step.waiting,
-    ]
-    .into_iter()
-    .chain(step.actions.iter_mut())
+/// The desktop's way to the Stone tab and the browser's: the tab is the inspector's Stone pill.
+///
+/// Each pair is a fragment of the desktop's text and the browser's wording. The pairs are
+/// applied in order, so the longer form of a place comes before its shorter ending. The browser
+/// wording marks the Stone tab as a control name so the lesson keeps its control labels.
+pub(super) const STONE_TAB_PLACES: &[(&str, &str)] = &[
+    (
+        "the Stone tab of the side panel (View > Stone Properties..., or Ctrl+Alt+1)",
+        "the [[Stone]] tab of the inspector, below the tier table",
+    ),
+    (
+        "the Stone tab in the tab row of the side panel (or press Ctrl+Alt+1)",
+        "the [[Stone]] tab in the inspector's tab row, below the tier table",
+    ),
+    (
+        "the Stone tab (the Stone button of the tab row, or Ctrl+Alt+1)",
+        "the [[Stone]] tab (the Stone pill of the inspector, below the tier table)",
+    ),
+    (
+        "the Stone tab of the side panel (Ctrl+Alt+1)",
+        "the [[Stone]] tab of the inspector",
+    ),
+    (
+        "the Stone tab of the side panel",
+        "the [[Stone]] tab of the inspector",
+    ),
+];
+
+/// The desktop's way to the Stone tab rewritten into the browser's.
+fn stone_tab_places(text: &str) -> String {
+    STONE_TAB_PLACES
+        .iter()
+        .fold(text.to_owned(), |text, &(from, to)| text.replace(from, to))
 }
 
-/// Applies `edits` to `step` in order; `hits[i]` becomes `true` when edit `i` changed something.
-fn edit_step(step: &mut GuideStep, edits: &[TextEdit], hits: &mut [bool]) {
-    for (edit, hit) in edits.iter().zip(hits.iter_mut()) {
-        match edit {
-            TextEdit::Line { from, to } => {
-                for text in texts_mut(step) {
-                    if text == from {
-                        text.clone_from(to);
-                        *hit = true;
-                    }
-                }
-            }
-            TextEdit::Sub { find, with } => {
-                if find.is_empty() {
+/// The rules every web step follows: the way to the Stone tab is the inspector's.
+///
+/// Literal data and control names keep their spans: a pair never rewrites literal data, and a
+/// match that would split a control name is left alone.
+fn apply_platform_rules(step: &mut GuideStep, id: &str, problems: &mut Vec<String>) {
+    for field in std::iter::once(StepField::Title).chain(step.fields()) {
+        for &(from, _) in STONE_TAB_PLACES {
+            let mut at = 0;
+            loop {
+                let text = step.text(field);
+                let Some(offset) = text[at..].find(from) else {
+                    break;
+                };
+                let start = at + offset;
+                let end = start + from.len();
+                let range = start..end;
+                let in_literal = step
+                    .literal_ranges(field)
+                    .any(|bytes| bytes.start < range.end && range.start < bytes.end);
+                let splits_control = step.control_ranges(field).any(|bytes| {
+                    [range.start, range.end]
+                        .into_iter()
+                        .any(|edge| bytes.start < edge && edge < bytes.end)
+                });
+                if in_literal || splits_control {
+                    at = end;
                     continue;
                 }
-                for text in texts_mut(step) {
-                    if text.contains(find.as_str()) {
-                        *text = text.replace(find.as_str(), with);
-                        *hit = true;
-                    }
-                }
-            }
-            TextEdit::Drop { line } => {
-                let before = step.actions.len();
-                step.actions.retain(|action| action != line);
-                if step.actions.len() != before {
-                    *hit = true;
-                }
-                for text in [&mut step.check, &mut step.why] {
-                    if text == line {
-                        text.clear();
-                        *hit = true;
-                    }
+                let replacement = GuideText::from(stone_tab_places(&text[range.clone()]));
+                let next = start + replacement.as_str().len();
+                if let Err(problem) = step.replace_range(field, range, replacement) {
+                    problems.push(format!(
+                        "{id} / {:?} {field:?}: {from:?}: {problem}",
+                        step.title
+                    ));
+                    at = end;
+                } else {
+                    at = next;
                 }
             }
         }
-    }
-}
-
-/// The rules every web step follows.
-fn apply_platform_rules(step: &mut GuideStep) {
-    let target = web_target(&step.highlight_target).to_owned();
-    step.highlight_target = target;
-    if needs_render_tab(step) && !step.allow.contains(&Group::ViewTabs) {
-        step.allow.push(Group::ViewTabs);
-    }
-}
-
-/// Whether the step is about the Render tab. The desktop's view pills are never locked, but the
-/// web's Render tab is locked by the `ViewTabs` group, so such a step must leave it usable.
-fn needs_render_tab(step: &GuideStep) -> bool {
-    matches!(
-        step.highlight_target.as_str(),
-        "live_render_tab" | "lighting_tab"
-    ) || goal_needs_render_tab(&step.goal)
-}
-
-fn goal_needs_render_tab(goal: &Goal) -> bool {
-    match goal {
-        Goal::ViewMode(mode) => matches!(*mode, 1 | 2 | 4 | 5),
-        Goal::Event(name) => name == crate::guide::viewing_events::LIVE_RENDER_OPENED,
-        Goal::All(goals) | Goal::Any(goals) => goals.iter().any(goal_needs_render_tab),
-        _ => false,
     }
 }
 
@@ -564,7 +627,8 @@ mod tests {
     fn adapt_with(overlay: &GuideOverlay) -> (Guide, Vec<String>) {
         let mut guide = sample();
         let mut unmatched = Vec::new();
-        apply_overlay(&mut guide, overlay, &mut unmatched);
+        let mut written = vec![Written::default(); guide.steps.len()];
+        apply_overlay(&mut guide, overlay, &mut written, &mut unmatched);
         (guide, unmatched)
     }
 
@@ -656,50 +720,5 @@ mod tests {
         assert_eq!(step.highlight_target, "preform_tab");
         assert!(step.allow.contains(&Group::PreformTab));
         assert!(!step.allow.contains(&Group::History));
-    }
-
-    #[test]
-    fn the_stone_tab_is_the_design_settings_panel_on_the_web() {
-        assert_eq!(web_target("stone_tab"), "design_settings");
-        assert_eq!(web_target("solve_button"), "solve_button");
-        let mut step = GuideStep::new("Pick", "Pick a material.").highlight("stone_tab");
-        apply_platform_rules(&mut step);
-        assert_eq!(step.highlight_target, "design_settings");
-    }
-
-    #[test]
-    fn a_step_about_a_render_view_unlocks_the_render_tab() {
-        let locked = |step: GuideStep| {
-            let mut step = step.allow(&[Group::History]);
-            apply_platform_rules(&mut step);
-            !step.allow.contains(&Group::ViewTabs)
-        };
-        assert!(!locked(
-            GuideStep::new("Ray", "Ray.").goal(Goal::ViewMode(4), "Ray")
-        ));
-        assert!(!locked(GuideStep::new("Any", "Any.").goal(
-            Goal::Any(vec![Goal::ViewMode(1), Goal::ViewMode(2)]),
-            "Path"
-        )));
-        assert!(!locked(
-            GuideStep::new("Live", "Live.").highlight("live_render_tab")
-        ));
-        // The Solid and Diagram tabs are never locked, and a reading step needs nothing.
-        assert!(locked(
-            GuideStep::new("Diagram", "D.").goal(Goal::ViewMode(3), "D")
-        ));
-        assert!(locked(GuideStep::new("Read", "Read.")));
-    }
-
-    #[test]
-    fn the_material_edits_cover_the_three_lines_of_a_material_step() {
-        let edits = material_edits("Opal");
-        assert_eq!(edits.len(), 3);
-        assert!(matches!(
-            &edits[1],
-            TextEdit::Sub { find, with }
-                if find == "Set Material to Opal. It applies at once."
-                    && with == "Set Material to Opal, then click Apply Material."
-        ));
     }
 }

@@ -31,10 +31,11 @@
 //! `facet_diagrams.sqlite` in the working directory or one of its two parents.
 
 use pleochroma_cut_core::{
-    Design, DesignSolveError, PreformSpec,
+    Design, PreformSpec,
     manufacturability::{
         DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, ManufacturabilityWarning, check_cut_order,
         check_gear_quantization, check_manufacturability,
+        corpus_probe::{MeetTally, SolveTally, catalogue_path, pct},
     },
 };
 use rusqlite::{Connection, OpenFlags};
@@ -46,22 +47,14 @@ const SOLVED_SAMPLE_SIZE: usize = 300;
 
 /// The catalogue to read: the first command-line argument, else the `FACET_DIAGRAMS_DB`
 /// environment variable, else `facet_diagrams.sqlite` in the working directory or one of its
-/// two parents. `None` when none of them names an existing file.
-fn find_db_path() -> Option<String> {
-    let given = std::env::args()
-        .nth(1)
-        .or_else(|| std::env::var("FACET_DIAGRAMS_DB").ok());
-    if let Some(path) = given {
-        return std::path::Path::new(&path).exists().then_some(path);
-    }
-    [
-        "facet_diagrams.sqlite",
-        "../facet_diagrams.sqlite",
-        "../../facet_diagrams.sqlite",
-    ]
-    .into_iter()
-    .find(|candidate| std::path::Path::new(candidate).exists())
-    .map(str::to_owned)
+/// two parents; the rules are `corpus_probe::catalogue_path`'s, which is tested.
+fn find_db_path()
+-> Result<String, pleochroma_cut_core::manufacturability::corpus_probe::CatalogueError> {
+    catalogue_path(
+        std::env::args().nth(1),
+        std::env::var("FACET_DIAGRAMS_DB").ok(),
+        |path| std::path::Path::new(path).exists(),
+    )
 }
 
 struct AscRow {
@@ -104,12 +97,12 @@ fn load_asc_rows(conn: &Connection) -> Vec<AscRow> {
 }
 
 fn main() {
-    let Some(db_path) = find_db_path() else {
-        eprintln!(
-            "No facet_diagrams.sqlite found. Pass its path as the first argument, set \
-             FACET_DIAGRAMS_DB, or run from a directory that holds it (or whose parent does)."
-        );
-        std::process::exit(1);
+    let db_path = match find_db_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     };
     println!("Using database (read-only): {db_path}");
     let conn = match Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
@@ -131,13 +124,11 @@ fn main() {
 /// all (see the module doc comment).
 fn run_solve_free_checks(rows: &[AscRow]) {
     let start = Instant::now();
-    let mut parsed = 0usize;
+    let mut meets = MeetTally::default();
     let mut with_fractional_index = 0usize;
     let mut fractional_index_tokens = 0usize;
     let mut total_index_tokens = 0usize;
-    let mut with_out_of_order_meet = 0usize;
     let mut out_of_order_meet_tiers = 0usize;
-    let mut with_any_meet_named = 0usize;
     let mut gear_example: Option<(i64, ManufacturabilityWarning)> = None;
     let mut order_example: Option<(i64, ManufacturabilityWarning)> = None;
 
@@ -145,7 +136,7 @@ fn run_solve_free_checks(rows: &[AscRow]) {
         let Ok(schedule) = pleochroma_formats::asc::parse_asc(&row.content) else {
             continue;
         };
-        parsed += 1;
+        meets.parsed += 1;
 
         // Check 3 needs only the tiers and meta. `from_asc_schedule` builds a real `Design`
         // without a second tier-construction path, and costs nothing extra (no solve here).
@@ -177,11 +168,11 @@ fn run_solve_free_checks(rows: &[AscRow]) {
             )
         });
         if has_named {
-            with_any_meet_named += 1;
+            meets.with_named += 1;
         }
         let order_warnings = check_cut_order(&genuine);
         if !order_warnings.is_empty() {
-            with_out_of_order_meet += 1;
+            meets.with_out_of_order += 1;
             if order_example.is_none() {
                 order_example = Some((row.detail_id, order_warnings[0].clone()));
             }
@@ -191,6 +182,7 @@ fn run_solve_free_checks(rows: &[AscRow]) {
 
     let elapsed = start.elapsed();
     println!("=== Checks 3+4 (no solve needed) -- full corpus ===");
+    let parsed = meets.parsed;
     println!("{parsed} designs parsed in {elapsed:?}");
     println!(
         "Check 3 (gear quantization): {with_fractional_index}/{parsed} designs \
@@ -200,12 +192,15 @@ fn run_solve_free_checks(rows: &[AscRow]) {
         pct(fractional_index_tokens, total_index_tokens)
     );
     println!(
-        "Check 4 (cut order): {with_any_meet_named}/{parsed} designs ({:.2}%) have >=1 real \
+        "Check 4 (cut order): {}/{parsed} designs ({:.2}%) have >=1 real \
          MeetNamed tier once genuine meet structure is reconstructed; of those, \
-         {with_out_of_order_meet}/{with_any_meet_named} designs ({:.2}%) have >=1 forward/self \
+         {}/{} designs ({:.2}%) have >=1 forward/self \
          reference ({out_of_order_meet_tiers} tier(s) total)",
-        pct(with_any_meet_named, parsed),
-        pct(with_out_of_order_meet, with_any_meet_named)
+        meets.with_named,
+        meets.named_pct(),
+        meets.with_out_of_order,
+        meets.with_named,
+        meets.out_of_order_pct()
     );
     if let Some((detail_id, w)) = gear_example {
         println!("  example (detail_id={detail_id}): {w}");
@@ -238,10 +233,7 @@ fn run_solve_dependent_checks(rows: &[AscRow]) {
     let sample: Vec<&AscRow> = rows.iter().take(SOLVED_SAMPLE_SIZE).collect();
     let start = Instant::now();
 
-    let mut attempted = 0usize;
-    let mut solved_ok = 0usize;
-    let mut missing_anchor = 0usize;
-    let mut other_solve_error = 0usize;
+    let mut tally = SolveTally::default();
     let mut not_closed = 0usize;
     let mut with_vanishing = 0usize;
     let mut with_undersized = 0usize;
@@ -251,24 +243,16 @@ fn run_solve_dependent_checks(rows: &[AscRow]) {
     let mut undersized_example: Option<(i64, ManufacturabilityWarning)> = None;
 
     for row in &sample {
-        let Ok(schedule) = pleochroma_formats::asc::parse_asc(&row.content) else {
+        let parsed = pleochroma_formats::asc::parse_asc(&row.content);
+        tally.file(parsed.is_ok());
+        let Ok(schedule) = parsed else {
             continue;
         };
-        attempted += 1;
         let design = design_in_generous_cylinder(&schedule);
 
-        let solved = match design.solve() {
-            Ok(solved) => solved,
-            Err(DesignSolveError::MissingAnchor(_)) => {
-                missing_anchor += 1;
-                continue;
-            }
-            Err(_) => {
-                other_solve_error += 1;
-                continue;
-            }
+        let Some(solved) = tally.solve(design.solve()) else {
+            continue;
         };
-        solved_ok += 1;
 
         let planes = design.planes_from_solved(&solved);
         if !matches!(
@@ -313,7 +297,14 @@ fn run_solve_dependent_checks(rows: &[AscRow]) {
 
     let elapsed = start.elapsed();
     // Only a design whose file parsed was solved, so only those divide the time.
-    let per_design = elapsed.as_secs_f64() / attempted.max(1) as f64;
+    let per_design = tally.seconds_per_design(elapsed);
+    let SolveTally {
+        attempted,
+        solved_ok,
+        missing_anchor,
+        other_solve_error,
+        ..
+    } = tally;
     println!(
         "=== Checks 1+2 (need a solve) -- sample of {} designs, {attempted} parsed ===",
         sample.len()
@@ -339,13 +330,5 @@ fn run_solve_dependent_checks(rows: &[AscRow]) {
     }
     if let Some((detail_id, w)) = undersized_example {
         println!("  example (detail_id={detail_id}): {w}");
-    }
-}
-
-fn pct(n: usize, total: usize) -> f64 {
-    if total == 0 {
-        0.0
-    } else {
-        100.0 * n as f64 / total as f64
     }
 }

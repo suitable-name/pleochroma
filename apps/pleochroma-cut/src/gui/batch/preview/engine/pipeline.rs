@@ -30,10 +30,7 @@ pub(super) fn push_due(last: Option<Instant>, now: Instant) -> bool {
 }
 
 /// The share of `busy_ns` in `busy_ns + wait_ns` as a whole percent, `None` when both are zero.
-#[cfg_attr(
-    not(any(feature = "gpu", test)),
-    expect(dead_code, reason = "only the GPU stream lanes read the busy share")
-)]
+#[cfg(any(feature = "gpu", test))]
 #[must_use]
 pub(super) fn busy_percent(busy_ns: u64, wait_ns: u64) -> Option<u32> {
     let total = u128::from(busy_ns) + u128::from(wait_ns);

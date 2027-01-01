@@ -1,0 +1,61 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { TiltVideoExportModel } from "../models/tilt.slint";
+import { SegmentPill } from "pill_button.slint";
+import { TipBox } from "tip_box.slint";
+
+// The Step field of a tilt video. The model of the dialog owns the text; Rust reads it.
+export component TiltStepField inherits VerticalLayout {
+    in-out property <string> text;
+    in property <bool> enabled: true;
+    // Why the controls are greyed out; empty while they are not.
+    in property <string> reason;
+    // The field has the keyboard.
+    in-out property <bool> held: false;
+    // The text changed, or the field got or lost the keyboard.
+    callback edited();
+    spacing: 2px;
+    Text { text: "Step (°, 0.01-5.0)"; font-size: 10px; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+    TipBox {
+        hint: "The tilt between two frames, from 0.01 to 5 degrees. Smaller steps make a longer, smoother video.";
+        reason: root.reason;
+        height: 26px;
+        width: 84px;
+        background: Theme.surface-chip;
+        border-radius: Theme.radius-sm;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+        LineEdit {
+            accessible-label: "Step Between Frames in Degrees";
+            enabled: root.enabled;
+            text <=> root.text;
+            edited(typed) => { root.edited(); }
+            changed has-focus => {
+                root.held = self.has-focus;
+                root.edited();
+            }
+        }
+    }
+}
+
+// The five step chips beside it. A chip writes the same text the field shows.
+export component TiltStepChips inherits HorizontalLayout {
+    in-out property <string> text;
+    in property <bool> enabled: true;
+    // Why the chips are greyed out; empty while they are not.
+    in property <string> reason;
+    callback edited();
+    spacing: 6px;
+    for chip in [0.05, 0.1, 0.25, 0.5, 1.0]: SegmentPill {
+        height: 24px;
+        enabled: root.enabled;
+        reason: root.reason;
+        text: "" + chip;
+        hint: "Step by " + chip + " degrees between frames.";
+        selected: Math.abs(TiltVideoExportModel.step_value(root.text) - chip) < 0.001;
+        picked => {
+            root.text = "" + chip;
+            root.edited();
+        }
+    }
+}

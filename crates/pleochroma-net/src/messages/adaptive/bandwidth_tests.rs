@@ -73,6 +73,7 @@ fn a_faster_sample_moves_the_estimate_slowly() {
     assert!(near(e.estimate().unwrap(), 115.0));
 }
 
+/// one write the send buffer absorbed counts for at most twice the estimate.
 #[test]
 fn a_write_at_memory_speed_cannot_jump_a_slow_link_to_the_fast_tiers() {
     // The send buffer absorbed three 1 MiB writes in 400 microseconds each (~21 Gbit/s)

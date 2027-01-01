@@ -1,94 +1,117 @@
 //! Which geometry to hand the solid preview after an edit, chosen automatically among
-//! three tiers of freshness.
+//! four outcomes.
 //!
-//! Pure: no threads and no `RedrawGate`. [`plan_preview`] is a plain function, and the
+//! Pure: no threads and no `RedrawGate`. [`plan_preview_limited`] is a plain function, and the
 //! desktop's plan worker (`apps/pleochroma-cut`, `preview_state`) is its caller.
 //!
-//! # The three tiers
+//! # The outcomes
 //!
 //! 1. **Pinned.** Every tier is
-//!    [`pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference`] and the design
-//!    holds no tier target ([`is_pinned`]) -- each mast is read directly off its own
-//!    constraint, no solver call, so the design previews instantly regardless of tier
-//!    count. Checked first. A design with a target is never pinned: its target tier holds
-//!    a placeholder mast that only the solve resolves.
-//! 2. **Fresh.** At least one tier is free, `last_solved` is aligned with `design`'s
-//!    current tier count (the precondition `resolve_dirty` panics on otherwise), and
-//!    [`DirtySolver::resolve_dirty`] finishes within `budget`. The real solver's
-//!    `resolve_dirty` is a full solve of the design (neither `last_solved` nor the dirty set
-//!    changes its result or its cost), so this tier is no cheaper than the full solve below.
-//! 3. **Stale.** Same call as tier 2, but wall time exceeds `budget`. The solve can't
-//!    be interrupted mid-flight, so "over budget" is only known once the result is in
-//!    hand. That fresh result is still chained forward as [`PreviewPlan::solved`] (so
-//!    the NEXT call doesn't repeat the same slow resolve), but this frame draws the
-//!    OLD (`previous`) planes so the user sees the last solid actually finished.
-//!    `pending` names every dirty tier, for the caller's overlay.
+//!    [`pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference`] with a finite
+//!    mast and the design holds no tier target ([`is_pinned`]) -- each mast is read
+//!    directly off its own constraint, no solver call, so the design previews instantly
+//!    regardless of tier count. Checked first. A design with a target is never pinned: its
+//!    target tier holds a placeholder mast that only the solve resolves.
+//! 2. **Fresh.** At least one tier is free and the solve finished: the planes, the tools
+//!    and the masts handed back are those of the solve of this design, however long it
+//!    took. The [`PlanBasis`] says what the masts at hand are: [`PlanBasis::Current`] is the
+//!    solve of this very design (only `preview::view::replan_basis` builds it, from the
+//!    design the masts were solved for, `Design::solves_like`): no solver is called and
+//!    they are drawn as they are. [`PlanBasis::Chain`] is the masts of an earlier design
+//!    and the tiers the edit touched: [`DirtySolver::resolve_dirty`] runs, whatever the
+//!    dirty set holds (an empty set included, because an edit outside the tiers, the
+//!    preform or the girdle width, moves masts too). The real solver's `resolve_dirty` is
+//!    a full solve of the design (neither the masts nor the dirty set changes its result
+//!    or its cost).
+//! 3. **Failed tiers.** The solve finished but the solver could not place a tier (the
+//!    design is above the solver's plane cap, so every free tier carries a placeholder
+//!    mast): [`Freshness::FailedTiers`], planned like an unsolvable design.
+//! 4. **Unsolvable.** The solve returned a [`pleochroma_cut_core::DesignSolveError`]:
+//!    [`Freshness::Unsolvable`].
 //!
-//! `last_solved` missing or misaligned (an `AddTier`/`RemoveTier` edit, which can
-//! never resolve against the earlier masts) falls back to a full
-//! [`pleochroma_cut_core::Design::solve`];
-//! a successful full solve is authoritative regardless of timing, reported
-//! [`Freshness::Fresh`] too. Either path failing with [`pleochroma_cut_core::DesignSolveError`]
-//! reports [`Freshness::Unsolvable`], falling back to the `last_solved` planes when they
-//! still describe this design. A `last_solved` that does not (it predates an add or
-//! remove) cannot be drawn, so `PreviewPlan::planes` is then empty and the renderer
-//! keeps its last closed stone; it never panics, since the plan worker runs this.
+//! Masts missing or misaligned (an `AddTier`/`RemoveTier` edit, which can
+//! never resolve against the earlier masts) fall back to a full
+//! [`pleochroma_cut_core::Design::solve`]. Either path failing with
+//! [`pleochroma_cut_core::DesignSolveError`], or finishing with failed tiers, reports
+//! [`Freshness::Unsolvable`] / [`Freshness::FailedTiers`], falling back to the
+//! previous masts' planes when they still describe this design. Masts that do
+//! not (they predate an add or remove) cannot be drawn, so `PreviewPlan::planes` is then
+//! empty and the renderer keeps its last closed stone; it never panics, since the plan
+//! worker runs this. The plan then carries no masts.
 //!
 //! # The Cut slider
 //!
-//! [`CutLimit`] says how much of the cut to draw: the finished stone, the flat tiers up to
-//! one index (the web slider), or the stone after k cutting steps with `0` the rough
-//! ([`plan_preview_limited`]). [`display_geometry`] gives any redraw path the same planes
-//! and tools for a limit, so they cannot disagree.
+//! [`CutLimit`] says how much of the cut to draw: the finished stone, or the stone after k
+//! cutting steps with `0` the rough ([`plan_preview_limited`]). [`display_geometry`] gives
+//! any redraw path the same planes and tools for a limit, so they cannot disagree.
 //!
-//! # The injected [`Clock`]
+//! The rough needs no masts, so it is drawn from the design alone and is a valid stone
+//! whatever the solve says: [`PreviewPlan::held_over`] is `false` there.
 //!
-//! Tier 2/3's budget check needs a wall-clock reading, but this crate must stay
-//! `Instant::now`-free (`std::time::Instant::now()` panics at runtime on
-//! `wasm32-unknown-unknown` -- see the crate README), so [`plan_preview`] takes a
-//! `&dyn Clock` rather than calling `std::time::Instant::now()` itself. The desktop
-//! passes a small `std::time::Instant`-backed implementation of its own (see
-//! `apps/pleochroma-cut/src/gui/solid_preview/preview_state/plan_worker.rs`); a web
-//! caller passes one backed by `performance.now()`.
+//! # No clock
+//!
+//! The solver call is synchronous and cannot be interrupted, so the planner never
+//! measures how long it took: the finished solve is always the one drawn. This crate also
+//! stays `Instant::now`-free (`std::time::Instant::now()` panics at runtime on
+//! `wasm32-unknown-unknown` -- see the crate README).
 
-use glam::{DVec3, Vec3};
+use glam::{DVec3, DVec4, Vec3};
 use pleochroma::geometry::{
     ToolPrimitive,
-    cuts::StandardGemCuts,
     meet_solver::{MeetConstraint, SolveStrategy, SolvedTier},
 };
 use pleochroma_cut_core::{
-    Design, DesignSolveError,
+    AlignedMasts, Design, DesignSolveError,
     design::{TierRef, ToolPlacements},
 };
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
-/// Default over-budget threshold for [`plan_preview`]'s tier-2/3 decision.
-///
-/// `50` ms is a UI-responsiveness budget, not a guarantee that every design resolves
-/// within it. A 103-tier design with almost no anchors takes 2.13 s to resolve (see
-/// `tests::timing_resolve_dirty_on_crackotto_step_103_tier`), the case tier 3
-/// (`Freshness::Stale`) exists for. A budget loose enough to tolerate that would make
-/// ordinary edits feel sluggish.
-pub const DEFAULT_PREVIEW_BUDGET: Duration = Duration::from_millis(50);
-
-/// A monotonic clock injected into [`plan_preview`]'s tier-2/3 budget check --
-/// see the module doc comment for why this crate never calls
-/// `std::time::Instant::now()` directly.
-///
-/// Only ever read twice in a row (immediately before and after one
-/// [`DirtySolver::resolve_dirty`] call) and the two readings' difference is all
-/// [`plan_preview`] uses, so an implementation just needs a consistent,
-/// monotonically non-decreasing "now" -- never wall-clock time, and never compared
-/// across two different `Clock` values.
-pub trait Clock {
-    /// Milliseconds since an arbitrary, implementation-chosen origin.
-    fn now_ms(&self) -> f64;
+/// What [`plan_preview_limited`] starts from: the masts at hand and what they are.
+#[derive(Debug, Clone, Copy)]
+pub enum PlanBasis<'a> {
+    /// These masts are the solve of this very design: nothing is solved. Built only from
+    /// the design the masts were solved for (`preview::view::replan_basis`).
+    Current(&'a [SolvedTier]),
+    /// The masts of an earlier design and the tiers the edit touched. Always solves
+    /// ([`DirtySolver::resolve_dirty`]), also with an empty set: an edit outside the tiers
+    /// moves masts too.
+    Chain {
+        /// The earlier design's masts.
+        previous: &'a [SolvedTier],
+        /// The tiers the edit touched.
+        dirty: &'a BTreeSet<usize>,
+    },
+    /// No masts: only a full [`pleochroma_cut_core::Design::solve`] can plan this design.
+    FullSolve,
 }
 
-/// Abstracts [`pleochroma_cut_core::Design::resolve_dirty`] so [`plan_preview`] is testable:
-/// a fake implementation can return canned results.
+impl<'a> PlanBasis<'a> {
+    /// The masts at hand, the stone held over when nothing solves.
+    #[must_use]
+    pub const fn masts(self) -> Option<&'a [SolvedTier]> {
+        match self {
+            Self::Current(masts) => Some(masts),
+            Self::Chain { previous, .. } => Some(previous),
+            Self::FullSolve => None,
+        }
+    }
+}
+
+/// Abstracts the solves [`plan_preview_limited`] makes, so it is testable.
+///
+/// The two calls are [`pleochroma_cut_core::Design::solve`] and
+/// [`pleochroma_cut_core::Design::resolve_dirty`]; a fake implementation can return canned
+/// results and count its calls.
 pub trait DirtySolver {
+    /// The full solve of `design`, for a plan with no masts that line up with it.
+    ///
+    /// # Errors
+    ///
+    /// See [`pleochroma_cut_core::Design::solve`]'s own `# Errors` section.
+    fn solve(&self, design: &Design) -> Result<Vec<SolvedTier>, DesignSolveError> {
+        design.solve()
+    }
+
     /// # Errors
     ///
     /// See [`pleochroma_cut_core::Design::resolve_dirty`]'s own `# Errors` section.
@@ -116,73 +139,156 @@ impl DirtySolver for RealSolver {
     }
 }
 
-/// Which of the module doc comment's three tiers [`plan_preview`] chose, and why.
+/// One tier the solver could not place: it carries a placeholder mast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedTier {
+    /// The tier's index in `Design::tiers`.
+    pub index: usize,
+    /// The tier's name (`tier N` when the index is past the tier list).
+    pub name: String,
+    /// The solver's own reason, [`SolvedTier::detail`].
+    pub detail: String,
+}
+
+/// Which of the module doc comment's outcomes [`plan_preview_limited`] chose, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Freshness {
     /// No solver call was made.
     Pinned,
-    /// Solved within budget.
+    /// Solved, or the masts were already current.
     Fresh,
-    /// `pending` is the `dirty` set, for the caller's overlay/banner.
-    Stale { pending: BTreeSet<usize> },
+    /// The solve finished with tiers the solver could not place; the stone is not drawn
+    /// as solved.
+    FailedTiers(Vec<FailedTier>),
     /// See [`pleochroma_cut_core::DesignSolveError`].
     Unsolvable(DesignSolveError),
 }
 
-/// [`plan_preview`]'s result: what to draw, what to remember as `last_solved` next
+impl Freshness {
+    /// The status line of a plan that is not drawn as solved: `Preview cannot be
+    /// solved: <reason>.`, `None` for [`Self::Pinned`] and [`Self::Fresh`].
+    ///
+    /// A failed solve gives the error's own words; failed tiers name each tier with the
+    /// solver's reason, tiers with the same reason together.
+    #[must_use]
+    pub fn unsolvable_status(&self) -> Option<String> {
+        let reason = match self {
+            Self::Pinned | Self::Fresh => return None,
+            Self::Unsolvable(err) => err.to_string(),
+            Self::FailedTiers(failed) => failed_tiers_reason(failed),
+        };
+        Some(format!(
+            "Preview cannot be solved: {}.",
+            reason.trim_end_matches('.')
+        ))
+    }
+}
+
+/// `tier A, B failed: <reason>` for each distinct reason, joined by `; `.
+fn failed_tiers_reason(failed: &[FailedTier]) -> String {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for tier in failed {
+        match groups
+            .iter_mut()
+            .find(|(detail, _)| *detail == tier.detail.as_str())
+        {
+            Some((_, names)) => names.push(tier.name.as_str()),
+            None => groups.push((tier.detail.as_str(), vec![tier.name.as_str()])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(detail, names)| {
+            let noun = if names.len() == 1 { "tier" } else { "tiers" };
+            format!("{noun} {} failed: {detail}", names.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// [`plan_preview_limited`]'s result: what to draw, what to remember as `last_solved` next
 /// call, and why.
 #[derive(Debug, Clone)]
 pub struct PreviewPlan {
     /// The plane arrangement to draw THIS frame, in the same `(normal, offset)` `f32`
     /// convention `mesh_cache::MeshCache::get_or_build` takes.
     pub planes: Vec<(Vec3, f32)>,
-    /// The mast list to pass as `last_solved` next call -- can be newer than `planes`
-    /// (see [`Freshness::Stale`]).
+    /// The concave tools subtracted from `planes`, from the same masts as `planes`;
+    /// empty for a planar design.
+    pub tools: Vec<ToolPrimitive>,
+    /// `(concave tier, placement)` of each tool, parallel to `tools`.
+    pub placements: ToolPlacements,
+    /// The mast list to pass as `last_solved` next call. `None` when nothing solved (an
+    /// unsolvable design or failed tiers): the planes, if any, are then those of the
+    /// `last_solved` the call was given.
     pub solved: Option<Vec<SolvedTier>>,
-    /// Whether `planes` matches the newest solve or is stale.
+    /// How the plan came about.
     pub freshness: Freshness,
+    /// Whether the drawn planes rest on masts that are not the masts of this design: the
+    /// plan is [`Freshness::Unsolvable`] or [`Freshness::FailedTiers`] and the limit shows
+    /// at least one tier ([`CutLimit::shows_a_tier`]). The rough rests on no mast, so it is
+    /// never held over, and a picture that is held over is dimmed.
+    pub held_over: bool,
 }
 
 /// Narrows a [`pleochroma_cut_core::Design::planes_from_solved`] result to the `f32`
 /// convention used across the preview modules.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the preview's GPU/storage precision; plane normals and offsets are in the normal float range"
-)]
 fn narrow_planes(planes: Vec<(DVec3, f64)>) -> Vec<(Vec3, f32)> {
     planes
         .into_iter()
-        .map(|(n, m)| (Vec3::new(n.x as f32, n.y as f32, n.z as f32), m as f32))
+        .map(|(n, m)| {
+            let narrowed = DVec4::new(n.x, n.y, n.z, m).as_vec4();
+            (narrowed.truncate(), narrowed.w)
+        })
         .collect()
 }
 
-/// Which flat tiers the "show through tier N" slider shows, indexed like
-/// `design.tiers`.
-///
-/// A planar design (no concave tiers) keeps its stored order: tiers `0..=cutoff` -- this is
-/// the web slider's "show through tier N of the table"; the desktop Cut slider uses
-/// [`CutLimit::Steps`], which follows [`Design::cutting_order`] for every design. With
-/// concave tiers this slider walks [`Design::cutting_order`] too: the shown flat
-/// tiers are those cut up to and including flat tier `cutoff`, so the planes and the
-/// concave tools of one frame always describe the same step of the cut. For a design
-/// stored in cutting order the two rules agree.
-pub(crate) fn visible_flat_tiers(design: &Design, cutoff: usize) -> Vec<bool> {
-    let count = design.tiers.len();
-    if design.concave_tiers.is_empty() {
-        return (0..count).map(|i| i <= cutoff).collect();
+/// Which tiers the stone of a partial cut has, flat and concave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutTiers {
+    /// Per flat tier (indexed like `design.tiers`), whether the cut has it.
+    pub flat: Vec<bool>,
+    /// Per concave tier (indexed like `design.concave_tiers`), whether the cut has it.
+    pub concave: Vec<bool>,
+}
+
+impl CutTiers {
+    /// Whether the cut hides `tier`. A tier the cut does not know is not hidden.
+    #[must_use]
+    pub fn hides(&self, tier: TierRef) -> bool {
+        let kept = match tier {
+            TierRef::Flat(index) => self.flat.get(index),
+            TierRef::Concave(index) => self.concave.get(index),
+        };
+        kept.copied() == Some(false)
     }
-    let order = design.cutting_order();
-    let Some(step) = order.iter().position(|t| *t == TierRef::Flat(cutoff)) else {
-        // A cutoff past the last flat tier (or a stale one) means "every tier".
-        return vec![true; count];
+}
+
+/// Which tiers, of both kinds, the stone of `limit` contains, `None` for the finished stone
+/// (every tier).
+#[must_use]
+pub fn limit_cut_tiers(design: &Design, limit: CutLimit) -> Option<CutTiers> {
+    let CutLimit::Steps(steps) = limit else {
+        return None;
     };
-    let mut visible = vec![false; count];
-    for tier in &order[..=step] {
-        if let TierRef::Flat(i) = tier {
-            visible[*i] = true;
+    let order = design.preview_steps();
+    if steps >= order.len() {
+        return None;
+    }
+    let mut cut = CutTiers {
+        flat: vec![false; design.tiers.len()],
+        concave: vec![false; design.concave_tiers.len()],
+    };
+    for step in &order[..steps] {
+        let slot = match *step {
+            TierRef::Flat(index) => cut.flat.get_mut(index),
+            TierRef::Concave(index) => cut.concave.get_mut(index),
+        };
+        if let Some(slot) = slot {
+            *slot = true;
         }
     }
-    visible
+    Some(cut)
 }
 
 /// Which flat tiers (indexed like `design.tiers`) the planes of `limit` contain, `None`
@@ -194,57 +300,7 @@ pub(crate) fn visible_flat_tiers(design: &Design, cutoff: usize) -> Vec<bool> {
 /// removed, in order.
 #[must_use]
 pub fn limit_visible_tiers(design: &Design, limit: CutLimit) -> Option<Vec<bool>> {
-    match limit {
-        CutLimit::Finished => None,
-        CutLimit::ThroughTier(cutoff) => Some(visible_flat_tiers(design, cutoff)),
-        CutLimit::Steps(steps) => {
-            let order = design.preview_steps();
-            if steps >= order.len() {
-                return None;
-            }
-            let mut visible = vec![false; design.tiers.len()];
-            for step in &order[..steps] {
-                if let TierRef::Flat(index) = step
-                    && let Some(slot) = visible.get_mut(*index)
-                {
-                    *slot = true;
-                }
-            }
-            Some(visible)
-        }
-    }
-}
-
-/// `planes` of `design` restricted to the flat tiers `visible` marks (the preform's
-/// planes are always kept): [`Design::planes_from_solved`] with each tier's own slice
-/// of facet planes dropped when the tier is hidden. Tier slices are located exactly as
-/// `Design::tier_for_plane_index` does, by the plane count of each schedule prefix.
-fn planes_of_visible_tiers(
-    design: &Design,
-    solved: &[SolvedTier],
-    visible: &[bool],
-) -> Vec<(DVec3, f64)> {
-    let planes = design.planes_from_solved(solved);
-    let preform_len = design.preform.planes().len();
-    let schedule = design.to_asc_schedule_from_solved(solved);
-    let boundaries: Vec<usize> = (0..schedule.tiers.len())
-        .map(|i| {
-            let mut prefix = schedule.clone();
-            prefix.tiers.truncate(i + 1);
-            StandardGemCuts::from_asc_schedule(&prefix).len()
-        })
-        .collect();
-    planes
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| {
-            index
-                .checked_sub(preform_len)
-                .and_then(|local| boundaries.iter().position(|&end| local < end))
-                .is_none_or(|tier| visible.get(tier).copied().unwrap_or(true))
-        })
-        .map(|(_, plane)| plane)
-        .collect()
+    limit_cut_tiers(design, limit).map(|cut| cut.flat)
 }
 
 /// How much of the cut the preview draws: the Cut slider's position, in the one
@@ -254,9 +310,6 @@ pub enum CutLimit {
     /// Every tier: the finished stone.
     #[default]
     Finished,
-    /// The flat tiers up to and including this index into `Design::tiers`: the web
-    /// app's slider, and what [`plan_preview`]'s `tier_cutoff` means.
-    ThroughTier(usize),
     /// The stone after this many cutting steps ([`Design::preview_steps`]); `0` is
     /// the rough, the preform alone. A count at or past the last step is the
     /// finished stone.
@@ -264,13 +317,13 @@ pub enum CutLimit {
 }
 
 impl CutLimit {
-    /// The limit [`plan_preview`]'s `tier_cutoff` argument stands for.
+    /// Whether the limit draws at least one tier of the cut: everything but the rough.
+    ///
+    /// The rough is the preform alone and rests on no mast, so a design that does not solve
+    /// still has a valid rough to show ([`PreviewPlan::held_over`]).
     #[must_use]
-    pub const fn from_tier_cutoff(tier_cutoff: Option<usize>) -> Self {
-        match tier_cutoff {
-            Some(through_tier) => Self::ThroughTier(through_tier),
-            None => Self::Finished,
-        }
+    pub const fn shows_a_tier(self) -> bool {
+        !matches!(self, Self::Steps(0))
     }
 }
 
@@ -297,12 +350,51 @@ pub struct DisplayGeometry {
 /// ([`CutLimit::Steps`] of `0`), which needs no masts. Tools that do not resolve (an
 /// invalid concave tier, too many placements) are left out: the flat stone is truthful,
 /// a half-resolved set of tools is not.
+///
+/// The finished stone builds the flat arrangement once, for the planes and for the tools
+/// that are measured against it ([`Design::geometry_from_solved`]).
 #[must_use]
 pub fn display_geometry(
     design: &Design,
     solved: &[SolvedTier],
     limit: CutLimit,
 ) -> DisplayGeometry {
+    display_geometry_with(design, solved, limit, &flat_planes)
+}
+
+/// [`Design::planes_from_aligned`] of `solved`, or no planes when `solved` is not aligned
+/// with `design.tiers` (the empty value this module draws for an unusable mast list).
+fn flat_planes(design: &Design, solved: &[SolvedTier]) -> Vec<(DVec3, f64)> {
+    AlignedMasts::new(design, solved).map_or_default(|masts| design.planes_from_aligned(&masts))
+}
+
+/// Builds the flat arrangement of planes of a design from its solved tiers.
+type PlaneBuilder<'a> = dyn Fn(&Design, &[SolvedTier]) -> Vec<(DVec3, f64)> + 'a;
+
+/// [`display_geometry`] with the builder of the flat arrangement as a parameter (production
+/// passes the design's own [`Design::planes_from_solved`]), so a test can count how often
+/// the finished stone builds it: once, for the planes and for the tools measured against
+/// them.
+fn display_geometry_with(
+    design: &Design,
+    solved: &[SolvedTier],
+    limit: CutLimit,
+    build_planes: &PlaneBuilder<'_>,
+) -> DisplayGeometry {
+    if matches!(limit, CutLimit::Finished) && solved.len() == design.tiers.len() {
+        let planes = build_planes(design, solved);
+        return match design.concave_tools_from_planes(&planes) {
+            Ok((tools, placements)) => DisplayGeometry {
+                planes,
+                tools,
+                placements,
+            },
+            Err(_) => DisplayGeometry {
+                planes,
+                ..DisplayGeometry::default()
+            },
+        };
+    }
     let planes = planes_for_display(design, solved, limit);
     let (tools, placements) = display_tools(design, solved, limit);
     DisplayGeometry {
@@ -312,14 +404,10 @@ pub fn display_geometry(
     }
 }
 
-/// The single choice of "the full arrangement" vs. "truncated" (the "show through tier N"
-/// and Cut-step sliders), shared by every branch of [`plan_preview_limited`] so the
-/// decision lives in one place.
+/// The single choice of "the full arrangement" vs. "truncated" (the Cut slider), shared by
+/// every branch of [`plan_preview_limited`] so the decision lives in one place.
 ///
-/// [`CutLimit::Finished`] reproduces [`Design::planes_from_solved`] exactly. A planar
-/// [`CutLimit::ThroughTier`] truncates by stored position
-/// ([`Design::planes_through_tier`]); a design with concave tiers follows
-/// [`visible_flat_tiers`], the same rule that picks the concave tools.
+/// [`CutLimit::Finished`] reproduces [`Design::planes_from_solved`] exactly.
 /// [`CutLimit::Steps`] follows [`Design::try_planes_after_steps`].
 ///
 /// A `solved` that is not aligned with `design.tiers` yields no planes instead of
@@ -334,25 +422,7 @@ fn planes_for_display(
             .try_planes_after_steps(solved, steps)
             .unwrap_or_default();
     }
-    if solved.len() != design.tiers.len() {
-        return Vec::new();
-    }
-    let CutLimit::ThroughTier(through_tier) = limit else {
-        return design.planes_from_solved(solved);
-    };
-    if design.concave_tiers.is_empty() {
-        return design.planes_through_tier(solved, through_tier);
-    }
-    let visible = visible_flat_tiers(design, through_tier);
-    let is_stored_prefix = visible
-        .iter()
-        .enumerate()
-        .all(|(i, &shown)| shown == (i <= through_tier));
-    if is_stored_prefix {
-        design.planes_through_tier(solved, through_tier)
-    } else {
-        planes_of_visible_tiers(design, solved, &visible)
-    }
+    flat_planes(design, solved)
 }
 
 /// The concave tools to draw with [`display_geometry`]'s planes, and their placements.
@@ -361,10 +431,8 @@ fn planes_for_display(
 /// frame byte-identical), when `solved` is not aligned with the flat tiers, and when the
 /// concave tiers do not resolve.
 ///
-/// For [`CutLimit::ThroughTier`] the tools are those that precede the first hidden flat
-/// tier in cutting order, where "hidden" is [`visible_flat_tiers`]'s rule -- the one that
-/// truncates the planes of the same frame, so a groove is never drawn into planes the
-/// slider has removed. [`CutLimit::Steps`] takes the concave tiers among its first steps.
+/// [`CutLimit::Steps`] takes the concave tiers among its first steps, so a groove is never
+/// drawn into planes the slider has removed.
 #[must_use]
 pub fn display_tools(
     design: &Design,
@@ -377,19 +445,6 @@ pub fn display_tools(
     let resolved = match limit {
         CutLimit::Finished => design.concave_tools_from_solved(solved),
         CutLimit::Steps(steps) => design.concave_tools_after_steps(solved, steps),
-        CutLimit::ThroughTier(cutoff) => {
-            // The first hidden flat tier in cutting order is the boundary; with no
-            // hidden tier everything is shown.
-            let visible = visible_flat_tiers(design, cutoff);
-            let boundary = design
-                .cutting_order()
-                .into_iter()
-                .find(|tier| matches!(tier, TierRef::Flat(i) if !visible[*i]));
-            boundary.map_or_else(
-                || design.concave_tools_from_solved(solved),
-                |first_hidden| design.concave_tools_through_tier(solved, first_hidden),
-            )
-        }
     };
     resolved.unwrap_or_default()
 }
@@ -401,6 +456,9 @@ pub fn display_tools(
 /// the width, a center point) is authored as `ScaleReference(0.0)`, a placeholder, and
 /// `Design::solve` resolves the real mast from `tier_targets`; reading that tier off its
 /// constraint would draw it at mast 0.0. So a design with a target is never pinned.
+///
+/// A pinned design whose mast is not finite is still reported pinned here, but
+/// [`plan_preview_limited`] plans it through the solve, which names the non-finite input.
 #[must_use]
 pub fn is_pinned(design: &Design) -> bool {
     design.tier_targets.is_empty()
@@ -411,160 +469,133 @@ pub fn is_pinned(design: &Design) -> bool {
 }
 
 /// Every tier's mast read directly off its own [`MeetConstraint::ScaleReference`] --
-/// tier 1 of the module doc comment. Panics if any tier is not `ScaleReference`.
-fn masts_from_pinned_tiers(design: &Design) -> Vec<SolvedTier> {
+/// the pinned outcome of the module doc comment -- as the solver reports it
+/// ([`SolvedTier::given`]: the absolute value, the solver's own detail text).
+///
+/// `None` when a tier is not a `ScaleReference` or its mast is not finite: only a solve
+/// can say what to do with such a design.
+fn masts_from_pinned_tiers(design: &Design) -> Option<Vec<SolvedTier>> {
     design
         .tiers
         .iter()
-        .map(|tier| {
-            let MeetConstraint::ScaleReference(mast) = &tier.constraint else {
-                unreachable!(
-                    "masts_from_pinned_tiers: caller must confirm every tier is \
-                     ScaleReference first"
-                );
-            };
-            SolvedTier {
-                mast: *mast,
-                strategy: SolveStrategy::ScaleReference,
-                detail: "pinned (ScaleReference)".to_string(),
+        .map(|tier| match &tier.constraint {
+            MeetConstraint::ScaleReference(mast) if mast.is_finite() => {
+                Some(SolvedTier::given(mast.abs()))
             }
+            _ => None,
         })
         .collect()
 }
 
-/// Chooses which geometry to draw after an edit -- see the module doc comment for the
-/// three tiers this implements.
-///
-/// `dirty` is the set of tier indices the triggering edit touched; `last_solved` is the
-/// previous call's [`PreviewPlan::solved`], or `None` after an `AddTier`/`RemoveTier` edit.
-/// The solve of an aligned `last_solved` is a full solve of the design: `dirty` and
-/// `last_solved` do not make it cheaper, and only the alignment check uses them.
-///
-/// `clock` is only read around the tier-2/3 [`DirtySolver::resolve_dirty`] call --
-/// see the module doc comment for why this takes an injected [`Clock`] rather than
-/// reading `std::time::Instant::now()` itself.
-///
-/// `tier_cutoff` is the "show through tier N" viewport slider: `Some(n)` truncates
-/// every branch's drawn planes to `design.tiers[..=n]` (the preform's own planes
-/// are always kept) via [`Design::planes_through_tier`] instead of the full
-/// [`Design::planes_from_solved`] arrangement -- see [`planes_for_display`]. `None`
-/// draws the full arrangement.
-///
-/// A thin wrapper over [`plan_preview_limited`] with [`CutLimit::from_tier_cutoff`].
-#[must_use]
-pub fn plan_preview(
-    design: &Design,
-    last_solved: Option<&[SolvedTier]>,
-    dirty: &BTreeSet<usize>,
-    budget: Duration,
-    solver: &dyn DirtySolver,
-    clock: &dyn Clock,
-    tier_cutoff: Option<usize>,
-) -> PreviewPlan {
-    plan_preview_limited(
-        design,
-        last_solved,
-        dirty,
-        budget,
-        solver,
-        clock,
-        CutLimit::from_tier_cutoff(tier_cutoff),
-    )
+/// The tiers of `solved` the solver could not place, in tier order.
+fn failed_tiers(design: &Design, solved: &[SolvedTier]) -> Vec<FailedTier> {
+    solved
+        .iter()
+        .enumerate()
+        .filter(|(_, tier)| tier.strategy == SolveStrategy::Failed)
+        .map(|(index, tier)| FailedTier {
+            index,
+            name: design
+                .tiers
+                .get(index)
+                .map_or_else(|| format!("tier {}", index + 1), |t| t.name.clone()),
+            detail: tier.detail.clone(),
+        })
+        .collect()
 }
 
-/// [`plan_preview`] with the full [`CutLimit`] vocabulary: the desktop's Cut slider
-/// asks for "the stone after k cutting steps" ([`CutLimit::Steps`], `0` being the
-/// rough), which `tier_cutoff` cannot say.
+/// The plan that draws `solved` (the masts of this design) under `limit`.
+fn solved_plan(
+    design: &Design,
+    solved: Vec<SolvedTier>,
+    limit: CutLimit,
+    freshness: Freshness,
+) -> PreviewPlan {
+    let geometry = display_geometry(design, &solved, limit);
+    PreviewPlan {
+        planes: narrow_planes(geometry.planes),
+        tools: geometry.tools,
+        placements: geometry.placements,
+        solved: Some(solved),
+        freshness,
+        held_over: false,
+    }
+}
+
+/// The plan of a design that is not drawn as solved: the stone of `held` (the caller's
+/// `last_solved`) when it still describes this design, else nothing but the rough, and
+/// no masts. The renderer dims it and shows the status.
+fn held_over_plan(
+    design: &Design,
+    held: &[SolvedTier],
+    limit: CutLimit,
+    freshness: Freshness,
+) -> PreviewPlan {
+    let geometry = display_geometry(design, held, limit);
+    PreviewPlan {
+        planes: narrow_planes(geometry.planes),
+        tools: geometry.tools,
+        placements: geometry.placements,
+        solved: None,
+        freshness,
+        held_over: limit.shows_a_tier(),
+    }
+}
+
+/// Chooses which geometry to draw after an edit -- see the module doc comment for the
+/// outcomes this implements.
 ///
+/// `basis` is what the caller holds: [`PlanBasis::Current`] masts are the solve of this
+/// design and are drawn without a solver call; a [`PlanBasis::Chain`] (the previous call's
+/// [`PreviewPlan::solved`] and the tiers the edit touched) always solves, also with an
+/// empty dirty set; [`PlanBasis::FullSolve`] is for an `AddTier`/`RemoveTier` edit or no
+/// masts at all. The solve is a full solve of the design either way: the dirty set does not
+/// make it cheaper, and only the alignment check uses the masts.
+///
+/// `limit` is the Cut slider's position ([`CutLimit::Steps`], `0` being the rough).
 /// Whatever the limit, `solved` in the result is the newest solve of the WHOLE design
 /// (never truncated), so the next edit still has masts to diff against.
 #[must_use]
 pub fn plan_preview_limited(
     design: &Design,
-    last_solved: Option<&[SolvedTier]>,
-    dirty: &BTreeSet<usize>,
-    budget: Duration,
+    basis: PlanBasis<'_>,
     solver: &dyn DirtySolver,
-    clock: &dyn Clock,
     limit: CutLimit,
 ) -> PreviewPlan {
-    if is_pinned(design) {
-        let pinned = masts_from_pinned_tiers(design);
-        let planes = narrow_planes(planes_for_display(design, &pinned, limit));
-        return PreviewPlan {
-            planes,
-            solved: Some(pinned),
-            freshness: Freshness::Pinned,
-        };
+    if is_pinned(design)
+        && let Some(pinned) = masts_from_pinned_tiers(design)
+    {
+        return solved_plan(design, pinned, limit, Freshness::Pinned);
     }
 
     // Mismatch (or no previous solve) means an `AddTier`/`RemoveTier` edit happened;
     // a full solve is the only valid path.
-    let aligned_previous = last_solved.filter(|previous| previous.len() == design.tiers.len());
-
-    let Some(previous) = aligned_previous else {
-        return match design.solve() {
-            Ok(fresh) => {
-                let planes = narrow_planes(planes_for_display(design, &fresh, limit));
-                PreviewPlan {
-                    planes,
-                    solved: Some(fresh),
-                    freshness: Freshness::Fresh,
-                }
-            }
-            Err(err) => {
-                // `last_solved` is `None` or misaligned here (an aligned one took the
-                // `resolve_dirty` path below), so it cannot describe this design's tiers.
-                // `planes_for_display` draws nothing for it instead of panicking, since a
-                // panic would kill the plan worker. The renderer keeps its last closed
-                // stone and shows the status. The rough needs no masts, so it is drawn.
-                let planes = narrow_planes(planes_for_display(
-                    design,
-                    last_solved.unwrap_or(&[]),
-                    limit,
-                ));
-                PreviewPlan {
-                    planes,
-                    solved: None,
-                    freshness: Freshness::Unsolvable(err),
-                }
-            }
-        };
+    let aligned = |masts: &[SolvedTier]| masts.len() == design.tiers.len();
+    let result = match basis {
+        // The masts of this very design.
+        PlanBasis::Current(masts) if aligned(masts) => Ok(masts.to_vec()),
+        PlanBasis::Chain { previous, dirty } if aligned(previous) => {
+            solver.resolve_dirty(design, previous, dirty)
+        }
+        PlanBasis::Current(_) | PlanBasis::Chain { .. } | PlanBasis::FullSolve => {
+            solver.solve(design)
+        }
     };
 
-    let start_ms = clock.now_ms();
-    let result = solver.resolve_dirty(design, previous, dirty);
-    let elapsed = Duration::from_secs_f64((clock.now_ms() - start_ms).max(0.0) / 1000.0);
-
+    // The stone held over when nothing solved is the one the masts at hand describe; a list
+    // that is not aligned with this design draws nothing (`display_geometry`), and the
+    // renderer keeps its last closed stone. The rough needs no masts, so it is drawn.
+    let held = basis.masts().unwrap_or(&[]);
     match result {
-        Ok(new_solved) if elapsed <= budget => {
-            let planes = narrow_planes(planes_for_display(design, &new_solved, limit));
-            PreviewPlan {
-                planes,
-                solved: Some(new_solved),
-                freshness: Freshness::Fresh,
+        Ok(masts) => {
+            let failed = failed_tiers(design, &masts);
+            if failed.is_empty() {
+                solved_plan(design, masts, limit, Freshness::Fresh)
+            } else {
+                held_over_plan(design, held, limit, Freshness::FailedTiers(failed))
             }
         }
-        Ok(new_solved) => {
-            // Over budget: show the OLD planes, but chain the fresh (late) result
-            // forward as the next call's `last_solved`.
-            let planes = narrow_planes(planes_for_display(design, previous, limit));
-            PreviewPlan {
-                planes,
-                solved: Some(new_solved),
-                freshness: Freshness::Stale {
-                    pending: dirty.clone(),
-                },
-            }
-        }
-        Err(err) => {
-            let planes = narrow_planes(planes_for_display(design, previous, limit));
-            PreviewPlan {
-                planes,
-                solved: None,
-                freshness: Freshness::Unsolvable(err),
-            }
-        }
+        Err(err) => held_over_plan(design, held, limit, Freshness::Unsolvable(err)),
     }
 }
 

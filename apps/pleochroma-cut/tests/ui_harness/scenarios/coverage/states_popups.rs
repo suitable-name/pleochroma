@@ -2,7 +2,7 @@
 //!
 //! The picture toolbar's View menu on a narrow picture, its eight camera buttons on a wide one and
 //! its Export menu, the gestures card, the figures card (folded, with Contrast and the Zones
-//! (ASET-style) block, in the Simple interface and with its "How the Face-Up Figures Are Measured"
+//! (ASET-style) block, in the Simple interface and with its "How the Figures Are Measured"
 //! popover open), the problem banner and the render's status pill held by a running action; the
 //! Tiers tab of a library design held view-only, with the reason line and its buttons; the
 //! viewport's Show Overlays menu below 900 px; the command bar's Solve chevron, Baseline menu and
@@ -21,25 +21,32 @@
 //! `states_axis.rs` and `states_physics.rs` pass over them.
 
 use super::{
-    super::{Piece, dialogs, existing_install},
+    super::{Piece, existing_install},
+    common,
     overlay_states::{
-        Base, NONE, State, deny, design_tab, edit_tab, fold_panel, parameters,
-        parameters_stone_open, press,
+        Base, NONE, Scope, State, deny, design_tab, edit_tab, fold_panel, list_of, press_until,
+        seen, shows, simple_interface, state, text_mark, to_mark, wait_solved,
     },
-    state_pieces,
-    states_reach::scroll_scope,
+    state_pieces, states_simple_trims,
 };
 use crate::support::{
     Ctx, HarnessApp,
-    app::{pump, wait_until},
+    app::pump,
     smoke::{DenyMatch, DenyRule},
 };
 use pleochroma_cut::{
-    EditorModel, LibraryModel, ParametersModel, PreferencesModel, RenderJobsModel, SettingsModel,
-    SolidPreviewModel, ViewportModel,
+    SolidPreviewModel, ViewportModel, harness_routes::control::Control, harness_support,
 };
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use std::time::Duration;
+use slint::ComponentHandle;
+use uiprobe::AccessibleRole;
+
+mod panels;
+use panels::{panel_states, stone_states};
+
+mod status;
+
+mod view_only;
+use view_only::view_only_states;
 
 /// The pieces of this file: one `overlay:popups-*:<state>` piece per state.
 pub fn pieces() -> Vec<Piece> {
@@ -54,12 +61,36 @@ pub fn pieces() -> Vec<Piece> {
     for (group, states) in groups {
         all.extend(state_pieces(group, existing_install, states));
     }
+    all.extend(status::pieces());
+    all.push(view_only::no_reason_piece());
     all.push(Piece::new(
         "coverage_simple_trims",
         existing_install,
-        simple_trims,
+        states_simple_trims::simple_trims,
+    ));
+    all.push(Piece::new(
+        "coverage_message_dismissed",
+        existing_install,
+        message_dismissed,
     ));
     all
+}
+
+/// The message toast's close button hides it.
+fn message_dismissed(ctx: &mut Ctx<'_>) {
+    let ui = ctx.app.ui().clone_strong();
+    harness_support::raise_message(&ui, "info", "A note from the harness.");
+    pump(200);
+    let dismissed = press_until(
+        ctx.app,
+        Control::named("Dismiss this message"),
+        "the message is hidden",
+        || !ui.get_toast_visible(),
+    );
+    if let Err(why) = dismissed {
+        ctx.expect(false, "message-dismissed", why);
+    }
+    ctx.check_health("message dismissed");
 }
 
 /// A window narrower than both toolbar thresholds (900 px for the Show overlays, 1040 px of picture
@@ -70,13 +101,6 @@ const NARROW: (u32, u32) = (860, 3200);
 /// the camera buttons show one by one.
 const WIDE: (u32, u32) = (2400, 3200);
 
-/// Recompute is a Solve or a Deep Solve: a long job the passes leave alone.
-const DENY_RECOMPUTE: &[DenyRule] = &[deny(
-    DenyMatch::Contains,
-    "recompute",
-    "long job: Recompute starts a solve or an Optimize search",
-)];
-
 /// The Export menu's cutting sheet row asks for a file; `coverage_export_toolbar_menu` answers it.
 const DENY_SHEET: &[DenyRule] = &[deny(
     DenyMatch::Contains,
@@ -84,387 +108,363 @@ const DENY_SHEET: &[DenyRule] = &[deny(
     "opens a file dialog (driven by coverage_export_toolbar_menu)",
 )];
 
-/// Waits (real time, up to 8 s) until no solve runs, so a late refresh does not overwrite what a
-/// state sets afterwards.
-fn settle(a: &HarnessApp) {
-    let editor = a.ui().global::<EditorModel>();
-    let _ = wait_until(Duration::from_secs(8), || !editor.get_solve_running());
-    pump(400);
-}
-
 /// Narrows the main window (the layout re-flows at once).
 fn narrow(a: &HarnessApp) {
     a.set_size(NARROW.0, NARROW.1);
     pump(300);
 }
 
-/// Presses the picture toolbar's Export button, which opens the Export menu.
-fn open_export_menu(a: &HarnessApp) {
-    if !(press(a, "Export", Some("ExportButton")) || press(a, "Export", None)) {
-        println!("states_popups: the Export button was not pressed");
-    }
-    pump(250);
-}
+const DARK_SPLIT: &str = "Dark = Leak 9 % + Lost 12 %";
+/// Two rows of the Export menu.
+const RENDER_JOBS_ROW: Control<'_> =
+    Control::named("Render Jobs...").inside_component("ExportMenu");
+const CUTTING_SHEET_ROW: Control<'_> =
+    Control::named("Cutting Sheet (PDF)...").inside_component("ExportMenu");
 
-/// The picture shows a library design: view-only, as the picture of a row that was not opened for
-/// editing (`ViewportModel.view_owner` 2). Rust sets the owner when a row's planes land, which the
-/// passes never wait for, so it is set here; the editor's design stays open behind it.
-fn library_view(a: &HarnessApp) {
-    let viewport = a.ui().global::<ViewportModel>();
-    viewport.set_view_owner(2);
-    viewport.set_shows_editor_design(false);
-    pump(300);
+/// The picture toolbar's Export button, which opens the Export menu with its Render Jobs row.
+fn open_export_menu(a: &HarnessApp) -> Result<(), String> {
+    press_until(
+        a,
+        Control::named("Export"),
+        "the Export menu is open",
+        || shows(a, RENDER_JOBS_ROW),
+    )
 }
 
 /// The Design place with the picture in view mode `mode` (1 Path-Traced, 4 Ray-Traced), once the
 /// design's own solve is over.
-fn traced_view(a: &HarnessApp, mode: i32) {
+fn traced_view(a: &HarnessApp, mode: i32) -> Result<(), String> {
     design_tab(a);
-    settle(a);
-    a.ui().global::<SolidPreviewModel>().set_view_mode(mode);
+    wait_solved(a)?;
+    a.set_size(WIDE.0, WIDE.1);
+    let preview = a.ui().global::<SolidPreviewModel>();
+    if preview.get_view_mode() != mode {
+        preview.set_view_mode(mode);
+        preview.invoke_view_mode_changed(mode);
+    }
     pump(400);
+    common::require(
+        preview.get_view_mode() == mode,
+        "the requested traced view did not stay selected",
+    )
 }
 
 /// The Design place in Path-Traced view over a library design (the face-up figures card is the
 /// library design's) with the figures a finished render pushes: Contrast, the four zone shares and
-/// the line that splits Dark.
-fn measured_figures(a: &HarnessApp) {
-    traced_view(a, 1);
-    library_view(a);
+/// the line that splits Dark. The figures are written, so they count as synthetic.
+fn measured_figures(a: &HarnessApp) -> Result<(), String> {
+    traced_view(a, 1)?;
+    open_live_card(a)?;
+    crate::support::effects::synthetic("figures of a finished render");
     let viewport = a.ui().global::<ViewportModel>();
+    viewport.set_figures_measured(true);
+    viewport.set_figures_fire_measured(true);
+    viewport.set_figures_scintillation_measured(true);
     viewport.set_brilliance_pct(62.0);
     viewport.set_fire_index(0.42);
     viewport.set_scintillation_pct(61.0);
     viewport.set_windowing_pct(9.0);
     viewport.set_extinction_pct(29.0);
     viewport.set_contrast(27.3);
-    viewport.set_aset_shares(ModelRc::new(VecModel::from(vec![44.0, 19.0, 16.0, 21.0])));
-    viewport.set_aset_split_text("Dark = Leak 9 % + Lost 12 %".into());
+    viewport.set_aset_shares(list_of(vec![44.0, 19.0, 16.0, 21.0]));
+    viewport.set_aset_split_text(DARK_SPLIT.into());
     pump(300);
+    Ok(())
 }
 
-/// The picture held still by a running action: the render's status pill reads `reason` in view
-/// mode `mode`.
-fn held_pill(a: &HarnessApp, mode: i32, reason: &str) {
-    traced_view(a, mode);
-    a.ui()
-        .global::<ViewportModel>()
-        .set_render_hold_reason(reason.into());
-    pump(300);
+const fn live_card_control(label: &str) -> Control<'_> {
+    Control::named(label).inside_component("LiveFigures")
+}
+
+fn open_live_card(a: &HarnessApp) -> Result<(), String> {
+    design_tab(a);
+    common::library_view(a.ui())?;
+    let viewport = a.ui().global::<ViewportModel>();
+    common::require(
+        viewport.get_view_owner() == 2 && viewport.get_view_only(),
+        "the library row is not held on the picture",
+    )?;
+    let fold = live_card_control("Fold Figures");
+    let show = live_card_control("Show Figures");
+    if shows(a, show) {
+        press_until(a, show, "the held library row's figures unfold", || {
+            shows(a, fold) && !shows(a, show)
+        })?;
+    }
+    seen(a, fold)
 }
 
 // ---------------------------------------------------------------------------------------------
 // The picture
 // ---------------------------------------------------------------------------------------------
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table of states: each entry is a name, a scope and the steps that open it"
-)]
+/// Every state of the picture: the toolbar and its menus, the figures card, the banner and the
+/// status pill.
 fn picture_states() -> Vec<State> {
+    let mut all = toolbar_states();
+    all.extend(figures_states());
+    all
+}
+
+/// The View and Export menus, the narrow and wide toolbars and the gestures card.
+fn toolbar_states() -> Vec<State> {
+    let mut states = toolbar_menu_states();
+    states.extend(toolbar_width_and_gesture_states());
+    states
+}
+
+/// The menus of [`toolbar_states`].
+fn toolbar_menu_states() -> Vec<State> {
     vec![
-        State {
+        state(
             // Below 1040 px of picture the camera buttons fold into the View menu: the eight
             // poses (Reset Camera, Front, Top, Bottom, Left, Right, Fit, Turn 90 degrees);
             // Tilt Curve and Diagnostics lose their texts.
-            name: "Design, narrow, View menu",
-            base: Base::Design,
-            scope: Some("ViewMenu"),
-            deny: NONE,
-            open: |a| {
-                design_tab(a);
-                settle(a);
-                narrow(a);
-                if !press(a, "View", None) {
-                    println!("states_popups: the View button was not pressed");
-                }
-                pump(250);
+            "Design, narrow, View menu",
+            Base::Design,
+            Scope::Popup("ViewMenu"),
+            NONE,
+            |a| {
+                let turn = Control::named("Turn 90\u{b0}").inside_component("ViewMenu");
+                to_mark(a, turn, |a| {
+                    design_tab(a);
+                    wait_solved(a)?;
+                    narrow(a);
+                    press_until(a, Control::named("View"), "the View menu is open", || {
+                        shows(a, turn)
+                    })
+                })
             },
-        },
-        State {
+        ),
+        state(
+            // Below 900 px the overlay toggles fold into the Show menu; its entries keep the
+            // labels of the toggles.
+            "Design, narrow, Show menu",
+            Base::Design,
+            Scope::Popup("ShowMenu"),
+            NONE,
+            |a| {
+                let item = Control::component("ShowMenu");
+                to_mark(a, item, |a| {
+                    design_tab(a);
+                    wait_solved(a)?;
+                    narrow(a);
+                    press_until(
+                        a,
+                        Control::named("Show Overlays"),
+                        "the Show menu is open",
+                        || shows(a, item),
+                    )
+                })
+            },
+        ),
+        state(
             // The Export button opens the menu: Picture, Tilt Video, Cutting Sheet (PDF) and
             // Render Jobs. The sheet row asks for a file, which `coverage_export_toolbar_menu`
             // answers.
-            name: "Design, Export menu",
-            base: Base::Design,
-            scope: Some("ExportMenu"),
-            deny: DENY_SHEET,
-            open: |a| {
-                edit_tab(a);
-                settle(a);
-                open_export_menu(a);
+            "Design, Export menu",
+            Base::Design,
+            Scope::Popup("ExportMenu"),
+            DENY_SHEET,
+            |a| {
+                to_mark(a, RENDER_JOBS_ROW, |a| {
+                    edit_tab(a);
+                    wait_solved(a)?;
+                    open_export_menu(a)
+                })
             },
-        },
-        State {
+        ),
+        state(
             // With nothing of the editor's design on the picture the sheet row is disabled.
-            name: "Design, Export menu, library design",
-            base: Base::Design,
-            scope: Some("ExportMenu"),
-            deny: DENY_SHEET,
-            open: |a| {
-                design_tab(a);
-                settle(a);
-                library_view(a);
-                open_export_menu(a);
+            "Design, Export menu, library design",
+            Base::Library,
+            Scope::Popup("ExportMenu"),
+            DENY_SHEET,
+            |a| {
+                to_mark(a, RENDER_JOBS_ROW, |a| {
+                    common::library_view(a.ui())?;
+                    open_export_menu(a)
+                })?;
+                common::require(
+                    !shows(a, CUTTING_SHEET_ROW),
+                    "the cutting sheet row is enabled for a library design",
+                )
             },
-        },
-        State {
-            name: "Design, narrow toolbar",
-            base: Base::Design,
-            scope: Some("GemViewportToolbarActions"),
-            deny: NONE,
-            open: |a| {
-                traced_view(a, 1);
-                narrow(a);
-            },
-        },
-        State {
-            // The picture passes 1040 px with the side panel folded to its rail: the eight camera
-            // buttons, Tilt Curve and Diagnostics with their texts.
-            name: "Design, wide toolbar, eight camera buttons",
-            base: Base::Design,
-            scope: Some("GemViewportToolbarActions"),
-            deny: NONE,
-            open: |a| {
-                traced_view(a, 1);
-                fold_panel(a);
-                a.set_size(WIDE.0, WIDE.1);
-                pump(300);
-            },
-        },
-        State {
-            // The card opens by itself while the gestures were never seen; the state makes sure
-            // it is open, whatever the saved flag says.
-            name: "Design, gestures card",
-            base: Base::Design,
-            scope: Some("GesturesButton"),
-            deny: NONE,
-            open: |a| {
-                design_tab(a);
-                settle(a);
-                if !a.main_view().has("Mouse gestures") && !press(a, "Gestures", None) {
-                    println!("states_popups: the gestures button was not pressed");
-                }
-                pump(250);
-            },
-        },
-        State {
-            // A traced picture: the card gains "Right drag: Move the light".
-            name: "Design, gestures card, traced picture",
-            base: Base::Design,
-            scope: Some("GesturesButton"),
-            deny: NONE,
-            open: |a| {
-                traced_view(a, 1);
-                if !a.main_view().has("Mouse gestures") && !press(a, "Gestures", None) {
-                    println!("states_popups: the gestures button was not pressed");
-                }
-                pump(250);
-            },
-        },
-        State {
-            // "Fold Figures" folds the FACE-UP card to one line (ViewportModel.figures_folded_set);
-            // the pass then presses its "Show Figures".
-            name: "Design, figures card folded",
-            base: Base::Design,
-            scope: Some("LiveFigures"),
-            deny: NONE,
-            open: |a| {
-                design_tab(a);
-                settle(a);
-                library_view(a);
-                if !press(a, "Fold Figures", None) {
-                    println!("states_popups: the Fold Figures button was not pressed");
-                }
-                pump(250);
-            },
-        },
-        State {
-            // The card with its Contrast row and Zones (ASET-style) block (Advanced interface): the
-            // pass presses the card (Copy the Face-Up Figures), the ? button and Fold Figures.
-            name: "Design, figures card with Contrast and zones",
-            base: Base::Design,
-            scope: Some("LiveFigures"),
-            deny: NONE,
-            open: measured_figures,
-        },
-        State {
-            // The ? button opens the popover over the viewport; its link opens the manual.
-            name: "Design, figures popover open",
-            base: Base::Design,
-            scope: None,
-            deny: NONE,
-            open: |a| {
-                measured_figures(a);
-                if !press(a, "How these figures are measured", None) {
-                    println!("states_popups: the figures ? button was not pressed");
-                    a.ui().global::<ViewportModel>().set_figures_help_open(true);
-                }
-                pump(300);
-            },
-        },
-        State {
-            // Contrast stays, the zones block goes.
-            name: "Design, figures card, Simple interface",
-            base: Base::Design,
-            scope: Some("LiveFigures"),
-            deny: NONE,
-            open: |a| {
-                measured_figures(a);
-                let prefs = a.ui().global::<PreferencesModel>();
-                prefs.set_simple_mode(true);
-                prefs.invoke_simple_mode_changed(true);
-                pump(300);
-            },
-        },
-        State {
-            // The picture is older than the edit: the banner says so and holds Recompute.
-            name: "Design, problem banner, stale picture and graphics status",
-            base: Base::Design,
-            scope: Some("ProblemBanner"),
-            deny: DENY_RECOMPUTE,
-            open: |a| {
-                traced_view(a, 1);
-                let viewport = a.ui().global::<ViewportModel>();
-                viewport.set_trace_stale(true);
-                viewport.set_gpu_status_text("Reacquiring the graphics card".into());
-                pump(300);
-            },
-        },
-        State {
-            // Optimize holds the render still: the pill is amber, reads the reason and its pause
-            // button is disabled (`ViewportModel.render_hold_reason`).
-            name: "Design, status pill held by Optimize",
-            base: Base::Design,
-            scope: Some("StatusPill"),
-            deny: NONE,
-            open: |a| held_pill(a, 1, "Paused while Optimize runs"),
-        },
-        State {
-            // A Ray-Traced picture has no pause button; the hold still shows in the pill.
-            name: "Design, Ray-Traced status pill held by Deep Solve",
-            base: Base::Design,
-            scope: Some("StatusPill"),
-            deny: NONE,
-            open: |a| held_pill(a, 4, "Paused while Deep Solve runs"),
-        },
-        State {
-            name: "Design, status pill held by the Angle Sweep",
-            base: Base::Design,
-            scope: Some("StatusPill"),
-            deny: NONE,
-            open: |a| held_pill(a, 1, "Paused while the Angle Sweep runs"),
-        },
+        ),
     ]
 }
 
-// ---------------------------------------------------------------------------------------------
-// A library design held view-only
-// ---------------------------------------------------------------------------------------------
-
-/// Another library row is clicked while the open design is `unsaved` (one edit made) or an action
-/// runs (`running`): the click is held back (`ViewportModel.view_only_reason` 1 or 2) and the row's
-/// design shows on the picture, view-only. The route is the app's own: the selection, the 250 ms
-/// rest, `open_selection_if_safe`. A state the route did not reach is written to the properties.
-fn held_row(a: &HarnessApp, reason: i32) {
-    design_tab(a);
-    settle(a);
-    let ui = a.ui();
-    let editor = ui.global::<EditorModel>();
-    let viewport = ui.global::<ViewportModel>();
-    let library = ui.global::<LibraryModel>();
-    if reason == 1 {
-        if !dialogs::nudge_first_tier(ui) {
-            println!("states_popups: tier 0 could not be edited");
-        }
-    } else {
-        editor.set_optimize_running(true);
-    }
-    match library.get_diagram_list().row_data(1) {
-        Some(row) => library.invoke_select_diagram(row.id),
-        None => println!("states_popups: the library lists no second design"),
-    }
-    let held = wait_until(Duration::from_secs(10), || {
-        viewport.get_view_only_reason() == reason && viewport.get_view_owner() == 2
-    });
-    if !held {
-        println!("states_popups: the click was not held back; the properties are written");
-        viewport.set_view_only_reason(reason);
-        viewport.set_view_owner(2);
-        viewport.set_shows_editor_design(false);
-    }
-    pump(300);
+/// The narrow and wide toolbars and the gestures card of [`toolbar_states`].
+fn toolbar_width_and_gesture_states() -> Vec<State> {
+    vec![
+        state(
+            "Design, narrow toolbar",
+            Base::Design,
+            Scope::Component("GemViewportToolbarActions"),
+            NONE,
+            |a| {
+                traced_view(a, 1)?;
+                narrow(a);
+                seen(a, Control::named("View"))
+            },
+        ),
+        state(
+            // The picture passes 1040 px with the side panel folded to its rail: the eight camera
+            // buttons, Tilt Curve and Diagnostics with their texts.
+            "Design, wide toolbar, eight camera buttons",
+            Base::Design,
+            Scope::Component("GemViewportToolbarActions"),
+            NONE,
+            |a| {
+                traced_view(a, 1)?;
+                fold_panel(a);
+                a.set_size(WIDE.0, WIDE.1);
+                pump(300);
+                seen(a, Control::named("Reset Camera"))?;
+                common::require(
+                    !shows(a, Control::named("View")),
+                    "the camera buttons are still folded into View",
+                )
+            },
+        ),
+        state(
+            // The card opens by itself while the gestures were never seen; the state makes sure
+            // it is open, whatever the saved flag says.
+            "Design, gestures card",
+            Base::Design,
+            Scope::Component("GesturesButton"),
+            NONE,
+            |a| {
+                design_tab(a);
+                wait_solved(a)?;
+                open_gestures(a)
+            },
+        ),
+        state(
+            // A traced picture: the card gains "Right drag: Move the light".
+            "Design, gestures card, traced picture",
+            Base::Design,
+            Scope::Component("GesturesButton"),
+            NONE,
+            |a| {
+                traced_view(a, 1)?;
+                open_gestures(a)?;
+                seen(a, text_mark("Move the light"))
+            },
+        ),
+    ]
 }
 
-/// The Tiers tab of a library design that is not the editor's: the steps as a read-only list, and
-/// the line that says why the design was not opened, with its buttons.
-fn view_only_states() -> Vec<State> {
+/// The gestures card, which may be open from the start.
+fn open_gestures(a: &HarnessApp) -> Result<(), String> {
+    let got_it = Control::named("Got It");
+    if !shows(a, got_it) {
+        press_until(
+            a,
+            Control::named("Gestures"),
+            "the gestures card is open",
+            || shows(a, got_it),
+        )?;
+    }
+    seen(a, got_it)
+}
+
+/// The figures card: folded, with Contrast and zones, its popover and the Simple interface.
+fn figures_states() -> Vec<State> {
     vec![
-        State {
-            // "Back to <name>" shows the open design again; "Edit This Design" is Load Selected,
-            // which asks what to do with the unsaved changes.
-            name: "Side panel: Tiers, library design held for unsaved changes",
-            base: Base::Library,
-            scope: Some("LibraryTiersView"),
-            deny: NONE,
-            open: |a| held_row(a, 1),
-        },
-        State {
-            // Only "Back to <name>".
-            name: "Side panel: Tiers, library design held while an action runs",
-            base: Base::Library,
-            scope: Some("LibraryTiersView"),
-            deny: NONE,
-            open: |a| held_row(a, 2),
-        },
-        State {
-            // The loader's sentence for a design that cannot be opened, and "Back to <name>"
-            // while a design is open.
-            name: "Side panel: Tiers, library design that cannot be opened",
-            base: Base::Library,
-            scope: Some("LibraryTiersView"),
-            deny: NONE,
-            open: |a| {
-                design_tab(a);
-                settle(a);
-                library_view(a);
+        state(
+            // "Fold Figures" folds the FACE-UP card to one line (ViewportModel.figures_folded_set);
+            // the pass then presses its "Show Figures".
+            "Design, figures card folded",
+            Base::Library,
+            Scope::Component("LiveFigures"),
+            NONE,
+            |a| {
+                open_live_card(a)?;
+                to_mark(a, live_card_control("Show Figures"), |a| {
+                    let viewport = a.ui().global::<ViewportModel>();
+                    press_until(
+                        a,
+                        live_card_control("Fold Figures"),
+                        "the held library row's figures card is folded",
+                        || {
+                            viewport.get_figures_folded()
+                                && shows(a, live_card_control("Show Figures"))
+                        },
+                    )
+                })
+            },
+        ),
+        state(
+            // The card with its Contrast row and Zones (ASET-style) block (Advanced interface): the
+            // pass presses the card (Copy the Figures), the ? button and Fold Figures.
+            "Design, figures card with Contrast and zones",
+            Base::Library,
+            Scope::Component("LiveFigures"),
+            NONE,
+            |a| {
+                to_mark(
+                    a,
+                    text_mark(DARK_SPLIT).inside_component("LiveFigures"),
+                    measured_figures,
+                )?;
+                seen(
+                    a,
+                    Control::named("Contrast 27")
+                        .role(AccessibleRole::Text)
+                        .inside_component("LiveFigures"),
+                )
+            },
+        ),
+        state(
+            // The ? button opens the popover over the viewport; its link opens the manual.
+            "Design, figures popover open",
+            Base::Library,
+            Scope::Component("FiguresHelp"),
+            NONE,
+            |a| {
+                measured_figures(a)?;
                 let viewport = a.ui().global::<ViewportModel>();
-                viewport.set_view_only_text("This design file could not be read.".into());
-                viewport.set_view_only_reason(3);
-                pump(300);
+                let link = Control::named("Open in the Manual").inside_component("FiguresHelp");
+                let help = live_card_control("How these figures are measured");
+                let open = || {
+                    press_until(a, help, "the live figures explanation is open", || {
+                        viewport.get_figures_help_open() && shows(a, link)
+                    })
+                };
+                open()?;
+                press_until(
+                    a,
+                    Control::named("Close").inside_component("FiguresHelp"),
+                    "the live figures explanation closes",
+                    || !viewport.get_figures_help_open() && !shows(a, link),
+                )?;
+                open()
             },
-        },
-        State {
-            // A render job's view: its title and "Back to my view".
-            name: "Side panel: Tiers, render job's view",
-            base: Base::Library,
-            scope: Some("LibraryTiersView"),
-            deny: NONE,
-            open: |a| {
-                design_tab(a);
-                settle(a);
-                let jobs = a.ui().global::<RenderJobsModel>();
-                jobs.set_job_view_title("Showing the view of job 1".into());
-                jobs.set_job_view_id(1);
-                let viewport = a.ui().global::<ViewportModel>();
-                viewport.set_view_owner(3);
-                viewport.set_shows_editor_design(false);
-                viewport.set_view_only_reason(4);
-                pump(300);
+        ),
+        state(
+            // Contrast stays, the zones block goes.
+            "Design, figures card, Simple interface",
+            Base::Library,
+            Scope::Component("LiveFigures"),
+            NONE,
+            |a| {
+                measured_figures(a)?;
+                simple_interface(a)?;
+                open_live_card(a)?;
+                let contrast = Control::named("Contrast 27")
+                    .role(AccessibleRole::Text)
+                    .inside_component("LiveFigures");
+                seen(a, contrast)?;
+                common::require(
+                    a.ui()
+                        .global::<pleochroma_cut::PreferencesModel>()
+                        .get_simple_mode()
+                        && !shows(a, text_mark(DARK_SPLIT).inside_component("LiveFigures")),
+                    "the Simple interface still shows the advanced zones line",
+                )
             },
-        },
-        State {
-            // No reason: a row that was only looked at, the list alone.
-            name: "Side panel: Tiers, library design without a reason line",
-            base: Base::Library,
-            scope: Some("LibraryTiersView"),
-            deny: NONE,
-            open: |a| {
-                design_tab(a);
-                settle(a);
-                library_view(a);
-            },
-        },
+        ),
     ]
 }
 
@@ -472,357 +472,153 @@ fn view_only_states() -> Vec<State> {
 // The editor's toolbars and menus
 // ---------------------------------------------------------------------------------------------
 
+/// Presses `opener` on the settled Design place; `mark` is on screen afterwards.
+fn menu_on_design(a: &HarnessApp, opener: &str, mark: &str) -> Result<(), String> {
+    let mark = Control::named(mark);
+    to_mark(a, mark, |a| {
+        edit_tab(a);
+        wait_solved(a)?;
+        press_until(a, Control::named(opener), "the menu is open", || {
+            shows(a, mark)
+        })
+    })
+}
+
+fn auto_solve_menu(a: &HarnessApp) -> Result<(), String> {
+    edit_tab(a);
+    wait_solved(a)?;
+    let editor = a.ui().global::<pleochroma_cut::EditorModel>();
+    let original = editor.get_auto_solve_budget_ms();
+    let options = [
+        (0, "Auto-Solve Off"),
+        (150, "Auto-Solve 150 ms"),
+        (300, "Auto-Solve 300 ms"),
+        (1000, "Auto-Solve 1 s"),
+        (3000, "Auto-Solve 3 s"),
+    ];
+    let choose = |budget, label| {
+        let item = Control::named(label);
+        press_until(
+            a,
+            Control::named("Auto-Solve"),
+            "the Auto-Solve choices are open",
+            || shows(a, item),
+        )?;
+        press_until(
+            a,
+            item,
+            "the Auto-Solve budget follows the chosen entry",
+            || !shows(a, item) && editor.get_auto_solve_budget_ms() == budget,
+        )
+    };
+    for (budget, label) in options {
+        if editor.get_auto_solve_budget_ms() != budget {
+            choose(budget, label)?;
+        }
+    }
+    let (_, original_label) = options
+        .into_iter()
+        .find(|&(budget, _)| budget == original)
+        .ok_or("the initial Auto-Solve budget is not offered by the menu")?;
+    if editor.get_auto_solve_budget_ms() != original {
+        choose(original, original_label)?;
+    }
+    menu_on_design(a, "Auto-Solve", "Auto-Solve 1 s")
+}
+
+fn design_checks(a: &HarnessApp) -> Result<(), String> {
+    use slint::Model;
+    let ui = a.ui();
+    edit_tab(a);
+    wait_solved(a)?;
+    let editor = ui.global::<pleochroma_cut::EditorModel>();
+    let table = editor
+        .get_tiers()
+        .iter()
+        .find(|row| row.name == "Table")
+        .ok_or("the template does not have a Table to remove")?;
+    editor.invoke_remove_tier(table.index);
+    let verdict = ui.global::<pleochroma_cut::VerdictModel>();
+    let chip = Control::named("Design Checks");
+    if !shows(a, chip) && shows(a, Control::named("Solve")) {
+        let before = harness_support::solve_generation();
+        press_until(
+            a,
+            Control::named("Solve"),
+            "the stone without a table solves",
+            || harness_support::solve_generation() > before && !editor.get_solve_running(),
+        )?;
+    }
+    crate::support::reach(
+        "the missing table produces a verdict and the Design Checks chip",
+        std::time::Duration::from_secs(30),
+        || {
+            !verdict.get_stale()
+                && !verdict.get_busy()
+                && verdict.get_level() >= 1
+                && verdict
+                    .get_reasons()
+                    .iter()
+                    .any(|reason| reason.fix_label == "Add a Table")
+                && shows(a, chip)
+        },
+    )?;
+    menu_on_design(a, "Design Checks", "Close the Verdict")
+}
+
 fn edit_states() -> Vec<State> {
     vec![
-        State {
-            // Below 900 px the overlay toggles fold into the "Show Overlays" menu; its items keep
-            // the labels of the toggles.
-            name: "Design place, narrow, Show Overlays menu",
-            base: Base::Design,
-            scope: Some("SolidViewportToolbar"),
-            deny: NONE,
-            open: |a| {
+        state(
+            "Design place, narrow toolbar",
+            Base::Design,
+            Scope::Component("SolidViewportToolbar"),
+            NONE,
+            |a| {
                 edit_tab(a);
-                settle(a);
+                wait_solved(a)?;
                 narrow(a);
-                if !press(a, "Show Overlays", None) {
-                    println!("states_popups: the Show Overlays button was not pressed");
-                }
-                pump(250);
+                seen(a, Control::named("Show Overlays"))
             },
-        },
-        State {
-            name: "Design place, narrow toolbar",
-            base: Base::Design,
-            scope: Some("SolidViewportToolbar"),
-            deny: NONE,
-            open: |a| {
-                edit_tab(a);
-                settle(a);
-                narrow(a);
-            },
-        },
-        State {
-            // The chevron of the Solve split button: the Auto-Solve times and Abandon Solve.
-            name: "Design place, Solve chevron menu",
-            base: Base::Design,
-            scope: None,
-            deny: NONE,
-            open: |a| {
-                edit_tab(a);
-                settle(a);
-                if !press(a, "Auto-Solve", None) {
-                    println!("states_popups: the Auto-Solve chevron was not pressed");
-                }
-                pump(250);
-            },
-        },
-        State {
-            // Set Baseline and Compare are items of the Baseline menu.
-            name: "Design place, Baseline menu",
-            base: Base::Design,
-            scope: None,
-            deny: NONE,
-            open: |a| {
-                edit_tab(a);
-                settle(a);
-                if !press(a, "Baseline", None) {
-                    println!("states_popups: the Baseline button was not pressed");
-                }
-                pump(250);
-            },
-        },
-        State {
+        ),
+        state(
+            // The chevron of the Solve split button: the Auto-Solve times and Cancel Solve.
+            "Design place, Solve chevron menu",
+            Base::Design,
+            Scope::Menu("Auto-Solve Menu"),
+            NONE,
+            auto_solve_menu,
+        ),
+        state(
+            // Set as Baseline and Compare are items of the Baseline menu.
+            "Design place, Baseline menu",
+            Base::Design,
+            Scope::Menu("Baseline Menu"),
+            NONE,
+            |a| menu_on_design(a, "Baseline", "Set as Baseline"),
+        ),
+        state(
             // The header's "..." menu: Build This Design, Edit Metadata, Export as Gem Cut Studio
             // File, Delete This Design. The header shows its actions only for a selected library
             // design (`detail.title`), so the base is the library, not a template design. The
             // menu is a popup: the scope names no component, so the pass takes the controls the
             // opener added (the question behind Delete and a design with a web page are states
             // of `reach_presses.rs`).
-            name: "Header, Design Actions Menu",
-            base: Base::Library,
-            scope: Some("DesignActionsMenuPopup"),
-            deny: NONE,
-            open: super::reach_presses::open_design_actions,
-        },
-        State {
+            "Header, Design Actions Menu",
+            Base::Library,
+            Scope::Popup("DesignActionsMenuPopup"),
+            NONE,
+            |a| {
+                let export = Control::named("Export Gem Cut Studio File");
+                to_mark(a, export, super::reach_presses::open_design_actions)
+            },
+        ),
+        state(
             // The "Design Checks" chip of the command bar opens the verdict popover.
-            name: "Design place, Design Checks chip",
-            base: Base::Design,
-            scope: Some("VerdictPopover"),
-            deny: NONE,
-            open: |a| {
-                edit_tab(a);
-                settle(a);
-                if !press(a, "Design Checks", None) {
-                    println!("states_popups: the Design Checks chip was not pressed");
-                }
-                pump(300);
-            },
-        },
+            "Design place, Design Checks chip",
+            Base::Design,
+            Scope::Popup("VerdictPopover"),
+            NONE,
+            design_checks,
+        ),
     ]
-}
-
-// ---------------------------------------------------------------------------------------------
-// Stone tab
-// ---------------------------------------------------------------------------------------------
-
-fn stone_states() -> Vec<State> {
-    vec![
-        State {
-            // The identity card's "..." menu: RI Override (Advanced), New/Edit Material...
-            name: "Parameters: Stone, Material Menu",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                settle(a);
-                parameters_stone_open(a);
-                if !press(a, "Material Menu", None) {
-                    println!("states_popups: the Material Menu button was not pressed");
-                }
-                pump(250);
-            },
-        },
-        State {
-            // The RI chip opens the override field (Advanced only).
-            name: "Parameters: Stone, RI override",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                settle(a);
-                parameters_stone_open(a);
-                let label = format!(
-                    "Effective Refractive Index {}",
-                    a.ui().global::<EditorModel>().get_effective_ri_text()
-                );
-                if !press(a, &label, None) {
-                    println!("states_popups: the RI chip {label:?} was not pressed");
-                }
-                pump(250);
-            },
-        },
-        State {
-            // "Preview As..." is Advanced only: the Simple Stone tab has the card without it.
-            name: "Parameters: Stone, Simple interface",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                settle(a);
-                simple_interface(a);
-                parameters_stone_open(a);
-            },
-        },
-    ]
-}
-
-/// Switches to the Simple interface the way the header's pill does.
-fn simple_interface(a: &HarnessApp) {
-    let prefs = a.ui().global::<PreferencesModel>();
-    prefs.set_simple_mode(true);
-    prefs.invoke_simple_mode_changed(true);
-    pump(300);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Lighting and Render tabs
-// ---------------------------------------------------------------------------------------------
-
-fn panel_states() -> Vec<State> {
-    vec![
-        State {
-            // "Change" on the rig card opens the gallery over the tab (its accessible name is
-            // "Lighting Rig"): the rigs by group, the picture of each.
-            name: "Parameters: Lighting, rig gallery",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                settle(a);
-                parameters(a, 1);
-                if !press(a, "Lighting Rig", None) {
-                    println!("states_popups: the rig Change button was not pressed");
-                }
-                pump(250);
-            },
-        },
-        State {
-            // The Simple Lighting tab has neither the Viewer block (Surface Glare, Head Shadow)
-            // nor the Tilt, Turn and Spin rows; Face the Camera and Product Shot stay.
-            name: "Parameters: Lighting, Simple interface",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                settle(a);
-                simple_interface(a);
-                parameters(a, 1);
-            },
-        },
-        State {
-            // The Render tab's folding cards, opened: Compute, Ray-Traced View, Library Thumbnails
-            // (Live View Details is open from the start).
-            name: "Parameters: Render and Output, cards open",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                settle(a);
-                parameters(a, 2);
-                for card in ["Compute", "Ray-Traced View", "Library Thumbnails"] {
-                    let _ = press(a, card, None);
-                }
-                pump(250);
-            },
-        },
-        State {
-            // The quality presets are tiles; Custom is what an edit of a detail marks.
-            name: "Parameters: Render and Output, Custom preset",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                settle(a);
-                parameters(a, 2);
-                a.ui()
-                    .global::<SettingsModel>()
-                    .invoke_quality_preset_selected(3);
-                pump(250);
-            },
-        },
-        State {
-            // The panel's folding cards are persisted; the state reads the bits the Stone tab
-            // wrote last (a mounted tab shows its cards as saved).
-            name: "Parameters: Stone, every card folded",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                settle(a);
-                a.ui().global::<ParametersModel>().set_stone_folds(0);
-                parameters(a, 2);
-                parameters(a, 0);
-                pump(250);
-            },
-        },
-    ]
-}
-
-// ---------------------------------------------------------------------------------------------
-// The Simple interface's trims
-// ---------------------------------------------------------------------------------------------
-
-/// Whether each of `labels` is enumerable somewhere on the Lighting tab showing now.
-///
-/// The tab is a long `ScrollView` and a control scrolled out of it is not enumerated, so the tab is
-/// scrolled to its top and then down in steps, and the labels are looked up at every stop.
-fn lighting_tab_shows(app: &HarnessApp, labels: &[&str]) -> Vec<bool> {
-    let mut found = vec![false; labels.len()];
-    scroll_scope(app, "ParametersPanel", 0.0, 100_000.0);
-    for _ in 0..24 {
-        for (hit, label) in found.iter_mut().zip(labels) {
-            *hit = *hit || app.main_view().has(label);
-        }
-        if found.iter().all(|hit| *hit) {
-            break;
-        }
-        scroll_scope(app, "ParametersPanel", 0.0, -250.0);
-    }
-    found
-}
-
-/// Unfolds the Lighting tab's Viewer card: the tab is scrolled until the card's header is on
-/// screen, and the header is pressed. Returns whether a header was pressed (the Simple interface
-/// has no such card).
-///
-/// The card starts folded while its two settings are at their defaults, and the sliders of a
-/// folded card are not on screen.
-fn unfold_viewer_card(app: &HarnessApp) -> bool {
-    scroll_scope(app, "ParametersPanel", 0.0, 100_000.0);
-    for _ in 0..24 {
-        if press(app, "Viewer", None) {
-            pump(250);
-            return true;
-        }
-        scroll_scope(app, "ParametersPanel", 0.0, -250.0);
-    }
-    false
-}
-
-/// The controls Simple parks and the ones it keeps. The Viewer block of the Lighting tab (Surface
-/// Glare, Head Shadow) and "Preview As..." on the Stone tab show in the Advanced interface and not
-/// in the Simple one; the Lighting tab's "Face the Camera" and "Product Shot", the Diagnostics
-/// toggle and the Ray view show in both. The interface is switched Advanced, Simple, Advanced, so
-/// the controls are seen to leave and to come back.
-///
-/// Built from the labels of the controls; a renamed one is a finding that names it.
-fn simple_trims(ctx: &mut Ctx<'_>) {
-    if !dialogs::create_template_design(ctx) {
-        return;
-    }
-    let ui = ctx.app.ui().clone_strong();
-    let _ = wait_until(Duration::from_secs(10), || {
-        !ui.global::<EditorModel>().get_solve_running()
-    });
-    // The picture in a traced mode, so the toolbar offers Diagnostics.
-    design_tab(ctx.app);
-    ui.global::<SolidPreviewModel>().set_view_mode(1);
-    pump(400);
-    let prefs = ui.global::<PreferencesModel>();
-    for simple in [false, true, false] {
-        prefs.set_simple_mode(simple);
-        prefs.invoke_simple_mode_changed(simple);
-        pump(300);
-        let name = if simple { "Simple" } else { "Advanced" };
-        // Parked in Simple: shown in Advanced only.
-        parameters(ctx.app, 1);
-        let viewer_labels = ["Surface Glare", "Head Shadow"];
-        let mut viewer = lighting_tab_shows(ctx.app, &viewer_labels);
-        // Not seen: the Viewer card may be folded (it is, at the default settings). Its header is
-        // pressed only then, since a press on an open card would fold it.
-        if viewer.contains(&false) && unfold_viewer_card(ctx.app) {
-            viewer = lighting_tab_shows(ctx.app, &viewer_labels);
-        }
-        for (label, shown) in viewer_labels.into_iter().zip(viewer) {
-            ctx.expect(
-                shown != simple,
-                "simple-trims",
-                format!(
-                    "the Lighting tab of the {name} interface {} {label:?}",
-                    if shown { "shows" } else { "lacks" }
-                ),
-            );
-        }
-        parameters(ctx.app, 0);
-        let preview = ctx.app.main_view().has("Preview as Another Material");
-        ctx.expect(
-            preview != simple,
-            "simple-trims",
-            format!(
-                "the Stone tab of the {name} interface {} \"Preview As...\"",
-                if preview { "shows" } else { "lacks" }
-            ),
-        );
-        // Kept in both: the Lighting tab's pose buttons, Diagnostics and the Ray-Traced view.
-        parameters(ctx.app, 1);
-        let pose = lighting_tab_shows(ctx.app, &["Face the Camera", "Product Shot"]);
-        for (label, shown) in ["Face the Camera", "Product Shot"].into_iter().zip(pose) {
-            ctx.expect(
-                shown,
-                "simple-trims",
-                format!("the {name} interface lacks {label:?}"),
-            );
-        }
-        for label in ["Optical Diagnostics", "Ray-Traced"] {
-            let shown = ctx.app.main_view().has(label);
-            ctx.expect(
-                shown,
-                "simple-trims",
-                format!("the {name} interface lacks {label:?}"),
-            );
-        }
-        ctx.check_health(&format!("Simple trims, {name} interface"));
-    }
 }

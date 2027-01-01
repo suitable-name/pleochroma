@@ -1,17 +1,9 @@
 pub mod accel;
-// Beam-tracing settings and refusal reasons: compiled in every build (not behind the `beam`
-// feature), so jobs, settings and protocol messages that carry them read everywhere.
-pub mod accel_beam;
 pub mod adaptive;
 /// Per-pixel attribution of the spectral renderer's own samples.
 ///
 /// See the module's own doc comment.
 pub mod attribution_map;
-/// Beam tracing of faceted stones, compiled only with the `beam` feature.
-///
-/// See the module's own doc comment.
-#[cfg(feature = "beam")]
-pub mod beam;
 pub mod buffers;
 /// Wasm-safe, thread-free per-pixel CPU tracer.
 ///
@@ -35,28 +27,50 @@ pub mod path_cache;
 ///
 /// See the module's own doc comment.
 pub mod pattern_overlay;
-// CPU statistics helpers shared by the path-cache and beam tests.
+mod scene_admission;
+// The one unit-length rule of the frame admission, also asserted where a sky axis is made.
+pub(crate) use scene_admission::unit_axis;
+// CPU statistics helpers shared by the path-cache tests.
 #[cfg(test)]
 pub mod test_stats;
+#[cfg(test)]
+mod thread_audit;
+// The turned-stone fixture of the three CPU engines' sky-axis tests.
+#[cfg(test)]
+mod tilt_fixture;
+
 pub mod tonemap;
 pub mod whitted;
+// The test fixtures of the GPU self-tests: the z-score statistics, the zoned stones, the pure
+// logic of the golden capture tool (scenes, `meta.json`, comparison rule) and the pure parts of
+// the equivalence harness's run summary. They need no GPU, so unit tests of every build run
+// them, but an application build carries none of them: they exist only in this crate's tests and
+// with the feature `gpu-self-test`. `renderer::gpu::{z_stats, zoned_cases}` re-export the z-score
+// and zoned-stone modules.
+#[cfg(any(test, feature = "gpu-self-test"))]
+pub mod golden_capture;
+#[cfg(any(test, feature = "gpu-self-test"))]
+pub mod harness_record;
+#[cfg(any(test, feature = "gpu-self-test"))]
+pub mod harness_summary;
+#[cfg(any(test, feature = "gpu-self-test"))]
+pub mod z_stats;
+#[cfg(any(test, feature = "gpu-self-test"))]
+pub mod zoned_cases;
 
 pub use pattern_overlay::{PatternLayer, pattern_cell_at, pattern_map_rgba};
 
 // Parses and validates every WGSL shader with `naga`, so a shader error fails `cargo test`
-// on any machine. Declared outside the `gpu` gate so plain `cargo test` runs it. The files
-// stay under `gpu/` because their `include_str!` paths are relative to the file.
+// on any machine. Declared outside the `gpu` gate so plain `cargo test` runs it.
 #[cfg(test)]
-#[path = "gpu/shader_validation_layout_tests.rs"]
+mod bisect_anchor_tests;
+#[cfg(test)]
 mod shader_validation_layout_tests;
 #[cfg(test)]
-#[path = "gpu/shader_validation_sorted_tests.rs"]
 mod shader_validation_sorted_tests;
 #[cfg(test)]
-#[path = "gpu/shader_validation_tests.rs"]
-mod shader_validation_tests;
+pub(crate) mod shader_validation_tests;
 #[cfg(test)]
-#[path = "gpu/shader_validation_whitted_tests.rs"]
 mod shader_validation_whitted_tests;
 
 /// CPU-side HDR environment-map loading and importance sampling.

@@ -24,18 +24,15 @@
 //!
 //! On a desktop: `cargo run --profile probe -p pleochroma --features gpu --example ew_kernel_probe`.
 
-use std::{
-    fmt::Write as _,
-    io::Write as _,
-    sync::{PoisonError, atomic::Ordering},
-    time::Instant,
-};
+use std::{fmt::Write as _, io::Write as _, time::Instant};
 
 use pleochroma::renderer::gpu::{
     GpuContext,
     event_wavefront::{EwKernel, kernels::arms_for},
     frame::material_class,
 };
+
+use pleochroma_example_support::ew_kernel_report as report;
 
 /// The uniaxial pass class.
 const UNIAXIAL: u32 =
@@ -64,16 +61,17 @@ const PASS_CLASSES: [(&str, u32); 3] = [
 /// source is searched with `\n` line ends.
 type Cut = (&'static str, &'static str);
 
-/// `ew_split_resolve` as it was before the Adreno 740 fix: a shared copy of the planes, which the
-/// exit splits' re-entry probes read. The control shows whether a driver still rejects it.
+/// `ew_split_resolve` with a workgroup-shared copy of the planes, which the exit splits' re-entry
+/// probes read: the form the Adreno 740 driver rejects. The control shows whether a driver
+/// rejects it.
 const SPLIT_SHARED_PLANES: [Cut; 2] = [
     (
         "fn ew_split_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {\n    let i = gid.x;",
         "fn ew_split_resolve(\n    @builtin(global_invocation_id) gid: vec3<u32>,\n    @builtin(local_invocation_index) local_index: u32,\n) {\n    ew_fill_planes_shared(local_index);\n    let i = gid.x;",
     ),
     (
-        "intersect_ray_via(hit_point + dir_k * 1e-4, dir_k, false)",
-        "intersect_ray(hit_point + dir_k * 1e-4, dir_k)",
+        "intersect_ray_via(leaf_start, dir_k, false)",
+        "intersect_ray(leaf_start, dir_k)",
     ),
 ];
 
@@ -137,36 +135,43 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     )
 }
 
+/// What the probe asks of a driver.
+trait Driver {
+    /// Builds `entry` of `source` with the pipeline-overridable `constants` and prints the
+    /// outcome. Returns whether the driver built it; a rejection leaves a fresh device.
+    fn build(&mut self, label: &str, source: &str, entry: &str, constants: &[(&str, f64)]) -> bool;
+
+    /// Takes a fresh device.
+    ///
+    /// # Errors
+    ///
+    /// Why no device can be acquired.
+    fn renew(&mut self) -> Result<(), String>;
+}
+
 /// The device every build runs on, replaced after a rejection.
 struct Probe {
     ctx: GpuContext,
 }
 
 impl Probe {
-    fn acquire() -> Self {
-        let ctx = GpuContext::acquire().unwrap_or_else(|error| {
-            eprintln!("no GPU device: {error}");
-            std::process::exit(1)
-        });
-        Self { ctx }
+    fn acquire() -> Result<Self, String> {
+        let ctx = GpuContext::acquire().map_err(|error| error.to_string())?;
+        let info = ctx.adapter.get_info();
+        println!(
+            "adapter: {} ({:?}; driver {}, {})",
+            info.name, info.backend, info.driver, info.driver_info
+        );
+        Ok(Self { ctx })
+    }
+}
+
+impl Driver for Probe {
+    fn renew(&mut self) -> Result<(), String> {
+        self.ctx = GpuContext::acquire().map_err(|error| error.to_string())?;
+        Ok(())
     }
 
-    /// The first failure the device recorded, `None` while it has none.
-    fn failure(&self) -> Option<String> {
-        if !self.ctx.validation_error_seen.load(Ordering::Acquire) {
-            return None;
-        }
-        let detail = self
-            .ctx
-            .last_uncaptured_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        Some(detail.unwrap_or_else(|| "no detail recorded".to_owned()))
-    }
-
-    /// Builds `entry` of `source` with the pipeline-overridable `constants`, prints the outcome
-    /// and takes a fresh device after a rejection. Returns whether the driver built it.
     fn build(&mut self, label: &str, source: &str, entry: &str, constants: &[(&str, f64)]) -> bool {
         // The label goes out first: if the driver crashes the process, it names the build.
         print!("  {label:<34} ");
@@ -197,13 +202,17 @@ impl Probe {
         let ms = started.elapsed().as_millis();
         drop(pipeline);
         drop(module);
-        let Some(why) = self.failure() else {
+        let Some(why) = self.ctx.failure() else {
             println!("{ms:>6} ms  built");
             return true;
         };
         let why = why.lines().next().unwrap_or_default();
         println!("{ms:>6} ms  REJECTED: {why}");
-        *self = Self::acquire();
+        if let Err(error) = self.renew() {
+            // Nothing further can be built: the rejection just printed is the last finding.
+            eprintln!("no GPU device: {error}");
+            std::process::exit(1);
+        }
         false
     }
 }
@@ -238,14 +247,29 @@ fn apply_cuts(source: &str, cuts: &[Cut]) -> Option<String> {
 }
 
 fn main() {
-    let started = Instant::now();
-    let mut probe = Probe::acquire();
-    let info = probe.ctx.adapter.get_info();
-    println!(
-        "adapter: {} ({:?}; driver {}, {})",
-        info.name, info.backend, info.driver, info.driver_info
-    );
+    std::process::exit(run_main(Probe::acquire, &VARIANTS));
+}
 
+/// The program entry: probes the driver `acquire` gives and returns the exit status.
+fn run_main<D: Driver>(acquire: impl FnOnce() -> Result<D, String>, variants: &[Variant]) -> i32 {
+    match acquire().and_then(|mut driver| probe(&mut driver, variants)) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("no GPU device: {error}");
+            1
+        }
+    }
+}
+
+/// Builds the shipped kernels, the `variants` and the synthetic limits on `driver` and prints
+/// the summary. Returns the exit status.
+///
+/// # Errors
+///
+/// Why no fresh device can be acquired for the variants.
+fn probe(driver: &mut dyn Driver, variants: &[Variant]) -> Result<i32, String> {
+    let started = Instant::now();
+    let mut tried = 0_usize;
     let mut rejected = Vec::new();
     for (kind, class) in PASS_CLASSES {
         println!("{kind} pass class {class}:");
@@ -256,17 +280,18 @@ fn main() {
                 continue;
             }
             let entry = kernel.entry_point();
-            if !probe.build(entry, kernel.source(), entry, &constants) {
+            tried += 1;
+            if !driver.build(entry, kernel.source(), entry, &constants) {
                 rejected.push(format!("{entry} ({kind})"));
             }
         }
     }
 
     println!("variants, from a fresh device:");
-    probe = Probe::acquire();
+    driver.renew()?;
     let mut built = Vec::new();
     let mut skipped = Vec::new();
-    for variant in &VARIANTS {
+    for variant in variants {
         let Some(source) = apply_cuts(variant.kernel.source(), variant.cuts) else {
             println!("  {:<34} skipped: an anchor moved", variant.name);
             skipped.push(variant.name.to_owned());
@@ -274,7 +299,7 @@ fn main() {
         };
         let entry = variant.kernel.entry_point();
         let constants = material_class::pipeline_constants(variant.class);
-        if probe.build(variant.name, &source, entry, &constants) {
+        if driver.build(variant.name, &source, entry, &constants) {
             built.push(variant.name.to_owned());
         }
     }
@@ -285,34 +310,172 @@ fn main() {
     println!("synthetic limits:");
     for vec4s in [256, 2048] {
         let label = format!("private array {} KiB", vec4s * 16 / 1024);
-        if probe.build(&label, &private_array_shader(vec4s), "main", &[]) {
+        if driver.build(&label, &private_array_shader(vec4s), "main", &[]) {
             built.push(label);
         }
     }
     for steps in [1000, 4000] {
         let label = format!("straight-line code {steps} steps");
-        if probe.build(&label, &code_length_shader(steps), "main", &[]) {
+        if driver.build(&label, &code_length_shader(steps), "main", &[]) {
             built.push(label);
         }
     }
 
-    let list = |names: &[String]| {
-        if names.is_empty() {
-            "none".to_owned()
-        } else {
-            names.join(", ")
-        }
-    };
-    println!("kernels rejected: {}", list(&rejected));
-    println!("variants built: {}", list(&built));
-    println!(
-        "variants skipped (an anchor of the cut moved, so the variant was never built; this is \
-         not a driver rejection): {}",
-        list(&skipped)
-    );
+    // A shipped kernel the driver rejects is the probe's finding: the status signals it to a
+    // script.
+    let (code, lines) = report::summarize(tried, &rejected, &built, &skipped);
+    for line in &lines {
+        println!("{line}");
+    }
     println!("done in {:.1} s", started.elapsed().as_secs_f64());
-    // A shipped kernel the driver rejects is the probe's finding: signal it to a script.
-    if !rejected.is_empty() {
-        std::process::exit(1);
+    Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use pleochroma_example_support::child_process::{self, ChildRun};
+
+    use super::{Driver, EwKernel, ISOTROPIC, VARIANTS, Variant, run_main};
+
+    /// A variant whose anchor is in no kernel, so it is skipped.
+    const MOVED: [Variant; 1] = [Variant {
+        name: "moved anchor",
+        kernel: EwKernel::SplitResolve,
+        class: ISOTROPIC,
+        cuts: &[("no kernel holds this text", "")],
+    }];
+
+    /// Builds everything but the build of `rejected`: the first one, a label or nothing.
+    struct Scripted {
+        rejected: &'static str,
+        builds: usize,
+    }
+
+    impl Driver for Scripted {
+        fn build(
+            &mut self,
+            label: &str,
+            _source: &str,
+            _entry: &str,
+            _constants: &[(&str, f64)],
+        ) -> bool {
+            self.builds += 1;
+            let refused = label == self.rejected || (self.rejected == "first" && self.builds == 1);
+            println!(
+                "scripted {} {label}",
+                if refused { "REJECTED" } else { "built" }
+            );
+            !refused
+        }
+
+        fn renew(&mut self) -> Result<(), String> {
+            println!("scripted fresh device");
+            Ok(())
+        }
+    }
+
+    /// The program entry of the child process, with a scripted driver; does nothing in a normal
+    /// test run.
+    #[test]
+    fn child_process_entry() {
+        let Some(scenario) = child_process::scenario() else {
+            return;
+        };
+        let (rejected, variants): (&'static str, &[Variant]) = match scenario.as_str() {
+            "rejected" => ("first", &VARIANTS),
+            "variant-rejected" => ("split_resolve shared planes", &VARIANTS),
+            "skipped" => ("", &MOVED),
+            "mixed" => ("first", &MOVED),
+            _ => ("", &VARIANTS),
+        };
+        let no_device = scenario == "no-device";
+        std::process::exit(run_main(
+            || {
+                if no_device {
+                    Err("no adapter".to_owned())
+                } else {
+                    Ok(Scripted {
+                        rejected,
+                        builds: 0,
+                    })
+                }
+            },
+            variants,
+        ));
+    }
+
+    fn child(scenario: &str) -> ChildRun {
+        child_process::run("tests::child_process_entry", scenario, None).expect("the child starts")
+    }
+
+    /// The `(built, tried)` numbers of the shipped-kernel line.
+    fn shipped(run: &ChildRun) -> (usize, usize) {
+        let line = run
+            .stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("shipped kernels built: "))
+            .expect("the shipped-kernel line");
+        let (built, tried) = line.split_once(" of ").expect("two numbers");
+        (
+            built.parse().expect("a count"),
+            tried.parse().expect("a count"),
+        )
+    }
+
+    /// The builds before the fresh device of the variants: the shipped kernels.
+    fn shipped_builds(run: &ChildRun) -> usize {
+        run.stdout
+            .lines()
+            .take_while(|line| *line != "scripted fresh device")
+            // The first one shares its line with the test harness's opening text.
+            .filter(|line| line.contains("scripted built ") || line.contains("scripted REJECTED "))
+            .count()
+    }
+
+    /// The process status of a clean run, of a run with only a skipped
+    /// variant and of a rejected variant is 0; a rejected shipped kernel gives 1, also beside a
+    /// skipped variant. Every shipped kernel is tried. Fails when the entry exits 0 whatever
+    /// the summary says.
+    #[test]
+    fn only_a_rejected_shipped_kernel_reaches_the_process_status() {
+        for (scenario, status, rejected, skipped) in [
+            ("success", 0, 0, "none"),
+            ("skipped", 0, 0, "moved anchor"),
+            ("variant-rejected", 0, 0, "none"),
+            ("rejected", 1, 1, "none"),
+            ("mixed", 1, 1, "moved anchor"),
+        ] {
+            let run = child(scenario);
+            assert_eq!(run.status, Some(status), "{scenario}: {}", run.stdout);
+            let (built, tried) = shipped(&run);
+            assert!(tried > 0, "{scenario}");
+            assert_eq!(tried, shipped_builds(&run), "{scenario}");
+            assert_eq!(built, tried - rejected, "{scenario}");
+            assert_eq!(
+                run.stdout.contains("kernels rejected: none"),
+                rejected == 0,
+                "{scenario}: {}",
+                run.stdout
+            );
+            assert!(
+                run.stdout
+                    .lines()
+                    .any(|line| line.starts_with("variants skipped") && line.ends_with(skipped)),
+                "{scenario}: {}",
+                run.stdout
+            );
+        }
+    }
+
+    /// Without a device the process exits 1 and says why.
+    #[test]
+    fn a_missing_device_exits_one_with_the_reason() {
+        let run = child("no-device");
+        assert_eq!(run.status, Some(1), "{}", run.stdout);
+        assert!(
+            run.stderr.contains("no GPU device: no adapter"),
+            "{}",
+            run.stderr
+        );
     }
 }

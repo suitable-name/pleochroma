@@ -1,6 +1,6 @@
 # Built-in color variants: quartz, opal, synthetics, glass, rutile (diamond is in diamond.toml).
 # Schema: see ../color_variants.toml. Research: docs/color_variants/R4_quartz_diamond_opal_synthetics_glass.md.
-# Fit records: docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md (lane F4).
+# Fit records: docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md.
 #
 # Conventions of this file (every entry): unit per_mm, reference_path_mm 7.0 (a 7 mm stone, whose face-up
 # path in the renderer is 9.905 mm = 3.5 mm per model unit x MODEL_UNIT_FACE_UP_PATH 2.83); peaks are the
@@ -330,7 +330,7 @@ fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_gla
     { center_nm = 552.377, width_nm = 4930.94, peak = 0.0379992, shape = "energy" },
   ]
 
-# Rutile, Blue (Reduced): Estimated: Ti3+ 625 nm band plus NIR polaron band on the built-in rutile edge; e-ray 0.7 x the o-ray.
+# Rutile, Blue (Reduced): Estimated Ti3+ and NIR polaron bands, with e-ray strength 0.7 times the o-ray, and a separate legacy edge estimate.
 [[variant]]
 material = "Rutile"
 key = "rutile.blue_reduced"
@@ -341,7 +341,7 @@ estimated = true
 sources = [
   "Built from published band positions; strength estimated.",
   "Cause: Ti3+ (reduction) d-d and Ti3+-Ti4+ polaron absorption, Caltech https://minerals.gps.caltech.edu/FILES/Visible/Rutile/Index.html; Khomenko et al. 1998 and Cronemeyer, Phys. Rev. 113, 1222 (1958): polaron / NIR band near 1.18 eV (1050 nm) (via search summaries, docs/color_variants/R4_quartz_diamond_opal_synthetics_glass.md section 7.4)",
-  "No numeric spectrum exists: the 1050 nm band (sigma 2200 cm^-1), the visible 625 nm Ti3+ band (the part that makes the stone blue) and the e/o ratio 0.7 (Report) are estimates; the absorption edge below 400 nm is the built-in Rutile edge (350 nm, 8.0 per model unit = 0.808 per mm at the 9.905 mm face-up path); estimated",
+  "No numeric spectrum exists: the 1050 nm band (sigma 2200 cm^-1), the visible 625 nm Ti3+ band (the part that makes the stone blue) and the e/o ratio 0.7 (Report) are estimates; the 350 nm edge retains the legacy estimate (0.8077 per mm, optical depth about 8 at 7 mm girdle width). The current built-in Rutile edge yields 0.64 at that width; no measurement supports equating the two; estimated",
 ]
 fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md#rutile-blue-reduced"
 
@@ -524,7 +524,7 @@ fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_gla
     { center_nm = 808.0, width_nm = 40.0, peak = 0.675, shape = "energy" },
   ]
 
-# YAG, Cr Green: Cr3+ bands at 605 and 430 nm, 3000 ppm (estimated).
+# YAG, Cr Green: estimated Cr3+ bands at 605 and 430 nm, nominal 3000 ppm on the total Al-site basis.
 [[variant]]
 material = "YAG"
 key = "yag.cr_green"
@@ -535,7 +535,7 @@ estimated = true
 sources = [
   "Built from published band positions; strength estimated.",
   "Cr3+ 4A2-4T2 near 605 nm and 4A2-4T1 near 430 nm: Dong et al., Optical Materials 14 (2000) 109-113 (440 / 605 nm) and https://apps.dtic.mil/sti/pdfs/ADP011875.pdf (R4 section 5.2); widths 2800 / 3300 cm^-1 FWHM and 8.0e-4 cm^-1 per ppm from the Report (secondary): docs/chromophores/quartz_diamond_zoisite_synthetics_glass.md (Report; secondary, unverified)",
-  "3000 ppm Cr (R4 estimate); estimated",
+  "Nominal 3000 ppm Cr across all Al sites (R4 estimate; equivalent to 750 ppma_all in ideal YAG); source denominator unverified. An octahedral-only denominator would give 300 ppma_all; the effective band peaks are retained",
 ]
 fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md#yag-cr-green"
 
@@ -550,7 +550,7 @@ fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_gla
     { center_nm = 430.0, width_nm = 1401.38, peak = 0.24, shape = "energy" },
   ]
 
-# YAG, Ce Yellow: Ce3+ 460 nm band plus the 340 nm band, 200 ppm (estimated).
+# YAG, Ce Yellow: estimated Ce3+ bands at 460 and 340 nm, nominal 200 ppm on the Y-site basis.
 [[variant]]
 material = "YAG"
 key = "yag.ce_yellow"
@@ -561,7 +561,7 @@ estimated = true
 sources = [
   "Built from published band positions; strength estimated.",
   "Ce3+ 4f-5d near 460 nm (US 9,651,483, https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/9651483) and a band near 340 nm; strengths 0.028 and 0.015 cm^-1 per ppm from the Report (secondary): docs/chromophores/quartz_diamond_zoisite_synthetics_glass.md (Report; secondary, unverified)",
-  "200 ppm Ce (R4: 100-300 ppm for a gem tint); estimated",
+  "Nominal 200 ppm Ce on Y sites (R4 estimate; equivalent to 30 ppma_all in ideal YAG); source denominator unverified. The effective coefficient is retained pending resolution of the separate cross-section estimate",
 ]
 fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md#yag-ce-yellow"
 

@@ -8,6 +8,13 @@
 //! only loads the finished cache shows nothing. The card stays [`LINGER`] after the build ends,
 //! saying how it ended, and can be dismissed. While the build runs, the shell's status pill also
 //! reads "Building shader cache…" ([`building`]), so the build is visible from every page.
+//!
+//! # Dismissing
+//!
+//! The dismiss button is an event: `ShaderCardState.dismiss()`. [`wire`] makes it raise a flag
+//! that the [`CardTracker`] takes at its next look, and the tracker alone holds the latch for
+//! the build. The window never reads the latch back, so a dismissal cannot outlive its build
+//! and a new build, or another coordinator, shows the card again.
 
 use crate::{
     control::backend::CoordinatorStatus,
@@ -15,7 +22,13 @@ use crate::{
 };
 use pleochroma_net::admin::status::{ShaderCacheState, ShaderCacheStatus};
 use slint::ComponentHandle;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 /// How long the card stays up, saying how the build ended.
 pub const LINGER: Duration = Duration::from_secs(4);
@@ -52,6 +65,8 @@ pub struct CardTracker {
     shown: bool,
     /// The user dismissed the card for this build.
     dismissed: bool,
+    /// Raised by the dismiss button; taken (and cleared) at the next look.
+    pending: Arc<AtomicBool>,
     /// When the build ended while the card was up.
     ended: Option<Instant>,
 }
@@ -67,31 +82,56 @@ pub fn building(status: &CoordinatorStatus) -> bool {
 
 impl CardTracker {
     /// Whether the user dismissed the card for the current build.
+    #[cfg(test)]
     #[must_use]
     pub const fn dismissed(&self) -> bool {
         self.dismissed
     }
 
-    /// Takes one look at `status`. `pressed` is the window's dismiss flag; `subject` names the
-    /// computer that renders ("This computer", or the remote coordinator's name). Returns the
-    /// card to show, or `None` while it is down.
+    /// The flag the dismiss button raises (see [`wire`]).
+    #[must_use]
+    pub fn dismiss_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pending)
+    }
+
+    /// The user pressed dismiss: the card goes down for the current build.
+    pub fn dismiss(&self) {
+        self.pending.store(true, Ordering::Release);
+    }
+
+    /// Starts over for another coordinator, which has a build of its own. The dismiss flag
+    /// stays the one [`wire`] handed to the window; a press made for the old coordinator is
+    /// forgotten.
+    pub fn reset(&mut self) {
+        let pending = Arc::clone(&self.pending);
+        pending.store(false, Ordering::Release);
+        *self = Self {
+            pending,
+            ..Self::default()
+        };
+    }
+
+    /// Takes one look at `status`. `subject` names the computer that renders ("This
+    /// computer", or the remote coordinator's name). A press of the dismiss button since the
+    /// last look counts once. Returns the card to show, or `None` while it is down.
     pub fn update(
         &mut self,
         status: ShaderCacheStatus,
-        pressed: bool,
         subject: &str,
         now: Instant,
     ) -> Option<CardView> {
         let was_running = self.last == ShaderCacheState::Running;
         let is_running = status.state == ShaderCacheState::Running;
+        // A press belongs to the card that was up when it was made, so it is taken before a
+        // new build starts the card over.
+        if self.pending.swap(false, Ordering::AcqRel) {
+            self.dismissed = true;
+        }
         if is_running && !was_running {
             // A new build: the card and its dismissal start over.
             self.shown = false;
             self.dismissed = false;
             self.ended = None;
-        }
-        if pressed {
-            self.dismissed = true;
         }
         self.last = status.state;
         if is_running {
@@ -193,6 +233,14 @@ fn view(status: ShaderCacheStatus, subject: &str) -> CardView {
     }
 }
 
+/// Connects the card's dismiss button to `tracker`.
+pub fn wire(window: &AppWindow, tracker: &CardTracker) {
+    let flag = tracker.dismiss_flag();
+    window
+        .global::<ShaderCardState>()
+        .on_dismiss(move || flag.store(true, Ordering::Release));
+}
+
 /// Looks at `status` and puts the card into the window's `ShaderCardState`.
 pub fn apply(
     window: &AppWindow,
@@ -202,8 +250,7 @@ pub fn apply(
     now: Instant,
 ) {
     let model = window.global::<ShaderCardState>();
-    let card = tracker.update(status, model.get_dismissed(), subject, now);
-    model.set_dismissed(tracker.dismissed());
+    let card = tracker.update(status, subject, now);
     match card {
         Some(card) => {
             model.set_running(card.running);
@@ -236,7 +283,7 @@ mod tests {
         status: ShaderCacheStatus,
         now: Instant,
     ) -> Option<CardView> {
-        tracker.update(status, false, "This computer", now)
+        tracker.update(status, "This computer", now)
     }
 
     #[test]
@@ -311,11 +358,8 @@ mod tests {
         let (mut tracker, now) = (CardTracker::default(), Instant::now());
         let running = status(ShaderCacheState::Running, 1, 9, true);
         assert!(look(&mut tracker, running, now).is_some());
-        assert!(
-            tracker
-                .update(running, true, "This computer", now)
-                .is_none()
-        );
+        tracker.dismiss();
+        assert!(look(&mut tracker, running, now).is_none());
         assert!(tracker.dismissed());
         assert!(look(&mut tracker, running, now).is_none(), "stays hidden");
         let ready = status(ShaderCacheState::Ready, 9, 9, true);
@@ -331,6 +375,59 @@ mod tests {
                 now
             )
             .is_none()
+        );
+        assert!(look(&mut tracker, running, now).is_some());
+        assert!(!tracker.dismissed());
+    }
+
+    /// The window used to read the latch back every tick, so one press hid the
+    /// card for every later build. Here the window only raises an event (`dismiss`) and each
+    /// look is made the way `apply` makes it, with nothing pressed.
+    #[test]
+    fn a_dismissal_does_not_outlive_its_build() {
+        let (mut tracker, now) = (CardTracker::default(), Instant::now());
+        let running = status(ShaderCacheState::Running, 1, 9, true);
+        assert!(look(&mut tracker, running, now).is_some());
+        tracker.dismiss();
+        assert!(look(&mut tracker, running, now).is_none());
+        // The build ends and a second fresh build starts: the card is up again with no press.
+        let ready = status(ShaderCacheState::Ready, 9, 9, true);
+        assert!(look(&mut tracker, ready, now).is_none());
+        let idle = status(ShaderCacheState::Idle, 0, 0, false);
+        assert!(look(&mut tracker, idle, now).is_none());
+        assert!(look(&mut tracker, running, now).is_some());
+        assert!(!tracker.dismissed());
+        // And the next look still shows it: the dismissal is not re-applied from anywhere.
+        assert!(look(&mut tracker, running, now).is_some());
+    }
+
+    /// A press counts once: it is taken by the look that follows it.
+    #[test]
+    fn one_press_is_one_event() {
+        let (mut tracker, now) = (CardTracker::default(), Instant::now());
+        let flag = tracker.dismiss_flag();
+        let running = status(ShaderCacheState::Running, 1, 9, true);
+        assert!(look(&mut tracker, running, now).is_some());
+        flag.store(true, Ordering::Release);
+        assert!(look(&mut tracker, running, now).is_none());
+        assert!(!flag.load(Ordering::Acquire), "the look took the press");
+    }
+
+    /// Another coordinator has a build of its own: after `reset` its card is not hidden by a
+    /// press made for the first one, and a press that was still waiting is forgotten.
+    #[test]
+    fn another_coordinator_starts_with_its_card_up() {
+        let (mut tracker, now) = (CardTracker::default(), Instant::now());
+        let flag = tracker.dismiss_flag();
+        let running = status(ShaderCacheState::Running, 1, 9, true);
+        assert!(look(&mut tracker, running, now).is_some());
+        tracker.dismiss();
+        assert!(look(&mut tracker, running, now).is_none());
+        tracker.dismiss();
+        tracker.reset();
+        assert!(
+            Arc::ptr_eq(&flag, &tracker.dismiss_flag()),
+            "the window keeps its flag"
         );
         assert!(look(&mut tracker, running, now).is_some());
         assert!(!tracker.dismissed());

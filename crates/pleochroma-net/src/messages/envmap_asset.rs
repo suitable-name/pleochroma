@@ -51,6 +51,7 @@ const BLOCK_TEXELS: usize = 1024;
 
 /// Why an environment-map asset could not be encoded or decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EnvmapAssetError {
     /// The bytes do not start with the `IXENVMAP` magic or are shorter than the header.
     NotAnEnvmap,

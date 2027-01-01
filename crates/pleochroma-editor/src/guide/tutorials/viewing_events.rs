@@ -9,15 +9,17 @@
 //! Every name here is listed in [`ALL`], which `catalog::EVENTS` includes, so a step that
 //! waits for a name nobody reports fails the registry test. The desktop raises them through
 //! `gui::tutorial_events::raise`, one call at the place the action succeeds, and the
-//! desktop's own guard test (`tests/guide_highlights.rs`) checks that every name below has a
+//! desktop's own guard test (`tests/rules/guide_hooks.rs`) checks that every name below has a
 //! call site.
+
+use pleochroma_cut_core::{AxisPreset, ColorPresetId};
 
 /// A tier became the selected one: a row was clicked in the tier table, or a facet was
 /// clicked in the Solid or Diagram view.
 pub const TIER_SELECTED: &str = "tier_selected";
 
-/// A facet that belongs to a tier was clicked in the picture's Solid layer (Solid, Solid + Path,
-/// Solid + Ray) or in the Diagram view.
+/// A facet that belongs to a tier was clicked in the picture's Solid layer (Solid, Solid and
+/// Path-Traced, Solid and Ray-Traced) or in the Diagram view.
 pub const FACET_PICKED: &str = "facet_picked";
 
 /// The Snap pill was clicked.
@@ -82,12 +84,20 @@ pub const LIBRARY_SEARCHED: &str = "library_searched";
 /// The library search box was edited and is now empty: the learner cleared the search.
 pub const LIBRARY_SEARCH_CLEARED: &str = "library_search_cleared";
 
-/// A library filter changed: the shape or gear drop-down, a range slider or the sort order.
+/// A filter other than the Shape and Gear drop-downs, the range sliders and the sort order
+/// changed: a tag, a chip, RI Match, a Tilt Performance row.
 pub const LIBRARY_FILTERED: &str = "library_filtered";
 
-/// A change left the library with no search and no filter: nothing narrows the list (the sort
-/// order does not count).
-pub const LIBRARY_FILTERS_RESET: &str = "library_filters_reset";
+/// The Shape or Gear drop-down of the library header changed (`gui/library/diagram_list.rs`,
+/// `on_filter_shape_changed` and `on_filter_gear_changed`).
+pub const LIBRARY_SHAPE_OR_GEAR_CHOSEN: &str = "library_shape_or_gear_chosen";
+
+/// A handle of a library range slider was let go at a new value (`gui/library/diagram_list.rs`,
+/// `on_range_released`).
+pub const LIBRARY_RANGE_SET: &str = "library_range_set";
+
+/// The library's sort order changed (`gui/library/diagram_list.rs`, `on_sort_changed`).
+pub const LIBRARY_SORTED: &str = "library_sorted";
 
 /// A design was selected in the library list.
 pub const LIBRARY_DESIGN_SELECTED: &str = "library_design_selected";
@@ -98,7 +108,7 @@ pub const ROUGH_PLANNER_OPENED: &str = "rough_planner_opened";
 /// A rough plan finished and its layouts are on screen.
 pub const ROUGH_PLAN_FINISHED: &str = "rough_plan_finished";
 
-/// A rough shape was chosen in the Rough Planner: Block, Cylinder, Pebble or Mesh (OBJ/STL/PLY).
+/// A rough shape was chosen in the Rough Planner: Block, Cylinder, Pebble or 3D Scan.
 pub const ROUGH_SHAPE_CHOSEN: &str = "rough_shape_chosen";
 
 /// The Rough Planner's 3D view was moved: orbited, zoomed, or set with Front, Top, Side or Reset.
@@ -134,24 +144,16 @@ pub const ROUGH_PLAN_EXPORTED: &str = "rough_plan_exported";
 /// A planned stone was opened in the editor from the Rough Planner, with its piece of rough.
 pub const ROUGH_STONE_OPENED: &str = "rough_stone_opened";
 
-/// The Rough Color wizard window opened from the Rough Planner
-/// (`gui/rough_colour/wizard/host.rs`).
-pub const ROUGH_COLOR_WIZARD_OPENED: &str = "rough_color_wizard_opened";
-
-/// Best Color was chosen under Stone Orientation in the Rough Planner
-/// (`gui/rough_plan/zoning_hooks.rs`).
-pub const ROUGH_COLOR_BEST_CHOSEN: &str = "rough_color_best_chosen";
-
-/// Use Color was pressed on a design row of the Rough Planner and the design was handed to the
-/// editor with the rough's color (`gui/rough_plan/zoning_hooks.rs`).
-pub const ROUGH_COLOR_USED: &str = "rough_color_used";
-
 /// A custom material was saved in the Material Editor.
 pub const CUSTOM_MATERIAL_SAVED: &str = "custom_material_saved";
 
 /// A custom material was saved with its refractive index typed as Sellmeier or Cauchy
 /// coefficients.
 pub const COEFFICIENT_MATERIAL_SAVED: &str = "coefficient_material_saved";
+
+/// A custom material was saved with a per-axis curve the cutter changed (see
+/// `material_editor::ResolvedSave::axis_curve_changed`).
+pub const AXIS_CURVE_SAVED: &str = "axis_curve_saved";
 
 /// The Color Pattern window opened for a material (`gui/color_pattern/wiring.rs`).
 pub const PATTERN_EDITOR_OPENED: &str = "pattern_editor_opened";
@@ -163,8 +165,18 @@ pub const PATTERN_TEMPLATE_PICKED: &str = "pattern_template_picked";
 /// (`gui/color_pattern/actions.rs`).
 pub const PATTERN_SAVED: &str = "pattern_saved";
 
+/// A Watermelon picked in the open Color Pattern window was stored with its material.
+///
+/// Raised after [`PATTERN_SAVED`], from `color_pattern::session::Outcome::save_event`: a
+/// Watermelon that was replaced, canceled or stored on one stone only reports nothing.
+pub const PATTERN_WATERMELON_SAVED: &str = "pattern_watermelon_saved";
+
 /// The Design place was shown with the picture left as it was (`commands::show_design_picture`).
 pub const LIVE_RENDER_OPENED: &str = "live_render_opened";
+
+/// Enable Optical Diagnostics was switched on in the Diagnostics panel
+/// (`bridge/optical_overlay/mod.rs`).
+pub const OPTICAL_DIAGNOSTICS_ENABLED: &str = "optical_diagnostics_enabled";
 
 /// A lighting rig was chosen in the Lighting tab.
 pub const LIGHTING_PRESET_CHOSEN: &str = "lighting_preset_chosen";
@@ -189,9 +201,9 @@ pub const STONE_EDGE_ROUNDING_CHANGED: &str = "stone_edge_rounding_changed";
 /// (`gui/editor/callbacks/tier_actions/viewport_material.rs`).
 pub const STONE_WIDTH_SET: &str = "stone_width_set";
 
-/// The toolbar's Crystal Axis button was pressed, to show or to hide the axis over the stone
-/// (`gui/render/crystal_axis_ui.rs`).
-pub const CRYSTAL_AXIS_TOGGLED: &str = "crystal_axis_toggled";
+/// The toolbar's Crystal Axis button turned the axis line on over the stone
+/// (`gui/render/crystal_axis_ui.rs`). Hiding the line raises no event.
+pub const CRYSTAL_AXIS_SHOWN: &str = "crystal_axis_shown";
 
 /// Set for This Stone was chosen in the Stone tab's Crystal Axis section
 /// (`gui/render/material.rs`).
@@ -200,13 +212,33 @@ pub const CRYSTAL_AXIS_SET_FOR_STONE: &str = "crystal_axis_set_for_stone";
 /// As Material was chosen in the Stone tab's Crystal Axis section (`gui/render/material.rs`).
 pub const CRYSTAL_AXIS_AS_MATERIAL: &str = "crystal_axis_as_material";
 
-/// A geometry preset of the Crystal Axis section was chosen: Through the Table, In the Table Plane
-/// or Along the Width (`gui/render/crystal_axis_ui.rs`).
-pub const CRYSTAL_AXIS_PRESET_CHOSEN: &str = "crystal_axis_preset_chosen";
+/// The Through the Table geometry preset was chosen in the Stone tab's Crystal Axis section
+/// (`gui/render/crystal_axis_ui.rs`).
+pub const CRYSTAL_AXIS_THROUGH_TABLE_CHOSEN: &str = "crystal_axis_through_table_chosen";
 
-/// A preset named by the color it gives was chosen in the Crystal Axis section, for example Best
-/// Blue Face-Up (`gui/render/crystal_axis_ui.rs`).
-pub const CRYSTAL_AXIS_COLOR_PRESET_CHOSEN: &str = "crystal_axis_color_preset_chosen";
+/// The In the Table Plane geometry preset was chosen in the Stone tab's Crystal Axis section
+/// (`gui/render/crystal_axis_ui.rs`).
+pub const CRYSTAL_AXIS_IN_TABLE_PLANE_CHOSEN: &str = "crystal_axis_in_table_plane_chosen";
+
+/// The Along the Width geometry preset was chosen in the Stone tab's Crystal Axis section
+/// (`gui/render/crystal_axis_ui.rs`).
+pub const CRYSTAL_AXIS_ALONG_WIDTH_CHOSEN: &str = "crystal_axis_along_width_chosen";
+
+/// The Best Blue Face-Up color preset was chosen in the Stone tab's Crystal Axis section
+/// (`gui/render/crystal_axis_ui.rs`).
+pub const CRYSTAL_AXIS_BEST_BLUE_CHOSEN: &str = "crystal_axis_best_blue_chosen";
+
+/// The Violet Face-Up color preset was chosen in the Stone tab's Crystal Axis section
+/// (`gui/render/crystal_axis_ui.rs`).
+pub const CRYSTAL_AXIS_VIOLET_CHOSEN: &str = "crystal_axis_violet_chosen";
+
+/// The Strongest Color Change color preset was chosen in the Stone tab's Crystal Axis section
+/// (`gui/render/crystal_axis_ui.rs`).
+pub const CRYSTAL_AXIS_STRONGEST_CHANGE_CHOSEN: &str = "crystal_axis_strongest_change_chosen";
+
+/// The Best Green Face-Up color preset was chosen in the Stone tab's Crystal Axis section
+/// (`gui/render/crystal_axis_ui.rs`).
+pub const CRYSTAL_AXIS_BEST_GREEN_CHOSEN: &str = "crystal_axis_best_green_chosen";
 
 /// The Second Axis switch or its Turn slider of the Crystal Axis section changed
 /// (`gui/render/crystal_axis_ui.rs`).
@@ -220,40 +252,48 @@ pub const CRYSTAL_AXIS_DRAGGED: &str = "crystal_axis_dragged";
 /// (`gui/editor/manipulate/crystal_axis_overlay.rs`).
 pub const CRYSTAL_AXIS_DRAG_CANCELLED: &str = "crystal_axis_drag_cancelled";
 
-/// The rough's Crystal Axis was set in the Rough Planner: by Set, a typed angle, Align to Face
-/// or Edge, Fit to Crystal Length, From Color Zones or a drag of the axis line.
+/// The rough's Crystal Axis was set in the Rough Planner: by Known, a typed angle, Align to Face
+/// or Align to Edge, Fit to Crystal Length, From Color Zones (desktop) or a drag of the axis line.
 ///
 /// Reported from `gui/rough_plan/axis/panel.rs`.
 pub const ROUGH_AXIS_SET: &str = "rough_axis_set";
 
-/// One stone of a Rough Planner result was given its own pose or a Reason
-/// (`gui/rough_plan/axis/stone.rs`).
-pub const ROUGH_STONE_OVERRIDDEN: &str = "rough_stone_overridden";
+/// One stone of a Rough Planner result was given a Reason (`gui/rough_plan/axis/stone.rs`).
+pub const ROUGH_STONE_REASON_GIVEN: &str = "rough_stone_reason_given";
 
 /// One stone of a Rough Planner result was locked, so a new plan cuts the rest of the rough
 /// around it (`gui/rough_plan/axis/stone.rs`).
 pub const ROUGH_STONE_LOCKED: &str = "rough_stone_locked";
 
+/// The command palette opened (`gui/commands/palette.rs`).
+pub const PALETTE_OPENED: &str = "palette_opened";
+
 /// The Simple | Advanced switch was used.
 pub const INTERFACE_MODE_CHANGED: &str = "interface_mode_changed";
 
-/// The High contrast switch in Preferences was used.
+/// The High Contrast switch in Preferences was used.
 pub const HIGH_CONTRAST_CHANGED: &str = "high_contrast_changed";
 
-/// The Interface scale in Preferences was changed.
+/// The Interface Scale in Preferences was changed.
 pub const UI_SCALE_CHANGED: &str = "ui_scale_changed";
 
-/// The Larger handles switch in Preferences was used.
-pub const LARGE_HANDLES_CHANGED: &str = "large_handles_changed";
+/// The Preferences dialog was closed with Done or Escape (`gui/preferences.rs`).
+pub const PREFERENCES_CLOSED: &str = "preferences_closed";
 
 /// The keyboard shortcuts list opened (Help menu, or the ? key).
 pub const SHORTCUTS_OPENED: &str = "shortcuts_opened";
 
-/// The manual opened in the help window (from the Help menu, F1 or a round ? button).
+/// The manual opened in the help window (from the Help menu, F1 or a round ? button). In the
+/// browser the User Guide dialog raises it when it opens (`UserGuideModel`).
 pub const HELP_OPENED: &str = "help_opened";
 
-/// The glossary opened.
-pub const GLOSSARY_OPENED: &str = "glossary_opened";
+/// F1 or Help for This Screen opened the manual at the page for what is on screen
+/// (`gui/help/context.rs`, `open_context_help`).
+pub const CONTEXT_HELP_OPENED: &str = "context_help_opened";
+
+/// The glossary's search box held text after it was edited (`gui/help/glossary_dialog.rs`,
+/// `on_glossary_search`).
+pub const GLOSSARY_SEARCHED: &str = "glossary_searched";
 
 /// The picture's export dialog opened (`gui/render/render_export/wiring.rs`).
 pub const RENDER_EXPORT_OPENED: &str = "render_export_opened";
@@ -303,7 +343,9 @@ pub const ALL: &[&str] = &[
     LIBRARY_SEARCHED,
     LIBRARY_SEARCH_CLEARED,
     LIBRARY_FILTERED,
-    LIBRARY_FILTERS_RESET,
+    LIBRARY_SHAPE_OR_GEAR_CHOSEN,
+    LIBRARY_RANGE_SET,
+    LIBRARY_SORTED,
     LIBRARY_DESIGN_SELECTED,
     ROUGH_PLANNER_OPENED,
     ROUGH_PLAN_FINISHED,
@@ -319,15 +361,15 @@ pub const ALL: &[&str] = &[
     ROUGH_SAVED_PLAN_OPENED,
     ROUGH_PLAN_EXPORTED,
     ROUGH_STONE_OPENED,
-    ROUGH_COLOR_WIZARD_OPENED,
-    ROUGH_COLOR_BEST_CHOSEN,
-    ROUGH_COLOR_USED,
     CUSTOM_MATERIAL_SAVED,
     COEFFICIENT_MATERIAL_SAVED,
+    AXIS_CURVE_SAVED,
     PATTERN_EDITOR_OPENED,
     PATTERN_TEMPLATE_PICKED,
     PATTERN_SAVED,
+    PATTERN_WATERMELON_SAVED,
     LIVE_RENDER_OPENED,
+    OPTICAL_DIAGNOSTICS_ENABLED,
     LIGHTING_PRESET_CHOSEN,
     DESIGN_LIGHTING_SAVED,
     DESIGN_LIGHTING_FORGOTTEN,
@@ -335,24 +377,31 @@ pub const ALL: &[&str] = &[
     STONE_GIRDLE_FROSTED_CHANGED,
     STONE_EDGE_ROUNDING_CHANGED,
     STONE_WIDTH_SET,
-    CRYSTAL_AXIS_TOGGLED,
+    CRYSTAL_AXIS_SHOWN,
     CRYSTAL_AXIS_SET_FOR_STONE,
     CRYSTAL_AXIS_AS_MATERIAL,
-    CRYSTAL_AXIS_PRESET_CHOSEN,
-    CRYSTAL_AXIS_COLOR_PRESET_CHOSEN,
+    CRYSTAL_AXIS_THROUGH_TABLE_CHOSEN,
+    CRYSTAL_AXIS_IN_TABLE_PLANE_CHOSEN,
+    CRYSTAL_AXIS_ALONG_WIDTH_CHOSEN,
+    CRYSTAL_AXIS_BEST_BLUE_CHOSEN,
+    CRYSTAL_AXIS_VIOLET_CHOSEN,
+    CRYSTAL_AXIS_STRONGEST_CHANGE_CHOSEN,
+    CRYSTAL_AXIS_BEST_GREEN_CHOSEN,
     CRYSTAL_SECOND_AXIS_CHANGED,
     CRYSTAL_AXIS_DRAGGED,
     CRYSTAL_AXIS_DRAG_CANCELLED,
     ROUGH_AXIS_SET,
-    ROUGH_STONE_OVERRIDDEN,
+    ROUGH_STONE_REASON_GIVEN,
     ROUGH_STONE_LOCKED,
+    PALETTE_OPENED,
     INTERFACE_MODE_CHANGED,
     HIGH_CONTRAST_CHANGED,
     UI_SCALE_CHANGED,
-    LARGE_HANDLES_CHANGED,
+    PREFERENCES_CLOSED,
     SHORTCUTS_OPENED,
     HELP_OPENED,
-    GLOSSARY_OPENED,
+    CONTEXT_HELP_OPENED,
+    GLOSSARY_SEARCHED,
     RENDER_EXPORT_OPENED,
     RENDER_JOB_ADDED,
     RENDER_JOBS_OPENED,
@@ -370,6 +419,29 @@ pub const fn cut_slider_event(cutoff: i32) -> &'static str {
         -2 => CUT_SLIDER_ROUGH,
         -1 => CUT_SLIDER_FINISHED,
         _ => CUT_SLIDER_STEP,
+    }
+}
+
+/// The event for choosing `preset` in the Crystal Axis section: one name for each geometry
+/// preset, so a step waits for the preset it names.
+#[must_use]
+pub const fn geometry_preset_event(preset: AxisPreset) -> &'static str {
+    match preset {
+        AxisPreset::ThroughTheTable => CRYSTAL_AXIS_THROUGH_TABLE_CHOSEN,
+        AxisPreset::InTheTablePlane => CRYSTAL_AXIS_IN_TABLE_PLANE_CHOSEN,
+        AxisPreset::AlongTheWidth => CRYSTAL_AXIS_ALONG_WIDTH_CHOSEN,
+    }
+}
+
+/// The event for choosing color preset `id` in the Crystal Axis section: one name for each
+/// color-named preset, so a step waits for the preset it names.
+#[must_use]
+pub const fn color_preset_event(id: ColorPresetId) -> &'static str {
+    match id {
+        ColorPresetId::BestBlueFaceUp => CRYSTAL_AXIS_BEST_BLUE_CHOSEN,
+        ColorPresetId::VioletFaceUp => CRYSTAL_AXIS_VIOLET_CHOSEN,
+        ColorPresetId::StrongestColorChange => CRYSTAL_AXIS_STRONGEST_CHANGE_CHOSEN,
+        ColorPresetId::BestGreenFaceUp => CRYSTAL_AXIS_BEST_GREEN_CHOSEN,
     }
 }
 
@@ -394,5 +466,53 @@ mod tests {
         assert_eq!(cut_slider_event(-1), CUT_SLIDER_FINISHED);
         assert_eq!(cut_slider_event(0), CUT_SLIDER_STEP);
         assert_eq!(cut_slider_event(7), CUT_SLIDER_STEP);
+    }
+
+    #[test]
+    fn each_preset_has_its_own_event() {
+        let geometry = AxisPreset::ALL.map(geometry_preset_event);
+        let colors = [
+            ColorPresetId::BestBlueFaceUp,
+            ColorPresetId::VioletFaceUp,
+            ColorPresetId::StrongestColorChange,
+            ColorPresetId::BestGreenFaceUp,
+        ]
+        .map(color_preset_event);
+        for (index, name) in geometry.iter().chain(&colors).copied().enumerate() {
+            let all = geometry.iter().chain(&colors).copied().collect::<Vec<_>>();
+            assert!(
+                all[..index].iter().all(|other| *other != name),
+                "{name} is the event of two presets"
+            );
+            assert!(ALL.contains(&name), "{name} is missing from ALL");
+        }
+        assert_eq!(
+            geometry_preset_event(AxisPreset::ThroughTheTable),
+            CRYSTAL_AXIS_THROUGH_TABLE_CHOSEN
+        );
+        assert_eq!(
+            geometry_preset_event(AxisPreset::InTheTablePlane),
+            CRYSTAL_AXIS_IN_TABLE_PLANE_CHOSEN
+        );
+        assert_eq!(
+            geometry_preset_event(AxisPreset::AlongTheWidth),
+            CRYSTAL_AXIS_ALONG_WIDTH_CHOSEN
+        );
+        assert_eq!(
+            color_preset_event(ColorPresetId::BestBlueFaceUp),
+            CRYSTAL_AXIS_BEST_BLUE_CHOSEN
+        );
+        assert_eq!(
+            color_preset_event(ColorPresetId::VioletFaceUp),
+            CRYSTAL_AXIS_VIOLET_CHOSEN
+        );
+        assert_eq!(
+            color_preset_event(ColorPresetId::StrongestColorChange),
+            CRYSTAL_AXIS_STRONGEST_CHANGE_CHOSEN
+        );
+        assert_eq!(
+            color_preset_event(ColorPresetId::BestGreenFaceUp),
+            CRYSTAL_AXIS_BEST_GREEN_CHOSEN
+        );
     }
 }

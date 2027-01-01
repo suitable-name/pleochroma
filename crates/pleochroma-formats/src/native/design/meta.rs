@@ -33,6 +33,7 @@ const RI_SOURCE_ESTIMATE: &str = "estimate";
 /// `ri_range_source`), so [`DesignMetadata`] has no field for it and an older reader keeps
 /// the keys as it read them.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum RiRangeChoice {
     /// The sheet prints the design's own index and its material, no range.
     Off,
@@ -110,10 +111,10 @@ pub struct DesignMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// The design is excluded from the Rough Planner's candidate set.
-    #[serde(default, skip_serializing_if = "crate::native::schema::is_false")]
+    #[serde(default, skip_serializing_if = "crate::native::schema::is_default")]
     pub planner_excluded: bool,
     /// The owner marked the design ignored in the library.
-    #[serde(default, skip_serializing_if = "crate::native::schema::is_false")]
+    #[serde(default, skip_serializing_if = "crate::native::schema::is_default")]
     pub ignored: bool,
     /// Keys a newer build wrote that this build does not claim; written back as read.
     #[serde(flatten, default)]
@@ -133,11 +134,46 @@ impl DesignMetadata {
     /// A source of `estimate` is [`RiRangeChoice::Estimate`] whatever numbers sit beside it.
     /// Any other source, or none, with a usable `ri_min` is [`RiRangeChoice::Designer`]: a
     /// hand-written file or an older build states a range without a source. Everything else is
-    /// [`RiRangeChoice::Off`].
+    /// [`RiRangeChoice::Off`]. A usable number is finite and at most 1000000 in magnitude, as
+    /// every number of a design; see [`Self::unused_ri_range_keys`] for the others.
     #[must_use]
     pub fn ri_range_choice(&self) -> RiRangeChoice {
-        let number = |key: &str| {
-            self.unknown.get(key).and_then(|value| {
+        if self.ri_range_is_estimate() {
+            return RiRangeChoice::Estimate;
+        }
+        self.ri_number(RI_MIN_KEY)
+            .map_or(RiRangeChoice::Off, |low| RiRangeChoice::Designer {
+                low,
+                high: self.ri_number(RI_MAX_KEY),
+            })
+    }
+
+    /// The keys of the range that state something [`Self::ri_range_choice`] does not take over:
+    /// no number, or one beyond the limit. They stay in the table as written.
+    #[must_use]
+    pub fn unused_ri_range_keys(&self) -> Vec<&'static str> {
+        if self.ri_range_is_estimate() {
+            return Vec::new();
+        }
+        [RI_MIN_KEY, RI_MAX_KEY]
+            .into_iter()
+            .filter(|&key| self.unknown.contains_key(key) && self.ri_number(key).is_none())
+            .collect()
+    }
+
+    fn ri_range_is_estimate(&self) -> bool {
+        let source = self
+            .unknown
+            .get(RI_SOURCE_KEY)
+            .and_then(toml::Value::as_str);
+        source == Some(RI_SOURCE_ESTIMATE)
+    }
+
+    /// The usable number under `key`.
+    fn ri_number(&self, key: &str) -> Option<f64> {
+        self.unknown
+            .get(key)
+            .and_then(|value| {
                 value.as_float().or_else(|| {
                     value
                         .as_integer()
@@ -145,26 +181,17 @@ impl DesignMetadata {
                         .map(f64::from)
                 })
             })
-        };
-        let source = self
-            .unknown
-            .get(RI_SOURCE_KEY)
-            .and_then(toml::Value::as_str);
-        if source == Some(RI_SOURCE_ESTIMATE) {
-            return RiRangeChoice::Estimate;
-        }
-        number(RI_MIN_KEY)
-            .filter(|low| low.is_finite())
-            .map_or(RiRangeChoice::Off, |low| RiRangeChoice::Designer {
-                low,
-                high: number(RI_MAX_KEY).filter(|high| high.is_finite()),
-            })
+            .filter(|&number| crate::limits::in_range(number))
     }
 
     /// Stores `choice`: [`RiRangeChoice::Off`] removes the three keys, `Designer` writes both
     /// numbers (the high one only when stated) and the source, `Estimate` writes the source
-    /// only, never a number.
+    /// only, never a number. A choice the table already states leaves it as written, so a save
+    /// that did not change the range drops nothing of it, not even a number it could not use.
     pub fn set_ri_range_choice(&mut self, choice: RiRangeChoice) {
+        if self.ri_range_choice() == choice {
+            return;
+        }
         for key in [RI_MIN_KEY, RI_MAX_KEY, RI_SOURCE_KEY] {
             self.unknown.remove(key);
         }

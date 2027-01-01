@@ -1,7 +1,7 @@
 //! Shared low-level vector helpers for the uniaxial and biaxial birefringence code.
 //!
 //! They are the stable orthonormal-basis completion, the eigenvector sign convention, and the
-//! fma-based cross and dot products that keep bit-parity with the WGSL port.
+//! fused dot product used to match the WGSL port.
 
 use glam::Vec3;
 
@@ -24,7 +24,7 @@ pub(super) fn stable_orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
 /// Ties (component magnitudes exactly equal) resolve in x, then y, then z priority --
 /// the same `>=`/`>=` comparison structure on both the CPU (`f32`) and GPU (WGSL
 /// `f32`) sides, so both agree bit-for-bit on which component decides the sign. Used by
-/// `BiaxialIndicatrix::eigenvector_world`.
+/// `BiaxialIndicatrix::eigen_polarizations`.
 pub(super) fn canonicalize_eigenvector_sign(v: Vec3) -> Vec3 {
     let ax = v.x.abs();
     let ay = v.y.abs();
@@ -39,18 +39,7 @@ pub(super) fn canonicalize_eigenvector_sign(v: Vec3) -> Vec3 {
     if largest < 0.0 { -v } else { v }
 }
 
-/// `a.cross(b)` with explicit `mul_add`, so it rounds identically to the WGSL `cross_fma`.
-/// Used by `BiaxialIndicatrix::eigenvector_world`, where CPU/GPU rounding must match.
-pub(super) fn cross_fma(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3::new(
-        a.y.mul_add(b.z, -(a.z * b.y)),
-        a.z.mul_add(b.x, -(a.x * b.z)),
-        a.x.mul_add(b.y, -(a.y * b.x)),
-    )
-}
-
-/// `a.dot(b)` with explicit `mul_add`, for the same CPU/GPU rounding match as `cross_fma`.
-/// Gives the sign relating two (anti)parallel cross products in `eigenvector_world`.
+/// Dot product with the same explicit FMAs as the WGSL transverse projection.
 pub(super) fn dot_fma(a: Vec3, b: Vec3) -> f32 {
     a.x.mul_add(b.x, a.y.mul_add(b.y, a.z * b.z))
 }

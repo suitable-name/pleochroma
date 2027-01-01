@@ -1,0 +1,26 @@
+// The parts of the browser's Cutting Mode, each alone in a window.
+import { CmStepPanel, CmStrip } from "../../../ui/editor/cutting_mode.slint";
+
+export component WebStepPanelUnit inherits Window {
+    width: 600px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    VerticalLayout {
+        alignment: start;
+        CmStepPanel { }
+    }
+}
+
+export component WebCutStripUnit inherits Window {
+    // A test sizes the window through these: Slint does not move fixed values.
+    in property <length> unit_width: 1000px;
+    in property <length> unit_height: 200px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    out property <length> strip_h: strip.preferred-height;
+    VerticalLayout {
+        alignment: start;
+        strip := CmStrip { }
+    }
+}

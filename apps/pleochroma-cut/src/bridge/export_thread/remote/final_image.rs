@@ -5,14 +5,31 @@
 //! - [`run_final_image_request`] dispatches one request and waits for the picture.
 //! - [`final_picture_follow_up`] decides, purely, what a non-picture outcome means:
 //!   `UNSUPPORTED_REQUEST` falls back to full data and is remembered per remote
-//!   ([`remember_final_picture_refused`]); a failure falls back to full data under `Both`
-//!   (which itself falls back to local) and fails under `RemoteOnly`.
+//!   ([`remember_final_picture_refused`]); a failure or a refusal falls back to full data under
+//!   `Both` (which itself falls back to local) and fails under `RemoteOnly`.
+//! - [`picture_with_retries`] sends a failed request of a `RemoteOnly` picture again.
 
-use super::dispatch::{CANCEL_WAIT_TIMEOUT, liveness_deadline};
+mod attempts;
+mod share;
+
+pub(in crate::bridge::export_thread) use attempts::{cancellable_pause, picture_with_retries};
+
+#[cfg(test)]
+pub(in crate::bridge::export_thread) use share::share_limit;
+pub(in crate::bridge::export_thread) use share::{
+    MEASURED_SAMPLES, planned_viewer_share, record_share_arrival, record_split_rates, split_rates,
+    wants_measuring,
+};
+
+use self::share::SplitRates;
+use super::reply_watch::{Overdue, ReplyWatch, is_sign_of_life};
 use crate::{
     bridge::{
         export_thread::{params::ComputeTarget, tonemap_png::tonemap_accumulation},
-        remote::remote_render::{self, RemoteFinalImageRequest, RemoteUpdate},
+        remote::{
+            frame_accumulator::remote_accumulator,
+            remote_render::{self, ExportDispatch, RemoteFinalImageRequest, RemoteUpdate},
+        },
     },
     settings::{ExportTransfer, WorkerSettings},
 };
@@ -24,7 +41,7 @@ use pleochroma_net::{
 };
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -33,14 +50,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Each final-image dispatch opens its own connection, so one fixed id is enough
-/// (same reasoning as `dispatch::run_batch`'s `REQUEST_ID`).
+/// Each final-picture request opens a connection of its own, so no reply of another request can
+/// arrive on it, and one fixed id is enough.
 const REQUEST_ID: u32 = 1;
 
 /// Which transfer one image actually uses -- [`plan_export_transfer`]'s answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::bridge::export_thread) enum TransferPlan {
-    /// One `FinalImageRequest`; the local lanes do not take part.
+    /// One `FinalImageRequest`; the local lanes trace at most a reserved share of it.
     FinalPicture,
     /// The ordinary full-data path (`render_accumulation`).
     FullData,
@@ -51,22 +68,25 @@ pub(in crate::bridge::export_thread) enum TransferPlan {
 
 /// Whether an image asked for with `requested` actually uses final-picture transfer:
 /// only with a configured remote, a compute target that includes remote, and a scene
-/// the remote may render at all (`hdr_refused`: an HDR environment map that cannot be
-/// sent to any remote -- the full-data path then renders locally and says so; whether
-/// the remote itself renders HDR is checked against its `WELCOME` at dispatch).
-/// A remote that already refused (`refused_before`) is not asked again.
+/// the remote may render at all. A remote that already refused (`refused_before`) is not
+/// asked again.
+///
+/// `scene_refused`: the scene holds something that cannot be sent to any remote computer
+/// (an HDR map without a file, oriented inclusions of a custom material). The full-data path
+/// then renders here and says so. Whether this coordinator renders HDR maps is checked when
+/// the request is sent.
 #[must_use]
 pub(in crate::bridge::export_thread) const fn plan_export_transfer(
     requested: ExportTransfer,
     compute_target: ComputeTarget,
     remote_configured: bool,
-    hdr_refused: bool,
+    scene_refused: bool,
     refused_before: bool,
 ) -> TransferPlan {
     let wanted = matches!(requested, ExportTransfer::FinalPicture)
         && !matches!(compute_target, ComputeTarget::LocalOnly)
         && remote_configured
-        && !hdr_refused;
+        && !scene_refused;
     match (wanted, refused_before) {
         (false, _) => TransferPlan::FullData,
         (true, true) => TransferPlan::FullDataRefusedBefore,
@@ -84,14 +104,28 @@ pub(in crate::bridge::export_thread) enum FinalPictureOutcome {
         /// contribution was late or invalid. `0` without a local share. Mirrors
         /// `Stats.reclaimed_samples`.
         reclaimed_samples: u32,
+        /// Whether the samples the server traced lost light to failed crystal boundary
+        /// solves.
+        lost_light: bool,
     },
     /// `cancel` was observed; the remote confirmed (or never answered within
-    /// [`CANCEL_WAIT_TIMEOUT`]).
+    /// [`CANCEL_WAIT_TIMEOUT`](super::reply_watch::CANCEL_WAIT_TIMEOUT)).
     Cancelled,
     /// The remote answered `UNSUPPORTED_REQUEST` -- a plain worker.
     Unsupported(String),
     /// Anything else went wrong (unreachable, error, silence, a bad picture).
     Failed(String),
+    /// The coordinator cannot do this request, now or later.
+    Refused(String),
+}
+
+/// A failure that asking again cannot change (`refused`) is a refusal.
+#[must_use]
+fn judged_picture(outcome: FinalPictureOutcome, refused: bool) -> FinalPictureOutcome {
+    match outcome {
+        FinalPictureOutcome::Failed(message) if refused => FinalPictureOutcome::Refused(message),
+        other => other,
+    }
 }
 
 /// What the caller does after a [`FinalPictureOutcome`] -- [`final_picture_follow_up`].
@@ -101,12 +135,22 @@ pub(in crate::bridge::export_thread) enum FinalPictureFollowUp {
     Use(Vec<u8>),
     /// Stop: the user cancelled.
     Cancelled,
-    /// Render this image through the full-data path instead, showing `note`;
-    /// `remember` marks the remote as refusing final pictures for the rest of the
-    /// session (only for `UNSUPPORTED_REQUEST`, which will not change by retrying).
-    FallBackToFullData { note: String, remember: bool },
+    /// Render this image through the full-data path instead, showing `note`; `decline`
+    /// says what this means for the next pictures.
+    FallBackToFullData { note: String, decline: Decline },
     /// Fail the image: `RemoteOnly` has no other lane to fall back to.
     Fail(String),
+}
+
+/// What a picture that did not come says about the next ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::bridge::export_thread) enum Decline {
+    /// One request failed; the next picture may ask again.
+    Once,
+    /// The coordinator refused this scene; no later picture of the sweep asks.
+    Sweep,
+    /// The coordinator does not support the transfer; no export asks until its settings change.
+    Session,
 }
 
 /// The fallback rule for a final-picture attempt -- see the module doc comment.
@@ -120,75 +164,141 @@ pub(in crate::bridge::export_thread) fn final_picture_follow_up(
         FinalPictureOutcome::Cancelled => FinalPictureFollowUp::Cancelled,
         FinalPictureOutcome::Unsupported(message) => FinalPictureFollowUp::FallBackToFullData {
             note: format!(
-                "The remote does not support final-picture transfer ({message}); \
-                 using full data instead."
+                "The coordinator does not support Final Picture Only ({message}); \
+                 using Full Data instead."
             ),
-            remember: true,
+            decline: Decline::Session,
         },
         FinalPictureOutcome::Failed(message) => {
             if matches!(compute_target, ComputeTarget::RemoteOnly) {
-                FinalPictureFollowUp::Fail(format!("Remote final-picture render failed: {message}"))
+                FinalPictureFollowUp::Fail(format!("The final picture failed: {message}"))
             } else {
-                FinalPictureFollowUp::FallBackToFullData {
-                    note: format!(
-                        "Remote final-picture render failed ({message}); continuing with \
-                         full data."
-                    ),
-                    remember: false,
-                }
+                full_data_after_failure(&message, Decline::Once)
+            }
+        }
+        FinalPictureOutcome::Refused(message) => {
+            if matches!(compute_target, ComputeTarget::RemoteOnly) {
+                FinalPictureFollowUp::Fail(format!(
+                    "The coordinator cannot render this ({message})."
+                ))
+            } else {
+                full_data_after_failure(&message, Decline::Sweep)
             }
         }
     }
 }
 
-/// Remotes (by address) that answered a `FinalImageRequest` with `UNSUPPORTED_REQUEST`
-/// this session, so they are not asked again. Cleared when the remote is re-saved
-/// ([`forget_final_picture_refusals`]), since it may now be an upgraded server.
-static FINAL_PICTURE_REFUSED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
-/// Records that `worker` refused a final picture (see [`FINAL_PICTURE_REFUSED`]).
-pub(in crate::bridge::export_thread) fn remember_final_picture_refused(worker: &WorkerSettings) {
-    FINAL_PICTURE_REFUSED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(worker.address.clone());
+/// The fallback of a picture that did not come, while this computer can render it.
+fn full_data_after_failure(message: &str, decline: Decline) -> FinalPictureFollowUp {
+    FinalPictureFollowUp::FallBackToFullData {
+        note: format!("The final picture failed ({message}); continuing with Full Data."),
+        decline,
+    }
 }
 
-/// Whether `worker` already refused a final picture this session.
+/// Certificate directory and address together identify the worker's TLS endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct WorkerIdentity {
+    address: String,
+    cert_dir: String,
+}
+
+impl From<&WorkerSettings> for WorkerIdentity {
+    fn from(worker: &WorkerSettings) -> Self {
+        Self {
+            address: worker.address.clone(),
+            cert_dir: worker.cert_dir.clone(),
+        }
+    }
+}
+
+/// A render's membership in the cache generation recorded before dispatch.
+pub(in crate::bridge::export_thread) struct FinalPictureStamp {
+    identity: WorkerIdentity,
+    generation: u64,
+}
+
+impl FinalPictureStamp {
+    pub(in crate::bridge::export_thread) fn matches(&self, worker: &WorkerSettings) -> bool {
+        self.identity.address == worker.address && self.identity.cert_dir == worker.cert_dir
+    }
+}
+
+#[derive(Default)]
+struct FinalPictureHistory {
+    generation: u64,
+    refused: bool,
+    rates: SplitRates,
+}
+
+static FINAL_PICTURE_HISTORY: Mutex<BTreeMap<WorkerIdentity, FinalPictureHistory>> =
+    Mutex::new(BTreeMap::new());
+
+pub(in crate::bridge::export_thread) fn stamp_final_picture(
+    worker: &WorkerSettings,
+) -> FinalPictureStamp {
+    let identity = WorkerIdentity::from(worker);
+    let generation =
+        with_history(|history| history.get(&identity).map_or(0, |entry| entry.generation));
+    FinalPictureStamp {
+        identity,
+        generation,
+    }
+}
+
+/// Runs `f` on the history under its lock; the guard lives exactly as long as `f`.
+fn with_history<R>(f: impl FnOnce(&mut BTreeMap<WorkerIdentity, FinalPictureHistory>) -> R) -> R {
+    f(&mut FINAL_PICTURE_HISTORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner))
+}
+
+fn update_history(stamp: &FinalPictureStamp, update: impl FnOnce(&mut FinalPictureHistory)) {
+    with_history(|history| {
+        let entry = history.entry(stamp.identity.clone()).or_default();
+        if entry.generation == stamp.generation {
+            update(entry);
+        }
+    });
+}
+
+/// Records a refusal only if the endpoint has not been replaced since dispatch.
+pub(in crate::bridge::export_thread) fn remember_final_picture_refused(stamp: &FinalPictureStamp) {
+    update_history(stamp, |entry| entry.refused = true);
+}
+
 #[must_use]
-pub(in crate::bridge::export_thread) fn final_picture_refused(worker: &WorkerSettings) -> bool {
-    FINAL_PICTURE_REFUSED
+pub(in crate::bridge::export_thread) fn final_picture_refused(stamp: &FinalPictureStamp) -> bool {
+    FINAL_PICTURE_HISTORY
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .contains(&worker.address)
+        .get(&stamp.identity)
+        .is_some_and(|entry| entry.generation == stamp.generation && entry.refused)
 }
 
-/// Forgets every remembered refusal and measured rate, when the remote endpoint is saved.
-///
-/// A re-saved remote may be a different machine, so a split measured against the old one
-/// must not seed the next [`viewer_share`] call.
-pub fn forget_final_picture_refusals() {
-    forget_matching(|_| true);
-}
-
-/// Drops the refusal and measured rates of every remote whose address `forget` accepts.
-/// Tests pass their own address so parallel tests never clear each other's entries.
-fn forget_matching(forget: impl Fn(&str) -> bool) {
-    FINAL_PICTURE_REFUSED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|address| !forget(address));
-    FINAL_PICTURE_RATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|address, _| !forget(address));
+/// Invalidates both identities at endpoint commit, including a re-save of the same identity.
+/// Other endpoints (such as independent export inputs) keep their measurements.
+pub fn forget_final_picture_refusals(old: Option<&WorkerSettings>, next: Option<&WorkerSettings>) {
+    let old = old.map(WorkerIdentity::from);
+    let next = next
+        .map(WorkerIdentity::from)
+        .filter(|next| old.as_ref() != Some(next));
+    with_history(|history| {
+        for identity in old.into_iter().chain(next) {
+            let entry = history.entry(identity).or_default();
+            *entry = FinalPictureHistory {
+                generation: entry.generation + 1,
+                ..FinalPictureHistory::default()
+            };
+        }
+    });
 }
 
 // ---- Viewer contribution: share sizing, rate book, local render handle ----
 
 /// The viewer's own contribution to a final-picture export that reserved a tail for it.
 /// Rendered by [`super::super::worker::core::render_local_share`]; built by
-/// `worker::final_picture::final_picture` and consumed in [`run_final_image_request`]'s loop.
+/// `worker::final_picture` and consumed in [`run_final_image_request`]'s loop.
 pub(in crate::bridge::export_thread) struct LocalShare<'a> {
     /// How many samples the viewer's own render is worth -- `== viewer_samples`.
     pub samples: u32,
@@ -201,109 +311,6 @@ pub(in crate::bridge::export_thread) struct LocalShare<'a> {
     /// Set to stop the local render loop early: a user cancel, or the remote's own
     /// `DONE` arriving first (this contribution is no longer needed).
     pub stop: &'a AtomicBool,
-}
-
-/// Viewer share (10%) used until a remote has a measured rate history, see [`viewer_share`].
-/// Small enough that a wrong first guess costs little, and still measures a real rate to
-/// seed the next split.
-pub(in crate::bridge::export_thread) const DEFAULT_VIEWER_SHARE: f64 = 0.10;
-
-/// The viewer's own sample share of a final-picture export's sample budget:
-/// `clamp(round(samples * local/(local+remote)), 0, samples/2)`.
-///
-/// Falls back to [`DEFAULT_VIEWER_SHARE`] of `samples` (still capped at half) when either
-/// rate is unknown, non-positive or non-finite. The half cap is the server's hard limit
-/// ([`FinalImageRequest::viewer_share_valid`]); enforcing it here avoids refused requests.
-#[must_use]
-pub(in crate::bridge::export_thread) fn viewer_share(
-    samples: u32,
-    local_rate: Option<f64>,
-    remote_rate: Option<f64>,
-) -> u32 {
-    let half = samples / 2;
-    let fraction = match (local_rate, remote_rate) {
-        (Some(local), Some(remote))
-            if local.is_finite() && remote.is_finite() && local > 0.0 && remote > 0.0 =>
-        {
-            local / (local + remote)
-        }
-        _ => DEFAULT_VIEWER_SHARE,
-    };
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "fraction is in 0..=1 and clamped to >= 0 here, so the rounded product is within 0..=samples"
-    )]
-    let share = (f64::from(samples) * fraction).round().max(0.0) as u32;
-    share.min(half)
-}
-
-/// One remote's measured local/remote throughput, pixel-normalised (`rate * pixels`) like
-/// `coordinator::job::RateBook`, so a rate measured at one resolution applies to another.
-#[derive(Debug, Clone, Copy, Default)]
-struct SplitRates {
-    local_px_rate: Option<f64>,
-    remote_px_rate: Option<f64>,
-}
-
-/// Per-remote (by [`WorkerSettings::address`]) [`SplitRates`] book, process-wide so later
-/// exports against the same remote start [`viewer_share`] from a measured split. A
-/// `BTreeMap` keeps iteration order fixed in decision paths; keyed like [`FINAL_PICTURE_REFUSED`].
-static FINAL_PICTURE_RATES: Mutex<BTreeMap<String, SplitRates>> = Mutex::new(BTreeMap::new());
-
-/// This remote's local/remote rates in samples/sec for an image of `pixels` pixels, the
-/// stored pixel-normalised rates divided back down (as `RateBook::get`). `None` means not
-/// measured yet for this remote.
-#[must_use]
-pub(in crate::bridge::export_thread) fn split_rates(
-    worker: &WorkerSettings,
-    pixels: u32,
-) -> (Option<f64>, Option<f64>) {
-    // Copy the small entry out so the lock is released before denormalising.
-    let entry = FINAL_PICTURE_RATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&worker.address)
-        .copied();
-    let Some(entry) = entry else {
-        return (None, None);
-    };
-    let denorm = |px_rate: Option<f64>| px_rate.map(|rate| rate / f64::from(pixels.max(1)));
-    (denorm(entry.local_px_rate), denorm(entry.remote_px_rate))
-}
-
-/// Records a picture's measured local/remote rates (samples/sec at `pixels`), stored
-/// pixel-normalised as `RateBook::set` does. `None` leaves that half unchanged, when
-/// nothing was measured this time.
-pub(in crate::bridge::export_thread) fn record_split_rates(
-    worker: &WorkerSettings,
-    pixels: u32,
-    local: Option<f64>,
-    remote: Option<f64>,
-) {
-    if local.is_none() && remote.is_none() {
-        return;
-    }
-    let pixels = f64::from(pixels.max(1));
-    let local = local.map(|rate| rate * pixels);
-    let remote = remote.map(|rate| rate * pixels);
-    // One statement, so the lock is held only for this chain.
-    FINAL_PICTURE_RATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(worker.address.clone())
-        .and_modify(|entry| {
-            if let Some(local) = local {
-                entry.local_px_rate = Some(local);
-            }
-            if let Some(remote) = remote {
-                entry.remote_px_rate = Some(remote);
-            }
-        })
-        .or_insert(SplitRates {
-            local_px_rate: local,
-            remote_px_rate: remote,
-        });
 }
 
 /// Decodes the accumulator's `FINAL_IMAGE` into RGBA8 of exactly `width x height`.
@@ -320,20 +327,20 @@ pub(in crate::bridge::export_thread) fn decode_final_picture(
 ) -> Result<Vec<u8>, String> {
     let picture = accumulator
         .final_image()
-        .ok_or_else(|| "the remote finished without sending a picture".to_string())?;
+        .ok_or_else(|| "the coordinator finished without sending a picture".to_string())?;
     if (picture.width, picture.height) != (width, height) {
         return Err(format!(
-            "the remote sent a {}x{} picture for a {width}x{height} request",
+            "the coordinator sent a {}x{} picture for a {width}x{height} request",
             picture.width, picture.height
         ));
     }
     pleochroma_net::display::decode_rgba8_cow(picture.encoding, width, height, &picture.bytes)
         .map(std::borrow::Cow::into_owned)
-        .map_err(|e| format!("the remote's picture did not decode: {e}"))
+        .map_err(|e| format!("the coordinator's picture did not decode: {e}"))
 }
 
 /// Tone-maps a `PREVIEW` snapshot into the sRGB thumbnail shown as
-/// [`ExportProgress::preview`](crate::bridge::export_thread::ExportProgress). Always the
+/// [`TracingTick::preview`](crate::bridge::export_thread::TracingTick). Always the
 /// `Srgb` path: it is a live on-screen thumbnail, never written to disk.
 fn preview_image(snapshot: &PreviewSnapshot) -> SharedPixelBuffer<Rgba8Pixel> {
     let rgba = tonemap_accumulation(
@@ -345,7 +352,7 @@ fn preview_image(snapshot: &PreviewSnapshot) -> SharedPixelBuffer<Rgba8Pixel> {
     );
     let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(snapshot.width, snapshot.height);
     // Zero-copy reinterpret RGBA8 bytes into `Rgba8Pixel` -- same idiom as
-    // `export_thread::preview::generate_preview_buffer`.
+    // `export_thread::preview::ThumbSums`.
     let dst = buffer.make_mut_slice();
     let src: &[Rgba8Pixel] = bytemuck::cast_slice(&rgba);
     dst.copy_from_slice(src);
@@ -355,7 +362,7 @@ fn preview_image(snapshot: &PreviewSnapshot) -> SharedPixelBuffer<Rgba8Pixel> {
 /// Dispatches one `FinalImageRequest` for `[0, samples)` of `scene` against `worker` and
 /// blocks until the picture arrives, the request fails, or `cancel` is observed. On cancel,
 /// `CANCEL` is sent and the remote's `DONE { cancelled }` awaited, bounded by
-/// [`CANCEL_WAIT_TIMEOUT`].
+/// [`CANCEL_WAIT_TIMEOUT`](super::reply_watch::CANCEL_WAIT_TIMEOUT).
 ///
 /// `local` is the viewer's concurrent contribution to a reserved tail (see [`LocalShare`]);
 /// `None` sends `viewer_samples: 0`. Each poll also uploads `local.result` as soon as it is
@@ -367,10 +374,9 @@ fn preview_image(snapshot: &PreviewSnapshot) -> SharedPixelBuffer<Rgba8Pixel> {
 /// always sends one for a `FinalImageRequest`. The two lane totals are reported separately;
 /// the caller combines and caps them (`worker::final_picture::report_combined_progress`).
 ///
-/// Liveness mirrors the full-data watchdog (`dispatch::liveness_deadline`): the first event
-/// gets the long grace, later waits the heartbeat-derived deadline plus room for one
-/// payload in flight (a `width * height * 4`-byte picture, or the viewer's
-/// `width * height * 12`-byte radiance upload once started).
+/// Liveness is that of the full-data wait ([`ReplyWatch`]): the first event gets the long
+/// grace, later waits the heartbeat-derived deadline. Bytes of a picture or an upload that
+/// move are a sign of life (`ExportDispatch::last_transfer`), so a slow line is not silence.
 pub(in crate::bridge::export_thread) fn run_final_image_request(
     worker: &WorkerSettings,
     scene: SceneState,
@@ -381,9 +387,15 @@ pub(in crate::bridge::export_thread) fn run_final_image_request(
     mut on_progress: impl FnMut(u32, u32, Option<SharedPixelBuffer<Rgba8Pixel>>),
 ) -> FinalPictureOutcome {
     let (width, height) = (scene.width, scene.height);
-    let accumulator = Arc::new(Mutex::new(Accumulator::new(width, height)));
+    let accumulator = match remote_accumulator(width, height) {
+        Ok(accumulator) => accumulator,
+        // A picture too large to travel stays too large.
+        Err(message) => return FinalPictureOutcome::Refused(message),
+    };
     let (tx, rx) = mpsc::channel::<RemoteUpdate>();
     let viewer_samples = local.map_or(0, |share| share.samples);
+    let dispatch = Arc::new(ExportDispatch::for_final_image());
+    let started = Instant::now();
     let handle = remote_render::spawn_final_image_request(
         RemoteFinalImageRequest {
             worker: worker.clone(),
@@ -395,83 +407,144 @@ pub(in crate::bridge::export_thread) fn run_final_image_request(
             viewer_samples,
         },
         Arc::clone(&accumulator),
+        Arc::clone(&dispatch),
         move |update| {
             let _ = tx.send(update);
         },
     );
 
-    let picture_bytes = u64::from(width) * u64::from(height) * 4;
-    let contribution_bytes =
-        u64::from(width) * u64::from(height) * pleochroma_net::radiance::BYTES_PER_PIXEL as u64;
-    let mut cancel_sent_at: Option<Instant> = None;
-    let mut last_update = Instant::now();
-    let mut seen_first = false;
-    // After the upload, waits budget for the smaller one-shot upload, not a picture.
-    let mut contribution_sent = false;
+    let outcome = await_final_reply(
+        &FinalReply {
+            handle: &handle,
+            updates: &rx,
+            dispatch: &dispatch,
+            accumulator: &accumulator,
+            size: (width, height),
+            samples,
+        },
+        started,
+        cancel,
+        local,
+        &mut on_progress,
+    );
+    stop_local(local);
+    dispatch.seal(&accumulator, |_| ());
+    let outcome = judged_picture(outcome, dispatch.refused());
+    if cancel.load(Ordering::Acquire) {
+        FinalPictureOutcome::Cancelled
+    } else {
+        outcome
+    }
+}
+
+struct FinalReply<'a> {
+    handle: &'a remote_render::RemoteRenderHandle,
+    updates: &'a mpsc::Receiver<RemoteUpdate>,
+    dispatch: &'a ExportDispatch,
+    accumulator: &'a Mutex<Accumulator>,
+    size: (u32, u32),
+    samples: u32,
+}
+
+fn await_final_reply(
+    reply: &FinalReply<'_>,
+    started: Instant,
+    cancel: &AtomicBool,
+    local: Option<&LocalShare<'_>>,
+    on_progress: &mut impl FnMut(u32, u32, Option<SharedPixelBuffer<Rgba8Pixel>>),
+) -> FinalPictureOutcome {
+    let (width, height) = reply.size;
+    let mut watch = ReplyWatch::new(started);
+    let mut uploaded = false;
     loop {
-        if cancel_sent_at.is_none() && cancel.load(Ordering::Relaxed) {
-            handle.cancel();
-            cancel_sent_at = Some(Instant::now());
+        if cancel.load(Ordering::Relaxed) && watch.cancel_once(Instant::now()) {
+            reply.handle.cancel();
             stop_local(local);
         }
-        // The local share can finish at any time, so check every iteration.
-        if !contribution_sent
+        // The coordinator says nothing while it reads the share, so the wait starts again.
+        if !watch.cancelled()
+            && !uploaded
             && let Some(share) = local
             && let Ok((sum, _elapsed)) = share.result.try_recv()
-            && handle.contribute(sum)
+            && reply.handle.contribute(sum)
         {
-            contribution_sent = true;
-            last_update = Instant::now();
+            uploaded = true;
+            watch.sent_more(Instant::now());
         }
-        let local_done = local.map_or(0, |share| share.done.load(Ordering::Relaxed));
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        match reply.updates.recv_timeout(Duration::from_millis(100)) {
+            Ok(update) if cancel.load(Ordering::Relaxed) => {
+                if matches!(
+                    update,
+                    RemoteUpdate::Done { .. }
+                        | RemoteUpdate::Failed { .. }
+                        | RemoteUpdate::Unsupported { .. }
+                ) {
+                    return FinalPictureOutcome::Cancelled;
+                }
+            }
             Ok(update) => {
-                last_update = Instant::now();
-                seen_first = true;
+                if is_sign_of_life(&update) {
+                    watch.sign_of_life(Instant::now());
+                }
+                if matches!(
+                    update,
+                    RemoteUpdate::Done {
+                        cancelled: false,
+                        ..
+                    }
+                ) && !verified_final_coverage(reply.accumulator, reply.samples)
+                {
+                    return FinalPictureOutcome::Failed(
+                        "the coordinator's picture does not cover all samples".to_owned(),
+                    );
+                }
+                let local_done = local.map_or(0, |share| share.done.load(Ordering::Relaxed));
                 if let Some(outcome) = on_update(
                     update,
-                    &accumulator,
+                    reply.accumulator,
                     width,
                     height,
                     local_done,
-                    &mut on_progress,
+                    on_progress,
                 ) {
-                    stop_local(local);
                     return outcome;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {
-                let in_flight_bytes = if contribution_sent {
-                    contribution_bytes
-                } else {
-                    picture_bytes
-                };
-                match cancel_sent_at {
-                    Some(sent_at) if sent_at.elapsed() > CANCEL_WAIT_TIMEOUT => {
-                        tracing::warn!("final picture: the remote never confirmed the cancel");
-                        stop_local(local);
-                        return FinalPictureOutcome::Cancelled;
-                    }
-                    None if last_update.elapsed()
-                        > liveness_deadline(seen_first, in_flight_bytes) =>
-                    {
-                        stop_local(local);
-                        return FinalPictureOutcome::Failed(format!(
-                            "remote silent for {:.0?}",
-                            last_update.elapsed()
-                        ));
-                    }
-                    Some(_) | None => {}
-                }
-            }
             Err(RecvTimeoutError::Disconnected) => {
-                stop_local(local);
                 return FinalPictureOutcome::Failed(
-                    "the remote connection thread ended unexpectedly".to_string(),
+                    "the connection to the coordinator ended unexpectedly".to_string(),
                 );
             }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        // Asked after the message, so that one of this pass still counts.
+        let (sent, moved) = (
+            reply.dispatch.dispatched_at(),
+            reply.dispatch.last_transfer(),
+        );
+        if let Some(overdue) = watch.overdue(sent, moved, Instant::now()) {
+            return overdue_picture(overdue);
         }
     }
+}
+
+/// How a picture ends whose request has passed a deadline.
+fn overdue_picture(overdue: Overdue) -> FinalPictureOutcome {
+    match overdue {
+        Overdue::CancelUnanswered => FinalPictureOutcome::Cancelled,
+        Overdue::NotSent(waited) | Overdue::Silent(waited) => {
+            FinalPictureOutcome::Failed(format!("the coordinator was silent for {waited:.0?}"))
+        }
+    }
+}
+
+fn verified_final_coverage(accumulator: &Mutex<Accumulator>, samples: u32) -> bool {
+    let acc = accumulator.lock().unwrap_or_else(PoisonError::into_inner);
+    acc.done_stats()
+        .is_some_and(|stats| stats.samples_done == samples)
+        && acc
+            .final_image()
+            .is_some_and(|image| image.samples_done == samples)
 }
 
 /// Raises `local.stop` if there is a local share. Every exit of [`run_final_image_request`]
@@ -510,7 +583,9 @@ fn on_update(
         }
         RemoteUpdate::Done {
             cancelled: true, ..
-        } => Some(FinalPictureOutcome::Cancelled),
+        } => Some(FinalPictureOutcome::Failed(
+            "the coordinator cancelled the render without being asked".to_owned(),
+        )),
         RemoteUpdate::Done {
             cancelled: false, ..
         } => {
@@ -519,12 +594,14 @@ fn on_update(
             let reclaimed_samples = guard
                 .done_stats()
                 .map_or(0, |stats| stats.reclaimed_samples);
+            let lost_light = !guard.lost_light().is_none();
             let decoded = decode_final_picture(&guard, width, height);
             drop(guard);
             Some(match decoded {
                 Ok(rgba) => FinalPictureOutcome::Completed {
                     rgba,
                     reclaimed_samples,
+                    lost_light,
                 },
                 Err(message) => FinalPictureOutcome::Failed(message),
             })
@@ -537,7 +614,7 @@ fn on_update(
         RemoteUpdate::Connected { .. }
         | RemoteUpdate::FinalImage { .. }
         | RemoteUpdate::Frame { .. }
-        // Alive but not yet tracing: `last_update` already restarted the silence clock.
+        // Alive, no samples yet; the watch has counted it already.
         | RemoteUpdate::Preparing { .. }
         | RemoteUpdate::DisplayFrame { .. }
         | RemoteUpdate::CapabilityChanged { .. } => None,

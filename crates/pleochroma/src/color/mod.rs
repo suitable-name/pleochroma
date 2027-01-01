@@ -15,12 +15,18 @@ pub mod metrics;
 ///
 /// The weights say which share of an unpolarised path each absorption axis takes.
 pub mod principal_axes;
+/// Converts 8-bit pictures from one color space into another.
+pub mod reencode;
 pub mod space;
+
+#[cfg(test)]
+mod fma_twin_tests;
 
 pub use body_color::{
     BodyColor, BodyColors, Illuminant, body_color, body_colors, color_change_delta_e, delta_e_2000,
     srgb_to_lab, xyz_to_lab,
 };
+pub use reencode::reencode_rgba8;
 pub use space::{
     ColorSpace, HighlightRule, ToneMap, TransferFunction, highlight_rule, set_highlight_rule,
 };

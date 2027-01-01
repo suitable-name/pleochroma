@@ -15,9 +15,9 @@ use pleochroma_net::{
     messages::ErrorMsg,
 };
 use pleochroma_vault::{
-    db::sqlite::Database,
+    db::sqlite::DesignSnapshot,
     model::{
-        entry::{DiagramListItem, FullDiagramMeta},
+        entry::DiagramListItem,
         filter::{AttributeRanges, RangeFilter},
         frosting::StoredTierFrosting,
         performance::{
@@ -28,26 +28,27 @@ use pleochroma_vault::{
 
 use super::{
     LIBRARY_VALIDATION_ERROR_CODE,
-    version_hash::{Revision, hash_summary, revision_token},
+    version_hash::{hash_summary, revision_token},
 };
 
 /// Maps a wire [`RangeFilterWire`] onto the local, storage-layer [`RangeFilter`].
 ///
-/// `Err` carries a ready-to-return [`LibraryResponse::Error`] -- this can only fail on a
+/// `Err` carries the message of the ready-to-return [`LibraryResponse::Error`] -- this can only
+/// fail on a
 /// [`PerformanceFilterWire`] entry, via [`PerformanceFilter::new`], which validates
 /// `tilt_radius_deg` into `0.0..=90.0` (the one place that knows what a valid radius
 /// is). The specific out-of-range value is logged server-side but not echoed to the peer.
-pub(super) fn from_range_wire(r: &RangeFilterWire) -> Result<RangeFilter, LibraryResponse> {
+pub(super) fn from_range_wire(r: &RangeFilterWire) -> Result<RangeFilter, ErrorMsg> {
     let mut performance = Vec::with_capacity(r.performance.len());
     for wire_filter in &r.performance {
         performance.push(from_performance_filter_wire(wire_filter).map_err(|e| {
             tracing::warn!("library request rejected: {e:#}");
-            LibraryResponse::Error(ErrorMsg {
+            ErrorMsg {
                 code: LIBRARY_VALIDATION_ERROR_CODE,
                 message: "invalid tilt-performance filter in search request".to_string(),
                 // The library protocol has no request_id/epoch to be stale against.
                 request_id: None,
-            })
+            }
         })?);
     }
 
@@ -94,7 +95,7 @@ fn from_performance_filter_wire(
     PerformanceFilter::new(metric, bound, wire.tilt_radius_deg, aggregate)
 }
 
-pub(super) const fn to_ranges_wire(r: AttributeRanges) -> AttributeRangesWire {
+const fn to_ranges_wire(r: &AttributeRanges) -> AttributeRangesWire {
     AttributeRangesWire {
         ri: r.ri,
         lw_ratio: r.lw_ratio,
@@ -103,132 +104,149 @@ pub(super) const fn to_ranges_wire(r: AttributeRanges) -> AttributeRangesWire {
     }
 }
 
-/// Builds the summary of one search row. [`DesignSummary::version`],
-/// [`DesignSummary::design_version`] and [`DesignSummary::concave_tiers`] are left
-/// zero: the vault's list row carries none of them, so the caller fills them with
-/// [`stamp_design_versions`] once the whole reply is built (`version` last, because it
-/// hashes `concave_tiers`).
-pub(super) fn to_summary(item: &DiagramListItem) -> DesignSummary {
-    DesignSummary {
+/// The filter options reply: [`LibraryResponse::IncompleteFilterOptions`], naming each value,
+/// when `ranges` leaves stored values out.
+pub(super) fn filter_options_reply(
+    shapes: Vec<String>,
+    gears: Vec<String>,
+    ranges: &AttributeRanges,
+) -> LibraryResponse {
+    let wire = to_ranges_wire(ranges);
+    if ranges.left_out.is_empty() {
+        return LibraryResponse::FilterOptions {
+            shapes,
+            gears,
+            ranges: wire,
+        };
+    }
+    LibraryResponse::IncompleteFilterOptions {
+        shapes,
+        gears,
+        ranges: wire,
+        left_out: ranges.left_out.iter().map(ToString::to_string).collect(),
+    }
+}
+
+/// The reply of one design: [`LibraryResponse::IncompleteDesign`], naming each row, when the
+/// snapshot's record leaves damaged rows out, so no client takes it for the whole design.
+pub(super) fn design_reply(snapshot: DesignSnapshot) -> LibraryResponse {
+    let left_out: Vec<String> = snapshot
+        .meta
+        .damaged
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let record = Box::new(to_record(snapshot));
+    if left_out.is_empty() {
+        LibraryResponse::Design(record)
+    } else {
+        LibraryResponse::IncompleteDesign { record, left_out }
+    }
+}
+
+/// Builds the summary of one search row, taking the row by value (no field is cloned).
+///
+/// The list row carries the revision stamp and the concave tier count, read by the same
+/// statement as the rest of the row, so [`DesignSummary::design_version`] (the revision token),
+/// [`DesignSummary::concave_tiers`] and, last since it hashes the latter,
+/// [`DesignSummary::version`] are filled here with no further query: a reply is one snapshot.
+pub(super) fn to_summary(item: DiagramListItem) -> DesignSummary {
+    let design_version = revision_token(&item.url, item.updated_at);
+    let mut summary = DesignSummary {
         entry_id: item.id,
-        title: item.title.clone(),
-        url: item.url.clone(),
-        design_id: item.design_id.clone(),
-        shape: item.shape.clone(),
-        index_gear: item.index_gear.clone(),
-        facets_count: item.facets_count.clone(),
-        designer_info: item.designer_info.clone(),
-        lw_ratio: item.lw_ratio.clone(),
-        refractive_index: item.refractive_index.clone(),
-        volume: item.volume.clone(),
-        competition_diagram: item.competition_diagram.clone(),
+        title: item.title,
+        url: item.url,
+        design_id: item.design_id,
+        shape: item.shape,
+        index_gear: item.index_gear,
+        facets_count: item.facets_count,
+        designer_info: item.designer_info,
+        lw_ratio: item.lw_ratio,
+        refractive_index: item.refractive_index,
+        volume: item.volume,
+        competition_diagram: item.competition_diagram,
         ignored: item.ignored,
         version: [0u8; 32],
-        design_version: [0u8; 32],
-        concave_tiers: 0,
-    }
+        design_version,
+        concave_tiers: item.concave_tiers,
+    };
+    summary.version = hash_summary(&summary);
+    summary
 }
 
-/// Fills the per-design fields the vault's list row lacks on every row:
-/// [`DesignSummary::design_version`] (the revision token), [`DesignSummary::concave_tiers`]
-/// and, last since it hashes the latter, [`DesignSummary::version`]. Two primary-key
-/// lookups per row, never a record load. A row whose stamp cannot be read keeps the
-/// all-zero token, which a client treats as "changed"; one whose concave count cannot be
-/// read counts as planar.
-pub(super) fn stamp_design_versions(summaries: &mut [DesignSummary], db: &Database) {
-    for summary in summaries {
-        summary.design_version = revision_token(&summary.url, Revision::read(db, summary.entry_id));
-        summary.concave_tiers = db
-            .entry_concave_tiers(summary.entry_id)
-            .unwrap_or_else(|e| {
-                tracing::debug!(
-                    "library: no readable concave_tiers for entry {}: {e:#}",
-                    summary.entry_id
-                );
-                0
-            });
-        summary.version = hash_summary(summary);
-    }
-}
-
-/// The concave counts a design's row carries: `(tiers, placements)`.
+/// Builds the full record of one design from one [`DesignSnapshot`]: the record, its preview
+/// material, its concave counts `(tiers, placements)` and the revision stamp the token is made
+/// of were all read in one read transaction, so the token always belongs to the content it is
+/// returned with.
 ///
-/// Both counts are read with [`Database::entry_concave_counts`]; counts that cannot be
-/// read count as planar.
-pub(super) fn concave_counts(db: &Database, entry_id: i64) -> (u32, u32) {
-    db.entry_concave_counts(entry_id).unwrap_or_else(|e| {
-        tracing::debug!("library: no readable concave counts for entry {entry_id}: {e:#}");
-        (0, 0)
-    })
-}
-
-/// Builds the full record of one design. `revision` must have been read BEFORE `meta`
-/// was loaded, so an edit landing in between leaves the token older than the content
-/// (one harmless extra re-fetch) rather than newer (a missed edit). `concave` is the
-/// design's `(tiers, placements)` count ([`concave_counts`]).
-pub(super) fn to_record(
-    meta: &FullDiagramMeta,
-    preview_material: Option<String>,
-    revision: Revision,
-    (concave_tiers, concave_facets): (u32, u32),
-) -> DesignRecord {
+/// Takes the snapshot by value: the caller drops it right after, so no field (the image BLOB
+/// included) is cloned.
+pub(super) fn to_record(snapshot: DesignSnapshot) -> DesignRecord {
+    let DesignSnapshot {
+        meta,
+        updated_at,
+        preview_material,
+        concave_counts: (concave_tiers, concave_facets),
+    } = snapshot;
+    let version = revision_token(&meta.url, updated_at);
+    let frosting = to_frosting_wire(&meta.frosting);
     let angle_settings = meta
         .angle_settings
-        .iter()
+        .into_iter()
         .map(|a| AngleSettingWire {
             order_index: a.order_index,
-            facet: a.facet.clone(),
-            angle: a.angle.clone(),
-            index: a.index.clone(),
-            notes: a.notes.clone(),
-            tool_line: a.tool_line.clone(),
-            tool: a.tool.clone(),
+            facet: a.facet,
+            angle: a.angle,
+            index: a.index,
+            notes: a.notes,
+            tool_line: a.tool_line,
+            tool: a.tool,
         })
         .collect();
     let attachments = meta
         .attached_files
-        .iter()
+        .into_iter()
         .map(|f| AttachedFileMeta {
             id: f.id,
-            name: f.name.clone(),
-            url: f.url.clone(),
+            name: f.name,
+            url: f.url,
             size: u64::try_from(f.size).unwrap_or(0),
         })
         .collect();
 
     DesignRecord {
         entry_id: meta.entry_id,
-        title: meta.title.clone(),
-        url: meta.url.clone(),
-        design_id: meta.design_id.clone(),
-        page_url: meta.page_url.clone(),
-        diagram_image_name: meta.diagram_image_name.clone(),
-        diagram_image_data: meta.diagram_image_data.clone(),
-        competition_diagram: meta.competition_diagram.clone(),
-        lw_ratio: meta.lw_ratio.clone(),
-        refractive_index: meta.refractive_index.clone(),
-        index_gear: meta.index_gear.clone(),
-        volume: meta.volume.clone(),
-        facets_count: meta.facets_count.clone(),
-        shape: meta.shape.clone(),
-        designer_info: meta.designer_info.clone(),
+        title: meta.title,
+        url: meta.url,
+        design_id: meta.design_id,
+        page_url: meta.page_url,
+        diagram_image_name: meta.diagram_image_name,
+        diagram_image_data: meta.diagram_image_data,
+        competition_diagram: meta.competition_diagram,
+        lw_ratio: meta.lw_ratio,
+        refractive_index: meta.refractive_index,
+        index_gear: meta.index_gear,
+        volume: meta.volume,
+        facets_count: meta.facets_count,
+        shape: meta.shape,
+        designer_info: meta.designer_info,
         angle_settings,
         attachments,
         preview_material,
-        hw_ratio: meta.hw_ratio.clone(),
-        tw_ratio: meta.tw_ratio.clone(),
-        uw_ratio: meta.uw_ratio.clone(),
-        pw_ratio: meta.pw_ratio.clone(),
-        cw_ratio: meta.cw_ratio.clone(),
-        symmetry_order: meta.symmetry_order.clone(),
+        hw_ratio: meta.hw_ratio,
+        tw_ratio: meta.tw_ratio,
+        uw_ratio: meta.uw_ratio,
+        pw_ratio: meta.pw_ratio,
+        cw_ratio: meta.cw_ratio,
+        symmetry_order: meta.symmetry_order,
         mirror_symmetry: meta.mirror_symmetry,
-        designer: meta.designer.clone(),
-        source_citation: meta.source_citation.clone(),
-        pdf_file: meta.pdf_file.clone(),
-        gem_file: meta.gem_file.clone(),
-        shape_category: meta.shape_category.clone(),
-        version: revision_token(&meta.url, revision),
-        frosting: to_frosting_wire(&meta.frosting),
+        designer: meta.designer,
+        source_citation: meta.source_citation,
+        pdf_file: meta.pdf_file,
+        gem_file: meta.gem_file,
+        shape_category: meta.shape_category,
+        version,
+        frosting,
         concave_tiers,
         concave_facets,
     }

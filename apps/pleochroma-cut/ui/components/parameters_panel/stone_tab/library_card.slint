@@ -1,0 +1,156 @@
+// The Stone tab of a library design: the same layout as for a design, view only.
+
+import { Theme } from "../../../theme.slint";
+import { ViewportModel } from "../../../models/viewport.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { SettingsModel } from "../../../models/settings.slint";
+import { SettingLabel } from "../../settings_dialog/setting_label.slint";
+import { RenderColorControl } from "../../gem_viewport/render_color_picker.slint";
+import { KitButton, KitCard, KitIcon, KitIcons, KitSection } from "../../kit/kit.slint";
+import { StoneChip } from "../../kit/stone.slint";
+import { FollowCombo } from "../../follow_controls.slint";
+import { GemFacts } from "gem_facts.slint";
+
+export component LibraryStone inherits VerticalLayout {
+    // The library card shows the material facts only while they describe the material on show.
+    property <bool> lib_facts_shown: EditorModel.gem_card_shown && EditorModel.gem_name == ViewportModel.traced_material_name;
+    spacing: 14px;
+
+    KitCard {
+        height: lib_card.preferred-height;
+        accessible-role: AccessibleRole.text;
+        accessible-label: "Library design: shown as " + ViewportModel.traced_material_text;
+        lib_card := VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 12px;
+                Rectangle {
+                    width: 52px;
+                    height: 52px;
+                    border-radius: 10px;
+                    background: Theme.bg-input;
+                    KitIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        d: KitIcons.gem;
+                        size: 24px;
+                        ink: Theme.text-secondary;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: ViewportModel.traced_material_text;
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        StoneChip {
+                            text: "View only";
+                            ink: Theme.accent-amber;
+                            fill: Theme.surface-warning;
+                            hint: "A library design is not editable here. Nothing on this tab is saved with it. Open it for editing to give it its own material, color and width.";
+                        }
+                    }
+                }
+            }
+            // The facts of the material on show (they wait for the data of that very material).
+            if root.lib_facts_shown && EditorModel.gem_ri != "": HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                StoneChip {
+                    text: "RI " + EditorModel.gem_ri;
+                    label: "Refractive Index " + EditorModel.gem_ri;
+                    hint: "Refractive index (RI) of the material this library design is shown in. See the glossary.";
+                }
+                StoneChip {
+                    text: "Critical " + EditorModel.gem_critical;
+                    label: "Critical Angle " + EditorModel.gem_critical;
+                    hint: "Critical angle: below this angle light leaks out of a pavilion facet. See the glossary.";
+                }
+            }
+            if root.lib_facts_shown && EditorModel.gem_dispersion != "": HorizontalLayout {
+                alignment: start;
+                StoneChip {
+                    text: "Dispersion " + EditorModel.gem_dispersion;
+                    label: "Dispersion " + EditorModel.gem_dispersion;
+                    hint: "Dispersion in the B-G convention: how widely the material spreads white light into colors. See the glossary.";
+                }
+            }
+            if root.lib_facts_shown: GemFacts { linked: false; }
+            VerticalLayout {
+                spacing: 3px;
+                SettingLabel {
+                    text: "Material";
+                    hint: "The material to look at this library design in. It is a\nview only: the library design is not changed and nothing is\nsaved with it. Your choice is remembered for next time. To\ngive a design its own material, open it for editing.";
+                }
+                Rectangle {
+                    height: 32px;
+                    FollowCombo {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        options: ViewportModel.material_options;
+                        index: ViewportModel.selected_material_index;
+                        label: "Show the Library Design As";
+                        hint: "View only. The library design is not changed. Your choice is remembered as the material library designs are shown in.";
+                        show_hint: false;
+                        picked(i) => { ViewportModel.library_material_chosen(ViewportModel.material_options[i]); }
+                    }
+                }
+            }
+            if root.lib_facts_shown: HorizontalLayout {
+                alignment: end;
+                KitButton {
+                    kind: 2;
+                    icon: KitIcons.gem;
+                    h: 28px;
+                    text: "Material Details...";
+                    hint: "Open the Material Reference on " + ViewportModel.traced_material_name + ": its curves, spectra, colors and gem data.";
+                    clicked => { EditorModel.open_material_reference(ViewportModel.traced_material_name); }
+                }
+            }
+        }
+    }
+
+    KitSection { label: "COLOR"; }
+    VerticalLayout {
+        spacing: 3px;
+        SettingLabel {
+            text: "Color";
+            hint: "Look at this library design in another color of the same\nmaterial. Only the picture changes; the library design is\nnot touched. Your choice is remembered for next time.";
+        }
+        HorizontalLayout {
+            render-color-control-l113 := RenderColorControl { }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+
+    KitSection { label: "SIZE"; }
+    HorizontalLayout {
+        spacing: 10px;
+        Text {
+            width: 104px;
+            text: "Girdle Width";
+            font-size: 12px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: SettingsModel.library_width_note;
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+}

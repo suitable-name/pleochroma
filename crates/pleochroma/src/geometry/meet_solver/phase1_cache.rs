@@ -43,7 +43,7 @@
 // stored, and a survivor only needs re-checking against what's new
 // ([`revalidate`]), not the whole arrangement.
 
-use super::{BLANK_HALF_EXTENT, EPS_FEAS, MIN_TRIPLE_DET, SolveControl, SolveError};
+use super::{BLANK_HALF_EXTENT, EPS_FEAS, SolveControl, SolveError, candidates::lane_vertex};
 use glam::DVec3;
 
 /// One real plane with its canonical `(tier, instance)` identity, used only
@@ -84,6 +84,12 @@ pub(super) struct Phase1Cache {
 }
 
 impl Phase1Cache {
+    #[cfg(test)]
+    pub(super) fn candidate_bytes(&self) -> super::work_probe::ArenaBytes {
+        super::work_probe::ArenaBytes::vec(&self.candidates)
+            + super::work_probe::ArenaBytes::vec(&self.real_planes)
+    }
+
     pub(super) fn new() -> Self {
         let mut soa = crate::simd::PlanesSoA64::with_capacity(6);
         for n in [
@@ -205,9 +211,11 @@ impl Phase1Cache {
             flush_keyed(&batch, &self.soa, &key_meta, &mut new_candidates);
         }
 
-        new_candidates.sort_by_key(|cc| cc.key);
+        new_candidates.sort_unstable_by_key(|cc| cc.key);
         self.candidates = merge_sorted(std::mem::take(&mut self.candidates), new_candidates);
         self.real_planes.extend(new_planes);
+        #[cfg(test)]
+        super::work_probe::constructive_arena(self.candidate_bytes());
         Ok(())
     }
 }
@@ -287,25 +295,13 @@ fn flush_keyed(
     key_meta: &[[(usize, usize); 3]; crate::simd::TRIPLE_LANES],
     out: &mut Vec<CachedCandidate>,
 ) {
+    #[cfg(test)]
+    super::work_probe::constructive_triples(batch.len);
     let sol = crate::simd::solve_triple_batch(batch);
     for (lane, key) in key_meta.iter().enumerate().take(batch.len) {
-        // `is_nan() || .. < MIN_TRIPLE_DET` rather than a plain `.. < MIN_TRIPLE_DET`:
-        // a NaN determinant (a non-finite mast or index) fails the plain `<`
-        // comparison and would otherwise fall through to a NaN-tainted vertex.
-        let det_abs = sol.det[lane].abs();
-        if det_abs.is_nan() || det_abs < MIN_TRIPLE_DET {
+        let Ok(v) = lane_vertex(&sol, lane) else {
             continue;
-        }
-        let v = DVec3::new(sol.vx[lane], sol.vy[lane], sol.vz[lane]);
-        if !v.is_finite() {
-            continue;
-        }
-        if v.x.abs() > BLANK_HALF_EXTENT + 1.0
-            || v.y.abs() > BLANK_HALF_EXTENT + 1.0
-            || v.z.abs() > BLANK_HALF_EXTENT + 1.0
-        {
-            continue;
-        }
+        };
         match crate::simd::classify_feasibility(soa, v, EPS_FEAS) {
             crate::simd::Feasibility::Dead => {}
             crate::simd::Feasibility::Ok(violated) => {
@@ -326,6 +322,11 @@ fn flush_keyed(
 /// this module.
 fn merge_sorted(a: Vec<CachedCandidate>, b: Vec<CachedCandidate>) -> Vec<CachedCandidate> {
     let mut out = Vec::with_capacity(a.len() + b.len());
+    #[cfg(test)]
+    {
+        use super::work_probe::{ArenaBytes, constructive_arena};
+        constructive_arena(ArenaBytes::vec(&a) + ArenaBytes::vec(&b) + ArenaBytes::vec(&out));
+    }
     let mut a = a.into_iter();
     let mut b = b.into_iter();
     let mut next_a = a.next();
@@ -360,6 +361,11 @@ fn merge_sorted(a: Vec<CachedCandidate>, b: Vec<CachedCandidate>) -> Vec<CachedC
 }
 
 #[cfg(test)]
+mod guard_tests;
+#[cfg(test)]
+mod insertion_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{CachedCandidate, Phase1Cache};
     use crate::geometry::meet_solver::{
@@ -367,7 +373,7 @@ mod tests {
         candidates::{
             CandidateVertex, SolvePlane, blank_planes, enumerate_candidate_vertices_cancellable,
         },
-        tier_instance_normals,
+        try_tier_instance_normals,
     };
     use glam::DVec3;
     use std::cell::Cell;
@@ -426,7 +432,7 @@ mod tests {
     fn a_single_owner_scan_never_classifies_a_point_dead() {
         let schedule = synthetic_schedule();
         let tiers: Vec<MeetTierInput> = schedule.iter().map(|(t, _)| t.clone()).collect();
-        let normals = tier_instance_normals(96, &tiers);
+        let normals = try_tier_instance_normals(96, &tiers).expect("valid tier inputs");
         let mut soa = crate::simd::PlanesSoA64::with_capacity(normals[2].len());
         for &n in &normals[2] {
             soa.push(n, schedule[2].1, 7);
@@ -483,7 +489,7 @@ mod tests {
         let schedule = synthetic_schedule();
         let tiers: Vec<MeetTierInput> = schedule.iter().map(|(t, _)| t.clone()).collect();
         let masts: Vec<f64> = schedule.iter().map(|&(_, m)| m).collect();
-        let normals = tier_instance_normals(96, &tiers);
+        let normals = try_tier_instance_normals(96, &tiers).expect("valid tier inputs");
 
         for order in [[0, 1, 2, 3, 4, 5, 6, 7], [0, 2, 1, 5, 4, 7, 3, 6]] {
             let mut cache = Phase1Cache::new();
@@ -515,7 +521,7 @@ mod tests {
         let schedule = synthetic_schedule();
         let tiers: Vec<MeetTierInput> = schedule.iter().map(|(t, _)| t.clone()).collect();
         let masts: Vec<f64> = schedule.iter().map(|&(_, m)| m).collect();
-        let normals = tier_instance_normals(96, &tiers);
+        let normals = try_tier_instance_normals(96, &tiers).expect("valid tier inputs");
         let polls = Cell::new(0usize);
         let stop = || {
             polls.set(polls.get() + 1);

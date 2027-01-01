@@ -1,4 +1,4 @@
-//! The colour cases of the zoning validation, their ground truth and its projection onto the fit
+//! The color cases of the zoning validation, their ground truth and its projection onto the fit
 //! basis.
 
 use std::f64::consts::FRAC_PI_2;
@@ -18,21 +18,21 @@ use pleochroma_cut_core::rough_plan::colour_fit::solve::{
 use super::{SIZES_MM, face_up_path_mm, illuminants};
 
 // ---------------------------------------------------------------------------------------------
-// Colour cases and their ground truth
+// Color cases and their ground truth
 // ---------------------------------------------------------------------------------------------
 
-/// The five colour cases (plus [`Self::Banded`] for the benchmark).
+/// The five color cases (plus [`Self::Banded`] for the benchmark).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColourCase {
     UniformPale,
     UniformSaturated,
     /// Base plus the half space `x >= offset`.
     Bicolour,
-    /// A trigonal prism core (axis Z, apothem 2 mm) in a differently coloured rim.
+    /// A trigonal prism core (axis Z, apothem 2 mm) in a differently colored rim.
     WatermelonPrism,
     /// A 90 degree wedge about Z.
     Sector,
-    /// The bicolour base with 700 cm^-1 lines (sigma 9 to 12 nm), narrower than anything the
+    /// The bicolor base with 700 cm^-1 lines (sigma 9 to 12 nm), narrower than anything the
     /// fit basis can represent: a model-class case, not part of [`Self::ALL`]. Its criterion is
     /// the projection of the truth onto the basis plus the RAW limit (see `recovery.rs`).
     NarrowLineBicolour,
@@ -56,23 +56,23 @@ impl ColourCase {
         match self {
             Self::UniformPale => "uniform pale",
             Self::UniformSaturated => "uniform saturated",
-            Self::Bicolour => "bicolour",
+            Self::Bicolour => "bicolor",
             Self::WatermelonPrism => "watermelon prism",
             Self::Sector => "sector",
-            Self::NarrowLineBicolour => "bicolour with 700 cm^-1 lines",
+            Self::NarrowLineBicolour => "bicolor with 700 cm^-1 lines",
             Self::Banded => "banded (4 zones)",
         }
     }
 }
 
-/// The FWHM, in cm^-1, of the colour-bearing bands of the truths: 2200 cm^-1 is a wavelength
+/// The FWHM, in cm^-1, of the color-bearing bands of the truths: 2200 cm^-1 is a wavelength
 /// sigma of 27 nm at 540 nm and 36 nm at 625 nm, inside the 25 to 50 nm of the crystal-field
 /// absorptions of Cr3+, V3+, Fe2+/Ti4+ and Mn3+ (FWHM 2000 to 4000 cm^-1).
 pub const PHYSICAL_FWHM_CM: f32 = 2200.0;
-/// The FWHM, in cm^-1, of the lines of [`ColourCase::NarrowLineBicolour`] (sigma 9 to 12 nm).
+/// The FWHM, in cm^-1, of the lines of the narrow-line bicolor case (sigma 9 to 12 nm).
 pub const NARROW_LINE_FWHM_CM: f32 = 700.0;
 
-/// The three-band red/orange/green absorption of the bicolour base, scaled by `scale`, with
+/// The three-band red/orange/green absorption of the bicolor base, scaled by `scale`, with
 /// bands of `fwhm_cm` (cm^-1): peaks 0.04, 0.03 and 0.024 per mm at 580, 625 and 540 nm.
 #[must_use]
 pub fn three_band_zone(scale: f32, fwhm_cm: f32) -> ZoneAbsorption {
@@ -102,7 +102,11 @@ pub fn neutral_zone(per_mm: f32) -> ZoneAbsorption {
     if per_mm <= 0.0 {
         ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(Vec::new()))
     } else {
-        band_zone(&[(550.0, 5000.0, per_mm)])
+        // Wavelength sigma in nm, centered on the furnace interval. The
+        // energy-band constructor instead takes a FWHM in inverse cm.
+        ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
+            580.0, 5000.0, per_mm,
+        )]))
     }
 }
 
@@ -144,7 +148,7 @@ pub struct Truth {
 }
 
 impl Truth {
-    /// The ground truth of `case`; `offset_mm` is the position of the bicolour boundary.
+    /// The ground truth of `case`; `offset_mm` is the position of the bicolor boundary.
     #[must_use]
     pub fn new(case: ColourCase, offset_mm: f64) -> Self {
         let zoned = |base: ZoneAbsorption, zones: Vec<Zone>| {
@@ -230,24 +234,64 @@ impl Truth {
         }
     }
 
+    /// The same truth for a stone `factor` times as large: every length of the zone geometry
+    /// (offsets, radii, axis points) is multiplied, the per-millimetre spectra stay.
+    ///
+    /// The geometry of [`Self::new`] is stated in millimetres for the stone of scale 1 (a mean
+    /// radius of 7 mm); a stone of another size needs its zones at the same places of the stone.
+    ///
+    /// # Panics
+    ///
+    /// When `factor` is not finite and positive.
+    #[must_use]
+    pub fn scaled(&self, factor: f64) -> Self {
+        assert!(
+            factor.is_finite() && factor > 0.0,
+            "a truth scale must be finite and positive, got {factor}"
+        );
+        Self {
+            case: self.case,
+            geometry: self.geometry.as_ref().map(|g| g.scaled(factor)),
+            uniform: self.uniform.clone(),
+        }
+    }
+
     /// A wavelength-independent stone: `base_per_mm` everywhere, or, with `zone_per_mm`, that
     /// value on the half space `x >= offset_mm`. For the cross-check against the main tracer.
     #[must_use]
     pub fn neutral(base_per_mm: f32, zone_per_mm: Option<f32>, offset_mm: f64) -> Self {
+        Self::single_band(base_per_mm, zone_per_mm, offset_mm, neutral_zone)
+    }
+
+    /// The original peaked spectrum, 5000 inverse cm FWHM at 550 nm.
+    /// This also exercises the energy-band transport of the two tracers.
+    #[must_use]
+    pub fn energy_band(base_per_mm: f32, zone_per_mm: Option<f32>, offset_mm: f64) -> Self {
+        Self::single_band(base_per_mm, zone_per_mm, offset_mm, |peak| {
+            band_zone(&[(550.0, 5000.0, peak)])
+        })
+    }
+
+    fn single_band(
+        base_per_mm: f32,
+        zone_per_mm: Option<f32>,
+        offset_mm: f64,
+        spectrum: fn(f32) -> ZoneAbsorption,
+    ) -> Self {
         zone_per_mm.map_or_else(
             || Self {
                 case: None,
                 geometry: None,
-                uniform: Some(neutral_zone(base_per_mm)),
+                uniform: Some(spectrum(base_per_mm)),
             },
             |zone| {
-                let mut z = ZonedAbsorption::new(neutral_zone(base_per_mm));
+                let mut z = ZonedAbsorption::new(spectrum(base_per_mm));
                 z.zones.push(Zone {
                     shape: ZoneShape::HalfSpace {
                         normal: DVec3::X,
                         offset: offset_mm,
                     },
-                    absorption: neutral_zone(zone),
+                    absorption: spectrum(zone),
                 });
                 Self {
                     case: None,
@@ -283,7 +327,7 @@ impl Truth {
         self.zone(zone).alpha(lambda_nm, None).max(0.0)
     }
 
-    /// The CIELAB colour of a stone made of `zone` alone, `size_mm` wide, under `illuminant`:
+    /// The CIELAB color of a stone made of `zone` alone, `size_mm` wide, under `illuminant`:
     /// over the face-up path of a per-millimetre absorption ([`face_up_path_mm`]).
     #[must_use]
     pub fn face_up_lab(&self, zone: usize, size_mm: f64, illuminant: Illuminant) -> [f64; 3] {
@@ -292,7 +336,7 @@ impl Truth {
     }
 }
 
-/// How far a fit's face-up colour is from the truth for one zone, size and illuminant.
+/// How far a fit's face-up color is from the truth for one zone, size and illuminant.
 #[derive(Debug, Clone, Copy)]
 pub struct FaceUpError {
     pub zone: usize,
@@ -301,7 +345,7 @@ pub struct FaceUpError {
     pub delta_e: f64,
 }
 
-/// CIEDE2000 between the fitted and the true face-up colour of every zone at 7 and 12 mm under
+/// CIEDE2000 between the fitted and the true face-up color of every zone at 7 and 12 mm under
 /// D65 and A.
 ///
 /// # Panics
@@ -407,8 +451,8 @@ pub fn projection_max_alpha_error(truth: &Truth, zone: usize) -> f64 {
 
 /// The error a perfect fit of the model class would still make, as CIEDE2000.
 ///
-/// It is measured between the true face-up colour of every zone at 7 and 12 mm under D65 and A
-/// and the colour of the truth's best representation on [`FIT_BASIS_NM`]. Same order as
+/// It is measured between the true face-up color of every zone at 7 and 12 mm under D65 and A
+/// and the color of the truth's best representation on [`FIT_BASIS_NM`]. Same order as
 /// [`face_up_errors`]. A case
 /// whose projection error is not far below the criterion tests the model class, not the solver.
 #[must_use]

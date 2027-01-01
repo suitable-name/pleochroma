@@ -43,7 +43,7 @@ use super::{
     TrainingRunner, build_slot,
     imitation::{LabelledSample, explore_raw},
     pool,
-    teacher::labels_pass,
+    teacher::{advance_phase, labels_at_phase},
 };
 
 /// Everything the parallel stepping of a slot needs from the serial sampling.
@@ -93,8 +93,7 @@ fn probe_size(cfg: &RunConfig, slot: &Slot) -> f64 {
 
 impl TrainingRunner {
     /// Steps 1 and 2 of a pass: the batched forward over the first `n` slots, then the serial
-    /// sampling in slot order. Labels follow [`labels_pass`] at the pass count `label_phase`,
-    /// so they rotate over the slots for every slot count.
+    /// sampling in slot order. Each logical slot carries its own teacher phase.
     fn prepare_pass(&mut self, n: usize) -> Result<Vec<PendingStep>, RunnerError> {
         let max_tiers = self.split.max_tiers;
         let mut states = Vec::with_capacity(n);
@@ -109,6 +108,8 @@ impl TrainingRunner {
             let _task = self.progress.task(format!("batched forward for {n} slots"));
             self.rollout_model.forward_host(&states, &n_tiers)?
         };
+        #[cfg(test)]
+        super::measurement_instrumentation::policy_batch(n);
         self.stats.rollout_forward_ms = forward_started
             .elapsed()
             .as_secs_f32()
@@ -128,7 +129,7 @@ impl TrainingRunner {
             .zip(batch.values);
         let mut pending = Vec::with_capacity(n);
         for (w, (state, ((mean, log_std), value))) in states.into_iter().zip(rows).enumerate() {
-            let labelled = labels_pass(self.cfg.label_every, self.label_phase, w);
+            let labelled = labels_at_phase(self.cfg.label_every, self.label_phases[w]);
             let policy = GaussianPolicy { mean, log_std };
             pending.push(self.sample_step(w, state, &policy, value, labelled));
         }
@@ -179,7 +180,7 @@ impl TrainingRunner {
         &mut self,
         pending: &[PendingStep],
         rollout: &mut RolloutStats,
-    ) -> Vec<SlotOutcome> {
+    ) -> Vec<Result<SlotOutcome, RunnerError>> {
         let n = pending.len();
         let probe_sizes: Vec<f64> = self.slots[..n]
             .iter()
@@ -268,12 +269,14 @@ impl TrainingRunner {
         pending: PendingStep,
         outcome: SlotOutcome,
         rollout: &mut RolloutStats,
-    ) -> Option<Respawn> {
+    ) -> Result<Option<Respawn>, RunnerError> {
         let SlotOutcome {
             step,
             label,
             fresh_label,
         } = outcome;
+        let summary = label.as_ref().map(super::types::LabelSummary::from);
+        rollout.record_candidate_work((&step.info).into(), summary)?;
         let mut ended = step.terminated || step.truncated;
         if self.cfg.algo == Algorithm::Imitation {
             let rejected_steps = &mut self.slots[w].rejected_steps;
@@ -290,28 +293,28 @@ impl TrainingRunner {
                 ended = true;
             }
         }
-        rollout.evaluations += usize::from(step.info.evaluations);
         rollout.diagnostics.unchanged_proposals += usize::from(step.info.unchanged);
-        rollout.diagnostics.labels_reused += usize::from(label.is_some() && !fresh_label);
-        let label = label.filter(|label| rollout.record_label(label));
         let entry = self.slots[w].entry;
+        rollout.record_teacher((w, entry), pending.labelled, fresh_label, summary);
         rollout.record_step_entry(entry, &self.split);
         match self.cfg.algo {
             Algorithm::Imitation => {
                 if let Some(label) = &label
                     && fresh_label
                 {
-                    self.aggregate.push(
-                        LabelledSample::new(pending.state, pending.free, label)
-                            .with_rollout_evidence(&pending.raw, step.info.scale.is_some()),
-                    );
-                    if !self.aggregate.is_empty() {
-                        rollout.record_retained_label(entry);
+                    let sample = LabelledSample::new(pending.state, pending.free, label)
+                        .with_rollout_evidence(&pending.raw, step.info.scale.is_some());
+                    if sample.has_reusable_supervision() {
+                        self.admit_replay_row(sample)?;
+                        if !self.aggregate.is_empty() {
+                            rollout.record_retained_label(entry);
+                        }
                     }
                 }
             }
             Algorithm::Ppo => self.push_ppo_step(w, pending, &step, ended),
         }
+        self.label_phases[w] = advance_phase(self.cfg.label_every, self.label_phases[w], 1);
         rollout.steps += 1;
         rollout.reward_sum += step.reward;
         rollout.count_rejection(step.info.rejection);
@@ -321,11 +324,8 @@ impl TrainingRunner {
             self.stats.current = Some(optics);
             self.stats.solid_closed = step.info.is_closed;
         }
-        if ended {
-            return Some(self.end_episode(w, optics, rollout));
-        }
         self.slots[w].obs = step.observation;
-        None
+        Ok(ended.then(|| self.end_episode(w, optics, rollout)))
     }
 
     /// Records the episode slot `w` just finished and draws the seed of the next one.
@@ -401,6 +401,16 @@ impl TrainingRunner {
         &mut self,
         keep_going: &mut dyn FnMut() -> bool,
     ) -> Result<Option<RolloutStats>, RunnerError> {
+        if self.slots.len() != self.cfg.effective_workers() {
+            return Err(RunnerError::Data(
+                "rollout slots and teacher phases are not installed".into(),
+            ));
+        }
+        if self.slots.len() != self.label_phases.len() {
+            return Err(RunnerError::Data(
+                "rollout slots and teacher phases are not installed".into(),
+            ));
+        }
         self.clear_rollout();
         if self.cfg.algo == Algorithm::Imitation {
             return super::rollout_stream::collect(self, keep_going);
@@ -411,30 +421,55 @@ impl TrainingRunner {
             let n = self.slots.len().min(self.cfg.rollout_size - rollout.steps);
             for _ in 0..n {
                 if !keep_going() {
-                    self.clear_rollout();
+                    self.record_drained_rollout(rollout);
                     return Ok(None);
                 }
             }
             if let Some(execution) = &self.execution {
                 execution.check().map_err(RunnerError::Data)?;
             }
+            let rng = self.rng.clone();
             let pending = self.prepare_pass(n)?;
+            if !keep_going() {
+                self.rng = rng;
+                self.record_drained_rollout(rollout);
+                return Ok(None);
+            }
             if let Some(execution) = &self.execution {
                 execution.check().map_err(RunnerError::Data)?;
             }
             let outcomes = self.step_pass(&pending, &mut rollout);
-            if let Some(execution) = &self.execution {
-                execution.check().map_err(RunnerError::Data)?;
-            }
             let mut ended = Vec::new();
+            let mut failure = None;
             for (w, (p, outcome)) in pending.into_iter().zip(outcomes).enumerate() {
-                ended.extend(self.finish_step(w, p, outcome, &mut rollout));
+                match outcome.and_then(|outcome| self.finish_step(w, p, outcome, &mut rollout)) {
+                    Ok(respawn) => ended.extend(respawn),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
             }
             self.progress.steps(rollout.steps);
-            self.respawn_slots(ended)?;
-            self.label_phase = self.label_phase.wrapping_add(1);
+            self.stats
+                .telemetry
+                .work(rollout.steps, rollout.accepted, rollout.total_evaluations());
+            if let Err(error) = failure
+                .map_or_else(|| self.check_rollout_services(), Err)
+                .and_then(|()| self.respawn_slots(ended))
+            {
+                self.record_drained_rollout(rollout);
+                return Err(error);
+            }
         }
         Ok(Some(rollout))
+    }
+
+    pub(super) fn check_rollout_services(&self) -> Result<(), RunnerError> {
+        self.check_cancellation()?;
+        if let Some(execution) = &self.execution {
+            execution.check().map_err(RunnerError::Data)?;
+        }
+        Ok(())
     }
 
     /// One iteration: collect a rollout, then update the network (PPO or imitation, as
@@ -462,6 +497,7 @@ impl TrainingRunner {
         &mut self,
         keep_going: &mut dyn FnMut() -> bool,
     ) -> Result<Option<IterationReport>, RunnerError> {
+        let started = Instant::now();
         if !self.recovery_safe {
             return Err(RunnerError::Data(
                 "a previous iteration failed; restore the last committed recovery or re-synchronise \
@@ -479,8 +515,14 @@ impl TrainingRunner {
         // Set before entering mutable work, so an unwinding panic is covered too.
         // A normal cancellation drains work and commits consistent observations.
         self.recovery_safe = false;
+        self.stats
+            .telemetry
+            .begin_iteration(self.stats.iteration, started);
         let result = self.iterate_inner(keep_going);
         self.recovery_safe = result.is_ok();
+        self.stats
+            .telemetry
+            .finish_iteration(started, matches!(result, Ok(Some(_))));
         self.progress.finish(match &result {
             Ok(Some(_)) => "iteration complete",
             Ok(None) => "cancelled",
@@ -493,17 +535,42 @@ impl TrainingRunner {
         &mut self,
         keep_going: &mut dyn FnMut() -> bool,
     ) -> Result<Option<IterationReport>, RunnerError> {
+        use crate::stats::observations::Phase;
         self.stats.rollout_forward_ms = 0.0;
-        self.stats.rollout_scheduling = Default::default();
-        let started = Instant::now();
-        let Some(rollout) = self.collect_rollout(keep_going)? else {
+        self.stats.rollout_scheduling = crate::stats::RolloutSchedulingDiagnostics::default();
+        let started = Phase::Rollout.start();
+        let rollout = self.collect_rollout(keep_going);
+        self.stats.telemetry.phase(Phase::Rollout, started);
+        let Some(rollout) = rollout? else {
+            self.check_cancellation()?;
             self.sync_update()?;
             self.refresh_rollout_model()?;
             return Ok(None);
         };
-        let rollout_secs = started.elapsed().as_secs_f32();
+        if let Err(error) = self.check_cancellation() {
+            self.record_drained_rollout(rollout);
+            return Err(error);
+        }
+        if !keep_going() {
+            self.record_drained_rollout(rollout);
+            self.sync_update()?;
+            self.refresh_rollout_model()?;
+            return Ok(None);
+        }
+        // The timing timeline retains the barrier inside the wall span of rollout. The
+        // scalar rollout and update-wait figures charge the barrier only to update wait.
+        let rollout_secs = started
+            .elapsed()
+            .saturating_sub(self.updater.replay_wait())
+            .as_secs_f32();
         let iteration = self.stats.iteration;
-        let update_wait_secs = self.update_step(iteration)?;
+        let update_wait_secs = match self.update_step(iteration, keep_going) {
+            Ok(Some(secs)) => secs,
+            result => {
+                self.record_drained_rollout(rollout);
+                return result.map(|_| None);
+            }
+        };
         let installed = self.installed_update.take();
         let (train, imitation, update_secs, weight_export_secs, update_of_iteration) =
             match installed {
@@ -518,16 +585,17 @@ impl TrainingRunner {
             };
 
         let steps = rollout.steps;
+        self.stats
+            .telemetry
+            .work(steps, rollout.accepted, rollout.total_evaluations());
         let mean_step_reward = rollout.reward_sum / steps.max(1) as f32;
         let labels_this_round = rollout.labels;
         let oracle_gain_mean = rollout.mean_oracle_gain();
         let label_secs = rollout.label_secs;
         let evaluations_this_round = rollout.total_evaluations();
-        let (new_best, new_best_improvement) = self.record_rollout(rollout, &train);
+        let new_best_improvement = self.record_rollout(rollout, &train);
         let stats = &mut self.stats;
-        if imitation.is_some() {
-            stats.last_imitation = imitation;
-        }
+        stats.last_imitation = imitation;
         stats.labelled_samples = self.aggregate.len();
         stats.rollout_secs = rollout_secs;
         stats.update_secs = update_secs;
@@ -538,12 +606,11 @@ impl TrainingRunner {
         let training_host_ms = imitation.map_or(train.update_ms, |metrics| metrics.update_ms);
         Ok(Some(IterationReport {
             diagnostics: stats.diagnostics,
+            #[cfg(test)]
             train,
             mean_step_reward,
             steps,
-            new_best,
             new_best_improvement,
-            explained_variance: stats.explained_variance,
             accepted_frac: stats.accepted_frac,
             imitation,
             labels_this_round,
@@ -562,13 +629,13 @@ impl TrainingRunner {
         }))
     }
 
-    /// Folds a finished rollout and its update into the statistics. Returns the episodes that set
-    /// a new lowest final score and a new largest score drop, if any.
+    /// Folds a finished rollout and its update into the statistics. Returns the episode that set
+    /// a new largest score drop, if any.
     fn record_rollout(
         &mut self,
         rollout: RolloutStats,
         train: &TrainingMetrics,
-    ) -> (Option<EpisodeSummary>, Option<EpisodeSummary>) {
+    ) -> Option<EpisodeSummary> {
         let steps = rollout.steps.max(1) as f32;
         let mean_step_reward = rollout.reward_sum / steps;
         let finished = rollout.finished.len();
@@ -608,8 +675,23 @@ impl TrainingRunner {
         stats.label_secs = rollout.label_secs;
         stats.evaluations_this_round = rollout.total_evaluations();
 
-        let (mut new_best, mut new_best_improvement) = (None, None);
-        for episode in rollout.finished {
+        self.record_episodes(rollout.finished)
+    }
+
+    pub(super) fn record_drained_rollout(&mut self, rollout: RolloutStats) {
+        self.stats
+            .telemetry
+            .work(rollout.steps, rollout.accepted, rollout.total_evaluations());
+        self.stats.total_steps += rollout.steps;
+        self.stats.labelled_samples = self.aggregate.len();
+        let _ = self.record_episodes(rollout.finished);
+        self.clear_rollout();
+    }
+
+    fn record_episodes(&mut self, episodes: Vec<EpisodeSummary>) -> Option<EpisodeSummary> {
+        let stats = &mut self.stats;
+        let mut new_best_improvement = None;
+        for episode in episodes {
             let improvement = episode.improvement();
             stats.episodes += 1;
             stats.recent_improvements.push_back(improvement);
@@ -631,11 +713,10 @@ impl TrainingRunner {
                 .as_ref()
                 .is_none_or(|b| episode.final_score < b.final_score)
             {
-                stats.best = Some(episode.clone());
-                new_best = Some(episode);
+                stats.best = Some(episode);
             }
         }
-        (new_best, new_best_improvement)
+        new_best_improvement
     }
 }
 

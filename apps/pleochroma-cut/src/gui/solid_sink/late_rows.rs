@@ -10,10 +10,12 @@
 //!
 //! The editor's generation moves only when the design does. A tier selection, a Cut slider
 //! move and the idle replan after a stale frame all plan the SAME design again, with a fresh
-//! `Arc<Design>` and the same generation, and every one of those plans draws a frame whose
-//! rows start without the concave-tool findings. [`LateRows`] therefore keeps the findings it
-//! has seen for the newest generation and hands them out again whenever a frame of that
-//! generation lands without them; the plan's own findings, when they come, replace the copy.
+//! `Arc<Design>` and the same generation. Once the panel on screen is whole such a plan builds
+//! none, so a click on a tier or a move of the Cut slider brings no rows any more. Until then
+//! it does, and the rows of a panel start without the concave-tool findings. [`LateRows`]
+//! therefore keeps the findings it has seen for the newest generation and hands them out again
+//! whenever a panel of that generation lands without them; the plan's own findings, when they
+//! come, replace the copy.
 //!
 //! # Only a frame that pushed rows is recorded
 //!
@@ -22,12 +24,10 @@
 //! queued before the first one landed, pushes nothing). [`LateRows`] is told about the frames
 //! that pushed rows and no others: it records what is ON SCREEN, so a frame that left the rows
 //! alone must not claim to have shown anything. [`land_committed_frame`] does the bookkeeping
-//! for one frame, and also hands a kept copy of the findings to the rows' FIRST push, so a frame
-//! of a generation whose findings are known builds its rows once, not twice.
+//! for one frame.
 
-use crate::gui::solid_preview::preview_state::LateFindings;
-use pleochroma_cut_core::ManufacturabilityWarning;
-use std::{cell::RefCell, cmp::Ordering, sync::Arc};
+use crate::gui::{solid_preview::preview_state::LateFindings, window_local::WindowLocal};
+use std::{cmp::Ordering, sync::Arc};
 
 /// The newest committed frame whose rows were pushed.
 struct Pushed {
@@ -51,22 +51,6 @@ pub(super) struct LateRows {
 }
 
 impl LateRows {
-    /// The findings a frame of `generation` that comes without its own can show in its rows
-    /// right away: the copy [`Self::frame_pushed`] would hand out for it. Read BEFORE the
-    /// frame pushes its rows and passed into that push, so the rows are built once. `None`
-    /// when nothing is known for `generation` yet. Changes nothing.
-    pub(super) fn kept(&self, generation: u64) -> Option<Arc<LateFindings>> {
-        if let Some(parked) = &self.parked
-            && parked.generation == generation
-        {
-            return Some(Arc::clone(parked));
-        }
-        self.pushed
-            .as_ref()
-            .filter(|pushed| pushed.generation == generation)
-            .and_then(|pushed| pushed.findings.clone())
-    }
-
     /// A committed frame for `generation` has just pushed its rows, `carried_findings` saying
     /// whether they were built with the findings. Only for a frame that DID push rows: a frame
     /// that left the rows alone (see [`land_committed_frame`]) must not be reported, because
@@ -159,9 +143,8 @@ impl LateRows {
 /// Lands one committed frame of `generation`: `push_rows` pushes its tier rows and reports
 /// whether it did. Returns the findings that still have to be applied afterwards, if any.
 ///
-/// - `carried` is the frame's own manufacturability pass. A frame without one is given the copy
-///   [`LateRows::kept`] holds for its generation (the rows then show the findings from their
-///   first push, with no second one to follow); `push_rows` receives whichever applies.
+/// - `carried` says whether the frame's panel holds the findings. Without them the copy kept
+///   for its generation, or parked for it, is due at once.
 /// - `push_rows` returns `false` when the frame pushed nothing (its design was already taken by
 ///   an earlier frame, or the editor has moved on). `late_rows` is then left alone: its record
 ///   of the rows on screen is still true, and the findings that arrive for them will refresh
@@ -169,29 +152,21 @@ impl LateRows {
 ///
 /// `late_rows` is not borrowed while `push_rows` runs.
 pub(super) fn land_committed_frame(
-    late_rows: &RefCell<LateRows>,
+    late_rows: &'static WindowLocal<LateRows>,
     generation: u64,
-    carried: Option<&Arc<Vec<ManufacturabilityWarning>>>,
-    push_rows: impl FnOnce(Option<&[ManufacturabilityWarning]>) -> bool,
+    carried: bool,
+    push_rows: impl FnOnce() -> bool,
 ) -> Option<Arc<LateFindings>> {
-    let kept = if carried.is_none() {
-        late_rows.borrow().kept(generation)
-    } else {
-        None
-    };
-    let shown = carried.or_else(|| kept.as_ref().map(|late| &late.warnings));
-    if !push_rows(shown.map(|findings| findings.as_slice())) {
+    if !push_rows() {
         return None;
     }
-    late_rows
-        .borrow_mut()
-        .frame_pushed(generation, shown.is_some())
+    late_rows.with_mut(|rows| rows.frame_pushed(generation, carried))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma_cut_core::Design;
+    use pleochroma_cut_core::{Design, ManufacturabilityWarning};
 
     /// Findings for `generation`; `copy` tells two copies of the same generation apart by the
     /// number of warnings each carries.
@@ -437,54 +412,21 @@ mod tests {
         assert_eq!(generations(rows.owed()), None);
     }
 
-    /// `kept` is the copy a frame of the generation would be handed, read-only.
-    #[test]
-    fn kept_names_the_copy_of_the_generation_and_changes_nothing() {
-        let mut rows = LateRows::default();
-        assert_eq!(copies(rows.kept(7)), None, "nothing seen yet");
-        assert_eq!(generations(rows.frame_pushed(7, false)), None);
-        assert_eq!(copies(rows.kept(7)), None, "no findings for the rows yet");
-        assert_eq!(
-            copies(rows.findings_arrived(findings_copy(7, 1))),
-            Some((7, 1))
-        );
-        assert_eq!(copies(rows.kept(7)), Some((7, 1)));
-        assert_eq!(copies(rows.kept(7)), Some((7, 1)), "reading is not taking");
-        assert_eq!(copies(rows.kept(8)), None, "another design's rows");
-        // Findings parked for a newer design are for that design only.
-        assert_eq!(copies(rows.findings_arrived(findings_copy(8, 2))), None);
-        assert_eq!(copies(rows.kept(7)), Some((7, 1)));
-        assert_eq!(copies(rows.kept(8)), Some((8, 2)));
-        assert_eq!(copies(rows.frame_pushed(8, false)), Some((8, 2)));
+    // Each test has its own thread, so its own record.
+    crate::gui::window_local::window_local! {
+        static ROWS: LateRows, holds: |_| false;
     }
 
-    /// What one landed frame's row push was given, and what the landing returned.
-    struct Landing {
-        /// One entry per call of the push (none when it was not called): the number of
-        /// findings it was given, `None` for no pass at all.
-        rows_given: Vec<Option<usize>>,
-        /// The findings still to be applied afterwards, as `(generation, copy)`.
-        due: Option<(u64, usize)>,
+    /// Lands a frame of `generation` whose panel holds the findings or not (`carried`) and
+    /// whose row push reports `pushes`; the findings still to be applied afterwards, as
+    /// `(generation, copy)`.
+    fn land(generation: u64, carried: bool, pushes: bool) -> Option<(u64, usize)> {
+        copies(land_committed_frame(&ROWS, generation, carried, || pushes))
     }
 
-    /// Lands a frame of `generation` that carries findings of size `carried` (none when
-    /// `None`), whose row push reports `pushes`.
-    fn land(
-        rows: &RefCell<LateRows>,
-        generation: u64,
-        carried: Option<usize>,
-        pushes: bool,
-    ) -> Landing {
-        let carried = carried.map(|copy| findings_copy(generation, copy).warnings);
-        let mut rows_given = Vec::new();
-        let due = land_committed_frame(rows, generation, carried.as_ref(), |shown| {
-            rows_given.push(shown.map(<[_]>::len));
-            pushes
-        });
-        Landing {
-            rows_given,
-            due: copies(due),
-        }
+    /// Findings of `generation` arriving at the record, as the sink hands them over.
+    fn arrive(generation: u64, copy: usize) -> Option<(u64, usize)> {
+        copies(ROWS.with_mut(|rows| rows.findings_arrived(findings_copy(generation, copy))))
     }
 
     /// A frame that carried findings but pushed no rows (its design was taken by the frame before
@@ -492,105 +434,82 @@ mod tests {
     /// nothing to refresh.
     #[test]
     fn a_frame_that_pushed_no_rows_does_not_hide_the_findings_from_the_rows() {
-        let rows = RefCell::new(LateRows::default());
         // The first plan's frame lands first and pushes rows without findings.
-        let first = land(&rows, 7, None, true);
-        assert_eq!(first.rows_given, vec![None]);
-        assert_eq!(first.due, None);
+        assert_eq!(land(7, false, true), None);
         // The second plan's frame carries findings, but its design was already taken.
-        let second = land(&rows, 7, Some(1), false);
-        assert_eq!(second.rows_given, vec![Some(1)], "it was offered them");
-        assert_eq!(second.due, None);
+        assert_eq!(land(7, true, false), None);
         // Its findings then arrive: the rows on screen still lack them, so they are due.
-        assert_eq!(
-            copies(rows.borrow_mut().findings_arrived(findings_copy(7, 1))),
-            Some((7, 1))
-        );
+        assert_eq!(arrive(7, 1), Some((7, 1)));
     }
 
-    /// A frame that pushed no rows is not given the kept copy to push a second time.
+    /// A frame that pushed no rows is owed nothing and leaves the kept copy where it is.
     #[test]
     fn a_frame_that_pushed_no_rows_leaves_the_record_alone() {
-        let rows = RefCell::new(LateRows::default());
-        assert_eq!(land(&rows, 7, None, true).due, None);
+        assert_eq!(land(7, false, true), None);
+        assert_eq!(arrive(7, 2), Some((7, 2)));
+        assert_eq!(land(7, false, false), None, "no rows, no refresh");
         assert_eq!(
-            copies(rows.borrow_mut().findings_arrived(findings_copy(7, 2))),
-            Some((7, 2))
-        );
-        let skipped = land(&rows, 7, None, false);
-        assert_eq!(skipped.due, None, "no rows were pushed, so no refresh");
-        assert_eq!(copies(rows.borrow().kept(7)), Some((7, 2)), "still kept");
-        assert_eq!(copies(rows.borrow_mut().owed()), None, "nothing is owed");
-    }
-
-    /// A frame of a generation whose findings are known gets them into its FIRST push of the
-    /// rows, and nothing is pushed a second time.
-    #[test]
-    fn a_frame_of_a_known_generation_builds_its_rows_once_with_the_findings() {
-        let rows = RefCell::new(LateRows::default());
-        assert_eq!(land(&rows, 7, None, true).due, None);
-        assert_eq!(
-            copies(rows.borrow_mut().findings_arrived(findings_copy(7, 2))),
-            Some((7, 2))
-        );
-        for _ in 0..3 {
-            // Every frame of a Cut slider drag that pushes rows.
-            let frame = land(&rows, 7, None, true);
-            assert_eq!(frame.rows_given, vec![Some(2)], "built with the findings");
-            assert_eq!(frame.due, None, "and not rebuilt afterwards");
-        }
-        // The rows show the findings, so the same findings arriving again change nothing.
-        assert_eq!(
-            copies(rows.borrow_mut().findings_arrived(findings_copy(7, 2))),
-            None
-        );
-    }
-
-    /// Findings that were parked for a frame go into that frame's first push too.
-    #[test]
-    fn parked_findings_are_given_to_the_first_push_of_their_frame() {
-        let rows = RefCell::new(LateRows::default());
-        assert_eq!(
-            copies(rows.borrow_mut().findings_arrived(findings_copy(7, 1))),
-            None
-        );
-        let frame = land(&rows, 7, None, true);
-        assert_eq!(frame.rows_given, vec![Some(1)]);
-        assert_eq!(frame.due, None);
-        assert_eq!(
-            copies(rows.borrow_mut().findings_arrived(findings_copy(7, 1))),
+            copies(ROWS.with_mut(LateRows::owed)),
             None,
-            "the rows already show them"
+            "nothing is owed"
         );
+        assert_eq!(land(7, false, true), Some((7, 2)), "still kept");
     }
 
-    /// A frame's own findings are the ones its rows show, kept copy or not; and the findings of
-    /// an older design never reach a frame of a newer one.
+    /// A panel without findings of a generation whose findings are known is followed by them
+    /// at once; a panel that holds them is not.
     #[test]
-    fn a_frame_shows_its_own_findings_and_never_another_designs() {
-        let rows = RefCell::new(LateRows::default());
-        assert_eq!(land(&rows, 7, None, true).due, None);
-        assert_eq!(
-            copies(rows.borrow_mut().findings_arrived(findings_copy(7, 2))),
-            Some((7, 2))
-        );
-        let own = land(&rows, 7, Some(3), true);
-        assert_eq!(own.rows_given, vec![Some(3)], "the frame's own pass wins");
-        assert_eq!(own.due, None);
-        let newer = land(&rows, 8, None, true);
-        assert_eq!(newer.rows_given, vec![None], "design 7's findings stay out");
-        assert_eq!(newer.due, None);
+    fn a_panel_of_a_known_generation_is_followed_by_the_kept_findings_unless_it_has_them() {
+        assert_eq!(land(7, false, true), None);
+        assert_eq!(arrive(7, 2), Some((7, 2)));
+        assert_eq!(land(7, false, true), Some((7, 2)));
+        assert_eq!(land(7, true, true), None);
+        // The rows show the findings, so the same findings arriving again change nothing.
+        assert_eq!(arrive(7, 2), None);
+    }
+
+    /// Findings that were parked for a frame follow its push at once.
+    #[test]
+    fn parked_findings_follow_the_first_push_of_their_frame() {
+        assert_eq!(arrive(7, 1), None);
+        assert_eq!(land(7, false, true), Some((7, 1)));
+        assert_eq!(arrive(7, 1), None, "the rows already show them");
+    }
+
+    /// The findings of an older design never reach a frame of a newer one.
+    #[test]
+    fn a_frame_is_never_followed_by_another_designs_findings() {
+        assert_eq!(land(7, false, true), None);
+        assert_eq!(arrive(7, 2), Some((7, 2)));
+        assert_eq!(land(8, false, true), None, "design 7's stay out");
     }
 
     /// The record is never borrowed while the rows are being pushed, so a push that reaches
     /// back into it cannot panic.
     #[test]
-    fn the_record_is_free_while_the_rows_are_pushed() {
-        let rows = RefCell::new(LateRows::default());
-        let due = land_committed_frame(&rows, 7, None, |_| {
-            assert!(rows.try_borrow_mut().is_ok());
+    fn rows_are_pushed_without_a_borrow() {
+        // Findings that reach the record during the push follow it.
+        ROWS.set(LateRows::default());
+        let due = land_committed_frame(&ROWS, 7, false, || {
+            assert_eq!(arrive(7, 0), None);
             true
         });
-        assert!(due.is_none());
+        assert_eq!(generations(due), Some(7));
+
+        // A push that shows nothing leaves the record as it was.
+        ROWS.set(LateRows::default());
+        assert_eq!(land(7, false, false), None);
+        assert_eq!(land(7, false, true), None, "nothing was recorded");
+
+        // A frame that carried its own findings has nothing to follow.
+        ROWS.set(LateRows::default());
+        assert_eq!(land(7, true, true), None);
+
+        // The kept copy of a generation follows a frame without findings.
+        ROWS.set(LateRows::default());
+        assert_eq!(land(7, false, true), None);
+        assert_eq!(arrive(7, 1), Some((7, 1)));
+        assert_eq!(land(7, false, true), Some((7, 1)));
+        assert_eq!(copies(ROWS.with_mut(LateRows::owed)), None);
     }
 }

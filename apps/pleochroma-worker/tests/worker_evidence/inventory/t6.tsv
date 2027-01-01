@@ -1,0 +1,142 @@
+e1eab94ecfb5381a	T6.1-P2	WK-075	trickled-tls-record-cut-off	unconfirmed	A peer trickling one TLS record byte by byte is cut off at the pre-HELLO deadline
+e1eab94ecfb5381a	T6.1-P2	WK-075	handshake-and-hello-share-one-deadline	required	TLS plus HELLO cannot exceed the one pre-protocol deadline
+e1eab94ecfb5381a	T6.1-P2	WK-075	deadline-cleared-after-hello	required	The pre-protocol deadline is lifted once HELLO or the enrollment request is accepted
+e7a70aedff80547e	T6.1-P2	WK-076	unlisted-cert-dropped-after-tls	required	A certificate not on its own role's allowlist is dropped after TLS without taking a slot
+e7a70aedff80547e	T6.1-P2	WK-076	wrong-role-refused-after-tls	required	A listed certificate of the wrong role gets ROLE_REFUSED right after TLS, without slot or HELLO
+958d15ababa73834	T6.1-P2	WK-077	resource-accept-error-backs-off	required	Persistent accept resource errors back off with a rate-limited log in every accept loop
+958d15ababa73834	T6.1-P2	WK-077	connection-error-continues	required	A per-connection accept error does not stop or delay the loop
+958d15ababa73834	T6.1-P2	WK-077	broken-listener-ends-loop	required	An error meaning the listener is broken ends the loop and is reported
+958d15ababa73834	T6.1-P2	WK-077	kill-clone-after-tls	required	The kill-switch socket clone is taken only after TLS succeeded
+958d15ababa73834	T6.1-P2	WK-077	preauth-cap-fits-descriptor-limit	required	The pre-authentication cap is sized against the descriptor limit read at start
+958d15ababa73834	T6.1-P2	WK-077	worker-thread-spawn-failure-handled	required	A failed thread spawn on the worker port or liveness loop loses one connection, not the loop
+958d15ababa73834	T6.1-P2	WK-077	enroll-spawn-failure-keeps-listener	required	A failed thread spawn on the enrollment port drops the connection and keeps listening
+958d15ababa73834	T6.1-P2	WK-077	watch-spawn-failure-logged	required	A failed address watch spawn is logged
+958d15ababa73834	T6.1-P2	WK-077	instance-listener-backs-off	required	The single-instance listener backs off on accept errors
+634f1eb87946d8a1	T6.1-P2	WK-078	viewer-spawn-failure-drops-one	required	A failed viewer connection thread spawn drops that connection and keeps the accept loop
+634f1eb87946d8a1	T6.1-P2	WK-078	pairing-page-spawn-failure-shown	required	A failed spawn in the pairing dialog shows a problem instead of panicking
+634f1eb87946d8a1	T6.1-P2	WK-078	decode-spawn-failure-fails-request	required	A failed HDR decode thread spawn fails that one request
+29c30743bcb9dcd2	T6.1-P2	WK-079	preauth-cap-on-worker-port	required	The per-address pre-authentication cap applies on the worker port
+29c30743bcb9dcd2	T6.1-P2	WK-079	preauth-cap-on-enrollment-ports	required	The same per-address cap setting applies on both enrollment ports
+87b238d7ee09be43	T6.1-P2	WK-080	restart-runs-warmup	required	A restart while an old warm-up still runs still gets a warm-up
+87b238d7ee09be43	T6.1-P2	WK-080	old-warmup-cannot-stop-new	required	An ending warm-up changes state only for its own generation
+87b238d7ee09be43	T6.1-P2	WK-080	shutdown-joins-warmup	required	Shutdown joins the warm-up within its deadline or reports it unfinished
+d7e0a7cf6f59f125	T6.1-P2	WK-081	shutdown-waits-enrollment-ports	required	Shutdown returns only after the enrollment listeners have released their ports
+d7e0a7cf6f59f125	T6.1-P2	WK-081	restart-with-enrollment-rebinds	required	Start, shutdown, start works on the same ports with enrollment on
+8695e133770345b0	T6.1-P2	WK-082	lifecycle-without-lint-attributes	required	The server lifecycle has no lint attributes; worker-only calls are feature gated
+d3cc008c4741fe01	T6.1-P2	WK-083	ipv6-capped-per-slash64	required	IPv6 peers in one /64 share one per-address count
+d3cc008c4741fe01	T6.1-P2	WK-083	ipv4-capped-per-address	required	IPv4 and IPv4-mapped peers are still counted per address
+6049053baf01507d	T6.1-P3	WK-297	preauth-refusal-logs-rate-limited	required	Refusals of unauthenticated peers are summarised per period instead of one warning each
+6049053baf01507d	T6.1-P3	WK-297	refusal-log-names-peer	required	A role or version refusal log names the peer
+6049053baf01507d	T6.1-P3	WK-297	enroll-refusal-logs-limited	required	Enrollment per-connection refusals log at debug with one rate-limited warning
+0de04313103608d0	T6.1-P3	WK-298	per-certificate-connection-cap	required	One certificate cannot hold all connection slots
+0de04313103608d0	T6.1-P3	WK-298	admin-slot-reserve	required	Monitor and admin sessions keep a reserve when viewers fill the cap
+efc202271b47b676	T6.1-P3	WK-299	refused-attempt-not-counted	required	A refused slot attempt never raises the count or blocks a free slot
+2e066715f338ba1e	T6.1-P3	WK-300	cancel-after-start-shuts-down	required	Cancel after start-up finished shuts the coordinator down and poll or wait reports an error
+2e066715f338ba1e	T6.1-P3	WK-300	dropped-starting-serve-shuts-down	required	Dropping an unpolled cancelled start leaves no running coordinator
+178a689cf5b71f8d	T6.1-P3	WK-301	serve-run-removed	required	serve::run is removed and docs point at start
+eef3881cfaa7e542	T6.1-P3	WK-302	library-startup-doc-matches	required	Docs say a missing library only warns and the coordinator starts without it
+eef3881cfaa7e542	T6.1-P3	WK-302	dead-peer-timing-matches	required	The dead-peer detection text matches the keepalive settings
+eef3881cfaa7e542	T6.1-P3	WK-302	hello-worst-case-doc-matches	required	The pre-HELLO worst-case and wrong-role bound texts match the code
+eef3881cfaa7e542	T6.1-P3	WK-302	shutdown-order-doc-matches	required	The lifecycle doc lists the real shutdown order including watch stop and warm-up cancel
+eef3881cfaa7e542	T6.1-P3	WK-302	watch-stop-bounded-by-deadline	required	The address watch stops after sockets close and its join respects the shutdown deadline
+eef3881cfaa7e542	T6.1-P3	WK-302	history-wording-removed	required	Server docs describe behaviour, not history
+bf8c8ba6408f3b2c	T6.1-P3	WK-303	no-executor-refuses-jobs	unconfirmed	If the job executor cannot start, job requests are refused or the start fails
+5b0edd4372182bed	T6.1-P3	WK-304	pump-waits-without-timeout	required	The stream hub pump sleeps until notified
+5b0edd4372182bed	T6.1-P3	WK-304	router-waits-on-condvar	required	The router waits on a condvar while no stream is open
+5b0edd4372182bed	T6.1-P3	WK-304	cancel-wakes-blocked-submit	required	Cancelling a request wakes a blocked submit without polling
+b11910b0edf8d772	T6.1-P3	WK-305	ipv6-wildcard-dual-stack	required	An IPv6 wildcard bind serves IPv4 and IPv6 on all four ports
+b11910b0edf8d772	T6.1-P3	WK-305	windows-dual-stack-run	owner	A Windows run shows the IPv6 wildcard bind also accepts IPv4 clients
+3c9bdc3a3cbd3199	T6.1-P3	WK-306	socket-timing-test-deterministic	required	The socket deadline test uses an injected clock or only a lower bound
+3c9bdc3a3cbd3199	T6.1-P3	WK-306	deadline-socket-tested	required	DeadlineSocket has its own test
+3c9bdc3a3cbd3199	T6.1-P3	WK-306	preauth-caps-end-to-end	required	Both accept loop pre-authentication caps are driven through a running coordinator
+3c9bdc3a3cbd3199	T6.1-P3	WK-306	accept-error-tested	required	An accept error in the loop is tested
+3c9bdc3a3cbd3199	T6.1-P3	WK-306	silent-wrong-role-tested	required	A wrong-role certificate silent after TLS is tested
+3c9bdc3a3cbd3199	T6.1-P3	WK-306	restart-gaps-tested	required	Restart with enrollment on and with a warm-up still running are tested
+2160c95aa256bb68	T6.1-P3	WK-307	announce-after-accepting	required	The network announcement starts only after the accept loop is running
+2160c95aa256bb68	T6.1-P3	WK-307	bind-failure-still-fast	required	An address already in use still fails the start early
+5089a4d1aa90fd52	T6.2-P2	WK-084	dispatch-without-lint-attribute	required	Non-render messages are dispatched with no wildcard lint attribute, through a net accessor
+3b210e64be8d872e	T6.2-P2	WK-085	standing-write-timeout	required	A peer that stops reading loses its connection through a write timeout set after HELLO in both builds
+3b210e64be8d872e	T6.2-P2	WK-085	request-restores-write-timeout	required	A request with its own write bound restores the standing value, never none
+9503a03a1ab73db4	T6.2-P2	WK-086	payload-discard-has-deadline	required	A stalled unsolicited or job payload times out instead of blocking the connection thread
+9503a03a1ab73db4	T6.2-P2	WK-086	watch-read-leaves-idle-timeout	required	The capability-watching read leaves the socket at the idle read timeout
+edbfe6470b55a87c	T6.2-P2	WK-087	live-pass-refuses-pipelined	required	Each request arriving during a live pass is refused with its id as REQUEST_IN_FLIGHT, never dropped
+edbfe6470b55a87c	T6.2-P2	WK-087	batch-refuses-all-kinds	required	A batch in flight refuses every other request in its own reply family, one-shot kinds included
+edbfe6470b55a87c	T6.2-P2	WK-087	stream-refuses-all-kinds	required	A render stream in flight refuses every other request with its id
+edbfe6470b55a87c	T6.2-P2	WK-087	in-flight-ping-gets-pong	required	Ping is answered with Pong while render work is in flight
+edbfe6470b55a87c	T6.2-P2	WK-087	analysis-ping-gets-pong	required	Ping is answered with Pong while an analysis request runs
+edbfe6470b55a87c	T6.2-P2	WK-087	analysis-serves-library	required	A library request is served at once while an analysis request runs
+edbfe6470b55a87c	T6.2-P2	WK-087	analysis-refuses-other-requests	required	Other requests during an analysis are refused with their id, nothing queued
+edbfe6470b55a87c	T6.2-P2	WK-087	in-flight-log-kind-and-id-only	required	The refusal log names only the message kind and request id
+edbfe6470b55a87c	T6.2-P2	WK-087	beam-tiles-refuse-pipelined	superseded	Requests arriving during beam tiles are refused with their id
+f13247bc7d5eb4bc	T6.2-P2	WK-088	library-only-ping-gets-pong	unconfirmed	A library-only server answers Ping with Pong
+f13247bc7d5eb4bc	T6.2-P2	WK-088	library-only-consumes-payloads	unconfirmed	A library-only server consumes payload frames so the stream stays in step
+f13247bc7d5eb4bc	T6.2-P2	WK-088	library-only-refuses-in-envelope	unconfirmed	A library-only server refuses each request kind in its own reply envelope with its id
+db6ea3e812ea885d	T6.2-P3	WK-308	idle-expiry-logs-armed-deadline	required	The idle-timeout log states the deadline that was actually armed
+db6ea3e812ea885d	T6.2-P3	WK-308	joined-worker-timeout-is-lost	required	A joined worker reports a liveness expiry as a lost connection, not a clean close
+c3ac130415457da1	T6.2-P3	WK-309	batch-listed-only-while-running	required	A batch is listed as running from admission until BATCH_DONE, not during the linger
+c3ac130415457da1	T6.2-P3	WK-309	later-batch-listed-separately	required	Each later batch of a session gets its own running entry
+8c6136608ef0393f	T6.2-P3	WK-310	refused-request-discards-zones	required	A refused request leaves no zoning payload in the stash
+12f3e1cb5dcf506a	T6.2-P3	WK-311	no-hdr-fetch-for-refused-render	required	A render the plain worker will refuse fetches no HDR asset
+6aace2e9c087d52f	T6.2-P3	WK-312	live-pass-reply-not-delayed	required	A finished live pass is sent without waiting out a socket poll
+6aace2e9c087d52f	T6.2-P3	WK-312	beam-tile-reply-not-delayed	superseded	A finished beam tile is sent without waiting out a socket poll
+2a5f79058adeedfe	T6.2-P3	WK-313	batch-panic-cancels-helpers	required	A panic on the connection thread still cancels and shuts down the batch helpers
+b3711f3f65e664ba	T6.2-P3	WK-314	redundant-worker-cfg-removed	required	Worker-only modules carry no redundant or dead worker cfg attributes
+2a9a3382d00b1436	T6.2-P3	WK-315	one-watch-while-helper-runs	superseded	Live pass and beam tiles share one helper-watching loop and message absorber
+2a9a3382d00b1436	T6.2-P3	WK-315	one-write-error-helper	required	Stream error replies are built by one helper
+2a9a3382d00b1436	T6.2-P3	WK-315	one-write-timeout-constant	required	The write timeout is defined once
+2a9a3382d00b1436	T6.2-P3	WK-315	one-read-next-or-end-helper	required	The read, EOF and idle-timeout loop exists once
+5747e3097552ce96	T6.2-P3	WK-316	library-loop-name-and-result	required	The library-only loop is named for what it does, returns unit, and the module list includes link
+362754a863e9ea9f	T6.2-P3	WK-317	tautological-batch-test-removed	required	The test that only asserts its own variant is removed
+362754a863e9ea9f	T6.2-P3	WK-317	heartbeat-tests-always-assert	required	Heartbeat tests use an injected clock and always run their assertions
+362754a863e9ea9f	T6.2-P3	WK-317	helpers-lost-tested	required	Losing the batch helpers is tested
+362754a863e9ea9f	T6.2-P3	WK-317	in-flight-ignored-kinds-tested	required	The reply to each other kind arriving in a batch is tested
+362754a863e9ea9f	T6.2-P3	WK-317	peer-close-mid-batch-tested	required	A peer closing mid-batch is tested
+362754a863e9ea9f	T6.2-P3	WK-317	live-pass-watch-branches-tested	required	Live pass cancel, pipelined message, peer close and tracer panic are tested
+362754a863e9ea9f	T6.2-P3	WK-317	beam-tile-watch-branches-tested	superseded	Beam tile cancel, pipelined message, peer close and tracer panic are tested
+e7fe8f3c8f3e677a	T6.2-P3	WK-318	batch-item-moved-not-cloned	required	Each batch item's scene is moved into its job instead of cloned
+e7fe8f3c8f3e677a	T6.2-P3	WK-318	tray-cache-keyed-by-hash	required	The tray cache is keyed by a hash of its inputs, not copies of them
+e7fe8f3c8f3e677a	T6.2-P3	WK-318	job-list-only-with-gpu	required	The per-batch job list is kept only in gpu builds
+b2a3a6c1b80036ba	T6.2-P3	WK-319	no-write-after-peer-closed	required	A live pass whose peer closed writes nothing and ends cleanly
+b2a3a6c1b80036ba	T6.2-P3	WK-319	complete-batch-not-marked-cancelled	required	BATCH_DONE reports cancelled only if an item was settled without an answer
+b2a3a6c1b80036ba	T6.2-P3	WK-319	beam-no-write-after-peer-closed	superseded	Beam tiles whose peer closed write nothing and end cleanly
+69d9f70c07e25ac1	T6.3-P1	WK-003	pattern-score-measures-zoned-stone	required	Pattern score attaches the zoning payload before validation and measures the zoned stone
+69d9f70c07e25ac1	T6.3-P1	WK-003	ri-range-measures-zoned-stone	required	RI range measures with the request's zones
+69d9f70c07e25ac1	T6.3-P1	WK-003	tilt-measures-zoned-stone	required	Tilt curves are measured with the request's zones
+69d9f70c07e25ac1	T6.3-P1	WK-003	bad-zoning-payload-refused	required	An analysis request with a bad zoning payload is refused
+69d9f70c07e25ac1	T6.3-P1	WK-003	desktop-sends-zones-to-worker	required	The desktop Paths scorer and tilt engine send zoned materials with their zones to the worker
+ae96a75e07ce3743	T6.3-P2	WK-089	tagged-walk-reaches-all-pages	required	A tagged search walk returns every tagged design even when a row is skipped or changed mid-walk
+ae96a75e07ce3743	T6.3-P2	WK-089	tagged-damaged-row-fails	required	A damaged row in a tagged page fails instead of silently ending the walk
+3710be4c2f3b5ccb	T6.3-P2	WK-090	tilt-uses-canonical-environment	required	Tilt curves are scored under the fixed standard whatever lighting the request carries
+3710be4c2f3b5ccb	T6.3-P2	WK-090	canonical-environment-one-source	required	Tilt and pattern score read the standard lighting values from one place and the wire doc says so
+0b3b76bf50a7a9ff	T6.3-P2	WK-091	design-fetch-one-snapshot	required	Stamp, record, preview material and concave counts are read in one snapshot
+0b3b76bf50a7a9ff	T6.3-P2	WK-091	frosting-moves-revision-token	required	A frosting change moves the revision stamp in the same transaction as the data
+8e0e30133ad53d77	T6.3-P3	WK-320	payload-claimed-once-per-request	required	Every request with an id attaches or discards its zoning payload when it is read
+e83660b8e7e6c171	T6.3-P3	WK-321	library-file-over-64mib-refused	required	An attachment or design file over 64 MiB is refused with an error naming the size, before loading
+e83660b8e7e6c171	T6.3-P3	WK-321	library-bytes-held-once	required	Library file and record replies hold the bytes once
+e83660b8e7e6c171	T6.3-P3	WK-321	design-fetch-skips-full-record	required	Design source and native fetches look up the file name without loading the whole record
+e83660b8e7e6c171	T6.3-P3	WK-321	attachment-reply-streamed	superseded	Large attachments are streamed as a payload frame after a header
+ffe11b1eda2c576b	T6.3-P3	WK-322	tagged-page-keyset-in-sql	required	A tagged search page applies cursor and limit in SQL instead of rescanning all matches
+e31a8e4af26a4652	T6.3-P3	WK-323	listing-without-per-row-queries	required	Revision and concave tier count come with the list query, not per-row queries
+e31a8e4af26a4652	T6.3-P3	WK-323	summary-takes-item-by-value	required	Listing summaries are built from owned items without cloning their strings
+e926d828fb98cd85	T6.3-P3	WK-324	score-threads-match-permits	required	Pattern score runs as many threads as permits it was granted
+84c636903805d1c9	T6.3-P3	WK-325	one-analysis-handler-helper	required	The three analysis handlers share one cancellable run, poll and reply helper
+84c636903805d1c9	T6.3-P3	WK-325	tilt-runs-under-permits	required	Tilt curves run on threads under CPU permits, off the connection thread
+84c636903805d1c9	T6.3-P3	WK-325	tilt-cancel-checked-per-pose	required	A cancel during tilt, also on the last axis, is seen at each pose
+84c636903805d1c9	T6.3-P3	WK-325	tilt-scene-not-cloned	required	Tilt does not clone the scene to zero an unread pose
+84c636903805d1c9	T6.3-P3	WK-325	tray-and-absorbs-shared	required	The tray constants and absorbs test come from a crate both sides use
+43b3ef3e85b21bd6	T6.3-P3	WK-326	replaced-library-reopened	required	A library file replaced under a live connection is reopened when its identity changes
+43b3ef3e85b21bd6	T6.3-P3	WK-326	old-schema-refused-at-start	required	A library with an unsupported schema version is refused at start with a clear error
+43b3ef3e85b21bd6	T6.3-P3	WK-326	immutable-open-sees-commits	unconfirmed	A library opened immutable is reopened so later commits are read correctly
+df4806489813802c	T6.3-P3	WK-327	library-handler-comments-match	required	Library handler comments on the excluded count, lookups per row, token and attachment log are correct
+df4806489813802c	T6.3-P3	WK-327	analysis-comments-match	required	RI range, pattern score and tilt comments on threading, permits and log names are correct
+df4806489813802c	T6.3-P3	WK-327	zoning-comments-match	required	Zoning comments about consuming and keeping payloads are correct
+df4806489813802c	T6.3-P3	WK-327	tilt-dead-cfg-removed	required	The always-true worker cfg in the tilt module is removed
+d3f692002ac3cd0d	T6.3-P3	WK-328	tagged-multi-page-tested	required	A tagged search over several pages and the next cursor of a full page are tested
+d3f692002ac3cd0d	T6.3-P3	WK-328	design-source-paths-tested	required	Design source for gem or gcs conversion, unreadable file and panic branch are tested
+d3f692002ac3cd0d	T6.3-P3	WK-328	windows-1252-asc-tested	required	A Windows-1252 .asc goes through the worker in a test
+d3f692002ac3cd0d	T6.3-P3	WK-328	library-error-paths-tested	required	A request validation refusal, a database error and an unreadable revision stamp are tested
+d3f692002ac3cd0d	T6.3-P3	WK-328	newest-and-recent-sorts-tested	required	Newest and recently edited sorting are tested end to end
+d3f692002ac3cd0d	T6.3-P3	WK-328	analysis-in-flight-messages-tested	required	Ping, library and a second request during an analysis poll are tested
+d3f692002ac3cd0d	T6.3-P3	WK-328	analysis-zoning-and-lighting-tested	required	A zoning payload before an analysis and a tilt with non-standard lighting are tested
+d3f692002ac3cd0d	T6.3-P3	WK-328	unique-temp-fixtures-removed	required	Library test fixtures use unique temp folders removed on drop, leaving no database files
+d3f692002ac3cd0d	T6.3-P3	WK-328	shared-serve-test-fixtures	required	Serve tests share one scene builder and stream double

@@ -42,6 +42,44 @@ pub fn within_tolerance(cpu: f32, gpu: f32, budget: u32, abs_floor: f32) -> bool
     ulp_distance(cpu, gpu) <= budget || (cpu - gpu).abs() < abs_floor
 }
 
+/// The statistics of a run of CPU-versus-GPU comparisons under the hybrid rule of
+/// [`within_tolerance`]: a comparison inside the ULP budget is genuine and agrees, one outside it
+/// that the absolute floor accepts is exempted (counted, its ULP only in the raw maximum), and
+/// one outside both is over budget (its ULP is genuine).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UlpTally {
+    /// How many comparisons were added.
+    pub comparisons: usize,
+    /// Maximum ULP distance over the comparisons that were not exempted.
+    pub max_genuine_ulp: u32,
+    /// Maximum ULP distance over every comparison, exempted or not.
+    pub max_raw_ulp: u32,
+    /// Comparisons outside the ULP budget that only the absolute floor accepts.
+    pub exempted: usize,
+    /// Comparisons outside both the budget and the floor.
+    pub over_budget: usize,
+}
+
+impl UlpTally {
+    /// Adds one comparison and returns whether it is over budget.
+    pub fn add(&mut self, cpu: f32, gpu: f32, budget: u32, abs_floor: f32) -> bool {
+        let ulp = ulp_distance(cpu, gpu);
+        self.comparisons += 1;
+        self.max_raw_ulp = self.max_raw_ulp.max(ulp);
+        if ulp <= budget {
+            self.max_genuine_ulp = self.max_genuine_ulp.max(ulp);
+            false
+        } else if (cpu - gpu).abs() < abs_floor {
+            self.exempted += 1;
+            false
+        } else {
+            self.max_genuine_ulp = self.max_genuine_ulp.max(ulp);
+            self.over_budget += 1;
+            true
+        }
+    }
+}
+
 /// Maps an `f32`'s bit pattern to a monotonically ordered `i64`. The bits are read as `i32`
 /// before widening, so the sign bit is seen. Negative floats are reflected through `i32::MIN`
 /// to keep the order monotonic across zero. `+0.0` and `-0.0` map to the same value, so they
@@ -60,6 +98,54 @@ fn to_ordered(x: f32) -> i64 {
 mod tests {
     use super::*;
 
+    /// The tally derives the exempted count from the comparisons: a pair
+    /// far apart in ULP but inside the absolute floor is exempted and raises only the raw maximum;
+    /// with no such pair the two maxima are equal.
+    #[test]
+    fn the_tally_counts_exempted_comparisons_and_keeps_both_maxima() {
+        let mut tally = UlpTally::default();
+        assert!(!tally.add(1.0, 1.0, 4, 1e-4));
+        assert!(
+            !tally.add(0.0, 1e-9, 4, 1e-4),
+            "far in ULP, inside the floor"
+        );
+        assert_eq!(tally.exempted, 1);
+        assert_eq!((tally.max_genuine_ulp, tally.over_budget), (0, 0));
+        assert!(tally.max_raw_ulp > 4);
+        assert!(tally.add(1.0, 2.0, 4, 1e-4), "outside both");
+        assert_eq!(tally.over_budget, 1);
+        assert!(tally.max_genuine_ulp > 4);
+        assert_eq!(tally.comparisons, 3);
+        let mut plain = UlpTally::default();
+        plain.add(1.0, 1.0, 4, 1e-4);
+        assert_eq!(
+            (plain.exempted, plain.max_genuine_ulp, plain.max_raw_ulp),
+            (0, 0, 0)
+        );
+    }
+
+    /// The docs do not describe the CMF as a polynomial or a Gaussian tail; it is a
+    /// table.
+    #[test]
+    fn the_docs_describe_the_cmf_as_a_table() {
+        let gaussian = ["Gaussian", "tail"].join(" ");
+        let polynomial = ["polynomial", "`cie_1931_cmf`"].join(" ");
+        // The docs above the test module: the tests name the forbidden words themselves.
+        let ulp = include_str!("ulp.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split yields the text before the test module");
+        let blackbody = include_str!("environment_check/blackbody.rs");
+        assert!(!ulp.contains(&gaussian), "ulp.rs describes a {gaussian}");
+        assert!(!blackbody.contains(&gaussian));
+        assert!(!blackbody.contains(&polynomial));
+        assert!(
+            !blackbody.to_lowercase().contains("polynomial"),
+            "blackbody.rs describes a polynomial"
+        );
+        assert!(ulp.contains("table"));
+    }
+
     #[test]
     fn identical_values_are_zero_ulp_apart() {
         assert_eq!(ulp_distance(1.0, 1.0), 0);
@@ -67,6 +153,7 @@ mod tests {
         assert_eq!(ulp_distance(0.0, -0.0), 0);
     }
 
+    /// Two identical NaN bit patterns are `u32::MAX` apart, not 0.
     #[test]
     fn a_nan_is_never_close_to_anything() {
         assert_eq!(ulp_distance(f32::NAN, f32::NAN), u32::MAX);

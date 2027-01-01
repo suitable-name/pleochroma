@@ -42,7 +42,7 @@ fn zero_action_reports_noop_validation_and_phase_boundaries() {
     let mut events = Vec::new();
     let report = run_projection_probe_with_events(
         &design,
-        &[action.clone()],
+        std::slice::from_ref(&action),
         &ProjectionProbeConfig::default(),
         None,
         |event| events.push(event.clone()),
@@ -87,6 +87,44 @@ fn zero_action_reports_noop_validation_and_phase_boundaries() {
 }
 
 #[test]
+fn fallible_observer_stops_work_at_both_phase_boundaries() {
+    let design = fixture();
+    let action = ContinuousTierAction::new(vec![0.0; design.tiers.len()]);
+    let config = ProjectionProbeConfig::default();
+    for state in ["started", "completed"] {
+        let mut events = Vec::new();
+        let error = try_run_projection_probe_with_events(
+            &design,
+            std::slice::from_ref(&action),
+            &config,
+            None,
+            |event| {
+                events.push((event.phase, event.state));
+                if event.phase == "cpu_reference" && event.state == state {
+                    assert_eq!(event.attempt.is_some(), state == "completed");
+                    Err("required event was not durable")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ProjectionProbeError::Observer("required event was not durable"),
+        ));
+        let expected = [
+            ("proposal", "started"),
+            ("proposal", "completed"),
+            ("cpu_reference", "started"),
+            ("cpu_reference", "completed"),
+        ];
+        let count = if state == "started" { 3 } else { 4 };
+        assert_eq!(events, expected[..count]);
+    }
+}
+
+#[test]
 fn proposal_failure_emits_a_completed_event_without_running_either_route() {
     let design = fixture();
     let mut events = Vec::new();
@@ -126,7 +164,14 @@ fn paired_cpu_attempt_uses_the_same_proposal_and_production_projection() {
     let action = ContinuousTierAction::new(deltas);
     let expected = moves::apply_action(&space, &design, &action, config.max_step_deg)
         .expect("existing feasible fixture request");
-    let proposal = moves::propose(&space, &design, &action, config.max_step_deg).unwrap();
+    let proposal = moves::propose(
+        &space,
+        &design,
+        &action,
+        config.max_step_deg,
+        moves::MoveContract::Current,
+    )
+    .unwrap();
     let (report, candidate) = attempt(&space, &design, &proposal, &config, None).unwrap();
     assert!(same_design_state(candidate.as_ref().unwrap(), &expected));
     assert!(report.accepted && !report.returned_noop);
@@ -174,7 +219,7 @@ fn nonfinite_comparison_cannot_look_like_a_zero_difference() {
 }
 
 #[test]
-fn cached_gate_refusal_retains_its_kind_and_bounded_reason() {
+fn gate_refusal_retains_its_kind_and_bounded_reason() {
     let error = pleochroma_cut_core::meet_preservation::PreservationViolation::AtSurfaces {
         inner: Box::new(
             pleochroma_cut_core::meet_preservation::PreservationViolation::DetachedJunction(2),
@@ -182,10 +227,8 @@ fn cached_gate_refusal_retains_its_kind_and_bounded_reason() {
         surfaces: vec!["private authored surface name".into()],
     };
     let fresh = ProjectionRefusal::Gate(error);
-    let cached = ProjectionRefusal::CachedGate(fresh.to_string());
-    assert_eq!(refusal(&fresh), refusal(&cached));
-    assert_eq!(refusal(&cached).0, "detached_junction");
-    assert!(!refusal(&cached).1.contains("private authored"));
+    assert_eq!(refusal(&fresh).0, "detached_junction");
+    assert!(!refusal(&fresh).1.contains("private authored"));
 }
 
 #[test]

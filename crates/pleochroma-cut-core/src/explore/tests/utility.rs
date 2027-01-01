@@ -1,6 +1,6 @@
 //! Tests of the path utility and its guards, on hand-made figures: nothing here traces.
 //!
-//! Every guard of blueprint 5.4 that the utility owns has a test that trips it: the guarded figures
+//! Every guard that the utility owns has a test that trips it: the guarded figures
 //! (2), the second grid (3), the viewer's reflection together with the face (6) and facet inflation
 //! (8). The rest of the guards are in the tests of the search, the selection and the scoring.
 
@@ -41,6 +41,21 @@ fn healthy_region() -> RegionFigures {
     }
 }
 
+/// A dark pocket of 40 % and one of 25 % are both of full severity; the smaller one is still a
+/// gain: (37/12 - 22/12) / (37/12) = 15/37. Fails when the gain is read from the limited severity.
+#[test]
+fn an_improvement_past_full_severity_is_a_gain() {
+    let mut base = healthy_inputs();
+    base.figures.dark_pocket_pct = 40.0;
+    let mut better = base.clone();
+    better.figures.dark_pocket_pct = 25.0;
+    let gain = target_gain(WeaknessKind::DarkPocket, &base, &better);
+    assert!((gain - 15.0 / 37.0).abs() < 1e-5, "{gain}");
+    // A loss past full severity is no larger than the rise in severity.
+    let loss = target_gain(WeaknessKind::DarkPocket, &better, &base);
+    assert!(loss.abs() < 1e-6, "{loss}");
+}
+
 /// Pattern figures of a healthy stone.
 pub(super) fn healthy_pattern() -> PatternFigures {
     PatternFigures {
@@ -71,6 +86,7 @@ pub(super) fn healthy_inputs() -> SenseInputs {
                     contrast: 20.0,
                 }),
                 fire_and_scintillation_measured: true,
+                measured: true,
             },
             pattern: healthy_pattern(),
             pattern_second_grid: healthy_pattern(),
@@ -199,6 +215,34 @@ fn guard_2_a_loss_past_the_free_band_costs_and_one_inside_it_is_listed_free() {
         "inside the free band it costs nothing"
     );
     assert!(close(result.utility, 0.0));
+}
+
+/// The table-up and rated-tilt guards measure no worsening against placeholder figures.
+#[test]
+fn guard_2_placeholder_figures_are_not_a_worsening() {
+    let base = healthy_inputs();
+    let mut windier = base.clone();
+    windier.figures.table_up.windowing_pct += 5.0;
+    windier.figures.tilt_means.windowing += 6.5;
+    windier.figures.tilt_means.brilliance -= 6.0;
+    let measured = guarded_worsenings(&base, &windier, &[]);
+    assert!(measured.iter().any(|(_, worse)| *worse > 5.0), "control");
+
+    windier.figures.table_up.measured = false;
+    let guards = guarded_worsenings(&base, &windier, &[]);
+    for figure in [
+        GuardedFigure::TableUpBrilliance,
+        GuardedFigure::TableUpWindowing,
+        GuardedFigure::RatedTiltBrilliance,
+        GuardedFigure::RatedTiltWindowing,
+    ] {
+        let worse = guards
+            .iter()
+            .find(|(guarded, _)| *guarded == figure)
+            .map(|(_, worse)| *worse)
+            .expect("listed");
+        assert!(worse.abs() < f32::EPSILON, "{figure:?}");
+    }
 }
 
 #[test]

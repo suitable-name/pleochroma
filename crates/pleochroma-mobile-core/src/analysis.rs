@@ -16,15 +16,17 @@
 //!   is dropped). The two kinds do not cancel each other: they run one after the other.
 //! - [`supersede_stale`] cancels a running job whose inputs no longer match the app (the
 //!   design or the lighting changed meanwhile); the front end calls it on every refresh.
-//! - A finished result is stored with the inputs it was computed for. The views
-//!   ([`metrics_view`], [`tilt_view`]) compare that key with the app as it stands and say
-//!   `Stale` when they differ, so old numbers stay visible, marked, until recomputed.
+//! - A finished result, and a failure, is stored with the inputs it was computed for. The
+//!   views ([`metrics_view`], [`tilt_view`]) compare that key with the app as it stands: a
+//!   result of other inputs reads `Stale` (old numbers stay visible, marked, and are not
+//!   copied), and a failure of other inputs is not reported.
 //!
 //! # Scoring
 //!
-//! The metrics are scored near face-up (the renderer's default pose) under the chosen lighting:
-//! the HDR map when it is the lighting, otherwise the preset. The tilt sweep is always
-//! scored under the preset's rig, as on the desktop.
+//! The metrics are rated table up under the chosen lighting: the HDR map when it is the
+//! lighting, otherwise the preset. A current reading says so in the words of the other apps'
+//! captions ([`ReadingLines`]), with the map's file name as it was when the reading was
+//! asked. The tilt sweep is always scored under the tilt standard, as on the desktop.
 //!
 //! # Notifying the UI
 //!
@@ -32,10 +34,16 @@
 //! callback it calls (throttled while a sweep reports progress); the front end uses it to
 //! hop back to the UI thread and push the new views.
 
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 mod inputs;
 mod view;
 mod worker;
 
+#[cfg(test)]
+mod figure_tests;
+#[cfg(test)]
+mod host_readings_tests;
 #[cfg(test)]
 mod tests;
 
@@ -49,13 +57,18 @@ use std::{
     thread::JoinHandle,
 };
 
-use pleochroma_web_core::solve::{MetricsParams, MetricsResultData, ScoredUnder, TiltParams};
+use pleochroma::geometry::tool::ToolPrimitive;
+use pleochroma_web_core::solve::{
+    ActiveEnergyData, FaceAppearanceData, HeadLadderData, LightBudgetData, MeasurementData,
+    MetricsParams, MetricsResultData, ScoredUnder, TiltParams,
+};
 
 use crate::{app_state::AppState, tasks::Generation};
 
 pub use pleochroma_web_core::solve::TiltAxisData;
 pub use view::{
-    AnalysisStatus, MetricRow, MetricsView, TILT_POINTS, TiltView, metric_rows, tilt_at,
+    AnalysisStatus, MetricRow, MetricsView, PictureCardRow, ReadingLines, TILT_POINTS, TiltView,
+    copy_figures_text, metric_rows, picture_card_rows, tilt_at,
 };
 
 use inputs::{Inputs, Key, scene_inputs};
@@ -73,40 +86,67 @@ pub(crate) enum Kind {
 /// A callback the worker thread calls when results or progress change.
 pub type Notifier = Arc<dyn Fn() + Send + Sync>;
 
-/// The metrics of a finished measurement: the five light-return figures, Contrast and Doubling.
+/// The metrics of a finished measurement: the figures, what they were scored under and the
+/// optional groups behind them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MetricsReading {
-    /// Percentage of incident rays visibly returned to the observer.
+    /// Light that comes back through the stone to your eye; 100 % is a sheet of white paper
+    /// in the same light.
     pub brilliance_pct: f32,
-    /// The display-scaled fire index.
-    pub fire_index: f32,
-    /// Combined spatial and temporal light-return contrast, 0 to 100.
-    pub scintillation_pct: f32,
-    /// Percentage of incident rays that leaked out through the pavilion.
+    /// Light that comes back able to show a spectral color, in percent of the light that
+    /// falls on the face; `None` where it was not completely measured.
+    pub fire_index: Option<f32>,
+    /// How much a spot of the face changes between bright and dark when the stone rocks,
+    /// 0 to 100; `None` where it was not completely measured.
+    pub scintillation_pct: Option<f32>,
+    /// Part of the face that is see-through: most of its light leaves through the pavilion.
     pub windowing_pct: f32,
-    /// Percentage of incident rays trapped, absorbed or not visibly returned.
+    /// Part of the face that reads dark and is not a window.
     pub extinction_pct: f32,
-    /// Whether the numbers were scored under the HDR map (else under the lighting preset).
-    pub under_hdr: bool,
+    /// What the numbers were scored under: the lighting preset or the HDR map.
+    pub scored_under: ScoredUnder,
     /// The Doubling figure, in arc-minutes: how far apart the two light modes of a
     /// birefringent stone show a facet edge. `0` for an isotropic stone.
     pub doubling_arcmin: f32,
-    /// The Contrast figure, 0 to 100: how finely the viewer's own shadow is broken up across
-    /// the face. `None` when the pose had no geometry to trace.
+    /// The Contrast figure, 0 to 100: how strongly neighboring spots differ in lightness.
+    /// `None` when the pose had no geometry to trace.
     pub contrast: Option<f32>,
+    /// How the figures were measured.
+    pub measurement: MeasurementData,
+    /// Brilliance, Glare, Brightness and head shadow.
+    pub active_energy: Option<ActiveEnergyData>,
+    /// Where all the light goes; only a lighting that splits light into shares has it.
+    pub budget: Option<LightBudgetData>,
+    /// The lit, window and extinct shares of the face.
+    pub appearance: Option<FaceAppearanceData>,
+    /// Brilliance and Glare at the head angles of the ladder.
+    pub ladder: Option<HeadLadderData>,
+    /// The head shadow the figures were scored with, in degrees; `None` where they have none.
+    pub head_deg: Option<f32>,
+    /// Whether the view was rated as table up (always, on the phone).
+    pub table_up: bool,
 }
 
 impl From<MetricsResultData> for MetricsReading {
     fn from(data: MetricsResultData) -> Self {
         Self {
             brilliance_pct: data.brilliance_pct,
-            fire_index: data.fire_index,
-            scintillation_pct: data.scintillation_pct,
+            fire_index: data.fire_measured.then_some(data.fire_index),
+            scintillation_pct: data
+                .scintillation_measured
+                .then_some(data.scintillation_pct),
             windowing_pct: data.windowing_pct,
             extinction_pct: data.extinction_pct,
-            under_hdr: matches!(data.scored_under, ScoredUnder::HdrMap(_)),
+            scored_under: data.scored_under,
             doubling_arcmin: data.doubling_arcmin,
             contrast: data.aset.map(|shares| shares.contrast),
+            measurement: data.measurement,
+            active_energy: data.active_energy,
+            budget: data.budget,
+            appearance: data.appearance,
+            ladder: data.ladder,
+            head_deg: data.head_deg,
+            table_up: data.table_up,
         }
     }
 }
@@ -132,8 +172,8 @@ pub(crate) struct Busy {
 pub(crate) struct Slots<T> {
     /// The newest result with the inputs it was computed for.
     pub(crate) result: Option<(T, Key)>,
-    /// Why the newest job failed (cleared by the next request).
-    pub(crate) error: Option<String>,
+    /// Why the newest job failed and what it was asked (cleared by the next request).
+    pub(crate) error: Option<(String, Key)>,
     /// The job in flight.
     pub(crate) busy: Option<Busy>,
 }
@@ -337,17 +377,16 @@ impl AnalysisState {
             .ok_or_else(|| "The analysis thread is not running.".to_owned())
     }
 
-    /// Queues `params` as the newest job of `kind`, superseding the one in flight.
-    fn enqueue(
-        &mut self,
+    /// Makes `params` the newest job of `kind`, superseding the one in flight.
+    fn begin(
+        &self,
         kind: Kind,
         params: worker::Params,
         key: Key,
-        tools: Vec<pleochroma::geometry::tool::ToolPrimitive>,
+        tools: Vec<ToolPrimitive>,
         policy: Arc<crate::compute_policy::ComputePolicy>,
-    ) -> Result<(), String> {
-        let shared = Arc::clone(&self.shared);
-        let sender = self.sender()?.clone();
+    ) -> Job {
+        let shared = &self.shared;
         let cancel = Arc::new(AtomicBool::new(false));
         let generation = {
             let generation = shared.generation(kind).advance();
@@ -373,14 +412,28 @@ impl AnalysisState {
             }
             generation
         };
-        let job = Job {
+        Job {
             tools,
             policy,
             kind,
             generation,
             cancel,
             params,
-        };
+        }
+    }
+
+    /// Queues `params` as the newest job of `kind` on the analysis thread.
+    fn enqueue(
+        &mut self,
+        kind: Kind,
+        params: worker::Params,
+        key: Key,
+        tools: Vec<ToolPrimitive>,
+        policy: Arc<crate::compute_policy::ComputePolicy>,
+    ) -> Result<(), String> {
+        let shared = Arc::clone(&self.shared);
+        let sender = self.sender()?.clone();
+        let job = self.begin(kind, params, key, tools, policy);
         sender.send(job).map_err(|_| {
             // The thread died: nothing will ever answer, so do not stay busy.
             let _ = shared.cancel_kind(kind);
@@ -405,18 +458,22 @@ impl Drop for AnalysisState {
 /// A sentence when there is nothing to measure (no current solve, no facets) or the worker
 /// thread cannot run.
 pub fn request_metrics(state: &mut AppState) -> Result<(), String> {
+    let (params, key, tools) = metrics_job(state)?;
+    let policy = state.render.compute_policy();
+    state
+        .analysis
+        .enqueue(Kind::Metrics, params, key, tools, policy)
+}
+
+/// What a metrics request measures, the key its answer is stored under and the stone's
+/// cutting tools.
+fn metrics_job(state: &AppState) -> Result<(worker::Params, Key, Vec<ToolPrimitive>), String> {
     let Inputs { spec, hdr, tools } = scene_inputs(state)?;
+    // After the scene: it loads a chosen map, which the key then names.
     let key = Key::new(state, Kind::Metrics)
         .ok_or_else(|| "Solve the design to measure it.".to_owned())?;
     let params = MetricsParams::from_scene(&spec);
-    let policy = state.render.compute_policy();
-    state.analysis.enqueue(
-        Kind::Metrics,
-        worker::Params::metrics(params, hdr),
-        key,
-        tools,
-        policy,
-    )
+    Ok((worker::Params::metrics(params, hdr), key, tools))
 }
 
 /// Queues the tilt sweep for the design, material and lighting as they are now.

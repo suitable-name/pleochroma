@@ -95,7 +95,7 @@ fn the_help_documents_every_flag_and_not_the_removed_one() {
 
 #[test]
 fn the_help_names_the_update_check_flag_and_variable() {
-    // The flag itself is removed from the arguments before the parser (see `cli_main.rs`).
+    // The flag itself is removed from the arguments before the parser (see `cli_entry.rs`).
     assert!(HELP.contains(&format!(
         "\n    {} ",
         pleochroma_update::NO_UPDATE_CHECK_FLAG
@@ -396,8 +396,16 @@ fn the_lr_floor_flag_reaches_both_algorithms() {
     let config = build_config(&run_args(&["--lr-floor", "0.1"]));
     assert!((config.ppo.lr_floor - 0.1).abs() < 1e-12);
     assert!((config.imitation.lr_floor - 0.1).abs() < 1e-12);
-    assert_eq!(build_config(&run_args(&["--lr-floor", "0"])).ppo.lr_floor, 0.0);
-    assert_eq!(build_config(&run_args(&["--lr-floor", "1"])).imitation.lr_floor, 1.0);
+    assert_eq!(
+        build_config(&run_args(&["--lr-floor", "0"])).ppo.lr_floor,
+        0.0
+    );
+    assert_eq!(
+        build_config(&run_args(&["--lr-floor", "1"]))
+            .imitation
+            .lr_floor,
+        1.0
+    );
     let ppo = build_config(&run_args(&["--algo", "ppo", "--lr-floor", "0.25"]));
     assert!((ppo.ppo.lr_floor - 0.25).abs() < 1e-12);
     // The parser refuses a fraction outside [0, 1] before the trainer sees it.
@@ -728,4 +736,24 @@ fn replay_host_memory_budget_is_configurable() {
     let args = run_args(&["--label-memory-mib", "4096"]);
     assert_eq!(args.label_memory_mib, Some(4096));
     assert_eq!(build_config(&args).label_memory_mib, 4096);
+}
+
+#[test]
+fn the_f32_flags_use_their_source_domain_and_reject_unrepresentable_values() {
+    let max = f32::MAX.to_string();
+    let smallest = f32::from_bits(1).to_string();
+    assert_eq!(
+        run_args(&["--action-coeff", &max]).action_coeff,
+        Some(f32::MAX)
+    );
+    assert_eq!(
+        run_args(&["--action-coeff", &smallest]).action_coeff,
+        Some(f32::from_bits(1))
+    );
+    assert_eq!(run_args(&["--lr-floor", "0"]).lr_floor, Some(0.0));
+    assert_eq!(run_args(&["--lr-floor", "1"]).lr_floor, Some(1.0));
+    assert!(parse(&["--lr-floor", "1.00000001"]).is_err());
+    for bad in ["-0.1", "3.5e38", "1e-50", "1e-500", "NaN", "inf"] {
+        assert!(parse(&["--action-coeff", bad]).is_err(), "{bad}");
+    }
 }

@@ -11,6 +11,7 @@
 //! - [`marks`] and [`calib_marks`]: the clicks on the inclusion photos and on the cube photos;
 //! - [`pipeline`]: the alignment and the solve, as run on a worker thread;
 //! - [`overlay`]: what the photo canvas draws, and the click-to-pixel mapping;
+//! - [`photo_fit`]: whether a photo shows the whole picture of a camera;
 //! - [`report`]: the lines the windows show;
 //! - [`record`]: a located inclusion with its marks and rig, for solving it again.
 
@@ -18,6 +19,7 @@ pub mod axes;
 pub mod calib_marks;
 pub mod marks;
 pub mod overlay;
+pub mod photo_fit;
 pub mod pipeline;
 pub mod record;
 pub mod report;

@@ -1,3 +1,4 @@
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { TutorialsModel, TutorialRowData } from "../models/tutorials.slint";
@@ -140,18 +141,12 @@ component TutorialRow inherits Rectangle {
 
 // The tutorial browser (Help > Tutorials..., the command palette's "Tutorials...", the empty
 // state): every tutorial by section, with a search box, a finished mark and Start/Restart.
-// Mounted by `app.slint` inside a wrapping `FocusScope` that closes it on Escape. Rust
-// (`gui::editor::guide::browser`) lists the tutorials and starts the chosen one.
-export component TutorialBrowser inherits Rectangle {
-    background: Theme.overlay-backdrop;
-
-    // The search box takes the keyboard as soon as the browser opens.
-    init => { search.focus(); }
-
-    // The backdrop: a click outside the card closes the browser.
-    TouchArea {
-        clicked => { TutorialsModel.close_browser(); }
-    }
+// Rust (`gui::editor::guide::browser`) lists the tutorials and starts the chosen one.
+export component TutorialBrowser inherits ModalScope {
+    title: "Tutorials";
+    focus_on_open: false;
+    came_home => { search.focus(); }
+    dismissed => { TutorialsModel.close_browser(); }
 
     Rectangle {
         width: min(580px, parent.width - 40px);
@@ -164,11 +159,7 @@ export component TutorialBrowser inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        // Isolates clicks inside the card from the backdrop above, and hands the keyboard
-        // back to the search box so Escape still closes the browser after a click on the card.
-        TouchArea {
-            clicked => { search.focus(); }
-        }
+        Shield {}
 
         VerticalLayout {
             padding: 16px;
@@ -206,6 +197,7 @@ export component TutorialBrowser inherits Rectangle {
             TipBox {
                 hint: "Type to narrow the list. Enter starts the first tutorial in it.";
                 search := LineEdit {
+                    init => { self.focus(); }
                     placeholder-text: "Search tutorials";
                     accessible-label: "Search Tutorials";
                     text <=> TutorialsModel.query;

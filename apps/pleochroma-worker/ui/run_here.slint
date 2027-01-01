@@ -1,0 +1,34 @@
+// The confirm dialog of the top bar's "Run a coordinator here": shown while this computer helps
+// another coordinator (a join is active) and the owner asks it to run a coordinator of its own
+// again. `app.slint` places `RunHereDialog` over the window and re-exports `RunHereState`.
+//
+// Like `switcher.slint` this file imports the shared parts directly and never `frame.slint`.
+import { ConfirmDialog } from "parts.slint";
+
+/// What the Rust side (`src/gui/shell.rs`) shows and answers.
+export global RunHereState {
+    /// The dialog is open.
+    in-out property <bool> open: false;
+    /// The coordinator this computer helps, in words ("Garage server"); may be empty.
+    in property <string> helping;
+    /// "Stop helping and run here": ends the join and runs a coordinator on this computer.
+    callback confirmed();
+}
+
+/// The whole-window confirm dialog. It draws nothing while `RunHereState.open` is false. Cancel
+/// has the keyboard focus; Escape and a click outside cancel.
+export component RunHereDialog inherits Rectangle {
+    if RunHereState.open: ConfirmDialog {
+        label: "Run a coordinator on this computer";
+        title: "Run a coordinator on this computer?";
+        body: RunHereState.helping == ""
+            ? "This computer is helping another coordinator. It stops helping and runs a coordinator of its own."
+            : "This computer is helping " + RunHereState.helping + ". It stops helping and runs a coordinator of its own.";
+        confirm-text: "Stop helping and run here";
+        cancelled => { RunHereState.open = false; }
+        confirmed => {
+            RunHereState.open = false;
+            RunHereState.confirmed();
+        }
+    }
+}

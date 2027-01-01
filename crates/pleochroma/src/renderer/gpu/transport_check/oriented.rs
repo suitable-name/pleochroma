@@ -11,14 +11,18 @@
 use crate::{
     optics::{
         inclusions::{FamilyKind, InclusionSet, ResolvedFamily},
+        materials::GemMaterial,
         polarization::StokesVector,
-        raytracer::scattering::oriented::{OrientedMedium, maybe_scatter_oriented},
+        raytracer::{
+            camera::Ray,
+            scattering::oriented::{OrientedMedium, OrientedSegment, maybe_scatter_oriented},
+        },
     },
-    renderer::{buffers::family_kind, gpu::compute},
+    renderer::{buffers::GpuInclusionBlock, gpu::compute},
 };
 use glam::Vec3;
 
-use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult};
+use super::{InCheck, SHADER_SRC, SelfCheck, UlpAccumulator, UlpCheckResult};
 
 /// Floats the shader writes per case: `[0..8)` the coefficient per channel, `[8]` the hero's
 /// mixture phase, `[9..17)` every channel's, `[17..20)` the sampled direction, `[20]`
@@ -119,19 +123,6 @@ fn media() -> Vec<(InclusionSet, f32, f32)> {
     ]
 }
 
-/// The GPU encoding of one family (the same slots `GpuInclusionBlock::encode` fills).
-fn encode_family(f: &ResolvedFamily) -> ([f32; 4], [f32; 4]) {
-    let kind = match f.kind {
-        FamilyKind::Needle => family_kind::NEEDLE,
-        FamilyKind::Platelet => family_kind::PLATELET,
-        FamilyKind::RandomNeedle => family_kind::RANDOM_NEEDLE,
-    };
-    (
-        [f.dir.x, f.dir.y, f.dir.z, kind],
-        [f.sigma, f32::from(f.p), f.lobe, f.rho],
-    )
-}
-
 const fn medium_of(
     set: &InclusionSet,
     sigma_hg: f32,
@@ -180,18 +171,17 @@ fn build_cases() -> Vec<OrientedCase> {
     let varied_pdf: [f32; 8] = std::array::from_fn(|k| 0.05f32.mul_add(k as f32, 0.5));
 
     for (set, sigma_hg, g) in media() {
-        let mut fam_dir = [[0.0f32; 4]; 4];
-        let mut fam_params = [[0.0f32; 4]; 4];
-        for (slot, f) in set.families().iter().enumerate() {
-            (fam_dir[slot], fam_params[slot]) = encode_family(f);
-        }
+        // The slots come from the production encoder: a needle's lobe reaches the shader
+        // floored, as the CPU reads it.
+        let block = GpuInclusionBlock::encode(&GemMaterial::diamond().with_inclusions(set));
+        let (fam_dir, fam_params) = (block.fam_dir, block.fam_params);
         let n_fam = u32::try_from(set.families().len()).expect("at most four families");
         for &w_i in &w_is {
             for &(u, (seed, bounce)) in &draws {
                 // A scattered direction on the medium's own mixture, so the phases are
                 // evaluated where they are non-trivial.
                 let medium = medium_of(&set, sigma_hg, g, 1.0);
-                let w_o = medium.sample_direction(w_i, 0.37, 0.61, 0.23);
+                let w_o = medium.sample_direction(&medium.frame(w_i), 0.37, 0.61, 0.23);
                 for &hit_t in &hit_ts {
                     for &path_scale in &path_scales {
                         for alphas in [[0.0f32; 8], varied_alphas] {
@@ -230,12 +220,8 @@ fn cpu_outputs(case: &OrientedCase) -> [f32; OUT_FLOATS] {
             } else {
                 FamilyKind::RandomNeedle
             };
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the exponent is one of 0, 1, 2, 4, stored as a float"
-            )]
-            let p = case.fam_params[i][1] as u8;
+            // The exponent is one of 0, 1, 2, 4, stored as a float.
+            let p = crate::cast::f32_to_u8(case.fam_params[i][1]);
             ResolvedFamily {
                 kind,
                 dir: Vec3::new(case.fam_dir[i][0], case.fam_dir[i][1], case.fam_dir[i][2]),
@@ -258,7 +244,7 @@ fn cpu_outputs(case: &OrientedCase) -> [f32; OUT_FLOATS] {
     let (hero_phase, per_channel) = medium.channel_phases(w_i, w_o);
     out[8] = hero_phase;
     out[9..17].copy_from_slice(&per_channel);
-    let sampled = medium.sample_direction(w_i, case.u[0], case.u[1], case.u[2]);
+    let sampled = medium.sample_direction(&medium.frame(w_i), case.u[0], case.u[1], case.u[2]);
     out[17..20].copy_from_slice(&sampled.to_array());
 
     let mut stokes: [StokesVector; 8] = std::array::from_fn(|k| {
@@ -271,12 +257,17 @@ fn cpu_outputs(case: &OrientedCase) -> [f32; OUT_FLOATS] {
     });
     let mut path_pdf = case.path_pdf_in;
     let event = maybe_scatter_oriented(
-        &medium,
+        OrientedSegment {
+            medium: &medium,
+            ray: Ray {
+                origin: Vec3::ZERO,
+                dir: w_i,
+            },
+            hit_t: case.haze[3],
+            rng_seed: case.header[1],
+            bounce: case.header[2],
+        },
         &case.alphas,
-        w_i,
-        case.haze[3],
-        case.header[1],
-        case.header[2],
         &mut stokes,
         &mut path_pdf,
     );
@@ -313,11 +304,17 @@ const fn slot_name(slot: usize) -> &'static str {
 
 /// Runs the oriented-scattering check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_oriented(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<OrientedCase> {
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
+pub fn run_oriented(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<OrientedCase>> {
     let cases = build_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -349,9 +346,9 @@ pub fn run_oriented(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Or
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> =
-        compute::readback(&ctx.device, &ctx.queue, &out_buf, total * OUT_FLOATS);
+    )
+    .in_check("oriented::run")?;
+    let gpu_out: Vec<f32> = ctx.checked_readback(&out_buf, total * OUT_FLOATS, "oriented::run")?;
 
     let mut acc = UlpAccumulator::new(
         "oriented scattering (sigma_s, phases, sampler, maybe_scatter_oriented)",
@@ -365,7 +362,7 @@ pub fn run_oriented(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Or
             acc.record(case, slot_name(slot), expected, gpu_out[base + slot]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 #[cfg(test)]

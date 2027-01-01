@@ -18,11 +18,6 @@
 //!
 //! Peridot and every other material get none (its pleochroism is weak).
 
-use std::{
-    borrow::Cow,
-    sync::{Mutex, OnceLock},
-};
-
 use glam::Vec3;
 use pleochroma::{
     color::{
@@ -114,7 +109,7 @@ pub fn width_azimuth_deg(width_dir: [f64; 2]) -> Option<f64> {
 }
 
 /// Which principal direction of a biaxial stone a color-named preset puts through the table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PrincipalDirection {
     /// The smallest index (the `o_ray` band set of a biaxial tensor).
     Alpha,
@@ -130,7 +125,7 @@ impl PrincipalDirection {
 }
 
 /// The color-named presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ColorPresetId {
     /// Tanzanite: the bluest face-up color.
     BestBlueFaceUp,
@@ -217,7 +212,9 @@ fn oriented(material: &GemMaterial, orientation: &CrystalOrientation) -> GemMate
 fn swatch_path(material: &GemMaterial) -> f64 {
     match material.absorption_unit {
         AbsorptionUnit::ModelUnit => 1.0,
-        AbsorptionUnit::PerMm => f64::from(MODEL_UNIT_FACE_UP_PATH) * 3.5,
+        AbsorptionUnit::PerMm => {
+            f64::from(MODEL_UNIT_FACE_UP_PATH) * f64::from(crate::material::PER_MM_PATH_SCALE)
+        }
     }
 }
 
@@ -290,47 +287,24 @@ const fn preset_of(id: ColorPresetId, choice: &Choice) -> ColorPreset {
 /// Tanzanite's two, Alexandrite's one, Andalusite's one when a direction is green; nothing for
 /// any other material (isotropic, uniaxial, Peridot, a custom material).
 /// Derived from the material's tensor, see the module documentation.
+///
+/// The six spectral integrations run on every call and nothing is remembered between calls:
+/// a caller that needs the presets more than once (a stone row, a rule, a picker) works them
+/// out once and carries the list, see [`preset_with_id`]. The result never depends on the
+/// material's own frame (every choice replaces it).
 #[must_use]
 pub fn color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
-    if material.biaxial_delta_beta_alpha.is_none() || !material.absorption.is_pleochroic {
+    if material.biaxial_delta_beta_alpha.is_none() || !material.absorption.pleochroic() {
         return Vec::new();
     }
-    // The presets never read the material's own frame (every choice replaces it), so the cache
-    // key is the material with the frame reset. The six spectral integrations then run once
-    // per distinct material, not once per stone row, sheet or Verdict. A material that already
-    // has the default frame is its own key and is not copied.
-    let key = if material.c_axis == Vec3::Y && material.alpha_axis.is_none() {
-        Cow::Borrowed(material)
-    } else {
-        let mut reset = material.clone();
-        reset.c_axis = Vec3::Y;
-        reset.alpha_axis = None;
-        Cow::Owned(reset)
-    };
-    let cache = PRESET_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(entries) = cache.lock()
-        && let Some((_, presets)) = entries.iter().find(|(cached, _)| cached == key.as_ref())
-    {
-        return presets.clone();
-    }
-    let presets = compute_color_presets(material);
-    if let Ok(mut entries) = cache.lock() {
-        if entries.len() >= PRESET_CACHE_LIMIT {
-            entries.clear();
-        }
-        entries.push((key.into_owned(), presets.clone()));
-    }
-    presets
+    compute_color_presets(material)
 }
 
-/// How many distinct materials the preset cache holds before it starts over.
-const PRESET_CACHE_LIMIT: usize = 16;
-
-/// Presets already worked out, keyed by the material with its frame reset.
-static PRESET_CACHE: OnceLock<Mutex<PresetCacheEntries>> = OnceLock::new();
-
-/// The cached presets, one entry per material.
-type PresetCacheEntries = Vec<(GemMaterial, Vec<ColorPreset>)>;
+/// The preset `id` out of an already worked-out list (see [`color_presets`]).
+#[must_use]
+pub fn preset_with_id(presets: &[ColorPreset], id: ColorPresetId) -> Option<ColorPreset> {
+    presets.iter().find(|preset| preset.id == id).copied()
+}
 
 /// The hue at the middle of the blue to violet range (CIELAB h*ab, degrees).
 const BLUE_VIOLET_HUE_DEG: f64 = 280.0;
@@ -342,15 +316,35 @@ fn blue_to_violet_offset(hue_deg: f64) -> f64 {
     (hue_deg - BLUE_VIOLET_HUE_DEG + 180.0).rem_euclid(360.0) - 180.0
 }
 
-fn compute_color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
+/// The bluest and the most violet of `all`, ranked by the offset on the hue circle (so two
+/// hues that straddle 0/360 degrees keep their real order).
+fn blue_and_violet(all: &[Choice]) -> Option<(&Choice, &Choice)> {
     let by_hue = |a: &&Choice, b: &&Choice| {
         blue_to_violet_offset(a.hue_deg).total_cmp(&blue_to_violet_offset(b.hue_deg))
     };
+    Some((all.iter().min_by(by_hue)?, all.iter().max_by(by_hue)?))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`compute_color_presets`] ran on this thread (the carried
+    /// list is worked out once, not once per use).
+    static PRESET_COMPUTES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the presets were worked out on this thread (the probe of the carry tests).
+#[cfg(test)]
+pub fn preset_computes() -> u32 {
+    PRESET_COMPUTES.with(std::cell::Cell::get)
+}
+
+fn compute_color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
+    #[cfg(test)]
+    PRESET_COMPUTES.with(|count| count.set(count.get() + 1));
     match material.name.as_str() {
         "Tanzanite" => {
             let all = choices(material);
-            let (Some(blue), Some(violet)) = (all.iter().min_by(by_hue), all.iter().max_by(by_hue))
-            else {
+            let Some((blue, violet)) = blue_and_violet(&all) else {
                 return Vec::new();
             };
             let mut presets = vec![preset_of(ColorPresetId::BestBlueFaceUp, blue)];
@@ -387,12 +381,12 @@ fn compute_color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
     }
 }
 
-/// The color-named preset `id` of `material`, if it has it.
+/// The color-named preset `id` of `material`, if it has it. Only tests ask for one preset
+/// without keeping the list; a front end asks a [`ColorPresetMemo`](super::ColorPresetMemo).
+#[cfg(test)]
 #[must_use]
 pub fn color_preset(material: &GemMaterial, id: ColorPresetId) -> Option<ColorPreset> {
-    color_presets(material)
-        .into_iter()
-        .find(|preset| preset.id == id)
+    preset_with_id(&color_presets(material), id)
 }
 
 /// The angle, in degrees `[0, 90]`, between `direction` of a stone oriented as `orientation` and
@@ -545,14 +539,56 @@ mod tests {
         assert!(!is_green(105.0, 30.0), "35 degrees from green");
     }
 
+    /// The presets do not read the material's frame, so a turned frame gives the
+    /// same presets as the default one, computed fresh each time (no cache key to reset).
+    #[test]
+    fn the_presets_do_not_depend_on_the_materials_frame() {
+        let plain = material("Tanzanite");
+        let mut turned = plain.clone();
+        turned.c_axis = Vec3::X;
+        turned.alpha_axis = Some(Vec3::Z);
+        assert_eq!(color_presets(&turned), color_presets(&plain));
+        assert_ne!(color_presets(&plain), [] as [ColorPreset; 0]);
+    }
+
+    /// The presets are computed on every call (nothing is remembered in a static),
+    /// a carried list answers every lookup without another computation, and a material that has
+    /// none computes nothing at all.
+    #[test]
+    fn the_presets_are_worked_out_per_call_and_a_carried_list_costs_nothing() {
+        let tanzanite = material("Tanzanite");
+        let before = PRESET_COMPUTES.with(std::cell::Cell::get);
+        let first = color_presets(&tanzanite);
+        let second = color_presets(&tanzanite);
+        assert_eq!(first, second);
+        assert_eq!(PRESET_COMPUTES.with(std::cell::Cell::get) - before, 2);
+        let carried = PRESET_COMPUTES.with(std::cell::Cell::get);
+        for id in [ColorPresetId::BestBlueFaceUp, ColorPresetId::VioletFaceUp] {
+            assert_eq!(preset_with_id(&first, id).map(|p| p.id), Some(id));
+        }
+        assert_eq!(preset_with_id(&first, ColorPresetId::BestGreenFaceUp), None);
+        assert_eq!(color_presets(&material("Sapphire")).len(), 0);
+        assert_eq!(PRESET_COMPUTES.with(std::cell::Cell::get), carried);
+    }
+
+    /// The production ranking (`blue_and_violet`, the one `compute_color_presets` calls)
+    /// keeps hues that straddle 0/360 degrees in their real order: 300 is the bluest of
+    /// {350, 10, 300} and 10 the most violet; the plain angle would name 10 and 350.
     #[test]
     fn blue_and_violet_rank_in_their_real_order_across_zero_degrees() {
-        // 350 and 10 are twenty degrees apart, 350 on the blue side.
-        assert!(blue_to_violet_offset(350.0) < blue_to_violet_offset(10.0));
-        let spread = blue_to_violet_offset(10.0) - blue_to_violet_offset(350.0);
-        assert!((spread - 20.0).abs() < 1e-9, "{spread}");
-        // Inside the usual range it is the plain hue order.
-        assert!(blue_to_violet_offset(260.0) < blue_to_violet_offset(300.0));
+        let choice = |hue_deg: f64| Choice {
+            direction: PrincipalDirection::Alpha,
+            orientation: CrystalOrientation::from_angles(0.0, 0.0, None),
+            srgb: [0, 0, 0],
+            hue_deg,
+            chroma: 20.0,
+            change: 0.0,
+        };
+        let all = [choice(350.0), choice(10.0), choice(300.0)];
+        let (blue, violet) = blue_and_violet(&all).expect("three choices");
+        assert_eq!(blue.hue_deg, 300.0);
+        assert_eq!(violet.hue_deg, 10.0);
+        assert!(blue_and_violet(&[]).is_none());
     }
 
     #[test]

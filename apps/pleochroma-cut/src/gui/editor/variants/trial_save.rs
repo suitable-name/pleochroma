@@ -1,81 +1,100 @@
-//! Saves a trial's design as a variant, from the Trials view's "Save as Variant...".
+//! Saves a design of another view as a variant: a trial (named "Trial N") or a path of Design
+//! Paths (named by its title).
 //!
-//! The saved design is the trial's, not the open design's. The name is "Trial N", or a numbered
-//! "Variant N" when that name is taken. The trial's note becomes the variant's note. The library
-//! is written on a worker thread, as for every save here.
+//! The design is that one, not the open design. When the name is taken the variant gets the
+//! next free "Variant N"; the save job decides that from the list it reads with the insert.
+//! The note goes along. The library is written on a worker thread, as for every save here.
 
 use super::{
-    Deps,
-    actions::{EDITOR_BUSY_TEXT, NO_DESIGN_TEXT, is_busy, set_busy},
-    capture, identity_of, live_deps, refresh, rows, spawn_job, store, unix_now, with_db,
+    Deps, Origin, VariantsHandle,
+    actions::{carry_out, is_busy, set_busy},
+    adopt_open_design, capture, identity_of,
+    jobs::landing,
+    store, unix_now,
 };
 use crate::{
     MainWindow,
-    gui::{show_toast, tutorial_events::raise},
+    gui::{
+        background::{Lost, run_in_background},
+        messages::MessageKind,
+        show_toast,
+        vault_desk,
+    },
 };
 use pleochroma_cut_core::Design;
-use pleochroma_editor::guide::solving_events::VARIANT_SAVED;
-use std::{rc::Rc, sync::Arc};
+use pleochroma_editor::{
+    trials::other_design_refusal,
+    variants::{
+        landing::after_extra_save,
+        rows::{self, SavedVariant},
+        texts::{EDITOR_BUSY_TEXT, NO_DESIGN_TEXT},
+    },
+};
+use std::rc::Rc;
 
 /// Saves `design`, a trial of the design opened at `design_epoch`, as a variant of the open
-/// design. Refuses a trial of a design that is no longer open.
+/// design. Refuses a trial of a design that is no longer open. `variants` is the handle the
+/// calling view was given for this window; a handle of a released window saves nothing.
 pub(in crate::gui::editor) fn save_design(
     ui: &MainWindow,
+    variants: &VariantsHandle,
     design: Design,
     preferred_name: &str,
     note: &str,
     design_epoch: u64,
 ) {
-    let Some(deps) = live_deps() else {
+    let Some(deps) = variants.upgrade() else {
         return;
     };
     if is_busy(ui, &deps) {
         return;
     }
     let Some(identity) = deps.with_state(identity_of) else {
-        show_toast(ui, EDITOR_BUSY_TEXT, "info");
+        show_toast(ui, EDITOR_BUSY_TEXT, MessageKind::Info);
         return;
     };
     let Some(uuid) = identity.uuid else {
-        show_toast(ui, NO_DESIGN_TEXT, "info");
+        show_toast(ui, NO_DESIGN_TEXT, MessageKind::Info);
         return;
     };
-    if identity.epoch != design_epoch {
-        show_toast(
-            ui,
-            "This trial belongs to a design that is no longer open.",
-            "warning",
-        );
+    if let Some(refusal) = other_design_refusal(design_epoch, identity.epoch) {
+        show_toast(ui, refusal, MessageKind::Warning);
         return;
     }
-    let known = deps
-        .db
-        .try_lock()
-        .ok()
-        .and_then(|db| store::list(&db, &uuid).ok())
-        .unwrap_or_else(|| deps.page.borrow().list.clone());
-    let name = if known.iter().any(|variant| variant.name == preferred_name) {
-        rows::default_name(&known)
-    } else {
-        preferred_name.to_owned()
-    };
+    // The page starts over when it is about another design, before its branch is read.
+    adopt_open_design(ui, &deps);
     let note = rows::clean_note(note).ok().flatten();
     let parent = deps.page.borrow().branch.get(&uuid, identity.epoch);
+    let Some(origin) = deps.origin() else {
+        show_toast(ui, EDITOR_BUSY_TEXT, MessageKind::Info);
+        return;
+    };
+    let Some(extras) = deps.with_state(|state| state.file_extras.clone()) else {
+        show_toast(ui, EDITOR_BUSY_TEXT, MessageKind::Info);
+        return;
+    };
     set_busy(ui, &deps, true);
-    let db = Arc::clone(&deps.db);
-    let (job_uuid, job_name, now) = (uuid, name.clone(), unix_now());
-    let started = spawn_job(
-        ui,
+    let (preferred, now) = (preferred_name.to_owned(), unix_now());
+    let done = landing(
+        &deps,
+        "The variant could not be saved",
+        move |ui: &MainWindow, deps, answer| finish(ui, deps, &origin, answer),
+    );
+    let Some(vault) = vault_desk::vault() else {
+        return done(ui, Err(Lost::Closed));
+    };
+    run_in_background(
         "variant-save-trial",
+        ui,
         move || {
-            let text = capture::design_text(&design)?;
             let picture = capture::picture_png(&design);
-            with_db(&db, |db| {
+            vault.write(|db| {
+                let text = store::variant_text(&design, &extras, db)?;
                 store::save(
                     db,
                     &store::SaveRequest {
-                        uuid: &job_uuid,
-                        name: &job_name,
+                        uuid: &uuid,
+                        name: store::VariantName::Preferred(&preferred),
                         note: note.as_deref(),
                         design_text: &text,
                         picture_png: picture.as_deref(),
@@ -85,27 +104,21 @@ pub(in crate::gui::editor) fn save_design(
                 )
             })
         },
-        move |ui, answer| {
-            if let Some(deps) = live_deps() {
-                finish(ui, &deps, &name, answer);
-            }
-        },
+        done,
     );
-    if let Err(reason) = started {
-        set_busy(ui, &deps, false);
-        show_toast(ui, &reason, "error");
-    }
 }
 
-/// [`save_design`]'s continuation.
-fn finish(ui: &MainWindow, deps: &Rc<Deps>, name: &str, answer: Result<i64, String>) {
-    set_busy(ui, deps, false);
-    match answer {
-        Ok(_) => {
-            show_toast(ui, &format!("Saved \"{name}\" as a variant."), "success");
-            refresh(ui, deps);
-            raise(ui, VARIANT_SAVED);
-        }
-        Err(reason) => show_toast(ui, &reason, "error"),
-    }
+/// [`save_design`]'s continuation. What the answer does is [`after_extra_save`]'s decision.
+fn finish(
+    ui: &MainWindow,
+    deps: &Rc<Deps>,
+    origin: &Origin,
+    answer: Result<SavedVariant, String>,
+) {
+    carry_out(
+        ui,
+        deps,
+        origin,
+        after_extra_save(deps.standing(origin), answer),
+    );
 }

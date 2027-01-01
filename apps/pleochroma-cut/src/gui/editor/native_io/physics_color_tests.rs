@@ -4,7 +4,9 @@
 //! `DeltaE00` 15 of the recipe.
 
 use super::save_helpers::custom_material_snapshot_for_save;
-use crate::gui::optics::crystal_optics::{gem_material_from_row, save_gem_material};
+use crate::gui::optics::crystal_optics::{
+    MaterialSaveFields, gem_material_from_row, save_gem_material,
+};
 use pleochroma::{
     color::body_color::{Illuminant, body_colors, delta_e_2000},
     optics::{
@@ -22,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 const NAME: &str = "Physics Ruby";
 
-fn ruby_mode() -> ColorMode {
+pub(super) fn ruby_mode() -> ColorMode {
     let cat = ChromophoreCatalogue::global();
     let mut recipe = ColorRecipe::new("corundum", cat.data_version);
     recipe.set_amount("Cr", 0.3);
@@ -32,25 +34,27 @@ fn ruby_mode() -> ColorMode {
 }
 
 /// A database holding `NAME` with `mode` as the stored color, the way the editor saves it.
-fn db_with(mode: &ColorMode) -> Arc<Mutex<Database>> {
+pub(super) fn db_with(mode: &ColorMode) -> Arc<Mutex<Database>> {
     let db = Database::new(Some(":memory:")).expect("in-memory database");
     let fallback = mode.fallback_rgb();
     let material = GemMaterial::new_custom(NAME, 1.768, 0.018, -0.008, fallback);
     save_gem_material(
         &db,
         &material,
-        1.768,
-        0.018,
-        -0.008,
-        fallback,
-        None,
-        Some(&mode.try_to_json().expect("the recipe serialises")),
+        &MaterialSaveFields {
+            ri: 1.768,
+            dispersion: 0.018,
+            birefringence: -0.008,
+            absorption_rgb: fallback,
+            color_recipe_json: Some(&mode.try_to_json().expect("the recipe serializes")),
+            ..MaterialSaveFields::default()
+        },
     )
     .expect("save");
     Arc::new(Mutex::new(db))
 }
 
-fn design() -> Design {
+pub(super) fn design() -> Design {
     Design::fresh_from_spec(FreshDesignSpec {
         gear_teeth: 80,
         symmetry_order: 4,
@@ -94,7 +98,13 @@ fn the_vault_row_and_the_design_snapshot_carry_the_typed_recipe() {
         "rendered from the stored resolved bands"
     );
 
-    let snapshot = custom_material_snapshot_for_save(&design(), &db).expect("snapshot");
+    let snapshot = custom_material_snapshot_for_save(
+        &design(),
+        &crate::gui::editor::state::DesignFileExtras::default(),
+        &db,
+    )
+    .expect("the color is storable")
+    .expect("snapshot");
     assert!(matches!(
         snapshot_color(&snapshot),
         SnapshotColor::Physics(_)
@@ -109,19 +119,21 @@ fn the_vault_row_and_the_design_snapshot_carry_the_typed_recipe() {
 
 /// An older build that opens the file sees only the top-level color: within `DeltaE00` 15.
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the snapshot stores f64; the material takes f32 and the test compares at f32 precision"
-)]
 fn an_older_build_opening_the_saved_file_is_within_delta_e_15() {
     let mode = ruby_mode();
     let db = db_with(&mode);
-    let snapshot = custom_material_snapshot_for_save(&design(), &db).expect("snapshot");
+    let snapshot = custom_material_snapshot_for_save(
+        &design(),
+        &crate::gui::editor::state::DesignFileExtras::default(),
+        &db,
+    )
+    .expect("the color is storable")
+    .expect("snapshot");
     let older = GemMaterial::new_custom(
         NAME,
-        snapshot.mean_ri as f32,
-        snapshot.dispersion_delta as f32,
-        snapshot.birefringence_delta as f32,
+        pleochroma::cast::f64_to_f32(snapshot.mean_ri),
+        pleochroma::cast::f64_to_f32(snapshot.dispersion_delta),
+        pleochroma::cast::f64_to_f32(snapshot.birefringence_delta),
         snapshot.body_color().expect("top-level color"),
     );
     let older_lab = body_colors(&older.absorption, 1.0, Illuminant::D65)
@@ -136,9 +148,14 @@ fn an_older_build_opening_the_saved_file_is_within_delta_e_15() {
 fn an_edit_by_an_older_build_is_detected_on_open() {
     let mode = ruby_mode();
     let db = db_with(&mode);
-    let snapshot = custom_material_snapshot_for_save(&design(), &db)
-        .expect("snapshot")
-        .with_body_color(Some([0.1, 0.2, 2.5]));
+    let snapshot = custom_material_snapshot_for_save(
+        &design(),
+        &crate::gui::editor::state::DesignFileExtras::default(),
+        &db,
+    )
+    .expect("the color is storable")
+    .expect("snapshot")
+    .with_body_color(Some([0.1, 0.2, 2.5]));
     assert!(matches!(
         snapshot_color(&snapshot),
         SnapshotColor::EditedElsewhere(_)
@@ -146,10 +163,14 @@ fn an_edit_by_an_older_build_is_detected_on_open() {
 }
 
 /// Saving in fantasy mode keeps the recipe in the vault row and the file.
+///
+/// The color is set through `set_fantasy_rgb`, so it counts as chosen (a
+/// direct field write left `fantasy_chosen` false).
 #[test]
 fn a_fantasy_save_keeps_the_recipe_in_both_stores() {
     let mut mode = ruby_mode();
-    mode.fantasy_rgb = [0.3, 0.6, 1.2];
+    mode.set_fantasy_rgb([0.3, 0.6, 1.2]);
+    assert!(mode.fantasy_chosen);
     mode.switch_to_fantasy();
     let db = db_with(&mode);
     let row = db.lock().unwrap().get_custom_materials().unwrap().remove(0);
@@ -159,7 +180,13 @@ fn a_fantasy_save_keeps_the_recipe_in_both_stores() {
         "the recipe survives a fantasy save"
     );
     assert_eq!(row.absorption_rgb, [0.3, 0.6, 1.2]);
-    let snapshot = custom_material_snapshot_for_save(&design(), &db).expect("snapshot");
+    let snapshot = custom_material_snapshot_for_save(
+        &design(),
+        &crate::gui::editor::state::DesignFileExtras::default(),
+        &db,
+    )
+    .expect("the color is storable")
+    .expect("snapshot");
     assert!(snapshot.color_recipe.is_some(), "and travels in the file");
     assert_eq!(snapshot_color(&snapshot), SnapshotColor::Fantasy);
 }

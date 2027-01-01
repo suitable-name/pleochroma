@@ -5,7 +5,7 @@ The phone and tablet app: a touch-first [Slint](https://slint.dev) UI over
 Kotlin `NativeActivity` shim. The same UI also runs in a desktop window for development
 (the desktop preview, below).
 
-**Status.** Version 0.12.4 (versionCode 21), public on
+**Status.** Public on
 [Google Play](https://play.google.com/store/apps/details?id=com.indicatrixsuite.mobile). Anyone can also build the app and install it on their own
 Android phone or tablet: a debug APK from Android Studio or from `gradlew assembleDebug` plus
 `adb install` (see "Build and run"). The same UI also runs in a desktop window with the
@@ -50,7 +50,7 @@ apps/pleochroma-mobile-android/
   android/                    the Gradle project (Kotlin side, manifest, cargo-ndk task)
 ```
 
-Package and application id: `com.indicatrixsuite.mobile`. versionName 0.12.4, versionCode 21,
+Package and application id: `com.indicatrixsuite.mobile`. version name and code as `android/app/build.gradle.kts` states them,
 minSdk 28, targetSdk 37, compileSdk 37, ABI `arm64-v8a`.
 
 ## One-time setup (Windows)
@@ -248,12 +248,16 @@ bar. Opening Settings expands a small editor preview, and the tray scrolls when
 space is limited. Android Back dismisses a dropdown before closing the tray.
 Progress and the actual backend remain visible in the normal-size preview.
 
+## Licenses
+
+More > About > Licenses shows the SIL Open Font License of the Noto Sans font that draws the text in pictures. The app compiles the text in (`pleochroma_text::LICENSE_TEXT`, the file `crates/pleochroma-text/fonts/OFL.txt`), so the page needs no network and no file on the phone.
+
 ## Known limitations
 
 - **Ray-Traced and Path-Traced.** The Render page offers both engines. Ray-Traced
   finishes after fixed AA taps: Draft/Normal/Fine use 1/4/8 taps, and export uses
   16. Fire traces three fixed indices; this is an approximation, with no
-  birefringent doubling, polarization, scattering, zoning or edge
+  birefringent doubling, polarization, scattering or edge
   rounding. Ray-Traced has
   no denoising. Its device GPU route supports every material class with a
   1,048,576-pixel limit and at least four storage bindings; Path-Traced retains
@@ -261,6 +265,8 @@ Progress and the actual backend remain visible in the normal-size preview.
   When the GPU driver cannot build a Path-Traced kernel for one kind of stone, stones
   of that kind are traced on the processor for the rest of the session (the status
   line says so), and other stones keep the GPU.
+  A color-zoned stone shows its zones under both engines. Under Ray-Traced it is traced on the CPU,
+  because the GPU Ray-Traced kernel has no zone tables, and the backend line says so.
   Remote Ray-Traced needs peers on the same protocol version. Device image quality,
   driver behavior, thermal behavior and timing still require owner validation;
   no measured speedup is claimed here.

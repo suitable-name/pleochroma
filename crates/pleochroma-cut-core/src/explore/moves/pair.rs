@@ -1,10 +1,10 @@
-//! M11, the angle shift of one tier pair (blueprint 3.5), the control that every run includes.
+//! M11, the angle shift of one tier pair, the control that every run includes.
 //!
 //! The pair is the crown tier and the pavilion tier with the largest face area. Each angle magnitude
 //! moves by plus or minus one or two degrees. The deformation goes through the meet-preserving
 //! projection of Optimize with pinned tiers turning about their girdle hinge, exactly as M5 and M6
 //! do, so the junction network of the stone holds. Pinned tiers that met either tier are adopted
-//! first (H2), so their depths follow the shift instead of floating.
+//! first, so their depths follow the shift instead of floating.
 
 use super::{
     Applicability, BuildRefusal, Move, Seed, SeedLimits,
@@ -81,7 +81,7 @@ pub struct TierPairShift;
 
 /// The base with the dependants of the pair adopted, and the meet network of that state.
 struct Prepared {
-    /// The base design with H2 applied; the planes are the base's own.
+    /// The base design with `adopt_in_place` applied; the planes are the base's own.
     design: Design,
     /// The ids of the adopted tiers.
     adopted: Vec<TierId>,

@@ -406,7 +406,11 @@ fn show_tier(ctx: &Ctx, tier: i32) {
 pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<VerdictModel>();
     let c = ctx.clone();
-    model.on_fix_reason(move |index| fix_reason(&c, index));
+    model.on_fix_reason(move |index| {
+        if crate::editor::settle_typed(&c) {
+            fix_reason(&c, index);
+        }
+    });
     let c = ctx.clone();
     model.on_show_tier(move |tier| show_tier(&c, tier));
     let poll = ctx.clone();

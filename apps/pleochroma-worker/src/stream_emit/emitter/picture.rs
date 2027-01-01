@@ -12,10 +12,11 @@
 //! tone-mapped running average (the picture with denoising off). It is used only when the
 //! denoise thread could not run.
 
+use super::super::{FinalEncoder, Tonemap};
 use glam::Vec3;
 use pleochroma::{color::ColorSpace, renderer::tonemap::tonemap_accumulation};
 use pleochroma_net::messages::{
-    DisplayEncoding, DisplayFrameHeader, FinalImageHeader, NetError, StreamEvent,
+    DisplayEncoding, DisplayFrameHeader, FinalImageHeader, LostLight, NetError, StreamEvent,
     adaptive::PeerLink,
 };
 use std::io::Write;
@@ -27,7 +28,7 @@ pub(super) fn write_display_frame<S: Write>(
     stream: &mut S,
     request_id: u32,
     (width, height): (u32, u32),
-    samples_done: u32,
+    (samples_done, lost): (u32, LostLight),
     sum: &[Vec3],
     link: &PeerLink,
 ) -> Result<bool, NetError> {
@@ -39,7 +40,7 @@ pub(super) fn write_display_frame<S: Write>(
         stream,
         request_id,
         (width, height),
-        samples_done,
+        (samples_done, lost),
         &rgba,
         link,
     )
@@ -52,7 +53,7 @@ pub(super) fn write_display_rgba<S: Write>(
     stream: &mut S,
     request_id: u32,
     (width, height): (u32, u32),
-    samples_done: u32,
+    (samples_done, lost): (u32, LostLight),
     rgba: &[u8],
     link: &PeerLink,
 ) -> Result<bool, NetError> {
@@ -64,6 +65,7 @@ pub(super) fn write_display_rgba<S: Write>(
             height,
             encoding,
             payload_len: u32::try_from(payload.len()).expect("a display frame payload fits u32"),
+            lost,
         };
         pleochroma_net::messages::write_stream_event(
             stream,
@@ -73,51 +75,56 @@ pub(super) fn write_display_rgba<S: Write>(
     })
 }
 
-/// Writes the one `FINAL_IMAGE` of a `FinalImageRequest`: `sum` (`samples` samples)
-/// through [`tonemap_accumulation`] for `color_space`, as a PNG whatever the link. Its
-/// write is timed like any other frame's.
+/// The message of a `FINAL_IMAGE` that cannot be made.
+fn refused((width, height): (u32, u32)) -> String {
+    format!("could not encode the finished {width}x{height} picture")
+}
+
+/// The RGBA8 picture of a finished request: `sum` (`samples` samples) through `encoder`
+/// (`None` is [`Tonemap`], the GUI export's own conversion) for `color_space`.
 ///
 /// # Errors
 ///
-/// [`NetError`] for a transport failure; an encoder refusal is returned as
-/// `Ok(Err(message))` for the caller to report as a stream error instead of `DONE`.
+/// The message for the stream error when there is nothing to convert: no samples, or a sum that
+/// is not `width * height` long.
+pub(super) fn final_rgba(
+    encoder: Option<&dyn FinalEncoder>,
+    size: (u32, u32),
+    samples: u32,
+    sum: &[Vec3],
+    color_space: ColorSpace,
+) -> Result<Vec<u8>, String> {
+    if samples == 0 || sum.len() != size.0 as usize * size.1 as usize {
+        return Err(refused(size));
+    }
+    Ok(encoder
+        .unwrap_or(&Tonemap)
+        .rgba8(size, samples, sum, color_space))
+}
+
+/// Writes the already encoded final picture. Only the socket write is timed.
 pub(super) fn write_final_image<S: Write>(
     stream: &mut S,
     request_id: u32,
     (width, height): (u32, u32),
-    samples: u32,
-    sum: &[Vec3],
-    color_space: ColorSpace,
+    (samples, lost): (u32, LostLight),
+    png: &[u8],
     link: &PeerLink,
-) -> Result<Result<(), String>, NetError> {
-    let refused = || {
-        Err(format!(
-            "could not encode the finished {width}x{height} picture"
-        ))
-    };
-    if samples == 0 || sum.len() != width as usize * height as usize {
-        return Ok(refused());
-    }
-    let rgba = tonemap_accumulation(width, height, samples, sum, color_space);
-    let written = link.send_display(
-        (width, height),
-        &rgba,
-        true,
-        |encoding: DisplayEncoding, payload| {
-            let header = FinalImageHeader {
-                request_id,
-                width,
-                height,
-                samples_done: samples,
-                encoding,
-                payload_len: u32::try_from(payload.len()).expect("a final image payload fits u32"),
-            };
-            pleochroma_net::messages::write_stream_event(
-                stream,
-                &StreamEvent::FinalImage(header),
-                Some(payload),
-            )
-        },
-    )?;
-    Ok(if written { Ok(()) } else { refused() })
+) -> Result<(), NetError> {
+    link.send_final_png(png, |payload| {
+        let header = FinalImageHeader {
+            request_id,
+            width,
+            height,
+            samples_done: samples,
+            encoding: DisplayEncoding::Png,
+            payload_len: u32::try_from(payload.len()).expect("a final image payload fits u32"),
+            lost,
+        };
+        pleochroma_net::messages::write_stream_event(
+            stream,
+            &StreamEvent::FinalImage(header),
+            Some(payload),
+        )
+    })
 }

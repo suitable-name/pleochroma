@@ -17,12 +17,16 @@ use super::{
     pool::{CandidatePool, similar},
     search::{SearchStage, StartProgress, splitmix64_next},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use pleochroma::share_out::start_helper;
 use std::{
     cell::Cell,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 mod halton;
+#[cfg(test)]
+mod lane_tests;
 pub(super) use halton::{halton_points, map_point};
 
 /// Every [`LOCAL_PERIOD`]-th screening draw is a local one (a box shrunk around the
@@ -35,8 +39,8 @@ const DRAWS_PER_START: usize = 4;
 /// The most screening draws a run makes.
 const MAX_DRAWS: usize = 64;
 
-/// Evaluations per free tier every start must be able to afford: eight, a little under four
-/// sweeps (a sweep costs `2 * free + 2` evaluations).
+/// Evaluations per free tier every start must be able to afford: eight, fewer than four
+/// sweeps (a sweep costs `2 * free + 4` evaluations).
 const MIN_SWEEPS_PER_START: usize = 8;
 
 /// How many starts a run really uses: `starts` capped so every start gets at least
@@ -47,7 +51,7 @@ pub(super) fn effective_starts(starts: usize, budget: usize, free_tier_count: us
         return 1;
     }
     starts
-        .min(budget / (MIN_SWEEPS_PER_START * free_tier_count))
+        .min(budget / MIN_SWEEPS_PER_START.saturating_mul(free_tier_count))
         .max(1)
 }
 
@@ -57,7 +61,7 @@ pub(super) fn screening_draws(starts: usize) -> usize {
     if starts <= 1 {
         0
     } else {
-        (DRAWS_PER_START * (starts - 1)).min(MAX_DRAWS)
+        DRAWS_PER_START.saturating_mul(starts - 1).min(MAX_DRAWS)
     }
 }
 
@@ -86,11 +90,6 @@ pub(super) struct StartPoint {
 pub(super) struct StartState {
     /// Complete accepted authored state, carried through descent and polish.
     pub(super) design: Option<crate::design::Design>,
-    /// The free angles the start ended on. Only the driver tests read them (through
-    /// [`MultiOutcome::best_angles`]); a real run hands over `design`, which carries the
-    /// same angles.
-    #[cfg(test)]
-    pub(super) angles: Vec<f64>,
     /// Their `Fast` score (infinite for a start that could not be built).
     pub(super) score: f32,
     /// Evaluations the coordinate stage spent.
@@ -167,10 +166,8 @@ pub(super) struct MultiOutcome {
     pub(super) best_design: Option<crate::design::Design>,
     /// The best state's `Fast` score: the incumbent's own when no start ran.
     pub(super) best_score: f32,
-    /// The best state's free angles.
-    #[cfg(test)]
-    pub(super) best_angles: Vec<f64>,
-    /// Every start's pool, merged in start order.
+    /// Every start's pool, merged in start order; each state carries the index of the start
+    /// it was seen on ([`PoolEntry::start`](super::pool::PoolEntry::start)).
     pub(super) pool: CandidatePool,
     /// Every evaluation spent: screening draws, descents and polishes.
     pub(super) evaluations: usize,
@@ -266,8 +263,8 @@ where
 }
 
 /// Runs `count` independent tasks over `lanes` lanes and returns their results in task
-/// order. The calling thread runs lane 0 itself (so `hooks.report` and `on_task_start`,
-/// which are not `Sync`, only ever run there).
+/// order. The calling thread runs lane 0 and every lane the system refused a thread for
+/// (`hooks.report` and `on_task_start` are not `Sync` and only ever run there).
 #[cfg(not(target_arch = "wasm32"))]
 fn run_tasks<T, F>(
     count: usize,
@@ -289,14 +286,27 @@ where
         base,
     };
     let mut results: Vec<(usize, T)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (1..lanes)
-            .map(|lane| {
-                let set = &set;
-                let task = &task;
-                scope.spawn(move || lane_loop(set, lane, task, None, None))
-            })
-            .collect();
+        let mut handles = Vec::with_capacity(lanes.saturating_sub(1));
+        for lane in 1..lanes {
+            let (set, task) = (&set, &task);
+            let Ok(handle) = start_helper(scope, move || lane_loop(set, lane, task, None, None))
+            else {
+                break;
+            };
+            handles.push(handle);
+        }
+        let started = handles.len();
         let mut all = lane_loop(&set, 0, &task, hooks.report, Some(on_task_start));
+        // The lanes the system refused: their tasks are this thread's, one lane after the other.
+        for lane in 1 + started..lanes {
+            all.extend(lane_loop(
+                &set,
+                lane,
+                &task,
+                hooks.report,
+                Some(on_task_start),
+            ));
+        }
         for handle in handles {
             all.extend(handle.join().expect("start lane must not panic"));
         }
@@ -635,26 +645,20 @@ impl<E: StartEngine> Driver<'_, E> {
         let polish_improvement = states
             .get(best_start)
             .map_or(0.0, |state| state.polish_improvement);
-        #[cfg(test)]
-        let best_angles = states.get(best_start).map_or_else(
-            || self.incumbent.angles.clone(),
-            |state| state.angles.clone(),
-        );
         let best_design = states.get(best_start).and_then(|s| s.design.clone());
         let best_score = states
             .get(best_start)
             .map_or(self.incumbent.score, |state| state.score);
         let mut pool = self.engine.new_pool();
-        for state in states {
+        // Each state is seen on the start whose index it has: the one `best_start` names.
+        for (index, state) in states.into_iter().enumerate() {
             for entry in state.pool.into_entries() {
-                pool.offer_entry(entry);
+                pool.offer_entry(entry.on_start(index));
             }
         }
         MultiOutcome {
             best_design,
             best_score,
-            #[cfg(test)]
-            best_angles,
             pool,
             evaluations,
             polish_evaluations,
@@ -706,3 +710,8 @@ pub(super) fn run_multistart<E: StartEngine>(
         waves.cancelled,
     )
 }
+
+#[cfg(test)]
+mod sampling_tests;
+#[cfg(test)]
+mod wave_tests;

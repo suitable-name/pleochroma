@@ -6,29 +6,24 @@ use crate::{
     render::{DesignScene, wire_effects},
     settings::{RemoteSettings, RemoteTransfer},
 };
-use pleochroma::renderer::{
-    engine::EngineSpec, env_map::EnvironmentMap, tonemap::tonemap_to_rgba_with_threads,
-};
+use pleochroma::renderer::{engine::EngineSpec, env_map::EnvironmentMap};
 use pleochroma_net::{
-    client::{self, Accumulator, ApplyOutcome, ClientError},
+    client::{self, ClientError},
     framing::FramingError,
     messages::{
-        self, Backend, ErrorMsg, MAX_ASSET_LEN, NetError, RenderCapability, RenderRequest,
-        RequestIntent, StreamConfig, StreamEvent, TransferMode,
+        Backend, ErrorMsg, MAX_ASSET_LEN, NetError, RenderCapability, RenderRequest, RequestIntent,
+        StreamConfig, StreamEvent, TransferMode, Welcome,
         envmap_asset::{encode_envmap_asset, envmap_asset_hash, envmap_asset_len},
         error_codes,
     },
     scene::{HdrEnvironment, SceneEnvironment, SceneState},
 };
-use pleochroma_web_core::{
-    display::{DenoiseFrame, Denoiser},
-    scene::{CustomMaterialSpec, GeometrySceneSpec, OwnedScene},
-};
-use std::{
-    fmt,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use pleochroma_web_core::scene::{CustomMaterialSpec, GeometrySceneSpec, OwnedScene};
+use std::{fmt, sync::Arc};
+
+mod receive;
+pub(super) use receive::take_capability_change;
+use receive::{Notices, receive};
 
 #[derive(Clone)]
 pub(crate) struct RemoteConfig {
@@ -45,10 +40,14 @@ pub struct FrameUpdate {
     pub samples: u32,
     pub done: bool,
     pub denoised: bool,
+    /// Whether the samples received so far lost light to failed crystal boundary solves.
+    pub lost_light: bool,
 }
 pub struct RenderOutput {
     pub sum: Vec<glam::Vec3>,
     pub samples: u32,
+    /// Whether those samples lost light to failed crystal boundary solves.
+    pub lost_light: bool,
 }
 
 /// Why a remote session ended without a result.
@@ -236,9 +235,9 @@ impl HdrAsset {
     }
 
     /// Answers a `NEED_ASSET`: uploads the map as an `ASSET` frame (see [`Self::bytes_for`]).
-    pub(super) fn answer(
+    pub(super) fn answer<S: std::io::Write>(
         &self,
-        stream: &mut DeadlineStream<'_>,
+        stream: &mut S,
         requested: [u8; 32],
         sent: &mut bool,
     ) -> Result<(), RunError> {
@@ -301,6 +300,8 @@ pub(super) const JOB_MAX_PIXELS: u64 = 4096 * 4096;
 /// built locally and its wire form.
 pub(super) struct Session<'a> {
     pub stream: DeadlineStream<'a>,
+    /// The endpoint's `WELCOME`, kept so a later `CAPABILITY_CHANGED` is checked against it.
+    pub welcome: Welcome,
     pub capability: RenderCapability,
     pub owned: OwnedScene,
     pub scene: SceneState,
@@ -351,27 +352,52 @@ pub(super) fn open_session<'a>(
     let (stream, welcome) = super::connect(platform, &settings.endpoint_addresses(), cancelled)?;
     let capability = welcome
         .render
+        .clone()
         .ok_or("The authenticated endpoint has no render capacity.")?;
     if purpose != Purpose::Job && pixels > u64::from(capability.max_pixels) {
         return Err("The endpoint's advertised pixel limit is smaller than this image.".into());
     }
-    if !scene.engine.is_ray() && scene.material.zoning.is_some() && !welcome.zoning {
-        return Err(
-            "The endpoint does not advertise exact material zoning support; no scene was uploaded."
-                .into(),
-        );
+    if let Some(refusal) = zoning_refusal(&scene, welcome.zoning) {
+        return Err(refusal.into());
     }
     if asset.is_some() && !capability.hdr {
         return Err("The endpoint does not advertise HDR lighting-map support; no scene was uploaded. Choose a studio lighting preset or render on this device.".into());
     }
+    let zoning = welcome.zoning;
     Ok(Session {
         stream,
+        welcome,
         capability,
         owned,
         scene,
         asset,
-        zoning: welcome.zoning,
+        zoning,
     })
+}
+
+/// The sentence that refuses `scene` when its material has color zones and the endpoint does
+/// not advertise zoning support, for either engine; `None` when the scene may be uploaded.
+fn zoning_refusal(scene: &SceneState, peer_zoning: bool) -> Option<&'static str> {
+    (scene.material.zoning.is_some() && !peer_zoning).then_some(
+        "The endpoint does not advertise exact material zoning support; no scene was uploaded.",
+    )
+}
+
+/// How the endpoint of `capability` streams an interactive render back: the kind of data chosen
+/// in the settings, at their cadence but not faster than the endpoint sends.
+fn stream_config(settings: &RemoteSettings, capability: &RenderCapability) -> StreamConfig {
+    StreamConfig {
+        transfer_mode: if settings.transfer == RemoteTransfer::DisplayOnly {
+            TransferMode::DisplayOnly
+        } else {
+            TransferMode::LiveProgressive
+        },
+        cadence_ms: settings
+            .cadence_ms
+            .max(capability.min_cadence_ms)
+            .clamp(100, 10000),
+        preview: None,
+    }
 }
 
 /// Runs one interactive remote render; the caller owns the connection and scene identity.
@@ -410,6 +436,7 @@ pub fn run(
     let display_only = settings.transfer == RemoteTransfer::DisplayOnly;
     let Session {
         mut stream,
+        mut welcome,
         capability,
         owned,
         scene,
@@ -440,18 +467,7 @@ pub fn run(
         scene,
         first_sample: 0,
         samples,
-        stream: StreamConfig {
-            transfer_mode: if display_only {
-                TransferMode::DisplayOnly
-            } else {
-                TransferMode::LiveProgressive
-            },
-            cadence_ms: settings
-                .cadence_ms
-                .max(capability.min_cadence_ms)
-                .clamp(100, 10000),
-            preview: None,
-        },
+        stream: stream_config(settings, &capability),
         intent,
     };
     let label = format!(
@@ -465,7 +481,8 @@ pub fn run(
         }
     );
     ready(label.clone());
-    let mut accumulator = Accumulator::new(spec.scene.width, spec.scene.height);
+    let mut accumulator =
+        super::final_image::frame_accumulator(spec.scene.width, spec.scene.height)?;
     // A plain worker delivers its frames as contiguous sub-ranges, which the accumulator then
     // insists on; a coordinator's frames each name the request's own first sample.
     if matches!(capability.backend, Backend::Coordinator { .. }) {
@@ -479,6 +496,7 @@ pub fn run(
     ready(waiting_report(&settings.name));
     let outcome = receive(
         &mut stream,
+        &mut welcome,
         &mut accumulator,
         &owned,
         asset.as_ref(),
@@ -507,6 +525,7 @@ pub fn run(
             accumulator.buffer().to_vec()
         },
         samples,
+        lost_light: !accumulator.lost_light().is_none(),
     })
 }
 
@@ -524,7 +543,7 @@ fn computer_name(name: &str) -> &str {
 /// report reading as a remote one; [`crate::viewport::render_view::status_line`] shows the
 /// rest.
 pub(crate) fn waiting_report(name: &str) -> String {
-    format!("Remote · Waiting for {}…", computer_name(name))
+    format!("Remote · Waiting for {}...", computer_name(name))
 }
 
 /// The report while the computer's graphics card builds its shader cache. No counts when
@@ -532,220 +551,19 @@ pub(crate) fn waiting_report(name: &str) -> String {
 pub(crate) fn preparing_report(name: &str, done: u32, total: u32) -> String {
     let name = computer_name(name);
     if total == 0 {
-        format!("Remote · Preparing {name}'s graphics card…")
+        format!("Remote · Preparing {name}'s graphics card...")
     } else {
         format!(
-            "Remote · Preparing {name}'s graphics card… {} of {total}",
+            "Remote · Preparing {name}'s graphics card... {} of {total}",
             done.min(total)
         )
     }
 }
 
-/// The status hooks of one receive loop.
-struct Notices<'a> {
-    /// Replaces the status report.
-    report: &'a dyn Fn(String),
-    /// The report to return to once samples arrive.
-    label: &'a str,
-    /// The computer's name, as the user gave it.
-    name: &'a str,
-}
-
-/// The longest raw payload the phone reads for one event: a full radiance frame at the
-/// pixel budget (12 bytes per pixel) plus header slack.
-pub(super) fn max_payload() -> u32 {
-    u32::try_from(MAX_REMOTE_PIXELS * 12 + 65536).unwrap_or(u32::MAX)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "one remote call takes the endpoint, the scene, its lighting map, the sample plan and the cancel and report hooks, and its loop is one state machine over the endpoint's events: every arm shares the last picture, the sample count and the upload flag, so splitting it would only pass them around"
-)]
-fn receive(
-    stream: &mut DeadlineStream<'_>,
-    accumulator: &mut Accumulator,
-    scene: &OwnedScene,
-    asset: Option<&HdrAsset>,
-    target: u32,
-    display_only: bool,
-    denoise: bool,
-    policy: &ComputePolicy,
-    cancelled: &dyn Fn() -> bool,
-    frame: &dyn Fn(FrameUpdate),
-    notices: &Notices<'_>,
-) -> Result<(), RunError> {
-    let mut last_picture = None;
-    let mut last_samples = 0;
-    let mut uploaded = false;
-    // Whether the status still shows a waiting or preparing sentence.
-    let mut notice = true;
-    loop {
-        stream.deadline = Instant::now() + Duration::from_secs(12);
-        let event: StreamEvent =
-            messages::read_control_message(stream).map_err(|error| net_error(&error))?;
-        if matches!(&event, StreamEvent::Frame(_)) && display_only
-            || matches!(&event, StreamEvent::DisplayFrame(_)) && !display_only
-        {
-            return Err(
-                "Endpoint sent an image transfer mode different from the requested mode.".into(),
-            );
-        }
-        if matches!(
-            event,
-            StreamEvent::Preview(_)
-                | StreamEvent::FinalImage(_)
-                | StreamEvent::BatchItemDone(_)
-                | StreamEvent::BatchItemProgress(_)
-                | StreamEvent::BatchItemFailed(_)
-                | StreamEvent::BatchDone(_)
-        ) {
-            return Err("Endpoint sent an output mode not requested by this session.".into());
-        }
-        // Bound the raw payload before reading/allocating it. The shared accumulator
-        // separately validates sample ranges, decoded dimensions and raw radiance size.
-        let payload = read_payload(stream, &event, max_payload())?;
-        let _permit = policy
-            .acquire(cancelled)
-            .ok_or_else(|| RunError::Interrupted("Remote session cancelled.".into()))?;
-        let applied = accumulator
-            .apply(&event, payload.as_deref())
-            .map_err(|error| error.to_string())?;
-        if notice
-            && (matches!(
-                applied,
-                ApplyOutcome::FrameSummed { .. }
-                    | ApplyOutcome::DisplayFrameReplaced
-                    | ApplyOutcome::Done { .. }
-            ) || matches!(applied, ApplyOutcome::Progress { samples_done } if samples_done > 0))
-        {
-            // The first samples arrived: the normal status returns.
-            (notices.report)(notices.label.to_owned());
-            notice = false;
-        }
-        match applied {
-            ApplyOutcome::FrameSummed { samples_done } => {
-                let rgba = tonemap_to_rgba_with_threads(
-                    accumulator.buffer(),
-                    1.0 / samples_done.max(1) as f32,
-                    1,
-                );
-                last_samples = samples_done;
-                last_picture = Some(rgba.clone());
-                frame(FrameUpdate {
-                    rgba: Some(rgba),
-                    samples: samples_done,
-                    done: false,
-                    denoised: false,
-                });
-            }
-            ApplyOutcome::DisplayFrameReplaced => {
-                let picture = accumulator
-                    .last_display_frame()
-                    .ok_or("Remote display picture is missing.")?;
-                if picture.width != scene.width()
-                    || picture.height != scene.height()
-                    || picture.samples_done > target
-                    || picture.samples_done < last_samples
-                {
-                    return Err("Remote display dimensions or sample count are invalid.".into());
-                }
-                let rgba = pleochroma_net::display::decode_rgba8_cow(
-                    picture.encoding,
-                    picture.width,
-                    picture.height,
-                    &picture.bytes,
-                )
-                .map_err(|error| error.to_string())?;
-                last_samples = picture.samples_done;
-                last_picture = Some(rgba.to_vec());
-                frame(FrameUpdate {
-                    rgba: Some(rgba.into_owned()),
-                    samples: last_samples,
-                    done: false,
-                    denoised: scene.engine().denoises(),
-                });
-            }
-            ApplyOutcome::Progress { samples_done } => {
-                if samples_done > target {
-                    return Err("Remote progress exceeds the requested sample count.".into());
-                }
-                frame(FrameUpdate {
-                    rgba: None,
-                    samples: samples_done,
-                    done: false,
-                    denoised: false,
-                });
-            }
-            ApplyOutcome::Done { cancelled: stopped } => {
-                if stopped || cancelled() {
-                    return Err(RunError::Interrupted("Remote rendering cancelled.".into()));
-                }
-                if last_samples != target || (!display_only && accumulator.samples_done() != target)
-                {
-                    return Err(
-                        "Remote session ended without the complete requested sample count.".into(),
-                    );
-                }
-                if denoise {
-                    let rgba = Denoiser::single_thread().denoised_rgba(&DenoiseFrame {
-                        guide_key: 1,
-                        width: scene.width(),
-                        height: scene.height(),
-                        camera: scene.camera(),
-                        planes: scene.planes(),
-                        tools: scene.tools(),
-                        n_d: scene.material().dispersion.n_d(),
-                        sample_count: accumulator.samples_done(),
-                        sum: accumulator.buffer(),
-                    });
-                    last_picture = Some(rgba);
-                }
-                frame(FrameUpdate {
-                    rgba: last_picture,
-                    samples: target,
-                    done: true,
-                    denoised: scene.engine().denoises()
-                        && (denoise || accumulator.last_display_frame().is_some()),
-                });
-                return Ok(());
-            }
-            ApplyOutcome::WorkerError => {
-                if let StreamEvent::Error(error) = event {
-                    return Err(refusal(&error));
-                }
-            }
-            ApplyOutcome::NeedAsset { content_hash } => {
-                let asset = asset.ok_or(
-                    "Endpoint requested an unadvertised asset; no substituted lighting was sent.",
-                )?;
-                asset.answer(stream, content_hash, &mut uploaded)?;
-            }
-            ApplyOutcome::CapabilityChanged => {
-                if matches!(event, StreamEvent::CapabilityChanged { render: None }) {
-                    return Err("Remote render capacity was withdrawn.".into());
-                }
-            }
-            ApplyOutcome::Preparing { done, total } => {
-                // Liveness: the deadline was renewed at the top of the loop. The accumulator
-                // already dropped other epochs' notices.
-                if last_samples == 0 {
-                    (notices.report)(preparing_report(notices.name, done, total));
-                    notice = true;
-                }
-            }
-            ApplyOutcome::PreviewReplaced
-            | ApplyOutcome::FinalImageReceived
-            | ApplyOutcome::Pong { .. }
-            | ApplyOutcome::StaleDropped => {}
-        }
-    }
-}
-
 /// Reads the raw payload frame `event` announces, bounded by `max` before anything is
 /// allocated; `None` for an event without one.
-pub(super) fn read_payload(
-    stream: &mut DeadlineStream<'_>,
+pub(super) fn read_payload<S: std::io::Read>(
+    stream: &mut S,
     event: &StreamEvent,
     max: u32,
 ) -> Result<Option<Vec<u8>>, RunError> {
@@ -840,4 +658,4 @@ pub(super) fn check_sample_target(engine: EngineSpec, samples: u32) -> Result<()
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

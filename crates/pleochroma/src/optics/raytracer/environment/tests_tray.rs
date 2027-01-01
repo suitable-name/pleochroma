@@ -45,8 +45,11 @@ fn a_zero_tray_is_the_unsuffixed_entry_point() {
                     1.3,
                     &rig,
                     observer,
-                    DEFAULT_HEAD_SHADOW_COSINES,
-                    0.0,
+                    ShadowTray {
+                        shadow: DEFAULT_HEAD_SHADOW_COSINES,
+                        tray: 0.0,
+                        sky_axis: Vec3::Y,
+                    },
                 );
                 assert_eq!(plain.to_bits(), tray.to_bits(), "{preset:?}");
                 let spec = studio_spec_power(preset, lambda);
@@ -62,7 +65,17 @@ fn a_zero_tray_is_the_unsuffixed_entry_point() {
                     dir, preset, 1.3, &rig, observer, spec, shadow,
                 );
                 let d = sample_studio_environment_with_rig_spec_power_shadow_tray(
-                    dir, preset, 1.3, &rig, observer, spec, shadow, 0.0,
+                    dir,
+                    preset,
+                    1.3,
+                    &rig,
+                    observer,
+                    spec,
+                    ShadowTray {
+                        shadow,
+                        tray: 0.0,
+                        sky_axis: Vec3::Y,
+                    },
                 );
                 assert_eq!(c.to_bits(), d.to_bits(), "{preset:?}");
             }
@@ -75,13 +88,16 @@ fn a_zero_tray_is_the_unsuffixed_entry_point() {
 #[test]
 fn the_tray_is_seen_by_every_bounce() {
     let rig = StudioRig::new(0.4, 0.35);
+    let lights = super::StudioLights::new(0.4, 0.35, super::DEFAULT_HEAD_SHADOW_DEG);
     let observer = Vec3::new(0.1, 0.95, 0.3).normalize();
     for preset in LightingPreset::ALL {
         let source = preset.studio(1.2, 0.4, 0.35).with_backdrop(0.5);
         for dir in probe_dirs() {
-            let channels = sample_environment_channels(source, dir, &LAMBDAS, Some(&rig), observer);
+            let channels =
+                sample_environment_channels(source, dir, &LAMBDAS, Some(&lights), observer);
             for (&lambda, &value) in LAMBDAS.iter().zip(&channels) {
-                let single = sample_environment_channel(source, dir, lambda, Some(&rig), observer);
+                let single =
+                    sample_environment_channel(source, dir, lambda, Some(&lights), observer);
                 let direct = sample_studio_environment_with_rig_shadow_tray(
                     dir,
                     lambda,
@@ -89,8 +105,11 @@ fn the_tray_is_seen_by_every_bounce() {
                     1.2,
                     &rig,
                     observer,
-                    DEFAULT_HEAD_SHADOW_COSINES,
-                    0.5,
+                    ShadowTray {
+                        shadow: DEFAULT_HEAD_SHADOW_COSINES,
+                        tray: 0.5,
+                        sky_axis: Vec3::Y,
+                    },
                 );
                 // The batch hoists the Planck normalisation; the scalar call recomputes
                 // it. Optimised exp/powi evaluations can differ in their last bits even
@@ -112,12 +131,13 @@ fn the_tray_is_seen_by_every_bounce() {
         }
         // Straight down the tray is seen where As Lit saw the preset's own ground.
         let down = -Vec3::Y;
-        let with_tray = sample_environment_channels(source, down, &LAMBDAS, Some(&rig), observer);
+        let with_tray =
+            sample_environment_channels(source, down, &LAMBDAS, Some(&lights), observer);
         let as_lit = sample_environment_channels(
             source.with_backdrop(0.0),
             down,
             &LAMBDAS,
-            Some(&rig),
+            Some(&lights),
             observer,
         );
         // Not "brighter": White Tray's own ground (0.8) is brighter than this 0.5 tray, which
@@ -125,7 +145,7 @@ fn the_tray_is_seen_by_every_bounce() {
         // leaves the visibility at 1, so every arm reduces to `tray * exposure * S(550)`, with S
         // the preset's illuminant power (D65 for ASET, whose tray is a neutral D65 one). Only f32
         // rounding remains, so the tolerance is 1e-5 relative (as in
-        // `the_tray_replaces_the_ground_of_every_model`) plus an absolute 1e-9, which holds a UV
+        // `the_tray_replaces_the_ground_of_every_model`) plus an absolute 1e-9, which holds a line
         // lamp, whose line is exactly 0 at 550 nm, to 0 as well. A dropped exposure or tray fails
         // by far.
         let s = if preset == LightingPreset::Aset {
@@ -162,8 +182,11 @@ fn iso_hemisphere_is_one_above_and_the_tray_below() {
             1.0,
             &rig,
             Vec3::ZERO,
-            DEFAULT_HEAD_SHADOW_COSINES,
-            tray,
+            ShadowTray {
+                shadow: DEFAULT_HEAD_SHADOW_COSINES,
+                tray,
+                sky_axis: Vec3::Y,
+            },
         )
     };
     assert!((sample(Vec3::Y) - spd).abs() < 1e-5);
@@ -178,8 +201,11 @@ fn iso_hemisphere_is_one_above_and_the_tray_below() {
         2.0,
         &rig,
         Vec3::ZERO,
-        DEFAULT_HEAD_SHADOW_COSINES,
-        tray,
+        ShadowTray {
+            shadow: DEFAULT_HEAD_SHADOW_COSINES,
+            tray,
+            sky_axis: Vec3::Y,
+        },
     );
     assert!((2.0 * tray).mul_add(-spd, double).abs() < 1e-5);
 }
@@ -203,8 +229,11 @@ fn the_tray_replaces_the_ground_of_every_model() {
             1.0,
             &rig,
             Vec3::ZERO,
-            DEFAULT_HEAD_SHADOW_COSINES,
-            tray,
+            ShadowTray {
+                shadow: DEFAULT_HEAD_SHADOW_COSINES,
+                tray,
+                sky_axis: Vec3::Y,
+            },
         );
         assert!(
             (got - expected).abs() <= expected * 1e-5,
@@ -227,8 +256,11 @@ fn the_head_shadow_darkens_the_tray_of_the_lit_models_only() {
             1.0,
             &rig,
             observer,
-            DEFAULT_HEAD_SHADOW_COSINES,
-            0.5,
+            ShadowTray {
+                shadow: DEFAULT_HEAD_SHADOW_COSINES,
+                tray: 0.5,
+                sky_axis: Vec3::Y,
+            },
         )
     };
     for preset in [
@@ -300,7 +332,7 @@ fn tray_radiance_is_albedo_times_irradiance_and_zero_for_as_lit() {
 }
 
 /// The meter shows white paper at the same radiance under every visible rig and pose, scales
-/// linearly with the compensation, and leaves the UV lamps alone.
+/// linearly with the compensation, and leaves the line lamps alone.
 #[test]
 fn the_meter_shows_white_paper_alike_under_every_rig() {
     for preset in LightingPreset::ALL {
@@ -331,7 +363,7 @@ fn the_meter_shows_white_paper_alike_under_every_rig() {
 }
 
 /// The metering factor is `metered_exposure` at a compensation of 1, bit for bit, it is 1 for the
-/// UV lamps, and dividing a metered exposure by it gives the compensation back, which is how a
+/// line lamps, and dividing a metered exposure by it gives the compensation back, which is how a
 /// frozen scene's exposure is shown on the live control again.
 #[test]
 fn the_metering_factor_is_the_exact_inverse_of_the_meter() {
@@ -367,7 +399,7 @@ fn the_metering_factor_is_the_exact_inverse_of_the_meter() {
 /// A rig whose paper reading is unusable (not finite, or `E / pi` times the paper albedo at most
 /// `1e-4`) is not metered: the factor is exactly 1. Poses with the key below the horizon and a NaN
 /// pose reach that branch for the presets that have no ambient light.
-/// The UV lamps are never metered.
+/// The line lamps are never metered.
 #[test]
 fn an_unusable_reading_is_not_metered() {
     for preset in LightingPreset::ALL {
@@ -378,7 +410,7 @@ fn an_unusable_reading_is_not_metered() {
             (0.0, f32::NAN),
         ] {
             let paper = TRAY_ALBEDO_WHITE * rig_irradiance_over_pi(preset, yaw, pitch);
-            // The UV lamps are never metered (the factor is 1 for every pose).
+            // The line lamps are never metered (the factor is 1 for every pose).
             let uv = matches!(
                 preset,
                 LightingPreset::UvLamp365 | LightingPreset::UvLamp395
@@ -395,6 +427,45 @@ fn an_unusable_reading_is_not_metered() {
             );
         }
     }
+}
+
+/// A key at or just below the horizon (within the 0.05 blend band) shows no sun disc and
+/// delivers no sun radiance. The sun preset equals the dome at the key direction, bit for bit.
+#[test]
+fn a_sun_key_at_or_below_the_horizon_shows_no_disc() {
+    for pitch in [0.0f32, -0.01, -0.02, -0.04] {
+        let rig = StudioRig::new(0.84, pitch);
+        assert!(rig.key_dir.y <= 0.0, "pitch {pitch}");
+        assert_eq!(
+            sun::sun_radiance_factor(rig.key_dir).to_bits(),
+            0.0f32.to_bits(),
+            "pitch {pitch}"
+        );
+        for lambda in LAMBDAS {
+            let radiance = |preset| {
+                sample_studio_environment_with_rig_shadow(
+                    rig.key_dir,
+                    lambda,
+                    preset,
+                    1.0,
+                    &rig,
+                    Vec3::ZERO,
+                    DEFAULT_HEAD_SHADOW_COSINES,
+                )
+            };
+            assert_eq!(
+                radiance(LightingPreset::DaylightSun).to_bits(),
+                radiance(LightingPreset::DaylightDome).to_bits(),
+                "pitch {pitch} at {lambda} nm"
+            );
+        }
+    }
+    // Above the band the disc is at full strength.
+    let high = StudioRig::new(0.84, 0.3);
+    assert_eq!(
+        sun::sun_radiance_factor(high.key_dir).to_bits(),
+        sun::SUN_RADIANCE.to_bits()
+    );
 }
 
 /// Dragging the light by a degree must not make the surround flicker.

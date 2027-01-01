@@ -1,35 +1,37 @@
-//! Tests of the pattern stack and its figures (blueprint 7.6, "Metrics").
+//! Tests of the pattern stack and its figures.
 //!
-//! The stack tests trace a few small grids of the standard round brilliant and the emerald cut;
-//! the guard tests build tiny stacks by hand, so the figures are checked against numbers that
-//! can be counted on one's fingers.
+//! The stack tests trace a few small grids of the standard round brilliant and of the two exact
+//! stones of the ledger tests, the Plate and the Roof, whose light is followed by hand; the
+//! guard tests (`guards`) build tiny stacks by hand, so the figures are checked against numbers
+//! that can be counted on one's fingers.
 
-use std::{
-    f32::consts::FRAC_PI_2,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glam::Vec3;
+use pleochroma_vault::test_designs::TestDesign;
 
 use super::{
-    FinishedStone, evaluate_gem_optical_metrics_finished,
-    pattern::{
-        CellState, MAX_PATTERN_GRID, PatternCell, PatternPose, PatternRequest, PatternStack,
-        REGION_CENTER, REGION_MID, REGION_OFF_STONE, REGION_RIM, evaluate_pattern_stack_finished,
+    FinishedStone, STANDARD_HEAD_DEG,
+    ledger::{
+        AppearanceSink, CellRecord, FACET_PASSES, Head, Leaf, LeafKind, Ledger, LedgerSink,
+        PoseFrame, Sky, facet_entry, path_events,
+        test_stones::{library, plate, roof},
+        trace_anchored_ledger, trace_pose_ledger,
     },
-    pattern_figures::{PatternFigures, dark_pocket_pct, pattern_figures},
+    pattern::{
+        CellState, MAX_PATTERN_GRID, PATTERN_MODEL_VERSION, PatternCell, PatternPose,
+        PatternRequest, PatternStack, REGION_CENTER, REGION_MID, REGION_OFF_STONE, REGION_RIM,
+        evaluate_pattern_stack_finished, path_signature,
+    },
+    pattern_figures::{PatternFigures, pattern_figures},
+    prepared::PreparedEval,
 };
 use crate::{
     geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane, tool::StoneGeometry},
-    optics::{
-        materials::GemMaterial,
-        raytracer::{EnvironmentSource, LightingPreset},
-    },
+    optics::{materials::GemMaterial, raytracer::camera::FACE_UP_PITCH},
 };
 
-/// How far the `Lit` share of the center rays may stand from the fan's brilliance: a start value
-/// until the calibration (the two measure different samples of the face).
-const LIT_BAND_PCT: f32 = 12.0;
+mod guards;
 
 /// How far two figures of a stone and of the same stone turned a quarter may stand apart.
 const TURN_BAND_PCT: f32 = 1.5;
@@ -37,16 +39,6 @@ const TURN_BAND_PCT: f32 = 1.5;
 /// The share of on-stone cells of a symmetry check that may differ from their image by more than
 /// one cell.
 const SYMMETRY_SLACK: f64 = 0.03;
-
-/// A light that is the same from every side, so a quarter turn of the stone changes nothing.
-const fn round_light() -> EnvironmentSource<'static> {
-    LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95)
-}
-
-/// The key-and-ring light the other metric tests run under.
-const fn ring_light() -> EnvironmentSource<'static> {
-    LightingPreset::RingLights.studio(1.0, 0.85, 0.95)
-}
 
 /// A request for the table-up pose only.
 const fn table_up_only(grid: u16) -> PatternRequest {
@@ -58,23 +50,61 @@ const fn table_up_only(grid: u16) -> PatternRequest {
     }
 }
 
-/// The stack of `planes` under `environment`; nothing cancels it.
+/// The stack of `planes`; nothing cancels it.
 fn stack_of(
     planes: &[GpuFacetPlane],
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
     request: &PatternRequest,
     threads: Option<usize>,
 ) -> PatternStack {
     evaluate_pattern_stack_finished(
         FinishedStone::polished(StoneGeometry::planes_only(planes)),
         material,
-        environment,
         request,
         threads,
         &|| false,
     )
     .expect("a stack nothing cancels is complete")
+}
+
+fn prepared<'a>(planes: &'a [GpuFacetPlane], material: &GemMaterial) -> PreparedEval<'a> {
+    PreparedEval::new(StoneGeometry::planes_only(planes), material).expect("the stone has planes")
+}
+
+/// The ledger of the table-up pose on the pattern grid of 40 cells.
+fn table_up_ledger_of(planes: &[GpuFacetPlane], material: &GemMaterial) -> Ledger {
+    trace_pose_ledger(
+        &prepared(planes, material),
+        0.0,
+        FACE_UP_PITCH,
+        40,
+        Some(1),
+        false,
+    )
+    .expect("traced")
+}
+
+/// Quartz with its optic axis along `c_axis`.
+fn quartz(c_axis: Vec3) -> GemMaterial {
+    let mut material = GemMaterial::by_name("Quartz").expect("a built-in material");
+    material.c_axis = c_axis;
+    material
+}
+
+fn sapphire(c_axis: Vec3) -> GemMaterial {
+    let mut material = GemMaterial::sapphire();
+    material.c_axis = c_axis;
+    material
+}
+
+/// An axis 30 degrees from the view of a stone seen table-up.
+fn tilted_axis() -> Vec3 {
+    let (sin, cos) = 30.0_f32.to_radians().sin_cos();
+    Vec3::new(sin, cos, 0.0)
+}
+
+fn entry(surface: usize, passes: bool) -> u16 {
+    facet_entry(surface, passes).expect("a surface an entry can name")
 }
 
 /// The planes turned a quarter about the vertical axis.
@@ -117,7 +147,7 @@ fn state_within_one_cell(
 }
 
 #[test]
-fn the_requests_have_the_poses_the_blueprint_names() {
+fn the_requests_have_the_poses_of_the_grid() {
     assert_eq!(PatternRequest::rock().pose_count(), 13);
     assert_eq!(PatternRequest::screening().pose_count(), 5);
     assert_eq!(PatternRequest::second_grid().pose_count(), 13);
@@ -127,18 +157,21 @@ fn the_requests_have_the_poses_the_blueprint_names() {
 
     let planes = StandardGemCuts::standard_round_brilliant();
     let request = PatternRequest::screening();
-    let stack = stack_of(
-        &planes,
-        &GemMaterial::diamond(),
-        ring_light(),
-        &request,
-        Some(2),
-    );
+    let stack = stack_of(&planes, &GemMaterial::diamond(), &request, Some(2));
     assert_eq!(stack.grid, request.grid);
     assert_eq!(stack.poses.len(), request.pose_count());
     let cells = usize::from(request.grid) * usize::from(request.grid);
     assert_eq!(stack.region.len(), cells);
     assert!(stack.poses.iter().all(|pose| pose.cells.len() == cells));
+}
+
+/// Fails when the version stays, or the module still says that only one of the two rays of
+/// a birefringent stone is followed.
+#[test]
+fn the_pattern_model_is_version_two() {
+    assert_eq!(PATTERN_MODEL_VERSION, 2);
+    let source = include_str!("pattern.rs");
+    assert!(!source.contains(concat!("ordinary ", "mode")));
 }
 
 /// The table-up map of the standard round brilliant is symmetric under the eight turns and
@@ -147,13 +180,7 @@ fn the_requests_have_the_poses_the_blueprint_names() {
 fn the_table_up_map_has_eight_fold_symmetry() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let request = table_up_only(64);
-    let stack = stack_of(
-        &planes,
-        &GemMaterial::diamond(),
-        round_light(),
-        &request,
-        None,
-    );
+    let stack = stack_of(&planes, &GemMaterial::diamond(), &request, None);
     let side = usize::from(stack.grid);
     let pose = &stack.poses[0];
     let on_stone = stack
@@ -188,13 +215,7 @@ fn the_table_up_map_has_eight_fold_symmetry() {
 #[test]
 fn the_regions_partition_the_on_stone_cells() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let stack = stack_of(
-        &planes,
-        &GemMaterial::diamond(),
-        ring_light(),
-        &table_up_only(40),
-        None,
-    );
+    let stack = stack_of(&planes, &GemMaterial::diamond(), &table_up_only(40), None);
     let mut counts = [0_usize; 4];
     for (&region, cell) in stack.region.iter().zip(&stack.poses[0].cells) {
         assert!(region <= REGION_RIM);
@@ -219,7 +240,6 @@ fn the_state_shares_add_up_to_one_hundred() {
     let stack = stack_of(
         &planes,
         &GemMaterial::diamond(),
-        ring_light(),
         &PatternRequest::screening(),
         None,
     );
@@ -239,32 +259,343 @@ fn the_state_shares_add_up_to_one_hundred() {
     }
 }
 
-/// The `Lit` share of table-up on grid 64 stays within a band of the fan's brilliance on five
-/// stones (two cuts, three materials).
+/// Fails when a window has a zone or a class other than `Leak`, when the viewer's own
+/// reflection is not `Observer`, or when the path does not name the surfaces the light met.
+///
+/// The Plate of index 1.54 reflects `R = (0.54 / 2.54)^2 = 0.045` at each face, so
+/// `(1 - R) / (1 + R) = 0.91` of the light leaves through its back. In the Roof the light is
+/// reflected totally at both slopes (45 degrees, critical angle 40.5 degrees) and comes back
+/// up into the eye, where the head is. Its grid reaches 1.01 x 2 along the ridge, so the cells
+/// are 0.101 wide and 20 of the 40 columns lie on the table, which is 2 wide.
 #[test]
-fn the_lit_share_agrees_with_the_brilliance_within_a_band() {
-    let round = StandardGemCuts::standard_round_brilliant();
-    let emerald = StandardGemCuts::emerald_cut();
-    let stones = [
-        (&round, GemMaterial::diamond()),
-        (&round, GemMaterial::sapphire()),
-        (&round, GemMaterial::emerald()),
-        (&emerald, GemMaterial::diamond()),
-        (&emerald, GemMaterial::ruby()),
-    ];
-    for (planes, material) in stones {
-        let stone = FinishedStone::polished(StoneGeometry::planes_only(planes));
-        let brilliance =
-            evaluate_gem_optical_metrics_finished(stone, &material, 0.0, FRAC_PI_2, ring_light())
-                .brilliance_pct;
-        let stack = stack_of(planes, &material, ring_light(), &table_up_only(64), None);
-        let lit = pattern_figures(&stack).face.lit_pct;
-        assert!(
-            (lit - brilliance).abs() <= LIT_BAND_PCT,
-            "{}: lit {lit}, brilliance {brilliance}",
-            material.name
+fn the_plate_is_all_leak_and_the_roof_all_observer() {
+    let slab = plate(1.54);
+    let stack = stack_of(
+        &slab.planes,
+        &slab.material,
+        &PatternRequest::screening(),
+        None,
+    );
+    let through = path_signature(&[entry(0, true), entry(1, false)]);
+    for (number, pose) in stack.poses.iter().enumerate() {
+        let on_stone: Vec<&PatternCell> = pose
+            .cells
+            .iter()
+            .filter(|cell| cell.state != CellState::Miss)
+            .collect();
+        assert_eq!(on_stone.len(), 1600, "pose {number}");
+        for cell in on_stone {
+            assert_eq!(cell.state, CellState::Leak, "pose {number}");
+            assert_eq!(cell.zone, [0.0; 3], "pose {number}");
+            assert!(cell.exit.expect("an exit")[1] < -0.99, "pose {number}");
+            if number == 0 {
+                assert_eq!(cell.path, through);
+            }
+        }
+    }
+
+    let wedge = roof(1.54);
+    let stack = stack_of(&wedge.planes, &wedge.material, &table_up_only(40), None);
+    // A ray left of the ridge meets the slope on the -x side first (surface 1).
+    let left = path_signature(&[
+        entry(0, true),
+        entry(1, false),
+        entry(2, false),
+        entry(0, false),
+    ]);
+    let right = path_signature(&[
+        entry(0, true),
+        entry(2, false),
+        entry(1, false),
+        entry(0, false),
+    ]);
+    assert_ne!(left, right);
+    let mut seen = 0;
+    for (at, cell) in stack.poses[0].cells.iter().enumerate() {
+        if cell.state == CellState::Miss {
+            continue;
+        }
+        seen += 1;
+        assert_eq!(cell.state, CellState::Observer, "cell {at}");
+        assert!(cell.exit.expect("an exit")[1] > 0.999, "cell {at}");
+        assert!(cell.zone[2] > 0.999, "straight up is the overhead zone");
+        assert_eq!(
+            cell.path,
+            if at % 40 < 20 { left } else { right },
+            "cell {at}"
         );
     }
+    assert_eq!(seen, 800);
+    let face = pattern_figures(&stack).face;
+    assert_eq!(face.observer_pct, 100.0);
+    assert_eq!(face.virtual_facets, 2);
+}
+
+/// The state the pose figures give the cell: their class, with both dark causes that are not
+/// the head as `Unlit`.
+fn figure_state(ledger: &Ledger, cell: &CellRecord, i: u16, j: u16) -> CellState {
+    if !cell.on_stone {
+        return CellState::Miss;
+    }
+    let mut sink = AppearanceSink::new(ledger.eye, Sky::standard(), Head::soft(STANDARD_HEAD_DEG));
+    sink.cell(i, j, ledger.leaves_of(cell), &[], &[], cell.unresolved);
+    let counts = sink.finish().counts;
+    if counts.window == 1 {
+        CellState::Leak
+    } else if counts.lit == 1 {
+        CellState::Lit
+    } else if counts.extinct_by_head == 1 {
+        CellState::Observer
+    } else {
+        CellState::Unlit
+    }
+}
+
+/// The cells of `pose` that do not show what the pose `ledger` holds, among those of `region`
+/// on the stone; a cell outside it must be a miss.
+fn differing_cells(pose: &PatternPose, region: &[u8], ledger: &Ledger) -> Vec<usize> {
+    let side = usize::from(ledger.grid);
+    assert_eq!(pose.cells.len(), ledger.cells.len());
+    let mut differing = Vec::new();
+    for (at, (record, cell)) in ledger.cells.iter().zip(&pose.cells).enumerate() {
+        if region[at] == REGION_OFF_STONE {
+            if cell.state != CellState::Miss {
+                differing.push(at);
+            }
+            continue;
+        }
+        let i = u16::try_from(at % side).expect("a column");
+        let j = u16::try_from(at / side).expect("a row");
+        let shown = match cell.state {
+            CellState::Lost => CellState::Unlit,
+            state => state,
+        };
+        let main = ledger.main_leaf(record).filter(|_| record.on_stone);
+        let exit = main.map(|leaf| leaf.dir.to_array());
+        let path = main.and_then(|leaf| path_signature(ledger.path(record, leaf)));
+        if shown != figure_state(ledger, record, i, j) || cell.exit != exit || cell.path != path {
+            differing.push(at);
+        }
+    }
+    differing
+}
+
+/// Fails when a cell of the stack is not the pose's cell: another class, exit or
+/// path, at table-up or with the camera rocked over the same cells.
+#[test]
+fn a_cell_state_agrees_with_the_pose_class() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    for material in [GemMaterial::diamond(), sapphire(tilted_axis())] {
+        let request = PatternRequest::screening();
+        let stack = stack_of(&planes, &material, &request, None);
+        let eval = prepared(&planes, &material);
+        let table_up = table_up_ledger_of(&planes, &material);
+        assert_eq!(
+            differing_cells(&stack.poses[0], &stack.region, &table_up),
+            [] as [usize; 0]
+        );
+        // Pose 1 is the camera rocked 4 degrees toward the azimuth 0, over the same cells.
+        let rocked = trace_anchored_ledger(
+            &eval,
+            PoseFrame::of(0.0, FACE_UP_PITCH),
+            PoseFrame::of(0.0, (90.0_f32 - 4.0).to_radians()),
+            40,
+            eval.outline().grid_reach().expect("the brilliant measures"),
+            Some(1),
+            false,
+        )
+        .expect("traced");
+        assert_eq!(
+            differing_cells(&stack.poses[1], &stack.region, &rocked),
+            [] as [usize; 0]
+        );
+
+        // The comparison sees one changed cell.
+        let mut changed = stack.poses[0].clone();
+        let at = 20 * 40 + 20;
+        changed.cells[at].state = if changed.cells[at].state == CellState::Leak {
+            CellState::Lit
+        } else {
+            CellState::Leak
+        };
+        assert_eq!(differing_cells(&changed, &stack.region, &table_up), [at]);
+    }
+}
+
+/// Whether the cell holds a leaf of the ray `ray` that left through the back.
+fn leaves_the_back(leaves: &[Leaf], ray: u8) -> bool {
+    leaves
+        .iter()
+        .any(|leaf| leaf.kind == LeafKind::Refracted && leaf.down_facing && leaf.ray == ray)
+}
+
+/// Fails when a birefringent stone is followed on one ray, loses light, or does not move
+/// with its optic axis.
+#[test]
+fn a_birefringent_stone_is_traced_with_all_its_rays() {
+    let mut stones = vec![StandardGemCuts::standard_round_brilliant()];
+    stones.extend(library(TestDesign::ForFun));
+    for planes in &stones {
+        for axis in [tilted_axis(), Vec3::Y] {
+            let ledger = table_up_ledger_of(planes, &sapphire(axis));
+            let (mut second, mut apart) = (0, 0);
+            for cell in ledger.cells.iter().filter(|cell| cell.on_stone) {
+                let leaves = ledger.leaves_of(cell);
+                let total: f64 = leaves
+                    .iter()
+                    .map(|leaf| f64::from(leaf.weight))
+                    .sum::<f64>()
+                    + f64::from(cell.unresolved);
+                assert!((total - 1.0).abs() < 1e-3, "a cell budget of {total}");
+                second += usize::from(leaves.iter().any(|leaf| leaf.ray == 1));
+                for first in leaves.iter().filter(|leaf| leaf.ray == 0) {
+                    for other in leaves.iter().filter(|leaf| leaf.ray == 1) {
+                        let (a, b) = (ledger.path(cell, first), ledger.path(cell, other));
+                        if !path_events(a).eq(path_events(b)) {
+                            assert_ne!(path_signature(a), path_signature(b));
+                            apart += 1;
+                        }
+                    }
+                }
+            }
+            assert!(second > 0, "no cell holds a second ray for {axis}");
+            assert!(apart > 0, "no two rays part for {axis}");
+        }
+        let request = table_up_only(40);
+        assert_ne!(
+            stack_of(planes, &sapphire(Vec3::Y), &request, None),
+            stack_of(planes, &sapphire(tilted_axis()), &request, None),
+        );
+    }
+
+    // A known split: through the Plate with a tilted axis both rays leave through the back.
+    let slab = plate(1.54);
+    let split = table_up_ledger_of(&slab.planes, &quartz(tilted_axis()));
+    let mut cells = 0;
+    for cell in split.cells.iter().filter(|cell| cell.on_stone) {
+        let leaves = split.leaves_of(cell);
+        assert!(leaves_the_back(leaves, 0) && leaves_the_back(leaves, 1));
+        cells += 1;
+    }
+    assert_eq!(cells, 1600);
+    // With the axis along the view the light stays coherent: one ray.
+    let coherent = table_up_ledger_of(&slab.planes, &quartz(Vec3::Y));
+    assert!(coherent.leaves.iter().all(|leaf| leaf.ray == 0));
+}
+
+/// A leaf of one cell along `dir` with the path `start .. start + len` of its facet entries.
+fn hand_leaf(dir: Vec3, weight: f32, kind: LeafKind, start: u16, len: u16) -> Leaf {
+    Leaf {
+        dir,
+        weight,
+        exit_cos: 1.0,
+        len: 1.0,
+        exit_facet: 0,
+        reflections: 0,
+        kind,
+        down_facing: false,
+        ray: 0,
+        guest: false,
+        unsplit: false,
+        path_start: start,
+        path_len: len,
+    }
+}
+
+/// Fails when an unfollowed cell reads as a return of nothing, a cell without a light path
+/// through the stone gets an exit or a signature, or a tie takes the later leaf.
+#[test]
+fn coherent_split_and_unresolved_cells_are_distinct() {
+    let facets = [
+        entry(0, true),
+        entry(2, false),
+        entry(0, false),
+        entry(0, true),
+        entry(1, false),
+        entry(0, false),
+    ];
+    let cell = |leaves: &[Leaf], unresolved: f32| {
+        PatternCell::of_leaves(
+            leaves,
+            &facets,
+            unresolved,
+            Vec3::Y,
+            Head::soft(STANDARD_HEAD_DEG),
+        )
+    };
+    // 30 degrees above the horizon (green) and 60 degrees (red), both far outside the head.
+    let low = Vec3::new(0.75_f32.sqrt(), 0.5, 0.0);
+    let high = Vec3::new(0.5, 0.75_f32.sqrt(), 0.0);
+    let (first, second) = (path_signature(&facets[..3]), path_signature(&facets[3..]));
+    assert_ne!(first, second);
+
+    let coherent = cell(&[hand_leaf(low, 0.9, LeafKind::Refracted, 0, 3)], 0.1);
+    assert_eq!(coherent.state, CellState::Lit);
+    assert_eq!(coherent.exit, Some(low.to_array()));
+    assert_eq!(coherent.path, first);
+    assert!(coherent.zone[1] > 0.999, "{:?}", coherent.zone);
+
+    let low_first = [
+        hand_leaf(low, 0.4, LeafKind::Refracted, 0, 3),
+        hand_leaf(high, 0.4, LeafKind::Refracted, 3, 3),
+    ];
+    let tied = cell(&low_first, 0.2);
+    assert_eq!((tied.exit, tied.path), (Some(low.to_array()), first));
+    let tied = cell(&[low_first[1], low_first[0]], 0.2);
+    assert_eq!((tied.exit, tied.path), (Some(high.to_array()), second));
+    assert!(tied.zone[0] > 0.999, "{:?}", tied.zone);
+
+    // Trapped light: nothing but the glare, into the head, and the rest not followed.
+    let glare = |weight: f32| hand_leaf(Vec3::Y, weight, LeafKind::Glare, 0, 1);
+    let trapped = cell(&[glare(0.2)], 0.8);
+    assert_eq!(trapped.state, CellState::Lost);
+    assert_eq!((trapped.exit, trapped.path), (None, None));
+    assert_eq!(trapped.zone, [0.0; 3]);
+
+    // A weak path that did leave: still unresolved, and the path is named.
+    let down = |weight: f32| hand_leaf(Vec3::NEG_Y, weight, LeafKind::Refracted, 0, 3);
+    let weak = cell(&[down(0.1)], 0.9);
+    assert_eq!(weak.state, CellState::Lost);
+    assert_eq!((weak.exit, weak.path), (Some([0.0, -1.0, 0.0]), first));
+
+    // All the light followed, and none of it comes from the sky: a return of zero.
+    let dark = cell(&[down(0.9)], 0.1);
+    assert_eq!(dark.state, CellState::Unlit);
+    assert_eq!((dark.exit, dark.path), (Some([0.0, -1.0, 0.0]), first));
+
+    // The head takes the glare: the class is kept without an exit.
+    let mirrored = cell(&[glare(0.9)], 0.1);
+    assert_eq!(mirrored.state, CellState::Observer);
+    assert_eq!((mirrored.exit, mirrored.path), (None, None));
+
+    let pathless = cell(&[hand_leaf(low, 0.9, LeafKind::Refracted, 0, 0)], 0.1);
+    assert_eq!((pathless.exit, pathless.path), (Some(low.to_array()), None));
+
+    let broken = cell(&[hand_leaf(low, f32::NAN, LeafKind::Refracted, 0, 3)], 0.1);
+    assert_eq!(broken.state, CellState::Lost);
+    assert_eq!((broken.exit, broken.path), (None, None));
+}
+
+/// Fails when the signature reads only the two end surfaces and the number of reflections,
+/// or does not read whether the light passed a surface.
+#[test]
+fn a_path_signature_names_every_surface_and_event() {
+    let path = [
+        entry(0, true),
+        entry(2, false),
+        entry(1, false),
+        entry(0, false),
+    ];
+    let other_middle = [path[0], entry(3, false), path[2], path[3]];
+    let passing = [path[0], entry(2, true), path[2], path[3]];
+    // The last entry takes its event from the side the light arrives on, not from its flag.
+    let flagged = [path[0], path[1], path[2], path[3] | FACET_PASSES];
+    let signature = path_signature(&path);
+    assert!(signature.is_some());
+    assert_ne!(signature, path_signature(&other_middle));
+    assert_ne!(signature, path_signature(&passing));
+    assert_eq!(signature, path_signature(&flagged));
+    assert_eq!(path_signature(&[]), None);
 }
 
 /// A stone turned a quarter about its axis gives the same figures, within a small band.
@@ -275,7 +606,7 @@ fn a_quarter_turn_of_the_stone_leaves_the_figures_alone() {
     let material = GemMaterial::diamond();
     let request = PatternRequest::screening();
     let figures = |planes: &[GpuFacetPlane]| -> PatternFigures {
-        pattern_figures(&stack_of(planes, &material, round_light(), &request, None))
+        pattern_figures(&stack_of(planes, &material, &request, None))
     };
     let (before, after) = (figures(planes.as_slice()), figures(turned.as_slice()));
     for (name, one, other) in [
@@ -304,8 +635,7 @@ fn the_stack_does_not_depend_on_the_run_or_the_thread_count() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::sapphire();
     let request = PatternRequest::screening();
-    let run =
-        |threads: Option<usize>| stack_of(&planes, &material, ring_light(), &request, threads);
+    let run = |threads: Option<usize>| stack_of(&planes, &material, &request, threads);
     let once = run(Some(1));
     assert_eq!(once, run(Some(1)));
     assert_eq!(once, run(Some(8)));
@@ -319,21 +649,20 @@ fn a_cancel_returns_none() {
     let material = GemMaterial::diamond();
     let stone = FinishedStone::polished(StoneGeometry::planes_only(&planes));
     let request = PatternRequest::screening();
-    let at_once =
-        evaluate_pattern_stack_finished(stone, &material, ring_light(), &request, Some(2), &|| {
-            true
-        });
+    let at_once = evaluate_pattern_stack_finished(stone, &material, &request, Some(2), &|| true);
     assert!(at_once.is_none());
 
+    // One question before the first pose, then one for each of its 40 rows: the hundredth
+    // falls in the third pose.
     let asked = AtomicUsize::new(0);
-    let later =
-        evaluate_pattern_stack_finished(stone, &material, ring_light(), &request, Some(1), &|| {
-            asked.fetch_add(1, Ordering::SeqCst) >= 30
-        });
+    let later = evaluate_pattern_stack_finished(stone, &material, &request, Some(1), &|| {
+        asked.fetch_add(1, Ordering::SeqCst) >= 100
+    });
     assert!(later.is_none());
-    assert!(
-        asked.load(Ordering::SeqCst) >= 31,
-        "the hook ran before it stopped the stack"
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        101,
+        "the hook is not asked again once it has stopped the stack"
     );
 }
 
@@ -341,7 +670,7 @@ fn a_cancel_returns_none() {
 #[test]
 fn a_stone_without_planes_gives_misses() {
     let request = PatternRequest::screening();
-    let stack = stack_of(&[], &GemMaterial::diamond(), ring_light(), &request, None);
+    let stack = stack_of(&[], &GemMaterial::diamond(), &request, None);
     assert_eq!(stack.poses.len(), request.pose_count());
     assert!(
         stack
@@ -367,178 +696,15 @@ fn the_grid_side_is_clamped() {
     assert_eq!(table_up_only(MAX_PATTERN_GRID).side(), MAX_PATTERN_GRID);
     assert_eq!(table_up_only(u16::MAX).side(), MAX_PATTERN_GRID);
 
-    let huge = stack_of(
-        &[],
-        &GemMaterial::diamond(),
-        ring_light(),
-        &table_up_only(u16::MAX),
-        None,
-    );
+    let huge = stack_of(&[], &GemMaterial::diamond(), &table_up_only(u16::MAX), None);
     assert_eq!(huge.grid, MAX_PATTERN_GRID);
     let cells = usize::from(MAX_PATTERN_GRID) * usize::from(MAX_PATTERN_GRID);
     assert_eq!(huge.region.len(), cells);
     assert!(huge.poses.iter().all(|pose| pose.cells.len() == cells));
 
     let planes = StandardGemCuts::standard_round_brilliant();
-    let zero = stack_of(
-        &planes,
-        &GemMaterial::diamond(),
-        ring_light(),
-        &table_up_only(0),
-        None,
-    );
+    let zero = stack_of(&planes, &GemMaterial::diamond(), &table_up_only(0), None);
     assert_eq!(zero.grid, 1);
     assert_eq!(zero.region.len(), 1);
     assert_eq!(zero.poses[0].cells.len(), 1);
-}
-
-/// An anisotropic stone's pattern is its ordinary-mode classification: it does not depend on the
-/// optic axis, which only the extraordinary mode reads.
-#[test]
-fn an_anisotropic_stones_pattern_is_the_ordinary_mode_alone() {
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let along_y = GemMaterial::sapphire();
-    let mut along_x = along_y.clone();
-    along_x.c_axis = Vec3::X;
-    let request = PatternRequest::screening();
-    let first = stack_of(&planes, &along_y, ring_light(), &request, Some(2));
-    let second = stack_of(&planes, &along_x, ring_light(), &request, Some(2));
-    assert_eq!(first, second);
-}
-
-// The guards below use stacks built by hand.
-
-/// A cell with the given state, path and (for a lit cell) a straight-up exit.
-fn hand_cell(state: CellState, path: u32) -> PatternCell {
-    let upward = matches!(
-        state,
-        CellState::Lit | CellState::Observer | CellState::Unlit
-    );
-    PatternCell {
-        state,
-        zone: if upward { [0.0, 0.0, 1.0] } else { [0.0; 3] },
-        exit: if upward { [0.0, 1.0, 0.0] } else { [0.0; 3] },
-        path,
-    }
-}
-
-/// A 4 x 4 stack, every cell center, one pose per state map (`state(row, col)` and the path).
-fn hand_stack(poses: &[&dyn Fn(usize, usize) -> (CellState, u32)]) -> PatternStack {
-    PatternStack {
-        grid: 4,
-        region: vec![REGION_CENTER; 16],
-        poses: poses
-            .iter()
-            .map(|pose| PatternPose {
-                cells: (0..16)
-                    .map(|index| {
-                        let (state, path) = pose(index / 4, index % 4);
-                        hand_cell(state, path)
-                    })
-                    .collect(),
-            })
-            .collect(),
-    }
-}
-
-#[test]
-fn a_leak_cell_is_neither_a_flash_nor_an_edge() {
-    let lit = |_: usize, _: usize| (CellState::Lit, 1);
-    let leak = |_: usize, _: usize| (CellState::Leak, 2);
-    let unlit = |_: usize, _: usize| (CellState::Unlit, 2);
-    let checker_leak = |row: usize, col: usize| {
-        if (row + col).is_multiple_of(2) {
-            (CellState::Lit, 1)
-        } else {
-            (CellState::Leak, 2)
-        }
-    };
-    let checker_unlit = |row: usize, col: usize| {
-        if (row + col).is_multiple_of(2) {
-            (CellState::Lit, 1)
-        } else {
-            (CellState::Unlit, 2)
-        }
-    };
-
-    let into_leak = pattern_figures(&hand_stack(&[&lit, &leak])).face;
-    assert_eq!(into_leak.flip_pct, 0.0);
-    assert_eq!(into_leak.edge_pct, 0.0);
-
-    let into_unlit = pattern_figures(&hand_stack(&[&lit, &unlit])).face;
-    assert_eq!(into_unlit.flip_pct, 100.0);
-
-    let leak_checker = pattern_figures(&hand_stack(&[&lit, &checker_leak])).face;
-    assert_eq!(leak_checker.edge_pct, 0.0);
-    assert_eq!(leak_checker.flip_pct, 0.0);
-
-    // Table-up all lit has no edge, the checker of lit and unlit has an edge on every pair.
-    let unlit_checker = pattern_figures(&hand_stack(&[&lit, &checker_unlit])).face;
-    assert_eq!(unlit_checker.edge_pct, 50.0);
-    assert_eq!(unlit_checker.flip_pct, 50.0);
-}
-
-#[test]
-fn the_static_share_counts_cells_that_never_change() {
-    let lit = |_: usize, _: usize| (CellState::Lit, 1);
-    let half_dark = |_: usize, col: usize| {
-        if col < 2 {
-            (CellState::Lit, 1)
-        } else {
-            (CellState::Unlit, 1)
-        }
-    };
-    assert_eq!(
-        pattern_figures(&hand_stack(&[&lit, &lit])).face.static_pct,
-        100.0
-    );
-    let mixed = pattern_figures(&hand_stack(&[&lit, &half_dark])).face;
-    assert_eq!(mixed.static_pct, 50.0);
-    assert_eq!(mixed.flip_pct, 50.0);
-}
-
-#[test]
-fn virtual_facets_are_the_connected_same_path_groups() {
-    let two_paths = |_: usize, col: usize| (CellState::Lit, if col < 2 { 7 } else { 9 });
-    let figures = pattern_figures(&hand_stack(&[&two_paths])).face;
-    assert_eq!(figures.virtual_facets, 2);
-    // Two groups of eight cells over a face of sixteen: each is half of the face.
-    assert_eq!(figures.grain_pct, 50.0);
-    assert_eq!(figures.direction_spread_deg, 0.0);
-    assert_eq!(figures.lit_pct, 100.0);
-    assert_eq!(figures.overhead_contrast, 0.0);
-}
-
-/// An unknown region code makes the stack inconsistent: all-zero figures, no pocket. A request
-/// for a pocket in at least 0 poses counts as 1, so an all-lit stack has none.
-#[test]
-fn an_unknown_region_code_and_a_zero_pose_count_are_guarded() {
-    let lit = |_: usize, _: usize| (CellState::Lit, 1);
-    let mut stack = hand_stack(&[&lit, &lit]);
-    assert_eq!(dark_pocket_pct(&stack, 0), 0.0);
-    stack.region[3] = REGION_RIM + 1;
-    assert_eq!(pattern_figures(&stack), PatternFigures::default());
-    assert_eq!(dark_pocket_pct(&stack, 1), 0.0);
-}
-
-#[test]
-fn a_dark_pocket_is_the_largest_group_dark_in_enough_poses() {
-    let pocket = |row: usize, col: usize| {
-        if row < 2 && col < 2 {
-            (CellState::Unlit, 1)
-        } else {
-            (CellState::Lit, 1)
-        }
-    };
-    let window = |row: usize, col: usize| {
-        if row < 2 && col < 2 {
-            (CellState::Leak, 1)
-        } else {
-            (CellState::Lit, 1)
-        }
-    };
-    let stack = hand_stack(&[&pocket, &pocket]);
-    assert_eq!(dark_pocket_pct(&stack, 2), 25.0);
-    assert_eq!(dark_pocket_pct(&stack, 3), 0.0);
-    assert_eq!(dark_pocket_pct(&hand_stack(&[&window, &window]), 2), 0.0);
 }

@@ -11,7 +11,7 @@ use pleochroma_cut_core::{Design, meet_preservation::PreservationPolicy};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Settings passed unchanged into the ordinary environment move/projection path.
@@ -63,6 +63,7 @@ impl ProjectionProbeConfig {
             self.only_tiers.as_ref(),
             self.preservation_policy,
             &self.angle_bounds,
+            self.max_step_deg,
         )
         .map_err(|error| error.to_string())
     }
@@ -71,7 +72,8 @@ impl ProjectionProbeConfig {
 /// One measured attempt, followed by independent original-gate verification.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ProjectionAttemptReport {
-    /// Host wall time of the projection call, excluding verification.
+    /// Host wall time through the production projection result and backend error check.
+    /// Device work needed to return the result has completed at this boundary.
     pub wall_ms: f64,
     /// Whether the production projection returned a candidate.
     pub accepted: bool,
@@ -148,6 +150,10 @@ pub struct ProjectionProbeReport {
     pub move_space_setup_ms: f64,
     /// Episode CUDA-network preparation time; device initialization happens in the caller.
     pub cuda_prepare_ms: f64,
+    /// Probe wall time with the observer paused, including setup and report bookkeeping.
+    pub active_wall_ms: f64,
+    /// Host time spent inside the phase observer, including any durable diagnostic writes.
+    pub observer_wall_ms: f64,
     /// Counters before this design's CUDA network was attached.
     pub geometry_before: Option<GeometryDiagnostics>,
     /// Counters after every fixed action and repeat.
@@ -194,9 +200,11 @@ impl ProjectionProbeEvent {
     }
 }
 
-fn actions_for(space: &MoveSpace, tiers: usize, max_step: f64) -> Vec<ContinuousTierAction> {
+fn actions_for(space: &MoveSpace, design: &Design, max_step: f64) -> Vec<ContinuousTierAction> {
     let mut actions = Vec::new();
-    for &tier in space.free().iter().take(4) {
+    let tiers = design.tiers.len();
+    let movable = space.policy_tiers(design);
+    for &tier in movable.iter().take(4) {
         for sign in [1.0, -1.0] {
             let mut deltas = vec![0.0; tiers];
             deltas[tier] = sign * max_step;
@@ -205,7 +213,7 @@ fn actions_for(space: &MoveSpace, tiers: usize, max_step: f64) -> Vec<Continuous
     }
     for magnitude in [max_step.min(0.1), max_step] {
         let mut deltas = vec![0.0; tiers];
-        for (position, &tier) in space.free().iter().enumerate() {
+        for (position, &tier) in movable.iter().enumerate() {
             deltas[tier] = if position % 2 == 0 {
                 magnitude
             } else {
@@ -226,24 +234,19 @@ pub fn projection_probe_actions(
     config: &ProjectionProbeConfig,
 ) -> Result<Vec<ContinuousTierAction>, String> {
     let space = config.measure(design)?;
-    Ok(actions_for(&space, design.tiers.len(), config.max_step_deg))
+    Ok(actions_for(&space, design, config.max_step_deg))
 }
 
 fn refusal(error: &ProjectionRefusal) -> (String, String) {
     let (kind, detail) = match error {
         ProjectionRefusal::Gate(error) => (error.kind(), diagnostic_reason(error)),
         ProjectionRefusal::GpuFailure(error) => ("gpu_failure", error.clone()),
-        ProjectionRefusal::CachedGate(error) => error
-            .strip_prefix("meet-preserving gate (")
-            .and_then(|text| text.split_once("): "))
-            .map_or(("cached_gate", error.clone()), |(kind, detail)| {
-                (kind, detail.to_owned())
-            }),
         ProjectionRefusal::AcceleratedMiss(reason) => (reason.label(), error.to_string()),
         ProjectionRefusal::OutsideRequestedBounds => {
             ("outside_requested_bounds", error.to_string())
         }
         ProjectionRefusal::ExceedsStep => ("exceeds_step", error.to_string()),
+        ProjectionRefusal::NoMovableTiers => ("no_movable_tiers", error.to_string()),
     };
     let detail = detail
         .split_once(" Affected surfaces:")
@@ -263,10 +266,6 @@ fn verify_candidate(
     let verification = space
         .baseline()
         .validate(candidate, config.preservation_policy);
-    report.original_gate_accepts = Some(verification.is_ok());
-    report.original_gate_refusal_kind =
-        verification.as_ref().err().map(|error| error.kind().into());
-    report.original_gate_refusal = verification.as_ref().err().map(diagnostic_reason);
     let finite = candidate.tiers.iter().all(|tier| {
         tier.angle_deg.is_finite()
             && match &tier.constraint {
@@ -281,17 +280,31 @@ fn verify_candidate(
                 && tier.angle_deg <= high + 1e-9
         })
     });
-    let step_ok = space.free().iter().all(|&tier| {
+    let step_ok = space.geometric_free().iter().all(|&tier| {
         candidate.tiers.get(tier).is_some_and(|returned| {
-            let delta = returned.angle_deg - design.tiers[tier].angle_deg;
-            delta.is_finite() && delta.abs() <= config.max_step_deg + 1e-9
+            let old = design.tiers[tier].angle_deg;
+            let coordinate = space.coordinate(design, tier);
+            let delta = returned.angle_deg - old;
+            delta.is_finite()
+                && if coordinate.mobile {
+                    delta.abs() <= config.max_step_deg + 1e-9
+                        && (coordinate.physical.0..=coordinate.physical.1)
+                            .contains(&returned.angle_deg)
+                } else {
+                    returned.angle_deg.to_bits() == old.to_bits()
+                }
         })
     });
+    let passed = verification.is_ok() && finite && bounds_ok && step_ok;
+    report.verification_wall_ms = started.elapsed().as_secs_f64() * 1e3;
+    report.original_gate_accepts = Some(verification.is_ok());
+    report.original_gate_refusal_kind =
+        verification.as_ref().err().map(|error| error.kind().into());
+    report.original_gate_refusal = verification.as_ref().err().map(diagnostic_reason);
     report.finite_authored_parameters = Some(finite);
     report.requested_bounds_accepts = Some(bounds_ok);
     report.step_limit_accepts = Some(step_ok);
-    report.validation_passed = Some(verification.is_ok() && finite && bounds_ok && step_ok);
-    report.verification_wall_ms = started.elapsed().as_secs_f64() * 1e3;
+    report.validation_passed = Some(passed);
 }
 
 fn attempt(
@@ -308,12 +321,19 @@ fn attempt(
     let result = if proposed == design {
         Ok(design.clone())
     } else {
-        moves::project(space, design, proposed, config.max_step_deg)
+        moves::project(
+            space,
+            design,
+            proposed,
+            config.max_step_deg,
+            moves::MoveContract::Current,
+        )
     };
-    let wall_ms = started.elapsed().as_secs_f64() * 1e3;
+    // The projected result already includes required device readbacks and the CPU gate.
     if let Some(geometry) = geometry {
         geometry.check()?;
     }
+    let wall_ms = started.elapsed().as_secs_f64() * 1e3;
     let mut report = ProjectionAttemptReport {
         wall_ms,
         accepted: result.is_ok(),
@@ -396,33 +416,34 @@ struct ProbeContext<'a> {
 }
 
 impl ProbeContext<'_> {
-    fn observed_attempt(
+    fn observed_attempt<E>(
         &self,
         proposed: &Design,
         selected: bool,
         mut event: ProjectionProbeEvent,
-        observer: &mut impl FnMut(&ProjectionProbeEvent),
-    ) -> Result<(ProjectionAttemptReport, Option<Design>), String> {
-        observer(&event);
+        observer: &mut impl FnMut(&ProjectionProbeEvent) -> Result<(), E>,
+    ) -> Result<(ProjectionAttemptReport, Option<Design>), ProjectionProbeError<E>> {
+        observer(&event).map_err(ProjectionProbeError::Observer)?;
         let result = attempt(
             if selected { self.selected } else { self.cpu },
             self.design,
             proposed,
             self.config,
             if selected { self.geometry } else { None },
-        )?;
+        )
+        .map_err(ProjectionProbeError::Probe)?;
         event.state = "completed";
         event.attempt = Some(result.0.clone());
-        observer(&event);
+        observer(&event).map_err(ProjectionProbeError::Observer)?;
         Ok(result)
     }
 
-    fn action(
+    fn action<E>(
         &self,
         index: usize,
         action: ContinuousTierAction,
-        observer: &mut impl FnMut(&ProjectionProbeEvent),
-    ) -> Result<ProjectionActionReport, String> {
+        observer: &mut impl FnMut(&ProjectionProbeEvent) -> Result<(), E>,
+    ) -> Result<ProjectionActionReport, ProjectionProbeError<E>> {
         let mut report = ProjectionActionReport {
             action,
             proposal_error: None,
@@ -433,22 +454,20 @@ impl ProbeContext<'_> {
             repeat_matches_first: Vec::new(),
         };
         let mut event = ProjectionProbeEvent::started(index, &report.action, "proposal", None);
-        observer(&event);
+        observer(&event).map_err(ProjectionProbeError::Observer)?;
         let proposal = moves::propose(
             self.cpu,
             self.design,
             &report.action,
             self.config.max_step_deg,
+            moves::MoveContract::Current,
         );
         event.state = "completed";
         event.proposal_error = proposal.as_ref().err().map(|error| format!("{error:?}"));
-        observer(&event);
-        let proposed = match proposal {
-            Ok(proposed) => proposed,
-            Err(_) => {
-                report.proposal_error = event.proposal_error;
-                return Ok(report);
-            }
+        observer(&event).map_err(ProjectionProbeError::Observer)?;
+        let Ok(proposed) = proposal else {
+            report.proposal_error = event.proposal_error;
+            return Ok(report);
         };
         let event = ProjectionProbeEvent::started(index, &report.action, "cpu_reference", None);
         let (reference_report, reference) =
@@ -523,16 +542,52 @@ pub fn run_projection_probe_with_events(
     geometry: Option<Arc<GpuGeometry>>,
     mut on_event: impl FnMut(&ProjectionProbeEvent),
 ) -> Result<ProjectionProbeReport, String> {
-    let started = Instant::now();
-    let cpu = config.measure(design)?;
+    match try_run_projection_probe_with_events(design, actions, config, geometry, |event| {
+        on_event(event);
+        Ok::<(), std::convert::Infallible>(())
+    }) {
+        Ok(report) => Ok(report),
+        Err(ProjectionProbeError::Probe(error)) => Err(error),
+        Err(ProjectionProbeError::Observer(error)) => match error {},
+    }
+}
+
+/// Failure of a projection probe or its required phase observer.
+#[derive(Debug)]
+pub enum ProjectionProbeError<E> {
+    /// Invalid setup or a fatal device error.
+    Probe(String),
+    /// The observer rejected a phase event before further work could start.
+    Observer(E),
+}
+
+/// Paired projection diagnostics with a fallible phase observer.
+///
+/// An observer can durably publish each boundary. An error stops the probe immediately,
+/// including when a phase-start event fails before the timed operation starts.
+///
+/// # Errors
+/// Returns a probe execution error or the first phase observer error.
+pub fn try_run_projection_probe_with_events<E>(
+    design: &Design,
+    actions: &[ContinuousTierAction],
+    config: &ProjectionProbeConfig,
+    geometry: Option<Arc<GpuGeometry>>,
+    mut on_event: impl FnMut(&ProjectionProbeEvent) -> Result<(), E>,
+) -> Result<ProjectionProbeReport, ProjectionProbeError<E>> {
+    let mut active_since = Instant::now();
+    let started = active_since;
+    let cpu = config
+        .measure(design)
+        .map_err(ProjectionProbeError::Probe)?;
     let move_space_setup_ms = started.elapsed().as_secs_f64() * 1e3;
     let geometry_before = geometry.as_ref().map(|owner| owner.diagnostics());
     let started = Instant::now();
     let mut selected = cpu.clone();
     if let Some(owner) = &geometry {
-        owner.check()?;
+        owner.check().map_err(ProjectionProbeError::Probe)?;
         selected.set_gpu_geometry(Arc::clone(owner));
-        owner.check()?;
+        owner.check().map_err(ProjectionProbeError::Probe)?;
     }
     let cuda_prepare_ms = if geometry.is_some() {
         started.elapsed().as_secs_f64() * 1e3
@@ -540,7 +595,7 @@ pub fn run_projection_probe_with_events(
         0.0
     };
     let requests = if actions.is_empty() {
-        actions_for(&cpu, design.tiers.len(), config.max_step_deg)
+        actions_for(&cpu, design, config.max_step_deg)
     } else {
         actions.to_vec()
     };
@@ -551,23 +606,34 @@ pub fn run_projection_probe_with_events(
         selected: &selected,
         geometry: geometry.as_ref(),
     };
+    let mut active = Duration::ZERO;
+    let mut observer = Duration::ZERO;
     let reports = requests
         .into_iter()
         .enumerate()
-        .map(|(index, action)| context.action(index, action, &mut on_event))
+        .map(|(index, action)| {
+            context.action(index, action, &mut |event| {
+                let callback_started = Instant::now();
+                active += callback_started.duration_since(active_since);
+                let result = on_event(event);
+                active_since = Instant::now();
+                observer += active_since.duration_since(callback_started);
+                result
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
+    let geometry_after = geometry.as_ref().map(|owner| owner.diagnostics());
+    active += active_since.elapsed();
     Ok(ProjectionProbeReport {
         config: config.clone(),
         tier_count: design.tiers.len(),
-        candidate_route: if geometry.is_some() {
-            "cuda_geometry"
-        } else {
-            "cpu_reference"
-        },
+        candidate_route: geometry.map_or("cpu_reference", |_| "cuda_geometry"),
         move_space_setup_ms,
         cuda_prepare_ms,
+        active_wall_ms: active.as_secs_f64() * 1e3,
+        observer_wall_ms: observer.as_secs_f64() * 1e3,
         geometry_before,
-        geometry_after: geometry.as_ref().map(|owner| owner.diagnostics()),
+        geometry_after,
         actions: reports,
     })
 }

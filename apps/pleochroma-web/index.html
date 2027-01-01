@@ -47,6 +47,21 @@
     -->
     <canvas id="canvas"></canvas>
     <!--
+      The licenses of the fonts the app carries ask that their texts travel with the fonts: Trunk
+      copies the license texts and the page that lists them to `dist/` (the SIL Open Font License
+      is referenced by path, not copied into this crate), and Help > Licenses opens the page in a
+      new tab.
+    -->
+    <link data-trunk rel="copy-file" href="../../crates/pleochroma-text/fonts/OFL.txt" />
+    <link data-trunk rel="copy-file" href="ui/fonts/DejaVu-LICENSE.txt" />
+    <link data-trunk rel="copy-file" href="licenses.html" />
+    <!--
+      The manual's glossary; fetched by Help > Glossary, not copied into this crate. Trunk
+      copies it to `dist/appendix-a-glossary.md` beside the page, and the page fetches it by
+      that relative name, so a site under a sub-path works.
+    -->
+    <link data-trunk rel="copy-file" href="../pleochroma-cut/docs/manual/appendix-a-glossary.md" />
+    <!--
       Profiles. `data-cargo-profile-dev="pleochroma-web-compute"`: the page uses the SAME
       optimised dev profile as the Worker below (no debug info), not plain `dev`. The Solid
       and Diagram views rasterise on the main thread and the solver runs there for small

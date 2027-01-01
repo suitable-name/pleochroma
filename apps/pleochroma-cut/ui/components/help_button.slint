@@ -1,5 +1,6 @@
 import { Theme } from "../theme.slint";
 import { HelpModel } from "../models/help.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // The small round "?" button a panel carries. A click opens the manual at `topic`, a
 // topic id from `HelpTopics` (`models/help.slint`):
@@ -13,29 +14,19 @@ export component HelpButton inherits Rectangle {
     // What the tooltip says; name the panel when it helps ("Open the manual page on the tier form").
     in property <string> hint: "Open the manual for this part of the program";
     in property <length> diameter: 20px;
+    // A screen with a keyboard cycle of its own (Cutting Mode) rests on this button: the same ring.
+    in property <bool> kbd_ring: false;
 
     width: root.diameter;
     height: root.diameter;
     border-radius: root.diameter / 2;
-    background: help_touch.has-hover ? Theme.surface-control-hover : Theme.surface-control;
-    border-width: help_focus.has-focus ? 2px : 1px;
-    border-color: help_focus.has-focus ? Theme.accent-cyan : Theme.border-control;
+    background: press.has_hover ? Theme.surface-control-hover : Theme.surface-control;
+    border-width: press.held || root.kbd_ring ? 2px : 1px;
+    border-color: press.held || root.kbd_ring ? Theme.accent-cyan-hover : Theme.border-control;
 
     accessible-role: AccessibleRole.button;
     accessible-label: "Help: " + root.hint;
     accessible-action-default => { HelpModel.open_topic(root.topic); }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    help_focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                HelpModel.open_topic(root.topic);
-                return accept;
-            }
-            return reject;
-        }
-    }
 
     Image {
         source: @image-url("../icons/help.svg");
@@ -47,18 +38,20 @@ export component HelpButton inherits Rectangle {
         image-fit: contain;
     }
 
-    help_touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { HelpModel.open_topic(root.topic); }
+    press := KitPress {
+        hint: root.hint;
+        pressed => { HelpModel.open_topic(root.topic); }
     }
 }
 
 // A text button for the help window's toolbar and the glossary dialog's footer. `primary`
-// fills it with the accent colour; an inactive button is dimmed and ignores clicks.
+// fills it with the accent color; an inactive button is dimmed and ignores clicks.
 export component HelpToolButton inherits Rectangle {
     in property <string> label;
     // One plain sentence: what the button does. Shown as the tooltip and read after the label.
     in property <string> hint;
+    // Why the button is off; shown instead of the hint.
+    in property <string> reason;
     in property <bool> active: true;
     in property <bool> primary: false;
     callback clicked();
@@ -68,31 +61,18 @@ export component HelpToolButton inherits Rectangle {
     border-radius: Theme.radius-sm;
     opacity: root.active ? 1.0 : 0.45;
     background: root.primary
-        ? (tool_touch.has-hover && root.active ? Theme.accent-cyan-hover : Theme.accent-cyan)
-        : (tool_touch.has-hover && root.active ? Theme.surface-control-hover : Theme.surface-control);
-    border-width: tool_focus.has-focus ? 2px : 1px;
-    border-color: tool_focus.has-focus ? Theme.border-accent : (root.primary ? Theme.accent-cyan : Theme.border-control);
+        ? (press.has_hover ? Theme.accent-cyan-hover : Theme.accent-cyan)
+        : (press.has_hover ? Theme.surface-control-hover : Theme.surface-control);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.primary ? Theme.accent-cyan : Theme.border-control);
 
     accessible-role: AccessibleRole.button;
     accessible-label: root.label;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-enabled: root.active;
     accessible-action-default => {
         if root.active {
             root.clicked();
-        }
-    }
-
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-
-    tool_focus := FocusScope {
-        enabled: root.active;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -105,9 +85,10 @@ export component HelpToolButton inherits Rectangle {
         vertical-alignment: center;
     }
 
-    tool_touch := TouchArea {
+    press := KitPress {
         enabled: root.active;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }

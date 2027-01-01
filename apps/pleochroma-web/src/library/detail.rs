@@ -11,14 +11,16 @@ use crate::{
         solve::auto_solve,
     },
     io::{
-        download::{MIME_DESIGN, download_bytes},
+        download::MIME_DESIGN,
         load::{self, Opened},
     },
+    platform::{self, out},
     storage::library,
 };
+use pleochroma_cut_core::Design;
 use pleochroma_editor::{files::InputFileKind, guide::viewing_events as events};
 use pleochroma_web_core::{
-    design_meta::iso8601_utc_from_epoch_ms,
+    design_meta::{iso8601_utc_from_epoch_ms, uuid_v4_from_bytes},
     library_record::LibraryEntry,
     library_view::{
         DetailFields, apply_detail_edit, detail_fields, detail_info, export_psdd, open_candidate,
@@ -111,7 +113,7 @@ pub(super) fn apply_detail(ctx: &Ctx) {
     let id = trial.design_id.clone();
     set_busy(ctx, Some("Saving changes..."));
     let ctx = ctx.clone();
-    wasm_bindgen_futures::spawn_local(async move {
+    platform::spawn_local(async move {
         let written = library::update_entry(&id, move |entry| {
             // Checked above on a copy; the same fields give the same result here.
             let _ = apply_detail_edit(entry, &fields);
@@ -119,6 +121,7 @@ pub(super) fn apply_detail(ctx: &Ctx) {
         .await;
         match written {
             Ok(Some(updated)) => {
+                super::generation::committed();
                 let title = updated.item.title.clone();
                 with_state(|state| {
                     if let Some(slot) = state
@@ -147,23 +150,38 @@ pub(super) fn apply_detail(ctx: &Ctx) {
     });
 }
 
-/// Installs the stored design `name` (read from the library entry `design_id`) as the open
-/// design, after the unsaved-changes guard, and closes the library.
-fn open_stored(ctx: &Ctx, name: String, bytes: Vec<u8>, design_id: String) {
-    let c = ctx.clone();
-    crate::editor::unsaved::confirm_discard(ctx, move || {
-        install(&c, &name, &bytes, &design_id);
-    });
+/// Judges a loaded design before it replaces the open one; `Err` is the refusal to show.
+pub type Accept = Box<dyn FnOnce(&Design) -> Result<(), String>>;
+
+/// What follows once a design is installed.
+pub type After = Box<dyn FnOnce(&Ctx)>;
+
+/// What the caller of [`open_stored`] adds to the open.
+#[derive(Default)]
+pub struct OpenHooks {
+    /// Asked with the loaded design before it replaces the open one: an error is shown and
+    /// nothing is replaced.
+    pub accept: Option<Accept>,
+    /// Runs once the design is installed.
+    pub after: Option<After>,
 }
 
-/// [`open_stored`]'s second half, once nothing unsaved is at stake.
-fn install(ctx: &Ctx, name: &str, bytes: &[u8], design_id: &str) {
+/// Installs the stored design `name` (read from the library entry whose url is `entry_url`)
+/// as the open design and closes the library. `hooks` may refuse the loaded design and run
+/// once it has been installed (the Rough Planner's Open in Editor does both). The caller has
+/// already passed the unsaved-changes guard.
+pub fn open_stored(ctx: &Ctx, name: &str, bytes: &[u8], entry_url: &str, hooks: OpenHooks) {
+    install(ctx, name, bytes, entry_url, hooks);
+}
+
+/// [`open_stored`]'s body.
+fn install(ctx: &Ctx, name: &str, bytes: &[u8], entry_url: &str, hooks: OpenHooks) {
     let loaded: Result<Opened, String> = {
-        let mut app = ctx.state.borrow_mut();
+        let app = ctx.state.borrow();
         match InputFileKind::classify(name, bytes) {
             Some(InputFileKind::Design) => std::str::from_utf8(bytes)
                 .map_err(|_| format!("\"{name}\" is not a text (UTF-8) design file."))
-                .and_then(|text| load::load_design_file(&mut app, name, text)),
+                .and_then(|text| load::load_design_file(&app, name, text)),
             Some(InputFileKind::Asc) => load::load_asc(name, bytes),
             Some(kind @ (InputFileKind::Gem | InputFileKind::Gcs)) => {
                 load::load_converted(name, kind, bytes)
@@ -172,9 +190,10 @@ fn install(ctx: &Ctx, name: &str, bytes: &[u8], design_id: &str) {
         }
     };
     let Opened {
-        mut design,
+        design,
         notes,
         needs_attention,
+        saved_file: _,
     } = match loaded {
         Ok(opened) => opened,
         Err(message) => {
@@ -182,20 +201,33 @@ fn install(ctx: &Ctx, name: &str, bytes: &[u8], design_id: &str) {
             return;
         }
     };
-    // The design keeps its library identity: a later Save to Library updates this entry
-    // instead of adding a second one.
-    if design.metadata.id.is_empty() {
-        design_id.clone_into(&mut design.metadata.id);
+    if let Some(accept) = hooks.accept
+        && let Err(message) = accept(&design.session.design)
+    {
+        notify(ctx, MessageKind::Error, &message);
+        return;
     }
+    // The design keeps its library identity: a valid id from the file is kept as written,
+    // and otherwise the entry's url gives the entry's own deterministic UUID.
+    let design = design.with_design_uuid(Some(entry_url), || {
+        uuid_v4_from_bytes(platform::random_bytes())
+    });
     ctx.state.borrow_mut().replace_design(design);
+    // The Rough Planner hides when a design is opened from the library.
+    crate::planner::hide(ctx);
+    crate::editor::sweep::design_changed(ctx);
     if let Some(ui) = ctx.ui.upgrade() {
         ui.global::<LibraryModel>().set_open(false);
         push_all(&ui, &ctx.state.borrow());
     }
+    // The open design now has this library entry; the Paths view remembers it.
+    crate::editor::paths::library_entry_present(ctx);
     auto_solve(ctx);
     schedule_save(ctx);
     // A tutorial step may wait for a design to be loaded. The event re-checks the step itself.
     crate::editor::guide::raise(ctx, events::DESIGN_REPLACED);
+    crate::render::design_lighting::design_opened(ctx);
+    crate::editor::raw_text::design_moved(ctx);
     let text = if notes.is_empty() {
         format!("Opened {name} from the library.")
     } else {
@@ -207,6 +239,9 @@ fn install(ctx: &Ctx, name: &str, bytes: &[u8], design_id: &str) {
         MessageKind::Success
     };
     notify(ctx, kind, &text);
+    if let Some(after) = hooks.after {
+        after(ctx);
+    }
 }
 
 /// Open Design: reads the selected entry's design file and opens it.
@@ -216,17 +251,22 @@ pub(super) fn open_selected(ctx: &Ctx) {
     };
     set_busy(ctx, Some("Opening the design..."));
     let ctx = ctx.clone();
-    wasm_bindgen_futures::spawn_local(async move {
+    platform::spawn_local(async move {
         let record = library::get_design(&id).await;
         set_busy(&ctx, None);
         match record {
             Ok(Some(record)) => match open_candidate(&record.files) {
-                Some(file) => open_stored(
-                    &ctx,
-                    file.name.clone(),
-                    file.content.clone(),
-                    record.entry.design_id.clone(),
-                ),
+                Some(file) => {
+                    let c = ctx.clone();
+                    let (name, bytes, entry_url) = (
+                        file.name.clone(),
+                        file.content.clone(),
+                        record.entry.item.url.clone(),
+                    );
+                    crate::editor::unsaved::confirm_discard(&ctx, move || {
+                        open_stored(&c, &name, &bytes, &entry_url, OpenHooks::default());
+                    });
+                }
                 None => notify(
                     &ctx,
                     MessageKind::Error,
@@ -249,7 +289,7 @@ pub(super) fn export_selected(ctx: &Ctx) {
         return;
     };
     let ctx = ctx.clone();
-    wasm_bindgen_futures::spawn_local(async move {
+    platform::spawn_local(async move {
         let record = match library::get_design(&id).await {
             Ok(Some(record)) => record,
             Ok(None) => {
@@ -265,15 +305,20 @@ pub(super) fn export_selected(ctx: &Ctx) {
                 return;
             }
         };
-        let now = iso8601_utc_from_epoch_ms(js_sys::Date::now());
+        let now = iso8601_utc_from_epoch_ms(platform::epoch_ms());
         match export_psdd(&record.entry, &record.files, &now) {
             Ok(exported) => {
-                match download_bytes(&exported.file_name, MIME_DESIGN, exported.text.as_bytes()) {
-                    Ok(()) => notify(
-                        &ctx,
-                        MessageKind::Success,
-                        &format!("Downloaded {}.", exported.file_name),
-                    ),
+                match out::download(&exported.file_name, MIME_DESIGN, exported.text.as_bytes()) {
+                    Ok(()) => {
+                        // The download lacks what the loader set aside: say what it was.
+                        let kind = if exported.notes.is_empty() {
+                            MessageKind::Success
+                        } else {
+                            MessageKind::Warning
+                        };
+                        let text = format!("Downloaded {}.{}", exported.file_name, exported.notes);
+                        notify(&ctx, kind, &text);
+                    }
                     Err(message) => notify(&ctx, MessageKind::Error, &message),
                 }
             }
@@ -302,15 +347,28 @@ pub(super) fn delete_selected(ctx: &Ctx) {
             let id = entry.design_id.clone();
             let title = entry.item.title;
             set_busy(&ctx, Some("Deleting..."));
-            wasm_bindgen_futures::spawn_local(async move {
+            platform::spawn_local(async move {
                 match library::delete_design(&id).await {
                     Ok(()) => {
+                        super::generation::committed();
                         forget_thumb(&id);
                         with_state(|state| {
                             if state.selected.as_deref() == Some(id.as_str()) {
                                 state.selected = None;
                             }
                         });
+                        if ctx
+                            .state
+                            .try_borrow()
+                            .ok()
+                            .and_then(|app| {
+                                app.design.as_ref().map(|design| design.metadata.id.clone())
+                            })
+                            .as_deref()
+                            == Some(id.as_str())
+                        {
+                            crate::editor::paths::library_entry_gone(&ctx);
+                        }
                         notify(
                             &ctx,
                             MessageKind::Success,

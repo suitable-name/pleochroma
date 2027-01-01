@@ -11,12 +11,13 @@ use crate::bridge::export_thread::scene_state_for_job_with;
 use crate::{
     bridge::{
         export_thread::{
-            ComputeTarget, ExportParams, RemoteSelection, SceneSnapshot, scene_state_for_job,
+            ComputeTarget, ExportParams, RemoteSelection, SceneSnapshot, TrayOptions,
+            facet_finishes_for, scene_state_for_job,
         },
         remote::hdr_asset,
     },
     gui::tilt::video_export::{
-        metrics::{MetricCurves, MetricSelection},
+        metrics::{Metric, MetricCurves, MetricSelection},
         run::VideoExportRequest,
     },
     settings::{ExportTransfer, LocalComputeTarget, WorkerSettings},
@@ -25,23 +26,22 @@ use crate::{
 use pleochroma::renderer::adaptive::{NoiseMetric, TARGET_NOISE_PRESETS};
 use pleochroma::{
     color::ColorSpace,
-    geometry::{facet_finishes_with_frosted, girdle_facet_finishes},
     render_setup::StonePose,
     renderer::{
         accel::{PathCacheSettings, RenderAccel},
-        accel_beam::BeamSettings,
         adaptive::AdaptiveSettings,
         env_map::EnvironmentMap,
     },
 };
-use pleochroma_net::{
-    SceneState,
-    messages::{content_hash, hash_hex},
-};
+use pleochroma_net::{SceneState, messages::hash_hex};
 use pleochroma_render_jobs::{
     ComputeChoice, FailureKind, JobColorSpace, JobKind, LocalEngines, RenderJobFile, StillJob,
     TiltVideoJob, TransferChoice,
-    job::{DesignInfo, HdrSource, JobCompute, MetricCurvesData, OverlaySelection, new_job_token},
+    job::{
+        DesignInfo, HdrSource, JobCompute, MetricCurvesData, OverlaySelection,
+        TILT_CURVES_FIGURE_MODEL, new_job_token,
+    },
+    paths::path_text,
 };
 use std::{
     path::{Path, PathBuf},
@@ -84,21 +84,6 @@ pub fn path_cache_detail(path_cache: Option<&PathCacheSettings>) -> String {
     path_cache.map_or_else(String::new, |_| " \u{b7} path cache".to_string())
 }
 
-/// The words a job's detail line adds when beam tracing is on, with the leading separator:
-/// ` · beams`. Empty when it is off, so the line of an ordinary job is what it was.
-#[cfg(feature = "beam")]
-#[must_use]
-pub fn beam_detail(beam: Option<&BeamSettings>) -> String {
-    beam.map_or_else(String::new, |_| super::rows::BEAM_DETAIL.to_string())
-}
-
-/// Without the `beam` feature no job of this build asks for beams, so its detail line names none.
-#[cfg(not(feature = "beam"))]
-#[must_use]
-pub const fn beam_detail(_beam: Option<&BeamSettings>) -> String {
-    String::new()
-}
-
 /// The words a job's detail line adds when the stone is posed, with the leading separator:
 /// ` \u{b7} Stone Pose: tilt 90\u{b0}, turn 30\u{b0}, spin 0\u{b0}`. Empty for the stone as
 /// designed, so the line of an ordinary job is what it was.
@@ -113,7 +98,7 @@ pub fn stone_pose_detail(pose: StonePose) -> String {
     )
 }
 
-/// The job colour space for `cs`.
+/// The job color space for `cs`.
 ///
 /// # Errors
 ///
@@ -128,7 +113,7 @@ pub fn job_color_space(cs: ColorSpace) -> Result<JobColorSpace, String> {
     }
 }
 
-/// The renderer's colour space for a job colour space.
+/// The renderer's color space for a job color space.
 pub const fn color_space_of(cs: JobColorSpace) -> ColorSpace {
     match cs {
         JobColorSpace::Srgb => ColorSpace::Srgb,
@@ -209,7 +194,7 @@ pub fn hdr_source(snapshot: &SceneSnapshot) -> Result<Option<HdrSource>, String>
             .to_string()
     })?;
     Ok(Some(HdrSource {
-        path: asset.path().to_string_lossy().into_owned(),
+        path: path_text(asset.path())?,
         sha256_hex: hash_hex(asset.content_hash()),
     }))
 }
@@ -231,8 +216,9 @@ pub fn scene_from_snapshot_with(
 }
 
 /// The snapshot a job's scene describes, built field by field so it matches what
-/// `SceneSnapshot::capture_finished` made it from. The scene holds no color zones; a whole job
-/// goes through [`snapshot_from_job`], which puts them back.
+/// `SceneSnapshot::capture_finished` made it from. The scene holds neither color zones nor
+/// diagnostics; a whole job goes through [`snapshot_from_job`], which puts them back. The
+/// lighting is the stored one, also one that this build does not offer for a new picture.
 ///
 /// `env_map` is the decoded HDR map (see [`load_hdr`]) when the scene is lit by one.
 pub fn snapshot_from_scene(
@@ -241,22 +227,17 @@ pub fn snapshot_from_scene(
 ) -> SceneSnapshot {
     let active_planes = scene.planes.clone();
     // Resolved once for the job's scene, as `capture_finished` does for a live one.
-    let stone_closed = SceneSnapshot::stone_closed_for(
+    let tray = TrayOptions::of(
         scene.stone_shadow,
         scene.tray_reflection,
         &active_planes,
         &scene.tools,
     );
-    // The same derivation `capture_finished` uses: a frosted girdle is the classification of
-    // the planes, the design's frosted planes are marked on top, and an empty list means every
-    // facet is polished. A job without frosted planes takes the first two branches.
-    let facet_finishes = if !scene.frosted_planes.is_empty() {
-        facet_finishes_with_frosted(&active_planes, scene.girdle_frosted, &scene.frosted_planes)
-    } else if scene.girdle_frosted {
-        girdle_facet_finishes(&active_planes)
-    } else {
-        Vec::new()
-    };
+    let facet_finishes = facet_finishes_for(
+        &active_planes,
+        &scene.frosted_planes,
+        scene.girdle_frosted,
+    );
     SceneSnapshot {
         engine: scene.engine,
         optical_diagnostics: None,
@@ -271,8 +252,7 @@ pub fn snapshot_from_scene(
         light_yaw: scene.light_yaw,
         light_pitch: scene.light_pitch,
         material: scene.material.clone(),
-        // A stored UV lamp falls back to the default rig in a build without `physical-color`.
-        lighting_preset: crate::gui::optics::offered_lighting::offered(scene.lighting_preset),
+        lighting_preset: scene.lighting_preset,
         max_bounces: scene.max_bounces,
         exposure: scene.exposure,
         backdrop: scene.backdrop,
@@ -281,9 +261,7 @@ pub fn snapshot_from_scene(
         tools: scene.tools.clone(),
         fluorescence: Arc::new(scene.fluorescence.clone()),
         head_shadow_deg: scene.head_shadow_deg,
-        stone_shadow: scene.stone_shadow,
-        tray_reflection: scene.tray_reflection,
-        stone_closed,
+        tray,
         facet_finishes,
         env_map,
         // The map's yaw and follow switch as stored with the job (the default for a studio job).
@@ -294,9 +272,10 @@ pub fn snapshot_from_scene(
 }
 
 /// The snapshot a whole job describes: [`snapshot_from_scene`] of its scene, with the color
-/// zones the job file holds ([`RenderJobFile::zoning`]) put back on the material, where the
-/// scene itself cannot carry them. Zones already on the scene's material (set in memory after
-/// the file was read, as the command line does for a color pattern) win over the file's.
+/// zones and the diagnostics the job file holds. The zones ([`RenderJobFile::zoning`]) go back
+/// on the material, where the scene itself cannot carry them. The scene's material never holds zones of its own (a job
+/// that does is refused by `validate`), so the command line moves the zones it sets in memory
+/// into the job's own field, like every other writer.
 ///
 /// This is the one place a job becomes a renderable scene, for the queue, the command line and
 /// every script made from the queue alike.
@@ -305,9 +284,8 @@ pub fn snapshot_from_job(
     env_map: Option<Arc<EnvironmentMap>>,
 ) -> SceneSnapshot {
     let mut snapshot = snapshot_from_scene(&job.scene, env_map);
-    if snapshot.material.zoning.is_none() {
-        snapshot.material.zoning.clone_from(&job.zoning);
-    }
+    snapshot.material.zoning.clone_from(&job.zoning);
+    snapshot.optical_diagnostics = job.optical_diagnostics.map(diagnostic_presentation);
     snapshot
 }
 
@@ -327,43 +305,9 @@ pub fn load_hdr(
     let (Some(source), Some(path)) = (&job.hdr, job.hdr_path(base_dir)) else {
         return Ok(None);
     };
-    let shown = path.display();
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err((
-                FailureKind::Input,
-                format!("The HDR map {shown} is missing."),
-            ));
-        }
-        Err(e) => {
-            return Err((
-                FailureKind::Input,
-                format!("The HDR map {shown} could not be read: {e}"),
-            ));
-        }
-    };
-    let changed = || {
-        (
-            FailureKind::Input,
-            format!("The HDR map {shown} changed since the job was added."),
-        )
-    };
-    if hash_hex(&content_hash(&bytes)) != source.sha256_hex {
-        return Err(changed());
-    }
-    drop(bytes);
-    let (map, asset) = hdr_asset::load_hdr_file(&path).map_err(|e| {
-        (
-            FailureKind::Input,
-            format!("The HDR map {shown} could not be loaded: {e}"),
-        )
-    })?;
-    // The file could have been replaced between the check above and the load.
-    if hash_hex(asset.content_hash()) != source.sha256_hex {
-        return Err(changed());
-    }
-    Ok(Some(map))
+    hdr_asset::load_verified_hdr_file(&path, Some(&source.sha256_hex))
+        .map(|(map, _)| Some(map))
+        .map_err(|error| (FailureKind::Input, error))
 }
 
 /// Everything `build_still_job` freezes for one picture.
@@ -373,7 +317,7 @@ pub struct StillJobInputs<'a> {
     pub scene: &'a SceneSnapshot,
     /// Size, samples per pixel and bounce cap.
     pub params: ExportParams,
-    /// The colour space of the PNG.
+    /// The color space of the PNG.
     pub color_space: ColorSpace,
     /// The compute choices (the remote endpoint is read when the job runs).
     pub remote: &'a RemoteSelection,
@@ -390,20 +334,18 @@ pub struct StillJobInputs<'a> {
     /// The export dialog's "Path Cache" choice (`persist` = "Keep for Re-Renders"); `None`
     /// freezes the ordinary job.
     pub path_cache: Option<PathCacheSettings>,
-    /// The export dialog's "Beam Tracing (Faceted Stones)" choice; `None` freezes the ordinary
-    /// job.
-    pub beam: Option<BeamSettings>,
 }
 
 /// Freezes one still picture as a job.
 ///
 /// # Errors
 ///
-/// An HDR map with no file, a colour space a job cannot hold, or a value the job rules
+/// An HDR map with no file, a color space a job cannot hold, or a value the job rules
 /// refuse.
 pub fn build_still_job(inputs: &StillJobInputs<'_>, now: i64) -> Result<RenderJobFile, String> {
     let color_space = job_color_space(inputs.color_space)?;
     let hdr = hdr_source(inputs.scene)?;
+    let output = path_text(inputs.output)?;
     let mut scene = scene_from_snapshot(inputs.scene, inputs.params.width, inputs.params.height);
     scene.max_bounces = inputs.params.max_bounces;
     scene.engine = inputs.params.engine;
@@ -421,7 +363,7 @@ pub fn build_still_job(inputs: &StillJobInputs<'_>, now: i64) -> Result<RenderJo
         scene_backdrop_model: pleochroma_render_jobs::job::BACKDROP_MODEL_TRAY,
         hdr,
         compute: job_compute_for_engine(inputs.remote, inputs.params.engine),
-        output: inputs.output.to_string_lossy().into_owned(),
+        output,
         kind: JobKind::Still(StillJob {
             samples_per_pixel: inputs.params.samples_per_pixel,
             color_space,
@@ -429,16 +371,33 @@ pub fn build_still_job(inputs: &StillJobInputs<'_>, now: i64) -> Result<RenderJo
             accel: RenderAccel {
                 adaptive: inputs.adaptive,
                 path_cache: inputs.path_cache,
-                beam: inputs.beam,
             },
         }),
     };
     // The stone's color zones leave the scene's material (the wire form cannot hold them) for
     // the job's own field, which makes the job format 5.
     job.move_scene_zoning_to_file();
+    freeze_scene_for_file(&mut job)?;
     job.format = pleochroma_render_jobs::job::format_for(&job);
     job.validate().map_err(|e| e.to_string())?;
     Ok(job)
+}
+
+/// What a job's scene needs so that the file holds it: the inclusions the material carries go
+/// to the effects record that already holds them, the Ray options of a Path-Traced job take
+/// their one canonical value, and a Stone Shadow or Tray Reflection the lighting cannot apply
+/// is left out. The choice itself stays with whoever made it (the Render tab, a stored view).
+/// Every writer of a job calls this before it stamps the format.
+///
+/// # Errors
+///
+/// A sentence when the material's inclusions are not carried by the effects.
+pub(super) fn freeze_scene_for_file(job: &mut RenderJobFile) -> Result<(), String> {
+    job.move_material_inclusions_to_effects()
+        .map_err(|error| error.to_string())?;
+    job.normalise_engine();
+    job.normalise_tray_scope();
+    Ok(())
 }
 
 /// Freezes one tilt video as a job. The output is the frame folder, which is not created.
@@ -451,7 +410,7 @@ pub fn build_still_job(inputs: &StillJobInputs<'_>, now: i64) -> Result<RenderJo
 ///
 /// # Errors
 ///
-/// An HDR map with no file, a colour space a job cannot hold, or a value the job rules
+/// An HDR map with no file, a color space a job cannot hold, or a value the job rules
 /// refuse.
 pub fn build_video_job(
     request: &VideoExportRequest,
@@ -465,31 +424,51 @@ pub fn build_video_job(
     let scene = scene_from_snapshot(&request.scene, request.width, request.height);
     let total_frames = u32::try_from(request.total_frames)
         .map_err(|_| "The tilt video has too many frames.".to_string())?;
-    let overlay = OverlaySelection {
-        brilliance: request.selection.brilliance,
-        windowing: request.selection.windowing,
-        extinction: request.selection.extinction,
-        tilt_brilliance: request.selection.tilt_brilliance,
-        angle: request.selection.angle,
-    };
+    let overlay =
+        OverlaySelection::from_flags(Metric::ALL.map(|metric| request.selection.contains(metric)));
     let freeze = |curves: &MetricCurves| MetricCurvesData {
         brilliance: curves.brilliance.clone(),
         windowing: curves.windowing.clone(),
         extinction: curves.extinction.clone(),
     };
-    // One set per axis, the first in `curves` and the rest in `more_curves`.
-    let mut all_curves: Vec<MetricCurvesData> = if request.selection.count() > 0 {
+    // One set per axis.
+    let all_curves: Vec<MetricCurvesData> = if request.selection.count() > 0 {
         request.curves.iter().map(freeze).collect()
     } else {
         Vec::new()
     };
-    let curves = (!all_curves.is_empty()).then(|| all_curves.remove(0));
-    let mut axes = request
-        .axes
-        .iter()
-        .map(|&axis| u32::try_from(axis).unwrap_or(0));
-    let axis_index = axes.next().unwrap_or(0);
-    let more_axes: Vec<u32> = axes.collect();
+    // Sets, and their absence, are stamped with the model the jobs are drawn with.
+    let curves_model = TILT_CURVES_FIGURE_MODEL;
+    let mut axes = request.axes.iter().map(|&axis| {
+        u32::try_from(axis).map_err(|_| format!("The tilt axis {axis} does not exist."))
+    });
+    let axis_index = axes.next().unwrap_or(Ok(0))?;
+    let more_axes = axes.collect::<Result<Vec<u32>, String>>()?;
+    let output = path_text(&request.out_dir)?;
+    let mut video = TiltVideoJob {
+        axis_index,
+        more_axes,
+        start_deg: request.start_deg,
+        end_deg: request.end_deg,
+        step_deg: request.step_deg,
+        total_frames,
+        fps: request.fps,
+        samples_per_pixel: request.samples_per_pixel,
+        color_space,
+        overlay,
+        curves: None,
+        more_curves: Vec::new(),
+        curves_model,
+        keep_frames: request.keep_frames,
+        video_name,
+        accel: RenderAccel {
+            adaptive: request.adaptive,
+            path_cache: request.path_cache,
+        },
+        // "Keep Path Cache for This Video": the frames' caches reach the disk.
+        keep_path_cache: request.path_cache.is_some_and(|cache| cache.persist),
+    };
+    video.set_curves(all_curves, curves_model);
     let mut job = RenderJobFile {
         engine: request.scene.engine,
         optical_diagnostics: request.scene.optical_diagnostics.map(job_diagnostics),
@@ -504,32 +483,11 @@ pub fn build_video_job(
         scene_backdrop_model: pleochroma_render_jobs::job::BACKDROP_MODEL_TRAY,
         hdr,
         compute: job_compute_for_engine(&request.remote, request.scene.engine),
-        output: request.out_dir.to_string_lossy().into_owned(),
-        kind: JobKind::TiltVideo(TiltVideoJob {
-            axis_index,
-            more_axes,
-            start_deg: request.start_deg,
-            end_deg: request.end_deg,
-            step_deg: request.step_deg,
-            total_frames,
-            fps: request.fps,
-            samples_per_pixel: request.samples_per_pixel,
-            color_space,
-            overlay,
-            curves,
-            more_curves: all_curves,
-            keep_frames: request.keep_frames,
-            video_name,
-            accel: RenderAccel {
-                adaptive: request.adaptive,
-                path_cache: request.path_cache,
-                beam: request.beam,
-            },
-            // "Keep Path Cache for This Video": the frames' caches reach the disk.
-            keep_path_cache: request.path_cache.is_some_and(|cache| cache.persist),
-        }),
+        output,
+        kind: JobKind::TiltVideo(video),
     };
     job.move_scene_zoning_to_file();
+    freeze_scene_for_file(&mut job)?;
     job.format = pleochroma_render_jobs::job::format_for(&job);
     job.validate().map_err(|e| e.to_string())?;
     Ok(job)
@@ -547,13 +505,13 @@ pub fn video_request_from_job(
     remote: RemoteSelection,
     local_compute: LocalComputeTarget,
 ) -> VideoExportRequest {
-    let selection = MetricSelection {
-        brilliance: video.overlay.brilliance,
-        windowing: video.overlay.windowing,
-        extinction: video.overlay.extinction,
-        tilt_brilliance: video.overlay.tilt_brilliance,
-        angle: video.overlay.angle,
-    };
+    let selection = MetricSelection::of(
+        Metric::ALL
+            .into_iter()
+            .zip(video.overlay.flags())
+            .filter(|&(_, shown)| shown)
+            .map(|(metric, _)| metric),
+    );
     // The curves are read only for a selected overlay, and a job with one always holds them,
     // one set per axis.
     let curves = video
@@ -568,7 +526,7 @@ pub fn video_request_from_job(
         .collect();
     VideoExportRequest {
         scene,
-        axes: video.axes().into_iter().map(|axis| axis as usize).collect(),
+        axes: video.axes_iter().map(|axis| axis as usize).collect(),
         start_deg: video.start_deg,
         end_deg: video.end_deg,
         step_deg: video.step_deg,
@@ -585,16 +543,8 @@ pub fn video_request_from_job(
         keep_frames: video.keep_frames,
         remote,
         local_compute,
-        adaptive: video.accel.adaptive.map(|settings| AdaptiveSettings {
-            max_spp: video.samples_per_pixel,
-            ..settings
-        }),
-        // A video's frame caches are written to disk only with `keep_path_cache`.
-        path_cache: video.accel.path_cache.map(|cache| PathCacheSettings {
-            persist: video.keep_path_cache,
-            ..cache
-        }),
-        beam: video.accel.beam,
+        adaptive: super::execute::job_adaptive_settings(job),
+        path_cache: super::execute::job_path_cache_settings(job),
     }
 }
 
@@ -650,5 +600,52 @@ pub const fn vault_state(
         J::Done => S::Done,
         J::Failed => S::Failed,
         J::Cancelled => S::Cancelled,
+    }
+}
+
+/// The kind the vault stores for a job file: a still, or a tilt video.
+pub const fn vault_kind(
+    job: &pleochroma_render_jobs::RenderJobFile,
+) -> pleochroma_vault::db::sqlite::RenderJobKind {
+    use pleochroma_render_jobs::JobKind;
+    use pleochroma_vault::db::sqlite::RenderJobKind as K;
+    match job.kind {
+        JobKind::Still(_) => K::Still,
+        JobKind::TiltVideo(_) => K::TiltVideo,
+    }
+}
+
+/// The job state of the render queue for a state the vault read from a row (the inverse of
+/// [`vault_state`]).
+pub const fn job_state(
+    state: pleochroma_vault::db::sqlite::RenderJobState,
+) -> pleochroma_render_jobs::state::JobState {
+    use pleochroma_render_jobs::state::JobState as J;
+    use pleochroma_vault::db::sqlite::RenderJobState as S;
+    match state {
+        S::Queued => J::Queued,
+        S::Running => J::Running,
+        S::Paused => J::Paused,
+        S::Done => J::Done,
+        S::Failed => J::Failed,
+        S::Cancelled => J::Cancelled,
+    }
+}
+
+#[cfg(test)]
+mod job_state_tests {
+    use super::{job_state, vault_state};
+    use pleochroma_vault::db::sqlite::RenderJobState;
+
+    /// The two state conversions are inverse over every state the vault knows, and the
+    /// words agree.
+    #[test]
+    fn job_state_and_vault_state_are_inverse() {
+        // (the kind conversion is covered by `vault_kind` being an exhaustive match)
+        for state in RenderJobState::ALL {
+            let job = job_state(state);
+            assert_eq!(vault_state(job), state);
+            assert_eq!(job.as_str(), state.as_str());
+        }
     }
 }

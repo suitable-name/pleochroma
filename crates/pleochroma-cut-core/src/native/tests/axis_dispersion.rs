@@ -24,8 +24,10 @@ use crate::native::{
 
 const NAME: &str = "Axis Sample";
 
+// `plain()` is uniaxial negative with the base curve a = 1.72985, b = 0.01047, so its e curve
+// has to lie below that: this one is 0.0098 to 0.0172 below it from 780 down to 300 nm.
 const E_CURVE: DispersionModel = DispersionModel::Cauchy {
-    a: 1.765,
+    a: 1.72,
     b: 0.0095,
     c: 0.0,
 };

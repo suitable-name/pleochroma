@@ -1,9 +1,6 @@
-use pleochroma_ai::env::{TeacherLabel, TierSensitivity, flat_len};
+use pleochroma_ai::env::{N_COMPONENTS, TeacherLabel, TierSensitivity, flat_len};
 
-use super::{
-    super::imitation::{LabelledSample, LabelledStates},
-    *,
-};
+use super::{super::imitation::LabelledSample, *};
 
 fn sample(marker: f32) -> LabelledSample {
     let mut state = vec![0.0; flat_len(4)];
@@ -24,84 +21,183 @@ fn sample(marker: f32) -> LabelledSample {
 }
 
 #[test]
-fn a_snapshot_is_a_copy_the_aggregate_can_outgrow() {
-    let mut aggregate = LabelledStates::new(10);
-    aggregate.push(sample(1.0));
-    aggregate.push(sample(2.0));
-    let snapshot = OwnedImitationBatch::snapshot(&aggregate.batch(), 31, Some(10));
-    assert_eq!(snapshot.as_batch().len(), 2);
-
-    // The live aggregate moves on; the snapshot keeps the state of the moment it was taken.
-    aggregate.push(sample(3.0));
-    aggregate.clear();
-    let view = snapshot.as_batch();
-    assert_eq!(view.oracle_gain, [1.0, 2.0]);
-    assert_eq!(view.n_tiers, [2, 2]);
-    assert_eq!(view.states[1][0], 2.0);
-    assert_eq!(view.action_targets, [vec![0.01, 0.0], vec![0.02, 0.0]]);
-    view.validate(
-        pleochroma_ai::env::GLOBAL_DIM,
-        pleochroma_ai::env::TIER_DIM,
-        4,
-    )
-    .expect("a snapshot of a valid aggregate is a valid batch");
-}
-
-/// Whether two snapshots hold the same rows, NaN included: an unlabelled tier is all NaN by
-/// contract and `PartialEq` says `NaN != NaN`, so `assert_eq!` could never hold.
-fn same_rows(a: &OwnedImitationBatch, b: &OwnedImitationBatch) -> bool {
-    let (a, b) = (a.as_batch(), b.as_batch());
-    let bits = |value: &f32| value.to_bits();
-    let same_rows_of = |x: &[Vec<f32>], y: &[Vec<f32>]| {
-        x.len() == y.len()
-            && x.iter()
-                .zip(y)
-                .all(|(x, y)| x.iter().map(bits).eq(y.iter().map(bits)))
-    };
-    a.states == b.states
-        && a.n_tiers == b.n_tiers
-        && a.free_tiers == b.free_tiers
-        && a.sensitivities.len() == b.sensitivities.len()
-        && a.sensitivities.iter().zip(b.sensitivities).all(|(x, y)| {
-            x.len() == y.len()
-                && x.iter()
-                    .flatten()
-                    .map(bits)
-                    .eq(y.iter().flatten().map(bits))
-        })
-        && same_rows_of(a.action_targets, b.action_targets)
-        && same_rows_of(a.score_slopes, b.score_slopes)
-        && a.oracle_gain
+fn full_snapshot_shares_rows_and_refuses_a_second_lease_or_mutation() {
+    let mut replay = LabelledStates::new(4);
+    for marker in 0..10_u16 {
+        replay.push(sample(f32::from(marker))).unwrap();
+    }
+    let before: Vec<_> = (0..replay.len())
+        .map(|i| replay.row(i).unwrap().state.as_ptr())
+        .collect();
+    let snapshot = OwnedImitationBatch::snapshot(&replay, 31, None).unwrap();
+    assert!(snapshot.selection.is_none());
+    assert_eq!(snapshot.rows.len(), replay.len());
+    assert!(
+        snapshot
+            .rows
             .iter()
-            .map(bits)
-            .eq(b.oracle_gain.iter().map(bits))
-        && a.rejected_actions == b.rejected_actions
+            .map(|(row, _)| row.state.as_ptr())
+            .eq(before)
+    );
+    assert!(OwnedImitationBatch::snapshot(&replay, 31, Some(1)).is_err());
+    assert!(replay.push(sample(11.0)).is_err());
+    drop(snapshot);
+    replay.push(sample(11.0)).unwrap();
+    assert_eq!(replay.row(3).unwrap().gain, 11.0);
 }
 
 #[test]
-fn bounded_snapshot_is_seeded_uniform_subset_not_a_prefix() {
-    let mut aggregate = LabelledStates::new(256);
-    for marker in 0..200 {
-        aggregate.push(sample(marker as f32));
+fn reservoir_membership_matches_historical_seed_draws_and_order_after_eviction() {
+    let mut replay = LabelledStates::new(200);
+    for marker in 0..400_u16 {
+        replay.push(sample(f32::from(marker))).unwrap();
     }
-    let first = OwnedImitationBatch::snapshot(&aggregate.batch(), 0x1234, Some(32));
-    let repeat = OwnedImitationBatch::snapshot(&aggregate.batch(), 0x1234, Some(32));
-    let other = OwnedImitationBatch::snapshot(&aggregate.batch(), 0x5678, Some(32));
-    // The unlabelled second tier of every sample is NaN, so the rows are compared bitwise.
-    assert!(same_rows(&first, &repeat));
-    assert!(!same_rows(&first, &other));
-    assert_eq!(first.as_batch().len(), 32);
-    let selected: Vec<f32> = first.as_batch().oracle_gain.to_vec();
-    assert!(selected.iter().any(|&i| i < 50.0));
-    assert!(selected.iter().any(|&i| i >= 150.0));
+    let mut draws = Vec::new();
+    for seed in [0x1234, 0x1234, 0x5678] {
+        let count = 32;
+        let mut reference: Vec<usize> = (0..count).collect();
+        let mut rng = pleochroma_ai::model::Prng::from_stream(seed, 0x534e_4150_5348_4f54);
+        for index in count..replay.len() {
+            if let Some(slot) = reference.get_mut(rng.next_index(index + 1)) {
+                *slot = index;
+            }
+        }
+        reference.sort_unstable();
+        let snapshot = OwnedImitationBatch::snapshot(&replay, seed, Some(count)).unwrap();
+        assert_eq!(snapshot.selection.as_deref(), Some(reference.as_slice()));
+        assert!(reference.iter().any(|&i| i < 50));
+        assert!(reference.iter().any(|&i| i >= 150));
+        draws.push(reference);
+    }
+    assert_eq!(draws[0], draws[1]);
+    assert_ne!(draws[0], draws[2]);
+}
+
+fn done(iteration: usize) -> Reply {
+    Reply::Done(Box::new(Ok(UpdateDone {
+        iteration,
+        adam_before: 0,
+        adam_after: 0,
+        secs: 0.0,
+        export_secs: 0.0,
+        train: TrainingMetrics::default(),
+        imitation: None,
+        net: None,
+    })))
+}
+
+fn test_updater(worker: impl FnOnce(Receiver<Request>, Sender<Reply>) + Send + 'static) -> Updater {
+    let (requests, receiver) = mpsc::channel();
+    let (sender, replies) = mpsc::channel();
+    let handle = thread::spawn(move || worker(receiver, sender));
+    Updater {
+        requests: Some(requests),
+        replies,
+        handle: Some(handle),
+        in_flight: None,
+        parked: None,
+        replay_wait: Duration::ZERO,
+    }
+}
+
+fn replay_job(replay: &LabelledStates) -> UpdateJob {
+    UpdateJob::Imitation {
+        batch: OwnedImitationBatch::snapshot(replay, 17, None).unwrap(),
+        config: ImitationConfig::default(),
+    }
+}
+
+fn snapshot_worker(requests: Receiver<Request>, replies: &Sender<Reply>, delay: Duration) {
+    for request in requests {
+        let Request::Update {
+            iteration,
+            job: UpdateJob::Imitation { batch, .. },
+        } = request
+        else {
+            panic!("expected an imitation job");
+        };
+        let row_count = batch.rows.len();
+        let first = batch.rows.get(0).unwrap().state[0];
+        let last = batch.rows.get(row_count - 1).unwrap().state[0];
+        thread::sleep(delay);
+        assert_eq!(batch.rows.len(), row_count);
+        assert_eq!(batch.rows.get(0).unwrap().state[0], first);
+        assert_eq!(batch.rows.get(row_count - 1).unwrap().state[0], last);
+        drop(batch);
+        if replies.send(done(iteration)).is_err() {
+            break;
+        }
+    }
 }
 
 #[test]
-fn full_epoch_mode_keeps_the_entire_aggregate() {
-    let mut aggregate = LabelledStates::new(100);
-    for marker in 0..80 {
-        aggregate.push(sample(marker as f32));
+fn worker_death_releases_replay_but_the_error_belongs_to_the_install_boundary() {
+    let mut replay = LabelledStates::new(3);
+    replay.push(sample(1.0)).unwrap();
+    let mut updater = test_updater(|requests, _reply| {
+        let job = requests.recv().unwrap();
+        assert!(matches!(job, Request::Update { .. }));
+        drop(job);
+    });
+    updater.start(0, replay_job(&replay)).unwrap();
+    updater.finish_replay_read(Instant::now());
+    assert_eq!(updater.in_flight(), Some(0));
+    assert!(!replay.is_pinned());
+    replay.push(sample(2.0)).unwrap();
+    assert!(matches!(
+        updater.wait(),
+        Err(RunnerError::UpdaterUnavailable(_))
+    ));
+    assert!(updater.wait().unwrap().is_none());
+}
+
+#[test]
+fn failed_job_send_leaves_no_read_lease() {
+    let (requests, receiver) = mpsc::channel();
+    drop(receiver);
+    let (_sender, replies) = mpsc::channel();
+    let mut updater = Updater {
+        requests: Some(requests),
+        replies,
+        handle: None,
+        in_flight: None,
+        parked: None,
+        replay_wait: Duration::ZERO,
+    };
+    let mut replay = LabelledStates::new(3);
+    replay.push(sample(1.0)).unwrap();
+    assert!(updater.start(0, replay_job(&replay)).is_err());
+    assert!(!replay.is_pinned());
+    assert!(updater.wait().unwrap().is_none());
+}
+
+#[path = "runner_update_replay_measure.rs"]
+mod measure;
+
+impl Updater {
+    pub(in crate::runner) fn reject_config_for_test(disconnected: bool) -> Self {
+        let (requests, receiver) = mpsc::channel();
+        let (sender, replies) = mpsc::channel();
+        let handle = if disconnected {
+            drop(receiver);
+            None
+        } else {
+            Some(thread::spawn(move || {
+                assert!(matches!(receiver.recv(), Ok(Request::SetPpoConfig(_))));
+                sender
+                    .send(Reply::Ack(Err(TrainError::InvalidConfig(
+                        "injected configuration refusal".into(),
+                    ))))
+                    .unwrap();
+            }))
+        };
+        Self {
+            requests: Some(requests),
+            replies,
+            handle,
+            in_flight: None,
+            parked: None,
+            replay_wait: Duration::ZERO,
+        }
     }
-    let snapshot = OwnedImitationBatch::snapshot(&aggregate.batch(), 7, None);
-    assert_eq!(snapshot.as_batch().len(), 80);
 }

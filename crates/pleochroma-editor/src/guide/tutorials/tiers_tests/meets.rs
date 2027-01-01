@@ -1,8 +1,13 @@
 //! Walks of the lessons in `tiers/meets.rs`.
 
+mod targets;
+
 use super::{Sim, act, guide_named, read, walk};
 use crate::{
-    guide::{StartingState, goal::tier_has_meet_pick},
+    guide::{
+        Goal, Guide, GuideCatalog, Perform, StartingState, TierEntry, WebLibrary,
+        goal::tier_has_meet_pick,
+    },
     view_model::solid_status::status_text_and_is_problem,
 };
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
@@ -46,7 +51,8 @@ fn pick_first_corner(sim: &mut Sim, name: &str) {
     let row = sim.row(name);
     sim.session
         .pick_meet_corner(row, &corner)
-        .expect("the pick applies");
+        .expect("the pick applies")
+        .expect("first pick changes the design");
 }
 
 /// The solve of the editor as it is now, which has to be a closed stone with every facet on its
@@ -177,6 +183,157 @@ fn the_rich_teaching_design_does_not_suit_the_solver_lessons() {
     assert!(table < 0.15, "the table landed at {table}");
 }
 
+fn millimetre_lessons() -> [Guide; 3] {
+    let id = "tiers-meets-mm-targets";
+    let catalog = GuideCatalog::new();
+    let desktop = catalog.get(id).expect("registered lesson").clone();
+    let web = |library| {
+        catalog
+            .web_guides(library)
+            .into_iter()
+            .find(|guide| guide.id == id)
+            .expect("lesson offered on the web")
+    };
+    [
+        desktop,
+        web(WebLibrary::Available),
+        web(WebLibrary::Unavailable),
+    ]
+}
+
+#[test]
+fn millimetre_sizing_requires_the_current_prescribed_girdle_width() {
+    for guide in millimetre_lessons() {
+        let step = &guide.steps[0];
+        assert_eq!(step.title, "Give the stone a size");
+        assert_eq!(step.waiting, "a girdle width of 6.5 mm");
+        assert_eq!(
+            step.perform,
+            Some(Perform::Yield {
+                girdle_diameter_mm: 6.5,
+            })
+        );
+
+        let mut sim = Sim::start(&guide.starting_state);
+        assert_eq!(sim.session.design.girdle_diameter_mm, None);
+        assert!(!sim.met(&step.goal));
+        for width in [Some(6.4), Some(6.5), Some(6.5001), None] {
+            sim.apply(Edit::SetGirdleDiameterMm {
+                girdle_diameter_mm: width,
+            });
+            assert_eq!(sim.met(&step.goal), width == Some(6.5), "{width:?}");
+            assert_eq!(sim.met(&Goal::YieldApplied), width.is_some(), "{width:?}");
+        }
+    }
+}
+
+fn enter_target(sim: &mut Sim, name: &str, kind: i32, value: &str) {
+    sim.edit_tier(name, |form| {
+        form.kind = kind;
+        value.clone_into(&mut form.text);
+    });
+    let mm = value.parse().expect("a plain millimetre value");
+    assert_eq!(
+        sim.session.design.tier_target(sim.row(name)),
+        Some(targets::mm_target(kind, mm)),
+        "{name}: saved {value}"
+    );
+}
+
+#[test]
+fn millimetre_steps_require_the_current_target_on_the_named_tier() {
+    for guide in millimetre_lessons() {
+        for (step, name, kind, value, other_kind, waiting) in [
+            (
+                &guide.steps[1],
+                "Pavilion Main",
+                3,
+                "2.2",
+                5,
+                "a depth of 2.2 mm on Pavilion Main",
+            ),
+            (
+                &guide.steps[2],
+                "Table",
+                5,
+                "3.2",
+                3,
+                "a width of 3.2 mm on Table",
+            ),
+            (
+                &guide.steps[3],
+                "Girdle",
+                4,
+                "0.3",
+                3,
+                "a thickness of 0.3 mm on Girdle",
+            ),
+        ] {
+            assert_eq!(step.waiting, waiting);
+            assert_eq!(
+                step.perform,
+                Some(Perform::Tier(TierEntry::of(name).meets(kind, value)))
+            );
+
+            let mut sim = Sim::start(&guide.starting_state);
+            sim.apply(Edit::SetGirdleDiameterMm {
+                girdle_diameter_mm: Some(6.5),
+            });
+            assert_eq!(sim.session.design.tier_target(sim.row(name)), None);
+            assert!(!sim.met(&step.goal), "{name}: missing target");
+            enter_target(&mut sim, "Crown Main", kind, value);
+            assert!(!sim.met(&step.goal), "{name}: wrong tier");
+            sim.undo();
+            enter_target(&mut sim, name, other_kind, value);
+            assert!(!sim.met(&step.goal), "{name}: wrong kind");
+            enter_target(&mut sim, name, kind, "1.1");
+            assert!(!sim.met(&step.goal), "{name}: wrong value");
+            enter_target(&mut sim, name, kind, value);
+            assert!(sim.met(&step.goal), "{name}: prescribed target");
+            enter_target(&mut sim, name, kind, &format!("{value}001"));
+            assert!(!sim.met(&step.goal), "{name}: edited value");
+        }
+    }
+}
+
+/// Even if a stale form saves the old scale value under the new Meets kind,
+/// that alone must not finish the step.
+#[test]
+fn a_millimetre_step_waits_for_the_value_it_names() {
+    let guide = guide_named("tiers-meets-mm-targets");
+    let mut sim = Sim::start(&guide.starting_state);
+    sim.apply(Edit::SetGirdleDiameterMm {
+        girdle_diameter_mm: Some(6.5),
+    });
+    for (step, name, kind, kept, asked) in [
+        (&guide.steps[1], "Pavilion Main", 3, "0.7", "2.2"),
+        (&guide.steps[2], "Table", 5, "0.3", "3.2"),
+        (&guide.steps[3], "Girdle", 4, "1", "0.3"),
+    ] {
+        sim.edit_tier(name, |form| {
+            assert_eq!(form.kind, 2);
+            assert_eq!(form.text, kept);
+            form.kind = kind;
+        });
+        let old = kept.parse().expect("old scale value");
+        assert_eq!(
+            sim.session.design.tier_target(sim.row(name)),
+            Some(targets::mm_target(kind, old))
+        );
+        assert!(
+            !sim.met(&step.goal),
+            "{name}: the old scale number {kept} saved as millimeters does not finish {:?}",
+            step.title
+        );
+        enter_target(&mut sim, name, kind, asked);
+        assert!(
+            sim.met(&step.goal),
+            "{name}: {asked} is the value the step names"
+        );
+    }
+}
+
+/// All three targets are stored and solve together with a finite mast for every tier.
 #[test]
 fn millimetre_targets_need_a_girdle_diameter() {
     let sim = walk(
@@ -187,24 +344,9 @@ fn millimetre_targets_need_a_girdle_diameter() {
                     girdle_diameter_mm: Some(6.5),
                 });
             }),
-            act(|sim| {
-                sim.edit_tier("Pavilion Main", |form| {
-                    form.kind = 3;
-                    form.text = "2.2".to_owned();
-                });
-            }),
-            act(|sim| {
-                sim.edit_tier("Table", |form| {
-                    form.kind = 5;
-                    form.text = "3.2".to_owned();
-                });
-            }),
-            act(|sim| {
-                sim.edit_tier("Girdle", |form| {
-                    form.kind = 4;
-                    form.text = "0.3".to_owned();
-                });
-            }),
+            act(|sim| targets::pick_and_type(sim, 1, "Pavilion Main", 3, "2.2")),
+            act(|sim| targets::pick_and_type(sim, 2, "Table", 5, "3.2")),
+            act(|sim| targets::pick_and_type(sim, 3, "Girdle", 4, "0.3")),
             read(),
         ],
     );
@@ -230,6 +372,93 @@ fn millimetre_targets_need_a_girdle_diameter() {
         solved.iter().all(|tier| tier.mast.is_finite()),
         "a depth the solver found is not a number"
     );
+}
+
+/// Makes `sim` the imported design of the adopt lesson's walk, as the perform walk's hand move
+/// does (`crate::guide::tutorials::lesson_fixtures`): a Star tier added to the Rich Teaching
+/// Design, and Crown Main, Star and Pavilion Main carrying the meet their file stated.
+fn make_imported(sim: &mut Sim) {
+    crate::guide::tutorials::lesson_fixtures::make_imported(&mut sim.session);
+}
+
+/// Adopt All needs two tiers to switch, and one adoption by hand is not the rest: a design
+/// where Adopt All would switch one tier, and one where a single adopted tier leaves Adopt All
+/// nothing to do, do not finish the adopt steps.
+#[test]
+fn a_single_adoption_does_not_finish_adopt_all() {
+    let guide = guide_named("tiers-adopt-imported-meets");
+    let mut sim = Sim::start(&guide.starting_state);
+    make_imported(&mut sim);
+    let star = sim.row("Star");
+    // Star already follows the meet its file stated: Adopt All would switch only Crown Main.
+    sim.session.design.tiers[star].constraint =
+        MeetConstraint::MeetNamed(vec!["Girdle".to_owned()]);
+    assert!(
+        !sim.met(&guide.steps[0].goal),
+        "Adopt All would switch one tier, so the design is not enough for the lesson"
+    );
+    // Both unadopted: Adopt All has two tiers to switch.
+    sim.session.design.tiers[star].constraint = MeetConstraint::ScaleReference(0.6);
+    assert!(
+        sim.met(&guide.steps[0].goal),
+        "Adopt All would switch Crown Main and Star"
+    );
+    // One tier adopted by hand: Adopt All still has work left.
+    let crown = sim.row("Crown Main");
+    assert!(
+        sim.session
+            .adopt_imported_meet(crown)
+            .expect("the meet adopts")
+    );
+    assert!(
+        !sim.met(&guide.steps[2].goal),
+        "one adopted tier is not every imported meet"
+    );
+    assert_eq!(
+        sim.session
+            .adopt_all_imported_meets()
+            .expect("the meets adopt"),
+        1,
+        "the Star was left to adopt"
+    );
+    assert!(
+        sim.met(&guide.steps[2].goal),
+        "Adopt All finishes the lesson"
+    );
+
+    // A design whose only imported meet is one tier: adopting it by hand leaves nothing for
+    // Adopt All, and one adopted tier is still not every imported meet of the lesson.
+    let mut single = Sim::start(&guide.starting_state);
+    make_imported(&mut single);
+    for name in ["Star", "Pavilion Main"] {
+        let row = single.row(name);
+        single.session.design.tiers[row].imported_meet = None;
+    }
+    let crown = single.row("Crown Main");
+    assert!(
+        single
+            .session
+            .adopt_imported_meet(crown)
+            .expect("the meet adopts")
+    );
+    assert!(
+        !single.met(&guide.steps[2].goal),
+        "one adopted tier does not finish the last adopt step"
+    );
+}
+
+/// The adopt lesson sends the learner to the guide's close button, not to Back, and says what
+/// design it needs.
+#[test]
+fn the_adopt_lesson_says_how_to_leave_it() {
+    let guide = guide_named("tiers-adopt-imported-meets");
+    let why = &guide.steps[0].why;
+    assert!(why.contains("close the guide"), "{why}");
+    assert!(
+        why.contains("at least two tiers that offer Adopt"),
+        "the step says what design it needs: {why}"
+    );
+    assert!(!why.contains("Use Back"), "{why}");
 }
 
 #[test]
@@ -317,7 +546,12 @@ fn pinning_the_depth_the_solver_found() {
                     .expect("the pin applies")
                     .expect("the tier was not pinned yet");
                 assert!(
-                    matches!(pinned.replaced_meet, Some(MeetConstraint::MeetNamed(_))),
+                    matches!(
+                        pinned.replaced,
+                        Some(crate::session::DepthRule::Meet(MeetConstraint::MeetNamed(
+                            _
+                        )))
+                    ),
                     "the pin replaced the meet"
                 );
                 let after = good_stone(sim, "after the pin");
@@ -334,6 +568,35 @@ fn pinning_the_depth_the_solver_found() {
         "the tier is pinned: {:?}",
         upper.constraint
     );
+}
+
+/// The pin step needs a pin: the exact scale value the starting template gives Upper Girdle,
+/// there at the start and back after undoing the meet, does not count as a pin.
+#[test]
+fn undoing_the_named_meet_does_not_count_as_a_pin() {
+    let guide = guide_named("tiers-pin-to-mast");
+    let step = &guide.steps[1];
+    assert_eq!(step.title, "Pin the solved depth");
+    let mut sim = Sim::start(&guide.starting_state);
+    let upper = &sim.session.design.tiers[sim.row("Upper Girdle")];
+    assert!(
+        matches!(upper.constraint, MeetConstraint::ScaleReference(_)),
+        "the template starts Upper Girdle on an exact scale value: {:?}",
+        upper.constraint
+    );
+    assert!(
+        !sim.met(&step.goal),
+        "the template's own scale value is not a pin"
+    );
+    meet_by_name(&mut sim, "Upper Girdle", "Lower Girdle");
+    assert!(sim.met(&guide.steps[0].goal), "the meet step is done");
+    assert!(!sim.met(&step.goal), "a meet is not a pin");
+    sim.undo();
+    assert!(
+        !sim.met(&step.goal),
+        "undoing the meet leaves the template's scale value, not a pin"
+    );
+    assert!(!sim.met(&guide.steps[0].goal));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! [`SolveError`]: why a solve-role job produced no answer.
 //!
-//! The page's solve clients (`host::SolveClient`, wasm32 only) resolve a job's future with
+//! The page's solve clients (`host::SolveClient`) resolve a job's future with
 //! a [`SolveResponse`](crate::solve::SolveResponse) or one of these. A caller that treats
 //! "the page gave up on the job" differently from "the job failed" (a superseded metrics
 //! request is sent again, a cancelled search says so, a failure is shown as an error)

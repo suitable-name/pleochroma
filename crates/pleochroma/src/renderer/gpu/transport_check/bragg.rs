@@ -15,7 +15,7 @@ use crate::{
     optics::{
         inclusions::{
             InclusionSet,
-            bragg::{BraggStructure, bragg_reflect},
+            bragg::{BraggParams, BraggStructure, bragg_reflect},
             domains::domain_at,
         },
         polarization::StokesVector,
@@ -26,7 +26,7 @@ use crate::{
                     BRAGG_MOSAIC_U_STREAM, BRAGG_MOSAIC_V_STREAM, BraggEvent, TrackSegment,
                     bragg_reflect_weights, draw, maybe_scatter_oriented_bragg, track_bragg,
                 },
-                oriented::OrientedMedium,
+                oriented::{OrientedMedium, OrientedSegment},
             },
         },
     },
@@ -37,7 +37,7 @@ use crate::{
 };
 use glam::{Mat3, Vec3};
 
-use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult};
+use super::{InCheck, SHADER_SRC, SelfCheck, UlpAccumulator, UlpCheckResult};
 
 /// Floats the shader writes per case: `[0]` domain on, `[1]` its `lambda_b0`, `[2..5)` its
 /// normal, `[5..13)` the coefficient per channel along `dir` in that domain, `[13]` reflect,
@@ -87,32 +87,106 @@ const _: () = assert!(size_of::<BraggCase>() == 432);
 const BRAGG_ULP_BUDGET: u32 = 2048;
 const BRAGG_ABS_FLOOR: f32 = 1e-4;
 
-/// The wavelength comb every case uses, nanometres; channel 0 is the hero, in the middle of the
-/// first-order bands of the structures below so that it accepts reflections now and then.
+/// The wavelength comb of every case but those of [`second_order_structure`], nanometres;
+/// channel 0 is the hero, in the middle of the first-order bands of the other structures so that
+/// it accepts reflections now and then.
 const LAMBDAS: [f32; 8] = [560.0, 440.0, 480.0, 520.0, 600.0, 640.0, 680.0, 720.0];
 
+/// The comb of the [`second_order_structure`] cases: the same eight wavelengths with the hero
+/// (channel 0) at 440 nm, on that structure's second-order peak, so the hero accepts the second
+/// order on most tentative collisions and the cases reflect by construction.
+const SECOND_ORDER_LAMBDAS: [f32; 8] = [440.0, 560.0, 480.0, 520.0, 600.0, 640.0, 680.0, 720.0];
+
+/// The lowest `lambda_range_nm` bound of [`second_order_structure`]: a first-order peak of 880 nm
+/// or more.
+const SECOND_ORDER_LOW_NM: f32 = 880.0;
+
+/// The relative bandwidth of [`second_order_structure`].
+const SECOND_ORDER_PURITY: f32 = 0.08;
+
+/// How many standard deviations (`purity * lambda_b`) of the first order a comb channel must lie
+/// from its peak to count as outside the first-order band.
+#[cfg(test)]
+const FIRST_ORDER_BAND_SIGMAS: f32 = 2.0;
+
+/// The smallest `|cos|` between a ray and the lattice normal of [`second_order_structure`].
+///
+/// The first order sits at `lambda_b0 * |cos|` with `lambda_b0` at least 880 nm, with a standard
+/// deviation of `purity * lambda_b`. The last comb channel (720 nm) lies outside the band of
+/// `FIRST_ORDER_BAND_SIGMAS` deviations when `lambda_b0 * |cos| * (1 - 2 * 0.08) > 720`, that
+/// is for `|cos| > 720 / (0.84 * 880) = 0.974`; 0.975 is the bound.
+#[cfg(test)]
+const SECOND_ORDER_MIN_COS: f32 = 0.975;
+
+/// The structure whose reflections are all second order: a dense one (as the third one) with no
+/// mosaic and a fixed lattice normal along +Z, whose peak lies at 880 to 900 nm, inside the
+/// range the model clamps to (350 to 900 nm). Rays within `SECOND_ORDER_MIN_COS` of the normal
+/// (see [`build_cases`]) keep the first-order peak (`lambda_b0 * |cos|`) above every comb
+/// channel by more than two standard deviations, while the second order (`lambda_b / 2`, 429 to
+/// 450 nm, counted from 380 nm on) lies on the 440 nm channel. Its cases trace the comb
+/// [`SECOND_ORDER_LAMBDAS`], whose hero is that channel, so the dense cells (peak reflectance 0.9
+/// over 0.05 model units) reflect the hero on most of the tentative collisions.
+fn second_order_structure() -> BraggStructure {
+    BraggStructure::new(BraggParams {
+        seed: 4242,
+        cell_size: 0.05,
+        lambda_range_nm: (SECOND_ORDER_LOW_NM, 900.0),
+        purity: SECOND_ORDER_PURITY,
+        coverage: 1.0,
+        peak_reflectance: 0.9,
+        mosaic: 0.0,
+        normal: Vec3::Z,
+    })
+}
+
+/// Whether `structure` is [`second_order_structure`].
+fn is_second_order_structure(structure: &BraggStructure) -> bool {
+    structure.lambda_low_nm >= SECOND_ORDER_LOW_NM
+}
+
 /// The structures under test: an opal-like one (random normals), a labradorite-like one (one
-/// shared normal), a wide, dense one that reaches the second order and has no mosaic, and the
-/// opal-like and labradorite-like ones turned in the world (posed lattices).
+/// shared normal), a wide, dense one with no mosaic whose range reaches the first order of the
+/// whole comb, the opal-like and labradorite-like ones turned in the world (posed lattices), and
+/// [`second_order_structure`], the one whose reflections are second order (its peak lies above
+/// the comb).
 fn structures() -> Vec<BraggStructure> {
-    let opal = BraggStructure::new(12345, 0.2, (440.0, 680.0), 0.05, 0.8, 0.6, 0.03, Vec3::ZERO);
-    let labradorite = BraggStructure::new(
-        777,
-        0.5,
-        (470.0, 740.0),
-        0.06,
-        0.9,
-        0.5,
-        0.10,
-        Vec3::new(0.3, 0.5, 0.8),
-    );
+    let opal = BraggStructure::new(BraggParams {
+        seed: 12345,
+        cell_size: 0.2,
+        lambda_range_nm: (440.0, 680.0),
+        purity: 0.05,
+        coverage: 0.8,
+        peak_reflectance: 0.6,
+        mosaic: 0.03,
+        normal: Vec3::ZERO,
+    });
+    let labradorite = BraggStructure::new(BraggParams {
+        seed: 777,
+        cell_size: 0.5,
+        lambda_range_nm: (470.0, 740.0),
+        purity: 0.06,
+        coverage: 0.9,
+        peak_reflectance: 0.5,
+        mosaic: 0.10,
+        normal: Vec3::new(0.3, 0.5, 0.8),
+    });
     let pose = Mat3::from_rotation_y(0.9) * Mat3::from_rotation_x(1.2) * Mat3::from_rotation_y(0.3);
     vec![
         opal,
         labradorite,
-        BraggStructure::new(99, 0.05, (400.0, 850.0), 0.1, 1.0, 0.9, 0.0, Vec3::ZERO),
+        BraggStructure::new(BraggParams {
+            seed: 99,
+            cell_size: 0.05,
+            lambda_range_nm: (400.0, 850.0),
+            purity: 0.1,
+            coverage: 1.0,
+            peak_reflectance: 0.9,
+            mosaic: 0.0,
+            normal: Vec3::ZERO,
+        }),
         opal.rotated(pose),
         labradorite.rotated(pose),
+        second_order_structure(),
     ]
 }
 
@@ -130,6 +204,14 @@ fn build_cases() -> Vec<(BraggCase, BraggStructure)> {
         Vec3::new(0.3, 0.9, 0.1).normalize(),
         Vec3::new(-0.6, 0.2, 0.77).normalize(),
         Vec3::new(0.8, -0.1, 0.2).normalize(),
+    ];
+    // Rays near the lattice normal of the second-order structure (all within
+    // `SECOND_ORDER_MIN_COS` of +Z).
+    let near_normal_dirs = [
+        Vec3::Z,
+        Vec3::new(0.1, 0.05, 1.0).normalize(),
+        Vec3::new(-0.12, 0.08, 0.99).normalize(),
+        Vec3::new(0.15, -0.1, 1.0).normalize(),
     ];
     // (rng_seed, bounce).
     let draws = [(0u32, 0u32), (7, 3), (0xDEAD_BEEF, 5)];
@@ -155,8 +237,13 @@ fn build_cases() -> Vec<(BraggCase, BraggStructure)> {
         } else {
             [[0.0; 4]; 3]
         };
+        let (structure_dirs, lambdas): (&[Vec3], _) = if is_second_order_structure(&structure) {
+            (&near_normal_dirs, SECOND_ORDER_LAMBDAS)
+        } else {
+            (&dirs, LAMBDAS)
+        };
         for (pi, &p) in points.iter().enumerate() {
-            for &dir in &dirs {
+            for &dir in structure_dirs {
                 for &(seed, bounce) in &draws {
                     for &(sigma_hg, g, path_scale) in &hazes {
                         // Two depth sets: one with the hero (channel 0) the LEAST absorbed, so
@@ -182,7 +269,7 @@ fn build_cases() -> Vec<(BraggCase, BraggStructure)> {
                                     origin: [origin.x, origin.y, origin.z, 1.5],
                                     dir: [dir.x, dir.y, dir.z, 1.2],
                                     haze: [sigma_hg, g, path_scale, 0.0],
-                                    lambdas: LAMBDAS,
+                                    lambdas,
                                     alphas,
                                     stokes_in: stokes,
                                     path_pdf_in: pdf,
@@ -219,7 +306,7 @@ fn cpu_outputs(structure: &BraggStructure, case: &BraggCase) -> [f32; OUT_FLOATS
     out[2..5].copy_from_slice(&domain.normal.to_array());
     let cos_theta = dir.dot(domain.normal).abs();
     for (k, slot) in out[5..13].iter_mut().enumerate() {
-        *slot = structure.sigma(&domain, cos_theta, LAMBDAS[k]);
+        *slot = structure.sigma(&domain, cos_theta, case.lambdas[k]);
     }
 
     let track = track_bragg(
@@ -228,7 +315,7 @@ fn cpu_outputs(structure: &BraggStructure, case: &BraggCase) -> [f32; OUT_FLOATS
             origin,
             dir,
             t_max_model: case.dir[3],
-            lambdas: &LAMBDAS,
+            lambdas: &case.lambdas,
             hero_idx: 0,
             rng_seed,
             bounce,
@@ -254,7 +341,7 @@ fn cpu_outputs(structure: &BraggStructure, case: &BraggCase) -> [f32; OUT_FLOATS
         set: &set,
         sigma_hg_model: case.haze[0],
         g: case.haze[1],
-        lambdas: &LAMBDAS,
+        lambdas: &case.lambdas,
         hero_idx: 0,
         path_scale: case.haze[2],
     };
@@ -268,13 +355,15 @@ fn cpu_outputs(structure: &BraggStructure, case: &BraggCase) -> [f32; OUT_FLOATS
     });
     let mut path_pdf = case.path_pdf_in;
     let event = maybe_scatter_oriented_bragg(
-        &medium,
+        OrientedSegment {
+            medium: &medium,
+            ray: Ray { origin, dir },
+            hit_t: case.origin[3],
+            rng_seed,
+            bounce,
+        },
         structure,
         &case.alphas,
-        Ray { origin, dir },
-        case.origin[3],
-        rng_seed,
-        bounce,
         &mut stokes,
         &mut path_pdf,
     );
@@ -321,11 +410,15 @@ const fn slot_name(slot: usize) -> &'static str {
 
 /// Runs the Bragg-domain check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_bragg(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<BraggCase> {
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
+pub fn run_bragg(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<UlpCheckResult<BraggCase>> {
     let built = build_cases();
     let cases: Vec<BraggCase> = built.iter().map(|(case, _)| *case).collect();
     let total = cases.len();
@@ -353,9 +446,9 @@ pub fn run_bragg(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Bragg
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> =
-        compute::readback(&ctx.device, &ctx.queue, &out_buf, total * OUT_FLOATS);
+    )
+    .in_check("bragg::run")?;
+    let gpu_out: Vec<f32> = ctx.checked_readback(&out_buf, total * OUT_FLOATS, "bragg::run")?;
 
     let mut acc = UlpAccumulator::new(
         "bragg domains (domain map, sigma, delta tracker, mosaic mirror, maybe_scatter_oriented_bragg)",
@@ -369,7 +462,7 @@ pub fn run_bragg(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Bragg
             acc.record(case, slot_name(slot), expected, gpu_out[base + slot]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 #[cfg(test)]
@@ -453,8 +546,67 @@ mod tests {
         }
     }
 
-    /// The case table reaches both outcomes of the estimator: reflections and passes. It does
-    /// not assert the second order.
+    /// Every case of [`second_order_structure`] sits near its lattice normal, so the first
+    /// order lies more than two standard deviations above every comb channel (computed from the
+    /// model's own wavelength and width) and any reflection is the second order, whose strongest
+    /// channel is the hero (440 nm, [`SECOND_ORDER_LAMBDAS`]). The hero sits on that peak, so at
+    /// least half of the cases reflect: every case without haze follows the whole 1.5-unit
+    /// segment, about 69 tentative collisions at the majorant of 46 per unit, each accepted with
+    /// a probability near 0.3.
+    #[test]
+    fn the_case_table_reaches_the_second_order() {
+        use crate::optics::inclusions::bragg::{MIN_SECOND_ORDER_NM, bragg_wavelength_nm};
+
+        let mut cases = 0;
+        let mut reflected = 0;
+        for (case, structure) in build_cases() {
+            if !is_second_order_structure(&structure) {
+                continue;
+            }
+            cases += 1;
+            let p = Vec3::new(case.p[0], case.p[1], case.p[2]);
+            let dir = Vec3::new(case.dir[0], case.dir[1], case.dir[2]);
+            let domain = domain_at(&structure, p);
+            assert!(domain.active, "a domain of the dense structure is clear");
+            let cos_theta = dir.dot(domain.normal).abs();
+            assert!(cos_theta >= SECOND_ORDER_MIN_COS, "|cos| {cos_theta}");
+            let lambda_b = bragg_wavelength_nm(domain.lambda_b0_nm, cos_theta);
+            let width = structure.purity * lambda_b;
+            assert_eq!(
+                case.lambdas, SECOND_ORDER_LAMBDAS,
+                "the second-order cases trace their comb"
+            );
+            for lambda in case.lambdas {
+                assert!(
+                    (lambda - lambda_b).abs() > FIRST_ORDER_BAND_SIGMAS * width,
+                    "channel {lambda} nm lies in the first-order band of {lambda_b} nm"
+                );
+            }
+            assert!(0.5 * lambda_b >= MIN_SECOND_ORDER_NM, "no second order");
+            let out = cpu_outputs(&structure, &case);
+            let strongest = out[5..13]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(channel, _)| channel);
+            assert_eq!(
+                strongest,
+                Some(0),
+                "the hero (440 nm) channel is not the strongest"
+            );
+            if out[30] == 1.0 {
+                reflected += 1;
+            }
+        }
+        assert!(cases > 0, "the second-order structure has no case");
+        assert!(
+            2 * reflected >= cases,
+            "{reflected} second-order reflections in {cases} cases, fewer than half"
+        );
+    }
+
+    /// The case table reaches both outcomes of the estimator: reflections and passes (the
+    /// second order is asserted by `the_case_table_reaches_the_second_order`).
     #[test]
     fn the_case_table_covers_reflections_and_passes() {
         let (mut reflected, mut passed) = (0, 0);

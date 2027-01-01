@@ -48,16 +48,32 @@
 //!
 //! [`RoughBase::Hull`]: super::RoughBase::Hull
 
+#[cfg(test)]
+mod adopt_tests;
 mod design_hull;
 mod exact;
+mod faces;
 mod grow;
 mod import;
 mod inclusion;
+mod lineage;
+mod outline;
+mod presence;
 mod quick;
 mod simplify;
 mod types;
 
+pub(crate) use faces::Face;
+#[cfg(test)]
+use faces::distinct_planes;
+use faces::{first_tetrahedron, hull_faces, tolerance_of};
 pub use import::import_mesh;
+pub use lineage::{ScanLineage, scan_lineage, scan_of};
+pub(in crate::rough_plan) use outline::convex_planes;
+pub use presence::has_mesh;
+#[cfg(test)]
+pub(crate) use outline::hull_triangles;
+use outline::{Outline, hull_outline, hull_planes, outline_of};
 pub(in crate::rough_plan) use simplify::simplified_outer_planes;
 pub use types::{HullError, SourceFrame};
 
@@ -231,6 +247,9 @@ struct Scaled {
 
 /// Every hull registered so far, by id, and the scaled and edited copies built most recently.
 struct Registry {
+    /// Hulls made from another hull by an inclusion edit, with the scan they came from (see
+    /// `lineage`).
+    derived: BTreeMap<u64, ScanLineage>,
     entries: BTreeMap<u64, Entry>,
     /// The latest built scaled copies, oldest first, which keeps them alive.
     recent: VecDeque<(u64, Arc<HullShape>)>,
@@ -287,6 +306,7 @@ impl Registry {
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    derived: BTreeMap::new(),
     entries: BTreeMap::new(),
     recent: VecDeque::new(),
     recent_edited: VecDeque::new(),
@@ -370,167 +390,6 @@ pub(super) fn held_bytes() -> usize {
     total
 }
 
-/// One triangle of the hull under construction, wound counter-clockwise seen from outside.
-pub(crate) struct Face {
-    /// The point indices.
-    v: [usize; 3],
-    /// The outward unit normal.
-    n: DVec3,
-    /// The plane offset: `n . p == d` on the face.
-    d: f64,
-}
-
-impl Face {
-    /// The face through points `a`, `b`, `c` of `pts`.
-    fn new(pts: &[DVec3], a: usize, b: usize, c: usize) -> Self {
-        let n = (pts[b] - pts[a]).cross(pts[c] - pts[a]).normalize_or_zero();
-        Self {
-            v: [a, b, c],
-            n,
-            d: n.dot(pts[a]),
-        }
-    }
-
-    /// The directed edges, in winding order.
-    const fn edges(&self) -> [(usize, usize); 3] {
-        [
-            (self.v[0], self.v[1]),
-            (self.v[1], self.v[2]),
-            (self.v[2], self.v[0]),
-        ]
-    }
-}
-
-/// The index in `pts` that maximises `score`, the first on a tie.
-fn argmax(pts: &[DVec3], score: impl Fn(DVec3) -> f64) -> usize {
-    let mut best = 0;
-    let mut best_score = f64::NEG_INFINITY;
-    for (i, &p) in pts.iter().enumerate() {
-        let s = score(p);
-        if s > best_score {
-            best_score = s;
-            best = i;
-        }
-    }
-    best
-}
-
-/// A tetrahedron of well-spread points of `pts`, as outward-wound faces with its point
-/// indices, or `None` when the points are flat to within `eps`.
-fn first_tetrahedron(pts: &[DVec3], eps: f64) -> Option<([usize; 4], Vec<Face>)> {
-    if pts.len() < 4 {
-        return None;
-    }
-    let i0 = argmax(pts, |p| -p.x);
-    let p0 = pts[i0];
-    let i1 = argmax(pts, |p| p.distance_squared(p0));
-    if pts[i1].distance(p0) <= eps {
-        return None;
-    }
-    let dir = (pts[i1] - p0).normalize();
-    let i2 = argmax(pts, |p| (p - p0).cross(dir).length_squared());
-    let normal = (pts[i1] - p0).cross(pts[i2] - p0).normalize_or_zero();
-    if normal == DVec3::ZERO || (pts[i2] - p0).cross(dir).length() <= eps {
-        return None;
-    }
-    let i3 = argmax(pts, |p| (p - p0).dot(normal).abs());
-    if (pts[i3] - p0).dot(normal).abs() <= eps {
-        return None;
-    }
-    let ids = [i0, i1, i2, i3];
-    let centre = ids.iter().map(|&i| pts[i]).sum::<DVec3>() / 4.0;
-    let faces = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]
-        .iter()
-        .map(|&[a, b, c]| {
-            let face = Face::new(pts, ids[a], ids[b], ids[c]);
-            if face.n.dot(centre) - face.d > 0.0 {
-                Face::new(pts, ids[a], ids[c], ids[b])
-            } else {
-                face
-            }
-        })
-        .collect();
-    Some((ids, faces))
-}
-
-/// The triangles of the convex hull of `pts`, outward wound; `None` when `pts` has no
-/// volume. Points are added in index order, so the result is deterministic.
-///
-/// On clusters of nearly coincident, nearly coplanar points the float visibility test can
-/// contradict itself and the face list starts doubling (see [`exact`]). A triangulated hull
-/// of `n` points has at most `2n - 4` faces, so a list longer than that is never a hull: the
-/// hull is then built again with exact visibility. So it is when the finished list is not a
-/// closed surface that holds every point (see [`exact::float_hull_is_sound`]); a float
-/// visibility test that contradicted itself can leave such a list well under the limit. Every
-/// input the float test handles consistently keeps its faces bit for bit.
-fn hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
-    let (seed, mut faces) = first_tetrahedron(pts, eps)?;
-    let most_faces = 2 * pts.len();
-    for (index, &p) in pts.iter().enumerate() {
-        if faces.len() > most_faces {
-            return exact::exact_hull_faces(pts, eps);
-        }
-        if seed.contains(&index) {
-            continue;
-        }
-        let visible: Vec<bool> = faces.iter().map(|f| f.n.dot(p) - f.d > eps).collect();
-        if !visible.contains(&true) {
-            continue;
-        }
-        let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut faces)
-            .into_iter()
-            .zip(visible)
-            .partition(|&(_, is_visible)| is_visible);
-        let gone: Vec<Face> = gone.into_iter().map(|(f, _)| f).collect();
-        faces = rest.into_iter().map(|(f, _)| f).collect();
-        faces.extend(grow::cone_over(pts, &gone, index));
-    }
-    if faces.len() > most_faces || !exact::float_hull_is_sound(pts, &faces, eps) {
-        return exact::exact_hull_faces(pts, eps);
-    }
-    Some(faces)
-}
-
-/// How many hull tolerances (1e-6 of the points' size) the offsets of two triangles may differ
-/// by and still bound one plane.
-///
-/// The corners of a flat face of four or more vertices are not coplanar to better than the
-/// digits a mesh file stores (six decimals in OBJ text, float32 in STL and PLY), so a smaller
-/// tolerance would count one plane per triangle of such a face.
-const PLANE_MERGE_EPS: f64 = 1000.0;
-
-/// The distinct planes of `faces`: coplanar triangles collapse to one plane.
-///
-/// A merged plane takes the largest offset of its triangles, so the planes never cut into the
-/// hull that the triangles bound.
-fn distinct_planes(faces: &[Face], eps: f64) -> Vec<(DVec3, f64)> {
-    distinct_planes_up_to(faces, eps, usize::MAX).unwrap_or_default()
-}
-
-/// [`distinct_planes`], or `None` as soon as there are more than `cap` of them (a smooth
-/// scan, whose count would otherwise cost a quadratic scan of every face).
-fn distinct_planes_up_to(faces: &[Face], eps: f64, cap: usize) -> Option<Vec<(DVec3, f64)>> {
-    let mut planes: Vec<(DVec3, f64)> = Vec::new();
-    // The offset of the first triangle of each plane: a triangle joins a plane by it, so the
-    // offsets a plane has taken on cannot drift one tolerance at a time.
-    let mut first_offsets: Vec<f64> = Vec::new();
-    for face in faces {
-        let known = planes.iter().zip(&first_offsets).position(|(&(n, _), &d)| {
-            n.dot(face.n) > 1.0 - 1e-9 && (d - face.d).abs() <= PLANE_MERGE_EPS * eps
-        });
-        if let Some(at) = known {
-            planes[at].1 = planes[at].1.max(face.d);
-        } else {
-            if planes.len() >= cap {
-                return None;
-            }
-            planes.push((face.n, face.d));
-            first_offsets.push(face.d);
-        }
-    }
-    Some(planes)
-}
-
 /// The start of an FNV-1a hash.
 pub(in crate::rough_plan) const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -548,18 +407,6 @@ fn fnv(words: impl IntoIterator<Item = u64>) -> u64 {
     fnv_fold(FNV_START, words)
 }
 
-/// The tolerance of the hull of `points`: `1e-9` of their largest extent, never below
-/// `1e-21`.
-fn tolerance_of(points: &[DVec3]) -> f64 {
-    let lo = points
-        .iter()
-        .fold(DVec3::splat(f64::INFINITY), |m, &p| m.min(p));
-    let hi = points
-        .iter()
-        .fold(DVec3::splat(f64::NEG_INFINITY), |m, &p| m.max(p));
-    1e-9 * (hi - lo).max_element().max(1e-12)
-}
-
 /// FNV-1a over the bits of `values`.
 fn content_id(values: impl IntoIterator<Item = f64>) -> u64 {
     fnv(values.into_iter().map(f64::to_bits))
@@ -572,7 +419,7 @@ fn content_id(values: impl IntoIterator<Item = f64>) -> u64 {
 /// the move is added to.
 fn build_shape(
     planes: &[(DVec3, f64)],
-    mesh: Option<&RoughMesh>,
+    mesh: Option<Arc<RoughMesh>>,
     mesh_scale: Option<f64>,
     source: SourceFrame,
 ) -> Result<(HullShape, DVec3), HullError> {
@@ -585,21 +432,7 @@ fn build_shape(
         .fold(DVec3::splat(f64::NEG_INFINITY), |m, &v| m.max(v));
     let planes: Vec<(DVec3, f64)> = planes.iter().map(|&(n, d)| (n, d - n.dot(lo))).collect();
     let vertices: Vec<DVec3> = corners.iter().map(|&v| v - lo).collect();
-    let mesh = match (mesh, mesh_scale) {
-        (None, _) => None,
-        // A hull that already starts at the origin needs no move, and a move would build the
-        // mesh's planes and its tree again.
-        (Some(m), None) if lo == DVec3::ZERO => Some(Arc::new(m.clone())),
-        (Some(m), None) => Some(Arc::new(m.translated(-lo).ok_or(HullError::Mesh)?)),
-        (Some(m), Some(factor)) => {
-            let moved = if lo == DVec3::ZERO {
-                m.scaled(factor)
-            } else {
-                m.scaled_and_translated(factor, -lo)
-            };
-            Some(Arc::new(moved.ok_or(HullError::Mesh)?))
-        }
-    };
+    let mesh = place_mesh(mesh, mesh_scale, lo)?;
     let shape = HullShape {
         planes,
         vertices,
@@ -608,6 +441,29 @@ fn build_shape(
         source: source.shifted(-lo),
     };
     Ok((shape, hi - lo))
+}
+
+/// The mesh `mesh` after the scale `scale` (when given) and the move by `-lo` that put its hull
+/// at the origin. A mesh that is neither scaled nor moved is handed on as the very `Arc` it
+/// came in, so it is not copied (a scan mesh holds many megabytes); every other case builds a
+/// new mesh.
+pub(super) fn place_mesh(
+    mesh: Option<Arc<RoughMesh>>,
+    scale: Option<f64>,
+    lo: DVec3,
+) -> Result<Option<Arc<RoughMesh>>, HullError> {
+    let Some(m) = mesh else {
+        return Ok(None);
+    };
+    let moved = match scale {
+        // A hull that already starts at the origin needs no move, and a move would build the
+        // mesh's planes and its tree again.
+        None if lo == DVec3::ZERO => return Ok(Some(m)),
+        None => m.translated(-lo),
+        Some(factor) if lo == DVec3::ZERO => m.scaled(factor),
+        Some(factor) => m.scaled_and_translated(factor, -lo),
+    };
+    Ok(Some(Arc::new(moved.ok_or(HullError::Mesh)?)))
 }
 
 /// The content id of `shape`, whose bounding box has `extents`: a hash of its planes, its
@@ -665,7 +521,7 @@ const fn hull_base(id: u64, extents: DVec3) -> RoughBase {
 /// outline of a hull with that many faces (it needs a mesh).
 fn register_planes(
     planes: &[(DVec3, f64)],
-    mesh: Option<&RoughMesh>,
+    mesh: Option<Arc<RoughMesh>>,
     outline_faces: Option<usize>,
 ) -> Result<RoughBase, HullError> {
     register_planes_from(planes, mesh, outline_faces, SourceFrame::IDENTITY)
@@ -675,7 +531,7 @@ fn register_planes(
 /// rough, whose mesh is already in a moved frame).
 fn register_planes_from(
     planes: &[(DVec3, f64)],
-    mesh: Option<&RoughMesh>,
+    mesh: Option<Arc<RoughMesh>>,
     outline_faces: Option<usize>,
     source: SourceFrame,
 ) -> Result<RoughBase, HullError> {
@@ -697,92 +553,6 @@ fn register_planes_from(
 /// the hull has more than [`MAX_HULL_PLANES`] planes.
 pub fn import_hull(points: &[DVec3]) -> Result<RoughBase, HullError> {
     register_planes(&hull_planes(points)?, None, None)
-}
-
-/// The triangles of the convex hull of `points` and the tolerance they were built with.
-pub(crate) fn hull_triangles(points: &[DVec3]) -> Result<(Vec<Face>, f64), HullError> {
-    if points.iter().any(|p| !p.is_finite()) {
-        return Err(HullError::NotFinite);
-    }
-    let eps = tolerance_of(points);
-    let faces = hull_faces(points, eps).ok_or(HullError::Flat)?;
-    Ok((faces, eps))
-}
-
-/// The distinct planes of the convex hull of `points`.
-///
-/// The hull is built the way an outline's is (see [`outline_of`]), so a large cloud on a curved
-/// surface is refused as soon as its quickhull has too many planes, without the quadratic
-/// exact hull and the merge of every face.
-fn hull_planes(points: &[DVec3]) -> Result<Vec<(DVec3, f64)>, HullError> {
-    let outline = outline_of(points, false)?;
-    match outline.simplified_from {
-        Some(faces) => Err(HullError::TooComplex(faces)),
-        None => Ok(outline.planes),
-    }
-}
-
-/// The outline an imported mesh's points get.
-struct Outline {
-    /// Outward halfspaces `n . p <= d`: the exact hull's when it has at most
-    /// [`MAX_HULL_PLANES`], else a simplified outer outline of at most [`OUTLINE_PLANES`]
-    /// supporting planes (empty when the outline was asked not to be built, see
-    /// [`outline_of`]).
-    planes: Vec<(DVec3, f64)>,
-    /// The triangular faces of the exact hull when `planes` is the simplified outline.
-    simplified_from: Option<usize>,
-}
-
-/// The outline of `points`: [`hull_planes`] when the hull is simple enough (bit for bit the
-/// same planes), else the simplified outer outline.
-fn hull_outline(points: &[DVec3]) -> Result<Outline, HullError> {
-    outline_of(points, true)
-}
-
-/// The outline of `points`. When the hull has too many planes the outline is simplified only
-/// if `simplify` is set; otherwise `planes` is empty and `simplified_from` alone says that the
-/// hull is too complex, which is all a caller that refuses such a hull needs.
-///
-/// Above [`QUICK_HULL_POINTS`] points the hull of a scan is first built by the fast
-/// quickhull; only when its planes are too many (so the outline is simplified anyway, and no
-/// bit of an exact outline depends on it) is that hull used. A hull with few planes is always
-/// rebuilt by the exact algorithm, so every exact outline comes from [`hull_triangles`].
-fn outline_of(points: &[DVec3], simplify: bool) -> Result<Outline, HullError> {
-    let too_complex = |faces: &[Face], eps: f64| Outline {
-        planes: if simplify {
-            simplified_outer_planes(points, faces, OUTLINE_PLANES, eps)
-        } else {
-            Vec::new()
-        },
-        simplified_from: Some(faces.len()),
-    };
-    if points.len() > QUICK_HULL_POINTS {
-        let eps = quick::tolerance(points)?;
-        let fast = quick::quick_hull_faces(points, eps).ok_or(HullError::Flat)?;
-        if distinct_planes_up_to(&fast, eps, MAX_HULL_PLANES).is_none() {
-            return Ok(too_complex(&fast, eps));
-        }
-    }
-    let (faces, eps) = hull_triangles(points)?;
-    if let Some(planes) = distinct_planes_up_to(&faces, eps, MAX_HULL_PLANES) {
-        return Ok(Outline {
-            planes,
-            simplified_from: None,
-        });
-    }
-    Ok(too_complex(&faces, eps))
-}
-
-/// The distinct outward planes `n . p <= d` of the convex hull of `points`; `None` when
-/// they are empty, not finite or flat. For a stone's outline, whose planes a mesh check
-/// needs (see the fit's `StoneGuard`).
-pub(in crate::rough_plan) fn convex_planes(points: &[DVec3]) -> Option<Vec<(DVec3, f64)>> {
-    if points.is_empty() || points.iter().any(|p| !p.is_finite()) {
-        return None;
-    }
-    let eps = tolerance_of(points);
-    let faces = hull_faces(points, eps)?;
-    Some(distinct_planes(&faces, eps))
 }
 
 /// What to tell the user about hull `id` when its outline was simplified.
@@ -841,7 +611,7 @@ fn scaled_shape(root: &HullShape, factor: f64) -> Result<(HullShape, DVec3), Hul
     let planes: Vec<(DVec3, f64)> = root.planes.iter().map(|&(n, d)| (n, d * factor)).collect();
     let (mut shape, extents) = build_shape(
         &planes,
-        root.mesh.as_deref(),
+        root.mesh.clone(),
         Some(factor),
         root.source.scaled(factor),
     )?;

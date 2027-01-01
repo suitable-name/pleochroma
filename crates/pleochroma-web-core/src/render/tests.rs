@@ -1,6 +1,41 @@
 //! Recombination, stale-drop and planner tests.
 
 use super::*;
+
+/// Fails if the page's sum forgets its failed solves, counts another scene's,
+/// or warns about a clean sum.
+#[test]
+fn the_accumulator_warns_about_the_failed_solves_of_its_own_scene() {
+    let mut acc = Accumulator::new(4, 2, 2, 1);
+    assert_eq!(acc.solve_warning(), None);
+    assert_eq!(acc.progress_suffix(), "");
+    acc.add_failed_solves(3, 7);
+    assert_eq!(acc.solve_warning(), None, "another scene's failures");
+    acc.add_failed_solves(4, 2);
+    acc.add_failed_solves(4, 1);
+    assert_eq!(
+        acc.solve_warning().as_deref(),
+        Some("Some pixels are missing light because a crystal boundary solve failed")
+    );
+    assert_eq!(
+        acc.progress_suffix(),
+        " \u{b7} Some pixels are missing light because a crystal boundary solve failed"
+    );
+    assert_eq!(Accumulator::new(5, 2, 2, 1).solve_warning(), None);
+}
+
+/// Fails if a chunk or GPU range that lost light is handed on as a complete one.
+#[test]
+fn a_finished_chunk_that_lost_light_is_incomplete() {
+    let sums = vec![Vec3::ONE];
+    let clean = finished_chunk(sums.clone(), FrameSolveReport::default());
+    assert_eq!(clean, ChunkTrace::Traced(sums.clone()));
+    let mut lost = FrameSolveReport::default();
+    lost.add_counts(1, 1);
+    let lossy = finished_chunk(sums.clone(), lost.clone());
+    assert_eq!(lossy, ChunkTrace::Incomplete(sums, lost));
+}
+
 use crate::scene::{
     CameraSpec, FinishSpec, LightingSpec, MaterialSpec, OwnedScene, SceneSpec, planes_to_data,
 };
@@ -58,7 +93,8 @@ fn accumulate_via_workers(scene: &OwnedScene, workers: u32) -> Accumulator {
     for &(offset, spp) in &PASSES {
         for partition in 0..workers {
             let sums =
-                handle_trace_chunk(scene, scene.plane_soa(), partition, workers, offset, spp);
+                handle_trace_chunk(scene, scene.plane_soa(), partition, workers, offset, spp)
+                    .expect("a valid frame");
             chunks.push((partition, offset, spp, sums));
         }
     }
@@ -81,7 +117,8 @@ fn accumulate_via_workers(scene: &OwnedScene, workers: u32) -> Accumulator {
 fn stride_one_reference(scene: &OwnedScene) -> Vec<Vec3> {
     let mut reference = vec![Vec3::ZERO; (WIDTH * HEIGHT) as usize];
     for &(offset, spp) in &PASSES {
-        let sums = handle_trace_chunk(scene, scene.plane_soa(), 0, 1, offset, spp);
+        let sums =
+            handle_trace_chunk(scene, scene.plane_soa(), 0, 1, offset, spp).expect("a valid frame");
         for (dst, src) in reference.iter_mut().zip(sums) {
             *dst += src;
         }
@@ -147,14 +184,18 @@ fn a_chunk_traced_in_row_groups_equals_one_trace_bit_for_bit() {
         sample_offset: 2,
         spp: 2,
     };
-    let whole = bits(&handle_trace_chunk(&scene, scene.plane_soa(), 1, 3, 2, 2));
+    let whole =
+        bits(&handle_trace_chunk(&scene, scene.plane_soa(), 1, 3, 2, 2).expect("a valid frame"));
     assert_eq!(whole.len(), 30, "a third of the 91 pixels, from the second");
     for slices in [1, 2, 5, 31, 500] {
-        let grouped =
-            trace_chunk_in_slices(&scene, range, slices, &|| false).expect("never aborted");
+        let grouped = trace_chunk_in_slices(&scene, range, slices, &|| false)
+            .traced()
+            .expect("never aborted");
         assert_eq!(bits(&grouped), whole, "{slices} groups");
     }
-    let automatic = trace_chunk_abortable(&scene, range, &|| false).expect("never aborted");
+    let automatic = trace_chunk_abortable(&scene, range, &|| false)
+        .traced()
+        .expect("never aborted");
     assert_eq!(bits(&automatic), whole);
 }
 
@@ -172,10 +213,44 @@ fn an_aborted_chunk_returns_nothing_and_stops_at_the_first_no() {
         asked.set(asked.get() + 1);
         asked.get() > 2
     });
-    assert_eq!(result, None);
+    assert_eq!(result, ChunkTrace::Aborted);
     assert_eq!(asked.get(), 3, "two groups traced, the third refused");
     // A chunk of one group is asked once, before any work.
-    assert_eq!(trace_chunk_in_slices(&scene, range, 1, &|| true), None);
+    assert_eq!(
+        trace_chunk_in_slices(&scene, range, 1, &|| true),
+        ChunkTrace::Aborted
+    );
+}
+
+/// A scene the engine refuses is a `Declined` outcome with the typed
+/// reason at every chunk entry, never an empty chunk and never an abort. A zero stride is the
+/// library's `SceneError::Partition` refusal.
+#[test]
+fn a_refused_chunk_is_a_typed_decline_not_an_empty_chunk() {
+    let scene = scene(FinishSpec::AllPolished, "Diamond");
+    let refused = ChunkDecline::Frame(SceneError::Partition);
+    assert_eq!(
+        handle_trace_chunk(&scene, scene.plane_soa(), 0, 0, 0, 1),
+        Err(refused)
+    );
+    let range = ChunkRange {
+        first_pixel: 0,
+        stride: 0,
+        sample_offset: 0,
+        spp: 1,
+    };
+    for slices in [1, 4] {
+        assert_eq!(
+            trace_chunk_in_slices(&scene, range, slices, &|| false),
+            ChunkTrace::Declined(refused),
+            "{slices} groups"
+        );
+    }
+    assert_eq!(
+        trace_chunk_abortable(&scene, range, &|| false),
+        ChunkTrace::Declined(refused)
+    );
+    assert_eq!(refused.to_string(), SceneError::Partition.message());
 }
 
 #[test]
@@ -205,7 +280,7 @@ fn a_pass_is_merged_only_when_every_partition_arrived() {
     let scene = scene(FinishSpec::AllPolished, "Diamond");
     let mut acc = Accumulator::new(1, WIDTH, HEIGHT, 2);
     let chunk = |p: u32, offset: u32, spp: u32| {
-        handle_trace_chunk(&scene, scene.plane_soa(), p, 2, offset, spp)
+        handle_trace_chunk(&scene, scene.plane_soa(), p, 2, offset, spp).expect("a valid frame")
     };
     // Pass 1 complete, pass 0 half: nothing merges.
     assert_eq!(
@@ -239,7 +314,7 @@ fn a_pass_is_merged_only_when_every_partition_arrived() {
 fn stale_and_malformed_chunks_are_dropped() {
     let scene = scene(FinishSpec::AllPolished, "Diamond");
     let mut acc = Accumulator::new(5, WIDTH, HEIGHT, 2);
-    let sums = handle_trace_chunk(&scene, scene.plane_soa(), 0, 2, 0, 1);
+    let sums = handle_trace_chunk(&scene, scene.plane_soa(), 0, 2, 0, 1).expect("a valid frame");
     assert_eq!(
         acc.add_chunk(4, 0, 2, 0, 1, sums.clone()),
         ChunkOutcome::Stale
@@ -268,12 +343,12 @@ fn stale_and_malformed_chunks_are_dropped() {
         acc.add_chunk(5, 0, 2, 0, 1, sums.clone()),
         ChunkOutcome::Rejected(ChunkRejection::Duplicate)
     );
-    let other = handle_trace_chunk(&scene, scene.plane_soa(), 1, 2, 0, 2);
+    let other = handle_trace_chunk(&scene, scene.plane_soa(), 1, 2, 0, 2).expect("a valid frame");
     assert_eq!(
         acc.add_chunk(5, 1, 2, 0, 2, other),
         ChunkOutcome::Rejected(ChunkRejection::SppMismatch)
     );
-    let rest = handle_trace_chunk(&scene, scene.plane_soa(), 1, 2, 0, 1);
+    let rest = handle_trace_chunk(&scene, scene.plane_soa(), 1, 2, 0, 1).expect("a valid frame");
     assert_eq!(
         acc.add_chunk(5, 1, 2, 0, 1, rest),
         ChunkOutcome::Committed { passes: 1 }

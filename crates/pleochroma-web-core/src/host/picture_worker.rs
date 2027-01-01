@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 
 use super::{
-    handle::WorkerHandle,
+    port::WorkerHandle,
     render_callbacks::{Deferred, PictureResult},
 };
 use pleochroma::geometry::tool::ToolPrimitive;
@@ -188,6 +188,7 @@ impl PictureWorker {
             FromWorker::SceneError { message, .. } => deferred.errors.push(message),
             FromWorker::Error { message } => deferred.absorb(self.fail(&message)),
             FromWorker::ChunkResult { .. }
+            | FromWorker::ChunkResultIncomplete { .. }
             | FromWorker::ChunkDropped { .. }
             | FromWorker::ChunkAborted { .. }
             | FromWorker::HdrLoaded { .. }
@@ -199,7 +200,11 @@ impl PictureWorker {
             | FromWorker::GpuCompiled { .. }
             | FromWorker::GpuCompileFailed { .. }
             | FromWorker::FullPassResult { .. }
-            | FromWorker::GpuLost { .. } => {}
+            | FromWorker::FullPassResultIncomplete { .. }
+            | FromWorker::GpuLost { .. }
+            | FromWorker::OpticalTile { .. }
+            | FromWorker::OpticalFailed { .. }
+            | FromWorker::PatternStack { .. } => {}
         }
         deferred
     }

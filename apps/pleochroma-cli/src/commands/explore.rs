@@ -29,10 +29,10 @@ use crate::{
     args::{ExploreArgs, ReportFormat, family_word},
     load::Loaded,
     materials::{Catalogue, resolve_scoring},
-    outcome::{CliError, CommandResult},
+    outcome::{CliError, CommandResult, EXIT_DESIGN},
     stone::analyze,
 };
-use pleochroma::optics::materials::GemMaterial;
+use pleochroma::{optics::materials::GemMaterial, share_out::start_helper};
 use pleochroma_cut_core::{
     Design,
     explore::{
@@ -40,9 +40,17 @@ use pleochroma_cut_core::{
         MoveFamily, explore_design_with,
     },
 };
-use pleochroma_editor::solve_policy::design_to_gpu_planes_from_solved;
+use pleochroma_editor::{
+    explore_view::observations::has_measured_base, material_lookup::selection_specific_gravity,
+    solve_policy::design_to_gpu_planes_from_solved,
+};
 use pleochroma_formats::native::design::DESIGN_EXTENSION;
-use std::{io::Write, path::PathBuf, sync::mpsc};
+use std::{
+    io::Write,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    sync::mpsc,
+};
 
 /// Everything the three report formats print.
 struct Run<'a> {
@@ -66,11 +74,11 @@ struct Run<'a> {
 
 /// The request `args` asks for: the run size and its depth, the seed, the path count and the rating
 /// range, under the grading tray.
-const fn config_for(args: &ExploreArgs) -> ExploreConfig {
-    let budget = match args.steps {
-        Some(steps) => args.budget.budget().with_steps(steps),
-        None => args.budget.budget(),
-    };
+fn config_for(args: &ExploreArgs) -> ExploreConfig {
+    let budget = args.steps.map_or_else(
+        || args.budget.budget(),
+        |steps| args.budget.budget().with_steps(steps),
+    );
     ExploreConfig::new(args.seed, budget)
         .with_max_paths(args.paths)
         .with_tilt_rating_range(args.rate_tilt_deg)
@@ -128,43 +136,74 @@ impl ProgressLines {
     }
 }
 
-/// Runs the search on its own thread and writes its stage lines to `progress` as they come (none
-/// when `quiet`).
+/// Writes the stage lines of `steps` to `progress` (none when `quiet`) until every sender is gone.
+fn write_lines(steps: &mpsc::Receiver<ExploreProgress>, progress: &mut dyn Write, quiet: bool) {
+    let mut lines = ProgressLines::default();
+    for step in steps {
+        if let Some(line) = lines.line(step).filter(|_| !quiet) {
+            let _ = writeln!(progress, "{line}");
+        }
+    }
+}
+
+/// What the search that ended as `finished` hands on.
 ///
 /// # Errors
 ///
-/// [`CliError::design`] when the search thread stopped by a panic.
+/// [`CliError::design`] when it ended by a panic.
+fn outcome(finished: std::thread::Result<ExploreResult>) -> Result<ExploreResult, CliError> {
+    finished.map_err(|_| CliError::design("the exploration stopped unexpectedly"))
+}
+
+/// Runs the search on its own thread and writes its stage lines to `progress` as they come (none
+/// when `quiet`). Without a thread the search runs here and its lines come at the end.
+///
+/// # Errors
+///
+/// [`CliError::design`] when the search stopped by a panic.
 fn search(
     design: &Design,
     material: &GemMaterial,
+    specific_gravity: Option<f64>,
     config: &ExploreConfig,
     options: &ExploreOptions,
     progress: &mut dyn Write,
     quiet: bool,
 ) -> Result<ExploreResult, CliError> {
     let (sender, receiver) = mpsc::channel::<ExploreProgress>();
+    let run = |sender: mpsc::Sender<ExploreProgress>| {
+        let report = move |step: ExploreProgress| {
+            let _ = sender.send(step);
+        };
+        let silent = ExploreHooks::none();
+        let hooks = ExploreHooks {
+            cancel: silent.cancel,
+            on_progress: &report,
+            on_base: silent.on_base,
+        };
+        explore_design_with(
+            design,
+            material,
+            specific_gravity,
+            config,
+            options,
+            &[],
+            &hooks,
+        )
+    };
     let finished = std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            let report = move |step: ExploreProgress| {
-                let _ = sender.send(step);
-            };
-            let silent = ExploreHooks::none();
-            let hooks = ExploreHooks {
-                cancel: silent.cancel,
-                on_progress: &report,
-                on_base: silent.on_base,
-            };
-            explore_design_with(design, material, config, options, &[], &hooks)
-        });
-        let mut lines = ProgressLines::default();
-        for step in &receiver {
-            if let Some(line) = lines.line(step).filter(|_| !quiet) {
-                let _ = writeln!(progress, "{line}");
-            }
+        let (run, theirs) = (&run, sender.clone());
+        if let Ok(worker) = start_helper(scope, move || run(theirs)) {
+            drop(sender);
+            write_lines(&receiver, progress, quiet);
+            worker.join()
+        } else {
+            let result = catch_unwind(AssertUnwindSafe(|| run(sender)));
+            write_lines(&receiver, progress, quiet);
+            result
         }
-        worker.join()
     });
-    finished.map_err(|_| CliError::design("the exploration stopped unexpectedly"))
+    outcome(finished)
 }
 
 /// The design files `--write-designs` asks for: one per path, named after the input design, the
@@ -218,20 +257,31 @@ fn execute(
     let scoring = resolve_scoring(design, catalogue, args.material.as_ref())?;
     let analysis = analyze(design);
     let solved = analysis.require_stone(design)?;
-    // The material is sized by the girdle diameter as Optimize sizes it, so the figures match the
+    // The material is sized by the girdle width as Optimize sizes it, so the figures match the
     // live render.
     let planes = design_to_gpu_planes_from_solved(design, solved);
     let material = scoring.sized_gem(design, &planes);
     let config = config_for(args);
+    // The carat weights are those of the material the report names: `--material`'s, else the
+    // design's, with the library's and the file's own custom gravities.
+    let specific_gravity = selection_specific_gravity(
+        &scoring.selection,
+        &catalogue.specific_gravity(loaded.file_snapshot()),
+    );
     let result = search(
         design,
         &material,
+        specific_gravity,
         &config,
         &args.options,
         progress,
         args.quiet,
     )?;
-    let files = path_files(loaded, catalogue, args, &result)?;
+    let files = if has_measured_base(&result) {
+        path_files(loaded, catalogue, args, &result)?
+    } else {
+        Vec::new()
+    };
     let mut notes = loaded.notes.clone();
     notes.extend(scoring.note.clone());
     if args.material.is_some() && !files.is_empty() {
@@ -256,6 +306,9 @@ fn execute(
         ReportFormat::Csv => json::csv(&run),
     };
     let mut outcome = deliver(report, args.out.as_deref());
+    if !has_measured_base(&result) {
+        outcome = outcome.with_exit(EXIT_DESIGN);
+    }
     for (path, file_text) in files {
         outcome = outcome.with_file(path, file_text);
     }
@@ -271,8 +324,8 @@ fn execute(
 ///
 /// # Errors
 ///
-/// [`CliError`] when the design cannot be opened, the material is unknown, the design is not a
-/// usable stone, the `--write-designs` folder does not exist, or a path cannot be written.
+/// [`CliError`] when the design cannot be opened, the material is unknown, the design is not a usable stone, the `--write-designs` folder does not exist, or a
+/// path cannot be written.
 pub fn run_streaming(args: &ExploreArgs, progress: &mut dyn Write) -> CommandResult {
     let (loaded, catalogue) = open(&args.design, args.db.as_deref())?;
     if let Some(folder) = &args.write_designs
@@ -283,7 +336,7 @@ pub fn run_streaming(args: &ExploreArgs, progress: &mut dyn Write) -> CommandRes
             folder.display()
         )));
     }
-    execute(&loaded, &catalogue, args, progress)
+    loaded.with_load_notes(execute(&loaded, &catalogue, args, progress))
 }
 
 /// Runs `explore`, printing no progress.

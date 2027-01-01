@@ -1,27 +1,15 @@
-//! Tests for cutting mode's pure model: step order, keys and signatures, the done marks and
-//! how they count, the page texts and the index wheel. No window, database or clock.
+//! Tests for cutting mode's pure model: step order, keys, the done marks and how they count,
+//! and the page texts. The signature tests are in `signatures.rs`, the index wheel tests in
+//! `wheel.rs` and the index texts in `indices.rs`. No window, database or clock.
 
 use super::{
     CuttingPlan, CuttingStep, StepSide, build_plan,
-    dial::{IndexWheel, major_step},
     display::{StepPage, progress_fraction, progress_line, state_text, stone_caption},
     progress::{MarkChange, Progress, StepState, next_position, previous_position},
+    tests_support::{plan_of, round_brilliant},
 };
-use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta, design::TierRef};
-
-fn round_brilliant() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
-}
-
-fn plan_of(design: &Design) -> CuttingPlan {
-    let solved = design.solve().expect("every flat tier solves");
-    build_plan(design, &solved, &[]).expect("a design with tiers has a plan")
-}
-
+use crate::view_model::row_format::format_index_value;
+use pleochroma_cut_core::{Design, design::TierRef, format_sheet_index_on_gear};
 fn step_named<'a>(plan: &'a CuttingPlan, name: &str) -> &'a CuttingStep {
     plan.steps
         .iter()
@@ -96,6 +84,10 @@ fn a_planar_designs_steps_follow_the_sheet_rows() {
     let tiers: Vec<TierRef> = plan.steps.iter().map(|step| step.tier).collect();
     assert_eq!(tiers, design.cutting_order());
     assert_eq!(tiers, design.preview_steps());
+    assert_eq!(
+        super::build_plan_with_default(&design, &solved, &[], None),
+        Ok(plan)
+    );
 }
 
 /// The stored order still decides inside a section: the fixture stored bottom-up is cut
@@ -137,9 +129,9 @@ fn a_design_with_a_concave_tier_follows_the_cutting_order_of_the_sheet() {
     for (step, row) in plan.steps.iter().zip(&sheet.rows) {
         assert_eq!(step.number, row.sequence);
         assert_eq!(step.code, row.code);
-        // The fixture's flat tiers have no name: the step says `(unnamed)`, the row is empty.
+        // The fixture's flat tiers have no name: the step shows the table's code for them.
         let expected_name = if row.name.trim().is_empty() {
-            "(unnamed)"
+            row.code.as_str()
         } else {
             row.name.as_str()
         };
@@ -192,7 +184,7 @@ fn a_concave_step_carries_its_tool_line_and_no_mast() {
         );
         assert!(
             line.contains("mm"),
-            "the fixture has a girdle diameter, so the tool is also given in millimeters"
+            "the fixture has a girdle width, so the tool is also given in millimeters"
         );
     }
     for position in 0..design.tiers.len() {
@@ -201,6 +193,23 @@ fn a_concave_step_carries_its_tool_line_and_no_mast() {
         assert_eq!(step.table_row, position);
         assert!(step.mast.is_some());
     }
+}
+
+/// A tool displacement that rounds to zero prints `0.00`, never `-0.00`: the millimetre
+/// figures of the tool line go through the signed-zero-safe formatter.
+#[test]
+fn a_tool_displacement_that_rounds_to_zero_has_no_sign() {
+    let mut design = Design::concave_fixture();
+    design.girdle_diameter_mm = Some(6.5);
+    design.concave_tiers[1].displacement[0] = -0.00005;
+    let plan = plan_of(&design);
+    let dimple = step_named(&plan, "Dimple");
+    let line = dimple
+        .tool_line
+        .as_deref()
+        .expect("a concave step has a tool line");
+    assert!(line.contains("(0.00, "), "{line}");
+    assert!(!line.contains("-0.00"), "{line}");
 }
 
 #[test]
@@ -226,28 +235,69 @@ fn sides_follow_the_solvers_blocks_not_the_sign_of_the_angle() {
     assert_eq!(StepSide::Girdle.label(), "Girdle");
 }
 
+/// A plan's step sides are the cutting sheet's own blocks: for every row the step's side is
+/// the block `row_blocks` classifies that row as, for the planar round brilliant and the
+/// concave fixture alike.
 #[test]
-fn a_tier_without_indices_is_one_facet_at_position_zero() {
-    let plan = plan_of(&round_brilliant());
-    let table = step_named(&plan, "Table");
-    assert_eq!(table.indices.len(), 1);
-    assert_eq!(table.indices[0].text, "0");
-    assert_eq!(table.indices[0].value, 0.0);
+fn the_plans_sides_are_the_sheets_blocks() {
+    use crate::cut_sheet::row_blocks;
+    for design in [round_brilliant(), Design::concave_fixture()] {
+        let plan = plan_of(&design);
+        let blocks = row_blocks(&design);
+        assert_eq!(blocks.len(), plan.steps.len());
+        for (position, (step, &block)) in plan.steps.iter().zip(&blocks).enumerate() {
+            assert_eq!(
+                step.side,
+                StepSide::from_block(block),
+                "step {} ({})",
+                position + 1,
+                step.code
+            );
+        }
+    }
 }
 
 #[test]
-fn a_design_without_solved_masts_or_tiers_has_no_plan() {
-    let design = round_brilliant();
-    assert!(
-        build_plan(&design, &[], &[]).is_none(),
-        "a stale solve is refused"
-    );
-    let empty = Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::standard_round_brilliant(),
-        Vec::new(),
-    );
-    assert!(build_plan(&empty, &[], &[]).is_none());
+fn indexless_tiers_can_be_marked_done_and_reopened_without_a_tick() {
+    let plan = plan_of(&round_brilliant_with_indexless_star());
+    assert_eq!(plan.gear_teeth, 96);
+    for name in ["Table", "Culet", "Star"] {
+        let step = step_named(&plan, name);
+        assert!(step.indices.is_empty(), "{name}");
+        let mut progress = Progress::default();
+        assert_eq!(progress.state(step), StepState::NotDone);
+
+        let mark = progress.toggle_done(step);
+        assert_eq!(
+            mark,
+            [MarkChange::Mark {
+                key: step.key.clone(),
+                signature: step.signature.clone(),
+            }],
+            "{name}"
+        );
+        apply(&mut progress, &mark);
+        assert_eq!(progress.state(step), StepState::Done);
+        assert!(!progress.chip_ticked(step, 0), "{name}");
+
+        let undo = progress.toggle_done(step);
+        assert_eq!(
+            undo,
+            [MarkChange::Unmark {
+                key: step.key.clone(),
+            }],
+            "{name}"
+        );
+        apply(&mut progress, &undo);
+        assert_eq!(progress.state(step), StepState::NotDone);
+        assert_eq!(progress, Progress::default());
+    }
+}
+
+fn round_brilliant_with_indexless_star() -> Design {
+    let mut design = round_brilliant();
+    design.tiers[1].indices.clear();
+    design
 }
 
 // ---- Keys ------------------------------------------------------------------------------------
@@ -279,7 +329,15 @@ fn keys_are_the_stable_tier_ids_and_index_keys_extend_them() {
     }
     for step in &plan.steps {
         for index in &step.indices {
-            assert_eq!(index.key, format!("{}#{}", step.key, index.text));
+            assert_eq!(
+                index.key,
+                format!("{}#{}", step.key, format_index_value(index.value)),
+                "the tick key keeps the value form, not the printed sheet's text"
+            );
+            assert_eq!(
+                index.text,
+                format_sheet_index_on_gear(index.value, plan.gear_teeth)
+            );
         }
     }
 }
@@ -304,138 +362,6 @@ fn a_moved_or_renamed_tier_keeps_its_key() {
     renamed.tiers[1].name = "Big Star".to_owned();
     let after = plan_of(&renamed);
     assert_eq!(step_named(&after, "Big Star").key, star_key);
-}
-
-// ---- Signatures ------------------------------------------------------------------------------
-
-fn signature(design: &Design, name: &str) -> String {
-    step_named(&plan_of(design), name).signature.clone()
-}
-
-#[test]
-fn a_signature_is_sixteen_hex_digits_and_the_same_every_time() {
-    let design = round_brilliant();
-    let first = plan_of(&design);
-    let second = plan_of(&design);
-    assert_eq!(first, second);
-    for step in &first.steps {
-        assert_eq!(step.signature.len(), 16);
-        assert!(step.signature.bytes().all(|b| b.is_ascii_hexdigit()));
-    }
-    let mut unique: Vec<&str> = first.steps.iter().map(|s| s.signature.as_str()).collect();
-    unique.sort_unstable();
-    unique.dedup();
-    assert_eq!(
-        unique.len(),
-        first.steps.len(),
-        "different tiers fingerprint differently"
-    );
-}
-
-#[test]
-fn the_signature_changes_with_the_angle() {
-    let design = round_brilliant();
-    let mut changed = design.clone();
-    changed.tiers[5].angle_deg = -40.5;
-    assert_ne!(
-        signature(&design, "Pavilion Main"),
-        signature(&changed, "Pavilion Main")
-    );
-    assert_eq!(
-        signature(&design, "Table"),
-        signature(&changed, "Table"),
-        "another tier keeps its mark"
-    );
-}
-
-#[test]
-fn the_signature_changes_with_the_indices_but_not_their_order() {
-    let design = round_brilliant();
-    let mut added = design.clone();
-    added.tiers[2].indices.push(3.0);
-    assert_ne!(
-        signature(&design, "Crown Main"),
-        signature(&added, "Crown Main")
-    );
-
-    let mut reordered = design.clone();
-    reordered.tiers[2].indices.reverse();
-    assert_eq!(
-        signature(&design, "Crown Main"),
-        signature(&reordered, "Crown Main"),
-        "the same positions in another order are the same cut"
-    );
-}
-
-#[test]
-fn the_signature_changes_with_the_depth_and_the_cheater_offset() {
-    let mut design = Design::concave_fixture();
-    let before = plan_of(&design);
-    design.girdle_diameter_mm = Some(7.0);
-    let after = plan_of(&design);
-
-    let flat = TierRef::Flat(1);
-    assert!(
-        step_for(&before, flat).depth_mm.is_some(),
-        "the fixture has a girdle diameter, so a depth in millimeters"
-    );
-    assert_ne!(
-        step_for(&before, flat).depth_mm,
-        step_for(&after, flat).depth_mm
-    );
-    assert_ne!(
-        step_for(&before, flat).signature,
-        step_for(&after, flat).signature,
-        "a different depth is a different cut"
-    );
-    assert_ne!(
-        step_named(&before, "Groove").signature,
-        step_named(&after, "Groove").signature,
-        "so is a tool of a different size in millimeters"
-    );
-
-    let mut with_offset = round_brilliant();
-    let plain = signature(&with_offset, "Star");
-    with_offset.cheater_offsets_deg.insert(1, 1.5);
-    let offset_plan = plan_of(&with_offset);
-    assert_eq!(
-        step_named(&offset_plan, "Star").cheater_offset_deg,
-        Some(1.5)
-    );
-    assert_ne!(step_named(&offset_plan, "Star").signature, plain);
-}
-
-#[test]
-fn a_note_a_rename_and_the_instructions_leave_the_signature_alone() {
-    let design = round_brilliant();
-    let plain = plan_of(&design);
-
-    let mut noted = design.clone();
-    noted.tier_notes.insert(2, "  go slowly here  ".to_owned());
-    let noted_plan = plan_of(&noted);
-    assert_eq!(
-        step_named(&noted_plan, "Crown Main").notes,
-        "go slowly here"
-    );
-    assert_eq!(
-        step_named(&noted_plan, "Crown Main").signature,
-        step_named(&plain, "Crown Main").signature
-    );
-
-    let mut renamed = design;
-    renamed.tiers[2].name = "Crown Mains".to_owned();
-    let renamed_plan = plan_of(&renamed);
-    assert_eq!(
-        step_named(&renamed_plan, "Crown Mains").signature,
-        step_named(&plain, "Crown Main").signature
-    );
-
-    let mut fixture = Design::concave_fixture();
-    let before = signature(&fixture, "Dimple");
-    fixture.concave_tiers[1].instructions = "Stop when the facet is polished".to_owned();
-    assert_eq!(signature(&fixture, "Dimple"), before);
-    fixture.concave_tiers[1].displacement[2] = 0.05;
-    assert_ne!(signature(&fixture, "Dimple"), before, "the tool moved");
 }
 
 // ---- Progress --------------------------------------------------------------------------------
@@ -596,11 +522,15 @@ fn a_tick_made_before_the_step_changed_is_not_kept() {
 fn a_chip_past_the_last_index_changes_nothing() {
     let plan = plan_of(&round_brilliant());
     let progress = Progress::default();
-    // The table lists no index, so it has exactly one chip (position 0); chip 5 is past it.
-    let table = step_named(&plan, "Table");
-    assert_eq!(table.indices.len(), 1);
-    assert_eq!(progress.toggle_chip(table, 5), Vec::new());
-    assert!(!progress.chip_ticked(table, 5));
+    for (name, first_missing_chip) in [("Table", 0), ("Crown Main", 8)] {
+        let step = step_named(&plan, name);
+        assert_eq!(step.indices.len(), first_missing_chip);
+        assert_eq!(
+            progress.toggle_chip(step, first_missing_chip),
+            [] as [MarkChange; 0]
+        );
+        assert!(!progress.chip_ticked(step, first_missing_chip));
+    }
 }
 
 #[test]
@@ -648,13 +578,16 @@ fn a_page_reads_like_the_cutting_sheet_row() {
     );
     assert_eq!(page.side, "Crown");
     assert_eq!(page.angle, "34.50°");
+    assert_eq!(page.index_cell, "96, 12, 24, 36, 48, 60, 72, 84");
     assert_eq!(page.chips.len(), 8);
-    assert_eq!(page.chips[0].text, "0");
-    assert!(page.chips.iter().all(|chip| !chip.ticked));
     assert_eq!(
-        page.depth, "Mast 0.5900",
-        "no girdle diameter, so no millimeters"
+        page.chips[0].text, "96",
+        "tooth 0 is the gear's tooth count"
     );
+    assert_eq!(page.chips[1].text, "12");
+    assert!(page.chips.iter().all(|chip| !chip.ticked));
+    assert_eq!(page.depth, "", "no girdle width, so no millimeters");
+    assert_eq!(page.mast, "0.5900");
     assert_eq!(page.cheater, "");
     assert_eq!(page.tool, "");
     assert_eq!(page.state, StepState::NotDone);
@@ -675,8 +608,12 @@ fn a_page_shows_depth_in_millimetres_the_cheater_offset_and_the_tool() {
         .position(|step| step.cheater_offset_deg.is_some())
         .expect("the offset tier has a step");
     let page = StepPage::new(&plan.steps, flat, &progress).expect("a page");
-    assert!(page.depth.starts_with("Depth ") && page.depth.contains(" mm  ·  mast "));
-    assert_eq!(page.cheater, "Cheater offset +1.50°");
+    let millimeters = page.depth.strip_suffix(" mm").expect("a depth in millimeters");
+    assert!(millimeters.parse::<f64>().is_ok(), "{}", page.depth);
+    assert_eq!(page.mast.split_once('.').map(|(_, decimals)| decimals.len()), Some(4));
+    assert!(page.mast.parse::<f64>().is_ok(), "{}", page.mast);
+    assert_eq!(page.cheater, "+1.50°");
+    assert_eq!(page.tool, "");
 
     let groove = plan
         .steps
@@ -685,7 +622,52 @@ fn a_page_shows_depth_in_millimetres_the_cheater_offset_and_the_tool() {
         .expect("groove");
     let page = StepPage::new(&plan.steps, groove, &progress).expect("a page");
     assert_eq!(page.depth, "", "a tool cut has no mast");
-    assert!(page.tool.starts_with("Tool CYL"), "{}", page.tool);
+    assert_eq!(page.mast, "");
+    assert!(page.tool.starts_with("CYL  ·  azimuth "), "{}", page.tool);
+}
+
+/// A cheater offset that rounds to zero prints without a sign: `0.00°`, never `-0.00°`.
+#[test]
+fn a_cheater_offset_that_rounds_to_zero_has_no_sign() {
+    let mut design = Design::concave_fixture();
+    design.cheater_offsets_deg.insert(1, -0.001);
+    let plan = plan_of(&design);
+    let position = plan
+        .steps
+        .iter()
+        .position(|step| step.cheater_offset_deg.is_some())
+        .expect("the offset tier has a step");
+    assert_eq!(plan.steps[position].cheater_offset_deg, Some(-0.001));
+    let page = StepPage::new(&plan.steps, position, &Progress::default()).expect("a page");
+    assert_eq!(page.cheater, "0.00°");
+}
+
+#[test]
+fn the_depth_line_needs_a_girdle_width_for_millimeters() {
+    let with = Design::concave_fixture();
+    let mut without = with.clone();
+    without.girdle_diameter_mm = None;
+    for (design, has_width) in [(with, true), (without, false)] {
+        let plan = plan_of(&design);
+        let progress = Progress::default();
+        let page_of = |concave: bool| {
+            let position = plan
+                .steps
+                .iter()
+                .position(|step| step.tool_line.is_some() == concave)
+                .expect("the fixture has flat and concave steps");
+            StepPage::new(&plan.steps, position, &progress).expect("a page")
+        };
+        let flat = page_of(false);
+        if has_width {
+            assert!(flat.depth.ends_with(" mm"), "{}", flat.depth);
+        } else {
+            assert_eq!(flat.depth, "");
+        }
+        assert!(flat.mast.parse::<f64>().is_ok(), "{}", flat.mast);
+        assert_eq!(page_of(true).depth, "");
+        assert_eq!(page_of(true).mast, "");
+    }
 }
 
 #[test]
@@ -758,90 +740,9 @@ fn the_progress_line_counts_done_and_changed_steps() {
     assert_eq!(progress_fraction(&[], &progress), 0.0);
 }
 
-// ---- Index wheel -----------------------------------------------------------------------------
-
-#[test]
-fn the_wheel_puts_position_zero_at_the_top_and_counts_clockwise() {
-    let plan = plan_of(&round_brilliant());
-    let progress = Progress::default();
-    // Main facets sit at 0, 12, 24, ... on the 96-tooth gear.
-    let wheel = IndexWheel::new(plan.gear_teeth, step_named(&plan, "Crown Main"), &progress);
-    assert_eq!(wheel.marks.len(), 8);
-
-    let top = &wheel.marks[0];
-    assert!((top.x - 0.5).abs() < 1e-5, "{}", top.x);
-    assert!((top.y - 0.12).abs() < 1e-5, "{}", top.y);
-    // Position 24 of 96 is a quarter turn: 3 o'clock.
-    let right = &wheel.marks[2];
-    assert!((right.x - 0.88).abs() < 1e-5, "{}", right.x);
-    assert!((right.y - 0.5).abs() < 1e-5, "{}", right.y);
-    // Position 48 is the bottom.
-    let bottom = &wheel.marks[4];
-    assert!((bottom.x - 0.5).abs() < 1e-5 && (bottom.y - 0.88).abs() < 1e-5);
-    assert_eq!(top.label, "0");
-    assert_eq!(wheel.marks[1].label, "12");
-}
-
-#[test]
-fn the_wheel_draws_ticks_spokes_and_the_scale() {
-    let plan = plan_of(&round_brilliant());
-    let step = step_named(&plan, "Crown Main");
-    let wheel = IndexWheel::new(96, step, &Progress::default());
-
-    // Every sixth tooth is major (16 arcs), the other 80 are minor.
-    assert_eq!(wheel.major_ticks.matches('M').count(), 16);
-    assert_eq!(wheel.minor_ticks.matches('M').count(), 80);
-    assert_eq!(wheel.spokes.matches('M').count(), step.indices.len());
-    assert_eq!(wheel.scale.len(), 16);
-    assert_eq!(wheel.scale[1].label, "6");
-}
-
-#[test]
-fn the_wheel_marks_ticked_indices_and_drops_labels_when_crowded() {
-    let plan = plan_of(&round_brilliant());
-    let step = step_named(&plan, "Girdle");
-    assert_eq!(step.indices.len(), 16);
-    let mut progress = Progress::default();
-    let changes = progress.toggle_chip(step, 2);
-    apply(&mut progress, &changes);
-
-    let wheel = IndexWheel::new(96, step, &progress);
-    assert_eq!(wheel.marks.len(), 16);
-    assert!(wheel.marks[2].ticked && !wheel.marks[0].ticked);
-    assert!(
-        wheel.marks.iter().all(|mark| !mark.label.is_empty()),
-        "16 are still labelled"
-    );
-
-    let mut many = step.clone();
-    many.indices.push(many.indices[0].clone());
-    let wheel = IndexWheel::new(96, &many, &Progress::default());
-    assert!(
-        wheel.marks.iter().all(|mark| mark.label.is_empty()),
-        "17 are not"
-    );
-}
-
-#[test]
-fn the_wheel_handles_odd_gears() {
-    assert_eq!(major_step(96), 6);
-    assert_eq!(major_step(64), 4);
-    assert_eq!(major_step(80), 5);
-    assert_eq!(major_step(72), 6);
-    assert_eq!(major_step(97), 8, "a prime has no even arcs");
-    assert_eq!(major_step(5), 1);
-
-    let plan = plan_of(&round_brilliant());
-    let empty = IndexWheel::new(0, &plan.steps[0], &Progress::default());
-    assert!(empty.marks.is_empty() && empty.minor_ticks.is_empty() && empty.scale.is_empty());
-
-    // A fine gear draws every few teeth only, never more than 192 minor ticks.
-    let fine = IndexWheel::new(360, &plan.steps[0], &Progress::default());
-    assert!(fine.minor_ticks.matches('M').count() <= 192);
-
-    // A position past the gear wraps round, as the ring does.
-    let mut wrapped = plan.steps[0].clone();
-    wrapped.indices[0].value = 96.0;
-    let wheel = IndexWheel::new(96, &wrapped, &Progress::default());
-    assert!((wheel.marks[0].x - 0.5).abs() < 1e-5);
-}
+mod counts;
+mod indices;
+mod refusals;
+mod signatures;
+mod upgrade;
+mod wheel;

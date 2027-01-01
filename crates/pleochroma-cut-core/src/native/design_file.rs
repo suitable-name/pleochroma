@@ -9,9 +9,11 @@
 //! inside the tier's own record, never matched to a tier by array position.
 
 use super::{
+    compat_color::CompatColorMemo,
     convert::{
-        concave_tier_tables, material_selection_from_table, material_table_from_selection,
-        preform_table_from_spec, source_table_from_proportions, tier_table_from_tier,
+        LegacyColor, concave_tier_tables, material_selection_from_table,
+        material_table_from_selection, preform_table_from_spec, source_table_from_proportions,
+        tier_table_from_tier,
     },
     effects_io::{inclusions_to_write, structure_to_write, surface_columns_to_write},
     snapshot::check_custom_snapshot,
@@ -63,7 +65,7 @@ fn schedule_table_from_meta(meta: &ScheduleMeta) -> ScheduleTable {
     ScheduleTable {
         gemcad_version: meta.gemcad_version.clone(),
         gear_teeth: meta.gear_teeth,
-        gear_reference_angle: meta.gear_reference_angle,
+        gear_index_offset: meta.gear_index_offset,
         symmetry_order: meta.symmetry_order,
         mirror: meta.mirror,
         refractive_index: meta.refractive_index,
@@ -240,6 +242,7 @@ fn build_file(
     source: Option<SourceTable>,
     custom: Option<&CustomMaterialSnapshot>,
     history: &[String],
+    legacy: LegacyColor<'_>,
 ) -> DesignFile {
     let extras = design.file_extras.as_deref();
     // A design whose id list is not in step with its tiers (built by pushing onto
@@ -289,10 +292,12 @@ fn build_file(
             .with_surface(surface_columns_to_write(
                 surface,
                 extras.and_then(|keys| keys.surfaces.get(&id)),
+                f64::from(design.meta.gear_teeth_abs()),
             ))
         })
         .collect();
-    let mut material = material_table_from_selection(&design.material).with_custom(custom.cloned());
+    let mut material =
+        material_table_from_selection(&design.material, legacy).with_custom(custom.cloned());
     if let Some(extras) = extras {
         carry_material_keys(&mut material, design, extras);
     }
@@ -372,26 +377,61 @@ pub fn design_to_file(
     printed_proportions: Option<&ExternalProportions>,
     extras: &DesignExtras<'_>,
 ) -> DesignFile {
+    design_to_file_remembering(
+        design,
+        printed_proportions,
+        extras,
+        &CompatColorMemo::default(),
+    )
+}
+
+/// [`design_to_file`] for an owner that saves the same document again: the legacy color
+/// triple of a color variant is taken from `memo`, which solves only when its inputs changed.
+#[must_use]
+pub fn design_to_file_remembering(
+    design: &Design,
+    printed_proportions: Option<&ExternalProportions>,
+    extras: &DesignExtras<'_>,
+    memo: &CompatColorMemo,
+) -> DesignFile {
+    file_with_legacy(
+        design,
+        printed_proportions,
+        extras,
+        LegacyColor::Solved(memo),
+    )
+}
+
+fn file_with_legacy(
+    design: &Design,
+    printed_proportions: Option<&ExternalProportions>,
+    extras: &DesignExtras<'_>,
+    legacy: LegacyColor<'_>,
+) -> DesignFile {
     let mut meta = extras.metadata.cloned().unwrap_or_default();
     if design.ri_range_choice != RiRangeChoice::Off {
         meta.set_ri_range_choice(design.ri_range_choice);
     }
-    let mut file = build_file(
+    build_file(
         design,
         printed_proportions.map(source_table_from_proportions),
         extras.custom_material,
         extras.history_entries,
+        legacy,
     )
     .with_meta(meta)
-    .with_attachments(extras.attachments);
-    if let Some(keys) = design.file_extras.as_deref() {
-        for table in &mut file.attachments {
-            if let Some(unknown) = keys.attachments.get(&table.name) {
-                table.unknown.clone_from(unknown);
-            }
-        }
-    }
-    file
+    // Each blob carries what its own entry held beyond this build's fields.
+    .with_attachments(extras.attachments)
+}
+
+/// The file record that names `design`, for an identity key.
+///
+/// It is [`design_to_file`] without the legacy color triple of a color variant. The triple is a
+/// function of the variant and the host, which the record holds, so it adds nothing to an
+/// identity and costs a solve per call. The record is not a design file to write: use [`design_to_file`] for that.
+#[must_use]
+pub fn design_to_identity_file(design: &Design) -> DesignFile {
+    file_with_legacy(design, None, &DesignExtras::default(), LegacyColor::Omitted)
 }
 
 /// What [`design_to_string`] and [`design_to_string_with_draft`] check of the design itself:
@@ -470,7 +510,25 @@ pub fn design_to_string_with_draft(
     extras: &DesignExtras<'_>,
     draft: bool,
 ) -> Result<String, DesignFileError> {
+    let memo = CompatColorMemo::default();
+    design_to_string_remembering(design, printed_proportions, extras, draft, &memo)
+}
+
+/// [`design_to_string_with_draft`] for an owner that saves the same document again, see
+/// [`design_to_file_remembering`]. The text is the same as without a memo.
+///
+/// # Errors
+///
+/// The same as [`design_to_string`].
+pub fn design_to_string_remembering(
+    design: &Design,
+    printed_proportions: Option<&ExternalProportions>,
+    extras: &DesignExtras<'_>,
+    draft: bool,
+    memo: &CompatColorMemo,
+) -> Result<String, DesignFileError> {
     check_design_for_save(design)?;
-    let file = design_to_file(design, printed_proportions, extras).with_draft(draft);
+    let file =
+        design_to_file_remembering(design, printed_proportions, extras, memo).with_draft(draft);
     design_file_to_string(&file)
 }

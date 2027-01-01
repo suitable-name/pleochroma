@@ -170,8 +170,6 @@ pub const CURRICULUM: &[(GuideCategory, &[&str])] = &[
             "library-planner-results",
             "library-planner-saved-plans",
             "library-planner-open-in-editor",
-            "library-rough-color-wizard",
-            "library-rough-color-in-planner",
             "planning-override-orientation",
         ],
     ),

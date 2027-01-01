@@ -144,12 +144,16 @@ fn sample_design() -> DesignRecord {
     }
 }
 
+/// the sample design holds a non-default value in every field (`competition_diagram`,
+/// the notes and the tool line included), so the round-trip of every response variant catches
+/// a dropped field.
 #[test]
 fn library_response_variants_round_trip() {
     for resp in [
         LibraryResponse::SearchResults {
             items: vec![sample_summary()],
             excluded_for_missing_curves: 0,
+            matched_count: 1,
         },
         LibraryResponse::FilterOptions {
             shapes: vec!["Round".to_string()],
@@ -204,12 +208,27 @@ fn library_response_variants_round_trip() {
             content: b"version = 2\n".to_vec(),
         },
         LibraryResponse::DesignNativeNotAvailable,
+        LibraryResponse::IncompleteDesign {
+            record: Box::new(sample_design()),
+            left_out: vec!["design 42, attachment 7".to_string()],
+        },
+        LibraryResponse::IncompleteFilterOptions {
+            shapes: vec!["Round".to_string()],
+            gears: Vec::new(),
+            ranges: AttributeRangesWire {
+                ri: (1.4, 2.5),
+                lw_ratio: (0.8, 1.5),
+                volume: (0.1, 1.0),
+                facets: (20, 200),
+            },
+            left_out: vec!["design 42, the volume value".to_string()],
+        },
     ] {
         assert_eq!(round_trip(&resp), resp);
     }
 }
 
-/// The new tail fields of the records survive the wire and are the last field of each type,
+/// the new tail fields of the records survive the wire and are the last field of each type,
 /// so an older layout does not decode as the current one.
 #[test]
 fn the_concave_fields_are_the_tail_of_the_design_record_and_the_angle_row() {
@@ -241,7 +260,7 @@ fn the_concave_fields_are_the_tail_of_the_design_record_and_the_angle_row() {
     );
 }
 
-/// A [`LibraryRequest::SearchPage`] carries its tag chip, which is the last field.
+/// a [`LibraryRequest::SearchPage`] carries its tag chip, which is the last field.
 #[test]
 fn a_search_page_request_carries_its_tag_filter_last() {
     let page = |tag_filter: Option<String>| LibraryRequest::SearchPage {
@@ -316,11 +335,12 @@ fn library_response_variants_keep_their_postcard_indices() {
         message: String::new(),
         request_id: None,
     };
-    let responses: [(LibraryResponse, u8); 11] = [
+    let responses: [(LibraryResponse, u8); 13] = [
         (
             LibraryResponse::SearchResults {
                 items: Vec::new(),
                 excluded_for_missing_curves: 0,
+                matched_count: 0,
             },
             0,
         ),
@@ -374,6 +394,27 @@ fn library_response_variants_keep_their_postcard_indices() {
             9,
         ),
         (LibraryResponse::DesignNativeNotAvailable, 10),
+        (
+            LibraryResponse::IncompleteDesign {
+                record: Box::new(sample_design()),
+                left_out: Vec::new(),
+            },
+            11,
+        ),
+        (
+            LibraryResponse::IncompleteFilterOptions {
+                shapes: Vec::new(),
+                gears: Vec::new(),
+                ranges: AttributeRangesWire {
+                    ri: (1.0, 2.0),
+                    lw_ratio: (1.0, 2.0),
+                    volume: (1.0, 2.0),
+                    facets: (1, 2),
+                },
+                left_out: Vec::new(),
+            },
+            12,
+        ),
     ];
     for (response, index) in &responses {
         assert_eq!(first_byte(response), *index, "{response:?}");
@@ -507,6 +548,7 @@ fn search_results_exclusion_count_survives_the_wire() {
     let resp = LibraryResponse::SearchResults {
         items: vec![sample_summary()],
         excluded_for_missing_curves: 17,
+        matched_count: 1,
     };
     let decoded = round_trip(&resp);
     assert_eq!(decoded, resp);
@@ -518,6 +560,19 @@ fn search_results_exclusion_count_survives_the_wire() {
         panic!("expected SearchResults, got {decoded:?}");
     };
     assert_eq!(excluded_for_missing_curves, 17);
+}
+
+/// The match count of a search reply survives the wire, its largest value included.
+#[test]
+fn a_search_reply_keeps_its_matched_count_on_the_wire() {
+    for matched_count in [0, 12_000, u32::MAX] {
+        let resp = LibraryResponse::SearchResults {
+            items: vec![sample_summary()],
+            excluded_for_missing_curves: 0,
+            matched_count,
+        };
+        assert_eq!(round_trip(&resp), resp);
+    }
 }
 
 /// [`LibraryRequest::FetchDesignSource`] round-trips its `entry_id`, pinned by name as well

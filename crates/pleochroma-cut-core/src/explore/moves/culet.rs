@@ -1,19 +1,24 @@
-//! M1, culet facets (blueprint 3.5): new facets on the pavilion near the culet.
+//! M1, culet facets: new facets on the pavilion near the culet.
 //!
 //! The new tier is appended after the tiers already cut, so it cannot change what an earlier tier
 //! meets. It is added as a `MeetExisting` tier to read the stone as cut, then moved onto a corner of
-//! that stone (H1). Only corners in the inner part of the stone count, so the new facets stay near the
+//! that stone. Only corners in the inner part of the stone count, so the new facets stay near the
 //! culet. The seed grid is index set, angle step and corner rank, in that nesting, rank outermost.
 
 use super::{Applicability, BuildRefusal, Move, Seed, SeedLimits};
 use crate::{
-    design::{ConstraintTier, Design, PickCorner, is_horizontal_angle, tier_plane_ranges},
+    design::{
+        AlignedMasts, ConstraintTier, Design, PickCorner, is_horizontal_angle,
+        tier_plane_ranges_aligned,
+    },
     edit::Edit,
     explore::{
         base::{BaseAnalysis, read_stone, tier_codes},
+        gate::check,
         helpers::{depth_candidates, index_candidates, new_angle_is_safe, next_free_name},
         types::{GateFailure, GateFailureKind, MoveFamily, MoveParams, WeaknessKind},
     },
+    manufacturability::{DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, polygon_area},
     optics_hints::SAFE_MARGIN_DEG,
     orbit::{OrbitUnit, orbit_units},
 };
@@ -41,7 +46,7 @@ const SAME_MAST: f64 = 1e-6;
 /// A new facet may reach this much past the radius limit and still count as inside (rounding).
 const RADIUS_SLACK: f64 = 1e-6;
 
-/// The weaknesses M1 is tried for (blueprint 3.6).
+/// The weaknesses M1 is tried for.
 const ADDRESSED: [WeaknessKind; 5] = [
     WeaknessKind::ViewerReflection,
     WeaknessKind::OneNoteCenter,
@@ -173,21 +178,32 @@ fn choose_corner(
     corners.into_iter().nth(rank).ok_or(BuildRefusal::NoCorner)
 }
 
-/// Whether the new tier has a live facet and every vertex of its facets is inside `limit`.
+/// Whether the new tier has a facet of real size and every vertex of its facets is inside `limit`.
+///
+/// A facet is of real size when its area reaches the gate's own undersized threshold
+/// ([`DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2`] of the stone's width squared). A corner whose cut
+/// leaves the whole tier at slivers (or none at all) is no candidate: the gate would refuse every
+/// seed of it, and it must not take a place of the seed budget ahead of a corner that keeps the
+/// tier.
 fn facets_inside(design: &Design, solved: &[SolvedTier], tier: usize, limit: f64) -> bool {
     let Some(reading) = read_stone(design, solved) else {
         return false;
     };
-    let ranges = tier_plane_ranges(design, solved);
+    let Some(masts) = AlignedMasts::new(design, solved) else {
+        return false;
+    };
+    let ranges = tier_plane_ranges_aligned(design, &masts);
     let Some(range) = ranges.get(tier) else {
         return false;
     };
+    let width = reading.metrics.width_axis;
+    let smallest = DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2 * width * width;
     let mut live = false;
     for (plane, ring) in &reading.mesh.rings {
         if ring.len() < 3 || !range.contains(plane) {
             continue;
         }
-        live = true;
+        live |= polygon_area(ring) >= smallest;
         if ring
             .iter()
             .any(|point| point.x.hypot(point.z) > limit * (1.0 + RADIUS_SLACK))
@@ -196,6 +212,24 @@ fn facets_inside(design: &Design, solved: &[SolvedTier], tier: usize, limit: f64
         }
     }
     live
+}
+
+/// Whether the gate refuses `seed` for an undersized or vanished facet on the seed's new tier.
+///
+/// The seed is judged by the gate itself, so the screen reads the very stone the gate reads (the
+/// gate may snap the depths onto their meet points first, which `build` does not). Such a corner
+/// leaves the new tier at slivers or nothing and must not spend a place of the seed budget (test
+/// ).
+fn collapses_its_tier(base: &BaseAnalysis, seed: &Seed) -> bool {
+    let Some(new_tier) = seed.design.tiers.len().checked_sub(1) else {
+        return false;
+    };
+    check(base, &seed.design, MoveFamily::Culet).is_err_and(|failure| {
+        matches!(
+            failure.kind,
+            GateFailureKind::UndersizedFacet | GateFailureKind::VanishedFacet
+        ) && failure.tiers.contains(&new_tier)
+    })
 }
 
 /// What the move did, for the sentence and the cache key.
@@ -320,6 +354,9 @@ impl Move for CuletFacets {
                     let Ok(mut seed) = build(base, &params) else {
                         continue;
                     };
+                    if collapses_its_tier(base, &seed) {
+                        continue;
+                    }
                     seed.params.ordinal = seeds.len();
                     seeds.push(seed);
                 }

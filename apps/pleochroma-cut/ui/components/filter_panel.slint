@@ -1,15 +1,17 @@
 import { Slider, ComboBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { PerformanceFilterRow } from "../types.slint";
 import { LibraryModel } from "../models/library.slint";
 import { RemoteWorkerModel } from "../models/remote_worker.slint";
 import { GuideModel } from "../models/guide.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
 import { TipButton } from "compact_controls.slint";
+import { TipBox } from "tip_box.slint";
 import { ToggleRow } from "toggle_switch.slint";
 import { ChipToggle } from "chip_toggle.slint";
 import { TouchButton } from "touch_button.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPopover } from "@pleochroma-kit/components/kit/menu.slint";
 
 // One attribute's min/max range control: a "min – max" readout above two stacked sliders, since
 // Slint has no dual-handle slider. Each slider's `minimum`/`maximum` is the catalogue's data
@@ -25,23 +27,30 @@ component RangeRow inherits VerticalLayout {
     in property <color> accent: Theme.accent-cyan;
     in property <float> bound_min: 0.0;
     in property <float> bound_max: 1.0;
+    // The arrow-key and accessibility step; the data's own precision. The readout shows as many
+    // decimals.
+    in property <float> step: 1.0;
     in-out property <float> value_min: 0.0;
     in-out property <float> value_max: 1.0;
-    // Facet counts display as whole numbers; every other attribute rounds to 2dp.
-    in property <bool> is_integer: false;
+    // Whether the cutter set each end himself (a drag of its handle, or the other handle
+    // pushing it along). An end he set on the data edge still filters: see `LibraryModel`.
+    in-out property <bool> min_explicit: false;
+    in-out property <bool> max_explicit: false;
     callback changed();
+
+    // Decimals of the readout: as many as `step` has (1, 0.01 or 0.001), so every step shows. The
+    // limits lie between the steps, because 0.01 is not exact.
+    property <int> decimals: root.step > 0.1 ? 0 : root.step > 0.005 ? 2 : 3;
+    pure function shown(value: float) -> string { return value.to-fixed(root.decimals); }
 
     spacing: 5px;
 
     Rectangle {
         height: label_row.preferred-height;
         accessible-role: AccessibleRole.text;
-        accessible-label: root.label + " from "
-            + (root.is_integer ? Math.round(root.value_min) : Math.round(root.value_min * 100) / 100)
-            + " to "
-            + (root.is_integer ? Math.round(root.value_max) : Math.round(root.value_max * 100) / 100);
+        accessible-label: root.label + " from " + root.shown(root.value_min) + " to " + root.shown(root.value_max);
         accessible-description: root.hint;
-        Tooltip { text: @markdown("\{root.hint} Drag either handle to narrow the range. The ends of the bar are the lowest and highest values in your library."); }
+        Tooltip { TooltipText { text: @markdown("\{root.hint} Drag either handle to narrow the range. The ends of the bar are the lowest and highest values in your library."); } }
         label_row := HorizontalLayout {
             spacing: 6px;
             alignment: space-between;
@@ -58,9 +67,7 @@ component RangeRow inherits VerticalLayout {
             }
 
             Text {
-                text: (root.is_integer ? Math.round(root.value_min) : Math.round(root.value_min * 100) / 100)
-                    + " – "
-                    + (root.is_integer ? Math.round(root.value_max) : Math.round(root.value_max * 100) / 100);
+                text: root.shown(root.value_min) + " – " + root.shown(root.value_max);
                 font-size: 11px;
                 font-weight: 700;
                 color: root.accent;
@@ -68,28 +75,40 @@ component RangeRow inherits VerticalLayout {
         }
     }
 
-    slider-label := Slider {
-        minimum: root.bound_min;
-        maximum: root.bound_max;
-        value <=> root.value_min;
-        accessible-label: root.label + ", lowest value to keep";
-        changed(v) => {
-            if v > root.value_max {
-                root.value_max = v;
+    TipBox {
+        hint: "The lowest value to keep.";
+        Slider {
+            minimum: root.bound_min;
+            maximum: root.bound_max;
+            step: root.step;
+            value <=> root.value_min;
+            accessible-label: root.label + ", lowest value to keep";
+            changed(v) => {
+                root.min_explicit = true;
+                if v > root.value_max {
+                    root.value_max = v;
+                    root.max_explicit = true;
+                }
+                root.changed();
             }
-            root.changed();
         }
     }
-    slider-label-2 := Slider {
-        minimum: root.bound_min;
-        maximum: root.bound_max;
-        value <=> root.value_max;
-        accessible-label: root.label + ", highest value to keep";
-        changed(v) => {
-            if v < root.value_min {
-                root.value_min = v;
+    TipBox {
+        hint: "The highest value to keep.";
+        Slider {
+            minimum: root.bound_min;
+            maximum: root.bound_max;
+            step: root.step;
+            value <=> root.value_max;
+            accessible-label: root.label + ", highest value to keep";
+            changed(v) => {
+                root.max_explicit = true;
+                if v < root.value_min {
+                    root.value_min = v;
+                    root.min_explicit = true;
+                }
+                root.changed();
             }
-            root.changed();
         }
     }
 }
@@ -126,25 +145,15 @@ export component FilterPanel inherits PopupWindow {
     // list opened from the panel is the topmost popup, so picking in it keeps the panel open.
     close-policy: PopupClosePolicy.close-on-click-outside;
 
-    function reset() {
-        LibraryModel.ri_filter_min = LibraryModel.ri_bounds_min;
-        LibraryModel.ri_filter_max = LibraryModel.ri_bounds_max;
-        LibraryModel.lw_filter_min = LibraryModel.lw_bounds_min;
-        LibraryModel.lw_filter_max = LibraryModel.lw_bounds_max;
-        LibraryModel.volume_filter_min = LibraryModel.volume_bounds_min;
-        LibraryModel.volume_filter_max = LibraryModel.volume_bounds_max;
-        LibraryModel.facets_filter_min = LibraryModel.facets_bounds_min;
-        LibraryModel.facets_filter_max = LibraryModel.facets_bounds_max;
-        LibraryModel.ri_tolerance_enabled = false;
-        LibraryModel.ri_tolerance_center = LibraryModel.ri_material_default;
-        LibraryModel.ri_tolerance_value = 0.02;
-        LibraryModel.show_ignored = false;
-        LibraryModel.local_only_filter = false;
-        LibraryModel.performance_filters_clear();
-        LibraryModel.filters_changed();
-    }
+    // The range of the RI Match tolerance slider follows the library and is never inverted: a
+    // library whose RI span is under .002 still offers .001. The stored center and tolerance are
+    // the cutter's own and do not follow it.
+    property <float> tolerance_max: Math.max(0.001, (LibraryModel.ri_bounds_max - LibraryModel.ri_bounds_min) / 2);
 
-    // "N of M matching designs shown"/"N designs match" --
+    // The one definition of Reset, beside the one of "a filter is on" (`LibraryModel`).
+    function reset() { LibraryModel.reset_filters(); }
+
+    // "N of M matching designs shown", "1 design matches" or "N designs match" --
     // `LibraryModel.matched_count` is the real, uncapped match count for the active
     // search/filters; `diagram_list.length` is the shown page, capped at
     // `SEARCH_RESULT_CAP` (1000). Comparing either against `total_count` (the
@@ -153,7 +162,7 @@ export component FilterPanel inherits PopupWindow {
     pure function match_summary() -> string {
         return LibraryModel.diagram_list.length < LibraryModel.matched_count
             ? LibraryModel.diagram_list.length + " of " + LibraryModel.matched_count + " matching designs shown"
-            : LibraryModel.matched_count + " design" + (LibraryModel.matched_count == 1 ? "" : "s") + " match";
+            : LibraryModel.matched_count + (LibraryModel.matched_count == 1 ? " design matches" : " designs match");
     }
     width: 360px;
     // Content-driven height, capped by `panel_max_height` (set by the header to the room below
@@ -161,27 +170,10 @@ export component FilterPanel inherits PopupWindow {
     in property <length> panel_max_height: 100000px;
     height: min(content.preferred-height, root.panel_max_height);
 
-    Rectangle {
-        background: Theme.popup-surface;
-        border-radius: Theme.radius-md;
-        border-width: 1px;
-        border-color: Theme.border-dialog;
-        drop-shadow-blur: 24px;
-        drop-shadow-color: Theme.modal-shadow;
-        drop-shadow-offset-y: 6px;
-        accessible-role: AccessibleRole.groupbox;
-        accessible-label: "Advanced Filters";
-
-        // Escape closes the panel from the keyboard; the panel takes the focus as it opens.
-        panel_focus := FocusScope {
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    root.close();
-                    return accept;
-                }
-                reject
-            }
+    // The popover takes the focus as it opens and closes on Escape.
+    KitPopover {
+        title: "Advanced Filters";
+        close => { root.close(); }
 
         // The body scrolls when the popup is capped to the window (`panel_max_height`).
         panel_scroll := ScrollView {
@@ -253,8 +245,11 @@ export component FilterPanel inherits PopupWindow {
             accent: Theme.accent-cyan;
             bound_min: LibraryModel.ri_bounds_min;
             bound_max: LibraryModel.ri_bounds_max;
+            step: 0.01;
             value_min <=> LibraryModel.ri_filter_min;
             value_max <=> LibraryModel.ri_filter_max;
+            min_explicit <=> LibraryModel.ri_min_explicit;
+            max_explicit <=> LibraryModel.ri_max_explicit;
             changed => { LibraryModel.filters_changed(); }
         }
 
@@ -265,8 +260,11 @@ export component FilterPanel inherits PopupWindow {
             accent: Theme.accent-purple;
             bound_min: LibraryModel.lw_bounds_min;
             bound_max: LibraryModel.lw_bounds_max;
+            step: 0.01;
             value_min <=> LibraryModel.lw_filter_min;
             value_max <=> LibraryModel.lw_filter_max;
+            min_explicit <=> LibraryModel.lw_min_explicit;
+            max_explicit <=> LibraryModel.lw_max_explicit;
             changed => { LibraryModel.filters_changed(); }
         }
 
@@ -277,8 +275,11 @@ export component FilterPanel inherits PopupWindow {
             accent: Theme.accent-emerald;
             bound_min: LibraryModel.volume_bounds_min;
             bound_max: LibraryModel.volume_bounds_max;
+            step: 0.001;
             value_min <=> LibraryModel.volume_filter_min;
             value_max <=> LibraryModel.volume_filter_max;
+            min_explicit <=> LibraryModel.volume_min_explicit;
+            max_explicit <=> LibraryModel.volume_max_explicit;
             changed => { LibraryModel.filters_changed(); }
         }
 
@@ -291,7 +292,8 @@ export component FilterPanel inherits PopupWindow {
             bound_max: LibraryModel.facets_bounds_max;
             value_min <=> LibraryModel.facets_filter_min;
             value_max <=> LibraryModel.facets_filter_max;
-            is_integer: true;
+            min_explicit <=> LibraryModel.facets_min_explicit;
+            max_explicit <=> LibraryModel.facets_max_explicit;
             changed => { LibraryModel.filters_changed(); }
         }
 
@@ -309,10 +311,7 @@ export component FilterPanel inherits PopupWindow {
                 hint: "Find designs whose refractive index is close to one value, for example the material you are cutting. It works together with the range above.";
                 checked: LibraryModel.ri_tolerance_enabled;
                 label_color: Theme.accent-emerald;
-                toggled => {
-                    LibraryModel.ri_tolerance_enabled = !LibraryModel.ri_tolerance_enabled;
-                    LibraryModel.filters_changed();
-                }
+                toggled => { LibraryModel.toggle_ri_match(); }
             }
 
             if LibraryModel.ri_tolerance_enabled: VerticalLayout {
@@ -347,27 +346,39 @@ export component FilterPanel inherits PopupWindow {
                             hint: "Set the center to the refractive index of the material the viewport is showing.";
                             ring_radius: 3px;
                             clicked => {
-                                LibraryModel.ri_tolerance_center = LibraryModel.ri_material_default;
+                                LibraryModel.ri_center_chosen = false;
+                                LibraryModel.ri_tolerance_center = LibraryModel.ri_center_for(LibraryModel.ri_material_default);
                                 LibraryModel.filters_changed();
                             }
                         }
                     }
                 }
                 Text { text: "Center"; font-size: 9px; color: Theme.text-muted; }
-                Slider {
-                    minimum: LibraryModel.ri_bounds_min;
-                    maximum: LibraryModel.ri_bounds_max;
-                    value <=> LibraryModel.ri_tolerance_center;
-                    accessible-label: "RI Match Center";
-                    changed => { LibraryModel.filters_changed(); }
+                TipBox {
+                    hint: "The refractive index to look for.";
+                    Slider {
+                        minimum: LibraryModel.ri_bounds_min;
+                        maximum: LibraryModel.ri_bounds_max;
+                        step: 0.001;
+                        value <=> LibraryModel.ri_tolerance_center;
+                        accessible-label: "RI Match Center";
+                        changed => {
+                            LibraryModel.ri_center_chosen = true;
+                            LibraryModel.filters_changed();
+                        }
+                    }
                 }
                 Text { text: "Tolerance (\u{b1})"; font-size: 9px; color: Theme.text-muted; }
-                Slider {
-                    minimum: 0.001;
-                    maximum: (LibraryModel.ri_bounds_max - LibraryModel.ri_bounds_min) / 2;
-                    value <=> LibraryModel.ri_tolerance_value;
-                    accessible-label: "RI Match Tolerance, Plus or Minus";
-                    changed => { LibraryModel.filters_changed(); }
+                TipBox {
+                    hint: "How far a design's index may lie above or below the center.";
+                    Slider {
+                        minimum: 0.001;
+                        maximum: root.tolerance_max;
+                        step: 0.001;
+                        value <=> LibraryModel.ri_tolerance_value;
+                        accessible-label: "RI Match Tolerance, Plus or Minus";
+                        changed => { LibraryModel.filters_changed(); }
+                    }
                 }
             }
         }
@@ -414,37 +425,43 @@ export component FilterPanel inherits PopupWindow {
         // A flat tag set, not folders (see `migrate_tag_tables`). It ANDs with the other filters
         // here. At most one tag is active, and clicking it again clears it
         // (`active_tag_filter_name = ""`). Tags are matched by NAME, so the UI never handles a
-        // tag id (`gui::library::diagram_list::sync_tag_vocabulary_to_ui`). A remote search sends
+        // tag id (`gui::library::search::resolve_tag_filter` finds the id). A remote search sends
         // the name (`LibraryRequest::Search::tag_filter`), so this stays enabled in remote mode.
-        VerticalLayout {
-            spacing: 6px;
-            visible: LibraryModel.all_tags.length > 0;
-            Text { text: "Tags"; font-size: 11px; font-weight: 600; color: Theme.text-muted; }
-            // One scrolling row, not a wrapping grid: a wrapping grid would need height
-            // negotiation that Slint's fixed layouts do not provide in this sidebar.
-            Flickable {
-                height: 28px;
-                content-width: tag_row.preferred-width;
-                tag_row := HorizontalLayout {
-                    spacing: 4px;
-                    for tag_name[idx] in LibraryModel.all_tags: chip-toggle-l444 := ChipToggle {
-                        text: tag_name;
-                        hint: LibraryModel.active_tag_filter_name == tag_name
-                            ? "Stop showing only designs tagged " + tag_name + "."
-                            : "Show only designs tagged " + tag_name + ". Click it again to stop.";
-                        active: LibraryModel.active_tag_filter_name == tag_name;
-                        height: 24px;
-                        width: self.preferred-width;
-                        toggled => {
-                            LibraryModel.active_tag_filter_name = LibraryModel.active_tag_filter_name == tag_name ? "" : tag_name;
-                            LibraryModel.filters_changed();
+        // Mounted, not hidden: a hidden row would keep its room. An active tag is always among
+        // the chips (`gui::library::diagram_list::choices`), so the row can never hide a filter
+        // that is on.
+        if LibraryModel.all_tags.length > 0: VerticalLayout {
+            spacing: 14px;
+
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: "Tags"; font-size: 11px; font-weight: 600; color: Theme.text-muted; }
+                // One scrolling row, not a wrapping grid: a wrapping grid would need height
+                // negotiation that Slint's fixed layouts do not provide in this sidebar.
+                Flickable {
+                    height: 28px;
+                    content-width: tag_row.preferred-width;
+                    tag_row := HorizontalLayout {
+                        spacing: 4px;
+                        for tag_name[idx] in LibraryModel.all_tags: chip-toggle-l444 := ChipToggle {
+                            text: tag_name;
+                            hint: LibraryModel.active_tag_filter_name == tag_name
+                                ? "Stop showing only designs tagged " + tag_name + "."
+                                : "Show only designs tagged " + tag_name + ". Click it again to stop.";
+                            active: LibraryModel.active_tag_filter_name == tag_name;
+                            height: 24px;
+                            width: self.preferred-width;
+                            toggled => {
+                                LibraryModel.active_tag_filter_name = LibraryModel.active_tag_filter_name == tag_name ? "" : tag_name;
+                                LibraryModel.filters_changed();
+                            }
                         }
                     }
                 }
             }
-        }
 
-        Rectangle { height: 1px; background: Theme.border-dialog; }
+            Rectangle { height: 1px; background: Theme.border-dialog; }
+        }
 
         // --- TILT-PERFORMANCE SEARCH FILTERS ---
         VerticalLayout {
@@ -455,7 +472,7 @@ export component FilterPanel inherits PopupWindow {
                 accessible-role: AccessibleRole.text;
                 accessible-label: "Tilt Performance Filters";
                 accessible-description: "Keep designs by how they look when tilted, for example windowing at most 20 percent.";
-                Tooltip { text: @markdown("Keep designs by how bright, dark or see-through they look when tilted, for example \"windowing at most 20 %, worst case within ±45° of face-up\". The figures come from each design's tilt curves. See the glossary."); }
+                Tooltip { TooltipText { text: @markdown("Keep designs by how bright, dark or see-through they look when tilted, for example \"windowing at most 20 %, worst case within ±45° of face-up\". The figures come from each design's tilt curves. See the glossary."); } }
                 tilt_perf_header := HorizontalLayout {
                     spacing: 5px;
                     VerticalLayout {
@@ -516,8 +533,10 @@ export component FilterPanel inherits PopupWindow {
                     padding: 6px;
                     spacing: 4px;
                     Text {
-                        text: LibraryModel.performance_excluded_count + (LibraryModel.performance_excluded_count == 1 ? " design has" : " designs have")
-                            + " no computed tilt-performance curves, so they can't be tested against these filters and are excluded."
+                        text: LibraryModel.performance_excluded_count
+                            + (LibraryModel.performance_excluded_count == 1
+                                ? " design has no current tilt curves, so it can't be tested against these filters and is excluded."
+                                : " designs have no current tilt curves, so they can't be tested against these filters and are excluded.")
                             + (GuideModel.shows_advanced() ? "" : " Switch to Advanced to compute them.");
                         font-size: 10px;
                         color: Theme.accent-amber;
@@ -534,13 +553,16 @@ export component FilterPanel inherits PopupWindow {
                             text: "Compute Missing Tilt Curves";
                             font-size: 9px;
                             font-weight: 600;
-                            color: Theme.accent-amber;
+                            color: RemoteWorkerModel.library_is_remote ? Theme.text-muted : Theme.accent-amber;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
                         compute_now_touch := TouchButton {
+                            enabled: !RemoteWorkerModel.library_is_remote;
                             label: "Compute Missing Tilt Curves";
-                            hint: "Work out the tilt curves of every design that has none yet, in the background. This can take a while for a large library.";
+                            hint: RemoteWorkerModel.library_is_remote
+                                ? "Switch to the local library to compute tilt curves."
+                                : "Work out the tilt curves of every design that has none or whose curves are out of date, in the background. This can take a while for a large library.";
                             ring_radius: 3px;
                             clicked => { root.close(); LibraryModel.compute_missing_tilt_curves(); }
                         }
@@ -555,37 +577,56 @@ export component FilterPanel inherits PopupWindow {
                 spacing: 4px;
                 HorizontalLayout {
                     spacing: 4px;
-                    ComboBox {
-                        model: ["Brilliance", "Extinction", "Windowing"];
-                        current-index <=> root.perf_draft_metric;
-                        accessible-label: "Tilt Figure";
-                        accessible-description: "Brilliance is the light returned, extinction the dark patches, windowing the see-through patches.";
+                    TipBox {
+                        horizontal-stretch: 1;
+                        hint: "Which figure to judge: light returned, dark patches or see-through patches.";
+                        ComboBox {
+                            model: ["Brilliance", "Extinction", "Windowing"];
+                            current-index <=> root.perf_draft_metric;
+                            accessible-label: "Tilt Figure";
+                            accessible-description: "Brilliance is the light returned, extinction the dark patches, windowing the see-through patches.";
+                        }
                     }
-                    ComboBox {
-                        model: ["at most", "at least"];
-                        current-index <=> root.perf_draft_bound;
-                        accessible-label: "At Most or at Least";
+                    TipBox {
+                        horizontal-stretch: 1;
+                        hint: "Keep designs with at most, or with at least, the threshold.";
+                        ComboBox {
+                            model: ["at most", "at least"];
+                            current-index <=> root.perf_draft_bound;
+                            accessible-label: "At Most or at Least";
+                        }
                     }
                 }
                 Text { text: "Threshold: " + (Math.round(root.perf_draft_threshold * 10) / 10) + "%"; font-size: 9px; color: Theme.text-muted; }
-                Slider {
-                    minimum: 0;
-                    maximum: 100;
-                    value <=> root.perf_draft_threshold;
-                    accessible-label: "Threshold in Percent";
+                TipBox {
+                    hint: "The limit in percent of the stone's face.";
+                    Slider {
+                        minimum: 0;
+                        maximum: 100;
+                        step: 1;
+                        value <=> root.perf_draft_threshold;
+                        accessible-label: "Threshold in Percent";
+                    }
                 }
                 Text { text: "Tilt Radius: \u{b1}" + (Math.round(root.perf_draft_radius * 10) / 10) + "\u{b0}"; font-size: 9px; color: Theme.text-muted; }
-                Slider {
-                    minimum: 0;
-                    maximum: 90;
-                    value <=> root.perf_draft_radius;
-                    accessible-label: "Tilt Radius in Degrees";
+                TipBox {
+                    hint: "How far the stone is tilted to each side when it is judged.";
+                    Slider {
+                        minimum: 0;
+                        maximum: 90;
+                        step: 1;
+                        value <=> root.perf_draft_radius;
+                        accessible-label: "Tilt Radius in Degrees";
+                    }
                 }
-                ComboBox {
-                    model: ["worst", "mean"];
-                    current-index <=> root.perf_draft_aggregate;
-                    accessible-label: "Worst Case or Mean";
-                    accessible-description: "Judge the worst tilt inside the radius, or the average of all of them.";
+                TipBox {
+                    hint: "Judge the worst tilt inside the radius, or the average of all.";
+                    ComboBox {
+                        model: ["worst", "mean"];
+                        current-index <=> root.perf_draft_aggregate;
+                        accessible-label: "Worst Case or Mean";
+                        accessible-description: "Judge the worst tilt inside the radius, or the average of all of them.";
+                    }
                 }
                 TipButton {
                     text: "+ Add Filter";
@@ -615,7 +656,7 @@ export component FilterPanel inherits PopupWindow {
         TipButton {
             text: "Reset Filters";
             hint: "Put every filter back to its full range and turn the switches off, so the whole library shows again.";
-            icon: @image-url("../icons/reset.svg");
+            icon: @image-url("../icons/rotate-ccw.svg");
             clicked => { root.reset(); }
         }
 
@@ -635,15 +676,21 @@ export component FilterPanel inherits PopupWindow {
                 text: "Regenerate Previews";
                 hint: "Draw the front and top pictures again for the designs the filters show now. Useful after a change to the renderer or a material.";
                 icon: @image-url("../icons/gem.svg");
-                clicked => { LibraryModel.regenerate_previews_for_filtered_set(); }
+                clicked => {
+                    LibraryModel.regenerate_previews_for_filtered_set();
+                    // The batch has its own confirm dialog: the menu leaves the way.
+                    root.close();
+                }
             }
             TipButton {
                 text: "Regenerate Tilt Curves";
                 hint: "Work out the tilt curves again for the designs the filters show now. See the glossary.";
                 icon: @image-url("../icons/bar-chart.svg");
-                clicked => { LibraryModel.regenerate_tilt_curves_for_filtered_set(); }
+                clicked => {
+                    LibraryModel.regenerate_tilt_curves_for_filtered_set();
+                    root.close();
+                }
             }
-        }
         }
         }
         }

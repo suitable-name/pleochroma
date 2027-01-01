@@ -34,10 +34,10 @@ impl FixedNameVerifier {
     ///
     /// A `rustls` error if `roots` is empty or the fixed name does not parse.
     pub(super) fn new(roots: rustls::RootCertStore) -> Result<Self, Error> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-            .build()
-            .map_err(|e| Error::General(e.to_string()))?;
+        let inner =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), super::crypto_provider())
+                .build()
+                .map_err(|e| Error::General(e.to_string()))?;
         let fixed = ServerName::try_from(super::COORDINATOR_TLS_NAME)
             .map_err(|e| Error::General(format!("invalid coordinator TLS name: {e}")))?
             .to_owned();

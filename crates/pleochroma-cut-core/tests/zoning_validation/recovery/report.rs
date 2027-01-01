@@ -10,7 +10,8 @@ use pleochroma_cut_core::rough_plan::colour_fit::{
 
 use super::{Judgement, Run, SPREAD_COMPLETENESS};
 use crate::synth::{
-    Setup, face_up_errors, illuminant_label, projection_errors, projection_max_alpha_error,
+    FaceUpError, Setup, face_up_errors, illuminant_label, projection_errors,
+    projection_max_alpha_error,
 };
 
 /// What a fit that is worse than the truth by more than the threshold means: the optimiser lost a
@@ -55,8 +56,22 @@ pub(super) fn not_at_optimum_verdict(run: &Run) -> String {
 ///   should be a few units per zone; a term that charges the truth far more than the fit is the
 ///   prior bias.
 pub(super) fn report(run: &Run, setup: &Setup, j: &Judgement) -> String {
-    let fit = &run.fit;
     let mut out = String::new();
+    let projection = projection_errors(&setup.truth);
+    summary_lines(&mut out, (run, setup, j), &projection);
+    gain_lines(&mut out, run);
+    zone_lines(&mut out, (run, setup, j), &projection);
+    out
+}
+
+/// The header of the report: the fit's chi-square, the same at the truth, the objectives, the
+/// priors and the diagnosis.
+fn summary_lines(
+    out: &mut String,
+    (run, setup, j): (&Run, &Setup, &Judgement),
+    projection: &[FaceUpError],
+) {
+    let fit = &run.fit;
     let chosen = fit.chosen_fit();
     let _ = writeln!(
         out,
@@ -123,7 +138,6 @@ pub(super) fn report(run: &Run, setup: &Setup, j: &Judgement) -> String {
         j.truth_excess, j.n, j.k, j.threshold, j.per_truth, j.floor
     );
     let (inside, total) = truth_inside_spread(fit, setup);
-    let projection = projection_errors(&setup.truth);
     let worst_projection = projection.iter().map(|e| e.delta_e).fold(0.0, f64::max);
     let _ = writeln!(
         out,
@@ -146,6 +160,11 @@ pub(super) fn report(run: &Run, setup: &Setup, j: &Judgement) -> String {
         )
     };
     let _ = writeln!(out, "diagnosis: {verdict}");
+}
+
+/// The gains of the fit next to the gains the photos were made with.
+fn gain_lines(out: &mut String, run: &Run) {
+    let chosen = run.fit.chosen_fit();
     let gains: Vec<String> = chosen
         .view_ids
         .iter()
@@ -163,6 +182,57 @@ pub(super) fn report(run: &Run, setup: &Setup, j: &Judgement) -> String {
         gains.join(", "),
         truth_gains.join(", ")
     );
+}
+
+/// Write predictions in size and illuminant order, consuming one projection per pair.
+fn zone_predictions(
+    out: &mut String,
+    (run, setup, j): (&Run, &Setup, &Judgement),
+    zone: usize,
+    projection_iter: &mut std::slice::Iter<'_, FaceUpError>,
+) {
+    let fit = &run.fit;
+    for size_mm in crate::synth::SIZES_MM {
+        for illuminant in crate::synth::illuminants() {
+            let truth_lab = setup.truth.face_up_lab(zone, size_mm, illuminant);
+            let projected = projection_iter.next().map_or(f64::NAN, |e| e.delta_e);
+            if let Some(p) = fit.prediction(zone, size_mm, illuminant) {
+                let error = pleochroma::color::body_color::delta_e_2000(truth_lab, p.lab);
+                let _ = writeln!(
+                    out,
+                    "  {size_mm} mm {}: truth Lab [{:.1} {:.1} {:.1}] fitted [{:.1} {:.1} {:.1}] dE2000 {:.2} (posterior radius {:.2}, verified metamer spread {:.2}, unverified {:.2}, truth {} the 1 sigma spread; projection dE2000 {:.2}, limit {:.2})",
+                    illuminant_label(illuminant),
+                    truth_lab[0],
+                    truth_lab[1],
+                    truth_lab[2],
+                    p.lab[0],
+                    p.lab[1],
+                    p.lab[2],
+                    error,
+                    p.delta_e_radius,
+                    p.metamer_spread,
+                    p.metamer_spread_unverified,
+                    if error <= p.metamer_spread {
+                        "within"
+                    } else {
+                        "OUTSIDE"
+                    },
+                    projected,
+                    j.metamer_limit(p.metamer_spread)
+                );
+            }
+        }
+    }
+}
+
+/// Per zone: the face-up colors, and the absorption at the fit centres and of the 7-band export.
+fn zone_lines(
+    out: &mut String,
+    (run, setup, j): (&Run, &Setup, &Judgement),
+    projection: &[FaceUpError],
+) {
+    let fit = &run.fit;
+    let chosen = fit.chosen_fit();
     let fitted = fit.zone_absorptions();
     let smooth_model = SmoothBasisModel::new(setup.truth.zone_count());
     let mut projection_iter = projection.iter();
@@ -172,37 +242,7 @@ pub(super) fn report(run: &Run, setup: &Setup, j: &Judgement) -> String {
             "zone {zone}: (truth projected onto the fit basis: largest alpha difference {:.4}/mm)",
             projection_max_alpha_error(&setup.truth, zone)
         );
-        for size_mm in crate::synth::SIZES_MM {
-            for illuminant in crate::synth::illuminants() {
-                let truth_lab = setup.truth.face_up_lab(zone, size_mm, illuminant);
-                let projected = projection_iter.next().map_or(f64::NAN, |e| e.delta_e);
-                if let Some(p) = fit.prediction(zone, size_mm, illuminant) {
-                    let error = pleochroma::color::body_color::delta_e_2000(truth_lab, p.lab);
-                    let _ = writeln!(
-                        out,
-                        "  {size_mm} mm {}: truth Lab [{:.1} {:.1} {:.1}] fitted [{:.1} {:.1} {:.1}] dE2000 {:.2} (posterior radius {:.2}, verified metamer spread {:.2}, unverified {:.2}, truth {} the 1 sigma spread; projection dE2000 {:.2}, limit {:.2})",
-                        illuminant_label(illuminant),
-                        truth_lab[0],
-                        truth_lab[1],
-                        truth_lab[2],
-                        p.lab[0],
-                        p.lab[1],
-                        p.lab[2],
-                        error,
-                        p.delta_e_radius,
-                        p.metamer_spread,
-                        p.metamer_spread_unverified,
-                        if error <= p.metamer_spread {
-                            "within"
-                        } else {
-                            "OUTSIDE"
-                        },
-                        projected,
-                        j.metamer_limit(p.metamer_spread)
-                    );
-                }
-            }
-        }
+        zone_predictions(out, (run, setup, j), zone, &mut projection_iter);
         // The fit is evaluated on the 14 fit centres; the 7-band export (what the GPU renderer
         // sees) is printed separately, so a refit misfit is visible.
         let truth_fit_alpha: Vec<String> = FIT_BASIS_NM
@@ -260,8 +300,8 @@ pub(super) fn report(run: &Run, setup: &Setup, j: &Judgement) -> String {
             fitted_alpha.join(" ")
         );
     }
-    out
 }
+
 /// The prior term that charges the truth most against the fit, as `(name, fit, truth)`: the
 /// largest `truth - fit`, the term that drives the fit away from the truth.
 fn prior_term_charging_the_truth(
@@ -308,7 +348,7 @@ pub(super) fn terms_line(terms: &[(String, f64)]) -> String {
 }
 
 /// How many predictions have the truth inside their verified metamer spread (the CIEDE2000 from
-/// the fit's colour to the truth's is at most `metamer_spread`), out of how many.
+/// the fit's color to the truth's is at most `metamer_spread`), out of how many.
 fn truth_inside_spread(fit: &ColourFit, setup: &Setup) -> (usize, usize) {
     let (mut inside, mut total) = (0, 0);
     for e in face_up_errors(fit, &setup.truth) {

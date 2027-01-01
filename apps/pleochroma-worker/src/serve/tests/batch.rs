@@ -1,4 +1,4 @@
-//! Tests for protocol v24 batched preview requests (`serve::connection::batch`).
+//! Tests for batched preview requests (`serve::connection::batch`).
 //!
 //! Every item of a batch is answered with the PNG a local preview would produce from the same
 //! sum, one bad item fails alone, a `CANCEL` ends a batch early, and a second batch sent
@@ -15,9 +15,8 @@ use pleochroma_net::{
 };
 use std::{collections::BTreeMap, io::Cursor};
 
-/// A concave scene (one ball tool). `scene_uses_gpu` is true for it (the GPU kernels trace
-/// tools), so on a machine with a GPU it rides the GPU half of the batch with its tools, like
-/// any other GPU-eligible item; with no GPU (or a disabled one) the CPU traces it.
+/// A concave scene (one ball tool). These tests serve on a CPU-only worker (`GpuBackend::disabled`),
+/// so the CPU traces it; the GPU half of a batch is not exercised here.
 fn concave_scene() -> SceneState {
     let mut scene = tiny_scene();
     scene.tools = vec![ToolPrimitive::ball(glam::Vec3::new(0.0, 0.0, 0.4), 0.2)];
@@ -135,7 +134,7 @@ fn a_mixed_batch_returns_every_item_with_the_shared_png_bytes() {
             item.item_id
         );
     }
-    // Homogeneous GPU/CPU runs keep the input order.
+    // On a CPU-only worker the items come back in the input order.
     let order: Vec<u32> = pictures(&events, 31).iter().map(|(id, _)| *id).collect();
     assert_eq!(order, vec![10, 11, 12]);
     assert_eq!(batch_done(&events, 31), (false, true));

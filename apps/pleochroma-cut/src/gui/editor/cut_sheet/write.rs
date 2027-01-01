@@ -2,7 +2,10 @@
 //! through `pleochroma_editor::cut_sheet`, then does the plain file-system write
 //! that has to live somewhere.
 
-use pleochroma::{geometry::meet_solver::SolvedTier, optics::materials::GemMaterial};
+use crate::{gui::editor::native_io::ensure_extension, publish::FinalTarget};
+use pleochroma::geometry::meet_solver::SolvedTier;
+#[cfg(test)]
+use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{
     CrystalOrientation, Design,
     native::{DesignMetadata, RiRangeChoice},
@@ -11,8 +14,8 @@ use pleochroma_cut_core::{
 use pleochroma_editor::cut_sheet::cutting_sheet_document;
 use pleochroma_editor::{
     cut_sheet::{
-        SheetDetails, cutting_sheet_document_with_default, cutting_sheet_pdf_with_default,
-        diagram_export_png,
+        SheetDetails, SheetMaterials, cutting_sheet_document_with_default,
+        cutting_sheet_pdf_with_default, diagram_export_png,
     },
     ri_range::RiStatement,
 };
@@ -42,31 +45,42 @@ impl SheetFormat {
     ///
     /// For [`Self::Pdf`] a name that does not end in `.pdf` gets `.pdf` appended (a file dialog
     /// that does not add the extension of its only file type), so the PDF item never writes the
-    /// HTML page. For [`Self::Html`] the path is returned unchanged: [`Self::of_path`] still lets
-    /// a name ending in `.pdf` write the PDF.
+    /// HTML page. For [`Self::Html`] a name ending in `.html`, `.htm` or `.pdf` (any case) stays,
+    /// so that [`Self::of_path`] lets a name ending in `.pdf` write the PDF; every other name
+    /// gets `.html` appended.
     #[must_use]
     pub fn path_for(self, path: PathBuf) -> PathBuf {
-        if self == Self::Pdf && Self::of_path(&path) != Self::Pdf {
-            let mut name = path.into_os_string();
-            name.push(".pdf");
-            PathBuf::from(name)
-        } else {
-            path
+        match self {
+            Self::Pdf => ensure_extension(path, "pdf"),
+            Self::Html => {
+                let kept = path.extension().is_some_and(|found| {
+                    ["html", "htm", "pdf"]
+                        .iter()
+                        .any(|kept| found.eq_ignore_ascii_case(kept))
+                });
+                if kept {
+                    path
+                } else {
+                    ensure_extension(path, "html")
+                }
+            }
         }
     }
 }
 
 /// Builds the cutting sheet of `design` and `solved` and writes it to `dest` as HTML.
 ///
-/// The sheet carries its four views when the design closes, under the header words the design
-/// carries ([`SheetDetails::from_design`]).
+/// The page uses [`SheetDetails::from_design`] for the header. If the stone does not close
+/// or the concave tools cannot be resolved, a notice explains why the views are missing.
 ///
 /// Only tests write a sheet without the open design's file details; the Export callback goes
-/// through [`write_cutting_sheet_with`]. `custom` feeds the sheet's "RI range" line.
+/// through [`write_cutting_sheet_with`]. `custom` feeds the sheet's material resolution (the
+/// "RI range" line and the catalogue's refractive indices); no recorded specific gravities are
+/// passed, so a custom material without a baked specific gravity prints no carat estimate.
 ///
 /// # Errors
 ///
-/// The write failure, ready to show as a toast.
+/// The reason the sheet could not be built or written, ready to show as a toast.
 #[cfg(test)]
 pub fn write_cutting_sheet_html(
     design: &Design,
@@ -74,8 +88,14 @@ pub fn write_cutting_sheet_html(
     dest: &Path,
     custom: &[GemMaterial],
 ) -> Result<(), String> {
-    let html = cutting_sheet_document(design, solved, custom).map_err(|e| e.to_string())?;
-    write_bytes(dest, html.as_bytes())
+    let materials = SheetMaterials {
+        custom,
+        specific_gravity: &[],
+    };
+    let html = cutting_sheet_document(design, solved, materials).map_err(|e| e.to_string())?;
+    FinalTarget::observe(dest.to_path_buf(), false)
+        .map_err(|error| error.to_string())?
+        .write(html.as_bytes())
 }
 
 /// The header details the cutting sheet of `design` prints.
@@ -86,9 +106,8 @@ pub fn write_cutting_sheet_html(
 /// - Off: the row prints the design's own index, with no range.
 /// - From File and Type (`Designer`): the range as stated, whatever `estimate` is.
 /// - Pleochroma estimate: `estimate`, the traced range of the design as it is when the sheet is
-///   written. With `None` (the export was cancelled while the range was computing, or no range
-///   was found) the row prints no range. The estimate is never read from the file: it is not
-///   stored as a number.
+///   written. With `None` (the cutter exported without the range, or no range was found) the row
+///   prints no range. The estimate is never read from the file: it is not stored as a number.
 #[must_use]
 pub fn sheet_details(
     design: &Design,
@@ -106,53 +125,51 @@ pub fn sheet_details(
 /// Builds the cutting sheet with explicit header `details` (the open design's title,
 /// designer, shape and notes, and the export date) and writes it to `dest`: as a PDF when
 /// `dest` ends in `.pdf` ([`SheetFormat::of_path`]), else as the HTML page.
+/// A successful PDF write returns a notice if the font lacked any characters.
 ///
 /// The save dialog belongs to `native_io` (`native_io::pick_file`), so this function needs no
 /// `EditorState` or UI and may run on a background thread. The write blocks; keep it off the
 /// UI thread.
+///
+/// `materials` resolves the sheet's refractive index, orientation and carat estimate.
 ///
 /// `stored_default` is the stored default orientation of the design's custom material, read from
 /// its library row (`None` for a built-in or a material that stores none).
 ///
 /// # Errors
 ///
-/// The write failure, or for a PDF a design that does not close to a solid (the template's
-/// views would be empty), or `solved` that does not have one entry per tier of `design` (the
-/// sentence of `SolveMismatch`), ready to show as a toast.
-pub fn write_cutting_sheet_with(
+/// Reports the cause of a write, solve, reconstruction, drawing or font failure.
+/// If the stone does not close or the concave tools cannot be resolved, PDF export
+/// returns the reason and the HTML page shows it in place of the views.
+pub(in crate::gui::editor) fn write_cutting_sheet_with(
     design: &Design,
     solved: &[SolvedTier],
-    dest: &Path,
-    custom: &[GemMaterial],
+    target: &FinalTarget,
+    materials: SheetMaterials<'_>,
     stored_default: Option<CrystalOrientation>,
     details: &SheetDetails,
-) -> Result<(), String> {
-    match SheetFormat::of_path(dest) {
+) -> Result<Option<String>, String> {
+    match SheetFormat::of_path(target.path()) {
         SheetFormat::Html => {
             let html = cutting_sheet_document_with_default(
                 design,
                 solved,
-                custom,
+                materials,
                 stored_default,
                 details,
             )
-            .map_err(|mismatch| mismatch.to_string())?;
-            write_bytes(dest, html.as_bytes())
+            .map_err(|error| error.to_string())?;
+            target.write(html.as_bytes())?;
+            Ok(None)
         }
         SheetFormat::Pdf => {
             let pdf =
-                cutting_sheet_pdf_with_default(design, solved, custom, stored_default, details)?;
-            write_bytes(dest, &pdf)
+                cutting_sheet_pdf_with_default(design, solved, materials, stored_default, details)
+                    .map_err(|error| error.to_string())?;
+            target.write(&pdf.bytes)?;
+            Ok(pdf.notice())
         }
     }
-}
-
-/// Writes `bytes` to `dest`, creating its folder first.
-fn write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(dest, bytes).map_err(|e| format!("Failed to write {}: {e}", dest.display()))
 }
 
 /// The "thin callback" half of the standalone diagram export: the 2D diagram alone,
@@ -164,16 +181,57 @@ fn write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// `Err` when `design` does not currently close to a solid (nothing to
-/// diagram -- named explicitly rather than silently saving a blank/stale
-/// image) or when the write itself fails.
+/// Reports why the solve, reconstruction, drawing, PNG encoding, provenance update
+/// or file write failed. If the stone does not close or the concave tools cannot be
+/// resolved, export stops before writing the file.
+pub(in crate::gui::editor) fn write_diagram_png_to(
+    design: &Design,
+    solved: &[SolvedTier],
+    target: &FinalTarget,
+) -> Result<(), String> {
+    let mut png_bytes = diagram_export_png(design, solved)?;
+    if let Some(notice) = super::super::loading::recovery_notice(design) {
+        add_png_provenance(&mut png_bytes, &notice.sentence())?;
+    }
+    target.write(&png_bytes)
+}
+
+// Insert an uncompressed UTF-8 PNG text chunk immediately before IEND.
+fn add_png_provenance(png: &mut Vec<u8>, notice: &str) -> Result<(), String> {
+    const TEXT: &[u8] = b"iTXtDescription\0\0\0\0\0";
+    const END: &[u8] = b"\0\0\0\0IEND\xaeB\x60\x82";
+    if !png.ends_with(END) {
+        return Err("The PNG writer did not produce a complete image.".to_owned());
+    }
+    let size = u32::try_from(TEXT.len() - 4 + notice.len()).map_err(|error| error.to_string())?;
+    let crc = TEXT
+        .iter()
+        .copied()
+        .chain(notice.bytes())
+        .fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+                (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0xedb8_8320 }
+            })
+        });
+    let end = png.len() - END.len();
+    png.truncate(end);
+    png.extend_from_slice(&size.to_be_bytes());
+    png.extend_from_slice(TEXT);
+    png.extend_from_slice(notice.as_bytes());
+    png.extend_from_slice(&(!crc).to_be_bytes());
+    png.extend_from_slice(END);
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn write_diagram_png(
     design: &Design,
     solved: &[SolvedTier],
     dest: &Path,
 ) -> Result<(), String> {
-    let png_bytes = diagram_export_png(design, solved)?;
-    write_bytes(dest, &png_bytes)
+    let target = FinalTarget::observe(dest.to_path_buf(), false)
+        .map_err(|error| error.to_string())?;
+    write_diagram_png_to(design, solved, &target)
 }
 
 #[cfg(test)]
@@ -182,12 +240,52 @@ mod tests {
     use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
     use pleochroma_editor::ri_range::RiSource;
 
+    #[test]
+    fn a_recovery_png_retains_its_warning_and_remains_readable() {
+        use image::{DynamicImage, ImageFormat};
+        let pixels = DynamicImage::new_rgba8(1, 1);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut bytes, ImageFormat::Png)
+            .expect("encode test image");
+        let mut bytes = bytes.into_inner();
+        let notice = crate::gui::editor::loading::RecoveryNotice::DerivedMasts.sentence();
+        add_png_provenance(&mut bytes, &notice).expect("record provenance");
+        assert!(
+            bytes
+                .windows(notice.len())
+                .any(|part| part == notice.as_bytes())
+        );
+        assert!(image::load_from_memory_with_format(&bytes, ImageFormat::Png).is_ok());
+    }
+
     fn round_brilliant() -> Design {
         Design::new(
             PreformSpec::block(2.0, 1.0, 2.0),
             ScheduleMeta::standard_round_brilliant(),
             ConstraintTier::standard_round_brilliant(),
         )
+    }
+
+    #[test]
+    fn an_exported_diagram_carries_a_text_chunk_only_for_a_recovered_design() {
+        const CHUNK: &[u8] = b"iTXtDescription";
+        let folder = tempfile::tempdir().expect("export folder");
+        let mut design = round_brilliant();
+        let solved = design.solve().expect("the round brilliant solves");
+        let written = |design: &Design, name: &str| {
+            let path = folder.path().join(name);
+            write_diagram_png(design, &solved, &path).expect("write the diagram");
+            std::fs::read(path).expect("read the diagram")
+        };
+        let plain = written(&design, "plain.png");
+        assert!(!plain.windows(CHUNK.len()).any(|part| part == CHUNK));
+        design
+            .meta
+            .headers
+            .push("RECONSTRUCTED -- original masts unavailable".to_owned());
+        let recovered = written(&design, "recovered.png");
+        assert!(recovered.windows(CHUNK.len()).any(|part| part == CHUNK));
     }
 
     fn metadata_with(choice: RiRangeChoice) -> DesignMetadata {
@@ -260,19 +358,25 @@ mod tests {
         for (picked, written) in [
             ("sheet", "sheet.pdf"),
             ("sheet.pdf", "sheet.pdf"),
-            ("sheet.PDF", "sheet.PDF"),
+            ("s.PDF", "s.PDF"),
             ("sheet.html", "sheet.html.pdf"),
         ] {
             let path = SheetFormat::Pdf.path_for(PathBuf::from(picked));
             assert_eq!(path, PathBuf::from(written), "{picked}");
             assert_eq!(SheetFormat::of_path(&path), SheetFormat::Pdf, "{picked}");
         }
-        // The HTML item keeps the picked name; the extension still decides the format.
-        for picked in ["sheet", "sheet.html", "sheet.pdf"] {
-            assert_eq!(
-                SheetFormat::Html.path_for(PathBuf::from(picked)),
-                PathBuf::from(picked)
-            );
+        // The HTML item keeps a name that says HTML or PDF and adds `.html` to every other.
+        for (picked, written, format) in [
+            ("sheet", "sheet.html", SheetFormat::Html),
+            ("ring v1.5", "ring v1.5.html", SheetFormat::Html),
+            ("sheet.html", "sheet.html", SheetFormat::Html),
+            ("sheet.HTM", "sheet.HTM", SheetFormat::Html),
+            ("sheet.pdf", "sheet.pdf", SheetFormat::Pdf),
+            ("sheet.PDF", "sheet.PDF", SheetFormat::Pdf),
+        ] {
+            let path = SheetFormat::Html.path_for(PathBuf::from(picked));
+            assert_eq!(path, PathBuf::from(written), "{picked}");
+            assert_eq!(SheetFormat::of_path(&path), format, "{picked}");
         }
     }
 

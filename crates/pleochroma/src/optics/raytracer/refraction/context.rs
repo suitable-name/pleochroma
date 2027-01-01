@@ -4,16 +4,18 @@
 //! Plus [`narrow_compat`], the MIS-family narrowing step those functions share at an
 //! interior dispersive event.
 
-use super::{DirectionMatch, directions_match, geometry::BounceRefractionGeometry};
+use super::{DirectionMatch, SolvedHeroMode, directions_match, geometry::BounceRefractionGeometry};
+#[cfg(test)]
+use crate::optics::raytracer::uniaxial_fresnel::UniaxialFrame;
 use crate::{
     optics::{
         birefringence::{AbsorptionTensor3, BiaxialIndicatrix},
         materials::GemMaterial,
         polarization::StokesVector,
         raytracer::{
-            NUM_CHANNELS, environment::EnvironmentSource, uniaxial_fresnel::UniaxialFrame,
+            NUM_CHANNELS,
+            environment::{EnvironmentSource, StudioLights},
         },
-        studio_rig::StudioRig,
     },
     renderer::env_map::SpectralBasis,
 };
@@ -60,7 +62,7 @@ pub(crate) struct RayWavelengthCache {
     /// Per-channel [`AbsorptionTensor3`] (uniaxial or biaxial, matching whether
     /// `hero_indicatrix.is_some()`), built from this channel's own `alpha_o`/`alpha_e`/
     /// `alpha_beta` (each `spectral_absorption` at `lambdas[k]`) and the material's
-    /// fixed `c_axis`. `channel_absorption_alphas_assigned` reads this cached tensor along
+    /// fixed `c_axis`. `channel_absorption_alphas_solved` reads this cached tensor along
     /// the bounce's field directions rather than rebuilding one (the axis frame + `Mat3`)
     /// every bounce.
     pub(crate) tensor_ch: [AbsorptionTensor3; NUM_CHANNELS],
@@ -74,7 +76,7 @@ pub(crate) struct RayWavelengthCache {
 
 /// Per-trace context for exit-event spectral splitting -- see `refraction`'s top-of-file
 /// "Exit-event spectral splitting" doc comment for the estimator this supports. The
-/// fixed parts (`plane_soa`, `environment`, `studio_rig`, `enabled`) are bundled the
+/// fixed parts (`plane_soa`, `environment`, `studio`, `enabled`) are bundled the
 /// same way [`RayMaterialContext`]/[`RayWavelengthCache`] are; the two per-trace
 /// accumulators (`split_radiance`, `compat`) are threaded as `&mut` through every
 /// bounce-dispatch function exactly like `stokes`/`path_pdf` are. `radiance` itself
@@ -86,14 +88,14 @@ pub(in crate::optics::raytracer) struct ExitSplitCtx<'a> {
     pub(in crate::optics::raytracer) plane_soa: &'a crate::simd::PlanesSoA32,
     /// Tools subtracted from the polyhedron `plane_soa` holds (empty when planar), so the
     /// re-entry probe sees the same stone the bounce loop traces.
-    pub(in crate::optics::raytracer) tools: &'a [crate::geometry::tool::ToolPrimitive],
+    pub(in crate::optics::raytracer) tools: &'a crate::geometry::tool::PreparedTools,
     pub(in crate::optics::raytracer) environment: EnvironmentSource<'a>,
-    /// Built once per trace by `trace_spectral_ray_inner` and shared: the exit-split
-    /// probes here and `accumulate_miss_radiance`'s escape lookup both borrow this one
-    /// instance, since the rig depends only on the light pose, which is constant across
-    /// an entire ray. `None` for [`EnvironmentSource::HdrMap`], which
-    /// `sample_environment_channel` ignores.
-    pub(in crate::optics::raytracer) studio_rig: Option<StudioRig>,
+    /// The studio lights of the trace (the frame's, or built once for the trace): the exit-split
+    /// probes here and `accumulate_miss_radiance`'s escape lookup both borrow this one instance,
+    /// since the rig and the head-shadow pair depend only on the light pose and the head-shadow
+    /// size, which are constant across an entire ray. `None` for [`EnvironmentSource::HdrMap`],
+    /// which `sample_environment_channel` ignores.
+    pub(in crate::optics::raytracer) studio: Option<StudioLights>,
     /// Unit direction from the stone towards the eye -- the reverse of the pixel's
     /// primary ray -- for the lit lighting models' head shadow; see
     /// `environment::sample_studio_environment_observed`.
@@ -125,6 +127,15 @@ pub(in crate::optics::raytracer) struct ExitSplitCtx<'a> {
     /// by [`narrow_compat`]; read by `color::integrate_channels_to_xyz_families`. Only
     /// meaningful while `enabled`.
     pub(in crate::optics::raytracer) compat: [u8; NUM_CHANNELS],
+    /// Channel boundary solves of this path that failed in the field solve so far; the
+    /// crystal bounce adds to it and the path recorder reads it into
+    /// `PathEvents::field_solve_failures` and the trace returns it beside the radiance.
+    /// Carried with the path, not in thread state.
+    pub(in crate::optics::raytracer) field_solve_failures:
+        crate::optics::raytracer::FieldSolveFailures,
+    /// The stone has rounded edges, so a leaf can leave a facet behind the sharp plane (see
+    /// `exit_split`'s `leaf_origin`).
+    pub(in crate::optics::raytracer) rounded_edges: bool,
     /// The balance-heuristic MIS weight [`super::exit_split::try_split_exit_channel`] applies to
     /// every channel it adds this bounce; `1.0` outside a transmit-out event with a live incoming
     /// NEE carry. Set by `transport::bounce::dispatch_bounce` before the dispatch, which may turn
@@ -133,7 +144,7 @@ pub(in crate::optics::raytracer) struct ExitSplitCtx<'a> {
     pub(in crate::optics::raytracer) split_mis_weight: f32,
     /// How each channel's refracted direction is matched against the hero's at the
     /// dispersive events; `DirectionMatch::default()` (the tolerance test) in production, and
-    /// `Exact` for the beam tracer's reference tracer.
+    /// `Exact` for the reference tracer.
     pub(in crate::optics::raytracer) direction_match: DirectionMatch,
     /// `SpectralBasis::at(lambdas[k])` for the path's current lambdas; rebuilt wherever the
     /// lambdas change.
@@ -183,6 +194,7 @@ pub(in crate::optics::raytracer) struct BounceContext<'m, 'b> {
 /// bounce-dispatch function shares exactly `ctx`/`geo`/`frame` (never `cache` -- the
 /// closed-form `uniaxial_fresnel` solve reads indices straight off `ctx`/`geo` instead
 /// of the biaxial-indicatrix cache).
+#[cfg(test)]
 pub(super) struct UniaxialBounceContext<'m, 'b> {
     pub(super) ctx: &'b RayMaterialContext<'m>,
     pub(super) geo: &'b BounceRefractionGeometry,
@@ -205,6 +217,9 @@ pub(in crate::optics::raytracer) struct BounceRay {
 pub(in crate::optics::raytracer) struct BounceState<'a> {
     pub(in crate::optics::raytracer) stokes: &'a mut [StokesVector; NUM_CHANNELS],
     pub(in crate::optics::raytracer) path_pdf: &'a mut [f32; NUM_CHANNELS],
+    /// The path's carry of the hero channel's solved biaxial mode: an event that solves
+    /// the mode stores it here, the next segment's absorption reads it.
+    pub(in crate::optics::raytracer) hero_mode: &'a mut Option<SolvedHeroMode>,
 }
 
 /// The per-bounce exit-event pair: [`ExitSplitCtx`]'s per-trace accumulator plus this
@@ -252,7 +267,7 @@ pub(in crate::optics::raytracer) struct PathModeState {
 /// direction deterministically, so every technique in a channel's family produces that
 /// channel's exit path.
 ///
-/// `pub(crate)`: the GPU transport check (`renderer::gpu::transport_check::p6_exit_splitting`)
+/// `pub(crate)`: the GPU transport check (`renderer::gpu::transport_check::exit_splitting`)
 /// calls this real function and compares it with the WGSL twin.
 pub(crate) fn narrow_compat(
     compat: &mut [u8; NUM_CHANNELS],

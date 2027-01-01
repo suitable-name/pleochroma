@@ -3,7 +3,7 @@
 
 use super::{AbsorptionUnit, CrystalSystem, GemMaterial, OpticalCharacter};
 use crate::optics::{
-    absorption::{AbsorptionBand, AbsorptionTensor, legacy_rgb_bands},
+    absorption::{AbsorptionBand, AbsorptionTensor, is_clear_ray_row, legacy_rgb_bands},
     dispersion::DispersionModel,
 };
 use glam::Vec3;
@@ -17,7 +17,8 @@ pub enum MaterialProblem {
     ScatteringAsymmetry,
     /// `scattering_sigma_s` is NaN, infinite or negative.
     ScatteringCoefficient,
-    /// `c_axis` is non-finite or too short to normalise, or `alpha_axis` is non-finite.
+    /// `c_axis` is not a unit vector (non-finite, zero or any other length), or `alpha_axis`
+    /// has no finite length.
     CrystalAxis,
     /// `birefringence_delta` is not finite, or a constant-offset uniaxial extraordinary index
     /// (`n_d + birefringence_delta`) falls below 1.
@@ -25,13 +26,18 @@ pub enum MaterialProblem {
     /// `biaxial_delta_beta_alpha` lies outside `0..=birefringence_delta` on a biaxial material
     /// with the achromatic offsets.
     BiaxialOffsets,
+    /// A principal index leaves the finite physical range or the principal curves cross.
+    PrincipalIndices,
+    /// `absorption.beta_ray` is present on a material without `biaxial_delta_beta_alpha` (a third
+    /// band set the tracers never read), or a zone's tensor has one on such a material.
+    BetaRayWithoutBiaxialHost,
 }
 
 impl std::fmt::Display for MaterialProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CrystalAxis => f.write_str(
-                "the crystal axes must be finite, and the c-axis must not be (near) zero",
+                "the c-axis must be a unit vector and the second axis must have a finite length",
             ),
             Self::Birefringence => f.write_str(
                 "the birefringence must be finite and keep the extraordinary index at or above 1",
@@ -39,6 +45,12 @@ impl std::fmt::Display for MaterialProblem {
             Self::BiaxialOffsets => f.write_str(
                 "the biaxial beta-alpha offset must lie between 0 and the total birefringence",
             ),
+            Self::PrincipalIndices => {
+                f.write_str("principal refractive indices must be finite, at least 1, and ordered")
+            }
+            Self::BetaRayWithoutBiaxialHost => {
+                f.write_str("a third (beta) absorption band set needs a biaxial material")
+            }
             Self::ScatteringAsymmetry => {
                 f.write_str("the scattering asymmetry g must be finite with |g| < 1")
             }
@@ -51,21 +63,38 @@ impl std::fmt::Display for MaterialProblem {
 
 impl std::error::Error for MaterialProblem {}
 
+/// How far from 1 the length of an admitted crystal axis may be: the unit-normal tolerance of
+/// the scene's planes and camera.
+const AXIS_UNIT_TOLERANCE: f32 = 1e-4;
+
+/// Whether every engine can read `axis` as stored. A zero, NaN or infinite axis, a finite one
+/// whose squared length overflows and any other length all fall outside the interval.
+fn unit_direction(axis: Vec3) -> bool {
+    let (low, high) = (1.0 - AXIS_UNIT_TOLERANCE, 1.0 + AXIS_UNIT_TOLERANCE);
+    (low * low..=high * high).contains(&axis.length_squared())
+}
+
 impl GemMaterial {
     /// Checks the values the scattering medium reads: `scattering_g` must be finite with
     /// `|g| < 1`, and `scattering_sigma_s` finite and not negative. The scattering code clamps
     /// what it reads (`optics::raytracer::scattering::hg`), so a material that fails here still
     /// renders; the check refuses the input where it enters.
     ///
-    /// It also checks the crystal data: a finite, non-zero `c_axis` (a zero axis gives a
-    /// degenerate frame), a finite `alpha_axis`, a finite `birefringence_delta` whose constant
+    /// It also checks the crystal data. `c_axis` must be a unit vector (length within 1e-4 of
+    /// 1): the path tracer and the GPU upload read it as stored, while the Ray-Traced tint
+    /// normalises it, so any other length would show a differently oriented stone in each, and
+    /// an axis whose squared length overflows would lose its direction. A caller holding a
+    /// direction of another length normalises it first, as the render setup does for its axis
+    /// overrides. `alpha_axis` is projected perpendicular to `c_axis` by its readers, so it
+    /// only needs a finite length. Further: a finite `birefringence_delta` whose constant
     /// extraordinary offset keeps the index at or above 1, and a biaxial `beta - alpha` offset
-    /// between 0 and the total birefringence.
+    /// between 0 and the total birefringence. A `beta_ray` band set (on the material or in a
+    /// zone) is refused unless the material is biaxial: the tracers read it only then.
     ///
     /// # Errors
     ///
     /// The first [`MaterialProblem`] found: asymmetry, coefficient, crystal axis, birefringence,
-    /// biaxial offsets.
+    /// biaxial offsets, stray beta ray.
     pub fn validate(&self) -> Result<(), MaterialProblem> {
         if !self.scattering_g.is_finite() || self.scattering_g.abs() >= 1.0 {
             return Err(MaterialProblem::ScatteringAsymmetry);
@@ -73,9 +102,10 @@ impl GemMaterial {
         if !self.scattering_sigma_s.is_finite() || self.scattering_sigma_s < 0.0 {
             return Err(MaterialProblem::ScatteringCoefficient);
         }
-        if !self.c_axis.is_finite()
-            || self.c_axis.length_squared() < 1e-12
-            || self.alpha_axis.is_some_and(|v| !v.is_finite())
+        if !unit_direction(self.c_axis)
+            || self
+                .alpha_axis
+                .is_some_and(|v| !v.length_squared().is_finite())
         {
             return Err(MaterialProblem::CrystalAxis);
         }
@@ -91,7 +121,104 @@ impl GemMaterial {
         {
             return Err(MaterialProblem::BiaxialOffsets);
         }
+        self.validate_principal_indices()?;
+        if self.stray_beta_ray() {
+            return Err(MaterialProblem::BetaRayWithoutBiaxialHost);
+        }
         Ok(())
+    }
+
+    fn validate_principal_indices(&self) -> Result<(), MaterialProblem> {
+        if self
+            .biaxial_delta_beta_alpha
+            .is_some_and(|offset| !offset.is_finite())
+        {
+            return Err(MaterialProblem::BiaxialOffsets);
+        }
+        if self
+            .principal_groups()
+            .iter()
+            .all(|group| DispersionModel::physical_indices(group))
+        {
+            Ok(())
+        } else {
+            Err(MaterialProblem::PrincipalIndices)
+        }
+    }
+
+    /// Whether every principal index passes [`Self::validate`] and is above 1 from 380 to
+    /// 780 nm.
+    ///
+    /// The principal indices are the curves the tracers read, the constant offsets included.
+    /// They have to be finite, at least 1 and in order over the whole range `validate` checks,
+    /// from 300 to 780 nm. Stricter than `validate` in one point (a visible index of exactly 1
+    /// is refused) and narrower in all others: nothing but the indices is looked at.
+    #[must_use]
+    pub fn principal_indices_exceed_one(&self) -> bool {
+        let groups = self.principal_groups();
+        groups
+            .iter()
+            .all(|group| DispersionModel::physical_indices(group))
+            && groups
+                .iter()
+                .flatten()
+                .all(|&(curve, offset)| curve.stays_above_one(offset))
+    }
+
+    /// The principal curves, each with its constant offset, in the groups whose members must
+    /// stay in ascending order. The second group is empty unless the order of two curves is
+    /// not prescribed.
+    fn principal_groups(&self) -> [Vec<(&DispersionModel, f64)>; 2] {
+        let delta = f64::from(self.birefringence_delta);
+        let base = (&self.dispersion, 0.0);
+        let ordered = if let Some(offset) = self.biaxial_delta_beta_alpha {
+            let offset = f64::from(offset);
+            if let Some([alpha, gamma]) = &self.biaxial_principal_dispersion {
+                vec![(alpha, 0.0), base, (gamma, 0.0)]
+            } else {
+                vec![
+                    (&self.dispersion, -offset),
+                    base,
+                    (&self.dispersion, delta - offset),
+                ]
+            }
+        } else if let Some(extraordinary) = &self.uniaxial_extraordinary_dispersion {
+            let extraordinary = (extraordinary, 0.0);
+            match self.optical_character {
+                OpticalCharacter::UniaxialNegative => vec![extraordinary, base],
+                OpticalCharacter::UniaxialPositive => vec![base, extraordinary],
+                _ => return [vec![base], vec![extraordinary]],
+            }
+        } else {
+            let extraordinary = (&self.dispersion, delta);
+            if delta < 0.0 {
+                vec![extraordinary, base]
+            } else {
+                vec![base, extraordinary]
+            }
+        };
+        [ordered, Vec::new()]
+    }
+
+    /// The empty beta axis of an entirely clear tensor can be discarded on a non-biaxial host.
+    pub(super) fn beta_compatible(&self, tensor: &AbsorptionTensor) -> bool {
+        self.biaxial_delta_beta_alpha.is_some() || tensor.beta_ray.is_none() || !tensor.has_bands()
+    }
+
+    /// Whether a beta ray band set (the material's or a zone's) sits on a material without
+    /// `biaxial_delta_beta_alpha`.
+    fn stray_beta_ray(&self) -> bool {
+        if self.biaxial_delta_beta_alpha.is_some() {
+            return false;
+        }
+        let zoned = self.zoning.iter().flat_map(|zoning| {
+            std::iter::once(&zoning.base)
+                .chain(zoning.zones.iter().map(|zone| &zone.absorption))
+                .map(|zone| &zone.tensor)
+        });
+        std::iter::once(&self.absorption)
+            .chain(zoned)
+            .any(|tensor| !self.beta_compatible(tensor))
     }
 
     /// Creates a custom gemstone material with specified physical optical properties.
@@ -123,27 +250,21 @@ impl GemMaterial {
         birefringence_delta: f32,
         absorption_rgb: [f32; 3],
     ) -> Self {
-        // Cauchy dispersion model fit: n(lambda) = A + B / lambda^2
-        // where lambda is in um, lambda_D = 0.5893 um (sodium D line).
-        const LAMBDA_D_UM: f32 = 0.5893;
-        // Fraunhofer F and C lines, as every F-C figure in this crate.
-        const LAMBDA_F_UM: f32 = 0.4861;
-        const LAMBDA_C_UM: f32 = 0.6563;
-        let lambda_d_sq = LAMBDA_D_UM * LAMBDA_D_UM;
-        let k_fc = 1.0 / (1.0 / (LAMBDA_F_UM * LAMBDA_F_UM) - 1.0 / (LAMBDA_C_UM * LAMBDA_C_UM));
-        let b = (dispersion_delta * k_fc).max(0.0);
-        let a = (mean_ri - b / lambda_d_sq).max(1.0);
+        // Cauchy dispersion model fit: n(lambda) = A + B / lambda^2, lambda in um, anchored at
+        // the sodium D line; the F-C conversion is the one every F-C figure of the crate uses.
+        let b = (dispersion_delta * crate::optics::dispersion::CAUCHY_B_PER_F_MINUS_C).max(0.0);
+        let a = (mean_ri - b / crate::optics::dispersion::LINE_D_UM_SQUARED).max(1.0);
 
         Self {
             name: name.to_string(),
-            crystal_system: if birefringence_delta.abs() > 1e-4 {
-                CrystalSystem::Trigonal
-            } else {
+            crystal_system: if birefringence_delta == 0.0 {
                 CrystalSystem::Cubic
+            } else {
+                CrystalSystem::Trigonal
             },
-            optical_character: if birefringence_delta > 1e-4 {
+            optical_character: if birefringence_delta > 0.0 {
                 OpticalCharacter::UniaxialPositive
-            } else if birefringence_delta < -1e-4 {
+            } else if birefringence_delta < 0.0 {
                 OpticalCharacter::UniaxialNegative
             } else {
                 OpticalCharacter::Isotropic
@@ -289,7 +410,7 @@ impl GemMaterial {
             "Diamond" => Some((0.02, 0.0)),
             // Typically eye-clean once faceted (heat-treated zircon in particular).
             // Ordinary (non-color-change) chrysoberyl, amethyst, citrine, ametrine
-            // (bicolour amethyst/citrine quartz, pyrope, spessartine, benitoite and andalusite share
+            // (bicolor amethyst/citrine quartz, pyrope, spessartine, benitoite and andalusite share
             // this same light-default tier: they are likewise typically eye-clean.
             "Zircon"
             | "Alexandrite"
@@ -409,7 +530,9 @@ impl GemMaterial {
     /// the scale with the stone's real `W / model_width` (7 mm when no size is set); `path_scale`
     /// only matters to a caller that traces the material without that step. Rows with a
     /// non-positive or non-finite amplitude, width OR CENTRE are dropped (a centre of zero would
-    /// divide by zero in an energy band's `1e7 / centre`); an empty result is a colourless stone.
+    /// divide by zero in an energy band's `1e7 / centre`); an empty result is a colorless stone.
+    /// The one exception is the explicit clear ray row (`absorption::CLEAR_RAY_ROW`, amplitude exactly
+    /// zero), which is kept as a zero-absorption band.
     ///
     /// The domain of a row is inferred from its width, a LEGACY ENCODING: a width above 500 is an
     /// energy band (the width is the wavenumber sigma in cm^-1), any other width a Gaussian in
@@ -426,7 +549,10 @@ impl GemMaterial {
     pub fn with_body_color_bands(mut self, rows: &[[f32; 3]], path_scale: f32) -> Self {
         let bands = rows
             .iter()
-            .filter(|r| r.iter().all(|v| v.is_finite()) && r[0] > 0.0 && r[1] > 0.0 && r[2] > 0.0)
+            .filter(|r| {
+                is_clear_ray_row(r)
+                    || (r.iter().all(|v| v.is_finite()) && r[0] > 0.0 && r[1] > 0.0 && r[2] > 0.0)
+            })
             .map(|r| {
                 if r[1] > 500.0 {
                     let mut b = AbsorptionBand::energy(r[0], r[1] * 2.35482, r[2]);
@@ -482,11 +608,20 @@ impl GemMaterial {
     /// color, and a zoned material's color is its zones, which the tracer would otherwise keep
     /// rendering while every swatch showed the new tensor.
     #[must_use]
-    pub fn with_chromophore_absorption(mut self, tensor: AbsorptionTensor) -> Self {
+    pub fn with_chromophore_absorption(mut self, mut tensor: AbsorptionTensor) -> Self {
+        self.canonicalize_clear_beta(&mut tensor);
         self.absorption = tensor;
         self.absorption_unit = AbsorptionUnit::PerMm;
         self.zoning = None;
         self
+    }
+
+    /// Drops an unused beta axis only when every band set is clear.
+    pub(super) fn canonicalize_clear_beta(&self, tensor: &mut AbsorptionTensor) {
+        if self.biaxial_delta_beta_alpha.is_none() && !tensor.has_bands() {
+            tensor.beta_ray = None;
+            tensor.is_pleochroic = false;
+        }
     }
 
     /// Sets what the numbers of [`Self::absorption`] are measured per (see [`AbsorptionUnit`]),

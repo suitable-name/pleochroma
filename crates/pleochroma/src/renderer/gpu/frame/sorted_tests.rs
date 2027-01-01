@@ -7,7 +7,7 @@
 //! surface phase the class twins never take (a scattering stone under an HDR map with a concave
 //! tool, a zoned stone), and a decline that leaves the megakernel's image untouched.
 //!
-//! The GPU tests skip with a printed note when no adapter exists (`PLEOCHROMA_REQUIRE_GPU=1`
+//! The GPU tests skip with a reported skip when no adapter exists (`PLEOCHROMA_REQUIRE_GPU=1`
 //! turns that into a failure). Each compiles one megakernel class and the sorted kernels of that
 //! class (about six megakernel-sized pipelines; seconds from the pipeline cache).
 
@@ -114,14 +114,14 @@ fn a_chunk_gets_the_smallest_of_its_tuples_the_budget_and_the_binding() {
     assert_eq!(pool_slots_for(1000, budget, binding), 1000);
     assert_eq!(
         pool_slots_for(10_000_000, budget, binding),
-        budget / SLOT_BYTES
+        usize::try_from(budget / SLOT_BYTES as u64).expect("bounded slots")
     );
     assert_eq!(
         pool_slots_for(10_000_000, 4096 * MIB, 128 * MIB),
-        128 * MIB / size_of::<EwRayChan>()
+        usize::try_from(128 * MIB / size_of::<EwRayChan>() as u64).expect("bounded slots")
     );
     assert_eq!(
-        pool_slots_for(usize::MAX, usize::MAX, usize::MAX),
+        pool_slots_for(usize::MAX, u64::MAX, u64::MAX),
         MAX_POOL_SLOTS
     );
     assert_eq!(pool_slots_for(0, budget, binding), 0);
@@ -287,10 +287,7 @@ fn the_host_queue_layout_is_the_shaders() {
 /// bound (or the reverse) is a wgpu validation error, a lost chunk.
 #[test]
 fn every_kernel_reaches_exactly_the_bindings_the_host_binds() {
-    use naga::{
-        front::wgsl,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
+    use crate::renderer::shader_validation_tests::module_cache::validated;
     let transport: Vec<&str> = ["sw_front_main", "sw_drain_main"]
         .into_iter()
         .chain(SortedArm::ALL.iter().map(|arm| arm.entry_point()))
@@ -303,10 +300,7 @@ fn every_kernel_reaches_exactly_the_bindings_the_host_binds() {
             &PREPARE_SLOTS[..],
         ),
     ] {
-        let module = wgsl::parse_str(source).expect("the unit parses");
-        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .expect("the unit validates");
+        let (module, info) = &*validated(entries[0], source);
         for entry in entries {
             let index = module
                 .entry_points
@@ -331,7 +325,7 @@ fn every_kernel_reaches_exactly_the_bindings_the_host_binds() {
 const fn checked() -> SortedSettings {
     SortedSettings {
         check: true,
-        ..SortedSettings::with_pool(DEFAULT_POOL_MIB * MIB)
+        ..SortedSettings::with_budget(DEFAULT_POOL_MIB * MIB)
     }
 }
 
@@ -352,7 +346,7 @@ fn frame_with_tools(
     environment: EnvironmentSource<'_>,
     switch: SortedSwitch,
 ) -> Vec<Vec3> {
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let scene = GpuFrameScene {
         camera: &camera,
@@ -367,8 +361,9 @@ fn frame_with_tools(
     renderer.set_sorted(switch);
     renderer.set_stage_ends(Some(Vec::new()));
     let mut accum = vec![Vec3::ZERO; (SIZE * SIZE) as usize];
+    let request = super::TurnRequest::whole_run(&scene, tools, class, 0, SPP, None);
     renderer
-        .accumulate_via_pipeline_geom(&scene, tools, class, 0, SPP, &mut accum, None)
+        .accumulate_via_pipeline_geom(&request, &mut accum)
         .expect("the test frame renders on the GPU");
     accum
 }
@@ -434,16 +429,18 @@ fn assert_finished_once(name: &str, counters: &[u32]) {
 }
 
 /// Whether the device itself declines the sorted wavefront (too few bindings, no indirect
-/// dispatch), and the test of `test_name` therefore skips with a printed note.
+/// dispatch), and the test of `test_name` therefore skips with a reported skip (it fails instead
+/// under `PLEOCHROMA_REQUIRE_GPU=1`).
 ///
 /// A decline for any other reason is a failure of the test, not a skip.
 fn device_declines_sorted(renderer: &GpuFrameRenderer, test_name: &str) -> bool {
     let device_bits = SortedDecline::DeviceLimits.bit() | SortedDecline::NoIndirectDispatch.bit();
     let declines = renderer.sorted_declined() & device_bits != 0;
-    if declines {
-        println!("skipping {test_name}: this device declines the sorted wavefront");
-    }
-    declines
+    !crate::renderer::gpu::test_support::able_or_skip(
+        test_name,
+        !declines,
+        "declines the sorted wavefront",
+    )
 }
 
 /// The sorted wavefront against the megakernel on `material`: a twin, the same bits when
@@ -672,7 +669,7 @@ fn the_sorted_wavefront_collects_like_the_megakernel() {
 /// resumes stored rays and some of the queued rays wait for the front kernel. Every tuple is
 /// finished once and each frame is the megakernel's twin.
 #[test]
-#[ignore = "over 60 s in retest step 02d (2026-11-11); run on request: scripts/run_tests_on_request.sh"]
+#[ignore = "over 60 s in retest step 02d; run on request: scripts/run_tests_on_request.sh"]
 fn scattering_concave_hdr_and_zoned_stones_are_twins_with_regeneration() {
     let name = "scattering_concave_hdr_and_zoned_stones_are_twins_with_regeneration";
     let Some(mut renderer) = renderer_or_skip(name) else {
@@ -683,7 +680,7 @@ fn scattering_concave_hdr_and_zoned_stones_are_twins_with_regeneration() {
     let scattering = GemMaterial::by_name("Spinel")
         .expect("a built-in material")
         .with_scattering(1.0, 0.3);
-    let zoned = ZonedImageCase::Bicolour.material();
+    let zoned = ZonedImageCase::Bicolor.material();
     let settings = SortedSettings {
         pool_slots: Some(256),
         rounds: Some(9),
@@ -749,8 +746,11 @@ fn a_class_with_the_optics_tables_stays_on_the_megakernel() {
     };
     let material = GemMaterial::diamond();
     let class = classify_material_with_tables(&material, OpticsTables::On);
-    if !material_class::uses_optics_tables(renderer.effective_class(class)) {
-        println!("skipping {name}: this device runs no table kernels");
+    if !crate::renderer::gpu::test_support::able_or_skip(
+        name,
+        material_class::uses_optics_tables(renderer.effective_class(class)),
+        "runs no table kernels",
+    ) {
         return;
     }
     let off = frame(

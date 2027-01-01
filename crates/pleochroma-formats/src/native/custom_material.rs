@@ -1,6 +1,8 @@
 //! The `[material.custom]` snapshot table of the native document: everything a custom
 //! material needs to be rebuilt on load. [`super::schema`] re-exports the type.
 
+use crate::cast::f64_to_f32;
+
 /// The `[material.custom]` snapshot for a design's custom catalogue material.
 ///
 /// Holds everything needed to rebuild the material on load. Without it, a file naming a
@@ -323,177 +325,9 @@ impl From<CustomMaterialSnapshotWire> for CustomMaterialSnapshot {
     }
 }
 
-/// The toughness words of the file, weakest first. The position of a word is its rank on the
-/// scale (`Toughness::rank` in `pleochroma-cut-core`).
-pub const GEM_TOUGHNESS_WORDS: [&str; 6] = [
-    "very_poor",
-    "poor",
-    "fair",
-    "good",
-    "excellent",
-    "exceptional",
-];
+mod gem_data;
 
-/// The Mohs scale's lower bound.
-const MOHS_MIN: f64 = 1.0;
-/// The Mohs scale's upper bound.
-const MOHS_MAX: f64 = 10.0;
-
-/// The gem data of a custom material as plain values, written as the
-/// `[material.custom.gem_data]` sub-table:
-///
-/// ```toml
-/// [material.custom.gem_data]
-/// mohs = [7.5, 8.0]
-/// toughness = ["good", "good"]
-/// cleavage = "Imperfect basal"
-/// fracture = "Conchoidal"
-/// care = "Avoid sudden temperature changes while dopping."
-/// source = "My notes, 2026"
-/// ```
-///
-/// Every key is optional. The table keeps what the file says; the checked views
-/// ([`Self::mohs_range`], [`Self::toughness_ranks`]) return `None` for a value that is not on
-/// its scale, and [`Self::load_notes`] names each such value. A file therefore never fails
-/// to load over a gem figure. A value of the wrong type loads as `None` and stays in
-/// [`Self::unknown`] under its key, so the next save writes it back unchanged.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "CustomGemDataTableWire")]
-pub struct CustomGemDataTable {
-    /// Mohs hardness as `[from, to]`, either order.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mohs: Option<[f64; 2]>,
-    /// Toughness as `[from, to]` words of [`GEM_TOUGHNESS_WORDS`], either order.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub toughness: Option<[String; 2]>,
-    /// Cleavage as the author wrote it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cleavage: Option<String>,
-    /// Fracture as the author wrote it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fracture: Option<String>,
-    /// Care notes as the author wrote them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub care: Option<String>,
-    /// Where the author's figures come from.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    /// Keys this build does not claim, and the values of the keys above it could not read,
-    /// written back as read. A caller that sets one of the fields above must remove the
-    /// matching key here.
-    #[serde(flatten, default)]
-    pub unknown: toml::Table,
-}
-
-/// What [`CustomGemDataTable`] is parsed through: every figure held as a loose value, so a
-/// wrong type can be parked in `unknown` (see [`typed_or_park`]).
-#[derive(serde::Deserialize)]
-struct CustomGemDataTableWire {
-    #[serde(default)]
-    mohs: Option<toml::Value>,
-    #[serde(default)]
-    toughness: Option<toml::Value>,
-    #[serde(default)]
-    cleavage: Option<toml::Value>,
-    #[serde(default)]
-    fracture: Option<toml::Value>,
-    #[serde(default)]
-    care: Option<toml::Value>,
-    #[serde(default)]
-    source: Option<toml::Value>,
-    #[serde(flatten, default)]
-    unknown: toml::Table,
-}
-
-impl From<CustomGemDataTableWire> for CustomGemDataTable {
-    fn from(wire: CustomGemDataTableWire) -> Self {
-        let CustomGemDataTableWire {
-            mohs,
-            toughness,
-            cleavage,
-            fracture,
-            care,
-            source,
-            mut unknown,
-        } = wire;
-        Self {
-            mohs: typed_or_park(mohs, "mohs", &mut unknown),
-            toughness: typed_or_park(toughness, "toughness", &mut unknown),
-            cleavage: typed_or_park(cleavage, "cleavage", &mut unknown),
-            fracture: typed_or_park(fracture, "fracture", &mut unknown),
-            care: typed_or_park(care, "care", &mut unknown),
-            source: typed_or_park(source, "source", &mut unknown),
-            unknown,
-        }
-    }
-}
-
-/// The position of `word` in [`GEM_TOUGHNESS_WORDS`], compared without case and with spaces
-/// and hyphens read as underscores ("Very poor" is `very_poor`).
-#[must_use]
-pub fn gem_toughness_rank(word: &str) -> Option<u8> {
-    let key = word.trim().to_ascii_lowercase().replace([' ', '-'], "_");
-    GEM_TOUGHNESS_WORDS
-        .iter()
-        .position(|w| *w == key)
-        .and_then(|i| u8::try_from(i).ok())
-}
-
-impl CustomGemDataTable {
-    /// `true` when no field holds anything, not even a value kept in [`Self::unknown`]; such
-    /// a table is not worth writing.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.mohs.is_none()
-            && self.toughness.is_none()
-            && self.cleavage.is_none()
-            && self.fracture.is_none()
-            && self.care.is_none()
-            && self.source.is_none()
-            && self.unknown.is_empty()
-    }
-
-    /// The Mohs figures as `f32`, `None` when absent or when either end is not finite or lies
-    /// outside 1 to 10.
-    #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Mohs figures have one or two decimals; f32 holds them exactly enough for display"
-    )]
-    pub fn mohs_range(&self) -> Option<(f32, f32)> {
-        let [a, b] = self.mohs?;
-        let on_scale = |v: f64| v.is_finite() && (MOHS_MIN..=MOHS_MAX).contains(&v);
-        (on_scale(a) && on_scale(b)).then_some((a as f32, b as f32))
-    }
-
-    /// The toughness ends as ranks on the scale of [`GEM_TOUGHNESS_WORDS`] (0 very poor to 5
-    /// exceptional), `None` when absent or when either word is unknown.
-    #[must_use]
-    pub fn toughness_ranks(&self) -> Option<(u8, u8)> {
-        let [a, b] = self.toughness.as_ref()?;
-        Some((gem_toughness_rank(a)?, gem_toughness_rank(b)?))
-    }
-
-    /// One sentence for each stored value that the checked views leave out, for the load
-    /// report.
-    #[must_use]
-    pub fn load_notes(&self) -> Vec<String> {
-        let mut notes = Vec::new();
-        if self.mohs.is_some() && self.mohs_range().is_none() {
-            notes.push(
-                "The custom material's Mohs hardness is outside 1 to 10 and is read as not recorded."
-                    .to_owned(),
-            );
-        }
-        if self.toughness.is_some() && self.toughness_ranks().is_none() {
-            notes.push(
-                "The custom material's toughness uses an unknown word and is read as not recorded."
-                    .to_owned(),
-            );
-        }
-        notes
-    }
-}
+pub use gem_data::{CustomGemDataTable, GEM_TOUGHNESS_WORDS, gem_toughness_rank};
 
 /// The per-ray body-color rows of a custom material, as plain numbers.
 ///
@@ -532,17 +366,53 @@ pub struct RayBandsTable {
 /// finiteness is the caller's check (`pleochroma-cut-core`'s `check_custom_snapshot`).
 /// A hand-written value with more than `f32` precision is rounded to the nearest `f32` on
 /// load and saved back as that `f32`'s shortest decimal.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the narrowing is the check that the stored value returns `v`"
-)]
 #[must_use]
 pub fn stored_f64(v: f32) -> f64 {
-    v.to_string()
-        .parse::<f64>()
-        .ok()
-        .filter(|&decimal| decimal as f32 == v)
-        .unwrap_or_else(|| f64::from(v))
+    let decimal = v.to_string().parse::<f64>().ok();
+    choose_stored(v, decimal)
+}
+
+/// The decision of [`stored_f64`]: `decimal` (the shortest decimal of `v` read as `f64`) when
+/// narrowing it returns `v`, else the exact widening of `v`.
+///
+/// Narrowing rounds to the nearest `f32`, ties to even, so `decimal` narrows to `v` exactly
+/// when it lies between the midpoints to the two neighbouring `f32` values (the midpoints
+/// themselves only when the mantissa of `v` is even). The test is done on the widened
+/// neighbours, without a cast.
+pub(super) fn choose_stored(v: f32, decimal: Option<f64>) -> f64 {
+    let exact = f64::from(v);
+    if !v.is_finite() {
+        return exact;
+    }
+    let Some(decimal) = decimal else {
+        return exact;
+    };
+    let bits = v.to_bits();
+    let (up, down) = if v == 0.0 {
+        (f32::from_bits(1), -f32::from_bits(1))
+    } else if v > 0.0 {
+        (f32::from_bits(bits + 1), f32::from_bits(bits - 1))
+    } else {
+        (f32::from_bits(bits - 1), f32::from_bits(bits + 1))
+    };
+    // Beyond the largest finite value the neighbour is infinite: mirror the other spacing.
+    let below = if down.is_finite() {
+        f64::midpoint(f64::from(down), exact)
+    } else {
+        exact - (f64::from(up) - exact) / 2.0
+    };
+    let above = if up.is_finite() {
+        f64::midpoint(f64::from(up), exact)
+    } else {
+        exact + (exact - f64::from(down)) / 2.0
+    };
+    let even = bits & 1 == 0;
+    let inside = if even {
+        (below..=above).contains(&decimal)
+    } else {
+        decimal > below && decimal < above
+    };
+    if inside { decimal } else { exact }
 }
 
 /// `f32` rows as the `f64` rows the file stores, each number through [`stored_f64`].
@@ -551,12 +421,8 @@ fn stored_rows(rows: &[[f32; 3]]) -> Vec<[f64; 3]> {
 }
 
 /// Stored `f64` rows at the `f32` precision the editor uses (the inverse of [`stored_rows`]).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the file stores absorption as shortest round-trip f32 text widened to f64, so narrowing returns the same f32"
-)]
 fn narrowed_rows(rows: &[[f64; 3]]) -> Vec<[f32; 3]> {
-    rows.iter().map(|r| r.map(|v| v as f32)).collect()
+    rows.iter().map(|r| r.map(f64_to_f32)).collect()
 }
 
 impl RayBandsTable {
@@ -608,6 +474,7 @@ impl RayBandsTable {
 /// ```
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DispersionModelDto {
     /// One Sellmeier term.
     Sellmeier1 {
@@ -756,15 +623,11 @@ impl CustomMaterialSnapshot {
     /// The default crystal-axis orientation as the library row's `f32` degrees: tilt, azimuth
     /// and Second Axis turn, each `None` when absent.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the file stores degrees as shortest round-trip f32 text widened to f64, so narrowing returns the same f32"
-    )]
     pub fn default_orientation(&self) -> (Option<f32>, Option<f32>, Option<f32>) {
         (
-            self.c_axis_tilt_deg.map(|v| v as f32),
-            self.c_axis_azimuth_deg.map(|v| v as f32),
-            self.c_axis_second_azimuth_deg.map(|v| v as f32),
+            self.c_axis_tilt_deg.map(f64_to_f32),
+            self.c_axis_azimuth_deg.map(f64_to_f32),
+            self.c_axis_second_azimuth_deg.map(f64_to_f32),
         )
     }
 
@@ -850,11 +713,7 @@ impl CustomMaterialSnapshot {
 
     /// The body color as the editor's `f32` absorption triple (`None` = colorless).
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the file stores absorption as shortest round-trip f32 text widened to f64, so narrowing returns the same f32"
-    )]
     pub fn body_color(&self) -> Option<[f32; 3]> {
-        self.absorption_rgb.map(|rgb| rgb.map(|v| v as f32))
+        self.absorption_rgb.map(|rgb| rgb.map(f64_to_f32))
     }
 }

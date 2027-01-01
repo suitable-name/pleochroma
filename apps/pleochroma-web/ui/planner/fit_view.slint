@@ -1,0 +1,658 @@
+import { Theme } from "../components/theme.slint";
+import { RoughPlanModel } from "../models/rough_plan_model.slint";
+import { KitIcon, KitIcons, KitIconButton, KitGlass, KitSegment, KitButton } from "@pleochroma-kit/components/kit/kit.slint";
+import { KitMenu, KitMenuItem } from "@pleochroma-kit/components/kit/menu.slint";
+import { PopupPlace } from "@pleochroma-kit/components/kit/popup_place.slint";
+import { OverflowRow } from "@pleochroma-kit/components/kit/overflow.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The layer icons of the view's bottom bar: a saw blade and a stone, which the kit does not
+// name, beside the kit's own icons.
+global RoughIcons {
+    out property <string> saw: "M3 15 L6 11 L9 15 L12 11 L15 15 L18 11 L21 15 M3 20 H21";
+    out property <string> stone: "M12 3 L20 10 L12 21 L4 10 Z M4 10 H20";
+    out property <string> gem: "M7 4 H17 L21 10 L12 21 L3 10 Z M3 10 H21 M9 4 L12 10 L15 4 M12 10 V21";
+}
+
+// One entry of the design legend in the view's bottom bar: a dot in the design's color and the
+// count with the short name. A click picks the design (Rust highlights its stones in the view).
+// A name longer than `most` allows is cut off; the tooltip has it whole.
+component LegendEntry inherits Rectangle {
+    in property <color> swatch;
+    in property <string> text;
+    in property <string> full_name;
+    in property <bool> picked: false;
+    in property <length> most: 1000px;
+    callback clicked();
+
+    height: 28px;
+    width: Math.min(entry_lay.preferred-width, root.most);
+    border-radius: 7px;
+    background: touch.has-hover ? Theme.bg-card-hover : transparent;
+    border-width: fs.has-focus || root.picked ? 2px : 0px;
+    border-color: fs.has-focus ? Theme.accent-cyan-hover : Theme.accent-cyan;
+    accessible-role: AccessibleRole.button;
+    accessible-label: "Highlight " + root.full_name;
+    accessible-description: "Highlight the stones of this design in the 3D view. Click again to clear the highlight.";
+    accessible-action-default => { root.clicked(); }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    entry_lay := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: root.swatch;
+            }
+        }
+        Text {
+            text: root.text;
+            font-size: 12px;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+            min-width: 0px;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Tooltip { TooltipText { text: @markdown("Highlight the stones of \{root.full_name} in the 3D view. Click again to clear the highlight."); } }
+}
+
+// One entry of the scan legend: a dot (or a line) in the layer's color and its name.
+component KeyEntry inherits HorizontalLayout {
+    in property <color> swatch;
+    in property <string> text;
+    in property <bool> line: false;
+
+    spacing: 5px;
+    VerticalLayout {
+        alignment: center;
+        if !root.line: Rectangle {
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: root.swatch;
+        }
+        if root.line: Rectangle {
+            width: 14px;
+            height: 2px;
+            background: root.swatch;
+        }
+    }
+    Text {
+        text: root.text;
+        font-size: 12px;
+        color: Theme.text-primary;
+        vertical-alignment: center;
+        horizontal-stretch: 0;
+    }
+}
+
+// A layer toggle of the view's bottom bar: a text segment, or an icon button when the window is
+// narrow. It reads and writes nothing itself: `toggled` flips the owner's flag.
+component LayerToggle inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <string> hint;
+    in property <bool> on;
+    in property <bool> narrow;
+    callback toggled();
+
+    height: 28px;
+    width: root.narrow ? 28px : holder.preferred-width;
+
+    // Only one of the two exists, so the hidden twin is not in the accessibility tree.
+    holder := HorizontalLayout {
+        alignment: start;
+        if !root.narrow: KitSegment {
+            text: root.text;
+            hint: root.hint;
+            on: root.on;
+            accessible-role: AccessibleRole.checkbox;
+            accessible-label: root.text;
+            picked => { root.toggled(); }
+        }
+        if root.narrow: KitIconButton {
+            d: root.icon;
+            size: 28px;
+            icon_size: 16px;
+            active: root.on;
+            ink: root.on ? Theme.accent-cyan : Theme.text-secondary;
+            label: root.text;
+            hint: root.hint;
+            accessible-role: AccessibleRole.checkbox;
+            accessible-label: root.text;
+            accessible-checkable: true;
+            accessible-checked: root.on;
+            clicked => { root.toggled(); }
+        }
+    }
+}
+
+// The 3D view with glass overlays: the Rough | Layout switch at the top left, the camera presets
+// at the top right, a banner while a pick is armed, the hover tooltip, and the bottom bar with the
+// design legend and the layer toggles.
+//
+// The picture is drawn by the page module (`src/planner/view.rs`): every pointer event reaches it
+// through `RoughPlanModel.view-pointer(kind, x, y, buttons)`, with `kind` 0 a left press, 1 a
+// move (`buttons` 1 while the button is held, 0 for a hover), 2 a release or cancel, 3 a wheel
+// turn (`buttons` its delta in pixels), 4 a double-click and 5 the pointer leaving the area.
+// `activated` tells the screen that the picture was clicked, so its FocusScope takes the
+// keyboard for the arrow, plus, minus and Home keys again.
+export component FitView inherits Rectangle {
+    callback activated();
+
+    // Pointer tracking for the view area: `moved_far` is set once the pointer has travelled
+    // 3 px from the press point, so the double-click after such a drag is not one.
+    property <bool> moved_far: false;
+    property <length> press_x: 0px;
+    property <length> press_y: 0px;
+    // The result the "Layout" switch goes back to after "Rough" deselected it.
+    property <int> remembered_result: 0;
+    // The selected result is a real row (the legend reads its designs).
+    property <bool> has_result: RoughPlanModel.selected-result >= 0 && RoughPlanModel.selected-result < RoughPlanModel.results.length;
+    // A verdict is there only for a rough that is a scan.
+    property <bool> scan_shown: RoughPlanModel.scan-verdict >= 0 && !RoughPlanModel.mesh-busy;
+    // What the last click of an axis pick did wrong, "" for none.
+    property <string> pick_answer: RoughPlanModel.axis-pick != 0 && RoughPlanModel.axis-note-level > 0 ? RoughPlanModel.axis-note + " Escape cancels." : "";
+    // Armed picks: a face for a cut or for the axis, or the two ends of an edge.
+    property <bool> picking: RoughPlanModel.face-from-view-armed || RoughPlanModel.axis-pick != 0;
+    // The bottom bar is too short for text toggles (legend plus three labels): the toggles drop to
+    // icons, whatever the window width.
+    property <bool> bar_compact: RoughPlanModel.narrow || bottom_bar.width < 560px;
+
+    // The design legend: the switches have their width first, then as many designs as fit, the
+    // rest behind a "+3" button.
+    property <int> design_count: root.has_result ? RoughPlanModel.results[RoughPlanModel.selected-result].groups.length : 0;
+    // What the switches, the bar's paddings and the gaps leave for the legend.
+    property <length> legend_room: bottom_bar.width - layers.preferred-width - 34px;
+    property <int> legend_shown: OverflowRow.shown(root.design_count, root.legend_room, 76px, 64px);
+    property <length> legend_width: OverflowRow.each(root.legend_shown, root.design_count, root.legend_room, 64px);
+
+    view_area := Rectangle {
+        background: Theme.bg-input;
+        clip: true;
+
+        changed width => {
+            RoughPlanModel.view-resized(self.width, self.height);
+        }
+        changed height => {
+            RoughPlanModel.view-resized(self.width, self.height);
+        }
+        // Also pushed once on mount (a fresh element never gets `changed` for its own first
+        // size).
+        init => {
+            RoughPlanModel.view-resized(self.width, self.height);
+        }
+
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: RoughPlanModel.view-image;
+            accessible-role: image;
+            accessible-label: RoughPlanModel.view-mode == 0 ? "The Rough with Its Cuts, in 3D" : "The Selected Layout, in 3D";
+        }
+
+        TouchArea {
+            mouse-cursor: root.picking ? MouseCursor.crosshair : (self.pressed ? MouseCursor.grabbing : MouseCursor.default);
+
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    root.moved_far = false;
+                    root.press_x = self.mouse-x;
+                    root.press_y = self.mouse-y;
+                    RoughPlanModel.view-pointer(0, self.mouse-x, self.mouse-y, 1.0);
+                    root.activated();
+                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) || event.kind == PointerEventKind.cancel {
+                    RoughPlanModel.view-pointer(2, self.mouse-x, self.mouse-y, 0.0);
+                } else if event.kind == PointerEventKind.move && !self.pressed {
+                    // Hovering: `moved` below fires only while a button is held.
+                    RoughPlanModel.view-pointer(1, self.mouse-x, self.mouse-y, 0.0);
+                }
+            }
+
+            // A release outside the area may not reach `pointer-event`.
+            changed pressed => {
+                if !self.pressed {
+                    RoughPlanModel.view-pointer(2, self.mouse-x, self.mouse-y, 0.0);
+                }
+            }
+
+            // Leaving the area clears the hover readout.
+            changed has-hover => {
+                if !self.has-hover {
+                    RoughPlanModel.view-pointer(5, -1px, -1px, 0.0);
+                }
+            }
+
+            moved => {
+                if self.pressed {
+                    let from_press_x = (self.mouse-x - root.press_x) / 1px;
+                    let from_press_y = (self.mouse-y - root.press_y) / 1px;
+                    if from_press_x * from_press_x + from_press_y * from_press_y >= 9 {
+                        root.moved_far = true;
+                    }
+                }
+                RoughPlanModel.view-pointer(1, self.mouse-x, self.mouse-y, self.pressed ? 1.0 : 0.0);
+            }
+
+            scroll-event(event) => {
+                RoughPlanModel.view-pointer(3, self.mouse-x, self.mouse-y, event.delta-y / 1px);
+                return accept;
+            }
+
+            double-clicked => {
+                if !root.moved_far {
+                    RoughPlanModel.view-pointer(4, self.mouse-x, self.mouse-y, 0.0);
+                }
+            }
+        }
+
+        // Top left: what the view shows. "Rough" deselects the layout (this puts the layout rows
+        // aside); the second segment shows the selected layout (the one shown last, or the first).
+        KitGlass {
+            x: 12px;
+            y: 12px;
+            width: switch_lay.preferred-width;
+            height: 36px;
+            TouchArea {}
+            switch_lay := HorizontalLayout {
+                padding: 4px;
+                spacing: 2px;
+                KitSegment {
+                    text: "Rough";
+                    hint: "Show the rough you are modeling, with its cuts. This puts the layouts aside.";
+                    on: RoughPlanModel.view-mode == 0;
+                    picked => {
+                        if RoughPlanModel.selected-result >= 0 {
+                            root.remembered_result = RoughPlanModel.selected-result;
+                        }
+                        RoughPlanModel.select-result(-1);
+                    }
+                }
+                KitSegment {
+                    text: RoughPlanModel.results.length > 0
+                        ? "Layout #" + ((RoughPlanModel.selected-result >= 0 ? RoughPlanModel.selected-result : root.remembered_result) + 1)
+                        : "Layout";
+                    hint: RoughPlanModel.results.length > 0
+                        ? "Show the selected layout: the stones placed in the rough."
+                        : "There is no layout yet. Press Plan first.";
+                    on: RoughPlanModel.view-mode == 1;
+                    enabled: RoughPlanModel.results.length > 0;
+                    picked => {
+                        RoughPlanModel.select-result(
+                            RoughPlanModel.selected-result >= 0 ? RoughPlanModel.selected-result
+                            : (root.remembered_result < RoughPlanModel.results.length ? root.remembered_result : 0));
+                    }
+                }
+            }
+        }
+
+        // Top right: the camera presets.
+        presets := KitGlass {
+            x: parent.width - self.width - 12px;
+            y: 12px;
+            width: presets_lay.preferred-width;
+            height: 36px;
+            TouchArea {}
+            presets_lay := HorizontalLayout {
+                padding: 2px;
+                spacing: 0px;
+                KitIconButton {
+                    d: KitIcons.front;
+                    label: "Front";
+                    hint: "Look at the rough from the front.";
+                    clicked => { RoughPlanModel.view-preset(0); }
+                }
+                KitIconButton {
+                    d: KitIcons.top;
+                    label: "Top";
+                    hint: "Look at the rough from above.";
+                    clicked => { RoughPlanModel.view-preset(1); }
+                }
+                KitIconButton {
+                    d: KitIcons.side;
+                    label: "Side";
+                    hint: "Look at the rough from the side.";
+                    clicked => { RoughPlanModel.view-preset(2); }
+                }
+                KitIconButton {
+                    d: KitIcons.reset;
+                    label: "Reset";
+                    hint: "Go back to the starting view. Home does the same while the view has the keyboard.";
+                    clicked => { RoughPlanModel.view-preset(3); }
+                }
+            }
+        }
+
+        // The view is being redrawn.
+        if RoughPlanModel.view-busy: KitGlass {
+            x: presets.x - self.width - 8px;
+            y: 12px;
+            width: busy_text.preferred-width + 24px;
+            height: 36px;
+            busy_text := Text {
+                x: 12px;
+                height: parent.height;
+                text: "Drawing the view...";
+                font-size: 11px;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+            }
+        }
+
+        // A pick is armed: the face of a cut, the face or the two ends of an edge for the axis.
+        if root.picking: KitGlass {
+            x: (parent.width - self.width) / 2;
+            y: 56px;
+            width: Math.min(banner_lay.preferred-width, parent.width - 24px);
+            height: 32px;
+            border-color: Theme.accent-cyan;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.pick_answer != "" ? root.pick_answer
+                : (RoughPlanModel.axis-pick == 2 ? "Click the first end of an edge. Escape cancels."
+                : (RoughPlanModel.axis-pick == 3 ? "Click the second end of the edge. Escape cancels." : "Click a face. Escape cancels."));
+            banner_lay := HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    KitIcon {
+                        d: KitIcons.face;
+                        size: 16px;
+                        ink: Theme.accent-cyan;
+                    }
+                }
+                Text {
+                    text: root.pick_answer != "" ? root.pick_answer
+                        : (RoughPlanModel.axis-pick == 2 ? "Click the first end of an edge \u{2014} Esc cancels"
+                        : (RoughPlanModel.axis-pick == 3 ? "Click the second end \u{2014} Esc cancels" : "Click a face \u{2014} Esc cancels"));
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // The scan is being read: the view has nothing to show yet.
+        if RoughPlanModel.scan-reading: KitGlass {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 260px;
+            height: 64px;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                Text {
+                    text: "Reading the scan...";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "The window stays usable meanwhile.";
+                    font-size: 11px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        // The hover tooltip: a stone of a layout, or an edge or corner of the rough.
+        if RoughPlanModel.hover-tip-visible: KitGlass {
+            x: Math.max(8px, Math.min(RoughPlanModel.hover-tip-x + 14px, parent.width - self.width - 8px));
+            y: Math.max(8px, Math.min(RoughPlanModel.hover-tip-y + 18px, parent.height - self.height - 8px));
+            width: tip_lay.preferred-width;
+            height: tip_lay.preferred-height;
+            tip_lay := VerticalLayout {
+                padding: 10px;
+                spacing: 3px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: RoughPlanModel.hover-tip-color;
+                        }
+                    }
+                    Text {
+                        text: RoughPlanModel.hover-tip-title;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                    }
+                }
+                for tip_line in RoughPlanModel.hover-tip-lines: Text {
+                    text: tip_line;
+                    font-size: 11px;
+                    color: Theme.text-secondary;
+                }
+            }
+        }
+
+        // Bottom: the legend and the layer toggles, or the hint.
+        bottom_bar := KitGlass {
+            x: 12px;
+            y: parent.height - self.height - 12px;
+            width: parent.width - 24px;
+            height: 40px;
+            TouchArea {}
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 6px;
+                spacing: 8px;
+
+                // The designs of the shown layout (the selected layout's detail names them when
+                // the window is narrow).
+                if RoughPlanModel.view-mode == 1 && root.has_result && !RoughPlanModel.narrow: HorizontalLayout {
+                    // No gaps here: an entry that is not shown would still add its own.
+                    spacing: 0px;
+                    horizontal-stretch: 0;
+                    for group[g] in RoughPlanModel.results[RoughPlanModel.selected-result].groups: VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        if g < root.legend_shown: LegendEntry {
+                            most: root.legend_width;
+                            swatch: group.swatch;
+                            text: group.count + " " + (group.short-name != "" ? group.short-name : group.name);
+                            full_name: group.count + " \u{00D7} " + group.name;
+                            picked: RoughPlanModel.legend-selected == g;
+                            clicked => { RoughPlanModel.legend-picked(g); }
+                        }
+                    }
+                    if root.legend_shown < root.design_count: VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 64px;
+                            height: 28px;
+                            more := KitButton {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                text: "+" + (root.design_count - root.legend_shown);
+                                kind: 2;
+                                h: 28px;
+                                accessible-label: self.text + " More Designs";
+                                hint: "List every design of this layout.";
+                                clicked => { rest.show(); }
+                            }
+                            rest := PopupWindow {
+                                x: more.width - self.width;
+                                y: PopupPlace.offset_y(more.absolute-position.y, more.height, self.height, 4px);
+                                width: 260px;
+                                height: PopupPlace.fit_height(more.absolute-position.y, more.height, entries.wanted_height, 4px);
+                                close-policy: close-on-click-outside;
+
+                                entries := KitMenu {
+                                    title: "Designs of This Layout";
+                                    close => { rest.close(); }
+                                    for group[g] in RoughPlanModel.results[RoughPlanModel.selected-result].groups: KitMenuItem {
+                                        text: group.count + " \u{00D7} " + group.name;
+                                        checkable: true;
+                                        checked: RoughPlanModel.legend-selected == g;
+                                        hint: "Highlight the stones of this design in the 3D view. Choose it again to clear the highlight.";
+                                        activated => {
+                                            let at = g;
+                                            rest.close();
+                                            RoughPlanModel.legend-picked(at);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // The three colors of a scan's layers.
+                if RoughPlanModel.view-mode == 0 && root.scan_shown && !RoughPlanModel.narrow: VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        KeyEntry { swatch: Theme.accent-amber; text: "Repaired"; }
+                        KeyEntry { swatch: Theme.danger; text: "Crossing"; }
+                        KeyEntry { swatch: Theme.accent-cyan; text: "Outline used"; line: true; }
+                    }
+                }
+
+                // The hint, when no legend is shown.
+                if !(RoughPlanModel.view-mode == 1 && root.has_result && !RoughPlanModel.narrow) && !(RoughPlanModel.view-mode == 0 && root.scan_shown && !RoughPlanModel.narrow): Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    Text {
+                        x: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: RoughPlanModel.view-hint != "" ? RoughPlanModel.view-hint
+                            : (RoughPlanModel.face-from-view-armed
+                                ? (RoughPlanModel.hover-tip-visible ? "Click to cut this face flat" : "Face from view: click rough face (Esc to cancel)")
+                                : (RoughPlanModel.view-mode == 0
+                                    ? (RoughPlanModel.base-kind != 0 ? "Drag to orbit \u{00B7} scroll to zoom"
+                                        : (root.bar_compact ? "Click an edge to cut it \u{00B7} drag to orbit" : "Drag to orbit \u{00B7} scroll to zoom \u{00B7} click an edge to cut it"))
+                                    : (root.bar_compact ? "Drag to orbit \u{00B7} hover stones for details" : "Drag to orbit \u{00B7} scroll to zoom \u{00B7} hover stones for details")));
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                if (RoughPlanModel.view-mode == 1 && root.has_result && !RoughPlanModel.narrow) || (RoughPlanModel.view-mode == 0 && root.scan_shown && !RoughPlanModel.narrow): Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                // The switches of the view shown. `layers` is always there, so that its width can be
+                // read for the legend's room.
+                VerticalLayout {
+                    alignment: center;
+                    layers := HorizontalLayout {
+                        spacing: 2px;
+
+                        // The layers of a layout only exist in the layout view.
+                        if RoughPlanModel.view-mode == 1: HorizontalLayout {
+                            spacing: 2px;
+                            LayerToggle {
+                                text: "Rough";
+                                icon: RoughIcons.gem;
+                                narrow: root.bar_compact;
+                                hint: "Show the outline of the whole rough around the stones.";
+                                on: RoughPlanModel.show-rough;
+                                toggled => {
+                                    RoughPlanModel.show-rough = !RoughPlanModel.show-rough;
+                                    RoughPlanModel.view-toggles-changed();
+                                }
+                            }
+                            LayerToggle {
+                                text: "Saw";
+                                icon: RoughIcons.saw;
+                                narrow: root.bar_compact;
+                                hint: "Show where the saw would cut the rough apart between stones.";
+                                on: RoughPlanModel.show-saw;
+                                toggled => {
+                                    RoughPlanModel.show-saw = !RoughPlanModel.show-saw;
+                                    RoughPlanModel.view-toggles-changed();
+                                }
+                            }
+                            LayerToggle {
+                                text: "Stones";
+                                icon: RoughIcons.stone;
+                                narrow: root.bar_compact;
+                                hint: "Show the stones placed in the rough.";
+                                on: RoughPlanModel.show-stones;
+                                toggled => {
+                                    RoughPlanModel.show-stones = !RoughPlanModel.show-stones;
+                                    RoughPlanModel.view-toggles-changed();
+                                }
+                            }
+                        }
+
+                        // The rough's own layers: the scan's problems and outline, and the cut faces.
+                        if RoughPlanModel.view-mode == 0: HorizontalLayout {
+                            spacing: 2px;
+                            if root.scan_shown: LayerToggle {
+                                text: "Problems";
+                                icon: KitIcons.info;
+                                narrow: root.bar_compact;
+                                hint: "Color the places the import repaired in amber and the places where the scan crosses itself in red, with a marker at each.";
+                                on: RoughPlanModel.show-problems;
+                                toggled => {
+                                    RoughPlanModel.show-problems = !RoughPlanModel.show-problems;
+                                    RoughPlanModel.view-toggles-changed();
+                                }
+                            }
+                            if root.scan_shown: LayerToggle {
+                                text: "Outline";
+                                icon: KitIcons.block;
+                                narrow: root.bar_compact;
+                                hint: "Draw the outline the planner works on as a cyan ghost over the scan, so a fallback to the convex outline can be seen.";
+                                on: RoughPlanModel.show-outline;
+                                toggled => {
+                                    RoughPlanModel.show-outline = !RoughPlanModel.show-outline;
+                                    RoughPlanModel.view-toggles-changed();
+                                }
+                            }
+                            LayerToggle {
+                                text: "Cut Faces";
+                                icon: KitIcons.face;
+                                narrow: root.bar_compact;
+                                hint: "Show the flat faces your cuts make on the rough, in the 3D view.";
+                                on: RoughPlanModel.show-cut-faces;
+                                toggled => {
+                                    RoughPlanModel.show-cut-faces = !RoughPlanModel.show-cut-faces;
+                                    RoughPlanModel.view-toggles-changed();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

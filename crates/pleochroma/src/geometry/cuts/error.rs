@@ -34,8 +34,8 @@ impl fmt::Display for CutError {
                 untouched,
             } => write!(
                 f,
-                "{untouched_count} of {plane_count} planes from the .asc schedule contribute no facet (untouched indices: \
-                 {untouched:?}); the schedule is over-constrained -- most often a near-duplicate tier revision \
+                "{untouched_count} of {plane_count} planes of the .asc file contribute no facet (untouched indices: \
+                 {untouched:?}); the cutting instructions are over-constrained -- most often a near-duplicate tier revision \
                  left in the source file (e.g. the same facet listed twice at slightly different masts), \
                  occasionally a crown/pavilion sign misclassification on a zero-angle tier"
             ),

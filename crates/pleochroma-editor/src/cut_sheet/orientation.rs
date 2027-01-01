@@ -8,6 +8,7 @@
 
 use super::html::html_escape;
 use pleochroma_cut_core::SheetOrientation;
+use pleochroma_text::FAMILY;
 use std::fmt::Write as _;
 
 /// Ink of the stone outline and the labels.
@@ -61,6 +62,11 @@ pub struct AxisDiagram {
     /// The axis projected onto the table; `None` for an axis through the table (it then points at
     /// the viewer).
     pub top_axis: Option<AxisLine>,
+    /// The dashed mark of index 0 in the top view: from the top centre out past the girdle.
+    pub index_mark: AxisLine,
+    /// The label of the index 0 mark: the gear's tooth count, as the sheet writes index 0 (`96`;
+    /// `0` for a gear without teeth).
+    pub index_label: u32,
     /// The middle of the side view (the stone seen from the side, table up).
     pub side_centre: (f64, f64),
     /// The axis in the vertical plane of the axis, leaning right by its tilt.
@@ -94,7 +100,7 @@ fn optic_lines(direction: glam::DVec3, azimuth_deg: f64, diagram: &AxisDiagram) 
     OpticLines {
         top: (d.x.hypot(d.z) > POINT_AT_VIEWER).then_some(AxisLine {
             centre: diagram.top_centre,
-            direction: (d.x, d.z),
+            direction: top_view(d.x, d.z),
             reach: diagram.top_radius * 0.9,
         }),
         side: AxisLine {
@@ -121,15 +127,28 @@ impl AxisDiagram {
     }
 }
 
+/// `(world_x, world_z)` as an SVG direction in the top view, drawn in the crown view's frame
+/// (`pleochroma_solid::diagram2d`'s crown projection): azimuth 0 straight up, azimuth growing
+/// clockwise, so screen right is world z and screen up is world x.
+fn top_view(world_x: f64, world_z: f64) -> (f64, f64) {
+    (world_z, -world_x)
+}
+
 /// The geometry of the axis diagram of `block`, for the top view and the side view.
 ///
-/// The top view shows the axis projected onto the table, with azimuth running clockwise from
-/// index 0 at the right. The side view shows the axis in the vertical plane of the axis.
+/// The top view shows the stone as the crown view does: azimuth 0 up, clockwise; the dashed
+/// mark is index 0, labelled with the tooth count. The side view shows the axis in the
+/// vertical plane of the axis.
 #[must_use]
 pub fn axis_diagram(block: &SheetOrientation) -> AxisDiagram {
     let axis = &block.orientation.axis;
     let (sin_t, cos_t) = axis.tilt_deg().to_radians().sin_cos();
     let (sin_p, cos_p) = axis.azimuth_deg().to_radians().sin_cos();
+    let (sin_z0, cos_z0) = block
+        .index_zero_azimuth_deg()
+        .unwrap_or(0.0)
+        .to_radians()
+        .sin_cos();
     let top_centre = (95.0, 98.0);
     let top_radius = 70.0;
     let mut diagram = AxisDiagram {
@@ -138,9 +157,15 @@ pub fn axis_diagram(block: &SheetOrientation) -> AxisDiagram {
         top_radius,
         top_axis: (axis.tilt_deg() > 0.5).then_some(AxisLine {
             centre: top_centre,
-            direction: (sin_t * cos_p, sin_t * sin_p),
+            direction: top_view(sin_t * cos_p, sin_t * sin_p),
             reach: top_radius * 0.9,
         }),
+        index_mark: AxisLine {
+            centre: top_centre,
+            direction: top_view(cos_z0, sin_z0),
+            reach: top_radius + 8.0,
+        },
+        index_label: block.gear_teeth,
         side_centre: (285.0, 98.0),
         side_axis: AxisLine {
             centre: (285.0, 98.0),
@@ -193,7 +218,7 @@ fn optic_axes_svg(out: &mut String, geometry: &AxisDiagram) {
     let _ = write!(
         out,
         "<text x=\"4\" y=\"12\" text-anchor=\"start\" font-size=\"11\" fill=\"{OPTIC_INK}\" \
-         font-family=\"Helvetica, Arial, sans-serif\">Dashed: optic axes</text>"
+         font-family=\"{FAMILY}, sans-serif\">Dashed: optic axes</text>"
     );
 }
 
@@ -219,7 +244,7 @@ fn label(out: &mut String, at: (f64, f64), anchor: &str, text: &str) {
     let _ = write!(
         out,
         "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" font-size=\"11\" fill=\"{INK}\" \
-         font-family=\"Helvetica, Arial, sans-serif\">{}</text>",
+         font-family=\"{FAMILY}, sans-serif\">{}</text>",
         n(at.0),
         n(at.1),
         html_escape(text)
@@ -229,10 +254,6 @@ fn label(out: &mut String, at: (f64, f64), anchor: &str, text: &str) {
 /// The axis diagram of `block` as inline SVG: the top view on the left, the side view on the
 /// right.
 #[must_use]
-#[expect(
-    clippy::many_single_char_names,
-    reason = "the six corners of the side outline, used positionally"
-)]
 pub(super) fn orientation_svg(block: &SheetOrientation) -> String {
     let geometry = axis_diagram(block);
     let mut out = String::new();
@@ -249,6 +270,8 @@ pub(super) fn orientation_svg(block: &SheetOrientation) -> String {
     // Top view: the girdle outline, the index 0 mark, the axis projected onto the table.
     let top = geometry.top_centre;
     let radius = geometry.top_radius;
+    let (dx, dy) = geometry.index_mark.direction;
+    let (_, mark_end) = geometry.index_mark.ends();
     let _ = write!(
         out,
         "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.5\"/>\
@@ -259,10 +282,20 @@ pub(super) fn orientation_svg(block: &SheetOrientation) -> String {
         n(radius),
         n(top.0),
         n(top.1),
-        n(top.0 + radius + 8.0),
-        n(top.1),
+        n(mark_end.0),
+        n(mark_end.1),
     );
-    label(&mut out, (top.0 + radius + 10.0, top.1 + 4.0), "start", "0");
+    // The label sits just past the mark: beyond a sideways mark, above or beside an upright one.
+    let (anchor, at) = if dx > 0.3 {
+        ("start", (mark_end.0 + 4.0, mark_end.1 + 4.0))
+    } else if dx < -0.3 {
+        ("end", (mark_end.0 - 4.0, mark_end.1 + 4.0))
+    } else if dy < 0.0 {
+        ("middle", (mark_end.0, mark_end.1 - 4.0))
+    } else {
+        ("end", (mark_end.0 - 6.0, mark_end.1 + 4.0))
+    };
+    label(&mut out, at, anchor, &geometry.index_label.to_string());
     if let Some(line) = geometry.top_axis {
         axis_line(&mut out, line);
     } else {
@@ -281,28 +314,19 @@ pub(super) fn orientation_svg(block: &SheetOrientation) -> String {
         &mut out,
         (top.0, 184.0),
         "middle",
-        "Top view (index 0 at the right)",
+        "Top view (as the crown view)",
     );
 
     // Side view: crown, girdle and pavilion outline; the axis leans by its tilt.
     let side = geometry.side_centre;
-    let [a, b, c, d, e, f] = geometry.side_outline();
+    let corners = geometry
+        .side_outline()
+        .map(|corner| format!("{},{}", n(corner.0), n(corner.1)))
+        .join(" ");
     let _ = write!(
         out,
-        "<polygon points=\"{},{} {},{} {},{} {},{} {},{} {},{}\" fill=\"none\" stroke=\"{INK}\" \
+        "<polygon points=\"{corners}\" fill=\"none\" stroke=\"{INK}\" \
          stroke-width=\"1.5\" stroke-linejoin=\"round\"/>",
-        n(a.0),
-        n(a.1),
-        n(b.0),
-        n(b.1),
-        n(c.0),
-        n(c.1),
-        n(d.0),
-        n(d.1),
-        n(e.0),
-        n(e.1),
-        n(f.0),
-        n(f.1),
     );
     axis_line(&mut out, geometry.side_axis);
     optic_axes_svg(&mut out, &geometry);
@@ -326,35 +350,38 @@ pub(super) fn push_orientation(out: &mut String, block: &SheetOrientation) {
     out.push_str("\n</div>\n</section>\n");
 }
 
+/// A sheet orientation on a 96-tooth gear: the crystal axis at `tilt` and `azimuth`, centred,
+/// on a uniaxial stone. The tests' axis fixture, shared with cutting mode's axis picture.
+#[cfg(test)]
+pub fn test_block(tilt: f64, azimuth: f64) -> SheetOrientation {
+    SheetOrientation::new(
+        pleochroma_cut_core::CrystalOrientation::from_angles(tilt, azimuth, None),
+        false,
+        96,
+        0.0,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pleochroma_cut_core::CrystalOrientation;
 
-    fn block(tilt: f64, azimuth: f64) -> SheetOrientation {
-        SheetOrientation::new(
-            CrystalOrientation::from_angles(tilt, azimuth, None),
-            false,
-            96,
-            0.0,
-        )
-    }
-
     #[test]
     fn the_diagram_is_deterministic() {
         assert_eq!(
-            orientation_svg(&block(40.0, 90.0)),
-            orientation_svg(&block(40.0, 90.0))
+            orientation_svg(&test_block(40.0, 90.0)),
+            orientation_svg(&test_block(40.0, 90.0))
         );
         assert_ne!(
-            orientation_svg(&block(40.0, 90.0)),
-            orientation_svg(&block(40.0, 10.0))
+            orientation_svg(&test_block(40.0, 90.0)),
+            orientation_svg(&test_block(40.0, 10.0))
         );
     }
 
     #[test]
     fn an_axis_through_the_table_is_a_dot_in_the_top_view() {
-        let svg = orientation_svg(&block(0.0, 0.0));
+        let svg = orientation_svg(&test_block(0.0, 0.0));
         assert!(svg.contains("Top view"));
         assert!(svg.contains("Side view"));
         // No line in the top view: only the dashed index mark and the side view's axis.
@@ -363,25 +390,25 @@ mod tests {
 
     #[test]
     fn a_leaning_axis_is_a_line_in_each_view() {
-        let svg = orientation_svg(&block(40.0, 90.0));
+        let svg = orientation_svg(&test_block(40.0, 90.0));
         assert_eq!(svg.matches("<line ").count(), 3);
     }
 
     #[test]
     fn the_diagram_data_is_what_the_svg_draws() {
-        let leaning = axis_diagram(&block(40.0, 90.0));
+        let leaning = axis_diagram(&test_block(40.0, 90.0));
         let top = leaning
             .top_axis
             .expect("a leaning axis shows in the top view");
-        // Azimuth 90 runs straight down the page (SVG y grows downward) in the top view.
-        assert!(top.direction.0.abs() < 1e-9 && top.direction.1 > 0.0);
+        // Azimuth 90 runs straight to the right in the top view, as in the crown view.
+        assert!(top.direction.0 > 0.0 && top.direction.1.abs() < 1e-9);
         let (from, to) = top.ends();
-        assert!((from.1 - leaning.top_centre.1).abs() > 1.0);
+        assert!((from.0 - leaning.top_centre.0).abs() > 1.0);
         assert!(
-            (-2.0f64).mul_add(leaning.top_centre.1, to.1 + from.1).abs() < 1e-9,
+            (-2.0f64).mul_add(leaning.top_centre.0, to.0 + from.0).abs() < 1e-9,
             "centred"
         );
-        let svg = orientation_svg(&block(40.0, 90.0));
+        let svg = orientation_svg(&test_block(40.0, 90.0));
         assert!(svg.contains(&format!("x2=\"{}\"", n(to.0))));
         assert!(svg.contains(&format!("y2=\"{}\"", n(to.1))));
         // The side view leans right by the tilt; the outline closes on its first corner.
@@ -389,12 +416,12 @@ mod tests {
         let outline = leaning.side_outline();
         assert_eq!(outline[0], outline[5]);
         // Through the table the top view has no line, only the dot.
-        assert!(axis_diagram(&block(0.0, 0.0)).top_axis.is_none());
+        assert!(axis_diagram(&test_block(0.0, 0.0)).top_axis.is_none());
     }
 
     #[test]
     fn the_block_lists_every_line_but_the_heading() {
-        let block = block(40.0, 90.0);
+        let block = test_block(40.0, 90.0);
         let mut page = String::new();
         push_orientation(&mut page, &block);
         assert!(page.contains("<h2>Orientation</h2>"));
@@ -405,6 +432,59 @@ mod tests {
             page.matches("<li>").count(),
             block.lines().len() - 1,
             "one item per line, without the heading"
+        );
+    }
+
+    /// The top view is drawn in the crown view's frame: azimuth 0 straight up, growing
+    /// clockwise. The index 0 mark is labelled with the gear's tooth count as the sheet writes
+    /// it, and sits where the gear's reference puts index 0.
+    #[test]
+    fn the_top_view_is_turned_like_the_crown_view() {
+        let up = axis_diagram(&test_block(40.0, 0.0))
+            .top_axis
+            .expect("a leaning axis shows in the top view");
+        assert!(
+            up.direction.0.abs() < 1e-9 && up.direction.1 < 0.0,
+            "{:?}",
+            up.direction
+        );
+        let right = axis_diagram(&test_block(40.0, 90.0))
+            .top_axis
+            .expect("a leaning axis shows in the top view");
+        assert!(
+            right.direction.0 > 0.0 && right.direction.1.abs() < 1e-9,
+            "{:?}",
+            right.direction
+        );
+        let upright = axis_diagram(&test_block(0.0, 0.0));
+        assert_eq!(upright.index_mark.direction, (0.0, -1.0));
+        assert_eq!(upright.index_label, 96);
+        let svg = orientation_svg(&test_block(0.0, 0.0));
+        assert!(svg.contains(">96</text>"), "{svg}");
+        assert!(svg.contains("Top view (as the crown view)"), "{svg}");
+        // Four teeth of offset on a 96 gear put index 0 15 degrees clockwise of the top.
+        let shifted = SheetOrientation::new(
+            CrystalOrientation::from_angles(40.0, 90.0, None),
+            false,
+            96,
+            4.0,
+        );
+        let mark = axis_diagram(&shifted).index_mark.direction;
+        let (sin, cos) = 15.0_f64.to_radians().sin_cos();
+        assert!(
+            (mark.0 - sin).abs() < 1e-9 && (mark.1 + cos).abs() < 1e-9,
+            "{mark:?}"
+        );
+    }
+
+    #[test]
+    fn the_side_outline_is_drawn_corner_for_corner() {
+        let svg = orientation_svg(&test_block(40.0, 90.0));
+        assert!(
+            svg.contains(
+                "points=\"225.0,98.0 245.0,70.0 325.0,70.0 345.0,98.0 285.0,160.0 225.0,98.0\""
+            ),
+            "{svg}"
         );
     }
 }

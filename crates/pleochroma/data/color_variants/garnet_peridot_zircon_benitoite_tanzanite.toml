@@ -1,4 +1,4 @@
-# Built-in color variants: garnet peridot zircon benitoite tanzanite (fit lane F3, 2026-10-27).
+# Built-in color variants: garnet peridot zircon benitoite tanzanite.
 # Schema: see ../color_variants.toml. Research: docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md.
 # Fit records: docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md (one section per entry).
 #
@@ -220,7 +220,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Scaled copy of the Tsavorite Material Default (GRR 229) at a chosen strength; no pale stone measured.",
-  "Caltech GRR 229 as fitted 2026-10-19 (docs/chromophores/calibration-records.md#tsavorite) at 0.0875 x the sample's vanadium (about 0.16 wt% V2O3), half the Material Default since 2026-11-04 (0.175 x; the earlier 0.18 x Mint had become the default's strength), converted to per mm by the 9.905 mm face-up path; estimated",
+  "Caltech GRR 229 as fitted 2026-10-19 (docs/chromophores/calibration-records.md#tsavorite) at 0.0875 x the sample's vanadium (about 0.16 wt% V2O3), half the Material Default (0.175 x), converted to per mm by the 9.905 mm face-up path; estimated",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.4.1 (V3+ 436 / 606 nm; first defined at about 0.33 wt% V2O3)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-06-grossular-garnet-tsavorite-mint"
@@ -473,7 +473,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Scaled copy of the Peridot Material Default (GRR 418) at a chosen strength; no deeper stone measured.",
-  "Material Default of Peridot (Caltech GRR 418 San Carlos alpha / beta / gamma, fitted 2026-10-19; docs/chromophores/calibration-records.md#peridot) with every peak x 1.4, converted to per mm by the 9.905 mm face-up path; estimated",
+  "Material Default of Peridot (Caltech GRR 418 San Carlos alpha / beta / gamma, fitted 2026-10-19; docs/chromophores/calibration-records.md#peridot) with every peak of the GRR 418 fit x 1.4 / 8.8: 1.4 times the San Carlos crystal per mm (the fit is an optical depth over 0.88 cm), where the Material Default is 0.6 times the crystal; estimated",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 3.1 (Fe2+ scaling with the fayalite content, Report p. 46; Cr3+ and Ni2+ of the deepest Burmese and Pakistani stones are not modelled)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-13-peridot-deep-green"

@@ -135,4 +135,17 @@ mod tests {
             "an old value keeps its haze"
         );
     }
+
+    /// The slider's top-end doc names the face-up path as the value of
+    /// `MODEL_UNIT_FACE_UP_PATH`; the number in the text is the constant's.
+    #[test]
+    fn the_slider_doc_quotes_the_face_up_path_constant() {
+        let source = include_str!("inclusion_scale.rs");
+        let value = crate::render_setup::MODEL_UNIT_FACE_UP_PATH;
+        let quoted = format!("about {value} model units of");
+        assert!(
+            source.contains(&quoted),
+            "the module doc must say `{quoted}`"
+        );
+    }
 }

@@ -3,9 +3,13 @@
 //!
 //! Runs on worker threads.
 
-use super::work::{Calibration, PreparedView, SceneData};
+use super::{
+    flow::commit_point,
+    steps::MIN_VIEWS,
+    work::{Calibration, PreparedView, SceneData},
+};
 use glam::DVec3;
-use pleochroma::optics::zoning::{Zone, ZoneShape, ZonedAbsorption};
+use pleochroma::optics::zoning::{ZoneShape, ZonedAbsorption};
 use pleochroma_cut_core::rough_plan::{
     colour_fit::{
         ColourRig,
@@ -14,8 +18,8 @@ use pleochroma_cut_core::rough_plan::{
             SurfaceMap, ViewPrediction, ViewTraceInput, WhiteFrame, evaluate, trace_rig,
         },
         solve::{
-            ColourFit, FitConfig, FitInputs, FitProgress, ModelKind, ObservedView, RoughnessSearch,
-            fit_colour,
+            ColourFit, FitConfig, FitInputs, FitProgress, FitSurface, ModelKind, ObservedView,
+            RoughnessSearch, fit_colour,
         },
         zones::{
             BoundaryPoints, FittedZoneShape, RadialRole, RefineOptions, RefineProgress,
@@ -27,7 +31,11 @@ use pleochroma_cut_core::rough_plan::{
     photometry::{PixelMask, WorkingGrid},
     shape::RoughMesh,
 };
-use std::{fmt::Write as _, path::PathBuf, sync::atomic::AtomicBool};
+use std::{
+    fmt::Write as _,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use super::zone_rows::ShapeKind;
 
@@ -42,13 +50,46 @@ pub enum SurfaceChoice {
     FrostedAuto,
 }
 
+impl SurfaceChoice {
+    /// The pill of the Surfaces step that stands for this choice: 0 polished, 1 frosted, 2
+    /// search.
+    #[must_use]
+    pub const fn index(self) -> i32 {
+        match self {
+            Self::Polished => 0,
+            Self::Frosted(_) => 1,
+            Self::FrostedAuto => 2,
+        }
+    }
+
+    /// The choice of pill `index`; an unknown index is polished.
+    #[must_use]
+    pub const fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Frosted(0.2),
+            2 => Self::FrostedAuto,
+            _ => Self::Polished,
+        }
+    }
+}
+
+impl From<SurfaceChoice> for FitSurface {
+    fn from(choice: SurfaceChoice) -> Self {
+        match choice {
+            SurfaceChoice::Polished => Self::Polished,
+            SurfaceChoice::Frosted(alpha) => Self::Frosted { alpha },
+            SurfaceChoice::FrostedAuto => Self::FrostedSearched,
+        }
+    }
+}
+
 /// What the window's earlier steps decided, owned for a worker.
 #[derive(Debug, Clone)]
 pub struct FitSetup {
     /// Mesh, rig, alignment.
-    pub data: SceneData,
-    /// The prepared views (only the ones to fit).
-    pub views: Vec<PreparedView>,
+    pub data: Arc<SceneData>,
+    /// The prepared views (only the ones to fit), shared with the window.
+    pub views: Vec<Arc<PreparedView>>,
     /// Camera and backlight.
     pub calibration: Calibration,
     /// The surface model.
@@ -63,7 +104,7 @@ pub struct FitSetup {
     pub cache_dir: Option<PathBuf>,
     /// The host species of the chromophore model; `None` without the `physical-color` feature.
     pub host_id: Option<String>,
-    /// The planned stone width, mm.
+    /// The planned girdle width, mm.
     pub planned_mm: f64,
     /// The direction of the rough's Crystal Axis in the mesh frame, when the rough has one: the
     /// zone suggestions prefer boundaries along it and a marked cylinder or prism is fitted
@@ -86,17 +127,13 @@ pub struct FitOutput {
 
 /// The gain of every fitted view `(rig view, gain)` of a fit.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a view gain is stored as f32; gains are in the normal float range"
-)]
 pub fn gains_of(fit: &ColourFit) -> Vec<(usize, f32)> {
     fit.chosen_fit()
         .view_ids
         .iter()
         .copied()
         .zip(fit.chosen_fit().gains())
-        .map(|(v, g)| (v, g as f32))
+        .map(|(v, g)| (v, pleochroma::cast::f64_to_f32(g)))
         .collect()
 }
 
@@ -181,11 +218,11 @@ fn build(setup: &FitSetup) -> Result<Built, String> {
             }
         }
         observed.push(view);
-        masks.push(mask);
+        masks.push(mask.clone());
         grids.push(prepared.grid);
         view_ids.push(prepared.view);
     }
-    if observed.len() < 2 {
+    if observed.len() < MIN_VIEWS {
         return Err("Fit needs at least two prepared views.".to_owned());
     }
     // The holder the masks flagged is the one the forward model treats as dark.
@@ -286,7 +323,9 @@ pub fn run_fit(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(FitProgress),
 ) -> Result<FitOutput, String> {
+    commit_point(cancel)?;
     let built = build(setup)?;
+    commit_point(cancel)?;
     let config = config_for(setup);
     let zones = (!geometry.zones.is_empty()).then_some(geometry);
     let windows = setup.windows.clone();
@@ -308,6 +347,7 @@ pub fn run_fit(
         |inputs| fit_colour(inputs, cancel, progress),
     )
     .map_err(|e| format!("The fit failed: {e}"))?;
+    commit_point(cancel)?;
 
     // The picture of the result: trace again at the roughness the fit chose (cached on disk).
     let shown = surface_map(
@@ -348,7 +388,9 @@ pub fn run_refine(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(RefineProgress),
 ) -> Result<RefineResult, String> {
+    commit_point(cancel)?;
     let built = build(setup)?;
+    commit_point(cancel)?;
     let mut config = config_for(setup);
     config.roughness = None;
     let alpha = match setup.surface {
@@ -374,7 +416,12 @@ pub fn run_refine(
 ///
 /// A sentence for the window: the fit holds no residual maps (a fit restored from a saved plan),
 /// or the suggestion itself failed.
-pub fn suggest(setup: &FitSetup, fit: &ColourFit) -> Result<Vec<ZoneSuggestion>, String> {
+pub fn suggest(
+    setup: &FitSetup,
+    fit: &ColourFit,
+    cancel: &AtomicBool,
+) -> Result<Vec<ZoneSuggestion>, String> {
+    commit_point(cancel)?;
     let views: Vec<SuggestView> = setup
         .views
         .iter()
@@ -397,8 +444,14 @@ pub fn suggest(setup: &FitSetup, fit: &ColourFit) -> Result<Vec<ZoneSuggestion>,
         c_axis: setup.c_axis,
         ..SuggestOptions::default()
     };
-    let report = suggest_zones(&setup.data.scene(), &views, &options)
+    let scene = setup
+        .data
+        .scene()
         .map_err(|e| format!("No suggestion: {e}"))?;
+    // A Cancel is honoured between the phases: the clustering itself is not interruptible.
+    commit_point(cancel)?;
+    let report =
+        suggest_zones(&scene, &views, &options).map_err(|e| format!("No suggestion: {e}"))?;
     Ok(report.suggestions)
 }
 
@@ -411,10 +464,15 @@ pub struct MarkedZone {
     pub quality: String,
 }
 
+/// The quality line of a fit. A fit that stopped at the iteration cap stays usable and visible
+/// as such: the line says so, next to its numbers.
 fn quality(fitted: &FittedZoneShape) -> String {
     let mut text = format!("rms {:.2} mm", fitted.rms_mm);
     if let Some(l) = fitted.leave_one_view_out_rms {
         let _ = write!(text, ", leave-one-view-out {l:.2} mm");
+    }
+    if !fitted.converged {
+        text.push_str(", did not converge (iteration cap): check the shape before accepting it");
     }
     text
 }
@@ -446,13 +504,19 @@ pub fn zone_from_marks(
     sides: u32,
     polylines: &[ViewPolyline],
     second: &[ViewPolyline],
+    cancel: &AtomicBool,
 ) -> Result<MarkedZone, String> {
-    let scene = setup.data.scene();
+    commit_point(cancel)?;
+    let scene = setup
+        .data
+        .scene()
+        .map_err(|e| format!("The marks could not be located: {e}"))?;
     let locate = |lines: &[ViewPolyline]| {
         BoundaryPoints::locate(&scene, lines, false, &LocateOptions::default())
             .map_err(|e| format!("The marks could not be located: {e}"))
     };
     let points = locate(polylines)?;
+    commit_point(cancel)?;
     let fitted = match kind {
         ShapeKind::HalfSpace => fit_half_space(&points, None),
         ShapeKind::Slab => fit_slab(&points, &locate(second)?),
@@ -467,8 +531,5 @@ pub fn zone_from_marks(
     })
 }
 
-/// A zone from a shape, with the placeholder absorption.
-#[must_use]
-pub fn zone_of(shape: ZoneShape) -> Zone {
-    super::zone_rows::placeholder_zone(shape)
-}
+#[cfg(test)]
+mod tests;

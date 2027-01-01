@@ -76,9 +76,18 @@ mod tests {
     /// the lattice map all turn with a 30 degree turn about X.
     #[test]
     fn the_bragg_structure_turns_with_the_set() {
-        use super::super::bragg::BraggStructure;
+        use super::super::bragg::{BraggParams, BraggStructure};
         let normal = Vec3::new(0.0, 0.6, 0.8);
-        let structure = BraggStructure::new(7, 0.2, (440.0, 680.0), 0.05, 0.8, 0.6, 0.03, normal);
+        let structure = BraggStructure::new(BraggParams {
+            seed: 7,
+            cell_size: 0.2,
+            lambda_range_nm: (440.0, 680.0),
+            purity: 0.05,
+            coverage: 0.8,
+            peak_reflectance: 0.6,
+            mosaic: 0.03,
+            normal,
+        });
         let set = CrystalFrame::new(Vec3::Y, None)
             .resolve(&families()[..1])
             .with_structure(structure);

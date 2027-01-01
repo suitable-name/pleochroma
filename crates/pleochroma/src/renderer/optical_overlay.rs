@@ -1,7 +1,5 @@
 //! Pure display-referred, straight-alpha transfer. Never enters radiance or denoising.
-use crate::color::metrics::{OpticalImage, scintillation_index, scintillation_spatial};
-/// Full scale of the Fire layer, in degrees of weighted separation. Fixed across all poses.
-pub const FIRE_RANGE_DEG: f32 = 0.1;
+use crate::color::metrics::{OpticalImage, scintillation_index_at};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OpticalPresentation {
     /// Windowing, extinction, brilliance, dispersion potential.
@@ -39,6 +37,20 @@ pub(crate) const fn palette(high_contrast: bool) -> [[f32; 3]; 3] {
 /// The scintillation layer color: a white-violet that no other layer uses.
 const SCINTILLATION_RGB: [f32; 3] = [0.85, 0.8, 1.0];
 
+/// The key colors of the layers, in the order windowing, extinction, brilliance, Fire (the
+/// gold of its full scale) and scintillation, as display-referred 0..1 RGB.
+#[must_use]
+pub const fn layer_colors(high_contrast: bool) -> [[f32; 3]; 5] {
+    let [windowing, extinction, brilliance] = palette(high_contrast);
+    [
+        windowing,
+        extinction,
+        brilliance,
+        [1.0, 0.95, 0.05],
+        SCINTILLATION_RGB,
+    ]
+}
+
 /// Whether projection pixel `(x, y)` carries the scintillation diamond pattern: both
 /// diagonals at period 5, distinct from Windowing's hatch (7) and Fire's stipple (3).
 const fn on_scintillation_diamond(x: u32, y: u32) -> bool {
@@ -58,13 +70,9 @@ pub(crate) const fn on_anti_diagonal(x: u32, y: u32, period: u32) -> bool {
 }
 
 /// An 8-bit channel from a value already scaled to `0..=255`: rounded, saturating (NaN is 0).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is clamped to 0..=255 before the cast"
-)]
-const fn to_byte(scaled: f32) -> u8 {
-    scaled.round().clamp(0.0, 255.0) as u8
+fn to_byte(scaled: f32) -> u8 {
+    // The value is clamped to 0..=255 before the conversion.
+    crate::cast::f32_to_u8(scaled.round().clamp(0.0, 255.0))
 }
 
 /// The projection (beauty) pixel coordinate of map pixel `coord`: a map of `size` pixels
@@ -90,10 +98,6 @@ pub fn optical_rgba(map: &OpticalImage, style: OpticalPresentation) -> Vec<u8> {
 /// sampled at a lower resolution, or `[map.width, map.height]` for an export or a tile.
 /// With the same `extent`, a draft and its refinement draw identical patterns.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the overlay bytes are pinned by exact-byte tests and exports; a fused multiply-add could move a byte at a rounding boundary"
-)]
 pub fn optical_rgba_with_extent(
     map: &OpticalImage,
     style: OpticalPresentation,
@@ -107,10 +111,6 @@ pub fn optical_rgba_with_extent(
         return Vec::new();
     }
     let palette = palette(style.high_contrast);
-    // The spatial term needs the finished map, so it is computed once, and only when the
-    // layer can be drawn at all.
-    let scintillation =
-        (style.scintillation && map.scint_computed).then(|| scintillation_spatial(map));
     let width = map.width as usize;
     let mut out = vec![0; map.pixels.len() * 4];
     for (i, (p, dst)) in map
@@ -128,18 +128,30 @@ pub fn optical_rgba_with_extent(
         let mut rgb = [0.0; 3];
         let mut selected = 0.0;
         for k in 0..3 {
-            if !style.layers[k] {
+            // A map without energies has no Brilliance layer: nothing is drawn for it, rather
+            // than the shade of a zero.
+            if !style.layers[k] || (k == 2 && !map.energy_computed) {
                 continue;
             }
+            // The Brilliance layer is shaded by the energy the eye gets through the stone, the
+            // other two by the share of the samples.
+            let share = if k == 2 {
+                p.brilliance_energy().clamp(0.0, 1.0)
+            } else {
+                shares[k]
+            };
             let pattern = match k {
                 0 => on_diagonal(x, y, 7),
                 1 => on_anti_diagonal(x, y, 7) || on_diagonal(x, y, 7),
                 _ => x.is_multiple_of(7) && y.is_multiple_of(7),
             };
-            let shade = if pattern { 0.6 } else { 1.0 };
-            selected += shares[k];
+            let dimming = if pattern { 0.6 } else { 1.0 };
+            selected += share;
             for c in 0..3 {
-                rgb[c] += shares[k] * palette[k][c] * shade;
+                // The overlay bytes are pinned by exact-byte tests and exports: the product is
+                // named so that no fused multiply-add can move a byte at a rounding boundary.
+                let weighted = share * palette[k][c] * dimming;
+                rgb[c] += weighted;
             }
         }
         if selected > 0.0 {
@@ -147,16 +159,20 @@ pub fn optical_rgba_with_extent(
                 *c /= selected;
             }
         }
+        // A see-through sample can still return light, so the energy may add to more than the
+        // share that is left of one.
+        selected = selected.min(1.0);
         if style.layers[3] && map.fire_computed && x.is_multiple_of(3) && y.is_multiple_of(3) {
-            let fire = (p.fire_deg() / FIRE_RANGE_DEG).clamp(0.0, 1.0);
+            let fire = p.fire_fill();
             if fire > 0.0 {
-                rgb = [1.0, 0.55 + 0.4 * fire, 0.05];
+                let green_gain = 0.4 * fire;
+                rgb = [1.0, 0.55 + green_gain, 0.05];
                 selected = selected.max(fire);
             }
         }
-        if let Some(spatial) = &scintillation
+        if style.scintillation
             && on_scintillation_diamond(x, y)
-            && let Some(index) = scintillation_index(map, spatial, i)
+            && let Some(index) = scintillation_index_at(map, i)
         {
             let strength = (index / 100.0).clamp(0.0, 1.0);
             if strength > 0.0 {
@@ -166,7 +182,9 @@ pub fn optical_rgba_with_extent(
         }
         if style.map_mode {
             for c in &mut rgb {
-                *c = *c * selected + 0.18 * (1.0 - selected);
+                let own = *c * selected;
+                let backdrop = 0.18 * (1.0 - selected);
+                *c = own + backdrop;
             }
             selected = 1.0;
         }
@@ -184,10 +202,6 @@ pub fn optical_rgba_with_extent(
     out
 }
 /// Source-over in display space. Preserve the beauty alpha: transparent backgrounds stay clear.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the blended bytes are pinned by exact-byte tests and exports; a fused multiply-add could move a byte at a rounding boundary"
-)]
 pub fn composite_optical(beauty: &mut [u8], overlay: &[u8]) {
     for (dst, src) in beauty
         .as_chunks_mut::<4>()
@@ -200,14 +214,27 @@ pub fn composite_optical(beauty: &mut [u8], overlay: &[u8]) {
         }
         let alpha = f32::from(src[3]) / 255.0;
         for c in 0..3 {
-            dst[c] = to_byte(f32::from(src[c]) * alpha + f32::from(dst[c]) * (1.0 - alpha));
+            // The blended bytes are pinned by exact-byte tests and exports: the products are named
+            // so that no fused multiply-add can move a byte at a rounding boundary.
+            let over = f32::from(src[c]) * alpha;
+            let under = f32::from(dst[c]) * (1.0 - alpha);
+            dst[c] = to_byte(over + under);
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::metrics::OpticalPixel;
+    use crate::color::metrics::{
+        FIRE_SPREAD_HI_MM, FIRE_SPREAD_LO_MM, OpticalPixel, REFERENCE_DISTANCE_MM,
+    };
+
+    /// The angle in degrees of a fan `width_mm` wide at the model's viewing distance: the
+    /// definition of the two ends of the Fire scale (3.7.1), 0.382 and 1.222 degrees.
+    fn spread_deg(width_mm: f32) -> f32 {
+        let ratio = f64::from(width_mm) / f64::from(REFERENCE_DISTANCE_MM);
+        crate::cast::f64_to_f32(ratio.atan().to_degrees())
+    }
 
     const SIZE: u32 = 7;
 
@@ -234,6 +261,8 @@ mod tests {
         OpticalPixel {
             hits,
             classes,
+            // Every brilliant sample returns all its light, so the shade equals the share.
+            energy_brilliance: classes[2] as f32,
             ..OpticalPixel::default()
         }
     }
@@ -246,6 +275,7 @@ mod tests {
             samples: 4,
             fire_computed: false,
             scint_computed: false,
+            energy_computed: true,
             origin: [0, 0],
             pixels: vec![OpticalPixel::default(); (SIZE * SIZE) as usize],
             total: OpticalPixel::default(),
@@ -296,9 +326,9 @@ mod tests {
         put(&mut map, 0, 3, pixel(4, [0, 0, 4, 0]));
         put(&mut map, 1, 3, pixel(4, [0, 0, 4, 0]));
         let windowing = optical_rgba(&map, style([true, false, false, false], 0.5));
-        // Off the (x + y) % 7 hatch: the palette colour, alpha = round(255 * 0.5).
+        // Off the (x + y) % 7 hatch: the palette color, alpha = round(255 * 0.5).
         assert_eq!(at(&windowing, 1, 0), [0, 166, 255, 128]);
-        // On the hatch the colour is shaded by 0.6.
+        // On the hatch the color is shaded by 0.6.
         assert_eq!(at(&windowing, 0, 0), [0, 99, 153, 128]);
         // Another class selects nothing under a windowing-only style.
         assert_eq!(at(&windowing, 2, 2), [0, 0, 0, 0]);
@@ -318,6 +348,34 @@ mod tests {
         assert_eq!(at(&brilliance, 0, 3), [51, 217, 115, 128]);
     }
 
+    /// The Brilliance layer is shaded by the returned energy, not by the class count, and
+    /// a map without energies draws nothing for it while the other layers stay.
+    ///
+    /// Fails when the alpha follows `classes[2]` (255 here), or when a map without energies is
+    /// drawn with the shade of a zero or of the class share.
+    #[test]
+    fn brilliance_is_shaded_by_energy_and_withheld_without_it() {
+        let mut map = blank_map();
+        // Four hits, all lit, returning 1 of the 4 units of light: a quarter.
+        let mut lit = pixel(4, [0, 0, 4, 0]);
+        lit.energy_brilliance = 1.0;
+        put(&mut map, 1, 0, lit);
+        let brilliance = style([false, false, true, false], 1.0);
+        // Off the dots: the palette color, alpha = round(255 * 0.25) = 64.
+        assert_eq!(
+            at(&optical_rgba(&map, brilliance), 1, 0),
+            [51, 217, 115, 64]
+        );
+
+        map.energy_computed = false;
+        assert_eq!(at(&optical_rgba(&map, brilliance), 1, 0)[3], 0);
+        put(&mut map, 2, 2, pixel(4, [4, 0, 0, 0]));
+        let both = style([true, false, true, false], 1.0);
+        let rgba = optical_rgba(&map, both);
+        assert_eq!(at(&rgba, 2, 2)[3], 255, "windowing is still drawn");
+        assert_eq!(at(&rgba, 1, 0)[3], 0, "brilliance is not");
+    }
+
     #[test]
     fn opacity_is_clamped_and_map_mode_ignores_it() {
         let mut map = blank_map();
@@ -331,7 +389,7 @@ mod tests {
         let mut map_mode = style(layers, 0.1);
         map_mode.map_mode = true;
         let rgba = optical_rgba(&map, map_mode);
-        // Selected pixel keeps its palette colour at full alpha.
+        // Selected pixel keeps its palette color at full alpha.
         assert_eq!(at(&rgba, 1, 0), [0, 166, 255, 255]);
         // A hit with nothing selected is the neutral grey 0.18, also at full alpha.
         assert_eq!(at(&rgba, 2, 2), [46, 46, 46, 255]);
@@ -347,8 +405,8 @@ mod tests {
         for y in 0..SIZE {
             for x in 0..SIZE {
                 let mut p = pixel(4, [0, 0, 4, 0]);
-                // Four samples summing 0.4 degrees: 0.1 degrees per hit sample, full scale.
-                p.fire_sum_deg = 0.4;
+                // Four samples of 1.25 degrees each, above the scale's upper end of 1.222.
+                p.fire_sum_deg = 5.0;
                 put(&mut map, x, y, p);
             }
         }
@@ -378,6 +436,35 @@ mod tests {
         assert_eq!(stippled, 9);
     }
 
+    /// The Fire layer is the color fill of the pixel's mean spread: nothing at the lower
+    /// end of the scale, a quarter a quarter of the way up and full at the upper end and
+    /// beyond.
+    ///
+    /// Hand numbers for a quarter: green `255 * (0.55 + 0.4 * 0.25) = 165.75`, alpha
+    /// `255 * 0.25 = 63.75`. Fails when the layer divides the spread by a fixed range.
+    #[test]
+    fn the_fire_layer_is_saturated_at_the_high_bound() {
+        let (low, high) = (spread_deg(FIRE_SPREAD_LO_MM), spread_deg(FIRE_SPREAD_HI_MM));
+        assert!((low - 0.382).abs() < 5.0e-4 && (high - 1.222).abs() < 5.0e-4);
+        let drawn = |delta: f32| {
+            let mut map = blank_map();
+            map.fire_computed = true;
+            let mut p = pixel(4, [0, 0, 4, 0]);
+            p.fire_sum_deg = 4.0 * delta;
+            put(&mut map, 0, 0, p);
+            at(
+                &optical_rgba(&map, style([false, false, false, true], 1.0)),
+                0,
+                0,
+            )
+        };
+        assert_eq!(drawn(0.5 * low)[3], 0, "below the scale");
+        assert_eq!(drawn(low)[3], 0, "at its lower end");
+        assert_eq!(drawn(0.25_f32.mul_add(high - low, low)), [255, 166, 13, 64]);
+        assert_eq!(drawn(high), [255, 242, 13, 255]);
+        assert_eq!(drawn(2.0 * high), [255, 242, 13, 255]);
+    }
+
     /// A draft sampled at 64 pixels and its refinement at 128 draw the same hatching at the
     /// same beauty positions when both are laid out on the 256-pixel projection.
     #[test]
@@ -388,6 +475,7 @@ mod tests {
             samples: 4,
             fire_computed: false,
             scint_computed: false,
+            energy_computed: true,
             origin: [0, 0],
             pixels: vec![pixel(4, [4, 0, 0, 0]); (size * size) as usize],
             total: OpticalPixel::default(),
@@ -409,14 +497,14 @@ mod tests {
         );
     }
 
-    /// A map whose every pixel is uniformly brilliant (spatial term 0) and returned light at
-    /// two of five yaw poses (temporal term at its cap), so the index is 40 everywhere.
+    /// A map whose every pixel has a swing of 0.4 over its five cameras, so the index is 40
+    /// everywhere.
     fn scintillating_map() -> OpticalImage {
         let mut map = blank_map();
         map.scint_computed = true;
         for p in &mut map.pixels {
             *p = pixel(4, [0, 0, 4, 0]);
-            p.scint_returned = 2;
+            p.scint_swing = 0.4;
             p.scint_poses = 5;
         }
         map
@@ -461,14 +549,18 @@ mod tests {
                 .iter()
                 .all(|b| *b == 0)
         );
-        // A pixel without poses (centre ray missed at the base pose) is never drawn.
-        let mut gap = scintillating_map();
-        gap.pixels[0].scint_poses = 0;
-        gap.pixels[0].scint_returned = 0;
-        assert_eq!(
-            at(&optical_rgba(&gap, scintillation_style([false; 4])), 0, 0),
-            [0, 0, 0, 0]
-        );
+        // A pixel without five poses or with a swing that is none is never drawn: not
+        // computed, one camera short, not a number and beyond the range.
+        for (poses, swing) in [(0, 0.0), (4, 0.4), (5, f32::NAN), (5, 1.5), (5, -0.1)] {
+            let mut gap = scintillating_map();
+            gap.pixels[0].scint_poses = poses;
+            gap.pixels[0].scint_swing = swing;
+            assert_eq!(
+                at(&optical_rgba(&gap, scintillation_style([false; 4])), 0, 0),
+                [0, 0, 0, 0],
+                "{poses} poses, swing {swing}"
+            );
+        }
     }
 
     #[test]

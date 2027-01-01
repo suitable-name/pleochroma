@@ -13,21 +13,45 @@
 //! The axis is the resolved material's own `c_axis`: the design's setting when it has one,
 //! else the custom material's stored default, else the built-in's.
 //!
-//! * [`reframe_material`]: a material whose axis is already resolved. This covers every
-//!   stored-zone install (`rough_colour::store::apply_stored_zoning`), the width rescale, the
-//!   Color Pattern window and the catalogue thumbnails.
+//! * [`reframe_material`]: a material whose axis is already resolved (the catalogue
+//!   thumbnails and the material editor's save). Stored-zone installs, and with them the
+//!   sizing for a stone width, turn the zones the same way inside the editor's
+//!   `install_decoded_zoning`.
 //! * [`axis_applied`]: the live render context, whenever the design's axis changes (the Stone
-//!   tab, its presets, the editor refresh, a Color Pattern save). The stone-width change
-//!   reaches it through `material_zones::stone_width_applied`.
+//!   tab, the editor refresh, a Color Pattern save). The controls and the presets turn the
+//!   zones inside `apply_control_values_to_context`. A sizing of the material list
+//!   (`material_zones::size_relative_materials`) turns the zones it installed.
 //! * The Current Design preview of the Color Pattern window re-frames the material it renders
 //!   (`preview::render_design`) with the same [`pleochroma_cut_core::material::pattern`] function.
 //!
 //! A pattern that does not follow is never touched, so every old pattern renders as it did.
 
 use crate::bridge::render_thread::RenderContext;
-use pleochroma::optics::materials::GemMaterial;
+use glam::Vec3;
+use pleochroma::optics::{materials::GemMaterial, zoning::ZoneFrame};
 use pleochroma_cut_core::material::pattern::{crystal_axis_frame, follow_noted_pattern};
 use std::sync::{Arc, Mutex};
+
+/// The frame the zones of `material` must take, when its pattern follows the axis and the
+/// zones are not on it yet.
+fn missing_turn(material: &GemMaterial, override_axis: Option<Vec3>) -> Option<ZoneFrame> {
+    let zoning = material
+        .zoning
+        .as_ref()
+        .filter(|zoning| zoning.follows_axis)?;
+    let frame = crystal_axis_frame(override_axis.unwrap_or(material.c_axis));
+    (zoning.frame != frame).then_some(frame)
+}
+
+/// Turns the zones when they have to turn; whether they did.
+fn turn(material: &mut GemMaterial, override_axis: Option<Vec3>) -> bool {
+    let frame = missing_turn(material, override_axis);
+    if let (Some(frame), Some(zoning)) = (frame, material.zoning.as_mut()) {
+        zoning.frame = frame;
+        return true;
+    }
+    false
+}
 
 /// Turns the zones of every pattern that follows the Crystal Axis to the axis the context
 /// traces with.
@@ -40,33 +64,18 @@ use std::sync::{Arc, Mutex};
 pub fn follow_context(ctx: &mut RenderContext) -> usize {
     let override_axis = ctx.c_axis_override;
     let mut moved = 0;
-    let mut turn = |material: &mut GemMaterial| {
-        let c_axis = override_axis.unwrap_or(material.c_axis);
-        let Some(zoning) = material.zoning.as_mut() else {
-            return;
-        };
-        if !zoning.follows_axis {
-            return;
+    // The list is shared with frames and jobs: it is copied only when a zone really turns.
+    let list_turns = ctx
+        .custom_materials
+        .iter()
+        .any(|material| missing_turn(material, override_axis).is_some());
+    if list_turns {
+        for material in Arc::make_mut(&mut ctx.custom_materials) {
+            moved += usize::from(turn(material, override_axis));
         }
-        let frame = crystal_axis_frame(c_axis);
-        if zoning.frame != frame {
-            zoning.frame = frame;
-            moved += 1;
-        }
-    };
-    let zoned_follower = ctx.custom_materials.iter().any(|material| {
-        material
-            .zoning
-            .as_ref()
-            .is_some_and(|zoning| zoning.follows_axis)
-    });
-    if zoned_follower {
-        Arc::make_mut(&mut ctx.custom_materials)
-            .iter_mut()
-            .for_each(&mut turn);
     }
     if let Some(material) = ctx.material_override.as_mut() {
-        turn(material);
+        moved += usize::from(turn(material, override_axis));
     }
     if moved > 0 {
         ctx.dirty = true;
@@ -92,8 +101,7 @@ pub fn axis_applied(render_ctx: &Arc<Mutex<RenderContext>>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::{DVec3, Vec3};
-    use pleochroma::optics::zoning::ZoneFrame;
+    use glam::DVec3;
     use pleochroma_cut_core::material::pattern::{PatternAxis, TemplateId, template};
 
     fn zoned_material(name: &str, axis: PatternAxis) -> GemMaterial {
@@ -172,6 +180,54 @@ mod tests {
             .expect("zoned")
             .frame;
         assert_eq!(back, ZoneFrame::IDENTITY);
+    }
+
+    #[test]
+    fn an_axis_step_that_turns_nothing_copies_no_material_list() {
+        let mut ctx = RenderContext {
+            custom_materials: Arc::new(vec![
+                zoned_material("Fan", PatternAxis::FollowsCrystalAxis),
+                zoned_material("Fixed", PatternAxis::ACROSS),
+            ]),
+            dirty: false,
+            ..Default::default()
+        };
+        let held = Arc::clone(&ctx.custom_materials);
+        assert_eq!(follow_context(&mut ctx), 0);
+        assert!(Arc::ptr_eq(&held, &ctx.custom_materials));
+        assert!(!ctx.dirty);
+
+        ctx.c_axis_override = Some(Vec3::X);
+        assert_eq!(follow_context(&mut ctx), 1);
+        assert!(!Arc::ptr_eq(&held, &ctx.custom_materials));
+        assert!(ctx.dirty);
+        assert_eq!(
+            held[0].zoning.as_ref().expect("zoned").frame,
+            ZoneFrame::IDENTITY
+        );
+
+        let turned = Arc::clone(&ctx.custom_materials);
+        assert_eq!(follow_context(&mut ctx), 0);
+        assert!(Arc::ptr_eq(&turned, &ctx.custom_materials));
+    }
+
+    #[test]
+    fn the_override_turns_with_the_axis() {
+        let context = |material_override| RenderContext {
+            material_override,
+            c_axis_override: Some(Vec3::X),
+            ..Default::default()
+        };
+        let mut ctx = context(Some(zoned_material(
+            "Fan",
+            PatternAxis::FollowsCrystalAxis,
+        )));
+        assert_eq!(follow_context(&mut ctx), 1);
+        assert_eq!(follow_context(&mut ctx), 0);
+        let mut ctx = context(Some(GemMaterial::diamond()));
+        assert_eq!(follow_context(&mut ctx), 0);
+        let mut ctx = context(None);
+        assert_eq!(follow_context(&mut ctx), 0);
     }
 
     #[test]

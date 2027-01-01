@@ -26,8 +26,8 @@ use super::{
 };
 use crate::{
     display::{DisplayError, encode_rgba8},
-    messages::DisplayEncoding,
-    radiance::EncodedPayload,
+    messages::{DisplayEncoding, PayloadEncoding},
+    radiance::{EncodedPayload, PayloadEncoder},
 };
 use std::{
     sync::{Mutex, MutexGuard, PoisonError},
@@ -170,19 +170,112 @@ impl PeerLink {
         raw: &[u8],
         write: impl FnOnce(&EncodedPayload<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
+        let origin = Instant::now();
+        self.send_payload_clocked(raw, write, || origin.elapsed())
+    }
+
+    /// [`Self::send_payload`] with its clock passed in: `clock` is read once right before
+    /// `write` and once right after it (never during encoding), and the difference is the
+    /// timed duration. Production passes the time since a fixed `Instant`; a test passes a
+    /// scripted clock so the measured duration is exact.
+    pub(crate) fn send_payload_clocked<E>(
+        &self,
+        raw: &[u8],
+        write: impl FnOnce(&EncodedPayload<'_>) -> Result<(), E>,
+        mut clock: impl FnMut() -> Duration,
+    ) -> Result<(), E> {
         let mut guard = self.lock();
         let state = &mut *guard;
         let tier = state.adapter.tier();
         let encoded = state.encoder.encode(raw, tier);
         let wire = encoded.bytes.len() + FRAME_OVERHEAD_BYTES;
         let raw_fallback = encoded.encoding == crate::messages::PayloadEncoding::Raw;
-        let started = Instant::now();
+        let started = clock();
         let result = write(&encoded);
-        let elapsed = started.elapsed();
+        let elapsed = clock().saturating_sub(started);
         state.last_raw_len = raw.len();
         state.note_encoding(raw_fallback);
         let tier_changed = result.is_ok() && state.record(&self.peer, wire, elapsed);
         drop(guard);
+        if tier_changed {
+            self.remember_estimate_if_tracking();
+        }
+        result
+    }
+
+    /// Encodes the remaining preview and frame, then asks `may_write` once before
+    /// either goes out. Each payload carries its caller's header information in `T`.
+    /// Only successful socket writes are measured, each with its own byte count and
+    /// duration. Both callbacks run under the encoder lock and must not reenter this link.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a gate or write error without attempting any remaining writes.
+    pub fn send_final_payloads<S, T, E>(
+        &self,
+        stream: &mut S,
+        preview: Option<(&[u8], T)>,
+        frame: Option<(&[u8], T)>,
+        may_write: impl FnOnce(&mut S) -> Result<bool, E>,
+        write: impl FnMut(&mut S, T, &EncodedPayload<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let start = Instant::now();
+        self.send_final_payloads_clocked(stream, preview, frame, may_write, write, || {
+            start.elapsed()
+        })
+    }
+
+    fn send_final_payloads_clocked<S, T, E>(
+        &self,
+        stream: &mut S,
+        preview: Option<(&[u8], T)>,
+        frame: Option<(&[u8], T)>,
+        may_write: impl FnOnce(&mut S) -> Result<bool, E>,
+        mut write: impl FnMut(&mut S, T, &EncodedPayload<'_>) -> Result<(), E>,
+        mut clock: impl FnMut() -> Duration,
+    ) -> Result<(), E> {
+        let mut state = self.lock();
+        let tier = state.adapter.tier();
+        // Keep the frame in the link's reusable scratch and the optional preview in
+        // separate scratch. Raw payloads borrow their inputs without a copy.
+        let mut encoder;
+        let preview = if let Some((raw, tag)) = preview {
+            encoder = PayloadEncoder::new(state.encoder.policy().choose_payload(raw.len(), tier));
+            Some((tag, encoder.encode(raw)))
+        } else {
+            None
+        };
+        let frame_encoder = &mut state.encoder;
+        let frame = frame.map(move |(raw, tag)| (tag, frame_encoder.encode(raw, tier)));
+        if !may_write(stream)? {
+            return Ok(());
+        }
+
+        // Updating the raw streak can release encoder scratch. Wait until both borrows
+        // have ended and keep a successful preview sample even if the frame failed.
+        let mut samples = [None; 2];
+        let mut result = Ok(());
+        for ((tag, encoded), sample) in [preview, frame].into_iter().flatten().zip(&mut samples) {
+            let started = clock();
+            result = write(stream, tag, &encoded);
+            let elapsed = clock().saturating_sub(started);
+            if result.is_err() {
+                break;
+            }
+            *sample = Some((
+                encoded.raw_len as usize,
+                encoded.encoding == PayloadEncoding::Raw,
+                encoded.bytes.len() + FRAME_OVERHEAD_BYTES,
+                elapsed,
+            ));
+        }
+        let mut tier_changed = false;
+        for (raw_len, sent_raw, wire, elapsed) in samples.into_iter().flatten() {
+            state.last_raw_len = raw_len;
+            state.note_encoding(sent_raw);
+            tier_changed |= state.record(&self.peer, wire, elapsed);
+        }
+        drop(state);
         if tier_changed {
             self.remember_estimate_if_tracking();
         }
@@ -218,22 +311,49 @@ impl PeerLink {
                 return Ok(false);
             }
         };
-        let wire = bytes.len() + FRAME_OVERHEAD_BYTES;
+        self.write_display(guard, bytes.len(), || write(encoding, &bytes))
+            .map(|()| true)
+    }
+
+    /// Measures the write of an already encoded final PNG. This lets the caller check
+    /// for cancellation after encoding without including that check in the bandwidth sample.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the transport error from `write` without recording a sample.
+    pub fn send_final_png<E>(
+        &self,
+        png: &[u8],
+        write: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.write_display(self.lock(), png.len(), || write(png))
+    }
+
+    fn write_display<E>(
+        &self,
+        mut guard: MutexGuard<'_, LinkState>,
+        payload_len: usize,
+        write: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let wire = payload_len + FRAME_OVERHEAD_BYTES;
         let started = Instant::now();
-        let result = write(encoding, &bytes);
+        let result = write();
         let elapsed = started.elapsed();
-        let tier_changed = result.is_ok() && state.record(&self.peer, wire, elapsed);
+        let tier_changed = result.is_ok() && guard.record(&self.peer, wire, elapsed);
         drop(guard);
         if tier_changed {
             self.remember_estimate_if_tracking();
         }
-        result.map(|()| true)
+        result
     }
 
     /// Feeds one blocking write measured by the caller (`wire_bytes` written to the
     /// socket in `elapsed`), as the `send_*` closures do.
-    #[cfg(test)]
-    pub(crate) fn record_write(&self, wire_bytes: usize, elapsed: Duration) {
+    ///
+    /// Test hook: compiled for this crate's tests and under the `test-support` feature, so a
+    /// caller's test can feed durations without sleeping.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_write(&self, wire_bytes: usize, elapsed: Duration) {
         let tier_changed = self.lock().record(&self.peer, wire_bytes, elapsed);
         if tier_changed {
             self.remember_estimate_if_tracking();
@@ -352,7 +472,6 @@ impl LinkState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::PayloadEncoding;
 
     fn accepts() -> Vec<PayloadEncoding> {
         PayloadEncoding::default_accept_list()
@@ -377,8 +496,10 @@ mod tests {
         assert!(fast.tier() <= BandwidthTier::DEFAULT);
     }
 
-    /// A 100 Mbit/s link whose send buffer absorbs each 1 MiB frame at memory speed: the
-    /// tier must not climb to the `Raw` tiers on those flattering writes.
+    /// a 100 Mbit/s link whose send buffer absorbs each 1 MiB frame at memory speed:
+    /// the tier must not climb to the `Raw` tiers on those flattering writes (counted as
+    /// measurements, three of them would move the estimate from 100 to about 8,000 Mbit/s,
+    /// tier 5).
     #[test]
     fn writes_the_send_buffer_absorbed_do_not_move_a_slow_link_to_raw() {
         let seeded = adaptive("link-test:absorbed");
@@ -424,6 +545,31 @@ mod tests {
         assert_eq!(second.estimate(), Some(estimate));
     }
 
+    /// the process-wide book is written on a tier change and on drop, not on every
+    /// measured write.
+    #[test]
+    fn the_peer_book_is_stored_on_a_tier_change_and_on_drop_only() {
+        let link = adaptive("link-test:store-points");
+        link.record_write(BIG, Duration::from_millis(500)); // tier change to LOWEST
+        let stored = recall_peer_bandwidth("link-test:store-points").unwrap();
+        assert_eq!(Some(stored), link.estimate());
+        link.record_write(BIG, Duration::from_millis(520)); // same tier, new estimate
+        let latest = link.estimate().unwrap();
+        assert_ne!(latest, stored, "the estimate moved");
+        assert_eq!(
+            recall_peer_bandwidth("link-test:store-points"),
+            Some(stored),
+            "no tier change: the book is not touched"
+        );
+        drop(link);
+        assert_eq!(
+            recall_peer_bandwidth("link-test:store-points"),
+            Some(latest)
+        );
+    }
+
+    /// an aggregate of small writes can only lower an estimate; a fast aggregate leaves
+    /// a low estimate (for example a low seed) where it is.
     #[test]
     fn small_writes_are_aggregated_and_may_only_lower_the_estimate() {
         let link = adaptive("link-test:aggregate");
@@ -441,6 +587,8 @@ mod tests {
         assert!(link.estimate().unwrap() < before);
     }
 
+    /// with no estimate yet, an aggregate of absorbed small writes must not seed the
+    /// estimate or place the tier.
     #[test]
     fn an_aggregate_of_small_writes_does_not_start_the_estimate() {
         let link = adaptive("link-test:aggregate-seed");
@@ -451,6 +599,8 @@ mod tests {
         assert_eq!(link.tier(), BandwidthTier::DEFAULT);
     }
 
+    /// the successful write is measured (an estimate appears from incompressible
+    /// bytes above the sample threshold) and a failed write leaves it unchanged.
     #[test]
     fn send_payload_times_only_the_write_and_skips_failed_ones() {
         let link = adaptive("link-test:send");
@@ -464,22 +614,135 @@ mod tests {
                 state.to_le_bytes()[0]
             })
             .collect();
+        // A scripted clock: the write below "takes" exactly `write_time`, whatever the machine
+        // does, and the clock is read exactly twice, with the write between the two reads
+        // (the encoding is done before the first read, so it is never part of the sample).
+        let reads = std::cell::Cell::new(0_u32);
+        let scripted = |write_time: Duration| {
+            let reads = &reads;
+            move || {
+                reads.set(reads.get() + 1);
+                if reads.get() % 2 == 1 {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_secs(10) + write_time
+                }
+            }
+        };
         let mut seen = None;
-        link.send_payload(&raw, |encoded| -> Result<(), ()> {
-            seen = Some((encoded.encoding, encoded.raw_len));
-            std::thread::sleep(Duration::from_millis(10));
-            Ok(())
-        })
+        link.send_payload_clocked(
+            &raw,
+            |encoded| -> Result<(), ()> {
+                assert_eq!(reads.get(), 1, "the clock was started before the write");
+                seen = Some(encoded.raw_len);
+                Ok(())
+            },
+            scripted(Duration::from_millis(500)),
+        )
         .unwrap();
-        let (_, raw_len) = seen.unwrap();
-        assert_eq!(raw_len as usize, raw.len());
+        assert_eq!(
+            reads.get(),
+            2,
+            "the clock was stopped right after the write"
+        );
+        assert_eq!(seen.map(|len| len as usize), Some(raw.len()));
         let measured = link.estimate().expect("the successful write was measured");
-        let failed = link.send_payload(&raw, |_| Err::<(), _>("broken pipe"));
+
+        // A failed write that "took" a very different time must leave the estimate alone.
+        reads.set(0);
+        let failed = link.send_payload_clocked(
+            &raw,
+            |_| Err::<(), _>("broken pipe"),
+            scripted(Duration::from_micros(500)),
+        );
         assert_eq!(failed, Err("broken pipe"));
         assert_eq!(
             link.estimate(),
             Some(measured),
             "a failed write is not measured"
         );
+
+        // The probe is sensitive: the same duration on a successful write does move it.
+        reads.set(0);
+        link.send_payload_clocked(
+            &raw,
+            |_| Ok::<(), ()>(()),
+            scripted(Duration::from_micros(500)),
+        )
+        .unwrap();
+        assert_ne!(
+            link.estimate(),
+            Some(measured),
+            "a successful write is measured"
+        );
+    }
+
+    #[test]
+    fn final_payloads_measure_each_successful_socket_write_separately() {
+        use std::cell::Cell;
+
+        // Both raw payloads are above the sample threshold. Each gets one observation.
+        let preview = vec![1; 2 * MIN_SAMPLE_BYTES];
+        let frame = vec![2; 4 * MIN_SAMPLE_BYTES];
+        let policy = || AdaptiveEncoderPolicy::adaptive(&[PayloadEncoding::Raw], false);
+        for (case, allowed, failure, completed) in [
+            ("veto", false, None, 0),
+            ("preview-error", true, Some("preview"), 0),
+            ("frame-error", true, Some("frame"), 1),
+            ("both", true, None, 2),
+        ] {
+            let link = PeerLink::new(&format!("link-test:final-{case}"), policy());
+            let expected = PeerLink::new(&format!("link-test:expected-{case}"), policy());
+            let reads = Cell::new(0);
+            let mut gates = 0;
+            let mut writes = Vec::new();
+            let result = link.send_final_payloads_clocked(
+                &mut writes,
+                Some((&preview, "preview")),
+                Some((&frame, "frame")),
+                |output| {
+                    gates += 1;
+                    assert_eq!(*output, [] as [&str; 0]);
+                    assert_eq!(reads.get(), 0, "the gate is outside both measurements");
+                    Ok(allowed)
+                },
+                |output, kind, encoded| {
+                    assert_eq!(reads.get(), 2 * output.len() + 1);
+                    let input = if kind == "preview" { &preview } else { &frame };
+                    assert_eq!(encoded.bytes.as_ptr(), input.as_ptr());
+                    assert_eq!(encoded.bytes.len(), input.len());
+                    output.push(kind);
+                    if failure == Some(kind) {
+                        return Err(kind);
+                    }
+                    Ok(())
+                },
+                || {
+                    let i = reads.get();
+                    reads.set(i + 1);
+                    Duration::from_millis([10, 410, 2000, 2080][i])
+                },
+            );
+            assert_eq!(gates, 1);
+            assert_eq!(result.err(), failure);
+            let attempted = completed + usize::from(failure.is_some());
+            assert_eq!(writes, ["preview", "frame"][..attempted]);
+            assert_eq!(reads.get(), 2 * attempted);
+            if completed >= 1 {
+                expected.record_write(
+                    preview.len() + FRAME_OVERHEAD_BYTES,
+                    Duration::from_millis(400),
+                );
+            }
+            if completed == 2 {
+                expected.record_write(
+                    frame.len() + FRAME_OVERHEAD_BYTES,
+                    Duration::from_millis(80),
+                );
+            }
+            assert_eq!(link.estimate(), expected.estimate(), "{case}");
+            assert_eq!(link.tier(), expected.tier(), "{case}");
+            assert_eq!(link.lock().raw_streak as usize, completed, "{case}");
+        }
     }
 }

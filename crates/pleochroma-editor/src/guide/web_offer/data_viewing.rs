@@ -1,148 +1,144 @@
-//! Web overlays for the materials, viewport, rendering, output and app sections of the learning
-//! path.
+//! Web overlays for the materials, viewport, rendering and output sections of the learning path.
 //!
 //! Every `from` text below is a line of the catalogue's lesson, word for word; a test applies each
-//! overlay to the catalogue and fails when one no longer matches. On the web the stone effects are
-//! Render Settings, not edits to the design, and a file is a browser download, not a Save dialog.
+//! overlay to the catalogue and fails when one no longer matches. On the web the Stone tab holds
+//! the material and the stone effects, and a file is a browser download, not a Save dialog.
+//! Optical Diagnostics are drawn over the Render tab's picture from its Diagnostics pill, and
+//! the export with their legend is the File menu's Export PNG dialog. Color Variants names the
+//! browser's COLOR tiles, the Custom editor's chips and the variants kept in this browser.
+//! Polish Quality and Haze and Scratch Direction name the Tier tab's Surface Finish list, the
+//! Stone tab's Inclusion Haze slider, the Surface Finish view pill in both toolbars and the
+//! Preferences dialog's Faceting Machine section, which the guide panel stays above. Materials
+//! from Coefficients opens the Gem Material Editor from the same Stone tab and Material Menu,
+//! and its toast is a browser message. Ordinary and Extraordinary Curves opens the same dialog:
+//! its toast is a browser message, and its last step, which teaches the Inclusion Families and
+//! Play-of-Color sections the browser's editor does not draw, is omitted.
+//! The Color Pattern lesson keeps its pattern in this browser, reaches its windows from the
+//! Stone tab, and reads its toasts as messages.
+//! The Design Lighting lesson picks its rig in the Lighting list at the top of the window, and
+//! saves or forgets the design's lighting in Render Settings, opened by the Settings pill above
+//! the Render tab's picture; its toasts read as messages.
+//! The output section's overlays (Save, Open, the .asc and .gcs exports, the cutting sheet and
+//! the diagram picture) are in `output`.
 
-use super::overlay::{GuideOverlay, StepOverlay, material_edits};
-use crate::guide::{Goal, Group};
+mod output;
+
+use super::overlay::{GuideOverlay, StepOverlay, render_tab_goal, toast_is_message};
+use crate::guide::{Goal, Group, Perform, tutorials::viewing::CLICK_PATH_TRACED};
 
 /// The overlays of this file.
 pub(super) fn overlays() -> Vec<GuideOverlay> {
-    vec![
+    let mut all = vec![
         custom_material(),
+        material_coefficients(),
+        axis_curves(),
         stone_effects(),
+        polish_quality(),
+        scratch_direction(),
         ametrine(),
+        color_variants(),
+        color_pattern(),
         solid_picking(),
         drag_handles(),
         slice(),
         diagram(),
+        optical_diagnostics(),
         picture_and_lighting(),
-        output_save(),
-        output_open(),
-        export_asc(),
-        export_gcs(),
-        cutting_sheet(),
-        diagram_png(),
-        keyboard(),
-    ]
+        design_lighting(),
+    ];
+    all.extend(output::overlays());
+    all
 }
 
-/// The "look for" line of a finished download: the web reports `Downloaded` and the file name.
-const DOWNLOADED: &str = "A message says Downloaded, followed by the file name.";
+/// The action line that switches the desktop's picture to Path-Traced, as the browser words it:
+/// the browser has no view buttons beside the picture, so the Render tab's Render Settings
+/// choose the tracer. Used by the web overlays whose lesson starts with the Path-Traced step.
+pub(super) const WEB_PATH_TRACED: &str = "Click the [[Render]] tab above the picture, choose [[Path-Traced]] under QUALITY in [[Render Settings]], and give the picture a moment to settle.";
 
-/// The action line of a finished Save dialog on the desktop.
-const SAVE_DIALOG: &str = "In the Save dialog choose a folder and a name, then click Save.";
+/// The shared Path-Traced step reworded for the browser: the Render tab's QUALITY pills choose
+/// the tracer, and the Solid tab is flat-shaded.
+pub(super) fn web_path_traced_step() -> StepOverlay {
+    StepOverlay::of("Look at it in Path-Traced")
+        .line(
+            "Click Path-Traced among the view buttons at the top left of the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
+            WEB_PATH_TRACED,
+        )
+        .line(
+            "The picture shows the stone lit with traced light, and the view buttons show Path-Traced as chosen, with Solid chosen as well or on its own.",
+            "The picture shows the stone lit with traced light, and Path-Traced is chosen under QUALITY.",
+        )
+        .line(
+            "The Solid view is flat-shaded and shows neither the color of the material nor its effects. From Solid, the click gives Solid and Path-Traced, which shows them too; click Solid to turn the flat layer off. The traced picture also measures the light in the stone, so the verdict can turn to Problem and a red banner can appear for a stone that loses much light. That is the verdict at work, not an error in this lesson.",
+            "The Solid tab is flat-shaded and shows none of this.",
+        )
+}
 
 fn custom_material() -> GuideOverlay {
     GuideOverlay::new("viewing-custom-material")
-        .summary("Define a material of your own in Design Settings: refractive index, dispersion, double refraction and color.")
+        .edit(toast_is_message())
         .step(
             StepOverlay::of("What a custom material holds")
-                .line(
-                    "The built-in list has 40 materials. A custom material is one you describe yourself, for a stone the list does not have.",
-                    "A custom material is one you describe yourself, for a stone the built-in list does not have.",
-                )
-                .line(
-                    "Double refraction (birefringence), the crystal system and the optical character.",
-                    "Double refraction (birefringence).",
-                )
                 .line(
                     "A body color, and the specific gravity if you know it, which the Rough Planner uses to turn volume into carats.",
                     "A body color, and the specific gravity if you know it, which turns volume into carats.",
                 )
-                .drop_line("Load Preset Template starts you from a built-in material to tweak.")
                 .line(
                     "A custom material is saved in your library and appears in every material list, after the built-ins.",
-                    "A custom material is saved with the design file and appears in every material list, after the built-ins.",
-                ),
-        )
-        .step(
-            StepOverlay::of("Make a material")
-                .line(
-                    "The Material Editor opens over the window, so this step carries everything you need.",
-                    "The custom material form sits in Design Settings, so this step carries everything you need.",
-                )
-                .line(
-                    "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
-                    "Open Design Settings, then click Custom material.",
-                )
-                .drop_line("Optionally pick a Load Preset Template, for example Quartz.")
-                .line(
-                    "Type a Material Name that no built-in material uses, for example Tutorial glass.",
-                    "Type a Name that no built-in material uses, for example Tutorial glass.",
-                )
-                .line(
-                    "Move the Refractive Index (nd) and Dispersion sliders to values you like.",
-                    "Type a Refractive Index and a Dispersion you like, for example 1.62 and 0.03.",
-                )
-                .line(
-                    "Click Save. Save & Apply would also make it the design's material.",
-                    "Click Save and Use.",
-                )
-                .line(
-                    "A toast says Saved custom material with the name you typed.",
-                    "A message says the material was saved and set as this design's material.",
+                    "A custom material is saved in this browser and appears in the material lists beside the built-ins.",
                 ),
         )
         .step(
             StepOverlay::of("Use it on the design")
                 .line(
-                    "Saving only adds the material to the lists. The design keeps its own material until you change it.",
-                    "Save and Use adds the material to the lists and makes it the design's material.",
+                    "In the [[Stone]] tab, open the [[Material]] drop-down: your material is listed after the built-ins.",
+                    "In the [[Stone]] tab, open the [[Material]] list: your material is listed with the built-ins.",
                 )
                 .line(
-                    "In the Stone tab, open the Material drop-down: your material is listed after the built-ins.",
-                    "In Design Settings, open the Material list: your material is listed after the built-ins.",
-                )
-                .line(
-                    "Pick it. It applies at once, and you can undo it.",
-                    "The design already uses it, and Undo takes that back.",
-                )
-                .drop_line("To change or remove it later, open the Material Editor, pick it and use Save or Delete."),
+                    "To change or remove it later, open the [[Gem Material Editor]], pick it and use [[Save]] or [[Delete]].",
+                    "To change or remove it later, pick it in the [[Material]] list, open the [[Gem Material Editor]] from the [[Material Menu]] and use [[Save]] or [[Delete]].",
+                ),
         )
+}
+
+/// Materials from Coefficients: the browser's Stone tab holds the same Refractive Index Curve
+/// section, so only the desktop toast becomes a browser message.
+fn material_coefficients() -> GuideOverlay {
+    GuideOverlay::new("viewing-material-coefficients").edit(toast_is_message())
+}
+
+/// Ordinary and Extraordinary Curves: the browser's Gem Material Editor holds the same Per-Axis
+/// Curves section and the Stone tab place rule rewrites the way to the Stone tab, so only the
+/// desktop toast becomes a browser message and the last step, which teaches the Inclusion
+/// Families and Play-of-Color sections the browser's editor does not draw, is omitted. The
+/// Material list names its custom materials with the built-ins in one alphabetical list, and
+/// the editor opens on the design's material from the Material Menu's New/Edit Material... item.
+fn axis_curves() -> GuideOverlay {
+    GuideOverlay::new("materials-axis-curves")
+        .edit(toast_is_message())
+        .step(
+            StepOverlay::of("Use it on the design")
+                .line(
+                    "In the Stone tab, open the [[Material]] drop-down: your material is listed after the built-ins. Pick it.",
+                    "In the [[Stone]] tab, open the [[Material]] list: your material is listed with the built-ins. Pick it.",
+                )
+                .line(
+                    "To change the curve later, open the [[Gem Material Editor]], choose your material and click [[Curves]] again.",
+                    "To change the curve later, pick it in the [[Material]] list, open the [[Gem Material Editor]] from the [[Material Menu]] and click [[Curves]] again.",
+                ),
+        )
+        .omit("More in the Material Editor")
 }
 
 fn stone_effects() -> GuideOverlay {
-    stone_effects_rest(stone_effects_first(GuideOverlay::new(
-        "viewing-stone-effects",
-    )))
-}
-
-/// The first three steps of the stone-effects overlay: what the effects are, the Path-Traced
-/// view and the haze.
-fn stone_effects_first(overlay: GuideOverlay) -> GuideOverlay {
-    overlay
-        .step(
-            StepOverlay::of("What the Stone tab can change")
-                .retitle("What Render Settings can change")
-                .highlight("lighting_tab")
-                .line(
-                    "The Stone tab holds four effects that change how the stone looks in a render. They belong to the design, not to the program.",
-                    "Render Settings holds four effects that change how the stone looks in a render.",
-                )
-                .line(
-                    "Girdle Width sets how wide the stone is across the girdle in millimeters. A wider stone looks deeper in color.",
-                    "Stone size sets how wide the stone is across the girdle in millimeters. A wider stone looks deeper in color.",
-                )
-                .line(
-                    "Open the Stone tab in the tab row of the side panel (or press Ctrl+Alt+1): the effects are under Material Effects, and Girdle Width is under Size.",
-                    "Open the Render tab and click Settings: the effects are under MATERIAL, and Stone size sits right below them.",
-                )
-                .line(
-                    "They are saved with the design, so it opens the way you left it. Each change is one step in the history and Undo takes it back.",
-                    "They change how the stone is drawn, not the cutting instructions.",
-                ),
-        )
+    GuideOverlay::new("viewing-stone-effects")
         .step(
             StepOverlay::of("Look at the stone in Path-Traced")
                 .line(
-                    "Click Path-Traced in the row of view pills above the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
-                    "Click the Render tab above the picture, choose Path-Traced under QUALITY in Render Settings, and give the picture a moment to settle.",
+                    "Click Path-Traced among the view buttons at the top left of the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
+                    "Click the [[Render]] tab above the picture, choose [[Path-Traced]] under QUALITY in Render Settings, and give the picture a moment to settle.",
                 )
                 .line(
-                    "The picture shows the stone lit with traced light, and the pills show Path-Traced as chosen, with Solid chosen as well or on its own.",
+                    "The picture shows the stone lit with traced light, and the view buttons show Path-Traced as chosen, with Solid chosen as well or on its own.",
                     "The picture shows the stone lit with traced light, and Path-Traced is chosen under QUALITY.",
                 )
                 .line(
@@ -152,106 +148,176 @@ fn stone_effects_first(overlay: GuideOverlay) -> GuideOverlay {
         )
         .step(
             StepOverlay::of("Add inclusion haze")
-                .highlight("lighting_tab")
-                .line(
-                    "Open the Stone tab if it is not open, and find Inclusion Haze under Material Effects.",
-                    "Open Render Settings if it is not open, and find Inclusion Haze under MATERIAL.",
-                )
                 .sub("; the change is written to the design when you let go", ""),
+        )
+        .step(
+            StepOverlay::of("One step each, saved with the design").line(
+                "The same effects apply to the Render and to the exports of this design. A library design shown view-only shows its effects for looking only: open it for editing to keep them. Every control is unlocked again.",
+                "The same effects apply to the Render tab and to the PNG export of this design.",
+            ),
         )
 }
 
-/// The remaining steps of the stone-effects overlay: the girdle, the edges, the width and the
-/// history.
-fn stone_effects_rest(overlay: GuideOverlay) -> GuideOverlay {
-    overlay
+/// Polish Quality and Haze on the browser: the inspector's Tier tab Surface Finish list, the
+/// Stone tab's Inclusion Haze slider and the shared Path-Traced step. The crown's grade is
+/// chosen in the Tier tab (the row menu belongs to the desktop), and the Simple | Advanced
+/// switch is the header's pill, so the explanation holds as written.
+fn polish_quality() -> GuideOverlay {
+    GuideOverlay::new("materials-polish-quality")
+        .step(web_path_traced_step())
+        .step(StepOverlay::of("Polish the crown").drop_line(
+            "You can also right-click the row and choose Surface Finish, then Commercial.",
+        ))
+}
+
+/// Scratch Direction on the browser: the Surface Finish view pill at the top of the Solid tab
+/// and at the top right of the Render tab, the inspector's Show Surface Finish checkbox, and
+/// the Preferences dialog's Faceting Machine section. The guide panel stays above the dialog,
+/// so the panel's explanation holds as written, and the dialog closes with its own Done button.
+fn scratch_direction() -> GuideOverlay {
+    GuideOverlay::new("materials-scratch-direction")
+        .step(web_path_traced_step())
         .step(
-            StepOverlay::of("Frost the girdle")
-                .highlight("lighting_tab")
+            StepOverlay::of("Show Surface Finish")
                 .line(
-                    "In the Stone tab, switch Frosted Girdle on.",
-                    "In Render Settings, switch Frosted Girdle on.",
-                ),
+                    "Click Surface Finish in the toolbar above the picture. In a narrow view it is in the toolbar's Show menu: click Show, then Surface Finish. In the inspector, the Show Surface Finish checkbox does the same.",
+                    "Click [[Surface Finish]] among the buttons at the top of the Solid tab, or at the top right of the Render tab. In the inspector, the [[Show Surface Finish]] checkbox does the same.",
+                )
+                .line(
+                    "The overlay is for looking only. It is not saved, and it is hidden in the Diagram view.",
+                    "The overlay is for looking only. It is not saved, and it is hidden in the Diagram tab.",
+                )
+                .allow_add(&[Group::Advanced]),
         )
         .step(
-            StepOverlay::of("Round the edges")
-                .highlight("lighting_tab")
+            StepOverlay::of("Set the Faceting Machine")
                 .line(
-                    "In the Stone tab, drag the Edge Rounding slider a little to the right and let go.",
-                    "In Render Settings, drag the Edge Rounding slider a little to the right and let go.",
-                ),
-        )
-        .step(
-            StepOverlay::of("Set the girdle width")
-                .highlight("preform_tab")
-                .allow_add(&[Group::PreformTab])
-                .line("Girdle Width set", "the Girdle Width applied")
-                .line(
-                    "In the Stone tab, scroll to Size and click the Girdle Width (mm) field.",
-                    "In the Preform tab, find Girdle Width (mm) in the Yield group.",
+                    "Choose Edit, then Preferences... (Ctrl+,). Find the Faceting Machine section.",
+                    "Choose [[Edit]], then [[Preferences... (Ctrl+,)]]. Find the Faceting Machine section.",
                 )
                 .line(
-                    "Type a width in millimeters, for example 8, and press Enter. You can type arithmetic too, for example 6.5+0.25.",
-                    "Type a width in millimeters, for example 8, and click Apply Yield Inputs. You can type arithmetic too, for example 6.5+0.25.",
+                    "Click Reset to the Plain Machine if you only wanted to look, then click Done.",
+                    "Click [[Reset to the Plain Machine]] if you only wanted to look, then close the dialog with [[Done]].",
                 )
-                .line(
-                    "The line under the field says Saved in the design, with your width.",
-                    "Stone size in Render Settings now reads your width in mm.",
-                )
-                .sub(
-                    " This is the same value as the Girdle Width in the Preform tab.",
-                    " Stone size in Render Settings follows the Girdle Width while Linked to Design is on.",
-                ),
-        )
-        .step(
-            StepOverlay::of("One step each, saved with the design")
-                .retitle("Render settings, not design edits")
-                .line(
-                    "Every effect you set is its own step in the history.",
-                    "Haze, the frosted girdle and edge rounding are render settings; the stone size follows the design.",
-                )
-                .line(
-                    "Click Undo to take the girdle width back, and Undo again for the edge rounding, the frosted girdle and the haze. The Stone tab follows each one.",
-                    "Set Inclusion Haze and Edge Rounding back to Off and switch Frosted Girdle off to return to the clean picture.",
-                )
-                .drop_line("Save the design: the effects and the width are in the file, and they come back when you open it.")
-                .drop_line("Reset This Tab at the foot of the Stone tab asks you to confirm, then puts every effect back to off as one step. It never changes the material or the shape.")
-                .line(
-                    "The same effects apply to the Render and to the exports of this design. A library design shown view-only shows its effects for looking only: open it for editing to keep them.",
-                    "The same effects apply to the Render tab and to the PNG export while they are set.",
-                ),
+                .sub("After Done", "After closing the dialog"),
         )
 }
 
 fn ametrine() -> GuideOverlay {
     GuideOverlay::new("viewing-ametrine")
-        .edits(material_edits("Ametrine"))
-        .step(StepOverlay::of("Pick Ametrine").line(
-            "The Stone tab's Material list sets the material of the open design at once.",
-            "The Material list in Design Settings sets the material of the open design when you click Apply Material.",
-        ))
         .step(
             StepOverlay::of("Look at both halves in Path-Traced")
                 .line(
-                    "Click Path-Traced in the row of view pills above the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
-                    "Click the Render tab above the picture, choose Path-Traced under QUALITY in Render Settings, and give the picture a moment to settle.",
+                    "Click Path-Traced among the view buttons at the top left of the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
+                    WEB_PATH_TRACED,
                 )
                 .line(
-                    "From Solid, the click gives Solid combined with Path-Traced, which shows the zones too; click Solid to turn the flat layer off. The Solid view and Ray-Traced show a base color only.",
-                    "The Solid tab and Ray-Traced show a base color only.",
+                    "From Solid, the click gives Solid combined with Path-Traced, which shows the zones too; click Solid to turn the flat layer off. Ray-Traced shows the zones too; the Solid view alone shows a flat color.",
+                    "Ray-Traced shows the zones too; the Solid tab alone shows a flat color.",
                 ),
         )
         .step(
             StepOverlay::of("Why the color controls are gray")
                 .line(
                     "A design's Body Color in the Stone tab and the Color control of the Render tab are grayed out with a note. The refractive-index override still applies.",
-                    "A design's Body Color in Design Settings and in Render Settings does not apply to Ametrine, because its color is its two zones. The refractive-index override still applies.",
+                    "A design's Body Color in the Stone tab is grayed out with a note. The refractive-index override still applies.",
                 )
-                .drop_line("To change a zone, open New/Edit Material... in the Stone tab. The Color Pattern section shows both halves as swatches with the note Built-in pattern. Save the material under a new name to change it.")
-                .drop_line("Saving Ametrine under a new name makes a custom material that keeps both zones, and its pattern can then be edited in the Color Pattern window.")
+                .line(
+                    "To change a zone, open New/Edit Material... in the Stone tab. The Color Pattern section shows both halves as swatches with the note Built-in pattern. Save the material under a new name to change it.",
+                    "To change a zone, open [[New/Edit Material...]] in the [[Stone]] tab. The Color Pattern section shows both halves as swatches with the note Built-in pattern. Save the material under a new name to change it.",
+                )
+                .line(
+                    "Saving Ametrine under a new name makes a custom material that keeps both zones, and its pattern can then be edited in the Color Pattern window.",
+                    "Saving Ametrine under a new name makes a custom material that keeps both zones, and its pattern can then be edited in the Color Pattern window.",
+                )
                 .line(
                     "The GPU renders Ametrine as long as the inclusions amount is zero. With inclusions the stone renders on the processor, like every zoned material. Every control is unlocked again.",
                     "Every control is unlocked again.",
+                ),
+        )
+}
+
+/// The browser's Color Variants: the Stone tab's COLOR tiles, the Custom editor under them
+/// with one chip for each direction, the Save as Variant... name row and the variants kept
+/// in this browser. The last step sends the learner to the Material Reference's COLOR
+/// VARIANTS list instead of the desktop's Material Editor.
+fn color_variants() -> GuideOverlay {
+    GuideOverlay::new("materials-color-variants")
+        .step(
+            StepOverlay::of("What a color variant is").line(
+                "A variant you save yourself is listed after the built-in ones, for every design of that material.",
+                "A variant you save yourself is listed after the built-in ones, for every design of that material in this browser.",
+            ),
+        )
+        .step(
+            StepOverlay::of("Look at it in Path-Traced")
+                .line(
+                    "The color of each direction shows where light travels through the stone, so the Path-Traced view is where to look.",
+                    "The color of each direction shows where light travels through the stone, so a path-traced picture is where to look.",
+                )
+                .line(
+                    "Click [[Path-Traced]] among the view buttons at the top left of the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
+                    WEB_PATH_TRACED,
+                )
+                .line(
+                    "The picture shows the stone lit with traced light, and the view buttons show Path-Traced as chosen, with Solid chosen as well or on its own.",
+                    "The picture shows the stone lit with traced light, and Path-Traced is chosen under QUALITY.",
+                )
+                .line(
+                    "The Solid view is flat-shaded and shows neither the color of the material nor its effects. From Solid, the click gives Solid and Path-Traced, which shows them too; click Solid to turn the flat layer off. The traced picture also measures the light in the stone, so the verdict can turn to Problem and a red banner can appear for a stone that loses much light. That is the verdict at work, not an error in this lesson.",
+                    "The Solid tab is flat-shaded and shows no color of the material.",
+                ),
+        )
+        .step(
+            StepOverlay::of("Set the Along color yourself")
+                .line(
+                    "Custom opens an editor with one row for each direction of the stone.",
+                    "Custom opens an editor with one chip for each direction of the stone.",
+                )
+                .line(
+                    "A sapphire has two rows, [[Along the Axis]] and [[Across the Axis]]. Each shows a swatch and the coarse color of that direction. Under the sliders, Face-Up and one swatch for each direction show the solved colors.",
+                    "A sapphire has two direction chips, Along the Axis and Across the Axis, each with a swatch of its color. Under the sliders, the swatches show the solved colors.",
+                )
+                .line(
+                    "Click the [[Along the Axis]] row, move [[Tone]], [[Saturation]] and [[Hue]] to a color you like, and wait for Matching... to end.",
+                    "Click the [[Along the Axis]] chip, move [[Tone]], [[Saturation]] and [[Hue]] to a color you like, and wait for Matching... to end.",
+                ),
+        )
+        .step(
+            StepOverlay::of("Save it as a variant")
+                .line(
+                    "Move a slider a little, so the colors are matched again, and wait for Matching... to end. Save as Variant... stays dimmed until they are.",
+                    "Move a slider a little and let go, so the colors are matched again, and wait for Matching... to end. [[Save as Variant...]] appears once they are.",
+                )
+                .line(
+                    "Click [[Save as Variant...]] and a name row opens with a suggested name. Type a name of your own, for example Sunset Sapphire, and click [[Save]].",
+                    "Click [[Save as Variant...]], type a name in the [[Variant Name]] box, for example Sunset Sapphire, and click [[Save]].",
+                )
+                .line(
+                    "The variant is saved on this computer for the material, and it is one step in the history. The design keeps its own copy of the color.",
+                    "The variant is kept in this browser for the material, and it is one step in the history. The design keeps its own copy of the color.",
+                ),
+        )
+        .step(
+            StepOverlay::of("Find it in Color Variants")
+                .retitle("Find it again")
+                .line(
+                    "The Gem Material Editor lists every color variant of a material, the built-in ones and your own.",
+                    "Your variant stays in the COLOR tiles of every sapphire design in this browser.",
+                )
+                .line(
+                    "Read this step, then click the [[Material Menu]] button (\u{2026}) on the material card in the Stone tab and choose [[New/Edit Material...]]. The [[Gem Material Editor]] opens over the window.",
+                    "Look at the COLOR tiles of the Stone tab: your variant sits after the built-in ones.",
+                )
+                .line(
+                    "Scroll to Color Variants. Its Material list starts on the material of this stone. Your variant sits after the built-in ones and says Saved by you.",
+                    "Open the [[Material Menu]] (the \u{2026} button on the material card) and click [[Material Reference...]] to read the built-in variants of every material under COLOR VARIANTS.",
+                )
+                .drop_line("Built-in variants are read-only, and the estimated ones carry an Estimated tag. [[Duplicate]] makes a copy of any variant that you can rename and delete. Rename and [[Delete]] work on your own, and [[Delete]] asks again first.")
+                .drop_line("Close the [[Gem Material Editor]] with Cancel when you are done.")
+                .line(
+                    "Renaming or deleting a variant never changes a design that already uses it. Every control is unlocked again.",
+                    "A design keeps its own copy of the color it uses. Every control is unlocked again.",
                 ),
         )
 }
@@ -266,7 +332,7 @@ fn solid_picking() -> GuideOverlay {
                 )
                 .line(
                     "Choose Solid, Path-Traced, Ray-Traced or Diagram. Solid can stay selected together with either tracer.",
-                    "Click the Solid tab above the picture, if it is not open. The Render, Solid and Diagram tabs switch the view; Render Settings chooses Path-Traced or Ray-Traced.",
+                    "Click the [[Solid]] tab above the picture, if it is not already shown. The [[Render]], [[Solid]] and [[Diagram]] tabs switch the view; [[Render Settings]] chooses [[Path-Traced]] or [[Ray-Traced]].",
                 ),
         )
         // The web has no Solid-with-tracer overlay (view mode 2), so this step picks in the
@@ -276,7 +342,7 @@ fn solid_picking() -> GuideOverlay {
                 .goal(Goal::ViewMode(3), "The Diagram view")
                 .line(
                     "Keep Solid selected and click Path-Traced above the stone.",
-                    "Click the Diagram tab above the stone.",
+                    "Click the [[Diagram]] tab above the stone.",
                 )
                 .line(
                     "Solid and Path-Traced are both lit, and facet edges are drawn over the traced picture.",
@@ -291,24 +357,27 @@ fn solid_picking() -> GuideOverlay {
             StepOverlay::of("A Ray-Traced picture")
                 .line(
                     "Click Ray-Traced above the stone.",
-                    "Click the Render tab, then choose Ray-Traced under QUALITY in Render Settings.",
+                    "Click the [[Render]] tab, then choose [[Ray-Traced]] under QUALITY in Render Settings.",
                 )
                 .sub(", alone or with Solid still chosen,", ","),
         )
 }
 
 fn drag_handles() -> GuideOverlay {
-    GuideOverlay::new("viewing-drag-handles").step(StepOverlay::of("Select a tier").line(
-        "Click a facet of the ring around the table (Crown Main).",
-        "Click the Solid tab above the picture, if it is not open, then click a facet of the ring around the table (Crown Main).",
-    ))
+    GuideOverlay::new("viewing-drag-handles")
+        .step(StepOverlay::of("Select a tier").line(
+            "Click a facet of the ring around the table (Crown Main).",
+            "Click the [[Solid]] tab above the picture, if it is not open, then click a facet of the ring around the table (Crown Main).",
+        ))
+        .edit(toast_is_message())
 }
 
 fn slice() -> GuideOverlay {
-    GuideOverlay::new("viewing-slice").step(StepOverlay::of("Switch Slice on").line(
-        "Make sure the Solid layer is on in the mode segment above the picture (Solid, or Solid together with a tracer).",
-        "Click the Solid tab above the picture, if it is not already chosen.",
-    ))
+    GuideOverlay::new("viewing-slice")
+        .step(StepOverlay::of("Switch Slice on").line(
+            "Make sure the Solid button is lit among the view buttons at the top left of the picture (Solid alone, or Solid together with a tracer).",
+            "Click the [[Solid]] tab above the picture, if it is not already chosen.",
+        ))
 }
 
 fn diagram() -> GuideOverlay {
@@ -320,9 +389,9 @@ fn diagram() -> GuideOverlay {
             StepOverlay::of("Switch to the Diagram")
                 .line(
                     "Click Diagram above the stone.",
-                    "Click the Diagram tab above the stone.",
+                    "Click the [[Diagram]] tab above the stone.",
                 )
-                .sub(": switching to it puts the Cut slider back to Finished", ""),
+                .sub(": switching to it puts the Cut To slider back to Finished", ""),
         )
         .step(
             StepOverlay::of("Pick a facet")
@@ -336,6 +405,40 @@ fn diagram() -> GuideOverlay {
         )
 }
 
+/// Optical Diagnostics on the browser: the shared Path-Traced step, the Diagnostics pill at the
+/// top right of the Render tab's picture with its panel, and the File menu's Export PNG dialog
+/// with the legend option.
+fn optical_diagnostics() -> GuideOverlay {
+    GuideOverlay::new("viewing-optical-diagnostics")
+        .step(
+            StepOverlay::of("Look at it in Path-Traced")
+                .line(
+                    "Click Path-Traced among the view buttons at the top left of the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
+                    WEB_PATH_TRACED,
+                )
+                .line(
+                    "The picture shows the stone lit with traced light, and the view buttons show Path-Traced as chosen, with Solid chosen as well or on its own.",
+                    "The picture shows the stone lit with traced light, and Path-Traced is chosen under QUALITY.",
+                )
+                .line(
+                    "The Solid view is flat-shaded and shows neither the color of the material nor its effects. From Solid, the click gives Solid and Path-Traced, which shows them too; click Solid to turn the flat layer off. The traced picture also measures the light in the stone, so the verdict can turn to Problem and a red banner can appear for a stone that loses much light. That is the verdict at work, not an error in this lesson.",
+                    "The Solid tab is flat-shaded and shows none of this.",
+                ),
+        )
+        .step(StepOverlay::of("Switch the diagnostics on").line(
+            "Click Diagnostics on the picture's toolbar, then tick Enable Optical Diagnostics and wait for the map.",
+            "Click [[Diagnostics]] at the top right of the Render tab's picture, then tick [[Enable Optical Diagnostics]] and wait for the map.",
+        ))
+        .step(
+            StepOverlay::of("Export with the legend")
+                .line(
+                    "Choose Export > Picture... on the picture's toolbar.",
+                    "Choose [[Export PNG...]] in the File menu, tick [[Include Optical Diagnostics (4 Samples/Pixel)]], then click [[Export]]: the picture downloads with its legend and a text file beside it.",
+                )
+                .drop_line("Tick Include Optical Diagnostics (4 Samples/Pixel) and click Start Export."),
+        )
+}
+
 fn picture_and_lighting() -> GuideOverlay {
     GuideOverlay::new("viewing-live-render")
         .title("Render and Lighting")
@@ -344,12 +447,12 @@ fn picture_and_lighting() -> GuideOverlay {
             StepOverlay::of("Turn the stone and move the light")
                 .drop_line("Click the mouse button at the bottom left to see all the gestures (Gestures); it opens by itself the first time and closes when you first drag in the view.")
                 .line(
-                    "In the traced views, right-drag, or Shift and left-drag, moves the light; a middle-drag pans.",
-                    "Move the light with Light Azimuth and Light Elevation under Settings.",
+                    "In the traced views, right-drag, or drag with the Shift key held and the left button, moves the light; a middle-drag pans.",
+                    "Move the light with [[Light Azimuth]] and [[Light Elevation]] under [[Settings]].",
                 )
                 .line(
                     "Front, Top and Turn 90\u{b0} snap the camera to the standard poses; Reset Camera next to them puts the camera and the light back. Below about 1040 px of picture width these tools fold into a View menu.",
-                    "Front and Top snap the camera to the standard poses; the reset button next to them puts the camera and the light back.",
+                    "[[Front]], [[Top]] and [[Reset]] in the [[Solid]] tab's toolbar snap the camera to the standard poses and back; the Render tab shows the same pose.",
                 )
                 .line(
                     "The picture answers to the mouse in every view mode.",
@@ -369,51 +472,47 @@ fn picture_and_lighting() -> GuideOverlay {
                 )
                 .line(
                     "Open the Lighting tab in the tab row of the side panel (or press Ctrl+Alt+2). The rig card at the top shows the rig the picture is lit by.",
-                    "Open the Lighting list at the top of the window.",
+                    "Open the [[Lighting]] list at the top of the window.",
                 )
                 .line(
-                    "Click Change on the rig card and choose a different rig in the gallery, for example Gem Studio Ring Lights or Daylight sky + direct sun.",
-                    "Choose a different rig, for example Gem Studio Ring Lights or Daylight sky + direct sun.",
+                    "Click Change on the rig card and choose a different rig in the gallery, for example Gem Studio Ring Lights, or the daylight rig.",
+                    "Choose a different rig, for example Gem Studio Ring Lights, or the daylight rig.",
+                )
+                .line(
+                    "A toast names the rig, and the picture starts again under the new light.",
+                    "The Lighting list reads the rig you chose, and the picture starts again under the new light.",
                 )
                 .sub("The gallery lists LIT MODELS, STUDIO and ANALYSIS rigs. ", ""),
         )
         .step(
             StepOverlay::of("The Lighting tab")
                 .retitle("Render Settings")
-                .allow_remove(&[Group::Advanced])
                 .line(
                     "Everything else about the light is in the Lighting tab, beside the picture.",
-                    "Everything else about the light is in Render Settings, opened by the Settings button.",
+                    "Everything else about the light is in Render Settings, opened with [[Settings]] above the picture.",
                 )
                 .line(
                     "The Lighting button in the tab row of the side panel (or Ctrl+Alt+2) opens the tab; the step has opened it for you.",
-                    "Click Settings above the picture to open the panel.",
+                    "Click [[Settings]] above the picture to open the panel.",
                 )
                 .line(
-                    "From the top it holds the rig card (with Change, which opens the gallery of rigs), MAIN LIGHT (the dome, the azimuth and elevation fields, Exposure), SURROUNDINGS (the backdrop As Lit, Black, Gray, White, Stone Shadow, Tray Reflection, STONE POSE and the HDR map), the Viewer card (Surface Glare and Head Shadow) and SAVED LIGHTINGS.",
+                    "From the top it holds the rig card (with Change, which opens the gallery of rigs), MAIN LIGHT (the dome, the azimuth and elevation fields, Exposure), SURROUNDINGS (the backdrop As Lit, Black, Gray, White, Stone Shadow, Tray Reflection, STONE POSE, the HDR map), the Viewer card (Surface Glare and Head Shadow) and the list of saved lightings.",
                     "It holds the lighting rig, the light direction, the exposure, the HDR map and backdrop, the surface glare and the head shadow, and the render quality.",
                 )
-                .drop_line("The Viewer card and the Tilt, Turn and Spin rows of STONE POSE are Advanced controls; the step shows them for you.")
+                .line(
+                    "The Viewer card and the Tilt, Turn and Spin rows of STONE POSE are Advanced controls; the step shows them for you.",
+                    "The surface glare and head shadow rows are Advanced controls; the step shows them for you.",
+                )
                 .drop_line("The Stone button (Ctrl+Alt+1) opens the Stone tab, the Render button (Ctrl+Alt+3) the Render tab, and Tiers brings back the tier editor.")
-                .drop_line("A saved lighting stores the whole look at once: the rig, the main light direction, the exposure, the glare, the backdrop, Stone Shadow, the head shadow and the HDR map. The camera pose is stored only when you switch on Include the camera pose."),
+                .line(
+                    "Advanced shows Surface Glare and Head Shadow on the Viewer card and Tilt, Turn and Spin under STONE POSE. A saved lighting stores the rig, main light direction, exposure, glare, backdrop, Stone Shadow, head shadow and HDR map. The camera pose is stored only when you switch on Include the camera pose.",
+                    "Advanced shows Surface Glare and Head Shadow in Render Settings. These controls change how the stone looks under the chosen light.",
+                ),
         )
         .step(
             StepOverlay::of("The stone's material")
-                .allow_remove(&[Group::Advanced])
-                .line(
-                    "The material belongs to the design and is changed in the Stone tab of the side panel.",
-                    "The material belongs to the design and is changed in Design Settings.",
-                )
-                .line(
-                    "Open the Stone tab (the Stone button of the tab row, or Ctrl+Alt+1). Its Material drop-down changes the design's own material, and you can undo it.",
-                    "Open Design Settings. Its Material list changes the design's own material, and you can undo it.",
-                )
-                .drop_line("Preview As... (an Advanced control; the step shows it for you) shows the same stone in another material without changing the design. While it is on, an amber Previewing badge says so under the mode segment and in the export dialogs, and Back to Design ends it.")
-                .line(
-                    "The Material Menu (the \u{2026} button on the material card) holds RI Override and New/Edit Material..., which opens the Material Editor (see the custom materials tutorial).",
-                    "Custom material, in the same panel, defines a material of your own (see the custom materials tutorial).",
-                )
-                .drop_line("A preview never starts by itself, so the picture, an export and the tilt video always use the design's material unless you can see the Previewing badge."),
+                .drop_line("Preview As... (an Advanced control; the step shows it for you) shows the same stone in another material without changing the design. While it is on, an amber Previewing badge says so under the view buttons and in the export dialogs, and Back to Design ends it.")
+                .drop_line("A preview never starts by itself, so the picture, an export and the tilt video always use the design's material unless you can see the Previewing badge. The Advanced interface shows Preview As...; Simple hides it."),
         )
         .step(
             StepOverlay::of("Back to the Tiers tab")
@@ -425,7 +524,7 @@ fn picture_and_lighting() -> GuideOverlay {
                 )
                 .line(
                     "Click Tiers in the tab row of the side panel.",
-                    "Click Solid, the tab next to Render.",
+                    "Click [[Solid]], the tab next to Render.",
                 ),
         )
 }
@@ -435,17 +534,18 @@ pub(super) fn open_render_step() -> StepOverlay {
     StepOverlay::of("Look at the traced picture")
         .retitle("Open the Render tab")
         .highlight("live_render_tab")
+        .goal_with_perform(render_tab_goal(), "The Render view", Perform::ViewMode(1))
         .line("The Path-Traced view", "The Render view")
         .line(
             "The picture shows the physically based stone when you ask for a traced view: the light, the material and the dispersion as they really behave.",
             "The Render tab is the physically based picture of the stone: the light, the material and the dispersion as they really behave.",
         )
         .line(
-            "Click Path-Traced in the mode segment at the top left of the picture (it reads Path in a narrow window).",
-            "Click Render, the first tab above the picture (or press Alt+1).",
+            "Click Path-Traced among the view buttons at the top left of the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
+            "Click [[Render]], the first tab above the picture (or press Alt+1).",
         )
         .line(
-            "The picture shows the stone lit with traced light and settles after a moment; the status pill at the bottom right shows the progress. The mode segment shows Path-Traced as chosen, with Solid chosen as well or on its own.",
+            "The picture shows the stone lit with traced light and settles after a moment; the status pill at the bottom right shows the progress. The view buttons show Path-Traced as chosen, with Solid chosen as well or on its own.",
             "The Render view opens and the stone is traced with light. The Settings button holds the lighting and quality controls.",
         )
         .line(
@@ -454,264 +554,108 @@ pub(super) fn open_render_step() -> StepOverlay {
         )
 }
 
-fn output_save() -> GuideOverlay {
-    GuideOverlay::new("output-save")
-        .step(StepOverlay::of("Make a change").line(
-            "The row reads 35.0, the window title starts with an asterisk and the status strip shows an amber UNSAVED badge.",
-            "The row reads 35.0 and an amber UNSAVED chip shows in the dock.",
-        ))
+/// The Design Lighting lesson on the browser: the Lighting list at the top of the window picks
+/// the rig, the Settings pill above the Render tab's picture opens Render Settings, where the
+/// lighting is saved for the design or forgotten again, and each toast reads as a message. The
+/// browser has no view-only library preview.
+fn design_lighting() -> GuideOverlay {
+    GuideOverlay::new("viewing-design-lighting")
         .step(
-            StepOverlay::of("Save the design")
+            StepOverlay::of("Choose the lighting")
+                .highlight("lighting_combo")
                 .line(
-                    "Choose File > Save in the command bar (or press Ctrl+S).",
-                    "Choose File > Save Design (.psdd) in the menu bar (or press Ctrl+S).",
+                    "Open the [[Lighting]] tab in the tab row of the side panel (or press Ctrl+Alt+2).",
+                    "Open the [[Lighting]] list at the top of the window and choose a rig you like.",
+                )
+                .drop_line(
+                    "Click [[Change]] on the rig card and choose a rig that you want this design to keep.",
                 )
                 .line(
-                    "The first time, a Save As dialog offers a name; choose a folder and click Save.",
-                    "Your browser downloads the file, usually into your Downloads folder.",
+                    "A toast names the rig.",
+                    "The Lighting list reads the rig you chose.",
                 )
                 .line(
-                    "A toast names the file, and the UNSAVED badge and the asterisk go away.",
-                    "A message says Downloaded, followed by the file name, and the UNSAVED chip goes away.",
+                    "The main light, exposure, surface glare, head shadow, the backdrop, Stone Shadow and an HDR map belong to the lighting too; the Lighting tab changes them.",
+                    "The main light, exposure, surface glare, head shadow, the backdrop, Stone Shadow and an HDR map belong to the lighting too; Render Settings changes them.",
+                ),
+        )
+        .step(
+            StepOverlay::of("Save it for this design")
+                .highlight("lighting_tab")
+                .line(
+                    "Saving is one button in the Lighting tab, beside the picture.",
+                    "Saving is one button in Render Settings, opened with [[Settings]] above the picture.",
+                )
+                .line(
+                    "Keep the Lighting tab open (Ctrl+Alt+2 brings it back).",
+                    "Click [[Settings]] above the Render tab's picture to open [[Render Settings]].",
+                )
+                .line(
+                    "Scroll to SAVED LIGHTINGS and look for the group called Lighting This Design Opens With under the chips.",
+                    "Under LIGHTING, find the group called Lighting This Design Opens With.",
+                )
+                .line(
+                    "A toast says Saved. This design will open with this lighting.",
+                    "A message says Saved. This design will open with this lighting.",
                 )
                 .sub(
-                    " Save also adds or updates the design's entry in your library.",
-                    "",
+                    "kept in your library on this computer",
+                    "kept in the library of this browser",
                 ),
         )
         .step(
-            StepOverlay::of("Save again, and Save As")
-                .retitle("Save again")
+            StepOverlay::of("Forget it again")
+                .highlight("lighting_tab")
+                .line("Keep the Lighting tab open.", "Keep Render Settings open.")
                 .line(
-                    "After the first Save, the file belongs to the design.",
-                    "Every Save writes the whole design again.",
+                    "Under Lighting This Design Opens With, click [[Forget for This Design]] (it appears once lighting is saved). The design's own saved lighting wears a star among the saved chips.",
+                    "Under Lighting This Design Opens With, click [[Forget for This Design]] (it appears once lighting is saved).",
                 )
                 .line(
-                    "Save now writes straight to the same file, and keeps the previous version beside it as a .bak, one generation back.",
-                    "Each Save downloads a new .psdd file; your browser may number it, for example design (1).psdd.",
-                )
-                .line(
-                    "Save As (File menu, or Ctrl+Shift+S) always asks for a file, and the design belongs to the new file from then on.",
-                    "Save .asc (File menu, or Ctrl+Shift+S) writes only the cutting instructions, as an .asc file.",
+                    "A toast says This design now uses your normal lighting.",
+                    "A message says This design now uses your normal lighting.",
                 ),
         )
         .step(
-            StepOverlay::of("If the program closes first")
-                .retitle("If the page closes first")
-                .line(
-                    "While there are unsaved changes the program writes an autosave every two minutes, to its own folder, never over your design.",
-                    "While there are unsaved changes the page keeps an autosave in this browser, never over a file of yours.",
-                )
-                .drop_line("After an unclean exit, the next start asks Recover Unsaved Work? with Recover, Not Now and Delete.")
-                .drop_line("A recovered design is never written back by Save: the first Save asks for a file name."),
+            StepOverlay::of("Where a design's lighting applies").drop_line(
+                "A library design shown view-only is previewed under your normal lighting, not its saved one.",
+            ),
         )
 }
 
-fn output_open() -> GuideOverlay {
-    GuideOverlay::new("output-open")
+/// The Color Pattern lesson on the browser: its pattern is kept in this browser, its windows
+/// open from the Stone tab's Material Menu, the tracer is the Render tab's QUALITY pill, and its
+/// toasts read as messages.
+fn color_pattern() -> GuideOverlay {
+    GuideOverlay::new("viewing-color-pattern")
+        .edit(toast_is_message())
         .step(
-            StepOverlay::of("Save the design first")
+            StepOverlay::of("What a Color Pattern is").line(
+                "A pattern is kept with its material in your library on this computer, so every design that uses the material shows it.",
+                "A pattern is kept with its material in this browser, so every design that uses the material shows it.",
+            ),
+        )
+        .step(
+            StepOverlay::of("Make a material with a color").sub(
+                "A pattern starts from the material's own color, and only a color made with Pick... gives it one. A swatch alone does not: the Color Pattern section then says Pick a color for this material first.",
+                "A pattern starts from the material's own color, and only a color made with Pick... gives it one. A swatch alone does not: the Color Pattern section then says Pick a color for this material first. If the name is taken, click Overwrite.",
+            ),
+        )
+        .step(
+            StepOverlay::of("Look at it in Path-Traced")
                 .line(
-                    "Choose File > Save in the command bar.",
-                    "Choose File > Save Design (.psdd) in the menu bar.",
+                    CLICK_PATH_TRACED,
+                    WEB_PATH_TRACED,
                 )
                 .line(
-                    "Choose a folder, keep the name offered and click Save.",
-                    "Your browser downloads the file; note where it goes.",
-                )
-                .line(
-                    "A toast names the file you saved.",
-                    "A message says Downloaded, followed by the file name.",
+                    "From Solid, the click gives Solid combined with Path-Traced, which shows the zones too; click Solid to turn the flat layer off. Ray-Traced shows the zones too.",
+                    "Ray-Traced shows the zones too; the Solid tab alone shows a flat color.",
                 ),
         )
         .step(
-            StepOverlay::of("Open it")
-                .line(
-                    "Choose File > Open in the command bar (or press Ctrl+O).",
-                    "Choose File > Open... in the menu bar (or press Ctrl+O).",
-                )
-                .line(
-                    "The window title names the file, and the design is as you saved it.",
-                    "The design is as you saved it.",
-                ),
+            StepOverlay::of("Change or remove the pattern").line(
+                "A stone of a species known for its zoning, such as a sapphire or a tourmaline, also offers Typical Zoning in one step: open the [[Color]] pill above the picture (or look in the Stone tab, below the Color Pattern card) and pick a pattern. It uses the stone's own color, or the material's color variants where it has them.",
+                "A stone of a species known for its zoning, such as a sapphire or a tourmaline, also offers Typical Zoning in one step: in the [[Stone]] tab, below the tier table, pick a pattern under Typical Zoning in the Color Pattern card. It uses the stone's own color, or the material's color variants where it has them.",
+            ),
         )
-        .step(
-            StepOverlay::of("More ways to open")
-                .drop_line("File, Open Recent lists the designs you opened or saved lately.")
-                .sub(
-                    "and Save writes a new .psdd beside it, never over your file",
-                    "and Save Design (.psdd) downloads a new .psdd file",
-                ),
-        )
-}
-
-fn export_asc() -> GuideOverlay {
-    GuideOverlay::new("output-export-asc")
-        .step(
-            StepOverlay::of("The .asc file")
-                .line(
-                    "Export .asc in the command bar's File menu writes the design as you edited it, wherever you choose.",
-                    "Save .asc in the File menu writes the design as you edited it, as an .asc download.",
-                )
-                .line(
-                    "It does not add anything to your library. Save writes the whole .psdd design file instead.",
-                    "Save Design (.psdd) writes the whole design file instead.",
-                )
-                .drop_line("Copy Cutting Schedule, in the same menu, puts the cut order on the clipboard as text instead."),
-        )
-        .step(
-            StepOverlay::of("Export it")
-                .line(
-                    "Choose File > Export .asc in the command bar (or File, Export Edited .asc in the menu at the top of the window).",
-                    "Choose File > Save .asc (or press Ctrl+Shift+S).",
-                )
-                .line(SAVE_DIALOG, "Your browser downloads the .asc file.")
-                .line(
-                    "A toast says Exported edited schedule to the path you chose.",
-                    DOWNLOADED,
-                )
-                .line(
-                    "If the design does not solve to a closed solid you are asked first; Export Anyway stamps a warning into the file's header, and Cancel writes nothing.",
-                    "If the design does not solve to a closed solid the file is still written, with a warning stamped into its header, and the message says so.",
-                ),
-        )
-}
-
-fn export_gcs() -> GuideOverlay {
-    GuideOverlay::new("output-export-gcs")
-        .step(
-            StepOverlay::of("Gem Cut Studio files").sub("as Export .asc", "as Save .asc"),
-        )
-        .step(
-            StepOverlay::of("Export it")
-                .line(
-                    "The export sits in the command bar's File menu and in the File menu at the top of the window.",
-                    "The export sits in the File menu at the top of the window.",
-                )
-                .line(
-                    "Click File in the command bar, then Export as Gem Cut Studio (.gcs)...",
-                    "Choose File > Export .gcs (Experimental).",
-                )
-                .line(SAVE_DIALOG, "Your browser downloads the .gcs file.")
-                .line(
-                    "A toast names the file and reminds you to check it in Gem Cut Studio before cutting from it.",
-                    "A message says Downloaded, followed by the file name. Check the file in Gem Cut Studio before cutting from it.",
-                ),
-        )
-}
-
-fn cutting_sheet() -> GuideOverlay {
-    GuideOverlay::new("output-cutting-sheet")
-        .step(StepOverlay::of("A sheet to print").highlight("schedule_cutting_sheet"))
-        .step(
-            StepOverlay::of("Export it")
-                .highlight("schedule_cutting_sheet")
-                .line(
-                    "The sheet is in the File menu of the command bar.",
-                    "The sheet is in the Schedule tab and in the File menu.",
-                )
-                .line(
-                    "Click File in the command bar, then Export Cutting Sheet (HTML)...",
-                    "Open the Schedule tab in the inspector, then click Cutting Sheet (HTML) (or choose File > Download Cutting Sheet (HTML)).",
-                )
-                .line(SAVE_DIALOG, "Your browser downloads the sheet.")
-                .line(
-                    "A toast says Wrote cutting sheet to the path you chose.",
-                    DOWNLOADED,
-                ),
-        )
-        .step(StepOverlay::of("Open and print").line(
-            "For the standard template alone, as a PDF ready to print, choose Export Cutting Sheet (PDF)... in the same File menu.",
-            "For the standard template alone, as a PDF ready to print, click Cutting Sheet (PDF) in the Schedule tab (or choose File > Download Cutting Sheet (PDF)).",
-        ))
-}
-
-fn diagram_png() -> GuideOverlay {
-    GuideOverlay::new("output-diagram-png")
-        .step(StepOverlay::of("The diagram as a picture").highlight("schedule_diagram"))
-        .step(
-            StepOverlay::of("Export it")
-                .highlight("schedule_diagram")
-                .line(
-                    "The diagram is in the File menu of the command bar.",
-                    "The diagram is in the Schedule tab and in the File menu.",
-                )
-                .line(
-                    "Click File in the command bar, then Export Diagram (PNG)...",
-                    "Open the Schedule tab in the inspector, then click Diagram (PNG) (or choose File > Download Diagram PNG).",
-                )
-                .line(SAVE_DIALOG, "Your browser downloads the picture.")
-                .line(
-                    "A toast says Wrote diagram to the path you chose.",
-                    DOWNLOADED,
-                ),
-        )
-}
-
-fn keyboard() -> GuideOverlay {
-    GuideOverlay::new("app-keyboard-shortcuts")
-        .step(
-            StepOverlay::of("Keys you will use")
-                .line(
-                    "You never need to learn these, because the command palette finds everything. These are the ones people use all day.",
-                    "You never need to learn these, because every action is also in the menus. These are the ones people use all day.",
-                )
-                .line(
-                    "File: Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as.",
-                    "File: Alt+N new, Ctrl+O open, Ctrl+S save the design, Ctrl+Shift+S save the .asc.",
-                )
-                .line(
-                    "Places: Ctrl+1, Ctrl+2 and Ctrl+3 switch the three top tabs, and Ctrl+E folds and unfolds the side panel of the Design place.",
-                    "Tabs: Alt+1, Alt+2 and Alt+3 switch to the Render, Solid and Diagram tabs.",
-                )
-                .line(
-                    "Picture: 1, 2, 3, 4 and 5 switch the view mode, and S toggles Slice.",
-                    "Solid tab: S toggles Slice, and Enter keeps and F flips a provisional slice.",
-                )
-                .drop_line("Search: Ctrl+F searches the library, and Ctrl+Shift+F filters the tier list.")
-                .line(
-                    "Everywhere: Ctrl+K opens the palette, Ctrl+, Preferences, F1 help for the screen, Esc backs out, and ? shows every shortcut.",
-                    "Everywhere: Esc backs out, and ? shows every shortcut.",
-                ),
-        )
-        .step(
-            StepOverlay::of("Switch the view with a key")
-                .line(
-                    "The number keys choose the picture's view mode.",
-                    "Alt and a number key choose the view tab.",
-                )
-                .line("Press 4 for the Diagram view.", "Press Alt+3 for the Diagram view."),
-        )
-        .step(
-            StepOverlay::of("And back")
-                .line(
-                    "The keys 1 to 5 select Solid, Path-Traced, Solid with Path-Traced, Diagram and Ray-Traced.",
-                    "Alt+1, Alt+2 and Alt+3 select Render, Solid and Diagram.",
-                )
-                .line("Press 1 for the Solid view.", "Press Alt+2 for the Solid view."),
-        )
-        .step(
-            StepOverlay::of("Fold the side panel")
-                .retitle("Open the Render tab")
-                .highlight("live_render_tab")
-                .goal(Goal::ViewMode(1), "The Render view")
-                .line(
-                    "Ctrl+E folds the side panel of the Design place away to its rail, so the picture takes the room, and unfolds it again.",
-                    "Alt+1 opens the Render tab and Alt+2 returns to the Solid tab.",
-                )
-                .line("Press Ctrl+E.", "Press Alt+1.")
-                .line(
-                    "Press Ctrl+E again to bring the panel back.",
-                    "Press Alt+2 to come back to the Solid tab.",
-                )
-                .line(
-                    "The panel folds to a narrow rail, and the second press shows it again.",
-                    "The Render view opens, and the second press brings back the Solid tab.",
-                )
-                .drop_line("From Cutting Instructions or Files & Downloads, Ctrl+E goes to the Design place first."),
-        )
-        .step(StepOverlay::of("Done").line(
-            "The palette's rows show the key of each command, so it teaches you the shortcuts as you use it.",
-            "The menus show the key of each command, so they teach you the shortcuts as you use them.",
-        ))
 }

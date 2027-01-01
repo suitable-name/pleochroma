@@ -46,7 +46,8 @@ fn rename(session: &mut EditorSession, tier: usize, name: &str) -> EditOutcome {
     }
     let mut renamed = current.clone();
     name.clone_into(&mut renamed.name);
-    let (_, edit) = tier_save_edit(&session.design, index, renamed, None);
+    let (_, edit) = tier_save_edit(&session.design, index, renamed, None)
+        .map_err(|error| failed(error.to_string()))?;
     apply_edit(session, edit).map_err(failed)?;
     Ok(Edited::applied())
 }
@@ -148,7 +149,7 @@ pub fn rotate_indices(state: &mut AppState, tier: usize, teeth: i64, now: Durati
         let outcome = match state.session.rotate_tier_indices(tier, teeth, now) {
             Ok(Some(_)) => Ok(Edited::applied()),
             Ok(None) => Ok(Edited::default()),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, DirtyScope::one(tier))
     })

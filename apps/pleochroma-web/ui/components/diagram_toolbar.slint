@@ -2,6 +2,7 @@ import { Theme } from "theme.slint";
 import { SolidModel } from "solid_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
 import { SolidPill } from "solid_pill.slint";
+import { CrystalAxisModel } from "crystal_axis_model.slint";
 
 // The Crown / Pavilion / Profile enlarge pills (click the enlarged one again for all
 // three panels).
@@ -48,9 +49,10 @@ component PanelPills inherits HorizontalLayout {
     }
 }
 
-// The Diagram tab's overlay toolbar: Reset View (zoom and pan), the Crown / Pavilion /
-// Profile enlarge pills and the status line. The four pills need about 370px, so a view
-// narrower than 400px wraps the enlarge pills under Reset View.
+// The Diagram tab's overlay toolbar: Reset View (zoom and pan), the Crystal Axis pill (an
+// anisotropic material only), the Crown / Pavilion / Profile enlarge pills and the status line.
+// The five pills need about 480px, so a view narrower than 480px wraps the enlarge pills under
+// Reset View and Crystal Axis.
 export component DiagramToolbar inherits VerticalLayout {
     x: 0px;
     y: 0px;
@@ -66,11 +68,9 @@ export component DiagramToolbar inherits VerticalLayout {
     // The pill rows' height, for the timing readout that goes under them.
     out property <length> top-height: root.wide ? 28px : 62px;
 
-    property <bool> wide: root.width >= 400px;
+    property <bool> wide: root.width >= 480px;
 
-    property <string> status-text: SolidModel.stale
-        ? (SolidModel.has-diagram ? "Preview one edit behind -- updating." : "Not solved -- click Solve to refresh.")
-        : SolidModel.status;
+    property <string> status-text: SolidModel.status;
 
     VerticalLayout {
         spacing: 6px;
@@ -84,6 +84,19 @@ export component DiagramToolbar inherits VerticalLayout {
                     root.zoom = 1.0;
                     root.pan-x = 0px;
                     root.pan-y = 0px;
+                }
+            }
+            // Crystal Axis: the stone's crystal axis over the diagram, with a handle to turn
+            // it. Not offered for an isotropic material.
+            SolidPill {
+                text: "Crystal Axis";
+                hint: "Show the stone's crystal axis over it, with a handle to turn it. A biaxial stone also shows its Second Axis. It switches on by itself the first time you set the axis.";
+                visible: CrystalAxisModel.available;
+                active: CrystalAxisModel.show-axis;
+                highlighted: GuideModel.highlight-target == "crystal_axis_toggle";
+                clicked => {
+                    CrystalAxisModel.show-axis = !CrystalAxisModel.show-axis;
+                    CrystalAxisModel.show-axis-toggled(CrystalAxisModel.show-axis);
                 }
             }
             if root.wide: PanelPills {}

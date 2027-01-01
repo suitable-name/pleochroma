@@ -28,7 +28,10 @@
 //! [`dependents`] names the tiers that follow a drag; [`text`] holds the hint and toast
 //! wording; [`slice`] turns a dragged screen line into a snapped cutting plane and the
 //! provisional tier it becomes; [`meet_pick`] places the corner rings of pick mode (the
-//! corner a tier is cut to) and holds its wording.
+//! corner a tier is cut to) and holds its wording; [`pick_mode`] is pick mode's state machine
+//! (exits, the parked Cut slider, the lit ring, the accept rules), shared by the desktop and
+//! the browser; [`crystal_axis`] draws the Crystal Axis overlay over a view's picture and the
+//! Diagram's profile panel and holds its handle hit test and drag.
 //!
 //! # What both apps share around them
 //!
@@ -37,7 +40,11 @@
 //! - [`gesture`]: one drag as pure decisions -- what a press captured, which edit each
 //!   throttled pointer value asks for, the live feedback and the closing toast.
 //! - [`provisional`]: the Slice tool's provisional tier, edited in place until Keep or
-//!   Discard.
+//!   Discard; while it is at exact tangency its handles anchor on the contact of its
+//!   plane with the stone (`contact`).
+//! - [`selection_hint`]: the hint a newly selected facet gets -- what the three handles do
+//!   with Larger Handles on, or why a tier whose angle follows a relation has no angle
+//!   handle: whether it is due and its wording.
 //! - [`diagram2d`]: the same three handles on the 2D Diagram view's orthographic panels
 //!   -- which panel offers which handle, where the tips go, and the index handle's turn
 //!   about the panel centre. Its [`PanelHandles`] carries the ordinary [`HandleLayout`], so
@@ -46,6 +53,8 @@
 //! The pointer <-> pick-frame mapping for a view that letterboxes its raster lives in
 //! `pleochroma_solid::preview::view::ContainFit`.
 
+mod contact;
+pub mod crystal_axis;
 pub mod dependents;
 pub mod diagram2d;
 pub mod drag;
@@ -53,32 +62,57 @@ pub mod frame;
 pub mod gesture;
 pub mod handles;
 pub mod meet_pick;
+pub mod pick_mode;
 pub mod projection;
 pub mod provisional;
+pub mod selection_hint;
 pub mod slice;
 pub mod target;
 pub mod text;
 
 #[cfg(test)]
+mod crystal_axis_tests;
+#[cfg(test)]
+mod diagram2d_index_tests;
+#[cfg(test)]
 mod diagram2d_tests;
+#[cfg(test)]
+mod draggable_tests;
 #[cfg(test)]
 mod frame_tests;
 #[cfg(test)]
 mod gesture_tests;
 #[cfg(test)]
+mod handle_tests;
+#[cfg(test)]
 mod meet_pick_tests;
+#[cfg(test)]
+mod pick_mode_tests;
+#[cfg(test)]
+mod slice_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 
-pub use dependents::{moved_tiers, tiers_meeting};
+pub use dependents::{moved_tiers, tiers_meeting, tiers_naming};
 pub use diagram2d::{
-    HandleAvailability, IndexRotation, PanelHandles, candidate_facets, facet_frame, panel_handles,
-    place_handles, zoomed_hit_radius,
+    IndexRotation, PanelHandles, candidate_facets, facet_frame, panel_handles, place_handles,
+    zoomed_hit_radius,
 };
-pub use drag::{DragStart, DragValue, SnapMode, drag_coalesce_key, drag_value, snap_to_step};
+pub use drag::{
+    DragStart, DragValue, POINTER_DEAD_ZONE_PX, SnapMode, TOUCH_DEAD_ZONE_PX, drag_coalesce_key,
+    drag_value, snap_to_step,
+};
 pub use frame::FacetFrame;
-pub use gesture::{ActiveDrag, AppliedEdit, DragProgress, GestureInputs, Step, drain_value};
-pub use handles::{HANDLE_HIT_RADIUS_PX, HandleKind, HandleLayout, handle_layout, hit_test};
+pub use gesture::{
+    ActiveDrag, AppliedEdit, DesignChange, DragHost, DragProgress, GestureAnchor, GestureEnd,
+    GestureInputs, GestureSamples, GestureUndo, Step, cancel_gesture_edit, drain_value, value_fits,
+};
+pub use handles::{
+    HANDLE_HIT_RADIUS_PX, HandleAvailability, HandleKind, HandleLayout, handle_hit_radius,
+    handle_layout, hit_test,
+};
 pub use meet_pick::{
     CORNER_MATCH_FRACTION, PickRing, PickRingKind, RING_HIT_RADIUS_PX, VISIBLE_RADIUS_PX, hit_ring,
     pick_rings, step_ring,
@@ -86,7 +120,7 @@ pub use meet_pick::{
 pub use projection::{ScreenPoint, ScreenSize, project, unproject};
 pub use provisional::{DiscardReason, ProvisionalSlice, SliceLine, Snapshot};
 pub use slice::{
-    SliceSide, SnappedFacet, named_like_its_code, slice_normal, slice_tier, snap_to_gear,
-    tangency_mast,
+    SliceSide, SnappedFacet, flipped_mast, name_like_its_code, slice_indices, slice_normal,
+    slice_tier, snap_to_gear, tangency_mast,
 };
-pub use target::{HandleTarget, target_for};
+pub use target::{DrawnFrame, HandleTarget, handle_map, target_for};

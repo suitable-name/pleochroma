@@ -1,4 +1,158 @@
 use super::*;
+use pleochroma::optics::materials::AbsorptionUnit;
+
+#[test]
+fn the_field_points_to_the_list_and_holds_none() {
+    let doc = pleochroma_rules::doc_block(
+        include_str!("../app_settings.rs"),
+        "pub solid_view_mode: u8",
+    )
+    .expect("the doc comment of the field");
+    assert!(doc.contains("DEFAULT_SOLID_VIEW_MODE"), "{doc}");
+    assert!(doc.contains("always opens the picture in Solid"), "{doc}");
+    assert!(!doc.contains("Both"), "{doc}");
+    assert!(!doc.contains("Diagram"), "{doc}");
+}
+
+/// The names of settings that were removed. Old files still hold their values, so no setting
+/// may take one of these names again.
+const REMOVED_KEYS: [&str; 6] = [
+    "remote_render_samples",
+    "live_view_mode",
+    "parameters_dock_open",
+    "parameters_dock_tab",
+    "editor_remap_collapsed",
+    "editor_settings_collapsed",
+];
+
+/// The names a source declares: every `pub <name>:` field and every `rename = "<name>"`.
+fn declared_names(source: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in source.lines() {
+        let field = line
+            .trim_start()
+            .strip_prefix("pub ")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(name, _)| name)
+            .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        names.extend(field.map(str::to_owned));
+        for renamed in line.split("rename = \"").skip(1) {
+            names.extend(renamed.split_once('"').map(|(name, _)| name.to_owned()));
+        }
+    }
+    names
+}
+
+#[test]
+fn no_setting_uses_the_name_of_a_removed_one() {
+    let table = toml::Table::try_from(AppSettings::default()).expect("settings must serialize");
+    let mut used: BTreeSet<String> = table.keys().cloned().collect();
+    used.extend(declared_names(include_str!("../app_settings.rs")));
+    used.extend(declared_names(include_str!("../switches.rs")));
+    for removed in REMOVED_KEYS {
+        assert!(!used.contains(removed), "`{removed}` was removed");
+    }
+    assert!(used.contains("exposure"), "{used:?}");
+    assert!(used.contains("stone_shadow"), "{used:?}");
+
+    let sample = "    pub live_view_mode: u8,\n    #[serde(rename = \"remote_render_samples\")]\n";
+    let found = declared_names(sample);
+    assert!(found.contains("live_view_mode"), "{found:?}");
+    assert!(found.contains("remote_render_samples"), "{found:?}");
+}
+
+/// The layout keys of the settings document are the layout keys of a stored file, and the
+/// document gives the default sizes and names the place as the window does.
+#[test]
+fn every_layout_key_in_the_document_is_a_setting() {
+    let document = include_str!("../../../../docs/settings.md");
+    let rows: Vec<Vec<&str>> = document
+        .lines()
+        .filter(|line| line.starts_with("| `editor_"))
+        .map(|line| line.split('|').map(str::trim).collect())
+        .collect();
+    let documented: BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|cells| cells[1].split('`'))
+        .filter(|name| name.starts_with("editor_"))
+        .collect();
+
+    let defaults = AppSettings::default();
+    let table = toml::Table::try_from(&defaults).expect("settings must serialize");
+    let stored: BTreeSet<&str> = table
+        .keys()
+        .map(String::as_str)
+        .filter(|name| name.starts_with("editor_"))
+        .collect();
+    assert_eq!(documented, stored);
+    let expected = BTreeSet::from([
+        "editor_auto_solve_budget_ms",
+        "editor_dock_width",
+        "editor_inspector_collapsed",
+        "editor_inspector_height",
+        "editor_layout_touched",
+        "editor_tier_table_collapsed",
+    ]);
+    assert_eq!(stored, expected);
+
+    let row_of = |key: &str| {
+        let quoted = format!("`{key}`");
+        rows.iter()
+            .find(|cells| cells[1].contains(&quoted))
+            .expect("a row for the key")
+    };
+    let sizes = format!(
+        "`{:?}`, `{:?}`",
+        defaults.editor_dock_width, defaults.editor_inspector_height
+    );
+    assert_eq!(sizes, "`640.0`, `340.0`");
+    assert_eq!(row_of("editor_dock_width")[3], sizes);
+    assert_eq!(row_of("editor_inspector_height")[3], sizes);
+    for cells in &rows {
+        assert!(!cells[2].contains("Edit tab"), "{cells:?}");
+    }
+    let folds = row_of("editor_inspector_collapsed")[2];
+    assert!(
+        folds.contains("which sections of the Tiers tab are folded"),
+        "{folds}"
+    );
+}
+
+#[test]
+fn the_settings_comment_names_functions_that_ship() {
+    let doc = pleochroma_rules::doc_block(
+        include_str!("../app_settings.rs"),
+        "pub struct AppSettings {",
+    )
+    .expect("the doc comment of the struct");
+    assert!(doc.contains("store::load_for_session"), "{doc}");
+    assert!(doc.contains("stays in the file when it is saved"), "{doc}");
+    assert!(!doc.contains("load_with_outcome"), "{doc}");
+    let false_claim = concat!("is dropped on the ", "next save");
+    assert!(!doc.contains(false_claim), "{doc}");
+}
+
+#[test]
+fn the_values_of_an_existing_install_are_those_of_an_empty_table() {
+    let parsed = toml::from_str::<crate::settings::model::SettingsFile>("[settings]\n")
+        .expect("parse");
+    let mut made = AppSettings::of_existing_install();
+    assert_eq!(made.legacy_stone_defaults(), None);
+    assert_eq!(parsed.settings.legacy_stone_defaults(), None);
+
+    let mut fresh = AppSettings::default();
+    assert_ne!(fresh.ui_mode, made.ui_mode);
+    assert_ne!(
+        fresh.ui_flags.first_run_tour_done,
+        made.ui_flags.first_run_tour_done
+    );
+    fresh.ui_mode = made.ui_mode;
+    fresh.ui_flags.first_run_tour_done = made.ui_flags.first_run_tour_done;
+    assert_eq!(fresh, made);
+
+    made.stone_flags.migrated_stone_effects = parsed.settings.stone_flags.migrated_stone_effects;
+    assert_eq!(parsed.settings, made);
+}
 
 #[test]
 fn record_recent_native_file_inserts_at_the_front() {
@@ -120,9 +274,9 @@ fn a_settings_file_predating_this_field_loads_with_nothing_suppressed() {
     assert!(restored.suppressed_confirmations.is_empty());
 }
 
-// --- View-only colour: AppSettings::render_body_color_override ---
+// --- View-only color: AppSettings::render_body_color_override ---
 
-/// The yellow body-colour preset's absorption triple: values with a fractional part that
+/// The yellow body-color preset's absorption triple: values with a fractional part that
 /// does not survive a lossy text round trip, so a bit-exact comparison is meaningful.
 const YELLOW: [f32; 3] = [0.2, 0.4, 2.8];
 
@@ -130,7 +284,7 @@ const YELLOW: [f32; 3] = [0.2, 0.4, 2.8];
 fn load_with_color_value(value: &str) -> AppSettings {
     let text = toml::to_string(&AppSettings::default()).expect("settings must serialize");
     toml::from_str(&format!("render_body_color_override = {value}\n{text}"))
-        .expect("a bad colour value must not fail the whole settings file")
+        .expect("a bad color value must not fail the whole settings file")
 }
 
 #[test]

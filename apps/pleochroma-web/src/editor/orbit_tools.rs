@@ -43,22 +43,28 @@ pub fn complete_orbit(ctx: &Ctx, index: i32) {
     let Some(index) = table::editable_tier(ctx, index, "Complete Orbit") else {
         return;
     };
+    // A symmetry order that does not divide the gear puts the added facets between the teeth of
+    // the index wheel; the sentence follows the edit.
     let result = with_app(ctx, |app| {
-        Some(app.design.as_mut()?.session.complete_orbit(index))
+        let session = &mut app.design.as_mut()?.session;
+        let step_warning = session.orbit_step_warning();
+        Some((session.complete_orbit(index), step_warning))
     });
     match result {
         None => {}
-        Some(Ok(false)) => show_message(
+        Some((Ok(None), _)) => show_message(
             ctx,
             MessageKind::Info,
             "Nothing to complete: this tier's orbit is already whole.",
         ),
-        Some(Ok(true)) => finish_edit(ctx, Dirty::one(index)),
-        Some(Err(e)) => {
-            // Some units may have been completed before the failing one.
+        Some((Ok(Some(_)), step_warning)) => {
             finish_edit(ctx, Dirty::one(index));
-            show_message(ctx, MessageKind::Error, &e.to_string());
+            if let Some(sentence) = step_warning {
+                show_message(ctx, MessageKind::Warning, sentence);
+            }
         }
+        // A refused or failed completion leaves the session unchanged.
+        Some((Err(e), _)) => show_message(ctx, MessageKind::Error, &e.to_string()),
     }
 }
 
@@ -82,11 +88,27 @@ pub fn mirror_indices(ctx: &Ctx, index: i32) {
 /// Wires the orbit tools' callbacks.
 pub fn wire(model: &TierTableModel<'_>, ctx: &Ctx) {
     let c = ctx.clone();
-    model.on_complete_orbit(move |index| complete_orbit(&c, index));
+    model.on_complete_orbit(move |index| {
+        if crate::editor::settle_typed(&c) {
+            complete_orbit(&c, index);
+        }
+    });
     let c = ctx.clone();
-    model.on_mirror_indices(move |index| mirror_indices(&c, index));
+    model.on_mirror_indices(move |index| {
+        if crate::editor::settle_typed(&c) {
+            mirror_indices(&c, index);
+        }
+    });
     let c = ctx.clone();
-    model.on_complete_orbit_selected(move || complete_orbit(&c, selected_row(&c)));
+    model.on_complete_orbit_selected(move || {
+        if crate::editor::settle_typed(&c) {
+            complete_orbit(&c, selected_row(&c));
+        }
+    });
     let c = ctx.clone();
-    model.on_mirror_indices_selected(move || mirror_indices(&c, selected_row(&c)));
+    model.on_mirror_indices_selected(move || {
+        if crate::editor::settle_typed(&c) {
+            mirror_indices(&c, selected_row(&c));
+        }
+    });
 }

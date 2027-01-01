@@ -25,18 +25,18 @@
 //! turns several design files into one command each.
 
 mod batch;
+mod calibrate;
+pub mod engine_refusals;
 mod explore;
 mod image_compare;
 mod materials;
 mod parsers;
 mod sapphire;
+mod sky;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_batch;
-#[cfg(test)]
-#[cfg(all(feature = "beam", beam_tests))]
-mod tests_beam;
 #[cfg(test)]
 mod tests_explore;
 #[cfg(test)]
@@ -52,10 +52,13 @@ mod tests_render_accel;
 #[cfg(test)]
 mod tests_sapphire;
 #[cfg(test)]
+mod tests_sky;
+#[cfg(test)]
 mod tests_snap_meets;
 mod types;
 mod values;
 
+use calibrate::parse_calibrate_precision;
 use explore::parse_explore;
 use image_compare::parse_image_compare;
 use materials::parse_materials;
@@ -65,18 +68,18 @@ use parsers::{
 };
 use sapphire::parse_sapphire;
 #[cfg(test)]
+pub use sky::SkyName;
+pub use sky::SkyOptions;
+#[cfg(test)]
 #[cfg(feature = "adaptive-sampling")]
 pub use types::AdaptiveArgs;
-#[cfg(test)]
-#[cfg(feature = "beam")]
-pub use types::BeamArgs;
 pub use types::{
-    Anneal, Batch, CensusArgs, Command, ExploreArgs, ExportArgs, ExportFormat, Exposure,
-    ImageCompareArgs, InfoArgs, JobCommandKind, MarkdownTable, MaterialArg, MaterialColumn,
-    MaterialFilter, MaterialScale, MaterialsArgs, MaterialsFormat, MetricsArgs, Mode, OptimizeArgs,
-    RenderJobArgs, ReportFormat, ReportStyle, RetargetArgs, SapphireArgs, SnapLimit, SnapMeetsArgs,
-    SolveArgs, SweepArgs, Topic, ValidateArgs, budget_word, family_word, lighting_name,
-    preset_name,
+    Anneal, Batch, CalibratePrecisionArgs, CensusArgs, Command, ExploreArgs, ExportArgs,
+    ExportFormat, Exposure, ImageCompareArgs, InfoArgs, JobCommandKind, MarkdownTable, MaterialArg,
+    MaterialColumn, MaterialFilter, MaterialScale, MaterialsArgs, MaterialsFormat, MetricsArgs,
+    Mode, OptimizeArgs, RenderJobArgs, ReportFormat, ReportStyle, RetargetArgs, SapphireArgs,
+    SnapLimit, SnapMeetsArgs, SolveArgs, SweepArgs, Topic, ValidateArgs, budget_word, family_word,
+    lighting_name, preset_name,
 };
 #[cfg(test)]
 pub use types::{CensusBuiltins, CensusOutput, FAMILY_NAMES, PathCacheArgs};
@@ -99,6 +102,7 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
     let rest = &argv[1..];
     match first {
         "-V" | "--version" | "version" => Ok(Command::Version),
+        "--licenses" => Ok(Command::Licenses),
         "help" => Ok(Command::Help(
             rest.first().map_or(Topic::Root, |w| Topic::of(w)),
         )),
@@ -118,6 +122,8 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "tilt-video" => parse_render_job(JobCommandKind::TiltVideo, rest).map(Command::TiltVideo),
         "image-compare" => parse_image_compare(rest),
         "sapphire" => parse_sapphire(rest),
+        // Hidden: no list of commands names it.
+        "calibrate-precision" => parse_calibrate_precision(rest),
         other => Err(format!(
             "unknown command {other:?} (expected info, materials, solve, metrics, validate, \
              optimize, explore, retarget, sweep, snap-meets, export, census, render, \

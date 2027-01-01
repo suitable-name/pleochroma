@@ -1,104 +1,45 @@
 //! The VIEWER listener's accept loop.
 //!
-//! Per-socket tuning, the connection caps (a per-source-address cap and a wider global cap on
-//! connections that have not finished authenticating, then the real `--max-connections` cap), the
-//! transport (mutual TLS or `--insecure-no-tls`), and one thread per connection running the viewer
-//! handler. See `crate::serve`'s "Robustness" section for why the caps are acquired in this order.
+//! Per-socket tuning, the connection caps (the [`PreAuthGate`]: a per-source cap and a wider global
+//! cap on connections that have not finished authenticating, then the real `--max-connections`
+//! cap), the transport (mutual TLS or `--insecure-no-tls`), and one thread per connection running
+//! the viewer handler. See `crate::serve`'s "Robustness" section for why the caps are acquired in
+//! this order.
+//!
+//! The loop is [`crate::blocks::accept_loop::run_accept_loop`] (back-off on failing accepts, one log
+//! line per error kind) and each connection's thread is started through
+//! [`crate::blocks::accept_loop::start_connection_thread`], so a system that refuses a thread
+//! refuses that one connection and the listener goes on.
 
 use super::{
-    ConnectionLimiter, ConnectionSlot,
+    ConnectionLimiter, ConnectionSlot, ConnectionTimeouts,
     connection::{self, report_connection_result},
+    handshake,
     library::LibraryHandle,
-    socket::{apply_handshake_timeout, tune_accepted_socket},
-    tls::{Transport, accept_tls},
+    limiter::{SlotClass, SlotRefusal},
+    pre_auth::{PreAuthGate, PreAuthSlots},
+    socket::{apply_handshake_timeout_within, tune_accepted_socket},
+    tls::{Transport, accept_tls_within},
 };
-use crate::control::{
-    shutdown::{ConnectionSet, ListenerStop},
-    table::ConnectionTable,
+use crate::{
+    blocks::{
+        accept_loop::{
+            AcceptEnv, AcceptTiming, Acceptor, start_connection_thread, track_connection,
+        },
+        thread_start::{SystemThreads, ThreadStarter},
+    },
+    control::{
+        shutdown::{ConnectionSet, ListenerStop},
+        table::{ConnectionTable, TrackedConnection},
+    },
 };
-use pleochroma_net::messages::PeerRole;
+use pleochroma_net::messages::{NetError, PeerRole};
 use std::{
-    collections::{HashMap, hash_map::Entry},
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
-    thread,
+    sync::Arc,
 };
-
-/// Caps how many connections one source IP address may have in flight that have not
-/// finished authenticating (`--max-preauth-per-ip`).
-///
-/// Counts per address only, never pins a thread or a socket itself: the accept loop
-/// asks [`Self::try_admit`] before spawning anything, and the returned [`AddressSlot`]
-/// is dropped the moment the connection authenticates (or ends). Addresses are
-/// canonicalised (an IPv4-mapped IPv6 peer counts as its IPv4 address); a peer whose
-/// address is unknown shares the unspecified address's count.
-#[derive(Debug, Clone)]
-pub struct PreAuthAddresses {
-    held: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    max: usize,
-}
-
-/// RAII handle for one [`PreAuthAddresses`] admission; releases it when dropped.
-#[derive(Debug)]
-pub struct AddressSlot {
-    held: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    address: IpAddr,
-}
-
-impl PreAuthAddresses {
-    /// A counter admitting at most `max` unauthenticated connections per address.
-    #[must_use]
-    pub fn new(max: usize) -> Self {
-        Self {
-            held: Arc::new(Mutex::new(HashMap::new())),
-            max,
-        }
-    }
-
-    /// Admits one more unauthenticated connection from `peer`.
-    ///
-    /// # Errors
-    ///
-    /// `Err(held)` with the number of unauthenticated connections `peer`'s address
-    /// already has when that is the cap; nothing is counted then.
-    pub fn try_admit(&self, peer: Option<SocketAddr>) -> Result<AddressSlot, usize> {
-        let address = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |p| p.ip().to_canonical());
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = held.get(&address).copied().unwrap_or(0);
-        if count >= self.max {
-            return Err(count);
-        }
-        held.insert(address, count + 1);
-        drop(held);
-        Ok(AddressSlot {
-            held: Arc::clone(&self.held),
-            address,
-        })
-    }
-}
-
-impl Drop for AddressSlot {
-    fn drop(&mut self) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Entry::Occupied(mut entry) = held.entry(self.address) {
-            if *entry.get() <= 1 {
-                entry.remove();
-            } else {
-                *entry.get_mut() -= 1;
-            }
-        }
-    }
-}
-
-/// The two counts a connection holds until it has authenticated: its source address's
-/// share of the per-address cap and one slot of the global pre-authentication cap.
-/// Dropping it releases both.
-struct PreAuthSlots {
-    _address: AddressSlot,
-    _handshake: ConnectionSlot,
-}
 
 /// Everything the viewer listener's connection threads share, built once by [`super::start`] and
 /// handed to every thread behind one `Arc`.
@@ -109,12 +50,10 @@ pub struct ViewerListener {
     pub transport: Transport,
     /// The real `--max-connections` cap for authenticated viewer connections.
     pub limiter: ConnectionLimiter,
-    /// The wider cap on bare, not-yet-authenticated connections (see
+    /// The admission of connections that have not authenticated yet: the per-source cap
+    /// (`--max-preauth-per-ip`) and the wider cap on bare connections in flight (see
     /// [`super::limiter::PRE_AUTH_HANDSHAKE_MULTIPLIER`]).
-    pub handshake_limiter: ConnectionLimiter,
-    /// The per-source-address cap on connections that have not finished authenticating
-    /// (`--max-preauth-per-ip`).
-    pub pre_auth_addresses: PreAuthAddresses,
+    pub pre_auth: PreAuthGate,
     /// The library database every connection opens its own read-only handle from, when
     /// it serves its first library request (see [`LibraryHandle`]). Still the anchor of the
     /// asset cache and the job directory when [`Self::library_present`] is false.
@@ -133,6 +72,10 @@ pub struct ViewerListener {
     /// What a remote administration session acts through: the same control API the coordinator
     /// window uses (see [`crate::admin`]).
     pub core: Arc<super::ServeCore>,
+    /// The time bounds every connection of this listener lives under: the pre-protocol
+    /// deadline of the accept path, the idle read bound and the write bounds. Production runs
+    /// on [`ConnectionTimeouts::default`].
+    pub timeouts: ConnectionTimeouts,
     /// The render side of a `worker` build.
     #[cfg(feature = "worker")]
     pub render: RenderSetup,
@@ -142,27 +85,20 @@ pub struct ViewerListener {
 /// coordinator's joined-worker registry.
 #[cfg(feature = "worker")]
 pub struct RenderSetup {
-    /// CPU tracer threads for the own lane.
-    pub threads: usize,
-    /// The process's GPU backend -- [`pleochroma::renderer::gpu_backend::GpuBackend::disabled`]
-    /// unless `--render` without `--only-cpu`.
-    pub gpu: Arc<pleochroma::renderer::gpu_backend::GpuBackend>,
-    /// `--only-gpu`/`--only-cpu`/hybrid.
-    pub compute_mode: crate::cli::ComputeMode,
-    /// `serve --render`.
-    pub own_lane: bool,
     /// The joined-worker registry (`None` with `--no-workers` or `--insecure-no-tls`).
     pub registry: Option<Arc<crate::coordinator::Registry>>,
-    /// Request execution over the own lane and joined workers.
+    /// Request execution over the own lane and joined workers. It also holds the own lane
+    /// (`serve --render`, switchable while the coordinator runs): each connection reads the
+    /// lane's threads, engines and GPU backend from it when it is accepted.
     pub coordinator: Arc<crate::coordinator::Coordinator>,
     /// The HDR asset cache: opened with `--render` or a worker port (the coordinator holds
     /// HDR jobs' maps through it), `None` otherwise (and when it cannot be opened), in which
     /// case HDR scenes are refused.
     pub assets: Option<Arc<crate::assets::AssetCache>>,
-    /// The durable job service: opened with `--render` (jobs render on the own lane),
-    /// `None` otherwise (and when its directory cannot be opened), in which case job requests
-    /// are refused.
-    pub jobs: Option<Arc<crate::jobs::JobService>>,
+    /// The parts the own lane brings up when it is first on: the durable job service (jobs
+    /// render on the own lane; with the lane never on, or its folder not openable, job requests
+    /// are refused), the stream hub, the calibration and the warm-up.
+    pub live: Arc<super::live_render::LiveRender>,
     /// `--payload-encoding`: how frames sent to a viewer are compressed.
     pub payload: pleochroma_net::messages::adaptive::PayloadChoice,
     /// How batched previews are served: the pipeline and the stream hub.
@@ -213,95 +149,129 @@ fn library_for(shared: &ViewerListener, peer: Option<SocketAddr>) -> LibraryHand
 /// Accepts viewer connections on `listener` until `stop` is raised, one thread per
 /// connection.
 ///
-/// The flag is read right after every accept, before the new stream is looked at, so the
-/// wake-up connection of [`ListenerStop::stop`] is dropped unserved and the loop returns,
-/// which drops `listener` and frees the port.
-pub fn run_accept_loop(listener: &TcpListener, shared: &Arc<ViewerListener>, stop: &ListenerStop) {
-    for incoming in listener.incoming() {
-        if stop.is_stopped() {
-            return;
-        }
-        match incoming {
-            Ok(stream) => {
-                let peer = stream.peer_addr().ok();
-                tune_accepted_socket(&stream, peer);
-                apply_handshake_timeout(&stream, peer);
-
-                // Bounds bare, not-yet-authenticated connections regardless of
-                // transport -- checked before spawning a thread at all. The source
-                // address comes first, so one address can never take more than its share
-                // of the global pre-authentication slots.
-                let address_slot = match shared.pre_auth_addresses.try_admit(peer) {
-                    Ok(slot) => slot,
-                    Err(held) => {
-                        tracing::warn!(
-                            "connection {peer:?}: refusing -- this address already has {held} connection(s) \
-                             that have not finished authenticating (--max-preauth-per-ip)"
-                        );
-                        continue;
-                    }
-                };
-                let Ok(handshake_slot) = shared.handshake_limiter.try_acquire() else {
-                    tracing::warn!(
-                        "connection {peer:?}: refusing -- too many not-yet-authenticated connections in \
-                         flight (see --max-connections)"
-                    );
-                    continue;
-                };
-                let pre_auth = PreAuthSlots {
-                    _address: address_slot,
-                    _handshake: handshake_slot,
-                };
-
-                // `Transport::Insecure` (loopback only) has no authentication step to wait
-                // for, so the REAL slot is reserved right here; for `Transport::Tls` it is
-                // acquired inside the spawned thread, only after `accept_tls` succeeds.
-                let pre_acquired_slot = matches!(shared.transport, Transport::Insecure)
-                    .then(|| shared.limiter.try_acquire());
-
-                spawn_connection_handler(stream, peer, pre_auth, pre_acquired_slot, shared);
-            }
-            Err(e) => tracing::warn!("accept error: {e}"),
-        }
-    }
+/// The flag is read between two polls of the listener and right after every accept, before
+/// the new stream is looked at, so the loop returns soon after [`ListenerStop::stop`], which
+/// drops `listener` and frees the port.
+pub fn run_accept_loop(
+    listener: &std::net::TcpListener,
+    shared: &Arc<ViewerListener>,
+    stop: &ListenerStop,
+) {
+    run_accept_loop_with(listener, shared, stop, &SystemThreads);
 }
 
-/// Dispatches one just-accepted `stream` on the listener's transport and spawns its own
-/// thread running the viewer handler.
+/// [`run_accept_loop`] with the thread starter of the connection threads as a parameter.
+fn run_accept_loop_with<A, S>(
+    listener: &A,
+    shared: &Arc<ViewerListener>,
+    stop: &ListenerStop,
+    starter: &S,
+) where
+    A: Acceptor<Conn = TcpStream>,
+    S: ThreadStarter,
+{
+    run_viewer_loop(
+        listener,
+        stop,
+        &AcceptTiming::default(),
+        &AcceptEnv::system(),
+        |stream| admit_connection(stream, shared, starter),
+    );
+}
+
+/// The viewer listener's loop with its timing, environment and serve step as parameters: a test
+/// drives it with a failing accept source, a clock and a sleeper of its own.
+fn run_viewer_loop<A: Acceptor<Conn = TcpStream>>(
+    listener: &A,
+    stop: &ListenerStop,
+    timing: &AcceptTiming,
+    env: &AcceptEnv<'_>,
+    serve: impl FnMut(TcpStream),
+) {
+    crate::blocks::accept_loop::run_accept_loop(
+        "viewer listener",
+        listener,
+        &|| stop.is_stopped(),
+        timing,
+        env,
+        serve,
+    );
+}
+
+/// The label a connection is named by in log lines.
+fn peer_label(peer: Option<SocketAddr>) -> String {
+    peer.map_or_else(|| "unknown peer".to_string(), |p| p.to_string())
+}
+
+/// Tunes one just-accepted `stream`, asks the pre-authentication gate and starts the
+/// connection's thread.
+fn admit_connection<S: ThreadStarter>(
+    stream: TcpStream,
+    shared: &Arc<ViewerListener>,
+    starter: &S,
+) {
+    let peer = stream.peer_addr().ok();
+    tune_accepted_socket(&stream, peer);
+    #[cfg(test)]
+    if let Some(size) = shared.timeouts.send_buffer_bytes {
+        socket2::SockRef::from(&stream)
+            .set_send_buffer_size(size)
+            .expect("the test viewer socket has a bounded send queue");
+    }
+    apply_handshake_timeout_within(&stream, peer, shared.timeouts.handshake);
+
+    // Bounds bare, not-yet-authenticated connections regardless of transport -- checked before
+    // starting a thread at all. The source comes first, so one source can never take more than
+    // its share of the global pre-authentication slots.
+    let pre_auth = match shared.pre_auth.admit(peer) {
+        Ok(slots) => slots,
+        Err(refusal) => {
+            super::pre_auth_refusals().note(peer, "refusing", &refusal.to_string());
+            return;
+        }
+    };
+    start_connection_handler(starter, stream, peer, pre_auth, shared);
+}
+
+/// Dispatches one admitted `stream` on the listener's transport and starts its own thread
+/// running the viewer handler.
 ///
 /// `pre_auth` is released once the peer has authenticated, so an authenticated connection
-/// counts only against `--max-connections`. `pre_acquired_slot` holds the real cap's verdict
-/// for `Transport::Insecure` (`Some`). For TLS it is `None`: the real slot is acquired inside
-/// the thread, after [`accept_tls`] succeeds. Reserving it earlier would let bare TCP connects
-/// hold every real slot for up to `HANDSHAKE_TIMEOUT`, locking out certificate-holding
-/// viewers. `Err(active)` goes to [`connection::refuse_for_capacity`].
+/// counts only against `--max-connections`. The real slot is taken inside the thread: for
+/// `Transport::Tls` only after [`accept_tls`] succeeds (reserving it earlier would let bare TCP
+/// connects hold every real slot for up to `HANDSHAKE_TIMEOUT`, locking out certificate-holding
+/// viewers), for `Transport::Insecure` (no authentication step) right away. `Err(active)` goes
+/// to [`connection::refuse_for_capacity`].
 ///
-/// Authentication is complete when [`accept_tls`] returns; the `HELLO` that follows runs on a
-/// connection that already holds its real slot.
-fn spawn_connection_handler(
+/// When the system refuses the thread, [`start_connection_thread`] drops everything the thread
+/// would have owned (the socket, the registration, the pre-authentication slots): that one
+/// connection is refused and the listener goes on.
+fn start_connection_handler<S: ThreadStarter>(
+    starter: &S,
     stream: TcpStream,
     peer: Option<SocketAddr>,
     pre_auth: PreAuthSlots,
-    pre_acquired_slot: Option<Result<ConnectionSlot, usize>>,
     shared_ref: &Arc<ViewerListener>,
 ) {
     let shared = Arc::clone(shared_ref);
     // Held by the connection's thread for its whole life; shutdown closes the socket
     // through the set, and dropping the guard takes it out again.
-    let tracked = shared.connections.register(&stream);
+    let label = peer_label(peer);
+    // A connection shutdown could not close is not served: out of handles, or already closing.
+    let Some(tracked) = track_connection(&shared.connections, &stream, ("viewer port", &label))
+    else {
+        return;
+    };
     match &shared_ref.transport {
         Transport::Insecure => {
             tracing::warn!(
                 "--insecure-no-tls: accepted PLAINTEXT connection from {peer:?} -- no TLS, no \
                  authentication"
             );
-            let slot = pre_acquired_slot.expect(
-                "the accept loop always pre-acquires the real slot for Transport::Insecure",
-            );
-            thread::spawn(move || {
+            start_connection_thread(starter, "serve-viewer-conn", &label, move || {
                 let _tracked = tracked;
                 let mut stream = stream;
-                match slot {
+                match shared.limiter.try_acquire() {
                     // `_slot` releases this connection's counted slot when the arm ends.
                     Ok(_slot) => {
                         drop(pre_auth);
@@ -310,6 +280,7 @@ fn spawn_connection_handler(
                     Err(active) => {
                         connection::refuse_for_capacity(
                             &mut stream,
+                            &shared.timeouts.standing_replies(),
                             peer,
                             active,
                             shared.max_connections,
@@ -322,18 +293,9 @@ fn spawn_connection_handler(
         Transport::Tls { config, auth, .. } => {
             let config = Arc::clone(config);
             let auth = auth.clone();
-            // A second handle to the socket: the table's kill switch for this connection.
-            let kill_switch = stream.try_clone().ok();
-            thread::spawn(move || {
+            start_connection_thread(starter, "serve-viewer-conn", &label, move || {
                 let _tracked = tracked;
-                serve_tls_connection(
-                    stream,
-                    kill_switch,
-                    (&config, &auth),
-                    peer,
-                    pre_auth,
-                    &shared,
-                );
+                serve_tls_connection(stream, (&config, &auth), peer, pre_auth, &shared);
             });
         }
     }
@@ -341,20 +303,33 @@ fn spawn_connection_handler(
 
 /// The thread body of one TLS viewer connection: [`accept_tls`], the role gate, the real
 /// connection slot, then the administration session or the viewer handler.
-///
-/// `kill_switch` is a second handle to the socket for the connection table, so revoking the
-/// device can shut it down.
 fn serve_tls_connection(
     stream: TcpStream,
-    kill_switch: Option<TcpStream>,
     (config, auth): (&Arc<rustls::ServerConfig>, &super::tls::Auth),
     peer: Option<SocketAddr>,
     pre_auth: PreAuthSlots,
     shared: &ViewerListener,
 ) {
-    let Some((mut tls_stream, cert_role)) = accept_tls(stream, config, auth, peer) else {
+    let Some((mut tls_stream, cert_role)) =
+        accept_tls_within(stream, config, auth, peer, shared.timeouts.handshake)
+    else {
         return; // accept_tls already logged why; `pre_auth` drops with the thread
     };
+    // A viewer or worker certificate of the other port's role is refused now, without a real
+    // slot (`accept_tls` has checked that it is on its own role's list).
+    if cert_role != auth.role && matches!(cert_role, PeerRole::Viewer | PeerRole::Worker) {
+        handshake::refuse_wrong_certificate_role(
+            &mut tls_stream,
+            &shared.timeouts.standing_replies(),
+            peer,
+            cert_role,
+            auth.role,
+        );
+        return;
+    }
+    // A second handle to the socket: the table's kill switch for this connection. Made only now,
+    // so a connection that has not authenticated holds no extra descriptor.
+    let kill_switch = tls_stream.sock.try_clone().ok();
     // The real slot is acquired only now that accept_tls has succeeded.
     let certificate = tls_stream
         .conn
@@ -366,65 +341,219 @@ fn serve_tls_connection(
     // connection the role gate lets in is kept at all: a certificate of the port's
     // own role (its allowlist was checked by `accept_tls`), or a monitor or
     // administrator certificate that remote administration admits. A refused one
-    // (a removed monitor, a worker certificate on the viewer port) never shows as
-    // connected. Even then it is listed only once its `HELLO` was accepted (the
-    // handler calls `list_now`), so a peer that connects and says nothing, or
-    // whose `HELLO` is refused, is never shown.
-    let admitted = cert_role == auth.role
-        || (matches!(cert_role, PeerRole::Monitor | PeerRole::Admin)
-            && shared.core.info.remote_admin
-            && certificate.as_ref().is_some_and(|certificate| {
-                crate::admin::session::is_listed(
-                    &shared.core,
-                    cert_role,
-                    &pleochroma_net::tls::fingerprint(certificate),
-                )
-            }));
-    let listed = certificate
-        .as_ref()
-        .filter(|_| admitted)
-        .map(|certificate| {
-            shared
-                .table
-                .register_certificate_pending(certificate, cert_role, peer, kill_switch)
-        });
+    // (a removed monitor) never shows as connected. Even then it is listed only once its
+    // `HELLO` was accepted (the handler calls `list_now`), so a peer that connects and says
+    // nothing, or whose `HELLO` is refused, is never shown.
+    let admitted =
+        cert_role == auth.role || administration_admits(shared, cert_role, certificate.as_ref());
+    // A monitor or administrator certificate that remote administration does not admit (the
+    // setting is off, or it is on no list: a removed one) is answered in plain words now,
+    // before it takes a slot, is listed or waits for its `HELLO`.
+    if matches!(cert_role, PeerRole::Monitor | PeerRole::Admin) && !admitted {
+        handshake::refuse_unadmitted_administrator(
+            &mut tls_stream,
+            &shared.timeouts.standing_replies(),
+            peer,
+            cert_role,
+            shared.core.info.remote_admin,
+        );
+        return;
+    }
+    let registered = register_then_recheck(
+        &shared.table,
+        auth,
+        (certificate.as_ref(), cert_role, admitted),
+        peer,
+        kill_switch,
+        &|| {},
+    );
+    let listed = match registered {
+        Ok(listed) => listed,
+        Err(reason) => {
+            tracing::warn!("connection {peer:?}: {reason}");
+            return;
+        }
+    };
     let list_now = || {
         if let Some(tracked) = &listed {
             tracked.list_now();
         }
     };
-    match shared.limiter.try_acquire() {
+    match acquire_slot(shared, certificate.as_ref(), cert_role) {
         Ok(_slot) => {
             // Authenticated and counted against `--max-connections`: no
             // longer a pre-authentication connection.
             drop(pre_auth);
-            // A monitor or admin certificate gets an administration session
-            // while remote administration is on; off, it goes to the viewer
-            // handler, whose `HELLO` gate refuses it in plain words.
-            if shared.core.info.remote_admin
-                && matches!(cert_role, PeerRole::Monitor | PeerRole::Admin)
-            {
-                serve_admin(
-                    tls_stream,
-                    peer,
-                    cert_role,
-                    certificate.as_ref(),
-                    shared,
-                    &list_now,
-                );
-            } else {
-                serve_accepted(
-                    tls_stream,
-                    peer,
-                    (Some(cert_role), certificate),
-                    shared,
-                    &list_now,
-                );
-            }
+            serve_admitted(tls_stream, peer, cert_role, certificate, shared, &list_now);
         }
-        Err(active) => {
-            connection::refuse_for_capacity(&mut tls_stream, peer, active, shared.max_connections);
+        Err(SlotRefusal::AtCapacity(active)) => {
+            connection::refuse_for_capacity(
+                &mut tls_stream,
+                &shared.timeouts.standing_replies(),
+                peer,
+                active,
+                shared.max_connections,
+            );
         }
+        Err(SlotRefusal::CertificateCap { held, cap }) => {
+            handshake::refuse_for_certificate_cap(
+                &mut tls_stream,
+                &shared.timeouts.standing_replies(),
+                peer,
+                held,
+                cap,
+            );
+        }
+    }
+}
+
+/// Puts a connection that is let in into the table, then reads the trust of its certificate again.
+///
+/// The order closes the gap between the allowlist check of the TLS accept and the table: the
+/// entry (pending, with its kill switch) exists before the second read, so a removal after that
+/// read finds the connection and a removal before it is seen by the read. The second read also
+/// catches the "accept any certificate" switch being turned off since the accept. It applies to a
+/// certificate of the port's own role. `before_recheck` runs between the two steps, so a test
+/// can revoke there.
+///
+/// `Ok(None)` for a connection that is not kept in the table (no certificate, or not let in).
+///
+/// # Errors
+///
+/// The reason the certificate is no longer trusted; its table entry is gone again then.
+fn register_then_recheck(
+    table: &ConnectionTable,
+    auth: &super::tls::Auth,
+    (certificate, cert_role, admitted): (
+        Option<&rustls::pki_types::CertificateDer<'static>>,
+        PeerRole,
+        bool,
+    ),
+    peer: Option<SocketAddr>,
+    kill_switch: Option<TcpStream>,
+    before_recheck: &dyn Fn(),
+) -> Result<Option<TrackedConnection>, String> {
+    let listed = certificate.filter(|_| admitted).map(|certificate| {
+        table.register_certificate_pending(certificate, cert_role, peer, kill_switch)
+    });
+    before_recheck();
+    if cert_role == auth.role
+        && let Some(certificate) = certificate
+    {
+        auth.admit(&pleochroma_net::tls::fingerprint(certificate))?;
+    }
+    Ok(listed)
+}
+
+/// Dispatches an authenticated peer while the caller holds its connection slot.
+/// The session lists the connection only when it accepts the peer's HELLO.
+fn serve_admitted(
+    tls_stream: super::tls::TlsStream,
+    peer: Option<SocketAddr>,
+    cert_role: PeerRole,
+    certificate: Option<rustls::pki_types::CertificateDer<'static>>,
+    shared: &ViewerListener,
+    list_now: &dyn Fn(),
+) {
+    if shared.core.info.remote_admin && matches!(cert_role, PeerRole::Monitor | PeerRole::Admin) {
+        serve_admin(
+            tls_stream,
+            peer,
+            cert_role,
+            certificate.as_ref(),
+            shared,
+            list_now,
+        );
+    } else {
+        serve_accepted(
+            tls_stream,
+            peer,
+            (Some(cert_role), certificate),
+            shared,
+            list_now,
+        );
+    }
+}
+
+/// Whether remote administration admits a monitor or administrator certificate: the setting is
+/// on and the certificate is on the list of its role (read afresh).
+fn administration_admits(
+    shared: &ViewerListener,
+    cert_role: PeerRole,
+    certificate: Option<&rustls::pki_types::CertificateDer<'static>>,
+) -> bool {
+    matches!(cert_role, PeerRole::Monitor | PeerRole::Admin)
+        && shared.core.info.remote_admin
+        && certificate.is_some_and(|certificate| {
+            crate::admin::session::is_listed(
+                &shared.core,
+                cert_role,
+                &pleochroma_net::tls::fingerprint(certificate),
+            )
+        })
+}
+
+/// The real connection slot of an authenticated TLS connection: counted under its certificate
+/// (one certificate cannot take every slot) and, for an ordinary viewer, never from the slots
+/// kept back for monitor and administrator sessions.
+fn acquire_slot(
+    shared: &ViewerListener,
+    certificate: Option<&rustls::pki_types::CertificateDer<'static>>,
+    cert_role: PeerRole,
+) -> Result<ConnectionSlot, SlotRefusal> {
+    let Some(certificate) = certificate else {
+        return shared
+            .limiter
+            .try_acquire()
+            .map_err(SlotRefusal::AtCapacity);
+    };
+    let class = if matches!(cert_role, PeerRole::Monitor | PeerRole::Admin) {
+        SlotClass::Privileged
+    } else {
+        SlotClass::Ordinary
+    };
+    acquire_under_certificate(&shared.limiter, certificate, class)
+}
+
+/// A slot of `limiter` counted under the fingerprint of `certificate`: two connections of one
+/// certificate share one cap, two certificates are counted apart.
+fn acquire_under_certificate(
+    limiter: &ConnectionLimiter,
+    certificate: &rustls::pki_types::CertificateDer<'static>,
+    class: SlotClass,
+) -> Result<ConnectionSlot, SlotRefusal> {
+    limiter.try_acquire_for(&pleochroma_net::tls::fingerprint(certificate), class)
+}
+
+#[cfg(test)]
+mod certificate_slot_tests {
+    use super::acquire_under_certificate;
+    use crate::serve::limiter::{ConnectionLimiter, SlotClass, SlotRefusal};
+    use rustls::pki_types::CertificateDer;
+
+    /// The certificate is the key. Fails if the slot is counted per
+    /// connection (no cap per certificate) or if all certificates share one count.
+    #[test]
+    fn one_certificate_is_counted_under_one_cap_and_two_certificates_apart() {
+        let limiter = ConnectionLimiter::new(8);
+        assert_eq!(limiter.per_certificate(), 8, "the cap of one certificate");
+        let first = CertificateDer::from(vec![1_u8, 2, 3]);
+        let second = CertificateDer::from(vec![4_u8, 5, 6]);
+        let held: Vec<_> = (0..limiter.per_certificate() - 1)
+            .map(|_| acquire_under_certificate(&limiter, &first, SlotClass::Privileged).unwrap())
+            .collect();
+        // The same certificate once more reaches its cap, and is refused beyond it.
+        let last = acquire_under_certificate(&limiter, &first, SlotClass::Privileged).unwrap();
+        assert_eq!(
+            acquire_under_certificate(&limiter, &first, SlotClass::Privileged).unwrap_err(),
+            SlotRefusal::CertificateCap { held: 8, cap: 8 }
+        );
+        drop(last);
+        drop(held);
+        // Another certificate has its own count: it is not refused for the first one's use.
+        let one = acquire_under_certificate(&limiter, &second, SlotClass::Ordinary).unwrap();
+        let two = acquire_under_certificate(&limiter, &second, SlotClass::Ordinary).unwrap();
+        drop((one, two));
     }
 }
 
@@ -439,12 +568,30 @@ fn serve_admin<S>(
     shared: &ViewerListener,
     admitted: &dyn Fn(),
 ) where
-    S: crate::admin::SessionIo,
+    S: crate::admin::SessionIo + crate::blocks::deadline_stream::TimeoutWrite,
 {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::admin::serve_connection(stream, role, certificate, peer, &shared.core, admitted)
-    }));
+    guarded(peer, || {
+        crate::admin::serve_connection(
+            stream,
+            role,
+            certificate,
+            peer,
+            &shared.core,
+            admitted,
+            &shared.timeouts,
+        )
+    });
+}
+
+/// Runs one connection's serve body as the last backstop of its thread: a panic that got past
+/// every handler of its own is caught here, logged with the peer, and the connection is dropped;
+/// the thread (and with it the slots its caller holds) ends normally and the listener is not
+/// touched. Returns whether the body ended without panicking.
+fn guarded(peer: Option<SocketAddr>, body: impl FnOnce() -> Result<(), NetError>) -> bool {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    let survived = result.is_ok();
     report_connection_result(peer, result);
+    survived
 }
 
 /// Runs the viewer handler inside `catch_unwind` (`worker` builds: the render-capable
@@ -464,32 +611,38 @@ fn serve_accepted<S>(
 {
     let library = library_for(shared, peer);
     let render = &shared.render;
+    // This thread's renders, progress and warm-up go to this coordinator's own book.
+    let _book = render.live.renders().bind_thread();
     let viewer = viewer_key(certificate.as_ref(), peer);
     let preference = super::socket::payload_preference_for_choice(render.payload, peer);
+    // The own lane as it is when this connection starts: a lane switched later reaches the
+    // coordinator's own requests, and the next connection sees it here.
+    let own = render.coordinator.own_slot().state();
+    let jobs = render.live.jobs().filter(|_| own.enabled);
     let ctx = connection::ViewerContext {
-        threads: render.threads,
-        gpu: &render.gpu,
+        threads: own.setup.threads,
+        gpu: &own.setup.gpu,
         db: &library,
-        compute_mode: render.compute_mode,
+        compute_mode: own.setup.compute_mode,
         encodings: &preference,
         link: Some(connection::LinkSettings {
             choice: render.payload,
             peer: viewer.clone(),
             loopback: connection::is_loopback_peer(peer),
         }),
-        own_lane: render.own_lane,
+        own_lane: own.enabled,
         registry: render.registry.as_ref(),
         cert_role,
+        peer_addr: peer,
         coordinator: Some((&render.coordinator, viewer)),
         assets: render.assets.as_deref(),
-        jobs: render.jobs.as_ref(),
+        // Durable jobs render on the own lane: with it switched off they are refused.
+        jobs: jobs.as_ref(),
         admitted: Some(admitted),
         batch: Some(render.batch.as_ref()),
+        timeouts: shared.timeouts,
     };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        connection::handle_viewer_connection(stream, &ctx)
-    }));
-    report_connection_result(peer, result);
+    guarded(peer, || connection::handle_viewer_connection(stream, &ctx));
 }
 
 /// Library-only counterpart of the `worker` build's `serve_accepted`.
@@ -504,84 +657,12 @@ fn serve_accepted<S: Read + Write + connection::ClearHandshakeTimeout>(
     // The library-only handler has no `HELLO` hook: the connection is listed as it starts.
     admitted();
     let library = library_for(shared, peer);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        connection::handle_connection(stream, &library, cert_role)
-    }));
-    report_connection_result(peer, result);
+    guarded(peer, || {
+        connection::handle_connection(stream, &library, cert_role, peer, &shared.timeouts)
+    });
 }
 
 #[cfg(test)]
-mod tests {
-    use super::PreAuthAddresses;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-
-    fn peer(last: u8) -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)), 40_000)
-    }
-
-    #[test]
-    fn admits_up_to_the_cap_refuses_the_next_and_a_release_frees_one() {
-        let counter = PreAuthAddresses::new(2);
-        let first = counter
-            .try_admit(Some(peer(1)))
-            .expect("1st is under the cap");
-        let _second = counter
-            .try_admit(Some(peer(1)))
-            .expect("2nd is exactly at the cap");
-        assert_eq!(
-            counter
-                .try_admit(Some(peer(1)))
-                .expect_err("3rd is over the cap"),
-            2,
-            "the refusal reports how many the address already holds"
-        );
-
-        drop(first);
-        let _third = counter
-            .try_admit(Some(peer(1)))
-            .expect("a slot freed by drop can be taken again");
-        counter
-            .try_admit(Some(peer(1)))
-            .expect_err("back at the cap after the re-admission");
-    }
-
-    #[test]
-    fn addresses_are_counted_independently_and_the_map_empties_again() {
-        let counter = PreAuthAddresses::new(1);
-        let a = counter.try_admit(Some(peer(1))).unwrap();
-        let b = counter
-            .try_admit(Some(peer(2)))
-            .expect("another address has its own count");
-        counter.try_admit(Some(peer(1))).unwrap_err();
-        drop((a, b));
-        assert!(counter.held.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn an_ipv4_mapped_ipv6_peer_counts_as_its_ipv4_address() {
-        let counter = PreAuthAddresses::new(1);
-        let _v4 = counter.try_admit(Some(peer(7))).unwrap();
-        let mapped = Ipv4Addr::new(10, 0, 0, 7).to_ipv6_mapped();
-        let via_v6 = Some(SocketAddr::new(IpAddr::V6(mapped), 40_001));
-        counter
-            .try_admit(via_v6)
-            .expect_err("the mapped form is the same address");
-        let other = Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 40_002));
-        counter
-            .try_admit(other)
-            .expect("a different address is admitted");
-    }
-
-    #[test]
-    fn a_refused_attempt_counts_for_nothing() {
-        let counter = PreAuthAddresses::new(1);
-        let held = counter.try_admit(Some(peer(3))).unwrap();
-        for _ in 0..5 {
-            counter.try_admit(Some(peer(3))).unwrap_err();
-        }
-        drop(held);
-        counter
-            .try_admit(Some(peer(3)))
-            .expect("refusals never leaked a count");
-    }
-}
+mod revocation_tests;
+#[cfg(test)]
+mod tests;

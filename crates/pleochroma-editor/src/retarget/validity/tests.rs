@@ -1,20 +1,12 @@
 //! Tests of the retarget validity gate.
 
 use super::*;
-use crate::retarget::{CrownShift, build_plan};
+use crate::retarget::{keep_meets::MEETS_NOT_KEPT, test_fixtures::brilliant};
 use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::{
-    BuiltinMaterials, ConstraintTier, MaterialSelection, PreformSpec, ScheduleMeta,
-    design::hinge::TierFacets,
-};
+use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta, design::hinge::TierFacets};
 
-fn brilliant() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 4.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
-}
+mod flat_band;
+mod headline;
 
 fn two_tier_design() -> Design {
     let tier = |name: &str, angle: f64| ConstraintTier {
@@ -28,7 +20,13 @@ fn two_tier_design() -> Design {
     };
     Design::new(
         PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::default(),
+        ScheduleMeta {
+            gear_teeth: 96,
+            symmetry_order: 8,
+            mirror: false,
+            refractive_index: 1.54,
+            ..ScheduleMeta::default()
+        },
         vec![tier("Table", 0.0), tier("Crown Main", 34.0)],
     )
 }
@@ -39,12 +37,14 @@ fn good_analysis() -> StoneAnalysis {
     let authored = two_tier_design();
     let baseline =
         pleochroma_cut_core::meet_preservation::MeetPreservationBaseline::capture(&authored)
-            .expect("the synthetic manufacturing metrics still need real geometry validation");
+            .expect("the two-tier design solves and closes, so its meet baseline captures");
     StoneAnalysis {
         preservation: Some(std::sync::Arc::new(baseline)),
         authored: Some(std::sync::Arc::new(authored)),
+        columns: None,
         solved: Vec::new(),
         planes: Vec::new(),
+        mesh: std::sync::Arc::new(SolidMesh::default()),
         ranges: Vec::new(),
         girdle_percent: Some(2.0),
         girdle_thinnest_percent: Some(0.8),
@@ -100,10 +100,7 @@ fn judging_the_stone_alone_never_asks_for_the_original_meets() {
         ..good_analysis()
     };
     let missing = judge(&design, &original, &Ok(good_analysis()));
-    assert!(
-        matches!(missing.as_slice(), [InvalidReason::Preservation(_)]),
-        "{missing:?}"
-    );
+    assert_eq!(missing, [InvalidReason::MissingBaseline]);
     assert_eq!(
         judge_stone(&design, &original, &Ok(good_analysis())),
         Vec::new()
@@ -118,6 +115,99 @@ fn judging_the_stone_alone_never_asks_for_the_original_meets() {
     assert_eq!(
         judge_stone(&design, &original, &Err(InvalidReason::NotClosed)),
         vec![InvalidReason::NotClosed]
+    );
+}
+
+#[test]
+fn the_missing_baseline_sentence_says_what_to_do() {
+    let design = brilliant();
+    let original = analyze(&design, false).expect("a closed stone without a baseline");
+    let (reasons, facts) = judge_with_facts(&design, &original, &Ok(original.clone()));
+    assert!(facts.is_none());
+    assert_eq!(reasons, [InvalidReason::MissingBaseline]);
+    assert_eq!(
+        reasons[0].message(),
+        "The design's meet points were not recorded, so this change cannot be applied. Run the check again."
+    );
+}
+
+#[test]
+fn a_candidate_that_breaks_the_original_meets_is_typed_as_such() {
+    use pleochroma_cut_core::meet_preservation::PreservationViolation;
+
+    let design = brilliant();
+    let original = analyze(&design, true).expect("the original captures");
+    let (accepted, facts) = judge_with_facts(&design, &original, &analyze(&design, false));
+    assert_eq!(accepted, [] as [InvalidReason; 0]);
+    assert!(facts.is_some());
+    let mut steep = design.clone();
+    assert_eq!(steep.tiers[2].name, "Crown Main");
+    steep.tiers[2].angle_deg = 60.0;
+    let (reasons, facts) = judge_with_facts(&design, &original, &analyze(&steep, false));
+    assert!(facts.is_none());
+    let Some(InvalidReason::Preservation(violation)) = reasons.first() else {
+        panic!("the meet gate must refuse the steep crown: {reasons:?}");
+    };
+    assert_ne!(violation, &PreservationViolation::Cancelled);
+    assert_eq!(reasons[0].message(), violation.to_string());
+}
+
+#[test]
+fn a_lost_flat_keeps_its_tier_identity_even_when_the_names_match() {
+    use pleochroma_cut_core::meet_preservation::{AffectedSurface, PreservationViolation};
+
+    let mut design = brilliant();
+    design.ensure_tier_ids();
+    assert_eq!(design.tiers[0].name, "Table");
+    assert_eq!(design.tiers[7].name, "Culet");
+    design.tiers[0].name = "Flat".into();
+    design.tiers[7].name = "Flat".into();
+    design.tier_ids.swap(0, 7);
+    let id = design.tier_ids[7];
+    assert_ne!(id, design.tier_ids[0]);
+    let original = analyze(&design, true).expect("the original captures");
+    let (accepted, facts) = judge_with_facts(&design, &original, &analyze(&design, false));
+    assert_eq!(accepted, [] as [InvalidReason; 0]);
+    assert!(facts.is_some());
+
+    // The pinned culet is the last instance after six blank faces, a table,
+    // eight stars, eight mains, sixteen breaks, sixteen walls and 8 + 16 pavilion faces.
+    let mut changed = design.clone();
+    changed.tiers[7].constraint = MeetConstraint::ScaleReference(1.2);
+    let candidate = analyze(&changed, false);
+    let (reasons, facts) = judge_with_facts(&design, &original, &candidate);
+    assert!(facts.is_none());
+    assert_eq!(
+        reasons.first(),
+        Some(&InvalidReason::Preservation(
+            PreservationViolation::AtSurfaces {
+                inner: Box::new(PreservationViolation::LostFacet(79)),
+                surfaces: vec![AffectedSurface::Facet {
+                    tier: id,
+                    instance: 0,
+                    name: "Flat".into(),
+                }],
+            }
+        ))
+    );
+    let lost = InvalidReason::TierLost {
+        tier_index: 7,
+        tier_id: Some(id),
+        name: "Flat".into(),
+    };
+    assert!(reasons.contains(&lost), "{reasons:?}");
+    let verdict =
+        RetargetValidity::judged(&original, &candidate, reasons, RetargetStrategy::Anchored);
+    assert_eq!(verdict.status, ValidityStatus::Invalid);
+    assert_eq!(
+        verdict.headline(),
+        "Not valid: Original facet #80 would disappear. Affected surfaces: Flat / facet 1."
+    );
+    assert!(
+        verdict
+            .detail_lines()
+            .iter()
+            .any(|line| line == "Flat: all its facets disappear.")
     );
 }
 
@@ -231,133 +321,6 @@ fn unmeasured_original() -> StoneAnalysis {
 }
 
 #[test]
-fn the_headline_names_the_thinnest_point_only_when_it_differs_from_the_girdle_figure() {
-    let valid = |figures: ValidityFigures| RetargetValidity {
-        look: None,
-        status: ValidityStatus::Valid,
-        reasons: Vec::new(),
-        warnings: Vec::new(),
-        figures,
-        strategy: RetargetStrategy::Anchored,
-    };
-    let mut figures = ValidityFigures {
-        girdle_was: Some(5.9),
-        girdle_now: Some(5.9),
-        thinnest_was: Some(0.25),
-        thinnest_now: Some(0.4),
-        table_was: Some(56.0),
-        table_now: Some(56.0),
-        ..ValidityFigures::default()
-    };
-    assert_eq!(
-        valid(figures).headline(),
-        "Valid: girdle 5.9 % (was 5.9 %), thinnest point 0.40 % (was 0.25 %), table 56 % (was 56 %)"
-    );
-
-    // A thinnest point that is the girdle figure says nothing new.
-    figures.thinnest_now = Some(5.93);
-    assert_eq!(
-        valid(figures).headline(),
-        "Valid: girdle 5.9 % (was 5.9 %), table 56 % (was 56 %)"
-    );
-    // So does a stone with no measured thinnest point.
-    figures.thinnest_now = None;
-    assert_eq!(
-        valid(figures).headline(),
-        "Valid: girdle 5.9 % (was 5.9 %), table 56 % (was 56 %)"
-    );
-}
-
-#[test]
-fn the_headline_closes_with_the_depth_clause_only_when_both_depth_figures_are_known() {
-    let valid = |figures: ValidityFigures| RetargetValidity {
-        look: None,
-        status: ValidityStatus::Valid,
-        reasons: Vec::new(),
-        warnings: Vec::new(),
-        figures,
-        strategy: RetargetStrategy::Anchored,
-    };
-    let mut figures = ValidityFigures {
-        girdle_was: Some(2.3),
-        girdle_now: Some(2.1),
-        table_was: Some(56.0),
-        table_now: Some(56.0),
-        depth_was: Some(58.0),
-        depth_now: Some(61.0),
-        ..ValidityFigures::default()
-    };
-    assert_eq!(
-        valid(figures).headline(),
-        "Valid: girdle 2.1 % (was 2.3 %), table 56 % (was 56 %), depth 61 % (was 58 %)"
-    );
-
-    // The clause follows the thinnest-point clause and the table clause, in that order.
-    figures.girdle_now = Some(5.9);
-    figures.girdle_was = Some(5.9);
-    figures.thinnest_was = Some(0.25);
-    figures.thinnest_now = Some(0.4);
-    assert_eq!(
-        valid(figures).headline(),
-        "Valid: girdle 5.9 % (was 5.9 %), thinnest point 0.40 % (was 0.25 %), table 56 % (was 56 %), depth 61 % (was 58 %)"
-    );
-
-    // One missing figure drops the clause and leaves the headline unchanged.
-    figures.depth_now = None;
-    assert_eq!(
-        valid(figures).headline(),
-        "Valid: girdle 5.9 % (was 5.9 %), thinnest point 0.40 % (was 0.25 %), table 56 % (was 56 %)"
-    );
-}
-
-#[test]
-fn the_detail_lines_quote_the_crown_to_pavilion_ratio_before_the_warnings() {
-    let verdict = |status: ValidityStatus, figures: ValidityFigures| RetargetValidity {
-        look: None,
-        status,
-        reasons: vec![InvalidReason::GirdleGone, InvalidReason::NotClosed],
-        warnings: vec!["Careful.".to_string()],
-        figures,
-        strategy: RetargetStrategy::Anchored,
-    };
-    let with_ratio = ValidityFigures {
-        ratio_was: Some(0.36),
-        ratio_now: Some(0.351),
-        ..ValidityFigures::default()
-    };
-    let valid = verdict(ValidityStatus::Valid, with_ratio).detail_lines();
-    assert_eq!(valid.last().map(String::as_str), Some("Careful."));
-    assert!(
-        valid
-            .iter()
-            .any(|i: &String| i == "Crown-to-pavilion ratio 0.35 (was 0.36)."),
-        "{valid:?}"
-    );
-    let ratio_at = valid
-        .iter()
-        .position(|line| line.starts_with("Crown-to"))
-        .unwrap();
-    assert_eq!(
-        ratio_at + 2,
-        valid.len(),
-        "the ratio comes just before the warnings"
-    );
-
-    let invalid = verdict(ValidityStatus::Invalid, with_ratio).detail_lines();
-    assert_eq!(invalid[0], InvalidReason::NotClosed.message());
-    assert!(
-        invalid[1].starts_with("Crown-to-pavilion ratio"),
-        "{invalid:?}"
-    );
-
-    // Without both ratios, or when unchecked, there is no ratio line.
-    let without = verdict(ValidityStatus::Valid, ValidityFigures::default()).detail_lines();
-    assert!(!without.iter().any(|line| line.starts_with("Crown-to")));
-    let unchecked = verdict(ValidityStatus::Unchecked, with_ratio).detail_lines();
-    assert_eq!(unchecked, vec!["Careful.".to_string()]);
-}
-
-#[test]
 fn the_brilliants_analysis_carries_the_silhouette_figures() {
     let analysis = analyze(&brilliant(), false).expect("the template solves and closes");
     let crown = analysis.crown_height.expect("a crown height");
@@ -378,6 +341,8 @@ fn a_table_that_drops_below_the_girdle_is_reported() {
     assert_eq!(
         reasons,
         vec![InvalidReason::FlatOffGirdle {
+            tier_index: 0,
+            tier_id: Some(design.tier_ids[0]),
             side: FacetSide::Crown
         }]
     );
@@ -397,6 +362,8 @@ fn a_tier_that_loses_all_or_some_facets_is_named() {
     assert_eq!(
         judge(&design, &original, &Ok(all)),
         vec![InvalidReason::TierLost {
+            tier_index: 1,
+            tier_id: Some(design.tier_ids[1]),
             name: "Crown Main".to_string()
         }]
     );
@@ -407,6 +374,8 @@ fn a_tier_that_loses_all_or_some_facets_is_named() {
     assert_eq!(
         reasons,
         vec![InvalidReason::TierPartlyLost {
+            tier_index: 1,
+            tier_id: Some(design.tier_ids[1]),
             name: "Crown Main".to_string(),
             lost: 3,
             total: 8
@@ -436,6 +405,8 @@ fn newly_undersized_facets_are_reported_but_old_ones_are_not() {
     assert_eq!(
         judge(&design, &original, &Ok(candidate)),
         vec![InvalidReason::FacetsTooSmall {
+            tier_index: 1,
+            tier_id: Some(design.tier_ids[1]),
             name: "Crown Main".to_string()
         }]
     );
@@ -447,52 +418,6 @@ fn a_candidate_that_does_not_close_has_exactly_that_reason() {
     let original = good_analysis();
     let reasons = judge(&design, &original, &Err(InvalidReason::NotClosed));
     assert_eq!(reasons, vec![InvalidReason::NotClosed]);
-}
-
-#[test]
-fn the_headline_quotes_the_figures_or_the_first_reason() {
-    let valid = RetargetValidity {
-        look: None,
-        status: ValidityStatus::Valid,
-        reasons: Vec::new(),
-        warnings: Vec::new(),
-        figures: ValidityFigures {
-            girdle_was: Some(2.3),
-            girdle_now: Some(2.1),
-            table_was: Some(56.0),
-            table_now: Some(56.0),
-            ..ValidityFigures::default()
-        },
-        strategy: RetargetStrategy::Anchored,
-    };
-    assert_eq!(
-        valid.headline(),
-        "Valid: girdle 2.1 % (was 2.3 %), table 56 % (was 56 %)"
-    );
-
-    let invalid = RetargetValidity {
-        look: None,
-        status: ValidityStatus::Invalid,
-        reasons: vec![
-            InvalidReason::GirdleGone,
-            InvalidReason::TierLost {
-                name: "Star".to_string(),
-            },
-        ],
-        warnings: vec!["Careful.".to_string()],
-        figures: ValidityFigures::default(),
-        strategy: RetargetStrategy::Anchored,
-    };
-    assert_eq!(invalid.headline(), "Not valid: The girdle disappears.");
-    assert_eq!(
-        invalid.detail_lines(),
-        vec![
-            "Star: all its facets disappear.".to_string(),
-            "Careful.".to_string()
-        ]
-    );
-    assert!(!invalid.allows_apply());
-    assert!(valid.allows_apply());
 }
 
 #[test]
@@ -551,7 +476,7 @@ fn an_unanchored_steep_crown_is_judged_invalid_and_the_untouched_design_valid() 
     assert_eq!(judge(&design, &original, &same), Vec::new());
 
     // A crown main tilted to 60 degrees with its mast left where it was cuts into the
-    // girdle band, so the gate refuses it.
+    // girdle band, so the stone gate refuses it on its girdle.
     let mut steep = design.clone();
     let main = steep
         .tiers
@@ -559,32 +484,15 @@ fn an_unanchored_steep_crown_is_judged_invalid_and_the_untouched_design_valid() 
         .position(|tier| tier.name == "Crown Main")
         .unwrap();
     steep.tiers[main].angle_deg = 60.0;
-    let reasons = judge(&design, &original, &analyze(&steep, false));
+    let reasons = judge_stone(&design, &original, &analyze(&steep, false));
     assert!(
-        !reasons.is_empty(),
-        "a crown cutting into the girdle must be refused"
-    );
-}
-
-#[test]
-fn a_plan_on_the_same_material_is_valid_without_any_change() {
-    let mut design = brilliant();
-    design.material = MaterialSelection {
-        name: Some("Diamond".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: None,
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    let same = design.material.resolve(&BuiltinMaterials);
-    let plan = build_plan(&design, &same, CrownShift::default(), &[]);
-    assert!(
-        plan.rows
-            .iter()
-            .all(|row| (row.new_angle - row.old_angle).abs() < 1e-12)
+        reasons.iter().any(|reason| matches!(
+            reason,
+            InvalidReason::GirdleTooThin { .. }
+                | InvalidReason::GirdleThinAtCorners { .. }
+                | InvalidReason::GirdleGone
+        )),
+        "a crown cutting into the girdle must be refused on its girdle: {reasons:?}"
     );
 }
 
@@ -701,5 +609,48 @@ fn a_verdict_reads_the_look_of_a_stone_that_may_be_applied_and_of_no_other() {
     assert_eq!(
         RetargetValidity::unchecked(&InvalidReason::GirdleGone).keeps_look(),
         None
+    );
+}
+
+#[test]
+fn a_verdict_that_lost_its_meets_says_so() {
+    let design = brilliant();
+    let original = analyze(&design, true).expect("the brilliant solves and closes");
+    let same: Result<StoneAnalysis, InvalidReason> = Ok(original.clone());
+    let valid =
+        RetargetValidity::judged(&original, &same, Vec::new(), RetargetStrategy::AnglesOnly);
+    assert_eq!(valid.status, ValidityStatus::Valid);
+
+    let lost = valid.clone().with_meets_kept(false);
+    assert_eq!(
+        lost.detail_lines().last().map(String::as_str),
+        Some(MEETS_NOT_KEPT)
+    );
+    assert!(
+        lost.warnings
+            .iter()
+            .any(|warning| warning == MEETS_NOT_KEPT)
+    );
+
+    let kept = valid.clone().with_meets_kept(true);
+    assert_eq!(kept.detail_lines(), valid.detail_lines());
+    assert!(
+        !kept
+            .warnings
+            .iter()
+            .any(|warning| warning == MEETS_NOT_KEPT)
+    );
+
+    // A stone the gate refuses shows its reasons, not the warning.
+    let refused = RetargetValidity::judged(
+        &original,
+        &same,
+        vec![InvalidReason::GirdleGone],
+        RetargetStrategy::AnglesOnly,
+    )
+    .with_meets_kept(false);
+    assert!(
+        refused.warnings.is_empty(),
+        "a refused stone carries no meets-kept warning"
     );
 }

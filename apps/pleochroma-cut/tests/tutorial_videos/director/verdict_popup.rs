@@ -2,7 +2,9 @@
 
 use super::{Film, Snap};
 use crate::{debug_log, pacing, support::app::pump, targets::Spot};
-use pleochroma_cut::{EditorModel, GuideModel, VerdictModel};
+use pleochroma_cut::{
+    EditorModel, GuideModel, KeyboardHolder, VerdictModel, harness_kit::said, harness_support,
+};
 use slint::ComponentHandle;
 use uiprobe::AccessibleRole;
 
@@ -62,11 +64,11 @@ impl Film<'_> {
             })
     }
 
-    /// The verdict lesson deliberately leaves the reasons open for its final reading step.
-    /// Escape closes that modal after the reading hold and before `GuidePanel` Next can receive it.
-    /// `VerdictPopover` inherits `PopupWindow`, whose subtree may not appear in the main window's
-    /// descendant query, so the authored close must not depend on the accessibility probe.
-    pub(super) fn close_verdict_reading_popup(&mut self, step: &Snap) -> Result<(), String> {
+    /// A lesson that leaves a popup open in a step to read (the verdict reasons) is listed here.
+    /// Escape closes it after the reading hold and before `GuidePanel` Next can receive the press,
+    /// and the wait ends when no popup holds the keyboard: a `PopupWindow`'s subtree may not
+    /// appear in the main window's descendant query.
+    pub(super) fn close_reading_popup(&mut self, step: &Snap) -> Result<(), String> {
         let reading_open_reasons = matches!(
             (step.id.as_str(), step.title.as_str()),
             (
@@ -88,10 +90,10 @@ impl Film<'_> {
             })?;
         pump(30);
         // The popup closes with its own animation; poll for it instead of trusting one pump.
-        if !pacing::wait_real(
-            pacing::STEP_TIMEOUT.min(std::time::Duration::from_secs(3)),
-            || !self.verdict_reading_popup_open(),
-        ) {
+        let window = self.ui.window();
+        if !pacing::wait_real(std::time::Duration::from_secs(3), || {
+            harness_support::keyboard_holder(window) != KeyboardHolder::Popup
+        }) {
             return Err(format!(
                 "{} step {} {:?}: Escape did not close the visible verdict reasons",
                 step.id,
@@ -107,7 +109,7 @@ impl Film<'_> {
         let guide = self.ui.global::<GuideModel>();
         let now = super::snap(self.ui);
         format!(
-            "open={}, index={}/{}, done={}, manual={}, title={:?}, waiting={:?}, verdict_popup_open={}, toast={:?}",
+            "open={}, index={}/{}, done={}, manual={}, title={:?}, waiting={:?}, verdict_popup_open={}, toast={}",
             now.open,
             now.index,
             now.total,
@@ -116,7 +118,8 @@ impl Film<'_> {
             now.title,
             guide.get_current().waiting,
             self.verdict_reading_popup_open(),
-            self.ui.get_toast_message()
+            said::toast(self.ui)
+                .map_or_else(String::new, |toast| toast.safe(&self.cfg.private_words))
         )
     }
 }

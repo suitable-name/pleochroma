@@ -6,15 +6,16 @@
 //!
 //! `pleochroma-vault`'s `CustomMaterialRow` does not depend on `pleochroma`, so it stores
 //! `crystal_system` and `optical_character` as plain `Option<String>`: a `pleochroma` enum
-//! variant's `Debug` name, e.g. `"Trigonal"`. This module holds the Slint combo-index <-> enum
-//! conversions. The string <-> enum ones and the library row -> `GemMaterial` build live in
-//! `pleochroma_cut_core::material`, shared with the command line. No Slint dependency: pure
-//! data, exercised directly by the unit tests.
+//! variant's `Debug` name, e.g. `"Trigonal"`. The string <-> enum conversions and the library
+//! row -> `GemMaterial` build live in `pleochroma_cut_core::material`, shared with the command
+//! line; the dialog's combo-index <-> enum ones in
+//! `pleochroma_editor::material_editor::form`, shared with the browser. No Slint dependency:
+//! pure data, exercised directly by the unit tests.
 
+use anyhow::Context as _;
 use pleochroma::optics::{
-    chromophore::ChromophoreCatalogue,
     fluorescence::Fluorescence,
-    materials::{CrystalSystem, GemMaterial, OpticalCharacter},
+    materials::{CrystalSystem, GemMaterial},
 };
 // The stored spelling of a crystal system and an optical character (the variant's `Debug`
 // name, e.g. "Trigonal") lives in `pleochroma-cut-core`, next to the code the command line
@@ -22,93 +23,15 @@ use pleochroma::optics::{
 // character. A name nobody knows reads back as `None`, which a caller treats exactly like an
 // absent row field.
 use pleochroma_cut_core::material::{
-    ColorMode, LibraryMaterial, crystal_system_name, optical_character_name,
+    ColorMode, LibraryMaterial, crystal_system_from_name, crystal_system_name,
+    optical_character_name,
 };
-use pleochroma_editor::material_reference::CustomGemData;
-use pleochroma_formats::native::CustomGemDataTable;
+use pleochroma_editor::{material_editor::recipe_fluorescence, material_reference::CustomGemData};
 use pleochroma_vault::{
     db::sqlite::{CustomMaterialParams, Database},
     model::material::CustomMaterialRow,
 };
 use std::sync::Arc;
-
-/// `CrystalSystem`'s 7 variants, in the exact order `material_editor_dialog.slint`'s
-/// crystal-system `ComboBox` lists them -- a combo index round-trips through this
-/// order and [`crystal_system_from_index`]/[`crystal_system_to_index`] below.
-const CRYSTAL_SYSTEMS: [CrystalSystem; 7] = [
-    CrystalSystem::Cubic,
-    CrystalSystem::Tetragonal,
-    CrystalSystem::Hexagonal,
-    CrystalSystem::Trigonal,
-    CrystalSystem::Orthorhombic,
-    CrystalSystem::Monoclinic,
-    CrystalSystem::Triclinic,
-];
-
-/// `OpticalCharacter`'s 5 variants, in the exact order
-/// `material_editor_dialog.slint`'s optical-character `ComboBox` lists them.
-const OPTICAL_CHARACTERS: [OpticalCharacter; 5] = [
-    OpticalCharacter::Isotropic,
-    OpticalCharacter::UniaxialPositive,
-    OpticalCharacter::UniaxialNegative,
-    OpticalCharacter::BiaxialPositive,
-    OpticalCharacter::BiaxialNegative,
-];
-
-/// `material_editor_dialog.slint`'s crystal-system `ComboBox` current-index -> enum.
-/// `None` for an out-of-range index (defensive only -- the combo itself can never
-/// produce one).
-#[must_use]
-pub fn crystal_system_from_index(idx: i32) -> Option<CrystalSystem> {
-    usize::try_from(idx)
-        .ok()
-        .and_then(|idx| CRYSTAL_SYSTEMS.get(idx).copied())
-}
-
-/// `material_editor_dialog.slint`'s optical-character `ComboBox` current-index ->
-/// enum. `None` for an out-of-range index (defensive only).
-#[must_use]
-pub fn optical_character_from_index(idx: i32) -> Option<OpticalCharacter> {
-    usize::try_from(idx)
-        .ok()
-        .and_then(|idx| OPTICAL_CHARACTERS.get(idx).copied())
-}
-
-/// Inverse of [`crystal_system_from_index`] -- the material-editor pre-fill needs to
-/// go the other way, from a saved row's real [`CrystalSystem`] back to the combo
-/// index that selects it. `CRYSTAL_SYSTEMS` covers every variant, so this always
-/// finds a match.
-#[must_use]
-pub fn crystal_system_to_index(cs: CrystalSystem) -> i32 {
-    CRYSTAL_SYSTEMS
-        .iter()
-        .position(|&candidate| candidate == cs)
-        .and_then(|idx| i32::try_from(idx).ok())
-        .unwrap_or(0)
-}
-
-/// Inverse of [`optical_character_from_index`] -- see [`crystal_system_to_index`]'s
-/// own doc comment for why the pre-fill needs this direction too.
-#[must_use]
-pub fn optical_character_to_index(oc: OpticalCharacter) -> i32 {
-    OPTICAL_CHARACTERS
-        .iter()
-        .position(|&candidate| candidate == oc)
-        .and_then(|idx| i32::try_from(idx).ok())
-        .unwrap_or(0)
-}
-
-/// Whether `optical_character` is one of the two biaxial variants -- the only case
-/// `biaxial_delta_beta_alpha` means anything (see that field's own doc comment on
-/// `GemMaterial`) and the only case the dialog's delta-beta-alpha control is enabled
-/// for.
-#[must_use]
-pub const fn is_biaxial(oc: OpticalCharacter) -> bool {
-    matches!(
-        oc,
-        OpticalCharacter::BiaxialPositive | OpticalCharacter::BiaxialNegative
-    )
-}
 
 /// Builds a `GemMaterial` from a persisted `CustomMaterialRow`.
 ///
@@ -155,94 +78,85 @@ pub fn library_material(row: &CustomMaterialRow) -> LibraryMaterial<'_> {
     }
 }
 
-/// The stored default crystal orientation of the custom material called `name` (the match is
-/// case-insensitive, as the catalogue lookup is), straight from its library row: `Some` only
-/// when its tilt and azimuth are both stored, so a "Set, tilt 0" default is told apart from a
-/// plain material. `None` for a built-in or unknown material. The cutting sheet and Cutting
-/// Mode pass it on, since the axes baked into the material cannot show it.
+/// The warning to show after the library's custom materials are loaded: the first material
+/// whose stored color zones could not be used (`zone_problem`: its name and the reason) and
+/// the first whose per-axis curves are not used. `None` when there is neither.
 #[must_use]
-pub fn stored_default_orientation(
+pub fn library_load_warning(
+    zone_problem: Option<&(String, String)>,
     rows: &[CustomMaterialRow],
-    name: &str,
-) -> Option<pleochroma_cut_core::CrystalOrientation> {
-    rows.iter()
-        .find(|row| row.name.eq_ignore_ascii_case(name))
-        .and_then(|row| library_material(row).default_orientation())
+) -> Option<String> {
+    let zones = zone_problem.map(|(name, sentence)| {
+        if name.is_empty() {
+            sentence.clone()
+        } else {
+            format!(
+                "The zones of '{name}' could not be used; it renders in its base color. \
+                 ({sentence})"
+            )
+        }
+    });
+    let curves = rows
+        .iter()
+        .find_map(|row| library_material(row).unused_curves_sentence());
+    let sentences: Vec<String> = zones.into_iter().chain(curves).collect();
+    (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
-/// [`stored_default_orientation`] read from the library, for the design's own material; `None`
-/// when the design names none or the library cannot be read.
-#[must_use]
+/// The stored default crystal orientation of the design's own custom material, straight from its
+/// library row: `Some` only when its tilt and azimuth are both stored, so a "Set, tilt 0"
+/// default is told apart from a plain material. The cutting sheet and Cutting Mode pass it on,
+/// since the axes baked into the material cannot show it.
+///
+/// `Ok(None)` means that no default is stored, also for a built-in or unknown material and for
+/// a design that names none. A caller must not go on after an error: only this row says that a
+/// default of tilt 0 was set.
+///
+/// # Errors
+///
+/// Returns an error when the library cannot be read.
 pub fn stored_default_orientation_of(
     db: &std::sync::Mutex<Database>,
     design: &pleochroma_cut_core::Design,
-) -> Option<pleochroma_cut_core::CrystalOrientation> {
-    let name = design.material.name.as_deref()?;
+) -> anyhow::Result<Option<pleochroma_cut_core::CrystalOrientation>> {
+    let Some(name) = design.material.name.as_deref() else {
+        return Ok(None);
+    };
     let row = db
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_custom_material(name)
-        .ok()
-        .flatten()?;
-    library_material(&row).default_orientation()
+        .with_context(|| {
+            format!("The stored crystal orientation of '{name}' could not be read")
+        })?;
+    Ok(row.and_then(|row| library_material(&row).default_orientation()))
 }
 
-/// Test-only form of [`save_gem_material_fields`] without a dispersion model or render-physics
-/// columns.
-///
-/// Saves `material`'s name and crystal-optics fields via [`Database::save_custom_material`],
-/// with `crystal_system` and `optical_character` as their stored names.
-/// `biaxial_delta_beta_alpha` is stored as given (`None` for every non-biaxial material).
-///
-/// `ri`, `dispersion`, `birefringence` and `absorption_rgb` are passed loose because
-/// `GemMaterial::new_custom` expands each into a curve or tensor that cannot be inverted. The
-/// edit-buffer values are persisted as typed, so a later load rebuilds the identical material
-/// through the same constructor.
+/// Saves `material` with `fields` as the editor's save writes them. Test only.
 ///
 /// # Errors
 ///
 /// Returns whatever [`Database::save_custom_material`] returns.
 #[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the vault row's columns; a params struct would only move the list"
-)]
 pub fn save_gem_material(
     db: &Database,
     material: &GemMaterial,
-    ri: f32,
-    dispersion: f32,
-    birefringence: f32,
-    absorption_rgb: [f32; 3],
-    specific_gravity: Option<f32>,
-    color_recipe_json: Option<&str>,
+    fields: &MaterialSaveFields<'_>,
 ) -> anyhow::Result<()> {
-    save_gem_material_fields(
-        db,
+    db.save_custom_material(&material_params(
         material,
-        &MaterialSaveFields {
-            ri,
-            dispersion,
-            birefringence,
-            absorption_rgb,
-            specific_gravity,
-            color_recipe_json,
-            dispersion_model_json: None,
-            absorption_bands_json: None,
-            c_axis_tilt_deg: None,
-            c_axis_azimuth_deg: None,
-            c_axis_second_azimuth_deg: None,
-            per_axis_dispersion_json: None,
-            inclusion_families_json: None,
-            structure_json: None,
-            gem_data_json: None,
-        },
-    )
+        fields,
+        Some(material.crystal_system),
+    ))
 }
 
-/// The editor values [`save_gem_material_fields`] stores next to a material's crystal
-/// optics: the loose scalars [`save_gem_material`] documents, plus the dispersion model.
-#[derive(Debug, Clone, Copy)]
+/// The editor values a save stores next to a material's crystal optics.
+///
+/// `ri`, `dispersion`, `birefringence` and `absorption_rgb` are passed loose because
+/// `GemMaterial::new_custom` expands each into a curve or tensor that cannot be inverted. The
+/// edit-buffer values are persisted as typed, so a later load rebuilds the identical material
+/// through the same constructor.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct MaterialSaveFields<'a> {
     /// The refractive index (`n_d` of the model when `dispersion_model_json` is set).
     pub ri: f32,
@@ -260,8 +174,8 @@ pub struct MaterialSaveFields<'a> {
     /// The dispersion model as the JSON `dispersion_model_to_json` writes, or `None` for
     /// the plain refractive-index-and-dispersion path.
     pub dispersion_model_json: Option<&'a str>,
-    /// The body colour bands as the JSON `absorption_bands_to_json` writes; `None` means no bands,
-    /// and the triple colours the material.
+    /// The body color bands as the JSON `absorption_bands_to_json` writes; `None` means no bands,
+    /// and the triple colors the material.
     pub absorption_bands_json: Option<&'a str>,
     /// The default crystal-axis tilt in degrees, or `None` for the material's built-in axis.
     pub c_axis_tilt_deg: Option<f32>,
@@ -270,63 +184,39 @@ pub struct MaterialSaveFields<'a> {
     /// The default Second Axis turn in degrees of a biaxial material, or `None`.
     pub c_axis_second_azimuth_deg: Option<f32>,
     /// The per-axis dispersion curves as the JSON `per_axis_dispersion_to_json` writes. `None`
-    /// keeps what the library row already holds (a save that does not author the curves must
-    /// not erase them); blank text clears them.
+    /// or blank text clears the column. A caller that wants to keep a stored value passes it.
     pub per_axis_dispersion_json: Option<&'a str>,
-    /// The oriented inclusion families as the JSON `inclusion_families_to_json` writes; `None`
-    /// keeps the stored value, blank text clears it, as for the curves.
+    /// The oriented inclusion families as the JSON `inclusion_families_to_json` writes. `None`
+    /// or blank text clears the column. A caller that wants to keep a stored value passes it.
     pub inclusion_families_json: Option<&'a str>,
-    /// The play-of-color choice as the JSON `structure_spec_to_json` writes; same rules as the
-    /// inclusion families.
+    /// The play-of-color choice as the JSON `structure_spec_to_json` writes. `None` or blank
+    /// text clears the column. A caller that wants to keep a stored value passes it.
     pub structure_json: Option<&'a str>,
-    /// The gem data the user entered as the JSON of a [`CustomGemDataTable`]. `None` keeps the
-    /// stored value (a save that does not author gem data must not erase it); blank text clears
-    /// it.
+    /// The entered gem data as JSON. `None` or blank text clears the column. A caller that
+    /// wants to keep a stored value passes it.
     pub gem_data_json: Option<&'a str>,
 }
 
-/// The text a save writes for one of the render-physics columns: `new` when it holds text, `None`
-/// when it is blank (an explicit clear), and the `stored` value when the save says nothing.
-fn carried<'a>(new: Option<&'a str>, stored: Option<&'a str>) -> Option<&'a str> {
-    match new {
-        Some(text) if text.trim().is_empty() => None,
-        Some(text) => Some(text),
-        None => stored,
-    }
+/// `text` as a column stores it: `None` when it is blank.
+fn filled(text: Option<&str>) -> Option<&str> {
+    text.filter(|t| !t.trim().is_empty())
 }
 
-/// Saves `material` with the editor's values ([`MaterialSaveFields`]), including the dispersion
-/// model and the render-physics columns.
-///
-/// # Errors
-///
-/// Returns whatever [`Database::save_custom_material`] returns.
-pub fn save_gem_material_fields(
-    db: &Database,
-    material: &GemMaterial,
-    fields: &MaterialSaveFields<'_>,
-) -> anyhow::Result<()> {
-    // The row being replaced, for the columns this save may leave alone. A read that fails
-    // behaves like a row that is not there. Found without regard to letter case, as the vault
-    // finds the row this save rewrites.
-    let stored = db.get_custom_material(&material.name).ok().flatten();
-    db.save_custom_material(&CustomMaterialParams {
+pub(super) fn material_params<'a>(
+    material: &'a GemMaterial,
+    fields: &'a MaterialSaveFields<'a>,
+    recorded_system: Option<CrystalSystem>,
+) -> CustomMaterialParams<'a> {
+    CustomMaterialParams {
         name: &material.name,
         refractive_index: fields.ri,
         dispersion: fields.dispersion,
         birefringence: fields.birefringence,
         absorption_rgb: fields.absorption_rgb,
-        crystal_system: Some(crystal_system_name(material.crystal_system)),
+        crystal_system: recorded_system.map(crystal_system_name),
         optical_character: Some(optical_character_name(material.optical_character)),
         biaxial_delta_beta_alpha: material.biaxial_delta_beta_alpha,
-        // The dialog authors these only once its curve, inclusion and structure sections exist;
-        // until then a save keeps what the row holds (see `MaterialSaveFields`).
-        per_axis_dispersion_json: carried(
-            fields.per_axis_dispersion_json,
-            stored
-                .as_ref()
-                .and_then(|row| row.per_axis_dispersion_json.as_deref()),
-        ),
+        per_axis_dispersion_json: filled(fields.per_axis_dispersion_json),
         specific_gravity: fields.specific_gravity,
         color_recipe_json: fields.color_recipe_json,
         dispersion_model_json: fields.dispersion_model_json,
@@ -334,23 +224,10 @@ pub fn save_gem_material_fields(
         c_axis_tilt_deg: fields.c_axis_tilt_deg,
         c_axis_azimuth_deg: fields.c_axis_azimuth_deg,
         c_axis_second_azimuth_deg: fields.c_axis_second_azimuth_deg,
-        inclusion_families_json: carried(
-            fields.inclusion_families_json,
-            stored
-                .as_ref()
-                .and_then(|row| row.inclusion_families_json.as_deref()),
-        ),
-        structure_json: carried(
-            fields.structure_json,
-            stored
-                .as_ref()
-                .and_then(|row| row.structure_json.as_deref()),
-        ),
-        gem_data_json: carried(
-            fields.gem_data_json,
-            stored.as_ref().and_then(|row| row.gem_data_json.as_deref()),
-        ),
-    })
+        inclusion_families_json: filled(fields.inclusion_families_json),
+        structure_json: filled(fields.structure_json),
+        gem_data_json: filled(fields.gem_data_json),
+    }
 }
 
 /// `text` without surrounding blanks, `None` when nothing is left.
@@ -360,13 +237,18 @@ fn non_blank(text: Option<&String>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The gem data of `table` in the form the Stone tab card and the Material Reference show. A
-/// Mohs figure off the scale and a toughness word nobody knows read as not recorded, as the
-/// file's own checked views do. `None` when no field holds a value.
-#[must_use]
-pub fn custom_gem_data_from_table(table: &CustomGemDataTable) -> Option<CustomGemData> {
+/// Read both independently stored columns. A missing or unreadable gem table cannot hide
+/// a recorded crystal system, and an unknown system cannot erase the cutter's notes.
+pub(super) fn custom_gem_data_from_columns(
+    json: Option<&str>,
+    system: Option<&str>,
+) -> Option<CustomGemData> {
+    let table = json
+        .and_then(LibraryMaterial::decode_gem_data)
+        .unwrap_or_default();
     let rank = LibraryMaterial::toughness_from_rank;
     let data = CustomGemData {
+        crystal_system: system.and_then(crystal_system_from_name),
         mohs: table.mohs_range(),
         toughness: table
             .toughness_ranks()
@@ -379,27 +261,17 @@ pub fn custom_gem_data_from_table(table: &CustomGemDataTable) -> Option<CustomGe
     (data != CustomGemData::default()).then_some(data)
 }
 
-/// The gem data stored as `json` (a [`CustomGemDataTable`]); `None` for text that does not
-/// parse and for a table with no usable value.
-#[must_use]
-pub fn custom_gem_data_from_json(json: &str) -> Option<CustomGemData> {
-    LibraryMaterial::decode_gem_data(json).and_then(|table| custom_gem_data_from_table(&table))
-}
-
-/// The entries of `RenderContext::custom_material_gem_data` from custom-material rows: every row
-/// whose [`CustomMaterialRow::gem_data_json`] holds at least one usable value, paired with its
-/// name.
-///
-/// Like the specific gravity, the gem data is a side channel beside [`GemMaterial`]. It is
-/// rebuilt from the rows on every save, delete and startup load, so it never drifts from the
-/// library.
+/// The startup gem data for every row with usable gem facts or a recorded crystal system.
 #[must_use]
 pub fn custom_material_gem_data_from_rows(
     rows: &[CustomMaterialRow],
 ) -> Vec<(String, CustomGemData)> {
     rows.iter()
         .filter_map(|row| {
-            let data = custom_gem_data_from_json(row.gem_data_json.as_deref()?)?;
+            let data = custom_gem_data_from_columns(
+                row.gem_data_json.as_deref(),
+                row.crystal_system.as_deref(),
+            )?;
             Some((row.name.clone(), data))
         })
         .collect()
@@ -421,19 +293,17 @@ pub fn custom_material_physics_from_rows(rows: &[CustomMaterialRow]) -> Vec<Stri
         .collect()
 }
 
-/// The fluorescence of the custom materials in `rows` whose stored color mode is Physics,
+/// The own light sources of the custom materials in `rows` whose stored color mode is Physics,
 /// resolved from their recipes: the value of `RenderContext::custom_material_fluorescence`.
 /// Materials without an emitter are left out.
 #[must_use]
 pub fn custom_material_fluorescence_from_rows(
     rows: &[CustomMaterialRow],
 ) -> Vec<(String, Arc<Fluorescence>)> {
-    let catalogue = ChromophoreCatalogue::global();
     rows.iter()
         .filter_map(|row| {
-            let mode = ColorMode::from_json(row.color_recipe_json.as_deref()?)?;
-            let glow = mode.fluorescence(catalogue);
-            (!glow.is_empty()).then(|| (row.name.clone(), Arc::new(glow)))
+            let glow = recipe_fluorescence(row.color_recipe_json.as_deref())?;
+            Some((row.name.clone(), Arc::new(glow)))
         })
         .collect()
 }
@@ -459,70 +329,39 @@ pub fn custom_material_specific_gravity_from_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pleochroma::optics::materials::OpticalCharacter;
     use pleochroma_cut_core::{
-        material::{crystal_system_from_name, optical_character_from_name},
-        native::dispersion_model_from_json,
+        material::optical_character_from_name, native::dispersion_model_from_json,
     };
+    use pleochroma_editor::material_editor::form::{
+        crystal_system_from_index, optical_character_from_index,
+    };
+    use std::collections::BTreeSet;
 
     #[test]
     fn crystal_system_str_round_trips_all_seven_variants() {
-        for cs in CRYSTAL_SYSTEMS {
+        let systems: Vec<_> = (0..7).filter_map(crystal_system_from_index).collect();
+        assert_eq!(systems.len(), 7);
+        let mut names = BTreeSet::new();
+        for cs in systems {
             let s = crystal_system_name(cs);
             assert_eq!(crystal_system_from_name(s), Some(cs), "variant={cs:?}");
+            names.insert(s);
         }
+        assert_eq!(names.len(), 7, "{names:?}");
     }
 
     #[test]
     fn optical_character_str_round_trips_all_five_variants() {
-        for oc in OPTICAL_CHARACTERS {
+        let characters: Vec<_> = (0..5).filter_map(optical_character_from_index).collect();
+        assert_eq!(characters.len(), 5);
+        let mut names = BTreeSet::new();
+        for oc in characters {
             let s = optical_character_name(oc);
             assert_eq!(optical_character_from_name(s), Some(oc), "variant={oc:?}");
+            names.insert(s);
         }
-    }
-
-    #[test]
-    fn crystal_system_index_matches_the_declared_enum_order() {
-        // `material_editor_dialog.slint`'s crystal-system `ComboBox` lists the seven
-        // options in exactly this order -- pins the mapping so a reordering of either
-        // side is caught here rather than silently mis-mapping a saved index.
-        for (idx, cs) in CRYSTAL_SYSTEMS.iter().enumerate() {
-            assert_eq!(
-                crystal_system_from_index(i32::try_from(idx).unwrap()),
-                Some(*cs),
-                "idx={idx}"
-            );
-        }
-    }
-
-    #[test]
-    fn optical_character_index_matches_the_declared_enum_order() {
-        for (idx, oc) in OPTICAL_CHARACTERS.iter().enumerate() {
-            assert_eq!(
-                optical_character_from_index(i32::try_from(idx).unwrap()),
-                Some(*oc),
-                "idx={idx}"
-            );
-        }
-    }
-
-    #[test]
-    fn crystal_system_to_index_round_trips_through_from_index_for_every_variant() {
-        for cs in CRYSTAL_SYSTEMS {
-            let idx = crystal_system_to_index(cs);
-            assert_eq!(crystal_system_from_index(idx), Some(cs), "variant={cs:?}");
-        }
-    }
-
-    #[test]
-    fn optical_character_to_index_round_trips_through_from_index_for_every_variant() {
-        for oc in OPTICAL_CHARACTERS {
-            let idx = optical_character_to_index(oc);
-            assert_eq!(
-                optical_character_from_index(idx),
-                Some(oc),
-                "variant={oc:?}"
-            );
-        }
+        assert_eq!(names.len(), 5, "{names:?}");
     }
 
     #[test]
@@ -533,15 +372,6 @@ mod tests {
         assert_eq!(crystal_system_from_index(99), None);
         assert_eq!(optical_character_from_index(-1), None);
         assert_eq!(optical_character_from_index(99), None);
-    }
-
-    #[test]
-    fn is_biaxial_is_true_only_for_the_two_biaxial_variants() {
-        assert!(is_biaxial(OpticalCharacter::BiaxialPositive));
-        assert!(is_biaxial(OpticalCharacter::BiaxialNegative));
-        assert!(!is_biaxial(OpticalCharacter::Isotropic));
-        assert!(!is_biaxial(OpticalCharacter::UniaxialPositive));
-        assert!(!is_biaxial(OpticalCharacter::UniaxialNegative));
     }
 
     /// A row whose three crystal-optics fields are `None` must produce the same `GemMaterial`
@@ -691,6 +521,46 @@ mod tests {
         assert!((entries[0].1 - 3.9_f64).abs() < 1e-6);
     }
 
+    #[test]
+    fn a_library_that_cannot_be_read_is_not_a_material_without_a_default() {
+        let named = |name: Option<&str>| {
+            let mut design = pleochroma_cut_core::Design::concave_fixture();
+            design.material.name = name.map(str::to_owned);
+            design
+        };
+        let good = test_libraries::Library::with_two_materials();
+        let ask = |name: Option<&str>| {
+            stored_default_orientation_of(&good.db, &named(name)).expect("read")
+        };
+        assert_eq!(
+            ask(Some("blue fan")),
+            Some(pleochroma_cut_core::CrystalOrientation::from_angles(
+                0.0, 0.0, None
+            ))
+        );
+        assert_eq!(ask(Some("Plain")), None);
+        assert_eq!(ask(Some("Sapphire")), None);
+        assert_eq!(ask(None), None);
+
+        let broken = test_libraries::Library::unreadable();
+        let error = stored_default_orientation_of(&broken.db, &named(Some("Blue Fan")))
+            .expect_err("the table is gone");
+        assert!(
+            format!("{error:#}")
+                .starts_with("The stored crystal orientation of 'Blue Fan' could not be read"),
+            "{error:#}"
+        );
+        let unnamed = stored_default_orientation_of(&broken.db, &named(None)).expect("no read");
+        assert_eq!(unnamed, None);
+    }
+
+    #[test]
+    fn blank_text_is_no_text() {
+        assert_eq!(filled(None), None);
+        assert_eq!(filled(Some(" \n")), None);
+        assert_eq!(filled(Some(" x ")), Some(" x "));
+    }
+
     // --- dispersion model column ---
 
     const BK7_JSON: &str = r#"{"kind":"sellmeier3","b":[1.0396122,0.23179235,1.0104694],"c":[0.006000699,0.020017914,103.56065]}"#;
@@ -779,7 +649,7 @@ mod tests {
             structure_json: None,
             gem_data_json: None,
         };
-        save_gem_material_fields(&db, &material, &fields).expect("save");
+        save_gem_material(&db, &material, &fields).expect("save");
         let rows = db.get_custom_materials().expect("read");
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -793,8 +663,16 @@ mod tests {
         assert!((rows[0].dispersion - model.delta_f_c()).abs() < 1e-6);
 
         // Back to the plain path: the plain save writes no model.
-        save_gem_material(&db, &material, 1.5168, 0.008, 0.0, [0.0; 3], None, None)
-            .expect("save plain");
+        save_gem_material(
+            &db,
+            &material,
+            &MaterialSaveFields {
+                ri: 1.5168,
+                dispersion: 0.008,
+                ..MaterialSaveFields::default()
+            },
+        )
+        .expect("save plain");
         let rows = db.get_custom_materials().expect("read again");
         assert_eq!(rows[0].dispersion_model_json, None);
     }
@@ -802,3 +680,5 @@ mod tests {
 
 #[cfg(test)]
 mod physics_tests;
+#[cfg(test)]
+pub mod test_libraries;

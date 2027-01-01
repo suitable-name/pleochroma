@@ -9,6 +9,8 @@ export component SearchInput inherits Rectangle {
     in property <string> placeholder-text;
     // Called on every change, with the new text (as `LineEdit.edited`).
     callback edited(string);
+    // Asked for every key before the field uses it; `accept` keeps the key from the field.
+    callback key_pressed(KeyEvent) -> EventResult;
     // The input has the keyboard focus (a click, Tab or `focus-input`). A host that reacts to
     // the focus watches this property from outside any popup.
     out property <bool> focused: input.has-focus;
@@ -51,5 +53,6 @@ export component SearchInput inherits Rectangle {
         // screen reader and the UI tests; this element exposes none of them a second time.
         accessible-role: none;
         edited => { root.edited(self.text); }
+        key-pressed(event) => { return root.key_pressed(event); }
     }
 }

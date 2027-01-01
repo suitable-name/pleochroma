@@ -1,6 +1,7 @@
 //! [`ChunkPlanner`]: which sample range each render Worker traces next, sized from
 //! measured chunk times.
 
+use pleochroma::cast::f64_to_u32;
 use std::collections::BTreeSet;
 
 use super::partition_len;
@@ -173,12 +174,9 @@ impl ChunkPlanner {
 
     /// Passes defined so far.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "const fn cannot use try_from; a plan holds a few dozen passes, far below u32::MAX"
-    )]
-    pub const fn planned_passes(&self) -> u32 {
-        self.passes.len() as u32
+    pub fn planned_passes(&self) -> u32 {
+        // A plan holds a few dozen passes, far below `u32::MAX`.
+        u32::try_from(self.passes.len()).unwrap_or(u32::MAX)
     }
 
     /// `true` once every planned pass is merged and nothing more will be planned.
@@ -233,11 +231,7 @@ impl ChunkPlanner {
     pub fn next_gpu_pass(&mut self) -> Option<(u64, u32, u32)> {
         for i in 0..self.passes.len() {
             if self.pass_owners[i] == PassOwner::Cpu {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "a plan holds a few dozen passes, far below u32::MAX"
-                )]
-                let pass_u32 = i as u32;
+                let pass_u32 = u32::try_from(i).unwrap_or(u32::MAX);
                 // Unassigned: no partition was ever handed this pass.
                 let unassigned = self.served.iter().all(|s| !s.contains(&pass_u32));
                 if unassigned {
@@ -253,11 +247,7 @@ impl ChunkPlanner {
         }
         let offset = self.planned_spp();
         let spp = self.next_gpu_pass_spp().min(remaining);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a plan holds a few dozen passes, far below u32::MAX"
-        )]
-        let pass_index = self.passes.len() as u32;
+        let pass_index = self.planned_passes();
         self.passes.push((offset, spp));
         self.pass_owners.push(PassOwner::Gpu);
         Some((u64::from(pass_index), offset, spp))
@@ -272,13 +262,8 @@ impl ChunkPlanner {
             self.pass_owners[pass_index] = PassOwner::Cpu;
             for next in &mut self.next_pass {
                 if *next as usize > pass_index {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "pass_index was verified from usize below pass_owners.len()"
-                    )]
-                    {
-                        *next = pass_index as u32;
-                    }
+                    // `pass_index` is below `pass_owners.len()`.
+                    *next = u32::try_from(pass_index).unwrap_or(u32::MAX);
                 }
             }
         }
@@ -291,10 +276,6 @@ impl ChunkPlanner {
         if samples == 0 || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
             return;
         }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "samples fit comfortably within f64 precision for rate calculation"
-        )]
         let rate_sample = samples as f64 / elapsed_ms;
         self.gpu_rate = Some(self.gpu_rate.map_or(rate_sample, |old| {
             RATE_SMOOTHING.mul_add(rate_sample - old, old)
@@ -310,15 +291,11 @@ impl ChunkPlanner {
             return 1;
         };
         let pixels = f64::from(self.pixel_count.max(1));
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the value is rounded and clamped to 1.0..=MAX_CHUNK_SPP before the cast"
-        )]
-        let sized = (EW_GPU_TARGET_PASS_MS * gpu_rate / pixels)
-            .round()
-            .clamp(1.0, f64::from(MAX_CHUNK_SPP)) as u32;
-        sized
+        f64_to_u32(
+            (EW_GPU_TARGET_PASS_MS * gpu_rate / pixels)
+                .round()
+                .clamp(1.0, f64::from(MAX_CHUNK_SPP)),
+        )
     }
 
     /// The owner of pass `pass_index`.
@@ -388,15 +365,12 @@ impl ChunkPlanner {
         };
         let pixels = self.pixel_count.div_ceil(self.partitions);
         let ms_per_spp = slowest * f64::from(pixels);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the value is floored and clamped to 1.0..=MAX_CHUNK_SPP before the cast"
-        )]
         let sized = if ms_per_spp > 0.0 {
-            (TARGET_CHUNK_MS / ms_per_spp)
-                .floor()
-                .clamp(1.0, f64::from(MAX_CHUNK_SPP)) as u32
+            f64_to_u32(
+                (TARGET_CHUNK_MS / ms_per_spp)
+                    .floor()
+                    .clamp(1.0, f64::from(MAX_CHUNK_SPP)),
+            )
         } else {
             MAX_CHUNK_SPP
         };

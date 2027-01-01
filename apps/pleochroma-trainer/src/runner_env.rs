@@ -5,7 +5,7 @@ use pleochroma::optics::raytracer::LightingPreset;
 use pleochroma_ai::{
     env::{
         ContinuousTierAction, EnvError, GemstoneObservation, GemstoneRlEnv, OptimizerEnv,
-        OptimizerEnvConfig, OracleOutcome, RetargetEnv, RetargetEnvConfig, Step, StepWork,
+        OptimizerEnvConfig, RetargetEnv, RetargetEnvConfig, StagedWorkError, Step, StepWork,
         TeacherLabel, TeacherLabelWork, TierProbe, TierProbeWork, recovery::EpisodeSnapshot,
     },
     model::TrainingMode,
@@ -14,7 +14,9 @@ use pleochroma_cut_core::{
     Design, ObjectiveWeights, ResolvedMaterial, ShapeTarget, optimize::ObjectiveFidelity,
 };
 
-use super::{MaterialLabel, RunConfig, RunnerError, draws_same_material};
+#[cfg(feature = "gui")]
+use super::MaterialLabel;
+use super::{RunConfig, RunnerError, draws_same_material};
 use crate::dataset::{MINERAL_SPECTRUM, find_spectrum_entry, resolve_entry, sample_target};
 
 /// One environment of either kind.
@@ -25,6 +27,7 @@ pub(super) enum EnvKind {
 }
 
 impl EnvKind {
+    #[cfg(any(feature = "gui", test))]
     pub(super) fn set_execution(
         &mut self,
         execution: std::sync::Arc<pleochroma_ai::env::EnvExecution>,
@@ -83,7 +86,10 @@ impl EnvKind {
         }
     }
 
-    pub(super) fn complete_tier_probe(&self, work: TierProbeWork) -> TierProbe {
+    pub(super) fn complete_tier_probe(
+        &self,
+        work: TierProbeWork,
+    ) -> Result<TierProbe, StagedWorkError> {
         match self {
             Self::Optimizer(e) => e.complete_tier_probe(work),
             Self::Retarget(e) => e.complete_tier_probe(work),
@@ -107,56 +113,48 @@ impl EnvKind {
         &self,
         work: &mut TeacherLabelWork,
         parallel: &(dyn Fn() -> bool + Sync),
-    ) -> bool {
+    ) -> Result<bool, StagedWorkError> {
         match self {
             Self::Optimizer(e) => e.advance_teacher_label_adaptive(work, parallel),
             Self::Retarget(e) => e.advance_teacher_label_adaptive(work, parallel),
         }
     }
 
-    pub(super) fn complete_teacher_label(&self, work: TeacherLabelWork) -> TeacherLabel {
+    pub(super) fn complete_teacher_label(
+        &self,
+        work: TeacherLabelWork,
+    ) -> Result<TeacherLabel, StagedWorkError> {
         match self {
             Self::Optimizer(e) => e.complete_teacher_label(work),
             Self::Retarget(e) => e.complete_teacher_label(work),
         }
     }
 
-    pub(super) fn prepare_step_scaled_adaptive(
+    pub(super) fn prepare_step_scaled(
         &self,
         action: &ContinuousTierAction,
         scales: &[f64],
-        parallel: &(dyn Fn() -> bool + Sync),
     ) -> StepWork {
         match self {
-            Self::Optimizer(e) => e.prepare_step_scaled_adaptive(action, scales, parallel),
-            Self::Retarget(e) => e.prepare_step_scaled_adaptive(action, scales, parallel),
+            Self::Optimizer(e) => e.prepare_step_scaled(action, scales),
+            Self::Retarget(e) => e.prepare_step_scaled(action, scales),
         }
     }
 
-    pub(super) fn advance_step_adaptive(
-        &self,
-        work: &mut StepWork,
-        parallel: &(dyn Fn() -> bool + Sync),
-    ) -> bool {
+    pub(super) fn advance_step(&self, work: &mut StepWork) -> Result<bool, StagedWorkError> {
         match self {
-            Self::Optimizer(e) => e.advance_step_adaptive(work, parallel),
-            Self::Retarget(e) => e.advance_step_adaptive(work, parallel),
+            Self::Optimizer(e) => e.advance_step(work),
+            Self::Retarget(e) => e.advance_step(work),
         }
     }
 
-    pub(super) fn complete_step(&mut self, work: StepWork) -> Step<GemstoneObservation> {
+    pub(super) fn complete_step(
+        &mut self,
+        work: StepWork,
+    ) -> Result<Step<GemstoneObservation>, StagedWorkError> {
         match self {
             Self::Optimizer(e) => e.complete_step(work),
             Self::Retarget(e) => e.complete_step(work),
-        }
-    }
-
-    /// The oracle step along the score `slopes` of the current design (phase 2 of a labelled
-    /// pass); pure.
-    pub(super) fn oracle_outcome(&self, slopes: &[Option<f32>], scales: &[f64]) -> OracleOutcome {
-        match self {
-            Self::Optimizer(e) => e.oracle_outcome(slopes, scales),
-            Self::Retarget(e) => e.oracle_outcome(slopes, scales),
         }
     }
 
@@ -169,6 +167,7 @@ impl EnvKind {
     }
 
     /// The objective weights the environment scores with.
+    #[cfg(any(feature = "gui", test))]
     pub(super) fn weights(&self) -> &ObjectiveWeights {
         match self {
             Self::Optimizer(e) => e.weights(),
@@ -190,13 +189,29 @@ impl EnvKind {
         }
     }
 
-    pub(super) fn restore_episode(&mut self, snapshot: &EpisodeSnapshot) -> Result<(), EnvError> {
+    pub(super) fn restore_episode(
+        &mut self,
+        snapshot: &EpisodeSnapshot,
+        legacy: bool,
+    ) -> Result<(), EnvError> {
+        let bound = if legacy {
+            let source = self.source_material();
+            let target = match &*self {
+                Self::Optimizer(_) => source,
+                Self::Retarget(env) => &env.config().target_material,
+            };
+            snapshot.bind_verified_legacy_materials(source, target)?
+        } else {
+            None
+        };
+        let snapshot = bound.as_ref().unwrap_or(snapshot);
         match self {
             Self::Optimizer(env) => env.restore_episode(snapshot),
             Self::Retarget(env) => env.restore_episode(snapshot),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn step_count(&self) -> usize {
         match self {
             Self::Optimizer(env) => env.step_count(),
@@ -215,6 +230,13 @@ impl EnvKind {
         match self {
             Self::Optimizer(e) => e.current_score(),
             Self::Retarget(e) => e.current_score(),
+        }
+    }
+
+    pub(super) fn episode_limits(&self) -> (usize, f32) {
+        match self {
+            Self::Optimizer(env) => (env.config().max_steps, env.config().terminal_score),
+            Self::Retarget(env) => (env.config().max_steps, env.config().terminal_score),
         }
     }
 
@@ -277,7 +299,7 @@ pub(super) fn pick_target(
     };
     let (material, mut augmentation) = sampled_material(resolve_entry(&entry)?, seed);
     if design.render_effects.c_axis_override_enabled {
-        augmentation = "[authored stone frame overrides sampled target frame]".to_owned();
+        "[authored stone frame overrides sampled target frame]".clone_into(&mut augmentation);
     }
     Ok(Some(Target {
         name: entry.name.to_owned(),
@@ -380,6 +402,7 @@ pub(super) fn build_env(
 }
 
 /// Reconstructs a saved episode's immutable state without evaluating optics again.
+#[cfg(any(feature = "gui", test))]
 pub(super) fn build_env_from_episode(
     cfg: &RunConfig,
     design: &Design,
@@ -396,8 +419,40 @@ pub(super) fn build_env_from_episode(
         weights,
         context_seed,
         authored,
-        EpisodeStart::Recovery(snapshot, None),
+        EpisodeStart::Recovery(snapshot, None, None),
     )
+}
+
+/// Reconstructs training using the run's active physics route.
+pub(super) fn restore_training_env(
+    cfg: &RunConfig,
+    design: &Design,
+    target: Option<&Target>,
+    weights: ObjectiveWeights,
+    context_seed: u64,
+    authored: Option<&ResolvedMaterial>,
+    recovery: (
+        &EpisodeSnapshot,
+        Option<&std::sync::Arc<pleochroma_ai::env::EnvExecution>>,
+    ),
+) -> Result<EnvKind, EnvError> {
+    build_env_with_start(
+        cfg,
+        design,
+        target,
+        weights,
+        context_seed,
+        authored,
+        EpisodeStart::Recovery(recovery.0, None, recovery.1),
+    )
+}
+
+/// Saved episode and evaluation settings of [`build_eval_env_from_episode`].
+#[derive(Clone, Copy)]
+pub(super) struct EvalRecovery<'a> {
+    pub(super) snapshot: &'a EpisodeSnapshot,
+    pub(super) fidelity: ObjectiveFidelity,
+    pub(super) execution: Option<&'a std::sync::Arc<pleochroma_ai::env::EnvExecution>>,
 }
 
 /// Reconstructs validation with its own fidelity, retaining saved baseline measurements.
@@ -409,25 +464,21 @@ pub(super) fn build_eval_env_from_episode(
     weights: ObjectiveWeights,
     context_seed: u64,
     authored: Option<&ResolvedMaterial>,
-    snapshot: &EpisodeSnapshot,
-    evaluation: (
-        ObjectiveFidelity,
-        Option<&std::sync::Arc<pleochroma_ai::env::EnvExecution>>,
-    ),
+    recovery: EvalRecovery<'_>,
 ) -> Result<EnvKind, EnvError> {
-    let mut env = build_env_with_start(
+    build_env_with_start(
         cfg,
         design,
         target,
         weights,
         context_seed,
         authored,
-        EpisodeStart::Recovery(snapshot, Some(evaluation.0)),
-    )?;
-    if let Some(execution) = evaluation.1 {
-        env.set_execution(std::sync::Arc::clone(execution));
-    }
-    Ok(env)
+        EpisodeStart::Recovery(
+            recovery.snapshot,
+            Some(recovery.fidelity),
+            recovery.execution,
+        ),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -436,7 +487,11 @@ enum EpisodeStart<'a> {
         Option<ObjectiveFidelity>,
         Option<&'a std::sync::Arc<pleochroma_ai::env::EnvExecution>>,
     ),
-    Recovery(&'a EpisodeSnapshot, Option<ObjectiveFidelity>),
+    Recovery(
+        &'a EpisodeSnapshot,
+        Option<ObjectiveFidelity>,
+        Option<&'a std::sync::Arc<pleochroma_ai::env::EnvExecution>>,
+    ),
 }
 
 fn build_env_with_start(
@@ -450,7 +505,7 @@ fn build_env_with_start(
 ) -> Result<EnvKind, EnvError> {
     let fidelity = match start {
         EpisodeStart::Fresh(fidelity, _) => fidelity.unwrap_or(cfg.train_fidelity),
-        EpisodeStart::Recovery(_, fidelity) => {
+        EpisodeStart::Recovery(_, fidelity, _) => {
             fidelity.unwrap_or_else(|| super::config::training_fidelity(cfg, context_seed))
         }
     };
@@ -476,8 +531,22 @@ fn build_env_with_start(
             EpisodeStart::Fresh(_, execution) => {
                 RetargetEnv::new_with_execution(design.clone(), config, execution.cloned())
             }
-            EpisodeStart::Recovery(saved, _) => {
-                RetargetEnv::from_episode(design.clone(), config, saved)
+            EpisodeStart::Recovery(saved, _, execution) => {
+                let source =
+                    config
+                        .source_material_override
+                        .as_ref()
+                        .ok_or(EnvError::InvalidConfig(
+                            "trainer recovery requires a resolved source material",
+                        ))?;
+                let bound =
+                    saved.bind_verified_legacy_materials(source, &config.target_material)?;
+                RetargetEnv::from_episode_with_execution(
+                    design.clone(),
+                    config,
+                    bound.as_ref().unwrap_or(saved),
+                    execution.cloned(),
+                )
             }
         }
         .map(|e| EnvKind::Retarget(Box::new(e)))
@@ -504,8 +573,21 @@ fn build_env_with_start(
             EpisodeStart::Fresh(_, execution) => {
                 OptimizerEnv::new_with_execution(design.clone(), config, execution.cloned())
             }
-            EpisodeStart::Recovery(saved, _) => {
-                OptimizerEnv::from_episode(design.clone(), config, saved)
+            EpisodeStart::Recovery(saved, _, execution) => {
+                let source =
+                    config
+                        .source_material_override
+                        .as_ref()
+                        .ok_or(EnvError::InvalidConfig(
+                            "trainer recovery requires a resolved source material",
+                        ))?;
+                let bound = saved.bind_verified_legacy_materials(source, source)?;
+                OptimizerEnv::from_episode_with_execution(
+                    design.clone(),
+                    config,
+                    bound.as_ref().unwrap_or(saved),
+                    execution.cloned(),
+                )
             }
         }
         .map(|e| EnvKind::Optimizer(Box::new(e)))
@@ -524,9 +606,13 @@ pub(super) fn sampled_context(seed: u64) -> (Option<ShapeTarget>, LightingPreset
         LightingPreset::Aset,
     ];
     let mut shape_rng = pleochroma_ai::model::Prng::from_stream(seed, 0x5348_4150_455f_5447);
-    let table = 35.0 + f64::from(shape_rng.next_f32()) * 40.0;
-    let ratio = 0.15 + f64::from(shape_rng.next_f32()) * 0.65;
-    let weight = 0.1 + shape_rng.next_f32() * 1.9;
+    // The product is bound before the offset so the arithmetic stays `(a * b) + c`.
+    let table_span = f64::from(shape_rng.next_f32()) * 40.0;
+    let table = 35.0 + table_span;
+    let ratio_span = f64::from(shape_rng.next_f32()) * 0.65;
+    let ratio = 0.15 + ratio_span;
+    let weight_span = shape_rng.next_f32() * 1.9;
+    let weight = 0.1 + weight_span;
     let shape_target = match shape_rng.next_index(4) {
         0 => None,
         1 => Some(ShapeTarget {
@@ -595,7 +681,9 @@ pub(super) struct Slot {
     pub(super) position: EpisodePosition,
     /// Index into the data set's `entries`.
     pub(super) entry: usize,
+    #[cfg(feature = "gui")]
     pub(super) src: MaterialLabel,
+    #[cfg(feature = "gui")]
     pub(super) tgt: MaterialLabel,
     pub(super) obs: GemstoneObservation,
 }

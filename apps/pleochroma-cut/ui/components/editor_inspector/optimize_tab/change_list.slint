@@ -1,0 +1,28 @@
+import { Theme } from "../../../theme.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { ColumnHead } from "../candidate_row.slint";
+
+// The tiers the picked candidate would change, and by how much. A tier whose angle follows a
+// relation says so under its name.
+export component ChangeList inherits VerticalLayout {
+    spacing: 2px;
+    Text { text: "Tiers This Would Change:"; font-size: 10px; font-weight: 700; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+    HorizontalLayout {
+        spacing: 4px;
+        ColumnHead { width: 28px; text: "#"; align_left: true; }
+        ColumnHead { horizontal-stretch: 1; text: "NAME"; align_left: true; }
+        ColumnHead { width: 52px; text: "FROM"; tip: "The tier's angle now, in degrees."; }
+        ColumnHead { width: 52px; text: "TO"; tip: "The angle this candidate gives the tier, in degrees."; }
+    }
+    for change in EditorModel.optimize_change_rows: HorizontalLayout {
+        spacing: 4px;
+        Text { width: 28px; text: change.tier_number; font-size: 11px; color: Theme.text-secondary; }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text { text: change.name == "" ? "(unnamed)" : change.name; font-size: 11px; color: Theme.text-secondary; overflow: elide; }
+            if change.follows != "": Text { text: change.follows; font-size: 9px; color: Theme.text-muted; overflow: elide; accessible-role: AccessibleRole.text; }
+        }
+        Text { width: 52px; horizontal-alignment: right; text: change.from_angle; font-size: 11px; color: Theme.text-muted; }
+        Text { width: 52px; horizontal-alignment: right; text: change.to_angle; font-size: 11px; font-weight: 600; color: Theme.text-primary; }
+    }
+}

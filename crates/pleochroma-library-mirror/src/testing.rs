@@ -4,7 +4,7 @@
 //! Compiled for this crate's own tests and, behind the `test-support` feature, for the tests of
 //! the crates that use it.
 
-use crate::transport::LibraryTransport;
+use crate::transport::{Failure, LibraryTransport};
 use pleochroma_net::{
     client::ClientError,
     library::{
@@ -185,6 +185,13 @@ impl FakeTransport {
 impl LibraryTransport for FakeTransport {
     type Error = ClientError;
 
+    fn failure(error: &ClientError) -> Failure {
+        match error {
+            ClientError::Net(_) => Failure::Dropped,
+            _ => Failure::Request,
+        }
+    }
+
     fn request(&self, req: &LibraryRequest) -> Result<LibraryResponse, ClientError> {
         if let Some(message) = &self.error_reply {
             return Ok(LibraryResponse::Error(ErrorMsg {
@@ -200,9 +207,11 @@ impl LibraryTransport for FakeTransport {
                     "mirror sync always pages via SearchPage now, never sends Search directly"
                 );
                 *self.last_search.borrow_mut() = Some(req.clone());
+                // As the worker: the first 1,000 rows, and the number of all matches.
                 Ok(LibraryResponse::SearchResults {
-                    items: self.search_result.clone(),
+                    items: self.search_result.iter().take(1000).cloned().collect(),
                     excluded_for_missing_curves: 0,
+                    matched_count: u32::try_from(self.search_result.len()).unwrap_or(u32::MAX),
                 })
             }
             LibraryRequest::SearchPage { cursor, .. } => Ok(self.answer_search_page(*cursor)),

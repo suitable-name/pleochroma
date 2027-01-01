@@ -3,7 +3,7 @@
 use super::{
     GatePhase, GpuGeometry, ProjectionMissReason, RequestCache,
     certificate::{Certificates, requested_shape_holds},
-    network::{Network, Plane, Probe, scratch_per_probe},
+    network::{Network, Probe, scratch_per_probe},
     projection_step,
 };
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
@@ -11,7 +11,6 @@ use pleochroma_cut_core::{
     Design,
     meet_preservation::{MeetPreservationBaseline, PreservationFacts, PreservationPolicy},
 };
-use rayon::prelude::*;
 #[cfg(feature = "cuda")]
 use std::sync::{OnceLock, atomic::AtomicBool};
 use std::{
@@ -19,15 +18,24 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+#[path = "projection_batches.rs"]
+mod batches;
 #[cfg(all(test, not(feature = "cuda")))]
 #[path = "projection_cache_tests.rs"]
 mod cache_tests;
+#[cfg(all(test, feature = "cuda"))]
+#[path = "projection_control.rs"]
+mod control;
+#[cfg(feature = "cuda")]
+#[path = "projection_proof.rs"]
+mod proof;
 #[path = "projection_search.rs"]
 mod search;
 
-pub(crate) struct Projection {
+pub struct Projection {
     backend: Arc<GpuGeometry>,
     network: Network,
+    turn: Option<TurnBaseline>,
     original: Design,
     free: Vec<usize>,
     masts: Vec<usize>,
@@ -55,38 +63,50 @@ pub(crate) struct Projection {
     parity: OnceLock<bool>,
     #[cfg(feature = "cuda")]
     failed: AtomicBool,
+    #[cfg(all(test, feature = "cuda"))]
+    pub(super) control: control::Verification,
 }
 
-#[cfg(feature = "cuda")]
-const ARRANGEMENT_REFUSAL: &str =
-    "An original junction has no possible candidate arrangement point.";
+/// CPU-captured travel allowances stay independent of the residual network.
+#[derive(Clone)]
+struct TurnBaseline {
+    scale: f64,
+    width: f64,
+    half_length: f64,
+    reaches: Vec<Option<f64>>,
+}
 
-/// Completed arrangement proofs an episode runs before judging whether they pay off.
-#[cfg(feature = "cuda")]
-const PROOF_TRIAL_RUNS: u64 = 64;
+impl TurnBaseline {
+    fn capture(network: &Network, width: f64) -> Self {
+        Self {
+            scale: network.scale,
+            width,
+            half_length: network.half_length,
+            reaches: network.reaches.clone(),
+        }
+    }
 
-/// Proofs keep running only while at least one in this many refutes. A refutation
-/// saves a ~50 ms CPU gate; a witnessed proof only adds its round trip.
-#[cfg(feature = "cuda")]
-const PROOF_MIN_REFUTATION_RATIO: u64 = 32;
+    fn travel(&self, original: &Design, candidate: &Design) -> f64 {
+        pleochroma_cut_core::meet_preservation::tangent_changes(original, candidate)
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, change)| change > 0.0)
+            .map(|(index, change)| {
+                self.reaches
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(self.half_length)
+                    * change
+            })
+            .fold(0.0, f64::max)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct TrustRegion<'a> {
-    origin: &'a [f64],
-    limits: &'a [f64],
     bounds: &'a BTreeMap<usize, (f64, f64)>,
     legal: &'a [(f64, f64)],
-}
-
-#[cfg(feature = "cuda")]
-fn same_plane_bits(left: &[Plane], right: &[Plane]) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|((a, ad), (b, bd))| {
-            a.x.to_bits() == b.x.to_bits()
-                && a.y.to_bits() == b.y.to_bits()
-                && a.z.to_bits() == b.z.to_bits()
-                && ad.to_bits() == bd.to_bits()
-        })
 }
 
 impl std::fmt::Debug for Projection {
@@ -98,18 +118,56 @@ impl std::fmt::Debug for Projection {
     }
 }
 
+/// Inputs for one immutable episode projection; prepared once per episode.
+pub struct PrepareParams<'a> {
+    pub original: &'a Design,
+    pub free: &'a [usize],
+    pub anchors: &'a BTreeSet<usize>,
+    pub vary_anchored: bool,
+    pub only_tiers: Option<&'a BTreeSet<usize>>,
+    pub baseline: Arc<MeetPreservationBaseline>,
+    pub policy: PreservationPolicy,
+    pub backend: Arc<GpuGeometry>,
+    pub original_solved: Option<&'a [SolvedTier]>,
+}
+
+fn mast_indices(
+    original: &Design,
+    anchors: &BTreeSet<usize>,
+    vary_anchored: bool,
+    only_tiers: Option<&BTreeSet<usize>>,
+) -> Vec<usize> {
+    (0..original.tiers.len())
+        .filter(|&i| {
+            vary_anchored
+                && original.tier_target(i).is_none()
+                && matches!(
+                    original.tiers[i].constraint,
+                    MeetConstraint::ScaleReference(_)
+                )
+                && (anchors.contains(&i) || original.tiers[i].angle_deg.abs() < 1e-8)
+                && only_tiers.is_none_or(|set| set.contains(&i))
+                && original.tiers[i].angle_deg.abs() < 89.999
+        })
+        .collect()
+}
+
 impl Projection {
-    pub(crate) fn prepare(
-        original: &Design,
-        free: &[usize],
-        anchors: &BTreeSet<usize>,
-        vary_anchored: bool,
-        only_tiers: Option<&BTreeSet<usize>>,
-        baseline: Arc<MeetPreservationBaseline>,
-        policy: PreservationPolicy,
-        backend: Arc<GpuGeometry>,
-        original_solved: Option<&[SolvedTier]>,
-    ) -> Option<Arc<Self>> {
+    pub(crate) fn prepare(params: PrepareParams<'_>) -> Option<Arc<Self>> {
+        let PrepareParams {
+            original,
+            free,
+            anchors,
+            vary_anchored,
+            only_tiers,
+            baseline,
+            policy,
+            backend,
+            original_solved,
+        } = params;
+        if backend.check_work().is_err() {
+            return None;
+        }
         if !original.concave_tiers.is_empty() {
             backend.unsupported("concave authored tiers require the original geometry projection");
             return None;
@@ -121,41 +179,47 @@ impl Projection {
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
-                backend.fail(format!("CUDA preservation network capture failed: {error}"));
+                if error != crate::gpu_solid::ENUMERATION_CANCELLED {
+                    backend.fail(format!("CUDA preservation network capture failed: {error}"));
+                }
                 return None;
             }
         };
-        let Some(mut network) = prepared else {
+        let Some(network) = prepared else {
             backend.unsupported(
                 "canonical network preparation failed for the original authored solve",
             );
             return None;
         };
-        network.width = baseline.width();
-        network.half_length = 0.5 * baseline.shape().aspect * baseline.width();
+        // A residual network captured with GPU clustering is unsuitable for
+        // measuring the seed or repair's turn. Reuse an existing CPU capture
+        // when possible, and use that same CPU capture for interval proof parity.
+        #[cfg(feature = "cuda")]
+        let cpu_network = if solid.is_some() {
+            Network::capture_with_solid(original, None).ok().flatten()
+        } else {
+            Some(network.clone())
+        };
+        #[cfg(feature = "cuda")]
+        let turn = cpu_network
+            .as_ref()
+            .map(|cpu| TurnBaseline::capture(cpu, baseline.width()));
+        #[cfg(not(feature = "cuda"))]
+        let turn = Some(TurnBaseline::capture(&network, baseline.width()));
+        if policy.bounds_follow_turn && turn.is_none() {
+            backend.unsupported("authoritative turn metadata could not be captured");
+            return None;
+        }
         if scratch_per_probe(&network) > 4 * 1024 * 1024 {
             backend.unsupported("one geometry probe exceeds the 32 MiB CUDA scratch budget");
             return None;
         }
-        let masts = (0..original.tiers.len())
-            .filter(|&i| {
-                vary_anchored
-                    && original.tier_target(i).is_none()
-                    && matches!(
-                        original.tiers[i].constraint,
-                        MeetConstraint::ScaleReference(_)
-                    )
-                    && (anchors.contains(&i) || original.tiers[i].angle_deg.abs() < 1e-8)
-                    && only_tiers.is_none_or(|set| set.contains(&i))
-                    && original.tiers[i].angle_deg.abs() < 89.999
-            })
-            .collect();
+        let masts = mast_indices(original, anchors, vary_anchored, only_tiers);
         backend.counters.prepared.fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "cuda")]
-        let proof_network = Network::capture_with_solid(original, None).ok().flatten();
         Some(Arc::new(Self {
             backend,
             network,
+            turn,
             original: original.clone(),
             free: free.to_vec(),
             masts,
@@ -166,7 +230,7 @@ impl Projection {
             #[cfg(feature = "cuda")]
             device: OnceLock::new(),
             #[cfg(feature = "cuda")]
-            proof_network,
+            proof_network: cpu_network,
             #[cfg(feature = "cuda")]
             proof_device: OnceLock::new(),
             #[cfg(feature = "cuda")]
@@ -179,187 +243,9 @@ impl Projection {
             parity: OnceLock::new(),
             #[cfg(feature = "cuda")]
             failed: AtomicBool::new(false),
+            #[cfg(all(test, feature = "cuda"))]
+            control: control::Verification::default(),
         }))
-    }
-
-    fn batch(
-        &self,
-        candidates: &[Design],
-        requested_travel: Option<f64>,
-    ) -> Result<Vec<Probe>, ProjectionMissReason> {
-        self.backend
-            .check()
-            .map_err(|_| ProjectionMissReason::ExecutionFailure)?;
-        let authored_count = candidates
-            .iter()
-            .filter(|design| !super::network::direct_masts(design))
-            .count();
-        self.backend
-            .counters
-            .authoring
-            .fetch_add(authored_count as u64, Ordering::Relaxed);
-        // The authored solve remains exact and independent per probe. Nested Rayon
-        // uses the existing rollout pool instead of creating another thread pool.
-        let authoring_started = std::time::Instant::now();
-        let valid: Vec<_> = if authored_count == 0 {
-            candidates
-                .iter()
-                .enumerate()
-                .filter_map(|(i, d)| Network::surfaces_for_probe(d).map(|p| (i, p)))
-                .collect()
-        } else {
-            candidates
-                .par_iter()
-                .enumerate()
-                .filter_map(|(i, d)| Network::surfaces_for_probe(d).map(|p| (i, p)))
-                .collect()
-        };
-        super::elapsed(&self.backend.counters.authoring_ns, authoring_started);
-        let (indices, planes): (Vec<_>, Vec<_>) = valid.into_iter().unzip();
-        if planes.iter().any(|p| p.len() != self.network.surfaces) {
-            return Err(ProjectionMissReason::PlaneProvenanceChanged);
-        }
-        let per = scratch_per_probe(&self.network);
-        let capacity = (4 * 1024 * 1024 / per).clamp(1, 64);
-        let mut result = vec![
-            Probe {
-                rows: None,
-                possible: true
-            };
-            candidates.len()
-        ];
-        for (offset, chunk) in planes.chunks(capacity).enumerate() {
-            let start = offset * capacity;
-            let limits: Option<Vec<_>> = requested_travel.map(|request| {
-                indices[start..start + chunk.len()]
-                    .iter()
-                    .map(|&i| {
-                        self.effective_policy(&candidates[i], request)
-                            .max_junction_displacement
-                            * self.network.scale
-                    })
-                    .collect()
-            });
-            // A residual's fast pinned-mast plane path is only an optimization;
-            // reject candidates only when it exactly matches production planes.
-            // Authored (non-direct) probes already used the exact solve itself
-            // (`surfaces_for_probe`), so solving them again would only repeat it.
-            #[cfg(feature = "cuda")]
-            let limits = if limits.is_some()
-                && indices[start..start + chunk.len()]
-                    .iter()
-                    .zip(chunk)
-                    .any(|(&i, fast)| {
-                        super::network::direct_masts(&candidates[i])
-                            && super::network::surfaces(&candidates[i])
-                                .is_none_or(|exact| !same_plane_bits(&exact, fast))
-                    }) {
-                None
-            } else {
-                limits
-            };
-            for (&i, row) in indices[offset * capacity..].iter().zip(
-                self.residual_chunk(chunk, limits.as_deref())
-                    .ok_or(ProjectionMissReason::ExecutionFailure)?,
-            ) {
-                result[i] = row;
-            }
-        }
-        Ok(result)
-    }
-
-    fn residual_chunk(&self, planes: &[Vec<Plane>], limits: Option<&[f64]>) -> Option<Vec<Probe>> {
-        #[cfg(feature = "cuda")]
-        if !self.failed.load(Ordering::Relaxed) {
-            // Residuals can use the GPU-captured network independently. A
-            // rejection proof additionally requires exact CPU baseline parity;
-            // clustering and slack can change discontinuously at a boundary.
-            let limits = limits.filter(|_| {
-                self.proof_network
-                    .as_ref()
-                    .is_some_and(|cpu| self.network.same_proof_metadata(cpu))
-            });
-            let device = self
-                .device
-                .get_or_init(|| self.backend.runtime.prepare(&self.network));
-            let residual_started = std::time::Instant::now();
-            let result = match device {
-                Ok(device) => self.backend.runtime.batch(
-                    &self.network,
-                    device,
-                    planes,
-                    limits,
-                    self.policy.fixed_outline,
-                    self.policy.lock_girdle_gauge,
-                ),
-                Err(error) => Err(error.clone()),
-            };
-            super::elapsed(&self.backend.counters.residual_ns, residual_started);
-            let failure = match result {
-                Ok(rows) => {
-                    self.backend
-                        .counters
-                        .batches
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.backend
-                        .counters
-                        .probes
-                        .fetch_add(rows.len() as u64, Ordering::Relaxed);
-                    // The first batch with a CPU reference checks its rows against an
-                    // independent f64 CPU reference within 2e-12 * (1 + |r|).
-                    let parity = self.parity.get().copied().unwrap_or_else(|| {
-                        let reference = planes.iter().zip(&rows).find_map(|(p, probe)| {
-                            self.network
-                                .residuals(p)
-                                .map(|cpu| (probe.rows.as_ref(), cpu))
-                        });
-                        let Some((row, cpu)) = reference else {
-                            return true;
-                        };
-                        *self.parity.get_or_init(|| {
-                            row.is_some_and(|row| {
-                                row.len() == cpu.len()
-                                    && row.iter().zip(cpu).all(|(a, b)| {
-                                        a.is_finite() && (a - b).abs() <= 2e-12 * (1.0 + b.abs())
-                                    })
-                            })
-                        })
-                    });
-                    if parity {
-                        // A singular basis is an invalid geometry probe, which the
-                        // CPU reference also returns as None. It is not a GPU fault.
-                        return Some(rows);
-                    }
-                    "CUDA geometry residuals failed the f64 CPU parity/finite contract".to_string()
-                }
-                Err(error) => error,
-            };
-            self.failed.store(true, Ordering::Relaxed);
-            self.backend.fail(failure);
-            return None;
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let _ = (planes, limits);
-            None
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            self.backend
-                .counters
-                .cpu_batches
-                .fetch_add(1, Ordering::Relaxed);
-            let _ = limits;
-            Some(
-                planes
-                    .iter()
-                    .map(|p| Probe {
-                        rows: self.network.residuals(p),
-                        possible: true,
-                    })
-                    .collect(),
-            )
-        }
     }
 
     fn materialize(
@@ -421,8 +307,12 @@ impl Projection {
         // using the public gate so its default own-turn allowance cannot widen it.
         let mut policy = self.policy;
         if policy.bounds_follow_turn {
-            let travel = requested_travel.min(self.network.turn_travel(&self.original, candidate));
-            policy = policy.for_turn(travel / self.network.width, travel / self.network.scale);
+            let turn = self
+                .turn
+                .as_ref()
+                .expect("turn policy requires CPU capture");
+            let travel = requested_travel.min(turn.travel(&self.original, candidate));
+            policy = policy.for_turn(travel / turn.width, travel / turn.scale);
             policy.bounds_follow_turn = false;
         }
         policy
@@ -441,7 +331,7 @@ impl Projection {
         phase: GatePhase,
     ) -> Result<PreservationFacts, (ProjectionMissReason, String)> {
         self.backend
-            .check()
+            .check_work()
             .map_err(|error| (ProjectionMissReason::ExecutionFailure, error))?;
         // One authoritative original-policy gate supplies both the certificate and
         // the exact authored solve consumed by subsequent optical evaluation.
@@ -456,127 +346,8 @@ impl Projection {
             return Err((ProjectionMissReason::OriginalGateRejected, error));
         }
         #[cfg(feature = "cuda")]
-        {
-            let started = std::time::Instant::now();
-            // A completed refutation depends on exact ordered production planes,
-            // not the authored f64 state that may sit on the same f32 plateau.
-            let over_budget = self
-                .proof_network
-                .as_ref()
-                .is_some_and(|network| network.arrangement_triples_within_budget().is_none());
-            // An episode whose proofs keep witnessing stops proving: each proof is a
-            // synchronous CUDA round trip in front of a CPU gate that then runs anyway.
-            // Its completed refutations stay in the cache below only while proving.
-            let unproductive = !over_budget && self.proofs_unproductive();
-            if unproductive {
-                self.backend
-                    .counters
-                    .arrangement_unproductive
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            // This immutable network cannot have completed proof-cache entries
-            // when over budget; skip the extra authored solve/plane packing too.
-            let planes = self
-                .proof_network
-                .as_ref()
-                .filter(|_| !over_budget && !unproductive)
-                .and_then(|_| super::network::surfaces(candidate));
-            if let Some(planes) = &planes
-                && self.arrangement_refutations.contains(planes)
-            {
-                self.certificates
-                    .insert_rejection(candidate, ARRANGEMENT_REFUSAL.into());
-                self.backend
-                    .counters
-                    .negative_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                super::elapsed(&self.backend.counters.arrangement_ns, started);
-                return Err((
-                    ProjectionMissReason::OriginalGateRejected,
-                    ARRANGEMENT_REFUSAL.into(),
-                ));
-            }
-            self.backend
-                .counters
-                .arrangement_probes
-                .fetch_add(1, Ordering::Relaxed);
-            let mut work = super::cuda::ArrangementWork::default();
-            // Use the production schedule path, not the faster residual-only
-            // approximation, because this result can avoid an authoritative gate.
-            let proof = if over_budget || unproductive {
-                Ok(super::cuda::ArrangementOutcome::Capacity)
-            } else if let (Some(network), Some(planes)) = (&self.proof_network, planes.as_deref()) {
-                // Only an in-budget search prepares immutable proof buffers.
-                let device = self
-                    .proof_device
-                    .get_or_init(|| self.backend.runtime.prepare(network));
-                match device {
-                    Ok(device) => self.backend.runtime.arrangement_proof(
-                        network,
-                        device,
-                        planes,
-                        &mut work,
-                        &|| self.backend.check(),
-                    ),
-                    Err(error) => Err(error.clone()),
-                }
-            } else {
-                Ok(super::cuda::ArrangementOutcome::Uncertain)
-            };
-            super::elapsed(&self.backend.counters.arrangement_ns, started);
-            self.backend
-                .counters
-                .arrangement_tiles
-                .fetch_add(work.tiles, Ordering::Relaxed);
-            self.backend
-                .counters
-                .arrangement_triples
-                .fetch_add(work.triples, Ordering::Relaxed);
-            if work.tiles > 0 {
-                self.proof_runs.fetch_add(1, Ordering::Relaxed);
-            }
-            match proof {
-                Ok(super::cuda::ArrangementOutcome::Refuted) => {
-                    self.proof_refuted.fetch_add(1, Ordering::Relaxed);
-                    if let Some(planes) = &planes {
-                        self.arrangement_refutations.insert_refuted(planes);
-                    }
-                    self.certificates
-                        .insert_rejection(candidate, ARRANGEMENT_REFUSAL.into());
-                    self.backend
-                        .counters
-                        .arrangement_refusals
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err((
-                        ProjectionMissReason::OriginalGateRejected,
-                        ARRANGEMENT_REFUSAL.into(),
-                    ));
-                }
-                Ok(super::cuda::ArrangementOutcome::Uncertain) => {
-                    self.backend
-                        .counters
-                        .arrangement_uncertain
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(super::cuda::ArrangementOutcome::Capacity) => {
-                    if !unproductive {
-                        self.backend
-                            .counters
-                            .arrangement_capacity_bypasses
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                Ok(super::cuda::ArrangementOutcome::Witnessed) => {
-                    self.backend
-                        .counters
-                        .arrangement_witnessed
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    self.backend.fail(error.clone());
-                    return Err((ProjectionMissReason::ExecutionFailure, error));
-                }
-            }
+        if self.arrangement_enabled() {
+            self.check_arrangement(candidate)?;
         }
         let started = std::time::Instant::now();
         let result = self
@@ -605,24 +376,13 @@ impl Projection {
         }
     }
 
-    /// Whether this episode's arrangement proofs have earned their round trips: after
-    /// [`PROOF_TRIAL_RUNS`] completed proofs, at least one in
-    /// [`PROOF_MIN_REFUTATION_RATIO`] must have refuted. Skipping a proof never
-    /// changes an outcome; the CPU gate then decides alone, as for large networks.
-    #[cfg(feature = "cuda")]
-    fn proofs_unproductive(&self) -> bool {
-        let runs = self.proof_runs.load(Ordering::Relaxed);
-        runs >= PROOF_TRIAL_RUNS
-            && self
-                .proof_refuted
-                .load(Ordering::Relaxed)
-                .saturating_mul(PROOF_MIN_REFUTATION_RATIO)
-                < runs
-    }
-
     #[cfg(test)]
     fn valid(&self, candidate: &Design, requested_travel: f64) -> Result<(), ProjectionMissReason> {
-        self.valid_at(candidate, requested_travel, GatePhase::FinalIterate)
+        self.valid_at(
+            candidate,
+            requested_travel,
+            GatePhase::ExplicitCertification,
+        )
     }
 
     fn valid_at(
@@ -701,7 +461,7 @@ impl Projection {
             .counters
             .projections
             .fetch_add(1, Ordering::Relaxed);
-        let result = if self.backend.check().is_err() {
+        let result = if self.backend.check_work().is_err() {
             Err(ProjectionMissReason::ExecutionFailure)
         } else if let Some(reason) = self.misses.get(proposal, bounds) {
             self.backend
@@ -711,7 +471,7 @@ impl Projection {
             Err(reason)
         } else {
             let result = self.project_inner(proposal, bounds);
-            if self.backend.check().is_err() {
+            if self.backend.check_work().is_err() {
                 Err(ProjectionMissReason::ExecutionFailure)
             } else {
                 if let Err(reason) = result.as_ref()
@@ -735,7 +495,7 @@ impl Projection {
         bounds: &BTreeMap<usize, (f64, f64)>,
     ) -> Result<Design, ProjectionMissReason> {
         self.backend
-            .check()
+            .check_work()
             .map_err(|_| ProjectionMissReason::ExecutionFailure)?;
         if proposal.tiers.len() != self.original.tiers.len() {
             return Err(ProjectionMissReason::InvalidSeed);
@@ -767,43 +527,61 @@ impl Projection {
         let seed = self
             .materialize(&seed, &origin, bounds)
             .ok_or(ProjectionMissReason::InvalidSeed)?;
-        let requested_travel = self.network.turn_travel(&self.original, &seed);
-        if self.certificates.facts(&seed).is_some() {
+        let requested_travel = self
+            .turn
+            .as_ref()
+            .map_or(0.0, |turn| turn.travel(&self.original, &seed));
+        let cached_rejection = if self.certificates.facts(&seed).is_some() {
             match self.valid_at(&seed, requested_travel, GatePhase::Seed) {
                 Ok(()) => return Ok(seed),
-                Err(
-                    ProjectionMissReason::OriginalGateRejected
-                    | ProjectionMissReason::RequestedLimitsRejected,
-                ) => {}
+                Err(reason @ ProjectionMissReason::RequestedLimitsRejected) => Some(reason),
                 Err(reason) => return Err(reason),
             }
-        }
+        } else {
+            None
+        };
         let mut first_batch = self.batch(std::slice::from_ref(&seed), Some(requested_travel))?;
         let first = first_batch
             .pop()
             .ok_or(ProjectionMissReason::UnusableSeedResidual)?;
-        // A seed whose rows already rule out acceptance goes straight to correction.
-        let rejection = if first
-            .rows
-            .as_deref()
-            .is_some_and(|rows| !self.may_pass_gate(rows))
-        {
-            self.backend.screened_gate();
-            None
+        let rejection = if cached_rejection.is_some() {
+            cached_rejection
         } else {
             match self.gate_probe(&seed, requested_travel, &first, GatePhase::Seed)? {
                 GateProbe::Accepted => return Ok(seed),
                 GateProbe::Rejected(reason) => Some(reason),
-                GateProbe::Impossible => None,
+                GateProbe::Impossible => Some(ProjectionMissReason::IntervalRefuted),
             }
         };
         if first.rows.is_none() {
-            return Err(ProjectionMissReason::UnusableSeedResidual);
+            return Err(
+                if Network::surfaces_for_probe(&seed)
+                    .is_some_and(|planes| planes.len() != self.network.surfaces)
+                {
+                    ProjectionMissReason::PlaneProvenanceChanged
+                } else {
+                    ProjectionMissReason::UnusableSeedResidual
+                },
+            );
         }
         self.correct(&seed, &origin, first, rejection, requested_travel, bounds)
     }
 
     fn gate_probe(
+        &self,
+        candidate: &Design,
+        requested_travel: f64,
+        probe: &Probe,
+        phase: GatePhase,
+    ) -> Result<GateProbe, ProjectionMissReason> {
+        let result = self.gate_probe_result(candidate, requested_travel, probe, phase);
+        #[cfg(all(test, feature = "cuda"))]
+        self.control
+            .record(candidate, requested_travel, phase, result);
+        result
+    }
+
+    fn gate_probe_result(
         &self,
         candidate: &Design,
         requested_travel: f64,

@@ -7,49 +7,22 @@
 
 use super::{
     HandleKind, ScreenPoint,
-    target::{HandleTarget, target_for},
+    target::{DrawnFrame, HandleTarget, handle_map, target_for},
+    test_support::pinned,
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta};
+use pleochroma_cut_core::{Design, PreformSpec, ScheduleMeta};
 use pleochroma_solid::{
     facet_map::FacetMap,
-    live_update::{Clock, DEFAULT_PREVIEW_BUDGET},
     preview::{
-        CameraPose, PreviewPipeline,
+        CameraPose, PreviewPipeline, ViewMode,
         view::{ReplanBasis, ReplanInputs, contain_fit, contain_pixel, plan_job},
     },
 };
 use std::sync::Arc;
 
-/// A clock that never advances: every tier here is pinned, so nothing is timed.
-struct ZeroClock;
-
-impl Clock for ZeroClock {
-    fn now_ms(&self) -> f64 {
-        0.0
-    }
-}
-
 /// A whole on-screen pixel coordinate; negative values saturate to 0.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "test anchors are on-screen coordinates; `as` saturates negatives to 0"
-)]
-const fn pixel(coordinate: f32) -> u32 {
-    coordinate as u32
-}
-
-fn pinned(name: &str, angle_deg: f64, indices: &[f64], mast: f64) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: indices.to_vec(),
-        constraint: MeetConstraint::ScaleReference(mast),
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
-    }
+fn pixel(coordinate: f32) -> u32 {
+    pleochroma::cast::f32_to_u32(coordinate)
 }
 
 /// A standard round brilliant, every tier pinned (so no solver runs).
@@ -69,7 +42,7 @@ fn brilliant() -> Design {
         ScheduleMeta {
             gemcad_version: "GemCad 5.0".to_string(),
             gear_teeth: 96,
-            gear_reference_angle: 0.0,
+            gear_index_offset: 0.0,
             symmetry_order: 8,
             mirror: true,
             refractive_index: 1.54,
@@ -96,9 +69,14 @@ const CROWN_MAIN: usize = 2;
 struct Shown {
     frame: pleochroma_solid::preview::RenderedFrame,
     map: FacetMap,
+    drawn: DrawnFrame,
 }
 
 fn shown(design: &Design) -> Shown {
+    shown_selecting(design, CROWN_MAIN)
+}
+
+fn shown_selecting(design: &Design, tier: usize) -> Shown {
     let mut pipeline = PreviewPipeline::new();
     let job = plan_job(ReplanInputs {
         design: Arc::new(design.clone()),
@@ -112,53 +90,61 @@ fn shown(design: &Design) -> Shown {
             distance: 2.4,
         },
         size: (640, 480),
-        selected_tier: Some(CROWN_MAIN),
+        selected_tier: Some(tier),
         custom_materials: &[],
-        view_mode: 0,
-        show_preform: true,
-        enlarged_panel: -1,
-        tier_cutoff: -1,
+        view_mode: ViewMode::Solid,
+        tint_preform: true,
+        enlarged_panel: None,
+        cut_steps: None,
     });
-    let frame = pipeline
-        .replan(job, DEFAULT_PREVIEW_BUDGET, &ZeroClock)
-        .expect("a closed solid draws a frame");
+    let frame = pipeline.replan(job).expect("a closed solid draws a frame");
     let masts = frame.solved.clone().expect("pinned tiers are solved");
-    let map = FacetMap::from_design(design, &masts);
-    Shown { frame, map }
+    let map = handle_map(design, &masts).expect("one mast per tier");
+    let drawn = DrawnFrame::of(&frame.tables, frame.held_over);
+    Shown { frame, map, drawn }
 }
 
 fn target_on(shown: &Shown, design: &Design, facet: u32) -> Option<HandleTarget> {
     let geometry = shown.frame.geometry.as_ref()?;
-    target_for(geometry, &shown.map, design, CROWN_MAIN, Some(facet), false)
+    target_for(
+        geometry,
+        shown.drawn,
+        &shown.map,
+        design,
+        CROWN_MAIN,
+        Some(facet),
+        false,
+    )
 }
 
+/// Every crown main's target anchors on a facet the camera sees: a remembered facet that
+/// faces away from the camera (or lies off screen) gives way to a visible one of the tier,
+/// and the anchor pixel picks the facet the target names.
 #[test]
-fn a_handle_anchor_lands_on_the_facet_the_pick_buffer_names() {
+fn every_anchor_lands_on_a_facet_the_camera_sees() {
     let design = brilliant();
     let shown = shown(&design);
     let facets = shown.map.facets_of_tier(CROWN_MAIN).to_vec();
     assert_eq!(facets.len(), 8, "eight crown mains");
-    let mut visible = 0;
+    let mut moved = 0;
     for &facet in &facets {
-        let target = target_on(&shown, &design, facet).expect("a crown main has a centroid");
+        let target = target_on(&shown, &design, facet).expect("a crown main is visible");
         assert_eq!(target.tier, CROWN_MAIN);
         assert_eq!(target.label, "Crown Main");
         assert!(!target.provisional);
-        let anchor = target.layout.anchor;
-        let picked = shown.frame.pick.facet_at(
-            pixel(anchor.x.floor().max(0.0)),
-            pixel(anchor.y.floor().max(0.0)),
-        );
-        // The far side of the stone hides some crown mains behind others; the ones the
-        // camera sees must have their anchor on their own pixels.
-        if picked == Some(facet) {
-            visible += 1;
+        let anchored = target.facet.expect("a facet carries the handles");
+        if anchored != facet {
+            moved += 1;
         }
+        let anchor = target.layout.anchor;
+        let picked = shown.frame.pick.facet_at(pixel(anchor.x), pixel(anchor.y));
+        assert_eq!(
+            picked,
+            Some(anchored),
+            "remembered facet {facet}: the anchor picks {picked:?}, not {anchored}"
+        );
     }
-    assert!(
-        visible >= 2,
-        "only {visible} of 8 anchors landed on their own facet"
-    );
+    assert!(moved >= 1, "premise: some crown mains face away");
 }
 
 #[test]
@@ -217,14 +203,23 @@ fn every_handle_of_a_real_facet_can_be_grabbed_at_its_drawn_tip() {
             let (px, py) = fit.to_image(lx, ly);
             let hit = target.hit(ScreenPoint::new(px, py), radius);
             // A handle whose tip lies on another's (edge-on to the view) is won by the
-            // nearer tip; every handle with a tip of its own is grabbed by it.
+            // nearer tip; an edge-on handle that `usable` rejects is not grabbed; every
+            // usable handle with a tip of its own is grabbed by it.
             let alone = kinds
                 .into_iter()
                 .filter(|&other| other != kind)
                 .all(|other| target.layout.tip(other).distance(tip) > 1.0);
             if alone {
-                assert_eq!(hit, Some(kind), "facet {facet} {kind:?} at ({lx}, {ly})");
-                checked += 1;
+                if target.layout.usable(kind) {
+                    assert_eq!(hit, Some(kind), "facet {facet} {kind:?} at ({lx}, {ly})");
+                    checked += 1;
+                } else {
+                    assert_ne!(
+                        hit,
+                        Some(kind),
+                        "facet {facet} {kind:?} is foreshortened and must not be grabbed"
+                    );
+                }
             }
         }
     }
@@ -233,3 +228,138 @@ fn every_handle_of_a_real_facet_can_be_grabbed_at_its_drawn_tip() {
         "only {checked} handles had a tip of their own"
     );
 }
+
+/// The handle frames of `tier` against the planes the solid is drawn from: each target's
+/// anchor facet has the frame's normal equal to the drawn facet's normal (the mesh's own),
+/// so the handles sit on the facet. Returns how many targets had a facet on screen.
+fn handle_frames_lie_on_the_drawn_facets(design: &Design, tier: usize) -> usize {
+    use pleochroma::geometry::stone_metrics::{SolidStatus, build_solid_mesh_owned};
+    let shown = shown(design);
+    let solved = shown.frame.solved.clone().expect("pinned tiers are solved");
+    let planes = design.planes_from_solved(&solved);
+    let SolidStatus::Closed(mesh) = build_solid_mesh_owned(&planes, design.preform.plane_count())
+    else {
+        panic!("the stone closes");
+    };
+    let mut checked = 0;
+    for &facet in shown.map.facets_of_tier(tier) {
+        let Some(geometry) = shown.frame.geometry.as_ref() else {
+            break;
+        };
+        let Some(target) = target_for(
+            geometry,
+            shown.drawn,
+            &shown.map,
+            design,
+            tier,
+            Some(facet),
+            false,
+        ) else {
+            continue;
+        };
+        let anchored = target.facet.expect("a facet carries the handles");
+        let at = mesh
+            .facet_id
+            .iter()
+            .position(|&id| id == anchored as usize)
+            .expect("the facet is drawn");
+        let drawn = mesh.normals[at].as_vec3();
+        let miss = (target.frame.normal - drawn).length();
+        assert!(
+            miss < 1e-4,
+            "facet {anchored}: the frame is off the drawn facet by {miss}"
+        );
+        // The three axes of the frame share one azimuth: both tangents are orthogonal to
+        // the normal.
+        let frame = target.frame;
+        assert!(
+            frame.tangent_theta().dot(frame.normal).abs() < 1e-5,
+            "facet {anchored}: the angle tangent is not orthogonal to the normal"
+        );
+        assert!(
+            frame.tangent_phi().dot(frame.normal).abs() < 1e-5,
+            "facet {anchored}: the index tangent is not orthogonal to the normal"
+        );
+        checked += 1;
+    }
+    checked
+}
+
+/// A fractional index puts the handles on the facet drawn at that exact index, not on a
+/// whole tooth next to it.
+#[test]
+fn the_handle_frame_of_a_fractional_index_lies_on_the_facet() {
+    let mut design = brilliant();
+    design.tiers[CROWN_MAIN].indices = vec![0.0, 12.5, 24.0, 36.5, 48.0, 60.5, 72.0, 84.5];
+    let checked = handle_frames_lie_on_the_drawn_facets(&design, CROWN_MAIN);
+    assert!(checked >= 3, "only {checked} crown mains had a target");
+}
+
+/// A cheater offset rotates the drawn plane; the handle frame's normal is that plane's.
+#[test]
+fn the_handle_frame_of_a_cheatered_tier_is_the_mesh_facet_normal() {
+    let mut design = brilliant();
+    design.cheater_offsets_deg.insert(CROWN_MAIN, 1.0);
+    let checked = handle_frames_lie_on_the_drawn_facets(&design, CROWN_MAIN);
+    assert!(checked >= 3, "only {checked} crown mains had a target");
+}
+
+/// The docs of `frame.rs` name what the code does: the facet map takes its planes from
+/// `Design::planes_with_provenance` (`build.rs` reads them from the planes), reports `None`
+/// for a facet without a position, and gives a facet its exact index, not a whole tooth.
+#[test]
+fn the_frame_docs_match_the_code() {
+    let source = include_str!("frame.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .expect("the file has code");
+    for stale in [
+        "as `facet_map/build.rs` does",
+        "bit-identical to `facet_map/build.rs`",
+        "the facet map reports `0` for it",
+        "a whole tooth for a facet of the mesh",
+        "same f32 arithmetic the solid rasterizer's facet map uses",
+        "op for op as `pleochroma_solid::facet_map` builds them",
+        "with_drawn_normal",
+    ] {
+        assert!(!source.contains(stale), "frame.rs still says `{stale}`");
+    }
+    assert!(source.contains("the facet map reports `None` for it"));
+}
+
+/// A facet without a wheel position (the table) gets a frame without an index handle: no
+/// index tip can be grabbed and no tooth zero is made up for it.
+#[test]
+fn a_table_facet_gets_no_index_handle() {
+    let design = brilliant();
+    let shown = shown_selecting(&design, 0);
+    let geometry = shown.frame.geometry.as_ref().expect("geometry");
+    let table = shown.map.facets_of_tier(0)[0];
+    assert_eq!(shown.map.index_on_gear(table as usize), None);
+    let target = target_for(
+        geometry,
+        shown.drawn,
+        &shown.map,
+        &design,
+        0,
+        Some(table),
+        false,
+    )
+    .expect("the table is on screen");
+    assert!(target.frame.is_indexless());
+    let radius = 4.0;
+    let on_index_tip = target.layout.index_tip;
+    // The index tip is where a handle would be; the target offers none there, but a handle
+    // whose tip lies elsewhere is still grabbed.
+    assert_ne!(
+        target.hit(on_index_tip, radius),
+        Some(HandleKind::Index),
+        "a facet without an index has no index handle"
+    );
+    assert_eq!(
+        target.hit(target.layout.depth_tip, radius),
+        Some(HandleKind::Depth)
+    );
+}
+
+mod concave;

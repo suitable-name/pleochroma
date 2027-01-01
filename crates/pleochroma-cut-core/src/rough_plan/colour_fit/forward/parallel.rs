@@ -6,10 +6,27 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use pleochroma::share_out::start_helper;
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked for a thread count.
+    static THREAD_COUNT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has applied [`thread_count`] so far: the mechanism a test
+/// counts, one application per [`run_indexed`] call.
+#[cfg(test)]
+pub(super) fn thread_count_calls() -> u64 {
+    THREAD_COUNT_CALLS.with(std::cell::Cell::get)
+}
+
 /// The number of threads to use: `requested`, or the available parallelism when 0, never more
 /// than `tasks`, never less than 1.
 #[must_use]
 pub fn thread_count(requested: usize, tasks: usize) -> usize {
+    #[cfg(test)]
+    THREAD_COUNT_CALLS.with(|calls| calls.set(calls.get() + 1));
     let wanted = if requested == 0 {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
     } else {
@@ -46,7 +63,8 @@ fn pull<T: Send>(
 /// Runs `work(0..count)` on `threads` threads (the calling thread is one of them) and returns
 /// the results in index order. Tasks not started because `cancel` was set come back as `None`.
 ///
-/// `progress` is called on the calling thread with the number of finished tasks.
+/// `progress` is called on the calling thread with the number of finished tasks. A helper the
+/// system refuses is missing; the other lanes, this thread among them, take its work.
 pub fn run_indexed<T: Send>(
     count: usize,
     threads: usize,
@@ -60,7 +78,9 @@ pub fn run_indexed<T: Send>(
     let threads = thread_count(threads, count);
     std::thread::scope(|scope| {
         for _ in 1..threads {
-            scope.spawn(|| pull(&next, &done, cancel, work, &slots, None));
+            if start_helper(scope, || pull(&next, &done, cancel, work, &slots, None)).is_err() {
+                break;
+            }
         }
         pull(&next, &done, cancel, work, &slots, Some(progress));
     });

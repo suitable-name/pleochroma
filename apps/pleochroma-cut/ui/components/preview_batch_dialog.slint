@@ -4,28 +4,31 @@ import { BatchModel } from "../models/batch.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
 import { TipButton } from "compact_controls.slint";
+import { LiveText } from "live_text.slint";
 import { TipBox } from "tip_box.slint";
 import { SegmentPill } from "pill_button.slint";
 import { SettingsModel } from "../models/settings.slint";
 import { SliderRow } from "parameters_panel/parts.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 
 // Batch design-preview generation: one component with two states, chosen by `confirming`.
 //
 // - `confirming: true`: the "N designs -- Generate previews now?" step, opened by
-//   `gui::batch::preview::offer_batch_confirmation` for both the post-import and the
+//   `gui::batch::preview::wiring::open_offer` for both the post-import and the
 //   missing-previews triggers.
 // - `confirming: false`: the progress view, with a Cancel button while `running` and a
 //   summary and Close button once `done`.
 //
-// Content-sized modal, like the metadata and material editor dialogs. Unlike them it has no
-// backdrop-click dismissal: a stray click must not lose the state of a running batch.
+// Content-sized modal. A click beside the card does nothing: a stray click must not lose the
+// state of a running batch.
 // With `LiveComputeTarget::Both`, the local lanes (`batch_queue::local_lane_count`) and the
 // remote dispatchers run at once and pull items from one shared queue. So `design_index` counts
 // completed designs, not a current item: no single design or image is "the" current one.
-// `local_active` / `local_lane_total` are therefore a busy count (Legacy lanes) or the pictures in
-// flight on the GPU stream with its busy share (Stream, see `stream_mode`), and `remote_*`
-// describe the items in flight on the remote. See `gui::batch::preview` for the progress model.
-export component PreviewBatchDialog inherits Rectangle {
+// `local_active` is the number of pictures this computer draws now, `local_lane_total` the most it
+// draws at once; with `stream_mode` it is the number in flight on the graphics card, with its busy
+// share. `remote_*` describe the items in flight on the coordinator. See `gui::batch::preview` for
+// the progress model.
+export component PreviewBatchDialog inherits ModalScope {
     in property <bool> confirming: BatchModel.preview_confirming;
     in property <int> offer_count: BatchModel.preview_offer_count;
     in property <bool> running: BatchModel.preview_batch_running;
@@ -57,8 +60,9 @@ export component PreviewBatchDialog inherits Rectangle {
     callback close();
     close => { BatchModel.preview_close(); }
 
-    // The regenerate confirm step offers "missing or outdated only" or "all"; the first has
-    // nothing to start while its scan is still counting (-1) or found nothing (0).
+    // The regenerate confirm step offers "missing or outdated only" or "all"; neither has
+    // anything to start while the designs are still being counted (-1), and the first has
+    // nothing to start when its scan found nothing (0).
     //
     // Changing a picture-quality slider below re-counts the designs for the new values
     // (`gui::batch::preview::offer_quality`): `counting` is true from the change until the new
@@ -74,12 +78,13 @@ export component PreviewBatchDialog inherits Rectangle {
         && !root.nothing_to_offer
         && !(root.offer_regenerate
             && (root.running
+                || root.offer_count <= 0
                 || (BatchModel.preview_offer_missing_only && BatchModel.preview_offer_missing_count <= 0)));
 
     property <float> design_fraction: root.design_total > 0
         ? (root.design_index * 1.0) / root.design_total
         : 0.0;
-    // The local side runs either the Legacy lanes or the Stream pipeline. In Stream mode
+    // The local side is either threads of the processor or the graphics card's stream. In stream mode
     // `local_active` is the number of pictures in flight on the GPU and the bar shows its busy
     // share; `local_lane_total` 0 is no local side (`RemoteOnly`).
     // `* 1.0` forces float division rather than Slint's integer division truncating.
@@ -89,48 +94,32 @@ export component PreviewBatchDialog inherits Rectangle {
             ? (root.local_active * 1.0) / root.local_lane_total
             : 0.0);
 
-    background: Theme.overlay-backdrop;
+    // Enter takes the main button of the question and closes the summary. Escape declines the
+    // question, hides a running batch, which goes on, and closes the summary. A click beside the
+    // card does nothing.
+    title: root.confirming ? "Generate Preview Images" : "Preview Images";
+    closes_outside: false;
+    can_confirm: root.confirming ? root.can_start : root.done;
+    confirmed => {
+        if root.confirming {
+            root.generate_confirmed();
+        } else {
+            root.close();
+        }
+    }
+    dismissed => {
+        if root.confirming {
+            root.dismiss_offer();
+        } else if root.done {
+            root.close();
+        } else {
+            BatchModel.preview_visible = false;
+        }
+    }
 
     // The card has a stated height and a scrollable body between a fixed title and fixed buttons.
     // A content-derived height is too short: Slint measures a word-wrapped Text as one unwrapped
     // line, so `clip: true` would cut off the buttons. See the `height` binding below.
-    //
-    // The keyboard stays inside the card: Tab moves between its buttons, Enter takes the
-    // main button, Escape declines the offer (or closes the finished summary), and every
-    // other key is swallowed so a shortcut cannot fire on the design behind. A batch that is
-    // running ignores Escape: stopping it is the Cancel button's job.
-    // A full-window backdrop: clicks beside the card must not reach the design behind it.
-    TouchArea {
-        width: 100%;
-        height: 100%;
-    }
-
-    FocusScope {
-        width: 100%;
-        height: 100%;
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Tab {
-                return reject;
-            }
-            if event.text == Key.Escape {
-                if root.confirming {
-                    root.dismiss_offer();
-                } else if root.done {
-                    root.close();
-                }
-            } else if event.text == Key.Return {
-                if root.confirming {
-                    if root.can_start {
-                        root.generate_confirmed();
-                    }
-                } else if root.done {
-                    root.close();
-                }
-            }
-            return accept;
-        }
-
     VerticalLayout {
         alignment: center;
         HorizontalLayout {
@@ -157,9 +146,8 @@ export component PreviewBatchDialog inherits Rectangle {
                 drop-shadow-color: Theme.modal-shadow;
                 clip: true;
 
-                // Swallows clicks so they never reach anything behind this dialog -- same
-                // idiom `metadata_editor_dialog.slint`'s own inner card uses.
-                TouchArea {}
+                // No click and no wheel passes the card.
+                Shield {}
 
                 card := VerticalLayout {
                     padding: 18px;
@@ -190,9 +178,12 @@ export component PreviewBatchDialog inherits Rectangle {
                         // Body between the fixed title above and the fixed buttons
                         // below -- see the card's `height` comment for why the buttons
                         // must live OUTSIDE this scrollable region.
-                        ScrollView {
+                        offer_scroll := ScrollView {
                             vertical-stretch: 1;
+                            content-width: self.visible-width;
                             VerticalLayout {
+                                // The scroll bar is drawn over the right edge of the content.
+                                padding-right: 14px;
                                 // Top-aligned: the body's spare height stays below the text
                                 // instead of being spread between the paragraphs.
                                 alignment: start;
@@ -235,17 +226,17 @@ export component PreviewBatchDialog inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                                 Text {
-                                    text: "This renders in the background -- you can keep browsing while it runs, and cancel at any time without losing what's already been generated.";
+                                    text: "You can hide this window while the batch runs and keep working. Cancel stops it at any time, and the pictures already made are kept.";
                                     font-size: 11px;
                                     color: Theme.text-muted;
                                     wrap: word-wrap;
                                 }
-                            }
-                        }
 
-                        // Picture quality, shared with Render & Output > Library Thumbnails, so a
-                        // change persists there too. A change re-counts the offer
-                        // (`gui::batch::preview::offer_quality`). Fixed outside the scroll body.
+                        // Picture quality, shared with the card "Library Preview Images" of the
+                        // Render tab, so a change persists there too. A change re-counts the offer
+                        // (`gui::batch::preview::offer_quality`). Inside the scrolling body, with the
+                        // import note and the remember box: a short window scrolls all of them, and
+                        // only the title and the buttons stay fixed.
                         VerticalLayout {
                             spacing: 6px;
                             Text {
@@ -255,30 +246,30 @@ export component PreviewBatchDialog inherits Rectangle {
                                 color: Theme.text-primary;
                                 accessible-role: AccessibleRole.text;
                             }
-                            Text { text: "Thumbnail Renderer"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
+                            Text { text: "Preview Renderer"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
                             HorizontalLayout {
                                 spacing: 4px;
                                 for label[index] in ["Path-Traced", "Ray-Traced"]: SegmentPill {
                                     text: label;
-                                    hint: "Changing the thumbnail renderer marks existing pictures outdated once; regenerate them to use this choice. Ray-Traced uses eight fixed taps with Fire.";
+                                    hint: "Changing the renderer marks the existing preview images outdated once; regenerate them to use this choice. Ray-Traced uses eight rays per pixel with Fire.";
                                     selected: SettingsModel.thumbnail_renderer_index == index;
                                     picked => { SettingsModel.thumbnail_renderer_selected(index); }
                                 }
                             }
-                            Text { text: "Thumbnail Backdrop"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
+                            Text { text: "Preview Backdrop"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
                             HorizontalLayout {
                                 spacing: 4px;
                                 // Backdrop indices: White 2, Grey 1, Black 3.
                                 for choice[index] in [{ label: "White", value: 2 }, { label: "Gray", value: 1 }, { label: "Black", value: 3 }]: SegmentPill {
                                     text: choice.label;
-                                    hint: "The tray the catalog pictures are drawn on. Gray sets colorless stones apart from their background; changing it marks existing pictures outdated once.";
+                                    hint: "The tray the library's preview images are drawn on. Gray sets colorless stones apart from their background; changing it marks existing pictures outdated once.";
                                     selected: SettingsModel.thumbnail_backdrop_index == choice.value;
                                     picked => { SettingsModel.thumbnail_backdrop_selected(choice.value); }
                                 }
                             }
                             SliderRow {
                                 text: "Preview Image Size";
-                                hint: "Preview Image Size: the width of the small pictures\nthe catalog draws for each design, in pixels. Larger\npictures are sharper and take longer to draw.";
+                                hint: "Preview Image Size: the width of the small pictures\nthe library draws for each design, in pixels. Larger\npictures are sharper and take longer to draw.";
                                 value_text: Math.round(SettingsModel.preview_size_val) + "px";
                                 minimum: SettingsModel.preview_size_min;
                                 maximum: SettingsModel.preview_size_max;
@@ -288,7 +279,7 @@ export component PreviewBatchDialog inherits Rectangle {
                             }
                             if SettingsModel.thumbnail_renderer_index == 0: SliderRow {
                                 text: "Preview Samples";
-                                hint: "Preview Samples: how many light paths are traced for each pixel of a\ncatalog picture. More samples mean less grain and a slower batch.";
+                                hint: "Preview Samples: how many light paths are traced for each pixel of a\npreview image. More samples mean less grain and a slower batch.";
                                 value_text: Math.round(SettingsModel.preview_spp_val) + "";
                                 minimum: SettingsModel.preview_samples_min;
                                 maximum: SettingsModel.preview_samples_max;
@@ -298,7 +289,7 @@ export component PreviewBatchDialog inherits Rectangle {
                             }
                             Text {
                                 height: 30px;
-                                text: "You can change these later in the Advanced interface, under Render & Output > Library Thumbnails.";
+                                text: "You can change these later in the Advanced interface: Render tab, card Library Preview Images.";
                                 font-size: 11px;
                                 color: Theme.text-muted;
                                 wrap: word-wrap;
@@ -316,6 +307,8 @@ export component PreviewBatchDialog inherits Rectangle {
                             CheckBox {
                                 text: "Remember My Choice";
                                 checked <=> BatchModel.preview_remember_choice;
+                            }
+                        }
                             }
                         }
 
@@ -337,13 +330,13 @@ export component PreviewBatchDialog inherits Rectangle {
                             }
                             if root.from_import: TipButton {
                                 text: "Quick (Ray-Traced)";
-                                hint: "Draw deterministic draft pictures locally; these do not replace the persistent thumbnail renderer choice.";
+                                hint: "Draw deterministic draft pictures locally; these do not replace the renderer chosen for the library's preview images.";
                                 enabled: root.can_start;
                                 clicked => { root.generate_ray_confirmed(); }
                             }
                             tip-button-from-import-2 := TipButton {
                                 text: root.from_import ? "Full Render" : "Generate";
-                                hint: SettingsModel.thumbnail_renderer_index == 1 ? "Save deterministic Ray Traced front and top thumbnails, tinted by the material's spectrum in 10 nm bands. Enter does the same." : "Render a front and a top picture of each design. This takes longer but looks best. Enter does the same.";
+                                hint: SettingsModel.thumbnail_renderer_index == 1 ? "Save deterministic Ray-Traced front and top preview images, tinted by the material's spectrum in 10 nm bands. Enter does the same." : "Render a front and a top picture of each design. This takes longer but looks best. Enter does the same.";
                                 primary: true;
                                 enabled: root.can_start;
                                 clicked => { root.generate_confirmed(); }
@@ -354,37 +347,62 @@ export component PreviewBatchDialog inherits Rectangle {
                     if !root.confirming: VerticalLayout {
                         spacing: 12px;
 
-                        Text {
+                        LiveText {
                             vertical-stretch: 0;
-                            text: root.done ? "Preview generation finished" : "Generating previews...";
+                            text: root.done ? BatchModel.preview_heading : "Generating previews...";
                             font-size: 14px;
                             font-weight: 700;
                             color: Theme.text-primary;
-                            accessible-role: AccessibleRole.text;
                         }
 
                         if !root.done: VerticalLayout {
                             vertical-stretch: 0;
                             spacing: 10px;
 
-                            // Busy count of the local lanes; several lanes have no single title.
-                            // Hidden under `RemoteOnly`, which runs no local lane.
-                            if root.local_lane_total != 0: Text {
-                                text: root.stream_mode
-                                    ? "Local GPU: " + root.local_active + " in flight · " + root.gpu_busy_percent + "% busy"
-                                    : "Local: " + root.local_active + " / " + root.local_lane_total + " lane(s) busy";
-                                font-size: 12px;
-                                color: Theme.text-secondary;
-                                overflow: elide;
+                            // What this computer draws, with the load under it; several pictures
+                            // have no single title. Hidden under `RemoteOnly`, which draws none
+                            // here.
+                            if root.local_lane_total != 0: VerticalLayout {
+                                spacing: 4px;
+                                local_line := Text {
+                                    text: root.stream_mode
+                                        ? "Graphics card: " + root.local_active + (root.local_active == 1 ? " picture" : " pictures") + " in work · " + root.gpu_busy_percent + " % busy"
+                                        : (root.local_active == 0 ? "This computer: no picture right now"
+                                            : "This computer: drawing " + root.local_active + (root.local_active == 1 ? " picture, " : " pictures, ") + root.local_lane_total + " at most");
+                                    font-size: 12px;
+                                    color: Theme.text-secondary;
+                                    overflow: elide;
+                                }
+                                Rectangle {
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: Theme.surface-sunken;
+                                    border-width: 1px;
+                                    border-color: Theme.border-dialog;
+                                    clip: true;
+                                    accessible-role: AccessibleRole.progress-indicator;
+                                    accessible-label: "Load of This Computer";
+                                    accessible-value: root.stream_mode
+                                        ? root.gpu_busy_percent + " percent"
+                                        : root.local_active + " of " + root.local_lane_total;
+                                    Rectangle {
+                                        x: 0;
+                                        y: 0;
+                                        width: parent.width * root.local_fraction;
+                                        height: 100%;
+                                        background: Theme.accent-amber;
+                                        animate width { duration: 150ms; }
+                                    }
+                                }
                             }
 
-                            // Items in flight on the remote, and the latest one started.
-                            // Shown only while remote dispatchers run (`LocalOnly` never sets it).
-                            if root.remote_active: Text {
-                                text: "Remote: " + (root.remote_in_flight > 0
-                                ? root.remote_in_flight + " on remote"
-                                    + (root.remote_title == "" ? "" : " -- " + root.remote_title)
-                                : (root.remote_title == "" ? "Starting..." : root.remote_title));
+                            // Pictures in flight on the coordinator, and the latest one started.
+                            // Shown only while its dispatchers run (`LocalOnly` never sets it). A
+                            // notice arrives while nothing is in flight.
+                            if root.remote_active: remote_line := Text {
+                                text: "Coordinator: " + (root.remote_in_flight > 0
+                                    ? root.remote_in_flight + (root.remote_in_flight == 1 ? " picture" : " pictures") + (root.remote_title == "" ? "" : " · " + root.remote_title)
+                                    : (root.remote_title == "" ? "Starting..." : root.remote_title));
                                 font-size: 12px;
                                 color: Theme.text-secondary;
                                 overflow: elide;
@@ -429,38 +447,6 @@ export component PreviewBatchDialog inherits Rectangle {
                                     }
                                 }
                             }
-
-                            // Busy local lanes, not a fraction of one design. Hidden under
-                            // `RemoteOnly`, like the "Local:" row above.
-                            if root.local_lane_total != 0: VerticalLayout {
-                                spacing: 4px;
-                                HorizontalLayout {
-                                    alignment: space-between;
-                                    Text {
-                                        text: root.stream_mode
-                                            ? "GPU busy " + root.gpu_busy_percent + "%"
-                                            : "Local lanes " + root.local_active + " / " + root.local_lane_total;
-                                        font-size: 10px;
-                                        color: Theme.text-muted;
-                                    }
-                                }
-                                Rectangle {
-                                    height: 6px;
-                                    border-radius: 3px;
-                                    background: Theme.surface-sunken;
-                                    border-width: 1px;
-                                    border-color: Theme.border-dialog;
-                                    clip: true;
-                                    Rectangle {
-                                        x: 0;
-                                        y: 0;
-                                        width: parent.width * root.local_fraction;
-                                        height: 100%;
-                                        background: Theme.accent-amber;
-                                        animate width { duration: 150ms; }
-                                    }
-                                }
-                            }
                         }
 
                         if root.done: Text {
@@ -481,6 +467,11 @@ export component PreviewBatchDialog inherits Rectangle {
                             alignment: end;
 
                             if !root.done: TipButton {
+                                text: "Hide";
+                                hint: "Keep working. The status strip of the Design place shows the progress.";
+                                clicked => { BatchModel.preview_visible = false; }
+                            }
+                            if !root.done: TipButton {
                                 text: "Cancel";
                                 hint: "Stop making previews. The ones already made are kept.";
                                 clicked => { root.cancel(); }
@@ -496,6 +487,5 @@ export component PreviewBatchDialog inherits Rectangle {
                 }
             }
         }
-    }
     }
 }

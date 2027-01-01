@@ -1,137 +1,50 @@
-//! Fresnel reflection/transmission and Total Internal Reflection.
+//! Polished interface transport and spectral splitting.
 //!
-//! The per-bounce refractive-index/incidence-angle geometry ([`RayMaterialContext`],
-//! [`BounceRefractionGeometry`]) and the TIR/partial-reflect/refract bounce appliers
-//! built on top of it.
+//! The scalar isotropic dispatch uses Fresnel amplitudes and a critical-angle TIR
+//! arm. The crystal dispatch matches tangential electromagnetic fields and uses
+//! the resulting flux-normalized channels at entry, exit and internal reflection.
+//! See `boundary` for the field solve and `boundary_dispatch` for the two estimators.
 //!
-//! ## Uniaxial dispatch
+//! Each sampled crystal direction has its own wave normal and energy direction.
+//! The hero controls the shared continuation; companions retain their physical
+//! Stokes response along that continuation while their directions and topology
+//! remain compatible. Each compatible technique accumulates its own proposal
+//! density, including the conditional probability of an exit-collection path.
 //!
-//! Every uniaxial (`is_anisotropic && !is_biaxial`, [`BounceRefractionGeometry::
-//! uniaxial_frame`] `Some`) bounce runs the exact closed-form [`uniaxial_fresnel`]
-//! solve rather than a scalar "effective index" approximation: [`apply_uniaxial_entry_bounce`]
-//! at an isotropic-air -> crystal entry, [`apply_tir_bounce`]'s own branch at a
-//! hero-forced (`sin2_t > 1.0`) internal reflection, and [`apply_uniaxial_internal_bounce`]
-//! at every other internal event -- the general sub-critical partial reflection and
-//! the uniaxial -> isotropic exit transmission, both from one
-//! [`uniaxial_fresnel::internal_solve`] call per channel. [`apply_partial_reflect_bounce`]/
-//! [`apply_refract_bounce`]/[`apply_refract_channel`]'s scalar-Fresnel machinery is
-//! reached only by an isotropic material, a biaxial material, or the degenerate
-//! wave-normal-parallel-to-optic-axis limit (see [`apply_partial_fresnel_bounce`] for
-//! where each guard sits).
-//!
-//! ## Exit-event spectral splitting
-//!
-//! Implemented in [`apply_refract_channel`] (isotropic/biaxial exit, and the degenerate
-//! uniaxial wave-normal-parallel-to-optic-axis case sharing its scalar machinery) and
-//! in [`apply_uniaxial_internal_transmit_channels`] (the exact uniaxial exit);
-//! [`try_split_exit_channel`] is the bounded fan-out primitive both share, and
-//! [`ExitSplitCtx`] carries the per-trace state. Gated on [`ExitSplitCtx::enabled`];
-//! `false` gives plain chromatic termination, bit for bit.
-//!
-//! **Interior path unchanged.** Every bounce up to, but not including, the one where
-//! the ray leaves the gem back into air is still one shared, hero-driven geometric
-//! path. A channel whose own refracted direction at an interior dispersive event (an
-//! entry into the gem) diverges from the hero's beyond `DIRECTION_MATCH_COS_TOL` still
-//! loses its radiance for the rest of the trace.
-//!
-//! **The estimator, in three parts (they only work together):**
-//!
-//! 1. *The exit event.* A still-alive companion `k` whose own Snell direction
-//!    diverges from the hero's, at the bounce where the hero-driven path leaves the
-//!    gem, gets its own Fresnel transmission at its own index instead of being zeroed
-//!    (the same formula the matching-direction case always uses, factored into
-//!    [`compute_channel_transmission`] / [`compute_uniaxial_exit_transmission`]), and
-//!    [`try_split_exit_channel`] resolves its own continuation with exactly one extra
-//!    intersection test: a deterministic environment lookup at `k`'s own wavelength
-//!    along `k`'s own direction (a re-entry probe declines rather than recursing).
-//!    Staged in [`ExitSplitCtx::split_radiance`] and committed into `radiance` only if
-//!    the shared path itself goes on to escape, rescaled on every Russian-roulette
-//!    survival exactly like `stokes` (`transport::apply_russian_roulette`) so a split
-//!    contribution committed with probability `q` is compensated by the same `1/q`.
-//!
-//! 2. *`path_pdf` never stops accumulating for a live technique.* `path_pdf[k]` is
-//!    technique k's (channel k as hero) density of having produced this geometric
-//!    path. A companion that lost its radiance at an interior mismatch is still a
-//!    technique that would have produced this path for every channel it remains
-//!    compatible with (see 3), so its density keeps accumulating -- the mismatch site
-//!    folds in the same transmit factor the matching case does, and the exit event
-//!    folds its own transmit factor (`1 - r_unpol_k`, or `t_unpol_k` on the uniaxial
-//!    path) into split and matching channels alike. The only genuine zero stays a
-//!    genuine zero: a channel that cannot transmit at all where the hero did
-//!    (`sin2_t_k > 1`) has density 0 for any path through that exit.
-//!
-//! 3. *Per-channel MIS families.* `color::spectral_mis_weight`'s balance heuristic
-//!    `N * p_hero / sum_j p_j` is Veach's one-sample combination over the N techniques
-//!    that could have produced the realized path. With splitting, every live companion
-//!    contributes past the exit, and the set of techniques under which channel `c` is
-//!    alive is NOT the hero's own alive set (direction tolerance keeps only channels
-//!    within some spectral distance of a given hero alive, and that set shifts with
-//!    the hero). Normalising `c`'s weight over the hero's set instead of its own makes
-//!    weights summed over the heroes that see it exceed 1, which biases the estimate. The fix:
-//!    [`ExitSplitCtx::compat`] tracks the pairwise compatibility of all channels
-//!    through every interior dispersive event ([`narrow_compat`], reusing the same
-//!    `direction_matches` verdict for every pair involving the hero), and
-//!    `color::integrate_channels_to_xyz_families` weights channel `c` by
-//!    `N * path_pdf[hero] / sum_{j in compat[c]} path_pdf[j]` -- which sums to exactly
-//!    1 over `c`'s own family, making the combined estimator unbiased. The exit event
-//!    never narrows a family: every technique in `c`'s family produces `c`'s
-//!    (deterministic) exit path.
-//!
-//! **Tray-floor termination.** With a glossy tray under the stone, an escape that meets
-//! the tray plane is not the end of a path: the hero follows the reflected ray (see
-//! `transport::inner::bounce_body`'s `handle_miss`). The exit probe of point 1 cannot follow
-//! such a bounce -- it is one extra intersection test and one environment lookup. So at an
-//! exit event channel `k` takes the plain chromatic termination (`stokes[k] = 0`,
-//! `path_pdf[k] = 0`, no probe, see [`exit_leaves_via_floor`]) whenever the hero's exit
-//! direction or `k`'s own meets the tray plane. A channel that matches the hero's direction
-//! is untouched (it rides the hero, floor bounce included). Without a mirror none of this
-//! runs, bit for bit.
-//!
-//! The rule stays unbiased because its decision, `C(j, k) = floor(dir_j) || floor(dir_k)`
-//! (the exit direction of `j` or of `k` meets the plane), is symmetric in `j` and `k`: in the
-//! `j`-hero trace channel `k` is terminated exactly when, in the `k`-hero trace, channel `j`
-//! is (`path_pdf[j] = 0`). So technique `j` produces `k`'s probe contribution exactly when it
-//! is in `k`'s live family, the techniques outside that family carry zero density, and the
-//! weights over the live family still sum to one. The GPU twin applies the same rule to
-//! every mismatched exit channel.
-//!
-//! **Other choices do not help.** Leaving `path_pdf[k]` at its prefix value, at 0, or
-//! applying the exit factor some other way does not fix the normalization of point 3.
-//!
-//! **Verification.** `transport::exit_splitting_tests` compares splitting on and off on
-//! paired draws (same seed and hero), so the shared path noise cancels. The means agree
-//! within the shared-geometry approximation: a companion rides the hero's path only while
-//! its refracted direction is within `DIRECTION_MATCH_COS_TOL` of the hero's, and the split
-//! estimator leans on that tolerance harder. Splitting does not raise the Y variance beyond
-//! the noise of its estimate. Both arms are the same tracer, so a shared bias would not
-//! show; no independent ground truth
-//! is compared against. The GPU twin in `renderer/shaders/spectral_transport.wgsl`
-//! implements the same three points.
-//!
-//! # Module layout
-//!
-//! By responsibility: [`context`] holds the
-//! shared per-ray/per-sample/per-bounce state types, [`geometry`] builds
-//! [`BounceRefractionGeometry`] each bounce, [`exit_split`] and [`wavelength_cache`]
-//! are small focused helpers, [`tir`] is the Total Internal Reflection bounce,
-//! [`reflect_refract`] is the scalar-Fresnel reflect/refract machinery,
-//! [`uniaxial_entry`]/[`uniaxial_internal`] are the closed-form uniaxial bounces, and
-//! [`dispatch`] is the top-level per-bounce entry point
-//! ([`apply_partial_fresnel_bounce`]). The re-exports below give the public paths.
+//! Exit splitting can stage a companion's radiance along its own exit direction.
+//! A bounded re-entry test and the glazed-tray rule limit which rays can split.
+//! The staged value shares the hero's Russian-roulette survival factor. The comb
+//! integration divides by the density sum over each channel's compatible family.
+//! The collected estimator deposits its own air leaves immediately and applies
+//! the prefix family weight before sampling a crystal continuation.
 
 use super::environment::TrayMirror;
 
+pub(crate) mod boundary;
+mod boundary_dispatch;
+mod boundary_math;
+mod boundary_modes;
+#[cfg(test)]
+mod boundary_oracle;
+mod boundary_roots;
+mod boundary_shares;
+#[cfg(test)]
+pub(crate) mod boundary_tests;
 pub mod context;
 mod dispatch;
 mod exit_split;
 #[doc(hidden)]
 pub use exit_split::exit_split_truncated_energy_take;
 pub mod geometry;
+mod hero_mode;
 mod reflect_refract;
+#[cfg(test)]
+mod solve_sharing_tests;
 #[cfg(test)]
 mod tests;
 pub mod tir;
 mod uniaxial_entry;
+#[cfg(any(test, all(feature = "gpu", feature = "gpu-self-test")))]
 mod uniaxial_internal;
 mod wavelength_cache;
 
@@ -171,7 +84,7 @@ pub fn directions_match(a: glam::Vec3, b: glam::Vec3) -> bool {
 ///
 /// `true` when a glossy tray is attached (`mirror`) and either the hero's outgoing exit
 /// direction `hero_dir` or channel `k`'s own `dir_k` meets the tray plane when launched from
-/// `hit_point + dir * 1e-4` (the start the exit probe uses). Both directions are unit length.
+/// `hit_point + dir * 1e-4` (the exit probe's start, but for a direction behind a rounded edge). Both directions are unit length.
 /// `false` without a mirror, so nothing changes bit for bit. See the "Exit-event spectral
 /// splitting" section above for why the estimator needs this.
 #[must_use]
@@ -189,8 +102,8 @@ pub(in crate::optics::raytracer) fn exit_leaves_via_floor(
 
 /// How a channel's refracted direction is matched against the hero's at a dispersive event.
 ///
-/// Production uses [`DirectionMatch::Tolerance`] with [`DIRECTION_MATCH_DISTANCE_SQ`]. The beam
-/// tracer's reference tracer uses [`DirectionMatch::Exact`]: a channel stays
+/// Production uses [`DirectionMatch::Tolerance`] with [`DIRECTION_MATCH_DISTANCE_SQ`]. The
+/// reference tracer uses [`DirectionMatch::Exact`]: a channel stays
 /// live only while its refractive indices are bitwise the hero's, so every live channel is
 /// bitwise on the hero's path and one branch signature describes the sample.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,8 +127,7 @@ impl Default for DirectionMatch {
 /// ([`directions_match`] for the default bound). `Exact` ignores the directions and compares
 /// the three index slots (`idx_k`, `idx_hero`) bitwise, then the mode-dependent indices `extra`
 /// names ([`ExactExtra`]); `is_hero` is `true` for the hero's own channel, which always
-/// matches. The WGSL reference variant (`gpu/beam/reference_source.rs`) compares the same
-/// indices at the same sites.
+/// matches.
 #[must_use]
 pub(crate) fn direction_matches(
     mode: DirectionMatch,
@@ -297,6 +209,8 @@ pub const R_UNPOL_SELECT_MIN: f32 = 0.02;
 /// Upper clamp paired with [`R_UNPOL_SELECT_MIN`].
 pub const R_UNPOL_SELECT_MAX: f32 = 0.98;
 
+#[cfg(any(test, feature = "field-solve-injection"))]
+pub use boundary_dispatch::InjectedFieldSolveFailure;
 pub(in crate::optics::raytracer) use context::{
     BounceContext, BounceRay, BounceState, ExitEvent, ExitSplitCtx, PathModeState, RngDraw,
 };
@@ -308,12 +222,13 @@ pub(in crate::optics::raytracer) use dispatch::{
 pub(crate) use exit_split::leaf_mis_weight;
 #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use exit_split::{ChannelTransmissionInputs, compute_channel_transmission};
-pub(crate) use geometry::{
-    BounceRefractionGeometry, compute_bounce_refraction_geometry, poynting_dir_for_mode,
-    theta_c_for_bounce,
-};
-pub(in crate::optics::raytracer) use tir::apply_tir_bounce;
+pub(crate) use geometry::{BounceRefractionGeometry, compute_bounce_refraction_geometry};
+pub(crate) use hero_mode::SolvedHeroMode;
+// Its users outside this module: the GPU twin checks (re-exported by `raytracer`).
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
+pub(crate) use geometry::theta_c_for_bounce;
 pub(crate) use tir::tir_phase_delta;
+pub(in crate::optics::raytracer) use tir::{TirBounce, apply_tir_bounce};
 pub(crate) use uniaxial_entry::entry_eigenmode_selection;
 #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use uniaxial_internal::compute_uniaxial_exit_transmission;

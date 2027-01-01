@@ -21,12 +21,14 @@ export struct VariantRowData {
     opened_from: bool,
     picture: image,
     has_picture: bool,
+    // The picture is being read: the tile is empty, not "No picture".
+    picture_loading: bool,
 }
 
 // One line of the text comparison. `kind` is 0 for a line in both texts, 1 for a line only
 // the second design has (added), 2 for a line only the first design has (removed) and 3 for
 // a run of unchanged lines folded away (its `text` says how many). The line numbers are
-// empty where the line is not in that text, so the kinds can be told apart without colour.
+// empty where the line is not in that text, so the kinds can be told apart without color.
 export struct VariantDiffRow {
     kind: int,
     old_line: string,
@@ -41,7 +43,7 @@ export global VariantsModel {
     in property <bool> design_open: false;
     // The list for the open design has been read at least once.
     in property <bool> loaded: false;
-    // A save, rename, delete or open is being worked out in the background.
+    // A save, rename, note, delete, open or comparison is being worked out in the background.
     in property <bool> busy: false;
     // Why the list could not be read; empty when it could.
     in property <string> list_error;
@@ -71,7 +73,7 @@ export global VariantsModel {
     in-out property <string> form_note;
 
     // The text comparison. `diff_open` swaps the variants for the comparison.
-    in-out property <bool> diff_open: false;
+    in property <bool> diff_open: false;
     in property <bool> diff_busy: false;
     in property <string> diff_title;
     in property <string> diff_summary;
@@ -79,6 +81,10 @@ export global VariantsModel {
 
     // The list is on screen: read it again if it is out of date.
     callback refresh();
+    // Rust calls it when stored pictures were drawn again: the list reads them anew.
+    callback pictures_changed();
+    // Rust calls it when the open design changed: the page of another design ends.
+    callback design_moved();
     // Opens the save form. -1 saves the design as it is now, 0 or more saves the design as
     // it was at that history step (the History tab's row button, the palette).
     callback begin_save(int);

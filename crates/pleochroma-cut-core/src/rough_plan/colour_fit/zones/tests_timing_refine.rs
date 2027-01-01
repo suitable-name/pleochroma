@@ -1,4 +1,4 @@
-//! Timing tools of the zone refinement (CN-5 and CN-8).
+//! Timing tools of the zone refinement.
 //!
 //! Nothing here asserts a time. Run with
 //! `cargo test --release -p pleochroma-cut-core timing_zone_refine -- --ignored --nocapture` and
@@ -6,7 +6,7 @@
 
 use std::{sync::atomic::AtomicBool, time::Instant};
 
-use pleochroma::optics::zoning::ZonedAbsorption;
+use pleochroma::{cast::f64_to_f32, optics::zoning::ZonedAbsorption};
 
 use super::{
     RefineOptions, ZoneLocks, ZoneParameter,
@@ -39,10 +39,10 @@ fn evaluation_config() -> FitConfig {
 }
 
 // ---------------------------------------------------------------------------------------------
-// CN-5: one evaluation, and a whole refinement
+// One evaluation, and a whole refinement
 // ---------------------------------------------------------------------------------------------
 
-/// One evaluation of the bicolour geometry at `px` pixels, split into the trace and the fit.
+/// One evaluation of the bicolor geometry at `px` pixels, split into the trace and the fit.
 fn measure_evaluation(px: usize) {
     let cancel = AtomicBool::new(false);
     let scene = RigScene::new(px, SAMPLES, 0);
@@ -57,7 +57,7 @@ fn measure_evaluation(px: usize) {
         fit_records_without_spread(&trace.last, &photos, &config, &cancel, &mut |_| {})
             .expect("the fit runs")
     });
-    Measure::new("CN-5")
+    Measure::new("zone_refine")
         .with("case", format!("evaluation_{px}"))
         .with("px", px)
         .with("views", trace.last.views.len())
@@ -115,7 +115,7 @@ fn measure_refinement(label: &str, truth: &ZonedAbsorption, start: &ZonedAbsorpt
         .iter()
         .map(|m| (m.after - m.before).abs())
         .fold(0.0, f64::max);
-    Measure::new("CN-5")
+    Measure::new("zone_refine")
         .with("case", label)
         .with("px", scene.working_px)
         .with("free_params", free)
@@ -135,20 +135,20 @@ fn measure_refinement(label: &str, truth: &ZonedAbsorption, start: &ZonedAbsorpt
         .print();
 }
 
-/// CN-5: what one evaluation of `refine_zone_geometry` costs (trace and fit apart), and how many
+/// What one evaluation of `refine_zone_geometry` costs (trace and fit apart), and how many
 /// evaluations a refinement makes.
 ///
-/// Fixture: a 10 mm cube, four orthographic cameras, 128 rays per pixel, the bicolour (two zones,
+/// Fixture: a 10 mm cube, four orthographic cameras, 128 rays per pixel, the bicolor (two zones,
 /// one free boundary parameter) and the banded stone (three zones, three free parameters), photos
 /// made at a boundary 0.3 mm from the start. The evaluation is split at 32 and 64 pixels across
 /// each view (the wizard works at up to 384; the fit grows with the pixel count). The
 /// refinements run the default options (3 iterations) at 32 pixels. Estimated run time in a
 /// release build: 2 to 4 minutes.
 #[test]
-#[ignore = "timing tool: measures one refinement evaluation split into trace and fit, and the evaluations of a refinement (CN-5); run with --release -- --ignored --nocapture"]
+#[ignore = "timing tool: measures one refinement evaluation split into trace and fit, and the evaluations of a refinement; run with --release -- --ignored --nocapture"]
 fn timing_zone_refine_evaluation() {
     println!(
-        "# CN-5: trace_ms = trace_rig of one candidate geometry (no disk cache), fit_ms = \
+        "# zone_refine: trace_ms = trace_rig of one candidate geometry (no disk cache), fit_ms = \
          fit_records_without_spread on its records, trace_share = trace_ms / evaluation_ms; \
          refinement rows: evaluations = geometries evaluated by refine_zone_geometry, \
          warm_fits = evaluations fitted from the solution of their base, \
@@ -158,7 +158,7 @@ fn timing_zone_refine_evaluation() {
     for px in [REFINE_PX, 2 * REFINE_PX] {
         measure_evaluation(px);
     }
-    measure_refinement("bicolour_refinement", &bicolour(0.3), &bicolour(0.0), 2);
+    measure_refinement("bicolor_refinement", &bicolour(0.3), &bicolour(0.0), 2);
     measure_refinement(
         "banded_refinement",
         &banded(0.3, -1.5, 1.5),
@@ -168,12 +168,12 @@ fn timing_zone_refine_evaluation() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// CN-8: the Jacobian columns in f32
+// The Jacobian columns in f32
 // ---------------------------------------------------------------------------------------------
 
 /// The step of the finite differences, mm (`RefineOptions::default().step_mm`).
 const STEP_MM: f64 = 0.15;
-/// The pixels across each view the sizes of CN-8 are stated for.
+/// The pixels across each view the sizes of the Jacobian are stated for.
 const JACOBIAN_SIZES: [usize; 2] = [64, 256];
 /// The views of the rig.
 const VIEWS: usize = 4;
@@ -190,9 +190,12 @@ fn normal_f64(jac: &[f64], r: &[f64], p: usize) -> Equations {
     let mut jtr = vec![0.0; p];
     for (row, &residual) in jac.chunks_exact(p).zip(r) {
         for a in 0..p {
-            jtr[a] += row[a] * residual;
+            // Plain rounding: the reference mirrors the unfused sums of `refine`.
+            let gradient_term = row[a] * residual;
+            jtr[a] += gradient_term;
             for b in 0..p {
-                jtj[a * p + b] += row[a] * row[b];
+                let product = row[a] * row[b];
+                jtj[a * p + b] += product;
             }
         }
     }
@@ -205,10 +208,13 @@ fn normal_f32_columns(jac: &[f32], r: &[f64], p: usize) -> Equations {
     let mut jtr = vec![0.0; p];
     for (row, &residual) in jac.chunks_exact(p).zip(r) {
         for a in 0..p {
+            // Plain rounding: the sums stay unfused like those of `refine`.
             let ra = f64::from(row[a]);
-            jtr[a] += ra * residual;
+            let gradient_term = ra * residual;
+            jtr[a] += gradient_term;
             for b in 0..p {
-                jtj[a * p + b] += ra * f64::from(row[b]);
+                let product = ra * f64::from(row[b]);
+                jtj[a * p + b] += product;
             }
         }
     }
@@ -221,9 +227,12 @@ fn normal_f32_all(jac: &[f32], r: &[f32], p: usize) -> Equations {
     let mut jtr = vec![0.0_f32; p];
     for (row, &residual) in jac.chunks_exact(p).zip(r) {
         for a in 0..p {
-            jtr[a] += row[a] * residual;
+            // Plain rounding: the sums stay unfused like those of `refine`.
+            let gradient_term = row[a] * residual;
+            jtr[a] += gradient_term;
             for b in 0..p {
-                jtj[a * p + b] += row[a] * row[b];
+                let product = row[a] * row[b];
+                jtj[a * p + b] += product;
             }
         }
     }
@@ -237,7 +246,9 @@ fn normal_f32_all(jac: &[f32], r: &[f32], p: usize) -> Equations {
 fn damped_step(eq: &Equations, p: usize, damping: f64) -> Vec<f64> {
     let mut m = eq.jtj.clone();
     for a in 0..p {
-        m[a * p + a] += damping * eq.jtj[a * p + a].max(1e-12);
+        // Plain rounding: `refine` adds the unfused damping term.
+        let term = damping * eq.jtj[a * p + a].max(1e-12);
+        m[a * p + a] += term;
     }
     let mut delta: Vec<f64> = eq.jtr.iter().map(|v| -v).collect();
     assert!(solve_linear(p, &mut m, &mut delta), "the system is regular");
@@ -333,16 +344,12 @@ fn real_jacobian(
     (jac, r, p, base.residuals.len())
 }
 
-/// Prints one CN-8 line for the rows `jac`/`r` (`p` columns) at the size `case`.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the f32 copies of the columns are what is measured"
-)]
+/// Prints one line for the rows `jac`/`r` (`p` columns) at the size `case`.
 fn print_jacobian_case(case: &str, px: usize, entries: usize, jac: &[f64], r: &[f64], p: usize) {
     const MIB: f64 = 1_048_576.0;
     let rows = r.len();
-    let jac32: Vec<f32> = jac.iter().map(|&v| v as f32).collect();
-    let r32: Vec<f32> = r.iter().map(|&v| v as f32).collect();
+    let jac32: Vec<f32> = jac.iter().map(|&v| f64_to_f32(v)).collect();
+    let r32: Vec<f32> = r.iter().map(|&v| f64_to_f32(v)).collect();
     let reference = normal_f64(jac, r, p);
     let columns = normal_f32_columns(&jac32, r, p);
     let all = normal_f32_all(&jac32, &r32, p);
@@ -368,7 +375,7 @@ fn print_jacobian_case(case: &str, px: usize, entries: usize, jac: &[f64], r: &[
     let time_wide = time_mean(|| normal_f64(jac, r, p));
     let time_narrow = time_mean(|| normal_f32_columns(&jac32, r, p));
     let bytes = |width: usize, columns: usize| (rows * columns * width) as f64 / MIB;
-    Measure::new("CN-8")
+    Measure::new("jacobian")
         .with("case", case)
         .with("px", px)
         .with("views", VIEWS)
@@ -395,7 +402,7 @@ fn print_jacobian_case(case: &str, px: usize, entries: usize, jac: &[f64], r: &[
         .print();
 }
 
-/// CN-8: the bytes the refinement's Jacobian holds at 4 views of 64 x 64 and of 256 x 256
+/// The bytes the refinement's Jacobian holds at 4 views of 64 x 64 and of 256 x 256
 /// pixels, and how far the normal equations and the step move when the columns are stored as
 /// `f32`.
 ///
@@ -407,10 +414,10 @@ fn print_jacobian_case(case: &str, px: usize, entries: usize, jac: &[f64], r: &[
 /// sums in `f64`; `*_f32_all` keeps columns, residuals and sums in `f32`. Estimated run time in a
 /// release build: about a minute.
 #[test]
-#[ignore = "timing tool: measures the Jacobian's bytes and the f32 normal equations of the zone refinement (CN-8); run with --release -- --ignored --nocapture"]
+#[ignore = "timing tool: measures the Jacobian's bytes and the f32 normal equations of the zone refinement; run with --release -- --ignored --nocapture"]
 fn timing_zone_refine_jacobian() {
     println!(
-        "# CN-8: rows = valid entries of the residual vector (3 per pixel per view), \
+        "# jacobian: rows = valid entries of the residual vector (3 per pixel per view), \
          jacobian_mib_* = rows * free_params * width, residual_vector_mib = one stored evaluation \
          (an f64 and a flag per entry); jtj_rel_* / jtr_rel_* = relative difference of J^T J and \
          J^T r against the f64 build (max = worst entry, norm = Euclidean), step_* = the damped \

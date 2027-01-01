@@ -16,9 +16,9 @@ mod tests;
 mod uniaxial;
 
 pub use absorption_tensor::{
-    AbsorptionTensor3, assigned_mode_alpha, assigned_mode_e_field_uniaxial,
+    AbsorptionTensor3, PleochroicChannel, assigned_mode_alpha, assigned_mode_e_field_uniaxial,
     effective_pleochroic_alpha, pleochroic_channel_alpha,
 };
 pub use biaxial::{BiaxialIndicatrix, BiaxialModeState, poynting_direction};
-pub use frame::alpha_axis_from_turn;
+pub use frame::{alpha_axis_from_turn, turn_of_alpha_axis};
 pub use uniaxial::BirefringenceParams;

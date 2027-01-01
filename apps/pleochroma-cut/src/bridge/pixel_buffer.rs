@@ -1,5 +1,18 @@
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
+/// A finished RGBA8 picture as Slint takes it: cheap to clone, the pixels are shared.
+pub type Pixels = SharedPixelBuffer<Rgba8Pixel>;
+
+/// A copy of `rgba` as a `width` x `height` picture, `None` unless its length is exactly
+/// `width * height * 4`.
+#[must_use]
+pub fn shared_pixels(rgba: &[u8], width: u32, height: u32) -> Option<Pixels> {
+    let len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    (rgba.len() == len).then(|| SharedPixelBuffer::clone_from_slice(rgba, width, height))
+}
+
 /// How many frame buffers take turns: the one on screen, the one a pending redraw still
 /// holds, and the one being written. Slint copies a shared buffer the moment it is
 /// written, so a writer that only ever rewrites the image the UI is showing pays a full
@@ -49,12 +62,6 @@ impl FramebufferTransfer {
         fill(bytemuck::cast_slice_mut(buffer.make_mut_slice()));
         buffer.clone()
     }
-
-    /// Copies `gpu_bytes` (RGBA8, `width * height * 4` of them) into the next frame
-    /// buffer and returns it.
-    pub fn copy_from_gpu_slice(&mut self, gpu_bytes: &[u8]) -> SharedPixelBuffer<Rgba8Pixel> {
-        self.fill_with(|bytes| bytes.copy_from_slice(gpu_bytes))
-    }
 }
 
 /// Wraps `buffer` in a [`slint::Image`], or returns an empty image when the buffer has no
@@ -80,13 +87,26 @@ mod tests {
         bytemuck::cast_slice(frame.as_slice())
     }
 
+    #[test]
+    fn pixels_of_the_wrong_length_make_no_picture() {
+        let bytes: Vec<u8> = (1..=12).collect();
+        let picture = shared_pixels(&bytes[..8], 2, 1).expect("the right length");
+        assert_eq!(bytes_of(&picture), &bytes[..8]);
+        assert_eq!((picture.width(), picture.height()), (2, 1));
+        assert!(shared_pixels(&bytes[..4], 2, 1).is_none(), "short");
+        assert!(shared_pixels(&bytes, 2, 1).is_none(), "long");
+        let empty = shared_pixels(&[], 0, 0).expect("an empty picture");
+        assert_eq!((empty.width(), empty.height()), (0, 0));
+        assert!(shared_pixels(&[], u32::MAX, u32::MAX).is_none(), "overflow");
+    }
+
     /// A frame the caller still holds is never altered by later frames, even once the
     /// rotation has come back around to its buffer.
     #[test]
     fn a_held_frame_is_never_overwritten() {
         let mut transfer = FramebufferTransfer::new(2, 1);
         let held: Vec<_> = (1..=7_u8)
-            .map(|shade| transfer.copy_from_gpu_slice(&[shade; 8]))
+            .map(|shade| transfer.fill_with(|bytes| bytes.fill(shade)))
             .collect();
         for (shade, frame) in (1..=7_u8).zip(&held) {
             assert_eq!(bytes_of(frame), [shade; 8], "frame {shade}");
@@ -98,11 +118,11 @@ mod tests {
     #[test]
     fn released_frames_are_reused_without_allocating() {
         let mut transfer = FramebufferTransfer::new(4, 4);
-        let first = transfer.copy_from_gpu_slice(&[1; 64]).as_slice().as_ptr();
+        let first = transfer.fill_with(|bytes| bytes.fill(1)).as_slice().as_ptr();
         for shade in 2..=u8::try_from(FRAME_BUFFERS).expect("frame count fits in u8") {
-            drop(transfer.copy_from_gpu_slice(&[shade; 64]));
+            drop(transfer.fill_with(|bytes| bytes.fill(shade)));
         }
-        let again = transfer.copy_from_gpu_slice(&[9; 64]);
+        let again = transfer.fill_with(|bytes| bytes.fill(9));
         assert_eq!(again.as_slice().as_ptr(), first);
         assert_eq!(bytes_of(&again), [9; 64]);
     }

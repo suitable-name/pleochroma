@@ -150,6 +150,7 @@ pub fn forget() {
     if let Some(state) = HANDLE.with(|handle| handle.borrow_mut().take()) {
         metrics::unwire(&state);
     }
+    checks::shutdown();
 }
 
 /// Connects the three tabs' callbacks.

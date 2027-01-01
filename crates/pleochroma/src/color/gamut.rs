@@ -6,7 +6,7 @@
 //! saturation).
 //!
 //! Generalises `optics::raytracer::xyz_to_srgb_gamma`'s gamut-mapping step to any
-//! [`ColorSpace`]; see `tests/color_tests.rs` for the cross-check.
+//! [`ColorSpace`]; see `tests/color_tests/main.rs` for the cross-check.
 
 use glam::Vec3;
 

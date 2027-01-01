@@ -1,0 +1,750 @@
+import { ValueSlider } from "../../../ui/components/value_slider.slint";
+import { RoughField } from "../../../ui/components/rough_planner/fields.slint";
+import { PlanForm } from "../../../ui/components/rough_planner/plan_form.slint";
+import { PlanField } from "../../../ui/components/rough_planner/parts.slint";
+import { RoughForm } from "../../../ui/components/rough_planner/rough_form.slint";
+import { LightingTab } from "../../../ui/components/parameters_panel/lighting_tab.slint";
+import { FacetingMachineSection } from "../../../ui/components/faceting_machine_section.slint";
+import { TiltStepField, TiltStepChips } from "../../../ui/components/tilt_step.slint";
+import { EditorInspector } from "../../../ui/components/editor_inspector.slint";
+import { TierDraftWarnings } from "../../../ui/components/editor_inspector/tier_form_details.slint";
+import { EditorModel } from "../../../ui/models/editor.slint";
+import { FilterPanel } from "../../../ui/components/filter_panel.slint";
+import { SearchBox } from "../../../ui/components/search_box.slint";
+import { TierAngleCell } from "../../../ui/components/editor_tier_table/tier_angle_cell.slint";
+import { TypedField, TypedText } from "../../../ui/components/typed_field.slint";
+import { FollowCombo, FollowCheck, FollowSpin, FollowField } from "../../../ui/components/follow_controls.slint";
+import { PreformTab } from "../../../ui/components/editor_inspector/preform_tab.slint";
+import { PrintedChip, ProposalField, SheetTextRow } from "../../../ui/components/editor_design_settings_fields.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/parts.slint";
+import { ModalScope } from "@pleochroma-kit/components/kit/modal.slint";
+import { CrownHandlingSection } from "../../../ui/components/retarget_dialog/crown_section.slint";
+import { TierFacetsSection } from "../../../ui/components/editor_inspector/tier_facets_section.slint";
+import { SurfaceFinishSection } from "../../../ui/components/editor_inspector/surface_finish_section.slint";
+import { MaterialGemDataSection } from "../../../ui/components/material_editor/gem_data_section.slint";
+import { MaterialStructureParams } from "../../../ui/components/material_editor/structure_params.slint";
+import { MaterialInclusionFamilies } from "../../../ui/components/material_editor/inclusion_families.slint";
+import { MaterialDispersionCoefficients } from "../../../ui/components/material_editor/dispersion_coefficients.slint";
+import { MaterialAxisCurves } from "../../../ui/components/material_editor/axis_curves.slint";
+import { MaterialTemplateSelector } from "../../../ui/components/material_editor/template_selector.slint";
+import { MaterialOpticsSliders } from "../../../ui/components/material_editor/optics_sliders.slint";
+import { LineEdit, SpinBox } from "std-widgets.slint";
+import { InlineEdit } from "@pleochroma-kit/components/kit/inline_edit.slint";
+
+// The three kinds of field a cutter types into, a name prompt among them, and a button.
+export component TypingUnit inherits Window {
+    in property <bool> renaming;
+
+    width: 400px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        text_field := LineEdit { accessible-label: "Text"; }
+        count := SpinBox { accessible-label: "Count"; }
+        if root.renaming: name := InlineEdit { label: "Name"; initial: "Iris"; }
+        button := KitButton { text: "Go"; }
+    }
+}
+
+// The Play-of-Color section on its own; it can be unmounted, because it takes its baseline when
+// it is mounted.
+export component StructureParamsUnit inherits Window {
+    width: 420px;
+    height: 800px;
+    default-font-family: "FixedTestFont";
+    in property <bool> mounted: true;
+    if root.mounted: VerticalLayout {
+        alignment: start;
+        section := MaterialStructureParams {
+            width: 420px;
+            height: 700px;
+        }
+        Text { text: section.dirty ? "edited" : "unchanged"; }
+    }
+}
+
+// A labelled text field of the photo windows alone, with a second stop for the keyboard.
+export component RoughFieldUnit inherits Window {
+    in property <bool> editable: true;
+    in property <string> reason;
+    in-out property <string> value;
+    callback committed();
+
+    width: 300px;
+    height: 120px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        alignment: start;
+        RoughField {
+            label: "Edge (mm)";
+            hint: "The cube's edge.";
+            editable: root.editable;
+            reason: root.reason;
+            value <=> root.value;
+            committed => { root.committed(); }
+        }
+        KitButton {
+            text: "Next Stop";
+            hint: "Where Tab goes from the field.";
+        }
+    }
+}
+
+// The optics sliders of the material editor on their own.
+export component OpticsSlidersUnit inherits Window {
+    width: 420px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    in-out property <float> ri_val: 2.417;
+    in-out property <float> disp_val: 0.0256;
+    in-out property <float> biref_val: 0.0;
+    in property <int> character_idx: 0;
+    VerticalLayout {
+        alignment: start;
+        MaterialOpticsSliders {
+            character_idx: root.character_idx;
+            ri_val <=> root.ri_val;
+            disp_val <=> root.disp_val;
+            biref_val <=> root.biref_val;
+        }
+    }
+}
+
+// The Inclusion Families section on its own, mounted after the callbacks are set.
+export component InclusionFamiliesUnit inherits Window {
+    in property <bool> mounted;
+    in property <int> character_idx: 0;
+    width: 420px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    if root.mounted: VerticalLayout {
+        alignment: start;
+        section := MaterialInclusionFamilies { character_idx: root.character_idx; }
+        Text { text: section.dirty ? "edited" : "unchanged"; }
+    }
+}
+
+// The Refractive Index Curve section on its own, mounted after the callbacks are set. A new
+// `replaced` writes it from outside, as the undo of the dialog does; a new `resets` resets it, as
+// a template does.
+export component DispersionUnit inherits Window {
+    width: 420px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    in property <bool> mounted;
+    in-out property <float> ri_val: 2.417;
+    in-out property <float> disp_val: 0.0256;
+    in property <int> replaced;
+    in property <int> resets;
+    if root.mounted: VerticalLayout {
+        alignment: start;
+        section := MaterialDispersionCoefficients {
+            ri_val <=> root.ri_val;
+            disp_val <=> root.disp_val;
+        }
+        Text { text: section.signature; overflow: elide; }
+        Text { text: "now " + Math.round(section.index_now * 1000) / 1000; }
+        property <int> written: root.replaced;
+        changed written => {
+            section.kind = 0;
+            section.t0 = "9";
+            section.texts_replaced();
+        }
+        property <int> reset: root.resets;
+        changed reset => { section.reset_to_simple(); }
+    }
+}
+
+// The per-axis curves section on its own, mounted after the callbacks are set.
+export component AxisCurvesUnit inherits Window {
+    width: 420px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    in property <bool> mounted;
+    in property <int> character_idx: 1;
+    in property <float> ri_val: 2.417;
+    in property <float> disp_val: 0.0256;
+    in property <float> biref_val;
+    in property <float> delta_val;
+    in property <int> resets;
+    if root.mounted: VerticalLayout {
+        alignment: start;
+        section := MaterialAxisCurves {
+            character_idx: root.character_idx;
+            ri_val: root.ri_val;
+            disp_val: root.disp_val;
+            biref_val: root.biref_val;
+            delta_val: root.delta_val;
+        }
+        Text { text: section.signature; overflow: elide; }
+        property <int> reset: root.resets;
+        changed reset => { section.reset_to_simple(); }
+    }
+}
+
+// The template list and the name field, tall enough that the open list is inside the window.
+export component TemplateSelectorUnit inherits Window {
+    width: 600px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    in-out property <string> mat_name <=> selector.mat_name;
+    in-out property <float> ri_val <=> selector.ri_val;
+    callback loaded();
+    public function choose(name: string) { selector.choose_template(name); }
+    selector := MaterialTemplateSelector {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        loaded => { root.loaded(); }
+    }
+}
+
+// The Gem Data section of the Material Editor on its own.
+export component GemDataSectionUnit inherits Window {
+    width: 440px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    in-out property <float> sg_val <=> section.sg_val;
+    out property <bool> save_ok: section.save_ok;
+    out property <string> blocked: section.save_blocked_reason;
+    section := MaterialGemDataSection {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+    }
+}
+
+// Two design fields over one draft, and a stop to leave them for.
+export component TypedFieldUnit inherits Window {
+    width: 400px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+    in property <string> id: "stone-width";
+    in property <string> saved: "7";
+    in property <string> reason;
+    in property <bool> on: true;
+    callback typed(string);
+    callback key(string);
+
+    public function put(text: string) { first.set_text(text); }
+    public function apply() -> bool { return first.commit(); }
+    public function back() { first.revert(); }
+    out property <string> shown: first.text;
+    out property <string> problem: first.problem;
+    out property <bool> unapplied: first.unapplied;
+    out property <bool> has_focus: first.has_focus;
+
+    first := TypedField {
+        x: 0px;
+        y: 0px;
+        width: 200px;
+        height: 32px;
+        draft_id: root.id;
+        saved: root.saved;
+        label: "Width";
+        hint: "Applies on Enter.";
+        reason: root.reason;
+        enabled: root.on;
+        typed(text) => { root.typed(text); }
+        key_pressed(event) => {
+            root.key(event.text);
+            return reject;
+        }
+    }
+    second := TypedField {
+        x: 0px;
+        y: 40px;
+        width: 200px;
+        height: 32px;
+        draft_id: "stone-width";
+        saved: root.saved;
+        label: "Width Again";
+        hint: "Shown by the row.";
+        show_hint: false;
+    }
+    other := FocusScope {
+        y: 80px;
+        height: 30px;
+    }
+}
+
+// The field of several lines, and a stop to leave it for.
+export component TypedTextUnit inherits Window {
+    width: 400px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+    in property <string> saved;
+    callback key(string);
+
+    field := TypedText {
+        x: 0px;
+        y: 0px;
+        width: 300px;
+        height: 80px;
+        draft_id: "design-footnotes";
+        saved: root.saved;
+        label: "Footnotes";
+        hint: "Applies when you leave it.";
+        key_pressed(event) => {
+            root.key(event.text);
+            return reject;
+        }
+    }
+    other := FocusScope {
+        x: 0px;
+        y: 100px;
+        width: 300px;
+        height: 30px;
+    }
+}
+
+// The four controls that show a value they do not own, one below the other.
+export component FollowControlsUnit inherits Window {
+    width: 400px;
+    height: 240px;
+    default-font-family: "FixedTestFont";
+    in property <int> index;
+    in property <bool> checked;
+    in property <int> value: 10;
+    in property <string> text: "10";
+    in property <[string]> options: ["Needles", "Plates", "Random"];
+    in property <bool> on: true;
+    in property <string> reason;
+    callback picked(int);
+    callback toggled(bool);
+    callback turned(int);
+    callback edited(string);
+    callback committed(string);
+
+    VerticalLayout {
+        FollowCombo {
+            options: root.options;
+            index: root.index;
+            label: "Kind";
+            hint: "What it sets.";
+            reason: root.reason;
+            enabled: root.on;
+            picked(pick) => { root.picked(pick); }
+        }
+        FollowCheck {
+            text: "Mirror";
+            checked: root.checked;
+            hint: "What it sets.";
+            reason: root.reason;
+            enabled: root.on;
+            toggled(state) => { root.toggled(state); }
+        }
+        FollowSpin {
+            value: root.value;
+            minimum: 0;
+            maximum: 100;
+            label: "Turn";
+            hint: "What it sets.";
+            reason: root.reason;
+            enabled: root.on;
+            edited(number) => { root.turned(number); }
+        }
+        FollowField {
+            value: root.text;
+            label: "Name";
+            hint: "What it sets.";
+            reason: root.reason;
+            enabled: root.on;
+            edited(typed) => { root.edited(typed); }
+            committed(typed) => { root.committed(typed); }
+        }
+    }
+}
+
+// A search box whose host can take its keys, above a second one whose host does not ask.
+export component SearchBoxUnit inherits Window {
+    width: 300px;
+    height: 80px;
+    default-font-family: "FixedTestFont";
+    in-out property <string> text;
+    in property <bool> takes_keys;
+    out property <int> asked;
+    out property <string> plain_text: plain.text;
+    out property <bool> focused: box.focused;
+    callback edited(string);
+    public function put_caret() { box.focus-input(); }
+    public function put_plain_caret() { plain.focus-input(); }
+
+    box := SearchBox {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        text <=> root.text;
+        label: "Search the Terms";
+        clear_hint: "List every term again.";
+        edited(t) => { root.edited(t); }
+        key_pressed(event) => {
+            root.asked += 1;
+            return root.takes_keys ? accept : reject;
+        }
+    }
+    plain := SearchBox {
+        x: 0px;
+        y: 40px;
+        width: root.width;
+        label: "Plain";
+    }
+}
+
+export component FilterPanelUnit inherits Window {
+    in property <length> unit_width: 600px;
+    in property <length> unit_height: 900px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    panel := FilterPanel {}
+    public function open() { panel.show(); }
+}
+
+export component TiltStepUnit inherits Window {
+    width: 400px;
+    height: 120px;
+    default-font-family: "FixedTestFont";
+    in-out property <string> text: "1";
+    in-out property <bool> held: false;
+    callback edited();
+    VerticalLayout {
+        TiltStepField { text <=> root.text; held <=> root.held; edited => { root.edited(); } }
+        TiltStepChips { text <=> root.text; edited => { root.edited(); } }
+    }
+}
+
+export component FacetingMachineUnit inherits Window {
+    width: 600px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+
+    section := FacetingMachineSection {
+        width: 100%;
+    }
+}
+
+// The inspector with the Tier form, tall enough that the lower concave fields are on screen.
+export component EditorInspectorUnit inherits Window {
+    in property <length> unit_width: 640px;
+    in property <length> unit_height: 1400px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    in property <bool> mounted: true;
+    // The least height the mounted inspector asks for.
+    out property <length> least: root.inspector_floor;
+    property <length> inspector_floor;
+    // A pick of the cutter: `EditorView` moves the selection and the inspector sees the new serial.
+    public function click_row(row: int) {
+        EditorModel.user_pick_serial += 1;
+        EditorModel.selected_tier_index = row;
+    }
+    // The three watchers are those of `EditorView`.
+    if root.mounted: inspector := EditorInspector {
+        width: 100%;
+        height: 100%;
+        property <int> picked: EditorModel.selected_tier_index;
+        changed picked => { self.load_tier_into_form(self.picked); }
+        property <int> reseed: EditorModel.form_reseed_pulse;
+        changed reseed => { self.reseed_after_external_change(EditorModel.form_reseed_tier_count_changed); }
+        property <length> floor: self.base_floor;
+        changed floor => { root.inspector_floor = self.floor; }
+        init => {
+            self.resume_after_mount();
+            root.inspector_floor = self.floor;
+        }
+    }
+}
+
+// The per-facet section of the Tier tab alone, with the Advanced controls and tier 1 loaded.
+export component TierFacetsUnit inherits Window {
+    width: 420px;
+    height: 1200px;
+    default-font-family: "FixedTestFont";
+    in property <string> identity;
+    in property <bool> selection_is_loaded: true;
+    section := TierFacetsSection {
+        width: 100%;
+        unlocked: true;
+        advanced: true;
+        loaded_tier_index: 0;
+        annotation_identity: root.identity;
+        selection_is_loaded: root.selection_is_loaded;
+    }
+}
+
+// The Surface Finish section of the Tier tab alone, with tier 0 loaded.
+export component SurfaceFinishUnit inherits Window {
+    width: 1600px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    in property <bool> unlocked: true;
+    SurfaceFinishSection {
+        width: 100%;
+        unlocked: root.unlocked;
+        loaded_tier_index: 0;
+    }
+}
+
+// The two draft notices of the Tier form alone.
+export component TierDraftWarningsUnit inherits Window {
+    width: 640px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+    in property <bool> unlocked: true;
+    in property <bool> refused;
+    in property <int> loaded;
+    in property <int> pending;
+    TierDraftWarnings {
+        unlocked: root.unlocked;
+        show_dirty_warning: true;
+        dirty_warning_refused: root.refused;
+        show_external_change: false;
+        loaded_tier_index: root.loaded;
+        pending_load_index: root.pending;
+    }
+}
+
+// Two angle cells of the tier table; the first can be unmounted, as a row that scrolls away.
+export component TierAngleCellUnit inherits Window {
+    width: 300px;
+    height: 120px;
+    default-font-family: "FixedTestFont";
+    in property <bool> first_shown: true;
+    in property <bool> editable: true;
+    in property <string> relation: "";
+    callback nudged(int, float);
+    callback closed();
+    callback explained();
+
+    if root.first_shown: TierAngleCell {
+        x: 0px;
+        y: 0px;
+        height: 30px;
+        value: "34.50";
+        full_value: "34.5";
+        index: 0;
+        editable: root.editable;
+        relation: root.relation;
+        nudge(index, delta) => { root.nudged(index, delta); }
+        closed => { root.closed(); }
+        explain_driven => { root.explained(); }
+    }
+    TierAngleCell {
+        x: 100px;
+        y: 0px;
+        height: 30px;
+        value: "41.00";
+        full_value: "41";
+        index: 1;
+    }
+    other := FocusScope {
+        y: 80px;
+        height: 30px;
+    }
+}
+
+// The Preform tab alone, tall enough that every row is on screen.
+export component PreformTabUnit inherits Window {
+    width: 1600px;
+    height: 1400px;
+    default-font-family: "FixedTestFont";
+    in property <bool> unlocked: true;
+    PreformTab {
+        width: 100%;
+        unlocked: root.unlocked;
+        preform_pending <=> EditorModel.preform_edit_pending;
+    }
+}
+
+// One printed-proportion chip with a button behind it for the keyboard to go on to.
+export component PrintedChipUnit inherits Window {
+    width: 900px;
+    height: 120px;
+    default-font-family: "FixedTestFont";
+    in property <string> saved;
+    in property <bool> chip_enabled: true;
+
+    chip := PrintedChip {
+        x: 0px;
+        y: 0px;
+        width: 300px;
+        height: 32px;
+        alignment: start;
+        label: "L/W";
+        draft_id: "printed-lw";
+        saved: root.saved;
+        reader_label: "Printed Length over Width";
+        enabled: root.chip_enabled;
+    }
+    KitButton { x: 500px; y: 0px; text: "Next"; }
+}
+
+// One proposal field with a button behind it for the keyboard to go on to.
+export component ProposalFieldUnit inherits Window {
+    width: 900px;
+    height: 120px;
+    default-font-family: "FixedTestFont";
+    in-out property <string> value;
+    in property <bool> field_enabled: true;
+    callback proposed();
+    callback edited();
+
+    field := ProposalField {
+        x: 0px;
+        y: 0px;
+        width: 600px;
+        height: 32px;
+        text <=> root.value;
+        reader_label: "Custom Gear Teeth";
+        button_text: "Change Gear...";
+        enabled: root.field_enabled;
+        proposed => { root.proposed(); }
+        edited => { root.edited(); }
+    }
+    KitButton { x: 700px; y: 0px; text: "Next"; }
+}
+
+// The two kinds of a design text row: one line with a note, and several lines.
+export component SheetTextRowUnit inherits Window {
+    width: 900px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+    in property <string> saved;
+    in property <bool> row_enabled: true;
+
+    VerticalLayout {
+        alignment: start;
+        spacing: 8px;
+        one := SheetTextRow {
+            label: "One";
+            draft_id: "one";
+            saved: root.saved;
+            reader_label: "One Line";
+            note: "where index 0 points";
+            field_width: 90px;
+            enabled: root.row_enabled;
+        }
+        many := SheetTextRow {
+            label: "Many";
+            draft_id: "many";
+            saved: root.saved;
+            reader_label: "Many Lines";
+            lines: 3;
+            enabled: root.row_enabled;
+        }
+        KitButton { text: "Next"; }
+    }
+}
+
+// The Lighting tab alone, tall enough that every row is on screen; it can be unmounted.
+export component LightingTabUnit inherits Window {
+    width: 360px;
+    height: 1800px;
+    default-font-family: "FixedTestFont";
+    in property <bool> mounted: true;
+    if root.mounted: LightingTab {
+        width: 100%;
+    }
+}
+
+export component CrownSectionUnit inherits Window {
+    callback confirmed();
+
+    width: 420px;
+    height: 260px;
+    default-font-family: "FixedTestFont";
+
+    ModalScope {
+        width: 100%;
+        height: 100%;
+        title: "Crown";
+        can_confirm: true;
+        confirmed => { root.confirmed(); }
+        CrownHandlingSection { width: 100%; }
+    }
+}
+
+// One text field of the planner, with the id a refused text is marked by.
+export component PlanFieldUnit inherits Window {
+    in-out property <string> text;
+    callback committed();
+    callback edited(string);
+
+    width: 300px;
+    height: 80px;
+    default-font-family: "FixedTestFont";
+
+    PlanField {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        field: "axis-tilt";
+        label: "Tilt";
+        alabel: "Tilt (deg)";
+        hint: "The angle.";
+        value <=> root.text;
+        committed => { root.committed(); }
+        edited(t) => { root.edited(t); }
+    }
+}
+
+// The rough's form in the width of the planner's left column.
+export component RoughFormUnit inherits Window {
+    in property <length> unit_width: 316px;
+    in property <length> unit_height: 900px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    form := RoughForm { x: 0px; y: 0px; width: root.width; }
+}
+
+export component PlanFormUnit inherits Window {
+    width: 420px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    PlanForm { }
+}
+
+// The Tier form's global alone: the test changes its values and counts what it asks for.
+export component TierDraftUnit inherits Window {
+    width: 200px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+}
+
+export component ValueSliderUnit inherits Window {
+    in property <float> model_value: 2;
+    in property <bool> value_valid: true;
+    callback moved(float);
+    callback released(float);
+    callback grabbed();
+    callback cancelled();
+
+    public function focus_slider() { slider.focus(); }
+
+    width: 400px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    slider := ValueSlider {
+        x: 0px;
+        y: 0px;
+        width: 214px;
+        minimum: 0;
+        maximum: 10;
+        step: 1;
+        fine_step: 0.5;
+        label: "Depth";
+        value_text: root.model_value;
+        value: root.model_value;
+        value_valid: root.value_valid;
+        moved(v) => { root.moved(v); }
+        released(v) => { root.released(v); }
+        grabbed => { root.grabbed(); }
+        cancelled => { root.cancelled(); }
+    }
+}

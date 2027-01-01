@@ -1,7 +1,7 @@
 //! Frosted facets in the analytic metrics tracer.
 //!
-//! The metrics fan ([`super::ray_trace`]) is its own single-ray tracer, not the render tracer, so
-//! a facet finish has to be taught to it separately. A [`FacetFinish::Frosted`] facet scatters
+//! The metrics ledger is its own tracer, not the render tracer, so a facet finish has to be
+//! taught to it separately. A [`FacetFinish::Frosted`] facet scatters
 //! the way [`apply_ground_bounce`] scatters it in the render tracer (the GGX ground lobe,
 //! `alpha` 0.45):
 //!
@@ -15,23 +15,15 @@
 //!   (`FROSTED_DIR_U_STREAM` / `FROSTED_DIR_V_STREAM`);
 //! - a sample the micro-surface shadows, or that ends on the wrong side of the facet, becomes the
 //!   mirror direction, which keeps the ray where it was; the render tracer gives such a sample
-//!   weight `0` and the fan, which counts rays rather than weights, ignores the weight;
+//!   weight `0` and the metrics tracer, where the branch itself carries the energy, ignores it;
 //! - the branch itself carries the energy: the path weight stays `1`, so the Fresnel
 //!   transmittance of the entry and the exit that a polished path multiplies in is `1` here.
 //!
-//! The render tracer draws those numbers from a per-path seed. The fan has no path seed, so
-//! [`path_seed`] hashes the bits of the entry point and direction: a pure function of the ray,
-//! the same for the d-line trace and its F and C companions (they share a direction sample, as
-//! the render's channels do), and independent of the thread that traces it. A frosted stone's
-//! metrics are therefore a Monte Carlo estimate over the fan's rays (about 900 per pose), but a
-//! reproducible one: same stone, same pose, same bits.
-//!
-//! What the fan returns is the same for polished and frosted facets: only light that went
-//! through the stone. A polished facet's specular reflection at the entry is dropped, so a
-//! frosted entry facet's diffuse reflect, which heads back out without entering, is dropped
-//! too (`RayFate::Absorbed`, `ExtinctionReason::SideExit`); there is no "surface sheen". A
-//! diffuse reflect at an interior facet only keeps the ray inside, as total internal
-//! reflection does. The per-event draws above are unaffected by this rule.
+//! The render tracer draws those numbers from a per-path seed. The metrics tracer has no path
+//! seed, so [`path_seed`] hashes the bits of the entry point and direction: a pure function of
+//! the ray, the same for a path and its followings at other wavelengths, and independent of the
+//! thread that traces it. A frosted stone's figures are therefore a Monte Carlo estimate over
+//! the rays of the cells, but a reproducible one: same stone, same pose, same bits.
 //!
 //! [`apply_ground_bounce`]: crate::optics::raytracer::surface::apply_ground_bounce
 
@@ -40,6 +32,7 @@ use glam::Vec3;
 use crate::optics::raytracer::{
     FRESNEL_BRANCH_STREAM, FROSTED_DIR_U_STREAM, FROSTED_DIR_V_STREAM, hash_u32,
     surface::{GroundCtx, GroundInterface, GroundParams},
+    unit_from_u32,
 };
 
 /// What one frosted facet did to a ray.
@@ -62,12 +55,10 @@ pub(super) fn path_seed(origin: Vec3, dir: Vec3) -> u32 {
         })
 }
 
-/// One uniform `[0, 1]` draw of the stream `salt` for `bounce` of the path `seed`.
-///
-/// The upper end is inclusive: `4_294_967_295.0` rounds to 2^32 in `f32`, so 128 hash values give
-/// exactly 1.0. It is not clamped, to keep parity with `apply_ground_bounce`.
+/// One uniform `[0, 1)` draw of the stream `salt` for `bounce` of the path `seed`: the same
+/// `unit_from_u32` conversion as `apply_ground_bounce`, so the two cannot drift apart.
 const fn draw(seed: u32, bounce: u32, salt: u32) -> f32 {
-    (hash_u32(seed ^ hash_u32(bounce ^ salt)) as f32) / 4_294_967_295.0
+    unit_from_u32(hash_u32(seed ^ hash_u32(bounce ^ salt)))
 }
 
 /// A ray meets a frosted facet from the medium of index `n1`, the other side being `n2`.
@@ -91,9 +82,29 @@ pub(super) fn frosted_event(
     seed: u32,
     bounce: u32,
 ) -> FrostedEvent {
+    let branch = draw(seed, bounce, FRESNEL_BRANCH_STREAM);
+    frosted_sample(
+        (n1, n2),
+        cos_i,
+        sin2_t,
+        (normal, incident),
+        (seed, bounce),
+        branch,
+    )
+}
+
+/// [`frosted_event`] with `branch` as the uniform number that decides between reflection and
+/// transmission.
+fn frosted_sample(
+    (n1, n2): (f32, f32),
+    cos_i: f32,
+    sin2_t: f32,
+    (normal, incident): (Vec3, Vec3),
+    (seed, bounce): (u32, u32),
+    branch: f32,
+) -> FrostedEvent {
     let u1 = draw(seed, bounce, FROSTED_DIR_U_STREAM);
     let u2 = draw(seed, bounce, FROSTED_DIR_V_STREAM);
-    let branch = draw(seed, bounce, FRESNEL_BRANCH_STREAM);
     let ground = GroundCtx::new(
         normal,
         incident,
@@ -112,6 +123,84 @@ pub(super) fn frosted_event(
     }
 }
 
+/// [`frosted_event`] for a ray in air that meets the outside of a stone of index `index`.
+///
+/// `outward` is the facet's outward normal, `incident` the ray's direction and `cos_i` its
+/// cosine of incidence, in `[0, 1]`.
+pub(super) fn frosted_from_outside(
+    index: f32,
+    outward: Vec3,
+    incident: Vec3,
+    cos_i: f32,
+    seed: u32,
+    bounce: u32,
+) -> FrostedEvent {
+    let (indices, sin2_t, normal) = facing(false, index, outward, cos_i);
+    frosted_event(indices, cos_i, sin2_t, (normal, incident), seed, bounce)
+}
+
+/// [`frosted_from_outside`] for a ray inside the stone: the normal the sampler sees is turned
+/// to face the stone, and `crossed` means the ray leaves.
+pub(super) fn frosted_from_inside(
+    index: f32,
+    outward: Vec3,
+    incident: Vec3,
+    cos_i: f32,
+    seed: u32,
+    bounce: u32,
+) -> FrostedEvent {
+    let (indices, sin2_t, normal) = facing(true, index, outward, cos_i);
+    frosted_event(indices, cos_i, sin2_t, (normal, incident), seed, bounce)
+}
+
+/// What the sampler is handed for a ray that comes from inside the stone (`inside`) or from
+/// air: the indices of the two sides, the squared sine of the refraction angle and the normal
+/// turned to face the ray.
+fn facing(inside: bool, index: f32, outward: Vec3, cos_i: f32) -> ((f32, f32), f32, Vec3) {
+    let cos_sq = cos_i * cos_i;
+    if inside {
+        ((index, 1.0), (index * index) * (1.0 - cos_sq), -outward)
+    } else {
+        (
+            (1.0, index),
+            (1.0 / (index * index)) * (1.0 - cos_sq),
+            outward,
+        )
+    }
+}
+
+/// The event of a frosted surface for light whose side is already known: it goes through
+/// (`crosses`) or is reflected, as a path that was traced once says.
+///
+/// The micro-normal is the one `seed` and `bounce` draw. Where the branch draw at this index
+/// goes the other way, the wanted branch is taken at that micro-normal. A transmission that
+/// the micro-normal does not allow (total reflection) comes back with `crossed` false.
+pub(super) fn frosted_going(
+    inside: bool,
+    index: f32,
+    (outward, incident): (Vec3, Vec3),
+    (seed, bounce): (u32, u32),
+    crosses: bool,
+) -> FrostedEvent {
+    let along = if inside { incident } else { -incident };
+    let cos_i = along.dot(outward).clamp(0.0, 1.0);
+    let (indices, sin2_t, normal) = facing(inside, index, outward, cos_i);
+    let drawn = frosted_event(indices, cos_i, sin2_t, (normal, incident), seed, bounce);
+    if drawn.crossed == crosses {
+        return drawn;
+    }
+    // The sampler reflects below the reflect probability, which lies inside (0, 1).
+    let branch = if crosses { 1.0 } else { 0.0 };
+    frosted_sample(
+        indices,
+        cos_i,
+        sin2_t,
+        (normal, incident),
+        (seed, bounce),
+        branch,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,8 +208,10 @@ mod tests {
         materials::GemMaterial,
         polarization::StokesVector,
         raytracer::{
-            BounceRefractionGeometry, LightingPreset, RayMaterialContext, build_plane_soa,
-            scattering::NeeContext, surface::apply_ground_bounce,
+            LightingPreset, build_plane_soa,
+            refraction::{BounceRefractionGeometry, RayMaterialContext},
+            scattering::NeeContext,
+            surface::{GroundBounce, apply_ground_bounce},
         },
     };
 
@@ -178,23 +269,29 @@ mod tests {
         let nee = NeeContext {
             environment: LightingPreset::Daylight.studio(1.0, 0.0, 0.0),
             plane_soa: &plane_soa,
-            tools: &[],
+            tools: crate::geometry::tool::PreparedTools::none(),
             enabled: false,
             edge_band: None,
+            sun_key_dir: None,
+            spectral_bases: ctx.lambdas.map(crate::renderer::env_map::SpectralBasis::at),
         };
         let mut radiance = [0.0f32; 8];
         let (dir, new_inside_gem, _, _) = apply_ground_bounce(
-            &ctx,
-            &geo,
-            normal,
-            (incident, Vec3::ZERO),
-            GroundParams::DEFAULT,
-            inside_gem,
-            (seed, bounce),
+            &GroundBounce {
+                ctx: &ctx,
+                geo: &geo,
+                normal,
+                k_in: incident,
+                hit_point: Vec3::ZERO,
+                params: GroundParams::DEFAULT,
+                inside_gem,
+                rng_seed: seed,
+                bounce,
+                nee,
+                lambdas: &ctx.lambdas,
+            },
             &mut stokes,
             &mut path_pdf,
-            nee,
-            &ctx.lambdas,
             &mut radiance,
         );
         (dir, new_inside_gem != inside_gem)
@@ -270,6 +367,33 @@ mod tests {
             crossed > 0 && stayed > 0,
             "{crossed} crossed, {stayed} stayed"
         );
+    }
+
+    /// Fails when a path's side is not taken although the sampler allows it, when a wanted
+    /// reflection crosses, or when a draw that already goes that way is changed.
+    #[test]
+    fn a_known_side_is_taken_at_the_drawn_micro_normal() {
+        let outward = Vec3::Y;
+        let (mut forced_through, mut kept) = (0, 0);
+        for seed in 0_u32..200 {
+            let incident = incident_direction(outward, 0.9, 0.3);
+            let cos_i = (-incident).dot(outward).clamp(0.0, 1.0);
+            let natural = frosted_from_outside(1.5, outward, incident, cos_i, seed, 2);
+            for crosses in [false, true] {
+                let event = frosted_going(false, 1.5, (outward, incident), (seed, 2), crosses);
+                if natural.crossed == crosses {
+                    assert_eq!(bits(event.dir), bits(natural.dir), "{seed} {crosses}");
+                    kept += 1;
+                }
+                if !crosses {
+                    assert!(!event.crossed && event.dir.y > 0.0, "{seed}: {}", event.dir);
+                } else if event.crossed {
+                    assert!(event.dir.y < 0.0, "{seed}: {}", event.dir);
+                    forced_through += u32::from(!natural.crossed);
+                }
+            }
+        }
+        assert!(forced_through > 0 && kept > 0, "{forced_through} {kept}");
     }
 
     /// The seed is a pure function of the ray and changes with it.

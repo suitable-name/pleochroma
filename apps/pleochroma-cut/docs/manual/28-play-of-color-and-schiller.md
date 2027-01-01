@@ -1,6 +1,6 @@
 # 28. Play-of-Color and Schiller
 
-Everything in this chapter is part of every build of the program. A design that does not switch the effect on renders, scores and saves exactly as it did before.
+A design shows these effects only while they are switched on.
 
 ## What You Will Do
 
@@ -16,9 +16,9 @@ Chapter 27 covers inclusions with a direction, Chapter 25 the Crystal Axis, and 
 
 ## The Idea
 
-### Color From Structure
+### Color from Structure
 
-A **diffraction** structure reflects only the wavelengths that fit its spacing. Where the spacing repeats evenly, the reflections from every layer add up for one wavelength and cancel for the rest. The wavelength that is reflected is given by the **Bragg condition**: roughly twice the spacing, times the refractive index, times the cosine of the angle between the light and the layers' normal.
+A *diffraction* structure reflects only the wavelengths that fit its spacing. Where the spacing repeats evenly, the reflections from every layer add up for one wavelength and cancel for the rest. The wavelength that is reflected is given by the *Bragg condition*: roughly twice the spacing, times the refractive index, times the cosine of the angle between the light and the layers' normal.
 
 Two consequences hold for both stones:
 
@@ -35,7 +35,7 @@ Labradorite has stacked lamellae that formed as the crystal cooled, with a perio
 
 ### Moonstone
 
-A moonstone's adularescence is a soft, floating sheen. How it forms is still debated and the numbers are not settled, so the program models it as a family of broad plates (the **Adularescence** preset of Chapter 27), not as a diffraction structure. You find it in the **Inclusions** group of the Stone tab. Moonstone has no Play-of-Color group.
+A moonstone's adularescence is a soft, floating sheen. How it forms is still debated and the numbers are not settled, so the program models it as a family of broad plates (the **Adularescence** preset of Chapter 27), not as a diffraction structure. You find it in the **Clarity** card of the Stone tab. Moonstone has no Play-of-Color card.
 
 ## The Materials
 
@@ -46,19 +46,21 @@ The built-in materials for this chapter are:
 | **Precious Opal (White)** | Isotropic, index 1.45 | A milky, translucent cream-white body, with the play-of-color of its patches. |
 | **Precious Opal (Black)** | Isotropic, index 1.45 | A dark neutral body, which makes the colors stand out as on a black opal. |
 | **Labradorite** | Biaxial (+), indices about 1.559, 1.5625 and 1.567 | A translucent olive-gray body and the schiller, fixed in the crystal. Its lamellae lie parallel to the table until you turn the Crystal Axis, as a labradorite is cut to flash face-up. |
-| **Moonstone** | Biaxial (−), indices about 1.518, 1.523 and 1.526 | Adularescence from the Inclusions group. |
+| **Moonstone** | Biaxial (−), indices about 1.518, 1.523 and 1.526 | Adularescence, set in the Clarity card. |
 
-The older **Opal** is unchanged: a plain colorless body opal with no play-of-color. Choose it when you want the plain stone.
+The material **Opal** is a plain, colorless body opal with no play-of-color. Choose it when you want the plain stone.
 
 The dispersion of Labradorite is a placeholder of the right size taken from moonstone, since no measured value was found. The indices are values from the published ranges.
 
 ## In the Stone Tab
 
-For a material that has a structure, the Stone tab shows a **Play-of-Color** group (opal) or a **Schiller** group (labradorite) under the Inclusions group. Choosing **Precious Opal (White)**, **Precious Opal (Black)** or **Labradorite** in the material list switches it on with the material's own values, in the same undoable step as the material, so the stone looks like the gem straight away; the white opal also gets its milky body as Inclusion Haze and the labradorite its translucent one (less of it, since a dense haze hides the schiller), and a **Moonstone** gets its **Adularescence** preset in the Inclusions group (Chapter 27). Whatever the design already had stays, and a switch you turn off afterwards stays off. For any other material, switch on **Show Play-of-Color** (or **Show Schiller**) yourself: the settings start from the material's own values. Each choice below is saved in the design as one undoable step. On the command line, `--material` does the same for a render job.
+Three built-in materials have a diffraction structure: **Precious Opal (White)**, **Precious Opal (Black)** and **Labradorite**. For these three the Stone tab shows a card of its own after the **Clarity** card: **Play-of-Color** for the opals, **Schiller** for labradorite. Choosing one of them in the material list switches the effect on with the material's own values, in the same undoable step as the material, so the stone looks like the gem straight away. The white opal also gets its milky body as **Inclusion Haze**, and the labradorite its translucent one (less of it, since a dense haze hides the schiller). A **Moonstone** gets its **Adularescence** preset in the **Clarity** card instead (Chapter 27). Whatever the design already had stays. On the command line, `--material` does the same for a render job.
+
+**Show ‹effect›** (Show Play-of-Color for opals, Show Schiller for labradorite) switches the effect off and on again. Switched on, it starts from the material's own values; switched off, it stays off. No other built-in material has the card. A design that still has the effect on after a change of material keeps the card until you switch the effect off. A material of your own gets the effect in the Material Editor (see "A Custom Material with a Structure"). Each choice below is saved in the design as one undoable step.
 
 - **Pattern**: how big the patches are. **Pinfire** is many tiny points of color, **Harlequin** medium patches, **Broad Flash** a few large flashes. An opal starts as Harlequin, a labradorite as Broad Flash.
 - **Set Patch Size** and **Size**: set the width of one patch yourself (in model units, where the stone is about 1 across) instead of the pattern's own.
-- **Color Range, Low End** and **High End**: the shortest and the longest wavelength the patches reflect when seen straight on, in nanometers. Around 450 is blue, 550 green, 650 red. An opal starts at 440 to 680, a labradorite at 400 to 560. Most patches take a color near the middle of the range and few one near its ends, so the range of a labradorite centers on blue (about 480) with some green, as real labradorites flash most often. The low end is never above the high end.
+- **Color Range, Low End** and **Color Range, High End**: the shortest and the longest wavelength the patches reflect when seen straight on, in nanometers. Around 450 is blue, 550 green, 650 red. An opal starts at 440 to 680, a labradorite at 400 to 560. Most patches take a color near the middle of the range and few one near its ends, so the range of a labradorite centers on blue (about 480) with some green, as real labradorites flash most often. The low end is never above the high end.
 - **Purity**: how pure each flash is. A small number is the purer, narrower color; a large one a broad, washed color. The slider runs from 0.01 to 0.3.
 - **Coverage**: the share of the stone that flashes, from 0 to 100 percent. An opal starts at 80 percent, a labradorite at 90.
 - **Reseed**: draws a new arrangement of the patches with the same settings. The **Seed** number beside it is saved with the design, so a design always shows the same patches. One step you can undo.
@@ -71,7 +73,7 @@ With the view on **Ray-Traced** the group adds "Ray-Traced ignores Play-of-Color
 - A labradorite shows its flash only within a cone around the lamella direction. A new labradorite has the lamellae parallel to the table, so the flash faces up; turn the Crystal Axis and the cone moves.
 - The play-of-color needs light to enter the stone. A black body makes the colors stand out, a white body adds a milky veil.
 
-## A Custom Material With a Structure
+## A Custom Material with a Structure
 
 In the Material Editor (Chapter 29) the **Play-of-Color** section lets a custom material behave like an opal or a labradorite:
 
@@ -85,14 +87,14 @@ A structure that names no kind is saved but not rendered; the section says so an
 
 ## Where It Shows and Where It Does Not
 
-- **Path-Traced, Solid + Path-Traced, exports, render jobs, remote workers, the web viewer and the command-line tool** draw it. The graphics card draws it as well.
+- The **Path-Traced** and **Solid + Path-Traced** views, exports, render jobs, coordinators, the web viewer and the command-line tool draw it. The graphics card draws it as well.
 - **Ray-Traced** ignores it.
 - **The figures ignore it.** Brilliance, Fire, Scintillation, the Verdict, Compare, Optimize and the tilt curves treat the stone as if it had no play-of-color. When it is on, the Checks tooltip, the Verdict and the Compare header add "Figures ignore Play-of-Color." (or "Schiller", together with anything else that is on).
-- Following the light through many small patches may take longer than a plain stone to converge. A graphics card or a remote worker helps with final renders.
+- Following the light through many small patches may take longer than a plain stone to converge. A graphics card or a coordinator helps with final renders.
 
 ## Files
 
-A design's choice is saved in an optional `[render_effects.structure]` table: `pattern`, `seed`, `size` (only when set), `color_low_nm`, `color_high_nm`, `purity` and `coverage`. A custom material's structure is stored with the material as text, and as the `structure` key in `[material.custom]`; the kind it imitates travels in it. All of it is written only when used, so a design without it is byte for byte what an older build wrote (Chapter 11).
+A design's choice is saved in an optional `[render_effects.structure]` table: `pattern`, `seed`, `size` (only when set), `color_low_nm`, `color_high_nm`, `purity` and `coverage`. A custom material's structure is stored with the material as text, and as the `structure` key in `[material.custom]`; the kind it imitates travels in it. Each is written only when it is used (Chapter 11).
 
 ## Limitations
 
@@ -100,19 +102,19 @@ A design's choice is saved in an optional `[render_effects.structure]` table: `p
 - Thin-film colors (the rainbow of a crack in a stone) and the glitter of sunstone are not modeled yet.
 - The lamella orientation of labradorite is approximate.
 - Black Opal is a dark body, not a separate zone: it does not get darker toward the pavilion.
-- Play-of-color and schiller work on a stone with color zones (Chapter 24): the zones color the body, the structure adds the flashes. The combination has not been compared with a real stone.
+- Play-of-color and schiller work on a stone with color zones (Chapter 29, "Color Patterns"): the zones color the body, the structure adds the flashes. The combination has not been compared with a real stone.
 
 ## Troubleshooting
 
 | Symptom | Cause | What to do |
 |---|---|---|
 | The Stone tab has no **Play-of-Color** or **Schiller** group | The material has no structure. | Pick **Precious Opal (White)**, **Precious Opal (Black)** or **Labradorite**, or a custom material that imitates one. |
-| The group is there but the stone looks plain | **Show Play-of-Color** is off, or the view is Ray-Traced. | Switch it on; use Path-Traced. |
+| The group is there but the stone looks plain | **Show ‹effect›** is off, or the view is Ray-Traced. | Switch it on; use Path-Traced. |
 | The colors are washed out | **Purity** is high, or **Coverage** is low. | Lower the Purity number, raise the Coverage. |
 | The patches are too small or too large | The pattern does not suit the stone. | Try another **Pattern**, or **Set Patch Size**. |
 | A labradorite is dark from the front | The face-up direction is outside the flash cone. | Turn the Crystal Axis (Chapter 25), or tilt the stone. |
 | A different arrangement every time I reopen the design | It is not; the seed is saved. | Check you have not pressed **Reseed**. |
-| The picture is slow to settle | Following light through many patches may take longer. | Use the graphics card or a remote worker (Chapter 10). |
+| The picture is slow to settle | Following light through many patches may take longer. | Use the graphics card or a coordinator (Chapter 10). |
 
 ## Next Steps
 

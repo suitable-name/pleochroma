@@ -3,7 +3,9 @@
 //! missing-`g`-keyword tolerance.
 
 use super::{
-    super::{parse_asc, parse_asc_with_gear_line},
+    super::{
+        AscLineEnding, AscParseError, parse_asc, parse_asc_with_gear_line, parse_asc_with_locations,
+    },
     fixtures::real_sample,
 };
 
@@ -157,12 +159,73 @@ fn the_gear_line_accepts_a_unicode_minus() {
     assert_eq!(schedule.warnings.len(), 1, "{:?}", schedule.warnings);
 
     let angle = "GemCad 5.0\ng 96 \u{2212}0.5\ny 8 y\nI 1.54\na 41 0.5 0\n";
-    let schedule = parse_asc(angle).expect("a Unicode minus reference angle parses");
-    assert_eq!(schedule.gear_reference_angle, -0.5);
+    let schedule = parse_asc(angle).expect("a Unicode minus index offset parses");
+    assert_eq!(schedule.gear_index_offset, -0.5);
 }
 
 #[test]
 fn a_text_without_a_gear_line_is_still_refused() {
     let text = "GemCad 5.0\ny 4 y\nI 1.54\na 0 0.32 n Table\n";
     assert!(parse_asc_with_gear_line(text).is_err());
+}
+
+#[test]
+fn locations_follow_the_records_the_reader_kept() {
+    // The lone 'a' on line 10 names the wrapped tier. The final tier ends at EOF.
+    let text = concat!(
+        "\u{feff}; g 12 0\r\n",
+        "GemCad 5.0\r\n",
+        "g 96 0\r\n",
+        "y 4 y\r\n",
+        "I 1.54\r\n",
+        "\r\n",
+        "a -42 0.6 0\r\n",
+        "  24 n\r\n",
+        "; comment within the wrapped tier\r\n",
+        "  a\r\n",
+        "  48\r\n",
+        "g 80 0.25\r\n",
+        "# a 0 0.9 0\r\n",
+        "a 31 0.4 12 n Crown\r\n",
+        "a 0 0.2 n Table",
+    );
+
+    let (schedule, locations) = parse_asc_with_locations(text).expect("parses with locations");
+    assert_eq!(locations.gear_line, Some(12));
+    assert_eq!(locations.tier_lines, [7, 14, 15]);
+    assert_eq!(schedule.line_ending, AscLineEnding::CrLf);
+    assert_eq!(schedule.gear_teeth, 80);
+    assert_eq!(schedule.warnings.len(), 1);
+    assert_eq!(schedule.tiers.len(), 3);
+    assert_eq!(schedule.tiers[0].name, "a");
+    assert_eq!(schedule.tiers[0].indices, [0.0, 24.0, 48.0]);
+    assert_eq!(schedule.tiers[1].name, "Crown");
+    assert_eq!(schedule.tiers[2].name, "Table");
+
+    let (gear_schedule, gear_line) = parse_asc_with_gear_line(text).expect("parses");
+    assert_eq!(gear_line, locations.gear_line);
+    assert_eq!(gear_schedule, schedule);
+    assert_eq!(parse_asc(text).expect("parses without locations"), schedule);
+}
+
+#[test]
+fn locations_preserve_the_original_tier_error() {
+    let text = "GemCad 5.0\ng 96 0\ny 4 y\nI 1.54\na 31 0.4 12\n# last tier follows\na 0 bad";
+    let expected = AscParseError::MastNotNumeric {
+        line: 7,
+        token: "bad".to_owned(),
+    };
+
+    assert_eq!(
+        parse_asc_with_locations(text).expect_err("invalid mast must fail"),
+        expected
+    );
+    assert_eq!(
+        parse_asc_with_gear_line(text).expect_err("invalid mast must fail"),
+        expected
+    );
+    assert_eq!(
+        parse_asc(text).expect_err("invalid mast must fail"),
+        expected
+    );
 }

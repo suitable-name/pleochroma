@@ -3,16 +3,23 @@
 // code and the address. `src/gui/add_coordinator.rs` fills `AddState` and answers its callbacks;
 // the dialog draws nothing while `AddState.open` is false.
 //
-// A pairing link or code is a secret: this file never shows one back. The link field masks the
-// code in the link once it has been checked (Rust side); the code field is a password field.
+// A pairing link or code is a secret. Once a typed or pasted link parses, the Rust side keeps it
+// in a wiping string and puts only the masked form (the code in the link replaced by dots) into
+// `AddState.link`; typing in the field replaces the kept link. The Show / Hide button next to
+// the field asks Rust to put the whole link into the field or to mask it again. Text that is not
+// a link (yet) is shown as typed, and the code field is a password field.
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme, KitIcon, KitIcons, KitButton, KitFillSegments, CIcons } from "frame.slint";
+import { Overlay } from "overlay.slint";
+import { Step, Caps, StatusDot } from "parts.slint";
 
 export global AddState {
-    in-out property <bool> open: false;
+    in property <bool> open: false;
     /// 0 pairing link, 1 code and address.
     in-out property <int> mode: 0;
     in-out property <string> link;
+    /// True while the link field shows the whole link (the person chose Show).
+    in property <bool> link-revealed: false;
     in-out property <string> address;
     in-out property <string> code;
     /// True while a helper thread pairs; the fields and buttons wait.
@@ -38,46 +45,24 @@ export global AddState {
     callback edited();
     /// A Paste button: 0 the link field, 1 the code field. Rust reads the clipboard.
     callback paste(int);
+    /// The Show / Hide button of the link field: Rust shows the whole link or masks it again.
+    callback reveal-toggled();
+    /// The dialog opens or empties its fields: Rust forgets the pairing link it keeps for this
+    /// window.
+    callback forget-link();
     /// "Connect": Rust pairs on a helper thread.
     callback connect();
-}
-
-component Caps inherits Text {
-    color: Theme.text-muted;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.8px;
-    vertical-alignment: center;
-}
-
-component Step inherits HorizontalLayout {
-    in property <string> n;
-    in property <string> text;
-    height: 22px;
-    spacing: 10px;
-    VerticalLayout {
-        alignment: center;
-        Rectangle {
-            width: 20px;
-            height: 20px;
-            border-radius: 10px;
-            background: Theme.accent-cyan-surface;
-            Text { text: root.n; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; horizontal-alignment: center; vertical-alignment: center; }
-        }
-    }
-    Text { text: root.text; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
 }
 
 // One labelled fact in the "this link contains" card.
 component Fact inherits VerticalLayout {
     in property <string> label;
     in property <string> value;
-    in property <bool> mono: false;
     in property <color> ink: Theme.text-primary;
     alignment: center;
     spacing: 3px;
     Caps { text: root.label; }
-    Text { text: root.value; font-size: root.mono ? 12px : 13px; font-family: root.mono ? "Consolas" : ""; font-weight: 600; color: root.ink; overflow: elide; }
+    Text { text: root.value; font-size: 13px; font-weight: 600; color: root.ink; overflow: elide; }
 }
 
 export component AddCoordinatorDialog inherits Rectangle {
@@ -87,16 +72,22 @@ export component AddCoordinatorDialog inherits Rectangle {
     property <bool> compact: root.card-w < 680px;
 
     if AddState.open: Rectangle {
-        background: Theme.overlay-backdrop;
-        TouchArea { }
-        fs := FocusScope {
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape && !AddState.busy {
+        Overlay {
+            escaped => {
+                if !AddState.busy {
                     AddState.close-requested();
-                    return accept;
                 }
-                return reject;
+            }
+            backdrop-clicked => {
+                if !AddState.busy {
+                    AddState.close-requested();
+                }
+            }
+            // Return with the dialog's own scope focused connects, when Connect is possible.
+            default-action => {
+                if AddState.can-connect && !AddState.busy {
+                    AddState.connect();
+                }
             }
 
             Rectangle {
@@ -114,6 +105,8 @@ export component AddCoordinatorDialog inherits Rectangle {
                 accessible-role: AccessibleRole.groupbox;
                 accessible-label: "Add a coordinator";
 
+                // Swallows clicks inside the card: the backdrop under it closes the dialog.
+                TouchArea { }
                 VerticalLayout {
                     // Header.
                     HorizontalLayout {
@@ -141,6 +134,8 @@ export component AddCoordinatorDialog inherits Rectangle {
                     // Connect is always in view.
                     ScrollView {
                         vertical-stretch: 1;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
                         VerticalLayout {
                         padding-left: 24px;
                         padding-right: 24px;
@@ -163,7 +158,17 @@ export component AddCoordinatorDialog inherits Rectangle {
                                     font-size: 12px;
                                     edited => { AddState.edited(); }
                                 }
-                                KitButton { h: 40px; icon: KitIcons.copy; text: "Paste"; enabled: !AddState.busy; clicked => { AddState.paste(0); } }
+                                if AddState.link-ok: VerticalLayout {
+                                    alignment: center;
+                                    KitButton {
+                                        h: 40px;
+                                        text: AddState.link-revealed ? "Hide" : "Show";
+                                        hint: AddState.link-revealed ? "Hide the pairing link" : "Show the pairing link";
+                                        enabled: !AddState.busy;
+                                        clicked => { AddState.reveal-toggled(); }
+                                    }
+                                }
+                                KitButton { h: 40px; icon: CIcons.paste; text: "Paste"; enabled: !AddState.busy; clicked => { AddState.paste(0); } }
                             }
                         }
                         if AddState.mode == 0 && AddState.link-ok: VerticalLayout {
@@ -196,7 +201,7 @@ export component AddCoordinatorDialog inherits Rectangle {
                                         alignment: center;
                                         spacing: 3px;
                                         Text { text: AddState.link-name; font-size: 15px; font-weight: 650; color: Theme.text-primary; overflow: elide; }
-                                        Text { text: AddState.link-place; font-size: 12px; font-family: "Consolas"; color: Theme.text-secondary; overflow: elide; }
+                                        Text { text: AddState.link-place; font-size: 12px; font-family: Theme.font-mono; color: Theme.text-secondary; overflow: elide; }
                                     }
                                     if !root.compact: Rectangle { width: 1px; background: Theme.border-subtle; }
                                     if !root.compact: Fact { width: 126px; label: "ACCESS"; value: AddState.link-access; ink: Theme.accent-cyan; }
@@ -234,7 +239,7 @@ export component AddCoordinatorDialog inherits Rectangle {
                                     font-size: 12px;
                                     edited => { AddState.edited(); }
                                 }
-                                KitButton { h: 34px; icon: KitIcons.copy; text: "Paste"; enabled: !AddState.busy; clicked => { AddState.paste(1); } }
+                                KitButton { h: 34px; icon: CIcons.paste; text: "Paste"; enabled: !AddState.busy; clicked => { AddState.paste(1); } }
                             }
                         }
                         if AddState.mode == 1: Rectangle {
@@ -255,12 +260,12 @@ export component AddCoordinatorDialog inherits Rectangle {
 
                         // Help card.
                         Rectangle {
-                            height: 190px;
+                            height: help.preferred-height;
                             border-radius: 10px;
                             background: Theme.surface-info;
                             border-width: 1px;
                             border-color: Theme.border-subtle;
-                            VerticalLayout {
+                            help := VerticalLayout {
                                 padding: 14px;
                                 padding-left: 16px;
                                 padding-right: 16px;
@@ -271,29 +276,27 @@ export component AddCoordinatorDialog inherits Rectangle {
                                     VerticalLayout { alignment: center; KitIcon { d: KitIcons.info; size: 16px; ink: Theme.accent-cyan; } }
                                     Text { text: "Where do I get a code?"; font-size: 13px; font-weight: 650; color: Theme.text-primary; vertical-alignment: center; }
                                 }
-                                Step { n: "1"; text: "On a coordinator with a window: Settings → Security → Remote administration → Create code"; }
-                                Step { n: "2"; text: "On a server without a window: run"; }
+                                Step { n: "1"; instruction-size: 14px; text: "On a coordinator with a window: Settings → Security → Remote administration → Create code"; }
+                                Step { n: "2"; instruction-size: 14px; text: "On a server without a window: run"; }
                                 Rectangle {
-                                    height: 52px;
+                                    height: command.preferred-height + 20px;
                                     border-radius: 8px;
                                     background: Theme.surface-sunken;
                                     border-width: 1px;
                                     border-color: Theme.border-subtle;
-                                    Text {
+                                    command := Text {
                                         x: 12px;
+                                        y: 10px;
                                         width: parent.width - 24px;
-                                        height: parent.height;
                                         text: "pleochroma-worker --headless cert issue-token --ca <ca.pem> --admin-addr <host:port> --role admin --name \"Studio PC\"";
                                         font-size: 12px;
-                                        font-family: "Consolas";
+                                        font-family: Theme.font-mono;
                                         color: Theme.text-primary;
-                                        vertical-alignment: center;
                                         wrap: word-wrap;
                                     }
                                 }
                                 HorizontalLayout {
                                     padding-left: 30px;
-                                    height: 32px;
                                     Text { text: "Fill in the CA file and the coordinator's admin address. It prints a code, a link and a QR code."; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: top; }
                                 }
                             }
@@ -303,36 +306,24 @@ export component AddCoordinatorDialog inherits Rectangle {
 
                     // Footer.
                     Rectangle { height: 1px; background: Theme.border-dialog; }
+                    // The footer is at least 62 px and grows with a long error, which wraps.
                     HorizontalLayout {
                         min-height: 62px;
-                        max-height: 62px;
                         padding-left: 24px;
                         padding-right: 24px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
                         spacing: 10px;
                         VerticalLayout {
                             alignment: center;
                             horizontal-stretch: 1;
-                            HorizontalLayout {
-                                spacing: 6px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Rectangle {
-                                        width: 8px;
-                                        height: 8px;
-                                        border-radius: 4px;
-                                        background: AddState.error != "" ? Theme.danger : (AddState.status-level == 0 ? Theme.success : (AddState.status-level == 2 ? Theme.danger : Theme.accent-amber));
-                                    }
-                                }
-                                Text {
-                                    text: AddState.error != "" ? AddState.error : AddState.status-text;
-                                    font-size: 12px;
-                                    font-weight: AddState.error != "" ? 600 : 400;
-                                    color: AddState.error != "" ? Theme.danger : Theme.text-secondary;
-                                    vertical-alignment: center;
-                                    wrap: word-wrap;
-                                    horizontal-stretch: 1;
-                                    accessible-role: AccessibleRole.text;
-                                }
+                            StatusDot {
+                                level: AddState.error != "" ? 2 : (AddState.status-level == 0 ? 0 : (AddState.status-level == 2 ? 2 : 1));
+                                text: AddState.error != "" ? AddState.error : AddState.status-text;
+                                wrap: true;
+                                strong: AddState.error != "";
+                                accessible-role: AccessibleRole.text;
+                                accessible-label: AddState.error != "" ? AddState.error : AddState.status-text;
                             }
                         }
                         VerticalLayout { alignment: center; KitButton { text: "Close"; enabled: !AddState.busy; clicked => { AddState.close-requested(); } } }

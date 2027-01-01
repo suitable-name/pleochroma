@@ -4,7 +4,7 @@
 
 use super::save_helpers::custom_material_snapshot_for_save;
 use crate::gui::optics::crystal_optics::{
-    MaterialSaveFields, save_gem_material, save_gem_material_fields,
+    MaterialSaveFields, save_gem_material,
 };
 use pleochroma::optics::{dispersion::DispersionModel, materials::GemMaterial};
 use pleochroma_cut_core::{
@@ -44,7 +44,7 @@ fn db_with(model: Option<DispersionModel>) -> Arc<Mutex<Database>> {
     if let Some(model) = model {
         let material = GemMaterial::new_custom_with_dispersion(NAME, model, 0.0, [0.0; 3]);
         let json = dispersion_model_to_json(&model);
-        save_gem_material_fields(
+        save_gem_material(
             &db,
             &material,
             &MaterialSaveFields {
@@ -68,7 +68,16 @@ fn db_with(model: Option<DispersionModel>) -> Arc<Mutex<Database>> {
         .expect("save");
     } else {
         let material = GemMaterial::new_custom(NAME, 1.62, 0.02, 0.0, [0.0; 3]);
-        save_gem_material(&db, &material, 1.62, 0.02, 0.0, [0.0; 3], None, None).expect("save");
+        save_gem_material(
+            &db,
+            &material,
+            &MaterialSaveFields {
+                ri: 1.62,
+                dispersion: 0.02,
+                ..MaterialSaveFields::default()
+            },
+        )
+        .expect("save");
     }
     Arc::new(Mutex::new(db))
 }
@@ -76,21 +85,25 @@ fn db_with(model: Option<DispersionModel>) -> Arc<Mutex<Database>> {
 /// The snapshot saved with a design carries the row's model, the plain numbers beside it are
 /// the model's own, and the rebuilt material has the identical curve.
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the snapshot stores f64; the material takes f32 and the test compares at f32 precision"
-)]
 fn the_design_snapshot_carries_the_rows_dispersion_model() {
     let model = bk7();
     let db = db_with(Some(model));
-    let snapshot = custom_material_snapshot_for_save(&design(), &db).expect("snapshot");
+    let snapshot = custom_material_snapshot_for_save(
+        &design(),
+        &crate::gui::editor::state::DesignFileExtras::default(),
+        &db,
+    )
+    .expect("the color is storable")
+    .expect("snapshot");
     assert_eq!(
         snapshot.dispersion_model,
         Some(dispersion_model_dto(&model)),
         "the table is the row's model"
     );
-    assert_eq!(snapshot.mean_ri as f32, model.n_d());
-    assert!((snapshot.dispersion_delta as f32 - model.delta_f_c()).abs() < 1e-6);
+    assert_eq!(pleochroma::cast::f64_to_f32(snapshot.mean_ri), model.n_d());
+    assert!(
+        (pleochroma::cast::f64_to_f32(snapshot.dispersion_delta) - model.delta_f_c()).abs() < 1e-6
+    );
     assert_eq!(
         try_gem_material_from_custom_snapshot(NAME, &snapshot)
             .expect("a usable snapshot")
@@ -103,7 +116,13 @@ fn the_design_snapshot_carries_the_rows_dispersion_model() {
 #[test]
 fn a_plain_row_leaves_the_snapshot_without_a_model() {
     let db = db_with(None);
-    let snapshot = custom_material_snapshot_for_save(&design(), &db).expect("snapshot");
+    let snapshot = custom_material_snapshot_for_save(
+        &design(),
+        &crate::gui::editor::state::DesignFileExtras::default(),
+        &db,
+    )
+    .expect("the color is storable")
+    .expect("snapshot");
     assert_eq!(snapshot.dispersion_model, None);
     let rebuilt =
         try_gem_material_from_custom_snapshot(NAME, &snapshot).expect("a usable snapshot");

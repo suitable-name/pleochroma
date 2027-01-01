@@ -1,23 +1,33 @@
 //! The tier form's Meet Point row: what the row says about the corner a tier is cut to.
 //!
 //! [`meet_pick_row`] reads the design's stored pick of one tier and how it stands after the solve
-//! ([`pleochroma_cut_core::Design::meet_pick_states`]) and returns the state, the chip text and
-//! the explanation under the row, ready for any front end to show. The row is a function of its
-//! own, so the shared tier-row struct and the web and mobile row code stay as they are.
+//! ([`pleochroma_cut_core::StoneWalk::meet_pick_states`]) and returns the state, the chip text and
+//! the explanation under the row. A pick is only confirmed by a completed walk.
+//! Without one the row can still report a lost facet or a dormant pick.
 //! [`meet_pick_row_while_solving`] is the row while the masts on hand are older than the design:
 //! it says the solve is running instead of judging the pick by them.
 //! [`meet_pick_blocked_text`] words why a tier cannot take a pick at all.
+//! [`pick_trouble_note`] gives the sentence for a pick that does not hold; the verdict shows
+//! the same sentence in its meet-point reason, so the two cannot disagree.
+//! [`met_names_shown`] names the tiers a Meets list resolves to as the tier table shows them:
+//! the row and the verdict both name those tiers the display way.
+//! [`meet_pick_panel`] gathers the row with the Pick in View button's hints, availability and
+//! blocked reason into one plain [`MeetPickPanel`] that a front end pushes onto its tier form.
 
 use super::row_format::format_index_value;
-use crate::retarget::plan::tier_display_names;
-use pleochroma::geometry::meet_solver::{Block, MeetConstraint, SolvedTier, classify_blocks};
+use crate::{
+    depth_rule::{DepthSource, depth_source},
+    manipulate::meet_pick::{clear_button_tooltip, join_names, pick_button_tooltip},
+    retarget::plan::tier_display_names,
+    solve_policy::SolvedWalk,
+    tier_label::shown_tier_name,
+};
+use pleochroma::geometry::meet_solver::{
+    Block, MeetConstraint, MeetNameResolver, SolvedTier, classify_blocks,
+};
 use pleochroma_cut_core::{
     ConstraintTier, Design, MeetPickBlock, MeetPickLoss, MeetPickState, TierMeetPick,
 };
-
-/// Two index-wheel positions this close (modulo the gear) are the same facet; the tolerance
-/// `pleochroma_cut_core` uses to find a picked facet.
-const INDEX_TOLERANCE: f64 = 1e-6;
 
 /// How the tier form shows a tier's meet pick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,20 +37,22 @@ pub enum MeetPickRowState {
     None,
     /// The tier's facets pass through the picked corner, and the corner is on the stone.
     Met,
-    /// The pick is stored but not in use: the tier's Meets setting or names do not cover it.
+    /// Every picked facet exists, but a target or the tier's Meets setting overrides the pick.
     Dormant,
     /// The tier still passes through the picked point, but an earlier tier cut the corner away.
     OffStone,
-    /// The corner cannot be formed; the tier is solved by its names.
+    /// The corner cannot be formed. The tier falls back to its current depth rule.
     Lost,
     /// The design changed after the last solve, and how the pick stands depends on the solve
     /// that is running: the row waits for it ([`meet_pick_row_while_solving`]).
     Solving,
+    /// The pick is stored but no usable walk can verify it.
+    Unavailable,
 }
 
 impl MeetPickRowState {
-    /// The number the Slint `EditorModel.meet_pick_state` property carries: `0` none, `1` met,
-    /// `2` dormant, `3` off the stone, `4` lost, `5` solving.
+    /// The code the desktop's meet-pick row carries: `0` none, `1` met,
+    /// `2` dormant, `3` off the stone, `4` lost, `5` solving, `6` unavailable.
     #[must_use]
     pub const fn code(self) -> i32 {
         match self {
@@ -50,6 +62,7 @@ impl MeetPickRowState {
             Self::OffStone => 3,
             Self::Lost => 4,
             Self::Solving => 5,
+            Self::Unavailable => 6,
         }
     }
 }
@@ -59,8 +72,8 @@ impl MeetPickRowState {
 pub struct MeetPickRow {
     /// How the pick stands.
     pub state: MeetPickRowState,
-    /// The row's chip: what the tier meets now (the corner's tier names, or who chooses the
-    /// corner), or why the pick does not hold. Empty for a tier whose Meets setting has no
+    /// The row's chip: what the tier meets now (the corner's tier names as the table shows
+    /// them, or who chooses the corner), or why the pick does not hold. Empty for a tier whose Meets setting has no
     /// corner to pick (an explicit scale).
     pub chip: String,
     /// The explanation under the row. Empty for a tier whose Meets setting has no corner to
@@ -68,26 +81,9 @@ pub struct MeetPickRow {
     pub note: String,
 }
 
-/// `items` as a list in a sentence: `A`, `A and B`, `A, B and C`.
-fn list_and(items: &[String]) -> String {
-    match items {
-        [] => String::new(),
-        [only] => only.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
 /// The tier's display name at `index`, `""` for a position the list lacks.
 fn label_at(display: &[String], index: usize) -> String {
     display.get(index).cloned().unwrap_or_default()
-}
-
-/// The names `tier` meets as the constraint writes them; empty unless it is a `MeetNamed` tier.
-fn constraint_names(tier: &ConstraintTier) -> Vec<String> {
-    match &tier.constraint {
-        MeetConstraint::MeetNamed(names) => names.clone(),
-        _ => Vec::new(),
-    }
 }
 
 /// The display names of the tiers a pick's three facets belong to, in facet order, each once.
@@ -105,25 +101,76 @@ fn pick_tier_names(design: &Design, pick: &TierMeetPick, display: &[String]) -> 
     names
 }
 
-/// How the stored pick of tier `index` stands. A pick whose state cannot be read (the masts do
-/// not belong to the design, or the stone does not close) reads as met: nothing says otherwise.
-fn state_of(design: &Design, solved: &[SolvedTier], index: usize) -> MeetPickState {
-    design
-        .meet_pick_states(solved)
-        .into_iter()
-        .find(|&(tier, _)| tier == index)
-        .map_or(MeetPickState::Met, |(_, state)| state)
+/// The tiers a tier's Meets list names, as the tier table shows them, each once, in the order
+/// the list names them.
+///
+/// Each entry is resolved the way the solver reads the list ([`MeetNameResolver`]) to tier
+/// positions, which are shown by their display names from `display`; an entry that resolves to
+/// no tier keeps its raw text. Empty for a constraint other than `MeetNamed` and for an
+/// `index` the design lacks.
+#[must_use]
+pub fn met_names_shown(design: &Design, display: &[String], index: usize) -> Vec<String> {
+    let Some(tier) = design.tiers.get(index) else {
+        return Vec::new();
+    };
+    let MeetConstraint::MeetNamed(names) = &tier.constraint else {
+        return Vec::new();
+    };
+    let inputs = design.meet_tier_inputs();
+    let resolver = MeetNameResolver::new(&inputs);
+    let mut shown: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        if !shown.contains(&name) {
+            shown.push(name);
+        }
+    };
+    for name in names {
+        let refs = resolver.resolve_names(std::slice::from_ref(name)).refs;
+        if refs.is_empty() {
+            push(name.clone());
+        } else {
+            for tier_index in refs {
+                if let Some(label) = display.get(tier_index) {
+                    push(label.clone());
+                }
+            }
+        }
+    }
+    shown
 }
 
-/// Whether `tier` has a facet at index-wheel position `position` (modulo `gear`). A tier without
-/// indices has the one facet.
-fn has_facet_at(tier: &ConstraintTier, gear: f64, position: f64) -> bool {
-    tier.indices.is_empty()
-        || (position.is_finite()
-            && tier.indices.iter().any(|&candidate| {
-                let diff = (candidate - position).rem_euclid(gear);
-                diff.min(gear - diff) <= INDEX_TOLERANCE
-            }))
+/// What a tier falls back to when its picked corner is lost, as the sentence writes it: the
+/// tiers its Meets list names by their display names, the solver's shallowest vertex, or its
+/// own depth.
+fn fallback_text(design: &Design, display: &[String], index: usize) -> String {
+    let Some(tier) = design.tiers.get(index) else {
+        return "its own depth".to_string();
+    };
+    match &tier.constraint {
+        MeetConstraint::MeetNamed(_) => {
+            let names = met_names_shown(design, display, index);
+            if names.is_empty() {
+                "the shallowest point where its named facets meet".to_string()
+            } else {
+                format!("the shallowest point of {}", join_names(&names))
+            }
+        }
+        MeetConstraint::MeetExisting => "the shallowest vertex the solver finds".to_string(),
+        MeetConstraint::ScaleReference(_) => "its own depth".to_string(),
+    }
+}
+
+/// Only an explicit walk entry can confirm a meet. If the walk or the entry is
+/// missing, the stored references and depth rule may still establish a loss or dormancy.
+fn state_of(
+    design: &Design,
+    states: Option<&[(usize, MeetPickState)]>,
+    index: usize,
+) -> Option<MeetPickState> {
+    states
+        .and_then(|entries| entries.iter().find(|&&(tier, _)| tier == index))
+        .map(|&(_, state)| state)
+        .or_else(|| design.meet_pick_state_of_design(index))
 }
 
 /// The first picked facet that does not exist: its tier's display name and index text. A pick
@@ -134,14 +181,9 @@ fn missing_facet(
     pick: &TierMeetPick,
     display: &[String],
 ) -> Option<(String, String)> {
-    let gear = f64::from(design.meta.gear_teeth_abs().max(1));
     pick.facets.iter().find_map(|facet| {
         let tier = design.index_of_tier_id(facet.tier)?;
-        let present = tier != index
-            && design
-                .tiers
-                .get(tier)
-                .is_some_and(|flat| has_facet_at(flat, gear, facet.index));
+        let present = tier != index && design.picked_facet_slot(tier, facet.index).is_some();
         (!present).then(|| (label_at(display, tier), format_index_value(facet.index)))
     })
 }
@@ -177,81 +219,200 @@ fn unpicked_row(tier: &ConstraintTier, label: &str) -> MeetPickRow {
 /// facet or parallel planes, or not in use). An `index` the design lacks gives the empty row.
 #[must_use]
 pub fn meet_pick_row(design: &Design, solved: &[SolvedTier], index: usize) -> MeetPickRow {
+    let walk = design
+        .tier_meet_pick(index)
+        .filter(|_| !matches!(depth_source(design, index), Some(DepthSource::Target(_))))
+        .and_then(|_| SolvedWalk::new(design, solved));
+    meet_pick_row_in(design, walk.as_ref(), index)
+}
+
+/// [`meet_pick_row`] with the walk over the design's stone given by the caller.
+///
+/// Missing geometry leaves a pick unverified unless its state follows from the
+/// design alone. Use [`meet_pick_rows_in`] for a whole table.
+#[must_use]
+pub fn meet_pick_row_in(
+    design: &Design,
+    walk: Option<&SolvedWalk<'_>>,
+    index: usize,
+) -> MeetPickRow {
+    let states = pick_states(design, walk);
+    meet_pick_row_from_states(design, states.as_deref(), index)
+}
+
+/// How every stored pick stands, read once from `walk` (none when there is no walk or no pick).
+fn pick_states(
+    design: &Design,
+    walk: Option<&SolvedWalk<'_>>,
+) -> Option<Vec<(usize, MeetPickState)>> {
+    if design.tier_meet_picks.is_empty() {
+        return None;
+    }
+    Some(walk?.for_design(design)?.meet_pick_states())
+}
+
+/// The Meet Point rows of every tier of `design`, in tier order. The pick states are read from
+/// `walk` once for the whole model and looked up per row.
+#[must_use]
+pub fn meet_pick_rows_in(design: &Design, walk: Option<&SolvedWalk<'_>>) -> Vec<MeetPickRow> {
+    let states = pick_states(design, walk);
+    (0..design.tiers.len())
+        .map(|index| meet_pick_row_from_states(design, states.as_deref(), index))
+        .collect()
+}
+
+/// The Meet Point row's sentence for the pick of tier `index` when it does not hold.
+///
+/// The picked corner is cut away before the tier is cut ([`MeetPickState::OffStone`]) or can
+/// no longer be formed ([`MeetPickState::Lost`]). `None` for a standing or dormant pick, for a
+/// tier without a pick, and for an `index` the design lacks.
+///
+/// `states` are the pick states of a completed walk (`StoneWalk::meet_pick_states`), read as
+/// [`meet_pick_row_from_states`] reads them. The verdict asks this so its reason and the row
+/// give one sentence.
+pub(crate) fn pick_trouble_note(
+    design: &Design,
+    display: &[String],
+    states: &[(usize, MeetPickState)],
+    index: usize,
+) -> Option<String> {
+    design.tiers.get(index)?;
+    let pick = design.tier_meet_pick(index)?;
+    let state = state_of(design, Some(states), index)?;
+    pick_trouble_text(design, display, index, pick, state)
+}
+
+/// The sentence of `pick_trouble_note` for a state [`state_of`] already found.
+///
+/// It is the explanation under the row for a picked corner that is cut away before the tier is
+/// cut or can no longer be formed. `None` for any other state.
+fn pick_trouble_text(
+    design: &Design,
+    display: &[String],
+    index: usize,
+    pick: &TierMeetPick,
+    state: MeetPickState,
+) -> Option<String> {
+    match state {
+        MeetPickState::OffStone => {
+            let label = label_at(display, index);
+            Some(format!(
+                "The picked corner is cut away before {label} is cut. {label} still passes \
+                 through that point, but there is no corner to stop at."
+            ))
+        }
+        MeetPickState::Lost(loss) => Some(lost_pick_note(design, display, index, pick, loss)),
+        MeetPickState::Met | MeetPickState::Dormant => None,
+    }
+}
+
+/// The sentence for a picked corner that can no longer be formed: why, and what the tier meets
+/// until the cutter picks again.
+fn lost_pick_note(
+    design: &Design,
+    display: &[String],
+    index: usize,
+    pick: &TierMeetPick,
+    loss: MeetPickLoss,
+) -> String {
+    let label = label_at(display, index);
+    let cause = match loss {
+        MeetPickLoss::TierRemoved => "one of its tiers was removed".to_string(),
+        MeetPickLoss::FacetRemoved => missing_facet(design, index, pick, display).map_or_else(
+            || "one of its facets does not exist any more".to_string(),
+            |(name, at)| format!("{name} has no facet at index {at} any more"),
+        ),
+        MeetPickLoss::PlanesParallel => "its facets no longer meet in one point".to_string(),
+    };
+    if matches!(depth_source(design, index), Some(DepthSource::Target(_))) {
+        return format!(
+            "The picked corner of {label} no longer exists: {cause}. A target sets this tier's depth."
+        );
+    }
+    let fallback = fallback_text(design, display, index);
+    format!(
+        "The picked corner of {label} no longer exists: {cause}. {label} meets {fallback} \
+         until you pick again."
+    )
+}
+
+/// A walk supplies one state per pick. An absent entry leaves geometry unverified.
+pub(crate) fn meet_pick_row_from_states(
+    design: &Design,
+    states: Option<&[(usize, MeetPickState)]>,
+    index: usize,
+) -> MeetPickRow {
     let Some(tier) = design.tiers.get(index) else {
         return MeetPickRow::default();
     };
+    let targeted = matches!(depth_source(design, index), Some(DepthSource::Target(_)));
+    if targeted && design.tier_meet_pick(index).is_none() {
+        return MeetPickRow::default();
+    }
     let display = tier_display_names(design);
     let label = label_at(&display, index);
     let Some(pick) = design.tier_meet_pick(index) else {
         return unpicked_row(tier, &label);
     };
-    let names = constraint_names(tier);
-    let corner_names = if names.is_empty() {
-        pick_tier_names(design, pick, &display)
-    } else {
-        names.clone()
+    let Some(state) = state_of(design, states, index) else {
+        return MeetPickRow {
+            state: MeetPickRowState::Unavailable,
+            chip: "Corner not checked".to_string(),
+            note:
+                "The picked corner needs a solved, closed stone. Check the design and solve again."
+                    .to_string(),
+        };
     };
-    let shallowest = if names.is_empty() {
-        "its named facets".to_string()
-    } else {
-        list_and(&names)
-    };
-    match state_of(design, solved, index) {
-        MeetPickState::Met => MeetPickRow {
-            state: MeetPickRowState::Met,
-            chip: corner_names.join(" \u{b7} "),
-            note: format!(
-                "{label} is cut until it reaches the corner where {} meet. The pick follows \
-                 that corner when angles change.",
-                list_and(&corner_names)
-            ),
-        },
+    match state {
+        MeetPickState::Met => {
+            let corner = pick_tier_names(design, pick, &display);
+            MeetPickRow {
+                state: MeetPickRowState::Met,
+                chip: corner.join(" \u{b7} "),
+                note: format!(
+                    "{label} is cut until it reaches the corner where {} meet. The pick follows \
+                     that corner when angles change.",
+                    join_names(&corner)
+                ),
+            }
+        }
         MeetPickState::OffStone => MeetPickRow {
             state: MeetPickRowState::OffStone,
             chip: "corner cut away".to_string(),
-            note: format!(
-                "The picked corner is cut away before {label} is cut. {label} still passes \
-                 through that point, but there is no corner to stop at."
-            ),
+            note: pick_trouble_text(design, &display, index, pick, MeetPickState::OffStone)
+                .unwrap_or_default(),
         },
+        MeetPickState::Dormant if targeted => MeetPickRow {
+            state: MeetPickRowState::Dormant,
+            chip: "not in use".to_string(),
+            note:
+                "A target sets this tier's depth. Restore its named meets to use the picked corner."
+                    .to_string(),
+        },
+        // Every tier of the corner still exists, so its complete list can be restored.
         MeetPickState::Dormant => MeetPickRow {
             state: MeetPickRowState::Dormant,
             chip: "not in use".to_string(),
             note: format!(
                 "The picked corner is not in use: the Meets setting or the names of {label} no \
                  longer include {}. Clear the pick, or restore the names to use it.",
-                list_and(&pick_tier_names(design, pick, &display))
+                join_names(&pick_tier_names(design, pick, &display))
             ),
         },
-        MeetPickState::Lost(loss) => {
-            let cause = match loss {
-                MeetPickLoss::TierRemoved => "one of its tiers was removed".to_string(),
-                MeetPickLoss::FacetRemoved => missing_facet(design, index, pick, &display)
-                    .map_or_else(
-                        || "one of its facets does not exist any more".to_string(),
-                        |(name, at)| format!("{name} has no facet at index {at} any more"),
-                    ),
-                MeetPickLoss::PlanesParallel => {
-                    "its facets no longer meet in one point".to_string()
-                }
-            };
-            MeetPickRow {
-                state: MeetPickRowState::Lost,
-                chip: "corner lost".to_string(),
-                note: format!(
-                    "The picked corner no longer exists: {cause}. {label} meets the shallowest \
-                     point of {shallowest} until you pick again."
-                ),
-            }
-        }
+        MeetPickState::Lost(loss) => MeetPickRow {
+            state: MeetPickRowState::Lost,
+            chip: "corner lost".to_string(),
+            note: pick_trouble_text(design, &display, index, pick, MeetPickState::Lost(loss))
+                .unwrap_or_default(),
+        },
     }
 }
 
 /// The chip of a picked tier whose solve has not landed yet ([`meet_pick_row_while_solving`]).
-pub const MEET_PICK_SOLVING_CHIP: &str = "Solving\u{2026}";
+pub const MEET_PICK_SOLVING_CHIP: &str = "Solving...";
 
-/// The Meet Point row of tier `index` while `stale`, the masts on hand, are those of a solve
-/// from before the design's last change.
+/// The Meet Point row while a fresh solve is pending. No walk is built from
+/// the caller's previous masts, even if they still match the tier count.
 ///
 /// Whether the tier reaches its picked corner, and whether that corner is still on the stone,
 /// can only be read from the masts of the design as it is now. Judged by older masts, a tier
@@ -259,19 +420,16 @@ pub const MEET_PICK_SOLVING_CHIP: &str = "Solving\u{2026}";
 /// therefore says that the solve is running ([`MeetPickRowState::Solving`]) and says nothing
 /// about the corner.
 ///
-/// What the masts do not decide reads as in [`meet_pick_row`]: a tier without a pick, a pick
-/// that is not in use and a pick that is lost.
+/// The design alone identifies tiers without a pick, dormant picks and
+/// references to removed tiers or facets. Plane intersections await the solve.
 #[must_use]
 pub fn meet_pick_row_while_solving(
     design: &Design,
-    stale: &[SolvedTier],
+    _stale: &[SolvedTier],
     index: usize,
 ) -> MeetPickRow {
-    let row = meet_pick_row(design, stale, index);
-    if !matches!(
-        row.state,
-        MeetPickRowState::Met | MeetPickRowState::OffStone
-    ) {
+    let row = meet_pick_row_in(design, None, index);
+    if row.state != MeetPickRowState::Unavailable {
         return row;
     }
     MeetPickRow {
@@ -309,309 +467,90 @@ pub fn meet_pick_blocked_text(design: &Design, index: usize, block: MeetPickBloc
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::session::{ANGLE_NUDGE_COALESCE_WINDOW, EditorSession};
-    use pleochroma_cut_core::{History, PickedFacet, PreformSpec, ScheduleMeta, TierId};
+/// Everything a tier form's Meet Point row shows: the row's state, chip and note, whether the
+/// selected tier can take a pick, why not, and the hints of the row's buttons.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeetPickPanel {
+    /// The row's state code: `0` none, `1` met, `2` dormant, `3` off the stone, `4` lost,
+    /// `5` solving, `6` unavailable; `0` for the empty panel.
+    pub state: i32,
+    /// The row's chip ([`MeetPickRow::chip`]).
+    pub chip: String,
+    /// The explanation under the row ([`MeetPickRow::note`]), or the armed sentence while pick
+    /// mode is armed for the tier.
+    pub note: String,
+    /// Whether the tier can take a pick at all ([`Design::meet_pick_blocked`]).
+    pub pick_available: bool,
+    /// Why the tier cannot take a pick ([`meet_pick_blocked_text`]); empty when it can.
+    pub blocked_reason: String,
+    /// The tooltip of the Pick in View button.
+    pub button_hint: String,
+    /// The tooltip of the Clear button.
+    pub clear_hint: String,
+}
 
+/// The Meet Point panel of `tier` of `design`, with `masts` the masts of the design's solve and
+/// `awaits_solve` whether the masts on hand are older than the design.
+///
+/// The row is [`meet_pick_row_while_solving`] when `awaits_solve`, else [`meet_pick_row`];
+/// `armed_note` replaces the row's note while pick mode is armed for the tier. `None` or a tier
+/// the design lacks gives [`MeetPickPanel::default`].
+#[must_use]
+pub fn meet_pick_panel(
+    design: &Design,
+    masts: &[SolvedTier],
+    tier: Option<usize>,
+    awaits_solve: bool,
+    armed_note: Option<String>,
+) -> MeetPickPanel {
+    let Some(index) = tier.filter(|&index| index < design.tiers.len()) else {
+        return MeetPickPanel::default();
+    };
+    let row = if awaits_solve {
+        meet_pick_row_while_solving(design, masts, index)
+    } else {
+        meet_pick_row(design, masts, index)
+    };
+    let label = shown_tier_name(design, index);
+    let blocked = design.meet_pick_blocked(index);
+    MeetPickPanel {
+        state: row.state.code(),
+        chip: row.chip,
+        note: armed_note.unwrap_or(row.note),
+        pick_available: blocked.is_none(),
+        blocked_reason: blocked
+            .map_or_default(|block| meet_pick_blocked_text(design, index, block)),
+        button_hint: pick_button_tooltip(&label),
+        clear_hint: clear_button_tooltip(&label),
+    }
+}
+
+/// The standard round brilliant with its lower girdle cut to a picked corner, and its solved
+/// masts.
+///
+/// The corner is the one of the girdle and the pavilion mains; the fixture is shared by the
+/// Meet Point row tests and the verdict's pick trouble test.
+#[cfg(test)]
+pub(crate) fn picked_brilliant() -> (Design, Vec<SolvedTier>) {
     const GIRDLE: usize = 4;
     const PAVILION_MAIN: usize = 5;
     const LOWER_GIRDLE: usize = 6;
-
-    /// The standard round brilliant, every tier pinned, in a session.
-    fn brilliant_session() -> EditorSession {
-        EditorSession::with_history(
-            Design::new(
-                PreformSpec::block(2.0, 1.0, 4.0),
-                ScheduleMeta::standard_round_brilliant(),
-                ConstraintTier::standard_round_brilliant(),
-            ),
-            History::with_coalesce_window(ANGLE_NUDGE_COALESCE_WINDOW),
-        )
-    }
-
-    /// The brilliant with its lower girdle cut to the corner of the girdle and the pavilion
-    /// mains, and its solved masts.
-    fn picked() -> (Design, Vec<SolvedTier>) {
-        let mut session = brilliant_session();
-        let solved = session.design.solve().expect("every tier is pinned");
-        let corner = session
-            .design
-            .pick_corners(&solved, LOWER_GIRDLE)
-            .expect("the stone closes")
-            .into_iter()
-            .find(|corner| corner.tiers == [GIRDLE, PAVILION_MAIN])
-            .expect("the girdle and the mains form a corner");
-        session
-            .pick_meet_corner(LOWER_GIRDLE, &corner)
-            .expect("the corner can be picked");
-        let solved = session.design.solve().expect("the picked design solves");
-        (session.design, solved)
-    }
-
-    /// The display name of tier `index`.
-    fn label(design: &Design, index: usize) -> String {
-        tier_display_names(design)[index].clone()
-    }
-
-    /// Replaces the lower girdle's stored pick.
-    fn set_pick(design: &mut Design, pick: TierMeetPick) {
-        let id = design.tier_id_at(LOWER_GIRDLE).expect("the tier has an id");
-        design.tier_meet_picks.insert(id, pick);
-    }
-
-    #[test]
-    fn a_tier_without_a_pick_says_who_chooses_its_corner() {
-        let mut design = brilliant_session().design;
-        let label = label(&design, LOWER_GIRDLE);
-
-        // An explicit scale has no corner to pick: the row is empty.
-        assert_eq!(
-            meet_pick_row(&design, &[], LOWER_GIRDLE),
-            MeetPickRow::default()
-        );
-
-        design.tiers[LOWER_GIRDLE].constraint = MeetConstraint::MeetNamed(vec!["Girdle".into()]);
-        let row = meet_pick_row(&design, &[], LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::None);
-        assert_eq!(row.chip, "Shallowest of the names");
-        assert_eq!(
-            row.note,
-            format!(
-                "No corner picked: {label} meets the shallowest point where its named facets \
-                 meet."
-            )
-        );
-
-        design.tiers[LOWER_GIRDLE].constraint = MeetConstraint::MeetExisting;
-        let row = meet_pick_row(&design, &[], LOWER_GIRDLE);
-        assert_eq!(row.chip, "Chosen by the solver");
-        assert_eq!(row.state.code(), 0);
-
-        assert_eq!(meet_pick_row(&design, &[], 99), MeetPickRow::default());
-    }
-
-    #[test]
-    fn a_met_pick_names_the_corner_and_says_it_follows_it() {
-        let (design, solved) = picked();
-        let label = label(&design, LOWER_GIRDLE);
-        let row = meet_pick_row(&design, &solved, LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::Met);
-        assert_eq!(row.state.code(), 1);
-        assert_eq!(row.chip, "Girdle \u{b7} Pavilion Main");
-        assert_eq!(
-            row.note,
-            format!(
-                "{label} is cut until it reaches the corner where Girdle and Pavilion Main \
-                 meet. The pick follows that corner when angles change."
-            )
-        );
-        // The tiers without a pick keep the plain row.
-        assert_eq!(
-            meet_pick_row(&design, &solved, PAVILION_MAIN).state,
-            MeetPickRowState::None
-        );
-    }
-
-    #[test]
-    fn a_corner_cut_away_before_the_tier_says_the_tier_still_passes_through_the_point() {
-        let (design, solved) = picked();
-        let label = label(&design, LOWER_GIRDLE);
-        let mut deeper = solved;
-        deeper[LOWER_GIRDLE].mast += 0.02;
-        let row = meet_pick_row(&design, &deeper, LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::OffStone);
-        assert_eq!(row.state.code(), 3);
-        assert_eq!(row.chip, "corner cut away");
-        assert_eq!(
-            row.note,
-            format!(
-                "The picked corner is cut away before {label} is cut. {label} still passes \
-                 through that point, but there is no corner to stop at."
-            )
-        );
-    }
-
-    #[test]
-    fn a_lost_pick_says_why_and_what_the_tier_meets_instead() {
-        let (mut design, solved) = picked();
-        let label = label(&design, LOWER_GIRDLE);
-        let stored = *design
-            .tier_meet_pick(LOWER_GIRDLE)
-            .expect("the tier is picked");
-        let shallowest = format!(
-            "{label} meets the shallowest point of Girdle and Pavilion Main until you pick again."
-        );
-
-        let mut removed = stored;
-        removed.facets[0].tier = TierId(9_999);
-        set_pick(&mut design, removed);
-        let row = meet_pick_row(&design, &solved, LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::Lost);
-        assert_eq!(row.state.code(), 4);
-        assert_eq!(row.chip, "corner lost");
-        assert_eq!(
-            row.note,
-            format!(
-                "The picked corner no longer exists: one of its tiers was removed. {shallowest}"
-            )
-        );
-
-        let mut facet_removed = stored;
-        facet_removed.facets[0].index = 1.5;
-        set_pick(&mut design, facet_removed);
-        let row = meet_pick_row(&design, &solved, LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::Lost);
-        let first_tier = design
-            .index_of_tier_id(stored.facets[0].tier)
-            .expect("the tier exists");
-        assert_eq!(
-            row.note,
-            format!(
-                "The picked corner no longer exists: {} has no facet at index 1.50 any more. \
-                 {shallowest}",
-                label_at(&tier_display_names(&design), first_tier)
-            )
-        );
-
-        let girdle = design.tier_id_at(GIRDLE).expect("the tier has an id");
-        let on_girdle = |index: f64| PickedFacet {
-            tier: girdle,
-            index,
-        };
-        set_pick(
-            &mut design,
-            TierMeetPick {
-                facets: [on_girdle(0.0), on_girdle(6.0), on_girdle(12.0)],
-            },
-        );
-        let row = meet_pick_row(&design, &solved, LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::Lost);
-        assert_eq!(
-            row.note,
-            format!(
-                "The picked corner no longer exists: its facets no longer meet in one point. \
-                 {shallowest}"
-            )
-        );
-    }
-
-    #[test]
-    fn a_pick_the_meets_setting_no_longer_covers_is_not_in_use() {
-        let (mut design, solved) = picked();
-        design.tiers[LOWER_GIRDLE].constraint = MeetConstraint::MeetNamed(vec!["Girdle".into()]);
-        let row = meet_pick_row(&design, &solved, LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::Dormant);
-        assert_eq!(row.state.code(), 2);
-        assert_eq!(row.chip, "not in use");
-        assert!(
-            row.note
-                .contains("no longer include Girdle and Pavilion Main. Clear the pick"),
-            "{}",
-            row.note
-        );
-    }
-
-    #[test]
-    fn a_pick_whose_solve_has_not_landed_says_solving() {
-        let mut session = brilliant_session();
-        let before = session.design.solve().expect("every tier is pinned");
-        let corner = session
-            .design
-            .pick_corners(&before, LOWER_GIRDLE)
-            .expect("the stone closes")
-            .into_iter()
-            .find(|corner| corner.tiers == [GIRDLE, PAVILION_MAIN])
-            .expect("the girdle and the mains form a corner");
-        session
-            .pick_meet_corner(LOWER_GIRDLE, &corner)
-            .expect("the corner can be picked");
-        let design = session.design;
-
-        // Judged by the masts of the solve before the pick, the tier misses its corner.
-        assert_eq!(
-            meet_pick_row(&design, &before, LOWER_GIRDLE).state,
-            MeetPickRowState::OffStone
-        );
-        // The row of those masts waits for the solve instead.
-        let row = meet_pick_row_while_solving(&design, &before, LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::Solving);
-        assert_eq!(row.state.code(), 5);
-        assert_eq!(row.chip, "Solving\u{2026}");
-        assert_eq!(row.chip, MEET_PICK_SOLVING_CHIP);
-        assert_eq!(
-            row.note,
-            "The design is being solved. This row shows how the picked corner stands when the \
-             solve is done."
-        );
-        // So does a row without masts, and one whose old masts happen to pass through the corner.
-        assert_eq!(meet_pick_row_while_solving(&design, &[], LOWER_GIRDLE), row);
-        let solved = design.solve().expect("the picked design solves");
-        assert_eq!(
-            meet_pick_row_while_solving(&design, &solved, LOWER_GIRDLE),
-            row
-        );
-        // The masts of the pick's own solve give the row its state.
-        assert_eq!(
-            meet_pick_row(&design, &solved, LOWER_GIRDLE).state,
-            MeetPickRowState::Met
-        );
-    }
-
-    #[test]
-    fn what_the_masts_do_not_decide_reads_the_same_while_solving() {
-        let (mut design, solved) = picked();
-        let stored = *design
-            .tier_meet_pick(LOWER_GIRDLE)
-            .expect("the tier is picked");
-
-        // A tier without a pick.
-        assert_eq!(
-            meet_pick_row_while_solving(&design, &solved, PAVILION_MAIN),
-            meet_pick_row(&design, &solved, PAVILION_MAIN)
-        );
-        assert_eq!(
-            meet_pick_row_while_solving(&design, &solved, 99),
-            MeetPickRow::default()
-        );
-
-        // A lost pick.
-        let mut removed = stored;
-        removed.facets[0].tier = TierId(9_999);
-        set_pick(&mut design, removed);
-        let row = meet_pick_row_while_solving(&design, &solved, LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::Lost);
-        assert_eq!(row, meet_pick_row(&design, &solved, LOWER_GIRDLE));
-
-        // A pick that is not in use.
-        set_pick(&mut design, stored);
-        design.tiers[LOWER_GIRDLE].constraint = MeetConstraint::MeetNamed(vec!["Girdle".into()]);
-        let row = meet_pick_row_while_solving(&design, &solved, LOWER_GIRDLE);
-        assert_eq!(row.state, MeetPickRowState::Dormant);
-        assert_eq!(row, meet_pick_row(&design, &solved, LOWER_GIRDLE));
-    }
-
-    #[test]
-    fn the_blocked_reasons_name_the_tier() {
-        let design = brilliant_session().design;
-        let girdle = label(&design, GIRDLE);
-        assert_eq!(
-            meet_pick_blocked_text(&design, GIRDLE, MeetPickBlock::NothingCutBefore),
-            format!("Nothing is cut before {girdle}, so there is no corner to pick.")
-        );
-        assert_eq!(
-            meet_pick_blocked_text(&design, GIRDLE, MeetPickBlock::SizingTier),
-            format!("{girdle} sets the stone's size and cannot meet a corner.")
-        );
-        let main = label(&design, PAVILION_MAIN);
-        let text = meet_pick_blocked_text(&design, PAVILION_MAIN, MeetPickBlock::SoleBlockAnchor);
-        assert_eq!(
-            text,
-            format!(
-                "{main} is the only tier that sets the size of the pavilion. Give another \
-                 pavilion tier an exact scale value first."
-            )
-        );
-    }
+    let mut session = crate::test_support::brilliant_session();
+    let solved = session.design.solve().expect("every tier is pinned");
+    let corner = session
+        .design
+        .pick_corners(&solved, LOWER_GIRDLE)
+        .expect("the stone closes")
+        .into_iter()
+        .find(|corner| corner.tiers == [GIRDLE, PAVILION_MAIN])
+        .expect("the girdle and the mains form a corner");
+    session
+        .pick_meet_corner(LOWER_GIRDLE, &corner)
+        .expect("the corner can be picked")
+        .expect("the first pick makes an edit");
+    let solved = session.design.solve().expect("the picked design solves");
+    (session.design, solved)
 }
+
+#[cfg(test)]
+mod tests;

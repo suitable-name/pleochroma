@@ -166,7 +166,7 @@ fn oversize_dimensions_are_refused_before_allocating() {
     );
 }
 
-/// Dimensions whose byte product wraps `u64` are `TooLarge` under every encoding, including
+/// dimensions whose byte product wraps `u64` are `TooLarge` under every encoding, including
 /// the ones where the wrapped product is zero (2^31 x 2^31 x 12 is 3 x 2^64) or a small
 /// number a `Raw` payload could match (2147529989 x 2147437308 x 12 is 3 x 2^64 + 500 496).
 #[test]
@@ -193,7 +193,7 @@ fn dimensions_whose_byte_product_wraps_are_too_large() {
     );
 }
 
-/// A raw payload in a byte buffer that is not 4-byte aligned is summed and decoded value by
+/// a raw payload in a byte buffer that is not 4-byte aligned is summed and decoded value by
 /// value instead of being refused.
 #[test]
 fn a_misaligned_raw_payload_is_read_value_by_value() {
@@ -232,6 +232,77 @@ fn a_small_payload_after_a_large_one_round_trips_on_the_same_codecs() {
             assert_eq!(&decoded_bytes, raw, "{encoding:?} {width}x{height}");
         }
     }
+}
+
+/// a small payload after a large one neither shrinks nor re-zeroes the scratch of the
+/// encoder or the decoder; both keep the high-water length and slice it. A `resize(len, 0)`
+/// used as "set length" would shrink the decoder's scratch to the small payload and make the
+/// next large one zero-fill it again.
+#[cfg(feature = "compression")]
+#[test]
+fn the_scratch_buffers_keep_their_high_water_length_across_payloads() {
+    let large = smooth_payload(4096);
+    let small = smooth_payload(5);
+    let mut encoder = PayloadEncoder::new(PayloadEncoding::ShuffleLz4);
+    let mut decoder = PayloadDecoder::new();
+
+    let frame = encoder.encode(&large);
+    assert_ne!(frame.encoding, RAW, "a smooth payload compresses");
+    decoder
+        .decode_to_vec(frame.encoding, frame.raw_len, frame.bytes, 64, 64)
+        .unwrap();
+    let encoder_high_water = encoder.scratch_len();
+    let decoder_high_water = format!("{decoder:?}");
+    assert!(
+        decoder_high_water.contains(&format!("scratch_bytes: {}", large.len())),
+        "{decoder_high_water}"
+    );
+
+    let frame = encoder.encode(&small);
+    decoder
+        .decode_to_vec(frame.encoding, frame.raw_len, frame.bytes, 5, 1)
+        .unwrap();
+    assert_eq!(encoder.scratch_len(), encoder_high_water);
+    assert_eq!(format!("{decoder:?}"), decoder_high_water);
+}
+
+/// The scratch probe carries the gate of the one test that calls it, so a test build without
+/// compression has no unused method (and no dead-code warning).
+#[test]
+fn the_scratch_probe_is_gated_like_the_test_that_reads_it() {
+    let encoder_source = include_str!("payload.rs");
+    let probe = encoder_source
+        .find("pub(super) const fn scratch_len")
+        .expect("the encoder has its scratch probe");
+    let gate = encoder_source[..probe]
+        .rfind("#[cfg(")
+        .expect("the scratch probe is gated");
+    assert!(
+        encoder_source[gate..probe].starts_with("#[cfg(all(test, feature = \"compression\"))]"),
+        "{}",
+        &encoder_source[gate..probe]
+    );
+    let test_source = include_str!("payload_tests.rs");
+    let reader = test_source
+        .find("fn the_scratch_buffers_keep_their_high_water_length_across_payloads")
+        .expect("the scratch test is here");
+    assert!(
+        test_source[..reader]
+            .trim_end()
+            .ends_with("#[cfg(feature = \"compression\")]\n#[test]")
+    );
+}
+
+/// the raw form is a native-endian cast and the shuffled form is read as little-endian,
+/// so the module must keep refusing a big-endian build at compile time.
+#[test]
+fn a_big_endian_build_is_refused_at_compile_time() {
+    let module = include_str!("mod.rs");
+    assert!(
+        module.contains("#[cfg(target_endian = \"big\")]\ncompile_error!(")
+            || module.contains("#[cfg(target_endian = \"big\")]\r\ncompile_error!("),
+        "radiance/mod.rs lost its big-endian compile_error"
+    );
 }
 
 /// The exact boundary of check 1 (the module doc comment's ordered list) --

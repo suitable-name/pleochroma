@@ -12,6 +12,145 @@ use crate::geometry::{brep::GemPolyhedron, plane::GpuFacetPlane};
 /// any cutting gear's tooth count (the corpus maximum is 96).
 const MAX_GIRDLE_FACETS: u32 = 400;
 
+/// Why an angle-table reconstruction could not use the supplied geometry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DatabaseAnglesError {
+    /// Invalid tooth count for the table.
+    Gear(super::GearAngleError),
+    /// Malformed or out-of-range explicit girdle count.
+    InvalidGirdleCount {
+        /// Zero-based row in the angle table.
+        row: usize,
+    },
+    /// A listed position could not be parsed.
+    InvalidIndex {
+        /// Zero-based row in the angle table.
+        row: usize,
+    },
+    /// The listed tooth position cannot be represented meaningfully.
+    Index {
+        /// Zero-based row in the angle table.
+        row: usize,
+        /// Why the tooth position could not be resolved.
+        source: super::GearAngleError,
+    },
+    /// The row has no finite facet angle.
+    InvalidAngle {
+        /// Zero-based row in the angle table.
+        row: usize,
+    },
+}
+
+impl std::fmt::Display for DatabaseAnglesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gear(source) => write!(f, "{source}"),
+            Self::InvalidGirdleCount { row } => write!(
+                f,
+                "facet row {} requires 1–{MAX_GIRDLE_FACETS} girdle facets",
+                row + 1,
+            ),
+            Self::InvalidIndex { row } => {
+                write!(f, "facet row {} has a malformed gear index", row + 1)
+            }
+            Self::Index { row, source } => write!(f, "facet row {}: {source}", row + 1),
+            Self::InvalidAngle { row } => write!(f, "facet row {} has an invalid angle", row + 1),
+        }
+    }
+}
+
+impl std::error::Error for DatabaseAnglesError {}
+
+enum Orientation {
+    Omitted,
+    GirdleCount(u32),
+    Teeth(Vec<f64>),
+}
+
+fn parse_orientation(
+    text: &str,
+    row: usize,
+    teeth: u32,
+    strict: bool,
+) -> Result<Orientation, DatabaseAnglesError> {
+    let text = text.trim();
+    if text.is_empty()
+        || text == "-"
+        || text.eq_ignore_ascii_case("table")
+        || text.eq_ignore_ascii_case("culet")
+    {
+        return Ok(Orientation::Omitted);
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("girdle") {
+        let mut words = lower.split_whitespace();
+        let count = words.next().and_then(|word| word.parse::<u32>().ok());
+        if let Some(count) = count.filter(|n| (1..=MAX_GIRDLE_FACETS).contains(n))
+            && words.next() == Some("girdle")
+            && matches!(words.next(), Some("facet" | "facets"))
+            && words.next().is_none()
+        {
+            return Ok(Orientation::GirdleCount(count));
+        }
+        return Err(DatabaseAnglesError::InvalidGirdleCount { row });
+    }
+
+    let mut indices = Vec::new();
+    for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        if token.is_empty() {
+            continue;
+        }
+        let result = append_indices(token, row, teeth, &mut indices, strict);
+        if let Err(error) = result {
+            if strict {
+                return Err(error);
+            }
+            warn!("from_database_angles: {error}");
+        }
+    }
+    if indices.is_empty() {
+        return Err(DatabaseAnglesError::InvalidIndex { row });
+    }
+    Ok(Orientation::Teeth(indices))
+}
+
+fn append_indices(
+    mut token: &str,
+    row: usize,
+    teeth: u32,
+    indices: &mut Vec<f64>,
+    strict: bool,
+) -> Result<(), DatabaseAnglesError> {
+    loop {
+        // Retain a leading sign and the sign of a scientific-notation
+        // exponent. Other hyphens separate compact legacy index lists.
+        let separator = token
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|&(i, &byte)| byte == b'-' && !matches!(token.as_bytes()[i - 1], b'e' | b'E'))
+            .map(|(i, _)| i);
+        let part = separator.map_or(token, |i| &token[..i]);
+        let result = part
+            .parse::<f64>()
+            .map_err(|_| DatabaseAnglesError::InvalidIndex { row })
+            .and_then(|tooth| {
+                super::gear::reduce_index(tooth, teeth)
+                    .map_err(|source| DatabaseAnglesError::Index { row, source })
+            });
+        match result {
+            Ok(tooth) => indices.push(tooth),
+            Err(error) if strict => return Err(error),
+            Err(error) => warn!("from_database_angles: {error}"),
+        }
+        let Some(separator) = separator else {
+            return Ok(());
+        };
+        token = &token[separator + 1..];
+    }
+}
+
 impl StandardGemCuts {
     /// Classifies whether a `FacetSpec` row belongs to the crown (true) or pavilion (false)
     /// side of the stone, using only the markers present in the scraped facetdiagrams.org rows.
@@ -98,23 +237,22 @@ impl StandardGemCuts {
             return None;
         }
 
-        trimmed[..end].parse::<f32>().ok()
-    }
-
-    /// Recognizes the `"N girdle facets"` / `"N girdle facet"` form seen in
-    /// `angle_settings.index_val` (e.g. "48 girdle facets", "96 girdle facets") and extracts `N`.
-    /// A count above [`MAX_GIRDLE_FACETS`] is not recognised.
-    fn parse_girdle_facet_count(index_val: &str) -> Option<u32> {
-        let trimmed = index_val.trim();
-        if !trimmed.to_lowercase().contains("girdle facet") {
-            return None;
+        if matches!(bytes.get(end), Some(b'e' | b'E'))
+            && matches!(bytes.get(end + 1), Some(b'+' | b'-' | b'0'..=b'9'))
+        {
+            end += 1;
+            if matches!(bytes.get(end), Some(b'+' | b'-')) {
+                end += 1;
+            }
+            let start = end;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+            if start == end {
+                return None;
+            }
         }
-        trimmed
-            .split_whitespace()
-            .next()?
-            .parse::<u32>()
-            .ok()
-            .filter(|n| *n <= MAX_GIRDLE_FACETS)
+        trimmed[..end].parse::<f32>().ok().filter(|v| v.is_finite())
     }
 
     /// The plane offset [`Self::from_database_angles`] gives a tier of `angle_deg` degrees
@@ -143,123 +281,118 @@ impl StandardGemCuts {
         }
     }
 
-    /// Reconstructs facet planes from parsed angle rows, with realistic gemological proportions.
-    ///
-    /// Azimuth uses [`Self::index_to_azimuth`] with a reference angle of `0.0`:
-    /// `angle_settings`-sourced [`FacetSpec`] rows (angle + index text, scraped
-    /// independently of any `.asc` file) carry no `gear_reference_angle`
-    /// equivalent, so there is nothing to apply here -- unlike
-    /// [`Self::from_asc_schedule`](super::StandardGemCuts::from_asc_schedule), which reads it
-    /// straight off the parsed schedule.
-    ///
-    /// `gear_teeth` is the index gear's tooth count (`0` selects 96). It is only the modulus of
-    /// the azimuth, widened to `f32` exactly for any real gear (counts up to `2^24` are exact).
+    /// Reconstructs parsed angle rows, skipping unusable explicit orientations.
+    /// A zero legacy gear value selects the conventional 96-tooth gear.
+    #[must_use]
     pub fn from_database_angles(angles: &[FacetSpec], gear_teeth: u32) -> Vec<GpuFacetPlane> {
-        const MAX_UNPARSEABLE_FRACTION: f32 = 0.1;
+        let teeth = if gear_teeth == 0 { 96 } else { gear_teeth };
+        Self::database_planes(angles, teeth, false).unwrap_or_else(|error| {
+            warn!("from_database_angles: {error}");
+            Vec::new()
+        })
+    }
 
+    /// Reconstructs angle rows with checked count, index and gear parsing.
+    ///
+    /// # Errors
+    ///
+    /// Invalid gear data, malformed indices, and unparseable angles are reported
+    /// with the originating row. A blank orientation uses its conventional default.
+    pub fn try_from_database_angles(
+        angles: &[FacetSpec],
+        gear_teeth: u32,
+    ) -> Result<Vec<GpuFacetPlane>, DatabaseAnglesError> {
+        Self::database_planes(angles, gear_teeth, true)
+    }
+
+    fn database_planes(
+        angles: &[FacetSpec],
+        teeth: u32,
+        strict: bool,
+    ) -> Result<Vec<GpuFacetPlane>, DatabaseAnglesError> {
+        super::gear::validate_gear(teeth).map_err(DatabaseAnglesError::Gear)?;
         if angles.is_empty() {
-            return Self::standard_round_brilliant();
+            return Ok(Self::standard_round_brilliant());
         }
-
-        let gear_teeth_f = if gear_teeth > 0 {
-            gear_teeth as f32
-        } else {
-            96.0
-        };
-
-        let unparseable = angles
-            .iter()
-            .filter(|item| Self::parse_angle_deg(&item.angle).is_none())
-            .count();
-        if unparseable as f32 > angles.len() as f32 * MAX_UNPARSEABLE_FRACTION {
-            warn!(
-                "from_database_angles: {}/{} angle values are unparseable; refusing to fabricate a solid, falling back to standard_round_brilliant()",
-                unparseable,
-                angles.len()
-            );
-            return Self::standard_round_brilliant();
-        }
-
         let mut planes = Vec::new();
-
-        for (tier_idx, item) in angles.iter().enumerate() {
+        let mut unparseable_angles = 0;
+        let mut bad_orientation = false;
+        for (row, item) in angles.iter().enumerate() {
+            let orientation = match parse_orientation(&item.index, row, teeth, strict) {
+                Ok(orientation) => orientation,
+                Err(error) if strict => return Err(error),
+                Err(error) => {
+                    bad_orientation = true;
+                    warn!("from_database_angles: {error}");
+                    continue;
+                }
+            };
             let Some(angle_deg) = Self::parse_angle_deg(&item.angle) else {
-                warn!(
-                    "from_database_angles: skipping facet '{}' with unparseable angle '{}'",
-                    item.facet, item.angle
-                );
+                let error = DatabaseAnglesError::InvalidAngle { row };
+                if strict {
+                    return Err(error);
+                }
+                unparseable_angles += 1;
+                warn!("from_database_angles: {error}");
                 continue;
             };
-            let is_crown = Self::classify_is_crown(item, angle_deg, tier_idx, angles.len());
-            // The sign only classifies the side; the geometry uses the magnitude.
-            let angle_deg = angle_deg.abs();
-            // A facet steeper than vertical has no meaning: clamp so the normal stays
-            // on the side the sign chose (rows above 90 degrees become vertical).
-            let theta = angle_deg.min(90.0).to_radians();
-            let offset = Self::database_tier_offset(angle_deg, theta, is_crown);
-
-            // A girdle-facet text whose count is out of range would otherwise fall
-            // through to the generic split and parse its leading number as one huge
-            // gear index (an azimuth of pure rounding noise): skip the row instead.
-            if item.index.to_lowercase().contains("girdle facet")
-                && Self::parse_girdle_facet_count(&item.index).is_none()
-            {
-                warn!(
-                    "from_database_angles: skipping facet '{}' with unusable girdle facet count '{}'",
-                    item.facet, item.index
-                );
-                continue;
-            }
-
-            // Parse index numbers from string e.g. "96, 12, 24, 36, 48, 60, 72, 84" or "96-12-24"
-            let indices: Vec<f32> = Self::parse_girdle_facet_count(&item.index).map_or_else(
-                || {
-                    item.index
-                        .split([',', '-', ' ', ';'])
-                        .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
-                        .collect()
-                },
-                |n| {
-                    (0..n)
-                        .map(|i| (i as f32) * gear_teeth_f / (n as f32))
-                        .collect()
-                },
+            let crown = Self::classify_is_crown(item, angle_deg, row, angles.len());
+            Self::add_database_tier(&mut planes, orientation, teeth, angle_deg.abs(), crown, row)?;
+        }
+        if !strict && !bad_orientation && unparseable_angles > angles.len() / 10 {
+            warn!(
+                "from_database_angles: too many unparseable angles; using the standard round brilliant"
             );
+            return Ok(Self::standard_round_brilliant());
+        }
+        Ok(planes)
+    }
 
-            if indices.is_empty() {
-                // Single default orientation (e.g. Table or Culet)
-                let n = if is_crown {
-                    Vec3::new(0.0, theta.cos(), theta.sin())
-                } else {
-                    Vec3::new(0.0, -theta.cos(), theta.sin())
-                };
-                planes.push(GpuFacetPlane::new(n, offset));
+    fn add_database_tier(
+        planes: &mut Vec<GpuFacetPlane>,
+        orientation: Orientation,
+        teeth: u32,
+        angle: f32,
+        crown: bool,
+        row: usize,
+    ) -> Result<(), DatabaseAnglesError> {
+        let theta = angle.min(90.0).to_radians();
+        if !theta.is_finite() {
+            return Err(DatabaseAnglesError::InvalidAngle { row });
+        }
+        let (sin, cos) = (theta.sin(), theta.cos());
+        let y = if crown { cos } else { -cos };
+        let offset = Self::database_tier_offset(angle, theta, crown);
+        let gear = teeth as f32;
+        let checked_plane = |normal| {
+            GpuFacetPlane::try_new(normal, offset)
+                .map_err(|_| DatabaseAnglesError::InvalidAngle { row })
+        };
+        let plane_at = |tooth: f64| {
+            let narrowed = crate::cast::f64_to_f32(tooth);
+            let phi = if narrowed < 8_388_608.0 {
+                Self::index_to_azimuth(narrowed, gear, 0.0)
             } else {
-                for g in indices {
-                    let phi = Self::index_to_azimuth(g, gear_teeth_f, 0.0);
-                    let n = if is_crown {
-                        Vec3::new(
-                            theta.sin() * phi.cos(),
-                            theta.cos(),
-                            theta.sin() * phi.sin(),
-                        )
-                    } else {
-                        Vec3::new(
-                            theta.sin() * phi.cos(),
-                            -theta.cos(),
-                            theta.sin() * phi.sin(),
-                        )
-                    };
-                    planes.push(GpuFacetPlane::new(n, offset));
+                Self::try_index_to_azimuth(tooth, teeth, 0.0)
+                    .map_err(|source| DatabaseAnglesError::Index { row, source })?
+            };
+            checked_plane(Vec3::new(sin * phi.cos(), y, sin * phi.sin()))
+        };
+        match orientation {
+            Orientation::Omitted => planes.push(checked_plane(Vec3::new(0.0, y, sin))?),
+            Orientation::GirdleCount(count) => {
+                let fraction = f64::from(teeth) / f64::from(count);
+                for i in 0..count {
+                    planes.push(plane_at(f64::from(i) * fraction)?);
+                }
+            }
+            Orientation::Teeth(indices) => {
+                for tooth in indices {
+                    planes.push(plane_at(tooth)?);
                 }
             }
         }
-
-        if planes.len() < 4 {
-            return Self::standard_round_brilliant();
-        }
-
-        planes
+        Ok(())
     }
 
     /// Reconstructs a validated boundary-representation solid from a cutting
@@ -292,7 +425,7 @@ impl StandardGemCuts {
                 }
                 warn!(
                     "reconstruct_validated_brep: {} of {plane_count} reconstructed planes contribute no facet \
-                     (over-constrained/redundant schedule, plane indices {untouched:?}); falling back to \
+                     (over-constrained or redundant cutting instructions, plane indices {untouched:?}); falling back to \
                      standard_round_brilliant()",
                     untouched.len()
                 );

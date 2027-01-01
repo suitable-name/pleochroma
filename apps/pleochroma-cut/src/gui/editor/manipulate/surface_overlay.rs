@@ -1,91 +1,74 @@
 //! The Show Surface Finish overlay (`SurfaceModel`): a dot on every facet with a surface
 //! finish, tinted by its grade, and a short scratch tick on polished facets.
 //!
+//! Which facets are marked, their tints, ticks and placement are
+//! `pleochroma_editor::surface_finish::marks`, shared with the browser; this module gates the
+//! overlay on the desktop's solve and frame, and fills the Slint model.
+//!
 //! The scratch direction comes from the Faceting Machine preference. Marks are placed from
 //! the last solve (facet finishes and planes) and the centroids of the frame on screen, so
 //! they follow the camera. They are drawn only on facets facing the camera, in the Solid,
 //! Path-Traced, Ray-Traced and Both views. The Diagram view and a stone partly cut back by
 //! the Cut slider show none, because their facet numbering differs from the finished stone's.
 
-use super::{
-    Shared,
-    crystal_axis_overlay::{View, view_of},
-};
+use super::{SESSION, Shared, handles};
 use crate::{
     MainWindow, SurfaceModel, SurfaceTick,
-    gui::editor::callbacks::{pick_margin, pick_pixels_to_logical},
+    gui::editor::callbacks::{pick_margin, pick_pixels_to_logical, pick_scale},
 };
 use glam::Vec3;
-use pleochroma::optics::raytracer::surface::{
-    FacetSurface, FacetingMachine, SurfaceKind, sweep::scratch_direction,
+use pleochroma::optics::raytracer::surface::FacetSurface;
+use pleochroma_editor::{
+    manipulate::{
+        crystal_axis::{AxisView, view_of},
+        target::solved_describes,
+    },
+    surface_finish::{
+        TICK_HALF_LENGTH, facet_finishes, facets_in_frame, place_marks, surface_marks,
+    },
 };
 use slint::{Color, ComponentHandle as _, ModelRc, VecModel};
-use std::sync::PoisonError;
+use std::{rc::Rc, sync::PoisonError};
 
-/// Half the length of a scratch tick, as a fraction of the stone's bounding radius.
-const TICK_HALF_LENGTH: f32 = 0.07;
+/// The outward normal and finish of every facet of one stone, by facet id.
+pub(super) type FacetFinishes = Rc<Vec<(Vec3, FacetSurface)>>;
 
-/// A scratch ratio above this has a direction worth drawing.
-const MIN_DIRECTIONAL_ANISOTROPY: f32 = 1.001;
-
-/// One mark in model space.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Mark {
-    centre: Vec3,
-    /// The two ends of the scratch tick; `None` for a facet whose finish is round.
-    tick: Option<(Vec3, Vec3)>,
-    tint: [u8; 3],
+/// [`FacetFinishes`] worked out once for one (design generation, drawn frame numbering): the
+/// planes and finishes depend on the design and its solve, not on the camera, so a stream of
+/// camera frames reuses them. A field of the manipulation session.
+pub(super) struct FinishCache {
+    key: (u64, u64),
+    finishes: FacetFinishes,
 }
 
-/// The tint of a finish: polishes run from teal (mirror) through green and yellow to amber
-/// (pre-polish); ground finishes run from orange to ruby as they get rougher.
-fn tint_of(word: FacetSurface) -> [u8; 3] {
-    match word.kind() {
-        SurfaceKind::Ideal => [130, 130, 130],
-        SurfaceKind::Polished => match word.rq_nm() {
-            rq if rq <= 1.5 => [64, 201, 176],
-            rq if rq <= 4.0 => [110, 200, 110],
-            rq if rq <= 12.0 => [225, 200, 80],
-            _ => [235, 140, 60],
-        },
-        SurfaceKind::Frosted | SurfaceKind::Ground => {
-            if word.ground_alpha() < 0.4 {
-                [225, 100, 80]
-            } else {
-                [200, 60, 90]
-            }
-        }
+/// The finishes held in `slot` for `key`, else what `build` works out (`None`: nothing to say),
+/// which is then kept for the next call with the same key.
+fn cached_finishes(
+    slot: &mut Option<FinishCache>,
+    key: (u64, u64),
+    build: impl FnOnce() -> Option<Vec<(Vec3, FacetSurface)>>,
+) -> Option<FacetFinishes> {
+    if let Some(held) = slot.as_ref().filter(|held| held.key == key) {
+        return Some(Rc::clone(&held.finishes));
     }
+    let finishes = Rc::new(build()?);
+    *slot = Some(FinishCache {
+        key,
+        finishes: Rc::clone(&finishes),
+    });
+    Some(finishes)
 }
 
-/// The marks of the `(centroid, outward normal, finish)` facets that face a camera at `eye`.
-/// An ideal finish gets no mark.
-fn marks(
-    facets: &[(Vec3, Vec3, FacetSurface)],
-    machine: &FacetingMachine,
-    eye: Vec3,
-    half_length: f32,
-) -> Vec<Mark> {
-    facets
-        .iter()
-        .filter(|(centre, normal, word)| !word.is_ideal() && normal.dot(eye - *centre) > 0.0)
-        .map(|&(centre, normal, word)| {
-            let directional = word.kind() == SurfaceKind::Polished
-                && word.anisotropy() > MIN_DIRECTIONAL_ANISOTROPY;
-            let tick = directional.then(|| {
-                let angle = word
-                    .custom_angle_deg()
-                    .unwrap_or_else(|| machine.nominal_angle_deg());
-                let along = scratch_direction(normal, angle) * half_length;
-                (centre - along, centre + along)
-            });
-            Mark {
-                centre,
-                tick,
-                tint: tint_of(word),
-            }
-        })
-        .collect()
+/// Whether the solve (`solved_generation`, `masts_len` masts) is the one of this very design
+/// (`design_generation`, `tier_count` tiers) and the frame's facet ids number its stone
+/// (`ids_aligned`). A stale solve would pair today's finishes with yesterday's planes, and
+/// another frame's centroids would put the marks on the wrong facets.
+const fn overlay_inputs_trusted(
+    (solved_generation, masts_len): (u64, usize),
+    (design_generation, tier_count): (u64, usize),
+    ids_aligned: bool,
+) -> bool {
+    ids_aligned && solved_describes(solved_generation, design_generation, tier_count, masts_len)
 }
 
 /// Hides the overlay.
@@ -97,6 +80,8 @@ fn clear(ui: &MainWindow) {
 
 /// Recomputes the marks (the switch, the view or the design changed, or a frame landed).
 pub(super) fn refresh(ui: &MainWindow, ctx: &Shared) {
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::note_surface_marks_placed();
     let model = ui.global::<SurfaceModel>();
     if !model.get_show_overlay() {
         clear(ui);
@@ -121,60 +106,51 @@ fn compute(ui: &MainWindow, ctx: &Shared) -> Option<Vec<SurfaceTick>> {
     if geometry.diagram.is_some() || geometry.visible_tiers.is_some() {
         return None;
     }
-    let masts = ctx
-        .solid_last_solved
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .map(|(_, masts)| masts.clone())?;
     let facets: Vec<(Vec3, Vec3, FacetSurface)> = {
-        let state = ctx.state.borrow();
+        let state = ctx.state.try_borrow().ok()?;
         let design = &state.design;
-        if !design.has_surface() || masts.len() != design.tiers.len() {
+        if !design.has_surface() {
             return None;
         }
-        let words = design.facet_surfaces_from_solved(&masts);
-        let planes = design.planes_from_solved(&masts);
-        words
-            .iter()
-            .zip(&planes)
-            .enumerate()
-            .filter_map(|(id, (&word, &(normal, _)))| {
-                let centre = geometry.facet_centroids.get(id).copied().flatten()?;
-                Some((centre, normal.as_vec3(), word))
-            })
-            .collect()
+        // The finishes and planes come from the design, so the solve must be the one of this
+        // very design, and the centroids (indexed by facet id) must number the stone this design
+        // and these masts make, not another frame's.
+        let generation = state.current_generation();
+        let solved = handles::solved_summary(ctx)?;
+        let map = handles::facet_map_for(ctx, generation, design)?;
+        let drawn = handles::drawn_frame()?;
+        let aligned = handles::ids_aligned(&map, drawn, geometry.facet_centroids.len());
+        if !overlay_inputs_trusted(solved, (generation, design.tiers.len()), aligned) {
+            return None;
+        }
+        // Planes and finishes are worked out once per (design generation, frame numbering).
+        let finishes = SESSION.with_mut(|cell| {
+            cached_finishes(
+                &mut cell.surface_finishes,
+                (generation, drawn.numbering),
+                || {
+                    let masts = handles::masts_of_generation(ctx, design.tiers.len(), generation)?;
+                    facet_finishes(design, &masts)
+                },
+            )
+        })?;
+        facets_in_frame(&finishes, &geometry.facet_centroids)?
     };
-    if facets.is_empty() {
-        return None;
-    }
-    let (view, _) = view_of(&geometry)?;
-    let View::Camera(camera, _) = &view else {
+    let (AxisView::Camera { camera, size, .. }, _) = view_of(&geometry)? else {
         return None;
     };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the bounding radius is a small model-unit length; the camera math is f32"
-    )]
-    let half_length = TICK_HALF_LENGTH * geometry.bounding_radius as f32;
-    let machine = crate::settings::model::current_faceting_machine();
-    let placed = marks(&facets, &machine, camera.origin, half_length);
-    let scale = ui.window().scale_factor();
+    let half_length = TICK_HALF_LENGTH * pleochroma::cast::f64_to_f32(geometry.bounding_radius);
+    let machine = crate::bridge::render_thread::faceting_machine_of(&ctx.render_ctx);
+    let marks = surface_marks(&facets, &machine, camera.origin, half_length);
+    let scale = pick_scale(ui);
     let margin = pick_margin(ui);
-    let logical = |p: Vec3| {
-        view.project(p)
-            .map(|px| pick_pixels_to_logical(px, scale, margin))
-    };
-    let ticks: Vec<SurfaceTick> = placed
-        .iter()
-        .filter_map(|mark| {
-            let centre = logical(mark.centre)?;
-            let (from, to) = match mark.tick {
-                Some((a, b)) => (logical(a)?, logical(b)?),
-                None => (centre, centre),
-            };
+    let logical = |px: (f32, f32)| pick_pixels_to_logical(px, scale, margin);
+    let ticks: Vec<SurfaceTick> = place_marks(&marks, &camera, size)
+        .into_iter()
+        .map(|mark| {
+            let (centre, from, to) = (logical(mark.centre), logical(mark.from), logical(mark.to));
             let [red, green, blue] = mark.tint;
-            Some(SurfaceTick {
+            SurfaceTick {
                 cx: centre.0,
                 cy: centre.1,
                 x0: from.0,
@@ -182,7 +158,7 @@ fn compute(ui: &MainWindow, ctx: &Shared) -> Option<Vec<SurfaceTick>> {
                 x1: to.0,
                 y1: to.1,
                 tint: Color::from_rgb_u8(red, green, blue),
-            })
+            }
         })
         .collect();
     (!ticks.is_empty()).then_some(ticks)
@@ -201,112 +177,51 @@ pub(super) fn setup(ui: &MainWindow, ctx: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma::optics::raytracer::surface::PolishPreset;
 
-    fn polished(preset: PolishPreset) -> FacetSurface {
-        FacetSurface::from_preset(preset, 0.3)
-    }
-
-    /// A facet pointing at +Z, a unit above the origin.
-    fn facing_z(word: FacetSurface) -> (Vec3, Vec3, FacetSurface) {
-        (Vec3::new(0.0, 0.0, 1.0), Vec3::Z, word)
-    }
-
+    /// The planes and finishes are worked out once per (design
+    /// generation, frame numbering); a camera frame of the same key reuses them, a new
+    /// generation or numbering works them out again, and a build that has nothing to say keeps
+    /// the old entry.
     #[test]
-    fn only_facets_facing_the_camera_with_a_finish_get_a_mark() {
-        let machine = FacetingMachine::DEFAULT;
-        let facets = [
-            facing_z(polished(PolishPreset::Commercial)),
-            facing_z(FacetSurface::IDEAL),
-            (
-                Vec3::new(0.0, 0.0, -1.0),
-                -Vec3::Z,
-                polished(PolishPreset::Fine),
-            ),
-        ];
-        let found = marks(&facets, &machine, Vec3::new(0.0, 0.0, 10.0), 0.1);
-        assert_eq!(found.len(), 1, "the ideal and the back facet have none");
-        assert_eq!(found[0].centre, Vec3::Z);
-    }
-
-    #[test]
-    fn a_polish_with_scratches_gets_a_tick_along_the_machines_direction_in_the_facet_plane() {
-        // The plain machine: scratches parallel to the girdle, `normal x Y` for a slanted facet.
-        let normal = Vec3::new(0.0, 0.6, 0.8).normalize();
-        let facets = [(
-            Vec3::new(0.0, 0.0, 1.0),
-            normal,
-            polished(PolishPreset::Commercial),
-        )];
-        let found = marks(
-            &facets,
-            &FacetingMachine::DEFAULT,
-            Vec3::new(0.0, 5.0, 10.0),
-            0.1,
+    fn the_finishes_are_worked_out_once_per_generation_and_numbering() {
+        let mut slot = None;
+        let builds = std::cell::Cell::new(0_u32);
+        let build = |facets: usize| {
+            builds.set(builds.get() + 1);
+            Some(vec![(Vec3::Z, FacetSurface::IDEAL); facets])
+        };
+        let first = cached_finishes(&mut slot, (4, 9), || build(3)).expect("built");
+        let again = cached_finishes(&mut slot, (4, 9), || build(3)).expect("cached");
+        assert!(Rc::ptr_eq(&first, &again), "the same key shares the entry");
+        assert_eq!(builds.get(), 1, "the second call recomputed nothing");
+        let edited = cached_finishes(&mut slot, (5, 9), || build(4)).expect("rebuilt");
+        assert_eq!(
+            (builds.get(), edited.len()),
+            (2, 4),
+            "a new design generation"
         );
-        let (a, b) = found[0].tick.expect("Commercial has scratches");
-        let along = (b - a).normalize();
-        assert!(along.dot(normal).abs() < 1e-5, "the tick lies in the facet");
-        let girdle = normal.cross(Vec3::Y).normalize();
-        assert!(along.dot(girdle).abs() > 0.999, "{along:?} vs {girdle:?}");
-        assert!(((b - a).length() - 0.2).abs() < 1e-5);
-        assert!(((a + b) * 0.5 - found[0].centre).length() < 1e-6);
+        let renumbered = cached_finishes(&mut slot, (5, 10), || build(4)).expect("rebuilt");
+        assert_eq!(builds.get(), 3, "a new frame numbering");
+        assert!(!Rc::ptr_eq(&edited, &renumbered));
+        assert!(cached_finishes(&mut slot, (6, 10), || None).is_none());
     }
 
+    /// The overlay is drawn only from the solve of this very design and
+    /// a frame whose facet ids number its stone.
     #[test]
-    fn the_machine_and_the_custom_angle_turn_the_tick() {
-        let normal = Vec3::Z;
-        let eye = Vec3::new(0.0, 0.0, 10.0);
-        let machine = FacetingMachine {
-            arm_offset_deg: 90.0,
-            ..FacetingMachine::DEFAULT
-        };
-        let word = polished(PolishPreset::Prepolish);
-        let tick_of = |word, machine: &FacetingMachine| {
-            let found = marks(&[(Vec3::Z, normal, word)], machine, eye, 0.1);
-            let (a, b) = found[0].tick.expect("a tick");
-            (b - a).normalize()
-        };
-        let plain = tick_of(word, &FacetingMachine::DEFAULT);
-        let turned = tick_of(word, &machine);
+    fn the_overlay_trusts_only_the_solve_of_its_design_and_an_aligned_frame() {
+        assert!(overlay_inputs_trusted((7, 12), (7, 12), true));
         assert!(
-            plain.dot(turned).abs() < 1e-3,
-            "a quarter turn: {plain:?} {turned:?}"
+            !overlay_inputs_trusted((6, 12), (7, 12), true),
+            "a solve of an earlier edit"
         );
-        // A Custom Angle ignores the machine.
-        let fixed = tick_of(word.with_custom_angle(90.0), &FacetingMachine::DEFAULT);
-        assert!(fixed.dot(turned).abs() > 0.99, "{fixed:?} {turned:?}");
-    }
-
-    #[test]
-    fn a_mirror_and_a_ground_facet_get_a_dot_but_no_tick() {
-        let facets = [
-            facing_z(polished(PolishPreset::Mirror)),
-            facing_z(FacetSurface::ground(0.3, 1.0)),
-        ];
-        let found = marks(
-            &facets,
-            &FacetingMachine::DEFAULT,
-            Vec3::new(0.0, 0.0, 10.0),
-            0.1,
+        assert!(
+            !overlay_inputs_trusted((7, 11), (7, 12), true),
+            "masts of another tier count"
         );
-        assert_eq!(found.len(), 2);
-        assert!(found.iter().all(|mark| mark.tick.is_none()));
-    }
-
-    #[test]
-    fn the_tint_runs_from_teal_to_amber_and_the_ground_finishes_are_warm() {
-        let teal = tint_of(polished(PolishPreset::Mirror));
-        let amber = tint_of(polished(PolishPreset::Prepolish));
-        assert_ne!(teal, amber);
-        assert_ne!(
-            tint_of(polished(PolishPreset::Fine)),
-            tint_of(polished(PolishPreset::Commercial))
+        assert!(
+            !overlay_inputs_trusted((7, 12), (7, 12), false),
+            "another frame's facet numbering"
         );
-        assert_ne!(
-            tint_of(FacetSurface::ground(0.3, 1.0)),
-            tint_of(FacetSurface::ground(0.5, 1.0))
-        );
-        assert_ne!(tint_of(FacetSurface::ground(0.3, 1.0)), amber);
     }
 }

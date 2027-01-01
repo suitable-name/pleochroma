@@ -33,6 +33,27 @@ fn the_queue_lesson_walks_start_pause_resume_and_the_script() {
     );
 }
 
+/// A step that sends the learner to Export > Picture unlocks the file
+/// operations, which gate that menu row. Fails when such a step keeps them locked.
+#[test]
+fn a_step_that_opens_the_picture_export_unlocks_file_operations() {
+    let mut checked = 0;
+    for id in ["output-render-jobs", "output-render-jobs-queue"] {
+        for step in &guide_named(id).steps {
+            if step.highlight_target != "render_export_button" {
+                continue;
+            }
+            assert!(
+                step.allow.contains(&crate::guide::Group::FileOps),
+                "{id}, {:?}",
+                step.title
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2);
+}
+
 #[test]
 fn a_render_jobs_step_is_not_met_by_another_render_jobs_event() {
     let all = [

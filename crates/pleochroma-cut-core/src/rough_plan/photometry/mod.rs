@@ -1,4 +1,4 @@
-//! Photometry for the rough-colour fit: turning rig photos into calibrated, masked,
+//! Photometry for the rough-color fit: turning rig photos into calibrated, masked,
 //! working-resolution transmittance data.
 //!
 //! No UI and no I/O beyond reading photo files.
@@ -15,7 +15,8 @@
 //!    [`LinearImage`]: camera-native linear RGB for RAW (bilinear demosaic, no tone curve),
 //!    inverse sRGB for 8-bit and non-linear 16-bit sources (flagged `non_linear_source`), float
 //!    TIFFs as they are.
-//! 2. **Calibration frames** ([`CalibrationFrames`], [`ViewCalibration`]): the transmittance is
+//! 2. **Calibration frames** ([`CalibrationBuilder`], which takes one frame at a time,
+//!    [`CalibrationFrames`] for frames in memory, [`ViewCalibration`]): the transmittance is
 //!    `(stone - dark) / (white - dark)`, with a noise-floor guard that masks pixels where the
 //!    backlight does not clear the noise. The JPEG compression error of the stone frame is
 //!    estimated from the stone frame by a robust Laplacian ([`estimate_stone_compression`]: the
@@ -33,7 +34,8 @@
 //!    to at most 384 pixels across, with the footprint of every working pixel kept for the
 //!    forward model and the variances propagated.
 //!
-//! Everything is deterministic: no hashed collections, no randomness, fixed scan orders.
+//! Everything is deterministic: no hashed collections, no randomness, fixed scan orders. The
+//! one map of the RAW library, the color matrices by illuminant, is read in a fixed order.
 
 mod calibrate;
 mod codes;
@@ -42,6 +44,7 @@ mod consistency;
 mod decode;
 mod demosaic;
 mod exif;
+mod frame_stack;
 mod hdr;
 mod linear;
 mod mask;
@@ -53,9 +56,15 @@ mod srgb;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_cl;
+mod tests_mask_and_raw;
+#[cfg(test)]
+mod tests_cl_cost;
+#[cfg(test)]
+mod tests_cl_more;
 #[cfg(test)]
 mod tests_encoding;
+#[cfg(all(test, feature = "photo-decode", not(target_arch = "wasm32")))]
+mod tests_raw;
 
 pub use calibrate::{CalibrationFrames, TransmittanceImage, TransmittanceOptions, ViewCalibration};
 pub use codes::{from_rgb16, from_srgb8, icc_is_linear, icc_names_srgb};
@@ -66,9 +75,11 @@ pub use consistency::{
 pub use decode::{decode_file, decode_standard_bytes, decode_standard_file, linear_from_dynamic};
 pub use demosaic::{demosaic_bilinear, demosaic_variance_factor};
 pub use exif::{parse_image_exif, parse_jpeg_exif};
+pub use frame_stack::{CalibrationBuilder, CalibrationOptions};
 pub use hdr::{HdrInput, HdrMerged, HdrOptions, merge_hdr, merge_hdr_to};
 pub use linear::{
-    CameraColour, CaptureMeta, ColourMatrix, LinearImage, PhotometryError, SourceKind,
+    CameraColour, CaptureMeta, FrameFacts, LinearImage, MAX_PHOTO_PIXELS, PhotometryError,
+    SourceKind,
 };
 pub use mask::{
     InclusionMarker, MeshMaskOptions, PixelMask, flag, mesh_masks, mesh_masks_with_holder,

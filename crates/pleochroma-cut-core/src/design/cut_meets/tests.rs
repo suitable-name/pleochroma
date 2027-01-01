@@ -25,24 +25,8 @@ pub(super) fn cams_portuguese() -> Option<String> {
 /// An earlier Pentalume Sapphire design, whose depths an optimizer set freely, so a cutter
 /// finds some of its tiers float. It is not the published
 /// `designs/Pentalume_Sapphire/Pentalume_Sapphire.asc`, which holds the meet-point re-issue
-/// (see `place_tests`). Inlined (the crate has no fixtures folder).
-pub(super) const PENTALUME_FREED: &str = "\
-GemCad 5.0
-g 80 0
-y 5 y
-I 1.7680773735046387
-H Pentalume Sapphire
-H Designed by Niklas Gussek
-a -43 0.7130808923813132 0 n P1_Five_broad_mains 16 32 48 64
-a -40.5 0.7661935481511087 8 n P2_Five_corner_guards 24 40 56 72
-a -44 0.7955073176906 76 n P3_Ten_shoulder_splits 4 12 20 28 36 44 52 60 68
-a 90 1 0 n G1_Five_long_sides 16 32 48 64 G Set stone size.
-a 90 1.13 8 n G2_Five_clipping_flats 24 40 56 72
-a 34 0.5944270003043362 0 n C1_Five_broad_bezels 16 32 48 64
-a 30 0.6018060796608384 8 n C2_Five_corner_bezels 24 40 56 72
-a 33 0.6346315320439263 76 n C3_Ten_shoulder_facets 4 12 20 28 36 44 52 60 68
-a 0 0.35 n Table
-";
+/// (see `place_tests`). The text lives once, in `design::tests::fixtures`.
+pub(super) const PENTALUME_FREED: &str = crate::design::tests::fixtures::PENTALUME_FREED;
 
 /// Pentalume's tiers, stored in the order they are cut.
 const P1: usize = 0;
@@ -319,7 +303,7 @@ fn pentalume_floats_where_the_cutter_found_no_meet_point() {
     assert!((meets.size - 2.2396).abs() < 1e-3, "{}", meets.size);
 }
 
-/// The sheet prints a floating tier's depth alone, in millimetres once a girdle diameter gives
+/// The sheet prints a floating tier's depth alone, in millimetres once a girdle width gives
 /// them, else as a mast; the editor's Checks, not the sheet, name the tiers with no meet point.
 /// The anchors print their computed instructions, C2, which is cut to the level girdle, prints
 /// that; G1 prints its recorded note.
@@ -339,7 +323,7 @@ fn pentalume_sheet_gives_the_floating_tiers_their_depth() {
         .expect("the solve has one entry per tier");
     for code in ["P2", "P3", "G2", "C3", "T"] {
         let (text, depth_mm) = row_text(&sheet, code);
-        let mm = depth_mm.expect("a girdle diameter gives millimeters");
+        let mm = depth_mm.expect("a girdle width gives millimeters");
         assert_eq!(text, format!("Cut to depth {mm:.2} mm."), "{code}");
     }
     assert_eq!(row_text(&sheet, "P1").0, "Cut to centerpoint.");
@@ -451,6 +435,10 @@ fn snapping_follows_a_tier_whose_depth_is_derived() {
         !report.still_floating.contains(&C2),
         "C2 follows G2: {report:?}"
     );
+    assert!(
+        report.moved.iter().any(|snap| snap.tier == G2),
+        "the snap moves G2, or the test reaches nothing: {report:?}"
+    );
     assert!(!report.moved.iter().any(|snap| snap.tier == C2));
 
     let resolved = design.solve().expect("the snapped design solves");
@@ -558,4 +546,62 @@ fn a_misaligned_solve_gives_no_answer() {
     assert_eq!(design.cut_meets(&solved[..3]), None);
     assert_eq!(design.snap_depths_to_meets(&solved[..3], 1.0), None);
     assert_eq!(design.tiers, design_from_asc(PENTALUME_FREED).tiers);
+}
+
+/// `resolve_working` says whether it solved. It returns `false` and
+/// leaves the masts as they were when the solve fails (a non-finite mast) or does not align
+/// with them (a different count), and `true` after it replaced them.
+#[test]
+fn resolve_working_reports_a_failed_or_misaligned_solve() {
+    let design = design_from_asc(PENTALUME_FREED);
+    let solved = design.solve().expect("every imported tier is pinned");
+    let mut stale = solved.clone();
+    stale[P2].mast *= 0.5;
+    assert!(design.resolve_working(&mut stale));
+    assert_eq!(
+        format!("{stale:?}"),
+        format!("{solved:?}"),
+        "the solve replaced the masts"
+    );
+
+    let mut broken = design.clone();
+    broken.tiers[P2].constraint = MeetConstraint::ScaleReference(f64::NAN);
+    assert!(broken.solve().is_err(), "a non-finite mast fails the solve");
+    let mut kept = solved.clone();
+    assert!(!broken.resolve_working(&mut kept));
+    assert_eq!(format!("{kept:?}"), format!("{solved:?}"));
+
+    let mut short = solved[..3].to_vec();
+    assert!(!design.resolve_working(&mut short));
+    assert_eq!(format!("{short:?}"), format!("{:?}", &solved[..3]));
+}
+
+/// When the solve after a move fails, the snap does not make the move:
+/// the design's masts stay as they were and the report lists no move. With a solvable design the
+/// same snap moves tiers, so the test reaches the move.
+#[test]
+fn a_failed_solve_after_a_move_refuses_the_move() {
+    let design = design_from_asc(PENTALUME_FREED);
+    let solved = design.solve().expect("every imported tier is pinned");
+    let max_move = units(0.3);
+
+    let mut good = design.clone();
+    let report = good
+        .snap_depths_resolving(&solved, max_move, true)
+        .expect("the stone closes");
+    assert!(!report.moved.is_empty(), "the snap moves a tier");
+
+    let mut broken = design;
+    // P1 is cut first, so it has no target to float from and is never moved.
+    broken.tiers[P1].constraint = MeetConstraint::ScaleReference(f64::NAN);
+    let before = broken.tiers.clone();
+    let report = broken
+        .snap_depths_resolving(&solved, max_move, true)
+        .expect("the stone closes");
+    assert!(report.moved.is_empty(), "{report:?}");
+    assert_eq!(
+        format!("{:?}", broken.tiers),
+        format!("{before:?}"),
+        "no tier changed"
+    );
 }

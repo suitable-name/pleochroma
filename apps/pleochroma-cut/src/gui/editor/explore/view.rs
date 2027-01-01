@@ -1,35 +1,44 @@
 //! Pushing the panel's state into `PathsModel`.
 //!
-//! `PathsModel` has two instances, the main window's and the pop-out window's. [`build`] makes the
-//! whole view as plain data once, and [`push_all`] writes it to both instances, so the two stay in
-//! step. The in-out properties the components write themselves (the form, the selection, the
-//! folds) are not part of the view; [`mirror_inputs`] copies them from the instance that was used
-//! to the other one.
+//! `PathsModel` has two instances, the main window's and the pop-out window's. Each `push_*`
+//! makes one part of the view as plain data once and writes it to both instances, so the two
+//! stay in step: what both windows show comes from the panel. [`push_all`] writes every part.
+//! What one window has (the form, the mode, where the gallery is) stays in its instance. A list
+//! keeps its model and only its rows change.
 
 use super::{
-    pictures,
-    rows::{base_only_result, base_tile, card, model_of, tried_row, weakness_row},
-    state::{
-        FormValues, PanelState, breadcrumb_text, form_from_values, stage_code, visible_indices,
-        with_panel,
-    },
+    deps, pictures,
+    rows::{figure_group, step_row, weakness_row},
+    shown::{RunRows, SenseRows, keep_inner},
+    state::{PageState, PanelState, StoredRun, with_panel},
 };
 use crate::{
-    EditorModel, MainWindow, PathsBaseTile, PathsCard, PathsFigureGroup, PathsModel,
-    PathsRegionBar, PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow, PathsWindow,
+    MainWindow, PathsBaseTile, PathsCard, PathsFigureGroup, PathsModel, PathsRegionBar,
+    PathsSection, PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow, PathsWindow,
+    gui::{
+        editor::stone_preview::{self, PreviewStatus},
+        model_sync::{push_rows, sync_rows},
+        window_local::window_local,
+    },
 };
-use pleochroma_cut_core::explore::{ExploreResult, SenseResult};
+use pleochroma_cut_core::explore::SenseResult;
 use pleochroma_editor::explore_view::{
-    ResultView, RunForm, estimate_text, result_view,
-    text::{NO_WEAKNESS_TEXT, SERVER_FALLBACK_TEXT, stage_text},
-    weakness_rows,
+    BaseKind, BaseRows, FigureGroupView, FormValues, OwnCounts, RunForm, StepRowView,
+    Switch, Switches, WeaknessRowView, breadcrumb_text, estimate_text, form::TILT_RATING_HINT,
+    form_from_values, is_stale, own_counts, size_details, size_hints,
+    text::{
+        INSPECTOR_RUNNING_TEXT, LOOK_NOTE_TEXT, NO_WEAKNESS_TEXT, PICTURES_FOOTER_TEXT,
+        SERVER_FALLBACK_TEXT, STALE_STONE_TEXT, STALE_TEXT, path_title, stage_text,
+    },
+    visible_indices, weakness_rows, without_links,
 };
-use slint::{ComponentHandle, Image, ModelRc, VecModel};
-use std::{cell::RefCell, sync::Arc};
+use pleochroma_editor::{HistoryDesignId, stone_preview::PreviewOwner};
+use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
+use std::sync::Arc;
 
-thread_local! {
+window_local! {
     /// The pop-out window, created on the first "Pop Out".
-    static WINDOW: RefCell<Option<PathsWindow>> = const { RefCell::new(None) };
+    static WINDOW: Option<PathsWindow>, holds: Option::is_some;
 }
 
 /// Which instance of `PathsModel` a callback came from.
@@ -44,17 +53,17 @@ pub(super) enum Side {
 /// The pop-out window, when it exists.
 #[must_use]
 pub(super) fn window() -> Option<PathsWindow> {
-    WINDOW.with(|cell| cell.borrow().as_ref().map(PathsWindow::clone_strong))
+    WINDOW.with(|window| window.as_ref().map(PathsWindow::clone_strong))
 }
 
 /// Keeps the pop-out window.
 pub(super) fn store_window(window: &PathsWindow) {
-    WINDOW.with(|cell| *cell.borrow_mut() = Some(window.clone_strong()));
+    WINDOW.set(Some(window.clone_strong()));
 }
 
 /// Lets go of the pop-out window.
 pub(super) fn release_window() {
-    WINDOW.with(|cell| *cell.borrow_mut() = None);
+    drop(WINDOW.take());
 }
 
 /// Runs `f` on the main window's `PathsModel` and on the pop-out window's, when there is one.
@@ -65,17 +74,33 @@ pub(super) fn each_model(ui: &MainWindow, f: impl Fn(&PathsModel<'_>)) {
     }
 }
 
+/// The texts that never change while the app runs. Called once for each instance of the model.
+pub(super) fn push_fixed_texts(model: &PathsModel<'_>) {
+    let details: Vec<SharedString> = size_details().into_iter().map(SharedString::from).collect();
+    model.set_size_details(ModelRc::new(VecModel::from(details)));
+    let hints: Vec<SharedString> = size_hints().into_iter().map(SharedString::from).collect();
+    model.set_size_hints(ModelRc::new(VecModel::from(hints)));
+    model.set_tilt_rating_hint(TILT_RATING_HINT.into());
+    model.set_inspector_running_text(INSPECTOR_RUNNING_TEXT.into());
+    model.set_look_note(LOOK_NOTE_TEXT.into());
+    model.set_footer_text(PICTURES_FOOTER_TEXT.into());
+}
+
 /// The form a `PathsModel` holds.
 #[must_use]
 pub(super) fn read_form(model: &PathsModel<'_>) -> FormValues {
     FormValues {
         size: model.get_size(),
         tilt_rating: model.get_tilt_rating(),
-        add_facets: model.get_add_facets(),
-        remove_or_merge: model.get_remove_or_merge(),
-        change_table_and_crown: model.get_change_table_and_crown(),
-        keep_outline: model.get_keep_outline(),
-        keep_meet_points: model.get_keep_meet_points(),
+        switches: Switches::ALL_ON
+            .with(Switch::AddFacets, model.get_add_facets())
+            .with(Switch::RemoveOrMerge, model.get_remove_or_merge())
+            .with(
+                Switch::ChangeTableAndCrown,
+                model.get_change_table_and_crown(),
+            )
+            .with(Switch::KeepOutline, model.get_keep_outline())
+            .with(Switch::KeepMeetPoints, model.get_keep_meet_points()),
         block: model.get_block(),
         max_paths: model.get_max_paths(),
         seeds_text: model.get_seeds_text().to_string(),
@@ -85,113 +110,92 @@ pub(super) fn read_form(model: &PathsModel<'_>) -> FormValues {
     }
 }
 
-/// Writes `form` to a `PathsModel`'s form properties.
-pub(super) fn write_form(model: &PathsModel<'_>, form: &FormValues) {
-    model.set_size(form.size);
-    model.set_tilt_rating(form.tilt_rating);
-    model.set_add_facets(form.add_facets);
-    model.set_remove_or_merge(form.remove_or_merge);
-    model.set_change_table_and_crown(form.change_table_and_crown);
-    model.set_keep_outline(form.keep_outline);
-    model.set_keep_meet_points(form.keep_meet_points);
-    model.set_block(form.block);
-    model.set_max_paths(form.max_paths);
-    model.set_seeds_text(form.seeds_text.as_str().into());
-    model.set_refine_text(form.refine_text.as_str().into());
-    model.set_steps_text(form.steps_text.as_str().into());
-    model.set_seed_text(form.seed_text.as_str().into());
-}
-
-/// Copies what the components write (the form, the selection, the folds, the places) from the
-/// instance `from` to the other one, so a callback of either window reads the same values.
-pub(super) fn mirror_inputs(ui: &MainWindow, from: Side) {
-    let Some(window) = window() else {
-        return;
-    };
-    let main = ui.global::<PathsModel>();
-    let other = window.global::<PathsModel>();
-    match from {
-        Side::Main => copy_inputs(&main, &other),
-        Side::Window => copy_inputs(&other, &main),
-    }
-}
-
-/// The copy of [`mirror_inputs`].
-fn copy_inputs(from: &PathsModel<'_>, to: &PathsModel<'_>) {
-    write_form(to, &read_form(from));
-    to.set_active(from.get_active());
-    to.set_changes_open(from.get_changes_open());
-    to.set_run_card_open(from.get_run_card_open());
-    to.set_tried_open(from.get_tried_open());
-    to.set_selected(from.get_selected());
-    to.set_detail_open(from.get_detail_open());
-    to.set_map_layer(from.get_map_layer());
-    to.set_detail_figures_open(from.get_detail_figures_open());
-    to.set_detail_regions_open(from.get_detail_regions_open());
-    to.set_detail_maps_open(from.get_detail_maps_open());
-    to.set_detail_sheet_open(from.get_detail_sheet_open());
-    to.set_detail_steps_open(from.get_detail_steps_open());
-    to.set_gallery_open(from.get_gallery_open());
-    to.set_preview_alone(from.get_preview_alone());
-}
-
-/// The whole view of the panel, as plain data.
-pub(super) struct ViewData {
-    run: RunPart,
-    base: BasePart,
-    result: ResultPart,
-    form: FormPart,
+/// The run card's on states: a sensing alone, a run under way, and a cancel asked for.
+struct RunFlags {
+    looking: bool,
+    running: bool,
+    cancelling: bool,
 }
 
 /// The run's state.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "one flag per control of the run card, each written to its own property"
-)]
 struct RunPart {
-    looking: bool,
-    running: bool,
-    stage: i32,
+    flags: RunFlags,
     stage_text: String,
     done: i32,
     total: i32,
+    /// Cancel is offered.
     can_stop: bool,
-    cancelling: bool,
-    can_explore: bool,
-    explore_hint: String,
     status: String,
-    status_tone: i32,
     fallback_text: String,
 }
 
 /// What the app sees of the base design.
+#[derive(Default)]
 struct BasePart {
     has_sensing: bool,
-    weaknesses: ModelRc<PathsWeaknessRow>,
+    weaknesses: Vec<PathsWeaknessRow>,
     no_weakness_text: String,
     has_base: bool,
     tile: PathsBaseTile,
+    /// Which stone the rows describe, when it is not the one in the picture.
+    sensing_note: String,
+}
+
+/// What the base of the shown level is called, and whether the level is out of date.
+struct BaseFacts {
+    stale: bool,
+    /// Why Apply and Explore Further cannot be used; empty when they can.
+    refusal: &'static str,
+    column: &'static str,
+    name: &'static str,
+    map_label: &'static str,
+    hover_label: String,
+}
+
+impl BaseFacts {
+    fn of(kind: BaseKind, stale: bool) -> Self {
+        Self {
+            stale,
+            refusal: if stale { STALE_TEXT } else { "" },
+            column: kind.column(),
+            name: kind.name(),
+            map_label: kind.label(),
+            hover_label: kind.hover_label(),
+        }
+    }
+}
+
+/// The switches of the shown result.
+struct ResultFlags {
+    stopped_early: bool,
+    can_refresh_pictures: bool,
 }
 
 /// The shown result.
 struct ResultPart {
     has_result: bool,
-    cards: ModelRc<PathsCard>,
+    flags: ResultFlags,
+    cards: Vec<PathsCard>,
     notice: String,
     tried_line: String,
-    tried_rows: ModelRc<PathsTriedRow>,
+    tried_rows: Vec<PathsTriedRow>,
     held_back: String,
     held_back_link: String,
-    stopped_early: bool,
     summary: String,
     scored_on: String,
     rated_tilt: String,
     dismissed_count: i32,
     breadcrumb: String,
+    base: BaseFacts,
+}
+
+/// The selected and the previewed path, and whether the page is open.
+struct SelectionPart {
+    detail_open: bool,
     selected: i32,
     previewed: i32,
-    previewed_title: String,
-    can_refresh_pictures: bool,
+    preview_shown: bool,
+    preview_label: String,
 }
 
 /// The lines of the form that are computed.
@@ -201,30 +205,7 @@ struct FormPart {
     changes_summary: String,
     run_summary: String,
     run_card_summary: String,
-}
-
-/// The summary line of the run card.
-#[must_use]
-pub(super) fn run_card_summary(form: &RunForm) -> String {
-    format!(
-        "{} paths \u{b7} {} seeds per move \u{b7} {} refine steps \u{b7} {} steps \u{b7} seed {}",
-        form.max_paths, form.seeds_per_family, form.refine_evaluations, form.steps, form.seed
-    )
-}
-
-/// Why "Explore Paths" may not be pressed now, empty when it may.
-fn explore_hint(ui: &MainWindow, panel: &PanelState) -> String {
-    let editor = ui.global::<EditorModel>();
-    let busy = editor.get_busy_action();
-    if panel.busy() {
-        String::new()
-    } else if !busy.is_empty() {
-        format!("Disabled while {busy} is running.")
-    } else if !editor.get_optimize_available() {
-        "Open a design that solves first.".to_owned()
-    } else {
-        String::new()
-    }
+    own: OwnCounts,
 }
 
 /// The base sensing the weakness rows and the tile come from: the run in flight's, else the open
@@ -232,32 +213,31 @@ fn explore_hint(ui: &MainWindow, panel: &PanelState) -> String {
 fn sense_of(panel: &PanelState) -> Option<Arc<SenseResult>> {
     panel
         .run_base
-        .clone()
-        .or_else(|| panel.sense.as_ref().map(|stored| Arc::clone(&stored.sense)))
+        .as_ref()
+        .or_else(|| panel.sense.as_ref().map(|stored| &stored.base))
+        .map(|base| Arc::clone(&base.sense))
 }
 
 /// The run's part of the view.
-fn run_part(ui: &MainWindow, panel: &PanelState) -> RunPart {
+fn run_part(panel: &PanelState) -> RunPart {
     let running = panel.busy();
-    let on_server = panel.scoring_on_server && !panel.fell_back;
-    let hint = explore_hint(ui, panel);
+    let on_server = panel.server.scoring_on_server && !panel.server.fell_back;
+    let cancelling = running && panel.in_flight.cancelling;
     RunPart {
-        looking: panel.looking,
-        running,
-        stage: panel.progress.stage.map_or(0, stage_code),
+        flags: RunFlags {
+            looking: panel.in_flight.looking,
+            running,
+            cancelling,
+        },
         stage_text: panel
             .progress
             .as_event()
             .map_or_else(String::new, |event| stage_text(&event, on_server)),
         done: i32::try_from(panel.progress.done).unwrap_or(i32::MAX),
         total: i32::try_from(panel.progress.total).unwrap_or(i32::MAX),
-        can_stop: running && panel.cancel.is_some() && !panel.cancelling,
-        cancelling: running && panel.cancelling,
-        can_explore: !running && hint.is_empty(),
-        explore_hint: hint,
-        status: panel.status.clone(),
-        status_tone: panel.status_tone,
-        fallback_text: if panel.fell_back && running {
+        can_stop: running && panel.cancel.is_some() && !panel.in_flight.cancelling,
+        status: panel.status_text(),
+        fallback_text: if panel.server.fell_back && running {
             SERVER_FALLBACK_TEXT.to_owned()
         } else {
             String::new()
@@ -265,124 +245,241 @@ fn run_part(ui: &MainWindow, panel: &PanelState) -> RunPart {
     }
 }
 
-/// The base part: from the shown result, else from a sensing.
-fn base_part(panel: &PanelState, result: Option<&ResultView>, range: u16) -> BasePart {
-    if let Some(view) = result {
-        return BasePart {
-            has_sensing: true,
-            weaknesses: model_of(&view.weaknesses, weakness_row),
-            no_weakness_text: view.no_weakness_text.clone(),
-            has_base: true,
-            tile: base_tile(&view.base_tile),
-        };
-    }
-    let Some(sense) = sense_of(panel) else {
-        return BasePart {
-            has_sensing: false,
-            weaknesses: ModelRc::default(),
-            no_weakness_text: String::new(),
-            has_base: false,
-            tile: PathsBaseTile::default(),
-        };
-    };
+/// The weakness rows of a look, and the line that stands for none.
+pub(super) fn look_rows(sense: &SenseResult) -> (Vec<WeaknessRowView>, String) {
     let rows = weakness_rows(&sense.weaknesses);
-    let shell = base_only_result(&sense, range);
+    let none = if rows.is_empty() {
+        NO_WEAKNESS_TEXT.to_owned()
+    } else {
+        String::new()
+    };
+    (rows, none)
+}
+
+/// Brings the kept rows of the shown level up to date; `false` without a level.
+fn keep_run_rows(panel: &mut PanelState, kind: BaseKind) -> bool {
+    let Some(level) = panel.levels.last() else {
+        return false;
+    };
+    let title = kind.tile_title(&level.from);
+    panel.run_rows = Some(RunRows::of(panel.run_rows.take(), level, &title));
+    true
+}
+
+/// Brings the kept rows of the look `sense` up to date.
+fn keep_sense_rows(panel: &mut PanelState, sense: &Arc<SenseResult>) {
+    panel.sense_rows = Some(SenseRows::of(panel.sense_rows.take(), sense));
+}
+
+/// The base part of a shown result: its tile, and the rows of the stone they are true of.
+fn result_base(panel: &mut PanelState, kind: BaseKind) -> BasePart {
+    // Only the look kept for the open design: beside a shown result, the look of a run in flight
+    // is that of the path the run goes on from.
+    let look = panel
+        .sense
+        .as_ref()
+        .map(|stored| Arc::clone(&stored.base.sense));
+    let has_look = look.is_some();
+    if let (BaseRows::OfLook, Some(sense)) = (kind.rows(has_look), &look) {
+        keep_sense_rows(panel, sense);
+    }
+    let Some(rows) = panel.run_rows.as_ref() else {
+        return BasePart::default();
+    };
+    let mut sensing_note = String::new();
+    let of_level = || rows.view.no_weakness_text.clone();
+    let shown = match (kind.rows(has_look), has_look) {
+        (BaseRows::OfLevel, _) => Some((rows.weaknesses.clone(), of_level())),
+        (BaseRows::OfLevelWithoutLinks, _) => {
+            if let Some(level) = panel.level() {
+                sensing_note = format!("Of the path before: {}.", level.from);
+            }
+            let unlinked = without_links(&rows.view.weaknesses);
+            Some((unlinked.iter().map(weakness_row).collect(), of_level()))
+        }
+        (BaseRows::OfLook, true) => panel
+            .sense_rows
+            .as_ref()
+            .map(|look| (look.weaknesses.clone(), look.no_weakness_text.clone())),
+        (BaseRows::OfLook, false) | (BaseRows::Missing, _) => None,
+    };
+    let has_sensing = shown.is_some();
+    let (weaknesses, no_weakness_text) = shown.unwrap_or_default();
     BasePart {
-        has_sensing: true,
-        no_weakness_text: if rows.is_empty() {
-            NO_WEAKNESS_TEXT.to_owned()
-        } else {
-            String::new()
-        },
-        weaknesses: model_of(&rows, weakness_row),
+        has_sensing,
+        weaknesses,
+        no_weakness_text,
         has_base: true,
-        tile: base_tile(&pleochroma_editor::explore_view::base_tile(&shell)),
+        tile: rows.tile.clone(),
+        sensing_note,
     }
 }
 
-/// The position of the previewed path among the cards, and its title.
-fn previewed_of(
-    panel: &PanelState,
-    result: &ExploreResult,
-    visible: &[usize],
-    view: &ResultView,
-) -> (i32, String) {
-    let Some(id) = panel.previewed else {
-        return (-1, String::new());
+/// The base part: from the shown result, else from a sensing.
+fn base_part(panel: &mut PanelState, kind: BaseKind) -> BasePart {
+    if keep_run_rows(panel, kind) {
+        return result_base(panel, kind);
+    }
+    let Some(sense) = sense_of(panel) else {
+        return BasePart::default();
     };
-    let found = visible
-        .iter()
-        .position(|&index| result.paths.get(index).is_some_and(|path| path.id == id));
-    found.map_or_else(
-        || (-1, String::new()),
-        |card_index| {
-            let title = view
-                .cards
-                .get(visible[card_index])
-                .map_or_default(|card| card.title.clone());
-            (i32::try_from(card_index).unwrap_or(-1), title)
-        },
-    )
+    keep_sense_rows(panel, &sense);
+    panel.sense_rows.as_ref().map_or_else(BasePart::default, |look| BasePart {
+        has_sensing: true,
+        weaknesses: look.weaknesses.clone(),
+        no_weakness_text: look.no_weakness_text.clone(),
+        has_base: true,
+        tile: look.tile.clone(),
+        sensing_note: String::new(),
+    })
+}
+
+/// The place of the previewed path among the shown cards, and whether it is drawn now.
+pub(super) fn previewed_of(
+    current: Option<&(PreviewOwner, PreviewStatus)>,
+    run: &StoredRun,
+    visible: &[usize],
+) -> (i32, bool) {
+    let nothing = || (-1, false);
+    let Some((PreviewOwner::Path { run: key, path }, status)) = current else {
+        return nothing();
+    };
+    if *key != run.id {
+        return nothing();
+    }
+    let found = visible.iter().position(|&index| {
+        run.result
+            .paths
+            .get(index)
+            .is_some_and(|shown| shown.id == *path)
+    });
+    found.map_or_else(nothing, |card_index| {
+        (
+            i32::try_from(card_index).unwrap_or(-1),
+            *status == PreviewStatus::Shown,
+        )
+    })
+}
+
+/// What the base of the shown level is called and whether the level is out of date, beside the
+/// kind of rows it takes.
+fn base_state(panel: &PanelState, open: Option<&HistoryDesignId>) -> (BaseKind, BaseFacts) {
+    let stale = is_stale(&panel.levels, open);
+    // A material edited since the run leaves the design's identity as it was.
+    let other_stone = !stale && panel.stone_changed;
+    let mut kind = BaseKind::of(&panel.levels, open);
+    if other_stone && kind == BaseKind::Open {
+        kind = BaseKind::AtTheRun;
+    }
+    let mut base = BaseFacts::of(kind, stale || other_stone);
+    if other_stone {
+        base.refusal = STALE_STONE_TEXT;
+    }
+    (kind, base)
 }
 
 /// The result's part of the view.
-fn result_part(panel: &PanelState) -> (ResultPart, Option<ResultView>) {
-    let Some(level) = panel.level() else {
-        let empty = ResultPart {
+fn result_part(panel: &mut PanelState, open: Option<&HistoryDesignId>) -> ResultPart {
+    let (kind, base) = base_state(panel, open);
+    keep_run_rows(panel, kind);
+    let (Some(level), Some(rows)) = (panel.levels.last(), panel.run_rows.as_ref()) else {
+        return ResultPart {
             has_result: false,
-            cards: ModelRc::default(),
+            flags: ResultFlags {
+                stopped_early: false,
+                can_refresh_pictures: false,
+            },
+            cards: Vec::new(),
             notice: String::new(),
             tried_line: String::new(),
-            tried_rows: ModelRc::default(),
+            tried_rows: Vec::new(),
             held_back: String::new(),
             held_back_link: String::new(),
-            stopped_early: false,
             summary: String::new(),
             scored_on: String::new(),
             rated_tilt: String::new(),
             dismissed_count: 0,
             breadcrumb: String::new(),
-            selected: -1,
-            previewed: -1,
-            previewed_title: String::new(),
-            can_refresh_pictures: false,
+            base,
         };
-        return (empty, None);
     };
     let result = &level.run.result;
-    let view = result_view(result, level.run.size_label);
+    let view = &rows.view;
     let visible = visible_indices(result, &level.dismissed);
-    let cards: Vec<PathsCard> = visible
-        .iter()
-        .filter_map(|&index| view.cards.get(index))
-        .map(card)
-        .collect();
-    let (previewed, previewed_title) = previewed_of(panel, result, &visible, &view);
-    let part = ResultPart {
+    ResultPart {
         has_result: true,
-        cards: ModelRc::new(VecModel::from(cards)),
+        flags: ResultFlags {
+            stopped_early: view.stopped_early,
+            can_refresh_pictures: panel.can_refresh_pictures,
+        },
+        // A clone keeps the badge and chip models, so an unchanged card stays equal.
+        cards: visible
+            .iter()
+            .filter_map(|&index| rows.cards.get(index).cloned())
+            .collect(),
         notice: view.notice.clone(),
         tried_line: view.tried_line.clone(),
-        tried_rows: model_of(&view.tried_rows, tried_row),
+        tried_rows: rows.tried.clone(),
         held_back: view.held_back.clone(),
         held_back_link: view.held_back_link.clone(),
-        stopped_early: view.stopped_early,
         summary: view.summary.clone(),
         scored_on: view.scored_on.clone(),
         rated_tilt: view.rated_tilt.clone(),
         dismissed_count: i32::try_from(result.paths.len() - visible.len()).unwrap_or(0),
         breadcrumb: breadcrumb_text(&panel.levels),
+        base,
+    }
+}
+
+fn preview_label(shown: bool, title: &str) -> String {
+    if shown {
+        format!("Preview: {title}")
+    } else {
+        String::new()
+    }
+}
+
+/// The selection's part of the view.
+fn selection_part(
+    panel: &mut PanelState,
+    current: Option<&(PreviewOwner, PreviewStatus)>,
+    open: Option<&HistoryDesignId>,
+) -> SelectionPart {
+    let (kind, _) = base_state(panel, open);
+    keep_run_rows(panel, kind);
+    let detail_open = panel.page_shown();
+    let (Some(level), true) = (panel.levels.last(), panel.run_rows.is_some()) else {
+        return SelectionPart {
+            detail_open: false,
+            selected: -1,
+            previewed: -1,
+            preview_shown: false,
+            preview_label: String::new(),
+        };
+    };
+    let visible = visible_indices(&level.run.result, &level.dismissed);
+    let (previewed, preview_shown) = previewed_of(current, &level.run, &visible);
+    let label = usize::try_from(previewed)
+        .ok()
+        .filter(|_| preview_shown)
+        .and_then(|card| visible.get(card))
+        .and_then(|&index| level.run.result.paths.get(index))
+        .map_or_else(String::new, |path| {
+            preview_label(preview_shown, &path_title(&path.chain, path.family))
+        });
+    SelectionPart {
+        detail_open,
         selected: level.selected,
         previewed,
-        previewed_title,
-        can_refresh_pictures: panel.can_refresh_pictures,
-    };
-    (part, Some(view))
+        preview_shown,
+        preview_label: label,
+    }
 }
 
 /// The computed lines of the form.
-fn form_part(panel: &PanelState, form: Option<&RunForm>) -> FormPart {
+fn form_part(panel: &PanelState, size: i32, form: Option<&RunForm>) -> FormPart {
     FormPart {
+        own: own_counts(size),
         estimate_text: form.map_or_else(String::new, |form| {
             estimate_text(
                 &form.priced_budget(),
@@ -393,74 +490,64 @@ fn form_part(panel: &PanelState, form: Option<&RunForm>) -> FormPart {
         hidden_in_use: form.is_some_and(RunForm::hidden_in_use),
         changes_summary: form.map_or_else(String::new, RunForm::changes_summary),
         run_summary: form.map_or_else(String::new, RunForm::run_summary),
-        run_card_summary: form.map_or_else(String::new, run_card_summary),
+        run_card_summary: form.map_or_else(String::new, RunForm::run_card_summary),
     }
-}
-
-/// Makes the whole view from the panel's state and the main window's form.
-#[must_use]
-pub(super) fn build(ui: &MainWindow) -> ViewData {
-    let values = read_form(&ui.global::<PathsModel>());
-    let form = form_from_values(&values).ok();
-    with_panel(|panel| {
-        let (result, view) = result_part(panel);
-        let range = form.as_ref().map_or(30, |form| form.tilt_rating.degrees());
-        ViewData {
-            run: run_part(ui, panel),
-            base: base_part(panel, view.as_ref(), range),
-            result,
-            form: form_part(panel, form.as_ref()),
-        }
-    })
 }
 
 /// Writes the run's part.
 fn apply_run(model: &PathsModel<'_>, run: &RunPart) {
-    model.set_looking(run.looking);
-    model.set_running(run.running);
-    model.set_stage(run.stage);
+    model.set_looking(run.flags.looking);
+    model.set_running(run.flags.running);
     model.set_stage_text(run.stage_text.as_str().into());
     model.set_done(run.done);
     model.set_total(run.total);
     model.set_can_stop(run.can_stop);
-    model.set_cancelling(run.cancelling);
-    model.set_can_explore(run.can_explore);
-    model.set_explore_hint(run.explore_hint.as_str().into());
+    model.set_cancelling(run.flags.cancelling);
     model.set_status(run.status.as_str().into());
-    model.set_status_tone(run.status_tone);
     model.set_fallback_text(run.fallback_text.as_str().into());
 }
 
 /// Writes the base part.
 fn apply_base(model: &PathsModel<'_>, base: &BasePart) {
     model.set_has_sensing(base.has_sensing);
-    model.set_weaknesses(base.weaknesses.clone());
+    push_rows(&model.get_weaknesses(), base.weaknesses.clone(), |new| {
+        model.set_weaknesses(new);
+    });
     model.set_no_weakness_text(base.no_weakness_text.as_str().into());
     model.set_has_base(base.has_base);
     model.set_base_tile(base.tile.clone());
+    model.set_sensing_note(base.sensing_note.as_str().into());
 }
 
 /// Writes the result's part.
 fn apply_result(model: &PathsModel<'_>, result: &ResultPart) {
     model.set_has_result(result.has_result);
-    model.set_cards(result.cards.clone());
+    sync_rows(
+        &model.get_cards(),
+        result.cards.clone(),
+        |row| row.id,
+        |new| model.set_cards(new),
+    );
     model.set_notice(result.notice.as_str().into());
     model.set_tried_line(result.tried_line.as_str().into());
-    model.set_tried_rows(result.tried_rows.clone());
+    push_rows(&model.get_tried_rows(), result.tried_rows.clone(), |new| {
+        model.set_tried_rows(new);
+    });
     model.set_held_back(result.held_back.as_str().into());
-    if !result.held_back_link.is_empty() {
-        model.set_held_back_link(result.held_back_link.as_str().into());
-    }
-    model.set_stopped_early(result.stopped_early);
+    model.set_held_back_link(result.held_back_link.as_str().into());
+    model.set_stopped_early(result.flags.stopped_early);
     model.set_summary(result.summary.as_str().into());
     model.set_scored_on(result.scored_on.as_str().into());
     model.set_rated_tilt(result.rated_tilt.as_str().into());
     model.set_dismissed_count(result.dismissed_count);
     model.set_breadcrumb(result.breadcrumb.as_str().into());
-    model.set_selected(result.selected);
-    model.set_previewed(result.previewed);
-    model.set_previewed_title(result.previewed_title.as_str().into());
-    model.set_can_refresh_pictures(result.can_refresh_pictures);
+    model.set_can_refresh_pictures(result.flags.can_refresh_pictures);
+    model.set_stale(result.base.stale);
+    model.set_refusal(result.base.refusal.into());
+    model.set_base_column(result.base.column.into());
+    model.set_base_name(result.base.name.into());
+    model.set_map_base_label(result.base.map_label.into());
+    model.set_hover_label(result.base.hover_label.as_str().into());
 }
 
 /// Writes the form's computed lines.
@@ -470,20 +557,87 @@ fn apply_form(model: &PathsModel<'_>, form: &FormPart) {
     model.set_changes_summary(form.changes_summary.as_str().into());
     model.set_run_summary(form.run_summary.as_str().into());
     model.set_run_card_summary(form.run_card_summary.as_str().into());
+    model.set_own_seeds(form.own.seeds.as_str().into());
+    model.set_own_refine(form.own.refine.as_str().into());
+    model.set_own_steps(form.own.steps.as_str().into());
 }
 
-/// Writes the whole view to one instance.
-fn apply(model: &PathsModel<'_>, data: &ViewData) {
-    apply_run(model, &data.run);
-    apply_base(model, &data.base);
-    apply_result(model, &data.result);
-    apply_form(model, &data.form);
+/// Writes what is open on the gallery and its page.
+fn apply_page(model: &PathsModel<'_>, page: PageState) {
+    model.set_map_layer(page.map_layer);
+    model.set_detail_steps_open(page.is_open(PathsSection::Steps));
+    model.set_detail_figures_open(page.is_open(PathsSection::Figures));
+    model.set_detail_regions_open(page.is_open(PathsSection::Regions));
+    model.set_detail_maps_open(page.is_open(PathsSection::Maps));
+    model.set_detail_sheet_open(page.is_open(PathsSection::Sheet));
+    model.set_tried_open(page.is_open(PathsSection::Tried));
+}
+
+/// Writes the selection, the preview and what is open on the page.
+fn apply_selection(model: &PathsModel<'_>, selection: &SelectionPart, page: PageState) {
+    model.set_selected(selection.selected);
+    model.set_previewed(selection.previewed);
+    model.set_preview_shown(selection.preview_shown);
+    model.set_preview_label(selection.preview_label.as_str().into());
+    model.set_detail_open(selection.detail_open);
+    apply_page(model, page);
+}
+
+/// The open design's identity, read before the panel is borrowed.
+fn open_design_id() -> Option<HistoryDesignId> {
+    deps().map(|deps| deps.watch.now())
+}
+
+/// Shows the run line, its buttons and the status.
+pub(super) fn push_run(ui: &MainWindow) {
+    let run = with_panel(|panel| run_part(panel));
+    each_model(ui, |model| apply_run(model, &run));
+}
+
+/// Shows the computed lines of the form.
+pub(super) fn push_form(ui: &MainWindow) {
+    let values = read_form(&ui.global::<PathsModel>());
+    let form = form_from_values(&values).ok();
+    let part = with_panel(|panel| form_part(panel, values.size, form.as_ref()));
+    each_model(ui, |model| apply_form(model, &part));
+}
+
+/// Shows what the app sees of the base design.
+pub(super) fn push_base(ui: &MainWindow) {
+    let open = open_design_id();
+    let base = with_panel(|panel| {
+        let (kind, _) = base_state(panel, open.as_ref());
+        base_part(panel, kind)
+    });
+    each_model(ui, |model| apply_base(model, &base));
+}
+
+/// Shows the cards and the lines of the result.
+pub(super) fn push_result(ui: &MainWindow) {
+    let open = open_design_id();
+    let result = with_panel(|panel| result_part(panel, open.as_ref()));
+    each_model(ui, |model| apply_result(model, &result));
+}
+
+/// Shows the selected and the previewed path and what is open on the page.
+pub(super) fn push_selection(ui: &MainWindow) {
+    // Read before the panel is borrowed.
+    let current = stone_preview::current(ui);
+    let open = open_design_id();
+    let (selection, page) = with_panel(|panel| {
+        let selection = selection_part(panel, current.as_ref(), open.as_ref());
+        (selection, panel.page)
+    });
+    each_model(ui, |model| apply_selection(model, &selection, page));
 }
 
 /// Shows the panel's state in both instances of `PathsModel`, and the pictures with it.
 pub(super) fn push_all(ui: &MainWindow) {
-    let data = build(ui);
-    each_model(ui, |model| apply(model, &data));
+    push_run(ui);
+    push_base(ui);
+    push_result(ui);
+    push_form(ui);
+    push_selection(ui);
     push_pictures(ui);
     let advanced = ui.global::<crate::GuideModel>().invoke_shows_advanced();
     if let Some(window) = window() {
@@ -510,7 +664,9 @@ pub(super) fn push_pictures(ui: &MainWindow) {
     let (base, cards) = pictures::models(&order);
     each_model(ui, |model| {
         model.set_base_pictures(base.clone());
-        model.set_card_pictures(ModelRc::new(VecModel::from(cards.clone())));
+        push_rows(&model.get_card_pictures(), cards.clone(), |new| {
+            model.set_card_pictures(new);
+        });
     });
 }
 
@@ -523,17 +679,19 @@ pub(super) struct DetailData {
     /// "›" works.
     pub has_next: bool,
     /// The Figures section.
-    pub groups: ModelRc<PathsFigureGroup>,
+    pub groups: Vec<FigureGroupView>,
     /// The By region bars.
-    pub regions: ModelRc<PathsRegionBar>,
+    pub regions: Vec<PathsRegionBar>,
     /// The sheet rows.
-    pub sheet: ModelRc<PathsSheetRow>,
+    pub sheet: Vec<PathsSheetRow>,
     /// The Steps section: one row per step of the path.
-    pub steps: ModelRc<PathsStepRow>,
+    pub steps: Vec<StepRowView>,
     /// The four maps: base static, path static, base reflection, path reflection.
     pub maps: [Image; 4],
     /// The pair's right-hand caption.
     pub path_label: String,
+    /// What could not be measured, empty when everything came.
+    pub note: String,
 }
 
 /// Writes the detail page to both instances.
@@ -542,14 +700,29 @@ pub(super) fn push_detail(ui: &MainWindow, data: &DetailData) {
         model.set_detail_counter(data.counter.as_str().into());
         model.set_detail_has_previous(data.has_previous);
         model.set_detail_has_next(data.has_next);
-        model.set_detail_groups(data.groups.clone());
-        model.set_detail_regions(data.regions.clone());
-        model.set_detail_sheet(data.sheet.clone());
-        model.set_detail_steps(data.steps.clone());
+        // Built per instance, so that each window keeps models of its own.
+        let shown = model.get_detail_groups();
+        let mut groups: Vec<PathsFigureGroup> = data.groups.iter().map(figure_group).collect();
+        keep_inner(&shown, &mut groups, |group| &mut group.rows);
+        push_rows(&shown, groups, |new| model.set_detail_groups(new));
+        push_rows(&model.get_detail_regions(), data.regions.clone(), |new| {
+            model.set_detail_regions(new);
+        });
+        push_rows(&model.get_detail_sheet(), data.sheet.clone(), |new| {
+            model.set_detail_sheet(new);
+        });
+        let shown = model.get_detail_steps();
+        let mut steps: Vec<PathsStepRow> = data.steps.iter().map(step_row).collect();
+        keep_inner(&shown, &mut steps, |step| &mut step.chips);
+        push_rows(&shown, steps, |new| model.set_detail_steps(new));
         model.set_map_base_static(data.maps[0].clone());
         model.set_map_path_static(data.maps[1].clone());
         model.set_map_base_reflection(data.maps[2].clone());
         model.set_map_path_reflection(data.maps[3].clone());
         model.set_map_path_label(data.path_label.as_str().into());
+        model.set_detail_note(data.note.as_str().into());
     });
 }
+
+#[cfg(test)]
+mod tests;

@@ -120,12 +120,8 @@ fn delta_e_map(a: &DisplayImage, b: &DisplayImage) -> Vec<f32> {
 }
 
 /// `value` in single precision.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a Delta E is a small number; the maps are stored in f32"
-)]
-const fn narrow(value: f64) -> f32 {
-    value as f32
+fn narrow(value: f64) -> f32 {
+    pleochroma::cast::f64_to_f32(value)
 }
 
 /// `part` of `whole` in percent; 0 for an empty image.

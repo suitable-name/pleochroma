@@ -7,7 +7,11 @@
 //! client certificate the peer authenticated with (`crate::pki::role`). Every mismatch
 //! is refused with `error_codes::ROLE_REFUSED` and a message naming the mix-up.
 
-use crate::pki::role::role_name;
+use crate::{
+    blocks::{clock::Clock, deadline_stream::TimeoutWrite},
+    pki::role::role_name,
+    serve::ReplyWrites,
+};
 use pleochroma_net::{
     handshake::{self, HelloReadError},
     messages::{ErrorMsg, Hello, NetError, PeerRole, error_codes},
@@ -24,7 +28,7 @@ pub enum HelloCheck {
     /// `WELCOME`.
     Accepted(Hello),
     /// Refuse the pairing: send this `ErrorMsg` in place of `WELCOME` (see
-    /// [`send_refusal`]) and end the connection.
+    /// [`send_refusal_to`]) and end the connection.
     Refused(ErrorMsg),
 }
 
@@ -40,18 +44,35 @@ pub enum HelloCheck {
 /// # Errors
 ///
 /// [`NetError`] if the frame cannot be read, or a same-version `HELLO` does not decode.
+#[cfg(any(test, feature = "worker"))]
 pub fn read_and_check_hello<S: Read>(
     stream: &mut S,
     port: PeerRole,
     cert_role: Option<PeerRole>,
 ) -> Result<HelloCheck, NetError> {
-    read_hello_then(stream, |hello| check_role(hello, port, cert_role))
+    read_and_check_hello_within(stream, port, cert_role, super::HANDSHAKE_TIMEOUT)
+}
+
+/// [`read_and_check_hello`] with the total deadline of the read as a parameter: the viewer
+/// listener passes its connection timeouts' `handshake`.
+///
+/// # Errors
+///
+/// See [`read_and_check_hello`]; a peer that is too slow ends as an I/O timeout.
+pub fn read_and_check_hello_within<S: Read>(
+    stream: &mut S,
+    port: PeerRole,
+    cert_role: Option<PeerRole>,
+    budget: std::time::Duration,
+) -> Result<HelloCheck, NetError> {
+    read_hello_then(stream, budget, |hello| check_role(hello, port, cert_role))
 }
 
 /// [`read_and_check_hello`] for the VIEWER port when remote administration may be on: a Monitor or
 /// Admin `HELLO` is judged by [`check_role_with_admin`] with `policy`.
 ///
-/// Everything else is judged exactly as [`read_and_check_hello`] does.
+/// Everything else is judged exactly as [`read_and_check_hello`] does. The `HELLO` is read under
+/// the total deadline `budget`.
 ///
 /// # Errors
 ///
@@ -60,23 +81,25 @@ pub fn read_and_check_hello_admin<S: Read>(
     stream: &mut S,
     cert_role: Option<PeerRole>,
     policy: AdminPolicy,
+    budget: std::time::Duration,
 ) -> Result<HelloCheck, NetError> {
-    read_hello_then(stream, |hello| {
+    read_hello_then(stream, budget, |hello| {
         check_role_with_admin(hello, PeerRole::Viewer, cert_role, policy)
     })
 }
 
-/// Reads the peer's `HELLO` under the total deadline and hands it to `decide`; a version
-/// mismatch is answered with a refusal before `decide` is asked.
+/// Reads the peer's `HELLO` under the total deadline `budget` and hands it to `decide`; a
+/// version mismatch is answered with a refusal before `decide` is asked.
 fn read_hello_then<S: Read>(
     stream: &mut S,
+    budget: std::time::Duration,
     decide: impl FnOnce(Hello) -> HelloCheck,
 ) -> Result<HelloCheck, NetError> {
     // A total deadline for the whole read, on top of the per-read idle timeout: a peer that
     // trickles one byte at a time inside that window must still be cut off (see
     // `DeadlineIo`). It needs only `S: Read`, so a `TcpStream`, a TLS stream or a test
     // cursor all work.
-    let deadline = std::time::Instant::now() + crate::serve::HANDSHAKE_TIMEOUT;
+    let deadline = std::time::Instant::now() + budget;
     let mut guarded = crate::serve::socket::DeadlineIo::new(stream, deadline);
     let hello = match handshake::read_hello(&mut guarded) {
         Ok(hello) => hello,
@@ -152,14 +175,20 @@ pub fn check_role_with_admin(
         ));
     }
     if !policy.listed {
-        return refuse(format!(
-            "refusing to pair: this {} certificate is not on the coordinator's list of trusted \
-             {}s (it may have been removed)",
-            role_name(hello.role),
-            role_name(hello.role)
-        ));
+        return refuse(not_listed_message(hello.role));
     }
     HelloCheck::Accepted(hello)
+}
+
+/// The refusal text for a monitor or administrator certificate that is on no list of the
+/// coordinator (it may have been removed).
+fn not_listed_message(role: PeerRole) -> String {
+    format!(
+        "refusing to pair: this {} certificate is not on the coordinator's list of trusted {}s \
+         (it may have been removed)",
+        role_name(role),
+        role_name(role)
+    )
 }
 
 /// "a viewer certificate", "an admin certificate", ... or "no certificate", for refusals.
@@ -207,18 +236,7 @@ pub fn check_role(hello: Hello, port: PeerRole, cert_role: Option<PeerRole>) -> 
     if let Some(cert) = cert_role
         && cert != port
     {
-        return refuse(format!(
-            "refusing to pair: a {} certificate cannot be used on this {} port -- {}",
-            role_name(cert),
-            role_name(port),
-            match port {
-                PeerRole::Viewer => "viewers need a viewer certificate (`cert issue-client`)",
-                PeerRole::Worker =>
-                    "joining workers need a worker certificate (`cert issue-client --role worker` or \
-                     `cert issue-token --role worker`)",
-                PeerRole::Monitor | PeerRole::Admin => "remote administration is not available",
-            }
-        ));
+        return refuse(wrong_certificate_message(cert, port));
     }
     match (port, hello.role) {
         (PeerRole::Viewer, PeerRole::Viewer) | (PeerRole::Worker, PeerRole::Worker) => {
@@ -241,13 +259,156 @@ pub fn check_role(hello: Hello, port: PeerRole, cert_role: Option<PeerRole>) -> 
     }
 }
 
-/// Logs and writes `refusal` in place of `WELCOME`.
+/// The refusal text for a `cert` certificate presented on the `port` port.
+fn wrong_certificate_message(cert: PeerRole, port: PeerRole) -> String {
+    format!(
+        "refusing to pair: a {} certificate cannot be used on this {} port -- {}",
+        role_name(cert),
+        role_name(port),
+        match port {
+            PeerRole::Viewer => "viewers need a viewer certificate (`cert issue-client`)",
+            PeerRole::Worker =>
+                "joining workers need a worker certificate (`cert issue-client --role worker` or \
+                 `cert issue-token --role worker`)",
+            PeerRole::Monitor | PeerRole::Admin => "remote administration is not available",
+        }
+    )
+}
+
+/// The refusal for a connection whose client certificate has a role the `port` port does not
+/// serve, sent before the `HELLO` is read and before the connection takes a slot: the same
+/// `ROLE_REFUSED` and text the `HELLO` gate gives ([`check_role`]).
+#[must_use]
+pub fn certificate_role_refusal(cert: PeerRole, port: PeerRole) -> ErrorMsg {
+    ErrorMsg {
+        code: error_codes::ROLE_REFUSED,
+        message: wrong_certificate_message(cert, port),
+        request_id: None,
+    }
+}
+
+/// How long a refused connection is read from after its refusal was sent, so closing the socket
+/// does not reset the connection over the `HELLO` the peer has already sent and take the
+/// refusal with it.
+const REFUSAL_DRAIN: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Refuses a connection whose client certificate is of the other port's role, before its
+/// `HELLO` is read and before it takes a real connection slot: [`certificate_role_refusal`],
+/// then a short read so the close does not reset the peer's `HELLO` over the refusal.
+pub fn refuse_wrong_certificate_role(
+    stream: &mut super::tls::TlsStream,
+    replies: &ReplyWrites,
+    peer: Option<std::net::SocketAddr>,
+    certificate_role: PeerRole,
+    port_role: PeerRole,
+) {
+    refuse_before_hello(
+        stream,
+        replies,
+        peer,
+        &certificate_role_refusal(certificate_role, port_role),
+    );
+}
+
+/// The refusal of a monitor or administrator certificate the viewer port does not admit: remote
+/// administration is off, or the certificate is on no list of its role.
+#[must_use]
+pub fn unadmitted_administrator_refusal(role: PeerRole, remote_admin: bool) -> ErrorMsg {
+    ErrorMsg {
+        code: error_codes::ROLE_REFUSED,
+        message: if remote_admin {
+            not_listed_message(role)
+        } else {
+            REMOTE_ADMIN_REFUSAL.to_string()
+        },
+        request_id: None,
+    }
+}
+
+/// Refuses a monitor or administrator certificate the viewer port does not admit, before its
+/// `HELLO` is read and before it takes a connection slot ([`unadmitted_administrator_refusal`]).
+pub fn refuse_unadmitted_administrator(
+    stream: &mut super::tls::TlsStream,
+    replies: &ReplyWrites,
+    peer: Option<std::net::SocketAddr>,
+    role: PeerRole,
+    remote_admin: bool,
+) {
+    refuse_before_hello(
+        stream,
+        replies,
+        peer,
+        &unadmitted_administrator_refusal(role, remote_admin),
+    );
+}
+
+/// Sends `refusal`, closes the TLS session and reads a little, so the close does not reset the
+/// peer's `HELLO` over the refusal.
+fn refuse_before_hello(
+    stream: &mut super::tls::TlsStream,
+    replies: &ReplyWrites,
+    peer: Option<std::net::SocketAddr>,
+    refusal: &ErrorMsg,
+) {
+    let deadline = stream.sock.deadline();
+    send_refusal_to(stream, replies, peer, refusal);
+    if let Some(deadline) = deadline {
+        stream.sock.set_deadline(deadline);
+    }
+    stream.conn.send_close_notify();
+    let _ = stream.flush();
+    // Taking over the timeouts also ends the pre-HELLO deadline of the socket.
+    let _ = stream.sock.set_read_timeout(Some(REFUSAL_DRAIN));
+    let mut sink = [0_u8; 1024];
+    let _ = stream.read(&mut sink);
+}
+
+/// Refuses an authenticated connection whose certificate already holds as many connections as
+/// one certificate may (`held` of `cap`): the capacity code with its own plain text, so the
+/// peer learns that its own certificate is at the limit, not that the whole server is full.
+pub fn refuse_for_certificate_cap<S: Write + TimeoutWrite, C: Clock>(
+    stream: &mut S,
+    replies: &ReplyWrites<C>,
+    peer: Option<std::net::SocketAddr>,
+    held: usize,
+    cap: usize,
+) {
+    tracing::info!(
+        "connection {peer:?}: refusing -- this certificate already holds {held} of {cap} connections"
+    );
+    let _ = replies.message(
+        stream,
+        "connection refusal",
+        &ErrorMsg {
+            code: error_codes::CONNECTION_LIMIT_REACHED,
+            message: format!(
+                "this certificate already holds {cap} concurrent connection(s), the most one \
+                 certificate may hold; close one and try again"
+            ),
+            request_id: None,
+        },
+    );
+}
+
+/// Logs and writes `refusal` in place of `WELCOME`, naming `peer` in the log line.
+///
+/// The log line goes through the rate-limited log ([`super::refusal_log`]): one `warn` per
+/// minute and `debug` for the rest, so a peer that repeats a refused `HELLO` cannot fill the log.
 ///
 /// Best-effort, like `super::connection::refuse_for_capacity`: the peer may already have hung up,
-/// and the warning logged here is the meaningful outcome either way.
-pub fn send_refusal<S: Write>(stream: &mut S, refusal: &ErrorMsg) {
-    tracing::warn!("{} (code {})", refusal.message, refusal.code);
-    let _ = pleochroma_net::messages::write_message(stream, refusal);
+/// and the line logged here is the meaningful outcome either way.
+pub fn send_refusal_to<S: Write + TimeoutWrite, C: Clock>(
+    stream: &mut S,
+    replies: &ReplyWrites<C>,
+    peer: Option<std::net::SocketAddr>,
+    refusal: &ErrorMsg,
+) {
+    super::pre_auth_refusals().note(
+        peer,
+        "refusing",
+        &format!("{} (code {})", refusal.message, refusal.code),
+    );
+    let _ = replies.message(stream, "HELLO refusal", refusal);
 }
 
 #[cfg(test)]
@@ -300,6 +461,29 @@ mod tests {
             "{}",
             refusal.message
         );
+    }
+
+    /// The early refusal (before the `HELLO`, before a slot) says exactly what the
+    /// `HELLO` gate says for the same certificate and port.
+    #[test]
+    fn the_early_role_refusal_matches_the_hello_gate_for_every_wrong_certificate() {
+        for (cert, port, hello) in [
+            (
+                PeerRole::Worker,
+                PeerRole::Viewer,
+                Hello::viewer(PROTOCOL_VERSION, [1; 8], [2; 8]),
+            ),
+            (PeerRole::Viewer, PeerRole::Worker, worker_hello()),
+        ] {
+            let early = certificate_role_refusal(cert, port);
+            let HelloCheck::Refused(gate) = check_role(hello, port, Some(cert)) else {
+                panic!("the gate must refuse a {cert:?} certificate on the {port:?} port");
+            };
+            assert_eq!(early.code, error_codes::ROLE_REFUSED);
+            assert_eq!(early.code, gate.code);
+            assert_eq!(early.message, gate.message);
+            assert_eq!(early.request_id, None);
+        }
     }
 
     #[test]
@@ -511,9 +695,13 @@ mod tests {
                 )),
                 Some(error_codes::ROLE_REFUSED)
             );
-            let accepted =
-                read_and_check_hello_admin(&mut framed(&admin_hello(role)), Some(role), on)
-                    .unwrap();
+            let accepted = read_and_check_hello_admin(
+                &mut framed(&admin_hello(role)),
+                Some(role),
+                on,
+                super::super::HANDSHAKE_TIMEOUT,
+            )
+            .unwrap();
             assert!(
                 matches!(&accepted, HelloCheck::Accepted(hello) if hello.role == role),
                 "{role:?}"
@@ -525,6 +713,7 @@ mod tests {
                     enabled: false,
                     listed: true,
                 },
+                super::super::HANDSHAKE_TIMEOUT,
             )
             .unwrap();
             assert_eq!(refused_code(&refused), Some(error_codes::ROLE_REFUSED));

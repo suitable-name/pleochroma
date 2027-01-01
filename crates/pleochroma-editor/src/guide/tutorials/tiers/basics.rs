@@ -1,11 +1,6 @@
 //! Add a tier, edit a tier, the index shorthands, the facet chips, quick add, and the inline
 //! angle cell with its nudging.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "a tutorial is its step text; splitting it would only scatter the wording"
-)]
-
 use super::{FORM, FORM_ADVANCED, MAIN, STAR, TABLE, check, detached_is, tier_called};
 use crate::guide::{Goal, Guide, GuideCategory, GuideStep, MeetKind, StartingState};
 
@@ -25,6 +20,10 @@ pub fn guides() -> Vec<Guide> {
 const EDITED_NAME: &str = "P1";
 
 fn add_a_tier() -> Guide {
+    add_a_tier_late(add_a_tier_early())
+}
+
+fn add_a_tier_early() -> Guide {
     Guide::new(
         "tiers-add-a-tier",
         "Add a Tier",
@@ -38,7 +37,7 @@ fn add_a_tier() -> Guide {
             "A tier is one ring of facets that share an angle and a depth. The Indices say where around the stone each facet sits.",
         )
         .actions([
-            "Look at the Tier tab in the inspector: Angle, Meets, Name and Indices.",
+            "Look at the Tier tab in the inspector: [[Angle]], [[Meets]], [[Name]] and [[Indices]].",
             "On a 96-tooth gear with 8-fold symmetry a ring has a facet every 12 teeth: 0, 12, 24 and so on up to 84.",
         ])
         .why("Angles are measured from the girdle plane: a crown facet sits above it, a pavilion facet below it, and exactly 90 is the girdle. The tier table shows every angle as a plain positive number; the letter of its code (P, C or G) says which side the tier is on.")
@@ -51,13 +50,13 @@ fn add_a_tier() -> Guide {
             "The girdle gives the crown and the pavilion something to meet, so it goes in first.",
         )
         .actions([
-            "Click + Add Tier.",
-            "Click Girdle Facet Preset (90\u{b0}, Scale = 1).",
+            "Click [[+ Add Tier]].",
+            "Click [[Girdle Facet Preset]] (90\u{b0}, Scale = 1).",
             "Name: G1",
             "Indices: 0, 12, 24, 36, 48, 60, 72, 84",
-            "Click Add This Tier.",
+            "Click [[Add This Tier]].",
         ])
-        .check("a G1 row in the tier list: its code, G1, stands before the angle.")
+        .check("a G1 row in the tier table: its code, G1, stands before the angle.")
         .why("The preset sets Angle to 90 and Meets to Exact Scale Value 1, the one pair that makes a real girdle. A 0 degree tier would be a second table.")
         .goal(
             Goal::tier("G1", 90.0)
@@ -74,15 +73,15 @@ fn add_a_tier() -> Guide {
             "A pavilion tier goes below the girdle. You type its angle as a plain number; the P in its name puts it on the pavilion side.",
         )
         .actions([
-            "Click + Add Tier.",
+            "Click [[+ Add Tier]].",
             "Angle (deg): 41",
             "Meets: Named Facet(s) (Facets segment), Facet Names: G1",
             "Name: P1",
             "Indices: 0, 12, 24, 36, 48, 60, 72, 84",
-            "Click Add This Tier.",
+            "Click [[Add This Tier]].",
         ])
         .check("a P1 row with the code P1, and meets G1 in the detail line under its indices.")
-        .why("Named Facet(s) closes the pavilion against the girdle: the solver finds its depth for you. To solve, though, the pavilion and the crown still need one tier each with an exact scale value, as the girdle has.")
+        .why("Named Facet(s) closes the pavilion against the girdle: the solver finds its depth for you. To solve, though, the pavilion and the crown each still need an anchor: a tier set to Center Point, or given a depth or a girdle thickness.")
         .goal(
             Goal::tier("P1", -41.0)
                 .with_indices(&MAIN)
@@ -92,18 +91,22 @@ fn add_a_tier() -> Guide {
         .highlight("inspector_tier")
         .allow(FORM),
     )
+}
+
+fn add_a_tier_late(guide: Guide) -> Guide {
+    guide
     .step(
         GuideStep::new(
             "Add a crown tier",
             "A crown tier goes above the girdle. You type its angle as a plain number, and its name starts with C.",
         )
         .actions([
-            "Click + Add Tier.",
+            "Click [[+ Add Tier]].",
             "Angle (deg): 34.5",
             "Meets: Named Facet(s) (Facets segment), Facet Names: G1",
             "Name: C1",
             "Indices: 0, 12, 24, 36, 48, 60, 72, 84",
-            "Click Add This Tier.",
+            "Click [[Add This Tier]].",
         ])
         .check("a C1 row with the code C1.")
         .why("Leave Name blank and the tier is named from its angle (C1, P1, G1), but a name you chose yourself is easier to find in a Meets list.")
@@ -124,8 +127,8 @@ fn add_a_tier() -> Guide {
         .actions([
             "Add This Tier writes a new row; when you pick an existing row, a change applies as you press Enter or leave the field.",
             "Press Ctrl+Z to undo a tier you did not mean to add.",
-            "The design does not solve yet, so a red Does not solve banner and a Failed pill are expected: the pavilion and the crown each still need a tier with an exact scale value to anchor them.",
-            "Continue with Edit a tier, Index Shorthands and Quick Add.",
+            "The design does not solve yet, so a red Does not solve banner and a Failed pill are expected: the pavilion and the crown still need an anchor each, a tier set to Center Point or given a depth or a girdle thickness.",
+            "Continue with Edit a Tier, Index Shorthands and Quick Add.",
         ])
         .why("Every control is unlocked again. Reopen this lesson any time from the tutorial browser."),
     )
@@ -145,11 +148,11 @@ fn edit_a_tier() -> Guide {
             "Picking a row loads its tier into the Tier tab. A change applies to that same row when you press Enter or leave the field; there is no Save button.",
         )
         .actions([
-            "Click the Pavilion Main row in the tier list.",
+            "Click the Pavilion Main row in the tier table.",
             "In the Tier tab, change Angle (deg) to 41 and press Enter.",
         ])
         .check("the Pavilion Main row shows 41.00 as its angle.")
-        .why("The top of the form shows the tier's name and a line such as Pavilion, tier 1 of 4, so you know which row the change goes to. It never adds a new row.")
+        .why("The top of the form shows the tier's name and a line such as Pavilion \u{b7} tier 1 of 4 \u{b7} 8 facets, so you know which row the change goes to. It never adds a new row.")
         .goal(Goal::tier("Pavilion Main", -41.0), "Pavilion Main at 41.0")
         .highlight("inspector_tier")
         .allow(FORM),
@@ -191,7 +194,7 @@ fn edit_a_tier() -> Guide {
             "Take it back with Undo",
             "Every edit can be undone, so trying a change costs nothing.",
         )
-        .actions(["Press Ctrl+Z, or click Undo on the command bar."])
+        .actions(["Press Ctrl+Z, or click [[Undo]] on the command bar."])
         .check("the detail line under P1's indices shows its pinned scale value again, and the status strip no longer says the pavilion has no anchor.")
         .why("Redo (Ctrl+Y) puts the change back. Undo and Redo walk through every edit in order.")
         .goal(
@@ -207,7 +210,7 @@ fn edit_a_tier() -> Guide {
             "Editing a field changes the row you picked. + Add Tier starts a new row, which only appears when you click Add This Tier.",
         )
         .actions([
-            "Click + Add Tier to start a new tier; the form then offers Add This Tier.",
+            "Click [[+ Add Tier]] to start a new tier; the form then offers [[Add This Tier]].",
             "If you pick another row while the form holds a change, the change is applied first. The form asks only when the design cannot take the value, or when a new tier has not been added yet.",
         ])
         .why("Every control is unlocked again."),
@@ -215,6 +218,10 @@ fn edit_a_tier() -> Guide {
 }
 
 fn index_shorthands() -> Guide {
+    index_shorthands_late(index_shorthands_early())
+}
+
+fn index_shorthands_early() -> Guide {
     Guide::new(
         "tiers-index-shorthands",
         "Index Shorthands",
@@ -241,11 +248,11 @@ fn index_shorthands() -> Guide {
             "A range counts up from the start in steps and stops before the end, like a loop.",
         )
         .actions([
-            "Click + Add Tier.",
-            "Click Girdle Facet Preset (90\u{b0}, Scale = 1).",
+            "Click [[+ Add Tier]].",
+            "Click [[Girdle Facet Preset]] (90\u{b0}, Scale = 1).",
             "Name: G1",
             "Indices: 0:12:96",
-            "Click Add This Tier.",
+            "Click [[Add This Tier]].",
         ])
         .check("the G1 row lists the indices 0, 12, 24, 36, 48, 60, 72, 84.")
         .why("0:12:96 is 0, 12, 24 and so on up to 84; 96 itself is left out.")
@@ -262,15 +269,15 @@ fn index_shorthands() -> Guide {
             "A position and a fold count, like 12 x8, spread that many facets evenly around the gear.",
         )
         .actions([
-            "Click + Add Tier.",
+            "Click [[+ Add Tier]].",
             "Angle (deg): 41",
             "Meets: Named Facet(s) (Facets segment), Facet Names: G1",
             "Name: P1",
             "Indices: 12 x8",
-            "Click Add This Tier.",
+            "Click [[Add This Tier]].",
         ])
         .check("P1 lists the same eight positions as G1.")
-        .why("12 x8 starts at 12 and repeats 8 times, 96 / 8 = 12 teeth apart: 12, 24 and so on up to 84, then 96, which is 0. The design now shows a red Does not solve banner, because the pavilion has no tier with an exact scale value yet. That is expected here: this lesson is about typing indices.")
+        .why("12 x8 starts at 12 and repeats 8 times, 96 / 8 = 12 teeth apart: 12, 24 and so on up to 84, then 96, which is 0. The design now shows a red Does not solve banner, because the pavilion has no anchor yet: one of its tiers needs to be set to Center Point, or given a depth or a girdle thickness. That is expected here: this lesson is about typing indices.")
         .goal(
             Goal::tier("P1", -41.0)
                 .with_indices(&MAIN)
@@ -280,18 +287,22 @@ fn index_shorthands() -> Guide {
         .highlight("inspector_tier")
         .allow(FORM),
     )
+}
+
+fn index_shorthands_late(guide: Guide) -> Guide {
+    guide
     .step(
         GuideStep::new(
             "Start a ring anywhere",
             "The same shorthand starts a ring at any position, so a ring half way between the mains is just as short to type.",
         )
         .actions([
-            "Click + Add Tier.",
+            "Click [[+ Add Tier]].",
             "Angle (deg): 34.5",
             "Meets: Named Facet(s) (Facets segment), Facet Names: G1",
             "Name: C1",
             "Indices: 6 x8",
-            "Click Add This Tier.",
+            "Click [[Add This Tier]].",
         ])
         .check("C1 lists 6, 18, 30, 42, 54, 66, 78, 90.")
         .why("6 x8 puts the facets half way between the 12-tooth steps. Use it for star and break rings.")
@@ -318,18 +329,15 @@ fn index_shorthands() -> Guide {
 }
 
 fn facet_chips() -> Guide {
+    facet_chips_late(facet_chips_early())
+}
+
+fn facet_chips_early() -> Guide {
     /// The main and star rings of Crown Main together.
     const BOTH_RINGS: [f64; 16] = [
         0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0, 78.0, 84.0,
         90.0,
     ];
-    /// The main ring without its last facet.
-    const SEVEN: [f64; 7] = [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0];
-    /// The seven after Rotate by 6 teeth.
-    const ROTATED: [f64; 7] = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0];
-    /// The rotated seven after Mirror.
-    const MIRRORED: [f64; 7] = [18.0, 30.0, 42.0, 54.0, 66.0, 78.0, 90.0];
-
     Guide::new(
         "tiers-facet-chips",
         "Facet Chips",
@@ -345,7 +353,7 @@ fn facet_chips() -> Guide {
         .actions([
             "Click the Crown Main row.",
             "Under Facets, type 6 in the position box.",
-            "Click + Add.",
+            "Click [[+ Add]].",
         ])
         .check("Crown Main now has 16 chips: 0, 6, 12 and so on up to 90.")
         .why("Position 6 is half way between the main facets. With 8-fold symmetry its whole ring comes with it.")
@@ -376,9 +384,9 @@ fn facet_chips() -> Guide {
             "Detach one facet",
             "A detached facet is hand-managed: the symmetry no longer carries it along, so it can be changed on its own.",
         )
-        .actions(["On the chip for position 84, click the detach icon."])
+        .actions(["On the chip for position 84, click the [[Detach]] icon."])
         .check("the chip for 84 looks dimmer than the others.")
-        .why("Detach only marks the facet. Nothing moves until you remove or rotate something.")
+        .why("Detach only marks the facet. Nothing moves until you remove or rotate something. The Advanced interface shows the Detach icon; Simple hides it.")
         .goal(
             check("Crown Main has the facet at 84 detached", |ctx| {
                 detached_is(ctx.design, "Crown Main", &[84.0])
@@ -388,6 +396,17 @@ fn facet_chips() -> Guide {
         .highlight("inspector_tier")
         .allow(FORM_ADVANCED),
     )
+}
+
+fn facet_chips_late(guide: Guide) -> Guide {
+    /// The main ring without its last facet.
+    const SEVEN: [f64; 7] = [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0];
+    /// The seven after Rotate by 6 teeth.
+    const ROTATED: [f64; 7] = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0];
+    /// The rotated seven after Mirror.
+    const MIRRORED: [f64; 7] = [18.0, 30.0, 42.0, 54.0, 66.0, 78.0, 90.0];
+
+    guide
     .step(
         GuideStep::new(
             "Remove only that facet",
@@ -410,10 +429,10 @@ fn facet_chips() -> Guide {
         )
         .actions([
             "Type 6 in the teeth box below the chips.",
-            "Click the first Rotate button, the one that moves facets up to higher index numbers.",
+            "Click [[Rotate Up]], the button that moves facets up to higher index numbers.",
         ])
         .check("the chips read 6, 18, 30 and so on up to 78.")
-        .why("Use it to move a break ring half a step, or to line a ring up with another.")
+        .why("Use it to move a break ring half a step, or to line a ring up with another. The Advanced interface shows Rotate Up; Simple hides it.")
         .goal(
             Goal::tier("Crown Main", 34.5).with_indices(&ROTATED),
             "the ring rotated by 6 teeth",
@@ -426,7 +445,7 @@ fn facet_chips() -> Guide {
             "Mirror the tier",
             "Mirror reflects every facet of the tier to the other side of the stone.",
         )
-        .actions(["Click Mirror."])
+        .actions(["Click [[Mirror]]."])
         .check("the chips read 18, 30, 42 and so on up to 90.")
         .why("Each position becomes 96 minus itself, a reflection about position 0. It takes effect at once; Undo takes it back.")
         .goal(
@@ -449,9 +468,9 @@ fn quick_add() -> Guide {
     .step(
         GuideStep::new(
             "Quick add a girdle",
-            "The QUICK ADD part of the Add Tier menu (the arrow beside + Add Tier, above the tier list) adds a common first tier with one click.",
+            "The QUICK ADD part of the Add Tier menu (the arrow beside + Add Tier, above the tier table) adds a common first tier with one click.",
         )
-        .actions(["Open the Add Tier menu, then click Girdle under QUICK ADD."])
+        .actions(["Open the [[Add Tier]] menu, then click [[Girdle]] under [[QUICK ADD]]."])
         .check("a Girdle row with the code G1, pinned to scale 1.")
         .why("Quick Add pins the tier to an exact scale value, so the design has something to solve from. 90 degrees is a girdle.")
         .goal(
@@ -459,14 +478,14 @@ fn quick_add() -> Guide {
             "a Girdle tier at 90.0",
         )
         .highlight("tier_table")
-        .allow(TABLE),
+        .allow(FORM),
     )
     .step(
         GuideStep::new(
             "Quick add a table",
             "The table is the flat facet on top of the crown.",
         )
-        .actions(["Open the Add Tier menu, then click Table under QUICK ADD."])
+        .actions(["Open the [[Add Tier]] menu, then click [[Table]] under [[QUICK ADD]]."])
         .check("a Table row at 0.00, pinned to scale 0.32.")
         .why("A table is a crown facet at 0 degrees. Change its scale value in the Tier tab when you know the size you want.")
         .goal(
@@ -474,28 +493,22 @@ fn quick_add() -> Guide {
             "a Table tier at 0.0",
         )
         .highlight("tier_table")
-        .allow(TABLE),
+        .allow(FORM),
     )
     .step(
         GuideStep::new(
             "Quick add a culet",
             "The culet is the small flat facet at the bottom of the pavilion.",
         )
-        .actions(["Open the Add Tier menu, then click Culet under QUICK ADD."])
+        .actions(["Open the [[Add Tier]] menu, then click [[Culet]] under [[QUICK ADD]]."])
         .check("a Culet row with the code Culet, pinned to scale 0.88.")
         .why("The culet is also 0 degrees, but it belongs to the pavilion and not the crown: the table's code is T, the culet's is Culet, and the minus sign on its zero angle puts it on the pavilion side.")
         .goal(
-            Goal::All(vec![
-                Goal::tier("Culet", 0.0).with_meet(MeetKind::ExactScale),
-                check("the Culet is on the pavilion side", |ctx| {
-                    tier_called(ctx.design, "Culet")
-                        .is_some_and(|culet| culet.angle_deg.is_sign_negative())
-                }),
-            ]),
+            Goal::tier("Culet", -0.0).with_meet(MeetKind::ExactScale),
             "a Culet tier on the pavilion side",
         )
         .highlight("tier_table")
-        .allow(TABLE),
+        .allow(FORM),
     )
     .step(
         GuideStep::new(
@@ -504,7 +517,7 @@ fn quick_add() -> Guide {
         )
         .actions([
             "Pick a row and change its angle, name or scale value in the Tier tab.",
-            "Add the rings around them with + Add Tier.",
+            "Add the rings around them with [[+ Add Tier]].",
         ])
         .why("Every control is unlocked again.")
         // Opens the Tier form the step talks about, so it is on view.
@@ -541,12 +554,12 @@ fn inline_angle() -> Guide {
             "While a cell is open for editing, the arrow keys change the angle a little at a time.",
         )
         .actions([
-            "Double-click the ANGLE cell of the Crown Main row.",
-            "Press Up a few times: each press adds 0.1 degrees. Shift adds 1, Ctrl adds 0.01.",
-            "Press Enter.",
+            "Double-click the angle of the Crown Main row.",
+            "Press Up a few times: each press adds 0.1 degrees at once (Shift adds 1, Ctrl adds 0.01).",
+            "Press Enter to close the cell.",
         ])
         .check("the Crown Main angle is at least 0.2 degrees above 34.50.")
-        .why("The stone updates as you press, and a run of presses is one Undo step.")
+        .why("The stone updates with every press, and a run of presses is one Undo step.")
         .goal(
             check("Crown Main is at least 0.2 degrees above 34.5", |ctx| {
                 tier_called(ctx.design, "Crown Main").is_some_and(|tier| tier.angle_deg >= 34.7 - 1e-9)
@@ -559,10 +572,10 @@ fn inline_angle() -> Guide {
     .step(
         GuideStep::new(
             "Nudge with the mouse wheel",
-            "Scrolling over an ANGLE cell nudges it too, with Ctrl held when the cell is not open.",
+            "Scrolling over the angle of a row nudges it too, with Ctrl held when the cell is not open.",
         )
         .actions([
-            "Hold Ctrl and scroll over the Crown Main ANGLE cell.",
+            "Hold Ctrl and scroll over the angle of the Crown Main row.",
             "Each notch moves it by 0.1 degrees. Scroll until it reads 34.50 again.",
         ])
         .check("the Crown Main angle reads 34.50.")

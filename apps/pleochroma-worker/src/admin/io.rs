@@ -45,13 +45,15 @@ impl SessionIo for TcpStream {
     }
 }
 
-impl SessionIo for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+impl SessionIo for crate::serve::TlsStream {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        TcpStream::set_read_timeout(&self.sock, timeout)
+        // Also ends the pre-`HELLO` deadline of the accepted socket (the session has taken the
+        // timeouts over).
+        self.sock.set_read_timeout(timeout)
     }
 
     fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        TcpStream::set_write_timeout(&self.sock, timeout)
+        self.sock.set_write_timeout(timeout)
     }
 }
 
@@ -113,16 +115,6 @@ pub enum Poll<T> {
     Message(T),
 }
 
-/// Whether `error` is a read timeout. A TLS stream reports the inner socket's timeout as
-/// `WriteZero` on some platforms, so that counts too.
-#[must_use]
-pub fn is_timeout(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::WriteZero
-    )
-}
-
 /// Whether `error` means the peer is gone.
 fn is_disconnect(error: &io::Error) -> bool {
     matches!(
@@ -151,7 +143,8 @@ pub fn poll_message<S: SessionIo, T: DeserializeOwned>(
     poll: Duration,
     timeouts: &mut ReadTimeout,
 ) -> Result<Poll<T>, NetError> {
-    let frame = crate::poll::poll_control_frame(
+    // The admin protocol has its own handling of an over-size frame: no viewer reply.
+    let frame = crate::poll::poll_control_frame_unanswered(
         stream,
         poll,
         FRAME_REMAINDER_TIMEOUT,
@@ -209,26 +202,128 @@ mod tests {
 
     #[test]
     fn a_message_split_across_two_writes_is_still_one_message() {
-        let (mut server, mut client) = pair();
+        let (server, mut client) = pair();
         let mut timeouts = ReadTimeout::default();
         let request = AdminRequest::Status { req_id: 9 };
         let mut wire = Vec::new();
         pleochroma_net::messages::write_message(&mut wire, &request).unwrap();
 
-        let writer = std::thread::spawn(move || {
+        // The second half is written only after the reader has switched to the frame-remainder
+        // timeout, which it does when (and only when) the first byte of a message has arrived:
+        // so the frame is certainly in two parts as the reader sees it, with no sleep.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let writer = crate::blocks::thread_start::spawn_named("split-write-test", move || {
             client.write_all(&wire[..2]).unwrap();
             client.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(150));
+            wait.recv().expect("the reader took the first bytes");
             client.write_all(&wire[2..]).unwrap();
             client.flush().unwrap();
             client
-        });
-        // The poll window ends before the second half arrives; the frame is not lost.
+        })
+        .expect("the writer thread starts");
+        let mut gated = Gated { inner: server, go };
         let got =
-            poll_message::<_, AdminRequest>(&mut server, Duration::from_secs(2), &mut timeouts)
+            poll_message::<_, AdminRequest>(&mut gated, Duration::from_secs(2), &mut timeouts)
                 .unwrap();
         assert_eq!(got, Poll::Message(request));
         drop(writer.join().unwrap());
+    }
+
+    /// A stream that signals when the reader asks for the frame-remainder timeout.
+    struct Gated {
+        inner: TcpStream,
+        go: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Read for Gated {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for Gated {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl SessionIo for Gated {
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            if timeout == Some(FRAME_REMAINDER_TIMEOUT) {
+                let _ = self.go.send(());
+            }
+            self.inner.set_read_timeout(timeout)
+        }
+
+        fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.inner.set_write_timeout(timeout)
+        }
+    }
+
+    /// A stream whose every read fails with one error kind.
+    struct FailingRead(io::ErrorKind);
+
+    impl Read for FailingRead {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+    }
+
+    impl Write for FailingRead {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SessionIo for FailingRead {
+        fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The admin session and the stream emitter agree on what a read timeout
+    /// is: `WouldBlock`, `TimedOut` and `WriteZero` (what a TLS stream reports for one) all
+    /// mean "nothing arrived yet", through the one `framing::poll_frame`; a reset is a close.
+    #[test]
+    fn write_zero_counts_as_a_poll_timeout_like_would_block_and_timed_out() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WriteZero,
+        ] {
+            let mut timeouts = ReadTimeout::default();
+            let polled = poll_message::<_, AdminRequest>(
+                &mut FailingRead(kind),
+                Duration::from_millis(5),
+                &mut timeouts,
+            );
+            assert_eq!(polled.unwrap(), Poll::Pending, "{kind:?}");
+            // The emitter exists only in the `worker` build; the admin half above holds in both.
+            #[cfg(feature = "worker")]
+            assert!(
+                pleochroma_net::framing::is_read_timeout(&io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+        let mut timeouts = ReadTimeout::default();
+        let polled = poll_message::<_, AdminRequest>(
+            &mut FailingRead(io::ErrorKind::ConnectionReset),
+            Duration::from_millis(5),
+            &mut timeouts,
+        );
+        assert_eq!(polled.unwrap(), Poll::Closed);
     }
 
     #[test]

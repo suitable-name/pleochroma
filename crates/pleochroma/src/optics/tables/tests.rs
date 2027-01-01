@@ -11,10 +11,11 @@ use super::{
     material_index_range, optics_tables_variant, pack_disabled_gpu_words, pack_gpu_words,
     reflection_amplitudes,
 };
-use crate::optics::{dispersion::DispersionModel, materials::GemMaterial};
-use naga::{
-    front::wgsl,
-    valid::{Capabilities, ValidationFlags, Validator},
+use crate::{
+    cast::f64_to_f32,
+    optics::{dispersion::DispersionModel, materials::GemMaterial},
+    renderer::shader_validation_tests::{device_capabilities, module_cache},
+    shader_fixtures::shader_test_source,
 };
 
 /// The bound on the reflectance (absolute) and the transmission (relative) errors.
@@ -74,20 +75,20 @@ impl Worst {
 
 /// Sweeps entry and exit over `(n, u)` points that avoid the build's own probe points and
 /// returns the worst errors. Fails if any in-range point is not served.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the probe values are rounded to f32, the precision the tracer works in"
-)]
+///
+/// The probe values are rounded to f32, the precision the tracer works in.
 fn sweep(set: &OpticsTableSet, n_lo: f32, n_hi: f32, points: usize) -> Worst {
     let mut rng = Lcg(0x5EED_0001);
     let mut worst = Worst::default();
     for _ in 0..points {
         let n = (f64::from(n_hi) - f64::from(n_lo)).mul_add(rng.unit(), f64::from(n_lo));
-        let n = n as f32;
-        let u = rng.unit() as f32;
-        let other = (1.0 - f64::from(u).mul_add(-f64::from(u), 1.0) / (f64::from(n) * f64::from(n)))
-            .max(0.0)
-            .sqrt() as f32;
+        let n = f64_to_f32(n);
+        let u = f64_to_f32(rng.unit());
+        let other = f64_to_f32(
+            (1.0 - f64::from(u).mul_add(-f64::from(u), 1.0) / (f64::from(n) * f64::from(n)))
+                .max(0.0)
+                .sqrt(),
+        );
         // Entry: air to glass, the key is cos_i.
         let entry = set
             .fresnel(1.0, n, u, other)
@@ -125,8 +126,8 @@ fn exp_table_relative_error_is_below_the_bound() {
         } else {
             -4.0 * rng.unit()
         };
-        #[expect(clippy::cast_possible_truncation, reason = "probe rounded to f32")]
-        let a = a as f32;
+        // Probe rounded to f32.
+        let a = f64_to_f32(a);
         let got = f64::from(table.exp(a));
         let exact = f64::from(a).exp();
         worst = worst.max(((got - exact) / exact).abs());
@@ -287,8 +288,8 @@ fn with_the_tables_off_every_helper_is_bit_identical_to_the_closed_forms() {
     for &n1 in &indices {
         for &n2 in &indices {
             for _ in 0..400 {
-                #[expect(clippy::cast_possible_truncation, reason = "probe rounded to f32")]
-                let (cos_i, cos_t) = (rng.unit() as f32, rng.unit() as f32);
+                // Probe rounded to f32.
+                let (cos_i, cos_t) = (f64_to_f32(rng.unit()), f64_to_f32(rng.unit()));
                 let (r_s, r_p) = inline_reflection(n1, n2, cos_i, cos_t);
                 let (t_s, t_p) = inline_transmission(n1, n2, cos_i, cos_t);
                 let reflection = reflection_amplitudes(None, n1, n2, cos_i, cos_t);
@@ -317,8 +318,8 @@ fn with_the_tables_off_the_exponential_is_the_polynomial_bit_for_bit() {
     for _ in 0..2_000 {
         let mut args = [0.0f32; 8];
         for slot in &mut args {
-            #[expect(clippy::cast_possible_truncation, reason = "probe rounded to f32")]
-            let value = (-12.0 * rng.unit()) as f32;
+            // Probe rounded to f32.
+            let value = f64_to_f32(-12.0 * rng.unit());
             *slot = value;
         }
         assert_eq!(
@@ -411,12 +412,7 @@ fn the_exp_variant_routes_every_call_and_refuses_a_drifted_unit() {
 
 /// Parses and validates `source` with naga, the front end wgpu uses at pipeline creation.
 fn validate(name: &str, source: &str) -> Result<(), String> {
-    let module =
-        wgsl::parse_str(source).map_err(|e| format!("{name}: {}", e.emit_to_string(source)))?;
-    Validator::new(ValidationFlags::all(), Capabilities::all())
-        .validate(&module)
-        .map(|_| ())
-        .map_err(|e| format!("{name}: {}", e.emit_to_string(source)))
+    module_cache::checked(name, source, device_capabilities()).map(|_| ())
 }
 
 #[test]
@@ -457,36 +453,27 @@ fn shipped_units() -> [(&'static str, &'static str); 6] {
     [
         (
             "spectral_transport.generated.wgsl",
-            include_str!(concat!(
-                env!("OUT_DIR"),
-                "/spectral_transport.generated.wgsl"
-            )),
+            shader_test_source!("spectral_transport.generated.wgsl"),
         ),
         (
             "wavefront_transport.generated.wgsl",
-            include_str!(concat!(
-                env!("OUT_DIR"),
-                "/wavefront_transport.generated.wgsl"
-            )),
+            shader_test_source!("wavefront_transport.generated.wgsl"),
         ),
         (
             "transport_functions.generated.wgsl",
-            include_str!(concat!(
-                env!("OUT_DIR"),
-                "/transport_functions.generated.wgsl"
-            )),
+            shader_test_source!("transport_functions.generated.wgsl"),
         ),
         (
             "ew_generate.generated.wgsl",
-            include_str!(concat!(env!("OUT_DIR"), "/ew_generate.generated.wgsl")),
+            shader_test_source!("ew_generate.generated.wgsl"),
         ),
         (
             "ew_scatter.generated.wgsl",
-            include_str!(concat!(env!("OUT_DIR"), "/ew_scatter.generated.wgsl")),
+            shader_test_source!("ew_scatter.generated.wgsl"),
         ),
         (
             "ew_surface.generated.wgsl",
-            include_str!(concat!(env!("OUT_DIR"), "/ew_surface.generated.wgsl")),
+            shader_test_source!("ew_surface.generated.wgsl"),
         ),
     ]
 }
@@ -620,11 +607,8 @@ fn the_wgsl_log2e_is_the_cpu_constant() {
         .trim_start_matches("const OT_LOG2E: f32 = ")
         .trim_end_matches(';');
     // WGSL reads the literal as an abstract float and converts it once to f32.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the f32 conversion is the point"
-    )]
-    let parsed = literal.parse::<f64>().expect("a decimal literal") as f32;
+    // The f32 conversion is the point.
+    let parsed = f64_to_f32(literal.parse::<f64>().expect("a decimal literal"));
     assert_eq!(parsed.to_bits(), std::f32::consts::LOG2_E.to_bits());
     assert_eq!(parsed.to_bits(), 0x3FB8_AA3B);
 }

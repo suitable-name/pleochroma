@@ -2,8 +2,11 @@
 //! questions that say where a run that finds nothing goes wrong.
 //!
 //! Its pavilion mains sit at 40 degrees, below Quartz's critical angle (about 40.4 degrees), so
-//! the rays that reach them straight down leave through the pavilion (windowing). Turned about
-//! the girdle edge to 41 degrees the same rays are totally reflected twice and go back up. So:
+//! the rays that reach them straight down lose about half their light through the pavilion
+//! (Fresnel reflects the other half this close to the angle; a spot counts as Windowing from
+//! half its light on, so at 39 degrees the table is a window and at 40 it is not yet one).
+//! Turned about the girdle edge to 41 degrees the same rays are totally reflected twice and go
+//! back up. So:
 //!
 //! 1. the quick (table-up) score must reward the steeper pavilion,
 //! 2. the full (tilt sweep) score, which gates every candidate, must reward it too,
@@ -17,8 +20,9 @@
 use super::{
     super::{
         FinishedScore, ObjectiveFidelity, ObjectivePreset, OptimizeConfig, OptimizeOptions,
-        OptimizeResult, ScoringSetup, SearchHooks, objective::CANONICAL_LIGHTING_PRESET,
-        optimize_design_with, score_finished_design,
+        OptimizeResult, ScoringSetup, SearchHooks, StartProgress,
+        objective::CANONICAL_LIGHTING_PRESET, optimize_design_with, score_finished_design,
+        search::seen,
     },
     anchored::space_for,
     trace,
@@ -28,6 +32,7 @@ use crate::{
     templates::TEMPLATES,
 };
 use pleochroma::optics::materials::GemMaterial;
+use std::{cell::RefCell, sync::OnceLock};
 
 /// The pavilion main of the Rich Teaching Design, first in its cutting order.
 const PAVILION: usize = 0;
@@ -141,9 +146,23 @@ fn the_quick_score_rewards_a_pavilion_turned_past_the_critical_angle() {
         "no pavilion between 41 and 44 degrees beats 40 on the quick score ({})",
         start.score
     );
+    // At 39 degrees a ray straight down meets a facet 1.4 degrees under the critical angle,
+    // where Fresnel passes about two thirds of it: the table, about 40 % of the face, is a
+    // window. At 41 degrees those rays are totally reflected, so nothing windows.
+    let below = measured(&pavilion_turned_to(&design, -39.0), ObjectiveFidelity::Fast);
+    let above = measured(&pavilion_turned_to(&design, -41.0), ObjectiveFidelity::Fast);
+    show("fast", -39.0, &below);
     assert!(
-        best.after.windowing_pct < start.after.windowing_pct,
-        "windowing does not fall as the pavilion turns past the critical angle"
+        below.after.windowing_pct > above.after.windowing_pct + 20.0,
+        "windowing does not fall as the pavilion turns past the critical angle ({} to {})",
+        below.after.windowing_pct,
+        above.after.windowing_pct
+    );
+    // At 40 degrees the half that still leaves through the back darkens the table.
+    assert!(
+        above.after.extinction_pct < start.after.extinction_pct
+            && above.after.tilt_brilliance_pct > start.after.tilt_brilliance_pct,
+        "a 41 degree pavilion returns no more light than the 40 degree start"
     );
 }
 
@@ -255,8 +274,17 @@ fn report_empty_run(design: &Design, result: &OptimizeResult) {
     eprintln!("{}", trace::render());
 }
 
-/// 4. The search.
-fn lesson_run(keep_girdle: bool) -> usize {
+/// What one run of the lesson left behind: its result, the starts the calling thread began, in
+/// order, and the angle bits of every pool entry that each descent and polish ended with.
+struct LessonRun {
+    result: OptimizeResult,
+    starts: Vec<usize>,
+    seen: seen::Record,
+}
+
+/// 4. The search, on `max_lanes` lanes. With one lane every task runs on this thread, so the
+///    starts and the recorded pools pair up one to one; with more lanes nothing is recorded.
+fn lesson(keep_girdle: bool, max_lanes: usize) -> LessonRun {
     trace::clear();
     let design = rich_in_quartz();
     let options = lesson_options(&design, keep_girdle);
@@ -265,17 +293,23 @@ fn lesson_run(keep_girdle: bool) -> usize {
         seed: 0,
         max_evaluations: 100,
         starts: 8,
+        max_lanes,
         lighting: CANONICAL_LIGHTING_PRESET,
         ..OptimizeConfig::default()
     };
-    let result = optimize_design_with(
-        &design,
-        &quartz(),
-        &config,
-        &options,
-        &SearchHooks::default(),
-    )
-    .expect("the lesson's stone optimizes");
+    let starts = RefCell::new(Vec::new());
+    let on_start = |progress: StartProgress| starts.borrow_mut().push(progress.index);
+    let hooks = SearchHooks {
+        cancel: None,
+        on_progress: None,
+        on_start: Some(&on_start),
+    };
+    if max_lanes == 1 {
+        seen::arm();
+    }
+    let result = optimize_design_with(&design, &quartz(), &config, &options, &hooks)
+        .expect("the lesson's stone optimizes");
+    let seen = seen::take();
     eprintln!(
         "search (girdle kept: {keep_girdle}): {} evaluation(s), {} candidate(s); start score {:.3}",
         result.outcome.evaluations,
@@ -302,17 +336,109 @@ fn lesson_run(keep_girdle: bool) -> usize {
         result.candidates.len() <= options.keep_candidates,
         "never more candidates than asked for"
     );
-    result.candidates.len()
+    LessonRun {
+        result,
+        starts: starts.into_inner(),
+        seen,
+    }
 }
 
+/// The lesson's run on one lane, done once: every test below reads it.
+fn one_lane() -> &'static LessonRun {
+    static RUN: OnceLock<LessonRun> = OnceLock::new();
+    RUN.get_or_init(|| lesson(true, 1))
+}
+
+/// The lesson's short search ends with a candidate. It always runs (the template is in
+/// the crate), with optical weights and several starts. When it fails, the same search without
+/// the girdle guard is run to say whether the guard refuses the pavilion turn.
 #[test]
 fn the_lessons_short_search_finds_a_candidate() {
-    assert_ne!(lesson_run(true), 0, "no candidate with the girdle kept");
+    let run = one_lane();
+    if run.result.candidates.is_empty() {
+        let unguarded = lesson(false, 1);
+        panic!(
+            "no candidate with the girdle kept; without the girdle guard the same search finds {}",
+            unguarded.result.candidates.len()
+        );
+    }
 }
 
-/// Without the girdle guard: when only this one finds a candidate the guard refuses the
-/// pavilion turn.
+/// The lesson is a real multi-start run: at least two starts ran, so the tests below
+/// cannot pass on a search that degraded to the single start.
 #[test]
-fn the_lessons_short_search_finds_a_candidate_without_the_girdle_guard() {
-    assert_ne!(lesson_run(false), 0, "no candidate without the girdle kept");
+fn the_lesson_is_a_multi_start_run() {
+    let run = one_lane();
+    assert!(
+        run.result.starts_run >= 2,
+        "{} start(s) ran",
+        run.result.starts_run
+    );
+    assert!(!run.starts.is_empty(), "the calling thread began starts");
+}
+
+/// The result does not depend on the number of lanes: the same search on three lanes
+/// returns the same result as on one. Fails when a lane shares state or the merge order follows
+/// the order of completion.
+#[test]
+fn the_lesson_does_not_depend_on_the_lane_count() {
+    let parallel = lesson(true, 3);
+    assert_eq!(parallel.result, one_lane().result);
+}
+
+/// `best_start` names the start that saw the result's first candidate. The angles of the
+/// first candidate must be in that start's pools. When the final gate backed off from
+/// a rejected entry, check its accepted angles and trace the source to those pools.
+#[test]
+fn the_lessons_best_start_is_the_start_that_saw_its_first_candidate() {
+    let run = one_lane();
+    assert_eq!(
+        run.starts.len(),
+        run.seen.pools.len(),
+        "one recorded pool for every start the thread began"
+    );
+    assert!(run.result.best_start < run.result.starts_run);
+    let first = run
+        .result
+        .candidates
+        .first()
+        .expect("the lesson's run finds a candidate");
+    let design = rich_in_quartz();
+    let options = lesson_options(&design, true);
+    let bits: Vec<u64> = super::super::free_tier_indices_with(&design, &options)
+        .into_iter()
+        .map(|tier| {
+            first
+                .changes
+                .iter()
+                .find(|change| change.index == tier)
+                .map_or(design.tiers[tier].angle_deg, |change| change.to_deg)
+                .to_bits()
+        })
+        .collect();
+    let source = run.seen.back_off.as_ref().map_or(&bits, |step| {
+        assert_eq!(
+            step.accepted, bits,
+            "the fallback must be the first candidate"
+        );
+        assert_ne!(
+            step.source, bits,
+            "the fallback must move away from its source"
+        );
+        &step.source
+    });
+    let seen_on_best_start = run
+        .starts
+        .iter()
+        .zip(&run.seen.pools)
+        .filter(|(start, _)| **start == run.result.best_start)
+        .flat_map(|(_, pool)| pool)
+        .any(|entry| entry == source);
+    assert!(
+        seen_on_best_start,
+        "start {} did not see source {source:?} of first candidate {bits:?} (starts {:?})\n{}",
+        run.result.best_start,
+        run.starts,
+        trace::render()
+    );
 }

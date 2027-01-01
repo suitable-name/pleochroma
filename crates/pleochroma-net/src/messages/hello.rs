@@ -14,7 +14,8 @@
 //!
 //! Both [`Hello`] and [`Welcome`] carry two independent `pleochroma` identity fields --
 //! see `crate::handshake`'s module doc comment. [`crate::handshake::verify_compatible`]
-//! compares only `build_hash`; `source_hash` is diagnostic only and never compared.
+//! refuses on `build_hash`; `source_hash` never refuses a pairing, but a difference between two
+//! known values is logged and reported by [`crate::handshake::source_hashes_differ`].
 //!
 //! # Roles
 //!
@@ -79,6 +80,12 @@ pub struct Hello {
     /// (informational; the server's preference decides). `Raw` is always implicitly
     /// accepted. See `super::encoding`'s module doc comment.
     pub accept_encodings: Vec<PayloadEncoding>,
+    /// The batch credits the sender grants: what a joined worker's batch session admits.
+    ///
+    /// Viewers, monitors and admins send 0. A coordinator reads it only from a Worker HELLO
+    /// and ignores it otherwise. A trailing field (protocol 48): the zoning marker still
+    /// follows the whole struct.
+    pub batch_credits: u16,
     /// `render` builds only: whether this peer speaks the zoning extension. NOT part of the
     /// postcard layout (`serde(skip)`): it travels as a trailing marker that
     /// [`super::write_hello_message`] appends after the encoded struct and
@@ -101,6 +108,7 @@ impl Hello {
             role: PeerRole::Viewer,
             capability: None,
             accept_encodings: PayloadEncoding::default_accept_list(),
+            batch_credits: 0,
             #[cfg(feature = "render")]
             zoning: false,
         }
@@ -214,7 +222,8 @@ pub struct Welcome {
     ///
     /// The worker accepts up to that many outstanding items across all of the connection's
     /// batches, whatever the batch count (see `super::batch`). A server that serves no batches
-    /// advertises `0`.
+    /// advertises `0`. Since protocol 48 a coordinator's grant covers all its machines: its
+    /// joined workers and its own lane.
     pub batch_credits: u16,
     /// `render` builds only: whether this worker accepts [`super::ZoningPayload`] messages.
     /// NOT part of the postcard layout (`serde(skip)`): it travels as a trailing marker
@@ -299,6 +308,7 @@ mod tests {
             role: PeerRole::Worker,
             capability: Some(cpu_capability()),
             accept_encodings: vec![PayloadEncoding::ShuffleLz4, PayloadEncoding::Raw],
+            batch_credits: 12,
             ..viewer
         };
         assert_eq!(round_trip(&worker), worker);
@@ -390,10 +400,13 @@ mod tests {
     fn hello_and_welcome_bytes_are_the_pre_zoning_layout() {
         let mut hello = Hello::viewer(PROTOCOL_VERSION, [1, 2, 3, 4, 5, 6, 7, 8], [8; 8]);
         hello.accept_encodings = vec![PayloadEncoding::Raw];
-        let mut expected_hello = vec![0x2F, 1, 2, 3, 4, 5, 6, 7, 8];
+        // The first byte is `PROTOCOL_VERSION` as a varint (53 = 0x35, one byte below 128).
+        let mut expected_hello = vec![0x35, 1, 2, 3, 4, 5, 6, 7, 8];
         expected_hello.extend_from_slice(&[8; 8]);
-        expected_hello.extend_from_slice(&[0x00, 0x00, 0x01, 0x00]);
-        assert_eq!(PROTOCOL_VERSION, 47, "the hand-written bytes assume v47");
+        // role Viewer, capability None, one accepted encoding (Raw), then the trailing
+        // `batch_credits` (varint 0).
+        expected_hello.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x00]);
+        assert_eq!(PROTOCOL_VERSION, 53, "the hand-written bytes assume v53");
         assert_eq!(postcard::to_allocvec(&hello).unwrap(), expected_hello);
 
         let welcome = Welcome {
@@ -409,7 +422,7 @@ mod tests {
             #[cfg(feature = "render")]
             zoning: false,
         };
-        let mut expected_welcome = vec![0x2F];
+        let mut expected_welcome = vec![0x35];
         expected_welcome.extend_from_slice(&[9; 8]);
         expected_welcome.extend_from_slice(&[10; 8]);
         // render None, library true, tilt_curves false, registration None, encoding Raw,
@@ -436,13 +449,40 @@ mod tests {
                 batch_credits: credits,
                 ..welcome
             };
-            assert_eq!(welcome.protocol_version, 47);
+            assert_eq!(welcome.protocol_version, PROTOCOL_VERSION);
             assert_eq!(round_trip(&welcome).batch_credits, credits);
             assert_eq!(round_trip(&welcome), welcome);
             let bytes = postcard::to_allocvec(&welcome).unwrap();
             let tail = postcard::to_allocvec(&credits).unwrap();
             assert!(bytes.ends_with(&tail), "credits {credits} trail the layout");
         }
+    }
+
+    /// A worker `HELLO` keeps its `batch_credits` and the zoning marker through the
+    /// zoning-aware writer and `hello_from_bytes`: the marker follows the whole struct.
+    #[cfg(feature = "render")]
+    #[test]
+    fn a_worker_hello_round_trips_batch_credits_with_the_zoning_marker() {
+        for credits in [0_u16, 1, 12, 127, 128, u16::MAX] {
+            let mut hello = Hello::viewer(PROTOCOL_VERSION, [3; 8], [4; 8]);
+            hello.role = PeerRole::Worker;
+            hello.capability = Some(cpu_capability());
+            hello.batch_credits = credits;
+            hello.zoning = true;
+            let mut framed = Vec::new();
+            crate::messages::write_hello_message(&mut framed, &hello).unwrap();
+            let body = &framed[4..];
+            let decoded = crate::messages::hello_from_bytes(body).unwrap();
+            assert_eq!(decoded.batch_credits, credits);
+            assert!(decoded.zoning, "credits {credits}");
+            assert_eq!(decoded, hello);
+        }
+    }
+
+    #[test]
+    fn a_viewer_hello_grants_no_batch_credits() {
+        let viewer = Hello::viewer(PROTOCOL_VERSION, [1; 8], [2; 8]);
+        assert_eq!(viewer.batch_credits, 0);
     }
 
     /// Pins the `Backend`/`PeerRole` discriminants: variants are only appended, so the

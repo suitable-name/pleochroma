@@ -32,10 +32,10 @@ export component CheckpointSection inherits Section {
         }
         Button {
             text: "Load Weights";
-            enabled: UiState.can_command;
+            enabled: UiState.can_load_weights;
             accessible-label: "Load weights";
             clicked => { root.load-requested(); }
-            Tooltip { text: @markdown("Replace the weights from a checkpoint of the same mode and size. Shortcut: Ctrl+O."); }
+            Tooltip { text: @markdown("Choose a checkpoint trained for this mode and size. The file must use a supported layout. Shortcut: Ctrl+O."); }
         }
     }
     HorizontalLayout {
@@ -48,11 +48,14 @@ export component CheckpointSection inherits Section {
             Tooltip { text: @markdown("View a training run exported earlier. The live run keeps going; Return to Live brings it back."); }
         }
         Button {
-            text: "Export Run";
-            enabled: UiState.can_command;
-            accessible-label: "Export the run";
+            text: TrainingController.viewing_import ? "Export Imported Run" : "Export Run";
+            enabled: !TrainingController.exporting_import && (TrainingController.viewing_import ? !UiState.busy : UiState.can_command);
             clicked => { TrainingController.export_run(); }
-            Tooltip { text: @markdown("Write the run statistics and console log to a file you choose."); }
+            Tooltip {
+                text: TrainingController.viewing_import
+                    ? @markdown("Write the full imported run statistics and console log to a file you choose.")
+                    : @markdown("Write the live run statistics and console log to a file you choose.");
+            }
         }
     }
 }

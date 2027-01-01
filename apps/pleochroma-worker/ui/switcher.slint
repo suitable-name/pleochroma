@@ -3,11 +3,15 @@
 // forgetting a remote. `frame.slint` puts `SwitcherMenu` into its popup; `app.slint` places
 // `ForgetDialog` over the window and re-exports `SwitcherState` and `SwitcherRow`.
 //
-// This file imports the kit and the theme directly and never `frame.slint` (which imports this
-// file), so the two icon paths it needs are written out here.
+// This file imports the kit, the theme, the icons and the shared parts directly and never
+// `frame.slint` (which imports this file).
 import { Theme } from "@pleochroma-kit/theme.slint";
-import { KitIcon, KitIcons, KitIconButton, KitButton } from "@pleochroma-kit/components/kit/kit.slint";
+import { KitIcons, KitIconButton } from "@pleochroma-kit/components/kit/kit.slint";
+import { ScrollView } from "std-widgets.slint";
 import { ActivateScope } from "focus.slint";
+import { CIcons } from "icons.slint";
+import { ShellState } from "shell_state.slint";
+import { Dot, Caps, MenuEntry, ConfirmDialog } from "parts.slint";
 
 /// One row of the list. `id` is empty for "This computer", otherwise the saved remote's id.
 /// `level`: 0 online, 1 connecting or checking, 3 offline. `tag` is the state in words.
@@ -26,8 +30,13 @@ export global SwitcherState {
     /// "This computer" first, then every saved remote.
     in property <[SwitcherRow]> rows;
     /// The remote the confirm dialog is about (set by the row's remove button).
-    in-out property <string> forget-id;
-    in-out property <string> forget-name;
+    out property <string> forget-id;
+    out property <string> forget-name;
+    /// Remembers the remote the confirm dialog is about.
+    public function ask-forget(id: string, name: string) {
+        forget-id = id;
+        forget-name = name;
+    }
     in-out property <bool> forget-open: false;
     /// The popup is about to open: Rust refreshes the list and looks which remotes answer.
     callback opened();
@@ -67,12 +76,7 @@ component SwitcherRowView inherits Rectangle {
         spacing: 11px;
         VerticalLayout {
             alignment: center;
-            Rectangle {
-                width: 8px;
-                height: 8px;
-                border-radius: 4px;
-                background: root.data.level == 0 ? Theme.success : (root.data.level == 1 ? Theme.accent-amber : Theme.text-muted);
-            }
+            Dot { level: root.data.level; }
         }
         VerticalLayout {
             alignment: center;
@@ -94,7 +98,7 @@ component SwitcherRowView inherits Rectangle {
         if root.data.remote: VerticalLayout {
             alignment: center;
             KitIconButton {
-                d: "M5 7 H19 M9 7 V4.5 H15 V7 M7 7 L8 20 H16 L17 7";
+                d: CIcons.trash;
                 label: "Disconnect " + root.data.name + " and forget it";
                 hint: "Disconnect and forget this coordinator";
                 size: 28px;
@@ -105,111 +109,70 @@ component SwitcherRowView inherits Rectangle {
     }
 }
 
-/// The popup's content: the rows, a rule and "Add a coordinator…". The caller draws the card.
+/// The popup's content: the rows in a list that scrolls past a maximum height, a rule and
+/// "Add a coordinator…". The caller draws the card. `dismissed` asks the popup to close after an
+/// entry was activated (a click closes the popup by itself, the keyboard does not).
 export component SwitcherMenu inherits VerticalLayout {
+    callback dismissed();
+    /// The list is at most this high; more rows scroll, so the last entry stays on screen.
+    property <length> list-max: max(112px, ShellState.window-height - 200px);
     padding: 8px;
     spacing: 2px;
+    accessible-role: AccessibleRole.list;
+    accessible-label: "Coordinators";
     HorizontalLayout {
         height: 22px;
         padding-left: 10px;
-        Text { text: "COORDINATORS"; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; color: Theme.text-muted; vertical-alignment: center; }
+        Caps { text: "COORDINATORS"; }
     }
-    for row in SwitcherState.rows: SwitcherRowView {
-        data: row;
-        picked => { SwitcherState.picked(row.id); }
-        forget => {
-            SwitcherState.forget-id = row.id;
-            SwitcherState.forget-name = row.name;
-            SwitcherState.forget-open = true;
+    ScrollView {
+        height: min(SwitcherState.rows.length * 56px, root.list-max);
+        VerticalLayout {
+            spacing: 2px;
+            alignment: start;
+            for row in SwitcherState.rows: SwitcherRowView {
+                data: row;
+                picked => {
+                    SwitcherState.picked(row.id);
+                    root.dismissed();
+                }
+                forget => {
+                    SwitcherState.ask-forget(row.id, row.name);
+                    SwitcherState.forget-open = true;
+                    root.dismissed();
+                }
+            }
         }
     }
     Rectangle {
         height: 9px;
         Rectangle { y: 4px; height: 1px; background: Theme.border-subtle; }
     }
-    Rectangle {
-        height: 34px;
-        border-radius: 6px;
-        background: add-touch.has-hover ? Theme.bg-card-hover : transparent;
-        border-width: add-fs.has-focus ? 2px : 0px;
-        border-color: Theme.accent-cyan-hover;
-        accessible-role: AccessibleRole.button;
-        accessible-label: "Add a coordinator…";
-        accessible-action-default => { SwitcherState.add-requested(); }
-        add-fs := ActivateScope {
-            activated => { SwitcherState.add-requested(); }
-        }
-        HorizontalLayout {
-            padding-left: 10px;
-            spacing: 11px;
-            VerticalLayout { alignment: center; KitIcon { d: KitIcons.plus; size: 14px; ink: Theme.accent-cyan; } }
-            Text { text: "Add a coordinator…"; font-size: 13px; font-weight: 600; color: Theme.accent-cyan; vertical-alignment: center; }
-        }
-        add-touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { SwitcherState.add-requested(); }
+    MenuEntry {
+        text: "Add a coordinator…";
+        icon: KitIcons.plus;
+        accent: true;
+        activated => {
+            SwitcherState.add-requested();
+            root.dismissed();
         }
     }
 }
 
 /// The whole-window confirm dialog for forgetting a remote. It draws nothing while
-/// `SwitcherState.forget-open` is false.
+/// `SwitcherState.forget-open` is false. Cancel has the focus and the destructive choice is the
+/// danger button, like the confirmations of the pages; Escape or a click outside cancels.
 export component ForgetDialog inherits Rectangle {
-    if SwitcherState.forget-open: Rectangle {
-        background: Theme.overlay-backdrop;
-        TouchArea { clicked => { SwitcherState.forget-open = false; } }
-        // The dialog takes the keyboard focus when it opens; Escape cancels.
-        FocusScope {
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    SwitcherState.forget-open = false;
-                    return accept;
-                }
-                return reject;
-            }
-
-            Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: min(440px, parent.width - 32px);
-                height: card.preferred-height;
-                border-radius: 12px;
-                background: Theme.popup-surface;
-                border-width: 1px;
-                border-color: Theme.border-medium;
-                drop-shadow-blur: 24px;
-                drop-shadow-color: Theme.modal-shadow;
-                drop-shadow-offset-y: 8px;
-                accessible-role: AccessibleRole.groupbox;
-                accessible-label: "Disconnect " + SwitcherState.forget-name;
-                // Swallows clicks inside the card.
-                TouchArea { }
-                card := VerticalLayout {
-                    padding: 20px;
-                    spacing: 14px;
-                    Text { text: "Disconnect " + SwitcherState.forget-name + "?"; font-size: 15px; font-weight: 650; color: Theme.text-primary; wrap: word-wrap; }
-                    Text {
-                        text: "This computer forgets the pairing with " + SwitcherState.forget-name + ". To manage it again you need a new access code from that coordinator.";
-                        font-size: 13px;
-                        color: Theme.text-secondary;
-                        wrap: word-wrap;
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: end;
-                        KitButton { text: "Cancel"; clicked => { SwitcherState.forget-open = false; } }
-                        KitButton {
-                            kind: 1;
-                            text: "Disconnect and forget";
-                            clicked => {
-                                SwitcherState.forget-open = false;
-                                SwitcherState.forget-confirmed();
-                            }
-                        }
-                    }
-                }
-            }
+    if SwitcherState.forget-open: ConfirmDialog {
+        label: "Disconnect " + SwitcherState.forget-name;
+        title: "Disconnect " + SwitcherState.forget-name + "?";
+        body: "This computer forgets the pairing with " + SwitcherState.forget-name + ". To manage it again you need a new access code from that coordinator.";
+        confirm-text: "Disconnect and forget";
+        confirm-kind: 2;
+        cancelled => { SwitcherState.forget-open = false; }
+        confirmed => {
+            SwitcherState.forget-open = false;
+            SwitcherState.forget-confirmed();
         }
     }
 }

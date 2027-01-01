@@ -57,7 +57,8 @@ pub struct ConstraintTier {
     pub name: String,
     /// Index-wheel positions this tier's facet occurs at. Empty means a single
     /// facet whose normal leans toward +Z (azimuth 90 degrees), whatever the gear's
-    /// reference angle is: the plane builder applies that angle to index positions only.
+    /// index offset ([`ScheduleMeta::gear_index_offset`]) is: the plane builder applies that
+    /// offset to index positions only.
     pub indices: Vec<f64>,
     /// What determines this tier's mast: meet an unspecified vertex, meet named
     /// facets, or an authored scale dimension. See the module docs.
@@ -308,8 +309,11 @@ pub struct ScheduleMeta {
     pub gemcad_version: String,
     /// Number of teeth on the index gear.
     pub gear_teeth: i32,
-    /// Reference angle of the index gear, in degrees.
-    pub gear_reference_angle: f64,
+    /// Offset of the index wheel, in teeth (not an angle, neither degrees nor radians): a
+    /// facet's azimuth is `phi = 2 pi (index + offset) / teeth`, with `teeth` the absolute
+    /// tooth count [`Self::gear_teeth_abs`]. An offset of 3 on a 96 gear turns every facet by
+    /// 11.25 degrees. A file stores it under the key `gear_reference_angle`.
+    pub gear_index_offset: f64,
     /// Rotational symmetry order of the schedule.
     pub symmetry_order: u32,
     /// Whether the schedule carries mirror symmetry.
@@ -337,7 +341,7 @@ impl Default for ScheduleMeta {
         Self {
             gemcad_version: String::new(),
             gear_teeth: 96,
-            gear_reference_angle: 0.0,
+            gear_index_offset: 0.0,
             symmetry_order: 8,
             mirror: false,
             refractive_index: super::Design::LEGACY_DEFAULT_REFRACTIVE_INDEX,
@@ -365,7 +369,7 @@ impl ScheduleMeta {
             // Version number only: `to_asc_string` writes the `GemCad ` prefix itself.
             gemcad_version: "5.0".to_string(),
             gear_teeth: 96,
-            gear_reference_angle: 0.0,
+            gear_index_offset: 0.0,
             symmetry_order: 8,
             mirror: true,
             refractive_index: 1.54,
@@ -456,6 +460,8 @@ mod tests {
     }
 
     /// One threshold decides the girdle and one the horizontal tier.
+    /// The retarget validity analysis calls [`is_girdle_angle`] and keeps no `GIRDLE_COS_EPS`
+    /// copy of its own, so this one rule is the only place the threshold lives.
     #[test]
     fn the_girdle_and_horizontal_thresholds_are_one_rule_each() {
         for angle in [90.0, -90.0, 89.999_97, -89.999_97, 90.000_03] {
@@ -472,10 +478,22 @@ mod tests {
         }
     }
 
-    /// The default schedule carries values `Edit::SetSchedule` accepts.
+    /// The default schedule carries values `Edit::SetSchedule` accepts
+    /// (gear and order are not 0, so its inverse is not refused by `validate_schedule`).
     #[test]
     fn the_default_schedule_is_usable() {
         let meta = ScheduleMeta::default();
+        // The values themselves are pinned here, so that no other test has to
+        // rely on them: a test that needs a gear, an order or an index states it.
+        assert_eq!(meta.gear_teeth, 96, "gear");
+        assert_eq!(meta.symmetry_order, 8, "order");
+        assert_eq!(meta.refractive_index.to_bits(), 1.54_f64.to_bits(), "index");
+        assert_eq!(
+            meta.gear_index_offset.to_bits(),
+            0.0_f64.to_bits(),
+            "offset"
+        );
+        assert!(!meta.mirror, "mirror");
         assert_ne!(meta.gear_teeth, 0, "gear");
         assert!(meta.symmetry_order >= 1, "symmetry order");
         assert!(

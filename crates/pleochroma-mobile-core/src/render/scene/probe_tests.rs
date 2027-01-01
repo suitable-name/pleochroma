@@ -152,6 +152,58 @@ fn the_scene_key_follows_the_designs_color_variant() {
     );
 }
 
+/// The phone's scene takes haze, edge rounding and the frosted girdle from the
+/// design, and they are off for a design without them. Fails when the scene takes any of them
+/// from anywhere but the design.
+#[test]
+fn the_scene_takes_the_stone_effects_from_the_design() {
+    use super::prepare;
+    use crate::render::RenderView;
+    use pleochroma_cut_core::StoneRenderEffects;
+    use pleochroma_web_core::scene::FinishSpec;
+
+    let mut app = render_on_show();
+    solve_now(&mut app);
+    let view = RenderView {
+        width: 64,
+        height: 48,
+    };
+    let spec_of = |app: &AppState| {
+        prepare(app, view)
+            .expect("the solved design describes a scene")
+            .key
+            .spec
+    };
+
+    let plain = spec_of(&app);
+    assert_eq!(
+        plain.material.overrides.inclusion_sigma_s.to_bits(),
+        0.0_f32.to_bits()
+    );
+    assert_eq!(
+        plain.material.overrides.edge_rounding_radius.to_bits(),
+        0.0_f32.to_bits()
+    );
+    assert_ne!(plain.finishes, FinishSpec::FrostedGirdle);
+
+    app.session.design.render_effects = StoneRenderEffects {
+        inclusion_sigma_s: 0.4,
+        edge_rounding_radius: 0.01,
+        girdle_frosted: true,
+        ..StoneRenderEffects::default()
+    };
+    let effected = spec_of(&app);
+    assert_eq!(
+        effected.material.overrides.inclusion_sigma_s.to_bits(),
+        0.4_f32.to_bits()
+    );
+    assert_eq!(
+        effected.material.overrides.edge_rounding_radius.to_bits(),
+        0.01_f32.to_bits()
+    );
+    assert_eq!(effected.finishes, FinishSpec::FrostedGirdle);
+}
+
 /// A failed start (an unsolved design) records its attempt: unchanged polls do not
 /// describe the scene again, and a change of the design does.
 #[test]
@@ -178,7 +230,13 @@ fn a_new_generation_restarts_and_a_failed_restart_is_recorded() {
     solve_now(&mut app);
     assert_eq!(maintain(&mut app, at(0)), Maintain::Started);
 
-    app.session.mark_unsaved();
+    // `mark_unsaved` leaves the generation alone (it only marks the save
+    // state), so the new generation comes from a design edit.
+    app.session
+        .apply(pleochroma_cut_core::Edit::SetGirdleDiameterMm {
+            girdle_diameter_mm: Some(6.0),
+        })
+        .expect("the edit applies");
     let before = prepare_calls();
     assert!(matches!(maintain(&mut app, at(1)), Maintain::Blocked(_)));
     assert!(prepare_calls() > before, "the new generation was described");

@@ -20,23 +20,36 @@
 //!
 //! [`LibraryEntry`] is the summary record: [`DiagramListItem`] plus the light
 //! `FacetingDiagramDetail`, tags and planner mark. Attachment bytes are a separate record
-//! ([`StoredFiles`]), never part of a listing.
+//! ([`StoredFiles`]), never part of a listing. The Rough Planner's measurement cache is a
+//! side record ([`PlannerMeasureRecord`]).
 
+use pleochroma_cut_core::rough_plan::measure::DesignMeasure;
 use pleochroma_vault::{
     local::{primary_design_attachment, search::SearchRecord},
     model::{
         FieldSet,
-        cut_progress::CutProgressMark,
         design_key::{catalogue_design_uuid, normalize_design_uuid},
-        design_lighting::DesignLighting,
-        design_variant::{DesignVariant, NewVariant, VariantSummary},
         detail::FacetingDiagramDetail,
         entry::{DiagramListItem, FacetingDiagramEntry, FullDiagramRecord},
         file::AttachedFile,
+        solid_extents::SOLID_EXTENTS_VERSION,
     },
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt};
+
+#[cfg(test)]
+use pleochroma_vault::model::{
+    cut_progress::CutProgressMark, design_lighting::DesignLighting, design_variant::NewVariant,
+};
+
+mod import;
+mod side_records;
+pub use import::{ImportPlan, LocalNames, StoreImport, plan_import, plan_import_among};
+pub use side_records::{
+    LightingRecord, MarkRecord, Thumbnail, VariantRecord, apply_mark, check_thumbnail, clean_note,
+    remove_mark, variant_summaries,
+};
 
 /// The url scheme of every design the library holds (`local://<file name>`).
 const LOCAL_URL_PREFIX: &str = "local://";
@@ -226,6 +239,8 @@ pub enum SideKind {
     CutProgress,
     /// The design's own lighting choice (one record per design).
     Lighting,
+    /// The design's cached Rough Planner measurement (one record per design).
+    PlannerMeasure,
 }
 
 impl SideKind {
@@ -236,6 +251,7 @@ impl SideKind {
             Self::Variant => "variant",
             Self::CutProgress => "cut",
             Self::Lighting => "lighting",
+            Self::PlannerMeasure => "planner",
         }
     }
 }
@@ -296,7 +312,9 @@ pub struct LibraryEntry {
     /// The display row. Its `ignored` field is the ignored mark.
     pub item: DiagramListItem,
     /// The detail row without bytes: ratios, designer, concave counts, the angle table. Its
-    /// `attached_files` is empty and its `diagram_image_data` is `None`.
+    /// `attached_files` is empty and its `diagram_image_data` is `None`: the diagram image's
+    /// bytes are an attachment row (an [`AttachedFile`] named `diagram_image_name`), see
+    /// [`StoredFiles`].
     pub detail: FacetingDiagramDetail,
     /// The flat tags, trimmed, de-duplicated and sorted.
     pub tags: Vec<String>,
@@ -404,13 +422,9 @@ impl LibraryEntry {
 
 /// Unix seconds of a `Date.now()` value (milliseconds); negative or non-finite reads as `0`.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a Date.now() value is about 1.8e12, far inside i64, and is floored first"
-)]
 pub fn ms_to_unix_seconds(ms: f64) -> i64 {
     if ms.is_finite() && ms > 0.0 {
-        (ms / 1000.0).floor() as i64
+        pleochroma::cast::f64_to_i64((ms / 1000.0).floor())
     } else {
         0
     }
@@ -439,6 +453,8 @@ fn list_item(
         volume: detail.volume.clone(),
         competition_diagram: detail.competition_diagram.clone(),
         ignored,
+        updated_at: None,
+        concave_tiers: 0,
     }
 }
 
@@ -467,229 +483,29 @@ pub fn design_attachment(files: &[AttachedFile]) -> Option<&AttachedFile> {
     primary_design_attachment(files)
 }
 
-mod import;
-pub use import::{ImportPlan, LocalNames, StoreImport, plan_import};
-
-// ---------------------------------------------------------------------------------------
-// Thumbnails
-// ---------------------------------------------------------------------------------------
-
-/// A cached PNG thumbnail with the stamp of what it was rendered from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Thumbnail {
-    /// The PNG file bytes.
-    pub png: Vec<u8>,
-    /// Text the page chooses (a hash or generation of the design it drew); a thumbnail whose
-    /// stamp differs from the design's current one is stale.
-    pub stamp: String,
+/// A design's cached Rough Planner measurement, stored as a side record (`<design id>/planner`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PlannerMeasureRecord {
+    /// The measuring rule version the measure came from (`SOLID_EXTENTS_VERSION`).
+    pub rule_version: u32,
+    /// The entry's `updated_ms` when the design was measured.
+    pub entry_updated_ms: f64,
+    /// The measured extents and convex hull.
+    pub measure: DesignMeasure,
 }
 
-/// Refuses a thumbnail that is not a PNG or is too large to be worth the quota.
-///
-/// # Errors
-///
-/// `png` is empty, larger than [`MAX_THUMBNAIL_BYTES`], or lacks the PNG signature.
-pub fn check_thumbnail(png: &[u8]) -> Result<(), StoreError> {
-    if png.is_empty() {
-        return Err(StoreError::invalid("the thumbnail is empty"));
-    }
-    if png.len() > MAX_THUMBNAIL_BYTES {
-        return Err(StoreError::invalid(format!(
-            "the thumbnail is {} bytes; the limit is {MAX_THUMBNAIL_BYTES}",
-            png.len()
-        )));
-    }
-    if !png.starts_with(&PNG_SIGNATURE) {
-        return Err(StoreError::invalid("the thumbnail is not a PNG"));
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------------------
-// Side data
-// ---------------------------------------------------------------------------------------
-
-/// A stored variant (the design text is kept here, the thumbnail beside it).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VariantRecord {
-    /// The variant's id (from the store's counter).
-    pub variant_id: i64,
-    /// The cutter's name.
-    pub name: String,
-    /// The variant this one was made from.
-    pub parent_variant_id: Option<i64>,
-    /// When it was made, Unix seconds.
-    pub created_at: i64,
-    /// The note, if any.
-    pub note: Option<String>,
-    /// The design as `.psdd` text.
-    pub design_text: String,
-}
-
-impl VariantRecord {
-    /// The record of `new` under `variant_id`, with the name and note trimmed.
-    ///
-    /// # Errors
-    ///
-    /// The trimmed name is empty, or the design text is.
-    pub fn from_new(new: &NewVariant<'_>, variant_id: i64) -> Result<Self, StoreError> {
-        let name = new.name.trim();
-        if name.is_empty() {
-            return Err(StoreError::invalid("a variant needs a name"));
-        }
-        if new.design_text.trim().is_empty() {
-            return Err(StoreError::invalid("a variant needs the design text"));
-        }
-        Ok(Self {
-            variant_id,
-            name: name.to_owned(),
-            parent_variant_id: new.parent_variant_id,
-            created_at: new.created_at,
-            note: clean_note(new.note),
-            design_text: new.design_text.to_owned(),
-        })
-    }
-
-    /// The list row of this record for `design_id`.
-    #[must_use]
-    pub fn summary(&self, design_id: &str) -> VariantSummary {
-        VariantSummary {
-            variant_id: self.variant_id,
-            design_uuid: design_id.to_owned(),
-            name: self.name.clone(),
-            parent_variant_id: self.parent_variant_id,
-            created_at: self.created_at,
-            note: self.note.clone(),
-        }
-    }
-
-    /// The variant with its design text.
-    #[must_use]
-    pub fn into_variant(self, design_id: &str) -> DesignVariant {
-        DesignVariant {
-            summary: VariantSummary {
-                variant_id: self.variant_id,
-                design_uuid: design_id.to_owned(),
-                name: self.name,
-                parent_variant_id: self.parent_variant_id,
-                created_at: self.created_at,
-                note: self.note,
-            },
-            design_text: self.design_text,
-        }
-    }
-}
-
-/// A note trimmed; blank means none.
+/// Whether `record` still describes `entry`: it came from the current measuring rule and the
+/// entry has not been edited since (`updated_ms` changes on every entry edit).
 #[must_use]
-pub fn clean_note(note: Option<&str>) -> Option<String> {
-    note.map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
+pub fn measure_is_current(record: &PlannerMeasureRecord, entry: &LibraryEntry) -> bool {
+    stamp_is_current(record.rule_version, record.entry_updated_ms, entry)
 }
 
-/// The variant summaries in id order, a parent that is not in the list read as `None`
-/// (the vault's rule for a variant whose parent was deleted).
+/// The rule of [`measure_is_current`] on a measurement's stamp alone: the measuring rule
+/// `rule_version` and the entry's `updated_ms` when the design was measured.
 #[must_use]
-pub fn variant_summaries(design_id: &str, mut records: Vec<VariantRecord>) -> Vec<VariantSummary> {
-    records.sort_by_key(|record| record.variant_id);
-    let known: BTreeSet<i64> = records.iter().map(|record| record.variant_id).collect();
-    records
-        .iter()
-        .map(|record| {
-            let mut summary = record.summary(design_id);
-            summary.parent_variant_id = summary
-                .parent_variant_id
-                .filter(|parent| known.contains(parent));
-            summary
-        })
-        .collect()
-}
-
-/// One step marked done, as stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarkRecord {
-    /// The tier (or concave tier) the step cuts.
-    pub step_key: String,
-    /// The fingerprint of the step's values when it was marked.
-    pub step_signature: String,
-    /// When it was marked, Unix seconds.
-    pub done_at: i64,
-}
-
-impl From<&CutProgressMark> for MarkRecord {
-    fn from(mark: &CutProgressMark) -> Self {
-        Self {
-            step_key: mark.step_key.clone(),
-            step_signature: mark.step_signature.clone(),
-            done_at: mark.done_at,
-        }
-    }
-}
-
-impl From<MarkRecord> for CutProgressMark {
-    fn from(record: MarkRecord) -> Self {
-        Self {
-            step_key: record.step_key,
-            step_signature: record.step_signature,
-            done_at: record.done_at,
-        }
-    }
-}
-
-/// Marks a step done: replaces the mark with the same step key, else appends.
-///
-/// # Errors
-///
-/// The step key is blank.
-pub fn apply_mark(marks: &mut Vec<MarkRecord>, mark: &CutProgressMark) -> Result<(), StoreError> {
-    if mark.step_key.trim().is_empty() {
-        return Err(StoreError::invalid("a step mark needs a step key"));
-    }
-    let record = MarkRecord::from(mark);
-    match marks.iter_mut().find(|m| m.step_key == record.step_key) {
-        Some(existing) => *existing = record,
-        None => marks.push(record),
-    }
-    Ok(())
-}
-
-/// Removes the mark of `step_key`; `true` when there was one.
-pub fn remove_mark(marks: &mut Vec<MarkRecord>, step_key: &str) -> bool {
-    let before = marks.len();
-    marks.retain(|m| m.step_key != step_key);
-    marks.len() != before
-}
-
-/// A design's lighting choice, as stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LightingRecord {
-    /// The preset the settings came from.
-    pub preset_name: String,
-    /// The settings text the page understands.
-    pub settings_json: String,
-    /// When it was stored, Unix seconds.
-    pub updated_at: i64,
-}
-
-impl From<&DesignLighting> for LightingRecord {
-    fn from(lighting: &DesignLighting) -> Self {
-        Self {
-            preset_name: lighting.preset_name.clone(),
-            settings_json: lighting.settings_json.clone(),
-            updated_at: lighting.updated_at,
-        }
-    }
-}
-
-impl From<LightingRecord> for DesignLighting {
-    fn from(record: LightingRecord) -> Self {
-        Self {
-            preset_name: record.preset_name,
-            settings_json: record.settings_json,
-            updated_at: record.updated_at,
-        }
-    }
+pub fn stamp_is_current(rule_version: u32, entry_updated_ms: f64, entry: &LibraryEntry) -> bool {
+    rule_version == SOLID_EXTENTS_VERSION && entry_updated_ms == entry.updated_ms
 }
 
 // ---------------------------------------------------------------------------------------

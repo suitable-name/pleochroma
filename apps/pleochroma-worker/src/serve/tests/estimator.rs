@@ -1,12 +1,13 @@
-//! A scene that asks for exit collection (protocol 42, `scene.estimator`) is served with it
+//! A scene that asks for exit collection (`scene.estimator`) is served with it
 //! through the real request loop: the frame equals the one-shot collect trace of the same samples
 //! and differs from the branching frame of the same scene.
 
-use super::fixtures::{DuplexHalf, final_only, read_stream_until_done, test_db, tiny_scene};
+use super::fixtures::{DuplexHalf, final_only, read_stream_until_done, test_db};
 use crate::{
     cli::ComputeMode,
     render_core,
     serve::connection::{ViewerContext, handle_viewer_connection},
+    test_support::scene_with,
 };
 use glam::Vec3;
 use pleochroma::{optics::raytracer::Estimator, renderer::gpu_backend::GpuBackend};
@@ -22,16 +23,6 @@ use std::{io::Cursor, sync::Arc};
 
 /// Samples per request.
 const SAMPLES: u32 = 4;
-
-/// A frame with enough stone pixels for the two estimators to differ.
-fn scene(estimator: Estimator) -> SceneState {
-    SceneState {
-        width: 16,
-        height: 16,
-        estimator,
-        ..tiny_scene()
-    }
-}
 
 /// Serves one `FinalOnly` request for `scene` on a CPU-only worker and returns its frame's sums.
 fn served_frame(scene: &SceneState) -> Vec<Vec3> {
@@ -63,11 +54,13 @@ fn served_frame(scene: &SceneState) -> Vec<Vec3> {
             own_lane: true,
             registry: None,
             cert_role: None,
+            peer_addr: None,
             coordinator: None,
             assets: None,
             jobs: None,
             admitted: None,
             batch: None,
+            timeouts: crate::serve::ConnectionTimeouts::default(),
         },
     )
     .unwrap();
@@ -92,8 +85,8 @@ fn agree(a: &[Vec3], b: &[Vec3]) -> bool {
 
 #[test]
 fn a_collect_scene_is_served_with_exit_collection() {
-    let collect = scene(Estimator::ExitCollection);
-    let branching = scene(Estimator::Branching);
+    let collect = scene_with(Estimator::ExitCollection);
+    let branching = scene_with(Estimator::Branching);
     let served = served_frame(&collect);
     let reference = render_core::trace_samples(&collect, 0, SAMPLES, 2);
     assert!(

@@ -1,4 +1,4 @@
-//! Tests of M10, the removal of a weak tier (blueprint 3.5), on the standard round brilliant.
+//! Tests of M10, the removal of a weak tier, on the standard round brilliant.
 
 use super::{GIRDLE, LOWER_GIRDLE, brilliant_base};
 use crate::{
@@ -10,7 +10,8 @@ use crate::{
             remove::{RemovalParams, WeakTierRemoval, build},
         },
         types::{
-            ExploreOptions, GateFailure, GateFailureKind, GirdleState, MoveFamily, WeaknessKind,
+            ExploreOptions, GateFailure, GateFailureKind, GirdleState, MoveFamily, Switch,
+            Switches, WeaknessKind,
         },
     },
     orbit::{OrbitUnit, orbit_units},
@@ -115,7 +116,7 @@ fn the_options_switch_the_move_off() {
     let base = brilliant_base();
     let mut limits = SeedLimits::new(8);
     limits.options = ExploreOptions {
-        remove_or_merge: false,
+        switches: Switches::ALL_ON.with(Switch::RemoveOrMerge, false),
         ..ExploreOptions::default()
     };
     assert_eq!(WeakTierRemoval.seeds(&base, &limits), [] as [Seed; 0]);

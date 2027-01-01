@@ -3,7 +3,7 @@ use std::f64::consts::PI;
 use glam::DVec3;
 
 use super::{
-    DesignHull, EXACT_LEVEL, EXACT_ORIENTATIONS, EXACT_SPINS, PoseLimits, SCREEN_LEVEL,
+    DesignHull, EXACT_LEVEL, EXACT_ORIENTATIONS, EXACT_SPINS, Objective, PoseLimits, SCREEN_LEVEL,
     SCREEN_ORIENTATIONS, SCREEN_SPINS, SingleFit, StonePose, fit_shortlisted, fit_single_stones,
     merge_fits,
     orient::{Quat, generate_orientations},
@@ -557,11 +557,8 @@ fn test_shortlist_is_global_sorted_and_capped() {
     let score_of = |id: i64| scores.iter().find(|s| s.0 == id).expect("known id").1;
     for pair in picked.windows(2) {
         let (a, b) = (score_of(pair[0]), score_of(pair[1]));
-        #[expect(
-            clippy::float_cmp,
-            reason = "scores are small exact integers (i % 10); ties are exact"
-        )]
-        let ordered = a > b || (a == b && pair[0] < pair[1]);
+        // Scores are small exact integers (i % 10), so a tie is an exact `total_cmp` tie.
+        let ordered = a > b || (a.total_cmp(&b).is_eq() && pair[0] < pair[1]);
         assert!(ordered, "order broken at {pair:?}");
     }
     let worst_kept = picked
@@ -709,7 +706,7 @@ fn test_polish_never_decreases_scale() {
         if k_start <= 0.0 {
             continue;
         }
-        let (k_end, _, quat_end) = polish_orientation(
+        let (k_end, _, quat_end, _) = polish_orientation(
             orient.quat,
             k_start,
             t_start,
@@ -719,6 +716,7 @@ fn test_polish_never_decreases_scale() {
             PoseLimits {
                 guard: None,
                 cone: None,
+                objective: Objective::Volume,
             },
         );
         assert!(

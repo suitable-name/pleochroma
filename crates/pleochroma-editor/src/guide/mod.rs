@@ -1,21 +1,23 @@
 //! Guided tutorials: the data model of a [`Guide`], its goals and the registry of guides.
 //!
-//! This covers the steps of a guide, the goals that complete a step, the worked example's
-//! static step content ([`steps`]) and the completion predicates behind its automatic
-//! advance ([`goal_reached`]).
+//! This covers the steps of a guide, the goals that complete a step, and the worked example's
+//! static step content ([`steps`]), whose goals [`goal_from_completion`] builds and
+//! [`goal_met`] judges like every other guide's.
 //!
 //! # Modules
 //!
 //! - [`steps`]: the worked example's ten static steps, shared with the web app (which
 //!   indexes [`STEPS`] and pins its wording against it), and the lock [`Group`]s.
 //! - `model`: [`Guide`], [`GuideStep`], [`GuideCategory`], [`StartingState`].
+//! - `label` projects authored controls and keeps literal design data separate in [`GuideText`].
+//! - `facts` records current UI state in [`GuideFacts`] for [`UiFact`] goals.
 //! - `goal`: [`Goal`] (what completes a step) and the pure [`goal_met`].
 //! - `catalog`: the built-in guides ([`worked_example_guide`], the welcome tour), the
 //!   [`GuideCatalog`] that also holds guides generated at run time, and the lists of valid
 //!   [`HIGHLIGHT_TARGETS`] and [`EVENTS`].
 //! - `start`: what a [`StartingState`] asks of the editor ([`plan_start`], with the design a
-//!   lesson is cut from, [`lesson_start_spec`]) and how a UI waits for a design it asked for
-//!   ([`launch_status`]).
+//!   lesson is cut from, [`lesson_start_spec`], and the reason a start is blocked,
+//!   [`start_block_reason`]) and how a UI waits for a design it asked for ([`launch_status`]).
 //! - `listing`: the tutorial browser's rows, search and "Done" bookkeeping.
 //! - `build_this_design`: [`build_this_design_guide`], the lesson that rebuilds a library
 //!   design from an empty one (with `build_text`, its wording and number formats, and
@@ -24,9 +26,9 @@
 //!   (the step done for them through the editor's own paths), with the recipes derived from
 //!   a step's goal ([`default_perform`]) and `perform_table`, the recipes listed by guide id
 //!   and step title.
-//! - `web_offer`: which lessons the browser build offers ([`WebFeatures`],
-//!   [`is_offered_on_web`]) and the per-lesson overlay of web wording ([`Guide::for_platform`],
-//!   [`web_view`]). The catalogue itself stays one unfiltered, desktop-worded list.
+//! - `web_offer`: which lessons the browser build offers ([`WebLibrary`],
+//!   [`GuideCatalog::is_offered_on_web`]) and the web wording of each lesson
+//!   ([`Guide::for_platform`], [`web_view`]). The catalogue retains the desktop text.
 //!
 //! A UI owns navigation (start/next/back/close, the short "Done" moment before an
 //! automatic advance) and every control lock, driven by the current step's allowed
@@ -39,15 +41,19 @@ mod build_text;
 mod build_this_design;
 mod catalog;
 mod curriculum;
+mod facts;
 mod goal;
+mod label;
 mod listing;
 mod model;
 mod perform;
 mod perform_table;
 mod rebuilt;
 mod stage;
+mod stage_focus;
 mod start;
 pub mod steps;
+mod target_place;
 mod tour;
 mod tutorials;
 mod web_offer;
@@ -81,45 +87,52 @@ pub use catalog::{
     static_guides, worked_example_guide,
 };
 pub use curriculum::CURRICULUM;
+use facts::valid_view_mode;
+pub use facts::{GuideFacts, HistoryView, InspectorTab, Interface, OptimizeView, UiFact};
 pub use goal::{Goal, GoalContext, MeetKind, goal_met};
+pub use label::{GuideText, control_names, outside_marks, screen_text};
 pub use listing::{
     BrowserRow, browser_rows, completed_count, matches_terms, progress_text, query_terms,
     record_completion, start_label, steps_text,
 };
 pub use model::{
-    BUILD_ID_PREFIX, Guide, GuideCategory, GuideStep, Platform, StartingState, is_valid_guide_id,
+    BUILD_ID_PREFIX, Guide, GuideCategory, GuideStep, Platform, StartingState, StepField,
+    is_valid_guide_id,
 };
 pub use perform::{
-    CMD_ADOPT_ALL, CMD_COMPARE, CMD_DELETE, CMD_DUPLICATE, CMD_MOVE_DOWN, CMD_MOVE_UP, CMD_SOLVE,
-    CMD_UNDO, COMMANDS as PERFORM_COMMANDS, Perform, StepSeries, TierEntry, TierSave,
-    concave_position, default_perform, resolve_tier, tier_position,
+    CMD_ADOPT_ALL, CMD_COMPARE, CMD_DELETE, CMD_DUPLICATE, CMD_MOVE_DOWN, CMD_MOVE_UP,
+    CMD_SNAPSHOT, CMD_SOLVE, CMD_UNDO, COMMANDS as PERFORM_COMMANDS, ConcaveEntry, FacetAction,
+    Perform, StepSeries, TierAction, TierEffect, TierEntry, TierGesture, TierSave,
+    concave_position, default_perform, resolve_concave, resolve_tier, tier_position,
 };
+pub(crate) use rebuilt::lesson_compare_rows;
 pub use rebuilt::{MAST_FLOOR, mast_within};
 pub use stage::{
     CameraFocus, LibraryPanel, Stage, StageOverride, StageView, opening_stage, stage_for,
 };
 pub use start::{
-    EMPTY_START_PREFORM, LIBRARY_GRACE_TICKS, LaunchObservation, LaunchStatus, NEEDS_A_DESIGN,
-    StartPlan, launch_status, lesson_start_spec, plan_start,
+    EMPTY_START_PREFORM, LaunchObservation, LaunchStatus, NEEDS_A_DESIGN, StartPlan, launch_status,
+    lesson_start_spec, plan_start, start_block_reason,
 };
 pub use steps::{ALL_GROUPS, EIGHT_FOLD_INDICES, Group, STEPS, Step};
+pub use target_place::{SidePanelTab, TargetPlace, target_place};
 pub use tour::{WELCOME_TOUR_ID, welcome_tour_guide};
-pub use tutorials::{TIERS_MULTI_SELECTED, solving_events, viewing_events};
+pub use tutorials::{TIERS_MULTI_SELECTED, TUTORIALS_OPENED, solving_events, viewing_events};
 pub use web_offer::{
-    DESKTOP_ONLY_PHRASES, GoalFix, GuideOverlay, StepOverlay, TextEdit, WEB_LESSONS,
-    WEB_ONLY_TARGETS, WEB_TEXT_ONLY_TARGETS, WebClass, WebFeature, WebFeatures, WebLesson,
-    is_offered_on_web, web_adapt, web_lesson, web_offered_ids, web_target, web_text_problems,
+    DESKTOP_ONLY_PHRASES, GoalFix, GuideOverlay, PARKED_FILES, STONE_TAB_DESKTOP_PARTS,
+    StepOverlay, TextEdit, WEB_ADVANCED_ONLY, WEB_LESSONS, WEB_ONLY_TARGETS, WEB_TEXT_ONLY_TARGETS,
+    WebClass, WebLesson, WebLibrary, is_offered_on_web, web_adapt, web_lesson, web_text_problems,
     web_view,
 };
-
-use pleochroma_cut_core::Design;
 
 /// The completion key of a reading step: it never completes from state, only
 /// through its own Next/Finish button.
 pub const MANUAL: &str = "manual";
 
-/// Completion key reported by the New Design action itself (an event, not a state
-/// [`goal_reached`] could read back afterwards).
+/// Completion key reported by the New Design action itself.
+///
+/// It is the event the New Design action raises: the walkthrough's first step waits for it
+/// together with the fresh 96-tooth, 8-fold, mirrored design it must produce.
 pub const NEW_DESIGN_CREATED: &str = "new_design_created";
 
 /// How far a tier's angle may sit from the step's number and still count: the
@@ -129,72 +142,9 @@ const ANGLE_TOLERANCE_DEG: f64 = 0.05;
 /// How far an index may sit from the expected gear position and still count.
 const INDEX_TOLERANCE: f64 = 1e-6;
 
-/// Whether `design` (plus `solved_closed`: the editor's own solve verdict is
-/// "solved", i.e. a closed solid) meets the goal named by completion key `key`.
-///
-/// `false` for every key that is not a state goal -- [`MANUAL`], and
-/// [`NEW_DESIGN_CREATED`], which a UI reports as an event.
-#[must_use]
-pub fn goal_reached(key: &str, design: &Design, solved_closed: bool) -> bool {
-    match key {
-        "material:Diamond" => design
-            .material
-            .name
-            .as_deref()
-            .is_some_and(|name| name.trim().eq_ignore_ascii_case("Diamond")),
-        // A zero-tier design "solves" to its bare preform -- not the stone the
-        // walkthrough is asking for.
-        "solved_closed" => solved_closed && !design.tiers.is_empty(),
-        "yield_applied" => design.girdle_diameter_mm.is_some(),
-        NEW_DESIGN_CREATED => false,
-        _ => key
-            .strip_prefix("tier_named:")
-            .is_some_and(|name| has_expected_tier(design, name)),
-    }
-}
-
-/// The completion key to report through the UI's `notify` for the guide's step
-/// `step_index`, or `None` when its goal is not reached (or the index is past the end).
-///
-/// The one place both apps turn "the design as it is now" into "this step is done":
-/// they call it after every change to the design or its solve, with `solved_closed`
-/// the editor's own verdict (a "solved" state that is not a problem).
-#[must_use]
-pub fn reached_completion(
-    step_index: usize,
-    design: &Design,
-    solved_closed: bool,
-) -> Option<&'static str> {
-    let step = STEPS.get(step_index)?;
-    goal_reached(step.completion, design, solved_closed).then_some(step.completion)
-}
-
-/// The angle and index list the walkthrough asks for when naming tier `name`, or
-/// `None` for a name no step uses.
-fn expected_tier(name: &str) -> Option<(f64, &'static [f64])> {
-    match name {
-        "G1" => Some((90.0, &EIGHT_FOLD_INDICES)),
-        "P1" => Some((-40.0, &EIGHT_FOLD_INDICES)),
-        "C1" => Some((34.5, &EIGHT_FOLD_INDICES)),
-        "T" => Some((0.0, &[])),
-        _ => None,
-    }
-}
-
-/// Whether `design` has a tier named `name` at that step's angle (within
-/// [`ANGLE_TOLERANCE_DEG`]) with exactly that step's indices.
-fn has_expected_tier(design: &Design, name: &str) -> bool {
-    let Some((angle, indices)) = expected_tier(name) else {
-        return false;
-    };
-    let gear = f64::from(design.meta.gear_teeth_abs());
-    design.tiers.iter().any(|tier| {
-        tier.names()
-            .into_iter()
-            .any(|n| n.trim().eq_ignore_ascii_case(name))
-            && (tier.angle_deg - angle).abs() <= ANGLE_TOLERANCE_DEG
-            && same_index_set(&tier.indices, indices, gear)
-    })
+/// A yield step needs a positive, finite girdle width in millimeters.
+fn valid_girdle_width(mm: f64) -> bool {
+    mm.is_finite() && mm > 0.0
 }
 
 /// Whether `actual` and `expected` are the same gear positions, `gear` teeth

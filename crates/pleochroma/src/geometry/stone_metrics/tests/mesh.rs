@@ -1,16 +1,20 @@
 //! [`build_solid_mesh`] coverage: agreement with `measure_solid`'s volume,
 //! determinism, and the `Unbounded`/`Degenerate` status variants.
 
+pub(super) const SOURCE: &str = file!();
+
 use glam::DVec3;
 
 use super::{
     assert_mesh_matches_measure_solid, assert_watertight, mesh_divergence_volume,
     planes_from_asc_schedule,
 };
-use crate::geometry::stone_metrics::{SolidStatus, build_solid_mesh, measure_solid};
+use crate::geometry::stone_metrics::{
+    SolidStatus, build_solid_mesh, build_solid_mesh_owned, measure_solid,
+};
 
 #[test]
-fn build_solid_mesh_matches_measure_solid_on_a_plain_box() {
+pub(super) fn build_solid_mesh_matches_measure_solid_on_a_plain_box() {
     assert_mesh_matches_measure_solid(
         &[
             (DVec3::X, 1.0),
@@ -24,8 +28,118 @@ fn build_solid_mesh_matches_measure_solid_on_a_plain_box() {
     );
 }
 
+/// A cut plane that lies in a preform wall owns the wall's face: the mesh files the face
+/// under the cut plane's id, so the picker, the tint and the hover name the cut. The plain
+/// builder keeps the first of the two coincident planes, the preform's, and files it there.
+/// Everything else about the two meshes is identical.
 #[test]
-fn build_solid_mesh_matches_measure_solid_on_a_hip_roofed_block() {
+fn a_cut_plane_in_a_preform_wall_owns_the_face() {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    // Planes 0..6: the preform box. Plane 6 lies in the +X wall (a girdle at the wall);
+    // plane 7 is a real chamfer cut of the +X +Y edge.
+    let planes = [
+        (DVec3::X, 1.0),
+        (DVec3::NEG_X, 1.0),
+        (DVec3::Y, 0.6),
+        (DVec3::NEG_Y, 0.6),
+        (DVec3::Z, 1.0),
+        (DVec3::NEG_Z, 1.0),
+        (DVec3::X, 1.0),
+        (DVec3::new(s, s, 0.0), s * 1.4),
+    ];
+    let preform = 6;
+    let SolidStatus::Closed(plain) = build_solid_mesh(&planes) else {
+        panic!("the box closes");
+    };
+    let SolidStatus::Closed(owned) = build_solid_mesh_owned(&planes, preform) else {
+        panic!("the box closes");
+    };
+    let ids = |mesh: &crate::geometry::stone_metrics::SolidMesh| -> Vec<usize> {
+        let mut ids: Vec<usize> = mesh.rings.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    // The plain builder: the wall's face is the preform's (id 0), the cut plane (6) has none.
+    assert!(ids(&plain).contains(&0));
+    assert!(!ids(&plain).contains(&6));
+    // The ownership rule: the cut's (6), and the preform's id 0 is not drawn.
+    assert!(
+        ids(&owned).contains(&6),
+        "the face carries the cut plane's id"
+    );
+    assert!(
+        !ids(&owned).contains(&0),
+        "the preform's wall id is not drawn"
+    );
+    // The chamfer, an ordinary cut, keeps its own id; the other walls keep theirs.
+    assert!(ids(&owned).contains(&7));
+    for wall in 1..6 {
+        assert!(ids(&owned).contains(&wall), "wall {wall}");
+    }
+    // Same faces, same geometry: only the owner of the one face moved.
+    assert_eq!(owned.rings.len(), plain.rings.len());
+    assert_eq!(owned.positions, plain.positions);
+    assert_eq!(owned.indices, plain.indices);
+    let renamed: Vec<usize> = plain
+        .facet_id
+        .iter()
+        .map(|&id| if id == 0 { 6 } else { id })
+        .collect();
+    assert_eq!(owned.facet_id, renamed);
+    // Without a preform count the rule is the plain one.
+    let SolidStatus::Closed(again) = build_solid_mesh_owned(&planes, 0) else {
+        panic!("the box closes");
+    };
+    assert_eq!(
+        again.facet_id, plain.facet_id,
+        "no preform count is the plain rule"
+    );
+}
+
+/// A real cut plane's offset is rounded to `f32` while the preform's wall is `f64`, so a cut
+/// that lies in a wall differs from it by about `1e-8`: not an exact repeat (that test is
+/// `1e-9` relative), so the pair reaches the rounded-cut alias rule and its ownership rule. The
+/// cut owns the face whether its offset is above the wall's (the wall binds) or below it
+/// (the cut binds), and the geometry is the plain build's.
+///
+/// Fails when the ownership branches of the rounded-cut alias rule are removed: the face is then
+/// filed under the wall's id 0 (offset above) or follows the smaller offset alone.
+#[test]
+fn a_rounded_cut_plane_in_a_preform_wall_owns_the_face_through_the_near_parallel_merge() {
+    // 0.67 as f32 is above 0.67 as f64; 0.7 as f32 is below 0.7 as f64.
+    for (name, wall_at, cut_at) in [
+        ("cut above the wall", 0.67, f64::from(0.67_f32)),
+        ("cut below the wall", 0.7, f64::from(0.7_f32)),
+    ] {
+        let planes = [
+            (DVec3::X, wall_at),
+            (DVec3::NEG_X, 1.0),
+            (DVec3::Y, 0.6),
+            (DVec3::NEG_Y, 0.6),
+            (DVec3::Z, 1.0),
+            (DVec3::NEG_Z, 1.0),
+            (DVec3::X, cut_at),
+        ];
+        assert!(
+            (wall_at - cut_at).abs() > 1e-9 * wall_at,
+            "{name}: beyond the exact-repeat test"
+        );
+        let SolidStatus::Closed(plain) = build_solid_mesh(&planes) else {
+            panic!("{name}: the box closes");
+        };
+        let SolidStatus::Closed(owned) = build_solid_mesh_owned(&planes, 6) else {
+            panic!("{name}: the box closes");
+        };
+        let ids: Vec<usize> = owned.rings.iter().map(|(id, _)| *id).collect();
+        assert!(ids.contains(&6), "{name}: the face is the cut's: {ids:?}");
+        assert!(!ids.contains(&0), "{name}: not the wall's: {ids:?}");
+        assert_eq!(owned.positions, plain.positions, "{name}: same geometry");
+        assert_eq!(owned.rings.len(), plain.rings.len(), "{name}: same faces");
+    }
+}
+
+#[test]
+pub(super) fn build_solid_mesh_matches_measure_solid_on_a_hip_roofed_block() {
     let s = std::f64::consts::FRAC_1_SQRT_2;
     assert_mesh_matches_measure_solid(
         &[
@@ -43,8 +157,39 @@ fn build_solid_mesh_matches_measure_solid_on_a_hip_roofed_block() {
     );
 }
 
+/// The apex of a tessellated cone is a cluster of exact vertices closer
+/// together than their rounding. Face rings chained from shared edges order the cluster the
+/// same way in every face, so the swept bicone and the plain one close at every segment
+/// count, with the volume of their polytope.
 #[test]
-fn build_solid_mesh_matches_measure_solid_on_a_real_schedule() {
+pub(super) fn a_cone_apex_of_near_coincident_corners_closes_the_shell() {
+    use crate::geometry::{
+        stone_metrics::{TOOL_SEGMENTS, tessellate_tool},
+        tool::{ToolPrimitive, ToolSweep},
+    };
+    let centre = glam::Vec3::new(0.2, -0.1, 0.4);
+    let axis = glam::Vec3::new(0.3, -0.5, 0.8).normalize();
+    let bicone = ToolPrimitive::bicone(centre, axis, 0.5, 0.6);
+    for tool in [
+        bicone,
+        bicone.with_sweep(ToolSweep::AlongAxis, 0.35, glam::Vec3::ZERO),
+    ] {
+        for segments in [TOOL_SEGMENTS, 8] {
+            let planes = tessellate_tool(&tool, segments);
+            let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+                panic!("{tool:?} at {segments} segments must close");
+            };
+            assert_watertight(&mesh, "bicone");
+            let measured = measure_solid(&planes)
+                .expect("a closed bicone measures")
+                .volume;
+            assert!(measured > 0.0, "volume {measured}");
+        }
+    }
+}
+
+#[test]
+pub(super) fn build_solid_mesh_matches_measure_solid_on_a_real_schedule() {
     let Some(bench) = bench_design() else {
         return;
     };
@@ -169,7 +314,11 @@ fn build_solid_mesh_reports_degenerate_for_zero_volume() {
             volume,
         } => {
             assert_eq!(vertex_count, 4);
-            assert_eq!(volume, Some(0.0));
+            // The four side faces of the flat box have two corners each and
+            // no ring, so the boundary is not a closed shell and carries no accepted volume
+            // (`volume_from_rings`): `None`, as `SolidStatus::Degenerate` documents for a sum
+            // that is not a real volume.
+            assert_eq!(volume, None);
         }
         other => panic!("expected Degenerate, got {other:?}"),
     }
@@ -233,4 +382,23 @@ fn bench_design() -> Option<String> {
     Some(format!(
         "GemCad 5.0\ng 96 0.0\ny 6 y\nI 1.72\nH Bench design\n{tiers}a 0.000000 0.44000000 n T\n"
     ))
+}
+
+/// A mesh with more vertices than a `u32` index holds is refused, not a panic: the fan
+/// extent of a count past the limit is `None`, and the status for it is not `Closed`. Tested
+/// on the counts, not on a mesh that size.
+#[test]
+fn a_mesh_past_the_u32_index_range_is_refused_not_a_panic() {
+    use crate::geometry::stone_metrics::mesh::fan_extent;
+    let max = usize::try_from(u32::MAX).expect("a 64-bit target");
+    assert_eq!(fan_extent(0, 3), Some((0, 3)));
+    assert_eq!(fan_extent(10, 4), Some((10, 4)));
+    // The last fan index is `base + k`: it must fit as well.
+    assert_eq!(fan_extent(max - 4, 4), Some((u32::MAX - 4, 4)));
+    assert_eq!(fan_extent(max - 3, 4), None, "base + k would pass u32::MAX");
+    // Past `u32` only exists where `usize` is wider.
+    if let Some(over) = max.checked_add(1) {
+        assert_eq!(fan_extent(over, 3), None, "the vertex count is past u32");
+        assert_eq!(fan_extent(0, over), None, "the ring is past u32");
+    }
 }

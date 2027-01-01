@@ -22,6 +22,7 @@
 //! relaxed access is enough and compiles to plain loads and stores.
 
 use super::{GBuffers, SIGMA_EPS};
+use crate::share_out::share_out;
 use glam::Vec3;
 use std::{
     any::Any,
@@ -89,12 +90,8 @@ pub(super) fn unit_normal_or_zero(n: Vec3) -> Vec3 {
 #[inline]
 pub(super) fn cos_pow(base: f32, power: f32) -> f32 {
     if power >= 0.0 && power.fract() == 0.0 && power <= u32::MAX as f32 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "power is a non-negative whole number no larger than u32::MAX, checked just above"
-        )]
-        let int_power = power as u32;
+        // `power` is a non-negative whole number no larger than `u32::MAX`, checked just above.
+        let int_power = crate::cast::f32_to_u32(power);
         if int_power.is_power_of_two() {
             let squarings = int_power.trailing_zeros();
             let mut v = base;
@@ -193,7 +190,7 @@ impl SharedColors {
 
     /// Reads texel `idx`.
     #[inline]
-    fn load(&self, idx: usize) -> Vec3 {
+    pub(super) fn load(&self, idx: usize) -> Vec3 {
         let [x, y, z] = &self.texels[idx];
         Vec3::new(
             f32::from_bits(x.load(Ordering::Relaxed)),
@@ -204,7 +201,7 @@ impl SharedColors {
 
     /// Writes texel `idx`.
     #[inline]
-    fn store(&self, idx: usize, value: Vec3) {
+    pub(super) fn store(&self, idx: usize, value: Vec3) {
         let [x, y, z] = &self.texels[idx];
         x.store(value.x.to_bits(), Ordering::Relaxed);
         y.store(value.y.to_bits(), Ordering::Relaxed);
@@ -214,12 +211,22 @@ impl SharedColors {
     /// Overwrites the leading texels with `source`, on up to `threads` threads.
     pub(super) fn fill_from(&self, source: &[Vec3], threads: usize, cancel: &AtomicBool) -> bool {
         let len = source.len().min(self.texels.len());
+        #[cfg(test)]
+        let audit = crate::renderer::thread_audit::WorkAudit::active(
+            crate::renderer::thread_audit::Stage::DenoiseCopy,
+        );
         let complete = par_ranges(len, threads, &|range| {
+            #[cfg(test)]
+            let audited = range.clone();
             for (step, idx) in range.enumerate() {
                 if step % 1024 == 0 && cancel.load(Ordering::Relaxed) {
                     return false;
                 }
                 self.store(idx, source[idx]);
+            }
+            #[cfg(test)]
+            if let Some(audit) = &audit {
+                audit.completed(0, audited);
             }
             true
         });
@@ -259,22 +266,10 @@ pub(super) fn par_ranges(
         return work(0..len);
     }
     let per_thread = len.div_ceil(threads);
-    let mut complete = true;
-    thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                let range = (t * per_thread).min(len)..((t + 1) * per_thread).min(len);
-                scope.spawn(move || work(range))
-            })
-            .collect();
-        for handle in handles {
-            match handle.join() {
-                Ok(done) => complete &= done,
-                Err(payload) => resume_unwind(payload),
-            }
-        }
-    });
-    complete
+    let ranges = (0..threads)
+        .map(|t| (t * per_thread).min(len)..((t + 1) * per_thread).min(len))
+        .collect();
+    share_out(ranges, work).into_iter().all(|done| done)
 }
 
 /// [`par_ranges`] over disjoint mutable chunks of `items`: `work(start, chunk)` gets the index of
@@ -289,21 +284,12 @@ pub(super) fn par_chunks_mut<T: Send>(
         return work(0, items);
     }
     let per_thread = items.len().div_ceil(threads);
-    let mut complete = true;
-    thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .chunks_mut(per_thread)
-            .enumerate()
-            .map(|(t, chunk)| scope.spawn(move || work(t * per_thread, chunk)))
-            .collect();
-        for handle in handles {
-            match handle.join() {
-                Ok(done) => complete &= done,
-                Err(payload) => resume_unwind(payload),
-            }
-        }
-    });
-    complete
+    let chunks = items.chunks_mut(per_thread).enumerate().collect();
+    share_out(chunks, |(t, chunk): (usize, &mut [T])| {
+        work(t * per_thread, chunk)
+    })
+    .into_iter()
+    .all(|done| done)
 }
 
 /// The centre pixel's own guide values, read once per output pixel.
@@ -433,15 +419,17 @@ fn filter_rows(
     tap: &TapConstants<'_>,
     rows: Range<usize>,
     cancel: &AtomicBool,
-) {
+) -> usize {
+    let end = rows.end;
     for y in rows {
         if cancel.load(Ordering::Relaxed) {
-            return;
+            return y;
         }
         for x in 0..g.width {
             dst.store(y * g.width + x, atrous_pixel(src, g, x, y, stride, tap));
         }
     }
+    end
 }
 
 /// What a caught panic carries.
@@ -663,9 +651,13 @@ pub(super) fn run_passes(
     let bands = height.div_ceil(rows_per_band);
     let passes = num_passes as usize;
 
+    #[cfg(test)]
+    let audit = crate::renderer::thread_audit::WorkAudit::active(
+        crate::renderer::thread_audit::Stage::DenoiseFilter,
+    );
     let run_band = |pass: usize, band: usize| {
         let first = band * rows_per_band;
-        filter_rows(
+        let end = filter_rows(
             &buffers[pass & 1],
             &buffers[(pass & 1) ^ 1],
             g,
@@ -674,6 +666,14 @@ pub(super) fn run_passes(
             first..(first + rows_per_band).min(height),
             cancel,
         );
+        #[cfg(test)]
+        if let Some(audit) = &audit {
+            audit.completed(pass, first..end);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = end;
+        }
     };
 
     if bands == 1 {
@@ -689,10 +689,46 @@ pub(super) fn run_passes(
     (!cancel.load(Ordering::Relaxed)).then_some(passes & 1)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod copy_work_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_refused_helper_changes_no_result() {
+        let len = 4 * PARALLEL_COPY_MIN;
+        let run = || {
+            let marks: Vec<AtomicUsize> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            let ranges = par_ranges(len, 4, &|range| {
+                for mark in &marks[range] {
+                    mark.fetch_add(1, Ordering::SeqCst);
+                }
+                true
+            });
+            let mut items = vec![0_usize; len];
+            let chunks = par_chunks_mut(&mut items, 4, &|start, chunk| {
+                for (step, item) in chunk.iter_mut().enumerate() {
+                    *item = start + step;
+                }
+                true
+            });
+            let marks: Vec<usize> = marks.iter().map(|m| m.load(Ordering::SeqCst)).collect();
+            let last_fails = par_chunks_mut(&mut items.clone(), 4, &|start, chunk| {
+                start + chunk.len() < len
+            });
+            (ranges, chunks, last_fails, marks, items)
+        };
+        let expected = run();
+        assert!(expected.0 && expected.1 && !expected.2);
+        assert!(expected.3.iter().all(|&mark| mark == 1));
+        assert!(expected.4.iter().copied().eq(0..len));
+        let refused = crate::share_out::refuse_helpers(0);
+        assert_eq!(run(), expected);
+        assert_eq!(refused.refused(), 3);
+    }
 
     /// Every band of every pass runs exactly once, and a pass never starts before the
     /// previous one has fully finished.

@@ -9,7 +9,9 @@ use crate::hdr::MAX_HDR_FILE_BYTES;
 ///
 /// A design file (`.psdd`, `.asc`, `.gem`, `.gcs`) is a few kilobytes; the
 /// limit only stops a wrong file (a video, say) from being copied into memory.
-pub const MAX_DESIGN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// It is the desktop's limit for a schedule. The phone and the browser keep it for every
+/// kind, a `.psdd` too, because they copy the file into a smaller memory.
+pub const MAX_DESIGN_FILE_BYTES: u64 = pleochroma_vault::local::MAX_SCHEDULE_FILE_BYTES;
 
 /// The most bytes the page reads from a file: the `.hdr` cap for an environment map,
 /// [`MAX_DESIGN_FILE_BYTES`] for anything else.
@@ -33,7 +35,7 @@ pub fn size_refusal(name: &str, size_bytes: f64, is_hdr: bool) -> Option<String>
         return None;
     }
     let kind = if is_hdr {
-        "environment maps"
+        "HDR maps"
     } else {
         "design files"
     };
@@ -52,6 +54,10 @@ mod tests {
     fn the_limits_are_the_documented_ones() {
         assert_eq!(read_limit_bytes(true), 64 * 1024 * 1024);
         assert_eq!(read_limit_bytes(false), 16 * 1024 * 1024);
+        assert_eq!(
+            MAX_DESIGN_FILE_BYTES,
+            pleochroma_vault::local::MAX_SCHEDULE_FILE_BYTES
+        );
     }
 
     #[test]
@@ -73,9 +79,11 @@ mod tests {
         // Over the design limit but fine for a map; refused as a design file.
         assert!(size_refusal("sky.asc", 20_000_000.0, false).is_some());
         let message = size_refusal("huge.hdr", limit * 2.0, true).expect("refused");
-        assert!(message.contains("environment maps"), "{message}");
-        assert!(message.contains("64 MiB"), "{message}");
-        assert!(message.contains("128.0 MiB"), "{message}");
+        assert_eq!(
+            message,
+            "\"huge.hdr\" is 128.0 MiB; HDR maps are limited to 64 MiB in the browser, so it \
+             was not read."
+        );
     }
 
     #[test]

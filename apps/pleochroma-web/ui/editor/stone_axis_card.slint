@@ -1,0 +1,344 @@
+import { Slider } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { GuideLockTip } from "../components/guide_lock.slint";
+import { Pills } from "../components/render_settings_panel.slint";
+import { InfoLine } from "inspector_widgets.slint";
+import { AxisCardModel } from "stone_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+// The Stone tab's Crystal Axis card (`StoneAxisCard`): the direction of the stone's principal
+// crystal axis (the c axis of a uniaxial stone, gamma of a biaxial one), measured from the
+// table normal (tilt, 0 to 90 degrees) and around it (azimuth, 0 to 360 degrees). "As
+// Material" renders the material's own axis (or the default a custom material stores); "Set
+// for This Stone" takes the tilt and azimuth below and saves them in the design. For a
+// biaxial material a Second Axis turns the other two principal directions around the crystal
+// axis, and the presets named by the colors they give look through the table. Every choice is
+// one undoable design edit (`src/editor/stone/axis.rs`); the sliders coalesce a gesture into
+// one undo step. The words are the desktop's (`apps/pleochroma-cut/ui/components/settings_dialog/
+// crystal_axis_section.slint`). The card is not behind Advanced; every control is gated by
+// `GuideModel.allows-design-settings()`.
+
+// A setting's name with the tooltip that says what it does (the desktop's SettingLabel).
+component AxisLabel inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    height: label-text.preferred-height;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    accessible-description: root.hint;
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+
+    label-text := Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// One preset button: a label, a plain-sentence tooltip, lit while the current axis equals it.
+// `swatch-visible` shows the face-up color a color-named preset gives, to the right of its
+// name.
+component PresetButton inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> lit: false;
+    in property <bool> swatch-visible: false;
+    in property <color> swatch;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 28px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.lit ? Theme.primary : (press.has_hover ? Theme.bg-elevated : Theme.bg-input);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.lit ? Theme.accent-cyan : Theme.border-subtle);
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-description: press.said;
+    accessible-checkable: true;
+    accessible-checked: root.lit;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    };
+
+    Text {
+        x: 10px;
+        y: 0px;
+        width: root.swatch-visible ? parent.width - 44px : parent.width - 20px;
+        height: root.height;
+        text: root.text;
+        font-size: 12px;
+        font-weight: 600;
+        color: root.lit ? Theme.text-on-primary : Theme.text-secondary;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if root.swatch-visible: Rectangle {
+        x: parent.width - self.width - 8px;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.swatch;
+        border-width: 1px;
+        border-color: Theme.border-medium;
+    }
+
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: GuideModel.locked-hint;
+        takes_click: true;
+        pressed => { root.clicked(); }
+    }
+}
+
+// A slider for one Crystal Axis angle: `moved` fires on every move of the knob and `released`
+// when the pointer is let go, so a gesture is one coalesced undo step. Locked while the guide
+// locks design settings.
+component AngleSlider inherits Rectangle {
+    in property <string> hint;
+    in property <string> accessible-name;
+    in property <float> minimum;
+    in property <float> maximum;
+    in-out property <float> value;
+    callback moved(float);
+    callback released();
+
+    preferred-height: angle-slider.preferred-height;
+
+    angle-slider := Slider {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        enabled: GuideModel.allows-design-settings();
+        minimum: root.minimum;
+        maximum: root.maximum;
+        accessible-label: root.accessible-name;
+        value <=> root.value;
+        changed(value) => { root.moved(value); }
+        released(value) => { root.released(); }
+    }
+    if root.hint != "" && GuideModel.allows-design-settings(): Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    GuideLockTip { locked: !GuideModel.allows-design-settings(); }
+}
+
+// Crystal Axis: the card `stone_tab.slint` draws first under MATERIAL EFFECTS.
+export component StoneAxisCard inherits VerticalLayout {
+    spacing: 8px;
+
+    HorizontalLayout {
+        spacing: 6px;
+        AxisLabel {
+            text: "Optical axis direction";
+            hint: AxisCardModel.axis-available
+                ? "The direction of the stone's special optical axis, which decides the color and the doubling you see through the table. As Material keeps the axis the material has. Set for This Stone turns it, to see how the stone looks cut at another angle."
+                : "Not available: this material is isotropic and has no crystal axis.";
+        }
+    }
+
+    // The Render tab's "Linked to Design" switch decides whether the picture follows the
+    // design's material and axis.
+    if !AxisCardModel.linked: InfoLine {
+        text: "The picture uses the Render Settings' own material: switch Linked to Design on to see this axis.";
+    }
+
+    if !AxisCardModel.axis-available: Text {
+        text: "This material is isotropic (e.g. Diamond, Spinel, Cubic Zirconia). It has no crystal axis to orient.";
+        font-size: 11px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+
+    if AxisCardModel.axis-available: VerticalLayout {
+        spacing: 8px;
+
+        // "As Material" / "Set for This Stone": one click is one undoable design edit.
+        Rectangle {
+            height: 24px;
+            Pills {
+                enabled: GuideModel.allows-design-settings();
+                labels: ["As Material", "Set for This Stone"];
+                selected: AxisCardModel.set-for-stone ? 1 : 0;
+                chosen(index) => { AxisCardModel.set-for-stone-chosen(index == 1); }
+            }
+            GuideLockTip { locked: !GuideModel.allows-design-settings(); }
+        }
+
+        Text {
+            text: AxisCardModel.set-for-stone
+                ? "Tilt is measured from the table normal, azimuth around it."
+                : "The material's own axis is used. Choose a preset below, or Set for This Stone, to turn it.";
+            font-size: 11px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+
+        if AxisCardModel.biaxial-text != "": Text {
+            text: AxisCardModel.biaxial-text;
+            font-size: 11px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+
+        // The presets: three geometry presets, then the ones named by the colors they give.
+        VerticalLayout {
+            spacing: 4px;
+            PresetButton {
+                text: "Through the Table";
+                hint: "Point the crystal axis straight up through the table, so you look along it.";
+                lit: AxisCardModel.active-preset == 0;
+                enabled: GuideModel.allows-design-settings();
+                clicked => { AxisCardModel.geometry-preset-chosen(0); }
+            }
+            PresetButton {
+                text: "In the Table Plane";
+                hint: "Lay the crystal axis flat in the plane of the table, so you look across it.";
+                lit: AxisCardModel.active-preset == 1;
+                enabled: GuideModel.allows-design-settings();
+                clicked => { AxisCardModel.geometry-preset-chosen(1); }
+            }
+            if AxisCardModel.width-available: PresetButton {
+                text: "Along the Width";
+                hint: "Lay the crystal axis flat in the table plane, along the width of the stone (its narrowest direction across the girdle).";
+                lit: AxisCardModel.active-preset == 2;
+                enabled: GuideModel.allows-design-settings();
+                clicked => { AxisCardModel.geometry-preset-chosen(2); }
+            }
+            for name[index] in AxisCardModel.color-labels: PresetButton {
+                text: name;
+                hint: "Turn the stone so the color shown here is the one you see through the table. The swatch is that color.";
+                lit: AxisCardModel.active-preset == 3 + index;
+                swatch-visible: true;
+                swatch: AxisCardModel.color-swatches[index];
+                enabled: GuideModel.allows-design-settings();
+                clicked => { AxisCardModel.color-preset-chosen(index); }
+            }
+        }
+
+        if AxisCardModel.set-for-stone: VerticalLayout {
+            spacing: 8px;
+
+            VerticalLayout {
+                spacing: 2px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    AxisLabel {
+                        text: "Tilt";
+                        hint: "Tilt: how far the crystal axis leans away from the table normal, from 0 (straight up through the table) to 90 degrees (flat).";
+                    }
+                    Text {
+                        text: Math.round(AxisCardModel.tilt) + "\u{b0}";
+                        font-size: 10px;
+                        font-weight: 700;
+                        color: Theme.accent-cyan;
+                    }
+                }
+                AngleSlider {
+                    hint: "Tilt: how far the crystal axis leans away from the table normal, from 0 (straight up through the table) to 90 degrees (flat).";
+                    minimum: 0.0;
+                    maximum: 90.0;
+                    accessible-name: "Crystal Axis Tilt in Degrees";
+                    value <=> AxisCardModel.tilt;
+                    moved(value) => { AxisCardModel.angles-moved(value, AxisCardModel.azimuth); }
+                    released => { AxisCardModel.angles-released(); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    AxisLabel {
+                        text: "Azimuth";
+                        hint: "Azimuth: the direction the crystal axis leans toward, as an angle around the table normal (0 to 360 degrees, counted clockwise seen from above, starting at the first position of the index gear). It has no effect while the tilt is 0.";
+                    }
+                    Text {
+                        text: Math.round(AxisCardModel.azimuth) + "\u{b0}";
+                        font-size: 10px;
+                        font-weight: 700;
+                        color: Theme.accent-cyan;
+                    }
+                }
+                AngleSlider {
+                    hint: "Azimuth: the direction the crystal axis leans toward, as an angle around the table normal (0 to 360 degrees, counted clockwise seen from above, starting at the first position of the index gear). It has no effect while the tilt is 0.";
+                    minimum: 0.0;
+                    maximum: 360.0;
+                    accessible-name: "Crystal Axis Azimuth in Degrees";
+                    value <=> AxisCardModel.azimuth;
+                    moved(value) => { AxisCardModel.angles-moved(AxisCardModel.tilt, value); }
+                    released => { AxisCardModel.angles-released(); }
+                }
+            }
+
+            // The Second Axis: only a biaxial material has one.
+            if AxisCardModel.biaxial: VerticalLayout {
+                spacing: 4px;
+                AxisLabel {
+                    text: "Second Axis";
+                    hint: "Second Axis, X (\u{3b1}): a biaxial stone has two more principal directions, at right angles to the crystal axis and to each other. This turns them around the crystal axis, from 0 to 180 degrees. Not Set keeps the material's own.";
+                }
+                Rectangle {
+                    height: 24px;
+                    Pills {
+                        enabled: GuideModel.allows-design-settings();
+                        labels: ["Not Set", "Set"];
+                        selected: AxisCardModel.second-set ? 1 : 0;
+                        chosen(index) => { AxisCardModel.second-axis-chosen(index == 1); }
+                    }
+                    GuideLockTip { locked: !GuideModel.allows-design-settings(); }
+                }
+                if AxisCardModel.second-set: VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        alignment: space-between;
+                        AxisLabel {
+                            text: "Turn";
+                            hint: "Turn: how far the second direction is turned around the crystal axis, from 0 to 180 degrees.";
+                        }
+                        Text {
+                            text: Math.round(AxisCardModel.second-turn) + "\u{b0}";
+                            font-size: 10px;
+                            font-weight: 700;
+                            color: Theme.accent-cyan;
+                        }
+                    }
+                    AngleSlider {
+                        hint: "Turn: how far the second direction is turned around the crystal axis, from 0 to 180 degrees.";
+                        minimum: 0.0;
+                        maximum: 180.0;
+                        accessible-name: "Second Axis Turn in Degrees";
+                        value <=> AxisCardModel.second-turn;
+                        moved(value) => { AxisCardModel.second-turn-moved(value); }
+                        released => { AxisCardModel.second-turn-released(); }
+                    }
+                }
+            }
+        }
+    }
+
+    if AxisCardModel.axis-available && AxisCardModel.set-for-stone && AxisCardModel.note != "": Text {
+        text: AxisCardModel.note;
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+}

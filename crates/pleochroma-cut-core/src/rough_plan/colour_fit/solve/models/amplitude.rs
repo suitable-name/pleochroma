@@ -1,4 +1,4 @@
-//! Model B in amplitude space, the search space of the constrained colour search.
+//! Model B in amplitude space, the search space of the constrained color search.
 
 use pleochroma::optics::absorption::AbsorptionTensor;
 
@@ -12,7 +12,7 @@ use crate::rough_plan::colour_fit::{
 };
 
 /// Model B with the amplitudes `a_k` (per mm, `0..=30`) as its parameters, no priors: the search
-/// space of the constrained colour search (see [`FitModel::search_space`]).
+/// space of the constrained color search (see [`FitModel::search_space`]).
 #[derive(Debug, Clone)]
 pub(super) struct AmplitudeModel {
     pub(super) zones: usize,
@@ -100,7 +100,7 @@ impl FitModel for AmplitudeModel {
         SmoothBasisModel::new(self.zones).tensors(&theta)
     }
 
-    /// The step of the finite difference of a colour in an amplitude, per mm.
+    /// The step of the finite difference of a color in an amplitude, per mm.
     fn fd_step(&self) -> f64 {
         2e-4
     }

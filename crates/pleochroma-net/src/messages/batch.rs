@@ -9,7 +9,7 @@
 //! -> BatchRenderRequest { request_id, reply, items: [BatchItem { item_id, scene, first_sample,
 //!                                                              samples, width, height }, ..] }
 //! <- BATCH_ITEM_PROGRESS { request_id, item_id, samples_done }   -- per item, as it is traced
-//! <- PROGRESS            { request_id, samples_done }            -- heartbeat, at least every 2 s
+//! <- PROGRESS            { request_id, samples_done, rows_done } -- heartbeat, at least every 2 s
 //! <- BATCH_ITEM_DONE     { request_id, item_id, samples_done, payload_len } + raw PNG bytes
 //!                                                                -- per item, AS EACH FINISHES
 //! <- BATCH_ITEM_FAILED   { request_id, item_id, reason }         -- that item only
@@ -20,6 +20,15 @@
 //! the moment it finishes, in completion order, which need not be the item order; it never
 //! holds finished items back until the whole batch is done. `BATCH_DONE` is still the last
 //! message of its request.
+//!
+//! # Who serves batches
+//!
+//! A plain worker serves a batch on its own pipeline. Since protocol 48 a coordinator serves
+//! batches too: it forwards the items to its joined workers' batch sessions and to its own
+//! lane, and passes each finished PNG through unchanged, so a viewer sees the same protocol
+//! whichever one it talks to. A joined worker reports the credits its session admits in
+//! `Hello::batch_credits`; the coordinator's own [`Welcome::batch_credits`](super::Welcome)
+//! covers all of its machines.
 //!
 //! # Persistent connection and admission
 //!
@@ -54,12 +63,90 @@
 //!
 //! Only compiled under this crate's `render` feature, like `RenderRequest`.
 
-use crate::scene::SceneState;
+use crate::{framing::MAX_CONTROL_FRAME_LEN, scene::SceneState};
 use serde::{Deserialize, Serialize};
 
 /// The most items one [`BatchRenderRequest`] may carry. The worker refuses more with
 /// `VALIDATION_FAILED`; the viewer's setting is clamped to this.
 pub const MAX_BATCH_ITEMS: usize = 32;
+
+/// The largest encoded [`BatchRenderRequest`] a client builds.
+///
+/// The length is that of the whole `ClientMessage::BatchRenderRequest`, the bytes that are
+/// sent.
+///
+/// It is seven eighths of the control
+/// frame ([`MAX_CONTROL_FRAME_LEN`], 1 MiB) every server reads a request under, so the frame
+/// has room for the envelope around the request.
+///
+/// One entry of a plain round brilliant is about 2 KiB, so 32 of them fit easily; a scene
+/// may carry up to [`crate::scene::MAX_PLANES`] planes of 16 bytes each (64 KiB), and a few such
+/// entries do not fit. A client checks [`check_batch_fits`] before it sends and splits the batch.
+pub const MAX_BATCH_REQUEST_BYTES: usize = (MAX_CONTROL_FRAME_LEN as usize / 8) * 7;
+
+/// The most bytes a `ClientMessage::BatchRenderRequest` takes beside its items.
+///
+/// The tag of the message takes 1 byte (its index is under 128), the request id up to 5 (a
+/// `u32` as varint), the reply kind 1 and the list length 1 ([`MAX_BATCH_ITEMS`] is under 128):
+/// 8 bytes.
+pub const MAX_BATCH_ENVELOPE_BYTES: usize = 8;
+
+/// The bytes the items of one request may take together: a request within this budget is
+/// within [`MAX_BATCH_REQUEST_BYTES`].
+pub const BATCH_ITEMS_BUDGET: usize = MAX_BATCH_REQUEST_BYTES - MAX_BATCH_ENVELOPE_BYTES;
+
+/// How many leading items of `sizes` (each item's encoded size in bytes) fit one request of at
+/// most `budget` bytes. Pure, for the dispatcher's trim.
+///
+/// An item that alone exceeds `budget` is never kept: forcing it into a request would only cost
+/// the connection. The builder refuses such an item first ([`lone_item_refusal`]), so for every
+/// item it passes this returns at least one.
+#[must_use]
+pub fn items_fitting(sizes: &[usize], budget: usize) -> usize {
+    let mut total = 0_usize;
+    let mut kept = 0;
+    for &size in sizes {
+        if total.saturating_add(size) > budget {
+            break;
+        }
+        total += size;
+        kept += 1;
+    }
+    kept
+}
+
+/// Why a batch item whose encoding is `item_len` bytes cannot be sent at all, even alone in its
+/// request: a sentence with the size and `budget`; `None` when it fits.
+///
+/// The batch builder asks it for every item before the request is built.
+#[must_use]
+pub fn lone_item_refusal(item_len: usize, budget: usize) -> Option<String> {
+    (item_len > budget).then(|| {
+        format!(
+            "one picture encodes to {item_len} bytes, over the {budget} bytes a request has for \
+             its pictures"
+        )
+    })
+}
+
+/// Whether a batch request whose encoding is `encoded_len` bytes (`items` entries) fits one
+/// control frame.
+///
+/// `encoded_len` is the length of the whole `ClientMessage::BatchRenderRequest`.
+///
+/// # Errors
+///
+/// A sentence with the numbers: the size, the limit and how many entries the request has.
+pub fn check_batch_fits(encoded_len: usize, items: usize) -> Result<(), String> {
+    if encoded_len > MAX_BATCH_REQUEST_BYTES {
+        return Err(format!(
+            "a batch of {items} item(s) encodes to {encoded_len} bytes, over the \
+             {MAX_BATCH_REQUEST_BYTES}-byte limit of one request ({MAX_CONTROL_FRAME_LEN} bytes \
+             per control message); send fewer items per batch"
+        ));
+    }
+    Ok(())
+}
 
 /// Whether a request of `items` items fits a connection's credits
 /// ([`Welcome::batch_credits`](super::Welcome::batch_credits)) with `outstanding` items
@@ -106,6 +193,18 @@ impl BatchItem {
     #[must_use]
     pub const fn output_matches_scene(&self) -> bool {
         self.width == self.scene.width && self.height == self.scene.height
+    }
+
+    /// The bytes this item takes in a request.
+    ///
+    /// An item is measured with the id it has; every id under 128 takes the same one byte, so
+    /// it may be measured with id 0.
+    ///
+    /// # Errors
+    ///
+    /// When the item cannot be encoded.
+    pub fn encoded_len(&self) -> Result<usize, postcard::Error> {
+        postcard::to_allocvec(self).map(|bytes| bytes.len())
     }
 }
 
@@ -172,6 +271,134 @@ mod tests {
             payload < crate::framing::MAX_CONTROL_FRAME_LEN as usize,
             "32 round-brilliant items must stay under the control-frame cap, got {payload}"
         );
+    }
+
+    /// The encoded size of a request of `count` items, each with a scene of `planes` planes.
+    fn encoded_len(count: u32, planes: usize) -> usize {
+        let mut request = request(count);
+        for item in &mut request.items {
+            let first = item.scene.planes[0];
+            item.scene.planes = vec![first; planes];
+        }
+        postcard::to_allocvec(&request).unwrap().len()
+    }
+
+    /// the arithmetic. One entry of a 2000-plane scene is about 32 KiB, so only about 28
+    /// of the 32 allowed entries fit the limit. The request at the limit is accepted and the
+    /// one with one more entry is refused with the numbers.
+    #[test]
+    fn a_batch_is_accepted_at_the_limit_and_refused_one_entry_over() {
+        let planes = 2000;
+        let max_items = u32::try_from(MAX_BATCH_ITEMS).unwrap();
+        let fitting = (1..=max_items)
+            .take_while(|count| encoded_len(*count, planes) <= MAX_BATCH_REQUEST_BYTES)
+            .last()
+            .expect("one entry fits");
+        assert!(fitting < max_items, "the sample must outgrow the limit");
+
+        let at = encoded_len(fitting, planes);
+        assert_eq!(check_batch_fits(at, fitting as usize), Ok(()));
+        assert_eq!(check_batch_fits(MAX_BATCH_REQUEST_BYTES, 1), Ok(()));
+
+        let over = encoded_len(fitting + 1, planes);
+        let message = check_batch_fits(over, fitting as usize + 1).unwrap_err();
+        assert!(message.contains(&over.to_string()), "{message}");
+        assert!(
+            message.contains(&MAX_BATCH_REQUEST_BYTES.to_string()),
+            "{message}"
+        );
+        assert!(
+            check_batch_fits(MAX_BATCH_REQUEST_BYTES + 1, 1)
+                .unwrap_err()
+                .contains("fewer items")
+        );
+    }
+
+    #[test]
+    fn a_request_filled_to_the_budget_passes_the_check_of_the_whole_request() {
+        let item = |planes: usize| {
+            let mut item = request(1).items.remove(0);
+            let first = item.scene.planes[0];
+            item.scene.planes = vec![first; planes];
+            item
+        };
+        let len = |planes: usize| item(planes).encoded_len().unwrap();
+        let full = len(2000);
+        let mut plane_counts = Vec::new();
+        let mut sum = 0;
+        while sum + 2 * full <= BATCH_ITEMS_BUDGET {
+            plane_counts.push(2000);
+            sum += full;
+        }
+        let mut last = 2000;
+        while sum + len(last + 1) <= BATCH_ITEMS_BUDGET {
+            last += 1;
+        }
+        plane_counts.push(last);
+        sum += len(last);
+        assert!(BATCH_ITEMS_BUDGET - sum < 16, "one plane more does not fit");
+
+        let items: Vec<BatchItem> = (0_u32..)
+            .zip(plane_counts)
+            .map(|(item_id, planes)| BatchItem {
+                item_id,
+                ..item(planes)
+            })
+            .collect();
+        let count = items.len();
+        let message = crate::messages::ClientMessage::BatchRenderRequest(Box::new(
+            BatchRenderRequest {
+                request_id: u32::MAX,
+                reply: BatchReply::FinalPng,
+                items,
+            },
+        ));
+        let encoded = postcard::to_allocvec(&message).unwrap().len();
+        assert!(encoded <= MAX_BATCH_REQUEST_BYTES, "{encoded}");
+        assert_eq!(check_batch_fits(encoded, count), Ok(()));
+        assert_eq!(
+            items_fitting(&[MAX_BATCH_REQUEST_BYTES], BATCH_ITEMS_BUDGET),
+            0
+        );
+    }
+
+    #[test]
+    fn the_envelope_is_never_larger_than_its_constant() {
+        for (items, request_id, expected) in [
+            (1, 1, 4),
+            (1, u32::MAX, 8),
+            (32, 1, 4),
+            (32, u32::MAX, 8),
+        ] {
+            let mut request = request(items);
+            request.request_id = request_id;
+            let of_items: usize = request
+                .items
+                .iter()
+                .map(|item| item.encoded_len().unwrap())
+                .sum();
+            let message = crate::messages::ClientMessage::BatchRenderRequest(Box::new(request));
+            let whole = postcard::to_allocvec(&message).unwrap().len();
+            assert_eq!(whole - of_items, expected, "{items} {request_id}");
+        }
+        assert_eq!(MAX_BATCH_ENVELOPE_BYTES, 8);
+        assert_eq!(BATCH_ITEMS_BUDGET + 8, MAX_BATCH_REQUEST_BYTES);
+    }
+
+    #[test]
+    fn items_fitting_stops_at_the_budget_and_never_keeps_an_item_that_alone_exceeds_it() {
+        assert_eq!(items_fitting(&[], 100), 0);
+        assert_eq!(items_fitting(&[500], 100), 0);
+        assert_eq!(items_fitting(&[100], 100), 1);
+        assert_eq!(items_fitting(&[40, 40, 40], 100), 2);
+        assert_eq!(items_fitting(&[40, 40, 40], 120), 3);
+        assert_eq!(items_fitting(&[40, 500, 40], 100), 1);
+    }
+
+    /// The request limit sits inside the control frame every server reads.
+    #[test]
+    fn the_batch_request_limit_is_below_the_control_frame() {
+        assert!(MAX_BATCH_REQUEST_BYTES < MAX_CONTROL_FRAME_LEN as usize);
     }
 
     #[test]

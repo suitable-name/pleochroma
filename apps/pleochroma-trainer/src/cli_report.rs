@@ -19,25 +19,38 @@ use crate::{
 /// Renders a sparkline of the last `max_chars` values in plain ASCII (block glyphs come out as
 /// garbage on terminals without a Unicode font or charset, `PuTTY` among them).
 fn render_sparkline(values: &[f32], max_chars: usize) -> String {
-    if values.is_empty() {
+    let slice = &values[values.len().saturating_sub(max_chars)..];
+    if slice.is_empty() {
         return "-".to_owned();
     }
-    let slice = &values[values.len().saturating_sub(max_chars)..];
-    let min = slice.iter().copied().fold(f32::INFINITY, f32::min);
-    let max = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let finite = || {
+        slice
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(f64::from)
+    };
+    let min = finite().fold(f64::INFINITY, f64::min);
+    let max = finite().fold(f64::NEG_INFINITY, f64::max);
     let range = (max - min).max(1e-4);
-    let blocks = ['_', '.', ':', '-', '=', '+', '*', '#'];
+    let glyphs = ['.', ':', '-', '=', '+', '*', '#'];
     slice
         .iter()
-        .map(|&v| {
-            let norm = ((v - min) / range).clamp(0.0, 1.0);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "norm is clamped to 0..=1, so the rounded index is a small non-negative count"
-            )]
-            let idx = ((norm * (blocks.len() - 1) as f32).round() as usize).min(blocks.len() - 1);
-            blocks[idx]
+        .map(|&value| {
+            if !value.is_finite() {
+                return '?';
+            }
+            let scaled = (f64::from(value) - min) / range * glyphs.len() as f64;
+            glyphs
+                .iter()
+                .enumerate()
+                .fold('_', |glyph, (index, &next)| {
+                    if scaled >= index as f64 + 0.5 {
+                        next
+                    } else {
+                        glyph
+                    }
+                })
         })
         .collect()
 }
@@ -54,11 +67,29 @@ fn describe_workers(workers: usize, cores: usize) -> String {
 
 /// The scales of a line search as one banner phrase: `1 / 0.5 / 0.25`.
 fn describe_line_search(scales: &[f64]) -> String {
-    scales
+    let list = scales
         .iter()
+        .filter(|scale| scale.is_finite() && **scale > 0.0)
         .map(f64::to_string)
-        .collect::<Vec<_>>()
-        .join(" / ")
+        .collect::<Vec<_>>();
+    if list.is_empty() {
+        "1 (unit fallback)".to_owned()
+    } else {
+        list.join(" / ")
+    }
+}
+
+pub fn describe_validation_evaluations(report: &crate::runner::EvalReport) -> String {
+    let exact = report
+        .cases
+        .iter()
+        .filter(|case| case.final_score.is_some() && case.failure.is_none())
+        .all(|case| case.evaluations_exact == Some(true));
+    let qualifier = if exact { "" } else { " recorded" };
+    format!(
+        "{:.2}{qualifier} evals/step",
+        report.mean_evaluations_per_step
+    )
 }
 
 /// The training algorithm as one banner phrase.
@@ -108,9 +139,7 @@ fn describe_schedule(schedule: LrSchedule, floor: f32) -> String {
         LrSchedule::Constant => "constant".to_owned(),
         LrSchedule::Linear { total_updates } => {
             if floor > 0.0 {
-                format!(
-                    "linear decay to {floor:.3} x peak over {total_updates} updates"
-                )
+                format!("linear decay to {floor:.3} x peak over {total_updates} updates")
             } else {
                 format!("linear decay to 0 over {total_updates} updates")
             }
@@ -175,7 +204,7 @@ pub fn print_banner(
         println!("  warning      validation split is empty: no validation will run");
     }
     if args.mode == TrainingMode::Retarget {
-        if args.spectrum {
+        if args.spectrum.into() {
             println!(
                 "  targets      whole spectrum, n {:.2} to {:.2}",
                 MINERAL_SPECTRUM.first().map_or(0.0, |m| m.refractive_index),
@@ -185,7 +214,22 @@ pub fn print_banner(
             println!("  target       {}", args.target_material);
         }
     }
-    println!("  scores       0-100, lower is better\n");
+    println!(
+        "  scores       {}\n",
+        describe_score(runner.config().objectives)
+    );
+}
+
+/// Reports the units, polarity and terms actually available under the objective sampling.
+const fn describe_score(sampling: ObjectiveSampling) -> &'static str {
+    match sampling {
+        ObjectiveSampling::Balanced => {
+            "objective loss in points (lower is better). Equal weights on windowing, extinction and lost tilt brilliance, plus a shape-target penalty when specified."
+        }
+        ObjectiveSampling::Presets | ObjectiveSampling::Mixed => {
+            "objective loss in points (lower is better). Weighted windowing, extinction and lost tilt brilliance, with yield and face-up tone loss when weighted, plus a shape-target penalty when specified."
+        }
+    }
 }
 
 /// Banner lines for the algorithm and the settings that decide how the run learns.
@@ -273,18 +317,14 @@ fn print_learning(config: &RunConfig) {
 /// cosine and aggregate size for imitation, the critic's explained variance for PPO.
 fn learning_figures(point: &IterationMetricPoint, imitation: bool) -> String {
     if imitation {
-        // The first iteration has no update yet: its loss is a default, not a measurement.
-        let loss = if point.has_update() {
-            format!("{:.3}", point.imitation_loss)
-        } else {
-            "-".to_owned()
-        };
-        let action = if point.has_update() {
+        let measured = point.measured_imitation_loss();
+        let loss = measured.map_or_else(|| "-".to_owned(), |loss| format!("{loss:.3}"));
+        let action = if measured.is_some() && point.action_samples > 0 {
             format!("{:.3}", point.action_loss)
         } else {
             "-".to_owned()
         };
-        let zero = if point.has_update() {
+        let zero = if measured.is_some() {
             format!("{:.3}", point.zero_loss)
         } else {
             "-".to_owned()
@@ -326,7 +366,7 @@ fn update_figures(point: &IterationMetricPoint) -> String {
             "upd {:.1}s (waited {:.1}s, of #{})",
             point.update_secs,
             point.update_wait_secs,
-            of.saturating_add(1)
+            crate::stats::observations::display_rollout(of)
         ),
         None if point.has_update() => format!(
             "upd {:.1}s (waited {:.1}s)",
@@ -339,6 +379,19 @@ fn update_figures(point: &IterationMetricPoint) -> String {
 /// Width of the progress bar in characters.
 const BAR_WIDTH: usize = 20;
 
+fn progress_fill(iter: usize, total: usize) -> (usize, Option<f64>) {
+    if total == 0 {
+        return (0, None);
+    }
+    let iter = iter.min(total);
+    // Round the bar to the nearest cell using the exact counter ratio.
+    let numerator = iter as u128 * BAR_WIDTH as u128;
+    let denominator = total as u128;
+    let rounded = (numerator + denominator / 2) / denominator;
+    let filled = usize::try_from(rounded).expect("fill cannot exceed the bar width");
+    (filled, Some(100.0 * iter as f64 / total as f64))
+}
+
 /// The complete iteration record; no metrics are dropped on narrow terminals. `rewards` is
 /// the recent per-step reward history for the sparkline. Plain ASCII only.
 fn progress_segments(
@@ -348,19 +401,16 @@ fn progress_segments(
     total: usize,
     rewards: &[f32],
 ) -> Vec<String> {
-    let fraction = (iter as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "fraction is clamped to 0..=1, so the rounded bar fill is a small non-negative count"
-    )]
-    let filled = (fraction * BAR_WIDTH as f32).round() as usize;
+    let (filled, percent) = progress_fill(iter, total);
     let bar = "#".repeat(filled) + &"-".repeat(BAR_WIDTH - filled);
     let evaluations = point
         .evaluations_per_sec()
         .map_or_else(|| "-".to_owned(), |rate| format!("{rate:.0}"));
     let mut segments = vec![
-        format!("[{bar}] {:>5.1}%", fraction * 100.0),
+        format!(
+            "[{bar}] {}",
+            percent.map_or_else(|| "    -".into(), |value| format!("{value:>5.1}%"))
+        ),
         format!("iter {iter:>4}/{total}"),
         format!(
             "lowest episode score {}",
@@ -451,21 +501,39 @@ pub fn completed_metrics(point: &IterationMetricPoint, imitation: bool) -> Vec<S
     let learning = if imitation && point.has_update() {
         let source = point.update_of_iteration.map_or_else(
             || "completed update".to_owned(),
-            |iteration| format!("completed update of #{}", iteration.saturating_add(1)),
+            |iteration| {
+                format!(
+                    "completed update of #{}",
+                    crate::stats::observations::display_rollout(iteration)
+                )
+            },
         );
+        let loss = point.measured_imitation_loss();
+        let loss_text = loss.map_or_else(|| "-".to_owned(), |value| format!("{value:.3}"));
+        let action = loss
+            .filter(|_| point.action_samples > 0)
+            .map_or_else(|| "-".to_owned(), |_| format!("{:.3}", point.action_loss));
         format!(
-            "{source}: loss {:.3} | cos {} | action {:.3} / {} labels",
-            point.imitation_loss,
+            "{source}: loss {loss_text} | cos {} | action {action} / {} labels",
             point
                 .train_cosine
                 .map_or_else(|| "-".to_owned(), |value| format!("{value:+.2}")),
-            point.action_loss,
             point.action_samples
         )
     } else if imitation {
         "completed update: none yet | loss - | cos - | action - / 0 labels".to_owned()
     } else {
-        format!("completed PPO update: {}", learning_figures(point, false))
+        point.update_counts.map_or_else(
+            || "PPO update unavailable".to_owned(),
+            |counts| {
+                format!(
+                    "PPO update: {} | KL {:.4} | {}",
+                    counts.describe(),
+                    point.approx_kl,
+                    learning_figures(point, false),
+                )
+            },
+        )
     };
     let mut lines = vec![
         learning,
@@ -479,6 +547,9 @@ pub fn completed_metrics(point: &IterationMetricPoint, imitation: bool) -> Vec<S
         ),
         proposal_figures(point),
     ];
+    if imitation && let Some(counts) = point.update_counts {
+        lines.push(counts.describe());
+    }
     if imitation
         && let (Some(rows), Some(bytes), Some(budget)) = (
             point.replay_rows,
@@ -523,12 +594,33 @@ fn mean_update_wait(history: &[IterationMetricPoint]) -> Option<f32> {
 /// iteration, see [`IterationMetricPoint::main_thread_secs`]); `None` when no evaluation or no
 /// time was recorded.
 fn overall_evaluations_per_sec(history: &[IterationMetricPoint]) -> Option<f32> {
-    let evaluations: usize = history.iter().map(|p| p.evaluations_this_round).sum();
-    let seconds: f32 = history
+    let (evaluations, seconds) = history
         .iter()
-        .map(IterationMetricPoint::main_thread_secs)
-        .sum();
-    (evaluations > 0 && seconds > 0.0).then_some(evaluations as f32 / seconds)
+        .filter_map(|point| point.timing.as_ref())
+        .filter(|timing| timing.complete)
+        .fold((0.0, 0.0), |(count, secs), timing| {
+            (count + timing.evaluations as f64, secs + timing.secs)
+        });
+    (seconds > 0.0).then_some(pleochroma::cast::f64_to_f32(evaluations / seconds))
+}
+
+fn end_to_end_rates(history: &[IterationMetricPoint], secs: f64) -> Option<[f64; 3]> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let complete = history
+        .iter()
+        .filter_map(|point| point.timing.as_ref())
+        .filter(|row| row.complete);
+    let mut totals = [0.0; 3];
+    let mut observed = false;
+    for row in complete {
+        totals[0] += row.steps as f64;
+        totals[1] += row.accepted as f64;
+        totals[2] += row.evaluations as f64;
+        observed = true;
+    }
+    observed.then(|| totals.map(|work| work / secs))
 }
 
 /// Summary lines of where the time went: the workers, the mean seconds per phase and iteration,
@@ -552,12 +644,12 @@ fn print_utilisation(workers: usize, history: &[IterationMetricPoint]) {
     }
 }
 
-/// Prints the end-of-run totals; `elapsed_secs` is the wall time of the training loop and
+/// Prints the end-of-run totals; `elapsed_secs` measures through durable finalization and
 /// `skipped` the number of designs whose environment could not be built.
 pub fn print_summary(
     runner: &TrainingRunner,
     args: &CliArgs,
-    elapsed_secs: f32,
+    elapsed_secs: f64,
     skipped: usize,
     history: &[IterationMetricPoint],
 ) {
@@ -582,7 +674,7 @@ pub fn print_summary(
     }
     if let Some(v) = s.last_validation.as_ref().filter(|v| v.designs > 0) {
         println!(
-            "  validation             deployed Full {}, diagnostic rollout {:.2}, {}, {:.2} evals/step, brilliance {:.1}%, \
+            "  validation             deployed Full {}, diagnostic rollout {:.2}, {}, {}, brilliance {:.1}%, \
              windowing {:.1}%",
             v.mean_deployed_score
                 .map_or_else(|| "n/a".to_owned(), |s| format!("{s:.3}")),
@@ -592,12 +684,17 @@ pub fn print_summary(
                 v.mean_improvement_oracle,
                 v.mean_improvement_sampled
             ),
-            v.mean_evaluations_per_step,
+            describe_validation_evaluations(v),
             v.final_optics.brilliance,
             v.final_optics.windowing
         );
     }
     print_utilisation(runner.config().workers, history);
+    if let Some([steps, moves, evals]) = end_to_end_rates(history, elapsed_secs) {
+        println!(
+            "  end-to-end              {steps:.2} steps/s, {moves:.2} moves/s, {evals:.0} candidate evals/s"
+        );
+    }
     if skipped > 0 {
         println!("  skipped designs        {skipped} (their environment could not be built)");
     }
@@ -606,3 +703,70 @@ pub fn print_summary(
 #[cfg(test)]
 #[path = "cli_report_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+    use crate::stats::observations::IterationTiming;
+
+    fn timed(timing: Option<IterationTiming>) -> IterationMetricPoint {
+        IterationMetricPoint {
+            timing,
+            ..IterationMetricPoint::default()
+        }
+    }
+
+    /// P2-03: end-to-end rates sum only complete iteration timings and divide by the outer
+    /// session clock.
+    #[test]
+    fn end_to_end_rates_sum_only_complete_timings_over_the_outer_clock() {
+        let history = vec![
+            timed(Some(IterationTiming {
+                iteration: 0,
+                secs: 5.0,
+                complete: true,
+                steps: 100,
+                accepted: 10,
+                evaluations: 1000,
+                phases: Vec::new(),
+            })),
+            timed(Some(IterationTiming {
+                iteration: 1,
+                secs: 4.0,
+                complete: false,
+                steps: 900,
+                accepted: 90,
+                evaluations: 9000,
+                phases: Vec::new(),
+            })),
+            timed(None),
+            timed(Some(IterationTiming {
+                iteration: 2,
+                secs: 6.0,
+                complete: true,
+                steps: 50,
+                accepted: 5,
+                evaluations: 500,
+                phases: Vec::new(),
+            })),
+        ];
+        let rates = end_to_end_rates(&history, 10.0).expect("complete timings give rates");
+        assert_eq!(rates, [15.0, 1.5, 150.0]);
+        let outer = end_to_end_rates(&history, 20.0).expect("rates use the outer clock");
+        assert_eq!(outer, [7.5, 0.75, 75.0]);
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(end_to_end_rates(&history, invalid), None, "{invalid}");
+        }
+        assert_eq!(end_to_end_rates(&[], 10.0), None);
+        let incomplete_only = vec![timed(Some(IterationTiming {
+            iteration: 0,
+            secs: 1.0,
+            complete: false,
+            steps: 100,
+            accepted: 10,
+            evaluations: 1000,
+            phases: Vec::new(),
+        }))];
+        assert_eq!(end_to_end_rates(&incomplete_only, 10.0), None);
+    }
+}

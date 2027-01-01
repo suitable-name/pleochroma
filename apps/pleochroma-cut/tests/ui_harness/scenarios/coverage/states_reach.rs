@@ -10,34 +10,36 @@
 //! * at the 1366 px window width the library folds onto its rail, so no list row (nor its hover
 //!   menu, tags or filter bar) exists until the list is unfolded ([`library_list_open`]);
 //! * dialogs whose body is a capped `ScrollView` (the tilt dialog, the material editor, the tier
-//!   table sideways): a control scrolled out of the clip is not enumerated ([`scroll_scope`]);
-//! * the export dialog reseeds its size and its lighting list when it opens, so values are set
-//!   after the opener;
+//!   table sideways): a control scrolled out of the clip is not enumerated, so it is scrolled to
+//!   with `support::driving::scroll_to`;
+//! * the export dialog reseeds its size when it opens, so the size is chosen after the opener;
 //! * private flags that only a press sets (the Parameters reset question, the cutting-mode reset
 //!   question, the video section) are reached by pressing their opener here.
 
 use super::{
-    super::{Piece, existing_install, main_window},
+    super::{Piece, dialogs, existing_install, main_window},
+    common,
     overlay_states::{
-        Base, NONE, State, deny, design_tab, edit_tab, inspector, open_cutting_mode, parameters,
-        press,
+        Base, NONE, Scope, State, deny, design_tab, edit_tab, list_of, open_cutting_mode,
+        open_popup, open_with, press_until, press_within, seen, state, to_mark, wait_solved,
     },
-    overlays, state_pieces,
+    overlays,
+    state_pieces,
 };
 use crate::support::{
-    HarnessApp,
-    app::{pump, wait_until},
-    coverage,
-    query::is_clickable_role,
+    Ctx, HarnessApp,
+    app::pump,
+    driving, effects, reach,
     smoke::{DenyMatch, DenyRule},
+    waits::WORKER,
 };
 use pleochroma_cut::{
     BodyColorEditorModel, CuttingModeModel, DeepSolveTierRow, EditorModel, ExportModel,
-    LibraryModel, LightingPresetItem, MainWindow, OptimizeCandidateRow, OptimizeModel,
-    PerformanceFilterRow, RetargetModel, SettingsModel, TiltModel, TiltVideoExportModel,
-    VerdictModel, VerdictReasonData, ViewportModel,
+    LibraryModel, MainWindow, PerformanceFilterRow, RetargetModel, ViewportModel,
+    harness_effects::judges::states::replaced_entry, harness_routes::control::Control,
+    harness_support,
 };
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model};
 use std::time::Duration;
 use uiprobe::AccessibleRole;
 
@@ -52,70 +54,118 @@ pub fn pieces() -> Vec<Piece> {
     for (group, states) in groups {
         all.extend(state_pieces(group, existing_install, states));
     }
+    all.push(Piece::new(
+        "coverage_compare_to_baseline",
+        existing_install,
+        compare_closed_and_opened_again,
+    ));
+    all.push(Piece::new(
+        "coverage_verdict_fix",
+        existing_install,
+        verdict_fix,
+    ));
     all
 }
 
-fn strings(items: &[&str]) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(
-        items
+/// A template design in the tall window of the passes; `false` with a finding `check`.
+fn launched(ctx: &mut Ctx<'_>, check: &str) -> bool {
+    if let Err(why) = overlays::launch_base(&mut *ctx.app, ctx.profile, &ctx.seed, Base::Design) {
+        ctx.expect(false, check, why);
+        return false;
+    }
+    ctx.app.set_size(overlays::TALL.0, overlays::TALL.1);
+    true
+}
+
+/// Close of the Baseline comparison closes it, and it opens again against the same Baseline.
+fn compare_closed_and_opened_again(ctx: &mut Ctx<'_>) {
+    if !launched(ctx, "compare-to-baseline") {
+        return;
+    }
+    if let Err(why) = close_and_reopen(ctx.app) {
+        ctx.expect(false, "compare-to-baseline", why);
+    }
+    ctx.check_health("Compare to Baseline, closed and opened again");
+}
+
+fn close_and_reopen(a: &HarnessApp) -> Result<(), String> {
+    compare_to_baseline(a)?;
+    let retarget = a.ui().global::<RetargetModel>();
+    let label = retarget.get_compare_label();
+    press_until(
+        a,
+        Control::named("Close the Baseline comparison"),
+        "the comparison is closed",
+        || !retarget.get_compare_open(),
+    )?;
+    open_comparison(a)?;
+    let again = retarget.get_compare_label();
+    if again != label {
+        return Err(format!("the comparison opens with {again:?}, not {label:?}"));
+    }
+    press_until(
+        a,
+        Control::named("Help: Open the manual page on comparing a design with its Baseline"),
+        "the Help window opens",
+        || harness_support::help_window().is_some(),
+    )
+}
+
+/// The Fix of the verdict popover repairs the design in one undo step.
+fn verdict_fix(ctx: &mut Ctx<'_>) {
+    if !launched(ctx, "verdict-fix") {
+        return;
+    }
+    if let Err(why) = snap_and_undo(ctx.app) {
+        ctx.expect(false, "verdict-fix", why);
+    }
+    ctx.check_health("verdict fix");
+}
+
+fn snap_and_undo(a: &HarnessApp) -> Result<(), String> {
+    verdict_with_reasons(a)?;
+    let editor = a.ui().global::<EditorModel>();
+    let crown = || {
+        editor
+            .get_tiers()
             .iter()
-            .map(|item| SharedString::from(*item))
-            .collect::<Vec<_>>(),
-    ))
+            .find(|tier| tier.name.as_str() == "Crown Main")
+            .map_or_default(|tier| tier.indices_full.to_string())
+    };
+    press_until(
+        a,
+        Control::starting("Snap to Teeth for Reason "),
+        "Crown Main is on its teeth again",
+        || {
+            let list = crown();
+            replaced_entry(&list, "12", "12").is_some() && !list.contains("12.4")
+        },
+    )?;
+    editor.invoke_undo();
+    reach("Undo brings 12.4 back", WORKER, || crown().contains("12.4"))
 }
 
 // ---------------------------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------------------------
 
-/// Types `text` into the first text field of the main window labelled `label`: the field's
-/// accessible set-value action (`text = v; edited(v)` in the standard `LineEdit`). `false` when
-/// no such field is showing.
-pub(super) fn type_into(app: &HarnessApp, label: &str, text: &str) -> bool {
-    let view = app.main_view();
-    let field = view
-        .by_label(label)
-        .into_iter()
-        .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput));
-    let Some(field) = field else {
-        return false;
-    };
-    coverage::record_touch(&field);
-    coverage::record_wrappers(&view.root, &field, true);
-    field.set_accessible_value(text);
-    pump(150);
-    true
-}
-
-/// Presses the first clickable element labelled `label` inside the component `scope` (a label
-/// such as "Reset" also exists elsewhere in the window). `false` when there is none.
-fn press_in_scope(app: &HarnessApp, scope: &str, label: &str) -> bool {
-    let Some(view) = overlays::find_scope(app, scope) else {
-        return false;
-    };
-    let Some(element) = view
-        .by_label(label)
-        .into_iter()
-        .find(|e| e.accessible_role().is_some_and(is_clickable_role))
-    else {
-        return false;
-    };
-    coverage::record_activation(&element);
-    coverage::record_wrappers(&view.root, &element, false);
-    element.invoke_accessible_default_action();
-    pump(250);
-    true
-}
-
 /// Unfolds the library list when the window put it on its rail. At 1366 px the Design place's
 /// auto-collapse rule (`library_wants_auto_collapse` in `window_state.slint`) folds the library,
 /// and `DiagramListView` (rows, hover menu, tags, filter bar) is then not instantiated. The rail's
-/// own button is pressed (the property is the fallback), then the layout is nudged so the rows
-/// are instantiated.
-pub(super) fn library_list_open(app: &HarnessApp) {
+/// own button is pressed, then the layout is nudged so the rows are instantiated.
+///
+/// # Errors
+///
+/// The library stayed folded.
+pub(super) fn library_list_open(app: &HarnessApp) -> Result<(), String> {
     let library = app.ui().global::<LibraryModel>();
-    if library.get_panel_collapsed() && !press(app, "Show the Library List", None) {
-        library.set_panel_collapsed(false);
+    if library.get_panel_collapsed() {
+        press_until(
+            app,
+            Control::named("Show the Library List"),
+            "the library list is unfolded",
+            || !library.get_panel_collapsed(),
+        )?;
     }
     let window = app.ui().window();
     let size = window.size().to_logical(window.scale_factor());
@@ -123,232 +173,60 @@ pub(super) fn library_list_open(app: &HarnessApp) {
     pump(30);
     window.set_size(size);
     pump(250);
+    Ok(())
 }
 
-/// Scrolls the largest `ScrollView` inside the component `scope` by `(dx, dy)` with the mouse
-/// wheel (negative: towards the end), so controls below or right of the clip are enumerated.
-pub(super) fn scroll_scope(app: &HarnessApp, scope: &str, dx: f32, dy: f32) {
-    let Some(view) = overlays::find_scope(app, scope) else {
-        return;
-    };
-    let area = view
-        .root
-        .query_descendants()
-        .match_inherits("ScrollView")
-        .find_all()
-        .into_iter()
-        .max_by(|a, b| {
-            let (sa, sb) = (a.size(), b.size());
-            (sa.width * sa.height).total_cmp(&(sb.width * sb.height))
-        });
-    area.as_ref().unwrap_or(&view.root).scroll(dx, dy);
-    pump(250);
-}
+// The panel states of the `reach-panels` group.
+mod panels;
 
-/// Waits (real time, up to 8 s) until no solve runs, so a late refresh does not overwrite what a
-/// state sets on the models afterwards.
-fn wait_solved(app: &HarnessApp) {
-    let editor = app.ui().global::<EditorModel>();
-    let _ = wait_until(Duration::from_secs(8), || !editor.get_solve_running());
-    pump(300);
-}
+use panels::panel_states;
 
-// ---------------------------------------------------------------------------------------------
-// Opens used by `overlay_states.rs`
-// ---------------------------------------------------------------------------------------------
+// The opens of the Optimize tab and the verdict popover (used by `overlay_states.rs`).
+mod opens;
 
-/// The Optimize tab with the custom objective (the last preset: the three weight boxes and the
-/// Yield and Tone sliders) and the angle ranges open. Rust builds the ranges table in
-/// `ranges_toggled`, which the button calls after flipping `ranges_open`; the flag alone leaves
-/// the table empty and the Min and Max fields absent.
-pub(super) fn optimize_ranges_custom(a: &HarnessApp) {
-    inspector(a, 2);
-    let optimize = a.ui().global::<OptimizeModel>();
-    let last = i32::try_from(optimize.get_preset_labels().row_count()).unwrap_or(0) - 1;
-    if last >= 0 {
-        optimize.set_preset_index(last);
-        optimize.invoke_preset_changed(last);
-    }
-    optimize.set_ranges_open(true);
-    optimize.invoke_ranges_toggled(true);
-    pump(250);
-}
-
-/// The Optimize tab in the Advanced interface with "Keep the Design's Look (Angles Only)" ticked,
-/// the first row of WHAT MAY CHANGE. The model flag is set the way the session start sets it.
-pub(super) fn optimize_look_kept(a: &HarnessApp) {
-    inspector(a, 2);
-    a.ui().global::<OptimizeModel>().set_keep_look(true);
-    pump(250);
-}
-
-/// One candidate row of a finished run, already formatted, with the look chip of `look_state`
-/// (1 kept, 2 changed).
-fn look_candidate_row(
-    rank: &str,
-    look_state: i32,
-    look_label: &str,
-    look_tooltip: &str,
-) -> OptimizeCandidateRow {
-    OptimizeCandidateRow {
-        rank: rank.into(),
-        score: "0.512".into(),
-        windowing: "4.1".into(),
-        brilliance: "81.2".into(),
-        extinction: "9.0".into(),
-        yield_loss: "21.0".into(),
-        changed: "2 tiers".into(),
-        look_state,
-        look_label: look_label.into(),
-        look_tooltip: look_tooltip.into(),
-        ..OptimizeCandidateRow::default()
-    }
-}
-
-/// The Optimize tab of a free run (the switch off) with a finished result list: a candidate that
-/// keeps the look and one that changed it, whose chip says "Look changed" and whose tooltip lists
-/// what moved. The rows are set through the model, as the list is filled by a long search on the
-/// render thread; no run is behind them, so picking a row selects nothing.
-pub(super) fn optimize_look_changed_badge(a: &HarnessApp) {
-    inspector(a, 2);
-    let optimize = a.ui().global::<OptimizeModel>();
-    optimize.set_keep_look(false);
-    optimize.set_baseline_row(look_candidate_row("Start", 0, "", ""));
-    optimize.set_candidate_rows(ModelRc::new(VecModel::from(vec![
-        look_candidate_row(
-            "1",
-            1,
-            "Look kept",
-            "Every facet keeps its share within a fifth and the rows keep their order.",
-        ),
-        look_candidate_row(
-            "2",
-            2,
-            "Look changed",
-            "Girdle Mains: share +46 %\nRows reordered: Break and Main\nTable +9 points",
-        ),
-    ])));
-    optimize.set_has_results(true);
-    pump(300);
-}
-
-/// The verdict popover with a reason about a tier (its "Show") and a reason with a Fix. The badge
-/// exists only once a first verdict landed (`VerdictModel.level >= 0`), so the state waits for
-/// it. The template's own reasons are kept; the two kinds of row are added when the template has
-/// none (a Fix of a reason Rust does not hold answers with an info toast, "There is no such
-/// reason.").
-pub(super) fn verdict_with_reasons(a: &HarnessApp) {
-    edit_tab(a);
-    wait_solved(a);
-    let verdict = a.ui().global::<VerdictModel>();
-    let _ = wait_until(Duration::from_secs(10), || {
-        verdict.get_level() >= 0 && !verdict.get_busy() && !verdict.get_stale()
-    });
-    write_reasons(&verdict);
-    let word = verdict.get_word();
-    if press(a, &format!("Overall Verdict: {word}"), None) {
-        coverage::record_site_id("EditorStatusStrip::verdict-badge-l628");
-    }
-    // A new verdict can land at any moment: `verdict::on_solved` runs after every background
-    // solve and after every finished solid-preview replan, and either can happen while the pass
-    // presses the popover's controls. It replaces the reasons (the Fix row goes) or marks them
-    // stale (the Fix button waits). A timer therefore puts the rows back while this window lives.
-    keep_reasons(a);
-    pump(300);
-}
-
-thread_local! {
-    /// The timer of [`keep_reasons`]; replaced by every Verdict popover state that opens.
-    static REASON_KEEPER: std::cell::RefCell<Option<slint::Timer>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Every 100 ms, writes the two kinds of row back into the verdict when a newer verdict took them
-/// away, and marks it current. While the Fix row is still there only the flags are reset, because
-/// a new reasons model rebuilds the popover's rows and would drop a Fix button between its lookup
-/// and its press. The timer holds a weak handle: once the window is gone it does nothing until the
-/// next state replaces it.
-fn keep_reasons(a: &HarnessApp) {
-    let ui = a.ui().as_weak();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(100),
-        move || {
-            let Some(ui) = ui.upgrade() else {
-                return;
-            };
-            let verdict = ui.global::<VerdictModel>();
-            let has_fix = verdict
-                .get_reasons()
-                .iter()
-                .any(|reason| !reason.fix_label.is_empty());
-            if !has_fix {
-                write_reasons(&verdict);
-            } else if verdict.get_stale() || verdict.get_busy() {
-                verdict.set_stale(false);
-                verdict.set_busy(false);
-            }
-        },
-    );
-    REASON_KEEPER.with(|keeper| *keeper.borrow_mut() = Some(timer));
-}
-
-/// Adds the two kinds of row to the verdict's reasons when missing and shows it as current.
-fn write_reasons(verdict: &VerdictModel<'_>) {
-    let mut reasons: Vec<VerdictReasonData> = verdict.get_reasons().iter().collect();
-    if !reasons.iter().any(|r| r.tier >= 0) {
-        reasons.push(VerdictReasonData {
-            level: 1,
-            text: "Tier 1 meets its neighbour at a shallow angle.".into(),
-            tier: 0,
-            fix_label: "".into(),
-            fix_hint: "".into(),
-        });
-    }
-    if !reasons.iter().any(|r| !r.fix_label.is_empty()) {
-        reasons.push(VerdictReasonData {
-            level: 1,
-            text: "Tier 1 is not on a whole tooth.".into(),
-            tier: 0,
-            fix_label: "Snap to Teeth".into(),
-            fix_hint: "Move the tier to the nearest whole tooth.".into(),
-        });
-    }
-    verdict.set_reasons(ModelRc::new(VecModel::from(reasons)));
-    if verdict.get_level() < 0 {
-        verdict.set_level(1);
-        verdict.set_word("Check".into());
-    }
-    verdict.set_stale(false);
-    verdict.set_busy(false);
-}
+pub(super) use opens::{
+    optimize_look_changed_badge, optimize_look_kept, optimize_ranges_custom, verdict_with_reasons,
+};
 
 /// "Pin" of the Deep Solve table: there is no Deep Solve run (a long job), so the press answers
-/// "No verified mast recorded" as an error toast; it is made once by the open function instead.
+/// with a warning that Deep Solve has to run again; it is made once by the open function instead.
 pub(super) const DENY_PIN: &[DenyRule] = &[deny(
     DenyMatch::StartsWith,
     "pin tier",
     "needs a finished Deep Solve run (long job); pressed once by the state's open function",
 )];
 
-/// The one manufacturability warning the status details state lists; it is also the label of
-/// the popup's warning button.
-pub(super) const DETAILS_WARNING: &str = "Tier 1 has a facet narrower than 0.1 mm.";
+/// The start of what "Pin" answers without a Deep Solve run; the status details state expects it.
+pub(super) const PIN_REFUSAL: &str =
+    "The design or verification targets changed. Run Deep Solve again.";
 
-/// Fills the models behind the status details popup (deep-solve row, warning, suggestion and
-/// saved path). A solve that ends late rewrites some of them, so the state fills them again.
-fn fill_status_details(ui: &MainWindow) {
+/// The first manufacturability warning of the design that names a tier, with that tier's index.
+/// Its text is also the label of the warning's button in the status details popup.
+pub(super) fn details_warning(ui: &MainWindow) -> Option<(String, i32)> {
     let editor = ui.global::<EditorModel>();
-    editor.set_deep_solve_tier_rows(ModelRc::new(VecModel::from(vec![DeepSolveTierRow {
+    let tiers = editor.get_manufacturability_warning_tiers();
+    editor
+        .get_manufacturability_warnings()
+        .iter()
+        .enumerate()
+        .find_map(|(index, text)| {
+            let tier = tiers.row_data(index).filter(|&tier| tier >= 0)?;
+            Some((text.to_string(), tier))
+        })
+}
+
+/// Writes the deep-solve row and the material suggestion of the status details popup: they need
+/// a long job and a library file without a material.
+fn fill_long_job_rows(ui: &MainWindow) {
+    effects::synthetic("deep-solve row and material suggestion");
+    let editor = ui.global::<EditorModel>();
+    editor.set_deep_solve_tier_rows(list_of(vec![DeepSolveTierRow {
         tier_number: "#1".into(),
         name: "".into(),
         before_mast: "1.0000".into(),
         after_mast: "1.0213".into(),
         delta: "+0.0213".into(),
-    }])));
-    editor.set_manufacturability_warnings(strings(&[DETAILS_WARNING]));
-    editor.set_manufacturability_warning_tiers(ModelRc::new(VecModel::from(vec![0])));
+    }]));
     let material = ui
         .global::<ViewportModel>()
         .get_material_options()
@@ -356,58 +234,44 @@ fn fill_status_details(ui: &MainWindow) {
         .unwrap_or_else(|| "Sapphire".into());
     editor.set_material_suggestion_name(material.clone());
     editor.set_material_suggestion_text(format!("The catalog says {material}.").into());
-    if let Ok(dir) = std::env::current_dir() {
-        let saved = dir.join("harness_saved.psdd");
-        editor.set_last_saved_path(saved.to_string_lossy().as_ref().into());
-        editor.set_last_saved_label("harness_saved.psdd".into());
-    }
 }
 
-thread_local! {
-    /// The timer of [`keep_status_details`]; replaced by every Details state that opens.
-    static DETAILS_KEEPER: std::cell::RefCell<Option<slint::Timer>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Every 100 ms, fills the status details models again when a solid-preview frame rewrote the
-/// warning list (`push_warning_list`) and took the warning button away. Like [`keep_reasons`] it
-/// holds a weak handle: once the window is gone (the next restore relaunches the app) it does
-/// nothing until the next Details state replaces it.
-fn keep_status_details(a: &HarnessApp) {
-    let ui = a.ui().as_weak();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(100),
-        move || {
-            let Some(ui) = ui.upgrade() else {
-                return;
-            };
-            let warnings = ui.global::<EditorModel>().get_manufacturability_warnings();
-            if warnings.row_data(0).as_deref() != Some(DETAILS_WARNING) {
-                fill_status_details(&ui);
-            }
-        },
-    );
-    DETAILS_KEEPER.with(|keeper| *keeper.borrow_mut() = Some(timer));
-}
-
-/// The status strip's Details popup with every section it can show filled (see
-/// [`fill_status_details`]), open and listing the warning button and the Pin button.
-pub(super) fn status_details_filled(a: &HarnessApp) {
+/// The Details popup of a design with a real warning (an index between two teeth) that was saved
+/// once. The deep-solve row and the material suggestion are written: they need a long job and a
+/// library file without a material. "Pin" is pressed once here.
+///
+/// # Errors
+///
+/// The design got no warning, the popup did not open with it and the Pin button, or Pin gave no
+/// answer.
+pub(super) fn status_details_filled(a: &HarnessApp) -> Result<(), String> {
     edit_tab(a);
-    // The design's own first solve can take long on a slow machine; its end rewrites the
-    // warning and the rows, so it comes first. The timer then keeps them for the pass.
-    wait_solved(a);
-    fill_status_details(a.ui());
-    keep_status_details(a);
+    common::index_between_teeth(a.ui())?;
+    common::save_design(a.ui(), "harness_details.psdd")?;
+    common::settle_design(a.ui())?;
+    reach("a warning names a tier", WORKER, || {
+        details_warning(a.ui()).is_some()
+    })?;
+    fill_long_job_rows(a.ui());
     pump(250);
-    press(a, "Details", None);
-    let listed = || a.main_view().has(DETAILS_WARNING) && a.main_view().has("Pin Tier #1");
-    let _ = wait_until(Duration::from_secs(10), listed);
-    if press(a, "Pin Tier #1", None) {
-        a.ui().set_toast_visible(false);
-    }
+    open_popup(a, Control::named("Details"))?;
+    let (warning, _) = details_warning(a.ui()).ok_or("the design has no warning")?;
+    let listed = || a.main_view().has(&warning) && a.main_view().has("Pin Tier #1");
+    reach(
+        "the popup lists the warning and Pin",
+        Duration::from_secs(10),
+        listed,
+    )?;
+    let mark = harness_support::message_mark();
+    let credit = driving::press(a, Control::named("Pin Tier #1"))?;
+    let answered = reach("Pin is answered", WORKER, || {
+        harness_support::messages_since(mark)
+            .iter()
+            .any(|message| message.text.starts_with(PIN_REFUSAL))
+    });
+    credit.judge(answered.is_ok());
+    answered?;
+    seen(a, Control::named(&warning))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -416,30 +280,35 @@ pub(super) fn status_details_filled(a: &HarnessApp) {
 
 fn library_states() -> Vec<State> {
     vec![
-        State {
-            name: "Files tab, attachments of the selected design",
-            base: Base::Library,
-            scope: Some("AttachmentsView"),
-            deny: NONE,
-            open: |a| {
+        state(
+            "Files tab, attachments of the selected design",
+            Base::Library,
+            Scope::Component("AttachmentsView"),
+            NONE,
+            |a| {
                 // An imported .asc keeps the file as an attachment: Save / Export writes it to
                 // ./exports/ (the profile's working directory), Copy URL goes to the captured
                 // clipboard.
-                main_window::select_top_tab_model(a, 2);
-                let library = a.ui().global::<LibraryModel>();
-                let _ = wait_until(Duration::from_secs(10), || {
-                    library.get_current_files().row_count() > 0
-                });
-                pump(250);
+                to_mark(a, Control::named("Save a Copy..."), |a| {
+                    main_window::select_top_tab_model(a, 2);
+                    let library = a.ui().global::<LibraryModel>();
+                    reach(
+                        "the design's files are listed",
+                        Duration::from_secs(10),
+                        || library.get_current_files().row_count() > 0,
+                    )?;
+                    pump(250);
+                    Ok(())
+                })
             },
-        },
-        State {
-            name: "Filters popup, RI match, a tag and a tilt filter",
-            base: Base::Library,
-            scope: Some("FilterPanel"),
-            deny: super::overlay_states::DENY_FILTERS,
-            open: filters_filled,
-        },
+        ),
+        state(
+            "Filters popup, RI match, a tag and a tilt filter",
+            Base::Library,
+            Scope::Popup("FilterPanel"),
+            super::overlay_states::DENY_FILTERS,
+            filters_filled,
+        ),
     ]
 }
 
@@ -447,30 +316,38 @@ fn library_states() -> Vec<State> {
 /// tag in the vocabulary (its chip) and one tilt-performance filter (its remove button). The
 /// header button reads "Filters (A Filter Is On)" once a filter is on, so it is pressed by that
 /// label first.
-fn filters_filled(a: &HarnessApp) {
-    let library = a.ui().global::<LibraryModel>();
-    if let Some(row) = library.get_diagram_list().row_data(0) {
+fn filters_filled(a: &HarnessApp) -> Result<(), String> {
+    super::overlays::live_filter_ranges(a)?;
+    to_mark(a, Control::starting("Remove This Tilt Filter: "), |a| {
+        let library = a.ui().global::<LibraryModel>();
+        let row = library
+            .get_diagram_list()
+            .row_data(0)
+            .ok_or("the library lists no design")?;
         library.invoke_add_tag_to_entry(row.id, "harness".into());
-        let _ = wait_until(Duration::from_secs(8), || {
-            library.get_all_tags().row_count() > 0
+        reach(
+            "the tag is in the vocabulary",
+            Duration::from_secs(8),
+            || library.get_all_tags().row_count() > 0,
+        )?;
+        library.invoke_performance_filter_add(PerformanceFilterRow {
+            metric_index: 2,
+            bound_index: 0,
+            threshold_pct: 20.0,
+            tilt_radius_deg: 45.0,
+            aggregate_index: 0,
         });
-    }
-    library.invoke_performance_filter_add(PerformanceFilterRow {
-        metric_index: 2,
-        bound_index: 0,
-        threshold_pct: 20.0,
-        tilt_radius_deg: 45.0,
-        aggregate_index: 0,
-    });
-    library.set_ri_tolerance_enabled(true);
-    library.invoke_filters_changed();
-    let _ = wait_until(Duration::from_secs(5), || {
-        library.get_performance_filters().row_count() > 0
-    });
-    pump(250);
-    if !press(a, "Filters (A Filter Is On)", None) {
-        press(a, "Filters", None);
-    }
+        // The lower edge is an exact starting point of the live slider's 0.001 grid.
+        let center = library.invoke_ri_center_for(library.get_ri_bounds_min());
+        library.set_ri_tolerance_center(center);
+        library.set_ri_center_chosen(true);
+        library.invoke_toggle_ri_match();
+        reach("the tilt filter is on", Duration::from_secs(5), || {
+            library.get_performance_filters().row_count() > 0
+        })?;
+        pump(250);
+        open_popup(a, Control::starting("Filters"))
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -491,279 +368,276 @@ const DENY_COMPARE_WINDOW: &[DenyRule] = &[deny(
 
 fn dialog_states() -> Vec<State> {
     Vec::from([
-        State {
-            name: "Write question with Don't Ask Again",
-            base: Base::Design,
-            scope: Some("ConfirmActionDialog"),
-            deny: NONE,
-            open: write_question_dont_ask,
-        },
-        State {
-            name: "Startup question about a leftover autosave",
-            base: Base::Startup,
-            scope: Some("ConfirmActionDialog"),
-            deny: DENY_RECOVER,
-            open: |a| {
-                // Only a leftover AUTOSAVE offers Delete; the file is made in the profile.
-                let Ok(dir) = std::env::current_dir() else {
-                    return;
-                };
-                let path = dir.join("harness_autosave.psdd");
-                let _ = std::fs::write(&path, "harness autosave");
-                let editor = a.ui().global::<EditorModel>();
-                editor.set_startup_restore_is_autosave(true);
-                editor.set_startup_restore_path(path.to_string_lossy().as_ref().into());
-                pump(250);
-            },
-        },
-        State {
-            name: "Cutting mode, second step after the reset question",
-            base: Base::Design,
-            scope: Some("CuttingModeScreen"),
-            deny: NONE,
-            open: cutting_second_step,
-        },
-        State {
-            name: "Export dialog, custom size and a saved lighting",
-            base: Base::Design,
-            scope: Some("ExportDialog"),
-            deny: NONE,
-            open: export_custom_size,
-        },
+        state(
+            "Write question with Don't Ask Again",
+            Base::Design,
+            Scope::Component("ConfirmActionDialog"),
+            NONE,
+            write_question_dont_ask,
+        ),
+        state(
+            "Startup question about a leftover autosave",
+            Base::Startup,
+            Scope::Component("ConfirmActionDialog"),
+            DENY_RECOVER,
+            leftover_autosave,
+        ),
+        state(
+            "Cutting mode, second step after the reset question",
+            Base::Design,
+            Scope::Component("CuttingModeScreen"),
+            NONE,
+            cutting_second_step,
+        ),
+        state(
+            "Export dialog, custom size and a saved lighting",
+            Base::Design,
+            Scope::Component("ExportDialog"),
+            NONE,
+            export_custom_size,
+        ),
         #[cfg(feature = "adaptive-sampling")]
-        State {
-            name: "Export dialog, adaptive sampling on",
-            base: Base::Design,
-            scope: Some("ExportDialog"),
-            deny: NONE,
-            open: export_adaptive,
-        },
-        State {
-            name: "Export dialog, path cache on",
-            base: Base::Design,
-            scope: Some("ExportDialog"),
-            deny: NONE,
-            open: export_path_cache,
-        },
-        #[cfg(feature = "beam")]
-        State {
-            name: "Export dialog, beam tracing on",
-            base: Base::Design,
-            scope: Some("ExportDialog"),
-            deny: NONE,
-            open: export_beam,
-        },
-        #[cfg(feature = "beam")]
-        State {
-            name: "Export dialog, beam tracing on, keep beams on",
-            base: Base::Design,
-            scope: Some("ExportDialog"),
-            deny: NONE,
-            open: export_keep_beams,
-        },
-        #[cfg(feature = "beam")]
-        State {
-            name: "Export dialog, Ray-Traced, beam tracing off for the renderer",
-            base: Base::Design,
-            scope: Some("ExportDialog"),
-            deny: NONE,
-            open: export_beam_ray_traced,
-        },
-        State {
-            name: "Compare to Baseline",
-            base: Base::Design,
-            scope: Some("RetargetDialog"),
-            deny: DENY_COMPARE_WINDOW,
-            open: compare_to_snapshot,
-        },
-        State {
-            name: "Material editor, color editor solved",
-            base: Base::Design,
-            scope: Some("MaterialEditorDialog"),
-            deny: NONE,
-            open: color_editor_solved,
-        },
+        state(
+            "Export dialog, adaptive sampling on",
+            Base::Design,
+            Scope::Component("ExportDialog"),
+            NONE,
+            export_adaptive,
+        ),
+        state(
+            "Export dialog, path cache on",
+            Base::Design,
+            Scope::Component("ExportDialog"),
+            NONE,
+            export_path_cache,
+        ),
+        state(
+            "Compare to Baseline",
+            Base::Design,
+            Scope::Component("RetargetDialog"),
+            DENY_COMPARE_WINDOW,
+            compare_to_baseline,
+        ),
+        state(
+            "Material editor, color editor solved",
+            Base::Design,
+            Scope::Component("MaterialEditorDialog"),
+            NONE,
+            color_editor_solved,
+        ),
     ])
 }
 
 /// The "not a closed solid, write anyway?" kind of question, with its Don't Ask Again box.
 /// Nothing waits on it, so Write Anyway and Cancel only close it.
-fn write_question_dont_ask(a: &HarnessApp) {
-    edit_tab(a);
-    let editor = a.ui().global::<EditorModel>();
-    editor.set_write_confirm_heading("Write Anyway?".into());
-    editor.set_write_confirm_message("The stone is not a closed solid.".into());
-    editor.set_write_confirm_primary_label("Write Anyway".into());
-    editor.set_write_confirm_show_dont_ask(true);
-    editor.set_write_confirm_open(true);
-    pump(250);
+fn write_question_dont_ask(a: &HarnessApp) -> Result<(), String> {
+    to_mark(a, Control::named("Write Anyway"), |a| {
+        edit_tab(a);
+        let editor = a.ui().global::<EditorModel>();
+        editor.set_write_confirm_heading("Write Anyway?".into());
+        editor.set_write_confirm_message("The stone is not a closed solid.".into());
+        editor.set_write_confirm_primary_label("Write Anyway".into());
+        editor.set_write_confirm_show_dont_ask(true);
+        editor.set_write_confirm_open(true);
+        pump(250);
+        Ok(())
+    })
+}
+
+/// The startup question about a leftover autosave, the only kind that offers Delete.
+fn leftover_autosave(a: &HarnessApp) -> Result<(), String> {
+    let delete = Control::named("Delete").inside_component("ConfirmActionDialog");
+    to_mark(a, delete, |a| {
+        // The file is made in the profile.
+        let dir = std::env::current_dir()
+            .map_err(|error| format!("cannot find the working directory: {error}"))?;
+        let path = dir.join("harness_autosave.psdd");
+        std::fs::write(&path, "harness autosave")
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        let editor = a.ui().global::<EditorModel>();
+        editor.set_startup_restore_is_autosave(true);
+        editor.set_startup_restore_path(path.to_string_lossy().as_ref().into());
+        pump(250);
+        Ok(())
+    })
 }
 
 /// Cutting mode on its second step (Previous is enabled from there). The reset question replaces
 /// the step buttons while it is open, so its two answers are pressed here first, the way a user
 /// answers it: "Keep My Marks", then the question again and "Reset".
-fn cutting_second_step(a: &HarnessApp) {
-    edit_tab(a);
-    open_cutting_mode(a);
-    let cutting = a.ui().global::<CuttingModeModel>();
-    cutting.set_confirm_reset(true);
-    pump(200);
-    press_in_scope(a, "CuttingModeScreen", "Keep My Marks");
-    cutting.set_confirm_reset(true);
-    pump(200);
-    press_in_scope(a, "CuttingModeScreen", "Reset");
-    cutting.invoke_next();
-    let _ = wait_until(Duration::from_secs(5), || cutting.get_has_previous());
-    pump(200);
+fn cutting_second_step(a: &HarnessApp) -> Result<(), String> {
+    let previous = Control::named("Previous").inside_component("CuttingModeScreen");
+    to_mark(a, previous, |a| {
+        edit_tab(a);
+        open_cutting_mode(a)?;
+        let cutting = a.ui().global::<CuttingModeModel>();
+        cutting.set_confirm_reset(true);
+        pump(200);
+        press_until(
+            a,
+            Control::named("Keep My Marks").inside_component("CuttingModeScreen"),
+            "the question is closed",
+            || !cutting.get_confirm_reset(),
+        )?;
+        cutting.set_confirm_reset(true);
+        pump(200);
+        let mark = harness_support::message_mark();
+        press_until(
+            a,
+            Control::named("Reset").inside_component("CuttingModeScreen"),
+            "the marks are removed",
+            || {
+                harness_support::messages_since(mark).iter().any(|message| {
+                    message
+                        .text
+                        .contains("Every mark for this design was removed.")
+                })
+            },
+        )?;
+        pump(200);
+        cutting.invoke_next();
+        reach("the second step is shown", Duration::from_secs(10), || {
+            cutting.get_has_previous()
+        })?;
+        pump(200);
+        press_until(a, previous, "the first step is shown", || {
+            !cutting.get_has_previous()
+        })?;
+        press_until(
+            a,
+            Control::named("Next").inside_component("CuttingModeScreen"),
+            "the second step is shown again",
+            || cutting.get_has_previous(),
+        )
+    })
 }
 
-/// The still export dialog on the Custom size (the Width and Height boxes) with a saved lighting
-/// in its "Also Render With Saved Lighting" list. Opening the dialog reseeds the size and the
-/// lighting list from the settings (`ExportModel.is_open` -> `populate_fanout_presets`), so both
-/// are set after the opener: the size through its "Custom" pill.
-fn export_custom_size(a: &HarnessApp) {
+/// The name of the lighting the export state saves.
+const EXPORT_LIGHTING: &str = "Harness lighting";
+
+/// Saves a lighting under [`EXPORT_LIGHTING`] and marks it as usable for exports.
+fn saved_export_lighting(a: &HarnessApp) -> Result<(), String> {
     let viewport = a.ui().global::<ViewportModel>();
-    viewport.invoke_save_lighting_preset("Harness lighting".into());
-    let _ = wait_until(Duration::from_secs(5), || {
+    // Replaces: an earlier state may have saved the name.
+    viewport.invoke_save_lighting(EXPORT_LIGHTING.into(), false, true);
+    let saved = || {
         viewport
             .get_lighting_presets()
             .iter()
-            .any(|preset| !preset.built_in)
-    });
-    design_tab(a);
-    let export = a.ui().global::<ExportModel>();
-    export.set_is_open(true);
-    pump(300);
-    if !press_in_scope(a, "ExportDialog", "Custom") {
-        export.set_selected_size_preset(2);
-    }
-    if export.get_fanout_presets().row_count() == 0 {
-        export.set_fanout_presets(ModelRc::new(VecModel::from(vec![LightingPresetItem {
-            name: "Harness lighting".into(),
-            built_in: false,
-            export_usable: true,
-            has_env_map: false,
-            selected: false,
-        }])));
-    }
-    pump(250);
+            .find(|preset| preset.name.as_str() == EXPORT_LIGHTING)
+    };
+    reach("the lighting is saved", Duration::from_secs(5), || {
+        saved().is_some()
+    })?;
+    let preset = saved().ok_or("the lighting was not saved")?;
+    viewport.invoke_toggle_preset_export_usable(preset.id, true);
+    reach(
+        "the lighting is usable in exports",
+        Duration::from_secs(5),
+        || saved().is_some_and(|preset| preset.export_usable),
+    )
+}
+
+/// The still export dialog on the Custom size (the Width and Height boxes) with a saved lighting
+/// in its "Also Render With Saved Lighting" list, which shows in the Advanced interface. Opening
+/// the dialog reseeds the size from the settings (`ExportModel.is_open`), so the size is chosen
+/// after the opener, through its "Custom" pill.
+fn export_custom_size(a: &HarnessApp) -> Result<(), String> {
+    let width = Control::named("Width in Pixels")
+        .role(AccessibleRole::Spinbox)
+        .inside_component("ExportDialog");
+    to_mark(a, width, |a| {
+        saved_export_lighting(a)?;
+        design_tab(a);
+        let export = a.ui().global::<ExportModel>();
+        export.set_is_open(true);
+        pump(300);
+        press_until(
+            a,
+            Control::named("Custom").inside_component("ExportDialog"),
+            "the custom size is chosen",
+            || export.get_selected_size_preset() == 2,
+        )?;
+        reach("the saved lighting is offered", WORKER, || {
+            export
+                .get_fanout_presets()
+                .iter()
+                .any(|preset| preset.name.as_str() == EXPORT_LIGHTING)
+        })?;
+        pump(250);
+        Ok(())
+    })?;
+    seen(
+        a,
+        Control::starting(EXPORT_LIGHTING).inside_component("ExportDialog"),
+    )
 }
 
 /// The still export dialog with "Adaptive Sampling" ticked, which shows the "Target Noise" combo.
 /// Opening the dialog reseeds its controls from the settings, so the box is ticked after the
 /// opener, as the size is in [`export_custom_size`].
 #[cfg(feature = "adaptive-sampling")]
-fn export_adaptive(a: &HarnessApp) {
-    design_tab(a);
-    let export = a.ui().global::<ExportModel>();
-    export.set_is_open(true);
-    pump(300);
-    export.set_adaptive_sampling(true);
-    pump(250);
+fn export_adaptive(a: &HarnessApp) -> Result<(), String> {
+    let noise = Control::named("Target Noise").inside_component("ExportDialog");
+    to_mark(a, noise, |a| {
+        design_tab(a);
+        let export = a.ui().global::<ExportModel>();
+        export.set_is_open(true);
+        pump(300);
+        export.set_adaptive_sampling(true);
+        pump(250);
+        Ok(())
+    })
 }
 
 /// The still export dialog with "Path Cache" ticked, which shows the "Keep for Re-Renders" box.
 /// Opening the dialog reseeds its controls from the settings, so the box is ticked after the
 /// opener, as in [`export_custom_size`].
-fn export_path_cache(a: &HarnessApp) {
-    design_tab(a);
-    let export = a.ui().global::<ExportModel>();
-    export.set_is_open(true);
-    pump(300);
-    export.set_path_cache_available(true);
-    export.set_path_cache(true);
-    pump(250);
-}
-
-/// The still export dialog with "Beam Tracing (Faceted Stones)" ticked. Opening the dialog
-/// reseeds its controls from the settings, so the box is ticked after the opener, as in
-/// [`export_custom_size`].
-#[cfg(feature = "beam")]
-fn export_beam(a: &HarnessApp) {
-    design_tab(a);
-    let export = a.ui().global::<ExportModel>();
-    export.set_is_open(true);
-    pump(300);
-    export.set_beam(true);
-    pump(250);
-}
-
-/// The still export dialog with "Beam Tracing (Faceted Stones)" and "Keep Beams for Re-Renders"
-/// both ticked (set after the opener, which reseeds the controls).
-#[cfg(feature = "beam")]
-fn export_keep_beams(a: &HarnessApp) {
-    design_tab(a);
-    let export = a.ui().global::<ExportModel>();
-    export.set_is_open(true);
-    pump(300);
-    export.set_beam_available(true);
-    export.set_beam(true);
-    export.set_keep_beams(true);
-    pump(250);
-}
-
-/// The still export dialog with the Ray-Traced renderer chosen and the beam box ticked: the box
-/// is greyed out and the note says it needs the Path-Traced renderer.
-#[cfg(feature = "beam")]
-fn export_beam_ray_traced(a: &HarnessApp) {
-    design_tab(a);
-    let export = a.ui().global::<ExportModel>();
-    export.set_is_open(true);
-    pump(300);
-    export.set_engine_index(1);
-    export.set_beam(true);
-    pump(250);
+fn export_path_cache(a: &HarnessApp) -> Result<(), String> {
+    let keep = Control::named("Keep for Re-Renders").inside_component("ExportDialog");
+    to_mark(a, keep, |a| {
+        design_tab(a);
+        let export = a.ui().global::<ExportModel>();
+        export.set_is_open(true);
+        pump(300);
+        export.set_path_cache_available(true);
+        export.set_path_cache(true);
+        pump(250);
+        Ok(())
+    })
 }
 
 /// The "Compare to Baseline" panel (the Retarget dialog's other face): a Baseline set, one
-/// tier nudged, then the command bar's Compare to Baseline. The Baseline is stored after a
-/// background solve, so each step is waited for.
-fn compare_to_snapshot(a: &HarnessApp) {
-    edit_tab(a);
-    wait_solved(a);
-    let editor = a.ui().global::<EditorModel>();
-    editor.invoke_snapshot_design();
-    if !wait_until(Duration::from_secs(30), || editor.get_has_snapshot()) {
-        return;
-    }
-    let _ = super::super::dialogs::nudge_first_tier(a.ui());
-    wait_solved(a);
-    let retarget = a.ui().global::<RetargetModel>();
-    open_comparison(a);
-    // The panel's two header buttons are pressed as a user does: the help button's accessible
-    // label is "Help: " plus its hint. Closing ends the panel, so it is opened again to leave it
-    // open for the sweep.
-    if retarget.get_compare_open() {
-        press(
-            a,
-            "Help: Open the manual page on comparing a design with its snapshot",
-            None,
-        );
-        pump(300);
-        if !retarget.get_compare_open() {
-            open_comparison(a);
-        }
-        if press(a, "Close the snapshot comparison", None) {
-            open_comparison(a);
-        }
-    }
+/// tier nudged, then the command bar's Compare to Baseline. The comparison is measured on a
+/// worker, so its panel is waited for.
+fn compare_to_baseline(a: &HarnessApp) -> Result<(), String> {
+    let close = Control::named("Close the Baseline comparison").inside_component("RetargetDialog");
+    to_mark(a, close, |a| {
+        edit_tab(a);
+        wait_solved(a)?;
+        super::setups::set_baseline(a.ui())?;
+        common::require(
+            dialogs::nudge_first_tier(a.ui()),
+            "tier 0 could not be edited",
+        )?;
+        wait_solved(a)?;
+        open_comparison(a)
+    })
 }
 
-/// Opens the snapshot comparison by pressing the command bar's Compare button (enabled only with
-/// a held snapshot), then waits for the panel; the model command stands in when the button is not
-/// showing (the Simple interface leaves it out).
-fn open_comparison(a: &HarnessApp) {
+/// Opens the Baseline comparison the way the cutter does: the Baseline menu, then its Compare
+/// item (enabled only with a held Baseline), then waits for the panel.
+fn open_comparison(a: &HarnessApp) -> Result<(), String> {
     let retarget = a.ui().global::<RetargetModel>();
-    if retarget.get_compare_open() {
-        return;
-    }
-    // Compare is an item of the Baseline menu: open the menu, then press the item.
-    let _ = press(a, "Baseline", None);
-    if !press(a, "Compare", None) {
-        a.ui().global::<EditorModel>().invoke_compare_to_snapshot();
-    }
-    let _ = wait_until(Duration::from_secs(15), || retarget.get_compare_open());
+    open_with(a, Control::named("Baseline"), "Compare to Baseline")?;
+    press_until(
+        a,
+        Control::named("Compare to Baseline"),
+        "the comparison with the Baseline is open",
+        || retarget.get_compare_open(),
+    )?;
     pump(250);
+    Ok(())
 }
 
 /// The material editor's color editor ("Pick...") once its first solve landed, scrolled to its
@@ -771,207 +645,25 @@ fn open_comparison(a: &HarnessApp) {
 /// capped scroll area. A uniaxial or biaxial material of the dialog shows one row per direction
 /// (`BodyColorEditorModel.dialog_character_idx`); the solve lands for all of them before
 /// `has_solution` is set.
-fn color_editor_solved(a: &HarnessApp) {
-    edit_tab(a);
-    a.ui()
-        .global::<ViewportModel>()
-        .set_material_editor_open(true);
-    pump(300);
-    press(a, "Pick\u{2026}", None);
-    let colour = a.ui().global::<BodyColorEditorModel>();
-    let _ = wait_until(Duration::from_secs(30), || {
-        colour.get_has_solution() && !colour.get_busy()
-    });
-    scroll_scope(a, "MaterialEditorDialog", 0.0, -4000.0);
+fn color_editor_solved(a: &HarnessApp) -> Result<(), String> {
+    let apply = Control::named("Apply Color").inside_component("MaterialEditorDialog");
+    to_mark(a, apply, |a| {
+        edit_tab(a);
+        common::require(
+            crate::support::material_editor::open_on_design(a.ui()),
+            "the material editor did not open",
+        )?;
+        pump(300);
+        let colour = a.ui().global::<BodyColorEditorModel>();
+        press_within(
+            a,
+            Control::named("Pick..."),
+            "the color editor has a solution",
+            Duration::from_secs(30),
+            || colour.get_has_solution() && !colour.get_busy(),
+        )?;
+        driving::scroll_to(a, "MaterialEditorDialog", apply)
+    })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Panels
-// ---------------------------------------------------------------------------------------------
 
-const DENY_VIDEO: &[DenyRule] = &[
-    deny(
-        DenyMatch::Contains,
-        "start video export",
-        "long job: renders every frame of the sweep",
-    ),
-    deny(
-        DenyMatch::Contains,
-        "add to queue",
-        "queues a long video job",
-    ),
-    deny(
-        DenyMatch::Contains,
-        "run in background",
-        "long job: the running video export",
-    ),
-    deny(
-        DenyMatch::Contains,
-        "re-render",
-        "long job: renders the tilt curve on the GPU",
-    ),
-];
-
-fn panel_states() -> Vec<State> {
-    Vec::from([
-        State {
-            name: "Parameters: Lighting, reset question",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                // In the Advanced interface the Viewer fold card exists: surface glare under 100 %
-                // and the head shadow off 16 degrees show the two sliders' "Reset to ..." links
-                // (the card opens by itself when a value is off its default); "Reset This Tab"
-                // opens Confirm and
-                // Cancel. "Save Current…" (the SAVED LIGHTINGS title) opens the name row
-                // (SaveNameRow's field) with the "Include the camera pose" switch.
-                let settings = a.ui().global::<SettingsModel>();
-                settings.set_surface_glare_pct(50.0);
-                settings.set_head_shadow_deg(8.0);
-                parameters(a, 1);
-                press_in_scope(a, "ParametersPanel", "Reset This Tab");
-                press_in_scope(a, "ParametersPanel", "Save Current\u{2026}");
-            },
-        },
-        State {
-            name: "Parameters: Stone, previewing another material",
-            base: Base::Design,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                // A viewport material that is not the design's is a preview: the amber badge
-                // with "Back to Design" and the preview's own color control. Its body color
-                // "Choose Color..." is the last row of the keyed list (the material's own color,
-                // its variants, the generic colors of an isotropic stone, then Custom), so the
-                // index is taken from the row count. Rust clears `c_axis_override_available` for
-                // an isotropic material, so it is set here for a birefringent one.
-                parameters(a, 0);
-                let settings = a.ui().global::<SettingsModel>();
-                settings.set_c_axis_override_available(true);
-                settings.set_c_axis_override_enabled(true);
-                a.ui()
-                    .global::<ViewportModel>()
-                    .set_viewport_material_linked(false);
-                let editor = a.ui().global::<EditorModel>();
-                let custom =
-                    i32::try_from(editor.get_body_color_options().row_count()).unwrap_or(1) - 1;
-                editor.set_body_color_index(custom.max(0));
-                pump(250);
-            },
-        },
-        State {
-            name: "Parameters: Stone, library design on the viewport",
-            base: Base::Library,
-            scope: Some("ParametersPanel"),
-            deny: NONE,
-            open: |a| {
-                // The Stone tab's library branch ("Show the Library Design As", its color) is
-                // shown while the picture shows a library design (`view_owner` 2). Rust sets the
-                // owner when the row's planes land, so the state sets it after that: the base's
-                // click opened the row for editing, and the picture goes back to the row.
-                parameters(a, 0);
-                let viewport = a.ui().global::<ViewportModel>();
-                viewport.set_view_owner(2);
-                viewport.set_shows_editor_design(false);
-                pump(250);
-            },
-        },
-        State {
-            name: "Performance graph, video settings, middle",
-            base: Base::Design,
-            scope: Some("PerformanceGraphDialog"),
-            deny: DENY_VIDEO,
-            open: |a| video_section_scrolled(a, -450.0),
-        },
-        State {
-            name: "Performance graph, video settings, end",
-            base: Base::Design,
-            scope: Some("PerformanceGraphDialog"),
-            deny: DENY_VIDEO,
-            open: |a| video_section_scrolled(a, -4000.0),
-        },
-        #[cfg(feature = "adaptive-sampling")]
-        State {
-            name: "Performance graph, video settings, adaptive sampling on",
-            base: Base::Design,
-            scope: Some("PerformanceGraphDialog"),
-            deny: DENY_VIDEO,
-            open: |a| video_section_adaptive(a, -1200.0),
-        },
-        State {
-            name: "Performance graph, video settings, path cache on",
-            base: Base::Design,
-            scope: Some("PerformanceGraphDialog"),
-            deny: DENY_VIDEO,
-            open: |a| video_section_path_cache(a, -1200.0),
-        },
-        #[cfg(feature = "beam")]
-        State {
-            name: "Performance graph, video settings, beam tracing on",
-            base: Base::Design,
-            scope: Some("PerformanceGraphDialog"),
-            deny: DENY_VIDEO,
-            open: |a| video_section_beam(a, -1200.0),
-        },
-    ])
-}
-
-/// The tilt dialog with "Export Tilt Video" expanded on the Custom resolution with the values
-/// overlay on, its body scrolled by `dy`. The dialog's body scrolls, so the fields below its start
-/// are outside the clip until scrolled. The settings are written after the dialog opens.
-fn video_section_scrolled(a: &HarnessApp, dy: f32) {
-    edit_tab(a);
-    a.ui().global::<TiltModel>().invoke_toggle_dialog();
-    pump(300);
-    let video = a.ui().global::<TiltVideoExportModel>();
-    video.set_resolution_preset(video.invoke_custom_resolution_index());
-    video.set_show_values(true);
-    press_in_scope(a, "PerformanceGraphDialog", "Export Tilt Video");
-    pump(250);
-    scroll_scope(a, "PerformanceGraphDialog", 0.0, dy);
-}
-
-/// The tilt dialog with "Export Tilt Video" expanded and "Adaptive Sampling" ticked, which shows
-/// the "Target Noise" combo, its body scrolled by `dy` to the Quality block.
-#[cfg(feature = "adaptive-sampling")]
-fn video_section_adaptive(a: &HarnessApp, dy: f32) {
-    edit_tab(a);
-    a.ui().global::<TiltModel>().invoke_toggle_dialog();
-    pump(300);
-    let video = a.ui().global::<TiltVideoExportModel>();
-    video.set_adaptive_sampling(true);
-    press_in_scope(a, "PerformanceGraphDialog", "Export Tilt Video");
-    pump(250);
-    scroll_scope(a, "PerformanceGraphDialog", 0.0, dy);
-}
-
-/// The tilt dialog with "Export Tilt Video" expanded and "Beam Tracing (Faceted Stones)" ticked,
-/// its body scrolled by `dy` to the Quality block.
-#[cfg(feature = "beam")]
-fn video_section_beam(a: &HarnessApp, dy: f32) {
-    edit_tab(a);
-    a.ui().global::<TiltModel>().invoke_toggle_dialog();
-    pump(300);
-    let video = a.ui().global::<TiltVideoExportModel>();
-    video.set_path_cache_available(true);
-    video.set_beam_available(true);
-    video.set_beam(true);
-    press_in_scope(a, "PerformanceGraphDialog", "Export Tilt Video");
-    pump(250);
-    scroll_scope(a, "PerformanceGraphDialog", 0.0, dy);
-}
-
-/// The tilt dialog with "Export Tilt Video" expanded and "Path Cache" ticked, which shows the
-/// "Keep Path Cache for This Video" box, its body scrolled by `dy` to the Quality block.
-fn video_section_path_cache(a: &HarnessApp, dy: f32) {
-    edit_tab(a);
-    a.ui().global::<TiltModel>().invoke_toggle_dialog();
-    pump(300);
-    let video = a.ui().global::<TiltVideoExportModel>();
-    video.set_path_cache_available(true);
-    video.set_path_cache(true);
-    press_in_scope(a, "PerformanceGraphDialog", "Export Tilt Video");
-    pump(250);
-    scroll_scope(a, "PerformanceGraphDialog", 0.0, dy);
-}

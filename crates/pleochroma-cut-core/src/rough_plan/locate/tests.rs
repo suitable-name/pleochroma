@@ -16,7 +16,7 @@ use glam::{DVec2, DVec3};
 use super::{
     closest_point_to_lines, critical_angle_deg, locate_point, locate_polyline, predict_ghosts,
     reflect, refract, reproject,
-    rig::{Projection, RigProfile, Rigid, ViewPose},
+    rig::{Projection, RigError, RigProfile, Rigid, ViewPose},
     shapes::sphere_shell,
     suggested_margin_mm,
     test_support::{
@@ -174,7 +174,7 @@ fn a_ray_beyond_the_critical_angle_is_flagged_and_others_are_not() {
     // In a liquid denser than the stone (n 1.74 against 1.5168) light entering at more than
     // asin(1.5168 / 1.74) = 60.7 degrees is totally reflected.
     let (views, dense) = steep_and_shallow(1.74);
-    let scene = Scene::new(&mesh, &dense, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &dense, Rigid::IDENTITY).expect("a sound rig");
     let steep_pixel = views[0]
         .project(DVec3::new(10.0, 5.0, 0.0))
         .expect("visible");
@@ -191,7 +191,7 @@ fn a_ray_beyond_the_critical_angle_is_flagged_and_others_are_not() {
     );
     // In air the steep ray enters as well, at about 80 degrees.
     let (_, air) = steep_and_shallow(1.0);
-    let air_scene = Scene::new(&mesh, &air, Rigid::IDENTITY);
+    let air_scene = Scene::try_new(&mesh, &air, Rigid::IDENTITY).expect("a sound rig");
     let steep = trace_pixel(&air_scene, 0, steep_pixel, 0).expect("air never reflects at entry");
     assert!(steep.incidence_deg > 75.0, "{}", steep.incidence_deg);
     // A mark on that view is reported, not used.
@@ -226,7 +226,7 @@ fn a_ray_beyond_the_critical_angle_is_flagged_and_others_are_not() {
 fn eight_views_with_half_pixel_noise_locate_a_point_in_a_cube() {
     let mesh = cube_mesh(10.0);
     let rig = rig_of(octant_views(pinhole()), N_BK7, 1.0);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let target = DVec3::new(1.7, -2.3, 3.1);
     let mut rng = Lcg::new(7);
     let marks = marks_for(&scene, target, 1e-4, &mut rng, NOISE_PX);
@@ -254,7 +254,7 @@ fn eight_views_locate_a_point_in_a_sphere_like_mesh() {
     let (points, tris) = icosphere(2, 10.0);
     let mesh = RoughMesh::new(&points, &tris).expect("a closed icosphere");
     let rig = rig_of(octant_views(pinhole()), N_BK7, 1.0);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let target = DVec3::new(1.0, -2.0, 1.5);
     let mut rng = Lcg::new(3);
     // The facets make the surface piecewise flat, so a view whose exact image falls into a gap
@@ -275,7 +275,7 @@ fn eight_views_locate_a_point_in_a_sphere_like_mesh() {
 fn noise_free_marks_reproject_onto_themselves() {
     let mesh = cube_mesh(10.0);
     let rig = rig_of(octant_views(pinhole()), N_BK7, 1.0);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let target = DVec3::new(-3.2, 4.1, -1.3);
     let mut rng = Lcg::new(1);
     let marks = marks_for(&scene, target, 1e-4, &mut rng, 0.0);
@@ -295,7 +295,7 @@ fn noise_free_marks_reproject_onto_themselves() {
 fn a_mark_replaced_by_a_ghost_image_is_flagged_by_leave_one_out() {
     let mesh = cube_mesh(10.0);
     let rig = rig_of(octant_views(pinhole()), N_BK7, 1.0);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     // A point 2 mm from the -y wall. From the octant at +x +y +z the ray refracts at the top face
     // by asin(sin(54.7 degrees) / 1.5168) = 32.6 degrees from the vertical, runs down and toward
     // -x and -y, meets the -y wall at 67.6 degrees (beyond the critical angle of 41.2 degrees, so
@@ -328,7 +328,7 @@ fn a_mark_replaced_by_a_ghost_image_is_flagged_by_leave_one_out() {
 fn immersion_in_a_liquid_of_the_stones_index_is_straight_line_triangulation() {
     let mesh = cube_mesh(10.0);
     let rig = rig_of(octant_views(pinhole()), N_BK7, N_BK7);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let target = DVec3::new(1.7, -2.3, 3.1);
     // Without noise the straight lines meet exactly at the target.
     let mut rng = Lcg::new(5);
@@ -358,8 +358,8 @@ fn a_birefringent_stone_is_traced_with_the_ordinary_index() {
     // Calcite: n_o 1.658, n_e 1.486. The marks are the ordinary images.
     let ordinary = rig_of(octant_views(pinhole()), 1.658, 1.0);
     let extraordinary = rig_of(octant_views(pinhole()), 1.486, 1.0);
-    let scene_o = Scene::new(&mesh, &ordinary, Rigid::IDENTITY);
-    let scene_e = Scene::new(&mesh, &extraordinary, Rigid::IDENTITY);
+    let scene_o = Scene::try_new(&mesh, &ordinary, Rigid::IDENTITY).expect("a sound rig");
+    let scene_e = Scene::try_new(&mesh, &extraordinary, Rigid::IDENTITY).expect("a sound rig");
     let target = DVec3::new(5.0, -4.0, 6.0);
     let mut rng = Lcg::new(9);
     let marks = marks_for(&scene_o, target, 1e-4, &mut rng, 0.0);
@@ -380,7 +380,7 @@ fn a_birefringent_stone_is_traced_with_the_ordinary_index() {
 fn polylines_are_located_vertex_by_vertex() {
     let mesh = cube_mesh(10.0);
     let rig = rig_of(octant_views(pinhole()), N_BK7, 1.0);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let vertices = [
         DVec3::new(-3.0, -2.0, 1.0),
         DVec3::new(2.0, 3.0, -1.5),
@@ -428,11 +428,15 @@ fn two_close_views() -> Vec<ViewPose> {
         .collect()
 }
 
+/// Two views at a small angle report the uncertainty along the rays, not only the
+/// residual of the rays (which stays small for a click that is off along the rays).
+///
+/// This is the two-view location test: it fixes the point from exactly two views.
 #[test]
 fn two_views_at_a_small_angle_report_the_uncertainty_along_the_rays() {
     let mesh = cube_mesh(10.0);
     let rig = rig_of(two_close_views(), N_BK7, 1.0);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let target = DVec3::new(1.0, -1.0, 0.0);
     let mut rng = Lcg::new(2);
     let marks = marks_for(&scene, target, 1e-4, &mut rng, 0.0);
@@ -463,11 +467,12 @@ fn two_views_at_a_small_angle_report_the_uncertainty_along_the_rays() {
     );
 }
 
+/// Two marks in one view are one view, not two independent views.
 #[test]
 fn two_marks_in_one_view_are_one_view() {
     let mesh = cube_mesh(10.0);
     let rig = rig_of(octant_views(pinhole()), N_BK7, 1.0);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let mut rng = Lcg::new(4);
     let marks = marks_for(&scene, DVec3::new(1.0, 1.0, 1.0), 1e-4, &mut rng, 0.0);
     let twice = [marks[0], marks[0]];
@@ -534,7 +539,7 @@ fn marks_whose_rays_coincide_leave_the_point_undetermined() {
         IMAGE,
     );
     let rig = rig_of(vec![view.clone(), view], N_BK7, 1.0);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let centre = [f64::from(IMAGE[0]) * 0.5, f64::from(IMAGE[1]) * 0.5];
     let marks = [
         Mark {
@@ -577,4 +582,47 @@ fn a_rig_profile_round_trips_through_json() {
         ..rig
     };
     assert!(broken.validate().is_err());
+}
+
+/// `LocateError` has no rig variant (a `Scene` holds a validated rig, so `locate_point`
+/// cannot meet a bad one). Every remaining variant reads as its own non-empty text, through a
+/// match without a wildcard (a new variant breaks this test until it is listed), and a scene
+/// cannot be built from an up-parallel rig.
+#[test]
+fn every_locate_error_has_its_own_text_and_a_bad_rig_never_reaches_it() {
+    let describe = |error: &LocateError| -> String {
+        match error {
+            LocateError::TooFewViews { .. }
+            | LocateError::Degenerate
+            | LocateError::MismatchedVertexCount
+            | LocateError::AtVertex { .. } => error.to_string(),
+        }
+    };
+    let errors = [
+        LocateError::TooFewViews {
+            usable: 1,
+            views: Vec::new(),
+        },
+        LocateError::Degenerate,
+        LocateError::MismatchedVertexCount,
+        LocateError::AtVertex {
+            index: 2,
+            reason: Box::new(LocateError::Degenerate),
+        },
+    ];
+    let texts: Vec<String> = errors.iter().map(describe).collect();
+    for (i, text) in texts.iter().enumerate() {
+        assert_ne!(text.len(), 0, "an error is described in words");
+        for other in &texts[i + 1..] {
+            assert_ne!(text, other);
+        }
+    }
+    let mut views = octant_views(pinhole());
+    views[0].up = views[0].forward;
+    let rig = rig_of(views, N_BK7, 1.0);
+    let mesh = cube_mesh(10.0);
+    assert_eq!(
+        Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect_err("an up-parallel rig"),
+        RigError::BadView(0)
+    );
 }

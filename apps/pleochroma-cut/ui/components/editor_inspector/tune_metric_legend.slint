@@ -1,6 +1,7 @@
 import { Theme } from "../../theme.slint";
 import { TuneModel, TuneMetricRow } from "../../models/tune.slint";
 import { SweepStyle } from "../sweep_dialog/sweep_style.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // State stays in Rust, so a click cannot sever the model's checked binding.
 component MetricToggle inherits Rectangle {
@@ -23,6 +24,7 @@ component MetricToggle inherits Rectangle {
     focus := FocusScope {
         enabled: root.unlocked;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.toggled();
                 return accept;
@@ -61,7 +63,7 @@ component MetricToggle inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { focus.focus(); root.toggled(); }
     }
-    Tooltip { text: @markdown("\{root.item.range_text}. Click, Space or Enter to show or hide this curve.\nEach curve uses its own displayed range; Fire is a unitless index."); }
+    Tooltip { TooltipText { text: @markdown("\{root.item.range_text}. Click, Space or Enter to show or hide this curve.\nEach curve uses its own displayed range; Fire is a percentage of the light on the face."); } }
 }
 
 export component TuneMetricLegend inherits VerticalLayout {

@@ -1,4 +1,4 @@
-//! The pose choice for a zoned rough: which of a stone's box-symmetric poses shows the colour
+//! The pose choice for a zoned rough: which of a stone's box-symmetric poses shows the color
 //! the cutter wants face-up.
 //!
 //! A box-model [`PlacedStone`]'s pose is only defined up to the half turns of its bounding box
@@ -10,7 +10,7 @@
 //! # The predictor
 //!
 //! Light that makes a stone sparkle enters the table, goes down to the pavilion, and comes
-//! back out along about the same way, so the colour face-up is dominated by the path along the
+//! back out along about the same way, so the color face-up is dominated by the path along the
 //! table normal. The predictor traces nine such lines (one through the stone's centre and eight
 //! in a ring at half the half-extent), each from the table down to where a brilliant's pavilion
 //! would turn it round. It measures how long each line is inside each zone with the exact kernel
@@ -71,7 +71,7 @@ pub enum PoseGoal {
     /// Keep the planner's own pose (the default).
     #[default]
     KeepCanonical,
-    /// "Best colour" for a target zone: the pose with the most of zone `n` face-up (zone `0`
+    /// "Best color" for a target zone: the pose with the most of zone `n` face-up (zone `0`
     /// is the base zone; for a watermelon the core is the last zone).
     MostOfZone(usize),
     /// The pose with the least of zone `n` face-up (to hide a pale rind, for example).
@@ -96,71 +96,67 @@ fn extent_along(axis: [f64; 3], size_mm: [f64; 3]) -> f64 {
     axis.iter().zip(size_mm).map(|(a, s)| a.abs() * s).sum()
 }
 
-/// The predicted face-up make-up of `stone` placed with `pose` inside the zoned rough.
-///
-/// `pose` is one of the stone's poses (see `pose_variant`); the table normal is its `axes[1]`.
-/// The stone is `height_mm` high along the table normal: the height of the design itself, which
-/// for a freely tilted stone is smaller than its bounding box along the nearest rough axis
-/// (`stone.stone_size_mm[stone.table_axis.index()]`, the height of a box pose).
-#[must_use]
-pub fn face_up_prediction_with_height(
-    rough_zoned: &ZonedAbsorption,
-    stone: &PlacedStone,
-    pose: &StonePose,
-    height_mm: f64,
-) -> FaceUp {
-    face_up_with_kernel(&ZoneKernel::new(rough_zoned), stone, pose, height_mm)
-}
+/// The face-up predictor of one zoned rough; it holds the kernel, so every stone and pose shares it.
+#[derive(Clone)]
+pub struct FaceUpPredictor(ZoneKernel);
 
-/// [`face_up_prediction_with_height`] with the zone kernel built by the caller, so that one
-/// kernel serves every pose and stone of a choice.
-fn face_up_with_kernel(
-    kernel: &ZoneKernel,
-    stone: &PlacedStone,
-    pose: &StonePose,
-    height: f64,
-) -> FaceUp {
-    let centre = DVec3::from_array(pose.center_mm);
-    let normal = DVec3::from_array(pose.axes[1]).normalize_or_zero();
-    let across_u = DVec3::from_array(pose.axes[0]).normalize_or_zero();
-    let across_v = DVec3::from_array(pose.axes[2]).normalize_or_zero();
-    let radius_u = RING_RADIUS_FRACTION * extent_along(pose.axes[0], stone.stone_size_mm);
-    let radius_v = RING_RADIUS_FRACTION * extent_along(pose.axes[2], stone.stone_size_mm);
-
-    let ring_rho = 2.0 * RING_RADIUS_FRACTION;
-    let mut sum = [0.0_f64; MAX_ZONES + 1];
-    let mut weight = 0.0_f64;
-    for k in 0..=RING_LINES {
-        let (origin, rho) = if k == 0 {
-            (centre, 0.0)
-        } else {
-            let angle = std::f64::consts::TAU * (k - 1) as f64 / RING_LINES as f64;
-            (
-                centre + across_u * (radius_u * angle.cos()) + across_v * (radius_v * angle.sin()),
-                ring_rho,
-            )
-        };
-        let top = origin + normal * (0.5 * height);
-        let bottom = top - normal * (height * line_depth_fraction(rho));
-        let lengths = kernel.lengths(top, bottom);
-        let total: f64 = lengths.iter().sum();
-        if total > 0.0 {
-            // Weighting each line's fractions by its length makes the result the share of the
-            // whole face-up path, not of the average line.
-            for (acc, length) in sum.iter_mut().zip(lengths) {
-                *acc += length;
-            }
-            weight += total;
-        }
+impl FaceUpPredictor {
+    /// The predictor of `rough_zoned`.
+    #[must_use]
+    pub fn new(rough_zoned: &ZonedAbsorption) -> Self {
+        Self(ZoneKernel::new(rough_zoned))
     }
-    let fractions = if weight > 0.0 {
-        sum.map(|s| s / weight)
-    } else {
-        [0.0; MAX_ZONES + 1]
-    };
-    FaceUp {
-        fractions,
-        path_mm: f64::from(MODEL_UNIT_FACE_UP_PATH) * pose.mm_per_unit,
+
+    /// The predicted face-up make-up of `stone` placed with `pose` inside the zoned rough.
+    ///
+    /// `pose` is one of the stone's poses (see `pose_variant`); the table normal is its
+    /// `axes[1]`. The stone is `height_mm` high along the table normal: the height of the
+    /// design itself, which for a freely tilted stone is smaller than its bounding box along
+    /// the nearest rough axis (`stone.stone_size_mm[stone.table_axis.index()]`, the height of
+    /// a box pose).
+    #[must_use]
+    pub fn predict(&self, stone: &PlacedStone, pose: &StonePose, height_mm: f64) -> FaceUp {
+        let centre = DVec3::from_array(pose.center_mm);
+        let normal = DVec3::from_array(pose.axes[1]).normalize_or_zero();
+        let across_u = DVec3::from_array(pose.axes[0]).normalize_or_zero();
+        let across_v = DVec3::from_array(pose.axes[2]).normalize_or_zero();
+        let radius_u = RING_RADIUS_FRACTION * extent_along(pose.axes[0], stone.stone_size_mm);
+        let radius_v = RING_RADIUS_FRACTION * extent_along(pose.axes[2], stone.stone_size_mm);
+
+        let ring_rho = 2.0 * RING_RADIUS_FRACTION;
+        let mut sum = [0.0_f64; MAX_ZONES + 1];
+        let mut weight = 0.0_f64;
+        for k in 0..=RING_LINES {
+            let (origin, rho) = if k == 0 {
+                (centre, 0.0)
+            } else {
+                let angle = std::f64::consts::TAU * (k - 1) as f64 / RING_LINES as f64;
+                let offset = across_u * (radius_u * angle.cos())
+                    + across_v * (radius_v * angle.sin());
+                (centre + offset, ring_rho)
+            };
+            let top = origin + normal * (0.5 * height_mm);
+            let bottom = top - normal * (height_mm * line_depth_fraction(rho));
+            let lengths = self.0.lengths(top, bottom);
+            let total: f64 = lengths.iter().sum();
+            if total > 0.0 {
+                // Weighting each line's fractions by its length makes the result the share of
+                // the whole face-up path, not of the average line.
+                for (acc, length) in sum.iter_mut().zip(lengths) {
+                    *acc += length;
+                }
+                weight += total;
+            }
+        }
+        let fractions = if weight > 0.0 {
+            sum.map(|s| s / weight)
+        } else {
+            [0.0; MAX_ZONES + 1]
+        };
+        FaceUp {
+            fractions,
+            path_mm: f64::from(MODEL_UNIT_FACE_UP_PATH) * pose.mm_per_unit,
+        }
     }
 }
 
@@ -179,12 +175,12 @@ pub fn choose_pose(
     if goal == PoseGoal::KeepCanonical {
         return 0;
     }
-    choose_with_kernel(&ZoneKernel::new(rough_zoned), stone, exact_fit, goal)
+    choose_with_kernel(&FaceUpPredictor::new(rough_zoned), stone, exact_fit, goal)
 }
 
-/// [`choose_pose`] with the zone kernel built by the caller.
+/// [`choose_pose`] with the predictor built by the caller.
 fn choose_with_kernel(
-    kernel: &ZoneKernel,
+    predictor: &FaceUpPredictor,
     stone: &PlacedStone,
     exact_fit: bool,
     goal: PoseGoal,
@@ -193,7 +189,7 @@ fn choose_with_kernel(
     let mut best_index = 0_u8;
     let mut best_score = f64::NEG_INFINITY;
     for (index, pose) in candidate_poses(&stone.pose, exact_fit) {
-        let face_up = face_up_with_kernel(kernel, stone, &pose, height);
+        let face_up = predictor.predict(stone, &pose, height);
         let Some(score) = goal.score(&face_up) else {
             continue;
         };
@@ -220,10 +216,10 @@ pub fn choose_poses(
     if goal == PoseGoal::KeepCanonical {
         return vec![0; layout.stones.len()];
     }
-    let kernel = ZoneKernel::new(rough_zoned);
+    let predictor = FaceUpPredictor::new(rough_zoned);
     layout
         .stones
         .iter()
-        .map(|stone| choose_with_kernel(&kernel, stone, layout.exact_fit, goal))
+        .map(|stone| choose_with_kernel(&predictor, stone, layout.exact_fit, goal))
         .collect()
 }

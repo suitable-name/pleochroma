@@ -1,337 +1,204 @@
-//! Scintillation in the image domain: a per-pixel temporal term (the pixel's centre ray
-//! under the five rock samples of the grid figure) and a per-pixel spatial term (contrast of
-//! the brilliance fraction over a 5x5 window of map pixels), combined with the metrics
-//! module's own functions and weights.
+//! Scintillation in the image domain: how much the lightness of each pixel changes when the
+//! stone rocks.
 //!
-//! The tracer only ever fills `OpticalPixel::scint_returned`, `scint_both` and `scint_poses`
-//! ([`TemporalSampler`]); the spatial term is a pure post-pass over the finished map
-//! ([`scintillation_spatial`]). Neither touches a base class count or a Fire sum.
+//! The pixel's centre ray is read under five cameras: the image's own and its four turns by
+//! [`ROCK_DEG`] about its right and its up axis. The leaf directions of a turned camera are
+//! turned back before the sky and the head are read, with the eye of the centre ray in the
+//! image's own camera. The swing of the pixel is the largest lightness minus the smallest.
+//! A birefringent stone has one lightness per camera, from the leaves of both of its rays.
 use super::{
-    classify::{ApertureSampleContext, RayClassification, classify_ray, classify_ray_pair},
     image::offset,
-    image_types::{OpticalImage, OpticalImageError, OpticalImageRequest, OpticalPixel},
+    image_types::{OpticalImage, OpticalImageError, OpticalPixel, SCINTILLATION_POSES},
+    ledger::{ImageLight, SampleBuffers},
+    model::ROCK_DEG,
     prepared::PreparedEval,
-    scintillation::{
-        RockAxis, SCINT_ROCK_SAMPLES, combine_scintillation_pct, rotated_about,
-        spatial_scintillation_pct, temporal_scintillation_pct,
-    },
 };
-use crate::optics::raytracer::Camera;
-use glam::Vec3;
+use crate::{
+    cast::f64_to_f32,
+    optics::raytracer::{Camera, Ray},
+};
+use glam::{DMat3, Vec3};
 
-/// Number of poses of the temporal term (the grid's own rock samples).
-const POSES: u8 = 5;
-/// The pose whose offset is 0 degrees: the base camera of the map.
-const BASE_POSE: usize = 2;
-/// Half width of the spatial window, in map pixels (a 5x5 window). An export that cuts the
-/// picture into tiles traces this many extra rows on each side of a tile.
-pub const SCINTILLATION_WINDOW_RADIUS: usize = 2;
-
-/// The five rock cameras of the temporal term for the request `camera`: the camera itself
-/// (index [`BASE_POSE`]) and the camera turned about its own right axis and about its own up
-/// axis by the grid's rock samples ([`SCINT_ROCK_SAMPLES`]).
-///
-/// Eye and basis turn together about the orbit centre, as the grid turns its view frame, so a
-/// rolled or panned camera keeps its roll and framing. The field of view is the request
-/// camera's own, and the base pose reproduces the map's rays exactly.
-pub(super) fn temporal_cameras(camera: &Camera) -> [Camera; 5] {
-    SCINT_ROCK_SAMPLES.map(|sample| rocked(camera, sample))
+#[cfg(test)]
+thread_local! {
+    /// Test probe: chain runs of the scintillation sampler made on this thread.
+    pub(super) static TRACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `camera` turned by `deg` degrees about its right or its up axis through the orbit centre.
+/// The axis of its own camera a turn of the rock is about.
+#[derive(Clone, Copy)]
+enum Axis {
+    Right,
+    Up,
+}
+
+/// The four turned cameras of the rock of `camera`, each with the turn that made it: about the
+/// right axis by plus and minus [`ROCK_DEG`], then about the up axis by the same.
+pub(super) fn rocked_cameras(camera: &Camera) -> [(Camera, DMat3); 4] {
+    let deg = f64::from(ROCK_DEG);
+    [
+        (Axis::Right, deg),
+        (Axis::Right, -deg),
+        (Axis::Up, deg),
+        (Axis::Up, -deg),
+    ]
+    .map(|(axis, deg)| rocked(camera, axis, deg))
+}
+
+/// `camera` turned by `deg` degrees about its right or its up axis through the orbit centre,
+/// and the turn.
 ///
-/// The axis vector itself stays as it is; the other three vectors follow. A zero turn returns
-/// the camera unchanged.
-fn rocked(camera: &Camera, (axis, deg): (RockAxis, f32)) -> Camera {
-    let angle = deg.to_radians();
+/// Eye and basis turn together, as the grid turns its view frame, so a rolled or panned camera
+/// keeps its roll and framing. The axis vector itself stays as it is; the other three vectors
+/// follow.
+fn rocked(camera: &Camera, axis: Axis, deg: f64) -> (Camera, DMat3) {
     let about = match axis {
-        RockAxis::Right => camera.right,
-        RockAxis::Up => camera.up,
+        Axis::Right => camera.right,
+        Axis::Up => camera.up,
     };
-    let turn = |v: Vec3| {
-        if deg == 0.0 {
-            v
-        } else {
-            rotated_about(v, about, angle)
-        }
+    let rotation = DMat3::from_axis_angle(about.as_dvec3().normalize(), deg.to_radians());
+    let turn = |v: Vec3| (rotation * v.as_dvec3()).as_vec3();
+    let (right, up) = match axis {
+        Axis::Right => (camera.right, turn(camera.up)),
+        Axis::Up => (turn(camera.right), camera.up),
     };
-    match axis {
-        RockAxis::Right => Camera {
-            origin: turn(camera.origin),
-            forward: turn(camera.forward),
-            right: camera.right,
-            up: turn(camera.up),
-            fov_tan: camera.fov_tan,
-        },
-        RockAxis::Up => Camera {
-            origin: turn(camera.origin),
-            forward: turn(camera.forward),
-            right: turn(camera.right),
-            up: camera.up,
-            fov_tan: camera.fov_tan,
-        },
-    }
+    let turned = Camera {
+        origin: turn(camera.origin),
+        forward: turn(camera.forward),
+        right,
+        up,
+        fov_tan: camera.fov_tan,
+    };
+    (turned, rotation)
 }
 
-/// Everything the temporal term reads that is the same for every pixel of one evaluation.
+/// What the map's own centre sample hands the scintillation layer: the reading of the image's
+/// own camera.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CentreReading {
+    /// The direction from the stone to the eye along the centre ray.
+    pub(super) eye: Vec3,
+    /// The lightness of the centre ray's cell.
+    pub(super) lightness: f32,
+}
+
+/// The largest lightness minus the smallest of the five cameras; `None` unless all five have a
+/// finite value.
+fn swing_of(values: [Option<f32>; 5]) -> Option<f32> {
+    let [first, second, third, fourth, fifth] = values;
+    let values = [first?, second?, third?, fourth?, fifth?];
+    values.iter().all(|value| value.is_finite()).then(|| {
+        let (low, high) = values
+            .into_iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), value| {
+                (low.min(value), high.max(value))
+            });
+        high - low
+    })
+}
+
+/// Everything the layer reads that is the same for every pixel of one evaluation.
 pub(super) struct TemporalSampler<'a> {
-    /// A Fire-less classification context: the companion traces must not run for the
-    /// offset rays.
-    ctx: ApertureSampleContext<'a>,
-    cameras: [Camera; 5],
+    eval: &'a PreparedEval<'a>,
+    turns: [(Camera, DMat3); 4],
     projection: [u32; 2],
     origin: [u32; 2],
     scale: [f32; 2],
 }
 
 impl<'a> TemporalSampler<'a> {
-    /// A sampler for `request` against the prepared stone; `projection`, `origin` and `scale`
-    /// are the image sampler's own.
-    ///
-    /// The caller has already validated the orbit pose; the rock turns the request camera
-    /// itself, so the pose is not read.
+    /// A sampler for the image of `camera`; `projection`, `origin` and `scale` are the image
+    /// sampler's own.
     pub(super) fn new(
-        request: &OpticalImageRequest<'_>,
-        prepared: &'a PreparedEval<'a>,
-        _pose: [f32; 3],
+        camera: &Camera,
+        eval: &'a PreparedEval<'a>,
         projection: [u32; 2],
         origin: [u32; 2],
         scale: [f32; 2],
     ) -> Self {
-        let c = request.camera;
         Self {
-            ctx: ApertureSampleContext {
-                stone: prepared.stone(),
-                nd: prepared.nd,
-                n_f: prepared.n_f,
-                n_c: prepared.n_c,
-                cam_forward: c.forward,
-                cam_right: c.right,
-                cam_up: c.up,
-                fan: prepared.fan,
-                lighting: &prepared.lighting,
-                want_fire: false,
-            },
-            cameras: temporal_cameras(c),
+            eval,
+            turns: rocked_cameras(camera),
             projection,
             origin,
             scale,
         }
     }
 
-    /// How many of the centre ray of pixel `(x, y)` under pose `index` are visibly returned:
-    /// `0` or `1` for an isotropic stone, `0`, `1` or `2` eigenmodes for an anisotropic one;
-    /// `None` when the ray misses the stone.
-    fn returned_at(&self, index: usize, x: u32, y: u32) -> Option<u8> {
-        // The pixel's centre sample, at the same screen coordinate as sample 0 of the map.
+    /// The centre ray of pixel `(x, y)` under `camera`, at the same screen coordinate as
+    /// sample 0 of the map.
+    fn centre_ray(&self, camera: &Camera, [x, y]: [u32; 2]) -> Ray {
         let (jx, jy) = offset(0);
-        let ray = self.cameras[index].generate_ray(
-            (x as f32 + jx) * self.scale[0] + (self.origin[0] as f32 - 0.5),
-            (y as f32 + jy) * self.scale[1] + (self.origin[1] as f32 - 0.5),
+        let screen_x = (x as f32 + jx) * self.scale[0];
+        let screen_y = (y as f32 + jy) * self.scale[1];
+        camera.generate_ray(
+            screen_x + (self.origin[0] as f32 - 0.5),
+            screen_y + (self.origin[1] as f32 - 0.5),
             self.projection[0] as f32,
             self.projection[1] as f32,
             0.0,
             0.0,
-        );
-        let is_returned =
-            |class: &RayClassification| matches!(class, RayClassification::Returned(_));
-        if self.ctx.stone.modes.is_some() {
-            // An anisotropic stone: both eigenmodes of the centre ray, each one a mode-pose.
-            return classify_ray_pair(&self.ctx, ray, -ray.dir)
-                .map(|pair| pair.iter().map(|class| u8::from(is_returned(class))).sum());
-        }
-        classify_ray(&self.ctx, ray, -ray.dir, None).map(|class| u8::from(is_returned(&class)))
+        )
     }
 
-    /// Fills `pixel.scint_returned`, `pixel.scint_both` and `pixel.scint_poses` for pixel
-    /// `(x, y)`.
+    /// Fills `pixel.scint_swing` and `pixel.scint_poses` for the pixel `at`, whose centre ray
+    /// reads `centre` in the image's own camera (the map's own centre sample, which is
+    /// therefore not traced a second time).
     ///
-    /// A pixel whose centre ray misses the stone at the base pose stays at zero poses (not
-    /// computed). A miss at another pose is a pose at which no light returns. Cancellation
-    /// is checked before every offset. An anisotropic stone counts each pose once per
-    /// eigenmode, so `scint_poses` is ten, `scint_returned` counts the modes that returned and
-    /// `scint_both` the poses at which both did (the same flicker the grid measures on its
-    /// mode weights).
+    /// The pixel stays at zero poses (not computed) when its centre ray misses the stone, or
+    /// has no finite lightness, in one of the five cameras. Cancellation is checked before
+    /// every turned camera.
     pub(super) fn apply(
         &self,
-        x: u32,
-        y: u32,
+        at: [u32; 2],
         pixel: &mut OpticalPixel,
+        centre: CentreReading,
+        light: &ImageLight,
+        buffers: &mut SampleBuffers,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(), OpticalImageError> {
-        if cancelled() {
-            return Err(OpticalImageError::Cancelled);
-        }
-        let Some(base) = self.returned_at(BASE_POSE, x, y) else {
-            return Ok(());
-        };
-        let mut returned = base;
-        let mut both = u8::from(base == 2);
-        for index in (0..self.cameras.len()).filter(|i| *i != BASE_POSE) {
+        let mut values = [Some(centre.lightness), None, None, None, None];
+        for (value, (camera, turn)) in values.iter_mut().skip(1).zip(&self.turns) {
             if cancelled() {
                 return Err(OpticalImageError::Cancelled);
             }
-            let count = self.returned_at(index, x, y).unwrap_or(0);
-            returned += count;
-            both += u8::from(count == 2);
+            #[cfg(test)]
+            TRACES.with(|n| n.set(n.get() + 1));
+            let ray = self.centre_ray(camera, at);
+            *value = light.turned_lightness(self.eval, ray, *turn, centre.eye, buffers);
         }
-        pixel.scint_returned = returned;
-        pixel.scint_both = both;
-        pixel.scint_poses = if self.ctx.stone.modes.is_some() {
-            POSES * 2
-        } else {
-            POSES
-        };
+        if let Some(swing) = swing_of(values) {
+            pixel.scint_swing = swing;
+            pixel.scint_poses = SCINTILLATION_POSES;
+        }
         Ok(())
     }
 }
 
-/// The brilliance fraction of every hit pixel; `None` where the pixel has no hits.
-fn brilliance_fractions(image: &OpticalImage) -> Vec<Option<f32>> {
-    image
-        .pixels
-        .iter()
-        .map(|p| (p.hits > 0).then(|| p.fractions()[2]))
-        .collect()
-}
-
-/// The spatial term of the pixel at `(x, y)` over its 5x5 window of `fractions` (fewer at
-/// the silhouette and the frame edge): the module's own squashed coefficient of variation.
-fn window_spatial(
-    fractions: &[Option<f32>],
-    width: usize,
-    height: usize,
-    x: usize,
-    y: usize,
-) -> f32 {
-    let mut sum = 0.0_f32;
-    let mut sum_sq = 0.0_f32;
-    let mut count = 0_u32;
-    for wy in y.saturating_sub(SCINTILLATION_WINDOW_RADIUS)
-        ..(y + SCINTILLATION_WINDOW_RADIUS + 1).min(height)
-    {
-        for wx in x.saturating_sub(SCINTILLATION_WINDOW_RADIUS)
-            ..(x + SCINTILLATION_WINDOW_RADIUS + 1).min(width)
-        {
-            if let Some(f) = fractions[wy * width + wx] {
-                sum += f;
-                sum_sq += f * f;
-                count += 1;
-            }
-        }
-    }
-    spatial_scintillation_pct(sum, sum_sq, count)
-}
-
-/// The spatial scintillation term of every map pixel, 0 to 100; 0 where `hits == 0`.
+/// The scintillation index of pixel `i`, 0 to 100: a hundred times the swing of its
+/// lightness.
 ///
-/// The coefficient of variation of the brilliance fraction (`classes[2] / hits`) over the
-/// 5x5 window of map pixels that have hits, squashed through `cv / (1 + cv)` exactly as
-/// the grid's `spatial_scintillation_pct`. A map whose size does not match its pixel count
-/// reads all zero.
-#[must_use]
-pub fn scintillation_spatial(image: &OpticalImage) -> Vec<f32> {
-    let (width, height) = (image.width as usize, image.height as usize);
-    let mut out = vec![0.0; image.pixels.len()];
-    if width.checked_mul(height) != Some(image.pixels.len()) {
-        return out;
-    }
-    let fractions = brilliance_fractions(image);
-    for y in 0..height {
-        for x in 0..width {
-            if fractions[y * width + x].is_some() {
-                out[y * width + x] = window_spatial(&fractions, width, height, x, y);
-            }
-        }
-    }
-    out
-}
-
-/// [`scintillation_spatial`] for the single pixel `i` (the hover read-out), without
-/// building the whole map. Reads the same window, so it equals the full pass bit for bit.
-#[must_use]
-pub fn scintillation_spatial_at(image: &OpticalImage, i: usize) -> f32 {
-    let (width, height) = (image.width as usize, image.height as usize);
-    if width.checked_mul(height) != Some(image.pixels.len()) || i >= image.pixels.len() {
-        return 0.0;
-    }
-    let (col, row) = (i % width, i / width);
-    let (x0, x1) = (
-        col.saturating_sub(SCINTILLATION_WINDOW_RADIUS),
-        (col + SCINTILLATION_WINDOW_RADIUS + 1).min(width),
-    );
-    let (y0, y1) = (
-        row.saturating_sub(SCINTILLATION_WINDOW_RADIUS),
-        (row + SCINTILLATION_WINDOW_RADIUS + 1).min(height),
-    );
-    // Only the window's fractions are needed; lay them out as a small frame so the shared
-    // window reader sees the same neighbours in the same order.
-    let (frame_w, frame_h) = (x1 - x0, y1 - y0);
-    let mut local = Vec::with_capacity(frame_w * frame_h);
-    for wy in y0..y1 {
-        for wx in x0..x1 {
-            let pixel = &image.pixels[wy * width + wx];
-            local.push((pixel.hits > 0).then(|| pixel.fractions()[2]));
-        }
-    }
-    if local[(row - y0) * frame_w + (col - x0)].is_none() {
-        return 0.0;
-    }
-    window_spatial(&local, frame_w, frame_h, col - x0, row - y0)
-}
-
-/// The scintillation index of pixel `i`, 0 to 100.
-///
-/// The 60/40 combination of the pixel's spatial term (`spatial[i]`, from
-/// [`scintillation_spatial`]) and its temporal term (see [`OpticalImage::temporal_variance`]).
-/// `None` where the temporal term was not computed.
-#[must_use]
-pub fn scintillation_index(image: &OpticalImage, spatial: &[f32], i: usize) -> Option<f32> {
-    let variance = image.temporal_variance(i)?;
-    let spatial_pct = spatial.get(i).copied().unwrap_or(0.0);
-    Some(combine_scintillation_pct(
-        spatial_pct,
-        temporal_scintillation_pct(variance, 1),
-    ))
-}
-
-/// [`scintillation_index`] for the single pixel `i` (the hover read-out), without building
-/// the whole spatial map; equal to the full pass bit for bit.
+/// `None` where the image did not compute the layer, the pixel does not have five poses and a
+/// swing from 0 to 1, or there is no such pixel.
 #[must_use]
 pub fn scintillation_index_at(image: &OpticalImage, i: usize) -> Option<f32> {
-    let variance = image.temporal_variance(i)?;
-    Some(combine_scintillation_pct(
-        scintillation_spatial_at(image, i),
-        temporal_scintillation_pct(variance, 1),
-    ))
+    if !image.scint_computed {
+        return None;
+    }
+    let swing = image.pixels.get(i)?.scintillation_swing()?;
+    Some(100.0 * swing)
 }
 
-/// The image aggregate behind [`OpticalImage::scintillation_pct`]: the spatial term over
-/// all hit pixels' brilliance fractions, the temporal term over the pixels that have one.
-pub(super) fn image_scintillation_pct(image: &OpticalImage) -> f32 {
-    let mut sum = 0.0_f32;
-    let mut sum_sq = 0.0_f32;
-    let mut count = 0_u32;
-    for p in image.pixels.iter().filter(|p| p.hits > 0) {
-        let f = p.fractions()[2];
-        sum += f;
-        sum_sq += f * f;
-        count += 1;
-    }
-    let mut variance_sum = 0.0_f32;
-    let mut poses_pixels = 0_u32;
-    for i in 0..image.pixels.len() {
-        if let Some(variance) = image.temporal_variance(i) {
-            variance_sum += variance;
-            poses_pixels += 1;
-        }
-    }
-    combine_scintillation_pct(
-        spatial_scintillation_pct(sum, sum_sq, count),
-        temporal_scintillation_pct(variance_sum, poses_pixels),
-    )
+/// The image aggregate behind [`OpticalImage::scintillation_pct`]: the mean index of the
+/// computed pixels, summed in row order; `None` without one.
+pub(super) fn image_scintillation_pct(image: &OpticalImage) -> Option<f32> {
+    let (sum, count) = (0..image.pixels.len())
+        .filter_map(|i| scintillation_index_at(image, i))
+        .fold((0.0_f64, 0_u32), |(sum, count), index| {
+            (sum + f64::from(index), count + 1)
+        });
+    (count > 0).then(|| f64_to_f32(sum / f64::from(count)))
 }
 
 #[cfg(test)]
-#[path = "image_scint_tests.rs"]
 mod tests;

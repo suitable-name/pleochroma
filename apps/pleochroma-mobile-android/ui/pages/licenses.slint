@@ -1,6 +1,6 @@
 // More > About > Licenses.
 import { Theme } from "../theme.slint";
-import { Shell } from "../models.slint";
+import { About, Shell } from "../models.slint";
 import { TopBar } from "../shell/top_bar.slint";
 import { PageScroll } from "../shell/page_scroll.slint";
 import { PageColumn } from "fields.slint";
@@ -51,6 +51,11 @@ export component LicensesPage inherits Rectangle {
                     Section {
                         heading: "Slint";
                         body: "The user interface is built with Slint (https://slint.dev), used under the Slint Royalty-free license. The Made with Slint badge is shown on the About page, as that license requires.";
+                    }
+
+                    Section {
+                        heading: "Noto Sans";
+                        body: "Text that Pleochroma draws itself uses the Noto Sans font, under the SIL Open Font License 1.1:\n\n" + About.font-license;
                     }
 
                     Section {

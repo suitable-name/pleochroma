@@ -4,6 +4,7 @@ import { AppModel } from "../models/app_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
 import { TableStyle } from "tier_table_style.slint";
 import { TierTableModel } from "tier_table_model.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // The amber "Stale: Design Changed" chip with a Recompute action (the desktop's
 // `stale_badge.slint`): shown while the last solve describes an older design.
@@ -34,17 +35,33 @@ component StaleSolveBadge inherits Rectangle {
         Rectangle {
             width: recompute-label.preferred-width;
             opacity: root.enabled ? 1.0 : 0.4;
-            recompute-touch := TouchArea {
-                enabled: root.enabled;
-                clicked => { root.recompute(); }
+            border-width: press.held ? 2px : 0px;
+            border-color: Theme.accent-cyan-hover;
+            accessible-role: button;
+            accessible-label: "Recompute";
+            accessible-enabled: root.enabled;
+            accessible-description: press.said;
+            accessible-action-default => {
+                if root.enabled {
+                    root.recompute();
+                }
             }
-            if !root.enabled: Tooltip { text: @markdown("\{GuideModel.locked-hint}"); }
             recompute-label := Text {
                 text: "Recompute";
                 font-size: 9px;
                 font-weight: 700;
-                color: recompute-touch.has-hover ? TableStyle.cyan-hover : Theme.accent-cyan;
+                color: press.has_hover ? TableStyle.cyan-hover : Theme.accent-cyan;
                 vertical-alignment: center;
+            }
+            press := KitPress {
+                enabled: root.enabled;
+                hint: "Solve the design as it is now.";
+                reason: GuideModel.locked-hint;
+                pressed => {
+                    // The badge goes with the new solve; the window keeps its keys.
+                    if press.held { AppModel.restore-focus-pulse += 1; }
+                    root.recompute();
+                }
             }
         }
     }
@@ -122,15 +139,23 @@ export component TierStatus inherits Rectangle {
 
         if TierTableModel.warnings.length > 0: Rectangle {
             height: warn-toggle.preferred-height + 2px;
-            warn-toggle-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { TierTableModel.warnings-open = !TierTableModel.warnings-open; }
-            }
+            border-width: toggle-press.held ? 2px : 0px;
+            border-color: Theme.accent-cyan-hover;
+            accessible-role: button;
+            accessible-label: "Manufacturability (" + TierTableModel.warnings.length + ")";
+            accessible-expandable: true;
+            accessible-expanded: TierTableModel.warnings-open;
+            accessible-description: toggle-press.said;
+            accessible-action-default => { TierTableModel.warnings-open = !TierTableModel.warnings-open; }
             warn-toggle := Text {
                 text: (TierTableModel.warnings-open ? "\u{25BC} " : "\u{25B6} ") + "Manufacturability (" + TierTableModel.warnings.length + ")";
                 font-size: 10px;
                 font-weight: 700;
                 color: Theme.accent-amber;
+            }
+            toggle-press := KitPress {
+                hint: TierTableModel.warnings-open ? "Fold the warnings." : "Show the warnings.";
+                pressed => { TierTableModel.warnings-open = !TierTableModel.warnings-open; }
             }
         }
 
@@ -141,16 +166,28 @@ export component TierStatus inherits Rectangle {
                 spacing: 2px;
                 for w in TierTableModel.warnings: Rectangle {
                     height: warn-text.preferred-height;
-                    warn-touch := TouchArea {
-                        enabled: w.tier >= 0;
-                        mouse-cursor: w.tier >= 0 ? MouseCursor.pointer : MouseCursor.default;
-                        clicked => { TierTableModel.warning-clicked(w.tier); }
+                    border-width: warn-press.held ? 2px : 0px;
+                    border-color: Theme.accent-cyan-hover;
+                    accessible-role: button;
+                    accessible-label: w.text;
+                    accessible-enabled: w.tier >= 0;
+                    accessible-description: warn-press.said;
+                    accessible-action-default => {
+                        if w.tier >= 0 {
+                            TierTableModel.warning-clicked(w.tier);
+                        }
                     }
                     warn-text := Text {
                         text: "- " + w.text;
                         font-size: 9px;
-                        color: w.tier >= 0 && warn-touch.has-hover ? Theme.accent-cyan : Theme.text-secondary;
+                        color: warn-press.has_hover ? Theme.accent-cyan : Theme.text-secondary;
                         wrap: word-wrap;
+                    }
+                    warn-press := KitPress {
+                        enabled: w.tier >= 0;
+                        hint: "Select the tier of this warning.";
+                        reason: "This warning is about the whole design.";
+                        pressed => { TierTableModel.warning-clicked(w.tier); }
                     }
                 }
             }

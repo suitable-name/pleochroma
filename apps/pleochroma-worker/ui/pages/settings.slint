@@ -6,13 +6,15 @@
 // (defined in `settings_state.slint`, exported here for `app.slint`). `src/gui/pages/settings.rs`
 // fills the state and answers its callbacks.
 import { LineEdit, ScrollView } from "std-widgets.slint";
-import { Theme, ShellState, KitIcon, KitIcons, KitButton, CIcons } from "../frame.slint";
+import { Theme, ShellState, KitIcon, KitIcons, KitButton, CIcons, Muted } from "../frame.slint";
 import { SettingsState, AccessRowData } from "settings_state.slint";
-import { Btn, Modal, Note } from "settings_parts.slint";
+import { Note } from "settings_parts.slint";
+import { MessageStrip } from "page_parts.slint";
+import { DialogButton, Modal, CodeBlock, StepperTiming } from "../parts.slint";
 import { ActivateScope } from "../focus.slint";
 import { GeneralSection, NetworkSection, SecuritySection, PerformanceSection, StorageSection, AdvancedSection, RemoteSettingsSection } from "settings_sections.slint";
 
-export { SettingsState, AccessRowData }
+export { SettingsState, AccessRowData, StepperTiming }
 
 // One entry of the section list.
 component SubItem inherits Rectangle {
@@ -21,7 +23,9 @@ component SubItem inherits Rectangle {
     in property <bool> narrow: false;
     callback clicked();
     height: 34px;
-    width: root.narrow ? lbl.preferred-width + 24px : 148px;
+    // The tab row must fit the narrowest page (584 px wide, 536 px inside the padding) with a
+    // wider font too: the tabs take their text plus 16 px.
+    width: root.narrow ? lbl.preferred-width + 16px : 148px;
     border-radius: 8px;
     background: root.on ? Theme.accent-cyan-surface : (ta.has-hover ? Theme.bg-card-hover : transparent);
     border-width: sub-fs.has-focus ? 2px : 0px;
@@ -34,7 +38,7 @@ component SubItem inherits Rectangle {
         activated => { root.clicked(); }
     }
     lbl := Text {
-        x: 12px;
+        x: root.narrow ? 8px : 12px;
         height: parent.height;
         text: root.name;
         font-size: 13px;
@@ -42,33 +46,63 @@ component SubItem inherits Rectangle {
         color: root.on ? Theme.accent-cyan : Theme.text-secondary;
         vertical-alignment: center;
     }
-    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    // A press takes the keyboard focus, so a text field that is being edited loses it and
+    // commits before the click changes the section and removes the field.
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                sub-fs.focus();
+            }
+        }
+        clicked => { root.clicked(); }
+    }
 }
 
 export component SettingsPage inherits Rectangle {
     property <bool> narrow: root.width < 760px;
     property <string> password;
     property <string> repeat;
+    // The backup dialog clears both passwords when it closes (by any way, also from Rust) and
+    // when the work succeeded; a refused check keeps them, so only the wrong one is retyped.
+    property <int> dialog-now: SettingsState.dialog;
+    property <string> dialog-result: SettingsState.dialog-done;
+    changed dialog-now => {
+        if root.dialog-now == 0 {
+            root.password = "";
+            root.repeat = "";
+        }
+    }
+    changed dialog-result => {
+        if root.dialog-result != "" {
+            root.password = "";
+            root.repeat = "";
+        }
+    }
     background: transparent;
     init => { SettingsState.page-opened(); }
 
+    VerticalLayout {
+        // A failed change stays in view whatever the page is scrolled to.
+        if SettingsState.error != "": MessageStrip { text: SettingsState.error; }
     ScrollView {
-        width: root.width;
-        height: root.height;
+        vertical-stretch: 1;
         content-width: root.width;
         VerticalLayout {
             padding: 24px;
             spacing: 16px;
             alignment: start;
 
-            if SettingsState.restart-needed && !ShellState.remote: Rectangle {
+            if !SettingsState.loaded: Muted { text: "Loading…"; }
+
+            if SettingsState.restart-needed: Rectangle {
                 height: strip.preferred-height + 20px;
                 border-radius: 10px;
                 background: Theme.surface-warning;
                 border-width: 1px;
                 border-color: Theme.accent-amber;
                 accessible-role: AccessibleRole.text;
-                accessible-label: "Restart the coordinator to apply the changes";
+                accessible-label: SettingsState.restart-note;
                 strip := HorizontalLayout {
                     padding-left: 14px;
                     padding-right: 10px;
@@ -78,22 +112,14 @@ export component SettingsPage inherits Rectangle {
                     VerticalLayout { alignment: center; KitIcon { d: CIcons.alert; size: 18px; ink: Theme.accent-amber; } }
                     Text {
                         horizontal-stretch: 1;
-                        text: "Restart the coordinator to apply the changes. Devices are disconnected for a moment.";
+                        text: SettingsState.restart-note + " Devices are disconnected for a moment.";
                         font-size: 13px;
                         color: Theme.text-primary;
                         wrap: word-wrap;
                         vertical-alignment: center;
                     }
-                    VerticalLayout { alignment: center; KitButton { kind: 1; h: 30px; text: SettingsState.can-restart ? "Restart now" : "Start now"; clicked => { SettingsState.restart-now(); } } }
+                    VerticalLayout { alignment: center; KitButton { kind: 1; h: 30px; enabled: !ShellState.remote || SettingsState.remote-can-restart; text: SettingsState.can-restart ? "Restart now" : "Start now"; clicked => { SettingsState.restart-now(); } } }
                 }
-            }
-
-            if SettingsState.error != "": Text {
-                text: SettingsState.error;
-                font-size: 12px;
-                font-weight: 600;
-                color: Theme.danger;
-                wrap: word-wrap;
             }
 
             // Wide: the list on the left. Narrow: a row of tabs on top.
@@ -133,18 +159,23 @@ export component SettingsPage inherits Rectangle {
             }
         }
     }
+    }
 
     // Back up (1) and restore (2).
     if SettingsState.dialog == 1 || SettingsState.dialog == 2: Modal {
         label: SettingsState.dialog == 1 ? "Back up this coordinator" : "Restore a backup";
-        width: root.width;
-        height: root.height;
         dismissed => {
             if !SettingsState.dialog-busy {
                 root.password = "";
                 root.repeat = "";
                 SettingsState.dialog = 0;
             }
+        }
+        // Another coordinator is shown: the dialog is about the old one, busy or not.
+        shell-closed => {
+            root.password = "";
+            root.repeat = "";
+            SettingsState.dialog = 0;
         }
         Text {
             text: SettingsState.dialog == 1 ? "Back up this coordinator" : "Restore a backup";
@@ -194,7 +225,7 @@ export component SettingsPage inherits Rectangle {
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
-            Btn {
+            DialogButton {
                 text: SettingsState.dialog-done != "" ? "Close" : "Cancel";
                 enabled: !SettingsState.dialog-busy;
                 clicked => {
@@ -203,14 +234,12 @@ export component SettingsPage inherits Rectangle {
                     SettingsState.dialog = 0;
                 }
             }
-            if SettingsState.dialog-done == "": Btn {
+            if SettingsState.dialog-done == "": DialogButton {
                 kind: 1;
                 text: SettingsState.dialog == 1 ? "Choose file and back up" : "Choose file and restore";
                 enabled: !SettingsState.dialog-busy && root.password != "";
                 clicked => {
                     SettingsState.run-backup(SettingsState.dialog, root.password, root.repeat);
-                    root.password = "";
-                    root.repeat = "";
                 }
             }
         }
@@ -219,9 +248,8 @@ export component SettingsPage inherits Rectangle {
     // A new access code for another computer (4), in the style of the pairing dialog.
     if SettingsState.dialog == 4: Modal {
         label: "Access code for " + SettingsState.code-for;
-        width: root.width;
-        height: root.height;
         dismissed => { SettingsState.close-code(); }
+        shell-closed => { SettingsState.close-code(); }
         Text {
             text: "Access code for " + SettingsState.code-for;
             font-size: 15px;
@@ -236,46 +264,55 @@ export component SettingsPage inherits Rectangle {
             color: Theme.accent-cyan;
             wrap: word-wrap;
         }
-        Rectangle {
-            height: 40px;
-            border-radius: 8px;
-            background: Theme.bg-input;
-            border-width: 1px;
-            border-color: Theme.border-medium;
-            Text {
-                x: 12px;
-                width: parent.width - 24px;
-                height: parent.height;
-                text: SettingsState.code-link-shown;
-                font-family: "Consolas";
-                font-size: 12px;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-                overflow: elide;
-                accessible-label: "Pairing link with its code hidden";
-            }
+        // The shared code block; a failed copy is told in its error line, where Copy was pressed.
+        CodeBlock {
+            link-shown: SettingsState.code-link-shown;
+            copied: SettingsState.code-copied;
+            remaining-text: SettingsState.code-remaining;
+            fraction: SettingsState.code-fraction;
+            expired: SettingsState.code-expired;
+            validity-text: "On the other computer: Add a coordinator, then paste the link. The code works once and runs out in " + SettingsState.code-remaining + ".";
+            clipboard-line: SettingsState.code-clipboard-line;
+            error: SettingsState.code-error;
+            copy-text: "Copy link";
+            show-new: false;
+            show-close: true;
+            close-text: "Close";
+            close-focus: true;
+            copy => { SettingsState.copy-code(); }
+            closed => { SettingsState.close-code(); }
         }
+    }
+
+    // Remove access of a remote administrator or monitor, asked first like Devices does.
+    if SettingsState.remove-fp != "": Modal {
+        label: "Remove access";
+        dismissed => { SettingsState.remove-fp = ""; }
+        shell-closed => { SettingsState.remove-fp = ""; }
         Text {
-            text: SettingsState.code-expired ? "This code no longer works. Close this window and make a new one." : "On the other computer: Add a coordinator, then paste the link. The code works once and runs out in " + SettingsState.code-remaining + ".";
-            font-size: 12px;
-            color: Theme.text-secondary;
+            text: "Remove access for " + SettingsState.remove-name + "?";
+            font-size: 15px;
+            font-weight: 650;
+            color: Theme.text-primary;
             wrap: word-wrap;
         }
         Text {
-            text: "Anyone with this link can pair until it expires. Send it only to yourself. The clipboard is cleared when the code expires.";
-            font-size: 11px;
-            color: Theme.accent-amber;
+            text: "It is disconnected at once and can no longer monitor or manage this coordinator. It can pair again with a new code.";
+            font-size: 13px;
+            color: Theme.text-secondary;
             wrap: word-wrap;
         }
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
-            Btn { text: "Close"; autofocus: true; clicked => { SettingsState.close-code(); } }
-            Btn {
-                kind: 1;
-                text: SettingsState.code-copied ? "Copied" : "Copy link";
-                enabled: !SettingsState.code-expired;
-                clicked => { SettingsState.copy-code(); }
+            DialogButton { text: "Cancel"; autofocus: true; clicked => { SettingsState.remove-fp = ""; } }
+            DialogButton {
+                kind: 2;
+                text: "Remove access";
+                clicked => {
+                    SettingsState.remove-access(SettingsState.remove-fp);
+                    SettingsState.remove-fp = "";
+                }
             }
         }
     }
@@ -283,9 +320,8 @@ export component SettingsPage inherits Rectangle {
     // Confirm "Accept any client certificate".
     if SettingsState.dialog == 3: Modal {
         label: "Accept any client certificate";
-        width: root.width;
-        height: root.height;
         dismissed => { SettingsState.dialog = 0; }
+        shell-closed => { SettingsState.dialog = 0; }
         Text {
             text: "Accept any client certificate?";
             font-size: 15px;
@@ -302,8 +338,8 @@ export component SettingsPage inherits Rectangle {
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
-            Btn { text: "Cancel"; autofocus: true; clicked => { SettingsState.dialog = 0; } }
-            Btn { kind: 2; text: "Accept any certificate"; clicked => { SettingsState.confirm-accept-any(); } }
+            DialogButton { text: "Cancel"; autofocus: true; clicked => { SettingsState.dialog = 0; } }
+            DialogButton { kind: 2; text: "Accept any certificate"; clicked => { SettingsState.confirm-accept-any(); } }
         }
     }
 }

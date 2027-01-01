@@ -3,12 +3,11 @@ import { SolidPreviewModel } from "../models/solid_preview.slint";
 import { ViewportModel } from "../models/viewport.slint";
 import { EditorModel } from "../models/editor.slint";
 import { OpticalModel } from "../models/optical.slint";
+// Where Slice and Pick Meet work (`tools`), and the order of Escape.
+import { ShowState } from "solid_viewport/show_menu.slint";
+import { EscapeLadder } from "../models/escape_ladder.slint";
 // What the picture is overlaid with, except the toolbar.
 import { DesignOverlays } from "solid_viewport/overlay_stack.slint";
-// The Tilt Curve dialog is mounted at window size in `GlobalDialogsOverlay`
-// (`components/app/global_dialogs.slint`). `TiltModel.dialog_open` disables the
-// drag area below while the chart is open.
-import { TiltModel } from "../models/tilt.slint";
 // The toolbar: mode and cut controls, camera poses, tool pills and status strip.
 import { SolidViewportToolbar } from "solid_viewport/toolbar.slint";
 // The pictures (solid, traced, combined layers, Diagram), the refusal card and the placeholder.
@@ -21,8 +20,11 @@ import { ManipulateModel } from "../models/manipulate.slint";
 import { CrystalAxisModel } from "../models/crystal_axis.slint";
 import { CrystalAxisWatcher } from "solid_viewport/crystal_axis_overlay.slint";
 import { SurfaceFinishWatcher } from "solid_viewport/surface_finish_overlay.slint";
+import { DiagramMath } from "@pleochroma-kit/shared/diagram_math.slint";
 // The open tutorial step may outline the picture (`highlight_target == "solid_viewport"`).
 import { GuideModel } from "../models/guide.slint";
+// The start cards and the "no tiers yet" hint.
+import { EditorViewportOverlay } from "app/viewport_overlay.slint";
 
 // The design viewport, the one picture of the stone: a flat-shaded software render of the
 // design's solid, the traced pictures and the Diagram. It shows the editor's design, a library
@@ -39,11 +41,19 @@ import { GuideModel } from "../models/guide.slint";
 // and click use their own `diagram_facet_hover`/`diagram_facet_click` against the
 // diagram's pick buffer, whose layout differs from the Solid rasterizer's.
 export component SolidViewportView inherits Rectangle {
+    // A click on a file of the start cards.
+    callback open_recent(string);
+
     vertical-stretch: 1;
     min-height: 0px;
     min-width: 0px;
     preferred-height: 480px;
     clip: true;
+
+    // The picture as a screen reader meets it: what it shows, and what its keys do.
+    accessible-role: groupbox;
+    accessible-label: "Picture, " + ShowState.view_name + (root.view_only ? ", another design" : "");
+    accessible-description: ShowState.keys_note;
 
     // Diagram mode (view_mode 3) shows its own hover text; every other mode keeps the
     // Solid rasterizer's.
@@ -53,16 +63,21 @@ export component SolidViewportView inherits Rectangle {
     // handles, Slice, Pick, hint line, Cut To slider or Diagram, and shows the read-only crystal
     // axis and the face-up figures.
     property <bool> view_only: ViewportModel.view_only;
-    // A traced picture is on screen; `clean` is one without the Solid layer, which has no editing
-    // overlays (no handles, Slice or Pick).
-    property <bool> traced: SolidPreviewModel.path_selected || SolidPreviewModel.ray_selected;
-    property <bool> clean: root.traced && !SolidPreviewModel.combined;
-    // The facet handles are drawn and can be grabbed: the editor's design, in a picture that has
-    // the Solid layer or the Diagram.
-    property <bool> handles_on: ManipulateModel.handles_visible && !root.view_only && (SolidPreviewModel.solid_selected || SolidPreviewModel.view_mode == 3);
-    // Slice and Pick Meet work on the editor's design in a picture with the Solid layer.
-    property <bool> slice_on: ManipulateModel.slice_mode && !root.view_only && !root.clean;
-    property <bool> pick_on: ManipulateModel.pick_mode && !root.view_only && !root.clean;
+    // A traced picture is on screen.
+    property <bool> traced: SolidPreviewModel.traced;
+    // The facet handles are drawn and can be grabbed: the editor's design, in a picture that
+    // draws its facets.
+    property <bool> handles_on: ManipulateModel.handles_visible && !root.view_only && SolidPreviewModel.shows_facets;
+    // Slice and Pick Meet work only where the picture offers them (`ShowState.tools`).
+    property <bool> slice_on: ManipulateModel.slice_mode && ShowState.tools;
+    property <bool> pick_on: ManipulateModel.pick_mode && ShowState.tools;
+    // A gesture must not outlive its tool.
+    property <bool> tools: ShowState.tools;
+    changed tools => { if !root.tools { root.end_lost_gestures(); } }
+    // The crystal axis handles can be grabbed: not while a tool owns the pointer.
+    property <bool> axis_on: CrystalAxisModel.overlay_visible && !root.view_only && !root.slice_on && !root.pick_on;
+    // A tool that takes over must not leave a lit handle behind.
+    changed axis_on => { if !root.axis_on && !root.axis_dragging { CrystalAxisModel.hover(-1px, -1px); } }
 
     property <bool> is_dragging: false;
     // `is_dragging` moves the light (`ViewportModel.light_move`) instead of orbiting: a right-button
@@ -86,7 +101,7 @@ export component SolidViewportView inherits Rectangle {
     property <length> last_mouse_x;
     property <length> last_mouse_y;
     // Accumulated |dx| + |dy| since the last pointer-down, in logical pixels --
-    // reset on `down` and grown on every `moved` while dragging. `clicked` only
+    // reset on `down` and grown by every step of the drag. `clicked` only
     // forwards to `facet_click`/`diagram_facet_click` below this threshold, so an
     // orbit drag that happens to release over a facet doesn't also re-select it.
     property <float> drag_distance: 0;
@@ -114,33 +129,22 @@ export component SolidViewportView inherits Rectangle {
     property <float> diagram_zoom: 1.0;
     property <length> diagram_pan_x: 0px;
     property <length> diagram_pan_y: 0px;
-    // Maps a viewport-local mouse position back to the unzoomed logical-pixel space that
-    // `diagram_facet_hover`/`diagram_facet_click` expect (the point at zoom 1.0 and no pan),
-    // so the Rust callbacks in `gui::solid_preview::diagram_wiring` need no zoom awareness.
-    function diagram_unzoomed_x(mouse_x: length) -> length {
-        return (mouse_x - root.diagram_pan_x) / root.diagram_zoom;
-    }
-    function diagram_unzoomed_y(mouse_y: length) -> length {
-        return (mouse_y - root.diagram_pan_y) / root.diagram_zoom;
-    }
-    // The pointer coordinates the drag handles (`ManipulateModel`) work in: the unzoomed
-    // ones in the Diagram view -- where the handle positions are unzoomed too and
-    // `ManipulateOverlay` maps them back when it draws -- the raw ones everywhere else.
-    function manip_x(mouse_x: length) -> length {
-        return SolidPreviewModel.view_mode == 3 ? root.diagram_unzoomed_x(mouse_x) : mouse_x;
-    }
-    function manip_y(mouse_y: length) -> length {
-        return SolidPreviewModel.view_mode == 3 ? root.diagram_unzoomed_y(mouse_y) : mouse_y;
-    }
+    // The unzoomed pointer position the Rust diagram callbacks expect (`DiagramMath.unzoomed`).
+    function diagram_unzoomed_x(mouse_x: length) -> length { return DiagramMath.unzoomed(mouse_x, root.diagram_pan_x, root.diagram_zoom); }
+    function diagram_unzoomed_y(mouse_y: length) -> length { return DiagramMath.unzoomed(mouse_y, root.diagram_pan_y, root.diagram_zoom); }
+    // The pointer coordinates the drag handles work in: unzoomed in the Diagram view, raw elsewhere.
+    function manip_x(mouse_x: length) -> length { return SolidPreviewModel.view_mode == 3 ? root.diagram_unzoomed_x(mouse_x) : mouse_x; }
+    function manip_y(mouse_y: length) -> length { return SolidPreviewModel.view_mode == 3 ? root.diagram_unzoomed_y(mouse_y) : mouse_y; }
     // Rust sizes the handle hit radius by the zoom (a marker keeps its size on screen).
     changed diagram_zoom => {
         ManipulateModel.view_zoom = root.diagram_zoom;
+        root.reclamp_diagram_pan();
     }
-    // Keeps a zoomed-in diagram from being dragged entirely off-screen -- clamps
-    // to the extra width/height `diagram_zoom` adds beyond the viewport's own
-    // size, on each side.
-    function clamp_diagram_pan(value: length, extent: length, zoom: float) -> length {
-        return max(-(extent * (zoom - 1)), min(extent * (zoom - 1), value));
+    // Every geometry change (zoom, resize) re-applies `DiagramMath.clamp_pan`, so zooming out
+    // or shrinking the window never leaves a blank view behind.
+    function reclamp_diagram_pan() {
+        root.diagram_pan_x = DiagramMath.clamp_pan(root.diagram_pan_x, root.width, root.diagram_zoom);
+        root.diagram_pan_y = DiagramMath.clamp_pan(root.diagram_pan_y, root.height, root.diagram_zoom);
     }
 
     // The traced picture's own backdrop fills the view, so there are no bars beside the stone.
@@ -151,19 +155,20 @@ export component SolidViewportView inherits Rectangle {
 
     // Slint cannot report a widget's rendered size to Rust (see the `width`/`height` docs of
     // `bridge::render_thread::context::RenderContext`), so the layout size is pushed into the
-    // global on every change. `refresh_viewport` then sizes the rasterizer to the logical size,
+    // global on every change. The editor then sizes the rasterizer to the logical size,
     // never the render resolution.
     //
     // A resize must redraw: otherwise the old image is rescaled and the pick buffer, still sized
-    // to the old frame, misaligns with the cursor. `resize_pulse` bumps on every size change; the
+    // to the old frame, misaligns with the cursor. The layout revision bumps on each change; the
     // 50 ms timer below calls `viewport_resized()` on each tick that saw a change, so a drag
     // redraws at most every 50 ms. The Rust side is `on_viewport_resized`, which calls
     // `render::camera_lighting::resubmit_at_current_pose`.
-    property <int> resize_pulse: 0;
-    property <int> resize_pulse_seen: 0;
+    function mark_viewport_layout() {
+        SolidPreviewModel.viewport_layout_revision += 1;
+    }
     // A resize also blanks the optical diagnostics layer, which no longer fits the picture.
-    changed width => { OpticalModel.invalidate(); SolidPreviewModel.viewport_width = self.width; root.resize_pulse += 1; }
-    changed height => { OpticalModel.invalidate(); SolidPreviewModel.viewport_height = self.height; root.resize_pulse += 1; }
+    changed width => { OpticalModel.invalidate(); SolidPreviewModel.viewport_width = self.width; root.mark_viewport_layout(); root.reclamp_diagram_pan(); }
+    changed height => { OpticalModel.invalidate(); SolidPreviewModel.viewport_height = self.height; root.mark_viewport_layout(); root.reclamp_diagram_pan(); }
     // Also pushed on mount: a freshly mounted instance (a view-mode switch remounts it) never
     // fires the `changed` handlers above for its own first size.
     init => {
@@ -172,7 +177,7 @@ export component SolidViewportView inherits Rectangle {
         ManipulateModel.view_zoom = root.diagram_zoom;
         // Always re-plan at the settled size: the tab switch's own re-plan can run before a
         // fresh viewport is laid out, which would leave the raster at the previous size.
-        root.resize_pulse += 1;
+        root.mark_viewport_layout();
     }
 
     // The overlays' covers, mirrored like the view mode below: a banner or the figures card that
@@ -180,8 +185,8 @@ export component SolidViewportView inherits Rectangle {
     // (`gui::render::fit_view::reframe_for_viewport`).
     property <length> seen_top_cover: SolidPreviewModel.frame_top_cover;
     property <length> seen_bottom_cover: SolidPreviewModel.frame_bottom_cover;
-    changed seen_top_cover => { root.resize_pulse += 1; }
-    changed seen_bottom_cover => { root.resize_pulse += 1; }
+    changed seen_top_cover => { root.mark_viewport_layout(); }
+    changed seen_bottom_cover => { root.mark_viewport_layout(); }
 
     // A global's property cannot get a `changed` handler outside its own file, so the view
     // mode is mirrored here. A mode switch clears both hover texts: each names facets of the
@@ -191,11 +196,11 @@ export component SolidViewportView inherits Rectangle {
         SolidPreviewModel.hover_text = "";
         SolidPreviewModel.diagram_hover_text = "";
     }
-    // The picture on screen, mirrored like `hover_view_mode` above. A new frame under a resting
+    // The count of landed frames, mirrored like `hover_view_mode` above. A new frame under a resting
     // pointer (a replan after a handle drag, a solve, an undo) re-reads the hover text from its
     // own tables.
-    property <image> hover_image: SolidPreviewModel.view_mode == 3 ? SolidPreviewModel.diagram_image : SolidPreviewModel.image;
-    changed hover_image => {
+    property <int> hover_frame: SolidPreviewModel.frame_serial;
+    changed hover_frame => {
         root.refresh_hover();
     }
     function refresh_hover() {
@@ -206,7 +211,7 @@ export component SolidViewportView inherits Rectangle {
             SolidPreviewModel.diagram_hover_text = "";
             return;
         }
-        if (root.is_dragging || root.handle_dragging || root.axis_dragging || root.slice_dragging) {
+        if (root.is_dragging || root.handle_dragging || root.axis_dragging || root.slice_dragging || root.pick_on) {
             return;
         }
         if (root.view_only) {
@@ -237,31 +242,33 @@ export component SolidViewportView inherits Rectangle {
         root.diagram_pan_x = 0px;
         root.diagram_pan_y = 0px;
     }
+    // The debounce timer runs only while a size change waits to be reported; an idle viewport
+    // polls nothing.
     Timer {
         interval: 50ms;
-        running: true;
+        running: SolidPreviewModel.viewport_layout_revision != SolidPreviewModel.viewport_layout_submitted;
+        // `running` is the only gate: a timer that ran while idle would redraw every tick.
         triggered => {
-            if (root.resize_pulse != root.resize_pulse_seen) {
-                root.resize_pulse_seen = root.resize_pulse;
-                SolidPreviewModel.viewport_resized();
-            }
+            SolidPreviewModel.viewport_layout_submitted = SolidPreviewModel.viewport_layout_revision;
+            SolidPreviewModel.viewport_resized();
         }
     }
 
     // Steps the tier selection by `delta`, clamped to the tiers (with none selected, a downward
     // step picks the first tier and an upward one the last), so a cutter can step through tiers
-    // without moving focus to the tier table.
-    // Writes `selected_tier_index` directly: `changed selected_tier_index` in
-    // `models/editor.slint` reseeds the inspector and the 3D highlight.
+    // without moving focus to the tier table. Does nothing while a facet of the Slice tool waits
+    // to be kept: another selection would drop it.
+    // The step is the cutter's own pick: `changed selected_tier_index` in `models/editor.slint`
+    // reseeds the inspector and the 3D highlight.
     function step_selection(delta: int) {
-        if EditorModel.tiers.length <= 0 || root.view_only {
+        if EditorModel.tiers.length <= 0 || root.view_only || ManipulateModel.provisional_active {
             return;
         }
         if EditorModel.selected_tier_index < 0 {
-            EditorModel.selected_tier_index = delta >= 0 ? 0 : EditorModel.tiers.length - 1;
+            EditorModel.pick_tier(delta >= 0 ? 0 : EditorModel.tiers.length - 1);
             return;
         }
-        EditorModel.selected_tier_index = Math.max(0, Math.min(EditorModel.tiers.length - 1, EditorModel.selected_tier_index + delta));
+        EditorModel.pick_tier(Math.max(0, Math.min(EditorModel.tiers.length - 1, EditorModel.selected_tier_index + delta)));
     }
     // Ends a pointer gesture still flagged as running once the pointer state says none can
     // be (an orbit or pan, a handle drag, a slice line). Cancels as Escape does. A no-op after
@@ -279,27 +286,66 @@ export component SolidViewportView inherits Rectangle {
             root.axis_dragging = false;
             CrystalAxisModel.drag_cancel();
         }
-        if (root.is_dragging) {
-            root.is_dragging = false;
-            root.is_pan_drag = false;
-            root.is_light_drag = false;
-            root.right_light = false;
-            root.middle_pan = false;
-            if (root.is_pose_drag) {
-                root.is_pose_drag = false;
-                ViewportModel.stone_pose_drag_end();
-            }
-            ViewportModel.camera_drag_end();
+        root.end_drag();
+    }
+    // Starts an orbit, pan, pose or light drag at the pointer. The caller sets which one it is.
+    function start_drag() {
+        root.last_mouse_x = drag_area.mouse-x;
+        root.last_mouse_y = drag_area.mouse-y;
+        root.drag_distance = 0;
+        root.is_dragging = true;
+        OpticalModel.invalidate();
+        ViewportModel.camera_drag_begin();
+        // The drag hides the readout and nothing refreshes it meanwhile.
+        SolidPreviewModel.hover_text = "";
+        SolidPreviewModel.diagram_hover_text = "";
+    }
+    // Ends the drag that runs, if any.
+    function end_drag() {
+        if (!root.is_dragging) { return; }
+        root.is_dragging = false;
+        root.is_pan_drag = false;
+        root.is_light_drag = false;
+        root.right_light = false;
+        root.middle_pan = false;
+        if (root.is_pose_drag) {
+            root.is_pose_drag = false;
+            ViewportModel.stone_pose_drag_end();
+        }
+        ViewportModel.camera_drag_end();
+    }
+    // One step of the running drag, to where the pointer is now.
+    function drag_step() {
+        // Slint sends one more move at the same place after every release and every turn of the wheel.
+        if (drag_area.mouse-x == root.last_mouse_x && drag_area.mouse-y == root.last_mouse_y) { return; }
+        let dx = (drag_area.mouse-x - root.last_mouse_x) / 1px;
+        let dy = (drag_area.mouse-y - root.last_mouse_y) / 1px;
+        root.last_mouse_x = drag_area.mouse-x;
+        root.last_mouse_y = drag_area.mouse-y;
+        root.drag_distance += Math.abs(dx) + Math.abs(dy);
+        if (SolidPreviewModel.view_mode == 3) {
+            // Pan, clamped so the zoomed diagram cannot be dragged off-screen.
+            root.diagram_pan_x = DiagramMath.clamp_pan(root.diagram_pan_x + dx * 1px, root.width, root.diagram_zoom);
+            root.diagram_pan_y = DiagramMath.clamp_pan(root.diagram_pan_y + dy * 1px, root.height, root.diagram_zoom);
+        } else if (root.is_pose_drag) {
+            ViewportModel.stone_pose_drag(dx, dy);
+        } else if (root.is_pan_drag) {
+            ViewportModel.camera_pan(dx, dy);
+        } else if (root.is_light_drag) {
+            ViewportModel.light_move(dx, dy);
+        } else {
+            ViewportModel.camera_orbit(dx, dy);
         }
     }
-    // Keyboard: Escape backs out of the innermost tool first, Enter keeps a provisional tier,
-    // F flips it, S toggles Slice mode, and the arrow and page keys step the tier selection.
+    // Keyboard: Escape goes back one step (a running drag or line, then what lies over the
+    // picture, then the tools, then the tier selection: see `EscapeLadder`), Enter keeps a
+    // provisional tier, F flips it, S toggles Slice mode, and the arrow and page keys step the
+    // tier selection.
     viewport_focus := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape {
                 // A handle drag in progress is cancelled first (the design goes
-                // back to how it was at the press); only a plain Escape clears
-                // the selection.
+                // back to how it was at the press).
                 if (ManipulateModel.dragging) {
                     root.handle_dragging = false;
                     ManipulateModel.drag_cancel();
@@ -311,36 +357,38 @@ export component SolidViewportView inherits Rectangle {
                     CrystalAxisModel.drag_cancel();
                     return accept;
                 }
-                // Pick mode ends before any Slice rung; nothing changes.
-                if (ManipulateModel.pick_mode) {
-                    ManipulateModel.pick_mode = false;
-                    ManipulateModel.pick_toggled();
-                    return accept;
-                }
-                // Slice tool, innermost first: a line being drawn is dropped; then
-                // a provisional tier is discarded; then Slice mode itself is left.
+                // A line being drawn is dropped.
                 if (root.slice_dragging) {
                     root.slice_dragging = false;
                     ManipulateModel.slice_cancel();
                     return accept;
                 }
-                if (ManipulateModel.provisional_active) {
+                // What lies over the picture was opened last, so it closes before a tool ends.
+                if (EscapeLadder.close_overlay()) {
+                    return accept;
+                }
+                // Pick mode ends before any Slice rung; nothing changes. A tool the picture
+                // does not offer is never ended here.
+                if (root.pick_on) {
+                    ManipulateModel.pick_mode = false;
+                    ManipulateModel.pick_toggled();
+                    return accept;
+                }
+                // A provisional tier is discarded, then Slice mode itself is left.
+                if (ManipulateModel.provisional_active && ShowState.tools) {
                     ManipulateModel.slice_discard();
                     return accept;
                 }
-                if (ManipulateModel.slice_mode) {
+                if (root.slice_on) {
                     ManipulateModel.slice_mode = false;
                     ManipulateModel.slice_toggled();
                     return accept;
                 }
-                // Diagram mode: an enlarged panel goes back to all three before
-                // Escape clears the selection.
-                if (SolidPreviewModel.view_mode == 3 && SolidPreviewModel.diagram_enlarged_panel >= 0) {
-                    SolidPreviewModel.diagram_enlarged_panel = -1;
+                // With nothing left to end, the key goes on to the window.
+                if (EscapeLadder.clear_selection()) {
                     return accept;
                 }
-                EditorModel.selected_tier_index = -1;
-                return accept;
+                return reject;
             } else if root.pick_on && event.text == Key.Return {
                 // Enter picks the lit ring.
                 ManipulateModel.pick_accept();
@@ -351,18 +399,18 @@ export component SolidViewportView inherits Rectangle {
             } else if root.pick_on && (event.text == Key.LeftArrow || event.text == Key.UpArrow) {
                 ManipulateModel.pick_step(-1);
                 return accept;
-            } else if (event.text == "m" || event.text == "M") && !root.view_only && !root.clean && !ManipulateModel.dragging && !root.handle_dragging && !root.slice_dragging && !event.modifiers.control && !event.modifiers.meta && SolidPreviewModel.view_mode != 3 && (ManipulateModel.pick_mode || ManipulateModel.pick_available) {
+            } else if event.text.to-lowercase() == "m" && ShowState.tools && !ManipulateModel.dragging && !root.handle_dragging && !root.slice_dragging && !event.modifiers.control && !event.modifiers.meta && (ManipulateModel.pick_mode || ManipulateModel.pick_available) {
                 ManipulateModel.pick_mode = !ManipulateModel.pick_mode;
                 ManipulateModel.pick_toggled();
                 return accept;
-            } else if event.text == Key.Return && ManipulateModel.provisional_active {
+            } else if event.text == Key.Return && ManipulateModel.provisional_active && ShowState.tools {
                 // Enter keeps the provisional slice tier (one undo step).
                 ManipulateModel.slice_keep();
                 return accept;
-            } else if (event.text == "f" || event.text == "F") && ManipulateModel.provisional_active && !event.modifiers.control && !event.modifiers.meta {
+            } else if event.text.to-lowercase() == "f" && ManipulateModel.provisional_active && ShowState.tools && !event.modifiers.control && !event.modifiers.meta {
                 ManipulateModel.slice_flip();
                 return accept;
-            } else if (event.text == "s" || event.text == "S") && !root.view_only && !root.clean && !ManipulateModel.dragging && !root.handle_dragging && !root.slice_dragging && !event.modifiers.control && !event.modifiers.meta && SolidPreviewModel.view_mode != 3 {
+            } else if event.text.to-lowercase() == "s" && ShowState.tools && !ManipulateModel.dragging && !root.handle_dragging && !root.slice_dragging && !event.modifiers.control && !event.modifiers.meta {
                 ManipulateModel.slice_mode = !ManipulateModel.slice_mode;
                 ManipulateModel.slice_toggled();
                 return accept;
@@ -384,20 +432,19 @@ export component SolidViewportView inherits Rectangle {
 
     drag_area := TouchArea {
         // Without this guard, an orbit-drag or scroll-to-zoom could still reach the
-        // viewport underneath the (fully covering) Tilt Curve dialog or the material editor.
-        enabled: !TiltModel.dialog_open && !ViewportModel.material_editor_open;
+        // viewport underneath the (fully covering) material editor.
+        enabled: !ViewportModel.material_editor_open;
         pointer-event(event) => {
             // The LEFT button orbits (with Ctrl or Cmd it pans) and the MIDDLE button pans. In a
             // traced picture the RIGHT button, or Shift with the left, moves the light.
             //
             // A left press on a drag handle's tip grabs that handle instead of orbiting; while
             // it is held, pointer moves drive the handle (Shift for fine snapping).
-            // `PointerEventKind.move`, not `moved`, carries the modifiers.
             //
-            // `moved` fires only while a button is held, so the hover paths (handle highlight,
-            // facet and diagram tooltip) run here on `move`, which fires for every motion.
-            // `moved` drives the orbit, the pan and the diagram pan. Nothing hovers during a
-            // handle drag, a slice line, an orbit or a pan.
+            // Every motion comes as `PointerEventKind.move`, with or without a held button: it
+            // carries the modifiers, and `moved` stops when any other button is released. The
+            // handle, axis and Slice drags, the camera drags and the Diagram pan all run from
+            // here. Nothing hovers during a handle drag, a slice line, an orbit or a pan.
             if (event.kind == PointerEventKind.move) {
                 if (root.handle_dragging) {
                     ManipulateModel.drag_move(root.manip_x(drag_area.mouse-x), root.manip_y(drag_area.mouse-y), event.modifiers.shift);
@@ -405,17 +452,20 @@ export component SolidViewportView inherits Rectangle {
                     CrystalAxisModel.drag_move(root.manip_x(drag_area.mouse-x), root.manip_y(drag_area.mouse-y));
                 } else if (root.slice_dragging) {
                     ManipulateModel.slice_move(drag_area.mouse-x, drag_area.mouse-y);
-                } else if (!root.is_dragging && root.pick_on && SolidPreviewModel.view_mode != 3) {
+                } else if (root.is_dragging) {
+                    root.optical_hover();
+                    root.drag_step();
+                } else if (root.pick_on) {
                     // Pick mode: the pointer lights the ring under it; nothing else hovers.
                     ManipulateModel.pick_hover(drag_area.mouse-x, drag_area.mouse-y);
-                } else if (!root.is_dragging) {
+                } else {
                     root.optical_hover();
                     // In the Diagram view this also moves the handles onto the panel the
                     // pointer entered.
                     if (root.handles_on) {
                         ManipulateModel.handle_hover(root.manip_x(drag_area.mouse-x), root.manip_y(drag_area.mouse-y));
                     }
-                    if (CrystalAxisModel.overlay_visible && !root.view_only) {
+                    if (root.axis_on) {
                         CrystalAxisModel.hover(root.manip_x(drag_area.mouse-x), root.manip_y(drag_area.mouse-y));
                     }
                     // A picture of another design has no facets to read.
@@ -429,22 +479,11 @@ export component SolidViewportView inherits Rectangle {
             } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
                 // A left press while the middle button pans ends that pan first: the newest
                 // press decides what the pointer does.
-                if (root.middle_pan) {
-                    root.is_dragging = false;
-                    root.is_pan_drag = false;
-                    root.middle_pan = false;
-                    ViewportModel.camera_drag_end();
-                }
-                if (root.right_light) {
-                    root.is_dragging = false;
-                    root.is_light_drag = false;
-                    root.right_light = false;
-                    ViewportModel.camera_drag_end();
-                }
+                if (root.middle_pan || root.right_light) { root.end_drag(); }
                 root.swallow_click = false;
                 // The crystal axis's own handles come first: they sit on the stone, over
                 // the facet handles' fan.
-                if (CrystalAxisModel.overlay_visible && !root.view_only && !root.slice_on && !root.pick_on) {
+                if (root.axis_on) {
                     let axis_hit = CrystalAxisModel.hit_test(root.manip_x(drag_area.mouse-x), root.manip_y(drag_area.mouse-y));
                     if (axis_hit >= 0) {
                         CrystalAxisModel.drag_begin(axis_hit, root.manip_x(drag_area.mouse-x), root.manip_y(drag_area.mouse-y));
@@ -463,16 +502,13 @@ export component SolidViewportView inherits Rectangle {
                 }
                 // Slice mode: a press that did not grab a handle (the provisional
                 // tier's handles stay grabbable) draws a line instead of orbiting.
-                if (!root.handle_dragging && !root.axis_dragging && SolidPreviewModel.view_mode != 3 && root.slice_on && !root.pick_on) {
+                if (!root.handle_dragging && !root.axis_dragging && root.slice_on && !root.pick_on) {
                     ManipulateModel.slice_begin(drag_area.mouse-x, drag_area.mouse-y);
                     root.slice_dragging = true;
                 }
                 if (root.handle_dragging || root.axis_dragging || root.slice_dragging) {
                     root.swallow_click = true;
                 } else {
-                    root.last_mouse_x = drag_area.mouse-x;
-                    root.last_mouse_y = drag_area.mouse-y;
-                    root.drag_distance = 0;
                     // Alt, or Ctrl (Cmd) with Shift, on empty space poses the stone: tested before
                     // the pan, which Ctrl alone would otherwise be. Alt alone is not enough because
                     // some Linux window managers take Alt-drag to move the window. Captured at the
@@ -487,9 +523,7 @@ export component SolidViewportView inherits Rectangle {
                     // mid-drag cannot switch the drag between orbit and light.
                     root.is_light_drag = root.traced && !root.is_pose_drag && !root.is_pan_drag && event.modifiers.shift;
                     root.right_light = false;
-                    root.is_dragging = true;
-                    OpticalModel.invalidate();
-                    ViewportModel.camera_drag_begin();
+                    root.start_drag();
                     if (root.is_pose_drag) {
                         ViewportModel.stone_pose_drag_begin();
                     }
@@ -497,58 +531,34 @@ export component SolidViewportView inherits Rectangle {
                 // Grabs keyboard focus so Escape (in the `viewport_focus` FocusScope) works
                 // right after a click.
                 viewport_focus.focus();
-                // Clears the tooltip text: a drag hides it, and no `moved` refreshes it, so a
-                // stale value could otherwise show after the press.
+                // Clears the tooltip text also for a handle, axis or Slice press, which starts no
+                // camera drag.
                 SolidPreviewModel.hover_text = "";
                 SolidPreviewModel.diagram_hover_text = "";
             } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.middle) {
                 // The middle button pans from rest: the shared camera in the 3D views, the
                 // picture in the Diagram view. A press during another gesture changes nothing.
                 if (!root.is_dragging && !root.handle_dragging && !root.axis_dragging && !root.slice_dragging) {
-                    root.last_mouse_x = drag_area.mouse-x;
-                    root.last_mouse_y = drag_area.mouse-y;
                     root.is_pan_drag = true;
                     root.middle_pan = true;
-                    root.is_dragging = true;
-                    OpticalModel.invalidate();
-                    ViewportModel.camera_drag_begin();
-                    // As after a left press: the drag hides the tooltip and nothing refreshes it.
-                    SolidPreviewModel.hover_text = "";
-                    SolidPreviewModel.diagram_hover_text = "";
+                    root.start_drag();
                 }
             } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.middle) {
-                if (root.middle_pan) {
-                    root.is_dragging = false;
-                    root.is_pan_drag = false;
-                    root.middle_pan = false;
-                    ViewportModel.camera_drag_end();
-                }
+                if (root.middle_pan) { root.end_drag(); }
             } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
                 // The right button moves the light in a traced picture from rest. A press during
                 // another gesture, or in a picture with no light to move, changes nothing.
                 if (root.traced && !root.is_dragging && !root.handle_dragging && !root.axis_dragging && !root.slice_dragging) {
-                    root.last_mouse_x = drag_area.mouse-x;
-                    root.last_mouse_y = drag_area.mouse-y;
-                    root.drag_distance = 0;
                     root.is_light_drag = true;
                     root.right_light = true;
-                    root.is_dragging = true;
-                    OpticalModel.invalidate();
-                    ViewportModel.camera_drag_begin();
-                    SolidPreviewModel.hover_text = "";
-                    SolidPreviewModel.diagram_hover_text = "";
+                    root.start_drag();
                 }
             } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
-                if (root.right_light) {
-                    root.is_dragging = false;
-                    root.is_light_drag = false;
-                    root.right_light = false;
-                    ViewportModel.camera_drag_end();
-                }
+                if (root.right_light) { root.end_drag(); }
             } else if ((event.kind == PointerEventKind.up && event.button == PointerEventButton.left) || event.kind == PointerEventKind.cancel) {
-                // Only the LEFT release ends a left gesture: a right or middle click made
-                // while a handle is held must not drop it (a cancel carries no button and
-                // ends every gesture).
+                // Only the LEFT release ends a left gesture. After a tap of another button the
+                // area has no grab any more: the gesture goes on inside the view and ends as
+                // cancelled when the pointer leaves it.
                 if (root.handle_dragging) {
                     root.handle_dragging = false;
                     if (event.kind == PointerEventKind.up) {
@@ -573,30 +583,19 @@ export component SolidViewportView inherits Rectangle {
                         ManipulateModel.slice_cancel();
                     }
                 }
-                if (root.is_dragging) {
-                    // A left release that moved under 4 px in pick mode is a click on a ring (a
-                    // Ctrl-pan or a pose drag never is). Decided before the flags clear.
-                    let pick_clicked = event.kind == PointerEventKind.up && root.pick_on && !root.is_pan_drag && !root.is_pose_drag && !root.is_light_drag && root.drag_distance < 4 && SolidPreviewModel.view_mode != 3;
-                    root.is_dragging = false;
-                    root.is_pan_drag = false;
-                    root.is_light_drag = false;
-                    root.right_light = false;
-                    root.middle_pan = false;
-                    if (root.is_pose_drag) {
-                        root.is_pose_drag = false;
-                        ViewportModel.stone_pose_drag_end();
-                    }
-                    ViewportModel.camera_drag_end();
-                    if (pick_clicked) {
-                        // The `clicked` that follows must not also select the facet under the pointer.
-                        root.swallow_click = true;
-                        ManipulateModel.pick_click(drag_area.mouse-x, drag_area.mouse-y);
-                    }
+                // A left release that moved under 4 px in pick mode is a click on a ring (a
+                // Ctrl-pan or a pose drag never is). Decided before the drag ends.
+                let pick_clicked = root.is_dragging && event.kind == PointerEventKind.up && root.pick_on && !root.is_pan_drag && !root.is_pose_drag && !root.is_light_drag && root.drag_distance < 4;
+                root.end_drag();
+                if (pick_clicked) {
+                    // The `clicked` that follows must not also select the facet under the pointer.
+                    root.swallow_click = true;
+                    ManipulateModel.pick_click(drag_area.mouse-x, drag_area.mouse-y);
                 }
             }
         }
         // Belt and braces for a release that never arrives as `up`/`cancel` (a lost
-        // grab, focus loss) or an area disabled mid-drag (the Tilt Curve dialog):
+        // grab, focus loss) or an area disabled mid-drag (the Tilt Chart dialog):
         // whenever Slint's own pressed state drops, every gesture is over -- the
         // orbit, and a handle drag or slice line too, which would otherwise leave
         // `ManipulateModel.dragging` true and the gesture's coalescing run open. The
@@ -614,6 +613,8 @@ export component SolidViewportView inherits Rectangle {
         }
         // Lights no handle once the pointer has left the viewport.
         changed has-hover => {
+            // Outside the view only a grab brings events. Without one the release would be missed.
+            if (!drag_area.has-hover) { root.end_lost_gestures(); }
             if (!drag_area.has-hover && !root.handle_dragging) {
                 ManipulateModel.handle_hover(-1px, -1px);
             }
@@ -624,40 +625,6 @@ export component SolidViewportView inherits Rectangle {
             if (!drag_area.has-hover) {
                 SolidPreviewModel.hover_text = "";
                 SolidPreviewModel.diagram_hover_text = "";
-            }
-        }
-        moved => {
-            if (root.handle_dragging || root.axis_dragging || root.slice_dragging) {
-                // The handle drag / axis drag / slice line owns the pointer: no orbit, no hover pick.
-                return;
-            }
-            root.optical_hover();
-            if (SolidPreviewModel.view_mode == 3) {
-                if (root.is_dragging) {
-                    // Pan, clamped so the zoomed diagram cannot be dragged off-screen.
-                    let dx = drag_area.mouse-x - root.last_mouse_x;
-                    let dy = drag_area.mouse-y - root.last_mouse_y;
-                    root.last_mouse_x = drag_area.mouse-x;
-                    root.last_mouse_y = drag_area.mouse-y;
-                    root.drag_distance += Math.abs(dx / 1px) + Math.abs(dy / 1px);
-                    root.diagram_pan_x = root.clamp_diagram_pan(root.diagram_pan_x + dx, root.width, root.diagram_zoom);
-                    root.diagram_pan_y = root.clamp_diagram_pan(root.diagram_pan_y + dy, root.height, root.diagram_zoom);
-                }
-            } else if (root.is_dragging) {
-                let dx = (drag_area.mouse-x - root.last_mouse_x) / 1px;
-                let dy = (drag_area.mouse-y - root.last_mouse_y) / 1px;
-                root.last_mouse_x = drag_area.mouse-x;
-                root.last_mouse_y = drag_area.mouse-y;
-                root.drag_distance += Math.abs(dx) + Math.abs(dy);
-                if (root.is_pose_drag) {
-                    ViewportModel.stone_pose_drag(dx, dy);
-                } else if (root.is_pan_drag) {
-                    ViewportModel.camera_pan(dx, dy);
-                } else if (root.is_light_drag) {
-                    ViewportModel.light_move(dx, dy);
-                } else {
-                    ViewportModel.camera_orbit(dx, dy);
-                }
             }
         }
         clicked => {
@@ -689,7 +656,7 @@ export component SolidViewportView inherits Rectangle {
             }
         }
         // Scroll zooms the shared orbit camera (`ViewportModel.camera_zoom`). Diagram mode has no shared camera, so it zooms
-        // `diagram_zoom` instead, clamped to `[1.0, 6.0]`.
+        // `diagram_zoom` instead, clamped to `[1.0, 6.0]`, about the pointer.
         scroll-event(event) => {
             if (SolidPreviewModel.view_mode != 3) {
                 ViewportModel.camera_zoom(event.delta-y / 1px);
@@ -700,7 +667,11 @@ export component SolidViewportView inherits Rectangle {
             if (root.handle_dragging || root.axis_dragging) {
                 return accept;
             }
-            root.diagram_zoom = max(1.0, min(6.0, root.diagram_zoom - (event.delta-y / 1px) * 0.003));
+            let zoom = DiagramMath.wheel_zoom(root.diagram_zoom, event.delta-y / 1px);
+            // The zoom is written last: the two pans need the old one.
+            root.diagram_pan_x = DiagramMath.pan_about(self.mouse-x, root.diagram_pan_x, root.width, root.diagram_zoom, zoom);
+            root.diagram_pan_y = DiagramMath.pan_about(self.mouse-y, root.diagram_pan_y, root.height, root.diagram_zoom, zoom);
+            root.diagram_zoom = zoom;
             accept
         }
     }
@@ -711,16 +682,19 @@ export component SolidViewportView inherits Rectangle {
     SolidViewportLayers {
         width: 100%;
         height: 100%;
-        is_dragging: root.is_dragging;
+        // Only an orbit or pan that really moved relaxes the stale-render check. A light
+        // drag or a pose drag changes what the render shows, and a click's press is no drag.
+        is_dragging: root.is_dragging && !root.is_light_drag && !root.is_pose_drag && root.drag_distance >= 3;
         diagram_zoom: root.diagram_zoom;
         diagram_pan_x: root.diagram_pan_x;
         diagram_pan_y: root.diagram_pan_y;
     }
 
-    // What the picture is overlaid with, except the toolbar: the drag handles, the crystal axis,
-    // the surface finish marks, Slice and Pick Meet, the banners, the hint line, the figures
-    // card, the chips and the optical diagnostics (`solid_viewport/overlay_stack.slint`).
-    DesignOverlays {
+    // What lies over the picture, except the toolbar (`solid_viewport/overlay_stack.slint` lists it).
+    // While the figures' explanation is open they lie over the toolbar too: in a short view that
+    // popover rises above the card and would otherwise be covered by the toolbar's rows.
+    overlays := DesignOverlays {
+        z: ViewportModel.figures_help_open ? 1 : 0;
         diagram_zoom: root.diagram_zoom;
         diagram_pan_x: root.diagram_pan_x;
         diagram_pan_y: root.diagram_pan_y;
@@ -729,6 +703,9 @@ export component SolidViewportView inherits Rectangle {
         pick_on: root.pick_on;
         top_height: toolbar.top_height;
         bottom_inset: toolbar.bottom_inset;
+        bottom_row_top: toolbar.bottom_row_top;
+        toolbar_controls_right: toolbar.stacked_controls_right;
+        toolbar_tight: toolbar.tight;
     }
     // Tell Rust when something the crystal axis or the surface finish marks depend on changed.
     CrystalAxisWatcher { }
@@ -761,9 +738,26 @@ export component SolidViewportView inherits Rectangle {
     // toolbar's rows.
     toolbar := SolidViewportToolbar {
         dragging: root.is_dragging || root.handle_dragging || root.axis_dragging || root.slice_dragging;
+        figures_bottom: overlays.figures_bottom;
+        figures_right: overlays.figures_right;
+        share_diagnostics_row: overlays.diagnostics_needs_toolbar_room;
         diagram_zoom <=> root.diagram_zoom;
         diagram_pan_x <=> root.diagram_pan_x;
         diagram_pan_y <=> root.diagram_pan_y;
+    }
+
+    // Over the picture and below the toolbar's rows, outside the picture's focus scope.
+    EditorViewportOverlay {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        toolbar_height: toolbar.top_height;
+        callout_clearance: overlays.callout_clearance;
+        bottom_row_top: toolbar.bottom_row_top;
+        gestures_right: toolbar.gestures_right;
+        gestures_top: toolbar.gestures_top;
+        open_recent(path) => { root.open_recent(path); }
     }
 
     // The focus ring: drawn while the viewport itself has keyboard focus (Tab, or a click
@@ -794,7 +788,7 @@ export component SolidViewportView inherits Rectangle {
         border-color: Theme.accent-cyan;
     }
 
-    // The Tilt Curve dialog and the material editor are mounted at window size in
+    // The Tilt Chart dialog and the material editor are mounted at window size in
     // `GlobalDialogsOverlay` (`components/app/global_dialogs.slint`): this viewport can be
     // only 170-260px tall in the narrow stack.
 }

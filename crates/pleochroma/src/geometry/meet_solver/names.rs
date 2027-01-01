@@ -5,8 +5,10 @@
 //! connective prose, case and side-prefix mismatches) get handled, so the solve
 //! pipeline itself only ever deals with resolved tier indices.
 
+use std::collections::BTreeMap;
+
 use super::{
-    MeetTierInput,
+    MeetTierInput, SolveControl, SolveError,
     anchors::explicit_table_or_culet,
     blocks::{Block, classify_blocks},
 };
@@ -45,6 +47,30 @@ pub struct ResolvedNames {
     ///
     /// [ignorable]: TokenResolution::Ignorable
     pub fully: bool,
+    /// Individual components in spelling order, including repeated tier references.
+    pub parts: Vec<NamePart>,
+}
+
+/// One component of a stated meet instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamePart {
+    /// Spelling from the instruction.
+    pub text: String,
+    /// Whether this component supplies a facet or point reference.
+    pub kind: NamePartKind,
+}
+
+/// How a component of a stated meet instruction was understood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamePartKind {
+    /// Tier index in schedule order.
+    Tier(usize),
+    /// A recognized point, such as a pointed pavilion's culet.
+    Point,
+    /// Connective prose.
+    Prose,
+    /// An unrecognized name.
+    Unknown,
 }
 
 /// Non-facet words that appear inside real hand-typed `"Meet ..."` prose. Two
@@ -96,6 +122,44 @@ const IGNORABLE_MEET_WORDS: &[&str] = &[
     "with",
 ];
 
+/// The first tier (file order) bearing one name: overall, and on each side of the girdle.
+#[derive(Clone, Copy)]
+struct NameSlots {
+    first: usize,
+    crown: Option<usize>,
+    pavilion: Option<usize>,
+}
+
+impl NameSlots {
+    /// The slots of a name whose first bearer is tier `index`, no side recorded yet.
+    const fn new(index: usize) -> Self {
+        Self {
+            first: index,
+            crown: None,
+            pavilion: None,
+        }
+    }
+
+    /// Notes that tier `index` of `block` bears the name; the first tier of a side stays.
+    fn record(&mut self, index: usize, block: Block) {
+        let side = match block {
+            Block::Crown => &mut self.crown,
+            Block::Pavilion => &mut self.pavilion,
+            Block::Girdle => return,
+        };
+        side.get_or_insert(index);
+    }
+
+    /// The first bearer on `side`; `None` for the girdle, which no rule asks for.
+    const fn on(self, side: Block) -> Option<usize> {
+        match side {
+            Block::Crown => self.crown,
+            Block::Pavilion => self.pavilion,
+            Block::Girdle => None,
+        }
+    }
+}
+
 /// Resolves the hand-typed facet-name tokens of `"Meet <names>"` instructions
 /// against a design's tiers.
 ///
@@ -110,7 +174,7 @@ const IGNORABLE_MEET_WORDS: &[&str] = &[
 ///    `"G1"`/`"g2"`. Falls back to the design's girdle tier -- unless a tier
 ///    really bears that name (rule 1 catches those first), or the token is a bare
 ///    letter that the design's `C`-numbered crown tiers reach (`"G"` with a `C7`,
-///    see rule 8).
+///    see rule 7).
 /// 3. **Culet / table references**: resolved to the design's explicit flat culet
 ///    or table tier when it has one. A `"culet"` reference on a pointed pavilion
 ///    names the pavilion's closing *point*, not a facet -- ignorable, same as
@@ -120,18 +184,18 @@ const IGNORABLE_MEET_WORDS: &[&str] = &[
 /// 5. **Side-prefix stripping**: `"P1"` stated where the pavilion tiers are named
 ///    bare `"1"`, `"2"`, ... (`P`/`C` prefix + rest matches a tier of that block).
 /// 6. **Plural stripping**: `"Stars"` stated for a tier named `"Star"`.
-/// 7. **Compound vertex specs**: `"1-2-G1"` names the meet vertex of several
-///    facets joined by hyphens; each component is resolved by rules 1-6, only
-///    after the whole token fails rule 1 (a handful of real names contain
-///    hyphens, e.g. `"c4-m"`).
-/// 8. **Bare letters**: `"A"` for `C1`, `"B"` for `C2`, and so on, when the crown tier
+/// 7. **Bare letters**: `"A"` for `C1`, `"B"` for `C2`, and so on, when the crown tier
 ///    of that number exists.
 ///
-/// Deterministic: every lookup is a positional scan over the tier list in file
-/// order -- no hashing anywhere.
+/// Compound vertex specs such as `"1-2-G1"` are split into components before
+/// applying aliases. An exact whole tier name, such as `"c4-m"`, takes precedence.
+///
+/// Name indices retain the first tier in file order within each matching rule. A rule that
+/// asks for a side (5 and 7, and the digit labels `"1"` for `P1`) takes the first tier of
+/// that side, so a tier of the other side bearing the same name earlier never hides it.
 pub struct MeetNameResolver<'a> {
-    tiers: &'a [MeetTierInput],
-    blocks: Vec<Block>,
+    exact_names: BTreeMap<&'a str, NameSlots>,
+    folded_names: BTreeMap<String, NameSlots>,
     /// The design's girdle tier: the first tier at >= 85 degrees, `None` when there is none.
     girdle_tier: Option<usize>,
     /// Explicit flat culet tier ([`explicit_table_or_culet`]), if the design has
@@ -141,11 +205,84 @@ pub struct MeetNameResolver<'a> {
     table_tier: Option<usize>,
 }
 
+/// What a resolver loop polls between units of work: `Some(error)` ends it. A caller that
+/// cannot stop passes [`NeverStops`], whose error type is uninhabited, so "never cancels"
+/// holds by type and needs no `expect`.
+pub(super) trait StopPoll {
+    /// The error a stop produces.
+    type Stop;
+    /// `Some` when the work must end now.
+    fn stop(&self) -> Option<Self::Stop>;
+}
+
+impl StopPoll for SolveControl<'_> {
+    type Stop = SolveError;
+
+    fn stop(&self) -> Option<SolveError> {
+        self.is_cancelled().then_some(SolveError::Cancelled)
+    }
+}
+
+/// The poll of a caller that has no cancellation.
+pub(super) struct NeverStops;
+
+impl StopPoll for NeverStops {
+    type Stop = std::convert::Infallible;
+
+    fn stop(&self) -> Option<std::convert::Infallible> {
+        None
+    }
+}
+
+#[cfg(feature = "meet-resolver-probe")]
+thread_local! {
+    /// How many resolvers the calling thread has built: the probe a test differences to show
+    /// a caller builds one resolver for a whole design and not one per tier. Per thread, so
+    /// tests running in parallel never disturb each other's reading.
+    static RESOLVERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> MeetNameResolver<'a> {
+    /// How many resolvers the calling thread has built so far ([`Self::new`] counts one each).
+    /// A probe for tests: difference two readings around the call under test. Only with the
+    /// `meet-resolver-probe` feature, which dev-dependencies turn on.
+    #[cfg(feature = "meet-resolver-probe")]
+    #[must_use]
+    pub fn built_on_this_thread() -> usize {
+        RESOLVERS_BUILT.with(std::cell::Cell::get)
+    }
+
     /// Builds the resolver for one design's tier list (schedule file order).
     #[must_use]
     pub fn new(tiers: &'a [MeetTierInput]) -> Self {
-        let blocks = classify_blocks(tiers);
+        let Ok(resolver) = Self::with_blocks(tiers, &classify_blocks(tiers), &NeverStops);
+        resolver
+    }
+
+    pub(super) fn with_blocks<P: StopPoll>(
+        tiers: &'a [MeetTierInput],
+        blocks: &[Block],
+        control: &P,
+    ) -> Result<Self, P::Stop> {
+        #[cfg(feature = "meet-resolver-probe")]
+        RESOLVERS_BUILT.with(|built| built.set(built.get() + 1));
+        let mut exact_names = BTreeMap::new();
+        let mut folded_names = BTreeMap::new();
+        for (index, tier) in tiers.iter().enumerate() {
+            for name in &tier.names {
+                if let Some(stop) = control.stop() {
+                    return Err(stop);
+                }
+                exact_names
+                    .entry(name.as_str())
+                    .or_insert_with(|| NameSlots::new(index))
+                    .record(index, blocks[index]);
+                folded_names
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert_with(|| NameSlots::new(index))
+                    .record(index, blocks[index]);
+            }
+        }
         // 85 degrees is a naming heuristic, not a geometric girdle test: it picks
         // the tier that bare tokens like "G" resolve to, and accepts steep
         // near-girdle tiers that `classify_blocks`' exact-horizontal threshold
@@ -155,40 +292,48 @@ impl<'a> MeetNameResolver<'a> {
         // tier (a table or crown tier that happens to be the first scale reference) can
         // stand in for a missing girdle.
         let girdle_tier = tiers.iter().position(|t| t.angle_deg.abs() >= 85.0);
-        let culet_tier = explicit_table_or_culet(tiers, &blocks, Block::Pavilion);
-        let table_tier = explicit_table_or_culet(tiers, &blocks, Block::Crown);
-        Self {
-            tiers,
-            blocks,
+        let culet_tier = explicit_table_or_culet(tiers, blocks, Block::Pavilion);
+        let table_tier = explicit_table_or_culet(tiers, blocks, Block::Crown);
+        Ok(Self {
+            exact_names,
+            folded_names,
             girdle_tier,
             culet_tier,
             table_tier,
-        }
+        })
     }
 
     /// First tier (file order) bearing `token` as a name, exact then
     /// ASCII-case-insensitive.
     fn name_match(&self, token: &str) -> Option<usize> {
-        self.tiers
-            .iter()
-            .position(|t| t.names.iter().any(|n| n == token))
+        self.exact_names
+            .get(token)
+            .or_else(|| self.folded_names.get(&token.to_ascii_lowercase()))
+            .map(|slots| slots.first)
+    }
+
+    /// First tier of `side` bearing `token` as a name, exact then ASCII-case-insensitive.
+    fn name_match_in(&self, token: &str, side: Block) -> Option<usize> {
+        self.exact_names
+            .get(token)
+            .and_then(|slots| slots.on(side))
             .or_else(|| {
-                self.tiers
-                    .iter()
-                    .position(|t| t.names.iter().any(|n| n.eq_ignore_ascii_case(token)))
+                self.folded_names
+                    .get(&token.to_ascii_lowercase())
+                    .and_then(|slots| slots.on(side))
             })
     }
 
     /// Resolves one non-compound token (no hyphen splitting). See the type-level
     /// doc comment for the rule order.
-    fn resolve_simple(&self, token: &str) -> TokenResolution {
+    fn resolve_simple(&self, token: &str) -> NamePartKind {
         if let Some(i) = self.name_match(token) {
-            return TokenResolution::Tiers(vec![i]);
+            return NamePartKind::Tier(i);
         }
         let lower = token.to_ascii_lowercase();
 
         // Girdle references: "girdle", bare "g"/"G", "G1"/"g2"-style tokens.
-        let girdleish = lower.contains("girdle")
+        let girdleish = lower == "girdle"
             || (lower.as_bytes().first() == Some(&b'g')
                 && lower.as_bytes()[1..].iter().all(u8::is_ascii_digit));
         // A bare letter that the design's `C`-numbered crown tiers reach is a crown label
@@ -197,22 +342,26 @@ impl<'a> MeetNameResolver<'a> {
             && self.bare_letter_crown_tier(token).is_none()
             && let Some(g) = self.girdle_tier
         {
-            return TokenResolution::Tiers(vec![g]);
+            return NamePartKind::Tier(g);
         }
-        if lower.contains("culet") {
+        if lower == "culet" {
             // A flat culet tier when the design has one; otherwise the token names
             // the pavilion's closing point -- a point reference, like "PCP".
-            return self.culet_tier.map_or(TokenResolution::Ignorable, |c| {
-                TokenResolution::Tiers(vec![c])
-            });
+            return self
+                .culet_tier
+                .map_or(NamePartKind::Point, NamePartKind::Tier);
         }
         if lower == "table"
             && let Some(t) = self.table_tier
         {
-            return TokenResolution::Tiers(vec![t]);
+            return NamePartKind::Tier(t);
         }
         if IGNORABLE_MEET_WORDS.contains(&lower.as_str()) {
-            return TokenResolution::Ignorable;
+            return match lower.as_str() {
+                "apex" | "center" | "centerpoint" | "cp" | "gmp" | "keel" | "mp" | "pcp"
+                | "point" | "points" | "tcp" | "tip" => NamePartKind::Point,
+                _ => NamePartKind::Prose,
+            };
         }
         // Side-prefix stripping: "P1" -> the pavilion tier named "1" (likewise "C").
         let mut chars = token.chars();
@@ -225,10 +374,9 @@ impl<'a> MeetNameResolver<'a> {
             let rest = chars.as_str();
             if let Some(want) = want
                 && !rest.is_empty()
-                && let Some(i) = self.name_match(rest)
-                && self.blocks[i] == want
+                && let Some(i) = self.name_match_in(rest, want)
             {
-                return TokenResolution::Tiers(vec![i]);
+                return NamePartKind::Tier(i);
             }
         }
         // Plural stripping: "Stars" -> a tier named "Star".
@@ -236,28 +384,24 @@ impl<'a> MeetNameResolver<'a> {
             && let Some(stripped) = token.strip_suffix(['s', 'S'])
             && let Some(i) = self.name_match(stripped)
         {
-            return TokenResolution::Tiers(vec![i]);
+            return NamePartKind::Tier(i);
         }
         // Bare labels: "1" -> pavilion tier named "P1" (or "PF1"); "A" -> crown tier
         // named "C1", "B" -> "C2".
         if !token.is_empty() && token.chars().all(|c| c.is_ascii_digit()) {
             let pavilion_name = format!("P{token}");
-            if let Some(i) = self.name_match(&pavilion_name)
-                && self.blocks[i] == Block::Pavilion
-            {
-                return TokenResolution::Tiers(vec![i]);
+            if let Some(i) = self.name_match_in(&pavilion_name, Block::Pavilion) {
+                return NamePartKind::Tier(i);
             }
             let pavilion_f_name = format!("PF{token}");
-            if let Some(i) = self.name_match(&pavilion_f_name)
-                && self.blocks[i] == Block::Pavilion
-            {
-                return TokenResolution::Tiers(vec![i]);
+            if let Some(i) = self.name_match_in(&pavilion_f_name, Block::Pavilion) {
+                return NamePartKind::Tier(i);
             }
         }
         if let Some(i) = self.bare_letter_crown_tier(token) {
-            return TokenResolution::Tiers(vec![i]);
+            return NamePartKind::Tier(i);
         }
-        TokenResolution::Unresolved
+        NamePartKind::Unknown
     }
 
     /// The crown tier a bare letter token labels: `"A"` for `C1`, `"B"` for `C2`, and so
@@ -273,246 +417,90 @@ impl<'a> MeetNameResolver<'a> {
         }
         let letter_idx = (c.to_ascii_uppercase() as u8).saturating_sub(b'A') + 1;
         let c_cand = format!("C{letter_idx}");
-        self.name_match(&c_cand)
-            .filter(|&i| self.blocks[i] == Block::Crown)
+        self.name_match_in(&c_cand, Block::Crown)
     }
 
-    /// Resolves one token, including compound `"1-2-G1"`-style vertex specs (split
-    /// on `-` only after the whole token fails to resolve as a plain name).
+    /// Resolves one token, including compound corner references such as `"1-2-G1"`.
     #[must_use]
     pub fn resolve_token(&self, token: &str) -> TokenResolution {
-        match self.resolve_simple(token) {
-            TokenResolution::Unresolved => {}
-            resolved => return resolved,
+        let mut refs = Vec::new();
+        let mut unknown = false;
+        let Ok(()) = self.visit_parts(token, &NeverStops, |_, part| match part {
+            NamePartKind::Tier(index) => refs.push(index),
+            NamePartKind::Unknown => unknown = true,
+            NamePartKind::Point | NamePartKind::Prose => {}
+        });
+        match (refs.is_empty(), unknown) {
+            (true, true) => TokenResolution::Unresolved,
+            (true, false) => TokenResolution::Ignorable,
+            (false, true) => TokenResolution::Partial(refs),
+            (false, false) => TokenResolution::Tiers(refs),
         }
-        if token.contains('-') {
-            let parts: Vec<&str> = token.split('-').filter(|p| !p.is_empty()).collect();
-            if parts.len() >= 2 {
-                let mut refs = Vec::new();
-                let mut all_resolved = true;
-                for part in parts {
-                    match self.resolve_simple(part) {
-                        TokenResolution::Tiers(v) | TokenResolution::Partial(v) => refs.extend(v),
-                        TokenResolution::Ignorable => {}
-                        TokenResolution::Unresolved => all_resolved = false,
-                    }
-                }
-                if !refs.is_empty() {
-                    return if all_resolved {
-                        TokenResolution::Tiers(refs)
-                    } else {
-                        TokenResolution::Partial(refs)
-                    };
-                }
-            }
-        }
-        TokenResolution::Unresolved
     }
 
-    /// Resolves a whole stated name list (one tier's `"Meet <names>"` tokens) into
-    /// the distinct referenced tier indices, plus whether the list fully resolved
-    /// (see [`ResolvedNames::fully`]).
+    fn visit_parts<P: StopPoll>(
+        &self,
+        token: &str,
+        control: &P,
+        mut visit: impl FnMut(&str, NamePartKind),
+    ) -> Result<(), P::Stop> {
+        if let Some(stop) = control.stop() {
+            return Err(stop);
+        }
+        if let Some(index) = self.name_match(token) {
+            visit(token, NamePartKind::Tier(index));
+            return Ok(());
+        }
+        let components = token.split('-').filter(|part| !part.is_empty());
+        if components.clone().take(2).count() < 2 {
+            visit(token, self.resolve_simple(token));
+            return Ok(());
+        }
+        for part in components {
+            if let Some(stop) = control.stop() {
+                return Err(stop);
+            }
+            visit(part, self.resolve_simple(part));
+        }
+        Ok(())
+    }
+
+    /// Resolves a stated name list. Distinct indices are sorted in schedule order and
+    /// the original component order and duplicate references remain available in `parts`.
     #[must_use]
     pub fn resolve_names(&self, names: &[String]) -> ResolvedNames {
-        let mut refs: Vec<usize> = Vec::new();
-        let mut fully = true;
-        let mut any = false;
-        for name in names {
-            match self.resolve_token(name) {
-                TokenResolution::Tiers(v) => {
-                    refs.extend(v);
-                    any = true;
+        let Ok(resolved) = self.resolve_names_with(names, &NeverStops);
+        resolved
+    }
+
+    pub(super) fn resolve_names_with<P: StopPoll>(
+        &self,
+        names: &[String],
+        control: &P,
+    ) -> Result<ResolvedNames, P::Stop> {
+        let mut refs = Vec::new();
+        let mut parts = Vec::new();
+        let mut known = true;
+        for token in names {
+            self.visit_parts(token, control, |text, kind| {
+                if let NamePartKind::Tier(index) = kind {
+                    refs.push(index);
                 }
-                TokenResolution::Partial(v) => {
-                    refs.extend(v);
-                    any = true;
-                    fully = false;
-                }
-                TokenResolution::Ignorable => {}
-                TokenResolution::Unresolved => fully = false,
-            }
+                known &= kind != NamePartKind::Unknown;
+                parts.push(NamePart {
+                    text: text.to_owned(),
+                    kind,
+                });
+            })?;
         }
         refs.sort_unstable();
         refs.dedup();
-        ResolvedNames {
-            refs,
-            fully: fully && any,
-        }
+        let fully = known && !refs.is_empty();
+        Ok(ResolvedNames { refs, fully, parts })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::geometry::meet_solver::MeetConstraint;
-
-    /// Convenience: a `MeetExisting` tier with the given angle/indices/names.
-    fn tier(angle_deg: f64, indices: &[f64], names: &[&str]) -> MeetTierInput {
-        MeetTierInput {
-            angle_deg,
-            indices: indices.to_vec(),
-            constraint: MeetConstraint::MeetExisting,
-            names: names.iter().map(|s| (*s).to_string()).collect(),
-            pick: None,
-        }
-    }
-
-    /// A small letters-and-girdle design:
-    /// pavilion tiers named "1"/"2", an unnamed girdle wall, crown tiers "A"/"B",
-    /// and a flat table tier named "T".
-    fn resolver_fixture() -> Vec<MeetTierInput> {
-        vec![
-            tier(-42.0, &[8.0, 24.0], &["1"]),
-            tier(-90.0, &[8.0, 24.0], &[]),
-            tier(-50.0, &[16.0], &["2"]),
-            tier(41.0, &[8.0, 24.0], &["A"]),
-            tier(30.0, &[16.0], &["B"]),
-            tier(0.0, &[], &["T"]),
-        ]
-    }
-
-    #[test]
-    fn resolver_exact_match_always_wins_over_fallbacks() {
-        // A design whose girdle tier is *named* "g": the bare-"g" girdle fallback
-        // must never shadow the real name (here they coincide, but the exact match
-        // must also win for a tier named "g" that is NOT the girdle).
-        let mut tiers = resolver_fixture();
-        tiers[4].names = vec!["g".to_string()]; // crown tier named "g"
-        let r = MeetNameResolver::new(&tiers);
-        assert_eq!(r.resolve_token("g"), TokenResolution::Tiers(vec![4]));
-    }
-
-    #[test]
-    fn resolver_case_insensitive_and_girdle_fallbacks() {
-        let tiers = resolver_fixture();
-        let r = MeetNameResolver::new(&tiers);
-        // Case-insensitive: "a" -> the tier named "A".
-        assert_eq!(r.resolve_token("a"), TokenResolution::Tiers(vec![3]));
-        // Unnamed girdle wall, referenced three common ways.
-        assert_eq!(r.resolve_token("girdle"), TokenResolution::Tiers(vec![1]));
-        assert_eq!(r.resolve_token("g"), TokenResolution::Tiers(vec![1]));
-        assert_eq!(r.resolve_token("G1"), TokenResolution::Tiers(vec![1]));
-    }
-
-    #[test]
-    fn resolver_splits_compound_vertex_specs() {
-        let tiers = resolver_fixture();
-        let r = MeetNameResolver::new(&tiers);
-        // "1-2-G1": pavilion tiers "1" and "2" plus the unnamed girdle.
-        assert_eq!(
-            r.resolve_token("1-2-G1"),
-            TokenResolution::Tiers(vec![0, 2, 1])
-        );
-        // A component that resolves nowhere makes the token partial, keeping the
-        // resolved subset.
-        assert_eq!(r.resolve_token("1-Z9"), TokenResolution::Partial(vec![0]));
-    }
-
-    #[test]
-    fn resolver_ignores_point_references_and_prose() {
-        let tiers = resolver_fixture();
-        let r = MeetNameResolver::new(&tiers);
-        for word in ["PCP", "TCP", "at", "corner", "index", "Level"] {
-            assert_eq!(
-                r.resolve_token(word),
-                TokenResolution::Ignorable,
-                "{word:?} should be ignorable"
-            );
-        }
-        // "culet" on a pointed pavilion (no flat culet tier) names the closing
-        // point, not a facet.
-        assert_eq!(r.resolve_token("culet"), TokenResolution::Ignorable);
-        // "Meet at corner of 1-2-G1" resolves fully: prose ignorable, spec split.
-        let names: Vec<String> = ["at", "corner", "of", "1-2-G1"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let resolved = r.resolve_names(&names);
-        assert!(resolved.fully);
-        assert_eq!(resolved.refs, vec![0, 1, 2]);
-        // Prose alone resolves nothing, and must not count as "fully resolved".
-        let prose: Vec<String> = ["at", "corner"].iter().map(|s| (*s).to_string()).collect();
-        let resolved = r.resolve_names(&prose);
-        assert!(!resolved.fully);
-        assert_eq!(resolved.refs, Vec::<usize>::new());
-    }
-
-    #[test]
-    fn resolver_strips_side_prefix_and_plural() {
-        let mut tiers = resolver_fixture();
-        tiers[4].names = vec!["Star".to_string()];
-        let r = MeetNameResolver::new(&tiers);
-        // "P1" stated where the pavilion tiers are named bare "1".
-        assert_eq!(r.resolve_token("P1"), TokenResolution::Tiers(vec![0]));
-        // The prefix must respect the block: "C1" must NOT match pavilion "1"
-        // (no crown tier is named "1" here, and there is nothing else to find).
-        assert_eq!(r.resolve_token("C1"), TokenResolution::Unresolved);
-        // "Stars" -> the tier named "Star".
-        assert_eq!(r.resolve_token("Stars"), TokenResolution::Tiers(vec![4]));
-    }
-
-    #[test]
-    fn resolver_finds_flat_table_when_referenced_by_word() {
-        let tiers = resolver_fixture();
-        let r = MeetNameResolver::new(&tiers);
-        // The flat crown tier is named "T", but prose says "table".
-        assert_eq!(r.resolve_token("table"), TokenResolution::Tiers(vec![5]));
-    }
-
-    #[test]
-    fn resolver_matches_legacy_123_abc_to_modern_labels() {
-        let mut tiers = resolver_fixture();
-        // Rename tiers to the P/C-prefixed labels:
-        tiers[0].names = vec!["P1".to_string()];
-        tiers[2].names = vec!["P2".to_string()];
-        tiers[3].names = vec!["C1".to_string()];
-        tiers[4].names = vec!["C2".to_string()];
-        let r = MeetNameResolver::new(&tiers);
-
-        // Bare labels "1" and "2" resolve to P1 and P2
-        assert_eq!(r.resolve_token("1"), TokenResolution::Tiers(vec![0]));
-        assert_eq!(r.resolve_token("2"), TokenResolution::Tiers(vec![2]));
-
-        // Letters "A" and "B" resolve to C1 and C2
-        assert_eq!(r.resolve_token("A"), TokenResolution::Tiers(vec![3]));
-        assert_eq!(r.resolve_token("a"), TokenResolution::Tiers(vec![3]));
-        assert_eq!(r.resolve_token("B"), TokenResolution::Tiers(vec![4]));
-        assert_eq!(r.resolve_token("b"), TokenResolution::Tiers(vec![4]));
-    }
-
-    /// With crown tiers `C1`..`C8` and a girdle, the bare letter `"G"` is the seventh
-    /// crown tier; `"girdle"` and `"G1"` still name the girdle.
-    #[test]
-    fn a_bare_letter_reached_by_the_crown_labels_is_not_the_girdle() {
-        let mut tiers = vec![tier(90.0, &[8.0, 24.0], &["G1"])];
-        for k in 1..=8u8 {
-            tiers.push(tier(20.0 + f64::from(k), &[16.0], &[&format!("C{k}")]));
-        }
-        let r = MeetNameResolver::new(&tiers);
-        assert_eq!(r.resolve_token("G"), TokenResolution::Tiers(vec![7]));
-        assert_eq!(r.resolve_token("g"), TokenResolution::Tiers(vec![7]));
-        assert_eq!(r.resolve_token("girdle"), TokenResolution::Tiers(vec![0]));
-        // Exact name match still wins for the girdle's own name.
-        assert_eq!(r.resolve_token("G1"), TokenResolution::Tiers(vec![0]));
-        // Without a crown tier `C7`, "G" is still the girdle.
-        tiers.truncate(7);
-        let r = MeetNameResolver::new(&tiers);
-        assert_eq!(r.resolve_token("G"), TokenResolution::Tiers(vec![0]));
-    }
-
-    /// A design without a tier at 85 degrees or more has no girdle for `"girdle"`,
-    /// `"G"` and `"G1"` to name; a scale-reference table or crown tier is not one.
-    #[test]
-    fn a_design_without_a_girdle_tier_has_no_girdle_name() {
-        let mut tiers = vec![
-            tier(0.0, &[], &["T"]),
-            tier(40.0, &[8.0, 24.0], &["C1"]),
-            tier(-41.0, &[8.0, 24.0], &["P1"]),
-        ];
-        tiers[0].constraint = MeetConstraint::ScaleReference(0.5);
-        let r = MeetNameResolver::new(&tiers);
-        assert_eq!(r.resolve_token("girdle"), TokenResolution::Unresolved);
-        assert_eq!(r.resolve_token("G1"), TokenResolution::Unresolved);
-        assert_eq!(r.resolve_token("G"), TokenResolution::Unresolved);
-    }
-}
+mod precedence_tests;
+#[cfg(test)]
+mod tests;

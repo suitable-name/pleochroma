@@ -3,46 +3,15 @@
 
 use super::*;
 use crate::{
-    db::sqlite::{Database, DisplayFilters, SEARCH_RESULT_CAP as SQL_CAP, filter_text},
+    db::sqlite::{
+        Database, DisplayFilters, SEARCH_RESULT_CAP as SQL_CAP, filter_text,
+        tests::fixtures::{TempDbPath, temp_db_path},
+    },
     local::LOCAL_SOURCE_ID,
     model::performance::{
         PerformanceAggregate, PerformanceBound, PerformanceFilter, PerformanceMetric,
     },
 };
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicU32, Ordering},
-};
-
-/// A fresh temp database path, removed (with its WAL files) on drop.
-struct TempDb(PathBuf);
-
-impl TempDb {
-    fn new() -> Self {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "pleochroma_vault_search_parity_{n}_{}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        Self(path)
-    }
-
-    fn path(&self) -> &str {
-        self.0.to_str().expect("a UTF-8 temp path")
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm"] {
-            let mut name = self.0.clone().into_os_string();
-            name.push(suffix);
-            let _ = std::fs::remove_file(PathBuf::from(name));
-        }
-    }
-}
 
 /// One fixture design: the rows saved to the database and the side data around them.
 struct Row {
@@ -270,16 +239,18 @@ fn more_rows() -> Vec<Row> {
     ]
 }
 
+/// The connection is declared before the temp path, so it closes before the files are removed.
 struct Fixture {
-    _file: TempDb,
     db: Database,
     records: Vec<SearchRecord>,
     ids: Vec<i64>,
+    _file: TempDbPath,
 }
 
 fn fixture() -> Fixture {
-    let file = TempDb::new();
-    let db = Database::new(Some(file.path())).expect("create migrated db");
+    let file = temp_db_path("search_parity");
+    let db =
+        Database::new(Some(file.to_str().expect("a UTF-8 temp path"))).expect("create migrated db");
     let mut records = Vec::new();
     let mut ids = Vec::new();
     for row in rows() {
@@ -312,7 +283,7 @@ fn fixture() -> Fixture {
     }
     // The store stamps both times with "now"; give them the fixture's distinct values
     // (and NULLs) through a second connection so the date sorts have something to order.
-    let conn = rusqlite::Connection::open(file.path()).expect("second connection");
+    let conn = rusqlite::Connection::open(&*file).expect("second connection");
     for record in &records {
         conn.execute(
             "UPDATE diagram_entries SET created_at = ?1, updated_at = ?2 WHERE id = ?3",

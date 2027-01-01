@@ -1,0 +1,100 @@
+// Automatic Optimize comparison, hosted directly in the main view area while
+// `CompareModel.optimizer-inline-open` is true. Its desktop twin is
+// `apps/pleochroma-cut/ui/components/optimizer_compare_pane.slint`; the texts and hints are
+// the desktop's word for word. Close returns to the editor and keeps the candidate pending;
+// Discard Preview closes and ends the preview; Apply This Candidate runs the Optimize tab's
+// own Apply handler through `CompareModel.keep`.
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { CompareModel } from "../models/compare_model.slint";
+import { CompareView } from "../components/compare_view.slint";
+import { ActionButton } from "paths_controls.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+export component OptimizerComparePane inherits Rectangle {
+    background: Theme.bg-darkest;
+    // Mounted only while the comparison is open (`if` in `main_area.slint`), so `init` runs
+    // each time it opens. Taking the keyboard here makes Escape close it without a click.
+    init => { pane_keys.focus(); }
+    // A stacked editor can leave very little viewport height. Explicit content bounds
+    // keep the window minimum unchanged while all controls remain scrollable.
+    ScrollView {
+        width: root.width;
+        height: root.height;
+        Rectangle {
+            width: max(1px, root.width - 16px);
+            height: max(root.height, 440px);
+            pane_keys := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        CompareModel.close();
+                        return accept;
+                    }
+                    reject
+                }
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Optimize Comparison";
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        ActionButton {
+                            width: 78px;
+                            height: 28px;
+                            text: "Close";
+                            hint: "Return to the main editor renderer. The selected candidate stays pending.";
+                            clicked => { CompareModel.close(); }
+                        }
+                    }
+                    if CompareModel.reference-available: Rectangle {
+                        width: min(300px, root.width - 40px);
+                        height: reference_picker.preferred-height;
+                        reference_picker := ComboBox {
+                            width: 100%;
+                            height: 100%;
+                            model: CompareModel.reference-options;
+                            current-index <=> CompareModel.reference-index;
+                            accessible-label: "Compare Against";
+                            accessible-description: "Choose the stone the candidate is compared with: the design as it is, or as it was before the last Retarget.";
+                            selected => { CompareModel.reference-changed(self.current-index); }
+                        }
+                        // After the picker, so the pointer reaches it.
+                        Tooltip { TooltipText { text: @markdown("Choose the stone the candidate is compared with: the design as it is, or as it was before the last Retarget."); } }
+                    }
+                    CompareView {
+                        vertical-stretch: 1;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        ActionButton {
+                            width: max(100px, self.natural_width);
+                            height: 30px;
+                            text: "Discard Preview";
+                            hint: "Close the comparison and show the current design. The candidate stays available.";
+                            clicked => { CompareModel.discard(); }
+                        }
+                        ActionButton {
+                            width: max(150px, self.natural_width);
+                            height: 30px;
+                            text: "Apply This Candidate";
+                            hint: CompareModel.can-keep ? "Apply this candidate to the design as one undo step." : CompareModel.keep-problem;
+                            enabled: CompareModel.can-keep;
+                            fill: Theme.accent-cyan;
+                            hover_fill: Theme.accent-cyan-hover;
+                            ink: Theme.text-on-accent;
+                            clicked => { CompareModel.keep(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

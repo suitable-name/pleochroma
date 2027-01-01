@@ -2,34 +2,34 @@
 //! change (the Confirm Index Remap dialog and the before/after composition) and the Optimize tab.
 
 use crate::{
-    kit::{Sc, card_rect, click_last, find_inherits, press_on, rect_of},
+    frame::{Pane, ScreenRect, card_rect, find_inherits, heading, rect_of},
+    kit::{DOCK_SCROLL, Sc, click_last, inspector_crop, inspector_shot},
     nav::{CROWN_TIER, FVS, OPT_DESIGN, STUDIO},
-    support::app::pump,
+    support::{app::pump, reach},
+    window_shots::settle_comparison,
 };
 use pleochroma_cut::{
-    CompareModel, EditorModel, OptimizeModel, RetargetModel, SolidPreviewModel, TrialsModel,
-    TuneModel, VariantsModel,
+    CompareModel, EditorModel, ManipulateModel, OptimizeModel, RetargetModel, SolidPreviewModel,
+    SolverState, TrialsModel, TuneModel, VariantsModel, gui::PreviewStatus, harness_support,
 };
-use pleochroma_editor::material::gear_index_from_teeth;
+use pleochroma_cut_test_support::{
+    screen_rect::Rect,
+    screens_gate::exact_name,
+    shot_rules::{best_candidate_shown, optimize_tab_shown, trials_measured},
+};
 use slint::{ComponentHandle, Model};
-use std::time::{Duration, Instant};
-use uiprobe::screenshot::Shot;
+use std::time::Duration;
+use uiprobe::{AccessibleRole, screenshot::Shot};
 
 /// Inspector height of the Edit-view shots, in logical pixels (the app default is 340 px). It
 /// shows table rows and the top of the tier form together at the shots' window height.
 const SHOT_INSPECTOR_HEIGHT: f32 = 250.0;
 /// The gear the `SplitChecker` is changed to.
 const NEW_TEETH: i32 = 64;
-/// How far the Optimize shot scrolls the inspector down to the candidate list, in logical pixels.
-const OPTIMIZER_SCROLL: f32 = 900.0;
 /// The material the Retarget shots move the design to.
-const RETARGET_TARGET: &str = "sapphire";
+const RETARGET_TARGET: &str = "Sapphire";
 /// Space around and between the parts of the composed shot, in physical pixels.
 const GAP: u32 = 48;
-/// How long the Diagram picture must stay unchanged before the crown shot trusts it.
-const DIAGRAM_QUIET: Duration = Duration::from_millis(1500);
-/// Status words of the compare pane while it still works on a frame.
-const BUSY_WORDS: [&str; 5] = ["tracing", "solving", "rendering", "waiting", "building"];
 
 /// `cad.png`: the Design place's Tiers tab in Solid shading with a crown tier selected.
 ///
@@ -38,13 +38,22 @@ const BUSY_WORDS: [&str; 5] = ["tracing", "solving", "rendering", "waiting", "bu
 /// The design does not open, or has no crown tier.
 pub fn cad(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    sc.set_view_mode(0);
+    sc.set_view_mode(0)?;
     sc.set_inspector_tab(0);
     sc.ui()
         .global::<EditorModel>()
         .set_inspector_height(SHOT_INSPECTOR_HEIGHT);
     pump(300);
     sc.select_tier(CROWN_TIER)?;
+    sc.settle_picture()?;
+    let ui = sc.ui();
+    let manipulate = ui.global::<ManipulateModel>();
+    reach(
+        "the handles of the selected tier",
+        Duration::from_secs(30),
+        || manipulate.get_handles_visible(),
+    )
+    .map_err(|error| format!("{error}: {}", harness_support::handles_hidden_reason(&ui)))?;
     sc.snap_main()
 }
 
@@ -61,22 +70,19 @@ pub fn cad_solved_diagram(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
         .set_inspector_height(SHOT_INSPECTOR_HEIGHT);
     pump(300);
     sc.select_tier(CROWN_TIER)?;
-    sc.set_view_mode(3);
-    pump(1000);
+    sc.set_view_mode(3)?;
     sc.snap_main()
 }
 
-/// `diagram_view.png`: the Diagram view with all panels and the Tier tab (the Schedule tab is
-/// gone; the cutting order is on the Cutting Instructions page).
+/// `diagram_view.png`: the Diagram view with all panels and the Tier tab.
 ///
 /// # Errors
 ///
 /// The design does not open.
 pub fn diagram_view(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    sc.set_view_mode(3);
+    sc.set_view_mode(3)?;
     sc.set_inspector_tab(0);
-    pump(1000);
     sc.snap_main()
 }
 
@@ -87,14 +93,16 @@ pub fn diagram_view(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// The design does not open.
 pub fn diagram_view_detail(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    sc.set_view_mode(3);
+    sc.set_view_mode(3)?;
     sc.set_inspector_tab(0);
     let ui = sc.ui();
     let solid = ui.global::<SolidPreviewModel>();
-    let _ = Sc::wait(30, || solid.get_has_diagram());
+    reach("the diagram", Duration::from_secs(30), || {
+        solid.get_has_diagram()
+    })?;
     // Opening the editor can deliver more than one three-panel picture; a late one would
     // pass for the enlarged panel below, so the picture must settle first.
-    settle_diagram(&solid);
+    sc.settle_picture()?;
     let three_panels = solid.get_diagram_image();
     solid.set_diagram_enlarged_panel(0);
     // The enlarged panel is a replan of the diagram (what the pill's `changed` handler
@@ -103,29 +111,7 @@ pub fn diagram_view_detail(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     if !Sc::wait(30, || solid.get_diagram_image() != three_panels) {
         return Err("the enlarged Crown panel never arrived".to_owned());
     }
-    settle_diagram(&solid);
-    pump(1000);
     sc.snap_main()
-}
-
-/// Waits until the Diagram picture has stayed the same for [`DIAGRAM_QUIET`] (at most 30 s).
-fn settle_diagram(solid: &SolidPreviewModel<'_>) {
-    let mut last = solid.get_diagram_image();
-    let mut since = Instant::now();
-    let _ = Sc::wait(30, || {
-        let now = solid.get_diagram_image();
-        if now != last {
-            last = now;
-            since = Instant::now();
-        }
-        since.elapsed() >= DIAGRAM_QUIET
-    });
-}
-
-/// Whether a compare status line says a frame is still being made.
-pub fn busy_status(status: &str) -> bool {
-    let lower = status.to_lowercase();
-    BUSY_WORDS.iter().any(|word| lower.contains(word))
 }
 
 /// Opens the Retarget for Material dialog on the Sapphire proposal in Shift mode.
@@ -142,10 +128,7 @@ fn open_retarget(sc: &Sc<'_, '_>) -> Result<(), String> {
         .iter()
         .map(String::from)
         .collect();
-    let index = options
-        .iter()
-        .position(|name| name.to_lowercase().contains(RETARGET_TARGET))
-        .ok_or_else(|| format!("the dialog offers no {RETARGET_TARGET} among {options:?}"))?;
+    let index = exact_name("material", &options, RETARGET_TARGET)?;
     retarget.set_mode_index(0);
     retarget.set_target_material_index(i32::try_from(index).unwrap_or(0));
     // What the combo's `selected` handler does for a user: a picked material drops the
@@ -158,15 +141,15 @@ fn open_retarget(sc: &Sc<'_, '_>) -> Result<(), String> {
     // opens only when a proposal remains, so a verdict without a pane ends the wait here and
     // its text is reported.
     let opened = Sc::wait(60, || {
-        compare.get_embedded_open()
+        compare.get_is_open()
             || (!retarget.get_is_busy() && matches!(retarget.get_validity_state(), 3 | 4))
     });
     if !opened {
         return Err("the comparison pane of the Retarget dialog did not open".to_owned());
     }
-    if !compare.get_embedded_open() {
+    if !compare.get_is_open() {
         pump(300);
-        if !compare.get_embedded_open() {
+        if !compare.get_is_open() {
             return Err(format!(
                 "the Retarget check refused the design and no comparison pane opened: {}",
                 retarget.get_validity_text()
@@ -177,29 +160,20 @@ fn open_retarget(sc: &Sc<'_, '_>) -> Result<(), String> {
     Ok(())
 }
 
-/// Waits until the embedded pane shows a finished frame; a timeout is a note.
-fn settle_pane(sc: &mut Sc<'_, '_>) {
+/// Waits until the Retarget check has ended and the embedded pane has drawn and measured.
+fn settle_pane(sc: &Sc<'_, '_>) -> Result<(), String> {
     let ui = sc.ui();
-    let compare = ui.global::<CompareModel>();
     let retarget = ui.global::<RetargetModel>();
-    let seconds = sc.cfg.render_timeout.as_secs();
-    let settled = Sc::wait(seconds, || {
-        compare.get_embedded_open()
-            && compare.get_after_image().size().width > 0
-            && !retarget.get_is_busy()
-            && retarget.get_validity_state() != 1
-            && !busy_status(compare.get_status().as_str())
-    });
-    if !settled {
-        sc.note(format!(
-            "the Retarget comparison did not finish within {seconds} s; photographed anyway"
-        ));
-    }
-    pump(800);
+    reach(
+        "the Retarget check",
+        Duration::from_secs(180),
+        || !retarget.get_is_busy() && retarget.get_validity_state() != 1,
+    )?;
+    settle_comparison(sc)
 }
 
 /// One Retarget dialog shot with the layout pill and the renderer pill pressed.
-fn retarget_shot(sc: &mut Sc<'_, '_>, layout: &str, renderer: &str) -> Result<Shot, String> {
+fn retarget_shot(sc: &Sc<'_, '_>, layout: &str, renderer: &str) -> Result<Shot, String> {
     open_retarget(sc)?;
     for label in [layout, renderer] {
         if !click_last(&sc.view(), label) {
@@ -207,18 +181,18 @@ fn retarget_shot(sc: &mut Sc<'_, '_>, layout: &str, renderer: &str) -> Result<Sh
         }
         pump(400);
     }
-    settle_pane(sc);
-    let shot = sc.snap_main()?;
+    settle_pane(sc)?;
+    let shot = sc.snap_aside()?;
     Ok(card_rect(&sc.view(), "RetargetDialog")?.crop(&shot))
 }
 
-/// `retarget_dialog.png`: Side by Side, Path Traced.
+/// `retarget_dialog.png`: Side by Side, Path-Traced.
 ///
 /// # Errors
 ///
 /// The design does not open or the dialog is not as expected.
 pub fn retarget_dialog(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    retarget_shot(sc, "Side by Side", "Path Traced")
+    retarget_shot(sc, "Side by Side", "Path-Traced")
 }
 
 /// `retarget_dialog_1.png`: Overlay, Solid.
@@ -234,10 +208,7 @@ pub fn retarget_dialog_1(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 fn request_gear_change(sc: &Sc<'_, '_>) -> Result<(), String> {
     let ui = sc.ui();
     let editor = ui.global::<EditorModel>();
-    editor.invoke_gear_apply(
-        gear_index_from_teeth(NEW_TEETH),
-        NEW_TEETH.to_string().into(),
-    );
+    let _ = editor.invoke_gear_apply(NEW_TEETH.to_string().into());
     if !Sc::wait(30, || editor.get_gear_remap_open()) {
         return Err("the gear change did not open the Confirm Index Remap dialog".to_owned());
     }
@@ -253,7 +224,7 @@ fn request_gear_change(sc: &Sc<'_, '_>) -> Result<(), String> {
 pub fn retarget_gear_2(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(STUDIO)?;
     request_gear_change(sc)?;
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(card_rect(&sc.view(), "GearRemapDialog")?.crop(&shot))
 }
 
@@ -294,7 +265,7 @@ fn compose(before: &(Shot, Shot), after: &(Shot, Shot)) -> Shot {
 /// The design does not open, the change is not applied or the parts are not on screen.
 pub fn retarget_merge(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(STUDIO)?;
-    sc.set_view_mode(0);
+    sc.set_view_mode(0)?;
     let before = merge_part(sc)?;
     request_gear_change(sc)?;
     let ui = sc.ui();
@@ -304,13 +275,8 @@ pub fn retarget_merge(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
         return Err("the Confirm Index Remap dialog did not close".to_owned());
     }
     pump(500);
-    let solved = Sc::wait(180, || {
-        !editor.get_solve_running() && editor.get_solve_state().as_str() == "solved"
-    });
-    if !solved {
-        return Err("the design did not solve after the gear change".to_owned());
-    }
-    sc.set_view_mode(0);
+    sc.solved("the gear change")?;
+    sc.set_view_mode(0)?;
     let after = merge_part(sc)?;
     Ok(compose(&before, &after))
 }
@@ -323,45 +289,39 @@ fn open_optimize_tab(sc: &Sc<'_, '_>, design: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `optimizer_1.png`: the Optimize tab with the Objective list open.
+/// `optimizer_1.png`: the Optimize tab as it opens: the tiles under AIM FOR and the Optimize
+/// button.
 ///
 /// # Errors
 ///
-/// The design does not open or the list does not open.
+/// The design does not open, or the picture would not show the tab as it opens.
 pub fn optimizer_1(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    open_optimize_tab(sc, FVS)?;
-    let combo = sc
-        .view()
-        .try_find("Optimize Objective")
-        .ok_or_else(|| "the Optimize tab shows no Objective list".to_owned())?;
-    press_on(sc.ctx.app.ui().window(), &combo);
-    pump(600);
     let ui = sc.ui();
     let model = ui.global::<OptimizeModel>();
-    let labels: Vec<String> = model
-        .get_preset_labels()
-        .iter()
-        .chain(model.get_simple_preset_labels().iter())
-        .map(String::from)
-        .collect();
+    let before = model.get_preset_index();
+    open_optimize_tab(sc, FVS)?;
+    sc.expand_inspector();
     let view = sc.view();
-    let inspector = rect_of(&view, "EditorInspector")?;
-    let mut area = inspector;
-    let mut items = 0_u32;
-    for label in &labels {
-        for item in view.by_label(label) {
-            let rect = crate::kit::Rect::of(&item);
-            if rect.w > 0.0 && rect.h > 0.0 {
-                area = area.union(rect);
-                items += 1;
-            }
-        }
-    }
-    if items == 0 {
-        return Err("the Objective list did not show its entries".to_owned());
-    }
-    let shot = sc.snap_main()?;
-    Ok(area.grow(6.0).crop(&shot))
+    let tiles = view
+        .try_find("Optimize Objective")
+        .map(|element| Rect::of(&element));
+    let button = find_inherits(&view, "EditorInspector")
+        .and_then(|inspector| {
+            inspector
+                .query_descendants()
+                .find_all()
+                .into_iter()
+                .find(|element| {
+                    element.accessible_role() == Some(AccessibleRole::Button)
+                        && element
+                            .accessible_label()
+                            .is_some_and(|label| label == "Optimize")
+                })
+        })
+        .map(|element| Rect::of(&element));
+    let dock = Pane::by_id(&ui, "MainWindow", DOCK_SCROLL)?.rect();
+    optimize_tab_shown([before, model.get_preset_index()], tiles, button, dock)?;
+    inspector_shot(sc)
 }
 
 /// Whether an Optimize status line reports a failed run.
@@ -433,19 +393,25 @@ pub fn optimizer_2(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     run_optimize(sc)?;
     pick_best_candidate(sc);
     sc.expand_inspector();
-    // The candidate list is below the run settings: scroll the inspector down to it.
-    if let Some(inspector) = find_inherits(&sc.view(), "EditorInspector") {
-        let area = inspector
-            .query_descendants()
-            .match_inherits("ScrollView")
-            .find_first();
-        area.as_ref()
-            .unwrap_or(&inspector)
-            .scroll(0.0, -OPTIMIZER_SCROLL);
-        pump(500);
-    }
-    let shot = sc.snap_main()?;
-    Ok(rect_of(&sc.view(), "EditorInspector")?.crop(&shot))
+    // The candidate list is below the run settings: bring its heading to the top of the dock.
+    let ui = sc.ui();
+    let dock = Pane::by_id(&ui, "MainWindow", DOCK_SCROLL)?;
+    dock.bring_to_top("the RESULTS heading", heading("RESULTS"))?;
+    let shot = sc.snap_aside()?;
+    let row = sc
+        .view()
+        .elements()
+        .into_iter()
+        .find(|element| {
+            element
+                .accessible_label()
+                .is_some_and(|label| label.starts_with("Candidate 1, score"))
+        })
+        .map(|element| Rect::of(&element));
+    let crop = inspector_crop(sc)?;
+    let selected = ui.global::<OptimizeModel>().get_selected_candidate();
+    best_candidate_shown(selected, row, crop)?;
+    Ok(crop.crop(&shot))
 }
 
 /// `optimizer_tune.png`: the Optimize tab's Tune view with the pavilion main picked: the tiers in
@@ -463,13 +429,15 @@ pub fn optimizer_tune(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     model.invoke_mode_changed();
     pump(800);
     // The mini sweep draws in the background (the Simple interface has none): wait for its chart.
-    if model.get_advanced() {
-        let _ = Sc::wait(120, || model.get_sweep_state() >= 2);
+    if model.get_chosen() {
+        sc.until_done("the mini sweep", || {
+            let state = model.get_sweep_state();
+            (state >= 2, format!("sweep state {state}"))
+        })?;
     }
     pump(500);
     sc.expand_inspector();
-    let shot = sc.snap_main()?;
-    Ok(rect_of(&sc.view(), "EditorInspector")?.crop(&shot))
+    inspector_shot(sc)
 }
 
 /// `history_trials.png`: the History tab's Trials view with two kept trials, a small angle change
@@ -483,48 +451,95 @@ pub fn history_trials(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.set_inspector_tab(4);
     let ui = sc.ui();
     ui.global::<VariantsModel>().set_view(2);
-    pump(300);
     let trials = ui.global::<TrialsModel>();
     let editor = ui.global::<EditorModel>();
-    for wanted in 1..=2_usize {
-        trials.invoke_keep_trial();
-        if !Sc::wait(20, || trials.get_rows().row_count() >= wanted) {
-            return Err(format!("trial {wanted} was not kept"));
-        }
-        pump(400);
-        if wanted == 1 {
-            // A change between the two, so the trials differ.
-            let position = editor
-                .get_tiers()
-                .iter()
-                .position(|tier| tier.name.starts_with('P'))
-                .and_then(|position| i32::try_from(position).ok())
-                .ok_or_else(|| "the design has no pavilion tier".to_owned())?;
-            editor.invoke_nudge_angle(position, 0.5);
-            pump(1200);
-            let solved = Sc::wait(180, || {
-                !editor.get_solve_running() && editor.get_solve_state().as_str() == "solved"
-            });
-            if !solved {
-                sc.note("the design did not finish solving after the change; photographed anyway");
-            }
-            sc.set_inspector_tab(4);
-        }
+
+    trials.invoke_keep_trial();
+    sc.until_done("the measured figures of the first trial", || {
+        let (_, measured, mark) = trial_progress(&trials, 1);
+        (measured, mark)
+    })?;
+    let first = trials
+        .get_rows()
+        .row_data(0)
+        .ok_or("the first trial disappeared")?
+        .number;
+
+    change_trial_angle(sc, &editor)?;
+    sc.set_inspector_tab(4);
+    trials.invoke_keep_trial();
+    sc.until_done("the measured figures of both trials", || {
+        let (_, measured, mark) = trial_progress(&trials, 2);
+        (measured, mark)
+    })?;
+    let (kept, _, _) = trial_progress(&trials, 2);
+    if !matches!(kept.as_slice(), [left, right] if *left > 0 && left < right && kept.contains(&first)) {
+        return Err(format!("expected two distinct kept trials including {first}, got {kept:?}"));
     }
-    if let Some(first) = trials.get_rows().row_data(0) {
-        trials.invoke_select(first.number);
-    }
-    pump(1000);
+
+    trials.invoke_select(first);
     sc.expand_inspector();
-    let shot = sc.snap_main()?;
-    Ok(rect_of(&sc.view(), "EditorInspector")?.crop(&shot))
+    let owner = format!("Trial {first}");
+    sc.until_done("the selected trial preview and both measured rows", || {
+        let (numbers, measured, mark) = trial_progress(&trials, 2);
+        let selected = trials.get_selected();
+        let preview = harness_support::harness_stone_status(&ui);
+        let shown = preview.as_ref().is_some_and(|(who, status)| {
+            who == &owner && *status == PreviewStatus::Shown
+        });
+        (
+            numbers == kept && measured && selected == first && shown,
+            format!("{mark}; trials {numbers:?}; selected {selected}; preview {preview:?}"),
+        )
+    })?;
+    inspector_shot(sc)
 }
 
-/// `retarget_dialog_ray.png`: Side by Side, Ray Traced.
+fn trial_progress(trials: &TrialsModel<'_>, expected: usize) -> (Vec<i32>, bool, String) {
+    let (mut numbers, rows): (Vec<_>, Vec<_>) = trials
+        .get_rows()
+        .iter()
+        .map(|row| {
+            let cells = row.cells.iter().take(3).map(|cell| cell.text.to_string()).collect();
+            (row.number, (row.has_metrics, cells))
+        })
+        .unzip();
+    numbers.sort_unstable();
+    let (ready, mark) = trials_measured(expected, &rows);
+    (numbers, ready, mark)
+}
+
+fn change_trial_angle(sc: &Sc<'_, '_>, editor: &EditorModel<'_>) -> Result<(), String> {
+    let position = editor
+        .get_tiers()
+        .iter()
+        .position(|tier| tier.name.starts_with('P'))
+        .ok_or("the design has no pavilion tier")?;
+    let angle = || harness_support::editor_tiers()
+        .and_then(|(_, tiers)| tiers.get(position).map(|tier| tier.angle_deg));
+    let before = angle().ok_or("the live pavilion angle is missing")?;
+    let (epoch, generation) = harness_support::design_revision().ok_or("the design has no revision")?;
+    sc.nudge_tier(i32::try_from(position).map_err(|why| why.to_string())?, 0.5);
+    sc.until_done("the edited design's solve before the second trial", || {
+        let revision = harness_support::design_revision();
+        let changed = revision.is_some_and(|(open, current)| open == epoch && current > generation);
+        let current = angle();
+        let adjusted = current.is_some_and(|value| (value.abs() - before.abs() - 0.5).abs() < 1e-6);
+        let solved = !editor.get_solve_running()
+            && editor.get_solve_state() == SolverState::Solved
+            && harness_support::solved_masts_match_design();
+        (
+            changed && adjusted && solved,
+            format!("revision {revision:?}; angle {current:?}; solved {solved}"),
+        )
+    })
+}
+
+/// `retarget_dialog_ray.png`: Side by Side, Ray-Traced.
 ///
 /// # Errors
 ///
 /// As [`retarget_dialog`].
 pub fn retarget_dialog_ray(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    retarget_shot(sc, "Side by Side", "Ray Traced")
+    retarget_shot(sc, "Side by Side", "Ray-Traced")
 }

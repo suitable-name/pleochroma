@@ -34,7 +34,7 @@ mod planner;
 #[cfg(test)]
 mod tests;
 
-pub use accumulator::{Accumulator, ChunkOutcome, ChunkRejection};
+pub use accumulator::{Accumulator, ChunkOutcome, ChunkRejection, LOST_LIGHT_WARNING};
 pub use planner::{
     ChunkAssignment, ChunkPlanner, DEFAULT_LIVE_SPP, EXPORT_MAX_SPP, EXPORT_MIN_SPP, LIVE_MAX_SPP,
     LIVE_MIN_SPP, LOOKAHEAD_PASSES, MAX_CHUNK_SPP, TARGET_CHUNK_MS, clamp_export_spp,
@@ -42,9 +42,75 @@ pub use planner::{
 };
 
 use glam::Vec3;
-use pleochroma::{renderer::cpu_frame::trace_pixels_interleaved_surface, simd::PlanesSoA32};
+use pleochroma::{
+    optics::raytracer::FrameSolveReport,
+    renderer::{
+        cpu_frame::trace_pixels_interleaved_surface_reported,
+        frame_scene::{PixelPartition, SampleRange, SceneError, StoneExtras},
+        whitted::WhittedDecline,
+    },
+    simd::PlanesSoA32,
+};
 
 use crate::scene::OwnedScene;
+
+/// Why a chunk was not traced: the engine refused the scene.
+///
+/// A refused scene is never an empty chunk: the caller shows the reason through its own error
+/// path (the Worker's `FromWorker::SceneError`, the mobile pool's failed phase).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkDecline {
+    /// The CPU path refused the frame.
+    Frame(SceneError),
+    /// The Ray-Traced engine cannot prepare the scene (also the case when `set_engine` was
+    /// skipped).
+    Ray(WhittedDecline),
+}
+
+impl ChunkDecline {
+    /// The reason as text.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Frame(error) => error.message(),
+            Self::Ray(decline) => decline.message(),
+        }
+    }
+}
+
+impl std::fmt::Display for ChunkDecline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ChunkDecline {}
+
+/// How an abortable chunk ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChunkTrace {
+    /// Every sum, in the chunk's pixel order.
+    Traced(Vec<Vec3>),
+    /// Every sum, with the pixels that lost light to failed field solves: their sums hold the
+    /// valid contributions only.
+    Incomplete(Vec<Vec3>, FrameSolveReport),
+    /// `aborted` said so before the chunk finished; nothing is wanted.
+    Aborted,
+    /// The scene was refused: no sums exist, and this is not an abort.
+    Declined(ChunkDecline),
+}
+
+impl ChunkTrace {
+    /// The sums of a traced chunk; `None` for an abort or a decline. For callers (tests, probes)
+    /// that have already asserted the other two cannot happen; production callers match.
+    #[must_use]
+    pub fn traced(self) -> Option<Vec<Vec3>> {
+        match self {
+            Self::Traced(sums) | Self::Incomplete(sums, _) => Some(sums),
+            Self::Aborted | Self::Declined(_) => None,
+        }
+    }
+}
 
 /// Traces one chunk: sample indices `[sample_offset, sample_offset + spp)` for pixels
 /// `first_pixel, first_pixel + stride, ...` of `scene`.
@@ -56,7 +122,13 @@ use crate::scene::OwnedScene;
 /// fluorescence and no effects record it is `trace_pixels_interleaved` bit for bit.
 /// `plane_soa` is normally [`OwnedScene::plane_soa`]; it is a parameter so a caller can
 /// reuse its own arena.
-#[must_use]
+///
+/// # Errors
+///
+/// [`ChunkDecline::Ray`] when the Ray-Traced engine cannot prepare the scene,
+/// [`ChunkDecline::Frame`] with the library's typed `SceneError` when the CPU path refuses the
+/// frame, or `SceneError::FieldSolve` when a sample lost light to a failed field solve. A caller
+/// that shows the picture takes [`handle_trace_chunk_reported`]. Never an empty chunk.
 pub fn handle_trace_chunk(
     scene: &OwnedScene,
     plane_soa: &PlanesSoA32,
@@ -64,40 +136,64 @@ pub fn handle_trace_chunk(
     stride: u32,
     sample_offset: u32,
     spp: u32,
-) -> Vec<Vec3> {
-    if scene.engine().is_ray() {
-        // `OwnedScene::set_engine` refuses a scene that cannot prepare, so a failure here
-        // means a caller skipped it; an empty chunk is the release-build failure mode.
-        let prep = scene.whitted_prep();
-        debug_assert!(
-            prep.is_ok(),
-            "Ray-Traced trace on a scene whose set_engine was skipped or refused"
-        );
-        return prep.map_or_else(
-            |_| Vec::new(),
-            |prep| {
-                pleochroma::renderer::whitted::whitted_pixels_interleaved_geom(
-                    &scene.frame_scene(),
-                    scene.tools(),
-                    plane_soa,
-                    prep,
-                    first_pixel,
-                    stride,
-                    sample_offset,
-                    spp,
-                )
-            },
-        );
-    }
-    trace_pixels_interleaved_surface(
-        &scene.frame_scene(),
-        (scene.tools(), scene.fluorescence(), scene.surface_scene()),
+) -> Result<Vec<Vec3>, ChunkDecline> {
+    let (sums, report) = handle_trace_chunk_reported(
+        scene,
         plane_soa,
-        first_pixel,
-        stride,
-        sample_offset,
-        spp,
+        PixelPartition {
+            first_pixel,
+            stride,
+        },
+        SampleRange::new(sample_offset, spp),
+    )?;
+    if report.is_clean() {
+        Ok(sums)
+    } else {
+        Err(ChunkDecline::Frame(SceneError::FieldSolve {
+            pixels: report.pixel_count(),
+            solves: report.solve_count(),
+        }))
+    }
+}
+
+/// [`handle_trace_chunk`] that keeps the valid sums of a chunk in which a field solve failed and
+/// says which pixels of the frame lost light.
+///
+/// # Errors
+///
+/// [`ChunkDecline`] when the engine or the CPU path refuses the frame.
+pub fn handle_trace_chunk_reported(
+    scene: &OwnedScene,
+    plane_soa: &PlanesSoA32,
+    partition: PixelPartition,
+    samples: SampleRange,
+) -> Result<(Vec<Vec3>, FrameSolveReport), ChunkDecline> {
+    if scene.engine().is_ray() {
+        let prep = scene.whitted_prep().map_err(ChunkDecline::Ray)?;
+        let sums = pleochroma::renderer::whitted::whitted_pixels_interleaved_geom(
+            &scene.ray_frame_scene(),
+            scene.tools(),
+            plane_soa,
+            prep,
+            partition.first_pixel,
+            partition.stride,
+            samples,
+        );
+        return Ok((sums, FrameSolveReport::default()));
+    }
+    let traced = trace_pixels_interleaved_surface_reported(
+        &scene.frame_scene(),
+        StoneExtras {
+            tools: scene.tools(),
+            fluorescence: scene.fluorescence(),
+            surface: scene.surface_scene(),
+        },
+        plane_soa,
+        partition,
+        samples,
     )
+    .map_err(ChunkDecline::Frame)?;
+    Ok((traced.sums, traced.solve_report))
 }
 
 /// Which pixels and samples one chunk traces: `ToWorker::TraceChunk` without the scene id.
@@ -136,15 +232,16 @@ pub fn slice_count(pixels: u32, spp: u32) -> u32 {
 }
 
 /// [`handle_trace_chunk`] for `range`, stopping early: `aborted` is asked before every row
-/// group, and the first `true` ends the chunk with `None`.
+/// group, and the first `true` ends the chunk with [`ChunkTrace::Aborted`].
 ///
-/// Returns exactly what [`handle_trace_chunk`] returns when `aborted` never says so.
+/// Returns exactly what [`handle_trace_chunk_reported`] returns when `aborted` never says so; a refused
+/// scene is [`ChunkTrace::Declined`], never an empty chunk and never an abort.
 #[must_use]
 pub fn trace_chunk_abortable(
     scene: &OwnedScene,
     range: ChunkRange,
     aborted: &dyn Fn() -> bool,
-) -> Option<Vec<Vec3>> {
+) -> ChunkTrace {
     let frame_pixels = scene.width().saturating_mul(scene.height());
     let pixels = partition_len(frame_pixels, range.first_pixel, range.stride);
     trace_chunk_in_slices(scene, range, slice_count(pixels, range.spp), aborted)
@@ -161,40 +258,66 @@ pub fn trace_chunk_in_slices(
     range: ChunkRange,
     slices: u32,
     aborted: &dyn Fn() -> bool,
-) -> Option<Vec<Vec3>> {
+) -> ChunkTrace {
     let slices = slices.max(1);
     let plane_soa = scene.plane_soa();
     let trace = |first_pixel: u32, stride: u32| {
-        handle_trace_chunk(
+        handle_trace_chunk_reported(
             scene,
             plane_soa,
-            first_pixel,
-            stride,
-            range.sample_offset,
-            range.spp,
+            PixelPartition {
+                first_pixel,
+                stride,
+            },
+            SampleRange::new(range.sample_offset, range.spp),
         )
     };
     if slices == 1 {
-        return (!aborted()).then(|| trace(range.first_pixel, range.stride));
+        if aborted() {
+            return ChunkTrace::Aborted;
+        }
+        return match trace(range.first_pixel, range.stride) {
+            Ok((sums, report)) => finished_chunk(sums, report),
+            Err(decline) => ChunkTrace::Declined(decline),
+        };
     }
     let frame_pixels = scene.width().saturating_mul(scene.height());
     let pixels = partition_len(frame_pixels, range.first_pixel, range.stride) as usize;
     let mut out = vec![Vec3::ZERO; pixels];
     let fine_stride = range.stride.saturating_mul(slices);
+    let mut lost = FrameSolveReport::default();
     for group in 0..slices {
         if aborted() {
-            return None;
+            return ChunkTrace::Aborted;
         }
         let first = range
             .first_pixel
             .saturating_add(group.saturating_mul(range.stride));
-        for (n, sum) in trace(first, fine_stride).into_iter().enumerate() {
+        let sums = match trace(first, fine_stride) {
+            Ok((sums, report)) => {
+                lost.merge(report);
+                sums
+            }
+            Err(decline) => return ChunkTrace::Declined(decline),
+        };
+        for (n, sum) in sums.into_iter().enumerate() {
             if let Some(slot) = out.get_mut(group as usize + n * slices as usize) {
                 *slot = sum;
             }
         }
     }
-    Some(out)
+    finished_chunk(out, lost)
+}
+
+/// The outcome of a chunk traced to the end: incomplete when it lost light, on the CPU as on
+/// the GPU.
+#[must_use]
+pub fn finished_chunk(sums: Vec<Vec3>, lost: FrameSolveReport) -> ChunkTrace {
+    if lost.is_clean() {
+        ChunkTrace::Traced(sums)
+    } else {
+        ChunkTrace::Incomplete(sums, lost)
+    }
 }
 
 /// How many pixels partition `first_pixel` of a `pixel_count`-pixel frame split

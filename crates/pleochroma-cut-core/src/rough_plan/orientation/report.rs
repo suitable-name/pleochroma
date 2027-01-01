@@ -20,8 +20,8 @@ use pleochroma::optics::materials::GemMaterial;
 use super::{ResolvedRule, StoneChoice};
 use crate::{
     crystal_axis::{
-        CrystalOrientation, OrientationRule, OrientationRuleKind, PrincipalDirection,
-        principal_angle_to_table_deg,
+        ColorPresetMemo, CrystalOrientation, OrientationRule, OrientationRuleKind,
+        PrincipalDirection, preset_with_id, principal_angle_to_table_deg,
     },
     rough_plan::{
         fit::StonePose,
@@ -103,7 +103,8 @@ pub struct OrientationRow {
 ///
 /// `rough` is the rough's orientation, `pose` the stone's ACTUAL pose (see
 /// [`StoneChoice::pose_for`]), `rule` the rule of its design (if any), `choice` the cutter's
-/// choice for it. `None` when the pose or the placement is not usable.
+/// choice for it. A color-named rule takes its presets from `memo`, the one of whoever shows
+/// the rows. `None` when the pose or the placement is not usable.
 #[must_use]
 pub fn stone_orientation_row(
     rough: &CrystalOrientation,
@@ -112,8 +113,14 @@ pub fn stone_orientation_row(
     material: &GemMaterial,
     rule: Option<&OrientationRule>,
     choice: Option<&StoneChoice>,
+    memo: &ColorPresetMemo,
 ) -> Option<OrientationRow> {
     let orientation = stone_orientation_in_stone_frame(rough, pose, placement)?;
+    let presets = match rule.map(|rule| rule.kind) {
+        Some(OrientationRuleKind::FaceUp(_)) => Some(memo.presets(material)),
+        _ => None,
+    };
+    let presets = presets.as_deref().unwrap_or_default();
     let status = match (choice, rule) {
         (Some(choice), _) if choice.is_overridden() => RuleStatus::Overridden {
             reason: choice.reason.clone(),
@@ -122,13 +129,13 @@ pub fn stone_orientation_row(
         // The search's own rule decides: it folds the tilt into 0..=90 and clamps the tolerance,
         // so the row agrees with what the planner aimed at. A rule the search does not resolve
         // (no weight, no such color preset) falls back to the rule's own test.
-        (_, Some(rule)) => ResolvedRule::from_rule(rule, *rough, material).map_or_else(
-            || match rule.is_followed(material, &orientation) {
+        (_, Some(rule)) => ResolvedRule::from_rule_with_presets(rule, *rough, presets).map_or_else(
+            || match rule.deviation_deg_with_presets(&orientation, presets) {
                 None => RuleStatus::NoRule,
-                Some(true) => RuleStatus::Followed,
-                Some(false) => RuleStatus::Off {
-                    degrees: rule.deviation_deg(material, &orientation).unwrap_or(0.0),
-                },
+                Some(degrees) if degrees <= rule.tolerance_deg + RESOLVED_SLACK_DEG => {
+                    RuleStatus::Followed
+                }
+                Some(degrees) => RuleStatus::Off { degrees },
             },
             |resolved| {
                 let deviation = resolved.deviation_for_orientation(&orientation);
@@ -142,10 +149,8 @@ pub fn stone_orientation_row(
     };
     let color_direction_deg = material.biaxial_delta_beta_alpha.is_some().then(|| {
         let direction = match rule.map(|rule| rule.kind) {
-            Some(OrientationRuleKind::FaceUp(id)) => {
-                crate::crystal_axis::color_preset(material, id)
-                    .map_or(PrincipalDirection::Alpha, |preset| preset.through_table)
-            }
+            Some(OrientationRuleKind::FaceUp(id)) => preset_with_id(presets, id)
+                .map_or(PrincipalDirection::Alpha, |preset| preset.through_table),
             _ => PrincipalDirection::Alpha,
         };
         principal_angle_to_table_deg(&orientation, direction)

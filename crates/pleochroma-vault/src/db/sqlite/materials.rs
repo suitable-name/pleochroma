@@ -56,30 +56,16 @@ const INSERT_MATERIAL_SQL: &str = "
     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
               ?19, ?20, ?21)";
 
-/// A stored custom-material value (SQLite REAL, `f64`) as the `f32` the material model holds.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the material model is f32; stored refractive indices and absorptions are small values in the normal float range"
-)]
-const fn to_f32(value: f64) -> f32 {
-    value as f32
-}
-
-/// Reads the columns of [`MATERIAL_COLUMNS`] from `row`.
+/// Reads the columns of [`MATERIAL_COLUMNS`] from `row`. The stored REAL values are read as
+/// the `f32` the material model holds (SQLite's own narrowing of the stored `f64`).
 fn material_of_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustomMaterialRow> {
-    let optional_f32 = |index: usize| -> rusqlite::Result<Option<f32>> {
-        Ok(row.get::<_, Option<f64>>(index)?.map(to_f32))
-    };
+    let optional_f32 = |index: usize| -> rusqlite::Result<Option<f32>> { row.get(index) };
     Ok(CustomMaterialRow {
         name: row.get(0)?,
-        refractive_index: to_f32(row.get(1)?),
-        dispersion: to_f32(row.get(2)?),
-        birefringence: to_f32(row.get(3)?),
-        absorption_rgb: [
-            to_f32(row.get(4)?),
-            to_f32(row.get(5)?),
-            to_f32(row.get(6)?),
-        ],
+        refractive_index: row.get(1)?,
+        dispersion: row.get(2)?,
+        birefringence: row.get(3)?,
+        absorption_rgb: [row.get(4)?, row.get(5)?, row.get(6)?],
         crystal_system: row.get(7)?,
         optical_character: row.get(8)?,
         biaxial_delta_beta_alpha: optional_f32(9)?,
@@ -95,6 +81,29 @@ fn material_of_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustomMaterialRo
         structure_json: row.get(19)?,
         gem_data_json: row.get(20)?,
     })
+}
+
+/// The custom materials that decode, and the names of the rows that do not.
+#[derive(Debug)]
+pub struct CustomMaterialsRead {
+    /// The rows that decode, ordered by name.
+    pub rows: Vec<CustomMaterialRow>,
+    /// One entry per row that does not decode: its name, or `None` when that cannot be read
+    /// either.
+    pub damaged: Vec<Option<String>>,
+}
+
+/// One stored row of a materials read: its name, when readable, and the decoded values.
+pub(super) type DecodedRow = (Option<String>, rusqlite::Result<CustomMaterialRow>);
+
+/// What [`Database::materials_revision`] answers: equal values mean no custom material changed
+/// in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialsRevision {
+    /// The writes of custom materials this handle made.
+    local: u64,
+    /// SQLite's data version: moved by commits of the file's other connections.
+    external: i64,
 }
 
 /// Bundled parameters for [`Database::save_custom_material`].
@@ -134,7 +143,7 @@ pub struct CustomMaterialParams<'a> {
     /// comment. `None` clears the column (the plain refractive-index path).
     pub dispersion_model_json: Option<&'a str>,
     /// See `crate::model::material::CustomMaterialRow::absorption_bands_json`'s doc
-    /// comment. `None` clears the column (the legacy triple colours the material).
+    /// comment. `None` clears the column (the legacy triple colors the material).
     pub absorption_bands_json: Option<&'a str>,
     /// See `crate::model::material::CustomMaterialRow::c_axis_tilt_deg`'s doc comment.
     /// `None` clears the column (the material's built-in axis).
@@ -153,6 +162,32 @@ pub struct CustomMaterialParams<'a> {
     /// See `crate::model::material::CustomMaterialRow::gem_data_json`'s doc comment. `None`
     /// clears the column (gem data not recorded).
     pub gem_data_json: Option<&'a str>,
+}
+
+impl<'a> From<&'a CustomMaterialRow> for CustomMaterialParams<'a> {
+    fn from(row: &'a CustomMaterialRow) -> Self {
+        Self {
+            name: &row.name,
+            refractive_index: row.refractive_index,
+            dispersion: row.dispersion,
+            birefringence: row.birefringence,
+            absorption_rgb: row.absorption_rgb,
+            crystal_system: row.crystal_system.as_deref(),
+            optical_character: row.optical_character.as_deref(),
+            biaxial_delta_beta_alpha: row.biaxial_delta_beta_alpha,
+            per_axis_dispersion_json: row.per_axis_dispersion_json.as_deref(),
+            specific_gravity: row.specific_gravity,
+            color_recipe_json: row.color_recipe_json.as_deref(),
+            dispersion_model_json: row.dispersion_model_json.as_deref(),
+            absorption_bands_json: row.absorption_bands_json.as_deref(),
+            c_axis_tilt_deg: row.c_axis_tilt_deg,
+            c_axis_azimuth_deg: row.c_axis_azimuth_deg,
+            c_axis_second_azimuth_deg: row.c_axis_second_azimuth_deg,
+            inclusion_families_json: row.inclusion_families_json.as_deref(),
+            structure_json: row.structure_json.as_deref(),
+            gem_data_json: row.gem_data_json.as_deref(),
+        }
+    }
 }
 
 impl Database {
@@ -219,21 +254,22 @@ impl Database {
     /// the whole one. A row whose values cannot be decoded is skipped and logged at warn, so
     /// one damaged row does not hide the other materials.
     pub fn get_custom_materials(&self) -> Result<Vec<CustomMaterialRow>> {
+        Ok(self.read_custom_materials()?.rows)
+    }
+
+    /// [`Self::get_custom_materials`] together with the names of the rows it leaves out.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::get_custom_materials`].
+    pub fn read_custom_materials(&self) -> Result<CustomMaterialsRead> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {MATERIAL_COLUMNS} FROM custom_gem_materials ORDER BY name ASC"
         ))?;
-        let rows = stmt.query_map([], material_of_row)?;
-        let mut materials = Vec::new();
-        for row in rows {
-            match row {
-                Ok(material) => materials.push(material),
-                Err(err) if is_unreadable_row(&err) => {
-                    warn!("a custom material row could not be decoded and is skipped: {err}");
-                }
-                Err(err) => return Err(err).context("Failed to read the custom materials"),
-            }
-        }
-        Ok(materials)
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0).ok(), material_of_row(row)))
+        })?;
+        collect_material_rows(rows)
     }
 
     /// The custom material called `name` (found with letter case ignored, see the module
@@ -270,8 +306,10 @@ impl Database {
     /// material: its row is rewritten and takes the spelling given here (see the module docs).
     /// Only a name no row has adds a row.
     ///
-    /// The two statements run on the caller's transaction when it holds one
-    /// (`save_custom_material_with_zoning`), else each on its own.
+    /// The update and the insert are one unit (a savepoint): they run inside the caller's
+    /// transaction when it holds one (`swap_material_if_unchanged`), else in a
+    /// transaction of their own. A failure undoes both and leaves the caller's transaction
+    /// usable.
     ///
     /// # Errors
     ///
@@ -282,6 +320,26 @@ impl Database {
     /// preparing or executing the update or the insert fails.
     pub fn save_custom_material(&self, material: &CustomMaterialParams<'_>) -> Result<()> {
         check_material_values(material)?;
+        self.conn
+            .execute_batch("SAVEPOINT save_custom_material")
+            .context("Failed to start saving the custom material")?;
+        match self.write_custom_material(material) {
+            Ok(()) => self
+                .conn
+                .execute_batch("RELEASE save_custom_material")
+                .context("Failed to finish saving the custom material"),
+            Err(err) => {
+                self.conn
+                    .execute_batch("ROLLBACK TO save_custom_material; RELEASE save_custom_material")
+                    .context("Failed to undo saving the custom material")?;
+                Err(err)
+            }
+        }
+    }
+
+    /// The update-else-insert of [`Self::save_custom_material`], after its checks and inside
+    /// its savepoint.
+    fn write_custom_material(&self, material: &CustomMaterialParams<'_>) -> Result<()> {
         let refractive_index = f64::from(material.refractive_index);
         let dispersion = f64::from(material.dispersion);
         let birefringence = f64::from(material.birefringence);
@@ -319,6 +377,7 @@ impl Database {
         if rewritten == 0 {
             self.conn.prepare(INSERT_MATERIAL_SQL)?.execute(values)?;
         }
+        self.bump_materials_revision();
         Ok(())
     }
 
@@ -336,8 +395,64 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare("DELETE FROM custom_gem_materials WHERE name = ?1 COLLATE NOCASE")?;
-        Ok(stmt.execute(params![name])?)
+        let deleted = stmt.execute(params![name])?;
+        if deleted > 0 {
+            self.bump_materials_revision();
+        }
+        Ok(deleted)
     }
+
+    /// The revision of the custom materials: it differs from an earlier value whenever a
+    /// custom material, its color pattern or its zones were inserted, updated or deleted since, by this handle (counted here)
+    /// or by any other connection to the file (`PRAGMA data_version`, which the app's editing
+    /// connection moves). Cheap: no table read. A reader that keeps what
+    /// [`Self::get_custom_materials`] returned keeps it while this value is the same.
+    /// A write of another table by another connection, or a save that is
+    /// rolled back, may move it too, which only costs one more read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pragma cannot be read; a caller treats that as "changed".
+    pub fn materials_revision(&self) -> Result<MaterialsRevision> {
+        let external = self.foreign_commits()?;
+        Ok(MaterialsRevision {
+            local: self
+                .materials_revision
+                .load(std::sync::atomic::Ordering::SeqCst),
+            external,
+        })
+    }
+
+    /// Moves [`Self::materials_revision`] after a write of a custom material, its color
+    /// pattern or its zones.
+    pub(super) fn bump_materials_revision(&self) {
+        self.materials_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Collects the rows of a materials read. A row whose values cannot be decoded is left out,
+/// named and logged; any other error (busy, I/O, corruption) is returned, so a shortened list
+/// never passes for the whole one.
+pub(super) fn collect_material_rows(
+    rows: impl IntoIterator<Item = rusqlite::Result<DecodedRow>>,
+) -> Result<CustomMaterialsRead> {
+    let mut read = CustomMaterialsRead {
+        rows: Vec::new(),
+        damaged: Vec::new(),
+    };
+    for row in rows {
+        let (name, decoded) = row.context("Failed to read the custom materials")?;
+        match decoded {
+            Ok(material) => read.rows.push(material),
+            Err(err) if is_unreadable_row(&err) => {
+                warn!("a custom material row could not be decoded and is skipped: {err}");
+                read.damaged.push(name);
+            }
+            Err(err) => return Err(err).context("Failed to read the custom materials"),
+        }
+    }
+    Ok(read)
 }
 
 /// Refuses the values of `material` that no stored material may hold: see

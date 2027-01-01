@@ -1,11 +1,12 @@
 import { Theme } from "../../theme.slint";
 import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { PillButton } from "../pill_button.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The design viewport's note that the picture is cut back, for a clean traced picture, which has
 // no Cut To slider. While the slider is not on Finished the stone on screen is a part-cut stone
 // -- said plainly here ("Cut: After P2 (3 of 12)") instead of being left to be noticed, with a
-// "Show finished" button that puts the slider back, exactly as dragging it to the far right does.
+// "Show Finished" button that puts the slider back, exactly as dragging it to the far right does.
 // Exports and tilt videos ignore the slider and always show the finished stone; the tooltip says
 // so.
 //
@@ -22,10 +23,13 @@ export component LiveCutBadge inherits Rectangle {
     border-width: 1px;
     border-color: Theme.accent-amber;
 
+    property <string> hint: "The Cut To slider stands at " + SolidPreviewModel.cut_label + ", and this picture follows it. Exports and tilt videos always show the finished stone. Press Show Finished to put the slider back.";
+
     accessible-role: AccessibleRole.text;
     accessible-label: "The picture shows the stone cut back. Cut: " + SolidPreviewModel.cut_label;
+    accessible-description: root.hint;
 
-    Tooltip { text: @markdown("The Cut To slider has this design cut back to**\{SolidPreviewModel.cut_label}**, and this picture follows it. Exports and tilt videos always show the finished stone. Press Show Finished to put the slider back."); }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 
     cut_row := HorizontalLayout {
         padding-left: 10px;
@@ -49,7 +53,7 @@ export component LiveCutBadge inherits Rectangle {
                 height: 22px;
                 text: "Show Finished";
                 font_size: 11px;
-                hint: "Put the Cut slider back on the finished stone.";
+                hint: "Put the Cut To slider back to the finished stone.";
                 clicked => { SolidPreviewModel.show_finished(); }
             }
         }

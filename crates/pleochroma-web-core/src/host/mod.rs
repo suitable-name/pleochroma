@@ -1,5 +1,8 @@
-//! The page side of the Worker pool (wasm32 only): what the UI calls to render and to
-//! solve.
+//! The page side of the Worker pool: what the UI calls to render and to solve.
+//!
+//! It is built for wasm32, and natively with the feature `native-host` (or in this crate's
+//! tests), where `native` stands in for the browser and a test drives it. What differs
+//! between the two is behind the `port` module.
 //!
 //! # Use
 //!
@@ -12,15 +15,27 @@
 //! pool.render().cancel();                         // stop scheduling; in-flight results still merge
 //! pool.render().on_picture(|result| { /* denoised RGBA or export PNG bytes */ });
 //! pool.render().request_picture(PictureKind::DenoisedLive)?; // made in the picture Worker
+//! pool.render().on_optical(|serial, result| { /* the merged pass image or why it failed */ });
+//! pool.render().request_optical(serial, camera, projection, samples, (false, false))?;
+//! pool.render().on_pattern_stack(|serial, result| { /* flags, stack, center figures */ });
+//! pool.render().request_pattern_stack(serial)?;
 //! pool.render().restart_workers()?;               // after a Worker gave up restarting
 //! pool.set_hdr(id, bytes)?;                       // HDR map on render + analysis Workers
 //! pool.clear_hdr()?;                              // ...and drop it again
 //!
+//! // The Solve Worker's jobs: the auto-solve, Optimize, Retarget and Deep Solve.
 //! let response = pool.solve().solve(toml, SolveRequest::Solve).await; // in spawn_local
 //! // An Optimize / Retarget search streams its progress while it runs:
 //! let response = pool.solve().solve_with_progress(toml, request, |p| { /* p.message */ }).await;
-//! // Current-view metrics and the tilt sweep have their own Worker; they need no design:
-//! let response = pool.analysis()?.solve(String::new(), SolveRequest::Metrics { params }).await;
+//! // Every other job goes through its lane (`crate::jobs` has the rules); jobs that need
+//! // no design pass `String::new()`:
+//! let reply = pool.submit_job(Job {
+//!     key: JobKey::Hud,
+//!     design_toml: String::new(),
+//!     request: SolveRequest::Metrics { params },
+//!     progress: None,
+//! })?;
+//! let response = reply.await;                     // in spawn_local
 //! ```
 //!
 //! # Rules the callers can rely on
@@ -43,18 +58,25 @@
 //!   answer, or a [`crate::solve_error::SolveError`] when superseded by a newer request,
 //!   cancelled, timed out (the Worker is then terminated and respawned), or the Worker
 //!   crashed.
+//! - Every job except the Solve Worker's (the auto-solve, Optimize, Retarget and Deep
+//!   Solve) goes through [`WorkerPool::submit_job`]: the lane rules in [`crate::jobs`]
+//!   decide which job runs, waits, is dropped or is refused, and a lane job never waits
+//!   for the Solve Worker or stops it.
 //! - A render Worker that crashes, or goes quiet for 30 s (longer for a chunk big enough
 //!   to need it) while holding a chunk, is terminated and replaced, and the scene
 //!   restarts; after three such replacements without a delivered chunk it stays failed
 //!   for [`RenderPool::restart_workers`].
 //! - Workers are loaded from [`crate::WORKER_LOADER_URL`].
 
-mod cancel_url;
 mod engine;
 mod gpu_events;
 mod gpu_slot;
-mod handle;
+mod lanes;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native;
+mod optical;
 mod picture_worker;
+mod port;
 mod render_callbacks;
 mod render_events;
 mod render_pool;
@@ -62,7 +84,8 @@ mod render_spawn;
 mod solve_client;
 mod watchdog;
 
-pub use render_callbacks::{GpuEvent, PictureResult};
+pub use lanes::Job;
+pub use render_callbacks::{GpuEvent, PatternResult, PictureResult};
 pub use render_pool::RenderPool;
 pub use solve_client::{
     ANALYSIS_INACTIVITY_TIMEOUT_MS, DEFAULT_SOLVE_TIMEOUT_MS, SUPERSEDE_RESPAWN_AFTER_MS,
@@ -71,7 +94,12 @@ pub use solve_client::{
 
 use std::{cell::RefCell, rc::Rc};
 
-use crate::hdr::{HdrAdmission, render_worker_count};
+use port::now_ms;
+
+use crate::{
+    hdr::{HdrAdmission, render_worker_count},
+    jobs::Lane,
+};
 
 /// The HDR map the analysis Worker holds: its id and the file's bytes.
 type HeldHdr = (u64, Rc<Vec<u8>>);
@@ -82,20 +110,22 @@ fn slot_u32(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// The whole pool: render Workers, the solve Worker, and (created on first use) the
-/// analysis Worker.
+/// The whole pool: render Workers, the solve Worker, and the job lanes (each created on
+/// first use; see [`crate::jobs`]).
 ///
-/// # Why a second solve-role Worker
+/// # Why job lanes
 ///
 /// A [`SolveClient`] runs one job at a time and a new call SUPERSEDES the running one,
 /// terminating the Worker if it has run for 500 ms or more. The current-view metrics are
-/// requested on every settled camera or light change and the tilt sweep runs for seconds,
-/// so on the design solve's client they would kill a long solve (and each other). The
-/// analysis client is an independent Worker for exactly those two: a metrics job never
-/// waits behind or preempts a design solve or a search, and only supersedes another
-/// metrics job. Sharing the analysis client between the two kinds is the caller's rule:
-/// it does not submit metrics while a tilt sweep runs (`apps/pleochroma-web`'s
-/// `metrics::hud`), since a metrics job would supersede the sweep.
+/// requested on every settled camera or light change, the tilt sweep and the other
+/// readings run for seconds, and a figure a dialog waits for must not wait behind them.
+/// So every job except the Solve Worker's goes through [`WorkerPool::submit_job`], which
+/// runs it on one of three lazily spawned lane Workers ([`crate::jobs::Lane`]): the
+/// analysis lane for the open design's readings (it holds the viewport's HDR map), the
+/// figures lane for short answers a card or dialog waits for, and the planner lane for
+/// the Rough Planner. The rules in [`crate::jobs`] decide which job runs, waits, is
+/// dropped or is refused; [`WorkerPool::solve`] keeps its supersede rule for the
+/// auto-solve, Optimize, Retarget and Deep Solve.
 #[derive(Clone)]
 pub struct WorkerPool {
     render: RenderPool,
@@ -104,6 +134,13 @@ pub struct WorkerPool {
     /// The map the analysis Worker is to hold (given to it when it is created, if it is
     /// not yet).
     analysis_hdr: Rc<RefCell<Option<HeldHdr>>>,
+    /// The figures lane's Worker (spawned on first use): short answers a card or dialog
+    /// waits for.
+    figures: Rc<RefCell<Option<SolveClient>>>,
+    /// The planner lane's Worker (spawned on first use): the Rough Planner's jobs.
+    planner: Rc<RefCell<Option<SolveClient>>>,
+    /// The job lanes' queues and running jobs ([`crate::jobs`] has the rules).
+    lanes: Rc<RefCell<lanes::Lanes>>,
 }
 
 impl WorkerPool {
@@ -117,8 +154,8 @@ impl WorkerPool {
     /// When there is no `window` or a Worker cannot be constructed (the script URL is
     /// missing, or Workers are blocked).
     pub fn new() -> Result<Self, String> {
-        let window = web_sys::window().ok_or("no window: the pool must run on the page")?;
-        let cores = window.navigator().hardware_concurrency();
+        let cores =
+            port::hardware_concurrency().ok_or("no window: the pool must run on the page")?;
         Self::with_render_workers(render_worker_count(cores))
     }
 
@@ -133,6 +170,9 @@ impl WorkerPool {
             solve: SolveClient::new()?,
             analysis: Rc::new(RefCell::new(None)),
             analysis_hdr: Rc::new(RefCell::new(None)),
+            figures: Rc::new(RefCell::new(None)),
+            planner: Rc::new(RefCell::new(None)),
+            lanes: Rc::new(RefCell::new(lanes::Lanes::default())),
         })
     }
 
@@ -148,22 +188,67 @@ impl WorkerPool {
         &self.solve
     }
 
-    /// The analysis Worker's client (current-view metrics, the tilt sweep), spawning the
-    /// Worker on the first call -- see the type's doc comment. A Worker created while an
-    /// HDR map is loaded is given the map before its first job.
+    /// The analysis lane's Worker client (the metrics HUD, the tilt sweep, Angle Sweep,
+    /// Tune's small sweep and Design Paths), spawning the Worker on the first call -- see
+    /// the type's doc comment and [`crate::jobs`]. A Worker created while an HDR map is
+    /// loaded is given the map before its first job.
     ///
     /// # Errors
     ///
     /// When the Worker cannot be constructed.
     pub fn analysis(&self) -> Result<SolveClient, String> {
-        if let Some(client) = self.analysis.borrow().as_ref() {
+        let hdr = self.analysis_hdr.borrow();
+        Self::spawn_lazily(&self.analysis, hdr.as_ref())
+    }
+
+    /// The figures lane's Worker client (color solves, import solids, card scores, pattern
+    /// measures and compare strip sides), spawning the Worker on the first call. It is never
+    /// given the viewport's HDR map.
+    ///
+    /// # Errors
+    ///
+    /// When the Worker cannot be constructed.
+    pub fn figures(&self) -> Result<SolveClient, String> {
+        Self::spawn_lazily(&self.figures, None)
+    }
+
+    /// The planner lane's Worker client (the Rough Planner's jobs), spawning the Worker
+    /// on the first call. It is never given the viewport's HDR map.
+    ///
+    /// # Errors
+    ///
+    /// When the Worker cannot be constructed.
+    pub fn planner(&self) -> Result<SolveClient, String> {
+        Self::spawn_lazily(&self.planner, None)
+    }
+
+    /// The Worker client of `lane`, spawning the lane's Worker on the first call.
+    ///
+    /// # Errors
+    ///
+    /// When the Worker cannot be constructed.
+    pub fn lane_client(&self, lane: Lane) -> Result<SolveClient, String> {
+        match lane {
+            Lane::Analysis => self.analysis(),
+            Lane::Figures => self.figures(),
+            Lane::Planner => self.planner(),
+        }
+    }
+
+    /// The client in `slot`, spawning the Worker on the first call; a Worker created
+    /// with `hdr` loaded is given the map before its first job.
+    fn spawn_lazily(
+        slot: &RefCell<Option<SolveClient>>,
+        hdr: Option<&HeldHdr>,
+    ) -> Result<SolveClient, String> {
+        if let Some(client) = slot.borrow().as_ref() {
             return Ok(client.clone());
         }
         let client = SolveClient::new()?;
-        if let Some((id, bytes)) = self.analysis_hdr.borrow().as_ref() {
+        if let Some((id, bytes)) = hdr {
             client.set_hdr(*id, Rc::clone(bytes));
         }
-        *self.analysis.borrow_mut() = Some(client.clone());
+        *slot.borrow_mut() = Some(client.clone());
         Ok(client)
     }
 
@@ -212,11 +297,4 @@ impl WorkerPool {
         }
         *self.analysis_hdr.borrow_mut() = held;
     }
-}
-
-/// `performance.now()` on the page, in milliseconds (0 when unavailable).
-fn now_ms() -> f64 {
-    web_sys::window()
-        .and_then(|w| w.performance())
-        .map_or(0.0, |p| p.now())
 }

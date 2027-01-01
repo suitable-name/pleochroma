@@ -139,16 +139,23 @@ fn system_entries() -> Vec<InterfaceEntry> {
             // `if-addrs` lists every interface whatever its state; an unplugged adapter that
             // keeps a static address is not up.
             let up = iface.is_oper_up();
-            match iface.ip() {
-                std::net::IpAddr::V4(addr) => Some(InterfaceEntry {
-                    name: iface.name,
-                    addr,
-                    up,
-                }),
-                std::net::IpAddr::V6(_) => None,
-            }
+            let ip = iface.ip();
+            entry_of(iface.name, ip, up)
         })
         .collect()
+}
+
+/// The entry of one system interface address: `None` for IPv6, otherwise the name, the
+/// address and whether the interface is operationally up.
+fn entry_of(name: String, ip: std::net::IpAddr, oper_up: bool) -> Option<InterfaceEntry> {
+    match ip {
+        std::net::IpAddr::V4(addr) => Some(InterfaceEntry {
+            name,
+            addr,
+            up: oper_up,
+        }),
+        std::net::IpAddr::V6(_) => None,
+    }
 }
 
 /// The usable LAN IPv4 addresses of this machine, default route first, then physical
@@ -219,6 +226,34 @@ mod tests {
         ] {
             assert!(!classify_virtual(name), "{name} should be physical");
         }
+    }
+
+    /// an interface that is not operationally up (an unplugged adapter with a static
+    /// address) is entered as down and never takes a slot; `system_entries` passes
+    /// `is_oper_up()` through `entry_of`.
+    #[test]
+    fn an_interface_that_is_not_oper_up_is_entered_down_and_excluded() {
+        let ip = std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
+        let down = entry_of("Ethernet".to_string(), ip, false).expect("an IPv4 address");
+        assert!(!down.up);
+        let up = entry_of(
+            "Wi-Fi".to_string(),
+            std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 6)),
+            true,
+        )
+        .expect("an IPv4 address");
+        assert!(up.up);
+        let list = order_addresses(&[down, up], None);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].addr, Ipv4Addr::new(192, 168, 1, 6));
+        assert!(
+            entry_of(
+                "x".to_string(),
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                true
+            )
+            .is_none()
+        );
     }
 
     #[test]

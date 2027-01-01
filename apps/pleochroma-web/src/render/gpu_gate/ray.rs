@@ -60,7 +60,7 @@ fn save(state: AdmissionState, reason: Option<String>) -> bool {
     RAY.with(|ray| {
         let mut ray = ray.borrow_mut();
         ray.record.settle(state, reason);
-        ray.record.current.when = iso8601_utc_from_epoch_ms(js_sys::Date::now());
+        ray.record.current.when = iso8601_utc_from_epoch_ms(crate::platform::epoch_ms());
         ray.key
             .as_ref()
             .is_some_and(|key| admission::save(key, &ray.record.current))
@@ -100,7 +100,7 @@ pub(super) fn begin(ctx: &Ctx, pool: &WorkerPool, explicit: bool) {
     // waiting for the other engine's compilation or self-check to finish.
     if GATE.with(|gate| {
         let gate = gate.borrow();
-        gate.testing || gate.admitting || gate.starting
+        gate.step.testing || gate.step.admitting || gate.step.starting
     }) {
         return;
     }
@@ -129,7 +129,7 @@ pub(super) fn begin(ctx: &Ctx, pool: &WorkerPool, explicit: bool) {
     // An event-kernel compile failed in this page's worker, which now refuses every compile,
     // the Ray-Traced one included. Sending it would store the refusal as a Failed Ray-Traced
     // verdict although that kernel was never tried: nothing is sent and nothing is stored.
-    if GATE.with(|gate| gate.borrow().compile_blocked) {
+    if GATE.with(|gate| gate.borrow().failures.compile_blocked) {
         if selected(ctx) && !ready() {
             show(ctx, GpuState::Failed, BLOCKED_TEXT, false);
             startup::end_run(ctx);
@@ -311,7 +311,7 @@ pub(super) fn forget(ctx: &Ctx) {
 pub(super) fn admit(ctx: &Ctx, pool: &WorkerPool) {
     let spectral_busy = GATE.with(|gate| {
         let gate = gate.borrow();
-        gate.testing || gate.admitting || gate.starting
+        gate.step.testing || gate.step.admitting || gate.step.starting
     });
     if !spectral_busy {
         begin(ctx, pool, false);
@@ -323,7 +323,7 @@ pub(super) fn admit(ctx: &Ctx, pool: &WorkerPool) {
 }
 
 pub(super) fn reason() -> Option<String> {
-    let worker_blocked = GATE.with(|gate| gate.borrow().compile_blocked);
+    let worker_blocked = GATE.with(|gate| gate.borrow().failures.compile_blocked);
     RAY.with(|ray| {
         let ray = ray.borrow();
         if ray.busy {

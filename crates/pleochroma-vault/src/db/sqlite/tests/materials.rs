@@ -1,15 +1,19 @@
 //! Tests of the `custom_gem_materials` column migrations.
 //!
 //! The columns are crystal optics, per-axis dispersion, specific
-//! gravity, colour recipe, dispersion model and absorption bands; the tests also cover the
+//! gravity, color recipe, dispersion model and absorption bands; the tests also cover the
 //! `save_custom_material`/`get_custom_materials` round trip through them.
 
-use super::{super::*, fixtures::temp_db_path};
+use super::{
+    super::*,
+    fixtures::{TempDbPath, temp_db_path},
+};
 
 /// A test database file that is removed, with its write-ahead files, when this value is
-/// dropped. Declared before the connections of a test, it is dropped after them: SQLite holds
-/// the file open until its connection closes, and Windows refuses to delete an open file.
-pub(super) struct DbFiles(std::path::PathBuf);
+/// dropped (by the temp path it holds). Declared before the connections of a test, it is
+/// dropped after them: SQLite holds the file open until its connection closes, and Windows
+/// refuses to delete an open file.
+pub(super) struct DbFiles(TempDbPath);
 
 impl DbFiles {
     /// A fresh path under `label`; nothing exists there yet.
@@ -25,14 +29,6 @@ impl DbFiles {
     /// The path.
     pub(super) fn path(&self) -> &std::path::Path {
         &self.0
-    }
-}
-
-impl Drop for DbFiles {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
-        }
     }
 }
 

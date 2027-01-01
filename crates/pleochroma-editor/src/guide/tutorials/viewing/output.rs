@@ -1,11 +1,6 @@
 //! Output: cutting mode, the four exports (`.asc`, `.gcs`, the HTML cutting sheet, the diagram
 //! PNG), Save and Open.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "a tutorial is its step text; splitting it would only scatter the wording"
-)]
-
 use super::{ADVANCED, FILES, event};
 use crate::guide::{
     Goal, Group, Guide, GuideCategory, GuideStep, StartingState,
@@ -15,7 +10,7 @@ use crate::guide::{
     },
 };
 
-/// The tier form, the tier list and Undo: Save's lesson first changes a tier.
+/// The tier form, the tier table and Undo: Save's lesson first changes a tier.
 const EDIT: &[Group] = &[Group::TierForm, Group::TierTable, Group::History];
 
 /// File operations, the Advanced controls and Undo: the Gem Cut Studio export is an advanced
@@ -63,9 +58,9 @@ fn cutting_mode() -> Guide {
             "Cutting Mode covers the whole window, so this step carries everything you need to do in it.",
         )
         .actions([
-            "Click Cut Mode in the command bar (or choose Edit, Cutting Mode..., or press Ctrl+K and type cutting).",
+            "Click [[Cut Mode]] in the command bar (or choose [[Edit]], [[Cutting Mode...]], or press Ctrl+K and type cutting).",
             "Read the first page.",
-            "Press Space or D, or click the button that reads like P1 Done \u{b7} Next, to mark the step done. The page goes on to the next step.",
+            "Press Space, or the letter D, or click the button that reads like P1 Done \u{b7} Next, to mark the step done. The page goes on to the next step.",
             "Press Esc to close cutting mode and come back to this panel.",
         ])
         .check("The progress line at the bottom of the page reads 1 of 4 steps done.")
@@ -82,7 +77,7 @@ fn cutting_mode() -> Guide {
         .actions([
             "Click an index chip to tick that one index; click it again to take the tick back. Ticks help when a step has many indices that you cut over several sittings.",
             "Ticking the last index of a step marks the step done. Taking the done mark back from a step clears its ticks.",
-            "If you change a step's angle, indices, depth or cheater offset after marking it, the page shows Changed since you marked it and the step no longer counts as done. Names, notes and Meets wording do not change the cut, so they do not count.",
+            "If you change a step's angle, indices, depth or cheater offset after marking it, the page shows Changed since you marked it and the step no longer counts as done. Names, notes and [[Meets]] wording do not change the cut, so they do not count.",
             "Reset Progress, at the bottom of the screen, removes every mark of this design after asking.",
         ])
         .why("Every control is unlocked again."),
@@ -93,21 +88,21 @@ fn export_asc() -> Guide {
     Guide::new(
         "output-export-asc",
         "Export the Cutting Instructions (.asc)",
-        "Write the design as a plain .asc schedule to hand to another cutter or program.",
+        "Write the design as a plain .asc file to hand to another cutter or program.",
         GuideCategory::Output,
     )
     .starting(StartingState::Template(5))
     .step(
         GuideStep::new(
             "The .asc file",
-            "An .asc file is the long-standing plain-text schedule: every facet's angle, index and meet instruction.",
+            "An .asc file holds the cutting instructions as plain text: every facet's angle, index and meet instruction.",
         )
         .actions([
-            "Export .asc in the command bar's File menu writes the design as you edited it, wherever you choose.",
-            "Copy Cutting Schedule, in the same menu, puts the cut order on the clipboard as text instead.",
+            "[[Export Edited .asc...]] in the command bar's [[File]] menu writes the design as you edited it, wherever you choose.",
+            "Copy Cutting Instructions, in the same menu, puts the cut order on the clipboard as text instead.",
             "It does not add anything to your library. Save writes the whole .psdd design file instead.",
         ])
-        .why("Use .asc to hand a schedule to another cutter or program. Use Save to keep working on the design later.")
+        .why("Use .asc to hand the cutting instructions to another cutter or program. Use Save to keep working on the design later.")
         .highlight("export_asc_button")
         .allow(FILES),
     )
@@ -117,10 +112,10 @@ fn export_asc() -> Guide {
             "Exporting re-solves every tier's depth from the design as it is now.",
         )
         .actions([
-            "Choose File > Export .asc in the command bar (or File, Export Edited .asc in the menu at the top of the window).",
-            "In the Save dialog choose a folder and a name, then click Save.",
+            "Choose [[File]] > [[Export Edited .asc...]] in the command bar or in the menu at the top of the window.",
+            "In the Save dialog choose a folder and a name, then click [[Save]].",
         ])
-        .check("A toast says Exported edited schedule to the path you chose.")
+        .check("A toast says Exported the edited design to the path you chose.")
         .why("If the design does not solve to a closed solid you are asked first; Export Anyway stamps a warning into the file's header, and Cancel writes nothing.")
         .goal(event(ASC_EXPORTED), "An .asc file written")
         .highlight("export_asc_button")
@@ -144,20 +139,20 @@ fn export_gcs() -> Guide {
     Guide::new(
         "output-export-gcs",
         "Export for Gem Cut Studio (.gcs)",
-        "Write the cutting instructions as a Gem Cut Studio .gcs file (experimental).",
+        "Write the cutting instructions as a Gem Cut Studio .gcs file.",
         GuideCategory::Output,
     )
     .starting(StartingState::Template(5))
     .step(
         GuideStep::new(
             "Gem Cut Studio files",
-            "The .gcs export writes the same cutting instructions as Export .asc, in the file format Gem Cut Studio reads.",
+            "The .gcs export writes the same cutting instructions as Export Edited .asc, in the file format Gem Cut Studio reads.",
         )
         .actions([
             "The app computes every facet's polygon from the facet planes and rescales the stone the way Gem Cut Studio does.",
-            "It is marked experimental: it follows the published Gem Cut Studio 1.1 file description and reads back correctly here, but it has not yet been checked in Gem Cut Studio itself.",
+            "The file follows the description that Gem Cut Studio publishes for its version 1.1.",
         ])
-        .why("Chiral designs, with the crown and pavilion twisted against each other, are untested.")
+        .why("Use .gcs to hand the design to someone who works in Gem Cut Studio. The .psdd design file keeps everything this program knows about it.")
         .highlight("export_menu")
         .allow(GEM_CUT_STUDIO),
     )
@@ -167,21 +162,22 @@ fn export_gcs() -> Guide {
             "The export sits in the command bar's File menu and in the File menu at the top of the window.",
         )
         .actions([
-            "Click File in the command bar, then Export as Gem Cut Studio (.gcs)...",
-            "In the Save dialog choose a folder and a name, then click Save.",
+            "Click [[File]] in the command bar, then [[Export as Gem Cut Studio (.gcs)...]]",
+            "In the Save dialog choose a folder and a name, then click [[Save]].",
         ])
-        .check("A toast names the file and reminds you to check it in Gem Cut Studio before cutting from it.")
+        .check("A toast says Exported the edited design to the path you chose.")
         .goal(event(GCS_EXPORTED), "A .gcs file written")
         .highlight("export_menu")
         .allow(GEM_CUT_STUDIO),
     )
     .step(
         GuideStep::new(
-            "Check it before cutting",
-            "An experimental file deserves a look before it goes near a machine.",
+            "What is in the file",
+            "A .gcs file holds the facets of the stone, not everything the editor knows.",
         )
         .actions([
-            "Open the file in Gem Cut Studio and compare it with the faceting diagram.",
+            "Frosted tiers and facets are written the way Gem Cut Studio states them.",
+            "A concave tier is written as footnotes only, and an angle that follows another tier is written as a plain angle.",
             "This app also opens .gcs and GemCAD .gem files with Open: they are converted to .asc cutting instructions.",
         ])
         .why("Every control is unlocked again."),
@@ -202,8 +198,9 @@ fn cutting_sheet() -> Guide {
             "The cutting sheet is one self-contained HTML file meant to be opened in a browser and printed.",
         )
         .actions([
-            "A header with the title, designer and date, then Facet Data, Size Data and Design Data, then four small drawings of the stone: from above, the side, the end and from below.",
-            "Two tables of every tier in cutting order, Pavilion first and Crown second with the table last: number, code (P1, G1, C1, T), angle, indices, the instruction, which starts with the tier's name and says what it meets, the solved mast, and any cheater offset.",
+            "A header with the title, designer and date, then the facet data, the size data and the design data, then four small drawings of the stone: from above, the side, the end and from below.",
+            "Then Comments, and two tables of every tier in cutting order, Pavilion first and [[Crown]] second with the table last: the code (P1, G1, C1, T), the angle, the indices and the instruction (a meet such as Meet P1, P2, G1, or a mast depth or the stone size; the tier's name is not in the instruction).",
+            "In the HTML sheet a last page, Additional information, holds the shaded pictures, a Stone summary, the orientation and the Masts table: every tier's solved mast and any cheater offset.",
         ])
         .why("The sheet always solves the design afresh, because the masts it prints are what you set a mast gauge to.")
         .highlight("export_menu")
@@ -215,8 +212,8 @@ fn cutting_sheet() -> Guide {
             "The sheet is in the File menu of the command bar.",
         )
         .actions([
-            "Click File in the command bar, then Export Cutting Sheet (HTML)...",
-            "In the Save dialog choose a folder and a name, then click Save.",
+            "Click [[File]] in the command bar, then [[Export Cutting Sheet (HTML)...]]",
+            "In the Save dialog choose a folder and a name, then click [[Save]].",
         ])
         .check("A toast says Wrote cutting sheet to the path you chose.")
         .why("A design that does not solve has nothing to print, so you get Cannot build a cutting sheet and the reason instead.")
@@ -231,7 +228,7 @@ fn cutting_sheet() -> Guide {
         )
         .actions([
             "Open it in any browser and print from there, or keep it as a record of the cut.",
-            "For the standard template alone, as a PDF ready to print, choose Export Cutting Sheet (PDF)... in the same File menu.",
+            "For the standard template alone, as a PDF ready to print, choose [[Export Cutting Sheet (PDF)...]] in the same [[File]] menu.",
         ])
         .why("Every control is unlocked again."),
     )
@@ -263,8 +260,8 @@ fn diagram_png() -> Guide {
             "The diagram is in the File menu of the command bar.",
         )
         .actions([
-            "Click File in the command bar, then Export Diagram (PNG)...",
-            "In the Save dialog choose a folder and a name, then click Save.",
+            "Click [[File]] in the command bar, then [[Export Diagram (PNG)...]]",
+            "In the Save dialog choose a folder and a name, then click [[Save]].",
         ])
         .check("A toast says Wrote diagram to the path you chose.")
         .why("A design that does not solve cannot be drawn, so you get Cannot draw this design and the reason instead.")
@@ -295,8 +292,8 @@ fn save() -> Guide {
             "A saved design has a change worth saving, and the program shows you when it has not been.",
         )
         .actions([
-            "Click the Crown Main row in the tier list.",
-            "Change Angle to 35 in the Tier tab and press Enter.",
+            "Click the Crown Main row in the tier table.",
+            "Change [[Angle]] to 35 in the Tier tab and press Enter.",
         ])
         .check("The row reads 35.0, the window title starts with an asterisk and the status strip shows an amber UNSAVED badge.")
         .goal(Goal::tier("Crown Main", 35.0), "Crown Main at 35 degrees")
@@ -309,8 +306,8 @@ fn save() -> Guide {
             "Save writes the whole design into one .psdd file.",
         )
         .actions([
-            "Choose File > Save in the command bar (or press Ctrl+S).",
-            "The first time, a Save As dialog offers a name; choose a folder and click Save.",
+            "Choose [[File]] > [[Save]] in the command bar (or press Ctrl+S).",
+            "The first time, a Save As dialog offers a name; choose a folder and click [[Save]].",
         ])
         .check("A toast names the file, and the UNSAVED badge and the asterisk go away.")
         .why("The file holds every tier in full, the rough, the material, the girdle size and a short history of your edits, so nothing else has to sit beside it. Save also adds or updates the design's entry in your library.")
@@ -337,7 +334,7 @@ fn save() -> Guide {
         )
         .actions([
             "While there are unsaved changes the program writes an autosave every two minutes, to its own folder, never over your design.",
-            "After an unclean exit, the next start asks Recover Unsaved Work? with Recover, Not Now and Delete.",
+            "After an unclean exit, the next start asks Recover Unsaved Work? with Recover, Not Now and [[Delete]].",
             "A recovered design is never written back by Save: the first Save asks for a file name.",
         ])
         .why("Every control is unlocked again."),
@@ -358,8 +355,8 @@ fn open() -> Guide {
             "There has to be a file to open.",
         )
         .actions([
-            "Choose File > Save in the command bar.",
-            "Choose a folder, keep the name offered and click Save.",
+            "Choose [[File]] > [[Save]] in the command bar.",
+            "Choose a folder, keep the name offered and click [[Save]].",
         ])
         .check("A toast names the file you saved.")
         .goal(event(DESIGN_SAVED), "The design saved")
@@ -372,7 +369,7 @@ fn open() -> Guide {
             "Open replaces the design in the editor with the one in the file.",
         )
         .actions([
-            "Choose File > Open in the command bar (or press Ctrl+O).",
+            "Choose [[File]] > [[Open]] in the command bar (or press Ctrl+O).",
             "Choose the .psdd file you just saved.",
         ])
         .check("The window title names the file, and the design is as you saved it.")
@@ -387,8 +384,8 @@ fn open() -> Guide {
             "Open is not only for .psdd files.",
         )
         .actions([
-            "File, Open Recent lists the designs you opened or saved lately.",
-            "Open also takes a plain .asc file, a GemCAD .gem file or a Gem Cut Studio .gcs file; the design is converted to .asc cutting instructions, and Save writes a new .psdd beside it, never over your file.",
+            "[[File]], [[Open Recent]] lists the designs you opened or saved lately.",
+            "Open also takes a plain .asc file, a GemCAD .gem file or a Gem Cut Studio .gcs file; the design is converted to .asc cutting instructions, and [[Save]] writes a new .psdd beside it, never over your file.",
         ])
         .why("Every control is unlocked again."),
     )

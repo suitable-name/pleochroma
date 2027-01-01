@@ -44,7 +44,7 @@ export component StructureSection inherits VerticalLayout {
                     hint: "Pattern: how big the patches of color are. Pinfire is many tiny\npoints, Harlequin medium patches, Broad Flash a few large flashes." + root.saved_note;
                 }
                 KitFillSegments {
-                    labels: ["Pinfire", "Harlequin", "Broad Flash"];
+                    labels: RenderEffectsModel.structure_pattern_labels;
                     picked: RenderEffectsModel.structure_pattern;
                     selected(i) => {
                         RenderEffectsModel.structure_pattern = i;
@@ -97,10 +97,11 @@ export component StructureSection inherits VerticalLayout {
 
             StoneSlider {
                 label: "Purity";
-                hint: "Purity: how pure each flash of color is. Low is a\nbroad, washed color; high is a narrow, saturated\none (here a small number is the purer color)." + root.saved_note;
+                hint: "Purity: how pure each flash of color is. A small number is\na narrow, saturated color, a large one a broad,\nwashed color." + root.saved_note;
                 value_text: Math.round(RenderEffectsModel.structure_purity * 1000.0) / 1000.0 + "";
                 minimum: 0.01;
                 maximum: 0.3;
+                step: 0.005;
                 value <=> RenderEffectsModel.structure_purity;
                 moved(val) => { RenderEffectsModel.structure_edited(); }
             }
@@ -134,7 +135,7 @@ export component StructureSection inherits VerticalLayout {
             }
 
             if root.ray_traced: Text {
-                text: "Ray-Traced ignores " + RenderEffectsModel.structure_title + ". Switch to Path-Traced to see it.";
+                text: RenderEffectsModel.structure_ray_traced_note;
                 font-size: 10px;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -163,7 +164,7 @@ export component StructureSection inherits VerticalLayout {
             accessible-role: AccessibleRole.text;
         }
         if root.ray_traced: Text {
-            text: "Ray-Traced ignores Play-of-Color. Switch to Path-Traced to see it.";
+            text: RenderEffectsModel.structure_own_ray_traced_note;
             font-size: 10px;
             color: Theme.text-muted;
             wrap: word-wrap;

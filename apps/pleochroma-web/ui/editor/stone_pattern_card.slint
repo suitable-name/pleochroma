@@ -1,0 +1,246 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { ColorPatternModel } from "color_pattern/model.slint";
+import { StoneModel } from "stone_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+// The Stone tab's Color Pattern card (`StonePatternCard`): the zones of the stone's color and
+// the typical ones of its species. It sits under COLOR and before SIZE (`stone_tab.slint`), as
+// on the desktop (`apps/pleochroma-cut/ui/components/parameters_panel/stone_tab.slint`), and
+// is pushed by `src/editor/stone/pattern.rs` from `pleochroma_web_core::stone_tab::pattern_card`
+// (the shared `pleochroma_editor::color_pattern::stone` capture rules). Edit... opens the Color
+// Pattern window on this stone (`editor::color_pattern::open`); a typical chip matches its
+// colors on the Worker and applies the solved pattern as one undoable edit; Lay Axis in Table
+// Plane sets the Crystal Axis In the Table Plane; Reset to Material Pattern removes the stone's
+// override. Every control that edits is gated by `GuideModel.allows-design-settings()` and the
+// Color Pattern window being closed; none is behind Advanced.
+// A global is only a Rust type if `app.slint`'s export block names it.
+
+export global PatternCardModel {
+    // Whether the stone can be captured for the Color Pattern editor: its material resolves,
+    // no physics recipe sets its color and its stone is on view (solved). `stone-pattern-hint`
+    // then holds the shared hint; while it is off it holds the capture sentence that says why.
+    in property <bool> stone-pattern-enabled: false;
+    in property <string> stone-pattern-hint: "";
+    // Whether the design carries its own pattern override (Reset to Material Pattern is offered).
+    in property <bool> stone-pattern-overridden: false;
+    // The species' typical patterns, in menu order, the species they are typical for, the entry
+    // the stone's pattern came from (-1 for none) and whether its colors are being matched.
+    in property <[string]> typical-chips: [];
+    in property <string> typical-species: "";
+    in property <int> typical-index: -1;
+    in property <bool> typical-busy: false;
+    // The stone's pattern follows the Crystal Axis with layers across it, and the tilt of the
+    // shown Crystal Axis from the table normal, degrees: while it lies within 30 degrees the
+    // card offers Lay Axis in Table Plane.
+    in property <bool> layers-across-axis: false;
+    in property <float> axis-tilt: 0.0;
+
+    // Edit... was clicked: open the Color Pattern window on this stone.
+    callback pattern-edit();
+    // Reset to Material Pattern was clicked: remove the stone's pattern override.
+    callback pattern-reset();
+    // Typical chip `index` of `typical-chips` was picked.
+    callback typical-chosen(int);
+    // Lay Axis in Table Plane was clicked: set the Crystal Axis In the Table Plane.
+    callback lay-axis-chosen();
+}
+
+// A small picture of the stone's color pattern: three bands along the axis, in the stone's
+// color (the desktop's PatternThumb).
+component PatternThumb inherits Rectangle {
+    in property <color> tone;
+
+    width: 40px;
+    height: 40px;
+    border-radius: Theme.radius-md;
+    clip: true;
+    background: Theme.swatch-empty;
+    Rectangle { background: root.tone; }
+    Rectangle { x: 13px; width: 14px; height: parent.height; background: Theme.text-primary.with-alpha(0.35); }
+    Rectangle { x: 0px; width: 6px; height: parent.height; background: Theme.surface-sunken.with-alpha(0.45); }
+    Rectangle { x: 34px; width: 6px; height: parent.height; background: Theme.surface-sunken.with-alpha(0.45); }
+    Rectangle { border-radius: Theme.radius-md; border-width: 1px; border-color: Theme.chip-edge; }
+}
+
+// The standard button with a tooltip: the text it shows, the label a screen reader reads (the
+// text when empty) and the hint that explains it (the locked hint while the guide locks design
+// settings).
+component PatternButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label: "";
+    in property <string> hint;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    min-width: pattern-button.min-width;
+    min-height: pattern-button.min-height;
+    preferred-width: pattern-button.preferred-width;
+    preferred-height: pattern-button.preferred-height;
+
+    pattern-button := Button {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        enabled: root.enabled;
+        accessible-label: root.label == "" ? root.text : root.label;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+}
+
+// One typical-zoning chip: its label, the hint as its tooltip, lit while the stone's pattern
+// came from it, dimmed while a color solve is matching or the guide locks design settings.
+component PatternChip inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    height: 24px;
+    width: chip-text.preferred-width + 16px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    border-radius: Theme.radius-sm;
+    background: root.active ? Theme.tint-cyan : (press.has_hover ? Theme.bg-elevated : Theme.bg-input);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.active ? Theme.accent-cyan : Theme.border-subtle);
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-description: press.said;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.toggled();
+        }
+    };
+
+    chip-text := Text {
+        x: 8px;
+        y: 0px;
+        height: root.height;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: root.active ? Theme.accent-cyan : Theme.text-muted;
+        vertical-alignment: center;
+    }
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: GuideModel.allows-design-settings() ? "" : GuideModel.locked-hint;
+        pressed => { root.toggled(); }
+    }
+}
+
+// The Color Pattern card. Draws the desktop's caption, hint, Edit..., the typical zoning chips
+// of the stone's species, the layers-across-the-axis note with Lay Axis in Table Plane while
+// the axis lies within 30 degrees, and Reset to Material Pattern while the design carries its
+// own pattern.
+export component StonePatternCard inherits Rectangle {
+    // The face-up color of the chosen color entry (the pattern thumbnail's tone).
+    property <color> body-swatch: StoneModel.design-color;
+
+    height: pattern-card-col.preferred-height + 20px;
+    background: Theme.bg-input;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    pattern-card-col := VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            PatternThumb { tone: root.body-swatch; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: "Color Pattern";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: PatternCardModel.stone-pattern-hint;
+                    font-size: 10px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PatternButton {
+                    enabled: GuideModel.allows-design-settings() && PatternCardModel.stone-pattern-enabled && !ColorPatternModel.open;
+                    text: "Edit...";
+                    label: "Color Pattern...";
+                    hint: PatternCardModel.stone-pattern-hint;
+                    clicked => { PatternCardModel.pattern-edit(); }
+                }
+            }
+        }
+
+        // The typical zoning of the stone's species: one click each, in the stone's own color.
+        if PatternCardModel.typical-chips.length > 0: VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: PatternCardModel.typical-busy ? "Matching..." : "Typical Zoning for " + PatternCardModel.typical-species;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                for entry[i] in PatternCardModel.typical-chips: PatternChip {
+                    text: entry;
+                    hint: "Zone this stone the way a " + PatternCardModel.typical-species + " is typically zoned: " + entry + ".\nIt uses the stone's own color, replaces its zones and can be undone.\nEdit it afterward with Color Pattern.";
+                    active: PatternCardModel.typical-index == i;
+                    enabled: GuideModel.allows-design-settings() && PatternCardModel.stone-pattern-enabled && !ColorPatternModel.open && !PatternCardModel.typical-busy;
+                    toggled => { PatternCardModel.typical-chosen(i); }
+                }
+            }
+        }
+
+        // Layers across the Crystal Axis lie flat while the axis runs through the table: one
+        // color in the crown, another in the pavilion, blended face up. One click lays the axis
+        // in the table plane, the way such stones are cut.
+        if PatternCardModel.layers-across-axis && PatternCardModel.axis-tilt < 30.0: VerticalLayout {
+            spacing: 3px;
+            Text {
+                text: "The color layers lie parallel to the table, so face up the colors blend. Lay the Crystal Axis in the table plane to show them side by side.";
+                font-size: 10px;
+                color: Theme.accent-amber;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            PatternButton {
+                enabled: GuideModel.allows-design-settings();
+                text: "Lay Axis in Table Plane";
+                hint: "Set this stone's Crystal Axis to In the Table Plane.\nThe color layers then stand upright and show side by side face up.";
+                clicked => { PatternCardModel.lay-axis-chosen(); }
+            }
+        }
+
+        if PatternCardModel.stone-pattern-overridden: HorizontalLayout {
+            alignment: start;
+            PatternButton {
+                enabled: GuideModel.allows-design-settings() && !ColorPatternModel.open;
+                text: "Reset to Material Pattern";
+                hint: "Remove this stone's pattern override and use\nits material's original color and zones.";
+                clicked => { PatternCardModel.pattern-reset(); }
+            }
+        }
+    }
+}

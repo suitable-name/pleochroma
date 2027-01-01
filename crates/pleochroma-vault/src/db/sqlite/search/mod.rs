@@ -19,10 +19,15 @@
 mod display;
 mod predicate;
 mod query;
+#[cfg(test)]
+mod count_tests;
 mod stats;
 mod types;
 
-pub(in crate::db::sqlite) use predicate::register_fold_function;
+#[cfg(test)]
+pub(in crate::db::sqlite) use predicate::build_search_predicate;
+pub(in crate::db::sqlite) use predicate::LIST_COLUMNS;
+pub use predicate::register_sql_functions;
 #[cfg(test)]
 pub(super) use stats::percentile_of_sorted;
-pub use types::{DisplayFilters, SEARCH_RESULT_CAP, SortOrder, filter_text};
+pub use types::{DisplayFilters, KeysetPage, SEARCH_RESULT_CAP, SortOrder, filter_text};

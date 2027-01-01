@@ -1,6 +1,7 @@
 //! Tests of the printed instruction text: centerpoint cuts, depth placements and the template wording.
 
 use super::*;
+use crate::design::tests::fixtures::PENTALUME_REISSUE;
 use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// A small explicit-depth stone: 8 girdle facets, 8 pavilion mains meeting in one point (no
@@ -211,26 +212,6 @@ fn the_centerpoint_and_level_girdle_forms_print_like_the_template() {
     );
 }
 
-/// The Pentalume Sapphire re-issue (`designs/Pentalume_Sapphire/Pentalume_Sapphire.asc`), whose
-/// depths are meet points. Inlined verbatim, line endings aside.
-const PENTALUME: &str = "\
-GemCad 5.0
-g 80 0
-y 5 y
-I 1.7680773735046387
-H Pentalume Sapphire
-H Designed by Niklas Gussek
-a -44.6 0.7320997926 0 n P1_Five_broad_mains 16 32 48 64
-a 90 1 0 n G1_Five_long_sides 16 32 48 64 G Set stone size.
-a -41.9 0.7652954996 3 n P2_Ten_culet_splits 13 19 29 35 45 51 61 67 77
-a 90 1.1280169178 8 n G2_Five_clipping_flats 24 40 56 72
-a -44.4 0.8192817262 8 n P3_Five_corner_guards 24 40 56 72
-a 37.9 0.6474728844 0 n C1_Five_broad_bezels 16 32 48 64
-a 32 0.6334255166 8 n C2_Five_corner_bezels 24 40 56 72
-a 29.9 0.5941508544 4 n C3_Ten_stars 12 20 28 36 44 52 60 68 76
-a 0 0.3662153277 n Table
-";
-
 /// Cam's Portuguese (PC 45.140, by Greg Ninedorf, public domain by its own header), a true
 /// meet-point design that records its own notes. Read from the design library
 /// (`pleochroma_vault::test_designs`); `None` when it is missing, and the test skips itself.
@@ -261,7 +242,7 @@ fn printed(sheet: &CuttingSheet, code: &str) -> String {
 /// are cut to the level girdle. The anchors, the girdle tier G2 and the table keep their text.
 #[test]
 fn pentalume_prints_the_cutters_wording() {
-    let design = design_from_asc(PENTALUME);
+    let design = design_from_asc(PENTALUME_REISSUE);
     let solved = design.solve().expect("every tier is pinned");
     let sheet = design
         .try_cutting_sheet(&solved)
@@ -317,10 +298,40 @@ fn cams_portuguese_keeps_its_own_words() {
     assert_eq!(printed(&sheet, "P3"), "Meet P1");
 }
 
+/// Library-free: a recorded note that names tiers by their file names (`Meet 2`) prints
+/// the row code of the tier it names, because the sheet relabels the rows. The note of the
+/// file's tier `3` names the file's tier `2`, so it prints that tier's code and never the
+/// number, which is another row's code.
+#[test]
+fn a_recorded_note_naming_file_tier_names_prints_the_row_codes() {
+    const MAINS: [f64; 8] = [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0];
+    let tier = |name: &str, angle_deg: f64, mast: f64| ConstraintTier {
+        indices: MAINS.to_vec(),
+        ..named_tier(name, angle_deg, MeetConstraint::ScaleReference(mast))
+    };
+    let mut noted = tier("3", -45.0, 0.6);
+    noted.imported_meet = Some(MeetConstraint::MeetNamed(vec!["2".to_owned()]));
+    noted.original_notes = Some("Meet 2".to_owned());
+    let design = Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        ScheduleMeta::standard_round_brilliant(),
+        vec![tier("1", 90.0, 1.0), tier("2", -41.0, 0.67), noted],
+    );
+    let solved = design.solve().expect("every tier is pinned");
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
+    let codes = design.tier_codes();
+    assert_eq!(
+        printed(&sheet, &codes.flat[2].code),
+        format!("Meet {}", codes.flat[1].code)
+    );
+}
+
 /// A design without a girdle tier has no girdle line, so no row says "Cut to level girdle.".
 #[test]
 fn a_design_without_a_girdle_tier_gets_no_level_girdle_row() {
-    let mut design = design_from_asc(PENTALUME);
+    let mut design = design_from_asc(PENTALUME_REISSUE);
     design.tiers.retain(|tier| !tier.is_girdle());
     let solved = design.solve().expect("every remaining tier is pinned");
     assert_eq!(design.girdle_level(&solved), None);
@@ -362,8 +373,10 @@ fn a_tier_that_cuts_into_the_girdle_keeps_its_list() {
 /// words each row from the tier's place alone: whichever tiers pass, the text follows
 /// [`crate::design::CutMeets::place`], and a row that is not a meet is untouched.
 ///
-/// This records the behaviour rather than a figure; the owner pins the rows once the fixture
-/// has run.
+/// This compares the sheet with `cut_meets` of the same code, so it records the behaviour of the
+/// wording; whether the meets themselves are right is checked against an independent brute-force
+/// stone by `the_round_brilliant_meets_agree_with_a_brute_force_stone` in
+/// `design/cut_meets/brute_force_tests.rs`.
 #[test]
 fn the_round_brilliant_rows_follow_their_place() {
     for spec in TEMPLATES

@@ -5,8 +5,8 @@
 
 use super::Database;
 use crate::model::{
-    angle::AngleSetting, detail::FacetingDiagramDetail, facets::parse_facets_count,
-    metadata_update::parse_optional_numeric,
+    angle::AngleSetting, damaged::DamagedRows, detail::FacetingDiagramDetail,
+    facets::parse_facets_count, metadata_update::parse_optional_numeric,
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -36,10 +36,14 @@ impl Database {
     /// [`Self::save_angle_settings`]). On any error the transaction rolls back on drop, so old
     /// data is never left deleted beside a half-written new one.
     ///
+    /// A stored detail with a malformed attachment or angle row is never replaced, so the
+    /// damaged row's bytes survive.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the transaction fails to start/commit, or any lookup,
-    /// delete, or insert fails -- in every case it rolls back with no partial data left.
+    /// Returns [`DamagedRows`] (by downcast) for a stored detail with a damaged child row, and
+    /// an error if the transaction fails to start/commit, or any lookup, delete, or insert
+    /// fails -- in every case it rolls back with no partial data left.
     pub fn save_diagram_detail(&self, detail: &FacetingDiagramDetail, entry_id: i64) -> Result<()> {
         let tx = self.conn.unchecked_transaction().with_context(|| {
             format!("Failed to start save transaction for entry_id: {entry_id}")
@@ -70,6 +74,8 @@ impl Database {
         detail: &FacetingDiagramDetail,
         entry_id: i64,
     ) -> Result<()> {
+        // A design file is stored without the payloads its rows hold (see `local::native_design`).
+        let detail = &crate::local::stored_detail_form(detail);
         // ON DELETE CASCADE handles child rows in angle_settings/attached_files.
         let existing_detail_id: Option<i64> = conn
             .query_row(
@@ -83,6 +89,12 @@ impl Database {
             })?;
 
         if let Some(old_detail_id) = existing_detail_id {
+            // The rewrite replaces every child row: a damaged one would be lost with it, so the
+            // whole save is refused and the caller's transaction rolls back.
+            let damaged = Self::damaged_child_rows(conn, entry_id, old_detail_id)?;
+            if !damaged.is_empty() {
+                return Err(DamagedRows { rows: damaged }.into());
+            }
             // The tilt curves are computed from the angle table and are keyed by the entry, so
             // they outlive the detail row. A new angle table makes them describe a design that
             // no longer exists; they go in this transaction, so no reader sees the new table
@@ -268,7 +280,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns an error if preparing the statement or inserting any row fails.
-    fn save_angle_settings(
+    pub(super) fn save_angle_settings(
         conn: &Connection,
         detail_id: i64,
         angle_settings: &[crate::model::angle::AngleSetting],
@@ -382,12 +394,13 @@ fn lenient_integer(field: &str, raw: Option<&str>) -> Option<i64> {
     if value.fract() != 0.0 || value.abs() >= 9.0e18 {
         return None;
     }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the value is checked to be whole and inside the i64 range first"
-    )]
-    let whole = value as i64;
-    Some(whole)
+    // A whole `f64` prints exactly with no decimals, and the text parses back to the same
+    // `i64`; a value outside the `i64` range fails the parse and is stored as NULL.
+    let whole = format!("{value:.0}").parse::<i64>().ok();
+    if whole.is_none() {
+        warn!("diagram detail field {field} stored as empty: {value} is outside the integer range");
+    }
+    whole
 }
 
 /// The value of a parse result, or `None` with a log line naming the unparsable text.

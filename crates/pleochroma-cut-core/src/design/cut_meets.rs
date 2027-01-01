@@ -53,27 +53,27 @@
 //! Every decision reads sorted vectors (corners by position, tiers by cutting order) and takes
 //! the first of equals; nothing iterates a hash map.
 //!
-//! # One set of solids per stone
+//! # One set of solids per walk
 //!
-//! The solid of the stone cut before a tier is the costly part of every call here. The calls
-//! ([`Design::cut_meets`], [`Design::meet_targets`], [`Design::pick_corners`],
-//! [`Design::meet_pick_states`], and the walks of the snap and the re-anchor) that an editor
-//! makes one after the other work on the same stone, so the targets of each cutting position are
-//! kept by the stone's content (see the `solids` module) and built once. The answer of every
-//! call is the same with or without a kept solid.
+//! The solid of the stone cut before a tier is the costly part of every call here. The walk
+//! holds the targets of each cutting position (see the `solids` module) and builds each once;
+//! nothing outlives the walk. A caller that makes more than one call over one stone (an editor
+//! refresh) builds a [`StoneWalk`] once ([`Design::stone_walk`]) and asks it, so the finished
+//! stone's mesh, contacts and schedule and every solid are built once; each `Design` method on
+//! its own builds a walk of its own. The answer of every call is the same either way.
 
 use self::{
     anchors::Anchors,
     geometry::{StoneContacts, closing_box, ring_bounds, weld},
     owned::{OwnedPlanes, owned_planes, split_planes},
     snap_offset::snap_offset,
-    solids::{SharedSolids, Targets, no_targets, shared},
+    solids::{Solids, Targets, no_targets},
 };
 use super::{Design, TierRef, girdle_level::GirdleLevel};
 use glam::DVec3;
 use pleochroma::geometry::{
     meet_solver::{MeetConstraint, SolvedTier},
-    stone_metrics::{SolidStatus, build_solid_mesh},
+    stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh},
 };
 use pleochroma_formats::asc::AscSchedule;
 use std::sync::Arc;
@@ -100,168 +100,17 @@ const SHARED_VERTEX_FRACTION: f64 = 1e-6;
 /// size off the axis; `1e-4` of a 7 mm stone is under a micrometre.
 const ON_AXIS_FRACTION: f64 = 1e-4;
 
-/// How a flat tier's depth is found at the moment it is cut, on the stone cut so far.
-///
-/// The preform closes the partial solid, but only vertices formed by facets of tiers cut
-/// EARLIER count as points a cutter can cut to (see the module docs).
-#[derive(Debug, Clone, PartialEq)]
-pub enum CutMeet {
-    /// The tier fixes a dimension instead of reaching a point.
-    Anchor(CutMeetAnchor),
-    /// Every facet of the tier, at its solved depth, passes (within the tolerance) through a
-    /// vertex already on the stone.
-    ///
-    /// The tiers whose facets form those vertices, as indices into `Design::tiers`, in cutting
-    /// order, without duplicates. Never empty.
-    Meets(Vec<usize>),
-    /// The stone cut so far has vertices, but at least one facet of the tier reaches none of
-    /// them, so the cutter has no point to stop at.
-    Floats {
-        /// Distance from that facet's plane to the nearest such vertex, in design (mast) units.
-        /// Larger than the tolerance.
-        miss: f64,
-        /// The tiers forming that nearest vertex, in cutting order.
-        nearest: Vec<usize>,
-    },
-}
-
-/// Which dimension an anchor tier ([`CutMeet::Anchor`]) fixes.
-///
-/// See the module docs for the order in which the anchors are tried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CutMeetAnchor {
-    /// [`Design::sizing_tier`].
-    SetStoneSize,
-    /// The first tier in cutting order whose facets (at least three) all end in one point on the
-    /// axis, unless it meets points already on the stone; and a center point tier
-    /// ([`crate::design::TierTarget::CenterPoint`]) whose block the program places, on the same
-    /// condition. The rule of the cutting sheet's "Cut to centerpoint.", which is the same
-    /// tier.
-    CutToCenterpoint,
-    /// The first crown tier in cutting order (the table excepted), or the table when the design
-    /// has no other flat crown tier, when its facets reach the girdle: the cutting sheet's
-    /// "Set girdle width.".
-    SetGirdleWidth,
-    /// The table, when the stone cut so far has no point a table could meet (every point is on
-    /// the axis, where crown mains meet in one point, or on the girdle line) and it meets none:
-    /// its depth sets the size of the table, "Set table size.".
-    SetTableSize,
-    /// A pavilion tier cut while the earlier tiers form no vertex yet, whose facets reach a
-    /// girdle tier cut before it ("Set girdle line.", as in `GemCad` designs cut girdle-first).
-    SetGirdleLine,
-    /// Any other tier cut while the earlier tiers form no vertex yet (for example the first
-    /// tier).
-    NothingToMeet,
-}
-
-/// [`Design::cut_meets`]'s answer.
-///
-/// One [`CutMeet`] per flat tier, and the size the tolerance is measured against.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CutMeets {
-    /// One entry per `Design::tiers` (flat tiers), by tier index.
-    pub tiers: Vec<CutMeet>,
-    /// The finished stone's size (its largest extent), in design units. The tolerance is
-    /// `MEET_TOLERANCE_FRACTION * size`.
-    pub size: f64,
-    /// Where the points of each tier's [`CutMeet::Meets`] lie, aligned with [`Self::tiers`]
-    /// ([`MeetPlace::Other`] for a tier that does not meet).
-    ///
-    /// The cutting sheet words a meet by it: "Meet P1 at centerpoint", "Cut to level girdle.".
-    pub place: Vec<MeetPlace>,
-}
-
-/// Where the points a [`CutMeet::Meets`] tier's facets pass through lie.
-///
-/// Read by the cutting sheet to word the meet; it changes no depth and no score.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeetPlace {
-    /// Every such point lies on the axis of the stone (within `ON_AXIS_FRACTION` of its size):
-    /// "Meet P1 at centerpoint".
-    Centerpoint,
-    /// A crown or pavilion tier whose points all lie on the girdle line the earlier tiers set,
-    /// and which does not cut into the girdle: "Cut to level girdle.".
-    GirdleLine,
-    /// Any other tier, and every tier whose meet is not [`CutMeet::Meets`].
-    Other,
-}
-
-impl CutMeets {
-    /// The floating tiers in cutting order, with their miss.
-    ///
-    /// Each entry is a tier (an index into `design.tiers`) whose meet is [`CutMeet::Floats`],
-    /// with that miss in design units. `design` is the design `self` was worked out for; it
-    /// gives the cutting order.
-    #[must_use]
-    pub fn floating(&self, design: &Design) -> Vec<(usize, f64)> {
-        design
-            .cutting_order()
-            .into_iter()
-            .filter_map(|tier_ref| {
-                let TierRef::Flat(tier) = tier_ref else {
-                    return None;
-                };
-                match self.tiers.get(tier)? {
-                    CutMeet::Floats { miss, .. } => Some((tier, *miss)),
-                    CutMeet::Anchor(_) | CutMeet::Meets(_) => None,
-                }
-            })
-            .collect()
-    }
-}
-
-/// One tier [`Design::snap_depths_to_meets`] moved.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SnapMove {
-    /// The tier, as an index into `Design::tiers`.
-    pub tier: usize,
-    /// Its explicit depth before the snap (the `MeetConstraint::ScaleReference` mast).
-    pub old_mast: f64,
-    /// Its explicit depth after the snap, stored in its `MeetConstraint::ScaleReference`.
-    pub new_mast: f64,
-    /// The tiers whose facets form the points its facets pass through, in cutting order.
-    /// Never empty.
-    pub meets: Vec<usize>,
-}
-
-/// What [`Design::snap_depths_to_meets`] did.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct SnapReport {
-    /// The moved tiers, in cutting order.
-    pub moved: Vec<SnapMove>,
-    /// Tiers that still float afterwards, in cutting order: the nearest point was farther than
-    /// `max_move`, the tier is not an explicit-depth (`ScaleReference`) tier, or its facets
-    /// cannot all reach one depth.
-    pub still_floating: Vec<usize>,
-}
-
 impl Design {
     /// The cut-so-far meet of every flat tier.
     ///
     /// `None` when `solved` is not aligned with `self.tiers` or the finished stone does not
-    /// close. See the module docs for the rules. Builds one solid per tier (the stone cut
-    /// before it) unless an earlier call kept it for the same stone, so a caller with a large
-    /// design runs it off the UI thread.
+    /// close. See the module docs for the rules. Builds the finished stone's solid first (the
+    /// walk's mesh, built by `CutWalk::new`) and then one solid per tier (the stone cut before it)
+    /// unless an earlier call kept it for the same stone, so a caller with a large design runs
+    /// it off the UI thread.
     #[must_use]
     pub fn cut_meets(&self, solved: &[SolvedTier]) -> Option<CutMeets> {
-        let walk = CutWalk::new(self, solved)?;
-        let level = self.girdle_level(solved);
-        let mut tiers = vec![CutMeet::Anchor(CutMeetAnchor::NothingToMeet); self.tiers.len()];
-        let mut place = vec![MeetPlace::Other; self.tiers.len()];
-        for (position, &tier) in walk.order.iter().enumerate() {
-            let (meet, targets) = walk.meet_at(position);
-            if let Some(slot) = place.get_mut(tier) {
-                *slot = walk.place_of(tier, &meet, &targets, level.as_ref());
-            }
-            if let Some(slot) = tiers.get_mut(tier) {
-                *slot = meet;
-            }
-        }
-        Some(CutMeets {
-            tiers,
-            size: walk.size,
-            place,
-        })
+        self.stone_walk(solved).map(|walk| walk.cut_meets())
     }
 
     /// Moves each floating explicit-depth tier onto the nearest meet point within `max_move`.
@@ -271,6 +120,10 @@ impl Design {
     /// (with the earlier moves applied), when that is at most `max_move` design units away.
     /// Anchors are never moved. The caller re-solves afterwards. Returns `None` when `solved` is
     /// not aligned or the stone does not close.
+    ///
+    /// A move is refused when the design cannot be solved again with it (or the solve does not
+    /// align): the tier then stays floating ([`SnapReport::still_floating`]), and the design and
+    /// the working masts are unchanged.
     ///
     /// After each move the masts the walk builds the stone from are solved again, so a tier whose
     /// depth is derived from the moved one follows it. That solve of the whole design is skipped
@@ -336,7 +189,8 @@ impl Design {
     /// Moves floating `tier` onto the mast [`snap_offset`] finds against `targets` (the stone cut
     /// before it), keeping `working` (the masts the walk builds the stone from) and `walk`'s
     /// facets in step. `None`, changing nothing, when the tier is not a movable explicit-depth
-    /// tier or no mast within `max_move` reaches a point with every facet. `resolve` says whether
+    /// tier, no mast within `max_move` reaches a point with every facet, or the solve after the
+    /// move fails (the design and `working` go back to what they were). `resolve` says whether
     /// the whole design is solved again after the move (see [`Self::resolve_working`]).
     fn snap_tier(
         &mut self,
@@ -359,9 +213,15 @@ impl Design {
         // A plane's offset is the mast's magnitude (`StandardGemCuts::from_asc_schedule`), so the
         // mast keeps its sign.
         let new_mast = offset.copysign(old_mast);
+        let before = working.to_vec();
         self.set_explicit_depth(working, tier, new_mast);
-        if resolve {
-            self.resolve_working(working);
+        if resolve && !self.resolve_working(working) {
+            // The design cannot be solved with the move (or the solve does not align): the masts
+            // the walk builds the stone from would differ from the design's, so the move is not
+            // made. The design and `working` go back to what they were; `walk` was not touched.
+            self.set_explicit_depth(working, tier, old_mast);
+            working.clone_from_slice(&before);
+            return None;
         }
         walk.refresh_facets(self, working);
         if let Reach::Meets(meets) = walk.reach(tier, targets) {
@@ -375,8 +235,9 @@ impl Design {
         // The plane, rounded to the `f32` the solid is built from, missed after all: put the tier
         // back.
         self.set_explicit_depth(working, tier, old_mast);
-        if resolve {
-            self.resolve_working(working);
+        if resolve && !self.resolve_working(working) {
+            // The masts before the move were consistent with the design as it was.
+            working.clone_from_slice(&before);
         }
         walk.refresh_facets(self, working);
         None
@@ -414,16 +275,19 @@ impl Design {
 
     /// Solves the design again into `working`, so a tier whose depth is derived from the tier
     /// that just moved (a `MeetNamed` or `MeetExisting` tier cut after it) has the mast the
-    /// move gives it. Leaves `working` as it is when the solve fails or does not align. The
-    /// snap does not call it when [`Self::depths_are_all_explicit`] holds, since the solve then
-    /// returns the masts `working` already has. This is a solve of the whole design, the
-    /// dominant cost of a snap on a large design.
-    fn resolve_working(&self, working: &mut [SolvedTier]) {
+    /// move gives it. Leaves `working` as it is and returns `false` when the solve fails or does
+    /// not align, so the caller can refuse the move instead of going on with masts that differ
+    /// from the design's. The snap does not call it when [`Self::depths_are_all_explicit`]
+    /// holds, since the solve then returns the masts `working` already has. This is a solve of
+    /// the whole design, the dominant cost of a snap on a large design.
+    fn resolve_working(&self, working: &mut [SolvedTier]) -> bool {
         if let Ok(fresh) = self.solve()
             && fresh.len() == working.len()
         {
             working.clone_from_slice(&fresh);
+            return true;
         }
+        false
     }
 
     /// Sets `tier`'s explicit depth to `mast`, in its constraint and in `working`.
@@ -484,9 +348,10 @@ struct CutWalk {
     /// The schedule the facet planes were built from: the plane provenance and the tier
     /// boundaries of those planes, which the pick code reads instead of building it again.
     schedule: AscSchedule,
-    /// The solids of the stone cut so far, shared with every walk over the same stone
-    /// (`solids`); always the handle of the current `closing`, `facets`, `order` and `size`.
-    solids: Arc<SharedSolids>,
+    /// The solids of the stone cut so far, built on first use by this walk; always those of
+    /// the current `closing`, `facets`, `order` and `size` (a walk whose facets move takes new,
+    /// empty ones).
+    solids: Solids,
 }
 
 impl CutWalk {
@@ -498,7 +363,6 @@ impl CutWalk {
         }
         #[cfg(test)]
         crate::design::timing_support::count_walk();
-        let tier_count = design.tiers.len();
         let OwnedPlanes {
             planes,
             owner,
@@ -507,15 +371,28 @@ impl CutWalk {
         let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
             return None;
         };
-        let (lo, hi) = ring_bounds(&mesh);
+        Some(Self::from_flat(design, &planes, &owner, schedule, &mesh))
+    }
+
+    /// Start a walk on a closed flat mesh, with the schedule and owners of its planes.
+    /// The partial stones in cutting order are still built on demand.
+    fn from_flat(
+        design: &Design,
+        planes: &[(DVec3, f64)],
+        owner: &[Option<usize>],
+        schedule: AscSchedule,
+        mesh: &SolidMesh,
+    ) -> Self {
+        let tier_count = design.tiers.len();
+        let (lo, hi) = ring_bounds(mesh);
         let extent = (hi - lo).max_element();
         let size = if extent.is_finite() && extent > 0.0 {
             extent
         } else {
             1.0
         };
-        let contacts = StoneContacts::of(&mesh, &owner, tier_count, size);
-        let (mut closing, facets) = split_planes(&planes, &owner, tier_count);
+        let contacts = StoneContacts::of(mesh, owner, tier_count, size);
+        let (mut closing, facets) = split_planes(planes, owner, tier_count);
         if closing.is_empty() {
             closing = closing_box(lo, hi, size);
         }
@@ -534,8 +411,8 @@ impl CutWalk {
             }
         }
         let anchors = Anchors::of(design, &order, &contacts);
-        let solids = shared(&closing, &facets, &order, size);
-        Some(Self {
+        let solids = Solids::new(order.len());
+        Self {
             order,
             position,
             closing,
@@ -544,7 +421,7 @@ impl CutWalk {
             anchors,
             schedule,
             solids,
-        })
+        }
     }
 
     /// The distance within which a facet plane passes through a vertex.
@@ -725,8 +602,8 @@ impl CutWalk {
     /// solid of the earlier tiers' facets and the closing planes, one mesh. Empty for the first
     /// tier.
     ///
-    /// Read through the walk's shared solids: the first walk over this stone that asks for a
-    /// position builds it ([`Self::build_targets`]), every later one gets the same targets.
+    /// Read through the walk's solids: the first call of this walk that asks for a position
+    /// builds it ([`Self::build_targets`]), every later one gets the same targets.
     fn targets(&self, position: usize) -> Targets {
         let earlier = self.order.get(..position).unwrap_or_default();
         if earlier.is_empty() {
@@ -836,9 +713,9 @@ impl CutWalk {
         let owned = owned_planes(design, solved);
         self.facets = split_planes(&owned.planes, &owned.owner, design.tiers.len()).1;
         self.schedule = owned.schedule;
-        // The walk takes the shared solids of the moved stone (the store keeps them by content,
-        // so a stone seen before keeps its own) and never reads a solid of the stone it had.
-        self.solids = shared(&self.closing, &self.facets, &self.order, self.size);
+        // The walk takes empty solids for the moved stone and never reads a solid of the stone
+        // it had.
+        self.solids = Solids::new(self.order.len());
     }
 }
 
@@ -849,23 +726,25 @@ mod pick;
 mod reanchor;
 mod snap_offset;
 mod solids;
-
-#[cfg(test)]
-pub(in crate::design) use self::solids::clear_store;
+mod stone_walk;
+mod types;
 
 pub use pick::{
     MeetPickBlock, MeetPickLoss, MeetPickState, PickCorner, PickedFacet, TierMeetPick,
     TierMeetPickMap,
 };
 pub use reanchor::MeetTarget;
+pub use stone_walk::StoneWalk;
+pub use types::{CutMeet, CutMeetAnchor, CutMeets, MeetPlace, SnapMove, SnapReport};
 
 #[cfg(test)]
 mod tests;
 
-/// The tests of [`MeetPlace`]: where the points of each tier's meet lie, on the published
-/// Pentalume and on synthetic targets for the cases a real design has no tier for.
 #[cfg(test)]
 mod place_tests;
+
+#[cfg(test)]
+mod brute_force_tests;
 
 #[cfg(test)]
 mod shared_tests;

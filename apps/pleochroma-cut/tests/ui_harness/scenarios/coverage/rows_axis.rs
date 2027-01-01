@@ -10,41 +10,14 @@
 //! handlers answer "nothing here" and must neither panic nor change the design; the passes of
 //! `states_axis.rs` and `planner_axis.rs` drive them with an axis on screen.
 
-use super::table::{Invoke, Row, Setup};
+use super::{
+    common::design_with_axis,
+    table::{Invoke, Row, Setup},
+};
 use crate::support::app::{pump, wait_until};
 use pleochroma_cut::*;
 use slint::{ComponentHandle, Model};
 use std::time::Duration;
-
-// ---------------------------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------------------------
-
-/// Gives the editor's design the material containing `wanted` (lower case) and waits until the
-/// Stone tab offers a crystal axis for it.
-fn use_material(ui: &MainWindow, wanted: &str) -> Result<(), String> {
-    let name = ui
-        .global::<ViewportModel>()
-        .get_material_options()
-        .iter()
-        .find(|name| name.to_lowercase().contains(wanted))
-        .ok_or_else(|| format!("the app offers no {wanted} material"))?;
-    let editor = ui.global::<EditorModel>();
-    let code = editor.invoke_apply_named_material(name, 0.0);
-    if code != 0 {
-        return Err(format!("the design did not take {wanted} (answer {code})"));
-    }
-    let _ = wait_until(Duration::from_secs(10), || !editor.get_solve_running());
-    pump(300);
-    let settings = ui.global::<SettingsModel>();
-    if wait_until(Duration::from_secs(10), || {
-        settings.get_c_axis_override_available()
-    }) {
-        Ok(())
-    } else {
-        Err(format!("a {wanted} offers no crystal axis"))
-    }
-}
 
 // ---------------------------------------------------------------------------------------------
 // Editor group, checked rows
@@ -52,7 +25,7 @@ fn use_material(ui: &MainWindow, wanted: &str) -> Result<(), String> {
 
 /// "In the Table Plane" on a sapphire: "Set for This Stone" is on and the tilt is 90 degrees.
 fn geometry_preset(ui: &MainWindow) -> Result<(), String> {
-    use_material(ui, "sapphire")?;
+    design_with_axis(ui, "sapphire")?;
     ui.global::<CrystalAxisModel>()
         .invoke_geometry_preset_chosen(1);
     pump(300);
@@ -69,7 +42,7 @@ fn geometry_preset(ui: &MainWindow) -> Result<(), String> {
 
 /// "Best Blue Face-Up" on a tanzanite: "Set for This Stone" is on and the Second Axis is set too.
 fn color_preset(ui: &MainWindow) -> Result<(), String> {
-    use_material(ui, "tanzanite")?;
+    design_with_axis(ui, "tanzanite")?;
     let axis = ui.global::<CrystalAxisModel>();
     axis.invoke_refresh();
     if !wait_until(Duration::from_secs(10), || {
@@ -90,7 +63,7 @@ fn color_preset(ui: &MainWindow) -> Result<(), String> {
 
 /// A Second Axis turn of 40 degrees on a tanzanite: the switch is on and holds the turn.
 fn second_axis(ui: &MainWindow) -> Result<(), String> {
-    use_material(ui, "tanzanite")?;
+    design_with_axis(ui, "tanzanite")?;
     let axis = ui.global::<CrystalAxisModel>();
     axis.invoke_second_axis_changed(true, 40.0);
     pump(300);
@@ -145,6 +118,7 @@ const AXIS_PLANNER_SHARED: &[Row] = rows!(RoughPlannerWindow, Planner, Planner, 
     RoughPlanModel.invoke_axis_unknown();
     RoughPlanModel.invoke_rule_edit(Default::default(), Default::default(), slint::SharedString::default());
     RoughPlanModel.invoke_stone_action(Default::default(), Default::default(), slint::SharedString::default());
+    RoughPlanModel.invoke_stone_reason_edited(Default::default(), slint::SharedString::default());
 );
 
 /// Planner setup, Planner window, fresh state per row: Align to Face leaves the view waiting for

@@ -7,6 +7,7 @@ use crate::verdict::{
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::TierId;
+use std::collections::BTreeSet;
 
 fn entry(id: u64, index: usize, label: &str, vanished: usize, total: usize) -> VanishEntry {
     VanishEntry {
@@ -19,7 +20,19 @@ fn entry(id: u64, index: usize, label: &str, vanished: usize, total: usize) -> V
 }
 
 fn snapshot(entries: Vec<VanishEntry>) -> VanishSnapshot {
-    VanishSnapshot { tiers: entries }
+    let present = entries.iter().map(|entry| entry.id).collect();
+    VanishSnapshot {
+        tiers: entries,
+        present,
+    }
+}
+
+/// A snapshot with the given vanished entries and the given tier ids as the tiers present.
+fn snapshot_with(entries: Vec<VanishEntry>, present_ids: &[u64]) -> VanishSnapshot {
+    VanishSnapshot {
+        tiers: entries,
+        present: present_ids.iter().map(|&id| TierId(id)).collect(),
+    }
 }
 
 fn notice(before: &[VanishEntry], after: &[VanishEntry]) -> Option<VanishNotice> {
@@ -60,9 +73,43 @@ fn a_partial_vanish_that_grows_counts_only_the_growth() {
 }
 
 #[test]
-fn a_partial_vanish_that_becomes_total_says_all() {
+fn a_partial_vanish_that_becomes_total_counts_the_last_facets() {
     let found = notice(&[entry(7, 3, "P2", 2, 8)], &[entry(7, 3, "P2", 8, 8)]).expect("a notice");
-    assert_eq!(found.text, "This cut away P2: all 8 of its facets.");
+    assert_eq!(
+        found.text,
+        "This cut away the last 6 of the 8 facets of P2."
+    );
+    assert_eq!(found.select_tier, 3);
+    assert_eq!(found.select_label, "P2");
+}
+
+#[test]
+fn a_tier_the_edit_added_is_not_said_to_be_cut_away() {
+    let before = snapshot_with(Vec::new(), &[1]);
+    let after = snapshot_with(vec![entry(9, 4, "P9", 8, 8)], &[1, 9]);
+    let found = vanish_notice(&before, &after).expect("a notice");
+    assert_eq!(found.text, "P9 does not reach the stone's surface yet.");
+    assert_eq!(found.select_tier, 4);
+    assert_eq!(found.select_label, "P9");
+
+    // Several added tiers read plural; the cut sentence of the edit comes first.
+    let before = snapshot_with(vec![entry(1, 0, "P2", 2, 8)], &[1, 2]);
+    let after = snapshot_with(
+        vec![
+            entry(1, 0, "P2", 8, 8),
+            entry(9, 4, "P9", 8, 8),
+            entry(10, 5, "P10", 3, 4),
+        ],
+        &[1, 2, 9, 10],
+    );
+    let found = vanish_notice(&before, &after).expect("a notice");
+    assert_eq!(
+        found.text,
+        "This cut away the last 6 of the 8 facets of P2. P9 and P10 do not reach the stone's \
+         surface yet."
+    );
+    assert_eq!(found.select_tier, 0, "the cut tier is selected first");
+    assert_eq!(found.select_label, "P2");
 }
 
 #[test]
@@ -79,9 +126,9 @@ fn a_removed_tier_gives_no_notice() {
 }
 
 #[test]
-fn a_removed_tier_does_not_hide_a_new_vanish() {
+fn a_removed_tier_does_not_hide_a_new_vanish_on_a_tier_the_edit_added() {
     let found = notice(&[entry(7, 3, "P2", 8, 8)], &[entry(9, 4, "P3", 8, 8)]).expect("a notice");
-    assert_eq!(found.text, "This cut away P3: all 8 of its facets.");
+    assert_eq!(found.text, "P3 does not reach the stone's surface yet.");
     assert_eq!(found.select_tier, 4);
 }
 
@@ -104,7 +151,7 @@ fn an_unchanged_tier_next_to_a_new_one_is_not_named() {
         &[entry(1, 1, "G1", 8, 8), entry(2, 4, "P2", 1, 1)],
     )
     .expect("a notice");
-    assert_eq!(found.text, "This cut away P2.");
+    assert_eq!(found.text, "P2 does not reach the stone's surface yet.");
     assert_eq!(found.select_tier, 4);
 }
 
@@ -169,6 +216,11 @@ fn snapshot_reads_the_vanishing_findings_in_schedule_order() {
     assert_eq!((snap.tiers[0].vanished, snap.tiers[0].total), (3, 3));
     assert_eq!(snap.tiers[1].label, "C");
     assert_eq!((snap.tiers[1].vanished, snap.tiers[1].total), (1, 4));
+    // Every tier of the design is listed as present, vanished or not.
+    let every: BTreeSet<TierId> = (0..design.tiers.len())
+        .filter_map(|index| design.tier_id_at(index))
+        .collect();
+    assert_eq!(snap.present, every);
 }
 
 #[test]
@@ -187,10 +239,14 @@ fn snapshot_prefers_the_verdicts_display_names() {
 }
 
 #[test]
-fn snapshot_of_inputs_without_findings_is_empty() {
+fn snapshot_of_inputs_without_findings_has_no_entries_but_lists_the_tiers() {
     let design = design_with(vec![tier("A", 30.0, MeetConstraint::MeetExisting, &[0.0])]);
     let snap = vanish_snapshot(&design, &VerdictInputs::default());
-    assert_eq!(snap, VanishSnapshot::default());
+    assert!(snap.tiers.is_empty(), "no findings make no entries");
+    assert_eq!(
+        snap.present,
+        [design.tier_id_at(0).expect("the tier has an id")].into()
+    );
 }
 
 #[test]

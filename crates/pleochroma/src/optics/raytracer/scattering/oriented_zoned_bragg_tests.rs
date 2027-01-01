@@ -7,19 +7,19 @@
 use super::{
     super::{
         NUM_CHANNELS,
-        absorption::channel_absorption_alphas_assigned,
+        absorption::channel_absorption_alphas_solved,
         camera::{Camera, Ray},
         environment::LightingPreset,
         refraction::{RayMaterialContext, build_ray_wavelength_cache},
         sampling::hash_u32,
-        transport::trace_spectral_ray,
+        transport::{TraceRay, trace_spectral_ray},
         zoned::{ZoneAlphas, ZonedCache, optical_depths_spectral},
     },
     delta_tracking::{
         BRAGG_MOSAIC_U_STREAM, BRAGG_MOSAIC_V_STREAM, BraggEvent, BraggScatter, TrackSegment, draw,
         maybe_scatter_oriented_bragg, track_bragg,
     },
-    oriented::OrientedMedium,
+    oriented::{OrientedMedium, OrientedSegment},
     oriented_zoned::{maybe_scatter_oriented_zoned, maybe_scatter_oriented_zoned_bragg},
 };
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
         absorption::{AbsorptionBand, AbsorptionTensor},
         inclusions::{
             FamilyKind, InclusionSet, ResolvedFamily,
-            bragg::{BraggStructure, StructureSpec, bragg_reflect},
+            bragg::{BraggParams, BraggStructure, StructureSpec, bragg_reflect},
             domains::domain_at,
         },
         materials::GemMaterial,
@@ -49,8 +49,8 @@ fn band(center_nm: f32, width_nm: f32, peak_per_mm: f32) -> ZoneAbsorption {
     )]))
 }
 
-/// The bicolour zoning: the base zone absorbs red, the half space `x > 0` absorbs blue.
-fn bicolour_zoning() -> ZonedAbsorption {
+/// The bicolor zoning: the base zone absorbs red, the half space `x > 0` absorbs blue.
+fn bicolor_zoning() -> ZonedAbsorption {
     ZonedAbsorption {
         frame: ZoneFrame::IDENTITY,
         base: band(620.0, 50.0, 0.25),
@@ -70,10 +70,10 @@ fn probe(name: &str) -> GemMaterial {
     GemMaterial::new_custom(name, 1.76, 0.0, 0.0, [0.0, 0.0, 0.0])
 }
 
-/// A two-zone host (the bicolour) at [`SCALE`].
+/// A two-zone host (the bicolor) at [`SCALE`].
 fn two_zone_host() -> GemMaterial {
     probe("two zones")
-        .with_zoning(bicolour_zoning())
+        .with_zoning(bicolor_zoning())
         .with_absorption_path_scale(SCALE)
 }
 
@@ -132,7 +132,7 @@ fn with_zoned<R>(
     let ctx = context(material);
     let cache = build_ray_wavelength_cache(&ctx);
     let zoned = cache.zoned.as_ref().expect("a zoned cache");
-    let alphas = zoned.zone_alphas(&ctx, &cache, k_hat, false);
+    let alphas = zoned.zone_alphas_solved(&ctx, &cache, k_hat, false, None);
     f(zoned, &alphas)
 }
 
@@ -155,21 +155,30 @@ fn uniform_structure(
     r0: f32,
     mosaic: f32,
 ) -> BraggStructure {
-    BraggStructure::new(
-        7,
-        cell,
-        (lambda_nm, lambda_nm),
-        0.06,
-        1.0,
-        r0,
+    BraggStructure::new(BraggParams {
+        seed: 7,
+        cell_size: cell,
+        lambda_range_nm: (lambda_nm, lambda_nm),
+        purity: 0.06,
+        coverage: 1.0,
+        peak_reflectance: r0,
         mosaic,
         normal,
-    )
+    })
 }
 
 /// An opal-like structure: many small domains with random normals and colors.
 fn varied_structure() -> BraggStructure {
-    BraggStructure::new(11, 0.25, (450.0, 650.0), 0.3, 1.0, 0.95, 0.3, Vec3::ZERO)
+    BraggStructure::new(BraggParams {
+        seed: 11,
+        cell_size: 0.25,
+        lambda_range_nm: (450.0, 650.0),
+        purity: 0.3,
+        coverage: 1.0,
+        peak_reflectance: 0.95,
+        mosaic: 0.3,
+        normal: Vec3::ZERO,
+    })
 }
 
 /// `a` and `b` agree within the relative `tol` (with an absolute floor of `tol * floor`).
@@ -182,7 +191,16 @@ fn close(a: f32, b: f32, tol: f32, floor: f32) -> bool {
 /// event, the same Stokes vectors and path pdfs.
 #[test]
 fn no_reflecting_domain_is_bit_identical_to_the_zoned_estimator() {
-    let structure = BraggStructure::new(5, 0.2, (500.0, 600.0), 0.05, 0.0, 0.5, 0.0, Vec3::ZERO);
+    let structure = BraggStructure::new(BraggParams {
+        seed: 5,
+        cell_size: 0.2,
+        lambda_range_nm: (500.0, 600.0),
+        purity: 0.05,
+        coverage: 0.0,
+        peak_reflectance: 0.5,
+        mosaic: 0.0,
+        normal: Vec3::ZERO,
+    });
     let set = silk().with_structure(structure);
     let host = two_zone_host();
     let k_hat = Vec3::new(1.0, 0.2, 0.3).normalize();
@@ -205,26 +223,20 @@ fn no_reflecting_domain_is_bit_identical_to_the_zoned_estimator() {
             for rng_seed in 0..64u32 {
                 let ((mut stokes_a, mut pdf_a), (mut stokes_b, mut pdf_b)) =
                     (fresh_state(), fresh_state());
-                let plain = maybe_scatter_oriented_zoned(
-                    &medium,
-                    zoned,
-                    alphas,
+                let segment = OrientedSegment {
+                    medium: &medium,
                     ray,
                     hit_t,
                     rng_seed,
                     bounce,
-                    &mut stokes_a,
-                    &mut pdf_a,
-                );
+                };
+                let plain =
+                    maybe_scatter_oriented_zoned(segment, zoned, alphas, &mut stokes_a, &mut pdf_a);
                 let with_structure = maybe_scatter_oriented_zoned_bragg(
-                    &medium,
+                    segment,
                     &structure,
                     zoned,
                     alphas,
-                    ray,
-                    hit_t,
-                    rng_seed,
-                    bounce,
                     &mut stokes_b,
                     &mut pdf_b,
                 );
@@ -311,7 +323,7 @@ fn a_single_covering_zone_matches_the_homogeneous_bragg_estimator() {
     let k_hat = Vec3::new(1.0, 0.2, 0.3).normalize();
     let ctx_plain = context(&plain);
     let cache_plain = build_ray_wavelength_cache(&ctx_plain);
-    let alphas = channel_absorption_alphas_assigned(&ctx_plain, &cache_plain, k_hat, false);
+    let alphas = channel_absorption_alphas_solved(&ctx_plain, &cache_plain, k_hat, false, None);
     let medium = OrientedMedium {
         set: &set,
         sigma_hg_model: 0.1,
@@ -333,26 +345,25 @@ fn a_single_covering_zone_matches_the_homogeneous_bragg_estimator() {
         for rng_seed in 0..trials {
             let ((mut stokes_h, mut pdf_h), (mut stokes_z, mut pdf_z)) =
                 (fresh_state(), fresh_state());
-            let homogeneous = maybe_scatter_oriented_bragg(
-                &medium,
-                &structure,
-                &alphas,
+            let segment = OrientedSegment {
+                medium: &medium,
                 ray,
                 hit_t,
                 rng_seed,
-                0,
+                bounce: 0,
+            };
+            let homogeneous = maybe_scatter_oriented_bragg(
+                segment,
+                &structure,
+                &alphas,
                 &mut stokes_h,
                 &mut pdf_h,
             );
             let zoned_event = maybe_scatter_oriented_zoned_bragg(
-                &medium,
+                segment,
                 &structure,
                 zoned,
                 zone_alphas,
-                ray,
-                hit_t,
-                rng_seed,
-                0,
                 &mut stokes_z,
                 &mut pdf_z,
             );
@@ -418,14 +429,16 @@ fn a_reflection_in_a_two_zone_host_weighs_each_channel_by_its_zoned_depth() {
         for seed in 0..256u32 {
             let (mut stokes, mut path_pdf) = fresh_state();
             let Some(found) = maybe_scatter_oriented_zoned_bragg(
-                &medium,
+                OrientedSegment {
+                    medium: &medium,
+                    ray,
+                    hit_t,
+                    rng_seed: seed,
+                    bounce,
+                },
                 &structure,
                 zoned,
                 zone_alphas,
-                ray,
-                hit_t,
-                seed,
-                bounce,
                 &mut stokes,
                 &mut path_pdf,
             ) else {
@@ -498,14 +511,10 @@ fn a_reflection_in_a_two_zone_host_weighs_each_channel_by_its_zoned_depth() {
 }
 
 /// The mean and the standard error of the mean of `n` samples from their sum and sum of squares.
-#[expect(
-    clippy::suboptimal_flops,
-    clippy::suspicious_operation_groupings,
-    reason = "test arithmetic written as the formula"
-)]
 fn mean_and_se(sum: f64, sum_sq: f64, n: f64) -> (f64, f64) {
     let mean = sum / n;
-    let var = (sum_sq / n - mean * mean).max(0.0);
+    let mean_sq = mean * mean;
+    let var = (sum_sq / n - mean_sq).max(0.0);
     (mean, (var / n).sqrt())
 }
 
@@ -547,14 +556,16 @@ fn survival_is_unbiased_through_a_zoned_host_with_a_uniform_structure() {
         for i in 0..trials {
             let (mut stokes, mut path_pdf) = fresh_state();
             let event = maybe_scatter_oriented_zoned_bragg(
-                &medium,
+                OrientedSegment {
+                    medium: &medium,
+                    ray,
+                    hit_t: length,
+                    rng_seed: seeds(i),
+                    bounce: 1,
+                },
                 &structure,
                 zoned,
                 zone_alphas,
-                ray,
-                length,
-                seeds(i),
-                1,
                 &mut stokes,
                 &mut path_pdf,
             );
@@ -591,7 +602,7 @@ fn zoned_opal(structured: bool) -> GemMaterial {
     let name = "Precious Opal (White)";
     let opal = GemMaterial::by_name(name)
         .expect("\"Precious Opal (White)\" is a built-in material")
-        .with_zoning(bicolour_zoning())
+        .with_zoning(bicolor_zoning())
         .with_absorption_path_scale(SCALE)
         .with_structure_spec(
             &StructureSpec::default_for(name).expect("the opal has a default structure"),
@@ -609,7 +620,7 @@ fn total_radiance(material: &GemMaterial) -> Vec3 {
     const GRID: usize = 10;
     const SAMPLES: u32 = 4;
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let mut sum = Vec3::ZERO;
     for iy in 0..GRID {
         for ix in 0..GRID {
@@ -618,13 +629,15 @@ fn total_radiance(material: &GemMaterial) -> Vec3 {
                 let pixel_id = u32::try_from(iy * GRID + ix).expect("a small grid");
                 let seed = hash_u32(pixel_id ^ hash_u32(s ^ 0x0A_A1));
                 let radiance = trace_spectral_ray(
-                    ray,
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces: 16,
+                        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+                        rng_seed: seed,
+                        hero_rand: crate::optics::raytracer::unit_from_u32(hash_u32(seed)),
+                    },
                     &planes,
                     material,
-                    16,
-                    LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
-                    seed,
-                    (hash_u32(seed) as f32) / 4_294_967_295.0,
                     None,
                 );
                 assert!(
@@ -636,6 +649,78 @@ fn total_radiance(material: &GemMaterial) -> Vec3 {
         }
     }
     sum
+}
+
+/// On a pass (no reflecting domain) the zoned Bragg estimator computes the segment's
+/// flight and the whole-segment optical depth from the same geometric profile.
+/// The plain and Bragg routes each perform one geometric pass for the same draw.
+#[test]
+fn the_zoned_bragg_pass_computes_the_flight_once() {
+    use crate::optics::zoning::FLIGHT_GEOMETRY_PASSES;
+
+    let structure = BraggStructure::new(BraggParams {
+        seed: 5,
+        cell_size: 0.2,
+        lambda_range_nm: (500.0, 600.0),
+        purity: 0.05,
+        coverage: 0.0,
+        peak_reflectance: 0.5,
+        mosaic: 0.0,
+        normal: Vec3::ZERO,
+    });
+    let set = silk().with_structure(structure);
+    let host = two_zone_host();
+    let k_hat = Vec3::new(1.0, 0.2, 0.3).normalize();
+    let ray = Ray {
+        origin: Vec3::new(-0.2, 0.1, -0.9),
+        dir: k_hat,
+    };
+    let medium = OrientedMedium {
+        set: &set,
+        sigma_hg_model: 0.1,
+        g: 0.3,
+        lambdas: &LAMBDAS,
+        hero_idx: 0,
+        path_scale: SCALE,
+    };
+    let evaluations = || FLIGHT_GEOMETRY_PASSES.with(std::cell::Cell::get);
+    let mut scattered = 0;
+    with_zoned(&host, k_hat, |zoned, alphas| {
+        for rng_seed in 0..32u32 {
+            let (mut stokes, mut pdf) = fresh_state();
+            let before = evaluations();
+            let segment = OrientedSegment {
+                medium: &medium,
+                ray,
+                hit_t: 1.8,
+                rng_seed,
+                bounce: 1,
+            };
+            let plain = maybe_scatter_oriented_zoned(segment, zoned, alphas, &mut stokes, &mut pdf);
+            let plain_count = evaluations() - before;
+            let (mut stokes, mut pdf) = fresh_state();
+            let before = evaluations();
+            let _ = maybe_scatter_oriented_zoned_bragg(
+                segment,
+                &structure,
+                zoned,
+                alphas,
+                &mut stokes,
+                &mut pdf,
+            );
+            let bragg_count = evaluations() - before;
+            assert_eq!(
+                plain_count, 1,
+                "seed {rng_seed}: one geometric pass per flight"
+            );
+            assert_eq!(
+                bragg_count, plain_count,
+                "seed {rng_seed}: the Bragg pass repeated the flight"
+            );
+            scattered += usize::from(plain.is_some());
+        }
+    });
+    assert!(scattered > 0, "the scatter branch must be exercised too");
 }
 
 /// The whole tracer renders a zoned opal finite everywhere, and its Bragg structure changes the

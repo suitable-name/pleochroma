@@ -28,14 +28,13 @@ struct Vertex {
     score: f32,
 }
 
-/// What [`run_polish`] found: the best point in the simplex when it stopped, that
-/// point's score, how many times the scoring closure was called, and whether
-/// cancellation cut the search short. The caller decides whether `score` actually
-/// improves on the coordinate stage's own result before adopting it -- this type
-/// makes no such judgment itself.
+/// What [`run_polish`] spent: how many times the scoring closure was called, and whether
+/// cancellation cut the search short.
+///
+/// The best point is not returned: the caller's scoring closure sees every point the simplex
+/// scores and keeps the states it adopts (the polish stage keeps the best accepted design),
+/// so a result point would only be a second copy that production never reads.
 pub(super) struct PolishResult {
-    pub(super) point: Vec<f64>,
-    pub(super) score: f32,
     pub(super) evaluations: usize,
     pub(super) cancelled: bool,
 }
@@ -116,14 +115,7 @@ pub(super) fn run_polish(
         }
     };
 
-    vertices.sort_by(|a, b| a.score.total_cmp(&b.score));
-    let best = vertices
-        .into_iter()
-        .next()
-        .expect("a simplex always has at least one vertex (starting_point itself)");
     PolishResult {
-        point: best.point,
-        score: best.score,
         evaluations,
         cancelled,
     }
@@ -323,3 +315,6 @@ fn simplex_spread(vertices: &[Vertex]) -> f64 {
     }
     spread
 }
+
+#[cfg(test)]
+mod tests;

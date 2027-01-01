@@ -12,53 +12,42 @@
 //! ([`legacy_migration_edits`]).
 
 use crate::{
-    CrystalAxisModel, MainWindow, SettingsModel,
+    CrystalAxisModel, EditorModel, MainWindow, SettingsModel,
     bridge::{
         render_effects::inclusion_second_axis,
-        render_thread::{RenderContext, resolve_material_with_override},
+        render_thread::RenderContext,
     },
     gui::{optics::c_axis, tutorial_events::raise},
 };
 use glam::Vec3;
-use pleochroma::{optics::materials::GemMaterial, render_setup::inclusion_scale};
+use pleochroma::optics::materials::GemMaterial;
+use pleochroma::render_setup::inclusion_scale;
 use pleochroma_cut_core::{Design, Edit, StoneRenderEffects};
 use pleochroma_editor::{guide::viewing_events as events, stone_orientation::orientation_override};
 use pleochroma_net::scene::effects::EdgeSpec;
 use slint::ComponentHandle;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A stored render-effect value (f64 in the design) at the f32 precision the render
 /// context and the Slint controls use.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "render effects are small bounded values (angles, radii, sigma); f32 is the render and control precision"
-)]
-const fn to_f32(value: f64) -> f32 {
-    value as f32
+fn to_f32(value: f64) -> f32 {
+    pleochroma::cast::f64_to_f32(value)
 }
 
-/// Set by a Stone-tab control while its change is shown but not yet written to the design.
-static LIVE_EDIT_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// Serialises the tests that touch the process-wide pending flag.
-#[cfg(test)]
-pub(in crate::gui) static PENDING_FLAG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// A control changed the picture and its commit to the design is still to come.
-pub(in crate::gui) fn mark_live_edit_pending() {
-    LIVE_EDIT_PENDING.store(true, Ordering::SeqCst);
+/// A control changed this window's design and its commit is pending.
+pub(in crate::gui) fn mark_live_edit_pending(ui: &MainWindow) {
+    ui.global::<EditorModel>()
+        .set_live_effect_edit_pending(true);
 }
 
-/// The pending live edit was committed (or dropped).
-pub(in crate::gui) fn clear_live_edit_pending() {
-    LIVE_EDIT_PENDING.store(false, Ordering::SeqCst);
+/// The window's pending live edit was committed or dropped.
+pub(in crate::gui) fn clear_live_edit_pending(ui: &MainWindow) {
+    ui.global::<EditorModel>()
+        .set_live_effect_edit_pending(false);
 }
 
-/// Whether a live edit waits for its commit: the editor refresh must not push the design's
-/// effects over the controls meanwhile.
 #[must_use]
-pub(in crate::gui) fn live_edit_pending() -> bool {
-    LIVE_EDIT_PENDING.load(Ordering::SeqCst)
+pub(in crate::gui) fn live_edit_pending(ui: &MainWindow) -> bool {
+    ui.global::<EditorModel>().get_live_effect_edit_pending()
 }
 
 /// The effects the Stone tab's controls show, as the design's own type. Read from the controls
@@ -74,6 +63,29 @@ pub(in crate::gui) fn effects_from_controls(
     ui: &MainWindow,
     base: &StoneRenderEffects,
 ) -> StoneRenderEffects {
+    read_render_values(ui)
+        .with_physics_of(&super::physics_effects_ui::physics_from_controls(ui, base))
+}
+
+pub(in crate::gui) struct CapturedEffects {
+    render: StoneRenderEffects,
+    physics: super::physics_effects_ui::PhysicsControls,
+}
+
+impl CapturedEffects {
+    pub(in crate::gui) fn read(ui: &MainWindow) -> Self {
+        Self {
+            render: read_render_values(ui),
+            physics: super::physics_effects_ui::PhysicsControls::read(ui),
+        }
+    }
+
+    pub(in crate::gui) fn to_effects(&self, base: &StoneRenderEffects) -> StoneRenderEffects {
+        self.render.with_physics_of(&self.physics.to_effects(base))
+    }
+}
+
+fn read_render_values(ui: &MainWindow) -> StoneRenderEffects {
     let settings = ui.global::<SettingsModel>();
     let axis = ui.global::<CrystalAxisModel>();
     StoneRenderEffects::from_render_values(pleochroma_cut_core::RenderValues {
@@ -88,7 +100,6 @@ pub(in crate::gui) fn effects_from_controls(
         girdle_frosted: settings.get_girdle_frosted(),
         edge_rounding_radius: settings.get_edge_rounding_radius(),
     })
-    .with_physics_of(&super::physics_effects_ui::physics_from_controls(ui, base))
 }
 
 /// The Second Axis turn the Stone tab's controls stand for: the value of the turn control while
@@ -108,85 +119,65 @@ pub(in crate::gui) fn second_controls_for(effects: &StoneRenderEffects) -> (bool
         .map_or((false, 0.0), |turn| (true, to_f32(turn)))
 }
 
-/// The orientation `effects` gives the material the context traces (`None` unless the design's
-/// override is on and the material is anisotropic): the Crystal Axis and the optional Second
-/// Axis, exactly as the scoring scenes resolve them (`stone_orientation::orientation_override`).
-/// Resolving the material is only paid for while the override is on.
-fn context_orientation(
-    ctx: &RenderContext,
-    effects: &StoneRenderEffects,
-) -> Option<(Vec3, Option<Vec3>)> {
-    if !effects.c_axis_override_enabled {
-        return None;
-    }
-    let material: GemMaterial = resolve_material_with_override(
-        &GemMaterial::all_materials(),
-        &ctx.custom_materials,
-        ctx.material_override.as_ref(),
-        &ctx.material_name,
-    )?;
+/// The axes that follow from the Crystal Axis of `effects` and the traced material.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct DerivedAxes {
+    /// The Second Axis the render carries: a biaxial stone, or one whose material has inclusion
+    /// families.
+    alpha: Option<Vec3>,
+    /// The axis the silk of a uniaxial stone turns about.
+    silk: Option<[f32; 3]>,
+}
+
+/// The axes `effects` gives `material`. Both are `None` unless the design's override is on and
+/// there is a material. The orientation is the one the scoring scenes resolve
+/// (`stone_orientation::orientation_override`).
+fn derived_axes(material: Option<&GemMaterial>, effects: &StoneRenderEffects) -> DerivedAxes {
+    let Some(material) = material.filter(|_| effects.c_axis_override_enabled) else {
+        return DerivedAxes::default();
+    };
     // Only a biaxial stone has a Second Axis for the optics, and a uniaxial stone whose material
     // carries inclusion families reads it as the Silk Turn those families are rebased with
     // (`render_setup::apply_material_overrides`; the web passes it for every stone). For any
     // other material the render ignores it, so keeping it out of the context keeps a turn from
     // restarting an unchanged render.
     let reads_alpha = material.biaxial_delta_beta_alpha.is_some() || material.inclusions.is_some();
-    orientation_override(effects, &material)
-        .map(|(gamma, alpha)| (gamma, alpha.filter(|_| reads_alpha)))
-}
-
-/// The Second Axis (alpha) the render context should carry for `effects`: only a biaxial stone,
-/// or one whose material carries inclusion families, with the override on has one. The live
-/// Stone-tab handlers call this after changing the Crystal Axis, because alpha is derived from
-/// it.
-#[must_use]
-pub(in crate::gui) fn alpha_override_for(
-    ctx: &RenderContext,
-    effects: &StoneRenderEffects,
-) -> Option<Vec3> {
-    context_orientation(ctx, effects).and_then(|(_, alpha)| alpha)
-}
-
-/// The stored Second Axis the silk of a uniaxial stone reads as its turn, for the effects'
-/// Crystal Axis: `None` unless the override is on and the material is uniaxial (a biaxial stone
-/// carries its own).
-fn inclusion_second_axis_for(
-    ctx: &RenderContext,
-    effects: &StoneRenderEffects,
-) -> Option<[f32; 3]> {
-    if !effects.c_axis_override_enabled {
-        return None;
+    DerivedAxes {
+        alpha: orientation_override(effects, material)
+            .and_then(|(_, alpha)| alpha.filter(|_| reads_alpha)),
+        silk: inclusion_second_axis(effects, material).map(|axis| axis.to_array()),
     }
-    let material: GemMaterial = resolve_material_with_override(
-        &GemMaterial::all_materials(),
-        &ctx.custom_materials,
-        ctx.material_override.as_ref(),
-        &ctx.material_name,
-    )?;
-    inclusion_second_axis(effects, &material).map(|axis| axis.to_array())
 }
 
-/// Brings the Second Axis the context's silk reads in line with `effects`' Crystal Axis and the
-/// material the context traces (a no-op without inclusions). The Second Axis derives from both,
-/// so the live Stone-tab handlers and a material change call this after changing either.
-pub(in crate::gui) fn refresh_inclusion_axis(
-    ctx: &mut RenderContext,
-    effects: &StoneRenderEffects,
-) {
+/// Writes `axes` into the context; the silk's axis only for a context that has inclusions.
+const fn set_derived(ctx: &mut RenderContext, axes: DerivedAxes) {
+    ctx.alpha_axis_override = axes.alpha;
     if ctx.scene_effects.inclusions.is_some() {
-        ctx.scene_effects.inclusion_second_axis = inclusion_second_axis_for(ctx, effects);
+        ctx.scene_effects.inclusion_second_axis = axes.silk;
     }
+}
+
+/// Brings both derived axes of the context in line with `effects`' Crystal Axis and the material
+/// the context traces. The live Stone-tab handlers and a material change call this after
+/// changing either.
+pub(super) fn follow_crystal_axis(ctx: &mut RenderContext, effects: &StoneRenderEffects) {
+    let axes = derived_axes(ctx.base_material(), effects);
+    set_derived(ctx, axes);
 }
 
 /// Whether the render physics the context carries is `effects`' own: the inclusions, the
-/// play-of-color, the abraded edge and (while inclusions are on) the Second Axis they read.
-fn physics_matches(ctx: &RenderContext, effects: &StoneRenderEffects) -> bool {
+/// play-of-color, the abraded edge and (while inclusions are on) the Second Axis they read,
+/// `silk`.
+fn physics_matches(
+    ctx: &RenderContext,
+    effects: &StoneRenderEffects,
+    silk: Option<[f32; 3]>,
+) -> bool {
     let held = &ctx.scene_effects;
     held.inclusions == effects.inclusion_spec()
         && held.structure == effects.structure_spec()
         && held.edge == EdgeSpec::from_abrasion(&effects.edge_abrasion())
-        && (effects.inclusions.is_none()
-            || held.inclusion_second_axis == inclusion_second_axis_for(ctx, effects))
+        && (effects.inclusions.is_none() || held.inclusion_second_axis == silk)
 }
 
 /// Whether two optional directions are the same vector (to a tolerance far below a slider step).
@@ -216,12 +207,13 @@ pub(in crate::gui) fn context_matches(ctx: &RenderContext, effects: &StoneRender
         }
         _ => false,
     };
+    let axes = derived_axes(ctx.base_material(), effects);
     axis_matches
-        && same_direction(ctx.alpha_axis_override, alpha_override_for(ctx, effects))
+        && same_direction(ctx.alpha_axis_override, axes.alpha)
         && (ctx.inclusion_sigma_s - to_f32(effects.inclusion_sigma_s)).abs() <= EPS
-        && ctx.girdle_frosted == effects.girdle_frosted
+        && ctx.switches.girdle_frosted == effects.girdle_frosted
         && (ctx.edge_rounding_radius - to_f32(effects.edge_rounding_radius)).abs() <= EPS
-        && physics_matches(ctx, effects)
+        && physics_matches(ctx, effects, axes.silk)
 }
 
 /// Pushes `effects` into the render context (and marks it dirty so the render restarts): the
@@ -230,12 +222,8 @@ pub(in crate::gui) fn apply_effects_to_context(
     ctx: &mut RenderContext,
     effects: &StoneRenderEffects,
 ) {
-    apply_control_values_to_context(ctx, effects);
-    let second_axis = if effects.inclusions.is_some() {
-        inclusion_second_axis_for(ctx, effects)
-    } else {
-        None
-    };
+    let axes = write_control_values(ctx, effects);
+    let second_axis = axes.silk.filter(|_| effects.inclusions.is_some());
     ctx.set_design_physics(
         effects.inclusion_spec(),
         second_axis,
@@ -251,6 +239,12 @@ pub(in crate::gui) fn apply_control_values_to_context(
     ctx: &mut RenderContext,
     effects: &StoneRenderEffects,
 ) {
+    write_control_values(ctx, effects);
+}
+
+/// [`apply_control_values_to_context`], answering the derived axes it worked out.
+fn write_control_values(ctx: &mut RenderContext, effects: &StoneRenderEffects) -> DerivedAxes {
+    let axes = derived_axes(ctx.base_material(), effects);
     ctx.inclusion_sigma_s = to_f32(effects.inclusion_sigma_s);
     ctx.c_axis_override = effects.c_axis_override_enabled.then(|| {
         c_axis::angles_to_c_axis(
@@ -258,14 +252,14 @@ pub(in crate::gui) fn apply_control_values_to_context(
             to_f32(effects.c_axis_azimuth_deg),
         )
     });
-    ctx.alpha_axis_override = alpha_override_for(ctx, effects);
-    refresh_inclusion_axis(ctx, effects);
-    ctx.girdle_frosted = effects.girdle_frosted;
+    set_derived(ctx, axes);
+    ctx.switches.girdle_frosted = effects.girdle_frosted;
     ctx.edge_rounding_radius = to_f32(effects.edge_rounding_radius);
     // Color patterns that follow the Crystal Axis turn with it, whichever path set the axis
     // (the Stone tab, the overlay's handles, a reset, the editor refresh, a library row).
     crate::gui::color_pattern::follow::follow_context(ctx);
     ctx.dirty = true;
+    axes
 }
 
 /// Shows `effects` in the controls that mirror them. Setting a property from Rust does not
@@ -285,14 +279,6 @@ pub(in crate::gui) fn push_effects_to_controls(ui: &MainWindow, effects: &StoneR
     settings.set_girdle_frosted(effects.girdle_frosted);
     settings.set_edge_rounding_radius(to_f32(effects.edge_rounding_radius));
     super::physics_effects_ui::push_physics(ui, effects);
-}
-
-/// The undoable edit that sets `design`'s render effects to `effects`, or `None` when they
-/// already are exactly that (so an unchanged control writes no history entry).
-#[must_use]
-pub(in crate::gui) fn effects_edit(design: &Design, effects: StoneRenderEffects) -> Option<Edit> {
-    let effects = effects.sanitised();
-    (design.render_effects != effects).then_some(Edit::SetRenderEffects { effects })
 }
 
 /// Tells the open tutorial which Stone-tab effects a committed edit changed: the inclusion
@@ -315,7 +301,7 @@ pub(in crate::gui) fn raise_effect_events(
 }
 
 /// The edits that carry the legacy app-level stone values onto a design that has neither a
-/// `[render_effects]` table nor a girdle diameter (see
+/// `[render_effects]` table nor a girdle width (see
 /// `AppSettings::legacy_stone_defaults`): one `SetRenderEffects` when the legacy effects are
 /// not the default, one `SetGirdleDiameterMm` when a legacy width was set. Empty for a
 /// design that already has its own values.
@@ -342,7 +328,18 @@ pub(in crate::gui) fn legacy_migration_edits(
 mod tests {
     use super::*;
     use crate::settings::model::{AppSettings, SettingsFile};
-    use pleochroma_editor::EditorSession;
+    use pleochroma_editor::{EditorSession, stone_look::effects_edit};
+
+    /// Float-cast cleanup: the f64-to-f32 narrowing keeps ordinary
+    /// values, turns a value beyond f32 into infinity and keeps NaN as NaN.
+    #[test]
+    fn to_f32_narrows_without_the_as_operator_and_keeps_the_edges() {
+        assert_eq!(to_f32(0.5), 0.5_f32);
+        assert_eq!(to_f32(-90.0), -90.0_f32);
+        assert_eq!(to_f32(1.0e300), f32::INFINITY);
+        assert_eq!(to_f32(-1.0e300), f32::NEG_INFINITY);
+        assert!(to_f32(f64::NAN).is_nan());
+    }
 
     fn haze() -> StoneRenderEffects {
         StoneRenderEffects::from_render_values(pleochroma_cut_core::RenderValues {
@@ -412,7 +409,7 @@ mod tests {
             .map_or_default(|legacy| legacy_migration_edits(&second.design, &legacy));
         assert_eq!(later.len(), 0);
         // The legacy keys stay in the file, untouched and unread.
-        assert!(settings.girdle_frosted);
+        assert!(settings.stone_flags.girdle_frosted);
         assert_eq!(settings.stone_width_mm.to_bits(), 7.5f32.to_bits());
     }
 
@@ -589,5 +586,103 @@ mod tests {
             ..effects
         };
         assert!(!context_matches(&ctx, &other));
+    }
+
+    /// The one update path the live axis handlers share keeps the
+    /// Second Axis of the silk in step with the Crystal Axis, and clears it when the override
+    /// goes. Setting only `alpha_axis_override` would leave
+    /// `scene_effects.inclusion_second_axis` stale.
+    #[test]
+    fn the_axis_handlers_path_updates_and_clears_the_silk_second_axis() {
+        let mut ctx = RenderContext {
+            material_override: Some(uniaxial_with_families()),
+            ..RenderContext::default()
+        };
+        ctx.scene_effects.inclusions = Some(pleochroma::optics::inclusions::spec::InclusionSpec {
+            preset: "Fine Silk".to_owned(),
+            density: 0.5,
+            turn_deg: None,
+            sheen: None,
+            color: None,
+        });
+        let first = with_second_axis();
+        follow_crystal_axis(&mut ctx, &first);
+        let before = ctx.scene_effects.inclusion_second_axis;
+        assert!(
+            before.is_some(),
+            "the override gives the silk a Second Axis"
+        );
+        let turned = StoneRenderEffects {
+            c_axis_tilt_deg: 60.0,
+            ..first
+        };
+        follow_crystal_axis(&mut ctx, &turned);
+        assert_ne!(
+            ctx.scene_effects.inclusion_second_axis, before,
+            "follows the axis"
+        );
+        follow_crystal_axis(&mut ctx, &StoneRenderEffects::default());
+        assert_eq!(
+            ctx.scene_effects.inclusion_second_axis, None,
+            "cleared with the override"
+        );
+    }
+
+    #[test]
+    fn both_derived_axes_follow_the_material_and_the_override() {
+        let built_in = |name: &str| GemMaterial::by_name(name).expect("a built-in material");
+        let effects = with_second_axis();
+        let without_turn = StoneRenderEffects {
+            c_axis_second_azimuth_deg: None,
+            ..effects
+        };
+        let present = |axes: DerivedAxes| (axes.alpha.is_some(), axes.silk.is_some());
+
+        let tanzanite = built_in("Tanzanite");
+        let sapphire = built_in("Sapphire");
+        let silky = uniaxial_with_families();
+        assert_eq!(present(derived_axes(Some(&tanzanite), &effects)), (true, false));
+        assert_eq!(present(derived_axes(Some(&sapphire), &effects)), (false, true));
+        assert_eq!(
+            present(derived_axes(Some(&sapphire), &without_turn)),
+            (false, false)
+        );
+        let both = derived_axes(Some(&silky), &effects);
+        assert_eq!(present(both), (true, true));
+        assert_eq!(both.alpha.map(|axis| axis.to_array()), both.silk);
+
+        let diamond = built_in("Diamond");
+        assert_eq!(derived_axes(Some(&diamond), &effects), DerivedAxes::default());
+        assert_eq!(
+            derived_axes(Some(&tanzanite), &StoneRenderEffects::default()),
+            DerivedAxes::default()
+        );
+        assert_eq!(derived_axes(None, &effects), DerivedAxes::default());
+    }
+
+    #[test]
+    fn following_the_axis_leaves_the_silk_alone_without_inclusions() {
+        let mut ctx = RenderContext {
+            material_override: Some(uniaxial_with_families()),
+            ..RenderContext::default()
+        };
+        follow_crystal_axis(&mut ctx, &with_second_axis());
+        assert!(ctx.alpha_axis_override.is_some());
+        assert_eq!(ctx.scene_effects.inclusion_second_axis, None);
+
+        ctx.scene_effects.inclusions = Some(pleochroma::optics::inclusions::spec::InclusionSpec {
+            preset: "Fine Silk".to_owned(),
+            density: 0.5,
+            turn_deg: None,
+            sheen: None,
+            color: None,
+        });
+        follow_crystal_axis(&mut ctx, &with_second_axis());
+        assert!(ctx.alpha_axis_override.is_some());
+        assert!(ctx.scene_effects.inclusion_second_axis.is_some());
+
+        follow_crystal_axis(&mut ctx, &StoneRenderEffects::default());
+        assert_eq!(ctx.alpha_axis_override, None);
+        assert_eq!(ctx.scene_effects.inclusion_second_axis, None);
     }
 }

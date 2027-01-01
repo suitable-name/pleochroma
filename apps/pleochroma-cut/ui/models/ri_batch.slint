@@ -5,7 +5,7 @@
 // The dialog has three states: the confirm step (`confirming`), the running step (`running`) and
 // the summary (`done`). Rust sets every `in` property; the dialog only reports clicks.
 //
-// Exported from `app.slint` so Rust can reach it.
+// Exported from `exports.slint` so Rust can reach it.
 
 export global RiBatchModel {
     in-out property <bool> visible: false;
@@ -31,6 +31,8 @@ export global RiBatchModel {
     in property <int> lanes_total: 0;
     // The summary line of a finished batch.
     in property <string> summary: "";
+    // The heading over the summary: how the batch ended.
+    in property <string> heading: "";
 
     callback open_batch();
     // The confirm step's "Compute".

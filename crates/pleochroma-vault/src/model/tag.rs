@@ -3,7 +3,7 @@
 //! Flat by design: a tag has no parent or child (no folders) and no metadata beyond its
 //! name, while a design can carry any number of tags. The schema, and why the tags are a
 //! side table pair rather than a column on `diagram_entries`, are documented on
-//! `crate::db::sqlite::Database::migrate_tag_tables`.
+//! `TAG_TABLES_SQL` in `crate::db::sqlite::migrations::schema`.
 
 use serde::{Deserialize, Serialize};
 

@@ -126,6 +126,10 @@ fn draw(design: pleochroma_cut_core::Design, edge: u32) -> Result<Thumbnail, Str
         provisional: false,
         // Library thumbnails keep the default palette on purpose.
         high_contrast: false,
+        // A thumbnail has no label to size, and no display.
+        display_scale: 1.0,
+        // A thumbnail runs on a fresh worker.
+        design_epoch: 0,
     };
     let mut worker = RasterWorker::new();
     let mut frame = run_job(&mut worker, &job)?;

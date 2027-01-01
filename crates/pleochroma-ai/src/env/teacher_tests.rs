@@ -9,6 +9,9 @@ use crate::env::{
 };
 use pleochroma_cut_core::ObjectivePreset;
 
+#[path = "teacher_slope_tests.rs"]
+mod slope_tests;
+
 /// The probe size the tests label with: a quarter degree.
 const H: f64 = 0.25;
 
@@ -93,119 +96,6 @@ fn the_yield_loss_matches_shared_core_for_a_stone_bigger_than_its_preform() {
 }
 
 #[test]
-fn the_constants_are_the_contract() {
-    assert_eq!(N_COMPONENTS, 7);
-    assert_eq!(
-        [
-            COMPONENT_WINDOWING,
-            COMPONENT_EXTINCTION,
-            COMPONENT_BRILLIANCE_LOSS,
-            COMPONENT_YIELD_LOSS,
-            COMPONENT_LIGHTER_TONE_LOSS,
-            COMPONENT_DEEPER_TONE_LOSS,
-            COMPONENT_SHAPE_DISTANCE
-        ],
-        [0, 1, 2, 3, 4, 5, 6]
-    );
-    assert_eq!(DEFAULT_LINE_SEARCH, [1.0, 0.5, 0.25]);
-    assert_eq!(SLOPE_NORM_FLOOR, 0.05);
-    // 95 % of the step for the steepest tier.
-    assert!(
-        close(MEAN_BOUND.tanh(), 0.95, 1e-6),
-        "{}",
-        MEAN_BOUND.tanh()
-    );
-}
-
-#[test]
-fn the_steepest_tier_gets_the_mean_bound_against_its_slope() {
-    let direction = direction_from_slopes(&[
-        Some(2.0),
-        Some(-4.0),
-        Some(1.0),
-        Some(4.0),
-        None,
-        None,
-        None,
-    ]);
-    assert_eq!(direction.len(), 7);
-    // Both |4| tiers are steepest: the bound, opposite to the sign of the slope.
-    assert!(close(direction[1], MEAN_BOUND, 1e-5), "{direction:?}");
-    assert!(close(direction[3], -MEAN_BOUND, 1e-5), "{direction:?}");
-    // The others are proportional to their slope.
-    assert!(
-        close(direction[0], -MEAN_BOUND * 0.5, 1e-5),
-        "{direction:?}"
-    );
-    assert!(
-        close(direction[2], -MEAN_BOUND * 0.25, 1e-5),
-        "{direction:?}"
-    );
-    assert!(direction.iter().all(|entry| entry.abs() <= MEAN_BOUND));
-}
-
-#[test]
-fn a_missing_or_non_finite_slope_is_no_slope() {
-    let direction = direction_from_slopes(&[
-        None,
-        Some(f32::NAN),
-        Some(f32::INFINITY),
-        Some(f32::NEG_INFINITY),
-        Some(-1.0),
-        Some(0.5),
-        None,
-    ]);
-    // The four non-slopes are zero and do not take part in the maximum.
-    assert_eq!(direction[..4], [0.0; 4]);
-    assert!(close(direction[4], MEAN_BOUND, 1e-5), "{direction:?}");
-    assert!(
-        close(direction[5], -MEAN_BOUND * 0.5, 1e-5),
-        "{direction:?}"
-    );
-    assert!(direction.iter().all(|entry| entry.is_finite()));
-}
-
-#[test]
-fn without_any_slope_every_entry_is_zero() {
-    assert_eq!(direction_from_slopes(&[None, None, None]), [0.0; 3]);
-    assert_eq!(
-        direction_from_slopes(&[Some(f32::NAN), None, Some(f32::INFINITY)]),
-        [0.0; 3]
-    );
-    assert!(direction_from_slopes(&[]).is_empty());
-    // Slopes that are all exactly zero stay at zero (and are not NaN).
-    let flat = direction_from_slopes(&[Some(0.0), Some(0.0)]);
-    assert!(flat.iter().all(|entry| *entry == 0.0));
-}
-
-#[test]
-fn noise_level_slopes_are_not_blown_up_to_the_full_step() {
-    // The epsilon dominates a design whose slopes are all numerical noise.
-    let tiny = direction_from_slopes(&[Some(1e-9), Some(-1e-9)]);
-    assert!(tiny.iter().all(|entry| entry.abs() < 1e-2), "{tiny:?}");
-    // Huge but finite slopes still give the bound, never NaN.
-    let huge = direction_from_slopes(&[Some(1e30), Some(-1e30), Some(5e29)]);
-    assert!(close(huge[0], -MEAN_BOUND, 1e-4) && close(huge[1], MEAN_BOUND, 1e-4));
-    assert!(huge.iter().all(|entry| entry.is_finite()));
-}
-
-#[test]
-fn the_action_is_tanh_of_the_direction_times_the_step() {
-    let direction = [0.0, MEAN_BOUND, -MEAN_BOUND, 10.0, -0.5];
-    let action = action_from_direction(&direction, 0.5);
-    assert_eq!(action.deltas_deg.len(), direction.len());
-    assert_eq!(action.deltas_deg[0], 0.0);
-    // The steepest tier moves 95 % of the step limit, in the direction's sign.
-    assert!((action.deltas_deg[1] - 0.475).abs() < 1e-5, "{action:?}");
-    assert!((action.deltas_deg[2] + 0.475).abs() < 1e-5, "{action:?}");
-    // The squash saturates at the step limit.
-    assert!((action.deltas_deg[3] - 0.5).abs() < 1e-6, "{action:?}");
-    let expected = f64::from((-0.5_f32).tanh()) * 0.5;
-    assert_eq!(action.deltas_deg[4], expected);
-    assert!(action_from_direction(&[], 0.5).deltas_deg.is_empty());
-}
-
-#[test]
 fn the_label_measures_every_free_tier_and_leaves_the_environment_alone() {
     let env = fixture_env();
     let tiers = env.base_design().tiers.len();
@@ -280,9 +170,9 @@ fn the_component_slopes_are_the_probes_own_differences() {
             let (f0, span) = (f64::from(center), h_plus + h_minus);
             match (plus, minus) {
                 (Some(plus), Some(minus)) => {
-                    (h_minus / span * ((f64::from(plus) - f0) / h_plus)
-                        + h_plus / span * ((f0 - f64::from(minus)) / h_minus))
-                        as f32
+                    let forward = h_minus / span * ((f64::from(plus) - f0) / h_plus);
+                    let backward = h_plus / span * ((f0 - f64::from(minus)) / h_minus);
+                    (forward + backward) as f32
                 }
                 (Some(plus), None) => ((f64::from(plus) - f0) / h_plus) as f32,
                 (None, Some(minus)) => ((f0 - f64::from(minus)) / h_minus) as f32,
@@ -482,10 +372,10 @@ fn a_probe_size_that_cannot_be_one_gives_an_empty_label() {
 #[test]
 fn scheduling_the_probes_and_finalizer_does_not_change_the_label() {
     for env in [
-        fixture_env(),
-        fixture_env_with(|config| {
+        Box::new(fixture_env()),
+        Box::new(fixture_env_with(|config| {
             config.weights = ObjectivePreset::KeepWeight.weights();
-        }),
+        })),
     ] {
         let probes: Vec<_> = (0..env.base_design().tiers.len())
             .map(|tier| env.probe_tier(tier, H))
@@ -549,7 +439,7 @@ fn a_tier_that_cannot_be_probed_costs_nothing() {
     let pinned: Vec<usize> = (0..tiers)
         .filter(|tier| !env.movable_tier_indices().contains(tier))
         .collect();
-    assert!(!pinned.is_empty());
+    assert_ne!(pinned, [] as [usize; 0]);
     for tier in pinned {
         assert_eq!(env.probe_tier(tier, H), nothing, "pinned tier {tier}");
     }
@@ -667,7 +557,7 @@ fn assemble_label_joins_the_pieces_and_adds_the_evaluations() {
         evaluations: 2,
     };
     assert_eq!(
-        assemble_label(tiers.clone(), 4, oracle),
+        assemble_label(tiers.clone(), 4, oracle).expect("counts fit"),
         TeacherLabel {
             tiers: tiers.clone(),
             action_target: None,
@@ -678,7 +568,8 @@ fn assemble_label_joins_the_pieces_and_adds_the_evaluations() {
     );
 
     // No oracle step: the label is the probes alone.
-    let probes_only = assemble_label(tiers.clone(), 4, OracleOutcome::default());
+    let probes_only =
+        assemble_label(tiers.clone(), 4, OracleOutcome::default()).expect("counts fit");
     assert_eq!(probes_only.tiers, tiers);
     assert_eq!(
         (
@@ -698,7 +589,8 @@ fn assemble_label_joins_the_pieces_and_adds_the_evaluations() {
             scale: None,
             evaluations: 3,
         },
-    );
+    )
+    .expect("counts fit");
     assert_eq!(
         (
             stalled.oracle_gain,
@@ -710,7 +602,7 @@ fn assemble_label_joins_the_pieces_and_adds_the_evaluations() {
 
     // Nothing probed, nothing asked.
     assert_eq!(
-        assemble_label(Vec::new(), 0, OracleOutcome::default()),
+        assemble_label(Vec::new(), 0, OracleOutcome::default()).expect("counts fit"),
         TeacherLabel {
             tiers: Vec::new(),
             action_target: None,
@@ -722,6 +614,24 @@ fn assemble_label_joins_the_pieces_and_adds_the_evaluations() {
 }
 
 #[test]
+fn caller_supplied_evaluation_counts_cannot_wrap() {
+    let overflow = OracleOutcome {
+        evaluations: 1,
+        ..OracleOutcome::default()
+    };
+    assert_eq!(
+        assemble_label(Vec::new(), usize::MAX, overflow),
+        Err(EvaluationCountOverflow)
+    );
+    let env = fixture_env();
+    let mut probes = vec![TierProbe::default(); env.current_design().tiers.len()];
+    probes[env.movable_tier_indices()[0]].evaluations = usize::MAX;
+    let refused = env.teacher_label_from_probes(0.1, &probes, &[1.0]);
+    assert!(refused.tiers.iter().all(Option::is_none));
+    assert_eq!(refused.evaluations, 0);
+}
+
+#[test]
 fn score_slopes_keeps_one_entry_per_tier() {
     let measured = |score| TierSensitivity {
         components: [0.0; N_COMPONENTS],
@@ -730,7 +640,7 @@ fn score_slopes_keeps_one_entry_per_tier() {
     };
     let slopes = score_slopes(&[Some(measured(-1.5)), None, Some(measured(0.25))]);
     assert_eq!(slopes, [Some(-1.5), None, Some(0.25)]);
-    assert!(score_slopes(&[]).is_empty());
+    assert_eq!(score_slopes(&[]), [] as [Option<f32>; 0]);
 }
 
 #[test]
@@ -781,5 +691,6 @@ fn unequal_probe_spacing_uses_the_quadratic_exact_nonuniform_derivative() {
     let h_minus = 0.2_f64;
     let f = |v: f64| (v * v) as f32;
     let derivative = super::nonuniform_secant(f(x), f(x + h_plus), f(x - h_minus), h_plus, h_minus);
-    assert!((f64::from(derivative) - 2.0 * x).abs() < 1e-6);
+    let scaled = 2.0 * x;
+    assert!((f64::from(derivative) - scaled).abs() < 1e-6);
 }

@@ -1,0 +1,172 @@
+import { Theme } from "../components/theme.slint";
+import { BaselineModel } from "../models/baseline_model.slint";
+import { TrialsModel } from "../models/trials_model.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { TiltModel } from "../components/metrics_model.slint";
+import { RenderModel } from "../components/render_model.slint";
+import { SolidModel } from "../components/solid_model.slint";
+import { TiltWindows } from "../editor/sweep_dialog/sweep_style.slint";
+import { KitFigure, KitFigures, PleoLightSize } from "@pleochroma-kit/components/kit/kit.slint";
+import { FiguresHelp } from "../components/figures_help.slint";
+
+// The figures card of the editor's design: the same `KitFigures` and the same figure order as the
+// view-only card (`gem_viewport/live_figures.slint`: brilliance, fire, scintillation, windowing,
+// extinction, then Contrast, yield, warnings and the tilt averages), here with the change since the
+// Baseline beside every figure (`BaselineModel.cells`, which Rust already orders that way). "Keep as
+// Trial" is its action.
+//
+// Open by default; folded to one line when `SolidModel.figures-folded` says so (the same saved
+// choice as the view-only card) and by itself on a narrow view (`narrow`, not remembered) and on
+// a view too short for the open card (`room`: in the narrow stack the view is 140-260 px tall,
+// and the open card lay over the Cut slider). The two states are two instances (`if`), as in
+// `LiveFigures`.
+//
+// The Simple interface shows the figures without their changes and without Keep as Trial, and the
+// card reads "FACE-UP", as the view-only card does.
+export component EditFigures inherits Rectangle {
+    in property <bool> narrow: false;
+    // The height the viewport has for the card, from the card's top to the viewport's bottom row.
+    in property <length> room: 10000px;
+    // Where the viewport's room for the popover ends (window coordinates): its right edge less the
+    // margin, and the top of its bottom row.
+    in property <length> view_right: 0px;
+    in property <length> view_bottom: 0px;
+    // The top of that viewport (window coordinates).
+    in property <length> view_top: 0px;
+    // The card's current height, for a viewport that frames the stone around it
+    // (`DesignOverlays.top_cover` on the desktop). Written from `changed`, not bound to `height`,
+    // so the card's own folding never feeds back into its layout.
+    in-out property <length> card_height: 0px;
+    init => { self.card_height = self.height; }
+    changed height => { self.card_height = self.height; }
+
+    property <bool> wide_folded: SolidModel.figures-folded;
+    property <bool> narrow_open: false;
+    // The rows come from Rust as typed rows (`BaselineModel.card-open` / `card-folded`): one row per
+    // figure, however many there are, found by the typed figure id and not by a display name.
+    property <int> n: BaselineModel.card-open.length;
+    property <bool> deltas: GuideModel.shows-advanced();
+    // The card draws the change since the Baseline beside each figure.
+    property <bool> compared: root.deltas && BaselineModel.card-compared;
+    // The tooltip's sentences about these changes; empty while there are none.
+    out property <string> change_note: root.compared ? " Beside each figure is its change since the Baseline: a triangle up is better, a triangle down is worse, a dash is about the same. Within the noise threshold counts as the same." : "";
+    // The sentence under the figures. Simple shows no Baseline and no talk about one.
+    property <string> sentence: root.deltas || !BaselineModel.note-names-baseline ? BaselineModel.note : "";
+    // Its height at a width no card is narrower than, so the card's own is never more.
+    note_probe := Text { visible: false; accessible-role: AccessibleRole.none; width: 170px; text: root.sentence; wrap: word-wrap; font-size: 10px; }
+    // The open card's height, worked out from its rows and not read from the card: the card's
+    // own height changes when it folds, and reading it here would be a binding loop. 41 px of
+    // padding and header, 23 px a row (the last without its 3 px gap), 7 px for each divider drawn,
+    // 15 px for the tilt caption and 17 px for the line under the title (`KitFigures`), and in
+    // the Advanced interface the block "Where the light goes" after the last row.
+    property <length> open_height: 38px + 23px * root.n
+        + (root.sentence != "" ? note_probe.preferred-height + 3px : 0px)
+        + (BaselineModel.card-subtitle != "" ? 17px : 0px)
+        + (BaselineModel.card-divider-a >= 0 ? 7px : 0px) + (BaselineModel.card-divider-b >= 0 ? 7px : 0px)
+        + (root.has_tilt ? 15px : 0px)
+        + (root.deltas ? PleoLightSize.card-extra(BaselineModel.card-light) : 0px);
+    // The second sentence of the tooltip's Extinction line, with its gap; empty while the
+    // share is not known.
+    property <string> extinction_note: BaselineModel.card-extinction-note == "" ? "" : " " + BaselineModel.card-extinction-note;
+    // A tooltip's text reaches no screen reader, so the card carries the sentence as text.
+    accessible-role: AccessibleRole.text;
+    accessible-label: BaselineModel.card-extinction-note;
+    // Starts folded: the view is narrow, or too short to show the open card.
+    property <bool> tight: root.narrow || root.room < root.open_height;
+
+    // Which tilt averages the cells carry, the dividers and the copied text are all worked out by
+    // Rust from the typed figure ids; the card only draws them. The three tilt averages are the last
+    // cells; a caption names their window, since the 82 px name column cannot.
+    property <bool> has_tilt: BaselineModel.card-has-tilt;
+    property <string> tilt_caption: "Tilt average " + TiltWindows.displayed;
+    property <[KitFigure]> open_list: BaselineModel.card-open;
+    property <[KitFigure]> folded_list: BaselineModel.card-folded;
+    property <string> copy_text: BaselineModel.card-copy;
+
+    width: figures_lay.preferred-width;
+    height: figures_lay.preferred-height;
+    opacity: BaselineModel.stale ? 0.7 : 1.0;
+
+    // What the figures mean. The card shows it as its tooltip, behind its own controls.
+    property <styled-text> tip: @markdown("Click to copy these figures. **Brilliance**: Light that comes back through the stone to your eye. 100 % is a sheet of white paper in the same light. **Fire**: Light that comes back able to show a spectral color under a small lamp. **Scintillation**: How much a spot of the face changes between bright and dark when the stone rocks by 3\u{b0}. **Windowing**: Part of the face that is see-through: most of its light leaves through the pavilion. **Extinction**: Part of the face that reads dark and is not a window.\{root.extinction_note} **Contrast**: How strongly neighboring spots differ in lightness, 0 to 100. Not a grade.\{root.change_note} See the glossary.");
+
+    figures_lay := HorizontalLayout {
+        alignment: start;
+        // Folded, the sentence is drawn only while it explains the dashes.
+        if root.tight: KitFigures {
+            note: self.folded && root.copy_text != "" ? "" : root.sentence;
+            title: root.compared ? "VS BASELINE" : (root.deltas ? "FIGURES" : "FACE-UP");
+            show_tip: true;
+            tip: root.tip;
+            subtitle: BaselineModel.card-subtitle;
+            light: BaselineModel.card-light;
+            show_light: root.deltas;
+            figures: !root.narrow_open ? root.folded_list : root.open_list;
+            copy_enabled: root.copy_text != "";
+            folded: !root.narrow_open;
+            show_bars: false;
+            show_deltas: root.compared;
+            divider_a: BaselineModel.card-divider-a;
+            divider_b: BaselineModel.card-divider-b;
+            caption_after: root.has_tilt ? BaselineModel.card-divider-b : -1;
+            caption_text: root.tilt_caption;
+            show_help: true;
+            help => { SolidModel.figures-help-open = !SolidModel.figures-help-open; }
+            action_text: root.deltas && GuideModel.allows-history() && TrialsModel.design-open ? "Keep as Trial" : "";
+            copy => { BaselineModel.copy-text(root.copy_text); }
+            action => { TrialsModel.keep-trial(); }
+            fold_toggled(f) => { root.narrow_open = !f; }
+            // Opened by hand in a short view, it scrolls inside it.
+            room: root.room;
+        }
+        if !root.tight: KitFigures {
+            note: self.folded && root.copy_text != "" ? "" : root.sentence;
+            title: root.compared ? "VS BASELINE" : (root.deltas ? "FIGURES" : "FACE-UP");
+            show_tip: true;
+            tip: root.tip;
+            subtitle: BaselineModel.card-subtitle;
+            light: BaselineModel.card-light;
+            show_light: root.deltas;
+            figures: root.wide_folded ? root.folded_list : root.open_list;
+            copy_enabled: root.copy_text != "";
+            folded: root.wide_folded;
+            show_bars: false;
+            show_deltas: root.compared;
+            divider_a: BaselineModel.card-divider-a;
+            divider_b: BaselineModel.card-divider-b;
+            caption_after: root.has_tilt ? BaselineModel.card-divider-b : -1;
+            caption_text: root.tilt_caption;
+            show_help: true;
+            help => { SolidModel.figures-help-open = !SolidModel.figures-help-open; }
+            action_text: root.deltas && GuideModel.allows-history() && TrialsModel.design-open ? "Keep as Trial" : "";
+            copy => { BaselineModel.copy-text(root.copy_text); }
+            action => { TrialsModel.keep-trial(); }
+            // The card writes the global; assigning `wide_folded` would replace its binding.
+            fold_toggled(f) => { SolidModel.figures-folded = f; }
+        }
+    }
+
+    // The same popover as the view-only card's "?", with this card's caption, placed by the
+    // desktop's rule: beside the card, over it where there is no room beside, and risen above the
+    // card's top in a view too short for it below.
+    property <length> help_room: root.view_right - root.absolute-position.x - root.width - 12px;
+    property <bool> help_over: root.help_room < 280px;
+    property <length> help_floor: min(240px, root.view_bottom + 52px - root.view_top);
+    if SolidModel.figures-help-open && !TiltModel.open && !RenderModel.export-open: FiguresHelp {
+        caption: BaselineModel.card-subtitle;
+        light: BaselineModel.card-light;
+        x: root.help_over ? 0px : root.width + 12px;
+        y: min(0px, root.view_bottom + 52px - root.absolute-position.y - self.height);
+        width: root.help_over
+            ? max(200px, min(460px, root.view_right - root.absolute-position.x))
+            : min(460px, root.help_room);
+        height: min(self.content_height, max(root.help_floor, root.view_bottom - root.absolute-position.y));
+    }
+
+    // The guide's Keep Trials lesson outlines the card.
+    if GuideModel.highlight-target == "keep_trial_button": Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent-cyan;
+        border-radius: 10px;
+    }
+}

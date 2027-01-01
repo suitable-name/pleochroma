@@ -25,6 +25,7 @@ pub(super) fn frame_header(
         raw_len: len,
         width,
         height,
+        lost: crate::messages::LostLight::NONE,
     }
 }
 
@@ -197,6 +198,7 @@ fn progress_and_done_are_also_epoch_gated() {
     let stale_progress = StreamEvent::Progress(Progress {
         request_id: 4,
         samples_done: 99,
+        rows_done: 0,
     });
     assert_eq!(
         acc.apply(&stale_progress, None).unwrap(),
@@ -206,6 +208,7 @@ fn progress_and_done_are_also_epoch_gated() {
     let current_progress = StreamEvent::Progress(Progress {
         request_id: 5,
         samples_done: 12,
+        rows_done: 0,
     });
     assert_eq!(
         acc.apply(&current_progress, None).unwrap(),
@@ -477,6 +480,7 @@ fn a_malformed_frame_payload_is_a_hard_error_not_a_stale_drop() {
         raw_len: 3,
         width: 2,
         height: 2,
+        lost: crate::messages::LostLight::NONE,
     };
     let bad_bytes = vec![0u8; 3]; // not a multiple of BYTES_PER_PIXEL, and wrong length for 2x2
     let event = StreamEvent::Frame(header);
@@ -619,6 +623,7 @@ fn display_frames_and_final_images_are_epoch_gated_and_kept_encoded() {
             height: 2,
             encoding: DisplayEncoding::Rgba8,
             payload_len: 16,
+            lost: crate::messages::LostLight::NONE,
         })
     };
     let mut acc = Accumulator::new(2, 2);
@@ -649,6 +654,7 @@ fn display_frames_and_final_images_are_epoch_gated_and_kept_encoded() {
         samples_done: 9,
         encoding: DisplayEncoding::Png,
         payload_len: 3,
+        lost: crate::messages::LostLight::NONE,
     });
     assert_eq!(
         acc.apply(&final_image, Some(&png_bytes)).unwrap(),
@@ -673,6 +679,7 @@ fn a_raw_display_frame_of_the_wrong_length_is_rejected() {
         height: 2,
         encoding: DisplayEncoding::Rgba8,
         payload_len: 3,
+        lost: crate::messages::LostLight::NONE,
     });
     assert!(matches!(
         acc.apply(&event, Some(&[0, 0, 0])),
@@ -728,6 +735,36 @@ fn done_stats_are_kept_for_the_epoch_and_cleared_on_begin_request() {
         None,
         "begin_request must clear the previous epoch's DONE stats"
     );
+}
+
+/// A sum that was given away takes no late frame, and the next request starts from zero.
+#[test]
+fn a_sum_that_was_given_away_takes_no_late_frame_and_a_new_request_starts_from_zero() {
+    let mut acc = Accumulator::new(2, 2);
+    let counter = acc.progress_counter();
+    let read = || counter.load(std::sync::atomic::Ordering::Acquire);
+    acc.begin_request(1);
+    assert_eq!(read(), 0);
+    let (event, bytes) = frame_event(1, 1.0, 4);
+    acc.apply(&event, Some(&bytes)).unwrap();
+    assert_eq!(read(), 1);
+
+    let mut total = Vec::new();
+    acc.move_sum_into(&mut total);
+    assert_eq!(total, vec![Vec3::ONE; 4]);
+    assert_eq!(acc.buffer(), [] as [Vec3; 0]);
+    assert_eq!(acc.samples_done(), 1);
+    let late = acc.apply(&event, Some(&bytes));
+    assert!(matches!(late, Err(RadianceError::FrameAfterEnd)));
+
+    acc.begin_request(2);
+    assert_eq!(acc.buffer(), [Vec3::ZERO; 4]);
+    assert_eq!(read(), 0);
+    let (event, bytes) = frame_event(2, 2.0, 4);
+    acc.apply(&event, Some(&bytes)).unwrap();
+    acc.move_sum_into(&mut total);
+    assert_eq!(total, vec![Vec3::splat(3.0); 4]);
+    assert_eq!(acc.buffer().len(), 4);
 }
 
 /// `NEED_ASSET` carries no `request_id` and is reported whatever the current epoch.

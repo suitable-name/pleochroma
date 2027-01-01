@@ -5,6 +5,8 @@ use super::{CandidateOutcome, SearchContext, candidate_angle_is_safe, evaluate_i
 #[cfg(not(target_arch = "wasm32"))]
 use crate::meet_preservation::telemetry::Telemetry;
 use crate::{design::Design, optimize::space::SearchSpace};
+#[cfg(not(target_arch = "wasm32"))]
+use pleochroma::share_out::start_helper;
 
 /// Builds the candidate [`Design`]s for the directions [`candidate_angle_is_safe`] allows.
 ///
@@ -46,17 +48,13 @@ pub(in crate::optimize) fn select_candidate_directions(
 
 /// Whether two candidate angles are the identical value, as when both directions clamp to
 /// one bound.
-#[expect(
-    clippy::float_cmp,
-    reason = "candidates that clamp to the same bound are bit-identical; near-equal angles are distinct"
-)]
 const fn is_same_angle(a_deg: f64, b_deg: f64) -> bool {
     a_deg == b_deg
 }
 
 /// Evaluates both surviving candidates from [`select_candidate_directions`] at the same time
 /// natively: the calling thread evaluates the first and one scoped thread
-/// (`std::thread::scope`) the second.
+/// (`std::thread::scope`) the second, or the calling thread both when the system refuses it.
 ///
 /// `wasm32` cannot spawn OS threads, so its build has a sequential definition below that
 /// evaluates `design_a` then `design_b`. Each candidate depends only on its own `Design`,
@@ -80,15 +78,20 @@ fn evaluate_two_survivors(
     // of time counts into a telemetry of its own).
     let sink = Telemetry::sink();
     std::thread::scope(|scope| {
-        let handle_b = scope
-            .spawn(move || Telemetry::counting_into(sink, || evaluate_in_context(design_b, ctx)));
+        let helper = start_helper(scope, move || {
+            Telemetry::counting_into(sink, || evaluate_in_context(design_b, ctx))
+        });
         let outcome_a = evaluate_in_context(design_a, ctx);
-        (
-            outcome_a,
-            handle_b
-                .join()
-                .expect("candidate evaluation thread must not panic"),
-        )
+        // Without the thread the counts go where this thread counts, as with it.
+        let outcome_b = helper.map_or_else(
+            |_| evaluate_in_context(design_b, ctx),
+            |handle| {
+                handle
+                    .join()
+                    .expect("candidate evaluation thread must not panic")
+            },
+        );
+        (outcome_a, outcome_b)
     })
 }
 

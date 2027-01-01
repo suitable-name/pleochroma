@@ -29,6 +29,7 @@ use pleochroma::{geometry::meet_solver::SolvedTier, optics::materials::GemMateri
 use pleochroma_cut_core::{ConstraintTier, Design, Edit, MaterialSelection, PreformShape};
 use pleochroma_editor::{
     loading::{eval_number, preform_source_note},
+    material_lookup::SheetMaterials,
     verdict::{self, FixAction, FixPlan, Reason, plan_fix},
     view_model::{
         row_format::representative_crown_and_pavilion_angles_deg,
@@ -67,7 +68,7 @@ pub struct WarningRow {
     pub fix_label: Option<String>,
     /// What the fix does, for the info sheet.
     pub fix_hint: Option<String>,
-    /// A question to ask before the fix is planned (a removal), `None` when it needs none or
+    /// A question to ask before a Fix is planned (a removal), `None` when it needs none or
     /// when its plan asks one instead ([`PlannedFix::question`], the snap to meet points).
     pub confirm: Option<String>,
 }
@@ -100,7 +101,7 @@ pub struct PreformForm {
     pub half_width_mm: String,
     /// The depth in millimetres, empty without a solve and a width.
     pub depth_mm: String,
-    /// The girdle diameter in millimetres (the same value as the Stone tab's width).
+    /// The girdle width in millimetres (the same value as the Stone tab's width).
     pub girdle_mm: String,
     /// The specific-gravity override; empty when the material's own applies.
     pub specific_gravity: String,
@@ -177,7 +178,8 @@ const fn reason_title(kind: verdict::ReasonKind) -> &'static str {
     match kind {
         ReasonKind::DoesNotSolve => "The design does not solve",
         ReasonKind::NotClosed => "The facets do not close the stone",
-        ReasonKind::Vanished => "Facets cut away by later tiers",
+        ReasonKind::IncompleteSolid => "The stone could not be built",
+        ReasonKind::Vanished => "Facets do not reach the stone's surface",
         ReasonKind::Undersized => "Facets too small to polish",
         ReasonKind::OffGear => "Index between gear teeth",
         ReasonKind::OutOfOrder => "Meets a tier cut later",
@@ -189,7 +191,7 @@ const fn reason_title(kind: verdict::ReasonKind) -> &'static str {
         ReasonKind::MissingTable => "No table",
         ReasonKind::Proportion => "A proportion is unusual",
         ReasonKind::OpticalWindowing => "Much of the stone windows",
-        ReasonKind::OpticalExtinction => "Much of the light is lost",
+        ReasonKind::OpticalExtinction => "Much of the face reads dark",
         ReasonKind::OpticalBrilliance => "Little light returns",
         ReasonKind::CrystalAxis => "Crystal axis",
         ReasonKind::Pattern => "Pattern note",
@@ -203,7 +205,7 @@ fn warning_row(reason: &Reason) -> WarningRow {
         text: reason.text.clone(),
         level: reason.level.code(),
         fix_label: reason.fix.as_ref().map(|fix| fix.label().to_owned()),
-        fix_hint: reason.fix.as_ref().map(|fix| fix.hint().to_owned()),
+        fix_hint: reason.fix.as_ref().map(FixAction::hint),
         // A fix whose plan asks the question (the snap) is planned first, so its row asks none.
         confirm: reason.confirm.clone().filter(|_| {
             !reason
@@ -307,8 +309,14 @@ fn compute(
     let inputs = verdict::gather(design, Some(solved), n_d, None);
     let judged = verdict::evaluate(&inputs);
 
-    let (yield_text, carat_text, sg_text, fit_text) =
-        yield_report_texts_from_solved(design, solved, custom_sg);
+    let (yield_text, carat_text, sg_text, fit_text) = yield_report_texts_from_solved(
+        design,
+        solved,
+        SheetMaterials {
+            custom,
+            specific_gravity: custom_sg,
+        },
+    );
     let mut yield_lines = Vec::new();
     if !yield_text.is_empty() {
         yield_lines.push(format!("Yield: {yield_text} of the rough"));
@@ -346,7 +354,7 @@ fn not_ready(state: &AppState) -> ChecksView {
     let (status, problem) = state.solve.status();
     let solving = state.solve.is_solving();
     let (note, level) = if solving {
-        ("Solving\u{2026}".to_owned(), 1)
+        ("Solving...".to_owned(), 1)
     } else if problem {
         (status, 2)
     } else {
@@ -406,7 +414,7 @@ pub enum PreformField {
     LengthOverWidth,
     /// The rough's total height.
     Depth,
-    /// The girdle diameter in millimetres.
+    /// The girdle width in millimetres.
     GirdleMm,
     /// The specific-gravity override.
     SpecificGravity,
@@ -441,7 +449,7 @@ impl PreformField {
 
 /// Sets one preform or yield field from `text` (arithmetic allowed) as one undoable edit.
 ///
-/// The girdle diameter and the specific gravity may be blank (cleared); the three size
+/// The girdle width and the specific gravity may be blank (cleared); the three size
 /// fields must be positive numbers.
 ///
 /// # Errors
@@ -686,9 +694,10 @@ mod reason_title_tests {
 
     /// Every kind of finding. The `match` fails to compile when a kind is added without a
     /// line here, so the list cannot fall behind.
-    const KINDS: [ReasonKind; 18] = [
+    const KINDS: [ReasonKind; 19] = [
         ReasonKind::DoesNotSolve,
         ReasonKind::NotClosed,
+        ReasonKind::IncompleteSolid,
         ReasonKind::Vanished,
         ReasonKind::Undersized,
         ReasonKind::OffGear,
@@ -711,6 +720,7 @@ mod reason_title_tests {
         match kind {
             ReasonKind::DoesNotSolve
             | ReasonKind::NotClosed
+            | ReasonKind::IncompleteSolid
             | ReasonKind::Vanished
             | ReasonKind::Undersized
             | ReasonKind::OffGear
@@ -739,6 +749,24 @@ mod reason_title_tests {
             assert!(seen.insert(title), "{kind:?} repeats the title {title:?}");
         }
         assert_eq!(seen.len(), KINDS.len());
+    }
+
+    /// Fails when the card of a high Extinction speaks of light instead of the face.
+    #[test]
+    fn the_extinction_label_says_the_face_reads_dark() {
+        assert_eq!(
+            reason_title(ReasonKind::OpticalExtinction),
+            "Much of the face reads dark"
+        );
+    }
+
+    /// The card names what the check establishes, not a cause (a later tier).
+    #[test]
+    fn the_vanished_card_does_not_name_a_cause() {
+        assert_eq!(
+            reason_title(ReasonKind::Vanished),
+            "Facets do not reach the stone's surface"
+        );
     }
 
     #[test]

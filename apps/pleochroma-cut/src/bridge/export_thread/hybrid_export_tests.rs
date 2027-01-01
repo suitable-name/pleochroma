@@ -1,7 +1,10 @@
 //! Smoke and equivalence tests of the hybrid CPU+GPU export path.
 
 use super::{
-    worker::{Accumulation, AccumulationOutcome, render_accumulation, render_local_share},
+    worker::{
+        Accumulation, AccumulationOutcome, LocalShareEnd, ShareCarry, render_accumulation,
+        render_local_share,
+    },
     *,
 };
 use crate::bridge::render_thread::RenderContext;
@@ -16,11 +19,10 @@ use pleochroma::{
 };
 use std::sync::{Mutex, atomic::AtomicU32};
 
-/// Renders a small frame through `run_export` (calibration, batching, merge, PNG write) and
-/// checks that it completes with a non-empty file. Without a GPU adapter this runs CPU only.
-/// Pixel values are not checked, because the sample split depends on calibration.
+/// Renders through `run_export` with both engines allowed and checks for a non-empty file.
+/// This frame is large enough to request an adapter, with too few samples to calibrate a split.
+/// Without an adapter the CPU still completes the export.
 #[test]
-#[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
 fn export_completes_via_hybrid_or_cpu_path() {
     let scene = SceneSnapshot {
         camera_roll: 0.0,
@@ -35,7 +37,7 @@ fn export_completes_via_hybrid_or_cpu_path() {
         light_pitch: 0.95,
         material: GemMaterial::by_name("Zircon").expect("built-in material"),
         lighting_preset: LightingPreset::RingLights,
-        max_bounces: 12,
+        max_bounces: 4,
         exposure: 1.0,
         backdrop: 0.0,
         active_planes: StandardGemCuts::standard_round_brilliant(),
@@ -47,26 +49,27 @@ fn export_completes_via_hybrid_or_cpu_path() {
         stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
         surface_glare: 1.0,
         head_shadow_deg: 16.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        stone_closed: true,
+        tray: TrayOptions::NONE,
     };
     let params = ExportParams {
         engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 48,
-        height: 48,
-        samples_per_pixel: 12,
-        max_bounces: 12,
+        width: 64,
+        height: 64,
+        samples_per_pixel: 2,
+        max_bounces: 4,
     };
-    let out = std::env::temp_dir().join("pleochroma_hybrid_export_smoke.png");
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let out = folder.path().join("smoke.png");
     let cancel = AtomicBool::new(false);
     let outcome = run_export(
-        &scene,
-        params,
-        ColorSpace::Srgb,
-        &out,
-        &RemoteSelection::local_only(),
-        LocalComputeTarget::CpuGpu,
+        StillExport {
+            scene: &scene,
+            params,
+            color_space: ColorSpace::Srgb,
+            output_path: &out,
+            remote: &RemoteSelection::local_only(),
+            local_compute: LocalComputeTarget::CpuGpu,
+        },
         &cancel,
         |_frac| {},
     );
@@ -74,10 +77,9 @@ fn export_completes_via_hybrid_or_cpu_path() {
         ExportOutcome::Completed(path) => {
             let len = std::fs::metadata(&path).map_or(0, |m| m.len());
             assert!(len > 0, "export wrote an empty file");
-            let _ = std::fs::remove_file(path);
         }
         ExportOutcome::Cancelled => panic!("export reported cancelled without a cancel"),
-        ExportOutcome::Failed(e) => panic!("export failed: {e}"),
+        ExportOutcome::Failed(failure) => panic!("export failed: {}", failure.message),
     }
 }
 
@@ -106,14 +108,15 @@ fn a_local_share_plus_its_complement_matches_render_accumulation() {
     let mut carry = AccumulationCarry::default();
     let cancel = AtomicBool::new(false);
     let whole = match render_accumulation(
-        &scene,
-        cam_yaw,
-        cam_pitch,
-        params,
+        RenderSetup {
+            scene: &scene,
+            pose: (cam_yaw, cam_pitch),
+            params,
+            gpu: &gpu,
+            local_compute: LocalComputeTarget::Cpu,
+        },
         ComputeTarget::LocalOnly,
         None,
-        &gpu,
-        LocalComputeTarget::Cpu,
         &mut carry,
         &cancel,
         |_| {},
@@ -129,27 +132,40 @@ fn a_local_share_plus_its_complement_matches_render_accumulation() {
     let viewer = 5u32;
     let first = spp - viewer;
     let camera = Camera::new(cam_yaw, cam_pitch, scene.distance, DEFAULT_FOV_DEG)
+        .expect("the test pose is a valid camera")
         .with_roll(scene.camera_roll)
         .with_pan(scene.camera_pan);
     let mut combined = vec![Vec3::ZERO; (width * height) as usize];
-    batch::render_batch(width, height, first, 0, &camera, &scene, &mut combined);
+    batch::render_batch(width, height, first, 0, &camera, &scene, &mut combined)
+        .expect("the test material prepares");
 
     let mut hybrid_frac: Option<f64> = None;
+    let mut ray_gpu = None;
+    let mut without_share = 0;
     let stop = AtomicBool::new(false);
     let done = AtomicU32::new(0);
     let tail = render_local_share(
-        &scene,
-        (cam_yaw, cam_pitch),
-        params,
+        RenderSetup {
+            scene: &scene,
+            pose: (cam_yaw, cam_pitch),
+            params,
+            gpu: &gpu,
+            local_compute: LocalComputeTarget::Cpu,
+        },
         first,
         viewer,
-        &gpu,
-        LocalComputeTarget::Cpu,
-        &mut hybrid_frac,
+        &mut ShareCarry {
+            hybrid_frac: &mut hybrid_frac,
+            ray_gpu: &mut ray_gpu,
+            without_share: &mut without_share,
+        },
         &stop,
         &done,
-    )
-    .expect("not stopped");
+        &mut false,
+    );
+    let LocalShareEnd::Done(tail) = tail else {
+        panic!("the share is complete")
+    };
     assert_eq!(
         done.load(Ordering::Relaxed),
         viewer,
@@ -170,15 +186,62 @@ fn a_local_share_plus_its_complement_matches_render_accumulation() {
     }
 }
 
-/// A `stop` raised before the first batch must end the render with `None`, never a partial
-/// `Some`. `run_final_image_request` raises `stop` when the remote finishes first, so a cut-short
-/// local render must never count as a finished contribution.
+/// Fails when the count of a finished share is not its whole range.
 #[test]
-fn render_local_share_returns_none_when_stopped() {
+fn a_share_counts_its_calibration() {
     let scene =
         SceneSnapshot::capture(&Mutex::new(RenderContext::default())).expect("Diamond resolves");
     let params = ExportParams {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
+        engine: scene.engine,
+        width: 6,
+        height: 6,
+        samples_per_pixel: 12,
+        max_bounces: scene.max_bounces,
+    };
+    let gpu = GpuBackend::disabled();
+    let sum_of = |local_compute| {
+        let mut hybrid_frac: Option<f64> = None;
+        let mut ray_gpu = None;
+        let mut without_share = 0;
+        let done = AtomicU32::new(0);
+        let end = render_local_share(
+            RenderSetup {
+                scene: &scene,
+                pose: (0.3, 0.2),
+                params,
+                gpu: &gpu,
+                local_compute,
+            },
+            4,
+            8,
+            &mut ShareCarry {
+                hybrid_frac: &mut hybrid_frac,
+                ray_gpu: &mut ray_gpu,
+                without_share: &mut without_share,
+            },
+            &AtomicBool::new(false),
+            &done,
+            &mut false,
+        );
+        let LocalShareEnd::Done(sum) = end else {
+            panic!("the share is complete")
+        };
+        assert_eq!(done.load(Ordering::Relaxed), 8, "{local_compute:?}");
+        sum
+    };
+    let both = sum_of(LocalComputeTarget::CpuGpu);
+    let cpu = sum_of(LocalComputeTarget::Cpu);
+    for (a, b) in both.iter().zip(&cpu) {
+        let scale = a.length().max(b.length()).max(1e-6);
+        assert!((*a - *b).length() / scale < 1e-3, "{a:?} vs {b:?}");
+    }
+}
+
+/// The end of a share of 8 samples of a 4 x 4 picture of `scene` on the CPU, with `stopped` as
+/// the stop flag, and the samples it counted.
+fn small_share(scene: &SceneSnapshot, stopped: bool) -> (LocalShareEnd, u32) {
+    let params = ExportParams {
+        engine: scene.engine,
         width: 4,
         height: 4,
         samples_per_pixel: 8,
@@ -186,22 +249,59 @@ fn render_local_share_returns_none_when_stopped() {
     };
     let gpu = GpuBackend::disabled();
     let mut hybrid_frac: Option<f64> = None;
-    let stop = AtomicBool::new(true);
+    let mut ray_gpu = None;
+    let mut without_share = 0;
+    let stop = AtomicBool::new(stopped);
     let done = AtomicU32::new(0);
-
-    let result = render_local_share(
-        &scene,
-        (0.3, 0.2),
-        params,
+    let end = render_local_share(
+        RenderSetup {
+            scene,
+            pose: (0.3, 0.2),
+            params,
+            gpu: &gpu,
+            local_compute: LocalComputeTarget::Cpu,
+        },
         0,
         8,
-        &gpu,
-        LocalComputeTarget::Cpu,
-        &mut hybrid_frac,
+        &mut ShareCarry {
+            hybrid_frac: &mut hybrid_frac,
+            ray_gpu: &mut ray_gpu,
+            without_share: &mut without_share,
+        },
         &stop,
         &done,
+        &mut false,
     );
-    assert!(result.is_none());
+    (end, done.load(Ordering::Relaxed))
+}
+
+/// A refused context is the share's failure with its sentence, and no failure when the share
+/// was stopped.
+#[test]
+fn a_share_that_cannot_start_ends_with_its_reason() {
+    let mut scene =
+        SceneSnapshot::capture(&Mutex::new(RenderContext::default())).expect("Diamond resolves");
+    scene.distance = f32::NAN;
+    let reason = "The render's camera is not valid: camera distance must be finite and \
+                  positive, got NaN";
+    assert_eq!(
+        small_share(&scene, false),
+        (LocalShareEnd::Failed(reason.to_owned()), 0)
+    );
+    assert_eq!(small_share(&scene, true), (LocalShareEnd::Stopped, 0));
+}
+
+/// A `stop` raised before the first batch must end the render as `Stopped`, never with a
+/// partial sum. `run_final_image_request` raises `stop` when the remote finishes first, so a
+/// cut-short local render must never count as a finished contribution.
+#[test]
+fn a_stopped_local_share_ends_as_stopped() {
+    let mut scene =
+        SceneSnapshot::capture(&Mutex::new(RenderContext::default())).expect("Diamond resolves");
+    assert_eq!(small_share(&scene, true), (LocalShareEnd::Stopped, 0));
+    scene.engine.engine = pleochroma::renderer::engine::RenderEngine::RayTraced;
+    scene.engine.ray.aa_taps = 8;
+    assert_eq!(small_share(&scene, true), (LocalShareEnd::Stopped, 0));
 }
 
 /// A carried split under the limit runs concurrent batches: the GPU thread beside the CPU tracer.
@@ -210,14 +310,15 @@ fn render_local_share_returns_none_when_stopped() {
 ///
 /// The render must count every sample and produce a finite, lit image. The returned share must be
 /// `None` (the GPU declined), below 0.7, or exactly `1.0`. `PLEOCHROMA_REQUIRE_GPU=1` makes a GPU
-/// decline a failure.
+/// decline a failure, so the GPU run is the one with that variable set; without an adapter no
+/// split runs and the CPU traces every sample. A 8x8 frame (48x48 would be too slow for the routine suite) keeps the
+/// 160 samples that give the batches of 4.
 #[test]
-#[ignore = "over 60 s in the workspace run (2026-11-10); run on request: scripts/run_tests_on_request.sh"]
 fn a_carried_split_runs_concurrent_batches_and_settles_on_a_valid_share() {
     let scene =
         SceneSnapshot::capture(&Mutex::new(RenderContext::default())).expect("Diamond resolves");
     // 160 samples: batches of 4, so a share of 0.5 gives each engine 2 samples per batch.
-    let (width, height, spp) = (48u32, 48u32, 160u32);
+    let (width, height, spp) = (8u32, 8u32, 160u32);
     let params = ExportParams {
         engine: pleochroma::renderer::engine::EngineSpec::default(),
         width,
@@ -227,21 +328,32 @@ fn a_carried_split_runs_concurrent_batches_and_settles_on_a_valid_share() {
     };
     let gpu = GpuBackend::acquire();
     let mut hybrid_frac = Some(0.5);
+    let mut ray_gpu = None;
+    let mut without_share = 0;
     let stop = AtomicBool::new(false);
     let done = AtomicU32::new(0);
     let sum = render_local_share(
-        &scene,
-        (0.3, 0.2),
-        params,
+        RenderSetup {
+            scene: &scene,
+            pose: (0.3, 0.2),
+            params,
+            gpu: &gpu,
+            local_compute: LocalComputeTarget::CpuGpu,
+        },
         0,
         spp,
-        &gpu,
-        LocalComputeTarget::CpuGpu,
-        &mut hybrid_frac,
+        &mut ShareCarry {
+            hybrid_frac: &mut hybrid_frac,
+            ray_gpu: &mut ray_gpu,
+            without_share: &mut without_share,
+        },
         &stop,
         &done,
-    )
-    .expect("not stopped");
+        &mut false,
+    );
+    let LocalShareEnd::Done(sum) = sum else {
+        panic!("the share is complete")
+    };
 
     assert_eq!(done.load(Ordering::Relaxed), spp, "every sample is counted");
     assert_eq!(sum.len(), (width * height) as usize);
@@ -251,7 +363,7 @@ fn a_carried_split_runs_concurrent_batches_and_settles_on_a_valid_share() {
         hybrid_frac.is_none_or(|frac| frac < 0.7 || frac == 1.0),
         "the share must be under the limit or exactly 1.0, got {hybrid_frac:?}"
     );
-    if std::env::var("PLEOCHROMA_REQUIRE_GPU").is_ok_and(|value| value == "1") {
+    if crate::bridge::gpu_test_support::gpu_required() {
         assert!(
             hybrid_frac.is_some(),
             "PLEOCHROMA_REQUIRE_GPU=1 but the GPU declined the render (no adapter, or the app was \

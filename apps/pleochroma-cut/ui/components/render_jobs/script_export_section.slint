@@ -1,9 +1,11 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
-import { RenderJobsModel } from "../../models/render_jobs.slint";
+import { RenderJobsModel, ScriptExportPhase } from "../../models/render_jobs.slint";
+import { LiveText } from "../live_text.slint";
 import { RemoteWorkerModel } from "../../models/remote_worker.slint";
 import { SegmentPill } from "../pill_button.slint";
 import { ActionButton } from "../chip_toggle.slint";
+import { TipBox } from "../tip_box.slint";
 
 // A small caption above a row of choices.
 component Caption inherits Text {
@@ -69,29 +71,37 @@ export component ScriptExportSection inherits Rectangle {
                 picked => { RenderJobsModel.script_target_index = 0; }
             }
             SegmentPill {
-                text: "This Computer and the Remote Worker "+ RenderJobsModel.script_remote_label;
-                hint: RemoteWorkerModel.availability.configured
-                    ? "The script also uses the remote worker set up in Settings."
-                    : "No remote worker is set up in Settings.";
+                text: "This Computer + Coordinator";
+                hint: "Whoever runs the script renders each job together with the coordinator.";
+                reason: RemoteWorkerModel.availability_reason;
                 selected: RenderJobsModel.script_target_index == 1;
                 enabled: RemoteWorkerModel.availability.configured;
                 picked => { RenderJobsModel.script_target_index = 1; }
             }
             SegmentPill {
-                text: "Only the Remote Worker";
-                hint: RemoteWorkerModel.availability.configured
-                    ? "The script sends every job to the remote worker set up in Settings; the computer that runs it renders nothing."
-                    : "No remote worker is set up in Settings.";
+                text: "Coordinator Only";
+                hint: "The script sends every job to the coordinator; the computer that runs it renders nothing.";
+                reason: RemoteWorkerModel.availability_reason;
                 selected: RenderJobsModel.script_target_index == 2;
                 enabled: RemoteWorkerModel.availability.configured;
                 picked => { RenderJobsModel.script_target_index = 2; }
             }
         }
+        if RenderJobsModel.script_target_index != 0: Text {
+            text: "Coordinator: " + RenderJobsModel.script_remote_label;
+            font-size: 11px;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
 
-        CheckBox {
-            text: "Put the Finished Pictures and Videos in the Script Folder";
-            checked <=> RenderJobsModel.script_outputs_beside;
-            accessible-description: "Without this, each picture or video goes to the folder its job was added with.";
+        TipBox {
+            hint: "Without this, each picture or video goes to the folder its job was added with.";
+            CheckBox {
+                text: "Put the Finished Pictures and Videos in the Script Folder";
+                checked <=> RenderJobsModel.script_outputs_beside;
+                accessible-description: "Without this, each picture or video goes to the folder its job was added with.";
+            }
         }
 
         Text {
@@ -102,27 +112,38 @@ export component ScriptExportSection inherits Rectangle {
             color: Theme.text-secondary;
             accessible-role: AccessibleRole.text;
         }
+        if RenderJobsModel.script_phase == ScriptExportPhase.writing: LiveText {
+            text: "Writing the script folder...";
+            font-size: 11px;
+            color: Theme.text-secondary;
+        }
 
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
 
             ActionButton {
-                width: 90px;
+                width: max(90px, self.natural_width);
                 height: 30px;
                 text: "Cancel";
-                hint: "Close this section without writing anything.";
+                hint: RenderJobsModel.script_phase == ScriptExportPhase.writing
+                    ? "Close this section. The script folder is still written."
+                    : "Close this section without writing anything.";
                 ink: Theme.text-secondary;
                 clicked => { RenderJobsModel.script_open = false; }
             }
             ActionButton {
-                width: 200px;
+                width: max(200px, self.natural_width);
                 height: 30px;
                 text: "Choose Folder and Export";
-                hint: RenderJobsModel.script_job_count == 0
-                    ? "There are no unfinished jobs to export."
-                    : "Choose where the script folder goes, then write it.";
-                enabled: RenderJobsModel.script_job_count > 0;
+                hint: "Choose where the script folder goes, then write it.";
+                reason: RenderJobsModel.script_phase == ScriptExportPhase.writing
+                    ? "The script folder is being written."
+                    : RenderJobsModel.script_phase == ScriptExportPhase.choosing
+                        ? "Choose a folder in the open dialog first."
+                        : "There are no unfinished jobs to export.";
+                enabled: RenderJobsModel.script_job_count > 0
+                    && RenderJobsModel.script_phase == ScriptExportPhase.idle;
                 fill: Theme.accent-cyan;
                 hover_fill: Theme.accent-cyan-hover;
                 ink: Theme.text-on-accent;

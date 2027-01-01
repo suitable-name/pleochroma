@@ -882,30 +882,30 @@ class MainActivity : NativeActivity() {
     /** A pairing link (`pleochroma://pair?...`); implemented in `src/remote.rs`, not in natives.rs. */
     private external fun nativePairingLink(link: String)
 
-    /** Gives Rust this activity; implemented in `src/remote.rs`. */
+    /** Gives Rust this activity; implemented in `src/remote/bridge.rs`. */
     private external fun nativeAttachActivity()
 
     /**
      * One service found while browsing: its name, the TXT values `v` and `ca`, and its IPv4
-     * addresses as a comma-separated `ip:port` list; implemented in `src/remote.rs`.
+     * addresses as a comma-separated `ip:port` list; implemented in `src/remote/bridge.rs`.
      */
     private external fun nativeServiceFound(name: String, version: String, ca: String, addresses: String)
 
     /**
      * The browse ended (its time ran out, the app stopped, it could not start, or Rust asked
-     * for it to stop); implemented in `src/remote.rs`. Called on the UI thread: Rust only
+     * for it to stop); implemented in `src/remote/bridge.rs`. Called on the UI thread: Rust only
      * clears its session and never calls back into this class from here.
      */
     private external fun nativeRediscoveryEnded()
 
     /**
      * The answer of the local network dialog: 1 allowed, 0 refused or interrupted;
-     * implemented in `src/remote.rs`. Called on the UI thread: Rust only records the answer
+     * implemented in `src/remote/bridge.rs`. Called on the UI thread: Rust only records the answer
      * and queues the work for its own thread.
      */
     private external fun nativeLocalNetworkAnswered(granted: Int)
 
-    /** Tells Rust that this activity is gone; implemented in `src/remote.rs`. */
+    /** Tells Rust that this activity is gone; implemented in `src/remote/bridge.rs`. */
     private external fun nativeDetachActivity()
 
     companion object {

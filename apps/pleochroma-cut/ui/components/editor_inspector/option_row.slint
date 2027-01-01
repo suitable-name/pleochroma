@@ -1,0 +1,96 @@
+import { Theme } from "../../theme.slint";
+import { KitIcon, KitIcons } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A tick box with a label that wraps and can be clicked, for the long option texts of the Optimize
+// tab and of Design Paths (a plain `CheckBox` text does not wrap in a narrow panel). The whole row
+// is the check box for a screen reader; the tooltip shows over the row. Both panels use this one
+// row, so the controlled mode, the shrinking label and the focus ring are the same in both.
+export component OptionRow inherits Rectangle {
+    in property <string> label;
+    in property <string> tip;
+    in property <bool> active: true;
+    in-out property <bool> checked: false;
+    // `controlled`: a press does not write `checked`, it only reports the new value (the two rows
+    // of one choice, where the model decides which is on).
+    in property <bool> controlled: false;
+    callback toggled(bool);
+
+    function flip() {
+        if root.controlled {
+            root.toggled(!root.checked);
+        } else {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    // A press, by pointer or by a screen reader's default action, takes keyboard focus to the
+    // row so that Tab moves from it to the next row in drawing order.
+    function activate() {
+        option_focus.focus();
+        root.flip();
+    }
+
+    height: max(28px, option_label.preferred-height + 10px);
+    border-radius: 6px;
+    border-width: option_focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    accessible-role: AccessibleRole.checkbox;
+    accessible-label: root.label;
+    accessible-description: root.tip;
+    accessible-enabled: root.active;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.active {
+            root.activate();
+        }
+    }
+
+    option_focus := FocusScope {
+        enabled: root.active;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.flip();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    HorizontalLayout {
+        padding-left: 2px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 5px;
+                background: root.checked ? Theme.accent-cyan : transparent;
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent-cyan : Theme.border-medium;
+                opacity: root.active ? 1.0 : 0.5;
+                if root.checked: KitIcon { x: 2px; y: 2px; d: KitIcons.check; size: 14px; ink: Theme.text-on-accent; stroke: 2.4px; }
+            }
+        }
+        option_label := Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.label;
+            font-size: 12px;
+            color: root.active ? Theme.text-primary : Theme.text-muted;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+    TouchArea {
+        enabled: root.active;
+        mouse-cursor: pointer;
+        clicked => {
+            root.activate();
+        }
+    }
+    if root.tip != "": Tooltip { TooltipText { text: @markdown("\{root.tip}"); } }
+}

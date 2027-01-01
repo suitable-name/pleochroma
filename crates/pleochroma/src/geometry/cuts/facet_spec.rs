@@ -5,7 +5,7 @@
 /// position(s), and any notes.
 ///
 /// Stored as scraped: plain strings with no numeric parsing. The lenient parsers
-/// `parse_angle_deg` and `parse_girdle_facet_count` are private helpers in `database_angles`.
+/// `parse_angle_deg` and `parse_orientation` are private helpers in `database_angles`.
 ///
 /// UI-toolkit agnostic: callers convert their own row type at the call site, so this
 /// crate has no UI dependency.

@@ -3,7 +3,7 @@
 //! [`super::fit::exceeds_preform`] and [`Design::yield_report`] already use
 //! for [`pleochroma::geometry::stone_metrics::SolidMetrics`]/[`super::PreformFit`].
 
-use crate::design::Design;
+use crate::design::{AlignedMasts, Design};
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
     stone_metrics::{SolidStatus, StoneProportions, build_solid_mesh_and_measure},
@@ -20,13 +20,11 @@ impl Design {
     /// (mast units; multiply by [`super::mm_per_unit`] or call
     /// [`StoneProportions::to_mm`] for a real millimetre figure).
     ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::planes_from_solved`]: `solved`
-    /// must have one entry per tier `self` currently has, in the same order.
+    /// `None` also when `solved` does not have one entry per tier `self` currently has.
     #[must_use]
     pub fn stone_proportions(&self, solved: &[SolvedTier]) -> Option<StoneProportions> {
-        let planes = self.planes_from_solved(solved);
+        let masts = AlignedMasts::new(self, solved)?;
+        let planes = self.planes_from_aligned(&masts);
         // One arrangement walk gives the mesh and the metrics.
         let (status, measured) = build_solid_mesh_and_measure(&planes);
         let SolidStatus::Closed(mesh) = status else {
@@ -43,6 +41,38 @@ mod tests {
         design::{ConstraintTier, Design, ScheduleMeta},
         preform::PreformSpec,
     };
+
+    /// A mast list one short of the design's tiers has no proportions, instead of a panic.
+    #[test]
+    fn stone_proportions_of_a_short_mast_list_is_none() {
+        let design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        let solved = design.solve().expect("the round brilliant solves");
+        assert!(
+            design
+                .stone_proportions(&solved[..solved.len() - 1])
+                .is_none()
+        );
+    }
+
+    /// The finished-stone metrics of a short mast list are `None`, of a full one `Some`.
+    #[test]
+    fn finished_metrics_of_a_short_mast_list_is_none() {
+        let design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        let solved = design.solve().expect("the round brilliant solves");
+        assert!(crate::yield_metrics::fit::finished_metrics(&design, &solved).is_some());
+        assert!(
+            crate::yield_metrics::fit::finished_metrics(&design, &solved[..solved.len() - 1])
+                .is_none()
+        );
+    }
 
     /// A solved standard round brilliant must report a table percent
     /// between 0 and 100 and a length-to-width ratio near 1.0 (a round

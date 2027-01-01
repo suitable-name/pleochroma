@@ -1,7 +1,7 @@
-//! Tests of the document module: creating, opening, saving and the autosave, over a
-//! [`MockPlatform`] with temporary directories.
+//! Tests of the document module: creating, opening, saving and closing, over a
+//! [`MockPlatform`] with temporary directories; the autosave's tests are in `autosave`.
 
-use std::{fs, sync::Arc};
+use std::sync::Arc;
 
 use pleochroma_cut_core::{
     Edit, PreformShape,
@@ -14,6 +14,9 @@ use crate::{
     platform::{PickedFile, Platform, mime},
     platform_mock::MockPlatform,
 };
+
+/// The autosave and the restore at a start.
+mod autosave;
 
 /// The smallest `.asc` the parser accepts.
 const TINY_ASC: &str = "GemCad 5.0\ng 96 0.0\ny 4 y\nI 1.54\na -41.000000 0.64991234 92 n 1 84\n";
@@ -62,6 +65,28 @@ fn edit_girdle(state: &mut AppState, mm: f64) {
 }
 
 #[test]
+fn an_opened_document_merges_slow_nudges_into_one_step() {
+    let (mut state, _mock) = brilliant();
+    let text = plain_text(&state);
+    open_picked(&mut state, vec![picked("round.psdd", text.as_bytes())]).expect("the file opens");
+    let tier = state
+        .session
+        .design
+        .tiers
+        .iter()
+        .position(|tier| tier.angle_deg.abs() > 1.0 && tier.angle_deg.abs() < 89.0)
+        .expect("a sloped tier");
+    for at in [0, 1_400] {
+        state
+            .session
+            .nudge_displayed_angles(&[tier], 0.5, std::time::Duration::from_millis(at))
+            .expect("the nudge applies")
+            .expect("the angle moves");
+    }
+    assert_eq!(state.session.history_position(), 1);
+}
+
+#[test]
 fn cards_list_empty_first_and_every_template() {
     let cards = template_cards();
     assert_eq!(
@@ -71,6 +96,10 @@ fn cards_list_empty_first_and_every_template() {
     assert_eq!(cards[0].index, 0);
     assert_eq!(cards[0].name, "Empty Design");
     assert_eq!(cards[0].facets, 0);
+    assert_eq!(
+        cards[0].detail,
+        pleochroma_editor::templates::EMPTY_DESCRIPTION
+    );
     for (position, card) in cards.iter().enumerate() {
         assert_eq!(card.index, position);
         assert!(!card.name.is_empty() && !card.description.is_empty());
@@ -298,6 +327,46 @@ fn creating_from_the_form_sets_the_stone_width() {
     );
 }
 
+/// A spec with a gear of 0 teeth, which the editors refuse.
+fn gearless_spec() -> pleochroma_cut_core::FreshDesignSpec {
+    let mut spec = NewDesignForm::default()
+        .to_spec()
+        .expect("the default form");
+    spec.gear_teeth = 0;
+    spec
+}
+
+/// A blank design from a spec with no gear teeth is refused with the core error text and
+/// the open design stays as it was.
+#[test]
+fn new_from_spec_refuses_a_gearless_spec_and_keeps_the_design() {
+    let (mut state, _mock) = brilliant();
+    let before = plain_text(&state);
+    let origin = state.document.origin.clone();
+    let error = new_from_spec(&mut state, gearless_spec()).expect_err("no gear teeth");
+    assert_eq!(
+        error,
+        pleochroma_cut_core::FreshDesignError::NoGearTeeth.to_string()
+    );
+    assert_eq!(plain_text(&state), before);
+    assert_eq!(state.document.origin, origin);
+}
+
+/// A form with a gear of 0 teeth is refused by its own validation before any session is
+/// built and the open design stays as it was.
+#[test]
+fn new_from_form_refuses_a_gearless_form_and_keeps_the_design() {
+    let (mut state, _mock) = brilliant();
+    let before = plain_text(&state);
+    let form = NewDesignForm {
+        gear_teeth: 0,
+        ..NewDesignForm::default()
+    };
+    let error = new_from_form(&mut state, &form).expect_err("no gear teeth");
+    assert!(error.contains("tooth count"), "{error}");
+    assert_eq!(plain_text(&state), before);
+}
+
 #[test]
 fn a_design_file_survives_open_save_open() {
     let (mut state, _mock) = brilliant();
@@ -330,6 +399,32 @@ fn a_design_file_survives_open_save_open() {
     let id = other.document.metadata.id.clone();
     save_bytes(&mut other).expect("saves again");
     assert_eq!(other.document.metadata.id, id);
+}
+
+#[test]
+fn a_design_files_printed_figures_arrive_in_the_session_of_the_phone() {
+    let (source, _source_mock) = brilliant();
+    let printed = pleochroma::geometry::stone_metrics::ExternalProportions {
+        lw: Some(1.05),
+        ..pleochroma::geometry::stone_metrics::ExternalProportions::default()
+    };
+    let text = design_to_string(
+        &source.session.design,
+        Some(&printed),
+        &DesignExtras::default(),
+    )
+    .expect("a design serializes");
+
+    let (mut state, _mock) = self::state();
+    open_picked(&mut state, vec![picked("figures.psdd", text.as_bytes())]).expect("opens");
+    let held = state.session.printed_proportions().and_then(|p| p.lw);
+    assert_eq!(held.map(f64::to_bits), Some(1.05_f64.to_bits()));
+    assert!(!state.session.is_dirty());
+    assert_eq!(state.session.history_position(), 0);
+
+    // A bare `.asc` states no figures.
+    open_picked(&mut state, vec![picked("x.asc", TINY_ASC.as_bytes())]).expect("opens");
+    assert!(state.session.printed_proportions().is_none());
 }
 
 #[test]
@@ -384,6 +479,32 @@ fn the_asc_export_opens_again() {
     );
 }
 
+/// Pins the words of a refused `.asc` export.
+#[test]
+fn a_refused_asc_export_of_the_phone_names_the_design() {
+    let (mut state, _mock) = self::state();
+    new_from_template(&mut state, 1).expect("template 1 exists");
+    state.session.design.meta.headers = vec!["a\nb".to_owned()];
+    let refused = asc_bytes(&state).expect_err("a header of two lines");
+    assert!(
+        refused
+            .message
+            .starts_with("Cannot write this design as .asc: header #"),
+        "{refused}"
+    );
+}
+
+/// The written `.asc` carries the baked cheater offset (an `.asc` has no field for it,
+/// so it lives in the shifted indices), like every other file-writing export.
+#[test]
+fn the_asc_export_bakes_the_cheater_offsets_into_the_indices() {
+    let (mut state, _mock) = brilliant();
+    let plain = asc_bytes(&state).expect("exports").file.bytes;
+    state.session.design.cheater_offsets_deg.insert(2, 1.875);
+    let shifted = asc_bytes(&state).expect("exports").file.bytes;
+    assert_ne!(plain, shifted, "the offset must reach the written indices");
+}
+
 #[test]
 fn the_design_file_wins_and_the_rest_are_named() {
     let (state, _mock) = brilliant();
@@ -431,10 +552,26 @@ fn bad_files_are_readable_errors_and_leave_the_design_alone() {
     assert_ne!(empty.message.len(), 0);
     let map = open_picked(&mut state, vec![picked("sky.hdr", b"#?RADIANCE")])
         .expect_err("a map is no design");
-    assert!(map.message.contains("environment map"), "{map}");
+    assert!(map.message.contains("is an HDR map"), "{map}");
 
     assert_eq!(plain_text(&state), before);
     assert_eq!(state.session.current_generation(), generation);
+}
+
+#[test]
+fn an_unreadable_asc_file_is_called_by_its_name() {
+    let (mut state, _mock) = self::state();
+    let error = open_picked(
+        &mut state,
+        vec![picked("stone.asc", b"this is not a schedule")],
+    )
+    .expect_err("not a schedule");
+    assert!(
+        error
+            .message
+            .contains("\"stone.asc\" does not hold readable .asc cutting instructions: "),
+        "{error}"
+    );
 }
 
 #[test]
@@ -492,146 +629,25 @@ fn a_clean_asc_report_reads_as_good_news() {
 }
 
 #[test]
-fn the_autosave_skips_an_untouched_start_up_design() {
-    let (mut state, mock) = self::state();
-    autosave(&mut state).expect("nothing to write is fine");
-    assert!(!mock.app_dirs().files.join("autosave").exists());
-}
-
-#[test]
-fn the_autosave_writes_only_when_something_changed() {
-    let (mut state, mock) = brilliant();
-    let design_path = mock.app_dirs().files.join("autosave").join("current.psdd");
-    autosave(&mut state).expect("writes");
-    assert!(design_path.is_file());
-    assert!(design_path.with_file_name("current.json").is_file());
-
-    fs::remove_file(&design_path).expect("removable");
-    autosave(&mut state).expect("nothing changed");
-    assert!(
-        !design_path.exists(),
-        "an unchanged design is not rewritten"
-    );
-
-    edit_girdle(&mut state, 7.0);
-    autosave(&mut state).expect("writes again");
-    assert!(design_path.is_file());
-}
-
-#[test]
-fn the_autosave_restores_an_unsaved_design() {
-    let (mut state, mock) = brilliant();
-    edit_girdle(&mut state, 7.0);
-    mark_saved(&mut state, "Mine.psdd");
-    edit_girdle(&mut state, 8.0);
-    assert!(state.session.is_dirty());
-    autosave(&mut state).expect("writes");
-    let expected = plain_text(&state);
-
-    let mut restarted = state_on(&mock);
-    assert!(!restarted.document.has_design(&restarted.session.design));
-    let report = restore(&mut restarted).expect("restores");
-    assert!(report.dirty);
-    assert_eq!(report.title, "Standard Round Brilliant");
-    assert_eq!(plain_text(&restarted), expected);
-    assert!(restarted.session.is_dirty());
-    assert_eq!(
-        restarted.document.origin,
-        DocumentOrigin::Document {
-            display_name: "Mine.psdd".to_owned()
-        }
-    );
-    assert_eq!(
-        restarted.document.display_name.as_deref(),
-        Some("Mine.psdd")
-    );
-    // Nothing changed since the restore, so the next autosave writes nothing.
-    let design_path = mock.app_dirs().files.join("autosave").join("current.psdd");
-    fs::remove_file(&design_path).expect("removable");
-    autosave(&mut restarted).expect("cheap");
-    assert!(!design_path.exists());
-}
-
-#[test]
-fn a_clean_design_restores_clean() {
-    let (mut state, mock) = self::state();
-    open_picked(&mut state, vec![picked("x.asc", TINY_ASC.as_bytes())]).expect("opens");
-    autosave(&mut state).expect("writes");
-    let mut restarted = state_on(&mock);
-    let report = restore(&mut restarted).expect("restores");
-    assert!(!report.dirty);
-    assert!(!restarted.session.is_dirty());
-    assert_eq!(tier_count(&restarted), 1);
-}
-
-#[test]
-fn restoring_without_files_does_nothing() {
-    let (mut state, _mock) = self::state();
-    assert!(restore(&mut state).is_none());
-    assert!(!state.document.has_design(&state.session.design));
-}
-
-#[test]
-fn a_damaged_autosave_is_moved_aside() {
-    let (mut state, mock) = self::state();
-    let dir = mock.app_dirs().files.join("autosave");
-    fs::create_dir_all(&dir).expect("creates");
-    fs::write(dir.join("current.psdd"), b"this is not a design").expect("writes");
-    fs::write(dir.join("current.json"), b"{").expect("writes");
-    assert!(restore(&mut state).is_none());
-    assert!(!dir.join("current.psdd").exists());
-    let moved: Vec<String> = fs::read_dir(&dir)
-        .expect("reads")
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        moved
-            .iter()
-            .any(|name| name.starts_with("current.psdd.corrupt-")),
-        "{moved:?}"
-    );
-    assert!(!state.document.has_design(&state.session.design));
-}
-
-#[test]
-fn a_design_file_without_its_note_restores_as_a_new_design() {
-    let (mut state, mock) = brilliant();
-    autosave(&mut state).expect("writes");
-    let dir = mock.app_dirs().files.join("autosave");
-    fs::remove_file(dir.join("current.json")).expect("removable");
-    let mut restarted = state_on(&mock);
-    let report = restore(&mut restarted).expect("restores");
-    assert!(!report.dirty);
-    assert_eq!(restarted.document.origin, DocumentOrigin::New);
-    assert_eq!(tier_count(&restarted), tier_count(&state));
-}
-
-#[test]
 fn custom_materials_survive_a_new_design_and_never_shadow_a_built_in() {
     let (mut state, _mock) = self::state();
     let mut material = pleochroma::optics::materials::GemMaterial::all_materials()
         .into_iter()
         .next()
         .expect("there are built-ins");
-    assert!(
-        state
-            .document
-            .register_custom_material(material.clone())
-            .is_err()
-    );
+    assert!(state.props.register_custom(material.clone(), None).is_err());
     material.name = "My Glass".to_owned();
     state
-        .document
-        .register_custom_material(material.clone())
+        .props
+        .register_custom(material.clone(), None)
         .expect("a new name registers");
     state
-        .document
-        .register_custom_material(material)
+        .props
+        .register_custom(material, None)
         .expect("the same name replaces");
-    assert_eq!(state.document.custom_materials.len(), 1);
+    assert_eq!(state.props.custom_materials.len(), 1);
     new_from_template(&mut state, 1).expect("template");
-    assert_eq!(state.document.custom_materials.len(), 1);
+    assert_eq!(state.props.custom_materials.len(), 1);
 }
 
 #[test]
@@ -652,7 +668,7 @@ fn closing_a_design_returns_to_the_empty_start_state() {
     assert_eq!(state.document.origin, DocumentOrigin::Startup);
     assert_eq!(tier_count(&state), 0);
     assert!(!state.session.is_dirty());
-    assert_eq!(state.session.history.description_log(), [] as [String; 0]);
+    assert_eq!(state.session.history().description_log(), [] as [String; 0]);
     assert_eq!(state.selected_tier, None);
     // Jobs in flight see a new generation, and the closed design does not come back.
     assert!(state.session.current_generation() > generation);

@@ -284,9 +284,6 @@ fn a_current_database_that_lacks_the_tables_gets_them_back_on_open() {
         .expect("re-run migration");
     assert_eq!(db.diagram_surface_finish(1).unwrap(), sample());
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }
 
 #[test]
@@ -304,14 +301,11 @@ fn a_read_only_connection_to_a_database_without_the_tables_reads_as_ideal() {
 
     drop(ro);
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }
 
-/// The three tables filled from the stored design files (axis, finish, inclusion effects) are
-/// created and filled in one pass. A design whose rows the database refuses (its entry is gone)
-/// is skipped and the designs after it still get theirs.
+/// The three tables filled from the stored design files (axis, finish, inclusion effects)
+/// are created and filled in one pass. A design whose rows the database refuses (its entry is
+/// gone) is skipped and the designs after it still get theirs.
 #[test]
 fn a_refused_row_does_not_stop_the_backfill_of_the_other_designs() {
     let db = in_memory_db();
@@ -362,6 +356,47 @@ fn a_refused_row_does_not_stop_the_backfill_of_the_other_designs() {
     db.migrate_inclusion_effects_table()
         .expect("migrates again");
     assert!(db.diagram_surface_finish(second).unwrap().is_empty());
+}
+
+/// The inclusion-effects table alone (the other two are in place) is created and filled
+/// by its own migration. A design whose row the database refuses (its entry is gone) is
+/// skipped, and the design after it still gets its row.
+#[test]
+fn a_refused_row_does_not_stop_the_inclusion_effects_backfill() {
+    let db = in_memory_db();
+    let text = format!(
+        "{}\n[render_effects.inclusions]\npreset = \"Fine Silk\"\ndensity = 0.35\n",
+        surface_design_text(true)
+    );
+    assert!(
+        inclusion_effects_of_bytes(text.as_bytes()).is_some(),
+        "the fixture states an inclusion choice"
+    );
+    let save = |file_name: &str| {
+        let imported = import_native_design(file_name, text.as_bytes()).expect("imports");
+        db.save_design(&imported.entry, &imported.detail, LOCAL_SOURCE_ID)
+            .expect("saves")
+    };
+    let first = save("first.psdd");
+    let second = save("second.psdd");
+    db.conn
+        .execute_batch("DROP TABLE diagram_inclusion_effects;")
+        .expect("drops");
+    db.conn
+        .execute_batch("PRAGMA foreign_keys = OFF")
+        .expect("foreign keys off");
+    db.conn
+        .execute("DELETE FROM diagram_entries WHERE id = ?1", params![first])
+        .expect("deletes");
+    db.conn
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .expect("foreign keys on");
+
+    db.migrate_inclusion_effects_table()
+        .expect("a refused row does not fail the migration");
+    assert!(db.diagram_inclusion_effects(second).unwrap().is_some());
+    assert_eq!(db.diagram_inclusion_effects(first).unwrap(), None);
+    assert_eq!(db.all_diagram_inclusion_effects().unwrap().len(), 1);
 }
 
 /// A number of a finish that is not finite never fails the whole write: a grade number becomes
@@ -493,4 +528,91 @@ fn the_finish_follows_the_design_file_and_old_libraries_are_backfilled() {
         .expect("imports");
     apply_imported_extras(&db, finished, &again.extras).expect("applies");
     assert!(db.diagram_surface_finish(finished).unwrap().is_empty());
+}
+
+/// A design whose file names a facet by the gear twin of an
+/// index had that facet dropped from its rows by the pre-gear mapping. The repair writes the
+/// current mapping for the rows nobody has edited since, leaves an edited design alone, and
+/// finds nothing to do when it runs again.
+#[test]
+fn the_gear_twin_repair_fixes_unedited_rows_only() {
+    use crate::{local::gear_twin_rows, model::frosting::StoredTierFrosting};
+    use pleochroma_formats::native::{SurfaceFacetTable, design};
+
+    let db = in_memory_db();
+    let mut file = design::parse(&surface_design_text(false)).expect("parses");
+    file.tiers[0].surface_facets = vec![SurfaceFacetTable {
+        at: 96.0,
+        surface: Some("Commercial".to_string()),
+        ..SurfaceFacetTable::default()
+    }];
+    file.tiers[0].frosted_facets = vec![96.0];
+    let text = design::to_string(&file).expect("serializes");
+    let save = |file_name: &str| {
+        let imported = import_native_design(file_name, text.as_bytes()).expect("imports");
+        db.save_design(&imported.entry, &imported.detail, LOCAL_SOURCE_ID)
+            .expect("saves")
+    };
+    let a = save("a.psdd");
+    let b = save("b.psdd");
+
+    let rows = gear_twin_rows(text.as_bytes()).expect("reads");
+    assert_ne!(rows.legacy_finish, rows.fixed_finish);
+    assert_ne!(rows.legacy_frosting, rows.fixed_frosting);
+    assert_eq!(
+        rows.fixed_finish.tiers[0].facets,
+        vec![(0, grade("Commercial"))]
+    );
+    assert_eq!(
+        rows.fixed_frosting,
+        vec![StoredTierFrosting {
+            tier: 0,
+            facets: vec![0]
+        }]
+    );
+    // Both rows were stored by the pre-gear mapping; then the owner of B edited its rows.
+    let edited_finish = StoredSurfaceFinish {
+        tiers: vec![StoredTierSurface {
+            tier: 0,
+            grade: grade("Fine"),
+            facets: Vec::new(),
+        }],
+        edge: None,
+    };
+    let edited_frosting = vec![StoredTierFrosting::whole(0)];
+    for id in [a, b] {
+        db.set_diagram_surface_finish(id, &rows.legacy_finish)
+            .unwrap();
+        db.set_diagram_frosting(id, &rows.legacy_frosting).unwrap();
+    }
+    db.set_diagram_surface_finish(b, &edited_finish).unwrap();
+    db.set_diagram_frosting(b, &edited_frosting).unwrap();
+
+    // The library was created by this build, so the repair is recorded; the rows above stand
+    // for a library an older build wrote, whose repair has not run.
+    db.conn
+        .execute(
+            "DELETE FROM library_repairs WHERE name = 'gear_twin_facets'",
+            [],
+        )
+        .unwrap();
+    db.migrate_gear_twin_facets().expect("repairs");
+    assert_eq!(db.diagram_surface_finish(a).unwrap(), rows.fixed_finish);
+    assert_eq!(db.diagram_frosting(a).unwrap(), rows.fixed_frosting);
+    assert_eq!(db.diagram_surface_finish(b).unwrap(), edited_finish);
+    assert_eq!(db.diagram_frosting(b).unwrap(), edited_frosting);
+
+    // A second run changes nothing: with the marker gone again it scans the files and finds the
+    // rows already repaired (or edited), so the repair itself is idempotent.
+    db.conn
+        .execute(
+            "DELETE FROM library_repairs WHERE name = 'gear_twin_facets'",
+            [],
+        )
+        .unwrap();
+    db.migrate_gear_twin_facets().expect("repairs again");
+    assert_eq!(db.diagram_surface_finish(a).unwrap(), rows.fixed_finish);
+    assert_eq!(db.diagram_frosting(a).unwrap(), rows.fixed_frosting);
+    assert_eq!(db.diagram_surface_finish(b).unwrap(), edited_finish);
+    assert_eq!(db.diagram_frosting(b).unwrap(), edited_frosting);
 }

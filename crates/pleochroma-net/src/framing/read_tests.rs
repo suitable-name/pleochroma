@@ -80,6 +80,8 @@ fn failing(data: Vec<u8>, error: io::ErrorKind) -> FailingReader {
 /// A TLS stream that loses its connection without `close_notify` reports
 /// `UnexpectedEof` as an error. Inside a frame that is a truncated frame, never the clean
 /// close at a frame boundary.
+/// `Io(UnexpectedEof)` reaches a caller only at a frame boundary, so taking it as
+/// a clean end is correct.
 #[test]
 fn an_unexpected_eof_error_inside_a_frame_is_a_truncated_frame() {
     for prefix_bytes in 1..LEN_PREFIX_BYTES {
@@ -131,6 +133,7 @@ fn a_timeout_inside_a_frame_is_an_io_error_of_that_kind() {
 const POLL: Duration = Duration::from_millis(10);
 const REST: Duration = Duration::from_secs(5);
 
+/// `poll_frame` tells "nothing arrived" from a frame, with the timeouts it arms.
 #[test]
 fn poll_frame_reports_nothing_arrived_as_none_and_a_frame_whole() {
     let mut timeouts = Vec::new();
@@ -161,6 +164,7 @@ fn poll_frame_reports_nothing_arrived_as_none_and_a_frame_whole() {
     );
 }
 
+/// Every error of `poll_frame` means the connection is to be closed.
 #[test]
 fn poll_frame_treats_a_timeout_inside_a_frame_and_every_close_as_an_error() {
     let ok = |_: Option<Duration>| Ok(());
@@ -218,6 +222,7 @@ fn a_frame_larger_than_the_eighth_share_round_trips_and_truncation_is_caught() {
     ));
 }
 
+/// The zeroizing reader keeps the bound and the truncation rule of the plain one.
 #[test]
 fn read_frame_bounded_zeroizing_reads_the_same_frame_and_keeps_the_bound() {
     let mut buf = Vec::new();
@@ -262,6 +267,30 @@ fn write_frame_sends_prefix_and_small_payload_in_one_write() {
     expected.extend_from_slice(&5u32.to_le_bytes());
     expected.extend_from_slice(b"small");
     assert_eq!(writer.bytes, expected);
+}
+
+/// the one timeout predicate, as a table over the io error kinds. It runs without the
+/// worker feature; the worker's poll loops call this same function.
+#[test]
+fn is_read_timeout_accepts_exactly_the_three_timeout_kinds() {
+    let table = [
+        (io::ErrorKind::TimedOut, true),
+        (io::ErrorKind::WouldBlock, true),
+        (io::ErrorKind::WriteZero, true),
+        (io::ErrorKind::Interrupted, false),
+        (io::ErrorKind::UnexpectedEof, false),
+        (io::ErrorKind::ConnectionReset, false),
+        (io::ErrorKind::BrokenPipe, false),
+        (io::ErrorKind::InvalidData, false),
+        (io::ErrorKind::Other, false),
+    ];
+    for (kind, expected) in table {
+        assert_eq!(
+            is_read_timeout(&io::Error::new(kind, "scripted")),
+            expected,
+            "{kind:?}"
+        );
+    }
 }
 
 #[test]

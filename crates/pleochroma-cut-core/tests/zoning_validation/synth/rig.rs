@@ -37,8 +37,6 @@ impl NoiseSpec {
     /// A RAW file of a good sensor: about 50 000 electrons of full well (`b = 1/50000`) and a
     /// read-noise floor `a = 4e-6`.
     pub const RAW: Self = Self { a: 4e-6, b: 2e-5 };
-    /// Practically noise-free (variance floor only).
-    pub const NONE: Self = Self { a: 0.0, b: 0.0 };
 
     /// The variance of a signal.
     #[must_use]
@@ -71,7 +69,7 @@ pub enum Tier {
 }
 
 impl Tier {
-    /// The CIEDE2000 limit of the tier's face-up colour (1.5 RAW, 3.0 JPEG). `recovery.rs`
+    /// The CIEDE2000 limit of the tier's face-up color (1.5 RAW, 3.0 JPEG). `recovery.rs`
     /// takes it as the floor of the metamer allowance.
     #[must_use]
     pub const fn face_up_limit(self) -> f64 {
@@ -142,7 +140,7 @@ pub enum Spectrum {
 pub struct SetupSpec {
     pub rough: RoughKind,
     pub colour: ColourCase,
-    /// The position of the bicolour boundary, mm.
+    /// The position of the bicolor boundary, mm.
     pub offset_mm: f64,
     /// Number of views (the first four are [`POSITIONS`], more are a ring).
     pub views: usize,
@@ -192,6 +190,46 @@ impl Default for SetupSpec {
             dispersion: false,
             seed: 0,
         }
+    }
+}
+
+/// The largest `mesh_levels` of a [`SetupSpec`]: 81,920 triangles (a scan has up to 200,000).
+pub const MAX_MESH_LEVELS: u32 = 6;
+
+impl SetupSpec {
+    /// Whether the spec can be built and traced: at least one view, sample and working pixel, a
+    /// finite positive scale and camera scale, a mesh of at most [`MAX_MESH_LEVELS`], and a
+    /// window with a positive area. A bad value is named instead of ending in a division by zero
+    /// (a mean over no views) or a panic deep in the tracer.
+    ///
+    /// # Errors
+    ///
+    /// The first setting that is out of range, as a sentence.
+    pub fn validate(&self) -> Result<(), String> {
+        let views = self.positions.as_ref().map_or(self.views, Vec::len);
+        if views == 0 {
+            return Err("at least one view is needed".to_owned());
+        }
+        if self.samples == 0 || self.grid_px == 0 {
+            return Err("at least one sample and one working pixel are needed".to_owned());
+        }
+        if !(self.scale.is_finite() && self.scale > 0.0) {
+            return Err(format!("the scale must be positive, got {}", self.scale));
+        }
+        if !(self.px_per_mm.is_finite() && self.px_per_mm > 0.0) {
+            return Err(format!("px/mm must be positive, got {}", self.px_per_mm));
+        }
+        if self.mesh_levels > MAX_MESH_LEVELS {
+            return Err(format!(
+                "the mesh levels are at most {MAX_MESH_LEVELS}, got {}",
+                self.mesh_levels
+            ));
+        }
+        let [x0, y0, x1, y1] = self.window;
+        if x1 <= x0 || y1 <= y0 {
+            return Err("the window has no area".to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -253,7 +291,7 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// The setup of `spec` with the truth of `spec.colour`.
+    /// The setup of `spec` with the truth of its color case.
     #[must_use]
     pub fn new(spec: &SetupSpec) -> Self {
         Self::with_truth(spec, Truth::new(spec.colour, spec.offset_mm))
@@ -361,9 +399,14 @@ impl Setup {
     }
 
     /// The scene of the `locate` module (for marks, overlays and suggestions).
+    ///
+    /// # Panics
+    ///
+    /// When the synthetic rig is not usable.
     #[must_use]
-    pub const fn scene(&self) -> Scene<'_> {
-        Scene::new(&self.rough.mesh, &self.rig.rig, Rigid::IDENTITY)
+    pub fn scene(&self) -> Scene<'_> {
+        Scene::try_new(&self.rough.mesh, &self.rig.rig, Rigid::IDENTITY)
+            .expect("the synthetic rig is usable")
     }
 
     /// Traces the rig.

@@ -2,6 +2,8 @@
 
 use super::*;
 
+/// A stored trace comes back as a hit, and a file with a flipped byte, a short or empty
+/// file, a wrong key or another version is ignored; the streamed file is the encoded one.
 #[test]
 fn cache_round_trip_and_corrupt_files_are_ignored() {
     let guard = TempDir::new("cache");
@@ -106,8 +108,8 @@ fn the_cache_key_ignores_the_absorption_of_the_zones() {
     assert_ne!(key_of(Some(base)), key_of(None));
 }
 
-/// Two stores of one key in one process write different temporary files: whatever order they
-/// finish in, the file is a whole valid one and no temporary file is left.
+/// Two stores of one key in one process write different temporary files: whatever order
+/// they finish in, the file is a whole valid one and no temporary file is left.
 #[test]
 fn two_stores_of_one_key_do_not_share_a_temporary_file() {
     let guard = TempDir::new("two-stores");
@@ -132,30 +134,90 @@ fn two_stores_of_one_key_do_not_share_a_temporary_file() {
     assert_eq!(leftovers, 0);
 }
 
+/// A hit marks the file as used now; a refused or a missing file is not touched.
+#[test]
+fn a_trace_that_is_used_counts_as_new() {
+    let guard = TempDir::new("used");
+    let dir = guard.0.clone();
+    let mut fixture = cube_fixture(DVec3::new(-60.0, 30.0, 20.0), 1.5, 1.0);
+    fixture.surfaces = SurfaceMap::frosted(0.1);
+    fixture.options.samples = 16;
+    let mut input: ForwardInput<'_> = fixture.input();
+    input.cache_dir = Some(&dir);
+    let never = AtomicBool::new(false);
+    let first = trace_rig(&input, &never, &mut |_| {}).expect("trace");
+    assert_eq!(first.stats.cache, CacheStatus::Stored);
+    let key = cache::cache_key(&input);
+    let path = cache::cache_path(&dir, key);
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let set_old = || {
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(old))
+            .expect("an old time");
+    };
+    let modified = || {
+        std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .expect("a time")
+    };
+
+    set_old();
+    let second = trace_rig(&input, &never, &mut |_| {}).expect("cache hit");
+    assert_eq!(second.stats.cache, CacheStatus::Hit);
+    assert!(modified() > old, "a hit is a use");
+
+    let mut bytes = std::fs::read(&path).expect("read");
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x5A;
+    std::fs::write(&path, &bytes).expect("write");
+    set_old();
+    assert!(cache::load(&dir, key).is_none());
+    assert_eq!(modified(), old, "a refused file keeps its time");
+    assert!(cache::load(&dir, key ^ 1).is_none());
+}
+
+/// A file whose time cannot be set is still a hit.
+#[test]
+fn a_trace_that_cannot_be_marked_is_still_a_hit() {
+    let guard = TempDir::new("unmarked");
+    let fixture = cube_fixture(DVec3::new(-60.0, 30.0, 20.0), 1.5, 1.0);
+    let records = fixture.trace();
+    let key = 7;
+    assert!(cache::store(&guard.0, key, &records));
+    let path = cache::cache_path(&guard.0, key);
+    let before = std::fs::metadata(&path).expect("metadata").permissions();
+    let mut locked = before.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&path, locked).expect("read-only");
+    let loaded = cache::load(&guard.0, key);
+    // Writable again, so that the folder can be removed on every system.
+    std::fs::set_permissions(&path, before).expect("writable again");
+    assert_eq!(loaded.expect("a hit").views, records.views);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Compression
 // ---------------------------------------------------------------------------------------------
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the record storage precision; the generated lengths, weights and chroma are small"
-)]
 fn random_records(count: usize, spread0: f64, spread1: f64) -> Vec<PathRecord> {
+    use pleochroma::cast::f64_to_f32;
     let mut rng = Lcg(7);
     (0..count)
         .map(|_| PathRecord {
             lengths: [
-                spread0.mul_add(rng.unit(), 4.0) as f32,
-                spread1.mul_add(rng.unit(), 1.0) as f32,
+                f64_to_f32(spread0.mul_add(rng.unit(), 4.0)),
+                f64_to_f32(spread1.mul_add(rng.unit(), 1.0)),
                 0.0,
                 0.0,
                 0.0,
             ],
-            weight: (0.2 + rng.unit()) as f32 / count as f32,
-            // A colour that follows the path (a panel gradient): red up, blue down, mean 1.
+            weight: f64_to_f32(0.2 + rng.unit()) / count as f32,
+            // A color that follows the path (a panel gradient): red up, blue down, mean 1.
             chroma: {
                 let tilt = (rng.unit() - 0.5) * 0.4;
-                [(1.0 + tilt) as f32, 1.0, (1.0 - tilt) as f32]
+                [f64_to_f32(1.0 + tilt), 1.0, f64_to_f32(1.0 - tilt)]
             },
         })
         .collect()
@@ -175,11 +237,7 @@ fn transmitted(records: &[PathRecord], alpha: [f64; 2]) -> f64 {
 fn compression_preserves_the_moments_and_bounds_the_transmittance_error() {
     let raw = random_records(600, 2.0, 0.2);
     let alpha_ref = 0.3_f64;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the compression tolerance precision; 0.1 / 0.3 is exact enough"
-    )]
-    let tolerance = (0.1 / alpha_ref) as f32;
+    let tolerance = pleochroma::cast::f64_to_f32(0.1 / alpha_ref);
     let mut work = raw.clone();
     let mut out = Vec::new();
     let mut scratch = CompressScratch::default();
@@ -198,7 +256,7 @@ fn compression_preserves_the_moments_and_bounds_the_transmittance_error() {
             .sum::<f64>()
     };
     assert!((weight(&out) / weight(&raw) - 1.0).abs() < 1e-5);
-    // The weight of every colour channel is preserved as well.
+    // The weight of every color channel is preserved as well.
     let channel = |records: &[PathRecord], c: usize| {
         records
             .iter()

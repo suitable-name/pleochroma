@@ -1,4 +1,5 @@
 import { Slider } from "std-widgets.slint";
+import { TipBox } from "../tip_box.slint";
 import { Theme } from "../../theme.slint";
 import { SettingsModel } from "../../models/settings.slint";
 import { CrystalAxisModel } from "../../models/crystal_axis.slint";
@@ -163,12 +164,17 @@ export component CrystalAxisSection inherits VerticalLayout {
                     }
                     Text { text: Math.round(SettingsModel.c_axis_tilt_deg) + "°"; font-size: 10px; font-weight: 700; color: Theme.accent-cyan; }
                 }
-                Slider {
-                    minimum: 0.0;
-                    maximum: 90.0;
-                    accessible-label: "Crystal Axis Tilt in Degrees";
-                    value <=> SettingsModel.c_axis_tilt_deg;
-                    changed(val) => { SettingsModel.c_axis_angles_changed(val, SettingsModel.c_axis_azimuth_deg); }
+                tilt_tip := TipBox {
+                    hint: "How far the crystal axis leans from vertical, from 0 to 90 degrees.";
+                    Slider {
+                        minimum: 0.0;
+                        maximum: 90.0;
+                        step: 1;
+                        accessible-label: "Crystal Axis Tilt in Degrees";
+                        accessible-description: tilt_tip.said;
+                        value <=> SettingsModel.c_axis_tilt_deg;
+                        changed(val) => { SettingsModel.c_axis_angles_changed(val, SettingsModel.c_axis_azimuth_deg); }
+                    }
                 }
             }
 
@@ -182,12 +188,17 @@ export component CrystalAxisSection inherits VerticalLayout {
                     }
                     Text { text: Math.round(SettingsModel.c_axis_azimuth_deg) + "°"; font-size: 10px; font-weight: 700; color: Theme.accent-cyan; }
                 }
-                Slider {
-                    minimum: 0.0;
-                    maximum: 360.0;
-                    accessible-label: "Crystal Axis Azimuth in Degrees";
-                    value <=> SettingsModel.c_axis_azimuth_deg;
-                    changed(val) => { SettingsModel.c_axis_angles_changed(SettingsModel.c_axis_tilt_deg, val); }
+                azimuth_tip := TipBox {
+                    hint: "The direction the crystal axis leans around the vertical, from 0 to 360 degrees.";
+                    Slider {
+                        minimum: 0.0;
+                        maximum: 360.0;
+                        step: 1;
+                        accessible-label: "Crystal Axis Azimuth in Degrees";
+                        accessible-description: azimuth_tip.said;
+                        value <=> SettingsModel.c_axis_azimuth_deg;
+                        changed(val) => { SettingsModel.c_axis_angles_changed(SettingsModel.c_axis_tilt_deg, val); }
+                    }
                 }
             }
 
@@ -229,12 +240,17 @@ export component CrystalAxisSection inherits VerticalLayout {
                         }
                         Text { text: Math.round(CrystalAxisModel.second_deg) + "°"; font-size: 10px; font-weight: 700; color: Theme.accent-cyan; }
                     }
-                    Slider {
-                        minimum: 0.0;
-                        maximum: 180.0;
-                        accessible-label: "Second Axis Turn in Degrees";
-                        value <=> CrystalAxisModel.second_deg;
-                        changed(val) => { CrystalAxisModel.second_axis_changed(true, val); }
+                    turn_tip := TipBox {
+                        hint: "Turn the second direction around the crystal axis, from 0 to 180 degrees.";
+                        Slider {
+                            minimum: 0.0;
+                            maximum: 180.0;
+                            step: 1;
+                            accessible-label: "Second Axis Turn in Degrees";
+                            accessible-description: turn_tip.said;
+                            value <=> CrystalAxisModel.second_deg;
+                            changed(val) => { CrystalAxisModel.second_axis_changed(true, val); }
+                        }
                     }
                 }
             }

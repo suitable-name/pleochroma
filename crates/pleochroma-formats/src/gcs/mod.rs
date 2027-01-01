@@ -1,4 +1,4 @@
-//! Reader and (experimental) writer for Gem Cut Studio's `.gcs` design format.
+//! Reader and writer for Gem Cut Studio's `.gcs` design format.
 //!
 //! Gem Cut Studio ("GCS") is a Windows faceting-design application distinct from
 //! `GemCAD`; this module is not produced, endorsed, or affiliated with Gem Cut
@@ -64,7 +64,8 @@
 //!   index ordering", p.59): with `phi = atan2(ny, nx)`, crown facets have
 //!   `index_angle = 90° + phi` and pavilion and girdle facets `270° - phi`.
 //!   [`side_rule_index_angle`] and [`GcsFacet::index`] implement it. A flat facet
-//!   (table, culet) carries an arbitrary value. The rule is untested on chiral designs.
+//!   (table, culet) carries an arbitrary value. Every file of the corpus is mirrored about
+//!   index 0; for other designs the rule rests on the manual.
 //! - **`<index base/symmetry/mirror>`** are UI state (p.58: "NOT the values for
 //!   symmetry/mirror as would be printed in a faceting diagram"): base index,
 //!   the symmetry of the tier being cut, and the ± mirror offset in index steps
@@ -81,7 +82,7 @@
 //! stay in the normalised frame). The `y` line it writes is a best guess from the
 //! `<index>` UI state and may not match the design's printed symmetry or mirror.
 //! [`to_gcs_string`] writes cutting instructions as
-//! a `.gcs` file (experimental): it solves the facet polygons as the faces of the
+//! a `.gcs` file: it solves the facet polygons as the faces of the
 //! convex polytope of the schedule's planes, applies GCS's normalisation and the
 //! side-dependent `index_angle`, and writes CRLF ASCII with `version="1000"`.
 //! Parsing its output and converting back reproduces every tier's angle, depth,

@@ -1,11 +1,22 @@
-// One question the Design settings panel asks Rust: whether a control the Simple interface hides
-// holds a value other than its default. The panel (`components/editor_design_settings.slint`)
+// One question the Design sheet asks Rust: whether a control the Simple interface hides holds a
+// value other than its default. The sheet (`components/editor_design_sheet.slint`)
 // uses it to show the one-line note "Some advanced settings are in use". The rule and its tests
 // are in Rust: `gui::editor::design_settings_model`.
+// What the controls the Simple interface hides on the Design sheet hold. `printed` is the five
+// Printed Proportions texts joined into one string.
+export struct HiddenDesignValues { extra_headers: string, footnotes: string, index_offset: string, printed: string, mirror: bool }
+
 export global DesignSettingsModel {
-    // In this order: the RI Override text, the Extra Header Lines text, the Footnotes text, the
-    // Gear Ref. Angle text, the five Printed Proportions texts joined into one string, and the
-    // Mirror switch. `true` when any of them is off its default (an empty field, an angle of
-    // zero, Mirror off). The Simple interface hides all of them and they still apply.
-    pure callback advanced_in_use(string, string, string, string, string, bool) -> bool;
+    // `true` when any of the values is off its default (an empty field, an offset of zero, Mirror
+    // off). The Simple interface hides all of these controls and they still apply.
+    pure callback advanced_in_use(HiddenDesignValues) -> bool;
+    // The Preform tab's note: the Y-offset text and the specific gravity text, both hidden in
+    // Simple. A zero offset in any spelling is the default.
+    pure callback preform_in_use(string, string) -> bool;
+    // The Stone tab's note: the refractive index override text. Any text is an override.
+    pure callback index_override_in_use(string) -> bool;
+    // The real angle in degrees of the Index offset text (a number of teeth) on a gear
+    // with the given tooth-count text: `360 * offset / teeth`, as short text ("11.25"). Empty
+    // when either text is no number or the gear has no teeth. The rule is in Rust.
+    pure callback gear_offset_degrees(string, string) -> string;
 }

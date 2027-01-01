@@ -96,9 +96,9 @@ fn the_ray_traced_engine_has_no_path_cache() {
     ] {
         let message = error(line);
         assert!(message.contains("--path-cache"), "{line}: {message}");
-        assert!(message.contains("path-traced"), "{line}: {message}");
+        assert!(message.contains("Path-Traced"), "{line}: {message}");
     }
-    // Without the cache flags the Ray Traced engine is accepted with no path cache.
+    // Without the cache flags the Ray-Traced renderer is accepted with no path cache.
     assert!(parse(&argv("render a.job.json --engine ray")).is_ok());
 }
 

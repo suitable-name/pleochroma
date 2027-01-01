@@ -12,6 +12,8 @@ pub struct GpuWhittedParams {
     pub modes: [u32; 4],
     pub values: [f32; 4],
     pub indices: [f32; 4],
+    /// The optic axis the absorption is measured from
+    /// ([`BinnedAbsorption`](crate::renderer::whitted::BinnedAbsorption)); not the sky's.
     pub axis: [f32; 4],
     pub masks: [[f32; 4]; 3],
     pub rgb_to_xyz: [[f32; 4]; 3],
@@ -38,11 +40,16 @@ pub struct GpuWhittedParams {
     /// Tray reflection: enabled (0 or 1), plane y, head-on reflectance `R0`, reserved. All
     /// zeros when the tray is matte, which keeps the kernel on its unchanged path.
     pub tray_mirror: [f32; 4],
+    /// The zenith of the sky (`EnvironmentSource::sky_axis`), `(x, y, z, 0)`: the dome of
+    /// the Grading tray and the zones of the Contrast view are measured from it. `+y` for an
+    /// HDR map. Not the optic axis, which is [`Self::axis`].
+    pub sky_axis: [f32; 4],
 }
 
 const _: () = {
-    assert!(size_of::<GpuWhittedParams>() == 2480);
+    assert!(size_of::<GpuWhittedParams>() == 2496);
     assert!(core::mem::offset_of!(GpuWhittedParams, tray_mirror) == 2464);
+    assert!(core::mem::offset_of!(GpuWhittedParams, sky_axis) == 2480);
     assert!(core::mem::offset_of!(GpuWhittedParams, aa) == 320);
     assert!(core::mem::offset_of!(GpuWhittedParams, ring_dirs) == 576);
     assert!(core::mem::offset_of!(GpuWhittedParams, depth_p) == 832);
@@ -57,8 +64,12 @@ impl GpuWhittedParams {
         tools: usize,
         prep: &crate::renderer::whitted::WhittedPrep<'_>,
     ) -> Self {
-        use crate::renderer::whitted::{aa_offset, env::WhittedGpuEnv};
+        use crate::renderer::whitted::aa_offset;
         use bytemuck::Zeroable;
+        debug_assert!(
+            prep.is_for(&scene.environment),
+            "the preparation belongs to another sky axis"
+        );
         let pack = |v: glam::Vec3| [v.x, v.y, v.z, 0.0];
         let mut out = Self::zeroed();
         out.counts = [
@@ -91,6 +102,17 @@ impl GpuWhittedParams {
             let (x, y) = aa_offset(16, u32::try_from(index).expect("index below 16"));
             [x, y, 0.0, 0.0]
         });
+        out.write_environment(prep);
+        out
+    }
+
+    /// Writes what the kernel reads of the environment: its mode, the rig and the trays of a
+    /// studio lighting, the map's turn and exposure, and the sky axis.
+    fn write_environment(&mut self, prep: &crate::renderer::whitted::WhittedPrep<'_>) {
+        use crate::renderer::whitted::env::WhittedGpuEnv;
+        let pack = |v: glam::Vec3| [v.x, v.y, v.z, 0.0];
+        // An HDR map and the test constant have no axis of their own.
+        self.sky_axis = pack(glam::Vec3::Y);
         match prep.env.gpu_data() {
             WhittedGpuEnv::Studio {
                 preset,
@@ -101,62 +123,68 @@ impl GpuWhittedParams {
                 backdrop,
                 tray_shadow,
                 tray_mirror,
-                ..
+                sky_axis,
             } => {
                 let params = preset.params();
-                out.values[2] = backdrop;
-                out.values[3] = exposure;
-                out.env_rgb = pack(rgb);
-                out.key_dir = pack(rig.key_dir);
-                out.fill_dir = pack(rig.fill_dir);
-                out.studio = [
+                self.values[2] = backdrop;
+                self.values[3] = exposure;
+                self.env_rgb = pack(rgb);
+                self.key_dir = pack(rig.key_dir);
+                self.fill_dir = pack(rig.fill_dir);
+                self.studio = [
                     params.spot_mult,
                     0.0,
                     rig.sin_light_pitch,
                     preset.model().gpu_id() as f32,
                 ];
-                out.shadow = [shadow[0], shadow[1], 0.0, 0.0];
-                out.tent = [
+                self.shadow = [shadow[0], shadow[1], 0.0, 0.0];
+                self.tent = [
                     params.tent.walls,
                     params.tent.cards,
                     params.tent.spark,
                     params.tent.ground,
                 ];
-                out.extra[0] = params.tent.flat;
-                out.ring_dirs = rig.ring_dirs.map(pack);
+                self.extra[0] = params.tent.flat;
+                self.ring_dirs = rig.ring_dirs.map(pack);
                 if let Some(map) = tray_shadow {
                     let center = map.center();
-                    out.tray_shadow = [map.plane_y(), center[0], center[1], map.half_extent()];
-                    out.tray_shadow_layout = [1, map.resolution(), 1, 0];
+                    self.tray_shadow = [map.plane_y(), center[0], center[1], map.half_extent()];
+                    self.tray_shadow_layout = [1, map.resolution(), 1, 0];
                 }
                 if let Some(mirror) = tray_mirror {
-                    out.tray_mirror = [1.0, mirror.plane_y(), mirror.reflectance(), 0.0];
+                    self.tray_mirror = [1.0, mirror.plane_y(), mirror.reflectance(), 0.0];
                 }
+                self.sky_axis = pack(sky_axis);
             }
-            WhittedGpuEnv::Aset { rgb, backdrop, .. } => {
-                out.modes[1] = 1;
-                out.env_rgb = pack(rgb);
-                out.values[2] = backdrop;
+            WhittedGpuEnv::Aset {
+                rgb,
+                backdrop,
+                sky_axis,
+                ..
+            } => {
+                self.modes[1] = 1;
+                self.env_rgb = pack(rgb);
+                self.values[2] = backdrop;
+                self.sky_axis = pack(sky_axis);
             }
             WhittedGpuEnv::Hdr {
                 exposure, rotation, ..
             } => {
-                out.modes[1] = 2;
+                self.modes[1] = 2;
                 // The HDR map's exposure shares the rig's slot: `wt_hdr_at_exposure` reads
                 // `values.w` in mode 2 only, `wt_studio_g` in the studio mode only.
-                out.values[3] = exposure;
+                self.values[3] = exposure;
                 // The map's yaw (cosine, sine) shares the key light's slot the same way:
                 // `wt_hdr` reads `key_dir.xy` in mode 2 only, and the identity is (1, 0).
                 let [cos, sin] = rotation.cos_sin();
-                out.key_dir = [cos, sin, 0.0, 0.0];
+                self.key_dir = [cos, sin, 0.0, 0.0];
             }
             #[cfg(test)]
             WhittedGpuEnv::Constant(rgb) => {
-                out.modes[1] = 3;
-                out.env_rgb = pack(rgb);
+                self.modes[1] = 3;
+                self.env_rgb = pack(rgb);
             }
         }
-        out
     }
 
     /// Writes the absorption tables, bin weights and the RGB to XYZ matrix from `prep`.

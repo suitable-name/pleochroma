@@ -13,8 +13,6 @@ impl ViewportGpu {
         self.observation.adapter_label = self.gpu.adapter_label();
         let reason = if let Some(reason) = self.status_message() {
             reason.to_owned()
-        } else if self.gpu_retired {
-            "Path GPU retired after a render thread panic".to_owned()
         } else if self.observation.adapter_label.is_none() {
             "Path GPU unavailable or disabled".to_owned()
         } else {

@@ -9,7 +9,8 @@
 //!
 //! The file name holds the key, and the key holds the versions, so a file written by another
 //! version of the format or the tracer is never opened: it is orphaned, not overwritten, and the
-//! library never deletes anything (the caller sweeps its cache directory by age).
+//! library never deletes anything (the caller sweeps its cache directory by age; the
+//! modification time of a file is its last use).
 //!
 //! File layout (all little endian): the magic `ZFWD`, the format version (`u32`), the key
 //! (`u64`), the payload, and an FNV-1a checksum (`u64`) of everything before it. A file of the
@@ -17,10 +18,15 @@
 //! ignored (the caller traces afresh and overwrites it). Both directions stream: the records are
 //! written and read in blocks, never as one more copy of the whole file.
 
+mod files;
+
+#[cfg(test)]
+pub(super) use files::temp_path;
+pub use files::{load, store};
+
 use std::{
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use pleochroma::optics::zoning::{MAX_ZONES, ZonedAbsorption};
@@ -265,9 +271,19 @@ fn hash_alignment(h: &mut Fnv, alignment: &Rigid) {
 /// The cache key of a trace request.
 #[must_use]
 pub fn cache_key(input: &ForwardInput<'_>) -> u64 {
+    key_with_versions(input, FORMAT_VERSION, TRACER_REVISION)
+}
+
+/// [`cache_key`] for the given format version and tracer revision: the two numbers are the
+/// first inputs of the hash, so a file of another version has another name and is never opened.
+pub(super) fn key_with_versions(
+    input: &ForwardInput<'_>,
+    format_version: u32,
+    tracer_revision: u32,
+) -> u64 {
     let mut h = Fnv::new();
-    h.u64(u64::from(FORMAT_VERSION));
-    h.u64(u64::from(TRACER_REVISION));
+    h.u64(u64::from(format_version));
+    h.u64(u64::from(tracer_revision));
     hash_mesh(&mut h, input.mesh);
     hash_alignment(&mut h, &input.alignment);
     hash_rig(&mut h, &input.rig.rig);
@@ -660,7 +676,7 @@ impl<R: Read> Reader<R> {
 
 /// Reads a cache file of `length` bytes from `reader`; `None` for anything that is not a valid
 /// file of this version and `key`.
-fn decode_from<R: Read>(reader: R, length: u64, key: u64) -> Option<ForwardRecords> {
+pub(super) fn decode_from<R: Read>(reader: R, length: u64, key: u64) -> Option<ForwardRecords> {
     let body_len = length.checked_sub(8)?;
     let mut r = Reader {
         inner: reader,
@@ -737,43 +753,3 @@ pub fn decode(bytes: &[u8], key: u64) -> Option<ForwardRecords> {
     decode_from(bytes, u64::try_from(bytes.len()).ok()?, key)
 }
 
-/// Reads the records for `key` from `dir`; `None` when there is no usable file. The file is read
-/// in blocks into the vectors of the records.
-#[must_use]
-pub fn load(dir: &Path, key: u64) -> Option<ForwardRecords> {
-    let file = std::fs::File::open(cache_path(dir, key)).ok()?;
-    let length = file.metadata().ok()?.len();
-    decode_from(BufReader::new(file), length, key)
-}
-
-/// A counter that keeps the temporary names of two stores of one key in one process apart.
-static STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Writes the records for `key` to `dir` (created if needed), through a temporary file and a
-/// rename so a crash never leaves a half file. Returns whether it worked.
-#[must_use]
-pub fn store(dir: &Path, key: u64, records: &ForwardRecords) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let path = cache_path(dir, key);
-    let temp = path.with_extension(format!(
-        "tmp{}-{}",
-        std::process::id(),
-        STORE_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = std::fs::File::create(&temp).and_then(|file| {
-        let mut writer = BufWriter::new(file);
-        write_records(&mut writer, records, key)?;
-        writer.flush()
-    });
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-        return false;
-    }
-    if std::fs::rename(&temp, &path).is_err() {
-        let _ = std::fs::remove_file(&temp);
-        return false;
-    }
-    true
-}

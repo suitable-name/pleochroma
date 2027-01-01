@@ -1,20 +1,23 @@
-//! Tests of the plain types of `explore`: the budgets of blueprint 4.5, the run request and its
+//! Tests of the plain types of `explore`: the budgets, the run request and its
 //! switches, the family and detector tables, and the registry of built-in moves.
 
 use crate::explore::{
     moves::builtin_moves,
     types::{
         BudgetPreset, ExploreBudget, ExploreConfig, ExploreHooks, ExploreOptions, FamilyTried,
-        GateFailureKind, MAX_STEPS, MoveFamily, MoveParams, NotTried, RefineScope, TableUpFigures,
-        TriedSummary, WeaknessKind,
+        GateFailureKind, MAX_STEPS, MoveFamily, MoveParams, NotTried, RefineScope, Switch,
+        Switches, TableUpFigures, TriedSummary, WeaknessKind,
     },
 };
-use pleochroma::color::metrics::{GemOpticalMetrics, PATHS_TILT_RATING_DEFAULT_DEG};
+use pleochroma::{
+    color::metrics::{GemOpticalMetrics, PATHS_TILT_RATING_DEFAULT_DEG},
+    observation::{ObservationReason, ObservationStatus},
+};
 use std::collections::BTreeSet;
 
-/// The three presets carry the numbers of the table of blueprint 4.5.
+/// The three presets carry the numbers of the budget table.
 #[test]
-fn the_budgets_are_the_table_of_the_blueprint() {
+fn the_budgets_have_their_stated_values() {
     let quick = ExploreBudget::quick();
     assert_eq!(
         (
@@ -290,7 +293,7 @@ fn the_new_records_start_empty() {
 /// A request rates the tilt over 30 degrees unless 90 is asked for, and keeps its path count inside
 /// its limits.
 #[test]
-fn a_request_has_the_defaults_of_the_blueprint() {
+fn a_request_has_the_stated_defaults() {
     let config = ExploreConfig::default();
     assert_eq!(config, ExploreConfig::standard(0));
     assert_eq!(config.tilt_rating_range_deg, PATHS_TILT_RATING_DEFAULT_DEG);
@@ -306,9 +309,9 @@ fn a_request_has_the_defaults_of_the_blueprint() {
     assert_eq!(config.with_max_paths(99).max_paths, 10);
 }
 
-/// The families and the detectors are numbered as the blueprint numbers them.
+/// The families and the detectors are numbered in the order of their codes.
 #[test]
-fn families_and_detectors_are_in_blueprint_order() {
+fn families_and_detectors_stand_in_the_order_of_their_codes() {
     for (at, family) in MoveFamily::ALL.into_iter().enumerate() {
         assert_eq!(family.index(), at);
         assert_eq!(family.code(), format!("M{}", at + 1));
@@ -351,8 +354,9 @@ fn the_options_decide_which_families_are_allowed() {
     );
 
     let free = ExploreOptions {
-        keep_outline: false,
-        remove_or_merge: false,
+        switches: Switches::ALL_ON
+            .with(Switch::KeepOutline, false)
+            .with(Switch::RemoveOrMerge, false),
         ..ExploreOptions::default()
     };
     assert!(free.allows(MoveFamily::Girdle));
@@ -400,6 +404,15 @@ fn table_up_figures_copy_the_metrics() {
         aset: None,
         measured: true,
         fire_and_scintillation_measured: true,
+        fire_measured: true,
+        fire_unpaired_pct: None,
+        fire_spread_deg: None,
+        rock_difference: None,
+        status: Some(ObservationStatus::Measured),
+        active_energy: None,
+        budget: None,
+        appearance: None,
+        ladder: None,
     };
     let figures = TableUpFigures::from(metrics);
     assert_eq!(figures.brilliance_pct, 71.5);
@@ -407,6 +420,43 @@ fn table_up_figures_copy_the_metrics() {
     assert_eq!(figures.contrast(), None);
     assert!(figures.fire_and_scintillation_measured);
     assert_eq!(figures, TableUpFigures::from(metrics));
+}
+
+/// The placeholder metrics of a stone with no geometry stay unmeasured in the figures a path
+/// keeps, so no filter reads them as a measurement.
+#[test]
+fn placeholder_figures_stay_unmeasured_through_explore() {
+    let placeholder = GemOpticalMetrics {
+        brilliance_pct: 85.0,
+        fire_index: 25.0,
+        scintillation_pct: 75.0,
+        windowing_pct: 5.0,
+        extinction_pct: 5.0,
+        doubling_arcmin: 0.0,
+        aset: None,
+        measured: false,
+        fire_and_scintillation_measured: false,
+        fire_measured: false,
+        fire_unpaired_pct: None,
+        fire_spread_deg: None,
+        rock_difference: None,
+        status: Some(ObservationStatus::Unavailable(
+            ObservationReason::NoGeometry,
+        )),
+        active_energy: None,
+        budget: None,
+        appearance: None,
+        ladder: None,
+    };
+    let figures = TableUpFigures::from(placeholder);
+    assert!(!figures.measured && !figures.fire_and_scintillation_measured);
+    let traced = GemOpticalMetrics {
+        measured: true,
+        fire_and_scintillation_measured: true,
+        fire_measured: true,
+        ..placeholder
+    };
+    assert!(TableUpFigures::from(traced).measured);
 }
 
 /// Move parameters start empty for a builder to fill in.

@@ -19,7 +19,7 @@
 //! live in `renderer::gpu::z_stats`, shared with the cross-backend merge test.
 //!
 //! Per-channel exit-transmission primitives get their own kernel-level Tier 2 ULP
-//! checks in `renderer::gpu::transport_check::p6_exit_splitting`, not here.
+//! checks in `renderer::gpu::transport_check::exit_splitting`, not here.
 
 use crate::{
     geometry::{
@@ -27,26 +27,32 @@ use crate::{
         cuts::{STANDARD_ROUND_BRILLIANT_GIRDLE_FACETS, StandardGemCuts},
     },
     optics::{
-        absorption::AbsorptionTensor,
-        dispersion::DispersionModel,
-        materials::{CrystalSystem, GemMaterial, OpticalCharacter},
+        materials::GemMaterial,
         raytracer::{
             Camera, EnvironmentSource, FacetFinish, HERO_WAVELENGTH_ROTATION_STREAM,
-            PIXEL_JITTER_X_ROTATION_STREAM, PIXEL_JITTER_Y_ROTATION_STREAM,
+            PIXEL_JITTER_X_ROTATION_STREAM, PIXEL_JITTER_Y_ROTATION_STREAM, TraceRay,
             cranley_patterson_rotate, hash_u32, low_discrepancy_base2, radical_inverse_base,
             trace_spectral_ray_with_finish,
         },
+        tables::OpticsTables,
     },
     renderer::{
         buffers::{GpuCameraParams, GpuGemMaterial, GpuTransportParams, encode_facet_finishes},
-        gpu::compute,
+        gpu::{
+            compute,
+            self_check_error::{InCheck, SelfCheck, SelfCheckError},
+        },
     },
 };
 use glam::Vec3;
 
 use super::z_stats::{Welford, z_score};
 
+#[cfg(test)]
+mod carry_probe;
 mod determinism;
+#[cfg(test)]
+mod dispatch_mechanism_tests;
 mod event_wavefront_reference;
 mod furnace;
 mod furnace_components;
@@ -56,27 +62,35 @@ mod image_comparison;
 mod image_comparison_concave;
 mod image_comparison_oriented;
 mod image_comparison_specialisation;
+#[cfg(test)]
+mod image_comparison_tables;
+mod pipelines;
+mod reference_materials;
 mod spectral_debug;
+
+use pipelines::TransportPipelines;
 
 pub use determinism::{DeterminismResult, run_determinism};
 pub use event_wavefront_reference::run_event_wavefront_cpu_comparisons;
 pub use furnace::{
     FurnaceResult, run_furnace, run_furnace_edge_rounding, run_furnace_frosted_girdle,
     run_furnace_nee_equality_frosted, run_furnace_nee_equality_scattering, run_furnace_scattering,
+    run_furnace_scattering_same_estimator_at_the_default_cap,
 };
 pub use furnace_components::{FurnaceComponentSample, FurnaceComponents};
 pub use image_comparison::{
-    ImageComparisonResult, run_image_comparison, run_image_comparison_absorption_path_scale,
-    run_image_comparison_alexandrite, run_image_comparison_aset,
-    run_image_comparison_biaxial_scattering, run_image_comparison_daylight_dome,
-    run_image_comparison_daylight_sun, run_image_comparison_daylight_sun_frosted_girdle,
-    run_image_comparison_edge_rounding, run_image_comparison_frosted_girdle,
-    run_image_comparison_hdr_nee, run_image_comparison_iso_hemisphere,
-    run_image_comparison_light_tent, run_image_comparison_quartz, run_image_comparison_rutile,
-    run_image_comparison_scattering, run_image_comparison_surface_glare,
-    run_image_comparison_synthetic_moissanite, run_image_comparison_tanzanite,
-    run_image_comparison_topaz, run_image_comparison_tourmaline, run_image_comparison_tray_mirror,
-    run_image_comparison_tray_shadow, run_image_comparison_zircon, run_image_comparison_zoned,
+    ImageComparisonResult, compute_image_comparison_result, run_image_comparison,
+    run_image_comparison_absorption_path_scale, run_image_comparison_alexandrite,
+    run_image_comparison_aset, run_image_comparison_biaxial_scattering,
+    run_image_comparison_daylight_dome, run_image_comparison_daylight_sun,
+    run_image_comparison_daylight_sun_frosted_girdle, run_image_comparison_edge_rounding,
+    run_image_comparison_frosted_girdle, run_image_comparison_hdr_nee,
+    run_image_comparison_iso_hemisphere, run_image_comparison_light_tent,
+    run_image_comparison_quartz, run_image_comparison_rutile, run_image_comparison_scattering,
+    run_image_comparison_surface_glare, run_image_comparison_synthetic_moissanite,
+    run_image_comparison_tanzanite, run_image_comparison_topaz, run_image_comparison_tourmaline,
+    run_image_comparison_tray_mirror, run_image_comparison_tray_shadow,
+    run_image_comparison_zircon, run_image_comparison_zoned,
 };
 pub use image_comparison_specialisation::{
     SpecialisationFeatureCase, run_specialisation_feature_image_comparison,
@@ -89,6 +103,10 @@ pub use image_comparison_oriented::{
     run_image_comparison_star_diamond, run_image_comparison_star_ruby,
     run_image_comparison_star_ruby_hdr, run_image_comparison_star_zoned_rim,
     run_image_comparison_zoned_opal, run_image_comparison_zoned_opal_hdr,
+};
+pub use reference_materials::{
+    alexandrite_material, furnace_material, quartz_material, rutile_material, tanzanite_material,
+    tier3_material, topaz_material, tourmaline_material, zircon_material,
 };
 pub use spectral_debug::{SpectralDebugResult, run_spectral_debug};
 
@@ -103,63 +121,16 @@ use crate::renderer::gpu::frame;
 // Test scenes.
 // ---------------------------------------------------------------------------------
 
-/// The furnace anchor's gem: colorless (empty band set), non-dispersive
-/// (`Cauchy { a, b: 0, c: 0 }` reduces to bare `a`), cubic (`birefringence_delta:
-/// 0.0`).
-///
-/// `n = 1.5` gives genuine Fresnel reflection and total internal reflection.
-#[must_use]
-pub fn furnace_material() -> GemMaterial {
-    GemMaterial {
-        name: "Phase2 furnace anchor (colorless n=1.5 cubic)".to_string(),
-        crystal_system: CrystalSystem::Cubic,
-        optical_character: OpticalCharacter::Isotropic,
-        dispersion: DispersionModel::Cauchy {
-            a: 1.5,
-            b: 0.0,
-            c: 0.0,
-        },
-        birefringence_delta: 0.0,
-        absorption: AbsorptionTensor::isotropic(vec![]),
-        c_axis: Vec3::Y,
-        biaxial_delta_beta_alpha: None,
-        alpha_axis: None,
-        scattering_sigma_s: 0.0,
-        scattering_g: 0.0,
-        edge_rounding_radius: 0.0,
-        absorption_path_scale: 1.0,
-        absorption_unit: crate::optics::materials::AbsorptionUnit::ModelUnit,
-        zoning: None,
-        inclusions: None,
-        uniaxial_extraordinary_dispersion: None,
-        biaxial_principal_dispersion: None,
-    }
-}
-
-/// Tier 3's gem: the built-in "Spinel" (cubic, genuinely dispersive Sellmeier3,
-/// genuinely absorbing via `legacy_rgb_bands`).
-///
-/// Exercises dispersion-driven spectral MIS and pleochroic absorption together, not
-/// just the furnace's degenerate case.
+/// Fixed camera shared by the estimator checks.
 ///
 /// # Panics
 ///
-/// If `"Spinel"` is ever removed from `GemMaterial::all_materials()` -- self-test
-/// scaffolding, not a real caller path.
-#[must_use]
-pub fn tier3_material() -> GemMaterial {
-    GemMaterial::all_materials()
-        .into_iter()
-        .find(|m| m.name == "Spinel")
-        .expect("\"Spinel\" is a built-in cubic material in GemMaterial::all_materials()")
-}
-
-/// Fixed camera shared by the estimator checks.
+/// Never for the fixed pose; the pose is a valid camera by construction.
 #[must_use]
 pub fn test_camera() -> Camera {
     // distance=5.0 against the ~1-unit SRB (girdle radius ~1.0, table at y=0.32);
     // narrow fov so most rays hit the gem, not just the miss branch.
-    Camera::new(0.35, 0.28, 5.0, 18.0)
+    Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera")
 }
 
 fn round_brilliant_planes() -> Vec<GpuFacetPlane> {
@@ -167,7 +138,7 @@ fn round_brilliant_planes() -> Vec<GpuFacetPlane> {
 }
 
 /// All-`Polished` `facet_finish::*` buffer sized to `planes.len()`, so the
-/// megakernel's `FACET_FINISH_FROSTED` branch is never taken.
+/// megakernel's ground arm (`surf_is_ground`) is never taken.
 #[must_use]
 fn all_polished_finishes(num_planes: usize) -> Vec<u32> {
     encode_facet_finishes(&[], num_planes)
@@ -186,137 +157,6 @@ pub(crate) fn bruted_girdle_finishes(num_planes: usize) -> Vec<FacetFinish> {
     finishes
 }
 
-/// Zircon: largest birefringence in the built-in set (`birefringence_delta =
-/// +0.0590`), positive uniaxial.
-///
-/// Exercises `theta_c` iteration, the ordinary/extraordinary eigenmode split, and
-/// `extraordinary_poynting_dir`'s walk-off at the strongest birefringence this crate
-/// ships.
-///
-/// # Panics
-///
-/// If `"Zircon"` is ever removed from `GemMaterial::all_materials()` -- see
-/// [`tier3_material`] for the scaffolding rationale.
-#[must_use]
-pub fn zircon_material() -> GemMaterial {
-    GemMaterial::all_materials()
-        .into_iter()
-        .find(|m| m.name == "Zircon")
-        .expect("\"Zircon\" is a built-in uniaxial material in GemMaterial::all_materials()")
-}
-
-/// Quartz, a built-in with a genuine independent extraordinary-ray dispersion curve.
-///
-/// That curve is `uniaxial_extraordinary_dispersion.is_some()`, Ghosh 1999 -- see that
-/// field's doc; Amethyst, Citrine and Rutile set it too.
-///
-/// Exercises `extraordinary_index_at`'s genuine-curve branch end to end, unlike the
-/// other uniaxial built-ins that only hit the constant-offset fallback.
-///
-/// # Panics
-///
-/// If `"Quartz"` is ever removed from `GemMaterial::all_materials()` -- see
-/// [`tier3_material`] for the scaffolding rationale.
-#[must_use]
-pub fn quartz_material() -> GemMaterial {
-    GemMaterial::all_materials()
-        .into_iter()
-        .find(|m| m.name == "Quartz")
-        .expect("\"Quartz\" is a built-in uniaxial material in GemMaterial::all_materials()")
-}
-
-/// Tourmaline: strongly negative uniaxial (`birefringence_delta = -0.0210`), opposite
-/// Zircon's sign.
-///
-/// The two together exercise both branches of `effective_extraordinary_index`'s
-/// `n_e > n_o` / `n_e < n_o` behaviour.
-///
-/// # Panics
-///
-/// If `"Tourmaline"` is ever removed from `GemMaterial::all_materials()` -- see
-/// [`tier3_material`] for the scaffolding rationale.
-#[must_use]
-pub fn tourmaline_material() -> GemMaterial {
-    GemMaterial::all_materials()
-        .into_iter()
-        .find(|m| m.name == "Tourmaline")
-        .expect("\"Tourmaline\" is a built-in uniaxial material in GemMaterial::all_materials()")
-}
-
-/// Rutile (full uniaxial Fresnel, Lekner 1991): this crate's most extreme
-/// birefringence built-in (`birefringence_delta = +0.2957`).
-///
-/// Its closed-form Fresnel reflectance differs from the single-effective-index approximation
-/// by ~15% (see the rutile divergence test in `uniaxial_fresnel::tests`). A CPU/GPU image
-/// comparison here is the strongest Tier 3 check of the closed-form solve.
-///
-/// # Panics
-///
-/// If `"Rutile"` is ever removed from `GemMaterial::all_materials()` -- see
-/// [`tier3_material`] for the scaffolding rationale.
-#[must_use]
-pub fn rutile_material() -> GemMaterial {
-    GemMaterial::all_materials()
-        .into_iter()
-        .find(|m| m.name == "Rutile")
-        .expect("\"Rutile\" is a built-in uniaxial material in GemMaterial::all_materials()")
-}
-
-/// Alexandrite: genuinely biaxial with a full three-band-set (`beta_ray`) absorption
-/// tensor.
-///
-/// Exercises `biaxial_wave_indices`/`biaxial_eigen_polarizations`/
-/// `biaxial_mode_poynting_dir`/`biaxial_resolve_entry_mode` end to end, plus
-/// `pleochroic_channel_alpha_biaxial`'s three-coefficient absorption path.
-///
-/// # Panics
-///
-/// If `"Alexandrite"` is ever removed from `GemMaterial::all_materials()` -- see
-/// [`tier3_material`] for the scaffolding rationale.
-#[must_use]
-pub fn alexandrite_material() -> GemMaterial {
-    GemMaterial::all_materials()
-        .into_iter()
-        .find(|m| m.name == "Alexandrite")
-        .expect("\"Alexandrite\" is a built-in biaxial material in GemMaterial::all_materials()")
-}
-
-/// Topaz: genuinely biaxial (three distinct principal indices) but still using the
-/// two-band-set (`o_ray`/`e_ray`) absorption approximation (`beta_ray = None`).
-///
-/// Exercises the biaxial index path (mode-A/mode-B, walk-off) feeding the uniaxial
-/// two-coefficient `pleochroic_channel_alpha`, the other `is_biaxial && has_beta_ray`
-/// combination the megakernel must get right.
-///
-/// # Panics
-///
-/// If `"Topaz"` is ever removed from `GemMaterial::all_materials()` -- see
-/// [`tier3_material`] for the scaffolding rationale.
-#[must_use]
-pub fn topaz_material() -> GemMaterial {
-    GemMaterial::all_materials()
-        .into_iter()
-        .find(|m| m.name == "Topaz")
-        .expect("\"Topaz\" is a built-in biaxial material in GemMaterial::all_materials()")
-}
-
-/// Tanzanite: genuinely biaxial with its own three-band-set absorption tensor
-/// (distinct values and sign/magnitude from Alexandrite).
-///
-/// A second trichroic material exercising the same code path with different data.
-///
-/// # Panics
-///
-/// If `"Tanzanite"` is ever removed from `GemMaterial::all_materials()` -- see
-/// [`tier3_material`] for the scaffolding rationale.
-#[must_use]
-pub fn tanzanite_material() -> GemMaterial {
-    GemMaterial::all_materials()
-        .into_iter()
-        .find(|m| m.name == "Tanzanite")
-        .expect("\"Tanzanite\" is a built-in biaxial material in GemMaterial::all_materials()")
-}
-
 // ---------------------------------------------------------------------------------
 // Shared GPU dispatch.
 // ---------------------------------------------------------------------------------
@@ -329,6 +169,46 @@ struct TransportDispatch {
     /// `out_compat`'s readback: one `compat[k]` mask per channel, same indexing as
     /// `radiance`/`lambdas`/`path_pdf` above. See `spectral_debug::run_spectral_debug`.
     compat: Vec<u32>,
+    /// What each submitted piece of the dispatch ran, recorded where it was submitted.
+    #[cfg(test)]
+    submitted: Vec<DispatchKey>,
+}
+
+/// The key of one submitted piece: the class of the pipeline that ran and whether the optics
+/// table words were bound to it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DispatchKey {
+    class: u32,
+    table_words: bool,
+}
+
+impl TransportDispatch {
+    /// An empty readback with room for `total_tuples` tuples. The four per-channel debug vectors
+    /// (eight values a tuple) reserve room only when `debug_writes` says the kernel writes them;
+    /// a check that does not read them holds none of their bytes. A reservation the host cannot
+    /// make is a [`SelfCheckError`], not an abort.
+    fn with_capacity(total_tuples: usize, debug_writes: bool) -> SelfCheck<Self> {
+        fn reserved<T>(count: usize, what: &str) -> SelfCheck<Vec<T>> {
+            let mut values = Vec::new();
+            values.try_reserve_exact(count).map_err(|error| {
+                SelfCheckError::new(format!(
+                    "estimator_check::dispatch_transport: cannot reserve {count} values for {what}: {error}"
+                ))
+            })?;
+            Ok(values)
+        }
+        let debug_values = if debug_writes { total_tuples * 8 } else { 0 };
+        Ok(Self {
+            xyz: reserved(total_tuples * 3, "the xyz readback")?,
+            radiance: reserved(debug_values, "the radiance readback")?,
+            lambdas: reserved(debug_values, "the lambdas readback")?,
+            path_pdf: reserved(debug_values, "the path pdf readback")?,
+            compat: reserved(debug_values, "the compat readback")?,
+            #[cfg(test)]
+            submitted: Vec::new(),
+        })
+    }
 }
 
 /// Scene inputs of one `transport_main` dispatch, as the GPU buffers they are uploaded to.
@@ -347,17 +227,21 @@ struct SceneBuffersForDispatch<'a> {
 ///
 /// Self-tests use it to exercise the general runtime-dispatch kernel rather than a specialised
 /// pipeline; see [`dispatch_transport_for_class`].
+///
+/// # Errors
+///
+/// The failure of the dispatch or of a readback, naming the check.
 fn dispatch_transport(
-    ctx: &crate::renderer::gpu::GpuContext,
+    pipelines: &mut TransportPipelines<'_>,
     camera_params: &GpuCameraParams,
     params: &GpuTransportParams,
     material: &GpuGemMaterial,
     planes: &[GpuFacetPlane],
     facet_finishes: &[u32],
     total_tuples: usize,
-) -> TransportDispatch {
+) -> SelfCheck<TransportDispatch> {
     dispatch_transport_for_class(
-        ctx,
+        pipelines,
         camera_params,
         params,
         MaterialForDispatch {
@@ -392,17 +276,23 @@ struct MaterialForDispatch<'a> {
 /// The Tier 3 and specialisation checks pass the class from `frame::classify_material`, the
 /// pipeline `GpuFrameRenderer::accumulate` picks, so they exercise the production path
 /// rather than a lookalike GENERIC dispatch.
+///
+/// Compiles the class at most once per [`TransportPipelines`].
+///
+/// # Errors
+///
+/// The failure of the dispatch or of a readback, naming the check.
 fn dispatch_transport_for_class(
-    ctx: &crate::renderer::gpu::GpuContext,
+    pipelines: &mut TransportPipelines<'_>,
     camera_params: &GpuCameraParams,
     params: &GpuTransportParams,
     material: MaterialForDispatch<'_>,
     scene: SceneBuffersForDispatch<'_>,
     total_tuples: usize,
-) -> TransportDispatch {
-    let class = dispatch_class(material, &scene);
+) -> SelfCheck<TransportDispatch> {
+    let class = dispatch_class(material, &scene, OpticsTables::Off);
     dispatch_transport_with_pipeline_class(
-        ctx,
+        pipelines,
         camera_params,
         params,
         (material.encoded, class),
@@ -416,14 +306,21 @@ fn dispatch_transport_for_class(
 /// The feature bits (the oriented estimator among them) are compiled in exactly when the
 /// uploaded material uses them, as `classify_material` decides for a production render
 /// (GENERIC included, so the self-tests run the same kernel shape as production). The
-/// optics-table bit (`OPTICS_TABLES`) is not derived: no check uploads the tables, so the
-/// kernels run their direct-evaluation path.
+/// optics-table bit (`OPTICS_TABLES`) follows `tables`: [`OpticsTables::On`] compiles the table
+/// variant, which [`dispatch_transport_with_tables`] feeds with the material's table buffer;
+/// every other dispatch passes [`OpticsTables::Off`] and the kernels evaluate the closed forms.
 const fn dispatch_class(
     material: MaterialForDispatch<'_>,
     scene: &SceneBuffersForDispatch<'_>,
+    tables: OpticsTables,
 ) -> u32 {
     (material.class & frame::material_class::KIND_MASK)
         | frame::material_class::feature_bits(material.encoded)
+        | if matches!(tables, OpticsTables::On) {
+            frame::material_class::OPTICS_TABLES
+        } else {
+            0
+        }
         | if scene.tray_shadow.is_some() {
             frame::material_class::TRAY_SHADOW
         } else {
@@ -437,15 +334,19 @@ const fn dispatch_class(
 }
 
 /// [`dispatch_transport`] `RUNS` times with the same inputs and ONE compiled pipeline.
+///
+/// # Errors
+///
+/// The failure of the first dispatch or readback that fails, naming the check.
 fn dispatch_transport_repeated<const RUNS: usize>(
-    ctx: &crate::renderer::gpu::GpuContext,
+    pipelines: &mut TransportPipelines<'_>,
     camera_params: &GpuCameraParams,
     params: &GpuTransportParams,
     material: &GpuGemMaterial,
     planes: &[GpuFacetPlane],
     facet_finishes: &[u32],
     total_tuples: usize,
-) -> [TransportDispatch; RUNS] {
+) -> SelfCheck<[TransportDispatch; RUNS]> {
     let scene = SceneBuffersForDispatch {
         planes,
         facet_finishes,
@@ -459,18 +360,24 @@ fn dispatch_transport_repeated<const RUNS: usize>(
             class: frame::material_class::GENERIC,
         },
         &scene,
+        OpticsTables::Off,
     );
-    let pipeline = transport_pipeline(ctx, class);
-    std::array::from_fn(|_| {
-        dispatch_with_pipeline(
+    let ctx = pipelines.ctx();
+    let keyed = pipelines.get(class);
+    let mut runs = Vec::with_capacity(RUNS);
+    for _ in 0..RUNS {
+        runs.push(dispatch_with_pipeline(
             ctx,
-            &pipeline,
+            keyed,
             camera_params,
             params,
-            material,
+            (material, None),
             scene,
             total_tuples,
-        )
+        )?);
+    }
+    runs.try_into().map_err(|_| {
+        SelfCheckError::new("estimator_check::dispatch_transport_repeated: wrong run count")
     })
 }
 
@@ -480,25 +387,75 @@ fn dispatch_transport_repeated<const RUNS: usize>(
 /// `class == material_class::GENERIC` is the pipeline with every feature compiled in, the
 /// `override` defaults of `01_header_and_constants.wgsl`: what the specialised pipelines are
 /// checked against in [`image_comparison_specialisation`].
+///
+/// # Errors
+///
+/// The failure of the dispatch or of a readback, naming the check.
 fn dispatch_transport_with_pipeline_class(
-    ctx: &crate::renderer::gpu::GpuContext,
+    pipelines: &mut TransportPipelines<'_>,
     camera_params: &GpuCameraParams,
     params: &GpuTransportParams,
     encoded_and_class: (&GpuGemMaterial, u32),
     scene: SceneBuffersForDispatch<'_>,
     total_tuples: usize,
-) -> TransportDispatch {
+) -> SelfCheck<TransportDispatch> {
     let (material, class) = encoded_and_class;
-    let pipeline = transport_pipeline(ctx, class);
+    let ctx = pipelines.ctx();
+    let keyed = pipelines.get(class);
     dispatch_with_pipeline(
         ctx,
-        &pipeline,
+        keyed,
         camera_params,
         params,
-        material,
+        (material, None),
         scene,
         total_tuples,
     )
+}
+
+/// [`dispatch_transport_for_class`] with the optics lookup tables of `table_material` compiled
+/// in and bound (the `OPTICS_TABLES` variant of the megakernel, fed by the same packed words a
+/// production frame uploads).
+///
+/// Returns `None` when this device or the shipped shader cannot run the table variant
+/// ([`frame::tables_supported_by`], `frame::megakernel_uses_tables`): the caller then has no
+/// table run to check. Present in the unit tests only.
+///
+/// # Errors
+///
+/// The failure of the dispatch or of a readback, naming the check.
+#[cfg(test)]
+fn dispatch_transport_with_tables(
+    pipelines: &mut TransportPipelines<'_>,
+    camera_params: &GpuCameraParams,
+    params: &GpuTransportParams,
+    material: (MaterialForDispatch<'_>, &GemMaterial),
+    scene: SceneBuffersForDispatch<'_>,
+    total_tuples: usize,
+) -> SelfCheck<Option<TransportDispatch>> {
+    let (material, table_material) = material;
+    let class = dispatch_class(material, &scene, OpticsTables::On);
+    let ctx = pipelines.ctx();
+    if !frame::tables_supported_by(&ctx.device) || !frame::megakernel_uses_tables(class) {
+        return Ok(None);
+    }
+    let buffer = crate::optics::tables::upload_gpu_buffer(
+        &ctx.device,
+        &crate::optics::tables::pack_gpu_words(
+            &crate::optics::tables::OpticsTableSet::for_material(table_material),
+        ),
+    );
+    let keyed = pipelines.get(class);
+    dispatch_with_pipeline(
+        ctx,
+        keyed,
+        camera_params,
+        params,
+        (material.encoded, Some(&buffer)),
+        scene,
+        total_tuples,
+    )
+    .map(Some)
 }
 
 /// Compiles `transport_main` with the `MATERIAL_CLASS` pipeline constants of `class`.
@@ -514,17 +471,24 @@ fn transport_pipeline(ctx: &crate::renderer::gpu::GpuContext, class: u32) -> wgp
     )
 }
 
-/// Dispatches `transport_main` on an already compiled `pipeline` in pieces of whole pixels and
-/// reads the outputs back.
+/// Dispatches `transport_main` on an already compiled `keyed` pipeline in pieces of whole pixels
+/// and reads the outputs back. `keyed` is [`TransportPipelines::get`]'s pair: the class the
+/// pipeline was compiled with and the pipeline.
+///
+/// # Errors
+///
+/// The failure of a dispatch or of a readback, naming the check.
 fn dispatch_with_pipeline(
     ctx: &crate::renderer::gpu::GpuContext,
-    pipeline: &wgpu::ComputePipeline,
+    keyed: (u32, &wgpu::ComputePipeline),
     camera_params: &GpuCameraParams,
     params: &GpuTransportParams,
-    material: &GpuGemMaterial,
+    material_and_tables: (&GpuGemMaterial, Option<&wgpu::Buffer>),
     scene: SceneBuffersForDispatch<'_>,
     total_tuples: usize,
-) -> TransportDispatch {
+) -> SelfCheck<TransportDispatch> {
+    // `tables` is the buffer of the table variant, bound at `OPTICS_TABLES_BINDING`.
+    let (material, tables) = material_and_tables;
     // Binding 190: the shadow map, the mirror header words or both (`pack_gpu_words_with_mirror`
     // is `pack_gpu_words` exactly when there is no mirror).
     let shadow_buffer = (scene.tray_shadow.is_some() || scene.tray_mirror.is_some()).then(|| {
@@ -541,7 +505,8 @@ fn dispatch_with_pipeline(
     let dummy_hdr = scene
         .hdr_env
         .is_none()
-        .then(|| crate::renderer::env_map_gpu::HdrEnvGpuData::dummy(&ctx.device));
+        .then(|| crate::renderer::env_map_gpu::HdrEnvGpuData::dummy(&ctx.device))
+        .transpose()?;
     let hdr_env = scene
         .hdr_env
         .or(dummy_hdr.as_ref())
@@ -561,13 +526,8 @@ fn dispatch_with_pipeline(
         // Any other shape of self-test: one dispatch.
         total_tuples
     };
-    let mut result = TransportDispatch {
-        xyz: Vec::with_capacity(total_tuples * 3),
-        radiance: Vec::with_capacity(total_tuples * 8),
-        lambdas: Vec::with_capacity(total_tuples * 8),
-        path_pdf: Vec::with_capacity(total_tuples * 8),
-        compat: Vec::with_capacity(total_tuples * 8),
-    };
+    let debug_writes = params.write_debug_buffers & GpuTransportParams::DEBUG_WRITES_BIT != 0;
+    let mut result = TransportDispatch::with_capacity(total_tuples, debug_writes)?;
     let mut done = 0usize;
     while done < total_tuples {
         let tuples = chunk_tuples.min(total_tuples - done);
@@ -579,10 +539,10 @@ fn dispatch_with_pipeline(
             chunk_params.num_pixels = u32::try_from(tuples / spp).expect("pixel count fits u32");
         }
         let outputs = frame::TransportOutputs::new(&ctx.device, tuples);
-        frame::encode_and_dispatch(
+        frame::encode_and_dispatch_with_tables(
             &frame::TransportDispatchArgs {
                 ctx,
-                pipeline,
+                pipeline: keyed.1,
                 camera_params,
                 params: &chunk_params,
                 material,
@@ -592,30 +552,39 @@ fn dispatch_with_pipeline(
                 hdr_env,
                 tray_shadow: shadow_buffer.as_ref(),
             },
+            tables,
             tuples,
-        );
+        )
+        .in_check("estimator_check::dispatch_transport")?;
+        #[cfg(test)]
+        result.submitted.push(DispatchKey {
+            class: keyed.0,
+            table_words: tables.is_some(),
+        });
         let read = |buffer: &wgpu::Buffer, len: usize| {
-            compute::readback::<f32>(&ctx.device, &ctx.queue, buffer, len)
+            ctx.checked_readback::<f32>(buffer, len, "estimator_check::dispatch_transport")
         };
-        result.xyz.extend(read(outputs.xyz(), tuples * 3));
+        result.xyz.extend(read(outputs.xyz(), tuples * 3)?);
         // The four per-channel debug buffers hold data only when the kernel was told to write
         // them (`GpuTransportParams::DEBUG_WRITES_BIT`); a check that does not read them clears
         // the bit and skips their 32 floats a tuple.
-        if params.write_debug_buffers & GpuTransportParams::DEBUG_WRITES_BIT != 0 {
-            result.radiance.extend(read(outputs.radiance(), tuples * 8));
-            result.lambdas.extend(read(outputs.lambdas(), tuples * 8));
-            result.path_pdf.extend(read(outputs.path_pdf(), tuples * 8));
-            result.compat.extend(compute::readback::<u32>(
-                &ctx.device,
-                &ctx.queue,
+        if debug_writes {
+            result
+                .radiance
+                .extend(read(outputs.radiance(), tuples * 8)?);
+            result.lambdas.extend(read(outputs.lambdas(), tuples * 8)?);
+            result
+                .path_pdf
+                .extend(read(outputs.path_pdf(), tuples * 8)?);
+            result.compat.extend(ctx.checked_readback::<u32>(
                 outputs.compat(),
                 tuples * 8,
-            ));
+                "estimator_check::dispatch_transport",
+            )?);
         }
         done += tuples;
     }
-    ctx.assert_no_failure("estimator_check::dispatch_transport");
-    result
+    Ok(result)
 }
 
 /// The (pixel, sample) threads of one self-test dispatch piece in
@@ -668,14 +637,28 @@ fn cpu_sample_xyz(
     sample_num: u32,
     environment: EnvironmentSource<'_>,
 ) -> Vec3 {
+    trace_spectral_ray_with_finish(
+        cpu_sample_ray(scene, pixel, sample_num, environment),
+        scene.planes,
+        scene.facet_finishes,
+        scene.material,
+        None,
+    )
+}
+
+/// The camera ray, seed and hero draw of sample `sample_num` of `pixel`.
+fn cpu_sample_ray<'e>(
+    scene: &CpuScene<'_>,
+    pixel: u32,
+    sample_num: u32,
+    environment: EnvironmentSource<'e>,
+) -> TraceRay<'e> {
     let CpuScene {
         camera,
         width,
         height,
-        planes,
-        facet_finishes,
-        material,
         max_bounces,
+        ..
     } = *scene;
     let x = pixel % width;
     let y = pixel / width;
@@ -689,18 +672,13 @@ fn cpu_sample_xyz(
     let jy = cranley_patterson_rotate(radical_inverse_base(sample_num, 3), rot_down) - 0.5;
     let hero_rand = cranley_patterson_rotate(radical_inverse_base(sample_num, 5), rot_hero);
 
-    let ray = camera.generate_ray(x as f32, y as f32, width as f32, height as f32, jx, jy);
-    trace_spectral_ray_with_finish(
-        ray,
-        planes,
-        facet_finishes,
-        material,
+    TraceRay {
+        initial_ray: camera.generate_ray(x as f32, y as f32, width as f32, height as f32, jx, jy),
         max_bounces,
         environment,
-        seed,
+        rng_seed: seed,
         hero_rand,
-        None,
-    )
+    }
 }
 
 /// Threaded CPU reference: `num_pixels * samples_per_pixel` samples in pixel-major order
@@ -772,11 +750,12 @@ impl WelfordXyz {
         self.z.update(f64::from(v.z));
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the estimator's comparison precision; the means are in the normal float range"
-    )]
-    const fn mean(&self) -> Vec3 {
-        Vec3::new(self.x.mean as f32, self.y.mean as f32, self.z.mean as f32)
+    /// The means as f32, the estimator's comparison precision; they are in the normal float range.
+    fn mean(&self) -> Vec3 {
+        Vec3::new(
+            crate::cast::f64_to_f32(self.x.mean),
+            crate::cast::f64_to_f32(self.y.mean),
+            crate::cast::f64_to_f32(self.z.mean),
+        )
     }
 }

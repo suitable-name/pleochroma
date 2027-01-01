@@ -23,21 +23,45 @@ pub use recipe::{ColorRecipe, RecipeEntry, ResolveError, ResolveWarning, Resolve
 pub use resolve::resolve;
 pub use solver::{
     Alternative, BodyColorSolution, BodyColorTarget, Cancelled, DEFAULT_MAX_ITEMS, FantasySolution,
-    MAX_ALTERNATIVES, MAX_EVALS, MAX_ITEMS_LIMIT, ProgressSnapshot, SolveProgress, SolveRequest,
-    SolveResult, TreatmentPolicy, solve_body_color, solve_fantasy, solve_fantasy_lab,
-    solve_physics, solve_physics_with,
+    MAX_ALTERNATIVES, MAX_EVALS, MAX_ITEMS_LIMIT, PhysicsSolveError, ProgressSnapshot,
+    SolveProgress, SolveRequest, SolveResult, TreatmentPolicy, solve_body_color, solve_fantasy,
+    solve_fantasy_lab, solve_physics, solve_physics_with,
 };
 
 #[cfg(test)]
-pub mod acceptance_tests;
+mod acceptance_budget_tests;
 #[cfg(test)]
+mod acceptance_builtin_tests;
+#[cfg(test)]
+mod acceptance_pinned_tests;
+#[cfg(test)]
+mod acceptance_support;
+#[cfg(test)]
+mod acceptance_tests;
+#[cfg(test)]
+mod acceptance_visibility_tests;
+#[cfg(test)]
+mod catalogue_rule_tests;
+#[cfg(test)]
+mod data_consistency_tests;
+#[cfg(test)]
+mod data_table_tests;
+#[cfg(all(test, not(pleochroma_reduced_spectral_fixtures)))]
 mod measured_color_tests;
-#[cfg(test)]
+#[cfg(all(test, not(pleochroma_reduced_spectral_fixtures)))]
+mod primary_data_axis_tests;
+#[cfg(all(test, not(pleochroma_reduced_spectral_fixtures)))]
+mod primary_data_caltech_tests;
+#[cfg(all(test, not(pleochroma_reduced_spectral_fixtures)))]
+mod primary_data_support;
+#[cfg(all(test, not(pleochroma_reduced_spectral_fixtures)))]
 mod primary_data_tests;
-#[cfg(test)]
+#[cfg(all(test, not(pleochroma_reduced_spectral_fixtures)))]
 mod reference_validation;
 #[cfg(test)]
 mod state_and_bounds_tests;
+#[cfg(test)]
+mod variant_consistency_tests;
 
 #[cfg(test)]
 mod tests {
@@ -47,10 +71,12 @@ mod tests {
         render_setup::materials::effective_stone_width_mm,
     };
 
+    /// Version 12 updates treatment eligibility and preserves the earlier YAG, GGG and
+    /// holmium cubic zirconia per-ppm-of-all-atoms data.
     #[test]
     fn catalogue_loads_and_versions() {
         let cat = ChromophoreCatalogue::global();
-        assert_eq!(cat.data_version, 7);
+        assert_eq!(cat.data_version, 12);
         assert_ne!(cat.hosts.len(), 0, "the catalogue lists hosts");
         assert!(cat.host("corundum").is_some());
         assert!(cat.host("beryl").is_some());
@@ -168,7 +194,8 @@ mod tests {
         let (tensor, _) = resolve(&initial_recipe, cat).expect("resolves cleanly");
         let target_col = body_colors(&tensor, 5.0, Illuminant::D65);
 
-        let res = solve_physics(cat, "corundum", target_col.unpolarised.lab, None, 5.0, &[]);
+        let res = solve_physics(cat, "corundum", target_col.unpolarised.lab, None, 5.0, &[])
+            .expect("valid recipe");
         assert!(
             res.delta_e <= 1.0,
             "Expected roundtrip delta_e <= 1.0, got {}",

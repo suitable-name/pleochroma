@@ -224,6 +224,28 @@ impl LivePassRefusal {
 pub fn validate_live_pass(
     request: &pleochroma_net::messages::LivePassRequest,
 ) -> Result<pleochroma::renderer::adaptive::LiveTiles, LivePassRefusal> {
+    validate_live_pass_with(
+        request,
+        pleochroma_net::messages::LivePassRequest::live_tiles,
+    )
+}
+
+/// [`validate_live_pass`] with the decoding of the live-tile set left to `tiles`, so a
+/// connection can keep the tiles of its previous pass.
+///
+/// # Errors
+///
+/// As [`validate_live_pass`].
+#[cfg(feature = "adaptive-sampling")]
+pub fn validate_live_pass_with(
+    request: &pleochroma_net::messages::LivePassRequest,
+    tiles: impl FnOnce(
+        &pleochroma_net::messages::LivePassRequest,
+    ) -> Result<
+        pleochroma::renderer::adaptive::LiveTiles,
+        pleochroma_net::messages::LivePassError,
+    >,
+) -> Result<pleochroma::renderer::adaptive::LiveTiles, LivePassRefusal> {
     if request.scene.engine.is_ray() {
         return Err(LivePassRefusal::Unsupported(
             "a live pass is for the path-traced renderer: the Ray-Traced engine has no noise to \
@@ -233,114 +255,12 @@ pub fn validate_live_pass(
     }
     if request.scene.hdr().is_some() {
         return Err(LivePassRefusal::Unsupported(
-            "a live pass is studio-lit; an HDR environment is not served in a live pass".to_owned(),
+            "a live pass is studio-lit; an HDR map is not served in a live pass".to_owned(),
         ));
     }
     validate_request(&request.scene, request.first_sample, request.samples)
         .map_err(LivePassRefusal::Invalid)?;
-    request
-        .live_tiles()
-        .map_err(|e| LivePassRefusal::Invalid(e.to_string()))
-}
-
-#[cfg(feature = "beam")]
-/// Why a [`pleochroma_net::messages::BeamTileRequest`] is refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BeamTileRefusal {
-    /// A well-formed request this server does not render: the Ray-Traced engine (beams need the
-    /// path-traced residual) or an HDR environment (the beams are studio-lit). Answered with
-    /// `UNSUPPORTED_REQUEST`.
-    Unsupported(String),
-    /// The request breaks a rule (the scene, the sample range, the settings or the tile set).
-    /// Answered with `VALIDATION_FAILED`.
-    Invalid(String),
-}
-
-#[cfg(feature = "beam")]
-impl BeamTileRefusal {
-    /// The human-readable reason.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        match self {
-            Self::Unsupported(message) | Self::Invalid(message) => message,
-        }
-    }
-
-    /// The `ErrorMsg::code` the refusal is answered with.
-    #[must_use]
-    pub const fn code(&self) -> u32 {
-        match self {
-            Self::Unsupported(_) => pleochroma_net::messages::error_codes::UNSUPPORTED_REQUEST,
-            Self::Invalid(_) => pleochroma_net::messages::error_codes::VALIDATION_FAILED,
-        }
-    }
-}
-
-#[cfg(feature = "beam")]
-/// Validates one [`pleochroma_net::messages::BeamTileRequest`] and returns the tiles it names on
-/// its scene's frame.
-///
-/// The scene and first sample are checked as for [`validate_request`]. The settings and tile
-/// set are checked by `BeamTileRequest::live_tiles`, which applies `BeamSettings::validate`
-/// (spectral nodes 8..=1024 in eights, positive finite tolerances, fragment depth within the
-/// GPU clamp) and [`pleochroma_net::messages::MAX_BEAM_TILE_PIXELS`]. The tile edge must equal
-/// the adaptive tile, since the beam tile is the adaptive tile. `adaptive.max_spp` is capped at
-/// [`MAX_SAMPLES_PER_REQUEST`], and `sample_offset + max_spp` must leave headroom below
-/// `u32::MAX`. `beam.residual_min_spp` may exceed `max_spp`; the residual clamps it.
-///
-/// # Errors
-///
-/// [`BeamTileRefusal`], `Unsupported` for a Ray-Traced or HDR-lit scene and `Invalid` for anything
-/// else.
-pub fn validate_beam_tiles(
-    request: &pleochroma_net::messages::BeamTileRequest,
-) -> Result<pleochroma::renderer::adaptive::LiveTiles, BeamTileRefusal> {
-    if request.scene.engine.is_ray() {
-        return Err(BeamTileRefusal::Unsupported(
-            pleochroma::renderer::accel_beam::BeamOff::RayTracedResidual
-                .message()
-                .to_owned(),
-        ));
-    }
-    if request.scene.hdr().is_some() {
-        return Err(BeamTileRefusal::Unsupported(
-            "beam tiles are studio-lit; an HDR environment is not served in beam tiles".to_owned(),
-        ));
-    }
-    // One sample checks the scene and the offset; the residual range is checked below.
-    validate_request(&request.scene, request.sample_offset, 1).map_err(BeamTileRefusal::Invalid)?;
-    // The residual loop has no other bound, so the live-pass sample cap applies.
-    if request.adaptive.max_spp > MAX_SAMPLES_PER_REQUEST {
-        return Err(BeamTileRefusal::Invalid(format!(
-            "max_spp must be <= {MAX_SAMPLES_PER_REQUEST} (got {})",
-            request.adaptive.max_spp
-        )));
-    }
-    // `beam.residual_min_spp` above `max_spp` is clamped by `tile_residual::residual_settings`,
-    // not refused, since the default would reject small jobs.
-    if request
-        .sample_offset
-        .checked_add(request.adaptive.max_spp)
-        .is_none_or(|end| end > u32::MAX - MAX_SAMPLES_PER_REQUEST)
-    {
-        return Err(BeamTileRefusal::Invalid(format!(
-            "sample_offset + max_spp must not overflow u32 and must leave headroom below \
-             u32::MAX (sample_offset={}, max_spp={})",
-            request.sample_offset, request.adaptive.max_spp
-        )));
-    }
-    let live = request
-        .live_tiles()
-        .map_err(|e| BeamTileRefusal::Invalid(e.to_string()))?;
-    if live.tile() != request.adaptive.tile {
-        return Err(BeamTileRefusal::Invalid(format!(
-            "the beam tile is the adaptive tile: the tile set has edge {} but the adaptive \
-             settings have {}",
-            live.tile(),
-            request.adaptive.tile
-        )));
-    }
-    Ok(live)
+    tiles(request).map_err(|e| LivePassRefusal::Invalid(e.to_string()))
 }
 
 /// Validates the [`pleochroma_net::messages::StreamConfig`] half of a `serve`

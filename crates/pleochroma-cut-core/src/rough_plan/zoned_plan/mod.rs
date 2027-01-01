@@ -1,7 +1,7 @@
-//! Planner integration of rough colour.
+//! Planner integration of rough color.
 //!
-//! Moves a rough's colour zones into the frame of each planned stone, chooses the pose that
-//! shows the wanted colour face-up, adopts a stone as a design with a zoned custom material,
+//! Moves a rough's color zones into the frame of each planned stone, chooses the pose that
+//! shows the wanted color face-up, adopts a stone as a design with a zoned custom material,
 //! and holds the text and byte formats of the vault's side tables.
 //!
 //! Pure data and geometry: no database, no UI. The application layer
@@ -10,11 +10,10 @@
 //!
 //! * [`frame`]: the rough-to-stone rigid map and a stone's box-symmetric poses
 //!   ([`pose_variant`]);
-//! * [`pose`]: the cheap face-up predictor and the pose choice ([`face_up_prediction_with_height`],
+//! * [`pose`]: the cheap face-up predictor and the pose choice ([`FaceUpPredictor`],
 //!   [`choose_pose`], [`PoseGoal`]);
-//! * [`adopt`]: the preview and adopted materials ([`stone_preview_material`],
-//!   [`adopt_colour`], [`adopted_material`]) and the "relative to stone" scaling
-//!   ([`resolve_relative`], [`make_relative`]);
+//! * [`adopt`]: the adopted materials ([`adopt_colour`]) and the
+//!   "relative to stone" scaling ([`resolve_relative`], [`make_relative`]);
 //! * [`codec`]: JSON for the zones and the fit report, and the [`RoughColour`] record;
 //! * [`photo`]: the cached working-resolution photos of a view.
 
@@ -29,8 +28,8 @@ mod tests;
 mod tests_photo;
 
 pub use adopt::{
-    ADOPTED_SUFFIX, AdoptedColour, StonePlacement, adopt_colour, adopted_material, base_zone_bands,
-    make_relative, resolve_relative, stone_preview_material,
+    ADOPTED_SUFFIX, AdoptedColour, StonePlacement, adopt_colour, base_zone_bands, make_relative,
+    resolve_relative,
 };
 // Reached by the tests only (the crate's code uses them through their modules).
 #[cfg(test)]
@@ -46,8 +45,7 @@ use frame::{rough_to_stone_frame, zones_in_stone_frame};
 #[cfg(test)]
 use photo::MAX_CACHED_PIXELS;
 pub use photo::{
-    PhotoBlob, PhotoCodecError, PhotoEncoding, blobs_from_resampled, resampled_from_blobs,
+    PhotoBlob, PhotoBlobRef, PhotoCodecError, PhotoEncoding, blobs_from_resampled,
+    resampled_from_blobs,
 };
-pub use pose::{
-    CROWN_FRACTION, FaceUp, PoseGoal, choose_pose, choose_poses, face_up_prediction_with_height,
-};
+pub use pose::{CROWN_FRACTION, FaceUp, FaceUpPredictor, PoseGoal, choose_pose, choose_poses};

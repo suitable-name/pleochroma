@@ -1,5 +1,10 @@
 # Training mathematics review — 2026-10-26
 
+This review describes the 26 October 2026 checkout. For current behavior, see the
+[environment guide](../README.md), [imitation objective and replay](../../../apps/pleochroma-trainer/IMITATION.md)
+and [active revisions](../../../apps/pleochroma-trainer/THROUGHPUT_DIAGNOSTICS.md#active-built-in-revisions).
+
+
 **Historical version.** The later [representation and action-capacity review](representation-review-2026-10-26.md) supersedes this document's model parameter count, composed-policy-only behavior, teacher search, and imitation action-loss descriptions. Current code uses a residual action head, checkpoint schema 5, observation layout 6, retained verified teacher actions and Huber/cosine supervision after `tanh`. The projected-secant and objective analysis below remains relevant where the later report does not replace it.
 
 This is a source and algebra review of the CUDA, retarget, medium-model imitation route. The reported configuration is 4,096 rollout steps, labels on every second sample, and 64 optimizer updates of at most 512 rows each. No build, test, benchmark, training run, database query, or running-process inspection was performed. Current source cannot establish which revision an already running executable contains, actual device utilization, label support, acceptance rates, generalization, or convergence.

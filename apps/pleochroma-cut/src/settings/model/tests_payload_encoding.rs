@@ -20,7 +20,7 @@ fn a_pinned_encoding_round_trips_through_the_file() {
     let mut file = SettingsFile::default();
     file.settings.payload_encoding =
         PayloadChoice::Fixed(PayloadEncoding::ShuffleZstd { level: 5 });
-    let text = toml::to_string_pretty(&file).expect("serialise");
+    let text = toml::to_string_pretty(&file).expect("serialize");
     assert!(text.contains("payload_encoding = \"zstd:5\""), "{text}");
     let reloaded: SettingsFile = toml::from_str(&text).expect("parse");
     assert_eq!(

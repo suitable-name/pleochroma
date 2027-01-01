@@ -6,5 +6,5 @@
 //! re-exports them.
 
 pub use pleochroma_web_core::settings::{
-    RenderSettings, SessionPayload, lighting_options, material_options,
+    RenderSettings, SessionPayload, WebPreferences, lighting_options,
 };

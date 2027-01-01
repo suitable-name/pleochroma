@@ -1,5 +1,8 @@
 //! Bounded persistent CUDA buffers for deterministic plane arrangements.
-use super::normalize::{SolidVertex, VertexAccumulator};
+use super::{
+    MAX_PLANES, REAL_PLANE_LIMIT, check_cancellation,
+    normalize::{SolidVertex, VertexAccumulator},
+};
 use cudarc::{
     driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
     nvrtc::{CompileOptions, compile_ptx_with_opts},
@@ -7,20 +10,10 @@ use cudarc::{
 use glam::DVec3;
 use std::sync::{
     Arc, Mutex, MutexGuard, TryLockError,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-/// Cancellation flag for callers that have no cancel signal of their own (the geometry
-/// network's proof-work ceilings bound that path instead).
-static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
-
 const TILE: usize = 262_144;
-/// Upper bound on planes handed to the solid enumerator, INCLUDING the six bounding-box
-/// planes it adds; real designs may hold at most [`REAL_PLANE_LIMIT`].
-pub(crate) const MAX_PLANES: usize = 4096;
-/// Upper bound on the design's own facet planes: the six bounding-box planes share the
-/// [`MAX_PLANES`] budget, and every caller must refuse designs above this limit up front.
-pub(crate) const REAL_PLANE_LIMIT: usize = MAX_PLANES - 6;
 const BLOCK: usize = 256;
 /// Independent scratch sets, each with its own stream, so concurrent arrangements
 /// overlap on the device. A set is allocated only when all earlier sets are busy,
@@ -165,21 +158,26 @@ impl Runtime {
         })
     }
 
-    /// The first idle scratch set, else one in rotation once its holder releases it.
-    ///
-    /// Which set serves a request never changes its result: every set runs the same
-    /// kernels on the same inputs, and each owns its buffers and stream.
-    fn scratch_set(&self) -> Result<MutexGuard<'_, Option<Scratch>>, String> {
-        for set in &self.scratch {
-            let attempt = set.try_lock();
-            match attempt {
-                Ok(guard) => return Ok(guard),
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Poisoned(error)) => return Err(error.to_string()),
+    /// Prefer the first idle set. Under contention, retry in rotation so the
+    /// request can observe cancellation even while all CUDA streams are occupied.
+    fn scratch_set(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<MutexGuard<'_, Option<Scratch>>, String> {
+        let mut start = 0;
+        loop {
+            check_cancellation(cancelled())?;
+            for offset in 0..SCRATCH_SETS {
+                let set = &self.scratch[(start + offset) % SCRATCH_SETS];
+                match set.try_lock() {
+                    Ok(guard) => return Ok(guard),
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Poisoned(error)) => return Err(error.to_string()),
+                }
             }
+            start = self.next_set.fetch_add(1, Ordering::Relaxed) % SCRATCH_SETS;
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let index = self.next_set.fetch_add(1, Ordering::Relaxed) % SCRATCH_SETS;
-        self.scratch[index].lock().map_err(|e| e.to_string())
     }
 
     pub fn tool_faces(
@@ -194,21 +192,26 @@ impl Runtime {
     pub fn enumerate(
         &self,
         planes: &[(DVec3, f64)],
-        cancel: &AtomicBool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Enumeration, String> {
-        self.enumerate_impl(planes, false, cancel)
+        self.enumerate_impl(planes, false, cancelled)
     }
 
-    pub fn triples(&self, planes: &[(DVec3, f64)]) -> Result<Enumeration, String> {
-        self.enumerate_impl(planes, true, &NEVER_CANCELLED)
+    pub fn triples(
+        &self,
+        planes: &[(DVec3, f64)],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Enumeration, String> {
+        self.enumerate_impl(planes, true, cancelled)
     }
 
     fn enumerate_impl(
         &self,
         planes: &[(DVec3, f64)],
         collect_triples: bool,
-        cancel: &AtomicBool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Enumeration, String> {
+        check_cancellation(cancelled())?;
         let count = planes
             .len()
             .checked_add(6)
@@ -236,7 +239,8 @@ impl Runtime {
         // Submission and readback hold one scratch set. Compacted tiles are copied
         // to the host and processed in tile order, after release unless beyond
         // DEFERRED_VALUES.
-        let mut guard = self.scratch_set()?;
+        let mut guard = self.scratch_set(cancelled)?;
+        check_cancellation(cancelled())?;
         if guard.as_ref().is_none_or(|s| s.capacity < count) {
             // Release the old buffers before allocating their replacement.
             let released = guard.take().map_or(0, |s| s.bytes());
@@ -262,9 +266,7 @@ impl Runtime {
         };
         let mut start = 0;
         while start < surviving {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("CUDA solid enumeration cancelled".into());
-            }
+            check_cancellation(cancelled())?;
             let n = (surviving - start).min(TILE as u64) as u32;
             let (total, escaped) =
                 self.dispatch_tile(s, count, pair_blocks, start, n, collect_triples)?;
@@ -279,9 +281,11 @@ impl Runtime {
             }
             start += u64::from(n);
         }
+        check_cancellation(cancelled())?;
         let escaping = read_escaping(s, planes.len(), &mut work)?;
         drop(guard);
         host.process()?;
+        check_cancellation(cancelled())?;
         Ok(Enumeration {
             verts: host.acc.verts,
             escaping,

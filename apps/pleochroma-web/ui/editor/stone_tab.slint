@@ -1,0 +1,726 @@
+import { Button, LineEdit, Slider, Switch } from "std-widgets.slint";
+import { RiOverrideRow, TipLabel } from "stone_ri_row.slint";
+import { FollowCombo } from "../components/follow_combo.slint";
+import { Theme } from "../components/theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { LchEditor } from "../components/lch_editor.slint";
+import { AdvancedNote } from "../components/advanced_note.slint";
+import { SectionHeader } from "../components/section_header.slint";
+import { ValueRow } from "../components/render_settings_panel.slint";
+import { MaterialReferenceModel } from "material_reference.slint";
+import { MaterialEditorModel } from "material_editor.slint";
+import { RenderModel } from "../components/render_model.slint";
+import { AxisCardModel, StoneModel } from "stone_model.slint";
+import { StoneColorTiles } from "stone_color_tiles.slint";
+import { StoneAxisCard } from "stone_axis_card.slint";
+import { StoneStructureCard, StructureCardModel } from "stone_structure_card.slint";
+import { StoneClarityCard } from "stone_clarity_card.slint";
+import { StonePatternCard } from "stone_pattern_card.slint";
+import { InspectorModel } from "inspector_model.slint";
+import { SectionTitle } from "inspector_widgets.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+// A read-only chip ("RI 1.77"): its visible text, the label a screen reader reads and the
+// tooltip that explains it.
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <string> hint;
+
+    height: 24px;
+    width: chip-text.preferred-width + 16px;
+    background: Theme.bg-input;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.label;
+    accessible-description: root.hint;
+
+    chip-text := Text {
+        x: 8px;
+        y: 0px;
+        height: root.height;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.text-primary;
+        vertical-alignment: center;
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// A clickable chip (the Advanced RI chip): it opens the RI Override row.
+component LinkChip inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 24px;
+    width: link-text.preferred-width + 16px;
+    background: root.active ? Theme.accent-cyan-surface : Theme.bg-input;
+    border-radius: Theme.radius-sm;
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.active ? Theme.accent-cyan : Theme.border-subtle);
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.label;
+    accessible-description: press.said;
+    accessible-action-default => { root.clicked(); }
+
+    link-text := Text {
+        x: 8px;
+        y: 0px;
+        height: root.height;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.accent-cyan;
+        vertical-alignment: center;
+    }
+    press := KitPress {
+        hint: root.hint;
+        pressed => { root.clicked(); }
+    }
+}
+
+// The standard button with a tooltip: the text it shows, the label a screen reader reads
+// (the text when empty) and the hint that explains it.
+component TipButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label: "";
+    in property <string> hint;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    min-width: tip-button.min-width;
+    min-height: tip-button.min-height;
+    preferred-width: tip-button.preferred-width;
+    preferred-height: tip-button.preferred-height;
+
+    tip-button := Button {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        enabled: root.enabled;
+        accessible-label: root.label == "" ? root.text : root.label;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+}
+
+// A switch with a tooltip: the text it shows and the hint that explains it (the locked hint
+// while the guide locks design settings).
+component TipSwitch inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in-out property <bool> checked;
+    callback toggled(bool);
+
+    preferred-height: tip-switch.preferred-height;
+    preferred-width: tip-switch.preferred-width;
+    tip-switch := Switch {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        enabled: root.enabled;
+        checked <=> root.checked;
+        toggled => { root.toggled(root.checked); }
+    }
+    if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+}
+
+// A slider with a tooltip: `changed` fires on every move of the knob, `released` when the
+// pointer is let go.
+component TipSlider inherits Rectangle {
+    // What a screen reader calls the slider.
+    in property <string> label;
+    in property <string> hint;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step;
+    in property <bool> enabled: true;
+    in-out property <float> value;
+    callback changed(float);
+    callback released();
+
+    preferred-height: tip-slider.preferred-height;
+    preferred-width: tip-slider.preferred-width;
+    tip-slider := Slider {
+        accessible-label: root.label;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        minimum: root.minimum;
+        maximum: root.maximum;
+        step: root.step;
+        value <=> root.value;
+        changed(value) => { root.changed(value); }
+        released(value) => { root.released(); }
+    }
+    if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+}
+
+// The inspector's Stone tab: the design's material (the identity card, the Material Menu, the
+// material list and the RI override), its body color tiles with the inline L*C*h editor, the
+// Color Pattern card under COLOR (`stone_pattern_card.slint`, the design's own color pattern
+// and the typical zoning of its species), the SIZE section's Girdle Width field, the MATERIAL
+// EFFECTS section's Crystal Axis card (`stone_axis_card.slint`, the design's own crystal
+// axis), Girdle & Edges and Clarity cards (the design's own Frosted Girdle, Edge Rounding,
+// Inclusion Haze and Inclusions, `stone_clarity_card.slint`), the last card
+// Play-of-Color (Schiller for labradorite: `stone_structure_card.slint`, the design's own
+// play-of-color) and Reset This Tab, in the desktop Stone tab's order and words
+// (`apps/pleochroma-cut/ui/components/parameters_panel/stone_tab.slint`). The Material Menu's
+// "New/Edit Material..." opens the Gem Material Editor (`material_editor.slint`); the Color
+// Pattern card's "Edit..." opens the Color Pattern window (`color_pattern.slint`). Pushed by
+// `src/editor/stone`; a Material list pick, an accepted RI override, a body color tile pick,
+// an entered Girdle Width, a Color Pattern edit or typical zoning choice, a Crystal Axis
+// choice, a Play-of-Color choice, a switch or a slider gesture (one coalesced undo step), and
+// a confirmed Reset This Tab each apply at once as one undo step. Every control that edits is
+// gated by `GuideModel.allows-design-settings()`.
+export component StoneTab inherits VerticalLayout {
+    // The face-up color of the chosen color entry (the material card's swatch).
+    property <color> body-swatch: StoneModel.design-color;
+    // The material's gem facts line; empty for an entry that is no material.
+    property <string> gem-summary: MaterialReferenceModel.gem-summary-for(StoneModel.material-name);
+    // The material has gem data, so the button can open its details page ("No gem data yet"
+    // has none).
+    property <bool> has-gem-data: root.gem-summary != "" && root.gem-summary != "No gem data yet";
+
+    spacing: 8px;
+
+    // --- The identity card --------------------------------------------------------------
+    HorizontalLayout {
+        spacing: 10px;
+        Rectangle {
+            width: 40px;
+            height: 40px;
+            border-radius: Theme.radius-sm;
+            background: root.body-swatch;
+            border-width: 1px;
+            border-color: Theme.border-medium;
+            accessible-role: AccessibleRole.image;
+            accessible-label: "Color of the design's material";
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: StoneModel.material-name;
+                font-size: 14px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                overflow: elide;
+            }
+            if StoneModel.family-text != "": Text {
+                text: StoneModel.family-text;
+                font-size: 10px;
+                color: Theme.text-muted;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            TipButton {
+                text: "\u{2026}";
+                label: "Material Menu";
+                hint: "RI Override, New/Edit Material, Material Reference and, while previewing, the preview color.";
+                clicked => { StoneModel.menu-open = !StoneModel.menu-open; }
+            }
+        }
+    }
+
+    // RI, critical angle and dispersion. The RI chip opens the override row in Advanced.
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        if GuideModel.shows-advanced(): LinkChip {
+            text: "RI " + (StoneModel.effective-ri-text == "" ? "-" : StoneModel.effective-ri-text);
+            label: "Effective Refractive Index " + (StoneModel.effective-ri-text == "" ? "not known" : StoneModel.effective-ri-text);
+            hint: "Effective refractive index (RI) in use, after any override. Click to type your own RI. See the glossary.";
+            active: StoneModel.ri-open;
+            clicked => { StoneModel.ri-open = !StoneModel.ri-open; }
+        }
+        if !GuideModel.shows-advanced(): Chip {
+            text: "RI " + (StoneModel.effective-ri-text == "" ? "-" : StoneModel.effective-ri-text);
+            label: "Effective Refractive Index " + (StoneModel.effective-ri-text == "" ? "not known" : StoneModel.effective-ri-text);
+            hint: "Effective refractive index (RI) in use, after any override. See the glossary.";
+        }
+        Chip {
+            text: "Critical " + (StoneModel.critical-angle-text == "" ? "-" : StoneModel.critical-angle-text);
+            label: "Critical Angle " + (StoneModel.critical-angle-text == "" ? "not known" : StoneModel.critical-angle-text);
+            hint: "Critical angle: below this angle light leaks out of a pavilion\nfacet instead of bouncing back (see the tier table's MARGIN\ncolumn). It follows from the refractive index. See the glossary.";
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if StoneModel.dispersion-text != "": HorizontalLayout {
+        alignment: start;
+        Chip {
+            text: "Dispersion " + StoneModel.dispersion-text;
+            label: "Dispersion " + StoneModel.dispersion-text;
+            hint: StoneModel.dispersion-tip;
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    // The gem facts, a muted second line under the chips: a one-line summary (amber when the
+    // cleavage is strong enough to warn) and Material Details..., which opens the Material
+    // Reference on this material. A custom material reads "No gem data yet" and still opens its
+    // page from the Material Reference table.
+    if root.gem-summary != "": HorizontalLayout {
+        spacing: 8px;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            // The warning carries a "!" marker and a description besides the amber, so
+            // it does not rest on color alone.
+            text: (MaterialReferenceModel.gem-warns-for(StoneModel.material-name) ? "! " : "") + root.gem-summary;
+            font-size: 11px;
+            color: !root.has-gem-data ? Theme.text-disabled : (MaterialReferenceModel.gem-warns-for(StoneModel.material-name) ? Theme.accent-amber : Theme.text-secondary);
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.gem-summary;
+            accessible-description: MaterialReferenceModel.gem-warns-for(StoneModel.material-name) ? "Warning: this material has a strong cleavage and can split along it." : "";
+        }
+        if root.has-gem-data: TipButton {
+            text: "Material Details...";
+            hint: "Open the Material Reference on " + StoneModel.material-name + ": its curves, spectra, colors and gem data.";
+            clicked => { MaterialReferenceModel.open-for(StoneModel.material-name); }
+        }
+    }
+
+    // The Material Menu, an inline list under the chips.
+    if StoneModel.menu-open: Rectangle {
+        height: menu-col.preferred-height + 8px;
+        background: Theme.bg-input;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+        menu-col := VerticalLayout {
+            padding: 4px;
+            spacing: 2px;
+            if GuideModel.shows-advanced(): TipButton {
+                text: "RI Override";
+                hint: "Type your own refractive index instead of the material's.";
+                enabled: GuideModel.allows-design-settings();
+                clicked => { StoneModel.ri-open = !StoneModel.ri-open; }
+            }
+            TipButton {
+                text: "New/Edit Material...";
+                hint: "Open the material editor to make your own material (a name, a refractive\nindex and optionally color and dispersion) or change one you made.";
+                enabled: GuideModel.allows-design-settings();
+                clicked => {
+                    StoneModel.menu-open = false;
+                    MaterialEditorModel.open-for-selection();
+                }
+            }
+            TipButton {
+                text: "Material Reference...";
+                hint: "Open the Material Reference window on this material: the table of every\nmaterial, with its curves, spectra, colors and gem data.";
+                clicked => {
+                    StoneModel.menu-open = false;
+                    if StoneModel.material-name == "No material" || StoneModel.custom-ri-set {
+                        MaterialReferenceModel.open();
+                    } else {
+                        MaterialReferenceModel.open-for(StoneModel.material-name);
+                    }
+                }
+            }
+        }
+    }
+
+    // The index field: in Advanced the RI Override, and in both interfaces the index of a
+    // Custom RI design or of the open question.
+    if StoneModel.custom-ri || (GuideModel.shows-advanced() && StoneModel.ri-open): RiOverrideRow {
+        dismissed => { material-list.take_focus(); }
+    }
+    if !GuideModel.shows-advanced() && !StoneModel.custom-ri && StoneModel.design-ri-text != "": AdvancedNote {}
+
+    // Change the material: the pick applies at once (one undo step).
+    VerticalLayout {
+        min-width: 0px;
+        spacing: 3px;
+        TipLabel {
+            text: "Material";
+            hint: "The design's material: \"(none)\", then one alphabetical list of\nthe built-in and your own custom materials, then \"Custom RI...\" for a\nrefractive index you type. It sets the critical angle, the optimizer's targets, the tilt\ncurves and the picture. Changing it is one step you can undo.";
+        }
+        material-list := FollowCombo {
+            options: StoneModel.material-options;
+            index: StoneModel.material-index;
+            label: "Material";
+            hint: "The design's material. Changing it applies at once and can be undone.";
+            enabled: GuideModel.allows-design-settings();
+            picked(row) => { StoneModel.material-picked(row); }
+        }
+        // The Render tab has the one "Linked to Design" switch (its MATERIAL section); this tab
+        // only points at it.
+        Text {
+            text: "The Render view follows this material while \"Linked to Design\" is on (Render Settings > MATERIAL).";
+            font-size: 9px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    // The inferred-material guess badge (nothing while the design names its material).
+    if StoneModel.guess-text != "": VerticalLayout {
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 6px;
+            Rectangle {
+                width: guess-lbl.preferred-width + 10px;
+                height: guess-lbl.preferred-height + 6px;
+                background: Theme.accent-amber.with-alpha(0.14);
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.accent-amber;
+                guess-lbl := Text {
+                    text: StoneModel.guess-text;
+                    font-size: 10px;
+                    font-italic: true;
+                    color: Theme.accent-amber;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Button {
+                text: "Set Material";
+                enabled: GuideModel.allows-design-settings();
+                clicked => { StoneModel.set-material-from-guess(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if StoneModel.guess-others != "": Text {
+            text: StoneModel.guess-others;
+            font-size: 9px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    // --- Color --------------------------------------------------------------------------
+    // The body color of the design: the desktop's tiles five to a row, then the chosen entry's
+    // name and tip, Choose Color..., the inline L*C*h editor, the legacy-color note with
+    // Convert... and the zoned-material note.
+    SectionTitle { text: "COLOR"; }
+    VerticalLayout {
+        spacing: 8px;
+        StoneColorTiles {}
+
+        // The chosen entry's name and what it looks like (for a stone with two or three
+        // colors, the color of each direction). The tip wraps under the name.
+        if !StoneModel.color-picker-open && StoneModel.color-options.length > 0: VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: StoneModel.color-options[StoneModel.color-index] == "Material Default"
+                    ? "Default"
+                    : StoneModel.color-options[StoneModel.color-index];
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: StoneModel.color-tips[StoneModel.color-index];
+                font-size: 11px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        if StoneModel.color-index == StoneModel.color-options.length - 1 && !StoneModel.color-picker-open: TipButton {
+            enabled: StoneModel.color-enabled && GuideModel.allows-design-settings();
+            text: StoneModel.lch-badge-text == "Matching..." ? "Matching..." : "Choose Color...";
+            hint: "Open the color editor to choose the tone,\nsaturation and hue of this design's color (of each\ndirection, for a stone that shows several colors).";
+            clicked => {
+                StoneModel.color-picker-open = true;
+                StoneModel.lch-open();
+            }
+        }
+        // The legacy-color note: an old design keeps the single color it was saved with on a
+        // material whose own color depends on the direction. It renders as saved; Convert
+        // opens the color editor with that color on every direction.
+        if StoneModel.color-legacy-note && !StoneModel.color-picker-open: VerticalLayout {
+            spacing: 3px;
+            Text {
+                text: "Legacy Color: No Pleochroism. This design keeps the single color it was saved with, so the stone shows the same color in every direction.";
+                font-size: 10px;
+                color: Theme.accent-amber;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                TipButton {
+                    enabled: StoneModel.color-enabled && GuideModel.allows-design-settings();
+                    text: "Convert...";
+                    hint: "Open the color editor with this color on every direction of the stone.\nSet a different color for each direction to bring back the\nstone's color shading by direction (pleochroism). Nothing changes\nuntil you apply it, and you can undo it.";
+                    clicked => {
+                        StoneModel.color-picker-open = true;
+                        StoneModel.lch-open();
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+        // The zoned-material note: its color is its zones, so the tiles are grayed out.
+        if !StoneModel.color-enabled: Text {
+            text: "This material's color comes from its zones. Use Color Pattern below to change this stone's zones.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+    if StoneModel.color-picker-open: VerticalLayout {
+        spacing: 4px;
+        Text {
+            text: StoneModel.lch-axis-labels.length > 1
+                ? "Tone, saturation and hue of each direction of the stone's color. It depends on the size of the stone. The closest color the material model can reach is used. It changes this design and you can undo it."
+                : "Tone, saturation and hue of the color. It depends on the size of the stone. The closest color the material model can reach is used. It changes this design and you can undo it.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        LchEditor {
+            enabled: GuideModel.allows-design-settings();
+            tone <=> StoneModel.lch-tone;
+            chroma <=> StoneModel.lch-chroma;
+            hue <=> StoneModel.lch-hue;
+            swatches: StoneModel.lch-swatches;
+            swatch-labels: StoneModel.lch-swatch-labels;
+            badge-text: StoneModel.lch-badge-text;
+            reachable: StoneModel.lch-reachable;
+            has-solution: StoneModel.lch-has-solution;
+            axis-labels: StoneModel.lch-axis-labels;
+            axis-captions: StoneModel.lch-axis-captions;
+            axis-hints: StoneModel.lch-axis-hints;
+            axis-colors: StoneModel.lch-axis-colors;
+            axis-active: StoneModel.lch-axis-active;
+            edited-color: StoneModel.lch-edited-color;
+            can-save-variant: StoneModel.lch-can-save-variant;
+            variant-name <=> StoneModel.lch-variant-name;
+            axis-selected(row) => { StoneModel.lch-axis-selected(row); }
+            save-variant(name) => { StoneModel.lch-save-variant(name); }
+            edited(l, c, h) => { StoneModel.lch-edited(l, c, h); }
+            picked(c) => { StoneModel.lch-picked(c); }
+            applied => {
+                if StoneModel.lch-apply() { StoneModel.color-picker-open = false; }
+            }
+            cancelled => { StoneModel.color-picker-open = false; }
+        }
+    }
+
+    // --- Color Pattern ----------------------------------------------------------------
+    // The color pattern: the zones of the stone's color and the typical ones of its species,
+    // under COLOR and before SIZE as on the desktop (`stone_pattern_card.slint`).
+    StonePatternCard {}
+
+    // --- Size -------------------------------------------------------------------------
+    // The design's one girdle width, shared with the Preform tab's Girdle Width field
+    // (`InspectorModel.girdle-diameter-mm`); Enter or leaving the field applies it (one undo
+    // step, blank clears it) and the sentence under it names the saved width. The desktop's
+    // SIZE section (`apps/pleochroma-cut/ui/components/parameters_panel/stone_tab.slint`).
+    SectionTitle { text: "SIZE"; }
+    VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 10px;
+            TipLabel {
+                text: "Girdle Width";
+                hint: "The width of the stone across the girdle in millimeters, the short\nside of a long outline. A bigger stone is physically deeper in color\n(twice the width, twice the optical density); the built-in colors are\ntuned for about 7 mm. It is saved in the design, you can undo it, and\nit is the same value as the Girdle Width in the Preform tab. The width is\nmeasured along the design's own axes, so a design turned about its\nvertical axis reports its axis-aligned extent. You can type arithmetic,\nfor example 6.5+0.25. Press Enter to apply; blank clears it.";
+            }
+            LineEdit {
+                enabled: GuideModel.allows-design-settings();
+                width: 110px;
+                text <=> InspectorModel.girdle-diameter-mm;
+                placeholder-text: "not set";
+                accessible-label: "Girdle Width in Millimeters";
+                accessible-description: "The design's girdle width. Press Enter to apply.";
+                accepted => { StoneModel.width-entered(self.text); }
+                property <int> claim-probe: AppModel.focus-probe;
+                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                changed has-focus => {
+                    AppModel.report-text-focus(self.has-focus);
+                    if !self.has-focus {
+                        StoneModel.width-entered(self.text);
+                    }
+                }
+            }
+            Text {
+                text: "mm";
+                font-size: 11px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        // Reads the design's own value (pushed from Rust), never the scratch text, which the
+        // Preform tab can also hold unapplied.
+        Text {
+            text: StoneModel.width-status(InspectorModel.girdle-diameter-mm, StoneModel.design-width-text);
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        Text {
+            text: "The same value as Girdle Width (mm) in the Preform tab.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+
+    // --- Material effects ----------------------------------------------------------------
+    // The design's own stone effects, saved in it: the Crystal Axis card (the axis direction
+    // of `pleochroma_editor::crystal_axis`), Frosted Girdle and Edge Rounding in the Girdle &
+    // Edges card, Inclusion Haze and the Inclusions group (`stone_clarity_card.slint`,
+    // `pleochroma_editor::inclusions`) in the Clarity card and the Play-of-Color (Schiller) card
+    // last (`stone_structure_card.slint`, `pleochroma_editor::structure_card`). Each click or
+    // slider gesture is one undo step (`pleochroma_editor::crystal_axis`,
+    // `pleochroma_editor::stone_look` and `pleochroma_editor::structure_card`); the sliders
+    // write every move into the design and coalesce the gesture on the page clock. Every
+    // card starts folded. The section is not drawn without a design
+    // (`StoneModel.material-name` is blank then). Ray-Traced does not show haze or edge
+    // rounding, so their labels say so while it is on.
+    if StoneModel.material-name != "": VerticalLayout {
+        SectionTitle { text: "MATERIAL EFFECTS"; }
+        VerticalLayout {
+            spacing: 4px;
+            SectionHeader {
+                title: "Crystal Axis";
+                collapsed: AxisCardModel.axis-folded;
+                toggled => { AxisCardModel.axis-folded = !AxisCardModel.axis-folded; }
+            }
+            if !AxisCardModel.axis-folded: StoneAxisCard {}
+        }
+        VerticalLayout {
+            spacing: 4px;
+            SectionHeader {
+                title: "Girdle & Edges";
+                collapsed: StoneModel.edges-folded;
+                toggled => { StoneModel.edges-folded = !StoneModel.edges-folded; }
+            }
+            if !StoneModel.edges-folded: VerticalLayout {
+                spacing: 4px;
+                TipSwitch {
+                    text: "Frosted Girdle";
+                    hint: "Frosted Girdle: draw the girdle band ground (matt) instead of polished.\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings();
+                    checked <=> StoneModel.frosted;
+                    toggled(on) => { StoneModel.frosted-toggled(on); }
+                }
+                ValueRow {
+                    label: RenderModel.engine == 1 ? "Edge Rounding (not shown in Ray-Traced)" : "Edge Rounding";
+                    value: StoneModel.edge-rounding <= 0 ? "Off" : Math.round(StoneModel.edge-rounding * 1000) / 1000 + "";
+                }
+                TipSlider {
+                    label: "Edge Rounding";
+                    hint: "Edge Rounding: soften the edges between facets from perfectly\nsharp toward a faint rounded glint, as on a real polished stone.\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings();
+                    minimum: 0.0;
+                    maximum: 0.03;
+                    step: 0.0003;
+                    value <=> StoneModel.edge-rounding;
+                    changed(value) => { StoneModel.rounding-moved(value); }
+                    released => { StoneModel.rounding-released(); }
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            SectionHeader {
+                title: "Clarity";
+                collapsed: StoneModel.clarity-folded;
+                toggled => { StoneModel.clarity-folded = !StoneModel.clarity-folded; }
+            }
+            if !StoneModel.clarity-folded: VerticalLayout {
+                spacing: 4px;
+                ValueRow {
+                    label: RenderModel.engine == 1 ? "Inclusion Haze (not shown in Ray-Traced)" : "Inclusion Haze";
+                    value: StoneModel.haze-sigma <= 0 ? "Off" : Math.round(StoneModel.haze-sigma * 100) / 100 + "";
+                }
+                TipSlider {
+                    label: "Inclusion Haze";
+                    hint: "Inclusion Haze: a milky veil inside the stone, from 0 (clean) to\n2 (milky), as tiny inclusions scatter the light. The slider is\nfiner at the clean end: a quarter of the way is a light silk.\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings();
+                    minimum: 0.0;
+                    maximum: 1.0;
+                    step: 0.01;
+                    value <=> StoneModel.haze-position;
+                    changed(value) => { StoneModel.haze-moved(value); }
+                    released => { StoneModel.haze-released(); }
+                }
+                // The Inclusions group (presets, Density, Silk Turn, Sheen, Silk Color and
+                // Show Silk Directions) sits under the Inclusion Haze row.
+                StoneClarityCard {}
+            }
+        }
+        // Play-of-Color (Schiller): drawn last, for a material that has the structure or a
+        // design whose structure is on.
+        if StructureCardModel.shown: VerticalLayout {
+            spacing: 4px;
+            SectionHeader {
+                title: StructureCardModel.title;
+                collapsed: StructureCardModel.folded;
+                toggled => { StructureCardModel.folded = !StructureCardModel.folded; }
+            }
+            if !StructureCardModel.folded: StoneStructureCard {}
+        }
+    }
+
+    // --- Reset This Tab -----------------------------------------------------------------
+    // The desktop footer's two-step reset of the Stone tab (`parameters_panel.slint`): the
+    // first press asks "Reset Stone?"; Confirm puts every stone effect back to off as one
+    // undo step and never touches the material, color or width; Cancel leaves it as it is.
+    if StoneModel.material-name != "": HorizontalLayout {
+        spacing: 8px;
+        height: 30px;
+        if !StoneModel.confirming-reset: TipButton {
+            text: "Reset This Tab";
+            hint: "Put every setting on this tab back to its default. Stone effects can be undone.";
+            enabled: GuideModel.allows-design-settings();
+            clicked => { StoneModel.confirming-reset = true; }
+        }
+        if StoneModel.confirming-reset: Text {
+            text: "Reset Stone?";
+            font-size: 11px;
+            color: Theme.accent-amber;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if StoneModel.confirming-reset: TipButton {
+            text: "Confirm";
+            hint: "Yes, put every setting on this tab back to its default.";
+            enabled: GuideModel.allows-design-settings();
+            clicked => {
+                StoneModel.confirming-reset = false;
+                StoneModel.reset-confirmed();
+            }
+        }
+        if StoneModel.confirming-reset: TipButton {
+            text: "Cancel";
+            hint: "Keep the settings as they are.";
+            enabled: GuideModel.allows-design-settings();
+            clicked => { StoneModel.confirming-reset = false; }
+        }
+        if !StoneModel.confirming-reset: Rectangle { horizontal-stretch: 1; }
+    }
+}

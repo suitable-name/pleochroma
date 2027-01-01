@@ -4,7 +4,8 @@
 //! `pleochroma_formats::native::design`'s module documentation for the full list) and
 //! nothing else. A Save starts from what the open design arrived with
 //! ([`DesignFileExtras`]: its `[meta]` table with unknown keys, and its attachments),
-//! then overlays what the design's library row says: the row is where the owner edits
+//! then overlays what the design's library row says, while that row still holds this design
+//! ([`read_design_row`]): the row is where the owner edits
 //! title, designer, source, shape, tags and the marks, so it wins for those. Fields
 //! the library has no column for (`id`, `notes`, `license`, `copyright`, the creation
 //! time, unknown keys) come from the session unchanged.
@@ -13,23 +14,24 @@
 //! stands. The estimate is stored as the choice only, never as a number.
 //!
 //! Everything here is plain data in, plain data out: [`assemble`] and
-//! [`merge_attachments`] touch neither the database nor the clock, so they are tested
-//! directly; [`prepare_design_extras`] is the thin database-and-clock wrapper.
+//! [`merge_attachment_blobs`] touch neither the database nor the clock, so they are tested
+//! directly; [`read_design_row`] is the database half of a Save and
+//! [`prepare_design_extras`] the thin clock wrapper.
 
-use crate::{
-    bridge::export_thread::filename_template::civil_from_unix_seconds,
-    gui::editor::state::{DesignFileExtras, fresh_design_uuid},
+use super::catalogue::DesignRow;
+use crate::gui::{
+    editor::state::{DesignFileExtras, fresh_design_uuid},
+    library::row_write,
 };
-use pleochroma_cut_core::native::{AttachmentBlob, AttachmentRole, DesignMetadata};
+use pleochroma_cut_core::{
+    native::{AttachmentBlob, DesignMetadata},
+    rough_plan::saved::naming::civil_from_unix_seconds,
+};
 use pleochroma_formats::native::design::MAX_ATTACHMENT_BYTES;
-use pleochroma_vault::{
-    db::sqlite::Database,
-    local::is_native_design_name,
-    model::{entry::FullDiagramRecord, file::AttachedFile},
-};
+pub(super) use pleochroma_vault::local::{merge_attachment_blobs, row_attachment_blobs};
+use pleochroma_vault::{db::sqlite::Database, model::entry::FullDiagramRecord};
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -46,7 +48,19 @@ pub(super) struct PreparedExtras {
     /// The `[meta]` table, with `id`, `created_at` and `modified_at` set.
     pub(super) metadata: DesignMetadata,
     /// The attachments, sorted by name.
-    pub(super) attachments: Vec<AttachmentBlob>,
+    pub(super) attachments: Arc<Vec<AttachmentBlob>>,
+    /// The design's library row holds something else, so nothing was taken from it.
+    pub(super) row_is_foreign: bool,
+}
+
+/// What the library row of a design gives a Save.
+pub(super) enum RowLook {
+    /// No row: there never was one, or it was deleted.
+    NoRow,
+    /// The row holds this design.
+    Held { id: i64, state: Box<RowState> },
+    /// The row holds something else now, or it cannot be told.
+    Foreign,
 }
 
 /// `value` trimmed, or `""` for an absent one.
@@ -124,146 +138,18 @@ pub(super) fn assemble_metadata(
     meta
 }
 
-/// `name` as a valid attachment name: path separators, `:` and control characters become
-/// `_`, a Windows device name (`NUL`, `CON.pdf`, `COM1`) gets a leading `_`, over-long names are
-/// cut on a character boundary, a trailing dot or space is dropped, an empty one becomes
-/// `attachment`.
-fn safe_name(name: &str) -> String {
-    let mut cleaned: String = name
-        .trim()
-        .chars()
-        .map(|c| {
-            if c == '/' || c == '\\' || c == ':' || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    if is_device_name(&cleaned) {
-        cleaned.insert(0, '_');
-    }
-    while cleaned.len() > 255 {
-        cleaned.pop();
-    }
-    let kept = cleaned.trim_end_matches(['.', ' ']).len();
-    cleaned.truncate(kept);
-    if cleaned.is_empty() {
-        "attachment".to_string()
-    } else {
-        cleaned
-    }
-}
-
-/// Whether `name` is a Windows device name (`NUL`, `CON.pdf`, `COM1`, ...), which names the
-/// device whatever the extension and the case; the design file refuses such an attachment name.
-fn is_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default().trim_end();
-    let upper = stem.to_ascii_uppercase();
-    match upper.as_bytes() {
-        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
-        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => matches!(*digit, b'1'..=b'9'),
-        _ => false,
-    }
-}
-
-/// What an attached file is for, from its extension.
-fn role_for_name(name: &str) -> AttachmentRole {
-    let has = |ext: &str| {
-        std::path::Path::new(name)
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-    };
-    if has("pdf") {
-        AttachmentRole::Pdf
-    } else if has("gem") {
-        AttachmentRole::Gem
-    } else if has("asc") {
-        AttachmentRole::Asc
-    } else {
-        AttachmentRole::Other
-    }
-}
-
-/// `true` for a design file (`.psdd`). Such files are never attached: the file being
-/// written replaces them, so nesting one inside it would embed an older copy.
-fn is_design_file_name(name: &str) -> bool {
-    is_native_design_name(name)
-}
-
-/// The row's files as attachments: every attached file except design files, with at
-/// most one `.asc`, plus the diagram image under its own role.
-pub(super) fn row_attachments(
-    files: &[AttachedFile],
-    image: Option<(&str, &[u8])>,
-) -> Vec<AttachmentBlob> {
-    let mut out: Vec<AttachmentBlob> = Vec::new();
-    for file in files.iter().filter(|f| !is_design_file_name(&f.name)) {
-        let name = safe_name(&file.name);
-        let role = role_for_name(&name);
-        // Names that differ only in case are one file on a Windows file system, and the design
-        // file refuses them.
-        let key = name.to_lowercase();
-        let duplicate = out.iter().any(|b| b.name.to_lowercase() == key);
-        let second_asc =
-            role == AttachmentRole::Asc && out.iter().any(|b| b.role == AttachmentRole::Asc);
-        if duplicate || second_asc {
-            continue;
-        }
-        let mut blob = AttachmentBlob::new(name, role, file.content.clone());
-        blob.source_url.clone_from(&file.url);
-        out.push(blob);
-    }
-    if let Some((name, data)) = image
-        && !data.is_empty()
-    {
-        let name = safe_name(name);
-        let key = name.to_lowercase();
-        out.retain(|b| b.name.to_lowercase() != key);
-        out.push(AttachmentBlob::new(
-            name,
-            AttachmentRole::DiagramImage,
-            data.to_vec(),
-        ));
-    }
-    out
-}
-
-/// The attachments to write: `base` (what the design arrived with) merged with the
-/// row's, the row winning a name clash. The `.asc` and diagram-image roles hold one
-/// file each, so a row's replaces the session's even under another name. Sorted by
-/// name, so the same inputs always write the same bytes.
-pub(super) fn merge_attachments(
-    base: &[AttachmentBlob],
-    row: Vec<AttachmentBlob>,
-) -> Vec<AttachmentBlob> {
-    let row_has = |role| row.iter().any(|b| b.role == role);
-    let drop_asc = row_has(AttachmentRole::Asc);
-    let drop_image = row_has(AttachmentRole::DiagramImage);
-    let mut by_name: BTreeMap<String, AttachmentBlob> = base
-        .iter()
-        .filter(|b| {
-            !(drop_asc && b.role == AttachmentRole::Asc
-                || drop_image && b.role == AttachmentRole::DiagramImage)
-        })
-        .map(|b| (b.name.to_lowercase(), b.clone()))
-        .collect();
-    for blob in row {
-        by_name.insert(blob.name.to_lowercase(), blob);
-    }
-    let mut merged: Vec<AttachmentBlob> = by_name.into_values().collect();
-    merged.sort_by(|a, b| a.name.cmp(&b.name));
-    merged
-}
-
 /// Refuses a set of attachments the file format cannot hold, before any of it is
 /// encoded: a ready-to-toast message naming the total and the limit.
 ///
 /// # Errors
 ///
 /// The message, when the summed size exceeds [`MAX_ATTACHMENT_BYTES`].
+#[cfg(test)]
 pub(super) fn check_attachment_budget(blobs: &[AttachmentBlob]) -> Result<(), String> {
-    let total: u64 = blobs.iter().map(|b| b.data.len() as u64).sum();
+    validate_attachment_total(blobs.iter().map(|blob| blob.data.len() as u64).sum())
+}
+
+fn validate_attachment_total(total: u64) -> Result<(), String> {
     if total > MAX_ATTACHMENT_BYTES {
         return Err(format!(
             "the attached files total {} MiB, more than the {} MiB a design file holds -- \
@@ -293,19 +179,41 @@ pub(super) fn assemble(
             .diagram_image_name
             .as_deref()
             .zip(record.diagram_image_data.as_deref());
-        row_attachments(&record.attached_files, image)
+        row_attachment_blobs(&record.attached_files, image)
     });
-    let attachments = merge_attachments(&base.attachments, row_blobs);
-    check_attachment_budget(&attachments)?;
+    let attachments = shared_attachments(&base.attachments, row_blobs)?;
     Ok(PreparedExtras {
         metadata: assemble_metadata(&base.metadata, row, now, new_id),
         attachments,
+        row_is_foreign: false,
     })
+}
+
+/// Selects blobs by name and role before copying any retained data.
+fn shared_attachments(
+    base: &Arc<Vec<AttachmentBlob>>,
+    row: Vec<AttachmentBlob>,
+) -> Result<Arc<Vec<AttachmentBlob>>, String> {
+    use std::borrow::Cow;
+
+    let ordered = merge_attachment_blobs(base, row);
+    let total = ordered.iter().map(|blob| blob.data.len() as u64).sum();
+    validate_attachment_total(total)?;
+    if ordered.len() == base.len()
+        && ordered
+            .iter()
+            .zip(base.iter())
+            .all(|(left, right)| left.as_ref() == right)
+    {
+        Ok(Arc::clone(base))
+    } else {
+        Ok(Arc::new(ordered.into_iter().map(Cow::into_owned).collect()))
+    }
 }
 
 /// Reads `entry_id`'s row for a Save: `Ok(None)` when no row has that id (deleted while
 /// the design was open).
-fn read_row(db: &Database, entry_id: i64) -> Result<Option<RowState>, String> {
+pub(super) fn read_row(db: &Database, entry_id: i64) -> Result<Option<RowState>, String> {
     let read =
         |what: &str, e: anyhow::Error| format!("could not read the library row ({what}): {e}");
     let Some(record) = db
@@ -335,34 +243,92 @@ fn read_row(db: &Database, entry_id: i64) -> Result<Option<RowState>, String> {
     }))
 }
 
-/// The metadata and attachments the Save of the design with library row
-/// `source_entry_id` (when it has one) writes, stamped with the current time.
+/// Reads the library row of a design, only while it holds that design: unchanged, or changed
+/// by this window's own writes. For a worker, under the library lock.
 ///
 /// # Errors
 ///
-/// A ready-to-toast message when the row cannot be read or the attachments exceed the
-/// file's size limit.
+/// A ready-to-toast message when the row cannot be read.
+pub(super) fn read_design_row(db: &Database, row: &DesignRow) -> Result<RowLook, String> {
+    read_design_row_with(db, row, read_row)
+}
+
+/// [`read_design_row`] with the reading of the row handed in, so that a test can write
+/// between the two looks.
+///
+/// # Errors
+///
+/// A ready-to-toast message when the row cannot be read.
+pub(super) fn read_design_row_with(
+    db: &Database,
+    row: &DesignRow,
+    read: impl FnOnce(&Database, i64) -> Result<Option<RowState>, String>,
+) -> Result<RowLook, String> {
+    let source = match row {
+        DesignRow::None => return Ok(RowLook::NoRow),
+        DesignRow::Unconfirmed => return Ok(RowLook::Foreign),
+        DesignRow::Bound(source) => source,
+    };
+    let revision =
+        |error: anyhow::Error| format!("could not read the library row (revision): {error:#}");
+    // A row id of another library says nothing about this one.
+    if !source.belongs_to(&row_write::bind(db).map_err(revision)?.identity()) {
+        return Ok(RowLook::Foreign);
+    }
+    let id = source.row.id;
+    let Some(before) = source.current_row(db).map_err(revision)? else {
+        let found = db
+            .get_diagram_full(id)
+            .map_err(|e| format!("could not read the library row (details): {e}"))?;
+        return Ok(if found.is_none() {
+            RowLook::NoRow
+        } else {
+            RowLook::Foreign
+        });
+    };
+    let Some(state) = read(db, id)? else {
+        return Ok(RowLook::NoRow);
+    };
+    // Another program may have written between the look and the read.
+    if source.current_row(db).map_err(revision)?.as_ref() != Some(&before) {
+        return Ok(RowLook::Foreign);
+    }
+    Ok(RowLook::Held {
+        id,
+        state: Box::new(state),
+    })
+}
+
+/// The metadata and attachments a Save writes for the row as `look` found it, stamped with
+/// the current time. It copies the attachments, so call it without the library lock.
+///
+/// # Errors
+///
+/// A ready-to-toast message when the attachments exceed the file's size limit.
 pub(super) fn prepare_design_extras(
-    db: &Arc<Mutex<Database>>,
-    source_entry_id: Option<i64>,
+    look: RowLook,
     base: &DesignFileExtras,
 ) -> Result<PreparedExtras, String> {
-    let row = match source_entry_id {
-        Some(id) => {
-            let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            read_row(&db, id)?
-        }
-        None => None,
+    let (row, foreign) = match look {
+        RowLook::Held { state, .. } => (Some(state), false),
+        RowLook::NoRow => (None, false),
+        RowLook::Foreign => (None, true),
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs().cast_signed());
-    assemble(base, row.as_ref(), &iso8601_utc(now), new_design_id)
+    let mut prepared = assemble(base, row.as_deref(), &iso8601_utc(now), new_design_id)?;
+    prepared.row_is_foreign = foreign;
+    Ok(prepared)
 }
 
 #[cfg(test)]
 impl RowState {
     /// A row state built from plain parts, for the tests.
+    pub(super) const fn record_for_test(&self) -> &FullDiagramRecord {
+        &self.record
+    }
+
     pub(super) const fn for_test(
         record: FullDiagramRecord,
         tags: Vec<String>,

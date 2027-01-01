@@ -1,4 +1,8 @@
-import { LineEdit, ListView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
+import { KitMenu, KitMenuItem, KitMenuRule } from "@pleochroma-kit/components/kit/menu.slint";
+import { InlineEdit } from "@pleochroma-kit/components/kit/inline_edit.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { PopupPlace } from "../models/popup_place.slint";
 import { DiagramItem, PreviewThumbnails } from "../types.slint";
 import { Theme } from "../theme.slint";
 import { LibraryModel } from "../models/library.slint";
@@ -9,66 +13,23 @@ import { HelpButton } from "help_button.slint";
 // The hand-drawn buttons of the list are buttons for the keyboard and a screen reader too.
 import { TouchButton } from "touch_button.slint";
 
-export component CollapsedLibraryRail inherits Rectangle {
-    width: 40px;
-    horizontal-stretch: 0;
-    background: Theme.bg-card;
-    border-radius: Theme.radius-md;
-    border-width: 1px;
-    border-color: Theme.border-subtle;
-
-    callback expand_requested();
-    expand_requested => {
-        LibraryModel.panel_collapsed = false;
-        LibraryModel.panel_collapsed_changed(false);
-    }
-
-    VerticalLayout {
-        padding-top: 10px;
-        // `start`, not the default `stretch`: a stretch layout's maximum height
-        // is the sum of its children's, so this 28px icon would otherwise cap the
-        // whole main row (and, through it, the window) at 38px -- see
-        // `app.slint`'s "Sizing notes".
-        alignment: start;
-
-        HorizontalLayout {
-            alignment: center;
-
-            Rectangle {
-                width: 28px;
-                height: 28px;
-                border-radius: Theme.radius-sm;
-                background: expand_touch.has_hover ? Theme.bg-elevated : Theme.bg-input;
-                border-width: 1px;
-                border-color: Theme.border-medium;
-
-                Image {
-                    source: @image-url("../icons/folder.svg");
-                    colorize: Theme.text-secondary;
-                    width: 13px;
-                    height: 13px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                }
-
-                expand_touch := TouchButton {
-                    label: "Show the Library List";
-                    hint: "Show the library list again.";
-                    clicked => { root.expand_requested(); }
-                }
-            }
-        }
-    }
-}
+export { CollapsedLibraryRail } from "diagram_list/collapsed_rail.slint";
 
 export component DiagramListView inherits Rectangle {
-    property <int> keyboard_focus_index: -1;
-    // Tracks the whole list, not only its length, so a same-length result also drops the
-    // keyboard focus. `apply_diagram_list_to_ui` replaces `LibraryModel.diagram_list` with a
-    // new model whenever the rows change, so this fires on each real update. An identical
-    // refresh keeps the model and the focus.
-    property <[DiagramItem]> tracked_diagram_list: LibraryModel.diagram_list;
-    changed tracked_diagram_list => { root.keyboard_focus_index = -1; }
+    // Where the card menu opens: its right edge and the anchor's top in window coordinates,
+    // and the anchor's height (0 for the pointer).
+    property <length> menu_right;
+    property <length> menu_top;
+    property <length> menu_gap;
+    property <bool> menu_open: row_menu.is-open;
+
+    function open_menu(entry: DiagramItem, right: length, top: length, height: length) {
+        LibraryModel.menu_entry = entry;
+        root.menu_right = right;
+        root.menu_top = top;
+        root.menu_gap = height;
+        row_menu.show();
+    }
 
     callback collapse_requested();
     collapse_requested => {
@@ -84,6 +45,103 @@ export component DiagramListView inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border-subtle;
 
+    // The one menu of a design, for the three-dots button and the right button. It belongs to
+    // the list, not to a card: a card can scroll away or be built again.
+    row_menu := PopupWindow {
+        x: root.menu_right - root.absolute-position.x - self.width;
+        y: root.menu_top - root.absolute-position.y + PopupPlace.offset_y(root.menu_top, root.menu_gap, self.height, 4px);
+        width: 230px;
+        height: PopupPlace.fit_height(root.menu_top, root.menu_gap, entries.wanted_height, 4px);
+        close-policy: close-on-click-outside;
+
+        entries := KitMenu {
+            title: "Design Actions";
+            close => { row_menu.close(); }
+
+            previews_entry := KitMenuItem {
+                text: "Generate Previews";
+                hint: "Draw this design's front and top pictures for the list.";
+                enabled: !RemoteWorkerModel.library_is_remote;
+                reason: "Switch to the local library to generate previews.";
+                activated => {
+                    row_menu.close();
+                    LibraryModel.generate_previews_for_entry(LibraryModel.menu_entry.id);
+                }
+            }
+            tilt_entry := KitMenuItem {
+                text: "Compute Tilt Curves";
+                hint: "Work out how bright or dark this design looks as it is tilted, ahead of time. See the glossary.";
+                enabled: !RemoteWorkerModel.library_is_remote;
+                reason: "Switch to the local library to compute tilt curves.";
+                activated => {
+                    row_menu.close();
+                    LibraryModel.compute_tilt_curves_for_entry(LibraryModel.menu_entry.id);
+                }
+            }
+            KitMenuItem {
+                text: LibraryModel.menu_entry.ignored ? "Un-Ignore" : "Ignore";
+                hint: LibraryModel.menu_entry.ignored
+                    ? "Show this design in the list again."
+                    : "Hide this design from the list. You can still show it with Show ignored designs in the filters.";
+                enabled: LibraryModel.edit_reason == "";
+                reason: LibraryModel.edit_reason;
+                activated => {
+                    row_menu.close();
+                    LibraryModel.toggle_ignored(LibraryModel.menu_entry.id);
+                }
+            }
+            KitMenuItem {
+                text: LibraryModel.menu_entry.planner_excluded ? "Include in Planner" : "Exclude from Planner";
+                hint: LibraryModel.menu_entry.planner_excluded
+                    ? "Let the Rough Planner use this design again."
+                    : "Keep this design out of the Rough Planner's candidates. It stays in the list.";
+                enabled: LibraryModel.edit_reason == "";
+                reason: LibraryModel.edit_reason;
+                activated => {
+                    row_menu.close();
+                    LibraryModel.toggle_planner_excluded(LibraryModel.menu_entry.id);
+                }
+            }
+            KitMenuItem {
+                text: "Build This Design";
+                hint: "Turn this design into a step-by-step lesson that rebuilds it from an empty design.";
+                enabled: !BuildDesignModel.busy;
+                reason: "Another lesson is being built.";
+                activated => {
+                    row_menu.close();
+                    BuildDesignModel.start(LibraryModel.menu_entry.id);
+                }
+            }
+            KitMenuItem {
+                text: "Add Tag...";
+                label: "Add Tag";
+                hint: "Type a tag to put on this design, for example the stone you cut it in.";
+                enabled: LibraryModel.edit_reason == "";
+                reason: LibraryModel.edit_reason;
+                // Closing gives the keyboard back; the prompt appears next and takes it.
+                activated => {
+                    row_menu.close();
+                    LibraryModel.finish_tag();
+                    LibraryModel.tag_entry_id = LibraryModel.menu_entry.id;
+                }
+            }
+            KitMenuRule { }
+            // Asks first (Rust shows the confirm dialog).
+            KitMenuItem {
+                text: "Delete...";
+                label: "Delete";
+                danger: true;
+                hint: "Remove this design and its files from your library. You are asked to confirm first.";
+                enabled: LibraryModel.delete_reason == "";
+                reason: LibraryModel.delete_reason;
+                activated => {
+                    row_menu.close();
+                    LibraryModel.delete_entry(LibraryModel.menu_entry.id, LibraryModel.menu_entry.title);
+                }
+            }
+        }
+    }
+
     VerticalLayout {
         padding: 10px;
         spacing: 8px;
@@ -95,23 +153,25 @@ export component DiagramListView inherits Rectangle {
             alignment: space-between;
 
             Text {
-                // Shown page vs. the real match count, not the whole-catalogue total
+                // Shown page vs. the real match count, not the whole-library total
                 // -- see `LibraryModel.matched_count`'s doc comment, and
                 // `filter_panel.slint`'s `match_summary` for the fuller wording of
                 // the same explanation.
-                text: "Catalog (" + LibraryModel.diagram_list.length + " of " + LibraryModel.matched_count + ")";
+                text: "Library (" + LibraryModel.diagram_list.length + " of " + LibraryModel.matched_count + ")";
                 font-size: 12px;
                 font-weight: 700;
                 color: Theme.text-primary;
+                vertical-alignment: center;
             }
 
             HorizontalLayout {
                 spacing: 6px;
 
                 if LibraryModel.diagram_list.length == 0: Text {
-                    text: "No matches";
+                    text: LibraryModel.searching ? "Searching..." : "No matches";
                     font-size: 11px;
                     color: Theme.accent-amber;
+                    vertical-alignment: center;
                 }
 
                 // The manual page on the library list and its search row.
@@ -137,23 +197,22 @@ export component DiagramListView inherits Rectangle {
                     }
                     collapse_touch := TouchButton {
                         label: "Hide the Library List";
-                        hint: "Shrink the library list to a thin strip to give the viewport more room. Click the strip to bring it back.";
+                        hint: "Shrink the library list to a thin strip to give the picture more room. Click the strip to bring it back.";
                         clicked => { root.collapse_requested(); }
                     }
                 }
             }
         }
 
-        // While `recent_import_filter` limits the list to a multi-file import, say so and offer a
-        // way back to the full catalogue. The filter is local-only: a remote search never sets it,
-        // and switching the library source clears it (`reset_search_and_filter_ui_inputs`). The
-        // row is still greyed out and its Clear disabled while
-        // `RemoteWorkerModel.library_is_remote`.
+        // While `recent_import_filter` holds ids, the list is limited to them: after an import, or
+        // by "Show in Library" of the Rough Planner, which also sets `id_filter_label`. A remote
+        // library never has this filter.
         //
         // The label can wrap, and Slint has no height-for-width layout, so the banner height is
         // estimated from the character count and the width left beside the "Clear" link.
         if LibraryModel.recent_import_filter.length > 0: filter_banner := Rectangle {
-            property <string> banner_text: LibraryModel.id_filter_label != "" ? LibraryModel.id_filter_label : "Showing " + LibraryModel.recent_import_filter.length + " just-imported design(s).";
+            property <int> n: LibraryModel.recent_import_filter.length;
+            property <string> banner_text: LibraryModel.id_filter_label != "" ? LibraryModel.id_filter_label : "Showing " + self.n + (self.n == 1 ? " design" : " designs") + " you just imported.";
             property <length> text_width: max(80px, root.width - 20px - 16px - (clear_txt.preferred-width + 12px));
             property <float> line_count: max(1.0, Math.ceil(self.banner_text.character-count * 5.6px / self.text_width));
             background: Theme.surface-info;
@@ -186,7 +245,7 @@ export component DiagramListView inherits Rectangle {
                     clear_touch := TouchButton {
                         enabled: !RemoteWorkerModel.library_is_remote;
                         label: "Clear the Filter";
-                        hint: "Stop showing only the designs you just imported and show the whole library again.";
+                        hint: "Show the whole library again. Your search and filters stay as they are.";
                         clicked => {
                             LibraryModel.recent_import_filter = [];
                             LibraryModel.id_filter_label = "";
@@ -217,7 +276,8 @@ export component DiagramListView inherits Rectangle {
                 }
 
                 Text {
-                    text: "No diagrams found";
+                    text: LibraryModel.searching ? "Searching..."
+                        : LibraryModel.total_count == 0 ? "The library is empty" : "No designs found";
                     accessible-role: AccessibleRole.text;
                     font-size: 13px;
                     font-weight: 600;
@@ -225,8 +285,11 @@ export component DiagramListView inherits Rectangle {
                     horizontal-alignment: center;
                 }
 
-                Text {
-                    text: "Try adjusting your search terms or filters";
+                if !LibraryModel.searching: Text {
+                    text: LibraryModel.total_count == 0
+                        ? "Import designs with the Import button above the list."
+                        : "Try adjusting your search terms or filters";
+                    accessible-role: AccessibleRole.text;
                     font-size: 11px;
                     color: Theme.text-muted;
                     horizontal-alignment: center;
@@ -235,21 +298,34 @@ export component DiagramListView inherits Rectangle {
         }
 
         // Diagram Cards List
-        if LibraryModel.diagram_list.length > 0: FocusScope {
+        if LibraryModel.diagram_list.length > 0: list_keys := FocusScope {
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Library Designs";
+            accessible-description: "Up and Down move between designs, Home and End go to the first and the last. Enter selects the design you are on.";
+            // Moves the cursor and scrolls its row into view; the virtualized list may not have
+            // built that row yet, so its own `ListView` API does the placement.
+            function step_cursor(step: int) {
+                let row = LibraryModel.move_cursor(step);
+                if row >= 0 {
+                    rows_view.ensure-row-visible(row, ScrollBehavior.instant);
+                }
+            }
             key-pressed(event) => {
                 if event.text == Key.DownArrow {
-                    root.keyboard_focus_index = root.keyboard_focus_index < 0
-                        ? 0
-                        : Math.min(root.keyboard_focus_index + 1, LibraryModel.diagram_list.length - 1);
+                    self.step_cursor(1);
                     return accept;
                 } else if event.text == Key.UpArrow {
-                    root.keyboard_focus_index = root.keyboard_focus_index <= 0
-                        ? 0
-                        : root.keyboard_focus_index - 1;
+                    self.step_cursor(-1);
+                    return accept;
+                } else if event.text == Key.Home {
+                    self.step_cursor(-1000000);
+                    return accept;
+                } else if event.text == Key.End {
+                    self.step_cursor(1000000);
                     return accept;
                 } else if event.text == Key.Return || event.text == Key.Space {
-                    if root.keyboard_focus_index >= 0 && root.keyboard_focus_index < LibraryModel.diagram_list.length {
-                        LibraryModel.select_diagram(LibraryModel.diagram_list[root.keyboard_focus_index].id);
+                    if LibraryModel.cursor_id >= 0 {
+                        LibraryModel.select_diagram(LibraryModel.cursor_id);
                     }
                     return accept;
                 }
@@ -258,19 +334,12 @@ export component DiagramListView inherits Rectangle {
 
             // Virtualised: only the rows in or near view are instantiated, so a result
             // list of up to a thousand designs costs a screenful of cards, not a
-            // thousand (each with its own thumbnail lookup, context menu and tag chips).
+            // thousand (each with its own thumbnail lookup and tag chips).
             // Rows are laid out at their own preferred heights, which differ with the
             // tag row.
-            ListView {
+            rows_view := ListView {
                 for item[idx] in LibraryModel.diagram_list: list_row := Rectangle {
-                    // The card plus the 6px gap that separates it from the next row
-                    // (a ListView has no `spacing`). The row is sized by its content
-                    // (`card_body`).
                     height: card_body.preferred-height + 6px;
-                    // The open "more actions" menu reaches below the card; later rows are
-                    // drawn after this one and would cover its lower items, so the row
-                    // with the open menu is lifted above its siblings.
-                    z: card.kebab_open ? 1 : 0;
 
                     card := Rectangle {
                         y: 0px;
@@ -279,8 +348,8 @@ export component DiagramListView inherits Rectangle {
                         // on -- see `RangeFilter::include_ignored`) render visually
                         // distinct from a normal row: a dimmed background/opacity plus a
                         // dashed-looking amber border, so they never look like an ordinary
-                        // catalogue entry that just happens to be selected or hovered.
-                        background: LibraryModel.selected_entry_id == item.id ? Theme.surface-selected : (item_touch.has-hover ? Theme.bg-card-hover : Theme.bg-input);
+                        // library entry that just happens to be selected or hovered.
+                        background: item.id >= 0 && LibraryModel.requested_entry_id == item.id ? Theme.surface-selected : (item_touch.has-hover ? Theme.bg-card-hover : Theme.bg-input);
                         opacity: item.ignored ? 0.55 : 1.0;
                         border-radius: Theme.radius-sm;
                         // One row of the library list for a screen reader: the design, who
@@ -297,234 +366,75 @@ export component DiagramListView inherits Rectangle {
                             + (item.is_local ? ", your own design" : "");
                         accessible-description: "Select this design to see it in the detail view.";
                         accessible-item-selectable: true;
-                        accessible-item-selected: LibraryModel.selected_entry_id == item.id;
+                        accessible-item-selected: item.id >= 0 && LibraryModel.requested_entry_id == item.id;
                         accessible-item-index: idx;
                         accessible-item-count: LibraryModel.diagram_list.length;
                         accessible-action-default => { LibraryModel.select_diagram(item.id); }
-                        // Keyboard focus ring: takes priority over the plain-hover border
-                        // so Up/Down is visibly trackable even with the mouse sitting
-                        // still elsewhere; selection (blue background above) and ignored
-                        // (amber, above) still read through since only the border color
-                        // changes here.
-                        border-width: (item.ignored || idx == root.keyboard_focus_index) ? 1.5px : 1px;
-                        border-color: idx == root.keyboard_focus_index
-                            ? Theme.primary
-                            : (item.ignored ? Theme.accent-amber : (LibraryModel.selected_entry_id == item.id ? Theme.accent-cyan : (item_touch.has-hover ? Theme.border-medium : transparent)));
+                        // The keyboard's cursor, while the list has the keyboard, comes before
+                        // the other borders.
+                        property <bool> cursor_here: list_keys.has-focus && item.id >= 0 && LibraryModel.cursor_id == item.id;
+                        border-width: self.cursor_here ? 2px : (item.ignored ? 1.5px : 1px);
+                        border-color: self.cursor_here
+                            ? Theme.accent-cyan-hover
+                            : (item.ignored ? Theme.accent-amber : (item.id >= 0 && LibraryModel.requested_entry_id == item.id ? Theme.accent-cyan : (item_touch.has-hover ? Theme.border-medium : transparent)));
 
                         // Front and top previews for this row, from the cache-backed
                         // `LibraryModel.get_preview_thumbnails`. Each box has a fixed size, so a
                         // missing preview never changes the card's layout.
                         property <PreviewThumbnails> preview: LibraryModel.get_preview_thumbnails(item.id, LibraryModel.preview_cache_version);
 
-                        // The "Add Tag..." context-menu entry opens this inline text
-                        // field rather than a modal dialog -- same idiom as
-                        // `detail_header.slint`'s inline rename (`renaming`/`rename_draft`).
-                        property <bool> adding_tag: false;
-                        property <string> tag_draft: "";
+                        // The "Add Tag..." menu entry opens this inline text field; the
+                        // prompt and its text live in `LibraryModel`.
+                        property <bool> adding_tag: item.id >= 0 && LibraryModel.tag_entry_id == item.id;
+                        property <bool> menu_here: root.menu_open && item.id >= 0 && LibraryModel.menu_entry.id == item.id;
 
                         item_touch := TouchArea {
+                            // A press anywhere on a row gives the list's key scope the focus, so
+                            // Up and Down move the cursor after a click on the list.
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down {
+                                    LibraryModel.cursor_id = item.id;
+                                    list_keys.focus();
+                                } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+                                    // The menu's left edge is then at the pointer.
+                                    root.open_menu(item, self.absolute-position.x + self.mouse-x + 230px, self.absolute-position.y + self.mouse-y, 0px);
+                                }
+                            }
                             clicked => {
                                 LibraryModel.select_diagram(item.id);
                             }
-                        }
 
-                        // Right-click menu of the design: the built-in `ContextMenuArea`, `Menu`
-                        // and `MenuItem`, which position and dismiss themselves. Covers the
-                        // whole card.
-                        ContextMenuArea {
-                            Menu {
-                                MenuItem {
-                                    title: "Generate Previews";
-                                    activated => {
-                                        LibraryModel.generate_previews_for_entry(item.id);
-                                    }
+                            // The three-dots button opens the same menu as the right button. Also
+                            // on the selected row and the cursor's: a button that shows only under
+                            // the mouse has no keyboard or screen-reader path. It is a child of the
+                            // row's press area, so the row stays hovered while the pointer is on the
+                            // button; beside it, the button would go as the pointer reached it.
+                            if item_touch.has-hover || card.menu_here || (item.id >= 0 && LibraryModel.requested_entry_id == item.id)
+                                || (item.id >= 0 && LibraryModel.cursor_id == item.id): Rectangle {
+                                // Clear of the list's scroll bar, which lies over the right 14 px
+                                // of every card while the list scrolls.
+                                x: card.width - self.width - 16px;
+                                y: 2px;
+                                width: 20px;
+                                height: 20px;
+                                border-radius: 3px;
+                                background: kebab_touch.has_hover || card.menu_here ? Theme.bg-card-hover : transparent;
+                                Image {
+                                    source: @image-url("../icons/more.svg");
+                                    colorize: Theme.text-muted;
+                                    width: 14px;
+                                    height: 14px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    image-fit: contain;
                                 }
-                                MenuItem {
-                                    title: "Compute Tilt Curves";
-                                    activated => {
-                                        LibraryModel.compute_tilt_curves_for_entry(item.id);
-                                    }
-                                }
-                                MenuItem {
-                                    title: item.ignored ? "Un-Ignore" : "Ignore";
-                                    activated => {
-                                        LibraryModel.toggle_ignored(item.id);
-                                    }
-                                }
-                                MenuItem {
-                                    title: item.planner_excluded ? "Include in Planner" : "Exclude from Planner";
-                                    activated => {
-                                        LibraryModel.toggle_planner_excluded(item.id);
-                                    }
-                                }
-                                MenuItem {
-                                    title: "Build This Design";
-                                    enabled: !BuildDesignModel.busy;
-                                    activated => {
-                                        BuildDesignModel.start(item.id);
-                                    }
-                                }
-                                MenuItem {
-                                    title: "Add Tag...";
-                                    activated => {
-                                        card.tag_draft = "";
-                                        card.adding_tag = true;
-                                    }
-                                }
-                                // Asks first (Rust shows the confirm dialog). Only the
-                                // local library can be changed.
-                                MenuItem {
-                                    title: "Delete...";
-                                    enabled: !RemoteWorkerModel.library_is_remote;
-                                    activated => {
-                                        LibraryModel.delete_entry(item.id, item.title);
-                                    }
-                                }
-                            }
-                        }
-
-                        // The three-dots icon is a real button that opens the same actions in a
-                        // floating menu, because `ContextMenuArea` cannot be opened by a left
-                        // click.
-                        property <bool> kebab_open: false;
-                        // Also on the selected row and the keyboard-focused one: a button that
-                        // shows only under the mouse has no keyboard or screen-reader path.
-                        if item_touch.has-hover || card.kebab_open || LibraryModel.selected_entry_id == item.id
-                            || idx == root.keyboard_focus_index: Rectangle {
-                            x: card.width - self.width - 4px;
-                            y: 2px;
-                            width: 20px;
-                            height: 20px;
-                            border-radius: 3px;
-                            background: kebab_touch.has_hover || card.kebab_open ? Theme.bg-card-hover : transparent;
-                            Image {
-                                source: @image-url("../icons/more.svg");
-                                colorize: Theme.text-muted;
-                                width: 14px;
-                                height: 14px;
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                                image-fit: contain;
-                            }
-                            kebab_touch := TouchButton {
-                                label: "More Actions for " + item.title;
-                                hint: "More actions for this design: previews, tilt curves, ignore, planner, build it as a lesson, tags, delete. Also on right-click and in the Library menu under Selected Design.";
-                                expandable: true;
-                                expanded: card.kebab_open;
-                                ring_radius: 3px;
-                                clicked => { card.kebab_open = !card.kebab_open; }
-                            }
-                        }
-                        if card.kebab_open: Rectangle {
-                            // Backdrop -- dismisses the menu on an outside click.
-                            x: -2000px;
-                            y: -2000px;
-                            width: 4000px;
-                            height: 4000px;
-                            z: 90;
-                            TouchArea { clicked => { card.kebab_open = false; } }
-                        }
-                        if card.kebab_open: Rectangle {
-                            x: card.width - self.width - 4px;
-                            y: 24px;
-                            z: 91;
-                            width: 150px;
-                            height: kebab_menu_col.preferred-height;
-                            background: Theme.surface-dialog;
-                            border-radius: Theme.radius-sm;
-                            border-width: 1px;
-                            border-color: Theme.border-dialog;
-                            drop-shadow-blur: 10px;
-                            drop-shadow-color: Theme.modal-shadow;
-                            clip: true;
-                            kebab_menu_col := VerticalLayout {
-                                Rectangle {
-                                    height: 24px;
-                                    background: kebab_item1.has_hover ? Theme.bg-card-hover : transparent;
-                                    Text { text: "Generate Previews"; font-size: 9px; color: Theme.text-primary; x: 8px; vertical-alignment: center; }
-                                    kebab_item1 := TouchButton {
-                                        label: "Generate Previews";
-                                        hint: "Draw this design's front and top pictures for the list.";
-                                        clicked => { card.kebab_open = false; LibraryModel.generate_previews_for_entry(item.id); }
-                                    }
-                                }
-                                Rectangle {
-                                    height: 24px;
-                                    background: kebab_item2.has_hover ? Theme.bg-card-hover : transparent;
-                                    Text { text: "Compute Tilt Curves"; font-size: 9px; color: Theme.text-primary; x: 8px; vertical-alignment: center; }
-                                    kebab_item2 := TouchButton {
-                                        label: "Compute Tilt Curves";
-                                        hint: "Work out how bright or dark this design looks as it is tilted, ahead of time. See the glossary.";
-                                        clicked => { card.kebab_open = false; LibraryModel.compute_tilt_curves_for_entry(item.id); }
-                                    }
-                                }
-                                Rectangle {
-                                    height: 24px;
-                                    background: kebab_item3.has_hover ? Theme.bg-card-hover : transparent;
-                                    Text { text: item.ignored ? "Un-Ignore" : "Ignore"; font-size: 9px; color: Theme.text-primary; x: 8px; vertical-alignment: center; }
-                                    kebab_item3 := TouchButton {
-                                        label: item.ignored ? "Un-Ignore" : "Ignore";
-                                        hint: item.ignored
-                                            ? "Show this design in the list again."
-                                            : "Hide this design from the list. You can still show it with Show ignored designs in the filters.";
-                                        clicked => { card.kebab_open = false; LibraryModel.toggle_ignored(item.id); }
-                                    }
-                                }
-                                Rectangle {
-                                    height: 24px;
-                                    background: kebab_item_planner.has_hover ? Theme.bg-card-hover : transparent;
-                                    Text { text: item.planner_excluded ? "Include in Planner" : "Exclude from Planner"; font-size: 9px; color: Theme.text-primary; x: 8px; vertical-alignment: center; }
-                                    kebab_item_planner := TouchButton {
-                                        label: item.planner_excluded ? "Include in Planner" : "Exclude from Planner";
-                                        hint: item.planner_excluded
-                                            ? "Let the Rough Planner use this design again."
-                                            : "Keep this design out of the Rough Planner's candidates. It stays in the list.";
-                                        clicked => { card.kebab_open = false; LibraryModel.toggle_planner_excluded(item.id); }
-                                    }
-                                }
-                                Rectangle {
-                                    height: 24px;
-                                    background: kebab_item_build.has_hover ? Theme.bg-card-hover : transparent;
-                                    Text { text: "Build This Design"; font-size: 9px; color: BuildDesignModel.busy ? Theme.text-muted : Theme.text-primary; x: 8px; vertical-alignment: center; }
-                                    kebab_item_build := TouchButton {
-                                        enabled: !BuildDesignModel.busy;
-                                        label: "Build This Design";
-                                        hint: "Turn this design into a step-by-step lesson that rebuilds it from an empty design.";
-                                        clicked => { card.kebab_open = false; BuildDesignModel.start(item.id); }
-                                    }
-                                }
-                                Rectangle {
-                                    height: 24px;
-                                    background: kebab_item4.has_hover ? Theme.bg-card-hover : transparent;
-                                    Text { text: "Add Tag..."; font-size: 9px; color: Theme.text-primary; x: 8px; vertical-alignment: center; }
-                                    kebab_item4 := TouchButton {
-                                        label: "Add Tag";
-                                        hint: "Type a tag to put on this design, for example the stone you cut it in.";
-                                        clicked => {
-                                            card.kebab_open = false;
-                                            card.tag_draft = "";
-                                            card.adding_tag = true;
-                                        }
-                                    }
-                                }
-                                Rectangle {
-                                    height: 24px;
-                                    background: kebab_item_delete.has_hover ? Theme.bg-card-hover : transparent;
-                                    Text {
-                                        text: "Delete...";
-                                        font-size: 9px;
-                                        color: RemoteWorkerModel.library_is_remote ? Theme.text-muted : Theme.accent-ruby;
-                                        x: 8px;
-                                        vertical-alignment: center;
-                                    }
-                                    kebab_item_delete := TouchButton {
-                                        enabled: !RemoteWorkerModel.library_is_remote;
-                                        label: "Delete";
-                                        hint: RemoteWorkerModel.library_is_remote
-                                            ? "Switch to the local library to delete a design."
-                                            : "Remove this design and its files from your library. You are asked to confirm first.";
-                                        clicked => { card.kebab_open = false; LibraryModel.delete_entry(item.id, item.title); }
-                                    }
+                                kebab_touch := TouchButton {
+                                    label: "More Actions for " + item.title;
+                                    hint: "More actions for this design: previews, tilt curves, ignore, planner, build it as a lesson, tags, delete. Also on right-click and in the Library menu under Selected Design.";
+                                    expandable: true;
+                                    expanded: card.menu_here;
+                                    ring_radius: 3px;
+                                    clicked => { root.open_menu(item, self.absolute-position.x + self.width, self.absolute-position.y, self.height); }
                                 }
                             }
                         }
@@ -693,7 +603,7 @@ export component DiagramListView inherits Rectangle {
                             // as `item_touch` covering the whole card two levels up), not
                             // just its "x" glyph, so the hit target is comfortably larger
                             // than the 9px text. Hidden entirely for a row with no tags
-                            // and the inline entry not open, so an untagged catalogue shows no
+                            // and the inline entry not open, so an untagged library shows no
                             // empty row.
                             if item.tags.length > 0 || card.adding_tag: HorizontalLayout {
                                 spacing: 4px;
@@ -702,11 +612,23 @@ export component DiagramListView inherits Rectangle {
                                     background: Theme.badge-purple-bg;
                                     border-radius: 3px;
                                     height: 16px;
+                                    border-width: remove_tag_press.held ? 2px : 0px;
+                                    border-color: Theme.accent-cyan-hover;
+                                    accessible-role: button;
+                                    accessible-label: "Remove Tag " + tag_name;
+                                    accessible-description: remove_tag_press.said;
+                                    accessible-enabled: remove_tag_press.enabled;
+                                    accessible-action-default => {
+                                        if remove_tag_press.enabled {
+                                            LibraryModel.remove_tag_from_entry(item.id, tag_name);
+                                        }
+                                    }
                                     HorizontalLayout {
                                         padding-left: 5px;
                                         padding-right: 3px;
                                         spacing: 3px;
                                         Text {
+                                            accessible-role: none;
                                             text: tag_name;
                                             font-size: 9px;
                                             font-weight: 600;
@@ -714,6 +636,7 @@ export component DiagramListView inherits Rectangle {
                                             vertical-alignment: center;
                                         }
                                         Text {
+                                            accessible-role: none;
                                             text: "x";
                                             font-size: 9px;
                                             font-weight: 700;
@@ -721,26 +644,36 @@ export component DiagramListView inherits Rectangle {
                                             vertical-alignment: center;
                                         }
                                     }
-                                    touch-button-l701 := TouchButton {
-                                        label: "Remove Tag " + tag_name;
+                                    remove_tag_press := KitPress {
+                                        enabled: LibraryModel.edit_reason == "";
                                         hint: "Remove the tag " + tag_name + " from this design.";
-                                        clicked => {
-                                            LibraryModel.remove_tag_from_entry(item.id, tag_name);
-                                        }
+                                        reason: LibraryModel.edit_reason;
+                                        pressed => { LibraryModel.remove_tag_from_entry(item.id, tag_name); }
                                     }
                                 }
-                                if card.adding_tag: LineEdit {
-                                    width: 90px;
-                                    height: 16px;
-                                    font-size: 9px;
-                                    accessible-label: "New Tag";
-                                    accessible-description: "Type a tag and press Enter.";
-                                    text <=> card.tag_draft;
-                                    accepted => {
-                                        if card.tag_draft != "" {
-                                            LibraryModel.add_tag_to_entry(item.id, card.tag_draft);
+                                if card.adding_tag: InlineEdit {
+                                    width: 120px;
+                                    height: 26px;
+                                    initial: "";
+                                    draft: LibraryModel.tag_text;
+                                    label: "New Tag";
+                                    hint: "Type a tag and press Enter. Escape adds none.";
+                                    edited(text) => { LibraryModel.tag_text = text; }
+                                    committed(text) => {
+                                        let held = self.has_focus;
+                                        LibraryModel.tag_text = text;
+                                        LibraryModel.finish_tag();
+                                        if held {
+                                            list_keys.focus();
                                         }
-                                        card.adding_tag = false;
+                                    }
+                                    cancelled => {
+                                        let held = self.has_focus;
+                                        LibraryModel.tag_entry_id = -1;
+                                        LibraryModel.tag_text = "";
+                                        if held {
+                                            list_keys.focus();
+                                        }
                                     }
                                 }
                             }
@@ -794,6 +727,15 @@ export component DiagramListView inherits Rectangle {
                     }
                 }
             } // ListView
+
+            // The list's own ring while it has the keyboard and no card has the cursor. It
+            // takes no click.
+            Rectangle {
+                background: transparent;
+                border-radius: Theme.radius-sm;
+                border-width: list_keys.has-focus && LibraryModel.cursor_id < 0 ? 2px : 0px;
+                border-color: Theme.accent-cyan-hover;
+            }
         } // FocusScope
     }
 }

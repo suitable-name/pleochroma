@@ -12,11 +12,15 @@ use crate::{
     geometry::GpuFacetPlane,
     renderer::{
         buffers::{
-            DispersionParams, GpuAbsorptionBand, GpuCameraParams, GpuGemMaterial, GpuHitRecord,
-            GpuRay, GpuTransportParams, GpuWavefrontParams, MAX_ABSORPTION_BANDS,
+            DispersionParams, GpuAbsorptionBand, GpuCameraParams, GpuGemMaterial, GpuRay,
+            GpuTransportParams, GpuWavefrontParams, MAX_ABSORPTION_BANDS,
         },
         env_map_gpu::{GpuDistDims, GpuHdrEnvDims},
-        gpu::{compute, frame::GpuReduceParams},
+        gpu::{
+            compute,
+            frame::GpuReduceParams,
+            self_check_error::{InCheck, SelfCheck},
+        },
     },
 };
 
@@ -95,7 +99,7 @@ pub fn sample_material() -> GpuGemMaterial {
 
     m.crystal_system = crate::renderer::buffers::crystal_system::TRIGONAL;
     m.optical_character = crate::renderer::buffers::optical_character::UNIAXIAL_NEGATIVE;
-    m.is_pleochroic = 1;
+    m.reserved_120 = 1;
     m.o_ray_band_count = 2;
     m.e_ray_band_count = 3;
 
@@ -199,16 +203,19 @@ impl ZeroedMaterial for GpuGemMaterial {
 
 /// Runs the struct-echo self-test against a live GPU.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails, or when the context recorded a GPU failure (a
+/// rejected dispatch, such as a shader that fails validation or a binding-size error, leaves the
+/// output zeroed: `GpuContext::acquire` replaces wgpu's panic with a sticky flag, and the
+/// readback reads it).
+///
 /// # Panics
 ///
-/// Panics on any `wgpu` API misuse (shader compile failure, bind group mismatch) --
-/// these would be bugs in this crate's shader/Rust struct correspondence at the
-/// WGSL-syntax level, not a condition this function needs to recover from gracefully
-/// (unlike "no GPU available", which is
-/// [`crate::renderer::gpu::GpuContext::acquire`]'s job to report cleanly before this
-/// function is ever called).
-#[must_use]
-pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
+/// On a bug in this crate's shader/Rust struct correspondence at the WGSL-syntax level, which
+/// this function does not recover from.
+pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<LayoutCheckResult> {
     let material = sample_material();
     let input_bytes = bytemuck::bytes_of(&material).to_vec();
 
@@ -234,18 +241,19 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
         &[(0, &input_buf), (1, &output_buf)],
     );
 
-    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1));
+    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1))
+        .in_check("layout_check::run")?;
 
-    let output: Vec<GpuGemMaterial> = compute::readback(&ctx.device, &ctx.queue, &output_buf, 1);
+    let output: Vec<GpuGemMaterial> = ctx.checked_readback(&output_buf, 1, "layout_check::run")?;
     let output_bytes = bytemuck::bytes_of(&output[0]).to_vec();
 
     let mismatches = diff_bytes(&input_bytes, &output_bytes);
 
-    LayoutCheckResult {
+    Ok(LayoutCheckResult {
         input_bytes,
         output_bytes,
         mismatches,
-    }
+    })
 }
 
 /// Shared byte-diff step for every echo test in this module: the first 32 mismatching byte
@@ -266,9 +274,8 @@ fn diff_bytes(input_bytes: &[u8], output_bytes: &[u8]) -> Vec<ByteMismatch> {
         .collect()
 }
 
-/// Generic single-struct echo test, shared by the four Phase-1 struct-layout self-tests
-/// below ([`run_facet_plane`], [`run_camera_params`], [`run_ray`],
-/// [`run_hit_record`]). Uploads `sample` to a `read`-only storage binding, dispatches
+/// Generic single-struct echo test, shared by the three Phase-1 struct-layout self-tests
+/// below ([`run_facet_plane`], [`run_camera_params`], [`run_ray`]). Uploads `sample` to a `read`-only storage binding, dispatches
 /// `entry_point` from `PHASE1_SHADER_SRC` (which copies every named field into a
 /// separate `read_write` storage binding), and diffs the raw bytes -- exactly
 /// [`run`]'s mechanism, generalized over `T` since all four Phase-1 structs share the
@@ -285,7 +292,7 @@ fn run_echo<T: bytemuck::Pod + bytemuck::Zeroable>(
     in_binding: u32,
     out_binding: u32,
     sample: T,
-) -> LayoutCheckResult {
+) -> SelfCheck<LayoutCheckResult> {
     let input_bytes = bytemuck::bytes_of(&sample).to_vec();
 
     let pipeline =
@@ -316,23 +323,27 @@ fn run_echo<T: bytemuck::Pod + bytemuck::Zeroable>(
         &[(in_binding, &input_buf), (out_binding, &output_buf)],
     );
 
-    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1));
+    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1))
+        .in_check("layout_check::run_echo")?;
 
-    let output: Vec<T> = compute::readback(&ctx.device, &ctx.queue, &output_buf, 1);
+    let output: Vec<T> = ctx.checked_readback(&output_buf, 1, "layout_check::run_echo")?;
     let output_bytes = bytemuck::bytes_of(&output[0]).to_vec();
     let mismatches = diff_bytes(&input_bytes, &output_bytes);
 
-    LayoutCheckResult {
+    Ok(LayoutCheckResult {
         input_bytes,
         output_bytes,
         mismatches,
-    }
+    })
 }
 
 /// Runs the Phase-1 [`GpuFacetPlane`] struct-echo self-test (`shaders/
 /// phase1_layout_echo.wgsl`'s `echo_plane` entry point, bindings 0/1). See [`run_echo`].
-#[must_use]
-pub fn run_facet_plane(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_facet_plane(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<LayoutCheckResult> {
     let sample = GpuFacetPlane {
         normal: [0.267_261, 0.534_522, 0.801_784],
         d: -0.732_051,
@@ -342,8 +353,11 @@ pub fn run_facet_plane(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckRes
 
 /// Runs the Phase-1 [`GpuCameraParams`] struct-echo self-test (`echo_camera` entry
 /// point, bindings 2/3). See [`run_echo`].
-#[must_use]
-pub fn run_camera_params(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_camera_params(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<LayoutCheckResult> {
     let sample = GpuCameraParams {
         origin: [1.1, 2.2, 3.3],
         fov_tan: 0.4663,
@@ -359,18 +373,13 @@ pub fn run_camera_params(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckR
 
 /// Runs the Phase-1 [`GpuRay`] struct-echo self-test (`echo_ray` entry point, bindings
 /// 4/5). See [`run_echo`].
-#[must_use]
-pub fn run_ray(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_ray(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<LayoutCheckResult> {
     let sample = GpuRay::new([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]);
     run_echo(ctx, "echo_ray", 4, 5, sample)
-}
-
-/// Runs the Phase-1 [`GpuHitRecord`] struct-echo self-test (`echo_hit` entry point,
-/// bindings 6/7). See [`run_echo`].
-#[must_use]
-pub fn run_hit_record(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
-    let sample = GpuHitRecord::hit(12.75, 23, [0.301_511, 0.492_386, 0.816_497]);
-    run_echo(ctx, "echo_hit", 6, 7, sample)
 }
 
 /// Tier 1 struct-layout echo test for `renderer::buffers::facet_finish`'s `array<u32>` upload.
@@ -380,11 +389,10 @@ pub fn run_hit_record(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResu
 /// test checks what the GPU does with the bytes, including that a multi-element
 /// `array<u32>` round-trips index for index.
 ///
-/// # Panics
+/// # Errors
 ///
-/// See [`run`]'s doc comment for the same rationale.
-#[must_use]
-pub fn run_facet_finish(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
+/// As [`run`].
+pub fn run_facet_finish(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<LayoutCheckResult> {
     let sample: Vec<u32> = vec![0, 1, 0, 1, 1, 0, 1, 0];
     let input_bytes = bytemuck::cast_slice(&sample).to_vec();
 
@@ -412,17 +420,19 @@ pub fn run_facet_finish(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckRe
         &pipeline,
         &[(8, &input_buf), (9, &output_buf)],
     );
-    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1));
+    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1))
+        .in_check("layout_check::run_facet_finish")?;
 
-    let output: Vec<u32> = compute::readback(&ctx.device, &ctx.queue, &output_buf, sample.len());
+    let output: Vec<u32> =
+        ctx.checked_readback(&output_buf, sample.len(), "layout_check::run_facet_finish")?;
     let output_bytes = bytemuck::cast_slice(&output).to_vec();
     let mismatches = diff_bytes(&input_bytes, &output_bytes);
 
-    LayoutCheckResult {
+    Ok(LayoutCheckResult {
         input_bytes,
         output_bytes,
         mismatches,
-    }
+    })
 }
 
 /// Runs the Phase-2 [`GpuTransportParams`] struct-echo self-test.
@@ -432,22 +442,63 @@ pub fn run_facet_finish(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckRe
 /// `PHASE1_SHADER_SRC`, so [`run_echo`]'s hardcoded shader source can't be reused
 /// directly here.
 ///
-/// # Panics
+/// # Errors
 ///
-/// See [`run`]'s doc comment for the same rationale.
-#[must_use]
-pub fn run_transport_params(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
-    let sample = GpuTransportParams::new(
+/// As [`run`].
+pub fn run_transport_params(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<LayoutCheckResult> {
+    let sample = transport_echo_sample();
+    let input_bytes = bytemuck::bytes_of(&sample).to_vec();
+
+    let pipeline = compute::create_compute_pipeline(
+        &ctx.device,
+        "echo_transport_params",
+        PHASE2_SHADER_SRC,
+        "echo_transport_params",
+    );
+    let input_buf = compute::upload(
+        &ctx.device,
+        "phase2 layout_echo input",
+        std::slice::from_ref(&sample),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let output_buf = compute::zeroed_buffer::<GpuTransportParams>(
+        &ctx.device,
+        "phase2 layout_echo output",
+        1,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+    );
+    let bind_group = compute::bind_buffers(
+        &ctx.device,
+        "phase2 layout_echo bind group",
+        &pipeline,
+        &[(0, &input_buf), (1, &output_buf)],
+    );
+    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1))
+        .in_check("layout_check::run_transport_params")?;
+
+    let output: Vec<GpuTransportParams> =
+        ctx.checked_readback(&output_buf, 1, "layout_check::run_transport_params")?;
+    let output_bytes = bytemuck::bytes_of(&output[0]).to_vec();
+    let mismatches = diff_bytes(&input_bytes, &output_bytes);
+
+    Ok(LayoutCheckResult {
+        input_bytes,
+        output_bytes,
+        mismatches,
+    })
+}
+
+/// The uniform [`run_transport_params`] echoes: a distinct non-default value in every field.
+fn transport_echo_sample() -> GpuTransportParams {
+    let mut sample = GpuTransportParams::new(
         1234,
         9,
         4096,
         1,
         2.5,
-        6500.0,
-        1.6,
-        1.1,
-        0.4,
-        0.35,
+        crate::renderer::buffers::StudioLight::new(6500.0, 1.6, 1.1, 0.4, 0.35),
         [1.05, 1.0, 0.92],
     )
     // A distinct, non-zero value for `studio_use_d65`, same rationale as every other
@@ -476,58 +527,23 @@ pub fn run_transport_params(ctx: &crate::renderer::gpu::GpuContext) -> LayoutChe
     // Distinct, non-zero values for the first pixel (offset 44) and the tool count (offset 88).
     .with_pixel_offset(777)
     .with_tool_count(5);
-    let input_bytes = bytemuck::bytes_of(&sample).to_vec();
-
-    let pipeline = compute::create_compute_pipeline(
-        &ctx.device,
-        "echo_transport_params",
-        PHASE2_SHADER_SRC,
-        "echo_transport_params",
-    );
-    let input_buf = compute::upload(
-        &ctx.device,
-        "phase2 layout_echo input",
-        std::slice::from_ref(&sample),
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let output_buf = compute::zeroed_buffer::<GpuTransportParams>(
-        &ctx.device,
-        "phase2 layout_echo output",
-        1,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-    );
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "phase2 layout_echo bind group",
-        &pipeline,
-        &[(0, &input_buf), (1, &output_buf)],
-    );
-    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1));
-
-    let output: Vec<GpuTransportParams> =
-        compute::readback(&ctx.device, &ctx.queue, &output_buf, 1);
-    let output_bytes = bytemuck::bytes_of(&output[0]).to_vec();
-    let mismatches = diff_bytes(&input_bytes, &output_bytes);
-
-    LayoutCheckResult {
-        input_bytes,
-        output_bytes,
-        mismatches,
-    }
+    // Three distinct lanes of a unit axis, (2, 3, 6) / 7, and a zero fourth (offset 128).
+    sample.sky_axis = [2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0, 0.0];
+    sample
 }
 
 /// Generic single-struct echo test against `PHASE2_SHADER_SRC` -- the [`run_echo`] of
 /// this file's Phase-2 structs, kept separate from [`run_echo`] itself only because it
 /// reads from a different shader module (`phase2_layout_echo.wgsl`, not
 /// `phase1_layout_echo.wgsl`). See [`run_echo`]'s own doc comment for the shared
-/// mechanism and its `# Panics` rationale.
+/// mechanism and its `# Errors` rationale.
 fn run_phase2_echo<T: bytemuck::Pod + bytemuck::Zeroable>(
     ctx: &crate::renderer::gpu::GpuContext,
     entry_point: &str,
     in_binding: u32,
     out_binding: u32,
     sample: T,
-) -> LayoutCheckResult {
+) -> SelfCheck<LayoutCheckResult> {
     let input_bytes = bytemuck::bytes_of(&sample).to_vec();
 
     let pipeline =
@@ -553,17 +569,18 @@ fn run_phase2_echo<T: bytemuck::Pod + bytemuck::Zeroable>(
         &[(in_binding, &input_buf), (out_binding, &output_buf)],
     );
 
-    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1));
+    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1))
+        .in_check("layout_check::run_phase2_echo")?;
 
-    let output: Vec<T> = compute::readback(&ctx.device, &ctx.queue, &output_buf, 1);
+    let output: Vec<T> = ctx.checked_readback(&output_buf, 1, "layout_check::run_phase2_echo")?;
     let output_bytes = bytemuck::bytes_of(&output[0]).to_vec();
     let mismatches = diff_bytes(&input_bytes, &output_bytes);
 
-    LayoutCheckResult {
+    Ok(LayoutCheckResult {
         input_bytes,
         output_bytes,
         mismatches,
-    }
+    })
 }
 
 /// `reduce_xyz.wgsl`'s [`GpuReduceParams`] struct-echo self-test.
@@ -571,12 +588,15 @@ fn run_phase2_echo<T: bytemuck::Pod + bytemuck::Zeroable>(
 /// Uses the `echo_reduce_params` entry point, bindings 2/3 of
 /// `phase2_layout_echo.wgsl`'s shared bind group -- covers `GpuReduceParams` (and the
 /// three structs below) so none of them is left only "verified matching by eye".
-#[must_use]
-pub fn run_reduce_params(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_reduce_params(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<LayoutCheckResult> {
     let sample = GpuReduceParams {
         num_pixels: 1234,
         num_samples: 8,
-        _pad0: 111,
+        lost_tail: 111,
         _pad1: 222,
     };
     run_phase2_echo(ctx, "echo_reduce_params", 2, 3, sample)
@@ -585,8 +605,13 @@ pub fn run_reduce_params(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckR
 /// `wavefront_transport.wgsl`'s [`GpuWavefrontParams`] struct-echo self-test
 /// (`echo_wavefront_params` entry point, bindings 4/5). See [`run_reduce_params`]'s doc
 /// comment for why this exists.
-#[must_use]
-pub fn run_wavefront_params(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_wavefront_params(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<LayoutCheckResult> {
     let sample = GpuWavefrontParams {
         chunk_rays: 4096,
         active_count: 3072,
@@ -599,8 +624,11 @@ pub fn run_wavefront_params(ctx: &crate::renderer::gpu::GpuContext) -> LayoutChe
 /// `spectral_transport.wgsl`'s [`GpuHdrEnvDims`] struct-echo self-test
 /// (`echo_hdr_env_dims` entry point, bindings 6/7). See [`run_reduce_params`]'s doc
 /// comment for why this exists.
-#[must_use]
-pub fn run_hdr_env_dims(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_hdr_env_dims(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<LayoutCheckResult> {
     let sample = GpuHdrEnvDims {
         width: 640,
         height: 320,
@@ -613,8 +641,11 @@ pub fn run_hdr_env_dims(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckRe
 /// `spectral_transport.wgsl`'s [`GpuDistDims`] struct-echo self-test
 /// (`echo_dist_dims` entry point, bindings 8/9). See [`run_reduce_params`]'s doc comment
 /// for why this exists.
-#[must_use]
-pub fn run_dist_dims(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_dist_dims(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<LayoutCheckResult> {
     let sample = GpuDistDims {
         width: 128,
         height: 64,
@@ -642,7 +673,7 @@ pub const fn field_name_at_offset(offset: usize) -> &'static str {
         96..=111 => "dispersion.a_axis_and_flag",
         112..=115 => "crystal_system",
         116..=119 => "optical_character",
-        120..=123 => "is_pleochroic",
+        120..=123 => "reserved_120",
         124..=127 => "o_ray_band_count",
         128..=131 => "e_ray_band_count",
         132..=259 => "o_ray_bands[..]",
@@ -659,253 +690,30 @@ pub const fn field_name_at_offset(offset: usize) -> &'static str {
         548..=559 => "_pad_before_extraordinary_params",
         560..=575 => "extraordinary_param_a",
         576..=591 => "extraordinary_param_b",
-        592..=2719 => "zones (echoed by zone_table_echo)",
-        2720..=2735 => "biaxial_curves.types",
-        2736..=2751 => "biaxial_curves.alpha_a",
-        2752..=2767 => "biaxial_curves.alpha_b",
-        2768..=2783 => "biaxial_curves.gamma_a",
-        2784..=2799 => "biaxial_curves.gamma_b",
-        2800..=2815 => "inclusions.header",
-        2816..=2879 => "inclusions.fam_dir[..]",
-        2880..=2943 => "inclusions.fam_params[..]",
-        2944..=2959 => "inclusions.haze",
-        2960..=3007 => "inclusions.structure[..]",
-        3008..=3023 => "inclusions.edge",
-        3024..=3071 => "inclusions.lattice[..]",
-        3072..=3087 => "inclusions.scratch_up",
-        3088..=3103 => "inclusions.scratch_side",
-        _ => "out of range (GpuGemMaterial is 3104 bytes)",
+        592..=3167 => "zones (echoed by zone_table_echo)",
+        3168..=3183 => "biaxial_curves.types",
+        3184..=3199 => "biaxial_curves.alpha_a",
+        3200..=3215 => "biaxial_curves.alpha_b",
+        3216..=3231 => "biaxial_curves.gamma_a",
+        3232..=3247 => "biaxial_curves.gamma_b",
+        3248..=3263 => "inclusions.header",
+        3264..=3327 => "inclusions.fam_dir[..]",
+        3328..=3391 => "inclusions.fam_params[..]",
+        3392..=3407 => "inclusions.haze",
+        3408..=3455 => "inclusions.structure[..]",
+        3456..=3471 => "inclusions.edge",
+        3472..=3519 => "inclusions.lattice[..]",
+        3520..=3535 => "inclusions.scratch_up",
+        3536..=3551 => "inclusions.scratch_side",
+        _ => "out of range (GpuGemMaterial is 3552 bytes)",
     }
 }
 
 const _: () = assert!(size_of::<DispersionParams>() == 112);
 const _: () = assert!(MAX_ABSORPTION_BANDS == 8);
 
-// ---------------------------------------------------------------------------------
-// Zone table: the WGSL twin of `renderer::buffers::GpuZoneTable`.
-// ---------------------------------------------------------------------------------
+#[cfg(test)]
+mod tests;
+mod zone;
 
-/// The zone-table echo shader with the zone-table struct declarations it copies (the table
-/// unit is the very file the transport shaders are built from), assembled by `build.rs`.
-const ZONE_TABLE_SHADER_SRC: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/zone_table_echo.generated.wgsl"));
-
-// The table sits at the end of `GpuGemMaterial`; the byte offsets the echo is judged against.
-const _: () = {
-    use crate::renderer::buffers::{GpuZoneAbsorption, GpuZoneHeader, GpuZoneShape, GpuZoneTable};
-    assert!(size_of::<GpuZoneHeader>() == 80);
-    assert!(size_of::<GpuZoneShape>() == 112);
-    assert!(size_of::<GpuZoneAbsorption>() == 400);
-    assert!(size_of::<GpuZoneTable>() == 80 + 4 * 112 + 4 * 400);
-    // The zone table and the blocks after it start where the earlier fields end (byte 592).
-    assert!(core::mem::offset_of!(GpuGemMaterial, zones) == 592);
-    assert!(
-        core::mem::offset_of!(GpuGemMaterial, biaxial_curves) == 592 + size_of::<GpuZoneTable>()
-    );
-    assert!(
-        core::mem::offset_of!(GpuGemMaterial, inclusions)
-            == 592
-                + size_of::<GpuZoneTable>()
-                + size_of::<crate::renderer::buffers::GpuBiaxialCurves>()
-    );
-    assert!(
-        size_of::<GpuGemMaterial>()
-            == 592
-                + size_of::<GpuZoneTable>()
-                + size_of::<crate::renderer::buffers::GpuBiaxialCurves>()
-                + size_of::<crate::renderer::buffers::GpuInclusionBlock>()
-    );
-};
-
-/// The zone-kernel echo shader, the table declarations and the kernel under test (the
-/// transport shaders' own `01_zone_table.wgsl` and `02_zone_kernel.wgsl`), assembled by
-/// `build.rs`.
-const ZONE_KERNEL_SHADER_SRC: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/zone_kernel_echo.generated.wgsl"));
-
-/// One segment of [`run_zone_kernel_echo`]: `from` and `to` in stone millimetres (`w` unused),
-/// the 32-byte `EchoSegment` of `zone_kernel_echo.wgsl`.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct ZoneEchoSegment {
-    /// Segment start, `.w` unused.
-    pub from: [f32; 4],
-    /// Segment end, `.w` unused.
-    pub to: [f32; 4],
-}
-
-/// Evaluates the WGSL zone kernel (`zone_lengths` of `02_zone_kernel.wgsl`) for every segment
-/// against `table` and returns the five per-zone lengths of each, in segment order.
-///
-/// The twin check of the kernel: compare the result with `ZoneKernelF32::lengths` (see
-/// `gpu_backend::zoned_tests`). The shader file is the one the transport shaders embed, so this
-/// measures the production code, not a copy.
-///
-/// # Panics
-///
-/// On `wgpu` API misuse, like [`run`].
-#[must_use]
-pub fn run_zone_kernel_echo(
-    ctx: &crate::renderer::gpu::GpuContext,
-    table: &crate::renderer::buffers::GpuZoneTable,
-    segments: &[ZoneEchoSegment],
-) -> Vec<[f32; 5]> {
-    if segments.is_empty() {
-        return Vec::new();
-    }
-    let pipeline = compute::create_compute_pipeline(
-        &ctx.device,
-        "zone_kernel_echo",
-        ZONE_KERNEL_SHADER_SRC,
-        "main",
-    );
-    let table_buf = compute::upload(
-        &ctx.device,
-        "zone_kernel_echo table",
-        std::slice::from_ref(table),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let segment_buf = compute::upload(
-        &ctx.device,
-        "zone_kernel_echo segments",
-        segments,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let out_buf = compute::zeroed_buffer::<[f32; 8]>(
-        &ctx.device,
-        "zone_kernel_echo lengths",
-        segments.len(),
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "zone_kernel_echo bind group",
-        &pipeline,
-        &[(0, &table_buf), (1, &segment_buf), (2, &out_buf)],
-    );
-    // One 64-wide workgroup per 64 segments (`@workgroup_size(64)` in the shader).
-    let groups = u32::try_from(segments.len().div_ceil(64)).expect("segment count fits u32");
-    compute::dispatch_and_wait(
-        &ctx.device,
-        &ctx.queue,
-        &pipeline,
-        &bind_group,
-        (groups, 1, 1),
-    );
-    let raw: Vec<[f32; 8]> = compute::readback(&ctx.device, &ctx.queue, &out_buf, segments.len());
-    raw.into_iter()
-        .map(|r| [r[0], r[1], r[2], r[3], r[4]])
-        .collect()
-}
-
-/// A [`GpuZoneTable`] with distinct, non-zero values in every named field (padding left
-/// zero), so a swapped or shifted field cannot echo back identical.
-#[must_use]
-pub fn sample_zone_table() -> crate::renderer::buffers::GpuZoneTable {
-    use crate::renderer::buffers::GpuZoneTable;
-    let mut t: GpuZoneTable = bytemuck::Zeroable::zeroed();
-    let f = |base: f32, i: usize| (i as f32).mul_add(0.0625, base);
-    t.header.zone_count = 3;
-    t.header.softness = 0.371;
-    t.header.soft_subdiv = 11;
-    t.header.origin = [1.5, 2.25, 3.125, 4.0625];
-    t.header.rows = [
-        [0.11, 0.12, 0.13, 0.14],
-        [0.21, 0.22, 0.23, 0.24],
-        [0.31, 0.32, 0.33, 0.34],
-    ];
-    for (i, shape) in t.shapes.iter_mut().enumerate() {
-        shape.kind = 1 + small(i);
-        shape.n_sides = 3 + 2 * small(i);
-        shape.flags = 1 + small(i) % 3;
-        shape.p = [f(10.0, i), f(11.0, i), f(12.0, i), f(13.0, i)];
-        shape.d = [f(20.0, i), f(21.0, i), f(22.0, i), f(23.0, i)];
-        shape.u = [f(30.0, i), f(31.0, i), f(32.0, i), f(33.0, i)];
-        shape.v = [f(40.0, i), f(41.0, i), f(42.0, i), f(43.0, i)];
-        shape.x = [f(50.0, i), f(51.0, i), f(52.0, i), f(53.0, i)];
-        shape.e = [f(60.0, i), f(61.0, i), f(62.0, i), f(63.0, i)];
-    }
-    for (i, zone) in t.absorption.iter_mut().enumerate() {
-        zone.o_ray_band_count = 1 + small(i);
-        zone.e_ray_band_count = 2 + small(i);
-        zone.has_beta_ray = small(i) % 2;
-        zone.beta_ray_band_count = 3 + small(i);
-        for (b, band) in zone.o_ray_bands.iter_mut().enumerate() {
-            *band = GpuAbsorptionBand {
-                center_nm: f(100.0f32.mul_add(i as f32, 400.0), b),
-                width_nm: f(20.0 + i as f32, b),
-                peak: f(1.0 + i as f32, b),
-                shape: small(b % 2),
-            };
-        }
-        for (b, band) in zone.e_ray_bands.iter_mut().enumerate() {
-            *band = GpuAbsorptionBand {
-                center_nm: f(100.0f32.mul_add(i as f32, 500.0), b),
-                width_nm: f(30.0 + i as f32, b),
-                peak: f(2.0 + i as f32, b),
-                shape: small((b + 1) % 2),
-            };
-        }
-        for (b, band) in zone.beta_ray_bands.iter_mut().enumerate() {
-            *band = GpuAbsorptionBand {
-                center_nm: f(100.0f32.mul_add(i as f32, 600.0), b),
-                width_nm: f(40.0 + i as f32, b),
-                peak: f(3.0 + i as f32, b),
-                shape: small(b % 2),
-            };
-        }
-    }
-    t
-}
-
-/// The zone table's struct-echo self-test.
-///
-/// Uploads [`sample_zone_table`], has `shaders/zoning/zone_table_echo.wgsl` copy every named
-/// field, and diffs the raw bytes (the mechanism of [`run`]). The table's offsets inside
-/// `GpuGemMaterial` (592 on) are asserted at compile time above; this proves the table's
-/// internal layout against what WGSL computes.
-///
-/// # Panics
-///
-/// On `wgpu` API misuse, like [`run`].
-#[must_use]
-pub fn run_zone_table(ctx: &crate::renderer::gpu::GpuContext) -> LayoutCheckResult {
-    use crate::renderer::buffers::GpuZoneTable;
-    let sample = sample_zone_table();
-    let input_bytes = bytemuck::bytes_of(&sample).to_vec();
-
-    let pipeline = compute::create_compute_pipeline(
-        &ctx.device,
-        "zone_table_echo",
-        ZONE_TABLE_SHADER_SRC,
-        "main",
-    );
-    let input_buf = compute::upload(
-        &ctx.device,
-        "zone_table_echo input",
-        std::slice::from_ref(&sample),
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let output_buf = compute::zeroed_buffer::<GpuZoneTable>(
-        &ctx.device,
-        "zone_table_echo output",
-        1,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-    );
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "zone_table_echo bind group",
-        &pipeline,
-        &[(0, &input_buf), (1, &output_buf)],
-    );
-    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1));
-
-    let output: Vec<GpuZoneTable> = compute::readback(&ctx.device, &ctx.queue, &output_buf, 1);
-    let output_bytes = bytemuck::bytes_of(&output[0]).to_vec();
-    let mismatches = diff_bytes(&input_bytes, &output_bytes);
-    LayoutCheckResult {
-        input_bytes,
-        output_bytes,
-        mismatches,
-    }
-}
+pub use zone::{ZoneEchoSegment, run_zone_kernel_echo, run_zone_table, sample_zone_table};

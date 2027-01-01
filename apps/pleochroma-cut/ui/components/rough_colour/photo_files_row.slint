@@ -1,0 +1,56 @@
+import { Theme } from "../../theme.slint";
+import { RoughPill, ElidedText } from "../rough_planner/fields.slint";
+import { WrapText } from "@pleochroma-kit/components/kit/wrap_text.slint";
+import { ImportSlot } from "types.slint";
+
+// One view's row of the Photos step: its files and the buttons that load them.
+export component PhotoFilesRow inherits Rectangle {
+    in property <ImportSlot> slot;
+    in property <bool> busy;
+    // The kind of file: 0 stone, 1 white frame, 2 dark frame, 3 second exposure.
+    callback load(int);
+    callback clear();
+    // Forgets the frames of one kind: 1 white, 2 dark, as in `load`.
+    callback clear_frames(int);
+
+    property <string> busy_reason: "A step is running. Wait for it or press Cancel.";
+
+    // As high as its lines: a long status takes more than one.
+    height: content.preferred-height;
+    border-radius: Theme.radius-sm;
+    background: root.slot.active ? Theme.surface-selected : Theme.bg-card;
+    content := VerticalLayout {
+        padding: 4px;
+        spacing: 2px;
+        ElidedText {
+            text: root.slot.name;
+            font_size: 11px;
+            font_weight: 700;
+        }
+        // The status may tell what to do, so it wraps instead of being cut.
+        if root.slot.status != "": WrapText {
+            text: root.slot.status;
+            font_size: 10px;
+            text_color: Theme.text-secondary;
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            RoughPill { text: "Stone"; hint: root.slot.stone == "" ? "Load the stone photo." : root.slot.stone + ". Press again to choose another file."; active: root.slot.stone != ""; enabled: !root.busy; reason: root.busy_reason; clicked => { root.load(0); } }
+            RoughPill { text: root.slot.white_count >= 2 ? "White (" + root.slot.white_count + ")" : "White"; hint: root.slot.white == "" ? "Load a white frame (empty rig, backlight on)." : root.slot.white + ". Press again to add another white frame; the frames are averaged."; active: root.slot.white != ""; enabled: !root.busy; reason: root.busy_reason; clicked => { root.load(1); } }
+            RoughPill { text: root.slot.dark_count >= 2 ? "Dark (" + root.slot.dark_count + ")" : "Dark"; hint: root.slot.dark == "" ? "Load a dark frame (backlight off)." : root.slot.dark + ". Press again to add another dark frame; the frames are averaged."; active: root.slot.dark != ""; enabled: !root.busy; reason: root.busy_reason; clicked => { root.load(2); } }
+            RoughPill { text: "2nd Exposure"; hint: root.slot.second == "" ? "Load a second exposure about 2 EV lower." : root.slot.second + ". Press again to choose another file."; active: root.slot.second != ""; enabled: !root.busy; reason: root.busy_reason; clicked => { root.load(3); } }
+            RoughPill { text: "Clear"; hint: "Forget all files of this view."; enabled: !root.busy; reason: root.busy_reason; clicked => { root.clear(); } }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            ElidedText {
+                text: root.slot.stone == "" ? "no stone photo" : root.slot.stone;
+                font_size: 10px;
+                text_color: Theme.text-muted;
+                tip: true;
+            }
+            if root.slot.white_count > 0: RoughPill { text: "Clear White"; horizontal-stretch: 0; hint: "Forget this view's white frames and keep its other files."; enabled: !root.busy; reason: root.busy_reason; clicked => { root.clear_frames(1); } }
+            if root.slot.dark_count > 0: RoughPill { text: "Clear Dark"; horizontal-stretch: 0; hint: "Forget this view's dark frames and keep its other files."; enabled: !root.busy; reason: root.busy_reason; clicked => { root.clear_frames(2); } }
+        }
+    }
+}

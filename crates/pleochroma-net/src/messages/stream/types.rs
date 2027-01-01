@@ -1,6 +1,7 @@
 //! The data types: per-message header/payload structs, [`ClientMessage`], and
 //! [`StreamEvent`]. Wire encode/decode for these lives in [`super::wire`].
 
+use super::LostLight;
 use crate::{
     framing::MAX_FRAME_LEN,
     messages::{
@@ -11,6 +12,20 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The largest payload of a `FRAME`: a raw radiance delta, `width * height * 12` bytes, which
+/// `crate::radiance::checked_frame_len` caps at the frame cap.
+pub const MAX_FRAME_PAYLOAD_LEN: u32 = MAX_FRAME_LEN;
+
+/// The largest payload of a `PREVIEW`: a radiance snapshot, never larger than a `FRAME`.
+pub const MAX_PREVIEW_PAYLOAD_LEN: u32 = MAX_FRAME_LEN;
+
+/// The largest payload of a `DISPLAY_FRAME`: an 8-bit picture, never larger than the frame cap.
+pub const MAX_DISPLAY_PAYLOAD_LEN: u32 = MAX_FRAME_LEN;
+
+/// The largest payload of a `FINAL_IMAGE`: the finished picture, never larger than the frame
+/// cap.
+pub const MAX_FINAL_IMAGE_PAYLOAD_LEN: u32 = MAX_FRAME_LEN;
+
 /// The largest payload of a `BATCH_ITEM_DONE`: one finished picture as PNG (256 MiB, half the
 /// frame cap, above the 8-bit RGBA size of any picture a worker renders).
 pub const MAX_BATCH_PICTURE_LEN: u32 = MAX_FRAME_LEN / 2;
@@ -19,22 +34,19 @@ pub const MAX_BATCH_PICTURE_LEN: u32 = MAX_FRAME_LEN / 2;
 /// `LivePassRequest` may name, see `crate::messages::live_pass`).
 pub const MAX_LIVE_PASS_PAYLOAD_LEN: u32 = 4 * 1024 * 1024 * 24;
 
-/// The largest payload of a `BEAM_TILES`: 4 Mi pixels of 16 bytes (the most one
-/// `BeamTileRequest` may name, see `crate::messages::beam_tiles`).
-pub const MAX_BEAM_TILES_PAYLOAD_LEN: u32 = 4 * 1024 * 1024 * 16;
-
 /// A payload length as the `u32` the stream headers carry. Frames are far below 4 GiB
 /// (the framing layer caps a frame well under that), so a larger payload is a bug.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "asserted to be at most u32::MAX on the line before the cast"
-)]
-const fn payload_len_u32(len: usize) -> u32 {
+///
+/// The length is split into its little-endian bytes, so the narrowing needs no `as` cast and
+/// stays a `const fn`; a payload that does not fit panics (pinned by
+/// `a_payload_length_over_u32_max_is_refused_and_one_that_fits_is_kept`).
+pub const fn payload_len_u32(len: usize) -> u32 {
+    let bytes = (len as u64).to_le_bytes();
     assert!(
-        len <= u32::MAX as usize,
+        bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0,
         "stream payload exceeds u32::MAX bytes"
     );
-    len as u32
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 /// The `postcard`-encoded header half of a `<- FRAME` message: a DELTA, at full
@@ -81,9 +93,19 @@ pub struct FrameHeader {
     pub width: u32,
     /// Height in pixels of the picture this delta is a sum for.
     pub height: u32,
+    /// What the samples of THIS delta lost to failed field solves; a receiver adds it to the
+    /// sum it adds the delta to.
+    pub lost: LostLight,
 }
 
 impl FrameHeader {
+    /// This header, saying what the delta's samples lost.
+    #[must_use]
+    pub const fn with_lost(mut self, lost: LostLight) -> Self {
+        self.lost = lost;
+        self
+    }
+
     /// Builds a header for a RAW payload whose `payload_len`/`raw_len` are derived from
     /// `xyz_bytes`, so they can never disagree with the payload it's paired with in
     /// [`super::wire::write_stream_event`]. `width` and `height` are the picture size the
@@ -105,6 +127,7 @@ impl FrameHeader {
             raw_len: payload_len_u32(xyz_bytes.len()),
             width,
             height,
+            lost: LostLight::NONE,
         }
     }
 
@@ -127,6 +150,7 @@ impl FrameHeader {
             raw_len: encoded.raw_len,
             width,
             height,
+            lost: LostLight::NONE,
         }
     }
 }
@@ -155,9 +179,19 @@ pub struct PreviewHeader {
     pub encoding: PayloadEncoding,
     /// Size in bytes of the payload once decoded.
     pub raw_len: u32,
+    /// What the snapshot's samples lost to failed field solves, counted over the whole
+    /// picture.
+    pub lost: LostLight,
 }
 
 impl PreviewHeader {
+    /// This header, saying what the snapshot's samples lost.
+    #[must_use]
+    pub const fn with_lost(mut self, lost: LostLight) -> Self {
+        self.lost = lost;
+        self
+    }
+
     /// Builds a header for a RAW payload whose `payload_len`/`raw_len` are derived from
     /// `xyz_bytes`, so they can never disagree with the payload it's paired with in
     /// [`super::wire::write_stream_event`].
@@ -177,6 +211,7 @@ impl PreviewHeader {
             payload_len: payload_len_u32(xyz_bytes.len()),
             encoding: PayloadEncoding::Raw,
             raw_len: payload_len_u32(xyz_bytes.len()),
+            lost: LostLight::NONE,
         }
     }
 
@@ -198,6 +233,7 @@ impl PreviewHeader {
             payload_len: payload_len_u32(encoded.bytes.len()),
             encoding: encoded.encoding,
             raw_len: encoded.raw_len,
+            lost: LostLight::NONE,
         }
     }
 }
@@ -222,6 +258,8 @@ pub struct DisplayFrameHeader {
     pub encoding: DisplayEncoding,
     /// Size in bytes of the payload frame that follows, as sent.
     pub payload_len: u32,
+    /// What the picture's samples lost to failed field solves, over the whole request so far.
+    pub lost: LostLight,
 }
 
 /// The header half of a `<- FINAL_IMAGE` (the reply to a `FinalImageRequest`).
@@ -242,6 +280,9 @@ pub struct FinalImageHeader {
     pub encoding: DisplayEncoding,
     /// Size in bytes of the payload frame that follows, as sent.
     pub payload_len: u32,
+    /// What the picture lost to failed field solves of the samples the server traced (the
+    /// viewer counts its own contribution itself).
+    pub lost: LostLight,
 }
 
 /// `<- PROGRESS`: a lightweight, cadence-paced progress ping.
@@ -254,6 +295,13 @@ pub struct Progress {
     pub request_id: u32,
     /// Samples traced so far.
     pub samples_done: u32,
+    /// Image rows the CPU tracer has finished, counted over the whole request (a render chunk) or
+    /// over the connection's batch session (a batch heartbeat); never falls while the request
+    /// runs. It grows INSIDE a long sub-batch or batch item, where `samples_done` stands still
+    /// until the unit ends, so a coordinator can tell a tracer that works from one that is
+    /// wedged. It also grows while the request is queued for processors, which is no stall. A GPU
+    /// dispatch reports no rows; `0` where the sender cannot tell.
+    pub rows_done: u64,
 }
 
 /// `<- PREPARING`: the server's graphics card is building its shader cache.
@@ -301,6 +349,8 @@ pub struct BatchItemDoneHeader {
     pub samples_done: u32,
     /// Size in bytes of the payload frame that follows.
     pub payload_len: u32,
+    /// What this item's picture lost to failed field solves.
+    pub lost: LostLight,
 }
 
 /// `<- BATCH_ITEM_FAILED`: this item produced no picture; the rest of the batch
@@ -344,44 +394,8 @@ pub struct LivePassHeader {
     pub live_pixels: u32,
     /// Size in bytes of the payload frame that follows.
     pub payload_len: u32,
-}
-
-/// What a worker's beam tiles cost and kept, as plain counters for the run log.
-///
-/// Every field is a total over all the tiles of one [`BeamTilesHeader`]; all zero for a request
-/// the worker traced without beams.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BeamTileStats {
-    /// Beams the tiles started with.
-    pub beams: u64,
-    /// Leaves (finished beam pieces) the tiles produced.
-    pub leaves: u64,
-    /// Lit fragments the leaves rasterised into.
-    pub fragments: u64,
-    /// Beams dropped to the residual, over all reasons.
-    pub drops: u64,
-    /// Residual path samples traced for the tiles' pixels.
-    pub residual_samples: u64,
-}
-
-/// The header half of a `<- BEAM_TILES`: the reply to a `BeamTileRequest`.
-///
-/// The payload (`payload_len = pixels * 16` raw bytes) follows as a raw frame -- for each pixel of
-/// the requested tiles the finished XYZ and the sample count, see
-/// [`crate::messages::beam_tiles`]. Sent exactly once per answered request, instead of an `ERROR`
-/// for the same request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BeamTilesHeader {
-    /// The request this answers.
-    pub request_id: u32,
-    /// The request's sample offset, echoed.
-    pub sample_offset: u32,
-    /// Pixels in the payload.
-    pub pixels: u32,
-    /// What the tiles cost and kept.
-    pub stats: BeamTileStats,
-    /// Size in bytes of the payload frame that follows.
-    pub payload_len: u32,
+    /// What the pass lost to failed field solves, over its live pixels.
+    pub lost: LostLight,
 }
 
 /// `-> CANCEL`: asks the worker to stop tracing `request_id` as soon as possible,
@@ -401,7 +415,7 @@ pub struct Cancel {
 ///
 /// See the module doc comment for why variant ORDER here is load-bearing across
 /// differently-`cfg`-feature-flagged builds: every variant after `Library` is
-/// `render`-gated and appended in order (indices 2 to 14).
+/// `render`-gated and appended in order (indices 2 to 13).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMessage {
     /// `-> CANCEL` for one request.
@@ -454,7 +468,7 @@ pub enum ClientMessage {
     /// (index 8). `CANCEL` with the batch's `request_id` cancels it.
     #[cfg(feature = "render")]
     BatchRenderRequest(Box<crate::messages::batch::BatchRenderRequest>),
-    /// `-> ZONING_PAYLOAD` (`render` feature, no protocol bump; index 9): the colour zones of
+    /// `-> ZONING_PAYLOAD` (`render` feature, no protocol bump; index 9): the color zones of
     /// the request that follows, keyed by its `request_id` -- see
     /// [`crate::messages::zoning`]. Sent only to a peer whose `WELCOME` advertised the zoning
     /// capability (a peer without it cannot decode this index), so it never reaches a
@@ -472,19 +486,14 @@ pub enum ClientMessage {
     /// [`StreamEvent::LivePass`]. Boxed like the requests. `render`-feature only (index 11).
     #[cfg(feature = "render")]
     LivePassRequest(Box<crate::messages::live_pass::LivePassRequest>),
-    /// `-> BEAM_TILE_REQUEST`: whole beam tiles, beams and residual, for a set of tiles of
-    /// the scene's frame -- see [`crate::messages::beam_tiles`]. The reply is one
-    /// [`StreamEvent::BeamTiles`]. Boxed like the requests. `render`-feature only (index 12).
-    #[cfg(feature = "render")]
-    BeamTileRequest(Box<crate::messages::beam_tiles::BeamTileRequest>),
     /// `-> RI_RANGE`: one design's traced refractive-index range -- see
     /// [`crate::messages::ri_range`]. The reply is one [`crate::messages::RiRangeResponse`], not a
-    /// [`StreamEvent`]. Boxed like the requests. `render`-feature only (index 13).
+    /// [`StreamEvent`]. Boxed like the requests. `render`-feature only (index 12).
     #[cfg(feature = "render")]
     RiRangeRequest(Box<crate::messages::ri_range::RiRangeRequest>),
     /// `-> PATTERN_SCORE`: the final scoring of one solved Design Paths candidate -- see
     /// [`crate::messages::pattern`]. The reply is one [`crate::messages::PatternScoreResponse`],
-    /// not a [`StreamEvent`]. Boxed like the requests. `render`-feature only (index 14).
+    /// not a [`StreamEvent`]. Boxed like the requests. `render`-feature only (index 13).
     #[cfg(feature = "render")]
     PatternScore(Box<crate::messages::pattern::PatternScoreRequest>),
 }
@@ -560,9 +569,9 @@ pub struct ErrorMsg {
 /// plus the connection-level events (`Pong`, `CapabilityChanged`) and the 8-bit
 /// picture events.
 ///
-/// `Frame`, `Preview`, `DisplayFrame`, `FinalImage`, `BatchItemDone`, `LivePass` and
-/// `BeamTiles` carry only the small header here; the payload that goes with each follows as
-/// a second, separate raw frame -- see
+/// `Frame`, `Preview`, `DisplayFrame`, `FinalImage`, `BatchItemDone` and `LivePass` carry only
+/// the small header here; the payload that goes with each follows as a second, separate raw
+/// frame -- see
 /// [`super::wire::write_stream_event`]/[`super::wire::read_stream_event`], the sole way
 /// these variants are meant to go over the wire, and [`Self::payload_len`]. Variant
 /// order is wire-load-bearing; append only.
@@ -630,9 +639,6 @@ pub enum StreamEvent {
     /// `<- LIVE_PASS`: the traced pass of a `LivePassRequest`, followed by its payload
     /// frame -- see [`LivePassHeader`].
     LivePass(LivePassHeader),
-    /// `<- BEAM_TILES`: the finished beam tiles of a `BeamTileRequest`, followed by their
-    /// payload frame -- see [`BeamTilesHeader`].
-    BeamTiles(BeamTilesHeader),
     /// `<- PREPARING`: the server is still building its shader cache, so the request has
     /// no samples yet -- see [`Preparing`]. Liveness like `Progress`. Epoch-gated by its
     /// `request_id`.
@@ -651,7 +657,6 @@ impl StreamEvent {
             Self::FinalImage(h) => Some(h.payload_len),
             Self::BatchItemDone(h) => Some(h.payload_len),
             Self::LivePass(h) => Some(h.payload_len),
-            Self::BeamTiles(h) => Some(h.payload_len),
             Self::Progress(_)
             | Self::Preparing(_)
             | Self::Done(_)
@@ -669,17 +674,17 @@ impl StreamEvent {
     /// carries no payload. A reader refuses a header over it before reading the frame.
     ///
     /// Radiance and picture payloads may reach [`MAX_FRAME_LEN`]; a batch picture is bounded
-    /// by [`MAX_BATCH_PICTURE_LEN`]; a live pass by [`MAX_LIVE_PASS_PAYLOAD_LEN`] and beam tiles by
-    /// [`MAX_BEAM_TILES_PAYLOAD_LEN`], the sizes of their largest legal requests.
+    /// by [`MAX_BATCH_PICTURE_LEN`]; a live pass by [`MAX_LIVE_PASS_PAYLOAD_LEN`], the size of its
+    /// largest legal request.
     #[must_use]
     pub const fn max_payload_len(&self) -> Option<u32> {
         match self {
-            Self::Frame(_) | Self::Preview(_) | Self::DisplayFrame(_) | Self::FinalImage(_) => {
-                Some(MAX_FRAME_LEN)
-            }
+            Self::Frame(_) => Some(MAX_FRAME_PAYLOAD_LEN),
+            Self::Preview(_) => Some(MAX_PREVIEW_PAYLOAD_LEN),
+            Self::DisplayFrame(_) => Some(MAX_DISPLAY_PAYLOAD_LEN),
+            Self::FinalImage(_) => Some(MAX_FINAL_IMAGE_PAYLOAD_LEN),
             Self::BatchItemDone(_) => Some(MAX_BATCH_PICTURE_LEN),
             Self::LivePass(_) => Some(MAX_LIVE_PASS_PAYLOAD_LEN),
-            Self::BeamTiles(_) => Some(MAX_BEAM_TILES_PAYLOAD_LEN),
             Self::Progress(_)
             | Self::Preparing(_)
             | Self::Done(_)
@@ -711,7 +716,6 @@ impl StreamEvent {
             Self::BatchItemFailed(f) => Some(f.request_id),
             Self::BatchDone(d) => Some(d.request_id),
             Self::LivePass(h) => Some(h.request_id),
-            Self::BeamTiles(h) => Some(h.request_id),
             Self::Error(e) => e.request_id,
             Self::Pong { .. } | Self::CapabilityChanged { .. } | Self::NeedAsset { .. } => None,
         }

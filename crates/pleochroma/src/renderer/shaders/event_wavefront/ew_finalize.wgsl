@@ -10,19 +10,10 @@ fn ew_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    var s = ew_load(i);
-    var local_radiance = s.radiance;
-    transport_finalize_ray(
-        ray_core[i].ray_meta.w,
-        s.lambdas,
-        &local_radiance,
-        s.split_radiance,
-        s.path_pdf,
-        s.compat,
-        s.path_escaped,
-        s.nee_xyz,
-    );
-    s.radiance = local_radiance;
+    let s = ew_load(i);
+    // `ChunkRayBuffers::out_xyz` holds one lost-light word per ray behind the triples.
+    CRYSTAL_TAIL_TUPLES = ew.chunk_rays;
+    transport_finalize_ray(ray_core[i].ray_meta.w, s.path_escaped, s.nee_xyz);
 
     ray_core[i].ray_meta.z = TAG_DONE;
 }

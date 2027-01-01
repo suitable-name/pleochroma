@@ -16,7 +16,7 @@ use pleochroma::{
     },
 };
 use pleochroma_cut_core::optimize::{
-    ObjectiveFidelity, evaluate_objective_with_tone_finished_under_threaded,
+    ObjectiveFidelity, evaluate_objective_with_observed_tone_finished_under_threaded,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -30,7 +30,7 @@ fn compare(
     let cuda = scorer
         .evaluate(stone, material, fidelity, preset, &AtomicBool::new(false))
         .unwrap_or_else(|e| panic!("{e}"));
-    let (cpu, tone) = evaluate_objective_with_tone_finished_under_threaded(
+    let (cpu, observed) = evaluate_objective_with_observed_tone_finished_under_threaded(
         stone,
         material,
         fidelity,
@@ -56,7 +56,10 @@ fn compare(
         "brilliance: {} {preset:?}",
         material.name
     );
-    compare_tone(cuda.tone, tone);
+    compare_tone(
+        cuda.tone,
+        observed.value.expect("CPU face-up tone is observed"),
+    );
 }
 
 fn compare_tone(cuda: FaceUpTone, cpu: FaceUpTone) {
@@ -118,15 +121,74 @@ fn native_cuda_all_materials_lights_and_supported_shapes_match_cpu_bits() {
     }
 }
 
+#[test]
+#[ignore = "requires explicitly authorized NVIDIA CUDA/NVRTC execution"]
+fn scaled_fans_keep_ray_fates_and_model_unit_absorption() {
+    use pleochroma::optics::absorption::{AbsorptionBand, AbsorptionTensor};
+
+    let scorer = CudaOpticalScorer::new(0, 16).expect("native optics");
+    let baseline = StandardGemCuts::standard_round_brilliant();
+    let mut material = GemMaterial::diamond();
+    material.absorption = AbsorptionTensor::isotropic(vec![AbsorptionBand::new(560.0, 70.0, 1.0)]);
+    material.absorption_path_scale = 1.0;
+    let score = |planes: &[GpuFacetPlane], material: &GemMaterial| {
+        scorer
+            .evaluate(
+                FinishedStone::polished(StoneGeometry::planes_only(planes)),
+                material,
+                ObjectiveFidelity::Fast,
+                LightingPreset::LightTent,
+                &AtomicBool::new(false),
+            )
+            .expect("native optical result")
+    };
+    let expected = score(&baseline, &material);
+    assert!(expected.tone.returned_fraction > 0.0);
+    for scale in [2.0_f32.powi(-20), 2.0_f32.powi(-10), 2.0_f32.powi(10)] {
+        let planes: Vec<_> = baseline
+            .iter()
+            .copied()
+            .map(|mut p| {
+                p.d *= scale;
+                p
+            })
+            .collect();
+        let same_scale = score(&planes, &material);
+        let mut compensated = material.clone();
+        compensated.absorption_path_scale /= scale;
+        let equal_absorption = score(&planes, &compensated);
+        assert_eq!(same_scale.poses, 1);
+        assert_eq!(
+            same_scale.tone.returned_fraction.to_bits(),
+            expected.tone.returned_fraction.to_bits()
+        );
+        assert_eq!(
+            same_scale.components.windowing_pct.to_bits(),
+            expected.components.windowing_pct.to_bits()
+        );
+        assert_eq!(
+            same_scale.components.extinction_pct.to_bits(),
+            expected.components.extinction_pct.to_bits()
+        );
+        assert!((equal_absorption.tone.l_star - expected.tone.l_star).abs() <= 1.0e-5);
+        assert!((equal_absorption.tone.chroma - expected.tone.chroma).abs() <= 1.0e-5);
+        if scale < 1.0 {
+            assert!(same_scale.tone.l_star > expected.tone.l_star);
+        } else {
+            assert!(same_scale.tone.l_star < expected.tone.l_star);
+        }
+    }
+}
+
 /// An axis-aligned box with the given half extents, as outward-facing planes.
 fn box_planes(hx: f32, hy: f32, hz: f32) -> Vec<GpuFacetPlane> {
     vec![
-        GpuFacetPlane::new(Vec3::X, -hx),
-        GpuFacetPlane::new(Vec3::NEG_X, -hx),
-        GpuFacetPlane::new(Vec3::Y, -hy),
-        GpuFacetPlane::new(Vec3::NEG_Y, -hy),
-        GpuFacetPlane::new(Vec3::Z, -hz),
-        GpuFacetPlane::new(Vec3::NEG_Z, -hz),
+        GpuFacetPlane::try_new(Vec3::X, -hx).expect("valid box plane"),
+        GpuFacetPlane::try_new(Vec3::NEG_X, -hx).expect("valid box plane"),
+        GpuFacetPlane::try_new(Vec3::Y, -hy).expect("valid box plane"),
+        GpuFacetPlane::try_new(Vec3::NEG_Y, -hy).expect("valid box plane"),
+        GpuFacetPlane::try_new(Vec3::Z, -hz).expect("valid box plane"),
+        GpuFacetPlane::try_new(Vec3::NEG_Z, -hz).expect("valid box plane"),
     ]
 }
 

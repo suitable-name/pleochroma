@@ -1,0 +1,31 @@
+import { Theme } from "../../theme.slint";
+
+// A place that stays mounted while the picture of a library design is on its way: `pending` hides
+// it, with everything typed and scrolled in it, and shows `message` in its stead. The size it asks
+// for stays the same.
+export component PreviewCover inherits Rectangle {
+    in property <bool> pending;
+    in property <string> message;
+
+    place := Rectangle {
+        visible: !root.pending;
+        VerticalLayout {
+            @children
+        }
+    }
+
+    if root.pending: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.bg-input;
+        Text {
+            width: 100%;
+            height: 100%;
+            text: root.message;
+            color: Theme.text-secondary;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}

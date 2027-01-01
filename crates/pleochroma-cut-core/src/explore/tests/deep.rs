@@ -9,8 +9,9 @@
 //! No test pins a traced number.
 
 use super::{
+    assert_adds_up,
     golden::floating_pentalume,
-    search::assert_adds_up,
+    realized::assert_path_numbers,
     utility::{healthy_inputs, with_center_observer},
 };
 use crate::explore::{
@@ -343,7 +344,7 @@ fn the_picking_modes_are_the_pure_helpers() {
 
 /// The small request of three steps on `lanes` lanes: Quick's seeds in step 1, so the culet
 /// facets that gain on this design are among them.
-const fn deep_config(lanes: usize) -> ExploreConfig {
+pub(super) const fn deep_config(lanes: usize) -> ExploreConfig {
     let mut config = ExploreConfig::quick(7);
     config.budget.keep_per_family = 1;
     config.budget.probe_per_family = 1;
@@ -361,7 +362,7 @@ const fn deep_config(lanes: usize) -> ExploreConfig {
 }
 
 /// Only the culet facets, which gain on the design, and the crown angles.
-fn deep_options() -> ExploreOptions {
+pub(super) fn deep_options() -> ExploreOptions {
     ExploreOptions {
         families: Some(BTreeSet::from([MoveFamily::Culet, MoveFamily::Crown])),
         ..ExploreOptions::default()
@@ -373,6 +374,7 @@ fn run_deep_with(lanes: usize, hooks: &ExploreHooks<'_>) -> ExploreResult {
     explore_design_with(
         &floating_pentalume(),
         &GemMaterial::by_name("Sapphire").expect("sapphire is built in"),
+        None,
         &deep_config(lanes),
         &deep_options(),
         &[],
@@ -426,6 +428,12 @@ fn the_tried_summary_of_a_run_of_three_steps_adds_up() {
     let result = deep();
     assert!(!result.stopped_early);
     assert_adds_up(result);
+}
+
+#[test]
+fn a_deep_path_reports_each_move_against_its_own_parent() {
+    let culets = assert_path_numbers(&floating_pentalume(), deep());
+    assert!(culets > 0, "the search shows a culet step");
 }
 
 #[test]

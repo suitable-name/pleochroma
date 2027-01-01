@@ -8,7 +8,7 @@
 //! to -- stored as JSON under `sessionStorage["pleochroma.guide.v1"]`.
 //!
 //! Only the position is stored, never a "done" moment: a step is judged from the design
-//! (`pleochroma_editor::guide::reached_completion`), and the restored design decides
+//! (`pleochroma_editor::guide::goal_met`), and the restored design decides
 //! again whether the restored step is already complete.
 
 use pleochroma_editor::guide::STEPS;
@@ -71,180 +71,39 @@ impl GuideProgress {
     }
 }
 
-/// The walkthrough lines reworded for the browser: `(desktop line, web line)`.
-///
-/// They are the lines of the shared walkthrough that name a desktop-only control or place.
-/// The shared `pleochroma_editor::guide::STEPS` stay the single source of the steps, their
-/// locks and their goals; only these sentences differ. A test pins that every desktop
-/// line still exists, so rewording one in the shared crate cannot silently drop its
-/// override.
-///
-/// The shared `pleochroma_editor::guide::Guide::for_platform` with `Platform::Web` carries the
-/// same wording as a per-step overlay. A test below checks that the walkthrough's overlay
-/// holds every pair of this table.
-pub const WEB_WORDING: &[(&str, &str)] = &[
-    (
-        "Choose File > New Design... in the command bar (or in the File menu at the top of the window).",
-        "Click New Design... on the start page (or File > New Design..., or Alt+N).",
-    ),
-    (
-        "Read the status strip at the bottom of the Tiers tab.",
-        "Read the status strip at the bottom of the window.",
-    ),
-    (
-        "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
-        "In Design Settings, set Material: Diamond.",
-    ),
-    (
-        "Set Material: Diamond. It applies at once.",
-        "Click Apply Material.",
-    ),
-    (
-        "The carat estimate uses the specific gravity of the material set in the Stone tab unless you type an override. The Girdle Width is the same value as the Stone tab's Girdle Width; it only changes how deep a colored stone's color looks, so a colorless Diamond looks the same. Click Skip Step if you do not need real units.",
-        "The carat estimate uses the specific gravity of the material set in Design Settings unless you type an override; neither changes the render. Click Skip Step if you do not need real units.",
-    ),
-    (
-        "Click Path-Traced above the picture to see the stone rendered in Diamond.",
-        "Switch to the Render tab to see the stone rendered in Diamond. Render Settings offers Path-Traced or the faster, deterministic Ray-Traced view.",
-    ),
-    (
-        "Save it with Save (Ctrl+S), or keep editing.",
-        "Save it with File > Save design (Ctrl+S), or keep editing.",
-    ),
-    (
-        "Continue with Chapter 8 of the manual: Deep Solve, Optimize, Adopt and Apply.",
-        "Try Design > Optimize angles and Retarget for material, or press ? for the keyboard shortcuts.",
-    ),
-    (
-        "Every control is unlocked again. Reopen this guide any time from Help > Guide: New Design Walkthrough.",
-        "Every control is unlocked again. Reopen this guide any time from Help > Guided walkthrough.",
-    ),
-];
-
-/// `desktop` as the browser build words it: its [`WEB_WORDING`] replacement, or `desktop`
-/// itself when the line needs none.
-#[must_use]
-pub fn web_wording(desktop: &str) -> &str {
-    WEB_WORDING
-        .iter()
-        .find(|(from, _)| *from == desktop)
-        .map_or(desktop, |(_, to)| to)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pleochroma_editor::guide::{
-        Guide, GuideCatalog, Platform, WEB_LESSONS, WORKED_EXAMPLE_ID, WebClass, WebFeature,
-        WebFeatures, web_text_problems,
+        GuideCatalog, WEB_LESSONS, WORKED_EXAMPLE_ID, WebLibrary, web_text_problems,
     };
-
-    /// Every text a learner reads on `guide`'s steps.
-    fn step_lines(guide: &Guide) -> Vec<String> {
-        let mut lines = Vec::new();
-        for step in &guide.steps {
-            lines.extend(step.actions.iter().cloned());
-            lines.push(step.intro.clone());
-            lines.push(step.why.clone());
-            lines.push(step.check.clone());
-        }
-        lines
-    }
-
-    #[test]
-    fn the_overlay_of_the_walkthrough_carries_every_web_wording_pair() {
-        let catalogue = GuideCatalog::new();
-        let desktop = catalogue
-            .guide_for(WORKED_EXAMPLE_ID, Platform::Desktop)
-            .expect("the catalog has the walkthrough");
-        let web = catalogue
-            .guide_for(WORKED_EXAMPLE_ID, Platform::Web)
-            .expect("the catalog has the walkthrough");
-        assert_eq!(desktop.steps.len(), web.steps.len(), "no step is omitted");
-        let (desktop_lines, web_lines) = (step_lines(&desktop), step_lines(&web));
-        for (from, to) in WEB_WORDING {
-            assert!(
-                desktop_lines.iter().any(|line| line == from),
-                "the desktop walkthrough lost {from:?}"
-            );
-            assert!(
-                web_lines.iter().any(|line| line == to),
-                "the web overlay of the walkthrough lost {to:?}"
-            );
-            assert!(
-                !web_lines.iter().any(|line| line == from),
-                "the web overlay still says {from:?}"
-            );
-        }
-    }
 
     #[test]
     fn no_offered_lesson_names_a_desktop_only_place_on_the_web() {
         let catalogue = GuideCatalog::new();
         let mut checked = 0;
-        for lesson in WEB_LESSONS
-            .iter()
-            .filter(|lesson| lesson.class != WebClass::C)
-        {
+        for lesson in WEB_LESSONS {
             let guide = catalogue
-                .web_guide(lesson.id, WebFeatures::ALL)
+                .web_guide(lesson.id, WebLibrary::Available)
                 .unwrap_or_else(|| panic!("{} is offered but not in the catalog", lesson.id));
-            let problems = web_text_problems(&guide, lesson.needs == Some(WebFeature::Library));
+            let problems = web_text_problems(&guide, lesson.needs_library);
             assert!(problems.is_empty(), "{problems:#?}");
             checked += 1;
         }
-        assert_eq!(checked, 56, "the offer is A + B + D lessons");
+        assert_eq!(
+            checked,
+            WEB_LESSONS.len(),
+            "every lesson of the offer table is checked"
+        );
     }
 
     #[test]
     fn the_web_walkthrough_text_is_clean_even_before_the_old_pin_looks() {
         let catalogue = GuideCatalog::new();
         let web = catalogue
-            .web_guide(WORKED_EXAMPLE_ID, WebFeatures::NONE)
+            .web_guide(WORKED_EXAMPLE_ID, WebLibrary::Unavailable)
             .expect("the walkthrough is offered without any feature");
         assert_eq!(web_text_problems(&web, false), [] as [String; 0]);
-    }
-
-    #[test]
-    fn every_reworded_line_still_exists_in_the_shared_steps() {
-        let mut lines: Vec<&str> = Vec::new();
-        for step in STEPS {
-            lines.extend(step.actions.iter().copied());
-            lines.push(step.why);
-            lines.push(step.intro);
-            lines.push(step.check);
-        }
-        for (from, to) in WEB_WORDING {
-            assert!(
-                lines.contains(from),
-                "the shared walkthrough no longer contains {from:?}: update WEB_WORDING"
-            );
-            assert_ne!(from, to);
-            assert_eq!(web_wording(from), *to);
-        }
-        assert_eq!(web_wording("Click Create."), "Click Create.");
-    }
-
-    #[test]
-    fn the_web_walkthrough_names_no_desktop_only_places() {
-        for step in STEPS {
-            for line in step.actions.iter().chain([&step.why, &step.intro]) {
-                let text = web_wording(line);
-                for desktop_only in [
-                    "Live Render",
-                    "Save (Ctrl+S)",
-                    "Chapter 8",
-                    "command bar (or File",
-                    "Yield Material",
-                ] {
-                    assert!(
-                        !text.contains(desktop_only),
-                        "step {:?} still says {desktop_only:?}: {text:?}",
-                        step.title
-                    );
-                }
-            }
-        }
     }
 
     #[test]

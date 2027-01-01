@@ -1,15 +1,19 @@
 import { Theme } from "../../theme.slint";
 import { LineEdit } from "std-widgets.slint";
 import { KitIcon, KitIcons, KitSegment } from "../kit/kit.slint";
-import { WrapText } from "fields.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { WrapText } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { RoughPlanModel } from "../../models/rough_plan.slint";
 
 // Small parts of the Rough Planner that the kit does not have. Every interactive one
 // carries a tooltip (`hint`), an accessible label and a keyboard path (Tab to it, Space or Enter
 // to press it), and draws from `Theme` so high contrast keeps working.
 
 // A captioned text field, 30 px tall, with an optional unit at the right. `committed` fires on
-// Enter and when the field loses focus after an edit, so its owner reacts once per edit (a typed
-// size must reach Rust before Plan is pressed).
+// Enter and when the field loses focus after an edit, so its owner reacts once per edit. A press
+// on a button does neither: every action of the planner first applies what is typed with
+// `settle_typed`. A field with an id (`field`) shows why its text was refused.
 // The preferred width is 0 so fields side by side share the row equally.
 export component PlanField inherits VerticalLayout {
     in property <string> label;
@@ -20,9 +24,16 @@ export component PlanField inherits VerticalLayout {
     in property <string> placeholder;
     in property <string> unit;
     in property <bool> editable: true;
-    in property <bool> invalid: false;
+    // The id the planner marks a refused text by, "" for a field that is never refused.
+    in property <string> field;
     in-out property <string> value;
     callback committed();
+    // The text typed so far, at every keystroke.
+    callback edited(string);
+
+    property <string> problem: RoughPlanModel.problem(root.field);
+    // The tooltip and the description: why the text was refused, else what the field means.
+    property <string> said: root.problem != "" ? root.problem : root.hint;
 
     // Set by a keystroke, cleared by the commit, so Enter followed by the focus loss it causes
     // reports one edit, not two.
@@ -42,7 +53,6 @@ export component PlanField inherits VerticalLayout {
     }
     Rectangle {
         height: 30px;
-        if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
         field_edit := LineEdit {
             x: 0px;
             y: 0px;
@@ -53,8 +63,14 @@ export component PlanField inherits VerticalLayout {
             placeholder-text: root.placeholder;
             enabled: root.editable;
             accessible-label: root.alabel != "" ? root.alabel : root.label;
-            accessible-description: root.hint;
-            edited(t) => { root.dirty = true; }
+            accessible-description: root.said;
+            edited(t) => {
+                root.dirty = true;
+                if root.problem != "" {
+                    RoughPlanModel.refused_field = "";
+                }
+                root.edited(t);
+            }
             accepted => {
                 if root.dirty {
                     root.dirty = false;
@@ -68,6 +84,7 @@ export component PlanField inherits VerticalLayout {
                 }
             }
         }
+        if root.said != "": Tooltip { TooltipText { text: @markdown("\{root.said}"); } }
         if root.unit != "": Text {
             // The style's clear button takes the right edge while the field is focused and has
             // text; the unit steps left of it.
@@ -79,7 +96,7 @@ export component PlanField inherits VerticalLayout {
             color: Theme.text-muted;
             vertical-alignment: center;
         }
-        if root.invalid: Rectangle {
+        if root.problem != "": Rectangle {
             border-radius: 7px;
             border-width: 1px;
             border-color: Theme.danger;
@@ -91,17 +108,19 @@ export component PlanField inherits VerticalLayout {
 export component LinkText inherits Rectangle {
     in property <string> text;
     in property <string> hint;
+    // Why the link is greyed out: one plain sentence, shown instead of the hint while it is off.
+    in property <string> reason;
     in property <bool> enabled: true;
     callback clicked();
 
     height: 24px;
     width: link_text.preferred-width + 8px;
     border-radius: 6px;
-    border-width: fs.has-focus ? 2px : 0px;
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
     accessible-role: AccessibleRole.button;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
@@ -109,31 +128,16 @@ export component LinkText inherits Rectangle {
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    fs := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
     link_text := Text {
         x: 4px;
         y: 0px;
         height: parent.height;
         text: root.text;
         font-size: 12px;
-        color: !root.enabled ? Theme.text-disabled : (touch.has-hover ? Theme.accent-cyan : Theme.accent-cyan-hover);
+        color: !root.enabled ? Theme.text-disabled : (press.has_hover ? Theme.accent-cyan : Theme.accent-cyan-hover);
         vertical-alignment: center;
     }
-    touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
+    press := KitPress { enabled: root.enabled; hint: root.hint; reason: root.reason; pressed => { root.clicked(); } }
 }
 
 // A 30 px number stepper: a minus button, the value, a plus button. Up and Down arrows step it
@@ -170,10 +174,10 @@ export component Stepper inherits Rectangle {
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     fs := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.UpArrow && root.can_inc {
                 root.increment();
                 return accept;
@@ -232,6 +236,7 @@ export component Stepper inherits Rectangle {
             }
         }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // One shape choice of step 1: an icon over a name, as a radio tile.
@@ -264,10 +269,10 @@ export component ShapeTile inherits Rectangle {
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     fs := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.picked();
                 return accept;
@@ -299,6 +304,7 @@ export component ShapeTile inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.picked(); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // A kit segment filling an equal share of a segment bar's width: the bars of two or three
@@ -345,7 +351,7 @@ export component Metric inherits VerticalLayout {
     }
     Rectangle {
         height: 18px;
-        if root.v != "": Tooltip { text: @markdown("\{root.v}"); }
+        if root.v != "": Tooltip { TooltipText { text: @markdown("\{root.v}"); } }
         Text {
             x: 0px;
             width: parent.width;
@@ -390,7 +396,7 @@ export component NoteChip inherits Rectangle {
     background: root.level == 1 ? Theme.toast-success-surface
         : (root.level == 2 ? Theme.surface-warning : (root.level == 3 ? Theme.danger-surface : Theme.bg-input));
     min-height: chip_lay.preferred-height;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     chip_lay := HorizontalLayout {
         padding-left: 8px;
         padding-right: 10px;

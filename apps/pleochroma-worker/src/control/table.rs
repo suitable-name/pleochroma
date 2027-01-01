@@ -19,7 +19,7 @@ use pleochroma_net::{
 use std::{
     collections::HashMap,
     net::{Shutdown, SocketAddr, TcpStream},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
     time::SystemTime,
 };
 
@@ -65,7 +65,7 @@ struct TableShared {
 
 impl TableShared {
     fn lock(&self) -> MutexGuard<'_, TableState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::blocks::lock::lock(&self.state)
     }
 
     fn publish(&self, event: &CoordinatorEvent) {
@@ -106,7 +106,9 @@ impl ConnectionTable {
         Self::build(Some(hub))
     }
 
-    /// An empty table that publishes nothing.
+    /// An empty table that publishes nothing: a test seam for tests that look at the table
+    /// alone, with no event stream to wait on.
+    #[cfg(test)]
     #[must_use]
     pub fn silent() -> Self {
         Self::build(None)
@@ -235,7 +237,9 @@ impl ConnectionTable {
             .collect()
     }
 
-    /// How many connections are listed.
+    /// How many connections are listed: a test seam, for the tests that prove an entry is
+    /// listed (and unlisted) at the moment its connection is.
+    #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
         self.shared
@@ -246,7 +250,8 @@ impl ConnectionTable {
             .count()
     }
 
-    /// Whether no connection is live.
+    /// Whether no connection is listed (test seam, see [`Self::len`]).
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -272,7 +277,9 @@ impl ConnectionTable {
     }
 
     /// Shuts down the one connection with table id `id`, in both directions. Returns
-    /// whether it was listed with a kill switch.
+    /// whether it had a kill switch. Like [`Self::kill`] and [`Self::kill_where`] it also
+    /// closes a connection that is not listed yet (a refused or revoked peer in the middle of
+    /// its handshake must be closable).
     #[must_use]
     pub fn kill_connection(&self, id: u64) -> bool {
         let state = self.shared.lock();
@@ -284,6 +291,25 @@ impl ConnectionTable {
                 let _ = stream.shutdown(Shutdown::Both);
                 true
             })
+    }
+
+    /// Shuts down every connection (listed or not yet listed) for which `refused` is true and
+    /// returns how many it shut down. The entries leave the table when their threads drop their
+    /// guards.
+    ///
+    /// `refused` runs under the table's lock: it must not call back into the table.
+    #[must_use]
+    pub fn kill_where(&self, mut refused: impl FnMut(&ConnectionInfo) -> bool) -> usize {
+        let state = self.shared.lock();
+        state
+            .entries
+            .values()
+            .filter(|entry| refused(&entry.info))
+            .filter_map(|entry| entry.kill.as_ref())
+            .inspect(|stream| {
+                let _ = stream.shutdown(Shutdown::Both);
+            })
+            .count()
     }
 
     /// Gives every live connection of `fp` the new display `name`.
@@ -361,7 +387,6 @@ mod tests {
     use std::{
         io::Read,
         net::{TcpListener, TcpStream},
-        thread,
         time::Duration,
     };
 
@@ -474,14 +499,11 @@ mod tests {
         assert_eq!(table.for_fingerprint(&[1; 32])[0].name, "Alpha");
         assert_eq!(table.for_fingerprint(&[2; 32])[0].name, "b");
 
-        let reader = thread::spawn(move || {
-            let mut byte = [0_u8; 1];
-            // Blocks until the kill switch closes the socket: the client never writes.
-            server_a.read(&mut byte)
-        });
-        thread::sleep(Duration::from_millis(100));
+        // The kill happens first, so the read answers at once: end of stream or an error.
+        // Without the kill it would block, because the client never writes.
         assert_eq!(table.kill(&[1; 32]), 1);
-        let outcome = reader.join().unwrap();
+        let mut byte = [0_u8; 1];
+        let outcome = server_a.read(&mut byte);
         assert!(matches!(outcome, Ok(0) | Err(_)), "{outcome:?}");
 
         // The other device's socket still works.
@@ -519,13 +541,9 @@ mod tests {
         let ids: Vec<u64> = table.list().iter().map(|info| info.id).collect();
         assert_eq!(ids.len(), 2);
 
-        let reader = thread::spawn(move || {
-            let mut byte = [0_u8; 1];
-            server_a.read(&mut byte)
-        });
-        thread::sleep(Duration::from_millis(100));
         assert!(table.kill_connection(ids[0]));
-        let outcome = reader.join().unwrap();
+        let mut byte = [0_u8; 1];
+        let outcome = server_a.read(&mut byte);
         assert!(matches!(outcome, Ok(0) | Err(_)), "{outcome:?}");
 
         client_b
@@ -539,5 +557,34 @@ mod tests {
         );
         assert!(!table.kill_connection(9_999));
         drop((a, b));
+    }
+
+    /// `kill_connection` closes a connection that is not listed yet, as its doc says;
+    /// an entry without a kill switch answers false.
+    #[test]
+    fn kill_connection_also_closes_a_connection_that_is_not_listed_yet() {
+        let table = ConnectionTable::silent();
+        let (_client, mut server) = pair();
+        let pending = table.insert(
+            "w".to_string(),
+            [4; 32],
+            PeerRole::Worker,
+            None,
+            server.try_clone().ok(),
+            false,
+        );
+        let bare = table.register("b".to_string(), [5; 32], PeerRole::Worker, None, None);
+        assert!(table.list().iter().all(|info| info.fingerprint != [4; 32]));
+
+        let pending_id = pending.id;
+        assert!(
+            table.kill_connection(pending_id),
+            "unlisted, with a kill switch"
+        );
+        let mut byte = [0_u8; 1];
+        let outcome = server.read(&mut byte);
+        assert!(matches!(outcome, Ok(0) | Err(_)), "{outcome:?}");
+        assert!(!table.kill_connection(bare.id), "no kill switch");
+        drop((pending, bare));
     }
 }

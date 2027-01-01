@@ -1,11 +1,11 @@
 //! Variant captures (an immutable copy of a design taken before any worker runs) and the
 //! stale-safe opening of a loaded variant.
-use crate::{app_state::AppState, design_state::DirtyScope, recipe_steps::Recipe};
+use crate::{app_state::AppState, design_state::DirtyScope, document};
 use pleochroma_cut_core::{
     Design,
-    native::{DesignExtras, LoadedDesign, design_to_string, try_gem_material_from_custom_snapshot},
+    native::{DesignExtras, LoadedDesign, design_to_string},
 };
-use pleochroma_editor::variants::{open_label, replacement_edit};
+use pleochroma_editor::variants::{ReplacementSource, open_label, replacement_edit};
 use pleochroma_web_core::custom_material::builtin_name_conflict;
 
 /// Installed-document stamp captured before any asynchronous vault access.
@@ -47,17 +47,19 @@ impl VariantCapture {
     /// when the design cannot be encoded.
     pub fn capture(state: &mut AppState, design: &Design) -> Result<Self, String> {
         crate::document::ensure_document_id(state);
+        // A variant is a file like any other: the material's own name, with its data.
         let custom = match design.material.name.as_deref() {
-            Some(name) if pleochroma_web_core::custom_material::builtin_name_conflict(name).is_none() => {
-                Some(state.props.snapshot_for(name).cloned().ok_or_else(|| {
+            Some(name) if builtin_name_conflict(name).is_none() => {
+                Some(document::snapshot_named(state, name).ok_or_else(|| {
                     format!("The custom material {name:?} is unavailable. Restore its recipe before saving this variant.")
                 })?)
             }
             _ => None,
         };
+        let written = document::native_named(state, design.clone());
         let text = design_to_string(
-            design,
-            state.document.printed_proportions.as_ref(),
+            &written,
+            state.session.printed_proportions().as_ref(),
             &DesignExtras {
                 custom_material: custom.as_ref(),
                 metadata: Some(&state.document.metadata),
@@ -73,55 +75,18 @@ impl VariantCapture {
     }
 }
 
-/// The catalogue entry a variant file would install, with the material's name: `None` when
-/// the variant needs no change (a built-in material, no recipe in the file, or the same
-/// recipe the catalogue already has).
-///
-/// # Errors
-///
-/// A message when the file's material data is out of range, so no material can be built
-/// from it.
-fn recipe_change(
-    state: &AppState,
-    loaded: &LoadedDesign,
-) -> Result<Option<(String, Recipe)>, String> {
-    let (Some(name), Some(snapshot)) = (
-        loaded.design.material.name.as_deref(),
-        loaded.restorable_custom_material.as_ref(),
-    ) else {
-        return Ok(None);
-    };
-    // A built-in's name resolves on its own; the file's data is never registered under it.
-    if builtin_name_conflict(name).is_some() {
-        return Ok(None);
-    }
-    if state.props.snapshot_for(name) == Some(snapshot) {
-        return Ok(None);
-    }
-    let material = try_gem_material_from_custom_snapshot(name, snapshot).map_err(|error| {
-        format!("This variant's material \"{name}\" cannot be restored: {error}")
-    })?;
-    Ok(Some((
-        name.to_owned(),
-        Recipe {
-            material,
-            snapshot: Some(snapshot.clone()),
-        },
-    )))
-}
-
 /// Opens a loaded variant as one labeled edit.
 ///
 /// Caller confirms replacing a dirty working copy before requesting the load.
-/// The family UUID and redo semantics stay put. A custom-material recipe the variant
-/// carries that differs from the catalogue's is installed as part of that same step (see
-/// [`crate::recipe_steps`]).
+/// The family UUID and redo semantics stay put. Custom-material data the variant carries
+/// that differs from the session's material of that name is the document's own, under
+/// "<name> (from design file)", as at an open: the step selects it and Undo selects the
+/// material before.
 ///
 /// # Errors
 ///
-/// A message when the design changed while the variant loaded, the replacement cannot be
-/// built or applied, or the variant carries another definition of a custom material but
-/// the same cutting design (there would be no step to undo).
+/// A message when the design changed while the variant loaded, or the replacement cannot be
+/// built or applied.
 pub fn open(
     state: &mut AppState,
     stamp: VariantStamp,
@@ -131,28 +96,27 @@ pub fn open(
     if !stamp.is_current(state) {
         return Err("The design changed while loading this variant. Open it again.".into());
     }
-    // A variant saved with another definition of a custom material than the catalogue
-    // holds brings that definition with it. The catalogue is not part of a design, so the
-    // change is recorded against the history step below (`recipe_steps`): Undo restores
-    // the old recipe with the old design, Redo the variant's with the variant.
-    let recipe = recipe_change(state, loaded)?;
-    let Some(edit) = replacement_edit(&state.session.design, &loaded.design)? else {
-        if recipe.is_some() {
-            return Err("This variant has the same cutting design but another definition of its custom material, so opening it would change no step to undo. Save the material under a new name first.".into());
-        }
-        return Ok(false);
-    };
+    let mut variant = loaded.design.clone();
+    let data = loaded.restorable_custom_material.clone();
+    let added = document::hold_stored_material(state, &mut variant, data);
     let before = state.session.current_generation();
-    state
-        .session
-        .try_apply_mapped(edit, Some(&open_label(name)))
-        .map_err(|error| error.to_string())?;
-    if let Some((material, recipe)) = recipe
-        && let Err(message) = crate::recipe_steps::record(state, &material, recipe)
-    {
-        // Take the step back so the design never names a recipe it does not have.
-        let _ = state.session.undo();
-        return Err(message);
+    let applied = replacement_edit(&state.session.design, &variant)
+        .map_err(|refusal| refusal.sentence(ReplacementSource::Variant))
+        .and_then(|edit| {
+            let Some(edit) = edit else {
+                return Ok(false);
+            };
+            state
+                .session
+                .try_apply_mapped(edit, Some(&open_label(name)))
+                .map_err(|error| error.to_string())?;
+            Ok(true)
+        });
+    if !matches!(applied, Ok(true)) {
+        if let Some(added) = added {
+            document::release_stored_material(state, &added);
+        }
+        return applied;
     }
     state.selected_tier = None;
     state.session.selected_concave = None;
@@ -168,7 +132,7 @@ pub fn open(
 mod tests {
     use super::*;
     use crate::{
-        design_props::{CustomMaterialInput, add_custom_material, set_stone_width},
+        design_props::{CustomMaterialInput, add_custom_material},
         platform_mock::MockPlatform,
     };
     use pleochroma_cut_core::{native::design_from_str, templates::TEMPLATES};
@@ -203,115 +167,89 @@ mod tests {
         design_from_str(&capture.text).expect("the saved text loads")
     }
 
-    fn zorbium_index(state: &AppState) -> f32 {
-        state
-            .props
-            .find_custom("Zorbium")
-            .expect("the material is in the catalog")
-            .dispersion
-            .n_d()
+    /// The selection name and the index of the data the design is cut from.
+    fn selected(state: &AppState) -> (String, f64) {
+        let name = state
+            .session
+            .design
+            .material
+            .name
+            .clone()
+            .expect("a material");
+        let data = document::snapshot_named(state, &name).expect("its data");
+        (name, data.mean_ri)
     }
 
+    /// Fails if a variant's other definition replaces the session's material, is not the one
+    /// the opened step selects, or survives Undo.
     #[test]
-    fn a_variant_with_another_recipe_installs_it_as_part_of_its_undoable_step() {
+    fn a_variant_with_another_recipe_is_the_documents_own_in_one_undoable_step() {
         let mut working = state_with_recipe("1.70");
-        let first = working
-            .props
-            .snapshot_for("Zorbium")
-            .cloned()
-            .expect("snapshot");
         let mut other = state_with_recipe("1.85");
         other.session.design.tiers[0].angle_deg += 2.0;
-        let second = other
-            .props
-            .snapshot_for("Zorbium")
-            .cloned()
-            .expect("snapshot");
-        assert_ne!(first, second);
         let loaded = variant_of(&mut other);
+        assert_eq!(loaded.design.material.name.as_deref(), Some("Zorbium"));
         let angle_before = working.session.design.tiers[0].angle_deg;
 
         let stamp = VariantStamp::capture(&working);
         assert_eq!(open(&mut working, stamp, &loaded, "Variant"), Ok(true));
-        assert!((zorbium_index(&working) - 1.85).abs() < 1e-4);
-        assert_eq!(working.props.snapshot_for("Zorbium"), Some(&second));
-        assert_ne!(working.session.design.tiers[0].angle_deg, angle_before);
+        let (name, index) = selected(&working);
+        assert_eq!(name, "Zorbium (from design file)");
+        assert!((index - 1.85).abs() < 1e-4);
+        let mine = working.props.snapshot_for("Zorbium").expect("kept");
+        assert!((mine.mean_ri - 1.70).abs() < 1e-4);
 
-        // Undo takes the design AND its recipe back; Redo brings both again.
         let _ = crate::design_state::undo(&mut working);
-        assert!((zorbium_index(&working) - 1.70).abs() < 1e-4);
-        assert_eq!(working.props.snapshot_for("Zorbium"), Some(&first));
+        assert_eq!(selected(&working).0, "Zorbium");
         assert_eq!(working.session.design.tiers[0].angle_deg, angle_before);
         let _ = crate::design_state::redo(&mut working);
-        assert!((zorbium_index(&working) - 1.85).abs() < 1e-4);
-        assert_eq!(working.props.snapshot_for("Zorbium"), Some(&second));
+        assert_eq!(selected(&working).0, "Zorbium (from design file)");
 
-        // A jump back does the same through the history list.
-        let back = working.session.history_position() - 1;
-        crate::history::jump_to(&mut working, back).expect("the jump replays");
-        assert_eq!(working.props.snapshot_for("Zorbium"), Some(&first));
-        let forward = working.session.history_position() + 1;
-        crate::history::jump_to(&mut working, forward).expect("the jump replays");
-        assert_eq!(working.props.snapshot_for("Zorbium"), Some(&second));
+        // Saved again as a variant, it names the material as files do and keeps its data.
+        let saved = variant_of(&mut working);
+        assert_eq!(saved.design.material.name.as_deref(), Some("Zorbium"));
+        let data = saved.restorable_custom_material.expect("carried");
+        assert!((data.mean_ri - 1.85).abs() < 1e-4);
     }
 
+    /// Fails if a variant that differs in its material's data alone cannot be opened.
     #[test]
-    fn a_new_edit_after_undo_drops_the_variants_recipe_with_its_redo_branch() {
+    fn the_same_design_with_another_recipe_opens_on_that_recipe() {
         let mut working = state_with_recipe("1.70");
-        let first = working
-            .props
-            .snapshot_for("Zorbium")
-            .cloned()
-            .expect("snapshot");
-        let mut other = state_with_recipe("1.85");
-        other.session.design.tiers[0].angle_deg += 2.0;
-        let loaded = variant_of(&mut other);
-        let stamp = VariantStamp::capture(&working);
-        open(&mut working, stamp, &loaded, "Variant").expect("opens");
-        let _ = crate::design_state::undo(&mut working);
-        assert_eq!(working.props.recipe_steps.len(), 1);
-
-        // Another edit ends the redo branch the variant lived on.
-        assert_eq!(set_stone_width(&mut working, "6.5"), Ok(true));
-        assert!(!crate::recipe_steps::sync(&mut working));
-        assert_eq!(
-            working.props.recipe_steps,
-            [] as [crate::recipe_steps::RecipeStep; 0]
-        );
-        assert_eq!(working.props.snapshot_for("Zorbium"), Some(&first));
-    }
-
-    #[test]
-    fn the_same_design_with_another_recipe_is_refused_not_half_applied() {
-        let mut working = state_with_recipe("1.70");
-        let first = working
-            .props
-            .snapshot_for("Zorbium")
-            .cloned()
-            .expect("snapshot");
         let mut other = state_with_recipe("1.85");
         let loaded = variant_of(&mut other);
         let stamp = VariantStamp::capture(&working);
-        let error = open(&mut working, stamp, &loaded, "Variant").expect_err("nothing to undo");
-        assert!(error.contains("another definition"), "{error}");
-        assert_eq!(working.props.snapshot_for("Zorbium"), Some(&first));
+        assert_eq!(open(&mut working, stamp, &loaded, "Variant"), Ok(true));
+        assert!((selected(&working).1 - 1.85).abs() < 1e-4);
+    }
+
+    /// Fails if a refused open speaks in the words of another action.
+    #[test]
+    fn a_variant_that_cannot_be_placed_is_refused_in_the_variants_words() {
+        let mut working = state_with_recipe("1.70");
+        let mut other = state_with_recipe("1.70");
+        let mut loaded = variant_of(&mut other);
+        let tier = loaded.design.tiers[0].clone();
+        loaded.design.tiers.push(tier);
+        working.session.design.ensure_tier_ids();
+        working.session.design.next_tier_id = u64::MAX;
+        let stamp = VariantStamp::capture(&working);
         assert_eq!(
-            working.props.recipe_steps,
-            [] as [crate::recipe_steps::RecipeStep; 0]
+            open(&mut working, stamp, &loaded, "Variant"),
+            Err("No new tier identity is available. Open the variant as its own design.".to_owned())
         );
     }
 
+    /// Fails if a variant with the session's own definition takes a copy of it.
     #[test]
-    fn a_variant_with_the_catalogues_own_recipe_records_no_recipe_step() {
+    fn a_variant_with_the_sessions_own_recipe_keeps_the_name() {
         let mut working = state_with_recipe("1.70");
         let mut other = state_with_recipe("1.70");
         other.session.design.tiers[0].angle_deg += 2.0;
         let loaded = variant_of(&mut other);
         let stamp = VariantStamp::capture(&working);
         assert_eq!(open(&mut working, stamp, &loaded, "Variant"), Ok(true));
-        assert_eq!(
-            working.props.recipe_steps,
-            [] as [crate::recipe_steps::RecipeStep; 0]
-        );
+        assert_eq!(selected(&working).0, "Zorbium");
+        assert!(working.document.carried.is_empty());
     }
 }

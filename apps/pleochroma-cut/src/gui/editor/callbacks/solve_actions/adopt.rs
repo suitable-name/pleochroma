@@ -10,6 +10,7 @@ use crate::{
             state::EditorState,
             view::{SolidLastSolved, refresh_editor_panel_stale, submit_preview_replan},
         },
+        messages::MessageKind,
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
     },
@@ -60,6 +61,9 @@ pub(in crate::gui::editor) fn setup_adopt_meet_callback(
             let Ok(index) = usize::try_from(index) else {
                 return;
             };
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
             let mut st = state.borrow_mut();
             // The pinned depth, read before the edit replaces it.
             let baseline = AdoptionBaseline::capture_one(&st.design, index);
@@ -84,7 +88,7 @@ pub(in crate::gui::editor) fn setup_adopt_meet_callback(
                     drop(st);
                     adoption_notice::announce(&ui, design, generation, baseline, Adopted::Tier);
                 }
-                Err(e) => show_toast(&ui, &e.to_string(), "error"),
+                Err(e) => show_toast(&ui, &e.to_string(), MessageKind::Error),
             }
         });
     });

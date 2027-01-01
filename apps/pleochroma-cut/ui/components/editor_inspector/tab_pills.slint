@@ -1,17 +1,18 @@
 import { Theme } from "../../theme.slint";
-import { EditorModel } from "../../models/editor.slint";
+import { EditorModel, LayoutPart } from "../../models/editor.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { HelpTopics } from "../../models/help.slint";
+import { PathsModel } from "../../models/paths.slint";
 import { GuideLockTip } from "../guide_lock.slint";
 import { HelpButton } from "../help_button.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One tab of the Inspector, a segment of the tab bar. It takes Tab and answers Space and Enter,
 // shows a ring while it has focus, and is a tab (picked or not) to a screen reader. `label` is
-// the name a screen reader, the harness and the lessons use; `text` is what shows (they differ
-// only for the Tier tab, which reads "Tiers"). `hint` says what the tab holds.
+// what shows and what a screen reader, the harness and the lessons use. `hint` says what the
+// tab holds.
 component InspectorTabPill inherits Rectangle {
     in property <string> label;
-    in property <string> text;
     // One plain sentence: what the tab is for. Shown as the tooltip while the tab is usable.
     in property <string> hint;
     in property <bool> active;
@@ -41,10 +42,10 @@ component InspectorTabPill inherits Rectangle {
         }
     }
 
-    if root.allowed && root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     pill_focus := FocusScope {
         enabled: root.allowed;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.clicked();
                 return accept;
@@ -56,12 +57,13 @@ component InspectorTabPill inherits Rectangle {
         enabled: root.allowed;
         clicked => { root.clicked(); }
     }
+    if root.allowed && root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     GuideLockTip { locked: !root.allowed; }
 
     pill_text := Text {
         x: 11px;
         height: parent.height;
-        text: root.text != "" ? root.text : root.label;
+        text: root.label;
         font-size: 11px;
         font-weight: root.active ? 700 : 600;
         color: root.active ? Theme.text-primary : Theme.text-secondary;
@@ -70,20 +72,28 @@ component InspectorTabPill inherits Rectangle {
 }
 
 // The Inspector's tab bar (`SectionHeader`'s right-side slot), with the manual button of the open
-// tab. `EditorModel.inspector_tab` (0 = Tiers, 1 = Preform, 2 = Optimize, 4 = History) is the tab
-// showing; 3 was the Schedule tab and is retired (its cut order is the Cutting Instructions page).
+// tab. `EditorModel.inspector_tab` (0 = Tier, 1 = Preform, 2 = Optimize, 4 = History) is the tab
+// showing.
 // Each tab also expands the section, so a switch made while it is collapsed is visible.
 export component InspectorTabPills inherits HorizontalLayout {
-    // Whether the Advanced interface shows. Kept for the caller; the four tabs show in both.
-    in property <bool> advanced;
     // Whether the Tier tab holds the concave form (its own manual page).
     in property <bool> concave_loaded;
     // The manual page for the open tab's "?" button. History keeps the topic of its own tab.
     property <string> tab_help_topic: EditorModel.inspector_tab == 0
         ? (root.concave_loaded ? HelpTopics.concave-tier : HelpTopics.tier-form)
         : EditorModel.inspector_tab == 1 ? HelpTopics.preform-tab
-        : EditorModel.inspector_tab == 2 ? HelpTopics.optimize-tab
+        : EditorModel.inspector_tab == 2 ? (PathsModel.active ? HelpTopics.design-paths : HelpTopics.optimize-tab)
         : HelpTopics.history;
+
+    // Opens tab `tab`. A folded section unfolds, and only that is the cutter's change of the
+    // layout.
+    function pick(tab: int) {
+        EditorModel.inspector_tab = tab;
+        if EditorModel.inspector_collapsed {
+            EditorModel.inspector_collapsed = false;
+            EditorModel.layout_edited(LayoutPart.inspector-fold);
+        }
+    }
 
     spacing: 6px;
     Rectangle {
@@ -100,12 +110,11 @@ export component InspectorTabPills inherits HorizontalLayout {
             spacing: 2px;
             InspectorTabPill {
                 label: "Tier";
-                text: "Tiers";
                 hint: "Add a tier, or edit the one selected in the table: its\nangle, what it meets, its name and its index positions.";
                 active: EditorModel.inspector_tab == 0;
                 allowed: GuideModel.allows_tier_form();
                 highlighted: GuideModel.highlight_target == "inspector_tier";
-                clicked => { EditorModel.inspector_tab = 0; EditorModel.inspector_collapsed = false; }
+                clicked => { root.pick(0); }
             }
             InspectorTabPill {
                 label: "Preform";
@@ -113,7 +122,7 @@ export component InspectorTabPills inherits HorizontalLayout {
                 active: EditorModel.inspector_tab == 1;
                 allowed: GuideModel.allows_preform_tab();
                 highlighted: GuideModel.highlight_target == "preform_tab";
-                clicked => { EditorModel.inspector_tab = 1; EditorModel.inspector_collapsed = false; }
+                clicked => { root.pick(1); }
             }
             InspectorTabPill {
                 label: "Optimize";
@@ -121,7 +130,7 @@ export component InspectorTabPills inherits HorizontalLayout {
                 active: EditorModel.inspector_tab == 2;
                 allowed: GuideModel.allows_advanced();
                 highlighted: GuideModel.highlight_target == "optimize_tab";
-                clicked => { EditorModel.inspector_tab = 2; EditorModel.inspector_collapsed = false; }
+                clicked => { root.pick(2); }
             }
             InspectorTabPill {
                 label: "History";
@@ -129,7 +138,7 @@ export component InspectorTabPills inherits HorizontalLayout {
                 active: EditorModel.inspector_tab == 4;
                 allowed: GuideModel.allows_history();
                 highlighted: GuideModel.highlight_target == "history_tab";
-                clicked => { EditorModel.inspector_tab = 4; EditorModel.inspector_collapsed = false; }
+                clicked => { root.pick(4); }
             }
         }
     }
@@ -143,7 +152,7 @@ export component InspectorTabPills inherits HorizontalLayout {
             hint: EditorModel.inspector_tab == 0
                 ? (root.concave_loaded ? "Open the manual page on adding a concave tier" : "Open the manual page on the tier form")
                 : EditorModel.inspector_tab == 1 ? "Open the manual page on the Preform tab"
-                : EditorModel.inspector_tab == 2 ? "Open the manual page on Optimize"
+                : EditorModel.inspector_tab == 2 ? (PathsModel.active ? "Open the manual page on Design Paths" : "Open the manual page on Optimize")
                 : "Open the manual page on the History tab, saved variants and trials";
         }
     }

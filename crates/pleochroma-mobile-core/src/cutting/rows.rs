@@ -60,9 +60,11 @@ pub fn angle_text(step: &CuttingStep) -> String {
 }
 
 /// The row's notes: the step's own note, or a concave tier's tool line when it has none.
-fn row_notes(step: &CuttingStep) -> String {
+pub(super) fn row_notes(step: &CuttingStep) -> String {
     if step.notes.is_empty() {
-        step.tool_line.clone().unwrap_or_default()
+        step.tool_line
+            .as_ref()
+            .map_or_else(String::new, |tool| format!("Tool {tool}"))
     } else {
         step.notes.clone()
     }

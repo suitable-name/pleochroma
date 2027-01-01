@@ -1,4 +1,4 @@
-//! The command table: every action the palette can run.
+//! The command table: the commands the palette, the menus and the keys run.
 //!
 //! **Adding a command is one entry in [`COMMANDS`].** Give it a unique `id`, the name users
 //! already know from the menu or button, a few search keywords, its key combination if it
@@ -11,19 +11,21 @@
 
 mod requires;
 
-use super::{
-    registry::{Category, Command, command},
-    rules::Check,
-    run,
-    state::GuideGroup,
-};
+use super::{registry::Run, run};
 use crate::MainWindow;
+use pleochroma_editor::{
+    commands::{
+        registry::{Category, Command, command},
+        rules::Check,
+        state::GuideGroup,
+    },
+    long_jobs::LongJob,
+};
 use requires::{
-    ADVANCED, ADVANCED_DESIGN, CHECK_SET, CONCAVE_TIER, DEEP_SOLVE, EDITOR, FILE_OPS,
-    FILE_OPS_DESIGN, FILE_OPS_LIBRARY, HISTORY_DESIGN, JOBS_BACK_TO_VIEW, JOBS_LOAD_VIEW,
-    JOBS_UPDATE_FROM_VIEW, LIBRARY_SELECTED, MATERIAL_EDITOR, NEW_DESIGN, NONE, OPTIMIZE, REDO,
-    RI_CHART, RI_RANGE_BATCH, SOLVE, SOLVE_SETTING, TIER_ACTION, TIER_BUILDER, TIER_BUILDER_ROW,
-    TIER_FORM, TIER_TABLE, TO_ADVANCED, TO_SIMPLE, UNDO, VIEW_TABS,
+    ADVANCED, ADVANCED_DESIGN, CONCAVE_TIER, CUTTING_MODE, DEEP_SOLVE, EXPLORE_PATHS, EXPORT_RENDER,
+    FILE_OPS, FILE_OPS_DESIGN, FILE_OPS_LIBRARY, HISTORY_VIEWS_DESIGN, MATERIAL_EDITOR, NEW_DESIGN,
+    NONE, OPTIMIZE, PANEL, PANEL_ADVANCED, REDO, RI_RANGE_BATCH, SOLVE, SOLVE_SETTING, TIER_ACTION,
+    TIER_BUILDER, TIER_BUILDER_ROW, TIER_FORM, TIER_TABLE, TILT_CURVES, TO_ADVANCED, TO_SIMPLE, UNDO,
 };
 use slint::ComponentHandle as _;
 
@@ -45,11 +47,12 @@ macro_rules! set {
     };
 }
 
-#[path = "table_view.rs"]
+mod table_help;
+mod table_library;
 mod table_view;
 
 /// Every palette command, in the order equal search scores keep.
-pub static COMMANDS: &[Command] = &[
+pub static COMMANDS: &[Command<Run>] = &[
     // --- File -------------------------------------------------------------------------
     command(
         "file.new",
@@ -93,7 +96,7 @@ pub static COMMANDS: &[Command] = &[
         Category::File,
         "named copy branch version alternative keep try library",
         None,
-        HISTORY_DESIGN,
+        HISTORY_VIEWS_DESIGN,
         run::save_variant,
     ),
     command(
@@ -107,7 +110,7 @@ pub static COMMANDS: &[Command] = &[
     ),
     command(
         "file.export_asc",
-        "Export Edited .asc",
+        "Export Edited .asc...",
         Category::File,
         "gemcad text export save",
         None,
@@ -118,10 +121,19 @@ pub static COMMANDS: &[Command] = &[
         "file.export_gcs",
         "Export as Gem Cut Studio (.gcs)...",
         Category::File,
-        "experimental export gcs save",
+        "export gcs save",
         None,
         FILE_OPS_DESIGN,
         call!(EditorModel.invoke_export_gcs),
+    ),
+    command(
+        "file.copy_instructions",
+        "Copy Cutting Instructions",
+        Category::File,
+        "schedule steps table tsv clipboard",
+        None,
+        &[Check::Editor, Check::Design, Check::InstructionsReady],
+        run::copy_cutting_instructions,
     ),
     command(
         "file.export_cutting_sheet",
@@ -184,14 +196,14 @@ pub static COMMANDS: &[Command] = &[
         Category::Edit,
         "trials try keep remember compare restore history",
         Some("Ctrl+Shift+K"),
-        HISTORY_DESIGN,
+        HISTORY_VIEWS_DESIGN,
         call!(TrialsModel.invoke_keep_trial),
     ),
     command(
         "edit.edit_as_text",
-        "Edit Instructions as Text...",
+        "Edit as Text...",
         Category::Edit,
-        "raw asc text cutting instructions lines type write compare",
+        "edit instructions raw asc text cutting lines type write compare",
         None,
         ADVANCED_DESIGN,
         call!(RawTextModel.invoke_open),
@@ -358,7 +370,7 @@ pub static COMMANDS: &[Command] = &[
         Category::Tiers,
         "search find tier table",
         Some("Ctrl+Shift+F"),
-        &[Check::EditView],
+        PANEL_ADVANCED,
         run::focus_tier_filter,
     ),
     command(
@@ -382,9 +394,9 @@ pub static COMMANDS: &[Command] = &[
     ),
     command(
         "solve.abandon",
-        "Abandon Solve",
+        "Cancel Solve",
         Category::Solve,
-        "cancel stop",
+        "abandon stop",
         None,
         &[Check::SolveRunning],
         call!(EditorModel.invoke_solve_cancel),
@@ -431,7 +443,7 @@ pub static COMMANDS: &[Command] = &[
         Category::Solve,
         "paths design weakness pattern center flat structural facets ways forward",
         None,
-        OPTIMIZE,
+        EXPLORE_PATHS,
         run::explore_paths,
     ),
     command(
@@ -445,7 +457,7 @@ pub static COMMANDS: &[Command] = &[
     ),
     command(
         "solve.snapshot",
-        "Set Baseline",
+        "Set as Baseline",
         Category::Solve,
         "capture remember state compare later snapshot",
         None,
@@ -471,7 +483,7 @@ pub static COMMANDS: &[Command] = &[
         Category::Solve,
         "brilliance windowing extinction performance",
         None,
-        ADVANCED_DESIGN,
+        TILT_CURVES,
         call!(EditorModel.invoke_compute_tilt_curves_for_open_design),
     ),
     command(
@@ -544,7 +556,7 @@ pub static COMMANDS: &[Command] = &[
         Category::Tools,
         "cut cutting steps step by step walk through done progress mark bench tick indices",
         None,
-        ADVANCED_DESIGN,
+        CUTTING_MODE,
         call!(CuttingModeModel.invoke_open_cutting_mode),
     ),
     command(
@@ -553,7 +565,7 @@ pub static COMMANDS: &[Command] = &[
         Category::Tools,
         "library thumbnails batch pictures",
         None,
-        &[Check::PreviewBatchIdle],
+        &[Check::CanStart(LongJob::PreviewBatch)],
         call!(LibraryModel.invoke_regenerate_all_previews),
     ),
     command(
@@ -562,7 +574,7 @@ pub static COMMANDS: &[Command] = &[
         Category::Tools,
         "library batch performance",
         None,
-        &[Check::TiltBatchIdle],
+        &[Check::CanStart(LongJob::TiltBatch)],
         call!(LibraryModel.invoke_regenerate_all_tilt_curves),
     ),
     command(
@@ -580,17 +592,36 @@ pub static COMMANDS: &[Command] = &[
         Category::Tools,
         "library batch pictures performance",
         None,
-        &[Check::PreviewBatchIdle, Check::TiltBatchIdle],
+        &[
+            Check::CanStart(LongJob::PreviewBatch),
+            Check::CanStart(LongJob::TiltBatch),
+        ],
         call!(LibraryModel.invoke_regenerate_all_previews_and_tilt_curves),
     ),
     command(
-        "tools.tilt_chart",
-        "Show Tilt Performance Chart",
+        "library.show_batch",
+        "Show the Running Library Batch",
         Category::Tools,
-        "tilt curve graph brilliance windowing extinction",
+        "library batch hidden progress previews tilt curves",
         None,
-        NONE,
-        call!(TiltModel.invoke_toggle_dialog),
+        &[Check::BatchHidden],
+        call!(LibraryBatchModel.invoke_show),
+    ),
+    table_library::generate_previews(),
+    table_library::compute_tilt_curves(),
+    table_library::toggle_ignored(),
+    table_library::toggle_planner(),
+    table_library::delete_selected(),
+    table_library::reload(),
+    table_library::remote_rendering(),
+    command(
+        "tools.tilt_chart",
+        "Tilt Chart",
+        Category::Tools,
+        "show tilt performance curve graph tilt curve brilliance windowing extinction",
+        None,
+        ADVANCED,
+        call!(TiltModel.invoke_open_dialog),
     ),
     command(
         "tools.material_editor",
@@ -599,7 +630,7 @@ pub static COMMANDS: &[Command] = &[
         "custom material refractive index color",
         None,
         MATERIAL_EDITOR,
-        set!(ViewportModel.set_material_editor_open(true)),
+        call!(ViewportModel.invoke_open_material_editor),
     ),
     // The side panel's look tabs (Stone / Lighting & Environment / Render & Output), on the
     // Design place. "Render Settings..." is an alias of Render & Output, so the palette finds it
@@ -610,7 +641,7 @@ pub static COMMANDS: &[Command] = &[
         Category::View,
         "stone size width material effects inclusion haze crystal axis frosted girdle edge rounding parameters side panel",
         Some("Ctrl+Alt+1"),
-        VIEW_TABS,
+        PANEL,
         run::open_stone_properties,
     ),
     command(
@@ -619,7 +650,7 @@ pub static COMMANDS: &[Command] = &[
         Category::View,
         "light lighting exposure backdrop tray hdr environment map glare head shadow presets parameters side panel",
         Some("Ctrl+Alt+2"),
-        VIEW_TABS,
+        PANEL,
         run::open_lighting_and_environment,
     ),
     command(
@@ -628,16 +659,16 @@ pub static COMMANDS: &[Command] = &[
         Category::View,
         "quality samples bounces resolution compute denoise thumbnails live render parameters side panel",
         Some("Ctrl+Alt+3"),
-        VIEW_TABS,
+        PANEL,
         run::open_render_and_output,
     ),
     command(
         "tools.render_settings",
         "Render Settings...",
-        Category::Tools,
+        Category::View,
         "quality samples bounces live render alias of render and output",
         None,
-        VIEW_TABS,
+        PANEL,
         run::open_render_and_output,
     ),
     command(
@@ -646,136 +677,25 @@ pub static COMMANDS: &[Command] = &[
         Category::Tools,
         "high resolution picture save render",
         None,
-        VIEW_TABS,
+        EXPORT_RENDER,
         run::open_render_export,
     ),
-    // --- Render jobs and the material's RI range ---------------------------------------
-    command(
-        "jobs.load_view",
-        "Load Job View...",
-        Category::Tools,
-        "render job queue show look camera lighting pick view of a job",
-        None,
-        JOBS_LOAD_VIEW,
-        |ui: &MainWindow| {
-            let jobs = ui.global::<crate::RenderJobsModel>();
-            jobs.set_panel_open(true);
-            jobs.set_pick_view_mode(true);
-        },
-    ),
-    command(
-        "jobs.back_to_my_view",
-        "Back to My View",
-        Category::Tools,
-        "render job view return normal look end",
-        None,
-        JOBS_BACK_TO_VIEW,
-        run::back_to_my_view,
-    ),
-    command(
-        "jobs.update_from_view",
-        "Update Job from This View",
-        Category::Tools,
-        "render job view save camera lighting capture queue",
-        None,
-        JOBS_UPDATE_FROM_VIEW,
-        run::update_job_from_view,
-    ),
-    command(
-        "material.ri_chart",
-        "RI Chart...",
-        Category::Tools,
-        "refractive index material range windowing brilliance extinction graph",
-        None,
-        RI_CHART,
-        call!(RiChartModel.invoke_open_chart),
-    ),
-    command(
-        "material.queue_check_set",
-        "Queue Material Check Set",
-        Category::Tools,
-        "refractive index material render jobs queue several stones compare",
-        None,
-        CHECK_SET,
-        call!(RiChartModel.invoke_queue_check_set),
-    ),
+    table_library::render_jobs(),
+    table_library::jobs_load_view(),
+    table_library::jobs_back_to_my_view(),
+    table_library::jobs_update_from_view(),
+    table_library::material_ri_chart(),
+    table_library::material_queue_check_set(),
     // --- Help -------------------------------------------------------------------------
-    command(
-        "help.manual",
-        "User Manual",
-        Category::Help,
-        "documentation help read",
-        None,
-        NONE,
-        |ui: &MainWindow| ui.invoke_open_user_manual(),
-    ),
-    command(
-        "help.context",
-        "Help for This Screen",
-        Category::Help,
-        "manual page this panel context f1 what is this",
-        Some("F1"),
-        NONE,
-        |ui: &MainWindow| crate::gui::help::context::open_context_help(ui),
-    ),
-    command(
-        "help.shortcuts",
-        "Keyboard Shortcuts",
-        Category::Help,
-        "keys keybindings hotkeys",
-        Some("?"),
-        NONE,
-        set!(ShortcutsModel.set_open(true)),
-    ),
-    command(
-        "help.material_reference",
-        "Material Reference...",
-        Category::Help,
-        "materials table gem data hardness toughness cleavage refractive index dispersion specific gravity density curves spectra colors compare",
-        None,
-        NONE,
-        |ui: &MainWindow| {
-            // An empty name opens the table on the current material.
-            ui.global::<crate::EditorModel>()
-                .invoke_open_material_reference("".into());
-        },
-    ),
-    command(
-        "help.guide",
-        "Guide: New Design Walkthrough",
-        Category::Help,
-        "tutorial worked example learn",
-        None,
-        EDITOR,
-        call!(GuideModel.invoke_start),
-    ),
-    command(
-        "help.tutorials",
-        "Tutorials...",
-        Category::Help,
-        "tutorial guide lesson learn how to browse",
-        None,
-        NONE,
-        call!(TutorialsModel.invoke_open_browser),
-    ),
-    command(
-        "help.build_library_design",
-        "Build the Selected Library Design",
-        Category::Help,
-        "tutorial lesson rebuild library design step by step learn recreate guide",
-        None,
-        LIBRARY_SELECTED,
-        call!(BuildDesignModel.invoke_start_selected),
-    ),
-    command(
-        "help.welcome_tour",
-        "Welcome Tour",
-        Category::Help,
-        "tour introduction welcome first start learn",
-        None,
-        NONE,
-        set!(PreferencesModel.set_first_run_tour_pending(true)),
-    ),
+    table_help::help_manual(),
+    table_help::help_context(),
+    table_help::help_glossary(),
+    table_help::help_shortcuts(),
+    table_help::help_material_reference(),
+    table_help::help_guide(),
+    table_help::help_tutorials(),
+    table_help::help_build_library_design(),
+    table_help::help_welcome_tour(),
 ];
 
 #[cfg(test)]

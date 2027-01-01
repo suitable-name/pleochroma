@@ -5,12 +5,53 @@
 //! Pure data and logic (no Slint). The UI reads these constants through a model property,
 //! so no Slint file keeps its own copy.
 
-use super::remote_endpoint::{ExportTransfer, TiltVideoCompute};
+use super::{
+    normalization::{Corrections, set},
+    remote_endpoint::{ExportTransfer, TiltVideoCompute},
+};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------------------
 // The one bounce ladder.
 // ---------------------------------------------------------------------------------------
+
+/// Smallest still export dimension in pixels.
+pub const MIN_EXPORT_DIM: u32 = 16;
+/// Largest still or video export dimension in pixels.
+pub const MAX_EXPORT_DIM: u32 = 8192;
+/// Smallest custom tilt video dimension in pixels.
+pub const MIN_VIDEO_DIM: u32 = 128;
+/// Tilt video's Custom resolution entry, after its fixed sizes.
+pub const CUSTOM_VIDEO_RESOLUTION_INDEX: i32 = 12;
+
+pub fn video_dimension(dim: u32) -> u32 {
+    dim.clamp(MIN_VIDEO_DIM, MAX_EXPORT_DIM) & !1
+}
+
+/// The one verdict on an output size, shared by the direct still export and the job editor.
+///
+/// `None` when `width` x `height` is allowed; otherwise the sentence that says why. A video is
+/// held to the larger video minimum ([`MIN_VIDEO_DIM`]), a still to [`MIN_EXPORT_DIM`]; both
+/// stop at [`MAX_EXPORT_DIM`]. The Slint size fields take their bounds from the same constants
+/// (`SettingsModel`), so a field and this verdict never disagree.
+#[must_use]
+pub fn output_size_problem(width: u32, height: u32, video: bool) -> Option<String> {
+    let minimum = if video { MIN_VIDEO_DIM } else { MIN_EXPORT_DIM };
+    if width < minimum || height < minimum {
+        let what = if video { "video" } else { "export" };
+        return Some(format!("Minimum {what} size is {minimum}x{minimum} px."));
+    }
+    if width > MAX_EXPORT_DIM || height > MAX_EXPORT_DIM {
+        return Some(format!(
+            "Maximum export size is {MAX_EXPORT_DIM}x{MAX_EXPORT_DIM} px (requested {width}x{height})."
+        ));
+    }
+    None
+}
+/// Smallest accepted ray bounce cap.
+pub const MIN_EXPORT_BOUNCES: u32 = 1;
+/// Largest useful ray bounce cap.
+pub const MAX_EXPORT_BOUNCES: u32 = 128;
 
 /// The bounce-count rungs of every bounce picker (live view, still export, tilt video), in
 /// pill order.
@@ -34,6 +75,26 @@ pub const fn bounce_index(bounces: u32) -> usize {
         i += 1;
     }
     best_idx
+}
+
+/// The exact picker index, with -1 reserved for the displayed custom value.
+#[must_use]
+pub fn exact_bounce_index(value: u32) -> i32 {
+    BOUNCE_LADDER
+        .iter()
+        .position(|&bounce| bounce == value)
+        .and_then(|index| i32::try_from(index).ok())
+        .unwrap_or(-1)
+}
+
+pub fn displayed_bounce_cap(index: i32, custom: i32) -> u32 {
+    if index == -1 {
+        u32::try_from(custom)
+            .unwrap_or_default()
+            .clamp(MIN_EXPORT_BOUNCES, MAX_EXPORT_BOUNCES)
+    } else {
+        nearest_bounce_cap(index)
+    }
 }
 
 /// The rung value at pill `index`, an out-of-range index limited to the ends (a negative
@@ -83,28 +144,31 @@ pub const fn clamp_exponent(exponent: u32, range: (u32, u32)) -> u32 {
 // Remote availability.
 // ---------------------------------------------------------------------------------------
 
-/// What the app knows about the remote.
+/// What a remote choice says while no coordinator is set up.
+pub const SET_UP_COORDINATOR: &str = "Set up a coordinator in File > Remote Rendering... first.";
+
+/// What the app knows about the coordinator.
 ///
 /// Pickers that only need a target to exist (live compute, the tilt-video pill, job scripts)
 /// read [`Self::configured`]. The still export probes before it starts, so it also requires
 /// [`Self::reachable_render_capable`]; see [`Self::disabled_reason`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RemoteAvailability {
-    /// A remote endpoint is set up in the settings.
+    /// A coordinator is set up in the settings.
     pub configured: bool,
-    /// The last probe found the remote reachable AND render-capable (not library-only).
+    /// The last probe found the coordinator reachable AND render-capable (not library-only).
     /// Meaningless (and `false`) while nothing is configured.
     pub reachable_render_capable: bool,
 }
 
 impl RemoteAvailability {
-    /// No remote at all.
+    /// No coordinator at all.
     pub const NONE: Self = Self {
         configured: false,
         reachable_render_capable: false,
     };
 
-    /// A configured remote whose probe has not found it usable (yet).
+    /// A configured coordinator whose probe has not found it usable (yet).
     #[must_use]
     pub const fn configured_only() -> Self {
         Self {
@@ -113,19 +177,13 @@ impl RemoteAvailability {
         }
     }
 
-    /// The tooltip for a remote-only choice that is greyed out, `None` when it is offered.
-    /// `probed` says whether this surface probes at all (the still export does, the live
-    /// picker does not and therefore never blames reachability).
+    /// Why a remote choice is greyed out; `None` when it is offered.
     #[must_use]
-    pub const fn disabled_reason(self, probed: bool) -> Option<&'static str> {
-        if !self.configured {
-            Some("No remote is configured. Add one in the Remote dialog.")
-        } else if probed && !self.reachable_render_capable {
-            Some(
-                "The remote is configured but was not reachable and render-capable when last checked.",
-            )
-        } else {
+    pub const fn disabled_reason(self) -> Option<&'static str> {
+        if self.configured {
             None
+        } else {
+            Some(SET_UP_COORDINATOR)
         }
     }
 }
@@ -134,13 +192,46 @@ impl RemoteAvailability {
 // Output defaults.
 // ---------------------------------------------------------------------------------------
 
+/// The fixed sizes of the still export, by `StillOutput::size_preset`; any other index is the
+/// custom size.
+pub const STILL_SIZES: [(u32, u32); 2] = [(1920, 1080), (3840, 2160)];
+
+/// The picture size of the size preset `preset`, with `custom` as the custom size.
+#[must_use]
+pub fn still_size(preset: i32, custom: (u32, u32)) -> (u32, u32) {
+    usize::try_from(preset)
+        .ok()
+        .and_then(|at| STILL_SIZES.get(at))
+        .copied()
+        .unwrap_or(custom)
+}
+
+/// The index of `size` in [`STILL_SIZES`], or the table's length for a custom size.
+#[must_use]
+pub fn still_size_preset(size: (u32, u32)) -> i32 {
+    let at = STILL_SIZES
+        .iter()
+        .position(|&fixed| fixed == size)
+        .unwrap_or(STILL_SIZES.len());
+    i32::try_from(at).unwrap_or(i32::MAX)
+}
+
+/// Samples per pixel of a still: the anti-aliasing taps of a Ray-Traced picture, else 2 to the
+/// power of `exponent`.
+///
+/// The exponent is cut at 30.
+#[must_use]
+pub fn still_samples(engine: pleochroma::renderer::engine::EngineSpec, exponent: u32) -> u32 {
+    if engine.is_ray() {
+        u32::from(engine.ray.sanitized().aa_taps)
+    } else {
+        1 << exponent.min(30)
+    }
+}
+
 /// The still export dialog's persisted values: it seeds its controls from them when it
 /// opens and writes the values back when an export starts and when the dialog closes ("last
 /// used").
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent switches of the dialog, not a state machine"
-)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StillOutput {
@@ -172,12 +263,6 @@ pub struct StillOutput {
     pub path_cache: bool,
     /// "Keep for Re-Renders" check box (`ExportModel.keep_path_cache`): write the cache to disk.
     pub keep_path_cache: bool,
-    /// "Beam Tracing (Faceted Stones)" check box (`ExportModel.beam`). Read and written in every
-    /// build; only a build with the `beam` feature offers the box and acts on it.
-    pub beam: bool,
-    /// "Keep Beams for Re-Renders" check box (`ExportModel.keep_beams`): store the beams on disk.
-    /// Read and written in every build; only a build with the `beam` feature acts on it.
-    pub keep_beams: bool,
 }
 
 impl Default for StillOutput {
@@ -202,9 +287,21 @@ impl Default for StillOutput {
             target_noise_index: default_target_noise_index(),
             path_cache: false,
             keep_path_cache: false,
-            beam: false,
-            keep_beams: false,
         }
+    }
+}
+
+impl StillOutput {
+    /// Width and height of the picture in pixels.
+    #[must_use]
+    pub fn picture_size(&self) -> (u32, u32) {
+        still_size(self.size_preset, (self.custom_width, self.custom_height))
+    }
+
+    /// Samples per pixel of the picture ([`still_samples`]).
+    #[must_use]
+    pub fn picture_samples(&self) -> u32 {
+        still_samples(self.engine, self.sample_exponent)
     }
 }
 
@@ -226,10 +323,10 @@ pub fn clamp_target_noise_index(index: i32) -> i32 {
 /// that starts or is added to the queue, and closing the Tilt Performance dialog, write them).
 /// The compute pill is NOT repeated here: it already persists as
 /// `AppSettings::tilt_video_compute_target`.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent switches of the section, not a state machine"
-)]
+///
+/// The switches sit in three groups ([`TiltVideoLabels`], [`TiltVideoMetrics`],
+/// [`TiltVideoAccel`]) that are `#[serde(flatten)]`ed into the table, so every key stays where
+/// the file has always held it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TiltVideoOutput {
@@ -247,7 +344,7 @@ pub struct TiltVideoOutput {
     pub sample_exponent: u32,
     /// Maximum ray bounces (a [`BOUNCE_LADDER`] rung value).
     pub bounces: u32,
-    /// Colour space index, as for [`StillOutput::color_space_index`].
+    /// Color space index, as for [`StillOutput::color_space_index`].
     pub color_space_index: i32,
     /// Transfer choice; `None` follows the remote endpoint's own `export_transfer`.
     pub transfer: Option<ExportTransfer>,
@@ -257,30 +354,24 @@ pub struct TiltVideoOutput {
     pub start_angle_deg: i32,
     /// The sweep's End angle in degrees, -90..=90.
     pub end_angle_deg: i32,
-    /// The step between frames in hundredths of a degree, within
-    /// [`TILT_STEP_HUNDREDTHS_RANGE`] (0.01..=5.0 degrees). Whole numbers keep these settings
-    /// `Eq` and read a typed step back exactly.
-    pub step_hundredths_deg: u32,
+    /// The step between frames in whole millionths of a degree. `None`: not stored yet. Whole
+    /// numbers keep these settings `Eq` and read a typed step back exactly.
+    pub step_millionths_deg: Option<u32>,
+    /// The step in hundredths of a degree, as a file without the key above holds it. Read,
+    /// never written.
+    #[serde(rename = "step_hundredths_deg", skip_serializing)]
+    pub step_in_hundredths: Option<u32>,
     /// `TiltVideoExportModel.fps_index`: 0 = 24, 1 = 30, 2 = 60 frames per second.
     pub fps_index: i32,
     /// The chosen axis chips, as indices into `PROFILE_AZIMUTHS_DEG`, in the order the video
     /// plays them. Empty means the axis selected in the chart, alone.
     pub axes: Vec<u8>,
-    /// "Turn Stone 90°": every frame turned a quarter turn, so a long stone lies the other way
-    /// in the picture.
-    pub quarter_turn: bool,
-    /// "Show Performance Values" on every frame.
-    pub show_values: bool,
-    /// The brilliance reading among the shown values.
-    pub metric_brilliance: bool,
-    /// The windowing reading among the shown values.
-    pub metric_windowing: bool,
-    /// The extinction reading among the shown values.
-    pub metric_extinction: bool,
-    /// The tilt brilliance score among the shown values.
-    pub metric_tilt_brilliance: bool,
-    /// The tilt angle among the shown values.
-    pub metric_angle: bool,
+    /// What every frame says about the picture (stored flat in the table).
+    #[serde(flatten)]
+    pub labels: TiltVideoLabels,
+    /// The readings among the shown values (stored flat in the table).
+    #[serde(flatten)]
+    pub metrics: TiltVideoMetrics,
     /// "Keep PNG Frames After Muxing".
     pub keep_frames: bool,
     /// "Stone Shadow" in every frame (`TiltVideoExportModel.stone_shadow`). Off by default and in
@@ -289,22 +380,111 @@ pub struct TiltVideoOutput {
     /// "Tray Reflection" in every frame (`TiltVideoExportModel.tray_reflection`). Off by default
     /// and in a settings file written before the option existed.
     pub tray_reflection: bool,
-    /// "Adaptive Sampling" check box (`TiltVideoExportModel.adaptive_sampling`).
-    pub adaptive_sampling: bool,
     /// "Target Noise" combo, as [`StillOutput::target_noise_index`].
     pub target_noise_index: i32,
+    /// The sampling and path cache boxes (stored flat in the table).
+    #[serde(flatten)]
+    pub accel: TiltVideoAccel,
+}
+
+/// The picture labels of a tilt video: stored as the flat keys `quarter_turn` and `show_values`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TiltVideoLabels {
+    /// "Turn Stone 90°": every frame turned a quarter turn, so a long stone lies the other way
+    /// in the picture.
+    pub quarter_turn: bool,
+    /// "Show Performance Values" on every frame.
+    pub show_values: bool,
+}
+
+/// The readings among the values a tilt video shows: stored as the flat `metric_*` keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TiltVideoMetrics {
+    /// The readings of one pose (stored flat in the table).
+    #[serde(flatten)]
+    pub pose: TiltPoseMetrics,
+    /// The readings of the sweep (stored flat in the table).
+    #[serde(flatten)]
+    pub sweep: TiltSweepMetrics,
+}
+
+/// The per-pose readings among the values a tilt video shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TiltPoseMetrics {
+    /// The brilliance reading among the shown values.
+    pub metric_brilliance: bool,
+    /// The windowing reading among the shown values.
+    pub metric_windowing: bool,
+    /// The extinction reading among the shown values.
+    pub metric_extinction: bool,
+}
+
+impl Default for TiltPoseMetrics {
+    fn default() -> Self {
+        Self {
+            metric_brilliance: true,
+            metric_windowing: true,
+            metric_extinction: true,
+        }
+    }
+}
+
+/// The sweep readings among the values a tilt video shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TiltSweepMetrics {
+    /// The tilt brilliance score among the shown values.
+    pub metric_tilt_brilliance: bool,
+    /// The tilt angle among the shown values.
+    pub metric_angle: bool,
+}
+
+impl Default for TiltSweepMetrics {
+    fn default() -> Self {
+        Self {
+            metric_tilt_brilliance: false,
+            metric_angle: true,
+        }
+    }
+}
+
+/// The sampling and path cache boxes of a tilt video: stored as the flat keys
+/// `adaptive_sampling`, `path_cache` and `keep_video_cache`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TiltVideoAccel {
+    /// "Adaptive Sampling" check box (`TiltVideoExportModel.adaptive_sampling`).
+    pub adaptive_sampling: bool,
     /// "Path Cache" check box (`TiltVideoExportModel.path_cache`).
     pub path_cache: bool,
     /// "Keep Path Cache for This Video" check box (`TiltVideoExportModel.keep_video_cache`).
     pub keep_video_cache: bool,
-    /// "Beam Tracing (Faceted Stones)" check box (`TiltVideoExportModel.beam`). Read and
-    /// written in every build; only a build with the `beam` feature acts on it.
-    pub beam: bool,
 }
 
-/// The tilt video's step field limits in hundredths of a degree (0.01..=5.0 degrees, the
+/// The tilt video's step field limits in millionths of a degree (0.01..=5.0 degrees, the
 /// field's own `gui::tilt::video_export::params` range).
-pub const TILT_STEP_HUNDREDTHS_RANGE: (u32, u32) = (1, 500);
+pub const TILT_STEP_MILLIONTHS_RANGE: (u32, u32) = (10_000, 5_000_000);
+
+/// The step of a file that holds neither step key: 1 degree.
+const DEFAULT_STEP_MILLIONTHS: u32 = 1_000_000;
+
+impl TiltVideoOutput {
+    /// The stored step in millionths of a degree, inside [`TILT_STEP_MILLIONTHS_RANGE`]: the
+    /// key in millionths, else the key in hundredths, else 1 degree.
+    #[must_use]
+    pub fn step_millionths(&self) -> u32 {
+        self.step_millionths_deg
+            .or_else(|| {
+                self.step_in_hundredths
+                    .map(|step| step.saturating_mul(10_000))
+            })
+            .unwrap_or(DEFAULT_STEP_MILLIONTHS)
+            .clamp(TILT_STEP_MILLIONTHS_RANGE.0, TILT_STEP_MILLIONTHS_RANGE.1)
+    }
+}
 
 /// The tilt-video folder-name template a fresh install starts with.
 pub const DEFAULT_TILT_VIDEO_FILENAME_TEMPLATE: &str =
@@ -330,24 +510,17 @@ impl Default for TiltVideoOutput {
             filename_template: DEFAULT_TILT_VIDEO_FILENAME_TEMPLATE.to_string(),
             start_angle_deg: -90,
             end_angle_deg: 90,
-            step_hundredths_deg: 100,
+            step_millionths_deg: None,
+            step_in_hundredths: None,
             fps_index: 1,
             axes: Vec::new(),
-            quarter_turn: false,
-            show_values: false,
-            metric_brilliance: true,
-            metric_windowing: true,
-            metric_extinction: true,
-            metric_tilt_brilliance: false,
-            metric_angle: true,
+            labels: TiltVideoLabels::default(),
+            metrics: TiltVideoMetrics::default(),
             keep_frames: false,
             stone_shadow: false,
             tray_reflection: false,
-            adaptive_sampling: false,
             target_noise_index: default_target_noise_index(),
-            path_cache: false,
-            keep_video_cache: false,
-            beam: false,
+            accel: TiltVideoAccel::default(),
         }
     }
 }
@@ -368,180 +541,148 @@ impl OutputSettings {
     /// dialog with an impossible slider position.
     #[must_use]
     pub fn sanitised(mut self) -> Self {
-        self.still.engine.ray = self.still.engine.ray.sanitized();
-        self.tilt_video.engine.ray = self.tilt_video.engine.ray.sanitized();
-        let image_dim = |v: u32| v.clamp(16, 32768);
-        self.still.size_preset = self.still.size_preset.clamp(0, 2);
-        self.still.custom_width = image_dim(self.still.custom_width);
-        self.still.custom_height = image_dim(self.still.custom_height);
-        self.still.sample_exponent =
-            clamp_exponent(self.still.sample_exponent, EXPORT_SAMPLES_EXPONENT_RANGE);
-        self.still.bounces = self.still.bounces.max(1);
-        self.still.color_space_index = self.still.color_space_index.clamp(0, 2);
-        self.still.target_noise_index = clamp_target_noise_index(self.still.target_noise_index);
-        self.tilt_video.target_noise_index =
-            clamp_target_noise_index(self.tilt_video.target_noise_index);
-
-        self.tilt_video.resolution_preset = self.tilt_video.resolution_preset.max(0);
-        self.tilt_video.custom_width = self.tilt_video.custom_width.clamp(128, 8192);
-        self.tilt_video.custom_height = self.tilt_video.custom_height.clamp(128, 8192);
-        self.tilt_video.sample_exponent = clamp_exponent(
-            self.tilt_video.sample_exponent,
-            EXPORT_SAMPLES_EXPONENT_RANGE,
-        );
-        self.tilt_video.bounces = self.tilt_video.bounces.max(1);
-        self.tilt_video.color_space_index = self.tilt_video.color_space_index.clamp(0, 2);
-        if self.tilt_video.filename_template.trim().is_empty() {
-            self.tilt_video.filename_template = DEFAULT_TILT_VIDEO_FILENAME_TEMPLATE.to_string();
-        }
-        self.tilt_video.start_angle_deg = self.tilt_video.start_angle_deg.clamp(-90, 90);
-        self.tilt_video.end_angle_deg = self.tilt_video.end_angle_deg.clamp(-90, 90);
-        self.tilt_video.step_hundredths_deg = self
-            .tilt_video
-            .step_hundredths_deg
-            .clamp(TILT_STEP_HUNDREDTHS_RANGE.0, TILT_STEP_HUNDREDTHS_RANGE.1);
-        self.tilt_video.fps_index = self.tilt_video.fps_index.clamp(0, 2);
-        let axis_count = pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG.len();
-        self.tilt_video
-            .axes
-            .retain(|&axis| usize::from(axis) < axis_count);
-        self.tilt_video.axes.sort_unstable();
-        self.tilt_video.axes.dedup();
+        self.sanitise(&mut Corrections::default());
         self
     }
+
+    /// [`Self::sanitised`] in place, naming in `report` each value it changed.
+    pub(super) fn sanitise(&mut self, report: &mut Corrections) {
+        limit_still(&mut self.still, report);
+        limit_tilt_video(&mut self.tilt_video, report);
+    }
+}
+
+/// `engine` with a supported tap count.
+const fn limited_engine(
+    engine: pleochroma::renderer::engine::EngineSpec,
+) -> pleochroma::renderer::engine::EngineSpec {
+    pleochroma::renderer::engine::EngineSpec {
+        ray: engine.ray.sanitized(),
+        ..engine
+    }
+}
+
+/// The limits of the still export's values.
+fn limit_still(still: &mut StillOutput, report: &mut Corrections) {
+    let prefix = "settings.output.still.";
+    let image_dim = |v: u32| v.clamp(MIN_EXPORT_DIM, MAX_EXPORT_DIM);
+    set!(report, prefix, still.engine, limited_engine(still.engine));
+    set!(report, prefix, still.size_preset, still.size_preset.clamp(0, 2));
+    set!(report, prefix, still.custom_width, image_dim(still.custom_width));
+    set!(
+        report,
+        prefix,
+        still.custom_height,
+        image_dim(still.custom_height)
+    );
+    set!(
+        report,
+        prefix,
+        still.sample_exponent,
+        clamp_exponent(still.sample_exponent, EXPORT_SAMPLES_EXPONENT_RANGE)
+    );
+    set!(
+        report,
+        prefix,
+        still.bounces,
+        still.bounces.clamp(MIN_EXPORT_BOUNCES, MAX_EXPORT_BOUNCES)
+    );
+    set!(
+        report,
+        prefix,
+        still.color_space_index,
+        still.color_space_index.clamp(0, 2)
+    );
+    set!(
+        report,
+        prefix,
+        still.target_noise_index,
+        clamp_target_noise_index(still.target_noise_index)
+    );
+}
+
+/// The limits of the tilt video's values.
+fn limit_tilt_video(video: &mut TiltVideoOutput, report: &mut Corrections) {
+    let prefix = "settings.output.tilt_video.";
+    set!(report, prefix, video.engine, limited_engine(video.engine));
+    set!(
+        report,
+        prefix,
+        video.resolution_preset,
+        video
+            .resolution_preset
+            .clamp(0, CUSTOM_VIDEO_RESOLUTION_INDEX)
+    );
+    set!(
+        report,
+        prefix,
+        video.custom_width,
+        video_dimension(video.custom_width)
+    );
+    set!(
+        report,
+        prefix,
+        video.custom_height,
+        video_dimension(video.custom_height)
+    );
+    set!(
+        report,
+        prefix,
+        video.sample_exponent,
+        clamp_exponent(video.sample_exponent, EXPORT_SAMPLES_EXPONENT_RANGE)
+    );
+    set!(
+        report,
+        prefix,
+        video.bounces,
+        video.bounces.clamp(MIN_EXPORT_BOUNCES, MAX_EXPORT_BOUNCES)
+    );
+    set!(
+        report,
+        prefix,
+        video.color_space_index,
+        video.color_space_index.clamp(0, 2)
+    );
+    let template = if video.filename_template.trim().is_empty() {
+        DEFAULT_TILT_VIDEO_FILENAME_TEMPLATE.to_string()
+    } else {
+        video.filename_template.clone()
+    };
+    set!(report, prefix, video.filename_template, template);
+    set!(
+        report,
+        prefix,
+        video.start_angle_deg,
+        video.start_angle_deg.clamp(-90, 90)
+    );
+    set!(
+        report,
+        prefix,
+        video.end_angle_deg,
+        video.end_angle_deg.clamp(-90, 90)
+    );
+    let step = video
+        .step_millionths_deg
+        .map(|step| step.clamp(TILT_STEP_MILLIONTHS_RANGE.0, TILT_STEP_MILLIONTHS_RANGE.1));
+    set!(report, prefix, video.step_millionths_deg, step);
+    set!(report, prefix, video.fps_index, video.fps_index.clamp(0, 2));
+    let axis_count = pleochroma::color::metrics::PROFILE_AZIMUTHS_DEG.len();
+    let mut axes: Vec<u8> = video
+        .axes
+        .iter()
+        .copied()
+        .filter(|&axis| usize::from(axis) < axis_count)
+        .collect();
+    axes.sort_unstable();
+    axes.dedup();
+    set!(report, prefix, video.axes, axes);
+    set!(
+        report,
+        prefix,
+        video.target_noise_index,
+        clamp_target_noise_index(video.target_noise_index)
+    );
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_ladder_round_trips_and_unknown_values_pick_the_nearest_rung() {
-        for (i, rung) in BOUNCE_LADDER.iter().enumerate() {
-            assert_eq!(bounce_index(*rung), i);
-            assert_eq!(
-                nearest_bounce_cap(i32::try_from(i).expect("ladder index fits i32")),
-                *rung
-            );
-        }
-        assert_eq!(bounce_index(16), 2);
-        assert_eq!(bounce_index(1), 0);
-        assert_eq!(bounce_index(999), 5);
-        assert_eq!(bounce_index(44), 3);
-        assert_eq!(nearest_bounce_cap(-3), 4);
-        assert_eq!(nearest_bounce_cap(40), 128);
-    }
-
-    #[test]
-    fn remote_availability_disabled_reasons() {
-        let up = RemoteAvailability {
-            configured: true,
-            reachable_render_capable: true,
-        };
-        assert_eq!(up.disabled_reason(true), None);
-        assert!(RemoteAvailability::NONE.disabled_reason(false).is_some());
-        // A surface that does not probe never blames reachability; one that probes does.
-        assert_eq!(
-            RemoteAvailability::configured_only().disabled_reason(false),
-            None
-        );
-        assert!(
-            RemoteAvailability::configured_only()
-                .disabled_reason(true)
-                .is_some()
-        );
-    }
-
-    /// The sweep, the axes, the 90° turn and the frame toggles come back from the file, and a
-    /// hand-edited file cannot seed an angle, step, frame rate or axis the section lacks.
-    #[test]
-    fn the_tilt_video_sweep_round_trips_and_is_limited_to_what_the_section_allows() {
-        use crate::settings::model::SettingsFile;
-        let mut file = SettingsFile::default();
-        file.settings.output.tilt_video = TiltVideoOutput {
-            start_angle_deg: -30,
-            end_angle_deg: 45,
-            step_hundredths_deg: 25,
-            fps_index: 2,
-            axes: vec![1, 3],
-            quarter_turn: true,
-            show_values: true,
-            metric_angle: false,
-            keep_frames: true,
-            stone_shadow: true,
-            tray_reflection: true,
-            ..TiltVideoOutput::default()
-        };
-        let text = toml::to_string(&file).expect("serialise");
-        let parsed: SettingsFile = toml::from_str(&text).expect("parse");
-        assert_eq!(
-            parsed.settings.output.tilt_video,
-            file.settings.output.tilt_video
-        );
-
-        let odd = OutputSettings {
-            tilt_video: TiltVideoOutput {
-                start_angle_deg: -200,
-                end_angle_deg: 400,
-                step_hundredths_deg: 0,
-                fps_index: 9,
-                axes: vec![3, 7, 1, 3],
-                ..TiltVideoOutput::default()
-            },
-            ..OutputSettings::default()
-        }
-        .sanitised()
-        .tilt_video;
-        assert_eq!((odd.start_angle_deg, odd.end_angle_deg), (-90, 90));
-        assert_eq!(odd.step_hundredths_deg, TILT_STEP_HUNDREDTHS_RANGE.0);
-        assert_eq!(odd.fps_index, 2);
-        assert_eq!(odd.axes, vec![1, 3]);
-    }
-
-    /// The tilt video's Stone Shadow and Tray Reflection are off by default, and a settings file
-    /// whose tilt video section predates them loads with both off.
-    #[test]
-    fn the_tilt_video_tray_effects_are_off_in_a_file_that_predates_them() {
-        use crate::settings::model::SettingsFile;
-        let fresh = TiltVideoOutput::default();
-        assert!(!fresh.stone_shadow && !fresh.tray_reflection);
-        let older: SettingsFile = toml::from_str(
-            "[settings.output.tilt_video]
-keep_frames = true
-",
-        )
-        .expect("parse");
-        let video = older.settings.output.tilt_video;
-        assert!(video.keep_frames);
-        assert!(!video.stone_shadow && !video.tray_reflection);
-    }
-
-    #[test]
-    fn a_settings_file_without_output_loads_the_defaults() {
-        use crate::settings::model::SettingsFile;
-        let parsed: SettingsFile = toml::from_str("[settings]\nexposure = 1.2\n").expect("parse");
-        assert_eq!(parsed.settings.output, OutputSettings::default());
-        let partial: SettingsFile =
-            toml::from_str("[settings.output.still]\nsample_exponent = 12\n").expect("parse");
-        assert_eq!(partial.settings.output.still.sample_exponent, 12);
-        assert_eq!(
-            partial.settings.output.tilt_video,
-            TiltVideoOutput::default()
-        );
-    }
-
-    #[test]
-    fn output_values_are_limited_to_their_controls() {
-        let mut wild = OutputSettings::default();
-        wild.still.sample_exponent = 99;
-        wild.tilt_video.custom_width = 1;
-        wild.tilt_video.filename_template = "  ".to_string();
-        let tame = wild.sanitised();
-        assert_eq!(tame.still.sample_exponent, 15);
-        assert_eq!(tame.tilt_video.custom_width, 128);
-        assert_eq!(
-            tame.tilt_video.filename_template,
-            DEFAULT_TILT_VIDEO_FILENAME_TEMPLATE
-        );
-    }
-}
+mod tests;

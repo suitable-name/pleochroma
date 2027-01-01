@@ -39,7 +39,7 @@ fn box_design(girdle_diameter_mm: Option<f64>, material: MaterialSelection) -> D
 /// Yield and finished carat weight match a hand calculation of a known design.
 #[test]
 fn gate_1_yield_and_carat_weight_match_a_hand_calculation() {
-    // Girdle diameter 2.0 model-units wide anchored to 8.0mm real width ->
+    // Girdle width 2.0 model-units wide anchored to 8.0mm real width ->
     // mm_per_unit = 8.0 / 2.0 = 4.0.
     let design = box_design(
         Some(8.0),
@@ -134,7 +134,7 @@ fn gate_2_volumetric_yield_is_independent_of_specific_gravity() {
     assert!(carat_diamond < carat_heavy);
 }
 
-/// Changing the girdle diameter scales the finished volume by the CUBE of the ratio, checked
+/// Changing the girdle width scales the finished volume by the CUBE of the ratio, checked
 /// against a hand-computed expectation.
 #[test]
 fn gate_3_changing_girdle_diameter_scales_volume_by_the_cube_of_the_ratio() {
@@ -250,6 +250,86 @@ fn exceeds_preform_honours_the_preforms_y_offset() {
     );
 }
 
+/// The facet planes `exceeds_preform` measures carry the cheater offsets, as the
+/// production arrangement has them. A bipyramid of four crown and four pavilion facets at 45
+/// degrees (mast 0.5) has its girdle corners at `(+-a, +-a)` with `a = 0.5 / sin 45 = 0.7071`;
+/// turned by a cheater offset of 45 degrees on both tiers its corners sit on the axes at
+/// `a * sqrt 2 = 1.0`. A rough 0.75 wide holds the first and not the second.
+#[test]
+fn exceeds_preform_measures_the_cheater_turned_facets() {
+    let tier = |name: &str, angle_deg: f64| ConstraintTier {
+        angle_deg,
+        name: name.to_string(),
+        indices: vec![0.0, 24.0, 48.0, 72.0],
+        constraint: MeetConstraint::ScaleReference(0.5),
+        imported_meet: None,
+        original_notes: None,
+        detached: Vec::new(),
+    };
+    let mut design = Design::fresh(PreformSpec::block(0.75, 1.0, 4.0), 96, 4, 1.62);
+    design.tiers.push(tier("Crown", 45.0));
+    design.tiers.push(tier("Pavilion", -45.0));
+    let solved = design.solve().expect("both tiers are pinned, must solve");
+    assert_eq!(
+        exceeds_preform(&design, &solved),
+        None,
+        "without an offset the corners (0.7071) sit inside the rough (0.75)"
+    );
+
+    design.cheater_offsets_deg.insert(0, 45.0);
+    design.cheater_offsets_deg.insert(1, 45.0);
+    let fit = exceeds_preform(&design, &solved)
+        .expect("the turned bipyramid reaches 1.0 on the axes, past the rough's 0.75");
+    assert!(fit.exceeds_halfspace(), "{fit:?}");
+}
+
+/// The rough-fit check arranges the facets once for the mesh and the metrics together (a
+/// bipyramid of four crown and four pavilion facets at 45 degrees closes on its own), and
+/// measures the rough once unless the caller hands it in. Before the shared walk the facets
+/// were arranged twice (mesh, then measure).
+#[test]
+fn the_rough_fit_check_walks_the_facets_once() {
+    use pleochroma::geometry::stone_metrics::arrangement_walk_count;
+    let tier = |name: &str, angle_deg: f64| ConstraintTier {
+        angle_deg,
+        name: name.to_string(),
+        indices: vec![0.0, 24.0, 48.0, 72.0],
+        constraint: MeetConstraint::ScaleReference(0.5),
+        imported_meet: None,
+        original_notes: None,
+        detached: Vec::new(),
+    };
+    let mut design = Design::fresh(PreformSpec::block(0.5, 1.0, 4.0), 96, 4, 1.62);
+    design.tiers.push(tier("Crown", 45.0));
+    design.tiers.push(tier("Pavilion", -45.0));
+    let solved = design.solve().expect("both tiers are pinned, must solve");
+
+    // The cost of measuring the rough alone, so the test needs no assumption about it.
+    let rough_planes = design.preform.planes_offset(design.preform_y_offset);
+    let before = arrangement_walk_count();
+    let rough = pleochroma::geometry::stone_metrics::measure_solid(&rough_planes)
+        .expect("the block measures");
+    let rough_walks = arrangement_walk_count() - before;
+
+    let before = arrangement_walk_count();
+    let fit = exceeds_preform(&design, &solved);
+    assert!(fit.is_some(), "the facets close and pass the narrow rough");
+    assert_eq!(
+        arrangement_walk_count() - before,
+        1 + rough_walks,
+        "one facet walk, then the rough's own"
+    );
+
+    let before = arrangement_walk_count();
+    let given = fit::exceeds_preform_with(&design, &solved, Some(&rough));
+    assert_eq!(given, fit, "the caller's rough gives the same finding");
+    assert_eq!(
+        arrangement_walk_count() - before,
+        1,
+        "the facets are arranged once, the rough is not measured again"
+    );
+}
+
 /// A design whose facets-alone width, computed from the tetrahedral half-angle's trig
 /// (not by re-measuring the design), exactly matches the preform's must not be reported
 /// as exceeding it. The `f32` narrowing of the facet planes is noise at this scale
@@ -291,6 +371,23 @@ fn mm_per_unit_rejects_nonsense_inputs() {
     assert_eq!(mm_per_unit(8.0, 2.0), Some(4.0));
 }
 
+/// The design file only checks `girdle_diameter_mm` for finiteness, so a zero or
+/// negative width can reach the report; it is treated as unset there (no scale, no mm figure),
+/// while the mast-unit yield is still reported.
+#[test]
+fn a_zero_or_negative_girdle_diameter_reports_no_mm_figures() {
+    for width in [0.0, -3.0] {
+        let design = box_design(Some(width), MaterialSelection::none());
+        let solved = design.solve().unwrap();
+        let report = design.yield_report(&solved);
+        assert_eq!(report.mm_per_unit, None, "{width}");
+        assert_eq!(design.mm_per_unit_from_solved(&solved), None, "{width}");
+        assert_eq!(report.finished_volume_mm3, None, "{width}");
+        assert_eq!(report.carat_weight, None, "{width}");
+        assert!((report.volumetric_yield.unwrap() - 0.75).abs() < 1e-9);
+    }
+}
+
 #[test]
 fn volumetric_yield_rejects_a_nonpositive_preform_volume() {
     assert_eq!(volumetric_yield(4.0, 0.0), None);
@@ -312,7 +409,7 @@ fn no_girdle_diameter_set_reports_no_mm_figures_but_still_reports_yield() {
     assert!((report.volumetric_yield.unwrap() - 0.75).abs() < 1e-9);
 }
 
-/// The scale alone is the report's scale, bit for bit, with and without a girdle diameter and
+/// The scale alone is the report's scale, bit for bit, with and without a girdle width and
 /// for a design with concave tiers (whose finished width is the carved mesh's).
 #[test]
 fn the_mm_scale_alone_is_the_reports_mm_scale() {
@@ -332,6 +429,138 @@ fn the_mm_scale_alone_is_the_reports_mm_scale() {
     assert_eq!(
         alone.map(f64::to_bits),
         concave.yield_report(&solved).mm_per_unit.map(f64::to_bits)
+    );
+}
+
+/// The scale alone runs no rough-fit check (a schedule build, a mesh walk and a measure
+/// walk of the facets), while the full report runs exactly one.
+#[test]
+fn the_mm_scale_alone_runs_no_rough_fit_check() {
+    let design = box_design(Some(8.0), MaterialSelection::none());
+    let solved = design.solve().unwrap();
+    let before = fit::fit_checks_run();
+    assert!(design.mm_per_unit_from_solved(&solved).is_some());
+    assert_eq!(fit::fit_checks_run(), before, "the scale alone");
+    let _ = design.yield_report(&solved);
+    assert_eq!(fit::fit_checks_run(), before + 1, "the report checks once");
+}
+
+/// The finished volume alone (what the Material Reference reads) runs no rough-fit check and
+/// is the report's `finished_volume_mm3` bit for bit; a design without a girdle width has none.
+#[test]
+fn the_finished_volume_alone_runs_no_rough_fit_check_and_equals_the_report() {
+    let design = box_design(Some(8.0), MaterialSelection::none());
+    let solved = design.solve().unwrap();
+    let before = fit::fit_checks_run();
+    let alone = design.finished_volume_mm3_from_solved(&solved);
+    assert_eq!(fit::fit_checks_run(), before, "the volume alone");
+    assert!(alone.is_some_and(|volume| volume > 0.0));
+    assert_eq!(
+        alone.map(f64::to_bits),
+        design
+            .yield_report(&solved)
+            .finished_volume_mm3
+            .map(f64::to_bits)
+    );
+    assert_eq!(fit::fit_checks_run(), before + 1, "only the report checks");
+    let unscaled = box_design(None, MaterialSelection::none());
+    let unscaled_solved = unscaled.solve().unwrap();
+    assert_eq!(
+        unscaled.finished_volume_mm3_from_solved(&unscaled_solved),
+        None
+    );
+}
+
+/// The fit-check counter is test scaffolding and is compiled only under the test gate (this
+/// crate's tests or the `test-fixtures` feature): every mention of `FIT_CHECKS` and of the
+/// accessor sits right under a `cfg(any(test, feature = "test-fixtures"))` attribute (or, for the
+/// increment, in the statement under one), so a build without the gate has no counter and no
+/// per-check cost. Fails if the gate is dropped or narrowed to a bare `cfg(test)` accessor.
+#[test]
+fn the_fit_check_counter_is_not_compiled_without_the_test_gate() {
+    const GATE: &str = "#[cfg(any(test, feature = \"test-fixtures\"))]";
+    let text = include_str!("fit.rs");
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut seen = 0;
+    for (at, line) in lines.iter().enumerate() {
+        let item = line.starts_with("thread_local!")
+            || line.starts_with("pub fn fit_checks_run")
+            || line.starts_with("FIT_CHECKS.with(|count|");
+        if !item {
+            continue;
+        }
+        seen += 1;
+        let above: Vec<&&str> = lines[..at]
+            .iter()
+            .rev()
+            .take_while(|above| above.starts_with("#[") || above.starts_with("///"))
+            .collect();
+        assert!(
+            above.iter().any(|above| **above == GATE),
+            "line {} (`{line}`) is not under {GATE}",
+            at + 1
+        );
+    }
+    assert_eq!(seen, 3, "the counter, its accessor and its increment");
+    assert!(
+        !text.contains("#[cfg(test)]\npub fn fit_checks_run"),
+        "the accessor is no bare cfg(test) item"
+    );
+    let module = include_str!("mod.rs");
+    assert!(
+        module.contains(&format!("{GATE}\npub use fit::fit_checks_run;")),
+        "the re-export of the accessor is gated"
+    );
+}
+
+/// A catalogue that knows the specific gravity of one custom material only.
+struct GarnetCatalogue;
+
+impl crate::material::MaterialLookup for GarnetCatalogue {
+    fn lookup(&self, name: &str) -> Option<pleochroma::optics::materials::GemMaterial> {
+        pleochroma::optics::materials::GemMaterial::by_name(name)
+    }
+
+    fn specific_gravity(&self, name: &str) -> Option<f64> {
+        (name == "My Garnet").then_some(3.90)
+    }
+}
+
+/// The scale and the carat estimate alone
+/// are the report's, bit for bit, for a planar design and for the concave fixture, through a
+/// catalogue that knows a custom specific gravity, and they run no rough-fit check while the
+/// report runs one.
+#[test]
+fn the_scale_and_carat_alone_are_the_reports_and_run_no_rough_fit_check() {
+    let mut material = MaterialSelection::none();
+    material.name = Some("My Garnet".to_string());
+    let planar = box_design(Some(8.0), material.clone());
+    let mut concave = Design::concave_fixture();
+    concave.girdle_diameter_mm = Some(8.0);
+    concave.material = material;
+    for design in [planar, concave] {
+        let solved = design.solve().unwrap();
+        let before = fit::fit_checks_run();
+        let (scale, carat) = design.scale_and_carat_from_solved(&solved, &GarnetCatalogue);
+        assert_eq!(fit::fit_checks_run(), before, "no fit check for the pair");
+        let report = design.yield_report_with(&solved, &GarnetCatalogue);
+        assert_eq!(fit::fit_checks_run(), before + 1, "the report checks once");
+        assert!(scale.is_some() && carat.is_some(), "{scale:?} {carat:?}");
+        assert_eq!(
+            scale.map(f64::to_bits),
+            report.mm_per_unit.map(f64::to_bits)
+        );
+        assert_eq!(
+            carat.map(f64::to_bits),
+            report.carat_weight.map(f64::to_bits)
+        );
+    }
+    // No girdle width: neither figure, as in the report.
+    let design = box_design(None, MaterialSelection::none());
+    let solved = design.solve().unwrap();
+    assert_eq!(
+        design.scale_and_carat_from_solved(&solved, &crate::material::BuiltinMaterials),
+        (None, None)
     );
 }
 
@@ -473,4 +702,92 @@ fn yield_volume_drops_by_the_groove_volume_for_the_concave_fixture() {
         .finished_volume_mm3
         .expect("scaled");
     assert!(mm < mm_flat);
+}
+
+/// A 1.0 by 1.6 rectangular stone on a 96 gear whose four vertical tiers sit on indices
+/// `first` (the x tier) and `second` (the z tier), 8 mm wide, in Diamond.
+fn rectangle_design(first: &[f64], second: &[f64]) -> Design {
+    let mut design = box_design(
+        Some(8.0),
+        MaterialSelection {
+            name: Some("Diamond".to_string()),
+            ..MaterialSelection::none()
+        },
+    );
+    design.preform = PreformSpec::block(2.0, 1.0, 2.0);
+    design.tiers.clear();
+    for (name, indices, mast) in [("X", first, 0.5), ("Z", second, 0.8)] {
+        design.tiers.push(ConstraintTier {
+            angle_deg: 90.0,
+            name: name.to_string(),
+            indices: indices.to_vec(),
+            constraint: MeetConstraint::ScaleReference(mast),
+            imported_meet: None,
+            original_notes: None,
+            detached: Vec::new(),
+        });
+    }
+    design
+}
+
+/// A design turned by an eighth of the gear (12 of 96 indices) about its vertical axis is
+/// the same stone: the same millimetres per unit, finished volume and carat weight, and the
+/// scale times the anchor width is the typed girdle width.
+#[test]
+fn a_design_turned_about_its_vertical_axis_keeps_its_width_scale_and_weight() {
+    // The facet planes are the renderer's `f32` planes (`GpuFacetPlane`): cos 90 degrees is
+    // -4.4e-8 there, not 0, and a vertex at height 1 moves the outline by that much, so the
+    // width of each design is off by about 2 x 4.4e-8 (measured 1.6e-7 straight, 1.3e-7
+    // turned). A linear figure agrees to 1e-6, five times that; a volume, the cube of the
+    // scale, to 3e-6. A width read from the axis-aligned extents is off by a factor of 1.84.
+    const LINEAR: f64 = 1e-6;
+    let straight = rectangle_design(&[0.0, 48.0], &[24.0, 72.0]);
+    let turned = rectangle_design(&[12.0, 60.0], &[36.0, 84.0]);
+    let solved_straight = straight.solve().expect("the rectangle solves");
+    let solved_turned = turned.solve().expect("the turned rectangle solves");
+    let close = |name: &str, a: Option<f64>, b: Option<f64>, tolerance: f64| {
+        let (a, b) = (a.expect(name), b.expect(name));
+        assert!(
+            (a - b).abs() <= tolerance * a.abs(),
+            "{name}: {a} against {b}"
+        );
+    };
+    close(
+        "mm_per_unit_from_solved",
+        straight.mm_per_unit_from_solved(&solved_straight),
+        turned.mm_per_unit_from_solved(&solved_turned),
+        LINEAR,
+    );
+    let (report_straight, report_turned) = (
+        straight.yield_report(&solved_straight),
+        turned.yield_report(&solved_turned),
+    );
+    close(
+        "report.mm_per_unit",
+        report_straight.mm_per_unit,
+        report_turned.mm_per_unit,
+        LINEAR,
+    );
+    close(
+        "finished_volume_mm3",
+        report_straight.finished_volume_mm3,
+        report_turned.finished_volume_mm3,
+        3.0 * LINEAR,
+    );
+    close(
+        "carat_weight",
+        report_straight.carat_weight,
+        report_turned.carat_weight,
+        3.0 * LINEAR,
+    );
+    for (design, solved) in [(&straight, &solved_straight), (&turned, &solved_turned)] {
+        let width = pleochroma::render_setup::anchor_width(&design.planes_from_solved(solved))
+            .expect("the stone has a width");
+        let scale = design.mm_per_unit_from_solved(solved).expect("a scale");
+        assert!(
+            f64::mul_add(scale, width, -8.0).abs() < 1e-9,
+            "{}",
+            scale * width
+        );
+    }
 }

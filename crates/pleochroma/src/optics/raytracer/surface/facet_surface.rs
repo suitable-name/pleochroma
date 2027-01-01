@@ -122,10 +122,6 @@ const MAX_HALO_ALPHA: f32 = 0.5;
 /// log-log between the four presets (`α = 2 Rq / ℓc` at each anchor); it is proportional to `Rq`
 /// below the first anchor and continues the last slope above the last.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-)]
 pub fn halo_alpha(rq_nm: f32) -> f32 {
     if rq_nm <= 0.0 {
         return 0.0;
@@ -146,7 +142,9 @@ pub fn halo_alpha(rq_nm: f32) -> f32 {
     if rq_nm == rq0 {
         return a0.min(MAX_HALO_ALPHA);
     }
-    let t = (rq_nm / rq0).ln() / (rq1 / rq0).ln();
+    let ln_here = (rq_nm / rq0).ln();
+    let ln_span = (rq1 / rq0).ln();
+    let t = ln_here / ln_span;
     let alpha = t.mul_add(a1.ln() - a0.ln(), a0.ln()).exp();
     alpha.min(MAX_HALO_ALPHA)
 }
@@ -154,25 +152,18 @@ pub fn halo_alpha(rq_nm: f32) -> f32 {
 /// The anisotropy a design carries: `1 + strength (preset − 1)`, so Scratch Strength `0` is a
 /// round halo and `1` the preset's full ratio.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-)]
 pub fn effective_anisotropy(preset_ratio: f32, strength: f32) -> f32 {
-    1.0 + strength.clamp(0.0, 1.0) * (preset_ratio - 1.0).max(0.0)
+    let stretch = strength.clamp(0.0, 1.0) * (preset_ratio - 1.0).max(0.0);
+    1.0 + stretch
 }
 
 /// One facet's surface finish, in the quantised form of the GPU word.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FacetSurface(u32);
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "every quantiser clamps its value into the field's range first"
-)]
+/// Every quantiser clamps its value into the field's range before the conversion.
 fn quantise(value: f32, scale: f32, max: u32) -> u32 {
-    (value * scale).round().clamp(0.0, max as f32) as u32
+    crate::cast::f32_to_u32((value * scale).round().clamp(0.0, max as f32))
 }
 
 impl FacetSurface {

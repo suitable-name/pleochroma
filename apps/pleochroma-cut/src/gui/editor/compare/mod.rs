@@ -1,70 +1,63 @@
 //! The visual before/after comparison, in a separate OS window or an embedded pane.
 //!
-//! It is `ui/compare_window.slint`'s `CompareWindow`, or the pane embedded in the
-//! Retarget dialog (`ui/components/compare_view.slint`'s `CompareView`, backed by the
-//! main window's own `CompareModel` instance), showing the design before and after
-//! a Retarget proposal, an Optimize result, or against the held design snapshot --
-//! side by side, under a draggable split divider (window only), or as a difference
-//! overlay on the "after" side (removed material red, added green, outlines). Both
-//! sides are turned by ONE shared orbit camera, in the flat solid view (instant) or
-//! a traced renderer (the CPU path tracer or Ray-Traced, started only after the pose has
-//! settled and the mouse button is released). Only one session is live at a time,
-//! on one of those two surfaces.
+//! # What it is
 //!
-//! # Keep/Discard never reimplement Apply
+//! Two designs as rendered stones, before and after, turned by one shared camera: side by
+//! side, under a divider or with the difference drawn on the after side. The solid view is
+//! there at once; Path-Traced or Ray-Traced follows when the view rests.
 //!
-//! "Keep after" invokes the originating feature's own Apply handler
-//! (`RetargetModel.apply()` -> `callbacks::retarget_actions::apply::
-//! setup_retarget_apply_callback`, `EditorModel.optimize_apply()` ->
-//! `callbacks::solve_actions::optimize_outcome::setup_optimize_apply_callback`), after
-//! [`origins::guard_still_matches`] confirms that handler would commit exactly what
-//! was compared -- so undo, dirty and generation bookkeeping are the Apply button's
-//! own. "Discard" closes the window and switches that feature's viewport ghost
-//! preview off; "Close" just closes. A snapshot comparison offers only Close.
+//! # Where it is shown
 //!
-//! # The optical figures
+//! The pop-out window (the Baseline, and pairs from Variants, Trials and Design Paths) only
+//! looks and follows the open design. The pane in the main window serves Retarget's dialog and
+//! the Optimize tab.
+//! Each has a session of its own.
 //!
-//! The pop-out window (not the Retarget dialog's pane, which has its own metrics
-//! table) also shows a strip under the images: the table-up brilliance, windowing,
-//! extinction, fire and scintillation of each side in its own material and the
-//! viewport's lighting, the change between them coloured by better or worse, and a few
-//! plain sentences ([`metrics`], with the wording and the noise thresholds in
-//! `pleochroma_editor::metric_deltas`). As soon as the strip is shown, the means over four axes
-//! and every tilt and the pattern rating (rows and maps under the grading tray) start by
-//! themselves, each on a worker thread of its own; the tilt run can be cancelled, and a button
-//! starts either again after a Cancel or a failure. The tilt rows show the mean over the
-//! Preferences range "Tilt Average Range" (all tilts to 90 degrees by default), averaged again
-//! from the kept profiles when that range changes. The snapshot dialog shows the same sentence
-//! ([`snapshot_summary`]).
+//! # Keep
 //!
-//! # Module layout
+//! Only an Optimize comparison has something to keep. "Apply This Candidate" runs the tab's
+//! own Apply (`EditorModel.optimize_apply()`) after [`origins::guard_still_matches`], so undo
+//! and bookkeeping are the Apply button's.
 //!
-//! [`session`] (Slint-free: the two solved sides, the shared pose and its
-//! arithmetic, the status line, the stale-frame book), [`render`] (the solid and
-//! traced workers and their pure render functions), [`metrics`] (the optical figures,
-//! the tilt run's state and the strip's text), [`origins`] (gathering each
-//! origin's sides and the Keep guard), [`host`] (the two surfaces, the live session
-//! and frame delivery), and [`wiring`] (which surface a request opens on, and every
-//! Slint callback). `tests` covers the Slint-free modules.
+//! # The figures
+//!
+//! `pleochroma_editor::compare_view::strip` says what is measured and under which light.
+//! This folder only runs the two long measurements on threads.
+//!
+//! # Modules
+//!
+//! - [`entries`]: what a comparison is opened on and the one door it is opened through.
+//! - [`follow`]: the window comparison follows the design and the Baseline.
+//! - [`origins`]: each origin's sides and the Keep guard.
+//! - [`session`]: the desktop's render inputs over the shared compare session.
+//! - [`render`]: the solid and traced workers.
+//! - [`overlay`]: the difference layer.
+//! - [`metrics`]: the tilt and pattern runs.
+//! - [`host`]: the two surfaces, their sessions and frame delivery, with child modules
+//!   `requests`, `frames`, `solve`, `strip_model`, `tilt_run` and `pattern_run`.
+//! - [`wiring`]: the session of a request and every Slint callback.
+//!
+//! The tests stand beside the code they cover.
 
+mod entries;
+mod follow;
 mod host;
 mod metrics;
 mod origins;
 mod overlay;
 mod render;
 mod session;
+#[cfg(any(test, feature = "ui-harness"))]
+mod settled;
 #[cfg(test)]
 mod tests;
 mod wiring;
 
 #[cfg(feature = "ui-harness")]
-pub use host::harness_window;
+pub use host::{CompareSurface, SettledCompareView, harness_settled_view, harness_unsettled, harness_window};
 
-use super::{state::EditorState, view::SolidLastSolved};
-use crate::{
-    MainWindow, bridge::render_thread::RenderContext,
-    gui::solid_preview::preview_state::SolidPreviewState,
-};
+use super::state::EditorState;
+use crate::{MainWindow, bridge::render_thread::RenderContext};
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
@@ -72,17 +65,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub(in crate::gui::editor) use metrics::snapshot_summary;
-pub(in crate::gui::editor) use origins::VariantSide;
+pub(in crate::gui::editor) use entries::retarget_has_no_proposal;
+pub(in crate::gui::editor) use follow::{baseline_changed, follow_design};
+#[cfg(test)]
+pub(in crate::gui::editor) use origins::SideDesign;
+pub(in crate::gui::editor) use origins::{SideMaterial, VariantSide};
+pub(in crate::gui) use host::backdrop_changed as compare_backdrop_changed;
 pub(in crate::gui) use wiring::close_compare_window;
-pub(in crate::gui::editor) use wiring::{open_variants_compare, release_window_state};
-
-/// Whether the pop-out window, the main-window handle or a live session is still kept (the
-/// UI harness's holder report; see `gui::window_release::live_holders`).
-#[cfg(feature = "ui-harness")]
-pub(in crate::gui::editor) fn window_is_kept() -> bool {
-    host::holds_state()
-}
+pub(in crate::gui::editor) use wiring::{open_loaded_compare, open_variants_compare};
 
 /// Wires the compare window's entry points (`MainWindow`'s own
 /// `CompareModel.open_optimize`/`open_snapshot`) and the Retarget
@@ -92,15 +82,12 @@ pub(in crate::gui::editor) fn setup_compare_callbacks(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    preview_state: &Arc<SolidPreviewState>,
-    solid_last_solved: &SolidLastSolved,
 ) {
     let deps = wiring::CompareDeps {
         ui: ui.as_weak(),
         state: Rc::clone(state),
         render_ctx: Arc::clone(render_ctx),
-        preview_state: Arc::clone(preview_state),
-        solid_last_solved: Arc::clone(solid_last_solved),
+        watch: state.borrow().design_watch(),
     };
     wiring::setup_entry_callbacks(ui, &deps);
 }

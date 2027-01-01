@@ -8,7 +8,7 @@ use crate::{
     Design,
     meet_preservation::{PreservationPolicy, PreservationViolation, SearchDiagnostics},
 };
-use pleochroma::optics::materials::GemMaterial;
+use pleochroma::{color::metrics::FIGURE_MODEL_VERSION, optics::materials::GemMaterial};
 use std::sync::Arc;
 
 /// An `Arc<str>` that is a plain JSON string on the wire, without serde's `rc` feature.
@@ -71,7 +71,8 @@ impl PartialEq for OptimizationProvenance {
 /// # Errors
 /// [`PreservationViolation::InvalidBaseline`] when the design cannot be serialised.
 pub fn authoring_identity(design: &Design) -> Result<String, PreservationViolation> {
-    let file = crate::native::design_to_file(design, None, &crate::native::DesignExtras::default());
+    // The legacy color triple is left out: the variant and host it follows from are in the file.
+    let file = crate::native::design_to_identity_file(design);
     let value = serde_json::to_value(file)
         .map_err(|e| PreservationViolation::InvalidBaseline(e.to_string()))?;
     Ok(format!("{}|{:?}", value, design.tier_ids))
@@ -82,8 +83,21 @@ pub fn authoring_identity(design: &Design) -> Result<String, PreservationViolati
 /// depends on it), and `starts` is a request the budget may cut back (see
 /// [`super::effective_starts`]); what ran is reported by the result's own `starts_run` and
 /// `best_start`, so a run that asked for more starts than it could afford reads like the
-/// single search it was. A shape target that cannot change a score counts as none.
+/// single search it was. A shape target that cannot change a score counts as none. The figure
+/// model is named for every run, so a result rated under one model never reads as one
+/// rated under the other. The tone lighting is named with the rest of the configuration: it
+/// changes the tones a result reports and, with a tone weight, its scores.
 pub(super) fn scoring_identity(
+    material: &GemMaterial,
+    config: &OptimizeConfig,
+    options: &OptimizeOptions,
+) -> String {
+    scoring_identity_in_model(FIGURE_MODEL_VERSION, material, config, options)
+}
+
+/// [`scoring_identity`] with the number of the figure model as a value.
+pub(super) fn scoring_identity_in_model(
+    model: u32,
     material: &GemMaterial,
     config: &OptimizeConfig,
     options: &OptimizeOptions,
@@ -96,7 +110,8 @@ pub(super) fn scoring_identity(
     // Every request field that changes what a run accepts or returns is named here: the
     // girdle floors, the number of candidates kept and their separation as well.
     let mut identity = format!(
-        "{material:?}|{config:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|girdle:{:?}/{:?}|keep:{}/{:?}",
+        "{material:?}|{config:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|girdle:{:?}/{:?}|keep:{}/{:?}|\
+         model:{model}",
         options.only_tiers,
         options.angle_bounds,
         options.anchor_hinges,
@@ -118,8 +133,7 @@ pub(super) fn scoring_identity(
             identity = format!("{identity}|lookbase:{given:?}");
         }
     }
-    // Last, and only for an active term, so a run without one reads exactly as it did before
-    // the term existed.
+    // Last, and only for an active term.
     if let Some(term) = options.active_pattern_term() {
         identity = format!("{identity}|pattern:{}", term.identity());
     }
@@ -216,9 +230,9 @@ pub(super) struct StampBasis {
     /// measured them when the run began.
     pub(super) original_facts: crate::meet_preservation::PreservationFacts,
     /// For each candidate of the result in rank order, the state the final scoring validated
-    /// and the facts of that validation. Empty when nothing is known: every candidate is then
-    /// validated here.
-    pub(super) scored: Vec<(Design, crate::meet_preservation::PreservationFacts)>,
+    /// the facts of that validation and the start it was seen on. Empty when nothing is known:
+    /// every candidate is then validated here.
+    pub(super) scored: Vec<(Design, crate::meet_preservation::PreservationFacts, usize)>,
 }
 
 /// Stamp only after final scoring; preserve the source the public changes are relative to.
@@ -273,8 +287,8 @@ pub(super) fn stamp_result_since(
         let known = basis
             .scored
             .get(position)
-            .filter(|(scored, _)| *scored == state && scored.tier_ids_eq(&state));
-        let facts = if let Some(&(_, facts)) = known {
+            .filter(|(scored, _, _)| *scored == state && scored.tier_ids_eq(&state));
+        let facts = if let Some(&(_, facts, _)) = known {
             facts
         } else {
             let validated = baseline.validate(&state, options.preservation_policy);
@@ -312,6 +326,7 @@ pub(super) fn stamp_result_since(
         result.candidates.len(),
         stamped.iter().flatten().count()
     ));
+    let best_start = first_kept_start(&stamped, &basis.scored);
     let mut stamped = stamped.into_iter();
     result
         .candidates
@@ -323,7 +338,7 @@ pub(super) fn stamp_result_since(
             None => false,
         });
     if dropped {
-        rebuild_best(result);
+        rebuild_best(result, best_start);
     }
     result.outcome.provenance = match result.candidates.first() {
         Some(candidate) => candidate.provenance.clone(),
@@ -343,9 +358,25 @@ pub(super) fn stamp_result_since(
     Ok(())
 }
 
-/// Make `outcome` and `mast_changes` describe the first remaining candidate again, or
-/// report no change when none remains.
-fn rebuild_best(result: &mut super::OptimizeResult) {
+/// The start the first candidate that was stamped was seen on (`scored` holds one entry per
+/// candidate in rank order, or none at all), `None` when no candidate was stamped or the
+/// starts are not known.
+fn first_kept_start<T>(
+    stamped: &[Option<T>],
+    scored: &[(Design, crate::meet_preservation::PreservationFacts, usize)],
+) -> Option<usize> {
+    stamped
+        .iter()
+        .zip(scored)
+        .find_map(|(kept, (_, _, start))| kept.is_some().then_some(*start))
+}
+
+/// Make `outcome`, `mast_changes` and `best_start` describe the first remaining candidate
+/// again (`best_start` is the start it was seen on), or report no change when none remains.
+/// A candidate whose start is not known, and a result with no candidate, name `0`, the
+/// design's own descent, never the start of a candidate that was dropped.
+fn rebuild_best(result: &mut super::OptimizeResult, best_start: Option<usize>) {
+    result.best_start = best_start.unwrap_or(0);
     if let Some(best) = result.candidates.first() {
         result.outcome.after = best.after;
         result.outcome.after_score = best.score;

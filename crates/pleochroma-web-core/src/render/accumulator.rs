@@ -67,6 +67,11 @@ enum PendingPass {
     Full { spp: u32, sums: Vec<[f32; 3]> },
 }
 
+/// What a page or screen says about a picture that lost light to a failed crystal boundary
+/// solve. It names no number: a graphics card's count of failed solves saturates.
+pub const LOST_LIGHT_WARNING: &str =
+    "Some pixels are missing light because a crystal boundary solve failed";
+
 /// The full-frame sum buffer and its per-pass bookkeeping.
 ///
 /// A pass `[sample_offset, sample_offset + spp)` is merged only once every partition's
@@ -83,6 +88,8 @@ pub struct Accumulator {
     completed_passes: u32,
     samples: u32,
     pending: BTreeMap<u32, PendingPass>,
+    /// Crystal field solves that failed in the CPU chunks received for this scene.
+    failed_solves: u64,
 }
 
 impl Accumulator {
@@ -99,6 +106,7 @@ impl Accumulator {
             completed_passes: 0,
             samples: 0,
             pending: BTreeMap::new(),
+            failed_solves: 0,
         }
     }
 
@@ -136,6 +144,28 @@ impl Accumulator {
     #[must_use]
     pub const fn sample_count(&self) -> u32 {
         self.samples
+    }
+
+    /// Counts `solves` failed field solves of a chunk of scene `scene_id` (another scene's are
+    /// dropped, as its sums are).
+    pub const fn add_failed_solves(&mut self, scene_id: u64, solves: u64) {
+        if scene_id == self.scene_id {
+            self.failed_solves = self.failed_solves.saturating_add(solves);
+        }
+    }
+
+    /// What the page says about light this scene's sum lost to failed field solves; `None`
+    /// when none failed.
+    #[must_use]
+    pub fn solve_warning(&self) -> Option<String> {
+        (self.failed_solves > 0).then(|| LOST_LIGHT_WARNING.to_owned())
+    }
+
+    /// [`Self::solve_warning`] as a clause of a progress line; empty when none failed.
+    #[must_use]
+    pub fn progress_suffix(&self) -> String {
+        self.solve_warning()
+            .map_or_else(String::new, |warning| format!(" \u{b7} {warning}"))
     }
 
     /// Passes merged so far.

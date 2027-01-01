@@ -34,9 +34,21 @@ pub fn apply_optimize_outcome(
     let (_, edit, count) = super::materialize_outcome(design, outcome)
         .map_err(|error| error.into_edit_error(design.tiers.len()))?;
     if count > 0 {
-        history.apply(design, edit)?;
+        history.apply_labeled(design, edit, &optimize_label(count))?;
     }
     Ok(count)
+}
+
+/// The words the history shows for an applied Optimize result that changed `count` tiers.
+///
+/// Examples: `Optimize 1 tier`, `Optimize 3 tiers`. Every apply path of this module labels its step
+/// with it, so each front end lists, hints and logs the same name.
+#[must_use]
+pub fn optimize_label(count: usize) -> String {
+    format!(
+        "Optimize {count} {}",
+        if count == 1 { "tier" } else { "tiers" }
+    )
 }
 
 /// Applies an [`OptimizeResult`]'s best result to `design` through `history`.
@@ -58,8 +70,8 @@ pub fn apply_optimize_outcome(
 ///
 /// Returns [`crate::edit::EditError`] for the first change whose tier is gone or no longer
 /// carries the angle or mast the change started from. When the relations cannot be worked
-/// out after the changes, it returns an `EditError` at index `0`. Either way `design` is
-/// not mutated.
+/// out after the changes, or the geometry gate refuses, the error is about the whole design
+/// ([`EditError::whole_design`]). Either way `design` is not mutated.
 pub fn apply_optimize_result(
     history: &mut History,
     design: &mut Design,
@@ -106,7 +118,7 @@ pub fn apply_optimize_candidate(
     let (_, edit, count) = super::materialize_candidate(design, candidate)
         .map_err(|error| error.into_edit_error(design.tiers.len()))?;
     if count > 0 {
-        history.apply(design, edit)?;
+        history.apply_labeled(design, edit, &optimize_label(count))?;
     }
     Ok(count)
 }

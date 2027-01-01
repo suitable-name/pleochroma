@@ -1,43 +1,18 @@
 //! Tests for the worker-side request validation.
 
 use super::*;
+use crate::test_support::scene;
 use glam::Vec3;
 use pleochroma::{
-    geometry::{GpuFacetPlane, cuts::StandardGemCuts},
+    geometry::GpuFacetPlane,
     optics::{materials::GemMaterial, raytracer::LightingPreset},
 };
 
+/// The shared 64 x 64 fixture scene with the six bounces these tests were written against.
 fn valid_scene() -> SceneState {
     SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 64,
-        height: 64,
-        yaw: 0.4,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::Branching,
-        pitch: 0.3,
-        distance: 3.0,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        exposure: 1.0,
         max_bounces: 6,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment: pleochroma_net::scene::SceneEnvironment::Studio,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
+        ..scene(64, 64)
     }
 }
 
@@ -497,6 +472,8 @@ fn ray_preparation_bounds_the_beta_absorption_band_list() {
     use pleochroma::optics::absorption::AbsorptionBand;
     let mut scene = valid_scene();
     scene.engine.engine = pleochroma::renderer::engine::RenderEngine::RayTraced;
+    // A beta band set belongs to a biaxial host; `GemMaterial::validate` refuses it on any other.
+    scene.material = GemMaterial::by_name("Alexandrite").expect("a built-in biaxial material");
     let band = AbsorptionBand::new(545.0, 20.0, 1.0);
     let cap = pleochroma::renderer::buffers::MAX_ABSORPTION_BANDS;
     scene.material.absorption.beta_ray = Some(vec![band; cap]);

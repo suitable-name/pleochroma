@@ -4,7 +4,7 @@ version = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 authors = { workspace = true }
-description = "GUI-free faceting-design editor logic shared by the desktop editor and the wasm web app: the EditorSession (design, undo/redo with caller-supplied coalescing timestamps, selection, dirty tracking), tier/preform/material form parsing, plain-struct view models, the cutting sheet, Retarget, the guided walkthrough and the solve policy. No GUI toolkit, no threads, no clock, no filesystem."
+description = "GUI-free faceting-design editor logic for desktop and wasm. Includes editing, view models, solve policy, and native sweep workers with inline wasm sweeps. Provides Deep Solve availability and diagnostics while callers manage execution."
 license = { workspace = true }
 repository = { workspace = true }
 homepage = { workspace = true }
@@ -20,27 +20,55 @@ pleochroma = { workspace = true }
 # `Design`, `Edit`, `History`, templates, materials, manufacturability, Retarget's
 # angle formulas and the Optimize search -- the model every editor action edits.
 pleochroma-cut-core = { workspace = true }
+# `SolidExtents` and `TiltPerformanceCurves`, the cached design records the Rough Planner's
+# result rows read (`rough_planner::metrics`). Pure model types only: `default-features =
+# false` keeps the SQLite store out of the browser build, as cut-core and web-core do.
+pleochroma-vault = { path = "../pleochroma-vault", version = "0.13.0", default-features = false }
+# `Serialize`/`Deserialize` of the owned custom-material library record
+# (`material_editor::record`), the stored shape both libraries keep.
+serde = { workspace = true }
 # `Vec3` for the `manipulate` module's projection and handle math (the same glam
 # the `Camera` it mirrors uses; the workspace pin, so no version change).
 glam = { workspace = true }
-# `.asc` parsing for `loading::design_from_asc_text`.
+# `.asc` schedules, parsing and writing for `loading`, `raw_text`, `files` and the
+# cutting-instruction rows.
 pleochroma-formats = { workspace = true }
-# `diagram2d::render_diagram`, the rasterizer behind the cutting sheet's diagram.
+# `diagram2d` views, the pick-frame geometry, facet maps and the mesh-cache sentences and
+# hashes behind the cutting sheet, `manipulate` and the status texts.
 pleochroma-solid = { workspace = true }
 # PNG encoding of the cutting-sheet diagram (in memory, never a file).
 image = { workspace = true, features = ["png"] }
 # The cutting sheet as a PDF (`cut_sheet::pdf`), in memory, never a file.
 pdf-writer = { workspace = true }
-# One `warn!` when cutting instructions' masts do not match their tier count.
+# The font of the cutting sheet: shaping and measuring for the layout, and the subsets of the
+# glyphs the PDF and the HTML page embed.
+pleochroma-text = { workspace = true }
+# One `warn!` site: the cutting-instruction rows' mast-count mismatch.
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Count construction and measurement of the exported solid in cutting sheet tests.
+pleochroma = { workspace = true, features = ["solid-build-probe"] }
 # Benchmark harness for `benches/` (`harness = false` targets below).
 divan = { workspace = true }
+# JSON round trip of the owned library record (`material_editor::record`) in its tests.
+serde_json = { workspace = true }
 # `Design::concave_fixture` for this crate's tests.
 pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
 # Published designs the tests read from the design library at run time (skipped when missing).
 pleochroma-vault = { workspace = true, features = ["test-designs"] }
+# The source-tree rules that `tests/rules.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
+# `EditorSession::from_spec` and `from_template` for this crate's benches and integration targets;
+# unit tests get them through `cfg(test)`.
+pleochroma-editor = { path = ".", features = ["test-fixtures"] }
+
+[features]
+default = []
+# `EditorSession::from_spec` and `from_template`, which panic on a spec that cannot be used, for
+# the tests of this and other crates, and the full-mesh refit reference; product code calls
+# `try_from_spec` and `try_from_template`.
+test-fixtures = []
 
 [[bench]]
 name = "retarget_refit"

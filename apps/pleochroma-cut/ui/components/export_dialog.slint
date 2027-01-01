@@ -14,43 +14,48 @@ import { IconButton } from "icon_button.slint";
 import { ActionButton } from "chip_toggle.slint";
 import { SegmentPill } from "pill_button.slint";
 import { AdvancedNote } from "advanced_note.slint";
-import { TipBox } from "tip_box.slint";
+import { FieldCaption, TipBox } from "tip_box.slint";
 // Split-out sections of this dialog -- see each component's own doc comment.
 import { MaterialLine } from "material_chip.slint";
 import { ExportOutputLocation } from "export_dialog/output_location.slint";
 import { ExportComputeAndBounces } from "export_dialog/compute_and_bounces.slint";
 import { ExportSamplesAndPresets } from "export_dialog/samples_and_presets.slint";
 import { WrappedNote } from "export_dialog/wrapped_note.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 
-// A section caption with its tooltip.
-component SectionCaption inherits Rectangle {
+// A message above the buttons: as high as its text up to four lines, then it scrolls, so the whole text stays reachable.
+component MessageStrip inherits ScrollView {
     in property <string> text;
-    in property <string> hint;
-
-    height: caption.preferred-height;
-    Tooltip { text: @markdown("\{root.hint}"); }
-    caption := Text {
+    in property <color> ink;
+    vertical-stretch: 0;
+    height: min(note.preferred-height, 56px);
+    content-width: self.width;
+    content-height: note.preferred-height;
+    note := Text {
+        width: root.width - 14px;
+        height: self.preferred-height;
         text: root.text;
-        font-size: 11px;
-        font-weight: 600;
-        color: Theme.text-secondary;
+        font-size: 10px;
+        color: root.ink;
+        wrap: word-wrap;
         accessible-role: AccessibleRole.text;
     }
 }
 
-// High-resolution render export, independent of the viewport. Follows the
-// same modal-card conventions as `MaterialEditorDialog` (full-viewport backdrop +
-// centered card), the same segmented-pill selector style as the Design panel
-// (quality/bounce pickers) for output size, and the same labelled-value `Slider`
-// pattern as `MaterialEditorDialog`'s RI/dispersion/birefringence controls for the
-// sample count, whose useful range is too wide for a handful of pills. Reads
-// `ExportModel` directly.
+// High-resolution render export: a modal card over the whole window. Reads `ExportModel`
+// directly. The sample count is a slider over powers of two, because its useful range is too
+// wide for a handful of pills.
 //
-// Simple mode shows the output place and name, the size and the sample count. The colour
+// Simple mode shows the output place and name, the size and the sample count. The color
 // space, the compute choice and its transfer, the ray-bounce cap and the preset fan-out are
 // Advanced: a hidden choice keeps its value, and the "advanced settings are in use" note says
 // so when one is off its default.
-export component ExportDialog inherits Rectangle {
+export component ExportDialog inherits ModalScope {
+    title: "Export High-Resolution Render";
+    dismissed => { root.close(); }
+    can_confirm: !ExportRunModel.running && !ExportModel.settings_locked;
+    confirmed => { root.start(); }
+
     // Compute target: 0 = Local only, 1 = Remote only, 2 = Local + Remote. The choice is
     // `ExportModel.compute_target_index`, seeded from the last-used value on each open. The export
     // uses `ExportModel.effective_compute_target`, which is Local only while no usable worker is
@@ -66,23 +71,45 @@ export component ExportDialog inherits Rectangle {
     // `SettingsModel.bounce_ladder` (`settings::model::BOUNCE_LADDER`).
     property <int> selected_bounce_index: ExportModel.bounce_index;
 
-    property <int> effective_width: ExportModel.selected_size_preset == 2 ? ExportModel.custom_width : (ExportModel.selected_size_preset == 1 ? 3840 : 1920);
-    property <int> effective_height: ExportModel.selected_size_preset == 2 ? ExportModel.custom_height : (ExportModel.selected_size_preset == 1 ? 2160 : 1080);
+    property <int> effective_width: ExportModel.selected_size_preset < SettingsModel.still_sizes.length ? SettingsModel.still_sizes[ExportModel.selected_size_preset].width : ExportModel.custom_width;
+    property <int> effective_height: ExportModel.selected_size_preset < SettingsModel.still_sizes.length ? SettingsModel.still_sizes[ExportModel.selected_size_preset].height : ExportModel.custom_height;
     // Samples move in powers of two, not linearly: image noise falls as 1/sqrt(N), so
     // a linear 8..32768 control would spend nearly all its travel in a range where
     // each step looks visually identical. The slider drives this exponent (3..15);
     // this is what's shown to the user and what lands in the filename template's
     // `{spp}` variable (`bridge::export_thread::filename_template`).
     property <int> sample_exponent: Math.round(ExportModel.sample_exponent_raw);
-    property <int> effective_samples: ExportModel.engine_index == 1 ? ExportModel.ray_taps : Math.round(Math.pow(2.0, root.sample_exponent));
+    property <int> effective_samples: ExportModel.still_samples(ExportModel.engine_index, ExportModel.ray_taps, ExportModel.sample_exponent_raw);
     // Index -> rung value, read off the one ladder Rust publishes.
-    property <int> effective_max_bounces: SettingsModel.bounce_ladder[root.selected_bounce_index];
+    property <int> effective_max_bounces: root.selected_bounce_index < 0
+        ? ExportModel.custom_bounces : SettingsModel.bounce_ladder[root.selected_bounce_index];
     // Whether a choice the Simple view hides is off its default (the pure rule is
     // `gui::render::render_export::advanced`).
     property <bool> advanced_note_visible: !GuideModel.shows_advanced()
-        && ExportModel.advanced_in_use(ExportModel.selected_color_space_index, ExportModel.transfer_index, RemoteWorkerModel.availability.reachable_render_capable);
+        && ExportModel.advanced_in_use({
+            color_space_index: ExportModel.selected_color_space_index,
+            compute_target_index: ExportModel.compute_target_index,
+            transfer_index: ExportModel.transfer_index,
+            max_bounces: root.effective_max_bounces,
+            remote_reachable: RemoteWorkerModel.availability.reachable_render_capable,
+            lightings_ticked: ExportModel.fanout_selected_count,
+        });
 
-    // Closing only clears `ExportModel.is_open`; nothing else runs on close.
+    property <string> hide_hint: "Close this window and keep exporting. The header shows the progress; click it to see this window again.";
+
+    property <string> diagnostics_hint: "Also save a copy of the picture with the optical diagnostics drawn over it, and a legend file.";
+    // Why the diagnostics check box is greyed out; empty while it can be ticked.
+    property <string> diagnostics_reason: ExportModel.still_active ? "An export is running."
+        : ExportModel.settings_locked ? "The pictures are being added to the queue."
+        : ExportModel.engine_index != 0 ? "Only a Path-Traced export can carry the diagnostics."
+        : "";
+
+    function start() {
+        root.start_export(root.effective_width, root.effective_height, root.effective_samples, ExportModel.selected_color_space_index, root.compute_target, root.effective_max_bounces);
+    }
+
+    // Escape, the ×, a click beside the card and Run in Background all come here. Closing only
+    // clears `ExportModel.is_open`.
     callback close();
     close => { ExportModel.is_open = false; }
     // width, height, samples-per-pixel, color-space index (see
@@ -99,44 +126,12 @@ export component ExportDialog inherits Rectangle {
     // The open tutorial may wait for the dialog to appear (the render jobs lessons).
     init => { GuideModel.event("render_export_opened"); }
 
-    // Full viewport modal backdrop
-    background: Theme.overlay-backdrop;
-
-    TouchArea {
-        clicked => { if (!ExportModel.is_exporting) { root.close(); } }
-        // Modal: swallow the wheel so it never falls through to the viewport's
-        // `scroll-event` underneath (which would zoom the camera behind the dialog).
-        scroll-event(event) => { accept }
-    }
-
-    // Keys. The dialog is mounted fresh each time it opens (`app/global_dialogs.slint`), so
-    // focusing in `init` is enough. Escape closes and Return starts the export, both not while an
-    // export runs. Every other key is swallowed so it cannot reach `global_shortcuts` and fire a
-    // shortcut on the design underneath. Tab passes through to move between controls. The card
-    // sits inside this scope, so a focused control still gets its own Enter.
-    key_scope := FocusScope {
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Tab {
-                return reject;
-            }
-            if event.text == Key.Escape {
-                if (!ExportModel.is_exporting) {
-                    root.close();
-                }
-            } else if event.text == Key.Return {
-                if (!ExportRunModel.running) {
-                    root.start_export(root.effective_width, root.effective_height, root.effective_samples, ExportModel.selected_color_space_index, root.compute_target, root.effective_max_bounces);
-                }
-            }
-            return accept;
-        }
-
         // Modal Card Container
-        Rectangle {
-            // 420px, but never wider than the viewport it opens over less a 12px margin each
-            // side (the minimum window leaves the viewport about 380px).
-            width: min(420px, max(240px, root.width - 24px));
+        card := Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            // The window is at least 720 px wide.
+            width: 420px;
             // Content-driven height. Without an explicit height a `Rectangle` fills its parent, so
             // the card would stretch to the bottom of the window. Capped at the backdrop's height
             // less 20px top and bottom: the body ScrollView takes the overflow, so the header and
@@ -150,13 +145,7 @@ export component ExportDialog inherits Rectangle {
             drop-shadow-color: Theme.modal-shadow;
             clip: true;
 
-            // Isolate clicks inside modal. It also swallows the wheel: the body
-            // ScrollView above it scrolls first, and this catches whatever it does not
-            // (header, padding, body already at its end) instead of letting it reach the
-            // viewport's camera zoom.
-            TouchArea {
-                scroll-event(event) => { accept }
-            }
+            Shield { }
 
             content := VerticalLayout {
                 padding: 16px;
@@ -193,10 +182,9 @@ export component ExportDialog inherits Rectangle {
                             hint: "Open the manual page on exporting a render";
                         }
                     }
-                    icon-button-is-exporting := IconButton {
+                    close_button := IconButton {
                         icon: @image-url("../icons/close.svg");
-                        hint: ExportModel.is_exporting ? "Close is off while an export runs. Use Cancel Export to stop it." : "Close the export dialog";
-                        enabled: !ExportModel.is_exporting;
+                        hint: ExportModel.still_active ? root.hide_hint : "Close this dialog.";
                         hover_fill: Theme.surface-control-hover;
                         clicked => { root.close(); }
                     }
@@ -215,7 +203,11 @@ export component ExportDialog inherits Rectangle {
                     preferred-height: body_col.preferred-height;
 
                     body_col := VerticalLayout {
-                        CheckBox { enabled: ExportModel.engine_index == 0; text: "Include Optical Diagnostics (4 Samples/Pixel)"; accessible-description: "Adds the diagnostic picture and its companion legend file to the export."; checked <=> OpticalModel.include_still; }
+                        TipBox {
+                            hint: root.diagnostics_hint;
+                            reason: root.diagnostics_reason;
+                            CheckBox { enabled: ExportModel.engine_index == 0 && !ExportModel.settings_locked; text: "Include Optical Diagnostics (4 Samples/Pixel)"; accessible-description: root.diagnostics_reason != "" ? root.diagnostics_reason : root.diagnostics_hint; checked <=> OpticalModel.include_still; }
+                        }
                         spacing: 14px;
                         padding-right: 12px;
 
@@ -247,7 +239,9 @@ export component ExportDialog inherits Rectangle {
                         // 2. Output Size
                         VerticalLayout {
                             spacing: 6px;
-                            SectionCaption {
+                            FieldCaption {
+                                weight: 600;
+                                ink: Theme.text-secondary;
                                 text: "Output Size";
                                 hint: "The size of the finished picture in pixels: 1080p, 4K, or a size you type.";
                             }
@@ -259,21 +253,21 @@ export component ExportDialog inherits Rectangle {
                                     text: "1080p";
                                     hint: "1920 by 1080 pixels (full HD).";
                                     selected: ExportModel.selected_size_preset == 0;
-                                    enabled: !ExportModel.is_exporting;
+                                    enabled: !ExportModel.settings_locked;
                                     picked => { ExportModel.selected_size_preset = 0; }
                                 }
                                 SegmentPill {
                                     text: "4K";
                                     hint: "3840 by 2160 pixels (ultra HD). Four times the pixels of 1080p, so it takes longer.";
                                     selected: ExportModel.selected_size_preset == 1;
-                                    enabled: !ExportModel.is_exporting;
+                                    enabled: !ExportModel.settings_locked;
                                     picked => { ExportModel.selected_size_preset = 1; }
                                 }
                                 SegmentPill {
                                     text: "Custom";
                                     hint: "Type your own width and height in pixels.";
                                     selected: ExportModel.selected_size_preset == 2;
-                                    enabled: !ExportModel.is_exporting;
+                                    enabled: !ExportModel.settings_locked;
                                     picked => { ExportModel.selected_size_preset = 2; }
                                 }
                             }
@@ -286,13 +280,13 @@ export component ExportDialog inherits Rectangle {
                                     spacing: 2px;
                                     Text { text: "Width (px)"; font-size: 10px; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
                                     TipBox {
-                                        hint: "The picture's width in pixels, from 16 to 8192.";
+                                        hint: "The picture's width in pixels, from " + SettingsModel.export_min_dimension + " to " + SettingsModel.export_max_dimension + ".";
                                         SpinBox {
-                                            minimum: 16;
-                                            maximum: 8192;
+                                            minimum: SettingsModel.export_min_dimension;
+                                            maximum: SettingsModel.export_max_dimension;
                                             step-size: 8;
                                             value <=> ExportModel.custom_width;
-                                            enabled: !ExportModel.is_exporting;
+                                            enabled: !ExportModel.settings_locked;
                                             accessible-label: "Width in Pixels";
                                         }
                                     }
@@ -303,13 +297,13 @@ export component ExportDialog inherits Rectangle {
                                     spacing: 2px;
                                     Text { text: "Height (px)"; font-size: 10px; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
                                     TipBox {
-                                        hint: "The picture's height in pixels, from 16 to 8192.";
+                                        hint: "The picture's height in pixels, from " + SettingsModel.export_min_dimension + " to " + SettingsModel.export_max_dimension + ".";
                                         SpinBox {
-                                            minimum: 16;
-                                            maximum: 8192;
+                                            minimum: SettingsModel.export_min_dimension;
+                                            maximum: SettingsModel.export_max_dimension;
                                             step-size: 8;
                                             value <=> ExportModel.custom_height;
-                                            enabled: !ExportModel.is_exporting;
+                                            enabled: !ExportModel.settings_locked;
                                             accessible-label: "Height in Pixels";
                                         }
                                     }
@@ -327,7 +321,9 @@ export component ExportDialog inherits Rectangle {
                         // quantizing it to 8-bit PNG would band badly. Advanced mode only.
                         if GuideModel.shows_advanced(): VerticalLayout {
                             spacing: 6px;
-                            SectionCaption {
+                            FieldCaption {
+                                weight: 600;
+                                ink: Theme.text-secondary;
                                 text: "Color Space";
                                 hint: "Which range of colors the picture file can hold. sRGB suits almost every screen. The wider ones need a screen that can show them.";
                             }
@@ -339,21 +335,21 @@ export component ExportDialog inherits Rectangle {
                                     text: "sRGB";
                                     hint: "The standard for screens and the web. Safe everywhere.";
                                     selected: ExportModel.selected_color_space_index == 0;
-                                    enabled: !ExportModel.is_exporting;
+                                    enabled: !ExportModel.settings_locked;
                                     picked => { ExportModel.selected_color_space_index = 0; }
                                 }
                                 SegmentPill {
                                     text: "Display P3";
                                     hint: "A wider range of colors, for modern phone and laptop screens. The file carries a color profile.";
                                     selected: ExportModel.selected_color_space_index == 1;
-                                    enabled: !ExportModel.is_exporting;
+                                    enabled: !ExportModel.settings_locked;
                                     picked => { ExportModel.selected_color_space_index = 1; }
                                 }
                                 SegmentPill {
                                     text: "Rec.2020";
                                     hint: "An even wider range, for HDR screens and video. The file carries a color profile.";
                                     selected: ExportModel.selected_color_space_index == 2;
-                                    enabled: !ExportModel.is_exporting;
+                                    enabled: !ExportModel.settings_locked;
                                     picked => { ExportModel.selected_color_space_index = 2; }
                                 }
                             }
@@ -375,13 +371,13 @@ export component ExportDialog inherits Rectangle {
 
                         // 3/3b. Sample Count and preset fan-out
                         // (`export_dialog/samples_and_presets.slint`). `effective_samples` and
-                        // `sample_exponent` stay computed here, since the footer and key handler
+                        // `sample_exponent` stay computed here, since the footer and `start`
                         // need them too, and are passed in read-only.
                         OutputRendererPicker {
                             engine_index <=> ExportModel.engine_index;
                             ray_taps <=> ExportModel.ray_taps;
                             ray_fire <=> ExportModel.ray_fire;
-                            enabled: !ExportModel.is_exporting;
+                            enabled: !ExportModel.settings_locked;
                         }
                         ExportSamplesAndPresets {
                             effective_samples: root.effective_samples;
@@ -392,8 +388,7 @@ export component ExportDialog inherits Rectangle {
 
                         Rectangle { height: 1px; background: Theme.surface-raised; }
 
-                        // 4. Progress, shown only while exporting. A render can take minutes, so
-                        // the user needs feedback.
+                        // 4. The picture so far, while exporting
                         if ExportModel.is_exporting: VerticalLayout {
                             spacing: 6px;
 
@@ -437,82 +432,93 @@ export component ExportDialog inherits Rectangle {
                                 horizontal-alignment: center;
                                 accessible-role: AccessibleRole.text;
                             }
-
-                            // Preset-fan-out status: only shown once there's more than one job in
-                            // this export's queue (`preset_total > 1`) -- a plain single-render
-                            // export shows just "Rendering...".
-                            if ExportModel.preset_total > 1: Text {
-                                text: "Rendering " + (ExportModel.preset_index + 1) + " of " + ExportModel.preset_total
-                                    + (ExportModel.current_preset_label == "" ? "" : ": " + ExportModel.current_preset_label);
-                                font-size: 10px;
-                                font-weight: 600;
-                                color: Theme.accent-cyan;
-                                accessible-role: AccessibleRole.text;
-                            }
-
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text { text: "Rendering..."; font-size: 11px; font-weight: 600; color: Theme.text-secondary; accessible-role: AccessibleRole.text; }
-                                Text { text: Math.round(ExportModel.progress * 100) + "%"; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; accessible-role: AccessibleRole.text; }
-                            }
-                            if ExportModel.eta_text != "": Text {
-                                text: ExportModel.eta_text;
-                                font-size: 10px;
-                                color: Theme.text-muted;
-                                horizontal-alignment: right;
-                                accessible-role: AccessibleRole.text;
-                            }
-                            if ExportModel.progress_note != "": Text {
-                                text: ExportModel.progress_note;
-                                font-size: 10px;
-                                color: Theme.text-muted;
-                                wrap: word-wrap;
-                                accessible-role: AccessibleRole.text;
-                            }
-                            Rectangle {
-                                height: 8px;
-                                border-radius: 4px;
-                                background: Theme.surface-sunken;
-                                border-width: 1px;
-                                border-color: Theme.border-dialog;
-                                clip: true;
-                                accessible-role: AccessibleRole.progress-indicator;
-                                accessible-label: "Export Progress";
-                                accessible-value: Math.round(ExportModel.progress * 100) + " percent";
-
-                                Rectangle {
-                                    x: 0;
-                                    y: 0;
-                                    width: parent.width * ExportModel.progress;
-                                    height: 100%;
-                                    background: Theme.accent-cyan;
-                                    animate width { duration: 150ms; }
-                                }
-                            }
                         }
 
                     } // end body_col
                 } // end body := ScrollView
 
-                // 5. Result / error message, shown once the export finishes. Kept
-                // outside the scrolling body so an error is never scrolled out of view.
-                if !ExportModel.is_exporting && ExportModel.status_message != "": Text {
+                // 5. Progress, or the result. Kept outside the scrolling body, so neither is
+                // ever scrolled out of view in a short window.
+                if ExportModel.is_exporting: progress := VerticalLayout {
+                    vertical-stretch: 0;
+                    spacing: 6px;
+
+                    // Preset-fan-out status: only shown once there is more than one job in this
+                    // export's queue (`preset_total > 1`).
+                    if ExportModel.preset_total > 1: Text {
+                        text: "Rendering " + (ExportModel.preset_index + 1) + " of " + ExportModel.preset_total
+                            + (ExportModel.current_preset_label == "" ? "" : ": " + ExportModel.current_preset_label);
+                        font-size: 10px;
+                        font-weight: 600;
+                        color: Theme.accent-cyan;
+                        overflow: elide;
+                        accessible-role: AccessibleRole.text;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            text: ExportModel.stage_text != "" ? ExportModel.stage_text : "Rendering...";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Theme.text-secondary;
+                            accessible-role: AccessibleRole.text;
+                        }
+                        if ExportModel.eta_text != "": Text {
+                            text: ExportModel.eta_text;
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                            accessible-role: AccessibleRole.text;
+                        }
+                        Text { text: Math.round(ExportModel.progress * 100) + "%"; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; accessible-role: AccessibleRole.text; }
+                    }
+
+                    if ExportModel.progress_note != "": MessageStrip {
+                        text: ExportModel.progress_note;
+                        ink: Theme.text-muted;
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Theme.surface-sunken;
+                        border-width: 1px;
+                        border-color: Theme.border-dialog;
+                        clip: true;
+                        accessible-role: AccessibleRole.progress-indicator;
+                        accessible-label: "Export Progress";
+                        accessible-value: Math.round(ExportModel.progress * 100) + " percent";
+
+                        Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: parent.width * ExportModel.progress;
+                            height: 100%;
+                            background: Theme.accent-cyan;
+                            animate width { duration: 150ms; }
+                        }
+                    }
+                }
+                if !ExportModel.is_exporting && ExportModel.status_message != "": MessageStrip {
                     text: ExportModel.status_message;
-                    font-size: 10px;
-                    color: ExportModel.has_error ? Theme.danger : Theme.accent-emerald;
-                    wrap: word-wrap;
-                    accessible-role: AccessibleRole.text;
+                    ink: ExportModel.has_error ? Theme.danger : Theme.accent-emerald;
                 }
 
                 // 6. Footer Actions
                 HorizontalLayout {
                     spacing: 8px;
 
-                    if ExportModel.is_exporting: ActionButton {
+                    if ExportModel.settings_locked: ActionButton {
                         horizontal-stretch: 1;
                         height: 32px;
-                        text: "Cancel Export";
-                        hint: "Stop the export. Files already finished are kept.";
+                        text: ExportModel.preparing >= 2 ? "Cancel" : "Cancel Export";
+                        enabled: ExportModel.preparing != 3;
+                        reason: "The pictures are being written into the queue.";
+                        hint: ExportModel.preparing >= 2
+                            ? "Stop adding the pictures. Nothing is added to the queue."
+                            : "Stop the export. Files already finished are kept.";
                         fill: Theme.danger-surface;
                         hover_fill: Theme.danger-surface-hover;
                         ink: Theme.danger;
@@ -522,17 +528,17 @@ export component ExportDialog inherits Rectangle {
 
                     // Closes the popup and leaves the export running; the header's export
                     // indicator shows its progress and opens this popup again.
-                    if ExportModel.is_exporting: ActionButton {
-                        width: 130px;
+                    if ExportModel.still_active: ActionButton {
+                        width: max(130px, self.natural_width);
                         height: 32px;
                         text: "Run in Background";
-                        hint: "Close this window and keep exporting. The header shows the progress; click it to see this window again.";
+                        hint: root.hide_hint;
                         ink: Theme.text-secondary;
                         clicked => { root.close(); }
                     }
 
-                    if !ExportModel.is_exporting: ActionButton {
-                        width: 70px;
+                    if !ExportModel.settings_locked: ActionButton {
+                        width: max(70px, self.natural_width);
                         height: 32px;
                         text: "Close";
                         hint: "Close this dialog.";
@@ -542,8 +548,8 @@ export component ExportDialog inherits Rectangle {
 
                     // Saves these settings as a render job, to start later from the Jobs
                     // window (`gui::render_jobs`). Start Export below stays immediate.
-                    if !ExportModel.is_exporting: ActionButton {
-                        width: 112px;
+                    if !ExportModel.settings_locked: ActionButton {
+                        width: max(112px, self.natural_width);
                         height: 32px;
                         text: "Add to Queue";
                         hint: "Save these settings as a render job instead of rendering now. Start it later from File > Render Jobs...";
@@ -554,14 +560,14 @@ export component ExportDialog inherits Rectangle {
                         }
                     }
 
-                    if !ExportModel.is_exporting: ActionButton {
+                    if !ExportModel.settings_locked: ActionButton {
                         horizontal-stretch: 1;
                         height: 32px;
                         text: "Start Export";
                         hint: ExportRunModel.running
                             ? ExportRunModel.busy_hint
                             : "Draw the picture at the chosen size and save it. Enter does the same.";
-                        enabled: !ExportRunModel.running;
+                        enabled: !ExportRunModel.running && !ExportModel.settings_locked;
                         icon: @image-url("../icons/save.svg");
                         font_size: 12px;
                         weight: 700;
@@ -569,12 +575,9 @@ export component ExportDialog inherits Rectangle {
                         hover_fill: Theme.accent-cyan-hover;
                         ink: Theme.text-on-accent;
                         edge: Theme.accent-cyan;
-                        clicked => {
-                            root.start_export(root.effective_width, root.effective_height, root.effective_samples, ExportModel.selected_color_space_index, root.compute_target, root.effective_max_bounces);
-                        }
+                        clicked => { root.start(); }
                     }
                 }
             }
         }
-    }
 }

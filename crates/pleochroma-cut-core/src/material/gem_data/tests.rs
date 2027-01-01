@@ -43,8 +43,20 @@ fn all_source_lists(name: &str, entry: &GemData) -> Vec<(String, &'static [GemSo
     lists
 }
 
-/// A synthetic that takes its cleavage and fracture from the natural mineral's page holds them at
-/// `Medium`, like the Rutile row (the rule beside `Confidence`).
+/// The Chrysoberyl (Yellow) basis says what is inferred (only the care note comes from
+/// alexandrite), not that every value does.
+#[test]
+fn chrysoberyl_yellow_basis_names_only_the_care_note_as_borrowed() {
+    match &data("Chrysoberyl (Yellow)").basis {
+        GemBasis::Inferred(text) => {
+            assert!(text.contains("only the care note"), "{text}");
+        }
+        other => panic!("expected an inferred basis: {other:?}"),
+    }
+}
+
+/// A synthetic that takes its cleavage and fracture from the natural mineral's page holds
+/// them at `Medium`, like the Rutile row (the rule beside `Confidence`).
 #[test]
 fn synthetic_moissanite_holds_the_natural_minerals_values_at_medium() {
     use super::Confidence;
@@ -65,7 +77,118 @@ fn synthetic_moissanite_holds_the_natural_minerals_values_at_medium() {
     );
 }
 
-/// T-D1: every built-in material has an entry, and no other name has one.
+/// Moonstone and Zircon hold exactly the cleavage grades of their cited source (the
+/// Handbook of Mineralogy). A guard that the grades stay as the source gives them
+/// by design.
+#[test]
+fn moonstone_and_zircon_hold_the_handbooks_cleavage_grades() {
+    use super::CleavageQuality;
+    let grades = |name: &str| {
+        let cleavage = data(name).cleavage.as_ref().expect("cleavage");
+        let rows: Vec<(CleavageQuality, &str)> = cleavage
+            .value
+            .iter()
+            .map(|c| (c.quality, c.form.indices))
+            .collect();
+        (rows, cleavage.sources)
+    };
+    let (moonstone, moonstone_sources) = grades("Moonstone");
+    assert_eq!(
+        moonstone,
+        [
+            (CleavageQuality::Perfect, "{001}"),
+            (CleavageQuality::Perfect, "{010}")
+        ]
+    );
+    let (zircon, zircon_sources) = grades("Zircon");
+    assert_eq!(
+        zircon,
+        [
+            (CleavageQuality::Indistinct, "{110}"),
+            (CleavageQuality::Indistinct, "{111}")
+        ]
+    );
+    for sources in [moonstone_sources, zircon_sources] {
+        assert!(
+            sources
+                .iter()
+                .all(|source| matches!(source, GemSource::HandbookOfMineralogy(_))),
+            "{sources:?}"
+        );
+        assert_ne!(sources.len(), 0);
+    }
+}
+
+/// Moonstone says that the sources differ on its second cleavage (webmineral grades {010}
+/// good, the Handbook of Mineralogy perfect), as the table's own rule asks.
+#[test]
+fn moonstone_says_that_sources_differ_on_its_second_cleavage() {
+    use super::GemField;
+    let notes = data("Moonstone").notes;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = &notes[0];
+    assert_eq!(note.field, GemField::Cleavage);
+    assert!(
+        note.sources
+            .iter()
+            .any(|source| matches!(source, GemSource::Webmineral("Orthoclase"))),
+        "{:?}",
+        note.sources
+    );
+    assert!(note.text.contains("{010}"), "{}", note.text);
+    assert!(note.text.contains("good"), "{}", note.text);
+}
+
+/// The table lists its forty rows in one fixed order across the three row files.
+#[test]
+fn the_table_lists_the_forty_rows_in_their_order() {
+    let expected = [
+        "Diamond",
+        "Sapphire",
+        "Ruby",
+        "Emerald",
+        "Zircon",
+        "Alexandrite",
+        "Topaz",
+        "Spinel",
+        "Quartz",
+        "Tourmaline",
+        "Tanzanite",
+        "Synthetic Moissanite",
+        "Cubic Zirconia",
+        "Aquamarine",
+        "Morganite",
+        "Chrysoberyl (Yellow)",
+        "Amethyst",
+        "Citrine",
+        "Ametrine",
+        "Pyrope Garnet",
+        "Almandine Garnet",
+        "Spessartine Garnet",
+        "Color-Change Garnet (Pyrope-Spessartine)",
+        "Grossular Garnet (Tsavorite)",
+        "Andradite Garnet (Demantoid)",
+        "Peridot",
+        "YAG",
+        "GGG",
+        "Benitoite",
+        "Andalusite",
+        "Opal",
+        "Glass (N-BK7)",
+        "Glass (F2)",
+        "Rutile",
+        "Precious Opal (White)",
+        "Precious Opal (Black)",
+        "Labradorite",
+        "Moonstone",
+        "Titanite (Sphene)",
+        "Nanosital",
+    ];
+    let names: Vec<&str> = TABLE.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, expected);
+}
+
+/// Every built-in material has an entry, and no other name has one.
 #[test]
 fn every_built_in_has_an_entry_and_no_other_name_does() {
     let built_ins: Vec<String> = GemMaterial::all_materials()
@@ -102,7 +225,7 @@ fn every_built_in_has_an_entry_and_no_other_name_does() {
     assert!(built_in_gem_data("My Blue Sapphire").is_none());
 }
 
-/// T-D2: Mohs is `1 <= low <= high <= 10` and toughness is `low <= high`.
+/// Mohs is `1 <= low <= high <= 10` and toughness is `low <= high`.
 #[test]
 fn ranges_are_ordered() {
     for (name, entry) in TABLE {
@@ -120,7 +243,7 @@ fn ranges_are_ordered() {
     }
 }
 
-/// T-D3: every stored value has at least one source, every source renders a citation, and every
+/// Every stored value has at least one source, every source renders a citation, and every
 /// address starts with `http`.
 #[test]
 fn every_value_has_a_rendering_source() {
@@ -143,7 +266,7 @@ fn every_value_has_a_rendering_source() {
     }
 }
 
-/// T-D4: the summaries of a few pinned materials.
+/// The summaries of a few pinned materials.
 #[test]
 fn pinned_summaries() {
     let topaz = data("Topaz");
@@ -267,7 +390,7 @@ fn all_text(name: &str, entry: &GemData) -> Vec<String> {
     texts
 }
 
-/// T-D5: no stored or rendered text mentions fluorescence, ultraviolet light or phosphorescence.
+/// No stored or rendered text mentions fluorescence, ultraviolet or phosphorescence.
 #[test]
 fn no_banned_words_in_the_table() {
     const BANNED: [&str; 4] = ["fluoresc", "uv", "ultraviolet", "phosphoresc"];
@@ -284,7 +407,7 @@ fn no_banned_words_in_the_table() {
     }
 }
 
-/// T-D6: the empty fields are exactly those of the plan, so a value cannot appear or vanish
+/// The empty fields are exactly those of the plan, so a value cannot appear or vanish
 /// silently.
 #[test]
 fn the_empty_fields_are_exactly_the_planned_ones() {

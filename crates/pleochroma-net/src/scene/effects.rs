@@ -335,5 +335,4 @@ fn validate_edge(edge: &EdgeSpec) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[path = "effects_tests.rs"]
 mod tests;

@@ -69,25 +69,35 @@ fn jitter_hashes(seed: u32) -> [u32; 3] {
     [SALT_JITTER_X, SALT_JITTER_Y, SALT_JITTER_Z].map(|salt| hash_u32(seed ^ salt))
 }
 
-/// [`seed_point`] with the [`jitter_hashes`] of the structure's seed given.
-fn seed_point_with(jitter_hashes: &[u32; 3], cell_size: f32, cell: [i32; 3]) -> Vec3 {
+/// One more stage of the three chained jitter hashes: `hash_u32(h ^ c)` for each component, with
+/// `c` the next cell coordinate. [`cell_hash_from`] is three of these in a row, so a search over
+/// the 27 cells keeps the x stage per `dx` and the y stage per `dy`.
+fn jitter_stage(h: [u32; 3], c: i32) -> [u32; 3] {
+    h.map(|part| hash_u32(part ^ c.cast_unsigned()))
+}
+
+/// The seed point of `cell` from its three finished jitter hashes (x, y, z).
+fn seed_point_of(hashes: [u32; 3], cell_size: f32, cell: [i32; 3]) -> Vec3 {
     let jitter = Vec3::new(
-        unit_float(cell_hash_from(jitter_hashes[0], cell)),
-        unit_float(cell_hash_from(jitter_hashes[1], cell)),
-        unit_float(cell_hash_from(jitter_hashes[2], cell)),
+        unit_float(hashes[0]),
+        unit_float(hashes[1]),
+        unit_float(hashes[2]),
     );
     (Vec3::new(cell[0] as f32, cell[1] as f32, cell[2] as f32) + jitter) * cell_size
 }
 
-/// The cell containing `p` for cells of side `cell_size`.
+/// [`seed_point`] with the [`jitter_hashes`] of the structure's seed given.
+fn seed_point_with(jitter_hashes: &[u32; 3], cell_size: f32, cell: [i32; 3]) -> Vec3 {
+    let hashes = jitter_hashes.map(|h| cell_hash_from(h, cell));
+    seed_point_of(hashes, cell_size, cell)
+}
+
+/// The cell containing `p` for cells of side `cell_size`. A cell index of a point inside a stone
+/// is far inside `i32`; the conversion saturates like `as`.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a cell index of a point inside a stone is far inside i32"
-)]
 pub fn cell_of(cell_size: f32, p: Vec3) -> [i32; 3] {
-    let q = p / cell_size;
-    [q.x.floor() as i32, q.y.floor() as i32, q.z.floor() as i32]
+    let cell = (p / cell_size).floor().as_ivec3();
+    [cell.x, cell.y, cell.z]
 }
 
 /// The seed point of `cell`: the cell's corner plus a hashed jitter inside it, in the
@@ -132,11 +142,14 @@ fn nearest_cell(structure: &BraggStructure, p_lattice: Vec3) -> [i32; 3] {
     let mut best = home;
     let mut best_d2 = f32::INFINITY;
     for dx in -1..=1 {
+        let hx = jitter_stage(jitter_hashes, home[0] + dx);
         for dy in -1..=1 {
+            let hy = jitter_stage(hx, home[1] + dy);
             for dz in -1..=1 {
                 let cell = [home[0] + dx, home[1] + dy, home[2] + dz];
-                let d2 = (seed_point_with(&jitter_hashes, structure.cell_size, cell) - p_lattice)
-                    .length_squared();
+                let hz = jitter_stage(hy, cell[2]);
+                let d2 =
+                    (seed_point_of(hz, structure.cell_size, cell) - p_lattice).length_squared();
                 if d2 < best_d2 {
                     best_d2 = d2;
                     best = cell;
@@ -160,11 +173,9 @@ pub fn domain_of_cell(structure: &BraggStructure, cell: [i32; 3]) -> Domain {
 }
 
 /// [`domain_of_cell`] for a caller that already knows whether the cell reflects.
-#[expect(
-    clippy::suboptimal_flops,
-    clippy::manual_midpoint,
-    reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-)]
+///
+/// The arithmetic is the WGSL twin's, operation for operation and unfused (the pinned goldens use
+/// it): each product and sum is bound to a name so it stays one rounded operation.
 fn domain_of_cell_with(structure: &BraggStructure, cell: [i32; 3], active: bool) -> Domain {
     let seed = structure.seed;
     let id = cell_hash(cell, seed, SALT_ID);
@@ -175,13 +186,19 @@ fn domain_of_cell_with(structure: &BraggStructure, cell: [i32; 3], active: bool)
     let u2 = unit_float(cell_hash(cell, seed, SALT_COLOR_B));
     let normal_draw = (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos();
     let (low, high) = (structure.lambda_low_nm, structure.lambda_high_nm);
-    let lambda_b0_nm = (0.5 * (low + high) + 0.25 * (high - low) * normal_draw).clamp(low, high);
+    let range_sum = low + high;
+    let middle = 0.5 * range_sum;
+    let quarter_width = 0.25 * (high - low);
+    let offset = quarter_width * normal_draw;
+    let lambda_b0_nm = (middle + offset).clamp(low, high);
 
     let normal = if structure.normal == Vec3::ZERO {
         // Opal: a uniformly random lattice orientation.
-        let z = 1.0 - 2.0 * unit_float(cell_hash(cell, seed, SALT_NORMAL_A));
+        let two_u = 2.0 * unit_float(cell_hash(cell, seed, SALT_NORMAL_A));
+        let z = 1.0 - two_u;
         let phi = TAU * unit_float(cell_hash(cell, seed, SALT_NORMAL_B));
-        let r = (1.0 - z * z).max(0.0).sqrt();
+        let z_squared = z * z;
+        let r = (1.0 - z_squared).max(0.0).sqrt();
         structure.lattice_to_world(Vec3::new(r * phi.cos(), r * phi.sin(), z))
     } else {
         // Already a world direction: `BraggStructure::rotated` turns it with the stone.

@@ -9,6 +9,7 @@
 // the selection and Enter uses the pair.
 import { Theme } from "../../theme.slint";
 import { SweepModel } from "../../models/sweep.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 export component SweepHeatmap inherits Rectangle {
     // No frame of its own: the frame and the focus ring are drawn on the map (the image's own
@@ -133,10 +134,13 @@ export component SweepHeatmap inherits Rectangle {
     // Arrow keys move the selected pair, Enter uses it; the readout below follows, exactly as
     // for a click.
     heat_focus := FocusScope {
+        // It lies over the map: taking the press for the focus would keep the first click
+        // from the pair under the pointer. The map's click gives it the focus.
+        focus-on-click: false;
         accessible-role: AccessibleRole.slider;
         accessible-label: "Angle Pair on the Heat Map";
         accessible-description: "The arrow keys choose the neighboring angle pair. Enter makes the chosen pair the angles of the two tiers.";
-        accessible-value: SweepModel.selected_cell_text;
+        accessible-value: SweepModel.selected_pair_text;
         accessible-value-minimum: 0;
         accessible-value-maximum: max(SweepModel.heat_cols * SweepModel.heat_rows - 1, 0);
         accessible-value-step: 1;
@@ -174,5 +178,5 @@ export component SweepHeatmap inherits Rectangle {
         border-radius: Theme.radius-sm;
     }
 
-    Tooltip { text: @markdown("Move the pointer over the map to read off an angle pair, and click to select it. With the keyboard, Tab to the map, then the arrow keys choose a pair and Enter uses it."); }
+    Tooltip { TooltipText { text: @markdown("Move the pointer over the map to read off an angle pair, and click to select it. With the keyboard, Tab to the map, then the arrow keys choose a pair and Enter uses it."); } }
 }

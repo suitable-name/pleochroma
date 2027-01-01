@@ -46,6 +46,7 @@ fn echo_transport_params() {
     out_params.hdr_rot_sin = in_params.hdr_rot_sin;
     out_params._pad_hdr_rot0 = in_params._pad_hdr_rot0;
     out_params._pad_hdr_rot1 = in_params._pad_hdr_rot1;
+    out_params.sky_axis = in_params.sky_axis;
 }
 
 // `renderer::gpu::layout_check` also echoes four small uniform structs: `GpuReduceParams`,
@@ -59,7 +60,7 @@ fn echo_transport_params() {
 fn echo_reduce_params() {
     out_reduce_params.num_pixels = in_reduce_params.num_pixels;
     out_reduce_params.num_samples = in_reduce_params.num_samples;
-    out_reduce_params._pad0 = in_reduce_params._pad0;
+    out_reduce_params.lost_tail = in_reduce_params.lost_tail;
     out_reduce_params._pad1 = in_reduce_params._pad1;
 }
 

@@ -4,7 +4,9 @@
 
 use super::{
     AppSettings, ExportTransfer, LiveTransfer, RemoteEndpoint, SettingsFile, WorkerSettings,
+    normalization::normalize, worker::EXPORT_CADENCE_MS,
 };
+use pleochroma_net::messages::{MAX_STREAM_CADENCE_MS, TransferMode};
 
 /// A settings file whose legacy worker list holds two entries.
 const OLD_FILE_WITH_TWO_WORKERS: &str = r#"
@@ -80,12 +82,72 @@ fn a_configured_endpoint_wins_over_a_leftover_legacy_list() {
 }
 
 #[test]
+fn the_sentence_fits_the_number_of_entries() {
+    let worker = |address: &str, name: &str| WorkerSettings {
+        address: address.to_owned(),
+        name: name.to_owned(),
+        ..WorkerSettings::default()
+    };
+    let notice = |list: &[(&str, &str)], set_up: bool| {
+        let mut settings = AppSettings {
+            remote: set_up.then(|| RemoteEndpoint::new(worker("coordinator:7878", ""))),
+            legacy_remote_workers: list.iter().map(|&(a, n)| worker(a, n)).collect(),
+            ..AppSettings::default()
+        };
+        settings
+            .migrate_legacy_remote_workers()
+            .expect("there was a list")
+            .notice()
+    };
+    let office = ("office.lan:7878", "");
+    let [a, b, c] = ["a.lan:7878", "b.lan:7878", "c.lan:7878"].map(|address| (address, ""));
+    let uses = "The program renders on one coordinator. It uses office.lan:7878;";
+
+    let mut file: SettingsFile = toml::from_str(OLD_FILE_WITH_TWO_WORKERS).expect("parse");
+    let two = file
+        .settings
+        .migrate_legacy_remote_workers()
+        .expect("there was a list");
+    assert_eq!(
+        two.notice(),
+        Some(format!("{uses} cloud.example:7878 was left out."))
+    );
+    assert_eq!(
+        notice(&[office, a, b], false),
+        Some(format!("{uses} a.lan:7878 and b.lan:7878 were left out."))
+    );
+    assert_eq!(
+        notice(&[office, a, b, c], false),
+        Some(format!(
+            "{uses} a.lan:7878, b.lan:7878 and c.lan:7878 were left out."
+        ))
+    );
+    assert_eq!(
+        notice(&[("old.lan:7878", "")], true).as_deref(),
+        Some(
+            "The program renders on one coordinator, and one is set up already; \
+             old.lan:7878 was left out."
+        )
+    );
+    assert_eq!(
+        notice(&[office, ("", "Cellar")], false),
+        Some(format!("{uses} Cellar was left out."))
+    );
+    assert_eq!(
+        notice(&[office, ("", "")], false),
+        Some(format!("{uses} an entry without an address was left out."))
+    );
+    assert_eq!(notice(&[office], false), None);
+    assert_eq!(AppSettings::default().migrate_legacy_remote_workers(), None);
+}
+
+#[test]
 fn nothing_to_migrate_reports_none() {
     assert_eq!(AppSettings::default().migrate_legacy_remote_workers(), None);
 }
 
 /// Both transfer preferences default to full data, the only transfer a plain worker supports;
-/// the pill indices round-trip.
+/// the export's pill indices round-trip.
 #[test]
 fn transfer_choices_default_to_full_data_and_their_indices_round_trip() {
     let endpoint = RemoteEndpoint::default();
@@ -94,26 +156,83 @@ fn transfer_choices_default_to_full_data_and_their_indices_round_trip() {
     for t in [ExportTransfer::FullData, ExportTransfer::FinalPicture] {
         assert_eq!(ExportTransfer::from_index(t.index()), t);
     }
-    for t in [LiveTransfer::FullData, LiveTransfer::FinalPicture] {
-        assert_eq!(LiveTransfer::from_index(t.index()), t);
-    }
     assert_eq!(ExportTransfer::from_index(-1), ExportTransfer::FullData);
-    assert_eq!(LiveTransfer::from_index(7), LiveTransfer::FullData);
 }
 
-/// A settings file written by 0.11.1: one `host:port`, no address list.
-const FILE_FROM_0_11_1: &str = r#"
+#[test]
+fn an_export_sends_each_chunk_once_whatever_the_connection_says() {
+    for cadence_ms in [1, 2000, 5000] {
+        for transfer_mode in [
+            TransferMode::LiveProgressive,
+            TransferMode::FinalOnly,
+            TransferMode::DisplayOnly,
+        ] {
+            for floor in [100, 3000] {
+                let connection = WorkerSettings {
+                    transfer_mode,
+                    cadence_ms,
+                    ..WorkerSettings::default()
+                };
+                let stream = connection.export_stream_config(floor);
+                let case = format!("{cadence_ms} {transfer_mode:?} {floor}");
+                assert_eq!(stream.transfer_mode, TransferMode::FinalOnly, "{case}");
+                assert!(stream.preview.is_none(), "{case}");
+                let longest = cadence_ms.max(floor).max(EXPORT_CADENCE_MS);
+                assert_eq!(stream.cadence_ms, longest, "{case}");
+            }
+        }
+    }
+}
+
+/// The comments of a source file as one line of text.
+fn comment_text(path: &str) -> String {
+    let comments: Vec<String> = pleochroma_cut_test_support::app_source::source(path)
+        .comments()
+        .into_iter()
+        .map(|comment| comment.text)
+        .collect();
+    pleochroma_rules::flat(&comments.join("\n"))
+}
+
+#[test]
+fn the_comments_of_the_remote_types_say_what_the_program_does() {
+    let endpoint = comment_text("src/settings/model/remote_endpoint.rs");
+    let worker = comment_text("src/settings/model/worker.rs");
+    let view = comment_text("src/settings/model/view_settings.rs");
+    for gone in [
+        "local lanes stay idle",
+        "take no part",
+        "Live transfer\" pill",
+        "not an `AppSettings` field",
+        "20x fewer transfers",
+        "keeps a settings file without this key on the Solid view",
+    ] {
+        for text in [&endpoint, &worker, &view] {
+            assert!(!text.contains(gone), "{gone}");
+        }
+    }
+    assert!(view.contains("The program opens Solid at the start whatever is stored."));
+    assert!(endpoint.contains("`contribute_to_final_picture` is on"));
+    let code = pleochroma_cut_test_support::app_source::source(
+        "src/settings/model/remote_endpoint.rs",
+    )
+    .code();
+    assert!(!code.contains("#[cfg(test)]"));
+}
+
+/// A settings file with the single address: one `host:port`, no address list.
+const FILE_WITH_ONE_ADDRESS: &str = r#"
 [settings.remote.connection]
 name = "Studio PC"
 address = "192.168.1.20:7878"
 cert_dir = "C:/certs/studio"
 "#;
 
-/// The 0.11.1 single address loads as a one-element list. Nothing is rewritten on load: the
+/// The single address loads as a one-element list. Nothing is rewritten on load: the
 /// stored fields stay empty, and saving the file again adds no new key.
 #[test]
-fn a_single_address_from_0_11_1_loads_as_a_one_element_list() {
-    let file: SettingsFile = toml::from_str(FILE_FROM_0_11_1).expect("parse");
+fn a_single_address_loads_as_a_one_element_list() {
+    let file: SettingsFile = toml::from_str(FILE_WITH_ONE_ADDRESS).expect("parse");
     let remote = file.settings.remote.as_ref().expect("remote parsed");
     assert_eq!(remote.addresses, [] as [String; 0]);
     assert_eq!(remote.enroll_port, 0);
@@ -196,6 +315,45 @@ fn a_paired_endpoint_round_trips_with_its_address_list() {
     let text = toml::to_string_pretty(&file).expect("serialize");
     let reparsed: SettingsFile = toml::from_str(&text).expect("reparse");
     assert_eq!(reparsed, file);
+}
+
+/// What the live view asks for with this connection after the file was checked.
+fn corrected(connection: WorkerSettings) -> WorkerSettings {
+    let mut file = SettingsFile::default();
+    file.settings.remote = Some(RemoteEndpoint::new(connection));
+    normalize(&mut file);
+    file.settings.remote.expect("remote").connection
+}
+
+#[test]
+fn the_stream_of_a_corrected_connection_asks_for_radiance() {
+    let slow = corrected(WorkerSettings {
+        cadence_ms: 600_000,
+        transfer_mode: TransferMode::DisplayOnly,
+        ..WorkerSettings::default()
+    });
+    let stream = slow.stream_config(100, 800, 600);
+    assert_eq!(stream.transfer_mode, TransferMode::LiveProgressive);
+    assert_eq!(stream.cadence_ms, 5000);
+
+    let fast = corrected(WorkerSettings {
+        cadence_ms: 1,
+        ..WorkerSettings::default()
+    });
+    assert_eq!(fast.stream_config(100, 800, 600).cadence_ms, 100);
+}
+
+#[test]
+fn the_dialog_and_the_page_state_the_limit_of_the_cadence() {
+    let limit = format!("1 to {MAX_STREAM_CADENCE_MS}");
+    let page = pleochroma_cut_test_support::app_source::read("docs/settings.md");
+    let row = page
+        .lines()
+        .find(|line| line.contains("pub cadence_ms: u32"))
+        .expect("the page lists the field");
+    assert!(row.contains(&limit), "{row}");
+    let doc = pleochroma_rules::doc_before(include_str!("worker.rs"), "pub cadence_ms: u32");
+    assert!(doc.join(" ").contains(&limit), "{doc:?}");
 }
 
 /// Rediscovery replaces only the addresses: the certificates, the name and the verification

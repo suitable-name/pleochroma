@@ -15,24 +15,24 @@
 use crate::{
     optics::{
         materials::GemMaterial,
-        raytracer::{
-            LightingPreset, environment::environment_white_balance, illuminant_temperature_k,
-        },
+        raytracer::{LightingPreset, environment::environment_white_balance},
     },
     renderer::{
-        buffers::{GpuGemMaterial, GpuTransportParams, encode_facet_finishes, transport_env_mode},
+        buffers::{GpuGemMaterial, GpuTransportParams, encode_facet_finishes},
         env_map_gpu::HdrEnvGpuData,
         gpu::{
-            frame::{self, classify_material},
+            frame::{self, FrameParamInputs, classify_material, frame_params},
+            self_check_error::SelfCheck,
             z_stats::{
                 NULL_OVER_3_SIGMA_RATE, SIGMA_THRESHOLD, connected_components, count_non_finite,
+                is_stochastic,
             },
         },
     },
 };
 
 use super::{
-    MaterialForDispatch, SceneBuffersForDispatch, Welford, camera_params_for,
+    MaterialForDispatch, SceneBuffersForDispatch, TransportPipelines, Welford, camera_params_for,
     dispatch_transport_for_class, dispatch_transport_with_pipeline_class,
     image_comparison::{ImageComparisonResult, synthetic_image_comparison_hdr_map},
     image_comparison_oriented::with_preset,
@@ -57,17 +57,20 @@ use super::{
 ///
 /// Panics if a pixel index does not fit `u32`, which `width * height` in `u32` rules out.
 /// `material` must be GPU-supported (`gpu_supported()`); this is not checked.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_specialisation_image_comparison(
     ctx: &crate::renderer::gpu::GpuContext,
     material: &GemMaterial,
-) -> ImageComparisonResult {
+) -> SelfCheck<[ImageComparisonResult; 3]> {
     let comparison = SpecialisationComparison {
         material,
         hdr: false,
         generic_has_every_feature: false,
     };
-    comparison.run(ctx, 1)
+    comparison.run_all_components(ctx)
 }
 
 /// The materials [`run_specialisation_feature_image_comparison`] checks: one per compile-time
@@ -143,11 +146,14 @@ impl SpecialisationFeatureCase {
 /// All three components are compared because a feature that is wrongly compiled out (a missing
 /// extraordinary curve, an index error) can move the hue and leave the luminance alone. Each
 /// result passes on [`ImageComparisonResult::passed`]; the check passes when all three do.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_specialisation_feature_image_comparison(
     ctx: &crate::renderer::gpu::GpuContext,
     case: SpecialisationFeatureCase,
-) -> [ImageComparisonResult; 3] {
+) -> SelfCheck<[ImageComparisonResult; 3]> {
     let material = case.material();
     let comparison = SpecialisationComparison {
         material: &material,
@@ -168,58 +174,53 @@ struct SpecialisationComparison<'a> {
 }
 
 /// Both dispatches of a comparison.
-struct SpecialisationImages {
-    width: u32,
-    height: u32,
-    samples_per_pixel: u32,
-    generic_xyz: Vec<f32>,
-    specialised_xyz: Vec<f32>,
+pub(super) struct SpecialisationImages {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) samples_per_pixel: u32,
+    pub(super) generic_xyz: Vec<f32>,
+    pub(super) specialised_xyz: Vec<f32>,
 }
 
 /// Transport parameters for the Daylight studio rig at `sample_offset`.
 fn daylight_studio_params(pixels: u32, max_bounces: u32, sample_offset: u32) -> GpuTransportParams {
-    let preset = LightingPreset::Daylight;
-    let (exposure, light_yaw, light_pitch) = (1.0f32, 0.4f32, 0.35f32);
-    let temp_k = illuminant_temperature_k(preset);
-    let wb = environment_white_balance(preset.studio(exposure, light_yaw, light_pitch));
-    GpuTransportParams::new(
-        pixels,
-        max_bounces,
-        sample_offset,
-        transport_env_mode::STUDIO_RIG,
-        0.0,
-        temp_k,
-        preset.params().spot_mult,
-        exposure,
-        light_yaw,
-        light_pitch,
-        wb.to_array(),
+    let environment = LightingPreset::Daylight.studio(1.0, 0.4, 0.35);
+    environment_frame_params(environment, pixels, max_bounces, sample_offset)
+}
+
+/// The production frame builder's parameters for `environment`, with the debug buffers off (the
+/// comparison reads `out_xyz` only).
+pub(super) fn environment_frame_params(
+    environment: crate::optics::raytracer::EnvironmentSource<'_>,
+    pixels: u32,
+    max_bounces: u32,
+    sample_offset: u32,
+) -> GpuTransportParams {
+    frame_params(
+        &FrameParamInputs::for_check(
+            environment,
+            environment_white_balance(environment),
+            max_bounces,
+            sample_offset,
+        ),
+        0,
+        pixels as usize,
     )
-    .with_studio_use_d65(preset.uses_d65())
-    .with_studio_model(preset.model().gpu_id())
-    .with_tent(preset.params().tent)
-    // The comparison reads `out_xyz` only, as a production frame does.
-    .with_debug_buffers_disabled()
 }
 
 impl SpecialisationComparison<'_> {
-    /// The comparison on the `channel` component (0 = X, 1 = Y, 2 = Z).
-    fn run(&self, ctx: &crate::renderer::gpu::GpuContext, channel: usize) -> ImageComparisonResult {
-        let images = self.dispatch(ctx);
-        compare_dispatch_images(&images, channel)
-    }
-
     /// The comparison on X, Y and Z from one pair of dispatches.
     fn run_all_components(
         &self,
         ctx: &crate::renderer::gpu::GpuContext,
-    ) -> [ImageComparisonResult; 3] {
-        let images = self.dispatch(ctx);
-        [0, 1, 2].map(|channel| compare_dispatch_images(&images, channel))
+    ) -> SelfCheck<[ImageComparisonResult; 3]> {
+        let images = self.dispatch(ctx)?;
+        Ok([0, 1, 2].map(|channel| compare_dispatch_images(&images, channel)))
     }
 
     /// Dispatches the GENERIC and specialised pipelines over disjoint sample ranges.
-    fn dispatch(&self, ctx: &crate::renderer::gpu::GpuContext) -> SpecialisationImages {
+    fn dispatch(&self, ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<SpecialisationImages> {
+        let mut pipelines = TransportPipelines::new(ctx);
         let material = self.material;
         let camera = test_camera();
         let (width, height) = (48u32, 48u32);
@@ -236,30 +237,24 @@ impl SpecialisationComparison<'_> {
         // so the D65 flag can't independently drift between the GENERIC and specialised
         // params the way two separate call sites could.
         let hdr = self.hdr;
-        let build_params = |sample_offset: u32| {
-            if hdr {
-                GpuTransportParams::new(
-                    width * height,
-                    max_bounces,
-                    sample_offset,
-                    transport_env_mode::HDR_MAP,
-                    1.0,
-                    6500.0,
-                    1.0,
-                    1.0,
-                    0.0,
-                    0.0,
-                    [1.0, 1.0, 1.0],
-                )
-                .with_debug_buffers_disabled()
-            } else {
-                daylight_studio_params(width * height, max_bounces, sample_offset)
-            }
-        };
         let env_map = hdr.then(synthetic_image_comparison_hdr_map);
+        let build_params = |sample_offset: u32| {
+            env_map.as_ref().map_or_else(
+                || daylight_studio_params(width * height, max_bounces, sample_offset),
+                |map| {
+                    environment_frame_params(
+                        crate::optics::raytracer::EnvironmentSource::hdr(map),
+                        width * height,
+                        max_bounces,
+                        sample_offset,
+                    )
+                },
+            )
+        };
         let gpu_hdr = env_map
             .as_ref()
-            .map(|map| HdrEnvGpuData::upload(&ctx.device, map));
+            .map(|map| HdrEnvGpuData::upload(&ctx.device, map))
+            .transpose()?;
         let scene = SceneBuffersForDispatch {
             planes: &planes,
             facet_finishes: &gpu_finishes,
@@ -273,16 +268,16 @@ impl SpecialisationComparison<'_> {
         let generic_dispatch = if self.generic_has_every_feature {
             // No feature bits: every estimator compiled in, the `override` defaults.
             dispatch_transport_with_pipeline_class(
-                ctx,
+                &mut pipelines,
                 &camera_params,
                 &generic_params,
                 (&gpu_material, frame::material_class::GENERIC),
                 scene,
                 total,
-            )
+            )?
         } else {
             dispatch_transport_for_class(
-                ctx,
+                &mut pipelines,
                 &camera_params,
                 &generic_params,
                 MaterialForDispatch {
@@ -291,7 +286,7 @@ impl SpecialisationComparison<'_> {
                 },
                 scene,
                 total,
-            )
+            )?
         };
 
         // Specialised pipeline: samples [samples_per_pixel, 2*samples_per_pixel) -- a
@@ -299,7 +294,7 @@ impl SpecialisationComparison<'_> {
         // `run_image_comparison_for`'s CPU/GPU split.
         let specialised_params = build_params(samples_per_pixel);
         let specialised_dispatch = dispatch_transport_for_class(
-            ctx,
+            &mut pipelines,
             &camera_params,
             &specialised_params,
             MaterialForDispatch {
@@ -308,25 +303,46 @@ impl SpecialisationComparison<'_> {
             },
             scene,
             total,
-        );
+        )?;
 
-        SpecialisationImages {
+        Ok(SpecialisationImages {
             width,
             height,
             samples_per_pixel,
             generic_xyz: generic_dispatch.xyz,
             specialised_xyz: specialised_dispatch.xyz,
-        }
+        })
     }
 }
 
 /// Compares the two disjoint GPU sample sets using the shared image criteria, on one XYZ
 /// component.
-fn compare_dispatch_images(images: &SpecialisationImages, channel: usize) -> ImageComparisonResult {
+pub(super) fn compare_dispatch_images(
+    images: &SpecialisationImages,
+    channel: usize,
+) -> ImageComparisonResult {
     let (width, height, samples_per_pixel) =
         (images.width, images.height, images.samples_per_pixel);
-    let num_pixels = (width * height) as usize;
-    let z_grid: Vec<f64> = (0..num_pixels)
+    let num_pixels = width.checked_mul(height).unwrap_or(0) as usize;
+    let expected_values = num_pixels
+        .checked_mul(samples_per_pixel as usize)
+        .and_then(|n| n.checked_mul(3));
+    let non_finite_samples =
+        count_non_finite(&images.generic_xyz) + count_non_finite(&images.specialised_xyz);
+    let valid = num_pixels > 0
+        && samples_per_pixel >= 2
+        && non_finite_samples == 0
+        && expected_values
+            .is_some_and(|n| images.generic_xyz.len() == n && images.specialised_xyz.len() == n);
+    if !valid {
+        return ImageComparisonResult::invalid(
+            width,
+            height,
+            (samples_per_pixel, samples_per_pixel),
+            non_finite_samples,
+        );
+    }
+    let scores: Vec<(f64, bool)> = (0..num_pixels)
         .map(|pixel| {
             pixel_specialisation_z_score(
                 pixel,
@@ -336,6 +352,8 @@ fn compare_dispatch_images(images: &SpecialisationImages, channel: usize) -> Ima
             )
         })
         .collect();
+    let z_grid: Vec<f64> = scores.iter().map(|&(z, _)| z).collect();
+    let stochastic_pixels = scores.iter().filter(|&&(_, stochastic)| stochastic).count();
 
     let mut mean_z_sum = 0.0f64;
     let mut max_abs_z = 0.0f64;
@@ -352,33 +370,40 @@ fn compare_dispatch_images(images: &SpecialisationImages, channel: usize) -> Ima
     let over_3_sigma_count = z_grid.iter().filter(|z| z.abs() > SIGMA_THRESHOLD).count();
     let cluster_sizes = connected_components(&z_grid, width, height, SIGMA_THRESHOLD);
 
-    ImageComparisonResult {
+    let mut result = ImageComparisonResult {
         width,
         height,
         cpu_samples_per_pixel: samples_per_pixel,
         gpu_samples_per_pixel: samples_per_pixel,
         mean_z: mean_z_sum / num_pixels as f64,
+        stochastic_pixels,
+        other_channels: Vec::new(),
         over_3_sigma_count,
         total_pixels: num_pixels,
         over_3_sigma_expected: NULL_OVER_3_SIGMA_RATE,
         cluster_sizes,
         max_abs_z,
         max_abs_z_pixel,
-        non_finite_samples: count_non_finite(&images.generic_xyz)
-            + count_non_finite(&images.specialised_xyz),
+        non_finite_samples,
+        failing_channels: Vec::new(),
+    };
+    if !result.passed() {
+        result.failing_channels.push(channel);
     }
+    result
 }
 
 /// One pixel's z-score between a GENERIC-pipeline and a specialised-pipeline sample set on
 /// the XYZ component `channel`, from one Welford accumulator per sample set.
 ///
-/// `xyz` is `(generic, specialised)`.
+/// `xyz` is `(generic, specialised)`. Returns the z-score and whether the pixel is stochastic
+/// ([`is_stochastic`]).
 fn pixel_specialisation_z_score(
     pixel: usize,
     samples_per_pixel: u32,
     xyz: (&[f32], &[f32]),
     channel: usize,
-) -> f64 {
+) -> (f64, bool) {
     let (generic_xyz, specialised_xyz) = xyz;
     let mut generic_acc = Welford::default();
     let mut specialised_acc = Welford::default();
@@ -387,5 +412,34 @@ fn pixel_specialisation_z_score(
         generic_acc.update(f64::from(generic_xyz[idx]));
         specialised_acc.update(f64::from(specialised_xyz[idx]));
     }
-    z_score(&generic_acc, &specialised_acc)
+    (
+        z_score(&generic_acc, &specialised_acc),
+        is_stochastic(&generic_acc, &specialised_acc),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specialization_kind_comparison_rejects_an_x_only_error() {
+        let mut images = SpecialisationImages {
+            width: 4,
+            height: 4,
+            samples_per_pixel: 2,
+            generic_xyz: vec![1.0; 4 * 4 * 2 * 3],
+            specialised_xyz: vec![1.0; 4 * 4 * 2 * 3],
+        };
+        assert!(
+            [0, 1, 2]
+                .into_iter()
+                .all(|c| compare_dispatch_images(&images, c).passed())
+        );
+        for xyz in images.specialised_xyz.as_chunks_mut::<3>().0 {
+            xyz[0] = 2.0;
+        }
+        let verdicts = [0, 1, 2].map(|c| compare_dispatch_images(&images, c).passed());
+        assert_eq!(verdicts, [false, true, true]);
+    }
 }

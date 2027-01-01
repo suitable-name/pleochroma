@@ -120,6 +120,8 @@ fn asc_real_designs_reconstruct_closed_solids_with_no_untouched_planes() {
     }
 }
 
+/// The length/width ratio is pinned two-sided around the measured 1.00090 next to
+/// the published 1.000, and the girdle outline's vertex count and radii are printed.
 #[test]
 fn asc_round_trichecker_12_matches_published_lw_ratio_and_facet_count() {
     let Some(text) = asc_round_trichecker_12() else {
@@ -134,12 +136,29 @@ fn asc_round_trichecker_12_matches_published_lw_ratio_and_facet_count() {
     );
     let lw = length_width_ratio(&hull);
     // Measured 1.00090 (0.0009 from published); the bound is the tightest round one that clears it.
+    // That bound leaves only 1e-4 of margin on one side and none on the other, so a
+    // second bound pins the measured value from both sides: a drift of the reconstruction
+    // either way fails, not only one past the published number.
+    let outline = hull.girdle_outline();
+    let radii: Vec<f32> = outline.iter().map(|p| p.x.hypot(p.z)).collect();
+    let min_radius = radii.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_radius = radii.iter().copied().fold(0.0, f32::max);
+    println!(
+        "[trichecker-12] lw {lw:.6}, girdle outline {} vertices, radius {min_radius:.6}..{max_radius:.6}",
+        outline.len()
+    );
     assert!(
         (lw - 1.000).abs() < 0.001,
         "published lw_ratio is 1.000, got {lw:.4}"
     );
+    assert!(
+        (lw - 1.00090).abs() < 2e-5,
+        "the reconstruction measures 1.00090 (two-sided pin), got {lw:.6}"
+    );
 }
 
+/// The length/width ratio is also pinned two-sided around the measured 1.63311, so the
+/// 0.0025 published-value bound cannot admit the other meet solution unnoticed.
 #[test]
 fn asc_for_fun_matches_published_lw_ratio_and_facet_count() {
     // Tier count (10 pavilion and girdle, 17 crown, 1 table), the first tier's angle and mast,
@@ -168,6 +187,12 @@ fn asc_for_fun_matches_published_lw_ratio_and_facet_count() {
         (lw - 1.631).abs() < 0.0025,
         "published lw_ratio is 1.631, got {lw:.4}"
     );
+    // The 0.0025 bound admits the other meet solution (1.63064); this one pins the
+    // measured solution, so the test fails if the reconstruction switches to it.
+    assert!(
+        (lw - 1.63311).abs() < 2e-5,
+        "the reconstruction measures 1.63311 (two-sided pin), got {lw:.6}"
+    );
     let again = StandardGemCuts::reconstruct_validated_brep_from_asc(&schedule).unwrap();
     assert_eq!(
         hull.vertices, again.vertices,
@@ -188,6 +213,48 @@ fn asc_for_fun_matches_published_lw_ratio_and_facet_count() {
     );
 }
 
+/// An 8-fold stone written for this test: girdle at radius 1, crown and pavilion, a table at
+/// height 0.5 (zero angle, positive mast) and a culet at depth 0.8 (zero angle, negative mast).
+const TABLE_AND_CULET: &str = "g 96 0.0\ny 8 y\nI 1.54\n\
+    a -42.0 0.9 0 12 24 36 48 60 72 84 n P1\n\
+    a 90.0 1.0 0 12 24 36 48 60 72 84 n G1\n\
+    a 35.0 0.7 0 12 24 36 48 60 72 84 n C1\n\
+    a 0.0 0.5 96 n T\n\
+    a 0.00 -0.8 0 n CU\n";
+
+/// Without the design library, the table lands on the +Y side and the culet
+/// on the -Y side, each once, at the magnitude of its own mast, and the stone closes between
+/// them. Fails when either normal is reversed (the offsets differ, 0.5 against 0.8) or a plane
+/// is left out.
+#[test]
+fn asc_table_and_culet_of_a_written_schedule_land_on_their_own_sides() {
+    let schedule = asc::parse_asc(TABLE_AND_CULET).expect("the written schedule parses");
+    let planes = StandardGemCuts::from_asc_schedule(&schedule);
+    assert_eq!(planes.len(), 8 * 3 + 2);
+
+    let up = Vec3::new(0.0, 1.0, 0.0);
+    let down = Vec3::new(0.0, -1.0, 0.0);
+    let along = |normal: Vec3| {
+        planes
+            .iter()
+            .filter(|p| (Vec3::from(p.normal) - normal).length() < 1e-5)
+            .map(|p| p.d)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(along(up), [-0.5], "the table");
+    assert_eq!(along(down), [-0.8], "the culet");
+
+    let hull = StandardGemCuts::reconstruct_validated_brep_from_asc(&schedule)
+        .expect("the written schedule bounds a closed solid");
+    assert_euler_formula(&hull);
+    assert_eq!(hull.untouched_planes(), [] as [usize; 0]);
+    let heights = || hull.vertices.iter().map(|vertex| vertex.y);
+    assert!((heights().fold(f32::MIN, f32::max) - 0.5).abs() < 1e-5);
+    assert!((heights().fold(f32::MAX, f32::min) + 0.8).abs() < 1e-5);
+}
+
+/// A zero-angle tier lands on the table (positive mast) or the culet (negative mast),
+/// not on the flipped side.
 #[test]
 fn asc_zero_angle_tiers_land_on_the_table_or_culet_side() {
     let planes_of =
@@ -301,6 +368,7 @@ fn asc_schedule_negative_mast_and_duplicate_tiers_do_not_panic_or_break_geometry
     assert_euler_formula(&hull);
 }
 
+/// Asserts the exact 8-plane crown of the row, not merely a non-empty list.
 #[test]
 fn asc_geometry_falls_back_cleanly_when_no_asc_is_available() {
     // Designs without an attached .asc must still render via the angle_settings path.

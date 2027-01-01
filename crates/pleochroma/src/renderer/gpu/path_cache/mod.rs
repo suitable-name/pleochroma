@@ -8,9 +8,9 @@
 //!   environment, the hero-wavelength draw and the camera ray are the live pass's own code, never
 //!   a retyped copy. The completion unit is the megakernel with its counted edits plus
 //!   `phase_b.wgsl` and `shaders/path_cache/complete.wgsl`;
-//! - `pass.rs` (mounted as a child of `renderer::gpu::frame`, which owns the private renderer
-//!   state it needs): the slab upload and the chunk loop (phase B, the completion, the reduce and
-//!   the readback).
+//! - `renderer::gpu::frame::cached_pass` (a child of `renderer::gpu::frame`, which owns the
+//!   private renderer state it needs): the slab upload and the chunk loop (phase B, the
+//!   completion, the reduce and the readback).
 //!
 //! # How a pass uses the cache
 //!
@@ -57,6 +57,8 @@ pub use source::{
     completion_variant, phase_b_source,
 };
 
+#[cfg(test)]
+mod tests_cover;
 #[cfg(test)]
 mod tests_decode;
 #[cfg(test)]

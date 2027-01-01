@@ -1,88 +1,68 @@
+//! Viewport helpers: camera steps, raster sizes, the contain fit, panel toggles and the
+//! selection and replan helpers. Tests of what a frame carries are in `frame_geometry`.
+
+use super::*;
+
 #[test]
 fn shared_outlines_are_stamped_onto_any_style_and_absent_ones_change_nothing() {
-    use super::{Outlines, SharedOutlines};
-    use crate::raster::SolidStyle;
+    use crate::preview::{Outlines, SharedOutlines};
     use std::sync::Mutex;
 
     let plain = WorkerMemory::default();
-    let untouched = plain.with_outlines(SolidStyle {
-        provisional: vec![7],
-        ..SolidStyle::default()
-    });
-    assert_eq!(
-        untouched.provisional,
-        vec![7],
+    let untouched = plain.display_style(false);
+    assert!(
+        untouched.provisional.is_empty(),
         "no shared handle: the request's own style"
     );
 
     let shared: SharedOutlines = Arc::new(Mutex::new(Outlines::default()));
-    let memory = WorkerMemory {
-        outlines: Some(Arc::clone(&shared)),
-        ..WorkerMemory::default()
-    };
+    let memory = WorkerMemory::with_shared(Some(Arc::clone(&shared)), None);
     // A style a `Planned` request built from scratch: empty outlines.
-    let empty = memory.with_outlines(SolidStyle::default());
+    let empty = memory.display_style(false);
     assert!(empty.provisional.is_empty() && empty.moved.is_empty());
 
     *shared.lock().expect("lock") = Outlines {
         provisional: vec![3, 4],
         moved: vec![9],
+        numbering: None,
     };
-    let stamped = memory.with_outlines(SolidStyle::default());
+    let stamped = memory.display_style(false);
     assert_eq!(stamped.provisional, vec![3, 4]);
     assert_eq!(stamped.moved, vec![9]);
     // Cleared by the app: the very next draw drops them, whatever request it serves.
     *shared.lock().expect("lock") = Outlines::default();
-    let cleared = memory.with_outlines(stamped);
+    let cleared = memory.display_style(false);
     assert!(cleared.provisional.is_empty() && cleared.moved.is_empty());
 }
 
+/// The display scale factor the app publishes reaches the style of every frame; an unusable
+/// one is not published and leaves the style's own.
+///
+/// Fails when the memory does not stamp the shared factor (the text would stay at scale 1 on a
+/// high-density display) or stamps a zero or NaN.
 #[test]
-fn a_pipeline_that_never_closed_a_solid_has_no_geometry() {
-    let mut pipeline = PreviewPipeline::new();
-    let frame = pipeline
-        .render(RedrawRequest::Reproject {
-            geometry: StoneGeometryBuf::from_halfspaces(&[
-                (glam::Vec3::X, 1.0),
-                (glam::Vec3::NEG_X, 1.0),
-            ]),
-            camera: PIN_CAMERA,
-            size: (32, 32),
-            view_mode: 0,
-            gear: None,
-        })
-        .expect("a reproject always resolves");
-    assert!(!frame.has_solid);
-    assert!(frame.geometry.is_none());
-}
+fn the_published_display_scale_is_stamped_onto_the_style() {
+    use crate::preview::publish_display_scale;
+    use std::sync::atomic::AtomicU32;
 
-#[test]
-fn both_tracers_get_the_same_rolled_solid_edges_and_pick_geometry() {
-    let snapshot = |mode| {
-        let mut pipeline = PreviewPipeline::new();
-        let mut job = desktop_job(mode, (160, 120), -1);
-        job.camera.roll = 0.63;
-        let frame = pipeline
-            .replan(job, live_update::DEFAULT_PREVIEW_BUDGET, &ZeroClock)
-            .expect("planned");
-        assert!(frame.has_solid && frame.has_edges);
-        assert!(frame.diagram.is_none());
-        let geometry = frame.geometry.expect("closed geometry");
-        assert_eq!(geometry.camera.roll, 0.63);
-        (
-            pipeline.edges_rgba().to_vec(),
-            frame.pick.pick,
-            pipeline.solid_rgba().to_vec(),
-        )
-    };
-    let path = snapshot(2);
-    let ray = snapshot(5);
-    assert_eq!(
-        path, ray,
-        "the selected tracer must not change the solid layer"
+    let handle = Arc::new(AtomicU32::new(0));
+    let memory = WorkerMemory::default().with_display_scale(Arc::clone(&handle));
+    assert!(
+        (memory.display_style(false).display_scale - 1.0).abs() < 1e-6,
+        "nothing published: the style's own factor"
     );
-    assert!(ray.0.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
-    assert!(ray.0.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 0));
+    publish_display_scale(&handle, 1.5);
+    assert!((memory.display_style(false).display_scale - 1.5).abs() < 1e-6);
+    publish_display_scale(&handle, f32::NAN);
+    publish_display_scale(&handle, 0.0);
+    assert!(
+        (memory.display_style(false).display_scale - 1.5).abs() < 1e-6,
+        "an unusable factor is not published"
+    );
+    publish_display_scale(&handle, 2.0);
+    assert!((memory.display_style(true).display_scale - 2.0).abs() < 1e-6);
+    let plain = WorkerMemory::default();
+    assert!((plain.display_style(false).display_scale - 1.0).abs() < 1e-6);
 }
 
 #[test]
@@ -104,30 +84,143 @@ fn orbit_step_uses_the_desktop_signs_factor_and_wrap() {
 
 #[test]
 fn zoom_step_moves_closer_on_scroll_up_and_clamps_to_the_mesh() {
-    assert!((camera::zoom_step(2.4, 100.0, 1.5) - 2.2).abs() < 1e-6);
-    assert!((camera::zoom_step(2.4, -100.0, 1.5) - 2.6).abs() < 1e-6);
-    assert!((camera::zoom_step(1.3, 1000.0, 1.5) - 1.2).abs() < 1e-6);
-    assert!((camera::zoom_step(7.9, -1000.0, 1.5) - 8.0).abs() < 1e-5);
+    // A step is a fraction of the current distance: 100 px is 4 % of it.
+    assert!(
+        ((-2.4_f32).mul_add(
+            0.96,
+            camera::zoom_step(2.4, 100.0, 1.5, camera::FreeBand::FULL)
+        ))
+        .abs()
+            < 1e-6
+    );
+    assert!(
+        ((-2.4_f32).mul_add(
+            1.04,
+            camera::zoom_step(2.4, -100.0, 1.5, camera::FreeBand::FULL)
+        ))
+        .abs()
+            < 1e-6
+    );
+    // The nearest allowed distance keeps the camera outside the bounding sphere.
+    let (nearest, farthest) = camera::orbit_distance_bounds(1.5);
+    let full = camera::FreeBand::FULL;
+    assert!((camera::zoom_step(1.3, 1000.0, 1.5, full) - nearest).abs() < 1e-6);
+    assert!(nearest > 1.5);
+    assert!((camera::zoom_step(farthest - 0.1, -1000.0, 1.5, full) - farthest).abs() < 1e-5);
 }
 
+/// Every pose pill sets exactly its own pose, from a pose that has a roll, a pan and a tilt:
+/// the five canonical angles keep the distance and clear roll and pan; Fit keeps the angle
+/// and the roll, clears the pan and sets the fitted distance; Turn 90 turns the yaw a
+/// quarter and keeps the rest but the roll.
+///
+/// Fails when a view sets another angle, keeps a pan or roll it should clear, or Fit moves
+/// the angle.
 #[test]
-fn standard_views_match_the_desktop_pose_pills() {
+fn every_standard_view_sets_its_own_pose() {
     use std::f32::consts::FRAC_PI_2;
-    let pose = camera::RESET_POSE;
-    let top = camera::standard_view(1, pose, 1.5);
-    assert_eq!((top.yaw, top.pitch, top.distance), (0.0, FRAC_PI_2, 2.4));
-    let right = camera::standard_view(4, pose, 1.5);
-    assert_eq!((right.yaw, right.pitch), (FRAC_PI_2, 0.0));
-    let front = camera::standard_view(99, pose, 1.5);
-    assert_eq!((front.yaw, front.pitch), (0.0, 0.0));
-    let fit = camera::standard_view(5, pose, 1.5);
+    let pose = CameraPose {
+        roll: 0.3,
+        pan: [0.2, -0.1],
+        yaw: 0.6,
+        pitch: 0.45,
+        distance: 2.4,
+    };
+    let radius = 1.5;
+    let view = |index: i32| camera::StandardView::from_index(index).expect("a known view");
+    for (index, yaw, pitch) in [
+        (0, 0.0, 0.0),
+        (1, 0.0, FRAC_PI_2),
+        (2, 0.0, -FRAC_PI_2),
+        (3, -FRAC_PI_2, 0.0),
+        (4, FRAC_PI_2, 0.0),
+    ] {
+        assert_eq!(
+            camera::standard_view(view(index), pose, radius, camera::FreeBand::FULL).pose,
+            CameraPose {
+                roll: 0.0,
+                pan: [0.0, 0.0],
+                yaw,
+                pitch,
+                distance: 2.4,
+            },
+            "view {index}"
+        );
+    }
+
+    let (min, max) = camera::orbit_distance_bounds(radius);
+    let fit = camera::standard_view(view(5), pose, radius, camera::FreeBand::FULL).pose;
     assert_eq!(
-        (fit.yaw, fit.pitch),
-        (pose.yaw, pose.pitch),
-        "Fit keeps the angle"
+        (fit.yaw, fit.pitch, fit.roll, fit.pan),
+        (pose.yaw, pose.pitch, pose.roll, [0.0, 0.0]),
+        "Fit keeps the angle and clears the pan"
     );
-    let (min, max) = camera::orbit_distance_bounds(1.5);
     assert!(fit.distance >= min && fit.distance <= max);
+    assert!(
+        (fit.distance - camera::fit_distance_for_view(radius, 1.0)).abs() < 1e-6,
+        "Fit is the distance a sphere of the radius needs"
+    );
+
+    let turned = camera::standard_view(view(6), pose, radius, camera::FreeBand::FULL).pose;
+    assert_eq!(
+        (turned.pitch, turned.distance, turned.pan, turned.roll),
+        (pose.pitch, pose.distance, pose.pan, 0.0)
+    );
+    // `wrap_angle` is `(yaw + pi).rem_euclid(tau) - pi`: three f32 roundings of values below
+    // 8, each at most 2^-22 = 2 * EPSILON, so the result is within 6 * EPSILON of the plain
+    // sum; 8 * EPSILON leaves room for the rounding of `FRAC_PI_2` itself.
+    assert!((turned.yaw - (pose.yaw + FRAC_PI_2)).abs() <= 8.0 * f32::EPSILON);
+
+    assert_eq!(
+        camera::StandardView::from_index(99),
+        None,
+        "no view, not Front"
+    );
+    assert_eq!(camera::StandardView::from_index(-1), None);
+}
+
+/// A wrapped pitch lies in `[-pi, pi)`, a non-finite one stays as it is.
+///
+/// Fails when the wrap is half-open the other way (`pi` must become `-pi`) or turns NaN into
+/// a number.
+#[test]
+fn wrap_pitch_wraps_into_the_half_open_range_and_leaves_non_finite_values() {
+    use std::f32::consts::PI;
+    assert_eq!(camera::wrap_pitch(PI), -PI);
+    assert_eq!(camera::wrap_pitch(-PI), -PI);
+    // 3.2 is past the pole by 3.2 - 2 pi; each of the three roundings is at most 2^-22.
+    let wrapped = camera::wrap_pitch(3.2);
+    assert!((wrapped - (3.2 - std::f32::consts::TAU)).abs() <= 8.0 * f32::EPSILON);
+    assert!((camera::wrap_pitch(0.5) - 0.5).abs() <= 8.0 * f32::EPSILON);
+    assert!(camera::wrap_pitch(f32::NAN).is_nan());
+    assert_eq!(camera::wrap_pitch(f32::INFINITY), f32::INFINITY);
+}
+
+/// A radius of 0 or NaN is read as the smallest stone the range is built for, and a picture
+/// that is not a positive finite aspect is read as square.
+///
+/// Fails when a degenerate radius gives a zero or NaN distance (a camera at the centre) or a
+/// bad aspect changes the fit.
+#[test]
+fn degenerate_radii_and_aspects_fall_back_to_a_usable_distance() {
+    let smallest = camera::fit_distance_for_radius(0.01).to_bits();
+    for radius in [0.0, f64::NAN, -3.0] {
+        assert_eq!(camera::fit_distance_for_radius(radius).to_bits(), smallest);
+        let (min, max) = camera::orbit_distance_bounds(radius);
+        assert!(min.is_finite() && min > 0.0 && max > min, "radius {radius}");
+    }
+    let square = camera::fit_distance_for_view(1.5, 1.0);
+    for aspect in [f32::NAN, 0.0, -1.0, f32::INFINITY, 2.0] {
+        assert_eq!(
+            camera::fit_distance_for_view(1.5, aspect).to_bits(),
+            square.to_bits(),
+            "aspect {aspect}"
+        );
+    }
+    assert!(
+        camera::fit_distance_for_view(1.5, 0.5) > square,
+        "a narrow picture needs more distance"
+    );
 }
 
 const LIMITS: RasterLimits = RasterLimits {
@@ -140,23 +233,23 @@ const LIMITS: RasterLimits = RasterLimits {
 fn raster_size_keeps_the_aspect_and_caps_the_longer_edge() {
     assert_eq!(
         view::raster_size_for_view(800.0, 600.0, 1.0, LIMITS),
-        (800, 600)
+        Some((800, 600))
     );
     assert_eq!(
         view::raster_size_for_view(400.0, 300.0, 2.0, LIMITS),
-        (600, 450)
+        Some((600, 450))
     );
     assert_eq!(
         view::raster_size_for_view(1600.0, 800.0, 1.0, LIMITS),
-        (960, 480)
+        Some((960, 480))
     );
     assert_eq!(
-        view::raster_size_for_view(0.0, f32::NAN, 1.0, LIMITS),
-        (64, 64)
+        view::raster_size_for_view(0.0, 0.0, 1.0, LIMITS),
+        Some((64, 64))
     );
     assert_eq!(
         view::raster_size_for_view(300.0, 200.0, 0.5, LIMITS),
-        (300, 200)
+        Some((300, 200))
     );
 }
 
@@ -182,8 +275,13 @@ fn a_narrow_solid_view_is_drawn_at_the_minimum_aspect_and_a_wide_one_is_left_alo
         view::with_min_aspect((1000, 500), four_thirds, 64),
         (1000, 500)
     );
-    // The minimum edge holds, and the height never grows.
+    // The minimum edge holds, and the height never grows: a minimum edge above the height
+    // leaves the height as it is.
     assert_eq!(view::with_min_aspect((64, 900), four_thirds, 64), (64, 64));
+    assert_eq!(
+        view::with_min_aspect((100, 200), four_thirds, 300),
+        (100, 200)
+    );
     assert_eq!(view::with_min_aspect((100, 60), 0.0, 64), (100, 60));
 }
 
@@ -201,17 +299,17 @@ fn diagram_raster_grows_a_small_view_to_the_minimum_width_and_keeps_the_aspect()
     // A narrow view is drawn 1200 wide, same aspect.
     assert_eq!(
         view::diagram_raster_size(600.0, 400.0, 1.0, limits, 1200),
-        (1200, 800)
+        Some((1200, 800))
     );
     // A tall view hits the long-edge cap first: uniformly scaled down, aspect kept.
-    let (w, h) = view::diagram_raster_size(390.0, 700.0, 1.0, limits, 1200);
+    let (w, h) = view::diagram_raster_size(390.0, 700.0, 1.0, limits, 1200).expect("sized");
     assert_eq!(h, 1600);
     assert!(
         (w as f32 / h as f32 - 390.0 / 700.0).abs() < 0.01,
         "{w}x{h}"
     );
     // A zero-size view still gets a valid (positive) raster.
-    let (w, h) = view::diagram_raster_size(0.0, 0.0, 1.0, limits, 1200);
+    let (w, h) = view::diagram_raster_size(0.0, 0.0, 1.0, limits, 1200).expect("sized");
     assert!(w >= limits.min_edge && h >= limits.min_edge);
 }
 
@@ -264,42 +362,94 @@ fn contain_fit_converts_the_pointer_to_the_pick_frame_through_the_letterbox() {
     assert_eq!(view::contain_fit(200.0, 200.0, 0, 50), None);
 }
 
-/// The conversion agrees with `contain_pixel` everywhere inside the image, and the two
-/// directions are exact inverses, for the awkward aspects a rounded raster gives.
+/// A grab radius in logical units is the same length in image pixels whatever the raster's
+/// scale: a power-of-two scale divides exactly, and a length is the distance of two points.
+///
+/// Fails when `length_to_image` multiplies by the scale or ignores it.
+#[test]
+fn length_to_image_divides_by_the_scale() {
+    let fit = view::contain_fit(200.0, 200.0, 100, 50).expect("a real view");
+    assert_eq!(fit.scale, 2.0);
+    assert_eq!(fit.length_to_image(10.0), 5.0);
+    assert_eq!(fit.length_to_image(0.0), 0.0);
+    let (ax, _) = fit.to_image(40.0, 100.0);
+    let (bx, _) = fit.to_image(70.0, 100.0);
+    assert_eq!(bx - ax, fit.length_to_image(30.0));
+}
+
+/// The conversion agrees with `contain_pixel`, and the two directions are exact inverses
+/// within what f32 allows, for the awkward aspects a rounded raster gives.
+///
+/// The agreement is checked against placements the test makes itself: the centre of every
+/// corner and middle pixel, placed in the view by `to_view`, resolves to that pixel, and a
+/// point in a letterbox bar resolves to none. The round trip `to_image` then `to_view` does
+/// one subtraction, one division and one fused multiply-add (three roundings of a value of at
+/// most the view's longer edge `M`, each at most `M * EPSILON / 2`), so it is within
+/// `2 * EPSILON * M`.
 #[test]
 fn contain_fit_agrees_with_contain_pixel_and_round_trips() {
-    // (view size, raster size): a 1.5x display, an odd width, a capped long edge.
+    // (view size, raster size): a 1.5x display, an odd width, a capped long edge, and two
+    // views with bars (beside a square raster, above and below a wide one).
     let cases = [
         ((811.3_f32, 519.7_f32), (1217_u32, 780_u32)),
         ((640.0, 360.0), (960, 540)),
         ((333.3, 900.1), (500, 1350)),
         ((1200.0, 500.0), (960, 400)),
+        ((800.0, 400.0), (100, 100)),
+        ((300.0, 500.0), (200, 50)),
     ];
     for ((view_w, view_h), (image_w, image_h)) in cases {
         let fit = view::contain_fit(view_w, view_h, image_w, image_h).expect("a real view");
+        let tolerance = 2.0 * f32::EPSILON * view_w.max(view_h);
         for step_x in 0..=20 {
             for step_y in 0..=20 {
                 let x = view_w * step_x as f32 / 20.0;
                 let y = view_h * step_y as f32 / 20.0;
                 let (px, py) = fit.to_image(x, y);
-                let inside = px >= 0.0 && py >= 0.0 && px < image_w as f32 && py < image_h as f32;
-                let pixel = view::contain_pixel(x, y, view_w, view_h, image_w, image_h);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "`inside` is only true for non-negative px and py within the image"
-                )]
-                let expected = inside.then(|| (px.floor() as u32, py.floor() as u32));
-                assert_eq!(
-                    pixel, expected,
-                    "({x}, {y}) in {view_w}x{view_h} for {image_w}x{image_h}"
-                );
                 let (back_x, back_y) = fit.to_view(px, py);
                 assert!(
-                    (back_x - x).abs() < 1e-2 && (back_y - y).abs() < 1e-2,
+                    (back_x - x).abs() <= tolerance && (back_y - y).abs() <= tolerance,
                     "({x}, {y}) came back as ({back_x}, {back_y})"
                 );
             }
+        }
+        for col in [0, image_w / 2, image_w - 1] {
+            for row in [0, image_h / 2, image_h - 1] {
+                let (x, y) = fit.to_view(col as f32 + 0.5, row as f32 + 0.5);
+                assert_eq!(
+                    view::contain_pixel(x, y, view_w, view_h, image_w, image_h),
+                    Some((col, row)),
+                    "the centre of pixel ({col}, {row}) in {view_w}x{view_h} for {image_w}x{image_h}"
+                );
+            }
+        }
+        if fit.offset_y > 1.0 {
+            assert_eq!(
+                view::contain_pixel(
+                    view_w / 2.0,
+                    fit.offset_y / 2.0,
+                    view_w,
+                    view_h,
+                    image_w,
+                    image_h
+                ),
+                None,
+                "the bar above the image"
+            );
+        }
+        if fit.offset_x > 1.0 {
+            assert_eq!(
+                view::contain_pixel(
+                    fit.offset_x / 2.0,
+                    view_h / 2.0,
+                    view_w,
+                    view_h,
+                    image_w,
+                    image_h
+                ),
+                None,
+                "the bar beside the image"
+            );
         }
     }
 }
@@ -307,123 +457,23 @@ fn contain_fit_agrees_with_contain_pixel_and_round_trips() {
 #[test]
 fn a_double_click_enlarges_the_panel_under_the_pointer_and_toggles_back() {
     assert_eq!(
-        view::toggle_enlarged_panel(-1, Some(PanelKind::Pavilion)),
-        1
+        view::toggle_enlarged_panel(None, Some(PanelKind::Pavilion)),
+        Some(PanelKind::Pavilion)
     );
-    assert_eq!(view::toggle_enlarged_panel(-1, None), -1);
+    assert_eq!(view::toggle_enlarged_panel(None, None), None);
     assert_eq!(
-        view::toggle_enlarged_panel(1, Some(PanelKind::Pavilion)),
-        -1
+        view::toggle_enlarged_panel(Some(PanelKind::Pavilion), Some(PanelKind::Pavilion)),
+        None
     );
-    assert_eq!(view::toggle_enlarged_panel(2, None), -1);
+    assert_eq!(
+        view::toggle_enlarged_panel(Some(PanelKind::Profile), None),
+        None
+    );
+    assert_eq!(view::panel_index_or_none(None), -1);
+    assert_eq!(view::panel_index_or_none(Some(PanelKind::Pavilion)), 1);
     for panel in [PanelKind::Crown, PanelKind::Pavilion, PanelKind::Profile] {
-        assert_eq!(
-            super::panel_kind_from_index(view::panel_index(panel)),
-            Some(panel)
-        );
+        assert_eq!(panel_kind_from_index(view::panel_index(panel)), Some(panel));
     }
-}
-
-#[test]
-fn a_real_diagram_double_click_resolves_its_panel() {
-    let mut pipeline = PreviewPipeline::new();
-    let frame = pipeline
-        .replan(
-            web_job(3, (360, 180), -1),
-            live_update::DEFAULT_PREVIEW_BUDGET,
-            &ZeroClock,
-        )
-        .expect("planned");
-    let diagram = frame.diagram.expect("the fixture closes");
-    // The three panels sit side by side; the middle of each third is inside it.
-    let panel_at_view = |x: f32| {
-        view::contain_pixel(x, 180.0, 720.0, 360.0, diagram.width, diagram.height)
-            .and_then(|(px, py)| diagram.panel_at(px, py))
-    };
-    let crown = panel_at_view(120.0);
-    assert_eq!(crown, Some(PanelKind::Crown));
-    assert_eq!(view::toggle_enlarged_panel(-1, crown), 0);
-}
-
-/// The Diagram view's panel layout rides on the frame's geometry, so an app places drag
-/// handles on the pixels that were drawn; every other view mode carries none.
-#[test]
-fn a_diagram_frame_carries_the_layout_it_was_drawn_with() {
-    let plan = |view_mode: u8, enlarged: i32| {
-        PreviewPipeline::new()
-            .replan(
-                desktop_job(view_mode, (360, 180), enlarged),
-                live_update::DEFAULT_PREVIEW_BUDGET,
-                &ZeroClock,
-            )
-            .expect("planned")
-    };
-    let solid = plan(0, -1);
-    assert!(
-        solid.geometry.expect("geometry").diagram.is_none(),
-        "only the Diagram view has panels"
-    );
-
-    let three = plan(3, -1);
-    let drawn = three.diagram.expect("the fixture closes");
-    let layout = three
-        .geometry
-        .expect("geometry")
-        .diagram
-        .expect("a Diagram frame carries its panel layout");
-    assert_eq!(*layout, drawn.layout);
-    assert_eq!(layout.panels.len(), 3);
-    assert!(!layout.enlarged);
-    assert_eq!(layout.gear_teeth, 96);
-
-    let enlarged = plan(3, 1);
-    let layout = enlarged
-        .geometry
-        .expect("geometry")
-        .diagram
-        .expect("an enlarged frame carries its layout too");
-    assert!(layout.enlarged);
-    assert_eq!(layout.panels.len(), 1);
-    assert_eq!(layout.panels[0].kind, PanelKind::Pavilion);
-}
-
-/// A partly cut stone's frame says which tiers its facet ids number, so a pick or an
-/// outline built from the frame uses the same facets; the finished stone says nothing.
-#[test]
-fn a_cut_frame_names_the_tiers_its_facet_ids_number() {
-    let tier_count = pin_design().tiers.len();
-    let geometry_at = |steps: Option<usize>| {
-        let mut job = desktop_job(0, (160, 120), -1);
-        job.cut_steps = steps;
-        PreviewPipeline::new()
-            .replan(job, live_update::DEFAULT_PREVIEW_BUDGET, &ZeroClock)
-            .expect("planned")
-            .geometry
-            .expect("a cut stone still meshes")
-    };
-    assert!(geometry_at(None).visible_tiers.is_none());
-
-    let rough = geometry_at(Some(0));
-    let tiers = rough.visible_tiers.expect("the rough names its tiers");
-    assert_eq!(tiers.len(), tier_count);
-    assert!(tiers.iter().all(|&shown| !shown), "no tier is cut yet");
-
-    let three = geometry_at(Some(3));
-    let tiers = three
-        .visible_tiers
-        .expect("a partly cut stone names its tiers");
-    let shown: Vec<usize> = tiers
-        .iter()
-        .enumerate()
-        .filter(|&(_, &shown)| shown)
-        .map(|(index, _)| index)
-        .collect();
-    assert_eq!(
-        shown,
-        [4, 5, 6],
-        "the first three steps of the cutting order are the girdle, the pavilion mains and \
-         the lower girdles (stored at 4, 5, 6), not the first three stored tiers"
-    );
 }
 
 #[test]
@@ -436,15 +486,29 @@ fn step_selection_follows_the_desktop_rule() {
     assert_eq!(view::step_selection(Some(2), 1, 0), Some(2));
 }
 
+/// A selection past the end of a shortened list is first brought onto the last tier, then
+/// moved: the list lost tiers since it was selected.
+///
+/// Fails when a stale index steps from beyond the list (the result would be out of range).
+#[test]
+fn step_selection_starts_from_the_last_tier_when_the_selection_is_past_the_end() {
+    assert_eq!(view::step_selection(Some(9), 0, 5), Some(4));
+    assert_eq!(view::step_selection(Some(9), 1, 5), Some(4));
+    assert_eq!(view::step_selection(Some(9), -1, 5), Some(3));
+    assert_eq!(view::step_selection(Some(usize::MAX), -2, 5), Some(2));
+}
+
 #[test]
 fn facets_of_tiers_collects_every_facet_of_the_multi_selection() {
-    let table = [None, Some(0), Some(1), Some(0), Some(2)];
+    let mut tables = crate::preview::FacetTables::default();
+    tables.facet_tier = vec![None, Some(0), Some(1), Some(0), Some(2)];
+    tables.facet_concave_tier = vec![None; 5];
     assert_eq!(
-        view::facets_of_tiers(&table, &BTreeSet::from([0, 2])),
+        view::facets_of_tiers(&tables, 3, &BTreeSet::from([0, 2])),
         vec![1, 3, 4]
     );
     assert_eq!(
-        view::facets_of_tiers(&table, &BTreeSet::new()),
+        view::facets_of_tiers(&tables, 3, &BTreeSet::new()),
         Vec::<u32>::new()
     );
 }
@@ -467,6 +531,37 @@ fn dirty_tiers_names_edited_tiers_and_refuses_structural_edits() {
     let mut regeared = before.clone();
     regeared.meta.gear_teeth = 80;
     assert_eq!(view::dirty_tiers(&before, &regeared), None);
+}
+
+/// Every setting of the wheel forces a full solve, down to the sign of a zero reference
+/// angle, and the sign of a zero tier angle (table against culet) is an edit of that tier.
+///
+/// Fails when a gear, index-offset, symmetry or mirror edit is read as a tier edit (the
+/// masts would be chained over the wrong wheel), or a signed zero is not seen.
+#[test]
+fn dirty_tiers_sees_the_wheel_settings_and_a_signed_zero() {
+    let before = pin_design();
+    let full_solve_after = |edit: &dyn Fn(&mut Design)| {
+        let mut after = before.clone();
+        edit(&mut after);
+        view::dirty_tiers(&before, &after)
+    };
+    assert_eq!(full_solve_after(&|d| d.meta.gear_index_offset = 0.25), None);
+    assert_eq!(
+        full_solve_after(&|d| d.meta.gear_index_offset = -0.0),
+        None,
+        "0.0 and -0.0 are different bits"
+    );
+    assert_eq!(full_solve_after(&|d| d.meta.symmetry_order = 4), None);
+    assert_eq!(full_solve_after(&|d| d.meta.mirror = false), None);
+    assert_eq!(full_solve_after(&|d| d.meta.gear_teeth = -96), None);
+    let culet = before.tiers.len() - 1;
+    assert!(before.tiers[culet].angle_deg.is_sign_negative());
+    assert_eq!(
+        full_solve_after(&|d| d.tiers[culet].angle_deg = 0.0),
+        Some(BTreeSet::from([culet])),
+        "the culet becoming a table is an edit of that tier"
+    );
 }
 
 #[test]
@@ -493,6 +588,10 @@ fn replan_basis_prefers_the_current_solve_then_the_cached_masts() {
     let design = pin_design();
     let solved = design.solve().expect("pinned");
     let masts = |basis: &ReplanBasis| match basis {
+        ReplanBasis::Current { masts } => Some((
+            masts.iter().map(|t| t.mast).collect::<Vec<_>>(),
+            BTreeSet::new(),
+        )),
         ReplanBasis::Chain { last_solved, dirty } => Some((
             last_solved.iter().map(|t| t.mast).collect::<Vec<_>>(),
             dirty.clone(),

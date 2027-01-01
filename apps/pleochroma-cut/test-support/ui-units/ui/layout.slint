@@ -1,0 +1,380 @@
+import { EditorView } from "../../../ui/components/editor_view.slint";
+import { TargetMaterialSection } from "../../../ui/components/retarget_dialog/target_section.slint";
+import { CandidateRowView } from "../../../ui/components/editor_inspector/candidate_row.slint";
+import { GuideOverlayLayer } from "../../../ui/components/guide_panel.slint";
+import { ShaderCacheCard } from "../../../ui/components/shader_cache_card.slint";
+import { SweepTable } from "../../../ui/components/sweep_dialog/sweep_table.slint";
+import { OptimizeCandidateRow } from "../../../ui/models/optimize.slint";
+import { EmptyState } from "../../../ui/components/empty_state.slint";
+import { CompareView } from "../../../ui/components/compare_view.slint";
+import { CompareMetricsStrip } from "../../../ui/components/compare_metrics_strip.slint";
+import { SplitHandle } from "../../../ui/components/split_handle.slint";
+import { WrapText } from "@pleochroma-kit/components/kit/wrap_text.slint";
+import { PreviewCover } from "../../../ui/components/app/preview_cover.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { RiChartPlot } from "../../../ui/components/ri_chart/ri_chart_plot.slint";
+import { FitView } from "../../../ui/components/rough_planner/fit_view.slint";
+import { PopupPlace } from "../../../ui/models/popup_place.slint";
+
+import { MessageLine } from "../../../ui/components/locate/message_line.slint";
+import { Theme } from "../../../ui/theme.slint";
+
+// The target material of the Retarget dialog at the width of the dialog's left column.
+export component TargetSectionUnit inherits Window {
+    width: 480px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    TargetMaterialSection {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+    }
+}
+
+// The message line of a photo window, with the content that follows it below.
+export component MessageLineUnit inherits Window {
+    in property <bool> busy;
+    in property <string> busy_text;
+    in property <string> error_text;
+    in property <string> status_text;
+    out property <length> line_width: line.width;
+    out property <length> line_height: line.height;
+    out property <length> body_y: body.y;
+    out property <string> shown: line.shown;
+    out property <color> ink: line.ink;
+    out property <color> danger: Theme.danger;
+    out property <color> secondary: Theme.text-secondary;
+
+    in property <length> unit_width: 880px;
+    in property <length> unit_height: 200px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 880px;
+        height: 200px;
+        padding: 0px;
+        spacing: 0px;
+
+        line := MessageLine {
+            busy: root.busy;
+            busy_text: root.busy_text;
+            error_text: root.error_text;
+            status_text: root.status_text;
+        }
+        body := Rectangle {
+            vertical-stretch: 1;
+        }
+    }
+}
+
+// The RI chart's plot alone.
+export component RiChartUnit inherits Window {
+    in property <length> unit_width: 1000px;
+    in property <length> unit_height: 400px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    plot := RiChartPlot { width: 100%; }
+}
+import { CommandPalette } from "../../../ui/components/command_palette.slint";
+
+// The command palette over the whole window.
+export component CommandPaletteUnit inherits Window {
+    in property <length> unit_width: 1000px;
+    in property <length> unit_height: 900px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    palette := CommandPalette { width: 100%; height: 100%; }
+}
+import { ChromophorePicker } from "../../../ui/components/material_editor/chromophore_picker.slint";
+import { FermiChart } from "../../../ui/components/material_editor/fermi_chart.slint";
+import { PhysicsFermiColumn, PhysicsFermiLevel } from "../../../ui/models/physics_color.slint";
+
+// The Physics color section at the width the material dialog gives it. `top` moves it down, so
+// that a control of it stands low in the window.
+export component ChromophorePickerUnit inherits Window {
+    in property <length> room: 388px;
+    in property <length> top: 0px;
+    in property <length> unit_width: 720px;
+    in property <length> unit_height: 1600px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    ChromophorePicker {
+        x: 0px;
+        y: root.top;
+        width: root.room;
+        height: self.preferred-height;
+    }
+}
+
+// The Fermi energy chart alone: a 30 px axis, a 300 px plot and 4 px beside it.
+export component FermiChartUnit inherits Window {
+    in property <[PhysicsFermiColumn]> columns;
+    in property <[PhysicsFermiLevel]> levels;
+    in property <float> band_gap: 10;
+    in property <float> fermi: 5;
+    width: 334px;
+    height: 240px;
+    default-font-family: "FixedTestFont";
+
+    FermiChart {
+        x: 0px;
+        y: 0px;
+        width: 334px;
+        columns: root.columns;
+        levels: root.levels;
+        band_gap: root.band_gap;
+        fermi: root.fermi;
+    }
+}
+
+// The split handle at the near edge of a part of `size`, in a scope that sees what the bar
+// rejects.
+export component SplitHandleUnit inherits Window {
+    in property <bool> vertical;
+    in property <bool> stores: true;
+    in-out property <length> size: 700px;
+    in property <length> largest: 1000px;
+    callback resized(length);
+    callback fell_through(string);
+    out property <length> bar_x: handle.x;
+    out property <length> bar_y: handle.y;
+    out property <brush> fill: handle.background;
+    width: 1600px;
+    height: 1600px;
+    default-font-family: "FixedTestFont";
+    outer := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            root.fell_through(event.text);
+            accept
+        }
+        handle := SplitHandle {
+            x: root.vertical ? 0px : root.width - root.size - 6px;
+            y: root.vertical ? root.height - root.size - 6px : 0px;
+            width: root.vertical ? 1600px : 6px;
+            height: root.vertical ? 6px : 1600px;
+            vertical: root.vertical;
+            size: root.size;
+            smallest: 600px;
+            largest: root.largest;
+            label: "Side Panel Width";
+            hint: "Drag it.";
+            resized(s) => {
+                root.resized(s);
+                if root.stores {
+                    root.size = s;
+                }
+            }
+        }
+    }
+}
+
+// The cover of a place over a field and a list, and a second one beside a part that stretches,
+// for the size it asks for.
+export component PreviewCoverUnit inherits Window {
+    in property <bool> pending;
+    in property <string> message;
+    in-out property <length> scrolled <=> list.content-y;
+    width: 600px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    cover := PreviewCover {
+        x: 0px;
+        y: 0px;
+        width: 600px;
+        height: 200px;
+        pending: root.pending;
+        message: root.message;
+        VerticalLayout {
+            field := LineEdit { accessible-label: "Note"; }
+            list := ScrollView {
+                height: 100px;
+                content-height: 1000px;
+                Rectangle { height: 1000px; }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        x: 0px;
+        y: 200px;
+        width: 600px;
+        height: 200px;
+        sized := PreviewCover {
+            horizontal-stretch: 0;
+            pending: root.pending;
+            message: root.message;
+            Rectangle { min-width: 300px; min-height: 120px; }
+        }
+        Rectangle { horizontal-stretch: 1; min-width: 0px; }
+    }
+}
+
+// The comparison view, mounted when the test says so.
+export component CompareViewUnit inherits Window {
+    width: 1000px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    in property <bool> mounted;
+    in property <length> view_w: 900px;
+
+    if root.mounted: CompareView {
+        x: 0px;
+        y: 0px;
+        width: root.view_w;
+        height: 500px;
+    }
+}
+
+// A wrapped note over a bar, in a column of the width the test gives it.
+export component WrapTextHeightUnit inherits Window {
+    in property <length> room: 400px;
+    in property <string> words;
+    out property <length> note_height: note.height;
+    out property <length> below_top: below.y;
+    width: 400px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.room;
+        alignment: start;
+        note := WrapText {
+            text: root.words;
+            font_size: 10px;
+        }
+        below := Rectangle { height: 10px; }
+    }
+}
+
+// The optical-figures strip of a comparison alone.
+export component CompareMetricsStripUnit inherits Window {
+    width: 1000px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+
+    strip := CompareMetricsStrip {
+        x: 0px;
+        y: 0px;
+        width: 1000px;
+        height_budget: 700px;
+    }
+}
+
+// The start cards over the whole window.
+export component EmptyStateUnit inherits Window {
+    width: 1600px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    callback opened(string);
+
+    EmptyState {
+        width: 100%;
+        height: 100%;
+        open_recent(path) => { root.opened(path); }
+    }
+}
+
+// The overlay layer of the guide, docked, at a settable place of the main window.
+export component GuideOverlayUnit inherits Window {
+    width: 900px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    in property <int> place;
+
+    GuideOverlayLayer {
+        width: 100%;
+        height: 100%;
+        docked: true;
+        place: root.place;
+    }
+}
+
+// The shader cache card alone.
+export component ShaderCacheCardUnit inherits Window {
+    width: 400px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+
+    ShaderCacheCard { }
+}
+
+// The Angle Sweep's table alone.
+export component SweepTableUnit inherits Window {
+    in property <length> unit_width: 600px;
+    in property <length> unit_height: 240px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    out property <length> table_width: table.table_width;
+
+    table := SweepTable { width: 100%; height: 100%; }
+}
+
+// One candidate card of the Optimize tab at a settable width.
+export component OptimizeCardUnit inherits Window {
+    width: 3200px;
+    height: 120px;
+    default-font-family: "FixedTestFont";
+    in property <length> card_width: 3000px;
+    in property <OptimizeCandidateRow> item;
+    in property <bool> active: true;
+    callback picked();
+
+    CandidateRowView {
+        x: 0px;
+        y: 0px;
+        width: root.card_width;
+        item: root.item;
+        active: root.active;
+        clicked => { root.picked(); }
+    }
+}
+
+// The Rough Planner's 3D view alone, filling the window.
+export component FitViewUnit inherits Window {
+    in property <length> unit_width: 900px;
+    in property <length> unit_height: 600px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    // For the popup menu of the design legend, which opens above its button.
+    property <length> window_h: root.height;
+    changed window_h => { PopupPlace.window_height = root.window_h; }
+    init => { PopupPlace.window_height = root.height; }
+
+    FitView {
+        width: 100%;
+        height: 100%;
+    }
+}
+
+// The editor view over tiers the test answers itself. `shown` stands for a visit of another tab
+// of the side panel.
+export component EditorViewUnit inherits Window {
+    in property <length> view_height: 1400px;
+    in property <bool> shown: true;
+
+    // Wide, because the test font is 1 em per character.
+    width: 1600px;
+    height: root.view_height;
+    default-font-family: "FixedTestFont";
+
+    if root.shown: EditorView {
+        width: 100%;
+        height: 100%;
+    }
+}

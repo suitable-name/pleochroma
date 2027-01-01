@@ -6,12 +6,15 @@
 
 use super::{
     build::TraceKit,
+    eligibility::PathCacheOff,
     layout::{TileCache, tile_count, tile_rect},
-    positions::{BuildSettings, build_pixel},
+    positions::{BuildSettings, build_pixel_with_rule},
     record::f32_to_f16_bits,
 };
 use crate::{
-    optics::raytracer::transport::PreparedMaterial, renderer::frame_scene::FrameScene,
+    color::{HighlightRule, highlight_rule},
+    optics::raytracer::transport::PreparedMaterial,
+    renderer::{frame_scene::FrameScene, scene_admission::validate_plane_arena},
     simd::PlanesSoA32,
 };
 
@@ -20,21 +23,29 @@ pub struct TileBuilder<'s, 'a> {
     scene: &'s FrameScene<'a>,
     kit: TraceKit<'s, 'a>,
     settings: BuildSettings,
+    highlight_rule: HighlightRule,
 }
 
 impl<'s, 'a> TileBuilder<'s, 'a> {
     /// Prepares the eight hero contexts of the scene's material.
     ///
     /// `plane_soa` must be the intersection arena of `scene.planes`, and `prepared` the prepared
-    /// form of `scene.material`. Whether the scene may use a cache at all (non-scattering,
-    /// polished, convex, no depth of field) is the caller's decision.
-    #[must_use]
+    /// form of `scene.material`. Whether the rest of the scene may use a cache (polished, convex)
+    /// is the caller's decision; the material is checked here ([`TraceKit::new`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the material is one the cache does not trace.
     pub fn new(
         scene: &'s FrameScene<'a>,
         prepared: &PreparedMaterial<'a>,
         plane_soa: &'s PlanesSoA32,
         settings: BuildSettings,
-    ) -> Self {
+    ) -> Result<Self, PathCacheOff> {
+        validate_plane_arena(scene, plane_soa).map_err(PathCacheOff::InvalidScene)?;
+        if !std::ptr::eq(prepared.material(), scene.material) {
+            return Err(PathCacheOff::SourceMismatch);
+        }
         let settings = settings.sanitized();
         let kit = TraceKit::new(
             scene.planes,
@@ -42,18 +53,28 @@ impl<'s, 'a> TileBuilder<'s, 'a> {
             prepared,
             (scene.max_bounces, settings.cutoff),
             settings.dispersion_gate,
-        );
-        Self {
+        )?;
+        Ok(Self {
             scene,
             kit,
             settings,
-        }
+            highlight_rule: highlight_rule(),
+        })
     }
 
     /// The settings in force (after sanitizing).
     #[must_use]
     pub const fn settings(&self) -> &BuildSettings {
         &self.settings
+    }
+
+    #[cfg(feature = "path-cache-disk")]
+    pub(super) const fn scene(&self) -> &FrameScene<'a> {
+        self.scene
+    }
+
+    pub(super) const fn highlight_rule(&self) -> HighlightRule {
+        self.highlight_rule
     }
 
     /// Number of tiles of the frame.
@@ -75,7 +96,13 @@ impl<'s, 'a> TileBuilder<'s, 'a> {
         if tile_index < self.tile_count() {
             for y in y0..y1 {
                 for x in x0..x1 {
-                    for position in build_pixel(&self.kit, self.scene, (x, y), &self.settings) {
+                    for position in build_pixel_with_rule(
+                        &self.kit,
+                        self.scene,
+                        (x, y),
+                        &self.settings,
+                        self.highlight_rule,
+                    ) {
                         records.extend_from_slice(&position.records);
                         position_offsets.push(u32::try_from(records.len()).unwrap_or(u32::MAX));
                         residual_bits.push(f32_to_f16_bits(position.residual));
@@ -99,13 +126,16 @@ impl<'s, 'a> TileBuilder<'s, 'a> {
 /// `plane_soa` is the intersection arena of `scene.planes` and `prepared` the prepared form of
 /// `scene.material` (build both once per frame). To build many tiles, make one [`TileBuilder`]
 /// instead, which shares the per-material set-up between them.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns the reason when the material is one the cache does not trace.
 pub fn build_tile<'a>(
     scene: &FrameScene<'a>,
     prepared: &PreparedMaterial<'a>,
     plane_soa: &PlanesSoA32,
     tile_index: u32,
     settings: &BuildSettings,
-) -> TileCache {
-    TileBuilder::new(scene, prepared, plane_soa, *settings).build_tile(tile_index)
+) -> Result<TileCache, PathCacheOff> {
+    Ok(TileBuilder::new(scene, prepared, plane_soa, *settings)?.build_tile(tile_index))
 }

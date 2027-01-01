@@ -13,14 +13,30 @@
 // `BOUNCE_STATUS_TERMINATE` where the loop ends, `BOUNCE_STATUS_CONTINUE` otherwise. The
 // per-channel `continue`s inside the inner loops are unchanged.
 //
-// Read-only per-ray values (wavelengths, hoisted constants, RNG seed) are passed by value. Mutable
-// per-bounce state (ray origin, direction, wave normal, `inside_gem`, `is_extraordinary`, Stokes,
-// radiance, path pdf, split radiance, compat, `path_escaped`, `pending_light_mis`) is passed as
-// `ptr<function, T>`. The arithmetic and RNG draws are the same, so the result is identical by
-// construction: only where each value lives differs.
+// The wavelengths, the Stokes vectors, the path pdfs, the radiance, the split radiance and the
+// compat masks live in the module-scope private tables `RAY_LAMBDAS`, `RAY_STOKES`,
+// `RAY_PATH_PDF`, `RAY_RADIANCE`, `RAY_SPLIT_RADIANCE` and `RAY_COMPAT`; the hoisted per-channel
+// indices and alphas in `HOIST_N_O`, `HOIST_ALPHA_O`, `HOIST_ALPHA_E` and `HOIST_ALPHA_BETA`;
+// the current segment's alphas in `SEG_ALPHAS`; the oriented mixture's per-channel phases in
+// `ORI_PHASE`. The scalar per-ray state lives in the records `BounceRay` and `BounceHit`, which
+// the functions take as `ptr<function, T>`; read-only per-ray scalars (`RayConstants`, RNG
+// seed) are passed by value. The arithmetic and RNG draws are the same, so the result is
+// identical by construction: only where each value lives differs.
 //
 // Each call reads only its arguments and shares nothing across threads, so the same inputs always
 // give the same outputs, whatever other rays are in flight.
+//
+// # Array rules of the megakernel (function-scope arrays miscompile on AMD Vulkan and FXC)
+//
+// No function holds, passes or returns an array. A function-scope variable of an array type or of
+// a struct type with an array member, a parameter that is or points to such a value, a result of
+// such a type and every expression that yields such a value are all forbidden, and every
+// function-scope `var` has an explicit initialiser. Arrays are module-scope `var<private>` tables
+// with an explicit initialiser, one writer per invocation, reset by that writer before the first
+// read, read and written element by element and never passed (`RAY_LAMBDAS`, `RAY_STOKES`,
+// `RAY_PATH_PDF`, `RAY_RADIANCE`, `RAY_SPLIT_RADIANCE`, `RAY_COMPAT`, `INTEGRATE_IN`, `ZONE_MM`,
+// `ZONE_SCATTER_ALPHA`, ...).
+// The test `no_function_holds_passes_or_returns_an_array` pins the rule.
 
 // Spectral estimator for isotropic, uniaxial and biaxial media: the GPU port of
 // `optics::raytracer::trace_spectral_ray`.
@@ -57,11 +73,11 @@
 //
 // Exit-event splitting: at a crystal-to-air exit, a companion channel whose direction differs from
 // the hero's gets its own transmission and one bounded environment probe
-// (`try_split_exit_channel`). That goes into `split_radiance`, which is committed to `radiance`
-// only if the path escapes. The `compat` bitmask tracks which channels still share an MIS
-// family. An interior mismatch narrows it (`narrow_compat`), and exits never do. Russian
-// roulette rescales
-// `split_radiance` with `stokes`. The final XYZ normalizes each channel over its own family.
+// (`try_split_exit_channel`). That goes into `RAY_SPLIT_RADIANCE`, which is committed to
+// `RAY_RADIANCE` only if the path escapes. The `RAY_COMPAT` bitmask tracks which channels still
+// share an MIS family. An interior mismatch narrows it (`narrow_compat`), and exits never do.
+// Russian roulette rescales
+// `RAY_SPLIT_RADIANCE` with `RAY_STOKES`. The final XYZ normalizes each channel over its own family.
 //
 // `MATERIAL_CLASS` is an `override` constant set per pipeline. It removes code the stone cannot
 // reach: with `is_anisotropic` or `is_biaxial` forced false, the per-ray arrays gated on them are
@@ -87,8 +103,8 @@ override EXTRAORDINARY_DISPERSION: bool = true;
 // and `transport_bounce_back`, `08f`). A bounce with a heavy arm (anything but total internal
 // reflection) parks after its surface phase, and parked lanes of a warp run their arms together.
 // Each sample performs the same operations and draws, only the lane interleaving changes. The
-// default keeps the plain loop, which the text-patched variants (beam reference, path-cache
-// completion) rely on. Only the megakernel reads it.
+// default keeps the plain loop, which the text-patched variant (path-cache completion)
+// relies on. Only the megakernel reads it.
 override GATED_LOOP: bool = false;
 const MATERIAL_CLASS_GENERIC: u32 = 0u;
 const MATERIAL_CLASS_ISOTROPIC: u32 = 1u;

@@ -1,7 +1,7 @@
 import { LineEdit, ComboBox, SpinBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { WorkerItem } from "../types.slint";
 import { RemoteWorkerModel } from "../models/remote_worker.slint";
+import { LibraryModel } from "../models/library.slint";
 import { GuideModel } from "../models/guide.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
@@ -10,125 +10,40 @@ import { SegmentPill } from "pill_button.slint";
 import { TipButton } from "compact_controls.slint";
 import { ToggleRow } from "toggle_switch.slint";
 import { TipBox, FieldCaption } from "tip_box.slint";
+import { TextLink } from "parameters_panel/parts.slint";
 import { AdvancedNote } from "advanced_note.slint";
+import { ConfirmActionDialog } from "confirm_action_dialog.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
+import { PairingLinkSection } from "remote_worker_dialog/pairing_link.slint";
 
-// "Connect with a Pairing Link": paste the link the other computer shows under Connect a
-// computer, confirm who it names, and this computer pairs with it (the certificates arrive with
-// the pairing, so nothing is typed by hand). The pasted text goes to Rust at once and the field
-// is cleared; Rust keeps only the parsed offer (`gui::remote::pairing`).
-component PairingLinkSection inherits VerticalLayout {
-    property <string> link_text: "";
-    spacing: 6px;
+// Test Connection for one address and certificate folder: the button and the result line show a
+// test only when it was run for these two. A child stands beside the button.
+component ConnectionTestRow inherits VerticalLayout {
+    in property <string> address;
+    in property <string> cert_dir;
+    in property <string> hint;
+    property <bool> mine: RemoteWorkerModel.tested(root.address, root.cert_dir);
+    property <bool> running: root.mine && RemoteWorkerModel.connection_test.running;
+    spacing: 4px;
 
-    Text {
-        text: "Connect with a Pairing Link";
-        font-size: 11px;
-        font-weight: 700;
-        color: Theme.text-primary;
-        accessible-role: AccessibleRole.text;
-    }
-
-    // Step 1: paste.
-    if RemoteWorkerModel.pair_stage == 0: VerticalLayout {
+    HorizontalLayout {
         spacing: 6px;
-        Text {
-            text: "On the other computer, choose Connect a computer, copy the link, and paste it here.";
-            font-size: 10px;
-            color: Theme.text-muted;
-            wrap: word-wrap;
-            accessible-role: AccessibleRole.text;
+        tip-button-testing-connection := TipButton {
+            // Both buttons of this row give way, so it never widens the card's scrolled body,
+            // which would push the buttons at the right edge out of view.
+            min-width: 0px;
+            text: root.running ? "Testing..." : "Test Connection";
+            hint: root.hint;
+            enabled: !root.running && root.address != "";
+            height: 24px;
+            clicked => { RemoteWorkerModel.test_worker_connection(root.address, root.cert_dir); }
         }
-        HorizontalLayout {
-            spacing: 6px;
-            TipBox {
-                horizontal-stretch: 1;
-                hint: "Paste the pairing link from the other computer. It is used once and is not kept.";
-                LineEdit {
-                    placeholder-text: "Paste pairing link";
-                    input-type: InputType.password;
-                    text <=> root.link_text;
-                    accessible-label: "Pairing Link";
-                    accepted => {
-                        if (root.link_text != "") {
-                            RemoteWorkerModel.read_pairing_link(root.link_text);
-                            root.link_text = "";
-                        }
-                    }
-                }
-            }
-            TipButton {
-                text: "Review";
-                hint: "Read the link and show which computer it belongs to. Nothing connects yet.";
-                enabled: root.link_text != "";
-                clicked => {
-                    RemoteWorkerModel.read_pairing_link(root.link_text);
-                    root.link_text = "";
-                }
-            }
-        }
+        @children
     }
-
-    // Step 2: confirm, then pair.
-    if RemoteWorkerModel.pair_stage != 0: Rectangle {
-        background: Theme.surface-sunken;
-        border-radius: Theme.radius-sm;
-        border-width: 1px;
-        border-color: Theme.border-dialog;
-
-        VerticalLayout {
-            padding: 8px;
-            spacing: 4px;
-            Text {
-                text: "Pair with " + RemoteWorkerModel.pair_name + "?";
-                font-size: 12px;
-                font-weight: 700;
-                color: Theme.text-primary;
-                wrap: word-wrap;
-                accessible-role: AccessibleRole.text;
-            }
-            Text {
-                text: RemoteWorkerModel.pair_address_summary;
-                font-size: 10px;
-                color: Theme.text-muted;
-                overflow: elide;
-                accessible-role: AccessibleRole.text;
-            }
-            if RemoteWorkerModel.pair_replaces != "": Text {
-                text: "This replaces " + RemoteWorkerModel.pair_replaces;
-                font-size: 10px;
-                color: Theme.accent-amber;
-                wrap: word-wrap;
-                accessible-role: AccessibleRole.text;
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                TipButton {
-                    text: "Cancel";
-                    hint: "Do not pair. The link is forgotten.";
-                    horizontal-stretch: 1;
-                    enabled: RemoteWorkerModel.pair_stage == 1;
-                    clicked => { RemoteWorkerModel.cancel_pairing(); }
-                }
-                TipButton {
-                    text: RemoteWorkerModel.pair_stage == 2
-                        ? "Pairing…"
-                        : (RemoteWorkerModel.pair_error != ""
-                            ? "Try Again"
-                            : (RemoteWorkerModel.pair_replaces != "" ? "Replace and Pair" : "Pair"));
-                    hint: "Pair with this computer. Both computers must be on the same network.";
-                    horizontal-stretch: 1;
-                    primary: true;
-                    enabled: RemoteWorkerModel.pair_stage == 1;
-                    clicked => { RemoteWorkerModel.confirm_pairing(); }
-                }
-            }
-        }
-    }
-
-    if RemoteWorkerModel.pair_error != "": Text {
-        text: RemoteWorkerModel.pair_error;
-        font-size: 10px;
-        color: Theme.danger;
+    if root.mine && RemoteWorkerModel.connection_test.text != "": Text {
+        text: RemoteWorkerModel.connection_test.text;
+        font-size: 9px;
+        color: RemoteWorkerModel.connection_test.is_error ? Theme.danger : Theme.accent-emerald;
         wrap: word-wrap;
         accessible-role: AccessibleRole.text;
     }
@@ -143,18 +58,28 @@ component PairingLinkSection inherits VerticalLayout {
 // the protocol and connection logic lives in `pleochroma_net::client` and `bridge::remote`.
 //
 // Simple mode hides the stream tuning (live stream, cadence, preview scale, export transfer,
-// batch lanes). The form still holds those values and saves them unchanged;
+// batch lanes, pictures per preview request). The form still holds those values and saves them;
 // `RemoteWorkerModel.advanced_in_use` says when one is off its default, so the note can appear.
 //
-// Inherits `PopupWindow`, not `Rectangle`: a plain `Rectangle` child of `HeaderToolbar` paints
-// inside that toolbar's subtree, beneath the detail panel, and no `z` value can reach across
-// subtrees. A `PopupWindow` renders in Slint's popup layer, above the window. It cannot be
-// instantiated under an `if` condition (a compile error); `header.slint` shows and closes it.
-export component RemoteWorkerDialog inherits PopupWindow {
+// Mounted in `components/app/global_dialogs.slint` while `RemoteWorkerModel.dialog_open`. The open
+// form and the pasted text live in the component and go with it.
+export component RemoteWorkerDialog inherits ModalScope {
+    title: "Remote Coordinator";
+    dismissable: !RemoteWorkerModel.saving_remote;
+    closes_outside: !root.editing && root.link_text == "" && RemoteWorkerModel.pair_stage == 0;
+    dismissed => { RemoteWorkerModel.close_dialog(); }
+
     in property <string> claimed_cert_dir: RemoteWorkerModel.claimed_cert_dir;
     in property <string> picked_cert_dir: RemoteWorkerModel.picked_cert_dir;
+    in property <bool> saved_form: RemoteWorkerModel.saved_form;
+    property <string> last_claimed_cert_dir: "";
+
+    changed saved_form => { root.editing = false; }
 
     property <bool> editing: false;
+    // The question before the saved coordinator is removed.
+    property <bool> confirm_remove_open: false;
+    property <string> link_text: "";
     property <string> form_name: "";
     property <string> form_address: "";
     property <string> form_cert_dir: "";
@@ -163,28 +88,45 @@ export component RemoteWorkerDialog inherits PopupWindow {
     property <int> form_preview_scale_index: 2;
     property <int> form_preview_scale_percent: 50;
     property <int> form_export_transfer_index: 0;
+
+    // A coordinator that moved while the form is open: an address nobody edited follows it.
+    property <string> saved_address: RemoteWorkerModel.endpoint.address;
+    property <string> filled_address: "";
+    changed saved_address => {
+        if (root.editing && root.form_address == root.filled_address) { root.form_address = root.saved_address; }
+        root.filled_address = root.saved_address;
+    }
     property <string> form_enroll_addr: "";
     property <string> form_token: "";
 
-    // Whether a hidden setting is off its default: the saved endpoint's stream values and the
-    // batch lane count (`RemoteWorkerModel.advanced_in_use`, a pure callback).
+    // Whether a hidden setting is off its default: the saved endpoint's stream values, a batch
+    // lane count the cutter chose (whatever the number) and the number of pictures per preview
+    // request (`RemoteWorkerModel.advanced_in_use`, a pure callback).
     property <bool> advanced_note_visible: !GuideModel.shows_advanced()
-        && RemoteWorkerModel.advanced_in_use(
-            RemoteWorkerModel.endpoint.transfer_mode_index,
-            RemoteWorkerModel.endpoint.cadence_ms,
-            RemoteWorkerModel.endpoint.preview_scale_index,
-            RemoteWorkerModel.endpoint.preview_scale_percent,
-            RemoteWorkerModel.endpoint.export_transfer_index,
-            RemoteWorkerModel.remote_batch_lanes);
+        && RemoteWorkerModel.advanced_in_use({
+            transfer_mode_index: RemoteWorkerModel.endpoint.transfer_mode_index,
+            cadence_ms: RemoteWorkerModel.endpoint.cadence_ms,
+            preview_scale_index: RemoteWorkerModel.endpoint.preview_scale_index,
+            preview_scale_percent: RemoteWorkerModel.endpoint.preview_scale_percent,
+            export_transfer_index: RemoteWorkerModel.endpoint.export_transfer_index,
+            batch_lanes_chosen: RemoteWorkerModel.remote_batch_lanes_chosen,
+            preview_batch_size: RemoteWorkerModel.remote_preview_batch_size,
+        });
 
     changed claimed_cert_dir => {
         if (root.editing && root.claimed_cert_dir != "") {
             root.form_cert_dir = root.claimed_cert_dir;
+            root.last_claimed_cert_dir = root.claimed_cert_dir;
             root.form_token = "";
             // Save needs an address: fill it from the enrollment host when it is empty.
             if (root.form_address == "") {
                 root.form_address = RemoteWorkerModel.claimed_address;
             }
+        } else if (root.claimed_cert_dir == "" && root.last_claimed_cert_dir != "") {
+            if (root.form_cert_dir == root.last_claimed_cert_dir) {
+                root.form_cert_dir = RemoteWorkerModel.configured ? RemoteWorkerModel.endpoint.cert_dir : "";
+            }
+            root.last_claimed_cert_dir = "";
         }
     }
 
@@ -196,12 +138,9 @@ export component RemoteWorkerDialog inherits PopupWindow {
         }
     }
 
-    // Closing the popup forgets a link that waits for confirmation: `header.slint` watches this
-    // popup's `is-open` (a `changed is-open` inside a `PopupWindow` breaks the Slint compiler's
-    // constant propagation) and sets `RemoteWorkerModel.pair_dialog_closed`.
-
     // Opens the form on the configured endpoint, or on defaults when there is none.
     function open_form() {
+        RemoteWorkerModel.cancel_pairing();
         root.editing = true;
         root.form_name = RemoteWorkerModel.configured ? RemoteWorkerModel.endpoint.name : "";
         root.form_address = RemoteWorkerModel.configured ? RemoteWorkerModel.endpoint.address : "";
@@ -213,39 +152,26 @@ export component RemoteWorkerDialog inherits PopupWindow {
         root.form_export_transfer_index = RemoteWorkerModel.configured ? RemoteWorkerModel.endpoint.export_transfer_index : 0;
         root.form_enroll_addr = "";
         root.form_token = "";
+        root.filled_address = root.form_address;
+        RemoteWorkerModel.form_opened();
     }
-    close-policy: PopupClosePolicy.no-auto-close;
 
-    width: 420px;
-    // Height is what `content` (the padded layout below) needs, not the anchor's height.
-    // The most height the window leaves below the header (`header.slint` sets it from the
-    // window height, as it does for its other panels); the body scrolls past it.
-    in property <length> available_height: 100000px;
-    height: min(content.preferred-height, root.available_height);
-
-    Rectangle {
-        background: Theme.popup-surface;
+    // The card is as tall as `content` (the padded layout below) needs; past the window the body
+    // scrolls.
+    card := Rectangle {
+        width: min(420px, root.width - 24px);
+        height: min(content.preferred-height, root.height - 40px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.surface-dialog;
         border-radius: Theme.radius-md;
         border-width: 1px;
         border-color: Theme.border-dialog;
         drop-shadow-blur: 24px;
-        drop-shadow-color: Theme.shadow-heavy;
-        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        // Escape closes the popup. It takes the keyboard as it is built, so Esc works without a
-        // click first; Tab moves between the controls.
-        FocusScope {
-            width: 100%;
-            height: 100%;
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    root.close();
-                    return accept;
-                }
-                return reject;
-            }
+        Shield { }
 
         ScrollView {
         content := VerticalLayout {
@@ -271,14 +197,16 @@ export component RemoteWorkerDialog inherits PopupWindow {
                     alignment: center;
                     HelpButton {
                         topic: HelpTopics.remote-worker;
-                        hint: "Open the manual page on setting up a remote worker";
+                        hint: "Open the manual page on setting up the coordinator";
                     }
                 }
                 IconButton {
                     icon: @image-url("../icons/close.svg");
                     hint: "Close this panel";
                     tint: Theme.text-secondary;
-                    clicked => { root.close(); }
+                    clicked => { RemoteWorkerModel.close_dialog(); }
+                    enabled: !RemoteWorkerModel.saving_remote;
+                    reason: "The coordinator is being saved.";
                 }
             }
 
@@ -314,15 +242,18 @@ export component RemoteWorkerDialog inherits PopupWindow {
                     hint: "Which design library the Library tab shows: the one on this computer, or the remote coordinator's.";
                 }
                 for label[idx] in ["Local", "Remote"]: SegmentPill {
+                    // A probe of the remote library runs; "Local" ends it.
+                    property <bool> probing: idx == 1 && LibraryModel.source_probe_busy;
                     horizontal-stretch: 0;
                     width: 90px;
                     height: 24px;
-                    text: label;
+                    text: self.probing ? "Connecting..." : label;
+                    reason: self.probing ? "Waiting for the remote library to answer." : "";
                     hint: idx == 0
                         ? "Show the library on this computer."
                         : (RemoteWorkerModel.configured ? "Show the remote coordinator's library." : "Set up a remote coordinator first.");
                     selected: RemoteWorkerModel.library_source_worker_index == idx - 1;
-                    enabled: idx == 0 || RemoteWorkerModel.configured;
+                    enabled: idx == 0 || (RemoteWorkerModel.configured && !self.probing);
                     picked => { RemoteWorkerModel.switch_library_source(idx - 1); }
                 }
             }
@@ -333,38 +264,50 @@ export component RemoteWorkerDialog inherits PopupWindow {
             // see `AppSettings::denoise_enabled`.
             ToggleRow {
                 text: "Denoise Merged Image";
-                hint: "Smooth the grain out of the picture that combines this computer's render with the remote's.";
+                hint: "Smooth the grain out of the picture that combines this computer's render with the coordinator's.";
                 label_color: Theme.text-secondary;
                 checked: RemoteWorkerModel.denoise_enabled;
                 toggled => { RemoteWorkerModel.denoise_toggled(!RemoteWorkerModel.denoise_enabled); }
             }
 
-            // Pictures a catalogue preview or tilt batch keeps in flight on the remote at once
-            // (`AppSettings::remote_batch_lanes`). App-wide, not part of the endpoint form, and
-            // saved as soon as the spin box changes. Advanced mode only. The note has a fixed
-            // height because a wrapped `Text` reports one line.
+            // How many pictures a preview batch keeps on the coordinator, and how many designs a
+            // tilt or RI range batch does (`AppSettings::remote_batch_lanes`); all three read it
+            // when they start. App-wide, not part of the endpoint form, and saved as soon as the
+            // spin box changes. Advanced mode only. The note has a fixed height because a wrapped
+            // `Text` reports one line.
             if GuideModel.shows_advanced(): VerticalLayout {
                 spacing: 2px;
                 HorizontalLayout {
                     alignment: space-between;
                     FieldCaption {
                         text: "Remote Lanes for Batches";
-                        hint: "How many pictures a preview or tilt batch keeps being drawn on the remote at the same time.";
+                        hint: "How many pictures or designs a library batch has on the remote coordinator at the same time: preview images, tilt curves, RI ranges.";
                     }
-                    TipBox {
-                        hint: "From 1 to 32. A coordinator with several workers can use more.";
-                        SpinBox {
-                            minimum: 1;
-                            maximum: 32;
-                            step-size: 1;
-                            value <=> RemoteWorkerModel.remote_batch_lanes;
-                            accessible-label: "Remote Lanes for Batches";
-                            edited(lanes) => { RemoteWorkerModel.remote_batch_lanes_changed(lanes); }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if RemoteWorkerModel.remote_batch_lanes_chosen: VerticalLayout {
+                            alignment: center;
+                            TextLink {
+                                text: "Automatic";
+                                hint: "Let the app choose how many pictures are sent at once. It depends on the coordinator.";
+                                clicked => { RemoteWorkerModel.remote_batch_lanes_automatic(); }
+                            }
+                        }
+                        TipBox {
+                            hint: "From 1 to 32. A coordinator with several workers can use more.";
+                            SpinBox {
+                                minimum: 1;
+                                maximum: 32;
+                                step-size: 1;
+                                value <=> RemoteWorkerModel.remote_batch_lanes;
+                                accessible-label: "Remote Lanes for Batches";
+                                edited(lanes) => { RemoteWorkerModel.remote_batch_lanes_changed(lanes); }
+                            }
                         }
                     }
                 }
                 Text {
-                    text: "Pictures a preview or tilt batch keeps in flight on the remote at once; a coordinator with several workers wants more.";
+                    text: "Preview images, tilt curves or RI ranges a batch has on the coordinator at once. More workers want more.";
                     font-size: 9px;
                     color: Theme.text-muted;
                     wrap: word-wrap;
@@ -373,7 +316,7 @@ export component RemoteWorkerDialog inherits PopupWindow {
                 }
             }
 
-            // Catalogue previews per batched request to a remote worker
+            // Preview images per batched request to the coordinator
             // (`AppSettings::remote_preview_batch_size`). Saved as soon as the spin box changes.
             if GuideModel.shows_advanced(): VerticalLayout {
                 spacing: 2px;
@@ -381,7 +324,7 @@ export component RemoteWorkerDialog inherits PopupWindow {
                     alignment: space-between;
                     FieldCaption {
                         text: "Pictures per Preview Request";
-                        hint: "How many catalog previews are sent to the remote in one request. The remote keeps its graphics card busy across them.";
+                        hint: "How many preview images are sent to the coordinator in one request. Its graphics card stays busy across them.";
                     }
                     TipBox {
                         hint: "From 1 to 32. The default of 10 suits most workers.";
@@ -418,14 +361,14 @@ export component RemoteWorkerDialog inherits PopupWindow {
 
                     HorizontalLayout {
                         spacing: 4px;
-                        Text { text: RemoteWorkerModel.endpoint.name == "" ? RemoteWorkerModel.endpoint.address : RemoteWorkerModel.endpoint.name; font-size: 11px; font-weight: 700; color: Theme.text-primary; overflow: elide; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; accessible-role: AccessibleRole.text; }
+                        Text { text: RemoteWorkerModel.endpoint_name; font-size: 11px; font-weight: 700; color: Theme.text-primary; overflow: elide; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; accessible-role: AccessibleRole.text; }
                         IconButton {
                             icon: @image-url("../icons/pencil.svg");
                             hint: "Edit this remote coordinator";
                             width: 24px;
                             height: 24px;
                             glyph: 11px;
-                            clicked => { root.open_form(); }
+                            clicked => { if (!RemoteWorkerModel.saving_remote) { root.open_form(); } }
                         }
                         IconButton {
                             icon: @image-url("../icons/close.svg");
@@ -435,7 +378,7 @@ export component RemoteWorkerDialog inherits PopupWindow {
                             glyph: 11px;
                             tint: Theme.danger;
                             hover_fill: Theme.danger-surface-hover;
-                            clicked => { RemoteWorkerModel.remove_remote(); }
+                            clicked => { if (!RemoteWorkerModel.saving_remote) { root.confirm_remove_open = true; } }
                         }
                     }
                     Text { text: RemoteWorkerModel.endpoint_address_summary != "" ? RemoteWorkerModel.endpoint_address_summary : RemoteWorkerModel.endpoint.address; font-size: 10px; color: Theme.text-muted; overflow: elide; accessible-role: AccessibleRole.text; }
@@ -454,25 +397,21 @@ export component RemoteWorkerDialog inherits PopupWindow {
                         accessible-role: AccessibleRole.text;
                     }
                     if GuideModel.shows_advanced(): Text {
-                        text: (RemoteWorkerModel.endpoint.transfer_mode_index == 0 ? "Live Progressive" : (RemoteWorkerModel.endpoint.transfer_mode_index == 1 ? "Full Data When Finished" : "Final Picture"))
-                            + " · " + RemoteWorkerModel.endpoint.cadence_ms + "ms cadence · export transfer: "
-                            + (RemoteWorkerModel.endpoint.export_transfer_index == 1 ? "final picture only" : "full data");
+                        text: RemoteWorkerModel.live_transfer_names[RemoteWorkerModel.endpoint.transfer_mode_index]
+                            + " · every " + RemoteWorkerModel.endpoint.cadence_ms + " ms · Export Transfer: "
+                            + RemoteWorkerModel.export_transfer_names[RemoteWorkerModel.endpoint.export_transfer_index];
                         font-size: 9px;
                         color: Theme.text-muted;
                         wrap: word-wrap;
                         accessible-role: AccessibleRole.text;
                     }
 
-                    HorizontalLayout {
-                        spacing: 6px;
-                        tip-button-testing-connection := TipButton {
-                            text: RemoteWorkerModel.testing_connection ? "Testing..." : "Test Connection";
-                            hint: "Check that this computer can reach the remote coordinator with the saved address and certificates.";
-                            enabled: !RemoteWorkerModel.testing_connection;
-                            height: 24px;
-                            clicked => { RemoteWorkerModel.test_worker_connection(RemoteWorkerModel.endpoint.address, RemoteWorkerModel.endpoint.cert_dir); }
-                        }
+                    ConnectionTestRow {
+                        address: RemoteWorkerModel.endpoint.address;
+                        cert_dir: RemoteWorkerModel.endpoint.cert_dir;
+                        hint: "Check that this computer can reach the remote coordinator with the saved address and certificates.";
                         tip-button-mirror-in-progress := TipButton {
+                            min-width: 0px;
                             text: RemoteWorkerModel.mirror_in_progress ? "Cancel Mirror" : "Mirror Library to Local";
                             hint: RemoteWorkerModel.mirror_in_progress
                                 ? "Stop copying the remote library to this computer."
@@ -486,13 +425,6 @@ export component RemoteWorkerDialog inherits PopupWindow {
                                 }
                             }
                         }
-                    }
-                    if RemoteWorkerModel.test_connection_result != "": Text {
-                        text: RemoteWorkerModel.test_connection_result;
-                        font-size: 9px;
-                        color: RemoteWorkerModel.test_connection_is_error ? Theme.danger : Theme.accent-emerald;
-                        wrap: word-wrap;
-                        accessible-role: AccessibleRole.text;
                     }
                     if RemoteWorkerModel.mirror_in_progress: Rectangle {
                         height: 4px;
@@ -521,7 +453,7 @@ export component RemoteWorkerDialog inherits PopupWindow {
             }
 
             if !RemoteWorkerModel.configured && !root.editing: Text {
-                text: "No remote coordinator configured -- renders stay local. One remote serves everything: a coordinator (with joined workers), or a single worker started with --render.";
+                text: "No coordinator is set up, so this computer renders alone. One coordinator serves everything, with the workers that joined it. A single worker started with --render can stand in for it.";
                 font-size: 10px;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -529,12 +461,12 @@ export component RemoteWorkerDialog inherits PopupWindow {
             }
 
             // Above the by-hand setup: a pairing link needs no address or certificate folder.
-            if !root.editing: PairingLinkSection {}
+            if !root.editing: PairingLinkSection { link_text <=> root.link_text; }
 
             if !RemoteWorkerModel.configured && !root.editing: TipButton {
                 text: "Set Up Remote Coordinator";
                 hint: "Enter the address and certificates of a remote coordinator to render on it.";
-                clicked => { root.open_form(); }
+                clicked => { if (!RemoteWorkerModel.saving_remote) { root.open_form(); } }
             }
 
             if root.advanced_note_visible && !root.editing: AdvancedNote {}
@@ -546,7 +478,7 @@ export component RemoteWorkerDialog inherits PopupWindow {
                 Text { text: RemoteWorkerModel.configured ? "Edit Remote Coordinator" : "Set Up Remote Coordinator"; font-size: 11px; font-weight: 700; color: Theme.text-primary; accessible-role: AccessibleRole.text; }
 
                 TipBox {
-                    hint: "A name you will recognise, for example Office coordinator. It may be left empty.";
+                    hint: "A name you will recognize, for example Office coordinator. It may be left empty.";
                     LineEdit { placeholder-text: "Name (e.g. \"Office coordinator\")"; text <=> root.form_name; accessible-label: "Name of the Remote Coordinator"; }
                 }
                 TipBox {
@@ -574,7 +506,7 @@ export component RemoteWorkerDialog inherits PopupWindow {
                 // Token enrollment: redeem a one-time token from `pleochroma-worker cert
                 // issue-token` without running `cert claim` by hand. On success `form_cert_dir`
                 // is filled in (see `changed claimed_cert_dir`).
-                Text { text: "-- or redeem an enrollment token --"; font-size: 11px; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+                Text { text: "Or Redeem an Enrollment Token"; font-size: 11px; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
                 TipBox {
                     hint: "Paste the address and token from \"cert issue-token\" on the coordinator.";
                     LineEdit {
@@ -599,7 +531,7 @@ export component RemoteWorkerDialog inherits PopupWindow {
                         hint: "Use the one-time token to get the certificates this computer needs. The certificate folder is filled in for you.";
                         enabled: !RemoteWorkerModel.claiming_token && root.form_token != "" && root.form_enroll_addr != "";
                         clicked => {
-                            RemoteWorkerModel.claim_token(root.form_name, root.form_enroll_addr, root.form_token);
+                            RemoteWorkerModel.claim_token(root.form_enroll_addr, root.form_token);
                         }
                     }
                 }
@@ -620,11 +552,11 @@ export component RemoteWorkerDialog inherits PopupWindow {
                         spacing: 2px;
                         FieldCaption {
                             text: "Live Transfer";
-                            hint: "How the remote sends its share while you look at the stone. Progressive shows the image improving as the remote works. Full Data When Finished waits for the finished samples. Final Picture sends only finished, denoised frames: less data, but your own tracing pauses after the handoff.";
+                            hint: "How the coordinator sends its share while you look at the stone. Progressive (Full Data) shows the picture improving. Full Data, When Finished waits for the finished samples. Final Picture (Denoised) sends only finished, denoised frames: less data, but your own computer pauses after the handoff.";
                         }
                         TipBox {
-                            hint: "How the remote sends pictures while you look around.";
-                            ComboBox { model: ["Progressive (Full Data)", "Full Data, When Finished", "Final Picture (Denoised)"]; current-index <=> root.form_transfer_mode_index; accessible-label: "Live Transfer"; }
+                            hint: "How the coordinator sends pictures while you look around.";
+                            ComboBox { model: RemoteWorkerModel.live_transfer_names; current-index <=> root.form_transfer_mode_index; accessible-label: "Live Transfer"; }
                         }
                     }
                     VerticalLayout {
@@ -632,11 +564,11 @@ export component RemoteWorkerDialog inherits PopupWindow {
                         spacing: 2px;
                         FieldCaption {
                             text: "Cadence (ms)";
-                            hint: "How often the remote sends an updated image, in milliseconds. A lower number updates more often and uses more network traffic.";
+                            hint: "How often the coordinator sends an updated picture, in milliseconds. A lower number updates more often and uses more network traffic.";
                         }
                         TipBox {
-                            hint: "From 50 to 5000 milliseconds between updates.";
-                            SpinBox { minimum: 50; maximum: 5000; step-size: 50; value <=> root.form_cadence_ms; accessible-label: "Cadence in Milliseconds"; }
+                            hint: "From 50 to " + RemoteWorkerModel.max_cadence_ms + " milliseconds between updates.";
+                            SpinBox { minimum: 50; maximum: RemoteWorkerModel.max_cadence_ms; step-size: 50; value <=> root.form_cadence_ms; accessible-label: "Cadence in Milliseconds"; }
                         }
                     }
                 }
@@ -674,29 +606,18 @@ export component RemoteWorkerDialog inherits PopupWindow {
                     spacing: 2px;
                     FieldCaption {
                         text: "Export Transfer (Default)";
-                        hint: "The starting choice for the export dialog and the tilt video. Full Data merges your own computer's samples with the remote's. Final Picture Only has the coordinator send one finished PNG per image.";
+                        hint: "The starting choice for the export dialog and the tilt video. Full Data merges this computer's samples with the coordinator's. Final Picture Only has the coordinator send one finished PNG per image.";
                     }
                     TipBox {
-                        hint: "How exports come back from the remote by default.";
-                        ComboBox { model: ["Full Data", "Final Picture Only"]; current-index <=> root.form_export_transfer_index; accessible-label: "Export Transfer"; }
+                        hint: "How exports come back from the coordinator by default.";
+                        ComboBox { model: RemoteWorkerModel.export_transfer_names; current-index <=> root.form_export_transfer_index; accessible-label: "Export Transfer"; }
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    tip-button-testing-connection-2 := TipButton {
-                        text: RemoteWorkerModel.testing_connection ? "Testing..." : "Test Connection";
-                        hint: "Check that this computer can reach the coordinator with the address and certificates above.";
-                        enabled: !RemoteWorkerModel.testing_connection && root.form_address != "";
-                        clicked => { RemoteWorkerModel.test_worker_connection(root.form_address, root.form_cert_dir); }
-                    }
-                }
-                if RemoteWorkerModel.test_connection_result != "": Text {
-                    text: RemoteWorkerModel.test_connection_result;
-                    font-size: 9px;
-                    color: RemoteWorkerModel.test_connection_is_error ? Theme.danger : Theme.accent-emerald;
-                    wrap: word-wrap;
-                    accessible-role: AccessibleRole.text;
+                ConnectionTestRow {
+                    address: root.form_address;
+                    cert_dir: root.form_cert_dir;
+                    hint: "Check that this computer can reach the coordinator with the address and certificates above.";
                 }
 
                 if root.advanced_note_visible: AdvancedNote {}
@@ -707,14 +628,18 @@ export component RemoteWorkerDialog inherits PopupWindow {
                         text: "Cancel";
                         hint: "Leave the form without saving.";
                         horizontal-stretch: 1;
-                        clicked => { root.editing = false; }
+                        enabled: !RemoteWorkerModel.saving_remote;
+                        clicked => {
+                            RemoteWorkerModel.cancel_pairing();
+                            root.editing = false;
+                        }
                     }
                     TipButton {
-                        text: "Save";
+                        text: RemoteWorkerModel.saving_remote ? "Saving..." : "Save";
                         hint: root.form_address == "" ? "Enter an address first." : "Save this remote coordinator.";
                         horizontal-stretch: 1;
                         primary: true;
-                        enabled: root.form_address != "";
+                        enabled: root.form_address != "" && !RemoteWorkerModel.saving_remote && !RemoteWorkerModel.claiming_token;
                         clicked => {
                             RemoteWorkerModel.save_remote({
                                 name: root.form_name,
@@ -726,13 +651,24 @@ export component RemoteWorkerDialog inherits PopupWindow {
                                 preview_scale_percent: root.form_preview_scale_percent,
                                 export_transfer_index: root.form_export_transfer_index,
                             });
-                            root.editing = false;
                         }
                     }
                 }
             }
         }
         }
+    }
+
+    if root.confirm_remove_open: ConfirmActionDialog {
+        heading: "Remove Remote Coordinator";
+        message: "Remove " + RemoteWorkerModel.endpoint_name + "? This computer forgets its address, its settings and the certificates it received for it, and renders alone. To connect again you need a new pairing link or token.";
+        primary_label: "Remove";
+        primary_hint: "Forget this coordinator for good.";
+        secondary_label: "";
+        primary => {
+            root.confirm_remove_open = false;
+            RemoteWorkerModel.remove_remote();
         }
+        cancel => { root.confirm_remove_open = false; }
     }
 }

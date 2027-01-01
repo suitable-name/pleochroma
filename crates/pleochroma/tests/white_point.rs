@@ -1,4 +1,4 @@
-//! White-point guard: "a colourless stone renders colourless" under every analytic
+//! White-point guard: "a colorless stone renders colorless" under every analytic
 //! lighting preset, plus measuring tools for the GPU gallery PNGs and reference photos.
 //!
 //! The renders here are CPU renders that keep the pre-tone-map XYZ per pixel, which
@@ -21,13 +21,19 @@ use pleochroma::{
         Ray,
         materials::GemMaterial,
         raytracer::{
-            BACKDROP_GREY, Camera, DEFAULT_FOV_DEG, LightingPreset, build_plane_soa, hash_u32,
-            intersect_polyhedron, trace_spectral_ray_with_finish_soa,
+            BACKDROP_GREY, Camera, DEFAULT_FOV_DEG, LightingPreset, TraceRay, build_plane_soa,
+            hash_u32, intersect_polyhedron, trace_spectral_ray_with_finish_soa,
         },
         studio_rig::StudioRig,
     },
 };
-use std::f32::consts::FRAC_PI_2;
+use std::{
+    f32::consts::FRAC_PI_2,
+    path::{Path, PathBuf},
+};
+
+mod white_point_collector;
+use white_point_collector::{Collector, Measurement, render_salt};
 
 const MAX_BOUNCES: u32 = 12;
 const CAMERA_DISTANCE: f32 = 2.4;
@@ -42,8 +48,7 @@ const CHROMA_TOLERANCE: f32 = 0.007;
 const STRICT_CHROMA_TOLERANCE: f32 = 0.002;
 
 /// Pinned stone / backdrop mean-Y ratio checked by `light_tent_table_luminance_floor`.
-/// Zero disables the pinned band; the probe then prints the measured ratio and checks only
-/// that it is finite and positive.
+/// It is non-zero, so the band is always asserted.
 const PINNED_TENT_TABLE_RATIO: f32 = 1.5031;
 /// Relative band around [`PINNED_TENT_TABLE_RATIO`].
 const PINNED_TENT_BAND: f32 = 0.15;
@@ -53,8 +58,8 @@ struct View {
     name: &'static str,
     yaw: f32,
     pitch: f32,
-    /// Salts the render seeds (today's name lengths, so the measured tolerances stay valid);
-    /// the views must differ in it.
+    /// Salts the render seeds; the measured tolerances hold for these values, and the views
+    /// must differ in it.
     seed_salt: u32,
 }
 
@@ -106,7 +111,8 @@ fn render_xyz_with(
     let planes = StandardGemCuts::standard_round_brilliant();
     let plane_soa = build_plane_soa(&planes);
     let material = material.clone();
-    let camera = Camera::new(view.yaw, view.pitch, CAMERA_DISTANCE, DEFAULT_FOV_DEG);
+    let camera = Camera::new(view.yaw, view.pitch, CAMERA_DISTANCE, DEFAULT_FOV_DEG)
+        .expect("a fixed pose is a valid camera");
     let environment = preset
         .studio(
             1.0,
@@ -114,7 +120,7 @@ fn render_xyz_with(
             LIGHT_PITCH_DEG.to_radians(),
         )
         .with_backdrop(BACKDROP_GREY);
-    let salt = hash_u32(0x9E37_79B9 ^ preset.index().cast_unsigned() ^ hash_u32(view.seed_salt));
+    let salt = render_salt(preset, view);
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
     let dim = size as f32;
     let inv_spp = 1.0 / samples_per_pixel as f32;
@@ -135,20 +141,26 @@ fn render_xyz_with(
                         let mut sum = Vec3::ZERO;
                         for s in 0..samples_per_pixel {
                             let seed = hash_u32(salt ^ hash_u32(pixel ^ hash_u32(s ^ 0x51ED_270B)));
-                            let jx = hash_u32(seed ^ 0xA511_E9B3) as f32 / 4_294_967_295.0;
-                            let jy = hash_u32(seed ^ 0x63D8_3595) as f32 / 4_294_967_295.0;
-                            let hero = hash_u32(seed) as f32 / 4_294_967_295.0;
+                            let jx = pleochroma::optics::raytracer::unit_from_u32(hash_u32(
+                                seed ^ 0xA511_E9B3,
+                            ));
+                            let jy = pleochroma::optics::raytracer::unit_from_u32(hash_u32(
+                                seed ^ 0x63D8_3595,
+                            ));
+                            let hero = pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed));
                             let ray = camera.generate_ray(x as f32, y as f32, dim, dim, jx, jy);
                             sum += trace_spectral_ray_with_finish_soa(
-                                ray,
+                                TraceRay {
+                                    initial_ray: ray,
+                                    max_bounces: MAX_BOUNCES,
+                                    environment,
+                                    rng_seed: seed,
+                                    hero_rand: hero,
+                                },
                                 planes,
                                 plane_soa,
                                 &[],
                                 material,
-                                MAX_BOUNCES,
-                                environment,
-                                seed,
-                                hero,
                                 None,
                             );
                         }
@@ -210,83 +222,61 @@ fn is_within(xyz: Vec3, tolerance: f32) -> bool {
 const SIZE: u32 = 48;
 const SPP: u32 = 64;
 
-/// Renders `material` under every non-UV preset, face-up and tilted, and returns one failure
-/// line per stone / backdrop region whose chromaticity is off D65 by more than the given
-/// tolerances. The backdrop is only checked when `backdrop_tolerance` is `Some`.
-///
-/// Skipped presets: the UV lamps (not white light) and `Aset`, the contrast view, which is
-/// false-colour by design. With `skip_sun_stone` the stone region of `DaylightSun` is printed
-/// but not asserted: a polished stone sees the sun only through a few facet flashes, so at
-/// 64 spp its chromaticity is Monte-Carlo noise, not bias. The equal-weight property is
-/// pinned by `a_ray_into_the_sun_has_every_channel_at_equal_weight`.
+/// The colorless non-dispersive stone: stone and backdrop sit on D65.
+const STRICT: Collector = Collector {
+    name: "strict",
+    stone_tolerance: STRICT_CHROMA_TOLERANCE,
+    backdrop_tolerance: Some(STRICT_CHROMA_TOLERANCE),
+};
+/// Real Diamond: the stone alone, dispersion included.
+const DIAMOND: Collector = Collector {
+    name: "diamond",
+    stone_tolerance: CHROMA_TOLERANCE,
+    backdrop_tolerance: None,
+};
+
+/// Where the two neutrality checks write their reports.
+fn report_root() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("white_point")
+}
+
+/// The failures of `collector` for `material`, rendered face-up and tilted under every preset
+/// of white light (the UV lamps are not).
 ///
 /// Cost: every call renders `SIZE` x `SIZE` pixels at `SPP` samples for each remaining preset and
 /// both views, about 4.4 million paths, and two default tests call it. `SIZE`/`SPP` are not
 /// lowered: the measured tolerances (`STRICT_CHROMA_TOLERANCE`, the sun-noise skip) depend on them.
-fn neutrality_failures(
-    material: &GemMaterial,
-    stone_tolerance: f32,
-    backdrop_tolerance: Option<f32>,
-    skip_sun_stone: bool,
-) -> Vec<String> {
-    println!("preset / view: stone (x, y, Y, n)  backdrop (x, y, Y, n)");
-    let mut failures = Vec::new();
-    for preset in LightingPreset::ALL {
-        if preset.is_uv_lamp() || preset == LightingPreset::Aset {
-            continue;
-        }
-        let stone_asserted = !(skip_sun_stone && preset == LightingPreset::DaylightSun);
-        for view in [TOP, TILTED] {
+fn neutrality_failures(material: &GemMaterial, collector: Collector) -> Vec<String> {
+    collector
+        .failures(&report_root(), [TOP, TILTED], |preset, view| {
             let (xyz, regions) = render_xyz_with(material, preset, view, SIZE, SPP);
-            let (stone, n_stone) = mean_of(&xyz, &regions, Region::Stone);
-            let (back, n_back) = mean_of(&xyz, &regions, Region::Backdrop);
-            let (sx, sy) = chromaticity(stone);
-            let (bx, by) = chromaticity(back);
-            println!(
-                "{:<28} {:<7} stone ({sx:.4}, {sy:.4}, Y {:.4}, n {n_stone})  backdrop ({bx:.4}, {by:.4}, Y {:.4}, n {n_back})",
-                preset.label(),
-                view.name,
-                stone.y,
-                back.y
+            let (stone, stone_pixels) = mean_of(&xyz, &regions, Region::Stone);
+            let (backdrop, backdrop_pixels) = mean_of(&xyz, &regions, Region::Backdrop);
+            assert!(
+                stone_pixels > 0 && backdrop_pixels > 0,
+                "regions must be non-empty"
             );
-            assert!(n_stone > 0 && n_back > 0, "regions must be non-empty");
-            if stone_asserted && !is_within(stone, stone_tolerance) {
-                failures.push(format!(
-                    "{} {} stone ({sx:.4}, {sy:.4})",
-                    preset.label(),
-                    view.name
-                ));
+            Measurement {
+                stone,
+                backdrop,
+                stone_pixels,
+                backdrop_pixels,
             }
-            if let Some(tolerance) = backdrop_tolerance
-                && !is_within(back, tolerance)
-            {
-                failures.push(format!(
-                    "{} {} backdrop ({bx:.4}, {by:.4})",
-                    preset.label(),
-                    view.name
-                ));
-            }
-        }
-    }
-    failures
+        })
+        .expect("the report is written under the target folder")
 }
 
-/// Strict white-balance check: a colourless, non-dispersive stone and the backdrop sit on D65.
+/// Strict white-balance check: a colorless, non-dispersive stone and the backdrop sit on D65.
 ///
 /// The stone is diamond's mean index with zero F-C delta and no absorption. At 256 spp it
 /// lands within 0.0001 of D65.
 #[test]
-fn a_non_dispersive_colourless_stone_is_neutral_under_every_analytic_preset() {
+fn a_non_dispersive_colorless_stone_is_neutral_under_every_analytic_preset() {
     let flat = GemMaterial::new_custom("NoDispersion", 2.417, 0.0, 0.0, [0.0; 3]);
-    let failures = neutrality_failures(
-        &flat,
-        STRICT_CHROMA_TOLERANCE,
-        Some(STRICT_CHROMA_TOLERANCE),
-        true,
-    );
+    let failures = neutrality_failures(&flat, STRICT);
     assert!(
         failures.is_empty(),
-        "colourless regions off D65 ({D65_X}, {D65_Y}) by more than {STRICT_CHROMA_TOLERANCE}: {failures:#?}"
+        "colorless regions off D65 ({D65_X}, {D65_Y}) by more than {STRICT_CHROMA_TOLERANCE}: {failures:#?}"
     );
 }
 
@@ -315,15 +305,17 @@ fn a_ray_into_the_sun_has_every_channel_at_equal_weight() {
     for i in 0..heroes {
         let hero = (i as f32 + 0.5) / heroes as f32;
         sum += trace_spectral_ray_with_finish_soa(
-            ray,
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: MAX_BOUNCES,
+                environment,
+                rng_seed: hash_u32(i ^ 0x5EED_0001),
+                hero_rand: hero,
+            },
             &planes,
             &plane_soa,
             &[],
             &material,
-            MAX_BOUNCES,
-            environment,
-            hash_u32(i ^ 0x5EED_0001),
-            hero,
             None,
         );
     }
@@ -345,8 +337,7 @@ fn a_ray_into_the_sun_has_every_channel_at_equal_weight() {
 #[test]
 fn clear_diamond_stays_near_neutral_under_every_analytic_preset() {
     let diamond = GemMaterial::by_name("Diamond").expect("built-in");
-    // The sun stone is skipped as in the strict test: at this budget it is Monte-Carlo noise.
-    let failures = neutrality_failures(&diamond, CHROMA_TOLERANCE, None, true);
+    let failures = neutrality_failures(&diamond, DIAMOND);
     assert!(
         failures.is_empty(),
         "Diamond stone off D65 ({D65_X}, {D65_Y}) by more than {CHROMA_TOLERANCE}: {failures:#?}"
@@ -391,10 +382,11 @@ fn dispersion_explains_top_view_cast() {
     }
 }
 
-/// Renders the light tent face-up and checks the stone / backdrop luminance ratio against
-/// `PINNED_TENT_TABLE_RATIO` (pinned from a Windows run, band [`PINNED_TENT_BAND`]).
+/// Renders the light tent face-up and checks the stone / backdrop luminance ratio
+/// against `PINNED_TENT_TABLE_RATIO` (pinned from a Windows run, band [`PINNED_TENT_BAND`]).
+/// A change of the tent's table luminance by more than the band fails the test.
 ///
-/// `cargo test -p pleochroma --test white_point light_tent_table_luminance_floor -- --ignored --nocapture`
+/// `cargo test -p pleochroma --test white_point light_tent_table_luminance_floor -- --nocapture`
 #[test]
 fn light_tent_table_luminance_floor() {
     let (xyz, regions) = render_xyz("Diamond", LightingPreset::LightTent, TOP, SIZE, SPP);
@@ -422,17 +414,36 @@ fn light_tent_table_luminance_floor() {
         ratio.is_finite() && ratio > 0.0,
         "the light-tent stone / backdrop luminance ratio {ratio} must be finite and positive"
     );
-    if PINNED_TENT_TABLE_RATIO > 0.0 {
-        let lo = PINNED_TENT_TABLE_RATIO * (1.0 - PINNED_TENT_BAND);
-        let hi = PINNED_TENT_TABLE_RATIO * (1.0 + PINNED_TENT_BAND);
+    let lo = PINNED_TENT_TABLE_RATIO * (1.0 - PINNED_TENT_BAND);
+    let hi = PINNED_TENT_TABLE_RATIO * (1.0 + PINNED_TENT_BAND);
+    assert!(
+        (lo..=hi).contains(&ratio),
+        "stone/backdrop luminance ratio {ratio:.4} outside {lo:.4}..{hi:.4} \
+         (pinned {PINNED_TENT_TABLE_RATIO})"
+    );
+}
+
+/// The photo folder comes from `PLEOCHROMA_PHOTO_DIR`, not from a folder on one machine, and
+/// the two views render with different seeds.
+#[test]
+fn white_point_tools_carry_no_machine_path_and_salt_seeds_per_view() {
+    let source = include_str!("white_point.rs");
+    // Split so that this test's own text does not contain the needle.
+    // As a raw string, as an escaped string and with forward slashes.
+    for drive_path in [
+        concat!("C:", "\\temp"),
+        concat!("C:", "\\\\temp"),
+        concat!("C:", "/temp"),
+    ] {
         assert!(
-            (lo..=hi).contains(&ratio),
-            "stone/backdrop luminance ratio {ratio:.4} outside {lo:.4}..{hi:.4} \
-             (pinned {PINNED_TENT_TABLE_RATIO})"
+            !source.contains(drive_path),
+            "white_point.rs must not hard-code a folder on one machine: {drive_path}"
         );
-    } else {
-        println!("PINNED_TENT_TABLE_RATIO is unset (0.0): set it to {ratio:.4} and rerun");
     }
+    assert_ne!(
+        render_salt(LightingPreset::Daylight, TOP),
+        render_salt(LightingPreset::Daylight, TILTED)
+    );
 }
 
 /// Decoded-image measurement helpers, shared by the two ignored PNG tools.
@@ -499,13 +510,9 @@ mod png_tools {
         let n = lums.len().max(1) as f32;
         let mean_rgb = [sum[0] / n, sum[1] / n, sum[2] / n];
         lums.sort_by(f32::total_cmp);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "q is in 0..=1, so the index is a non-negative position within the slice"
-        )]
-        let pick = |q: f32| {
-            lums.get(((lums.len() as f32 - 1.0) * q) as usize)
+        // The value at `percent` of the sorted luminances, by integer position.
+        let pick = |percent: usize| {
+            lums.get(lums.len().saturating_sub(1) * percent / 100)
                 .copied()
                 .unwrap_or(0.0)
         };
@@ -515,8 +522,8 @@ mod png_tools {
             x,
             y,
             lum: luminance(mean_rgb),
-            p10: pick(0.1),
-            p90: pick(0.9),
+            p10: pick(10),
+            p90: pick(90),
         }
     }
 
@@ -678,4 +685,101 @@ fn measure_gallery_pngs() {
 #[ignore = "needs the hdr feature for the PNG decoder: cargo test -p pleochroma --features hdr --test white_point measure_photo_pngs -- --ignored --nocapture"]
 fn measure_photo_pngs() {
     panic!("build with --features hdr");
+}
+
+/// Both neutrality collectors, fed one controlled set of measurements in
+/// which the direct sun and the plain daylight are equally off D65. Only the sun's stone is
+/// skipped, by both; the strict one also reports backdrops. The reports go under the root
+/// given here and nowhere else in it, and record a seed salt per preset and view that is the
+/// same for both collectors and follows the view's salt, not its name or its name's length.
+#[test]
+fn both_neutrality_collectors_skip_only_the_sun_stone_and_report_under_their_root() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("white_point_collectors");
+    if root.exists() {
+        std::fs::remove_dir_all(&root).expect("the old reports are removed");
+    }
+    // D65 (0.3127, 0.3290), and a cast at (0.3750, 0.3125).
+    let neutral = Vec3::new(0.950_46, 1.0, 1.089_06);
+    let cast = Vec3::new(1.2, 1.0, 1.0);
+    let measure = |preset: LightingPreset, _view: View| {
+        let off = matches!(
+            preset,
+            LightingPreset::Daylight | LightingPreset::DaylightSun
+        );
+        let value = if off { cast } else { neutral };
+        Measurement {
+            stone: value,
+            backdrop: value,
+            stone_pixels: 1,
+            backdrop_pixels: 1,
+        }
+    };
+    let line = |preset: LightingPreset, view: View, region: &str| {
+        format!("{} {} {region} (0.3750, 0.3125)", preset.label(), view.name)
+    };
+    let run = |collector: Collector| {
+        let mut failures = collector
+            .failures(&root, [TOP, TILTED], measure)
+            .expect("the report is written");
+        failures.sort();
+        failures
+    };
+    let (day, sun) = (LightingPreset::Daylight, LightingPreset::DaylightSun);
+    let mut strict = Vec::new();
+    let mut diamond = Vec::new();
+    for view in [TOP, TILTED] {
+        strict.extend([
+            line(day, view, "stone"),
+            line(day, view, "backdrop"),
+            line(sun, view, "backdrop"),
+        ]);
+        diamond.push(line(day, view, "stone"));
+    }
+    strict.sort();
+    diamond.sort();
+    assert_eq!(run(STRICT), strict);
+    assert_eq!(run(DIAMOND), diamond);
+
+    let mut written: Vec<_> = std::fs::read_dir(&root)
+        .expect("the root exists")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    written.sort();
+    assert_eq!(written, ["diamond.txt", "strict.txt"]);
+    let seeds = |name: &str| -> Vec<(String, String, String)> {
+        std::fs::read_to_string(root.join(name))
+            .expect("a report")
+            .lines()
+            .map(|line| {
+                let mut parts = line.split('\t').map(str::to_owned);
+                let mut next = || parts.next().expect("preset, view and salt");
+                (next(), next(), next())
+            })
+            .collect()
+    };
+    let strict_seeds = seeds("strict.txt");
+    assert_eq!(strict_seeds, seeds("diamond.txt"));
+    assert!(
+        strict_seeds
+            .iter()
+            .any(|(preset, ..)| preset == sun.label()),
+        "the sun is measured and recorded"
+    );
+    let distinct: std::collections::HashSet<_> =
+        strict_seeds.iter().map(|(.., salt)| salt).collect();
+    assert_eq!(distinct.len(), strict_seeds.len(), "{strict_seeds:?}");
+
+    let renamed = |name, seed_salt| View {
+        name,
+        seed_salt,
+        ..TOP
+    };
+    assert_eq!(
+        render_salt(day, renamed("bbb", TOP.seed_salt)),
+        render_salt(day, TOP)
+    );
+    assert_ne!(
+        render_salt(day, renamed("aaa", TILTED.seed_salt)),
+        render_salt(day, TOP)
+    );
 }

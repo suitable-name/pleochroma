@@ -7,16 +7,16 @@ use pleochroma_editor::{
     retarget::{
         CrownShift, GirdleAllowance,
         search::SearchSettings,
-        view::{CheckView, initial_target_index, plan_view, resolve_target_selection},
+        view::{CheckView, TargetForm, initial_target, plan_view, resolve_target_selection},
     },
-    snapshot::{DesignSnapshot, compare_rows},
+    snapshot::{DesignSnapshot, DiffStatus, SnapshotOrigin, compare_rows},
 };
 use pleochroma_mobile_core::{
     operations::{InputFingerprint, OperationIdentity, OperationPhase},
     retarget::{self, RetargetControls, RetargetJob, RetargetResult, RetargetWorker},
     tasks::BackgroundQueue,
 };
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model as _, ModelRc, VecModel};
 use std::{
     cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -73,20 +73,17 @@ fn wire_form(window: &AppWindow, shared: &Shared) {
             let app = state.borrow();
             let options = design_material_options(&app.props.custom_materials);
             let model = window.global::<RetargetModel>();
-            model.set_material(initial_target_index(&app.session.design.material, &options));
+            let initial = initial_target(&app.session.design.material, &options);
+            model.set_can_apply(false);
+            model.set_material(initial.combo_index);
+            model.set_status(initial.error.unwrap_or_default().into());
             model.set_materials(ModelRc::new(VecModel::from(
                 options
                     .into_iter()
                     .map(Into::into)
                     .collect::<Vec<slint::SharedString>>(),
             )));
-            model.set_ri(
-                app.session
-                    .design
-                    .material
-                    .refractive_index_override
-                    .map_or_else(slint::SharedString::new, |value| value.to_string().into()),
-            );
+            model.set_ri(initial.ri_text.into());
             model.set_open(true);
         }
     });
@@ -102,7 +99,7 @@ fn wire_form(window: &AppWindow, shared: &Shared) {
         if let Some(window) = weak.upgrade() {
             window
                 .global::<RetargetModel>()
-                .set_status("Cancelling at the next engine checkpoint…".into());
+                .set_status("Cancelling at the next engine checkpoint...".into());
         }
     });
     let weak = window.as_weak();
@@ -158,7 +155,7 @@ fn wire_select(window: &AppWindow) {
                     design: app.session.design.clone(),
                     solved: Some(result.original_solved.clone()),
                     label: "Original".into(),
-                    from_retarget_apply: false,
+                    origin: SnapshotOrigin::Taken,
                 };
                 lines.extend(
                     compare_rows(
@@ -171,14 +168,14 @@ fn wire_select(window: &AppWindow) {
                             .map(|preview| preview.1.as_slice()),
                     )
                     .into_iter()
-                    .filter(|row| row.status_label != "Same")
+                    .filter(|row| row.status != DiffStatus::Same)
                     .map(|row| {
                         format!(
                             "{}: {} → {} · {} · mast delta {}",
                             row.name,
                             row.old_angle,
                             row.new_angle,
-                            row.status_label,
+                            row.status.label(),
                             row.mast_delta
                         )
                     }),
@@ -271,11 +268,21 @@ fn controls(
     app: &pleochroma_mobile_core::app_state::AppState,
 ) -> Result<RetargetControls, String> {
     let model = window.global::<RetargetModel>();
+    // Resolved against the list the cutter was shown, so a catalogue that changed since is
+    // refused instead of naming another material.
+    let shown = model
+        .get_materials()
+        .iter()
+        .map(|option| option.to_string())
+        .collect::<Vec<_>>();
     let target = resolve_target_selection(
         &app.session.design,
         &app.props.custom_materials,
-        model.get_material(),
-        &model.get_ri(),
+        TargetForm {
+            options: &shown,
+            combo_index: model.get_material(),
+            ri_override_text: &model.get_ri(),
+        },
     )?;
     let crown = match model.get_crown() {
         1 => CrownShift::fixed(),
@@ -346,7 +353,9 @@ fn start(window: &AppWindow) {
         let job = match job {
             Ok(job) => job,
             Err(error) => {
-                window.global::<RetargetModel>().set_status(error.into());
+                let model = window.global::<RetargetModel>();
+                model.set_can_apply(false);
+                model.set_status(error.into());
                 return;
             }
         };
@@ -358,7 +367,7 @@ fn start(window: &AppWindow) {
         let model = window.global::<RetargetModel>();
         model.set_running(true);
         model.set_can_apply(false);
-        model.set_status("Checking original geometry and Shift on the operation worker…".into());
+        model.set_status("Checking original geometry and Shift on the operation worker...".into());
         model.set_results(ModelRc::new(VecModel::from(
             Vec::<slint::SharedString>::new(),
         )));
@@ -458,7 +467,11 @@ fn finish(window: &AppWindow, identity: OperationIdentity, result: Result<Retarg
                 lines.extend(view.rows.into_iter().map(|row| {
                     format!(
                         "{}: {} → {} · margin {} · {}",
-                        row.name, row.old_angle, row.new_angle, row.margin, row.risk_label
+                        row.name,
+                        row.old_angle,
+                        row.new_angle,
+                        row.margin,
+                        row.risk.label()
                     )
                 }));
                 model.set_status(lines.join("\n").into());

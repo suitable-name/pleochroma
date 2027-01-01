@@ -1,30 +1,30 @@
 //! Tests for the meet-point and girdle-level reasons ([`ReasonKind::NoMeetPoint`],
-//! [`ReasonKind::GirdleNotLevel`]) and the snap fix ([`FixAction::SnapToMeets`]): the sentences
-//! for constructed inputs, what [`gather()`] reads off two real designs, the fix as ONE undo
-//! step with its question naming what it cuts away, and the shared safety rule
-//! ([`judge_snap`]).
+//! [`ReasonKind::GirdleNotLevel`]): the sentences for constructed inputs and what
+//! [`gather()`] reads off two real designs.
 //!
-//! The designs are Pentalume, a girdle-level fixture of `pleochroma-cut-core`, whose P2, P3,
-//! G2, C3 and T have no meet point and whose P3 and C3 cut into the girdle; and Cam's
-//! Portuguese (PC 45.140, public domain), a meet-point design with a level girdle, which comes
-//! from the design library (`pleochroma_vault::test_designs`).
+//! The designs are the owner's Pentalume in an earlier state, a girdle-level fixture of
+//! `pleochroma-cut-core`, whose P2, P3, G2, C3 and T have no meet point and whose P3 and C3
+//! cut into the girdle; and Cam's Portuguese (PC 45.140, public domain), a meet-point design
+//! with a level girdle, which comes from the design library (`pleochroma_vault::test_designs`).
 
-use super::{closed, out_of_order, windowing_entry};
+use super::{
+    closed,
+    fixtures::{LOWER_GIRDLE, design_with_a_lost_pick, design_with_a_standing_pick},
+    fractional, out_of_order, vanishing, windowing_entry,
+};
 use crate::{
     loading::design_from_asc_text,
-    session::{ANGLE_NUDGE_COALESCE_WINDOW, EditorSession},
     verdict::{
-        CutAway, FixAction, FloatingTier, GirdleLevelFact, Level, MeetFacts, Reason, ReasonKind,
-        SnapOutcome, VerdictInputs, evaluate, gather, judge_snap, meets::LostPick, plan_fix,
+        FixAction, FloatingTier, GirdleLevelFact, Level, MeetFacts, Reason, ReasonKind,
+        VerdictInputs, evaluate, gather, meets::PickTrouble,
     },
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::{
-    ConstraintTier, Design, Edit, History, PreformSpec, ScheduleMeta, TierId,
-};
+use pleochroma_cut_core::Design;
 use std::sync::LazyLock;
 
-/// Pentalume, every mast as published, its tiers named `P1` ... `C3`, `T`.
+/// The owner's Pentalume Sapphire in an earlier state whose P2, P3, G2, C3 and T have no
+/// meet point, the girdle-level fixture of `pleochroma-cut-core`; not the published file,
+/// whose tiers all meet a point. Its tiers are named `P1` ... `C3`, `T`.
 const PENTALUME: &str =
     include_str!("../../../../pleochroma-cut-core/src/design/girdle_level/pentalume.asc");
 
@@ -35,7 +35,7 @@ static CAMS_PORTUGUESE: LazyLock<Option<String>> = LazyLock::new(|| {
 });
 
 /// Pentalume's refractive index (its `I` line).
-const PENTALUME_N_D: f64 = 1.768;
+pub(super) const PENTALUME_N_D: f64 = 1.768;
 
 /// The design `text` describes, opened the way the editor opens a bare `.asc`.
 fn opened(text: &str) -> Design {
@@ -45,7 +45,7 @@ fn opened(text: &str) -> Design {
 }
 
 /// Pentalume at 10 mm across.
-fn pentalume() -> Design {
+pub(super) fn pentalume() -> Design {
     let mut design = opened(PENTALUME);
     design.girdle_diameter_mm = Some(10.0);
     design
@@ -54,7 +54,7 @@ fn pentalume() -> Design {
 /// Cam's Portuguese with the table raised from 0.68812 to 0.75, so the table misses the
 /// vertices the crown leaves; the nearest one (0.29 mm away at 10 mm) is beyond the snap's
 /// reach (0.2 mm).
-fn cams_raised_table() -> Option<Design> {
+pub(super) fn cams_raised_table() -> Option<Design> {
     let original = CAMS_PORTUGUESE.as_deref()?;
     let text = original.replace("a 0.00000 0.68812 96 n t", "a 0.00000 0.75000 96 n t");
     assert_ne!(text, original, "the table line is in the fixture");
@@ -62,12 +62,12 @@ fn cams_raised_table() -> Option<Design> {
 }
 
 /// Cam's Portuguese as the editor opens it, or `None` without the design.
-fn cams_portuguese() -> Option<Design> {
+pub(super) fn cams_portuguese() -> Option<Design> {
     CAMS_PORTUGUESE.as_deref().map(opened)
 }
 
 /// The position of the tier called `name`.
-fn position(design: &Design, name: &str) -> usize {
+pub(super) fn position(design: &Design, name: &str) -> usize {
     design
         .tiers
         .iter()
@@ -76,7 +76,7 @@ fn position(design: &Design, name: &str) -> usize {
 }
 
 /// The verdict's inputs for `design`, solved.
-fn gathered(design: &Design, n_d: f64) -> VerdictInputs {
+pub(super) fn gathered(design: &Design, n_d: f64) -> VerdictInputs {
     let solved = design.solve().expect("every tier is pinned");
     gather(design, Some(&solved), n_d, None)
 }
@@ -116,7 +116,7 @@ fn tiers_with_no_meet_point_are_one_check_in_millimetres() {
     inputs.tier_names = pentalume_names();
     inputs.mm_per_unit = Some(5.0);
     inputs.meets = Some(MeetFacts {
-        lost_picks: Vec::new(),
+        pick_troubles: Vec::new(),
         floating: vec![
             floating(1, "P2", 0.024, true),
             floating(2, "P3", 0.052, false),
@@ -136,15 +136,9 @@ fn tiers_with_no_meet_point_are_one_check_in_millimetres() {
     );
     // "Show" selects the first of them.
     assert_eq!(reason.tier, Some(1));
-    // One of them is close enough to move.
+    // One of them is close enough to move; the question comes with the plan, not the reason.
     assert_eq!(reason.fix, Some(FixAction::SnapToMeets));
-    assert_eq!(
-        reason.confirm.as_deref(),
-        Some(
-            "Move the depth of 1 tier to the nearest meet point? This changes the design; \
-             check the optics afterwards."
-        )
-    );
+    assert_eq!(reason.confirm, None);
 }
 
 #[test]
@@ -152,7 +146,7 @@ fn without_millimetres_a_miss_is_a_share_of_the_stones_size() {
     let mut inputs = closed();
     inputs.tier_names = pentalume_names();
     inputs.meets = Some(MeetFacts {
-        lost_picks: Vec::new(),
+        pick_troubles: Vec::new(),
         floating: vec![
             floating(1, "P2", 0.024, true),
             floating(7, "C3", 0.01, true),
@@ -166,18 +160,12 @@ fn without_millimetres_a_miss_is_a_share_of_the_stones_size() {
         "2 tiers have no meet point: P2 (1.2 % of the stone's size off) and C3 (0.5 % of the \
          stone's size off). A cutter has to set their depth by measurement."
     );
-    assert!(
-        reason
-            .confirm
-            .as_deref()
-            .is_some_and(|question| question.starts_with("Move the depth of 2 tiers")),
-        "{:?}",
-        reason.confirm
-    );
+    assert_eq!(reason.fix, Some(FixAction::SnapToMeets));
+    assert_eq!(reason.confirm, None);
 
     // One tier reads singular.
     inputs.meets = Some(MeetFacts {
-        lost_picks: Vec::new(),
+        pick_troubles: Vec::new(),
         floating: vec![floating(8, "T", 0.02, false)],
         size: 2.0,
     });
@@ -194,7 +182,7 @@ fn without_millimetres_a_miss_is_a_share_of_the_stones_size() {
 fn the_snap_is_offered_only_when_a_tier_is_close_enough_to_move() {
     let mut inputs = closed();
     inputs.meets = Some(MeetFacts {
-        lost_picks: Vec::new(),
+        pick_troubles: Vec::new(),
         floating: vec![
             floating(2, "P3", 0.052, false),
             floating(8, "T", 0.166, false),
@@ -210,11 +198,49 @@ fn the_snap_is_offered_only_when_a_tier_is_close_enough_to_move() {
     assert_eq!(reason.tier, Some(2));
 }
 
+/// The snap's question names the tiers the plan moves and the facets it cuts away, so only the
+/// plan asks it: the reason offers the fix and no question of its own.
+#[test]
+fn the_snap_reason_leaves_its_question_to_the_plan() {
+    let mut inputs = closed();
+    inputs.warnings = vec![out_of_order(0, 2), fractional(1, "P1", 24.5)];
+    inputs.windowing = vec![windowing_entry(2, -1.0, false, true)];
+    inputs.missing_table = true;
+    inputs.meets = Some(MeetFacts {
+        pick_troubles: Vec::new(),
+        floating: vec![floating(1, "P2", 0.024, true)],
+        size: 2.0,
+    });
+    let verdict = evaluate(&inputs);
+    let snap = reason_of(&verdict.reasons, ReasonKind::NoMeetPoint).expect("a meet reason");
+    assert_eq!(snap.fix, Some(FixAction::SnapToMeets));
+    assert_eq!(snap.confirm, None, "the plan asks the snap's question");
+    let asking: Vec<&Reason> = verdict
+        .reasons
+        .iter()
+        .filter(|reason| {
+            reason
+                .fix
+                .as_ref()
+                .is_some_and(FixAction::asks_after_planning)
+        })
+        .collect();
+    assert_eq!(asking.len(), 1, "{:?}", verdict.reasons);
+    assert!(asking.iter().all(|reason| reason.confirm.is_none()));
+    // A fix whose question is asked before planning still carries it.
+    let mut removing = closed();
+    removing.warnings = vec![vanishing(3, "Deep", 4, 4)];
+    assert_eq!(
+        evaluate(&removing).reasons[0].confirm.as_deref(),
+        Some("Remove Deep from the design? It adds nothing to the stone.")
+    );
+}
+
 #[test]
 fn every_tier_meeting_or_no_closed_stone_gives_no_meet_reason() {
     let mut inputs = closed();
     inputs.meets = Some(MeetFacts {
-        lost_picks: Vec::new(),
+        pick_troubles: Vec::new(),
         floating: Vec::new(),
         size: 2.0,
     });
@@ -228,11 +254,10 @@ fn every_tier_meeting_or_no_closed_stone_gives_no_meet_reason() {
     assert_eq!(verdict.level, Level::Good);
 }
 
-fn lost(tier: usize, name: &str, names: &[&str]) -> LostPick {
-    LostPick {
+fn trouble(tier: usize, sentence: &str) -> PickTrouble {
+    PickTrouble {
         tier,
-        name: name.to_string(),
-        names: names.iter().map(ToString::to_string).collect(),
+        sentence: sentence.to_string(),
     }
 }
 
@@ -240,8 +265,10 @@ fn lost(tier: usize, name: &str, names: &[&str]) -> LostPick {
 fn a_lost_pick_is_told_inside_the_meet_point_reason() {
     let mut inputs = closed();
     inputs.tier_names = pentalume_names();
+    let p3 = "The picked corner of P3 no longer exists: one of its tiers was removed. P3 meets \
+              the shallowest point of P1, P2 and G1 until you pick again.";
     inputs.meets = Some(MeetFacts {
-        lost_picks: vec![lost(2, "P3", &["P1", "P2", "G1"])],
+        pick_troubles: vec![trouble(2, p3)],
         floating: Vec::new(),
         size: 2.0,
     });
@@ -249,41 +276,33 @@ fn a_lost_pick_is_told_inside_the_meet_point_reason() {
     assert_eq!(verdict.level, Level::Check);
     let reason = reason_of(&verdict.reasons, ReasonKind::NoMeetPoint).expect("a meet reason");
     assert_eq!(reason.level, Level::Check);
-    assert_eq!(
-        reason.text,
-        "P3: its picked corner no longer exists, so it meets the shallowest point of P1, P2 \
-         and G1."
-    );
+    assert_eq!(reason.text, p3);
     assert_eq!(reason.tier, Some(2));
-    // Nothing to snap: a lost pick has no fix of its own.
+    // Nothing to snap: a pick trouble has no fix of its own.
     assert_eq!(reason.fix, None);
     assert_eq!(reason.confirm, None);
 
-    // Two lost picks are two sentences in the one reason.
+    // Two troubles are two sentences in the one reason.
+    let g2 = "The picked corner of G2 no longer exists: one of its tiers was removed. G2 meets \
+              the shallowest point of G1, P1 and P2 until you pick again.";
     inputs.meets = Some(MeetFacts {
-        lost_picks: vec![
-            lost(2, "P3", &["P1", "P2"]),
-            lost(4, "G2", &["G1", "P1", "P2"]),
-        ],
+        pick_troubles: vec![trouble(2, p3), trouble(4, g2)],
         floating: Vec::new(),
         size: 2.0,
     });
     let verdict = evaluate(&inputs);
     let reason = reason_of(&verdict.reasons, ReasonKind::NoMeetPoint).expect("a meet reason");
-    assert_eq!(
-        reason.text,
-        "P3: its picked corner no longer exists, so it meets the shallowest point of P1 and P2. \
-         G2: its picked corner no longer exists, so it meets the shallowest point of G1, P1 \
-         and P2."
-    );
+    assert_eq!(reason.text, format!("{p3} {g2}"));
 }
 
 #[test]
 fn a_lost_pick_follows_the_floating_tiers_in_the_same_reason() {
     let mut inputs = closed();
     inputs.tier_names = pentalume_names();
+    let p3 = "The picked corner of P3 no longer exists: one of its tiers was removed. P3 meets \
+              the shallowest point of P1 and G1 until you pick again.";
     inputs.meets = Some(MeetFacts {
-        lost_picks: vec![lost(2, "P3", &["P1", "G1"])],
+        pick_troubles: vec![trouble(2, p3)],
         floating: vec![floating(1, "P2", 0.024, true)],
         size: 2.0,
     });
@@ -291,9 +310,10 @@ fn a_lost_pick_follows_the_floating_tiers_in_the_same_reason() {
     let reason = reason_of(&verdict.reasons, ReasonKind::NoMeetPoint).expect("a meet reason");
     assert_eq!(
         reason.text,
-        "1 tier has no meet point: P2 (1.2 % of the stone's size off). A cutter has to set its \
-         depth by measurement. P3: its picked corner no longer exists, so it meets the \
-         shallowest point of P1 and G1."
+        format!(
+            "1 tier has no meet point: P2 (1.2 % of the stone's size off). A cutter has to set \
+             its depth by measurement. {p3}"
+        )
     );
     // "Show" selects the floating tier first, and the snap is still offered for it.
     assert_eq!(reason.tier, Some(1));
@@ -302,59 +322,42 @@ fn a_lost_pick_follows_the_floating_tiers_in_the_same_reason() {
 
 #[test]
 fn gather_reads_a_lost_pick_off_the_design() {
-    let mut session = EditorSession::with_history(
-        Design::new(
-            PreformSpec::block(2.0, 1.0, 4.0),
-            ScheduleMeta::standard_round_brilliant(),
-            ConstraintTier::standard_round_brilliant(),
-        ),
-        History::with_coalesce_window(ANGLE_NUDGE_COALESCE_WINDOW),
-    );
-    let solved = session.design.solve().expect("every tier is pinned");
-    let corner = session
-        .design
-        .pick_corners(&solved, 6)
-        .expect("the stone closes")
-        .into_iter()
-        .find(|corner| corner.tiers == [4, 5])
-        .expect("the girdle and the mains form a corner");
-    session
-        .pick_meet_corner(6, &corner)
-        .expect("the corner can be picked");
-
     // A standing pick is not told.
-    let inputs = gathered(&session.design, 1.54);
-    let meets = inputs.meets.as_ref().expect("the stone closes");
-    assert!(meets.lost_picks.is_empty(), "{:?}", meets.lost_picks);
-
-    // A pick of a tier that is gone is.
-    let mut design = session.design.clone();
-    let mut stored = *design.tier_meet_pick(6).expect("the tier is picked");
-    stored.facets[0].tier = TierId(9_999);
-    let id = design.tier_id_at(6).expect("the tier has an id");
-    design.tier_meet_picks.insert(id, stored);
+    let design = design_with_a_standing_pick();
     let inputs = gathered(&design, 1.54);
     let meets = inputs.meets.as_ref().expect("the stone closes");
+    assert!(meets.pick_troubles.is_empty(), "{:?}", meets.pick_troubles);
+
+    // A pick of a tier that is gone is.
+    let design = design_with_a_lost_pick();
+    let inputs = gathered(&design, 1.54);
+    let meets = inputs.meets.as_ref().expect("the stone closes");
+    let label = &design.tiers[LOWER_GIRDLE].name;
+    let sentence = format!(
+        "The picked corner of {label} no longer exists: one of its tiers was removed. {label} \
+         meets the shallowest point of Girdle and Pavilion Main until you pick again."
+    );
     assert_eq!(
-        meets.lost_picks,
-        [lost(6, &design.tiers[6].name, &["Girdle", "Pavilion Main"])]
+        meets.pick_troubles,
+        [PickTrouble {
+            tier: LOWER_GIRDLE,
+            sentence: sentence.clone(),
+        }]
     );
     let verdict = evaluate(&inputs);
     let reason = reason_of(&verdict.reasons, ReasonKind::NoMeetPoint).expect("a meet reason");
-    assert!(
-        reason.text.contains(
-            ": its picked corner no longer exists, so it meets the shallowest point of Girdle \
-             and Pavilion Main."
-        ),
-        "{}",
-        reason.text
-    );
+    assert!(reason.text.contains(&sentence), "{}", reason.text);
     // The reason selects the first tier its text names: a tier left floating by the changed
     // corner comes first, the lost pick's own tier otherwise.
-    let first_named = meets.floating.first().map_or(6, |floating| floating.tier);
+    let first_named = meets
+        .floating
+        .first()
+        .map_or(LOWER_GIRDLE, |floating| floating.tier);
     assert_eq!(reason.tier, Some(first_named));
 }
 
+/// The fixture's thickness `(0.054, 0.085)` units at `10 / 2.1029` mm per unit is 0.2568 to
+/// 0.4042 mm, which prints as "0.26 to 0.40 mm thick".
 #[test]
 fn an_unlevel_girdle_names_its_thickness_and_the_tiers_that_cut_into_it() {
     let mut inputs = closed();
@@ -408,12 +411,12 @@ fn an_unlevel_girdle_names_its_thickness_and_the_tiers_that_cut_into_it() {
 }
 
 #[test]
-fn the_new_reasons_follow_the_cut_order_and_come_before_the_windowing() {
+fn the_meet_and_girdle_reasons_follow_the_cut_order_and_come_before_the_windowing() {
     let mut inputs = closed();
     inputs.warnings = vec![out_of_order(0, 2)];
     inputs.windowing = vec![windowing_entry(5, -1.0, false, true)];
     inputs.meets = Some(MeetFacts {
-        lost_picks: Vec::new(),
+        pick_troubles: Vec::new(),
         floating: vec![floating(1, "P2", 0.024, true)],
         size: 2.0,
     });
@@ -434,21 +437,6 @@ fn the_new_reasons_follow_the_cut_order_and_come_before_the_windowing() {
         ]
     );
     assert_eq!(verdict.headline, "Check 4 things.");
-}
-
-#[test]
-fn the_snap_has_its_own_words() {
-    let snap = FixAction::SnapToMeets;
-    assert_eq!(snap.label(), "Snap to Meets");
-    assert!(snap.hint().contains("nearest point"), "{}", snap.hint());
-    assert_eq!(snap.confirm_heading(), "Move Depths to Meet Points?");
-    assert_eq!(snap.confirm_button(), "Move");
-    // Its question names what it cuts away, so it comes with the plan.
-    assert!(snap.asks_after_planning());
-    let remove = FixAction::RemoveVanished { tier: 0 };
-    assert_eq!(remove.confirm_heading(), "Remove What Is Cut Away?");
-    assert_eq!(remove.confirm_button(), "Remove");
-    assert!(!remove.asks_after_planning());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -514,13 +502,7 @@ fn pentalume_gets_both_checks_with_the_right_tiers() {
     );
     assert_eq!(meet.tier, Some(position(&design, "P2")));
     assert_eq!(meet.fix, Some(FixAction::SnapToMeets));
-    assert!(
-        meet.confirm
-            .as_deref()
-            .is_some_and(|question| question.starts_with("Move the depth of 3 tiers")),
-        "{:?}",
-        meet.confirm
-    );
+    assert_eq!(meet.confirm, None, "the plan asks the snap's question");
 
     let level = reason_of(&verdict.reasons, ReasonKind::GirdleNotLevel).expect("a girdle reason");
     assert_eq!(level.level, Level::Check);
@@ -534,6 +516,23 @@ fn pentalume_gets_both_checks_with_the_right_tiers() {
         "The girdle is not level: it is 0.25 mm thick. P3 and C3 cut into it."
     );
     assert_eq!(level.fix, None);
+}
+
+#[test]
+fn the_pentalume_fixture_is_the_owners_earlier_state_with_floating_tiers() {
+    assert!(
+        PENTALUME.contains("H Designed by Niklas Gussek"),
+        "the fixture records its designer"
+    );
+    let design = pentalume();
+    let inputs = gathered(&design, PENTALUME_N_D);
+    let meets = inputs.meets.as_ref().expect("the stone closes");
+    let floating: Vec<&str> = meets
+        .floating
+        .iter()
+        .map(|tier| tier.name.as_str())
+        .collect();
+    assert_eq!(floating, ["P2", "P3", "G2", "C3", "T"]);
 }
 
 #[test]
@@ -569,7 +568,7 @@ fn a_tier_too_far_from_any_point_gets_the_check_without_the_snap() {
         "only the raised table floats, beyond the snap's reach (size {})",
         meets.size
     );
-    // No girdle diameter: the miss is a share of the stone's size. The name `t` reads as its code.
+    // No girdle width: the miss is a share of the stone's size. The name `t` reads as its code.
     let verdict = evaluate(&inputs);
     let reason = reason_of(&verdict.reasons, ReasonKind::NoMeetPoint).expect("a meet reason");
     assert!(
@@ -584,224 +583,71 @@ fn a_tier_too_far_from_any_point_gets_the_check_without_the_snap() {
     assert!(reason_of(&verdict.reasons, ReasonKind::GirdleNotLevel).is_none());
 }
 
-// ---------------------------------------------------------------------------------------
-// The snap fix
-// ---------------------------------------------------------------------------------------
-
+/// A miss too small to print at the figure's precision reads as under the last digit, never
+/// as no distance at all.
 #[test]
-fn snapping_to_meets_moves_floating_depths_as_one_undo_step() {
-    let design = pentalume();
-    let before = gathered(&design, PENTALUME_N_D);
-    let floating_before: Vec<usize> = before
-        .meets
-        .as_ref()
-        .expect("the stone closes")
-        .floating
-        .iter()
-        .map(|tier| tier.tier)
-        .collect();
-    let original = design.clone();
-
-    let plan = plan_fix(&design, &FixAction::SnapToMeets, PENTALUME_N_D)
-        .expect("P2 is 0.12 mm from the culet point");
-    let steps = match &plan.edit {
-        Edit::Batch(steps) => steps.clone(),
-        single => vec![single.clone()],
-    };
-    // The anchors (P1 to the centerpoint, G1 the stone size, C1 the girdle width) never move. A
-    // tier that met before may float once an earlier one has moved (C2 meets a corner G2 forms),
-    // so the moved tiers need not all be among the first verdict's.
-    let anchors = [
-        position(&design, "P1"),
-        position(&design, "G1"),
-        position(&design, "C1"),
-    ];
-    let mut moved = Vec::new();
-    for step in &steps {
-        let Edit::SetConstraint {
-            index,
-            constraint: MeetConstraint::ScaleReference(mast),
-        } = step
-        else {
-            panic!("a snap only sets explicit depths: {step:?}");
-        };
-        assert!(!anchors.contains(index), "anchor tier {index} moved");
-        assert!(mast.is_finite() && *mast > 0.0, "tier {index}: mast {mast}");
-        moved.push(*index);
-    }
-    assert!(moved.contains(&position(&design, "P2")), "{moved:?}");
-    assert_eq!(plan.select, moved.first().copied());
+fn a_miss_too_small_to_print_reads_as_under_the_last_digit() {
+    let mut inputs = closed();
+    inputs.tier_names = pentalume_names();
+    inputs.mm_per_unit = Some(5.0);
+    inputs.meets = Some(MeetFacts {
+        pick_troubles: Vec::new(),
+        floating: vec![floating(8, "T", 0.0006, false)],
+        size: 2.0,
+    });
+    let verdict = evaluate(&inputs);
+    let reason = reason_of(&verdict.reasons, ReasonKind::NoMeetPoint).expect("a meet reason");
     assert!(
-        plan.message.starts_with("Moved the depth of P2"),
+        reason.text.contains("T (under 0.01 mm off)"),
         "{}",
-        plan.message
+        reason.text
     );
-    // P2 down to the culet point takes P3's place, and C3's goes with the corner G2 and C2 now
-    // meet at: both tiers are cut away completely. The question says so before anything is
-    // applied, and the sentence after.
-    let cut_away = "P3 (all 10 facets) and C3 (all 10 facets)";
-    assert_eq!(
-        plan.confirm,
-        Some(format!(
-            "Move the depth of {} tier{} to the nearest meet point? This changes the design; \
-             check the optics afterwards. It cuts away {cut_away}.",
-            moved.len(),
-            if moved.len() == 1 { "" } else { "s" }
-        ))
-    );
+
+    inputs.mm_per_unit = None;
+    inputs.meets = Some(MeetFacts {
+        pick_troubles: Vec::new(),
+        floating: vec![floating(8, "T", 0.0004, false)],
+        size: 2.0,
+    });
+    let verdict = evaluate(&inputs);
+    let reason = reason_of(&verdict.reasons, ReasonKind::NoMeetPoint).expect("a meet reason");
     assert!(
-        plan.message
-            .ends_with(&format!("The new depths cut away {cut_away}.")),
+        reason
+            .text
+            .contains("T (under 0.1 % of the stone's size off)"),
         "{}",
-        plan.message
+        reason.text
     );
-
-    let mut session = EditorSession::with_history(design, History::new());
-    session
-        .try_apply(plan.edit)
-        .map_err(|error| error.to_string())
-        .expect("the planned edit applies");
-    assert_eq!(session.history.len_undo(), 1, "one undo step");
-    for (index, (now, was)) in session.design.tiers.iter().zip(&original.tiers).enumerate() {
-        if !moved.contains(&index) {
-            assert_eq!(now, was, "tier {index} is not part of the snap");
-        }
-    }
-    // The verdict, recomputed from the new solve, has fewer tiers without a meet point, and P2
-    // is not one of them.
-    let after = gathered(&session.design, PENTALUME_N_D);
-    let floating_after: Vec<usize> = after
-        .meets
-        .as_ref()
-        .expect("the snapped stone still closes")
-        .floating
-        .iter()
-        .map(|tier| tier.tier)
-        .collect();
-    assert!(
-        floating_after.len() < floating_before.len(),
-        "{floating_before:?} -> {floating_after:?}"
-    );
-    assert!(!floating_after.contains(&position(&session.design, "P2")));
-
-    session.undo().expect("undoes");
-    assert_eq!(session.design.tiers, original.tiers);
 }
 
+/// A pick whose corner is cut away before its tier is cut is told in the meet-point reason
+/// with the Meet Point row's own sentence.
 #[test]
-fn snapping_refuses_when_no_tier_is_close_enough_or_none_floats() {
-    for design in [cams_raised_table(), cams_portuguese()]
-        .into_iter()
-        .flatten()
-    {
-        let refusal = plan_fix(&design, &FixAction::SnapToMeets, 2.16)
-            .expect_err("nothing is within the snap's reach");
-        assert!(refusal.contains("close enough"), "{refusal}");
-    }
-}
+fn a_pick_cut_away_before_its_tier_is_told_with_the_rows_sentence() {
+    use crate::view_model::meet_pick_row::{MeetPickRowState, meet_pick_row, picked_brilliant};
+    let (design, solved) = picked_brilliant();
+    let index = crate::test_support::LOWER_GIRDLE;
+    let mut deeper = solved;
+    deeper[index].mast += 0.02;
+    let row = meet_pick_row(&design, &deeper, index);
+    assert_eq!(row.state, MeetPickRowState::OffStone);
 
-// ---------------------------------------------------------------------------------------
-// The shared safety rule
-// ---------------------------------------------------------------------------------------
-
-#[test]
-fn the_snap_rule_reports_the_moved_tiers_and_what_they_cut_away() {
-    let design = pentalume();
-    let plan = plan_fix(&design, &FixAction::SnapToMeets, PENTALUME_N_D).expect("plans");
-    let mut snapped = design.clone();
-    snapped
-        .apply_edit(plan.edit.clone())
-        .expect("the planned edit applies");
-    let outcome = judge_snap(&design, &snapped).expect("the snapped stone is sound");
-    let moved: Vec<usize> = match &plan.edit {
-        Edit::Batch(steps) => steps
+    let inputs = gather(&design, Some(&deeper), 1.54, None);
+    let meets = inputs.meets.as_ref().expect("the stone closes");
+    assert!(
+        meets
+            .pick_troubles
             .iter()
-            .filter_map(|step| match step {
-                Edit::SetConstraint { index, .. } => Some(*index),
-                _ => None,
-            })
-            .collect(),
-        Edit::SetConstraint { index, .. } => vec![*index],
-        other => panic!("a snap only sets explicit depths: {other:?}"),
-    };
-    assert_eq!(outcome.moved, moved);
-    assert_eq!(
-        outcome.cut_away,
-        vec![
-            CutAway {
-                tier: position(&design, "P3"),
-                lost: 10,
-                total: 10,
-            },
-            CutAway {
-                tier: position(&design, "C3"),
-                lost: 10,
-                total: 10,
-            },
-        ]
+            .any(|trouble| trouble.tier == index && trouble.sentence == row.note),
+        "{:?}",
+        meets.pick_troubles
     );
-    assert_eq!(
-        outcome.cut_away_list(&design).as_deref(),
-        Some("P3 (all 10 facets) and C3 (all 10 facets)")
-    );
-
-    // A snap that moved nothing is sound and cuts nothing away.
-    let unchanged = judge_snap(&design, &design).expect("the design itself is sound");
-    assert_eq!(unchanged, SnapOutcome::default());
-    assert_eq!(unchanged.cut_away_list(&design), None);
-}
-
-#[test]
-fn the_snap_rule_refuses_a_stone_that_breaks_or_a_design_with_other_tiers() {
-    let design = pentalume();
-    // No tier keeps an explicit depth: the snapped design no longer solves.
-    let mut broken = design.clone();
-    for tier in &mut broken.tiers {
-        tier.constraint = MeetConstraint::MeetExisting;
-    }
-    let refusal = judge_snap(&design, &broken).expect_err("the stone breaks");
+    let verdict = evaluate(&inputs);
+    let reason = reason_of(&verdict.reasons, ReasonKind::NoMeetPoint).expect("a meet reason");
     assert!(
-        refusal.sentence.starts_with(
-            "Moving the depths to the meet points would break the stone: The design does not solve"
-        ),
-        "{refusal}"
+        reason.text.contains("The picked corner is cut away before"),
+        "{}",
+        reason.text
     );
-    assert!(
-        refusal.sentence.ends_with("Set the depths by hand."),
-        "{refusal}"
-    );
-
-    let mut shorter = design.clone();
-    shorter.tiers.pop();
-    let refusal = judge_snap(&design, &shorter).expect_err("not the same tiers");
-    assert!(refusal.to_string().contains("same tiers"), "{refusal}");
-}
-
-#[test]
-fn a_cut_away_list_names_one_facet_some_facets_and_all_of_them() {
-    let design = pentalume();
-    let outcome = SnapOutcome {
-        moved: vec![position(&design, "P2")],
-        cut_away: vec![
-            CutAway {
-                tier: position(&design, "P3"),
-                lost: 3,
-                total: 10,
-            },
-            CutAway {
-                tier: position(&design, "C3"),
-                lost: 10,
-                total: 10,
-            },
-            CutAway {
-                tier: position(&design, "T"),
-                lost: 1,
-                total: 1,
-            },
-        ],
-    };
-    assert_eq!(
-        outcome.cut_away_list(&design).as_deref(),
-        Some("P3 (3 of 10 facets), C3 (all 10 facets) and T (its facet)")
-    );
+    assert!(reason.text.contains(&row.note), "{}", reason.text);
 }

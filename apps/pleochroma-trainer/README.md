@@ -1,41 +1,28 @@
 # pleochroma-trainer
 
-The [A100 optimization blueprint](A100_OPTIMIZATION_BLUEPRINT.md) gives native-corpus benchmark commands, correctness criteria and the order of the throughput experiments.
+For operating measurements, see [throughput diagnostics](THROUGHPUT_DIAGNOSTICS.md).
+The [A100 optimization blueprint](A100_OPTIMIZATION_BLUEPRINT.md) records the historical
+baseline and paired experiments.
 
 Standalone Slint GUI and headless CLI for training the two `pleochroma-ai` policies. Training is
 not wired into the editor, web app, mobile app, or worker services. A trained checkpoint must be
 integrated separately. The GUI and CLI share the trainer loop and model format.
 
-For Linux CPU/CUDA/WGPU builds optimized from real training profiles, see
-[PGO and optional BOLT builds](PGO.md). The profiling script covers training,
-validation, checkpoint writing and recovery through the actual CLI's native
-`--pgo` workload. It builds without the optional GUI dependencies and needs no Python.
+For the optional Linux CPU/CUDA/WGPU profiling workflow, see [profile-guided builds](PGO.md).
+The CLI's native `--pgo` workload exercises training, validation, checkpointing and recovery.
 
 ## Supported training device
 
-One NVIDIA A100-80G (`sm_80`) is the supported training device. The RTX A6000 is **not** a
-supported training target: its FP64 throughput is 1/64 of FP32 (the A100's is 1/2), and the
-GPU-side gate-avoidance proof is directed-rounding `f64` interval arithmetic, the most
-FP64-sensitive workload in the pipeline. The environment arithmetic and the exact CPU
-preservation gate do not depend on the device; checkpoints remain backend-independent.
-
-Objective and optimizer settings in effect (plan and acceptance criteria:
-[`docs/ai-training-implementation-plan.md`](../../docs/ai-training-implementation-plan.md)):
+The CPU backend works without an accelerator and WGPU is a separate neural backend.
+Both use CPU environment physics. A100-80G (`sm_80`) is the supported native CUDA
+training target. Checkpoint model files are portable. Recovery and validation also bind
+the environment and policy routes.
 
 - **Shape in PPO.** The score carries the configured shape objective. The default PPO reward
   adds zero separate silhouette-drift weight. Rejection costs, step costs, clipping and the
   terminal bonus still influence its return. The deployed horizon has zero successor value.
-- **Imitation objective revision 4.** The sensitivity Huber term averages supported samples.
-  The action objective uses verified teacher demonstrations and measured rollout proposals
-  from fresh zero-gain searches. Resume retains compatible observations, labels, weights
-  and Adam moments. Compare deployment scores when the loss revision changes.
-- **Imitation objective revision 5 (2026-12-01): no more zero-collapse floor.** Measured-flat
-  component slopes (`|slope| <= 1e-4` points/degree) and bounded-search-miss gains
-  (`gain <= 1e-3` points) are masked out of the supervision instead of being supervised as
-  zeros, so the loss no longer rewards "predict zero" and the informative entries get the full
-  gradient. Every term now carries its zero-prediction baseline in the stats
-  (`zero_loss`, `zero_sens`, `zero_action`, `zero_gain`) and in the TTY line
-  (`loss X (zero Y)`): a run whose loss sits at the baseline has collapsed, not converged.
+- **Imitation.** The [objective and replay guide](IMITATION.md) defines supported terms,
+  optimizer cadence, zero-prediction baselines and migration behavior.
 - **`--lr-floor <X>`** floors the learning-rate decay at a fraction of the peak rate for both
   algorithms (default `0` = decay to zero, the historical behavior; `0.1` keeps the late
   updates of a run alive). It is part of the recovery identity, so a resume cannot change it
@@ -43,9 +30,9 @@ Objective and optimizer settings in effect (plan and acceptance criteria:
 - **`--weight-decay <X>`** adds L2 decay to the shared Adam optimizer (both algorithms, default
   `0` = off). It is part of the recovery identity, so a resume cannot change it silently.
 - **Bounded optical coalescing** for sparse Fast batches, from
-  `PLEOCHROMA_AI_OPTICS_COALESCE_US` (default 250 µs, `0` disables), and optional capacity
-  overrides (`PLEOCHROMA_AI_OPTICS_SCRATCH_MIB`, `PLEOCHROMA_AI_OPTICS_MAX_CANDIDATES`).
-  These are measured tuning knobs, not claims of GPU saturation; see the throughput sections.
+  `PLEOCHROMA_AI_OPTICS_COALESCE_US` (default 250 µs, `0` disables the timed wait), and optional
+  capacity overrides (`PLEOCHROMA_AI_OPTICS_SCRATCH_MIB`, `PLEOCHROMA_AI_OPTICS_MAX_CANDIDATES`).
+  See [CUDA execution](#cuda-environment-execution-and-recovery) for queue ordering and limits.
 
 ## Tasks and data
 
@@ -55,11 +42,11 @@ retarget preservation policy. Retarget runs may include same-material episodes, 
 robustness mixture and do not certify cross-material capability. Loaders reject a checkpoint
 whose mode, tier, or observation layout does not match.
 
-Scores are lower-is-better and combine optical quality, measured yield when available, optional
-tone goals, and sampled shape context. Seven objective presets are trainable: Balanced,
-Brilliance, Low Windowing, Low Extinction, Keep Weight, Lighten Dark Rough, and Intensify Pale
-Rough. The two tone tasks use catalog materials with real absorption; episode-seeded material,
-lighting, and shape context are recorded in evaluation case artifacts.
+Lower scores are better. The score is in objective points and combines optical quality,
+available measured yield, tone goals and additive shape cost. Seven objective presets are
+trainable: Balanced, Brilliance, Low Windowing, Low Extinction, Keep Weight, Lighten Dark
+Rough, and Intensify Pale Rough. The two tone tasks use catalogue materials with real
+absorption. Evaluation artifacts include each case's material, lighting and shape context.
 
 The CLI reads the design library read-only through `DIAGRAM_DB_PATH`, or searches the working
 directory and up to three parents for `facet_diagrams.sqlite`. It loads `.asc` and `.psdd`
@@ -97,9 +84,12 @@ group before train/validation/test assignment, preventing attachments or duplica
 crossing splits; the grouping key is a conservative geometric family that ignores tier order,
 equivalent gears, uniform scale, rotation and reflection. Validation uses a fixed cohort stratified
 by format, tier band, concavity and relation programs, always drawn from the validation split.
-The split seed is recorded. `--fixture` is a smoke test that deliberately shares
-the same fixture across splits; it is not evidence of generalization and cannot produce a
-best-validation checkpoint.
+The split seed is recorded. `DatasetSplit` holds an immutable corpus revision and its
+derived membership and family index. Clones share that revision. Corpus or selection changes
+produce a new validated revision; entries and memberships cannot be changed in place.
+`--fixture` deliberately shares a single design across splits and records shared smoke
+lineage. It can exercise the pipeline and cannot promote a best-validation checkpoint.
+Legacy histories with holdout exposure or unverified lineage cannot promote one either.
 
 Each completed iteration's exported `diagnostics` records the distinct training entries that
 actually supplied a step (`stepped_entries`) and their connected source/geometry families
@@ -124,24 +114,18 @@ It also learns a zero-initialized per-tier action residual, so a useful verified
 be represented by a false derivative. The teacher compares its coordinate improvements with
 gradient line-search candidates and, if all fail, tries at most eight additional coordinate/paired
 attempts on two deterministically ranked tiers. This bounded search is not a global oracle.
-Only improving, evaluated actions become behavior targets; failure supplies no action label.
-The loss combines component Huber, verified squashed-action Huber (`--action-coeff`, default 1),
-verified-action cosine, and gain Huber. Measured-flat slopes and bounded-search-miss gains are
-masked (objective revision 5), so the component term trains only on informative entries.
-Statistics include `action_loss`, `action_samples` and the zero-prediction baselines
-`zero_loss`/`zero_sens`/`zero_action`/`zero_gain`, so a collapsed run (loss at its baseline) is
-distinguishable from accurate fitting.
-The shared observation includes the seven normalized objective coefficients and source/target
-material, lighting, geometry, task, and fidelity context. Observation widths are exported by the
-AI crate; the trainer does not duplicate their numeric dimensions.
+A teacher search without a winner leaves the action label empty. A separately measured policy
+proposal can then provide either a positive demonstration or a directional rejection. The
+[imitation guide](IMITATION.md) documents the objective masks, denominators and recovery.
+The observation includes the seven objective coefficients and the source/target material,
+lighting, geometry, task and fidelity context. Both crates use the exported observation layout.
 
 With `--algo imitation`, labelled states are appended to a bounded aggregate and optimized by
-mini-batches. The default `--updates-per-round` bounds work per update; `0` retains full-aggregate
-epoch behavior. A deterministic bounded preparation path streams oversized full epochs in
-windows instead of silently reducing requested training work. The imitation update intentionally
-trains on the previous rollout while the next one is collected. With `--algo ppo`, the policy
-trains on scalar rollout rewards. `--label-every` can still request teacher probes for diagnostics
-in PPO mode, but those labels do not enter PPO's loss and add environment work.
+mini-batches. A positive `--updates-per-round` bounds optimizer work. With `0`, full epochs
+traverse one immutable replay population. Source uploads can subdivide a logical mini-batch.
+The update overlaps the next rollout, with replay writes waiting if the updater still holds
+the read lease. With `--algo ppo`, the policy trains on scalar rollout rewards. `--label-every`
+can request diagnostic teacher probes in PPO mode and those labels are outside its loss.
 
 An unchanged episode state reuses its last measured teacher label instead of repeating the
 finite-difference probes and oracle search. Reuse requires the exact same design, probe size,
@@ -157,21 +141,33 @@ replay entries. `diagnostics.labels_added` reports those entries separately.
 Imitation training restarts an episode after eight consecutive rejected actions by default.
 `--max-rejected-steps N` changes this sampling limit; zero disables it. Acceptance resets the
 streak. This spends collection on new states rather than an entire episode stuck on one
-design. The deterministic validation policy uses the deployment limit of eight consecutive
-rejections independently of this training setting. PPO collection follows its environment
-horizon. Restarting imitation episodes can increase the number of distinct states labelled.
+design. Independently, the default deterministic deployment policy stops after eight
+consecutive rejections. Episode progress affects its observations, so a longer deployment can
+take a different action on the same retained geometry. The inference API allows zero to
+disable the cutoff. PPO collection follows its environment horizon.
 
-Environment slots are capped by rollout size and are scheduled on one persistent bounded Rayon
-pool. Line searches start serial while enough slots remain to occupy the pool. As slots finish,
-unstarted candidate scales may share spare threads in that same pool. Results are consumed in
-scale order, preserving first-improvement acceptance without creating per-slot OS threads. A
-single geometry solve already in progress cannot be split by this scheduling change. The
-banner and telemetry report configured workers, effective slots, actual pool width, backend, and
-debug-build status. Timings are host phase measurements, not GPU utilization: they include rollout
-forward, data packing, update bodies, and weight export, with asynchronous device work potentially
-crossing phase boundaries. Component support counts show how many selected labels train each of
-the seven heads. Candidate evaluation counts retain their sequential-prefix definition;
-speculative candidates after the accepted scale can consume additional physical work.
+Environment slots are capped by rollout size and share one bounded Rayon pool. Ready slots,
+teacher probe sides and independent candidates in teacher-label phases can run in parallel.
+A policy step and its teacher work can overlap on a labelled slot. For a single policy scale
+search or slope oracle, scales are tested serially to the first accepted move, with the same
+order under spare or saturated pool capacity. Use `GemstoneRlEnv::step_scaled` and
+`oracle_outcome` for direct callers of either environment. The obsolete `*_with` and
+`*_adaptive` overloads are 0.13 compatibility bridges, with removal proposed for 0.14.
+Flags are ignored and callbacks are never invoked. The staged compatibility overloads
+also delegate to the ordered path.
+
+For usable scales `[1.0, 0.5, 0.25]`, first-scale acceptance visits one scale and calls
+the scorer once. Three scored refusals visit three scales and call the scorer three times.
+A pre-score refusal or unchanged proposal still visits its scale but uses no new scorer call.
+`attempted_scales` counts the logical visited prefix and `evaluations` counts actual
+scorer calls in that prefix, including scorer failures. `speculative_evaluations` is zero.
+An empty or unusable policy scale list falls back to one unit scale. The slope oracle returns
+an empty outcome for such a list. Legacy step records can lack attempts and older counts can
+have reached the historical reporting ceiling.
+
+The banner and telemetry report configured workers, effective slots, actual pool width and
+backend. Host measurements cover rollout forward, packing, updates and weight export.
+Asynchronous device work can span their boundaries.
 
 The scorer shares planar mesh construction and measurement and reuses carved meshes for
 volume. A proposal that projects exactly onto the current stone reuses its known evaluation
@@ -182,7 +178,7 @@ probe supplies a measured zero response rather than a missing derivative side.
 Iteration records and stats include `diagnostics`: preservation failures (also included in
 the legacy unsafe bucket), exact unchanged proposals, new replay labels, cached label requests,
 and stalled episode restarts. Proposal diagnostics describe the accepted candidate or the
-first attempted scale when all scales fail; they do not enumerate every speculative candidate.
+first attempted scale when all scales fail. Scale and scorer counters cover the work visited.
 
 Training and diagnostic rollout fidelity are separate CLI settings. Checkpoint selection
 always uses the host Fast policy and its certified Full endpoint. Validation uses a fixed cohort.
@@ -211,9 +207,13 @@ before the first iteration completes; it is not a checkpoint and does not save t
 TTY output keeps a bounded multi-line dashboard with the latest completed loss and acceptance
 figures. Redirected output retains full iteration records and periodic live snapshots without
 cursor-control sequences. Initialization and validation also retain their heartbeat messages.
-The live phase follows the main thread: an imitation iteration may finish while its queued
-update continues in the background. Waiting for that update is reported separately when the
-runner next needs its weights.
+The live phase follows the main thread. An imitation iteration may finish while its queued
+update continues in the background. The update ledger attributes attempts and applied
+Adam steps to the originating rollout and records the installed model and Adam generation.
+A refusal, nonfinite batch or unsupported batch can be attempted without an applied step.
+Measured zero loss is displayed as zero. Missing update, absent supervision, nonfinite data
+and PPO report distinct availability states. Imported historical points retain their recorded
+values and lack measurements their original writer did not collect.
 
 The CLI saves a full recovery snapshot before training starts, at the `--save-every` cadence,
 before and after validation, and before final evaluation. `--save-every 0` disables only the
@@ -226,8 +226,10 @@ For `--save-weights /notebooks/retarget_m_layout7.ckpt.json`, the stable recover
 `/notebooks/retarget_m_layout7`. A small `retarget_m_layout7.latest.json` manifest points to the
 last fully committed generation inside `retarget_m_layout7.run/`; that generation contains the
 `resume.json` run state and its model/optimizer/runner payloads. The latest two complete
-generations are retained. Keep the manifest and run directory together on persistent storage.
-A lock prevents two trainer processes from writing the same run simultaneously.
+independent, verified generations are retained before any safe retirement. Keep the
+manifest and run directory together on persistent storage. The CLI reserves the canonical
+destinations for statistics, checkpoints, journals and related artifacts and refuses
+collisions with inputs or another writer.
 
 After a remote restart, only this is needed:
 
@@ -240,13 +242,17 @@ After a remote restart, only this is needed:
 The saved absolute database/directory/output paths are reused; `DIAGRAM_DB_PATH` need not be set
 again. The corpus must still be available and unchanged. A resume accepts these overrides, and
 prints each one it applies: `--device`, `--save-every`, and for imitation runs `--imitation-lr`
-and `--max-grad-norm`. Any other changed training flag (including the PPO `--lr`) still requires
-a new run; the error names the fields that differ. `--relabel` is needed when the CUDA
-environment math or the device changed since the save: it drops the replay labels and caches made
-under the old math (the warning gives the counts). Without it such a resume is refused, so a run
-never trains its last iterations on a silently emptied replay. Resuming iteration 20 of a 300-iteration run starts
-at iteration 21 and stops at 300, with the same validation and saving cadence. A pending validation
-or test evaluation is retried before advancing. Resuming a completed run exits successfully
+and `--max-grad-norm`. Changed training settings outside those overrides require a fresh
+run. The saved semantic identity is authoritative. When a changed environment route or
+contract would discard retained or slot-cached labels, pass `--relabel` to acknowledge the
+discard for this invocation. The migration clears replay labels, slot label caches and oracle
+cache, and records the counts in a persistent warning. It preserves compatible learned
+weights, optimizer state, RNG, accepted episodes, iteration and learning-rate schedule.
+The same route/contract change with no retained or cached labels can proceed without the
+flag and still records the migration. For objective-only migrations see [imitation recovery](IMITATION.md#recovery-and-comparison).
+Resuming iteration 20 of a 300-iteration run starts at 21 and stops at 300, with the
+same validation and saving cadence. A pending validation or test evaluation is retried
+before advancing. Resuming a completed run exits successfully
 without training again. The dashboard also keeps the original iteration numbering.
 
 Recovery restores the saved state at committed iteration boundaries: work since the last save
@@ -255,9 +261,23 @@ Adaptive GPU batch grouping can change floating-point reduction order even on th
 bitwise future trajectories are not promised across timing, CPU/CUDA/WGPU, hardware or drivers.
 A snapshot is published only after its payload files are
 written and flushed; interrupted saves do not replace the previously committed target. If the
-latest generation fails verification, the previous one is restored with a loud warning and the
-damaged directory is renamed `damaged-<name>`. Leftover temporary generation directories of
-killed saves, and the journals of older validations, are removed automatically.
+latest generation fails verification, a verified independent previous generation can be
+restored with a warning. A missing pointer produces verified candidates with their phase
+and iteration. Select one with `--resume PREFIX --recover-generation NAME`. A malformed,
+inaccessible or nonregular pointer is refused. Unverified staging, orphans, older journals
+and unknown children are retained for inspection. Recovery reports when directory metadata
+durability is unavailable on Windows.
+
+To start from a copied recovery, reserve a new complete output set:
+
+```sh
+./pleochroma-trainer-cli --device cuda --resume /notebooks/copy/retarget_m_layout7 \
+  --fork-stats /notebooks/copy/fork-stats.json \
+  --fork-weights /notebooks/copy/fork-model.ckpt.json
+```
+
+The copied manifest and run directory must accompany each other. The fork validates
+the original output identity and the new destinations and retains original provenance.
 
 Ctrl-C (SIGINT) or SIGTERM stops a CLI run cleanly: the current iteration finishes, the state is
 saved, and the process exits with code 130 and the `--resume` command to continue. A second
@@ -272,6 +292,13 @@ both Full scores and the deployment step and evaluation counts. A custom diagnos
 rollout fidelity, step size, line search or accelerator produces a separate trajectory. The diagnostic
 scores and sampled, noise and oracle references keep their own fields. Older runs have
 no deployed score and retain their previous best weights under their original identity.
+
+The GUI approves a selected checkpoint against the active mode, tier, observation layout
+and validated payload before enabling Load. Loading a checkpoint begins new optimizer,
+statistics and training provenance for those weights. Confirming replaces unsaved weights,
+including updates completed while the prompt was open. Pause drains already admitted work
+and shows the acknowledged state. A running optimization or validation can finish at its
+active boundary. If Save and Close fails to save, it reports the failure and keeps the window open.
 
 Numbered model-only checkpoints remain available for inference and warm starts. The exact
 `--save-weights` path receives final weights; when omitted, it defaults to `<save-stats stem>.ckpt.json`
@@ -293,10 +320,9 @@ host replay budget; choose it based on available system RAM. Actual row capacity
 counts. Eviction protects the newest quarter and selects deterministically among older rows, so
 some older examples survive alongside recent ones. The eviction counter is saved for resume.
 
-Bounded-update snapshots are limited to 64 MiB of compact rows and the update's work budget.
-Full-epoch mode (`--updates-per-round 0`) copies the retained compact aggregate and streams
-prepared windows of at most 32 MiB. Snapshots and other process/device allocations are additional
-to the replay budget.
+The [memory contract](IMITATION.md#source-tensors-and-replay-memory) defines the separate
+64 MiB bounded snapshot rule, the shared full-epoch replay lease, the 32 MiB physical source
+slice cap, and which host and device memory remains outside those accounts.
 
 ### Diagnosing a long first iteration
 
@@ -416,19 +442,22 @@ use a broader cohort for a quality assessment. Preserve the final test split for
 ### A100 runbook
 
 The canonical order for a new A100 run, after
-`cargo build --release --features cuda --bin pleochroma-trainer-cli`:
+a standalone build from the repository root:
 
-0. **Use the GPU exclusively.** One training process per A100; MIG disabled (or a single full-GPU
-   instance); persistence mode on; leave the clocks at their default for quality runs (pin only
-   for a benchmark, and never mix the two).
+```sh
+cargo build --release --manifest-path apps/pleochroma-trainer/Cargo.toml \
+  --features cuda --bin pleochroma-trainer-cli
+```
+
+Use one training process on the device when collecting device-wide telemetry.
 1. **Validate the device math.** Run the ignored CUDA parity suites listed under *Native CUDA*
    before a long run. Any numerical failure blocks the run.
 2. **Baseline throughput.** Collect one fresh throughput archive with the same corpus, seed and
    workload used for the comparison; keep the archive with the run.
 3. **Warm up (Fast).** Imitation, Fast fidelity, `--full-fidelity-frac 0`, mixed objectives: the
-   warm-up command above. Inspect the live snapshot: `labels_added` should rise and
-   `cpu_gate_calls` is expected to dominate. The optical mean batch only rises above 1 after the
-   bounded coalescing window is active *and* upstream geometry produces concurrent work.
+   warm-up command above. Inspect actual label, projection and optical batch work in the
+   progress sidecar. Fast batches drain compatible queued work and can also use a short
+   coalescing wait for arrivals. The upstream geometry arrival rate affects both paths.
 4. **Justify quality.** Add `--classical-baseline 64` and compare the learned endpoint against the
    classical coordinate-search result on the fixed validation cohort. This comparison, not the
    training loss, is the primary quality number.
@@ -437,8 +466,7 @@ The canonical order for a new A100 run, after
 6. **Record.** Keep `<stats>.progress.json`, the evaluation artifacts and the throughput archive
    together; they are the evidence a result should be judged on.
 
-Use `--weight-decay` only after step 3 shows overfitting (validation loss diverging from training
-loss). It is part of the recovery identity, so changing it needs a fresh output prefix.
+Changing `--weight-decay` changes the recovery identity and requires a fresh run.
 
 The initial recovery checkpoint precedes the first rollout; subsequent checkpoints include
 completed rollout/update boundaries. Ten-second diagnostic progress snapshots remain available
@@ -447,7 +475,7 @@ index in one quarter of cases and real catalog materials in the rest. Mixed obje
 continuous lighter/deeper tone weights and varied shape targets, not just seven isolated presets.
 
 Source-level reviews of the training mathematics and the teacher, which are not empirical validation:
-[mathematical review](../../crates/pleochroma-ai/docs/training-math-review-2026-10-26.md) and
+[Historical mathematical review](../../crates/pleochroma-ai/docs/training-math-review-2026-10-26.md) and
 [representation and teacher review](../../crates/pleochroma-ai/docs/representation-review-2026-10-26.md).
 
 ## Native CUDA (Linux CLI)
@@ -511,24 +539,27 @@ flags are needed. They use the same device ordinal and primary CUDA context as t
 backend. The implementation lives entirely in `pleochroma-ai` and `pleochroma-trainer`; it does
 not route training through the application's rendering worker.
 
-A bounded persistent optical worker combines ready Fast candidates. Its batch and Full pose-tile
-capacities depend on the selected device's SM count, thread capacity and free VRAM, with a ceiling
-of 128 Fast candidates and a scratch budget of at most 512 MiB or one eighth of free VRAM.
-These are capacity limits, not measured optimal batch sizes. After the first request of a batch,
-the worker gives an imminent second request one short bounded chance to join it
-(`PLEOCHROMA_AI_OPTICS_COALESCE_US`, default 250 µs, `0` disables the wait) instead of launching
-a size-1 kernel immediately; the wait never exceeds that window and never blocks on cancelled
-work. Neural mini-batch size and rollout size remain explicit training settings.
+A bounded persistent optical worker combines ready Fast candidates. `PLEOCHROMA_AI_OPTICS_COALESCE_US`
+sets the wait window after a Fast batch starts (default 250 µs, capped at 10,000 µs). With `0`, the
+worker drains ready requests without waiting. With a positive window, it waits for an arrival only
+when the queue is empty, using the remaining budget. A live Full request ends collection and runs
+after the current batch and before later queue entries. Cancelled requests count toward the inspection
+limit, which is the effective Fast capacity. Host scheduling can extend collection past the target.
+Optical diagnostics report the configured window and cumulative wall time for collection, timed
+receives and receive overruns. Neural mini-batch size and rollout size remain explicit settings.
 
-Two sizing knobs exist for measurement on the A100, not as defaults to raise blindly:
-`PLEOCHROMA_AI_OPTICS_SCRATCH_MIB` (default 512, clamped to 16..=8192) and
-`PLEOCHROMA_AI_OPTICS_MAX_CANDIDATES` (default 128, clamped to 16..=256, still bounded by the
-ray capacity and the scratch budget). Increase either only after a warmed throughput capture shows
-the optical batches are genuinely full; today the producer, not the optical service, is the
-bottleneck.
+Fast batch and Full pose-tile limits depend on the device and effective scratch budget.
+`PLEOCHROMA_AI_OPTICS_MAX_CANDIDATES` sets the Fast ceiling (default 128, accepted from 16
+through 256; other values are refused with a diagnostic).
+Ray and memory limits can lower the effective capacity. Tone work uses chunks of at most 128
+candidates. `PLEOCHROMA_AI_OPTICS_SCRATCH_MIB` accepts 68 through 8192 MiB (default 512). The
+effective budget is capped at one eighth of free VRAM. Service startup requires an effective
+budget of at least 68 MiB.
 Planar and concave rays use separate compiled entry points, so ordinary faceted stones do not
 pay for the CSG intersection stack. CUDA classifies lighting and reduces mode counts on-device;
-Full scoring reads back four floats per pose. Face-up tone paths remain resident through
+Full scoring reads back five values per pose, including counts distinguishing a measured
+dark result from a missing measurement. Every requested Full sweep pose and the face-up
+pose must be measured. Face-up tone paths remain resident through
 histogram/principal-path compaction, Gaussian absorption-band evaluation and spectral attenuation.
 Only metadata and final spectra return to the host for the existing CIE conversion.
 
@@ -539,12 +570,10 @@ by the analytical ray fan. Mesh measurement reuses those vertices instead of enu
 same arrangement again. Tool-face polygon clipping runs on CUDA; dynamic concave splitting and
 visibility remain a counted CPU stage.
 
-Projection uploads immutable episode networks once, then evaluates finite-difference and
-line-search candidates in batches on independent streams. An outward-rounded interval prefilter
-can reject impossible candidates; it never certifies a candidate. Every accepted output still
-passes the original production meet-preservation gate. A small exact-state certificate cache
-reuses that gate's solved tiers and facts rather than solving the accepted design again.
-Candidate preparation runs on the existing bounded CPU pool, and all services reuse CUDA buffers.
+Projection reuses immutable episode networks and evaluates prepared residual batches.
+Candidate preparation uses the bounded CPU pool. Only exact evidence can bypass a CPU gate
+on a refusal, and every accepted output retains the original CPU certificate for its exact
+candidate. See [projection contracts](PROJECTION.md) for proof, deferred work and cache rules.
 
 `<save-stats path>.progress.json` includes an `environment` object. Its `optics` counters report
 ray launches, rays, completed requests, queue/active counts and mean/max Fast batch size, alongside
@@ -557,12 +586,10 @@ work and CPU preservation checks. Service timings are cumulative host wall times
 they are **not GPU utilization or CUDA event measurements**. Device/compiler/numeric
 failures stop the run; only explicitly unsupported inputs may use the counted CPU reference.
 
-The A100's strong FP64 (1/2 of FP32) is what makes the `f64` residual and interval-arithmetic
-kernels practical; on a consumer-class part the same code would be roughly 32x slower per FLOP.
-Batching and buffer reuse help avoid launch and transfer overhead, but small geometry workloads
-and the exact CPU gate can still limit throughput. There is no source-only basis for promising
-100% GPU usage or an optimal worker count. Keep the saved worker configuration for recovery,
-inspect the counters, and compare measured phase times before changing a fresh run's workload.
+The A100 runs the f64 residual and directed-rounding interval calculations alongside its
+optics and neural work. A benchmark on this device includes the separately measured CPU
+preservation work and GPU service activity. Record the actual launch widths, phase timings and
+elapsed boundaries before attributing a performance difference to worker count or batching.
 
 Recovery command:
 
@@ -570,19 +597,14 @@ Recovery command:
 ./pleochroma-trainer-cli --device cuda --resume /notebooks/retarget_m_layout7
 ```
 
-Recovery retains saved model/optimizer/RNG/episode state. Replay and cached teacher labels
-are retained when the environment arithmetic matches. When it changes, those labels and
-the oracle cache are cleared with an explicit warning: an action may project differently
-under the new arithmetic. Training keeps its saved iteration, configuration and optimizer;
-cross-revision bitwise replay is not promised. The current execution revision is `cuda-env-v8`.
-Validation caches and completed-case journals bind the physics
-and policy backend identities. The CLI uses separate versioned journal directories for the execution route, preserving older
-journals. Inside a route, incompatible or corrupt identities are refused rather than silently
-mixed into current validation.
-Completed compatible validation cases are restored before any policy inference is scheduled.
-
-The CUDA physics path requires numerical validation on the A100 before long training. Source
-review does not establish runtime parity, speed or learned quality.
+The [active built-in revisions](THROUGHPUT_DIAGNOSTICS.md#active-built-in-revisions)
+identify the CUDA arithmetic, the environment contract and the imitation objective.
+Validation caches and completed-case journals also bind the policy backend and exact
+evaluation identity. New route directories preserve incompatible older journals.
+Matching completed validation cases are restored before pending policy inference.
+See [incremental validation recovery](THROUGHPUT_DIAGNOSTICS.md#incremental-validation-recovery)
+for durable and completed work. Validate the CUDA path on the intended device before
+relying on parity or comparing throughput.
 
 From the repository root, run the following sequentially on the A100. The native
 fixtures are ignored by default, so `--include-ignored` is intentional. These cover optical
@@ -613,110 +635,25 @@ progress/statistics files for comparing phase times. A quiet GPU during exact ge
 possible; a CUDA label alone does not show how much work reached the accelerator. Do not infer
 speedup from kernel-launch counts or reduce worker counts without that measurement.
 
-### CUDA biaxial parity (`cuda-env-v8`)
+### Projection, rollout and historical comparisons
 
-The genuinely-biaxial branch of the CUDA `wave_index` now mirrors the CPU's shifted Fresnel
-solve (`y = x - 1/n_beta^2`, coefficient differences from Sterbenz-exact index differences,
-roots paired via their product). Weakly birefringent materials previously used the naive
-`B^2 - 4C` form, which keeps only two f32 digits near a degeneracy and could bind the wrong
-eigenmode near an optic axis; they now score with the CPU indices. Replay, oracle and
-validation caches of `cuda-env-v7` are not mixed with this route.
+For matched CPU and CUDA tests against the same corpus and an independent optical
+workload, see [throughput diagnostics](THROUGHPUT_DIAGNOSTICS.md). Projection
+certification, cache eligibility and deferred work are specified in [projection contracts](PROJECTION.md).
+Earlier CUDA revisions remain useful when reading their own archives. The prior shifted
+Fresnel solve improved arithmetic near weak birefringence. Its revision identifies the
+old replay and validation results. A filename such as `retarget_m_cuda_v2` is a path.
+The runtime's actual execution route and contract determine recovery compatibility.
 
-### CUDA projection and scheduling (`cuda-env-v7`)
+Each slot holds its own seeded random stream, fixed quota and at most one step in flight.
+Results enter replay in canonical slot and step order. Independent stages share up to 128
+admissions and a busy stream can borrow spare capacity. Completed teacher probes hold small
+values. A round waits for its last unfinished quota. Teacher cadence is per slot and staggered,
+with phases advancing on committed steps. Historical scalar pass counts migrate with a
+warning because past attempts cannot be reconstructed. See the [archived A100 run](A100_OPTIMIZATION_BLUEPRINT.md#baseline-on-the-native-a100-run)
+for historical phase measurements.
 
-For remote CPU/GPU measurements, targeted projection comparisons and an independent
-optical capacity probe, see [Throughput diagnostics](THROUGHPUT_DIAGNOSTICS.md).
-The collector packages flushed reports and hardware telemetry into one archive.
-
-The original preservation gate dominates CPU time (roughly 52 ms per call, most calls refused),
-and the GPU waits for it. Service seconds from concurrent workers overlap and are not elapsed time.
-The projector chooses represented finite differences inside the authored angle bounds, clips coupled
-corrections to the bounds and the trust region, and backtracks through smaller ordered fractions
-when the first ones fail. Bound-active coordinates are pinned and the free subspace is re-solved,
-including activation cascades of any length. Direct-mast probes rebuild the plane ownership of each
-candidate, including cheater offsets; an unchanged plane count does not imply unchanged aliases.
-Every accepted result passes the original meet-preservation gate. Exact results are cached per
-episode, including failed requests, failed gates and CPU fallback results; cancellation and
-infrastructure failures are not cached. Only `UnsupportedNetwork` uses the CPU projection fallback.
-Other accelerated misses keep their diagnostic reason and refuse the proposal.
-
-Rollout probes, teacher finalization and policy steps use per-slot dependencies, so an unrelated
-slow tier does not hold up a ready slot. Optical submissions have owned tickets and bounded
-admission; spare threads of the CPU pool prepare probe sides and search candidates. A bounded set
-of coordinator threads owns independent slot streams. Every slot keeps a fixed rollout quota, its
-own seeded random stream and at most one step in flight. Results enter replay in canonical slot
-and step order.
-
-The streams share 128 admissions for in-flight, prepared and parked stage work, and a busy stream
-can borrow capacity that others are not using. Completed probe results hold only small fixed-size
-values, not GPU tickets. A round waits for its slowest quota: letting faster designs take those
-samples would bias the training data.
-
-Host inference and imitation windows use power-of-two tier and row buckets, capped by the input's
-tier limit. Dummy rows never enter the returned policy or the sampling RNG, and padded tier features
-are zeroed before projection. Real minibatch rows and loss weighting are unchanged. Fixed per-slot
-RNG and order do not promise bitwise GPU trajectories across inference batch shapes or devices.
-
-Solid-construction and optical-width results have separate bounded caches, shared only for exact
-plane keys. Optical work drains requests that are already queued, without a fill delay, and bounded
-inspection stops cancelled traffic from delaying live work.
-
-The progress file reports `environment.geometry.projection_miss_reasons` and
-`cpu_fallback_by_reason` (calls, successful and refused completions, summed service milliseconds and
-cached outcomes), plus `original_gate_refusals`, `requested_limit_refusals`,
-`negative_gate_cache_hits` and `projection_miss_cache_hits`. These separate an accelerated correction
-miss from a design the exact gate rejects. `label_secs` is the union of concurrent probe intervals
-within a rollout and must not be added to rollout time. `total_tasks: 0` means an unknown total.
-
-A comparison keeps the same workload (256 rollout steps, 128 minibatch, 16 updates, automatic worker
-count, seed 42, the same corpus) and a new output prefix. An existing run resumes with:
-
-```sh
-./pleochroma-trainer-cli --device cuda --resume /notebooks/retarget_m_cuda_v2
-```
-
-The prefix is a path, not an arithmetic version selector. A run saved under an older arithmetic
-revision keeps its learned weights and Adam, RNG and episode state, and rebuilds its derived teacher
-labels once; snapshots without an arithmetic marker do the same. Checkpoints remain synchronized
-iteration boundaries; an interrupted partial iteration is repeated. A failed or unwinding iteration,
-failed update or partial recovery installation cannot overwrite the last committed recovery.
-Unexpected worker-job panics report the failed slot and drain surviving work; lost slot ownership
-produces a recovery-required error instead of an indefinite wait. Compare warmed iterations
-separately from first-use compilation: the evidence is lower rollout and fallback wall time with
-unchanged validity behavior, not higher GPU occupancy.
-
-### Line-trial certification and replay (`cuda-env-v5`)
-
-The projector prioritizes residual-improving line trials and defers the others. A residual plateau
-is not proof of a broken meet: deferred trials still receive the authoritative original gate before
-a numerical search failure is returned. Only the outward-rounded conservative prefilter can discard a
-trial without that gate. Final-iterate gate results survive small-cache eviction, so a refused
-terminal iterate is not certified again. Exact duplicate deferred states are removed within a
-request without conflating tier identities. The diagnostics separate `line_trial_gates_deferred`
-(postponed) from `line_trial_gates_avoided` (rejected by the prefilter). Failing searches can still
-spend substantial exact CPU work.
-
-### Replay, labels and validation
-
-Imitation replay stores real tier rows instead of zero padding. Its row limit and
-the `--label-memory-mib` host-memory limit both apply. Deterministic mixed-history
-eviction retains a recent quarter and selects older rows for replacement; it is
-not a uniform reservoir sampler. The eviction counter is checkpointed. Telemetry
-reports current retained rows, accounted bytes, and budget. Padded replay files
-from older runs remain readable. Progress separates the age of the current task detail from the
-age of its whole task, so time preparing geometry is not reported as time waiting for optics.
-
-The action Huber loss balances moving and stationary coordinates within each
-verified teacher action, then averages samples. `--cosine-coeff`
-weights a bounded vector disagreement penalty with a useful gradient at a zero prediction; raw
-cosine remains a diagnostic. If a fresh teacher search finds zero gain, the rollout adds
-evidence about the proposal it actually executed. Accepted proposals provide positive targets.
-Rejected proposals supply a one-sided preference for abstaining over repeating that proposal.
-Old replay rows without measured rollout evidence keep their original masks. The gain target
-continues to describe the bounded teacher search. Telemetry records the objective revision
-(`balanced-action-vector-v5` for this loss) and the zero-prediction baselines of every term.
-Compare certified endpoints across revisions.
-
+### References and validation
 Validation selects distinct connected design families before additional material
 contexts. Reports distinguish entries, families, and objective cases. Imitation
 validation includes zero-mean exploration with the sampled policy's noise scale,
@@ -728,14 +665,13 @@ original reference computation, not time spent in the current validation pass.
 Generalization-gap eligibility counts families rather than repeated objective
 cases. It is a stratified diagnostic, not an unbiased population estimate.
 
-Evaluation snapshots, journal directories and best-score identities use evaluation revision 4.
-The best-weights filename retains its `best-validation-v3` prefix and includes the identity
+Best weights use the `best-validation-v3` filename prefix and include a validation identity
 hash. A changed cohort, backend or scoring revision starts a separate best-score comparison.
-Earlier evaluation records remain in history. Recovery from an older CUDA revision keeps learned
-weights, optimizer state, RNG and episodes, but rebuilds derived teacher labels
-and reference caches. Compare deterministic held-out improvements against sampled,
-zero-mean and oracle improvements before concluding that a lower training loss
-means a better optimizer.
+Evaluation revision 5 can reuse an exact historical revision 4 reference only when
+the verified identity and a conservative travel-envelope proof establish equivalent
+behavior. Otherwise, new records use the current identity. Earlier evaluation records
+remain in history. Compare deterministic held-out improvements
+with sampled, zero-mean and oracle improvements when assessing changes to the learner.
 
 For a comparable A100-80G run, keep M, 256 rollout steps, mini-batches of 128 and 16
 updates. Increase replay to
@@ -749,35 +685,3 @@ The regression tests cover deferred certification, imported slack and numeric pl
 gradients and masks, compact replay and recovery, family coverage and reference-cache validity.
 Run the validation commands above before deployment and collect a new throughput archive with the
 same corpus and seed.
-
-### Projection and scheduling changes (`cuda-env-v7`)
-
-The original gate dominates CPU time (roughly 52 ms per call, most calls refused), and the GPU
-waits for it. The optical service can take far more requests than the trainer issues, so the
-changes below reduce the gate calls and the idle time around them.
-
-- Projection: a stalled request certifies at most four deferred line trials, smallest
-  residual first (`deferred_trials_uncertified` counts the rest; their own gate phase is
-  `deferred_trial`). This changes which requests succeed.
-- Projection: an improving trial, the seed and the terminal iterate skip the CPU gate when a
-  junction's residual rows exceed `2 bound (1 + 3/|det|)`, a limit every accepted state
-  satisfies by the necessary conditions of the outward-rounded prefilter
-  (`residual_screened_gates`). Every returned design is still certified by the original gate.
-- Projection: authored (named-meet) probes are solved once per line-search batch.
-  The arrangement proof stops per episode after 64 proofs with fewer than one refutation in
-  32 (`arrangement_unproductive_bypasses`), and its kernel issues no atomic read
-  per junction per lane.
-- Labels: the streamed and the PPO schedules label every `label_every`-th step of each slot,
-  staggered by slot, so the labels spread over all slots and no iteration waits for one group.
-- Rollout: a labelled step runs the teacher and its policy step side by side; teacher probe
-  sides and every candidate of a teacher phase fan out on the pool; the step line search is
-  strictly sequential (smaller scales only after a rejection, no discarded speculation);
-  coordinators back off from 50 µs to 1 ms while optics tickets wait.
-- Solid service: four scratch sets, and vertex deduplication after the scratch lock is
-  released. The second width arrangement per scored candidate is deliberate: it measures
-  the f32 fan planes like the CPU reference, and reusing the f64 build width would change
-  every optical output.
-
-Compare `cpu_gate_calls`, `labels_added` per iteration and `cuda_optical_requests` against a
-throughput archive collected with the same corpus and seed. A run saved under `cuda-env-v6`
-resumes only with `--relabel`.

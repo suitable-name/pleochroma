@@ -1,7 +1,11 @@
+import { KeyboardModel, KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
 import { Theme } from "theme.slint";
+import { MessageStack } from "components/message_stack.slint";
+import { LiveText } from "components/live_text.slint";
+import { PopupPlace } from "models/popup_place.slint";
 import { ScrollView } from "std-widgets.slint";
 import { RoughPlanModel } from "models/rough_plan.slint";
-import { KitIcon, KitIcons, KitIconButton, KitButton, KitSegmentBar } from "components/kit/kit.slint";
+import { KitIcon, KitIcons, KitIconButton, KitButton, ScrollFade } from "components/kit/kit.slint";
 import { RoughUi } from "components/rough_planner/state.slint";
 import { StepCard } from "components/rough_planner/step_card.slint";
 import { RoughForm } from "components/rough_planner/rough_form.slint";
@@ -10,14 +14,32 @@ import { CutList } from "components/rough_planner/cut_list.slint";
 import { PlanForm } from "components/rough_planner/plan_form.slint";
 import { PlanBlock } from "components/rough_planner/plan_block.slint";
 import { FitView } from "components/rough_planner/fit_view.slint";
-import { ResultsColumn } from "components/rough_planner/results_panel.slint";
-import { SavedList } from "components/rough_planner/saved_list.slint";
-import { ConfirmReplaceRow } from "components/rough_planner/save_name_row.slint";
-import { RoughMenus } from "components/rough_planner/menus.slint";
-import { HalfSegment } from "components/rough_planner/parts.slint";
-import { ScrollFade } from "components/rough_planner/fields.slint";
+import { RightColumn } from "components/rough_planner/right_column.slint";
+
+// The values of the window's model that the step lines and the header's line are built from.
+struct StepInputs {
+    material: int,
+    model_error: string,
+    reading: string,
+    scan_file: string,
+    scan_notes: int,
+    axis_available: bool,
+    axis_set: bool,
+    axis_sentence: string,
+    axis_error: string,
+    cut_error: string,
+    max_designs: int,
+    max_stones: int,
+    use_filter: bool,
+    candidates: string,
+}
 
 export component RoughPlannerWindow inherits Window {
+    callback close_window();
+    // This window's own height for its popup menus (`PopupPlace`; each window has its own globals).
+    property <length> popup_win_height: root.height;
+    changed popup_win_height => { PopupPlace.window_height = root.popup_win_height; }
+    init => { PopupPlace.window_height = root.height; }
     title: "Rough Planner \u{2014} Pleochroma Cut";
     // See `MainWindow`'s `icon` (app.slint) for why every window sets it.
     icon: @image-url("../assets/icon.png");
@@ -33,6 +55,25 @@ export component RoughPlannerWindow inherits Window {
     out property <length> view_area_width: fit_view.area_width;
     out property <length> view_area_height: fit_view.area_height;
 
+    // What the step lines and the header's line show of this window's model. One handler for all of it.
+    property <StepInputs> step_inputs: {
+        material: RoughPlanModel.material_index,
+        model_error: RoughPlanModel.model_error,
+        reading: RoughPlanModel.mesh_busy ? RoughPlanModel.mesh_busy_text : "",
+        scan_file: RoughPlanModel.scan_file,
+        scan_notes: RoughPlanModel.steps_wired ? RoughPlanModel.open_findings(RoughPlanModel.scan_findings) : 0,
+        axis_available: RoughPlanModel.axis_available,
+        axis_set: RoughPlanModel.axis_set,
+        axis_sentence: RoughPlanModel.axis_sentence,
+        axis_error: RoughPlanModel.axis_note_level == 3 ? RoughPlanModel.axis_note : "",
+        cut_error: RoughPlanModel.steps_wired ? RoughPlanModel.first_cut_error(RoughPlanModel.cuts) : "",
+        max_designs: RoughPlanModel.max_designs,
+        max_stones: RoughPlanModel.max_stones,
+        use_filter: RoughPlanModel.use_filter,
+        candidates: RoughPlanModel.use_filter ? RoughPlanModel.filter_count_text : RoughPlanModel.library_count_text,
+    };
+    changed step_inputs => { RoughPlanModel.step_inputs_changed(); }
+
     // The open step changed: the steps list scrolls back to its top once the new body is laid out.
     property <int> seen_step: RoughPlanModel.open_step;
     property <bool> scroll_pending: false;
@@ -44,16 +85,19 @@ export component RoughPlannerWindow inherits Window {
     property <length> window_width: root.width;
     changed window_width => { RoughPlanModel.narrow = root.width > 0px && root.width < 1180px; }
 
-    // Opens a step, or closes it when it is the open one.
-    function toggle_step(step: int) {
-        RoughPlanModel.open_step = RoughPlanModel.open_step == step ? -1 : step;
+    // Opens a step, or closes it when it is the open one. What is typed is applied first: a
+    // step with a text that cannot be read stays open.
+    public function toggle_step(step: int) {
+        if RoughPlanModel.settle_fields() {
+            RoughPlanModel.open_step = RoughPlanModel.open_step == step ? -1 : step;
+        }
     }
 
     // Window-wide shortcuts. Ctrl+S, Ctrl+O and Ctrl+Enter are taken before any child
     // sees them; Escape, Ctrl+Z and Ctrl+Y are only handled when the focused child
     // (a text field, which keeps its own undo) leaves them unhandled, so typing is
     // never interrupted.
-    FocusScope {
+    shortcuts := KeyboardSurface {
         x: 0px;
         y: 0px;
         width: root.width;
@@ -65,22 +109,19 @@ export component RoughPlannerWindow inherits Window {
         }
 
         capture-key-pressed(event) => {
-            if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "s" {
+            if KeyboardModel.chord(event, "s", false) {
                 if !RoughPlanModel.running {
                     RoughPlanModel.results_tab = 0;
-                    RoughPlanModel.save_selected_only = RoughPlanModel.keep_count > 0;
                     RoughPlanModel.begin_save(RoughPlanModel.keep_count > 0);
                 }
                 return accept;
             }
-            if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "o" {
+            if KeyboardModel.chord(event, "o", false) {
                 RoughPlanModel.results_tab = 1;
                 return accept;
             }
             if (event.modifiers.control || event.modifiers.meta) && event.text == Key.Return {
-                if !RoughPlanModel.running && !RoughPlanModel.mesh_busy && RoughPlanModel.materials.length > 0 && RoughPlanModel.model_error == "" {
-                    RoughPlanModel.plan();
-                }
+                RoughPlanModel.plan();
                 return accept;
             }
             return reject;
@@ -88,31 +129,25 @@ export component RoughPlannerWindow inherits Window {
 
         key-pressed(event) => {
             if event.text == Key.Escape {
-                if RoughUi.menu_kind != 0 {
-                    RoughUi.menu_kind = 0;
-                    return accept;
-                }
                 if RoughPlanModel.confirm_replace_open {
                     RoughPlanModel.confirm_replace(false);
-                    RoughPlanModel.confirm_replace_open = false;
                     return accept;
                 }
                 if RoughPlanModel.confirm_overwrite_open {
                     RoughPlanModel.confirm_overwrite(false);
-                    RoughPlanModel.confirm_overwrite_open = false;
                     return accept;
                 }
                 if RoughPlanModel.save_name_open {
                     RoughPlanModel.save_name_open = false;
                     return accept;
                 }
-                if RoughUi.rename_row >= 0 || RoughUi.delete_row >= 0 {
-                    RoughUi.rename_row = -1;
-                    RoughUi.delete_row = -1;
+                if RoughUi.delete_id >= 0 {
+                    RoughUi.delete_id = -1;
                     return accept;
                 }
                 if RoughPlanModel.face_from_view_armed {
                     RoughPlanModel.face_from_view_armed = false;
+                    RoughPlanModel.view_toggles_changed();
                     return accept;
                 }
                 if RoughPlanModel.axis_pick != 0 {
@@ -123,15 +158,16 @@ export component RoughPlannerWindow inherits Window {
                     RoughPlanModel.cancel();
                     return accept;
                 }
+                root.close_window();
+                return accept;
             }
-            if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "z" {
+            if KeyboardModel.chord(event, "z", false) {
                 if RoughPlanModel.can_undo && !RoughPlanModel.running {
                     RoughPlanModel.undo_shape();
                 }
                 return accept;
             }
-            if (event.modifiers.control || event.modifiers.meta)
-                && (event.text == "y" || (event.modifiers.shift && event.text == "Z")) {
+            if KeyboardModel.chord(event, "y", false) || KeyboardModel.chord(event, "z", true) {
                 if RoughPlanModel.can_redo && !RoughPlanModel.running {
                     RoughPlanModel.redo_shape();
                 }
@@ -211,10 +247,9 @@ export component RoughPlannerWindow inherits Window {
                             KitButton {
                                 text: "New Rough";
                                 kind: 2;
-                                accessible-label: "New";
                                 enabled: !RoughPlanModel.running;
-                                hint: RoughPlanModel.running ? "Not while a plan is running. Wait for it to finish, or cancel it."
-                                    : "Start again with an empty rough model and no cuts. If there are unsaved layouts you are asked first.";
+                                hint: "Start again with an empty rough model and no cuts. The layouts on screen stay, and Undo brings the model back.";
+                                reason: "A plan is running. Wait for it to finish, or cancel it.";
                                 clicked => { RoughPlanModel.new_model(); }
                             }
                         }
@@ -308,6 +343,7 @@ export component RoughPlannerWindow inherits Window {
                                             error: RoughPlanModel.step_error[0];
                                             done: RoughPlanModel.step_done[0];
                                             open: RoughPlanModel.open_step == 0;
+                                            activated => { shortcuts.focus(); }
                                             toggled => { root.toggle_step(0); }
                                             if RoughPlanModel.open_step == 0: RoughForm {}
                                         }
@@ -320,6 +356,7 @@ export component RoughPlannerWindow inherits Window {
                                             error: RoughPlanModel.step_error[1];
                                             done: RoughPlanModel.step_done[1];
                                             open: RoughPlanModel.open_step == 1;
+                                            activated => { shortcuts.focus(); }
                                             toggled => { root.toggle_step(1); }
                                             if RoughPlanModel.open_step == 1: AxisPanel {}
                                         }
@@ -332,6 +369,7 @@ export component RoughPlannerWindow inherits Window {
                                             error: RoughPlanModel.step_error[2];
                                             done: RoughPlanModel.step_done[2];
                                             open: RoughPlanModel.open_step == 2;
+                                            activated => { shortcuts.focus(); }
                                             toggled => { root.toggle_step(2); }
                                             if RoughPlanModel.open_step == 2: CutList {
                                                 // Scrolls a newly added cut row into view: `row_y` is
@@ -356,6 +394,7 @@ export component RoughPlannerWindow inherits Window {
                                             error: RoughPlanModel.step_error[3];
                                             done: RoughPlanModel.step_done[3];
                                             open: RoughPlanModel.open_step == 3;
+                                            activated => { shortcuts.focus(); }
                                             toggled => { root.toggle_step(3); }
                                             if RoughPlanModel.open_step == 3: PlanForm {}
                                         }
@@ -365,13 +404,15 @@ export component RoughPlannerWindow inherits Window {
                                 ScrollFade {
                                     y: parent.height - self.height;
                                     width: parent.width - 10px;
-                                    tint: Theme.bg-dark;
-                                    more: left_scroll.content-height + left_scroll.content-y - left_scroll.visible-height > 2px;
+                                    chevron: true;
+                                    tone: Theme.bg-dark;
+                                    active: left_scroll.content-height + left_scroll.content-y - left_scroll.visible-height > 2px;
                                 }
                             }
 
                             // The sticky Plan block: an input or run error above it.
-                            if RoughPlanModel.error_text != "": Text {
+                            if RoughPlanModel.error_text != "": LiveText {
+                                urgent: true;
                                 text: RoughPlanModel.error_text;
                                 font-size: 11px;
                                 color: Theme.danger;
@@ -395,8 +436,7 @@ export component RoughPlannerWindow inherits Window {
                         fit_view := FitView {}
                     }
 
-                    // Right column: the Layouts and Saved Plans tabs. The two lists stay alive and
-                    // only switch visibility, so neither loses its scroll position.
+                    // Right column: the Layouts and Saved Plans tabs.
                     Rectangle {
                         width: RoughPlanModel.narrow ? 320px : 372px;
                         background: Theme.bg-dark;
@@ -405,71 +445,19 @@ export component RoughPlannerWindow inherits Window {
                         border-color: Theme.border-subtle;
                         clip: true;
 
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 8px;
-
-                            KitSegmentBar {
-                                height: 34px;
-                                HorizontalLayout {
-                                    padding: 3px;
-                                    spacing: 3px;
-                                    HalfSegment {
-                                        text: RoughPlanModel.results.length > 0 ? "Layouts \u{00B7} " + RoughPlanModel.results.length : "Layouts";
-                                        alabel: "Layouts";
-                                        hint: "Show the ranked layouts of the last plan.";
-                                        on: RoughPlanModel.results_tab == 0;
-                                        picked => { RoughPlanModel.results_tab = 0; }
-                                    }
-                                    HalfSegment {
-                                        text: RoughPlanModel.saved_plans.length > 0 ? "Saved Plans \u{00B7} " + RoughPlanModel.saved_plans.length : "Saved Plans";
-                                        alabel: "Saved Plans";
-                                        hint: "Show the plans you saved earlier, to open, rename, export or delete them. Ctrl+O does the same.";
-                                        on: RoughPlanModel.results_tab == 1;
-                                        picked => { RoughPlanModel.results_tab = 1; }
-                                    }
-                                }
-                            }
-
-                            if RoughPlanModel.confirm_replace_open: ConfirmReplaceRow {}
-
-                            Rectangle {
-                                vertical-stretch: 1;
-
-                                if RoughPlanModel.results_tab == 0: Rectangle {
-                                    x: 0px;
-                                    y: 0px;
-                                    width: parent.width;
-                                    height: parent.height;
-
-                                    ResultsColumn {
-                                        width: parent.width;
-                                        height: parent.height;
-                                    }
-                                }
-
-                                if RoughPlanModel.results_tab == 1: Rectangle {
-                                    x: 0px;
-                                    y: 0px;
-                                    width: parent.width;
-                                    height: parent.height;
-
-                                    SavedList {
-                                        width: parent.width;
-                                        height: parent.height;
-                                    }
-                                }
-                            }
-                        }
+                        RightColumn {}
                     }
                 }
             }
-
-            // The open menu, over everything (a window-level element at a computed place).
-            if RoughUi.menu_kind != 0: RoughMenus {
-                win_w: root.width;
-                win_h: root.height;
-            }
         }
+    }
+
+    KeyboardWatch { at_rest: shortcuts.has-focus; }
+
+    MessageStack {
+        cap_width: min(460px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 16px;
+        z: 700;
     }
 }

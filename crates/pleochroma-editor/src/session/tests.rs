@@ -7,22 +7,7 @@ use pleochroma_cut_core::{
     TierTarget,
     native::{DesignExtras, design_from_str, design_to_string},
 };
-
-fn tier(name: &str, angle_deg: f64, indices: &[f64], constraint: MeetConstraint) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: indices.to_vec(),
-        constraint,
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
-    }
-}
-
-const fn ms(value: u64) -> Duration {
-    Duration::from_millis(value)
-}
+use support::{five_tier_session, fresh_spec, ms, row_after, tier, tier_names};
 
 /// The desktop's `identity_pins::scripted_edit_sequence_is_pinned`, driven through
 /// `EditorSession` with explicit timestamps: three adds, three coalescing nudges,
@@ -69,7 +54,7 @@ fn the_scripted_sequence_matches_the_desktop_pin() {
     assert!(session.undo().unwrap().is_some());
     assert!(session.redo().unwrap().is_some());
     session.mirror_indices(2).unwrap();
-    assert!(session.complete_orbit(2).unwrap());
+    assert_eq!(session.complete_orbit(2).unwrap().unwrap().generation, 10);
 
     let text = design_to_string(&session.design, None, &DesignExtras::default()).unwrap();
     let reopened = design_from_str(&text).unwrap().design;
@@ -123,7 +108,13 @@ fn a_nudge_stops_at_zero_instead_of_crossing_blocks() {
         })
         .unwrap();
     let outcome = session.nudge_angles(&[0], 2.0, ms(0)).unwrap().unwrap();
-    assert_eq!(outcome.clamped_labels, ["tier 1 (P1)"]);
+    assert_eq!(
+        outcome.stops,
+        [NudgeStop {
+            label: "tier 1 (P1)".to_owned(),
+            at: AngleStop::Zero
+        }]
+    );
     let angle = session.design.tiers[0].angle_deg;
     assert!(angle == 0.0 && angle.is_sign_negative(), "{angle}");
     assert_eq!(session.nudge_angles(&[5], 1.0, ms(0)).unwrap(), None);
@@ -214,7 +205,13 @@ fn a_displayed_nudge_down_stops_a_pavilion_tier_at_zero_on_its_own_side() {
         .nudge_displayed_angles(&[0], -2.0, ms(0))
         .unwrap()
         .unwrap();
-    assert_eq!(outcome.clamped_labels, ["tier 1 (P1)"]);
+    assert_eq!(
+        outcome.stops,
+        [NudgeStop {
+            label: "tier 1 (P1)".to_owned(),
+            at: AngleStop::Zero
+        }]
+    );
     let angle = session.design.tiers[0].angle_deg;
     assert!(angle == 0.0 && angle.is_sign_negative(), "{angle}");
     // Up from there moves the shown number up again, still a pavilion tier.
@@ -232,16 +229,6 @@ fn a_displayed_nudge_down_stops_a_pavilion_tier_at_zero_on_its_own_side() {
         session.nudge_displayed_angles(&[], 1.0, ms(0)).unwrap(),
         None
     );
-}
-
-fn fresh_spec() -> FreshDesignSpec {
-    FreshDesignSpec {
-        gear_teeth: 96,
-        symmetry_order: 8,
-        mirror: true,
-        material: pleochroma_cut_core::MaterialSelection::none(),
-        preform: PreformSpec::cylinder(96, 1.5, 1.0, 1.5),
-    }
 }
 
 #[test]
@@ -295,62 +282,6 @@ fn from_template_seeds_the_template_tiers_without_history() {
 }
 
 #[test]
-fn a_replacement_continues_the_generation_counter_and_reads_clean() {
-    let mut session = EditorSession::fresh();
-    session
-        .apply(Edit::AddTier {
-            index: 0,
-            tier: tier("T", 0.0, &[], MeetConstraint::ScaleReference(0.3)),
-        })
-        .unwrap();
-    let captured = Arc::clone(&session.generation);
-    assert!(session.is_dirty());
-    session.replace_with(EditorSession::fresh());
-    assert_eq!(captured.load(Ordering::Relaxed), 2);
-    assert!(!session.is_dirty());
-    session
-        .apply(Edit::AddTier {
-            index: 0,
-            tier: tier("T", 0.0, &[], MeetConstraint::ScaleReference(0.3)),
-        })
-        .unwrap();
-    assert!(session.is_dirty());
-    session.mark_saved();
-    assert!(!session.is_dirty());
-}
-
-#[test]
-fn a_design_the_user_created_is_unsaved_until_saved() {
-    // Built but not marked: a load or an app's startup placeholder reads clean.
-    let built = EditorSession::from_template(fresh_spec(), 1);
-    assert!(!built.is_dirty(), "a built session is clean until marked");
-
-    let mut created = built.created_by_user();
-    assert!(created.is_dirty());
-    created.mark_saved();
-    assert!(!created.is_dirty(), "saving makes it clean");
-
-    // Marked after a wholesale replacement, as the front ends do.
-    let mut open = EditorSession::fresh();
-    open.replace_with(EditorSession::from_spec(fresh_spec()));
-    assert!(!open.is_dirty(), "a replacement alone reads clean");
-    open.mark_unsaved();
-    assert!(open.is_dirty());
-    open.apply(Edit::AddTier {
-        index: 0,
-        tier: tier("T", 0.0, &[], MeetConstraint::ScaleReference(0.3)),
-    })
-    .unwrap();
-    open.undo().unwrap();
-    assert!(
-        open.is_dirty(),
-        "edits and undo never read as the saved state"
-    );
-    open.mark_saved();
-    assert!(!open.is_dirty());
-}
-
-#[test]
 fn an_edit_prunes_the_selection_to_live_tiers() {
     let mut session = EditorSession::fresh();
     for index in 0..2 {
@@ -372,34 +303,6 @@ fn an_edit_prunes_the_selection_to_live_tiers() {
     assert_eq!(session.multi_selected, BTreeSet::from([0]));
 }
 
-/// A session of five pavilion tiers named `P0` to `P4`, in that order.
-fn five_tier_session() -> EditorSession {
-    let mut session = EditorSession::fresh();
-    for index in 0..5 {
-        session
-            .apply(Edit::AddTier {
-                index,
-                tier: tier(
-                    &format!("P{index}"),
-                    -40.0,
-                    &[],
-                    MeetConstraint::ScaleReference(0.5),
-                ),
-            })
-            .unwrap();
-    }
-    session
-}
-
-fn tier_names(session: &EditorSession) -> Vec<&str> {
-    session
-        .design
-        .tiers
-        .iter()
-        .map(|t| t.name.as_str())
-        .collect()
-}
-
 #[test]
 fn removing_a_tier_keeps_the_selection_on_the_tiers_it_named() {
     let mut session = five_tier_session();
@@ -412,7 +315,7 @@ fn removing_a_tier_keeps_the_selection_on_the_tiers_it_named() {
     );
 
     // A second Delete removes the tier that was selected, not a stranger.
-    assert_eq!(session.remove_multi_selected().unwrap(), 1);
+    assert_eq!(session.remove_multi_selected().unwrap().unwrap().count, 1);
     assert_eq!(tier_names(&session), ["P2", "P3", "P4"]);
 }
 
@@ -471,23 +374,7 @@ fn edits_that_move_no_rows_leave_the_selection_alone() {
     assert_eq!(session.multi_selected, BTreeSet::from([0, 3]));
 }
 
-/// Where a caller's own selected table row sits after `change`, as the desktop works it
-/// out from the map an undo, redo or jump returns.
-fn row_after(
-    row: usize,
-    change: &EditChange,
-    renumbering: &TierIndexMap,
-    session: &EditorSession,
-) -> Option<usize> {
-    renumbering.map_table_row(
-        row,
-        change.tier_count_before,
-        change.tier_count_after,
-        session.design.concave_tiers.len(),
-    )
-}
-
-/// The failure the review found: tiers P0..P4 with P3 selected, a tier added above it
+/// Tiers P0..P4 with P3 selected, a tier added above it
 /// (the selection moves to row 4), then Undo. The session's own selection follows the
 /// tier back, and so must a row the caller keeps -- not stay at row 4 and name P4.
 #[test]
@@ -629,173 +516,14 @@ fn a_jump_that_moves_nothing_returns_an_identity_map() {
     assert_eq!(renumbering, TierIndexMap::default());
 }
 
-/// A session holding P1 (pinned at 0.5, angle -40) and P2 (meets P1 by name).
-fn drag_session() -> EditorSession {
-    let mut session = EditorSession::fresh();
-    let tiers = [
-        tier(
-            "P1",
-            -40.0,
-            &[0.0, 24.0],
-            MeetConstraint::ScaleReference(0.5),
-        ),
-        tier(
-            "P2",
-            -42.0,
-            &[0.0, 24.0],
-            MeetConstraint::MeetNamed(vec!["P1".to_string()]),
-        ),
-    ];
-    for (index, t) in tiers.into_iter().enumerate() {
-        session.apply(Edit::AddTier { index, tier: t }).unwrap();
-    }
-    session
-}
-
-#[test]
-fn an_angle_drag_is_one_undo_step_and_undo_restores_the_angle_bit_for_bit() {
-    let mut session = drag_session();
-    let original = session.design.tiers[0].angle_deg;
-    for (step, angle) in [-40.5, -41.0, -41.3].into_iter().enumerate() {
-        let change = session
-            .set_tier_angle(0, angle, ms(10 * step as u64))
-            .unwrap()
-            .expect("the angle changed");
-        assert!(!change.tier_count_changed());
-    }
-    assert_eq!(session.design.tiers[0].angle_deg, -41.3);
-    assert!(session.undo().unwrap().is_some());
-    assert_eq!(
-        session.design.tiers[0].angle_deg.to_bits(),
-        original.to_bits()
-    );
-    assert_eq!(session.design.tiers.len(), 2, "the drag was ONE step");
-    // The next undo removes P2, so the three drag calls really were a single step.
-    assert!(session.undo().unwrap().is_some());
-    assert_eq!(session.design.tiers.len(), 1);
-}
-
-#[test]
-fn set_tier_angle_clamps_at_zero_and_ignores_unchanged_or_missing_tiers() {
-    let mut session = drag_session();
-    session.set_tier_angle(0, 5.0, ms(0)).unwrap();
-    let angle = session.design.tiers[0].angle_deg;
-    assert!(angle == 0.0 && angle.is_sign_negative(), "{angle}");
-    assert_eq!(session.set_tier_angle(0, 5.0, ms(10)).unwrap(), None);
-    assert_eq!(session.set_tier_angle(9, -1.0, ms(10)).unwrap(), None);
-    assert_eq!(session.set_tier_angle(0, f64::NAN, ms(10)).unwrap(), None);
-}
-
-/// The tier table prints an angle without its sign, so every edit that starts from what
-/// the cutter sees (a typed magnitude, an arrow nudge, a handle drag that reports a
-/// magnitude) must leave a pavilion tier on the negative side: the sign is the only thing
-/// that says the tier is a pavilion.
-#[test]
-fn every_direct_angle_edit_leaves_a_pavilion_tier_negative() {
-    let mut session = drag_session();
-    let negative = |session: &EditorSession| session.design.tiers[0].angle_deg.is_sign_negative();
-
-    // The inline cell: the table shows `40`, the cutter types `41`.
-    assert!(matches!(
-        session.set_tier_angle_from_text(0, "41").unwrap(),
-        InlineAngle::Applied(_)
-    ));
-    assert_eq!(session.design.tiers[0].angle_deg, -41.0);
-
-    // Arrow nudges, up and down.
-    session.nudge_angles(&[0], 0.25, ms(0)).unwrap();
-    assert_eq!(session.design.tiers[0].angle_deg, -40.75);
-    session.nudge_angles(&[0], -0.25, ms(5000)).unwrap();
-    assert_eq!(session.design.tiers[0].angle_deg, -41.0);
-
-    // A handle drag reports a value; one on the other side of zero is held on the side.
-    session.set_tier_angle(0, 43.0, ms(10_000)).unwrap();
-    assert!(
-        negative(&session),
-        "a handle value on the crown side is clamped to minus zero"
-    );
-    session.set_tier_angle(0, -43.0, ms(20_000)).unwrap();
-    assert_eq!(session.design.tiers[0].angle_deg, -43.0);
-
-    // A nudge that would cross the girdle stops at minus zero.
-    session.nudge_angles(&[0], 500.0, ms(30_000)).unwrap();
-    assert!(negative(&session), "a nudge past zero stops at minus zero");
-
-    // A tier at minus zero is still a pavilion tier for the next typed value.
-    session.set_tier_angle_from_text(0, "5").unwrap();
-    assert_eq!(session.design.tiers[0].angle_deg, -5.0);
-
-    // Undo walks back through negative angles only.
-    while session.undo().unwrap().is_some() {
-        if session.design.tiers.len() == 2 {
-            assert!(negative(&session), "{}", session.design.tiers[0].angle_deg);
-        }
-    }
-}
-
-#[test]
-fn pinning_a_meet_tier_reports_and_undo_restores_the_replaced_meet() {
-    let mut session = drag_session();
-    let outcome = session
-        .pin_tier_mast(1, 0.7, ms(0))
-        .unwrap()
-        .expect("the constraint changed");
-    assert_eq!(
-        outcome.replaced_meet,
-        Some(MeetConstraint::MeetNamed(vec!["P1".to_string()]))
-    );
-    assert_eq!(
-        session.design.tiers[1].constraint,
-        MeetConstraint::ScaleReference(0.7)
-    );
-    // A later call of the same drag finds the tier already pinned.
-    let again = session.pin_tier_mast(1, 0.75, ms(10)).unwrap().unwrap();
-    assert_eq!(again.replaced_meet, None);
-    assert_eq!(session.pin_tier_mast(1, 0.75, ms(20)).unwrap(), None);
-    assert!(session.undo().unwrap().is_some());
-    assert_eq!(
-        session.design.tiers[1].constraint,
-        MeetConstraint::MeetNamed(vec!["P1".to_string()])
-    );
-    assert_eq!(session.pin_tier_mast(9, 0.7, ms(30)).unwrap(), None);
-}
-
-#[test]
-fn rotating_indices_by_zero_is_nothing_and_a_drag_of_turns_is_one_undo_step() {
-    let mut session = drag_session();
-    assert_eq!(session.rotate_tier_indices(0, 0, ms(0)).unwrap(), None);
-    let before = session.design.tiers[0].indices.clone();
-    session.rotate_tier_indices(0, 1, ms(0)).unwrap().unwrap();
-    session.rotate_tier_indices(0, 2, ms(10)).unwrap().unwrap();
-    assert_eq!(session.design.tiers[0].indices, vec![3.0, 27.0]);
-    assert!(session.undo().unwrap().is_some());
-    assert_eq!(session.design.tiers[0].indices, before);
-    assert_eq!(session.design.tiers.len(), 2);
-    assert!(session.rotate_tier_indices(9, 1, ms(20)).is_err());
-}
-
-#[test]
-fn drags_of_different_handles_or_tiers_do_not_merge() {
-    let mut session = drag_session();
-    session.set_tier_angle(0, -41.0, ms(0)).unwrap();
-    session.pin_tier_mast(0, 0.6, ms(10)).unwrap();
-    session.set_tier_angle(1, -43.0, ms(20)).unwrap();
-    session.undo().unwrap();
-    assert_eq!(session.design.tiers[1].angle_deg, -42.0);
-    assert_eq!(session.design.tiers[0].angle_deg, -41.0);
-    session.undo().unwrap();
-    assert_eq!(
-        session.design.tiers[0].constraint,
-        MeetConstraint::ScaleReference(0.5)
-    );
-}
-
-#[test]
-fn result_staleness_follows_the_generation() {
-    assert!(!result_is_stale(None, 7));
-    assert!(!result_is_stale(Some(7), 7));
-    assert!(result_is_stale(Some(6), 7));
-}
-
+mod axis_drag;
+mod coalescing;
+mod drag;
+mod drag_edits;
 mod fresh_spec;
 mod meet_pick;
+mod orbit;
+mod pin;
+pub mod saved;
+
+mod support;

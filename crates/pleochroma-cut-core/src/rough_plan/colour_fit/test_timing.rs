@@ -1,4 +1,4 @@
-//! What the timing tools of the colour fit share: the timer, the `MEASURE` line, and a rig scene
+//! What the timing tools of the color fit share: the timer, the `MEASURE` line, and a rig scene
 //! whose working grid has any size.
 //!
 //! The scene is the one of the solver's and the zone code's tests (a 10 mm cube, four
@@ -15,9 +15,12 @@ use std::{
 };
 
 use glam::DVec3;
-use pleochroma::optics::{
-    absorption::{AbsorptionBand, AbsorptionTensor},
-    zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
+use pleochroma::{
+    cast::f64_to_f32,
+    optics::{
+        absorption::{AbsorptionBand, AbsorptionTensor},
+        zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
+    },
 };
 
 use super::{
@@ -275,7 +278,7 @@ pub fn bicolour(offset: f64) -> ZonedAbsorption {
     zoned
 }
 
-/// The bicolour plus the slab `offset_min <= z <= offset_max`: three free boundary parameters.
+/// The bicolor plus the slab `offset_min <= z <= offset_max`: three free boundary parameters.
 pub fn banded(offset: f64, offset_min: f64, offset_max: f64) -> ZonedAbsorption {
     let mut zoned = bicolour(offset);
     zoned.zones.push(Zone {
@@ -311,10 +314,6 @@ pub fn smooth_truth(zones: usize) -> Box<dyn Fn(usize, f64) -> f64> {
 
 /// Photos of `records` for the absorption `alpha(zone, lambda)`: gain 1, noise [`PHOTO_SIGMA`]
 /// (also the stated variance), seeded.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the synthetic photos are stored as f32 like real observations; values are in the normal float range"
-)]
 pub fn synthetic_photos(
     records: &ForwardRecords,
     alpha: &dyn Fn(usize, f64) -> f64,
@@ -334,13 +333,13 @@ pub fn synthetic_photos(
                 .zip(&prediction.valid)
                 .map(|(rgb, &valid)| {
                     if valid {
-                        rgb.map(|c| PHOTO_SIGMA.mul_add(noise.gaussian(), f64::from(c)) as f32)
+                        rgb.map(|c| f64_to_f32(PHOTO_SIGMA.mul_add(noise.gauss(), f64::from(c))))
                     } else {
                         [0.0; 3]
                     }
                 })
                 .collect();
-            let variance = vec![[(PHOTO_SIGMA * PHOTO_SIGMA) as f32; 3]; values.len()];
+            let variance = vec![[f64_to_f32(PHOTO_SIGMA * PHOTO_SIGMA); 3]; values.len()];
             ObservedView {
                 view: prediction.view,
                 width: prediction.grid.width,

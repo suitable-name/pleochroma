@@ -39,14 +39,24 @@ pub fn parse_budget(text: &str) -> Result<u32, String> {
     Ok(budget)
 }
 
-/// The evaluations one search may spend under `budget`: no limit for `0`, and [`MIN_BUDGET`] at
-/// the least otherwise (a hand-edited settings file can hold less).
+/// `budget` within the range a search takes: `0` (no limit) stays `0`, and any other value is
+/// at least [`MIN_BUDGET`].
+#[must_use]
+pub const fn clamp_budget(budget: u32) -> u32 {
+    if budget != 0 && budget < MIN_BUDGET {
+        MIN_BUDGET
+    } else {
+        budget
+    }
+}
+
+/// The evaluations one search may spend under `budget`: no limit for `0`, and otherwise the
+/// [`clamp_budget`] of it.
 #[must_use]
 pub fn evals_of(budget: u32) -> usize {
-    if budget == 0 {
-        usize::MAX
-    } else {
-        usize::try_from(budget.max(MIN_BUDGET)).unwrap_or(usize::MAX)
+    match clamp_budget(budget) {
+        0 => usize::MAX,
+        evals => usize::try_from(evals).unwrap_or(usize::MAX),
     }
 }
 
@@ -122,6 +132,7 @@ mod tests {
     use super::*;
     use crate::settings::SettingsFile;
     use pleochroma::optics::chromophore::{MAX_EVALS, MAX_ITEMS_LIMIT};
+    use pleochroma_rules::{Fact, Rel, check_facts, values_after};
 
     #[test]
     fn the_field_takes_a_whole_number_zero_or_at_least_the_minimum() {
@@ -168,6 +179,67 @@ mod tests {
         let set: SettingsFile =
             toml::from_str("[settings]\ncolor_search_budget = 0\n").expect("no limit");
         assert_eq!(set.settings.color_search_budget, 0);
+    }
+
+    #[test]
+    fn a_stored_budget_outside_the_range_loads_as_the_one_that_is_used() {
+        let rows: [(i64, u32); 9] = [
+            (-3, 2_000),
+            (0, 0),
+            (1, 2_000),
+            (5, 2_000),
+            (1_999, 2_000),
+            (2_000, 2_000),
+            (2_001, 2_001),
+            (4_294_967_295, u32::MAX),
+            (5_000_000_000, u32::MAX),
+        ];
+        for (stored, expected) in rows {
+            let file: SettingsFile =
+                toml::from_str(&format!("[settings]\ncolor_search_budget = {stored}\n"))
+                    .expect("a budget");
+            let loaded = file.settings.color_search_budget;
+            assert_eq!(loaded, expected, "stored {stored}");
+            assert_eq!(parse_budget(&loaded.to_string()), Ok(loaded), "stored {stored}");
+            let evals = if loaded == 0 {
+                usize::MAX
+            } else {
+                usize::try_from(loaded).unwrap_or(usize::MAX)
+            };
+            assert_eq!(evals_of(loaded), evals, "stored {stored}");
+        }
+    }
+
+    #[test]
+    fn the_settings_page_names_the_limits_of_the_two_keys() {
+        let page = include_str!("../docs/settings.md");
+        let row = page
+            .lines()
+            .find(|line| line.starts_with("| `color_search_budget`"))
+            .expect("the row of the budget");
+        let last_cell = row
+            .trim_end()
+            .trim_end_matches('|')
+            .rsplit('|')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_matches('`')
+            .to_string();
+        let mut stated = values_after(row, "below `");
+        stated.extend(values_after(row, "counts as `"));
+        stated.push(last_cell);
+        check_facts(&[Fact {
+            row: "the search budget",
+            file: "docs/settings.md",
+            stated,
+            rel: Rel::Equal,
+            code: vec![
+                MIN_BUDGET.to_string(),
+                MIN_BUDGET.to_string(),
+                DEFAULT_BUDGET.to_string(),
+            ],
+        }]);
     }
 
     #[test]

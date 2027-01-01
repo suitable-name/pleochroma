@@ -1,0 +1,33 @@
+import { RoughPlanStoneGroup } from "../models/rough_plan_model.slint";
+
+// State of the Rough Planner screen that no other model holds: which folded blocks of the right
+// column are open, what is open on a saved plan and what a design's menu acts on.
+export global PlannerUi {
+    // The full table of figures of every design of the selected layout is open.
+    in-out property <bool> figures-open: false;
+    // The stones of the selected layout are open.
+    in-out property <bool> stones-open: false;
+    // The design whose orientation rule is being edited, -1 for none.
+    in-out property <int> design-rule-id: -1;
+    // The orientation rule editor of the plan is open.
+    in-out property <bool> rule-open: false;
+
+    // The saved plan the menu acts on, by its number.
+    in-out property <int> menu-id: -1;
+    // The saved plan whose name field is open, -1 for none.
+    in-out property <int> rename-id: -1;
+    // The saved plan whose delete question is open, -1 for none.
+    in-out property <int> delete-id: -1;
+    // Why the typed name was refused, "" for none.
+    in-out property <string> rename-problem;
+    // Counts the refused names: each one gives the field the keyboard again.
+    in-out property <int> rename-refusals: 0;
+    // The open name field or delete question has the keyboard.
+    in-out property <bool> card-held: false;
+
+    // What the design menu acts on, copied when it opens: the design, its layout and its place
+    // in that layout.
+    in-out property <RoughPlanStoneGroup> menu-design;
+    in-out property <int> menu-result: 0;
+    in-out property <int> menu-design-index: 0;
+}

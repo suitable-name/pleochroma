@@ -46,7 +46,8 @@ fn wt_floor_escape(stack: ptr<function, WtStack>, sum: ptr<function, vec3<f32>>,
         * wt_leaf_at(leaf.origin, leaf.dir, observer);
     let child = wt_child(leaf, floor_hit.point, floor_hit.reflected, floor_hit.fresnel, false,
         leaf.depth + 1u);
-    if (child.depth <= wt.modes.z && (*stack).count < 3u) {
+    if (child.depth <= wt_depth_cap() && (*stack).count < 3u
+        && wt_max_weight(child.weight) >= wt.values.y) {
         wt_push(stack, child);
     } else {
         (*sum) = (*sum) + child.weight * wt_leaf_at(child.origin, child.dir, observer);
@@ -55,7 +56,8 @@ fn wt_floor_escape(stack: ptr<function, WtStack>, sum: ptr<function, vec3<f32>>,
 }
 fn wt_emit(stack: ptr<function, WtStack>, sum: ptr<function, vec3<f32>>, leaf: WtBranch,
     observer: vec3<f32>) {
-    if (wt.counts.y == 0u || (*stack).count >= 3u || leaf.depth > wt.modes.z) {
+    if (wt.counts.y == 0u || (*stack).count >= 3u || leaf.depth > wt_depth_cap()
+        || wt_max_weight(leaf.weight) < wt.values.y) {
         if (!wt_floor_escape(stack, sum, leaf, observer)) {
             (*sum) = (*sum) + leaf.weight * wt_leaf_at(leaf.origin, leaf.dir, observer);
         }

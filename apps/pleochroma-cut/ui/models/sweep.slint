@@ -11,7 +11,7 @@
 // the chart is a finished sentence. A figure is a "series" numbered like the sweep's
 // figures (0 brilliance, 1 windowing, 2 extinction, 3 fire, 4 scintillation, 5 yield,
 // 6..8 the tilt averages, 9 Contrast); `SweepStyle` (components/sweep_dialog/sweep_style.slint) gives
-// each its colour.
+// each its color.
 
 // One figure of one row: the text shown, and whether it is the best of its column.
 export struct SweepCellItem {
@@ -55,7 +55,7 @@ export struct SweepLegendItem {
 
 export global SweepModel {
     // Whether the dialog is showing.
-    in-out property <bool> dialog_open: false;
+    in property <bool> dialog_open: false;
 
     // --- The form -----------------------------------------------------------------
     // The tiers a sweep can take, as the combo shows them ("3. Crown Main (34.50°)").
@@ -78,7 +78,8 @@ export global SweepModel {
     in property <bool> running: false;
     // 0..1.
     in property <float> progress: 0.0;
-    // "3 of 21 angles done" while running; how it ended afterwards.
+    // The sweep of the mode on screen: "3 of 21 angles done" while it runs, how it ended
+    // afterwards; empty before that mode ran.
     in property <string> status_text: "";
 
     // --- The results --------------------------------------------------------------
@@ -111,6 +112,10 @@ export global SweepModel {
     // Whether "Use this angle" can be pressed, and what it says.
     in property <bool> selected_usable: false;
     in property <string> use_label: "Use This Angle";
+    // Why the selected row cannot be used; empty when it can.
+    in property <string> use_reason;
+    // Why the shown results cannot be used any more; empty while they can.
+    in property <string> stale_text;
 
     // --- Two Tiers ----------------------------------------------------------------
     // The dialog's mode: 0 One Tier (everything above), 1 Two Tiers (everything below). The
@@ -122,7 +127,7 @@ export global SweepModel {
     in-out property <string> from_b_text: "";
     in-out property <string> to_b_text: "";
     in-out property <string> step_b_text: "";
-    // "21 × 17 = 357 angles · about 12 seconds", or what is wrong with the form.
+    // "21 × 17 = 357 angle pairs · about 12 seconds", or what is wrong with the form.
     in property <string> cells_summary: "";
     // Whether the two-tier form can run.
     in property <bool> form_ok_2d: false;
@@ -132,6 +137,8 @@ export global SweepModel {
     in property <bool> has_results_2d: false;
     // "Crown Main and Pavilion Main: 357 angle pairs, 340 valid".
     in property <string> result_title_2d: "";
+    // Why the shown results cannot be used any more; empty while they can.
+    in property <string> stale_text_2d;
     // The heat map: one image, one block per angle pair, the grid's size and the share of the
     // image one cell takes (1 / columns, 1 / rows). `heat_aspect` is the image's width over
     // its height. The marks below are cell centers as fractions of the image (0..1); negative
@@ -155,7 +162,7 @@ export global SweepModel {
     in property <[string]> heat_figure_options: [];
     in-out property <int> heat_figure_index: 0;
     in-out property <bool> contour: true;
-    // The color scale under the map: a gradient image, the values at its dark and bright ends
+    // The color scale beside the map: a gradient image, the values at its dark and bright ends
     // in the figure's units, and a sentence about the marks.
     in property <image> legend_image;
     in property <string> legend_low: "";
@@ -168,11 +175,19 @@ export global SweepModel {
     // then each figure with its change against the design's own pair (tone 0 about the same,
     // 1 better, 2 worse), then notes.
     in property <string> selected_cell_text: "";
+    // The selected pair alone, whatever the pointer is over: the value of the map as a control.
+    in property <string> selected_pair_text: "";
     in property <[string]> readout_items: [];
     in property <[int]> readout_tones: [];
+    // How many figures the readout of a pair of this sweep can show at most: every figure that
+    // at least one of its pairs has. It is the same for every pair, so the room for them is
+    // fixed.
+    in property <int> readout_figures: 0;
     in property <string> readout_notes: "";
     // Whether "Use These Angles" and "Refine Around This" can be pressed.
     in property <bool> cells_usable: false;
+    // Why the selected pair cannot be used; empty when it can.
+    in property <string> use_reason_2d;
     in property <bool> cell_selected: false;
 
     // --- Callbacks ----------------------------------------------------------------
@@ -190,6 +205,8 @@ export global SweepModel {
     callback cancel();
     // A table row or the chart was clicked.
     callback select_row(int);
+    // A key on the chart or the table: 0 previous, 1 next, 2 first, 3 last.
+    callback step_row(int);
     // A figure's pill was clicked: show or hide its line.
     callback toggle_series(int);
     // The pointer moved over the chart: the fraction across the plot (0..1), or -1 when it left.

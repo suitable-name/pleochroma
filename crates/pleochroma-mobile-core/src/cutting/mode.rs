@@ -252,7 +252,7 @@ pub fn axis_picture(state: &AppState) -> Option<AxisPicture> {
         orientation,
         crate::design_props::axis_is_biaxial(state),
         meta.gear_teeth_abs(),
-        meta.gear_reference_angle,
+        meta.gear_index_offset,
     );
     block.optic_angle_deg = crate::design_props::axis_optic_angle_deg(state);
     Some(AxisPicture::new(&block))
@@ -327,7 +327,7 @@ fn detail_text(step: &CuttingStep) -> String {
         (None, _) => {}
     }
     if let Some(tool) = &step.tool_line {
-        lines.push(tool.clone());
+        lines.push(format!("Tool {tool}"));
     }
     lines.join("\n")
 }

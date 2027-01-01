@@ -2,14 +2,20 @@
 //! module's doc comment for the checks and why each is a warning.
 
 use crate::design::TierId;
+use pleochroma::geometry::stone_metrics::SolidIncompleteReason;
 
 /// One manufacturability problem found in a [`crate::design::Design`]. The mesh-based
 /// variants need an already-solved design.
 ///
 /// Always a warning for the user, never acted on by this crate: `History` is the sole
 /// mutator of `Design`, and this module does not touch one.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ManufacturabilityWarning {
+    /// Geometry reconstruction stopped before the manufacturability checks could finish.
+    GeometryIncomplete {
+        /// Why geometry could not be classified.
+        reason: SolidIncompleteReason,
+    },
     /// A facet plane this tier describes never reaches the solid's surface. Usually a
     /// later tier's cut removed it entirely; a facet outside the rough, or one whose
     /// material an earlier tier removed, is reported the same way. `vanished` counts how many
@@ -54,17 +60,17 @@ pub enum ManufacturabilityWarning {
         width_axis: f64,
     },
     /// One of this tier's authored index-wheel positions does not land on a
-    /// real gear tooth. `achievable` is the nearest real tooth position;
-    /// `azimuth_error_deg` is the resulting azimuthal error if the lapidary
-    /// cuts at `achievable` instead of the requested (unreachable) position.
-    /// Never silently rounded -- this is reported, not corrected.
+    /// real gear tooth. The check leaves the authored index unchanged.
     FractionalIndex {
         tier_index: usize,
         /// See [`Self::VanishingFacet`]'s own `tier_id` doc comment.
         tier_id: TierId,
         tier_name: String,
         requested: f64,
+        /// Nearest real tooth in `0..gear`, or NaN for a non-finite index.
         achievable: f64,
+        /// Signed local error from the unwrapped nearest tooth to the requested
+        /// position, in degrees. NaN for a non-finite index.
         azimuth_error_deg: f64,
     },
     /// This tier's [`pleochroma::geometry::meet_solver::MeetConstraint::MeetNamed`] resolves
@@ -146,6 +152,15 @@ pub enum ManufacturabilityWarning {
 }
 
 impl ManufacturabilityWarning {
+    /// The reason a geometry check could not finish, when this warning reports a refusal.
+    #[must_use]
+    pub const fn incomplete_geometry_reason(&self) -> Option<SolidIncompleteReason> {
+        match self {
+            Self::GeometryIncomplete { reason } => Some(*reason),
+            _ => None,
+        }
+    }
+
     /// The flat tier this warning is about, so a caller such as the editor's tier table can
     /// attribute it to a row. Concave-tool and export warnings report `0`; see
     /// [`Self::concave_tier`].
@@ -157,7 +172,8 @@ impl ManufacturabilityWarning {
             | Self::FractionalIndex { tier_index, .. }
             | Self::OutOfOrderMeet { tier_index, .. }
             | Self::MeetNameNotAscSafe { tier_index, .. } => *tier_index,
-            Self::ConcaveTiersOmittedFromExport { .. }
+            Self::GeometryIncomplete { .. }
+            | Self::ConcaveTiersOmittedFromExport { .. }
             | Self::ToolMissesStone { .. }
             | Self::ToolBreaksThrough { .. }
             | Self::ToolRemovesMeet { .. }
@@ -179,7 +195,8 @@ impl ManufacturabilityWarning {
             | Self::FractionalIndex { tier_id, .. }
             | Self::OutOfOrderMeet { tier_id, .. }
             | Self::MeetNameNotAscSafe { tier_id, .. } => *tier_id,
-            Self::ConcaveTiersOmittedFromExport { .. }
+            Self::GeometryIncomplete { .. }
+            | Self::ConcaveTiersOmittedFromExport { .. }
             | Self::ToolMissesStone { .. }
             | Self::ToolBreaksThrough { .. }
             | Self::ToolRemovesMeet { .. }
@@ -207,6 +224,7 @@ impl ManufacturabilityWarning {
             | Self::FractionalIndex { .. }
             | Self::OutOfOrderMeet { .. }
             | Self::MeetNameNotAscSafe { .. }
+            | Self::GeometryIncomplete { .. }
             | Self::ConcaveTiersOmittedFromExport { .. }
             | Self::ToolsOverlap { .. }
             | Self::ConcaveSliver { .. } => None,
@@ -226,6 +244,7 @@ impl ManufacturabilityWarning {
             Self::FractionalIndex { .. }
             | Self::OutOfOrderMeet { .. }
             | Self::MeetNameNotAscSafe { .. }
+            | Self::GeometryIncomplete { .. }
             | Self::ConcaveTiersOmittedFromExport { .. }
             | Self::ToolMissesStone { .. }
             | Self::ToolBreaksThrough { .. }
@@ -256,6 +275,7 @@ impl ManufacturabilityWarning {
             | Self::FractionalIndex { .. }
             | Self::OutOfOrderMeet { .. }
             | Self::MeetNameNotAscSafe { .. }
+            | Self::GeometryIncomplete { .. }
             | Self::ConcaveTiersOmittedFromExport { .. }
             | Self::ToolMissesStone { .. }
             | Self::ToolRemovesMeet { .. }
@@ -268,11 +288,21 @@ impl ManufacturabilityWarning {
 }
 
 impl std::fmt::Display for ManufacturabilityWarning {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per warning variant; splitting would only scatter the user-facing texts"
-    )]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VanishingFacet { .. }
+            | Self::UndersizedFacet { .. }
+            | Self::FractionalIndex { .. }
+            | Self::OutOfOrderMeet { .. }
+            | Self::MeetNameNotAscSafe { .. } => self.fmt_flat(f),
+            _ => self.fmt_tools(f),
+        }
+    }
+}
+
+impl ManufacturabilityWarning {
+    /// The flat-tier warnings: one sentence per variant, with tier numbers counted from 1.
+    fn fmt_flat(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Tier numbers in these strings are 1-based, as the tier table shows them. The
         // fields and `Self::tier_index` stay 0-based, since they index `Design::tiers`.
         match self {
@@ -322,13 +352,22 @@ impl std::fmt::Display for ManufacturabilityWarning {
                 achievable,
                 azimuth_error_deg,
                 ..
-            } => write!(
-                f,
-                "tier {} ({tier_name}): index {requested} does not land on a gear \
-                 tooth; nearest achievable is {achievable} ({azimuth_error_deg:+.4} deg azimuth \
-                 error)",
-                tier_index + 1
-            ),
+            } => {
+                if !requested.is_finite() || !achievable.is_finite() {
+                    return write!(
+                        f,
+                        "tier {} ({tier_name}): an index position is not a number",
+                        tier_index + 1
+                    );
+                }
+                write!(
+                    f,
+                    "tier {} ({tier_name}): index {requested} does not land on a gear \
+                     tooth; nearest achievable is {achievable} ({azimuth_error_deg:+.4} deg azimuth \
+                     error)",
+                    tier_index + 1
+                )
+            }
             Self::OutOfOrderMeet {
                 tier_index,
                 tier_name,
@@ -338,7 +377,7 @@ impl std::fmt::Display for ManufacturabilityWarning {
             } => write!(
                 f,
                 "tier {} ({tier_name}): meets tier {} \
-                 ({target_tier_name}), which is not cut until later in the schedule",
+                 ({target_tier_name}), which is cut later",
                 tier_index + 1,
                 target_tier_index + 1
             ),
@@ -355,6 +394,13 @@ impl std::fmt::Display for ManufacturabilityWarning {
                 tier_index + 1,
                 unsafe_names.join(", ")
             ),
+            _ => unreachable!("fmt sends only flat-tier warnings to fmt_flat"),
+        }
+    }
+
+    /// The concave-tool and export warnings: one sentence per variant.
+    fn fmt_tools(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
             Self::ToolMissesStone { tier, placement } => write!(
                 f,
                 "concave tier {} placement {}: the tool removes nothing from the stone (it lies \
@@ -407,12 +453,19 @@ impl std::fmt::Display for ManufacturabilityWarning {
                 tier + 1,
                 placement + 1
             ),
+            Self::GeometryIncomplete { reason } => {
+                write!(
+                    f,
+                    "manufacturability geometry checks did not finish ({reason})"
+                )
+            }
             Self::ConcaveTiersOmittedFromExport { count } => write!(
                 f,
                 "{count} concave tier(s) cannot be written to this format and are left out of \
-                 the tier list; the .asc keeps them as footnotes, the .psdd file keeps \
+                 its tiers; the .asc keeps them as footnotes, the .psdd file keeps \
                  them in full"
             ),
+            _ => unreachable!("fmt sends only tool and export warnings to fmt_tools"),
         }
     }
 }

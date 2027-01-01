@@ -1,6 +1,7 @@
 //! Per-facet and tier-wide index editing from the Tier tab, and the tier's cheater offset
 //! and note: every action is one undoable edit through `EditorSession`, on the tier the form
-//! has loaded.
+//! has loaded. A typed offset or note waits in a [`TypedDraft`] until Enter, "Set", leaving
+//! the field or another action applies it.
 
 use super::finish;
 use crate::{
@@ -13,8 +14,140 @@ use crate::{
 };
 use pleochroma_cut_core::{Edit, EditError};
 use pleochroma_editor::EditorSession;
+use pleochroma_web_core::{
+    rows::facet_position,
+    tier_text::{Target, TierText, hold_text, shown_text, target_of},
+    typed_draft::TypedDraft,
+    typed_forms::{cheater_offset, rotation_teeth, tier_note},
+};
 use slint::{ComponentHandle, SharedString};
-use std::collections::BTreeSet;
+use std::{cell::RefCell, collections::BTreeSet};
+
+/// Said when the tier is gone before its typed offset or note was applied.
+const TEXT_DROPPED: &str = "The tier is gone, so the text typed for it was dropped.";
+
+/// The offset and the note typed and not applied yet, and what the two fields show of the
+/// design now.
+#[derive(Default)]
+struct Annotations {
+    cheater: TypedDraft<TierText>,
+    note: TypedDraft<TierText>,
+    shown: Option<(TierText, TierText)>,
+}
+
+/// Which of the two fields.
+#[derive(Clone, Copy)]
+enum Field {
+    Cheater,
+    Note,
+}
+
+impl Annotations {
+    const fn draft(&mut self, field: Field) -> &mut TypedDraft<TierText> {
+        match field {
+            Field::Cheater => &mut self.cheater,
+            Field::Note => &mut self.note,
+        }
+    }
+
+    /// Keeps `text` for the tier the field shows, if it shows one.
+    fn hold(&mut self, field: Field, text: &str) {
+        let Some((cheater, note)) = self.shown.clone() else {
+            return;
+        };
+        let owner = match field {
+            Field::Cheater => cheater,
+            Field::Note => note,
+        };
+        hold_text(self.draft(field), owner, text);
+    }
+}
+
+thread_local! {
+    static TYPED: RefCell<Annotations> = RefCell::default();
+}
+
+/// Shows the typed text, else the design's, in both fields. `None`: no tier is loaded.
+pub(super) fn show_annotations(model: &InspectorModel<'_>, shown: Option<(TierText, TierText)>) {
+    let (cheater, note) = TYPED.with_borrow_mut(|typed| {
+        typed.shown = shown;
+        if let Some((cheater, note)) = typed.shown.clone() {
+            (
+                shown_text(&mut typed.cheater, &cheater),
+                shown_text(&mut typed.note, &note),
+            )
+        } else {
+            typed.cheater.discard();
+            typed.note.discard();
+            (String::new(), String::new())
+        }
+    });
+    // Written only when it differs, so the caret stays.
+    if model.get_cheater_text().as_str() != cheater {
+        model.set_cheater_text(cheater.into());
+    }
+    if model.get_note_text().as_str() != note {
+        model.set_note_text(note.into());
+    }
+}
+
+/// Applies the offset and the note that are typed and not applied. `false`: one was refused.
+pub fn settle_annotations(ctx: &Ctx) -> bool {
+    settle_field(ctx, Field::Cheater) && settle_field(ctx, Field::Note)
+}
+
+fn discard(field: Field) {
+    TYPED.with_borrow_mut(|typed| typed.draft(field).discard());
+}
+
+fn settle_field(ctx: &Ctx, field: Field) -> bool {
+    let held = TYPED.with_borrow_mut(|typed| {
+        typed
+            .draft(field)
+            .held()
+            .map(|(owner, text)| (owner.clone(), text.to_owned()))
+    });
+    let Some((owner, text)) = held else {
+        return true;
+    };
+    let target = {
+        let Ok(app) = ctx.state.try_borrow() else {
+            return true;
+        };
+        let Some(state) = app.design.as_ref() else {
+            return true;
+        };
+        target_of(&owner, app.design_epoch, &state.session.design)
+    };
+    let tier = match target {
+        Target::OtherDesign => {
+            discard(field);
+            return true;
+        }
+        Target::TierGone => {
+            discard(field);
+            show_message(ctx, MessageKind::Info, TEXT_DROPPED);
+            return true;
+        }
+        Target::Tier(tier) => tier,
+    };
+    let action = match field {
+        Field::Cheater => match cheater_offset(&text) {
+            Ok(offset) => Action::Cheater(offset),
+            Err(message) => {
+                show_message(ctx, MessageKind::Error, &message);
+                return false;
+            }
+        },
+        Field::Note => Action::Note(tier_note(&text)),
+    };
+    // No borrow of the drafts here: the edit refreshes the fields.
+    let applied = run(ctx, tier, action);
+    if applied {
+        discard(field);
+    }
+    applied
+}
 
 /// What one facet-level action does to the tier.
 enum Action {
@@ -36,10 +169,6 @@ enum Action {
 
 /// The exact `f64` position of the chip whose `f32` is `position` (the chips carry an
 /// `f32`, which is not the tier's own `f64` for a fractional position like 13.71).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the chip's f32 is this same narrowing of the tier's f64, compared bit for bit"
-)]
 fn exact_position(session: &EditorSession, tier: usize, position: f32) -> f64 {
     session
         .design
@@ -50,7 +179,7 @@ fn exact_position(session: &EditorSession, tier: usize, position: f32) -> f64 {
                 .iter()
                 .chain(&t.detached)
                 .copied()
-                .find(|&p| (p as f32).to_bits() == position.to_bits())
+                .find(|&p| pleochroma::cast::f64_to_f32(p).to_bits() == position.to_bits())
         })
         .unwrap_or_else(|| f64::from(position))
 }
@@ -98,29 +227,44 @@ fn apply(session: &mut EditorSession, tier: usize, action: Action) -> Result<(),
     }
 }
 
-/// Runs `action` on the loaded tier and ends the edit, or says why it failed.
-fn run(ctx: &Ctx, action: Action) -> bool {
-    let Some(ui) = ctx.ui.upgrade() else {
-        return false;
-    };
-    let Ok(tier) = usize::try_from(ui.global::<InspectorModel>().get_loaded_tier_index()) else {
-        return false;
-    };
+/// The tier the form has loaded.
+fn loaded_tier(ctx: &Ctx) -> Option<usize> {
+    let ui = ctx.ui.upgrade()?;
+    usize::try_from(ui.global::<InspectorModel>().get_loaded_tier_index()).ok()
+}
+
+/// [`run`] on the loaded tier.
+fn run_loaded(ctx: &Ctx, action: Action) -> bool {
+    loaded_tier(ctx).is_some_and(|tier| run(ctx, tier, action))
+}
+
+/// Runs `action` on tier `tier` and ends the edit, or says why it failed.
+fn run(ctx: &Ctx, tier: usize, action: Action) -> bool {
     // A cheater offset or a note is a cutting-sheet annotation: no mast moves.
     let dirty = match action {
         Action::Cheater(_) | Action::Note(_) => Dirty::Tiers(BTreeSet::new()),
         _ => Dirty::one(tier),
     };
-    let result = {
+    let (result, step_warning) = {
         let mut app = ctx.state.borrow_mut();
         let Some(design_state) = app.design.as_mut() else {
             return false;
         };
-        apply(&mut design_state.session, tier, action)
+        // An added facet whose symmetry order does not divide the gear lands between the teeth
+        // of the index wheel; the sentence follows the edit.
+        let step_warning = if matches!(action, Action::Add(_)) {
+            design_state.session.orbit_step_warning()
+        } else {
+            None
+        };
+        (apply(&mut design_state.session, tier, action), step_warning)
     };
     match result {
         Ok(()) => {
             finish(ctx, dirty);
+            if let Some(sentence) = step_warning {
+                show_message(ctx, MessageKind::Warning, sentence);
+            }
             true
         }
         Err(e) => {
@@ -128,14 +272,6 @@ fn run(ctx: &Ctx, action: Action) -> bool {
             false
         }
     }
-}
-
-fn not_a_number(ctx: &Ctx, what: &str, text: &str) {
-    show_message(
-        ctx,
-        MessageKind::Error,
-        &format!("{what} '{}' is not a number.", text.trim()),
-    );
 }
 
 fn facet_add(ctx: &Ctx) {
@@ -147,13 +283,13 @@ fn facet_add(ctx: &Ctx) {
     if text.trim().is_empty() {
         return;
     }
-    match text.trim().parse::<f64>() {
-        Ok(position) if position.is_finite() => {
-            if run(ctx, Action::Add(position)) {
+    match facet_position(&text) {
+        Ok(position) => {
+            if run_loaded(ctx, Action::Add(position)) {
                 model.set_new_facet_position(SharedString::new());
             }
         }
-        _ => not_a_number(ctx, "Position", &text),
+        Err(error) => show_message(ctx, MessageKind::Error, &error),
     }
 }
 
@@ -162,42 +298,26 @@ fn rotate(ctx: &Ctx, direction: i32) {
         return;
     };
     let text = ui.global::<InspectorModel>().get_rotate_by_text();
-    match text.trim().parse::<f64>() {
-        Ok(teeth) if teeth.is_finite() => {
-            run(ctx, Action::Rotate(teeth * f64::from(direction)));
+    match rotation_teeth(&text) {
+        Ok(teeth) => {
+            run_loaded(ctx, Action::Rotate(teeth * f64::from(direction)));
         }
-        _ => not_a_number(ctx, "Rotation", &text),
+        Err(message) => show_message(ctx, MessageKind::Error, &message),
     }
 }
 
-fn apply_cheater(ctx: &Ctx) {
+/// Enter or "Set": keeps what the field reads and applies it.
+fn apply_typed(ctx: &Ctx, field: Field) {
     let Some(ui) = ctx.ui.upgrade() else {
         return;
     };
-    let text = ui.global::<InspectorModel>().get_cheater_text();
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        run(ctx, Action::Cheater(None));
-        return;
-    }
-    match trimmed.parse::<f64>() {
-        Ok(deg) if deg.is_finite() => {
-            run(ctx, Action::Cheater(Some(deg)));
-        }
-        _ => not_a_number(ctx, "Cheater offset", &text),
-    }
-}
-
-fn apply_note(ctx: &Ctx) {
-    let Some(ui) = ctx.ui.upgrade() else {
-        return;
+    let model = ui.global::<InspectorModel>();
+    let text = match field {
+        Field::Cheater => model.get_cheater_text(),
+        Field::Note => model.get_note_text(),
     };
-    let text = ui.global::<InspectorModel>().get_note_text();
-    let trimmed = text.trim();
-    run(
-        ctx,
-        Action::Note((!trimmed.is_empty()).then(|| trimmed.to_string())),
-    );
+    TYPED.with_borrow_mut(|typed| typed.hold(field, &text));
+    let _ = settle_annotations(ctx);
 }
 
 /// Registers the facet-level callbacks.
@@ -205,22 +325,46 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<InspectorModel>();
     let c = ctx.clone();
     model.on_facet_toggle_detach(move |position| {
-        run(&c, Action::ToggleDetach(position));
+        if crate::editor::settle_typed(&c) {
+            run_loaded(&c, Action::ToggleDetach(position));
+        }
     });
     let c = ctx.clone();
     model.on_facet_remove(move |position| {
-        run(&c, Action::Remove(position));
+        if crate::editor::settle_typed(&c) {
+            run_loaded(&c, Action::Remove(position));
+        }
     });
     let c = ctx.clone();
-    model.on_facet_add(move || facet_add(&c));
+    model.on_facet_add(move || {
+        if crate::editor::settle_typed(&c) {
+            facet_add(&c);
+        }
+    });
     let c = ctx.clone();
-    model.on_rotate(move |direction| rotate(&c, direction));
+    model.on_rotate(move |direction| {
+        if crate::editor::settle_typed(&c) {
+            rotate(&c, direction);
+        }
+    });
     let c = ctx.clone();
     model.on_mirror(move || {
-        run(&c, Action::Mirror);
+        if crate::editor::settle_typed(&c) {
+            run_loaded(&c, Action::Mirror);
+        }
     });
     let c = ctx.clone();
-    model.on_apply_cheater(move || apply_cheater(&c));
+    model.on_apply_cheater(move || apply_typed(&c, Field::Cheater));
     let c = ctx.clone();
-    model.on_apply_note(move || apply_note(&c));
+    model.on_apply_note(move || apply_typed(&c, Field::Note));
+    model.on_cheater_typed(|text| {
+        TYPED.with_borrow_mut(|typed| typed.hold(Field::Cheater, &text));
+    });
+    model.on_note_typed(|text| {
+        TYPED.with_borrow_mut(|typed| typed.hold(Field::Note, &text));
+    });
+    let c = ctx.clone();
+    model.on_annotation_left(move || {
+        let _ = settle_annotations(&c);
+    });
 }

@@ -6,19 +6,136 @@ import { StaleBadge } from "../components/stale_badge.slint";
 import { OptimizeModel } from "optimize_model.slint";
 import { DeepSolveModel } from "deep_solve_model.slint";
 import { Divider, FieldLabel, InfoLine, SectionTitle } from "inspector_widgets.slint";
+import { AdvancedNote } from "../components/advanced_note.slint";
+import { Segment, SegmentBar } from "../components/segment_bar.slint";
+import { TuneModel } from "tune_model.slint";
+import { PathsModel } from "paths_model.slint";
+import { PathsView } from "paths_view.slint";
+import { TuneTab } from "tune_tab.slint";
+import { CompareModel } from "../models/compare_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
-// The Optimize tab: weights, budget and seed, Run / Cancel with live progress from the solve
-// Worker, the before/after table, the tiers it would change, and Apply. Below it, the Deep Solve
-// section: check the stone against its printed proportions in the same Worker, with the
-// per-tier table and a Pin button per row.
+// The Optimize tab's Search view: weights, budget and seed, the Polish, Only Selected Tiers,
+// Vary Anchored Tiers and Keep the Design's Look ticks, Run / Cancel with live progress from
+// the solve Worker, the before/after table, the tiers it would change, Apply and Compare....
+// Compare... opens the Optimize comparison pane over the main view area
+// (`optimizer_compare_pane.slint`, state in `src/editor/compare`); its Keep After runs the
+// tab's own Apply handler. Below the Search view is the
+// Deep Solve section: check the stone against its printed proportions in the same Worker, with
+// the per-tier table and a Pin button per row.
+//
+// In Advanced (`GuideModel.shows-advanced()`) a segment at the top picks the tab's view:
+// Search is the tab as it always was, Tune is its own view (`tune_tab.slint`, state in
+// `tune_model.slint`) and Paths is Design Paths' view (`paths_view.slint`, state in
+// `paths_model.slint`). While Paths is showing neither of the other two views is
+// (`PathsModel.active` wins), and the Paths segment draws the guide outline for `paths_mode`.
+// Simple shows Search alone and reaches Paths by the "Explore Paths..." button under the
+// Optimize button.
+//
+// Simple and Advanced: Simple keeps the weights, Yield Weight, Keep the Design's Look,
+// Optimize / Cancel, the change list and Apply. It hides Evaluation Budget / Seed, Polish,
+// Only Selected Tiers, Vary Anchored Tiers and the whole Deep Solve section; they keep their
+// values and the run uses them, and the note at the top says when one of them is off its
+// default (`advanced-in-use`).
+
+// The standard button with a tooltip: the text it shows and the hint that explains it.
+component TipButton inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    min-width: tip-button.min-width;
+    min-height: tip-button.min-height;
+    preferred-width: tip-button.preferred-width;
+    preferred-height: tip-button.preferred-height;
+
+    tip-button := Button {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        enabled: root.enabled;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
 export component OptimizeTab inherits VerticalLayout {
     property <bool> busy: OptimizeModel.running;
     property <color> status-color: OptimizeModel.running ? Theme.accent-amber : (OptimizeModel.status-is-problem ? Theme.danger : Theme.accent-emerald);
     property <color> deep-status-color: DeepSolveModel.running ? Theme.accent-amber : (DeepSolveModel.status-is-problem ? Theme.danger : Theme.accent-emerald);
+    property <bool> advanced: GuideModel.shows-advanced();
+
+    // Whether a control the Simple interface hides holds a value that is not its default.
+    pure function advanced-in-use() -> bool {
+        return OptimizeModel.budget-text != "200"
+            || OptimizeModel.seed-text != "0"
+            || !OptimizeModel.polish-enabled
+            || OptimizeModel.only-selected
+            || OptimizeModel.vary-anchored != OptimizeModel.vary-default;
+    }
 
     spacing: 8px;
 
+    // --- Search | Tune | Paths (Advanced) ---
+    if root.advanced: HorizontalLayout {
+        SegmentBar {
+            width: mode_row.preferred-width + 4px;
+            mode_row := HorizontalLayout {
+                x: 2px;
+                padding: 2px;
+                spacing: 2px;
+                Segment {
+                    text: "Search";
+                    hint: "Let Optimize search for better angles and rank the candidates.";
+                    on: !TuneModel.chosen && !PathsModel.active;
+                    enabled: GuideModel.allows-advanced();
+                    picked => { OptimizeModel.view-picked(0); }
+                }
+                Segment {
+                    text: "Tune";
+                    hint: "Take the tiers one at a time and set their\nangles by hand, with a small sweep of each.";
+                    on: TuneModel.chosen;
+                    enabled: GuideModel.allows-advanced();
+                    picked => { OptimizeModel.view-picked(1); }
+                }
+                Segment {
+                    text: "Paths";
+                    hint: "Look for ways forward that Optimize cannot take: add, remove or\nmerge tiers, and see each way as a card.";
+                    on: PathsModel.active;
+                    enabled: GuideModel.allows-advanced();
+                    picked => { OptimizeModel.view-picked(2); }
+                    // The guide's Explore Paths lesson outlines this segment.
+                    if GuideModel.highlight-target == "paths_mode": Rectangle {
+                        border-width: 2px;
+                        border-color: Theme.accent-cyan;
+                        border-radius: 7px;
+                    }
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if PathsModel.active: PathsView { }
+    if TuneModel.chosen: TuneTab { }
+    if !TuneModel.chosen && !PathsModel.active: search := VerticalLayout {
+    // The end of a search takes the Cancel button away: the keyboard goes from it back to
+    // Optimize. With any other removed control the window takes the keys back.
+    property <bool> cancel-held;
+    property <bool> search-running: root.busy;
+    changed search-running => {
+        if !self.search-running && self.cancel-held && optimize-button.enabled {
+            self.cancel-held = false;
+            optimize-button.focus();
+        } else if !optimize-button.has-focus && !AppModel.text-focus {
+            AppModel.restore-focus-pulse += 1;
+        }
+    }
+
     SectionTitle { text: "Optimize"; }
+    if !GuideModel.shows-advanced() && root.advanced-in-use(): AdvancedNote {}
     InfoLine { text: OptimizeModel.hint; }
 
     FieldLabel { text: "Weights: Windowing / Extinction / Tilt Brilliance"; wrap: word-wrap; }
@@ -26,9 +143,9 @@ export component OptimizeTab inherits VerticalLayout {
     // which would make three fields wider than the dock.
     HorizontalLayout {
         spacing: 4px;
-        LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.weight-windowing; placeholder-text: "windowing"; changed has-focus => { AppModel.text-focus = self.has-focus; } }
-        LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.weight-extinction; placeholder-text: "extinction"; changed has-focus => { AppModel.text-focus = self.has-focus; } }
-        LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.weight-tilt-brilliance; placeholder-text: "tilt"; changed has-focus => { AppModel.text-focus = self.has-focus; } }
+        LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.weight-windowing; accessible-label: "Windowing Weight"; placeholder-text: "windowing"; property <int> claim-probe: AppModel.focus-probe; changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } } changed has-focus => { AppModel.report-text-focus(self.has-focus); } }
+        LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.weight-extinction; accessible-label: "Extinction Weight"; placeholder-text: "extinction"; property <int> claim-probe: AppModel.focus-probe; changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } } changed has-focus => { AppModel.report-text-focus(self.has-focus); } }
+        LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.weight-tilt-brilliance; accessible-label: "Tilt Brilliance Weight"; placeholder-text: "tilt"; property <int> claim-probe: AppModel.focus-probe; changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } } changed has-focus => { AppModel.report-text-focus(self.has-focus); } }
     }
     FieldLabel { text: "Relative weights, any non-negative number; higher matters more."; wrap: word-wrap; }
     FieldLabel { text: "Yield Weight: " + Math.round(OptimizeModel.weight-yield * 100) + "%"; }
@@ -37,24 +154,29 @@ export component OptimizeTab inherits VerticalLayout {
         minimum: 0.0;
         maximum: 1.0;
         value <=> OptimizeModel.weight-yield;
+        accessible-label: "Yield Weight";
     }
-    FieldLabel { text: "Evaluation Budget / Seed"; }
-    HorizontalLayout {
-        spacing: 4px;
-        LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.budget-text; placeholder-text: "budget"; changed has-focus => { AppModel.text-focus = self.has-focus; } }
-        LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.seed-text; placeholder-text: "seed"; changed has-focus => { AppModel.text-focus = self.has-focus; } }
-    }
-    HorizontalLayout {
-        spacing: 10px;
-        CheckBox { enabled: !root.busy; text: "Polish"; checked <=> OptimizeModel.polish-enabled; }
-        CheckBox { enabled: !root.busy; text: "Only Selected Tiers"; checked <=> OptimizeModel.only-selected; }
+    if GuideModel.shows-advanced(): VerticalLayout {
+        spacing: 8px;
+        FieldLabel { text: "Evaluation Budget / Seed"; }
+        HorizontalLayout {
+            spacing: 4px;
+            LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.budget-text; placeholder-text: "budget"; accessible-label: "Evaluation Budget"; property <int> claim-probe: AppModel.focus-probe; changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } } changed has-focus => { AppModel.report-text-focus(self.has-focus); } }
+            LineEdit { min-width: 0px; enabled: !root.busy; text <=> OptimizeModel.seed-text; placeholder-text: "seed"; accessible-label: "Seed"; property <int> claim-probe: AppModel.focus-probe; changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } } changed has-focus => { AppModel.report-text-focus(self.has-focus); } }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            CheckBox { enabled: !root.busy; text: "Polish"; checked <=> OptimizeModel.polish-enabled; }
+            CheckBox { enabled: !root.busy; text: "Only Selected Tiers"; checked <=> OptimizeModel.only-selected; }
+        }
+        CheckBox { enabled: !root.busy; text: "Vary Anchored Tiers (Keeps Each Facet's Girdle Edge)"; checked <=> OptimizeModel.vary-anchored; toggled => { OptimizeModel.vary-toggled(); } }
     }
     CheckBox { enabled: !root.busy; text: "Keep the Design's Look"; checked <=> OptimizeModel.keep-look; }
     FieldLabel { text: "Fine-tunes the angles only. Every facet keeps its place and its size within a fifth, the rows keep their order, and the table, crown and pavilion stay close to the design. Turn this off to let Optimize reshape the design."; wrap: word-wrap; }
 
     HorizontalLayout {
         spacing: 6px;
-        Button {
+        optimize-button := Button {
             text: "Optimize";
             primary: true;
             // One solve Worker serves both searches: Deep Solve running holds Optimize back.
@@ -66,8 +188,21 @@ export component OptimizeTab inherits VerticalLayout {
             // down (a few seconds), the button becomes "Stop now", which gives that result up.
             text: OptimizeModel.cancelling ? "Stop now" : "Cancel";
             clicked => { OptimizeModel.cancel(); }
+            changed has-focus => { search.cancel-held = self.has-focus; }
         }
         Rectangle { horizontal-stretch: 1; }
+    }
+
+    // --- Explore Paths... (Simple; Advanced has the segment above) ---
+    // Opens the Paths view, which then starts with its own "‹ Back to Optimize".
+    if !root.advanced: HorizontalLayout {
+        alignment: start;
+        TipButton {
+            text: "Explore Paths...";
+            hint: "Tries structural changes the Optimize search cannot make, and keeps the ones that can be cut.";
+            enabled: GuideModel.allows-advanced();
+            clicked => { PathsModel.active = true; }
+        }
     }
 
     // A result computed for an older design stays on screen, badged; Recompute runs Optimize
@@ -139,21 +274,60 @@ export component OptimizeTab inherits VerticalLayout {
                 for change in OptimizeModel.change-rows: HorizontalLayout {
                     spacing: 4px;
                     Text { width: 28px; text: change.tier-number; font-size: 10px; color: Theme.text-secondary; }
-                    Text { horizontal-stretch: 1; text: change.name == "" ? "(unnamed)" : change.name; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text { text: change.name == "" ? "(unnamed)" : change.name; font-size: 10px; color: Theme.text-secondary; overflow: elide; }
+                        if change.follows != "": Text { text: change.follows; font-size: 9px; color: Theme.text-muted; overflow: elide; accessible-role: AccessibleRole.text; }
+                    }
                     Text { width: 52px; text: change.from-angle; font-size: 10px; color: Theme.text-muted; }
                     Text { width: 52px; text: change.to-angle; font-size: 10px; font-weight: 600; color: Theme.text-primary; }
                 }
             }
-            if OptimizeModel.can-apply: Button {
-                text: "Apply Optimize Result";
-                enabled: GuideModel.allows-advanced();
-                primary: true;
-                clicked => { OptimizeModel.apply(); }
+            // Why there is no list of changed tiers.
+            if OptimizeModel.change-note != "": Text {
+                text: OptimizeModel.change-note;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            if OptimizeModel.can-apply: HorizontalLayout {
+                spacing: 6px;
+                Button {
+                    text: "Apply Optimize Result";
+                    enabled: GuideModel.allows-advanced();
+                    primary: true;
+                    clicked => { OptimizeModel.apply(); }
+                }
+                // The visual before/after comparison (`editor::compare`) on the held
+                // candidate: side by side, a split slider or an overlay, with the optical
+                // figures. Its Apply This Candidate runs the Apply handler above.
+                TipButton {
+                    enabled: GuideModel.allows-advanced() && OptimizeModel.can-apply;
+                    text: "Compare...";
+                    hint: "Compare this candidate in the editor: side by side, with a split\nslider, or as an overlay, with optical figures and tilt averages.";
+                    clicked => { CompareModel.open-optimize(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
         }
     }
 
     // -- Deep Solve ------------------------------------------------------------------------
+    if GuideModel.shows-advanced(): deep := VerticalLayout {
+    spacing: 8px;
+    // The end of a Deep Solve takes the Cancel button away: the keyboard goes from it back to
+    // Deep Solve. With any other removed control the window takes the keys back.
+    property <bool> cancel-held;
+    property <bool> solving: DeepSolveModel.running;
+    changed solving => {
+        if !self.solving && self.cancel-held && deep-solve-button.enabled {
+            self.cancel-held = false;
+            deep-solve-button.focus();
+        } else if !deep-solve-button.has-focus && !AppModel.text-focus {
+            AppModel.restore-focus-pulse += 1;
+        }
+    }
     Divider {}
     SectionTitle { text: "Deep Solve"; }
     InfoLine { text: DeepSolveModel.hint; }
@@ -182,6 +356,7 @@ export component OptimizeTab inherits VerticalLayout {
             // while it winds down the button becomes "Stop now", which gives the Worker up.
             text: DeepSolveModel.cancelling ? "Stop now" : "Cancel";
             clicked => { DeepSolveModel.cancel(); }
+            changed has-focus => { deep.cancel-held = self.has-focus; }
         }
         Rectangle { horizontal-stretch: 1; }
     }
@@ -235,13 +410,19 @@ export component OptimizeTab inherits VerticalLayout {
                         // A pin needs the result to still describe the design; the lock follows
                         // the guided walkthrough's advanced group, like Apply.
                         property <bool> usable: !DeepSolveModel.result-stale && !DeepSolveModel.running && GuideModel.allows-advanced();
-                        background: pin-touch.has-hover && self.usable ? Theme.bg-card-hover : Theme.bg-elevated;
+                        background: pin-press.has_hover ? Theme.bg-card-hover : Theme.bg-elevated;
+                        border-width: pin-press.held ? 2px : 0px;
+                        border-color: Theme.accent-cyan-hover;
+                        accessible-description: pin-press.said;
                         border-radius: Theme.radius-sm;
                         opacity: self.usable ? 1.0 : 0.4;
-                        pin-touch := TouchArea {
-                            enabled: parent.usable;
-                            mouse-cursor: parent.usable ? pointer : default;
-                            clicked => { DeepSolveModel.pin(row.tier-index); }
+                        accessible-role: button;
+                        accessible-label: "Pin";
+                        accessible-enabled: self.usable;
+                        accessible-action-default => {
+                            if self.usable {
+                                DeepSolveModel.pin(row.tier-index);
+                            }
                         }
                         Text {
                             text: "Pin";
@@ -251,9 +432,17 @@ export component OptimizeTab inherits VerticalLayout {
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
+                        pin-press := KitPress {
+                            enabled: parent.usable;
+                            hint: "Pin this tier at the found angle.";
+                            reason: "A pin needs a current result and a finished search.";
+                            pressed => { DeepSolveModel.pin(row.tier-index); }
+                        }
                     }
                 }
             }
         }
+    }
+    }
     }
 }

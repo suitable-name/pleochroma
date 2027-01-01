@@ -12,8 +12,8 @@ export global ProblemState {
     // The material is refused: the picture would trace the wrong stone (Path-Traced; the
     // Ray-Traced picture has its own card for it).
     out property <bool> refused: SolidPreviewModel.path_selected && ViewportModel.trace_refusal != "";
-    // The graphics card renderer is not running normally (Path-Traced only).
-    out property <bool> gpu: SolidPreviewModel.path_selected && ViewportModel.gpu_status_text != "";
+    // The graphics card renderer is not running normally, for either traced picture.
+    out property <bool> gpu: SolidPreviewModel.traced && ViewportModel.gpu_status_text != "";
     // The picture is from before the last edit (Path-Traced alone, the editor's design only).
     out property <bool> stale: SolidPreviewModel.view_mode == 1 && ViewportModel.view_owner == 1 && ViewportModel.trace_stale;
     out property <bool> present: self.refused || self.gpu || self.stale;

@@ -3,64 +3,42 @@
 //!
 //! # The measuring rule
 //!
-//! `gui::editor::resolve_catalogue_planes` gives a design's planes and where they came
-//! from:
-//!
-//! - A design file's planes are the preform's own planes FIRST, then the facet planes.
-//!   The default preform is a generous cylinder, so a schedule that does not close on
-//!   its own would measure as a fat, inflated blob. So only `planes[preform_plane_count..]`
-//!   (the facet planes alone) are measured. If they close, the design is stored as
-//!   `DesignFile` along with its convex hull vertices; if not, it relies on its preform
-//!   to close and is stored as `Unbounded` with no extents or hull.
-//! - A design with concave tiers (curved-tool cuts) is measured from its CARVED mesh
-//!   (`build_solid_mesh_geom(..)`): `volume` is the carved volume, and the carved mesh's
-//!   vertices are reduced to their convex hull (`shape::hull::design_outline`), which gives
-//!   the stored hull corners and the caliper extents. The tools only remove material, so
-//!   the carved outline is never larger than the flat one: a tool that removes an outline
-//!   vertex lets the planner place the stone tighter, while a groove inside the outline
-//!   changes nothing. Only the hull corners are stored, never the raw mesh vertices, so the
-//!   fit stage is as fast as for a planar design. The tools are resolved against the facet
-//!   stone (`Design::facet_geometry_from_solved`), so the preform never moves them. Tools
-//!   that remove the whole stone leave nothing to measure, like a design that does not
-//!   close. A design without tools is measured from the flat facet planes alone, bit for
-//!   bit as `measure_solid_with_vertices` gives them.
-//! - A design whose concave tiers cannot be resolved is not measured at all (see
-//!   [`Loaded::ConcaveUnresolved`]): planning it as a flat stone would overstate its yield
-//!   and carat.
-//! - The angle-table fallback's planes are synthetic, so they are measured as they are
-//!   and stored as `AngleTable` with no hull; the planner excludes them. (The angle table
-//!   has no concave rows.)
+//! The rule itself lives in `pleochroma_cut_core::rough_plan::measure`: a design file's facet
+//! planes (its preform planes left out) are measured into the cached extents and convex hull,
+//! concave tiers from the carved mesh, and the angle-table fallback as it is (synthetic, with
+//! no hull). This module supplies the per-record inputs from the catalogue
+//! (`gui::editor::resolve_catalogue_planes`), decides what a design whose concave tiers do not
+//! resolve means for the scan (see [`Loaded::ConcaveUnresolved`]), and keeps the database,
+//! lane and epoch bookkeeping around it.
 //!
 //! A design that cannot be loaded or panics while measuring is left unsaved, so the
 //! next run tries it again.
 //!
 //! A measurement is stored only while the design's geometry is the one it was measured
-//! from: the invalidation epoch of the database is read in the same lock hold as the
-//! record, and the save is refused when the epoch moved (an import or a native save
-//! replaced the geometry meanwhile). A measurement whose save FAILED is not lost: it is
-//! handed back in [`ScanOutcome::measured`] for this run to plan with.
+//! from: the invalidation epoch of the database and the design's revision stamp are read
+//! in the same lock hold as the record, and the save re-reads both inside its write
+//! transaction (so a design replaced or deleted through another window or process is seen
+//! too) and stores nothing when either moved. A measurement whose save FAILED is not lost:
+//! it is handed back in [`ScanOutcome::measured`] for this run to plan with.
 
-use super::{Reporter, WORKER_STACK_BYTES, group_thousands, panic_message, stages};
-use crate::gui::{batch::batch_queue::local_lane_count, editor::CataloguePlanesSource};
-use glam::DVec3;
-use pleochroma::geometry::{
-    GpuFacetPlane,
-    stone_metrics::{
-        SolidMetrics, SolidStatus, build_solid_mesh_geom, measure_solid_with_vertices, mesh_volume,
-    },
-    tool::ToolPrimitive,
+use super::{Reporter, WORKER_STACK_BYTES, stages};
+use crate::gui::{
+    background::panic_text, batch::batch_queue::local_lane_count, editor::CataloguePlanesSource,
+    thread_start::start_scoped_sized,
 };
-use pleochroma_cut_core::rough_plan::shape::hull::design_outline;
+use pleochroma::geometry::stone_metrics::SolidIncompleteReason;
+use pleochroma_cut_core::rough_plan::measure::DesignMeasure;
+use pleochroma_editor::rough_planner::{progress::SCAN_BAND, texts::group_thousands};
 use pleochroma_vault::{
-    db::sqlite::Database,
+    db::sqlite::{Database, SolidExtentsRevision},
     model::{
         entry::FullDiagramRecord,
-        solid_extents::{SolidExtents, SolidExtentsSource, StoredSolidExtents},
+        solid_extents::{SolidExtentsSource, StoredSolidExtents},
         solid_hull::SolidHull,
     },
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Mutex, PoisonError,
@@ -70,35 +48,8 @@ use std::{
 };
 use tracing::{debug, warn};
 
-/// The share of the progress bar the scan occupies when it has anything to do; the
-/// planning stages use the rest.
-pub(super) const SCAN_BAND: f32 = 0.35;
-
-/// A design's measured extents, its source classification, and optional convex hull.
-type Measured = (Option<SolidExtents>, SolidExtentsSource, Option<SolidHull>);
-
-/// `metrics` as the stored extents, or `None` if any figure is unusable.
-fn extents_of(metrics: &SolidMetrics) -> Option<SolidExtents> {
-    let extents = SolidExtents {
-        width_caliper: metrics.width_caliper,
-        length_caliper: metrics.length_caliper,
-        width_axis: metrics.width_axis,
-        length_axis: metrics.length_axis,
-        height: metrics.total_height,
-        volume: metrics.volume,
-    };
-    [
-        extents.width_caliper,
-        extents.length_caliper,
-        extents.width_axis,
-        extents.length_axis,
-        extents.height,
-        extents.volume,
-    ]
-    .iter()
-    .all(|v| v.is_finite() && *v > 0.0)
-    .then_some(extents)
-}
+/// A design's measured extents row and optional convex hull.
+type Measured = DesignMeasure;
 
 /// What measuring one record came to.
 pub(super) enum Measurement {
@@ -107,120 +58,51 @@ pub(super) enum Measurement {
     /// The design's concave tiers could not be resolved, so its stone is unknown. Not
     /// measured and not saved (a later run tries again); carries the reason.
     ConcaveUnresolved(String),
+    RecoveryUnresolved(String),
+    /// Reconstruction stopped before producing usable geometry.
+    Incomplete(SolidIncompleteReason),
+}
+
+/// The outcome for planes that are not the designed stone (`Approximate`), or `None` for measured
+/// and schedule geometry, which are measured. The concave reason keeps its own variant.
+fn unresolved_measurement(resolved: &crate::gui::editor::CataloguePlanes) -> Option<Measurement> {
+    use crate::gui::editor::GeometryFidelity;
+    match resolved.fidelity() {
+        GeometryFidelity::Approximate(reason) if resolved.concave_error.is_some() => {
+            Some(Measurement::ConcaveUnresolved(reason.to_owned()))
+        }
+        GeometryFidelity::Approximate(reason) => {
+            Some(Measurement::RecoveryUnresolved(reason.to_owned()))
+        }
+        GeometryFidelity::Measured | GeometryFidelity::Schedule => None,
+    }
 }
 
 /// Measures one record under the rule in this module's doc comment.
 pub(super) fn measure_record(full: &FullDiagramRecord) -> Measurement {
     let resolved = crate::gui::editor::resolve_catalogue_planes(full);
-    if let Some(reason) = resolved.concave_error {
-        return Measurement::ConcaveUnresolved(reason);
+    if let Some(unresolved) = unresolved_measurement(&resolved) {
+        return unresolved;
     }
-    Measurement::Done(measure_planes(
-        resolved.source,
+    let source = match resolved.source {
+        CataloguePlanesSource::DesignFile => SolidExtentsSource::DesignFile,
+        CataloguePlanesSource::AngleTable => SolidExtentsSource::AngleTable,
+    };
+    match pleochroma_cut_core::rough_plan::measure::measure_planes(
+        source,
         resolved.preform_plane_count,
         &resolved.planes,
         &resolved.tools,
-    ))
-}
-
-/// The volume of the stone bounded by `facets` after `tools` have cut it and the corners of
-/// its carved mesh, or `None` when the carved stone is not a closed solid (the tools removed
-/// all of it). Without tools this is not consulted, so a planar design keeps the figures
-/// `measure_solid_with_vertices` gave it, bit for bit.
-fn carved_stone(facets: &[(DVec3, f64)], tools: &[ToolPrimitive]) -> Option<(f64, Vec<DVec3>)> {
-    match build_solid_mesh_geom(facets, tools) {
-        SolidStatus::Closed(mesh) => {
-            let corners = mesh
-                .rings
-                .iter()
-                .flat_map(|(_, ring)| ring.iter().copied())
-                .collect();
-            Some((mesh_volume(&mesh), corners))
-        }
-        _ => None,
+    ) {
+        Ok(measured) => Measurement::Done(measured),
+        Err(reason) => Measurement::Incomplete(reason),
     }
 }
 
-/// `metrics` and `verts` of the flat facet stone, replaced by the carved stone's: the
-/// volume of the carved solid, and the width, length and height of the convex hull of its
-/// vertices (a tool that removes a vertex setting the outline makes the stone smaller, so
-/// the planner may place it tighter). `verts` becomes that hull's corners, the only points
-/// the fit stage sees. `None` when the tools remove the whole stone. Unchanged without
-/// tools. If the carved vertices have no hull the flat outline is kept: it is the larger
-/// one, so a planned stone still fits.
-fn carve(
-    metrics: SolidMetrics,
-    verts: Vec<DVec3>,
-    facets: &[(DVec3, f64)],
-    tools: &[ToolPrimitive],
-) -> Option<(SolidMetrics, Vec<DVec3>)> {
-    if tools.is_empty() {
-        return Some((metrics, verts));
-    }
-    let (volume, mesh_corners) = carved_stone(facets, tools)?;
-    let Some(outline) = design_outline(&mesh_corners) else {
-        return Some((SolidMetrics { volume, ..metrics }, verts));
-    };
-    let extents = outline.extents;
-    let carved = SolidMetrics {
-        volume,
-        width_caliper: extents.width_caliper,
-        length_caliper: extents.length_caliper,
-        width_axis: extents.width_axis,
-        length_axis: extents.length_axis,
-        total_height: extents.height,
-        vertex_count: outline.corners.len(),
-        ..metrics
-    };
-    Some((carved, outline.corners))
-}
-
-/// Measures `planes` (in the tracer's `n . x + d <= 0` convention) that came from `source`;
-/// the first `preform_plane_count` of a design file's planes are its preform and are left
-/// out. `tools` are the design's concave tools on the facet stone (empty for a planar one
-/// or the angle table); they reduce the volume only.
-fn measure_planes(
-    source: CataloguePlanesSource,
-    preform_plane_count: usize,
-    planes: &[GpuFacetPlane],
-    tools: &[ToolPrimitive],
-) -> Measured {
-    let halfspaces: Vec<_> = planes
-        .iter()
-        .copied()
-        .map(GpuFacetPlane::to_halfspace_f64)
-        .collect();
-
-    match source {
-        CataloguePlanesSource::AngleTable => {
-            let measured = measure_solid_with_vertices(&halfspaces);
-            let extents = measured.as_ref().and_then(|(m, _)| extents_of(m));
-            (extents, SolidExtentsSource::AngleTable, None)
-        }
-        CataloguePlanesSource::DesignFile => {
-            let start = preform_plane_count.min(halfspaces.len());
-            let facets = &halfspaces[start..];
-            // `None` when the facets do not close or the tools remove everything.
-            let measured = measure_solid_with_vertices(facets)
-                .and_then(|(metrics, verts)| carve(metrics, verts, facets, tools));
-            match measured {
-                Some((metrics, verts)) => {
-                    let extents = extents_of(&metrics);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "f32 is the hull storage precision; mesh vertices are in the normal float range"
-                    )]
-                    let vertices = verts
-                        .into_iter()
-                        .map(|v| [v.x as f32, v.y as f32, v.z as f32])
-                        .collect();
-                    let hull = SolidHull { vertices };
-                    (extents, SolidExtentsSource::DesignFile, Some(hull))
-                }
-                None => (None, SolidExtentsSource::Unbounded, None),
-            }
-        }
-    }
+#[derive(Clone, Copy)]
+pub(super) struct MeasurementRevision {
+    vault_epoch: u64,
+    entry_revision: Option<i64>,
 }
 
 /// What loading and measuring one design came to.
@@ -231,11 +113,16 @@ pub(super) enum Loaded {
         /// The figures.
         measured: Measured,
         /// The invalidation epoch the record was read under.
-        epoch: u64,
+        epoch: MeasurementRevision,
     },
     /// The design's concave tiers could not be resolved (see
     /// [`Measurement::ConcaveUnresolved`]); nothing is saved.
     ConcaveUnresolved,
+    /// The design file does not give the designed stone (see
+    /// [`Measurement::RecoveryUnresolved`]); nothing is saved.
+    Unresolved,
+    /// Reconstruction stopped before producing usable geometry.
+    Incomplete(SolidIncompleteReason),
     /// The design no longer exists.
     Gone,
     /// The record could not be read.
@@ -245,24 +132,20 @@ pub(super) enum Loaded {
 /// Loads `entry_id` (holding the database lock only for the read, which also reads the
 /// invalidation epoch) and measures it.
 fn measure_entry(db: &Mutex<Database>, entry_id: i64) -> Loaded {
-    let (epoch, full) = {
+    let (vault_epoch, before, full, after) = {
         let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
         (
             guard.solid_extents_epoch(),
+            guard.entry_updated_at(entry_id),
             guard.get_diagram_full(entry_id),
+            guard.entry_updated_at(entry_id),
         )
     };
     match full {
-        Ok(Some(full)) => match measure_record(&full) {
-            Measurement::Done(measured) => Loaded::Ready { measured, epoch },
-            Measurement::ConcaveUnresolved(reason) => {
-                warn!(
-                    "Rough planner: design #{entry_id} skipped, its concave tiers do not \
-                     resolve: {reason}"
-                );
-                Loaded::ConcaveUnresolved
-            }
-        },
+        Ok(Some(full)) => verified_measurement_revision(vault_epoch, before, after)
+            .map_or(Loaded::Failed, |epoch| {
+                measured_entry(entry_id, &full, epoch)
+            }),
         Ok(None) => {
             debug!("Rough planner: design #{entry_id} no longer exists");
             Loaded::Gone
@@ -271,6 +154,35 @@ fn measure_entry(db: &Mutex<Database>, entry_id: i64) -> Loaded {
             warn!("Rough planner: could not load design #{entry_id}: {e}");
             Loaded::Failed
         }
+    }
+}
+
+fn verified_measurement_revision(
+    vault_epoch: u64,
+    before: anyhow::Result<Option<i64>>,
+    after: anyhow::Result<Option<i64>>,
+) -> Option<MeasurementRevision> {
+    let entry_revision = before.ok()?;
+    (entry_revision == after.ok()?).then_some(MeasurementRevision {
+        vault_epoch,
+        entry_revision,
+    })
+}
+
+fn measured_entry(entry_id: i64, full: &FullDiagramRecord, epoch: MeasurementRevision) -> Loaded {
+    match measure_record(full) {
+        Measurement::Done(measured) => Loaded::Ready { measured, epoch },
+        Measurement::ConcaveUnresolved(reason) => {
+            warn!(
+                "Rough planner: design #{entry_id} skipped, its concave tiers do not resolve: {reason}"
+            );
+            Loaded::ConcaveUnresolved
+        }
+        Measurement::RecoveryUnresolved(reason) => {
+            warn!("Rough planner: skipped recovered design #{entry_id} ({reason})");
+            Loaded::Unresolved
+        }
+        Measurement::Incomplete(reason) => Loaded::Incomplete(reason),
     }
 }
 
@@ -287,12 +199,14 @@ enum Saved {
 
 /// Saves one measurement if the design is unchanged since `epoch` was read: the extents
 /// and the hull in one transaction (a design measured without a hull drops any older hull
-/// row). The database lock is held for the save only.
+/// row). The vault re-reads the design's revision stamp and the invalidation epoch inside
+/// that transaction and stores nothing when either moved. The
+/// database lock is held for the save only.
 fn save_measurement(
     db: &Mutex<Database>,
     entry_id: i64,
-    epoch: u64,
-    (extents, source, hull): &Measured,
+    epoch: MeasurementRevision,
+    measured: &Measured,
 ) -> Saved {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -301,10 +215,13 @@ fn save_measurement(
     let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
     match guard.save_solid_extents_and_hull_if_current(
         entry_id,
-        epoch,
-        *extents,
-        *source,
-        hull.as_ref(),
+        SolidExtentsRevision {
+            vault_epoch: epoch.vault_epoch,
+            updated_at: epoch.entry_revision,
+        },
+        measured.stored.extents,
+        measured.stored.source,
+        measured.hull.as_ref(),
         now,
     ) {
         Ok(true) => Saved::Stored,
@@ -327,9 +244,9 @@ pub(super) fn merge_measured(
     hulls: &mut BTreeMap<i64, SolidHull>,
     measured: BTreeMap<i64, Measured>,
 ) {
-    for (entry_id, (extents, source, hull)) in measured {
-        stored.insert(entry_id, StoredSolidExtents { extents, source });
-        match hull {
+    for (entry_id, measured) in measured {
+        stored.insert(entry_id, measured.stored);
+        match measured.hull {
             Some(hull) => {
                 hulls.insert(entry_id, hull);
             }
@@ -390,6 +307,30 @@ pub(super) struct ScanOutcome {
     pub panics: usize,
     /// How many designs were skipped because their concave tiers could not be resolved.
     pub concave_unresolved: usize,
+    /// How many designs were skipped because their file does not give the designed stone.
+    pub unresolved: usize,
+    /// Designs whose reconstruction stopped before producing usable geometry.
+    pub incomplete: BTreeSet<i64>,
+    /// Designs the scan found gone, changed since they were read, whose file or concave tiers do
+    /// not resolve, or whose measuring broke down: whatever the cache still holds for them
+    /// describes geometry the plan must not use. A failed cache write is not among them: that
+    /// design is current and is planned with.
+    pub dropped: BTreeSet<i64>,
+}
+
+impl ScanOutcome {
+    /// Excludes incomplete and dropped designs, including any extents already cached for them
+    /// (a design selected for a missing outline keeps its old extents row otherwise).
+    pub(super) fn remove_unusable(
+        &self,
+        extents: &mut BTreeMap<i64, StoredSolidExtents>,
+        hulls: &mut BTreeMap<i64, SolidHull>,
+    ) {
+        for entry_id in self.incomplete.iter().chain(&self.dropped) {
+            extents.remove(entry_id);
+            hulls.remove(entry_id);
+        }
+    }
 }
 
 /// Loads and measures one design (see [`measure_entry`]); a parameter of the scan so a
@@ -415,12 +356,16 @@ impl ScanShared<'_> {
     }
 
     /// Stores one measurement; a failed write keeps it for this run.
-    fn store(&self, entry_id: i64, epoch: u64, measured: Measured) {
-        if save_measurement(self.db, entry_id, epoch, &measured) == Saved::Failed {
-            self.record(|outcome| {
+    fn store(&self, entry_id: i64, epoch: MeasurementRevision, measured: Measured) {
+        match save_measurement(self.db, entry_id, epoch, &measured) {
+            Saved::Stored => {}
+            Saved::Stale => self.record(|outcome| {
+                outcome.dropped.insert(entry_id);
+            }),
+            Saved::Failed => self.record(|outcome| {
                 outcome.save_failures += 1;
                 outcome.measured.insert(entry_id, measured);
-            });
+            }),
         }
     }
 }
@@ -441,16 +386,38 @@ fn scan_lane(shared: &ScanShared<'_>) {
         match loaded {
             Ok(Loaded::Ready { measured, epoch }) => shared.store(entry_id, epoch, measured),
             Ok(Loaded::ConcaveUnresolved) => {
-                shared.record(|outcome| outcome.concave_unresolved += 1);
+                shared.record(|outcome| {
+                    outcome.concave_unresolved += 1;
+                    outcome.dropped.insert(entry_id);
+                });
             }
-            Ok(Loaded::Gone) => {}
+            Ok(Loaded::Unresolved) => {
+                shared.record(|outcome| {
+                    outcome.unresolved += 1;
+                    outcome.dropped.insert(entry_id);
+                });
+            }
+            Ok(Loaded::Incomplete(reason)) => {
+                warn!(
+                    "Rough planner: design #{entry_id} skipped, reconstruction did not finish ({reason})"
+                );
+                shared.record(|outcome| {
+                    outcome.incomplete.insert(entry_id);
+                });
+            }
+            Ok(Loaded::Gone) => shared.record(|outcome| {
+                outcome.dropped.insert(entry_id);
+            }),
             Ok(Loaded::Failed) => shared.record(|outcome| outcome.load_failures += 1),
             Err(payload) => {
                 warn!(
                     "Rough planner: measuring design #{entry_id} panicked ({}); skipped",
-                    panic_message(&*payload)
+                    panic_text(&*payload)
                 );
-                shared.record(|outcome| outcome.panics += 1);
+                shared.record(|outcome| {
+                    outcome.panics += 1;
+                    outcome.dropped.insert(entry_id);
+                });
             }
         }
         let finished = shared.done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -524,12 +491,22 @@ fn scan_with(
 
     let lanes = lanes.min(missing.len()).max(1);
     std::thread::scope(|scope| {
-        for lane in 0..lanes {
-            std::thread::Builder::new()
-                .name(format!("rough-plan-scan-{lane}"))
-                .stack_size(WORKER_STACK_BYTES)
-                .spawn_scoped(scope, || scan_lane(&shared))
-                .expect("the operating system could not start a measuring thread");
+        let mut started = 0_usize;
+        for _ in 0..lanes {
+            let spawned = start_scoped_sized("rough-plan-scan", WORKER_STACK_BYTES, scope, || {
+                scan_lane(&shared);
+            });
+            match spawned {
+                Ok(_) => started += 1,
+                Err(error) => {
+                    warn!("Rough planner: {started} of {lanes} measuring threads ({error})");
+                    break;
+                }
+            }
+        }
+        // The planner's own thread has a lane's stack (`run`), so it measures alone.
+        if started == 0 {
+            scan_lane(&shared);
         }
     });
     let mut outcome = shared
@@ -541,14 +518,19 @@ fn scan_with(
         || outcome.panics > 0
         || outcome.save_failures > 0
         || outcome.concave_unresolved > 0
+        || outcome.unresolved > 0
+        || !outcome.incomplete.is_empty()
     {
         warn!(
             "Rough planner: of {} designs, {} could not be read, {} panicked while measured, {} \
-             had concave tiers that could not be resolved and {} measurements could not be saved",
+             had unresolved concave tiers, {} had a file that does not solve, {} had incomplete \
+             reconstruction and {} measurements could not be saved",
             missing.len(),
             outcome.load_failures,
             outcome.panics,
             outcome.concave_unresolved,
+            outcome.unresolved,
+            outcome.incomplete.len(),
             outcome.save_failures
         );
     }
@@ -560,13 +542,42 @@ type Cached = (BTreeMap<i64, StoredSolidExtents>, BTreeMap<i64, SolidHull>);
 
 /// Reads cached extents and hulls for `ids` from the database.
 pub(super) fn load_extents_and_hulls(db: &Mutex<Database>, ids: &[i64]) -> Result<Cached, String> {
-    let (extents, hulls) = {
-        let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
-        (guard.solid_extents_for(ids), guard.solid_hulls_for(ids))
-    };
+    load_extents_and_hulls_through(crate::gui::reader_path().as_deref(), db, ids)
+}
+
+/// [`load_extents_and_hulls`] through a connection of its own to `read_path`: `ids` can be the
+/// whole library, so the shared lock is not held for the read. Both come from one snapshot.
+fn load_extents_and_hulls_through(
+    read_path: Option<&str>,
+    db: &Mutex<Database>,
+    ids: &[i64],
+) -> Result<Cached, String> {
+    let (extents, hulls) = Database::with_read_connection_for(read_path, db, |library| {
+        library.in_read_snapshot(|library| {
+            (library.solid_extents_for(ids), library.solid_hulls_for(ids))
+        })
+    })
+    .map_err(|e| format!("Could not read the cached measurements: {e}"))?;
     let extents = extents.map_err(|e| format!("Could not read cached extents: {e}"))?;
     let hulls = hulls.map_err(|e| format!("Could not read cached hulls: {e}"))?;
     Ok((extents, hulls))
+}
+
+/// Measures design `entry_id` from its solid, without saving, as the extents and hulls of that
+/// one design (the shape `prepare_design_hulls` takes). `None` when it cannot be loaded or
+/// measured, or panics while measured.
+pub(super) fn measure_for_outline(db: &Mutex<Database>, entry_id: i64) -> Option<Cached> {
+    let loaded = catch_unwind(AssertUnwindSafe(|| measure_entry(db, entry_id))).ok()?;
+    let Loaded::Ready { measured, .. } = loaded else {
+        return None;
+    };
+    let (mut stored, mut hulls) = (BTreeMap::new(), BTreeMap::new());
+    merge_measured(
+        &mut stored,
+        &mut hulls,
+        BTreeMap::from([(entry_id, measured)]),
+    );
+    Some((stored, hulls))
 }
 
 #[cfg(test)]

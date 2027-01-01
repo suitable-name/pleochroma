@@ -1,0 +1,73 @@
+f2493b592540716b	T7.4-P1	WK-015	monitor-note-names-admin-code-place	required	The wizard note names Settings, Security, Remote administration, Create code and the access level
+d2396fc044b35980	T7.4-P2	WK-123	add-link-code-masked	required	Once the pasted link parses, the Add dialog shows its code masked
+d2396fc044b35980	T7.4-P2	WK-123	add-link-reveal-button	required	A reveal button shows the code of the pasted link
+d2396fc044b35980	T7.4-P2	WK-123	connect-uses-held-secret	required	Connect uses the secret Rust holds in a wiping string; typing in the field replaces it
+d2396fc044b35980	T7.4-P2	WK-123	scrub-knows-token	required	Error texts quoting only the token are scrubbed
+d2396fc044b35980	T7.4-P2	WK-123	no-unwiped-code-copies	required	Prefix comparison and checks make no unwiped copies of link or code
+d2396fc044b35980	T7.4-P2	WK-123	helper-panic-releases-busy	required	A panicking helper thread still clears busy so the dialog can be closed
+d2396fc044b35980	T7.4-P2	WK-123	password-field-or-drop-claim	superseded	The link field becomes a password field, or the masking claim is just dropped
+41564169ff560826	T7.4-P2	WK-124	monitor-done-shows-error	required	A failed setup write shows its error on the monitor Done page
+80307b4e2a2c84f7	T7.4-P2	WK-125	pick-and-finish-errors-separate	required	Pick problems and finish problems are separate so a pick error does not reappear on Ready to start
+80307b4e2a2c84f7	T7.4-P2	WK-125	pick-error-cleared-on-kind-change	required	The pick problem clears when the library kind changes
+e61455965b846c88	T7.4-P2	WK-126	overlay-disables-shell-keyboard	unconfirmed	With an overlay open, Tab and Space cannot reach or operate shell controls, above all Start
+e61455965b846c88	T7.4-P2	WK-126	overlay-keeps-focus-and-escape	unconfirmed	Focus stays in the overlay after clicks and step changes so Escape still closes it
+e61455965b846c88	T7.4-P2	WK-126	backdrop-blocks-wheel	required	The page behind an overlay does not scroll on the wheel
+e61455965b846c88	T7.4-P2	WK-126	one-overlay-at-a-time	required	Only one overlay opens at a time, also for tray pair over an open Add dialog
+136a2d2e8c535d00	T7.4-P2	WK-127	gui-screens-under-line-limit	required	gui_screens is split into a directory test with no file over 800 lines
+136a2d2e8c535d00	T7.4-P2	WK-127	screen-setup-parameterised	required	Screen setup takes a parameter and the one-line wrappers are gone
+1611169513681501	T7.4-P3	WK-397	expiry-uses-window-active-state	unconfirmed	Keyboard focus moves inside the dialog do not stop auto refresh while the window is active
+9b4c39cc86dab392	T7.4-P3	WK-398	notice-visible-in-every-phase	required	A failed copy notice is visible in every phase of the pairing dialog
+9b4c39cc86dab392	T7.4-P3	WK-398	notice-wraps	required	A long notice wraps instead of being elided
+107e1e27efc56349	T7.4-P3	WK-399	remove-access-keyboard-operable	required	Not my device, remove access is reachable and operable by keyboard with a focus ring
+107e1e27efc56349	T7.4-P3	WK-399	danger-button-uses-theme-tokens	required	The danger button uses the theme danger surface and border tokens
+63132f6bad230b8a	T7.4-P3	WK-400	pair-dialog-fits-short-window	required	At 480 px height the pairing dialog body scrolls or compacts and the footer stays in the card
+63132f6bad230b8a	T7.4-P3	WK-400	stale-countdown-row-fits	required	The stale button sits outside the fixed-height countdown row
+63132f6bad230b8a	T7.4-P3	WK-400	address-chips-wrap	unconfirmed	Three address chips wrap or elide and do not widen the body past the card
+d7042ce978b36cff	T7.4-P3	WK-401	popup-keyboard-activation-closes	unconfirmed	Popup entries are reachable by keyboard and the popup closes after one is activated
+d7042ce978b36cff	T7.4-P3	WK-401	switcher-list-scrolls	required	With many coordinators the switcher list scrolls and Add a coordinator stays reachable
+a179f8f8d42af643	T7.4-P3	WK-402	add-steps-wrap	unconfirmed	At the smallest window the key instruction wraps and is not cut
+a179f8f8d42af643	T7.4-P3	WK-402	long-error-stays-inside	unconfirmed	A long connect error stays inside the Add dialog
+a179f8f8d42af643	T7.4-P3	WK-402	help-card-content-height	required	The help card takes its content height
+d5ef116cfdb4dafa	T7.4-P3	WK-403	wizard-finished-callback-resolved	required	ShellState.wizard-finished is called or removed
+d5ef116cfdb4dafa	T7.4-P3	WK-403	gpu-note-set-by-app	required	The app fills WizardState.gpu-note, or it is removed, so the Rendering step matches its header
+d5ef116cfdb4dafa	T7.4-P3	WK-403	unused-properties-icons-removed	required	Unread running, mono, icons and PageStub are removed
+d5ef116cfdb4dafa	T7.4-P3	WK-403	constant-problem-action-resolved	required	PairState.problem-action is not a property that only ever holds Try again without use
+d5ef116cfdb4dafa	T7.4-P3	WK-403	unused-reexports-removed	required	frame.slint no longer re-exports kit items no page imports
+d5ef116cfdb4dafa	T7.4-P3	WK-403	rust-only-properties-are-in	required	Properties Slint never writes are not declared in-out
+d7b69298089ca80d	T7.4-P3	WK-404	autostart-comment-true	required	The wizard autostart comment matches that it is applied right after the wizard
+d7b69298089ca80d	T7.4-P3	WK-404	kit-import-comment-true	required	The single kit import path comment matches the imports
+d7b69298089ca80d	T7.4-P3	WK-404	masking-comment-true	required	The Add dialog masking header matches what the code does
+d7b69298089ca80d	T7.4-P3	WK-404	only-literal-color-comment-true	required	The only-literal-color comment matches the file
+d7b69298089ca80d	T7.4-P3	WK-404	history-comments-removed	required	Lane, plan and process history comments are removed
+d7b69298089ca80d	T7.4-P3	WK-404	screens-output-path-comment-true	unconfirmed	The gui_screens comment names the folder the pictures really go to
+f76fbe729395164c	T7.4-P3	WK-405	screens-use-app-formatters	required	Screen fixtures use the app's formatters or real wiring so link, access, chip and place texts match
+f76fbe729395164c	T7.4-P3	WK-405	screens-show-reachable-states	required	Screens show only states the program produces, such as no QR when expired and a true jobs badge
+d7439c2f5893c832	T7.4-P3	WK-406	pair-states-pictured	required	Pairing states making, paused, problem, removed, notice, expired tab and Copied have screens
+d7439c2f5893c832	T7.4-P3	WK-406	add-and-wizard-states-pictured	required	Add error, busy and refused states and wizard error and existing-folder states have screens
+d7439c2f5893c832	T7.4-P3	WK-406	switcher-and-more-pictured	required	Switcher with many or long names and More menu on a remote have screens
+d7439c2f5893c832	T7.4-P3	WK-406	shell-states-pictured	required	Pill states, long banners, shader-cache card and Restore dialog have screens
+d7439c2f5893c832	T7.4-P3	WK-406	extra-sizes-pictured	required	Screens cover sizes above breakpoints, wide and short, 640 x 760 and scale 1.5
+d7439c2f5893c832	T7.4-P3	WK-406	page-dialogs-pictured	required	Rename, Remove access and Delete dialogs are opened and pictured
+d7439c2f5893c832	T7.4-P3	WK-406	screens-deterministic	required	Screens do not differ by machine through platform texts or fonts
+29cc7a981f66c5e3	T7.4-P3	WK-407	screens-assert-content	required	Each screen asserts its texts and element visibility through the testing backend, without pixel goldens
+29cc7a981f66c5e3	T7.4-P3	WK-407	popup-open-not-by-pixels	required	A missed popup click fails the test; controls are found by accessible name or state is asserted
+56738e0cbd54b023	T7.4-P3	WK-408	step-and-caption-once	required	Step and small-caps caption components exist once
+56738e0cbd54b023	T7.4-P3	WK-408	status-dot-once	required	One status dot component is used
+56738e0cbd54b023	T7.4-P3	WK-408	icons-shared-file	required	Icons come from one icons file both sides can import
+56738e0cbd54b023	T7.4-P3	WK-408	menu-entry-once	required	The menu entry component exists once
+56738e0cbd54b023	T7.4-P3	WK-408	one-modal-and-dialog-button	required	One Modal and one dialog button serve all overlays and page dialogs
+56738e0cbd54b023	T7.4-P3	WK-408	page-names-once	required	Page titles and nav names come from one place
+e797c2cee57d8761	T7.4-P3	WK-409	monospace-token-in-top-level	required	Top-level dialogs use a fixed-width theme token instead of Consolas
+e797c2cee57d8761	T7.4-P3	WK-409	name-fields-clip-long-text	required	A 64-character name stays inside the wizard and pairing fields
+e797c2cee57d8761	T7.4-P3	WK-409	one-field-look	required	Text fields in the window share one look
+e797c2cee57d8761	T7.4-P3	WK-409	surface-and-ink-tokens	required	Surfaces and ink on white use theme tokens, not hand-mixed alphas
+e797c2cee57d8761	T7.4-P3	WK-409	paste-buttons-paste-icon	required	Paste buttons do not carry the copy icon
+9f5492413ca07b69	T7.4-P3	WK-410	code-lifetime-text-from-rust	required	The code validity text comes from Rust and matches the real lifetime
+9f5492413ca07b69	T7.4-P3	WK-410	same-wifi-only-local	required	The same Wi-Fi as this computer sentence is not shown for a remote coordinator's code
+9f5492413ca07b69	T7.4-P3	WK-410	tray-wording-only-with-tray	required	In the tray is not claimed on a desktop without a tray host
+9f5492413ca07b69	T7.4-P3	WK-410	one-name-per-code-and-level	required	The code and the access levels each have one name everywhere
+9f5492413ca07b69	T7.4-P3	WK-410	forget-dialog-safe-default	required	Forget uses danger styling and focuses Cancel
+9f5492413ca07b69	T7.4-P3	WK-410	return-triggers-default	required	Return works in the wizard name field and in Pair, Add and Forget
+9f5492413ca07b69	T7.4-P3	WK-410	backdrop-click-consistent	required	Backdrop click behaves the same for Forget, Pair and Add
+7becc30fce522205	T7.4-P3	WK-411	nav-tab-selected-state	required	Sidebar tabs expose the selected state as accessible-item-selected
+7becc30fce522205	T7.4-P3	WK-411	nav-counts-accessible	required	Devices and Jobs counts are in the accessible label in both sidebar layouts

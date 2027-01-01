@@ -1,8 +1,8 @@
 use super::*;
 use glam::Vec3;
 
-/// Runs `check` on a round brilliant seen through `environment`, the scene both
-/// direction-only accelerators are asked about.
+/// Runs `check` on a round brilliant seen through `environment`, the scene the path cache is
+/// asked about.
 fn with_scene<R>(
     environment: crate::optics::raytracer::environment::EnvironmentSource<'_>,
     check: impl FnOnce(&crate::renderer::frame_scene::FrameScene<'_>) -> R,
@@ -12,7 +12,7 @@ fn with_scene<R>(
         optics::{materials::GemMaterial, raytracer::Camera},
         renderer::frame_scene::FrameScene,
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let scene = FrameScene {
@@ -33,40 +33,20 @@ fn cache_decline(
     environment: crate::optics::raytracer::environment::EnvironmentSource<'_>,
 ) -> Option<crate::renderer::path_cache::PathCacheOff> {
     use crate::{
-        optics::{
-            fluorescence::Fluorescence,
-            raytracer::{intersect::build_plane_soa, surface::SurfaceScene},
+        optics::raytracer::intersect::build_plane_soa,
+        renderer::{
+            frame_scene::StoneExtras,
+            path_cache::{CacheOptions, PathCacheFrame},
         },
-        renderer::path_cache::{CacheOptions, PathCacheFrame},
     };
     with_scene(environment, |scene| {
         let soa = build_plane_soa(scene.planes);
-        PathCacheFrame::new(
-            scene,
-            &soa,
-            (&[], Fluorescence::none(), SurfaceScene::IDEAL),
-            CacheOptions::default(),
-        )
-        .err()
-    })
-}
-
-/// The reason the beam tracer declines the scene seen through `environment`, if it does.
-#[cfg(all(feature = "beam", beam_tests))]
-fn beam_decline(
-    environment: crate::optics::raytracer::environment::EnvironmentSource<'_>,
-) -> Option<crate::renderer::accel_beam::BeamOff> {
-    with_scene(environment, |scene| {
-        crate::renderer::beam::frame::BeamFrame::new(
-            scene,
-            &crate::renderer::accel_beam::BeamSettings::default(),
-        )
-        .err()
+        PathCacheFrame::new(scene, &soa, StoneExtras::plain(), CacheOptions::default()).err()
     })
 }
 
 #[test]
-fn direction_only_accelerators_decline_the_stone_shadow() {
+fn the_path_cache_declines_the_stone_shadow() {
     use crate::{optics::raytracer::LightingPreset, renderer::path_cache::PathCacheOff};
     let shadow = map(2, |_, _, _| 0.5);
     let environment = LightingPreset::LightTent
@@ -77,15 +57,10 @@ fn direction_only_accelerators_decline_the_stone_shadow() {
         cache_decline(environment),
         Some(PathCacheOff::StoneShadow)
     ));
-    #[cfg(all(feature = "beam", beam_tests))]
-    assert!(matches!(
-        beam_decline(environment),
-        Some(crate::renderer::accel_beam::BeamOff::StoneShadow)
-    ));
 }
 
 #[test]
-fn direction_only_accelerators_decline_the_tray_reflection() {
+fn the_path_cache_declines_the_tray_reflection() {
     use crate::{
         optics::raytracer::{LightingPreset, environment::TrayMirror},
         renderer::path_cache::PathCacheOff,
@@ -106,11 +81,6 @@ fn direction_only_accelerators_decline_the_tray_reflection() {
         !matches!(cache_decline(unread), Some(PathCacheOff::TrayReflection)),
         "an unread mirror must not decline the cache"
     );
-    #[cfg(all(feature = "beam", beam_tests))]
-    assert!(matches!(
-        beam_decline(environment),
-        Some(crate::renderer::accel_beam::BeamOff::TrayReflection)
-    ));
 }
 
 fn map(n: u32, value: impl Fn(u32, u32, usize) -> f32) -> TrayShadowMap {
@@ -160,6 +130,48 @@ fn outside_the_map_the_factor_is_one() {
     assert!(map.plane_uv(Vec3::ZERO, -Vec3::Y).is_none());
 }
 
+/// The plane test `dir.y < 0.0` needs no floor (the WGSL `ts_plane_uv` and
+/// `wt_tray_shadow_rgb` are its twins and state the same test). A ray that points down by a hair
+/// meets the plane far outside the map, or at infinity (a NaN component), and both end as "no
+/// shadow"; a horizontal, upward or NaN direction never reaches the plane.
+#[test]
+fn a_ray_that_hardly_points_down_has_no_shadow_and_never_a_nan_hit() {
+    let map = map(4, |_, _, _| 0.5);
+    let above = Vec3::new(0.25, 1.0, -0.25);
+    for tiny in [-1e-6_f32, -1e-20, -f32::MIN_POSITIVE, -1e-45] {
+        for dir in [
+            Vec3::new(0.5, tiny, 0.5),
+            Vec3::new(0.0, tiny, -1.0),
+            Vec3::new(-1.0, tiny, 1.0),
+        ] {
+            assert_eq!(map.plane_uv(above, dir), None, "dir {dir:?}");
+        }
+    }
+    // A direction along -Y is a vertical ray whatever its length: it lands under the origin.
+    // Only a subnormal length overflows the travel, and the NaN that follows is no shadow.
+    for tiny in [-1e-6_f32, -1e-20, -f32::MIN_POSITIVE] {
+        assert_eq!(
+            map.plane_uv(above, Vec3::new(0.0, tiny, 0.0)),
+            Some([0.25, -0.25])
+        );
+    }
+    assert_eq!(map.plane_uv(above, Vec3::new(0.0, -1e-45, 0.0)), None);
+    for dir in [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(1.0, -0.0, 0.0),
+        Vec3::new(0.0, 1e-6, 0.0),
+        Vec3::new(0.0, f32::NAN, 0.0),
+        Vec3::new(f32::NAN, -1.0, 0.0),
+    ] {
+        assert_eq!(map.plane_uv(above, dir), None, "dir {dir:?}");
+    }
+    // A steep ray still lands on the map, at the mapped coordinates.
+    let hit = map
+        .plane_uv(above, Vec3::new(0.0, -1.0, 0.0))
+        .expect("a hit");
+    assert_eq!(hit, [0.25, -0.25]);
+}
+
 #[test]
 fn the_lookup_returns_texel_values_at_texel_centres() {
     let map = map(4, |x, y, b| (b as f32).mul_add(16.0, (x + 4 * y) as f32));
@@ -204,4 +216,36 @@ fn a_neutral_map_gives_neutral_rgb() {
     assert_eq!(&words[16..], map.factors());
     assert_eq!(pack_disabled_gpu_words(), vec![0.0; 16]);
     assert_eq!(pack_whitted_rgb(&map), vec![[1.0, 1.0, 1.0, 0.0]; 16]);
+}
+
+#[test]
+fn spectral_lookup_prepares_spatial_interpolation_once_and_preserves_channel_bits() {
+    use super::lookup::SPATIAL_PREPARATIONS;
+    let shadow = map(4, |x, y, band| {
+        (x * 53 + y * 17 + u32::try_from(band).unwrap()) as f32 * 0.001
+    });
+    let wavelengths = [380.0, 390.0, 411.7, 507.0, 623.3, 780.0];
+    for uv in [[-1.0_f32, 1.0], [1.0, -1.0], [0.33, -0.61], [0.0, 0.0]] {
+        let [x, z] = shadow.center();
+        let extent = shadow.half_extent();
+        let origin = Vec3::new(
+            uv[0].mul_add(extent, x),
+            shadow.plane_y() + 1.0,
+            uv[1].mul_add(extent, z),
+        );
+        let hit = shadow
+            .plane_uv(origin, Vec3::NEG_Y)
+            .expect("ray hits the fixture");
+        SPATIAL_PREPARATIONS.with(|count| count.set(0));
+        let batched = shadow
+            .factors_for(origin, Vec3::NEG_Y, &wavelengths)
+            .unwrap();
+        assert_eq!(SPATIAL_PREPARATIONS.with(std::cell::Cell::get), 1);
+        let separate = wavelengths.map(|wavelength| shadow.factor_at(hit, wavelength));
+        assert_eq!(batched.map(f32::to_bits), separate.map(f32::to_bits));
+        assert_eq!(
+            SPATIAL_PREPARATIONS.with(std::cell::Cell::get),
+            wavelengths.len() + 1
+        );
+    }
 }

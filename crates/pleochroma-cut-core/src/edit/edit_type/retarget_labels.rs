@@ -141,6 +141,48 @@ mod tests {
         assert_eq!(batch.describe(&design), "Retarget for Quartz");
     }
 
+    /// The look step of a material change leaves every label as it is without it. Fails
+    /// when a batch with it reads "N combined edits".
+    #[test]
+    fn the_look_step_of_a_material_change_leaves_the_label() {
+        let design = design();
+        let set = |name: &str| Edit::SetMaterial {
+            material: Box::new(MaterialSelection {
+                name: Some(name.to_string()),
+                ..MaterialSelection::default()
+            }),
+        };
+        let look = || Edit::SetRenderEffects {
+            effects: crate::design::StoneRenderEffects::default(),
+        };
+        let turn = Edit::RetargetAngles {
+            changes: vec![(0, -40.0, -41.0)],
+        };
+        let pair = Edit::Batch(vec![turn, set("Quartz"), look()]);
+        assert_eq!(pair.describe(&design), "Retarget for Quartz");
+        let modified = Edit::Batch(vec![
+            modify(0, tier("P1", -41.0, 0.52)),
+            modify(1, tier("P2", -43.0, 0.61)),
+            set("Quartz"),
+            look(),
+        ]);
+        assert_eq!(modified.describe(&design), "Retarget for Quartz");
+        let anchored = Edit::Batch(vec![
+            Edit::RetargetAngles {
+                changes: vec![(0, -40.0, -41.0)],
+            },
+            Edit::SetConstraint {
+                index: 0,
+                constraint: MeetConstraint::ScaleReference(0.52),
+            },
+            set("Quartz"),
+            look(),
+        ]);
+        assert_eq!(anchored.describe(&design), "Retarget for Quartz");
+        let pick = Edit::Batch(vec![set("Labradorite"), look()]);
+        assert_eq!(pick.describe(&design), "Set material to Labradorite");
+    }
+
     #[test]
     fn a_rename_or_an_index_change_is_not_a_retarget() {
         let design = design();

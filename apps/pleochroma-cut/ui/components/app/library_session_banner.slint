@@ -1,0 +1,81 @@
+import { Theme } from "../../theme.slint";
+import { LibrarySessionModel } from "../../models/library_session.slint";
+import { TipButton } from "../compact_controls.slint";
+import { LiveText } from "../live_text.slint";
+
+export component LibrarySessionBanner inherits Rectangle {
+    background: Theme.surface-dialog;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.accent-amber;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+
+        LiveText {
+            text: LibrarySessionModel.message;
+            color: Theme.text-primary;
+            font-size: 13px;
+            wrap: TextWrap.word-wrap;
+            min-width: 0px;
+        }
+        if LibrarySessionModel.blocked: Text {
+            text: "A temporary library keeps work for this session. Export a copy before closing to keep it.";
+            color: Theme.text-primary;
+            font-size: 13px;
+            wrap: TextWrap.word-wrap;
+            min-width: 0px;
+        }
+        if LibrarySessionModel.result != "": LiveText {
+            urgent: !LibrarySessionModel.result_ok;
+            text: LibrarySessionModel.result;
+            color: LibrarySessionModel.result_ok ? Theme.success : Theme.accent-amber;
+            font-size: 13px;
+            wrap: TextWrap.word-wrap;
+            min-width: 0px;
+        }
+        if LibrarySessionModel.original_result != "": LiveText {
+            urgent: !LibrarySessionModel.restart_available;
+            text: LibrarySessionModel.original_result;
+            color: LibrarySessionModel.restart_available ? Theme.success : Theme.accent-amber;
+            font-size: 13px;
+            wrap: TextWrap.word-wrap;
+            min-width: 0px;
+        }
+        HorizontalLayout {
+            alignment: LayoutAlignment.start;
+            spacing: 8px;
+            if LibrarySessionModel.blocked: TipButton {
+                text: "Use Temporary Library";
+                hint: "Allow library writes for this session.";
+                enabled: !LibrarySessionModel.preparing;
+                reason: "The temporary library is being made.";
+                clicked => { LibrarySessionModel.acknowledge(); }
+            }
+            if LibrarySessionModel.temporary: TipButton {
+                text: LibrarySessionModel.busy ? "Exporting..." : "Export Library Copy...";
+                hint: "Save a separate SQLite file with this session’s library work.";
+                enabled: !LibrarySessionModel.busy;
+                reason: "Finish the export of the library copy first.";
+                clicked => { LibrarySessionModel.export_copy(); }
+            }
+            TipButton {
+                text: LibrarySessionModel.checking ? "Checking..." : "Retry Original Library";
+                hint: "Try to open the requested library again.";
+                enabled: !LibrarySessionModel.busy && !LibrarySessionModel.checking;
+                reason: LibrarySessionModel.checking
+                    ? "Wait until the library was tried."
+                    : "Finish the export of the library copy first.";
+                clicked => { LibrarySessionModel.retry(); }
+            }
+            if LibrarySessionModel.restart_available: TipButton {
+                text: "Restart";
+                hint: "Close this session and try opening the original library again.";
+                enabled: !LibrarySessionModel.busy;
+                reason: "Finish the export of the library copy first.";
+                clicked => { LibrarySessionModel.restart(); }
+            }
+        }
+    }
+}

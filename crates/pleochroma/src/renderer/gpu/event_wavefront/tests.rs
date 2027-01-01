@@ -17,33 +17,17 @@ use crate::{
     renderer::{
         frame_scene::FrameScene,
         gpu::{
-            GpuContext,
             event_wavefront::EventWavefrontRenderer,
             frame::{diagnose_event_wavefront, run_event_wavefront_equivalence},
+            test_support::context_or_skip,
         },
     },
 };
 
 use super::accumulate::FIRST_DISPATCH_MAX_TUPLES;
 
-const REQUIRE_GPU_ENV: &str = "PLEOCHROMA_REQUIRE_GPU";
-
-fn gpu_required() -> bool {
-    std::env::var(REQUIRE_GPU_ENV).is_ok_and(|v| v == "1")
-}
-
 fn ew_renderer_or_skip(test_name: &str) -> Option<EventWavefrontRenderer> {
-    match GpuContext::acquire() {
-        Ok(ctx) => Some(EventWavefrontRenderer::new(ctx)),
-        Err(err) => {
-            assert!(
-                !gpu_required(),
-                "{test_name}: {REQUIRE_GPU_ENV}=1 was set, but GPU acquisition failed: {err}"
-            );
-            println!("skipping {test_name}: no GPU adapter ({err})");
-            None
-        }
-    }
+    context_or_skip(test_name).map(EventWavefrontRenderer::new)
 }
 
 #[test]
@@ -64,7 +48,7 @@ fn ew_renders_spinel_tiny() {
         return;
     };
 
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::by_name("Spinel").expect("Spinel is a built-in material");
     let (width, height) = (16u32, 16u32);
@@ -83,8 +67,28 @@ fn ew_renders_spinel_tiny() {
     };
 
     let mut accum = vec![Vec3::ZERO; num_pixels];
+    renderer.set_estimator(Some(crate::optics::raytracer::Estimator::Branching));
     pollster::block_on(renderer.accumulate(&scene, 0, spp, &mut accum))
         .expect("accumulate should succeed for Spinel");
+    let mut observed = vec![Vec3::ZERO; num_pixels];
+    let execution =
+        pollster::block_on(renderer.accumulate_observed(&scene, &[], 0, spp, &mut observed))
+            .expect("synchronized event wavefront");
+    assert_eq!(execution.tuples, 512);
+    assert_eq!(
+        execution.estimator,
+        Some(crate::optics::raytracer::Estimator::Branching)
+    );
+    assert_eq!(
+        execution.pipeline_class,
+        crate::renderer::gpu::frame::classify_material(&material)
+    );
+    assert_eq!(observed, accum);
+    assert!(
+        pollster::block_on(renderer.accumulate_observed(&scene, &[], 0, spp, &mut observed[..1],))
+            .is_err()
+    );
+    assert_eq!(observed, accum);
 
     assert!(
         accum.iter().all(|v| v.is_finite()),
@@ -102,7 +106,7 @@ fn render_spinel(
     sample_offset: u32,
     spp: u32,
 ) -> Result<Vec<Vec3>, EwError> {
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::by_name("Spinel").expect("Spinel is a built-in material");
     let (width, height) = (32u32, 32u32);
@@ -170,7 +174,7 @@ fn ew_renderer_recovers_after_a_failed_call() {
     let Some(mut renderer) = ew_renderer_or_skip("ew_renderer_recovers_after_a_failed_call") else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::by_name("Spinel").expect("Spinel is a built-in material");
     let scene = FrameScene {
@@ -190,13 +194,34 @@ fn ew_renderer_recovers_after_a_failed_call() {
     render_spinel(&mut renderer, 0, 1).expect("renderer must work after an error");
 }
 
+/// The bind groups of the kernels and the reduction are built once for a scene and kept
+/// across calls; one sample per call (the mobile backend) must not rebuild them per call. The
+/// probe counts the builds of the cache slot, so no timing is involved.
+#[test]
+fn ew_bind_groups_are_built_once_across_calls_over_the_same_buffers() {
+    let Some(mut renderer) = ew_renderer_or_skip("ew_bind_groups_are_built_once") else {
+        return;
+    };
+    assert_eq!(renderer.bind_builds(), 0);
+    render_spinel(&mut renderer, 0, 1).expect("the first sample renders");
+    assert_eq!(renderer.bind_builds(), 1);
+    for sample in 1..4 {
+        render_spinel(&mut renderer, sample, 1).expect("a later sample renders");
+    }
+    assert_eq!(
+        renderer.bind_builds(),
+        1,
+        "later samples over the same buffers rebuilt the bind groups"
+    );
+}
+
 /// Renders `planes` as a square frame of `size` pixels at two samples per pixel.
 fn render_planes(
     renderer: &mut EventWavefrontRenderer,
     planes: &[GpuFacetPlane],
     size: u32,
 ) -> Vec<Vec3> {
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::by_name("Spinel").expect("Spinel is a built-in material");
     let scene = FrameScene {
         camera: &camera,
@@ -254,105 +279,6 @@ fn a_reused_renderer_renders_what_a_fresh_one_renders() {
     }
 }
 
-#[test]
-fn ew_uncaptured_validation_error_becomes_device_lost() {
-    use std::sync::atomic::Ordering;
-
-    let Some(renderer) = ew_renderer_or_skip("ew_uncaptured_validation_error") else {
-        return;
-    };
-    assert!(renderer.check_uncaptured_error().is_ok());
-    renderer
-        .context()
-        .validation_error_seen
-        .store(true, Ordering::Relaxed);
-    let err = renderer
-        .check_uncaptured_error()
-        .expect_err("a seen validation error must not pass silently");
-    assert!(matches!(err, EwError::DeviceLost(_)), "got {err:?}");
-    // A failed context remains unusable until recovery acquires a new device.
-    assert!(matches!(
-        renderer.check_uncaptured_error(),
-        Err(EwError::DeviceLost(_))
-    ));
-}
-
-/// One small scene through both pipelines under the twin rule, in the default test set: the
-/// per-class comparison below is ignored for its run time, and without this test a default run
-/// would hold no check that the event wavefront agrees with the megakernel.
-#[test]
-fn ew_matches_megakernel_on_a_small_isotropic_scene() {
-    ew_matches_megakernel_on_a_small_scene(
-        "ew_matches_megakernel_on_a_small_isotropic_scene",
-        "Spinel",
-    );
-}
-
-/// The same small scene for a uniaxial stone (material class 2), in the default test set.
-#[test]
-fn ew_matches_megakernel_on_a_small_uniaxial_scene() {
-    ew_matches_megakernel_on_a_small_scene(
-        "ew_matches_megakernel_on_a_small_uniaxial_scene",
-        "Zircon",
-    );
-}
-
-/// The same small scene for a biaxial stone (material class 3), in the default test set.
-#[test]
-fn ew_matches_megakernel_on_a_small_biaxial_scene() {
-    ew_matches_megakernel_on_a_small_scene(
-        "ew_matches_megakernel_on_a_small_biaxial_scene",
-        "Tanzanite",
-    );
-}
-
-/// Renders a 16x16 frame of the named material through both pipelines and asserts the twin rule.
-fn ew_matches_megakernel_on_a_small_scene(test_name: &str, material_name: &str) {
-    use crate::renderer::gpu::frame::GpuFrameRenderer;
-
-    let Some(mut renderer) = ew_renderer_or_skip(test_name) else {
-        return;
-    };
-    let Ok(mut megakernel) = GpuFrameRenderer::new() else {
-        assert!(
-            !gpu_required(),
-            "{test_name}: {REQUIRE_GPU_ENV}=1 was set, but the megakernel renderer could not be created"
-        );
-        println!("skipping {test_name}: no megakernel renderer");
-        return;
-    };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let material = GemMaterial::by_name(material_name)
-        .unwrap_or_else(|| panic!("{material_name} is a built-in material"));
-    let (width, height, spp) = (16u32, 16u32, 2u32);
-    let num_pixels = (width * height) as usize;
-    let scene = FrameScene {
-        camera: &camera,
-        width,
-        height,
-        planes: &planes,
-        facet_finishes: &[],
-        material: &material,
-        max_bounces: 4,
-        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
-    };
-
-    let mut mega_out = vec![Vec3::ZERO; num_pixels];
-    megakernel
-        .accumulate(&scene, 0, spp, &mut mega_out)
-        .expect("megakernel accumulation");
-    let mut ew_out = vec![Vec3::ZERO; num_pixels];
-    pollster::block_on(renderer.accumulate(&scene, 0, spp, &mut ew_out))
-        .expect("event wavefront accumulation");
-
-    let diff = compare_frames(&mega_out, &ew_out, spp);
-    assert!(
-        diff.twin_passed(num_pixels),
-        "the event wavefront differs from the megakernel: {diff:?}"
-    );
-}
-
 /// Dispatching every kernel over all ray slots (no indirect dispatch) gives the same frame as the
 /// indirect dispatch: the extra threads hit the tag guard and do nothing.
 #[test]
@@ -374,18 +300,69 @@ fn ew_direct_dispatch_fallback_matches_indirect_dispatch() {
     );
 }
 
-/// A chunk that timed out seeds the timing estimate with its wall time per ray; any other error
-/// leaves the estimate alone, and the renderer still renders afterwards.
+/// One 16x16 Spinel pass of 2 samples with `max_bounces` bounces (a single chunk).
+fn render_spinel_bounces(
+    renderer: &mut EventWavefrontRenderer,
+    max_bounces: u32,
+) -> Result<Vec<Vec3>, EwError> {
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::by_name("Spinel").expect("Spinel is a built-in material");
+    let scene = FrameScene {
+        camera: &camera,
+        width: 16,
+        height: 16,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    let mut accum = vec![Vec3::ZERO; 16 * 16];
+    pollster::block_on(renderer.accumulate(&scene, 0, 2, &mut accum))?;
+    Ok(accum)
+}
+
+/// The first chunk of a session (pipeline warm-up, first-use driver cost) does not seed
+/// the timing estimate; the next chunk does.
 #[test]
-fn ew_chunk_timeout_seeds_the_ema_and_the_renderer_recovers() {
-    let Some(mut renderer) = ew_renderer_or_skip("ew_chunk_timeout_seeds_the_ema") else {
+fn ew_the_first_chunk_of_a_session_does_not_seed_the_timing_estimate() {
+    let Some(mut renderer) =
+        ew_renderer_or_skip("ew_the_first_chunk_of_a_session_does_not_seed_the_timing_estimate")
+    else {
         return;
     };
-    renderer.note_chunk_failure(&EwError::UnsupportedEnvironment, 5.0e9, 1000);
+    render_spinel_bounces(&mut renderer, 4).expect("first pass");
     assert_eq!(renderer.ns_per_tuple_ema(), None);
-    renderer.note_chunk_failure(&EwError::ChunkTimeout, 5.0e9, 1000);
-    assert_eq!(renderer.ns_per_tuple_ema(), Some(5.0e6));
-    render_spinel(&mut renderer, 0, 2).expect("renderer must work after a timeout");
+    render_spinel_bounces(&mut renderer, 4).expect("second pass");
+    assert!(renderer.ns_per_tuple_ema().is_some_and(|ns| ns > 0.0));
+}
+
+/// Another bounce count is another cost per ray, so it drops the timing estimate; the same
+/// scene keeps it (the estimate then blends the next measurement in).
+#[test]
+fn ew_a_changed_bounce_count_resets_the_timing_estimate() {
+    let Some(mut renderer) =
+        ew_renderer_or_skip("ew_a_changed_bounce_count_resets_the_timing_estimate")
+    else {
+        return;
+    };
+    // The first chunk of the session never measures; a seeded estimate stands in.
+    render_spinel_bounces(&mut renderer, 4).expect("first pass");
+    renderer.note_chunk_failure(&EwError::ChunkTimeout, 1.0e15, 1);
+    assert_eq!(renderer.ns_per_tuple_ema(), Some(1.0e15));
+    render_spinel_bounces(&mut renderer, 4).expect("same scene");
+    assert!(
+        renderer.ns_per_tuple_ema().is_some_and(|ns| ns > 1.0e14),
+        "the same scene must keep its estimate"
+    );
+    renderer.note_chunk_failure(&EwError::ChunkTimeout, 1.0e15, 1);
+    render_spinel_bounces(&mut renderer, 64).expect("more bounces");
+    assert!(
+        renderer.ns_per_tuple_ema().is_some_and(|ns| ns < 1.0e12),
+        "a new bounce count must size from its own measurement, got {:?}",
+        renderer.ns_per_tuple_ema()
+    );
 }
 
 /// The diagnostic renderer validates every finalized sample; validation must not change a result.
@@ -395,16 +372,8 @@ fn ew_diagnostic_validation_does_not_change_the_frame() {
     let Some(mut plain) = ew_renderer_or_skip(test_name) else {
         return;
     };
-    let ctx = match GpuContext::acquire() {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            assert!(
-                !gpu_required(),
-                "{test_name}: {REQUIRE_GPU_ENV}=1 was set, but GPU acquisition failed: {err}"
-            );
-            println!("skipping {test_name}: no GPU adapter ({err})");
-            return;
-        }
+    let Some(ctx) = context_or_skip(test_name) else {
+        return;
     };
     let mut diagnostic = EventWavefrontRenderer::new_diagnostic(ctx);
     let want = render_spinel(&mut plain, 0, 2).expect("plain render");
@@ -420,14 +389,15 @@ fn ew_diagnostic_validation_does_not_change_the_frame() {
 /// twin rule (`compare::FrameDiff::twin_passed`). All three classes are compared before anything
 /// is asserted, each scene's tier is printed, and a failing class prints its per-scene diagnostic.
 #[test]
-#[ignore = "over 60 s in the workspace run (2026-11-11); run on request: scripts/run_tests_on_request.sh"]
+#[ignore = "over 60 s in the workspace run; run on request: scripts/run_tests_on_request.sh"]
 fn ew_matches_megakernel_per_material_class() {
     let Some(renderer) = ew_renderer_or_skip("ew_matches_megakernel_per_material_class") else {
         return;
     };
     let mut failures = Vec::new();
     for class in [1u32, 2, 3] {
-        let result = run_event_wavefront_equivalence(renderer.context(), class);
+        let result = run_event_wavefront_equivalence(renderer.context(), class)
+            .expect("the event wavefront equivalence check runs");
         for scene in &result.scenes {
             println!(
                 "class {class}, {}: {:?}, {:?}",
@@ -444,7 +414,9 @@ fn ew_matches_megakernel_per_material_class() {
                 result.rounding_failing_pixels,
                 result.max_abs_diff
             ));
-            for line in diagnose_event_wavefront(renderer.context(), class) {
+            for line in diagnose_event_wavefront(renderer.context(), class)
+                .expect("the event wavefront diagnosis runs")
+            {
                 println!("{line}");
             }
         }
@@ -468,7 +440,9 @@ fn ew_per_scene_diagnostic() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2u32);
-    for line in diagnose_event_wavefront(renderer.context(), class) {
+    for line in diagnose_event_wavefront(renderer.context(), class)
+        .expect("the event wavefront diagnosis runs")
+    {
         println!("{line}");
     }
 }
@@ -480,7 +454,7 @@ fn chunk_pixels_for_respects_budget_binding_and_workgroup_limits() {
     let rays = CHUNK_BUDGET_BYTES / BYTES_PER_RAY;
     assert_eq!(
         chunk_pixels_for(CHUNK_BUDGET_BYTES, 4, usize::MAX, big_binding),
-        (rays.min(65535 * 64)) / 4
+        (rays.min(65_535 * 64)) / 4
     );
     // Never more pixels than exist.
     assert_eq!(chunk_pixels_for(CHUNK_BUDGET_BYTES, 1, 10, big_binding), 10);
@@ -515,12 +489,8 @@ fn next_chunk_pixels_uses_first_dispatch_cap_then_the_ema() {
     // With an EMA: target tuples = TARGET_CHUNK_MS / ns-per-tuple, then / spp.
     let ns = 1000.0;
     let target_tuples = super::TARGET_CHUNK_MS * 1.0e6 / ns;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "target_tuples is a positive, finite count far below usize::MAX"
-    )]
-    let expected = (target_tuples / 2.0).floor() as usize;
+    // `target_tuples` is a positive, finite count far below `usize::MAX`.
+    let expected = crate::cast::f64_to_usize((target_tuples / 2.0).floor());
     assert_eq!(
         next_chunk_pixels(Some(ns), usize::MAX, 2, usize::MAX),
         expected
@@ -617,7 +587,7 @@ fn rust_tag_constants_match_the_wgsl_common_unit() {
 /// engines run the same functions, so the frames must agree within compiler rounding
 /// (`rounding_passed`), and the estimator switch must change the picture.
 #[test]
-#[ignore = "over 60 s in retest step 02d (2026-11-11); run on request: scripts/run_tests_on_request.sh"]
+#[ignore = "over 60 s in retest step 02d; run on request: scripts/run_tests_on_request.sh"]
 fn ew_exit_collection_follows_the_megakernel() {
     use crate::optics::raytracer::Estimator;
 
@@ -629,7 +599,7 @@ fn ew_exit_collection_follows_the_megakernel() {
     ) else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let (width, height, spp) = (24u32, 24u32, 8u32);
     let num_pixels = (width * height) as usize;

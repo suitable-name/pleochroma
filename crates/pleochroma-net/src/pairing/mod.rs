@@ -46,7 +46,7 @@ pub const LINK_VERSION: u32 = 1;
 pub const MAX_ADDRS: usize = 3;
 
 /// The longest display name, in UTF-8 bytes.
-pub const MAX_NAME_BYTES: usize = 64;
+pub const MAX_NAME_BYTES: usize = crate::tls::MAX_LABEL_BYTES;
 
 /// The longest token, in characters. A real `GW1-` token is about 127.
 pub const MAX_TOKEN_LEN: usize = 256;

@@ -1,9 +1,10 @@
 import { Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../components/theme.slint";
 import { AppModel } from "../models/app_model.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 import { GuideModel } from "../models/guide_model.slint";
 import { LibraryModel } from "../models/library_model.slint";
-import { FilterChip, GuideOutline, LibraryRowItem } from "library_row.slint";
+import { FilterChip, GuideOutline, LibraryListMetrics, LibraryRowItem } from "library_row.slint";
 import { LibraryDetail } from "library_detail.slint";
 
 // The design library: search, filters and the list on the left, the selected design's detail
@@ -20,6 +21,41 @@ export component LibraryScreen inherits Rectangle {
     // A dialog above the screen had the keyboard; `app.slint` bumps the pulse when it closes.
     property <int> pulse: LibraryModel.focus-pulse;
     changed pulse => { scope.focus(); }
+
+    function choose-row(at: int) {
+        if at < 0 || at >= LibraryModel.rows.length {
+            return;
+        }
+        // On a narrow window the detail takes the list's place, so the screen keeps the keys.
+        if root.narrow { scope.focus(); }
+        LibraryModel.select(LibraryModel.rows[at].id);
+    }
+
+    // The keys of the list; true when the list has used the key.
+    function list-key(key: string) -> bool {
+        let at = LibraryModel.selected-row;
+        if key == Key.DownArrow {
+            root.choose-row(at + 1);
+            return true;
+        }
+        if key == Key.UpArrow {
+            root.choose-row(at < 0 ? 0 : at - 1);
+            return true;
+        }
+        if key == Key.Home {
+            root.choose-row(0);
+            return true;
+        }
+        if key == Key.End {
+            root.choose-row(LibraryModel.rows.length - 1);
+            return true;
+        }
+        if key == Key.Return {
+            if LibraryModel.has-selection { LibraryModel.open-selected(); }
+            return true;
+        }
+        return false;
+    }
 
     // Nothing under the screen takes a click.
     TouchArea {}
@@ -51,7 +87,7 @@ export component LibraryScreen inherits Rectangle {
                     horizontal-stretch: 1;
                     spacing: 2px;
                     Text {
-                        text: "Design Library";
+                        text: "Library";
                         font-size: 16px;
                         font-weight: 700;
                         color: Theme.text-primary;
@@ -104,8 +140,11 @@ export component LibraryScreen inherits Rectangle {
                             min-width: 0px;
                             placeholder-text: "Search Title, Designer, Notes...";
                             text <=> LibraryModel.search-text;
+                            accessible-label: "Search Designs";
                             edited => { LibraryModel.query-changed(); }
-                            changed has-focus => { AppModel.text-focus = self.has-focus; }
+                            property <int> claim-probe: AppModel.focus-probe;
+                            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                         }
                     }
                     GuideOutline {
@@ -113,6 +152,7 @@ export component LibraryScreen inherits Rectangle {
                         on: GuideModel.highlight-target == "library_filters";
                         ComboBox {
                             min-width: 0px;
+                            accessible-label: "Sort Order";
                             model: LibraryModel.sort-options;
                             current-index <=> LibraryModel.sort-index;
                             selected => { LibraryModel.query-changed(); }
@@ -128,6 +168,7 @@ export component LibraryScreen inherits Rectangle {
                         ComboBox {
                             horizontal-stretch: 1;
                             min-width: 0px;
+                            accessible-label: "Shape";
                             model: LibraryModel.shape-options;
                             current-index <=> LibraryModel.shape-index;
                             selected => { LibraryModel.query-changed(); }
@@ -140,6 +181,7 @@ export component LibraryScreen inherits Rectangle {
                         ComboBox {
                             horizontal-stretch: 1;
                             min-width: 0px;
+                            accessible-label: "Gear";
                             model: LibraryModel.gear-options;
                             current-index <=> LibraryModel.gear-index;
                             selected => { LibraryModel.query-changed(); }
@@ -152,6 +194,7 @@ export component LibraryScreen inherits Rectangle {
                         ComboBox {
                             horizontal-stretch: 1;
                             min-width: 0px;
+                            accessible-label: "Tag";
                             model: LibraryModel.tag-options;
                             current-index <=> LibraryModel.tag-index;
                             selected => { LibraryModel.query-changed(); }
@@ -194,6 +237,53 @@ export component LibraryScreen inherits Rectangle {
                 }
             }
 
+            // The Rough Planner's "Show in Library": the banner names the ids shown and offers
+            // a Clear link that drops the id filter again.
+            if LibraryModel.available && !root.detail-only && LibraryModel.id-filter-label != "": Rectangle {
+                height: 26px;
+                background: Theme.surface-info;
+                border-radius: Theme.radius-sm;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: LibraryModel.id-filter-label;
+                        font-size: 10px;
+                        color: Theme.accent-cyan;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        width: clear-text.preferred-width + 8px;
+                        border-width: clear-press.held ? 2px : 0px;
+                        border-color: Theme.accent-cyan-hover;
+                        accessible-role: AccessibleRole.button;
+                        accessible-label: "Clear the Filter";
+                        accessible-description: clear-press.said;
+                        accessible-action-default => { LibraryModel.clear-id-filter(); }
+                        clear-text := Text {
+                            text: "Clear";
+                            font-size: 10px;
+                            font-weight: 700;
+                            color: clear-press.has_hover ? Theme.accent-cyan-hover : Theme.accent-cyan;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        clear-press := KitPress {
+                            hint: "Show every design again.";
+                            pressed => {
+                                // The button goes with the filter; the screen keeps its keys.
+                                if clear-press.held { AppModel.restore-focus-pulse += 1; }
+                                LibraryModel.clear-id-filter();
+                            }
+                        }
+                    }
+                }
+            }
+
             HorizontalLayout {
                 vertical-stretch: 1;
                 spacing: 8px;
@@ -202,42 +292,68 @@ export component LibraryScreen inherits Rectangle {
                     horizontal-stretch: 1;
                     background: Theme.bg-input;
                     border-radius: Theme.radius-md;
-                    border-width: 1px;
-                    border-color: Theme.border-subtle;
+                    border-width: list_keys.has-focus ? 2px : 1px;
+                    border-color: list_keys.has-focus ? Theme.accent-cyan-hover : Theme.border-subtle;
                     clip: true;
 
-                    ScrollView {
-                        width: parent.width;
-                        height: parent.height;
-                        content-width: self.visible-width;
-
-                        VerticalLayout {
-                            padding: 6px;
-                            spacing: 4px;
-
-                            for item in LibraryModel.rows: LibraryRowItem {
-                                data: item;
-                                clicked => { LibraryModel.select(item.id); }
-                                double-clicked => {
-                                    LibraryModel.select(item.id);
-                                    LibraryModel.open-selected();
-                                }
+                    // A choice made with the keys is scrolled into view.
+                    property <int> at: LibraryModel.selected-row;
+                    changed at => {
+                        if self.at >= 0 {
+                            let top = LibraryListMetrics.padding
+                                + self.at * (LibraryListMetrics.row-height + LibraryListMetrics.row-gap);
+                            let bottom = top + LibraryListMetrics.row-height;
+                            if -list_view.content-y > top {
+                                list_view.content-y = -top;
+                            } else if -list_view.content-y + list_view.visible-height < bottom {
+                                list_view.content-y = -(bottom - list_view.visible-height);
                             }
-                            if LibraryModel.more: HorizontalLayout {
-                                Rectangle { horizontal-stretch: 1; }
-                                Button {
-                                    text: "Show More";
-                                    clicked => { LibraryModel.show-more(); }
+                        }
+                    }
+
+                    // The list is one Tab stop.
+                    list_keys := FocusScope {
+                        accessible-role: AccessibleRole.list;
+                        accessible-label: "Designs";
+                        accessible-description: "Up and Down choose a design. Enter opens it.";
+                        key-pressed(event) => { root.list-key(event.text) ? accept : reject }
+
+                        list_view := ScrollView {
+                            width: parent.width;
+                            height: parent.height;
+                            content-width: self.visible-width;
+
+                            VerticalLayout {
+                                padding: LibraryListMetrics.padding;
+                                spacing: LibraryListMetrics.row-gap;
+
+                                for item in LibraryModel.rows: LibraryRowItem {
+                                    data: item;
+                                    clicked => {
+                                        if root.narrow { scope.focus(); } else { list_keys.focus(); }
+                                        LibraryModel.select(item.id);
+                                    }
+                                    double-clicked => {
+                                        LibraryModel.select(item.id);
+                                        LibraryModel.open-selected();
+                                    }
                                 }
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-                            if LibraryModel.rows.length == 0 && !LibraryModel.busy: Text {
-                                text: LibraryModel.is-empty
-                                    ? "The library is empty. Import design files with the button above, or open a design and choose Add Open Design."
-                                    : "No design matches the search and filters.";
-                                font-size: 12px;
-                                color: Theme.text-muted;
-                                wrap: word-wrap;
+                                if LibraryModel.more: HorizontalLayout {
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Button {
+                                        text: "Show More";
+                                        clicked => { LibraryModel.show-more(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if LibraryModel.rows.length == 0 && !LibraryModel.busy: Text {
+                                    text: LibraryModel.is-empty
+                                        ? "The library is empty. Import design files with the button above, or open a design and choose Add Open Design."
+                                        : "No design matches the search and filters.";
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
                     }

@@ -64,6 +64,40 @@ fn apply_coalescing_merges_consecutive_calls_with_the_same_key_into_one_undo_ste
     assert!(!history.can_undo());
 }
 
+/// One undo of a merged run followed by one redo brings back the last value of the run,
+/// and a further undo restores the design from before the run (the merged step is one step both
+/// ways).
+#[test]
+fn a_merged_run_redoes_to_its_last_value_in_one_step() {
+    let mut design = fresh_design();
+    design
+        .tiers
+        .push(tier("P1", -40.0, MeetConstraint::ScaleReference(0.5), &[]));
+    let before = design.clone();
+    let mut history = History::new();
+    for (step, angle) in [-40.1, -40.2, -40.3].into_iter().enumerate() {
+        history
+            .apply_coalescing(
+                &mut design,
+                Edit::ModifyTier {
+                    index: 0,
+                    tier: tier("P1", angle, MeetConstraint::ScaleReference(0.5), &[]),
+                },
+                1,
+                ORIGIN + Duration::from_millis(100 * step as u64),
+            )
+            .expect("every nudge must apply");
+    }
+    let after = design.clone();
+    assert!(history.undo(&mut design).unwrap());
+    assert_eq!(design, before);
+    assert!(history.redo(&mut design).unwrap());
+    assert_eq!(design, after, "one redo replays the whole merged run");
+    assert!(!history.can_redo());
+    assert!(history.undo(&mut design).unwrap());
+    assert_eq!(design, before);
+}
+
 /// A call in the same run that writes something the first did not (a second tier) is a step of
 /// its own, so undoing the run restores every tier it touched.
 #[test]
@@ -108,6 +142,55 @@ fn apply_coalescing_does_not_merge_an_edit_that_reaches_more_than_the_kept_one()
     );
     while history.undo(&mut design).unwrap() {}
     assert_eq!(design, before);
+}
+
+/// A call whose inverse reaches fewer places than the kept batch (the later
+/// steps of a depth drag that cleared a target on its first step) merges into it, so one undo
+/// restores the target too.
+#[test]
+fn apply_coalescing_merges_an_edit_that_reaches_fewer_places_than_the_kept_batch() {
+    let mut design = fresh_design();
+    design
+        .tiers
+        .push(tier("P1", -40.0, MeetConstraint::ScaleReference(0.5), &[]));
+    design.ensure_tier_ids();
+    let target = Some(crate::design::TierTarget::DepthMm(1.0));
+    design
+        .apply_edit(Edit::SetTierTarget { index: 0, target })
+        .expect("the target applies");
+    let before = design.clone();
+    let mut history = History::new();
+    let pin = |mast: f64| Edit::SetConstraint {
+        index: 0,
+        constraint: MeetConstraint::ScaleReference(mast),
+    };
+    history
+        .apply_coalescing(
+            &mut design,
+            Edit::Batch(vec![
+                Edit::SetTierTarget {
+                    index: 0,
+                    target: None,
+                },
+                pin(0.6),
+            ]),
+            1,
+            ORIGIN,
+        )
+        .expect("the first pin applies");
+    history
+        .apply_coalescing(&mut design, pin(0.7), 1, ORIGIN + Duration::from_millis(50))
+        .expect("the second pin applies");
+    assert_eq!(
+        history.len_total(),
+        1,
+        "the lone constraint merges into the batch"
+    );
+    assert!(history.undo(&mut design).unwrap());
+    assert_eq!(
+        design, before,
+        "one undo restores the constraint and the target"
+    );
 }
 
 #[test]
@@ -242,7 +325,7 @@ fn an_ordinary_apply_between_two_coalescing_calls_breaks_the_merge() {
         )
         .expect("nudge after an ordinary apply must apply");
 
-    // Three real undo steps: the second nudge, the girdle-diameter change, then the
+    // Three real undo steps: the second nudge, the girdle-width change, then the
     // first nudge -- none of them merged together.
     assert!(history.undo(&mut design).unwrap());
     assert_eq!(design.tiers[0].angle_deg, -40.1);

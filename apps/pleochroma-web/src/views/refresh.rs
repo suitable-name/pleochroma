@@ -1,5 +1,14 @@
 //! [`refresh`]: brings the shown Solid/Diagram frame up to date with the app --
-//! see the parent module's doc comment for the replan/reproject/overlay choice.
+//! see the parent module's doc comment for the replan/reproject/overlay choice. A change of
+//! the high-contrast palette (`Theme.high-contrast`) is a replan: every plan path plans the
+//! frame in the palette the page shows (`pleochroma_web_core::solid_refresh::plan_for_theme`).
+//!
+//! While a preview candidate is on the stone (`ViewsState::candidate`, set by
+//! `super::show_candidate`), [`update`] plans the candidate path instead of the open design:
+//! `plan_job` with `ReplanBasis::Current { masts }`, no selected tier, no cut steps, at the live
+//! camera, and shows it by the same `present::show_frame` path. A Design Paths preview
+//! candidate raises `PATHS_PREVIEWED` on its first shown frame; a Trials row preview raises no
+//! lesson event. The solve cache and the manipulation tools stay the open design's.
 
 use super::{
     VIEWS, cut_slider,
@@ -8,44 +17,42 @@ use super::{
     state::{Seen, ViewsState, view_mode_for_tab},
 };
 use crate::{
-    AppModel, AppWindow, ManipulateModel, SolidModel,
+    AppModel, AppWindow, ManipulateModel, SolidModel, SurfaceModel, Theme,
     app::{
         Ctx, coalesce_now,
         state::{DesignState, SolveState, WebApp},
     },
     editor::guide::raise,
 };
+use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::Design;
 use pleochroma_editor::{
-    manipulate::provisional::PROVISIONAL_GENERATION,
+    guide::solving_events::PATHS_PREVIEWED,
     solve_policy::{SolveCostEstimate, should_solve_synchronously_for},
 };
-use pleochroma_solid::{
-    cut_position::MODEL_FINISHED,
-    live_update::{Clock, DEFAULT_PREVIEW_BUDGET},
-    preview::{
-        CameraPose, FacetOverlay, PreviewPipeline, RenderedFrame,
-        view::{
-            RasterLimits, ReplanBasis, ReplanInputs, diagram_raster_size, facets_of_tiers,
-            plan_job_with_cut_steps, plans_without_solver, raster_size_for_view, replan_basis,
-            with_min_aspect,
-        },
+use pleochroma_solid::preview::{
+    CameraPose, RenderedFrame, ViewMode, panel_kind_from_index,
+    view::{
+        RasterLimits, ReplanBasis, ReplanInputs, SOLID_MIN_ASPECT, diagram_raster_size,
+        facets_of_tiers, plan_job, plans_without_solver, raster_size_for_view, replan_basis,
+        with_min_aspect,
     },
 };
-use pleochroma_web_core::cut_slider::CutSlider;
+use pleochroma_web_core::{cut_slider::CutSlider, interface_scale, solid_refresh::plan_for_theme};
 use slint::ComponentHandle;
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 /// The raster caps: the render view's own (`crate::render::viewport`), applied
-/// uniformly so the raster keeps the view's aspect.
+/// uniformly so the raster keeps the view's aspect. The device-ratio cap comes through
+/// `interface_scale::raster_ratio`.
 const LIMITS: RasterLimits = RasterLimits {
-    max_device_pixel_ratio: crate::render::viewport::MAX_DEVICE_PIXEL_RATIO,
+    max_device_pixel_ratio: interface_scale::MAX_DEVICE_PIXEL_RATIO,
     min_edge: crate::render::viewport::MIN_RENDER_DIM,
     max_edge: crate::render::viewport::MAX_RENDER_DIM,
 };
 
 /// The Diagram's raster caps: larger than [`LIMITS`], because the diagram's facet labels
-/// are 1-pixel-per-glyph bitmap text laid out from the facets' size in raster pixels.
+/// are laid out from the facets' size in raster pixels.
 const DIAGRAM_LIMITS: RasterLimits = RasterLimits {
     max_edge: 1600,
     ..LIMITS
@@ -62,27 +69,29 @@ const DIAGRAM_MIN_WIDTH: u32 = 1200;
 /// logical pixels (`small-view-width` in `ui/views/diagram.slint`).
 const DIAGRAM_MIN_WIDTH_ENLARGED: u32 = 720;
 
-/// The narrowest aspect (width over height) the Solid raster is drawn at: 16:10, about the
-/// view a desktop window gives it. The camera's field of view is vertical and the default
-/// pose fills roughly 90% of the width at 1.5:1, so a narrower raster crops the stone's
-/// sides; a narrower view instead gets a 16:10 raster letterboxed by `image-fit: contain`
-/// (the whole stone stays visible).
-const SOLID_MIN_ASPECT: f32 = 1.6;
-
 /// The raster size for a view of `width x height` logical pixels in `view_mode`, with the
-/// Diagram's panel enlarged or not (`enlarged`).
+/// Diagram's panel enlarged or not (`enlarged`), and `raster_ratio` the raster pixels per
+/// logical pixel (`interface_scale::raster_ratio`: the interface scale times the clamped
+/// device ratio).
+///
+/// `None` for a view that has no finite size yet.
 fn raster_size(
-    view_mode: u8,
+    view_mode: ViewMode,
     enlarged: bool,
     width: f32,
     height: f32,
-    scale_factor: f32,
-) -> (u32, u32) {
-    if view_mode == 3 {
+    raster_ratio: f32,
+) -> Option<(u32, u32)> {
+    // The preview helpers multiply by a device ratio clamped to 1.0..=max; scaling the
+    // logical size here instead keeps a scale below 100 % (a ratio under 1) and a large
+    // interface scale (a ratio above the device cap) exact, with the raster caps applied to
+    // the physical pixels.
+    let (width, height) = (width * raster_ratio, height * raster_ratio);
+    if view_mode.is_diagram() {
         diagram_raster_size(
             width,
             height,
-            scale_factor,
+            1.0,
             DIAGRAM_LIMITS,
             if enlarged {
                 DIAGRAM_MIN_WIDTH_ENLARGED
@@ -91,44 +100,65 @@ fn raster_size(
             },
         )
     } else {
-        with_min_aspect(
-            raster_size_for_view(width, height, scale_factor, LIMITS),
-            SOLID_MIN_ASPECT,
-            LIMITS.min_edge,
-        )
+        raster_size_for_view(width, height, 1.0, LIMITS)
+            .map(|size| with_min_aspect(size, SOLID_MIN_ASPECT, LIMITS.min_edge))
     }
 }
 
-/// `performance.now()` as the planner's budget clock.
-struct PerfClock;
-
-impl Clock for PerfClock {
-    fn now_ms(&self) -> f64 {
-        coalesce_now().as_secs_f64() * 1000.0
+/// The display scale factor of a raster of `raster` pixels shown in a view `view` logical pixels
+/// wide: the raster pixels per logical pixel. The Solid raster is the view times the raster
+/// ratio; the Diagram raster is drawn wider than a narrow view and shown scaled down, so its
+/// text grows with it and stays as large on the page as in a wide view. A view without a width
+/// yet counts as `1`.
+fn display_scale(raster: (u32, u32), view: (f32, f32)) -> f32 {
+    if view.0 > 0.0 && view.0.is_finite() {
+        raster.0 as f32 / view.0
+    } else {
+        1.0
     }
 }
 
 /// What [`refresh`] must do once every borrow is released.
+#[derive(Clone, Copy)]
 enum After {
     /// Nothing.
     Nothing,
-    /// A `Stale` frame's follow-up replan, on the next event-loop turn.
+    /// One more refresh on the next event-loop turn (a highlight the frame owes).
     FollowUp,
     /// Ask the app for a solve of the current design.
     RequestSolve,
+    /// A Design Paths preview candidate's first frame was shown (`PATHS_PREVIEWED`).
+    PathsPreviewed,
 }
 
-/// Brings the Solid/Diagram view up to date with the app (a no-op on the Render
-/// tab, without a design, or when nothing it depends on changed).
+/// Brings the Solid/Diagram view up to date with the app (on the Render tab only the Show
+/// Surface Finish marks and the Crystal Axis overlay are refreshed; the marks have a solid
+/// frame planned for them while they are switched on).
 pub fn refresh(ctx: &Ctx) {
     let Some(ui) = ctx.ui.upgrade() else {
         return;
     };
+    // Observe replacements even while both facet views are hidden or waiting for their first frame.
+    let epoch = ctx.state.try_borrow().ok().map(|app| app.design_epoch);
+    if let Some(epoch) = epoch {
+        VIEWS.with(|cell| cell.borrow_mut().observe_design(epoch, Some(&ui)));
+    }
+    // The Crystal Axis overlay follows the design, the settings, the link switch, the camera and
+    // the frames; the poll (100 ms) also refreshes it when nothing else changed.
+    super::axis_overlay::refresh(ctx);
+    // An armed pick mode cannot outlive an edit of the design, another selection, the Cut
+    // slider or leaving the Solid view; a provisional slice ends on an edit of the design or
+    // another selection. This runs on every refresh, the Render tab included, so switching to
+    // it ends an armed pick mode.
+    manip::expire(ctx);
     let Some(view_mode) = view_mode_for_tab(ui.global::<AppModel>().get_view_tab()) else {
+        // The Render tab shows no solid frame: its Show Surface Finish marks follow the solve
+        // cache and the render camera directly, and clear while the cache is stale.
+        let after = plan_for_marks(&ui, ctx);
+        follow_up(ctx, after);
+        super::surface_overlay::refresh(&ui, ctx);
         return;
     };
-    // A provisional slice cannot outlive an edit of the design or another selection.
-    manip::expire(ctx);
     let after = {
         let app = ctx.state.borrow();
         VIEWS.with(|cell| {
@@ -136,17 +166,51 @@ pub fn refresh(ctx: &Ctx) {
             update(&ui, &app, &mut views, view_mode)
         })
     };
-    match after {
-        After::Nothing => {}
-        After::FollowUp => super::request_refresh(ctx),
-        After::RequestSolve => {
-            crate::app::solve::with_solved(ctx, |ctx, _| super::request_refresh(ctx));
-        }
-    }
+    follow_up(ctx, after);
     // What the frame that just landed made true for a running lesson (the provisional slice
     // reaching the stone), now that no borrow is held.
     for event in VIEWS.with(|cell| cell.borrow_mut().manip.take_due_events()) {
         raise(ctx, event);
+    }
+}
+
+/// The marks of the Render tab stand on the solve cache, which only a solid frame fills: while
+/// they are switched on and the cache is not of the design as it is now, plans that frame,
+/// at the render view's size where the Solid view was never on screen.
+fn plan_for_marks(ui: &AppWindow, ctx: &Ctx) -> After {
+    if !ui.global::<SurfaceModel>().get_show_overlay() {
+        return After::Nothing;
+    }
+    let Ok(app) = ctx.state.try_borrow() else {
+        return After::Nothing;
+    };
+    let Some(generation) = app.generation() else {
+        return After::Nothing;
+    };
+    VIEWS.with(|cell| {
+        let mut views = cell.borrow_mut();
+        let current = views.cache.is_some()
+            && views.cache_generation == generation
+            && views.frame_generation == generation;
+        if current || views.candidate.is_some() {
+            return After::Nothing;
+        }
+        if views.view_size.0 <= 0.0 || views.view_size.1 <= 0.0 {
+            views.view_size = app.render_view_size;
+        }
+        update(ui, &app, &mut views, ViewMode::Solid)
+    })
+}
+
+/// Does what an [`update`] left to do once its borrows are gone.
+fn follow_up(ctx: &Ctx, after: After) {
+    match after {
+        After::Nothing => {}
+        After::FollowUp => super::request_refresh(ctx),
+        After::RequestSolve => {
+            crate::app::view_solve::solve_for_view(ctx);
+        }
+        After::PathsPreviewed => raise(ctx, PATHS_PREVIEWED),
     }
 }
 
@@ -166,22 +230,36 @@ fn seen_now(
     design: &DesignState,
     views: &ViewsState,
     slider: CutSlider,
-    view_mode: u8,
-) -> Seen {
+    view_mode: ViewMode,
+) -> Option<Seen> {
     let model = ui.global::<SolidModel>();
     let tier_count = design.session.design.tiers.len();
-    Seen {
+    let percent = app.preferences.ui_scale_percent;
+    let ui_ratio = if percent == 0 {
+        1.0
+    } else {
+        f32::from(percent) / 100.0
+    };
+    let raster_ratio = interface_scale::raster_ratio(ui.window().scale_factor(), ui_ratio);
+    let size = raster_size(
+        view_mode,
+        model.get_enlarged_panel() >= 0,
+        views.view_size.0,
+        views.view_size.1,
+        raster_ratio,
+    )?;
+    Some(Seen {
         generation: design.session.current_generation(),
-        solve: solve_key(&app.solve),
+        solve: solve_key(app.drawn_solve()),
         selected_tier: app.selected_tier.filter(|&t| t < tier_count),
         multi_selected: design.session.multi_selected.clone(),
         custom_materials: app.custom_materials.len(),
-        show_preform: model.get_show_preform(),
+        tint_preform: model.get_tint_preform(),
         tier_cutoff: slider.tier_cutoff(),
         // Cutting Mode's step picture, else the Cut slider's: the stone after its first
         // `cut_steps` steps in cutting order (`Some(0)` the rough, `None` the finished stone).
         cut_steps: views.cut_steps.or_else(|| slider.cut_steps()),
-        enlarged_panel: model.get_enlarged_panel(),
+        enlarged_panel: panel_kind_from_index(model.get_enlarged_panel()),
         view_mode,
         camera: CameraPose {
             roll: 0.0,
@@ -190,24 +268,33 @@ fn seen_now(
             distance: app.view.distance,
             pan: [0.0, 0.0],
         },
-        size: raster_size(
-            view_mode,
-            model.get_enlarged_panel() >= 0,
-            views.view_size.0,
-            views.view_size.1,
-            ui.window().scale_factor(),
-        ),
-    }
+        size,
+        high_contrast: ui.global::<Theme>().get_high_contrast(),
+    })
 }
 
 /// [`refresh`]'s body, under the `WebApp` and views borrows.
-fn update(ui: &AppWindow, app: &WebApp, views: &mut ViewsState, view_mode: u8) -> After {
+fn update(ui: &AppWindow, app: &WebApp, views: &mut ViewsState, view_mode: ViewMode) -> After {
     let Some(design) = &app.design else {
         return After::Nothing;
     };
     let slider = cut_slider::publish(ui, &design.session.design);
-    let now = seen_now(ui, app, design, views, slider, view_mode);
-    let planned_before = views.pipeline.memory().planes.is_some();
+    let Some(now) = seen_now(ui, app, design, views, slider, view_mode) else {
+        // The view has no finite size yet: there is no raster to draw.
+        return After::Nothing;
+    };
+    views
+        .pipeline
+        .set_display_scale(display_scale(now.size, views.view_size));
+    let moved = views
+        .seen
+        .as_ref()
+        .is_some_and(|previous| previous.selected_tier != now.selected_tier);
+    if moved && views.follow_selected_tier(now.selected_tier) {
+        // The pointer can rest beside the stone, and nothing else refreshes the readout then.
+        super::input::refresh_readouts(ui, views);
+    }
+    let planned_before = views.pipeline.memory().has_stone();
     let (replan, reproject, overlay) = match &views.seen {
         Some(previous) if planned_before && !views.force_replan => (
             previous.needs_replan(&now),
@@ -235,7 +322,16 @@ fn update(ui: &AppWindow, app: &WebApp, views: &mut ViewsState, view_mode: u8) -
             None
         };
         if overlay {
-            views.overlay.multi_selected = facets_of_tiers(&views.facet_tier, &now.multi_selected);
+            let outline = manip::pick_outline(views);
+            let multi = outline.unwrap_or_else(|| {
+                facets_of_tiers(
+                    views.pipeline.memory().tables(),
+                    design.session.design.tiers.len(),
+                    &now.multi_selected,
+                )
+            });
+            views.overlay.multi_selected = multi;
+            views.overlay.numbering = Some(views.pipeline.memory().tables().numbering());
             frame = views
                 .pipeline
                 .update_overlay(views.overlay.clone())
@@ -244,6 +340,8 @@ fn update(ui: &AppWindow, app: &WebApp, views: &mut ViewsState, view_mode: u8) -
         if let Some(frame) = frame {
             present::show_frame(ui, views, frame, view_mode);
             manip::frame_landed(ui, app, views, view_mode);
+            super::surface_overlay::frame_landed(ui, app, views);
+            super::axis_overlay::frame_landed(ui, app, views);
         }
         views.seen = Some(now);
         After::Nothing
@@ -256,15 +354,11 @@ fn update(ui: &AppWindow, app: &WebApp, views: &mut ViewsState, view_mode: u8) -
     after
 }
 
-/// The loaded design's gear, for a Diagram reproject (the desktop's
+/// The loaded design's gear (tooth count and index offset in teeth), for a Diagram reproject (the desktop's
 /// `RenderContext::design_gear`).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the reference angle is in degrees; the Diagram reproject takes an f32, like the desktop"
-)]
-const fn gear_of(design: &DesignState) -> (u32, f32) {
+const fn gear_of(design: &DesignState) -> (u32, f64) {
     let meta = &design.session.design.meta;
-    (meta.gear_teeth_abs(), meta.gear_reference_angle as f32)
+    (meta.gear_teeth_abs(), meta.gear_index_offset)
 }
 
 /// Whether a full solve of `design` may run right here on the main thread: the
@@ -286,9 +380,9 @@ fn full_solve_allowed_for(app: &WebApp, design: &Design) -> bool {
     should_solve_synchronously_for(SolveCostEstimate::of(design), last)
 }
 
-/// A replan: plan (budgeted), rasterize, re-apply the highlight, and schedule a
-/// `Stale` frame's follow-up -- or, with no usable masts for a design too large to
-/// solve here, keep the last frame and ask for a solve.
+/// A replan: plan (budgeted), rasterize and re-apply the highlight -- or, with no usable
+/// masts for a design too large to solve here, keep the last frame and ask for a solve.
+/// One edit costs one plan: a frame that is held over stays until the next solvable edit.
 fn replan_now(
     ui: &AppWindow,
     app: &WebApp,
@@ -297,13 +391,22 @@ fn replan_now(
     now: &Seen,
 ) -> After {
     views.force_replan = false;
+    // While a preview candidate is on the stone, the candidate is drawn instead of the open
+    // design.
+    if let Some((design, masts)) = views
+        .candidate
+        .as_ref()
+        .map(|candidate| (Rc::clone(&candidate.design), candidate.masts.clone()))
+    {
+        return replan_candidate(ui, app, views, now, &design, &masts);
+    }
     // While the Slice tool holds a provisional tier, what is drawn is that design.
     if views.manip.has_provisional() {
         return replan_provisional(ui, app, views, now);
     }
     let basis = replan_basis(
         &design.session.design,
-        app.current_solved(),
+        app.drawn_solve().current_solved(app.generation()),
         views
             .cache
             .as_ref()
@@ -311,10 +414,9 @@ fn replan_now(
     );
     if matches!(basis, ReplanBasis::FullSolve) && !full_solve_allowed(app, design) {
         views.seen = Some(now.clone());
-        let failed = matches!(&app.solve, SolveState::Failed { generation, .. } if *generation == now.generation);
+        let failed = matches!(app.drawn_solve(), SolveState::Failed { generation, .. } if *generation == now.generation);
         present::show_waiting(ui, app, now.generation);
-        let ask = !failed && views.solve_requested_for != Some(now.generation);
-        views.solve_requested_for = Some(now.generation);
+        let ask = views.replacements.ask(now.generation, failed);
         return if ask {
             After::RequestSolve
         } else {
@@ -323,27 +425,22 @@ fn replan_now(
     }
     let design_arc = Arc::new(design.session.design.clone());
     // The stone after `cut_steps` steps in cutting order (concave tiers included): Cutting
-    // Mode's step picture or the Cut slider's position, `None` for the finished stone. The
-    // planner's by-table-row `tier_cutoff` is never used, so the slider and Cutting Mode step
-    // `k` draw the same stone.
-    let job = plan_job_with_cut_steps(
-        ReplanInputs {
-            design: Arc::clone(&design_arc),
-            generation: now.generation,
-            basis,
-            camera: now.camera,
-            size: now.size,
-            selected_tier: now.selected_tier,
-            custom_materials: &app.custom_materials,
-            view_mode: now.view_mode,
-            show_preform: now.show_preform,
-            enlarged_panel: now.enlarged_panel,
-            tier_cutoff: MODEL_FINISHED,
-        },
-        now.cut_steps,
-    );
-    let planned = PreviewPipeline::plan(job, DEFAULT_PREVIEW_BUDGET, &PerfClock);
-    let stale = planned.stale;
+    // Mode's step picture or the Cut slider's position, `None` for the finished stone, so
+    // the slider and Cutting Mode step `k` draw the same stone.
+    let job = plan_job(ReplanInputs {
+        design: Arc::clone(&design_arc),
+        generation: now.generation,
+        basis,
+        camera: now.camera,
+        size: now.size,
+        selected_tier: now.selected_tier,
+        custom_materials: &app.custom_materials,
+        view_mode: now.view_mode,
+        tint_preform: now.tint_preform,
+        enlarged_panel: now.enlarged_panel,
+        cut_steps: now.cut_steps,
+    });
+    let planned = plan_for_theme(job, now.high_contrast);
     // An unsolvable frame chains the OLD masts forward; they belong to the design
     // they were solved for, so the cache keeps that design as the diff base.
     if planned.unsolvable_status.is_none()
@@ -353,21 +450,66 @@ fn replan_now(
         views.cache_rev += 1;
         views.cache_generation = now.generation;
     }
-    let generation_moved = views
-        .seen
-        .as_ref()
-        .is_none_or(|previous| previous.generation != now.generation);
     let Some(frame) = views.pipeline.render_planned(planned) else {
         return After::Nothing;
     };
-    let frame = reapply_overlay(views, frame, &now.multi_selected, generation_moved);
+    let frame = reapply_overlay(
+        views,
+        frame,
+        &now.multi_selected,
+        design.session.design.tiers.len(),
+    );
     present::show_frame(ui, views, frame, now.view_mode);
     views.seen = Some(now.clone());
     manip::frame_landed(ui, app, views, now.view_mode);
-    if stale && views.followup_for != Some(now.generation) {
-        views.followup_for = Some(now.generation);
-        views.force_replan = true;
-        return After::FollowUp;
+    super::surface_overlay::frame_landed(ui, app, views);
+    super::axis_overlay::frame_landed(ui, app, views);
+    After::Nothing
+}
+
+/// Plans the preview candidate: its design planned from the masts the run solved it with
+/// (`ReplanBasis::Current`), with no selected tier and no cut steps, at the live camera of
+/// `now`. The frame takes the same present path as any planned frame; the solve cache stays the
+/// open design's, so the next edit is still diffed against the open design. The first shown
+/// frame of a Design Paths preview candidate returns [`After::PathsPreviewed`] so `refresh`
+/// raises `PATHS_PREVIEWED`; a Trials row preview is quiet.
+fn replan_candidate(
+    ui: &AppWindow,
+    app: &WebApp,
+    views: &mut ViewsState,
+    now: &Seen,
+    design: &Rc<Design>,
+    masts: &[SolvedTier],
+) -> After {
+    let job = plan_job(ReplanInputs {
+        design: Arc::new((**design).clone()),
+        generation: now.generation,
+        basis: ReplanBasis::Current {
+            masts: masts.to_vec(),
+        },
+        camera: now.camera,
+        size: now.size,
+        selected_tier: None,
+        custom_materials: &app.custom_materials,
+        view_mode: now.view_mode,
+        tint_preform: now.tint_preform,
+        enlarged_panel: now.enlarged_panel,
+        cut_steps: None,
+    });
+    let planned = plan_for_theme(job, now.high_contrast);
+    let Some(frame) = views.pipeline.render_planned(planned) else {
+        return After::Nothing;
+    };
+    let empty = std::collections::BTreeSet::new();
+    let frame = reapply_overlay(views, frame, &empty, design.tiers.len());
+    present::show_frame(ui, views, frame, now.view_mode);
+    views.seen = Some(now.clone());
+    let raises_paths_preview = views.candidate.as_mut().is_some_and(|candidate| {
+        let notice = candidate.notice;
+        notice.first_frame_raises(&mut candidate.announced)
+    });
+    if raises_paths_preview {
+        return After::PathsPreviewed;
     }
     After::Nothing
 }
@@ -377,17 +519,21 @@ fn replan_now(
 const SLICE_TOO_LARGE_HINT: &str = "This design is too large to preview a slice on this page. Add the tier from the tier table instead.";
 
 /// The replan while the Slice tool holds a provisional tier. It plans the session's design
-/// (the committed design plus the new tier) under `PROVISIONAL_GENERATION`, so the frame
+/// (the committed design plus the new tier) under the session's provisional tag, so the frame
 /// stays out of the solve cache, and hands the solved masts back to the session. It chains
 /// from the session's masts when it has any, else from the committed masts plus the new
 /// tier's pinned mast. Only a design with neither is solved in full, and only when that is
 /// cheap enough for this page.
 fn replan_provisional(ui: &AppWindow, app: &WebApp, views: &mut ViewsState, now: &Seen) -> After {
-    let committed = views.cache.as_ref().map(|(_, masts)| masts.as_slice());
+    let committed = views
+        .cache
+        .as_ref()
+        .map(|(_, masts)| (views.cache_generation, masts.as_slice()));
     let Some(ProvisionalPlan {
         design,
         last_solved,
         dirty,
+        generation,
     }) = views.manip.provisional_inputs(committed)
     else {
         return After::Nothing;
@@ -402,24 +548,21 @@ fn replan_provisional(ui: &AppWindow, app: &WebApp, views: &mut ViewsState, now:
             .set_hint_text(SLICE_TOO_LARGE_HINT.into());
         return After::Nothing;
     }
-    let job = plan_job_with_cut_steps(
-        ReplanInputs {
-            design,
-            generation: PROVISIONAL_GENERATION,
-            basis,
-            camera: now.camera,
-            size: now.size,
-            selected_tier: now.selected_tier,
-            custom_materials: &app.custom_materials,
-            view_mode: now.view_mode,
-            show_preform: now.show_preform,
-            enlarged_panel: now.enlarged_panel,
-            tier_cutoff: MODEL_FINISHED,
-        },
-        now.cut_steps,
-    );
-    let planned = PreviewPipeline::plan(job, DEFAULT_PREVIEW_BUDGET, &PerfClock);
-    let stale = planned.stale;
+    let flat_tiers = design.tiers.len();
+    let job = plan_job(ReplanInputs {
+        design,
+        generation,
+        basis,
+        camera: now.camera,
+        size: now.size,
+        selected_tier: now.selected_tier,
+        custom_materials: &app.custom_materials,
+        view_mode: now.view_mode,
+        tint_preform: now.tint_preform,
+        enlarged_panel: now.enlarged_panel,
+        cut_steps: now.cut_steps,
+    });
+    let planned = plan_for_theme(job, now.high_contrast);
     let masts = planned
         .unsolvable_status
         .is_none()
@@ -429,47 +572,44 @@ fn replan_provisional(ui: &AppWindow, app: &WebApp, views: &mut ViewsState, now:
         return After::Nothing;
     };
     if let Some(masts) = masts {
-        views.manip.note_provisional_masts(masts);
+        views.manip.note_provisional_masts(generation, masts);
     }
-    let frame = reapply_overlay(views, frame, &now.multi_selected, false);
+    let frame = reapply_overlay(views, frame, &now.multi_selected, flat_tiers);
     present::show_frame(ui, views, frame, now.view_mode);
     views.seen = Some(now.clone());
     manip::frame_landed(ui, app, views, now.view_mode);
-    // A `Stale` frame drew the previous planes; one more replan (chained from the fresh
-    // masts it just noted) catches the picture up.
-    if views.manip.wants_followup(stale) {
-        views.force_replan = true;
-        return After::FollowUp;
-    }
+    super::surface_overlay::frame_landed(ui, app, views);
+    super::axis_overlay::frame_landed(ui, app, views);
     After::Nothing
 }
 
 /// A planned frame starts with no hover, click or multi-select highlight. This puts the
-/// current one back. Facet ids from an earlier generation may name other facets, so hover
-/// and the clicked facet are dropped when the generation moved. The multi-selection is
-/// re-resolved through the new frame's facet-to-tier table.
+/// current one back. Facet ids read from another facet numbering may name other facets, so
+/// hover and the clicked facet are dropped when the numbering of the frame is not the one
+/// they were read from; while it is the same they stay. The multi-selection is re-resolved
+/// through the new frame's facet-to-tier table; while pick mode is armed the lit ring's
+/// outline takes its place.
 fn reapply_overlay(
     views: &mut ViewsState,
     frame: RenderedFrame,
     multi_selected: &std::collections::BTreeSet<usize>,
-    generation_moved: bool,
+    flat_tiers: usize,
 ) -> RenderedFrame {
-    if generation_moved {
+    if views.overlay.numbering != Some(frame.numbering) {
         views.overlay.hovered = None;
-        views.overlay.selected_facet = None;
+        views.forget_picked_facet();
     }
-    views.overlay.multi_selected = facets_of_tiers(&frame.facet_tier, multi_selected);
-    if views.overlay == FacetOverlay::default() {
+    views.overlay.numbering = Some(frame.numbering);
+    views.retain_picks(&frame.tables);
+    let outline = manip::pick_outline(views)
+        .unwrap_or_else(|| facets_of_tiers(&frame.tables, flat_tiers, multi_selected));
+    views.overlay.multi_selected = outline;
+    if views.overlay.is_clear() {
         return frame;
     }
-    match views.pipeline.update_overlay(views.overlay.clone()) {
-        // An overlay frame reports neither staleness nor the planner's status; the
-        // planned frame's still describe what is on screen.
-        Some(overlaid) => RenderedFrame {
-            stale: frame.stale,
-            status: frame.status,
-            ..overlaid
-        },
-        None => frame,
-    }
+    // The overlay frame keeps the planned frame's status and dimming.
+    views
+        .pipeline
+        .update_overlay(views.overlay.clone())
+        .unwrap_or(frame)
 }

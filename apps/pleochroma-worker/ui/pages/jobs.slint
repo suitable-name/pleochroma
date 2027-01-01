@@ -6,9 +6,11 @@
 // `src/gui/pages/jobs.rs` fills the state from the coordinator status once a second and answers
 // the callbacks. Built from the coordinator kit (`../frame.slint`); parts the kit lacks are
 // local to this file.
-import { ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+import { MessageStrip } from "page_parts.slint";
 import { Theme, ShellState, KitIcon, KitIcons, KitIconButton, KitButton, KitCard, CIcons } from "../frame.slint";
 import { ActivateScope } from "../focus.slint";
+import { Th, Bar, KindChip, Modal, DialogButton } from "../parts.slint";
 
 /// One job. The Rust side formats every text.
 export struct JobRowData {
@@ -31,7 +33,7 @@ export struct JobRowData {
     state-text: string,
     /// 0.0 to 1.0.
     progress: float,
-    /// "63%", or "waiting" while queued.
+    /// "63 %", or "waiting" while queued.
     progress-text: string,
     /// "12 min ago".
     created: string,
@@ -47,18 +49,18 @@ export struct JobRowData {
 
 export global JobsState {
     /// The jobs matching the filter, running first, then queued, then the finished ones.
-    in-out property <[JobRowData]> jobs;
+    in property <[JobRowData]> jobs;
     /// The running jobs (the "Rendering now" card).
-    in-out property <[JobRowData]> running;
+    in property <[JobRowData]> running;
     /// Which filter is on: 0 all, 1 running, 2 queued, 3 done, 4 failed.
-    in-out property <int> filter: 0;
+    in property <int> filter: 0;
     /// How many jobs each filter shows.
     in property <int> count-all: 0;
     in property <int> count-running: 0;
     in property <int> count-queued: 0;
     in property <int> count-done: 0;
     in property <int> count-failed: 0;
-    /// "Results are kept 7 days · 4 of 256 jobs · 412 MB of 8 GB".
+    /// "Results are kept 7 days · 4 of 256 jobs · 412 MB of 8.0 GB".
     in property <string> storage-text;
     /// False when the jobs folder is not known.
     in property <bool> has-folder: false;
@@ -68,26 +70,25 @@ export global JobsState {
     /// Why an action is greyed out ("This session can only watch."), shown under the table.
     in property <string> denied-reason;
     /// The last failed action in plain words; empty when the last action worked.
-    in-out property <string> error;
+    in property <string> error;
+    /// The running job a "Cancel this render?" question is about (its id); empty when no
+    /// question is open. The Rust side opens it for a running job and closes it when that job
+    /// leaves the list or ends, so the answer can only ever cancel this job.
+    in-out property <string> cancel-id;
+    /// The label of that job, for the question.
+    in property <string> cancel-name;
 
     /// The owner picked a filter (the Rust side rebuilds the list).
     callback filter-changed(int);
-    /// Cancel the job with this id.
+    /// The owner pressed Cancel on the job with this id: a waiting job is cancelled at once, a
+    /// running one raises the question (`cancel-id`).
     callback cancel(string);
+    /// The owner confirmed the question for the job with this id.
+    callback cancel-confirmed(string);
     /// The owner confirmed Delete for the job with this id.
     callback delete(string);
     /// Open the jobs folder in the file manager.
     callback open-folder();
-}
-
-// A column heading.
-component Th inherits Text {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.6px;
-    color: Theme.text-muted;
-    vertical-alignment: center;
-    overflow: elide;
 }
 
 // A section heading above a card.
@@ -159,25 +160,6 @@ component StatePill inherits Rectangle {
     }
 }
 
-// A thin progress bar.
-component Bar inherits Rectangle {
-    in property <float> value: 0;
-    in property <int> state: 1;
-    height: 6px;
-    border-radius: 3px;
-    background: Theme.bg-input;
-    accessible-role: AccessibleRole.progress-indicator;
-    accessible-label: "Progress";
-    accessible-value: "" + Math.round(max(0.0, min(1.0, root.value)) * 100) + " percent";
-    Rectangle {
-        x: 0px;
-        width: root.width * max(0.0, min(1.0, root.value));
-        height: root.height;
-        border-radius: 3px;
-        background: root.state == 2 ? Theme.success : (root.state == 3 ? Theme.danger : (root.state == 4 ? Theme.text-muted : Theme.accent-cyan));
-    }
-}
-
 // The cancel or delete button at the end of a row.
 component RowAction inherits VerticalLayout {
     in property <JobRowData> data;
@@ -207,102 +189,10 @@ component RowAction inherits VerticalLayout {
     }
 }
 
-// A button of the confirmation dialog.
-component DialogButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> danger: false;
-    in property <bool> enabled: true;
-    /// Takes the keyboard focus when it appears (the safe button of a confirmation).
-    in property <bool> autofocus: false;
-    callback clicked();
-    height: 34px;
-    width: max(88px, lbl.preferred-width + 32px);
-    border-radius: 8px;
-    background: !root.enabled
-        ? (root.danger ? Theme.surface-disabled : transparent)
-        : (root.danger
-            ? (ta.has-hover ? Theme.danger-surface-hover : Theme.danger-surface)
-            : (ta.has-hover ? Theme.bg-card-hover : Theme.bg-card));
-    border-width: btn-fs.has-focus ? 2px : 1px;
-    border-color: btn-fs.has-focus ? Theme.accent-cyan-hover : (root.danger && root.enabled ? Theme.danger-border : Theme.border-medium);
-    accessible-role: AccessibleRole.button;
-    accessible-label: root.text;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled {
-            root.clicked();
-        }
-    }
-    btn-fs := ActivateScope {
-        enabled: root.enabled;
-        autofocus: root.autofocus;
-        activated => { root.clicked(); }
-    }
-    lbl := Text {
-        text: root.text;
-        font-size: 13px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        color: !root.enabled ? Theme.text-disabled : (root.danger ? Theme.danger : Theme.text-primary);
-    }
-    ta := TouchArea {
-        enabled: root.enabled;
-        clicked => {
-            root.clicked();
-        }
-    }
-}
-
-// A modal card with a dimmed backdrop; a click on the backdrop closes it.
-component Modal inherits Rectangle {
-    /// The dialog's accessible name.
-    in property <string> label;
-    callback dismissed();
-    background: Colors.black.with-alpha(0.55);
-    TouchArea {
-        clicked => {
-            root.dismissed();
-        }
-    }
-    // Escape closes the dialog from any control inside it.
-    FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                root.dismissed();
-                return accept;
-            }
-            return reject;
-        }
-
-        Rectangle {
-            width: min(420px, root.width - 32px);
-            height: card.preferred-height;
-            border-radius: 12px;
-            background: Theme.popup-surface;
-            border-width: 1px;
-            border-color: Theme.border-medium;
-            drop-shadow-blur: 24px;
-            drop-shadow-color: Theme.shadow-heavy;
-            drop-shadow-offset-y: 8px;
-            accessible-role: AccessibleRole.groupbox;
-            accessible-label: root.label;
-            // Swallows clicks inside the card.
-            TouchArea { }
-            card := VerticalLayout {
-                padding: 20px;
-                spacing: 14px;
-                @children
-            }
-        }
-    }
-}
-
 // The header of the job table.
 component JobHead inherits Rectangle {
     in property <bool> show-size: true;
     in property <bool> show-samples: true;
-    in property <bool> show-progress: true;
     in property <bool> show-created: true;
     height: 36px;
     HorizontalLayout {
@@ -314,7 +204,7 @@ component JobHead inherits Rectangle {
         if root.show-size: Th { width: 96px; text: "SIZE"; }
         if root.show-samples: Th { width: 76px; text: "SAMPLES"; }
         Th { width: 88px; text: "STATE"; }
-        if root.show-progress: Th { width: 150px; text: "PROGRESS"; }
+        Th { width: 150px; text: "PROGRESS"; }
         if root.show-created: Th { width: 112px; text: "CREATED"; }
         Rectangle { width: 36px; }
     }
@@ -326,7 +216,6 @@ component JobRow inherits Rectangle {
     in property <bool> first: false;
     in property <bool> show-size: true;
     in property <bool> show-samples: true;
-    in property <bool> show-progress: true;
     in property <bool> show-created: true;
     in property <bool> can-cancel: true;
     in property <bool> can-delete: true;
@@ -392,7 +281,7 @@ component JobRow inherits Rectangle {
             alignment: center;
             StatePill { state: root.data.state; text: root.data.state-text; }
         }
-        if root.show-progress: HorizontalLayout {
+        HorizontalLayout {
             width: 150px;
             spacing: 8px;
             VerticalLayout {
@@ -458,16 +347,8 @@ component RunningRow inherits Rectangle {
         padding-left: 16px;
         padding-right: 16px;
         spacing: 14px;
-        VerticalLayout {
-            width: 28px;
-            alignment: center;
-            Rectangle {
-                height: 28px;
-                border-radius: 8px;
-                background: Theme.accent-cyan-surface;
-                KitIcon { x: 5px; y: 5px; d: CIcons.phone; size: 18px; ink: Theme.accent-cyan; }
-            }
-        }
+        // The owner may be a phone or a computer, so the chip shows the render, not a device.
+        KindChip { icon: CIcons.chip; label: "Render in progress"; }
         VerticalLayout {
             horizontal-stretch: 3;
             min-width: 80px;
@@ -534,28 +415,22 @@ export component JobsPage inherits Rectangle {
     property <bool> show-size: root.width >= 900px;
     property <bool> show-samples: root.width >= 780px;
     property <bool> show-created: root.width >= 700px;
-    property <bool> show-progress: root.width >= 560px;
     property <bool> show-route: root.width >= 760px;
     property <int> count: JobsState.jobs.length;
     property <int> running-count: JobsState.running.length;
 
     background: transparent;
 
+    VerticalLayout {
+        // A failed action stays in view whatever the page is scrolled to.
+        if JobsState.error != "": MessageStrip { text: JobsState.error; }
     ScrollView {
-        width: root.width;
-        height: root.height;
+        vertical-stretch: 1;
         content-width: root.width;
         VerticalLayout {
             padding: 24px;
             spacing: 14px;
             alignment: start;
-
-            if JobsState.error != "": Text {
-                text: JobsState.error;
-                font-size: 12px;
-                color: Theme.danger;
-                wrap: word-wrap;
-            }
 
             HorizontalLayout {
                 spacing: 8px;
@@ -611,29 +486,30 @@ export component JobsPage inherits Rectangle {
             }
 
             if root.count > 0: KitCard {
-                height: 36px + root.count * 54px;
+                // Only the rows in view are built; more than eight scroll inside the card.
+                height: 36px + min(root.count, 8) * 54px;
                 VerticalLayout {
                     JobHead {
                         show-size: root.show-size;
                         show-samples: root.show-samples;
-                        show-progress: root.show-progress;
                         show-created: root.show-created;
                     }
-                    for job[i] in JobsState.jobs: JobRow {
-                        data: job;
-                        first: i == 0;
-                        show-size: root.show-size;
-                        show-samples: root.show-samples;
-                        show-progress: root.show-progress;
-                        show-created: root.show-created;
-                        can-cancel: JobsState.can-cancel;
-                        can-delete: JobsState.can-delete;
-                        cancel-requested => {
-                            JobsState.cancel(job.id);
-                        }
-                        delete-requested => {
-                            root.delete-name = job.label;
-                            root.delete-id = job.id;
+                    ListView {
+                        for job[i] in JobsState.jobs: JobRow {
+                            data: job;
+                            first: i == 0;
+                            show-size: root.show-size;
+                            show-samples: root.show-samples;
+                            show-created: root.show-created;
+                            can-cancel: JobsState.can-cancel;
+                            can-delete: JobsState.can-delete;
+                            cancel-requested => {
+                                JobsState.cancel(job.id);
+                            }
+                            delete-requested => {
+                                root.delete-name = job.label;
+                                root.delete-id = job.id;
+                            }
                         }
                     }
                 }
@@ -678,13 +554,59 @@ export component JobsPage inherits Rectangle {
             }
         }
     }
+    }
+
+    // Cancel of a running job, with a confirmation: the picture rendered so far is lost.
+    if JobsState.cancel-id != "": Modal {
+        label: "Cancel render";
+        dismissed => {
+            JobsState.cancel-id = "";
+        }
+        shell-closed => {
+            JobsState.cancel-id = "";
+        }
+        Text {
+            text: "Cancel \"" + JobsState.cancel-name + "\"?";
+            font-size: 15px;
+            font-weight: 650;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "The render stops and the picture rendered so far is thrown away. This cannot be undone.";
+            font-size: 13px;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            DialogButton {
+                text: "Keep rendering";
+                autofocus: true;
+                clicked => {
+                    JobsState.cancel-id = "";
+                }
+            }
+            DialogButton {
+                text: "Cancel render";
+                kind: 2;
+                enabled: JobsState.can-cancel;
+                clicked => {
+                    JobsState.cancel-confirmed(JobsState.cancel-id);
+                    JobsState.cancel-id = "";
+                }
+            }
+        }
+    }
 
     // Delete, with a confirmation.
     if root.delete-id != "": Modal {
         label: "Delete job";
-        width: root.width;
-        height: root.height;
         dismissed => {
+            root.delete-id = "";
+        }
+        shell-closed => {
             root.delete-id = "";
         }
         Text {
@@ -712,7 +634,7 @@ export component JobsPage inherits Rectangle {
             }
             DialogButton {
                 text: "Delete job";
-                danger: true;
+                kind: 2;
                 enabled: JobsState.can-delete;
                 clicked => {
                     JobsState.delete(root.delete-id);

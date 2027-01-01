@@ -48,13 +48,13 @@ pub use facet_surface::{
     DEFAULT_GROUND_ALPHA, DEFAULT_SCRATCH_STRENGTH, FacetSurface, PolishPreset, SurfaceKind,
     effective_anisotropy, halo_alpha,
 };
-pub use finishes::merged_facet_finishes;
+pub use finishes::{PreparedSurface, merged_facet_finishes};
 pub use ggx::GgxLobe;
 pub use ground::{GroundCtx, GroundFrame, GroundInterface, GroundParams, GroundSample};
 pub use sweep::{FacetingMachine, ScratchBasis, SweepPreset, SweepRange};
 
 pub(crate) use edge::EdgeBand;
-pub(crate) use ground::apply_ground_bounce;
+pub(crate) use ground::{GroundBounce, apply_ground_bounce};
 
 // The tracer's one unit-draw form (`sampling::unit_draw`), kept reachable as `surface::unit_draw`
 // for the surface hooks and for `renderer::path_cache`.
@@ -102,7 +102,7 @@ impl SurfaceScene<'static> {
 }
 
 impl SurfaceScene<'_> {
-    /// `true` when nothing in the scene departs from a perfect polish.
+    /// `true` for an empty structured table and no abraded edge.
     #[must_use]
     pub fn is_ideal(&self) -> bool {
         self.facet_surfaces.is_empty() && !self.edge.active()

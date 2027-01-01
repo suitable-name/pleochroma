@@ -5,39 +5,72 @@
 //! `ClientMessage::RenderRequest`/`ClientMessage::TiltCurvesRequest` too -- until the peer closes
 //! the connection. See `crate::serve`'s module docs for the full architecture this participates in.
 //!
-//! - this file: what both build modes share (refusals, the library dispatch) and the
-//!   library-only build's whole handler;
+//! - this file: what both build modes share (refusals, the library dispatch);
+//! - `library_only` (library-only builds): the library-only build's whole handler. Its replies
+//!   are written through the same [`ReplyWrites`](crate::serve::ReplyWrites) as a `worker`
+//!   build's, one deadline for the whole of each;
 //! - [`worker`] (`worker` builds): the viewer-side handshake and `WELCOME` (including the
 //!   coordinator's `WELCOME` advertisement);
 //! - [`requests`] (`worker` builds): the post-`WELCOME` request loop -- independent of
 //!   who dialled, so `serve`'s accept path and `join`'s dial path share it;
+//! - `next_message` and `hdr_prepare` (`worker` builds): what [`requests`] shares with the
+//!   batch session -- reading and sorting the next message, and resolving an HDR map before a
+//!   request is served;
+//! - `link` (`worker` builds): the connection's adaptive payload link;
+//! - `in_flight` (`worker` builds): what every long request answers to a message that arrives
+//!   meanwhile -- a `PONG`, a refusal naming the request, a consumed payload;
+//! - `watch` (`worker` builds): what the requests that run on a helper thread share -- the
+//!   write bound, the error reply, and the loop that serves the helper while it watches the
+//!   socket;
 //! - [`batch`] (`worker` builds): batched preview requests, answered with finished PNGs on a
 //!   persistent connection;
 //! - `live_pass` (`adaptive-sampling` builds): adaptive live passes, one chunk of an adaptive
-//!   pass per request; without the feature [`requests`] refuses them;
-//! - `beam_tiles` (`beam` builds): whole beam tiles on the own lane; without the feature
-//!   [`requests`] refuses them.
+//!   pass per request; without the feature [`requests`] refuses them.
+//!
+//! Every single reply of a connection (a `PONG`, a library reply, a refusal, a `WELCOME`) is
+//! written by [`ReplyWrites`](crate::serve::ReplyWrites), never by a plain write to the stream;
+//! the rules test (`tests/rules/reply_writes.rs`) fails on a plain reply write in this folder.
 
 use super::library::LibraryHandle;
-use pleochroma_net::messages::{ClientMessage, ErrorMsg, NetError, error_codes};
-#[cfg(not(feature = "worker"))]
-use pleochroma_net::messages::{PayloadEncoding, PeerRole, Welcome};
-#[cfg(feature = "worker")]
-use std::io::Write;
-#[cfg(not(feature = "worker"))]
-use std::io::{Read, Write};
-use std::net::SocketAddr;
+use crate::{
+    blocks::{
+        clock::Clock,
+        deadline_stream::{TimeoutRead, TimeoutWrite},
+    },
+    serve::ReplyWrites,
+};
+use pleochroma_net::messages::{ClientMessage, ErrorMsg, Inbound, NetError, error_codes};
+use std::{
+    io::{Read, Write},
+    net::SocketAddr,
+    time::Duration,
+};
 
 #[cfg(feature = "worker")]
 mod batch;
-#[cfg(feature = "beam")]
-mod beam_tiles;
+pub(super) mod discard;
+#[cfg(feature = "worker")]
+mod hdr_prepare;
+#[cfg(feature = "worker")]
+mod in_flight;
+#[cfg(not(feature = "worker"))]
+mod library_only;
+#[cfg(test)]
+mod library_reply_tests;
 #[cfg(feature = "worker")]
 mod link;
 #[cfg(feature = "adaptive-sampling")]
 mod live_pass;
 #[cfg(feature = "worker")]
+mod next_message;
+#[cfg(feature = "worker")]
+mod render_check;
+#[cfg(all(test, feature = "worker"))]
+mod reply_deadline_tests;
+#[cfg(feature = "worker")]
 mod requests;
+#[cfg(feature = "worker")]
+mod watch;
 #[cfg(feature = "worker")]
 mod worker;
 
@@ -72,6 +105,14 @@ pub(super) const NO_RENDER_CAPACITY_CODE: u32 = error_codes::NO_RENDER_CAPACITY;
 pub(super) const CONNECTION_LIMIT_REACHED_CODE: u32 = error_codes::CONNECTION_LIMIT_REACHED;
 
 #[cfg(feature = "worker")]
+pub use batch::{
+    BatchPipeline, Outgoing, Pipeline, PipelineEnv, QueuedBatch, check_item, serve_batch_session,
+};
+#[cfg(feature = "worker")]
+pub use in_flight::{LibraryMode, answer_in_flight};
+#[cfg(not(feature = "worker"))]
+pub use library_only::{ClearHandshakeTimeout, handle_connection};
+#[cfg(feature = "worker")]
 pub use link::{LinkSettings, is_loopback_peer};
 #[cfg(feature = "worker")]
 pub use requests::{RequestContext, serve_requests};
@@ -97,8 +138,9 @@ pub use worker::{
 /// call this only after [`super::tls::accept_tls`] has completed, so an unauthenticated peer
 /// learns nothing about capacity. The loopback plaintext listener has no authentication step,
 /// so it calls this at once.
-pub fn refuse_for_capacity<S: Write>(
+pub fn refuse_for_capacity<S: Write + TimeoutWrite, C: Clock>(
     stream: &mut S,
+    replies: &ReplyWrites<C>,
     peer: Option<SocketAddr>,
     active: usize,
     max: usize,
@@ -106,8 +148,9 @@ pub fn refuse_for_capacity<S: Write>(
     tracing::info!(
         "connection {peer:?}: refusing -- at capacity ({active}/{max} active connections; see --max-connections)"
     );
-    let _ = pleochroma_net::messages::write_message(
+    let _ = replies.message(
         stream,
+        "connection refusal",
         &ErrorMsg {
             code: CONNECTION_LIMIT_REACHED_CODE,
             message: format!(
@@ -120,53 +163,42 @@ pub fn refuse_for_capacity<S: Write>(
     );
 }
 
-/// Dispatches `ClientMessage::Library` to [`LibraryHandle::handle`] and writes
-/// its reply directly (plain request/response, never a `StreamEvent` stream). A
-/// `Cancel` with nothing currently streaming is logged and ignored. Shared by both
-/// build modes.
+/// Answers one message on a connection that serves no request: `Cancel` and a `Ping` are
+/// answered or logged, `ClientMessage::Library` goes to [`LibraryHandle::handle`] whose reply
+/// is written directly (plain request/response, never a `StreamEvent` stream), a payload frame
+/// nobody asked for is consumed, and every request is refused with
+/// `NO_RENDER_CAPACITY` in its own reply family, naming its `request_id`. Shared by both build
+/// modes, and by the library-only pairing of a `worker` build.
 ///
 /// `db` is `None` on a `join`ed worker's connection: a render worker serves no library
 /// (the coordinator does), so a `Library` request gets a `LibraryResponse::Error`. Any
 /// other connection passes its [`LibraryHandle`], which opens the database here, on the
 /// connection's first `Library` request.
 ///
+/// The `PONG`, the library reply and the refusal are written through `replies`: one deadline
+/// for the whole reply, the write bound it restores put back afterwards.
+///
 /// # Errors
 ///
-/// Returns [`NetError`] for a transport-level failure.
-#[allow(
-    unreachable_patterns,
-    clippy::match_wildcard_for_single_variants,
-    reason = "the final arm must stay a wildcard: it matches ClientMessage::RenderRequest and \
-              ClientMessage::TiltCurvesRequest only when pleochroma-net's `render` feature is on. \
-              That is a DIFFERENT crate's flag from this one's `worker` -- this crate has no \
-              feature of its own named `render` at all, so `#[cfg(feature = \"render\")]` inside \
-              THIS crate is always false regardless of whether pleochroma-net's variants actually \
-              exist (cargo unifies features workspace-wide, so `apps/pleochroma-cut` turning \
-              pleochroma-net's `render` on can leave this crate's own `worker` feature off while the \
-              variants are still genuinely in scope -- confirmed by `cargo check -p pleochroma-worker \
-              --features worker`, which fails to compile a two-cfg-arm version of this match with \
-              exactly the \"unexpected cfg condition value: render\" + \"non-exhaustive patterns\" \
-              pair this comment replaces). Spelling the variants out, as clippy suggests, fails to \
-              compile in a true library-only build (no other workspace member pulling `render` in \
-              at all) where neither variant exists; the wildcard is correct in every build. Kept \
-              as `allow` (not `expect`) because firing is conditional on that feature -- \
-              unconditionally expecting it would warn on every build where the variants ARE \
-              nameable."
-)]
-pub fn handle_non_render_message<S: Write>(
+/// Returns [`NetError`] for a transport-level failure, `TimedOut` at the deadline of a reply.
+pub fn handle_non_render_message<S, C>(
     stream: &mut S,
     msg: &ClientMessage,
     db: Option<&LibraryHandle>,
-) -> Result<(), NetError> {
-    match msg {
-        ClientMessage::Cancel(c) => {
+    replies: &ReplyWrites<C>,
+) -> Result<(), NetError>
+where
+    S: Read + Write + TimeoutRead + TimeoutWrite,
+    C: Clock,
+{
+    match msg.inbound() {
+        Inbound::Cancel(request_id) => {
             tracing::debug!(
-                "received CANCEL for request_id={} with no request currently streaming on this connection -- ignoring",
-                c.request_id
+                "received CANCEL for request_id={request_id} with no request currently streaming on this connection -- ignoring"
             );
             Ok(())
         }
-        ClientMessage::Library(req) => {
+        Inbound::Library(req) => {
             let response = db.map_or_else(
                 || {
                     pleochroma_net::library::LibraryResponse::Error(ErrorMsg {
@@ -181,168 +213,137 @@ pub fn handle_non_render_message<S: Write>(
                 },
                 |library| library.handle(req),
             );
-            pleochroma_net::messages::write_message(stream, &response)
+            // A file reply (up to `MAX_FILE_REPLY_BYTES`) is encoded straight into the socket:
+            // it is held once, never beside a second copy of its own encoding.
+            replies.library(stream, &response)
         }
-        // The wildcard is the only correct choice here (see the `#[allow]` reason above).
-        // It always replies `StreamEvent::Error`, even to a `TiltCurvesRequest`: a mismatch
-        // for that reader, but this arm is reached only without `worker`, where the peer has
-        // already seen the absent capability.
-        _ => {
+        Inbound::Ping(nonce) => replies.pong(stream, nonce),
+        // An asset or a contribution nobody asked for: its payload frame is consumed so the
+        // next read starts at a message again; zones are dropped.
+        Inbound::Unsolicited => replies.discard(stream, msg),
+        Inbound::Request(kind) => {
             tracing::warn!(
-                "received a RenderRequest or TiltCurvesRequest, but this worker advertises no \
-                 render/tilt-curve capacity (built without its `worker` feature) -- replying \
-                 with a protocol error"
+                request_id = ?kind.request_id,
+                "received a {}, but this worker advertises no render/tilt-curve capacity (built \
+                 without its `worker` feature) -- refusing it",
+                kind.name
             );
-            pleochroma_net::messages::write_message(
+            replies.refuse(
                 stream,
-                &pleochroma_net::messages::StreamEvent::Error(pleochroma_net::messages::ErrorMsg {
-                    code: NO_RENDER_CAPACITY_CODE,
-                    message: "this worker serves the design library only and cannot render or \
-                              compute tilt curves; its WELCOME advertises both capacities as \
-                              absent"
-                        .to_string(),
-                    // `msg` is only known to be a RenderRequest/TiltCurvesRequest by
-                    // exclusion here (see the `#[allow]` reason above); naming its
-                    // request_id would need the same feature-gated match this arm
-                    // deliberately avoids.
-                    request_id: None,
-                }),
+                msg,
+                (
+                    NO_RENDER_CAPACITY_CODE,
+                    "this worker serves the design library only and cannot render or compute tilt \
+                     curves; its WELCOME advertises both capacities as absent",
+                ),
             )
         }
     }
 }
 
-/// True if `e` is a socket read timeout elapsing. The `WriteZero` member is what a TLS
-/// stream reports when the inner I/O of a read times out (see
-/// `stream_emit::is_stream_timeout`, which this build cannot reach).
-#[cfg(not(feature = "worker"))]
-fn is_idle_timeout(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock
-            | std::io::ErrorKind::TimedOut
-            | std::io::ErrorKind::WriteZero
-    )
-}
-
-/// Reads and dispatches the peer's next post-handshake message. `Cancel`/`Library` are
-/// handled inline and the loop continues; a clean EOF ends the connection. Each read is
-/// bounded in size ([`pleochroma_net::messages::read_control_message`]) and in time (the
-/// [`pleochroma_net::framing::IDLE_READ_TIMEOUT`] that [`ClearHandshakeTimeout`] arms).
+/// Reads the next control message of a library-only connection, whose read timeout is armed at
+/// `idle`: `Ok(None)` when the peer closed between messages or sent nothing for the idle deadline
+/// (logged as `what`), a message otherwise.
+///
+/// The first byte is read on its own, so a timeout BEFORE a frame is told from one INSIDE it: the
+/// first is the idle close, the second an error (the frame was half consumed).
 ///
 /// # Errors
 ///
-/// Returns [`NetError`] for a transport-level failure. `Ok(None)` (not an error) for a
-/// clean EOF, and for a connection that sent nothing for the idle timeout, which is
-/// closed with a logged reason.
-#[cfg(not(feature = "worker"))]
-fn serve_until_render_request_or_eof<S: Read + Write>(
+/// [`NetError`] for every failure, including a timeout after the first byte of a frame.
+pub(super) fn read_library_message<S: Read + Write + TimeoutWrite, C: Clock>(
     stream: &mut S,
-    db: &LibraryHandle,
-) -> Result<Option<std::convert::Infallible>, NetError> {
-    loop {
-        let msg: ClientMessage = match pleochroma_net::messages::read_control_message(stream) {
-            Ok(m) => m,
-            Err(NetError::Framing(pleochroma_net::framing::FramingError::Io(e)))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                return Ok(None);
-            }
-            Err(NetError::Framing(pleochroma_net::framing::FramingError::Io(e)))
-                if is_idle_timeout(&e) =>
-            {
-                tracing::info!(
-                    "closing a library-only connection that sent nothing for {} s (idle timeout)",
-                    pleochroma_net::framing::IDLE_READ_TIMEOUT.as_secs()
-                );
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-        handle_non_render_message(stream, &msg, Some(db))?;
+    replies: &ReplyWrites<C>,
+    what: &str,
+    idle: Duration,
+) -> Result<Option<ClientMessage>, NetError> {
+    use pleochroma_net::framing::FramingError;
+    // The read timeout is already armed at `idle` for the whole connection, so the timeout
+    // setter has nothing to do and both waits are `idle`.
+    match crate::poll::poll_control_frame_unanswered(stream, idle, idle, |_, _| Ok(())) {
+        Ok(Some(payload)) => pleochroma_net::messages::decode_control_frame(&payload).map(Some),
+        Ok(None) => {
+            tracing::info!(
+                "closing {what} that sent nothing for {} s (idle timeout)",
+                idle.as_secs()
+            );
+            Ok(None)
+        }
+        // The peer closed between messages.
+        Err(FramingError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => {
+            crate::poll::refuse_oversized_frame(stream, &e, replies);
+            Err(e.into())
+        }
     }
 }
 
-/// Ends the pre-`HELLO` deadline once `HELLO` has arrived.
-///
-/// It swaps the accept loop's deadline
-/// on the raw socket for [`pleochroma_net::framing::IDLE_READ_TIMEOUT`], so a silent peer
-/// cannot hold a connection slot forever, and makes writes blocking again. This is the
-/// library-only build's counterpart of `stream_emit::TimeoutRead`/`TimeoutWrite`, which
-/// `stream_emit` provides only under the `worker` feature. Implemented for the two transports
-/// the accept loop hands to [`handle_connection`]: a plain `TcpStream`, or one wrapped in
-/// mutual TLS.
-#[cfg(not(feature = "worker"))]
-pub trait ClearHandshakeTimeout {
-    /// Best-effort, like `serve::tune_accepted_socket`: a failed `set_*_timeout` call is
-    /// swallowed rather than turned into a connection-ending error, since the loop ahead
-    /// works fine either way -- it would just keep the previous deadline.
-    fn clear_handshake_timeout(&mut self);
-}
-
-#[cfg(not(feature = "worker"))]
-impl ClearHandshakeTimeout for std::net::TcpStream {
-    fn clear_handshake_timeout(&mut self) {
-        let _ = self.set_read_timeout(Some(pleochroma_net::framing::IDLE_READ_TIMEOUT));
-        let _ = self.set_write_timeout(None);
+/// The loop that never returns a render request has no name that says it does and no
+/// optional never-type result with a second, impossible outcome. The behaviour of the loop (a clean close and
+/// an idle close end `Ok(())`, a timeout inside a frame is an error) is pinned by
+/// `library_loop_tests` here and in `worker.rs`; this pins the two spellings that must not come
+/// back, in every build.
+#[cfg(test)]
+mod loop_naming_tests {
+    /// The library-only loop is named for what it does and returns nothing but its failure, and
+    /// the module list at the top of this file names the payload link. Fails when the loop is
+    /// renamed, gains a result value or the list loses the entry.
+    #[test]
+    fn the_library_only_loop_returns_unit_and_the_module_list_names_link() {
+        let loop_source = include_str!("library_only.rs").replace('\r', "");
+        let signature = concat!(
+            "fn serve_library_until",
+            "_closed<S, C>(\n    stream: &mut S,\n    db: &LibraryHandle,\n    idle: Duration,\n    \
+             replies: &ReplyWrites<C>,\n) -> Result<(), NetError>\n"
+        );
+        assert!(loop_source.contains(signature), "{signature}");
+        let listed = concat!("\n//! - `li", "nk` (`worker` builds)");
+        assert!(include_str!("mod.rs").replace('\r', "").contains(listed));
     }
-}
 
-#[cfg(not(feature = "worker"))]
-impl ClearHandshakeTimeout for rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
-    fn clear_handshake_timeout(&mut self) {
-        let _ = self
-            .sock
-            .set_read_timeout(Some(pleochroma_net::framing::IDLE_READ_TIMEOUT));
-        let _ = self.sock.set_write_timeout(None);
-    }
-}
-
-/// Handles one viewer connection end to end on a library-only build (no `worker`
-/// feature).
-///
-/// `HELLO`/`WELCOME` (`WELCOME::render` always `None`, so no build-compatibility check
-/// runs), then a loop dispatching `Cancel`/`Library` messages until the peer closes the
-/// connection. Only a `HELLO` protocol-version mismatch or a role this viewer port does
-/// not serve (claimed, or certified by `cert_role` -- see `super::handshake`) is refused.
-/// No radiance ever flows, so `payload_encoding` is always `Raw`.
-///
-/// # Errors
-///
-/// Returns [`NetError`] for a transport-level failure.
-#[cfg(not(feature = "worker"))]
-pub fn handle_connection<S: Read + Write + ClearHandshakeTimeout>(
-    mut stream: S,
-    db: &LibraryHandle,
-    cert_role: Option<PeerRole>,
-) -> Result<(), NetError> {
-    let check = super::handshake::read_and_check_hello(&mut stream, PeerRole::Viewer, cert_role)?;
-    // HELLO has arrived -- the pre-protocol deadline (`serve::HANDSHAKE_TIMEOUT`) has
-    // done its job. Swap it for the idle read deadline before anything below relies on it.
-    stream.clear_handshake_timeout();
-
-    match check {
-        super::handshake::HelloCheck::Accepted(hello) => tracing::debug!(
-            "library-only pairing; the viewer's payload encodings {:?} are moot here \
-             (no radiance ever flows)",
-            hello.accept_encodings
-        ),
-        super::handshake::HelloCheck::Refused(refusal) => {
-            super::handshake::send_refusal(&mut stream, &refusal);
-            return Ok(());
+    /// The read, end-of-file and idle-timeout step of the library loops exists once:
+    /// `read_library_message` here, called by both builds' library loops. Fails when one of them
+    /// reads its frames itself again.
+    #[test]
+    fn the_library_loops_read_through_the_one_shared_step() {
+        let call = concat!("read_library", "_message(");
+        let own_read = concat!("poll_control", "_frame");
+        for (file, source) in [
+            (
+                "connection/library_only.rs",
+                include_str!("library_only.rs"),
+            ),
+            ("connection/worker.rs", include_str!("worker.rs")),
+        ] {
+            assert!(source.contains(call), "{file} reads on its own");
+            assert!(!source.contains(own_read), "{file} polls frames itself");
         }
     }
 
-    let welcome = Welcome::new(
-        pleochroma_net::handshake::UNKNOWN_BUILD_HASH,
-        pleochroma_net::handshake::UNKNOWN_BUILD_HASH,
-        None,
-        true,
-        false,
-        None,
-        PayloadEncoding::Raw,
-    );
-    pleochroma_net::messages::write_message(&mut stream, &welcome)?;
+    /// The batch tests once built a message and asserted its own variant, which tests nothing
+    /// of this crate. Fails when that assertion returns.
+    #[test]
+    fn the_batch_tests_assert_no_variant_of_their_own_making() {
+        let tautology = concat!(
+            "assert!(matches!(message, ClientMessage::",
+            "BatchRenderRequest(_)))"
+        );
+        assert!(!include_str!("batch/tests.rs").contains(tautology));
+    }
 
-    serve_until_render_request_or_eof(&mut stream, db)?.map_or(Ok(()), |never| match never {})
+    /// Fails when the stale name or the optional never-type result returns to either file.
+    #[test]
+    fn the_library_loops_carry_no_stale_name_and_no_impossible_outcome() {
+        let stale_name = concat!("serve_until_render", "_request_or_eof");
+        let impossible = concat!("Option<std::convert::", "Infallible>");
+        let impossible_short = concat!("Option<", "Infallible>");
+        for (file, source) in [
+            ("connection/mod.rs", include_str!("mod.rs")),
+            ("connection/worker.rs", include_str!("worker.rs")),
+        ] {
+            for banned in [stale_name, impossible, impossible_short] {
+                assert!(!source.contains(banned), "{file} still has `{banned}`");
+            }
+        }
+    }
 }

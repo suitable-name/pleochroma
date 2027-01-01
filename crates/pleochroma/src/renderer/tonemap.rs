@@ -1,11 +1,12 @@
 //! Parallel batched CIE XYZ -> sRGB tone-mapping.
 //!
 //! `xyz_to_srgb_gamma` is costly and a full frame is tone-mapped on every progressive redraw,
-//! so the conversion runs on parallel slice chunks rather than on one thread.
+//! so the conversion runs on parallel slice chunks rather than on one thread. The calling
+//! thread takes part ([`crate::share_out`]).
 //!
 //! Each output pixel is a pure function of one input pixel (there is no stencil, unlike the
-//! A-Trous denoiser), so flat contiguous slice chunks under `std::thread::scope` give
-//! bit-identical output for any chunking or thread count.
+//! A-Trous denoiser), so flat contiguous slice chunks give bit-identical output for any
+//! chunking or thread count.
 //!
 //! The scale applied to each XYZ value before tone-mapping is a parameter of
 //! [`tonemap_to_rgba_with_threads`].
@@ -20,12 +21,12 @@
 //! viewer's still export and tilt video and a server's "final picture only" request share one
 //! code path: the same float sum gives byte-identical PNGs in both.
 
-#[path = "live_cpu_budget.rs"]
 pub mod live_cpu_budget;
 
 use crate::{
-    color::{ColorSpace, ToneMap, highlight_rule},
+    color::{ColorSpace, HighlightRule, ToneMap, highlight_rule},
     optics::raytracer::xyz_to_srgb_gamma,
+    share_out::share_out,
 };
 use glam::Vec3;
 
@@ -45,17 +46,16 @@ pub const fn effective_thread_count(_threads: usize) -> usize {
 
 /// Resolves a `--threads`-style argument to an actual thread count.
 ///
-/// `0` ("let the OS decide") becomes the OS's available parallelism (falling back to 8). The
-/// result is capped by `live_cpu_budget::limit`.
+/// `0` ("let the OS decide") becomes the OS's available parallelism (falling back to 8); any
+/// other value is returned as given. The result depends on the argument and the machine only: a
+/// caller that must leave cores to another stage passes its share.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn effective_thread_count(threads: usize) -> usize {
     if threads == 0 {
-        live_cpu_budget::limit(
-            std::thread::available_parallelism().map_or(8, std::num::NonZero::get),
-        )
+        std::thread::available_parallelism().map_or(8, std::num::NonZero::get)
     } else {
-        live_cpu_budget::limit(threads)
+        threads
     }
 }
 
@@ -63,6 +63,19 @@ pub fn effective_thread_count(threads: usize) -> usize {
 /// size is converted inline. Each pixel is a pure function of its own input, so the chunking
 /// never changes the output.
 const MIN_PIXELS_PER_CHUNK: usize = 4096;
+
+/// Pixels per scoped thread when `pixels` are split across `threads` (0 counts as 1): an even
+/// split, but never fewer than [`MIN_PIXELS_PER_CHUNK`]. A result of at least `pixels` means
+/// "run inline, spawn nothing".
+pub(crate) const fn pixels_per_chunk(pixels: usize, threads: usize) -> usize {
+    let threads = if threads == 0 { 1 } else { threads };
+    let even = pixels.div_ceil(threads);
+    if even > MIN_PIXELS_PER_CHUNK {
+        even
+    } else {
+        MIN_PIXELS_PER_CHUNK
+    }
+}
 
 /// Tone-maps one pixel (`xyz` first multiplied by `scale`) to sRGB RGBA8.
 ///
@@ -78,10 +91,17 @@ pub fn tonemap_pixel(xyz: Vec3, scale: f32) -> [u8; 4] {
 /// The adaptive-sampling error metric uses it, so noise below one display step still counts.
 #[must_use]
 pub fn tonemap_pixel_unquantized(xyz: Vec3, scale: f32) -> [f32; 3] {
+    tonemap_pixel_unquantized_under(xyz, scale, highlight_rule())
+}
+
+/// [`tonemap_pixel_unquantized`] under an explicit highlight rule instead of the process-wide
+/// one, so a caller (and a test) can fix the rule it judges by.
+#[must_use]
+pub fn tonemap_pixel_unquantized_under(xyz: Vec3, scale: f32, rule: HighlightRule) -> [f32; 3] {
     ColorSpace::Srgb.encode_unquantized_with(
         xyz * scale,
         ToneMap::AcesFilmic { exposure: 1.0 },
-        highlight_rule(),
+        rule,
     )
 }
 
@@ -107,8 +127,8 @@ fn tonemap_chunk(colors: &[Vec3], dst: &mut [u8], scale: f32) {
 /// Each value is scaled by `scale` first. `min(colors.len(), out.len() / 4)` pixels are
 /// converted into the leading bytes of `out`; any bytes beyond that are left untouched,
 /// so a caller that sizes `out` as `colors.len() * 4` converts everything. Parallelised
-/// across `threads` OS threads via `std::thread::scope` (`threads == 0` auto-detects, see
-/// [`effective_thread_count`]).
+/// across up to `threads` threads, the calling one among them (`threads == 0` auto-detects,
+/// see [`effective_thread_count`]).
 ///
 /// Because [`tonemap_chunk`] is a pure per-pixel function with no cross-pixel
 /// dependency, the output is bit-identical for any `threads >= 1`, including thread
@@ -127,22 +147,16 @@ pub fn tonemap_to_rgba_with_threads_into(
     }
 
     let num_threads = effective_thread_count(threads).max(1);
-    let chunk_len = pixels.div_ceil(num_threads).max(MIN_PIXELS_PER_CHUNK);
+    let chunk_len = pixels_per_chunk(pixels, num_threads);
 
-    if chunk_len >= pixels {
-        // Whole buffer fits in one chunk (small image, or threads == 1): skip the
-        // thread::scope machinery entirely rather than spawn a single worker for it.
-        tonemap_chunk(colors, out, scale);
-        return;
-    }
-
-    std::thread::scope(|s| {
-        let color_chunks = colors.chunks(chunk_len);
-        let byte_chunks = out.chunks_mut(chunk_len * 4);
-        for (color_chunk, byte_chunk) in color_chunks.zip(byte_chunks) {
-            s.spawn(move || tonemap_chunk(color_chunk, byte_chunk, scale));
-        }
-    });
+    // One chunk (small image, or `threads == 1`) runs on the calling thread alone.
+    share_out(
+        colors
+            .chunks(chunk_len)
+            .zip(out.chunks_mut(chunk_len * 4))
+            .collect(),
+        |(colors, bytes)| tonemap_chunk(colors, bytes, scale),
+    );
 }
 
 /// Same as [`tonemap_to_rgba_with_threads_into`] with the OS-decided ("auto") thread count.
@@ -201,18 +215,14 @@ pub fn tonemap_wide_gamut_with_threads(
         return out;
     }
     let num_threads = effective_thread_count(threads).max(1);
-    let chunk_len = colors.len().div_ceil(num_threads).max(MIN_PIXELS_PER_CHUNK);
-    if chunk_len >= colors.len() {
-        tonemap_chunk_in(colors, &mut out, scale, color_space);
-        return out;
-    }
-    std::thread::scope(|s| {
-        let color_chunks = colors.chunks(chunk_len);
-        let byte_chunks = out.chunks_mut(chunk_len * 4);
-        for (color_chunk, byte_chunk) in color_chunks.zip(byte_chunks) {
-            s.spawn(move || tonemap_chunk_in(color_chunk, byte_chunk, scale, color_space));
-        }
-    });
+    let chunk_len = pixels_per_chunk(colors.len(), num_threads);
+    share_out(
+        colors
+            .chunks(chunk_len)
+            .zip(out.chunks_mut(chunk_len * 4))
+            .collect(),
+        |(colors, bytes)| tonemap_chunk_in(colors, bytes, scale, color_space),
+    );
     out
 }
 
@@ -272,12 +282,11 @@ mod tests {
             self.0 = x;
             x
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the test generator yields a value in 0..=1; f32 is the colour precision"
-        )]
+        /// A value in `0..=1`, narrowed to `f32` (the color precision) through `glam`'s own
+        /// `as_vec2`, so no lossy cast is written out here.
         fn next_f32(&mut self) -> f32 {
-            (f64::from(self.next_u32()) / f64::from(u32::MAX)) as f32
+            let unit = f64::from(self.next_u32()) / f64::from(u32::MAX);
+            glam::DVec2::new(unit, 0.0).as_vec2().x
         }
     }
 
@@ -296,6 +305,33 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// The test generator narrows through `glam`: its draws stay in `0..=1` and reach both
+    /// ends of the range's neighbourhood, so `irregular_colors` keeps its dynamic range.
+    #[test]
+    fn the_test_generator_draws_stay_in_the_unit_interval() {
+        let mut rng = Xorshift32::new(0x1234_5678);
+        let draws: Vec<f32> = (0..4096).map(|_| rng.next_f32()).collect();
+        assert!(draws.iter().all(|d| (0.0..=1.0).contains(d)));
+        assert!(draws.iter().any(|d| *d < 0.05) && draws.iter().any(|d| *d > 0.95));
+    }
+
+    #[test]
+    fn a_refused_helper_changes_no_result() {
+        let colors: Vec<Vec3> = (0..20_000)
+            .map(|i| Vec3::splat(i as f32 / 20_000.0))
+            .collect();
+        let run = || {
+            (
+                tonemap_to_rgba_with_threads(&colors, 0.5, 4),
+                tonemap_wide_gamut_with_threads(&colors, 0.5, ColorSpace::DisplayP3, 4),
+            )
+        };
+        let expected = run();
+        let refused = crate::share_out::refuse_helpers(0);
+        assert_eq!(run(), expected);
+        assert_eq!(refused.refused(), 2);
     }
 
     #[test]
@@ -340,20 +376,60 @@ mod tests {
 
     /// Zero samples per pixel, or an accumulation of the wrong length, is a black frame of the
     /// stated size in every color space, never NaN-derived pixels.
+    ///
+    /// Every byte is opaque black, in Display P3 too. Fails
+    /// when either path of either space gives a colored or transparent fallback.
     #[test]
     fn tonemap_accumulation_degenerate_input_is_a_black_frame() {
-        let black = tonemap_to_rgba(&[Vec3::ZERO; 6], 1.0);
+        let accum = [Vec3::splat(4.0); 6];
         for color_space in [ColorSpace::Srgb, ColorSpace::DisplayP3] {
-            let accum = irregular_colors(6, 7);
             let no_samples = tonemap_accumulation(3, 2, 0, &accum, color_space);
             let wrong_length = tonemap_accumulation(3, 2, 4, &accum[..5], color_space);
-            assert_eq!(no_samples.len(), 6 * 4);
-            assert_eq!(wrong_length.len(), 6 * 4);
-            if color_space == ColorSpace::Srgb {
-                assert_eq!(no_samples, black);
-                assert_eq!(wrong_length, black);
+            for frame in [no_samples, wrong_length] {
+                assert_eq!(frame.len(), 6 * 4, "{color_space:?}");
+                assert_eq!(
+                    frame.as_chunks::<4>().0,
+                    [[0, 0, 0, 255]; 6],
+                    "{color_space:?}"
+                );
             }
+            // The same buffer with its samples counted is bright, not the fallback.
+            let bright = tonemap_accumulation(3, 2, 4, &accum, color_space);
+            assert!(
+                bright
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|&[r, g, b, a]| r > 0 && g > 0 && b > 0 && a == 255),
+                "{color_space:?}: {bright:?}"
+            );
         }
+    }
+
+    /// A buffer is never split into chunks under the minimum chunk size, so a small frame
+    /// spawns no thread (a chunk of at least `pixels` runs inline), and a large one gets at
+    /// most one chunk per thread. Also the helper `frame_denoise` uses.
+    #[test]
+    fn small_buffers_run_inline_and_chunks_keep_the_minimum_size() {
+        for threads in [0usize, 1, 2, 24, 32, 200] {
+            for pixels in [1usize, 100, MIN_PIXELS_PER_CHUNK] {
+                assert!(
+                    pixels_per_chunk(pixels, threads) >= pixels,
+                    "{pixels} pixels on {threads} threads must run inline"
+                );
+            }
+            let chunk = pixels_per_chunk(10 * MIN_PIXELS_PER_CHUNK, threads);
+            assert!(chunk >= MIN_PIXELS_PER_CHUNK, "threads={threads}");
+            assert!(
+                (10 * MIN_PIXELS_PER_CHUNK).div_ceil(chunk) <= threads.max(1),
+                "threads={threads}"
+            );
+        }
+        // 4097 pixels on 32 threads is two chunks of the minimum size, not 32 tiny ones.
+        assert_eq!(
+            pixels_per_chunk(MIN_PIXELS_PER_CHUNK + 1, 32),
+            MIN_PIXELS_PER_CHUNK
+        );
     }
 
     #[test]

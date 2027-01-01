@@ -1,7 +1,5 @@
 //! Color recipe and resolved band budget definitions.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::optics::absorption::{AbsorptionBand, AbsorptionTensor};
@@ -13,7 +11,8 @@ pub struct ColorRecipe {
     pub host: String,
     /// Catalogue data version this recipe was built with.
     pub data_version: u32,
-    /// Element and chromophore amounts, sorted by ID.
+    /// Element and chromophore amounts, sorted by ID. Legacy duplicates are summed.
+    #[serde(deserialize_with = "deserialize_entries")]
     pub entries: Vec<RecipeEntry>,
     /// Active treatments applied in catalogue order.
     pub treatments: Vec<String>,
@@ -58,15 +57,34 @@ impl ColorRecipe {
             return false;
         }
         let amount = amount.max(0.0);
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            entry.amount = amount;
-        } else {
-            self.entries.push(RecipeEntry {
-                id: id.to_string(),
-                amount,
-            });
-            self.entries.sort_by(|a, b| a.id.cmp(&b.id));
+        if self.entries.iter().all(|entry| entry.amount.is_finite())
+            && self.entries.windows(2).all(|pair| pair[0].id < pair[1].id)
+        {
+            match self
+                .entries
+                .binary_search_by(|entry| entry.id.as_str().cmp(id))
+            {
+                Ok(index) => self.entries[index].amount = amount,
+                Err(index) => self.entries.insert(
+                    index,
+                    RecipeEntry {
+                        id: id.to_owned(),
+                        amount,
+                    },
+                ),
+            }
+            return true;
         }
+        let mut entries = self.entries.clone();
+        entries.retain(|entry| entry.id != id);
+        entries.push(RecipeEntry {
+            id: id.to_owned(),
+            amount,
+        });
+        let Some(entries) = canonical_entries(entries) else {
+            return false;
+        };
+        self.entries = entries;
         true
     }
 
@@ -79,85 +97,98 @@ impl ColorRecipe {
         true
     }
 
-    /// Clamps every entry to `[0, conc_max]` under the recipe's treatments
-    /// (`HostData::element_conc_max_split`), scales the elements of a multi-element chromophore
-    /// down together where their sum exceeds its `conc_max` (`HostData::cap_summed_amounts`), and
-    /// drops ids that are not selectable in the host. Returns the number of changed or dropped
-    /// entries. A recipe for an unknown host is left untouched.
-    pub fn clamp_amounts(&mut self, catalogue: &super::catalogue::ChromophoreCatalogue) -> usize {
-        let Some(host) = catalogue.host(&self.host) else {
-            return 0;
-        };
-        let selectable = catalogue.selectable_elements(&self.host);
-        let before = self.entries.clone();
-        self.merge_duplicate_entries();
-        // Which elements are present gates the treatments' `requires`; read it before editing.
-        let present: BTreeSet<String> = self
-            .entries
-            .iter()
-            .filter(|e| e.amount > 0.0)
-            .map(|e| e.id.clone())
+    /// Projects the requested amounts onto the active host and treatment bounds.
+    ///
+    /// Returns how many entries changed or were dropped. Legacy entries with the same ID are
+    /// summed first. The recipe is left untouched if its host is absent or its amounts are
+    /// non-finite.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `ResolveError` for an unknown host or a non-finite amount or total.
+    pub fn clamp_amounts(
+        &mut self,
+        catalogue: &super::catalogue::ChromophoreCatalogue,
+    ) -> Result<usize, ResolveError> {
+        let host = catalogue
+            .host(&self.host)
+            .ok_or_else(|| ResolveError::HostNotFound(self.host.clone()))?;
+        let amounts = super::resolve::clamped_amounts(host, self, &mut Vec::new())?;
+        let entries: Vec<_> = amounts
+            .into_iter()
+            .map(|(id, amount)| RecipeEntry { id, amount })
             .collect();
-        let split = host.treated_split(&self.treatments, &|id| present.contains(id));
-        self.entries.retain(|e| selectable.contains(&e.id));
-        for e in &mut self.entries {
-            let max = host.element_conc_max_split(&e.id, &split);
-            e.amount = if e.amount.is_finite() {
-                e.amount.clamp(0.0, max)
-            } else {
-                0.0
-            };
-        }
-        let mut amounts: BTreeMap<String, f64> = self
-            .entries
-            .iter()
-            .map(|e| (e.id.clone(), e.amount))
-            .collect();
-        host.cap_summed_amounts(&mut amounts);
-        for e in &mut self.entries {
-            if let Some(&amount) = amounts.get(&e.id) {
-                e.amount = amount;
-            }
-        }
-        // A one-to-one match: duplicates that merged into one entry count as changed.
-        let mut after = self.entries.clone();
+        let mut unmatched: Vec<_> = entries.iter().collect();
         let mut changed = 0;
-        for entry in &before {
-            if let Some(i) = after.iter().position(|a| a == entry) {
-                after.swap_remove(i);
+        for previous in &self.entries {
+            if let Some(position) = unmatched.iter().position(|&entry| entry == previous) {
+                unmatched.swap_remove(position);
             } else {
                 changed += 1;
             }
         }
-        changed
+        self.entries = entries;
+        Ok(changed)
     }
 
-    /// Gets an entry amount, or 0.0 if absent. A recipe read from a file may hold several entries
-    /// of one id; their amounts add up, as `resolve` reads them.
+    /// Gets the amount for an ID, summing legacy duplicates, or 0.0 if absent.
     #[must_use]
     pub fn amount(&self, id: &str) -> f64 {
-        let mut found = self.entries.iter().filter(|e| e.id == id);
-        found.next().map_or(0.0, |first| {
-            first.amount + found.map(|e| e.amount).sum::<f64>()
-        })
+        let mut values = self
+            .entries
+            .iter()
+            .filter(|entry| entry.id == id)
+            .map(|entry| entry.amount);
+        let Some(first) = values.next() else {
+            return 0.0;
+        };
+        let Some(second) = values.next() else {
+            return first;
+        };
+        let mut duplicates: Vec<_> = values.collect();
+        duplicates.extend([first, second]);
+        duplicates.sort_by(f64::total_cmp);
+        duplicates.into_iter().sum::<f64>() + 0.0
     }
 
-    /// Folds the entries of one id into the first of them, adding their amounts.
-    fn merge_duplicate_entries(&mut self) {
-        let mut merged: Vec<RecipeEntry> = Vec::with_capacity(self.entries.len());
-        for entry in self.entries.drain(..) {
-            match merged.iter_mut().find(|m| m.id == entry.id) {
-                Some(first) => first.amount += entry.amount,
-                None => merged.push(entry),
-            }
-        }
-        self.entries = merged;
-    }
-
-    /// Removes an entry by ID.
+    /// Removes all entries for an ID.
     pub fn remove_entry(&mut self, id: &str) {
         self.entries.retain(|e| e.id != id);
+        if let Some(entries) = canonical_entries(self.entries.clone()) {
+            self.entries = entries;
+        }
     }
+}
+
+/// Sum duplicates in a deterministic order, rejecting invalid values and non-finite totals.
+pub(super) fn canonical_entries(mut entries: Vec<RecipeEntry>) -> Option<Vec<RecipeEntry>> {
+    if entries.iter().all(|entry| entry.amount.is_finite())
+        && entries.windows(2).all(|pair| pair[0].id < pair[1].id)
+    {
+        return Some(entries);
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.amount.total_cmp(&b.amount)));
+    let mut merged: Vec<RecipeEntry> = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        if let Some(previous) = merged.last_mut().filter(|previous| previous.id == entry.id) {
+            previous.amount += entry.amount;
+            if !previous.amount.is_finite() {
+                return None;
+            }
+        } else {
+            if !entry.amount.is_finite() {
+                return None;
+            }
+            entry.amount += 0.0;
+            merged.push(entry);
+        }
+    }
+    Some(merged)
+}
+
+fn deserialize_entries<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RecipeEntry>, D::Error> {
+    canonical_entries(Vec::<RecipeEntry>::deserialize(d)?)
+        .ok_or_else(|| serde::de::Error::custom("non-finite total amount in color recipe"))
 }
 
 /// A single entry in a recipe: element/chromophore identifier and its numerical amount.
@@ -210,15 +241,11 @@ impl ResolvedBands {
     /// Converts these budgeted bands into a live [`AbsorptionTensor`].
     #[must_use]
     pub fn to_tensor(&self) -> AbsorptionTensor {
-        self.beta_ray.as_ref().map_or_else(
-            || {
-                if self.is_pleochroic {
-                    AbsorptionTensor::uniaxial(self.o_ray.clone(), self.e_ray.clone())
-                } else {
-                    AbsorptionTensor::isotropic(self.o_ray.clone())
-                }
-            },
-            |beta| AbsorptionTensor::biaxial(self.o_ray.clone(), beta.clone(), self.e_ray.clone()),
+        AbsorptionTensor::from_parts(
+            self.o_ray.clone(),
+            self.e_ray.clone(),
+            self.beta_ray.clone(),
+            false,
         )
     }
 
@@ -229,7 +256,7 @@ impl ResolvedBands {
             o_ray: tensor.o_ray.clone(),
             e_ray: tensor.e_ray.clone(),
             beta_ray: tensor.beta_ray.clone(),
-            is_pleochroic: tensor.is_pleochroic,
+            is_pleochroic: tensor.beta_ray.is_some() || tensor.o_ray != tensor.e_ray,
         }
     }
 }
@@ -261,6 +288,15 @@ pub enum ResolveWarning {
         /// Treatment id.
         id: String,
         /// Why it was skipped.
+        reason: String,
+    },
+    /// A reported site-specific pair could not be modeled for the present inventory.
+    PairUnavailable {
+        /// Donor species.
+        donor: String,
+        /// Acceptor species.
+        acceptor: String,
+        /// Missing calibration or the occupancy failure.
         reason: String,
     },
     /// A recipe entry that is not selectable in the host was ignored.
@@ -312,3 +348,82 @@ impl std::fmt::Display for ResolveError {
 }
 
 impl std::error::Error for ResolveError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optics::chromophore::{ChromophoreCatalogue, resolve};
+
+    #[test]
+    fn legacy_recipe_duplicates_canonicalize_and_replace_logical_amount() {
+        let catalogue = ChromophoreCatalogue::global();
+        let mut recipe = ColorRecipe::new("andalusite", catalogue.data_version);
+        for (id, amount) in [("V", 0.125), ("Cr", 0.125), ("V", 0.25), ("Cr", 0.0)] {
+            recipe.entries.push(RecipeEntry {
+                id: id.into(),
+                amount,
+            });
+        }
+        let round_trip = |recipe: &ColorRecipe| -> ColorRecipe {
+            toml::from_str(&toml::to_string(recipe).unwrap()).unwrap()
+        };
+        let mut merged = round_trip(&recipe);
+        recipe.entries.reverse();
+        assert_eq!(round_trip(&recipe), merged);
+        assert_eq!(merged.entries.len(), 2);
+        assert_eq!(merged.amount("V"), 0.375);
+        assert_eq!(merged.amount("Cr"), 0.125);
+
+        assert!(recipe.set_amount("V", 0.25));
+        assert_eq!(recipe.entries.len(), 2);
+        assert_eq!(recipe.amount("V"), 0.25);
+        assert!(merged.set_amount("V", 0.4375));
+        assert_eq!(merged.clamp_amounts(catalogue), Ok(2));
+        let clamped = merged.clone();
+        assert_eq!(merged.clamp_amounts(catalogue), Ok(0));
+        assert_eq!(merged, clamped);
+        let mut invalid = clamped;
+        invalid
+            .entries
+            .extend([f64::MAX; 2].map(|amount| RecipeEntry {
+                id: "V".to_owned(),
+                amount,
+            }));
+        let serialized = toml::to_string(&invalid).unwrap();
+        assert!(toml::from_str::<ColorRecipe>(&serialized).is_err());
+        assert!(matches!(
+            resolve(&invalid, catalogue),
+            Err(ResolveError::NonFinite(_))
+        ));
+        let before = invalid.clone();
+        assert!(matches!(
+            invalid.clamp_amounts(catalogue),
+            Err(ResolveError::NonFinite(_))
+        ));
+        assert_eq!(invalid, before);
+    }
+
+    #[test]
+    fn resolved_band_snapshot_rebuilds_every_axis_and_derived_pleochroism() {
+        let band = AbsorptionBand::new(500.0, 40.0, 2.0);
+        let mut recipe = ColorRecipe::new("andalusite", 1);
+        recipe.resolved_bands.e_ray.push(band);
+        let decoded: ColorRecipe = toml::from_str(&toml::to_string(&recipe).unwrap()).unwrap();
+        assert_eq!(
+            decoded.resolved_bands.to_tensor(),
+            AbsorptionTensor::from_parts(Vec::new(), vec![band], None, true),
+        );
+        recipe.resolved_bands.e_ray.clear();
+        recipe.resolved_bands.beta_ray = Some(vec![band]);
+        assert_eq!(
+            recipe.resolved_bands.to_tensor(),
+            AbsorptionTensor::biaxial(Vec::new(), vec![band], Vec::new()),
+        );
+        recipe.resolved_bands.beta_ray = None;
+        recipe.resolved_bands.is_pleochroic = true;
+        assert_eq!(
+            recipe.resolved_bands.to_tensor(),
+            AbsorptionTensor::isotropic(Vec::new())
+        );
+    }
+}

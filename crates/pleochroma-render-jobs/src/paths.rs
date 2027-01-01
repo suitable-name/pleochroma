@@ -1,13 +1,45 @@
 //! Collision-free names for job output, job file names, and the frame folder marker.
 
+#[cfg(feature = "files")]
 use crate::job::JOB_FILE_SUFFIX;
 use std::path::{Path, PathBuf};
 
-/// The file inside a video frame folder that names the job that owns the frames.
+/// The file inside a video frame folder that names the job that owns the frames. A video that
+/// was started from the dialog has it only while it runs.
 pub const FRAME_MARKER_FILE: &str = ".pleochroma-job";
 
 const MARKER_HEADER: &str = "pleochroma render job";
 const SLUG_MAX: usize = 48;
+
+/// Resolves a path of a job: an absolute path stays, a relative one is joined to `base_dir`.
+#[must_use]
+pub fn resolve(path: &str, base_dir: &Path) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    }
+}
+
+/// The sentence that refuses a path a job file cannot hold.
+pub const NOT_UNICODE_SENTENCE: &str =
+    "This path is not valid Unicode, and a job file can only hold text.";
+
+/// The text of `path` for a job file, which can only hold text.
+///
+/// A path that is not valid Unicode is refused instead of being stored with its unreadable
+/// parts replaced, which would name another file. Every place that writes a path into a job
+/// goes through here.
+///
+/// # Errors
+///
+/// [`NOT_UNICODE_SENTENCE`] when `path` is not valid Unicode.
+pub fn path_text(path: &Path) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| NOT_UNICODE_SENTENCE.to_owned())
+}
 
 /// The text of the frame folder marker for a job token.
 #[must_use]
@@ -26,14 +58,26 @@ pub fn marker_token(text: &str) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
-/// Whether `path` is one of `taken`, or already exists. Names compare with ASCII case
-/// ignored, which is safe on Windows and only over-careful elsewhere.
+/// The key two output names are compared by.
+///
+/// Separators are unified to `/`, empty and `.` components are dropped, and the text is
+/// lowercased with Unicode rules. This is the Windows rule on every platform: reserving one
+/// name too many elsewhere is harmless, a collision on Windows is not. So `out/gem.png`,
+/// `out\gem.png` and `./out/gem.png` share a key, and so do `Übung.png` and `übung.png`.
+fn name_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let parts: Vec<&str> = text
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let rooted = if text.starts_with('/') { "/" } else { "" };
+    format!("{rooted}{}", parts.join("/")).to_lowercase()
+}
+
+/// Whether `path` is one of `taken`, or already exists. Names compare by [`name_key`].
 fn is_taken(path: &Path, taken: &[PathBuf], exists: &dyn Fn(&Path) -> bool) -> bool {
-    let text = path.to_string_lossy();
-    taken
-        .iter()
-        .any(|other| other.to_string_lossy().eq_ignore_ascii_case(&text))
-        || exists(path)
+    let key = name_key(path);
+    taken.iter().any(|other| name_key(other) == key) || exists(path)
 }
 
 /// `candidate`, or the first of `name (2).ext`, `name (3).ext`, ... that is neither in
@@ -116,6 +160,7 @@ pub fn slug(label: &str) -> String {
 /// The job file name for the `index_one_based`-th of `total` jobs, like
 /// `01-barion-oval.job.json`. The index has at least two digits, and as many as `total`
 /// needs.
+#[cfg(feature = "files")]
 #[must_use]
 pub fn job_file_name(index_one_based: usize, total: usize, label: &str) -> String {
     let width = total.to_string().len().max(2);
@@ -153,6 +198,47 @@ mod tests {
         assert_eq!(
             reserve_unique_folder(&folder, &taken, &never),
             Path::new("out").join("Frames (2)")
+        );
+    }
+
+    /// names that Windows writes to one file are one name here, on every platform.
+    #[test]
+    fn names_that_collide_on_windows_are_taken_whatever_their_spelling() {
+        let taken = [PathBuf::from("out/gem.png")];
+        for same in [
+            "out\\gem.png",
+            "./out/gem.png",
+            "out//GEM.png",
+            "out/./gem.png",
+        ] {
+            assert!(
+                is_taken(Path::new(same), &taken, &never),
+                "{same} collides with out/gem.png"
+            );
+        }
+        let taken = [PathBuf::from("out/Übung.png")];
+        assert!(is_taken(Path::new("out/übung.png"), &taken, &never));
+        assert!(is_taken(Path::new("OUT/ÜBUNG.PNG"), &taken, &never));
+        assert!(!is_taken(Path::new("out/ubung.png"), &taken, &never));
+        assert!(!is_taken(
+            Path::new("out2/gem.png"),
+            &[PathBuf::from("out/gem.png")],
+            &never
+        ));
+        assert!(!is_taken(
+            Path::new("/out/gem.png"),
+            &[PathBuf::from("out/gem.png")],
+            &never
+        ));
+    }
+
+    #[test]
+    fn a_unicode_case_collision_gets_a_suffix() {
+        let candidate = Path::new("out").join("übung.png");
+        let taken = [Path::new("out").join("Übung.png")];
+        assert_eq!(
+            reserve_unique_file(&candidate, &taken, &never),
+            Path::new("out").join("übung (2).png")
         );
     }
 
@@ -204,6 +290,7 @@ mod tests {
         assert_eq!(slug(&dashed), "a".repeat(47));
     }
 
+    #[cfg(feature = "files")]
     #[test]
     fn job_file_names_are_numbered_with_enough_digits() {
         assert_eq!(

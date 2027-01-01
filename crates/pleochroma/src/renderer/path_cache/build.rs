@@ -2,8 +2,7 @@
 //!
 //! A tree is traced for one hero wavelength of the comb: the geometry follows the hero, and the
 //! Stokes vector of all eight comb channels rides along, as in the path tracer's own bounce loop.
-//! Each node also sums the optical-depth coefficients of its interior segments. Where the
-//! material's absorption is carried as such coefficients ([`carries_depth`]) the Stokes
+//! Each node also sums the optical-depth coefficients of its interior segments. The Stokes
 //! vectors are absorption-free and a node's absorbed intensity per channel is the Stokes
 //! intensity times `exp(-tau)`; the absorbed intensity decides the pruning and the residual, the
 //! absorption-free intensity is what a leaf's record stores (`record` says why). The cache needs
@@ -28,24 +27,23 @@
 use glam::{Vec2, Vec3};
 
 use super::{
-    bounce::{
-        Child, EventKind, PathState, carries_depth, expand, prepare_bounce_input,
-        segment_principal_depths,
-    },
+    bounce::{Child, PathState, expand_counted, prepare_bounce_input, segment_principal_depths},
+    eligibility::{PathCacheOff, check_material},
     record::{
-        BIN_SHIFT, BOUNCE_SHIFT, COMB_LEN, COMB_NM, DEPTH_LEN, DispersionShift, ExitRecord,
-        FLAG_DIRECT, FLAG_EXTRAORDINARY, FLAG_GLARE, FLAG_PER_BIN, FLAG_TIR_DOMINATED,
-        REFERENCE_SLOT, oct_encode,
+        COMB_LEN, COMB_NM, DEPTH_LEN, DispersionShift, ExitRecord, REFERENCE_SLOT, depth_dot,
+        oct_encode,
     },
-    signature::{BRANCH_SIG_SEED, branch_step, fold_sig},
+    signature::{BRANCH_SIG_SEED, fold_sig},
 };
+mod merged;
+mod nodes;
 use crate::{
     geometry::GpuFacetPlane,
     optics::{
         materials::GemMaterial,
         polarization::StokesVector,
         raytracer::{
-            Ray,
+            FieldSolveFailures, Ray,
             absorption::spectral_absorption,
             camera::HitRecord,
             intersect_stone::intersect_stone_soa_side,
@@ -55,6 +53,18 @@ use crate::{
     },
     simd::PlanesSoA32,
 };
+pub(super) use merged::{Covered, Merge, per_bin_records};
+pub use nodes::crosses_oct_seam;
+use nodes::{leaf_of, miss_record, root_node, successor};
+
+#[cfg(test)]
+thread_local! {
+    /// Trees traced on this thread: the probe of the tests that a miss traces none.
+    pub(super) static TREES_TRACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The first hit of a camera ray against the stone and whether it enters, if any.
+type FirstHit = Option<(HitRecord, Option<bool>)>;
 
 /// Dispersion (`n_G - n_B`, gemological) above which every branch gets per-bin records.
 pub const DISPERSION_GATE_BG: f32 = 0.030;
@@ -148,15 +158,6 @@ fn absorbs(material: &GemMaterial) -> bool {
         .any(|band| band.peak.abs() > 0.0)
 }
 
-/// `depth . alphas`, the operation order of `ExitRecord::optical_depth`.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "plain operations, as in the record's own evaluation"
-)]
-fn optical_depth(depth: &[f32; DEPTH_LEN], alphas: &[f32; DEPTH_LEN]) -> f32 {
-    depth[0] * alphas[0] + (depth[1] * alphas[1] + depth[2] * alphas[2])
-}
-
 /// The weights of a merged record with the wavelength trend the neighbour trees show.
 ///
 /// `reference` is the reference leaf's weights. `own_lower` is the lower neighbour leaf's weight
@@ -199,15 +200,6 @@ pub struct HeroContext<'a> {
     pub(crate) ctx: RayMaterialContext<'a>,
     /// Quantities cached per comb (indices, absorption tensors, zone tables).
     pub(crate) cache: RayWavelengthCache,
-}
-
-/// How a tree decides a branch is too light to follow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PruneBy {
-    /// The largest absorbed channel intensity (merged and per-bin records).
-    MaxChannel,
-    /// The absorbed intensity of one channel.
-    Hero(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -267,6 +259,10 @@ pub struct Leaf {
 pub struct Pruned {
     /// Node the dropped branch would have been a child of.
     pub parent: u32,
+    /// Signature of the dropped child (the parent's own signature for a ray that leaks out of
+    /// the stone without a facet: the tracer resolves such a ray through `interior_exit_hit` or
+    /// ends it without radiance, so the residual counts its energy).
+    pub child_sig: u64,
     /// Mean of the eight channel intensities.
     pub mean: f32,
     /// Intensity of the tree's hero channel.
@@ -290,12 +286,14 @@ pub struct Tree {
     ///
     /// They are neither a leaf nor a residual: a NaN would poison the residual sum.
     pub non_finite_dropped: u32,
+    /// The crystal field solves that failed while the tree was traced.
+    pub field_solve_failures: FieldSolveFailures,
     node_sigs: Vec<u64>,
     leaf_index: Vec<(u64, u32)>,
 }
 
 impl Tree {
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         self.node_sigs = self.nodes.iter().map(|n| n.sig).collect();
         self.node_sigs.sort_unstable();
         self.node_sigs.dedup();
@@ -339,12 +337,6 @@ fn mean_of(weights: &[f32; COMB_LEN]) -> f32 {
     weights.iter().sum::<f32>() / COMB_LEN as f32
 }
 
-fn mix_sig(parent: u64, facet: usize, kind: EventKind, is_ext: bool) -> u64 {
-    let word = ((facet as u64) << 8) | (kind.code() << 1) | u64::from(is_ext);
-    let mixed = (parent ^ word.wrapping_mul(0x9E37_79B9_7F4A_7C15)).rotate_left(23);
-    mixed.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (mixed >> 29)
-}
-
 /// What one position produces.
 #[derive(Clone, Debug)]
 pub struct PositionOutput {
@@ -354,22 +346,20 @@ pub struct PositionOutput {
     pub residual: f32,
     /// Signature of the dominant branch (0 for a camera ray that misses the stone).
     pub signature: u64,
+    /// The failed field solves of the position's trees: its records are then incomplete.
+    pub field_solve_failures: FieldSolveFailures,
 }
 
 /// What a bounce expanded into, with the geometry the children need.
 struct Expanded {
     children: Vec<Child>,
+    failed: FieldSolveFailures,
     hit_point: Vec3,
     plane_normal: Vec3,
     segment: [f32; DEPTH_LEN],
 }
 
 /// Everything a tree trace reads.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "four independent per-material switches read in the trace loop; an enum per switch \
-              would only rename them"
-)]
 pub struct TraceKit<'s, 'a> {
     planes: &'s [GpuFacetPlane],
     plane_soa: &'s PlanesSoA32,
@@ -378,9 +368,9 @@ pub struct TraceKit<'s, 'a> {
     cutoff: f32,
     dispersive: bool,
     all_per_bin: bool,
-    absorbing: bool,
-    /// The nodes' Stokes vectors are absorption-free and the absorption is `optical`'s.
-    depth_absorption: bool,
+    /// The material absorbs: the nodes' Stokes vectors are absorption-free and the absorption is
+    /// the optical-depth coefficients' (`exp(-tau)` per channel).
+    absorbs: bool,
     comb_alphas: [[f32; DEPTH_LEN]; COMB_LEN],
     /// The dispersion index shift at each comb wavelength (zero at the reference slot).
     comb_shifts: [f32; COMB_LEN],
@@ -391,34 +381,37 @@ impl<'s, 'a> TraceKit<'s, 'a> {
     ///
     /// `dispersion_gate` is the gemological dispersion above which every branch gets per-bin
     /// records ([`DISPERSION_GATE_BG`]).
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the material is one the cache does not trace: color zones, a
+    /// scattering medium, oriented inclusions or a play-of-color look
+    /// ([`check_material`]).
     pub fn new(
         planes: &'s [GpuFacetPlane],
         plane_soa: &'s PlanesSoA32,
         prepared: &PreparedMaterial<'a>,
         (max_bounces, cutoff): (u32, f32),
         dispersion_gate: f32,
-    ) -> Self {
+    ) -> Result<Self, PathCacheOff> {
+        check_material(prepared.material())?;
         let heroes = std::array::from_fn(|hero| {
             let (ctx, cache) = prepared.ray_context(COMB_NM, hero);
             HeroContext { ctx, cache }
         });
-        let absorbing = absorbs(prepared.material);
-        let depth_absorption = absorbing && carries_depth(&heroes[0]);
-        let shift = DispersionShift::new(prepared.material);
-        Self {
+        let shift = DispersionShift::new(prepared.material());
+        Ok(Self {
             planes,
             plane_soa,
             heroes,
             max_bounces,
             cutoff,
-            dispersive: is_dispersive(prepared.material),
-            all_per_bin: dispersion_b_minus_g(prepared.material) > dispersion_gate,
-            absorbing,
-            depth_absorption,
-            comb_alphas: principal_alphas(prepared.material, &COMB_NM),
+            dispersive: is_dispersive(prepared.material()),
+            all_per_bin: dispersion_b_minus_g(prepared.material()) > dispersion_gate,
+            absorbs: absorbs(prepared.material()),
+            comb_alphas: principal_alphas(prepared.material(), &COMB_NM),
             comb_shifts: COMB_NM.map(|lambda| shift.at(lambda)),
-        }
+        })
     }
 
     /// The absorbed intensity of every comb channel of `stokes`, a branch with the optical-depth
@@ -430,8 +423,8 @@ impl<'s, 'a> TraceKit<'s, 'a> {
     ) -> [f32; COMB_LEN] {
         std::array::from_fn(|k| {
             let free = stokes[k].intensity();
-            if self.depth_absorption {
-                free * (-optical_depth(optical, &self.comb_alphas[k])).exp()
+            if self.absorbs {
+                free * (-depth_dot(optical, &self.comb_alphas[k])).exp()
             } else {
                 free
             }
@@ -458,9 +451,26 @@ impl<'s, 'a> TraceKit<'s, 'a> {
         std::array::from_fn(|k| smooth[k] * (-record.optical_depth(self.comb_alphas[k])).exp())
     }
 
-    /// Traces the branch tree of `primary` for the hero wavelength in comb slot `hero`.
+    /// Traces the branch tree of `primary` for the hero wavelength in comb slot `hero`; a branch
+    /// is followed while the heaviest absorbed channel intensity reaches the cutoff.
     #[must_use]
-    pub fn trace(&self, primary: Ray, hero: usize, prune: PruneBy) -> Tree {
+    pub fn trace(&self, primary: Ray, hero: usize) -> Tree {
+        self.trace_pruned(primary, hero, false, None)
+    }
+
+    /// [`Self::trace`] that judges a branch by the absorbed intensity of the hero's own bin.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn trace_pruned_by_own_bin(&self, primary: Ray, hero: usize) -> Tree {
+        self.trace_pruned(primary, hero, true, None)
+    }
+
+    /// The tree of [`Self::trace`]; `own_bin` judges a branch by the hero channel instead of the
+    /// heaviest one. `first` is the already known primary hit of `primary` (it does not depend on
+    /// the wavelength), so the trees of one position intersect the camera ray once.
+    fn trace_pruned(&self, primary: Ray, hero: usize, own_bin: bool, first: FirstHit) -> Tree {
+        #[cfg(test)]
+        TREES_TRACED.with(|count| count.set(count.get() + 1));
         let mut tree = Tree::default();
         tree.nodes.push(NodeInfo {
             sig: 0,
@@ -468,39 +478,25 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             diverged: false,
             weight: 1.0,
         });
-        let root = Node {
-            id: 0,
-            ray: primary,
-            state: PathState {
-                k: primary.dir,
-                inside: false,
-                is_ext: false,
-                stokes: [StokesVector::unpolarized(1.0); COMB_LEN],
-            },
-            prev_plane: None,
-            depth: 0,
-            sig: 0,
-            branch: BRANCH_SIG_SEED,
-            diverged: false,
-            glare: false,
-            total_reflections: 0,
-            partial_reflections: 0,
-            optical: [0.0; DEPTH_LEN],
-        };
-        let mut stack = vec![root];
+        let mut stack = vec![root_node(primary)];
         while let Some(node) = stack.pop() {
             if node.depth >= self.max_bounces {
                 tree.truncated += mean_of(&self.absorbed(&node.state.stokes, &node.optical));
                 continue;
             }
-            let hit = intersect_stone_soa_side(node.ray, self.plane_soa, self.planes.len(), &[]);
+            let hit = match first {
+                Some(known) if node.depth == 0 => Some(known),
+                _ => self.intersect(node.ray),
+            };
             let Some((hit, entering)) = hit else {
                 let weight = self.absorbed(&node.state.stokes, &node.optical);
                 if node.state.inside {
-                    // A ray that leaks out of the stone without a facet: the tracer lets it
-                    // collect the environment, so its energy is part of the residual.
+                    // A ray inside the stone that meets no facet: the tracer resolves it through
+                    // `interior_exit_hit` or ends it without radiance, so the residual counts
+                    // its energy.
                     tree.pruned.push(Pruned {
                         parent: node.id,
+                        child_sig: node.sig,
                         mean: mean_of(&weight),
                         hero: weight[hero],
                     });
@@ -512,20 +508,29 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             let facet = hit.facet_idx;
             let Expanded {
                 children,
+                failed,
                 hit_point,
                 plane_normal,
                 segment,
             } = self.expand_node(&node, hit, entering, hero);
+            tree.field_solve_failures.merge(failed);
             let optical: [f32; DEPTH_LEN] = std::array::from_fn(|p| node.optical[p] + segment[p]);
+            self.record_boundary_loss(&mut tree, &node, &children, &optical, hero);
             for child in children {
-                let next = successor(&node, &child, facet, (hit_point, plane_normal), optical);
+                let mut next = successor(&node, &child, facet, (hit_point, plane_normal), optical);
+                // Edge rounding only, as the tracer: a bent normal can send the ray through
+                // the facet it left.
+                next.ray = crate::optics::raytracer::restart_before_crossed_facet(
+                    next.ray,
+                    next.state.inside,
+                    self.plane_soa,
+                    self.heroes[hero].ctx.material.edge_rounding_radius,
+                    facet,
+                );
                 let weights = self.absorbed(&next.state.stokes, &next.optical);
                 let heaviest = weights.iter().fold(0.0_f32, |a, &w| a.max(w));
                 let hero_weight = weights[hero];
-                let judged = match prune {
-                    PruneBy::MaxChannel => heaviest,
-                    PruneBy::Hero(channel) => weights[channel],
-                };
+                let judged = if own_bin { hero_weight } else { heaviest };
                 if judged.is_nan() {
                     tree.non_finite_dropped = tree.non_finite_dropped.saturating_add(1);
                     continue;
@@ -533,6 +538,7 @@ impl<'s, 'a> TraceKit<'s, 'a> {
                 if judged < self.cutoff || tree.nodes.len() >= MAX_NODES_PER_TREE {
                     tree.pruned.push(Pruned {
                         parent: node.id,
+                        child_sig: next.sig,
                         mean: mean_of(&weights),
                         hero: hero_weight,
                     });
@@ -550,6 +556,30 @@ impl<'s, 'a> TraceKit<'s, 'a> {
         }
         tree.finish();
         tree
+    }
+
+    fn record_boundary_loss(
+        &self,
+        tree: &mut Tree,
+        node: &Node,
+        children: &[Child],
+        optical: &[f32; DEPTH_LEN],
+        hero: usize,
+    ) {
+        // A companion-only outgoing channel must trigger per-bin retrace even if all the
+        // hero's outgoing branches are pruned. A failed hero has no usable direction.
+        if children.iter().all(|child| child.diverged) {
+            tree.nodes[node.id as usize].diverged = true;
+        }
+        if children.is_empty() {
+            let weights = self.absorbed(&node.state.stokes, optical);
+            tree.pruned.push(Pruned {
+                parent: node.id,
+                child_sig: node.sig,
+                mean: mean_of(&weights),
+                hero: weights[hero],
+            });
+        }
     }
 
     /// One facet event: the path tracer's per-hit set-up, then the physics of the bounce.
@@ -570,11 +600,13 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             entering,
             node.prev_plane,
         );
+        let (children, failed) = expand_counted(&input);
         Expanded {
-            children: expand(&input),
+            children,
+            failed,
             hit_point,
             plane_normal: input.plane_normal,
-            segment: if self.absorbing {
+            segment: if self.absorbs {
                 segment_principal_depths(&self.heroes[hero], &node.state, entering, hit.t)
             } else {
                 [0.0; DEPTH_LEN]
@@ -582,29 +614,62 @@ impl<'s, 'a> TraceKit<'s, 'a> {
         }
     }
 
+    /// The first facet hit of `ray` against the stone.
+    fn intersect(&self, ray: Ray) -> FirstHit {
+        intersect_stone_soa_side(
+            ray,
+            self.plane_soa,
+            self.planes.len(),
+            crate::geometry::tool::PreparedTools::none(),
+        )
+    }
+
     /// The records, residual and dominant signature of one camera ray.
+    ///
+    /// The primary intersection does not depend on the wavelength, so it is made once: a ray that
+    /// misses the stone is one direct-view record with no tree traced, at any dispersion; a ray
+    /// that hits gives its hit to every tree of the position.
     #[must_use]
     pub fn position(&self, primary: Ray) -> PositionOutput {
+        let Some(first) = self.intersect(primary) else {
+            return PositionOutput {
+                records: vec![miss_record(primary)],
+                residual: 0.0,
+                signature: 0,
+                field_solve_failures: FieldSolveFailures::NONE,
+            };
+        };
+        let first = Some(first);
         if self.all_per_bin {
-            return self.per_bin_only(primary);
+            return self.per_bin_only(primary, first);
         }
-        let reference = self.trace(primary, REFERENCE_SLOT, PruneBy::MaxChannel);
+        let reference = self.trace_pruned(primary, REFERENCE_SLOT, false, first);
         let neighbours = self.dispersive.then(|| {
             (
-                self.trace(primary, LOWER_SLOT, PruneBy::MaxChannel),
-                self.trace(primary, UPPER_SLOT, PruneBy::MaxChannel),
+                self.trace_pruned(primary, LOWER_SLOT, false, first),
+                self.trace_pruned(primary, UPPER_SLOT, false, first),
             )
         });
+        let mut failed = reference.field_solve_failures;
+        if let Some((lower, upper)) = &neighbours {
+            failed.merge(lower.field_solve_failures);
+            failed.merge(upper.field_solve_failures);
+        }
         let merge = self.merge(&reference, neighbours.as_ref());
         let mut records = merge.records;
         let mut residual = merge.residual;
         if merge.bins_needed {
             for hero in 0..COMB_LEN {
-                let tree = self.trace(primary, hero, PruneBy::MaxChannel);
+                let tree = self.trace_pruned(primary, hero, false, first);
+                failed.merge(tree.field_solve_failures);
                 residual += per_bin_records(
                     &tree,
                     hero,
-                    (&merge.ok_leaf_sigs, &merge.ok_node_sigs),
+                    Covered {
+                        leaves: &merge.ok_leaf_sigs,
+                        nodes: &merge.ok_node_sigs,
+                        unmerged: &merge.unmerged_node_sigs,
+                    },
                     &mut records,
                 );
             }
@@ -613,30 +678,34 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             records,
             residual,
             signature: reference.dominant_signature(),
+            field_solve_failures: failed,
         }
     }
 
     /// Every branch as per-bin records (the dispersion gate): no merging, no neighbour trees.
-    fn per_bin_only(&self, primary: Ray) -> PositionOutput {
+    fn per_bin_only(&self, primary: Ray, first: FirstHit) -> PositionOutput {
         let mut records = Vec::new();
         let mut residual = 0.0;
         let mut signature = 0;
+        let mut failed = FieldSolveFailures::NONE;
         for hero in 0..COMB_LEN {
-            let tree = self.trace(primary, hero, PruneBy::MaxChannel);
+            let tree = self.trace_pruned(primary, hero, false, first);
+            failed.merge(tree.field_solve_failures);
             if hero == REFERENCE_SLOT {
                 signature = tree.dominant_signature();
             }
-            residual += per_bin_records(&tree, hero, (&[], &[]), &mut records);
+            residual += per_bin_records(&tree, hero, Covered::default(), &mut records);
         }
         PositionOutput {
             records,
             residual,
             signature,
+            field_solve_failures: failed,
         }
     }
 
     /// Merged records of the reference tree, and which branches still need per-bin records.
-    fn merge(&self, reference: &Tree, neighbours: Option<&(Tree, Tree)>) -> Merge {
+    pub(super) fn merge(&self, reference: &Tree, neighbours: Option<&(Tree, Tree)>) -> Merge {
         let near = NEAR_CUTOFF_FACTOR * self.cutoff;
         let mut node_ok = vec![true; reference.nodes.len()];
         for (i, info) in reference.nodes.iter().enumerate() {
@@ -698,6 +767,14 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             .map(|(info, _)| info.sig)
             .collect();
         ok_node_sigs.sort_unstable();
+        let mut unmerged_node_sigs: Vec<u64> = reference
+            .nodes
+            .iter()
+            .zip(&node_ok)
+            .filter(|&(_, &ok)| !ok)
+            .map(|(info, _)| info.sig)
+            .collect();
+        unmerged_node_sigs.sort_unstable();
         let residual: f32 = reference
             .pruned
             .iter()
@@ -709,130 +786,8 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             residual,
             ok_leaf_sigs,
             ok_node_sigs,
+            unmerged_node_sigs,
             bins_needed,
         }
-    }
-}
-
-struct Merge {
-    records: Vec<ExitRecord>,
-    residual: f32,
-    ok_leaf_sigs: Vec<u64>,
-    ok_node_sigs: Vec<u64>,
-    bins_needed: bool,
-}
-
-/// Appends the per-bin records of `tree` (hero `bin`) that the merged records do not cover, and
-/// returns the share of the bin's dropped weight the merged residual does not count.
-///
-/// A record's weight is the leaf's absorption-free weight in the bin, and the record carries the
-/// leaf's optical-depth coefficients.
-fn per_bin_records(
-    tree: &Tree,
-    bin: usize,
-    (ok_leaf_sigs, ok_node_sigs): (&[u64], &[u64]),
-    records: &mut Vec<ExitRecord>,
-) -> f32 {
-    for leaf in &tree.leaves {
-        let smooth = leaf.smooth[bin];
-        if smooth.is_nan() || smooth <= 0.0 || ok_leaf_sigs.binary_search(&leaf.sig).is_ok() {
-            continue;
-        }
-        let mut only_bin = [0.0; COMB_LEN];
-        only_bin[bin] = smooth;
-        let flags = leaf.flags | FLAG_PER_BIN | (u32::try_from(bin).unwrap_or(0) << BIN_SHIFT);
-        records.push(
-            ExitRecord::new(leaf.dir, Vec2::ZERO, only_bin, flags, fold_sig(leaf.branch))
-                .with_depth(leaf.depth),
-        );
-    }
-    tree.pruned
-        .iter()
-        .filter(|p| {
-            let parent_sig = tree.nodes[p.parent as usize].sig;
-            ok_node_sigs.binary_search(&parent_sig).is_err()
-        })
-        .map(|p| p.hero / COMB_LEN as f32)
-        .sum()
-}
-
-/// The next node of `child`, before its id is assigned.
-///
-/// `optical` is the parent's optical-depth coefficients plus the segment that ended at this
-/// bounce.
-fn successor(
-    node: &Node,
-    child: &Child,
-    facet: usize,
-    (hit_point, plane_normal): (Vec3, Vec3),
-    optical: [f32; DEPTH_LEN],
-) -> Node {
-    let interior = child.state.inside && child.kind != EventKind::Transmit;
-    Node {
-        id: 0,
-        ray: Ray {
-            origin: hit_point + child.s * RESTART,
-            dir: child.s,
-        },
-        state: child.state,
-        prev_plane: Some(plane_normal),
-        depth: node.depth + 1,
-        sig: mix_sig(node.sig, facet, child.kind, child.state.is_ext),
-        branch: branch_step(
-            node.branch,
-            u32::try_from(facet).unwrap_or(u32::MAX),
-            child.kind,
-            child.state.is_ext,
-        ),
-        diverged: node.diverged || child.diverged,
-        glare: node.depth == 0 && child.kind == EventKind::Reflect && !child.state.inside,
-        total_reflections: node
-            .total_reflections
-            .saturating_add(u8::from(interior && child.kind == EventKind::TotalReflect)),
-        partial_reflections: node
-            .partial_reflections
-            .saturating_add(u8::from(interior && child.kind == EventKind::Reflect)),
-        optical,
-    }
-}
-
-/// `true` when the octahedral positions of two exit directions are not continuous between them.
-///
-/// For `z < 0` the encoding folds, and its position jumps across `x = 0` and `y = 0`: two nearby
-/// directions on either side of such a plane have positions far apart, and their difference is no
-/// slope. A pair that has a direction on the folded half and differs in the sign of `x` or `y`
-/// counts as crossing, so its branch gets per-bin records.
-#[must_use]
-pub fn crosses_oct_seam(a: Vec3, b: Vec3) -> bool {
-    (a.z < 0.0 || b.z < 0.0) && (a.x * b.x < 0.0 || a.y * b.y < 0.0)
-}
-
-fn leaf_of(node: &Node, weight: [f32; COMB_LEN]) -> Leaf {
-    let mut flags = 0;
-    if node.depth == 0 {
-        flags |= FLAG_DIRECT;
-    }
-    if node.glare {
-        flags |= FLAG_GLARE;
-    }
-    if node.state.is_ext {
-        flags |= FLAG_EXTRAORDINARY;
-    }
-    if node.total_reflections > 0 && node.partial_reflections == 0 {
-        flags |= FLAG_TIR_DOMINATED;
-    }
-    let bounces = node
-        .total_reflections
-        .saturating_add(node.partial_reflections);
-    flags |= u32::from(bounces) << BOUNCE_SHIFT;
-    Leaf {
-        node: node.id,
-        sig: node.sig,
-        branch: node.branch,
-        dir: node.ray.dir.normalize_or_zero(),
-        weight,
-        smooth: node.state.stokes.map(|s| s.intensity()),
-        depth: node.optical,
-        flags,
     }
 }

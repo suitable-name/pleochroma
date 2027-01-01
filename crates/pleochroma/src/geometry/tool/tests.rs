@@ -116,8 +116,10 @@ fn tool_primitive_validate_rejects_each_bad_field() {
     t.sweep_kind = 5;
     assert_eq!(t.validate(), Err(ToolPrimitiveError::UnknownSweep(5)));
 
-    let mut t = good;
-    t._pad[1] = 1;
+    let t = ToolPrimitive {
+        pad: [0, 1],
+        ..good
+    };
     assert_eq!(t.validate(), Err(ToolPrimitiveError::PaddingNotZero));
     let mut t = good;
     t.profile[3] = 1.0;
@@ -127,6 +129,9 @@ fn tool_primitive_validate_rejects_each_bad_field() {
     assert_eq!(t.validate(), Err(ToolPrimitiveError::PaddingNotZero));
 }
 
+/// A bicone whose rim is below the mean of its end radii (an hourglass) and radius
+/// lanes a kind does not read but that disagree with the radius they stand for are refused,
+/// so the CPU and the WGSL twin cannot read different radii from one record.
 #[test]
 fn validate_rejects_a_non_convex_bicone_and_radius_lanes_that_disagree() {
     let mut hourglass = base_tool(ToolKind::Bicone);
@@ -340,6 +345,8 @@ fn a_tangent_ray_reports_no_interval() {
     assert_eq!(tool.ray_interval(ray), None);
 }
 
+/// A ray along the axis of a frustum (`disc == 0`, `qa < 0`) is inside the double
+/// cone for every `t`, so the cap range is returned instead of no interval.
 #[test]
 fn a_ray_steeper_than_the_cone_keeps_the_whole_cap_range() {
     // The axis ray never leaves the double cone: no roots, the cap range is inside.
@@ -347,12 +354,94 @@ fn a_ray_steeper_than_the_cone_keeps_the_whole_cap_range() {
         origin: Vec3::new(0.0, 0.0, -2.0),
         dir: Vec3::Z,
     };
-    let (lo, hi) = interval::frustum_interval(ray, Vec3::ZERO, Vec3::Z, 0.5, 0.2, 0.4)
-        .expect("the axis ray is inside");
+    let (lo, hi) = interval::frustum_interval(
+        ray.origin.as_dvec3(),
+        ray.dir.as_dvec3(),
+        Vec3::Z.as_dvec3(),
+        0.5,
+        0.2,
+        0.4,
+    )
+    .expect("the axis ray is inside");
     assert!(
         (lo - 1.5).abs() < 1e-5 && (hi - 2.5).abs() < 1e-5,
         "{lo} {hi}"
     );
+}
+
+/// The tools and rays of G4's axis tests: cones and bicones centred at the origin, and rays
+/// along the tool axis (forward and reversed) at the lateral offsets that matter: exactly on the
+/// axis and inside the band beside it where the quadratic's roots are refused. Each case is
+/// `(label, tool, ray)`; every ray passes through the tool's body.
+pub(super) fn on_axis_cone_cases() -> Vec<(String, ToolPrimitive, Ray)> {
+    let tilted = Vec3::new(0.3, 0.9, 0.4).normalize();
+    let mut cone = ToolPrimitive::frustum(Vec3::ZERO, Vec3::Z, 0.0, 0.4, 0.5);
+    if cone.validate().is_err() {
+        cone = ToolPrimitive::frustum(Vec3::ZERO, Vec3::Z, 1e-3, 0.4, 0.5);
+    }
+    let tools = [
+        (
+            "frustum 0.2 -> 0.4",
+            ToolPrimitive::frustum(Vec3::ZERO, Vec3::Z, 0.2, 0.4, 0.5),
+        ),
+        (
+            "frustum 0.4 -> 0.2",
+            ToolPrimitive::frustum(Vec3::ZERO, Vec3::Z, 0.4, 0.2, 0.5),
+        ),
+        ("cone 0 -> 0.4", cone),
+        (
+            "bicone",
+            ToolPrimitive::bicone(Vec3::ZERO, Vec3::Z, 0.4, 0.5),
+        ),
+        (
+            "tilted bicone",
+            ToolPrimitive::bicone(Vec3::ZERO, tilted, 0.4, 0.5),
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (name, tool) in tools {
+        assert_eq!(tool.validate(), Ok(()), "{name}");
+        let axis = tool.axis_vec();
+        let across = axis.any_orthonormal_vector();
+        for offset in [0.0_f32, 1e-5, 1e-4, 4.5e-4, 1e-3] {
+            let lateral = across * offset;
+            let forward = Ray {
+                origin: -axis * 2.0 + lateral,
+                dir: axis,
+            };
+            let reversed = Ray {
+                origin: axis * 2.0 + lateral,
+                dir: -axis,
+            };
+            cases.push((format!("{name}, offset {offset}"), tool, forward));
+            cases.push((format!("{name}, offset {offset}, reversed"), tool, reversed));
+        }
+    }
+    cases
+}
+
+/// A ray along the axis of a cone, a frustum or a bicone, or inside the band of about
+/// `4.5e-4` beside it, crosses the tool through the public path (`ToolPrimitive::ray_interval`,
+/// pieces included): the interval is there, it spans the whole tool on the axis (the two halves
+/// of a bicone join), and it agrees with `contains`. Removing the `qa < 0` branch of
+/// `frustum_interval` gives no interval for these rays.
+#[test]
+fn a_ray_on_or_beside_the_axis_of_a_cone_or_bicone_crosses_the_tool() {
+    for (label, tool, ray) in on_axis_cone_cases() {
+        let (lo, hi) = tool
+            .ray_interval(ray)
+            .unwrap_or_else(|| panic!("{label}: no interval"));
+        let on_axis = ray.origin.cross(ray.dir).length() < 1e-9;
+        if on_axis {
+            assert!(
+                (lo - 1.5).abs() < 1e-4 && (hi - 2.5).abs() < 1e-4,
+                "{label}: the whole tool length, got {lo} {hi}"
+            );
+        } else {
+            assert!(hi > lo, "{label}: {lo} {hi}");
+        }
+        assert_interval_matches_contains(&tool, ray, &label);
+    }
 }
 
 #[test]
@@ -361,7 +450,15 @@ fn a_ray_along_the_sweep_direction_crosses_the_wedge_and_its_end_cylinders() {
         origin: Vec3::new(-2.0, 0.0, 0.0),
         dir: Vec3::X,
     };
-    let (lo, hi) = interval::wedge_interval(ray, Vec3::ZERO, Vec3::Z, Vec3::X, 0.5, 0.25, 0.3, 0.3)
+    let wedge = interval::WedgeShape {
+        axis: Vec3::Z.as_dvec3(),
+        dir: Vec3::X.as_dvec3(),
+        half_length: 0.5,
+        stroke: 0.25,
+        r0: 0.3,
+        r1: 0.3,
+    };
+    let (lo, hi) = interval::wedge_interval(ray.origin.as_dvec3(), ray.dir.as_dvec3(), wedge)
         .expect("the ray runs through the wedge");
     assert!(
         (lo - 1.75).abs() < 1e-5 && (hi - 2.25).abs() < 1e-5,
@@ -382,10 +479,6 @@ fn a_ray_along_the_sweep_direction_crosses_the_wedge_and_its_end_cylinders() {
 }
 
 #[test]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the radii sit 0.9e-6 and 1.1e-6 either side of the tolerance, so the rounding of the separate multiply and add is part of the test"
-)]
 fn validate_tolerances_sit_where_the_docs_say() {
     let good = ToolPrimitive::cylinder(Vec3::ZERO, Vec3::Z, 0.3, 0.5);
 
@@ -404,8 +497,12 @@ fn validate_tolerances_sit_where_the_docs_say() {
 
     let radius = good.origin[3];
     let mut t = good;
-    t.profile[1] = radius + 0.9e-6 * radius;
+    // The radii sit 0.9e-6 and 1.1e-6 either side of the tolerance, so the rounding of the
+    // separate multiply and add is part of the test: the products are named, never fused.
+    let inside = 0.9e-6 * radius;
+    let outside = 1.1e-6 * radius;
+    t.profile[1] = radius + inside;
     assert_eq!(t.validate(), Ok(()));
-    t.profile[1] = radius + 1.1e-6 * radius;
+    t.profile[1] = radius + outside;
     assert_eq!(t.validate(), Err(ToolPrimitiveError::InconsistentRadii));
 }

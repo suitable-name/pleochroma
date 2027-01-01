@@ -55,11 +55,13 @@ pub struct ContributionHeader {
 impl ContributionHeader {
     /// Builds a header for an already-encoded payload (see
     /// [`PayloadEncoder::encode`]), the same pattern as `FrameHeader::for_encoded_sized`.
+    ///
+    /// # Panics
+    ///
+    /// When the payload is larger than `u32::MAX` bytes; a payload is one frame, bounded by
+    /// `MAX_FRAME_LEN`, so that is a bug (pinned by
+    /// `a_payload_length_over_u32_max_is_refused_and_one_that_fits_is_kept`).
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a payload is one frame, bounded by MAX_FRAME_LEN (below 4 GiB); the receiver refuses any larger payload_len"
-    )]
     pub const fn for_encoded(
         request_id: u32,
         first_sample: u32,
@@ -75,7 +77,7 @@ impl ContributionHeader {
             width,
             height,
             encoding: encoded.encoding,
-            payload_len: encoded.bytes.len() as u32,
+            payload_len: super::stream::payload_len_u32(encoded.bytes.len()),
             raw_len: encoded.raw_len,
         }
     }
@@ -83,6 +85,7 @@ impl ContributionHeader {
 
 /// Why a `CONTRIBUTION` payload could not be used.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ContributionError {
     /// `payload_len > raw_len`, or `raw_len` disagrees with `width * height * 12`, or
     /// exceeds [`MAX_FRAME_LEN`] -- refused BEFORE reading the payload frame; the
@@ -474,6 +477,95 @@ mod tests {
                 NetError::Framing(FramingError::FrameTooLarge { max: 12, .. })
             ),
             "{err:?}"
+        );
+    }
+
+    /// a contribution error exposes its cause.
+    #[test]
+    fn a_contribution_error_names_its_cause() {
+        use std::error::Error;
+        assert!(
+            ContributionError::Framing(FramingError::TruncatedFrame)
+                .source()
+                .is_some()
+        );
+        assert!(
+            ContributionError::Mismatch(String::new())
+                .source()
+                .is_none()
+        );
+    }
+
+    /// A reader that records the largest buffer any `read` call was offered.
+    struct ProbeReader<R> {
+        inner: R,
+        largest_read: usize,
+    }
+
+    impl<R: std::io::Read> std::io::Read for ProbeReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.largest_read = self.largest_read.max(buf.len());
+            self.inner.read(buf)
+        }
+    }
+
+    /// A consistent raw 512 x 512 contribution header (3 MiB payload) and its frame on the wire.
+    fn big_frame_wire() -> (ContributionHeader, Vec<u8>) {
+        let len = 12 * 512 * 512;
+        let header = ContributionHeader {
+            request_id: 1,
+            first_sample: 0,
+            samples: 1,
+            width: 512,
+            height: 512,
+            encoding: PayloadEncoding::Raw,
+            payload_len: u32::try_from(len).unwrap(),
+            raw_len: u32::try_from(len).unwrap(),
+        };
+        let mut wire = Vec::new();
+        framing::write_frame(&mut wire, &vec![0u8; len]).unwrap();
+        (header, wire)
+    }
+
+    /// an unwanted contribution frame is streamed to a sink in small reads; a buffered
+    /// read would offer the reader a buffer as large as the frame.
+    #[test]
+    fn an_unwanted_contribution_frame_is_never_buffered() {
+        let (header, wire) = big_frame_wire();
+        let mut probe = ProbeReader {
+            inner: std::io::Cursor::new(wire),
+            largest_read: 0,
+        };
+        discard_contribution_payload(&mut probe, &header).unwrap();
+        assert!(
+            probe.largest_read <= 64 * 1024,
+            "discard offered a {} byte buffer",
+            probe.largest_read
+        );
+    }
+
+    /// a frame whose header does not match the expected slot is skipped in small reads.
+    #[test]
+    fn a_mismatched_contribution_frame_is_skipped_in_small_reads() {
+        let (header, wire) = big_frame_wire();
+        let wrong = ExpectedContribution {
+            request_id: 2,
+            first_sample: header.first_sample,
+            samples: header.samples,
+            width: header.width,
+            height: header.height,
+        };
+        let mut probe = ProbeReader {
+            inner: std::io::Cursor::new(wire),
+            largest_read: 0,
+        };
+        let mut decoder = PayloadDecoder::new();
+        let err = read_contribution_payload(&mut probe, &header, wrong, &mut decoder).unwrap_err();
+        assert!(matches!(err, ContributionError::Mismatch(_)), "{err:?}");
+        assert!(
+            probe.largest_read <= 64 * 1024,
+            "skip offered a {} byte buffer",
+            probe.largest_read
         );
     }
 

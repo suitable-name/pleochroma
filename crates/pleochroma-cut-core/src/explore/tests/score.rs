@@ -1,33 +1,27 @@
 //! Tests of the scoring: the final-scoring seam, the screening score, the facts of a candidate and
 //! the robustness test of guard 4. Traces are on the standard round brilliant and are few.
 
-use super::{GIRDLE, PAVILION_MAIN, brilliant, brilliant_base, diamond, utility::healthy_inputs};
+use super::{
+    GIRDLE, PAVILION_MAIN, brilliant, brilliant_base, diamond, gated_brilliant,
+    utility::healthy_inputs,
+};
 use crate::explore::{
-    gate::check_stone,
     score::{
         FinalScorer, LocalScorer, Perturbed, ROBUSTNESS_KEEP_FRACTION, ROBUSTNESS_STEP_DEG,
         ScoreFailure, ScreenKind, candidate_facts, candidate_inputs, final_figures, gain_survives,
-        perturbed_design, screen_design, screening_inputs, solve_closed,
+        perturbed_design, screen_design, screen_sensed, screening_inputs, solve_closed,
     },
-    sense::MeasuredFigures,
-    types::{GateRules, GatedStone, MoveFamily, ScoredOn},
+    sense::{MeasuredFigures, SensedStone},
+    types::{GatedStone, ScoredOn},
 };
-use pleochroma::optics::materials::GemMaterial;
+use pleochroma::{
+    observation::{ObservationReason, ObservationStatus},
+    optics::materials::GemMaterial,
+};
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicUsize, Ordering},
 };
-
-/// The brilliant passed through the gate against itself.
-fn gated_brilliant() -> GatedStone {
-    check_stone(
-        &brilliant_base(),
-        &brilliant(),
-        MoveFamily::Pavilion,
-        GateRules::default(),
-    )
-    .expect("a design passes the gate against itself")
-}
 
 /// A scorer that is never available and counts its calls.
 struct Offline {
@@ -127,6 +121,23 @@ fn a_moved_design_is_solved_and_checked_to_close() {
 }
 
 #[test]
+fn screening_reports_missing_geometry_without_placeholder_means() {
+    let figures = screen_sensed(
+        &SensedStone::without_geometry(),
+        &diamond(),
+        ScreenKind::default(),
+        Some(1),
+        &|| false,
+    );
+    assert_eq!(
+        figures,
+        Err(ObservationStatus::Unavailable(
+            ObservationReason::NoGeometry
+        ))
+    );
+}
+
+#[test]
 fn the_screening_score_reads_like_the_figures_the_detectors_take() {
     let base = brilliant_base();
     let kind = ScreenKind::default();
@@ -207,7 +218,7 @@ fn a_cancelled_screening_gives_nothing() {
 fn the_facts_of_a_candidate_come_from_its_own_stone() {
     let base = brilliant_base();
     let stone = gated_brilliant();
-    let facts = candidate_facts(&stone).expect("a gated stone closes");
+    let facts = candidate_facts(&stone, None).expect("a gated stone closes");
     assert_eq!(facts.shape.facet_count, base.shape.facet_count);
     assert_eq!(facts.warnings.len(), base.warnings.len());
     assert_eq!(
@@ -233,6 +244,20 @@ fn the_facts_of_a_candidate_come_from_its_own_stone() {
 }
 
 #[test]
+fn invalid_local_masts_fail_without_reporting_cancellation() {
+    let mut stone = gated_brilliant();
+    stone.solved.clear();
+    assert_eq!(
+        LocalScorer.measure(&stone, &diamond(), 30, &|| false),
+        Err(ScoreFailure::InvalidStone),
+    );
+    assert_eq!(
+        LocalScorer.measure(&stone, &diamond(), 30, &|| true),
+        Err(ScoreFailure::Cancelled),
+    );
+}
+
+#[test]
 fn the_local_scorer_measures_on_this_computer_and_a_remote_one_names_its_place() {
     let stone = gated_brilliant();
     let material = diamond();
@@ -254,8 +279,8 @@ fn the_local_scorer_measures_on_this_computer_and_a_remote_one_names_its_place()
         Err(ScoreFailure::Cancelled)
     );
 
-    let facts = candidate_facts(&stone).expect("a gated stone closes");
-    let (figures, region) = final_figures(measured, &facts);
+    let facts = candidate_facts(&stone, None).expect("a gated stone closes");
+    let (figures, region) = final_figures(measured, &facts).expect("a complete measurement");
     assert_eq!(figures.shape, facts.shape);
     assert_eq!(figures.tilt_rating_range_deg, 30);
     assert!(region.is_none());

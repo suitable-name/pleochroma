@@ -39,13 +39,9 @@ const CONVERGING_BELOW: u32 = 4;
 const SCATTER_RING_SHARE: f32 = 0.5;
 
 /// An 8-bit channel from a value already scaled to `0..=255`: rounded, saturating (NaN is 0).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is clamped to 0..=255 before the cast"
-)]
-const fn to_byte(scaled: f32) -> u8 {
-    scaled.round().clamp(0.0, 255.0) as u8
+fn to_byte(scaled: f32) -> u8 {
+    // The value is clamped to 0..=255 before the conversion.
+    crate::cast::f32_to_u8(scaled.round().clamp(0.0, 255.0))
 }
 
 /// The projection (beauty) pixel coordinate of map pixel `coord`: a map of `size` pixels
@@ -89,10 +85,6 @@ const fn on_scatter_ring(x: u32, y: u32) -> bool {
 /// pixel with fewer than four samples is drawn at half alpha. An empty or inconsistent map
 /// gives an empty vector.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the overlay bytes are pinned by exact-byte tests and exports; a fused multiply-add could move a byte at a rounding boundary"
-)]
 pub fn attribution_rgba(
     map: &AttributionMap,
     style: OpticalPresentation,
@@ -139,7 +131,10 @@ pub fn attribution_rgba(
             let layer_shade = if pattern { 0.6 } else { 1.0 };
             selected += shares[k];
             for c in 0..3 {
-                rgb[c] += shares[k] * palette[k][c] * layer_shade;
+                // The overlay bytes are pinned by exact-byte tests and exports: the product is
+                // named so that no fused multiply-add can move a byte at a rounding boundary.
+                let weighted = shares[k] * palette[k][c] * layer_shade;
+                rgb[c] += weighted;
             }
         }
         if any_class {
@@ -147,7 +142,8 @@ pub fn attribution_rgba(
             let glare_shade = if on_diagonal(x, y, 5) { 0.6 } else { 1.0 };
             selected += glare;
             for c in 0..3 {
-                rgb[c] += glare * GLARE_COLOR[c] * glare_shade;
+                let weighted = glare * GLARE_COLOR[c] * glare_shade;
+                rgb[c] += weighted;
             }
         }
         if selected > 0.0 {
@@ -162,7 +158,9 @@ pub fn attribution_rgba(
         }
         if style.map_mode {
             for c in &mut rgb {
-                *c = *c * selected + 0.18 * (1.0 - selected);
+                let own = *c * selected;
+                let backdrop = 0.18 * (1.0 - selected);
+                *c = own + backdrop;
             }
             selected = 1.0;
         }

@@ -1,0 +1,73 @@
+d285cf20a6287c24	T7.1-P1	WK-007	stop-waits-for-executor-end	required	Backend stays Stopping until the job executor has ended and only then reports Stopped
+d285cf20a6287c24	T7.1-P1	WK-007	restart-starts-after-executor-end	required	Restart, from button, Settings or remote admin, starts no new serve before the old executor has ended
+d285cf20a6287c24	T7.1-P1	WK-007	stop-checkpoints-running-job	required	Stop raises the stop and the running job ends at its next slice boundary with its checkpoint written
+d285cf20a6287c24	T7.1-P1	WK-007	job-resumes-from-checkpoint	required	After the start the job goes on from its checkpoint without asking and nothing is rendered twice
+1c83d20df1aa7d66	T7.1-P2	WK-095	dismissal-clears-for-next-build	required	Dismissing the shader-cache card hides it for that build only; a later build shows it again
+1c83d20df1aa7d66	T7.1-P2	WK-095	dismissal-not-carried-to-coordinator	required	A dismissed card does not stay hidden after switching to another coordinator that is building
+1c83d20df1aa7d66	T7.1-P2	WK-095	dismiss-is-an-event	required	Dismissal is a ShaderCardState callback handled by the tracker; the in-out dismissed flag is gone
+d42af3274e13bf34	T7.1-P2	WK-096	reconnect-does-not-repeat-backlog	required	A reconnect leaves the remote log cache without repeated backlog lines
+4975a91b20225a03	T7.1-P2	WK-097	addresses-saved-only-after-handshake	required	Discovered addresses are saved only after a successful TLS handshake; the old ones are kept otherwise
+4975a91b20225a03	T7.1-P2	WK-097	rediscovery-after-any-non-refusal	required	Rediscovery runs after every failure that is not a refusal in the coordinator's own words
+fdf5ebdb53f88d99	T7.1-P2	WK-098	re-pair-shown-coordinator-reopens-backend	required	Adding the coordinator already shown reopens its backend so the new role and addresses apply at once
+a04e799e42c87761	T7.1-P2	WK-099	tray-pair-acts-on-this-computer	required	Tray Connect a phone selects this computer and makes the code here, even while a remote one is shown
+a04e799e42c87761	T7.1-P2	WK-099	tray-pair-enabled-from-local-state	required	Tray Connect a phone is enabled from the local coordinator's state only
+b50b1b76a2642d4e	T7.1-P2	WK-100	quit-stops-answering-second-start	required	Once Quit begins the old process no longer answers a second start as already running
+b50b1b76a2642d4e	T7.1-P2	WK-100	lock-released-before-blocking-shutdown	required	The instance lock is released before the blocking shutdown starts
+b50b1b76a2642d4e	T7.1-P2	WK-100	second-start-waits-for-held-lock	required	A start that finds the lock still held by a quitting process waits for it instead of exiting
+b50b1b76a2642d4e	T7.1-P2	WK-100	quit-bounds-wait-for-start-in-flight	required	Quit does not wait without limit for a start that is still in flight
+8945fe2fb19496e2	T7.1-P2	WK-101	start-check-and-set-atomic	required	Two concurrent starts launch only one serve because phase check and transition share one lock hold
+7f1079ee49c7ae10	T7.1-P2	WK-102	serve-args-error-shows-banner	required	A failure to build the start arguments becomes Failed state and is shown in the banner
+7f1079ee49c7ae10	T7.1-P2	WK-102	monitor-worker-mode-hides-start	required	Monitor and Worker modes show no Start but the state in words
+7f1079ee49c7ae10	T7.1-P2	WK-102	run-coordinator-here-switches-mode	required	The action Run a coordinator on this computer switches the run mode back
+7f1079ee49c7ae10	T7.1-P2	WK-102	run-here-asks-while-join-active	required	Run a coordinator on this computer asks first while a join is active
+7f1079ee49c7ae10	T7.1-P2	WK-102	tools-and-help-stay-reachable	required	Tools and Help another coordinator stay reachable in Monitor and Worker modes
+33319d2ebe4e35d8	T7.1-P2	WK-103	remote-module-under-line-limit	required	remote.rs is split so that no file exceeds 800 lines, with no lint attribute added
+33319d2ebe4e35d8	T7.1-P2	WK-103	remote-split-behaviour-pinned	required	The behaviour of the remote backend is pinned by a test before the split
+4073be383aa4c356	T7.1-P2	WK-104	refresh-shell-split-under-limit	unconfirmed	refresh_shell is split so that it is under the function length limit by the lead's measure
+4073be383aa4c356	T7.1-P2	WK-104	refresh-shell-behaviour-pinned	required	The shell refresh behaviour (hand-off, poll, pill, tray, banner, card) is pinned before the split
+78a15e86e29f71d5	T7.1-P3	WK-356	transport-errors-are-unreachable	required	Timeouts, resets and EOF during the handshake are reported as unreachable, not as removed access
+78a15e86e29f71d5	T7.1-P3	WK-356	tls-refusal-stays-rejected	required	A TLS alert or certificate error is still reported as rejected
+b22877f164adcc2a	T7.1-P3	WK-357	short-session-shows-reason	required	A session ending before STABLE_SESSION sets Down with a plain sentence stating why
+50bae508d389eb7d	T7.1-P3	WK-358	remote-banner-shows-reason-once	required	The remote banner shows the reason alone without a second Cannot reach prefix
+50bae508d389eb7d	T7.1-P3	WK-358	reach-wording-consistent	required	Only one of the spellings Cannot or Can't is used for the unreachable wording
+c82513607d64edea	T7.1-P3	WK-359	switcher-wording-matches-pill	required	The switcher row words Stopping and failed starts the same way as the status pill
+f302a799d09ab766	T7.1-P3	WK-360	keep-awake-without-status-poll	required	The sleep blocker is taken and released even when nothing polls status()
+f302a799d09ab766	T7.1-P3	WK-360	start-finishes-without-status-poll	required	A finished local start moves from Starting to Running even when nothing polls status()
+3c369488c537f084	T7.1-P3	WK-361	tray-note-restores-previous-banner	required	The first-close tray note restores the banner it replaced
+3c369488c537f084	T7.1-P3	WK-361	tray-note-timer-cancelled-on-show	required	The delayed hide is cancelled when the window is hidden or shown in between
+52548799ac5289f1	T7.1-P3	WK-362	unused-wizard-finished-handler-gone	required	The never-invoked wizard-finished handler is removed or called and its doc is true
+52548799ac5289f1	T7.1-P3	WK-362	unused-run-entry-gone	required	gui::app::run without a caller is removed and no doc still names it
+52548799ac5289f1	T7.1-P3	WK-362	unused-local-methods-gone	required	restart_now and is_active without callers are removed
+52548799ac5289f1	T7.1-P3	WK-362	folder-new-doc-true	required	The CoordinatorFolder::new doc names its real users
+52548799ac5289f1	T7.1-P3	WK-362	history-wording-removed	required	The comment 'a remote one later' no longer describes history
+52548799ac5289f1	T7.1-P3	WK-362	qr-modules-test-only-resolved	required	QrBitmap::modules is no longer a public field read only by tests
+78c483e4a8d11d9e	T7.1-P3	WK-363	second-start-focuses-covered-window	unconfirmed	A second start activates a visible but covered window through the winit window
+78c483e4a8d11d9e	T7.1-P3	WK-363	second-start-raises-on-windows	owner	On each platform, above all Windows, the second process's start brings the window to the foreground
+815c12fa5f02f216	T7.1-P3	WK-364	remote-events-channel-bounded	required	RemoteBackend event channels are bounded and drop like the local backend's
+a55515e36b9a40d9	T7.1-P3	WK-365	qr-modules-whole-pixels	required	The QR picture shows whole pixels per module for every link length in wide and compact layout
+80f29882e3248960	T7.1-P3	WK-366	no-repeated-status-builds	required	Pill, counters and switcher rows do not build the full status repeatedly per tick or rebuild
+80f29882e3248960	T7.1-P3	WK-366	status-does-not-clone-settings	required	status() does not clone the whole settings to read one bool
+80f29882e3248960	T7.1-P3	WK-366	remote-command-sent-without-poll-delay	required	A remote command is sent without waiting for the read poll interval
+80f29882e3248960	T7.1-P3	WK-366	add-dialog-no-polling-timer	required	The add dialog receives results by invoke_from_event_loop instead of a permanent 200 ms timer
+80f29882e3248960	T7.1-P3	WK-366	high-contrast-from-settings-event	required	High contrast follows SettingsChanged instead of a once-a-second poll
+1f1e18b3db723415	T7.1-P3	WK-367	spawn-failure-handled	required	Thread creation failure in remote and switcher is handled, not a panic
+1f1e18b3db723415	T7.1-P3	WK-367	stop-thread-failure-shuts-down	required	If the stop thread cannot start, serve is still shut down and not reported Stopped while listening
+1f1e18b3db723415	T7.1-P3	WK-367	quit-waits-for-stop-in-flight	required	Quit waits for a stop that is already in flight
+1f1e18b3db723415	T7.1-P3	WK-367	handshake-has-total-deadline	required	The client handshake has a total deadline
+1f1e18b3db723415	T7.1-P3	WK-367	handshake-honours-stop	required	The client handshake ends when stop is requested
+1f1e18b3db723415	T7.1-P3	WK-367	banner-key-per-coordinator	required	Two remotes with equal name and role do not share the banner and card state
+1f1e18b3db723415	T7.1-P3	WK-367	down-remote-clears-shader-card	required	A remote that goes down does not keep a frozen Building card
+1f1e18b3db723415	T7.1-P3	WK-367	port-in-use-not-matched-by-words	required	Port-in-use is not detected by the words 'in use' in any failure text
+1f1e18b3db723415	T7.1-P3	WK-367	empty-appdata-ignored	required	An empty APPDATA or LOCALAPPDATA does not yield a relative folder
+1f1e18b3db723415	T7.1-P3	WK-367	code-expiry-shows-time-left	required	The add card shows the time left of the code, not the full lifetime
+1f1e18b3db723415	T7.1-P3	WK-367	address-validation-agrees	required	valid_address and parse_viewer_address agree, also on 0.0.0.0
+1f1e18b3db723415	T7.1-P3	WK-367	one-lock-helper	required	The duplicate lock helpers in remote and switcher are one
+1f1e18b3db723415	T7.1-P3	WK-367	one-default-coordinator-name	required	The default name Coordinator is defined once
+07a77118bd692b6e	T7.1-P3	WK-368	phone-link-test-always-asserts	required	The phone-link rejection test asserts even when parsing fails
+07a77118bd692b6e	T7.1-P3	WK-368	admin-link-valid-card-tested	required	The valid card for an admin link is tested
+07a77118bd692b6e	T7.1-P3	WK-368	stub-push-ordered-without-sleep	required	The stub pushes events after the events() call without relying on a sleep
+07a77118bd692b6e	T7.1-P3	WK-368	dead-port-not-reusable	required	The dead-port test cannot be given a port another parallel test's stub uses
+07a77118bd692b6e	T7.1-P3	WK-368	switcher-test-no-fixed-port	required	The switcher test does not assume nothing listens on 127.0.0.1:1
+07a77118bd692b6e	T7.1-P3	WK-368	util-helpers-tested-in-util	required	clock_text and mask_link are tested once in util.rs
+07a77118bd692b6e	T7.1-P3	WK-368	banner-logic-tested	required	set_own_banner, clear_own_banner and remote_banner are covered by tests
+07a77118bd692b6e	T7.1-P3	WK-368	scrub-tested	required	Ctx::scrub is covered by a test

@@ -49,13 +49,16 @@ pub enum GirdleReading {
 impl GirdleReading {
     /// The reading of `design` solved as `solved`, whose stone measures `proportions`: at the
     /// girdle line when [`Design::girdle_level`] has one, else the band. `None` when there is
-    /// neither (no live girdle face at all).
+    /// neither (no live girdle face at all) or the masts cannot describe a solid.
     #[must_use]
     pub fn of(
         design: &Design,
         solved: &[SolvedTier],
         proportions: &StoneProportions,
     ) -> Option<Self> {
+        if !crate::solve_policy::usable_geometry(design, solved) {
+            return None;
+        }
         Self::from_level(design.girdle_level(solved).as_ref(), proportions)
     }
 
@@ -137,7 +140,8 @@ impl GirdleReading {
     }
 
     /// The reading as a length: in millimetres with `mm_per_unit` (`0.275 mm`), else in the
-    /// design's own units (`0.0550`); an unlevel line as a range, `0.254–0.399 mm (not level)`.
+    /// design's own units with three decimals (`0.055`); an unlevel line as a range when its
+    /// two ends print differently, else as the one figure, marked: `0.254 mm (not level)`.
     #[must_use]
     pub fn thickness_text(self, mm_per_unit: Option<f64>) -> String {
         let (scale, unit) = mm_per_unit.map_or((1.0, ""), |scale| (scale, " mm"));

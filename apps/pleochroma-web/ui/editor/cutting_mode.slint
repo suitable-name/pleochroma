@@ -1,5 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 import { Theme } from "../components/theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { KitIconButton, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
 import { ConfirmDialog } from "../components/confirm_dialog.slint";
 import { SolidModel } from "../components/solid_model.slint";
 import { CuttingModeModel } from "../models/cutting_mode_model.slint";
@@ -8,7 +11,7 @@ import { CmAxisPicture, CmBadge, CmButton, CmCard, CmChips, CmFact, CmIndexWheel
 // The current step: its side of the stone, code and angle in large type, the indices to tick
 // off, and the meet, depth, cheater, tool and note. `angle-size` comes from the screen, not from
 // the panel's own width (that would make its height depend on its width).
-component CmStepPanel inherits VerticalLayout {
+export component CmStepPanel inherits VerticalLayout {
     in property <length> angle-size: 56px;
     // Smaller type and a shorter axis picture on a narrow window.
     in property <bool> compact: false;
@@ -77,14 +80,19 @@ component CmStepPanel inherits VerticalLayout {
     }
 
     Text {
-        text: "Indices (click one to tick it off)";
+        text: CuttingModeModel.chips.length > 0 ? "Indices (click one to tick it off)" : "Indices";
         font-size: 12px;
         font-weight: 600;
         color: Theme.text-muted;
     }
-    CmChips {
+    if CuttingModeModel.chips.length > 0: CmChips {
         chips: CuttingModeModel.chips;
         toggled(index) => { CuttingModeModel.chip-clicked(index); }
+    }
+    if CuttingModeModel.chips.length == 0 && CuttingModeModel.step-index >= 0 && CuttingModeModel.step-index < CuttingModeModel.schedule.length: Text {
+        text: CuttingModeModel.schedule[CuttingModeModel.step-index].indices;
+        font-size: 16px;
+        color: Theme.text-primary;
     }
 
     // The facts: the instruction (what the step meets, e.g. `Crown Main: Meet P1, P2`), then
@@ -96,6 +104,10 @@ component CmStepPanel inherits VerticalLayout {
     if CuttingModeModel.depth-text != "": CmFact {
         label: "Depth";
         value: CuttingModeModel.depth-text;
+    }
+    if CuttingModeModel.mast-text != "": CmFact {
+        label: "Mast";
+        value: CuttingModeModel.mast-text;
     }
     if CuttingModeModel.tool-text != "": CmFact {
         label: "Tool";
@@ -112,20 +124,28 @@ component CmStepPanel inherits VerticalLayout {
         ink: Theme.accent-amber;
     }
 
-    // The first step also draws how the rough must sit for the crystal axis.
+    // The first step also says and draws how the rough must sit for the crystal axis.
+    if CuttingModeModel.orientation-text != "": CmFact {
+        label: "Orientation";
+        value: CuttingModeModel.orientation-text;
+    }
     if CuttingModeModel.axis-shown: CmAxisPicture {
-        height: root.compact ? 150px : 200px;
+        height: (root.compact ? 116px : 166px) + self.chrome-h;
         description: CuttingModeModel.axis-description;
         frame: CuttingModeModel.axis-frame;
         axis: CuttingModeModel.axis-path;
+        dots: CuttingModeModel.axis-dots-path;
         optic: CuttingModeModel.axis-optic;
+        index-label: CuttingModeModel.axis-index-label;
+        index-x: CuttingModeModel.axis-index-x;
+        index-y: CuttingModeModel.axis-index-y;
     }
 }
 
 // The stone after this step, as big as the room allows: the picture the Solid view draws
 // (`SolidModel.frame`; `src/views` plans it with `cut_steps` while Cutting Mode is open).
 component CmStonePicture inherits Rectangle {
-    background: #080a0f;
+    background: Theme.viewport-bg;
     border-radius: Theme.radius-md;
     clip: true;
 
@@ -199,13 +219,13 @@ component CmWheelCard inherits CmCard {
     }
 }
 
-// The schedule list under a small heading, in a card.
+// The cutting instructions under a small heading, in a card.
 component CmScheduleCard inherits CmCard {
     VerticalLayout {
         padding: 8px;
         spacing: 4px;
         Text {
-            text: "Schedule";
+            text: "Cutting Instructions";
             font-size: 12px;
             font-weight: 600;
             color: Theme.text-muted;
@@ -218,47 +238,73 @@ component CmScheduleCard inherits CmCard {
     }
 }
 
-// The one-line progress text and one segment per step (done, changed, to do; the current one
-// is taller and outlined): a click on a segment shows that step.
-component CmStrip inherits HorizontalLayout {
-    height: 28px;
-    spacing: 12px;
+// The progress line and one segment per step (done, changed, to do; the current one is taller
+// and outlined): a click on a segment shows that step. Below them, while a marked step has
+// changed, how many.
+export component CmStrip inherits VerticalLayout {
+    spacing: 4px;
 
-    Text {
-        width: 190px;
-        horizontal-stretch: 0;
-        text: CuttingModeModel.progress-text;
-        font-size: 13px;
-        font-weight: 600;
-        color: CuttingModeModel.done-count >= CuttingModeModel.step-count && CuttingModeModel.step-count > 0 ? Theme.success : Theme.text-primary;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    Rectangle {
-        horizontal-stretch: 1;
-        min-width: 0px;
+    HorizontalLayout {
+        height: 28px;
+        spacing: 12px;
 
-        property <int> n: max(1, CuttingModeModel.schedule.length);
-        property <length> seg-w: clamp((self.width - (self.n - 1) * 3px) / self.n, 4px, 40px);
+        Text {
+            width: 190px;
+            horizontal-stretch: 0;
+            text: CuttingModeModel.progress-text;
+            accessible-role: text;
+            accessible-label: self.text;
+            font-size: 13px;
+            font-weight: 600;
+            color: CuttingModeModel.done-count >= CuttingModeModel.step-count && CuttingModeModel.step-count > 0 ? Theme.success : Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
 
-        for row[i] in CuttingModeModel.schedule: Rectangle {
-            x: i * (parent.seg-w + 3px);
-            y: i == CuttingModeModel.step-index ? 3px : 7px;
-            width: parent.seg-w;
-            height: i == CuttingModeModel.step-index ? 22px : 14px;
-            border-radius: 3px;
-            background: row.state == 1 ? Theme.success : row.state == 2 ? Theme.accent-amber : Theme.border-medium;
-            border-width: i == CuttingModeModel.step-index ? 2px : 0px;
-            border-color: Theme.accent-cyan;
+            property <int> n: max(1, CuttingModeModel.schedule.length);
+            property <length> seg-w: clamp((self.width - (self.n - 1) * 3px) / self.n, 4px, 40px);
 
-            accessible-role: button;
-            accessible-label: "Go to step " + (i + 1) + ", " + row.code;
-            accessible-action-default => { CuttingModeModel.jump-to(i); }
+            for row[i] in CuttingModeModel.schedule: Rectangle {
+                x: i * (parent.seg-w + 3px);
+                y: i == CuttingModeModel.step-index ? 3px : 7px;
+                width: parent.seg-w;
+                height: i == CuttingModeModel.step-index ? 22px : 14px;
+                border-radius: 3px;
+                background: row.state == 1 ? Theme.success : row.state == 2 ? Theme.accent-amber : Theme.border-medium;
+                border-width: i == CuttingModeModel.step-index ? 2px : 0px;
+                border-color: Theme.accent-cyan;
 
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { CuttingModeModel.jump-to(i); }
+                accessible-role: button;
+                accessible-label: "Go to step " + (i + 1) + ", " + row.code;
+                accessible-action-default => { CuttingModeModel.jump-to(i); }
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { CuttingModeModel.jump-to(i); }
+                }
             }
+        }
+    }
+    // The box takes the height of the text at this width: a wrapped text that stands in a
+    // layout by itself counts as one line.
+    if CuttingModeModel.changed-text != "": Rectangle {
+        height: changed-line.preferred-height;
+        Tooltip {
+            TooltipText { text: @markdown("\{CuttingModeModel.changed-text}."); }
+        }
+        changed-line := Text {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            text: CuttingModeModel.changed-text + ".";
+            accessible-role: text;
+            accessible-label: self.text;
+            font-size: 12px;
+            color: Theme.accent-amber;
+            wrap: word-wrap;
         }
     }
 }
@@ -272,8 +318,9 @@ component CmStrip inherits HorizontalLayout {
 // Body, window at least 1000 px wide: left the step card over the schedule, right the stone
 // with the index wheel beside it (below it in a narrower window). Narrower than 1000 px the
 // blocks are stacked in one scrolling column. The keys are handled by
-// `CuttingModeModel.handle-key`; the screen swallows every key, Tab included, so no shortcut
-// reaches the design underneath.
+// `CuttingModeModel.handle-key`; the screen swallows every other key, so no shortcut reaches the
+// design underneath. Tab and Shift+Tab move through the screen's own buttons and index chips and
+// come back to the screen after the last one.
 export component CuttingModeScreen inherits Rectangle {
     background: Theme.bg-darkest;
 
@@ -293,6 +340,23 @@ export component CuttingModeScreen inherits Rectangle {
     // the pulse when the last one closes.
     property <int> pulse: CuttingModeModel.focus-pulse;
     changed pulse => { scope.focus(); }
+    // A chip or a button that goes while it has the keyboard would leave no key working: another
+    // step has another number of chips, the steps are built again, the layout changes.
+    property <int> chip-count: CuttingModeModel.chips.length;
+    changed chip-count => { root.give-up-chip(); }
+    changed wide => { root.give-up-chip(); }
+    changed ready => {
+        if !self.ready && !root.confirm-open {
+            CuttingModeModel.held-chip = -1;
+            AppModel.restore-focus-pulse += 1;
+        }
+    }
+    function give-up-chip() {
+        if CuttingModeModel.held-chip >= 0 {
+            CuttingModeModel.held-chip = -1;
+            AppModel.restore-focus-pulse += 1;
+        }
+    }
 
     scope := FocusScope {
         x: 0px;
@@ -301,6 +365,10 @@ export component CuttingModeScreen inherits Rectangle {
         height: parent.height;
         init => { self.focus(); }
         key-pressed(event) => {
+            // Backwards from the screen itself would leave it for the editor underneath.
+            if event.text == Key.Tab || (event.text == Key.Backtab && !self.has-focus) {
+                return reject;
+            }
             CuttingModeModel.handle-key(event.text, event.modifiers.control || event.modifiers.alt || event.modifiers.meta, event.repeat);
             return accept;
         }
@@ -376,26 +444,19 @@ export component CuttingModeScreen inherits Rectangle {
                     color: Theme.accent-amber;
                     wrap: word-wrap;
                 }
-                Rectangle {
+                KitIconButton {
                     x: parent.width - 30px;
                     y: 4px;
-                    width: 24px;
-                    height: 24px;
-                    border-radius: 12px;
-                    background: dismiss-touch.has-hover ? Theme.overlay-hover : transparent;
-                    accessible-role: button;
-                    accessible-label: "Dismiss";
-                    accessible-action-default => { CuttingModeModel.notice = ""; }
-                    Text {
-                        text: "\u{00D7}";
-                        font-size: 16px;
-                        color: Theme.accent-amber;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    dismiss-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { CuttingModeModel.notice = ""; }
+                    d: KitIcons.close;
+                    size: 24px;
+                    icon-size: 12px;
+                    ink: Theme.accent-amber;
+                    label: "Dismiss";
+                    hint: "Dismiss the notice.";
+                    clicked => {
+                        // The cross goes with the notice; the screen keeps its keys.
+                        if self.held { AppModel.restore-focus-pulse += 1; }
+                        CuttingModeModel.notice = "";
                     }
                 }
             }
@@ -564,6 +625,20 @@ export component CuttingModeScreen inherits Rectangle {
                             clicked => { CuttingModeModel.confirm-reset = true; }
                         }
                     }
+                }
+            }
+        }
+
+        // Behind the last button: Tab comes back to the screen.
+        FocusScope {
+            x: 0px;
+            y: 0px;
+            width: 1px;
+            height: 1px;
+            focus-on-click: false;
+            changed has-focus => {
+                if self.has-focus {
+                    scope.focus();
                 }
             }
         }

@@ -1,0 +1,70 @@
+import { Theme } from "../theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+// One row of a short list where exactly one is chosen: a title and a second line.
+export component SelectRow inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <color> detail_color: Theme.text-muted;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    in property <string> hint;
+    // Why the row is greyed out, one plain sentence; shown instead of `hint` while it is.
+    in property <string> reason;
+    callback picked();
+
+    height: 38px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    border-radius: Theme.radius-sm;
+    background: root.selected ? Theme.surface-selected : (press.has_hover ? Theme.bg-card-hover : Theme.bg-card);
+    border-width: press.held ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+
+    accessible-role: AccessibleRole.radio-button;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-label: root.detail == "" ? root.title : root.title + ", " + root.detail;
+    accessible-description: press.said;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.picked();
+        }
+    }
+
+    Text {
+        x: 4px;
+        y: 3px;
+        width: parent.width - 8px;
+        height: 17px;
+        text: root.title;
+        font-size: 11px;
+        font-weight: 700;
+        color: root.selected ? Theme.accent-cyan : Theme.text-primary;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    Text {
+        x: 4px;
+        y: 20px;
+        width: parent.width - 8px;
+        height: 15px;
+        text: root.detail;
+        font-size: 10px;
+        color: root.detail_color;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    // The tooltip carries the second line, which may be cut.
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.detail == "" ? root.hint : root.detail + ". " + root.hint;
+        reason: root.reason;
+        takes_click: true;
+        pressed => { root.picked(); }
+    }
+}

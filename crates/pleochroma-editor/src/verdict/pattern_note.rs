@@ -4,17 +4,17 @@
 //! never changes the verdict's level and is never a Check or a Problem. It is built from the
 //! weaknesses of a stored sensing result of the current design generation, which a caller hands
 //! in ([`VerdictInputs::with_sense`]); the verdict never runs the detectors itself. Without a
-//! sensing result, or when none of its weaknesses feeds the note, the verdict is what it was.
+//! sensing result, or when none of its weaknesses feeds the note, the verdict has no pattern
+//! note.
 //!
 //! Only the detectors of [`PATTERN_NOTE_KINDS`] feed it, and the note says the sentence of the
 //! most severe of them.
 
 use super::{FixAction, Level, Reason, ReasonKind, VerdictInputs, reason};
+use crate::figure_limits::{MIN_SHARE_PCT, NEARLY_ALL_PCT};
 use pleochroma_cut_core::explore::{Region, Weakness, WeaknessKind, WeaknessValue};
 
-/// The detectors whose weakness can become the note: S1 to S4 and S9 of the blueprint.
-///
-/// This is a start value until the calibration sessions say which detectors to keep.
+/// The detectors whose weakness can become the note.
 pub const PATTERN_NOTE_KINDS: [WeaknessKind; 5] = [
     WeaknessKind::ViewerReflection,
     WeaknessKind::OneNoteCenter,
@@ -25,14 +25,6 @@ pub const PATTERN_NOTE_KINDS: [WeaknessKind; 5] = [
 
 /// The sentence the headline of a good verdict gets when the pattern note is present.
 pub const PATTERN_NOTE_HEADLINE_TAIL: &str = "One note about the pattern.";
-
-/// A share below this many percent is not put into words: the sentence says "Part".
-///
-/// A start value until the calibration.
-const MIN_SHARE_PCT: f32 = 7.5;
-
-/// A share at or above this many percent is said as "Nearly all".
-const NEARLY_ALL_PCT: f32 = 95.0;
 
 /// The shares the sentence can name: the percent and the words that lead the sentence.
 const SHARES: [(f32, &str); 11] = [
@@ -69,14 +61,14 @@ pub fn feeds_pattern_note(kind: WeaknessKind) -> bool {
 /// The note for `weaknesses` (most severe first, as sensing lists them): the sentence of the
 /// most severe weakness of a detector that feeds the note, or `None` when there is none.
 ///
-/// A tie goes to the weakness listed first.
+/// A weakness without a finite severity is skipped. A tie goes to the weakness listed first.
 #[must_use]
 pub fn pattern_note(weaknesses: &[Weakness]) -> Option<PatternNote> {
     weaknesses
         .iter()
-        .filter(|weakness| feeds_pattern_note(weakness.kind))
+        .filter(|weakness| feeds_pattern_note(weakness.kind) && weakness.severity.is_finite())
         .reduce(|best, next| {
-            if next.severity > best.severity {
+            if next.severity.total_cmp(&best.severity).is_gt() {
                 next
             } else {
                 best
@@ -123,11 +115,16 @@ fn share_in_words(percent: f32) -> Option<&'static str> {
 fn sentence_of(weakness: &Weakness) -> Option<String> {
     match weakness.kind {
         WeaknessKind::ViewerReflection => {
-            let lead = value_of(weakness, WeaknessValue::CenterObserverPct)
+            let (part, share) = if weakness.region == Region::Face {
+                ("stone", WeaknessValue::FaceObserverPct)
+            } else {
+                ("center", WeaknessValue::CenterObserverPct)
+            };
+            let lead = value_of(weakness, share)
                 .and_then(share_in_words)
                 .unwrap_or("Part");
             Some(format!(
-                "{lead} of the center mirrors the viewer, so it goes dark when you look straight down."
+                "{lead} of the {part} mirrors the viewer, so it goes dark when you look straight down."
             ))
         }
         WeaknessKind::OneNoteCenter => Some(
@@ -168,19 +165,19 @@ pub(super) fn reason_of(note: &PatternNote) -> Reason {
 
 impl VerdictInputs {
     /// These inputs with the pattern note filled in (a stored sensing of this design arrived).
+    /// The inputs are taken by value and returned, so a builder chain does not clone them.
     #[must_use]
-    pub fn with_pattern(&self, pattern: Option<PatternNote>) -> Self {
-        Self {
-            pattern,
-            ..self.clone()
-        }
+    pub fn with_pattern(mut self, pattern: Option<PatternNote>) -> Self {
+        self.pattern = pattern;
+        self
     }
 
     /// These inputs with the note of a stored sensing result of this design generation, or
     /// without a note for `None` or a result that has no weakness that feeds it.
     #[must_use]
-    pub fn with_sense(&self, sense: Option<&pleochroma_cut_core::explore::SenseResult>) -> Self {
-        self.with_pattern(sense.and_then(|result| pattern_note(&result.weaknesses)))
+    pub fn with_sense(self, sense: Option<&pleochroma_cut_core::explore::SenseResult>) -> Self {
+        let pattern = sense.and_then(|result| pattern_note(&result.weaknesses));
+        self.with_pattern(pattern)
     }
 }
 
@@ -188,7 +185,8 @@ impl VerdictInputs {
 mod tests {
     use super::*;
     use crate::verdict::{
-        AxisFact, SolveFacts, Verdict, VerdictInputs, evaluate, headline_for, plan_fix,
+        AxisFact, AxisMeasured, SolveFacts, Verdict, VerdictInputs, evaluate, headline_for,
+        plan_fix,
     };
     use pleochroma_cut_core::{Design, PreformSpec};
 
@@ -288,6 +286,21 @@ mod tests {
         assert_eq!(share_in_words(f32::NAN), None);
     }
 
+    /// A share under 7.5 % is not put into words and one from 95 % on is "Nearly all";
+    /// each limit just below, on and just above it.
+    #[test]
+    fn the_share_limits_sit_on_seven_and_a_half_and_ninety_five() {
+        assert_eq!(share_in_words(7.5_f32.next_down()), None);
+        assert_eq!(share_in_words(7.5), Some("About a tenth"));
+        assert_eq!(share_in_words(7.5_f32.next_up()), Some("About a tenth"));
+        assert_eq!(
+            share_in_words(95.0_f32.next_down()),
+            Some("About nine tenths")
+        );
+        assert_eq!(share_in_words(95.0), Some("Nearly all"));
+        assert_eq!(share_in_words(95.0_f32.next_up()), Some("Nearly all"));
+    }
+
     #[test]
     fn the_most_severe_weakness_that_feeds_the_note_wins() {
         let list = [
@@ -310,14 +323,39 @@ mod tests {
     }
 
     #[test]
-    fn no_sensing_gives_todays_verdict() {
+    fn a_weakness_without_a_finite_severity_never_becomes_the_note() {
+        let nan_first = [
+            center(WeaknessKind::Static, f32::NAN),
+            center(WeaknessKind::OneNoteCenter, 0.2),
+        ];
+        let note = pattern_note(&nan_first).expect("a note");
+        assert_eq!(note.kind, WeaknessKind::OneNoteCenter);
+        // A finite weakness still wins over a later non-finite one, and non-finite ones alone
+        // give no note at all.
+        let non_finite_later = [
+            center(WeaknessKind::CoarseCenter, 0.4),
+            center(WeaknessKind::Static, f32::INFINITY),
+            center(WeaknessKind::ViewerReflection, f32::NEG_INFINITY),
+        ];
+        assert_eq!(
+            pattern_note(&non_finite_later).expect("a note").kind,
+            WeaknessKind::CoarseCenter
+        );
+        assert_eq!(
+            pattern_note(&[center(WeaknessKind::Static, f32::NAN)]),
+            None
+        );
+    }
+
+    #[test]
+    fn no_sensing_adds_no_note_and_changes_nothing() {
         let base = closed();
-        let today = evaluate(&base);
-        assert_eq!(evaluate(&base.with_sense(None)), today);
-        assert_eq!(evaluate(&base.with_pattern(None)), today);
+        let plain = evaluate(&base);
+        assert_eq!(evaluate(&base.clone().with_sense(None)), plain);
+        assert_eq!(evaluate(&base.clone().with_pattern(None)), plain);
         let unrelated = pattern_note(&[center(WeaknessKind::DarkPocket, 0.9)]);
-        assert_eq!(evaluate(&base.with_pattern(unrelated)), today);
-        assert!(today.reasons.iter().all(|r| r.kind != ReasonKind::Pattern));
+        assert_eq!(evaluate(&base.with_pattern(unrelated)), plain);
+        assert!(plain.reasons.iter().all(|r| r.kind != ReasonKind::Pattern));
     }
 
     #[test]
@@ -387,6 +425,7 @@ mod tests {
             tolerance_deg: 10.0,
             deviation_deg: 40.0,
             tilt_deg: 40.0,
+            measured: AxisMeasured::CrystalAxis,
         };
         let inputs = closed()
             .with_axis(Some(axis))

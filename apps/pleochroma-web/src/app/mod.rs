@@ -1,5 +1,6 @@
-//! The app shell: the wasm entry point, the shared [`Ctx`] every callback holds,
-//! and the submodules that hold state, refresh the UI and persist it.
+//! The app shell: the wasm entry point, [`start`] (which the page tests call too), the
+//! shared [`Ctx`] every callback holds, and the submodules that hold state, refresh the UI
+//! and persist it.
 //!
 //! # Single-threaded by construction
 //!
@@ -16,7 +17,10 @@
 //! JS exception on purpose. It is expected, not an error.
 
 pub mod callbacks;
+pub mod custom_library;
 pub mod diagnostics;
+pub mod glossary;
+mod keyboard_home;
 pub mod persist;
 pub mod push;
 pub mod settings;
@@ -24,12 +28,12 @@ pub mod solve;
 pub mod stamp;
 pub mod state;
 pub mod unload;
+pub mod view_solve;
 
 use crate::AppWindow;
 use slint::{ComponentHandle, Timer};
 use state::WebApp;
 use std::{cell::RefCell, rc::Rc, time::Duration};
-use wasm_bindgen::prelude::*;
 
 /// The timers the shell restarts rather than recreates (restarting the SAME
 /// `Timer` is what makes a debounce debounce).
@@ -57,13 +61,10 @@ pub struct Ctx {
 
 /// Milliseconds since the page's time origin as a [`Duration`] -- the monotonic
 /// clock `EditorSession::apply_coalescing`/`nudge_angles` take for undo coalescing
-/// (`std::time::Instant` panics on this target). Zero if `performance` is missing.
+/// (`std::time::Instant` panics on the web). Zero if `performance` is missing.
 #[must_use]
 pub fn coalesce_now() -> Duration {
-    let ms = web_sys::window()
-        .and_then(|w| w.performance())
-        .map_or(0.0, |p| p.now());
-    Duration::from_secs_f64((ms / 1000.0).max(0.0))
+    crate::platform::monotonic()
 }
 
 /// Fills the New Design gallery from `pleochroma_editor::templates::gallery_cards`, in the
@@ -72,53 +73,74 @@ fn push_template_cards(ui: &AppWindow) {
     crate::editor::new_design::push_cards(ui);
 }
 
-/// The wasm entry point, run once when the module has instantiated.
-///
-/// # Errors
-///
-/// The window could not be created or its event loop could not start (no canvas
-/// or WebGL context); surfaced to `console.error` by wasm-bindgen.
-#[wasm_bindgen(start)]
-pub fn main() -> Result<(), JsValue> {
-    diagnostics::install();
-
-    let ui = AppWindow::new().map_err(|e| {
-        diagnostics::show_fatal(&format!(
-            "Pleochroma Web could not start: {e}. It needs a browser with WebGL2 enabled \
-             (hardware acceleration on); try a current Chrome, Edge, Firefox or Safari."
-        ));
-        JsValue::from_str(&e.to_string())
-    })?;
+/// Builds the app on the new window `ui`: restores what the browser kept, wires every
+/// callback and starts the background loads. The caller keeps the returned [`Ctx`] for as
+/// long as the page lives (it holds the timers).
+#[must_use]
+pub fn start(ui: &AppWindow) -> Ctx {
     let settings = persist::restore_settings();
     let mut web_app = WebApp::new(settings);
     web_app.auto_solve_budget_ms = persist::restore_auto_solve_budget();
+    web_app.preferences = persist::restore_preferences();
+    web_app.faceting_machine = persist::restore_faceting_machine();
     let ctx = Ctx {
         ui: ui.as_weak(),
         state: Rc::new(RefCell::new(web_app)),
         timers: Rc::new(Timers::default()),
     };
 
-    push_template_cards(&ui);
-    callbacks::wire(&ui, &ctx);
-    crate::editor::wire(&ui, &ctx);
-    crate::views::wire(&ui, &ctx);
-    crate::render::wire(&ui, &ctx);
-    crate::metrics::wire(&ui, &ctx);
+    push_template_cards(ui);
+    callbacks::wire(ui, &ctx);
+    glossary::wire(ui, &ctx);
+    keyboard_home::watch(ui);
+    crate::editor::wire(ui, &ctx);
+    // Right after the saved color variants (read in the settings wire): the custom-material
+    // library.
+    custom_library::load(&ctx);
+    crate::views::wire(ui, &ctx);
+    crate::render::wire(ui, &ctx);
+    crate::metrics::wire(ui, &ctx);
     crate::io::drop::install_drop_target(&ctx);
     unload::install(&ctx);
     persist::restore_design(&ctx);
-    push::push_all(&ui, &ctx.state.borrow());
+    // After the design's restore has its place at the database.
+    crate::render::jobs::wire(ui, &ctx);
+    push::push_all(ui, &ctx.state.borrow());
     // After the design is back: the restored step's goal is judged against it.
     crate::editor::guide::restore(&ctx);
     solve::auto_solve(&ctx);
 
     // After `wire`: sizing the window fires `render-size-changed`, whose handler
     // must already be registered.
-    crate::render::viewport::track_browser_viewport(&ui);
+    crate::render::viewport::track_browser_viewport(ui);
+    ctx
+}
+
+/// The wasm entry point, run once when the module has instantiated.
+///
+/// # Errors
+///
+/// The window could not be created or its event loop could not start (no canvas
+/// or WebGL context); surfaced to `console.error` by wasm-bindgen.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn main() -> Result<(), wasm_bindgen::JsValue> {
+    crate::platform::console::install();
+
+    let ui = AppWindow::new().map_err(|e| {
+        crate::platform::page::show_fatal(&format!(
+            "Pleochroma Web could not start: {e}. It needs a browser with WebGL2 enabled \
+             (hardware acceleration on); try a current Chrome, Edge, Firefox or Safari."
+        ));
+        wasm_bindgen::JsValue::from_str(&e.to_string())
+    })?;
+    let _ctx = start(&ui);
 
     ui.run().map_err(|e| {
-        diagnostics::show_fatal(&format!("Pleochroma Web stopped: {e}. Reload the page."));
-        JsValue::from_str(&e.to_string())
+        crate::platform::page::show_fatal(&format!(
+            "Pleochroma Web stopped: {e}. Reload the page."
+        ));
+        wasm_bindgen::JsValue::from_str(&e.to_string())
     })?;
     Ok(())
 }

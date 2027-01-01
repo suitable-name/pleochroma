@@ -1,24 +1,23 @@
-//! Tests of Optimize's hint and time estimate.
+//! Tests of Optimize's run plan: the fixtures, the objective and what may change; the range
+//! table and button hint are in `eligibility`, the duration estimates in `estimates` and the
+//! search knobs in `knobs`.
+
+mod draft;
+mod eligibility;
+mod estimates;
+mod knobs;
 
 use super::*;
-use crate::EditorSession;
+use crate::{
+    EditorSession,
+    optimize_view::{Toggle, parse_optimize_weights, range_bounds, test_support::tier},
+};
 use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma_cut_core::optimize::{lively_pattern_term, lively_tile_term};
 use pleochroma_cut_core::{
     CANONICAL_LIGHTING_PRESET, ConstraintTier, LookGuard, PreformSpec, ScheduleMeta, ToneGoal,
     meet_preservation::PreservationPolicy,
 };
-
-fn tier(name: &str, angle_deg: f64, constraint: MeetConstraint) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: vec![0.0],
-        constraint,
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
-    }
-}
 
 /// Every tier pinned, like a design fresh off the catalogue.
 fn imported() -> Design {
@@ -47,6 +46,13 @@ fn adopted() -> Design {
     design
 }
 
+/// The boxes of the tab's default: the girdle kept and the polish on, the rest off.
+fn default_toggles() -> Toggles {
+    Toggles::NONE
+        .with(Toggle::KeepGirdle, true)
+        .with(Toggle::Polish, true)
+}
+
 fn form<'a>() -> RunForm<'a> {
     RunForm {
         preset_index: 0,
@@ -56,20 +62,17 @@ fn form<'a>() -> RunForm<'a> {
         yield_weight: 0.0,
         tone: 0.0,
         weight_lively: 0.0,
-        vary_anchored: false,
-        keep_girdle: true,
-        keep_look: false,
+        toggles: default_toggles(),
         budget_text: "200",
         starts: 1,
         seed_text: "0",
-        polish: true,
         candidates: DEFAULT_CANDIDATES,
         ranges: &[],
     }
 }
 
 fn plan(design: &Design, form: &RunForm<'_>) -> Result<RunPlan, String> {
-    build_run_plan(design, form, CANONICAL_LIGHTING_PRESET)
+    build_run_plan(design, form)
 }
 
 // --- the objective ---
@@ -102,7 +105,23 @@ fn the_combo_lists_the_seven_presets_then_lively_then_custom() {
 }
 
 #[test]
-fn an_app_without_lively_keeps_the_old_list_and_maps_its_positions() {
+fn each_objective_has_a_hint_in_the_order_of_the_labels() {
+    let labels = preset_labels();
+    let hints = preset_hints();
+    assert_eq!(hints.len(), labels.len());
+    for (index, (label, hint)) in labels.into_iter().zip(hints).enumerate() {
+        if index == LIVELY_PRESET_INDEX {
+            assert_eq!(hint, pleochroma_cut_core::optimize::LIVELY_HINT);
+        } else if index == CUSTOM_PRESET_INDEX {
+            assert_eq!(hint, preset_description(CUSTOM_PRESET_INDEX));
+        } else {
+            assert!(hint.starts_with(&format!("{label}:")), "{label}: {hint}");
+        }
+    }
+}
+
+#[test]
+fn an_app_without_lively_lists_the_presets_then_custom() {
     let old = preset_labels_without_lively();
     assert_eq!(old.len(), 8);
     assert_eq!(old[7], "Custom");
@@ -110,10 +129,8 @@ fn an_app_without_lively_keeps_the_old_list_and_maps_its_positions() {
     for (position, label) in old.iter().enumerate() {
         let index = preset_index_without_lively(position);
         assert_eq!(preset_labels()[index], *label);
-        assert_eq!(position_without_lively(index), Some(position));
     }
     assert_eq!(preset_index_without_lively(7), CUSTOM_PRESET_INDEX);
-    assert_eq!(position_without_lively(LIVELY_PRESET_INDEX), None);
 }
 
 #[test]
@@ -185,20 +202,85 @@ fn lively_carries_the_pattern_term_and_nothing_else_does_unless_custom_has_a_wei
 }
 
 #[test]
-fn a_lively_run_is_guessed_slower_and_says_each_try_rocks_the_stone() {
-    let plain = estimate_run_seconds(12, 12, 200, 3, 1, None);
-    let lively = estimate_pattern_run_seconds(12, 12, 200, 3, 1, None);
-    assert!(lively > plain, "{lively} vs {plain}");
-    let measured = estimate_pattern_run_seconds(12, 12, 100, 1, 1, Some(50.0));
-    assert!(
-        (measured - estimate_run_seconds(12, 12, 100, 1, 1, Some(50.0))).abs() < 1e-9,
-        "a measured rate is used as it is"
-    );
+fn every_preset_can_be_the_start_of_a_custom_run() {
+    for index in 0..CUSTOM_PRESET_INDEX {
+        let weights = weights_for_preset(index).expect("a preset");
+        let windowing = weights.windowing.to_string();
+        let extinction = weights.extinction.to_string();
+        let tilt = weights.tilt_brilliance.to_string();
+        let run = plan(
+            &adopted(),
+            &RunForm {
+                preset_index: CUSTOM_PRESET_INDEX,
+                weight_windowing: &windowing,
+                weight_extinction: &extinction,
+                weight_tilt_brilliance: &tilt,
+                yield_weight: weights.yield_weight,
+                tone: crate::optimize_view::signed_tone(&weights),
+                weight_lively: 0.0,
+                ..form()
+            },
+        )
+        .unwrap_or_else(|error| panic!("preset {index}: {error}"));
+        let got = run.config.weights;
+        assert_eq!(
+            [
+                got.windowing,
+                got.extinction,
+                got.tilt_brilliance,
+                got.yield_weight,
+                got.tone_weight
+            ],
+            [
+                weights.windowing,
+                weights.extinction,
+                weights.tilt_brilliance,
+                weights.yield_weight,
+                weights.tone_weight
+            ],
+            "preset {index}"
+        );
+    }
+}
+
+#[test]
+fn a_custom_run_on_lively_alone_is_a_plan_and_all_zero_is_not() {
+    let alone = |weight_lively| {
+        plan(
+            &adopted(),
+            &RunForm {
+                preset_index: CUSTOM_PRESET_INDEX,
+                weight_windowing: "0",
+                weight_extinction: "0",
+                weight_tilt_brilliance: "0",
+                yield_weight: 0.0,
+                tone: 0.0,
+                weight_lively,
+                ..form()
+            },
+        )
+    };
+    let run = alone(5.0).expect("the pattern alone is a run");
+    assert_eq!(run.options.pattern_term, lively_pattern_term(5.0));
+    assert!(run.options.pattern_term.is_some());
+    let weights = run.config.weights;
     assert_eq!(
-        estimate_pattern_text(40.0, false),
-        "Estimated time: about 40 seconds (each try also rocks the stone)."
+        [
+            weights.windowing,
+            weights.extinction,
+            weights.tilt_brilliance,
+            weights.yield_weight,
+            weights.tone_weight
+        ],
+        [0.0; 5]
     );
-    assert!(estimate_pattern_text(40.0, true).contains("your last run"));
+    for none in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(
+            alone(none),
+            Err("At least one weight must be above zero.".to_string()),
+            "lively {none}"
+        );
+    }
 }
 
 #[test]
@@ -319,12 +401,11 @@ fn anchored_tiers_are_varied_by_default_only_when_nothing_else_is_free() {
 
 #[test]
 fn the_plan_carries_the_what_may_change_switches() {
-    let design = imported();
+    let design = round_brilliant();
     let run = plan(
         &design,
         &RunForm {
-            vary_anchored: true,
-            keep_girdle: true,
+            toggles: default_toggles().with(Toggle::VaryAnchored, true),
             candidates: 4,
             ..form()
         },
@@ -334,12 +415,12 @@ fn the_plan_carries_the_what_may_change_switches() {
     assert_eq!(run.options.min_girdle_fraction, Some(0.5));
     assert_eq!(run.options.keep_candidates, 4);
     assert_eq!(run.options.candidate_separation_deg, Some(0.5));
-    assert!(run.options.anchor_hinges.is_empty(), "hinges come later");
+    assert!(run.options.anchor_hinges.contains_key(&CROWN_MAIN));
 
     let run = plan(
         &design,
         &RunForm {
-            keep_girdle: false,
+            toggles: default_toggles().with(Toggle::KeepGirdle, false),
             ..form()
         },
     )
@@ -354,7 +435,7 @@ fn keep_look_maps_to_the_keep_look_options() {
     let on = plan(
         &design,
         &RunForm {
-            keep_look: true,
+            toggles: default_toggles().with(Toggle::KeepLook, true),
             ..form()
         },
     )
@@ -381,13 +462,14 @@ fn keep_look_maps_to_the_keep_look_options() {
 }
 
 #[test]
-fn the_free_plan_is_todays_plan_plus_badges() {
+fn a_free_plan_reports_the_look_of_each_candidate() {
     let design = adopted();
     let run = plan(&design, &form()).expect("builds");
     let expected = OptimizeOptions {
         vary_anchored: false,
         anchor_hinges: BTreeMap::new(),
-        angle_bounds: range_bounds(&design, false, &[]).expect("default ranges"),
+        angle_bounds: range_bounds(&design, &OptimizeOptions::default(), &[])
+            .expect("default ranges"),
         min_girdle_fraction: Some(DEFAULT_GIRDLE_FRACTION),
         min_girdle_thinnest_fraction: None,
         keep_candidates: DEFAULT_CANDIDATES,
@@ -417,7 +499,7 @@ fn the_number_of_candidates_stays_between_one_and_five() {
 
 #[test]
 fn every_movable_tier_gets_the_default_range_and_the_pinned_ones_wait_for_the_switch() {
-    let design = imported();
+    let design = round_brilliant();
     let off = plan(&design, &form()).expect("builds");
     assert!(off.options.angle_bounds.is_empty());
     assert_eq!(off.movable_tiers, 0);
@@ -425,15 +507,42 @@ fn every_movable_tier_gets_the_default_range_and_the_pinned_ones_wait_for_the_sw
     let on = plan(
         &design,
         &RunForm {
-            vary_anchored: true,
+            toggles: default_toggles().with(Toggle::VaryAnchored, true),
             ..form()
         },
     )
     .expect("builds");
-    assert_eq!(on.movable_tiers, 2);
-    assert_eq!(on.options.angle_bounds.get(&0), Some(&(35.0, 45.0)));
-    assert_eq!(on.options.angle_bounds.get(&1), Some(&(-46.0, -36.0)));
-    assert_eq!(on.options.angle_bounds.len(), 2, "the girdle tier has none");
+    let free = free_tier_indices_with(&design, &on.options);
+    assert_eq!(on.movable_tiers, free.len());
+    assert!(free.contains(&CROWN_MAIN) && free.contains(&PAVILION_MAIN));
+    assert_eq!(on.options.angle_bounds.len(), free.len());
+    for index in free {
+        let angle = design.tiers[index].angle_deg;
+        assert_eq!(on.options.angle_bounds[&index], (angle - 5.0, angle + 5.0));
+    }
+}
+
+#[test]
+fn the_movable_count_is_the_number_of_bounded_tiers() {
+    let mut follower = adopted();
+    follower
+        .tiers
+        .push(tier("P2", -36.0, MeetConstraint::MeetExisting));
+    follower.ensure_tier_ids();
+    let relation = follower.parse_relation("P1 - 5").expect("reads");
+    let id = follower.tier_ids[2];
+    follower.tier_relations.insert(id, relation);
+    for (design, vary) in [(imported(), true), (adopted(), false), (follower, false)] {
+        let run = plan(
+            &design,
+            &RunForm {
+                toggles: default_toggles().with(Toggle::VaryAnchored, vary),
+                ..form()
+            },
+        )
+        .expect("builds");
+        assert_eq!(run.movable_tiers, run.options.angle_bounds.len());
+    }
 }
 
 #[test]
@@ -504,14 +613,14 @@ fn the_hinges_keep_driven_tiers_and_follow_the_selection() {
         .collect();
 
     let mut options = OptimizeOptions::default();
-    fill_anchor_hinges(&mut options, &design, &hinges, None);
+    fill_anchor_hinges(&mut options, &design, &hinges, None).expect("current tiers");
     assert_eq!(
         options.anchor_hinges.keys().copied().collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
 
     let only = BTreeSet::from([1, 2]);
-    fill_anchor_hinges(&mut options, &design, &hinges, Some(&only));
+    fill_anchor_hinges(&mut options, &design, &hinges, Some(&only)).expect("current tiers");
     assert_eq!(
         options.anchor_hinges.keys().copied().collect::<Vec<_>>(),
         vec![1, 2]
@@ -588,7 +697,7 @@ fn a_solve_the_caller_already_has_gives_the_same_hinges() {
     let design = round_brilliant();
     let solved = design.solve().expect("the design solves");
     let mut measured = OptimizeOptions::default();
-    measure_anchor_hinges(&mut measured, &design, &solved, None);
+    measure_anchor_hinges(&mut measured, &design, &solved, None).expect("valid hinges");
     let mut prepared = OptimizeOptions {
         vary_anchored: true,
         ..OptimizeOptions::default()
@@ -599,6 +708,21 @@ fn a_solve_the_caller_already_has_gives_the_same_hinges() {
 }
 
 #[test]
+fn measured_hinges_need_a_usable_solve() {
+    let design = round_brilliant();
+    let mut solved = design.solve().expect("the design solves");
+    assert_eq!(
+        measured_hinges(&design, &solved),
+        Ok(tier_hinge_points(&design, &solved))
+    );
+    solved[5].strategy = pleochroma::geometry::meet_solver::SolveStrategy::Failed;
+    assert_eq!(
+        measured_hinges(&design, &solved),
+        Err("Solve every tier before measuring the hinges.".to_owned())
+    );
+}
+
+#[test]
 fn a_design_that_does_not_solve_is_refused_when_hinges_are_needed() {
     let mut options = OptimizeOptions {
         vary_anchored: true,
@@ -606,282 +730,4 @@ fn a_design_that_does_not_solve_is_refused_when_hinges_are_needed() {
     };
     assert!(prepare_anchor_hinges(&unsolvable(), &mut options, None).is_err());
     assert!(options.anchor_hinges.is_empty());
-}
-
-// --- the search knobs ---
-
-#[test]
-fn the_budget_reads_numbers_and_arithmetic_and_a_blank_means_the_default() {
-    assert_eq!(parse_budget("200"), Ok(200));
-    assert_eq!(parse_budget(" 50 * 4 "), Ok(200));
-    assert_eq!(parse_budget("1e3"), Ok(1000));
-    assert_eq!(parse_budget(""), Ok(DEFAULT_BUDGET));
-    assert_eq!(parse_budget("12.6"), Ok(13));
-}
-
-#[test]
-fn a_budget_that_makes_no_sense_is_refused() {
-    assert!(parse_budget("0").unwrap_err().contains("at least 1"));
-    assert!(parse_budget("-5").unwrap_err().contains("at least 1"));
-    assert!(parse_budget("1000000").unwrap_err().contains("at most"));
-    assert!(
-        parse_budget("lots")
-            .unwrap_err()
-            .starts_with("Budget 'lots'")
-    );
-    assert!(parse_budget("inf").is_err());
-}
-
-#[test]
-fn the_desktop_defaults_are_eight_starts_and_a_budget_of_eight_hundred() {
-    assert_eq!(DEFAULT_BUDGET, 800);
-    assert_eq!(DEFAULT_STARTS, 8);
-    assert_eq!(parse_budget(""), Ok(800));
-    assert_eq!(parse_starts(""), Ok(8));
-}
-
-#[test]
-fn the_starts_read_whole_numbers_and_arithmetic() {
-    assert_eq!(parse_starts("1"), Ok(1));
-    assert_eq!(parse_starts(" 2 * 4 "), Ok(8));
-    assert_eq!(parse_starts("32"), Ok(MAX_STARTS));
-    assert_eq!(parse_starts("3.0"), Ok(3));
-    assert_eq!(parse_starts("   "), Ok(DEFAULT_STARTS));
-}
-
-#[test]
-fn starts_that_make_no_sense_are_refused() {
-    assert!(parse_starts("0").unwrap_err().contains("1 or more"));
-    assert!(parse_starts("-2").unwrap_err().contains("1 or more"));
-    assert!(parse_starts("2.5").unwrap_err().contains("whole number"));
-    assert!(parse_starts("33").unwrap_err().contains("at most 32"));
-    assert!(
-        parse_starts("many")
-            .unwrap_err()
-            .starts_with("Starts 'many'")
-    );
-    assert!(parse_starts("inf").is_err());
-}
-
-#[test]
-fn the_starts_are_carried_into_the_config_and_clamped() {
-    let design = adopted();
-    let run = plan(
-        &design,
-        &RunForm {
-            starts: 6,
-            ..form()
-        },
-    )
-    .expect("builds");
-    assert_eq!(run.config.starts, 6);
-    let run = plan(
-        &design,
-        &RunForm {
-            starts: 0,
-            ..form()
-        },
-    )
-    .expect("builds");
-    assert_eq!(run.config.starts, 1);
-    let run = plan(
-        &design,
-        &RunForm {
-            starts: 500,
-            ..form()
-        },
-    )
-    .expect("builds");
-    assert_eq!(run.config.starts, MAX_STARTS);
-}
-
-#[test]
-fn the_seed_reads_whole_numbers_and_arithmetic() {
-    assert_eq!(parse_seed("0"), Ok(0));
-    assert_eq!(parse_seed(" 41 + 1 "), Ok(42));
-    assert_eq!(parse_seed(""), Ok(0));
-    assert_eq!(parse_seed("7.0"), Ok(7));
-}
-
-#[test]
-fn a_seed_that_is_not_a_whole_number_is_refused() {
-    for bad in ["-1", "1.5", "x", "inf", "1e300"] {
-        assert!(parse_seed(bad).is_err(), "{bad}");
-    }
-    assert!(parse_seed("x").unwrap_err().starts_with("Seed 'x'"));
-}
-
-#[test]
-fn polish_off_removes_the_polish_stage_and_the_budget_and_seed_are_carried() {
-    let design = adopted();
-    let run = plan(
-        &design,
-        &RunForm {
-            polish: false,
-            budget_text: "80",
-            seed_text: "5",
-            ..form()
-        },
-    )
-    .expect("builds");
-    assert_eq!(run.config.polish_start_step_deg, None);
-    assert_eq!(run.config.max_evaluations, 80);
-    assert_eq!(run.config.seed, 5);
-    assert_eq!(run.config.lighting, CANONICAL_LIGHTING_PRESET);
-
-    let with_polish = plan(&design, &form()).expect("builds");
-    assert_eq!(
-        with_polish.config.polish_start_step_deg,
-        OptimizeConfig::default().polish_start_step_deg
-    );
-}
-
-#[test]
-fn the_default_form_is_the_default_run() {
-    let design = adopted();
-    let run = plan(&design, &form()).expect("builds");
-    assert_eq!(run.config.weights, ObjectiveWeights::default());
-    assert_eq!(
-        run.config.max_evaluations,
-        OptimizeConfig::default().max_evaluations
-    );
-    assert_eq!(run.config.seed, 0);
-}
-
-// --- availability ---
-
-#[test]
-fn a_design_with_free_tiers_is_available_either_way() {
-    let design = adopted();
-    assert!(optimize_availability(&design, 200, false).0);
-    assert!(optimize_availability(&design, 200, true).0);
-}
-
-#[test]
-fn a_fully_pinned_design_is_available_once_anchored_tiers_may_vary() {
-    let design = imported();
-    let (available, hint) = optimize_availability(&design, 200, false);
-    assert!(!available);
-    assert!(hint.contains("pinned"), "{hint}");
-    assert!(hint.contains("Vary anchored tiers"), "{hint}");
-
-    let (available, hint) = optimize_availability(&design, 200, true);
-    assert!(available);
-    assert!(hint.contains("girdle"), "{hint}");
-}
-
-#[test]
-fn a_design_with_nothing_that_can_move_is_unavailable_even_with_the_switch_on() {
-    let mut design = EditorSession::fresh().design;
-    design
-        .tiers
-        .push(tier("G", -90.0, MeetConstraint::ScaleReference(0.9)));
-    assert!(!optimize_availability(&design, 200, true).0);
-}
-
-// --- the time estimate ---
-
-#[test]
-fn a_small_design_costs_seven_milliseconds_an_evaluation_plus_the_full_scorings() {
-    // 200 evaluations at 7 ms = 1.4 s; the start and three candidates = 4 x 1.3 s.
-    let seconds = estimate_run_seconds(12, 12, 200, 3, 1, None);
-    assert!((seconds - (1.4 + 5.2)).abs() < 1e-9, "{seconds}");
-}
-
-#[test]
-fn the_estimate_grows_with_the_budget_the_candidates_and_the_tier_count() {
-    let base = estimate_run_seconds(12, 12, 200, 3, 1, None);
-    assert!(estimate_run_seconds(12, 12, 400, 3, 1, None) > base);
-    assert!(estimate_run_seconds(12, 12, 200, 5, 1, None) > base);
-    assert!(estimate_run_seconds(36, 36, 200, 3, 1, None) > base);
-    assert!(
-        (estimate_run_seconds(6, 6, 200, 3, 1, None) - base).abs() < 1e-9,
-        "never below the small design"
-    );
-}
-
-#[test]
-fn a_measured_rate_replaces_the_guess() {
-    let seconds = estimate_run_seconds(12, 12, 100, 1, 1, Some(50.0));
-    assert!((seconds - (5.0 + 2.6)).abs() < 1e-9, "{seconds}");
-}
-
-#[test]
-fn several_starts_add_screening_and_polish_work_to_a_measured_estimate() {
-    // A measured rate is a wall-clock rate, so no thread divisor applies and the extra
-    // evaluations (screening draws, a polish per kept start) show in full.
-    let one = estimate_run_seconds(12, 12, 800, 3, 1, Some(10.0));
-    let eight = estimate_run_seconds(12, 12, 800, 3, 8, Some(10.0));
-    assert!(eight > one, "{eight} vs {one}");
-}
-
-#[test]
-fn a_budget_too_small_for_the_starts_is_estimated_as_one_start() {
-    // Under eight sweeps per tier the search runs one start, and so does the estimate.
-    let one = estimate_run_seconds(12, 12, 50, 3, 1, None);
-    let eight = estimate_run_seconds(12, 12, 50, 3, 8, None);
-    assert!((one - eight).abs() < 1e-9, "{one} vs {eight}");
-}
-
-#[test]
-fn the_starts_rule_uses_the_free_tier_count_not_the_tier_count() {
-    // Budget 100, eight starts asked: 12 free tiers leave one start (100 / 96), 2 free
-    // tiers leave several (100 / 16), whatever the design's tier count is. A measured
-    // rate carries no thread divisor, so the extra screening and polish work shows.
-    let many_free = estimate_run_seconds(12, 12, 100, 3, 8, Some(10.0));
-    let few_free = estimate_run_seconds(12, 2, 100, 3, 8, Some(10.0));
-    assert!(few_free > many_free, "{few_free} vs {many_free}");
-}
-
-#[test]
-fn more_threads_never_lengthen_the_guessed_estimate_of_many_starts() {
-    // The guess divides the per-evaluation cost by min(starts, cores / 2) (at least one), so the
-    // guess is never above the same evaluations run on a single thread.
-    let guess = estimate_run_seconds(12, 12, 800, 3, 8, None);
-    let config = OptimizeConfig {
-        max_evaluations: 800,
-        starts: 8,
-        ..OptimizeConfig::default()
-    };
-    let serial_evaluations =
-        pleochroma_cut_core::optimize::inclusive_max_evaluations_for(&config, 3, 12);
-    let serial = (serial_evaluations as f64).mul_add(0.007, 4.0 * 1.3);
-    assert!(guess <= serial + 1e-9, "{guess} vs {serial}");
-}
-
-#[test]
-fn a_finished_run_gives_the_cost_of_one_evaluation() {
-    // 100 evaluations, two candidates: 3 scorings = 3.9 s; 13.9 s total leaves 10 s.
-    let rate = measured_ms_per_evaluation(13.9, 100, 2).expect("long enough");
-    assert!((rate - 100.0).abs() < 1e-9, "{rate}");
-    // No candidate still pays for the start and the one result.
-    let rate = measured_ms_per_evaluation(2.6 + 5.0, 100, 0).expect("long enough");
-    assert!((rate - 50.0).abs() < 1e-9, "{rate}");
-}
-
-#[test]
-fn a_run_too_short_to_tell_gives_no_rate() {
-    assert_eq!(measured_ms_per_evaluation(60.0, 19, 3), None);
-    assert_eq!(measured_ms_per_evaluation(3.0, 100, 3), None, "all scoring");
-    assert_eq!(measured_ms_per_evaluation(f64::NAN, 100, 3), None);
-}
-
-#[test]
-fn durations_read_in_plain_words() {
-    assert_eq!(format_duration(0.3), "a second or two");
-    assert_eq!(format_duration(4.4), "about 4 seconds");
-    assert_eq!(format_duration(41.0), "about 40 seconds");
-    assert_eq!(format_duration(95.0), "about 2 minutes");
-    assert_eq!(format_duration(70.0), "about 1 minute");
-    assert_eq!(format_duration(3000.0), "about 50 minutes");
-    assert_eq!(format_duration(7200.0), "about 2.0 hours");
-    assert_eq!(format_duration(f64::NAN), "unknown");
-    assert_eq!(format_duration(-1.0), "unknown");
-}
-
-#[test]
-fn the_estimate_line_says_where_the_figure_comes_from() {
-    assert!(estimate_text(40.0, true).contains("your last run"));
-    assert!(estimate_text(40.0, false).contains("rough guess"));
-    assert!(estimate_text(40.0, false).starts_with("Estimated time: about 40 seconds"));
 }

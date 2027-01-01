@@ -7,7 +7,10 @@
 //! build, which the phone does not ship.
 
 use pleochroma::optics::raytracer::{LightingModel, LightingPreset};
-use pleochroma_web_core::settings::{EXPOSURE_RANGE, HEAD_SHADOW_RANGE, RenderSettings};
+use pleochroma_editor::rating::lighting_short_name;
+use pleochroma_web_core::settings::{
+    AxisSwitches, EXPOSURE_RANGE, HEAD_SHADOW_RANGE, LightSwitches, RenderSettings,
+};
 
 use super::{DEFAULT_SURFACE_GLARE_PCT, narrow};
 use crate::{
@@ -37,69 +40,6 @@ pub struct LightingRow {
     /// The picture of the shared `PleoRigThumb` (0 to 12 for the visible-light rigs, the order
     /// of `LightingPreset::ALL`, as on the desktop).
     pub kind: i32,
-}
-
-/// The short name of `preset` (the desktop's rig-gallery names).
-const fn short_name_of(preset: LightingPreset) -> &'static str {
-    match preset {
-        LightingPreset::LightTent => "Light Tent",
-        LightingPreset::IsoHemisphere => "Grading Tray",
-        LightingPreset::WhiteTray => "White Tray",
-        LightingPreset::ShopLights => "Jewelry Shop",
-        LightingPreset::WindowDaylight => "Window Daylight",
-        LightingPreset::DaylightDome => "Sky, No Sun",
-        LightingPreset::DaylightSun => "Sky + Sun",
-        LightingPreset::Daylight => "D65 Daylight",
-        LightingPreset::Incandescent => "Incandescent",
-        LightingPreset::IlluminantA => "Incandescent A",
-        LightingPreset::RingLights => "Ring Lights",
-        LightingPreset::DarkSpotlight => "Dark Spotlight",
-        LightingPreset::Aset => "Contrast View",
-        LightingPreset::UvLamp365 => "UV 365 nm",
-        LightingPreset::UvLamp395 => "UV 395 nm",
-    }
-}
-
-/// The `PleoRigThumb` kind of `preset`.
-const fn kind_of(preset: LightingPreset) -> i32 {
-    match preset {
-        LightingPreset::LightTent => 0,
-        LightingPreset::IsoHemisphere => 1,
-        LightingPreset::WhiteTray => 2,
-        LightingPreset::ShopLights => 3,
-        LightingPreset::WindowDaylight => 4,
-        LightingPreset::DaylightDome => 5,
-        LightingPreset::DaylightSun => 6,
-        LightingPreset::Daylight => 7,
-        LightingPreset::Incandescent => 8,
-        LightingPreset::IlluminantA => 9,
-        LightingPreset::RingLights => 10,
-        LightingPreset::DarkSpotlight => 11,
-        LightingPreset::Aset => 12,
-        LightingPreset::UvLamp365 => 13,
-        LightingPreset::UvLamp395 => 14,
-    }
-}
-
-/// The Title Case label of `preset`.
-const fn title_of(preset: LightingPreset) -> &'static str {
-    match preset {
-        LightingPreset::LightTent => "Light Tent + Black Cards",
-        LightingPreset::IsoHemisphere => "Grading Tray (D65 Hemisphere)",
-        LightingPreset::WhiteTray => "White Tray (Lit from Below)",
-        LightingPreset::ShopLights => "Jewelry Shop (Diffuse + Spots)",
-        LightingPreset::WindowDaylight => "Window Daylight",
-        LightingPreset::DaylightDome => "Daylight Sky (No Sun)",
-        LightingPreset::DaylightSun => "Daylight Sky + Direct Sun",
-        LightingPreset::Daylight => "D65 Daylight (6500K)",
-        LightingPreset::Incandescent => "Incandescent (3200K)",
-        LightingPreset::IlluminantA => "Incandescent A (2856K)",
-        LightingPreset::RingLights => "Gem Studio Ring Lights",
-        LightingPreset::DarkSpotlight => "Dramatic Dark Spotlight",
-        LightingPreset::Aset => "Contrast View (ASET-Style)",
-        LightingPreset::UvLamp365 => "UV Lamp 365 nm",
-        LightingPreset::UvLamp395 => "UV Lamp 395 nm",
-    }
 }
 
 /// One sentence about `preset`, from the desktop's lighting help.
@@ -133,8 +73,8 @@ const fn description_of(preset: LightingPreset) -> &'static str {
             "Colors the light by the angle it leaves the stone: red 45 to 75 degrees, green 0 to \
              45 degrees, blue 75 to 90 degrees."
         }
-        LightingPreset::UvLamp365 => "A 365 nm UV lamp (lights fluorescent materials).",
-        LightingPreset::UvLamp395 => "A 395 nm UV lamp (lights fluorescent materials).",
+        LightingPreset::UvLamp365 => "A 365 nm UV lamp (makes some materials glow).",
+        LightingPreset::UvLamp395 => "A 395 nm UV lamp (makes some materials glow).",
     }
 }
 
@@ -147,10 +87,10 @@ pub fn lighting_rows() -> Vec<LightingRow> {
         .filter(|preset| !preset.is_uv_lamp())
         .map(|&preset| LightingRow {
             name: preset.label().to_owned(),
-            title: title_of(preset).to_owned(),
+            title: preset.title().to_owned(),
             description: description_of(preset).to_owned(),
-            short_name: short_name_of(preset).to_owned(),
-            kind: kind_of(preset),
+            short_name: lighting_short_name(preset).to_owned(),
+            kind: preset.index(),
         })
         .collect()
 }
@@ -370,9 +310,10 @@ pub fn lighting_view(state: &AppState) -> LightingView {
 
 /// The renderer's scene settings for the app as it stands.
 ///
-/// The lighting comes from the settings, the stone effects and width from the design, and
-/// the bounce count and sample target from the render preferences (`window_is_compact` picks
-/// the compact or the large-window sample count).
+/// The lighting comes from the settings, the Crystal Axis and stone width from the design,
+/// and the bounce count and sample target from the render preferences (`window_is_compact`
+/// picks the compact or the large-window sample count). The inclusion haze, edge rounding
+/// and frosted girdle travel with the design itself rather than with these settings.
 #[must_use]
 pub fn render_settings(state: &AppState, window_is_compact: bool) -> RenderSettings {
     let lighting = &state.settings.lighting;
@@ -394,18 +335,55 @@ pub fn render_settings(state: &AppState, window_is_compact: bool) -> RenderSetti
         },
         link_material: state.props.link_material,
         denoise: render.denoise,
-        frosted_girdle: effects.girdle_frosted,
-        c_axis_override: effects.c_axis_override_enabled,
+        axis: AxisSwitches {
+            c_axis_override: effects.c_axis_override_enabled,
+            c_axis_second_on: effects.c_axis_second_azimuth_deg.is_some(),
+            ..AxisSwitches::default()
+        },
         c_axis_tilt_deg: narrow(effects.c_axis_tilt_deg),
         c_axis_azimuth_deg: narrow(effects.c_axis_azimuth_deg),
-        c_axis_second_on: effects.c_axis_second_azimuth_deg.is_some(),
         c_axis_second_deg: effects.c_axis_second_azimuth_deg.map_or(0.0, narrow),
-        inclusion_sigma_s: narrow(effects.inclusion_sigma_s),
-        edge_rounding_radius: narrow(effects.edge_rounding_radius),
         stone_width_mm: narrow(state.session.design.girdle_diameter_mm.unwrap_or(0.0)),
         hdr_yaw_deg: lighting.hdr_yaw_deg,
-        hdr_follows_camera: lighting.hdr_follows_camera,
+        light: LightSwitches {
+            hdr_follows_camera: lighting.hdr_follows_camera,
+            ..LightSwitches::default()
+        },
         ..RenderSettings::default()
     }
     .sanitized()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rig_row_of_the_phone_carries_the_index_and_the_short_name() {
+        let rows = lighting_rows();
+        assert_eq!(rows.len(), 13);
+        for (index, row) in (0..).zip(&rows) {
+            let preset = LightingPreset::from_label(&row.name);
+            assert_eq!(row.kind, preset.index(), "{}", row.name);
+            assert_eq!(row.kind, index, "{}", row.name);
+            assert_eq!(row.short_name, lighting_short_name(preset), "{}", row.name);
+        }
+    }
+
+    #[test]
+    fn the_phone_lists_the_shared_titles() {
+        let rows = lighting_rows();
+        assert_eq!(rows.len(), 13);
+        for row in &rows {
+            let preset = LightingPreset::from_label(&row.name);
+            assert_eq!(row.title, preset.title());
+            assert_eq!(row.name, preset.label());
+        }
+        assert_eq!(rows[1].title, "Grading Tray (D65 Hemisphere + Head Shadow)");
+        let mut state = AppState::new(std::sync::Arc::new(
+            crate::platform_mock::MockPlatform::default(),
+        ));
+        assert!(set_lighting(&mut state, "Light Tent + Black Cards").is_err());
+        assert!(set_lighting(&mut state, "Light tent + black cards").is_ok());
+    }
 }

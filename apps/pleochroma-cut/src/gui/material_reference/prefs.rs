@@ -106,7 +106,7 @@ impl ViewPrefs {
         Self {
             column: column_from_index(i32::from(settings.material_reference_sort_column))
                 .unwrap_or(defaults.column),
-            descending: settings.material_reference_sort_descending,
+            descending: settings.reference_flags.material_reference_sort_descending,
             filter: filter_from_index(i32::from(settings.material_reference_filter))
                 .unwrap_or(defaults.filter),
             query: settings
@@ -114,7 +114,7 @@ impl ViewPrefs {
                 .chars()
                 .take(MAX_QUERY_CHARS)
                 .collect(),
-            scale: if settings.material_reference_dispersion_bg {
+            scale: if settings.reference_flags.material_reference_dispersion_bg {
                 DispersionScale::BG
             } else {
                 DispersionScale::FC
@@ -126,10 +126,11 @@ impl ViewPrefs {
     pub(super) fn write_to(&self, settings: &mut AppSettings) {
         settings.material_reference_sort_column =
             u8::try_from(column_index(self.column)).unwrap_or(0);
-        settings.material_reference_sort_descending = self.descending;
+        settings.reference_flags.material_reference_sort_descending = self.descending;
         settings.material_reference_filter = u8::try_from(filter_index(self.filter)).unwrap_or(0);
         settings.material_reference_query = self.query.chars().take(MAX_QUERY_CHARS).collect();
-        settings.material_reference_dispersion_bg = self.scale == DispersionScale::BG;
+        settings.reference_flags.material_reference_dispersion_bg =
+            self.scale == DispersionScale::BG;
     }
 
     /// The view the settings store holds now, the default before the store exists.

@@ -60,9 +60,10 @@
 //! - Retargeting preserves the exact certified angles and masts in `CertifiedRetargetResult`.
 //!   The legacy editor adapter verifies its angle-plan reconstruction and returns an error if it
 //!   cannot reproduce that certified geometry.
-//! - An inference run stops early after a number of consecutive refused steps
-//!   ([`inference::InferenceConfig::stall_steps`]); a rejected step spends the whole line search,
-//!   so a run costs at most `steps * line_search.len()` evaluations.
+//! - A rollout can stop early after consecutive refusals ([`inference::InferenceConfig::stall_steps`]).
+//!   The cutoff trades reachable improvements for deployment cost: progress can change a later
+//!   action without a geometry change. [`inference::InferenceConfig::candidate_evaluation_limit`]
+//!   bounds candidate scorer calls using the usable scales and the unit-scale fallback.
 //! - The network handles any tier count; the batched training pass pads to
 //!   `ModelShape::max_tiers` (at most [`training::MAX_TIERS_LIMIT`]) and masks the padding.
 

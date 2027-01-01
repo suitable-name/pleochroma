@@ -1,6 +1,6 @@
 //! Hardware tests of the optics lookup table kernels in the real renderers.
 //!
-//! Each test skips with a printed note when no adapter exists (`PLEOCHROMA_REQUIRE_GPU=1`
+//! Each test skips with a reported skip when no adapter exists (`PLEOCHROMA_REQUIRE_GPU=1`
 //! turns that into a failure). The table variant of a kernel is selected by
 //! [`material_class::OPTICS_TABLES`] in the pipeline class. These tests render the same small
 //! frame through the plain and the table pipelines of [`GpuFrameRenderer`] and of the event
@@ -64,7 +64,7 @@ fn assert_frames_agree(plain: &[Vec3], tabled: &[Vec3]) {
 }
 
 fn render_megakernel(renderer: &mut GpuFrameRenderer, tables: OpticsTables) -> Vec<Vec3> {
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let scene = GpuFrameScene {
@@ -92,8 +92,11 @@ fn the_megakernel_reports_the_variant_it_ran_and_agrees_with_the_plain_one() {
     else {
         return;
     };
-    if !tables_supported_by(&renderer.ctx.device) {
-        println!("skipping the megakernel table test: this device declines the table kernel");
+    if !crate::renderer::gpu::test_support::able_or_skip(
+        "the_megakernel_reports_the_variant_it_ran_and_agrees_with_the_plain_one",
+        tables_supported_by(&renderer.ctx.device),
+        "declines the table kernel",
+    ) {
         return;
     }
     assert!(!renderer.optics_tables_in_use(), "nothing prepared yet");
@@ -143,12 +146,15 @@ fn the_event_wavefront_reports_the_variant_it_ran_and_agrees_with_the_plain_one(
     let Some(ctx) = context_or_skip(name) else {
         return;
     };
-    if !tables_supported_by(&ctx.device) {
-        println!("skipping {name}: this device declines the table kernels");
+    if !crate::renderer::gpu::test_support::able_or_skip(
+        name,
+        tables_supported_by(&ctx.device),
+        "declines the table kernels",
+    ) {
         return;
     }
     let mut renderer = EventWavefrontRenderer::new(ctx);
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let scene = GpuFrameScene {

@@ -4,6 +4,7 @@
 use glam::DVec3;
 
 use super::{
+    objective::weighted,
     orient::{Quat, diagonal_perturbation, perturbation},
     ruled::PoseLimits,
     support::SupportWorkspace,
@@ -25,9 +26,11 @@ const POLISH_MAX_EVALS_PER_STEP: usize = 40;
 /// Most evaluations one step size with diagonal moves may spend (five passes of 18 moves).
 const POLISH_MAX_EVALS_DIAGONAL: usize = 90;
 
-/// The scale, centre and orientation a polish is currently at.
+/// The scale, ranking key, centre and orientation a polish is currently at.
 struct PolishPose {
     k: f64,
+    /// The key of the pose under the polish's objective (`k` for the volume objective).
+    key: f64,
     center: [f64; 3],
     quat: Quat,
 }
@@ -60,7 +63,8 @@ pub(super) fn polish_moves(step: f64, diagonal: bool) -> Vec<Quat> {
 }
 
 /// Applies the best strictly improving move of `moves` again and again until none improves
-/// or `cap` evaluations are spent.
+/// or `cap` evaluations are spent. A move improves when its key is
+/// larger: the scale for the volume objective, the scale times the weight of a scored pass.
 ///
 /// With a `guard` a move that improves on the best so far is verified against the mesh
 /// (and replaced by the verified pose) before it counts; one that does not improve is
@@ -78,7 +82,7 @@ fn polish_step(
     let mut evals = 0;
     while evals < cap {
         let mut best: Option<(f64, Quat, [f64; 3])> = None;
-        let mut best_k = pose.k;
+        let mut best_key = pose.key;
         for delta in moves {
             if evals >= cap {
                 break;
@@ -91,24 +95,35 @@ fn polish_step(
             if !limits.allows(&cand_axes) {
                 continue;
             }
+            let weight = limits.objective.scored_weight(&cand_axes);
+            // A pose the scored rule gives nothing for never improves.
+            if weight == Some(0.0) {
+                continue;
+            }
             let mut found = workspace.evaluate(&cand_axes, region, vertices);
             if let (Some(guard), Some(first)) = (guard, found)
-                && first.0 > best_k
+                && weighted(first.0, weight) > best_key
             {
                 found = workspace.verify_in_mesh(&cand_axes, vertices, guard, first);
             }
-            if let Some((cand_k, cand_t)) = found
-                && cand_k > best_k
-            {
-                best_k = cand_k;
-                best = Some((cand_k, cand_q, cand_t));
+            if let Some((cand_k, cand_t)) = found {
+                let cand_key = weighted(cand_k, weight);
+                if cand_key > best_key {
+                    best_key = cand_key;
+                    best = Some((cand_k, cand_q, cand_t));
+                }
             }
         }
 
         let Some((k, quat, center)) = best else {
             break;
         };
-        *pose = PolishPose { k, center, quat };
+        *pose = PolishPose {
+            k,
+            key: best_key,
+            center,
+            quat,
+        };
     }
 }
 
@@ -117,8 +132,9 @@ fn polish_step(
 /// The step starts at [`POLISH_START_STEP`] and is halved while it is at least
 /// [`POLISH_MIN_STEP`]; the last two step sizes also try moves about two axes at once.
 /// A move is only accepted when it strictly increases the scale, so the returned scale is
-/// never below `init_k`. With a `guard` (see [`polish_step`]) `init_k` must already be a
-/// verified scale, and every pose reached is.
+/// never below `init_k` (for the volume objective; a scored pass keeps its key from falling).
+/// With a `guard` (see [`polish_step`]) `init_k` must already be a verified scale, and every
+/// pose reached is. Returns the scale, the centre, the orientation and the key of the pose.
 pub(super) fn polish_orientation(
     init_quat: Quat,
     init_k: f64,
@@ -127,9 +143,10 @@ pub(super) fn polish_orientation(
     region: &[(DVec3, f64)],
     workspace: &mut SupportWorkspace,
     limits: PoseLimits<'_, '_>,
-) -> (f64, [f64; 3], Quat) {
+) -> (f64, [f64; 3], Quat, f64) {
     let mut pose = PolishPose {
         k: init_k,
+        key: limits.objective.key(init_k, &init_quat.columns()),
         center: init_t,
         quat: init_quat,
     };
@@ -150,5 +167,5 @@ pub(super) fn polish_orientation(
         step *= 0.5;
     }
 
-    (pose.k, pose.center, pose.quat)
+    (pose.k, pose.center, pose.quat, pose.key)
 }

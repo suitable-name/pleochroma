@@ -11,10 +11,10 @@ automatically and comes back the next time you start the app.
 
 ## Opening Preferences
 
-Choose **Edit → Preferences...**, or press **Ctrl+,** (Ctrl and the comma key). The
-dialog has these sections: Interface, Appearance, Figures, Rendering, Direct Manipulation, Faceting
-Machine, Updates, Graphics Driver (Linux only) and Tutorials.
-Press **Escape**, click **Done**, click the × in the corner, or click outside the
+Choose **Edit > Preferences...**, or press Ctrl+, (Ctrl and the comma key). The
+dialog has these sections: Interface, Appearance, Figures, Library, Rendering, Direct Manipulation,
+Faceting Machine, Updates, Graphics Driver (Linux only) and Tutorials.
+Press Escape, click **Done**, click the × in the corner, or click outside the
 dialog to close it. The shortcut does nothing while you are typing in a text field,
 so a comma in a name stays a comma.
 
@@ -42,14 +42,14 @@ nothing else, so your designs, your settings and your files are never affected.
 A brand-new installation starts in **Simple**. An installation that already has saved
 settings starts in **Advanced**, with every control shown.
 
-On the picture of the Design place and in its dialogs, Simple mode hides the **Tilt Curve** button;
-in the side panel's Render tab, the Library Thumbnails card (Preview Image Size and
+On the picture of the Design place and in its dialogs, the Simple interface hides the **Tilt Chart** button;
+in the side panel's Render tab, the Library Preview Images card (Preview Image Size and
 Preview Samples), Motion Preview Resolution, the Compute card (Live Compute with its live
-transfer, Local Compute), the Ray-Traced View card and Max Ray Bounces (Chapter 2); the two Library Thumbnails sliders
+transfer, Local Compute), the Ray-Traced View card and Max Ray Bounces (Chapter 33); the two Library Preview Images sliders
 also appear as Picture Quality in the preview question, in both modes (Chapter 2); in
 the Stone tab, the RI Override and **Preview As...** (which shows the stone in another
 material without changing the design; a preview that is running keeps its badge with
-**Back to design** on the picture in both interfaces); in
+**Back to Design** on the picture in both interfaces); in
 the Lighting tab, the **Viewer** block (Surface Glare, Head Shadow) and the three pose
 rows of Stone Pose (Tilt, Turn and Spin; Reset, **Face the Camera**, **Product Shot** and
 the Alt+drag stay);
@@ -60,36 +60,41 @@ applies. When one of the hidden render or lighting settings is not at its defaul
 "Some advanced settings are in use. Switch to Advanced to see them." The Reset This
 Tab button restores a tab's defaults in both modes, hidden settings included.
 
-In the editor, Simple mode hides these (each one is listed again in the chapter
+In the editor, the Simple interface hides these (each one is listed again in the chapter
 where it is described):
 
-- **Tier table and Tier tab** (Chapters 3 and 4): the Adopt, Pin,
-  Complete Orbit and Detach / Reattach items of a row's "..." menu; Adopt All; Steps and Mirror; the
+- **Tier table and the inspector's Tier tab.** (Chapters 3 and 4) The Adopt, Pin,
+  Complete Orbit and Detach / Reattach items of the menu of a row; Adopt All; Steps and Mirror; the
   table filter; the imported-meet line; and "Exact Scale Value" in the Meets list
   (it is shown when the tier already uses it; "Center Point" shows in both interfaces). The Optimize tab's advanced controls
-  are hidden too. In History and Variants, the per-row save-as-variant icon and
-  "Compare Text" are hidden. The figures card of the picture (Chapter 5) reads FACE-UP and shows the figures
-  alone in Simple; in Advanced it reads VS BASELINE and adds the changes and Keep as Trial. The Optimize
+  are hidden too.
+  In the History tab, the Trials and Variants views, the save button of a row and the flag that keeps a trial are hidden.
+  The figures card of the picture (Chapter 5) reads FACE-UP (THIS VIEW while a
+  library design is seen tilted) and shows the figures alone in Simple; in Advanced it reads VS BASELINE and adds the changes and Keep as Trial. The Optimize
   tab hides its Tune view, Run settings, Trials and Variants (Chapter 8). The Angle Sweep's Two Tiers mode is in the Angle Sweep dialog, which
-  is itself Advanced (Edit > Angle Sweep). The Tier tab's "+ Add Concave Tier" and Offset stay
-  visible.
-- **Command bar** (Chapter 3): Deep Solve, the Baseline menu, Tilt Batch... and Tilt Chart.
+  is itself Advanced (Edit > Angle Sweep). **Concave Tier** in the menu of **+ Add Tier**, and
+  **Offset** for several selected tiers, stay visible.
+- **Command bar.** (Chapter 3) Deep Solve, the Baseline menu, Tilt Batch... and Tilt Chart.
   The File menu drops its Gem Cut Studio (.gcs) entry.
-- **Design settings panel** (Chapter 6): Symmetry Order, Mirror and
-  Apply Symmetry, Extra Header Lines, Footnotes, Gear Ref. Angle and the
+- **Design settings panel.** (Chapter 6) Symmetry Order, Mirror and
+  Apply Symmetry, Extra Header Lines, Footnotes, Index offset (teeth) and the
   printed-proportions row; in the gear remap dialog, Rounding. When a hidden control
   holds a value, the panel says "Some advanced settings are in use. Switch to
   Advanced to see them."
-- **Status strip** (Chapter 5): the solve-duration figure, and the Pin column of
+- **Status strip.** (Chapter 5) The solve-duration figure, and the Pin column of
   Deep Solve's results.
-- **Menus**: File > Export Gem Cut Studio (.gcs); Edit > Edit as Text and Angle
-  Sweep; and the three Regenerate entries of the Library menu.
-- **Library** (Chapter 2): the Advanced Filters panel's "Compute Missing Tilt
-  Curves" button and its "Regenerate for Filtered Set" section, and the detail
-  header's Export .gcs button.
+- **Menus.** **File > Export as Gem Cut Studio (.gcs)...**; **Edit > Edit as Text...**
+  and **Edit > Angle Sweep...**; **Library > Regenerate Preview Images...**,
+  **Library > Regenerate Tilt Curves...**, **Library > Compute RI Ranges...** and
+  **Library > Regenerate Both...**. The command palette (Chapter 19) runs all of them in
+  both interfaces.
+- **Library.** (Chapter 2) The Advanced Filters panel's "Compute Missing Tilt
+  Curves" button and its "Regenerate for Filtered Set" section, and
+  **More Actions > Export Gem Cut Studio File** in a library design's header.
+  Look for the three-dot button in that header. A screen reader calls it More Actions.
 
-- **Dialogs**: the Export Render Image dialog (Chapter 9) leaves out Compute, Max Ray
-  Bounces, Color Space, Transfer and the saved-lighting fan-out. The remote worker
+- **Dialogs.** The Export Render Image dialog (Chapter 9) leaves out Compute, Max Ray
+  Bounces, Color Space, Transfer and the saved-lighting fan-out. The Remote Coordinator
   dialog (Chapter 10) leaves out the live transfer, the update interval, the
   preview scale, the default export transfer and the number of lanes a batch keeps
   busy. Retarget (Chapter 14) leaves out Crown Handling and the Optimize objective,
@@ -98,21 +103,19 @@ where it is described):
   switch (it stays when the material already uses coefficients). When a hidden
   setting is not at its default, the dialog says "Some advanced settings are in use.
   Switch to Advanced to see them." New Design, the Compare window, Edit as Text, Angle
-  Sweep, Cutting Mode and the Rough Planner show everything in both modes; the Edit as
-  Text and Angle Sweep commands themselves are hidden from the menus and the command
-  bar in Simple mode.
+  Sweep, Cutting Mode and the Rough Planner show everything in both modes.
 
 All of these only hide the control. A tier, setting or file that already uses one
-keeps working exactly as before.
+works the same in both modes.
 
 ## Tilt Average Range
 
 The **Figures** section, directly under Appearance, holds one row, **Tilt Average
 Range**. A tilt average is the mean of a figure over the tilts of the stone from table
 up, on each of the four tilt axes. The row says how far from table up that average
-reaches. The choices are **±15°**, **±20°**, **±30°**, **±45°**, **±60°** and
-**±90° (all tilts)**. The default is **±90°**, which covers every tilt down to edge-on:
-4 axes × 181 tilt angles, 724 entries. It is the figure the app has always shown. A
+reaches. The choices are ±15°, ±20°, ±30°, ±45°, ±60° and
+**±90° (all tilts)**. The default is ±90°, which covers every tilt down to edge-on:
+4 axes × 181 tilt angles, 724 entries. A
 narrower choice averages fewer tilts: ±30° is 4 × 61 = 244 entries. The row is shown in
 the Simple and in the Advanced interface.
 
@@ -120,13 +123,15 @@ The choice follows the tilt average wherever the app shows one for a design you 
 looking at:
 
 - the **Tilt Average** rows and the summary sentence of the Compare window (Chapter 14);
-- the Measure Tilt cells of the Baseline figures card on the picture (Chapter 5).
+- the Measure Tilt rows of the figures card on the picture (Chapter 5);
+- the group "Tilt average" on the detail page of a Design Path (Chapter 31).
 
 Each of these prints its range in a caption, for example "Tilt average to ±90°", so a
 figure is never read under the wrong range. A change applies at once to the rows that
-are on screen, in the main window and in every open Compare window. Nothing is measured
-again: the app keeps the tilt measurements of the last run and only averages them
-differently. A measurement that is still running is averaged with the range you have
+are on screen, in the main window and in every open Compare window. Compare and the
+figures card measure nothing again: the app keeps the tilt measurements of the last run
+and only averages them differently. The detail page of a Design Path measures once when
+the new range is wider than the one the run rated. A measurement that is still running is averaged with the range you have
 when it ends.
 
 Some tools rate the design itself, so they never follow the choice. Optimize, Angle
@@ -137,31 +142,41 @@ and the RI range (Chapter 6) is a separate figure and is not offered here. The
 command-line report takes the range as a flag instead of reading the settings file
 (`metrics --tilt --tilt-range 30`; the default is all tilts to ±90°).
 
-The choice is saved with the other preferences (`tilt_average_range_deg` in
-[settings.md](../settings.md)); a missing or unknown value in the file counts as ±90°.
+The choice is saved with the other preferences; a missing or unknown value in the file counts as ±90°.
+
+## Previews After an Import
+
+The **Library** section holds one row, **Previews After an Import**. It says what happens
+after an import: **Ask Me** opens the question each time, **Full Render**,
+**Quick (Solid)** and **Quick (Ray-Traced)** make the preview images in this way without
+asking, and **Skip** makes none. A tick at **Remember My Choice** in the question changes
+the same setting.
+
+## Ray-Traced View Settings
+
+The Render tab of the side panel has a **Ray-Traced View** card in the Advanced
+interface. **Smoothing** has four choices: **Off**, **4×**, **8×** and **16×**.
+**Off** traces one ray at the center of each pixel. The other choices trace 4, 8 or 16
+rays at fixed places in every pixel.
+**Fire** separates the colors by the material's dispersion. Both settings are saved,
+and neither changes the samples of the Path-Traced view. Ray-Traced finishes without
+the live denoiser. A note
+on the card lists the optical effects this view leaves out.
 
 ## Denoise Live View
 
-The Advanced **Render & Output** tab also has **Ray-Traced View** settings:
-Anti-Aliasing (Off, 4×, 8×, 16×) and Fire. They are saved independently from the
-Path-Traced target samples. Ray-Traced finishes after its fixed taps and bypasses
-the live denoiser. Its approximation note lists the omitted optical effects.
-The selected view is saved but startup still opens Solid.
-
 The **Denoise Live View** switch (on by default) is not in the Preferences dialog: it
-sits in the side panel's Render tab. It smooths the grain out of the
+sits in the Render tab of the side panel, under **Live View Details**. It smooths the grain out of the
 live picture while it builds up, and it is the same switch as **Denoise Merged Image**
-in the remote worker dialog (Chapter 10), so changing one changes the other. It is
-saved with your settings like the choices above (`denoise_enabled` in
-[settings.md](../settings.md)).
+in the Remote Coordinator dialog (Chapter 10), so changing one changes the other. It is saved with your settings like the choices above.
 
 ## Interface Scale
 
 **Interface Scale** makes everything in the windows larger or smaller. The choices
 are **Automatic** (follow your operating system's display scaling), 75 %, 90 %, 100 %, 110 %, 125 %, 150 %, 175 % and 200 %.
 
-The scale is applied when the app starts, so a change **takes effect after a
-restart**. Close and reopen the app to see it. Picking and dragging in the viewport
+The scale is applied when the app starts, so a change takes effect after a
+restart. Close and reopen the app to see it. Picking and dragging in the picture
 uses the same scale, so a scaled window still hits what it shows.
 
 If you have set the `SLINT_SCALE_FACTOR` environment variable yourself, your value is
@@ -171,7 +186,7 @@ used and this choice is ignored.
 
 The **High Contrast** switch changes the colors to near-black backgrounds, white text,
 clearly visible borders and bright accent colors, for easier reading in bright rooms
-or with low vision. It takes effect **immediately**, in the main window and in the
+or with low vision. It takes effect immediately, in the main window and in the
 Compare and Rough Planner windows, including ones you open later.
 
 Everything the app draws itself follows the switch: panels, dialogs, chips, toggles,
@@ -196,106 +211,31 @@ A few colors keep their own value on purpose, because they stand for something:
 
 The backgrounds and labels around these colors do follow the switch.
 
-## Adaptive Sampling in the Viewport
-
-**Adaptive Sampling in the Viewport** (Rendering, off by default; shown only in a build with
-the optional `adaptive-sampling` feature, Chapter 9) stops refining the
-parts of the live picture that are already clean. While the stone stands still, the
-picture normally gives every pixel the same number of samples until it reaches the
-sample count of the Render & Output tab. With the switch on, the viewport checks the
-picture in small tiles from 32 samples on, stops the tiles whose noise is below the
-Standard target (the same one the export dialog's Target Noise offers), and spends the
-samples on the noisy tiles instead, so the picture cleans up sooner. The progress bar
-shows the samples the still-active tiles have, and reads Complete when every tile has
-stopped. It applies to the Path-Traced renderer on this computer, with a sample count
-of 64 or more; a remote worker, the Ray-Traced renderer and the reduced-resolution
-picture while you move the stone are not affected. Any change of the stone, the
-lighting or the size starts the picture over, as it always did, and switching the
-setting off gives back the usual picture exactly. The standard build does not show the
-switch and does not use it; it keeps the saved choice unchanged.
-
-## The Path Cache
-
-The Rendering section also holds the path cache's settings (Chapter 9 explains the cache
-itself). The path cache switch, the folder, the disk limit, **Open Folder** and **Clear Path
-Cache** are shown only when the path cache can be used.
-
-**Speed Up Still Views With a Path Cache** (off by default) lets the live viewport reuse
-the stone's light paths. Once the stone has stood still for a while, the viewport works
-out the paths of the current view, keeps them in memory only, and shades the stone from
-them for the rest of the refinement, so the picture cleans up sooner. Moving the stone, or
-changing the design, the material or the size, drops the cache at once. It is never written
-to disk, and it applies to the Path-Traced renderer. It combines with Adaptive Sampling in
-the Viewport. While the app renders with exit collection (Chapter 9), which does not use the
-path cache, the switch is not shown; the saved choice stays as it is.
+## Instant Lighting Changes
 
 **Instant Lighting Changes in the Ray-Traced View** (off by default) re-lights a still
-stone instantly from its stored light paths. Once a Ray-Traced view has stood still and
-finished, the viewport keeps the stone's light paths in memory only (never on disk, and
-within the same 4 GB limit as the cache above). Changing the lighting preset, the light
-direction, the exposure, the backdrop or the HDR map then shows the re-lit stone at once,
-without the small preview picture and without tracing again. Moving the stone, or changing
-the design, the material or the size, drops the paths and the view is drawn as usual. The
-re-lit stone follows the path tracer's physics, so it can differ slightly from the
-Ray-Traced look; the background and a stone that cannot use the paths (see Chapter 9) are
-still drawn by the Ray-Traced renderer. Switching the setting off gives back the usual
-Ray-Traced view exactly.
-
-**Beam Tracing in Still Views** (off by default; shown only in a build with the `beam` feature) lets the live viewport use beams (Chapter 9)
-for a faceted stone. While the app renders with exit collection the Path-Traced view does not
-beam trace, and the switch's line says so; it still feeds Instant Lighting Changes With Beams
-in the Ray-Traced view. Once the Path-Traced view has stood still for a while, the viewport
-follows the light through the stone as beams in the background, tile by tile. The finished
-tiles show the beam picture, finished with a small share of ordinary samples, and the rest of
-the view keeps refining as usual, so a faceted stone settles much sooner. Moving the stone,
-or changing the design, the material, the size or the renderer, stops the work at once and
-the view goes back to the ordinary refinement. A stone that cannot use beams (rounded edges,
-tools, frosted facets, a hazy body; Chapter 9 lists them) stays with the ordinary picture.
-The beams are kept in memory only, never on disk, within the same 4 GB limit as the
-caches above, and the work shares the processor with the live view, so the view stays
-responsive. It applies to the Path-Traced renderer, on this computer. It combines with
-Adaptive Sampling in the Viewport, and where beams apply they win over the path cache.
-Switching the setting off gives back the usual picture exactly.
-
-**Instant Lighting Changes With Beams** (off by default) works only while Beam Tracing in
-Still Views is on; until then the switch is grayed out and its hint says so. The still view
-then keeps the stone's beams in memory, and changing the lighting preset, the light
-direction, the exposure or the head shadow re-lights the stone at once, without tracing the
-beams again. The re-lit stone equals a fresh beam picture under the new lighting. Moving
-the stone, or changing the design, the material or the size, drops the beams. The name
-differs from the Ray-Traced switch above on purpose: that one is for the Ray-Traced view and
-its stored light paths, this one is for the beams. In the Ray-Traced view the same switch makes
-a still stone come from beams as well (Chapter 9): the stone is drawn from the beams without
-noise, and the background and outline stay with the Ray-Traced renderer. Your choice is
-kept when you turn Beam Tracing in Still Views off, and takes effect again when you turn it
-back on.
-
-Beam tracing is retired, and the two beam switches above are shown only in a build with the
-`beam` feature (`cargo build -p pleochroma-cut --features beam`). The standard build does not
-show them. It still keeps your saved beam choices: it reads them and writes them back
-unchanged, but never uses them.
-
-**Path Cache Folder** shows where kept caches live (in a build with the `beam` feature, kept
-beams too), and **Open Folder** shows it in your file manager. The standard build never reads
-kept beams. They share this folder and its disk limit, so the standard build's limit and
-**Clear Path Cache** can delete them. **Path Cache Disk Limit (GB)** is the most space kept
-caches may use; it starts at 50. When the folder grows past it, the caches used longest ago
-are deleted first. Lowering the limit deletes the extra caches right away.
-
-**Clear Path Cache** deletes every kept cache. It asks first, and a line under the buttons
-tells how many it cleared. Nothing is lost but the time they took to build: the next render
-that needs a cache builds it again. Your designs, pictures and settings are not touched.
+stone at once. When a Ray-Traced view has stood still and finished, the program keeps
+the light paths of the stone in memory, up to 4 GB and never on disk. A change of the
+lighting preset, the light direction, the exposure, the backdrop, the surface glare, the
+head shadow or the HDR map then shows the re-lit stone at once, without tracing it again.
+Moving the stone, or changing the design, the material or the size, drops the paths, and
+the view is drawn as usual. The re-lit stone follows the physics of the Path-Traced
+renderer, so it can differ slightly from the Ray-Traced look. The background, a stone
+that cannot use the paths (one with frosted facets or a material that scatters light, for
+example) and a stone whose paths do not fit the limit are drawn by the Ray-Traced
+renderer. While the **Stone Shadow** or the **Tray Reflection** is drawn, or a remote
+machine takes part in the live view, a change of the lighting traces the view again.
 
 ## Direct Manipulation
 
 **Larger Handles** makes the angle, depth and index handles on the picture
 (Chapter 13) about 60 % bigger, and makes the area you can grab around each one just
 as much bigger. It is meant for touch screens and pens, where a fingertip is far
-less precise than a mouse. A touch screen also has no "hover", so with larger
+less precise than a mouse. A touch screen also has no pointer that can rest on a handle, so with larger
 handles on, the line under the toolbar tells you what the three handles do as soon
 as you select a facet, instead of waiting for you to point at one.
 
-**Snap to Gear Steps When Dragging** is the same setting as the **Snap** button in the
+**Snap Angle and Depth When Dragging** is the same setting as the **Snap** button in the
 Solid view's toolbar: when it is on, dragging the angle and depth handles snaps to
 round steps, and when it is off the handles move freely. Change it in either place
 and the other follows.
@@ -305,11 +245,12 @@ and the other follows.
 - **Snap** (above) is remembered, so a session starts the way you left it.
 - The Slice tool's **Symmetric** button is remembered: whether a new facet is
   repeated around the whole symmetric set or is a single index.
-- The Slice tool itself is **not** remembered. While it is on, a left drag draws a
+- The Slice tool itself is not remembered. While it is on, a left drag draws a
   line instead of turning the stone, so every session starts with it off.
 - The picture's **Crystal Axis** toggle, which draws the stone's crystal axis over it
   (Chapter 25), is remembered too. It also switches itself on for the rest of a session
   the first time you set an axis.
+- The view of the picture is not brought back: the program always starts in the Solid view.
 
 ## Faceting Machine
 
@@ -336,7 +277,8 @@ the **RADV Shader Workaround** switch. It turns off one optimization of the AMD 
 compiler, which renders some stones with color zones, play-of-color structure or oriented
 inclusions correctly, at about 10 % less GPU speed. Other graphics drivers are not
 affected. The choice takes effect after a restart; **Restart Now** restarts the program,
-asking first about unsaved changes. The section is hidden where the driver cannot be used.
+asking first about unsaved changes, and opens your design file again. The section is hidden
+where the driver cannot be used.
 
 ## Tutorials
 
@@ -349,32 +291,37 @@ Each button confirms what it did with a short line under it.
 
 ## Keyboard and Screen Readers
 
-Every button, switch, list and field of the dialogs and windows can be reached with
-**Tab** and **Shift+Tab**, and pressed with **Space** or **Enter**; the control that has
-the keyboard shows a bright ring. **Esc** closes the dialog (or backs out of its
+The buttons, switches, lists and fields of the dialogs and windows can be reached with
+Tab and Shift+Tab, and pressed with Space or Enter; the control that has
+the keyboard shows a bright ring. Cutting mode and the pictures you can turn (below) have
+keys of their own, and a screen reader's own actions reach what a key does not. Esc closes the dialog (or backs out of its
 comparison or confirmation first). Hover any control for a one-sentence tooltip that
 says what it does, and the reason when it is grayed out. A round **?** button in the
 header of a dialog opens the manual page for it.
 
-- **Lists** (the tutorial browser, Retarget's options, the angle table, the manual's
-  contents) are one Tab stop; **Up** and **Down** move through them. The command palette
-  keeps the keyboard in its search box, and Up and Down choose a row.
+- **Lists.** Retarget's candidates, the angle table and the manual's contents are one Tab stop each; Up and Down move through them.
+  The command palette keeps the keyboard in its
+  search box, and Up and Down choose a row. The tutorial browser opens with the keyboard in
+  its search box, and Tab moves between its controls.
 - **Pictures you can turn.** In the Compare window and in the Rough Planner's 3D view,
-  Tab to the picture, then the **arrow keys** turn it, **+** and **-** zoom and **Home**
+  Tab to the picture, then the arrow keys turn it, + and - zoom and Home
   goes back to the starting view. The Compare window's split divider moves with
-  **Left** and **Right**. In Angle Sweep, Tab to the chart and use **Left** and
-  **Right** to choose an angle; the table follows.
-- **Cutting mode** is driven by its own keys (Left and Right, Space or D, Esc) and keeps
-  Tab out on purpose, so that nothing under the screen can be touched by mistake. Its
-  buttons and index tick boxes are reachable by a screen reader's own actions.
+  Left and Right. In Angle Sweep, Tab to the chart and use Left and
+  Right to choose an angle; the table follows. In the Tilt Chart, Tab to the chart and use
+  Left and Right to choose an angle.
+- **Cutting mode.** It has keys of its own: Left and Right, Space or D and Esc drive the steps,
+  and Tab and Shift+Tab move a ring of its own through its buttons, the
+  step list, the index chips and the footer, where Enter or Space presses the one
+  that has it. The screen swallows Tab on purpose, so that no shortcut can reach the design
+  underneath. Its buttons and index tick boxes are also reachable by a screen reader's own
+  actions.
 - Icon buttons are at least 20 pixels square, and a screen reader hears every button's
   name, whether a switch is on, and which list row is selected.
 
 ## Where Your Choices Are Stored
 
 All of these go into the same settings file as your render and remote settings
-(Chapter 1 shows where it lives). The keys are listed in
-[settings.md](../settings.md). Deleting the file puts every preference back to its
+(Chapter 1 shows where it lives). Deleting the file puts every preference back to its
 default, and the app then treats the next start as a brand-new installation.
 
 ## Limitations
@@ -382,5 +329,5 @@ default, and the app then treats the next start as a brand-new installation.
 - The interface scale needs a restart.
 - High contrast leaves the colors that carry meaning and the rendered pictures as they
   are (listed above), and the standard controls keep their own thin borders.
-- Simple mode only hides controls; it does not change what a design contains or how
+- The Simple interface only hides controls; it does not change what a design contains or how
   it is solved, rendered or saved.

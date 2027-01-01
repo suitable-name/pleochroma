@@ -11,7 +11,7 @@
 //! * [`SmoothBasisModel`] (B): per zone, the log-amplitudes of the fourteen bands of
 //!   [`FIT_BASIS_NM`]; the derivative is analytic. The fitted spectrum is exported to the
 //!   renderer (and the GPU, which carries at most eight bands per material) by a least-squares
-//!   refit onto the seven-band body-colour basis, see [`SmoothBasisModel`].
+//!   refit onto the seven-band body-color basis, see [`SmoothBasisModel`].
 //!
 //! Parameters are zone-major: zone `z` owns `params[z * per_zone .. (z + 1) * per_zone]`.
 //!
@@ -37,7 +37,7 @@
 //! still keeps the null space bounded.
 //!
 //! The scales matter as much as the kernel. `sigma_a` is the prior standard deviation of an
-//! amplitude, and body-colour amplitudes are 0.01 to 0.3 per mm, so a wide `sigma_a` bounds
+//! amplitude, and body-color amplitudes are 0.01 to 0.3 per mm, so a wide `sigma_a` bounds
 //! nothing and the camera's null directions are set by noise. With `sigma_a = 0.3` per mm and
 //! the L1 scale `b = 0.05` per mm, a saturated two-band truth costs about 9 and a camera
 //! metamer with a red hump of 0.38 per mm about 29, so the data decides between them.
@@ -83,7 +83,7 @@ const AMPLITUDE_MAX: f64 = 30.0;
 /// (FWHM 35 nm). The 395 nm band follows the 390 nm absorber tail of the saturated validation
 /// truth. The width is the wavelength-domain standard deviation, converted to the wavenumber
 /// standard deviation `width * 1e7 / centre^2` of an energy-domain band exactly as
-/// `body_color_bands` does for the body-colour basis.
+/// `body_color_bands` does for the body-color basis.
 ///
 /// The width is narrower than the spacing on purpose: a non-negative sum of Gaussians cannot
 /// follow a feature narrower than its widest member, and at 25 nm the 395 nm band is wider than
@@ -92,7 +92,7 @@ const AMPLITUDE_MAX: f64 = 30.0;
 /// that still resolves the absorber.
 ///
 /// The fit needs its own table: the seven bands of `BODY_COLOR_BASIS_NM` belong to the
-/// body-colour slider and the GPU, and are too wide to follow a crystal-field band of 25 to
+/// body-color slider and the GPU, and are too wide to follow a crystal-field band of 25 to
 /// 35 nm. The GPU export refits onto them, see [`SmoothBasisModel`]; the `ExportRefit` warning
 /// reports a noticeable change.
 pub const FIT_BASIS_NM: [(f32, f32); 14] = [
@@ -179,7 +179,7 @@ pub(super) struct PriorContext<'a> {
     pub pin_common_gain: bool,
     /// Whether the model's own priors (smoothness, magnitude, L1, zone pull) are in the
     /// objective. `false` leaves the data term and the gain prior alone: the data-only optimum
-    /// of the constrained colour search.
+    /// of the constrained color search.
     pub model_priors: bool,
 }
 
@@ -221,7 +221,7 @@ pub(super) trait FitModel: SpectralModel {
     /// The band sets of every zone at `params`.
     fn tensors(&self, params: &[f64]) -> Vec<AbsorptionTensor>;
     /// The step of a central difference in a parameter (for the derivative of derived
-    /// quantities such as the colour).
+    /// quantities such as the color).
     fn fd_step(&self) -> f64;
     /// The host id, for a chromophore model.
     fn host(&self) -> Option<&str> {
@@ -236,9 +236,9 @@ pub(super) trait FitModel: SpectralModel {
         Vec::new()
     }
     /// A parametrisation of the same absorption in which the data term is much closer to a
-    /// quadratic, for the constrained colour search; `None` when the model's own
+    /// quadratic, for the constrained color search; `None` when the model's own
     /// parameters are already the right ones. The returned model has the same zones and no
-    /// priors, and `to_search_space`/`from_search_space` convert parameter vectors (without
+    /// priors, and `to_search_space`/`search_to_model_params` convert parameter vectors (without
     /// gains) between the two.
     fn search_space(&self) -> Option<Box<dyn FitModel>> {
         None
@@ -248,11 +248,7 @@ pub(super) trait FitModel: SpectralModel {
         params.to_vec()
     }
     /// The model parameters for the search-space parameters `search`.
-    #[allow(
-        clippy::wrong_self_convention,
-        reason = "the converting pair to_search_space/from_search_space is symmetric and reads the model's layout"
-    )]
-    fn from_search_space(&self, search: &[f64]) -> Vec<f64> {
+    fn search_to_model_params(&self, search: &[f64]) -> Vec<f64> {
         search.to_vec()
     }
 }
@@ -289,9 +285,9 @@ fn zone_pull_rows(
 ///
 /// The fitted absorption of a zone is `sum_k exp(theta_k) b_k(lambda)`. The renderer and the GPU
 /// carry at most eight bands per material, so [`FitModel::tensors`] does not hand the fourteen
-/// bands over: it refits the fitted spectrum onto the seven bands of the body-colour basis
+/// bands over: it refits the fitted spectrum onto the seven bands of the body-color basis
 /// (`BODY_COLOR_BASIS_NM`) by non-negative least squares on a 5 nm grid from 400 to 700 nm, and
-/// the fitter reports the face-up colour difference of that refit as a
+/// the fitter reports the face-up color difference of that refit as a
 /// [`WarningKind::ExportRefit`](super::WarningKind::ExportRefit) when it is noticeable.
 #[derive(Debug, Clone)]
 pub struct SmoothBasisModel {
@@ -308,7 +304,7 @@ struct CachedFactor {
     factor: Option<Arc<Vec<f64>>>,
 }
 
-/// The number of bands of the body-colour basis, which is what the GPU export carries.
+/// The number of bands of the body-color basis, which is what the GPU export carries.
 const EXPORT_BANDS: usize = BODY_COLOR_BASIS_NM.len();
 
 impl SmoothBasisModel {
@@ -359,7 +355,8 @@ impl SpectralModel for SmoothBasisModel {
         let block = &params[zone * Self::BANDS..(zone + 1) * Self::BANDS];
         let mut sum = 0.0;
         for (k, theta) in block.iter().enumerate() {
-            sum += theta.exp() * Self::basis(k, lambda_nm);
+            let term = theta.exp() * Self::basis(k, lambda_nm);
+            sum += term;
         }
         sum
     }
@@ -465,8 +462,9 @@ impl FitModel for SmoothBasisModel {
                 let mut entries = Vec::with_capacity(n - i);
                 for k in i..n {
                     let coefficient = l[k * n + i];
-                    value += coefficient * amplitude[k];
-                    entries.push((base + k, coefficient * amplitude[k]));
+                    let contribution = coefficient * amplitude[k];
+                    value += contribution;
+                    entries.push((base + k, contribution));
                 }
                 out.push(PriorRow {
                     value,
@@ -474,8 +472,8 @@ impl FitModel for SmoothBasisModel {
                     tag: PriorTag::Smoothness,
                 });
             }
-            for k in 0..n {
-                let value = (2.0 * amplitude[k] / scale).sqrt();
+            for (k, band_amplitude) in amplitude.iter().enumerate() {
+                let value = (2.0 * band_amplitude / scale).sqrt();
                 out.push(PriorRow {
                     value,
                     entries: vec![(base + k, 0.5 * value)],
@@ -497,7 +495,7 @@ impl FitModel for SmoothBasisModel {
         vec![1.0; params.len()]
     }
 
-    /// The fitted spectra on the seven bands of the body-colour basis (the most a material can
+    /// The fitted spectra on the seven bands of the body-color basis (the most a material can
     /// carry on the GPU): the least-squares refit of [`SmoothBasisModel`]'s notes. A refit
     /// amplitude at the lower bound of the fit (1e-6 per mm) is "no band" and is left out.
     fn tensors(&self, params: &[f64]) -> Vec<AbsorptionTensor> {
@@ -510,12 +508,9 @@ impl FitModel for SmoothBasisModel {
                 for (k, a) in amplitudes.iter_mut().enumerate() {
                     let t = theta[z * EXPORT_BANDS + k];
                     if t > BASIS_LOG_MIN + 1e-9 {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "band amplitude per mm is small and positive; the export bands are f32"
-                        )]
-                        let amplitude = t.exp() as f32;
-                        *a = amplitude;
+                        // The band amplitude per mm is small and positive; the export bands
+                        // are f32.
+                        *a = pleochroma::cast::f64_to_f32(t.exp());
                     }
                 }
                 AbsorptionTensor::isotropic(body_color_bands(amplitudes))
@@ -583,7 +578,7 @@ impl FitModel for SmoothBasisModel {
         params.iter().map(|theta| theta.exp()).collect()
     }
 
-    fn from_search_space(&self, search: &[f64]) -> Vec<f64> {
+    fn search_to_model_params(&self, search: &[f64]) -> Vec<f64> {
         search
             .iter()
             .map(|a| a.max(0.0).ln().clamp(BASIS_LOG_MIN, BASIS_LOG_MAX))
@@ -618,7 +613,12 @@ fn project_onto(
     zones: usize,
     alpha: &dyn Fn(usize, f64) -> f64,
 ) -> (Vec<f64>, f64) {
-    let grid: Vec<f64> = (0..=60).map(|i| 400.0 + 5.0 * f64::from(i)).collect();
+    let grid: Vec<f64> = (0..=60)
+        .map(|i| {
+            let step = 5.0 * f64::from(i);
+            400.0 + step
+        })
+        .collect();
     let bands = basis.len();
     // The basis on the grid, once: `table[i * bands + k]`.
     let table: Vec<f64> = grid
@@ -666,9 +666,11 @@ fn project_onto(
                     .map(|k| theta[k].exp() * table[i * bands + k])
                     .collect();
                 for a in 0..bands {
-                    jtr[a] += row[a] * r;
+                    let residual_term = row[a] * r;
+                    jtr[a] += residual_term;
                     for b in 0..bands {
-                        jtj[a * bands + b] += row[a] * row[b];
+                        let normal_term = row[a] * row[b];
+                        jtj[a * bands + b] += normal_term;
                     }
                 }
             }
@@ -676,7 +678,8 @@ fn project_onto(
             for _ in 0..12 {
                 let mut a = jtj.clone();
                 for d in 0..bands {
-                    a[d * bands + d] += mu * jtj[d * bands + d].max(1e-12) + 1e-12;
+                    let damping = mu * jtj[d * bands + d].max(1e-12);
+                    a[d * bands + d] += damping + 1e-12;
                 }
                 let rhs: Vec<f64> = jtr.iter().map(|v| -v).collect();
                 if let Some(delta) = solve_spd(&a, bands, &rhs) {

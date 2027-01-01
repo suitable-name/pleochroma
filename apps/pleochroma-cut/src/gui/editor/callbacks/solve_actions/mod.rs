@@ -1,23 +1,29 @@
 //! The Deep Solve, Optimize, batch-tilt and tier "Adopt" callbacks: one `setup_*` per callback.
 //!
-//! Every callback here changes `Design` only through `EditorState::apply`, so `History` stays the
-//! single writer.
+//! Every callback here changes the design through a method of `EditorSession`, so each change
+//! is one step of its History. Nothing here writes to `Design` directly.
 //!
 //! - [`adopt`]: the tier list's "Adopt" action.
 //! - [`deep_solve_run`] and [`deep_solve_pin`]: Deep Solve's run and outcome, and the per-tier
 //!   "Pin to verified mast" action.
 //! - [`optimize_run`] and [`optimize_outcome`]: Optimize's run, outcome, apply and preview.
 //! - [`batch_tilt`]: "Compute Tilt Curves" for the open design.
+//! - [`run_slot`]: which run of each kind the window waits for.
+//! - [`delivery`]: whether a run that lands may still be shown.
+//! - [`deep_solve_result`]: what the last complete Deep Solve left.
 //!
-//! [`RunProvenance`] and the `thread_local!`s below are shared by every run-dispatching
-//! submodule. Private items are visible to descendants, so no extra visibility is needed.
+//! [`RunProvenance`] and the holders below are shared by every run-dispatching submodule.
+//! Private items are visible to descendants, so no extra visibility is needed.
 
 mod adopt;
 mod batch_tilt;
 mod deep_solve_pin;
+mod deep_solve_result;
 mod deep_solve_run;
+mod delivery;
 mod optimize_outcome;
 mod optimize_run;
+mod run_slot;
 
 pub(in crate::gui::editor) use adopt::setup_adopt_meet_callback;
 pub(in crate::gui::editor) use batch_tilt::setup_batch_tilt_for_open_design_callback;
@@ -30,129 +36,83 @@ pub(in crate::gui::editor) use optimize_outcome::{
 };
 pub(in crate::gui::editor) use optimize_run::setup_optimize_callback;
 
-use super::super::{auto_solve, deep_solve, state::EditorState};
+use super::super::{auto_solve, state::EditorState};
 use crate::{
-    EditorModel, MainWindow, OptimizeResultRow,
-    gui::render::render_hold::{self, HoldReason},
+    EditorModel, MainWindow, OptimizeResultRow, OptimizeRunState, gui::window_local::window_local,
 };
+use deep_solve_result::DeepSolveResult;
+use run_slot::RunSlot;
 use slint::{ComponentHandle, ModelRc, VecModel};
-use std::{
-    cell::RefCell,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
-    },
-};
+use pleochroma_editor::{DesignWatch, ResultBasis};
 
-thread_local! {
-    /// The per-tier mast disagreement of the last finished Deep Solve, read by the "Pin to
-    /// verified mast" action ([`deep_solve_pin::setup_deep_solve_pin_callback`]). Thread-local,
-    /// not an `EditorState` field, because Slint's event loop is single-threaded (as with
-    /// `retarget_actions::RETARGET_ASYNC`). Cleared when a Deep Solve run starts and in
-    /// [`clear_analysis_results`], so a pin never acts on a stale run's tier indices.
-    static LAST_DEEP_SOLVE_DELTAS: RefCell<Vec<deep_solve::TierMastDelta>> =
-        const { RefCell::new(Vec::new()) };
-
-    /// The [`ActivityRegistry`] id of the running Deep Solve, if any. The run registers it, and
-    /// the cancel finishes it at once, without waiting for the worker. Thread-local for the same
-    /// reason as [`LAST_DEEP_SOLVE_DELTAS`].
-    static DEEP_SOLVE_ACTIVITY_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
-
-    /// The Optimize run's counterpart of [`DEEP_SOLVE_ACTIVITY_ID`].
-    static OPTIMIZE_ACTIVITY_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
+window_local! {
+    /// The Deep Solve this window waits for.
+    static DEEP_SOLVE_RUN: RunSlot, holds: |_| false;
+    /// The Optimize run this window waits for.
+    static OPTIMIZE_RUN: RunSlot, holds: |_| false;
+    /// The last Deep Solve that ran to its end for the open design: texts and numbers only,
+    /// read by the "Pin to verified mast" action and shown again after a cancelled or failed
+    /// run. Emptied in [`clear_analysis_results`], so a pin never acts on another design's tier
+    /// indices.
+    static LAST_DEEP_SOLVE: Option<DeepSolveResult>, holds: |_| false;
 }
 
-/// What a background Deep Solve/Optimize run knew about the design's identity when
-/// it started, so its completion handler -- arriving minutes later, on a UI thread
-/// that may be showing something else entirely -- can tell three situations apart.
-///
-/// The distinction matters because the two counters answer different questions.
-/// [`Self::is_stale`] (the design was touched at all) means the result no longer
-/// describes the current schedule exactly, so it must not be applied; but after an
-/// ordinary edit it is still a verdict about THIS design a few edits ago, worth
-/// showing with a caveat given the run cost minutes. [`Self::design_replaced`] is
-/// strictly stronger: New / Load Selected / Open swapped in a different
-/// stone, so the result describes nothing on screen and the panel is deliberately
-/// blank -- there the handler has to stay quiet. Collapsing the two into one
-/// `stale` flag forces a choice between throwing away a useful report and painting
-/// a stale one over a fresh design's empty panel.
+/// The design a background run started from and the watch that follows the open design.
+#[derive(Clone)]
 struct RunProvenance {
-    generation: Arc<AtomicU64>,
-    started_generation: u64,
-    design_epoch: Arc<AtomicU64>,
-    started_epoch: u64,
+    watch: DesignWatch,
+    basis: ResultBasis,
 }
 
 impl RunProvenance {
-    /// Snapshots both of `state`'s counters and keeps a clone of each `Arc`, which
-    /// is what lets a `Send` completion closure observe later changes without
-    /// capturing the non-`Send` `Rc<RefCell<EditorState>>` itself.
     fn capture(state: &EditorState) -> Self {
         Self {
-            generation: Arc::clone(&state.generation),
-            started_generation: state.generation.load(AtomicOrdering::Relaxed),
-            design_epoch: Arc::clone(&state.design_epoch),
-            started_epoch: state.design_epoch.load(AtomicOrdering::Relaxed),
+            watch: state.session.design_watch(),
+            basis: ResultBasis::of(&state.session),
         }
     }
 
-    /// The design changed somehow -- edited, undone/redone, or replaced.
+    /// Whether the result describes the open design.
     fn is_stale(&self) -> bool {
-        self.generation.load(AtomicOrdering::Relaxed) != self.started_generation
+        !self.basis.describes(&self.watch.now())
     }
 
-    /// The design was REPLACED outright, not merely edited. Implies
-    /// [`Self::is_stale`], since `EditorState::replace_wholesale` bumps both.
+    /// Whether the open design is in another document.
     fn design_replaced(&self) -> bool {
-        self.design_epoch.load(AtomicOrdering::Relaxed) != self.started_epoch
+        !self.basis.same_document(&self.watch.now())
     }
 }
 
-/// Clears every on-screen Deep Solve and Optimize result: both status lines and their problem
-/// flags, the three result tables and `optimize_can_apply`. It also finishes any outstanding
-/// Deep Solve or Optimize activity entry.
+/// Clears every Deep Solve and Optimize result on screen: both status lines and their problem
+/// flags, the three result tables, the Optimize tab's candidate list and `optimize_can_apply`,
+/// and the kept result of the last Deep Solve. It also ends a running Tilt Batch with its
+/// dialog.
 ///
-/// Called from two places, since a verdict must never outlive the design it describes:
-///
-/// - right after New / Load Selected / Open / Open plain `.asc` replace the live
-///   [`EditorState`] wholesale (`tier_actions::do_new_design_create`,
-///   `tier_actions::apply_loaded_design`, and `native_io::finish_state_replace`), and
-/// - from the Deep Solve and Optimize completion handlers when
-///   [`RunProvenance::design_replaced`] is true. Neither cancel stops the in-flight work
-///   (Deep Solve's is abandonment only, see `deep_solve`'s module doc), so the abandoned run
-///   still arrives with a report on the replaced design. Calling this there clears that report
-///   and the live progress text, rather than repainting it over the fresh design's blank panel.
-///
-/// The activity entry is finished here because an orphaned worker may take minutes to report,
-/// and the status strip would otherwise show the run as still going.
+/// Called once by every route that replaces the open design: New (`tier_actions::new_design`),
+/// a file (`native_io::open_commit`) and a library design
+/// (`tier_actions::lifecycle::notes::refresh_after_landing`). It also ends the wait for the
+/// runs of the old design: their late reports find no ticket and change nothing
+/// (`delivery::land`).
 pub(in crate::gui::editor) fn clear_analysis_results(ui: &MainWindow) {
-    if let Some(activity) = auto_solve::activity() {
-        if let Some(id) = DEEP_SOLVE_ACTIVITY_ID.with(RefCell::take) {
-            activity.finish(id);
-        }
-        if let Some(id) = OPTIMIZE_ACTIVITY_ID.with(RefCell::take) {
-            activity.finish(id);
-        }
+    let tickets = [
+        DEEP_SOLVE_RUN.with_mut(RunSlot::take),
+        OPTIMIZE_RUN.with_mut(RunSlot::take),
+    ];
+    for ticket in tickets.into_iter().flatten() {
+        ticket.finish(ui);
     }
-    // A Deep Solve or Optimize run abandoned by a replacement is cancelled by
-    // `EditorState::replace_wholesale` before these calls, but that method has no `MainWindow`
-    // to reset the busy flags. Without the resets below, the flags and their buttons stay
-    // disabled until the abandoned run reports back, which can take minutes.
-    ui.global::<EditorModel>().set_deep_solve_running(false);
-    ui.global::<EditorModel>().set_optimize_running(false);
-    // The abandoned run no longer holds the live render either.
-    render_hold::end_installed(ui, HoldReason::DeepSolve);
-    render_hold::end_installed(ui, HoldReason::Optimize);
+    batch_tilt::abandon_tilt_run(ui);
+    LAST_DEEP_SOLVE.take();
     ui.global::<EditorModel>().set_deep_solve_status("".into());
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::note_deep_solve(None);
     ui.global::<EditorModel>()
         .set_deep_solve_status_is_problem(false);
     ui.global::<EditorModel>()
         .set_deep_solve_tier_rows(ModelRc::new(VecModel::from(
             Vec::<crate::DeepSolveTierRow>::new(),
         )));
-    ui.global::<EditorModel>().set_optimize_status("".into());
-    ui.global::<EditorModel>()
-        .set_optimize_status_is_problem(false);
+    crate::gui::editor::optimize_panel::set_run_status(ui, OptimizeRunState::None, "");
     ui.global::<EditorModel>()
         .set_optimize_result_rows(ModelRc::new(
             VecModel::from(Vec::<OptimizeResultRow>::new()),
@@ -161,13 +121,270 @@ pub(in crate::gui::editor) fn clear_analysis_results(ui: &MainWindow) {
         .set_optimize_change_rows(ModelRc::new(VecModel::from(
             Vec::<crate::OptimizeChangeRow>::new(),
         )));
-    ui.global::<EditorModel>().set_optimize_can_apply(false);
+    ui.global::<crate::OptimizeModel>()
+        .set_change_note("".into());
+    ui.global::<EditorModel>().set_optimize_cancelling(false);
+    ui.global::<crate::Zoning>().set_typical_pattern_busy(false);
     // The Optimize tab's candidate list and picked candidate described the old design too.
     crate::gui::editor::optimize_panel::clear_results(ui);
     // A replaced design has no result yet, so the stale badges are reset too, rather than
-    // showing the old design's staleness for a frame.
+    // showing the old design's staleness for a frame. The new design's pending outcome is
+    // empty. Where the state is held for writing, the refresh that follows the replacement
+    // writes the Optimize facts.
     ui.global::<EditorModel>().set_deep_solve_stale(false);
-    ui.global::<EditorModel>().set_optimize_stale(false);
-    // A pin against a replaced design's run must find nothing, not reuse old tier indices.
-    LAST_DEEP_SOLVE_DELTAS.with(|cell| cell.borrow_mut().clear());
+    ui.global::<EditorModel>()
+        .set_deep_solve_end_is_current(false);
+    if let Some(state) = auto_solve::editor_state()
+        && let Ok(state) = state.try_borrow()
+    {
+        crate::gui::editor::optimize_panel::push_result_state(ui, &state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DEEP_SOLVE_RUN, LAST_DEEP_SOLVE, OPTIMIZE_RUN, RunSlot, clear_analysis_results,
+        deep_solve_result::result_of, settle_tests::adoptable,
+    };
+    use crate::{
+        DeepSolveTierRow, EditorModel, OptimizeChangeRow, OptimizeResultRow,
+        gui::{
+            editor::{
+                auto_solve,
+                callbacks::test_window::TestWindow,
+                optimize_panel::{
+                    self,
+                    tests::{fixture, outcome_of},
+                },
+                state::EditorState,
+            },
+            long_jobs::JobTicket,
+        },
+    };
+    use pleochroma_cut_ui_units::on_ui_thread;
+    use slint::{ComponentHandle, Model, ModelRc, VecModel};
+
+    #[test]
+    fn adopt_pin_and_apply_are_each_one_history_step() {
+        let (session, _, candidate) = fixture();
+        let mut st = EditorState::fresh();
+        st.session = session;
+        let first = st.design.clone();
+        let applied = optimize_panel::apply_pending(&mut st.session, &outcome_of(&candidate));
+        assert_eq!(applied, Ok(2));
+        assert_eq!(st.history_entries().len(), 1);
+        let pinned = st.pin_tier(1, 0.6).expect("the pin applies");
+        assert!(pinned.is_some());
+        assert_eq!(st.history_entries().len(), 2);
+        st.undo().expect("the pin undoes");
+        st.undo().expect("the apply undoes");
+        assert_eq!(st.design, first);
+
+        let mut st = EditorState::fresh();
+        st.session.design = adoptable();
+        st.session.design.ensure_tier_ids();
+        let first = st.design.clone();
+        assert!(st.adopt_imported_meet(5).expect("the adopt applies"));
+        assert_eq!(st.history_entries().len(), 1);
+        st.undo().expect("the adopt undoes");
+        assert_eq!(st.design, first);
+    }
+
+    #[test]
+    fn a_replaced_design_ends_the_wait_for_its_runs() {
+        on_ui_thread(|| {
+            let window = TestWindow::on(adoptable());
+            auto_solve::stash_editor_state(&window.state);
+            DEEP_SOLVE_RUN.with_mut(|slot| slot.hold(JobTicket::for_test(1)));
+            OPTIMIZE_RUN.with_mut(|slot| slot.hold(JobTicket::for_test(2)));
+            LAST_DEEP_SOLVE.set(Some(result_of(
+                "verdict".to_owned(),
+                true,
+                None,
+                &window.state.borrow().design,
+            )));
+            let model = window.ui.global::<EditorModel>();
+            model.set_deep_solve_status("old".into());
+            model.set_optimize_status("old".into());
+            model.set_deep_solve_tier_rows(ModelRc::new(VecModel::from(vec![
+                DeepSolveTierRow::default(),
+            ])));
+            model.set_optimize_result_rows(ModelRc::new(VecModel::from(vec![
+                OptimizeResultRow::default(),
+            ])));
+            model.set_optimize_change_rows(ModelRc::new(VecModel::from(vec![
+                OptimizeChangeRow::default(),
+            ])));
+            model.set_optimize_can_apply(true);
+
+            clear_analysis_results(&window.ui);
+
+            assert!(DEEP_SOLVE_RUN.with_mut(RunSlot::take).is_none());
+            assert!(OPTIMIZE_RUN.with_mut(RunSlot::take).is_none());
+            assert!(LAST_DEEP_SOLVE.with(Option::is_none));
+            assert_eq!(model.get_deep_solve_status(), "");
+            assert_eq!(model.get_optimize_status(), "");
+            assert_eq!(model.get_deep_solve_tier_rows().row_count(), 0);
+            assert_eq!(model.get_optimize_result_rows().row_count(), 0);
+            assert_eq!(model.get_optimize_change_rows().row_count(), 0);
+            assert!(!model.get_optimize_can_apply());
+        });
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::{
+        setup_adopt_meet_callback, setup_optimize_apply_callback, setup_optimize_callback,
+    };
+    use crate::{
+        EditorModel, TypedDrafts,
+        gui::{
+            editor::{
+                callbacks::test_window::TestWindow,
+                optimize_panel::tests::{fixture, outcome_of},
+            },
+            long_jobs,
+        },
+    };
+    use pleochroma::geometry::meet_solver::MeetConstraint;
+    use pleochroma_cut_core::{
+        ConstraintTier, Design, Edit, PreformSpec, ScheduleMeta,
+    };
+    use pleochroma_cut_ui_units::on_ui_thread;
+    use pleochroma_editor::ResultBasis;
+    use slint::ComponentHandle;
+    use std::{cell::RefCell, rc::Rc};
+
+    /// A round brilliant whose pavilion main has an imported meet; the tiers after it keep the
+    /// pavilion pinned, so Adopt may switch it.
+    pub(super) fn adoptable() -> Design {
+        let mut tiers = ConstraintTier::standard_round_brilliant();
+        tiers[5].imported_meet = Some(MeetConstraint::MeetNamed(vec!["Girdle".into()]));
+        Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            tiers,
+        )
+    }
+
+    fn wire(window: &TestWindow) {
+        setup_optimize_callback(&window.ui, &window.state, &window.render_ctx);
+        setup_optimize_apply_callback(&window.ui, &window.state, &window.render_ctx);
+        setup_adopt_meet_callback(
+            &window.ui,
+            &window.state,
+            &window.render_ctx,
+            &window.preview_state,
+            &window.solid_last_solved,
+        );
+    }
+
+    /// A result for the open design that waits for Apply.
+    fn put_pending(window: &TestWindow) {
+        let (_, _, candidate) = fixture();
+        let st = window.state.borrow();
+        let basis = ResultBasis::of(&st.session);
+        *st.pending_optimize
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((outcome_of(&candidate), basis));
+    }
+
+    #[test]
+    fn optimize_and_adopt_settle_before_they_read_the_design() {
+        on_ui_thread(|| {
+            let window = TestWindow::on(adoptable());
+            wire(&window);
+            put_pending(&window);
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            window.ui.global::<TypedDrafts>().on_settle({
+                let state = Rc::clone(&window.state);
+                let seen = Rc::clone(&seen);
+                move || {
+                    seen.borrow_mut().push(state.try_borrow_mut().is_ok());
+                    2
+                }
+            });
+            let before = window.state.borrow().design.clone();
+            let model = window.ui.global::<EditorModel>();
+            let presses: [&dyn Fn(); 3] = [
+                &|| {
+                    model.invoke_optimize("1".into(), "1".into(), "1".into(), 0.0, 0.0);
+                },
+                &|| {
+                    model.invoke_optimize_apply();
+                },
+                &|| {
+                    model.invoke_adopt_meet(5);
+                },
+            ];
+            for press in presses {
+                seen.borrow_mut().clear();
+                press();
+                assert_eq!(*seen.borrow(), [true]);
+                let st = window.state.borrow();
+                assert!(st.design == before, "the design is unchanged");
+                assert!(!st.history().can_undo());
+                assert!(
+                    st.pending_optimize
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+                );
+                assert_eq!(long_jobs::running(), [] as [pleochroma_editor::long_jobs::LongJob; 0]);
+                assert_eq!(model.get_optimize_status(), "");
+            }
+        });
+    }
+
+    #[test]
+    fn an_adopt_measures_from_the_settled_depth() {
+        on_ui_thread(|| {
+            let window = TestWindow::on(adoptable());
+            wire(&window);
+            window.ui.global::<TypedDrafts>().on_settle({
+                let state = Rc::clone(&window.state);
+                move || {
+                    state.borrow_mut().pin_tier(5, 0.9).expect("the pin applies");
+                    0
+                }
+            });
+            window.ui.global::<EditorModel>().invoke_adopt_meet(5);
+            {
+                let mut st = window.state.borrow_mut();
+                assert_eq!(
+                    st.design.tiers[5].constraint,
+                    MeetConstraint::MeetNamed(vec!["Girdle".into()])
+                );
+                st.undo().expect("the adopt undoes");
+                assert_eq!(
+                    st.design.tiers[5].constraint,
+                    MeetConstraint::ScaleReference(0.9)
+                );
+            }
+
+            let window = TestWindow::on(adoptable());
+            wire(&window);
+            put_pending(&window);
+            window.ui.global::<TypedDrafts>().on_settle({
+                let state = Rc::clone(&window.state);
+                move || {
+                    state
+                        .borrow_mut()
+                        .apply(Edit::SetGirdleDiameterMm {
+                            girdle_diameter_mm: Some(8.0),
+                        })
+                        .expect("the edit applies");
+                    0
+                }
+            });
+            window.ui.global::<EditorModel>().invoke_optimize_apply();
+            assert_eq!(window.message().1, "warning");
+            let mut st = window.state.borrow_mut();
+            st.undo().expect("the settled edit undoes");
+            assert!(!st.history().can_undo(), "Apply committed nothing");
+        });
+    }
 }

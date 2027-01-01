@@ -1,237 +1,164 @@
+mod system;
+
 use crate::{
-    AngleItem, CuttingTableModel, LibraryModel, MainWindow, TiltModel, ViewportModel,
-    gui::show_toast,
+    AngleItem, CuttingTableModel, EditorModel, GuideModel, LibraryModel, MainWindow, ViewportModel,
+    gui::{
+        editor::details_text::shown_details,
+        messages::MessageKind,
+        show_toast,
+        thread_start::{refusal_sentence, start_thread},
+    },
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString};
-use std::{
-    fmt::Write as _,
-    io::{self, Write as _},
-    process::{Command, Stdio},
-};
-use tracing::{info, warn};
+use std::fmt::Write as _;
+use system::ClipboardError;
+use tracing::info;
 
-/// The platform's clipboard tools in the order they are tried: each entry is the
-/// program and its fixed arguments. The text is piped into the tool's stdin.
-#[cfg(target_os = "linux")]
-const CLIPBOARD_TOOLS: &[(&str, &[&str])] =
-    &[("xclip", &["-selection", "clipboard"]), ("wl-copy", &[])];
-/// See the Linux definition above.
-#[cfg(target_os = "windows")]
-const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[("clip", &[])];
-/// See the Linux definition above.
-#[cfg(target_os = "macos")]
-const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[("pbcopy", &[])];
-/// Platforms without a known clipboard tool: copying reports failure.
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[];
-
-/// `CREATE_NO_WINDOW`: keeps the console program `clip` from flashing a console window
-/// in front of this GUI-subsystem process.
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Builds the command for one [`CLIPBOARD_TOOLS`] entry.
-fn clipboard_command(program: &str, args: &[&str]) -> Command {
-    let mut command = Command::new(program);
-    command.args(args);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
-}
-
-/// Runs `command` with `text` on its stdin and waits for it to exit.
+/// Copies `text` to the system clipboard.
 ///
-/// The clipboard tools (`clip`, `xclip`, `wl-copy`, `pbcopy`) read stdin until EOF and
-/// only then exit. `Child::wait` closes the child's stdin itself only while the pipe is
-/// still stored in `child.stdin`; taking it out to write moves ownership here, so the
-/// handle is dropped explicitly before waiting. Leaving it open makes `wait` block
-/// forever.
-///
-/// The child's stdout and stderr are discarded so a chatty tool can never stall on a
-/// full pipe.
-///
-/// # Errors
-///
-/// The spawn or write failure, or an error naming the exit status when the child exits
-/// unsuccessfully.
-fn pipe_text_to(mut command: Command, text: &str) -> io::Result<()> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let written = child.stdin.take().map_or_else(
-        || Err(io::Error::other("the child process has no stdin pipe")),
-        |mut stdin| {
-            let result = stdin.write_all(text.as_bytes());
-            // Closing the pipe is what tells the tool the text is complete.
-            drop(stdin);
-            result
-        },
-    );
-    let status = child.wait()?;
-    written?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("exited with {status}")))
-    }
-}
-
-/// Copies `text` to the system clipboard through the platform's clipboard tool and
-/// returns whether one of them accepted it.
-///
-/// Blocks until the tool has exited, which takes milliseconds; callers on the UI
-/// thread that want the outcome reported use [`copy_to_clipboard_with_toast`] instead,
-/// which does the copy on a worker thread.
-pub fn copy_to_clipboard(text: &str) -> bool {
+/// Blocks for some milliseconds; callers on the UI thread use
+/// [`copy_to_clipboard_with_toast`], which does the copy on a worker thread.
+fn copy_to_clipboard(text: &str) -> Result<(), ClipboardError> {
     info!("Copying text to clipboard ({} bytes)", text.len());
     // UI harness builds never touch the owner's clipboard: the text is captured instead.
     #[cfg(feature = "ui-harness")]
     if crate::harness_support::capture_clipboard_write(text) {
-        return true;
+        return Ok(());
     }
-    for (program, args) in CLIPBOARD_TOOLS {
-        match pipe_text_to(clipboard_command(program, args), text) {
-            Ok(()) => return true,
-            Err(e) => warn!("Clipboard tool `{program}` failed: {e}"),
-        }
-    }
-    false
+    system::set_text(text)
 }
 
-/// Copies `text` to the clipboard on a worker thread and then toasts the outcome on the
-/// UI thread: `success_message` when a clipboard tool accepted the text, an error
-/// otherwise. Returns immediately, so a slow or wedged clipboard tool can never freeze
-/// the window.
+/// The sentence for a copy that did not reach the system clipboard.
+fn copy_failed_sentence(error: &ClipboardError) -> String {
+    match error {
+        #[cfg(any(not(windows), test))]
+        ClipboardError::NoTool => {
+            let mut sentence =
+                "Could not copy to the clipboard: this system has no clipboard program.".to_owned();
+            if cfg!(not(any(windows, target_os = "macos"))) {
+                sentence.push_str(" Install xclip or wl-clipboard.");
+            }
+            sentence
+        }
+        ClipboardError::Failed(cause) => format!("Could not copy to the clipboard: {cause}"),
+    }
+}
+
+/// The message that follows a copy: `success`, or why it failed.
+fn copy_answer(copied: Result<(), ClipboardError>, success: String) -> (String, MessageKind) {
+    match copied {
+        Ok(()) => (success, MessageKind::Success),
+        Err(error) => (copy_failed_sentence(&error), MessageKind::Error),
+    }
+}
+
+/// Copies `text` to the system clipboard on a worker thread and then toasts the outcome on the
+/// UI thread: `success_message`, or an error that names the cause. Returns immediately, so a
+/// slow or wedged system clipboard can never freeze the window.
 pub(in crate::gui) fn copy_to_clipboard_with_toast(
     ui: &MainWindow,
     text: String,
     success_message: String,
 ) {
     let ui_weak = ui.as_weak();
-    std::thread::spawn(move || {
+    let work = move || {
         let copied = copy_to_clipboard(&text);
         let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-            if copied {
-                show_toast(&ui, &success_message, "success");
-            } else {
-                show_toast(
-                    &ui,
-                    "Could not copy to the clipboard: no clipboard tool is available.",
-                    "error",
-                );
-            }
+            let (sentence, kind) = copy_answer(copied, success_message);
+            show_toast(&ui, &sentence, kind);
         });
-    });
+    };
+    #[cfg(feature = "ui-harness")]
+    let work = crate::harness_support::captures::worker(work);
+    if let Err(error) = start_thread("clipboard-copy", work) {
+        let sentence = refusal_sentence("Could not copy to the clipboard", &error);
+        show_toast(ui, &sentence, MessageKind::Error);
+    }
 }
 
-/// Labels of the four full-axis (±90°) rows [`build_curve_data_csv`] appends, in the order of
-/// `PROFILE_AZIMUTHS_DEG`. Axis 0 is included: the `graph_*_extra_axes` properties hold all
-/// four axes' full-range sweeps.
-const FULL_AXIS_LABELS: [&str; 4] = ["0 (length)", "45", "90 (width)", "135"];
-
-/// Number of samples per full-axis row: -90..=+90 in exact 1° steps -- matches
-/// `pleochroma::color::metrics::TILT_ANGLES_DEG`.
-const FULL_AXIS_SAMPLE_COUNT: usize = 181;
-
-/// Builds the performance-curve CSV: one row per 1° sample for each of the tilt axes.
-///
-/// Every row is a ray-traced sample over `-90..=+90°`, not an interpolation, which is what the
-/// dialog's honesty caption relies on.
-///
-/// The full-axis sweep runs in the background (see `gui::tilt::tilt_profile`), so it can be
-/// missing right after the dialog opens. Then the canonical azimuth-0 sweep (19 points, 5°
-/// steps over `0..=90°`) is exported instead, so the copy never yields an empty table.
-fn build_curve_data_csv(ui: &MainWindow) -> String {
-    let mut csv = String::from("Tilt Angle (°),Axis,Brilliance (%),Windowing (%),Extinction (%)\n");
-
-    let extra_brilliance = ui.global::<TiltModel>().get_graph_brilliance_extra_axes();
-    let extra_extinction = ui.global::<TiltModel>().get_graph_extinction_extra_axes();
-    let extra_windowing = ui.global::<TiltModel>().get_graph_windowing_extra_axes();
-    if extra_brilliance.row_count() >= FULL_AXIS_LABELS.len()
-        && extra_extinction.row_count() >= FULL_AXIS_LABELS.len()
-        && extra_windowing.row_count() >= FULL_AXIS_LABELS.len()
-    {
-        for (axis_idx, label) in FULL_AXIS_LABELS.iter().enumerate() {
-            let Some(axis_b) = extra_brilliance.row_data(axis_idx) else {
-                continue;
-            };
-            let Some(axis_w) = extra_windowing.row_data(axis_idx) else {
-                continue;
-            };
-            let Some(axis_e) = extra_extinction.row_data(axis_idx) else {
-                continue;
-            };
-            for i in 0..FULL_AXIS_SAMPLE_COUNT {
-                let angle = i32::try_from(i).expect("axis sample index fits i32") - 90;
-                let b = axis_b.row_data(i).unwrap_or(0.0);
-                let w = axis_w.row_data(i).unwrap_or(0.0);
-                let e = axis_e.row_data(i).unwrap_or(0.0);
-                let _ = writeln!(csv, "{angle},{label},{b:.1},{w:.1},{e:.1}");
-            }
-        }
-        return csv;
-    }
-
-    // Fallback: the full-axis sweep hasn't landed yet -- export the always-available
-    // canonical positive-half-only sweep instead of an empty table.
-    let gb = ui.global::<TiltModel>().get_graph_brilliance();
-    let ge = ui.global::<TiltModel>().get_graph_extinction();
-    let gw = ui.global::<TiltModel>().get_graph_windowing();
-    for i in 0..19 {
-        let angle = i * 5;
-        let b = gb.row_data(i).unwrap_or(0.0);
-        let w = gw.row_data(i).unwrap_or(0.0);
-        let e = ge.row_data(i).unwrap_or(0.0);
-        let _ = writeln!(csv, "{angle},0 (length),{b:.1},{w:.1},{e:.1}");
-    }
-    csv
-}
-
-/// The figures of the picture's face-up card as `metrics_copy_text` prints them.
+/// The figures of the picture's face-up card as `metrics_copy_text` prints them, all of one
+/// result.
 struct MetricsFigures {
+    /// The "Scored under ..." line of the result.
+    scored_line: String,
     /// Brilliance, percent.
     brilliance: f32,
-    /// Fire index.
-    fire: f32,
-    /// Scintillation, percent.
-    scintillation: f32,
+    /// Fire, percent; `None` when not measured.
+    fire: Option<f32>,
+    /// Scintillation, percent; `None` when not measured.
+    scintillation: Option<f32>,
     /// Windowing, percent.
     windowing: f32,
     /// Extinction, percent.
     extinction: f32,
     /// Contrast, 0 to 100; `None` when not measured.
     contrast: Option<f32>,
+    /// The "Light: ..." line of the result; empty when it has none.
+    light_line: String,
     /// The ready-made Zones (ASET-style) line; empty when not measured.
     zones_line: String,
+    /// The center of the face (reflection percent, static percent, light mix) once it is rated;
+    /// `None` before.
+    center: Option<(f32, f32, f32)>,
 }
 
-/// The text the picture's face-up card copies: one line per figure, the Contrast line only when it is
-/// measured and the Zones (ASET-style) line only when it is not empty.
+/// The Center figures the card copies: only what the person sees. The Center card belongs to the
+/// Advanced interface and shows once the center is rated (a negative reflection means not rated),
+/// so the Simple interface and an unrated center copy no Center lines.
+fn shown_center(advanced: bool, figures: (f32, f32, f32)) -> Option<(f32, f32, f32)> {
+    (advanced && figures.0 >= 0.0).then_some(figures)
+}
+
+/// The text the picture's face-up card copies: what the figures were scored under, then one line
+/// per measured figure, the light and the Zones (ASET-style) lines when they are not empty and the
+/// three Center lines once the center of the face is rated (the Center card copies the same text).
 fn metrics_copy_text(figures: &MetricsFigures) -> String {
     let mut text = format!(
-        "Optical Metrics:\n• Brilliance: {:.1}%\n• Fire Index: {:.2}\n• Scintillation: {:.1}%\n• Windowing: {:.1}%\n• Extinction: {:.1}%",
-        figures.brilliance,
-        figures.fire,
-        figures.scintillation,
-        figures.windowing,
-        figures.extinction
+        "Optical Metrics:\n• {}\n• Brilliance: {:.1}%",
+        figures.scored_line, figures.brilliance
+    );
+    if let Some(fire) = figures.fire {
+        let _ = write!(text, "\n• Fire: {fire:.1}%");
+    }
+    if let Some(scintillation) = figures.scintillation {
+        let _ = write!(text, "\n• Scintillation: {scintillation:.1}%");
+    }
+    let _ = write!(
+        text,
+        "\n• Windowing: {:.1}%\n• Extinction: {:.1}%",
+        figures.windowing, figures.extinction
     );
     if let Some(contrast) = figures.contrast {
         let _ = write!(text, "\n• Contrast: {contrast:.1}");
     }
+    if !figures.light_line.is_empty() {
+        let _ = write!(text, "\n• {}", figures.light_line);
+    }
     if !figures.zones_line.is_empty() {
         let _ = write!(text, "\n• {}", figures.zones_line);
+    }
+    if let Some((reflection, static_area, light_mix)) = figures.center {
+        let _ = write!(
+            text,
+            "\n• Center Reflection: {reflection:.0}%\n• Center Static: {static_area:.0}%\n• Center Light Mix: {light_mix:.0}"
+        );
     }
     text
 }
 
-/// Wires the clipboard-copy callbacks: metrics, curve data, generic text, the cutting table
-/// and a single cutting row.
+/// Why the card's figures cannot be copied, `None` when they can.
+fn copy_refusal(no_light: bool, failure: &str, measured: bool) -> Option<String> {
+    if no_light {
+        return Some("No light in this view to measure.".to_owned());
+    }
+    if !failure.is_empty() {
+        return Some(failure.to_owned());
+    }
+    (!measured).then(|| "No figures to copy.".to_owned())
+}
+
+/// Wires the clipboard-copy callbacks: metrics, curve data, generic text, the Details window,
+/// the cutting table and a single cutting row.
 ///
 /// Each copy runs on a worker thread and toasts its own outcome; see
 /// [`copy_to_clipboard_with_toast`].
@@ -240,33 +167,48 @@ pub(in crate::gui) fn setup_copy_callbacks(ui: &MainWindow) {
     ui.global::<ViewportModel>().on_copy_metrics(move || {
         if let Some(ui) = ui_weak_metrics.upgrade() {
             let viewport = ui.global::<ViewportModel>();
+            // Without light, or after a failed evaluation, there are no figures: the zeros
+            // behind the notice are not copied. Before the first result of a stone the card
+            // holds no measurement to copy.
+            if let Some(sentence) = copy_refusal(
+                viewport.get_figures_no_light(),
+                &viewport.get_figures_failure(),
+                viewport.get_figures_measured(),
+            ) {
+                show_toast(&ui, &sentence, MessageKind::Info);
+                return;
+            }
+            // The Center of another stone is not on the card, so it is not copied either.
+            let center_on_card = !viewport.get_center_stone().is_empty()
+                && viewport.get_center_stone() == viewport.get_figures_stone();
             let contrast = viewport.get_contrast();
             let text = metrics_copy_text(&MetricsFigures {
+                scored_line: viewport.get_figures_scored_line().to_string(),
                 brilliance: viewport.get_brilliance_pct(),
-                fire: viewport.get_fire_index(),
-                scintillation: viewport.get_scintillation_pct(),
+                fire: viewport
+                    .get_figures_fire_measured()
+                    .then(|| viewport.get_fire_index()),
+                scintillation: viewport
+                    .get_figures_scintillation_measured()
+                    .then(|| viewport.get_scintillation_pct()),
                 windowing: viewport.get_windowing_pct(),
                 extinction: viewport.get_extinction_pct(),
                 contrast: (contrast >= 0.0).then_some(contrast),
+                light_line: viewport.get_figures_light_line().to_string(),
                 zones_line: viewport.get_aset_copy_text().to_string(),
+                center: shown_center(
+                    center_on_card && ui.global::<GuideModel>().invoke_shows_advanced(),
+                    (
+                        viewport.get_center_reflection_pct(),
+                        viewport.get_center_static_pct(),
+                        viewport.get_center_light_mix(),
+                    ),
+                ),
             });
             copy_to_clipboard_with_toast(
                 &ui,
                 text,
                 "Optical metrics copied to clipboard!".to_owned(),
-            );
-        }
-    });
-
-    // Copies the curve data of all four tilt axes; see `build_curve_data_csv`.
-    let ui_weak_curve = ui.as_weak();
-    ui.global::<TiltModel>().on_copy_curve_data(move || {
-        if let Some(ui) = ui_weak_curve.upgrade() {
-            let csv = build_curve_data_csv(&ui);
-            copy_to_clipboard_with_toast(
-                &ui,
-                csv,
-                "181-Point performance curve data (4 axes, ±90°) copied to clipboard!".to_owned(),
             );
         }
     });
@@ -283,22 +225,16 @@ pub(in crate::gui) fn setup_copy_callbacks(ui: &MainWindow) {
             }
         });
 
-    let ui_weak_sched = ui.as_weak();
-    ui.global::<LibraryModel>().on_copy_cutting_table(move || {
-        if let Some(ui) = ui_weak_sched.upgrade() {
-            let angles_model = ui.global::<LibraryModel>().get_current_angles();
-            copy_cutting_table(&ui, &angles_model);
+    let ui_weak_details = ui.as_weak();
+    ui.global::<EditorModel>().on_copy_details(move || {
+        if let Some(ui) = ui_weak_details.upgrade() {
+            copy_to_clipboard_with_toast(
+                &ui,
+                shown_details(&ui),
+                "Details copied to the clipboard.".to_owned(),
+            );
         }
     });
-
-    let ui_weak_row = ui.as_weak();
-    ui.global::<LibraryModel>()
-        .on_copy_cutting_row(move |idx: i32| {
-            if let Some(ui) = ui_weak_row.upgrade() {
-                let angles_model = ui.global::<LibraryModel>().get_current_angles();
-                copy_cutting_row(&ui, &angles_model, idx);
-            }
-        });
 
     // The Cutting Instructions page copies the rows it shows (the open design as edited, or the
     // library's), so it hands them over.
@@ -318,62 +254,189 @@ pub(in crate::gui) fn setup_copy_callbacks(ui: &MainWindow) {
         });
 }
 
-/// Copies `rows` as the cutting table's TSV text (a header line, then one line per row).
-fn copy_cutting_table(ui: &MainWindow, rows: &ModelRc<AngleItem>) {
+/// `text` as one cell of a pasted table: each tab and each line end becomes one space.
+fn cell(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\t', '\r', '\n'], " ")
+}
+
+/// The cutting table's TSV text of `rows`: a header line, then one line per row.
+fn cutting_table_text(rows: &[AngleItem]) -> String {
     let mut text = String::from("#\tFacet\tAngle\tIndex\tNotes\n");
-    for i in 0..rows.row_count() {
-        if let Some(row) = rows.row_data(i) {
-            let _ = writeln!(
-                text,
-                "{}\t{}\t{}\t{}\t{}",
-                row.order_idx + 1,
-                // The label the table shows: the standard code.
-                row.code,
-                row.angle,
-                row.index_val,
-                row.notes
-            );
-            // A concave tier's tool line follows its facet line, as on the
-            // cutting sheet, so a pasted table does not silently lose it.
-            if !row.second_line.is_empty() {
-                let _ = writeln!(text, "\t{}", row.second_line);
-            }
+    for row in rows {
+        let _ = writeln!(
+            text,
+            "{}\t{}\t{}\t{}\t{}",
+            row.order_idx + 1,
+            // The label the table shows: the standard code.
+            cell(&row.code),
+            cell(&row.angle),
+            cell(&row.index_val),
+            cell(&row.notes)
+        );
+        // A concave tier's tool line follows its facet line, as on the
+        // cutting sheet, so a pasted table does not silently lose it.
+        if !row.second_line.is_empty() {
+            let _ = writeln!(text, "\t{}", cell(&row.second_line));
         }
     }
+    text
+}
+
+/// Copies `rows` as the cutting table's TSV text, see [`cutting_table_text`].
+fn copy_cutting_table(ui: &MainWindow, rows: &ModelRc<AngleItem>) {
+    let rows: Vec<AngleItem> = rows.iter().collect();
+    let text = cutting_table_text(&rows);
     copy_to_clipboard_with_toast(ui, text, "Cutting instructions copied as TSV!".to_owned());
 }
 
-/// Copies row `idx` of `rows` as one line (and its tool line under it).
-fn copy_cutting_row(ui: &MainWindow, rows: &ModelRc<AngleItem>, idx: i32) {
-    let row = usize::try_from(idx)
+/// The row at `position` of `rows` as one line (and its tool line under it), and the message
+/// that names it by the number on its card. `None` for a position outside the list.
+fn copied_step(rows: &ModelRc<AngleItem>, position: i32) -> Option<(String, String)> {
+    let row = usize::try_from(position)
         .ok()
-        .and_then(|row_idx| rows.row_data(row_idx));
-    if let Some(row) = row {
-        let mut text = format!(
-            "Facet: {}, Angle: {}, Index: {}, Notes: {}",
-            row.code, row.angle, row.index_val, row.notes
-        );
-        if !row.second_line.is_empty() {
-            let _ = write!(text, "\nTool: {}", row.second_line);
-        }
-        copy_to_clipboard_with_toast(ui, text, format!("Copied step #{}", idx + 1));
+        .and_then(|at| rows.row_data(at))?;
+    let mut text = format!(
+        "Facet: {}, Angle: {}, Index: {}, Notes: {}",
+        cell(&row.code),
+        cell(&row.angle),
+        cell(&row.index_val),
+        cell(&row.notes)
+    );
+    if !row.second_line.is_empty() {
+        let _ = write!(text, "\nTool: {}", cell(&row.second_line));
+    }
+    Some((text, format!("Copied step {}.", row.order_idx + 1)))
+}
+
+/// Copies the row at `position` of `rows`; nothing for a position outside the list.
+fn copy_cutting_row(ui: &MainWindow, rows: &ModelRc<AngleItem>, position: i32) {
+    if let Some((text, message)) = copied_step(rows, position) {
+        copy_to_clipboard_with_toast(ui, text, message);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, MetricsFigures, metrics_copy_text, pipe_text_to};
-    use std::{sync::mpsc, time::Duration};
+    use super::{
+        ClipboardError, MetricsFigures, cell, copied_step, copy_answer, copy_refusal,
+        copy_to_clipboard_with_toast, cutting_table_text, metrics_copy_text, shown_center,
+    };
+    use crate::{AngleItem, MainWindow, MessageModel, gui::messages::MessageKind};
+    use slint::{ComponentHandle, ModelRc, VecModel};
+
+    /// Fails when text or message come from anything but the row at the position, or the number
+    /// from anything but the row itself.
+    #[test]
+    fn a_copied_step_carries_the_number_on_its_card() {
+        let row = |order_idx, code: &str| AngleItem {
+            order_idx,
+            code: code.into(),
+            ..AngleItem::default()
+        };
+        let rows = ModelRc::new(VecModel::from(vec![
+            row(0, "P1"),
+            row(1, "P2"),
+            AngleItem {
+                angle: "41.00°".into(),
+                index_val: "3, 9".into(),
+                notes: "Meet P1".into(),
+                second_line: "V 90".into(),
+                ..row(3, "C1")
+            },
+        ]));
+        assert_eq!(
+            copied_step(&rows, 2),
+            Some((
+                "Facet: C1, Angle: 41.00°, Index: 3, 9, Notes: Meet P1\nTool: V 90".to_owned(),
+                "Copied step 4.".to_owned()
+            ))
+        );
+        let (text, message) = copied_step(&rows, 0).expect("the first row");
+        assert!(!text.contains("Tool:"), "{text}");
+        assert_eq!(message, "Copied step 1.");
+        assert_eq!(copied_step(&rows, 3), None);
+        assert_eq!(copied_step(&rows, -1), None);
+    }
+
+    /// A pasted table keeps four tabs per line whatever the texts hold.
+    #[test]
+    fn a_note_with_a_tab_stays_in_its_column() {
+        let row = AngleItem {
+            order_idx: 0,
+            code: "P\t1".into(),
+            angle: "41.00°".into(),
+            index_val: "3, 9".into(),
+            notes: "a\tb\r\nc\nd\re".into(),
+            second_line: "V\t90".into(),
+            ..AngleItem::default()
+        };
+        let header = "#\tFacet\tAngle\tIndex\tNotes\n";
+        assert_eq!(
+            cutting_table_text(std::slice::from_ref(&row)),
+            format!("{header}1\tP 1\t41.00°\t3, 9\ta b c d e\n\tV 90\n")
+        );
+        assert_eq!(cutting_table_text(&[]), header);
+        let plain = AngleItem {
+            second_line: "".into(),
+            ..row
+        };
+        assert_eq!(cutting_table_text(&[plain]).lines().count(), 2);
+    }
+
+    #[test]
+    fn a_cell_holds_no_tab_and_no_line_end() {
+        for (text, expected) in [
+            ("a\tb", "a b"),
+            ("a\r\nb", "a b"),
+            ("a\rb", "a b"),
+            ("a\nb", "a b"),
+            ("a\n\nb", "a  b"),
+            ("", ""),
+            ("a b", "a b"),
+        ] {
+            assert_eq!(cell(text), expected, "{text:?}");
+        }
+        let rows = ModelRc::new(VecModel::from(vec![AngleItem {
+            notes: "a\tb".into(),
+            ..AngleItem::default()
+        }]));
+        let (text, _) = copied_step(&rows, 0).expect("the row");
+        assert!(text.ends_with("Notes: a b"), "{text}");
+    }
+
+    /// Fails when a view without figures does not say why, in the order of the card.
+    #[test]
+    fn the_copy_says_why_there_is_nothing_to_copy() {
+        const NO_LIGHT: &str = "No light in this view to measure.";
+        const WAITS: &str = "The figures wait for a free worker thread.";
+        let cases = [
+            ((true, "x", true), Some(NO_LIGHT)),
+            ((true, "", false), Some(NO_LIGHT)),
+            ((false, WAITS, false), Some(WAITS)),
+            ((false, "", false), Some("No figures to copy.")),
+            ((false, "", true), None),
+        ];
+        for ((no_light, failure, measured), sentence) in cases {
+            assert_eq!(
+                copy_refusal(no_light, failure, measured).as_deref(),
+                sentence,
+                "{no_light} {failure:?} {measured}"
+            );
+        }
+    }
 
     fn figures() -> MetricsFigures {
         MetricsFigures {
+            scored_line: "Scored under Light Tent, no head shadow".to_owned(),
             brilliance: 62.1,
-            fire: 0.42,
-            scintillation: 61.2,
+            fire: Some(7.3),
+            scintillation: Some(61.2),
             windowing: 9.0,
             extinction: 28.9,
             contrast: Some(27.3),
+            light_line: "Light: Brilliance 62.1 % + Glare 4.0 % = Brightness 66.1 %".to_owned(),
             zones_line: "Zones (ASET-style): Red 44.0%".to_owned(),
+            center: None,
         }
     }
 
@@ -381,61 +444,118 @@ mod tests {
     fn the_copy_text_carries_every_figure_of_the_card() {
         assert_eq!(
             metrics_copy_text(&figures()),
-            "Optical Metrics:\n• Brilliance: 62.1%\n• Fire Index: 0.42\n• Scintillation: 61.2%\n• Windowing: 9.0%\n• Extinction: 28.9%\n• Contrast: 27.3\n• Zones (ASET-style): Red 44.0%"
+            "Optical Metrics:\n• Scored under Light Tent, no head shadow\n• Brilliance: 62.1%\n• Fire: 7.3%\n• Scintillation: 61.2%\n• Windowing: 9.0%\n• Extinction: 28.9%\n• Contrast: 27.3\n• Light: Brilliance 62.1 % + Glare 4.0 % = Brightness 66.1 %\n• Zones (ASET-style): Red 44.0%"
         );
+    }
+
+    /// Fails when the first bullet is not the scored line, the light line does not follow
+    /// Contrast, a Center line is not among the last three, or a measured zero is left out.
+    #[test]
+    fn the_copy_text_starts_with_scored_under_and_ends_with_center() {
+        let text = metrics_copy_text(&MetricsFigures {
+            fire: Some(0.0),
+            center: Some((31.4, 22.0, 57.6)),
+            ..figures()
+        });
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[1], "• Scored under Light Tent, no head shadow");
+        assert_eq!(lines[3], "• Fire: 0.0%");
+        assert_eq!(
+            lines[7..],
+            [
+                "• Contrast: 27.3",
+                "• Light: Brilliance 62.1 % + Glare 4.0 % = Brightness 66.1 %",
+                "• Zones (ASET-style): Red 44.0%",
+                "• Center Reflection: 31%",
+                "• Center Static: 22%",
+                "• Center Light Mix: 58",
+            ]
+        );
+    }
+
+    /// The Center card copies its three figures with the face-up ones.
+    #[test]
+    fn the_copy_text_carries_the_center_figures_once_they_are_rated() {
+        let text = metrics_copy_text(&MetricsFigures {
+            center: Some((31.4, 22.0, 57.6)),
+            ..figures()
+        });
+        assert!(
+            text.ends_with(
+                "• Center Reflection: 31%\n• Center Static: 22%\n• Center Light Mix: 58"
+            ),
+            "{text}"
+        );
+        assert!(!metrics_copy_text(&figures()).contains("Center"));
+    }
+
+    /// The copy carries what the person sees, so the Simple interface
+    /// and an unrated center copy no Center lines.
+    #[test]
+    fn the_center_lines_are_copied_only_in_the_advanced_interface_once_rated() {
+        let rated = (31.4, 22.0, 57.6);
+        assert_eq!(shown_center(true, rated), Some(rated));
+        assert_eq!(
+            shown_center(false, rated),
+            None,
+            "Simple shows no Center card"
+        );
+        assert_eq!(shown_center(true, (-1.0, 0.0, 0.0)), None, "not rated yet");
     }
 
     #[test]
     fn the_copy_text_leaves_out_what_is_not_measured() {
         let text = metrics_copy_text(&MetricsFigures {
+            fire: None,
+            scintillation: None,
             contrast: None,
+            light_line: String::new(),
             zones_line: String::new(),
             ..figures()
         });
-        assert!(text.ends_with("• Extinction: 28.9%"), "{text}");
+        assert_eq!(
+            text,
+            "Optical Metrics:\n• Scored under Light Tent, no head shadow\n• Brilliance: 62.1%\n• Windowing: 9.0%\n• Extinction: 28.9%"
+        );
     }
 
-    /// A program that reads stdin until EOF and then exits, as the clipboard tools do.
-    #[cfg(target_os = "windows")]
-    fn read_until_eof_command() -> Command {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "more"]);
-        command
+    #[test]
+    fn a_failed_copy_names_its_cause() {
+        let success = "Copied to clipboard!";
+        let answer = |copied| copy_answer(copied, success.to_owned());
+        assert_eq!(answer(Ok(())), (success.to_owned(), MessageKind::Success));
+        assert_eq!(
+            answer(Err(ClipboardError::Failed(
+                "wl-copy: exited with exit status: 1".into()
+            ))),
+            (
+                "Could not copy to the clipboard: wl-copy: exited with exit status: 1".to_owned(),
+                MessageKind::Error
+            )
+        );
+        let mut none =
+            "Could not copy to the clipboard: this system has no clipboard program.".to_owned();
+        if cfg!(not(any(windows, target_os = "macos"))) {
+            none.push_str(" Install xclip or wl-clipboard.");
+        }
+        assert_eq!(
+            answer(Err(ClipboardError::NoTool)),
+            (none, MessageKind::Error)
+        );
     }
 
-    /// See the Windows definition above.
-    #[cfg(not(target_os = "windows"))]
-    fn read_until_eof_command() -> Command {
-        Command::new("cat")
-    }
-
-    /// Runs `pipe_text_to` on a helper thread so a regression shows up as a failed
-    /// assertion after the timeout instead of hanging the test run.
-    fn pipe_with_timeout(text: String) -> std::io::Result<()> {
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(pipe_text_to(read_until_eof_command(), &text));
+    #[test]
+    fn a_refused_copy_thread_is_told_at_once() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the main window is built");
+            let fault = crate::harness_support::refuse_next_thread("clipboard-copy");
+            copy_to_clipboard_with_toast(&ui, "x".into(), "Copied to clipboard!".into());
+            assert!(fault.reached());
+            assert_eq!(
+                ui.get_toast_message(),
+                "Could not copy to the clipboard: the worker thread could not be created (refused by the UI harness)."
+            );
+            assert_eq!(ui.global::<MessageModel>().get_kind(), "error");
         });
-        receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("pipe_text_to did not return: the child's stdin was never closed")
-    }
-
-    #[test]
-    fn piping_to_a_read_until_eof_child_completes() {
-        pipe_with_timeout("clipboard text\n".to_owned()).expect("the child must exit cleanly");
-    }
-
-    /// More than a pipe buffer's worth of text, so the write itself only finishes
-    /// because the child drains its stdin while the parent is still writing.
-    #[test]
-    fn piping_more_than_a_pipe_buffer_completes() {
-        pipe_with_timeout("clipboard text\n".repeat(8_000)).expect("the child must exit cleanly");
-    }
-
-    #[test]
-    fn a_missing_program_is_an_error_not_a_hang() {
-        let result = pipe_text_to(Command::new("pleochroma-no-such-clipboard-tool"), "text");
-        assert!(result.is_err());
     }
 }

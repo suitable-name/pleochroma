@@ -36,12 +36,28 @@
 //! [`FromWorker::PictureFailed`]. The host keeps these on a Worker of their own, so a
 //! picture never takes a render partition away from tracing.
 //!
+//! [`ToWorker::OpticalTile`] runs one row tile of the analytical Optical Diagnostics pass on
+//! the cached scene and answers [`FromWorker::OpticalTile`] (the tile's image, which the
+//! host merges in row order) or [`FromWorker::OpticalFailed`]. [`ToWorker::PatternStack`]
+//! traces the stone's rock-layer pattern stack and answers [`FromWorker::PatternStack`],
+//! or [`FromWorker::OpticalFailed`] when the trace is cancelled or the stone does not
+//! measure. Both carry a `serial`: a [`ToWorker::Cancel`] with a `job_id` at or above it
+//! stops the job, and the host drops answers of older serials.
+//!
 //! # The solve Worker
 //!
 //! [`ToWorker::Solve`] answers [`FromWorker::SolveResult`]. An Optimize or Retarget
-//! search, and a tilt sweep, stream [`FromWorker::Progress`] messages (at most five a
-//! second) before their result. The current-view metrics job is short and streams
+//! search, a tilt sweep and every other counted job stream [`FromWorker::Progress`]
+//! messages before their result: a stage change always reaches the page, the others at
+//! most once per throttle interval. The current-view metrics job is short and streams
 //! nothing.
+//!
+//! The figures lane's Worker answers the color solves and the figures jobs: the body-color
+//! solve ([`SolveRequest::BodyColor`]) and the Color Pattern editor's color solve
+//! ([`SolveRequest::PatternColors`], answering [`SolveResponse::PatternColors`] with the
+//! solved pattern or [`SolveResponse::Cancelled`]) stream nothing, and the scoring jobs
+//! ([`SolveRequest::ScoreDesign`], [`SolveRequest::MeasureTableUp`],
+//! [`SolveRequest::MeasurePattern`]) stream nothing either.
 //!
 //! The analysis Worker also takes [`ToWorker::HdrMap`] and [`ToWorker::ClearHdr`], the
 //! same messages the render Workers get, and answers [`FromWorker::HdrLoaded`] or
@@ -60,7 +76,10 @@
 //! told apart from a revoked URL: the job then simply runs on, and is ended by the
 //! host's own deadline.
 
-use pleochroma::geometry::tool::ToolPrimitive;
+use pleochroma::{
+    color::metrics::{PatternStack, RegionFigures},
+    geometry::tool::ToolPrimitive,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -68,14 +87,48 @@ use crate::{
     solve::{SolveRequest, SolveResponse},
 };
 
+mod full_pass;
+mod optical_wire;
+pub use optical_wire::{ExtinctionReasonData, OpticalImageData, OpticalPixelData, RayDetailData};
+
 /// Version of the message encoding, checked on [`ToWorker::Init`].
 ///
-/// Postcard has no field defaults, so any change to a message's bytes is a wire change and
-/// must bump this. A Worker on another version answers `Init` with an error, which keeps a
-/// stale cached Worker script from decoding a newer message. The pinned-bytes tests
+/// Raised once per release round, by the first wire change of the round. The round's later
+/// wire changes (new [`SolveRequest`], [`SolveResponse`], [`ToWorker`] or [`FromWorker`]
+/// variants, new fields) ship under the same number, because the page and its Workers are
+/// always built together. Within a round postcard has no field defaults, so any change to
+/// a message's bytes keeps the variant order and the payload layout of the existing
+/// messages: new variants are appended, and `protocol/tests/variant_index.rs` pins every
+/// index. A Worker on another version answers `Init` with an error, which keeps a stale
+/// cached Worker script from decoding a newer message. The pinned-bytes tests
 /// `wire_format_is_pinned_to_worker` and `wire_format_is_pinned_from_worker` must be updated
 /// with each bump.
-pub const PROTOCOL_VERSION: u32 = 33;
+///
+/// Changelog of the latest bump: 35 appends `MetricsParams::head_shadow_deg`; appends to
+/// `MetricsResultData` the measurement state, the two flags of Fire and Scintillation, the four
+/// figure groups, the head angle and the table-up mark; appends the sixteen further curves to
+/// `TiltAxisData` and the tilt to window to `TiltResultData`; appends the four figure groups to
+/// `RowMetricsData`; and gives the pixel of the Optical Diagnostics the scintillation swing and
+/// the two energies in place of four unused counts, with `energy_computed` on its image.
+///
+/// The bump before it: 34 removes `OptimizeParams::lighting_preset_index` (a search
+/// always scores under the grading tray), adds `OptimizeResultData::material_note` (why the
+/// material was refused or how it was rated), adds `OptimizeParams::vary_anchored` (anchored
+/// tiers turn about their girdle hinges) and carries the typed `VerificationScores` in
+/// `VerifiedReportData::scores` (written as plain mirrors, since the typed observations use
+/// `serde(flatten)`, which postcard cannot encode). The same bump appends the optical
+/// diagnostics messages: `ToWorker::OpticalTile` and `ToWorker::PatternStack`, answered by
+/// `FromWorker::OpticalTile`, `FromWorker::OpticalFailed` and `FromWorker::PatternStack`.
+/// The round adds `SenseParams::specific_gravity` and `ExploreParams::specific_gravity`.
+/// The round also makes `PatternCell::exit` and `PatternCell::path` optional, so a cell
+/// without a main light path says so.
+/// The round also appends `MaterialSpec::physics_color` and the two answers of work that lost
+/// light to a failed crystal boundary solve, `FromWorker::ChunkResultIncomplete` and
+/// `FromWorker::FullPassResultIncomplete`. The round also drops
+/// `RetargetResultData::anchored_errors`: both Retarget modes turn pinned facets, so no
+/// answer lists refused tiers. The round also appends `RoughJob::MeasureRough` and its answer
+/// `RoughAnswer::RoughMeasured`.
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// What [`ToWorker::Picture`] makes of a sum (see `crate::display`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,8 +266,8 @@ pub enum ToWorker {
     /// [`Self::SetScene`] for a concave stone: the scene is `spec`'s planes minus `tools`.
     ///
     /// Sent instead of `SetScene` only when there are tools (build one with [`Self::scene`]).
-    /// Appended as the last variant, so the bytes of every other message are unchanged. A
-    /// render Worker builds it with
+    /// Appended after the earlier variants, so the bytes of every other message are
+    /// unchanged. A render Worker builds it with
     /// [`GeometrySceneSpec::build`](crate::scene::GeometrySceneSpec::build), which refuses
     /// an invalid tool or more than `MAX_TOOL_PRIMITIVES`; the GPU Worker additionally
     /// declines more than `GPU_MAX_TOOL_PRIMITIVES` for itself.
@@ -242,6 +295,38 @@ pub enum ToWorker {
         /// The design's render physics.
         effects: crate::scene::EffectsSpec,
     },
+    /// Runs one row tile of the optical diagnostics pass on the cached scene (render Workers).
+    ///
+    /// The Worker evaluates the tile with `evaluate_optical_image`, reading the pass's
+    /// projection size and the tile's origin from this message, and answers
+    /// [`FromWorker::OpticalTile`] or [`FromWorker::OpticalFailed`]. `serial` names the pass:
+    /// a [`Self::Cancel`] with a `job_id` at or above it stops it, and the host drops answers
+    /// of older passes.
+    OpticalTile {
+        /// The pass this tile belongs to; answers carry it back.
+        serial: u64,
+        /// The camera `[yaw, pitch, distance, roll, pan x, pan y]`.
+        camera: [f32; 6],
+        /// The whole beauty frame `[width, height]` the pass is projected for.
+        projection: [u32; 2],
+        /// The tile in projection pixels: `[x0, y0, width, height]`.
+        tile: [u32; 4],
+        /// Samples per pixel of the tile.
+        samples: u32,
+        /// Trace the Fire companions of returned rays.
+        want_fire: bool,
+        /// Trace the scintillation layer.
+        want_scintillation: bool,
+    },
+    /// Traces the stone's pattern stack (the rock layers) on the cached scene (render Workers).
+    ///
+    /// The Worker traces the stack under the grading tray and answers
+    /// [`FromWorker::PatternStack`], or [`FromWorker::OpticalFailed`] when the trace is
+    /// cancelled or the stone does not measure. `serial` names the request.
+    PatternStack {
+        /// The request; the answer carries it back.
+        serial: u64,
+    },
 }
 
 impl ToWorker {
@@ -264,12 +349,6 @@ impl ToWorker {
 
 /// Worker to page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the postcard wire format pins variant order and payload layout (protocol/tests.rs); \
-              `SolveResult` carries one finished answer by value and a message is built once per \
-              job, so boxing it would only move the allocation and change every consumer"
-)]
 pub enum FromWorker {
     /// The Worker's handler is installed; send `Init`.
     Loaded {
@@ -332,7 +411,8 @@ pub enum FromWorker {
         /// Why.
         message: String,
     },
-    /// Progress of a long job (an Optimize or Retarget search, or a tilt sweep).
+    /// Progress of a long job (an Optimize or Retarget search, a tilt sweep, or another
+    /// counted job).
     Progress {
         /// The job.
         job_id: u64,
@@ -345,8 +425,9 @@ pub enum FromWorker {
     SolveResult {
         /// The job.
         job_id: u64,
-        /// The answer.
-        response: SolveResponse,
+        /// The answer. Boxed to keep the other messages small; the wire bytes are those of
+        /// the answer itself.
+        response: Box<SolveResponse>,
         /// Time the job took in the Worker.
         elapsed_ms: f64,
     },
@@ -453,6 +534,79 @@ pub enum FromWorker {
     GpuLost {
         /// Reason for device loss.
         reason: String,
+    },
+    /// A finished [`ToWorker::OpticalTile`].
+    OpticalTile {
+        /// The pass this tile belongs to.
+        serial: u64,
+        /// The tile's image; its `origin` is the tile's place in the frame.
+        image: OpticalImageData,
+    },
+    /// A [`ToWorker::OpticalTile`] or [`ToWorker::PatternStack`] that failed.
+    OpticalFailed {
+        /// The request the failure belongs to.
+        serial: u64,
+        /// Why it failed, in plain words.
+        error: String,
+    },
+    /// A finished [`ToWorker::PatternStack`].
+    PatternStack {
+        /// The request.
+        serial: u64,
+        /// The layer bits of every cell, row-major: bit 0 Static When Rocked, bit 1
+        /// Viewer's Reflection.
+        flags: Vec<u8>,
+        /// The traced stack: its grid, region of each cell and pose of each cell.
+        stack: PatternStack,
+        /// The half side of the square grid, in model units.
+        half_extent: f32,
+        /// Whether the grid is shifted by half a cell in both directions.
+        half_cell_shift: bool,
+        /// The figures of the center third of the face, for the Center card.
+        center: RegionFigures,
+    },
+    /// A traced chunk in which crystal field solves failed: [`FromWorker::ChunkResult`] with
+    /// what was lost. The sums hold the valid contributions only.
+    ChunkResultIncomplete {
+        /// The scene it was traced for.
+        scene_id: u64,
+        /// The partition.
+        first_pixel: u32,
+        /// The partition count.
+        stride: u32,
+        /// First sample index.
+        sample_offset: u32,
+        /// Samples per pixel.
+        spp: u32,
+        /// One summed XYZ radiance per partition pixel, in pixel order.
+        sums: Vec<[f32; 3]>,
+        /// Tracing time measured in the Worker (`performance.now()`).
+        elapsed_ms: f64,
+        /// Pixels of the chunk that lost light.
+        pixels_failed: u32,
+        /// Failed field solves of the chunk.
+        solves_failed: u64,
+    },
+    /// A full-frame GPU pass in which crystal field solves failed:
+    /// [`FromWorker::FullPassResult`] with what was lost. The sums hold the valid
+    /// contributions only.
+    FullPassResultIncomplete {
+        /// The scene it was traced for.
+        scene_id: u64,
+        /// The pass id.
+        pass_id: u64,
+        /// First sample index.
+        sample_offset: u32,
+        /// Samples per pixel.
+        spp: u32,
+        /// One summed XYZ radiance per pixel of the entire frame.
+        sums: Vec<[f32; 3]>,
+        /// Tracing time measured in the Worker (`performance.now()`).
+        elapsed_ms: f64,
+        /// Pixels of the pass that lost light.
+        pixels_failed: u32,
+        /// Failed field solves of the pass, a lower bound where a GPU counter stopped.
+        solves_failed: u64,
     },
 }
 

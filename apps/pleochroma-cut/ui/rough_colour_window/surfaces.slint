@@ -1,0 +1,111 @@
+import { Theme } from "../theme.slint";
+import { RoughPill, RoughField } from "../components/rough_planner/fields.slint";
+import { StepTitle, Note } from "../components/rough_colour/parts.slint";
+
+export component ColourSurfacesStep inherits VerticalLayout {
+    in property <int> surface_index;
+    in property <bool> busy;
+    in property <string> busy_reason;
+    in-out property <string> roughness_text;
+    in-out property <int> paint_mode;
+    in property <string> windows_text;
+
+    callback surface_selected(int);
+    callback typed_committed();
+    callback clear_windows();
+
+    spacing: 6px;
+    StepTitle { text: "SURFACE OF THE ROUGH"; }
+    Note { text: "A polished face shows the inside as through a window. A frosted skin scatters light. Choose the skin, then paint the polished windows on the picture."; }
+    HorizontalLayout {
+        spacing: 6px;
+        RoughPill {
+            text: "Polished";
+            hint: "Every face is polished.";
+            choice: true;
+            active: root.surface_index == 0;
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => {
+                root.surface_selected(0);
+            }
+        }
+        RoughPill {
+            text: "Frosted, Fixed";
+            hint: "A frosted skin with the roughness below.";
+            choice: true;
+            active: root.surface_index == 1;
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => {
+                root.surface_selected(1);
+            }
+        }
+        RoughPill {
+            text: "Frosted, Find It";
+            hint: "A frosted skin whose roughness the fit searches (about five traces, slower).";
+            choice: true;
+            active: root.surface_index == 2;
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => {
+                root.surface_selected(2);
+            }
+        }
+    }
+    if root.surface_index == 1: RoughField {
+        label: "Roughness (GGX Alpha)";
+        hint: "0.05 is a lightly frosted skin, 0.6 a very rough one.";
+        editable: !root.busy;
+        reason: root.busy_reason;
+        value <=> root.roughness_text;
+        committed => { root.typed_committed(); }
+    }
+    if root.surface_index > 0: VerticalLayout {
+        spacing: 6px;
+        StepTitle { text: "POLISHED WINDOWS"; }
+        HorizontalLayout {
+            spacing: 6px;
+            RoughPill {
+                text: "Paint Off";
+                hint: "Clicks on the picture do nothing.";
+                choice: true;
+                active: root.paint_mode == 0;
+                clicked => {
+                    root.paint_mode = 0;
+                }
+            }
+            RoughPill {
+                text: "Paint Window";
+                hint: "Click on a polished window of the rough, as seen in this photo, or on the rough in the Rough Planner's 3D view while this step is open. Every face under the brush becomes polished.";
+                choice: true;
+                active: root.paint_mode == 1;
+                clicked => {
+                    root.paint_mode = 1;
+                }
+            }
+            RoughPill {
+                text: "Erase";
+                hint: "Click, on the photo or in the Rough Planner's 3D view, to make faces frosted again.";
+                choice: true;
+                active: root.paint_mode == 2;
+                clicked => {
+                    root.paint_mode = 2;
+                }
+            }
+            RoughPill {
+                text: "Clear Windows";
+                hint: "Make every face frosted.";
+                enabled: !root.busy;
+                reason: root.busy_reason;
+                clicked => {
+                    root.clear_windows();
+                }
+            }
+        }
+        Note {
+            text: root.windows_text;
+            text_color: Theme.text-secondary;
+        }
+    }
+}

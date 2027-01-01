@@ -1,13 +1,16 @@
-//! Bit-exact golden values for `trace_spectral_ray`, `sample_studio_environment` and
-//! `evaluate_gem_optical_metrics`, over a small diamond and sapphire case table.
+//! Bit-exact golden values for `trace_spectral_ray` and `sample_studio_environment`, over a
+//! small diamond and sapphire case table.
+//!
+//! Independent physical and operational criteria are in `docs/acceptance.md`.
 
 use glam::Vec3;
 use pleochroma::{
-    color::metrics::evaluate_gem_optical_metrics,
     geometry::cuts::StandardGemCuts,
     optics::{
         materials::GemMaterial,
-        raytracer::{LightingPreset, Ray, hash_u32, sample_studio_environment, trace_spectral_ray},
+        raytracer::{
+            LightingPreset, Ray, TraceRay, hash_u32, sample_studio_environment, trace_spectral_ray,
+        },
     },
 };
 use std::hint::black_box;
@@ -41,7 +44,7 @@ fn golden_cases() -> [GoldenCase; 4] {
             // This ray hits the crown at exactly normal incidence with Sapphire's default
             // `c_axis == Vec3::Y`: the degenerate limit where the wave normal is parallel to
             // the optic axis and both eigenmodes collapse to one isotropic response at `n_o`.
-            [0x3ae4_cb66, 0x3a8a_b110, 0x3bec_7e9f],
+            [0x3ae9_0b38, 0x3a8d_447a, 0x3bf0_e30e],
         ),
         (
             Ray {
@@ -58,7 +61,7 @@ fn golden_cases() -> [GoldenCase; 4] {
             // Same degenerate normal-incidence geometry along `c_axis` as the seed=1337 case.
             // The degenerate uniaxial entry goes through the general partial-Fresnel path, as
             // on the GPU. Sapphire uses its measured extraordinary-index curve n_e(lambda).
-            [0x3d99_78d5, 0x3ccd_1d7e, 0x3ed6_37be],
+            [0x3ad7_2efa, 0x3a8b_b0b4, 0x3be3_3887],
         ),
         (
             Ray {
@@ -72,10 +75,10 @@ fn golden_cases() -> [GoldenCase; 4] {
             // This oblique ray draws the EXTRAORDINARY eigenmode at the air-to-crystal entry and
             // reaches a real dispersive crystal-to-air exit with a live companion channel. It is
             // the case that exercises exit-event spectral splitting, unlike the other three.
-            [0x3d22_0ccb, 0x3d2b_78d3, 0x3d45_c587],
+            [0x3d22_0cca, 0x3d2b_78d2, 0x3d45_c586],
             // A channel past its critical angle keeps its Stokes vector and path_pdf rather than
             // being scaled by the solved reflectance (1 up to rounding; `apply_tir_bounce`).
-            [0x3a8a_b87c, 0x39a8_fbb2, 0x3bae_c642],
+            [0x3a8f_23b3, 0x39ae_134a, 0x3bb4_5e71],
         ),
         (
             Ray {
@@ -89,24 +92,29 @@ fn golden_cases() -> [GoldenCase; 4] {
             // The only case in this table using `LightingPreset::Daylight`, which
             // samples the tabulated CIE D65 measured spectrum rather than a smooth
             // 6500K Planckian.
-            [0x3ccc_d18c, 0x3cdc_7304, 0x3ce4_6a4d],
+            [0x3ccc_d18a, 0x3cdc_7302, 0x3ce4_6a4b],
             // Same degenerate normal-incidence geometry along `c_axis` as the seed=1337 case.
-            [0x3a62_10d4, 0x3999_944e, 0x3b97_e2e2],
+            [0x3ac7_52e3, 0x3a92_c7c2, 0x3bc9_36bc],
         ),
     ]
 }
 
+/// The pinned platform is stated here and enforced by `fixtures::assert_golden`, a
+/// mismatch prints hex (the radix of the tables), and the two goldens are two tests.
+///
 /// Pins the output bit for bit (`f32::to_bits()`) across diamond and sapphire rays, presets
-/// and light poses. Any drift means the estimator or these metrics changed.
+/// and light poses. Any drift means the estimator changed.
 ///
 /// The tables record the code's current output. They are drift detectors, not independently
 /// derived physics. Re-pin a table only after an intended change to the quantity it covers,
-/// and name that change in the commit. The bits hold on the pinned platform only: Windows,
-/// MSVC toolchain, `[profile.test.package.pleochroma] opt-level = 3`. An unoptimised build, a
+/// and name that change in the commit. The bits hold on the pinned platform only: x86_64 Linux
+/// with glibc, `[profile.test.package.pleochroma] opt-level = 3`. An unoptimised build, a
 /// different toolchain or another libm folds a `powf` or `exp` differently and moves them by a
-/// few ULP without any physics change. Every platform traces and asserts finiteness, but the bit
-/// comparison runs only on x86_64 Windows with MSVC (`fixtures::assert_golden`); the optimisation
-/// level cannot be detected with `cfg!`, so it stays a documented requirement.
+/// few ULP without any physics change. In a double-refracting stone those few ULP can send the
+/// one traced path into the other ray at a facet, which changes the value altogether. Every
+/// platform traces and asserts finiteness, but the bit
+/// comparison runs only there (`fixtures::assert_golden`); the optimisation level cannot be
+/// detected with `cfg!`, so it stays a documented requirement.
 #[test]
 fn studio_rig_trace_output_is_pinned_to_current_values() {
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -119,26 +127,15 @@ fn studio_rig_trace_output_is_pinned_to_current_values() {
     let mut got = Vec::with_capacity(cases.len());
     let mut want = Vec::with_capacity(cases.len());
     for (ray, seed, preset, lyaw, lpitch, expected_diamond, expected_ruby) in cases {
-        let xyz_d = trace_spectral_ray(
-            ray,
-            &planes,
-            &diamond,
-            12,
-            preset.studio(1.0, lyaw, lpitch),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
-        let xyz_r = trace_spectral_ray(
-            ray,
-            &planes,
-            &ruby,
-            12,
-            preset.studio(1.0, lyaw, lpitch),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
+        let trace_ray = TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: preset.studio(1.0, lyaw, lpitch),
+            rng_seed: seed,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+        };
+        let xyz_d = trace_spectral_ray(trace_ray, &planes, &diamond, None);
+        let xyz_r = trace_spectral_ray(trace_ray, &planes, &ruby, None);
         assert!(
             xyz_d.is_finite() && xyz_r.is_finite(),
             "non-finite trace for seed {seed}: diamond {xyz_d:?}, sapphire {xyz_r:?}"
@@ -205,55 +202,4 @@ fn studio_environment_samples_are_pinned_to_current_values() {
             );
         }
     }
-}
-
-/// `evaluate_gem_optical_metrics` golden values at a face-up pose; any change to the metrics
-/// moves them. Five of the six metric fields are pinned (`doubling_arcmin` is not). Pinned
-/// bit for bit on the platform named at `studio_rig_trace_output_is_pinned_to_current_values`.
-/// Scintillation was re-pinned because its time term is a rock now, no longer a yaw.
-#[test]
-fn optical_metrics_are_pinned_to_current_values() {
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let diamond = GemMaterial::diamond();
-    let m = evaluate_gem_optical_metrics(
-        &planes,
-        &diamond,
-        0.0,
-        0.45,
-        LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-    );
-    let got = [
-        m.brilliance_pct.to_bits(),
-        m.fire_index.to_bits(),
-        m.scintillation_pct.to_bits(),
-        m.windowing_pct.to_bits(),
-        m.extinction_pct.to_bits(),
-    ];
-    assert!(
-        [
-            m.brilliance_pct,
-            m.fire_index,
-            m.scintillation_pct,
-            m.windowing_pct,
-            m.extinction_pct
-        ]
-        .iter()
-        .all(|v| v.is_finite()),
-        "non-finite optical metrics: {m:?}"
-    );
-    let want = [
-        0x418f_4899,
-        0x40b5_ed0c,
-        // Previous value not recorded (re-pinned before the convention was applied).
-        0x4228_67b1,
-        0x4213_c2dd,
-        0x4234_98d6,
-    ];
-    assert_golden(
-        got == want,
-        &format!(
-            "evaluate_gem_optical_metrics drifted from the pinned baseline; re-pin only after an \
-             intended physics change\n got: {got:x?}\nwant: {want:x?}"
-        ),
-    );
 }

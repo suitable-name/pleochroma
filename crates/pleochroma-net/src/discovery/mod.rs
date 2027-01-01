@@ -256,7 +256,8 @@ mod tests {
         assert!(make_found("x._pleochroma._tcp.local.", 1, [Ipv4Addr::UNSPECIFIED]).is_none());
     }
 
-    /// An announcement may carry addresses nobody can dial from the LAN.
+    /// an announcement may carry addresses nobody can dial from the LAN (the same rule
+    /// as `netinfo::usable`).
     #[test]
     fn make_found_drops_loopback_link_local_multicast_and_broadcast_addresses() {
         let found = make_found(
@@ -282,7 +283,7 @@ mod tests {
         );
     }
 
-    /// The name is announced text from the network: control characters never reach a
+    /// the name is announced text from the network: control characters never reach a
     /// status line.
     #[test]
     fn make_found_cleans_the_announced_name() {

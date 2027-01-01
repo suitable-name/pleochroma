@@ -1,0 +1,415 @@
+import { Button, Slider } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { FacetingMachineModel } from "../models/faceting_machine_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// One section heading with a hairline under it, the same look as the Preferences dialog's
+// `SectionHeading` (`preferences_dialog.slint`).
+component MachineHeading inherits Rectangle {
+    in property <string> text;
+    height: 22px;
+    Text {
+        x: 0px;
+        y: 0px;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 700;
+        color: Theme.accent-cyan;
+        accessible-role: AccessibleRole.text;
+    }
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border-subtle;
+    }
+}
+
+// The name of one setting, with the tooltip that says what the setting does.
+component MachineLabel inherits Rectangle {
+    in property <string> text;
+    // One or two plain sentences: what the setting does. Shown as the tooltip.
+    in property <string> hint;
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    preferred-width: label_text.preferred-width;
+    min-height: 16px;
+    preferred-height: max(16px, label_text.preferred-height);
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    accessible-description: root.hint;
+
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+
+    label_text := Text {
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// One choice out of a row of equal choices: the selected one fills with the dialog's cyan.
+component SegmentPill inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    callback picked();
+
+    horizontal-stretch: 1;
+    height: 28px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.selected ? Theme.accent-cyan
+        : (segment_touch.has-hover && root.enabled ? Theme.bg-elevated : Theme.bg-input);
+    border-width: segment_focus.has-focus ? 2px : 1px;
+    border-color: segment_focus.has-focus ? Theme.accent-cyan
+        : (root.selected ? Theme.accent-cyan : Theme.border-medium);
+
+    accessible-role: AccessibleRole.radio-button;
+    accessible-label: root.text;
+    accessible-description: root.hint;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.picked();
+        }
+    };
+
+    segment_focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.picked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Text {
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: root.selected ? Theme.bg-darkest : Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    segment_touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.picked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// The standard button with a tooltip; the standard button has no tooltip of its own.
+component TipButton inherits Rectangle {
+    in property <string> text;
+    // One plain sentence: what the button does. Shown as the tooltip and read after the label.
+    in property <string> hint;
+    in property <bool> primary: false;
+    callback clicked();
+
+    min-width: tip_button.min-width;
+    min-height: tip_button.min-height;
+    preferred-width: tip_button.preferred-width;
+    preferred-height: tip_button.preferred-height;
+
+    tip_button := Button {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        primary: root.primary;
+        accessible-label: root.text;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// One labelled slider row: the name with its tooltip, the value at the right, the slider below.
+component MachineSlider inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> value_text;
+    in property <string> accessible;
+    in property <float> minimum;
+    in property <float> maximum;
+    in-out property <float> value;
+    callback moved();
+
+    spacing: 2px;
+    HorizontalLayout {
+        alignment: space-between;
+        MachineLabel { text: root.label; hint: root.hint; }
+        Text { text: root.value_text; font-size: 10px; font-weight: 700; color: Theme.accent-cyan; }
+    }
+    Slider {
+        minimum: root.minimum;
+        maximum: root.maximum;
+        accessible-label: root.accessible;
+        value <=> root.value;
+        changed(val) => { root.moved(); }
+    }
+}
+
+// The Faceting Machine section of the Preferences dialog: where the polishing scratches on a
+// facet point. The scratches follow the lap: at every contact point the lap moves along the
+// tangent of the circle through that point, and while polishing the stone travels between an
+// inner and an outer radius of the lap, so the scratches fan out over a range of angles. The
+// preference is the user's (it is never saved in a design); it changes how polished and
+// ground facets render once a tier has a surface finish. The desktop's Preferences dialog
+// shows this section always, after Direct Manipulation, with no condition around it.
+//
+// The little figure is the lap seen from above: the circle is the lap, the band between the
+// two sweep circles is where the stone travels, the line is the dop arm and the ticks are the
+// scratches at three radii of the band. `FacetingMachineModel` carries the numbers and the
+// figure's paths (`pleochroma_editor::surface_finish::machine`).
+export component FacetingMachineSection inherits VerticalLayout {
+    spacing: 6px;
+
+    // The Mast Position slider stays mounted once the mast is to the side, so a keyboard
+    // walk through zero keeps its focus. Only the Arm Points button leaves.
+    property <bool> side_pinned: false;
+    property <bool> centred: FacetingMachineModel.mast-distance-mm == 0 && !root.side_pinned;
+    // The value the Mast Position slider itself wrote last. A change of the mast distance to
+    // zero from anywhere else (a reset to the plain machine) puts the pill back on "Arm
+    // Points at the Lap Center" instead of leaving it on a side mast at zero. A watch of a
+    // user property, never of a builtin.
+    property <float> slider_wrote: 100000.0;
+    property <float> mast_mm: FacetingMachineModel.mast-distance-mm;
+    changed mast_mm => {
+        if root.mast_mm != root.slider_wrote {
+            root.slider_wrote = 100000.0;
+            if root.mast_mm == 0 {
+                root.side_pinned = false;
+            }
+        }
+    };
+
+    MachineHeading { text: "Faceting Machine"; }
+
+    Text {
+        text: "Where the polishing scratches point. The scratches run along the lap's turning direction at the spot where the stone touches it, and the stone travels across the lap, so they fan out. The last polishing pass decides them. This is your machine's setting; it is not saved in a design.";
+        font-size: 10px;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        // The top view of the lap.
+        Rectangle {
+            width: 150px;
+            height: 150px;
+            background: Theme.bg-input;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            accessible-role: AccessibleRole.image;
+            accessible-label: "Top view of the lap with the swept band, the dop arm and the scratch directions";
+            Path {
+                x: 5px;
+                y: 5px;
+                width: 140px;
+                height: 140px;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 200;
+                viewbox-height: 200;
+                commands: FacetingMachineModel.band-commands;
+                fill-rule: FillRule.evenodd;
+                fill: Theme.accent-cyan.transparentize(0.82);
+                stroke: Theme.accent-cyan.transparentize(0.4);
+                stroke-width: 1px;
+            }
+            Path {
+                x: 5px;
+                y: 5px;
+                width: 140px;
+                height: 140px;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 200;
+                viewbox-height: 200;
+                commands: FacetingMachineModel.lap-commands;
+                stroke: Theme.text-secondary;
+                stroke-width: 1.5px;
+            }
+            Path {
+                x: 5px;
+                y: 5px;
+                width: 140px;
+                height: 140px;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 200;
+                viewbox-height: 200;
+                commands: FacetingMachineModel.arm-commands;
+                stroke: Theme.accent-amber;
+                stroke-width: 2.5px;
+            }
+            Path {
+                x: 5px;
+                y: 5px;
+                width: 140px;
+                height: 140px;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 200;
+                viewbox-height: 200;
+                commands: FacetingMachineModel.scratch-commands;
+                stroke: Theme.text-primary;
+                stroke-width: 2px;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 4px;
+            Text { text: "Lap, seen from above"; font-size: 10px; font-weight: 700; color: Theme.text-primary; }
+            Text { text: "Gray: the lap. Blue band: where the stone travels. Amber: the dop arm. White ticks: the scratches."; font-size: 10px; color: Theme.text-secondary; wrap: word-wrap; }
+            Text { text: FacetingMachineModel.angles-text; font-size: 10px; color: Theme.accent-cyan; wrap: word-wrap; accessible-role: AccessibleRole.text; }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 4px;
+        SegmentPill {
+            text: "Arm Points at the Lap Center";
+            hint: "The dop arm lines up with the lap center, so the scratches run parallel to the girdle (plus the Arm Offset). The usual choice for a plain machine.";
+            selected: root.centred;
+            picked => {
+                root.side_pinned = false;
+                FacetingMachineModel.mast-distance-mm = 0.0;
+                FacetingMachineModel.value-changed();
+            }
+        }
+        SegmentPill {
+            text: "Mast to the Side";
+            hint: "The mast stands off to one side of the lap center, as on a mast machine on a side slide. The scratch angle then changes along the sweep, so they fan out.";
+            selected: !root.centred;
+            picked => {
+                if root.centred {
+                    root.side_pinned = true;
+                    FacetingMachineModel.mast-distance-mm = FacetingMachineModel.lap-radius-mm * 0.3;
+                    FacetingMachineModel.value-changed();
+                }
+            }
+        }
+    }
+
+    MachineSlider {
+        label: "Arm Offset";
+        hint: "The angle between the dop arm and the radial line through the contact point, in degrees. 0 puts the scratches parallel to the girdle. Measure it on your machine; the manual shows how.";
+        value_text: Math.round(FacetingMachineModel.arm-offset-deg * 10) / 10 + "°";
+        accessible: "Arm Offset in Degrees";
+        minimum: -45.0;
+        maximum: 45.0;
+        value <=> FacetingMachineModel.arm-offset-deg;
+        moved => { FacetingMachineModel.value-changed(); }
+    }
+    MachineSlider {
+        label: "Lap Radius";
+        hint: "The radius of your lap in millimeters.";
+        value_text: Math.round(FacetingMachineModel.lap-radius-mm) + " mm";
+        accessible: "Lap Radius in Millimeters";
+        minimum: 50.0;
+        maximum: 200.0;
+        value <=> FacetingMachineModel.lap-radius-mm;
+        moved => { FacetingMachineModel.value-changed(); }
+    }
+    if !root.centred: MachineSlider {
+        label: "Mast Position";
+        hint: "How far the line of the dop arm runs from the lap center, in millimeters. Negative puts the mast on the other side of the center.";
+        value_text: Math.round(FacetingMachineModel.mast-distance-mm) + " mm";
+        accessible: "Mast Position in Millimeters";
+        minimum: -150.0;
+        maximum: 150.0;
+        value <=> FacetingMachineModel.mast-distance-mm;
+        moved => {
+            root.slider_wrote = FacetingMachineModel.mast-distance-mm;
+            root.side_pinned = true;
+            FacetingMachineModel.value-changed();
+        }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        MachineLabel {
+            text: "Sweep Range";
+            hint: "How far across the lap the stone travels in the last polishing pass, as the inner and the outer radius where it touches the lap. A narrow sweep makes a tight fan of scratches, a wide one a wide fan.";
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            SegmentPill {
+                text: "Narrow";
+                hint: "A short stroke around the middle of the lap: 55 to 65 percent of the radius.";
+                selected: FacetingMachineModel.sweep-preset == 0;
+                picked => { FacetingMachineModel.sweep-preset-chosen(0); }
+            }
+            SegmentPill {
+                text: "Typical";
+                hint: "The usual stroke: 40 to 80 percent of the radius.";
+                selected: FacetingMachineModel.sweep-preset == 1;
+                picked => { FacetingMachineModel.sweep-preset-chosen(1); }
+            }
+            SegmentPill {
+                text: "Wide";
+                hint: "Nearly the whole lap: 20 to 95 percent of the radius.";
+                selected: FacetingMachineModel.sweep-preset == 2;
+                picked => { FacetingMachineModel.sweep-preset-chosen(2); }
+            }
+            SegmentPill {
+                text: "Custom";
+                hint: "Set the inner and the outer radius yourself.";
+                selected: FacetingMachineModel.sweep-preset == 3;
+                picked => { FacetingMachineModel.sweep-preset-chosen(3); }
+            }
+        }
+    }
+    if FacetingMachineModel.sweep-preset == 3: VerticalLayout {
+        spacing: 6px;
+        MachineSlider {
+            label: "Inner Radius";
+            hint: "The smallest radius of the lap the stone reaches, in millimeters.";
+            value_text: Math.round(FacetingMachineModel.sweep-inner-mm) + " mm";
+            accessible: "Sweep Inner Radius in Millimeters";
+            minimum: 0.0;
+            maximum: FacetingMachineModel.lap-radius-mm;
+            value <=> FacetingMachineModel.sweep-inner-mm;
+            moved => { FacetingMachineModel.value-changed(); }
+        }
+        MachineSlider {
+            label: "Outer Radius";
+            hint: "The largest radius of the lap the stone reaches, in millimeters.";
+            value_text: Math.round(FacetingMachineModel.sweep-outer-mm) + " mm";
+            accessible: "Sweep Outer Radius in Millimeters";
+            minimum: 0.0;
+            maximum: FacetingMachineModel.lap-radius-mm;
+            value <=> FacetingMachineModel.sweep-outer-mm;
+            moved => { FacetingMachineModel.value-changed(); }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        TipButton {
+            text: "Reset to the Plain Machine";
+            hint: "Put the arm back at the lap center with no offset, a 100 mm lap and the typical sweep.";
+            clicked => { FacetingMachineModel.reset-requested(); }
+        }
+    }
+}

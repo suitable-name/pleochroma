@@ -20,7 +20,7 @@ pub(super) struct Probe {
     pub possible: bool,
 }
 
-pub(super) fn scratch_per_probe(network: &Network) -> usize {
+pub(super) const fn scratch_per_probe(network: &Network) -> usize {
     network.surfaces * 4 + network.rows + 2 + network.junctions.len() * 7
 }
 
@@ -30,10 +30,8 @@ pub(super) struct Junction {
     pub support: Vec<usize>,
     pub basis: [usize; 3],
     pub targets: Vec<f64>,
+    #[cfg(any(feature = "cuda", test))]
     pub bound: f64,
-    /// Determinant of the basis normals in the original stone. It bounds how far the
-    /// basis point can sit from any point that is within `bound` of the basis planes.
-    pub basis_det: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +43,6 @@ pub(super) struct Network {
     pub height: f64,
     pub surfaces: usize,
     pub rows: usize,
-    pub width: f64,
     pub half_length: f64,
     pub reaches: Vec<Option<f64>>,
 }
@@ -53,7 +50,7 @@ pub(super) struct Network {
 /// Exact production plane conversion for pinned masts.
 ///
 /// No authoring solve is needed:
-/// every SolvedTier value is the supplied ScaleReference, as in meet_solver/solve/context.rs.
+/// every `SolvedTier` value is the supplied `ScaleReference`, as in `meet_solver/solve/context.rs`.
 /// Named meets and dimensional targets retain their exact authored CPU solve;
 /// the resulting plane batches use the same GPU residual network.
 pub(super) fn surfaces(design: &Design) -> Option<Vec<Plane>> {
@@ -81,6 +78,11 @@ pub(super) fn surfaces(design: &Design) -> Option<Vec<Plane>> {
     surfaces_from_solved(design, &solved)
 }
 
+#[cfg(any(feature = "cuda", test))]
+pub(super) fn production_surfaces(design: &Design) -> Option<Vec<Plane>> {
+    surfaces_from_solved(design, &checked_solve(design)?)
+}
+
 fn surfaces_from_solved(design: &Design, solved: &[SolvedTier]) -> Option<Vec<Plane>> {
     let planes = design.planes_from_solved(solved);
     let mut all = design.preform.planes_offset(design.preform_y_offset);
@@ -103,7 +105,7 @@ fn surfaces_from_solved(design: &Design, solved: &[SolvedTier]) -> Option<Vec<Pl
 /// when their own tier has a cheater offset.
 pub(super) fn direct_surfaces(design: &Design) -> Option<Vec<Plane>> {
     let gear = design.meta.gear_teeth.unsigned_abs().max(1) as f32;
-    let reference = design.meta.gear_reference_angle as f32;
+    let reference = design.meta.gear_index_offset as f32;
     let mut retained: Vec<(GpuFacetPlane, Plane)> = Vec::new();
     let mut result = design.preform.planes_offset(design.preform_y_offset);
     for (tier_index, tier) in design.tiers.iter().enumerate() {
@@ -129,7 +131,7 @@ pub(super) fn direct_surfaces(design: &Design) -> Option<Vec<Plane>> {
             } else {
                 Vec3::new(0.0, y, sin_theta)
             };
-            let raw = GpuFacetPlane::new(normal, d);
+            let raw = GpuFacetPlane::try_new(normal, d).ok()?;
             let raw_normal = raw.to_halfspace_f64().0;
             let representative = retained.iter().position(|(other, _)| {
                 let scale = other.d.abs().max(raw.d.abs()).max(1.0);
@@ -252,20 +254,20 @@ fn canonical_junctions(
                 }
             })
             .collect();
+        #[cfg(any(feature = "cuda", test))]
         let bound = (scale * 2e-6).max(
             support
                 .iter()
                 .map(|&s| (planes[s].0.dot(p) - planes[s].1).abs())
                 .fold(0.0, f64::max),
         );
-        let [a, b, c] = basis.map(|i| planes[i].0);
         junctions.push(Junction {
             point: p,
             support,
             basis,
             targets,
+            #[cfg(any(feature = "cuda", test))]
             bound,
-            basis_det: a.dot(b.cross(c)),
         });
     }
     // Canonical drop_covered: duplicate supports retain their first cluster.
@@ -330,7 +332,7 @@ impl Network {
 
     /// The cheap rejection kernel may use this network only when every value
     /// governing its proof agrees bit-for-bit with production CPU capture.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", test))]
     pub(super) fn same_proof_metadata(&self, other: &Self) -> bool {
         self.surfaces == other.surfaces
             && self.scale.to_bits() == other.scale.to_bits()
@@ -366,7 +368,7 @@ impl Network {
         Self::capture_prepared(design, solid, &solved)
     }
 
-    /// `solved` must belong to this immutable design, retained while MoveSpace
+    /// `solved` must belong to this immutable design, retained while `MoveSpace`
     /// measures its hinges/features. Never reuse this across an authored edit.
     pub fn capture_prepared(
         design: &Design,
@@ -384,6 +386,14 @@ impl Network {
             return Ok(None);
         };
         let production = design.planes_from_solved(solved);
+        #[cfg(feature = "cuda")]
+        if solid.is_some()
+            && [planes.len(), production.len()]
+                .into_iter()
+                .any(|count| count > crate::gpu_solid::REAL_PLANE_LIMIT)
+        {
+            return Ok(None);
+        }
         let status = if let Some(solid) = solid {
             solid.build_and_measure(&production, &[])?.status
         } else {
@@ -435,7 +445,6 @@ impl Network {
             height,
             surfaces: planes.len(),
             rows,
-            width: (high.x - low.x).min(high.z - low.z),
             half_length: 0.5 * (high.x - low.x).max(high.z - low.z),
             reaches,
         }))
@@ -492,17 +501,6 @@ impl Network {
             (height - self.height) / self.scale,
         ]);
         rows.iter().all(|r| r.is_finite()).then_some(rows)
-    }
-
-    pub fn turn_travel(&self, original: &Design, candidate: &Design) -> f64 {
-        self.reaches
-            .iter()
-            .zip(pleochroma_cut_core::meet_preservation::tangent_changes(
-                original, candidate,
-            ))
-            .filter(|(_, change)| *change > 0.0)
-            .map(|(reach, change)| reach.unwrap_or(self.half_length) * change)
-            .fold(0.0, f64::max)
     }
 }
 

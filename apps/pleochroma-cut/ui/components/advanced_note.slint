@@ -7,6 +7,10 @@ import { Theme } from "../theme.slint";
 // about. The caller decides when to show it (`if !GuideModel.shows_advanced() && <in use>`).
 //
 // The sentence is the same everywhere in the program on purpose, so it is easy to recognise.
+export global AdvancedNoteText {
+    out property <string> sentence: "Some advanced settings are in use. Switch to Advanced to see them.";
+}
+
 export component AdvancedNote inherits HorizontalLayout {
     spacing: 4px;
     VerticalLayout {
@@ -22,7 +26,7 @@ export component AdvancedNote inherits HorizontalLayout {
     }
     Text {
         horizontal-stretch: 1;
-        text: "Some advanced settings are in use. Switch to Advanced to see them.";
+        text: AdvancedNoteText.sentence;
         font-size: 9px;
         color: Theme.text-muted;
         wrap: word-wrap;

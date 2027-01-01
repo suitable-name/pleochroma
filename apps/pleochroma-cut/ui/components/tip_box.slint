@@ -1,4 +1,5 @@
 import { Theme } from "../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A standard widget (LineEdit, ComboBox, SpinBox, Slider) with a tooltip.
 //
@@ -8,7 +9,7 @@ import { Theme } from "../theme.slint";
 //
 //     TipBox {
 //         hint: "The stone's width across the girdle, in millimetres.";
-//         LineEdit { accessible-label: "Girdle width in millimetres"; text <=> ...; }
+//         LineEdit { accessible-label: "Girdle Width (mm)"; text <=> ...; }
 //     }
 //
 // Give the widget an `accessible-label` yourself: a screen reader does not read the caption
@@ -19,17 +20,23 @@ import { Theme } from "../theme.slint";
 export component TipBox inherits Rectangle {
     // One plain sentence: what the field is for. Empty: no tooltip.
     in property <string> hint;
+    // Why the widget is greyed out. Shown instead of the hint whenever it is not empty: the
+    // wrapper does not know whether the widget is on.
+    in property <string> reason;
+    out property <string> said: root.reason != "" ? root.reason : root.hint;
 
     min-width: slot.min-width;
     min-height: slot.min-height;
     preferred-width: slot.preferred-width;
     preferred-height: slot.preferred-height;
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-
     slot := VerticalLayout {
         @children
     }
+
+    // Declared after the widget, so it lies above it: a widget takes the pointer's moves, and a
+    // tooltip below it never hears of them.
+    if root.said != "": Tooltip { TooltipText { text: @markdown("\{root.said}"); } }
 }
 
 // A caption above a form field. The caption carries the field's longer tooltip, so the technical
@@ -38,10 +45,12 @@ export component FieldCaption inherits Rectangle {
     in property <string> text;
     in property <string> hint;
     in property <length> font_size: 11px;
+    in property <int> weight: 400;
+    in property <color> ink: Theme.text-muted;
 
     height: caption.preferred-height;
     preferred-width: caption.preferred-width;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     // Pinned left: a lone child of a plain Rectangle is centred by default, which put the
     // caption over the middle of a wider field.
     caption := Text {
@@ -50,7 +59,8 @@ export component FieldCaption inherits Rectangle {
         horizontal-alignment: left;
         text: root.text;
         font-size: root.font_size;
-        color: Theme.text-muted;
+        font-weight: root.weight;
+        color: root.ink;
         accessible-role: AccessibleRole.text;
     }
 }

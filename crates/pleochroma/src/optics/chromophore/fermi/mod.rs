@@ -43,23 +43,20 @@ pub fn recipe_state(catalogue: &ChromophoreCatalogue, recipe: &ColorRecipe) -> O
     let input = recipe.fermi.as_ref()?;
     let host = catalogue.host(&recipe.host)?;
     let mut warnings = Vec::new();
-    let amounts = super::resolve::clamped_amounts(catalogue, host, recipe, &mut warnings);
-    solve(host, &amounts, input, &recipe.treatments)
+    let amounts = super::resolve::clamped_amounts(host, recipe, &mut warnings).ok()?;
+    let active = super::resolve::active_growth_treatments(host, &amounts, &recipe.treatments);
+    solve(host, &amounts, input, &active)
 }
 
 /// The valence split a recipe resolves with: the Fermi model's for a recipe with growth
 /// chemistry on a host that has one, else the host's fixed split under the recipe's treatments.
 #[must_use]
 pub fn recipe_split(host: &HostData, recipe: &ColorRecipe) -> Split {
-    if let (Some(input), Some(_)) = (&recipe.fermi, &host.fermi) {
-        let mut amounts = std::collections::BTreeMap::new();
-        for e in &recipe.entries {
-            *amounts.entry(e.id.clone()).or_insert(0.0) += e.amount;
-        }
-        split_for(host, &amounts, input, &recipe.treatments)
-    } else {
-        host.treated_split(&recipe.treatments, &|x| recipe.amount(x) > 0.0)
-    }
+    let mut warnings = Vec::new();
+    let Ok(amounts) = super::resolve::clamped_amounts(host, recipe, &mut warnings) else {
+        return Split::new();
+    };
+    super::resolve::apply_treatments(host, recipe, &amounts, &mut warnings).split
 }
 
 /// Growth or anneal atmosphere; it sets the oxygen partial pressure.
@@ -290,7 +287,10 @@ impl FermiData {
                     "{host}/fermi/{what}: needs one level between neighbouring charge states"
                 ));
             }
-            if charges.windows(2).any(|w| w[1] - w[0] != 1) {
+            if charges
+                .windows(2)
+                .any(|w| w[0].checked_add(1) != Some(w[1]))
+            {
                 return Err(format!(
                     "{host}/fermi/{what}: charges must rise in steps of one"
                 ));

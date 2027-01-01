@@ -31,7 +31,7 @@ fn rig() -> RigProfile {
 fn a_point_inside_the_stone_stays_where_it_is() {
     let mesh = cube_mesh(10.0);
     let rig = rig();
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let point = DVec3::new(1.0, 2.0, 3.0);
     let stretch = usable(DVec3::new(-5.0, 0.0, 0.0), DVec3::new(5.0, 0.0, 0.0));
     let (kept, state) = keep_inside(&scene, point, &[stretch]);
@@ -46,7 +46,7 @@ fn a_point_inside_the_stone_stays_where_it_is() {
 fn a_point_outside_is_moved_to_the_surface_along_the_line_from_a_stretch_middle() {
     let mesh = cube_mesh(10.0);
     let rig = rig();
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let point = DVec3::new(30.0, 0.0, 0.0);
     let far = usable(DVec3::new(20.0, 0.0, 0.0), DVec3::new(30.0, 0.0, 0.0));
     let near = usable(DVec3::new(-5.0, 0.0, 0.0), DVec3::new(5.0, 0.0, 0.0));
@@ -70,7 +70,7 @@ fn a_point_outside_is_moved_to_the_surface_along_the_line_from_a_stretch_middle(
 fn a_point_outside_with_no_stretch_inside_is_reported_as_outside() {
     let mesh = cube_mesh(10.0);
     let rig = rig();
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let point = DVec3::new(40.0, 0.0, 0.0);
     let far = usable(DVec3::new(20.0, 0.0, 0.0), DVec3::new(30.0, 0.0, 0.0));
     let (kept, state) = keep_inside(&scene, point, &[far]);

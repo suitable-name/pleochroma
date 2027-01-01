@@ -47,7 +47,7 @@ component CacheRow inherits Rectangle {
                 running: root.busy;
                 triggered => { root.pulse_on = !root.pulse_on; }
             }
-            Rectangle {
+            fill := Rectangle {
                 x: 0px;
                 width: root.busy ? parent.width : parent.width * clamp(root.fraction, 0.0, 1.0);
                 height: 100%;
@@ -122,7 +122,7 @@ export component ShaderCacheCard inherits Rectangle {
             name: "Path-Traced";
             state: ShaderCacheModel.path_text;
             fraction: ShaderCacheModel.path_fraction;
-            busy: false;
+            busy: ShaderCacheModel.path_busy;
         }
     }
 }

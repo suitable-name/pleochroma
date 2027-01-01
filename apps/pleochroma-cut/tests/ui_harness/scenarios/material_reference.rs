@@ -1,9 +1,9 @@
 //! Scenarios: the material facts of the Stone tab and the Material Reference window.
 //!
-//! `material_reference_stone_card` opens a template design on the Stone tab and checks the identity
-//! card facts: the Mohs, Toughness and specific gravity chips, the cleavage line, no fold card of
-//! its own, and `Material Details...` opening the Material Reference window with a material
-//! selected. It also checks the two states without material data: a custom material without gem
+//! `material_reference_stone_card` puts Topaz on a template design and checks its specific
+//! gravity, Mohs hardness, toughness and cleavage on the Stone tab. It also checks that there is
+//! no fold card of its own, that `Material Details...` opens the Material Reference window with a
+//! material selected, and the two states without material data: a custom material without gem
 //! data (one line that leads to the Material Editor) and no material (nothing is shown).
 //!
 //! `material_reference_window` drives the window: the table and its footer, the sort headers (a
@@ -14,38 +14,42 @@
 
 use super::{
     Scenario,
-    editor::{Card, create_template, show_edit_tab},
+    editor::{Card, show_edit_tab, template_design},
     existing_install,
-    main_window::{click, select_render_view, select_top_tab_model},
+    main_window::{select_render_view, select_top_tab_model, wait_for_editor_picture},
 };
 use crate::support::{
-    Ctx, WindowView,
+    Ctx, SecondaryWindow, WindowView,
     app::{pump, wait_until},
-    coverage,
-    query::is_clickable_role,
+    driving,
+    effects::Credit,
 };
 use pleochroma_cut::{
-    EditorModel, MainWindow, MaterialReferenceModel, MaterialReferenceWindow, ParametersModel,
+    EditorModel, MainWindow, MaterialReferenceModel, MaterialReferenceWindow, ViewportModel,
+    harness_effects::judges::reference::{curves_problem, preview_problem, used_variant_problem},
+    harness_routes::control::Control,
     harness_support,
 };
 use slint::{
-    ComponentHandle, LogicalSize, Model,
-    platform::{Key, WindowEvent},
+    ComponentHandle, LogicalSize, Model, SharedString,
+    platform::Key,
 };
 use std::time::Duration;
+use uiprobe::AccessibleRole;
+
+mod details;
+mod editor_buttons;
+mod preview_end;
+mod stone_card;
+mod table_checks;
+use table_checks::{check_filters, check_scale, check_search, check_sort};
 
 /// The view name used in findings.
 const VIEW_NAME: &str = "MaterialReferenceWindow";
-/// The label of the removed Gem Data fold card: it must no longer be on the Stone tab.
-const CARD_LABEL: &str = "Gem Data";
-/// The identity card button that opens the window.
-const DETAILS_BUTTON: &str = "Material Details...";
-/// The line of a custom material without gem data (its first part; the link follows).
-const EMPTY_LINE: &str = "No gem data yet";
-/// The accessible label of the link that opens the Material Editor from that line.
-const EDIT_LINK: &str = "Edit Material...";
-/// The search field's placeholder.
-const SEARCH_PLACEHOLDER: &str = "Search by name, system or cleavage";
+/// The material whose details page is checked: it has several color variants.
+const DETAILED_MATERIAL: &str = "Sapphire";
+/// How long a page or a variant may take to arrive.
+const SETTLE: Duration = Duration::from_secs(10);
 /// The filter chips with their `MaterialReferenceModel.filter` index.
 const FILTERS: [(&str, i32); 5] = [
     ("Natural", 1),
@@ -58,6 +62,9 @@ const FILTERS: [(&str, i32); 5] = [
 const DEFAULT_SIZE: (f32, f32) = (1180.0, 780.0);
 /// The window's minimum size.
 const MIN_SIZE: (f32, f32) = (640.0, 480.0);
+/// A window height at which the whole details page lies on screen, so each of its controls can
+/// be pressed.
+const TALL_HEIGHT: f32 = 2400.0;
 /// A built-in material every build knows.
 const KNOWN_MATERIAL: &str = "Diamond";
 
@@ -67,57 +74,89 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "material_reference_stone_card",
             seed: existing_install,
-            run: stone_card,
+            run: stone_card::run,
         },
         Scenario {
             name: "material_reference_window",
             seed: existing_install,
             run: reference_window,
         },
+        Scenario {
+            name: "material_reference_opens_the_material_editor",
+            seed: existing_install,
+            run: editor_buttons::run,
+        },
+        Scenario {
+            name: "a_material_edit_ends_the_preview",
+            seed: existing_install,
+            run: preview_end::run,
+        },
+        Scenario {
+            name: "the_rows_follow_a_real_switch_of_the_library",
+            seed: existing_install,
+            run: details::the_rows_follow_a_real_switch_of_the_library,
+        },
+        Scenario {
+            name: "a_duplicated_preset_takes_nothing_from_the_designs_material",
+            seed: existing_install,
+            run: details::a_duplicated_preset_takes_nothing_from_the_designs_material,
+        },
+        Scenario {
+            name: "a_duplicated_gem_is_saved_with_its_weight",
+            seed: existing_install,
+            run: details::a_duplicated_gem_is_saved_with_its_weight,
+        },
+        Scenario {
+            name: "the_open_list_follows_the_library",
+            seed: existing_install,
+            run: details::the_open_list_follows_the_library,
+        },
+        Scenario {
+            name: "the_page_is_built_while_the_library_is_held",
+            seed: existing_install,
+            run: details::the_page_is_built_while_the_library_is_held,
+        },
+        Scenario {
+            name: "all_materials_returns_to_the_same_place",
+            seed: existing_install,
+            run: details::all_materials_returns_to_the_same_place,
+        },
+        Scenario {
+            name: "the_chosen_material_is_in_view_when_the_window_opens",
+            seed: existing_install,
+            run: details::the_chosen_material_is_in_view_when_the_window_opens,
+        },
+        Scenario {
+            name: "escape_closes_the_material_reference_from_the_details",
+            seed: existing_install,
+            run: details::escape_closes_the_material_reference_from_the_details,
+        },
+        Scenario {
+            name: "a_color_saved_meanwhile_does_not_shift_the_choice",
+            seed: existing_install,
+            run: details::a_color_saved_meanwhile_does_not_shift_the_choice,
+        },
     ]
 }
 
-/// Whether some accessible label of `view` contains `part`.
-fn any_label_contains(view: &WindowView, part: &str) -> bool {
-    view.labels().iter().any(|label| label.contains(part))
-}
-
-/// Activates the first clickable element of `view` labelled `wanted`, or else the first whose label
-/// starts with it (a chip may append its count), and records the activation for the coverage gate.
-/// Returns whether one was found.
-fn press(view: &WindowView, wanted: &str) -> bool {
-    let exact = view
-        .by_label(wanted)
-        .into_iter()
-        .find(|e| e.accessible_role().is_some_and(is_clickable_role));
-    let found = exact.or_else(|| {
-        view.elements().into_iter().find(|e| {
-            e.accessible_role().is_some_and(is_clickable_role)
-                && e.accessible_label()
-                    .is_some_and(|label| label.starts_with(wanted))
-        })
-    });
-    found.is_some_and(|element| {
-        coverage::record_activation(&element);
-        element.invoke_accessible_default_action();
-        true
-    })
+/// Presses and releases `key` on `window`.
+fn press_key(window: &slint::Window, key: Key) {
+    driving::stroke_for(window, key, 200);
 }
 
 /// Sends Escape to `window`.
 fn press_escape(window: &slint::Window) {
-    window.dispatch_event(WindowEvent::KeyPressed {
-        text: Key::Escape.into(),
-    });
-    window.dispatch_event(WindowEvent::KeyReleased {
-        text: Key::Escape.into(),
-    });
-    pump(200);
+    press_key(window, Key::Escape);
 }
 
 /// The window, when it is open.
 fn open_window() -> Option<MaterialReferenceWindow> {
     harness_support::material_reference_window()
+}
+
+/// `control`, looked for in the Material Reference window.
+const fn in_reference(control: Control<'_>) -> Control<'_> {
+    control.in_window(SecondaryWindow::MaterialReference)
 }
 
 /// The window's view.
@@ -167,12 +206,11 @@ fn sweep_window(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow, label: &str
 /// Closes the window with Escape (the key the window answers); hides it when the key did not close
 /// it, and says so in a finding. Returns whether Escape closed it.
 fn close_with_escape(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow, check: &str) -> bool {
+    // Escape reaches `MaterialReferenceModel.close`, whose handler hides the window.
+    let credit = Credit::callback("MaterialReferenceModel.close");
     press_escape(window.window());
     let closed = open_window().is_none();
-    if closed {
-        // Escape reached `MaterialReferenceModel.close`, whose handler hides the window.
-        coverage::record_callback("MaterialReferenceModel.close");
-    }
+    credit.judge(closed);
     ctx.expect(
         closed,
         check,
@@ -186,501 +224,260 @@ fn close_with_escape(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow, check:
     closed
 }
 
-/// A template design with the side panel open on the Stone tab, every fold card closed. The
-/// tab reads `ParametersModel.stone_folds` when it mounts, so the bits are set first and the tab is
-/// mounted again through another one.
-fn open_stone_tab(ctx: &mut Ctx<'_>) -> bool {
-    show_edit_tab(ctx.app);
-    if !ctx.expect(
-        create_template(ctx.app, Card::First),
-        "template-design",
-        "no design could be created from a template",
-    ) {
-        return false;
-    }
-    let ui = ctx.app.ui().clone_strong();
-    let editor = ui.global::<EditorModel>();
-    ctx.wait_for(
-        "the new design's first solve ends",
-        Duration::from_secs(30),
-        || !editor.get_solve_running(),
-    );
-    select_top_tab_model(ctx.app, 0);
-    select_render_view(ctx.app, 0);
-    let dock = ui.global::<ParametersModel>();
-    dock.set_stone_folds(0);
-    dock.set_open(true);
-    dock.invoke_show_tab(1);
-    pump(300);
-    dock.invoke_show_tab(0);
-    pump(600);
-    true
-}
-
 /// Opens the window on `material` through the card's callback, waits for it and returns it.
 fn open_on(ctx: &mut Ctx<'_>, ui: &MainWindow, material: &str) -> Option<MaterialReferenceWindow> {
+    let credit = Credit::callback("EditorModel.open_material_reference");
     ui.global::<EditorModel>()
         .invoke_open_material_reference(material.into());
-    coverage::record_callback("EditorModel.open_material_reference");
     let opened = ctx.wait_for(
         "the Material Reference window opens",
         Duration::from_secs(10),
         || open_window().is_some(),
     );
+    credit.judge(opened);
     let window = open_window().filter(|_| opened)?;
     pump(300);
     Some(window)
 }
 
-// ---------------------------------------------------------------------------------------------
-// T-H1: the Stone tab card
-// ---------------------------------------------------------------------------------------------
-
-/// The material facts of the identity card: the chips, the button, the empty and hidden states.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one sequential UI scenario: the chips, the button, the empty and hidden states"
-)]
-fn stone_card(ctx: &mut Ctx<'_>) {
-    if !open_stone_tab(ctx) {
-        return;
+/// Opens the window through the actual menu bar and its Material Reference row.
+fn open_from_menu(ctx: &mut Ctx<'_>) -> Option<MaterialReferenceWindow> {
+    let title = Control::named("Help")
+        .role(AccessibleRole::Text)
+        .inside_component("MenuBarItemBase");
+    let row = Control::named("Material Reference...")
+        .role(AccessibleRole::Text)
+        .inside_component("MenuItemBase");
+    // Slint's menu bar opens from the pointer-down handler on the label's parent.
+    let help = match driving::pointer_press(ctx.app, title) {
+        Ok(credit) => credit,
+        Err(why) => {
+            ctx.expect(false, "help-menu", why);
+            return None;
+        }
+    };
+    let app = &*ctx.app;
+    let listed = crate::support::reach("the Help menu shows Material Reference", SETTLE, || {
+        harness_support::open_popup(app.ui().window()).is_some()
+            && !row.find_all(&app.main_view()).is_empty()
+    });
+    help.judge(listed.is_ok());
+    if let Err(why) = listed {
+        ctx.expect(false, "help-menu", why);
+        return None;
     }
+    let view = ctx.app.main_view();
+    let rows = row.find_all(&view);
+    let [item] = rows.as_slice() else {
+        ctx.expect(false, "material-reference-menu-row", format!("the Help menu has {} matching rows", rows.len()));
+        return None;
+    };
     let ui = ctx.app.ui().clone_strong();
-    let editor = ui.global::<EditorModel>();
-
-    // The facts show for the template material, with no fold card of their own.
-    let shown = ctx.wait_for(
-        "the material facts are pushed",
-        Duration::from_secs(10),
-        || editor.get_gem_card_shown(),
-    );
-    if !ctx.expect(
-        shown,
-        "gem-card-shown",
-        "EditorModel.gem_card_shown stays false for the template design material",
-    ) {
-        return;
-    }
-    let view = ctx.app.main_view();
-    ctx.expect(
-        !view.has(CARD_LABEL),
-        "gem-card-removed",
-        format!("the Stone tab still has a {CARD_LABEL:?} fold card"),
-    );
-
-    // The chips: Mohs always has a value for a built-in material, and each chip shows.
-    let mohs = editor.get_gem_mohs().to_string();
-    let toughness = editor.get_gem_toughness().to_string();
-    ctx.expect(
-        !mohs.is_empty(),
-        "gem-chip-mohs-value",
-        "EditorModel.gem_mohs is empty for the template design material",
-    );
-    ctx.expect(
-        toughness.is_empty() || toughness.starts_with("Toughness "),
-        "gem-chip-toughness-value",
-        format!("the toughness chip text reads {toughness:?}, expected \"Toughness ...\""),
-    );
-    ctx.expect(
-        any_label_contains(&view, &format!("Mohs hardness {mohs}")),
-        "gem-chip-mohs",
-        format!("the Stone tab shows no \"Mohs hardness {mohs}\" chip"),
-    );
-    if !toughness.is_empty() {
-        ctx.expect(
-            any_label_contains(&view, &toughness),
-            "gem-chip-toughness",
-            format!("the Stone tab shows no {toughness:?} chip"),
-        );
-    }
-    let sg = editor.get_gem_sg().to_string();
-    if !sg.is_empty() {
-        ctx.expect(
-            any_label_contains(&view, &format!("Specific gravity {sg}")),
-            "gem-chip-sg",
-            format!("the Stone tab shows no \"Specific gravity {sg}\" chip"),
-        );
-    }
-    let cleavage = editor.get_gem_cleavage().to_string();
-    if !cleavage.is_empty() {
-        ctx.expect(
-            any_label_contains(&view, &format!("Cleavage: {cleavage}")),
-            "gem-cleavage-line",
-            format!("the Stone tab shows no \"Cleavage: {cleavage}\" line"),
-        );
-    }
-    ctx.expect(
-        !editor.get_gem_empty(),
-        "gem-not-empty",
-        "EditorModel.gem_empty is set for a built-in material",
-    );
-    ctx.check_health("Stone tab, material facts");
-    ctx.sweep_main_at_sizes("Stone tab, material facts");
-
-    // Material Details... opens the window with a material selected.
-    let view = ctx.app.main_view();
-    ctx.expect(
-        view.has(DETAILS_BUTTON),
-        "gem-card-button",
-        format!("the identity card has no {DETAILS_BUTTON:?} button"),
-    );
-    let pressed = click(ctx.app, DETAILS_BUTTON);
-    ctx.expect(
-        pressed,
-        "gem-card-details-click",
-        format!("the {DETAILS_BUTTON:?} button was not found"),
-    );
-    if !pressed {
-        // GAP: the button is not reachable by label; the callback it fires is driven.
-        editor.invoke_open_material_reference("".into());
-    }
-    coverage::record_callback("EditorModel.open_material_reference");
-    let opened = ctx.wait_for(
-        "Material Details... opens the window",
-        Duration::from_secs(10),
-        || open_window().is_some(),
-    );
-    ctx.expect(
-        opened,
-        "gem-card-opens-window",
-        "Material Details... did not open the Material Reference window",
-    );
-    if let Some(window) = open_window().filter(|_| opened) {
-        pump(300);
-        let model = window.global::<MaterialReferenceModel>();
-        ctx.expect(
-            row_count(&model) > 0 && model.get_selected() >= 0,
-            "gem-card-selects",
-            format!(
-                "the window holds {} row(s) with row {} selected",
-                row_count(&model),
-                model.get_selected()
-            ),
-        );
-        ctx.expect(
-            model.get_page() == 0,
-            "gem-card-table-page",
-            "the window opens on the details page instead of the table",
-        );
-        ctx.check_health("Material Reference opened from the card");
-        close_with_escape(ctx, &window, "gem-card-window-escape");
-    }
-
-    custom_empty_and_hidden(ctx, &ui);
+    let Some(at) = menu_item_position(ui.window(), item) else {
+        ctx.expect(false, "material-reference-menu-row", "the Material Reference row is outside the open menu");
+        return None;
+    };
+    let entry = Credit::pressed(&view.root, item);
+    // Slint's menu highlights under the pointer and activates that row on Return.
+    driving::send_pointer(ui.window(), at, None);
+    press_key(ui.window(), Key::Return);
+    let opened = ctx.wait_for("Help > Material Reference... opens the window", SETTLE, || {
+        open_window().is_some_and(|window| window.window().is_visible())
+    });
+    entry.judge(opened);
+    open_window().filter(|_| opened)
 }
 
-/// The identity card of a custom material without gem data, and with no material.
-///
-/// A custom material without gem data needs the Material Editor save flow; the fields are
-/// written the way the push does for it (`gem_empty`, no chip values), and the rendering of
-/// them is what is checked.
-fn custom_empty_and_hidden(ctx: &mut Ctx<'_>, ui: &MainWindow) {
-    let editor = ui.global::<EditorModel>();
-    editor.set_gem_card_shown(true);
-    editor.set_gem_empty(true);
-    editor.set_gem_sg("".into());
-    editor.set_gem_mohs("".into());
-    editor.set_gem_toughness("".into());
-    editor.set_gem_cleavage("".into());
-    editor.set_gem_cleavage_warns(false);
-    pump(400);
-    let view = ctx.app.main_view();
-    ctx.expect(
-        any_label_contains(&view, EMPTY_LINE),
-        "gem-card-empty-line",
-        format!("the card of a custom material without gem data shows no {EMPTY_LINE:?} line"),
-    );
-    ctx.expect(
-        view.has(EDIT_LINK),
-        "gem-card-empty-link",
-        format!("the empty line has no {EDIT_LINK:?} link"),
-    );
-    ctx.expect(
-        !any_label_contains(&view, "Mohs hardness"),
-        "gem-card-empty-no-chips",
-        "a custom material without gem data still shows a Mohs chip",
-    );
-    ctx.check_health("Stone tab, custom material without gem data");
-    ctx.sweep_main_at_sizes("Stone tab, custom material without data");
-
-    editor.set_gem_empty(false);
-    editor.set_gem_card_shown(false);
-    pump(400);
-    let view = ctx.app.main_view();
-    ctx.expect(
-        !view.has(DETAILS_BUTTON) && !any_label_contains(&view, EMPTY_LINE),
-        "gem-card-hidden",
-        "the material facts show although the design has no material",
-    );
-    ctx.check_health("Stone tab, no material facts");
-}
-
-// ---------------------------------------------------------------------------------------------
-// T-H2: the window
-// ---------------------------------------------------------------------------------------------
-
-/// Opens the window through the Help menu (or its callback) with a design open.
-fn open_from_menu(ctx: &mut Ctx<'_>, ui: &MainWindow) -> Option<MaterialReferenceWindow> {
-    let reached = click(ctx.app, "Help") && click(ctx.app, "Material Reference...");
-    if reached {
-        let opened = ctx.wait_for(
-            "Help > Material Reference... opens the window",
-            Duration::from_secs(10),
-            || open_window().is_some(),
-        );
-        if let Some(window) = open_window().filter(|_| opened) {
-            pump(300);
-            return Some(window);
-        }
-        ctx.expect(
-            false,
-            "mr-menu-opens-window",
-            "Help > Material Reference... did not open the window",
-        );
-    }
-    // GAP: the menu item is not reachable by label; the card's callback opens the window.
-    open_on(ctx, ui, KNOWN_MATERIAL)
-}
-
-/// Sorts by Hardness through its header, twice, and checks the order changes and reverses.
-fn check_sort(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
-    let model = window.global::<MaterialReferenceModel>();
-    let first_by_name = row_name(&model, 0);
-    ctx.expect(
-        model.get_sort_column() == 0 && !model.get_sort_descending(),
-        "mr-default-sort",
-        format!(
-            "the default sort is column {} ({}), expected Name ascending",
-            model.get_sort_column(),
-            if model.get_sort_descending() {
-                "descending"
-            } else {
-                "ascending"
-            }
-        ),
-    );
-    let pressed = press(&window_view(window), "Sort by Hardness");
-    ctx.expect(
-        pressed,
-        "mr-sort-header",
-        "no header button labelled \"Sort by Hardness...\" was found",
-    );
-    if !pressed {
-        // GAP: the header is not reachable by label; the callback it fires is driven. The column
-        // index is the plan's `Column` order.
-        model.invoke_sort_clicked(7);
-        coverage::record_callback("MaterialReferenceModel.sort_clicked");
-    }
-    pump(250);
-    let column = model.get_sort_column();
-    let descending = model.get_sort_descending();
-    ctx.expect(
-        column != 0,
-        "mr-sort-column",
-        "pressing the Hardness header did not change the sort column",
-    );
-    if pressed && column != 0 {
-        // The header's press reached the handler: the sort column is the header's.
-        coverage::record_callback("MaterialReferenceModel.sort_clicked");
-    }
-    let first_by_hardness = row_name(&model, 0);
-    ctx.expect(
-        first_by_hardness != first_by_name,
-        "mr-sort-order",
-        format!("the first row is {first_by_hardness:?} by name and by hardness"),
-    );
-    if !press(&window_view(window), "Sort by Hardness") {
-        model.invoke_sort_clicked(column);
-        coverage::record_callback("MaterialReferenceModel.sort_clicked");
-    }
-    pump(250);
-    ctx.expect(
-        model.get_sort_column() == column && model.get_sort_descending() != descending,
-        "mr-sort-reverses",
-        "a second press of the same header did not reverse the order",
-    );
-    ctx.check_health("Material Reference sorted by Hardness");
-    sweep_window(ctx, window, "Material Reference, sorted by Hardness");
-}
-
-/// Presses every filter chip and checks the row count against the chip's count.
-fn check_filters(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
-    let model = window.global::<MaterialReferenceModel>();
-    ctx.expect(
-        model.get_filter_counts().row_count() == 5,
-        "mr-filter-counts",
-        format!(
-            "the window holds {} filter counts, expected 5",
-            model.get_filter_counts().row_count()
-        ),
-    );
-    for (label, index) in FILTERS {
-        let pressed = press(&window_view(window), label);
-        if !pressed || model.get_filter() != index {
-            ctx.expect(
-                false,
-                "mr-filter-chip",
-                format!("the {label:?} chip did not select filter {index}"),
-            );
-            // GAP: the chip is not reachable by label; the callback it fires is driven.
-            model.invoke_filter_chosen(index);
-        }
-        coverage::record_callback("MaterialReferenceModel.filter_chosen");
-        pump(200);
-        let expected = filter_count(&model, index);
-        ctx.expect(
-            expected == Some(row_count(&model)),
-            "mr-filter-rows",
-            format!(
-                "filter {label:?}: the table holds {} row(s), its chip counts {expected:?}",
-                row_count(&model)
-            ),
-        );
-        if index == 0 {
-            ctx.expect(
-                row_count(&model) >= 40,
-                "mr-all-rows",
-                format!(
-                    "the All filter lists {} row(s), expected the 40 built-ins at least",
-                    row_count(&model)
-                ),
-            );
-        }
-        if index == 3 {
-            sweep_window(ctx, window, "Material Reference, Glass filter");
-        }
-    }
-    ctx.check_health("Material Reference filter chips");
-}
-
-/// The search field narrows the table and clearing it restores it.
-fn check_search(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
-    let model = window.global::<MaterialReferenceModel>();
-    let all = row_count(&model);
-    ctx.expect(
-        window_view(window).has(SEARCH_PLACEHOLDER),
-        "mr-search-field",
-        format!("the window has no search field with the placeholder {SEARCH_PLACEHOLDER:?}"),
-    );
-    // The field's own edit handler runs on typing; the model write and the callback are what it
-    // does.
-    model.set_query("garnet".into());
-    model.invoke_query_edited("garnet".into());
-    coverage::record_callback("MaterialReferenceModel.query_edited");
-    pump(250);
-    let found = row_count(&model);
-    ctx.expect(
-        found > 0 && found < all,
-        "mr-search-narrows",
-        format!("the query \"garnet\" leaves {found} of {all} row(s)"),
-    );
-    model.set_query("zzzzqq".into());
-    model.invoke_query_edited("zzzzqq".into());
-    pump(250);
-    ctx.expect(
-        row_count(&model) == 0,
-        "mr-search-none",
-        format!(
-            "a query nothing matches leaves {} row(s)",
-            row_count(&model)
-        ),
-    );
-    ctx.check_health("Material Reference search without a match");
-    sweep_window(ctx, window, "Material Reference, search without a match");
-    model.set_query("".into());
-    model.invoke_query_edited("".into());
-    pump(250);
-    ctx.expect(
-        row_count(&model) == all,
-        "mr-search-clears",
-        format!(
-            "clearing the query leaves {} of {all} row(s)",
-            row_count(&model)
-        ),
-    );
-}
-
-/// The B-G / F-C switch.
-fn check_scale(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
-    let model = window.global::<MaterialReferenceModel>();
-    let b_g = "B\u{2013}G";
-    let f_c = "F\u{2013}C";
-    ctx.expect(
-        model.get_dispersion_bg(),
-        "mr-scale-default",
-        "the window does not open on the B-G dispersion figure",
-    );
-    for (label, bg) in [(f_c, false), (b_g, true)] {
-        let pressed = press(&window_view(window), label);
-        if !pressed || model.get_dispersion_bg() != bg {
-            ctx.expect(
-                false,
-                "mr-scale-switch",
-                format!("the {label:?} segment did not set dispersion_bg to {bg}"),
-            );
-            // GAP: the segment is not reachable by label; the callback it fires is driven.
-            model.invoke_scale_chosen(bg);
-        }
-        coverage::record_callback("MaterialReferenceModel.scale_chosen");
-        pump(200);
-    }
-    ctx.check_health("Material Reference dispersion switch");
+/// Converts the actual menu row's popup-relative position to the main window.
+fn menu_item_position(window: &slint::Window, item: &uiprobe::ElementHandle) -> Option<(f32, f32)> {
+    let menu = harness_support::open_popup(window)?;
+    let (left, top, width, height) = menu.on_window();
+    let origin = item.absolute_position();
+    let size = item.size();
+    let x = size.width.mul_add(0.5, origin.x);
+    let y = size.height.mul_add(0.5, origin.y);
+    let native = (x + menu.dx, y + menu.dy);
+    (size.width > 0.0 && size.height > 0.0 && (left..left + width).contains(&native.0)
+        && (top..top + height).contains(&native.1)).then_some(native)
 }
 
 /// Copy Table puts a tab-separated table on the (captured) clipboard.
 fn check_copy(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
     let model = window.global::<MaterialReferenceModel>();
     let _ = harness_support::take_clipboard_writes();
-    let pressed = press(&window_view(window), "Copy Table");
-    ctx.expect(
-        pressed,
-        "mr-copy-button",
-        "the Copy Table button was not found",
-    );
-    if !pressed {
-        // GAP: the button is not reachable by label; the callback it fires is driven.
-        model.invoke_copy_table();
-        coverage::record_callback("MaterialReferenceModel.copy_table");
-    }
+    let button = in_reference(Control::named("Copy Table"));
+    let credit = ctx.press_or_drive(button, |_| model.invoke_copy_table());
     let mut copied: Vec<String> = Vec::new();
-    let _ = wait_until(Duration::from_secs(3), || {
+    let tabbed = wait_until(Duration::from_secs(3), || {
         copied.extend(harness_support::take_clipboard_writes());
-        !copied.is_empty()
+        copied.iter().any(|text| text.contains('\t'))
     });
+    if let Some(credit) = credit {
+        credit
+            .drives("MaterialReferenceModel.copy_table")
+            .judge(tabbed);
+    }
     ctx.expect(
-        copied.iter().any(|text| text.contains('\t')),
+        tabbed,
         "mr-copy-table",
         "Copy Table put no tab-separated text on the clipboard",
     );
-    if pressed && copied.iter().any(|text| text.contains('\t')) {
-        // The button's press reached the handler: the table is on the clipboard.
-        coverage::record_callback("MaterialReferenceModel.copy_table");
+}
+
+/// Opens the details page of the selected row with its button; the callback only lets the later
+/// checks run when the button does not navigate.
+fn open_details(ctx: &mut Ctx<'_>, model: &MaterialReferenceModel<'_>, selected: &str) {
+    let button = in_reference(Control::named("Open Details"));
+    let credit = ctx.press_or_drive(button, |_| model.invoke_row_opened(model.get_selected()));
+    let navigated = wait_until(SETTLE, || model.get_page() == 1);
+    if let Some(credit) = credit {
+        credit
+            .drives("MaterialReferenceModel.row_opened")
+            .judge(navigated);
+    }
+    if !ctx.expect(
+        navigated,
+        "mr-open-details-navigation",
+        format!("pressing Open Details on {selected:?} did not show the details page"),
+    ) {
+        model.invoke_row_opened(model.get_selected());
+        pump(400);
     }
 }
 
-/// A row's details: open it, the cards, spectrum mode, variants, back.
+/// The path of each curve of the spectrum card.
+fn curves(model: &MaterialReferenceModel<'_>) -> Vec<String> {
+    model
+        .get_spectrum_series()
+        .iter()
+        .map(|ray| ray.path.to_string())
+        .collect()
+}
+
+/// Transmission and back: every curve changes and returns.
+fn check_spectrum(ctx: &mut Ctx<'_>, model: &MaterialReferenceModel<'_>) {
+    let absorption = curves(model);
+    let mut switched = false;
+    for (label, transmission) in [("Transmission", true), ("Absorption", false)] {
+        let segment = in_reference(Control::named(label));
+        let mode = i32::from(transmission);
+        let credit = ctx.press_or_drive(segment, |_| model.invoke_spectrum_mode(mode));
+        pump(250);
+        let problem = curves_problem(&absorption, &curves(model), transmission);
+        switched |= transmission && problem.is_none();
+        if let Some(credit) = credit {
+            credit
+                .drives("MaterialReferenceModel.spectrum_mode")
+                .judge(switched && problem.is_none());
+        }
+        if let Some(why) = problem {
+            ctx.expect(false, "mr-spectrum-mode", why);
+        }
+    }
+}
+
+/// Why the open design does not have a color variant of the detailed material.
+fn variant_problem() -> Option<String> {
+    let design = harness_support::editor_design();
+    let material = design
+        .as_ref()
+        .and_then(|design| design.material.name.as_deref());
+    let has_variant = design
+        .as_ref()
+        .is_some_and(|design| design.material.color_variant_override.is_some());
+    used_variant_problem(material, has_variant, DETAILED_MATERIAL)
+}
+
+/// Selects the second color variant of the page and uses it for the design.
+fn check_variants(ctx: &mut Ctx<'_>, model: &MaterialReferenceModel<'_>) {
+    let listed = wait_until(SETTLE, || model.get_variant_rows().row_count() > 1);
+    let second = listed.then(|| model.get_variant_rows().row_data(1)).flatten();
+    let Some(key) = second.map(|row| row.key) else {
+        ctx.expect(
+            false,
+            "mr-variant-selected",
+            "the details page lists no second color variant",
+        );
+        return;
+    };
+    let credit = Credit::callback("MaterialReferenceModel.variant_selected");
+    model.invoke_variant_selected(key.clone());
+    let chosen = wait_until(SETTLE, || model.get_selected_variant() == key);
+    credit.judge(chosen);
+    ctx.expect(
+        chosen,
+        "mr-variant-selected",
+        format!(
+            "the page shows variant {:?} after {key:?} was chosen",
+            model.get_selected_variant()
+        ),
+    );
+    pump(250);
+    let credit = Credit::callback("MaterialReferenceModel.use_variant");
+    model.invoke_use_variant(key);
+    let used = wait_until(SETTLE, || variant_problem().is_none());
+    credit.judge(used);
+    if !used && let Some(why) = variant_problem() {
+        ctx.expect(false, "mr-variant-used", why);
+    }
+}
+
+/// Back to the table keeps the selection.
+fn check_back(ctx: &mut Ctx<'_>, model: &MaterialReferenceModel<'_>, selected: &str) {
+    let button = in_reference(Control::named("All Materials"));
+    let credit = ctx.press_or_drive(button, |_| model.invoke_back());
+    pump(300);
+    let returned = model.get_page() == 0;
+    if let Some(credit) = credit {
+        credit.drives("MaterialReferenceModel.back").judge(returned);
+    }
+    if !ctx.expect(
+        returned,
+        "mr-back",
+        "All Materials did not return to the table page",
+    ) {
+        model.invoke_back();
+        pump(300);
+    }
+    ctx.expect(
+        selected_name(model) == selected,
+        "mr-back-keeps-selection",
+        format!(
+            "the selection was {selected:?} before the details page and {:?} after Back",
+            selected_name(model)
+        ),
+    );
+    ctx.check_health("Material Reference back on the table");
+}
+
+/// The row of the detailed material: open it, the cards, spectrum mode, variants, back.
 fn check_details(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
     let model = window.global::<MaterialReferenceModel>();
-    model.set_selected(1);
+    let Some(index) = (0..row_count(&model))
+        .find(|&index| row_name(&model, index) == DETAILED_MATERIAL)
+        .and_then(|index| i32::try_from(index).ok())
+    else {
+        ctx.expect(
+            false,
+            "mr-details-identity",
+            format!("the table has no row called {DETAILED_MATERIAL}"),
+        );
+        return;
+    };
+    model.invoke_row_selected(index);
     pump(150);
     let selected = selected_name(&model);
-    let pressed = press(&window_view(window), "Open Details");
-    ctx.expect(
-        pressed,
-        "mr-open-details-button",
-        "the Open Details button was not found",
-    );
-    if !pressed || model.get_page() != 1 {
-        // GAP: the button is not reachable by label; the callback it fires is driven.
-        model.invoke_row_opened(model.get_selected());
-    }
-    coverage::record_callback("MaterialReferenceModel.row_opened");
-    pump(400);
+    open_details(ctx, &model, &selected);
     ctx.expect(
         model.get_page() == 1,
         "mr-details-page",
         "opening a row did not show the details page",
     );
+    // Tall enough for every card: a card below the fold is not in the view.
+    window
+        .window()
+        .set_size(LogicalSize::new(DEFAULT_SIZE.0, TALL_HEIGHT));
+    pump(150);
     let view = window_view(window);
     let titles = [
         "refractive index",
@@ -692,6 +489,14 @@ fn check_details(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
         "sources",
     ];
     let lower: Vec<String> = view.labels().iter().map(|l| l.to_lowercase()).collect();
+    ctx.expect(
+        !selected.is_empty()
+            && lower
+                .iter()
+                .any(|label| label.contains(&selected.to_lowercase())),
+        "mr-details-identity",
+        format!("the details page does not show the selected material {selected:?}"),
+    );
     for title in titles {
         ctx.expect(
             lower.iter().any(|label| label.contains(title)),
@@ -708,48 +513,20 @@ fn check_details(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
     sweep_window(ctx, window, "Material Reference, details page");
 
     // Spectrum mode, then back to the default.
-    for (label, mode) in [("Transmission", 1), ("Absorption", 0)] {
-        if !press(&window_view(window), label) {
-            // GAP: the segment is not reachable by label; the callback it fires is driven.
-            model.invoke_spectrum_mode(mode);
-        }
-        // Either way the handler ran: through the segment or through the callback.
-        coverage::record_callback("MaterialReferenceModel.spectrum_mode");
-        pump(250);
-    }
+    window
+        .window()
+        .set_size(LogicalSize::new(DEFAULT_SIZE.0, TALL_HEIGHT));
+    pump(150);
+    check_spectrum(ctx, &model);
+    window
+        .window()
+        .set_size(LogicalSize::new(DEFAULT_SIZE.0, DEFAULT_SIZE.1));
+    pump(150);
     sweep_window(ctx, window, "Material Reference, spectrum modes");
 
-    // The first variant (Material Default) is always there: select it and use it for the design.
-    model.invoke_variant_selected(0);
-    coverage::record_callback("MaterialReferenceModel.variant_selected");
-    pump(250);
-    model.invoke_use_variant(0);
-    coverage::record_callback("MaterialReferenceModel.use_variant");
-    pump(400);
+    check_variants(ctx, &model);
     ctx.check_health("Material Reference variant used for the design");
-
-    // Back keeps the selection.
-    let pressed = press(&window_view(window), "All Materials");
-    if !pressed || model.get_page() != 0 {
-        ctx.expect(
-            false,
-            "mr-back",
-            "All Materials did not return to the table page",
-        );
-        // GAP: the button is not reachable by label; the callback it fires is driven.
-        model.invoke_back();
-    }
-    coverage::record_callback("MaterialReferenceModel.back");
-    pump(300);
-    ctx.expect(
-        selected_name(&model) == selected,
-        "mr-back-keeps-selection",
-        format!(
-            "the selection was {selected:?} before the details page and {:?} after Back",
-            selected_name(&model)
-        ),
-    );
-    ctx.check_health("Material Reference back on the table");
+    check_back(ctx, &model, &selected);
 }
 
 /// Opens the window on a named material, then again on another one while it is open.
@@ -776,10 +553,12 @@ fn check_reopen(ctx: &mut Ctx<'_>, ui: &MainWindow) {
             selected_name(&model)
         ),
     );
-    // Opening it again, while open, selects the material asked for.
+    // Opening it again, while open, selects the material asked for. It must not be the design's
+    // own, so that Preview As has something to change.
+    let own: SharedString = ui.global::<ViewportModel>().get_design_material_name();
     let other = (0..row_count(&model))
         .map(|index| row_name(&model, index))
-        .find(|name| !name.is_empty() && name != KNOWN_MATERIAL)
+        .find(|name| !name.is_empty() && name != KNOWN_MATERIAL && name != own.as_str())
         .unwrap_or_default();
     let _ = open_on(ctx, ui, &other);
     ctx.expect(
@@ -790,10 +569,42 @@ fn check_reopen(ctx: &mut Ctx<'_>, ui: &MainWindow) {
             selected_name(&model)
         ),
     );
-    // Preview As is view only: it must leave the design alone and the window open.
+    // Preview As is view only: it must leave the design alone and the window open (the design's
+    // tiers, dirty flag and undo state, the selection and the window's visibility are compared
+    // before and after).
+    let editor = ui.global::<EditorModel>();
+    let design_before = (
+        super::editor::tier_signature(ui),
+        editor.get_is_dirty(),
+        editor.get_can_undo(),
+    );
+    let credit = Credit::callback("MaterialReferenceModel.preview_as");
     model.invoke_preview_as(other.as_str().into());
-    coverage::record_callback("MaterialReferenceModel.preview_as");
     pump(400);
+    let problem = preview_problem(
+        ui.global::<ViewportModel>().get_previewing(),
+        &harness_support::render_material().unwrap_or_default(),
+        &other,
+    );
+    credit.judge(problem.is_none());
+    if let Some(why) = problem {
+        ctx.expect(false, "mr-preview-as-shows", why);
+    }
+    ctx.expect(
+        design_before
+            == (
+                super::editor::tier_signature(ui),
+                editor.get_is_dirty(),
+                editor.get_can_undo(),
+            ),
+        "mr-preview-as-keeps-design",
+        "Preview As changed the design, its dirty flag or its undo history",
+    );
+    ctx.expect(
+        window.window().is_visible() && selected_name(&model) == other,
+        "mr-preview-as-keeps-window",
+        "Preview As closed the window or changed its selection",
+    );
     ctx.check_health("Material Reference, Preview As");
     close_with_escape(ctx, &window, "mr-final-escape");
 }
@@ -801,11 +612,7 @@ fn check_reopen(ctx: &mut Ctx<'_>, ui: &MainWindow) {
 /// The window's whole journey.
 fn reference_window(ctx: &mut Ctx<'_>) {
     show_edit_tab(ctx.app);
-    if !ctx.expect(
-        create_template(ctx.app, Card::First),
-        "template-design",
-        "no design could be created from a template",
-    ) {
+    if !template_design(ctx, Card::First) {
         return;
     }
     let ui = ctx.app.ui().clone_strong();
@@ -817,8 +624,16 @@ fn reference_window(ctx: &mut Ctx<'_>) {
     );
     select_top_tab_model(ctx.app, 0);
     select_render_view(ctx.app, 0);
+    // With a library design on the picture, Preview As and Use for Design take another way.
+    if !ctx.expect(
+        wait_for_editor_picture(ctx.app),
+        "editor-picture",
+        "the picture did not become the editor's design within 10 s",
+    ) {
+        return;
+    }
 
-    let Some(window) = open_from_menu(ctx, &ui) else {
+    let Some(window) = open_from_menu(ctx) else {
         ctx.expect(
             false,
             "mr-window-opens",

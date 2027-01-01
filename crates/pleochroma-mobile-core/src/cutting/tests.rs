@@ -4,49 +4,17 @@
 //! order: 0 Pavilion Main, 1 Girdle, 2 Lower Girdle, 3 Culet, 4 Upper Girdle, 5 Crown Main,
 //! 6 Star, 7 Table.
 
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+mod fixtures;
+mod upgrade;
 
-use pleochroma_cut_core::{design::TierRef, templates::TEMPLATES};
-use pleochroma_editor::EditorSession;
+use pleochroma_cut_core::design::TierRef;
 
 use super::*;
-use crate::{
-    design_state::{Installed, begin_solve, install, run_solve, set_angle_from_text},
-    platform::Platform,
-    platform_mock::MockPlatform,
-};
+use crate::design_state::set_angle_from_text;
+use fixtures::{solve_now, solved_template, unsolved_template};
 
 /// The Crown Main tier.
 const CROWN: usize = 5;
-
-/// A state over the round brilliant template, titled "Test Stone", not solved yet.
-fn unsolved_template() -> AppState {
-    let platform: Arc<dyn Platform> = Arc::new(MockPlatform::default());
-    let mut state = AppState::new(platform);
-    let template = &TEMPLATES[0];
-    state.session = EditorSession::from_template(
-        template.fresh_spec(template.default_material_selection()),
-        1,
-    );
-    state.session.design.meta.headers = vec!["Test Stone".to_owned()];
-    state
-}
-
-fn solve_now(state: &mut AppState) {
-    let job = begin_solve(state).expect("a design with no answer gets a job");
-    let response = run_solve(&job, &AtomicBool::new(false));
-    let installed = install(state, job.generation, response, Duration::from_millis(5));
-    assert_eq!(installed, Installed::Applied);
-}
-
-fn solved_template() -> AppState {
-    let mut state = unsolved_template();
-    solve_now(&mut state);
-    state
-}
 
 // ---- rows -------------------------------------------------------------------------------
 
@@ -122,6 +90,20 @@ fn a_stale_solve_gives_no_rows() {
     let mut state = solved_template();
     set_angle_from_text(&mut state, CROWN, "33").expect("edit");
     assert_eq!(instruction_rows(&state), Err(NotSolved));
+}
+
+#[test]
+fn a_tool_row_says_tool_unless_it_has_a_note() {
+    let state = solved_template();
+    let mut step = plan(&state).expect("plan").steps[0].clone();
+    step.tool_line = Some("CYL  \u{b7}  azimuth +0.00\u{b0}".into());
+    step.notes.clear();
+    assert_eq!(
+        super::rows::row_notes(&step),
+        "Tool CYL  \u{b7}  azimuth +0.00\u{b0}"
+    );
+    step.notes = "slow".into();
+    assert_eq!(super::rows::row_notes(&step), "slow");
 }
 
 // ---- progress ---------------------------------------------------------------------------
@@ -391,6 +373,40 @@ fn the_file_names_of_a_design_are_its_id_key_and_its_text_key() {
     assert_eq!(super::key::progress_keys(&state).into_stems(), with_id);
 }
 
+/// Fails when naming the open design's done-mark files after a save solves
+/// the variant's compatibility color again, as a key written without the document's memo does.
+#[test]
+fn naming_the_open_designs_progress_files_after_a_save_solves_nothing_more() {
+    use pleochroma::optics::{
+        absorption::{AbsorptionBand, AbsorptionTensor},
+        materials::AbsorptionUnit,
+    };
+    use pleochroma_cut_core::material::VariantChoice;
+
+    let mut state = unsolved_template();
+    let material = &mut state.session.design.material;
+    material.name = Some("Sapphire".to_owned());
+    *material = material.clone().with_color_variant(Some(VariantChoice {
+        key: "user.progress".to_owned(),
+        label: "Progress Test".to_owned(),
+        absorption: AbsorptionTensor::uniaxial(
+            vec![AbsorptionBand::new(580.0, 40.0, 0.4)],
+            vec![AbsorptionBand::new(450.0, 30.0, 0.1)],
+        ),
+        unit: AbsorptionUnit::PerMm,
+        reference_path_mm: 5.5,
+    }));
+
+    crate::document::save_bytes(&mut state).expect("saves");
+    assert_eq!(state.document.compat_color.solves(), 1);
+
+    // The save gave the document an id, so both names are asked for.
+    let stems = super::key::progress_keys(&state).into_stems();
+    assert_eq!(stems.len(), 2, "{stems:?}");
+    sync_progress(&state);
+    assert_eq!(state.document.compat_color.solves(), 1);
+}
+
 #[test]
 fn removing_progress_files_names_them_and_ignores_missing_ones() {
     let state = unsolved_template();
@@ -483,20 +499,225 @@ fn the_diagram_is_a_png() {
     assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
 }
 
+/// The `ToUnicode` maps of the PDF in file order (font 0, then font 1): glyph id to text.
+fn pdf_cmaps(view: &str) -> Vec<std::collections::BTreeMap<u16, String>> {
+    let mut maps = Vec::new();
+    let mut inside = false;
+    for line in view.lines().map(str::trim) {
+        if line.ends_with("beginbfchar") {
+            maps.push(std::collections::BTreeMap::new());
+            inside = true;
+        } else if line == "endbfchar" {
+            inside = false;
+        } else if inside {
+            let mut parts = line.split_whitespace();
+            let (Some(glyph), Some(units)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let glyph = u16::from_str_radix(glyph.trim_matches(['<', '>']), 16).expect("an id");
+            let units: Vec<u16> = units
+                .trim_matches(['<', '>'])
+                .as_bytes()
+                .chunks(4)
+                .map(|hex| u16::from_str_radix(std::str::from_utf8(hex).expect("hex"), 16))
+                .collect::<Result<_, _>>()
+                .expect("hex");
+            maps.last_mut()
+                .expect("a map")
+                .insert(glyph, String::from_utf16(&units).expect("UTF-16"));
+        }
+    }
+    maps
+}
+
+/// The bytes of the hex or literal PDF strings inside one `TJ` array.
+fn tj_string_bytes(array: &[u8]) -> Vec<u8> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    while at < array.len() {
+        match array[at] {
+            b'<' => {
+                let end = at + array[at..].iter().position(|&b| b == b'>').expect("closed");
+                let digits: Vec<u8> = array[at + 1..end]
+                    .iter()
+                    .filter_map(|&b| char::from(b).to_digit(16))
+                    .map(|d| u8::try_from(d).expect("a nibble"))
+                    .collect();
+                out.extend(
+                    digits
+                        .chunks(2)
+                        .map(|p| (p[0] << 4) | p.get(1).copied().unwrap_or(0)),
+                );
+                at = end + 1;
+            }
+            b'(' => {
+                let (bytes, used) = literal_string(&array[at..]);
+                out.extend(bytes);
+                at += used;
+            }
+            _ => at += 1,
+        }
+    }
+    out
+}
+
+/// The value of the literal PDF string that starts `src` (PDF 32000-1 7.3.4.2) and how many
+/// bytes of `src` it takes up: balanced parentheses, the escapes `\n \r \t \b \f \( \) \\`, one
+/// to three octal digits, a backslash before an end of line continues the line, and an end of
+/// line inside the string reads as `\n`. pdf-writer writes glyph id bytes 0x08 to 0x0D with the
+/// named escapes, so a reader that knows only octal loses those glyphs.
+fn literal_string(src: &[u8]) -> (Vec<u8>, usize) {
+    let (mut out, mut depth, mut at) = (Vec::new(), 1, 1);
+    while depth > 0 {
+        let byte = *src.get(at).expect("a closed string");
+        at += 1;
+        match byte {
+            b'\\' => {
+                let escaped = *src.get(at).expect("an escape");
+                at += 1;
+                match escaped {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'0'..=b'7' => {
+                        let mut value = u32::from(escaped - b'0');
+                        for _ in 0..2 {
+                            match src.get(at) {
+                                Some(&digit @ b'0'..=b'7') => {
+                                    value = value * 8 + u32::from(digit - b'0');
+                                    at += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        out.push(u8::try_from(value & 0xFF).expect("a byte"));
+                    }
+                    b'\r' => {
+                        if src.get(at) == Some(&b'\n') {
+                            at += 1;
+                        }
+                    }
+                    b'\n' => {}
+                    other => out.push(other),
+                }
+            }
+            b'(' => {
+                depth += 1;
+                out.push(byte);
+            }
+            b')' => {
+                depth -= 1;
+                if depth > 0 {
+                    out.push(byte);
+                }
+            }
+            b'\r' => {
+                if src.get(at) == Some(&b'\n') {
+                    at += 1;
+                }
+                out.push(b'\n');
+            }
+            other => out.push(other),
+        }
+    }
+    (out, at)
+}
+
+/// The literal string reader decodes the named escapes, octal escapes and nested parentheses
+/// (the glyph ids 0x08 to 0x0D of the sheet's fonts are written as `\b \t \n \f \r`).
+#[test]
+fn the_literal_string_reader_decodes_every_escape() {
+    let (bytes, used) = literal_string(br"(\000\b\t\n\f\r\(\)\\\101(x)\0)tail");
+    assert_eq!(
+        bytes,
+        [
+            0, 0x08, b'\t', b'\n', 0x0C, b'\r', b'(', b')', b'\\', b'A', b'(', b'x', b')', 0
+        ]
+    );
+    assert_eq!(used, 31);
+}
+
+/// Every text the PDF prints: the glyph ids of its `TJ` arrays read back through the fonts'
+/// `ToUnicode` maps (the text is embedded subset glyphs, not ASCII strings).
+fn pdf_printed_texts(pdf: &[u8]) -> Vec<String> {
+    // One char per byte, so that string bytes above 0x7F survive the text view.
+    let view: String = pdf.iter().map(|&byte| char::from(byte)).collect();
+    let maps = pdf_cmaps(&view);
+    assert_eq!(maps.len(), 2, "two embedded fonts");
+    let mut font = 0;
+    let mut texts = Vec::new();
+    for line in view.lines().map(str::trim) {
+        if line.ends_with(" Tf") && line.starts_with("/F") {
+            font = usize::from(line.starts_with("/F2"));
+        } else if line.ends_with("TJ") && line.starts_with('[') {
+            let inner: Vec<u8> = line.chars().filter_map(|c| u8::try_from(c).ok()).collect();
+            let bytes = tj_string_bytes(&inner);
+            texts.push(
+                bytes
+                    .chunks(2)
+                    .filter(|id| id.len() == 2)
+                    .filter_map(|id| maps[font].get(&u16::from_be_bytes([id[0], id[1]])))
+                    .map(String::as_str)
+                    .collect(),
+            );
+        }
+    }
+    texts
+}
+
 /// The sheet is also a PDF, and needs a solve like the HTML sheet.
 #[test]
 fn the_sheet_is_also_a_pdf() {
     let state = solved_template();
     let pdf = cutting_sheet_pdf(&state, "October 2026").expect("sheet");
-    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(pdf.bytes.starts_with(b"%PDF-"));
+    assert_eq!(pdf.missing_characters, [] as [char; 0]);
+    assert_eq!(pdf.notice(), None);
+    let texts = pdf_printed_texts(&pdf.bytes);
     assert!(
-        pdf.windows(b"(Test Stone)".len())
-            .any(|window| window == b"(Test Stone)")
+        texts.iter().any(|text| text.contains("Test Stone")),
+        "the design name is printed: {texts:?}"
     );
     assert_eq!(
         cutting_sheet_pdf(&unsolved_template(), ""),
         Err(CutError::NotSolved)
     );
+}
+
+#[test]
+fn the_mobile_pdf_reports_a_missing_title_character() {
+    let mut state = unsolved_template();
+    state.session.design.meta.headers = vec!["A漢B".to_owned()];
+    solve_now(&mut state);
+
+    let pdf = cutting_sheet_pdf(&state, "October 2026").expect("sheet");
+    assert!(pdf.bytes.starts_with(b"%PDF-"));
+    assert_eq!(pdf.missing_characters, ['漢']);
+    let notice = pdf.notice().expect("a notice for the missing character");
+    assert!(notice.contains('漢'), "{notice}");
+}
+
+/// A failure of the sheet reaches the mobile caller as an error with the sheet's own sentence,
+/// for the PDF and for the HTML, and is not lost or turned into an empty file. Fails when the
+/// error of the PDF export is dropped or replaced by a generic text.
+#[test]
+fn a_sheet_failure_reaches_the_caller_with_its_sentence() {
+    let state = solved_template();
+    let mut job = sheet_job(&state, "").expect("a solved template");
+    let tiers = job.solved.len();
+    assert!(tiers > 1);
+    job.solved.pop();
+    let sentence = pleochroma_cut_core::SolveMismatch {
+        expected_tiers: tiers,
+        got_tiers: tiers - 1,
+    }
+    .to_string();
+    assert_ne!(sentence, "");
+    let pdf = job.pdf().expect_err("a misaligned solve has no sheet");
+    assert!(pdf.contains(&sentence), "{pdf}");
+    let html = job.html().expect_err("a misaligned solve has no sheet");
+    assert!(html.contains(&sentence), "{html}");
 }
 
 #[test]
@@ -510,9 +731,9 @@ fn the_highlighted_diagram_differs_from_the_plain_one() {
         .expect("job")
         .render()
         .expect("frame");
-    assert_eq!((plain.width, plain.height), (300, 120));
-    assert_eq!(plain.color.len(), 300 * 120 * 4);
-    assert_ne!(plain.color, marked.color);
+    assert_eq!((plain.width(), plain.height()), (300, 120));
+    assert_eq!(plain.color().len(), 300 * 120 * 4);
+    assert_ne!(plain.color(), marked.color());
 }
 
 #[test]

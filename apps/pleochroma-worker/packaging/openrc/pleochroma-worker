@@ -23,10 +23,12 @@ pidfile="/run/${RC_SVCNAME}.pid"
 output_log="/var/log/pleochroma/worker.log"
 error_log="/var/log/pleochroma/worker.err"
 
-# Restart after a crash, five seconds apart, without a limit. (join also reconnects to
-# the coordinator by itself.)
+# Restart after a crash, five seconds apart, at most ten times within 120 seconds: a permanent
+# error (a mistyped flag, a missing certificate) then stops the service instead of filling the
+# log with usage pages for ever. (join also reconnects to the coordinator by itself.)
 respawn_delay=5
-respawn_max=0
+respawn_max=10
+respawn_period=120
 
 # join has no shutdown handler: SIGTERM ends it at once.
 retry="SIGTERM/10/SIGKILL/5"

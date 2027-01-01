@@ -2,6 +2,8 @@ import { ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { RetargetModel } from "../../models/retarget.slint";
 import { TipBox, FieldCaption } from "../tip_box.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
 
 // The target material: the picker, its resolved readout and the error line for a custom n_D
 // that did not parse. Sits in the dialog body's column, which spaces its sections 12 px apart.
@@ -47,6 +49,8 @@ export component TargetMaterialSection inherits VerticalLayout {
                     enabled: !RetargetModel.is_busy;
                     accessible-label: "Custom Refractive Index n_D";
                     edited => { RetargetModel.proposal_changed(); }
+                    // Enter ends the typing and applies nothing: the change is checked first.
+                    accepted => { KeyboardModel.take_enter(); }
                 }
             }
         }
@@ -65,13 +69,14 @@ export component TargetMaterialSection inherits VerticalLayout {
         accessible-role: AccessibleRole.groupbox;
         accessible-label: "Target: " + RetargetModel.target_material_name + ", n_D " + RetargetModel.target_material_ri + ", critical angle " + RetargetModel.target_critical_angle;
 
-        Tooltip { text: @markdown("The material the picker above resolves to: what this proposal actually retargets TO. The critical angle is the steepest angle at which light still stays inside the stone."); }
+        Tooltip { TooltipText { text: @markdown("The material the picker above resolves to: what this proposal actually retargets TO. The critical angle is the smallest angle of incidence, measured from the facet's normal, at which light is still kept inside the stone. Light that meets a facet at a smaller angle escapes through it."); } }
 
         target_row := HorizontalLayout {
             padding: 8px;
             spacing: 14px;
             Text { text: "Target:"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
-            Text { text: RetargetModel.target_material_name; font-size: 12px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+            // A long name gives way, so the index and the critical angle stay in the column.
+            Text { text: RetargetModel.target_material_name; font-size: 12px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
             Text { text: "n_D " + RetargetModel.target_material_ri; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
             Text { text: "critical " + RetargetModel.target_critical_angle; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
         }

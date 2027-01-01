@@ -3,7 +3,10 @@
 //! a remote worker (and a render job) traces the same scatterers the desktop does.
 
 use super::{remote::scene_state_from_snapshot, scene_snapshot::SceneSnapshot};
-use crate::bridge::{remote::inclusions_refusal, render_thread::RenderContext};
+use crate::bridge::{
+    remote::inclusions_refusal,
+    render_thread::{PlanesOwner, RenderContext},
+};
 use glam::Vec3;
 use pleochroma::{
     optics::{
@@ -19,7 +22,7 @@ use pleochroma_net::SceneState;
 use std::sync::Mutex;
 
 /// A custom material with silk along its c axis and a labradorite-like structure.
-fn silky_custom() -> GemMaterial {
+pub(in crate::bridge::export_thread) fn silky_custom() -> GemMaterial {
     let families = [Family {
         kind: FamilyKind::Needle,
         dir: CrystalDir::AlongC,
@@ -111,6 +114,27 @@ fn a_material_without_inclusions_and_a_ray_traced_scene_carry_none() {
         inclusions_refusal(true, &snapshot.material, &snapshot.effects),
         Ok(())
     );
+}
+
+/// The material's own set joins the record of a path-traced scene of the editor alone: not of a
+/// Ray-Traced scene, and not of one that shows a job's planes.
+#[test]
+fn the_materials_own_silk_joins_only_a_path_traced_scene_of_the_editor() {
+    let base = || RenderContext {
+        material_override: Some(silky_custom()),
+        ..RenderContext::default()
+    };
+    assert!(capture(base()).effects.material_inclusions.is_some());
+
+    let mut ray = base();
+    ray.engine.engine = RenderEngine::RayTraced;
+    assert!(capture(ray).effects.material_inclusions.is_none());
+
+    let job = RenderContext {
+        planes_owner: PlanesOwner::Job { job_id: 7 },
+        ..base()
+    };
+    assert!(capture(job).effects.material_inclusions.is_none());
 }
 
 #[test]

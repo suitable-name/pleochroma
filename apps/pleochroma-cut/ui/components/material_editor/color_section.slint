@@ -1,6 +1,6 @@
 import { Theme } from "../../theme.slint";
 import { PhysicscolorModel } from "../../models/physics_color.slint";
-import { BodyColorEditorModel } from "../../models/body_color_editor.slint";
+import { BodyColorEditorModel, ColorEditorHost } from "../../models/body_color_editor.slint";
 import { Zoning } from "../../models/zoning.slint";
 import { ActionButton } from "../chip_toggle.slint";
 import { SegmentPill } from "../pill_button.slint";
@@ -8,10 +8,10 @@ import { MaterialColorPresets } from "color_presets.slint";
 import { ChromophorePicker } from "chromophore_picker.slint";
 import { LchEditor } from "lch_editor.slint";
 
-// The Color area of the Gem Material Editor: Fantasy (the presets or a free pick, fitted to the
-// three bands) or Physics (host and elements, see `ChromophorePicker`). Switching keeps both
-// payloads: a recipe survives a trip through Fantasy, and a saved fantasy color survives a trip
-// through Physics.
+// The Color area of the Gem Material Editor: Fantasy (the swatches or a color from the color
+// editor, kept as seven bands or as one set of bands per direction) or Physics (host and
+// elements, see `ChromophorePicker`). Switching keeps both payloads: a recipe survives a trip
+// through Fantasy, and a saved fantasy color survives a trip through Physics.
 //
 // The physics editor is a cargo feature (`physical-color`). Without it the toggle and the recipe
 // section are hidden and the Fantasy controls always shown, even over a stored physics recipe
@@ -25,8 +25,9 @@ export component MaterialColorSection inherits VerticalLayout {
     // color row per direction in the editor below, so the material keeps its pleochroism.
     in property <int> optical_character_idx: 0;
 
-    // The fantasy mode's free color picker, inline under the preset row.
-    property <bool> fantasy_picker_open: false;
+    // Whether the color editor is open here, inline under the preset row.
+    property <bool> fantasy_picker_open: BodyColorEditorModel.open_host == ColorEditorHost.material-dialog;
+    changed optical_character_idx => { BodyColorEditorModel.dialog_character_changed(root.optical_character_idx); }
 
     spacing: 8px;
     if PhysicscolorModel.show_mode_toggle : HorizontalLayout {
@@ -103,21 +104,21 @@ export component MaterialColorSection inherits VerticalLayout {
         HorizontalLayout {
             spacing: 8px;
             alignment: start;
-            ActionButton {
-                width: 100px;
+            pick_button := ActionButton {
+                width: max(100px, self.natural_width);
                 height: 26px;
-                text: "Pick\u{2026}";
+                text: "Pick...";
                 hint: "Open the color editor: choose the tone, saturation and hue of the body color for a stone of this size (of each direction, for a material that shows two or three colors). Saving keeps the full color, not just the closest swatch.";
                 fill: Theme.surface-raised;
                 hover_fill: Theme.surface-control-hover;
                 font_size: 10px;
                 enabled: !Zoning.base_color_locked;
                 clicked => {
-                    root.fantasy_picker_open = !root.fantasy_picker_open;
                     if root.fantasy_picker_open {
-                        BodyColorEditorModel.target = 1;
+                        BodyColorEditorModel.close_requested(ColorEditorHost.material-dialog);
+                    } else {
                         BodyColorEditorModel.dialog_character_idx = root.optical_character_idx;
-                        BodyColorEditorModel.open_requested();
+                        BodyColorEditorModel.open_requested(ColorEditorHost.material-dialog);
                     }
                 }
             }
@@ -132,9 +133,10 @@ export component MaterialColorSection inherits VerticalLayout {
         }
         if root.fantasy_picker_open : LchEditor {
             enabled: !Zoning.base_color_locked;
+            host: ColorEditorHost.material-dialog;
             apply_hint: "Use this color for the material. Save the material to keep it.";
-            applied => { root.fantasy_picker_open = false; }
-            cancelled => { root.fantasy_picker_open = false; }
+            applied => { pick_button.focus(); }
+            cancelled => { pick_button.focus(); }
         }
     }
 

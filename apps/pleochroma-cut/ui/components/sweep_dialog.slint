@@ -4,31 +4,39 @@
 // and the numbers come from `gui::editor::sweep` (and the sweep itself from
 // `pleochroma_editor::sweep`).
 //
-// Mounted by `app.slint` inside a wrapping `FocusScope` while `SweepModel.dialog_open`
-// (Escape cancels a running sweep, else closes). The card is sized from the window, never
-// from its content, so a long table cannot raise the window's minimum size.
+// Escape cancels a running sweep or closes the dialog once idle. The card is sized from
+// the window, so a long table cannot raise the window's minimum size.
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { SweepModel } from "../models/sweep.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
 import { IconButton } from "icon_button.slint";
-import { SweepButton } from "sweep_dialog/sweep_button.slint";
+import { ActionButton } from "chip_toggle.slint";
 import { SweepForm } from "sweep_dialog/sweep_form.slint";
 import { SweepChart } from "sweep_dialog/sweep_chart.slint";
 import { SweepTable } from "sweep_dialog/sweep_table.slint";
 import { SweepTwoTier, SweepModePills } from "sweep_dialog/sweep_two_tier.slint";
+import { LiveText } from "live_text.slint";
 
-export component SweepDialog inherits Rectangle {
-    background: Theme.overlay-backdrop;
-
-    // A click beside the card closes it, unless a sweep is running (stop that with Cancel).
-    TouchArea {
-        clicked => {
-            if !SweepModel.running {
-                SweepModel.close_dialog();
-            }
+export component SweepDialog inherits ModalScope {
+    title: "Angle Sweep";
+    dismissed => {
+        if SweepModel.running {
+            SweepModel.cancel();
+        } else {
+            SweepModel.close_dialog();
         }
     }
+
+    // The width inside the card's scroll area. The readout and the legend flow in columns of
+    // it: a layout that depends on its own width is a binding loop.
+    property <length> room: min(root.width - 48px, 1000px) - 32px - 14px;
+
+    // A click beside the card closes it only while there is nothing to lose: no sweep runs and no
+    // results are shown.
+    closes_outside: !SweepModel.running && !SweepModel.has_results && !SweepModel.has_results_2d;
 
     Rectangle {
         width: min(root.width - 48px, 1000px);
@@ -41,7 +49,7 @@ export component SweepDialog inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        TouchArea {} // Isolate clicks inside the modal.
+        Shield {}
 
         VerticalLayout {
             padding: 16px;
@@ -97,6 +105,18 @@ export component SweepDialog inherits Rectangle {
             if SweepModel.mode == 0: VerticalLayout {
                 vertical-stretch: 1;
                 spacing: 10px;
+                // The form and the results scroll between the fixed header and the fixed footer:
+                // in a short window the body scrolls and Use This Angle, Copy CSV, Save CSV and
+                // Close stay in reach. A taller window gives the chart and the table the spare
+                // height as before.
+                ScrollView {
+                    vertical-stretch: 1;
+                    min-height: 80px;
+                    VerticalLayout {
+                        spacing: 10px;
+                        // The scroll bar lies over the right edge: without this room it covers the
+                        // chart's last angle in a short window, and a tap there does nothing.
+                        padding-right: 14px;
                 // 2. The form
                 SweepForm {}
 
@@ -105,6 +125,10 @@ export component SweepDialog inherits Rectangle {
                 // 3. The results
                 if SweepModel.has_results: VerticalLayout {
                     vertical-stretch: 1;
+                    // Enough for the title, the chart (two rows of pills, plot, axis, up to four
+                    // rows of legend, readout) and a table of a few rows: below this the body
+                    // scrolls instead of squeezing them.
+                    min-height: 460px;
                     spacing: 8px;
                     Text {
                         text: SweepModel.result_title;
@@ -114,12 +138,22 @@ export component SweepDialog inherits Rectangle {
                         overflow: elide;
                         accessible-role: AccessibleRole.text;
                     }
+                    if SweepModel.stale_text != "": LiveText {
+                        text: SweepModel.stale_text;
+                        color: Theme.accent-amber;
+                        wrap: word-wrap;
+                    }
                     // The chart takes two thirds of the spare height, the table one third.
-                    SweepChart { vertical-stretch: 2; }
+                    SweepChart {
+                        vertical-stretch: 2;
+                        wide: root.width >= 780px;
+                        room: root.room;
+                    }
                     SweepTable { vertical-stretch: 1; min-height: 100px; }
                 }
                 if !SweepModel.has_results: Rectangle {
                     vertical-stretch: 1;
+                    min-height: 80px;
                     Text {
                         width: 100%;
                         height: 100%;
@@ -131,6 +165,8 @@ export component SweepDialog inherits Rectangle {
                         wrap: word-wrap;
                         horizontal-alignment: center;
                         vertical-alignment: center;
+                    }
+                }
                     }
                 }
 
@@ -147,37 +183,46 @@ export component SweepDialog inherits Rectangle {
                         overflow: elide;
                         vertical-alignment: center;
                     }
-                    sweep-button-use-label := SweepButton {
+                    use_button := ActionButton {
+                        font_size: 12px;
+                        weight: 700;
+                        min-width: self.natural_width;
                         text: SweepModel.use_label;
-                        hint: SweepModel.selected_usable && !SweepModel.running
-                            ? "Make the selected angle the tier's angle. It is one change, and Undo takes it back."
-                            : (SweepModel.running
-                                ? "Wait for the sweep to finish, or cancel it."
-                                : "Select an angle first, in the table or on the chart. An angle that gives no stone cannot be used.");
+                        hint: "Make the selected angle the tier's angle. It is one change, and Undo takes it back.";
+                        reason: SweepModel.running
+                            ? "Wait for the sweep to finish, or cancel it."
+                            : (SweepModel.stale_text != "" ? SweepModel.stale_text : SweepModel.use_reason);
                         icon: @image-url("../icons/check.svg");
                         primary: true;
                         enabled: SweepModel.selected_usable && !SweepModel.running;
                         clicked => { SweepModel.use_selected(); }
                     }
-                    SweepButton {
+                    ActionButton {
+                        font_size: 12px;
+                        weight: 700;
+                        min-width: self.natural_width;
                         text: "Copy CSV";
-                        hint: SweepModel.has_results
-                            ? "Copy the table to the clipboard as comma-separated text, to paste into a spreadsheet."
-                            : "Run a sweep first: there is no table to copy yet.";
+                        hint: "Copy the table to the clipboard as comma-separated text, to paste into a spreadsheet.";
+                        reason: "Run a sweep first: there is nothing to copy yet.";
                         icon: @image-url("../icons/copy.svg");
                         enabled: SweepModel.has_results;
                         clicked => { SweepModel.copy_csv(); }
                     }
-                    SweepButton {
+                    ActionButton {
+                        font_size: 12px;
+                        weight: 700;
+                        min-width: self.natural_width;
                         text: "Save CSV...";
-                        hint: SweepModel.has_results
-                            ? "Save the table as a .csv file that a spreadsheet opens."
-                            : "Run a sweep first: there is no table to save yet.";
+                        hint: "Save the table as a .csv file that a spreadsheet opens.";
+                        reason: "Run a sweep first: there is nothing to save yet.";
                         icon: @image-url("../icons/save.svg");
                         enabled: SweepModel.has_results;
                         clicked => { SweepModel.save_csv(); }
                     }
-                    SweepButton {
+                    ActionButton {
+                        font_size: 12px;
+                        weight: 700;
+                        min-width: self.natural_width;
                         text: "Close";
                         hint: "Close the angle sweep. A sweep that is running is stopped. Escape does the same.";
                         clicked => { SweepModel.close_dialog(); }
@@ -186,7 +231,10 @@ export component SweepDialog inherits Rectangle {
             }
 
             // The Two Tiers mode: its own form, heat map and footer.
-            if SweepModel.mode == 1: SweepTwoTier { vertical-stretch: 1; }
+            if SweepModel.mode == 1: SweepTwoTier {
+                vertical-stretch: 1;
+                room: root.room;
+            }
         }
     }
 }

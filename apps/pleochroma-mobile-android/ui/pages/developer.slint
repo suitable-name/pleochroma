@@ -642,7 +642,7 @@ export component DeveloperPage inherits Rectangle {
                     alignment: start;
 
                     TonalButton {
-                        text: Developer.probe-running ? "GPU probe running…" : "Run GPU probe";
+                        text: Developer.probe-running ? "GPU probe running..." : "Run GPU probe";
                         enabled: Developer.probe-can-run && !Developer.probe-running;
                         clicked => {
                             Developer.probe-run();

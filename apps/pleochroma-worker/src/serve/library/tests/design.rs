@@ -2,9 +2,11 @@
 //! single-record and metadata-lookup side of the library protocol, as opposed to
 //! `tests::search`'s multi-row search/paging tests.
 
-use super::fixtures::populated_temp_db;
+use super::fixtures::{fresh_library_path, populated_temp_db};
 use crate::serve::library::handle_request;
-use pleochroma_net::library::{FrostedTierWire, LibraryRequest, LibraryResponse};
+use pleochroma_net::library::{
+    FrostedTierWire, LibraryRequest, LibraryResponse, RangeFilterWire, SortOrderWire,
+};
 use pleochroma_vault::{
     db::sqlite::Database,
     model::{
@@ -68,14 +70,7 @@ fn fetch_design_carries_the_stored_preview_material() {
 /// so this pins that each survives `to_record`/the wire, not merely that it exists.
 #[test]
 fn fetch_design_carries_the_stored_ratio_and_symmetry_fields() {
-    let path = std::env::temp_dir().join(format!(
-        "pleochroma-worker-library-ratio-test-{}-{}.sqlite",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = fresh_library_path("library-ratio");
     let path_str = path.to_str().unwrap();
     let db = Database::new(Some(path_str)).unwrap();
 
@@ -130,14 +125,7 @@ fn fetch_design_carries_the_stored_ratio_and_symmetry_fields() {
 /// selects these four columns and that `convert::to_record` maps them through.
 #[test]
 fn fetch_design_carries_the_stored_citation_and_shape_category_fields() {
-    let path = std::env::temp_dir().join(format!(
-        "pleochroma-worker-library-citation-test-{}-{}.sqlite",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = fresh_library_path("library-citation");
     let path_str = path.to_str().unwrap();
     let db = Database::new(Some(path_str)).unwrap();
 
@@ -260,14 +248,7 @@ fn filter_options_reports_the_seeded_shape_alongside_the_canonical_vocabulary() 
 /// file. The entry is built here, since `populated_temp_db` attaches only `schedule.pdf`.
 #[test]
 fn fetch_design_source_returns_the_attached_asc_files_exact_text() {
-    let path = std::env::temp_dir().join(format!(
-        "pleochroma-worker-library-source-test-{}-{}.sqlite",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = fresh_library_path("library-source");
     let path_str = path.to_str().unwrap();
     let db = Database::new(Some(path_str)).unwrap();
 
@@ -356,14 +337,7 @@ fn fetched_frosting(db: &Database, entry_id: i64) -> (Vec<FrostedTierWire>, Vec<
 /// the worker serves); a design without any reads as unfrosted on both.
 #[test]
 fn the_stored_frosting_reaches_a_remote_client_through_both_fetches() {
-    let path = std::env::temp_dir().join(format!(
-        "pleochroma-worker-library-frosting-test-{}-{}.sqlite",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = fresh_library_path("library-frosting");
     let path_str = path.to_str().unwrap();
     let db = Database::new(Some(path_str)).unwrap();
     let frosted_id = save_asc_entry(&db, "Frosted");
@@ -407,6 +381,221 @@ fn the_stored_frosting_reaches_a_remote_client_through_both_fetches() {
     std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
 }
 
+/// A concave design's stored tier and facet counts reach a remote client in the record, and
+/// a planar design reads `(0, 0)`. The mirror stores these counts instead of guessing them from
+/// the index text.
+#[test]
+fn a_concave_designs_stored_counts_reach_a_remote_client_in_the_record() {
+    let db = Database::new(Some(":memory:")).unwrap();
+    let save = |title: &str, tiers: u32, facets: u32| {
+        let entry_id = db
+            .save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: title.to_string(),
+                    url: format!("https://example.test/diagram/{title}"),
+                    design_id: String::new(),
+                },
+                "facetdiagrams.org",
+            )
+            .unwrap();
+        db.save_diagram_detail(
+            &FacetingDiagramDetail {
+                concave_tiers: tiers,
+                concave_facets: facets,
+                ..Default::default()
+            },
+            entry_id,
+        )
+        .unwrap();
+        entry_id
+    };
+    let scooped = save("Scooped", 2, 12);
+    let planar = save("Planar", 0, 0);
+    let counts = |entry_id: i64| {
+        let response = handle_request(&LibraryRequest::FetchDesign { entry_id }, &db);
+        let LibraryResponse::Design(record) = response else {
+            panic!("expected Design, got {response:?}");
+        };
+        (record.concave_tiers, record.concave_facets)
+    };
+    assert_eq!(counts(scooped), (2, 12));
+    assert_eq!(counts(planar), (0, 0));
+}
+
+/// A design saved together with its frosting is fetched with both and one revision token:
+/// the token of the fetched record is the `design_version` its search row carries, and
+/// it moves with the next save, so a client that keys on it sees the replace. The fetch reads the
+/// stamp, the record and the frosting in one snapshot (`Database::read_design_snapshot`, whose
+/// race is pinned in the vault).
+#[test]
+fn a_design_saved_with_its_frosting_is_fetched_with_both_under_one_token() {
+    let db = Database::new(Some(":memory:")).unwrap();
+    let entry = |title: &str| FacetingDiagramEntry {
+        title: title.to_string(),
+        url: "https://example.test/diagram/frosted".to_string(),
+        design_id: String::new(),
+    };
+    let detail = FacetingDiagramDetail {
+        page_url: "https://example.test/diagram/frosted".to_string(),
+        ..Default::default()
+    };
+    let entry_id = db
+        .save_design_with_frosting(
+            &entry("Frosted"),
+            &detail,
+            &[StoredTierFrosting::whole(2)],
+            "facetdiagrams.org",
+            None,
+        )
+        .unwrap();
+
+    let fetch = |db: &Database| {
+        let LibraryResponse::Design(record) =
+            handle_request(&LibraryRequest::FetchDesign { entry_id }, db)
+        else {
+            panic!("expected Design");
+        };
+        *record
+    };
+    let first = fetch(&db);
+    assert_eq!(
+        first.frosting,
+        [FrostedTierWire {
+            tier: 2,
+            facets: Vec::new()
+        }]
+    );
+    assert_ne!(first.version, [0u8; 32], "the stamp read");
+    let LibraryResponse::SearchResults { items, .. } = handle_request(
+        &LibraryRequest::Search {
+            query: String::new(),
+            shape_filter: "All".to_string(),
+            gear_filter: "All".to_string(),
+            range: RangeFilterWire::default(),
+            order: SortOrderWire::default(),
+            tag_filter: None,
+        },
+        &db,
+    ) else {
+        panic!("expected SearchResults");
+    };
+    assert_eq!(items[0].design_version, first.version);
+
+    // The next replace, with another frosting, moves the token together with the frosting.
+    db.save_design_with_frosting(&entry("Frosted"), &detail, &[], "facetdiagrams.org", None)
+        .unwrap();
+    let second = fetch(&db);
+    assert_ne!(second.version, first.version);
+    assert_eq!(second.frosting, Vec::new());
+}
+
+/// A file over the reply limit is refused from its stored size, before the BLOB is
+/// loaded, with an error naming that size; a file at the limit is served. The default limit is
+/// 64 MiB, below the transport's frame cap, so the peer gets a reply instead of a closed
+/// connection.
+#[test]
+fn a_file_over_the_reply_limit_is_refused_with_an_error_naming_its_size() {
+    use crate::serve::library::handlers::{
+        LIBRARY_ERROR_CODE, MAX_FILE_REPLY_BYTES, load_attachment_within,
+    };
+
+    let db = Database::new(Some(":memory:")).unwrap();
+    let entry_id = save_asc_entry(&db, "Big");
+    let LibraryResponse::Design(record) =
+        handle_request(&LibraryRequest::FetchDesign { entry_id }, &db)
+    else {
+        panic!("expected Design");
+    };
+    let attachment = &record.attachments[0];
+    let size = attachment.size;
+
+    let error = load_attachment_within(&db, attachment.id, size - 1).unwrap_err();
+    assert_eq!(error.code, LIBRARY_ERROR_CODE);
+    assert!(
+        error.message.contains(&size.to_string()),
+        "{}",
+        error.message
+    );
+
+    let (name, content) = load_attachment_within(&db, attachment.id, size)
+        .unwrap()
+        .expect("a file at the limit is served");
+    assert_eq!(name, "Big.asc");
+    assert_eq!(u64::try_from(content.len()).unwrap(), size);
+
+    assert!(
+        load_attachment_within(&db, attachment.id + 1_000, 0)
+            .unwrap()
+            .is_none(),
+        "an unknown id is not a refusal"
+    );
+    assert!(MAX_FILE_REPLY_BYTES < u64::from(pleochroma_net::framing::MAX_FRAME_LEN));
+
+    // Through the request path, under the real limit, the file is served as before.
+    let response = handle_request(
+        &LibraryRequest::FetchAttachment {
+            attachment_id: attachment.id,
+        },
+        &db,
+    );
+    assert!(matches!(response, LibraryResponse::Attachment { .. }));
+}
+
+/// A `FetchDesign` token taken before a frosting or preview-material write is stale after it:
+/// both are part of the record, so a client that keys on the token refetches, and a
+/// search row's `design_version` moves with it. A write that changes nothing keeps the token.
+#[test]
+fn a_token_taken_before_a_frosting_or_material_write_is_stale_after_it() {
+    let db = Database::new(Some(":memory:")).unwrap();
+    let entry_id = save_asc_entry(&db, "Moving");
+    let token = |db: &Database| {
+        let LibraryResponse::Design(record) =
+            handle_request(&LibraryRequest::FetchDesign { entry_id }, db)
+        else {
+            panic!("expected Design");
+        };
+        *record
+    };
+
+    let before = token(&db);
+    db.set_diagram_frosting(entry_id, &[StoredTierFrosting::whole(1)])
+        .unwrap();
+    let after_frosting = token(&db);
+    assert_ne!(after_frosting.version, before.version, "frosting moved it");
+    assert_eq!(after_frosting.frosting.len(), 1);
+
+    db.set_diagram_frosting(entry_id, &[StoredTierFrosting::whole(1)])
+        .unwrap();
+    assert_eq!(
+        token(&db).version,
+        after_frosting.version,
+        "the same frosting again keeps the token"
+    );
+
+    db.set_preview_material(
+        entry_id,
+        "Ruby",
+        None,
+        pleochroma_vault::model::preview::PreviewMaterialSource::DesignFile,
+    )
+    .unwrap();
+    let after_material = token(&db);
+    assert_ne!(after_material.version, after_frosting.version, "material");
+
+    db.set_preview_material(
+        entry_id,
+        "Sapphire",
+        None,
+        pleochroma_vault::model::preview::PreviewMaterialSource::RefractiveIndex,
+    )
+    .unwrap();
+    assert_ne!(
+        token(&db).version,
+        after_material.version,
+        "another material"
+    );
+}
+
 /// A design with SOME attachment but no `.asc` among them (the `populated_temp_db`
 /// fixture: only `schedule.pdf`) has no genuine source text to send --
 /// `DesignSourceNotAvailable`, not `NotFound` (the entry itself is real).
@@ -441,14 +630,7 @@ fn fetch_design_source_for_an_unknown_entry_is_not_found() {
 /// and a design without one is `DesignNativeNotAvailable`, an unknown id `NotFound`.
 #[test]
 fn fetch_design_native_returns_the_attachment_bytes_verbatim() {
-    let path = std::env::temp_dir().join(format!(
-        "pleochroma-worker-library-native-test-{}-{}.sqlite",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = fresh_library_path("library-native");
     let path_str = path.to_str().unwrap();
     let db = Database::new(Some(path_str)).unwrap();
 

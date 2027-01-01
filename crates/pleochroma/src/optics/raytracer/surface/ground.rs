@@ -35,6 +35,7 @@ use crate::optics::{
         NUM_CHANNELS,
         camera::Ray,
         environment::sample_environment_for_nee,
+        intersect::leaving_origin,
         intersect_stone::intersect_stone_soa,
         refraction::{
             BounceRefractionGeometry, R_UNPOL_SELECT_MAX, R_UNPOL_SELECT_MIN, RayMaterialContext,
@@ -238,10 +239,6 @@ impl GroundCtx {
     /// Draws one event from the uniform numbers `(u1, u2)` of the micro-normal and `u_branch` of
     /// the branch.
     #[must_use]
-    #[expect(
-        clippy::option_if_let_else,
-        reason = "both branches build a whole sample; map_or_else would bury them in closures"
-    )]
     pub fn sample(&self, u1: f32, u2: f32, u_branch: f32) -> GroundSample {
         let i = self.i;
         let reflect = u_branch < self.r_sel;
@@ -258,21 +255,8 @@ impl GroundCtx {
             refract_about(i, m, self.n1, self.n2)
         };
         let valid = outgoing.filter(|o| c > 0.0 && if reflect { o.z > 0.0 } else { o.z < 0.0 });
-        if let Some(o) = valid {
-            let o = o.normalize();
-            let fresnel = fresnel_unpolarized(self.n1, self.n2, c);
-            let masking = self.lobe.g2(i, o) / self.lobe.g1(i);
-            GroundSample {
-                dir: self.frame.to_world(o).normalize(),
-                crossed: !reflect,
-                reflect_branch: reflect,
-                weight: self.branch_energy(fresnel, reflect) * masking * self.compensation,
-                branch_prob,
-                pdf: self.density(o, m, c, reflect),
-                valid: true,
-            }
-        } else {
-            GroundSample {
+        valid.map_or_else(
+            || GroundSample {
                 dir: self.frame.to_world(Vec3::new(-i.x, -i.y, i.z)).normalize(),
                 crossed: false,
                 reflect_branch: reflect,
@@ -280,8 +264,22 @@ impl GroundCtx {
                 branch_prob,
                 pdf: 0.0,
                 valid: false,
-            }
-        }
+            },
+            |o| {
+                let o = o.normalize();
+                let fresnel = fresnel_unpolarized(self.n1, self.n2, c);
+                let masking = self.lobe.g2(i, o) / self.lobe.g1(i);
+                GroundSample {
+                    dir: self.frame.to_world(o).normalize(),
+                    crossed: !reflect,
+                    reflect_branch: reflect,
+                    weight: self.branch_energy(fresnel, reflect) * masking * self.compensation,
+                    branch_prob,
+                    pdf: self.density(o, m, c, reflect),
+                    valid: true,
+                }
+            },
+        )
     }
 
     /// Evaluates the lobe for a given outgoing direction `o_world` on the branch `reflect`: the
@@ -324,6 +322,26 @@ impl GroundCtx {
     }
 }
 
+/// What [`nee_contribution_ground`] reads about one ground event: the NEE context, the lobe of the
+/// event, the branch, the surface point, the wavelength comb and the RNG state of the light sample.
+#[derive(Clone, Copy)]
+pub(crate) struct GroundNee<'a> {
+    /// The per-trace NEE inputs.
+    pub(crate) nee: NeeContext<'a>,
+    /// The ground event whose lobe is evaluated at the light direction.
+    pub(crate) ground: &'a GroundCtx,
+    /// Whether the branch drawn was reflection.
+    pub(crate) reflect: bool,
+    /// The surface point the shadow probe starts from.
+    pub(crate) origin: Vec3,
+    /// The wavelengths of the comb, nanometres.
+    pub(crate) lambdas: &'a [f32; NUM_CHANNELS],
+    /// The per-path RNG seed.
+    pub(crate) rng_seed: u32,
+    /// The bounce index.
+    pub(crate) bounce: u32,
+}
+
 /// Next-event estimation for the two ground outcomes whose direction lands on the EXTERIOR side
 /// of the gem (a reflection while outside, a transmission while inside).
 ///
@@ -332,28 +350,26 @@ impl GroundCtx {
 /// and the branch-conditional density [`GroundCtx::eval`] returns and the MIS weight is the
 /// balance heuristic of the light density against `p`. A concave stone casts a shadow probe.
 /// Draws from the two environment-direction RNG streams.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the lobe joined the NEE inputs of the Lambertian version (context, surface point, \
-              light-sample RNG state, the branch's own throughput and the output radiance)"
-)]
 pub(crate) fn nee_contribution_ground(
-    nee: NeeContext<'_>,
-    ground: &GroundCtx,
-    reflect: bool,
-    origin: Vec3,
-    lambdas: &[f32; NUM_CHANNELS],
-    rng_seed: u32,
-    bounce: u32,
+    event: &GroundNee<'_>,
     stokes: &[StokesVector; NUM_CHANNELS],
     radiance: &mut [f32; NUM_CHANNELS],
 ) {
+    let GroundNee {
+        nee,
+        ground,
+        reflect,
+        origin,
+        lambdas,
+        rng_seed,
+        bounce,
+    } = *event;
     if !nee.enabled {
         return;
     }
     let u0 = unit_draw(rng_seed, bounce, FROSTED_NEE_ENV_DIR_U_STREAM);
     let u1 = unit_draw(rng_seed, bounce, FROSTED_NEE_ENV_DIR_V_STREAM);
-    let Some(sample) = sample_environment_for_nee(nee.environment, u0, u1) else {
+    let Some(sample) = sample_environment_for_nee(nee.environment, nee.sun_key_dir, u0, u1) else {
         return;
     };
     // A direction behind the surface (or off the lobe) has no density here; the BSDF-sampled
@@ -363,7 +379,7 @@ pub(crate) fn nee_contribution_ground(
     };
     if !nee.tools.is_empty() {
         let probe = Ray {
-            origin: origin + sample.dir * 1e-4,
+            origin: leaving_origin(origin, sample.dir, nee.plane_soa),
             dir: sample.dir,
         };
         if intersect_stone_soa(probe, nee.plane_soa, nee.plane_soa.len(), nee.tools).is_some() {
@@ -376,10 +392,39 @@ pub(crate) fn nee_contribution_ground(
     }
     let common = eval.weight * eval.pdf * mis_weight / sample.pdf;
     for k in 0..NUM_CHANNELS {
-        let env_k = sample.radiance(lambdas[k]);
+        let env_k = sample.radiance(lambdas[k], &nee.spectral_bases[k]);
         let contribution = stokes[k].intensity() * common * env_k;
         radiance[k] += contribution;
     }
+}
+
+/// What [`apply_ground_bounce`] reads about one ground bounce: the material context and the
+/// refraction geometry, the facet and the ray meeting it, the lobe, the gem side, the RNG
+/// identity and the NEE inputs.
+#[derive(Clone, Copy)]
+pub(crate) struct GroundBounce<'a> {
+    /// The material context of the ray.
+    pub(crate) ctx: &'a RayMaterialContext<'a>,
+    /// The refraction geometry of this bounce.
+    pub(crate) geo: &'a BounceRefractionGeometry,
+    /// The facet's outward normal turned to face the medium the ray is in.
+    pub(crate) normal: Vec3,
+    /// The propagation direction of the ray.
+    pub(crate) k_in: Vec3,
+    /// The hit point on the facet.
+    pub(crate) hit_point: Vec3,
+    /// The facet's lobe.
+    pub(crate) params: GroundParams,
+    /// Whether the ray is inside the gem before the event.
+    pub(crate) inside_gem: bool,
+    /// The per-path RNG seed.
+    pub(crate) rng_seed: u32,
+    /// The bounce index.
+    pub(crate) bounce: u32,
+    /// The per-trace NEE inputs.
+    pub(crate) nee: NeeContext<'a>,
+    /// The wavelengths of the comb, nanometres.
+    pub(crate) lambdas: &'a [f32; NUM_CHANNELS],
 }
 
 /// The GGX counterpart of `scattering::frosted::apply_frosted_bounce`, with the same contract:
@@ -400,25 +445,25 @@ pub(crate) fn nee_contribution_ground(
 /// NEE is eligible exactly for the outcomes that end outside the gem: a reflection while
 /// outside, a transmission while inside. An entry through a ground facet is not NEE-sampled (the
 /// light sample would have to find the exit facet).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bundles ctx/geo like the polished dispatch; nee/lambdas/radiance are the HDR-map NEE \
-              inputs/output; the rest is the facet event and the per-ray state a bounce mutates"
-)]
 pub(crate) fn apply_ground_bounce(
-    ctx: &RayMaterialContext,
-    geo: &BounceRefractionGeometry,
-    normal: Vec3,
-    (k_in, hit_point): (Vec3, Vec3),
-    params: GroundParams,
-    inside_gem: bool,
-    (rng_seed, bounce): (u32, u32),
+    event: &GroundBounce<'_>,
     stokes: &mut [StokesVector; NUM_CHANNELS],
     path_pdf: &mut [f32; NUM_CHANNELS],
-    nee: NeeContext<'_>,
-    lambdas: &[f32; NUM_CHANNELS],
     radiance: &mut [f32; NUM_CHANNELS],
 ) -> (Vec3, bool, Option<bool>, Option<f32>) {
+    let GroundBounce {
+        ctx,
+        geo,
+        normal,
+        k_in,
+        hit_point,
+        params,
+        inside_gem,
+        rng_seed,
+        bounce,
+        nee,
+        lambdas,
+    } = *event;
     let u1 = unit_draw(rng_seed, bounce, FROSTED_DIR_U_STREAM);
     let u2 = unit_draw(rng_seed, bounce, FROSTED_DIR_V_STREAM);
     let u_branch = unit_draw(rng_seed, bounce, FRESNEL_BRANCH_STREAM);
@@ -429,13 +474,15 @@ pub(crate) fn apply_ground_bounce(
     let exterior = sample.reflect_branch != inside_gem;
     if nee.enabled && exterior {
         nee_contribution_ground(
-            nee,
-            &ground,
-            sample.reflect_branch,
-            hit_point,
-            lambdas,
-            rng_seed,
-            bounce,
+            &GroundNee {
+                nee,
+                ground: &ground,
+                reflect: sample.reflect_branch,
+                origin: hit_point,
+                lambdas,
+                rng_seed,
+                bounce,
+            },
             stokes,
             radiance,
         );
@@ -450,12 +497,37 @@ pub(crate) fn apply_ground_bounce(
         // polished entry.
         unit_draw(rng_seed, bounce, BIREFRINGENT_SPLIT_STREAM) < 0.5
     });
-    let pending =
-        (nee.enabled && exterior && sample.valid && sample.pdf > 0.0).then_some(sample.pdf);
+    let pending = ground_light_mis_carry(nee.enabled && exterior, sample.valid, sample.pdf);
     (
         sample.dir,
         inside_gem != sample.crossed,
         mode_update,
         pending,
     )
+}
+
+/// The ground event's pending light-MIS carry: the density of the sampled direction when NEE
+/// applies (`eligible`) and the sample is valid with a positive density, else `None`.
+///
+/// A density of 0 (an underflowed lobe on a valid sample) carries nothing: the GPU encodes "no
+/// carry" as 0, so there the escape takes weight 1, and the CPU must too instead of weighing it
+/// `balance_heuristic(0, light)`.
+#[must_use]
+pub(crate) fn ground_light_mis_carry(eligible: bool, valid: bool, pdf: f32) -> Option<f32> {
+    (eligible && valid && pdf > 0.0).then_some(pdf)
+}
+
+#[cfg(test)]
+mod light_mis_carry_tests {
+    use super::ground_light_mis_carry;
+
+    /// A valid ground sample whose lobe density is 0 carries nothing (the GPU's "no carry"),
+    /// so the escape is weighed 1 on both sides; a positive density is carried unchanged.
+    #[test]
+    fn a_ground_sample_of_density_zero_carries_no_light_mis_weight() {
+        assert_eq!(ground_light_mis_carry(true, true, 0.0), None);
+        assert_eq!(ground_light_mis_carry(true, true, 0.25), Some(0.25));
+        assert_eq!(ground_light_mis_carry(false, true, 0.25), None);
+        assert_eq!(ground_light_mis_carry(true, false, 0.25), None);
+    }
 }

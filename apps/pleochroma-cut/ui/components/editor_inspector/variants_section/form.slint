@@ -1,0 +1,153 @@
+// The small form above the Variants list: save a new variant, rename one, change its note, or
+// ask before deleting one. What it shows depends on `VariantsModel.form_mode`.
+import { LineEdit } from "std-widgets.slint";
+import { TipBox } from "../../tip_box.slint";
+import { Theme } from "../../../theme.slint";
+import { VariantsModel } from "../../../models/variants.slint";
+import { TipButton } from "../../compact_controls.slint";
+import { FormRow } from "../form_row.slint";
+
+export component VariantForm inherits Rectangle {
+    // Cancel or Escape.
+    callback cancelled();
+    // Whether a control of the form holds the keyboard. The section keeps the last answer: a
+    // form that goes reports nothing.
+    callback holding(bool);
+    property <int> mode: VariantsModel.form_mode;
+    // The two fields stand under an `if` each, so they report here; a field that is not drawn
+    // does not count.
+    property <bool> name_held;
+    property <bool> note_held;
+    property <bool> holds: ((root.mode == 1 || root.mode == 2) && root.name_held)
+        || ((root.mode == 1 || root.mode == 3) && root.note_held) || ok_button.held || cancel_button.held;
+    // What the confirm button does in each mode: 1 save, 2 rename, 3 note, 4 delete.
+    property <string> ok_hint: VariantsModel.form_mode == 1
+        ? "Keep a variant with this name and note."
+        : (VariantsModel.form_mode == 2
+            ? "Give the variant this name."
+            : (VariantsModel.form_mode == 3
+                ? "Keep this note on the variant."
+                : "Delete the variant for good. It cannot be brought back."));
+
+    // At mode 0 the form is about to go: what it held a moment ago is the answer that counts.
+    changed holds => { if root.mode != 0 { root.holding(self.holds); } }
+    // The delete question has no field: it rests on Cancel, the safe answer.
+    function rest() {
+        if root.mode == 4 {
+            cancel_button.focus();
+        }
+    }
+    init => {
+        root.rest();
+        root.holding(root.holds);
+    }
+    changed mode => { root.rest(); }
+
+    background: Theme.bg-input;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.border-medium;
+    // The form is as tall as what it holds, whatever the layout around it does.
+    min-height: form_column.preferred-height;
+    max-height: form_column.preferred-height;
+
+    // The text fields hand Escape up to this scope (a field itself has no key callback), so
+    // Escape cancels the form from either field.
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+
+        form_column := VerticalLayout {
+            padding: 8px;
+            spacing: 6px;
+
+            Text {
+                text: VariantsModel.form_title;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+            if VariantsModel.form_hint != "": Text {
+                text: VariantsModel.form_hint;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+            if VariantsModel.form_mode == 1 || VariantsModel.form_mode == 2: variant_name_row := FormRow {
+                label: "Name";
+                label_width: 48px;
+                tooltip: "A name you will recognize, up to 80 characters. Two variants may share a name.";
+                variant_name_field_hint := TipBox {
+                    hint: variant_name_row.tooltip;
+                    LineEdit {
+                        text <=> VariantsModel.form_name;
+                        enabled: !VariantsModel.busy;
+                        accessible-label: "Variant Name";
+                        accessible-description: variant_name_field_hint.said;
+                        accepted => { VariantsModel.submit_form(); }
+                        // A focus taken during creation runs no `changed has-focus`.
+                        init => {
+                            self.focus();
+                            root.name_held = self.has-focus;
+                        }
+                        changed has-focus => { root.name_held = self.has-focus; }
+                    }
+                }
+            }
+            if VariantsModel.form_mode == 1 || VariantsModel.form_mode == 3: variant_note_row := FormRow {
+                label: "Note";
+                label_width: 48px;
+                tooltip: "Optional: why you keep this design, for\nexample steeper crown. Up to 400 characters.";
+                variant_note_field_hint := TipBox {
+                    hint: variant_note_row.tooltip;
+                    LineEdit {
+                        text <=> VariantsModel.form_note;
+                        enabled: !VariantsModel.busy;
+                        placeholder-text: "Optional, for example: steeper crown";
+                        accessible-label: "Variant Note";
+                        accessible-description: variant_note_field_hint.said;
+                        accepted => { VariantsModel.submit_form(); }
+                        init => {
+                            if VariantsModel.form_mode == 3 {
+                                self.focus();
+                            }
+                            root.note_held = self.has-focus;
+                        }
+                        changed has-focus => { root.note_held = self.has-focus; }
+                    }
+                }
+            }
+            if VariantsModel.form_error != "": Text {
+                text: VariantsModel.form_error;
+                font-size: 10px;
+                color: Theme.danger;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                ok_button := TipButton {
+                    text: VariantsModel.form_ok;
+                    hint: root.ok_hint;
+                    primary: true;
+                    enabled: !VariantsModel.busy;
+                    clicked => { VariantsModel.submit_form(); }
+                }
+                cancel_button := TipButton {
+                    text: "Cancel";
+                    hint: "Close this form without changing anything. Escape does the same.";
+                    clicked => { root.cancelled(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+}

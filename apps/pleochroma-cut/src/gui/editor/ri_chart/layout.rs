@@ -3,17 +3,11 @@
 //! directly.
 
 use pleochroma_cut_core::{MaterialCatalogue, MaterialKind};
-use pleochroma_editor::ri_range::RiGridRow;
-use std::fmt::Write as _;
+use pleochroma_editor::ri_range::{RiGridRow, RiRange};
+use std::{fmt::Write as _, sync::LazyLock};
 
-/// The lowest index on the axis (the grid starts here).
-pub(super) const RI_MIN: f64 = 1.40;
-
-/// The highest index on the axis (the grid ends here).
-pub(super) const RI_MAX: f64 = 2.70;
-
-/// The label rows under the plot; a tick's name sits in one of them.
-pub(super) const LABEL_ROWS: usize = 4;
+/// The ends of the axis are the ends of the traced grid.
+pub(super) use pleochroma_editor::ri_range::{GRID_FIRST_N as RI_MIN, GRID_LAST_N as RI_MAX};
 
 /// Two labels in one row start at least this far apart, in pixels. A name closer than that to
 /// the one before it in every row is left to the chips.
@@ -47,8 +41,13 @@ pub(super) struct BuiltIn {
 }
 
 /// The built-in materials whose index is on the axis, by rising index. A custom material is not
-/// among them: the chart draws no tick for it.
-pub(super) fn built_in_materials() -> Vec<BuiltIn> {
+/// among them: the chart draws no tick for it. The list is constant and built once.
+pub(super) fn built_in_materials() -> &'static [BuiltIn] {
+    static BUILT_IN: LazyLock<Vec<BuiltIn>> = LazyLock::new(list_built_ins);
+    &BUILT_IN
+}
+
+fn list_built_ins() -> Vec<BuiltIn> {
     let mut materials: Vec<BuiltIn> = MaterialCatalogue::build(&[])
         .entries()
         .iter()
@@ -102,25 +101,70 @@ pub(super) fn line_commands(rows: &[RiGridRow], figure: impl Fn(&RiGridRow) -> f
     out
 }
 
-/// The grid row nearest to `n`, for the figures printed under the chart.
-pub(super) fn nearest_row(rows: &[RiGridRow], n: f64) -> Option<&RiGridRow> {
-    rows.iter()
-        .min_by(|a, b| (a.n - n).abs().total_cmp(&(b.n - n).abs()))
+/// The traced row nearest to `n`, the design's own row included; the own row wins a tie.
+pub(super) fn nearest_row(range: &RiRange, n: f64) -> &RiGridRow {
+    range.rows.iter().fold(&range.own, |best, row| {
+        if (row.n - n).abs() < (best.n - n).abs() {
+            row
+        } else {
+            best
+        }
+    })
+}
+
+/// The width of a tick label while the drawn one is not known, in pixels.
+pub(super) fn estimated_label_px(name: &str) -> f64 {
+    count_f64(name.chars().count()) * LABEL_CHAR_PX
+}
+
+/// Stores the drawn width of name `index` in `widths`, one entry for each of the `names` (a list
+/// of another length starts anew).
+///
+/// `true` when every width is there and this one is new or has changed. An index outside the
+/// list stores nothing.
+pub(super) fn note_width(
+    widths: &mut Vec<Option<f64>>,
+    names: usize,
+    index: i32,
+    width: f64,
+) -> bool {
+    if widths.len() != names {
+        widths.clear();
+        widths.resize(names, None);
+    }
+    let Some(slot) = usize::try_from(index)
+        .ok()
+        .and_then(|index| widths.get_mut(index))
+    else {
+        return false;
+    };
+    if slot.is_some_and(|old| old.to_bits() == width.to_bits()) {
+        return false;
+    }
+    *slot = Some(width);
+    widths.iter().all(Option::is_some)
 }
 
 /// The label row of each tick, or `None` for a name folded into the chips.
 ///
-/// `ticks` are `(x in pixels, name length in characters)` by rising x. A name goes to the first
+/// `ticks` are `(x in pixels, text width in pixels)` by rising x, `strip_px` the width of the
+/// strip the names stand in, `rows` the number of label rows under the plot. A name starts where
+/// the plot draws it: right of its tick, but pulled left so that it ends inside the strip (the
+/// `x` of the name in `ri_chart_plot.slint`, the partner of this function). It goes to the first
 /// row where it clears the previous name by [`LABEL_GAP_PX`] and starts at least
 /// [`MIN_LABEL_START_GAP_PX`] after it; when no row has room it is folded.
-pub(super) fn label_rows(ticks: &[(f64, usize)]) -> Vec<Option<usize>> {
+pub(super) fn label_rows(
+    ticks: &[(f64, f64)],
+    strip_px: f64,
+    rows: usize,
+) -> Vec<Option<usize>> {
     // Per row: where the last label starts and where it ends.
-    let mut last: [Option<(f64, f64)>; LABEL_ROWS] = [None; LABEL_ROWS];
+    let mut last: Vec<Option<(f64, f64)>> = vec![None; rows];
     ticks
         .iter()
-        .map(|&(x, chars)| {
-            let start = x + LABEL_INDENT_PX;
-            let end = count_f64(chars).mul_add(LABEL_CHAR_PX, start);
+        .map(|&(x, width)| {
+            let start = (x + LABEL_INDENT_PX).min(strip_px - width);
+            let end = start + width;
             let row = last.iter().position(|slot| {
                 slot.is_none_or(|(prev_start, prev_end)| {
                     start >= prev_end + LABEL_GAP_PX && start >= prev_start + MIN_LABEL_START_GAP_PX
@@ -138,10 +182,6 @@ pub(super) fn chip_width_px(text: &str) -> f64 {
 }
 
 /// A small count as a float (character counts are far below 2^52).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a character count is far below the range where f64 loses integers"
-)]
 const fn count_f64(count: usize) -> f64 {
     count as f64
 }
@@ -185,6 +225,21 @@ pub(super) fn join_names(names: &[String], cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pleochroma_editor::ri_range::{
+        GRID_FIRST_N, GRID_LAST_N, GRID_STEPS, THRESHOLD_VERSION,
+    };
+
+    /// A trace with the own index `own` and grid rows at `rows`, without bounds.
+    fn traced(own: f64, rows: &[f64]) -> RiRange {
+        RiRange {
+            n0: own,
+            own: row(own, 0.0),
+            rows: rows.iter().map(|&n| row(n, 0.0)).collect(),
+            n_low: None,
+            n_high: None,
+            threshold_version: THRESHOLD_VERSION,
+        }
+    }
 
     fn row(n: f64, windowing_tilt: f32) -> RiGridRow {
         RiGridRow {
@@ -197,12 +252,31 @@ mod tests {
     }
 
     #[test]
-    fn the_axis_runs_from_1_40_to_2_70() {
-        assert!(x_percent(RI_MIN).abs() < 1e-9);
-        assert!((x_percent(RI_MAX) - 100.0).abs() < 1e-9);
+    fn every_grid_index_has_its_own_place_on_the_axis() {
+        let last = f64::from(GRID_STEPS - 1);
+        let places: Vec<f64> = (0..GRID_STEPS)
+            .map(|i| x_percent((GRID_LAST_N - GRID_FIRST_N).mul_add(f64::from(i) / last, GRID_FIRST_N)))
+            .collect();
+        assert!(places[0].abs() < 1e-9);
+        assert!((places[places.len() - 1] - 100.0).abs() < 1e-9);
+        assert!(places.windows(2).all(|pair| pair[0] < pair[1]), "{places:?}");
         assert!((x_percent(2.05) - 50.0).abs() < 1e-9);
         // Off the axis clamps.
         assert!(x_percent(1.0).abs() < 1e-9 && (x_percent(3.0) - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn names_use_as_many_rows_as_the_plot_has() {
+        let crowded: Vec<(f64, f64)> = (0..5).map(|i| (f64::from(i) * 10.0, 40.0)).collect();
+        for (rows, expected) in [
+            (4, [Some(0), Some(1), Some(2), Some(3), None]),
+            (2, [Some(0), Some(1), None, None, None]),
+            (1, [Some(0), None, None, None, None]),
+            (0, [None; 5]),
+        ] {
+            assert_eq!(label_rows(&crowded, 2000.0, rows), expected, "{rows} rows");
+        }
+        assert_eq!(label_rows(&[], 2000.0, 4), [] as [Option<usize>; 0]);
     }
 
     #[test]
@@ -230,9 +304,22 @@ mod tests {
 
     #[test]
     fn the_nearest_row_is_found() {
-        let rows = [row(1.40, 0.0), row(1.63, 0.0), row(1.70, 0.0)];
-        assert!((nearest_row(&rows, 1.64).expect("a row").n - 1.63).abs() < 1e-9);
-        assert!(nearest_row(&[], 1.5).is_none());
+        let grid: &[f64] = &[1.40, 1.63, 1.70];
+        let cases: [(f64, &[f64], f64, f64); 4] = [
+            (1.768, grid, 1.64, 1.63),
+            (1.768, grid, 1.77, 1.768),
+            (1.5, &[1.75], 1.625, 1.5),
+            (1.768, &[], 1.5, 1.768),
+        ];
+        for (own, rows, n, found) in cases {
+            let range = traced(own, rows);
+            assert!((nearest_row(&range, n).n - found).abs() < 1e-9, "{own} {n}");
+        }
+    }
+
+    #[test]
+    fn the_built_in_materials_are_listed_once() {
+        assert!(std::ptr::eq(built_in_materials(), built_in_materials()));
     }
 
     #[test]
@@ -256,24 +343,57 @@ mod tests {
     fn labels_use_the_first_free_row_and_fold_when_every_row_is_taken() {
         // Five eight-character names (40 px wide) 10 px apart: the first ends at 43 px, so the
         // fifth, starting at 43 px, needs 49 px in row 0 and is behind every row: it is folded.
-        let crowded: Vec<(f64, usize)> = (0..5).map(|i| (f64::from(i) * 10.0, 8)).collect();
+        let crowded: Vec<(f64, f64)> = (0..5).map(|i| (f64::from(i) * 10.0, 40.0)).collect();
         assert_eq!(
-            label_rows(&crowded),
+            label_rows(&crowded, 2000.0, 4),
             vec![Some(0), Some(1), Some(2), Some(3), None]
         );
         // Far apart, they all share the first row.
-        let spread: Vec<(f64, usize)> = (0..4).map(|i| (f64::from(i) * 200.0, 6)).collect();
-        assert_eq!(label_rows(&spread), vec![Some(0); 4]);
+        let spread: Vec<(f64, f64)> = (0..4).map(|i| (f64::from(i) * 200.0, 30.0)).collect();
+        assert_eq!(label_rows(&spread, 2000.0, 4), vec![Some(0); 4]);
     }
 
     #[test]
     fn a_short_name_still_starts_24_px_after_the_one_before_it() {
         // "Jet" is 15 px wide: at 21 px its label would clear the name before it by 6 px, but
         // the 24 px start gap sends it to the second row.
-        let ticks = [(0.0, 3), (21.0, 3)];
-        assert_eq!(label_rows(&ticks), vec![Some(0), Some(1)]);
-        let ticks = [(0.0, 3), (30.0, 3)];
-        assert_eq!(label_rows(&ticks), vec![Some(0), Some(0)]);
+        let ticks = [(0.0, 15.0), (21.0, 15.0)];
+        assert_eq!(label_rows(&ticks, 2000.0, 4), vec![Some(0), Some(1)]);
+        let ticks = [(0.0, 15.0), (30.0, 15.0)];
+        assert_eq!(label_rows(&ticks, 2000.0, 4), vec![Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn a_name_at_the_right_edge_does_not_cover_the_one_before_it() {
+        // The second name is pulled left to 200 px, over the first one, which ends at 283 px.
+        let pulled = [(240.0, 40.0), (290.0, 100.0)];
+        assert_eq!(label_rows(&pulled, 300.0, 4), vec![Some(0), Some(1)]);
+        let inside = [(100.0, 40.0), (150.0, 40.0)];
+        assert_eq!(label_rows(&inside, 300.0, 4), vec![Some(0), Some(0)]);
+        assert_eq!(label_rows(&[(290.0, 400.0)], 300.0, 4), vec![Some(0)]);
+    }
+
+    #[test]
+    fn the_names_are_placed_again_when_every_width_is_known() {
+        let mut widths = Vec::new();
+        for (index, width, complete) in [
+            (0, 30.0, false),
+            (2, 20.0, false),
+            (1, 25.0, true),
+            (1, 25.0, false),
+            (1, 26.0, true),
+            (-1, 5.0, false),
+            (3, 5.0, false),
+        ] {
+            assert_eq!(
+                note_width(&mut widths, 3, index, width),
+                complete,
+                "{index} {width}"
+            );
+        }
+        assert_eq!(widths, [Some(30.0), Some(26.0), Some(20.0)]);
+        assert!(!note_width(&mut widths, 2, 0, 30.0));
+        assert_eq!(widths, [Some(30.0), None]);
     }
 
     #[test]

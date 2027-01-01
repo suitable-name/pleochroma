@@ -1,7 +1,8 @@
 //! The run form: the round trip to the core's request, the labels and the estimate.
 
 use crate::explore_view::form::{
-    BlockChoice, NO_RATE_TEXT, RunForm, RunSize, TiltRating, estimate_text, measured_rate,
+    BlockChoice, NO_RATE_TEXT, RunForm, RunSize, Switch, TiltRating, estimate_text, measured_rate,
+    size_details, size_hints,
 };
 use pleochroma::geometry::meet_solver::Block;
 use pleochroma_cut_core::explore::{ExploreBudget, ExploreConfig, ExploreOptions};
@@ -22,8 +23,8 @@ fn the_default_form_is_the_default_run() {
 fn every_control_reaches_the_request() {
     let mut form = RunForm::new(RunSize::Quick);
     form.tilt_rating = TiltRating::Wide;
-    form.add_facets = false;
-    form.keep_outline = false;
+    form.switches.set(Switch::AddFacets, false);
+    form.switches.set(Switch::KeepOutline, false);
     form.block = BlockChoice::PavilionOnly;
     form.max_paths = 99;
     form.seeds_per_family = 5;
@@ -40,8 +41,13 @@ fn every_control_reaches_the_request() {
         ExploreBudget::quick().total_units
     );
     let options = form.options();
-    assert!(!options.add_facets && !options.keep_outline);
-    assert!(options.remove_or_merge && options.keep_meet_points);
+    assert!(
+        !options.switches.is_on(Switch::AddFacets) && !options.switches.is_on(Switch::KeepOutline)
+    );
+    assert!(
+        options.switches.is_on(Switch::RemoveOrMerge)
+            && options.switches.is_on(Switch::KeepMeetPoints)
+    );
     assert_eq!(options.block, Some(Block::Pavilion));
     assert!(form.hidden_in_use());
     form.max_paths = 1;
@@ -60,7 +66,7 @@ fn a_new_size_resets_the_run_card() {
 }
 
 #[test]
-fn the_labels_are_the_blueprints() {
+fn the_labels_are_exact() {
     assert_eq!(RunSize::Quick.detail_line(), "About 50 designs");
     // Standard: 288 gate checks and (6 + 4) carried designs x 12 families x 8 seeds = 960 more.
     assert_eq!(RunSize::Standard.detail_line(), "About 1250 designs");
@@ -76,9 +82,66 @@ fn the_labels_are_the_blueprints() {
         form.run_summary(),
         "Standard \u{b7} tilt rated to \u{b1}90\u{b0}"
     );
-    form.keep_outline = false;
+    form.switches.set(Switch::KeepOutline, false);
     form.block = BlockChoice::CrownOnly;
     assert_eq!(form.changes_summary(), "Outline may change, crown only");
+}
+
+#[test]
+fn the_titles_and_summaries_keep_their_words() {
+    let mut form = RunForm::new(RunSize::Standard);
+    form.steps = 4;
+    form.seed = 9;
+    let summary = form.run_card_summary();
+    assert!(summary.starts_with("8 paths"), "{summary}");
+    assert!(
+        summary.contains("refine steps \u{b7} 4 steps \u{b7} seed 9"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn the_size_tiles_state_the_designs_the_estimate_states() {
+    let details = size_details();
+    assert_eq!(
+        details,
+        [
+            "About 50 designs",
+            "About 1250 designs",
+            "About 3430 designs"
+        ]
+    );
+    for size in RunSize::ALL {
+        let estimate = estimate_text(&RunForm::new(size).priced_budget(), 30, None);
+        assert!(
+            estimate.starts_with(&details[size.index()]),
+            "{size:?}: {estimate}"
+        );
+    }
+}
+
+#[test]
+fn the_size_hints_agree_with_the_budgets() {
+    let texts = [
+        "Tries the most promising kinds of change, one change per path, and refines nothing.",
+        "Paths of up to three changes. The promising ones are refined a little.",
+        "Paths of up to five changes, with more tries and more refinement.",
+    ];
+    let words = [(1, "one change"), (3, "three changes"), (5, "five changes")];
+    for size in RunSize::ALL {
+        let at = size.index();
+        let (hint, budget) = (size.hint(), size.budget());
+        assert_eq!(hint, texts[at]);
+        assert_eq!(size_hints()[at], hint);
+        let (steps, phrase) = words[at];
+        assert_eq!(budget.steps, steps, "{size:?}");
+        assert!(hint.contains(phrase), "{hint}");
+        assert_eq!(
+            hint.contains("refines nothing"),
+            budget.refine_evaluations == 0,
+            "{size:?}"
+        );
+    }
 }
 
 #[test]

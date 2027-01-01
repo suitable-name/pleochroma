@@ -1,7 +1,7 @@
 //! Storage for `diagram_planner_exclusions`: the designs the Rough Planner must leave out
 //! of its candidate set.
 //!
-//! See `Database::migrate_planner_exclusion_table`'s doc comment (in `super::migrations`) for
+//! See `DIAGRAM_PLANNER_EXCLUSIONS_TABLE_SQL` (in `super::migrations::schema`) for
 //! the schema, and why this is a side table keyed by `entry_id` rather than a column on
 //! `diagram_entries`.
 //!
@@ -13,31 +13,39 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
 
-/// [`Database::set_planner_excluded`]'s body, on `conn` (a plain connection or an open
-/// transaction), so [`Database::save_design_with_extras`] can write the mark inside its own
-/// transaction.
-pub(super) fn write_planner_excluded(
-    conn: &Connection,
-    entry_id: i64,
-    excluded: bool,
-) -> Result<()> {
-    if excluded {
-        conn.execute(
-            "INSERT OR IGNORE INTO diagram_planner_exclusions (entry_id) VALUES (?1)",
-            params![entry_id],
-        )
-        .with_context(|| format!("Failed to exclude diagram entry {entry_id} from the planner"))?;
-    } else {
-        conn.execute(
-            "DELETE FROM diagram_planner_exclusions WHERE entry_id = ?1",
-            params![entry_id],
-        )
-        .with_context(|| format!("Failed to include diagram entry {entry_id} in the planner"))?;
-    }
-    Ok(())
-}
-
 impl Database {
+    /// [`Self::set_planner_excluded`] on `conn`, a plain connection or the transaction of the
+    /// caller. Returns whether a mark was inserted or deleted. `updated_at` stays, because the
+    /// design itself does not change.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_planner_excluded`].
+    pub fn set_planner_excluded_conn(
+        conn: &Connection,
+        entry_id: i64,
+        excluded: bool,
+    ) -> Result<bool> {
+        let changed = if excluded {
+            conn.execute(
+                "INSERT OR IGNORE INTO diagram_planner_exclusions (entry_id) VALUES (?1)",
+                params![entry_id],
+            )
+            .with_context(|| {
+                format!("Failed to exclude diagram entry {entry_id} from the planner")
+            })?
+        } else {
+            conn.execute(
+                "DELETE FROM diagram_planner_exclusions WHERE entry_id = ?1",
+                params![entry_id],
+            )
+            .with_context(|| {
+                format!("Failed to include diagram entry {entry_id} in the planner")
+            })?
+        };
+        Ok(changed == 1)
+    }
+
     /// Marks `entry_id` as excluded from the Rough Planner (`excluded == true`) or lets
     /// the planner use it again (`excluded == false`).
     ///
@@ -58,7 +66,25 @@ impl Database {
     /// Returns an error if the `INSERT` or `DELETE` fails, including when excluding an
     /// `entry_id` that matches no `diagram_entries` row.
     pub fn set_planner_excluded(&self, entry_id: i64, excluded: bool) -> Result<()> {
-        write_planner_excluded(&self.conn, entry_id, excluded)
+        Self::set_planner_excluded_conn(&self.conn, entry_id, excluded).map(|_| ())
+    }
+
+    /// [`Self::set_planner_excluded`] for every id of `entry_ids` in ONE transaction: either
+    /// every mark changes or, when one write fails (an id that names no design), none does
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_planner_excluded`]; the transaction is rolled back then.
+    pub fn set_planner_excluded_many(&self, entry_ids: &[i64], excluded: bool) -> Result<()> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start the planner exclusion transaction")?;
+        for &entry_id in entry_ids {
+            Self::set_planner_excluded_conn(&tx, entry_id, excluded)?;
+        }
+        tx.commit()
+            .context("Failed to commit the planner exclusion transaction")
     }
 
     /// The id of every design excluded from the Rough Planner, ascending.

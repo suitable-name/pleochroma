@@ -255,14 +255,11 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
         || name.to_owned(),
         |stem| stem.to_string_lossy().into_owned(),
     );
-    let extension = as_path
-        .extension()
-        .map(|extension| extension.to_string_lossy().into_owned());
+    let suffix = as_path.extension().map_or_else(String::new, |extension| {
+        format!(".{}", extension.to_string_lossy())
+    });
     (2_u32..=9_999)
-        .map(|n| match &extension {
-            Some(extension) => dir.join(format!("{stem} ({n}).{extension}")),
-            None => dir.join(format!("{stem} ({n})")),
-        })
+        .map(|n| dir.join(format!("{stem} ({n}){suffix}")))
         .find(|path| !path.exists())
         .unwrap_or(first)
 }
@@ -283,7 +280,7 @@ fn pick(request: OpenRequest) -> Result<Vec<PickedFile>, PlatformError> {
         }
         OpenKind::HdrMap => {
             let path = FileDialog::new()
-                .set_title("Open an Environment Map")
+                .set_title("Open an HDR Map")
                 .add_filter("Radiance HDR", &["hdr"])
                 .pick_file();
             read_files(&path.into_iter().collect::<Vec<_>>())

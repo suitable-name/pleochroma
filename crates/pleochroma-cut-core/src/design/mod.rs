@@ -48,8 +48,10 @@ pub mod concave;
 mod construct;
 mod cut_meets;
 pub mod cutting_order;
+mod decimal;
 pub mod effects_spec;
 mod export;
+pub mod facet_text;
 mod frosting;
 pub mod girdle_band;
 pub mod girdle_level;
@@ -63,7 +65,7 @@ mod solve_error;
 pub mod surface;
 mod targets;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub(crate) mod tier;
 mod tier_id;
 #[cfg(test)]
@@ -77,24 +79,29 @@ pub use construct::{FreshDesignError, FreshDesignSpec};
 pub use cut_meets::{
     CutMeet, CutMeetAnchor, CutMeets, DEFAULT_SNAP_MAX_MOVE_FRACTION, MEET_TOLERANCE_FRACTION,
     MeetPickBlock, MeetPickLoss, MeetPickState, MeetPlace, MeetTarget, PickCorner, PickedFacet,
-    SnapMove, SnapReport, TierMeetPick, TierMeetPickMap,
+    SnapMove, SnapReport, StoneWalk, TierMeetPick, TierMeetPickMap,
 };
 pub use effects_spec::{EdgeAbrasionEffects, InclusionEffects, StructureEffects};
 pub(crate) use export::meet_name_is_asc_safe;
 pub use export::{
-    CONCAVE_FOOTNOTE_MARKER, ConcaveFrame, ConcaveResolveError, FlatAndTools, ToolPlacements,
+    AlignedMasts, CONCAVE_FOOTNOTE_MARKER, ConcaveFrame, ConcaveResolveError, CutPlane,
+    DesignPlanes, FlatAndTools, PlaneSource, ProvenancedPlane, ToolPlacements,
     concave_facet_footnote, concave_frame, concave_tool_footnote, resolve_tiers_on_planes_in,
+    strip_generated_concave_footnotes,
 };
-pub use frosting::{TierFrosting, TierFrostingMap};
+pub use frosting::{TierFrosting, TierFrostingMap, asc_frosting_sentence};
 pub use girdle_band::{GirdleBand, KNIFE_EDGE_GAP, girdle_band_in};
 pub use hinge::{
     FacetSide, SolidFacets, TierFacets, TierHinge, mast_through, solid_facets_in,
-    tier_hinge_points, tier_hinges, tier_hinges_in, tier_plane_ranges,
+    tier_hinge_points, tier_hinges, tier_hinges_aligned, tier_hinges_in, tier_plane_ranges,
+    tier_plane_ranges_aligned,
 };
 pub use labelling::{
-    DesignTierCodes, TierLabelInfo, compute_tier_labels, is_legacy_123_abc, name_indicates_pavilion,
+    DesignTierCodes, TierLabelInfo, compute_tier_labels, display_name_for, is_legacy_123_abc,
+    name_indicates_pavilion,
 };
 pub use missing_anchor::MissingAnchor;
+pub use decimal::{decimal_points, has_decimal_point};
 pub use relation::{
     Expr, ExprError, MAX_RELATION_CHARS, RawName, RelationError, RelationExpr, TierRelation,
     TierRelationMap, snap_noise,
@@ -128,7 +135,7 @@ pub struct Design {
     pub meta: ScheduleMeta,
     /// Authored constraint tiers, in cutting order.
     pub tiers: Vec<ConstraintTier>,
-    /// The design's real-world girdle diameter, in millimetres: the one dimension a
+    /// The design's real-world girdle width, in millimetres: the one dimension a
     /// cutter measures with calipers, and the only link from the dimensionless "mast
     /// unit" scale of the plane offsets (see `crate::preform`) to a physical size.
     /// `None` leaves every mm-scale figure (mm volume, carat weight) unavailable;
@@ -327,10 +334,13 @@ pub struct Design {
     /// that states none, which keeps such a design's file bytes unchanged.
     ///
     /// Authored content, so it participates in `PartialEq`; changed only through
-    /// [`crate::edit::Edit::SetRiRangeChoice`], which makes it undoable. The design file does
-    /// not carry this field: the choice is stored in the `[meta]` table (`ri_min`, `ri_max`,
-    /// `ri_range_source`), and the editor copies it between the two when a file is opened and
-    /// when one is written. It moves no mast and no plane.
+    /// [`crate::edit::Edit::SetRiRangeChoice`], which makes it undoable. The design file stores
+    /// the choice in its `[meta]` table (`ri_min`, `ri_max`, `ri_range_source`):
+    /// [`crate::native::design_to_file`] writes a choice that is not `Off` into the table it
+    /// is given, and the loader sets the field from that table, so the choice survives
+    /// `Design -> file -> Design` in every app. An `Off` choice leaves the given `[meta]` as
+    /// it is; the desktop editor copies an `Off` over a stored range itself. It moves no mast
+    /// and no plane.
     pub ri_range_choice: crate::native::RiRangeChoice,
     /// Keys of a design file this build does not claim (written by a newer build),
     /// kept so an Open followed by a Save does not drop them. `None` for a design
@@ -354,6 +364,14 @@ impl Design {
         self.tier_notes.get(&index).map(String::as_str)
     }
 
+    /// [`Self::tier_note`] as it is printed: trimmed, and `None` when it is blank.
+    #[must_use]
+    pub fn typed_note(&self, index: usize) -> Option<&str> {
+        self.tier_note(index)
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+    }
+
     /// The stable [`TierId`] of the tier CURRENTLY at `index`, if `index` is in
     /// range -- see [`Self::tier_ids`]'s own doc comment.
     #[must_use]
@@ -370,8 +388,33 @@ impl Design {
     /// [`Self::tier_id_at`] agrees at every index.
     #[must_use]
     pub fn tier_ids_eq(&self, other: &Self) -> bool {
-        self.tiers.len() == other.tiers.len()
-            && (0..self.tiers.len()).all(|index| self.tier_id_at(index) == other.tier_id_at(index))
+        self.positions_eq(other, false, Self::tier_id_at)
+    }
+
+    /// The one position-wise comparison behind [`Self::tier_ids_eq`] and the per-tier map checks
+    /// of `PartialEq`: both designs have the same tier count and `get` agrees at every index.
+    /// `both_empty` is true when both designs hold no entry of the map at all, which makes them
+    /// equal without reading a tier.
+    pub(super) fn positions_eq<'a, T: PartialEq>(
+        &'a self,
+        other: &'a Self,
+        both_empty: bool,
+        get: impl Fn(&'a Self, usize) -> T,
+    ) -> bool {
+        both_empty
+            || (self.tiers.len() == other.tiers.len()
+                && (0..self.tiers.len()).all(|index| get(self, index) == get(other, index)))
+    }
+
+    /// Whether `self` and `other` agree on the five per-tier maps that `PartialEq` compares by
+    /// tier position: the targets, relations, frosting, surfaces and meet picks.
+    #[must_use]
+    pub(crate) fn tier_maps_eq(&self, other: &Self) -> bool {
+        self.tier_targets_by_position() == other.tier_targets_by_position()
+            && self.tier_relations_eq(other)
+            && self.tier_frosting_eq(other)
+            && self.tier_surface_eq(other)
+            && self.tier_meet_picks_eq(other)
     }
 
     /// [`Self::tier_id_at`], falling back to a synthetic `TierId(index as u64)`
@@ -442,10 +485,6 @@ impl PartialEq for Design {
             && self.cheater_offsets_deg == other.cheater_offsets_deg
             && self.tier_notes == other.tier_notes
             && self.material == other.material
-            && self.tier_targets_by_position() == other.tier_targets_by_position()
-            && self.tier_relations_eq(other)
-            && self.tier_frosting_eq(other)
-            && self.tier_surface_eq(other)
-            && self.tier_meet_picks_eq(other)
+            && self.tier_maps_eq(other)
     }
 }

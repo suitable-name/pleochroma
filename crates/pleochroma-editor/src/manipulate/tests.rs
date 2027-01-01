@@ -2,80 +2,45 @@
 //!
 //! They cover projection round trips, the facet
 //! frame's bit-exact normals, handle layout and hit-testing, drag values and snapping,
-//! slice planes and provisional tiers, dependents and wording.
+//! and slice planes.
 
-use super::*;
+use super::{
+    test_support::{solved, tier},
+    *,
+};
 use glam::Vec3;
 use pleochroma::{
-    geometry::{
-        cuts::StandardGemCuts,
-        meet_solver::{MeetConstraint, SolveStrategy, SolvedTier},
-    },
+    geometry::{cuts::StandardGemCuts, meet_solver::MeetConstraint},
     optics::raytracer::Camera,
 };
-use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta, expected_orbit};
+use pleochroma_cut_core::{Design, PreformSpec};
 
 const SIZE: ScreenSize = ScreenSize::new(800.0, 600.0);
-
-fn tier(name: &str, angle_deg: f64, indices: &[f64], constraint: MeetConstraint) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: indices.to_vec(),
-        constraint,
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
-    }
-}
-
-/// The f32 narrowing `facet_map` applies to its f64 inputs.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "mirrors facet_map, which narrows angles and indices to f32 (the GPU precision)"
-)]
-const fn narrow(value: f64) -> f32 {
-    value as f32
-}
 
 fn bits(v: Vec3) -> [u32; 3] {
     v.to_array().map(f32::to_bits)
 }
 
-/// `facet_map/build.rs`'s per-facet normal, copied line for line.
-fn reference_normal(angle_deg: f64, idx: f64, gear_teeth: f32, is_crown: bool) -> Vec3 {
-    let theta = narrow(angle_deg.abs()).to_radians();
-    let (sin_theta, cos_theta) = (theta.sin(), theta.cos());
-    let phi = 2.0 * std::f32::consts::PI * narrow(idx) / gear_teeth;
-    let (sin_phi, cos_phi) = (phi.sin(), phi.cos());
-    let normal = if is_crown {
-        Vec3::new(sin_theta * cos_phi, cos_theta, sin_theta * sin_phi)
-    } else {
-        Vec3::new(sin_theta * cos_phi, -cos_theta, sin_theta * sin_phi)
-    };
-    normal.normalize()
-}
-
-/// `facet_map/build.rs`'s per-facet normal for a design with a gear reference angle, copied
-/// line for line: the azimuth is `StandardGemCuts::index_to_azimuth(idx, teeth, reference)`,
-/// the reference angle narrowed to `f32` first.
-fn reference_normal_with_reference(
-    angle_deg: f64,
-    idx: f64,
-    reference: f32,
-    gear_teeth: f32,
-    is_crown: bool,
-) -> Vec3 {
-    let theta = narrow(angle_deg.abs()).to_radians();
-    let (sin_theta, cos_theta) = (theta.sin(), theta.cos());
-    let phi = StandardGemCuts::index_to_azimuth(narrow(idx), gear_teeth, reference);
-    let (sin_phi, cos_phi) = (phi.sin(), phi.cos());
-    let normal = if is_crown {
-        Vec3::new(sin_theta * cos_phi, cos_theta, sin_theta * sin_phi)
-    } else {
-        Vec3::new(sin_theta * cos_phi, -cos_theta, sin_theta * sin_phi)
-    };
-    normal.normalize()
+/// The unit normals the plane builder (`StandardGemCuts::from_asc_schedule`, which the
+/// facet map takes its planes from through `Design::planes_with_provenance`) gives a
+/// one-tier design at `angle_deg` that lists `indices` on a `teeth` gear with gear index
+/// `offset`, in index order. The handle frame mirrors this builder.
+pub(super) fn drawn_normals(angle_deg: f64, indices: &[f64], offset: f64, teeth: u32) -> Vec<Vec3> {
+    let gear = i32::try_from(teeth).expect("a gear count fits an i32");
+    let sides = usize::try_from(teeth).expect("a gear count fits a usize");
+    let mut design = Design::fresh(PreformSpec::cylinder(sides, 1.5, 1.0, 1.5), gear, 8, 1.54);
+    design.tiers = vec![tier(
+        "X",
+        angle_deg,
+        indices,
+        MeetConstraint::ScaleReference(0.5),
+    )];
+    design.meta.gear_index_offset = offset;
+    let schedule = design.to_asc_schedule_from_solved(&[solved(0.5)]);
+    StandardGemCuts::from_asc_schedule(&schedule)
+        .into_iter()
+        .map(|plane| Vec3::from_array(plane.normal))
+        .collect()
 }
 
 // --- projection ---
@@ -85,7 +50,7 @@ fn project_then_unproject_round_trips_a_world_point() {
     let point = Vec3::new(0.3, 0.2, -0.1);
     // The last pose has pitch 1.9 rad, past the pole at pi / 2.
     for (yaw, pitch) in [(0.0_f32, 0.0_f32), (0.6, 0.4), (0.3, 1.9)] {
-        let camera = Camera::new(yaw, pitch, 3.0, 42.0);
+        let camera = Camera::new(yaw, pitch, 3.0, 42.0).expect("a fixed pose is a valid camera");
         let screen = project(&camera, point, SIZE).expect("the point is in front of the camera");
         let ray = unproject(&camera, screen, SIZE);
         let miss = (point - ray.origin).cross(ray.dir).length();
@@ -95,7 +60,7 @@ fn project_then_unproject_round_trips_a_world_point() {
 
 #[test]
 fn project_rejects_points_behind_the_camera_and_empty_frames() {
-    let camera = Camera::new(0.0, 0.0, 4.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 4.0, 42.0).expect("a fixed pose is a valid camera");
     assert!(project(&camera, Vec3::new(0.0, 0.0, 10.0), SIZE).is_none());
     assert!(project(&camera, Vec3::ZERO, ScreenSize::new(0.0, 600.0)).is_none());
     let centre = project(&camera, Vec3::ZERO, SIZE).expect("origin is in view");
@@ -104,13 +69,15 @@ fn project_rejects_points_behind_the_camera_and_empty_frames() {
 
 // --- facet frame ---
 
+/// The frame's normal is bit for bit the one the plane builder
+/// (`StandardGemCuts::from_asc_schedule`) builds from the same tier.
 #[test]
 fn facet_frame_normal_is_bit_identical_to_the_facet_map_construction() {
     for (angle, is_crown) in [(34.5, true), (-41.0, false)] {
         let t = tier("X", angle, &[0.0, 24.0], MeetConstraint::MeetExisting);
-        for idx in [0.0, 24.0] {
+        let drawn = drawn_normals(angle, &[0.0, 24.0], 0.0, 96);
+        for (idx, expected) in [0.0, 24.0].into_iter().zip(drawn) {
             let frame = FacetFrame::from_tier(&t, idx, 96, Vec3::ZERO);
-            let expected = reference_normal(angle, idx, 96.0, is_crown);
             assert_eq!(
                 bits(frame.normal),
                 bits(expected),
@@ -121,19 +88,19 @@ fn facet_frame_normal_is_bit_identical_to_the_facet_map_construction() {
     }
 }
 
-/// A design with a gear reference angle puts its facets at `2 pi (index + reference) /
-/// teeth`; the frame the 3D handles use must agree to the bit, or they sit on another
-/// azimuth than the facet they edit.
+/// A design with a gear index offset puts its facets at the azimuth the plane builder
+/// computes for the index and the offset; the frame the 3D handles use must agree to the
+/// bit, or they sit on another azimuth than the facet they edit. The offsets are `f64` as
+/// the design stores them (2.3 and -0.7 are not exact in `f32`), and the sum also passes a
+/// full turn (index 95 plus an offset of 1.5).
 #[test]
-fn facet_frame_with_a_reference_angle_is_bit_identical_to_the_facet_map_construction() {
-    for reference in [0.0_f32, 1.5, 3.0, -6.0, 2.3] {
-        for (angle, is_crown) in [(34.5, true), (-41.0, false)] {
+fn facet_frame_with_an_index_offset_is_bit_identical_to_the_facet_map_construction() {
+    for reference in [0.0_f64, 1.5, 3.0, -6.0, 2.3, -0.7] {
+        for angle in [34.5_f64, -41.0] {
             let t = tier("X", angle, &[0.0, 12.0, 95.0], MeetConstraint::MeetExisting);
-            for idx in [0.0, 12.0, 95.0] {
-                let frame =
-                    FacetFrame::from_tier_with_reference(&t, idx, reference, 96, Vec3::ZERO);
-                let expected =
-                    reference_normal_with_reference(angle, idx, reference, 96.0, is_crown);
+            let drawn = drawn_normals(angle, &[0.0, 12.0, 95.0], reference, 96);
+            for (idx, expected) in [0.0, 12.0, 95.0].into_iter().zip(drawn) {
+                let frame = FacetFrame::from_tier_with_offset(&t, idx, reference, 96, Vec3::ZERO);
                 assert_eq!(
                     bits(frame.normal),
                     bits(expected),
@@ -144,30 +111,54 @@ fn facet_frame_with_a_reference_angle_is_bit_identical_to_the_facet_map_construc
     }
 }
 
-/// The plain index builder ignores the reference angle, so with a non-zero reference it lands
-/// on a different azimuth, by exactly the reference's share of a turn.
+/// A fractional wheel position and a gear index offset go to the azimuth as the design
+/// stores them, through the `StandardGemCuts::schedule_index_to_azimuth` call the plane
+/// builder makes: the frame's normal is bit for bit the plane builder's for every index
+/// and offset pair.
 #[test]
-fn facet_frame_from_the_plain_index_misses_a_facet_by_the_reference_angle() {
+fn facet_frame_normal_is_bit_identical_to_the_plane_builder_for_a_fractional_index_and_an_offset() {
+    let indices = [0.0, 12.5, 37.3];
+    for offset in [0.0_f64, 0.37] {
+        for angle in [34.5_f64, -41.0] {
+            let t = tier("X", angle, &indices, MeetConstraint::MeetExisting);
+            let drawn = drawn_normals(angle, &indices, offset, 96);
+            assert_eq!(drawn.len(), indices.len(), "one plane per index");
+            for (idx, expected) in indices.into_iter().zip(drawn) {
+                let frame = FacetFrame::from_tier_with_offset(&t, idx, offset, 96, Vec3::ZERO);
+                assert_eq!(
+                    bits(frame.normal),
+                    bits(expected),
+                    "offset {offset} angle {angle} idx {idx}"
+                );
+            }
+        }
+    }
+}
+
+/// The plain index builder ignores the index offset, so with a non-zero offset it lands
+/// on a different azimuth, by exactly the offset's share of a turn.
+#[test]
+fn facet_frame_from_the_plain_index_misses_a_facet_by_the_index_offset() {
     let t = tier("X", 34.5, &[12.0], MeetConstraint::MeetExisting);
     let plain = FacetFrame::from_tier(&t, 12.0, 96, Vec3::ZERO);
-    let shifted = FacetFrame::from_tier_with_reference(&t, 12.0, 3.0, 96, Vec3::ZERO);
+    let shifted = FacetFrame::from_tier_with_offset(&t, 12.0, 3.0, 96, Vec3::ZERO);
     assert_ne!(bits(plain.normal), bits(shifted.normal));
     // Three of 96 teeth is 1/32 of a turn: 11.25 degrees around the stone.
     let azimuth = |v: Vec3| v.z.atan2(v.x).to_degrees();
     let turned = azimuth(shifted.normal) - azimuth(plain.normal);
     assert!((turned - 11.25).abs() < 1e-3, "turned by {turned} degrees");
-    // Reference zero is the plain builder.
-    let zero = FacetFrame::from_tier_with_reference(&t, 12.0, 0.0, 96, Vec3::ZERO);
+    // Offset zero is the plain builder.
+    let zero = FacetFrame::from_tier_with_offset(&t, 12.0, 0.0, 96, Vec3::ZERO);
     assert_eq!(bits(zero.normal), bits(plain.normal));
 }
 
 /// The tangents follow the same azimuth as the normal, so a drag along the index handle
 /// still turns the normal the way the screen shows.
 #[test]
-fn facet_frame_tangents_follow_the_reference_angle_too() {
-    for reference in [0.0_f32, 1.5, 3.0] {
+fn facet_frame_tangents_follow_the_index_offset_too() {
+    for reference in [0.0_f64, 1.5, 3.0] {
         let t = tier("X", 34.5, &[12.0], MeetConstraint::MeetExisting);
-        let frame = FacetFrame::from_tier_with_reference(&t, 12.0, reference, 96, Vec3::ZERO);
+        let frame = FacetFrame::from_tier_with_offset(&t, 12.0, reference, 96, Vec3::ZERO);
         for tangent in [frame.tangent_theta(), frame.tangent_phi()] {
             assert!((tangent.length() - 1.0).abs() < 1e-5);
             assert!(
@@ -179,25 +170,29 @@ fn facet_frame_tangents_follow_the_reference_angle_too() {
 }
 
 /// A tier with no index-wheel positions is placed by the facet map without the wheel at
-/// all, so a reference angle does not move it.
+/// all, so an index offset does not move it.
 #[test]
-fn facet_frame_of_an_indexless_tier_ignores_the_reference_angle() {
+fn facet_frame_of_an_indexless_tier_ignores_the_index_offset() {
     let t = tier("X", 34.5, &[], MeetConstraint::MeetExisting);
     let plain = FacetFrame::from_tier(&t, 0.0, 96, Vec3::ZERO);
-    let with_reference = FacetFrame::from_tier_with_reference(&t, 0.0, 3.0, 96, Vec3::ZERO);
+    let with_reference = FacetFrame::from_tier_with_offset(&t, 0.0, 3.0, 96, Vec3::ZERO);
     assert_eq!(bits(with_reference.normal), bits(plain.normal));
     assert!(with_reference.is_indexless());
 }
 
-/// `facet_map/build.rs` places a tier with NO index-wheel positions at
-/// `(0, +-cos t, sin t)` -- an exact zero `x`, not `cos(pi/2)`'s residue -- and reports
-/// its index as `0`; the frame must reproduce that, not the index-0 normal.
+/// The plane builder (`raw_asc_planes`) places a tier with NO index-wheel positions at
+/// `(0, +-cos t, sin t)` -- an exact zero `x`, not `cos(pi/2)`'s residue -- and the facet
+/// map reports no wheel position for it; the frame must reproduce that normal, not the
+/// index-0 normal.
 #[test]
 fn facet_frame_of_an_indexless_tier_matches_the_facet_map_special_case() {
     for (angle, sign) in [(34.5_f64, 1.0_f32), (-41.0, -1.0)] {
         let t = tier("X", angle, &[], MeetConstraint::MeetExisting);
         let frame = FacetFrame::from_tier(&t, 0.0, 96, Vec3::ZERO);
-        let theta = narrow(angle.abs()).to_radians();
+        let drawn = drawn_normals(angle, &[], 0.0, 96);
+        assert_eq!(drawn.len(), 1, "angle {angle}: one plane without indices");
+        assert_eq!(bits(frame.normal), bits(drawn[0]), "angle {angle}");
+        let theta = pleochroma::cast::f64_to_f32(angle.abs()).to_radians();
         let expected = Vec3::new(0.0, sign * theta.cos(), theta.sin()).normalize();
         assert_eq!(bits(frame.normal), bits(expected), "angle {angle}");
         assert!(frame.is_indexless());
@@ -220,9 +215,10 @@ fn facet_frame_tangents_are_unit_and_orthogonal_to_the_normal() {
         // The angle tangent really is d normal / d theta: a small step along it agrees
         // with the normal of a slightly steeper facet.
         let steeper = angle + 0.01_f64.copysign(angle);
-        let stepped = reference_normal(steeper, 6.0, 96.0, frame.is_crown());
+        let stepped = drawn_normals(steeper, &[6.0], 0.0, 96);
+        assert_eq!(stepped.len(), 1, "angle {angle}");
         let predicted = frame.normal + frame.tangent_theta() * 0.01_f32.to_radians();
-        assert!((stepped - predicted).length() < 1e-5, "angle {angle}");
+        assert!((stepped[0] - predicted).length() < 1e-5, "angle {angle}");
     }
 }
 
@@ -236,7 +232,7 @@ fn facing_x_frame() -> FacetFrame {
 
 #[test]
 fn handle_layout_points_the_depth_handle_screen_right_for_an_x_facing_facet() {
-    let camera = Camera::new(0.0, 0.0, 4.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 4.0, 42.0).expect("a fixed pose is a valid camera");
     let layout = handle_layout(&facing_x_frame(), &camera, SIZE, 0.3).expect("in view");
     assert!(
         layout.depth_dir.0 > 0.99,
@@ -259,9 +255,36 @@ fn handle_layout_points_the_depth_handle_screen_right_for_an_x_facing_facet() {
     }
 }
 
+/// The angle gain is the tip's travel per degree divided by the handle length.
+///
+/// It is the same pixels per degree for a short and a long handle, while the tip
+/// distance doubles.
+#[test]
+fn the_angle_gain_is_independent_of_the_handle_length() {
+    let camera = Camera::new(0.0, 0.0, 4.0, 42.0).expect("a fixed pose is a valid camera");
+    let frame = facing_x_frame();
+    let short = handle_layout(&frame, &camera, SIZE, 0.3).expect("in view");
+    let long = handle_layout(&frame, &camera, SIZE, 0.6).expect("in view");
+    assert_eq!(short.anchor, long.anchor);
+    let short_tip = short.anchor.distance(short.angle_tip);
+    let long_tip = long.anchor.distance(long.angle_tip);
+    assert!(
+        (-2.0_f32).mul_add(short_tip, long_tip).abs() < 1e-3 * long_tip,
+        "tip distance {long_tip} is not twice {short_tip}"
+    );
+    let relative =
+        (short.pixels_per_degree - long.pixels_per_degree).abs() / long.pixels_per_degree;
+    assert!(
+        relative < 1e-3,
+        "gain {} against {}",
+        short.pixels_per_degree,
+        long.pixels_per_degree
+    );
+}
+
 #[test]
 fn handle_layout_is_none_for_a_facet_behind_the_camera_or_a_bad_length() {
-    let camera = Camera::new(0.0, 0.0, 4.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 4.0, 42.0).expect("a fixed pose is a valid camera");
     let t = tier("G1", 90.0, &[0.0], MeetConstraint::MeetExisting);
     let behind = FacetFrame::from_tier(&t, 0.0, 96, Vec3::new(0.0, 0.0, 10.0));
     assert!(handle_layout(&behind, &camera, SIZE, 0.3).is_none());
@@ -271,7 +294,7 @@ fn handle_layout_is_none_for_a_facet_behind_the_camera_or_a_bad_length() {
 
 #[test]
 fn hit_test_picks_the_nearest_tip_inside_the_radius() {
-    let camera = Camera::new(0.0, 0.0, 4.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 4.0, 42.0).expect("a fixed pose is a valid camera");
     let layout = handle_layout(&facing_x_frame(), &camera, SIZE, 0.3).expect("in view");
     let near_depth = ScreenPoint::new(layout.depth_tip.x + 3.0, layout.depth_tip.y);
     assert_eq!(
@@ -285,6 +308,43 @@ fn hit_test_picks_the_nearest_tip_inside_the_radius() {
     );
     let far = ScreenPoint::new(5.0, 5.0);
     assert_eq!(hit_test(&layout, far, HANDLE_HIT_RADIUS_PX), None);
+}
+
+/// A facet seen almost end on cannot be aimed: its depth handle is a few pixels long, so a
+/// few pixels of travel would move the whole stone. Such a handle is not usable, not hit
+/// and keeps the start value, while the angle handle of the same facet is still offered.
+#[test]
+fn a_handle_seen_nearly_end_on_is_not_usable_and_drags_nothing() {
+    let camera = Camera::new(0.0, 0.0, 2.4, 42.0).expect("a fixed pose is a valid camera");
+    // A crown facet at 87 degrees on the tooth facing the camera: its normal is 3 degrees
+    // off the eye line, so the depth handle lies almost along the view axis.
+    let t = tier("C1", 87.0, &[24.0], MeetConstraint::MeetExisting);
+    let frame = FacetFrame::from_tier(&t, 24.0, 96, Vec3::new(0.0, 0.0, 0.5));
+    let layout =
+        handle_layout(&frame, &camera, ScreenSize::new(640.0, 480.0), 0.35).expect("in view");
+    assert!(!layout.usable(HandleKind::Depth));
+    assert_ne!(
+        hit_test(&layout, layout.depth_tip, HANDLE_HIT_RADIUS_PX),
+        Some(HandleKind::Depth)
+    );
+    let start_mast = 0.6;
+    let s = DragStart {
+        kind: HandleKind::Depth,
+        start_angle_deg: 87.0,
+        start_mast,
+        pointer: layout.depth_tip,
+        layout,
+        dead_zone_px: 0.0,
+    };
+    let moved = ScreenPoint::new(
+        14.0_f32.mul_add(layout.depth_dir.0, layout.depth_tip.x),
+        14.0_f32.mul_add(layout.depth_dir.1, layout.depth_tip.y),
+    );
+    assert_eq!(
+        drag_value(&s, moved, SnapMode::Coarse),
+        DragValue::Mast(start_mast)
+    );
+    assert!(layout.usable(HandleKind::Angle));
 }
 
 // --- drag values ---
@@ -301,6 +361,8 @@ fn synthetic_layout() -> HandleLayout {
         pixels_per_degree: 10.0,
         pixels_per_mast_unit: 100.0,
         pixels_per_tooth: 20.0,
+        index_turns: true,
+        fitted: false,
     }
 }
 
@@ -311,6 +373,7 @@ fn start(kind: HandleKind, angle_deg: f64, mast: f64) -> DragStart {
         start_mast: mast,
         pointer: ScreenPoint::new(100.0, 100.0),
         layout: synthetic_layout(),
+        dead_zone_px: 0.0,
     }
 }
 
@@ -329,6 +392,67 @@ fn mast_of(value: DragValue) -> f64 {
     match value {
         DragValue::Mast(m) => m,
         other => panic!("expected a mast, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_non_finite_pointer_keeps_the_start_value() {
+    for mode in [SnapMode::Coarse, SnapMode::Fine, SnapMode::Off] {
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for pointer in [ScreenPoint::new(bad, 0.0), ScreenPoint::new(0.0, bad)] {
+                let s = start(HandleKind::Angle, -40.0, 0.5);
+                assert_eq!(drag_value(&s, pointer, mode), DragValue::AngleDeg(-40.0));
+                let depth = start(HandleKind::Depth, 40.0, -0.512_345);
+                assert_eq!(
+                    drag_value(&depth, pointer, mode),
+                    DragValue::Mast(-0.512_345)
+                );
+                let index = start(HandleKind::Index, 40.0, 0.5);
+                assert_eq!(drag_value(&index, pointer, mode), DragValue::IndexTeeth(0));
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_axes_and_overflowing_travel_never_snap_the_start_angle() {
+    for mode in [SnapMode::Coarse, SnapMode::Fine, SnapMode::Off] {
+        let s = start(HandleKind::Angle, -40.123, 0.5);
+        let expected = DragValue::AngleDeg(-40.123);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut axis = s;
+            axis.layout.angle_dir = (bad, 0.0);
+            assert_eq!(drag_value(&axis, at(20.0, 0.0), mode), expected);
+            let mut scale = s;
+            scale.layout.pixels_per_degree = bad;
+            assert_eq!(drag_value(&scale, at(20.0, 0.0), mode), expected);
+            let mut origin = s;
+            origin.pointer.y = bad;
+            assert_eq!(drag_value(&origin, at(20.0, 0.0), mode), expected);
+        }
+        let mut overflow = s;
+        overflow.layout.pixels_per_degree = 0.25;
+        let far = ScreenPoint::new(f32::MAX, 0.0);
+        assert_eq!(drag_value(&overflow, far, mode), expected);
+        overflow.pointer.x = -f32::MAX;
+        assert_eq!(drag_value(&overflow, far, mode), expected);
+    }
+}
+
+#[test]
+fn a_drag_can_return_from_either_vertical_limit() {
+    for sign in [1.0, -1.0] {
+        let s = start(HandleKind::Angle, 89.5 * sign, 0.5);
+        for mode in [SnapMode::Coarse, SnapMode::Fine, SnapMode::Off] {
+            assert_eq!(
+                drag_value(&s, at(10.0, 0.0), mode),
+                DragValue::AngleDeg(90.0 * sign)
+            );
+            assert_eq!(
+                drag_value(&s, at(-5.0, 0.0), mode),
+                DragValue::AngleDeg(89.0 * sign)
+            );
+        }
     }
 }
 
@@ -392,7 +516,10 @@ fn drag_mast_grows_along_depth_dir_keeps_its_sign_and_never_goes_below_zero() {
         -1.0
     );
     let inward = mast_of(drag_value(&out, at(0.0, 200.0), SnapMode::Coarse));
-    assert!(inward == 0.0 && inward >= 0.0, "clamped at zero: {inward}");
+    assert!(
+        inward == 0.0 && inward.is_sign_positive(),
+        "clamped at +0.0: {inward}"
+    );
 }
 
 #[test]
@@ -403,6 +530,17 @@ fn drag_mast_snaps_to_a_hundredth_coarse_a_thousandth_fine() {
     assert_eq!(mast_of(drag_value(&s, pointer, SnapMode::Fine)), 0.623);
     let off = mast_of(drag_value(&s, pointer, SnapMode::Off));
     assert!((off - 0.6234).abs() < 1e-5, "unsnapped: {off}");
+}
+
+/// The numbers the hint of the snap switch states.
+#[test]
+fn the_snap_hint_states_the_steps() {
+    assert_eq!(SnapMode::Coarse.angle_step_deg(), Some(0.1));
+    assert_eq!(SnapMode::Coarse.mast_step(), Some(0.01));
+    assert_eq!(SnapMode::Fine.angle_step_deg(), Some(0.01));
+    assert_eq!(SnapMode::Fine.mast_step(), Some(0.001));
+    assert_eq!(SnapMode::Off.angle_step_deg(), None);
+    assert_eq!(SnapMode::Off.mast_step(), None);
 }
 
 #[test]
@@ -422,9 +560,32 @@ fn drag_index_rounds_to_whole_teeth_in_every_mode() {
 }
 
 #[test]
+fn a_press_that_wobbles_inside_the_dead_zone_keeps_the_exact_start_value() {
+    let mut depth = start(HandleKind::Depth, 40.0, 0.673_421);
+    depth.dead_zone_px = 3.0;
+    assert_eq!(
+        drag_value(&depth, at(1.0, -1.0), SnapMode::Coarse),
+        DragValue::Mast(0.673_421)
+    );
+    let mut angle = start(HandleKind::Angle, 34.57, 0.5);
+    angle.dead_zone_px = 3.0;
+    assert_eq!(
+        drag_value(&angle, at(1.0, -1.0), SnapMode::Coarse),
+        DragValue::AngleDeg(34.57)
+    );
+    // Outside the zone the pointer moves the handle and snaps as before.
+    assert_eq!(
+        mast_of(drag_value(&depth, at(0.0, -12.34), SnapMode::Coarse)),
+        0.8
+    );
+}
+
+#[test]
 fn an_edge_on_handle_keeps_its_start_value() {
     let mut s = start(HandleKind::Angle, 40.0, 0.5);
-    s.layout.pixels_per_degree = 0.0;
+    // A degenerate layout whose angle tip sits on the anchor: the handle has no length.
+    s.layout.angle_tip = s.layout.anchor;
+    assert!(!s.layout.usable(HandleKind::Angle));
     assert_eq!(
         angle_of(drag_value(&s, at(80.0, 0.0), SnapMode::Coarse)),
         40.0
@@ -447,7 +608,7 @@ fn drag_coalesce_keys_separate_tiers_and_handles() {
 
 #[test]
 fn slice_normal_of_a_horizontal_line_is_vertical_and_left_negates_right() {
-    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let a = ScreenPoint::new(200.0, 300.0);
     let b = ScreenPoint::new(600.0, 300.0);
     let right = slice_normal(&camera, a, b, SIZE, SliceSide::Right).expect("a real line");
@@ -462,7 +623,7 @@ fn slice_normal_of_a_horizontal_line_is_vertical_and_left_negates_right() {
 
 #[test]
 fn slice_normal_needs_at_least_four_pixels_of_drag() {
-    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let a = ScreenPoint::new(200.0, 300.0);
     assert!(
         slice_normal(
@@ -484,215 +645,5 @@ fn slice_normal_needs_at_least_four_pixels_of_drag() {
             SliceSide::Right
         )
         .is_some()
-    );
-}
-
-#[test]
-fn snap_to_gear_finds_the_nearest_tooth_and_angle_step() {
-    // 41 degrees crown, 0.7 degrees of azimuth off tooth 24 (a tooth is 3.75 degrees).
-    let theta = 41.0_f32.to_radians();
-    let phi = 90.7_f32.to_radians();
-    let n = Vec3::new(
-        theta.sin() * phi.cos(),
-        theta.cos(),
-        theta.sin() * phi.sin(),
-    );
-    let snapped = snap_to_gear(n, 96, 0.1);
-    assert_eq!(snapped.index, 24.0);
-    assert_eq!(snapped.angle_deg, 41.0);
-    assert_eq!(
-        bits(snapped.normal),
-        bits(reference_normal(41.0, 24.0, 96.0, true))
-    );
-
-    let theta = 41.34_f32.to_radians();
-    let n = Vec3::new(theta.sin(), theta.cos(), 0.0);
-    assert!((snap_to_gear(n, 96, 0.1).angle_deg - 41.3).abs() < 1e-9);
-    assert!((snap_to_gear(n, 96, 0.5).angle_deg - 41.5).abs() < 1e-9);
-}
-
-#[test]
-fn snap_to_gear_wraps_the_index_and_signs_the_angle_by_hemisphere() {
-    let theta = 40.0_f32.to_radians();
-    let phi = (-3.75_f32).to_radians();
-    let n = Vec3::new(
-        theta.sin() * phi.cos(),
-        -theta.cos(),
-        theta.sin() * phi.sin(),
-    );
-    let pavilion = snap_to_gear(n, 96, 0.1);
-    assert_eq!(pavilion.index, 95.0);
-    assert_eq!(pavilion.angle_deg, -40.0);
-
-    let culet = snap_to_gear(Vec3::new(1e-4, -1.0, 0.0).normalize(), 96, 0.1);
-    assert!(culet.angle_deg == 0.0 && culet.angle_deg.is_sign_negative());
-    let table = snap_to_gear(Vec3::new(1e-4, 1.0, 0.0).normalize(), 96, 0.1);
-    assert!(table.angle_deg == 0.0 && table.angle_deg.is_sign_positive());
-    assert!(table.index.is_sign_positive());
-}
-
-#[test]
-fn tangency_mast_is_the_farthest_corner_along_the_normal() {
-    let mut corners = Vec::new();
-    for x in [-0.5_f32, 0.5] {
-        for y in [-0.5_f32, 0.5] {
-            for z in [-0.5_f32, 0.5] {
-                corners.push(Vec3::new(x, y, z));
-            }
-        }
-    }
-    assert_eq!(tangency_mast(Vec3::X, &corners), 0.5);
-    assert_eq!(tangency_mast(Vec3::X, &[]), 1.0);
-}
-
-#[test]
-fn slice_tier_expands_the_symmetric_orbit_or_keeps_one_index() {
-    let meta = ScheduleMeta::standard_round_brilliant();
-    let snapped = SnappedFacet {
-        angle_deg: 41.0,
-        index: 6.0,
-        normal: Vec3::Y,
-    };
-    let existing = vec!["C1".to_string()];
-
-    let symmetric = slice_tier(&snapped, 0.8, &meta, true, &existing);
-    assert_eq!(symmetric.indices, expected_orbit(6.0, 8, true, 96));
-    assert!(symmetric.indices.len() > 1);
-    assert_eq!(symmetric.name, "C2");
-    assert_eq!(symmetric.angle_deg, 41.0);
-    assert_eq!(symmetric.constraint, MeetConstraint::ScaleReference(0.8));
-    assert!(symmetric.imported_meet.is_none() && symmetric.original_notes.is_none());
-    assert_eq!(symmetric.detached, Vec::<f64>::new());
-
-    let single = slice_tier(&snapped, 0.8, &meta, false, &existing);
-    assert_eq!(single.indices, vec![6.0]);
-}
-
-// --- dependents ---
-
-fn design_of(tiers: Vec<ConstraintTier>) -> Design {
-    let mut design = Design::fresh(PreformSpec::cylinder(96, 1.5, 1.0, 1.5), 96, 8, 1.54);
-    design.tiers = tiers;
-    design
-}
-
-fn solved(mast: f64) -> SolvedTier {
-    SolvedTier {
-        mast,
-        strategy: SolveStrategy::DependencyOrder,
-        detail: String::new(),
-    }
-}
-
-#[test]
-fn tiers_meeting_finds_named_meets_and_ignores_meet_existing() {
-    let design = design_of(vec![
-        tier("P1", -40.0, &[0.0], MeetConstraint::ScaleReference(0.5)),
-        tier(
-            "P2",
-            -42.0,
-            &[0.0],
-            MeetConstraint::MeetNamed(vec!["p1".to_string()]),
-        ),
-        tier("P3", -44.0, &[0.0], MeetConstraint::MeetExisting),
-        tier(
-            "C1",
-            35.0,
-            &[0.0],
-            MeetConstraint::MeetNamed(vec!["Z9".to_string()]),
-        ),
-        tier(
-            "C2",
-            38.0,
-            &[0.0],
-            MeetConstraint::MeetNamed(vec!["P1".to_string(), "P3".to_string()]),
-        ),
-    ]);
-    assert_eq!(dependents::tiers_meeting(&design, 0), vec![1, 4]);
-    assert_eq!(dependents::tiers_meeting(&design, 2), vec![4]);
-    assert_eq!(dependents::tiers_meeting(&design, 3), Vec::<usize>::new());
-    assert_eq!(dependents::tiers_meeting(&design, 99), Vec::<usize>::new());
-}
-
-#[test]
-fn moved_tiers_reports_only_real_movers_and_excludes_the_dragged_tier() {
-    let before = [solved(0.5), solved(0.6), solved(0.7), solved(0.8)];
-    let after = [solved(0.9), solved(0.6), solved(0.71), solved(0.800_000_1)];
-    assert_eq!(dependents::moved_tiers(&before, &after, 0, 1e-3), vec![2]);
-    assert_eq!(dependents::moved_tiers(&before, &after, 2, 1e-3), vec![0]);
-    assert_eq!(
-        dependents::moved_tiers(&before, &after[..3], 0, 1e-3),
-        Vec::<usize>::new()
-    );
-}
-
-// --- wording ---
-
-#[test]
-fn the_live_hint_reads_like_the_spec_example() {
-    let hint = text::drag_live_hint(HandleKind::Angle, "P1", &DragValue::AngleDeg(41.3), 3);
-    assert_eq!(hint, "P1 -> 41.3 deg, 3 other tiers follow");
-    let one = text::drag_live_hint(HandleKind::Angle, "P1", &DragValue::AngleDeg(-41.0), 1);
-    // A pavilion tier is dragged at -41 but the hint reads the plain number.
-    assert_eq!(one, "P1 -> 41.0 deg, 1 other tier follows");
-    let alone = text::drag_live_hint(HandleKind::Depth, "P1", &DragValue::Mast(0.673), 0);
-    assert_eq!(alone, "P1 -> mast 0.673");
-    let turned = text::drag_live_hint(HandleKind::Index, "P1", &DragValue::IndexTeeth(-2), 0);
-    assert_eq!(turned, "P1 -> 2 teeth back");
-}
-
-#[test]
-fn hover_hints_count_the_tiers_that_meet_by_name() {
-    let none = text::handle_hover_hint(HandleKind::Depth, "P1", 0, SnapMode::Coarse);
-    assert!(!none.contains("meet"), "{none}");
-    let two = text::handle_hover_hint(HandleKind::Depth, "P1", 2, SnapMode::Coarse);
-    assert!(two.contains("2 tiers meet it by name"), "{two}");
-    let off = text::handle_hover_hint(HandleKind::Angle, "P1", 0, SnapMode::Off);
-    assert!(off.contains("Snapping is off"), "{off}");
-}
-
-#[test]
-fn the_selection_hint_names_the_tier_and_all_three_handles() {
-    let hint = text::handle_select_hint("P1");
-    assert!(hint.starts_with("P1 selected."), "{hint}");
-    for letter in ["Drag A to tilt", "D to move", "I to turn"] {
-        assert!(hint.contains(letter), "{hint}");
-    }
-}
-
-#[test]
-fn every_toast_mentions_undo_and_a_replaced_meet_is_named() {
-    let angle = text::drag_done_toast(HandleKind::Angle, "P1", &DragValue::AngleDeg(41.3), None);
-    assert!(angle.contains("Undo") && angle.contains("41.3"), "{angle}");
-    let named = MeetConstraint::MeetNamed(vec!["P2".to_string()]);
-    let depth = text::drag_done_toast(HandleKind::Depth, "P1", &DragValue::Mast(0.7), Some(&named));
-    assert!(
-        depth.contains("Undo") && depth.contains("met P2"),
-        "{depth}"
-    );
-    let index = text::drag_done_toast(HandleKind::Index, "P1", &DragValue::IndexTeeth(3), None);
-    assert!(
-        index.contains("Undo") && index.contains("3 teeth forward"),
-        "{index}"
-    );
-    let kept = text::slice_kept_toast("C3", 8, 41.0);
-    assert!(kept.contains("Undo") && kept.contains("8 facets"), "{kept}");
-    // A pavilion slice (stored at -42.5) reads as 42.5 in the toast and in the live hint.
-    let pavilion_toast =
-        text::drag_done_toast(HandleKind::Angle, "P2", &DragValue::AngleDeg(-42.5), None);
-    assert!(pavilion_toast.contains("to 42.5 deg"), "{pavilion_toast}");
-    let pavilion_kept = text::slice_kept_toast("P2", 8, -42.5);
-    assert!(pavilion_kept.contains("at 42.5 deg"), "{pavilion_kept}");
-    let pavilion_hint = text::slice_provisional_hint("P2", 1, -42.5, 6.0);
-    assert!(
-        pavilion_hint.contains("1 facet at 42.5 deg, index 6.0"),
-        "{pavilion_hint}"
-    );
-    assert!(text::slice_mode_hint(true).contains("whole symmetric set"));
-    assert!(text::slice_mode_hint(false).contains("single index"));
-    let provisional = text::slice_provisional_hint("C3", 1, 41.0, 6.0);
-    assert!(
-        provisional.contains("1 facet at 41.0 deg, index 6.0"),
-        "{provisional}"
     );
 }

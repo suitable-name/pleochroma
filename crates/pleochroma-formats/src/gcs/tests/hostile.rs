@@ -83,7 +83,7 @@ fn non_finite_numbers_are_rejected_with_a_typed_error() {
 }
 
 /// A finite but huge number could overflow the first product it meets (an `n·v` sum), so
-/// every numeric attribute is bounded: `MAX_MAGNITUDE` (1e6, in `parse.rs`) rejects `2e6`
+/// every numeric attribute is bounded: `MAX_MAGNITUDE` (1e6, in `limits.rs`) rejects `2e6`
 /// like `nan`. A stored `index_angle` is the exception in kind only: `GcsFacet::index`
 /// reduces it mod 360 first, so `index_angle * 96` would not overflow (see the next test),
 /// but the bound still applies at parse.
@@ -287,7 +287,8 @@ fn mis_nested_markup_is_an_error() {
     );
 }
 
-/// The tag of an unknown wrapper is skipped with one warning; the tier inside it is still read.
+/// The tag of an unknown wrapper is skipped with one warning; the tier inside it is still
+/// read.
 #[test]
 fn the_content_of_an_unknown_wrapper_is_read_in_its_place() {
     let wrapped = format!(
@@ -342,6 +343,40 @@ fn visible_and_guide_flags_ignore_letter_case() {
         let design = parse_gcs(&file_with(&tier, FACET, VERTEX)).expect("parses");
         assert_eq!(design.tiers[0].visible, visible, "visible {value}");
         assert_eq!(design.tiers[0].guide, guide, "guide {value}");
+    }
+}
+
+/// A `visible` or `guide` value that is neither true nor false reads as the
+/// default and says so; the accepted spellings and an absent attribute stay silent.
+#[test]
+fn a_flag_that_is_neither_true_nor_false_warns_and_takes_the_default() {
+    let read = |attrs: &str| {
+        let tier = format!(r#"angle="30" depth="0.5" {attrs}"#);
+        parse_gcs(&file_with(&tier, FACET, VERTEX)).expect("parses")
+    };
+    let design = read(r#"visible="maybe""#);
+    assert!(design.tiers[0].visible);
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+    for needle in ["visible", "maybe", "line 2"] {
+        assert!(design.warnings[0].contains(needle), "{needle}");
+    }
+    let design = read(r#"guide="yes""#);
+    assert!(!design.tiers[0].guide);
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+    assert!(design.warnings[0].contains("guide") && design.warnings[0].contains("yes"));
+    let design = read(r#"visible="""#);
+    assert!(design.tiers[0].visible);
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+    let design = read(r#"visible="maybe" guide="yes""#);
+    assert_eq!(design.warnings.len(), 2, "{:?}", design.warnings);
+    for attrs in [
+        "",
+        r#"visible="true" guide="TRUE""#,
+        r#"visible=" 1 " guide="1""#,
+        r#"visible="false" guide="0""#,
+    ] {
+        let design = read(attrs);
+        assert!(design.warnings.is_empty(), "{attrs}: {:?}", design.warnings);
     }
 }
 
@@ -485,6 +520,34 @@ fn a_negative_depth_converts_to_a_positive_mast_with_a_warning() {
         .filter(|w| w.contains("negative depth"))
         .count();
     assert_eq!(warned, 1, "{:?}", schedule.warnings);
+}
+
+/// A `.gcs` title, footer and tier instructions holding CR or LF convert to one-line
+/// `.asc` fields, so the schedule writes and parses back.
+#[test]
+fn line_breaks_in_gcs_strings_do_not_break_the_converted_text() {
+    let mut design = parse_gcs(&file_with(TIER, FACET, VERTEX)).expect("parses");
+    design.tiers[0].instructions = "meet\r\r\nP1\nP2".to_string();
+    design.info = Some(crate::gcs::GcsInfo {
+        title: Some("Title\r\r\n".to_string()),
+        footer1: Some("note\none\rtwo".to_string()),
+        ..crate::gcs::GcsInfo::default()
+    });
+    let schedule = gcs_to_asc_schedule(&design);
+    assert_eq!(schedule.headers, ["Title"]);
+    assert_eq!(schedule.footnotes, ["note one two"]);
+    assert_eq!(schedule.tiers[0].notes, "meet P1 P2");
+    assert_eq!(reparse(&schedule).tiers.len(), 1);
+}
+
+/// A `.gcs` design with no tiers converts to a schedule with no tiers, and says so.
+#[test]
+fn a_gcs_design_without_tiers_warns_that_it_cannot_be_read_back() {
+    let mut design = parse_gcs(&file_with(TIER, FACET, VERTEX)).expect("parses");
+    design.tiers.clear();
+    let schedule = gcs_to_asc_schedule(&design);
+    assert_eq!(schedule.tiers.len(), 0);
+    assert!(schedule.warnings.iter().any(|w| w.contains("no tiers")));
 }
 
 /// `shape`, `size_min` and `size_max` have no `.asc` home: one warning names those present.

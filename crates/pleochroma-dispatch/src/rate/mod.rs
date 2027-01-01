@@ -1,29 +1,8 @@
 //! [`RateModel`]: one lane's throughput estimate, and [`ChunkPolicy`]: how a chunk is
 //! sized from it.
 //!
-//! 1. **Initial guess.** A lane that has never been measured starts from a guess and
-//!    is handed a small calibration chunk ([`ChunkPolicy::calibration_samples`]) rather
-//!    than a chunk sized from the guess, so a wildly wrong guess costs one short chunk.
-//! 2. **First-chunk calibration.** The first valid measurement replaces the guess
-//!    outright; a guess is not evidence worth averaging with.
-//! 3. **Blending.** Every later measurement is folded in with an exponential moving
-//!    average ([`DEFAULT_SMOOTHING`] weight on the new sample), so drift and load
-//!    changes are followed without one noisy chunk swinging the next chunk's size.
-//!
-//! A measurement is the lane's own reported marginal rate when it has one (a remote
-//! worker's rate between its first and last progress report that advanced the count,
-//! which excludes connection setup, the final frame's encode and upload, and the merge;
-//! a chunk with fewer than two such reports reports its first-progress-to-done rate),
-//! otherwise `done / wall time` of the whole chunk ([`marginal_rate`]).
-//!
-//! # Staggered lanes
-//!
-//! Two lanes backed by the same worker would otherwise start together with equal
-//! chunks, finish together and upload their frames together, leaving the worker's GPU
-//! idle during the shared upload. A model built with [`RateModel::staggered`] carries a
-//! one-shot scale ([`RateModel::take_first_chunk_scale`]) that the pool applies to the
-//! lane's first calibrated chunk only, so that lane starts half a chunk out of phase:
-//! one lane renders while the other uploads, for the rest of the run.
+//! The contract (calibration, the single definition of the rules, staggered lanes) is
+//! written on [`RateModel`] and [`ChunkPolicy`], which is what the crate documents.
 
 use std::time::Duration;
 
@@ -32,7 +11,7 @@ mod tests;
 
 /// Weight of a new measurement in the moving average: 0.3 new, 0.7 old, the same
 /// blend the hybrid CPU/GPU split uses.
-pub const DEFAULT_SMOOTHING: f64 = 0.3;
+const DEFAULT_SMOOTHING: f64 = 0.3;
 
 /// The first-chunk factor of a [`RateModel::staggered`] lane: half a chunk, so two lanes
 /// of one worker end up half a chunk apart.
@@ -42,14 +21,34 @@ const STAGGER_SCALE: f64 = 0.5;
 /// worker rejects the whole request.
 ///
 /// The single definition; the worker's request validation re-exports it as
-/// `MAX_SAMPLES_PER_REQUEST`.
+/// `MAX_SAMPLES_PER_REQUEST`, so this is the one number a request's sample count is held to;
+/// the test `the_chunk_ceiling_is_the_workers_request_ceiling` pins its value.
 pub const DEFAULT_MAX_CHUNK_SAMPLES: u32 = 65_536;
 
+/// The shortest span [`marginal_rate`] accepts: 50 ms.
+///
+/// Two progress reports that arrive back to back (microseconds apart) say nothing about
+/// throughput, and a rate computed from them would be adopted outright by an
+/// uncalibrated lane.
+pub const MIN_RATE_SPAN: Duration = Duration::from_millis(50);
+
 /// Throughput in samples per second: `delta_samples` traced over `elapsed`. `None`
-/// when nothing was traced or the span is zero, so a degenerate measurement never
-/// reaches a [`RateModel`].
+/// when nothing was traced or the span is shorter than [`MIN_RATE_SPAN`], so a
+/// degenerate measurement never reaches a [`RateModel`].
+///
+/// Every lane that measures a rate between two progress reports uses this one function.
 #[must_use]
 pub fn marginal_rate(delta_samples: u32, elapsed: Duration) -> Option<f64> {
+    if elapsed < MIN_RATE_SPAN {
+        return None;
+    }
+    rate_over(delta_samples, elapsed)
+}
+
+/// `delta_samples` over `elapsed`, without the minimum span: for the wall time of a whole
+/// chunk, which is a real measurement however short it was. `None` for no samples or a
+/// zero span.
+fn rate_over(delta_samples: u32, elapsed: Duration) -> Option<f64> {
     if delta_samples == 0 {
         return None;
     }
@@ -61,6 +60,16 @@ pub fn marginal_rate(delta_samples: u32, elapsed: Duration) -> Option<f64> {
 }
 
 /// How chunks are sized for a [`crate::LanePool`] run.
+///
+/// # One definition of the rules
+///
+/// [`marginal_rate`], [`ChunkPolicy`] and its presets are the single definitions of the
+/// rate and sizing rules. Their users are the pool ([`crate::LanePool`]), the worker's
+/// lane that measures a request's progress ([`marginal_rate`]), and the desktop: its export
+/// and live-view lanes use the presets and re-export [`DEFAULT_MAX_CHUNK_SAMPLES`] as their
+/// own ceilings, and its sizing of live-view chunks and its rate measurement use the same
+/// functions ([`Self::samples_for_rate`], [`Self::tail_aware_samples`], [`marginal_rate`],
+/// [`RateModel`]) instead of a copy of the rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkPolicy {
     /// Target wall-clock duration of one chunk. Long enough that per-request overhead
@@ -73,16 +82,40 @@ pub struct ChunkPolicy {
     pub min_samples: u32,
     /// Ceiling for any chunk ([`DEFAULT_MAX_CHUNK_SAMPLES`] for remote workers).
     pub max_samples: u32,
-    /// Size of an uncalibrated lane's first chunk (see the module doc).
+    /// Size of an uncalibrated lane's first chunk (see "Initial guess" on [`RateModel`]).
     pub calibration_samples: u32,
 }
 
 impl ChunkPolicy {
     /// Offline export and tilt video: about 22 s per chunk, a 32-sample floor (below that
     /// a remote round trip costs more than it saves), an 8-sample calibration probe.
+    ///
+    /// Used by the pool of the worker's coordinator and by the desktop's export lane for a
+    /// plain remote worker.
     pub const EXPORT: Self = Self {
         target: Duration::from_secs(22),
         min_samples: 32,
+        max_samples: DEFAULT_MAX_CHUNK_SAMPLES,
+        calibration_samples: 8,
+    };
+
+    /// [`Self::EXPORT`] for a peer that is itself a coordinator: about 90 s per chunk. A
+    /// coordinator cuts each request into chunks of its own, so a long request costs the
+    /// asking side no responsiveness, and the fixed cost of a request (connection, scene
+    /// upload, job set-up, final transfer) is paid once per 90 s instead of once per 22 s.
+    ///
+    /// Used by the desktop's export lane.
+    pub const COORDINATOR_EXPORT: Self = Self {
+        target: Duration::from_secs(90),
+        ..Self::EXPORT
+    };
+
+    /// The desktop's live view: about 1.5 s per chunk, a 2-sample floor (per-request
+    /// overhead dominates below that), an 8-sample first chunk. A growing live chunk
+    /// uses [`Self::with_target`] for its longer durations.
+    pub const LIVE: Self = Self {
+        target: Duration::from_millis(1500),
+        min_samples: 2,
         max_samples: DEFAULT_MAX_CHUNK_SAMPLES,
         calibration_samples: 8,
     };
@@ -108,6 +141,13 @@ impl ChunkPolicy {
             max_samples: samples,
             calibration_samples: samples,
         }
+    }
+
+    /// This policy with another target duration (for a chunk that grows while a view
+    /// settles).
+    #[must_use]
+    pub const fn with_target(self, target: Duration) -> Self {
+        Self { target, ..self }
     }
 
     /// The chunk size for a lane measured at `rate` samples per second: `rate *
@@ -136,12 +176,12 @@ impl ChunkPolicy {
         if wanted >= f64::from(max) {
             return max;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "wanted is finite and within [min, max) here, so the rounded value is a small non-negative integer"
-        )]
-        let rounded = wanted.round() as u32;
+        // `wanted` is finite and inside [min, max) here: a `Duration` of that many seconds
+        // is the rounded value's whole part, rounded up from half a second.
+        let rounded = Duration::try_from_secs_f64(wanted).map_or(min, |whole| {
+            let half_up = u64::from(whole.subsec_nanos() >= 500_000_000);
+            u32::try_from(whole.as_secs() + half_up).unwrap_or(max)
+        });
         rounded.clamp(min, max)
     }
 
@@ -158,8 +198,10 @@ impl ChunkPolicy {
     }
 
     /// Tail-aware, share-aware chunk size for a lane measured at `rate`, given the
-    /// run's whole outstanding sample count `remaining` (every lane, not just this one)
-    /// and `sum_rates`, the sum of every lane's current rate (guess or estimate):
+    /// samples of the run not claimed yet, `remaining` (the pool passes
+    /// [`crate::SampleCursor::unclaimed`]: what other lanes hold in flight is already
+    /// theirs and not counted), and `sum_rates`, the sum of the current rate (guess or
+    /// estimate) of every lane still on the roster:
     ///
     /// ```text
     /// want = min(rate * target_secs, ceil(remaining * rate / sum_rates))
@@ -170,8 +212,8 @@ impl ChunkPolicy {
     /// proportional share of what is left. Taking the smaller keeps ordinary sizing
     /// unchanged while samples are plentiful (the share term is then far larger) and
     /// only shrinks the last few chunks of a run. Without it a slow lane could claim an
-    /// oversized slice of a small tail and leave a fast lane idle in
-    /// [`crate::pool::epoch::Epoch::claim`] while that chunk runs.
+    /// oversized slice of a small tail and leave a fast lane idle, waiting for a chunk in
+    /// flight, while that chunk runs.
     ///
     /// Falls back to plain [`Self::samples_for_rate`] when `remaining` is `0` or
     /// `sum_rates` is non-finite/non-positive (a single lane's `sum_rates` is its own
@@ -193,53 +235,79 @@ impl ChunkPolicy {
         } else if share >= f64::from(max) {
             max
         } else {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "share is in (0, max) here, so the truncated value is a small non-negative integer"
-            )]
-            let truncated = share as u32;
+            // `share` is a whole number in (0, max) here (it was `ceil`ed), so the whole
+            // seconds of a `Duration` of that length are its value; any fraction would be
+            // cut off, never rounded up.
+            let truncated = Duration::try_from_secs_f64(share)
+                .map_or(min, |whole| u32::try_from(whole.as_secs()).unwrap_or(max));
             truncated.clamp(min, max)
         };
         by_target.min(share_samples).max(min)
     }
 }
 
-/// One lane's throughput estimate in samples per second. See the module doc.
+/// One lane's throughput estimate in samples per second.
+///
+/// # Calibration
+///
+/// 1. **Initial guess.** A lane that has never been measured starts from a guess and
+///    is handed a small calibration chunk ([`ChunkPolicy::calibration_samples`]) rather
+///    than a chunk sized from the guess, so a wildly wrong guess costs one short chunk.
+/// 2. **First-chunk calibration.** The first valid measurement replaces the guess
+///    outright; a guess is not evidence worth averaging with.
+/// 3. **Blending.** Every later measurement is folded in with an exponential moving
+///    average (weight 0.3 on the new sample), so drift and load changes are followed
+///    without one noisy chunk swinging the next chunk's size.
+///
+/// A measurement is the lane's own reported marginal rate when it has one (a remote
+/// worker's rate between its first and last progress report that advanced the count,
+/// which excludes connection setup, the final frame's encode and upload, and the merge;
+/// a chunk with fewer than two such reports reports its first-progress-to-done rate),
+/// otherwise `done / wall time` of the whole chunk.
+///
+/// # Staggered lanes
+///
+/// Two lanes backed by the same worker would otherwise start together with equal
+/// chunks, finish together and upload their frames together, leaving the worker's GPU
+/// idle during the shared upload. A model built with [`RateModel::staggered`] carries a
+/// one-shot scale ([`RateModel::take_first_chunk_scale`]) that the pool applies to the
+/// lane's first calibrated chunk only, so that lane starts half a chunk out of phase:
+/// one lane renders while the other uploads, for the rest of the run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RateModel {
     /// Used until the first measurement.
     guess: f64,
     /// `None` until calibrated.
     estimate: Option<f64>,
-    /// Weight of a new measurement, in `(0, 1]`.
-    smoothing: f64,
-    /// Measurements folded in so far.
-    observations: u32,
-    /// A one-shot factor for the lane's first calibrated chunk (see the module doc's
-    /// "Staggered lanes"); `None` once taken, and for every model not built by
+    /// A one-shot factor for the lane's first calibrated chunk (see "Staggered lanes"
+    /// above); `None` once taken, and for every model not built by
     /// [`Self::staggered`].
     first_chunk_scale: Option<f64>,
 }
 
 impl RateModel {
-    /// An uncalibrated model starting from `initial_guess` samples per second. The
-    /// guess only matters for reporting ([`Self::rate`]); an uncalibrated lane's first
-    /// chunk is [`ChunkPolicy::first_chunk_samples`] long regardless.
+    /// An uncalibrated model starting from `initial_guess` samples per second. An
+    /// uncalibrated lane's first chunk is [`ChunkPolicy::first_chunk_samples`] long
+    /// whatever the guess, but the guess ([`Self::rate`]) is reported and enters the share
+    /// of the tail the pool computes for the other lanes ([`ChunkPolicy::tail_aware_samples`]).
+    /// A non-finite or negative guess becomes `0.0`, so it cannot poison that sum.
     #[must_use]
     pub const fn new(initial_guess: f64) -> Self {
         Self {
-            guess: initial_guess,
+            guess: if initial_guess.is_finite() && initial_guess >= 0.0 {
+                initial_guess
+            } else {
+                0.0
+            },
             estimate: None,
-            smoothing: DEFAULT_SMOOTHING,
-            observations: 0,
             first_chunk_scale: None,
         }
     }
 
     /// A model already calibrated at `rate` (carried over from an earlier epoch of the
     /// same lane, e.g. the previous tilt-video frame), so no calibration chunk is spent.
-    /// A non-finite or non-positive `rate` yields an uncalibrated model instead.
+    /// A non-finite or non-positive `rate` yields an uncalibrated model instead, whose
+    /// guess is `0.0` for a non-finite or negative `rate` (see [`Self::new`]).
     #[must_use]
     pub fn calibrated(rate: f64) -> Self {
         let mut model = Self::new(rate);
@@ -270,18 +338,6 @@ impl RateModel {
         self.first_chunk_scale.take()
     }
 
-    /// Replaces the moving-average weight of a new measurement; clamped to
-    /// `[0.01, 1.0]` (`1.0` means "always trust the latest chunk").
-    #[must_use]
-    pub const fn with_smoothing(mut self, weight_of_new: f64) -> Self {
-        self.smoothing = if weight_of_new.is_finite() {
-            weight_of_new.clamp(0.01, 1.0)
-        } else {
-            DEFAULT_SMOOTHING
-        };
-        self
-    }
-
     /// Whether at least one real measurement has replaced the guess.
     #[must_use]
     pub const fn is_calibrated(&self) -> bool {
@@ -301,36 +357,20 @@ impl RateModel {
         self.estimate
     }
 
-    /// Measurements folded in so far.
-    #[must_use]
-    pub const fn observations(&self) -> u32 {
-        self.observations
-    }
-
     /// Folds in one finished chunk: `done` samples in `elapsed` wall time, with the
-    /// lane's own `reported` marginal rate preferred when it is valid. Returns the
-    /// measurement used, or `None` (model unchanged) when there was nothing to measure.
+    /// lane's own `reported` marginal rate preferred when it is valid. The wall time of a
+    /// whole chunk is a real measurement however short it was, so unlike
+    /// [`marginal_rate`] this fallback has no minimum span. Returns the measurement used,
+    /// or `None` (model unchanged) when there was nothing to measure.
     pub fn observe(&mut self, done: u32, elapsed: Duration, reported: Option<f64>) -> Option<f64> {
         let measured = reported
             .filter(|&rate| valid_rate(rate))
-            .or_else(|| marginal_rate(done, elapsed))
+            .or_else(|| rate_over(done, elapsed))
             .filter(|&rate| valid_rate(rate))?;
-        self.estimate = Some(
-            self.estimate
-                .map_or(measured, |old| self.smoothing.mul_add(measured - old, old)),
-        );
-        self.observations += 1;
+        self.estimate = Some(self.estimate.map_or(measured, |old| {
+            DEFAULT_SMOOTHING.mul_add(measured - old, old)
+        }));
         Some(measured)
-    }
-
-    /// The size of this lane's next chunk under `policy`: the calibration chunk while
-    /// uncalibrated, otherwise [`ChunkPolicy::samples_for_rate`] of the estimate.
-    #[must_use]
-    pub fn chunk_samples(&self, policy: &ChunkPolicy) -> u32 {
-        self.estimate.map_or_else(
-            || policy.first_chunk_samples(),
-            |rate| policy.samples_for_rate(rate),
-        )
     }
 }
 

@@ -1,0 +1,140 @@
+aace6ee25aff694c	T5.1-P2	WK-054	cancelled-pass-gets-terminal-reply	required	A viewer that cancels a relayed live pass receives the worker's cancelled DONE or finished pass
+aace6ee25aff694c	T5.1-P2	WK-054	lost-worker-after-cancel-is-answered	required	A worker lost after the viewer cancelled still produces a terminal answer to the viewer
+ce5622982c1037c5	T5.1-P2	WK-055	untiled-frames-never-merged-on-error	required	A frame set that does not tile the chunk is dropped when the request ends with ERROR or a broken stream
+cb7ffd7c84a423d2	T5.1-P2	WK-056	preparing-has-bounded-window	required	A worker that keeps sending PREPARING without growth fails the chunk after a bounded window
+cb7ffd7c84a423d2	T5.1-P2	WK-056	one-need-asset-per-request	required	Only one NEED_ASSET per request is answered with an upload
+cb7ffd7c84a423d2	T5.1-P2	WK-056	ignored-events-do-not-extend-chunk	required	Pongs and events of other requests do not extend the chunk's progress budget
+cb7ffd7c84a423d2	T5.1-P2	WK-056	expired-chunk-range-is-requeued	required	An expired chunk fails and its range goes back to the other lanes
+14fdb8e48ab32021	T5.1-P2	WK-057	heartbeat-carries-traced-samples	required	The worker heartbeat carries the samples traced so far in the current item or chunk
+14fdb8e48ab32021	T5.1-P2	WK-057	frame-bytes-count-as-progress	required	Received FRAME bytes count as progress, so a slow upload does not trip the stall rule
+14fdb8e48ab32021	T5.1-P2	WK-057	coordinator-window-exceeds-worker	required	The coordinator's stall window is longer than the worker's own, so a slow first sample survives
+14fdb8e48ab32021	T5.1-P2	WK-057	batch-lane-uses-same-stall-rule	required	A batch lane keeps a heartbeating worker that traces one item for longer than 60 s
+3123c64bb33d93f5	T5.1-P2	WK-058	pinged-lane-is-not-reported-lost	required	A chunk that arrives during a heartbeat ping waits for it and uses the healthy connection
+3123c64bb33d93f5	T5.1-P2	WK-058	stale-ping-failure-keeps-new-connection	required	A late ping failure does not mark a lane lost that has a replacement connection
+cc5d959e056d413c	T5.1-P2	WK-059	held-ping-has-total-deadline	required	A held-connection ping ends at an absolute deadline despite other events or trickled bytes
+97fc7a6abf199338	T5.1-P2	WK-060	last-traffic-follows-real-io	required	Check-in keeps the time of the last real byte, so an unused connection is still pinged in time
+454f5a70f9ad05a8	T5.1-P2	WK-061	chunk-frame-bounded-by-request-size	required	A chunk FRAME larger than the requested picture can produce is refused before buffering
+454f5a70f9ad05a8	T5.1-P2	WK-061	ping-accepts-no-payload	required	No payload is accepted while pinging
+454f5a70f9ad05a8	T5.1-P2	WK-061	single-replies-use-control-limit	required	Tilt, RI range and pattern score replies are read under the control frame limit
+454f5a70f9ad05a8	T5.1-P2	WK-061	foreign-reply-id-is-refused	required	A single reply whose request id is not the local id is refused
+90fbc93e7795e568	T5.1-P2	WK-062	live-relay-has-write-timeout	required	Writing a relayed live pass to a viewer that stopped reading ends at the write timeout
+e90df1cce55f5e7e	T5.1-P2	WK-063	slow-cancel-poll-keeps-worker	required	Time spent in should_cancel does not count as worker silence
+e90df1cce55f5e7e	T5.1-P2	WK-063	viewer-poll-has-total-deadline	required	The viewer cancel poll is bounded by a total deadline
+049d0fa959aa2199	T5.1-P2	WK-064	chunk-file-within-limit	required	The lane chunk code is split so no file has more than 800 lines
+bfd3b846dd9765c5	T5.1-P3	WK-247	lane-never-changes-computer	required	After a lost connection a lane takes only another connection of its own worker, else reports lost
+bfd3b846dd9765c5	T5.1-P3	WK-247	replacement-comes-from-late-feed	required	A replacement worker joins through the late-lane feed and follows the selection rule
+bfd3b846dd9765c5	T5.1-P3	WK-247	rate-and-load-under-own-key	required	Rate and load are stored under the key of the computer that rendered
+3fde484a79f5913b	T5.1-P3	WK-248	join-leave-events-stay-ordered	required	Joined and Left events of one label reach the observer in the order they happened
+3fde484a79f5913b	T5.1-P3	WK-248	capacity-notices-stay-ordered	required	Capacity notices never arrive with an older value after a newer one
+350ae4040c6e59fc	T5.1-P3	WK-249	entry-owns-connection	required	Removing a registry entry drops its tracked connection at once, with no polling thread
+41bd98362dae2921	T5.1-P3	WK-250	coordinator-backend-refused-on-join	required	A peer on the worker port that reports a Coordinator backend is refused
+41bd98362dae2921	T5.1-P3	WK-250	all-backend-counts-are-capped	required	Thread and GPU counts of every backend kind are capped before they are summed
+fbcbcc089e505560	T5.1-P3	WK-251	beam-relay-sends-code-only	superseded	The beam relay sends the viewer only the worker's error code (beam code removed)
+892bd578618d6e9a	T5.1-P3	WK-252	one-generic-stream-relay	required	Stream relays share one implementation for cancel, hang-up and write bounds
+892bd578618d6e9a	T5.1-P3	WK-252	one-generic-single-reply-relay	required	Tilt, RI range and pattern score share one single-reply relay
+892bd578618d6e9a	T5.1-P3	WK-252	one-relay-error-writer	required	The relay error write exists once
+892bd578618d6e9a	T5.1-P3	WK-252	one-idle-worker-wait	required	Waiting for an idle worker is one function with a filter
+892bd578618d6e9a	T5.1-P3	WK-252	one-ping-helper	required	Registry and lane use one PING/PONG helper
+892bd578618d6e9a	T5.1-P3	WK-252	one-cancel-write	required	The CANCEL write to a worker exists once
+c6e0ab408c16dc38	T5.1-P3	WK-253	no-zero-frame-for-single-part	required	A single-part chunk allocates no extra zero frame
+bc55ecd86fa166b8	T5.1-P3	WK-254	idle-check-takes-injected-clock	required	Idle deadline tests pass the time in instead of rewinding Instant
+bc55ecd86fa166b8	T5.1-P3	WK-254	no-wall-clock-rate-assert	required	No lane test asserts a wall-clock rate threshold
+bc55ecd86fa166b8	T5.1-P3	WK-254	ping-deadline-is-parameter	required	The ping deadline is a parameter so the silent-peer test does not take 5 s
+bc55ecd86fa166b8	T5.1-P3	WK-254	reply-validation-is-tested	required	Replayed streams test containment, duplicate and unordered frames, short DONE and ERROR after frames
+bc55ecd86fa166b8	T5.1-P3	WK-254	need-asset-reply-is-tested	required	A test covers NEED_ASSET with a wrong hash or a missing map
+bc55ecd86fa166b8	T5.1-P3	WK-254	live-relay-cancel-is-tested	required	A test covers cancel through the live-pass relay
+bc55ecd86fa166b8	T5.1-P3	WK-254	heartbeat-interleaving-is-tested	required	A test covers the heartbeat against render_chunk interleavings
+bc55ecd86fa166b8	T5.1-P3	WK-254	label-events-are-tested	required	A test covers the first and last of a label in worker events
+bc55ecd86fa166b8	T5.1-P3	WK-254	ping-deadlines-are-tested	required	A test covers the take_due_pings and await_pong deadlines
+bc55ecd86fa166b8	T5.1-P3	WK-254	live-pass-module-has-unit-tests	required	The coordinator live_pass module has unit tests
+1e652361e6dec1a9	T5.1-P3	WK-255	single-reply-skips-connection-events	required	Client single-reply readers skip a capability change that arrives before the reply
+5c8118f9735d4593	T5.1-P3	WK-256	coordinator-module-list-complete	required	The coordinator module doc lists ri_range, pattern_score and forward
+5c8118f9735d4593	T5.1-P3	WK-256	cadence-floor-doc-matches	required	The cadence floor docs say the build constant applies without an own lane
+5c8118f9735d4593	T5.1-P3	WK-256	returned-handle-traffic-doc	required	The registry doc describes when a returned connection counts as traffic
+5c8118f9735d4593	T5.1-P3	WK-256	mid-transfer-stall-doc	required	The chunk doc's mid-transfer deadline sentence agrees with the stall rule
+5c8118f9735d4593	T5.1-P3	WK-256	lane-drop-bound-doc	required	The lane Drop doc states a bound the code keeps
+5c8118f9735d4593	T5.1-P3	WK-256	cancelled-done-relay-doc	required	The live-pass doc about relaying the cancelled DONE agrees with the code
+5c8118f9735d4593	T5.1-P3	WK-256	beam-relay-docs	superseded	The beam_tiles module entry and error doc are corrected (beam code removed)
+6a9cc0232383e25f	T5.1-L	L-COR-1	every-error-code-is-sorted	required	One exhaustive function sorts every wire error code into retryable or final
+6a9cc0232383e25f	T5.1-L	L-COR-1	final-error-fails-job-at-once	required	A final worker error fails the job after one attempt with the coordinator's own sentence, never the worker's text
+6a9cc0232383e25f	T5.1-L	L-COR-1	retryable-error-is-retried	required	A retryable worker error still takes the retry path
+6986eae47e866157	T5.2-P2	WK-065	preview-scale-without-lint-attribute	required	The final image preview size is computed in integers without an expect attribute
+135495d5555b6b71	T5.2-P2	WK-066	no-subscriber-growth	required	Jobs and viewer connections leave no subscriber behind on a stable worker set
+135495d5555b6b71	T5.2-P2	WK-066	registry-changes-wake-waiters	required	Insert, remove and check-in bump one generation counter that wakes all waiters
+6c8530c29f74deb7	T5.2-P2	WK-067	parked-frames-capped-per-job	required	One job cannot park beyond its own allowance and so cannot get other viewers' jobs refused
+a088c0cde26f07eb	T5.2-P2	WK-068	progressive-batch-is-limited-per-viewer	required	Every non-whole-image job on joined workers passes the per-viewer limit, whatever its transfer mode
+a088c0cde26f07eb	T5.2-P2	WK-068	superseded-interactive-is-cancelled	required	The coordinator itself cancels a superseded Interactive request
+a088c0cde26f07eb	T5.2-P2	WK-068	viewer-limit-doc-matches	required	The job module doc states the per-viewer limit that is implemented
+db03f84b928ac95d	T5.2-P2	WK-069	ended-lane-returns-worker	required	A retired or removed lane gives its worker connection back before the run ends
+db03f84b928ac95d	T5.2-P2	WK-069	deferral-giveup-not-counted	required	A merge deferral give-up requeues the chunk without counting toward lane retirement
+14afe40b18dc0c27	T5.2-P3	WK-257	cancel-reaches-pool-without-delay	required	A viewer cancel raises the pool's cancel token directly and a finished run returns without a poll wait
+14afe40b18dc0c27	T5.2-P3	WK-257	pool-panic-does-not-hang-producer	required	A panic in the pool run does not leave the producer waiting on a cancel watcher
+0f056fd295f459b3	T5.2-P3	WK-258	ended-start-lane-frees-frames	required	A started lane that ends releases its own frame reservation
+0c16396b0dc48a5e	T5.2-P3	WK-259	budget-charged-after-worker-found	required	The late-lane feed reserves memory only once it holds a worker
+fe7f16e9fb714611	T5.2-P3	WK-260	no-late-lane-without-unclaimed-work	required	No late lane is added when nothing is left to claim or the run is cancelled
+fe7f16e9fb714611	T5.2-P3	WK-260	lane-listed-only-when-started	required	A worker is listed as having run only once its lane has started
+b024dbff3ddc3103	T5.2-P3	WK-261	unmeasured-lane-seeded-from-real-rate	required	An unmeasured lane starts from the worker's stored rate, else the mean of calibrated lanes
+bf34c33c24ae5060	T5.2-P3	WK-262	refusal-carries-request-id	required	A planning refusal is sent with the request id
+bf34c33c24ae5060	T5.2-P3	WK-262	panic-error-carries-request-id	required	A TRACE_PANIC error of a job is sent with the request id
+dd99d400729fe142	T5.2-P3	WK-263	refusal-states-missing-memory	required	The lane memory refusal states how much more is needed and does not count the job against itself
+dd99d400729fe142	T5.2-P3	WK-263	stale-over-budget-comment-removed	required	The stale comment about the request id on over_budget is gone
+d65cf5af751fe0e3	T5.2-P3	WK-264	route-text-counts-computers-that-run	required	The status text counts the distinct computers that run the job, including late joiners
+d65cf5af751fe0e3	T5.2-P3	WK-264	own-lane-whole-image-text	required	A whole-image picture on the own lane is not reported as one render computer
+e28ab081c4ae5748	T5.2-P3	WK-265	free-connection-wakes-waiters	required	Waits for a connection block on the registry signal instead of polling
+e28ab081c4ae5748	T5.2-P3	WK-265	busy-request-queues-in-order	required	A request that finds every connection busy waits first come, first served
+e28ab081c4ae5748	T5.2-P3	WK-265	queued-request-gets-heartbeats	required	A queued request receives PROGRESS heartbeats
+e28ab081c4ae5748	T5.2-P3	WK-265	queued-request-fails-only-when-hopeless	required	A queued request fails only on its own cancel or when no worker is joined at all
+39807569a41ac5f5	T5.2-P3	WK-266	rate-book-drops-departed-worker	required	The rate book drops the key of an unlabeled worker when it leaves
+39807569a41ac5f5	T5.2-P3	WK-266	load-book-drops-departed-machine	required	The load book drops a machine without pictures whose worker is no longer registered
+1f6fe95cd6d588dc	T5.2-P3	WK-267	reclaim-books-reclaimed-range	required	A reclaim books the reserved tail it traces, not the server share again
+1f6fe95cd6d588dc	T5.2-P3	WK-267	reclaim-remembers-hdr-refusals	required	A reclaim does not send work to a worker that already refused the HDR map
+68f6a155e017f7b2	T5.2-P3	WK-268	merger-mismatch-reported-as-merge-failure	required	A merger mismatch is reported as a merge failure with its text, not as ALL_WORKERS_LOST
+922b5326e3b2545e	T5.2-P3	WK-269	share-forwarded-after-validation	required	The viewer's share reaches the emitter only after the merger accepted it
+922b5326e3b2545e	T5.2-P3	WK-269	dropped-pixel-warning-names-source	required	The dropped pixel warning names whether the viewer or a lane sent them
+bba78216e3b158ef	T5.2-P3	WK-270	rate-book-docs-say-coordinator-wide	required	The producer docs say the rate book is coordinator-wide
+bba78216e3b158ef	T5.2-P3	WK-270	one-rate-book-handle	required	Planning and running read the one coordinator rate book; the session field is gone
+bba78216e3b158ef	T5.2-P3	WK-270	refusal-text-has-no-version	required	The scaling refusal sent to the viewer names no protocol version
+bba78216e3b158ef	T5.2-P3	WK-270	lane-memory-charge-counts-all-buffers	unconfirmed	The joined lane memory charge covers the decoder scratch and the payload in flight
+bba78216e3b158ef	T5.2-P3	WK-270	exemption-doc-matches-limit	required	The job module doc about limit exemptions matches the implemented rule
+0936eefe3c5b6c73	T5.2-P3	WK-271	booked-lane-forwards-chunk-merged	required	BookedLane passes chunk_merged to the lane it wraps
+7a1c3206597ade98	T5.2-L	L-JOB-1	busy-request-waits-then-runs	required	A second request on one busy connection waits with heartbeats and then runs
+7a1c3206597ade98	T5.2-L	L-JOB-1	waiters-served-in-arrival-order	required	Waiting requests are served first come, first served
+7a1c3206597ade98	T5.2-L	L-JOB-1	chunk-end-hands-connection-to-head	required	A lane that finishes a chunk hands its connection to the request at the head of the queue
+7a1c3206597ade98	T5.2-L	L-JOB-1	freed-connection-rejoins-running-job	required	The late-lane feed gives a running job a lane again when a connection frees up
+7a1c3206597ade98	T5.2-L	L-JOB-1	waiter-ends-on-own-cancel	required	A waiting request ends at once on its own cancel
+7a1c3206597ade98	T5.2-L	L-JOB-1	waiter-fails-when-last-worker-leaves	required	A waiting request fails when the last worker leaves
+5e28a02a030f3eab	T5.3-P2	WK-070	early-lost-lane-is-not-dropped	required	A lane that reports Lost right after its start is removed and can be started again
+5e28a02a030f3eab	T5.3-P2	WK-070	panicked-lane-items-are-requeued	required	A lane thread that ends without its last event is removed and its items requeued or answered
+5e28a02a030f3eab	T5.3-P2	WK-070	failed-command-send-removes-lane	required	A failed Release, Stop or Cancel send removes the lane like a failed Send
+6187e762defa8028	T5.3-P2	WK-071	batch-event-read-has-total-deadline	required	A trickled batch event times out, so commands, deadlines and stop are not held up
+983ac4e45c130227	T5.3-P2	WK-072	own-lane-spawn-failure-is-retried	required	A failed own lane thread start does not kill the manager and is retried
+983ac4e45c130227	T5.3-P2	WK-072	manager-spawn-failure-stops-start	required	When the batch manager cannot start, the coordinator fails at start with the reason
+566c9abc0c579157	T5.3-P2	WK-073	bench-args-have-no-lint-attribute	required	The codec bench arguments model the run mode as an enum without an expect attribute
+d2cff55abb36b222	T5.3-P2	WK-074	bench-tone-map-has-no-lint-attribute	required	The codec bench 8-bit conversion has no expect attribute and no cast
+b0dd6fc454c6e34d	T5.3-P3	WK-272	no-turn-skipped-when-queue-empties	required	A connection that runs dry does not make the next viewer lose its turn
+c262bdcb12c72a1d	T5.3-P3	WK-273	manager-wakeup-not-lost	required	A submit or stop during a manager pass is acted on through a predicate, not after a timeout
+c262bdcb12c72a1d	T5.3-P3	WK-273	item-events-do-not-wake-manager	required	Lane item events cause no manager pass
+cb72b7b8f3f5f2f6	T5.3-P3	WK-274	stop-ends-without-waiting	required	Stop ends a lane at once without waiting for cancel replies and discards its connection
+cb72b7b8f3f5f2f6	T5.3-P3	WK-274	release-waits-for-cancels	required	Release waits for the cancels before the connection goes back
+fd655b6a0cdb887d	T5.3-P3	WK-275	own-lane-blocks-on-one-channel	required	The own batch lane blocks on commands and pipeline events instead of polling every 20 ms
+fd655b6a0cdb887d	T5.3-P3	WK-275	idle-remote-lane-polls-slowly	required	A remote batch lane lengthens its poll while nothing is outstanding
+a89207b1b763ba24	T5.3-P3	WK-276	logged-best-matches-placement	required	The logged finish estimates come from the placement choice over eligible lanes only
+b7981828e00eb6a8	T5.3-P3	WK-277	too-large-judged-against-all-machines	unconfirmed	A picture is too large only if no machine of the coordinator takes it, not just no open lane
+dedb0d21b40bc233	T5.3-P3	WK-278	credit-share-counts-granted-viewers	required	The credit share divides by the viewer connections that hold a grant, from handshake to disconnect
+f5ceb59b33cba306	T5.3-P3	WK-279	disconnect-with-inflight-is-tested	required	A test covers viewer disconnect with queued and in-flight items and a late answer
+f5ceb59b33cba306	T5.3-P3	WK-279	cancel-on-lost-lane-is-tested	required	Tests cover cancel while a lane is lost and cancel of one of two batches on one lane
+f5ceb59b33cba306	T5.3-P3	WK-279	done-with-unanswered-items-is-tested	required	A test covers BATCH_DONE while items are unanswered
+f5ceb59b33cba306	T5.3-P3	WK-279	two-viewers-on-lost-lane-is-tested	required	A test covers two viewers on one lost lane, with requeue order and BatchDone of each
+f5ceb59b33cba306	T5.3-P3	WK-279	failure-branches-are-tested	required	Tests cover fail_head, stop_all, a send to a dead lane and an event of an unknown lane
+f5ceb59b33cba306	T5.3-P3	WK-279	mid-batch-lane-join-is-tested	required	A test covers a lane added while items wait
+f5ceb59b33cba306	T5.3-P3	WK-279	measured-rate-placement-is-tested	required	A state test advances time so placement uses measured rates
+f5ceb59b33cba306	T5.3-P3	WK-279	queue-dry-rotation-is-tested	required	A queue test has three connections with one running dry
+f5ceb59b33cba306	T5.3-P3	WK-279	lane-deadlines-are-tested	required	Tests pin the deadlines of RemoteLane check_deadlines and poll_event
+51fd04c5b7ce727a	T5.3-P3	WK-280	hdr-test-covers-its-name	required	The HDR or mismatched item test covers an HDR item or is renamed
+51fd04c5b7ce727a	T5.3-P3	WK-280	one-test-scene-fixture	required	The test scene literal exists in one shared test support function
+f8e562c9c274e950	T5.3-P3	WK-281	captures-use-production-codec	required	The captures mode times the production payload encoder and decoder with the same warm-up
+15482b5a987511e2	T5.3-P3	WK-282	recommendation-honors-model	required	The codec recommendation ranks by the chosen link model and names it in the header
+dc0fc8888d5ecec8	T5.3-P3	WK-283	median-averages-middle-values	required	The bench median of an even count averages the two middle values
+dc0fc8888d5ecec8	T5.3-P3	WK-283	report-prints-the-constant	required	The report prints DEFAULT_SERVER_PREFERENCE from the constant
+dc0fc8888d5ecec8	T5.3-P3	WK-283	capture-doc-names-real-caller	required	The capture example doc names where as_bytes is really called
+dc0fc8888d5ecec8	T5.3-P3	WK-283	capture-uses-production-sizing	required	The capture sizes its sub-batches with the production sizing function

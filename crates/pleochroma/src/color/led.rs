@@ -88,7 +88,7 @@ impl LedKind {
         }
     }
 
-    /// The correlated colour temperature in kelvin the CIE lists for this illuminant (CIE
+    /// The correlated color temperature in kelvin the CIE lists for this illuminant (CIE
     /// 15:2018 table 12.2, rounded to whole kelvin). Used to pick the closest LED to a
     /// chosen CCT and by the tests as the chromaticity check.
     #[must_use]
@@ -156,12 +156,8 @@ impl LedKind {
             return 0.0;
         }
         let col = &t.columns[self.column()];
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "pos is checked to lie in 0..=LED_SAMPLES-1 above, so the floor is a valid index"
-        )]
-        let lo = (pos.floor() as usize).min(LED_SAMPLES - 2);
+        // `pos` is checked to lie in 0..=LED_SAMPLES-1 above, so the floor is a valid index.
+        let lo = crate::cast::f64_to_usize(pos.floor()).min(LED_SAMPLES - 2);
         let frac = pos - lo as f64;
         let value = col[lo].mul_add(1.0 - frac, col[lo + 1] * frac);
         value / t.peaks[self.column()]
@@ -230,11 +226,8 @@ mod tests {
     fn xy(kind: LedKind) -> (f64, f64) {
         let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
         for (i, &s) in kind.samples().iter().enumerate() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "the CMF table is evaluated in f32; wavelengths are 380..780 nm"
-            )]
-            let cmf = cie_1931_cmf(sample_wavelength_nm(i) as f32);
+            // The CMF table is evaluated in f32; wavelengths are 380..780 nm.
+            let cmf = cie_1931_cmf(crate::cast::f64_to_f32(sample_wavelength_nm(i)));
             x = s.mul_add(f64::from(cmf[0]), x);
             y = s.mul_add(f64::from(cmf[1]), y);
             z = s.mul_add(f64::from(cmf[2]), z);

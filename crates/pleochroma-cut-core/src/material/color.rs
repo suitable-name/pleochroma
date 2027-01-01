@@ -15,8 +15,9 @@ use pleochroma::{
     optics::{
         absorption::{AbsorptionBand, AbsorptionTensor, legacy_rgb_bands},
         chromophore::{
-            Cancelled, ChromophoreCatalogue, ColorRecipe, FermiInput, ResolvedBands, SolveProgress,
-            SolveRequest, SolveResult, resolve_fluorescence, solve_fantasy_lab, solve_physics_with,
+            ChromophoreCatalogue, ColorRecipe, FermiInput, PhysicsSolveError, ResolvedBands,
+            SolveProgress, SolveRequest, SolveResult, resolve_fluorescence, solve_fantasy_lab,
+            solve_physics_with,
         },
         fluorescence::Fluorescence,
         materials::variants::MAX_VARIANT_BANDS,
@@ -37,6 +38,33 @@ pub enum ActiveColor {
     /// Physically based mode: absorption derived from host crystal and chromophore concentrations.
     Physics,
 }
+
+/// Why a [`ColorMode`] is refused: it cannot be stored or accepted as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColorModeError {
+    /// A number of the payload is NaN or infinite (JSON would write it as `null`, which no
+    /// reader accepts). `field` names it.
+    NonFinite {
+        /// The field that holds the value, such as `last_recipe.strength`.
+        field: &'static str,
+    },
+    /// The payload does not serialize, or its text does not read back as the same kind of
+    /// payload.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for ColorModeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFinite { field } => {
+                write!(f, "the color has a value that is not a number in {field}")
+            }
+            Self::Unreadable(reason) => write!(f, "the color cannot be stored: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ColorModeError {}
 
 /// Material color state holding both the fantasy payload and the physical recipe payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,9 +155,11 @@ pub struct PickSearch<'a> {
 
 /// Solves `host_id` for `target_lab` (D65) on the calling thread, with what `search` gives it.
 ///
-/// Returns `None` (never a truncated result) when `cancel` is set. A solve that was stopped
-/// through `search.progress` returns the closest recipe it had found.
-#[must_use]
+/// Stopping through `search.progress` returns the closest recipe the solver had found.
+///
+/// # Errors
+///
+/// Returns [`PhysicsSolveError`] if the solve is cancelled or cannot produce a verified recipe.
 pub fn solve_cancellable(
     catalogue: &ChromophoreCatalogue,
     host_id: &str,
@@ -137,7 +167,7 @@ pub fn solve_cancellable(
     reference_path_mm: f32,
     search: PickSearch<'_>,
     cancel: &AtomicBool,
-) -> Option<SolveResult> {
+) -> Result<SolveResult, PhysicsSolveError> {
     let request = SolveRequest {
         locked: search.locked,
         fermi: search.fermi,
@@ -146,25 +176,7 @@ pub fn solve_cancellable(
         progress: search.progress,
         ..SolveRequest::new(host_id, target_lab, reference_path_mm)
     };
-    solve_physics_with(catalogue, &request, cancel).ok()
-}
-
-/// [`solve_cancellable`] that cannot be cancelled.
-#[must_use]
-pub fn solve_blocking(
-    catalogue: &ChromophoreCatalogue,
-    host_id: &str,
-    target_lab: [f64; 3],
-    reference_path_mm: f32,
-    locked: &[(String, f64)],
-) -> SolveResult {
-    let request = SolveRequest {
-        locked,
-        ..SolveRequest::new(host_id, target_lab, reference_path_mm)
-    };
-    let never = AtomicBool::new(false);
-    solve_physics_with(catalogue, &request, &never)
-        .unwrap_or_else(|Cancelled| unreachable!("a flag nobody sets cannot cancel"))
+    solve_physics_with(catalogue, &request, cancel)
 }
 
 /// The bands of `bands` the tracer can use: every number finite, a centre and a width above
@@ -274,14 +286,11 @@ impl ColorMode {
     /// A fantasy payload that was never chosen and is still all zero is seeded from the physics
     /// color through the legacy solver (spec 5). Any other fantasy color, a chosen all-zero one
     /// included, is kept. The recipe is always kept.
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact comparison with the all-zero default marks a never-set fantasy color"
-    )]
     pub fn switch_to_fantasy(&mut self) {
         self.active = ActiveColor::Fantasy;
+        // `abs() <= 0.0` is the exact "is zero" test, also for a negative zero.
         if !self.fantasy_chosen
-            && self.fantasy_rgb == [0.0; 3]
+            && self.fantasy_rgb.iter().all(|v| v.abs() <= 0.0)
             && let Some(lab) = self.recipe_lab()
         {
             self.fantasy_rgb = nearest_legacy_rgb(lab);
@@ -325,11 +334,101 @@ impl ColorMode {
             .is_some_and(|r| r.data_version < catalogue.data_version)
     }
 
-    /// The JSON kept by the vault row and the native file, or `None` when the payload cannot be
-    /// serialized (an empty text would read back as "no color mode").
-    #[must_use]
-    pub fn try_to_json(&self) -> Option<String> {
-        serde_json::to_string(self).ok()
+    /// Checks that every number of the payload is finite: the fantasy color and, when a recipe
+    /// is kept, its strength, reference path, amounts and band numbers.
+    ///
+    /// # Errors
+    ///
+    /// [`ColorModeError::NonFinite`] naming the first field that holds a NaN or an infinity.
+    pub fn validate(&self) -> Result<(), ColorModeError> {
+        let refuse = |field| Err(ColorModeError::NonFinite { field });
+        if !self.fantasy_rgb.iter().all(|v| v.is_finite()) {
+            return refuse("fantasy_rgb");
+        }
+        let Some(recipe) = &self.last_recipe else {
+            return Ok(());
+        };
+        if !recipe.strength.is_finite() {
+            return refuse("last_recipe.strength");
+        }
+        if !recipe.reference_path_mm.is_finite() {
+            return refuse("last_recipe.reference_path_mm");
+        }
+        if !recipe.entries.iter().all(|e| e.amount.is_finite()) {
+            return refuse("last_recipe.entries.amount");
+        }
+        let bands = &recipe.resolved_bands;
+        let rays = [&bands.o_ray, &bands.e_ray]
+            .into_iter()
+            .chain(bands.beta_ray.as_ref());
+        let finite = |b: &AbsorptionBand| {
+            [b.center_nm, b.width_nm, b.peak]
+                .iter()
+                .all(|v| v.is_finite())
+        };
+        if !rays.flatten().all(finite) {
+            return refuse("last_recipe.resolved_bands");
+        }
+        Ok(())
+    }
+
+    /// [`Self::fantasy`] for a color that comes from outside: refused when it is not finite.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::validate`].
+    pub fn try_fantasy(rgb: [f32; 3]) -> Result<Self, ColorModeError> {
+        let mode = Self::fantasy(rgb);
+        mode.validate()?;
+        Ok(mode)
+    }
+
+    /// [`Self::physics`] for a recipe that comes from outside: refused when a number of it is
+    /// not finite.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::validate`].
+    pub fn try_physics(
+        recipe: ColorRecipe,
+        fallback_rgb: [f32; 3],
+    ) -> Result<Self, ColorModeError> {
+        let mode = Self::physics(recipe, fallback_rgb);
+        mode.validate()?;
+        Ok(mode)
+    }
+
+    /// [`Self::install_recipe`] for a recipe that comes from outside: the mode is left as it was
+    /// when a number of the recipe is not finite.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::validate`].
+    pub fn try_install_recipe(&mut self, recipe: ColorRecipe) -> Result<(), ColorModeError> {
+        let mut next = self.clone();
+        next.install_recipe(recipe);
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// The JSON kept by the vault row and the native file.
+    ///
+    /// The payload is checked first ([`Self::validate`]): `serde_json` writes a NaN or infinite
+    /// number as `null`, which [`Self::from_json`] refuses, so such a payload is an error and
+    /// never a row that no longer opens. The text must read back as a [`ColorMode`] too (an
+    /// empty text would read back as "no color mode").
+    ///
+    /// # Errors
+    ///
+    /// [`ColorModeError::NonFinite`] naming the field, or [`ColorModeError::Unreadable`] when the
+    /// payload does not serialize or does not read back.
+    pub fn try_to_json(&self) -> Result<String, ColorModeError> {
+        self.validate()?;
+        let unreadable = |error: serde_json::Error| ColorModeError::Unreadable(error.to_string());
+        let json = serde_json::to_string(self).map_err(unreadable)?;
+        serde_json::from_str::<Self>(&json).map_err(unreadable)?;
+        Ok(json)
     }
 
     /// Parses stored JSON: a [`ColorMode`], or a bare [`ColorRecipe`] (read as active physics).
@@ -435,6 +534,20 @@ mod tests {
         }
     }
 
+    /// `swatch_path_units` has no NaN special case of its own; `effective_stone_width_mm`
+    /// alone maps a NaN, an infinite, a negative or a zero width to "no size set", so each gives
+    /// exactly the 1-unit reference path.
+    #[test]
+    fn a_swatch_path_for_a_non_finite_or_non_positive_width_is_the_reference_path() {
+        for width in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0, 0.0] {
+            assert_eq!(
+                swatch_path_units(width).to_bits(),
+                FANTASY_PATH_UNITS.to_bits(),
+                "{width}"
+            );
+        }
+    }
+
     #[test]
     fn mode_switching_preserves_both_payloads() {
         let mut mode = ColorMode::fantasy([0.1, 0.2, 0.3]);
@@ -490,6 +603,30 @@ mod tests {
         assert!(!ColorMode::fantasy([0.0; 3]).data_outdated(cat));
     }
 
+    /// A recipe saved at `data_version` 5 loads through `from_json` without being
+    /// rewritten, reports the "color data updated" badge against the current catalogue, and still
+    /// renders from its stored `resolved_bands`: the same tensor as before the version changed.
+    #[test]
+    fn a_recipe_saved_at_data_version_5_loads_outdated_and_renders_from_its_stored_bands() {
+        let cat = ChromophoreCatalogue::global();
+        assert!(
+            cat.data_version > 5,
+            "the catalogue is newer than version 5"
+        );
+        let mut recipe = ruby();
+        let current = ColorMode::physics(recipe.clone(), [0.0; 3]);
+        assert!(!current.data_outdated(cat));
+        recipe.data_version = 5;
+        let saved = ColorMode::physics(recipe, [0.0; 3]);
+        let json = saved.try_to_json().expect("serialises");
+        let loaded = ColorMode::from_json(&json).expect("a version 5 recipe parses");
+        assert_eq!(loaded, saved, "loading does not rewrite the recipe");
+        assert_eq!(loaded.last_recipe.as_ref().map(|r| r.data_version), Some(5));
+        assert!(loaded.data_outdated(cat), "the badge shows for version 5");
+        assert_eq!(loaded.resolve_tensor(), current.resolve_tensor());
+        assert_eq!(loaded.recipe_lab(), current.recipe_lab());
+    }
+
     /// A reader that only knows the top-level `absorption_rgb` (the fallback) must show a
     /// color near the physics color (spec 11.9, `DeltaE00` <= 15).
     #[test]
@@ -531,6 +668,7 @@ mod tests {
         assert_eq!(set.fantasy_rgb, [0.1, 0.2, 0.3]);
     }
 
+    /// The cap is tested by undoing until empty (exactly 50 undos, the oldest kept is 10).
     #[test]
     fn recipe_history_undo_redo_and_capacity() {
         let mut history = RecipeHistory::new();
@@ -632,3 +770,6 @@ mod tests {
         assert_ne!(read.fantasy_rgb, [0.0; 3]);
     }
 }
+
+#[cfg(test)]
+mod validation_tests;

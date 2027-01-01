@@ -7,29 +7,20 @@
 /// has irregularities (most visibly a broad peak/dip through the blue-green region) that no
 /// smooth Planckian reproduces. See [`d65_relative_spectral_power`], which the `Daylight`
 /// preset uses instead of a 6500K [`blackbody_spectrum`].
-const CIE_D65_SPD_380_780_10NM: [f32; 41] = [
-    49.9755, 54.6482, 82.7549, 91.4860, 93.4318, 86.6823, 104.865, 117.008, 117.812, 114.861,
-    115.923, 108.811, 109.354, 107.802, 104.790, 107.689, 104.405, 104.046, 100.000, 96.3342,
-    95.7880, 88.6856, 90.0062, 89.5991, 87.6987, 83.2886, 83.6992, 80.0268, 80.2146, 82.2778,
-    78.2842, 69.7213, 71.6091, 74.3496, 61.6045, 69.8856, 75.0870, 63.5928, 46.4182, 66.8054,
-    63.3828,
-];
+///
+/// The numbers live in `spectral/d65_table.rs`, the one source the build crate also reads for
+/// the WGSL units.
+pub use d65_table::CIE_D65_SPD_380_780_10NM;
+pub use d65_table::CIE_D65_SPD_300_380_10NM;
 
-/// CIE D65 relative spectral power, 300-380 nm at 10 nm intervals (9 values; the last is
-/// the first entry of [`CIE_D65_SPD_380_780_10NM`]), CIE 15:2004 Table T.3 (the UV part
-/// that fluorescence excitation paths need).
-const CIE_D65_SPD_300_380_10NM: [f32; 9] = [
-    0.0341, 3.2945, 20.236, 37.0535, 39.9488, 44.9117, 46.6383, 52.0891, 49.9755,
-];
+mod d65_table;
 
 /// The table cell of `position` (a non-negative position in table steps), floored.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "callers clamp the wavelength into the table first, so position is a small non-negative value"
-)]
-const fn table_index(position: f32) -> usize {
-    position.floor() as usize
+///
+/// Callers clamp the wavelength into the table first, so `position` is a small non-negative
+/// value.
+fn table_index(position: f32) -> usize {
+    crate::cast::f32_to_usize(position.floor())
 }
 
 /// Linearly-interpolated CIE D65 relative spectral power at `lambda_nm`.
@@ -38,11 +29,9 @@ const fn table_index(position: f32) -> usize {
 /// normalization point as [`blackbody_spectrum`], so the Daylight preset's exposure matches
 /// the blackbody presets.
 ///
-/// The table extends down to 300nm for fluorescence excitation paths
-/// ([`CIE_D65_SPD_300_380_10NM`]). At and above 380nm the values equal the 380-780nm table
-/// alone, bit for bit. Wavelengths outside 300-780nm clamp to the nearest table edge. The GPU
-/// port in `shaders/*.wgsl` keeps the 380nm clamp, since UV and fluorescent scenes never
-/// reach the GPU.
+/// The table extends down to 300nm ([`CIE_D65_SPD_300_380_10NM`]). At and above 380nm the
+/// values equal the 380-780nm table alone, bit for bit. Wavelengths outside 300-780nm clamp to
+/// the nearest table edge. The shader uses the same segments and clamped edges.
 #[must_use]
 pub fn d65_relative_spectral_power(lambda_nm: f32) -> f32 {
     const START_NM: f32 = 380.0;
@@ -126,7 +115,7 @@ pub(super) enum IlluminantSpectrum {
     D65,
     /// A Planckian fit at a fixed color temperature.
     Blackbody(BlackbodyNorm),
-    /// A unit-peak Gaussian line (the UV lamps).
+    /// A unit-peak Gaussian line (the line lamps).
     Gaussian { centre_nm: f32, sigma_nm: f32 },
 }
 
@@ -186,7 +175,7 @@ mod tests {
         }
     }
 
-    /// Below 380 nm the CIE 15:2004 UV table (10 nm steps; 5 nm values interpolate), and
+    /// Below 380 nm the CIE 15:2004 table (10 nm steps; 5 nm values interpolate), and
     /// a clamp at 300 nm.
     #[test]
     fn d65_matches_the_cie_table_down_to_300nm() {

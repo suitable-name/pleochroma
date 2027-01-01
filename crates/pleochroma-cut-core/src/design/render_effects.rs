@@ -93,7 +93,7 @@ impl StoneRenderEffects {
 
     /// The abraded-edge setting the renderer takes (inactive for the default).
     #[must_use]
-    pub const fn edge_abrasion(&self) -> pleochroma::optics::raytracer::surface::EdgeAbrasion {
+    pub fn edge_abrasion(&self) -> pleochroma::optics::raytracer::surface::EdgeAbrasion {
         self.edge_abrasion.to_abrasion()
     }
 
@@ -282,6 +282,7 @@ mod tests {
         assert_eq!(wild.edge_rounding_radius.to_bits(), 0.0f64.to_bits());
     }
 
+    /// The c-axis azimuth is wrapped, not clamped (-10 is 350, 400 is 40).
     #[test]
     fn an_azimuth_outside_a_full_turn_is_wrapped_and_one_inside_is_kept() {
         let azimuth_of = |azimuth: f64| {
@@ -299,6 +300,7 @@ mod tests {
         assert_eq!(azimuth_of(123.5).to_bits(), 123.5f64.to_bits());
     }
 
+    /// A tilt past a quarter turn is the same axis line, not a clamp to 90 degrees.
     #[test]
     fn a_tilt_past_a_quarter_turn_is_folded_onto_the_same_axis_line_not_clamped() {
         let with = |tilt: f64, azimuth: f64| {
@@ -348,6 +350,7 @@ mod tests {
         assert!((folded.c_axis_azimuth_deg - 210.0).abs() < 1e-12);
     }
 
+    /// The second azimuth stays clamped (a half turn is no period of a tilted direction).
     #[test]
     fn the_second_azimuth_is_clamped_to_a_half_turn_and_dropped_when_not_a_number() {
         let with = |v: Option<f64>| {
@@ -462,25 +465,56 @@ mod tests {
     }
 
     /// The app rebuilds the effects from its `f32` controls after any Stone-tab commit; the
-    /// haze that came from the material is still recognised afterwards.
+    /// haze that came from the material is still recognised afterwards. The haze `f32`
+    /// is the catalogue's own, so its widened `f64` differs from the six-decimal rounding.
     #[test]
     fn leaving_a_material_after_a_stone_tab_commit_takes_its_haze_away() {
         let opal = StoneRenderEffects::default()
             .with_material_look("Precious Opal (White)")
             .expect("white opal switches its look on");
-        #[expect(clippy::cast_possible_truncation, reason = "the app holds f32 values")]
+        let sigma_s = pleochroma::optics::materials::MaterialLook::of("Precious Opal (White)")
+            .haze_sigma_s
+            .expect("white opal has a haze");
+        assert!(
+            (opal.inclusion_sigma_s - round6(sigma_s)).abs() > 1e-9,
+            "the fixture must not be exact in six decimals, or the test reaches nothing"
+        );
         let rebuilt = StoneRenderEffects::from_render_values(RenderValues {
-            inclusion_sigma_s: opal.inclusion_sigma_s as f32,
+            inclusion_sigma_s: sigma_s,
             c_axis_override_enabled: opal.c_axis_override_enabled,
-            c_axis_tilt_deg: opal.c_axis_tilt_deg as f32,
-            c_axis_azimuth_deg: opal.c_axis_azimuth_deg as f32,
+            c_axis_tilt_deg: 0.0,
+            c_axis_azimuth_deg: 0.0,
             c_axis_second_azimuth_deg: None,
             girdle_frosted: opal.girdle_frosted,
-            edge_rounding_radius: opal.edge_rounding_radius as f32,
+            edge_rounding_radius: 0.0,
         })
         .with_physics_of(&opal);
         let left = rebuilt.without_material_look("Precious Opal (White)");
         assert_eq!(left.inclusion_sigma_s.to_bits(), 0.0f64.to_bits());
         assert!(left.structure.is_none());
+    }
+
+    /// `from_render_values` takes a named struct and carries no physics parts;
+    /// `with_physics_of` adds them back from the effects being replaced.
+    #[test]
+    fn render_values_carry_no_physics_parts_until_with_physics_of_adds_them() {
+        let opal = StoneRenderEffects::default()
+            .with_material_look("Precious Opal (White)")
+            .expect("white opal switches its look on");
+        assert!(opal.structure.is_some() || opal.inclusions.is_some());
+        let values = RenderValues {
+            inclusion_sigma_s: 0.0,
+            c_axis_override_enabled: false,
+            c_axis_tilt_deg: 0.0,
+            c_axis_azimuth_deg: 0.0,
+            c_axis_second_azimuth_deg: None,
+            girdle_frosted: false,
+            edge_rounding_radius: 0.0,
+        };
+        let bare = StoneRenderEffects::from_render_values(values);
+        assert!(bare.structure.is_none() && bare.inclusions.is_none());
+        let kept = bare.with_physics_of(&opal);
+        assert_eq!(kept.structure, opal.structure);
+        assert_eq!(kept.inclusions, opal.inclusions);
     }
 }

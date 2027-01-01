@@ -3,17 +3,37 @@
 //! The verdict and its fixes are tested in `pleochroma_editor::verdict`.
 
 use super::{
-    FIX_RUNNING, HiddenBanner, NoticeChange, OUT_OF_DATE, SLOT, Slot, advance_baseline,
-    failure_text, first_problem, hidden_after, notice_change, pending_fix,
+    DEBOUNCE, FIX_RUNNING, HiddenBanner, NoticeChange, OUT_OF_DATE, REQUEST_DEBOUNCE, SLOT, Slot,
+    advance_baseline, failure_text, first_problem, hidden_after, key_of, mark_stale,
+    notice_change, open_design_key, pending_fix,
     present::{ReasonRow, rows_of},
-    work::{compute, current_inputs, remember_inputs},
+    solve_is_landing,
+    work::{current_inputs, forget_inputs, remember_inputs},
 };
-use pleochroma::optics::LightingPreset;
+use crate::SolverState;
+use pleochroma::cast::f64_to_f32;
+use slint::TimerMode;
+
+mod questions;
 use pleochroma_cut_core::{ConstraintTier, Design, Edit, PreformSpec, ScheduleMeta, TierFrosting};
-use pleochroma_editor::verdict::{
-    FixAction, Level, Reason, ReasonKind, SolveFacts, VanishEntry, VanishSnapshot, Verdict,
-    VerdictInputs, WINDOWING_CHECK_READS_TILT, evaluate,
+use pleochroma_editor::{
+    ri_range::SMALL_TILT_DEG,
+    verdict::{
+        FixAction, Level, Reason, ReasonKind, SolveFacts, TiltWindowing, VanishEntry,
+        VanishSnapshot, Verdict, VerdictInputs, WINDOWING_CHECK_READS_TILT, evaluate,
+    },
 };
+
+/// The worker's `compute` for one verdict, with a color-preset memo of its own.
+fn compute(
+    design: &Design,
+    solved: Option<&[pleochroma::geometry::meet_solver::SolvedTier]>,
+    n_d: f64,
+    custom: Option<&[pleochroma::optics::materials::GemMaterial]>,
+) -> VerdictInputs {
+    let presets = pleochroma_cut_core::crystal_axis::ColorPresetMemo::default();
+    super::work::compute(design, solved, n_d, custom, &presets)
+}
 
 fn brilliant() -> Design {
     Design::new(
@@ -49,8 +69,8 @@ fn verdict_of(reasons: Vec<Reason>) -> Verdict {
 
 /// Puts `verdict` into the slot as the one on screen for `design`.
 fn show(verdict: Verdict, design: &Design, current: bool) {
-    SLOT.with(|cell| {
-        *cell.borrow_mut() = Slot {
+    SLOT.with_mut(|slot| {
+        *slot = Slot {
             serial: 1,
             verdict: Some(verdict),
             tiers: design.tiers.clone(),
@@ -131,7 +151,7 @@ fn rows_carry_the_level_the_tier_and_the_fix_words() {
             text: "A tier has a problem.".to_string(),
             tier: 3,
             fix_label: FixAction::SnapToTeeth { tier: 3 }.label().to_string(),
-            fix_hint: FixAction::SnapToTeeth { tier: 3 }.hint().to_string(),
+            fix_hint: FixAction::SnapToTeeth { tier: 3 }.hint(),
         }
     );
     // A reason about the whole stone selects nothing and has no button.
@@ -144,13 +164,31 @@ fn rows_carry_the_level_the_tier_and_the_fix_words() {
 #[test]
 fn the_editor_status_line_explains_a_failed_solve_only() {
     assert_eq!(
-        failure_text("failed", "  P2 never meets anything.  ").as_deref(),
+        failure_text(SolverState::Failed, "  P2 never meets anything.  ").as_deref(),
         Some("P2 never meets anything.")
     );
-    assert_eq!(failure_text("failed", "   "), None);
     // The "Not solved" marker an edit leaves is not a reason.
-    assert_eq!(failure_text("stale", "Not solved -- click Solve"), None);
-    assert_eq!(failure_text("solved", "Closed solid"), None);
+    assert_eq!(
+        failure_text(SolverState::Stale, "Not solved -- click Solve"),
+        None
+    );
+}
+
+#[test]
+fn only_a_failed_solve_gives_its_sentence() {
+    assert_eq!(
+        failure_text(SolverState::Failed, " Tier P2 misses. ").as_deref(),
+        Some("Tier P2 misses.")
+    );
+    for (state, text) in [
+        (SolverState::Failed, ""),
+        (SolverState::Failed, "  "),
+        (SolverState::Solved, "Tier P2 misses."),
+        (SolverState::Solving, "Tier P2 misses."),
+        (SolverState::Stale, "Tier P2 misses."),
+    ] {
+        assert_eq!(failure_text(state, text), None, "{state:?} {text:?}");
+    }
 }
 
 #[test]
@@ -207,9 +245,20 @@ fn a_fix_waits_for_a_verdict_that_describes_the_design() {
     edited.tiers.pop();
     assert_eq!(pending_fix(0, &edited.tiers), Err(OUT_OF_DATE.to_string()));
 
+    // An angle that was applied by the press itself, ahead of looking up the fix.
+    show(verdict.clone(), &design, true);
+    let mut edited = design.clone();
+    edited.tiers[5].angle_deg = -42.0;
+    assert_eq!(
+        pending_fix(0, &edited.tiers),
+        Err("The design changed since this was checked. The verdict updates when the solve \
+             finishes."
+            .to_string())
+    );
+
     // A second fix while one is running.
     show(verdict, &design, true);
-    SLOT.with(|cell| cell.borrow_mut().busy = true);
+    SLOT.with_mut(|slot| slot.busy = true);
     assert_eq!(pending_fix(0, &design.tiers), Err(FIX_RUNNING.to_string()));
 }
 
@@ -229,20 +278,19 @@ fn a_reason_without_a_tool_or_out_of_range_has_no_fix() {
 fn the_worker_job_checks_geometry_and_measures_only_with_a_material() {
     let mut design = brilliant();
     let solved = design.solve().expect("every tier is pinned");
-    let lighting = LightingPreset::RingLights;
 
     // No custom list handed over: geometry only.
-    let inputs = compute(&design, Some(&solved), 1.76, lighting, None);
+    let inputs = compute(&design, Some(&solved), 1.76, None);
     assert_eq!(inputs.solve, SolveFacts::Closed);
     assert!(inputs.optics.is_none());
 
     // A custom list, but the design names no material: still nothing to measure.
-    let inputs = compute(&design, Some(&solved), 1.76, lighting, Some(&[]));
+    let inputs = compute(&design, Some(&solved), 1.76, Some(&[]));
     assert!(inputs.optics.is_none());
 
     // A named preset: the three figures are in range.
     design.material.name = Some("Sapphire".to_string());
-    let inputs = compute(&design, Some(&solved), 1.76, lighting, Some(&[]));
+    let inputs = compute(&design, Some(&solved), 1.76, Some(&[]));
     let column = inputs.optics.expect("a named material is measured");
     for value in [
         column.windowing_pct,
@@ -258,22 +306,29 @@ fn the_verdict_measures_the_frosted_stone_and_a_polished_one_as_before() {
     let mut design = brilliant();
     design.material.name = Some("Sapphire".to_string());
     let solved = design.solve().expect("every tier is pinned");
-    let lighting = LightingPreset::RingLights;
-    let polished = compute(&design, Some(&solved), 1.76, lighting, Some(&[]))
+    let polished = compute(&design, Some(&solved), 1.76, Some(&[]))
         .optics
         .expect("a named material is measured");
 
     // The figures are those of the flat polished stone, as `measure_column` gives them.
+    // The material is the design's own, rated on the stone's planes (`StoneMaterial::rated`).
+    let planes = design.planes_from_solved(&solved);
     let direct = pleochroma_editor::retarget::metrics::measure_column(
-        &design.planes_from_solved(&solved),
-        &pleochroma_editor::material_lookup::resolved_gem_material_for_design(
-            &design.material,
-            &pleochroma_editor::material_lookup::EditorMaterialLookup::new(&[]),
-            &design.render_effects,
-        ),
-        lighting,
+        &planes,
+        &pleochroma_editor::material_lookup::design_stone_material(&design, &[])
+            .expect("Sapphire is a built-in")
+            .rated(
+                &design,
+                &pleochroma_editor::solve_policy::design_to_gpu_planes_from_solved(
+                    &design, &solved,
+                ),
+            ),
     );
-    assert_eq!(polished, direct, "a polished design reads as it always did");
+    assert_eq!(
+        Some(polished),
+        direct,
+        "a polished design reads as it always did"
+    );
 
     for index in 0..design.tiers.len() {
         design
@@ -283,22 +338,87 @@ fn the_verdict_measures_the_frosted_stone_and_a_polished_one_as_before() {
             })
             .expect("the tier exists");
     }
-    let frosted = compute(&design, Some(&solved), 1.76, lighting, Some(&[]))
+    let frosted = compute(&design, Some(&solved), 1.76, Some(&[]))
         .optics
         .expect("a named material is measured");
     assert_ne!(frosted, polished, "frosted facets scatter the light");
-    let again = compute(&design, Some(&solved), 1.76, lighting, Some(&[]))
+    let again = compute(&design, Some(&solved), 1.76, Some(&[]))
         .optics
         .expect("a named material is measured");
     assert_eq!(frosted, again, "the frosted figures repeat exactly");
+}
+
+/// The verdict measures the finished stone, concave tools included. The
+/// concave fixture and the same design with its concave tiers cleared have the same planes, so a
+/// measurement that leaves the tools out reads the same figures for both.
+///
+/// The difference is non-zero by construction: the fixture's planes resolve to concave tools
+/// and the cleared design's do not, and the cleared design's column is exactly the planes-only
+/// column of the editor, so only the tools can separate the two.
+#[test]
+fn the_verdict_measures_a_concave_stone_with_its_tools() {
+    let mut concave = Design::concave_fixture();
+    concave.material.name = Some("Sapphire".to_string());
+    let mut flat = concave.clone();
+    flat.concave_tiers.clear();
+    let optics_of = |design: &Design| {
+        let solved = design.solve().expect("the fixture solves");
+        compute(design, Some(&solved), 1.76, Some(&[])).optics
+    };
+    let with_tools = optics_of(&concave).expect("the concave stone is measured");
+    let without = optics_of(&flat).expect("the flat stone is measured");
+
+    let planes_of =
+        |design: &Design| design.planes_from_solved(&design.solve().expect("the fixture solves"));
+    assert_ne!(concave.tools_for_scoring(&planes_of(&concave)).len(), 0);
+    assert_eq!(flat.tools_for_scoring(&planes_of(&flat)).len(), 0);
+    let flat_planes = planes_of(&flat);
+    let flat_solved = flat.solve().expect("the fixture solves");
+    let gem = pleochroma_editor::material_lookup::design_stone_material(&flat, &[])
+        .expect("Sapphire is a built-in")
+        .rated(
+            &flat,
+            &pleochroma_editor::solve_policy::design_to_gpu_planes_from_solved(&flat, &flat_solved),
+        );
+    assert_eq!(
+        Some(without),
+        pleochroma_editor::retarget::metrics::measure_column(&flat_planes, &gem),
+        "the flat stone reads as its planes alone"
+    );
+    assert_ne!(
+        with_tools, without,
+        "the groove and the dimple change the light"
+    );
+}
+
+/// A named material the catalog does not hold gets no figures, and no other material is
+/// measured in its place.
+#[test]
+fn a_material_the_catalog_refuses_gets_a_verdict_input_without_optics() {
+    let mut design = brilliant();
+    design.material.name = Some("No Such Gem".to_string());
+    let solved = design.solve().expect("every tier is pinned");
+    let inputs = compute(&design, Some(&solved), 1.76, Some(&[]));
+    assert_eq!(inputs.solve, SolveFacts::Closed);
+    assert!(inputs.optics.is_none());
 }
 
 #[test]
 fn a_design_that_did_not_solve_gets_a_verdict_input_without_optics() {
     let mut design = brilliant();
     design.material.name = Some("Sapphire".to_string());
-    let inputs = compute(&design, None, 1.76, LightingPreset::RingLights, Some(&[]));
+    let inputs = compute(&design, None, 1.76, Some(&[]));
     assert!(matches!(inputs.solve, SolveFacts::DoesNotSolve(_)));
+    assert!(inputs.optics.is_none());
+}
+
+#[test]
+fn a_short_mast_list_gets_a_verdict_input_without_optics() {
+    let mut design = brilliant();
+    design.material.name = Some("Sapphire".to_string());
+    let solved = design.solve().expect("every tier is pinned");
+    let short = &solved[..solved.len() - 1];
+    let inputs = compute(&design, Some(short), 1.76, Some(&[]));
     assert!(inputs.optics.is_none());
 }
 
@@ -311,6 +431,7 @@ fn vanished_snapshot(vanished: usize) -> VanishSnapshot {
             vanished,
             total: 4,
         }],
+        present: std::collections::BTreeSet::from([pleochroma_cut_core::TierId(7)]),
     }
 }
 
@@ -434,7 +555,7 @@ fn a_verdict_during_a_drag_hides_the_notice_and_moves_nothing() {
         true,
     );
     assert_eq!(during, NoticeChange::Hide);
-    // A verdict that repeats the baseline hides it too while the drag runs, as it always did.
+    // A verdict that repeats the baseline hides it too while the drag runs.
     let repeated = notice_change(
         &mut baseline,
         &mut counted_at,
@@ -456,23 +577,30 @@ fn measured_inputs() -> VerdictInputs {
     let mut design = brilliant();
     design.material.name = Some("Sapphire".to_string());
     let solved = design.solve().expect("every tier is pinned");
-    compute(
-        &design,
-        Some(&solved),
-        1.76,
-        LightingPreset::RingLights,
-        Some(&[]),
-    )
+    compute(&design, Some(&solved), 1.76, Some(&[]))
 }
 
 #[test]
-fn the_tilt_reading_changes_nothing_while_the_check_ignores_the_tilt() {
+fn the_tilt_reading_moves_the_check_only_when_it_is_read() {
     let inputs = measured_inputs();
     assert!(inputs.optics.is_some(), "a named material is measured");
     let plain = evaluate(&inputs);
-    if !WINDOWING_CHECK_READS_TILT {
+    if WINDOWING_CHECK_READS_TILT {
+        let steep = inputs
+            
+            .with_small_tilt_windowing(Some(TiltWindowing {
+                tilt_deg: SMALL_TILT_DEG,
+                pct: 45.0,
+            }));
+        assert_ne!(evaluate(&steep), plain);
+    } else {
         for tilt in [0.0, 14.0, 45.0] {
-            let with_tilt = inputs.clone().with_small_tilt_windowing(Some(tilt));
+            let with_tilt = inputs
+                .clone()
+                .with_small_tilt_windowing(Some(TiltWindowing {
+                    tilt_deg: SMALL_TILT_DEG,
+                    pct: f64_to_f32(tilt),
+                }));
             assert_eq!(
                 evaluate(&with_tilt),
                 plain,
@@ -485,6 +613,7 @@ fn the_tilt_reading_changes_nothing_while_the_check_ignores_the_tilt() {
 #[test]
 fn the_range_lands_on_the_verdict_it_belongs_to_and_on_no_other() {
     let inputs = measured_inputs();
+    forget_inputs();
     let design = brilliant();
     show(verdict_of(Vec::new()), &design, true);
     // Request 1 is the verdict on screen (`show` set the slot's serial to 1).
@@ -497,4 +626,24 @@ fn the_range_lands_on_the_verdict_it_belongs_to_and_on_no_other() {
     remember_inputs(1, &inputs);
     show(verdict_of(Vec::new()), &design, false);
     assert!(current_inputs().is_none(), "an out-of-date verdict");
+}
+
+/// A worker that finishes after a newer request's inputs were remembered
+/// does not replace them, so the newer sensing and tilt stay available.
+#[test]
+fn an_obsolete_worker_does_not_replace_the_remembered_inputs() {
+    let newer = measured_inputs().with_small_tilt_windowing(Some(TiltWindowing {
+        tilt_deg: SMALL_TILT_DEG,
+        pct: 33.0,
+    }));
+    let older = measured_inputs();
+    assert_ne!(newer, older);
+    forget_inputs();
+    let design = brilliant();
+    show(verdict_of(Vec::new()), &design, true);
+    SLOT.with_mut(|slot| slot.serial = 9);
+    remember_inputs(9, &newer);
+    // The worker of request 8 reports late.
+    remember_inputs(8, &older);
+    assert_eq!(current_inputs(), Some(newer), "the newer inputs survive");
 }

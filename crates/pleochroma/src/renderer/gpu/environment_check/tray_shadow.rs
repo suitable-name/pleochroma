@@ -3,7 +3,10 @@
 use super::UlpAccumulator;
 use crate::{
     optics::raytracer::environment::tray_shadow::{TrayShadowMap, pack_gpu_words},
-    renderer::gpu::{GpuContext, compute},
+    renderer::gpu::{
+        GpuContext, compute,
+        self_check_error::{InCheck, SelfCheck},
+    },
 };
 use glam::Vec3;
 
@@ -60,22 +63,18 @@ pub fn build_tray_shadow_check_map() -> TrayShadowMap {
 /// near the size of a wrong texel or band.
 const TRAY_SHADOW_ABS_FLOOR: f32 = 1e-5;
 
-/// Compares 4096 deterministic rays using a 64 ULP or [`TRAY_SHADOW_ABS_FLOOR`] budget; a
-/// CPU/GPU disagreement about a plane hit counts as one over-budget comparison.
-///
-/// # Panics
-/// Panics on GPU API misuse.
+/// The rays of the lookup comparison: 4096 deterministic random rays, then hostile ones whose
+/// outcome both twins decide by the same comparisons: a ray parallel to the plane, pointing up,
+/// starting on or below the plane, with a zero direction, with NaN and infinite components,
+/// hitting the map exactly at its edge or just outside it, and wavelengths outside the bands.
 #[must_use]
-pub fn run_tray_shadow_lookup(
-    ctx: &GpuContext,
-    map: &TrayShadowMap,
-) -> super::UlpCheckResult<TrayShadowCase> {
+pub fn tray_shadow_cases(map: &TrayShadowMap) -> Vec<TrayShadowCase> {
     let mut state = 0x59af_1287_u32;
     let mut random = || {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (state >> 8) as f32 / 16_777_216.0
     };
-    let cases: Vec<TrayShadowCase> = (0..4096)
+    let mut cases: Vec<TrayShadowCase> = (0..4096)
         .map(|_| TrayShadowCase {
             origin: [
                 8.0f32.mul_add(random(), -4.0),
@@ -91,6 +90,68 @@ pub fn run_tray_shadow_lookup(
             ],
         })
         .collect();
+    let plane = map.plane_y();
+    let [cx, cz] = map.center();
+    let edge = map.half_extent();
+    let (above, below) = (plane + 2.0, plane - 1.0);
+    let down = [0.0, -1.0, 0.0];
+    let hostile = [
+        // Parallel to the plane, pointing up, starting on or below it.
+        ([cx, above, cz], [1.0, 0.0, 0.0], 550.0),
+        ([cx, above, cz], [0.0, 1.0, 0.0], 550.0),
+        ([cx, plane, cz], down, 550.0),
+        ([cx, below, cz], down, 550.0),
+        ([cx, above, cz], [0.0, 0.0, 0.0], 550.0),
+        // NaN and infinite components.
+        ([cx, above, cz], [0.0, f32::NAN, 0.0], 550.0),
+        ([f32::NAN, above, cz], down, 550.0),
+        ([cx, above, cz], [f32::INFINITY, -1.0, 0.0], 550.0),
+        ([cx, above, cz], [0.0, f32::NEG_INFINITY, 0.0], 550.0),
+        // The map edge, and just outside it.
+        ([cx + edge, above, cz], down, 550.0),
+        ([cx, above, cz - edge], down, 550.0),
+        ([edge.mul_add(1.000_1, cx), above, cz], down, 550.0),
+        // Wavelengths outside the bands the map holds.
+        ([cx, above, cz], down, 300.0),
+        ([cx, above, cz], down, 900.0),
+    ];
+    cases.extend(
+        hostile
+            .into_iter()
+            .map(|(origin, direction, lambda_nm)| TrayShadowCase {
+                origin: [origin[0], origin[1], origin[2], 0.0],
+                direction_lambda: [direction[0], direction[1], direction[2], lambda_nm],
+            }),
+    );
+    cases
+}
+
+/// Compares the rays of [`tray_shadow_cases`] using a 64 ULP or [`TRAY_SHADOW_ABS_FLOOR`] budget; a
+/// CPU/GPU disagreement about a plane hit counts as one over-budget comparison.
+///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
+/// # Panics
+///
+/// On GPU API misuse.
+pub fn run_tray_shadow_lookup(
+    ctx: &GpuContext,
+    map: &TrayShadowMap,
+) -> SelfCheck<super::UlpCheckResult<TrayShadowCase>> {
+    lookup_with_words(ctx, map, &pack_gpu_words(map))
+}
+
+/// The lookup comparison with the GPU buffer given as `words`, so a test can alter a header word
+/// of the packed `map` while the CPU twin reads `map` itself.
+fn lookup_with_words(
+    ctx: &GpuContext,
+    map: &TrayShadowMap,
+    words: &[f32],
+) -> SelfCheck<super::UlpCheckResult<TrayShadowCase>> {
+    let cases = tray_shadow_cases(map);
     // The lookup unit's environment wrapper requires the production parameters. Only the
     // independent lookup functions are reached by this test kernel, so omit that wrapper.
     let lookup = super::tray_lookup_prefix();
@@ -107,7 +168,7 @@ pub fn run_tray_shadow_lookup(
     let data = compute::upload(
         &ctx.device,
         "tray shadow twin map",
-        &pack_gpu_words(map),
+        words,
         wgpu::BufferUsages::STORAGE,
     );
     let input = compute::upload(
@@ -125,7 +186,12 @@ pub fn run_tray_shadow_lookup(
     let count = compute::upload(
         &ctx.device,
         "tray shadow twin count",
-        &[4096_u32, 0, 0, 0],
+        &[
+            u32::try_from(cases.len()).expect("a check case count fits u32"),
+            0,
+            0,
+            0,
+        ],
         wgpu::BufferUsages::UNIFORM,
     );
     let bindings = compute::bind_buffers(
@@ -134,8 +200,19 @@ pub fn run_tray_shadow_lookup(
         &pipeline,
         &[(190, &data), (191, &input), (192, &output), (193, &count)],
     );
-    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bindings, (64, 1, 1));
-    let results: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &output, cases.len() * 4);
+    let workgroups = u32::try_from(cases.len())
+        .expect("a check case count fits u32")
+        .div_ceil(64);
+    compute::dispatch_and_wait(
+        &ctx.device,
+        &ctx.queue,
+        &pipeline,
+        &bindings,
+        (workgroups, 1, 1),
+    )
+    .in_check("environment_check::tray_shadow")?;
+    let results: Vec<f32> =
+        ctx.checked_readback(&output, cases.len() * 4, "environment_check::tray_shadow")?;
     let mut comparison = UlpAccumulator::new("tray shadow lookup", 64, TRAY_SHADOW_ABS_FLOOR);
     for (case, result) in cases.iter().zip(results.as_chunks::<4>().0) {
         let origin = Vec3::new(case.origin[0], case.origin[1], case.origin[2]);
@@ -159,7 +236,55 @@ pub fn run_tray_shadow_lookup(
         let factor = hit.map_or(1.0, |uv| map.factor_at(uv, case.direction_lambda[3]));
         comparison.record(case, "factor", factor, result[3]);
     }
-    comparison.finish()
+    Ok(comparison.finish())
+}
+
+/// The hostile rays of [`tray_shadow_cases`] reach the dispatch (the count uniform and
+/// the workgroup count follow the case list) and the two twins agree on every one of them.
+#[test]
+fn the_tray_lookup_matches_the_cpu_on_hostile_rays() {
+    let name = "the_tray_lookup_matches_the_cpu_on_hostile_rays";
+    let Some(ctx) = crate::renderer::gpu::test_support::context_or_skip(name) else {
+        return;
+    };
+    let map = build_tray_shadow_check_map();
+    let cases = tray_shadow_cases(&map);
+    assert!(
+        cases.len() > 4096,
+        "the hostile rays follow the random ones"
+    );
+    let result = run_tray_shadow_lookup(&ctx, &map).expect("the tray shadow lookup check runs");
+    assert!(result.passed(), "{result:?}");
+}
+
+/// A shadow map whose header word 2 (the cell count per side) is 0 reads as a one-cell map: the
+/// shader floors the count with `max(u32(tray_shadow[2]), 1u)` so `n - 1u` never wraps. The CPU
+/// twin is the one-cell map (`resolution` 1 holds the same data block); a map with 0 cells cannot
+/// be built on the CPU. Without the floor the GPU indexes with a wrapped 4-billion cell and the
+/// factors differ from the one-cell twin.
+#[test]
+fn a_tray_shadow_map_with_a_zero_cell_count_reads_as_one_cell_like_the_cpu() {
+    let name = "a_tray_shadow_map_with_a_zero_cell_count_reads_as_one_cell_like_the_cpu";
+    let Some(ctx) = crate::renderer::gpu::test_support::context_or_skip(name) else {
+        return;
+    };
+    let one_cell = TrayShadowMap::from_parts(
+        -1.0,
+        [0.1, -0.2],
+        2.5,
+        1,
+        (0..20_u8)
+            .map(|band| 0.1_f32.mul_add(f32::from(band), 0.25))
+            .collect(),
+        vec![[1.0; 3]; 1],
+        crate::optics::raytracer::environment::TrayShadowKey(92),
+    );
+    let mut words = pack_gpu_words(&one_cell);
+    assert_eq!(words[2], 1.0, "header word 2 holds the cell count");
+    words[2] = 0.0;
+    let result = lookup_with_words(&ctx, &one_cell, &words)
+        .expect("the tray shadow lookup with an altered header runs");
+    assert!(result.passed(), "{result:?}");
 }
 
 #[test]
@@ -169,6 +294,7 @@ fn the_tray_shadow_lookup_matches_the_cpu() {
     ) else {
         return;
     };
-    let result = run_tray_shadow_lookup(&ctx, &build_tray_shadow_check_map());
+    let result = run_tray_shadow_lookup(&ctx, &build_tray_shadow_check_map())
+        .expect("the tray shadow lookup check runs");
     assert!(result.passed(), "{result:?}");
 }

@@ -20,18 +20,21 @@
 //! Each setting carries an optional Reason, saved with the plan and printed on the cutting
 //! sheet.
 
-use std::collections::BTreeMap;
+use std::{cell::LazyCell, collections::BTreeMap};
 
 use pleochroma::optics::materials::GemMaterial;
 
 use super::{ResolvedRule, StoneChoice};
 use crate::{
-    crystal_axis::{CrystalOrientation, OrientationRule, OrientationRuleKind, default_rule},
+    crystal_axis::{
+        ColorPreset, CrystalOrientation, OrientationRule, OrientationRuleKind, color_presets,
+        default_rule,
+    },
     rough_plan::{CandidateDesign, placement::DesignPlacement},
 };
 
 /// What a setting says about the rule.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub enum RuleChoice {
     /// The level above: the material's default rule for the plan, the plan's rule for a design.
     #[default]
@@ -43,12 +46,16 @@ pub enum RuleChoice {
 }
 
 /// A rule setting with its optional Reason (empty when none was given).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct RuleSetting {
     /// What the setting says.
     pub choice: RuleChoice,
     /// Why the cutter changed it; empty when no reason was given.
     pub reason: String,
+    /// The weight (percent per degree) of the Preferred rule this setting held before it was
+    /// made Required, so that Preferred, Required and Preferred again gives the cutter's own
+    /// weight back and not the default. `None` when there is none to give back.
+    pub remembered_weight: Option<f64>,
 }
 
 impl RuleSetting {
@@ -93,7 +100,7 @@ pub struct ResolveContext<'a> {
 }
 
 /// The orientation settings and overrides of a plan, undone and redone as one.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct PlanSettingsOverrides {
     /// The plan's rule setting.
     pub plan: RuleSetting,
@@ -189,10 +196,16 @@ impl PlanSettingsOverrides {
     /// `None` and the plan is the plan it always was.
     pub fn resolve_designs(&self, designs: &mut [CandidateDesign], ctx: &ResolveContext<'_>) {
         let plan_rule = self.plan_rule(ctx.rough.as_ref(), ctx.material);
+        // One calculation for all the designs, and none without a color-named rule.
+        let presets = LazyCell::new(|| color_presets(ctx.material));
         for design in designs {
             design.orientation = ctx.rough.and_then(|orientation| {
                 let rule = self.design_rule(design.entry_id, plan_rule)?;
-                let resolved = ResolvedRule::from_rule(&rule, orientation, ctx.material)?;
+                let listed: &[ColorPreset] = match rule.kind {
+                    OrientationRuleKind::FaceUp(_) => &presets,
+                    _ => &[],
+                };
+                let resolved = ResolvedRule::from_rule_with_presets(&rule, orientation, listed)?;
                 let placement = ctx
                     .placements
                     .get(&design.entry_id)

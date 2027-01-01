@@ -1,4 +1,4 @@
-import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { EditorModel } from "../../models/editor.slint";
 import { GuideModel } from "../../models/guide.slint";
@@ -6,9 +6,10 @@ import { TrialsModel, TrialRow, TrialCellItem } from "../../models/trials.slint"
 import { CompactButton } from "../compact_controls.slint";
 import { FormRowMetrics } from "form_row.slint";
 import { WrapNote } from "wrap_note.slint";
-import { ScrollFade } from "scroll_fade.slint";
-import { KitSection, KitSegmentBar, KitSegment, KitButton, KitCard, KitSwitchRow, KitIcons } from "../kit/kit.slint";
+import { KitSegmentBar, KitSegment, KitButton, KitCard, KitSwitchRow, KitIcons, ScrollFade } from "../kit/kit.slint";
+import { TypedField } from "../typed_field.slint";
 import { R3Delta, R3Link } from "../kit/r3c.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One figure of a trial as a chip: its column name and the signed change since the Baseline (or
 // the value itself on the Baseline's own line). Green is better than the figure's noise
@@ -20,12 +21,19 @@ component TrialFigure inherits Rectangle {
     in property <TrialCellItem> cell;
     // The Baseline's own line shows values, not changes.
     in property <bool> baseline: false;
+    // A click on a chip that has a tooltip: the row's own.
+    callback clicked();
 
     // The change is written with its sign ("+1.8", "-0.4").
     property <bool> negative: root.cell.change_text.to-float() < 0;
     height: 18px;
     width: chip.width;
 
+    // Behind the chip: keeps the pointer from the row, whose tooltip would open over the chip's.
+    TouchArea {
+        enabled: root.cell.tooltip != "";
+        clicked => { root.clicked(); }
+    }
     chip := R3Delta {
         text: root.heading + " " + ((root.baseline || root.cell.change_text == "") ? root.cell.text : root.cell.change_text);
         trend: root.cell.tone == 1 ? 1 : (root.cell.tone == 2 ? -1 : 0);
@@ -63,10 +71,10 @@ component StarToggle inherits Rectangle {
         }
     }
 
-    Tooltip { text: @markdown("\{root.hint}"); }
     star_focus := FocusScope {
         enabled: root.enabled && root.reachable;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.toggled();
                 return accept;
@@ -92,12 +100,19 @@ component StarToggle inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.toggled(); }
     }
+    // A disabled star keeps the pointer too: the row behind it would open a second tooltip.
+    if !root.enabled: TouchArea { }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // One line of the table, as a card: the number, the label and where the trial came from, the
 // star, and the five figures as chips under them. The Baseline row (`baseline`) is the same line
 // without a star and without a click.
 component TrialLine inherits Rectangle {
+    // The way to give the row the keyboard.
+    public function take_focus() {
+        row_focus.focus();
+    }
     in property <TrialRow> entry;
     in property <bool> selected;
     in property <bool> baseline: false;
@@ -114,7 +129,7 @@ component TrialLine inherits Rectangle {
     property <string> line_hint: root.baseline
         ? "The Baseline: the figures every trial is read against."
         : (root.selected
-            ? "Selected. The stone shows this trial. Click it again to put the design back."
+            ? TrialsModel.selected_hint
             : "Click to preview this trial on the stone.");
 
     card := Rectangle {
@@ -124,8 +139,8 @@ component TrialLine inherits Rectangle {
         height: 58px;
         background: root.selected ? Theme.surface-selected : ((touch.has-hover && !root.baseline) ? Theme.bg-card-hover : Theme.surface-raised);
         border-radius: 10px;
-        border-width: 1px;
-        border-color: root.selected ? Theme.accent-cyan : (root.baseline ? Theme.border-medium : Theme.border-subtle);
+        border-width: row_focus.has-focus ? 2px : 1px;
+        border-color: row_focus.has-focus ? Theme.accent-cyan-hover : root.selected ? Theme.accent-cyan : (root.baseline ? Theme.border-medium : Theme.border-subtle);
         clip: true;
         accessible-role: AccessibleRole.list-item;
         accessible-label: root.baseline
@@ -143,13 +158,25 @@ component TrialLine inherits Rectangle {
             }
         }
 
-        Tooltip { text: @markdown("\{root.line_hint}"); }
+        // Keyboard: Tab reaches the row, Space or Enter picks it.
+        row_focus := FocusScope {
+            enabled: root.usable && !root.baseline;
+            key-pressed(event) => {
+                if !self.enabled { return reject; }
+                if event.text == Key.Space || event.text == Key.Return {
+                    root.chosen();
+                    return accept;
+                }
+                return reject;
+            }
+        }
 
         // Declared before the layout, so the star above it takes its own clicks.
         touch := TouchArea {
             enabled: root.usable && !root.baseline;
             clicked => { root.chosen(); }
         }
+        Tooltip { TooltipText { text: @markdown("\{root.line_hint}"); } }
 
         VerticalLayout {
             padding-left: 12px;
@@ -187,7 +214,8 @@ component TrialLine inherits Rectangle {
                 }
                 if !root.baseline: StarToggle {
                     starred: root.entry.starred;
-                    reachable: root.selected;
+                    // Every row's star can be reached with Tab, not only the picked one.
+                    reachable: true;
                     hint: root.entry.starred
                         ? "Starred: this trial stays when the list is full. Click to clear the star."
                         : "Star this trial so it stays when the list is full.";
@@ -203,6 +231,11 @@ component TrialLine inherits Rectangle {
                     heading: TrialsModel.columns[i];
                     cell: figure;
                     baseline: root.baseline;
+                    clicked => {
+                        if root.usable && !root.baseline {
+                            root.chosen();
+                        }
+                    }
                 }
             }
         }
@@ -218,9 +251,37 @@ export component TrialsView inherits Rectangle {
     // The same condition as the History tab's other buttons.
     property <bool> usable: EditorModel.enabled && GuideModel.allows_history();
     property <bool> has_selection: TrialsModel.selected >= 0;
+    // A control of the picked trial's card holds the keyboard. It stays set when the card goes
+    // with it: a removed control reports nothing.
+    property <bool> card_held;
+    // The same for "Measure the Pattern", which stands under an `if` of its own.
+    property <bool> link_held;
+    // The card goes when its trial is no longer picked. When it takes the keyboard with it, the
+    // row of that trial takes it; after Delete the row that moved into its place.
+    property <int> card_number: -1;
+    property <int> focus_number: -1;
+    property <int> picked_now: TrialsModel.selected;
+    changed picked_now => {
+        if self.picked_now >= 0 {
+            root.card_number = self.picked_now;
+            return;
+        }
+        if root.card_held && root.usable { root.focus_number = root.card_number; }
+        root.card_held = false;
+        root.card_number = -1;
+    }
+    // A row that is not on screen must not take the keyboard when it is scrolled into view later.
+    Timer {
+        interval: 100ms;
+        running: root.focus_number >= 0;
+        triggered => { root.focus_number = -1; }
+    }
 
     // The guide's Keep Trials lesson waits for the view to open.
-    init => { GuideModel.event("trials_view_opened"); }
+    init => {
+        root.card_number = TrialsModel.selected;
+        GuideModel.event("trials_view_opened");
+    }
 
     // The view scrolls as a whole when the Inspector is too short for its minimum (the list
     // keeps two rows and the detail of a chosen trial stays reachable); with room to spare the
@@ -261,7 +322,7 @@ export component TrialsView inherits Rectangle {
             if TrialsModel.rescore_needed || TrialsModel.rescoring: KitButton {
                 text: TrialsModel.rescoring ? "Scoring..." : "Re-score Trials";
                 h: 32px;
-                hint: "Score the trials that were scored in another material,\nor not at all, under the design's material.";
+                hint: "Score the trials again under the design's material, optics\nand crystal axis, when they were scored under others or not at all.";
                 enabled: root.usable && TrialsModel.rescore_needed && !TrialsModel.rescoring;
                 clicked => { TrialsModel.rescore(); }
             }
@@ -286,6 +347,7 @@ export component TrialsView inherits Rectangle {
                     spacing: 2px;
                     for option[i] in TrialsModel.sort_options: KitSegment {
                         text: option;
+                        hint: i == 0 ? "List the trials in the order they were kept." : "Sort the trials by \{option}.";
                         on: TrialsModel.sort_index == i;
                         picked => {
                             TrialsModel.sort_index = i;
@@ -315,6 +377,19 @@ export component TrialsView inherits Rectangle {
             // Two rows at least, so the detail below never squeezes the list away.
             min-height: TrialsModel.rows.length == 0 ? 0px : 132px;
             for trial in TrialsModel.rows: TrialLine {
+                property <bool> wanted: root.focus_number == trial.number;
+                init => {
+                    if self.wanted {
+                        self.take_focus();
+                        root.focus_number = -1;
+                    }
+                }
+                changed wanted => {
+                    if self.wanted {
+                        self.take_focus();
+                        root.focus_number = -1;
+                    }
+                }
                 entry: trial;
                 usable: root.usable;
                 gutter: 14px;
@@ -327,6 +402,16 @@ export component TrialsView inherits Rectangle {
         // The picked trial: its note and what can be done with it.
         if root.has_selection: KitCard {
             height: actions_column.preferred-height;
+            // One expression over every control: a flag written by each of them would be set and
+            // cleared in an order that is not fixed when Tab moves from one to the next.
+            property <bool> holds: note_field.has_focus || (TrialsModel.pattern_missing && root.link_held)
+                || restore_button.held || compare_button.held || baseline_button.held || variant_button.held
+                || delete_button.held;
+            init => {
+                root.link_held = false;
+                root.card_held = false;
+            }
+            changed holds => { root.card_held = self.holds; }
             actions_column := VerticalLayout {
                 padding: 12px;
                 spacing: 8px;
@@ -341,19 +426,29 @@ export component TrialsView inherits Rectangle {
                         overflow: elide;
                         vertical-alignment: center;
                     }
-                    Text { text: "shown on the stone"; font-size: 11px; color: Theme.accent-cyan; vertical-alignment: center; }
+                    if TrialsModel.selected_preview != "": Text { text: TrialsModel.selected_preview; font-size: 11px; color: Theme.accent-cyan; vertical-alignment: center; }
                 }
-                LineEdit {
-                    text: TrialsModel.selected_note;
-                    placeholder-text: "Note (optional), for example: steeper crown";
-                    enabled: root.usable;
-                    accessible-label: "Trial Note";
-                    accepted(value) => { TrialsModel.set_note(TrialsModel.selected, value); }
-                    changed has-focus => {
-                        EditorModel.text_focus = self.has-focus;
-                        if !self.has-focus {
-                            TrialsModel.set_note(TrialsModel.selected, self.text);
-                        }
+                // The note of the picked trial: a typed draft (`trial-note:<number>`), applied on
+                // Enter, on leaving, when the card goes and before every action.
+                VerticalLayout {
+                    note_field := TypedField {
+                        draft_id: "trial-note:" + TrialsModel.selected;
+                        saved: TrialsModel.selected_note;
+                        label: "Trial Note";
+                        placeholder: "Note (optional), for example: steeper crown";
+                        hint: "A note for this trial. It is kept when you press Enter or leave the field.";
+                        enabled: root.usable;
+                    }
+                    // The refusal, else how much of the limit is used.
+                    Text {
+                        text: note_field.problem != "" ? note_field.problem
+                            : "\{note_field.text.character-count} of \{TrialsModel.note_limit} characters";
+                        font-size: 10px;
+                        color: (note_field.problem != "" || note_field.text.character-count > TrialsModel.note_limit)
+                            ? Theme.danger : Theme.text-muted;
+                        horizontal-alignment: right;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
                     }
                 }
                 // The figures of the picked trial: value and change against the Baseline (a trial of a
@@ -365,7 +460,7 @@ export component TrialsView inherits Rectangle {
                         height: 14px;
                         Rectangle { horizontal-stretch: 1; }
                         Text { width: 64px; text: "VALUE"; font-size: 9px; font-weight: 700; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 84px; text: "VS BASELINE"; font-size: 9px; font-weight: 700; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 84px; text: TrialsModel.figures_against; font-size: 9px; font-weight: 700; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
                     }
                     for group in TrialsModel.selected_figures: VerticalLayout {
                         spacing: 1px;
@@ -374,7 +469,7 @@ export component TrialsView inherits Rectangle {
                             height: 17px;
                             accessible-role: AccessibleRole.list-item;
                             accessible-label: group.title + ": " + line.label + " " + line.value + (line.change != "" ? ", change " + line.change : "");
-                            Tooltip { text: @markdown("\{line.tooltip}"); }
+                            Tooltip { TooltipText { text: @markdown("\{line.tooltip}"); } }
                             HorizontalLayout {
                                 spacing: 6px;
                                 Text { horizontal-stretch: 1; min-width: 0px; text: line.label; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
@@ -399,7 +494,9 @@ export component TrialsView inherits Rectangle {
                             height: 22px;
                             Text { text: "Pattern not measured."; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
                             R3Link {
-                                text: TrialsModel.pattern_measuring ? "Measuring…" : "Measure the Pattern";
+                                init => { root.link_held = false; }
+                                changed held => { root.link_held = self.held; }
+                                text: TrialsModel.pattern_measuring ? "Measuring..." : "Measure the Pattern";
                                 hint: "Trace this trial's design rocked by up to 6° under the grading tray, about as long as one pattern rating (a few seconds), and show its pattern figures here. It never starts by itself.";
                                 enabled: root.usable && !TrialsModel.pattern_measuring;
                                 clicked => { TrialsModel.measure_pattern(); }
@@ -411,7 +508,7 @@ export component TrialsView inherits Rectangle {
                 HorizontalLayout {
                     spacing: 6px;
                     height: 30px;
-                    KitButton {
+                    restore_button := KitButton {
                         text: "Restore";
                         kind: 1;
                         h: 30px;
@@ -419,7 +516,7 @@ export component TrialsView inherits Rectangle {
                         enabled: root.usable;
                         clicked => { TrialsModel.restore(); }
                     }
-                    KitButton {
+                    compare_button := KitButton {
                         text: "Compare to Current";
                         h: 30px;
                         hint: "Show this trial and the design now side by side in the Compare window.";
@@ -431,14 +528,14 @@ export component TrialsView inherits Rectangle {
                 HorizontalLayout {
                     spacing: 6px;
                     height: 30px;
-                    KitButton {
+                    baseline_button := KitButton {
                         text: "Set as Baseline";
                         h: 30px;
                         hint: "Use this trial as the Baseline. The figures\nabove then show every change from it.";
                         enabled: root.usable && GuideModel.allows_advanced();
                         clicked => { TrialsModel.set_as_baseline(); }
                     }
-                    KitButton {
+                    variant_button := KitButton {
                         text: "Save as Variant...";
                         h: 30px;
                         hint: "Keep this trial's design as a named variant in the library, not the design now.";
@@ -447,7 +544,7 @@ export component TrialsView inherits Rectangle {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     // A labelled button, not a bare cross: it removes the trial from the list.
-                    CompactButton {
+                    delete_button := CompactButton {
                         width: 64px;
                         height: 30px;
                         font_size: 11px;
@@ -455,7 +552,8 @@ export component TrialsView inherits Rectangle {
                         ink: Theme.danger;
                         hint: "Remove this trial from the list. The design is not changed.";
                         enabled: root.usable;
-                        clicked => { TrialsModel.delete(); }
+                        // Set before the `changed` handler of the pick runs.
+                        clicked => { root.card_number = TrialsModel.delete(); }
                     }
                 }
             }
@@ -463,7 +561,7 @@ export component TrialsView inherits Rectangle {
 
         // How to read the list, and the recording switch, sit under the list.
         if TrialsModel.rows.length > 0: WrapNote {
-            text: "Click a trial to see it on the stone. Chips show the change since the Baseline: green with an up or down arrow is better or worse than the figure's noise; the best figure of each column has an outline.";
+            text: TrialsModel.legend_text;
             font_size: 10px;
         }
         KitSwitchRow {

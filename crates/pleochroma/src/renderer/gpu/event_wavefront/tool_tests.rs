@@ -32,32 +32,19 @@ use crate::{
     },
     renderer::{
         cpu_frame::trace_pixels_interleaved_geom,
-        frame_scene::FrameScene,
+        frame_scene::{FrameScene, PixelPartition, SampleRange},
         gpu::{
-            GpuContext,
             merge_tests::renderer_or_skip,
             tool_check::{image_check_tools, scenarios},
         },
     },
 };
 
-const REQUIRE_GPU_ENV: &str = "PLEOCHROMA_REQUIRE_GPU";
-
 fn ew_or_skip(test_name: &str) -> Option<EventWavefrontRenderer> {
-    match GpuContext::acquire() {
-        Ok(ctx) => Some(EventWavefrontRenderer::new(ctx)),
-        Err(error) => {
-            assert!(
-                !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|v| v == "1"),
-                "{test_name}: {REQUIRE_GPU_ENV}=1 but no usable GPU adapter: {error}"
-            );
-            println!("skipping {test_name}: no GPU adapter ({error})");
-            None
-        }
-    }
+    crate::renderer::gpu::test_support::context_or_skip(test_name).map(EventWavefrontRenderer::new)
 }
 
-fn ball() -> ToolPrimitive {
+const fn ball() -> ToolPrimitive {
     ToolPrimitive::ball(Vec3::new(0.2, 0.32, 0.1), 0.25)
 }
 
@@ -92,20 +79,30 @@ fn the_tool_limit_is_the_megakernels_and_names_both_counts() {
 
 /// The two unsized scene arrays are bound at the packed length (planes, then five entries per
 /// tool): a stale or capacity-sized binding would make `arrayLength(&planes)` -- and so
-/// `scene_plane_count()` -- wrong. A planar stone is bound exactly as before.
+/// `scene_plane_count()` -- wrong. A planar stone is bound at the packed plane length with no tool records.
 #[test]
 fn the_planes_binding_is_sized_to_the_planes_and_the_tool_records() {
     let as_address =
         |bytes: usize| u64::try_from(bytes).expect("a buffer size fits a buffer address");
     let planes = StandardGemCuts::standard_round_brilliant();
-    let (plane_bytes, finish_bytes) = scene_binding_bytes(planes.len());
+    let (plane_bytes, finish_bytes) = scene_binding_bytes(
+        u32::try_from(planes.len())
+            .expect("a plane count fits u32")
+            .try_into()
+            .expect("nonempty fixture"),
+    );
     assert_eq!(plane_bytes, as_address(size_of_val(planes.as_slice())));
     assert_eq!(finish_bytes, as_address(planes.len() * size_of::<u32>()));
 
     for tools in [vec![], vec![ball()], vec![ball(); 7]] {
         let packed = pack_planes_and_tools(&planes, &tools);
         assert_eq!(packed.len(), packed_entry_count(planes.len(), tools.len()));
-        let (bytes, finishes) = scene_binding_bytes(packed.len());
+        let (bytes, finishes) = scene_binding_bytes(
+            u32::try_from(packed.len())
+                .expect("a packed length fits u32")
+                .try_into()
+                .expect("nonempty fixture"),
+        );
         assert_eq!(
             bytes,
             as_address(
@@ -116,9 +113,10 @@ fn the_planes_binding_is_sized_to_the_planes_and_the_tool_records() {
     }
 }
 
-/// The tools ride in the existing `planes` binding, so no kernel gained a slot: the union of
-/// the host tables is exactly the slots the kernels had before (0 to 14 and the four ray
-/// buffers), and `planes` (slot 3) is bound by every kernel that traces a ray against the stone.
+/// The tools ride in the existing `planes` binding, so no kernel needs an extra slot: the union
+/// of the host tables is exactly the slots 0 to 14, the four ray buffers and the CIE tables
+/// (`CIE_TABLES_BINDING`), and `planes` (slot 3) is bound by every kernel that traces a ray
+/// against the stone.
 #[test]
 fn no_kernel_binds_anything_for_the_tools() {
     use super::chunk::kernel_slots as slots;
@@ -129,7 +127,10 @@ fn no_kernel_binds_anything_for_the_tools() {
         .collect();
     union.sort_unstable();
     union.dedup();
-    let known: Vec<u32> = (0..=14).chain(40..=43).collect();
+    let known: Vec<u32> = (0..=14)
+        .chain(40..=43)
+        .chain([crate::renderer::gpu::cie_tables::CIE_TABLES_BINDING])
+        .collect();
     assert_eq!(union, known, "a slot was added to a kernel's bind table");
 
     for kernel in [
@@ -176,7 +177,7 @@ fn every_event_kernel_counts_planes_through_scene_plane_count() {
 
 const SIZE: u32 = 32;
 
-fn render_scene<'a>(
+const fn render_scene<'a>(
     camera: &'a Camera,
     planes: &'a [GpuFacetPlane],
     material: &'a GemMaterial,
@@ -209,7 +210,7 @@ fn ew_traces_every_tool_primitive_like_the_megakernel() {
     let Some(mut mega) = renderer_or_skip(name) else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = diamond();
     let scene = render_scene(&camera, &planes, &material);
@@ -249,6 +250,106 @@ fn ew_traces_every_tool_primitive_like_the_megakernel() {
     );
 }
 
+fn trace_reused_facets(
+    renderer: &mut EventWavefrontRenderer,
+    scene: &FrameScene<'_>,
+    tools: &[ToolPrimitive],
+    live: bool,
+) -> (Result<(), super::EwError>, Vec<Vec3>, Vec<Vec3>) {
+    let count = (scene.width * scene.height) as usize;
+    let mut sum = vec![Vec3::splat(1.0); count];
+    let mut half = vec![Vec3::splat(2.0); count];
+    let result = if live {
+        let tiles = crate::renderer::adaptive::LiveTiles::all(scene.width, scene.height, 8);
+        let request = super::LivePassRequest {
+            scene,
+            tools,
+            live: &tiles,
+            sample_offset: 1,
+            spp: 2,
+        };
+        pollster::block_on(renderer.accumulate_live_with_tools(request, &mut sum, &mut half))
+    } else {
+        pollster::block_on(renderer.accumulate_with_tools(scene, tools, 1, 2, &mut sum))
+    };
+    (result, sum, half)
+}
+
+#[test]
+fn ew_retired_facets_do_not_leak_into_smaller_or_empty_scenes() {
+    use crate::renderer::gpu_backend::GpuSceneDecline;
+
+    let name = "ew_retired_facets_do_not_leak_into_smaller_or_empty_scenes";
+    let Some(mut reused) = ew_or_skip(name) else {
+        return;
+    };
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("camera");
+    let material = diamond();
+    let small = StandardGemCuts::standard_round_brilliant();
+    let mut large = small.clone();
+    large.extend_from_slice(&small);
+    let tools = [ToolPrimitive::ball(Vec3::new(0.2, 0.32, 0.1), 0.25)];
+
+    for live in [false, true] {
+        for tools in [&[][..], &tools[..]] {
+            let full = FrameScene {
+                width: 8,
+                height: 8,
+                ..render_scene(&camera, &large, &material)
+            };
+            let (outcome, first_sum, first_half) =
+                trace_reused_facets(&mut reused, &full, tools, live);
+            outcome.expect("upload the larger frame");
+            let tool_records = tools.len() * crate::geometry::tool::TOOL_RECORD_VECS;
+            reused.poison_retired_facets(small.len() + tool_records);
+
+            let reduced = FrameScene {
+                planes: &small,
+                ..full
+            };
+            let mut fresh = ew_or_skip(name).expect("the same GPU remains available");
+            let (actual, sum, half) = trace_reused_facets(&mut reused, &reduced, tools, live);
+            let (expected, control, control_half) =
+                trace_reused_facets(&mut fresh, &reduced, tools, live);
+            actual.expect("retained buffer accepts the smaller scene");
+            expected.expect("fresh buffer accepts the smaller scene");
+            assert_eq!(sum, control);
+            assert_eq!(half, control_half);
+            assert!(sum.iter().any(|pixel| *pixel != Vec3::splat(1.0)));
+
+            let empty = FrameScene {
+                planes: &[],
+                ..full
+            };
+            let (outcome, sum, half) = trace_reused_facets(&mut reused, &empty, &[], live);
+            assert!(matches!(
+                outcome,
+                Err(super::EwError::SceneDeclined(
+                    GpuSceneDecline::EmptyGeometry
+                ))
+            ));
+            assert!(sum.iter().all(|pixel| *pixel == Vec3::splat(1.0)));
+            assert!(half.iter().all(|pixel| *pixel == Vec3::splat(2.0)));
+
+            if !tools.is_empty() {
+                let (outcome, sum, half) = trace_reused_facets(&mut reused, &empty, tools, live);
+                let (expected, control, control_half) =
+                    trace_reused_facets(&mut fresh, &empty, tools, live);
+                outcome.expect("the packed tool binding is nonempty");
+                expected.expect("fresh tool-only scene");
+                assert_eq!(sum, control);
+                assert_eq!(half, control_half);
+            }
+
+            let (outcome, last_sum, last_half) =
+                trace_reused_facets(&mut reused, &full, tools, live);
+            outcome.expect("large frame after decline");
+            assert_eq!(first_sum, last_sum);
+            assert_eq!(first_half, last_half);
+        }
+    }
+}
+
 fn mean_y(sums: &[Vec3], spp: u32) -> f64 {
     let total: f64 = sums.iter().map(|v| f64::from(v.y)).sum();
     total / (sums.len() as f64 * f64::from(spp))
@@ -268,7 +369,7 @@ fn ew_concave_image_reproduces_the_cpu_tool_effect() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let tools = image_check_tools();
     let material = diamond();
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let scene = FrameScene {
         camera: &camera,
         width: IMAGE,
@@ -286,7 +387,23 @@ fn ew_concave_image_reproduces_the_cpu_tool_effect() {
     };
     let soa = build_plane_soa(&planes);
     let cpu = |tools: &[ToolPrimitive]| {
-        trace_pixels_interleaved_geom(&scene, tools, Fluorescence::none(), &soa, 0, 1, 0, SPP)
+        let whole_frame = PixelPartition {
+            first_pixel: 0,
+            stride: 1,
+        };
+        let samples = SampleRange {
+            offset: 0,
+            count: SPP,
+        };
+        trace_pixels_interleaved_geom(
+            &scene,
+            tools,
+            Fluorescence::none(),
+            &soa,
+            whole_frame,
+            samples,
+        )
+        .expect("a valid frame")
     };
     let pixels = (IMAGE * IMAGE) as usize;
     let mut ew_flat = vec![Vec3::ZERO; pixels];
@@ -324,7 +441,7 @@ fn ew_declines_beyond_the_limit_and_empty_tools_are_the_planar_path() {
     else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = diamond();
     let scene = render_scene(&camera, &planes, &material);
@@ -358,7 +475,7 @@ fn ew_planar_after_concave_is_the_planar_picture_again() {
     let Some(mut ew) = ew_or_skip("ew_planar_after_concave_is_the_planar_picture_again") else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = diamond();
     let scene = render_scene(&camera, &planes, &material);

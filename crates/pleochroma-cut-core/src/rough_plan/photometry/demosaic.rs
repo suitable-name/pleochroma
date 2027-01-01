@@ -50,7 +50,7 @@ pub fn demosaic_bilinear(
 /// The factor by which the variance of an AREA MEAN of demosaiced pixels exceeds the independent one.
 ///
 /// The independent one is the variance that treating the pixels as independent gives, for the
-/// colour `channel` (0 red, 1 green, 2 blue) and a mean over a square of `scale` pixels per side.
+/// color `channel` (0 red, 1 green, 2 blue) and a mean over a square of `scale` pixels per side.
 ///
 /// With `s^2` the variance of one sensor sample, the demosaiced pixels of a red or blue channel
 /// have a mean per-pixel variance of `0.5625 s^2` (a quarter of the sites are native, half are

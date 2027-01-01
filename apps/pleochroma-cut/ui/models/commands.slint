@@ -1,0 +1,20 @@
+// The command table of the desktop as Slint asks it (`gui::commands::model`): whether a command
+// is available, why not, and running it. Menus, buttons and keys ask here, so every surface of a
+// command is enabled and refused by the same table row.
+//
+// `ready` exists because setting a callback handler does not make Slint evaluate a binding again:
+// a binding that called `reason` before Rust registered it would keep its empty answer for good.
+// Reading `ready` first keeps the dependency, and Rust sets it once the handlers are in place.
+export global CommandModel {
+    in property <bool> ready: false;               // Rust answers `reason`
+    pure callback reason(string) -> string;
+    // Runs the command, or says in a message why not.
+    callback run(string);
+    // "" when the command is available, else one sentence with its full stop.
+    public pure function why_not(id: string) -> string {
+        return root.ready ? root.reason(id) : "The library is not open yet.";
+    }
+    public pure function can(id: string) -> bool {
+        return root.why_not(id) == "";
+    }
+}

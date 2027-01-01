@@ -1,46 +1,60 @@
 //! The real [`PreviewSink`] that hops a finished solid-preview frame back onto the
 //! UI thread, plus the trace/solid plane-arrangement agreement check it feeds.
 
+mod landing;
 mod late_rows;
+mod publish;
+
+use crate::gui::messages::MessageKind;
+#[cfg(test)]
+use publish::{PLANE_REPUBLISH_EPSILON, frosting_survives, planes_equal_within};
+use publish::{StonePublish, sync_planes_and_check_trace_match};
+#[cfg(test)]
+pub(in crate::gui) use publish::{admit_traced_frame, record_traced_frame};
 
 use crate::{
     MainWindow, SolidPreviewModel,
     bridge::render_thread::{PlanesOwner, RenderContext},
     gui::{
-        editor,
+        editor::{self, SolvedPanel},
+        show_toast,
         solid_preview::{
             cut_slider,
-            diagram_wiring::{DiagramFacetOwners, DiagramHoverText, DiagramPick},
+            diagram_wiring::{DiagramShown, ShownDiagram},
             facet_selection,
             preview_state::{
-                FacetOwners, FrameGeometry, LateFindings, PickBuffer, PreviewFrame, PreviewSink,
-                SolidLastSolved, SolidPreviewState,
+                FacetOwners, FiledPlan, FrameGeometry, LastSolved, LateFindings, PickBuffer,
+                PictureFailure, PictureSubject, PreviewFrame, PreviewSink, SolidLastSolved,
+                SolidPreviewState, Verdict,
             },
         },
         view_modes::EditViewMode,
     },
 };
+pub(in crate::gui) use landing::frame_files_masts;
+use landing::{
+    Landing, file, file_frame_masts, findings_are_stale, frame_is_superseded, frame_landing,
+    land_failure, owners_to_keep, plan_is_filed, solved_watermark,
+};
 use late_rows::LateRows;
-use pleochroma::geometry::{ToolPrimitive, meet_solver::SolvedTier, plane::GpuFacetPlane};
-use pleochroma_cut_core::ManufacturabilityWarning;
+use pleochroma::geometry::meet_solver::SolvedTier;
 use slint::{ComponentHandle, Weak};
 use std::{
-    cell::RefCell,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// Which committed frames have pushed their rows, and findings that arrived before their
     /// frame -- see [`LateRows`]. Only ever touched inside [`PreviewSink`]'s
     /// `upgrade_in_event_loop` closures, so it lives on the UI thread.
-    static LATE_ROWS: RefCell<LateRows> = RefCell::default();
+    static LATE_ROWS: LateRows, holds: |_| false;
 }
 
 /// The real [`PreviewSink`]. Hops a finished solid-preview frame to the UI thread, where it
 /// is pushed into `SolidPreviewModel`.
 ///
-/// `pick`, `last_solved`, the Diagram tables and the hover tables are plain `Arc<Mutex<..>>`
+/// `pick`, `last_solved`, the shown diagram and the hover tables are plain `Arc<Mutex<..>>`
 /// state, not Slint properties, so the editor's and the Diagram's hover and click callbacks
 /// and the next replan read them without a window handle. They are stored on the UI thread
 /// inside [`PreviewSink::apply`]'s `upgrade_in_event_loop` closure, together with the image
@@ -52,25 +66,17 @@ pub(super) struct SlintSolidSink {
     pub(super) ui: Weak<MainWindow>,
     pub(super) pick: Arc<Mutex<Option<PickBuffer>>>,
     pub(super) last_solved: SolidLastSolved,
-    // Diagram mode's (view_mode 3) pick and hover tables. The diagram has its own pixel
-    // layout, so they stay apart from `pick` (see `solid_preview::diagram_wiring`).
-    pub(super) diagram_pick: DiagramPick,
-    pub(super) diagram_hover_text: DiagramHoverText,
-    pub(super) diagram_facet_owners: DiagramFacetOwners,
-    /// The index wheel's per-pixel tooth-picking buffer (`PreviewFrame::diagram_tooth_pick`).
-    /// Separate from `diagram_pick` because the diagram's pixel layout differs.
-    pub(super) diagram_tooth_pick: DiagramPick,
-    /// The diagram's per-pixel panel buffer (`PreviewFrame::diagram_panel_pick`),
-    /// which the double-click that enlarges a panel reads. Same shape and lifetime
-    /// as `diagram_tooth_pick`.
-    pub(super) diagram_panel_pick: DiagramPick,
+    /// The diagram on screen (`PreviewFrame::diagram` with the frame's labels and owners):
+    /// its facet, tooth and panel answers back the hover, the click and the double-click that
+    /// enlarges a panel. It has its own pixel layout, so it stays apart from `pick`.
+    pub(super) diagram: DiagramShown,
     /// The Solid view's facet id -> hover tooltip text, from every frame's
     /// [`PreviewFrame::hover_text`]. The solid picking callbacks read it through
     /// `SolidPickState`, so they need no `FacetMap` per mouse move.
-    pub(super) hover_text: Arc<Mutex<Vec<String>>>,
+    pub(super) hover_text: Arc<Mutex<Arc<Vec<String>>>>,
     /// The Solid view's own facet id -> owning flat and concave tier tables, from every
     /// frame's [`PreviewFrame::facet_owners`] -- see `hover_text`'s doc comment.
-    pub(super) facet_owners: Arc<Mutex<FacetOwners>>,
+    pub(super) facet_owners: Arc<Mutex<Arc<FacetOwners>>>,
     /// The shared render context.
     ///
     /// A finished frame's [`PreviewFrame::planes`] are published into
@@ -78,19 +84,9 @@ pub(super) struct SlintSolidSink {
     /// `PLANE_REPUBLISH_EPSILON`, so a camera orbit after a live edit re-issues the
     /// edited geometry instead of the older one.
     ///
-    /// Also read, by `active_planes` pointer identity, to decide whether this frame still
-    /// matches the path tracer's last push (see `solid_active_planes`/`trace_active_planes`).
+    /// Also holds, by `Arc` identity, the arrangements of the solid and the path-traced frame on
+    /// screen, which decide `trace_matches_solid` (`RenderContext::traced_matches_solid`).
     pub(super) render_ctx: Arc<Mutex<RenderContext>>,
-    /// The plane arrangement (`RenderContext::active_planes`, by `Arc`
-    /// pointer identity) this sink last published a solid-preview frame with.
-    /// Compared against `trace_active_planes` (written by the path tracer's own
-    /// frame-push closure in [`super::main_window::build_main_window`]) to keep
-    /// `SolidPreviewModel.trace_matches_solid` current -- see
-    /// [`planes_generations_match`].
-    pub(super) solid_active_planes: Arc<Mutex<Option<Arc<Vec<GpuFacetPlane>>>>>,
-    /// The path tracer's own last-pushed plane arrangement -- see
-    /// `solid_active_planes`'s doc comment.
-    pub(super) trace_active_planes: Arc<Mutex<Option<Arc<Vec<GpuFacetPlane>>>>>,
     /// The loaded solid's bounding radius (`PreviewFrame::mesh_bounding_radius`). The orbit
     /// zoom clamp and the "Fit" pose read it through `render::camera_lighting`; only this
     /// sink writes it.
@@ -102,15 +98,15 @@ pub(super) struct SlintSolidSink {
     /// `SolidPickState::geometry`.
     pub(super) geometry: Arc<Mutex<Option<FrameGeometry>>>,
     /// The controller this sink belongs to, filled in right after the controller is built
-    /// (it takes the sink in its constructor, so the sink cannot hold it any earlier). Read
-    /// only by [`heal_missing_diagram`], which asks it for a redraw at the current pose.
+    /// (it takes the sink in its constructor, so the sink cannot hold it any earlier).
+    /// Read at landing to check the picture and when the Diagram needs a redraw.
     pub(super) preview_state: Arc<Mutex<std::sync::Weak<SolidPreviewState>>>,
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// How many frames in a row [`heal_missing_diagram`] has asked to have redrawn; reset by
     /// the first frame that shows the Diagram (or by leaving the Diagram view). UI-thread-only.
-    static DIAGRAM_HEALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static DIAGRAM_HEALS: u32, holds: |_| false;
 }
 
 /// How many redraws in a row [`heal_missing_diagram`] may ask for before it gives up and
@@ -141,7 +137,8 @@ fn heal_missing_diagram(
         DIAGRAM_HEALS.set(0);
         return;
     }
-    if !frame_closed || DIAGRAM_HEALS.get() >= MAX_DIAGRAM_HEALS {
+    let heals = DIAGRAM_HEALS.with(|heals| *heals);
+    if !frame_closed || heals >= MAX_DIAGRAM_HEALS {
         return;
     }
     let Some(preview_state) = sink
@@ -152,158 +149,87 @@ fn heal_missing_diagram(
     else {
         return;
     };
-    DIAGRAM_HEALS.set(DIAGRAM_HEALS.get() + 1);
+    DIAGRAM_HEALS.set(heals + 1);
     let ctx = RenderContext::lock(&sink.render_ctx);
     crate::gui::render::camera_lighting::resubmit_at_current_pose(ui, &ctx, &preview_state);
 }
 
-/// Whether the last path-traced frame and the last solid-preview frame were produced from
-/// the same plane arrangement, compared by `Arc` pointer identity of
-/// `RenderContext::active_planes` at push time. Not by value: two different designs can
-/// solve to identical planes, and a pointer compare is all either frame-push closure can
-/// afford on the UI thread.
+/// Records that the path-traced frame of scene `scene_generation` is on screen and updates
+/// `SolidPreviewModel.trace_matches_solid`. The one presentation step of the local and the
+/// remote path: what the frame was traced with is the arrangement of its own scene generation
+/// from its submission ([`RenderContext::note_traced_scene`]), never the live `active_planes`
+/// of the moment it is delivered, so an old frame is not labelled with newer geometry.
 ///
-/// `true` while either side has no frame yet, as `SolidPreviewModel.trace_matches_solid`
-/// defaults.
-pub(super) fn planes_generations_match(
-    trace: &Mutex<Option<Arc<Vec<GpuFacetPlane>>>>,
-    solid: &Mutex<Option<Arc<Vec<GpuFacetPlane>>>>,
-) -> bool {
-    let trace = trace
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let solid = solid
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    match (trace, solid) {
-        (Some(trace), Some(solid)) => Arc::ptr_eq(&trace, &solid),
-        _ => true,
-    }
-}
-
-/// Largest per-component difference two plane arrangements may show and still count as the
-/// same geometry for `RenderContext::active_planes`. `GpuFacetPlane::new` normalises in `f32`
-/// and is not idempotent (a round trip can move a normal by one ULP), so an exact compare
-/// would republish on nearly every camera-follow frame. Anything a solver can distinguish
-/// is far above this.
-const PLANE_REPUBLISH_EPSILON: f32 = 1e-5;
-
-/// Whether `a` and `b` describe the same plane arrangement within `epsilon` per
-/// component (same length, same order; `normal[0..3]` and `d`).
-#[must_use]
-fn planes_equal_within(a: &[GpuFacetPlane], b: &[GpuFacetPlane], epsilon: f32) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(left, right)| {
-            (left.d - right.d).abs() <= epsilon
-                && left
-                    .normal
-                    .iter()
-                    .zip(&right.normal)
-                    .all(|(l, r)| (l - r).abs() <= epsilon)
-        })
-}
-
-/// The stone a solid-preview frame was rendered from, as
-/// [`sync_planes_and_check_trace_match`] publishes it: the `(normal, offset)` planes, the
-/// concave tools cut out of them and each tool's `(tier, placement)`.
-#[derive(Clone, Copy)]
-struct StonePublish<'a> {
-    planes: &'a [(glam::Vec3, f32)],
-    tools: &'a [ToolPrimitive],
-    placements: &'a [(usize, usize)],
-}
-
-impl<'a> StonePublish<'a> {
-    const fn new(
-        planes: &'a [(glam::Vec3, f32)],
-        tools: &'a [ToolPrimitive],
-        placements: &'a [(usize, usize)],
-    ) -> Self {
-        Self {
-            planes,
-            tools,
-            placements,
-        }
-    }
-}
-
-/// Publishes `stone`'s planes and concave tools into `render_ctx` when they differ from the
-/// current `active_planes` (planes within [`PLANE_REPUBLISH_EPSILON`]; tools exactly, as
-/// they are copied and never re-normalised). Empty planes are skipped, so the default
-/// placeholder cut is never clobbered. Then the resulting arrangement is stored in
-/// `solid_active_planes`, and the return says whether it agrees with `trace_active_planes`.
-///
-/// The write is tagged `PlanesOwner::Editor { generation }`, the same arbitration
-/// `editor::auto_solve::apply_background_solve_result` uses, so a frame behind the live
-/// design cannot overwrite a newer claim. A `generation` of `0` (no replan has landed for
-/// the live design, see [`PreviewFrame::generation`]) is never published.
-/// Split out of [`SlintSolidSink::apply`] to keep it under the function-length lint.
-fn sync_planes_and_check_trace_match(
-    stone: &StonePublish<'_>,
+/// `false` when a newer frame is already on screen: the caller must then show nothing.
+pub(in crate::gui) fn note_traced_frame(
+    ui: &MainWindow,
     render_ctx: &Mutex<RenderContext>,
-    solid_active_planes: &Mutex<Option<Arc<Vec<GpuFacetPlane>>>>,
-    trace_active_planes: &Mutex<Option<Arc<Vec<GpuFacetPlane>>>>,
-    generation: u64,
+    scene_generation: u64,
 ) -> bool {
-    let StonePublish {
-        planes,
-        tools,
-        placements,
-    } = *stone;
-    if !planes.is_empty() {
-        let converted: Vec<GpuFacetPlane> = planes
-            .iter()
-            .map(|&(normal, offset)| GpuFacetPlane::new(normal, -offset))
-            .collect();
-        let mut ctx = RenderContext::lock(render_ctx);
-        // A Library selection or a job view owns the slot until the editor claims it again
-        // with a load or edit; a trailing solid frame must not flip the viewport back.
-        if generation != 0
-            && !matches!(
-                ctx.planes_owner,
-                PlanesOwner::Catalogue { .. } | PlanesOwner::Job { .. }
-            )
-            && (!planes_equal_within(
-                ctx.active_planes.as_slice(),
-                &converted,
-                PLANE_REPUBLISH_EPSILON,
-            ) || ctx.active_tools.as_slice() != tools)
-        {
-            let design_gear = ctx.design_gear;
-            // The frosting names planes by index. A frame that changes no plane count only
-            // moved planes (an angle or index edit), so it keeps the frosting until the
-            // background solve restates it; a frame with another plane count cannot say which
-            // planes are the frosted ones, so it starts polished.
-            let kept_frosted = (ctx.active_planes.len() == converted.len())
-                .then(|| Arc::clone(&ctx.active_frosted));
-            if ctx.claim_active_geometry(
-                Arc::new(converted),
-                Arc::new(tools.to_vec()),
-                placements.to_vec(),
-                design_gear,
-                PlanesOwner::Editor { generation },
-            ) {
-                if let Some(kept) = kept_frosted {
-                    ctx.active_frosted = kept;
-                }
-                ctx.dirty = true;
-            }
-        }
-        *solid_active_planes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(Arc::clone(&ctx.active_planes));
+    let Some(matches) = publish::admit_traced_frame(render_ctx, scene_generation) else {
+        return false;
+    };
+    ui.global::<SolidPreviewModel>()
+        .set_trace_matches_solid(matches);
+    true
+}
+
+/// Empties the tracer's stone for a refused frame, under the same arbitration as a publish (a
+/// frame behind the live design, `generation` 0, or a Library or job owner changes nothing), so
+/// the tracer never keeps tracing the previous stone as current; the next valid frame redraws.
+pub(super) fn clear_refused_stone(render_ctx: &Mutex<RenderContext>, generation: u64) {
+    let mut ctx = RenderContext::lock(render_ctx);
+    if generation == 0
+        || matches!(
+            ctx.planes_owner,
+            PlanesOwner::Catalogue { .. } | PlanesOwner::Job { .. }
+        )
+    {
+        return;
     }
-    planes_generations_match(trace_active_planes, solid_active_planes)
+    let design_gear = ctx.design_gear;
+    if ctx.claim_active_geometry(
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        Vec::new(),
+        0,
+        design_gear,
+        PlanesOwner::Editor { generation },
+    ) {
+        ctx.dirty = true;
+    }
+}
+
+/// The status line of a frame whose planes the tracer refuses: it says so
+/// instead of leaving the previous stone on screen without a word. Any other frame keeps its own
+/// `status`.
+pub(super) fn refused_planes_status(planes_refused: bool, status: String) -> String {
+    if planes_refused {
+        "This stone has a facet plane that cannot be traced.".to_string()
+    } else {
+        status
+    }
+}
+
+/// Stores a landed frame's own label and owner tables (see `SlintSolidSink::hover_text`).
+/// Returns the shared label table the optical overlay gets, made only for a `committed` frame,
+/// so there is one clone per committed frame. Split out of [`SlintSolidSink::apply`] to keep
+/// it short.
+fn store_tables(
+    sink: &SlintSolidSink,
+    committed: bool,
+    frame: (Arc<Vec<String>>, Arc<FacetOwners>),
+) -> Option<Arc<Vec<String>>> {
+    let optical_labels = committed.then(|| Arc::clone(&frame.0));
+    store_value(&sink.hover_text, frame.0);
+    store_value(&sink.facet_owners, frame.1);
+    optical_labels
 }
 
 /// Files a frame's solved `masts`: into the shared `solid_last_solved` cache under
 /// `generation` for a committed frame. A provisional frame of the Slice tool (`committed`
 /// is `false`) only goes to the provisional tier's own session, which needs them for its
 /// outline and handles; nothing else may see them.
-/// Split out of [`SlintSolidSink::apply`] to keep it under the function-length lint.
 ///
 /// The cache generation never moves backwards: a finish-only edit re-stamps the cache to the new
 /// generation (`refresh_editor_panel_finish_only`), so a late frame of the generation before it
@@ -320,11 +246,25 @@ fn store_solved(
         let mut guard = last_solved
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache_accepts(guard.as_ref().map(|(stored, _)| *stored), generation) {
-            *guard = Some((generation, masts));
+        if cache_accepts(guard.as_ref().map(|held| held.generation), generation) {
+            // The design these masts were solved for, when the editor still knows it: the
+            // stash of this generation (`auto_solve::design_of_generation`), or what the cache
+            // already held for the same generation.
+            let design = editor::design_of_generation(generation).or_else(|| {
+                guard
+                    .as_ref()
+                    .filter(|held| held.generation == generation)
+                    .and_then(|held| held.design.clone())
+            });
+            *guard = Some(LastSolved {
+                generation,
+                masts,
+                design,
+                dirty_since: std::collections::BTreeSet::new(),
+            });
         }
     } else {
-        editor::note_provisional_frame_masts(masts);
+        editor::note_provisional_frame_masts(generation, masts);
     }
 }
 
@@ -346,81 +286,102 @@ fn store_value<T>(state: &Mutex<T>, value: T) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
 }
 
-/// Stores `value` into `state` when `Some`; `None` leaves `state` untouched. The Diagram
-/// tables (`PreviewFrame::diagram_pick`, `diagram_tooth_pick`, `diagram_hover_text`,
-/// `diagram_facet_owners`) are `Some` only together, for a `view_mode`-3 request (see
-/// `PreviewFrame::diagram_hover_text`).
-fn store_if_some<T>(state: &Mutex<Option<T>>, value: Option<T>) {
-    if let Some(value) = value {
-        *state
+/// Makes `diagram` the one on screen (`None`: a frame without a diagram) and hands the frame
+/// it replaces back to the RENDER worker (`SolidPreviewState::hand_back_diagram`), so the next
+/// diagram is drawn into its buffers.
+pub(super) fn show_diagram(sink: &SlintSolidSink, diagram: Option<ShownDiagram>) {
+    let replaced = std::mem::replace(
+        &mut *sink
+            .diagram
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        diagram,
+    );
+    let preview_state = sink
+        .preview_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade();
+    if let (Some(replaced), Some(preview_state)) = (replaced, preview_state) {
+        preview_state.hand_back_diagram(replaced.frame);
     }
 }
 
-/// Pushes a committed frame's tier rows, banner and yield figures from its own `masts`.
+/// Hands the pick buffer a new frame replaced on screen back to the RENDER worker
+/// (`SolidPreviewState::hand_back_pick`), so the next Solid frame fills its allocation.
+fn hand_back_pick(sink: &SlintSolidSink, replaced: Option<PickBuffer>) {
+    let preview_state = sink
+        .preview_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade();
+    if let (Some(replaced), Some(preview_state)) = (replaced, preview_state) {
+        preview_state.hand_back_pick(replaced);
+    }
+}
+
+/// Shows the panel a committed frame brought, made from its own `masts`.
 ///
-/// `warnings` is the manufacturability pass the plan worker ran for the frame. The pass
-/// builds a solid (check 6), which the UI thread must not do, so the table only displays
-/// the findings. A frame without them gets a second push of the rows once [`LateRows`]
+/// The panel of a design with concave tools comes without findings: the check builds a solid
+/// (check 6), and the frame does not wait for it. Its rows get the findings once [`LateRows`]
 /// says they are due. Split out of [`SlintSolidSink::apply`] to keep it under the
 /// function-length lint.
 ///
 /// [`LateRows`] hears about the frame only if it pushed rows (see
-/// [`late_rows::land_committed_frame`]). A frame without its own findings gets the kept
-/// copy for its generation, so a Cut slider drag builds each frame's rows once.
+/// [`late_rows::land_committed_frame`]).
 fn push_committed_rows(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     generation: u64,
     masts: &[SolvedTier],
-    warnings: Option<&Arc<Vec<ManufacturabilityWarning>>>,
+    panel: Option<Box<SolvedPanel>>,
 ) {
-    let due = LATE_ROWS.with(|rows| {
-        late_rows::land_committed_frame(rows, generation, warnings, |shown| {
-            editor::apply_matching_preview_frame(ui, render_ctx, generation, masts, shown)
-        })
+    let carried = panel.as_ref().is_some_and(|panel| panel.findings.is_some());
+    let due = late_rows::land_committed_frame(&LATE_ROWS, generation, carried, || {
+        let panel = panel.map(|panel| *panel);
+        editor::apply_matching_preview_frame(ui, render_ctx, generation, masts, panel)
     });
     push_due_findings(ui, render_ctx, due, FINDINGS_RETRIES);
 }
 
 /// Records which flat tiers the committed frame just stored contains (the Cut slider's cut),
 /// for the facet maps the tier-selection outlines are built from. A provisional frame
-/// describes a design the editor does not have, so it records nothing.
-fn note_drawn_cut(committed: bool, geometry: Option<&FrameGeometry>) {
+/// describes a design the editor does not have, so it records no cut.
+///
+/// The facet `numbering` of the frame is recorded for every frame on screen, a provisional
+/// one too: the ids the highlights are read from are the ids of the stone drawn, and each
+/// overlay carries this stamp.
+fn note_drawn_cut(
+    committed: bool,
+    geometry: Option<&FrameGeometry>,
+    numbering: u64,
+    held_over: bool,
+) {
+    facet_selection::note_drawn_numbering(numbering);
+    // A held-over frame is not a stone the design has: read from the frame on screen. The
+    // raster size picking maps a pointer onto is the stored geometry's own
+    // (`SolidPreviewState::drawn_frame_size`).
+    facet_selection::note_drawn_held_over(held_over);
     if committed {
         facet_selection::note_drawn_tiers(geometry.and_then(|shown| shown.visible_tiers.clone()));
     }
 }
 
-/// Whether a landed frame is an out-of-order PLANNED frame: its own `generation` is behind
-/// the `solid_last_solved` watermark (`cached_generation`), so it must not replace anything
-/// on screen.
-///
-/// A camera-follow frame (`planned == false`) is never superseded. Its `generation` is the
-/// worker's last planned one carried forward, so it trails the watermark after
-/// `editor::view::refresh_viewport` or `push_viewport_after_background_solve`, which write
-/// the cache and send only a `Reproject` (see `PreviewFrame::planned`). It must still redraw.
-pub(super) const fn frame_is_superseded(
-    planned: bool,
-    generation: u64,
-    cached_generation: u64,
-) -> bool {
-    planned && generation < cached_generation
+/// Files what the frame just stored says about the stone on screen: its cut and facet
+/// numbering ([`note_drawn_cut`]), its mesh geometry (see `SlintSolidSink::geometry`) and its
+/// bounding radius.
+fn store_drawn_frame(
+    sink: &SlintSolidSink,
+    committed: bool,
+    numbering: u64,
+    (geometry, bounding_radius): (Option<FrameGeometry>, f64),
+    held_over: bool,
+) {
+    note_drawn_cut(committed, geometry.as_ref(), numbering, held_over);
+    store_value(&sink.geometry, geometry);
+    store_value(&sink.mesh_bounding_radius, bounding_radius);
 }
 
-/// Whether a landed frame's masts may be filed in the shared `solid_last_solved` cache, and
-/// pushed to the tier table, under the frame's `generation`: only a PLANNED frame that is not
-/// behind the watermark (`superseded`).
-///
-/// A camera-follow frame (`Reproject`/`UpdateFacetOverlay`) carries the worker's last masts
-/// under its last planned generation. After an `Unsolvable` plan that generation has no masts
-/// of its own, so filing them would make `gui::editor::finished_stone` accept the new angles
-/// on the old masts. A generation that solved has already filed its masts from its planned
-/// frame, so a camera-follow frame only ever repeats them.
-pub(in crate::gui) const fn frame_files_masts(planned: bool, superseded: bool) -> bool {
-    planned && !superseded
-}
 
 /// How long findings that met a held editor state wait before the next try.
 const FINDINGS_RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -459,7 +420,7 @@ fn push_due_findings(
     if outcome != editor::LatePush::Held {
         return;
     }
-    LATE_ROWS.with(|rows| rows.borrow_mut().put_back(&late));
+    LATE_ROWS.with_mut(|rows| rows.put_back(&late));
     let Some(next) = cut_slider::retries_after_busy(retries_left) else {
         return;
     };
@@ -469,7 +430,7 @@ fn push_due_findings(
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        let due = LATE_ROWS.with(|rows| rows.borrow_mut().owed());
+        let due = LATE_ROWS.with_mut(LateRows::owed);
         push_due_findings(&ui, &render_ctx, due, next);
     });
 }
@@ -482,10 +443,24 @@ fn publish_optical_labels(
 ) {
     if let Some(labels) = labels {
         crate::bridge::optical_overlay::facet_labels(
-            &RenderContext::lock(render_ctx),
+            &mut RenderContext::lock(render_ctx),
             generation,
             labels,
         );
+    }
+}
+
+/// Shows the Solid raster of a frame. A frame without one (the Diagram view) keeps the stored
+/// image and says that it is not current.
+pub(super) fn show_solid_image(
+    model: &SolidPreviewModel<'_>,
+    image: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>,
+) {
+    if let Some(image) = image {
+        model.set_image(crate::bridge::pixel_buffer::rgba_image(image));
+        model.set_image_current(true);
+    } else {
+        model.set_image_current(false);
     }
 }
 
@@ -511,7 +486,210 @@ fn show_edges_and_diagram(
     model.set_has_diagram(has_diagram);
 }
 
+/// Swaps the frame's pick buffer onto the screen and hands the one it replaced back to the
+/// RENDER worker. Split out of [`SlintSolidSink::apply`] to keep it short.
+fn swap_pick(sink: &SlintSolidSink, pick: PickBuffer) {
+    let replaced_pick = sink
+        .pick
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(pick);
+    hand_back_pick(sink, replaced_pick);
+}
+
+/// Delivers what remains current at the moment the frame reaches the window.
+fn land_preview_frame(ui: &MainWindow, sink: &SlintSolidSink, frame: PreviewFrame) -> bool {
+    let generation = frame.generation;
+    let live = editor::generation_now(generation);
+    let cached_generation = solved_watermark(sink);
+    let arrival = frame_landing(
+        &sink.preview_state,
+        cached_generation,
+        (frame.planned, generation, frame.token),
+    );
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::record_frame(
+        crate::harness_support::FrameFacts {
+            generation,
+            // A preview's plan carries no generation of the design, so it must not be waited
+            // for as one.
+            planned: frame.planned && !matches!(frame.token.subject, PictureSubject::Preview { .. }),
+            has_masts: frame.solved.is_some(),
+            hover_len: frame.hover_text.len(),
+            plane_count: frame.planes.len(),
+            has_diagram: frame.diagram.is_some(),
+        },
+        arrival != Landing::Show,
+    );
+    if arrival == Landing::Drop {
+        return false;
+    }
+    let design = frame.token.subject == PictureSubject::Design;
+    let committed = design && editor::frame_updates_mast_cache(generation);
+    let superseded = frame_is_superseded(frame.planned, live, cached_generation);
+    if arrival == Landing::File {
+        if plan_is_filed(false, superseded, committed) {
+            let stone = StonePublish::new(
+                &frame.planes, frame.tracer_planes.as_ref(), &frame.tools, &frame.placements,
+                frame.preform_planes,
+            );
+            file(
+                ui, sink, generation, (frame.solved, frame.panel, &frame.planes), &stone,
+            );
+        }
+        return false;
+    }
+    show_preview_frame(ui, sink, frame, (design, committed, superseded, live));
+    true
+}
+
+/// Keeps the image, its pick data, and its displayed facet tables in the same window update.
+fn show_preview_frame(
+    ui: &MainWindow,
+    sink: &SlintSolidSink,
+    frame: PreviewFrame,
+    (design, committed, superseded, live): (bool, bool, bool, u64),
+) {
+    let has_diagram = frame.diagram.is_some();
+    let subject = frame.token.subject;
+    let stone = StonePublish::new(
+        &frame.planes,
+        frame.tracer_planes.as_ref(),
+        &frame.tools,
+        &frame.placements,
+        frame.preform_planes,
+    );
+    #[cfg(feature = "ui-harness")]
+    let picture = frame
+        .geometry
+        .as_ref()
+        .map(|geometry| (geometry.camera, geometry.size));
+    swap_pick(sink, frame.pick);
+    facet_selection::note_drawn_preview(matches!(subject, PictureSubject::Preview { .. }));
+    store_drawn_frame(
+        sink,
+        committed,
+        frame.numbering,
+        (frame.geometry, frame.mesh_bounding_radius),
+        frame.freshness.held_over,
+    );
+    if design {
+        file_frame_masts(
+            ui,
+            sink,
+            (committed, frame_files_masts(frame.planned, superseded), frame.generation),
+            (frame.solved, frame.panel, &frame.planes),
+        );
+    }
+    // The owners of a preview are empty: no click selects a tier on it.
+    let owners = owners_to_keep(subject, frame.facet_owners);
+    let hover_text = frame.hover_text;
+    let diagram = frame.diagram.map(|diagram| ShownDiagram {
+        frame: diagram,
+        hover_text: Arc::clone(&hover_text),
+        owners: Arc::clone(&owners),
+    });
+    show_diagram(sink, diagram);
+    let optical_labels = store_tables(sink, committed, (hover_text, owners));
+    let trace_matches = sync_planes_and_check_trace_match(
+        &stone,
+        &sink.render_ctx,
+        if committed { live } else { 0 },
+    );
+    publish_optical_labels(&sink.render_ctx, live, optical_labels);
+    let model = ui.global::<SolidPreviewModel>();
+    model.set_trace_matches_solid(trace_matches);
+    model.set_shows_provisional(shows_provisional(
+        editor::frame_updates_mast_cache(frame.generation),
+        matches!(subject, PictureSubject::Preview { .. }),
+    ));
+    #[cfg(feature = "ui-harness")]
+    let image_delivered = frame.has_solid && frame.image.is_some();
+    show_solid_image(&model, frame.image);
+    #[cfg(feature = "ui-harness")]
+    if image_delivered {
+        crate::harness_support::note_solid_image(frame.generation, frame.raster_request, picture);
+    }
+    model.set_has_solid(frame.has_solid);
+    model.set_picture_outdated(frame.freshness.outdated);
+    let status = refused_planes_status(frame.tracer_planes.is_none(), frame.status);
+    let frame_closed = frame.has_solid && status.is_empty();
+    model.set_status(status.into());
+    show_edges_and_diagram(ui, frame.edges_image, frame.diagram_image, has_diagram);
+    // Every landing counts, with or without a new picture: the readout under a resting
+    // pointer is asked again.
+    model.set_frame_serial(model.get_frame_serial().wrapping_add(1));
+    editor::on_solid_frame_landed(ui, frame.generation, frame.planned);
+    heal_missing_diagram(ui, sink, has_diagram, frame_closed);
+}
+
+/// Whether the solid picture holds a facet that is not kept yet: a frame of the Slice tool
+/// (not `committed`). A preview is no Slice.
+const fn shows_provisional(committed: bool, preview: bool) -> bool {
+    !committed && !preview
+}
+
 impl PreviewSink for SlintSolidSink {
+    fn refused(&self, sentence: String) {
+        let _ = self
+            .ui
+            .upgrade_in_event_loop(move |ui| show_toast(&ui, &sentence, MessageKind::Error));
+    }
+
+    fn failed(&self, failure: PictureFailure) {
+        let preview_state = Arc::clone(&self.preview_state);
+        #[cfg(feature = "ui-harness")]
+        let landing = crate::harness_support::view_work::ViewWork::landing();
+        let _ = self.ui.upgrade_in_event_loop(move |ui| {
+            #[cfg(feature = "ui-harness")]
+            let _landing = landing;
+            let state = preview_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .upgrade();
+            if let Some(state) = state {
+                land_failure(&ui, &state, failure);
+            }
+        });
+    }
+
+    fn file_plan(&self, plan: FiledPlan) {
+        let sink = self.clone();
+        #[cfg(feature = "ui-harness")]
+        let landing = crate::harness_support::view_work::ViewWork::landing();
+        let _ = self.ui.upgrade_in_event_loop(move |ui| {
+            #[cfg(feature = "ui-harness")]
+            let _landing = landing;
+            let FiledPlan { generation, token, stone, solved, panel, tracer_planes } = plan;
+            let superseded = frame_is_superseded(
+                true,
+                editor::generation_now(generation),
+                solved_watermark(&sink),
+            );
+            let replaced = sink.preview_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .upgrade()
+                .is_none_or(|state| {
+                    state.verdict_of(token) == Verdict::Drop
+                        || state.frame_is_behind_floor(true, generation)
+                });
+            let committed = token.subject == PictureSubject::Design
+                && editor::frame_updates_mast_cache(generation);
+            if plan_is_filed(replaced, superseded, committed) {
+                let planes = stone.halfspaces();
+                let publish = StonePublish::new(
+                    &planes,
+                    tracer_planes.as_ref(),
+                    &stone.tools,
+                    &stone.placements,
+                    stone.preform_plane_count,
+                );
+                file(&ui, &sink, generation, (solved, panel, &planes), &publish);
+            }
+        });
+    }
+
     /// # Atomicity guarantee
     ///
     /// The frame's pick, solved and Diagram tables and its displayed image are swapped
@@ -519,178 +697,44 @@ impl PreviewSink for SlintSolidSink {
     /// image still on screen must resolve against that image's own pick buffer, never a
     /// newer one stored early on the worker thread.
     fn apply(&self, frame: PreviewFrame) {
-        let PreviewFrame {
-            image,
-            has_solid,
-            status,
-            solved,
-            stale,
-            pick,
-            edges_image,
-            diagram_image,
-            has_diagram,
-            diagram_pick,
-            diagram_tooth_pick,
-            diagram_panel_pick,
-            diagram_hover_text,
-            diagram_facet_owners,
-            planes,
-            tools,
-            placements,
-            hover_text,
-            facet_owners,
-            generation,
-            planned,
-            mesh_bounding_radius,
-            geometry,
-            warnings,
-        } = frame;
-
-        // Cloned Arcs (cheap), not `self` -- the closure below outlives this call.
         let sink = self.clone();
-
-        // `slint::Image::from_rgba8` runs HERE, not on the worker thread -- see
-        // `gui::solid_preview::to_pixel_buffer`'s doc comment (`slint::Image` is not
-        // `Send`).
+        #[cfg(feature = "ui-harness")]
+        let landing = crate::harness_support::view_work::ViewWork::landing();
         let _ = self.ui.upgrade_in_event_loop(move |ui| {
-            // `EditorState::generation` is one counter for the whole session (see
-            // `auto_solve::scheduling::reset_for_new_design`), so the cached generation is a
-            // reliable "highest frame applied so far" watermark. A PLANNED frame older than
-            // it is an out-of-order result (a slow solve for a design a newer frame has
-            // already superseded) and must not replace this frame's content.
-            let cached_generation = sink
-                .last_solved
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .map_or(0, |(cached_generation, _)| *cached_generation);
-            // A camera-follow frame behind the watermark still redraws (see
-            // `frame_is_superseded`); it only must not push its older masts back
-            // into the cache or the tier table below -- `frame_files_masts` gates those.
-            let superseded = generation < cached_generation;
-            // Harness-only: what this frame says about the label table (see
-            // `harness_support::FrameDiagnostics`).
             #[cfg(feature = "ui-harness")]
-            let frame_facts = crate::harness_support::FrameFacts {
-                generation,
-                planned,
-                has_masts: solved.is_some(),
-                hover_len: hover_text.len(),
-                plane_count: planes.len(),
-                has_diagram,
-            };
-            if frame_is_superseded(planned, generation, cached_generation) {
-                #[cfg(feature = "ui-harness")]
-                crate::harness_support::record_frame_event(
-                    crate::harness_support::FrameEvent::PlannedSuperseded(frame_facts),
-                );
-                return;
+            let _landing = landing;
+            let presentation = frame.presentation.clone();
+            let shown = land_preview_frame(&ui, &sink, frame);
+            if let Some(presentation) = presentation {
+                presentation.finish(shown);
             }
-            #[cfg(feature = "ui-harness")]
-            crate::harness_support::record_frame_event(
-                crate::harness_support::FrameEvent::Applied(frame_facts),
-            );
-            // The Slice tool's PROVISIONAL frames (`gui::editor::manipulate::
-            // PROVISIONAL_GENERATION`) show the committed design plus a tier that is not in
-            // `EditorState`. What is on screen (pick buffer, tables, geometry, images)
-            // follows them. The committed design does not: `solid_last_solved`, the tier
-            // table and the path tracer's plane slot never see a provisional frame.
-            let committed = editor::frame_updates_mast_cache(generation);
-            store_value(&sink.pick, Some(pick));
-            note_drawn_cut(committed, geometry.as_ref());
-            // Swapped with the pick buffer, so the manipulation handles project with the
-            // pose and size of the frame on screen (see `SlintSolidSink::geometry`).
-            store_value(&sink.geometry, geometry);
-            // Swapped with the image too, so the orbit clamp (`render::camera_lighting`)
-            // never reads a radius from a different frame than the one on screen.
-            store_value(&sink.mesh_bounding_radius, mesh_bounding_radius);
-            // Every replan frame's solved masts land here, on every edit. The debounced
-            // background solve (`editor::auto_solve::on_edit`) is a separate `Design::solve()`
-            // of the same design and races this one. `editor::apply_matching_preview_frame`
-            // resolves the race: for a `generation` that still names the live design (see
-            // `editor::auto_solve::take_matching_design`) it pushes the tier table from
-            // `solved` and cancels the pending auto-solve. A superseded frame is a no-op.
-            // `solved.as_ref()` only borrows; `solved` moves into `sink.last_solved` below.
-            //
-            // The plan worker delivers the manufacturability findings after its frame
-            // (`PreviewSink::apply_findings`). A frame without them is followed by a second
-            // push of the rows, which `LateRows` schedules.
-            let files_masts = frame_files_masts(planned, superseded);
-            if committed
-                && files_masts
-                && let Some(masts) = solved.as_ref()
-            {
-                push_committed_rows(&ui, &sink.render_ctx, generation, masts, warnings.as_ref());
-            }
-            // Only masts this frame solved are filed, under its own `generation`. An
-            // `Unsolvable` plan carries none, and a camera-follow frame only repeats the
-            // worker's last masts (see `frame_files_masts`).
-            if files_masts && let Some(masts) = solved {
-                store_solved(committed, generation, masts, &sink.last_solved);
-            }
-            // A provisional frame's planes go to the Slice tool too, after its masts. Redraws
-            // that reproject the committed planes would otherwise draw the committed stone
-            // over the provisional facet.
-            if !committed {
-                editor::note_provisional_frame_planes(&planes);
-            }
-            store_if_some(&sink.diagram_pick, diagram_pick);
-            store_if_some(&sink.diagram_tooth_pick, diagram_tooth_pick);
-            store_if_some(&sink.diagram_panel_pick, diagram_panel_pick);
-            store_if_some(&sink.diagram_hover_text, diagram_hover_text);
-            store_if_some(&sink.diagram_facet_owners, diagram_facet_owners);
-            // Unconditional, unlike the Diagram tables above (see `SlintSolidSink::hover_text`).
-            // The optical overlay gets one shared copy, made only for a committed frame, so
-            // there is one clone per committed frame.
-            let optical_labels = committed.then(|| Arc::new(hover_text.clone()));
-            store_value(&sink.hover_text, hover_text);
-            store_value(&sink.facet_owners, facet_owners);
-
-            // Passes this frame's `generation`, so a stale frame's planes are not published
-            // (see `sync_planes_and_check_trace_match`).
-            let trace_matches = sync_planes_and_check_trace_match(
-                &StonePublish::new(&planes, &tools, &placements),
-                &sink.render_ctx,
-                &sink.solid_active_planes,
-                &sink.trace_active_planes,
-                // `0` means "never publish these planes" (see the function's doc
-                // comment): a provisional frame's planes must not reach the tracer.
-                if committed { generation } else { 0 },
-            );
-            publish_optical_labels(&sink.render_ctx, generation, optical_labels);
-            let model = ui.global::<SolidPreviewModel>();
-            model.set_trace_matches_solid(trace_matches);
-
-            model.set_image(crate::bridge::pixel_buffer::rgba_image(image));
-            model.set_has_solid(has_solid);
-            let frame_closed = has_solid && status.is_empty();
-            model.set_status(status.into());
-            model.set_stale(stale);
-            show_edges_and_diagram(&ui, edges_image, diagram_image, has_diagram);
-            // LAST, so every store above is already visible: the manipulation
-            // handles refresh from here. The frame's own generation tells the Slice
-            // tool whether this frame replaced its provisional picture.
-            editor::on_solid_frame_landed(&ui, generation);
-            heal_missing_diagram(&ui, &sink, has_diagram, frame_closed);
         });
     }
 
-    /// The plan worker's manufacturability findings for a plan whose frame it handed on
-    /// first. Hops to the UI thread like [`Self::apply`]; [`LateRows`] decides there whether
-    /// the rows are refreshed now (their frame landed without the findings), later (the
-    /// frame is still on its way) or not at all (the frame carried them, or the editor has
-    /// moved on). A copy is kept for any further frame of the same generation (a tier
-    /// selection or a Cut slider move plans the same design again), whose rows would
-    /// otherwise start without them.
+    fn confirms_presentation(&self) -> bool {
+        true
+    }
+
+    /// Hands late manufacturability findings to [`LateRows`] on the window thread.
+    /// The findings are kept for further frames of the same generation.
     fn apply_findings(&self, findings: LateFindings) {
         let render_ctx = Arc::clone(&self.render_ctx);
+        let preview_state = Arc::clone(&self.preview_state);
+        #[cfg(feature = "ui-harness")]
+        let landing = crate::harness_support::view_work::ViewWork::landing();
         let _ = self.ui.upgrade_in_event_loop(move |ui| {
-            let due = LATE_ROWS.with(|rows| rows.borrow_mut().findings_arrived(findings));
+            #[cfg(feature = "ui-harness")]
+            let _landing = landing;
+            // Findings of a plan of a design replaced since describe a stone that is
+            // gone: they must neither be kept for its generation nor reach the rows.
+            if findings_are_stale(&preview_state, findings.generation) {
+                return;
+            }
+            let due = LATE_ROWS.with_mut(|rows| rows.findings_arrived(findings));
             push_due_findings(&ui, &render_ctx, due, FINDINGS_RETRIES);
         });
     }
 }
 
 #[cfg(test)]
-#[path = "solid_sink_tests.rs"]
 mod tests;

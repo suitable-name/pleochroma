@@ -3,7 +3,8 @@ import { ScrollView } from "std-widgets.slint";
 import { RoughPlanModel } from "../../models/rough_plan.slint";
 import { KitButton, KitSegmentBar } from "../kit/kit.slint";
 import { PlanField, HalfSegment, LinkText, Stepper } from "parts.slint";
-import { ElidedText, WrapText } from "fields.slint";
+import { ElidedText } from "fields.slint";
+import { WrapText } from "../kit/kit.slint";
 
 // Step 4 of the left column: the design and stone limits, the candidate designs, the excluded
 // designs, the losses and, for a rough with a mesh, the scan time limit. The Plan button and its
@@ -12,8 +13,8 @@ export component PlanForm inherits VerticalLayout {
     property <bool> busy: RoughPlanModel.running;
 
     // "Whole Library (1,234 designs)": the name of a choice with the grouped count Rust
-    // formatted. `count` only decides singular or plural, and the "counting..." state
-    // (negative) has no unit; an empty text means no count was taken yet.
+    // formatted. `count` only decides singular or plural, and the "counting..." and
+    // "not counted" states (negative) have no unit; an empty text means no count was taken yet.
     pure function count_label(name: string, count_text: string, count: int) -> string {
         if count_text == "" {
             return name;
@@ -139,7 +140,7 @@ export component PlanForm inherits VerticalLayout {
             }
             LinkText {
                 text: RoughPlanModel.excluded_open && !root.busy ? "Hide" : "Show";
-                accessible-label: "Excluded Designs (" + RoughPlanModel.excluded_count + "): designs the planner leaves out";
+                accessible-label: RoughPlanModel.excluded_open && !root.busy ? "Hide the Excluded Designs" : "Show the Excluded Designs";
                 hint: "Show or hide the designs the planner leaves out of its candidates. Restore takes one back.";
                 clicked => { RoughPlanModel.excluded_open = !RoughPlanModel.excluded_open; }
             }
@@ -212,6 +213,8 @@ export component PlanForm inherits VerticalLayout {
             }
             ElidedText {
                 text: "kerf " + RoughPlanModel.kerf_mm + " \u{00B7} allow. " + RoughPlanModel.allowance_mm
+                    + (RoughPlanModel.skin_mm.is-float() && RoughPlanModel.skin_mm.to-float() == 0
+                        ? "" : " \u{00B7} skin " + RoughPlanModel.skin_mm)
                     + " \u{00B7} min " + RoughPlanModel.min_width_mm;
                 font_size: 11px;
                 text_color: Theme.text-muted;
@@ -219,7 +222,7 @@ export component PlanForm inherits VerticalLayout {
             }
             LinkText {
                 text: RoughPlanModel.losses_open && !root.busy ? "Done" : "Edit";
-                accessible-label: "Losses: Kerf, Allowance, Skin and Minimum Stone Width";
+                accessible-label: RoughPlanModel.losses_open && !root.busy ? "Done with the Losses" : "Edit the Losses";
                 hint: "Show or hide the four numbers that say how much rough is lost: the saw kerf, the allowance, the rough skin and the smallest stone.";
                 clicked => { RoughPlanModel.losses_open = !RoughPlanModel.losses_open; }
             }
@@ -233,6 +236,7 @@ export component PlanForm inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 6px;
                 PlanField {
+                    field: "kerf";
                     label: "Saw Kerf";
                     alabel: "Saw Kerf (mm)";
                     unit: "mm";
@@ -241,6 +245,7 @@ export component PlanForm inherits VerticalLayout {
                     value <=> RoughPlanModel.kerf_mm;
                 }
                 PlanField {
+                    field: "allowance";
                     label: "Allowance / Side";
                     alabel: "Allowance / Side (mm)";
                     unit: "mm";
@@ -253,6 +258,7 @@ export component PlanForm inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 6px;
                 PlanField {
+                    field: "skin";
                     label: "Rough Skin";
                     alabel: "Rough Skin (mm)";
                     unit: "mm";
@@ -261,10 +267,11 @@ export component PlanForm inherits VerticalLayout {
                     value <=> RoughPlanModel.skin_mm;
                 }
                 PlanField {
-                    label: "Min Stone Width";
-                    alabel: "Min Stone Width (mm)";
+                    field: "min-width";
+                    label: "Min Girdle Width";
+                    alabel: "Min Girdle Width (mm)";
                     unit: "mm";
-                    hint: "The narrowest stone the planner may place, in millimeters.";
+                    hint: "The narrowest stone the planner may place, measured across its shorter side, in millimeters.";
                     editable: !root.busy;
                     value <=> RoughPlanModel.min_width_mm;
                 }
@@ -272,25 +279,25 @@ export component PlanForm inherits VerticalLayout {
         }
     }
 
-    // Scan plan time limit: only a rough with a mesh obeys it (a scan, or a block, cylinder or
-    // pebble with inclusions, whose rows are non-empty exactly then), so only then is it shown.
-    if RoughPlanModel.locate_possible || RoughPlanModel.inclusion_rows.length > 0: VerticalLayout {
+    // Scan Plan Time Limit: shown while the next plan obeys it. Rust decides (`time_limit_applies`).
+    if RoughPlanModel.time_limit_applies: VerticalLayout {
         spacing: 4px;
         HorizontalLayout {
             PlanField {
                 horizontal-stretch: 0;
                 preferred-width: 190px;
+                field: "time-limit";
                 label: "Scan Plan Time Limit";
                 alabel: "Scan Plan Time Limit (s)";
                 unit: "s";
-                hint: "A plan of a scanned rough stops after this many seconds and shows the best layouts found so far. 0 means no limit.";
+                hint: "A plan of a scan, of a rough with inclusions or around locked stones stops after this many seconds and shows the best layouts found so far. 0 means no limit.";
                 editable: !root.busy;
                 value <=> RoughPlanModel.time_limit_secs;
             }
             Rectangle { horizontal-stretch: 1; }
         }
         WrapText {
-            text: "Scans plan on a coarser grid and use every core.";
+            text: "Such plans use a coarser grid and every core.";
             font_size: 11px;
             text_color: Theme.text-muted;
         }

@@ -39,6 +39,8 @@ where
 mod tests {
     use super::parse_optional_numeric;
 
+    /// `NaN`, `inf` and `1e999` are refused, not bound (SQLite would store `NaN` as
+    /// `NULL` and an infinity as is).
     #[test]
     fn a_hand_typed_number_must_be_finite() {
         for text in ["NaN", "nan", "inf", "-inf", "infinity", "1e999", "-1e999"] {

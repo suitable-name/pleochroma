@@ -5,7 +5,11 @@
 
 use super::fixtures::{fresh_design, groove, three_tier_design, tier};
 use crate::{
-    design::{StoneRenderEffects, TierFrosting, TierId, TierTarget},
+    CrystalAxisPlan, PlanRuleOrigin,
+    design::{
+        StoneRenderEffects, SurfaceFinish, SurfaceGrade, TierFrosting, TierId, TierSurface,
+        TierTarget,
+    },
     edit::{Edit, EditRefusal, History, RemapRounding, ScheduleState},
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
@@ -18,8 +22,9 @@ fn usable_schedule() -> Edit {
     }
 }
 
-/// A design made before the gear was bounded has no gear: the inverse of the first schedule it
-/// is given names that zero gear, which a new edit would be refused.
+/// A design made before the gear was bounded has no gear (gear 0 and order
+/// 0, as `ScheduleMeta::default()` once had): the inverse of the first schedule it is given
+/// names that zero gear, which a new edit would be refused; the undo applies.
 #[test]
 fn undoing_a_schedule_change_over_a_zero_gear_applies() {
     let mut design = three_tier_design();
@@ -57,8 +62,8 @@ fn undoing_a_replacement_over_a_zero_gear_applies() {
     assert_eq!(design, before);
 }
 
-/// A design that lists an id no tier holds can have a replacement undone, and the undo gives the
-/// id list back as it was.
+/// A design that lists an id no tier holds can have a replacement undone, and the undo
+/// gives the id list back as it was.
 #[test]
 fn undoing_a_replacement_over_an_id_list_longer_than_the_tiers_applies() {
     let mut design = three_tier_design();
@@ -237,4 +242,129 @@ fn a_remap_is_refused_for_its_gears_and_the_design_stays() {
     design
         .apply_edit(remap(-96, 48))
         .expect("the sign of the gear does not matter");
+}
+
+/// Three tiers, a relation on the third that reads the first, the first removed: the
+/// relation dangles. A whole replacement by the design's own state applies, and its undo is not
+/// refused.
+#[test]
+fn undoing_a_replacement_of_a_design_with_a_dangling_relation_applies() {
+    let mut design = three_tier_design();
+    let relation = design.parse_relation("P1 - 6").expect("the relation reads");
+    let driven = design.tier_ids[2];
+    design.tier_relations.insert(driven, relation);
+    design
+        .apply_edit(Edit::RemoveTier { index: 0 })
+        .expect("the tier goes");
+    let before = design.clone();
+    let state = ScheduleState::of(&design);
+    let mut history = History::new();
+    history
+        .apply(&mut design, Edit::ReplaceSchedule(Box::new(state)))
+        .expect("the design's own state applies");
+
+    assert_eq!(history.undo(&mut design), Ok(true));
+    assert_eq!(design, before);
+}
+
+/// The inverse of `RemoveTier` restores the removed tier's target through
+/// `SetTierTarget`; a target that is not usable (a hand-edited file) is refused as a new edit
+/// but not on undo, so the undo of that removal is not stuck, and the redo removes it again.
+#[test]
+fn undoing_a_tier_removal_restores_a_target_that_is_not_usable() {
+    let mut design = three_tier_design();
+    let id = design.tier_ids[1];
+    let unusable = TierTarget::DepthMm(-1.0);
+    assert!(
+        !unusable.is_usable(),
+        "the target must be one a new edit refuses"
+    );
+    design.tier_targets.insert(id, unusable);
+    let before = design.clone();
+    let mut history = History::new();
+    history
+        .apply(&mut design, Edit::RemoveTier { index: 1 })
+        .expect("the removal applies");
+    assert_eq!(design.tiers.len(), 2);
+    assert!(design.tier_targets.is_empty());
+
+    assert_eq!(history.undo(&mut design), Ok(true));
+    assert_eq!(design, before);
+    assert_eq!(design.tier_target(1), Some(TierTarget::DepthMm(-1.0)));
+
+    assert_eq!(history.redo(&mut design), Ok(true));
+    assert_eq!(design.tiers.len(), 2);
+}
+
+/// An annotation keyed past the last tier is part of the state an undo restores, whatever
+/// the rules say of a new replacement.
+#[test]
+fn undoing_a_replacement_over_an_annotation_keyed_past_the_last_tier_applies() {
+    let mut design = three_tier_design();
+    design.cheater_offsets_deg.insert(9, 1.5);
+    design.tier_notes.insert(9, "stale".to_owned());
+    let before = design.clone();
+    let mut state = ScheduleState::of(&design);
+    state.cheater_offsets_deg.clear();
+    state.tier_notes.clear();
+    let mut history = History::new();
+    history
+        .apply(&mut design, Edit::ReplaceSchedule(Box::new(state)))
+        .expect("a clean state applies");
+    assert!(design.cheater_offsets_deg.is_empty());
+
+    assert_eq!(history.undo(&mut design), Ok(true));
+    assert_eq!(design, before);
+}
+
+/// The undo restores the surface that was stored, not its canonical form (facets in
+/// ascending order).
+#[test]
+fn undo_gives_back_a_surface_that_was_not_in_canonical_form() {
+    let mut design = three_tier_design();
+    let id = design.tier_ids[0];
+    let finish = SurfaceFinish::of_grade(SurfaceGrade::Mirror);
+    let stored = TierSurface {
+        finish: SurfaceFinish::IDEAL,
+        facets: vec![(24.0, finish), (0.0, finish)],
+    };
+    design.tier_surfaces.insert(id, stored.clone());
+    let mut history = History::new();
+    history
+        .apply(
+            &mut design,
+            Edit::SetTierSurface {
+                index: 0,
+                surface: Some(TierSurface::of_tier(finish)),
+            },
+        )
+        .expect("surface applies");
+
+    assert!(history.undo(&mut design).unwrap());
+    assert_eq!(
+        design.tier_surfaces.get(&id),
+        Some(&stored),
+        "facet positions come back in the order they were stored"
+    );
+}
+
+/// The same for a blank crystal axis plan, which a new edit drops on the way in.
+#[test]
+fn undo_gives_back_a_blank_crystal_axis_plan() {
+    let mut design = three_tier_design();
+    let stored = CrystalAxisPlan {
+        rule: None,
+        origin: PlanRuleOrigin::Design,
+        reason: String::new(),
+    };
+    assert!(stored.is_blank());
+    design.crystal_axis_plan = Some(stored.clone());
+    let mut history = History::new();
+    history
+        .apply(&mut design, Edit::SetCrystalAxisPlan { plan: None })
+        .expect("the plan clears");
+    assert_eq!(design.crystal_axis_plan, None);
+
+    assert!(history.undo(&mut design).unwrap());
+    assert_eq!(design.crystal_axis_plan, Some(stored));
 }

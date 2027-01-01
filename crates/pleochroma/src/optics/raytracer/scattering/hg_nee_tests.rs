@@ -9,14 +9,14 @@
 use super::{
     super::{
         NUM_CHANNELS,
-        absorption::{channel_absorption_alphas_assigned, spectral_absorption},
+        absorption::{channel_absorption_alphas_solved, spectral_absorption},
         build_plane_soa,
         environment::{EnvironmentSource, sample_environment_for_nee},
         refraction::{RayMaterialContext, build_ray_wavelength_cache},
-        sampling::{NEE_ENV_DIR_U_STREAM, NEE_ENV_DIR_V_STREAM, hash_u32},
+        sampling::{NEE_ENV_DIR_U_STREAM, NEE_ENV_DIR_V_STREAM, unit_draw},
     },
     NeeContext, balance_heuristic, henyey_greenstein_phase,
-    hg_nee::{ShadowAlphas, nee_contribution_hg_scatter},
+    hg_nee::{NeeScatterPoint, ShadowAlphas, nee_contribution_hg_scatter},
 };
 use crate::{
     geometry::plane::GpuFacetPlane,
@@ -83,19 +83,16 @@ fn cube_face(w: Vec3) -> Vec3 {
 /// `cos_i`, `None` on total internal reflection. Fresnel's sine and tangent laws in `f64`, a
 /// different form from the amplitude coefficients `hg_nee::exit_transmittance` uses, so the oracle
 /// does not repeat the code under test.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::suboptimal_flops,
-    reason = "the oracle is the formula, written out in f64 and returned as f32"
-)]
 fn fresnel_t(n: f32, cos_i: f32) -> Option<(f32, f32)> {
     let (n, cos_i) = (f64::from(n), f64::from(cos_i));
-    let sin_i = (1.0 - cos_i * cos_i).max(0.0).sqrt();
+    let cos_i_sq = cos_i * cos_i;
+    let sin_i = (1.0 - cos_i_sq).max(0.0).sqrt();
     let sin_t = n * sin_i;
     if sin_t >= 1.0 {
         return None;
     }
-    let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
+    let sin_t_sq = sin_t * sin_t;
+    let cos_t = (1.0 - sin_t_sq).max(0.0).sqrt();
     let reflectance = if sin_i < 1e-6 {
         ((n - 1.0) / (n + 1.0)).powi(2)
     } else {
@@ -104,17 +101,18 @@ fn fresnel_t(n: f32, cos_i: f32) -> Option<(f32, f32)> {
         let r_p = (theta_i - theta_t).tan().powi(2) / (theta_i + theta_t).tan().powi(2);
         f64::midpoint(r_s, r_p)
     };
-    Some(((1.0 - reflectance.clamp(0.0, 1.0)) as f32, cos_t as f32))
+    Some((
+        crate::cast::f64_to_f32(1.0 - reflectance.clamp(0.0, 1.0)),
+        crate::cast::f64_to_f32(cos_t),
+    ))
 }
 
 /// The light sample `nee_contribution_hg_scatter` draws for `(rng_seed, bounce)`: the same
 /// two hashes on the NEE direction streams, through the same environment sampler.
 fn nee_draw(environment: EnvironmentSource<'_>, rng_seed: u32, bounce: u32) -> Option<(Vec3, f32)> {
-    let u0 =
-        (hash_u32(rng_seed ^ hash_u32(bounce ^ NEE_ENV_DIR_U_STREAM)) as f32) / 4_294_967_295.0;
-    let u1 =
-        (hash_u32(rng_seed ^ hash_u32(bounce ^ NEE_ENV_DIR_V_STREAM)) as f32) / 4_294_967_295.0;
-    sample_environment_for_nee(environment, u0, u1).map(|sample| (sample.dir, sample.pdf))
+    let u0 = unit_draw(rng_seed, bounce, NEE_ENV_DIR_U_STREAM);
+    let u1 = unit_draw(rng_seed, bounce, NEE_ENV_DIR_V_STREAM);
+    sample_environment_for_nee(environment, None, u0, u1).map(|sample| (sample.dir, sample.pdf))
 }
 
 /// The closed form of one NEE deposit from the origin of a cube-shaped stone.
@@ -213,7 +211,7 @@ fn shadow_alphas_follow_the_shadow_direction() {
         let theta = theta_deg.to_radians();
         let dir = about_c(theta, phi);
         let got = e_mode.at(dir);
-        let oracle = channel_absorption_alphas_assigned(&ctx, &cache, dir, true);
+        let oracle = channel_absorption_alphas_solved(&ctx, &cache, dir, true, None);
         assert_eq!(
             got.map(f32::to_bits),
             oracle.map(f32::to_bits),
@@ -267,7 +265,7 @@ fn isotropic_material_alphas_do_not_depend_on_the_shadow_direction() {
     let cache = build_ray_wavelength_cache(&ctx);
     // Directions oblique to every axis (the eigen-polarisation construction the isotropic
     // branch reuses is a geometric no-op here, but it still needs a well-defined basis).
-    let reference = channel_absorption_alphas_assigned(&ctx, &cache, about_c(0.9, 1.3), false);
+    let reference = channel_absorption_alphas_solved(&ctx, &cache, about_c(0.9, 1.3), false, None);
     assert!(
         reference.iter().any(|a| *a > 1e-3),
         "premise: the material absorbs somewhere in the visible ({reference:?})"
@@ -316,20 +314,22 @@ const BOUNCE: u32 = 1;
 fn run(call: &Call<'_>, alphas: ShadowAlphas<'_>) -> [f32; NUM_CHANNELS] {
     let mut deposit = [0.0f32; NUM_CHANNELS];
     nee_contribution_hg_scatter(
-        call.nee,
+        &NeeScatterPoint {
+            nee: call.nee,
+            n_inside_hero: call.n_hero,
+            scatter_point: Vec3::ZERO,
+            scatter_dir_in: call.k_in,
+            rng_seed: call.rng_seed,
+            bounce: BOUNCE,
+            shadow_alphas: alphas,
+            facet_finishes: &[],
+        },
         &LAMBDAS,
-        call.n_hero,
-        Vec3::ZERO,
-        call.k_in,
         call.material.scattering_g,
-        call.rng_seed,
-        BOUNCE,
         call.stokes,
         &mut deposit,
-        alphas,
         call.material.scattering_sigma_s,
         call.material.absorption_path_scale,
-        &[],
     );
     deposit
 }
@@ -352,9 +352,11 @@ fn deposit_pays_the_shadow_direction_alphas_over_the_full_distance() {
     let nee = NeeContext {
         environment,
         plane_soa: &soa,
-        tools: &[],
+        tools: crate::geometry::tool::PreparedTools::none(),
         enabled: true,
         edge_band: None,
+        sun_key_dir: None,
+        spectral_bases: ctx.lambdas.map(crate::renderer::env_map::SpectralBasis::at),
     };
     let n_hero = cache.n_o_ch[0];
     let oracle = Oracle {
@@ -368,7 +370,7 @@ fn deposit_pays_the_shadow_direction_alphas_over_the_full_distance() {
     // The camera ray through the table: along the optic axis, where the extraordinary
     // mode's coefficient is the ordinary one.
     let k_in = Vec3::new(0.05, -1.0, 0.02).normalize();
-    let old_alphas = channel_absorption_alphas_assigned(&ctx, &cache, k_in, true);
+    let old_alphas = channel_absorption_alphas_solved(&ctx, &cache, k_in, true, None);
     let shadow = ShadowAlphas::AssignedMode {
         ctx: &ctx,
         cache: &cache,
@@ -389,7 +391,7 @@ fn deposit_pays_the_shadow_direction_alphas_over_the_full_distance() {
         let draw =
             nee_draw(environment, call.rng_seed, BOUNCE).expect("a 4x2 uniform map always samples");
         let distance = HALF / draw.0.abs().max_element();
-        let shadow_alphas = channel_absorption_alphas_assigned(&ctx, &cache, draw.0, true);
+        let shadow_alphas = channel_absorption_alphas_solved(&ctx, &cache, draw.0, true, None);
         let Some(expected) = oracle.deposit(k_in, draw, &shadow_alphas, distance) else {
             assert!(
                 got.iter().all(|v| v.to_bits() == 0),

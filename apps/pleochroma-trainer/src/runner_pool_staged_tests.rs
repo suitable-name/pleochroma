@@ -188,7 +188,7 @@ fn cached_slot_finishes_while_an_unrelated_teacher_probe_is_pending() {
                 pending: 3,
                 shared: None,
             },
-            stages,
+            &stages,
             Some(&pool(2)),
         );
         assert_eq!(got.iter().map(|row| row.item).collect::<Vec<_>>(), [0, 1]);
@@ -214,8 +214,8 @@ fn bounded_staged_work_keeps_every_probe_and_canonical_order_across_pool_widths(
     let plans: Vec<_> = (0..12)
         .map(|item| ProbePlan {
             probes: vec![7, 2, 5],
-            probe_cost: (12 - item) as u64,
-            finish_cost: (item + 1) as u64,
+            probe_cost: u64::try_from(12 - item).unwrap(),
+            finish_cost: u64::try_from(item + 1).unwrap(),
         })
         .collect();
     let expected: Vec<_> = (0..12)
@@ -243,7 +243,7 @@ fn bounded_staged_work_keeps_every_probe_and_canonical_order_across_pool_widths(
                 pending,
                 shared: None,
             },
-            stages,
+            &stages,
             Some(&pool(width)),
         );
         assert_eq!(got, expected);
@@ -279,7 +279,7 @@ fn an_empty_probe_plan_preserves_nested_work_and_serial_fallback() {
                 pending: 1,
                 shared: None,
             },
-            stages,
+            &stages,
             pool.as_ref(),
         );
         assert_eq!(
@@ -319,7 +319,7 @@ fn a_worker_panic_reaches_the_caller_instead_of_stranding_dependencies() {
                 pending: 1,
                 shared: None,
             },
-            stages,
+            &stages,
             Some(&pool(1)),
         )
     }));
@@ -436,7 +436,7 @@ fn shared_budget_allows_streams_to_finish_and_tail_to_borrow_capacity() {
                             pending: 8,
                             shared: Some(budget),
                         },
-                        Synthetic {
+                        &Synthetic {
                             counters,
                             gated_item: None,
                             cancel_on_cached: false,

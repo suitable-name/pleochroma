@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import { GuideModel } from "../models/guide.slint";
 import { TouchButton } from "touch_button.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A shared amber "Stale: design
 // changed" chip for any analysis panel whose last result was computed against an
@@ -22,7 +23,7 @@ export component StaleBadge inherits Rectangle {
     // its own (e.g. Baseline compare has no one-click re-diff action yet) -- the
     // badge text alone still shows.
     in property <bool> show_recompute: true;
-    // The words of the badge and their tooltip; the Baseline strip says "Out of Date: Press Solve".
+    // The words of the badge and their tooltip.
     in property <string> text: "Stale: Design Changed";
     in property <string> hint: "This result was worked out for an earlier version of the design. It is kept for reference but may no longer describe the design as it is now.";
     // `false` while the worked-example guide locks whatever "Recompute" would run
@@ -48,7 +49,7 @@ export component StaleBadge inherits Rectangle {
 
         Rectangle {
             width: stale_text.preferred-width;
-            Tooltip { text: @markdown("\{root.hint}"); }
+            Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
             stale_text := Text {
                 text: root.text;
                 font-size: 10px;

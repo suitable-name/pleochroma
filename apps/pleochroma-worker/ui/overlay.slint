@@ -1,0 +1,132 @@
+// The one whole-window overlay of the coordinator window: the dimmed backdrop, the swallowed
+// clicks and wheel turns, Escape, and the keyboard focus. The pairing dialog, the first-run
+// wizard, "Add a coordinator" and the forget confirmation all sit on it, so they behave alike.
+//
+// Focus trap. The tree order is [fs: takes focus on open, handles Escape, holds the dialog] then
+// [tail: an invisible sentinel]. Tab after the last control of the dialog reaches `tail`, which
+// hands the focus back to `fs`, so Tab wraps into the dialog. Shift+Tab on `fs` (the first stop)
+// moves to `tail` with `backward` set, so `tail` keeps the focus for that one step; the next
+// Shift+Tab then reaches the last control of the dialog. Nothing outside the overlay is reached.
+//
+// While an overlay is open `app.slint` also sets `Shell.modal-open`; the shell then disables its
+// own controls.
+//
+// This file imports only the kit theme, so any dialog file can use it without a cycle with
+// `frame.slint`.
+import { Theme } from "@pleochroma-kit/theme.slint";
+
+// What the focus trap did, counted for the window checks (nothing else reads it). With an overlay
+// open, Tab and Shift+Tab must go round inside it: `wraps` counts Tab steps that came to the end
+// sentinel and went back to the first stop, `turns` counts Shift+Tab steps from the first stop to
+// the end sentinel, and `escapes` counts the times the focus reached the sentinel before the
+// overlay (it is pulled back at once), which only happens when the trap leaks backwards.
+export global OverlayProbe {
+    out property <int> wraps: 0;
+    out property <int> turns: 0;
+    out property <int> escapes: 0;
+    public function wrapped() { wraps += 1; }
+    public function turned() { turns += 1; }
+    public function escaped() { escapes += 1; }
+}
+
+export component Overlay inherits Rectangle {
+    /// The dimmed color behind the card.
+    in property <color> backdrop: Theme.overlay-backdrop;
+    /// True while the overlay (or a control inside it) has the keyboard focus.
+    out property <bool> has-focus: fs.has-focus;
+    /// Escape was pressed anywhere inside the overlay.
+    callback escaped();
+    /// The backdrop outside the card was clicked.
+    callback backdrop-clicked();
+    /// Return was pressed while the overlay's own scope has the focus (no button inside has
+    /// it): the dialog does what its main button does.
+    callback default-action();
+    /// True when a control inside takes the keyboard focus itself when it appears (the safe
+    /// button of a confirmation): the overlay then does not take it first.
+    in property <bool> inner-focus: false;
+
+    // True for the one step in which `tail` keeps the focus (Shift+Tab from `fs`).
+    property <bool> backward: false;
+
+    background: root.backdrop;
+    // `focus()` on the overlay takes the keyboard focus back to its own scope (after a click on
+    // a button inside).
+    forward-focus: fs;
+
+    // The start sentinel: no size, no visuals, first in the tree order of the overlay. Shift+Tab
+    // from the first stop never reaches it (the first stop sends the focus to `tail` itself);
+    // if it does, the trap leaked backwards: the focus goes back in and the leak is counted.
+    head := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        changed has-focus => {
+            if head.has-focus {
+                OverlayProbe.escaped();
+                fs.focus();
+            }
+        }
+    }
+
+    // Swallows every click and wheel turn, so nothing behind the overlay reacts or scrolls.
+    TouchArea {
+        clicked => {
+            root.backdrop-clicked();
+        }
+        scroll-event(event) => {
+            return accept;
+        }
+    }
+
+    // The overlay takes the keyboard focus when it opens, so Tab starts inside the card. It
+    // covers the backdrop too, so it must not take the focus on a press: while a control inside
+    // has the focus, a press would only move the focus here and the first click on the backdrop
+    // would be swallowed.
+    fs := FocusScope {
+        focus-on-click: false;
+        init => {
+            if !root.inner-focus {
+                self.focus();
+            }
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escaped();
+                return accept;
+            }
+            if event.text == Key.Return && self.has-focus {
+                root.default-action();
+                return accept;
+            }
+            if event.text == Key.Backtab && self.has-focus {
+                root.backward = true;
+                OverlayProbe.turned();
+                tail.focus();
+                return accept;
+            }
+            return reject;
+        }
+
+        @children
+    }
+
+    // The end sentinel: no size, no visuals. (`fs.has-focus` does not change when a control inside
+    // has the focus, so it is true only on the first stop.)
+    tail := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        changed has-focus => {
+            if tail.has-focus {
+                if root.backward {
+                    root.backward = false;
+                } else {
+                    OverlayProbe.wrapped();
+                    fs.focus();
+                }
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! Zone geometry for the colour fit; the window code calls these functions.
+//! Zone geometry for the color fit; the window code calls these functions.
 //!
 //! The pieces, all pure and deterministic (fixed iteration caps, no randomness, no hashed
 //! collections in results):
@@ -24,14 +24,7 @@
 //! `locate::Located::point`), meant for a `ZonedAbsorption` with an identity frame. The forward
 //! tracer takes the zone geometry in the mesh frame too.
 
-#![allow(
-    clippy::needless_range_loop,
-    clippy::many_single_char_names,
-    clippy::suboptimal_flops,
-    clippy::type_complexity,
-    reason = "small dense numerics and index-parallel arrays read better as written"
-)]
-
+mod candidates;
 mod edit;
 mod fit;
 mod geometry;
@@ -44,7 +37,11 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_detached;
+#[cfg(test)]
 mod tests_pipeline;
+#[cfg(test)]
+mod tests_sorting;
 #[cfg(test)]
 mod tests_timing_refine;
 

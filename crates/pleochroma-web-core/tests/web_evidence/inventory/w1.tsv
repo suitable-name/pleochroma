@@ -1,0 +1,61 @@
+7e015b54e176a046	W1.p2	ED-167	material-step-usable	required	The render lesson's material step outlines a control the learner can use
+7e015b54e176a046	W1.p2	ED-167	outlined-controls-usable	required	No web step outlines a control that the lesson locks
+2d4442dcac5e938f	W1.p2	ED-168	render-lesson-names-real-controls	required	The render lesson names only controls the Render tab has
+e19ffe0b0d010122	W1.p2	ED-169	retarget-describes-browser-dialog	required	The retarget lessons describe the browser dialog's layout and buttons
+4bab8ec15104aa84	W1.p2	ED-170	tier-lessons-browser-words	required	The class A tier lessons show the browser's status words
+0cba1d65c936d9d3	W1.p2	ED-171	no-view-tab-locked	required	No browser view tab is locked by a lesson
+0cba1d65c936d9d3	W1.p2	ED-171	render-step-aligned	required	A Render tab step is aligned whatever the step allows
+0cba1d65c936d9d3	W1.p2	ED-171	web-view-keeps-locks	required	The web view keeps the lock groups of a step without a group edit
+35e50844594127cf	W1.p2	ED-071	no-lint-attribute-in-offer	required	The editor sources carry no lint attribute
+5829c5f6322d8de6	W1.p3	ED-463	offered-lessons-adapt	required	Every offered lesson adapts without a stale edit
+5829c5f6322d8de6	W1.p3	ED-463	control-overlays-unique	required	Every control overlay belongs to one lesson of the path
+5829c5f6322d8de6	W1.p3	ED-463	second-pass-matches	required	Control overlays of lessons without a first overlay still match
+403ce5cba07805c4	W1.p3	ED-464	no-step-waits-for-missing-view	required	No offered step waits for a view the browser has no tab for
+403ce5cba07805c4	W1.p3	ED-464	table-in-path-order	required	The offer table lists the learning path in its order
+c9d5c78fd1cebf0e	W1.p3	ED-465	tour-names-tutorials	required	The web tour says where the tutorials are
+c9d5c78fd1cebf0e	W1.p3	ED-465	phrase-list-complete	required	The desktop-only phrase list holds the words that had slipped through
+c9d5c78fd1cebf0e	W1.p3	ED-465	offered-lessons-free-of-desktop-words	required	No offered lesson names a desktop-only place
+b35015ad55c6d637	W1.p3	ED-466	render-tab-counts-quality-pill	required	The Render tab counts as the renderer its quality pill shows
+b35015ad55c6d637	W1.p3	ED-466	open-render-tab-any-engine	required	Opening the Render tab completes whatever renderer it shows
+b35015ad55c6d637	W1.p3	ED-466	render-steps-accept-either	required	The Open the Render tab steps accept either renderer
+8f3059f125c08789	W1.p3	ED-467	web-lines-spell-web-labels	required	Web lesson lines spell the web interface's labels
+8f3059f125c08789	W1.p3	ED-467	filter-lists-name-themselves	required	Each library filter list names itself in its first entry
+8f3059f125c08789	W1.p3	ED-467	library-lessons-name-real-labels	required	The library lessons name the screen's real labels and no desktop panel
+a3e465099d061b10	W1.p3	ED-468	class-a-has-no-overlay	required	No class A lesson has a lesson overlay
+a3e465099d061b10	W1.p3	ED-468	class-counts	required	Each offer class holds the counted number of lessons
+a3e465099d061b10	W1.p3	ED-468	library-rows	required	The library waits for exactly the lessons that use it
+95fd708512c0c140	W1.p3	ED-469	offer-follows-library	required	The offer follows the library alone
+95fd708512c0c140	W1.p3	ED-469	blocked-lessons-say-why	superseded	Every blocked lesson says why it is not offered
+95fd708512c0c140	W1.p3	ED-469	browser-starts-without-library	required	The browser starts without the library and a library lesson waits
+121321c2fd6636be	W1.p3	ED-470	lessons-built-once	required	The offered lessons are built once until the offer changes
+121321c2fd6636be	W1.p3	ED-470	generated-lesson-joins-cache	required	A generated lesson joins the cached offer and a refused one builds nothing
+d069d983329c9b2a	W1.p3	ED-471	no-order-dependent-edit	required	No overlay edit rewrites what another edit wrote
+10c4c5b5bc6b591e	W1.p3	ED-472	offer-through-web-guides	required	The offer is read through the web guides after the unused list went
+91438c8a09024037	W1.outside	X-GDW-1	groups-open-as-allowed	required	A step leaves exactly the groups it allows open
+91438c8a09024037	W1.outside	X-GDW-1	each-group-own-bit	required	Every lock group has its own bit
+91438c8a09024037	W1.outside	X-GDW-1	no-lint-attribute-in-runner	required	The guide runner holds no lint attribute
+b773e686f4dc6e8e	W1.outside	X-GDW-2	unfit-lesson-refused	required	A generated lesson that is not fit to run is refused
+8f8e9e6bc7a9b387	W1.outside	X-GDW-3	menu-paths-exist	required	Every menu path of the User Guide is a menu entry and it names every inspector tab
+8f8e9e6bc7a9b387	W1.outside	X-GDW-3	no-missing-feature-claimed	required	The User Guide names no missing feature the browser has
+ea4373297dd77130	W1.outside	X-GDW-5	tour-names-schedule-tab	required	The web tour names the Cutting Instructions tab the browser has
+61af7f1053c88168	W1.outside	X-GDW-6	worker-turns-anchored-tiers	required	The lesson's Optimize run turns anchored tiers on the Worker
+61af7f1053c88168	W1.outside	X-GDW-6	refused-with-switch-off	required	With Vary Anchored Tiers off the run is refused with the tab's reason
+61af7f1053c88168	W1.outside	X-GDW-6	switch-reaches-options	required	Vary Anchored Tiers reaches the optimizer options
+61af7f1053c88168	W1.outside	X-GDW-6	weights-report-aim	required	The weight boxes report the aim they match
+61af7f1053c88168	W1.outside	X-GDW-6	lesson-goals	required	The Optimize lesson waits for the tab and the weights
+61af7f1053c88168	W1.outside	X-GDW-6	lesson-offered	required	The Optimize lesson is offered with the browser's steps
+61af7f1053c88168	W1.outside	X-GDW-6	tick-follows-design	required	A new or template design returns the Vary Anchored Tiers tick to its default
+ebcfa14d62843869	W1.outside	X-GDW-7	lesson-offered	required	The User Guide lesson is offered with three browser steps
+ebcfa14d62843869	W1.outside	X-GDW-7	step-waits-for-dialog	required	Its second step waits for the User Guide dialog
+ebcfa14d62843869	W1.outside	X-GDW-7	do-it-opens-guide	required	Do It For Me opens the User Guide
+ebcfa14d62843869	W1.outside	X-GDW-7	named-headings-exist	required	Every User Guide section the lesson names is a heading
+69c61dba020b701a	W1.outside	X-GDW-8	goals-follow-color-edits	required	The color lesson's goals follow the browser's own color edits
+69c61dba020b701a	W1.outside	X-GDW-8	lesson-offered	required	The Color Variants lesson is offered on the Stone tab
+69c61dba020b701a	W1.outside	X-GDW-8	lessons-start-rich	required	The variant lessons sit in Materials and start from the Rich design
+0298ac04cb531c63	W1.other	X-RTA-3	unpinned-shift-checked	required	A Shift of a design with nothing pinned runs the desktop's check
+cf0a08e51a509467	W1.other	X-CSH-5	web-face-kerned	required	The web font face carries the kerning it was measured with
+cf0a08e51a509467	W1.other	X-CSH-5	kern-table-bounded	required	The kern table holds at most the pairs its format can state
+1550f4dec9362360	W1.other	X-VMD-1	sheet-carat-custom-gravity	required	A custom material's specific gravity gives the cutting sheet its carat
+1550f4dec9362360	W1.other	X-VMD-1	readout-and-sheet-agree	required	The yield readout and the sheet rate the same carat
+1550f4dec9362360	W1.other	X-VMD-1	web-figures-use-own-gravity	required	The browser's printed figures take the named material's own gravity
+1550f4dec9362360	W1.other	X-VMD-1	browser-readout-shows-carat	required	The browser's yield readout shows the carat of a custom material

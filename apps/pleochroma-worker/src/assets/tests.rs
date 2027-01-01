@@ -7,14 +7,11 @@ use super::*;
 use crate::{
     cli::ComputeMode,
     coordinator::{Coordinator, OwnLaneSetup, ViewerSession},
+    test_support::{TempDir, scene_in, unique_hdr},
 };
-use pleochroma::{
-    geometry::cuts::StandardGemCuts,
-    optics::{materials::GemMaterial, raytracer::LightingPreset},
-    renderer::{
-        env_map::{EnvironmentMap, HdrLimits, environment_from_hdr_bytes},
-        gpu_backend::GpuBackend,
-    },
+use pleochroma::renderer::{
+    env_map::{EnvironmentMap, HdrLimits, environment_from_hdr_bytes},
+    gpu_backend::GpuBackend,
 };
 use pleochroma_net::{
     SceneState,
@@ -30,28 +27,8 @@ use std::sync::{
 
 static UNIQUE: AtomicU64 = AtomicU64::new(0);
 
-/// A synthetic Radiance `.hdr` file whose content is unique to this call (the decoded
-/// registry is process-wide, so tests must never share a hash by accident).
-pub fn unique_hdr(width: u32, height: u32) -> Vec<u8> {
-    // An integer tag in the first texel: exactly representable in RGBE's 8-bit
-    // mantissa, so no two calls encode to the same bytes.
-    let tag = (UNIQUE.fetch_add(1, Ordering::Relaxed) % 250 + 1) as f32;
-    let pixels: Vec<image::Rgb<f32>> = (0..width * height)
-        .map(|i| {
-            let t = i as f32 / (width * height) as f32;
-            let first = if i == 0 { tag } else { t.mul_add(3.0, 0.1) };
-            image::Rgb([first, 0.2, (t * 9.0).sin().abs()])
-        })
-        .collect();
-    let mut out = Vec::new();
-    image::codecs::hdr::HdrEncoder::new(&mut out)
-        .encode(&pixels, width as usize, height as usize)
-        .unwrap();
-    out
-}
-
 /// The `HdrEnvironment` naming `bytes` (a `width x height` map).
-pub fn hdr_env(bytes: &[u8], width: u32, height: u32) -> HdrEnvironment {
+pub(super) fn environment_of(bytes: &[u8], width: u32, height: u32) -> HdrEnvironment {
     HdrEnvironment {
         content_hash: content_hash(bytes),
         width,
@@ -59,24 +36,17 @@ pub fn hdr_env(bytes: &[u8], width: u32, height: u32) -> HdrEnvironment {
     }
 }
 
-/// A fresh, empty directory under the system temp dir.
-pub fn temp_cache_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "pleochroma-assets-{name}-{}-{}",
-        std::process::id(),
-        UNIQUE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
-
 /// A `Read + Write` double: scripted input (then `WouldBlock` while a read timeout is
 /// set, EOF otherwise) and captured output.
 #[derive(Default)]
-struct Scripted {
+pub(super) struct Scripted {
     input: std::io::Cursor<Vec<u8>>,
-    out: Vec<u8>,
+    pub(super) out: Vec<u8>,
     timeout: bool,
+    /// The last value `set_read_timeout` received.
+    read_timeout: Option<std::time::Duration>,
+    /// Every value `set_write_timeout` received, in order.
+    write_timeouts: Vec<Option<std::time::Duration>>,
 }
 
 impl std::io::Read for Scripted {
@@ -101,48 +71,21 @@ impl std::io::Write for Scripted {
 impl crate::stream_emit::TimeoutRead for Scripted {
     fn set_read_timeout(&mut self, duration: Option<std::time::Duration>) -> std::io::Result<()> {
         self.timeout = duration.is_some();
+        self.read_timeout = duration;
         Ok(())
     }
 }
 
 impl crate::stream_emit::TimeoutWrite for Scripted {
-    fn set_write_timeout(&mut self, _: Option<std::time::Duration>) -> std::io::Result<()> {
+    fn set_write_timeout(&mut self, duration: Option<std::time::Duration>) -> std::io::Result<()> {
+        self.write_timeouts.push(duration);
         Ok(())
     }
 }
 
-fn scene(environment: SceneEnvironment) -> SceneState {
-    SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 4,
-        height: 4,
-        yaw: 0.4,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::Branching,
-        pitch: 0.3,
-        distance: 3.0,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        exposure: 1.0,
-        max_bounces: 4,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
-    }
+/// A 4 x 4 diamond scene lit by `environment`.
+fn scene_for(environment: SceneEnvironment) -> SceneState {
+    scene_in(environment, 4, 4)
 }
 
 /// A coordinator viewer session: an own lane (`own`), a worker port whose registry
@@ -174,8 +117,10 @@ fn session(
             },
             peer: None,
             label: None,
+            fingerprint: None,
             payload_encoding: PayloadEncoding::Raw,
             source_differs: false,
+            batch_credits: 0,
         };
         registry.insert(info, Box::new(near), None);
         listener.accept().unwrap().0
@@ -188,7 +133,8 @@ fn session(
         link: None,
         advertised: None,
         own_capability: None,
-        rates: Arc::default(),
+        own_generation: None,
+        timeouts: crate::serve::ConnectionTimeouts::default(),
     };
     (session, far)
 }
@@ -198,14 +144,14 @@ fn session(
 /// worker advertising `hdr`).
 #[test]
 fn the_policy_serves_hdr_where_a_lane_can_render_it_and_the_map_can_be_held() {
-    let dir = temp_cache_dir("policy");
-    let cache = Arc::new(AssetCache::open(&dir, 1 << 20).unwrap());
-    let hdr = scene(SceneEnvironment::Hdr(HdrEnvironment {
+    let dir = TempDir::new("assets-policy");
+    let cache = Arc::new(AssetCache::open(dir.path(), 1 << 20).unwrap());
+    let hdr = scene_for(SceneEnvironment::Hdr(HdrEnvironment {
         content_hash: [1; 32],
         width: 8,
         height: 4,
     }));
-    let studio = scene(SceneEnvironment::Studio);
+    let studio = scene_for(SceneEnvironment::Studio);
 
     assert_eq!(hdr_route(&studio, None, None), HdrRoute::NotHdr);
     assert_eq!(hdr_route(&hdr, Some(&cache), None), HdrRoute::Serve);
@@ -246,7 +192,6 @@ fn the_policy_serves_hdr_where_a_lane_can_render_it_and_the_map_can_be_held() {
         };
         assert_eq!(error.code, error_codes::UNSUPPORTED_REQUEST);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What a coordinator advertises: `hdr` with a cache and an HDR-capable lane (own, or a
@@ -306,7 +251,7 @@ fn a_coordinator_advertises_hdr_when_it_holds_assets_and_a_lane_renders_them() {
 #[test]
 fn a_registered_map_equals_a_local_decode_bit_for_bit() {
     let bytes = unique_hdr(32, 16);
-    let env = hdr_env(&bytes, 32, 16);
+    let env = environment_of(&bytes, 32, 16);
     let registered = decoded::decode_and_register(&env, &bytes).unwrap();
     let local: EnvironmentMap = environment_from_hdr_bytes(&bytes, HdrLimits::DEFAULT).unwrap();
     assert!(registered.bitwise_eq(&local));
@@ -326,7 +271,9 @@ fn a_registered_map_equals_a_local_decode_bit_for_bit() {
 #[test]
 fn a_float_asset_registers_the_bit_identical_map() {
     use pleochroma_net::messages::envmap_asset::{encode_envmap_asset, envmap_asset_hash};
-    let tag = (UNIQUE.fetch_add(1, Ordering::Relaxed) % 250 + 1) as f32;
+    // The call number itself (exact in an f32 up to 2^24 calls), never wrapped: the registry is
+    // process-wide, so no two calls may produce the same bytes.
+    let tag = (UNIQUE.fetch_add(1, Ordering::Relaxed) + 1) as f32;
     let texels: Vec<[f32; 3]> = (0..24_u32)
         .map(|i| {
             [
@@ -337,7 +284,7 @@ fn a_float_asset_registers_the_bit_identical_map() {
         })
         .collect();
     let bytes = encode_envmap_asset(6, 4, &texels).unwrap();
-    let env = hdr_env(&bytes, 6, 4);
+    let env = environment_of(&bytes, 6, 4);
     assert_eq!(env.content_hash, envmap_asset_hash(6, 4, &texels).unwrap());
 
     let registered = decoded::decode_and_register(&env, &bytes).unwrap();
@@ -354,24 +301,24 @@ fn a_float_asset_registers_the_bit_identical_map() {
 /// with the studio rig.
 #[test]
 fn tracing_an_unresolved_hdr_scene_never_falls_back_to_the_studio_rig() {
-    let unresolved = scene(SceneEnvironment::Hdr(HdrEnvironment {
+    let unresolved = scene_for(SceneEnvironment::Hdr(HdrEnvironment {
         content_hash: [0xEE; 32],
         width: 8,
         height: 4,
     }));
     let result = std::panic::catch_unwind(|| resolved_hdr_map(&unresolved));
     assert!(result.is_err());
-    assert!(resolved_hdr_map(&scene(SceneEnvironment::Studio)).is_none());
+    assert!(resolved_hdr_map(&scene_for(SceneEnvironment::Studio)).is_none());
 }
 
 /// A map already in the on-disk cache (but not decoded in this process) is resolved
 /// without asking the client: nothing but at most heartbeats is written.
 #[test]
 fn a_map_in_the_disk_cache_is_resolved_without_need_asset() {
-    let dir = temp_cache_dir("disk");
-    let cache = AssetCache::open(&dir, 1 << 24).unwrap();
+    let dir = TempDir::new("assets-disk");
+    let cache = AssetCache::open(dir.path(), 1 << 24).unwrap();
     let bytes = unique_hdr(16, 8);
-    let env = hdr_env(&bytes, 16, 8);
+    let env = environment_of(&bytes, 16, 8);
     cache.put(&env.content_hash, &bytes).unwrap();
 
     let mut stream = Scripted::default();
@@ -383,6 +330,7 @@ fn a_map_in_the_disk_cache_is_resolved_without_need_asset() {
             cadence_ms: 100,
             hdr: &env,
         },
+        &crate::serve::ConnectionTimeouts::default(),
     )
     .unwrap();
     let Fetched::Ready(map) = fetched else {
@@ -399,14 +347,138 @@ fn a_map_in_the_disk_cache_is_resolved_without_need_asset() {
             "unexpected {event:?}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Resolving a map bounds its own writes and then puts the connection's standing write timeout
+/// back, never "blocking": `ensure_environment` and `ensure_held` alike.
+#[test]
+fn resolving_a_map_restores_the_standing_write_timeout() {
+    let dir = TempDir::new("assets-standing");
+    let cache = Arc::new(AssetCache::open(dir.path(), 1 << 24).unwrap());
+    let bytes = unique_hdr(16, 8);
+    let env = environment_of(&bytes, 16, 8);
+    cache.put(&env.content_hash, &bytes).unwrap();
+    let pending = || Pending {
+        request_id: 5,
+        cadence_ms: 100,
+        hdr: &env,
+    };
+    let timeouts = crate::serve::ConnectionTimeouts::default();
+    let standing = Some(timeouts.standing_write);
+
+    let mut stream = Scripted::default();
+    ensure_environment(&mut stream, &cache, pending(), &timeouts).unwrap();
+    assert_eq!(stream.write_timeouts.len(), 2, "its own bound, then back");
+    assert_eq!(stream.write_timeouts.last(), Some(&standing));
+
+    let mut stream = Scripted::default();
+    ensure_held(&mut stream, &cache, pending(), false, &timeouts).unwrap();
+    assert_eq!(stream.write_timeouts.len(), 2, "its own bound, then back");
+    assert_eq!(stream.write_timeouts.last(), Some(&standing));
+}
+
+/// A held asset owns its bytes as a plain field (no cache handle, no lazy
+/// re-read): with the cache dropped and its files gone from the disk, the asset still gives the
+/// bytes it was resolved with, and the decoded map of the own lane stays.
+#[test]
+fn a_held_asset_reads_its_bytes_without_the_cache() {
+    let dir = TempDir::new("assets-held-alone");
+    let cache = Arc::new(AssetCache::open(dir.path(), 1 << 24).unwrap());
+    let bytes = unique_hdr(16, 8);
+    let env = environment_of(&bytes, 16, 8);
+    cache.put(&env.content_hash, &bytes).unwrap();
+    let mut stream = Scripted::default();
+    let timeouts = crate::serve::ConnectionTimeouts::default();
+    let Fetched::Ready(held) = ensure_held(
+        &mut stream,
+        &cache,
+        Pending {
+            request_id: 5,
+            cadence_ms: 100,
+            hdr: &env,
+        },
+        true,
+        &timeouts,
+    )
+    .unwrap() else {
+        panic!("the cached map is held");
+    };
+
+    drop(cache);
+    for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        if entry.path().is_file() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    assert_eq!(held.bytes().as_slice(), bytes.as_slice());
+    assert_eq!(held.content_hash(), env.content_hash);
+    let map = held.map().expect("the own lane's decoded map is held");
+    assert_eq!((map.width(), map.height()), (16, 8));
+}
+
+/// While a request waits for its HDR map, a `PING` gets its `PONG` and a request is refused with
+/// `REQUEST_IN_FLIGHT` in its own reply family, naming its id: nothing is ignored.
+#[test]
+fn a_message_during_the_wait_for_a_map_is_answered_not_ignored() {
+    use pleochroma_net::messages::{
+        Cancel, ClientMessage, TiltCurvesRequest, TiltCurvesResponse, read_stream_event,
+        write_message,
+    };
+
+    let dir = TempDir::new("assets-in-flight");
+    let cache = AssetCache::open(dir.path(), 1 << 24).unwrap();
+    let bytes = unique_hdr(16, 8);
+    let env = environment_of(&bytes, 16, 8);
+    let mut input = Vec::new();
+    write_message(&mut input, &ClientMessage::Ping { nonce: 3 }).unwrap();
+    write_message(
+        &mut input,
+        &ClientMessage::TiltCurvesRequest(Box::new(TiltCurvesRequest {
+            request_id: 9,
+            scene: scene_for(SceneEnvironment::Studio),
+            model_version: pleochroma::color::metrics::FIGURE_MODEL_VERSION,
+        })),
+    )
+    .unwrap();
+    // The cancel of the waiting request ends the wait, so no asset is needed.
+    write_message(&mut input, &ClientMessage::Cancel(Cancel { request_id: 5 })).unwrap();
+    let mut stream = Scripted {
+        input: std::io::Cursor::new(input),
+        ..Scripted::default()
+    };
+
+    let fetched = ensure_environment(
+        &mut stream,
+        &cache,
+        Pending {
+            request_id: 5,
+            cadence_ms: 100,
+            hdr: &env,
+        },
+        &crate::serve::ConnectionTimeouts::default(),
+    )
+    .unwrap();
+    assert!(matches!(fetched, Fetched::Superseded(None)));
+
+    let mut written = std::io::Cursor::new(stream.out);
+    let (need, _) = read_stream_event(&mut written).unwrap();
+    assert!(matches!(need, StreamEvent::NeedAsset { .. }), "{need:?}");
+    let (pong, _) = read_stream_event(&mut written).unwrap();
+    assert_eq!(pong, StreamEvent::Pong { nonce: 3 });
+    match crate::test_support::wire::read_reply::<_, TiltCurvesResponse>(&mut written) {
+        TiltCurvesResponse::Error(error) => {
+            assert_eq!(error.code, error_codes::REQUEST_IN_FLIGHT);
+            assert_eq!(error.request_id, Some(9));
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }
 
 /// The studio environment a worker builds carries the scene's surface glare, and an
 /// HDR map ignores it (reads back as the unscaled `1.0`).
 #[test]
 fn environment_source_carries_the_scenes_surface_glare() {
-    let mut studio = scene(SceneEnvironment::Studio);
+    let mut studio = scene_for(SceneEnvironment::Studio);
     studio.surface_glare = 0.0;
     let env = environment_source(&studio, None);
     assert_eq!(env.surface_glare().to_bits(), 0.0f32.to_bits());
@@ -430,7 +502,7 @@ fn environment_source_carries_the_scenes_surface_glare() {
 /// it exactly as the viewer's own render does, like the studio rig.
 #[test]
 fn environment_source_lights_an_hdr_map_at_the_scenes_exposure() {
-    let mut state = scene(SceneEnvironment::Studio);
+    let mut state = scene_for(SceneEnvironment::Studio);
     state.exposure = 2.75;
     assert_eq!(
         environment_source(&state, None).exposure().to_bits(),
@@ -455,7 +527,7 @@ fn environment_source_turns_an_hdr_map_by_the_scenes_orientation() {
 
     let bytes = unique_hdr(16, 8);
     let map = environment_from_hdr_bytes(&bytes, HdrLimits::DEFAULT).unwrap();
-    let mut state = scene(SceneEnvironment::Studio);
+    let mut state = scene_for(SceneEnvironment::Studio);
     state.yaw = 0.4;
     assert!(
         environment_source(&state, Some(&map))
@@ -489,7 +561,7 @@ fn environment_source_turns_an_hdr_map_by_the_scenes_orientation() {
 /// The studio environment a worker builds carries the scene's head-shadow radius.
 #[test]
 fn environment_source_carries_the_scenes_head_shadow() {
-    let mut studio = scene(SceneEnvironment::Studio);
+    let mut studio = scene_for(SceneEnvironment::Studio);
     assert_eq!(studio.head_shadow_deg.to_bits(), 16.0f32.to_bits());
     assert_eq!(
         environment_source(&studio, None)
@@ -511,4 +583,216 @@ fn environment_source_carries_the_scenes_head_shadow() {
             .to_bits(),
         24.0f32.to_bits()
     );
+}
+
+/// The lighting of a traced frame has its zenith at the viewer under the Grading
+/// tray and in the Contrast view, at two tilts and a table-down pose, whatever the roll and the
+/// pan, and over the table under a lighting that describes a room and with an HDR map. Fails if
+/// `environment_for` hands out the light fixed to the stone or turns it about something else.
+#[test]
+fn a_tilted_frame_is_lit_about_its_camera() {
+    use crate::test_support::{tilted_scene, to_the_eye};
+    use glam::Vec3;
+    use pleochroma::optics::raytracer::LightingPreset;
+
+    let axis_of = |scene: &SceneState, map: Option<&EnvironmentMap>| {
+        let camera = crate::render_core::scene_camera(scene).unwrap();
+        environment_for(scene, map, TrayRef::default(), &camera).sky_axis()
+    };
+    for preset in [LightingPreset::IsoHemisphere, LightingPreset::Aset] {
+        for pitch in [0.9, 1.4, -0.9] {
+            let mut scene = tilted_scene(preset);
+            scene.pitch = pitch;
+            let want = to_the_eye(scene.yaw, pitch);
+            assert!((want - Vec3::Y).length() > 0.1, "premise: tilted");
+            let axis = axis_of(&scene, None);
+            assert!((axis - want).length() < 1e-6, "{preset:?} {pitch}: {axis}");
+            (scene.camera_roll, scene.camera_pan) = (0.7, [0.3, -0.2]);
+            let moved = axis_of(&scene, None);
+            assert!((moved - want).length() < 1e-6, "roll and pan: {moved}");
+        }
+    }
+    for preset in [LightingPreset::LightTent, LightingPreset::Daylight] {
+        assert_eq!(axis_of(&tilted_scene(preset), None), Vec3::Y, "{preset:?}");
+    }
+    let map = environment_from_hdr_bytes(&unique_hdr(16, 8), HdrLimits::DEFAULT).unwrap();
+    let scene = tilted_scene(LightingPreset::Aset);
+    assert_eq!(
+        axis_of(&scene, Some(&map)),
+        Vec3::Y,
+        "an HDR map does not turn"
+    );
+}
+
+/// The wait for a requested map as the loop sees it: the client's messages and the waits.
+fn wait_for_map(
+    messages: &[pleochroma_net::messages::ClientMessage],
+    waits: &fetch::Waits,
+) -> (Fetched<Vec<u8>>, Vec<u8>) {
+    let dir = TempDir::new("assets-wait");
+    let cache = AssetCache::open(dir.path(), 1 << 24).unwrap();
+    let bytes = unique_hdr(16, 8);
+    let env = environment_of(&bytes, 16, 8);
+    let mut input = Vec::new();
+    for message in messages {
+        pleochroma_net::messages::write_message(&mut input, message).unwrap();
+    }
+    let mut stream = Scripted {
+        input: std::io::Cursor::new(input),
+        ..Scripted::default()
+    };
+    let fetched = fetch::request_within(
+        &mut stream,
+        &cache,
+        Pending {
+            request_id: 5,
+            cadence_ms: 100,
+            hdr: &env,
+        },
+        waits,
+        crate::blocks::clock::SystemClock,
+    )
+    .unwrap();
+    (fetched, stream.out)
+}
+
+/// The wait for a map ends at its deadline however busy the client keeps the
+/// connection: a `PING` before the cancel is not read first.
+#[test]
+fn a_client_that_keeps_sending_messages_cannot_extend_the_wait_for_a_map() {
+    use pleochroma_net::messages::{Cancel, ClientMessage, read_stream_event};
+    let waits = fetch::Waits {
+        asset: std::time::Duration::ZERO,
+        heartbeat: std::time::Duration::from_secs(3600),
+        idle: std::time::Duration::from_secs(300),
+        write: std::time::Duration::from_secs(10),
+        replies: crate::serve::ConnectionTimeouts::default()
+            .replies(std::time::Duration::from_secs(10)),
+    };
+    let (fetched, out) = wait_for_map(
+        &[
+            ClientMessage::Ping { nonce: 1 },
+            ClientMessage::Cancel(Cancel { request_id: 5 }),
+        ],
+        &waits,
+    );
+    let Fetched::Failed(error) = fetched else {
+        panic!("a wait whose time is up must fail, not go on reading");
+    };
+    assert_eq!(error.code, error_codes::ASSET_FAILED);
+    // Nothing but the request for the map was written: the ping was not even read.
+    let mut written = std::io::Cursor::new(out);
+    assert!(matches!(
+        read_stream_event(&mut written).unwrap().0,
+        StreamEvent::NeedAsset { .. }
+    ));
+    assert!(read_stream_event(&mut written).is_err());
+}
+
+/// The heartbeat is written when it is due, also while the client's messages arrive
+/// back to back.
+#[test]
+fn the_heartbeat_is_written_while_the_client_keeps_sending_messages() {
+    use pleochroma_net::messages::{Cancel, ClientMessage, read_stream_event};
+    let waits = fetch::Waits {
+        asset: std::time::Duration::from_secs(3600),
+        heartbeat: std::time::Duration::ZERO,
+        idle: std::time::Duration::from_secs(300),
+        write: std::time::Duration::from_secs(10),
+        replies: crate::serve::ConnectionTimeouts::default()
+            .replies(std::time::Duration::from_secs(10)),
+    };
+    let (fetched, out) = wait_for_map(
+        &[
+            ClientMessage::Ping { nonce: 1 },
+            ClientMessage::Cancel(Cancel { request_id: 5 }),
+        ],
+        &waits,
+    );
+    assert!(matches!(fetched, Fetched::Superseded(None)));
+    let mut written = std::io::Cursor::new(out);
+    assert!(matches!(
+        read_stream_event(&mut written).unwrap().0,
+        StreamEvent::NeedAsset { .. }
+    ));
+    assert!(
+        matches!(
+            read_stream_event(&mut written).unwrap().0,
+            StreamEvent::Progress(_)
+        ),
+        "the heartbeat comes before the ping is answered"
+    );
+}
+
+/// The stream of an `ASSET` message for `bytes` under `hash`: the header is already read.
+fn asset_on_the_wire(
+    bytes: &[u8],
+    hash: &pleochroma_net::messages::ContentHash,
+) -> (Scripted, pleochroma_net::messages::AssetHeader) {
+    use pleochroma_net::messages::{ClientMessage, read_message, write_asset_message_with_hash};
+    let mut input = Vec::new();
+    write_asset_message_with_hash(&mut input, bytes, hash).unwrap();
+    let mut cursor = std::io::Cursor::new(input);
+    let ClientMessage::Asset(header) = read_message::<_, ClientMessage>(&mut cursor).unwrap()
+    else {
+        panic!("an ASSET message");
+    };
+    let stream = Scripted {
+        input: cursor,
+        ..Scripted::default()
+    };
+    (stream, header)
+}
+
+/// The one reader of an uploaded asset verifies it, bounds the whole payload by a
+/// deadline, and puts the connection's read timeout back.
+#[test]
+fn an_uploaded_asset_is_read_verified_and_the_read_timeout_is_put_back() {
+    let bytes = unique_hdr(16, 8);
+    let (mut stream, header) = asset_on_the_wire(&bytes, &content_hash(&bytes));
+    let idle = std::time::Duration::from_millis(321);
+    let read = fetch::read_within(
+        &mut stream,
+        &header,
+        std::time::Duration::from_secs(60),
+        idle,
+    );
+    assert_eq!(read.unwrap().unwrap(), bytes);
+    assert_eq!(
+        stream.read_timeout,
+        Some(idle),
+        "the connection's own idle bound is armed again, not the production constant"
+    );
+
+    let (mut stream, header) = asset_on_the_wire(&bytes, &[7; 32]);
+    let sentence = fetch::read_within(
+        &mut stream,
+        &header,
+        std::time::Duration::from_secs(60),
+        idle,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_ne!(sentence, "");
+}
+
+/// The payload has one deadline for the whole exchange; when it is used up the
+/// connection ends instead of reading on.
+#[test]
+fn an_asset_payload_that_outlives_its_deadline_ends_the_connection() {
+    let bytes = unique_hdr(16, 8);
+    let (mut stream, header) = asset_on_the_wire(&bytes, &content_hash(&bytes));
+    let idle = std::time::Duration::from_secs(300);
+    assert!(fetch::read_within(&mut stream, &header, std::time::Duration::ZERO, idle).is_err());
+}
+
+/// The budget of a payload is its base plus its length at the floor rate.
+#[test]
+fn the_payload_budget_grows_with_the_length_at_the_floor_rate() {
+    let base = payload_budget(0);
+    assert_eq!(
+        payload_budget(PAYLOAD_MIN_RATE * 10),
+        base + std::time::Duration::from_secs(10)
+    );
+    assert!(payload_budget(u64::from(u32::MAX)) > base);
 }

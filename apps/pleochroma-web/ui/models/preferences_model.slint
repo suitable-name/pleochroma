@@ -1,0 +1,47 @@
+// The browser's Preferences: whether the dialog (Edit > Preferences..., Ctrl+,) is open,
+// the Simple | Advanced interface switch the dialog and the header pill share, the Larger
+// Handles switch under Direct Manipulation, and the Interface Scale combo and High Contrast
+// switch under Appearance. The dialog itself is `ui/components/preferences_dialog.slint`; the
+// pill is `ui/components/mode_switch.slint`.
+//
+// This file imports nothing: `guide_model.slint` imports this model, never the other way
+// round.
+export global PreferencesModel {
+    in-out property <bool> dialog-open: false;
+    // `true` shows only the controls most designs need (Simple); `false` shows every control
+    // (Advanced). Rust owns the stored value: it sets this at start-up from the stored
+    // preferences and whenever `simple-mode-picked` is raised. The pill and the dialog's
+    // Interface section read it.
+    in-out property <bool> simple-mode: true;
+    // The user picked Simple (`true`) or Advanced (`false`) on the pill or in the dialog.
+    // Rust stores the choice, updates `simple-mode` and raises `interface_mode_changed` only
+    // when the mode changed.
+    callback simple-mode-picked(bool);
+    // `true` draws and grabs the Solid tab's drag handles larger ("Larger Handles" under
+    // Direct Manipulation). Rust owns the stored value: it sets this at start-up from the
+    // stored preferences and on every change of the switch.
+    in-out property <bool> large-handles: false;
+    // The Larger Handles switch changed (`large-handles` already holds its new value). Rust
+    // stores the choice, sets `ManipulateModel.handle-scale` and asks the views to redraw.
+    callback large-handles-changed(bool);
+    // The Interface Scale choices ("Automatic", then one per offered percentage), filled by
+    // Rust at start-up.
+    in property <[string]> ui-scale-labels;
+    // Which of `ui-scale-labels` is chosen. Rust sets it at start-up from the stored
+    // preferences; the combo writes it and raises `ui-scale-chosen`.
+    in-out property <int> ui-scale-index;
+    // The Interface Scale combo picked the entry at this index. Rust stores the change,
+    // applies the new scale in the window and redraws.
+    callback ui-scale-chosen(int);
+    // `true` draws the page in the high-contrast palette (near-black surfaces, white text and
+    // bright accents; the kit `Theme.high-contrast`). Rust owns the stored value: it sets this
+    // at start-up from the stored preferences and on every change of the switch.
+    in-out property <bool> high-contrast: false;
+    // The High Contrast switch changed (`high-contrast` already holds its new value). Rust
+    // stores the choice, switches the kit `Theme`'s palette, asks the views to replan in that
+    // palette and raises `high_contrast_changed`.
+    callback high-contrast-changed(bool);
+    // The Preferences dialog opened: Rust re-reads the stored Faceting Machine into
+    // `FacetingMachineModel`.
+    callback dialog-open-changed();
+}

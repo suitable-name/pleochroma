@@ -205,10 +205,9 @@ impl Design {
             {
                 Err(whole_design())
             }
-            Edit::SetMeta {
-                gear_reference_angle,
-                ..
-            } if forward && !gear_reference_angle.is_finite() => Err(whole_design()),
+            Edit::SetGearIndexOffset { teeth } if forward && !teeth.is_finite() => {
+                Err(whole_design())
+            }
             Edit::SetSchedule {
                 gear_teeth,
                 symmetry_order,

@@ -1,5 +1,5 @@
 //! Storage for `diagram_solid_hull` -- see
-//! `Database::migrate_diagram_solid_hull_table`'s doc comment (in `super::migrations`)
+//! `DIAGRAM_SOLID_HULL_TABLE_SQL` (in `super::migrations::schema`)
 //! for why this is a side table keyed by `entry_id` rather than columns on
 //! `diagram_details`, and `crate::model::solid_hull` for the types this module encodes
 //! into it.
@@ -123,13 +123,9 @@ mod tests {
     use super::*;
     use crate::model::entry::FacetingDiagramEntry;
 
-    /// An in-memory database: nothing is written to disk, so the returned path is empty and
-    /// `cleanup` removes nothing.
-    fn temp_db() -> (Database, std::path::PathBuf) {
-        (
-            Database::new(Some(":memory:")).unwrap(),
-            std::path::PathBuf::new(),
-        )
+    /// An in-memory database: nothing is written to disk, so there is no file to remove.
+    fn temp_db() -> Database {
+        Database::new(Some(":memory:")).unwrap()
     }
 
     fn add_entry(db: &Database, label: &str) -> i64 {
@@ -155,14 +151,9 @@ mod tests {
         }
     }
 
-    fn cleanup(db: Database, path: &std::path::Path) {
-        drop(db);
-        std::fs::remove_file(path).ok();
-    }
-
     #[test]
     fn save_and_read_round_trip() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         let a = add_entry(&db, "a");
         let b = add_entry(&db, "b");
         let hull_a = sample_hull(1.0);
@@ -175,13 +166,11 @@ mod tests {
         assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![a, b]);
         assert_eq!(map[&a], hull_a);
         assert_eq!(map[&b], hull_b);
-
-        cleanup(db, &path);
     }
 
     #[test]
     fn version_mismatch_reads_as_missing() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         let a = add_entry(&db, "a");
         let hull_a = sample_hull(1.0);
         db.save_solid_hull(a, &hull_a, 100).unwrap();
@@ -201,8 +190,6 @@ mod tests {
         db.save_solid_hull(a, &hull_a, 101).unwrap();
         let map = db.solid_hulls_for(&[a]).unwrap();
         assert_eq!(map[&a], hull_a);
-
-        cleanup(db, &path);
     }
 
     /// Overwrites a stored row's blob and vertex count behind the model's back.
@@ -218,7 +205,7 @@ mod tests {
 
     #[test]
     fn corrupt_rows_read_as_missing() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         let good = add_entry(&db, "good");
         let non_finite = add_entry(&db, "nan");
         let truncated = add_entry(&db, "truncated");
@@ -239,27 +226,22 @@ mod tests {
             .solid_hulls_for(&[good, non_finite, truncated, bad_length])
             .unwrap();
         assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![good]);
-
-        cleanup(db, &path);
     }
 
     #[test]
     fn cascade_on_entry_delete() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         let a = add_entry(&db, "a");
         db.save_solid_hull(a, &sample_hull(1.0), 100).unwrap();
         assert!(db.solid_hulls_for(&[a]).unwrap().contains_key(&a));
 
         db.delete_diagram_entry(a).unwrap();
         assert!(db.solid_hulls_for(&[a]).unwrap().is_empty());
-
-        cleanup(db, &path);
     }
 
     #[test]
     fn invalid_foreign_key_fails() {
-        let (db, path) = temp_db();
+        let db = temp_db();
         assert!(db.save_solid_hull(99_999, &sample_hull(1.0), 100).is_err());
-        cleanup(db, &path);
     }
 }

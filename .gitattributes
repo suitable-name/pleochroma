@@ -6,3 +6,11 @@
 # (the 5 nm CIE table cites the checksum of the 1 nm file).
 data/**/*.csv -text
 crates/pleochroma/data/**/*.csv -text
+
+# The catalogue and variant data are text with LF endings on every platform (the build embeds them).
+crates/pleochroma/data/**/*.toml text eol=lf
+
+# The font files and their license text are third-party files; their bytes stay as committed
+# (the tests of pleochroma-text and pleochroma-web-core check them byte for byte).
+crates/pleochroma-text/fonts/** -text
+apps/pleochroma-web/ui/fonts/** -text

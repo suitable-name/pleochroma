@@ -1,5 +1,6 @@
 import { Theme } from "../../theme.slint";
 import { KitIcon } from "icons.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // Parts of the Render tab: a quality tile, a row name, a small action button and a summary row.
 
@@ -26,7 +27,6 @@ export component KitQualityTile inherits Rectangle {
     accessible-checked: root.on;
     accessible-action-default => { root.picked(); }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     tile_fs := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -59,6 +59,7 @@ export component KitQualityTile inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.picked(); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // The name of a row of a card. It shows `text`; a screen reader reads `full` (the control's
@@ -74,7 +75,7 @@ export component KitRowName inherits Rectangle {
     accessible-role: AccessibleRole.text;
     accessible-label: root.full != "" ? root.full : root.text;
     accessible-description: root.hint;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     Text {
         width: 100%;
         height: 100%;
@@ -104,17 +105,19 @@ export component KitRowAction inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-label: root.label != "" ? root.label : root.text;
     accessible-description: root.hint;
+    // Where the keyboard is, as the variant cards report it.
+    accessible-item-selected: act_fs.has-focus;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     act_fs := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
+            // A button locked while it holds the focus takes no press.
+            if root.enabled && (event.text == Key.Space || event.text == Key.Return) {
                 root.clicked();
                 return accept;
             }
@@ -135,6 +138,7 @@ export component KitRowAction inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // A row of a summary: an icon, a name with an optional status dot, what it is set to and an
@@ -147,6 +151,8 @@ export component KitSummaryRow inherits HorizontalLayout {
     in property <string> action;
     in property <string> action_label;
     in property <string> action_hint;
+    // False while a guide step locks the action: the button is disabled and never fires.
+    in property <bool> action_enabled: true;
     callback action_clicked();
 
     height: 44px;
@@ -188,7 +194,12 @@ export component KitSummaryRow inherits HorizontalLayout {
             text: root.action;
             label: root.action_label;
             hint: root.action_hint;
-            clicked => { root.action_clicked(); }
+            enabled: root.action_enabled;
+            clicked => {
+                if root.action_enabled {
+                    root.action_clicked();
+                }
+            }
         }
     }
 }

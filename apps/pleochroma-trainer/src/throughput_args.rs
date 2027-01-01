@@ -77,7 +77,7 @@ impl Args {
         cfg.algo = Algorithm::Imitation;
         cfg.corpus_mode = true;
         cfg.universal_spectrum = true;
-        cfg.fixed_target = "Diamond".to_owned();
+        "Diamond".clone_into(&mut cfg.fixed_target);
         cfg.train_fidelity = pleochroma_cut_core::optimize::ObjectiveFidelity::Fast;
         cfg.full_fidelity_frac = 0.0;
         cfg.objectives = ObjectiveSampling::Mixed;

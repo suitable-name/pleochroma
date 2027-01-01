@@ -77,9 +77,13 @@ fn every_band_sits_inside_its_range_for_any_usable_index() {
 }
 
 #[test]
-fn a_crown_slider_spans_15_to_55_and_has_no_band() {
+fn a_crown_slider_spans_5_to_55_and_has_no_band() {
     let slider = angle_slider(AngleSide::Crown, QUARTZ);
-    assert_eq!((slider.range.min, slider.range.max), (5.0, 55.0));
+    assert_eq!((CROWN_MIN_DEG, CROWN_MAX_DEG), (5.0, 55.0));
+    assert_eq!(
+        (slider.range.min, slider.range.max),
+        (CROWN_MIN_DEG, CROWN_MAX_DEG)
+    );
     assert_eq!(slider.band, None);
     assert_eq!(slider.range.step, 0.05);
     assert_eq!(slider.range.mark, 0.5);
@@ -97,6 +101,11 @@ fn an_unusable_index_gives_no_critical_angle_and_no_band() {
 
 #[test]
 fn the_plus_two_preset_is_always_safe_and_never_loses_margin_to_rounding() {
+    // The Safe margin is the cut-core rule's own constant, not a copy.
+    assert_eq!(
+        SAFE_MARGIN_DEG,
+        pleochroma_cut_core::optics_hints::SAFE_MARGIN_DEG
+    );
     for step in 0..150 {
         let n_d = f64::from(step).mul_add(0.01, 1.40);
         let presets = angle_presets(AngleSide::Pavilion, n_d, "Test");
@@ -117,6 +126,41 @@ fn the_plus_two_preset_is_always_safe_and_never_loses_margin_to_rounding() {
             "n={n_d}"
         );
     }
+}
+
+#[test]
+fn the_plus_two_preset_is_safe_at_the_full_index() {
+    let mut rounded_gap = 0_usize;
+    for k in 0..200_000_u32 {
+        let n = f64::from(k).mul_add(1e-6, 1.5);
+        let plus_two = angle_presets(AngleSide::Pavilion, n, "Test")
+            .into_iter()
+            .find(|entry| entry.label.starts_with("Critical Angle + 2"))
+            .expect("a Critical Angle + 2 preset");
+        assert_eq!(
+            windowing_risk(-plus_two.value_deg, n),
+            Risk::Safe,
+            "n={n}: {}",
+            plus_two.value_deg
+        );
+        // The four-decimal index text the menu used to read can pick a step one lower than
+        // the full index needs: the gap the numeric index removes.
+        let rounded_text = format!("{n:.4}");
+        let Ok(rounded) = rounded_text.parse::<f64>() else {
+            panic!("{rounded_text:?} is a number");
+        };
+        let old = angle_presets(AngleSide::Pavilion, rounded, "Test")
+            .into_iter()
+            .find(|entry| entry.label.starts_with("Critical Angle + 2"))
+            .expect("a Critical Angle + 2 preset");
+        if windowing_risk(-old.value_deg, n) != Risk::Safe {
+            rounded_gap += 1;
+        }
+    }
+    assert!(
+        rounded_gap > 0,
+        "the four-decimal text loses the Safe margin for some index"
+    );
 }
 
 #[test]
@@ -156,12 +200,20 @@ fn standard_for_diamond_is_the_middle_of_the_published_window() {
 }
 
 #[test]
-fn standard_for_a_low_index_stone_is_raised_to_the_safe_margin() {
+fn standard_for_quartz_is_the_middle_of_the_low_index_window() {
     // Quartz: critical 40.35, the low-index window 42.5 to 45.5, middle 44.0 is already +3.6, so
     // its standard is not raised.
     let quartz = angle_presets(AngleSide::Pavilion, QUARTZ, "Quartz");
     assert!((quartz[0].value_deg - 44.0).abs() < 1e-9);
     assert!(!quartz[0].reason.contains("Raised"));
+    assert_eq!(
+        quartz[0].reason,
+        "The middle of the usual 42.5\u{b0} to 45.5\u{b0} range for low-index stones such as quartz."
+    );
+}
+
+#[test]
+fn standard_for_fluorite_is_raised_to_the_safe_margin() {
     // Fluorite: critical 44.2, the same window, whose middle 44.0 is below the critical angle.
     let presets = angle_presets(AngleSide::Pavilion, FLUORITE, "Fluorite");
     let standard = &presets[0];
@@ -232,16 +284,18 @@ fn a_material_without_a_name_reads_as_this_stone() {
 
 #[test]
 fn menu_text_by_side_name_is_empty_for_an_unknown_side() {
+    assert_eq!(AngleSide::from_name("Girdle"), None);
+    assert_eq!(AngleSide::from_name(""), None);
+    assert_eq!(AngleSide::from_name("Pavilion"), Some(AngleSide::Pavilion));
+    let pavilion = AngleSide::from_name("Pavilion");
     assert_eq!(
-        angle_presets_for("Girdle", "1.5440", "Quartz"),
+        pavilion.map(|side| angle_presets(side, 1.544, "Quartz")),
+        Some(angle_presets(AngleSide::Pavilion, 1.544, "Quartz"))
+    );
+    assert_eq!(
+        angle_presets(AngleSide::Pavilion, f64::NAN, "Quartz"),
         no_presets()
     );
-    assert_eq!(angle_presets_for("", "1.5440", "Quartz"), no_presets());
-    assert_eq!(
-        angle_presets_for("Pavilion", "1.5440", "Quartz"),
-        angle_presets(AngleSide::Pavilion, 1.544, "Quartz")
-    );
-    assert_eq!(angle_presets_for("Pavilion", "", "Quartz"), no_presets());
 }
 
 // ---- value and text -------------------------------------------------------------
@@ -283,13 +337,29 @@ fn up_and_down_step_a_plain_number_by_the_given_amount() {
     assert_eq!(stepped_angle_text("41.2", -0.1).as_deref(), Some("41.10"));
     assert_eq!(stepped_angle_text(" 41.2 ", 1.0).as_deref(), Some("42.20"));
     assert_eq!(stepped_angle_text("41.2", 0.01).as_deref(), Some("41.21"));
-    assert_eq!(stepped_angle_text("-41.2", -0.1).as_deref(), Some("-41.30"));
-    // A blank field steps from 0, so a new tier can be stepped from the start.
+    // Negative text steps its magnitude: Down makes the shown number smaller.
+    assert_eq!(stepped_angle_text("-41.2", -0.1).as_deref(), Some("-41.10"));
+    // A blank field steps from 0 on the crown side; Down stops at zero.
     assert_eq!(stepped_angle_text("", 0.1).as_deref(), Some("0.10"));
-    assert_eq!(stepped_angle_text("  ", -0.1).as_deref(), Some("-0.10"));
+    assert_eq!(stepped_angle_text("  ", -0.1).as_deref(), Some("0.00"));
     // The result is the plain number the field reads back.
     let text = stepped_angle_text("41.07", 0.1).expect("a plain number steps");
     assert_eq!(read_angle_field(&text), AngleField::Degrees(41.17));
+    // A number typed with more decimals steps at the precision it was typed at.
+    assert_eq!(stepped_angle_text("12.345", 0.1).as_deref(), Some("12.445"));
+    assert_eq!(
+        stepped_angle_text("12.345", -0.1).as_deref(),
+        Some("12.245")
+    );
+    assert_eq!(
+        stepped_angle_text("-12.345", 0.1).as_deref(),
+        Some("-12.445")
+    );
+    // More than twelve decimals are rounded to twelve.
+    assert_eq!(
+        stepped_angle_text("0.1234567890123", 0.0).as_deref(),
+        Some("0.123456789012")
+    );
 }
 
 #[test]
@@ -306,11 +376,20 @@ fn stepping_does_not_drift_over_many_presses() {
 }
 
 #[test]
-fn stepping_through_zero_keeps_the_side_of_a_negative_text() {
-    assert_eq!(stepped_angle_text("-0.10", 0.1).as_deref(), Some("-0.00"));
-    assert_eq!(stepped_angle_text("0.10", -0.1).as_deref(), Some("0.00"));
+fn stepping_never_crosses_zero() {
+    assert_eq!(stepped_angle_text("-0.05", -0.05).as_deref(), Some("-0.00"));
+    assert_eq!(stepped_angle_text("-0.00", 0.05).as_deref(), Some("-0.05"));
+    assert_eq!(stepped_angle_text("-0.00", -0.05).as_deref(), Some("-0.00"));
+    assert_eq!(stepped_angle_text("0.03", -0.05).as_deref(), Some("0.00"));
+    assert_eq!(stepped_angle_text("-41.2", 0.1).as_deref(), Some("-41.30"));
     assert_eq!(stepped_angle_text("0", 0.004).as_deref(), Some("0.00"));
-    assert_eq!(stepped_angle_text("-0.004", 0.0).as_deref(), Some("-0.00"));
+    // A typed number below the default precision keeps its decimals and its minus.
+    assert_eq!(stepped_angle_text("-0.004", 0.0).as_deref(), Some("-0.004"));
+    assert_eq!(
+        stepped_angle_text("-0.004", -0.1).as_deref(),
+        Some("-0.000")
+    );
+    assert_eq!(stepped_angle_text("-0.004", 0.1).as_deref(), Some("-0.104"));
 }
 
 #[test]
@@ -338,86 +417,150 @@ fn the_field_reads_numbers_calculations_relations_and_junk() {
     }
 }
 
-#[test]
-fn the_margin_bar_is_told_a_plain_pavilion_angle_is_a_pavilion() {
-    let pavilion = Some(AngleSide::Pavilion);
-    assert_eq!(margin_preview_text(pavilion, "41.2"), "-41.2");
-    assert_eq!(margin_preview_text(pavilion, " 41.2 "), "-41.2");
-    assert_eq!(margin_preview_text(pavilion, "-41.2"), "-41.2");
-    // A calculation is worked out first, never prefixed as text.
-    assert_eq!(margin_preview_text(pavilion, "41.5+0.3"), "-41.8");
-    // Zero, junk and relations are passed through.
-    assert_eq!(margin_preview_text(pavilion, "0"), "0");
-    assert_eq!(margin_preview_text(pavilion, "abc"), "abc");
-    assert_eq!(margin_preview_text(pavilion, "=P1-2"), "=P1-2");
-    // Other sides are left alone.
-    assert_eq!(margin_preview_text(Some(AngleSide::Crown), "34.5"), "34.5");
-    assert_eq!(margin_preview_text(None, "41.2"), "41.2");
-}
-
 // ---- which tiers get a slider ----------------------------------------------------
 
 #[test]
 fn loaded_pavilion_and_crown_tiers_get_their_own_side() {
-    let pavilion = angle_slider_state("Pavilion", "41", "P1", QUARTZ).expect("a slider");
+    let pavilion = angle_slider_state(TierKind::Pavilion, "41", "P1", QUARTZ).expect("a slider");
     assert_eq!(pavilion.side, AngleSide::Pavilion);
     assert_eq!(pavilion.value_deg, Some(41.0));
     assert_eq!(pavilion.slider.range.min, 30.0);
-    let crown = angle_slider_state("Crown", "34.5", "C1", QUARTZ).expect("a slider");
+    let crown = angle_slider_state(TierKind::Crown, "34.5", "C1", QUARTZ).expect("a slider");
     assert_eq!(crown.side, AngleSide::Crown);
     assert_eq!(crown.slider.range.min, 5.0);
-    // The side of a loaded tier is the tier's, whatever its name or sign.
-    let odd = angle_slider_state("Crown", "-34.5", "P9", QUARTZ).expect("a slider");
-    assert_eq!(odd.side, AngleSide::Crown);
-    assert_eq!(odd.value_deg, Some(34.5));
+}
+
+#[test]
+fn a_loaded_crown_typed_negative_becomes_a_pavilion() {
+    let moved = angle_slider_state(TierKind::Crown, "-34.5", "C1", QUARTZ).expect("a slider");
+    assert_eq!(moved.side, AngleSide::Pavilion);
+    assert_eq!(moved.value_deg, Some(34.5));
+    let pavilion = angle_slider_state(TierKind::Pavilion, "41", "P1", QUARTZ).expect("a slider");
+    assert_eq!(pavilion.side, AngleSide::Pavilion);
 }
 
 #[test]
 fn girdle_flat_and_driven_tiers_have_no_slider() {
-    for kind in ["Girdle", "Horizontal", "Driven"] {
-        assert_eq!(angle_slider_state(kind, "30", "X", QUARTZ), None, "{kind}");
+    for kind in [TierKind::Girdle, TierKind::Horizontal, TierKind::Driven] {
+        assert_eq!(
+            angle_slider_state(kind, "30", "X", QUARTZ),
+            None,
+            "{kind:?}"
+        );
     }
 }
 
 #[test]
-fn a_relation_or_exactly_90_degrees_has_no_slider() {
-    assert_eq!(angle_slider_state("", "=P1-2", "", QUARTZ), None);
-    assert_eq!(angle_slider_state("Crown", "=P1-2", "", QUARTZ), None);
-    assert_eq!(angle_slider_state("", "90", "", QUARTZ), None);
-    assert_eq!(angle_slider_state("", "-90", "", QUARTZ), None);
-    assert_eq!(angle_slider_state("", "45+45", "", QUARTZ), None);
-    assert!(angle_slider_state("", "89.9", "", QUARTZ).is_some());
+fn an_unknown_kind_word_gives_no_slider() {
+    assert_eq!(TierKind::from_ui_name("Drivn"), None);
+    assert_eq!(TierKind::from_ui_name(""), Some(TierKind::New));
+    // A word the tier table never sends gives no slider rather than a crown one.
+    let spec = TierKind::from_ui_name("Drivn").map_or_else(SliderSpecData::default, |kind| {
+        angle_spec_data(kind, "34.5", "C1", QUARTZ)
+    });
+    assert_eq!(spec, SliderSpecData::default());
 }
 
 #[test]
-fn a_new_tier_is_a_pavilion_by_its_sign_or_its_name_otherwise_a_crown() {
+fn a_relation_or_exactly_90_degrees_has_no_slider() {
+    assert_eq!(angle_slider_state(TierKind::New, "=P1-2", "", QUARTZ), None);
+    assert_eq!(
+        angle_slider_state(TierKind::Crown, "=P1-2", "", QUARTZ),
+        None
+    );
+    assert_eq!(angle_slider_state(TierKind::New, "90", "", QUARTZ), None);
+    assert_eq!(angle_slider_state(TierKind::New, "-90", "", QUARTZ), None);
+    assert_eq!(angle_slider_state(TierKind::New, "45+45", "", QUARTZ), None);
+    assert!(angle_slider_state(TierKind::New, "89.9", "", QUARTZ).is_some());
+}
+
+#[test]
+fn an_angle_outside_the_slider_range_keeps_the_slider_shown_but_switched_off() {
+    // A new tier's blank field reads 0 degrees: below the crown slider's 5-degree floor.
+    let blank = angle_slider_state(TierKind::New, "0.0", "", QUARTZ).expect("a slider");
+    assert_eq!(blank.side, AngleSide::Crown);
+    assert_eq!(blank.value_deg, None);
+    let data = angle_spec_data(TierKind::New, "0.0", "", QUARTZ);
+    assert!(data.visible && !data.usable);
+    assert_eq!(data.value, 0.0);
+    assert_eq!(data.value_text, "");
+    // A draft beyond 90 degrees is outside the pavilion range too.
+    let over = angle_slider_state(TierKind::Pavilion, "95", "P1", QUARTZ).expect("a slider");
+    assert_eq!(over.value_deg, None);
+    let data = angle_spec_data(TierKind::Pavilion, "95", "P1", QUARTZ);
+    assert!(data.visible && !data.usable);
+    assert_eq!(data.value_text, "");
+    // Both ends of the range are inclusive and stay usable.
+    for (kind, text, expected) in [
+        (TierKind::Crown, "5", 5.0),
+        (TierKind::Crown, "55", 55.0),
+        (TierKind::Pavilion, "30", 30.0),
+        (TierKind::Pavilion, "55", 55.0),
+    ] {
+        let state = angle_slider_state(kind, text, "X", QUARTZ).expect("a slider");
+        assert_eq!(state.value_deg, Some(expected), "{kind:?} {text}");
+    }
+    // Just outside either end is off.
+    for (kind, text) in [
+        (TierKind::Crown, "4.99"),
+        (TierKind::Crown, "55.01"),
+        (TierKind::Crown, "89.9"),
+        (TierKind::Pavilion, "29.99"),
+        (TierKind::Pavilion, "55.01"),
+    ] {
+        let state = angle_slider_state(kind, text, "X", QUARTZ).expect("a slider");
+        assert_eq!(state.value_deg, None, "{kind:?} {text}");
+    }
+    // A high-index pavilion's band widens the range down to 25 degrees: 24.9 is still off.
+    assert!(angle_slider(AngleSide::Pavilion, DIAMOND).range.min < 30.0);
+    assert_eq!(
+        angle_slider_state(TierKind::Pavilion, "24.9", "P1", DIAMOND)
+            .expect("a slider")
+            .value_deg,
+        None
+    );
+    assert_eq!(
+        angle_slider_state(TierKind::Pavilion, "25", "P1", DIAMOND)
+            .expect("a slider")
+            .value_deg,
+        Some(25.0)
+    );
+}
+
+#[test]
+fn a_new_tier_takes_its_side_from_the_evaluated_angle() {
     let side = |text: &str, name: &str| {
-        angle_slider_state("", text, name, QUARTZ)
+        angle_slider_state(TierKind::New, text, name, QUARTZ)
             .expect("a slider")
             .side
     };
+    // The sign of the evaluated value decides, not the first character of the text.
+    assert_eq!(side("-41+82", ""), AngleSide::Crown);
+    assert_eq!(side("0-41", ""), AngleSide::Pavilion);
+    assert_eq!(side("-0.00", ""), AngleSide::Pavilion);
+    assert_eq!(side("41", "P1"), AngleSide::Pavilion);
+    // Unreadable text falls back to its leading minus.
+    assert_eq!(side("-", ""), AngleSide::Pavilion);
     assert_eq!(side("0.0", ""), AngleSide::Crown);
     assert_eq!(side("34", "C1"), AngleSide::Crown);
-    assert_eq!(side("41", "P1"), AngleSide::Pavilion);
     assert_eq!(side("41", "PF2"), AngleSide::Pavilion);
     assert_eq!(side("41", "Pavilion Main"), AngleSide::Pavilion);
     assert_eq!(side("-41", ""), AngleSide::Pavilion);
-    assert_eq!(side("-", ""), AngleSide::Pavilion);
     assert_eq!(side("34", "Star"), AngleSide::Crown);
 }
 
 #[test]
 fn unreadable_text_keeps_the_slider_but_switches_it_off() {
-    let state = angle_slider_state("Pavilion", "41.5+", "P1", QUARTZ).expect("a slider");
+    let state = angle_slider_state(TierKind::Pavilion, "41.5+", "P1", QUARTZ).expect("a slider");
     assert_eq!(state.value_deg, None);
-    let data = angle_spec_data("Pavilion", "41.5+", "P1", "1.5440");
+    let data = angle_spec_data(TierKind::Pavilion, "41.5+", "P1", 1.544);
     assert!(data.visible && !data.usable);
     assert_eq!(data.value_text, "");
 }
 
 #[test]
 fn a_calculation_is_shown_at_its_result() {
-    let state = angle_slider_state("Pavilion", "41.5+0.3", "P1", QUARTZ).expect("a slider");
+    let state = angle_slider_state(TierKind::Pavilion, "41.5+0.3", "P1", QUARTZ).expect("a slider");
     assert!((state.value_deg.expect("a value") - 41.8).abs() < 1e-9);
 }
 
@@ -425,9 +568,9 @@ fn a_calculation_is_shown_at_its_result() {
 
 #[test]
 fn the_pavilion_spec_carries_the_range_the_band_and_the_words() {
-    let data = angle_spec_data("Pavilion", "41.25", "P1", "1.5440");
+    let data = angle_spec_data(TierKind::Pavilion, "41.25", "P1", 1.544);
     assert!(data.visible && data.usable);
-    assert_eq!(data.side, "Pavilion");
+    assert_eq!(data.side, Some(AngleSide::Pavilion));
     assert_eq!(data.value, 41.25);
     assert_eq!(data.value_text, "41.25 degrees");
     assert_eq!((data.range.min, data.range.max), (30.0, 55.0));
@@ -437,16 +580,33 @@ fn the_pavilion_spec_carries_the_range_the_band_and_the_words() {
     assert!(data.note.contains("critical angle"), "{}", data.note);
 }
 
+/// Each material class names its own stones, and window edges print through one formatter.
+#[test]
+fn low_and_mid_index_reasons_name_their_own_window() {
+    let quartz = angle_presets(AngleSide::Pavilion, QUARTZ, "Quartz");
+    assert_eq!(
+        quartz[0].reason,
+        "The middle of the usual 42.5\u{b0} to 45.5\u{b0} range for low-index stones such as quartz."
+    );
+    let sapphire = angle_presets(AngleSide::Pavilion, SAPPHIRE, "Sapphire");
+    assert_eq!(
+        sapphire[0].reason,
+        "The middle of the usual 40\u{b0} to 43\u{b0} range for mid-index stones such as sapphire."
+    );
+    assert_eq!(window_edge_text(34.5), "34.5\u{b0}");
+    assert_eq!(window_edge_text(30.0), "30\u{b0}");
+}
+
 #[test]
 fn the_crown_spec_names_the_usual_range_instead_of_a_band() {
-    let colored = angle_spec_data("Crown", "34.5", "C1", "1.7620");
-    assert_eq!(colored.side, "Crown");
-    assert_eq!(colored.band, None);
+    let sapphire = angle_spec_data(TierKind::Crown, "34.5", "C1", 1.762);
+    assert_eq!(sapphire.side, Some(AngleSide::Crown));
+    assert_eq!(sapphire.band, None);
     assert_eq!(
-        colored.note,
-        "The usual crown range for colored stones is 30\u{b0} to 40\u{b0}."
+        sapphire.note,
+        "The usual crown range for mid-index stones such as sapphire is 30\u{b0} to 40\u{b0}."
     );
-    let diamond = angle_spec_data("Crown", "34.5", "C1", "2.4170");
+    let diamond = angle_spec_data(TierKind::Crown, "34.5", "C1", 2.417);
     assert_eq!(
         diamond.note,
         "The usual crown range for high-index stones such as diamond is 34\u{b0} to 35\u{b0}."
@@ -456,116 +616,18 @@ fn the_crown_spec_names_the_usual_range_instead_of_a_band() {
 #[test]
 fn a_hidden_slider_is_the_default_spec() {
     assert_eq!(
-        angle_spec_data("Girdle", "30", "", "1.5440"),
+        angle_spec_data(TierKind::Girdle, "30", "", 1.544),
         SliderSpecData::default()
     );
-    assert!(!angle_spec_data("", "=P1", "", "1.5440").visible);
+    assert!(!angle_spec_data(TierKind::New, "=P1", "", 1.544).visible);
 }
 
 #[test]
-fn a_missing_index_text_still_gives_a_working_slider_without_a_band() {
-    let data = angle_spec_data("Pavilion", "41", "P1", "");
+fn a_missing_index_still_gives_a_working_slider_without_a_band() {
+    let data = angle_spec_data(TierKind::Pavilion, "41", "P1", f64::NAN);
     assert!(data.visible && data.usable);
     assert_eq!(data.band, None);
     assert_eq!(data.note, "");
-}
-
-// ---- preform ----------------------------------------------------------------------------
-
-#[test]
-fn preform_ranges_follow_the_stone_units() {
-    let half_width = preform_slider(PreformField::HalfWidth, "1.20", "", "");
-    assert_eq!((half_width.range.min, half_width.range.max), (1.0, 3.0));
-    assert_eq!(half_width.value, Some(1.2));
-    assert!(half_width.usable && half_width.note.is_empty());
-    let ratio = preform_slider(PreformField::LengthOverWidth, "1.00", "", "");
-    assert_eq!((ratio.range.min, ratio.range.max), (1.0, 2.5));
-    let depth = preform_slider(PreformField::Depth, "1.5", "", "");
-    assert_eq!((depth.range.min, depth.range.max), (1.0, 3.5));
-    for slider in [&half_width, &ratio, &depth] {
-        assert_eq!(slider.range.step, 0.05);
-        assert_eq!(slider.range.fine_step, 0.01);
-    }
-}
-
-#[test]
-fn preform_fields_take_arithmetic_and_switch_off_on_junk() {
-    let sum = preform_slider(PreformField::Depth, "1.2+0.3", "", "");
-    assert!((sum.value.expect("a value") - 1.5).abs() < 1e-9);
-    assert!(sum.usable);
-    let junk = preform_slider(PreformField::Depth, "deep", "", "");
-    assert_eq!(junk.value, None);
-    assert!(!junk.usable);
-    let blank = preform_slider(PreformField::HalfWidth, "", "", "");
-    assert_eq!(blank.value, None);
-    assert!(!blank.usable);
-    let infinite = preform_slider(PreformField::HalfWidth, "inf", "", "");
-    assert_eq!(infinite.value, None);
-}
-
-#[test]
-fn the_y_offset_range_is_half_the_depth_in_millimetres() {
-    // Depth 1.5 units on a 6.5 mm girdle: 1.5 * 6.5 / 4 = 2.4375, rounded up to 2.5.
-    let slider = preform_slider(PreformField::YOffsetMm, "0.00", "1.5", "6.5");
-    assert_eq!((slider.range.min, slider.range.max), (-2.5, 2.5));
-    assert!(slider.usable && slider.note.is_empty());
-    assert_eq!(slider.range.mark, 0.5);
-    // A negative offset is a position inside the range.
-    let below = preform_slider(PreformField::YOffsetMm, "-1.25", "1.5", "6.5");
-    assert_eq!(below.value, Some(-1.25));
-    assert!(below.usable);
-    // The range grows with the depth and the girdle diameter.
-    let bigger = preform_slider(PreformField::YOffsetMm, "0", "3.0", "12");
-    assert_eq!(bigger.range.max, 9.0);
-}
-
-#[test]
-fn the_y_offset_slider_is_off_until_a_girdle_diameter_is_set() {
-    for girdle in ["", "unset", "0", "-4"] {
-        let slider = preform_slider(PreformField::YOffsetMm, "0.00", "1.5", girdle);
-        assert!(!slider.usable, "{girdle:?}");
-        assert_eq!(
-            slider.note,
-            "Set a Girdle Width (Yield section below) to use this slider."
-        );
-        assert_eq!(slider.value, Some(0.0));
-    }
-    let no_depth = preform_slider(PreformField::YOffsetMm, "0.00", "deep", "6.5");
-    assert!(!no_depth.usable);
-}
-
-#[test]
-fn preform_spec_data_maps_the_field_names() {
-    let data = preform_spec_data("half_width", "1.50", "1.5", "");
-    assert!(data.visible && data.usable);
-    assert_eq!(data.value, 1.5);
-    assert_eq!(data.value_text, "1.50");
-    assert_eq!(data.side, "");
-    assert_eq!(data.band, None);
-    assert_eq!((data.range.min, data.range.max), (1.0, 3.0));
-    assert!(preform_spec_data("depth", "1.5", "", "").visible);
-    assert!(preform_spec_data("length_over_width", "1", "", "").visible);
-    assert!(preform_spec_data("y_offset", "0", "1.5", "6.5").usable);
-    assert_eq!(
-        preform_spec_data("colour", "1", "", ""),
-        SliderSpecData::default()
-    );
-}
-
-#[test]
-fn preform_numbers_are_written_with_two_decimals() {
-    assert_eq!(format_slider_number(1.2), "1.20");
-    assert_eq!(format_slider_number(1.456), "1.46");
-    assert_eq!(format_slider_number(-1.25), "-1.25");
-    assert_eq!(format_slider_number(-0.001), "0.00");
-    assert_eq!(format_slider_number(0.0), "0.00");
-    // And it reads back.
-    for hundredths in -500..=500 {
-        let value = f64::from(hundredths) / 100.0;
-        let text = format_slider_number(value);
-        let read = eval_number(&text, None).expect("a number");
-        assert!((read - value).abs() < 1e-9, "{value} -> {text:?}");
-    }
 }
 
 #[test]

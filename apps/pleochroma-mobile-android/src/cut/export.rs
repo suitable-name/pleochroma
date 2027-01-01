@@ -35,8 +35,14 @@ pub(super) enum Kind {
 
 /// What the worker thread made.
 enum Ready {
-    Share(OutgoingFile),
-    Print { title: String, html: String },
+    Share {
+        file: OutgoingFile,
+        notice: Option<String>,
+    },
+    Print {
+        title: String,
+        html: String,
+    },
 }
 
 /// Starts making `kind` of the open design. A design without a current solve gets a
@@ -84,48 +90,74 @@ pub(super) fn start(window: &AppWindow, state: &Shared, kind: Kind) {
 
 /// Makes the file or the print job (on the worker thread).
 fn build(job: &SheetJob, kind: Kind) -> Result<Ready, String> {
-    match kind {
-        Kind::Sheet => job.html().map(|html| {
-            Ready::Share(OutgoingFile {
-                suggested_name: cutting::file_name(job.title(), "_cutting_sheet.html"),
-                mime: mime::HTML.to_owned(),
-                bytes: html.into_bytes(),
-            })
-        }),
-        // A design that does not close to a solid has no drawings for the template: the
-        // builder's reason is shown instead.
-        Kind::SheetPdf => job.pdf().map(|pdf| {
-            Ready::Share(OutgoingFile {
-                suggested_name: cutting::file_name(job.title(), "_cutting_sheet.pdf"),
-                mime: mime::PDF.to_owned(),
-                bytes: pdf,
-            })
-        }),
-        Kind::Print => job.html().map(|html| Ready::Print {
+    let share = |suffix: &str, mime: &str, bytes, notice| Ready::Share {
+        file: OutgoingFile {
+            suggested_name: cutting::file_name(job.title(), suffix),
+            mime: mime.to_owned(),
+            bytes,
+        },
+        notice,
+    };
+    Ok(match kind {
+        Kind::Sheet => share(
+            "_cutting_sheet.html",
+            mime::HTML,
+            job.html()?.into_bytes(),
+            None,
+        ),
+        Kind::SheetPdf => {
+            let pdf = job.pdf()?;
+            let notice = pdf.notice();
+            share("_cutting_sheet.pdf", mime::PDF, pdf.bytes, notice)
+        }
+        Kind::Print => Ready::Print {
             title: format!("{} Cutting Sheet", job.title()),
-            html,
-        }),
-        Kind::Diagram => job.diagram_png().map(|png| {
-            Ready::Share(OutgoingFile {
-                suggested_name: cutting::file_name(job.title(), "_diagram.png"),
-                mime: mime::PNG.to_owned(),
-                bytes: png,
-            })
-        }),
+            html: job.html()?,
+        },
+        Kind::Diagram => share("_diagram.png", mime::PNG, job.diagram_png()?, None),
+    })
+}
+
+/// Hands the result to the platform on the UI thread.
+fn deliver(window: &AppWindow, platform: &dyn Platform, built: Result<Ready, String>) {
+    let message = match built {
+        Ok(Ready::Share { file, notice }) => share_message(platform.share(file), notice),
+        Ok(Ready::Print { title, html }) => platform
+            .print_html(&title, &html)
+            .err()
+            .map(|error| error.message),
+        Err(message) => Some(message),
+    };
+    if let Some(message) = message {
+        toast::show(window, &message);
     }
 }
 
-/// Hands the result to the platform (on the UI thread) and reports a failure.
-fn deliver(window: &AppWindow, platform: &dyn Platform, built: Result<Ready, String>) {
-    let outcome: Result<(), PlatformError> = match built {
-        Ok(Ready::Share(file)) => platform.share(file),
-        Ok(Ready::Print { title, html }) => platform.print_html(&title, &html),
-        Err(message) => {
-            toast::show(window, &message);
-            return;
-        }
-    };
-    if let Err(error) = outcome {
-        toast::show(window, &error.message);
+/// A missing-character notice only applies once the platform accepts the file.
+fn share_message(outcome: Result<(), PlatformError>, notice: Option<String>) -> Option<String> {
+    match outcome {
+        Ok(()) => notice,
+        Err(error) => Some(error.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_successful_share_reports_missing_characters() {
+        let pdf = cutting::SheetPdf {
+            bytes: Vec::new(),
+            missing_characters: vec!['漢'],
+        };
+        let notice = pdf.notice().expect("a missing character");
+        assert_eq!(share_message(Ok(()), pdf.notice()), Some(notice));
+        assert_eq!(share_message(Ok(()), None), None);
+        let failed = Err(PlatformError::new("Sharing failed."));
+        assert_eq!(
+            share_message(failed, pdf.notice()).as_deref(),
+            Some("Sharing failed.")
+        );
     }
 }

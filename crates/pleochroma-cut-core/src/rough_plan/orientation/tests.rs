@@ -10,7 +10,8 @@ use super::{
 };
 use crate::{
     crystal_axis::{
-        CrystalOrientation, OrientationRule, OrientationRuleKind, RuleStrength, default_rule,
+        ColorPresetMemo, CrystalOrientation, OrientationRule, OrientationRuleKind, RuleStrength,
+        default_rule, preset_computes,
     },
     rough_plan::{
         fit::StonePose, piece::ASSIGNMENTS, placement::DesignPlacement, tree::assignment_axes,
@@ -349,6 +350,7 @@ fn the_row_says_followed_off_or_overridden() {
             &material,
             Some(&across),
             choice,
+            &ColorPresetMemo::default(),
         )
         .expect("a proper pose")
     };
@@ -392,12 +394,15 @@ fn the_row_says_followed_off_or_overridden() {
         &material,
         None,
         None,
+        &ColorPresetMemo::default(),
     )
     .expect("a proper pose");
     assert_eq!(plain.status, RuleStatus::NoRule);
     assert_eq!(plain.status.text(), "");
 }
 
+/// The biaxial color direction is pinned to its exact value (90 degrees), not to the range
+/// `acos` of a clamped value always lies in.
 #[test]
 fn a_biaxial_material_reports_the_color_direction() {
     let tanzanite = GemMaterial::by_name("Tanzanite").expect("a built-in material");
@@ -409,6 +414,7 @@ fn a_biaxial_material_reports_the_color_direction() {
         &tanzanite,
         None,
         None,
+        &ColorPresetMemo::default(),
     )
     .expect("a proper pose");
     let angle = row.color_direction_deg.expect("tanzanite is biaxial");
@@ -417,6 +423,36 @@ fn a_biaxial_material_reports_the_color_direction() {
     assert!((angle - 90.0).abs() < 1e-6, "{angle}");
 }
 
+/// A stone row with a color-named rule works the material's presets out once (the
+/// rule and the color direction read the one carried list), and its two readings agree.
+#[test]
+fn a_color_named_row_works_the_presets_out_once() {
+    let tanzanite = GemMaterial::by_name("Tanzanite").expect("a built-in material");
+    let blue = default_rule(&tanzanite).expect("tanzanite has a rule");
+    let rough = CrystalOrientation::from_angles(0.0, 0.0, Some(0.0));
+    let before = preset_computes();
+    let row = stone_orientation_row(
+        &rough,
+        &pose_of(2),
+        &DesignPlacement::IDENTITY,
+        &tanzanite,
+        Some(&blue),
+        None,
+        &ColorPresetMemo::default(),
+    )
+    .expect("a proper pose");
+    assert_eq!(preset_computes() - before, 1);
+    // Gamma is through the table here, so the blue direction (alpha) lies in the table plane.
+    let angle = row.color_direction_deg.expect("tanzanite is biaxial");
+    assert!((angle - 90.0).abs() < 1e-6, "{angle}");
+    assert!(
+        matches!(row.status, RuleStatus::Off { .. }),
+        "{:?}",
+        row.status
+    );
+}
+
+/// The exact reading of a rule (pose 0) differs from the box reading (best of four poses).
 #[test]
 fn an_exact_fit_is_judged_in_its_own_pose_not_in_the_best_box_pose() {
     let rough = CrystalOrientation::from_angles(90.0, 30.0, None);
@@ -449,6 +485,8 @@ fn an_exact_fit_is_judged_in_its_own_pose_not_in_the_best_box_pose() {
     }
 }
 
+/// A Required rule gives factor 0 (to every assignment) when the deviation cannot be
+/// measured, a Preferred one gives 1.
 #[test]
 fn a_required_rule_lets_nothing_through_that_it_cannot_measure() {
     let up = CrystalOrientation::from_angles(0.0, 0.0, None);
@@ -490,6 +528,7 @@ fn a_required_rule_lets_nothing_through_that_it_cannot_measure() {
     );
 }
 
+/// `table_directions` gives the axis and its opposite, and both rings of a tilt.
 #[test]
 fn the_table_normals_of_a_tight_cone_lie_on_both_sides_of_the_axis() {
     let slanted = CrystalOrientation::from_angles(37.0, 123.0, None);
@@ -526,6 +565,8 @@ fn the_table_normals_of_a_tight_cone_lie_on_both_sides_of_the_axis() {
     assert_eq!(normals(OrientationRuleKind::InTablePlane, 2.0).len(), 12);
 }
 
+/// The row asks the search's `ResolvedRule`, which folds a target tilt of 120 to 60; the
+/// rule's own raw test would put a stone at 60 degrees 60 degrees off.
 #[test]
 fn the_row_follows_the_search_in_folding_the_target_tilt() {
     let material = sapphire();
@@ -546,11 +587,14 @@ fn the_row_follows_the_search_in_folding_the_target_tilt() {
         &material,
         Some(&past),
         None,
+        &ColorPresetMemo::default(),
     )
     .expect("a proper pose");
     assert_eq!(row.status, RuleStatus::Followed, "{:?}", row.status);
 }
 
+/// 15.3 degrees off a 15 degree rule reads "16", 0.4 degrees off a zero tolerance "1"
+/// (plain `{:.0}` printed "15" and "0").
 #[test]
 fn an_off_row_never_rounds_down_to_the_tolerance() {
     assert_eq!(RuleStatus::Off { degrees: 15.3 }.text(), "16\u{b0} off");
@@ -558,6 +602,7 @@ fn an_off_row_never_rounds_down_to_the_tolerance() {
     assert_eq!(RuleStatus::Off { degrees: 90.0 }.text(), "90\u{b0} off");
 }
 
+/// The axis and confidence of a scan follow the area of its triangles, not its vertices.
 #[test]
 fn fit_to_crystal_length_of_a_surface_follows_its_area_not_its_vertex_count() {
     // A 10 x 10 x 12 box whose top face is a fine grid: most of its vertices lie in the top

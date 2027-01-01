@@ -1,0 +1,97 @@
+7a755c10218eaf33	W2.app	WEB-20	preferences-payload	required	Preferences survive a round trip and an older payload reads the defaults
+7a755c10218eaf33	W2.app	WEB-20	preferences-open-routes	required	The dialog opens from the Edit menu and Ctrl+, and every close route reports it closed
+7a755c10218eaf33	W2.app	WEB-20	snap-switch-is-the-pill	required	The Snap switch of Preferences is the same state as the Snap pill
+7a755c10218eaf33	W2.app	WEB-20	preferences-desktop-words	required	The browser Preferences use the desktop words, which lessons may say
+f3108b2ac2fc60e9	W2.app	WEB-21	simple-is-default	required	A browser without a stored choice starts in Simple, and picking the lit mode changes nothing
+f3108b2ac2fc60e9	W2.app	WEB-21	interface-switch-drawn	required	The Simple or Advanced switch is in the header and in Preferences with the desktop words
+f3108b2ac2fc60e9	W2.app	WEB-21	guide-reads-interface	required	Lessons see the interface mode the browser shows
+cd165b6d3af4638b	W2.app	WEB-22	parked-controls-behind-advanced	required	Every control Simple hides is behind the advanced switch, with the desktop note
+cd165b6d3af4638b	W2.app	WEB-22	lessons-allow-named-parked	required	A web step naming a parked control allows the advanced group
+cd165b6d3af4638b	W2.app	WEB-22	advanced-in-use-note	required	The Optimize tab and the render panel show the Advanced note when a hidden setting is changed
+5290dc7d2d5fc59d	W2.app	WEB-23	colors-come-from-theme	required	Every browser color comes from the kit theme
+5290dc7d2d5fc59d	W2.app	WEB-23	high-contrast-picture	required	The solid picture follows High Contrast as the desktop theme does, and a change redraws it
+5290dc7d2d5fc59d	W2.app	WEB-23	high-contrast-words-and-fact	required	The High Contrast words are the desktop's
+e2dbee0a35f3f2bb	W2.app	WEB-24	scale-math	required	The scale factor, physical viewport and raster cap follow the chosen scale
+e2dbee0a35f3f2bb	W2.app	WEB-24	stored-scale-sanitised	required	An unknown stored scale reads as Automatic
+e2dbee0a35f3f2bb	W2.app	WEB-24	scale-rules-shared	required	The scale choices are the shared rules
+b219fbfbdb8ae101	W2.app	WEB-25	handle-rules-shared	required	The handle scale and selection hint are the shared rules
+b219fbfbdb8ae101	W2.app	WEB-25	larger-handles-stored-and-drawn	required	Larger Handles persists and scales the handle markers
+b219fbfbdb8ae101	W2.app	WEB-25	larger-handles-fact	required	Lessons see Larger Handles and its words are the desktop's
+a2ff7451961e27a3	W2.app	WEB-26	command-core-shared	required	The palette search behaves the same from the editor crate
+a2ff7451961e27a3	W2.app	WEB-26	blocked-row-first-reason	required	A blocked command row carries the first failing reason
+7b4bdf7f87cadb37	W2.app	WEB-27	web-command-table	required	The browser command ids are unique
+7b4bdf7f87cadb37	W2.app	WEB-27	blocked-command-reason	required	The palette quotes why a command is blocked
+7b4bdf7f87cadb37	W2.app	WEB-27	menu-items-are-commands	required	Every menu item is a palette command
+7b4bdf7f87cadb37	W2.app	WEB-27	palette-shortcuts	required	Ctrl+K and the Edit menu open the palette and every shortcut is listed
+bf532523028530ae	W2.app	WEB-28	glossary-core-shared	required	The manual glossary parser and filter behave the same from the editor crate
+bf532523028530ae	W2.app	WEB-28	chapter-references-removed	required	Chapter references are removed from glossary texts
+23cbb2321e201338	W2.app	WEB-29	real-glossary-parses	required	The shipped manual appendix parses in the browser and is deployed with the page
+23cbb2321e201338	W2.app	WEB-29	glossary-dialog-words	required	The browser Glossary dialog uses the desktop words
+6c9729279f9601df	W2.app	WEB-30	interface-lesson-offered	required	The interface lesson is offered with a browser overlay
+6c9729279f9601df	W2.app	WEB-30	interface-lesson-judged	required	Its steps are met by the browser switch
+88c6b7450e02c88e	W2.app	WEB-31	contrast-lesson-offered	required	The High Contrast lesson is offered with a browser overlay
+88c6b7450e02c88e	W2.app	WEB-31	contrast-lesson-judged	required	Its step waits for the switch and the closed dialog
+7260d466fa1eea7d	W2.app	WEB-32	scale-lesson-offered	required	The Interface Scale lesson is offered and speaks of no restart
+7260d466fa1eea7d	W2.app	WEB-32	scale-lesson-judged	required	Its step waits for the choice and the closed dialog
+ed542efc9003be6f	W2.app	WEB-33	handles-lesson-offered	required	The Larger Handles lesson is offered with a browser overlay
+ed542efc9003be6f	W2.app	WEB-33	handles-lesson-judged	required	Its step reads the browser fact
+45dc89e01eb5d58b	W2.app	WEB-34	palette-lesson-offered	required	The command palette lesson is offered and listed, without desktop shortcuts
+45dc89e01eb5d58b	W2.app	WEB-34	palette-lesson-quotes-reason	required	The lesson quotes the Solid tab reason the palette shows
+45dc89e01eb5d58b	W2.app	WEB-34	palette-lesson-judged	required	Its step waits for the palette and the Diagram tab
+b7f2f51af9e292ed	W2.app	WEB-35	glossary-lesson-offered	required	The glossary lesson is offered without hover notes or the manual
+b7f2f51af9e292ed	W2.app	WEB-35	glossary-lesson-judged	required	Its step is met by a search, not by opening
+7a755c10218eaf33	W2.app	WEB-20	preferences-stored-and-restored	required	A choice is stored at once and the next page load reads it
+7a755c10218eaf33	W2.app	WEB-20	preferences-locked-by-lesson	required	A step that locks the advanced group locks the menu item and Ctrl+,
+7a755c10218eaf33	W2.app	WEB-20	preferences-words-not-desktop-only	required	Preferences words are no longer desktop only and the remaining desktop settings are
+7a755c10218eaf33	W2.app	WEB-20	preferences-documented	required	The shortcut list, User Guide and README name the dialog
+f3108b2ac2fc60e9	W2.app	WEB-21	interface-goal-judged	required	A goal waiting for an interface is judged from the fact
+f3108b2ac2fc60e9	W2.app	WEB-21	interface-switch-one-state	required	The pill and the two Preferences choices are one switch
+f3108b2ac2fc60e9	W2.app	WEB-21	interface-choice-stored	required	The picked mode is stored and restored
+f3108b2ac2fc60e9	W2.app	WEB-21	interface-switch-locked	required	The pill is locked while a step locks the advanced group
+f3108b2ac2fc60e9	W2.app	WEB-21	keep-look-follows-mode	required	Keep the Design's Look takes its default from the mode at start only
+f3108b2ac2fc60e9	W2.app	WEB-21	interface-documented	required	The User Guide and README describe Simple and Advanced
+cd165b6d3af4638b	W2.app	WEB-22	history-views-follow-mode	required	The History tab's Advanced views follow the mode and a lesson on the page
+cd165b6d3af4638b	W2.app	WEB-22	advanced-note-on-tabs-and-dialogs	required	The Preform, Tier and Stone tabs and Retarget show the note for a hidden value
+cd165b6d3af4638b	W2.app	WEB-22	advanced-note-design-settings	required	Design Settings shows the note for a hidden value
+cd165b6d3af4638b	W2.app	WEB-22	render-note-rule	required	Every parked render setting off its default counts as in use
+cd165b6d3af4638b	W2.app	WEB-22	render-lesson-shows-parked-rows	required	The render lesson step shows the parked rows
+cd165b6d3af4638b	W2.app	WEB-22	advanced-words-allowed	required	The (Advanced) marker is no longer desktop only
+cd165b6d3af4638b	W2.app	WEB-22	hidden-controls-documented	required	The User Guide and README name every control Simple hides
+5290dc7d2d5fc59d	W2.app	WEB-23	high-contrast-fact	required	Lessons see the High Contrast switch
+5290dc7d2d5fc59d	W2.app	WEB-23	high-contrast-plan-matches	required	The themed Solid plan has the desktop's high-contrast style
+5290dc7d2d5fc59d	W2.app	WEB-23	high-contrast-replan	required	A theme change alone asks for a replan
+5290dc7d2d5fc59d	W2.app	WEB-23	high-contrast-kept	required	The switch is stored and restored
+5290dc7d2d5fc59d	W2.app	WEB-23	high-contrast-documented	required	The User Guide and README name High Contrast
+e2dbee0a35f3f2bb	W2.app	WEB-24	scale-restart-wording-desktop-only	required	The restart wording is desktop only
+e2dbee0a35f3f2bb	W2.app	WEB-24	scale-raster-cap	required	The raster cap applies to the device ratio only
+e2dbee0a35f3f2bb	W2.app	WEB-24	scale-raster-used	required	Both picture tabs size their raster by the shared ratio
+e2dbee0a35f3f2bb	W2.app	WEB-24	viewport-physical-on-resize	required	The window is sized in physical pixels at start, on resize and after it
+e2dbee0a35f3f2bb	W2.app	WEB-24	scale-applies-live	required	A picked scale applies at once and after a reload
+e2dbee0a35f3f2bb	W2.app	WEB-24	scale-choice-drawn	required	The Appearance combo is drawn without a restart note
+e2dbee0a35f3f2bb	W2.app	WEB-24	scale-documented	required	The User Guide and README name Interface Scale
+b219fbfbdb8ae101	W2.app	WEB-25	larger-handles-markers-drawn	required	The markers, strokes and letters follow the handle scale
+b219fbfbdb8ae101	W2.app	WEB-25	larger-handles-hit-radius	required	The grab radius grows with the handles
+b219fbfbdb8ae101	W2.app	WEB-25	larger-handles-selection-hint	required	A selected facet is explained while Larger Handles is on
+b219fbfbdb8ae101	W2.app	WEB-25	larger-handles-words	required	The switch uses the desktop words
+b219fbfbdb8ae101	W2.app	WEB-25	larger-handles-documented	required	The User Guide and README describe Larger Handles
+a2ff7451961e27a3	W2.app	WEB-26	command-recents	required	The recent list behaves the same from the editor crate
+a2ff7451961e27a3	W2.app	WEB-26	command-checks	required	The checks give the first failing reason from the editor crate
+a2ff7451961e27a3	W2.app	WEB-26	desktop-command-table	required	The desktop command table keeps every lesson command
+7b4bdf7f87cadb37	W2.app	WEB-27	lesson-commands-listed	required	Every command a lesson performs is in the table
+7b4bdf7f87cadb37	W2.app	WEB-27	search-ranks-diagram	required	Search ranks the Diagram tab first for diag
+7b4bdf7f87cadb37	W2.app	WEB-27	row-without-design	required	Without a design a row that needs one says so
+7b4bdf7f87cadb37	W2.app	WEB-27	palette-shortcuts-listed	required	Every shown shortcut is in the shortcut list
+7b4bdf7f87cadb37	W2.app	WEB-27	desktop-shortcut-not-bound	required	Ctrl+Shift+P is not bound
+7b4bdf7f87cadb37	W2.app	WEB-27	palette-keys	required	The list keys move and wrap and Tab stays in the search box
+7b4bdf7f87cadb37	W2.app	WEB-27	palette-recents	required	The command run last leads an empty search
+7b4bdf7f87cadb37	W2.app	WEB-27	command-runs-after-close	required	A chosen command runs after the palette has closed
+7b4bdf7f87cadb37	W2.app	WEB-27	blocked-command-not-run	required	A blocked command never runs and keeps the palette open
+7b4bdf7f87cadb37	W2.app	WEB-27	locked-while-waiting	required	A command locked while it waits does not run
+7b4bdf7f87cadb37	W2.app	WEB-27	palette-documented	required	The shortcut list, User Guide and README name the palette
+7b4bdf7f87cadb37	W2.app	WEB-27	palette-words-not-desktop-only	required	The palette words are no longer desktop only and Ctrl+Shift+P is
+bf532523028530ae	W2.app	WEB-28	desktop-glossary-unchanged	required	The desktop glossary rows still follow the filter
+23cbb2321e201338	W2.app	WEB-29	glossary-ships-with-page	required	The manual appendix is deployed beside the page
+23cbb2321e201338	W2.app	WEB-29	glossary-load-failures	required	An unusable answer fails and is asked again
+23cbb2321e201338	W2.app	WEB-29	glossary-search-event	required	A search counts once the terms answer it
+23cbb2321e201338	W2.app	WEB-29	glossary-documented	required	The User Guide names Help > Glossary
+45dc89e01eb5d58b	W2.app	WEB-34	palette-lesson-listed	required	The tutorial list shows the palette lesson

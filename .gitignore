@@ -1,25 +1,41 @@
 target
-.cargo
 **/*.swp
 *.sqlite
 *.sqlite-*
 *.sqlite.bak
 *.exe
 /bin
-certs
-# The coordinator's certificate module is source, not a certificate folder.
-!apps/pleochroma-worker/src/certs/
 exports
 pleochroma*.log
 dist
 build
-# The tracer's build script modules are source, not a build output folder.
-!crates/pleochroma/build/
 videos
 benchmarks/render_accel/out
 *.rar
-.VSCodeCounter
 work
 *.msix
 msix_build/
 owner-run-logs/*
+server.toml
+*.lock
+pgo-profile/*
+assets/*
+# `target`, `exports`, `build`, `work` and others above also name source modules: every folder
+# below a source folder is visible again. Git never looks into an ignored folder, so the output
+# folders stay ignored with everything in them.
+!**/src/**/
+!**/tests/**/
+!**/examples/**/
+!**/benches/**/
+!**/ui/**/
+# The tracer's build script modules are source, not a build output folder.
+!crates/pleochroma/build/
+!crates/pleochroma/build/**/
+# Local settings, caches, certificates and keys stay ignored, also below a source folder.
+.cargo
+.VSCodeCounter
+asset-cache
+.mcp_certs
+certs
+# The coordinator's certificate module is source, not a certificate folder.
+!apps/pleochroma-worker/src/certs/

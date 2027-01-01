@@ -1,68 +1,59 @@
 //! Update Job from This View: the job takes the look the live view shows now.
 //!
 //! The button of the banner and the palette command call [`update_job_from_view`]. It works on the
-//! job whose view is shown (`PlanesOwner::Job` with that id), captures the live view for the
-//! current engine with the job's own size and bounce cap, and writes the job back through the
-//! guarded row update of the vault. The token, the design record and the output settings are kept.
+//! job whose view is shown (`PlanesOwner::Job` with that id), captures the live view with the
+//! job's own size and the bounces of the view, and writes the job back on the library's writer
+//! through the guarded row update of the vault. The renderer is the view's when it traces, else the job's own. The token,
+//! the design record and the output settings are kept.
 //! A tilt video is captured the way a queued video is, except that nothing here opens a folder
 //! picker or reads the export dialogs: the sweep, axes, fps and overlay stay, and the curves are
-//! measured again off the UI thread when an overlay is on.
+//! measured again off the UI thread when an overlay is on and the stone or its material changed.
 //!
-//! Every pure step ([`availability`], [`owner_check`], [`prepare_snapshot`], [`rebuild_job`],
-//! [`write_update`]) is separate, so the tests need no window.
+//! Availability, ownership, capture and guarded writes can be tested without a window.
 
-use super::session::active_job;
+use crate::gui::messages::MessageKind;
+use super::{
+    capture::{capture_update, path_default_samples},
+    session::{self, HdrState, Loaded},
+};
 use crate::{
-    GuideModel, MainWindow, RenderJobsModel,
-    bridge::{
-        export_thread::SceneSnapshot,
-        render_thread::{PlanesOwner, RenderContext, remote_allowed},
-    },
+    GuideModel, MainWindow, RenderJobsModel, SolidPreviewModel,
+    bridge::render_thread::{PlanesOwner, RenderContext},
     gui::{
+        background::{Lost, Question},
         editor::native_io::ask_write_confirm,
         render_jobs::{
-            capture_video::{VideoFacts, video_summary},
             controller::{is_running, job_changed, unix_now},
             convert,
             edit::{
-                load::load_job_for_edit,
-                naming::automatic_label,
+                load::{forget_job_zones, job_of_row},
                 save::{EditDeps, deps as edit_deps},
-                video_curves::spawn_measure,
+                video_curves::{same_curves, spawn_measure},
             },
+            job_summary::job_summary,
+            tray_notice::{TrayDrop, toast_kind, with_notice},
         },
-        tilt::video_export::frames::{TiltTrayEffects, apply_tray_effects},
+        vault_desk,
+        view_modes::EditViewMode,
     },
-    settings::SettingsPersister,
 };
-use pleochroma::{
-    render_setup::StonePose,
-    renderer::{accel::RenderAccel, engine::EngineSpec},
-};
-use pleochroma_net::messages::{content_hash, hash_hex};
 use pleochroma_render_jobs::{
-    ComputeChoice, JobKind, RenderJobFile, codec,
-    edit::{EditMode, edit_rule, label_after_edit},
-    job::{BACKDROP_MODEL_TRAY, MAX_SPP, MetricCurvesData, format_for},
-    state::JobState,
+    JobKind, RenderJobFile, codec,
+    edit::{EditMode, EditRefusal, edit_rule},
+    job::MetricCurvesData,
 };
 use pleochroma_vault::{
     db::sqlite::{Database, ExpectedRow, RenderJobState, UpdatedJob},
     model::render_job::RenderJobMeta,
 };
-use slint::{ComponentHandle as _, Timer, TimerMode};
+use slint::ComponentHandle as _;
 use std::{
-    cell::{Cell, RefCell},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::Duration,
+    cell::Cell,
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
-/// The reason line while the job renders.
-pub(super) const RUNNING_REASON: &str = "This job is rendering. Pause it first.";
-
 /// The reason line while the tilt curves of the job's stone are measured.
-const MEASURING_REASON: &str = "Measuring the tilt curves of this job's stone\u{2026}";
+const MEASURING_REASON: &str = "Measuring the tilt curves of this job's stone...";
 
 /// The refusal when the view on screen is not the view of the job.
 const NOT_THIS_VIEW: &str =
@@ -74,43 +65,45 @@ const NO_VIEW: &str = "No job view is showing.";
 /// The refusal before the job list exists.
 const NO_LIST: &str = "The job list is not available.";
 
-/// The refusal when the row changed while the update was prepared.
-const ROW_CHANGED: &str = "This job changed in the meantime; nothing was changed.";
+/// Why Update is off, and what a write says, when the stored job is not the one of the view.
+pub(super) const EDITED_SINCE: &str =
+    "This job was edited after its view was loaded. Load the job view again to update it.";
 
-/// How often the availability of the update is read again (a job can start or stop at any time).
-const REFRESH_EVERY: Duration = Duration::from_millis(400);
+/// The reason line while the job is written.
+const SAVING_REASON: &str = "Saving the job...";
+
+/// What an update is busy with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// The tilt curves of the new stone are measured.
+    Measuring,
+    /// The row is written.
+    Saving,
+}
+
+/// The update that is under way: its view, its request and its stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Work {
+    pub generation: u64,
+    pub request: u64,
+    pub stage: Stage,
+}
+
+crate::gui::window_local::window_local! {
+    /// The update whose curves are measured or whose row is written (UI thread only).
+    pub(super) static WORK: Option<Work>, holds: |_| false;
+
+    /// The question for the content of a row that was rewritten (UI thread only).
+    pub(super) static CONTENT: Question, holds: |_| false;
+}
 
 thread_local! {
-    /// The job whose tilt curves are being measured for an update (UI thread only).
-    static MEASURING: Cell<Option<i64>> = const { Cell::new(None) };
-    /// The timer that keeps `job_view_can_update` current (UI thread only).
-    static REFRESH_TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    /// Each confirmation and worker answer belongs to one Update invocation.
+    pub(super) static REQUEST: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Forgets what a previous main window left behind. See `gui::window_release`.
-pub fn release_window_state() {
-    let timer = REFRESH_TIMER.with(|cell| cell.borrow_mut().take());
-    drop(timer);
-    MEASURING.with(|cell| cell.set(None));
-}
-
-/// Names this module's holder in `out` while it is still set. See
-/// `gui::window_release::live_holders`.
-#[cfg(feature = "ui-harness")]
-pub fn note_holders(out: &mut Vec<&'static str>) {
-    if REFRESH_TIMER.with(|cell| cell.borrow().is_some()) {
-        out.push("render_jobs::view::update REFRESH_TIMER");
-    }
-}
-
-/// Registers `RenderJobsModel.update_job_from_view` and starts the timer that keeps the
-/// availability properties current.
-pub(in crate::gui) fn setup(
-    ui: &MainWindow,
-    _db: &Arc<Mutex<Database>>,
-    _render_ctx: &Arc<Mutex<RenderContext>>,
-    _settings_store: &Arc<SettingsPersister>,
-) {
+/// Registers `RenderJobsModel.update_job_from_view`.
+pub(in crate::gui) fn setup(ui: &MainWindow) {
     let ui_weak = ui.as_weak();
     ui.global::<RenderJobsModel>()
         .on_update_job_from_view(move || {
@@ -118,45 +111,74 @@ pub(in crate::gui) fn setup(
                 update_job_from_view(&ui);
             }
         });
-    let timer = Timer::default();
-    let ui_weak = ui.as_weak();
-    timer.start(TimerMode::Repeated, REFRESH_EVERY, move || {
-        if let Some(ui) = ui_weak.upgrade() {
-            refresh_can_update(&ui);
-        }
-    });
-    REFRESH_TIMER.with(|cell| *cell.borrow_mut() = Some(timer));
+}
+
+/// The facts that decide whether the update is on.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UpdateFacts {
+    /// A job's view shows in this window.
+    pub shown: bool,
+    /// That job renders.
+    pub running: bool,
+    /// The stored job differs from the one of the view.
+    pub row_changed: bool,
+    /// What an update of this view is busy with.
+    pub stage: Option<Stage>,
+    /// Where the light of the view comes from.
+    pub hdr: HdrState,
 }
 
 /// Whether the update is on, and the reason line while it is off.
 ///
-/// `shown` is the job whose view shows, `running` whether that job renders and `measuring`
-/// whether its tilt curves are being measured for an update.
+/// The reasons have one order: running, a changed row, measuring or saving, a pending map.
 #[must_use]
-pub(super) const fn availability(
-    shown: Option<i64>,
-    running: bool,
-    measuring: bool,
-) -> (bool, &'static str) {
-    if shown.is_none() {
+pub(super) const fn availability(facts: UpdateFacts) -> (bool, &'static str) {
+    if !facts.shown {
         (false, "")
-    } else if running {
-        (false, RUNNING_REASON)
-    } else if measuring {
-        (false, MEASURING_REASON)
+    } else if facts.running {
+        (false, EditRefusal::RUNNING_SENTENCE)
+    } else if facts.row_changed {
+        (false, EDITED_SINCE)
     } else {
-        (true, "")
+        match (facts.stage, facts.hdr) {
+            (Some(Stage::Saving), _) => (false, SAVING_REASON),
+            (Some(Stage::Measuring), _) => (false, MEASURING_REASON),
+            (None, HdrState::Pending) => (false, HDR_PENDING),
+            (None, _) => (true, ""),
+        }
+    }
+}
+
+/// The facts of the view in `ui`.
+fn facts(ui: &MainWindow) -> UpdateFacts {
+    let loaded = if session::owns_view(ui) {
+        session::loaded()
+    } else {
+        None
+    };
+    let stage = WORK
+        .with(|work| *work)
+        .filter(|work| {
+            loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.generation == work.generation)
+        })
+        .map(|work| work.stage);
+    UpdateFacts {
+        shown: loaded.is_some(),
+        running: loaded.as_ref().is_some_and(|loaded| is_running(loaded.id)),
+        row_changed: loaded.as_ref().is_some_and(|loaded| loaded.row_changed),
+        stage,
+        hdr: loaded.map_or(HdrState::Studio, |loaded| loaded.hdr),
     }
 }
 
 /// Fills `job_view_can_update` and `job_view_update_reason` from the session and the queue.
 ///
-/// Called by the timer of [`setup`]; a lane that changes the session may call it as well.
+/// Called by `JobController::show`, by the session's Load, end and HDR steps, and by the two
+/// stages of an update.
 pub(in crate::gui) fn refresh_can_update(ui: &MainWindow) {
-    let shown = active_job();
-    let running = shown.is_some_and(is_running);
-    let measuring = MEASURING.with(Cell::get).is_some();
-    let (can, reason) = availability(shown, running, measuring);
+    let (can, reason) = availability(facts(ui));
     let model = ui.global::<RenderJobsModel>();
     if model.get_job_view_can_update() != can {
         model.set_job_view_can_update(can);
@@ -180,347 +202,345 @@ pub(super) const fn owner_check(owner: PlanesOwner, id: i64) -> Result<(), &'sta
 
 /// Shows a refusal.
 fn refuse(ui: &MainWindow, sentence: &str) {
-    crate::gui::show_toast(ui, sentence, "warning");
+    crate::gui::show_toast(ui, sentence, MessageKind::Warning);
 }
 
-/// Why the first half of an update stopped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Stop {
-    /// A refusal, with its sentence.
-    Refuse(String),
-    /// The job's HDR map is missing and the view shows another one: ask first.
-    AskHdr,
+const VIEW_CHANGED: &str =
+    "The view changed while this update was being prepared. Try Update Job again.";
+const HDR_PENDING: &str = "Checking the HDR map of this job...";
+
+/// The question before an update replaces a map that is not in the view.
+pub(super) const REPLACE_MAP_TEXT: &str = "The HDR map of this job is not in this view. Update Job uses the lighting in this view, including the studio rig if no HDR map is loaded.";
+
+pub(super) const fn confirm_replacement(hdr: HdrState) -> bool {
+    matches!(hdr, HdrState::Unresolved)
+}
+
+/// A confirmation or curve measurement must still refer to the same load, HDR and scene.
+pub(super) struct UpdateRequest {
+    pub loaded: Loaded,
+    pub request: u64,
+    pub scene_generation: u64,
+}
+
+impl UpdateRequest {
+    fn check(&self, ui: &MainWindow, deps: &EditDeps) -> Result<(), &'static str> {
+        if !session::owns_view(ui)
+            || self.request != REQUEST.with(Cell::get)
+            || !session::loaded()
+                .is_some_and(|live| self.loaded.same_request(&live) && self.loaded.hdr == live.hdr)
+        {
+            return Err(VIEW_CHANGED);
+        }
+        self.check_scene(deps)
+    }
+
+    fn check_scene(&self, deps: &EditDeps) -> Result<(), &'static str> {
+        check_scene(&deps.render_ctx, self.loaded.id, self.scene_generation)
+    }
+}
+
+/// The scene a waiting update was asked for is still the one on screen.
+pub(super) fn check_scene(
+    ctx: &Mutex<RenderContext>,
+    id: i64,
+    scene_generation: u64,
+) -> Result<(), &'static str> {
+    let mut ctx = RenderContext::lock(ctx);
+    owner_check(ctx.planes_owner, id)?;
+    if ctx.scene_generation() == scene_generation {
+        Ok(())
+    } else {
+        Err(VIEW_CHANGED)
+    }
 }
 
 /// Puts the live view into the job whose view shows. UI thread only.
 pub(in crate::gui) fn update_job_from_view(ui: &MainWindow) {
-    run_update(ui, false);
-}
-
-/// The whole update; `hdr_confirmed` is set when the HDR question was answered yes.
-fn run_update(ui: &MainWindow, hdr_confirmed: bool) {
-    // The same lock the command's palette entry follows.
     if !ui.global::<GuideModel>().invoke_allows_view_tabs() {
         return;
     }
-    if MEASURING.with(Cell::get).is_some() {
+    if !session::owns_view(ui) {
+        return refuse(ui, NO_VIEW);
+    }
+    let Some(loaded) = session::loaded() else {
+        return refuse(ui, NO_VIEW);
+    };
+    let facts = facts(ui);
+    if facts.stage.is_some() {
         return;
+    }
+    let (can, reason) = availability(facts);
+    if !can {
+        refresh_can_update(ui);
+        return refuse(ui, reason);
     }
     let Some(deps) = edit_deps() else {
-        refuse(ui, NO_LIST);
-        return;
+        return refuse(ui, NO_LIST);
     };
-    let Some(id) = active_job() else {
-        refuse(ui, NO_VIEW);
-        return;
-    };
-    let owner = RenderContext::lock(&deps.render_ctx).planes_owner;
-    if let Err(sentence) = owner_check(owner, id) {
-        refuse(ui, sentence);
-        return;
-    }
-    if is_running(id) {
-        refuse(ui, RUNNING_REASON);
-        refresh_can_update(ui);
-        return;
-    }
-    // The row is read here and written below in the same call (or, for a video, written when
-    // the curves are back, against the state read now).
-    let (meta, job) = match load_job_for_edit(ui, id) {
-        Ok(loaded) => loaded,
-        Err(sentence) => {
-            refuse(ui, &sentence);
-            return;
+    let id = loaded.id;
+    let scene_generation = {
+        let mut ctx = RenderContext::lock(&deps.render_ctx);
+        if let Err(sentence) = owner_check(ctx.planes_owner, id) {
+            drop(ctx);
+            return refuse(ui, sentence);
         }
+        ctx.scene_generation()
     };
-    let new = match plan_update(&deps, &job, hdr_confirmed) {
-        Ok(new) => new,
-        Err(Stop::Refuse(sentence)) => {
-            refuse(ui, &sentence);
-            return;
-        }
-        Err(Stop::AskHdr) => {
-            ask_hdr(ui);
-            return;
-        }
+    let request = REQUEST.with(|cell| {
+        let next = cell.get().wrapping_add(1);
+        cell.set(next);
+        next
+    });
+    let request = UpdateRequest {
+        loaded,
+        request,
+        scene_generation,
     };
-    let seeded = ExpectedRow::from_meta(&meta);
-    if wants_curves(&new) {
-        start_measure(ui, id, seeded, job, new);
-        return;
+    if confirm_replacement(request.loaded.hdr) {
+        ask_hdr(ui, request);
+    } else {
+        prepare_update(ui, request);
     }
-    let outcome = write_update(&deps.db(), &meta, &seeded, &job, &new, is_running(id));
-    report(ui, id, &outcome, &job, &new);
 }
 
-/// Asks whether the job may take the HDR map the view shows, then updates.
-fn ask_hdr(ui: &MainWindow) {
+/// An unresolved map can be replaced by an active panorama or by the studio rig.
+fn ask_hdr(ui: &MainWindow, request: UpdateRequest) {
     ask_write_confirm(
         ui,
-        "HDR Map of This Job Is Missing",
-        "The HDR map of this job is missing, and this view shows another one. Update Job uses \
-         the map this view shows, and the job renders with it from now on."
-            .to_string(),
+        "Replace the Job's HDR Map?",
+        REPLACE_MAP_TEXT.to_string(),
         "Update Job",
         None,
-        |ui| run_update(ui, true),
+        move |ui| prepare_update(ui, request),
     );
 }
 
-/// The job as it is after the update, or why it cannot be.
-fn plan_update(
-    deps: &EditDeps,
-    job: &RenderJobFile,
-    hdr_confirmed: bool,
-) -> Result<RenderJobFile, Stop> {
-    // The renderer the view shows now: the job takes it, as far as the job rules allow.
-    let live = RenderContext::lock(&deps.render_ctx).engine;
-    let engine = EngineSpec {
-        engine: live.engine,
-        ray: live.ray.sanitized(),
-    };
-    // The stone is the context's own (the job's stone, while its view shows).
-    let scene = SceneSnapshot::capture_finished_for_engine(&deps.render_ctx, None, engine)
-        .map_err(Stop::Refuse)?;
-    let base = base_dir(job);
-    if !hdr_confirmed && scene.env_map.is_some() && hdr_is_missing(job, &base) {
-        return Err(Stop::AskHdr);
+/// The job list was read again: ends the view of a job that is gone, and looks at the content
+/// of one whose row was rewritten.
+pub(in crate::gui) fn follow_list(ui: &MainWindow, listed: &[RenderJobMeta]) {
+    if !session::owns_view(ui) {
+        return;
     }
-    let scene = prepare_snapshot(job, scene, engine).map_err(Stop::Refuse)?;
+    let Some(loaded) = session::loaded() else {
+        return;
+    };
+    let Some(meta) = listed.iter().find(|meta| meta.job_id == loaded.id) else {
+        session::end(ui, session::EndReason::JobDeleted);
+        return;
+    };
+    if meta.revision == loaded.revision {
+        return;
+    }
+    let asked = loaded.clone();
+    vault_desk::read(
+        ui,
+        CONTENT.with(Question::ask),
+        move |vault| vault.read(|db| stored_content(db, &asked)),
+        move |ui: &MainWindow, answer| land_content(ui, &loaded, answer),
+    );
+}
+
+/// The revision of the stored row and whether it still holds the job of the view; `None`: the
+/// row is gone.
+pub(super) fn stored_content(
+    db: &Database,
+    loaded: &Loaded,
+) -> Result<Option<(u32, bool)>, String> {
+    let Some(row) = db
+        .get_render_job(loaded.id)
+        .map_err(|error| format!("The job could not be read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let same = job_of_row(db, &row)? == *loaded.job;
+    Ok(Some((row.meta.revision, same)))
+}
+
+/// What [`stored_content`] found. A row that is gone or cannot be read changes nothing: the
+/// next list asks again.
+pub(super) fn land_content(
+    ui: &MainWindow,
+    asked: &Loaded,
+    answer: Result<Result<Option<(u32, bool)>, String>, Lost>,
+) {
+    match answer.ok().and_then(Result::ok).flatten() {
+        Some((revision, true)) => session::note_revision(asked, revision),
+        Some((_, false)) => {
+            session::mark_row_changed(asked);
+            refresh_can_update(ui);
+        }
+        None => {}
+    }
+}
+
+fn prepare_update(ui: &MainWindow, request: UpdateRequest) {
+    let Some(deps) = edit_deps() else {
+        return refuse(ui, NO_LIST);
+    };
+    if let Err(reason) = request.check(ui, &deps) {
+        return refuse(ui, reason);
+    }
+    let new = match plan_update(ui, &deps, &request.loaded) {
+        Ok(new) => new,
+        Err(reason) => return refuse(ui, &reason),
+    };
+    if new != *request.loaded.job && needs_curves(&request.loaded.job, &new) {
+        start_measure(ui, request, new);
+    } else {
+        commit_request(ui, request, new);
+    }
+}
+
+fn plan_update(
+    ui: &MainWindow,
+    deps: &EditDeps,
+    loaded: &Loaded,
+) -> Result<RenderJobFile, String> {
     let output = deps.settings_store.snapshot().settings.output.sanitised();
-    let exponent = if matches!(job.kind, JobKind::TiltVideo(_)) {
+    let exponent = if matches!(loaded.job.kind, JobKind::TiltVideo(_)) {
         output.tilt_video.sample_exponent
     } else {
         output.still.sample_exponent
     };
-    rebuild_job(job, &scene, engine, path_default_samples(exponent)).map_err(Stop::Refuse)
+    capture_update(
+        &deps.render_ctx,
+        &loaded.job,
+        loaded.hdr,
+        EditViewMode::from_raw(ui.global::<SolidPreviewModel>().get_view_mode()),
+        path_default_samples(exponent),
+    )
 }
 
-/// The folder a relative path of the job resolves against (the app's rule).
-fn base_dir(job: &RenderJobFile) -> PathBuf {
-    Path::new(&job.output)
-        .parent()
-        .map_or_default(Path::to_path_buf)
+/// Whether `new` is a video that draws an overlay whose curves must be measured again: they
+/// are stale, or `old` was measured for something else.
+pub(super) fn needs_curves(old: &RenderJobFile, new: &RenderJobFile) -> bool {
+    matches!(
+        &new.kind,
+        JobKind::TiltVideo(video)
+            if video.overlay.count() > 0
+                && (video.curves_are_stale() || !same_curves(old, new))
+    )
 }
 
-/// Whether the job names an HDR map that is gone or no longer the file the job was made with.
-#[must_use]
-pub(super) fn hdr_is_missing(job: &RenderJobFile, base: &Path) -> bool {
-    let (Some(source), Some(path)) = (&job.hdr, job.hdr_path(base)) else {
-        return false;
-    };
-    !std::fs::read(&path).is_ok_and(|bytes| hash_hex(&content_hash(&bytes)) == source.sha256_hex)
-}
-
-/// The samples a Path-Traced render starts with at slider exponent `exponent` (2 to the power).
-#[must_use]
-pub(super) fn path_default_samples(exponent: u32) -> u32 {
-    1_u32.checked_shl(exponent).unwrap_or(MAX_SPP).min(MAX_SPP)
-}
-
-/// The capture made ready for the job: its bounce cap and engine, and for a video the way a
-/// queued video prepares its scene.
-///
-/// The order is that of the tilt video section's request: the Stone Pose cleared, the tray
-/// effects of the live capture (a video draws the effects the view shows), then the optical
-/// diagnostics refusal. The job's own bounce cap and diagnostics are kept.
-///
-/// # Errors
-///
-/// The sentence of the diagnostics refusal.
-pub(super) fn prepare_snapshot(
-    job: &RenderJobFile,
-    mut scene: SceneSnapshot,
-    engine: EngineSpec,
-) -> Result<SceneSnapshot, String> {
-    scene.max_bounces = job.scene.max_bounces;
-    scene.engine = engine;
-    if matches!(job.kind, JobKind::TiltVideo(_)) {
-        scene.clear_stone_pose();
-        let effects = TiltTrayEffects {
-            stone_shadow: scene.stone_shadow,
-            tray_reflection: scene.tray_reflection > 0.0,
-        };
-        apply_tray_effects(&mut scene, effects);
-    }
-    scene.optical_diagnostics = if engine.is_ray() {
-        None
-    } else {
-        job.optical_diagnostics
-            .map(convert::diagnostic_presentation)
-    };
-    if let Some(reason) = crate::bridge::optical_overlay::export::refusal(&scene) {
-        return Err(reason.to_string());
-    }
-    Ok(scene)
-}
-
-/// The samples per pixel of a job of the renderer `was` that now renders with `now`.
-///
-/// Ray-Traced samples are the tap count. From Ray-Traced back to Path-Traced the count is the
-/// Path-Traced default the dialogs would start with now (`path_default`); Path-Traced to
-/// Path-Traced keeps the job's number.
-#[must_use]
-pub(super) fn samples_after(was: EngineSpec, now: EngineSpec, old: u32, path_default: u32) -> u32 {
-    if now.is_ray() {
-        u32::from(now.ray.sanitized().aa_taps)
-    } else if was.is_ray() {
-        path_default
-    } else {
-        old
-    }
-}
-
-/// The samples per pixel of a job.
-const fn samples_of(job: &RenderJobFile) -> u32 {
-    match &job.kind {
-        JobKind::Still(still) => still.samples_per_pixel,
-        JobKind::TiltVideo(video) => video.samples_per_pixel,
-    }
-}
-
-/// Clears the accelerations a Ray-Traced job cannot use.
-fn strip_accel(accel: &mut RenderAccel, engine: EngineSpec) {
-    if engine.is_ray() {
-        *accel = RenderAccel::default();
-    }
-}
-
-/// The job with the capture `scene` in place of its scene.
-///
-/// Kept: the token, the output settings, the design record (its material name follows), the
-/// size, the bounce cap, the transfer, and for a video the sweep, axes, fps, overlay, curves
-/// and frame folder. Changed: the scene, the engine in both copies, the HDR map, the zones, the
-/// samples when the renderer changes, and the label while it is still the automatic one.
-///
-/// # Errors
-///
-/// The sentence of the job rule that refuses the result (`RenderJobFile::validate`), or of an
-/// HDR map that was not loaded from a file.
-pub(super) fn rebuild_job(
-    job: &RenderJobFile,
-    scene: &SceneSnapshot,
-    engine: EngineSpec,
-    path_default: u32,
-) -> Result<RenderJobFile, String> {
-    let hdr = convert::hdr_source(scene)?;
-    let mut new = job.clone();
-    new.scene = convert::scene_from_snapshot(scene, job.scene.width, job.scene.height);
-    // A remote worker reads `scene.engine`, the executor `engine`: both are always set together.
-    new.engine = engine;
-    new.scene.engine = engine;
-    new.scene_backdrop_model = BACKDROP_MODEL_TRAY;
-    new.hdr = hdr;
-    new.zoning = None;
-    new.optical_diagnostics = if engine.is_ray() {
-        None
-    } else {
-        job.optical_diagnostics
-    };
-    if !remote_allowed(engine) {
-        new.compute.target = ComputeChoice::Local;
-    }
-    let samples = samples_after(job.engine, engine, samples_of(job), path_default);
-    match &mut new.kind {
-        JobKind::Still(still) => {
-            still.samples_per_pixel = samples;
-            // The picture is the current view now, not the saved lighting the job was added with.
-            still.preset_label.clear();
-            strip_accel(&mut still.accel, engine);
-        }
-        JobKind::TiltVideo(video) => {
-            video.samples_per_pixel = samples;
-            strip_accel(&mut video.accel, engine);
-            if engine.is_ray() {
-                video.keep_path_cache = false;
-            }
-        }
-    }
-    // The zones leave the scene's material for the job's own field (a Ray-Traced job keeps none).
-    new.move_scene_zoning_to_file();
-    new.format = format_for(&new);
-    new.design.material.clone_from(&new.scene.material.name);
-    new.label = label_after_edit(&job.label, &automatic_label(job), &automatic_label(&new));
-    if new.label.trim().is_empty() {
-        new.label = automatic_label(&new);
-    }
-    new.validate().map_err(|error| error.to_string())?;
-    Ok(new)
-}
-
-/// Whether the job is a video that draws an overlay, so its curves must be measured again.
-fn wants_curves(job: &RenderJobFile) -> bool {
-    matches!(&job.kind, JobKind::TiltVideo(video) if video.overlay.count() > 0)
-}
-
-/// Puts measured curves into a video: the first axis into `curves`, the rest into `more_curves`.
+/// Puts the curves this process measured into a video, one set for each axis.
 fn put_curves(job: &mut RenderJobFile, curves: Vec<MetricCurvesData>) {
     if let JobKind::TiltVideo(video) = &mut job.kind {
-        let mut all = curves.into_iter();
-        video.curves = all.next();
-        video.more_curves = all.collect();
+        video.set_curves(curves, pleochroma::color::metrics::FIGURE_MODEL_VERSION);
     }
 }
 
 /// Measures the curves of the new stone off the UI thread, then writes the job.
-fn start_measure(
-    ui: &MainWindow,
-    id: i64,
-    seeded: ExpectedRow,
-    old: RenderJobFile,
-    new: RenderJobFile,
-) {
+fn start_measure(ui: &MainWindow, request: UpdateRequest, new: RenderJobFile) {
     let JobKind::TiltVideo(video) = &new.kind else {
         return;
     };
-    let axes = video.axes();
-    MEASURING.with(|cell| cell.set(Some(id)));
-    refresh_can_update(ui);
+    let axes: Vec<u32> = video.axes_iter().collect();
+    enter(ui, &request, Stage::Measuring);
     let measured = new.clone();
-    spawn_measure(ui, measured, axes, move |ui, result| {
-        finish_video(ui, id, &seeded, &old, new, result);
+    let never_stopped = Arc::new(AtomicBool::new(false));
+    spawn_measure(ui, measured, axes, never_stopped, move |ui, result| {
+        finish_video(ui, request, new, result);
     });
 }
 
-/// The second half of a video update: the curves are back, so the row is written.
-fn finish_video(
+/// Marks `request` as busy with `stage`, which switches Update off.
+fn enter(ui: &MainWindow, request: &UpdateRequest, stage: Stage) {
+    WORK.set(Some(Work {
+        generation: request.loaded.generation,
+        request: request.request,
+        stage,
+    }));
+    refresh_can_update(ui);
+}
+
+/// Clears the stage when it is the one of `request`, and says whether it was.
+fn leave(request: &UpdateRequest) -> bool {
+    WORK.with_mut(|work| {
+        let own = work.is_some_and(|work| {
+            work.generation == request.loaded.generation && work.request == request.request
+        });
+        if own {
+            *work = None;
+        }
+        own
+    })
+}
+
+pub(super) fn finish_video(
     ui: &MainWindow,
-    id: i64,
-    seeded: &ExpectedRow,
-    old: &RenderJobFile,
+    request: UpdateRequest,
     mut new: RenderJobFile,
     result: Result<Vec<MetricCurvesData>, String>,
 ) {
-    MEASURING.with(|cell| cell.set(None));
+    if !leave(&request) || !session::owns_view(ui) {
+        return;
+    }
     refresh_can_update(ui);
+    let Some(deps) = edit_deps() else {
+        return refuse(ui, NO_LIST);
+    };
+    if let Err(reason) = request.check(ui, &deps) {
+        return refuse(ui, reason);
+    }
     let curves = match result {
         Ok(curves) => curves,
-        Err(sentence) => {
-            refuse(
-                ui,
-                &format!("The tilt curves of this job's stone could not be measured: {sentence}"),
-            );
-            return;
-        }
+        Err(sentence) => return crate::gui::show_toast(ui, &sentence, MessageKind::Error),
     };
     put_curves(&mut new, curves);
     if let Err(error) = new.validate() {
-        refuse(ui, &error.to_string());
+        return refuse(ui, &error.to_string());
+    }
+    commit_request(ui, request, new);
+}
+
+fn commit_request(ui: &MainWindow, request: UpdateRequest, new: RenderJobFile) {
+    let Some(deps) = edit_deps() else {
+        return refuse(ui, NO_LIST);
+    };
+    if !ui.global::<GuideModel>().invoke_allows_view_tabs() {
         return;
     }
-    let Some(deps) = edit_deps() else {
-        refuse(ui, NO_LIST);
-        return;
-    };
-    let meta = match load_job_for_edit(ui, id) {
-        Ok((meta, _)) => meta,
-        Err(sentence) => {
-            refuse(ui, &sentence);
-            return;
+    if let Err(reason) = request.check(ui, &deps) {
+        return refuse(ui, reason);
+    }
+    enter(ui, &request, Stage::Saving);
+    let (loaded, job) = (request.loaded.clone(), new.clone());
+    vault_desk::write(
+        ui,
+        move |vault| vault.write(|db| store_update(db, &loaded, &job)),
+        move |ui: &MainWindow, answer| finish_write(ui, &request, &new, answer),
+    );
+}
+
+/// The row was written, or not: says so and takes it into the view. The job was written also
+/// when another view shows by then.
+pub(super) fn finish_write(
+    ui: &MainWindow,
+    request: &UpdateRequest,
+    new: &RenderJobFile,
+    answer: Result<Stored, Lost>,
+) {
+    leave(request);
+    let loaded = &request.loaded;
+    match answer {
+        Err(lost) => crate::gui::show_toast(
+            ui,
+            &lost.sentence("The job could not be saved"),
+            MessageKind::Error,
+        ),
+        Ok(stored) => {
+            // Before the report: its list is compared with the view.
+            if let Some(revision) = stored.revision {
+                session::saved(loaded, revision, new.clone());
+            } else if stored.outcome == UpdateOutcome::RowChanged {
+                session::mark_row_changed(loaded);
+            }
+            let notice = stored.notice.as_deref();
+            report(ui, loaded.id, &stored.outcome, &loaded.job, new, notice);
         }
-    };
-    let outcome = write_update(&deps.db(), &meta, seeded, old, &new, is_running(id));
-    report(ui, id, &outcome, old, &new);
+    }
+    refresh_can_update(ui);
 }
 
 /// How an update ended.
@@ -533,89 +553,86 @@ pub(super) enum UpdateOutcome {
     },
     /// The view already matches the job; nothing was written.
     Unchanged,
-    /// The row no longer has the state and `frames_done` read before.
+    /// The row is gone or no longer holds the job of the view.
     RowChanged,
     /// Nothing was written; the sentence says why.
     Refused(String),
 }
 
-/// The detail line of a job in the list.
-#[must_use]
-fn summary_of(job: &RenderJobFile) -> String {
-    let material = &job.scene.material.name;
-    match &job.kind {
-        JobKind::Still(still) => {
-            format!(
-                "{material} \u{b7} {} \u{d7} {} \u{b7} {} samples \u{b7} {} bounces \u{b7} {} \u{b7} {}",
-                job.scene.width,
-                job.scene.height,
-                still.samples_per_pixel,
-                job.scene.max_bounces,
-                still.color_space.label(),
-                job.scene.lighting_preset.label(),
-            ) + &convert::adaptive_detail(still.accel.adaptive.as_ref())
-                + &convert::path_cache_detail(still.accel.path_cache.as_ref())
-                + &convert::beam_detail(still.accel.beam.as_ref())
-                + &convert::stone_pose_detail(StonePose::from_array(job.scene.stone_pose))
-        }
-        JobKind::TiltVideo(video) => {
-            video_summary(&VideoFacts {
-                start_deg: video.start_deg,
-                end_deg: video.end_deg,
-                step_deg: video.step_deg,
-                frames: video.total_frames as usize,
-                fps: video.fps,
-                width: job.scene.width,
-                height: job.scene.height,
-                samples: video.samples_per_pixel,
-                material: material.clone(),
-            }) + &convert::adaptive_detail(video.accel.adaptive.as_ref())
-                + &convert::path_cache_detail(video.accel.path_cache.as_ref())
-                + &convert::beam_detail(video.accel.beam.as_ref())
+/// What the write of an update ended with; `revision` is the row's new one after a save.
+pub(super) struct Stored {
+    pub outcome: UpdateOutcome,
+    pub notice: Option<String>,
+    pub revision: Option<u32>,
+}
+
+impl Stored {
+    /// An ending that wrote nothing.
+    const fn unwritten(outcome: UpdateOutcome) -> Self {
+        Self {
+            outcome,
+            notice: None,
+            revision: None,
         }
     }
 }
 
-/// Writes `new` over row `meta.job_id`, if the row still has the state and frames read before.
+/// Writes `new` over the row the view was loaded from. Runs on the library's writer.
 ///
-/// The picture changed, so the Save rules of the edit dialog for a pixel change apply: a waiting
-/// job is saved in place, a paused job keeps its place and starts from frame 0, and a failed,
-/// done or cancelled job goes back in the queue from frame 0. The token never changes.
-pub(super) fn write_update(
+/// The row is written when it still holds the job of the view, whatever state it is in unless it
+/// runs. The picture changed, so the Save rules of the edit dialog for a pixel change apply: a
+/// waiting job is saved in place, a paused job keeps its place and starts from frame 0, and a
+/// failed, done or cancelled job goes back in the queue from frame 0. The token never changes.
+pub(super) fn store_update(db: &Database, loaded: &Loaded, new: &RenderJobFile) -> Stored {
+    let refused = |sentence: String| Stored::unwritten(UpdateOutcome::Refused(sentence));
+    let row = match db.get_render_job(loaded.id) {
+        Ok(Some(row)) => row,
+        Ok(None) => return Stored::unwritten(UpdateOutcome::RowChanged),
+        Err(error) => return refused(format!("The job could not be read: {error}")),
+    };
+    let mode = match edit_rule(convert::job_state(row.meta.state)) {
+        Ok(mode) => mode,
+        Err(refusal) => return refused(refusal.to_string()),
+    };
+    match job_of_row(db, &row) {
+        Ok(job) if job == *loaded.job => {}
+        Ok(_) => return Stored::unwritten(UpdateOutcome::RowChanged),
+        Err(sentence) => return refused(sentence),
+    }
+    if *new == *loaded.job {
+        return Stored::unwritten(UpdateOutcome::Unchanged);
+    }
+    let Some(revision) = row.meta.revision.checked_add(1) else {
+        return refused("The job revision is exhausted.".to_string());
+    };
+    let requeued = !matches!(mode, EditMode::InPlace);
+    let outcome = write_row(db, &row.meta, new, requeued);
+    if !matches!(outcome, UpdateOutcome::Saved { .. }) {
+        return Stored::unwritten(outcome);
+    }
+    let notice = TrayDrop::of_text(&row.snapshot)
+        .map(|dropped| dropped.sentence(&format!("job {}", loaded.id)));
+    Stored {
+        outcome,
+        notice,
+        revision: Some(revision),
+    }
+}
+
+/// Rewrites the row under its claim, if it is still as `meta` read it.
+fn write_row(
     db: &Database,
     meta: &RenderJobMeta,
-    seeded: &ExpectedRow,
-    old: &RenderJobFile,
     new: &RenderJobFile,
-    running: bool,
+    requeued: bool,
 ) -> UpdateOutcome {
-    if meta.state != seeded.state
-        || meta.frames_done != seeded.frames_done
-        || meta.revision != seeded.revision
-    {
-        return UpdateOutcome::RowChanged;
-    }
-    if running {
-        return UpdateOutcome::Refused(RUNNING_REASON.to_string());
-    }
-    let Some(state) = JobState::parse(&meta.state) else {
-        return UpdateOutcome::Refused("This job has a state this version does not know.".into());
-    };
-    let mode = match edit_rule(state) {
-        Ok(mode) => mode,
-        Err(sentence) => return UpdateOutcome::Refused(sentence.to_string()),
-    };
-    if new == old {
-        return UpdateOutcome::Unchanged;
-    }
-    let requeued = !matches!(mode, EditMode::InPlace);
     let text = match codec::to_text(new) {
         Ok(text) => text,
         Err(error) => return UpdateOutcome::Refused(error.to_string()),
     };
     let updated = UpdatedJob {
         label: new.label.clone(),
-        summary: summary_of(new),
+        summary: job_summary(new),
         output_path: new.output.clone(),
         frames_total: new.frames_total(),
         snapshot_version: new.format,
@@ -623,16 +640,18 @@ pub(super) fn write_update(
         new_state: requeued.then_some(RenderJobState::Queued),
         reset_progress: true,
     };
-    match db.update_render_job_at(meta.job_id, seeded, &updated, unix_now()) {
+    let _claim = match crate::gui::render_jobs::controller::claim_job(db, meta.job_id) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return UpdateOutcome::Refused(EditRefusal::RUNNING_SENTENCE.to_string()),
+        Err(error) => {
+            return UpdateOutcome::Refused(format!("The job could not be claimed: {error}"));
+        }
+    };
+    let expected = ExpectedRow::from_meta(meta);
+    match db.update_render_job_at(meta.job_id, &expected, &updated, unix_now()) {
         Ok(true) => {
             // The zones now live in the job file itself.
-            if let Err(error) = crate::gui::rough_colour::store::delete_job_zoning(db, meta.job_id)
-            {
-                tracing::warn!(
-                    "The color zones of render job {} were not removed: {error:#}",
-                    meta.job_id
-                );
-            }
+            forget_job_zones(db, meta.job_id);
             UpdateOutcome::Saved { requeued }
         }
         Ok(false) => UpdateOutcome::RowChanged,
@@ -651,10 +670,10 @@ pub(super) fn saved_text(
 ) -> String {
     let mut text = format!("Job {id} now shows this view.");
     match (old.engine.is_ray(), new.engine.is_ray()) {
-        (false, true) => text.push_str(" It is now Ray-Traced and renders on this computer."),
+        (false, true) => text.push_str(" It is now Ray-Traced."),
         (true, false) => {
             text.push_str(" It is now Path-Traced with ");
-            text.push_str(&samples_of(new).to_string());
+            text.push_str(&new.samples_per_pixel().to_string());
             text.push_str(" samples per pixel; Edit Render Job changes that.");
         }
         _ => {}
@@ -672,18 +691,23 @@ fn report(
     outcome: &UpdateOutcome,
     old: &RenderJobFile,
     new: &RenderJobFile,
+    notice: Option<&str>,
 ) {
     match outcome {
         UpdateOutcome::Saved { requeued } => {
-            job_changed(ui, id);
-            crate::gui::show_toast(ui, &saved_text(id, old, new, *requeued), "info");
+            job_changed(id);
+            crate::gui::show_toast(
+                ui,
+                &with_notice(saved_text(id, old, new, *requeued), notice),
+                toast_kind(MessageKind::Info, notice.is_some()),
+            );
         }
         UpdateOutcome::Unchanged => crate::gui::show_toast(
             ui,
             "This view already matches the job; nothing was changed.",
-            "info",
+            MessageKind::Info,
         ),
-        UpdateOutcome::RowChanged => refuse(ui, ROW_CHANGED),
+        UpdateOutcome::RowChanged => refuse(ui, EDITED_SINCE),
         UpdateOutcome::Refused(sentence) => refuse(ui, sentence),
     }
 }

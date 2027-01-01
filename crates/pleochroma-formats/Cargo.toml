@@ -16,12 +16,17 @@ publish = { workspace = true }
 [dependencies]
 # The native `.psdd` design file's on-disk encoding (`src/native/`): `serde` for the schema
 # types, `toml` for the text format itself, `sha2` for the SHA-256 of each attachment. See
-# `native/mod.rs`'s own module doc comment for why TOML (not `serde_json`) and SHA-256 (not
-# a cheaper non-cryptographic hash) are the right choices. `asc`, `gcs`, and `gem` (this
+# the module doc of `native/mod.rs` for why TOML (not `serde_json`), and the doc of
+# `sha256_hex` in `native/fingerprint.rs` for why SHA-256. `asc`, `gcs`, and `gem` (this
 # crate's other format modules) use none of these.
 serde = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
+
+[features]
+# `asc::hostile_inputs`: the hostile `.asc` texts of the reader's tests, for the tests of other
+# crates. For dev-dependencies only; no application turns it on.
+test-fixtures = []
 
 [dev-dependencies]
 # The published designs the tests use come from the design library (`pleochroma_vault::
@@ -31,6 +36,8 @@ toml = { workspace = true }
 # manifest, which breaks the cycle. With a version, `cargo publish --workspace` has no valid
 # order for the two crates.
 pleochroma-vault = { path = "../pleochroma-vault", features = ["test-designs"] }
+# The source-tree rules that `tests/rules/main.rs` runs over this crate and the whole workspace.
+pleochroma-rules = { workspace = true }
 
 [lints]
 workspace = true

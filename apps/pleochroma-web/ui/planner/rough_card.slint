@@ -1,0 +1,621 @@
+import { Theme } from "../components/theme.slint";
+import { RoughPlanModel, RoughFinding } from "../models/rough_plan_model.slint";
+import { KitIcon, KitIcons, KitIconButton, KitButton, KitCombo, KitCaption, KitSegment, KitSegmentBar } from "@pleochroma-kit/components/kit/kit.slint";
+import { PlanField, ShapeTile, NoteChip, FillBar } from "parts.slint";
+import { WrapText } from "@pleochroma-kit/components/kit/wrap_text.slint";
+import { InclusionSection } from "inclusion_section.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+// The scan card of step 1: the file, what the import counted, the "..." menu, the bounding box
+// and the file units, which read the same file again in the new unit (`rescan-units`).
+component ScanCard inherits Rectangle {
+    property <bool> editable: !RoughPlanModel.running && !RoughPlanModel.mesh-busy;
+    property <bool> menu_open: false;
+    border-radius: 10px;
+    background: Theme.bg-input;
+    min-height: card_lay.preferred-height;
+    card_lay := VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 8px;
+                    background: Theme.bg-elevated;
+                    KitIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        d: KitIcons.scan;
+                        size: 22px;
+                        ink: Theme.accent-cyan-hover;
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+                Rectangle {
+                    height: 18px;
+                    Text {
+                        x: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: RoughPlanModel.scan-file != "" ? RoughPlanModel.scan-file
+                            : (RoughPlanModel.scan-reading ? "Reading the scan..."
+                                : (RoughPlanModel.base-kind == 3 ? "Scan saved with the plan" : "No scan chosen yet"));
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                Rectangle {
+                    height: 15px;
+                    Text {
+                        x: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: RoughPlanModel.mesh-busy ? RoughPlanModel.mesh-busy-text
+                            : (RoughPlanModel.base-kind == 3 ? RoughPlanModel.scan-stats : "Choose an OBJ, STL or PLY file.");
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+            if RoughPlanModel.base-kind == 3: VerticalLayout {
+                alignment: center;
+                KitIconButton {
+                    d: KitIcons.more;
+                    size: 28px;
+                    stroke: 2.6px;
+                    label: "Scan Menu";
+                    hint: "Replace the scan with another file, or read this file again.";
+                    enabled: root.editable;
+                    clicked => { root.menu_open = !root.menu_open; }
+                }
+            }
+        }
+
+        if root.menu_open: VerticalLayout {
+            spacing: 4px;
+            KitButton {
+                text: "Replace Scan...";
+                kind: 2;
+                h: 28px;
+                enabled: root.editable;
+                hint: "Pick another OBJ, STL or PLY file to replace this scan.";
+                clicked => {
+                    root.menu_open = false;
+                    RoughPlanModel.import-obj();
+                }
+            }
+            KitButton {
+                text: "Re-read";
+                kind: 2;
+                h: 28px;
+                enabled: root.editable && RoughPlanModel.scan-can-reread;
+                hint: "Read the same file again, in the unit chosen in the card.";
+                reason: "The file of this scan is not kept. Choose Replace Scan to read one.";
+                clicked => {
+                    root.menu_open = false;
+                    RoughPlanModel.rescan-units(RoughPlanModel.mesh-unit-index);
+                }
+            }
+        }
+
+        if RoughPlanModel.scan-reading && RoughPlanModel.scan-progress >= 0: FillBar {
+            fraction: RoughPlanModel.scan-progress;
+            accessible-role: AccessibleRole.progress-indicator;
+            accessible-label: "Reading Progress";
+            accessible-value: Math.round(RoughPlanModel.scan-progress * 100) + " percent";
+        }
+
+        if !RoughPlanModel.mesh-busy: HorizontalLayout {
+            spacing: 6px;
+            if RoughPlanModel.base-kind == 3: VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 4px;
+                KitCaption { text: "Size (bounding box)"; }
+                Rectangle {
+                    height: 28px;
+                    Text {
+                        x: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: RoughPlanModel.scan-size-text;
+                        font-size: 13px;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+            if RoughPlanModel.base-kind != 3: Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                spacing: 4px;
+                width: 96px;
+                KitCaption { text: "File units"; }
+                KitCombo {
+                    model: RoughPlanModel.mesh-units;
+                    current-index <=> RoughPlanModel.mesh-unit-index;
+                    enabled: root.editable;
+                    label: "Unit of the Numbers in a Mesh File";
+                    hint: RoughPlanModel.scan-can-reread || RoughPlanModel.base-kind != 3
+                        ? "The unit the numbers in the file are in. The planner scales them to millimeters. Changing it reads the same file again."
+                        : "The unit of the numbers in an inclusion's mesh file. The file of this scan is not kept, so the scan itself is not read again.";
+                    selected(i) => {
+                        if RoughPlanModel.scan-can-reread {
+                            RoughPlanModel.rescan-units(i);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !RoughPlanModel.mesh-busy && RoughPlanModel.base-kind != 3: HorizontalLayout {
+            alignment: start;
+            KitButton {
+                text: "Choose File...";
+                icon: KitIcons.scan;
+                hint: "Pick an OBJ, STL or PLY file of the rough. Files up to 64 MB are read.";
+                enabled: root.editable;
+                clicked => { RoughPlanModel.import-obj(); }
+            }
+        }
+    }
+}
+
+component LinkTextItem inherits Rectangle {
+    in property <string> text;
+    in property <string> alabel;
+    in property <string> hint;
+    callback clicked();
+
+    height: 24px;
+    width: link_text.preferred-width + 8px;
+    border-radius: 6px;
+    border-width: fs.has-focus ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.alabel;
+    accessible-description: root.hint;
+    accessible-action-default => { root.clicked(); };
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    link_text := Text {
+        x: 4px;
+        y: 0px;
+        height: parent.height;
+        text: root.text;
+        font-size: 12px;
+        color: touch.has-hover ? Theme.accent-cyan : Theme.accent-cyan-hover;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// One line of the import report: a level icon, the finding, its consequence, and Show.
+component ReportItem inherits HorizontalLayout {
+    in property <RoughFinding> finding;
+    in property <int> index;
+
+    spacing: 8px;
+    VerticalLayout {
+        alignment: start;
+        padding-top: 1px;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: root.finding.level == 0 ? Theme.badge-emerald-bg
+                : (root.finding.level == 1 ? Theme.surface-info
+                : (root.finding.level == 2 ? Theme.badge-amber-bg : Theme.danger-surface-hover));
+            KitIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                d: root.finding.level == 0 ? KitIcons.check : (root.finding.level == 1 ? KitIcons.info : KitIcons.close);
+                size: 11px;
+                stroke: 2.2px;
+                ink: root.finding.level == 0 ? Theme.accent-emerald
+                    : (root.finding.level == 1 ? Theme.accent-cyan
+                    : (root.finding.level == 2 ? Theme.accent-amber : Theme.danger));
+            }
+        }
+    }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        spacing: 1px;
+        WrapText {
+            text: root.finding.text;
+            font_size: 12px;
+            text_color: Theme.text-primary;
+        }
+        if root.finding.detail != "": WrapText {
+            text: root.finding.detail;
+            font_size: 11px;
+            text_color: Theme.text-secondary;
+        }
+    }
+    if root.finding.has-place: VerticalLayout {
+        alignment: start;
+        LinkTextItem {
+            text: "Show";
+            hint: "Turn the 3D view to this place in the scan and highlight it.";
+            alabel: "Show Finding " + (root.index + 1) + " in the View";
+            clicked => { RoughPlanModel.finding-show(root.index); }
+        }
+    }
+}
+
+// A file the planner did not take, told beside the report of the scan that is still the rough.
+component ScanRefusal inherits Rectangle {
+    border-radius: 10px;
+    background: Theme.bg-input;
+    border-width: 1px;
+    border-color: Theme.danger-border;
+    min-height: ref_lay.preferred-height;
+
+    ref_lay := VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: RoughPlanModel.scan-refusal-file;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+            Rectangle {
+                height: 20px;
+                width: badge_text.preferred-width + 14px;
+                border-radius: 10px;
+                background: Theme.danger-surface-hover;
+                badge_text := Text {
+                    x: 7px;
+                    height: parent.height;
+                    text: "refused";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.danger;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        WrapText {
+            text: RoughPlanModel.scan-refusal-text;
+            font_size: 12px;
+            text_color: Theme.danger;
+        }
+        WrapText {
+            text: "This file was not used. The rough stays as it was.";
+            font_size: 11px;
+            text_color: Theme.text-secondary;
+        }
+        HorizontalLayout {
+            alignment: start;
+            KitButton {
+                text: "Dismiss";
+                hint: "Take this message away. The rough and its report stay.";
+                clicked => { RoughPlanModel.dismiss-scan-refusal(); }
+            }
+        }
+    }
+}
+
+// The import report of a scan: the shape the planner works on and one line per finding.
+component ScanReport inherits Rectangle {
+    border-radius: 10px;
+    background: Theme.bg-input;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    min-height: rep_lay.preferred-height;
+    rep_lay := VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: "Planned on";
+                font-size: 11px;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+            Rectangle {
+                height: 20px;
+                width: verdict_text.preferred-width + 14px;
+                border-radius: 10px;
+                background: RoughPlanModel.scan-verdict == 0 ? Theme.badge-emerald-bg
+                    : Theme.badge-amber-bg;
+                verdict_text := Text {
+                    x: 7px;
+                    height: parent.height;
+                    text: RoughPlanModel.scan-verdict-text != "" ? RoughPlanModel.scan-verdict-text
+                        : (RoughPlanModel.scan-verdict == 0 ? "the scan itself" : "its convex outline");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: RoughPlanModel.scan-verdict == 0 ? Theme.success
+                        : Theme.badge-amber-text;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        for finding[i] in RoughPlanModel.scan-findings: ReportItem {
+            finding: finding;
+            index: i;
+        }
+    }
+}
+
+// Step 1 of the left column: the rough's shape, sizes, material, weighed carat, weight check
+// and inclusions.
+export component RoughCard inherits VerticalLayout {
+    property <bool> editable: !RoughPlanModel.running && !RoughPlanModel.mesh-busy;
+    padding-left: 12px;
+    padding-right: 12px;
+    padding-bottom: 12px;
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 6px;
+        ShapeTile {
+            d: KitIcons.block;
+            text: "Block";
+            hint: "A rectangular block of rough. You give its three sizes in millimeters.";
+            on: RoughPlanModel.base-kind == 0;
+            enabled: root.editable;
+            picked => { RoughPlanModel.set-base(0); }
+        }
+        ShapeTile {
+            d: KitIcons.cylinder;
+            text: "Cylinder";
+            hint: "A round rod of rough: you give its diameter, its length and the axis it runs along.";
+            on: RoughPlanModel.base-kind == 1;
+            enabled: root.editable;
+            picked => { RoughPlanModel.set-base(1); }
+        }
+        ShapeTile {
+            d: KitIcons.pebble;
+            text: "Pebble";
+            hint: "A rounded, pebble-shaped rough. You give its three sizes in millimeters.";
+            on: RoughPlanModel.base-kind == 2;
+            enabled: root.editable;
+            picked => { RoughPlanModel.set-base(2); }
+        }
+        ShapeTile {
+            d: KitIcons.scan;
+            text: "3D Scan";
+            hint: "Use your own 3D scan of the rough from an .OBJ, .STL or .PLY file. Choosing this opens a file picker. Files up to 64 MB are read.";
+            on: RoughPlanModel.base-kind == 3;
+            enabled: root.editable;
+            picked => { RoughPlanModel.import-obj(); }
+        }
+    }
+
+    // A file that was refused, then the scan: the file card and, once it is read, the import
+    // report. A refused file keeps the card up so that another unit can be tried.
+    if RoughPlanModel.scan-refusal-text != "" && !RoughPlanModel.mesh-busy: ScanRefusal {}
+    if RoughPlanModel.scan-card-shown: ScanCard {}
+    if RoughPlanModel.scan-verdict >= 0 && !RoughPlanModel.mesh-busy: ScanReport {}
+
+    if RoughPlanModel.base-kind == 0 || RoughPlanModel.base-kind == 2: HorizontalLayout {
+        spacing: 6px;
+        PlanField {
+            label: "Rough X";
+            alabel: "Rough X (mm)";
+            unit: "mm";
+            hint: "The size of the rough along the X axis, in millimeters.";
+            placeholder: "e.g. 18.4";
+            editable: !RoughPlanModel.running;
+            value <=> RoughPlanModel.rough-x;
+            committed => { RoughPlanModel.base-field-committed(); }
+        }
+        PlanField {
+            label: "Rough Y";
+            alabel: "Rough Y (mm)";
+            unit: "mm";
+            hint: "The size of the rough along the Y axis, in millimeters.";
+            placeholder: "e.g. 11.0";
+            editable: !RoughPlanModel.running;
+            value <=> RoughPlanModel.rough-y;
+            committed => { RoughPlanModel.base-field-committed(); }
+        }
+        PlanField {
+            label: "Rough Z";
+            alabel: "Rough Z (mm)";
+            unit: "mm";
+            hint: "The size of the rough along the Z axis, in millimeters.";
+            placeholder: "e.g. 9.6";
+            editable: !RoughPlanModel.running;
+            value <=> RoughPlanModel.rough-z;
+            committed => { RoughPlanModel.base-field-committed(); }
+        }
+    }
+
+    if RoughPlanModel.base-kind == 1: VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 6px;
+            PlanField {
+                label: "Diameter";
+                alabel: "Diameter (mm)";
+                unit: "mm";
+                hint: "How wide the round rough is across, in millimeters.";
+                placeholder: "e.g. 10.0";
+                editable: !RoughPlanModel.running;
+                value <=> RoughPlanModel.cyl-diameter;
+                committed => { RoughPlanModel.base-field-committed(); }
+            }
+            PlanField {
+                label: "Length";
+                alabel: "Length (mm)";
+                unit: "mm";
+                hint: "How long the rough is along its axis, in millimeters.";
+                placeholder: "e.g. 24.0";
+                editable: !RoughPlanModel.running;
+                value <=> RoughPlanModel.cyl-length;
+                committed => { RoughPlanModel.base-field-committed(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Axis";
+                font-size: 12px;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+            KitSegmentBar {
+                width: 3 * 52px + 8px;
+                HorizontalLayout {
+                    padding: 1px;
+                    spacing: 2px;
+                    alignment: center;
+                    KitSegment {
+                        width: 52px;
+                        text: "X";
+                        hint: "The rod runs along the X axis.";
+                        on: RoughPlanModel.cyl-axis == 0;
+                        enabled: !RoughPlanModel.running;
+                        picked => { RoughPlanModel.cyl-axis = 0; RoughPlanModel.base-field-committed(); }
+                    }
+                    KitSegment {
+                        width: 52px;
+                        text: "Y";
+                        hint: "The rod runs along the Y axis.";
+                        on: RoughPlanModel.cyl-axis == 1;
+                        enabled: !RoughPlanModel.running;
+                        picked => { RoughPlanModel.cyl-axis = 1; RoughPlanModel.base-field-committed(); }
+                    }
+                    KitSegment {
+                        width: 52px;
+                        text: "Z";
+                        hint: "The rod runs along the Z axis.";
+                        on: RoughPlanModel.cyl-axis == 2;
+                        enabled: !RoughPlanModel.running;
+                        picked => { RoughPlanModel.cyl-axis = 2; RoughPlanModel.base-field-committed(); }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        Text {
+            text: "Material";
+            font-size: 11px;
+            color: Theme.text-secondary;
+        }
+        KitCombo {
+            model: RoughPlanModel.materials;
+            current-index <=> RoughPlanModel.material-index;
+            enabled: !RoughPlanModel.running && RoughPlanModel.materials.length > 0;
+            label: "Material of the Rough";
+            hint: "The gem material of the rough. Its specific gravity turns the volume of the model into carats.";
+            selected(i) => { RoughPlanModel.base-field-committed(); }
+        }
+    }
+    if RoughPlanModel.materials.length == 0: WrapText {
+        text: "No material with a known specific gravity is available.";
+        font_size: 11px;
+        text_color: Theme.accent-amber;
+    }
+
+    // Weighed carat: the model's own weight until a weighed carat is typed over it.
+    HorizontalLayout {
+        spacing: 6px;
+        PlanField {
+            label: "Carat";
+            alabel: "Carat (ct)";
+            unit: "ct";
+            hint: "The weight of the rough in carats, if you have weighed it. Leave it alone to use the weight of the model. Fit to Weight scales the model to this weight.";
+            placeholder: "e.g. 8.90";
+            editable: !RoughPlanModel.running;
+            value <=> RoughPlanModel.weighed-ct;
+            committed => { RoughPlanModel.base-field-committed(); }
+        }
+        VerticalLayout {
+            alignment: end;
+            KitButton {
+                text: "Fit to Weight";
+                h: 30px;
+                enabled: root.editable && RoughPlanModel.materials.length > 0;
+                hint: "Scale the model up or down until its weight matches the carat you typed.";
+                reason: RoughPlanModel.running ? "Not while a plan is running. Wait for it to finish, or cancel it."
+                    : (RoughPlanModel.mesh-busy ? "Wait for the mesh to finish loading."
+                    : "No material with a known specific gravity is available.");
+                clicked => { RoughPlanModel.fit-to-weight(); }
+            }
+        }
+    }
+
+    // A mesh job that is not a scan read: the busy line and the read progress.
+    if RoughPlanModel.mesh-busy && !RoughPlanModel.scan-reading: VerticalLayout {
+        spacing: 4px;
+        Text {
+            text: RoughPlanModel.mesh-busy-text;
+            font-size: 11px;
+            color: Theme.text-secondary;
+        }
+        if RoughPlanModel.scan-progress >= 0: FillBar {
+            fraction: RoughPlanModel.scan-progress;
+            accessible-role: AccessibleRole.progress-indicator;
+            accessible-label: "Reading Progress";
+            accessible-value: Math.round(RoughPlanModel.scan-progress * 100) + " percent";
+        }
+    }
+
+    // The weight check, with the model's volume and weight as its tooltip.
+    if RoughPlanModel.weight-check-text != "" || RoughPlanModel.model-text != "": NoteChip {
+        text: RoughPlanModel.weight-check-text != "" ? RoughPlanModel.weight-check-text : RoughPlanModel.model-text;
+        hint: RoughPlanModel.weight-check-text != "" ? RoughPlanModel.model-text : "";
+        level: RoughPlanModel.weight-check-level;
+    }
+
+    if RoughPlanModel.model-error != "": WrapText {
+        text: RoughPlanModel.model-error;
+        font_size: 12px;
+        text_color: Theme.danger;
+    }
+
+    if RoughPlanModel.status-text != "": WrapText {
+        text: RoughPlanModel.status-text;
+        font_size: 11px;
+        text_color: RoughPlanModel.status-level == 1 ? Theme.accent-amber : Theme.text-secondary;
+    }
+
+    if RoughPlanModel.inclusions-possible: InclusionSection {}
+}

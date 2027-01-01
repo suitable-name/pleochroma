@@ -1,0 +1,330 @@
+// The units of the design viewport's picture and of the cards on it.
+import { SolidViewportView } from "../../../ui/components/solid_viewport.slint";
+import { SolidViewportLayers } from "../../../ui/components/solid_viewport/layers.slint";
+import { ViewportChips } from "../../../ui/components/solid_viewport/overlays.slint";
+import { EditFigures } from "../../../ui/components/solid_viewport/edit_figures.slint";
+import { LiveFigures } from "../../../ui/components/gem_viewport/live_figures.slint";
+import { OpticalPanel } from "../../../ui/components/gem_viewport/optical_panel.slint";
+import { Theme } from "../../../ui/theme.slint";
+import { FiguresHelp } from "../../../ui/components/gem_viewport/figures_help.slint";
+import { GesturesButton, GestureRow } from "../../../ui/components/gem_viewport/gestures.slint";
+import { CrystalAxisWatcher } from "../../../ui/components/solid_viewport/crystal_axis_overlay.slint";
+import { DesignBanners } from "../../../ui/components/solid_viewport/banners.slint";
+import { EditorViewportOverlay } from "../../../ui/components/app/viewport_overlay.slint";
+import { LightDome } from "../../../ui/components/parameters_panel/light_dome.slint";
+import { PhotoCanvas, CanvasPath } from "../../../ui/components/locate/photo_canvas.slint";
+import { TiltCurveChart } from "../../../ui/components/performance_graph/tilt_curve_chart.slint";
+
+// What is drawn over the design viewport: the start cards or the "no tiers yet" hint.
+export component ViewportOverlayUnit inherits Window {
+    in property <length> toolbar_height;
+    callback open_recent(string);
+
+    width: 900px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    overlay := EditorViewportOverlay {
+        width: 100%;
+        height: 100%;
+        toolbar_height: root.toolbar_height;
+        open_recent(path) => { root.open_recent(path); }
+    }
+}
+
+// The picture's notes with the same width constraint as the design viewport.
+export component ViewportChipsUnit inherits Window {
+    out property <length> chips_width: chips.width;
+    width: 300px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+    chips := ViewportChips { width: 160px; }
+}
+
+// The banner column of the design viewport, with the room the host gives it.
+export component DesignBannersUnit inherits Window {
+    in property <length> avail: 1500px;
+    out property <length> room: banners.room;
+    width: 1600px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+    banners := DesignBanners {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: self.preferred-height;
+        avail: root.avail;
+    }
+}
+
+// The watcher of the axis controls alone: it draws nothing.
+// The light dome alone; it keeps the angles it sends, as the Lighting tab does.
+export component LightDomeUnit inherits Window {
+    in-out property <float> azimuth: 48.0;
+    in-out property <float> elevation: 72.0;
+    in-out property <bool> map_mode: false;
+    in-out property <bool> dome_enabled: true;
+    in-out property <string> hint;
+    callback moved(float, float);
+
+    width: 300px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+
+    dome := LightDome {
+        x: 0px;
+        y: 0px;
+        azimuth: root.azimuth;
+        elevation: root.elevation;
+        map_mode: root.map_mode;
+        enabled: root.dome_enabled;
+        hint: root.hint;
+        edited(az, el) => {
+            root.moved(az, el);
+            if !root.map_mode {
+                root.elevation = el;
+            }
+            root.azimuth = az;
+        }
+    }
+}
+
+export component CrystalAxisWatcherUnit inherits Window {
+    width: 400px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+    watcher := CrystalAxisWatcher { }
+}
+
+// The design viewport alone. Its origin is the window's, so a pointer position is the picture's
+// own.
+export component SolidViewportUnit inherits Window {
+    in property <length> view_w: 1000px;
+    in property <length> view_h: 700px;
+    in property <bool> use_platform_font: false;
+    // A key the picture rejected.
+    callback fell_through(string);
+    width: 1600px;
+    height: 1200px;
+    default-font-family: root.use_platform_font ? "" : "FixedTestFont";
+    outer := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            root.fell_through(event.text);
+            accept
+        }
+        view := SolidViewportView {
+            x: 0px;
+            y: 0px;
+            width: root.view_w;
+            height: root.view_h;
+        }
+    }
+}
+
+// The pictures of the design viewport alone, with the viewport's drag state.
+export component SolidViewportLayersUnit inherits Window {
+    in property <bool> is_dragging;
+    width: 800px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    layers := SolidViewportLayers {
+        width: 100%;
+        height: 100%;
+        is_dragging: root.is_dragging;
+    }
+}
+
+// The chart of the tilt dialog alone.
+export component TiltCurveChartUnit inherits Window {
+    in property <bool> ready: true;
+    in property <bool> loading;
+    in property <string> problem;
+    in property <[float]> brilliance;
+    in property <[float]> windowing;
+    in property <[float]> extinction;
+    in-out property <int> axis: 0;
+    callback asked(int, float);
+    callback chosen(float);
+    width: 944px;
+    height: 260px;
+    default-font-family: "FixedTestFont";
+    chart := TiltCurveChart {
+        x: 0px;
+        y: 0px;
+        width: 944px;
+        extra_axes_ready: root.ready;
+        extra_axes_loading: root.loading;
+        problem: root.problem;
+        selected_axis_index: root.axis;
+        active_brilliance_values: root.brilliance;
+        active_windowing_values: root.windowing;
+        active_extinction_values: root.extinction;
+        request_tilt_hover_preview(axis, tilt) => { root.asked(axis, tilt); }
+        tilt_chosen(tilt) => { root.chosen(tilt); }
+    }
+}
+
+// The figures card of the editor's design.
+export component EditFiguresUnit inherits Window {
+    in property <length> room: 600px;
+    in property <bool> narrow;
+    out property <string> change_note: card.change_note;
+    out property <length> card_height: card.card_height;
+    width: 900px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    card := EditFigures {
+        x: 0px;
+        y: 0px;
+        room: root.room;
+        narrow: root.narrow;
+    }
+}
+
+export component LiveFiguresUnit inherits Window {
+    width: 900px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    card := LiveFigures {
+        x: 0px;
+        y: 0px;
+        view_right: 900px;
+        view_bottom: 900px;
+    }
+}
+
+export component OpticalPanelUnit inherits Window {
+    in property <length> unit_width: 760px;
+    in property <length> unit_height: 1600px;
+    in property <length> panel_width: root.width;
+    in property <length> panel_height: root.height;
+    in property <bool> use_platform_font: false;
+    in property <string> caption_probe;
+    in property <length> caption_probe_width: root.panel_width;
+    out property <length> panel_minimum_width: panel.minimum_controls_width;
+    out property <length> single_line_width: single_line.preferred-width;
+    out property <length> single_line_height: single_line.preferred-height;
+    out property <length> wrapped_caption_height: wrapped_caption.preferred-height;
+    out property <color> caption_ink: Theme.text-primary;
+    out property <color> panel_background: Theme.surface-dialog;
+
+    // In the test font (1 em per byte) the two columns of boxes are far wider than in the
+    // program; a narrower window would cut off the right end of the opacity row.
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: root.use_platform_font ? "" : "FixedTestFont";
+    panel := OpticalPanel {
+        width: root.panel_width;
+        height: root.panel_height;
+        x: 0px;
+        y: 0px;
+    }
+
+    // References use the window's font and stay outside the panel's layout and hit testing.
+    single_line := Text {
+        visible: false;
+        text: root.caption_probe;
+        wrap: no-wrap;
+    }
+
+    wrapped_caption := Text {
+        visible: false;
+        width: root.caption_probe_width;
+        text: root.caption_probe;
+        wrap: word-wrap;
+    }
+}
+
+export component FiguresHelpUnit inherits Window {
+    width: 420px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    help := FiguresHelp {
+        width: 100%;
+        height: 100%;
+    }
+}
+
+// The mouse button with its card, inside a scope that sees what the button rejects.
+export component GesturesUnit inherits Window {
+    in property <[GestureRow]> items: [
+        { k: "Drag", v: "Orbit the stone", shown: true },
+        { k: "Scroll", v: "Zoom", shown: true },
+    ];
+    in property <int> rows: 2;
+    in property <length> room_above: 1000px;
+    in property <string> extra_line;
+    // The test backend sends the platform font through its real text shaper.
+    in property <bool> use_platform_font: false;
+    callback fell_through(string);
+    callback dismissed();
+    width: 400px;
+    height: 600px;
+    default-font-family: root.use_platform_font ? "" : "FixedTestFont";
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            root.fell_through(event.text);
+            return accept;
+        }
+        gestures := GesturesButton {
+            x: 20px;
+            y: 500px;
+            items: root.items;
+            rows: root.rows;
+            room_above: root.room_above;
+            extra_line: root.extra_line;
+            dismissed => { root.dismissed(); }
+        }
+    }
+}
+
+// The photo of the locate, rig and rough color windows, with a Tab stop after it. `missed`
+// counts the keys that the photo left to the window.
+export component PhotoCanvasUnit inherits Window {
+    width: 400px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+    in property <bool> enabled: true;
+    in property <bool> has_photo;
+    in property <int> image_w: 1;
+    in property <int> image_h: 1;
+    in property <int> zoom: 1;
+    in property <[CanvasPath]> paths;
+    callback marked(float, float);
+    out property <int> missed;
+
+    base := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            root.missed += 1;
+            return accept;
+        }
+        canvas := PhotoCanvas {
+            x: 0px;
+            y: 0px;
+            width: 400px;
+            height: 300px;
+            label: "Photo, Front";
+            enabled: root.enabled;
+            has_photo: root.has_photo;
+            image_w: root.image_w;
+            image_h: root.image_h;
+            zoom: root.zoom;
+            paths: root.paths;
+            clicked(fx, fy) => { root.marked(fx, fy); }
+        }
+        other := FocusScope {
+            x: 0px;
+            y: 0px;
+            width: 0px;
+            height: 0px;
+        }
+    }
+}

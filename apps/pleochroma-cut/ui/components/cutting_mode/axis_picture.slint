@@ -1,6 +1,7 @@
 import { Theme } from "../../theme.slint";
 
-// The crystal axis in the stone, from above (index 0 at the right) and from the side (table up):
+// The crystal axis in the stone, from above, turned as the crown view (azimuth 0 up, clockwise),
+// and from the side (table up):
 // the first page of cutting mode shows it beside the sentence that says how to orient the rough.
 //
 // The strokes are SVG path commands in a 380 x 190 box (`pleochroma_editor::cutting_mode::
@@ -11,23 +12,37 @@ export component CmAxisPicture inherits Rectangle {
     in property <string> description;
     // The stone's outlines in both views and the index 0 mark.
     in property <string> frame;
-    // The crystal axis in both views.
+    // The lines of the crystal axis in both views.
     in property <string> axis;
+    // Its filled dots.
+    in property <string> dots;
     // The two optic axes of a two-axis stone, as dashes; empty for a one-axis stone.
     in property <string> optic;
+    // The number at the index mark and the middle of it, as fractions of the drawing's width and
+    // height.
+    in property <string> index_label;
+    in property <float> index_x;
+    in property <float> index_y;
 
     accessible-role: AccessibleRole.image;
     accessible-label: "Crystal Axis in the Stone";
     accessible-description: root.description;
 
-    // The box's proportions: 380 wide, 190 high, with the two captions under it (34 px).
-    property <length> picture_w: Math.min(root.width, Math.max(0px, root.height - 34px) * 2);
+    // The box's proportions: 380 wide, 190 high. Above it 4 px, under it the two captions and,
+    // for a two-axis stone, the legend.
+    // One more line under the captions for the legend of a two-axis stone.
+    property <length> legend_h: root.optic != "" ? 18px : 0px;
+    // What the component needs beside the drawing: 4 px above it, 40 px of captions under it,
+    // and the legend's line.
+    out property <length> chrome_h: 44px + root.legend_h;
+    property <length> origin_y: 4px;
+    property <length> picture_w: Math.min(root.width, Math.max(0px, root.height - root.chrome_h) * 2);
     property <length> picture_h: root.picture_w / 2;
     property <length> origin_x: (root.width - root.picture_w) / 2;
 
     Path {
         x: root.origin_x;
-        y: 0px;
+        y: root.origin_y;
         width: root.picture_w;
         height: root.picture_h;
         fit: fill;
@@ -40,7 +55,7 @@ export component CmAxisPicture inherits Rectangle {
     }
     Path {
         x: root.origin_x;
-        y: 0px;
+        y: root.origin_y;
         width: root.picture_w;
         height: root.picture_h;
         fit: fill;
@@ -49,11 +64,23 @@ export component CmAxisPicture inherits Rectangle {
         commands: root.axis;
         stroke: Theme.accent-amber;
         stroke-width: 3px;
+        fill: transparent;
+    }
+    Path {
+        x: root.origin_x;
+        y: root.origin_y;
+        width: root.picture_w;
+        height: root.picture_h;
+        fit: fill;
+        viewbox-width: 380;
+        viewbox-height: 190;
+        commands: root.dots;
         fill: Theme.accent-amber;
+        stroke-width: 0px;
     }
     if root.optic != "": Path {
         x: root.origin_x;
-        y: 0px;
+        y: root.origin_y;
         width: root.picture_w;
         height: root.picture_h;
         fit: fill;
@@ -64,18 +91,28 @@ export component CmAxisPicture inherits Rectangle {
         stroke-width: 1.5px;
         fill: transparent;
     }
+    if root.index_label != "": Text {
+        x: root.origin_x + root.index_x * root.picture_w - self.width / 2;
+        y: root.origin_y + root.index_y * root.picture_h - self.height / 2;
+        text: root.index_label;
+        font-size: 12px;
+        font-weight: 600;
+        color: Theme.text-secondary;
+    }
     if root.optic != "": Text {
-        x: root.origin_x + 4px;
-        y: 2px;
+        x: root.origin_x;
+        y: root.origin_y + root.picture_h + 40px;
+        width: root.picture_w;
+        horizontal-alignment: center;
         text: "Dashed: Optic Axes";
         font-size: 12px;
         color: Theme.accent-cyan;
     }
     Text {
         x: root.origin_x;
-        y: root.picture_h + 2px;
+        y: root.origin_y + root.picture_h + 8px;
         width: root.picture_w / 2;
-        text: "From Above (Index 0 at the Right)";
+        text: "From Above, as the Crown View";
         font-size: 12px;
         color: Theme.text-muted;
         horizontal-alignment: center;
@@ -83,7 +120,7 @@ export component CmAxisPicture inherits Rectangle {
     }
     Text {
         x: root.origin_x + root.picture_w / 2;
-        y: root.picture_h + 2px;
+        y: root.origin_y + root.picture_h + 8px;
         width: root.picture_w / 2;
         text: "From the Side (Table Up)";
         font-size: 12px;

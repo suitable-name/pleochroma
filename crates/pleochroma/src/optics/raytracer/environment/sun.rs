@@ -1,7 +1,7 @@
 //! The direct sun of [`LightingModel::DaylightSun`](super::LightingModel::DaylightSun):
 //! disc constants, radiance factor and the cone sampler / pdf for next-event estimation.
 
-use super::rig::horizon_blend;
+use super::rig::sun_horizon_fade;
 use glam::Vec3;
 
 // ---------------------------------------------------------------------------------
@@ -19,8 +19,9 @@ use glam::Vec3;
 // 83 % at 90 degrees.
 //
 // The head shadow does not dim the sun: it models the observer's body blocking the sky dome,
-// and the NEE draw has no observer. The horizon blend at the key direction does fade it
-// (`sun_radiance_factor`), so a key below the horizon switches the sun off.
+// and the NEE draw has no observer. The fade `smoothstep(0, 0.05, key.y)` at the key
+// direction does dim it (`sun_radiance_factor`), and it is exactly zero at and below the
+// horizon, so a key below the horizon switches the sun off.
 //
 // Spectrum: D65. The sun's own 5500-5800 K spectrum would need its own `spec_power` input in
 // the WGSL twins.
@@ -30,17 +31,17 @@ use glam::Vec3;
 pub const SUN_DISC_COS: f32 = 0.999_988_9;
 /// `1 - SUN_DISC_COS`, exactly (`186 * 2^-24`), kept as its own literal so the cone sampler
 /// never subtracts two nearly equal numbers.
-pub(super) const SUN_ONE_MINUS_COS: f32 = 1.108_646_4e-5;
+pub const SUN_ONE_MINUS_COS: f32 = 1.108_646_4e-5;
 /// Solid angle of the sun disc in steradians: `2 pi * SUN_ONE_MINUS_COS`.
-pub(super) const SUN_SOLID_ANGLE: f32 = 6.965_831e-5;
+pub const SUN_SOLID_ANGLE: f32 = 6.965_831e-5;
 /// Radiance of the sun disc in the dome's radiance units (see the derivation above).
 pub const SUN_RADIANCE: f32 = 40_000.0;
 
 /// The sun's wavelength-independent radiance factor: [`SUN_RADIANCE`] faded by the horizon
 /// blend at the key direction. The disc is uniform, so this one number is the sun's radiance
 /// for every direction inside it, for the BSDF-sampled lookup and the NEE draw alike.
-pub(super) fn sun_radiance_factor(key_dir: Vec3) -> f32 {
-    SUN_RADIANCE * horizon_blend(key_dir)
+pub fn sun_radiance_factor(key_dir: Vec3) -> f32 {
+    SUN_RADIANCE * sun_horizon_fade(key_dir)
 }
 
 /// A direction drawn uniformly over the sun disc about `key_dir` from two uniform `[0, 1)`
@@ -66,8 +67,12 @@ pub(super) fn sun_cone_direction(key_dir: Vec3, u0: f32, u1: f32) -> Vec3 {
 
 /// The solid-angle pdf of [`sun_cone_direction`] at `dir`: `1 / SUN_SOLID_ANGLE` inside the
 /// disc, `0.0` outside. `dir` must be a unit vector.
+///
+/// The technique has no support while the sun is switched off (a key at or below the
+/// horizon, [`sun_radiance_factor`] `== 0`): the pdf is `0.0` there too, so a competing
+/// BSDF-sampled escape keeps its full weight and the dropped light-sample is not paid for twice.
 pub(super) fn sun_nee_pdf(key_dir: Vec3, dir: Vec3) -> f32 {
-    if dir.dot(key_dir) >= SUN_DISC_COS {
+    if dir.dot(key_dir) >= SUN_DISC_COS && sun_radiance_factor(key_dir) > 0.0 {
         1.0 / SUN_SOLID_ANGLE
     } else {
         0.0

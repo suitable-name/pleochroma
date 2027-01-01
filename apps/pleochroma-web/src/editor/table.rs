@@ -43,7 +43,7 @@
 
 use super::edit::Dirty;
 use crate::{
-    AppWindow, GuideModel, TierRowData, TierTableModel, WarningLine,
+    AppModel, AppWindow, GuideModel, TierCellEdit, TierRowData, TierTableModel, WarningLine,
     app::{
         Ctx,
         push::{MessageKind, show_message},
@@ -51,13 +51,14 @@ use crate::{
         state::{SolveState, WebApp},
     },
 };
-use pleochroma_cut_core::design::TierRef;
+use pleochroma::geometry::meet_solver::SolvedTier;
+use pleochroma_cut_core::{Design, design::TierRef};
 use pleochroma_editor::{
     solve_policy::{SolveCostEstimate, should_solve_synchronously_for},
     view_model::{
         TierRow, TierRowKind,
         rows::{
-            manufacturability_warnings_tagged, tier_items, tier_items_from_solved,
+            LastSolve, manufacturability_warnings_tagged, tier_items, tier_items_from_solved,
             tier_items_stale_with_last_solved,
         },
         solid_status::tier_matches_filter,
@@ -155,6 +156,39 @@ pub fn editable_tier(ctx: &Ctx, raw: i32, action: &str) -> Option<usize> {
     }
 }
 
+/// Applies a text typed into an open angle cell. `false`: it was refused, and the editor keeps
+/// it.
+pub(super) fn settle_cell(ctx: &Ctx) -> bool {
+    let Some(ui) = ctx.ui.upgrade() else {
+        return true;
+    };
+    let cell = ui.global::<TierCellEdit>();
+    let identity = cell.get_identity();
+    let text = cell.get_text();
+    if identity.is_empty() || text == cell.get_opened() {
+        return true;
+    }
+    let row = ui
+        .global::<TierTableModel>()
+        .invoke_row_of_identity(identity);
+    if row < 0 {
+        cell.set_identity(SharedString::new());
+        ui.global::<AppModel>().set_text_focus(false);
+        show_message(
+            ctx,
+            MessageKind::Info,
+            "The tier is gone, so the text typed for it was dropped.",
+        );
+        return true;
+    }
+    let applied = super::nudge::commit_angle(ctx, row, &text);
+    if applied {
+        cell.set_opened(text);
+        cell.set_settled(true);
+    }
+    applied
+}
+
 /// Enforces that the concave selection never coexists with a flat selection or a
 /// multi-selection and does not outlive its tier -- however the flat selection was made
 /// (a click on a facet in the Solid view, an arrow key, ...). Call with no `RefCell` borrow
@@ -237,6 +271,9 @@ struct TableState {
     /// [`Self::stale_epoch`] as of the last rebuild: a design generation that moved with
     /// the epoch unchanged was edited by someone else.
     rebuilt_epoch: u64,
+    /// The readings of the last installed solve, tagged with the tier ids of the design it
+    /// was solved for: the stale rows after an edit read their masts through it.
+    last_solve: Option<LastSolve>,
     pushed: Option<Snapshot>,
     /// The rows as built (multi-select flags not applied).
     rows: Vec<TierRow>,
@@ -265,6 +302,16 @@ pub fn mark_stale(dirty: Dirty) {
         }
         table.stale_epoch += 1;
     });
+}
+
+/// Keeps the solve readings `tiers` of `design` for the stale rows until the next solve.
+pub fn record_solve(design: &Design, tiers: &[SolvedTier]) {
+    TABLE.with(|cell| cell.borrow_mut().last_solve = LastSolve::new(design, tiers.to_vec()));
+}
+
+/// Drops the recorded solve readings when no design matches them.
+pub fn forget_solve() {
+    TABLE.with(|cell| cell.borrow_mut().last_solve = None);
 }
 
 const fn solve_key(app: &WebApp) -> SolveKey {
@@ -363,7 +410,7 @@ impl TableState {
             return;
         }
         let last = match &app.solve {
-            SolveState::Solved { tiers, .. } => Some(tiers.as_slice()),
+            SolveState::Solved { .. } => self.last_solve.as_ref(),
             _ => None,
         };
         let dirty: BTreeSet<usize> = if self.stale.all {
@@ -371,7 +418,8 @@ impl TableState {
         } else {
             self.stale.tiers.clone()
         };
-        self.rows = tier_items_stale_with_last_solved(d, n_d, last, &dirty);
+        let rows = tier_items_stale_with_last_solved(d, n_d, last, &dirty);
+        self.rows = rows;
     }
 }
 
@@ -388,9 +436,34 @@ fn small_enough_to_resolve(app: &WebApp) -> bool {
     should_solve_synchronously_for(SolveCostEstimate::of(&design.session.design), last)
 }
 
+/// The stable identity of the tier `row` shows: the design load, its kind and its tier id.
+/// An open inline angle edit belongs to it, not to the row the tier happens to sit in.
+fn tier_identity(app: &WebApp, row: &TierRow) -> SharedString {
+    let (Some(design), Ok(tier)) = (app.design.as_ref(), usize::try_from(row.index)) else {
+        return SharedString::default();
+    };
+    let design = &design.session.design;
+    let id = if row.kind == TierRowKind::Concave {
+        design
+            .concave_tier_ids
+            .get(tier)
+            .map(|id| format!("concave:{}", id.0))
+    } else {
+        design.tier_id_at(tier).map(|id| format!("flat:{}", id.0))
+    };
+    id.map_or_else(SharedString::default, |id| {
+        format!("{}:{id}", app.design_epoch).into()
+    })
+}
+
 /// One row as the Slint struct, with the multi-select flag applied. `flat_count` turns a
 /// concave row's own index into its row id (see [`resolve_row`]).
-fn row_data(row: &TierRow, flat_count: usize, multi_selected: bool) -> TierRowData {
+fn row_data(
+    row: &TierRow,
+    identity: SharedString,
+    flat_count: usize,
+    multi_selected: bool,
+) -> TierRowData {
     let concave = row.kind == TierRowKind::Concave;
     let tier = usize::try_from(row.index).unwrap_or(usize::MAX);
     let id = row_id(
@@ -404,6 +477,7 @@ fn row_data(row: &TierRow, flat_count: usize, multi_selected: bool) -> TierRowDa
     .unwrap_or(row.index);
     TierRowData {
         index: id,
+        identity,
         code: row.code.as_str().into(),
         is_concave: concave,
         tool_line: row.tool_line.as_str().into(),
@@ -427,10 +501,12 @@ fn row_data(row: &TierRow, flat_count: usize, multi_selected: bool) -> TierRowDa
         strategy_is_uncertain: row.strategy_is_uncertain,
         strategy_detail: row.strategy_detail.as_str().into(),
         needs_anchor: row.needs_anchor,
+        state_text: row.state_text().into(),
+        problem: row.solve_state.is_problem(),
         imported_meet_text: row.imported_meet_text.as_str().into(),
         orbit_status: row.orbit_status.as_str().into(),
-        orbit_incomplete: row.orbit_incomplete,
-        is_detached: row.is_detached,
+        orbit_incomplete: row.orbit.incomplete,
+        is_detached: row.orbit.detached,
         block: row.block.as_str().into(),
         margin_text: row.margin_text.as_str().into(),
         risk_level: row.risk_level,
@@ -484,7 +560,7 @@ fn status_push(app: &WebApp, solving: bool) -> StatusPush {
     let (undo_label, redo_label) = app.design.as_ref().map_or_else(
         || (String::new(), String::new()),
         |design| {
-            let history = &design.session.history;
+            let history = design.session.history();
             let d = &design.session.design;
             (
                 history.peek_undo().map_or_default(|e| e.describe(d)),
@@ -585,7 +661,7 @@ pub fn sync(ctx: &Ctx) {
                             // shares its index with one of them but is never in it.
                             let multi = row.kind == TierRowKind::Flat
                                 && now.selection.multi.contains(&index);
-                            row_data(row, flat_rows, multi)
+                            row_data(row, tier_identity(&app, row), flat_rows, multi)
                         })
                         .collect()
                 }),
@@ -652,11 +728,17 @@ pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     model.set_warnings(ModelRc::from(warning_model.clone()));
     TABLE.with(|cell| {
         let mut table = cell.borrow_mut();
-        table.row_model = Some(row_model);
+        table.row_model = Some(row_model.clone());
         table.warning_model = Some(warning_model);
     });
 
     model.on_matches_filter(|haystack, filter| tier_matches_filter(&haystack, &filter));
+    let rows = Rc::clone(&row_model);
+    model.on_row_of_identity(move |identity| {
+        rows.iter()
+            .find(|row| row.identity == identity)
+            .map_or(-1, |row| row.index)
+    });
 
     super::selection::wire(&model, ctx);
     super::edit::wire(&model, ctx);

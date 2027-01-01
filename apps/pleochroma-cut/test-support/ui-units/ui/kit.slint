@@ -1,0 +1,113 @@
+import { KitButton, ScrollFade } from "@pleochroma-kit/components/kit/kit.slint";
+import { R3Tile, R3Wide, R3Link, R3Button } from "../../../ui/components/kit/r3c.slint";
+
+export component R3PartsUnit inherits Window {
+    in property <bool> on: true;
+    in property <string> hint;
+    in property <string> reason;
+    in property <string> tile_detail: "About 50 designs";
+    callback pressed(string);
+    public function take_wide() { wide.focus(); }
+    width: 400px;
+    height: 320px;
+    default-font-family: "FixedTestFont";
+    VerticalLayout {
+        tile := R3Tile { text: "Quick"; detail: root.tile_detail; enabled: root.on; hint: root.hint; reason: root.reason; picked => { root.pressed("tile"); } }
+        wide := R3Wide { text: "Explore Paths"; enabled: root.on; hint: root.hint; reason: root.reason; clicked => { root.pressed("wide"); } }
+        link := R3Link { text: "Gallery"; enabled: root.on; hint: root.hint; reason: root.reason; clicked => { root.pressed("link"); } }
+        button := R3Button { text: "Open"; enabled: root.on; hint: root.hint; reason: root.reason; clicked => { root.pressed("button"); } }
+        next := KitButton { text: "Next"; hint: "The next stop."; }
+    }
+}
+
+// A button with a greatest width beside one without.
+export component WideButtonUnit inherits Window {
+    in property <string> words;
+    in property <length> limit: 200px;
+    callback pressed();
+
+    width: 600px;
+    height: 60px;
+    default-font-family: "FixedTestFont";
+
+    button := KitButton {
+        x: 0px;
+        y: 0px;
+        text: root.words;
+        widest: root.limit;
+        clicked => { root.pressed(); }
+    }
+    free := KitButton {
+        x: 0px;
+        y: 30px;
+        h: 30px;
+        text: root.words;
+    }
+}
+
+// Three buttons of which the middle one can leave the Tab order.
+export component ReachableUnit inherits Window {
+    in property <bool> reachable;
+    callback second_clicked();
+
+    width: 600px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+
+    HorizontalLayout {
+        alignment: start;
+        first := KitButton { text: "First"; }
+        second := KitButton { text: "Second"; reachable: root.reachable; clicked => { root.second_clicked(); } }
+        third := KitButton { text: "Third"; }
+    }
+}
+
+// The fade over a surface that counts the clicks it gets: the fade takes none.
+export component ScrollFadeUnit inherits Window {
+    in property <bool> active: false;
+    in property <bool> top: false;
+    in property <bool> chevron: false;
+    callback clicked();
+
+    width: 200px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+    fade := ScrollFade {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        active: root.active;
+        top: root.top;
+        chevron: root.chevron;
+    }
+}
+
+export component KitButtonUnit inherits Window {
+    in property <bool> second_enabled: true;
+    callback pressed(string);
+
+    width: 600px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+
+    HorizontalLayout {
+        alignment: start;
+        first := KitButton {
+            text: "First";
+            clicked => { root.pressed("First"); }
+        }
+        second := KitButton {
+            enabled: root.second_enabled;
+            text: "Second";
+            clicked => { root.pressed("Second"); }
+        }
+        third := KitButton {
+            text: "Third";
+            clicked => { root.pressed("Third"); }
+        }
+    }
+}

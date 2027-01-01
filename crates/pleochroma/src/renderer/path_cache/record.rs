@@ -61,7 +61,7 @@ const MIN_INDEX_STEP: f32 = 1.0e-7;
 /// `at(lambda)` is `(n(lambda) - n(560)) / (n(610) - n(510))` for the material's base dispersion
 /// curve `n`: zero at the reference wavelength, `-a` at 510 nm and `1 - a` at 610 nm. A material
 /// whose index step between 510 and 610 nm is below `1.0e-7` has zero steps anyway and uses
-/// `(lambda - 560) / 100`. The GPU twin is the shift block of `pcb_phase_b_main` in
+/// `(lambda - 560) / 100`. The GPU twin is `pcb_spectral_setup` in
 /// `shaders/path_cache/phase_b.wgsl`.
 #[derive(Clone, Copy, Debug)]
 pub struct DispersionShift {
@@ -115,7 +115,7 @@ pub const DEPTH_E: usize = 1;
 pub const DEPTH_BETA: usize = 2;
 
 /// Lower edge (nm) of the first comb bin.
-const BIN_ORIGIN_NM: f32 = 385.0;
+pub(crate) const BIN_ORIGIN_NM: f32 = 385.0;
 
 /// The record holds one wavelength bin only: `weight` is non-zero in slot [`ExitRecord::bin`].
 pub const FLAG_PER_BIN: u32 = 1 << 0;
@@ -129,6 +129,8 @@ pub const FLAG_GLARE: u32 = 1 << 3;
 pub const FLAG_DIRECT: u32 = 1 << 4;
 /// Bit position of the 3-bit wavelength bin of a `PER_BIN` record.
 pub const BIN_SHIFT: u32 = 8;
+/// Mask of the wavelength bin after [`BIN_SHIFT`]: three bits, the eight comb bins.
+pub const BIN_MASK: u32 = 7;
 /// Bit position of the 8-bit interior bounce count.
 pub const BOUNCE_SHIFT: u32 = 16;
 
@@ -203,9 +205,17 @@ pub fn f32_to_f16_bits(value: f32) -> u16 {
     sign
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`f16_bits_to_f32`] on this thread: the probe of the decode-once tests.
+    pub(super) static F16_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Converts IEEE half-precision bits to an `f32`.
 #[must_use]
 pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    #[cfg(test)]
+    F16_DECODES.with(|count| count.set(count.get() + 1));
     let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
     let exponent = i32::from((bits >> 10) & 0x1f);
     let mantissa = f32::from(bits & 0x03ff);
@@ -224,26 +234,28 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 }
 
 /// The index a whole-number `f32` names, clamped to `0..=7`.
-const fn whole_index(value: f32) -> usize {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the value is clamped to 0..=7 just above"
-    )]
-    let index = value.clamp(0.0, 7.0) as usize;
-    index
+fn whole_index(value: f32) -> usize {
+    const WHOLE: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    // The largest whole number not above the value; 0 for a value below 1 or not a number.
+    WHOLE
+        .iter()
+        .rposition(|&whole| whole <= value.clamp(0.0, 7.0))
+        .unwrap_or(0)
 }
 
-/// Quantizes a value in `[0, 1]` to 16 bits.
+/// Quantizes a value in `[0, 1]` to 16 bits (rounded to nearest, a NaN is 0).
+///
+/// The rounded value is a whole number in `0..=65535`; its integer is read from the float's
+/// bits (mantissa shifted by the exponent), which is the truncation of the conversion.
 fn quantize_unorm16(value: f32) -> u16 {
     let scaled = (value.clamp(0.0, 1.0) * 65535.0).round();
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the value is clamped to 0..=65535 just above"
-    )]
-    let bits = scaled as u16;
-    bits
+    if scaled.is_nan() || scaled < 1.0 {
+        return 0;
+    }
+    let bits = scaled.to_bits();
+    let exponent = (bits >> 23) - 127;
+    let mantissa = (bits & 0x007f_ffff) | 0x0080_0000;
+    u16::try_from(mantissa >> (23 - exponent)).unwrap_or(u16::MAX)
 }
 
 /// Octahedral position (in `[-1, 1]^2`) of a direction.
@@ -295,6 +307,9 @@ fn reflect_into_square(p: Vec2) -> Vec2 {
 
 /// Unit direction of an octahedral position; a position outside the square is first brought
 /// back in ([`reflect_into_square`]).
+///
+/// Divides by the length like `pcb_oct_decode` of `shaders/path_cache/phase_b.wgsl` (its twin);
+/// not `normalize_or_zero`, which multiplies by the reciprocal.
 #[must_use]
 pub fn oct_decode(p: Vec2) -> Vec3 {
     let p = reflect_into_square(p);
@@ -308,33 +323,35 @@ pub fn oct_decode(p: Vec2) -> Vec3 {
     } else {
         Vec3::new(p.x, p.y, z)
     };
-    v.normalize_or_zero()
+    let len = v.length();
+    if len > 0.0 { v / len } else { Vec3::ZERO }
 }
 
 /// Quantizes an octahedral position to two `u16`.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "plain operations: the shader twin is contracted by the driver, so no fused result is pinned"
-)]
 pub fn oct_pack(p: Vec2) -> [u16; 2] {
+    // Separate multiply and add: phase_b.wgsl has no pack line, so there is no fma twin.
+    let scaled = p * 0.5;
     [
-        quantize_unorm16(p.x * 0.5 + 0.5),
-        quantize_unorm16(p.y * 0.5 + 0.5),
+        quantize_unorm16(scaled.x + 0.5),
+        quantize_unorm16(scaled.y + 0.5),
     ]
 }
 
 /// Inverse of [`oct_pack`].
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "plain operations: the shader twin is contracted by the driver, so no fused result is pinned"
-)]
 pub fn oct_unpack(bits: [u16; 2]) -> Vec2 {
-    Vec2::new(
-        (f32::from(bits[0]) / 65535.0) * 2.0 - 1.0,
-        (f32::from(bits[1]) / 65535.0) * 2.0 - 1.0,
-    )
+    // Fused: twin of the `fma(` at `pcb_unpack_oct` of phase_b.wgsl: fma(x, 2.0, -1.0).
+    let unit = Vec2::new(f32::from(bits[0]), f32::from(bits[1])) / 65535.0;
+    Vec2::new(unit.x.mul_add(2.0, -1.0), unit.y.mul_add(2.0, -1.0))
+}
+
+/// `depth . alphas` as `fma(d0, a0, fma(d1, a1, d2 * a2))`.
+///
+/// Fused: twin of the `fma(` at `pcb_optical_depth` of `shaders/path_cache/phase_b.wgsl`.
+#[must_use]
+pub fn depth_dot(depth: &[f32; DEPTH_LEN], alphas: &[f32; DEPTH_LEN]) -> f32 {
+    depth[0].mul_add(alphas[0], depth[1].mul_add(alphas[1], depth[2] * alphas[2]))
 }
 
 /// Index of the comb bin that contains `lambda_nm` (clamped to the comb).
@@ -410,13 +427,8 @@ impl ExitRecord {
     ///
     /// The GPU twin is `pcb_optical_depth` of `shaders/path_cache/phase_b.wgsl`.
     #[must_use]
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "plain operations: the shader twin is contracted by the driver, so no fused result is pinned"
-    )]
     pub fn optical_depth(&self, alphas: [f32; DEPTH_LEN]) -> f32 {
-        let depth = self.depths();
-        depth[0] * alphas[0] + (depth[1] * alphas[1] + depth[2] * alphas[2])
+        depth_dot(&self.depths(), &alphas)
     }
 
     /// The exit direction at the reference wavelength.
@@ -458,7 +470,7 @@ impl ExitRecord {
     /// The wavelength bin of a `PER_BIN` record.
     #[must_use]
     pub const fn bin(&self) -> usize {
-        ((self.flags >> BIN_SHIFT) & 7) as usize
+        ((self.flags >> BIN_SHIFT) & BIN_MASK) as usize
     }
 
     /// The absorption-free spectral weight at `lambda_nm`.
@@ -468,15 +480,36 @@ impl ExitRecord {
     /// sees is this times `exp(-optical_depth)` at its wavelength (`shade::Shader`); the cover
     /// test reads this value alone.
     #[must_use]
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "plain operations: the shader twin is contracted by the driver, so no fused result is pinned"
-    )]
     pub fn weight_at(&self, lambda_nm: f32) -> f32 {
+        self.weight_with(lambda_nm, |slot| f16_bits_to_f32(self.weight[slot]))
+    }
+
+    /// [`Self::weight_at`] for every wavelength of `lambdas`, with each stored half float decoded
+    /// once for the whole set instead of once per wavelength. The values are bit for bit
+    /// those of [`Self::weight_at`].
+    #[must_use]
+    pub fn weights_at(&self, lambdas: &[f32; COMB_LEN]) -> [f32; COMB_LEN] {
+        let mut decoded = [0.0_f32; COMB_LEN];
+        if self.is_per_bin() {
+            // Only the bin's slot is ever read.
+            let bin = self.bin();
+            decoded[bin] = f16_bits_to_f32(self.weight[bin]);
+        } else {
+            decoded = self.weights();
+        }
+        let mut out = [0.0_f32; COMB_LEN];
+        for (slot, &lambda) in out.iter_mut().zip(lambdas) {
+            *slot = self.weight_with(lambda, |index| decoded[index]);
+        }
+        out
+    }
+
+    /// The weight at `lambda_nm`, reading the stored value of a comb slot through `value`.
+    fn weight_with(&self, lambda_nm: f32, value: impl Fn(usize) -> f32) -> f32 {
         if self.is_per_bin() {
             let bin = self.bin();
             return if bin_of(lambda_nm) == bin {
-                f16_bits_to_f32(self.weight[bin])
+                value(bin)
             } else {
                 0.0
             };
@@ -485,8 +518,9 @@ impl ExitRecord {
         let lower_whole = position.floor().min(6.0);
         let fraction = position - lower_whole;
         let lower = whole_index(lower_whole);
-        f16_bits_to_f32(self.weight[lower]) * (1.0 - fraction)
-            + f16_bits_to_f32(self.weight[lower + 1]) * fraction
+        // Fused: twin of the `fma(` at `pcb_weight_at` of phase_b.wgsl:
+        // fma(lower, 1 - fraction, upper * fraction).
+        value(lower).mul_add(1.0 - fraction, value(lower + 1) * fraction)
     }
 
     /// `true` when this record stands for the branch with the folded signature `signature` at the

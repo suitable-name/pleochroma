@@ -1,0 +1,31 @@
+import { Theme } from "../../theme.slint";
+
+// A word-wrapped note sized to its own width. A wrapped `Text` in a layout reports only the
+// height of its first line, so this box computes the height the text needs. With `live` a screen
+// reader reads the text when it changes, at once with `urgent`.
+export component WrapText inherits Rectangle {
+    in property <string> text;
+    in property <bool> live: false;
+    in property <bool> urgent: false;
+    in property <length> font_size: 10px;
+    in property <int> font_weight: 400;
+    in property <brush> text_color: Theme.text-secondary;
+    in property <TextHorizontalAlignment> alignment: TextHorizontalAlignment.left;
+
+    height: note.preferred-height;
+    min-width: 0px;
+    note := Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        text: root.text;
+        font-size: root.font_size;
+        font-weight: root.font_weight;
+        color: root.text_color;
+        horizontal-alignment: root.alignment;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+        accessible-live-region: !root.live ? AccessibleLiveness.off
+            : (root.urgent ? AccessibleLiveness.assertive : AccessibleLiveness.polite);
+    }
+}

@@ -9,7 +9,7 @@
 // (`optics::polarization::MuellerMatrix::*`, `optics::raytracer::{tir_phase_delta,
 // signed_frame_rotation_psi}`, `optics::dispersion::DispersionModel::evaluate`,
 // `optics::raytracer::spectral_absorption`,
-// `optics::raytracer::absorption::channel_absorption_alphas_assigned`).
+// `optics::raytracer::absorption::channel_absorption_alphas_solved`).
 
 // ---------------------------------------------------------------------------------
 // MuellerMatrix::frame_rotation + StokesVector::apply_matrix

@@ -61,7 +61,10 @@ fn the_schedule_is_described_for_the_banner() {
         },
         0.1,
     );
-    assert!(floored.contains("0.100 x peak") && floored.contains("6400"), "{floored}");
+    assert!(
+        floored.contains("0.100 x peak") && floored.contains("6400"),
+        "{floored}"
+    );
 }
 
 #[test]
@@ -76,7 +79,12 @@ fn the_line_search_is_described_for_the_banner() {
     assert_eq!(describe_line_search(&[1.0, 0.5, 0.25]), "1 / 0.5 / 0.25");
     assert_eq!(describe_line_search(&DEFAULT_LINE_SEARCH), "1 / 0.5 / 0.25");
     assert_eq!(describe_line_search(&[1.0]), "1");
-    assert_eq!(describe_line_search(&[]), "");
+    assert_eq!(describe_line_search(&[]), "1 (unit fallback)");
+    assert_eq!(
+        describe_line_search(&[0.0, f64::NAN, -2.0]),
+        "1 (unit fallback)"
+    );
+    assert_eq!(describe_line_search(&[0.0, 0.5, f64::INFINITY]), "0.5");
 }
 
 #[test]
@@ -113,6 +121,9 @@ fn the_algorithm_and_the_objectives_are_described_for_the_banner() {
 fn the_imitation_progress_line_shows_loss_cosine_and_labels_instead_of_the_critic() {
     let mut point = blank_point();
     point.imitation_loss = 0.123;
+    point.imitation_loss_availability = Some(
+        crate::stats::observations::LossAvailability::Measured(0.123),
+    );
     point.zero_loss = 0.987;
     point.update_of_iteration = Some(4);
     point.train_cosine = Some(0.71);
@@ -147,6 +158,9 @@ fn the_imitation_progress_line_shows_loss_cosine_and_labels_instead_of_the_criti
 fn the_ppo_progress_line_keeps_the_explained_variance() {
     let mut point = blank_point();
     point.imitation_loss = 0.123;
+    point.imitation_loss_availability = Some(
+        crate::stats::observations::LossAvailability::Measured(0.123),
+    );
     point.explained_variance = Some(0.97);
     let line = progress_line(&point, false, 10, 10, &[]);
     assert!(line.contains("ev +0.97"), "{line}");
@@ -166,6 +180,12 @@ fn the_progress_line_shows_the_evaluation_rate_and_the_model_oracle_ratio() {
     point.evaluations_this_round = 9000;
     point.rollout_secs = 8.0;
     point.update_secs = 1.0;
+    point.timing = Some(crate::stats::observations::IterationTiming {
+        secs: 9.0,
+        complete: true,
+        evaluations: 9000,
+        ..Default::default()
+    });
     point.val_improvement = Some(3.0);
     point.val_improvement_oracle = Some(6.0);
     let line = progress_line(&point, true, 1, 10, &[]);
@@ -220,6 +240,8 @@ fn an_imitation_line_shows_the_update_its_wait_and_its_iteration() {
     point.update_secs = 4.26;
     point.update_wait_secs = 0.04;
     point.update_of_iteration = Some(12);
+    point.imitation_loss_availability =
+        Some(crate::stats::observations::LossAvailability::Measured(0.0));
     let line = progress_line(&point, true, 13, 100, &[]);
     assert!(line.contains("upd 4.3s (waited 0.0s, of #13)"), "{line}");
     assert!(line.contains("loss 0.000"), "{line}");
@@ -231,6 +253,9 @@ fn completed_metrics_keep_update_provenance_and_slow_throughput() {
     let mut point = blank_point();
     point.update_of_iteration = Some(12);
     point.imitation_loss = 0.123;
+    point.imitation_loss_availability = Some(
+        crate::stats::observations::LossAvailability::Measured(0.123),
+    );
     point.train_cosine = Some(0.71);
     point.steps_per_sec = 0.58;
     point.accepted_frac = 0.125;
@@ -271,6 +296,19 @@ fn the_evaluation_rate_of_a_run_sums_the_rounds() {
     b.evaluations_this_round = 3000;
     b.rollout_secs = 2.0;
     b.update_secs = 1.0;
+    assert_eq!(overall_evaluations_per_sec(&[a.clone(), b.clone()]), None);
+    a.timing = Some(crate::stats::observations::IterationTiming {
+        secs: 6.0,
+        complete: true,
+        evaluations: 6000,
+        ..Default::default()
+    });
+    b.timing = Some(crate::stats::observations::IterationTiming {
+        secs: 3.0,
+        complete: true,
+        evaluations: 3000,
+        ..Default::default()
+    });
     let rate = overall_evaluations_per_sec(&[a, b]).unwrap();
     assert!((rate - 1000.0).abs() < 1e-3, "{rate}");
     // An overlapping update counts by the main thread's wait, not by its own duration.
@@ -280,6 +318,12 @@ fn the_evaluation_rate_of_a_run_sums_the_rounds() {
     c.update_secs = 9.0;
     c.update_wait_secs = 0.0;
     c.update_of_iteration = Some(0);
+    c.timing = Some(crate::stats::observations::IterationTiming {
+        secs: 3.0,
+        complete: true,
+        evaluations: 3000,
+        ..Default::default()
+    });
     let rate = overall_evaluations_per_sec(&[c]).unwrap();
     assert!((rate - 1000.0).abs() < 1e-3, "{rate}");
     // Points without recorded time or evaluations give no rate.
@@ -316,4 +360,47 @@ fn replay_occupancy_is_visible_when_available() {
     let json = serde_json::to_value(&point).unwrap();
     assert_eq!(json["replay_rows"], 123);
     assert_eq!(json["replay_bytes"], 2 * 1024 * 1024);
+}
+
+#[test]
+fn score_descriptions_identify_optional_weighted_terms_and_additive_shape() {
+    for mode in [
+        ObjectiveSampling::Balanced,
+        ObjectiveSampling::Presets,
+        ObjectiveSampling::Mixed,
+    ] {
+        let description = describe_score(mode);
+        assert!(description.contains("loss in points (lower is better)"));
+        assert!(description.contains("shape-target penalty"));
+        assert_eq!(
+            description.contains("yield and face-up tone"),
+            mode != ObjectiveSampling::Balanced
+        );
+        assert!(!description.contains("0-100"));
+    }
+}
+
+#[test]
+fn progress_output_keeps_finite_scores_outside_the_optical_percent_scale() {
+    let point = IterationMetricPoint {
+        best_score: Some(-12.25),
+        ..blank_point()
+    };
+    assert!(progress_line(&point, true, 1, 10, &[]).contains("lowest episode score -12.25"));
+}
+
+#[test]
+fn progress_cells_round_at_half_and_accept_maximum_counters() {
+    assert_eq!(progress_fill(0, 0), (0, None));
+    assert_eq!(progress_fill(1, 41).0, 0);
+    assert_eq!(progress_fill(1, 40).0, 1);
+    assert_eq!(
+        progress_fill(usize::MAX, usize::MAX),
+        (BAR_WIDTH, Some(100.0))
+    );
+    assert_eq!(progress_fill(100, 10), (BAR_WIDTH, Some(100.0)));
+    assert_eq!(
+        render_sparkline(&[-f32::MAX, f32::NAN, f32::MAX, f32::INFINITY], 4),
+        "_?#?"
+    );
 }

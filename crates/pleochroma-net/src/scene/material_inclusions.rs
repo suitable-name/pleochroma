@@ -82,39 +82,32 @@ impl MaterialInclusions {
     }
 }
 
-/// The ranges `BraggStructure::new` clamps to, and the rule its decoder (`TryFrom` of the
-/// stored fields) applies: a value outside them was not made by `new`, and the worker would
-/// refuse it when it decodes the message. The lattice normal is zero (a random normal per
-/// domain) or a unit vector within `1e-3` in squared length, exactly as the decoder reads it.
+/// The limits of a structure are `BraggStructure::validate`, the one rule the structure's own
+/// decoder applies, so a record that passes here is never refused when the worker decodes the
+/// message.
 fn validate_structure(structure: &BraggStructure) -> Result<(), String> {
-    let in_range = |value: f32, lo: f32, hi: f32| value.is_finite() && (lo..=hi).contains(&value);
-    let normal_length_squared = structure.normal.length_squared();
-    let ok = in_range(structure.cell_size, 0.01, 5.0)
-        && in_range(structure.lambda_low_nm, 350.0, 900.0)
-        && in_range(structure.lambda_high_nm, 350.0, 900.0)
-        && structure.lambda_low_nm <= structure.lambda_high_nm
-        && in_range(structure.purity, 0.01, 0.3)
-        && in_range(structure.coverage, 0.0, 1.0)
-        && in_range(structure.peak_reflectance, 0.01, 0.95)
-        && in_range(structure.mosaic, 0.0, 0.5)
-        && structure.normal.is_finite()
-        && (normal_length_squared <= 0.0 || (normal_length_squared - 1.0).abs() < 1e-3);
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "effects.material_inclusions.structure is implausible: {structure:?}"
-        ))
-    }
+    structure.validate().map_err(|reason| {
+        format!("effects.material_inclusions.structure is implausible ({reason}): {structure:?}")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::Vec3;
+    use pleochroma::optics::inclusions::bragg::BraggParams;
 
     fn record(normal: Vec3) -> MaterialInclusions {
-        let structure = BraggStructure::new(1, 0.2, (450.0, 650.0), 0.05, 0.8, 0.5, 0.05, normal);
+        let structure = BraggStructure::new(BraggParams {
+            seed: 1,
+            cell_size: 0.2,
+            lambda_range_nm: (450.0, 650.0),
+            purity: 0.05,
+            coverage: 0.8,
+            peak_reflectance: 0.5,
+            mosaic: 0.05,
+            normal,
+        });
         MaterialInclusions {
             families: Vec::new(),
             structure: Some(BraggStructure {
@@ -125,13 +118,84 @@ mod tests {
     }
 
     /// The lattice normal is held to the decoder's rule: zero or a unit vector. A sender-side
-    /// structure with a half-length normal passed the old bound (`<= 1.001`) and then failed
-    /// the worker's decode.
+    /// structure with a half-length normal would pass an upper bound alone (`<= 1.001`) and
+    /// then fail the worker's decode.
     #[test]
     fn the_lattice_normal_is_zero_or_a_unit_vector() {
         assert_eq!(record(Vec3::ZERO).validate(), Ok(()));
         assert_eq!(record(Vec3::Y).validate(), Ok(()));
         assert!(record(Vec3::new(0.0, 0.5, 0.0)).validate().is_err());
         assert!(record(Vec3::new(0.0, 1.002, 0.0)).validate().is_err());
+    }
+
+    /// the record's check and the structure's own decoder are one rule, so a structure
+    /// the sender lets through is never one the worker refuses to decode (and the reverse).
+    #[test]
+    fn the_record_check_and_the_structure_decoder_agree_on_every_limit() {
+        let base = record(Vec3::Y)
+            .structure
+            .expect("the record has a structure");
+        let variants = [
+            base,
+            BraggStructure {
+                cell_size: 9.0,
+                ..base
+            },
+            BraggStructure {
+                lambda_low_nm: 800.0,
+                lambda_high_nm: 500.0,
+                ..base
+            },
+            BraggStructure {
+                lambda_high_nm: 950.0,
+                ..base
+            },
+            BraggStructure {
+                purity: 0.5,
+                ..base
+            },
+            BraggStructure {
+                coverage: 1.5,
+                ..base
+            },
+            BraggStructure {
+                peak_reflectance: 0.99,
+                ..base
+            },
+            BraggStructure {
+                mosaic: 0.9,
+                ..base
+            },
+            BraggStructure {
+                normal: Vec3::new(0.0, 0.5, 0.0),
+                ..base
+            },
+            BraggStructure {
+                normal: Vec3::new(0.0, 1.002, 0.0),
+                ..base
+            },
+            BraggStructure {
+                normal: Vec3::new(0.0, 1.0004, 0.0),
+                ..base
+            },
+            BraggStructure {
+                cell_size: f32::NAN,
+                ..base
+            },
+            BraggStructure {
+                normal: Vec3::new(0.0, f32::NAN, 0.0),
+                ..base
+            },
+        ];
+        for structure in variants {
+            let bytes = postcard::to_allocvec(&structure).unwrap();
+            let decodes = postcard::from_bytes::<BraggStructure>(&bytes).is_ok();
+            let record = MaterialInclusions {
+                families: Vec::new(),
+                structure: Some(structure),
+            };
+            assert_eq!(record.validate().is_ok(), decodes, "{structure:?}");
+            assert_eq!(structure.validate().is_ok(), decodes, "{structure:?}");
+        }
     }
 }

@@ -9,19 +9,20 @@ use std::{
     sync::Mutex,
 };
 
-const CAPACITY: usize = 16;
+pub const CAPACITY: usize = 16;
 
 #[derive(Debug)]
-pub(crate) struct RequestCache<T>(Mutex<VecDeque<Entry<T>>>);
+pub struct RequestCache<T, K = ()>(Mutex<VecDeque<Entry<T, K>>>);
 
 #[derive(Debug)]
-struct Entry<T> {
+struct Entry<T, K> {
     proposal: Design,
     bounds: BTreeMap<usize, (f64, f64)>,
+    tag: K,
     result: T,
 }
 
-impl<T> Default for RequestCache<T> {
+impl<T, K> Default for RequestCache<T, K> {
     fn default() -> Self {
         Self(Mutex::new(VecDeque::new()))
     }
@@ -36,15 +37,7 @@ fn same_bounds(a: &BTreeMap<usize, (f64, f64)>, b: &BTreeMap<usize, (f64, f64)>)
 
 impl<T: Clone> RequestCache<T> {
     pub(crate) fn get(&self, proposal: &Design, bounds: &BTreeMap<usize, (f64, f64)>) -> Option<T> {
-        self.0
-            .lock()
-            .ok()?
-            .iter()
-            .rev()
-            .find(|entry| {
-                same_state(&entry.proposal, proposal) && same_bounds(&entry.bounds, bounds)
-            })
-            .map(|entry| entry.result.clone())
+        self.get_tagged(proposal, bounds, &())
     }
 
     pub(crate) fn insert(
@@ -53,21 +46,62 @@ impl<T: Clone> RequestCache<T> {
         bounds: &BTreeMap<usize, (f64, f64)>,
         result: T,
     ) {
-        if let Ok(mut entries) = self.0.lock() {
-            if let Some(i) = entries.iter().position(|entry| {
-                same_state(&entry.proposal, proposal) && same_bounds(&entry.bounds, bounds)
-            }) {
-                entries.remove(i);
-            }
-            entries.push_back(Entry {
-                proposal: proposal.clone(),
-                bounds: bounds.clone(),
-                result,
-            });
-            while entries.len() > CAPACITY {
-                entries.pop_front();
-            }
+        self.insert_tagged(proposal, bounds, (), result);
+    }
+}
+
+impl<T: Clone, K: PartialEq> RequestCache<T, K> {
+    pub(crate) fn get_tagged(
+        &self,
+        proposal: &Design,
+        bounds: &BTreeMap<usize, (f64, f64)>,
+        tag: &K,
+    ) -> Option<T> {
+        self.0
+            .lock()
+            .ok()?
+            .iter()
+            .rev()
+            .find(|entry| entry.matches(proposal, bounds, tag))
+            .map(|entry| entry.result.clone())
+    }
+
+    /// Returns whether admitting this result displaced an unrelated entry.
+    pub(crate) fn insert_tagged(
+        &self,
+        proposal: &Design,
+        bounds: &BTreeMap<usize, (f64, f64)>,
+        tag: K,
+        result: T,
+    ) -> bool {
+        let Ok(mut entries) = self.0.lock() else {
+            return false;
+        };
+        if let Some(i) = entries
+            .iter()
+            .position(|entry| entry.matches(proposal, bounds, &tag))
+        {
+            entries.remove(i);
         }
+        let evicted = entries.len() == CAPACITY;
+        if evicted {
+            entries.pop_front();
+        }
+        entries.push_back(Entry {
+            proposal: proposal.clone(),
+            bounds: bounds.clone(),
+            tag,
+            result,
+        });
+        evicted
+    }
+}
+
+impl<T, K: PartialEq> Entry<T, K> {
+    fn matches(&self, proposal: &Design, bounds: &BTreeMap<usize, (f64, f64)>, tag: &K) -> bool {
+        &self.tag == tag
+            && same_state(&self.proposal, proposal)
+            && same_bounds(&self.bounds, bounds)
     }
 }
 

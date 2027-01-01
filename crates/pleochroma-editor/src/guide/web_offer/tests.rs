@@ -1,41 +1,55 @@
 //! Tests for the web offer table and the web overlays, run against the real catalogue.
 
 use super::{
-    WEB_LESSONS, WEB_ONLY_TARGETS, WebClass, WebFeature, WebFeatures, is_offered_on_web,
-    overlay::all_overlays, web_adapt, web_lesson, web_offered_ids, web_text_problems,
+    DESKTOP_ONLY_PHRASES, WEB_LESSONS, WEB_ONLY_TARGETS, WebClass, WebLibrary, is_offered_on_web,
+    overlay::{adapt_traced, all_control_overlays, all_overlays, control_overlay_for, overlay_for},
+    web_adapt, web_lesson, web_text_problems,
 };
-use crate::guide::{CURRICULUM, Goal, Group, GuideCatalog, HIGHLIGHT_TARGETS, Platform};
+use crate::guide::{
+    CURRICULUM, Goal, Group, Guide, GuideCatalog, HIGHLIGHT_TARGETS, Perform, Platform,
+};
 use std::collections::BTreeSet;
 
-/// A build that has `feature` and none of the others.
-fn only(feature: WebFeature) -> WebFeatures {
-    WebFeatures {
-        library: feature == WebFeature::Library,
-        concave_edit: feature == WebFeature::ConcaveEdit,
-        deep_solve: feature == WebFeature::DeepSolve,
-        cutting_mode: feature == WebFeature::CuttingMode,
+/// Every text a learner reads in `guide`, one per line.
+pub(super) fn words(guide: &Guide) -> String {
+    let mut lines = vec![guide.title.clone(), guide.summary.clone()];
+    for step in &guide.steps {
+        lines.push(step.title.clone());
+        lines.push(step.intro.clone());
+        lines.extend(step.actions.iter().cloned());
+        lines.push(step.check.clone());
+        lines.push(step.why.clone());
+        lines.push(step.waiting.clone());
     }
+    lines.join("\n")
 }
 
-#[test]
-fn every_curriculum_lesson_is_classified_exactly_once() {
-    let curriculum: Vec<&str> = CURRICULUM
+/// Every lesson of the learning path, in its order.
+fn curriculum_ids() -> Vec<&'static str> {
+    CURRICULUM
         .iter()
         .flat_map(|(_, ids)| ids.iter().copied())
-        .collect();
+        .collect()
+}
+
+/// Fails when the table leaves a lesson of the path out, lists one
+/// twice or in another order.
+#[test]
+fn the_offer_table_lists_the_learning_path_in_order() {
+    let path = curriculum_ids();
+    let unique: BTreeSet<&str> = path.iter().copied().collect();
+    assert_eq!(path.len(), unique.len());
     let table: Vec<&str> = WEB_LESSONS.iter().map(|lesson| lesson.id).collect();
-    let curriculum_set: BTreeSet<&str> = curriculum.iter().copied().collect();
     let table_set: BTreeSet<&str> = table.iter().copied().collect();
     assert_eq!(table.len(), table_set.len(), "a lesson is classified twice");
-    assert_eq!(curriculum.len(), curriculum_set.len());
     assert_eq!(
-        table_set, curriculum_set,
-        "the offer table and the learning path list different lessons"
+        table, path,
+        "the offer table and the learning path list different lessons or a different order"
     );
 }
 
 #[test]
-fn the_classes_have_the_audited_sizes() {
+fn each_class_holds_the_counted_number_of_lessons() {
     let count = |class: WebClass| {
         WEB_LESSONS
             .iter()
@@ -43,101 +57,249 @@ fn the_classes_have_the_audited_sizes() {
             .count()
     };
     assert_eq!(
-        (
-            count(WebClass::A),
-            count(WebClass::B),
-            count(WebClass::C),
-            count(WebClass::D)
-        ),
-        // Class C also holds the two desktop-only color variant lessons and the corner pick.
-        (11, 9, 44, 36)
+        (count(WebClass::A), count(WebClass::B), count(WebClass::D)),
+        (12, 4, 82)
     );
 }
 
 #[test]
-fn a_feature_is_named_by_every_b_lesson_and_by_no_a_or_c_lesson() {
+fn the_library_waits_for_exactly_the_lessons_that_use_it() {
+    let waiting: BTreeSet<&str> = WEB_LESSONS
+        .iter()
+        .filter(|lesson| lesson.needs_library)
+        .map(|lesson| lesson.id)
+        .collect();
+    assert_eq!(
+        waiting,
+        BTreeSet::from([
+            "library-import",
+            "library-search",
+            "library-filters",
+            "library-load-design",
+            "library-rough-planner",
+            "library-planner-model-rough",
+            "library-planner-results",
+            "library-planner-saved-plans",
+            "library-planner-open-in-editor",
+            "planning-override-orientation",
+            "tiers-adopt-imported-meets",
+            "solving-variants",
+            "viewing-design-lighting",
+        ])
+    );
     for lesson in WEB_LESSONS {
-        match lesson.class {
-            WebClass::B => assert!(lesson.needs.is_some(), "{} names no feature", lesson.id),
-            WebClass::A | WebClass::C => {
-                assert!(lesson.needs.is_none(), "{} names a feature", lesson.id);
-            }
-            WebClass::D => {}
+        if lesson.class == WebClass::B {
+            assert!(
+                lesson.needs_library,
+                "{} is class B and must wait for the library",
+                lesson.id
+            );
         }
     }
 }
 
 #[test]
-fn the_offer_counts_follow_the_features() {
-    assert_eq!(web_offered_ids(WebFeatures::NONE).len(), 46);
-    assert_eq!(web_offered_ids(WebFeatures::ALL).len(), 56);
-    // The library: four class B lessons and the one class D lesson that needs an imported design.
-    assert_eq!(web_offered_ids(only(WebFeature::Library)).len(), 46 + 5);
-    assert_eq!(web_offered_ids(only(WebFeature::ConcaveEdit)).len(), 46 + 2);
-    assert_eq!(web_offered_ids(only(WebFeature::DeepSolve)).len(), 46 + 1);
-    assert_eq!(web_offered_ids(only(WebFeature::CuttingMode)).len(), 46 + 2);
-}
-
-#[test]
-fn without_features_exactly_the_ungated_a_and_d_lessons_are_offered() {
-    let offered: BTreeSet<&str> = web_offered_ids(WebFeatures::NONE).into_iter().collect();
-    for lesson in WEB_LESSONS {
-        let expected = matches!(lesson.class, WebClass::A | WebClass::D) && lesson.needs.is_none();
-        assert_eq!(offered.contains(lesson.id), expected, "{}", lesson.id);
-    }
-    assert!(!offered.contains("tiers-adopt-imported-meets"));
+fn the_optimize_lesson_is_offered_on_every_browser() {
+    let lesson = web_lesson("optimizing-optimize").expect("the optimize lesson is classified");
+    assert_eq!(lesson.class, WebClass::D);
     assert!(is_offered_on_web(
-        "tiers-adopt-imported-meets",
-        only(WebFeature::Library)
+        "optimizing-optimize",
+        WebLibrary::Unavailable
     ));
-}
-
-#[test]
-fn a_class_c_lesson_is_never_offered() {
-    for lesson in WEB_LESSONS
-        .iter()
-        .filter(|lesson| lesson.class == WebClass::C)
-    {
+    let catalogue = GuideCatalog::new();
+    let guide = catalogue
+        .web_guide("optimizing-optimize", WebLibrary::Unavailable)
+        .expect("the optimize lesson is offered without the library");
+    let titles: Vec<&str> = guide.steps.iter().map(|step| step.title.as_str()).collect();
+    assert_eq!(titles.len(), 8, "{titles:?}");
+    assert!(titles.contains(&"Read the result"), "{titles:?}");
+    assert!(titles.contains(&"Apply the result"), "{titles:?}");
+    let text = words(&guide);
+    for gone in [
+        "Aim For",
+        "AIM FOR",
+        "candidate row",
+        "MIN and MAX",
+        "Compare",
+        "Preview",
+    ] {
         assert!(
-            !is_offered_on_web(lesson.id, WebFeatures::ALL),
-            "{}",
-            lesson.id
+            !text.contains(gone),
+            "the optimize lesson still says {gone:?}: {text}"
         );
     }
 }
 
 #[test]
+fn the_offer_follows_the_library_only() {
+    let catalogue = GuideCatalog::new();
+    assert_eq!(catalogue.web_guides(WebLibrary::Unavailable).len(), 85);
+    assert_eq!(catalogue.web_guides(WebLibrary::Available).len(), 98);
+    for id in [
+        "output-render-jobs",
+        "output-render-jobs-queue",
+        "optimizing-deep-solve",
+        "output-cutting-mode",
+        "tiers-concave-sphere-disc",
+    ] {
+        assert!(
+            catalogue.web_guide(id, WebLibrary::Unavailable).is_some(),
+            "{id} is offered without the library"
+        );
+    }
+    for id in ["library-search", "tiers-adopt-imported-meets"] {
+        assert!(
+            catalogue.web_guide(id, WebLibrary::Unavailable).is_none(),
+            "{id} waits for the library"
+        );
+        assert!(
+            catalogue.web_guide(id, WebLibrary::Available).is_some(),
+            "{id} is offered with the library"
+        );
+    }
+    assert!(is_offered_on_web(
+        "build:some-design",
+        WebLibrary::Available
+    ));
+    assert!(!is_offered_on_web(
+        "build:some-design",
+        WebLibrary::Unavailable
+    ));
+}
+
+/// The browser hands out the whole path, in
+/// order; without the library only the thirteen lessons that need it are missing. Fails when
+/// a lesson is dropped, doubled or moved.
+#[test]
+fn every_lesson_of_the_learning_path_is_offered_once_the_library_has_opened() {
+    const NEEDS_THE_LIBRARY: [&str; 13] = [
+        "tiers-adopt-imported-meets",
+        "solving-variants",
+        "viewing-design-lighting",
+        "library-import",
+        "library-search",
+        "library-filters",
+        "library-load-design",
+        "library-rough-planner",
+        "library-planner-model-rough",
+        "library-planner-results",
+        "library-planner-saved-plans",
+        "library-planner-open-in-editor",
+        "planning-override-orientation",
+    ];
+    let catalogue = GuideCatalog::new();
+    let ids = |library| -> Vec<String> {
+        catalogue
+            .web_guides(library)
+            .into_iter()
+            .map(|guide| guide.id)
+            .collect()
+    };
+    let path = curriculum_ids();
+    assert_eq!(ids(WebLibrary::Available), path);
+    let without: Vec<&str> = path
+        .iter()
+        .copied()
+        .filter(|id| !NEEDS_THE_LIBRARY.contains(id))
+        .collect();
+    assert_eq!(without.len() + NEEDS_THE_LIBRARY.len(), path.len());
+    assert_eq!(ids(WebLibrary::Unavailable), without);
+}
+
+#[test]
+fn without_the_library_exactly_the_lessons_that_do_not_wait_for_it_are_offered() {
+    let catalogue = GuideCatalog::new();
+    let guides = catalogue.web_guides(WebLibrary::Unavailable);
+    let offered: BTreeSet<&str> = guides.iter().map(|guide| guide.id.as_str()).collect();
+    for lesson in WEB_LESSONS {
+        let expected = !lesson.needs_library;
+        assert_eq!(offered.contains(lesson.id), expected, "{}", lesson.id);
+    }
+    assert!(!offered.contains("tiers-adopt-imported-meets"));
+    assert!(is_offered_on_web(
+        "tiers-adopt-imported-meets",
+        WebLibrary::Available
+    ));
+}
+
+#[test]
 fn a_generated_lesson_follows_the_library_and_an_unknown_id_is_never_offered() {
-    assert!(is_offered_on_web("build:some-design", WebFeatures::ALL));
-    assert!(!is_offered_on_web("build:some-design", WebFeatures::NONE));
-    assert!(!is_offered_on_web("no-such-lesson", WebFeatures::ALL));
+    assert!(is_offered_on_web(
+        "build:some-design",
+        WebLibrary::Available
+    ));
+    assert!(!is_offered_on_web(
+        "build:some-design",
+        WebLibrary::Unavailable
+    ));
+    assert!(!is_offered_on_web("no-such-lesson", WebLibrary::Available));
     assert!(web_lesson("no-such-lesson").is_none());
+}
+
+#[test]
+fn build_id_eligibility_checks_key_syntax_but_only_the_catalog_knows_registration() {
+    let catalog = GuideCatalog::new();
+    let long = format!("build:{}", "x".repeat(301));
+    for id in [
+        "build:",
+        "build: ",
+        "build:a b",
+        "build:t\tb",
+        "build:é",
+        long.as_str(),
+    ] {
+        assert!(!is_offered_on_web(id, WebLibrary::Available), "{id:?}");
+        assert!(
+            !catalog.is_offered_on_web(id, WebLibrary::Available),
+            "{id:?}"
+        );
+        assert!(catalog.web_guide(id, WebLibrary::Available).is_none());
+    }
+    let limit = format!("build:{}", "x".repeat(300));
+    for id in ["build:Catalog/A:47#Z", limit.as_str()] {
+        assert!(is_offered_on_web(id, WebLibrary::Available), "{id}");
+        assert!(
+            !catalog.is_offered_on_web(id, WebLibrary::Available),
+            "{id}"
+        );
+        assert!(catalog.web_guide(id, WebLibrary::Available).is_none());
+    }
+}
+
+#[test]
+fn catalog_eligibility_and_id_eligibility_agree_for_every_builtin() {
+    let catalog = GuideCatalog::new();
+    for library in [WebLibrary::Unavailable, WebLibrary::Available] {
+        for lesson in WEB_LESSONS {
+            assert_eq!(
+                catalog.is_offered_on_web(lesson.id, library),
+                is_offered_on_web(lesson.id, library),
+                "{} with {library:?}",
+                lesson.id
+            );
+        }
+    }
 }
 
 #[test]
 fn the_catalogue_hands_out_exactly_the_offered_lessons() {
     let catalogue = GuideCatalog::new();
     assert_eq!(catalogue.all().len(), WEB_LESSONS.len());
-    assert_eq!(catalogue.web_guides(WebFeatures::NONE).len(), 46);
-    assert_eq!(catalogue.web_guides(WebFeatures::ALL).len(), 56);
+    assert_eq!(catalogue.web_guides(WebLibrary::Unavailable).len(), 85);
+    assert_eq!(catalogue.web_guides(WebLibrary::Available).len(), 98);
     assert!(
         catalogue
-            .web_guide("optimizing-sweep", WebFeatures::ALL)
+            .web_guide("library-search", WebLibrary::Unavailable)
             .is_none()
     );
     assert!(
         catalogue
-            .web_guide("optimizing-deep-solve", WebFeatures::NONE)
-            .is_none()
-    );
-    assert!(
-        catalogue
-            .web_guide("optimizing-deep-solve", only(WebFeature::DeepSolve))
+            .web_guide("optimizing-deep-solve", WebLibrary::Unavailable)
             .is_some()
     );
     assert!(
         catalogue
-            .web_guide("no-such-lesson", WebFeatures::ALL)
+            .web_guide("no-such-lesson", WebLibrary::Available)
             .is_none()
     );
 }
@@ -151,12 +313,9 @@ fn every_overlay_belongs_to_one_lesson_the_web_can_offer() {
             "{} has two overlays",
             overlay.guide
         );
-        let lesson = web_lesson(&overlay.guide)
-            .unwrap_or_else(|| panic!("{} is not a lesson of the learning path", overlay.guide));
-        assert_ne!(
-            lesson.class,
-            WebClass::C,
-            "{} is never offered",
+        assert!(
+            web_lesson(&overlay.guide).is_some(),
+            "{} is not a lesson of the learning path",
             overlay.guide
         );
     }
@@ -193,6 +352,157 @@ fn every_part_of_every_overlay_still_matches_the_catalogue() {
             overlay.guide
         );
     }
+}
+
+#[test]
+fn no_class_a_lesson_has_a_lesson_overlay() {
+    for lesson in WEB_LESSONS
+        .iter()
+        .filter(|lesson| lesson.class == WebClass::A)
+    {
+        assert!(
+            overlay_for(lesson.id).is_none(),
+            "{} is class A but has a lesson overlay",
+            lesson.id
+        );
+    }
+}
+
+#[test]
+fn every_offered_lesson_adapts_without_a_stale_edit() {
+    let catalogue = GuideCatalog::new();
+    for guide in catalogue.all() {
+        if web_lesson(&guide.id).is_none() {
+            continue;
+        }
+        let (_, unmatched) = web_adapt(guide);
+        assert!(
+            unmatched.is_empty(),
+            "{} has a stale edit: {unmatched:#?}",
+            guide.id
+        );
+    }
+}
+
+#[test]
+fn every_control_overlay_belongs_to_one_offered_lesson() {
+    let mut seen = BTreeSet::new();
+    for overlay in all_control_overlays() {
+        assert!(
+            seen.insert(overlay.guide.as_str()),
+            "{} has two control overlays",
+            overlay.guide
+        );
+        assert!(
+            web_lesson(&overlay.guide).is_some(),
+            "{} is not a lesson of the learning path",
+            overlay.guide
+        );
+    }
+}
+
+#[test]
+fn the_web_tour_says_where_the_tutorials_are() {
+    let catalogue = GuideCatalog::new();
+    let web = catalogue
+        .web_guide("welcome-tour", WebLibrary::Available)
+        .expect("the tour is offered");
+    let step = web
+        .steps
+        .iter()
+        .find(|step| step.title == "Help and shortcuts")
+        .expect("the tour has the help step");
+    let line = "Help > Tutorials... lists short guided lessons, one for each tool, and Help > Guided Walkthrough builds a first stone step by step.";
+    assert!(
+        step.actions.iter().any(|action| action == line),
+        "{:?}",
+        step.actions
+    );
+    assert!(!DESKTOP_ONLY_PHRASES.contains(&"Tutorials..."));
+}
+
+#[test]
+fn the_phrase_list_holds_the_desktop_words_found_on_the_web() {
+    for phrase in [
+        "detail line",
+        "Does not solve",
+        "Failed pill",
+        "Add This Tier",
+        "toast",
+        "Tier Table Menu",
+        "Show menu",
+        "mode segment",
+        "view pills",
+        "chevron",
+        "window title",
+        "tier list",
+        "Crown Handling",
+        "inline comparison",
+    ] {
+        assert!(
+            DESKTOP_ONLY_PHRASES.contains(&phrase),
+            "the phrase list lacks {phrase:?}"
+        );
+    }
+}
+
+/// The browser now has a Preferences dialog (Edit > Preferences..., Ctrl+,), and the desktop
+/// settings that remain out of it are desktop-only words.
+#[test]
+fn the_preferences_words_are_no_longer_desktop_only() {
+    assert!(
+        !DESKTOP_ONLY_PHRASES.contains(&"Preferences"),
+        "the browser has a Preferences dialog"
+    );
+    assert!(
+        !DESKTOP_ONLY_PHRASES.contains(&"Ctrl+,"),
+        "Ctrl+, opens the browser's Preferences dialog"
+    );
+    for phrase in [
+        "Tilt Average Range",
+        "Adaptive Sampling",
+        "Path Cache",
+        "Check for New Versions",
+        "RADV",
+        "Reset Tutorial Progress",
+        "Show the Welcome Tour Again",
+    ] {
+        assert!(
+            DESKTOP_ONLY_PHRASES.contains(&phrase),
+            "the phrase list lacks the desktop-only {phrase:?}"
+        );
+    }
+}
+
+/// The browser has the compare window: the Baseline lesson keeps all its desktop steps.
+#[test]
+fn the_snapshot_lesson_keeps_all_its_steps_on_the_web() {
+    baseline::snapshot_lesson_keeps_all_its_steps();
+}
+
+/// No edit of the shipped overlays, in the lesson pass or the control pass, matches
+/// text that an earlier edit of the same step and field wrote.
+#[test]
+fn no_edit_of_an_overlay_rewrites_what_another_edit_wrote() {
+    let catalogue = GuideCatalog::new();
+    let overlaid: BTreeSet<&str> = all_overlays()
+        .iter()
+        .chain(all_control_overlays())
+        .map(|overlay| overlay.guide.as_str())
+        .collect();
+    let mut checked = 0;
+    for guide in catalogue.all() {
+        if !overlaid.contains(guide.id.as_str()) {
+            continue;
+        }
+        let overlays = overlay_for(&guide.id)
+            .into_iter()
+            .chain(control_overlay_for(&guide.id));
+        let (_, _, dependencies) = adapt_traced(guide, overlays);
+        assert_eq!(dependencies, [] as [String; 0], "{}", guide.id);
+        checked += 1;
+    }
+    assert_eq!(checked, overlaid.len(), "every overlaid lesson was checked");
 }
 
 #[test]
@@ -259,14 +569,11 @@ fn no_web_view_outlines_a_target_nobody_knows() {
 #[test]
 fn no_offered_lesson_names_a_desktop_only_place_on_the_web() {
     let catalogue = GuideCatalog::new();
-    for lesson in WEB_LESSONS
-        .iter()
-        .filter(|lesson| lesson.class != WebClass::C)
-    {
+    for lesson in WEB_LESSONS {
         let guide = catalogue
             .guide_for(lesson.id, Platform::Web)
             .unwrap_or_else(|| panic!("the catalog has no lesson {}", lesson.id));
-        let problems = web_text_problems(&guide, lesson.needs == Some(WebFeature::Library));
+        let problems = web_text_problems(&guide, lesson.needs_library);
         assert!(problems.is_empty(), "{problems:#?}");
     }
 }
@@ -325,7 +632,7 @@ fn an_impossible_goal_is_replaced_and_next_follows_the_new_goal() {
 }
 
 #[test]
-fn a_highlight_target_can_be_aliased_and_overridden() {
+fn a_highlight_target_can_be_overridden() {
     let catalogue = GuideCatalog::new();
     let targets = |guide: &crate::guide::Guide| -> Vec<String> {
         guide
@@ -341,12 +648,8 @@ fn a_highlight_target_can_be_aliased_and_overridden() {
         .guide_for("viewing-custom-material", Platform::Web)
         .expect("the lesson exists");
     assert!(targets(desktop).iter().any(|target| target == "stone_tab"));
-    assert!(targets(&web).iter().all(|target| target != "stone_tab"));
-    assert!(
-        targets(&web)
-            .iter()
-            .any(|target| target == "design_settings")
-    );
+    assert_eq!(targets(&web), targets(desktop));
+    assert!(targets(&web).iter().any(|target| target == "stone_tab"));
 
     let sheet = catalogue
         .guide_for("output-cutting-sheet", Platform::Web)
@@ -366,43 +669,58 @@ fn a_highlight_target_can_be_aliased_and_overridden() {
     );
 }
 
-#[test]
-fn a_step_about_the_render_tab_leaves_it_usable_on_the_web_only() {
+/// The step titled `title` in the catalogue's own (desktop) copy of lesson `id`.
+fn desktop_step(id: &str, title: &str) -> crate::guide::GuideStep {
     let catalogue = GuideCatalog::new();
-    let allows_view_tabs = |guide: &crate::guide::Guide, title: &str| -> bool {
-        guide
-            .steps
-            .iter()
-            .find(|step| step.title == title)
-            .expect("the step exists")
-            .allow
-            .contains(&Group::ViewTabs)
-    };
-    let desktop = catalogue
-        .get("viewing-solid-picking")
-        .expect("the lesson exists");
-    let web = catalogue
-        .guide_for("viewing-solid-picking", Platform::Web)
-        .expect("the lesson exists");
-    assert!(!allows_view_tabs(desktop, "A Ray-Traced picture"));
-    assert!(allows_view_tabs(&web, "A Ray-Traced picture"));
-    // A step that does not touch the Render tab keeps its lock.
-    assert!(!allows_view_tabs(&web, "Hover over a facet"));
+    let guide = catalogue
+        .get(id)
+        .unwrap_or_else(|| panic!("the catalogue has no lesson {id}"));
+    guide
+        .steps
+        .iter()
+        .find(|step| step.title == title)
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} has no step titled {title:?}"))
+}
+
+/// The step titled `title` in the web view of lesson `id`.
+fn web_step(id: &str, title: &str) -> crate::guide::GuideStep {
+    let catalogue = GuideCatalog::new();
+    let guide = catalogue
+        .guide_for(id, Platform::Web)
+        .unwrap_or_else(|| panic!("the catalogue has no lesson {id}"));
+    guide
+        .steps
+        .into_iter()
+        .find(|step| step.title == title)
+        .unwrap_or_else(|| panic!("{id} has no step titled {title:?}"))
 }
 
 #[test]
-fn the_snapshot_lesson_is_renamed_and_loses_the_compare_window() {
-    let catalogue = GuideCatalog::new();
-    let desktop = catalogue
-        .get("solving-snapshot-compare")
-        .expect("the lesson exists");
-    let web = catalogue
-        .guide_for("solving-snapshot-compare", Platform::Web)
-        .expect("the lesson exists");
-    assert_eq!(desktop.steps.len(), 5);
-    assert_eq!(web.steps.len(), 3);
-    assert_eq!(web.title, "Snapshot and Compare");
-    assert_eq!(web.steps[0].title, "Take a Snapshot");
+fn the_web_view_keeps_the_lock_groups_of_a_step_without_a_group_edit() {
+    let desktop = desktop_step("viewing-solid-picking", "A Ray-Traced picture");
+    let web = web_step("viewing-solid-picking", "A Ray-Traced picture");
+    assert_eq!(web.allow, desktop.allow);
+    assert!(!desktop.allow.contains(&Group::ViewTabs));
+}
+
+#[test]
+fn the_render_tab_steps_accept_either_renderer_and_next_opens_the_tab() {
+    for id in ["viewing-live-render", "app-keyboard-shortcuts"] {
+        let step = web_step(id, "Open the Render tab");
+        let modes: Vec<i32> = match &step.goal {
+            Goal::Any(goals) => goals
+                .iter()
+                .map(|goal| match goal {
+                    Goal::ViewMode(mode) => *mode,
+                    other => panic!("unexpected goal {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected the Render view's modes, got {other:?}"),
+        };
+        assert_eq!(modes, [1, 4], "{id}");
+        assert_eq!(step.perform, Some(Perform::ViewMode(1)), "{id}");
+    }
 }
 
 #[test]
@@ -419,3 +737,34 @@ fn the_diagram_lesson_drops_the_handle_step() {
             .all(|step| step.title != "Drag a handle on the diagram")
     );
 }
+
+mod angle_sweep;
+mod axis_curves;
+mod baseline;
+mod color_pattern;
+mod color_variants;
+mod design_lighting;
+mod desktop_only;
+mod figure_texts;
+mod high_contrast;
+mod interface_mode;
+mod labradorite;
+mod material_editor;
+mod more_views;
+mod opal;
+mod orientation;
+mod paths;
+mod pick_corner;
+mod planner;
+mod planner_lessons;
+mod planner_model;
+mod raw_text;
+mod samples;
+mod stone_tab;
+mod structure_card;
+mod surface_finish;
+mod trials;
+mod tune;
+mod two_tiers;
+mod variants;
+mod zone_colors;

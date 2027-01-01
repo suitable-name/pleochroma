@@ -9,23 +9,29 @@
 //
 // Everything it shows is pushed from Rust (`gui::color_pattern`) into this window's OWN instance
 // of `ColorPatternModel` (a global is instantiated once per top-level window); the window holds
-// only what is typed and where its menus are (`PatternUi`). The pieces live in
+// only what is typed and a few transient marks (`PatternUi`). The pieces live in
 // `components/color_pattern/`: `preview_panel.slint` (the stage), `zone_list.slint` (the layers
-// panel and its cards), `zone_properties.slint` (the selected card's body), `color_picker.slint`
-// (the picker popover), `gallery.slint`, `menus.slint`, `parts.slint` and `icons.slint`.
+// panel, its cards and its menus), `zone_properties.slint` (the selected card's body),
+// `color_picker.slint` (the picker popover), `gallery.slint`, `parts.slint` and `icons.slint`.
 //
-// Keyboard: Tab walks every control. Escape closes the open overlay first (the gallery or its
-// name field, the picker, a menu, a rename, the discard question) and only then asks Cancel.
-// Ctrl+Z and Ctrl+Y undo and redo the pattern edit when no text field has the key. Alt+Up and
-// Alt+Down move the selected layer. With the stage focused, Page Up and Page Down move the slice.
+// Keyboard: Tab walks every control. Escape closes the open overlay first (the picker, the
+// discard question) and only then asks Cancel. The menus and the gallery take their own Escape,
+// and so does a layer name field.
+// Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes the pattern edit when no text field has the key.
+// Alt+Up and Alt+Down move the layer whose card has the keyboard, else the selected one. With the stage
+// focused, Page Up and Page Down move the slice.
 //
-// Overlays (gallery, picker, Add menu, "..." menu) are elements of this window at computed
-// positions, not `PopupWindow`s: a popup cannot be placed reliably from inside a layout.
+// In the gallery, Escape closes the delete question or the name field first, then the gallery.
+//
+// Overlays: the menus of the layer panel are popups, the gallery is a modal scope over the whole
+// window, and the picker is an element of this window at a computed position.
 //
 // Sizing: the whole content hangs off an x/y-positioned wrapper, so no layout constraint inside
 // it reaches the window (the window's min AND max come from its content tree otherwise -- see
 // `app.slint`'s sizing notes); the window's own `min-width`/`min-height` are the only limits.
+import { KeyboardModel, KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
 import { Theme } from "theme.slint";
+import { MessageStack } from "components/message_stack.slint";
 import { ColorPatternModel } from "models/color_pattern.slint";
 import { PatternIcons } from "components/color_pattern/icons.slint";
 import { PatternUi } from "components/color_pattern/state.slint";
@@ -34,7 +40,8 @@ import { PatternStage } from "components/color_pattern/preview_panel.slint";
 import { PatternLayers } from "components/color_pattern/zone_list.slint";
 import { PatternPicker } from "components/color_pattern/color_picker.slint";
 import { PatternGallery } from "components/color_pattern/gallery.slint";
-import { PatternAddMenu, PatternRowMenu } from "components/color_pattern/menus.slint";
+import { PopupPlace } from "models/popup_place.slint";
+import { PatternSessionNote, PatternTargetLostBar } from "components/color_pattern/session_bars.slint";
 
 export component ColorPatternWindow inherits Window {
     title: ColorPatternModel.title == "" ? "Color Pattern \u{2014} Pleochroma Cut" : "Color Pattern \u{2014} " + ColorPatternModel.title;
@@ -49,39 +56,15 @@ export component ColorPatternWindow inherits Window {
 
     // The layers panel's width (the `narrow` flag is set by Rust, never bound to this window).
     property <length> panel_w: ColorPatternModel.narrow ? 330px : 368px;
-    // Overlay flags mirrored locally so a close can hand the keyboard back to the window.
-    property <bool> gallery_shown: ColorPatternModel.gallery_open;
-    property <bool> picker_shown: ColorPatternModel.picker_open;
-    property <bool> add_shown: PatternUi.add_open;
-    property <int> menu_shown: PatternUi.menu_row;
-    property <int> rename_shown: PatternUi.rename_row;
-    // A focused control that disappears (a closed overlay's button) leaves no focus at all, and
-    // then Escape and the shortcuts would stop working: take the focus back.
-    changed gallery_shown => {
-        if !root.gallery_shown {
-            window_keys.focus();
-        }
-    }
-    changed picker_shown => {
-        if !root.picker_shown {
-            window_keys.focus();
-        }
-    }
-    changed add_shown => {
-        if !root.add_shown {
-            window_keys.focus();
-        }
-    }
-    changed menu_shown => {
-        if root.menu_shown < 0 && PatternUi.rename_row < 0 {
-            window_keys.focus();
-        }
-    }
-    changed rename_shown => {
-        if root.rename_shown < 0 {
-            window_keys.focus();
-        }
-    }
+    property <bool> undo_ready: ColorPatternModel.can_undo || ColorPatternModel.rename_would_change;
+    property <bool> redo_ready: ColorPatternModel.can_redo && !ColorPatternModel.rename_would_change;
+
+    changed width => { ColorPatternModel.stage_resized(); }
+
+    // This window's own `PopupPlace`: its menus flip by its height.
+    property <length> popup_win_height: root.height;
+    changed popup_win_height => { PopupPlace.window_height = root.popup_win_height; }
+    init => { PopupPlace.window_height = root.height; }
 
     Rectangle {
         x: 0px;
@@ -89,24 +72,12 @@ export component ColorPatternWindow inherits Window {
         width: root.width;
         height: root.height;
 
-        window_keys := FocusScope {
+        window_keys := KeyboardSurface {
             init => { self.focus(); }
             key-pressed(event) => {
                 if event.text == Key.Escape {
-                    if ColorPatternModel.gallery_open {
-                        if ColorPatternModel.preset_naming {
-                            ColorPatternModel.preset_name_cancelled();
-                        } else {
-                            ColorPatternModel.close_gallery();
-                        }
-                    } else if ColorPatternModel.picker_open {
+                    if ColorPatternModel.picker_open {
                         ColorPatternModel.picker_cancelled();
-                    } else if PatternUi.add_open {
-                        PatternUi.add_open = false;
-                    } else if PatternUi.menu_row >= 0 {
-                        PatternUi.menu_row = -1;
-                    } else if PatternUi.rename_row >= 0 {
-                        PatternUi.rename_row = -1;
                     } else if ColorPatternModel.confirm_discard {
                         ColorPatternModel.discard_declined();
                     } else {
@@ -114,24 +85,22 @@ export component ColorPatternWindow inherits Window {
                     }
                     return accept;
                 }
-                if event.modifiers.alt && (event.text == Key.UpArrow || event.text == Key.DownArrow) && !ColorPatternModel.gallery_open && !ColorPatternModel.picker_open && PatternUi.rename_row < 0 {
+                if event.modifiers.alt && (event.text == Key.UpArrow || event.text == Key.DownArrow) && !ColorPatternModel.picker_open {
                     if event.text == Key.UpArrow && ColorPatternModel.selected_row > 0 && ColorPatternModel.selected_row < ColorPatternModel.zone_rows.length - 1 {
-                        ColorPatternModel.move_row(ColorPatternModel.selected_row, -1);
+                        ColorPatternModel.move_layer(ColorPatternModel.zone_rows[ColorPatternModel.selected_row].id, -1);
                     }
                     if event.text == Key.DownArrow && ColorPatternModel.selected_row >= 0 && ColorPatternModel.selected_row < ColorPatternModel.zone_rows.length - 2 {
-                        ColorPatternModel.move_row(ColorPatternModel.selected_row, 1);
+                        ColorPatternModel.move_layer(ColorPatternModel.zone_rows[ColorPatternModel.selected_row].id, 1);
                     }
                     return accept;
                 }
-                if event.modifiers.control || event.modifiers.meta {
-                    if event.text == "z" && !event.modifiers.shift {
-                        ColorPatternModel.undo();
-                        return accept;
-                    }
-                    if event.text == "y" || (event.text == "z" && event.modifiers.shift) {
-                        ColorPatternModel.redo();
-                        return accept;
-                    }
+                if KeyboardModel.chord(event, "z", false) {
+                    ColorPatternModel.undo();
+                    return accept;
+                }
+                if KeyboardModel.chord(event, "y", false) || KeyboardModel.chord(event, "z", true) {
+                    ColorPatternModel.redo();
+                    return accept;
                 }
                 return reject;
             }
@@ -189,7 +158,7 @@ export component ColorPatternWindow inherits Window {
                             HorizontalLayout {
                                 alignment: start;
                                 start_button := PatternButton {
-                                    text: "Start From\u{2026}";
+                                    text: "Start From...";
                                     icon: PatternIcons.grid;
                                     chevron: true;
                                     active: ColorPatternModel.gallery_open;
@@ -198,8 +167,6 @@ export component ColorPatternWindow inherits Window {
                                         if ColorPatternModel.gallery_open {
                                             ColorPatternModel.close_gallery();
                                         } else {
-                                            PatternUi.add_open = false;
-                                            PatternUi.menu_row = -1;
                                             ColorPatternModel.open_gallery();
                                         }
                                     }
@@ -212,8 +179,8 @@ export component ColorPatternWindow inherits Window {
                             PatternIconButton {
                                 d: PatternIcons.undo;
                                 label: "Undo";
-                                hint: ColorPatternModel.can_undo ? "Take back the last edit. Ctrl+Z does the same." : "There is nothing to undo.";
-                                enabled: ColorPatternModel.can_undo;
+                                hint: root.undo_ready ? "Take back the last edit. Ctrl+Z does the same." : "There is nothing to undo.";
+                                enabled: root.undo_ready;
                                 clicked => { ColorPatternModel.undo(); }
                             }
                         }
@@ -222,13 +189,15 @@ export component ColorPatternWindow inherits Window {
                             PatternIconButton {
                                 d: PatternIcons.redo;
                                 label: "Redo";
-                                hint: ColorPatternModel.can_redo ? "Bring back the edit you took back. Ctrl+Y does the same." : "There is nothing to redo.";
-                                enabled: ColorPatternModel.can_redo;
+                                hint: root.redo_ready ? "Bring back the edit you took back. Ctrl+Y or Ctrl+Shift+Z does the same." : "There is nothing to redo.";
+                                enabled: root.redo_ready;
                                 clicked => { ColorPatternModel.redo(); }
                             }
                         }
                     }
                 }
+
+                if ColorPatternModel.session_note != "": PatternSessionNote { }
 
                 // --- Stage and layers ---------------------------------------------------------------------
                 HorizontalLayout {
@@ -278,6 +247,8 @@ export component ColorPatternWindow inherits Window {
                     }
                 }
 
+                if ColorPatternModel.target_lost != "" && !ColorPatternModel.confirm_discard: PatternTargetLostBar { }
+
                 // --- Footer: status and the buttons ----------------------------------------------------------------
                 Rectangle {
                     height: 56px;
@@ -301,7 +272,9 @@ export component ColorPatternWindow inherits Window {
                             }
                         }
                         Text {
-                            text: ColorPatternModel.solving_colors ? "Solving colors\u{2026}" : (ColorPatternModel.dirty ? "Unsaved changes" : "");
+                            text: ColorPatternModel.saving
+                                ? "Saving..."
+                                : (ColorPatternModel.solving_colors ? "Solving colors..." : (ColorPatternModel.dirty ? "Unsaved changes" : ""));
                             font-size: 12px;
                             color: Theme.text-secondary;
                             vertical-alignment: center;
@@ -315,6 +288,7 @@ export component ColorPatternWindow inherits Window {
                                 text: "Cancel";
                                 ghost: true;
                                 h: 36px;
+                                enabled: !ColorPatternModel.saving;
                                 hint: "Close this window without keeping further changes. It asks first if there are edits. Escape does the same.";
                                 clicked => { ColorPatternModel.cancel(); }
                             }
@@ -325,12 +299,9 @@ export component ColorPatternWindow inherits Window {
                                 text: ColorPatternModel.stone_target ? "Done" : "Save to Material";
                                 primary: true;
                                 h: 36px;
-                                enabled: ColorPatternModel.message == "" && !ColorPatternModel.picker_open;
-                                hint: ColorPatternModel.message != ""
-                                    ? ColorPatternModel.message
-                                    : (ColorPatternModel.picker_open
-                                        ? "Finish or cancel the color picker first."
-                                        : (ColorPatternModel.stone_target ? "Use the pattern only on this stone and close this window." : "Store the pattern with the material and close this window."));
+                                enabled: !ColorPatternModel.saving && ColorPatternModel.save_refusal == "";
+                                reason: ColorPatternModel.save_refusal;
+                                hint: ColorPatternModel.done_hint;
                                 clicked => { ColorPatternModel.save(); }
                             }
                         }
@@ -338,55 +309,27 @@ export component ColorPatternWindow inherits Window {
                 }
             }
 
-            // --- Overlays: the gallery, the picker and the two menus ---------------------------------------------
-            if ColorPatternModel.gallery_open: Rectangle {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
-                background: Theme.scrim-light;
-                TouchArea {
-                    clicked => { ColorPatternModel.close_gallery(); }
-                }
-            }
+            // --- Overlays: the gallery and the picker ------------------------------------------------------------
             if ColorPatternModel.gallery_open: PatternGallery {
-                x: Math.clamp(start_button.absolute-position.x, 12px, max(12px, root.width - 600px - 12px));
-                y: 56px;
-                room_height: root.height - 56px - 12px;
+                width: 100%;
+                height: 100%;
+                z: 100;
+                anchor_x: start_button.absolute-position.x;
             }
 
             if ColorPatternModel.picker_open: PatternPicker {
                 x: root.width - root.panel_w - 12px - self.width - 8px;
                 y: Math.clamp(PatternUi.picker_y - 20px, 66px, max(66px, root.height - 64px - self.height));
             }
-
-            if PatternUi.add_open: Rectangle {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
-                TouchArea {
-                    clicked => { PatternUi.add_open = false; }
-                }
-            }
-            if PatternUi.add_open: PatternAddMenu {
-                x: Math.clamp(PatternUi.add_x, 8px, max(8px, root.width - self.width - 8px));
-                y: PatternUi.add_y;
-            }
-
-            if PatternUi.menu_row >= 0: Rectangle {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
-                TouchArea {
-                    clicked => { PatternUi.menu_row = -1; }
-                }
-            }
-            if PatternUi.menu_row >= 0: PatternRowMenu {
-                x: Math.clamp(PatternUi.menu_x, 8px, max(8px, root.width - self.width - 8px));
-                y: Math.min(PatternUi.menu_y, root.height - self.height - 12px);
-            }
         }
+    }
+
+    KeyboardWatch { at_rest: window_keys.has-focus; }
+
+    MessageStack {
+        cap_width: min(460px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 16px;
+        z: 700;
     }
 }

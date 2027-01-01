@@ -17,14 +17,18 @@
 
 use super::{crystal_axis_ui, edge_effects, inclusion_effects, stone_effects, structure_effects};
 use crate::{
-    CrystalAxisModel, MainWindow, RenderEffectsModel, SettingsModel, ViewportModel,
+    CrystalAxisModel, MainWindow, RenderEffectsModel, SettingsModel,
     bridge::render_thread::RenderContext,
 };
 use glam::Vec3;
-use pleochroma::optics::inclusions::bragg::structure_kind;
+use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{Design, StoneRenderEffects};
-use pleochroma_editor::stone_orientation::oriented_for_effects;
-use slint::{ComponentHandle, Model, SharedString};
+use pleochroma_editor::{
+    compare_view::session::{figures_flags, figures_note_text, with_own_physics},
+    inclusions::{self, InclusionControls},
+    structure_card::{self, OWN_STRUCTURE_TEXT, PATTERN_LABELS, StructureControls},
+};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::sync::{Arc, Mutex};
 
 /// The render physics of `base` with the three groups' controls applied: what the controls say
@@ -36,32 +40,46 @@ pub(in crate::gui) fn physics_from_controls(
     ui: &MainWindow,
     base: &StoneRenderEffects,
 ) -> StoneRenderEffects {
-    StoneRenderEffects {
-        inclusions: inclusion_effects::effects_from_controls(
-            &inclusion_effects::read_controls(ui),
-            base.inclusions.as_ref(),
-        ),
-        structure: structure_effects::effects_from_controls(
-            &structure_effects::read_controls(ui),
-            base.structure.as_ref(),
-        ),
-        edge_abrasion: edge_effects::effects_from_controls(
-            edge_effects::read_controls(ui),
-            &base.edge_abrasion,
-        ),
-        ..StoneRenderEffects::default()
+    PhysicsControls::read(ui).to_effects(base)
+}
+
+pub(super) struct PhysicsControls {
+    inclusions: InclusionControls,
+    structure: StructureControls,
+    edges: edge_effects::EdgeControls,
+}
+
+impl PhysicsControls {
+    pub(super) fn read(ui: &MainWindow) -> Self {
+        Self {
+            inclusions: inclusion_effects::read_controls(ui),
+            structure: structure_effects::read_controls(ui),
+            edges: edge_effects::read_controls(ui),
+        }
+    }
+
+    pub(super) fn to_effects(&self, base: &StoneRenderEffects) -> StoneRenderEffects {
+        StoneRenderEffects {
+            inclusions: inclusions::effects_from_controls(
+                &self.inclusions,
+                base.inclusions.as_ref(),
+            ),
+            structure: structure_card::effects_from_controls(
+                &self.structure,
+                base.structure.as_ref(),
+            ),
+            edge_abrasion: edge_effects::effects_from_controls(self.edges, &base.edge_abrasion),
+            ..StoneRenderEffects::default()
+        }
     }
 }
 
 /// Shows the render physics of `effects` in the three groups' controls.
 pub(in crate::gui) fn push_physics(ui: &MainWindow, effects: &StoneRenderEffects) {
-    inclusion_effects::write_controls(
-        ui,
-        &inclusion_effects::controls_for(effects.inclusions.as_ref()),
-    );
+    inclusion_effects::write_controls(ui, &inclusions::controls_for(effects.inclusions.as_ref()));
     structure_effects::write_controls(
         ui,
-        &structure_effects::controls_for(effects.structure.as_ref()),
+        &structure_card::controls_for(effects.structure.as_ref()),
     );
     edge_effects::write_controls(ui, edge_effects::controls_for(&effects.edge_abrasion));
 }
@@ -73,44 +91,28 @@ pub(in crate::gui) fn refresh(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderCont
     let material = crystal_axis_ui::resolved_material(&RenderContext::lock(render_ctx));
     let name = material.as_ref().map_or("", |m| m.name.as_str());
     let model = ui.global::<RenderEffectsModel>();
-    // A Second Axis counts only while the Crystal Axis is set for this stone: the render reads it
-    // from there.
-    let second_set = ui.global::<SettingsModel>().get_c_axis_override_enabled()
-        && ui.global::<CrystalAxisModel>().get_second_set();
-    let rows = inclusion_effects::preset_rows(name, second_set);
+    let effects = crystal_axis_ui::control_effects(ui);
+    let rows = inclusions::preset_rows_for(&effects, name);
     inclusion_effects::show_preset_rows(ui, &rows);
     let chosen = model.get_inclusion_preset();
-    model.set_inclusion_note(SharedString::from(inclusion_effects::note_for(
-        &rows, &chosen,
-    )));
-    model.set_structure_available(structure_kind(name).is_some() || model.get_structure_on());
-    model.set_structure_title(SharedString::from(structure_effects::title_for(name)));
+    model.set_inclusion_note(SharedString::from(inclusions::note_for(&rows, &chosen)));
+    model.set_structure_available(structure_card::card_shown(name, &effects));
+    let title = structure_card::title_for(name);
+    model.set_structure_title(SharedString::from(title));
+    model.set_structure_ray_traced_note(structure_card::ray_traced_note(title).into());
     // A custom material's own families and structure (authored in the Material Editor): shown as
     // read-only lines, and counted by the "Figures ignore ..." note.
-    let own_families = material
-        .as_ref()
-        .map_or(0, inclusion_effects::own_family_count);
+    let own_families = material.as_ref().map_or(0, inclusions::own_family_count);
     model.set_inclusion_own_count(i32::try_from(own_families).unwrap_or(i32::MAX));
-    model.set_inclusion_own_text(SharedString::from(inclusion_effects::own_families_text(
+    model.set_inclusion_own_text(SharedString::from(inclusions::own_families_text(
         own_families,
     )));
     model.set_structure_own(
         material
             .as_ref()
-            .is_some_and(structure_effects::has_own_structure),
+            .is_some_and(structure_card::has_own_structure),
     );
-    model.set_structure_own_text(SharedString::from(structure_effects::OWN_STRUCTURE_TEXT));
-}
-
-/// A control changed the picture: hold the editor refresh off the controls until the design has
-/// the new value, then ask for the debounced commit. Nothing to write for a library design,
-/// whose effects are view-only.
-fn raise_edited(ui: &MainWindow) {
-    if !ui.global::<ViewportModel>().get_shows_editor_design() {
-        return;
-    }
-    stone_effects::mark_live_edit_pending();
-    ui.global::<SettingsModel>().invoke_stone_effects_edited();
+    model.set_structure_own_text(SharedString::from(OWN_STRUCTURE_TEXT));
 }
 
 /// Makes the render trace the controls' current effects and queues their commit. Every control
@@ -121,56 +123,39 @@ fn apply_live(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
         let mut ctx = RenderContext::lock(render_ctx);
         stone_effects::apply_effects_to_context(&mut ctx, &effects);
     }
-    raise_edited(ui);
+    ui.global::<SettingsModel>().invoke_stone_effects_edited();
     // The overlay's refresh recomputes this module's derived state and the silk lines too.
     ui.global::<CrystalAxisModel>().invoke_overlay_changed();
 }
 
 /// An inclusion preset button (or "None", the empty name) was chosen.
 fn choose_preset(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>, name: &str) {
-    let mut controls = inclusion_effects::read_controls(ui);
-    if name.is_empty() {
-        controls.preset.clear();
-    } else {
-        let blocked = ui
-            .global::<RenderEffectsModel>()
-            .get_inclusion_preset_names()
-            .iter()
-            .zip(
-                ui.global::<RenderEffectsModel>()
-                    .get_inclusion_preset_blocked()
-                    .iter(),
-            )
-            .any(|(row, blocked)| blocked && row.as_str() == name);
-        if blocked {
-            return;
-        }
-        // The first preset starts from the catalogue's own look; a switch between presets keeps
-        // the density, turn, sheen and color the person already chose.
-        if controls.preset.is_empty() {
-            controls = inclusion_effects::InclusionControls::default();
-        }
-        controls.preset = name.to_string();
-    }
-    inclusion_effects::write_controls(ui, &controls);
+    let material = crystal_axis_ui::resolved_material(&RenderContext::lock(render_ctx));
+    let material_name = material.as_ref().map_or("", |m| m.name.as_str());
+    let effects = crystal_axis_ui::control_effects(ui);
+    let Some(next) = inclusions::choose_preset(&effects, material_name, name) else {
+        return;
+    };
+    inclusion_effects::write_controls(ui, &inclusions::controls_for(next.inclusions.as_ref()));
     apply_live(ui, render_ctx);
 }
 
 /// Any Play-of-Color control changed. Switching it on starts from the material's own default.
 fn structure_edited(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
-    let controls = structure_effects::read_controls(ui);
-    let was_off = RenderContext::lock(render_ctx)
-        .scene_effects
-        .structure
-        .is_none();
-    if controls.on && was_off {
-        let material = crystal_axis_ui::resolved_material(&RenderContext::lock(render_ctx));
-        let defaults = material
-            .as_ref()
-            .and_then(|m| structure_effects::default_controls_for(&m.name));
-        if let Some(defaults) = defaults {
-            structure_effects::write_controls(ui, &defaults);
-        }
+    let now = structure_effects::read_controls(ui);
+    // The picture's own state says whether the card was on before this change.
+    let before = StructureControls {
+        on: RenderContext::lock(render_ctx)
+            .scene_effects
+            .structure
+            .is_some(),
+        ..StructureControls::default()
+    };
+    let material = crystal_axis_ui::resolved_material(&RenderContext::lock(render_ctx));
+    let name = material.as_ref().map_or("", |m| m.name.as_str());
+    let next = structure_card::structure_edited(&before, now.clone(), name);
+    if next != now {
+        structure_effects::write_controls(ui, &next);
     }
     apply_live(ui, render_ctx);
 }
@@ -181,7 +166,7 @@ fn reseed(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
     if !controls.on {
         return;
     }
-    structure_effects::reseed(&mut controls);
+    structure_card::reseed(&mut controls);
     structure_effects::write_controls(ui, &controls);
     apply_live(ui, render_ctx);
 }
@@ -190,6 +175,10 @@ fn reseed(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
 /// `render::material::setup_material_effect_override_callbacks`.
 pub(in crate::gui) fn setup(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
     let model = ui.global::<RenderEffectsModel>();
+    let labels: Vec<SharedString> = PATTERN_LABELS.map(SharedString::from).to_vec();
+    model.set_structure_pattern_labels(ModelRc::new(VecModel::from(labels)));
+    model
+        .set_structure_own_ray_traced_note(structure_card::ray_traced_note("Play-of-Color").into());
 
     let (ctx, weak) = (Arc::clone(render_ctx), ui.as_weak());
     model.on_refresh(move || {
@@ -250,57 +239,6 @@ pub(in crate::gui) fn setup(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContex
 
 // --- The "Figures ignore ..." note --------------------------------------------------------
 
-/// "Figures ignore Inclusions, Surface Finish and Play-of-Color." naming only the ones that are
-/// on, or `None` while none is. The optical figures (Brilliance, Fire, the verdict and the
-/// compare numbers) come from a separate analytic tracer that draws none of them.
-#[must_use]
-pub(in crate::gui) fn figures_note_text(
-    inclusions: bool,
-    surface: bool,
-    structure: bool,
-) -> Option<String> {
-    let names: Vec<&str> = [
-        (inclusions, "Inclusions"),
-        (surface, "Surface Finish"),
-        (structure, "Play-of-Color"),
-    ]
-    .into_iter()
-    .filter_map(|(on, name)| on.then_some(name))
-    .collect();
-    let list = match names.as_slice() {
-        [] => return None,
-        [one] => (*one).to_string(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    };
-    Some(format!("Figures ignore {list}."))
-}
-
-/// Which of Inclusions, Surface Finish and Play-of-Color `design` has on (the order of the
-/// note).
-#[must_use]
-pub(in crate::gui) fn figures_flags(design: &Design) -> [bool; 3] {
-    [
-        design.render_effects.inclusion_spec().is_some(),
-        design.has_surface(),
-        design.render_effects.structure_spec().is_some(),
-    ]
-}
-
-/// `flags` (Inclusions, Surface Finish, Play-of-Color) with a custom material's own inclusion
-/// families and own structure counted as those two being on.
-#[must_use]
-pub(in crate::gui) const fn with_own_physics(
-    flags: [bool; 3],
-    own_inclusions: bool,
-    own_structure: bool,
-) -> [bool; 3] {
-    [
-        flags[0] || own_inclusions,
-        flags[1],
-        flags[2] || own_structure,
-    ]
-}
-
 /// Shows the note for `design` in `RenderEffectsModel` (empty while none of the three is on).
 /// Called on every editor refresh, so a surface finish edit updates it too.
 pub(in crate::gui) fn push_figures_note(ui: &MainWindow, design: &Design) {
@@ -325,63 +263,85 @@ pub(in crate::gui) fn push_figures_note(ui: &MainWindow, design: &Design) {
 /// on, or the preset resolves to nothing for the traced material. A random-needle family has no
 /// direction and gives none.
 #[must_use]
-pub(in crate::gui) fn silk_directions(
-    ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-) -> Vec<Vec3> {
+pub(in crate::gui) fn silk_directions(ui: &MainWindow, material: &GemMaterial) -> Vec<Vec3> {
     if !ui.global::<RenderEffectsModel>().get_show_silk_directions() {
         return Vec::new();
     }
-    let effects = stone_effects::effects_from_controls(ui, &StoneRenderEffects::default());
-    let (material, spec, second) = {
-        let ctx = RenderContext::lock(render_ctx);
-        let Some(material) = crystal_axis_ui::resolved_material(&ctx) else {
-            return Vec::new();
-        };
-        (
-            material,
-            ctx.scene_effects.inclusions.clone(),
-            ctx.scene_effects
-                .inclusion_second_axis
-                .map(Vec3::from_array),
-        )
-    };
-    let Some(spec) = spec else {
-        return Vec::new();
-    };
-    let oriented = oriented_for_effects(material, &effects);
-    spec.resolve(&oriented, second).map_or_default(|resolved| {
-        resolved
-            .set
-            .families()
-            .iter()
-            .map(|family| family.dir)
-            .filter(|dir| dir.length_squared() > 0.0)
-            .collect()
-    })
+    inclusions::silk_directions(material.clone(), &crystal_axis_ui::control_effects(ui))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pleochroma_cut_core::{Edit, InclusionEffects, StructureEffects};
+    use pleochroma_cut_test_support::app_source::source;
     use pleochroma_editor::EditorSession;
 
+    /// The shipped code asks the shared rule whether the card is offered and keeps no
+    /// condition of its own.
     #[test]
-    fn the_note_names_only_the_active_features() {
-        assert_eq!(figures_note_text(false, false, false), None);
-        assert_eq!(
-            figures_note_text(true, false, false).as_deref(),
-            Some("Figures ignore Inclusions.")
-        );
-        assert_eq!(
-            figures_note_text(false, true, true).as_deref(),
-            Some("Figures ignore Surface Finish and Play-of-Color.")
-        );
-        assert_eq!(
-            figures_note_text(true, true, true).as_deref(),
-            Some("Figures ignore Inclusions, Surface Finish and Play-of-Color.")
-        );
+    fn the_stone_tab_asks_the_shared_rule_for_the_card() {
+        let code = source("src/gui/render/physics_effects_ui.rs")
+            .without_test_items(&[])
+            .code();
+        assert!(code.contains("card_shown("), "{code}");
+        assert!(!code.contains("structure_kind"), "{code}");
+    }
+
+    /// A material, whether the design's choice is on, and what the card then does.
+    struct CardCase {
+        material: &'static str,
+        on: bool,
+        offered: bool,
+        title: &'static str,
+    }
+
+    const fn card_case(
+        material: &'static str,
+        on: bool,
+        offered: bool,
+        title: &'static str,
+    ) -> CardCase {
+        CardCase {
+            material,
+            on,
+            offered,
+            title,
+        }
+    }
+
+    /// The card is offered for the three structure materials and for a choice that is on.
+    #[test]
+    fn the_card_is_offered_for_a_structure_material_or_a_switched_on_choice() {
+        const ROWS: [CardCase; 5] = [
+            card_case("Diamond", false, false, "Play-of-Color"),
+            card_case("Precious Opal (White)", false, true, "Play-of-Color"),
+            card_case("Precious Opal (Black)", false, true, "Play-of-Color"),
+            card_case("Labradorite", false, true, "Schiller"),
+            card_case("Diamond", true, true, "Play-of-Color"),
+        ];
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let ctx = Arc::new(Mutex::new(RenderContext::default()));
+            let model = ui.global::<RenderEffectsModel>();
+            for CardCase {
+                material,
+                on,
+                offered,
+                title,
+            } in ROWS
+            {
+                ctx.lock().expect("the context").material_name = String::from(material);
+                model.set_structure_on(on);
+                refresh(&ui, &ctx);
+                assert_eq!(
+                    model.get_structure_available(),
+                    offered,
+                    "{material}, on: {on}"
+                );
+                assert_eq!(model.get_structure_title(), title, "{material}");
+            }
+        });
     }
 
     #[test]
@@ -420,10 +380,11 @@ mod tests {
             },
             ..StoneRenderEffects::default()
         };
-        let edit = stone_effects::effects_edit(&session.design, effects).expect("a change");
+        let edit = pleochroma_editor::stone_look::effects_edit(&session.design, effects)
+            .expect("a change");
         assert!(matches!(edit, Edit::SetRenderEffects { .. }));
         session.apply(edit).expect("the effects apply");
-        assert!(stone_effects::effects_edit(&session.design, effects).is_none());
+        assert!(pleochroma_editor::stone_look::effects_edit(&session.design, effects).is_none());
         session.undo().expect("undoes").expect("something to undo");
         assert!(session.design.render_effects.is_default());
     }

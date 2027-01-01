@@ -1,17 +1,20 @@
 //! The inspector's read-only figures, computed from the last solve.
 //!
 //! They are the Tier tab's "Solved" section, the Preform tab's proportions, verdicts and
-//! yield, and the Schedule tab's cut order. Each is computed only while its tab is showing,
+//! yield, and the Cutting Instructions tab's cut order. Each is computed only while its tab is showing,
 //! and blank -- never a stale figure -- when the design does not currently solve.
 
 use super::PushCtx;
 use crate::{InspectorModel, PreformReadout, ScheduleRow, SolvedInfo, Verdict, VerdictSet};
-use pleochroma_editor::view_model::yield_report::{
-    ProportionVerdict, cutting_instructions_rows, girdle_and_ratio_texts_from_solved,
-    preform_mm_texts_from_solved, proportion_verdicts, proportions_texts_from_solved,
-    yield_report_texts_from_solved,
+use pleochroma_editor::{
+    cut_sheet::SheetMaterials,
+    view_model::yield_report::{
+        ProportionVerdict, cutting_instructions_rows, girdle_and_ratio_texts_from_solved,
+        preform_mm_texts_from_solved, proportion_verdicts, proportions_texts_from_solved,
+        yield_report_texts_from_solved,
+    },
 };
-use pleochroma_web_core::rows::schedule_notes;
+use pleochroma_web_core::{document_material::specific_gravities, rows::schedule_notes};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 /// One refresh of the read-only figures.
@@ -46,7 +49,7 @@ fn solved_info(pcx: &PushCtx<'_>, model: &InspectorModel<'_>) -> SolvedInfo {
         margin_text: row.margin_text.as_str().into(),
         risk_level: row.risk_level,
         orbit_status: row.orbit_status.as_str().into(),
-        orbit_incomplete: row.orbit_incomplete,
+        orbit_incomplete: row.orbit.incomplete,
         meet_partners: row.meet_partners_text.as_str().into(),
         imported_meet: row.imported_meet_text.as_str().into(),
         warning: row.warning_text.as_str().into(),
@@ -88,8 +91,15 @@ fn push_preform(pcx: &PushCtx<'_>, model: &InspectorModel<'_>) {
         proportions_texts_from_solved(design, solved);
     let (girdle_thickness, crown_to_width, pavilion_to_width, girdle_to_width) =
         girdle_and_ratio_texts_from_solved(design, solved);
+    // The custom materials' recorded specific gravities reach the carat estimate and the
+    // specific gravity figure, as they do in the desktop and mobile apps.
+    let custom_sg = specific_gravities(pcx.design_state.embedded(), &pcx.app.custom_records);
+    let materials = SheetMaterials {
+        custom: pcx.custom,
+        specific_gravity: &custom_sg,
+    };
     let (volumetric_yield, carat_weight, specific_gravity_used, preform_fit_warning) =
-        yield_report_texts_from_solved(design, solved, &[]);
+        yield_report_texts_from_solved(design, solved, materials);
     model.set_readout(PreformReadout {
         half_width_mm: half_width_mm.into(),
         depth_mm: depth_mm.into(),

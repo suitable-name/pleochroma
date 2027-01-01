@@ -1,7 +1,7 @@
 //! Reusable live renderer state, including the production adaptive pass budget.
 
 use super::{
-    Case,
+    Case, PassNumber,
     cancellation::with_deadline,
     config::Config,
     display::Display,
@@ -10,12 +10,15 @@ use super::{
 };
 use crate::bridge::render_thread::{
     RenderContext,
+    context::wake::LoopWake,
     denoise::FirstHitSnapshot,
-    engine::{EngineAccumulator, accumulate_engine_samples, diagnostic_hit_pixels},
+    engine::{EngineAccumulator, EnginePass, accumulate_engine_samples, diagnostic_hit_pixels},
     frame_helpers::{AccumulationBuffers, update_accumulation_state},
-    gpu_backend::{BackendFrame, FrameOutputs, HybridPacing, ViewportGpu},
+    gpu_backend::{BackendFrame, FrameOutputs, GuideDemand, HybridPacing, ViewportGpu},
     interactive::PassBudget,
+    pass_end::PassEnd,
 };
+use crate::gui::thread_start::refusal_sentence;
 use anyhow::{Result, bail};
 use glam::Vec3;
 use pleochroma::optics::{
@@ -25,7 +28,10 @@ use pleochroma::optics::{
 };
 use serde_json::{Value, json};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -41,6 +47,8 @@ struct PassMetadata {
 
 pub(super) struct Session {
     gpu: ViewportGpu,
+    /// What a waiting pass parks on; a finished preparation and a cancel notify it.
+    wake: Arc<LoopWake>,
     engine: EngineAccumulator,
     hybrid: HybridPacing,
     budget: PassBudget,
@@ -54,7 +62,9 @@ pub(super) struct Session {
     height: u32,
     samples: u32,
     generation: u64,
-    defaults: RenderContext,
+    /// The number of the pass that renders next in the running case.
+    pass: PassNumber,
+    pub(super) defaults: RenderContext,
 }
 
 impl Session {
@@ -66,8 +76,10 @@ impl Session {
     }
 
     pub fn new() -> Self {
+        let wake: Arc<LoopWake> = Arc::default();
         Self {
-            gpu: ViewportGpu::acquire(),
+            gpu: ViewportGpu::acquire(Arc::clone(&wake)),
+            wake,
             engine: EngineAccumulator::default(),
             hybrid: HybridPacing::new(),
             budget: PassBudget::default(),
@@ -81,6 +93,7 @@ impl Session {
             height: 0,
             samples: 0,
             generation: 0,
+            pass: PassNumber::FIRST,
             defaults: RenderContext::default(),
         }
     }
@@ -95,7 +108,7 @@ impl Session {
         start: Instant,
     ) -> Result<Value> {
         self.generation += 1;
-        let ((), reset_ms) = measure(id, 0, "accumulation_buffer_reset", || self.reset(case));
+        let ((), reset_ms) = measure(id, None, "accumulation_buffer_reset", || self.reset(case));
         let target = case.engine.target_samples(case.path_target);
         let cancel = AtomicBool::new(false);
         let mut passes = Vec::new();
@@ -114,6 +127,7 @@ impl Session {
                 break "soft_time_limit";
             }
             let pass = self.render_pass(config, case, scene, material, &cancel, id)?;
+            self.pass = self.pass.next();
             let cancelled = pass.ready_at.is_none();
             if first_ready.is_none() {
                 first_ready = pass
@@ -136,11 +150,11 @@ impl Session {
                     self.defaults.pitch,
                     self.defaults.distance,
                     DEFAULT_FOV_DEG,
-                )
+                )?
                 .with_roll(self.defaults.camera_roll)
                 .with_pan(self.defaults.camera_pan);
                 let frame = self.frame(scene, material, &camera, (1, 0), config.max_bounces);
-                let (hits, elapsed) = measure(id, passes.len(), "visibility_diagnostic", || {
+                let (hits, elapsed) = measure(id, None, "visibility_diagnostic", || {
                     diagnostic_hit_pixels(&frame, &AtomicBool::new(false))
                 });
                 (Some(hits), elapsed)
@@ -188,6 +202,7 @@ impl Session {
             self.gpu.invalidate_guide_cache();
         }
         self.budget.reset();
+        self.pass = PassNumber::FIRST;
     }
 
     fn render_pass(
@@ -211,7 +226,7 @@ impl Session {
             self.defaults.pitch,
             self.defaults.distance,
             DEFAULT_FOV_DEG,
-        )
+        )?
         .with_roll(self.defaults.camera_roll)
         .with_pan(self.defaults.camera_pan);
         let sample_offset = index + if case.engine.is_ray() { 0 } else { config.seed };
@@ -222,9 +237,12 @@ impl Session {
             (samples, sample_offset),
             config.max_bounces,
         );
-        let pass_index = usize::try_from(index)?;
-        self.gpu.set_path_sig_wanted(case.denoise);
-        let (mut staging, staging_ms) = measure(id, pass_index, "pass_staging_reset", || {
+        let number = Some(self.pass);
+        self.gpu.ask_for_guides(GuideDemand {
+            path_sig_wanted: case.denoise,
+            guides_valid: self.budget.guides_valid(self.accum.len()),
+        });
+        let (mut staging, staging_ms) = measure(id, number, "pass_staging_reset", || {
             self.budget.begin(self.accum.len())
         });
         let after_ms = if self.generation == 1 && index == 0 {
@@ -232,39 +250,45 @@ impl Session {
         } else {
             None
         };
-        let ((completed, cancel_drain_ms), trace_ms) =
-            measure(id, pass_index, "trace_including_prepare_and_guides", || {
-                with_deadline(cancel, after_ms, || {
+        let (traced, trace_ms) =
+            measure(id, number, "trace_including_prepare_and_guides", || {
+                with_deadline(cancel, &self.wake, after_ms, || {
                     accumulate_engine_samples(
                         &mut self.engine,
-                        case.engine,
-                        self.generation,
-                        None,
+                        EnginePass {
+                            engine: case.engine,
+                            generation: self.generation,
+                            shared_hdr: None,
+                            compute: config.backend,
+                            cancel,
+                        },
                         &mut self.gpu,
                         &frame,
                         &mut staging,
                         &mut self.hybrid,
-                        config.backend,
-                        cancel,
                     )
                 })
             });
+        let (completed, cancel_drain_ms) = match traced {
+            Ok(traced) => traced,
+            Err(error) => bail!("{}", refusal_sentence("The benchmark deadline could not be set", &error)),
+        };
         let observation = serde_json::to_value(self.engine.benchmark_observation())?;
         let completed = match completed {
-            Ok(completed) => completed,
-            Err(reason) => bail!("engine refused scene: {}", reason.message()),
+            PassEnd::Declined(reason) => {
+                bail!("engine refused scene: {}", reason.sentence(&material.name))
+            }
+            end => matches!(end, PassEnd::Done(())),
         };
         let cancelled = !completed || cancel.load(Ordering::Acquire);
-        #[cfg_attr(
-            not(feature = "gpu"),
-            expect(unused_mut, reason = "only the gpu build adds fields")
-        )]
-        let mut report = json!({ "sample_offset": frame.sample_offset, "requested_samples": samples,
+        let report = json!({ "pass": number, "sample_offset": frame.sample_offset, "requested_samples": samples,
             "samples_committed": 0, "cancelled": cancelled, "cancel_request_to_return_ms": cancel_drain_ms,
             "staging_reset_ms": staging_ms, "trace_ms": trace_ms, "backend": observation });
         // Present only with `PLEOCHROMA_GPU_TIMING` set and a GPU request behind this pass.
         #[cfg(feature = "gpu")]
-        if let Some(timing) = pleochroma::renderer::gpu::timing::take_last_pass_summary() {
+        let mut report = report;
+        #[cfg(feature = "gpu")]
+        if let Some(timing) = self.gpu.take_pass_summary() {
             report["gpu_timing"] = serde_json::to_value(timing)?;
         }
         if cancelled {
@@ -285,7 +309,14 @@ impl Session {
         )
     }
 
-    fn frame<'a>(
+    /// What the last pass asked of the guide work.
+    #[cfg(test)]
+    pub(super) const fn guide_demand(&self) -> GuideDemand {
+        self.gpu.guide_demand()
+    }
+
+    /// The frame a case traces through `camera`, under the default lighting turned for it.
+    pub(super) fn frame<'a>(
         &self,
         scene: &'a Scene,
         material: &'a GemMaterial,
@@ -307,7 +338,8 @@ impl Session {
                 self.defaults.light_pitch,
             ))
             .with_surface_glare(self.defaults.surface_glare)
-            .with_head_shadow(self.defaults.head_shadow_deg);
+            .with_head_shadow(self.defaults.head_shadow_deg)
+            .for_viewer(camera.forward);
         BackendFrame {
             width: self.width,
             height: self.height,
@@ -320,11 +352,13 @@ impl Session {
             fluorescence: Fluorescence::none(),
             facet_finishes: &[],
             surface: SurfaceScene::IDEAL,
+            ray_surface_words: &[],
             material,
             max_bounces,
             environment,
             spp: samples.0,
             sample_offset: samples.1,
+            scene_generation: None,
         }
     }
 
@@ -340,15 +374,15 @@ impl Session {
             mut report,
             started,
         } = metadata;
-        let pass_index = usize::try_from(self.samples)?;
-        let (signature_ok, signature_ms) = measure(id, pass_index, "path_signature_sync", || {
+        let number = self.pass;
+        let (signature_ok, signature_ms) = measure(id, Some(number), "path_signature_sync", || {
             self.gpu
                 .sync_path_sig(frame, &mut self.signature, case.denoise, cancel)
         });
         if !signature_ok {
             bail!("unexpected cancellation while syncing signatures");
         }
-        let ((), commit_ms) = measure(id, pass_index, "pass_commit", || {
+        let ((), commit_ms) = measure(id, Some(number), "pass_commit", || {
             self.budget.commit(
                 &mut FrameOutputs {
                     accum: &mut self.accum,
@@ -376,7 +410,7 @@ impl Session {
             case.denoise,
             self.samples >= case.engine.target_samples(case.path_target),
             id,
-            pass_index,
+            number,
         );
         report["samples_committed"] = json!(frame.spp);
         report["total_samples_committed"] = json!(self.samples);

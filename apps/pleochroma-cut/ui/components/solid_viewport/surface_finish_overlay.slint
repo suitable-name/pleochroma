@@ -59,7 +59,7 @@ export component SurfaceFinishOverlay inherits Rectangle {
 // Tells Rust when anything the overlay depends on changed (the switch, the view, an edit of a
 // surface finish), so it recomputes the marks. A global's property cannot get a `changed`
 // handler outside its own file, so each input is mirrored into a local property here.
-// Zero-sized and invisible; mounted once in each viewport.
+// Zero-sized and invisible; mounted once, in the design viewport.
 export component SurfaceFinishWatcher inherits Rectangle {
     x: 0px;
     y: 0px;

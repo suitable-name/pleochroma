@@ -1,94 +1,119 @@
 //! A stone the Rough Planner hands to the editor: the design is loaded through the normal
 //! Load Selected path (unsaved-changes guard included) and, once it is on the bench, the planned
-//! piece, the real width and the adopted colour are applied as ONE undoable edit.
+//! piece, the real width and the adopted color are applied as ONE undoable edit.
 //!
 //! # The flow
 //!
-//! 1. [`open`] remembers the request, selects the design in the library and invokes
+//! 1. [`open`] remembers the request, selects the design in the library and waits for the
+//!    library detail to commit. The detail load is asynchronous, so the library only marks the
+//!    entry as requested synchronously; [`detail_committed`] is called when the detail lands.
+//! 2. When the detail commits, [`detail_committed`] moves the request to [`PENDING`] and invokes
 //!    `EditorModel.load_selected`, exactly what the Load Selected button does. The editor's
 //!    unsaved-changes guard may ask first; its Cancel drops the request ([`clear`]).
-//! 2. When the design lands on the bench, `lifecycle::apply_loaded_design` asks
+//! 3. When the design lands on the bench, `lifecycle::apply_loaded_design` asks
 //!    [`take_for`] for the request of that very design (any other load drops it) and calls
 //!    [`apply_pending`].
-//! 3. [`apply_pending`] points the render at the adopted colour material and
-//!    applies the material, the stone's real width (the girdle diameter) and the preform with
-//!    [`apply_explicit_edits`]: one history entry, so one Undo takes the whole stone back.
+//! 4. A stone with a color is first written to the library by a job of the vault desk, which
+//!    reads the own materials back ([`write_adoption`]); [`land_adoption`] takes the answer.
+//!    The material, the stone's real girdle width and the preform are applied
+//!    with [`apply_explicit_edits`]: one history entry, so one Undo takes the whole stone back.
+//!    Once the design took it, the material list is published and the render points at the
+//!    color material. A stone the design refuses, or one whose design has become another
+//!    meanwhile, is taken out of the library again by a second job.
 //!
-//! The planner's two actions share this path, so a stone's colour lands on the design it was
+//! The planner's two actions share this path, so a stone's color lands on the design it was
 //! computed for and not on whatever design happened to be open.
 
+use crate::gui::messages::MessageKind;
 use super::materials_symmetry::{ExplicitChoice, apply_explicit_edits};
 use crate::{
     EditorModel, LibraryModel, MainWindow, ViewportModel,
     bridge::render_thread::RenderContext,
     gui::{
-        editor::{state::EditorState, view::SolidLastSolved},
-        render::{crystal_axis_ui, material::ExplicitApply, stone_effects},
-        rough_colour::{adopt_link, store::AdoptOutcome},
+        background::Lost,
+        editor::{
+            BUSY_EDIT_TEXT, drain_queued_edits, native_io::embedded_material_aliases,
+            state::EditorState, view::SolidLastSolved,
+        },
+        library::detail::target::local_revision,
+        main_window::custom_catalog::{
+            CustomCatalog, publish_custom_catalog, read_custom_catalog,
+        },
+        render::{
+            crystal_axis_ui,
+            material::{ExplicitApply, with_view_follows},
+        },
+        rough_colour::{
+            adopt_link::{self, RenderTarget},
+            store::{CommittedAdoption, StagedAdoption, refusal_text},
+        },
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
-        startup_settings::find_option_index,
+        startup_settings::show_traced_material,
+        vault_desk,
     },
 };
-use pleochroma_cut_core::{
-    CrystalAxisPlan, CrystalOrientation, Design, Edit, PreformSpec, StoneRenderEffects,
+use pleochroma_editor::{
+    HistoryDesignId,
+    rough_planner::hand_off::{PlannedStone, opened_text},
 };
 use pleochroma_vault::db::sqlite::Database;
 use slint::ComponentHandle;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     rc::Rc,
     sync::{Arc, Mutex},
 };
 
 /// A planned stone to open in the editor.
 pub(in crate::gui) struct PlannedStoneRequest {
-    /// The library entry of the stone's design.
-    pub entry_id: i64,
-    /// The design's title, for the toast.
-    pub title: String,
-    /// The piece of rough as the design's preform (`None`: the width and colour only).
-    pub preform: Option<PreformSpec>,
-    /// The stone's real width, the girdle diameter, in mm.
-    pub girdle_mm: f64,
-    /// The adopted colour material (plans with a stored colour).
-    pub material: Option<AdoptOutcome>,
-    /// The stone's TRUE crystal orientation in the design's own frame (the rough's orientation
-    /// carried through the stone's actual pose), written as the design's Crystal Axis with the
-    /// override on, in the same undo step. `None` (an Unknown rough orientation) writes nothing.
-    pub orientation: Option<CrystalOrientation>,
-    /// The orientation rule the stone was planned under (the plan's, the design's or the
-    /// material's default, with the Reason of an override), kept on the design for the cutting
-    /// sheet. Written with `orientation`; `None` leaves the design without a record.
-    pub axis_plan: Option<CrystalAxisPlan>,
-    /// The catalogue database, to rebuild the custom-material list that holds the adopted
-    /// material.
-    pub db: Arc<Mutex<Database>>,
-    /// The result the stone is in, from 1 (for the toast).
-    pub result_number: usize,
-    /// The stone's place in the result, from 1 (for the toast).
-    pub stone_number: usize,
+    /// The planned stone: its design, preform, width, axis and rule record.
+    pub stone: PlannedStone,
+    /// The adopted color material (plans with a stored color), staged: nothing is in the
+    /// vault until the design has landed on the bench and the editor takes the stone
+    /// ([`apply_pending`]), so a cancelled unsaved-changes question leaves the cutter's
+    /// materials alone.
+    pub material: Option<StagedAdoption>,
+    /// Whether the request comes from "Use Color" (the color is required and applied; the
+    /// planner refuses a "Use Color" request without a staged material).
+    pub use_color: bool,
+    /// The library revision the stone's width and preform were computed from. The stone is
+    /// refused when the design that commits for loading has another one.
+    pub design_revision: Option<i64>,
+    /// Whether the planner still shows the results and choices the stone was picked from;
+    /// `None` for a request nothing can overtake. The planner's window stays usable while the
+    /// editor asks its unsaved-changes question.
+    pub results_current: Option<Box<dyn Fn() -> bool>>,
 }
 
-thread_local! {
-    /// The request waiting for its design to land on the bench: set by [`open`], taken by
-    /// [`take_for`] and dropped by [`clear`] or by any other load.
-    static PENDING: RefCell<Option<PlannedStoneRequest>> = const { RefCell::new(None) };
+crate::gui::window_local::window_local! {
+    /// The request waiting for its design's library detail to commit: set by [`open`], moved
+    /// to [`PENDING`] by [`detail_committed`] and dropped by [`clear`], [`selection_cleared`]
+    /// or a failed detail load.
+    static SELECTING: Option<PlannedStoneRequest>, holds: Option::is_some;
+
+    /// The request waiting for its design to land on the bench: set by [`detail_committed`],
+    /// taken by [`take_for`] and dropped by [`clear`], [`selection_cleared`] or any other
+    /// load.
+    static PENDING: Option<PlannedStoneRequest>, holds: Option::is_some;
+
     /// Set while [`open`] itself invokes Load Selected, so the handler can tell its own load from
     /// one the person started.
-    static OPENING: Cell<bool> = const { Cell::new(false) };
+    static OPENING: bool, holds: |_| false;
 }
 
 /// Runs `f` with [`OPENING`] set (see [`load_selected_invoked`]).
 fn while_opening<R>(f: impl FnOnce() -> R) -> R {
-    OPENING.with(|flag| flag.set(true));
+    OPENING.set(true);
     let result = f();
-    OPENING.with(|flag| flag.set(false));
+    OPENING.set(false);
     result
 }
 
-/// Starts the load: remembers the request, selects the design in the library and invokes Load
-/// Selected. The guard may ask first; a Cancel drops the request ([`clear`]).
+/// Starts the hand-off: remembers the request and selects the design in the library. The
+/// library detail load is asynchronous: [`detail_committed`] starts Load Selected once the
+/// detail of this design commits. The guard may ask first; a Cancel drops the request
+/// ([`clear`]).
 ///
 /// The page of the main window is left alone here. The unsaved-changes question floats over
 /// every page, so a Cancel leaves the cutter where they were; the Design place is shown when the
@@ -96,157 +121,312 @@ fn while_opening<R>(f: impl FnOnce() -> R) -> R {
 /// caller raises the main window.
 ///
 /// Refused with a toast, and nothing remembered, when the entry is beyond the library's `int`
-/// range or the library does not select it (the design is gone or unreadable): Load Selected
-/// would otherwise load whatever design was selected before.
+/// range or the library does not start a detail load for it (the design is gone or unreadable):
+/// Load Selected would otherwise load whatever design was selected before. A detail load that
+/// fails later is reported by [`selection_failed`].
 pub(in crate::gui) fn open(ui: &MainWindow, request: PlannedStoneRequest) {
-    let Ok(id) = i32::try_from(request.entry_id) else {
+    let Ok(id) = i32::try_from(request.stone.entry_id) else {
         show_toast(
             ui,
             "This design is beyond the library's id range, so it cannot be opened.",
-            "error",
+            MessageKind::Error,
         );
         return;
     };
+    clear();
     let library = ui.global::<LibraryModel>();
     library.invoke_select_diagram(id);
-    if library.get_selected_entry_id() != id {
+    // The detail request is recorded synchronously by the selection callback, while
+    // `selected_entry_id` is only set when the metadata commit lands.
+    if library.get_requested_entry_id() != id {
         show_toast(
             ui,
             "The library could not select this design, so it was not opened.",
-            "error",
+            MessageKind::Error,
         );
         return;
     }
-    PENDING.with(|cell| *cell.borrow_mut() = Some(request));
-    while_opening(|| ui.global::<EditorModel>().invoke_load_selected());
+    // The row's own picture is not wanted: the stone shows once the editor has opened it, and a
+    // Cancel leaves the picture with the design on the bench.
+    if ui.global::<EditorModel>().get_has_design() {
+        crate::gui::library::detail::target::decline_picture(ui);
+    }
+    SELECTING.set(Some(request));
+}
+
+/// The library detail of `entry_id` committed: when a planned stone was waiting for that
+/// design's detail, moves it to the pending slot and invokes Load Selected, the way the
+/// planner's Open in Editor hands to the editor. Returns whether it took the commit.
+///
+/// Load Selected loads exactly the committed revision (it refuses when the row changed after
+/// the commit), so comparing it here ties the loaded design to the one the stone was
+/// computed from without reading the library on the event loop.
+pub(in crate::gui) fn detail_committed(ui: &MainWindow, entry_id: i64) -> bool {
+    let committed = ui.global::<LibraryModel>().get_detail_revision();
+    match promote_selection(entry_id, &committed) {
+        Promotion::NotWaiting => return false,
+        Promotion::Promoted => {
+            while_opening(|| ui.global::<EditorModel>().invoke_load_selected());
+        }
+        Promotion::DesignChanged => show_toast(ui, DESIGN_CHANGED, MessageKind::Error),
+    }
+    true
+}
+
+/// What the toast says when the design was saved again while its stone was being prepared.
+const DESIGN_CHANGED: &str = "The design changed while its stone was being prepared, so it was \
+                              not opened. Open the stone again.";
+
+/// What a detail commit did with a waiting request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Promotion {
+    /// No request waits for this design.
+    NotWaiting,
+    /// The request now waits for the design to land.
+    Promoted,
+    /// The committed revision is not the one the request was computed from: dropped.
+    DesignChanged,
+}
+
+/// Moves a planned stone waiting for `entry_id`'s detail into [`PENDING`], if it is the one
+/// asked for and `committed` names its revision; any other design's commit leaves it alone.
+fn promote_selection(entry_id: i64, committed: &str) -> Promotion {
+    let request = SELECTING.with_mut(|selecting| {
+        let matches = selecting
+            .as_ref()
+            .is_some_and(|request| request.stone.entry_id == entry_id);
+        matches.then(|| selecting.take()).flatten()
+    });
+    let Some(request) = request else {
+        return Promotion::NotWaiting;
+    };
+    if local_revision(request.design_revision) != committed {
+        return Promotion::DesignChanged;
+    }
+    PENDING.set(Some(request));
+    Promotion::Promoted
+}
+
+/// The detail pane lost its selection (a new detail load started, or the row was cleared):
+/// a planned stone waiting for a selection or a landing cannot outlive it.
+pub(in crate::gui) fn selection_cleared() {
+    SELECTING.set(None);
+    PENDING.set(None);
+}
+
+/// The library detail load for `entry_id` failed: when a planned stone was waiting for that
+/// selection, tell the cutter and drop it.
+pub(in crate::gui) fn selection_failed(ui: &MainWindow, entry_id: i64) {
+    let failed = SELECTING.with_mut(|selecting| {
+        let matches = selecting
+            .as_ref()
+            .is_some_and(|request| request.stone.entry_id == entry_id);
+        matches.then(|| selecting.take()).flatten()
+    });
+    if failed.is_some() {
+        show_toast(
+            ui,
+            "The library could not select this design, so it was not opened.",
+            MessageKind::Error,
+        );
+    }
 }
 
 /// The pending request for the design that just landed on the bench, if it is the one asked
 /// for. `source_entry_id` is the catalogue row the design was loaded from (`Some` only for a
 /// local load); any other load drops the request, so it never waits for a later one.
 pub(super) fn take_for(source_entry_id: Option<i64>) -> Option<PlannedStoneRequest> {
-    let request = PENDING.with(|cell| cell.borrow_mut().take())?;
-    (source_entry_id == Some(request.entry_id)).then_some(request)
+    let request = PENDING.take()?;
+    (source_entry_id == Some(request.stone.entry_id)).then_some(request)
 }
 
-/// Drops a pending request (the unsaved-changes guard was cancelled, or the load failed).
+/// Drops a planned stone request (the unsaved-changes guard was cancelled, or the load
+/// failed).
 pub(super) fn clear() {
-    PENDING.with(|cell| *cell.borrow_mut() = None);
-}
-
-/// Forgets a request a previous main window left waiting (it carries the catalogue database).
-/// See `gui::window_release`.
-pub(in crate::gui) fn release_window_state() {
-    let old = PENDING.with(|cell| cell.borrow_mut().take());
-    drop(old);
-    OPENING.with(|flag| flag.set(false));
+    SELECTING.set(None);
+    PENDING.set(None);
 }
 
 /// `EditorModel.load_selected` was invoked: unless it is [`open`]'s own call, the person started
 /// a load, and a request left behind (a Save that never landed, say) must not wait for it.
 pub(super) fn load_selected_invoked() {
-    if !OPENING.with(Cell::get) {
+    if !OPENING.with(|opening| *opening) {
         clear();
     }
 }
 
-/// The editor's handles one apply needs, bundled to keep the argument counts down.
-struct Bench<'a> {
-    /// The main window.
-    ui: &'a MainWindow,
+/// The editor's handles one apply needs. It owns them, so it can wait for a library job without
+/// keeping a window alive.
+pub(super) struct Bench {
     /// The editor's state (the design on the bench).
-    state: &'a Rc<RefCell<EditorState>>,
+    pub state: Rc<RefCell<EditorState>>,
     /// The render context the preview traces.
-    render_ctx: &'a Arc<Mutex<RenderContext>>,
+    pub render_ctx: Arc<Mutex<RenderContext>>,
     /// The Solid preview worker's state.
-    preview_state: &'a Arc<SolidPreviewState>,
+    pub preview_state: Arc<SolidPreviewState>,
     /// The masts of the last solve.
-    solid_last_solved: &'a SolidLastSolved,
+    pub solid_last_solved: SolidLastSolved,
 }
 
 /// Applies the width and the preform of `request`, and the material `name` when there is one, to
-/// the design on the bench as one edit.
+/// the design on the bench as one edit; `install` runs only when the design took it.
 fn apply_edits(
-    bench: &Bench<'_>,
+    ui: &MainWindow,
+    bench: &Bench,
     request: &PlannedStoneRequest,
     name: Option<&str>,
+    install: Option<&dyn Fn()>,
 ) -> ExplicitApply {
     apply_explicit_edits(
-        bench.ui,
-        bench.state,
-        bench.render_ctx,
-        bench.preview_state,
-        bench.solid_last_solved,
+        ui,
+        &bench.state,
+        &bench.render_ctx,
+        &bench.preview_state,
+        &bench.solid_last_solved,
         &ExplicitChoice {
             name,
-            width_mm: Some(request.girdle_mm),
-            preform: request.preform.as_ref(),
-            orientation: request.orientation.as_ref(),
-            axis_plan: request.axis_plan.as_ref(),
+            width_mm: Some(request.stone.girdle_mm),
+            preform: request.stone.preform.as_ref(),
+            orientation: request.stone.orientation.as_ref(),
+            axis_plan: request.stone.axis_plan.as_ref(),
+            variant: None,
+            install,
         },
     )
 }
 
-/// The edit that gives `design` the orientation rule record `plan` of a stone that arrives with
-/// its `orientation`, or clears an older record when there is none. `None` without an
-/// orientation (nothing about the axis is written then), and when the design already holds
-/// exactly this record.
-pub(super) fn plan_edit(
-    design: &Design,
-    orientation: Option<&CrystalOrientation>,
-    plan: Option<&CrystalAxisPlan>,
-) -> Option<Edit> {
-    orientation?;
-    let plan = plan.filter(|plan| !plan.is_blank()).cloned();
-    (design.crystal_axis_plan != plan).then_some(Edit::SetCrystalAxisPlan { plan })
-}
-
-/// The edit that gives `design` the stone's crystal `orientation` as its own Crystal Axis: the
-/// override on, the tilt, the azimuth and (when there is one) the Second Axis turn, every other
-/// render effect kept. Rounded to six decimals like every stored effect, so a value read back
-/// from the file compares equal. `None` without an orientation, and when the design has exactly
-/// these effects already.
-pub(super) fn orientation_edit(
-    design: &Design,
-    orientation: Option<&CrystalOrientation>,
-) -> Option<Edit> {
-    let orientation = orientation?;
-    let round6 = |value: f64| (value * 1e6).round() / 1e6;
-    stone_effects::effects_edit(
-        design,
-        StoneRenderEffects {
-            c_axis_override_enabled: true,
-            c_axis_tilt_deg: round6(orientation.axis.tilt_deg()),
-            c_axis_azimuth_deg: round6(orientation.axis.azimuth_deg()),
-            c_axis_second_azimuth_deg: orientation.second_turn_deg.map(round6),
-            ..design.render_effects
-        },
-    )
-}
-
-/// [`apply_edits`] with the adopted colour: the render is pointed at the material first
-/// (`adopt_link::point_render_at`) and put back when the design takes nothing. Returns what
-/// happened and the name of the material that was applied, if any.
-fn apply_with_colour<'a>(
-    bench: &Bench<'_>,
-    request: &'a PlannedStoneRequest,
-) -> (ExplicitApply, Option<&'a str>) {
-    let Some(outcome) = request.material.as_ref() else {
-        return (apply_edits(bench, request, None), None);
-    };
-    match adopt_link::point_render_at(bench.ui, &request.db, outcome) {
-        Ok(previous) => {
-            let applied = apply_edits(bench, request, Some(&outcome.material_name));
-            if applied != ExplicitApply::Design {
-                // The refusal was toasted; the picture must keep tracing the material the
-                // design still has.
-                adopt_link::restore(previous);
+/// Writes the staged color and reads the own materials back, in one job: a separate read could
+/// overtake the write. When the read fails the write is taken back. `read` is
+/// [`read_custom_catalog`].
+fn write_adoption(
+    staged: &StagedAdoption,
+    db: &Database,
+    width: f64,
+    read: impl FnOnce(&Database, f64) -> anyhow::Result<CustomCatalog>,
+) -> anyhow::Result<(CommittedAdoption, CustomCatalog)> {
+    let committed = staged.commit(db)?;
+    match read(db, width) {
+        Ok(catalog) => Ok((committed, catalog)),
+        Err(error) => {
+            let error = anyhow::anyhow!(
+                "The planned stone was not applied: your own materials could not be read. \
+                 {error:#}"
+            );
+            if let Err(kept) = committed.rollback(db) {
+                return Err(kept.context(format!("{error:#}")));
             }
-            (applied, Some(outcome.material_name.as_str()))
+            Err(error)
         }
-        Err(message) => {
-            show_toast(bench.ui, &message, "error");
-            (apply_edits(bench, request, None), None)
+    }
+}
+
+/// What the answer of the write does with the stone.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterWrite {
+    /// Nothing was stored: say why.
+    Tell(String),
+    /// The color is stored and the stone may not be applied: take it back and say why.
+    TakeBack(String),
+    /// Apply the stone.
+    Apply,
+}
+
+/// What the toast says when the design became another one while the color was written.
+const DESIGN_MOVED: &str = "The design changed before the planned stone was applied, so nothing \
+                            was applied. Open the stone again.";
+
+/// `failed`: the sentence of a lost job or a failed write; nothing is stored then. `settled`:
+/// the queued edits landed. `stale`: why the request may not be applied any more.
+fn after_write(
+    failed: Option<String>,
+    settled: bool,
+    same_design: bool,
+    stale: Option<&str>,
+) -> AfterWrite {
+    if let Some(failed) = failed {
+        return AfterWrite::Tell(failed);
+    }
+    if !settled {
+        return AfterWrite::TakeBack(BUSY_EDIT_TEXT.to_owned());
+    }
+    if !same_design {
+        return AfterWrite::TakeBack(DESIGN_MOVED.to_owned());
+    }
+    stale.map_or(AfterWrite::Apply, |refusal| {
+        AfterWrite::TakeBack(refusal.to_owned())
+    })
+}
+
+/// Takes a stored color out of the library again, off the window thread. A failure is told: a
+/// material was left behind.
+fn take_back(ui: &MainWindow, committed: CommittedAdoption) {
+    vault_desk::write(
+        ui,
+        move |vault| vault.write(|db| committed.rollback(db)),
+        |ui, answer| {
+            let failed = match answer {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => refusal_text(&error),
+                Err(lost) => {
+                    lost.sentence("The color material could not be taken out of the library")
+                }
+            };
+            show_toast(ui, &failed, MessageKind::Error);
+        },
+    );
+}
+
+/// The library answered: applies the stone, or takes its color back.
+fn land_adoption(
+    ui: &MainWindow,
+    bench: &Bench,
+    request: &PlannedStoneRequest,
+    render: &RenderTarget,
+    asked_for: &HistoryDesignId,
+    answer: Result<anyhow::Result<(CommittedAdoption, CustomCatalog)>, Lost>,
+) {
+    let (failed, written) = match answer {
+        Ok(Ok(written)) => (None, Some(written)),
+        Ok(Err(error)) => (Some(refusal_text(&error)), None),
+        Err(lost) => (
+            Some(lost.sentence("The color of the planned stone could not be stored")),
+            None,
+        ),
+    };
+    // Before the design is compared: a waiting wheel nudge is an edit too.
+    let settled = drain_queued_edits(ui);
+    let same_design = bench.state.borrow().current_design_id() == *asked_for;
+    match after_write(failed, settled, same_design, stale_refusal(request)) {
+        AfterWrite::Tell(text) => show_toast(ui, &text, MessageKind::Error),
+        AfterWrite::TakeBack(text) => {
+            if let Some((committed, _)) = written {
+                take_back(ui, committed);
+            }
+            let kind = if text == BUSY_EDIT_TEXT {
+                MessageKind::Warning
+            } else {
+                MessageKind::Error
+            };
+            show_toast(ui, &text, kind);
+        }
+        AfterWrite::Apply => {
+            let Some((committed, catalog)) = written else {
+                return;
+            };
+            let name = committed.material_name().to_owned();
+            // Read now: the apply holds the editor state, and the names cannot be read then.
+            let embedded = embedded_material_aliases();
+            let catalog = RefCell::new(Some(catalog));
+            let install = || {
+                if let Some(catalog) = catalog.borrow_mut().take() {
+                    publish_custom_catalog(ui, &bench.render_ctx, &embedded, catalog);
+                }
+                render.point_at(&name);
+            };
+            let applied = finish(ui, bench, request, Some((name.as_str(), &install)));
+            if applied != ExplicitApply::Design {
+                take_back(ui, committed);
+            }
         }
     }
 }
@@ -254,72 +434,102 @@ fn apply_with_colour<'a>(
 /// Selects the material called `name` in the viewport's material list, as the material editor's
 /// "Save and apply" does.
 fn select_in_viewport(ui: &MainWindow, name: &str) {
-    let viewport = ui.global::<ViewportModel>();
-    if let Some(index) = find_option_index(&viewport.get_material_options(), name) {
-        viewport.set_selected_material_index(index);
-    }
+    show_traced_material(ui, name);
 }
 
 /// The toast that says what was applied: the preform from the rough (when there is one), the
-/// width, and the colour material (when there is one).
+/// width, and the color material (when there is one), with a word when it replaced an earlier
+/// one.
 fn success_text(request: &PlannedStoneRequest, material: Option<&str>) -> String {
-    let PlannedStoneRequest {
-        title,
-        preform,
-        girdle_mm,
-        result_number,
-        stone_number,
-        ..
-    } = request;
-    let applied = match (preform.is_some(), material) {
-        (true, _) => format!("preform from the rough, width {girdle_mm:.2} mm"),
-        (false, Some(_)) => format!("width {girdle_mm:.2} mm"),
-        (false, None) => format!("width {girdle_mm:.2} mm only"),
-    };
-    let colour = material.map_or_else(String::new, |name| format!(", color '{name}'"));
-    format!(
-        "Opened '{title}' as stone {stone_number} of result #{result_number}: {applied}{colour}"
-    )
+    let mut said = opened_text(&request.stone, material);
+    if material.is_some()
+        && request
+            .material
+            .as_ref()
+            .is_some_and(StagedAdoption::replaces)
+    {
+        said.push_str(", which replaces the color made earlier");
+    }
+    said
 }
 
-/// Applies `request` to the design on the bench: the colour material first (the render is
-/// pointed at it, `adopt_link::point_render_at`), then the material, the width and the preform
-/// together (`apply_explicit_edits`, one undoable edit). When the design refuses the apply
-/// (`Busy`) the render context is put back (`adopt_link::restore`) and the refusal, already
-/// toasted, stands; when it takes the stone, a toast says what was applied.
-pub(super) fn apply_pending(
-    ui: &MainWindow,
-    state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    preview_state: &Arc<SolidPreviewState>,
-    solid_last_solved: &SolidLastSolved,
-    request: &PlannedStoneRequest,
-) {
-    let bench = Bench {
-        ui,
-        state,
-        render_ctx,
-        preview_state,
-        solid_last_solved,
+/// What the toast says when the planner moved on before its stone could be applied.
+const RESULTS_CHANGED: &str = "The planner changed while the design was being opened, so the \
+                               stone was not applied. Open the stone again.";
+
+/// Why `request` may not be applied any more, `None` when it may.
+fn stale_refusal(request: &PlannedStoneRequest) -> Option<&'static str> {
+    request
+        .results_current
+        .as_ref()
+        .is_some_and(|current| !current())
+        .then_some(RESULTS_CHANGED)
+}
+
+/// Applies `request` to the design on the bench. Without a color that happens at once; with one,
+/// the color is written to the library first and [`land_adoption`] goes on.
+pub(super) fn apply_pending(ui: &MainWindow, bench: Bench, request: PlannedStoneRequest) {
+    // Checked before the staged color is written: a stale stone changes nothing.
+    if let Some(refusal) = stale_refusal(&request) {
+        show_toast(ui, refusal, MessageKind::Error);
+        return;
+    }
+    let Some(staged) = request.material.clone() else {
+        // The landing has settled the queued edits in this same turn.
+        finish(ui, &bench, &request, None);
+        return;
     };
-    let (applied, material) = apply_with_colour(&bench, request);
+    let render = match adopt_link::prepare_render() {
+        Ok(render) => render,
+        Err(message) => {
+            show_toast(ui, &message, MessageKind::Error);
+            return;
+        }
+    };
+    let asked_for = bench.state.borrow().current_design_id();
+    let width = f64::from(crate::gui::render::stone_width::shown_width(
+        &bench.render_ctx,
+    ));
+    vault_desk::write(
+        ui,
+        move |vault| vault.write(|db| write_adoption(&staged, db, width, read_custom_catalog)),
+        move |ui, answer| land_adoption(ui, &bench, &request, &render, &asked_for, answer),
+    );
+}
+
+/// Applies the stone as one undoable edit, with the color material `name` and what installs it
+/// when there is one. When the design refuses (`Busy`) nothing changes and the refusal, already
+/// toasted, stands; when it takes the stone, a toast says what was applied.
+fn finish(
+    ui: &MainWindow,
+    bench: &Bench,
+    request: &PlannedStoneRequest,
+    color: Option<(&str, &dyn Fn())>,
+) -> ExplicitApply {
+    let was_previewing = ui.global::<ViewportModel>().get_previewing();
+    let (material, install) = color.unzip();
+    let applied = apply_edits(ui, bench, request, material, install);
     match applied {
         // The refusal was toasted; reporting the stone as opened now would be false.
         ExplicitApply::Busy => {}
-        ExplicitApply::Library => show_toast(
+        ExplicitApply::Library | ExplicitApply::Job => show_toast(
             ui,
             "The design is not open in the editor, so the planned stone was not applied.",
-            "error",
+            MessageKind::Error,
         ),
         ExplicitApply::Design => {
             if let Some(name) = material {
                 select_in_viewport(ui, name);
             }
-            if request.orientation.is_some() {
+            if request.stone.orientation.is_some() {
                 // The stone arrives with its crystal axis: show it.
                 crystal_axis_ui::show_axis_for_session(ui);
             }
-            show_toast(ui, &success_text(request, material), "success");
+            let said = with_view_follows(ui, was_previewing, success_text(request, material));
+            show_toast(ui, &said, MessageKind::Success);
+            if request.use_color && material.is_none() {
+                tracing::debug!("a planned stone asked for its color but arrived without one");
+            }
             // A tutorial step may wait for a planned stone to arrive on the bench.
             crate::gui::tutorial_events::raise(
                 ui,
@@ -327,152 +537,8 @@ pub(super) fn apply_pending(
             );
         }
     }
+    applied
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request(entry_id: i64, preform: Option<PreformSpec>) -> PlannedStoneRequest {
-        PlannedStoneRequest {
-            entry_id,
-            title: "Oval".to_owned(),
-            preform,
-            girdle_mm: 6.5,
-            material: None,
-            orientation: None,
-            axis_plan: None,
-            db: Arc::new(Mutex::new(
-                Database::new(Some(":memory:")).expect("an in-memory vault"),
-            )),
-            result_number: 3,
-            stone_number: 1,
-        }
-    }
-
-    fn pending_entry() -> Option<i64> {
-        PENDING.with(|cell| cell.borrow().as_ref().map(|request| request.entry_id))
-    }
-
-    #[test]
-    fn the_request_is_taken_only_by_the_design_it_names() {
-        PENDING.with(|cell| *cell.borrow_mut() = Some(request(41, None)));
-        assert!(take_for(Some(41)).is_some());
-        assert_eq!(pending_entry(), None, "taking it empties the slot");
-        assert!(take_for(Some(41)).is_none(), "it is applied once");
-    }
-
-    #[test]
-    fn any_other_load_drops_the_request() {
-        PENDING.with(|cell| *cell.borrow_mut() = Some(request(41, None)));
-        assert!(take_for(Some(42)).is_none());
-        assert_eq!(pending_entry(), None);
-
-        // A remote design (no local row) and a file the person opened never match.
-        PENDING.with(|cell| *cell.borrow_mut() = Some(request(41, None)));
-        assert!(take_for(None).is_none());
-        assert_eq!(pending_entry(), None);
-    }
-
-    #[test]
-    fn cancelling_the_guard_drops_the_request() {
-        PENDING.with(|cell| *cell.borrow_mut() = Some(request(41, None)));
-        clear();
-        assert_eq!(pending_entry(), None);
-        assert!(take_for(Some(41)).is_none());
-    }
-
-    #[test]
-    fn a_load_the_person_starts_drops_a_request_left_behind() {
-        PENDING.with(|cell| *cell.borrow_mut() = Some(request(41, None)));
-        // The planner's own Load Selected keeps its request.
-        while_opening(load_selected_invoked);
-        assert_eq!(pending_entry(), Some(41));
-        assert!(!OPENING.with(Cell::get), "the flag is down again");
-        // The Load Selected button does not.
-        load_selected_invoked();
-        assert_eq!(pending_entry(), None);
-    }
-
-    #[test]
-    fn an_unknown_orientation_writes_nothing() {
-        let state = EditorState::fresh();
-        assert!(orientation_edit(&state.design, None).is_none());
-    }
-
-    #[test]
-    fn the_orientation_is_one_render_effects_edit_that_keeps_the_other_effects() {
-        let mut state = EditorState::fresh();
-        state.design.render_effects.girdle_frosted = true;
-        let orientation = CrystalOrientation::from_angles(30.0, 120.0, Some(40.0));
-        let edit = orientation_edit(&state.design, Some(&orientation)).expect("an edit");
-        assert!(matches!(edit, Edit::SetRenderEffects { .. }));
-        state.apply(edit).expect("applies");
-        let effects = state.design.render_effects;
-        assert!(effects.c_axis_override_enabled && effects.girdle_frosted);
-        assert!((effects.c_axis_tilt_deg - 30.0).abs() < 1e-5);
-        assert!((effects.c_axis_azimuth_deg - 120.0).abs() < 1e-5);
-        assert!(
-            effects
-                .c_axis_second_azimuth_deg
-                .is_some_and(|t| (t - 40.0).abs() < 1e-5)
-        );
-        // Already there: nothing more to write.
-        assert!(orientation_edit(&state.design, Some(&orientation)).is_none());
-        // One undo takes it back.
-        assert!(state.undo().expect("undoes"));
-        assert!(!state.design.render_effects.c_axis_override_enabled);
-    }
-
-    fn a_plan() -> CrystalAxisPlan {
-        CrystalAxisPlan {
-            rule: None,
-            origin: pleochroma_cut_core::PlanRuleOrigin::Plan,
-            reason: "cut for yield".to_owned(),
-        }
-    }
-
-    #[test]
-    fn the_plan_record_is_written_with_the_orientation_only() {
-        let mut state = EditorState::fresh();
-        let orientation = CrystalOrientation::from_angles(30.0, 120.0, None);
-        // No orientation: nothing about the axis is written.
-        assert!(plan_edit(&state.design, None, Some(&a_plan())).is_none());
-        let edit = plan_edit(&state.design, Some(&orientation), Some(&a_plan())).expect("an edit");
-        assert!(matches!(edit, Edit::SetCrystalAxisPlan { .. }));
-        state.apply(edit).expect("applies");
-        assert_eq!(state.design.crystal_axis_plan, Some(a_plan()));
-        // Already there: nothing more to write.
-        assert!(plan_edit(&state.design, Some(&orientation), Some(&a_plan())).is_none());
-        // A hand-off without a record clears the old one, in one undo step.
-        let clear = plan_edit(&state.design, Some(&orientation), None).expect("an edit");
-        state.apply(clear).expect("applies");
-        assert_eq!(state.design.crystal_axis_plan, None);
-        assert!(state.undo().expect("undoes"));
-        assert_eq!(state.design.crystal_axis_plan, Some(a_plan()));
-    }
-
-    #[test]
-    fn the_toast_says_what_was_applied() {
-        let piece = PreformSpec::block(1.0, 1.0, 1.0);
-        let with_preform = request(7, Some(piece));
-        assert_eq!(
-            success_text(&with_preform, None),
-            "Opened 'Oval' as stone 1 of result #3: preform from the rough, width 6.50 mm"
-        );
-        assert_eq!(
-            success_text(&with_preform, Some("Melon - Oval color")),
-            "Opened 'Oval' as stone 1 of result #3: preform from the rough, width 6.50 mm, \
-             color 'Melon - Oval color'"
-        );
-        let width_only = request(7, None);
-        assert_eq!(
-            success_text(&width_only, None),
-            "Opened 'Oval' as stone 1 of result #3: width 6.50 mm only"
-        );
-        assert_eq!(
-            success_text(&width_only, Some("Melon - Oval color")),
-            "Opened 'Oval' as stone 1 of result #3: width 6.50 mm, color 'Melon - Oval color'"
-        );
-    }
-}
+pub(super) mod tests;

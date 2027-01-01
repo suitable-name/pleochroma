@@ -51,7 +51,7 @@ impl Rig {
         Self::new(
             StandardGemCuts::standard_round_brilliant(),
             material,
-            Camera::new(0.35, 0.28, 5.0, 18.0),
+            Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera"),
         )
     }
 
@@ -71,7 +71,8 @@ impl Rig {
         Self::new(
             planes,
             material,
-            Camera::new(0.0, std::f32::consts::FRAC_PI_2, 8.0, 24.0),
+            Camera::new(0.0, std::f32::consts::FRAC_PI_2, 8.0, 24.0)
+                .expect("a fixed pose is a valid camera"),
         )
     }
 

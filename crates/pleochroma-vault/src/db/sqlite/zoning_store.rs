@@ -1,6 +1,6 @@
-//! Storage for rough colour and colour zoning.
+//! Storage for rough color and color zoning.
 //!
-//! Five side tables and the `Database` methods that read and write them.
+//! Six side tables and the `Database` methods that read and write them.
 //!
 //! # Why side tables
 //!
@@ -18,9 +18,10 @@
 //! the ones whose owner is gone with [`Database::prune_zoning_orphans`]. Plan ids and job ids are
 //! `AUTOINCREMENT` and never reused, so an orphan of those cannot be mistaken for a new owner's
 //! row. A material's zones are keyed by its NAME, which a later material can reuse: the app
-//! removes a material with [`Database::delete_custom_material_with_zoning`] and saves one
-//! without zones with [`Database::save_custom_material_without_zoning`], so no zones outlive
-//! their material or reach a new one of the same name.
+//! deletes a material's zones in the same revision-guarded transaction that deletes the
+//! material, and a save writes (or clears) the zones next to the material row, so no zones
+//! outlive their material or reach a new one of the same name (`custom_materials::save` in
+//! `pleochroma-cut`).
 //!
 //! # Transactions
 //!
@@ -43,8 +44,12 @@
 //! | `rough_colour` | `plan_id` | zoned absorption JSON, fit report JSON, format version, time |
 //! | `rough_colour_photo` | `(plan_id, view, kind)` | working-resolution image bytes (BLOB last) |
 //! | `stone_pose_choice` | `(plan_id, layout_index, stone_index)` | pose index |
-//! | `material_zoning` | `material_name` | zoned absorption JSON, relative flag, version |
+//! | `best_color_plan` | `plan_id` | the plan's Stone Orientation is Best Color |
+//! | `material_zoning` | `material_name` | zoned absorption JSON, relative flag, version, `adopted` mark (Use Color made it) |
 //! | `render_job_zoning` | `job_id` | zoned absorption JSON, format version |
+//!
+//! `render_job_zoning` holds rows that older builds wrote. This build reads and deletes them and
+//! writes none.
 //!
 //! `material_zoning` is keyed by the custom material's NAME, the key the material table itself is
 //! unique on (`custom_gem_materials.name`), and `stone_pose_choice` carries a `layout_index`
@@ -52,16 +57,17 @@
 
 use super::{
     Database,
-    preview_axis::{tolerate_missing_table, u32_col},
+    preview_axis::{collect_skipping_damaged, tolerate_missing_table, u32_col},
 };
 use crate::model::zoning::{MaterialZoningRow, RoughColourPhotoRow, RoughColourRow};
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
-use std::collections::BTreeSet;
 
+mod guarded;
+mod guarded_material;
 mod plan_images;
 
-/// The full `CREATE TABLE IF NOT EXISTS` text of the five zoning side tables.
+/// The full `CREATE TABLE IF NOT EXISTS` text of the six zoning side tables.
 ///
 /// BLOB and other large columns are declared last, per the house convention (see
 /// `migrate_blob_columns_last`): a new table created in this order needs no staging rebuild.
@@ -93,11 +99,14 @@ pub(in crate::db::sqlite) const ZONING_TABLES_SQL: &str = "
         PRIMARY KEY (plan_id, layout_index, stone_index)
     );
 
+    CREATE TABLE IF NOT EXISTS best_color_plan (plan_id INTEGER PRIMARY KEY);
+
     CREATE TABLE IF NOT EXISTS material_zoning (
         material_name TEXT PRIMARY KEY COLLATE NOCASE,
         relative_to_stone INTEGER NOT NULL DEFAULT 0,
         version INTEGER NOT NULL,
-        zoned_json TEXT NOT NULL
+        zoned_json TEXT NOT NULL,
+        adopted INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS render_job_zoning (
@@ -113,6 +122,12 @@ pub(in crate::db::sqlite) const ZONING_TABLES_SQL: &str = "
 const RENDER_JOB_VERSION_COLUMN_SQL: &str =
     "ALTER TABLE render_job_zoning ADD COLUMN version INTEGER NOT NULL DEFAULT 1";
 
+/// `ALTER TABLE` that adds the provenance mark `adopted` to a `material_zoning` table that lacks
+/// it. Existing rows count as not adopted (0): a library from before the mark loads, and none of
+/// its materials is ever taken for one that Use Color made.
+const MATERIAL_ADOPTED_COLUMN_SQL: &str =
+    "ALTER TABLE material_zoning ADD COLUMN adopted INTEGER NOT NULL DEFAULT 0";
+
 /// The most bytes of one JSON text (`zoned_json`, `fit_json`) a rough color row may hold: the
 /// limit the reader of those texts applies (16 MiB).
 const MAX_ROUGH_COLOUR_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -120,38 +135,13 @@ const MAX_ROUGH_COLOUR_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// The most bytes one cached working-resolution photo may hold (64 MiB).
 const MAX_ROUGH_COLOUR_PHOTO_BYTES: usize = 64 * 1024 * 1024;
 
-/// Collects the rows of a listing, leaving out (and logging) a row whose number is out of range
-/// and failing on any other error.
-///
-/// One row with an impossible `version`, `view`, `width` or `pose` is a damaged file, not a
-/// reason to lose the whole listing; the search of the tilt curves treats a damaged row the same
-/// way.
-fn collect_skipping_damaged<T>(
-    rows: impl Iterator<Item = rusqlite::Result<T>>,
-    what: &str,
-) -> rusqlite::Result<Vec<T>> {
-    let mut kept = Vec::new();
-    for row in rows {
-        match row {
-            Ok(row) => kept.push(row),
-            Err(rusqlite::Error::IntegralValueOutOfRange(column, value)) => {
-                tracing::warn!(
-                    "skipping a row of the {what} whose column {column} holds {value}, which is \
-                     out of range; the library file may be damaged"
-                );
-            }
-            Err(other) => return Err(other),
-        }
-    }
-    Ok(kept)
-}
-
 /// Refuses `text` longer than [`MAX_ROUGH_COLOUR_JSON_BYTES`].
 fn check_json_size(text: &str, what: &str, plan_id: i64) -> Result<()> {
     anyhow::ensure!(
         text.len() <= MAX_ROUGH_COLOUR_JSON_BYTES,
-        "The {what} of plan {plan_id} is {} bytes; at most {MAX_ROUGH_COLOUR_JSON_BYTES} are stored",
-        text.len()
+        "The {what} of plan {plan_id} is {} bytes; at most {} are stored",
+        text.len(),
+        MAX_ROUGH_COLOUR_JSON_BYTES
     );
     Ok(())
 }
@@ -168,82 +158,19 @@ impl Database {
         self.conn
             .execute_batch(ZONING_TABLES_SQL)
             .context("Failed to create the zoning side tables")?;
-        if !Self::column_exists(&self.conn, "render_job_zoning", "version")?
-            && let Err(error) = self.conn.execute(RENDER_JOB_VERSION_COLUMN_SQL, [])
-        {
-            // A second process opening the same old file at the same moment may have added the
-            // column between the check and this statement: that is the state wanted.
-            if !error.to_string().contains("duplicate column name") {
-                return Err(error).context("Failed to add the version column to render_job_zoning");
-            }
+        if !Self::column_exists(&self.conn, "render_job_zoning", "version")? {
+            add_render_job_version_column(&self.conn)?;
+        }
+        if !Self::column_exists(&self.conn, "material_zoning", "adopted")? {
+            add_material_adopted_column(&self.conn)?;
         }
         self.migrate_stone_choice_columns()?;
         Ok(())
     }
 
-    // ---- rough_colour -------------------------------------------------------------------
+    // ---- rough color --------------------------------------------------------------------
 
-    /// Stores (inserts or replaces) the rough colour of plan `row.plan_id`, with no cached
-    /// photos.
-    ///
-    /// The photos of an earlier colour were made for that colour, so they go with it: this is
-    /// [`Self::replace_rough_colour`] with an empty photo list. Pose choices are not touched.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a text of `row` is longer than 16 MiB, or the write fails (a
-    /// read-only database, or no zoning tables), or the caller already holds a transaction on
-    /// this connection.
-    pub fn save_rough_colour(&self, row: &RoughColourRow) -> Result<()> {
-        self.replace_rough_colour(row, &[])
-    }
-
-    /// Replaces the rough colour of plan `row.plan_id` AND its cached photos in one transaction.
-    ///
-    /// The colour row is upserted, every photo row the plan had is deleted, and `photos` are
-    /// inserted. Either all of it happens or none of it: a failure midway (a damaged blob, a full
-    /// disk) leaves the previous colour with its previous photos, never a new colour with a mix
-    /// of old and new views. Views the plan had before and `photos` omits are gone afterwards.
-    /// Pose choices are not touched.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a photo belongs to another plan than `row`, if a JSON text of `row`
-    /// is longer than 16 MiB or a photo longer than 64 MiB, if the caller already holds a
-    /// transaction on this connection, or if any statement fails (the transaction is then
-    /// rolled back).
-    pub fn replace_rough_colour(
-        &self,
-        row: &RoughColourRow,
-        photos: &[RoughColourPhotoRow],
-    ) -> Result<()> {
-        if let Some(stray) = photos.iter().find(|photo| photo.plan_id != row.plan_id) {
-            anyhow::bail!(
-                "A photo of plan {} cannot be stored with the color of plan {}",
-                stray.plan_id,
-                row.plan_id
-            );
-        }
-        let transaction = self
-            .conn
-            .unchecked_transaction()
-            .context("Failed to start the rough color replacement")?;
-        upsert_rough_colour(&transaction, row)?;
-        transaction
-            .execute(
-                "DELETE FROM rough_colour_photo WHERE plan_id = ?1",
-                params![row.plan_id],
-            )
-            .with_context(|| format!("Failed to clear the old images of plan {}", row.plan_id))?;
-        for photo in photos {
-            upsert_photo(&transaction, photo)?;
-        }
-        transaction
-            .commit()
-            .context("Failed to commit the rough color replacement")
-    }
-
-    /// The rough colour of plan `plan_id`, or `None` when it has none (or the tables do not
+    /// The rough color of plan `plan_id`, or `None` when it has none (or the tables do not
     /// exist).
     ///
     /// # Errors
@@ -272,7 +199,7 @@ impl Database {
         .with_context(|| format!("Failed to read the rough color of plan {plan_id}"))
     }
 
-    /// The rough colour of plan `plan_id` without its fit report (`fit_json` is empty), for a
+    /// The rough color of plan `plan_id` without its fit report (`fit_json` is empty), for a
     /// caller that needs the zones only: the fit report is large and is not read.
     ///
     /// # Errors
@@ -298,53 +225,6 @@ impl Database {
             None,
         )
         .with_context(|| format!("Failed to read the rough color zones of plan {plan_id}"))
-    }
-
-    /// The ids of every plan that has a rough colour, ascending.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the query fails.
-    pub fn rough_colour_plan_ids(&self) -> Result<BTreeSet<i64>> {
-        tolerate_missing_table(
-            self.conn
-                .prepare_cached("SELECT plan_id FROM rough_colour ORDER BY plan_id")
-                .and_then(|mut stmt| {
-                    stmt.query_map([], |row| row.get::<_, i64>(0))?
-                        .collect::<rusqlite::Result<BTreeSet<i64>>>()
-                }),
-            BTreeSet::new(),
-        )
-        .context("Failed to read the rough color listing")
-    }
-
-    /// Removes everything stored for plan `plan_id`.
-    ///
-    /// That is its colour, its photos and its pose choices, in one transaction. Removing a plan
-    /// that has none is a no-op that succeeds.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a `DELETE` fails or the caller already holds a transaction on this
-    /// connection.
-    pub fn delete_rough_colour(&self, plan_id: i64) -> Result<()> {
-        let transaction = self
-            .conn
-            .unchecked_transaction()
-            .context("Failed to start the rough color delete")?;
-        for table in ["rough_colour", "rough_colour_photo", "stone_pose_choice"] {
-            tolerate_missing_table(
-                transaction.execute(
-                    &format!("DELETE FROM {table} WHERE plan_id = ?1"),
-                    params![plan_id],
-                ),
-                0,
-            )
-            .with_context(|| format!("Failed to delete plan {plan_id} from {table}"))?;
-        }
-        transaction
-            .commit()
-            .context("Failed to commit the rough color delete")
     }
 
     // The photos of a plan (`rough_colour_photo`) and its stone pose choices
@@ -374,90 +254,38 @@ impl Database {
                 ],
             )
             .with_context(|| format!("Failed to store the zones of '{}'", row.material_name))?;
+        self.bump_materials_revision();
         Ok(())
     }
 
-    /// Stores custom material `material` and its zones `zoning` in ONE transaction: either both
-    /// rows are written (replacing existing ones) or neither is, so a failing zoning write never
-    /// leaves a plain material row behind.
-    ///
-    /// `zoning.material_name` must equal `material.name`.
+    /// Whether the zones of `material_name` were written by Use Color (the provenance mark). A
+    /// material without zones, and any row of a file from before the mark, is not adopted.
     ///
     /// # Errors
     ///
-    /// Returns an error if the names differ, or if either write or the commit fails, or the
-    /// caller already holds a transaction on this connection; the transaction is then rolled
-    /// back and the vault is unchanged.
-    pub fn save_custom_material_with_zoning(
-        &self,
-        material: &super::CustomMaterialParams<'_>,
-        zoning: &MaterialZoningRow,
-    ) -> Result<()> {
-        if material.name != zoning.material_name {
-            anyhow::bail!(
-                "The zones of '{}' cannot be stored with the material '{}'",
-                zoning.material_name,
-                material.name
-            );
-        }
-        let transaction = self
+    /// Returns an error if the query fails.
+    pub fn material_zoning_adopted(&self, material_name: &str) -> Result<bool> {
+        let marked = self
             .conn
-            .unchecked_transaction()
-            .context("Failed to start the material and zones write")?;
-        self.save_custom_material(material)?;
-        self.save_material_zoning(zoning)?;
-        transaction
-            .commit()
-            .context("Failed to commit the material and zones write")
-    }
-
-    /// Stores custom material `material` as a plain, unzoned material in ONE transaction: any
-    /// zones a material of that name (in any letter case) left behind are removed with it, so a
-    /// new plain material never renders with the zones of an earlier one.
-    ///
-    /// The mirror image of [`Self::save_custom_material_with_zoning`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if either write or the commit fails, or the caller already holds a
-    /// transaction on this connection; the transaction is then rolled back and the vault is
-    /// unchanged.
-    pub fn save_custom_material_without_zoning(
-        &self,
-        material: &super::CustomMaterialParams<'_>,
-    ) -> Result<()> {
-        let transaction = self
-            .conn
-            .unchecked_transaction()
-            .context("Failed to start the material write")?;
-        self.save_custom_material(material)?;
-        self.delete_material_zoning(material.name)?;
-        transaction
-            .commit()
-            .context("Failed to commit the material write")
-    }
-
-    /// Removes custom material `name` (ASCII case-insensitive) AND its zones in ONE
-    /// transaction, so the zones are not left for a later material of the same name. Returns how
-    /// many material rows were removed (`0` for a name that does not exist, which is not an
-    /// error).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if either delete or the commit fails, or the caller already holds a
-    /// transaction on this connection; the transaction is then rolled back and the vault is
-    /// unchanged.
-    pub fn delete_custom_material_with_zoning(&self, name: &str) -> Result<usize> {
-        let transaction = self
-            .conn
-            .unchecked_transaction()
-            .context("Failed to start the material delete")?;
-        let removed = self.delete_custom_material(name)?;
-        self.delete_material_zoning(name)?;
-        transaction
-            .commit()
-            .context("Failed to commit the material delete")?;
-        Ok(removed)
+            .query_row(
+                "SELECT adopted FROM material_zoning WHERE material_name = ?1 COLLATE NOCASE",
+                params![material_name],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional();
+        let marked = match marked {
+            // A read-only file an older build wrote has no such column yet: nothing is adopted.
+            // SQLite knows the offset of a missing column in the statement, so
+            // rusqlite reports it as an input error with that message, not a plain failure.
+            Err(
+                rusqlite::Error::SqliteFailure(_, Some(message))
+                | rusqlite::Error::SqlInputError { msg: message, .. },
+            ) if message.starts_with("no such column: adopted") => Ok(None),
+            other => tolerate_missing_table(other, None),
+        };
+        Ok(marked
+            .with_context(|| format!("Failed to read the provenance of '{material_name}'"))?
+            .is_some_and(|value| value != 0))
     }
 
     /// The zones of custom material `material_name` (compared ASCII case-insensitively, like
@@ -511,14 +339,18 @@ impl Database {
     ///
     /// Returns an error if the `DELETE` fails.
     pub fn delete_material_zoning(&self, material_name: &str) -> Result<usize> {
-        tolerate_missing_table(
+        let removed = tolerate_missing_table(
             self.conn.execute(
                 "DELETE FROM material_zoning WHERE material_name = ?1 COLLATE NOCASE",
                 params![material_name],
             ),
             0,
         )
-        .with_context(|| format!("Failed to delete the zones of '{material_name}'"))
+        .with_context(|| format!("Failed to delete the zones of '{material_name}'"))?;
+        if removed > 0 {
+            self.bump_materials_revision();
+        }
+        Ok(removed)
     }
 
     // ---- render_job_zoning --------------------------------------------------------------
@@ -526,9 +358,13 @@ impl Database {
     /// Stores (inserts or replaces) the zones of queued render job `job_id`, tagged with the
     /// zoning format `version` they were written in.
     ///
+    /// A test fixture: it creates the rows an older build wrote, which the job queue still
+    /// reads. No application build has it, because a job file now carries its own zones.
+    ///
     /// # Errors
     ///
     /// Returns an error if the upsert fails.
+    #[cfg(any(test, feature = "test-legacy-rows"))]
     pub fn save_render_job_zoning(
         &self,
         job_id: i64,
@@ -562,18 +398,30 @@ impl Database {
                 })
                 .optional()
         };
-        // The query runs directly, with no look at the table's columns first: a table without
-        // `version` fails to prepare, and the second form reads its rows as version 1. A table
-        // that does not exist fails with "no such table", which reads as nothing stored.
+        // The query runs directly, with no look at the table's columns first. Only when it
+        // fails is the table's layout asked (a schema read, never the wording of the
+        // error): a table without `version` is read in the second form, which reads its rows as
+        // version 1, and any other failure stays what it is. A table that does not exist fails
+        // with "no such table", which reads as nothing stored.
         let found =
             match read("SELECT version, zoned_json FROM render_job_zoning WHERE job_id = ?1") {
-                Err(error) if error.to_string().contains("no such column") => {
+                Err(_) if self.render_job_zoning_lacks_version() => {
                     read("SELECT 1, zoned_json FROM render_job_zoning WHERE job_id = ?1")
                 }
                 other => other,
             };
         tolerate_missing_table(found, None)
             .with_context(|| format!("Failed to read the zones of render job {job_id}"))
+    }
+
+    /// Whether `render_job_zoning` exists with its job and zones columns but without `version`:
+    /// the layout an older build wrote. Read from the schema; a table that does not exist, or a
+    /// schema that cannot be read, is not that layout.
+    fn render_job_zoning_lacks_version(&self) -> bool {
+        Self::column_names(&self.conn, "render_job_zoning").is_ok_and(|columns| {
+            let has = |name: &str| columns.iter().any(|column| column == name);
+            has("job_id") && has("zoned_json") && !has("version")
+        })
     }
 
     /// Removes the zones of render job `job_id`.
@@ -596,15 +444,15 @@ impl Database {
 
     /// Removes the rows whose owner no longer exists.
     ///
-    /// That is the colour, photos and pose choices of a deleted saved plan, the zones of a
-    /// deleted custom material, and the zones of a deleted render job. Returns how many rows
-    /// were removed.
+    /// That is the color, photos, pose choices and stone orientation of a deleted saved plan,
+    /// the zones of a deleted custom material, and the zones of a deleted render job. Returns
+    /// how many rows were removed.
     ///
     /// Needed because these tables carry no foreign keys (see the module doc).
     ///
     /// # Errors
     ///
-    /// Returns an error if a `DELETE` fails (nothing is then removed: the five deletes run in
+    /// Returns an error if a `DELETE` fails (nothing is then removed: the six deletes run in
     /// one transaction). A table that does not exist (a file this build has not opened) is
     /// skipped.
     pub fn prune_zoning_orphans(&self) -> Result<usize> {
@@ -625,9 +473,9 @@ impl Database {
                  WHERE plan_id NOT IN (SELECT plan_id FROM saved_rough_plans)",
             ),
             (
-                "material_zoning",
-                "DELETE FROM material_zoning
-                 WHERE material_name NOT IN (SELECT name FROM custom_gem_materials)",
+                "best_color_plan",
+                "DELETE FROM best_color_plan
+                 WHERE plan_id NOT IN (SELECT plan_id FROM saved_rough_plans)",
             ),
             (
                 "render_job_zoning",
@@ -644,7 +492,7 @@ impl Database {
             removed += tolerate_missing_table(transaction.execute(statement, []), 0)
                 .with_context(|| format!("Failed to prune {table}"))?;
         }
-        removed += Self::prune_pattern_orphans(&transaction)?;
+        removed += Self::prune_material_orphans(&transaction)?;
         transaction
             .commit()
             .context("Failed to commit the zoning prune")?;
@@ -652,7 +500,35 @@ impl Database {
     }
 }
 
-/// The upsert behind [`Database::save_rough_colour`] and [`Database::replace_rough_colour`].
+/// Adds the `version` column to `render_job_zoning`, reading "duplicate column name" as done.
+///
+/// A second process opening the same old file at the same moment may have added the column
+/// between the caller's check and this statement: that is the state wanted, not a failure.
+pub(in crate::db::sqlite) fn add_render_job_version_column(
+    conn: &rusqlite::Connection,
+) -> Result<()> {
+    if let Err(error) = conn.execute(RENDER_JOB_VERSION_COLUMN_SQL, [])
+        && !error.to_string().contains("duplicate column name")
+    {
+        return Err(error).context("Failed to add the version column to render_job_zoning");
+    }
+    Ok(())
+}
+
+/// Adds the `adopted` column to `material_zoning`, reading "duplicate column name" as done (a
+/// second process may have added it between the caller's check and this statement).
+pub(in crate::db::sqlite) fn add_material_adopted_column(
+    conn: &rusqlite::Connection,
+) -> Result<()> {
+    if let Err(error) = conn.execute(MATERIAL_ADOPTED_COLUMN_SQL, [])
+        && !error.to_string().contains("duplicate column name")
+    {
+        return Err(error).context("Failed to add the adopted column to material_zoning");
+    }
+    Ok(())
+}
+
+/// The upsert behind [`Database::replace_rough_colour_if_unchanged`].
 fn upsert_rough_colour(conn: &rusqlite::Connection, row: &RoughColourRow) -> Result<()> {
     check_json_size(&row.zoned_json, "zones", row.plan_id)?;
     check_json_size(&row.fit_json, "fit report", row.plan_id)?;
@@ -676,16 +552,16 @@ fn upsert_rough_colour(conn: &rusqlite::Connection, row: &RoughColourRow) -> Res
     Ok(())
 }
 
-/// The upsert behind [`Database::replace_rough_colour`] and the single-photo writer of the tests.
+/// The photo upsert behind [`Database::replace_rough_colour_if_unchanged`].
 fn upsert_photo(conn: &rusqlite::Connection, row: &RoughColourPhotoRow) -> Result<()> {
     anyhow::ensure!(
         row.data.len() <= MAX_ROUGH_COLOUR_PHOTO_BYTES,
-        "The {} image of view {} of plan {} is {} bytes; at most {MAX_ROUGH_COLOUR_PHOTO_BYTES} \
-         are stored",
+        "The {} image of view {} of plan {} is {} bytes; at most {} are stored",
         row.kind,
         row.view,
         row.plan_id,
-        row.data.len()
+        row.data.len(),
+        MAX_ROUGH_COLOUR_PHOTO_BYTES
     );
     conn.execute(
         "INSERT INTO rough_colour_photo

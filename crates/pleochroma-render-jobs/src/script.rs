@@ -67,15 +67,15 @@ pub struct ScriptJob {
     pub label: String,
 }
 
-/// The remote worker a script renders with.
+/// The coordinator a script renders with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteArgs {
-    /// The worker address, `host:port`.
+    /// The coordinator's address, `host:port`.
     pub address: String,
     /// The folder with the certificates.
     pub cert_dir: String,
-    /// Render on the worker only (`--compute remote`); otherwise on this computer and the
-    /// worker together (`--compute both`).
+    /// Render on the coordinator only (`--compute remote`); otherwise on this computer and the
+    /// coordinator together (`--compute both`).
     pub remote_only: bool,
 }
 
@@ -84,7 +84,8 @@ pub struct RemoteArgs {
 pub struct ScriptSettings {
     /// The engines of the rendering computer.
     pub engines: LocalEngines,
-    /// The remote worker, or `None` to render on this computer only.
+    /// The coordinator, or `None`: every job renders on the computer that runs the script,
+    /// whatever it chose.
     pub remote: Option<RemoteArgs>,
     /// A header line, such as the export time and the app version.
     pub header_note: String,
@@ -239,20 +240,20 @@ fn sh_text(jobs: &[ScriptJob], settings: &ScriptSettings) -> Result<String, Scri
         settings,
         "# Run it with:  sh run-render-jobs.sh",
     ));
-    lines.push(r#"cd "$(dirname "$0")" || exit 1"#.to_string());
+    lines.push(r#"CDPATH= cd -- "$(dirname -- "$0")" || exit 1"#.to_string());
     lines.push(r#"CLI="${PLEOCHROMA_CLI:-pleochroma-cli}""#.to_string());
     lines.push(String::new());
     lines.push("# Which engines of this computer render: cpu, gpu or cpu+gpu.".to_string());
     lines.push(format!("ENGINES={}", values.engines));
     lines.push(
-        "# A remote worker (host:port) and its certificate folder. Leave REMOTE empty to render"
+        "# A coordinator (host:port) and its certificate folder. Leave REMOTE empty to render"
             .to_string(),
     );
-    lines.push("# on this computer only.".to_string());
+    lines.push("# on this computer only, whatever the jobs chose.".to_string());
     lines.push(format!("REMOTE={}", values.remote));
     lines.push(format!("CERT_DIR={}", values.cert_dir));
     lines.push(
-        "# With a remote worker: both (this computer and the worker) or remote (the worker only)."
+        "# With a coordinator: both (this computer and the coordinator) or remote (the coordinator only)."
             .to_string(),
     );
     lines.push(format!("COMPUTE={}", values.compute));
@@ -264,7 +265,7 @@ fn sh_text(jobs: &[ScriptJob], settings: &ScriptSettings) -> Result<String, Scri
             r#"    if [ -n "$REMOTE" ]; then"#,
             r#"        "$CLI" "$@" --local "$ENGINES" --remote "$REMOTE" --cert-dir "$CERT_DIR" --compute "$COMPUTE""#,
             "    else",
-            r#"        "$CLI" "$@" --local "$ENGINES""#,
+            r#"        "$CLI" "$@" --local "$ENGINES" --compute local"#,
             "    fi || failed=$((failed + 1))",
             "}",
             "",
@@ -310,14 +311,14 @@ fn ps_text(jobs: &[ScriptJob], settings: &ScriptSettings) -> Result<String, Scri
     lines.push("# Which engines of this computer render: cpu, gpu or cpu+gpu.".to_string());
     lines.push(format!("$Engines = {}", values.engines));
     lines.push(
-        "# A remote worker (host:port) and its certificate folder. Leave $Remote empty to render"
+        "# A coordinator (host:port) and its certificate folder. Leave $Remote empty to render"
             .to_string(),
     );
-    lines.push("# on this computer only.".to_string());
+    lines.push("# on this computer only, whatever the jobs chose.".to_string());
     lines.push(format!("$Remote = {}", values.remote));
     lines.push(format!("$CertDir = {}", values.cert_dir));
     lines.push(
-        "# With a remote worker: both (this computer and the worker) or remote (the worker only)."
+        "# With a coordinator: both (this computer and the coordinator) or remote (the coordinator only)."
             .to_string(),
     );
     lines.push(format!("$Compute = {}", values.compute));
@@ -327,9 +328,10 @@ fn ps_text(jobs: &[ScriptJob], settings: &ScriptSettings) -> Result<String, Scri
             "$Failed = 0",
             "function Invoke-RenderJob([string[]] $JobArgs) {",
             "    $Extra = @('--local', $Engines)",
-            "    if ($Remote -ne '') { $Extra += @('--remote', $Remote, '--cert-dir', $CertDir, '--compute', $Compute) }",
+            "    if ($Remote -ne '') { $Extra += @('--remote', $Remote, '--cert-dir', $CertDir, '--compute', $Compute) } else { $Extra += @('--compute', 'local') }",
+            "    $global:LASTEXITCODE = $null",
             "    & $Cli @JobArgs @Extra",
-            "    if ($LASTEXITCODE -ne 0) { $script:Failed++ }",
+            "    if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) { $script:Failed++ }",
             "}",
             "",
         ]
@@ -346,7 +348,7 @@ fn ps_text(jobs: &[ScriptJob], settings: &ScriptSettings) -> Result<String, Scri
     lines.push(String::new());
     lines.push("if ($Failed -gt 0) {".to_string());
     lines.push(format!(
-        r#"    Write-Host "$Failed of {} failed.""#,
+        r#"    [Console]::Error.WriteLine("$Failed of {} failed.")"#,
         render_jobs_phrase(jobs.len())
     ));
     lines.push("    exit 1".to_string());
@@ -440,6 +442,45 @@ mod tests {
     }
 
     #[test]
+    fn without_a_coordinator_every_job_renders_on_this_computer() {
+        let mut without = settings("c");
+        without.remote = None;
+        let mut coordinator_only = settings("c");
+        if let Some(remote) = coordinator_only.remote.as_mut() {
+            remote.remote_only = true;
+        }
+        let cases = [
+            (without, "REMOTE=''", "$Remote = ''", None),
+            (
+                settings("c"),
+                "REMOTE='render-box.local:7878'",
+                "$Remote = 'render-box.local:7878'",
+                Some("both"),
+            ),
+            (
+                coordinator_only,
+                "REMOTE='render-box.local:7878'",
+                "$Remote = 'render-box.local:7878'",
+                Some("remote"),
+            ),
+        ];
+        for (settings, sh_remote, ps_remote, compute) in cases {
+            let sh = script_text(ScriptFlavor::Sh, &jobs(), &settings).unwrap();
+            assert!(sh.contains("\"$CLI\" \"$@\" --local \"$ENGINES\" --compute local\n"), "{sh}");
+            assert!(sh.contains("--compute \"$COMPUTE\""), "{sh}");
+            assert!(sh.contains(sh_remote), "{sh}");
+            let ps = script_text(ScriptFlavor::PowerShell, &jobs(), &settings).unwrap();
+            assert!(ps.contains("else { $Extra += @('--compute', 'local') }"), "{ps}");
+            assert!(ps.contains("'--compute', $Compute"), "{ps}");
+            assert!(ps.contains(ps_remote), "{ps}");
+            if let Some(word) = compute {
+                assert!(sh.contains(&format!("\nCOMPUTE='{word}'\n")), "{sh}");
+                assert!(ps.contains(&format!("\n$Compute = '{word}'\n")), "{ps}");
+            }
+        }
+    }
+
+    #[test]
     fn sh_quoting_is_exact() {
         let cases = [
             ("plain", "'plain'"),
@@ -523,16 +564,16 @@ mod tests {
 # Each job runs with pleochroma-cli. Set PLEOCHROMA_CLI to its full path if it is not
 # on your PATH. A tilt video that stopped part way continues where it stopped.
 
-cd "$(dirname "$0")" || exit 1
+CDPATH= cd -- "$(dirname -- "$0")" || exit 1
 CLI="${PLEOCHROMA_CLI:-pleochroma-cli}"
 
 # Which engines of this computer render: cpu, gpu or cpu+gpu.
 ENGINES='cpu+gpu'
-# A remote worker (host:port) and its certificate folder. Leave REMOTE empty to render
-# on this computer only.
+# A coordinator (host:port) and its certificate folder. Leave REMOTE empty to render
+# on this computer only, whatever the jobs chose.
 REMOTE='render-box.local:7878'
 CERT_DIR='/home/me/pleochroma certs'
-# With a remote worker: both (this computer and the worker) or remote (the worker only).
+# With a coordinator: both (this computer and the coordinator) or remote (the coordinator only).
 COMPUTE='both'
 
 failed=0
@@ -540,7 +581,7 @@ run_job() {
     if [ -n "$REMOTE" ]; then
         "$CLI" "$@" --local "$ENGINES" --remote "$REMOTE" --cert-dir "$CERT_DIR" --compute "$COMPUTE"
     else
-        "$CLI" "$@" --local "$ENGINES"
+        "$CLI" "$@" --local "$ENGINES" --compute local
     fi || failed=$((failed + 1))
 }
 
@@ -567,19 +608,20 @@ $Cli = if ($env:PLEOCHROMA_CLI) { $env:PLEOCHROMA_CLI } else { 'pleochroma-cli' 
 
 # Which engines of this computer render: cpu, gpu or cpu+gpu.
 $Engines = 'cpu+gpu'
-# A remote worker (host:port) and its certificate folder. Leave $Remote empty to render
-# on this computer only.
+# A coordinator (host:port) and its certificate folder. Leave $Remote empty to render
+# on this computer only, whatever the jobs chose.
 $Remote = 'render-box.local:7878'
 $CertDir = 'C:\Users\me\pleochroma certs'
-# With a remote worker: both (this computer and the worker) or remote (the worker only).
+# With a coordinator: both (this computer and the coordinator) or remote (the coordinator only).
 $Compute = 'both'
 
 $Failed = 0
 function Invoke-RenderJob([string[]] $JobArgs) {
     $Extra = @('--local', $Engines)
-    if ($Remote -ne '') { $Extra += @('--remote', $Remote, '--cert-dir', $CertDir, '--compute', $Compute) }
+    if ($Remote -ne '') { $Extra += @('--remote', $Remote, '--cert-dir', $CertDir, '--compute', $Compute) } else { $Extra += @('--compute', 'local') }
+    $global:LASTEXITCODE = $null
     & $Cli @JobArgs @Extra
-    if ($LASTEXITCODE -ne 0) { $script:Failed++ }
+    if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) { $script:Failed++ }
 }
 
 # 1. Barion Oval · Current view · 1920×1080
@@ -588,7 +630,7 @@ Invoke-RenderJob @('render', 'jobs/01-barion-oval-current-view-1920x1080.job.jso
 Invoke-RenderJob @('tilt-video', 'jobs/02-barion-oval-tilt-video-axis-45.job.json')
 
 if ($Failed -gt 0) {
-    Write-Host "$Failed of 2 render jobs failed."
+    [Console]::Error.WriteLine("$Failed of 2 render jobs failed.")
     exit 1
 }
 Write-Host 'All 2 render jobs finished.'
@@ -619,6 +661,46 @@ Write-Host 'All 2 render jobs finished.'
         .unwrap();
         assert_eq!(text, PS_EXPECTED);
         assert!(!text.contains("$Local"));
+    }
+
+    /// a program that cannot be started leaves `$LASTEXITCODE` as the last program set
+    /// it, so the call clears it first and the verdict counts a missing code as a failure. The
+    /// verdict does not read `$?`: Windows PowerShell 5.1 sets it false after a program that
+    /// wrote to the error stream while that stream is redirected (`2>&1`, `*>`), although its
+    /// exit code is 0, and the command-line renderer logs there.
+    #[test]
+    fn the_powershell_call_cannot_inherit_an_old_exit_code() {
+        let text = script_text(ScriptFlavor::PowerShell, &jobs(), &settings("c")).unwrap();
+        let clear = text
+            .find("    $global:LASTEXITCODE = $null\n")
+            .expect("cleared");
+        let call = text.find("    & $Cli @JobArgs @Extra\n").expect("the call");
+        let verdict = text
+            .find("    if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) { $script:Failed++ }\n")
+            .expect("the verdict reads the code and its absence");
+        assert!(clear < call && call < verdict);
+        assert!(
+            !text.contains("$?"),
+            "a successful job must not count as failed because of `$?`"
+        );
+    }
+
+    /// `cd` with `--` (a folder named like an option) and without `CDPATH` (which would
+    /// make it print and change to another folder).
+    #[test]
+    fn the_shell_script_changes_folder_safely() {
+        let text = script_text(ScriptFlavor::Sh, &jobs(), &settings("c")).unwrap();
+        assert!(text.contains("\nCDPATH= cd -- \"$(dirname -- \"$0\")\" || exit 1\n"));
+    }
+
+    /// both scripts write the failure summary to the error stream.
+    #[test]
+    fn both_scripts_write_the_failure_summary_to_the_error_stream() {
+        let sh = script_text(ScriptFlavor::Sh, &jobs(), &settings("c")).unwrap();
+        assert!(sh.contains("echo \"$failed of 2 render jobs failed.\" >&2\n"));
+        let ps = script_text(ScriptFlavor::PowerShell, &jobs(), &settings("c")).unwrap();
+        assert!(ps.contains("[Console]::Error.WriteLine(\"$Failed of 2 render jobs failed.\")\n"));
+        assert!(!ps.contains("Write-Host \"$Failed"));
     }
 
     #[test]

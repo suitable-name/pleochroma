@@ -5,10 +5,13 @@
 //! ([`pleochroma_worker::render_core::trace_samples_with_gpu`], GPU when built with
 //! `--features gpu` and an adapter is present, the CPU tracer otherwise) and writes the
 //! exact bytes the emitter would put on the wire (`pleochroma_net::radiance::as_bytes`,
-//! the same call `stream_emit::emitter::emit` makes). Nothing here touches the protocol.
+//! the call the emitter makes in `src/stream_emit/emitter/accum.rs`). Nothing here touches the
+//! protocol.
 //!
-//! The delta is traced in sub-batches of at most [`SUBBATCH`] samples and summed with
-//! `+=`, the way the emitter's pending delta folds the tracer's sub-batches.
+//! The delta is traced in sub-batches sized by the emitter's own ramp
+//! ([`pleochroma_worker::BatchRamp`], aiming at [`pleochroma_worker::TARGET_SUBBATCH`] per
+//! sub-batch, at most 2048 samples) and summed with `+=`, the way the emitter's pending delta
+//! folds the tracer's sub-batches.
 //!
 //! Cases: scenes studio (`RingLights`) and light tent; materials
 //! diamond and sapphire; 1080p and 4K; 8, 64 and 512 samples per delta. A case whose
@@ -26,7 +29,7 @@
 use std::{
     error::Error,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use glam::Vec3;
@@ -39,10 +42,7 @@ use pleochroma::{
     renderer::gpu_backend::GpuBackend,
 };
 use pleochroma_net::{SceneState, radiance};
-use pleochroma_worker::render_core::trace_samples_with_gpu;
-
-/// Largest sub-batch traced in one call before folding into the delta.
-const SUBBATCH: u32 = 64;
+use pleochroma_worker::{BatchRamp, TARGET_SUBBATCH, render_core::trace_samples_with_gpu};
 
 /// Default cap on a capture's projected trace time, in seconds: longer captures are
 /// skipped. The optional second argument overrides it.
@@ -90,19 +90,36 @@ fn scene(preset: LightingPreset, material: &GemMaterial, width: u32, height: u32
     }
 }
 
-/// Traces one delta of `samples` samples starting at `first_sample`, folding
-/// sub-batches of at most [`SUBBATCH`] into one summed buffer.
-fn trace_delta(gpu: &GpuBackend, scene: &SceneState, first_sample: u32, samples: u32) -> Vec<Vec3> {
-    let mut delta = vec![Vec3::ZERO; scene.width as usize * scene.height as usize];
+/// Cuts `samples` into sub-batches with the emitter's ramp: each size comes from
+/// [`BatchRamp::next`], and `trace(first, n)` (which returns how long `n` samples starting at
+/// `first` took) feeds the next one through [`BatchRamp::record`]. Returns the sizes in order.
+fn run_subbatches(samples: u32, mut trace: impl FnMut(u32, u32) -> Duration) -> Vec<u32> {
+    let mut ramp = BatchRamp::seeded(1, TARGET_SUBBATCH);
+    let mut sizes = Vec::new();
     let mut done = 0;
     while done < samples {
-        let n = SUBBATCH.min(samples - done);
+        let n = ramp.next(samples - done);
+        let elapsed = trace(done, n);
+        ramp.record(n, elapsed);
+        sizes.push(n);
+        done += n;
+    }
+    sizes
+}
+
+/// Traces one delta of `samples` samples starting at `first_sample`, folding the ramp's
+/// sub-batches into one summed buffer.
+fn trace_delta(gpu: &GpuBackend, scene: &SceneState, first_sample: u32, samples: u32) -> Vec<Vec3> {
+    let mut delta = vec![Vec3::ZERO; scene.width as usize * scene.height as usize];
+    run_subbatches(samples, |done, n| {
+        let start = Instant::now();
         let sub = trace_samples_with_gpu(gpu, scene, first_sample + done, n, 0);
+        let elapsed = start.elapsed();
         for (acc, s) in delta.iter_mut().zip(&sub) {
             *acc += *s;
         }
-        done += n;
-    }
+        elapsed
+    });
     delta
 }
 
@@ -197,4 +214,61 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sub-batches are the emitter's: a cold ramp starts with one sample, grows at
+    /// most four-fold a step toward the 100 ms target (here 1 ms a sample, so toward 100
+    /// samples, past the old fixed step of 64), and always covers the delta exactly.
+    #[test]
+    fn the_capture_sizes_its_sub_batches_with_the_emitters_ramp() {
+        let mut first_samples = Vec::new();
+        let sizes = run_subbatches(512, |first, n| {
+            first_samples.push((first, n));
+            Duration::from_millis(u64::from(n))
+        });
+        assert_eq!(sizes.iter().sum::<u32>(), 512);
+        assert_eq!(sizes[0], 1, "a cold ramp starts at one sample");
+        assert!(
+            sizes.windows(2).all(|w| w[1] <= w[0] * 4),
+            "growth is at most 4x a step: {sizes:?}"
+        );
+        assert!(sizes.iter().any(|&n| n > 64), "{sizes:?}");
+        let mut next = 0;
+        for (first, n) in first_samples {
+            assert_eq!(first, next, "each sub-batch starts where the last ended");
+            next += n;
+        }
+    }
+
+    /// No sub-batch is larger than the emitter's ceiling of 2048 samples, however
+    /// fast the tracer is.
+    #[test]
+    fn a_sub_batch_is_never_larger_than_the_emitters_ceiling() {
+        let sizes = run_subbatches(10_000, |_, _| Duration::ZERO);
+        assert_eq!(sizes.iter().sum::<u32>(), 10_000);
+        assert_eq!(sizes.iter().copied().max(), Some(2048), "{sizes:?}");
+    }
+
+    /// The doc comment names the file where the emitter makes the `as_bytes` call
+    /// and the sizing constants it quotes; both facts are read from the code here.
+    #[test]
+    fn the_doc_comments_agree_with_the_emitter() {
+        let accum = include_str!("../src/stream_emit/emitter/accum.rs");
+        assert!(
+            accum.contains("as_bytes"),
+            "the emitter no longer calls as_bytes in accum.rs"
+        );
+        let sizing = include_str!("../src/stream_emit/sizing.rs");
+        assert!(sizing.contains("Duration::from_millis(100)"));
+        assert!(sizing.contains("MAX_SUBBATCH: u32 = 2048"));
+        let source = include_str!("capture_frame_payloads.rs");
+        let docs = source.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(docs.contains("src/stream_emit/emitter/accum.rs"));
+        assert!(docs.contains("at most 2048 samples"));
+        assert!(!docs.contains("emitter::emit"), "the stale pointer is back");
+    }
 }

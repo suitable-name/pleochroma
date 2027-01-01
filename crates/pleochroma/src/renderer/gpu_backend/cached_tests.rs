@@ -1,5 +1,5 @@
 //! GPU backend tests of live passes with a path cache (`gpu` feature). Like the tests next door
-//! they skip with a printed note when no adapter is present (`PLEOCHROMA_REQUIRE_GPU=1` turns the
+//! they skip with a reported skip when no adapter is present (`PLEOCHROMA_REQUIRE_GPU=1` turns the
 //! skip into a failure).
 //!
 //! The contract under test: a cached pass adds the samples `sample_offset..sample_offset + spp`
@@ -18,33 +18,30 @@
 //! Tolerances are estimates. The tests print the worst cases and measured shares so the bounds
 //! can be tightened.
 
-use std::{sync::atomic::AtomicBool, time::Duration};
+use std::sync::atomic::AtomicBool;
 
 use glam::Vec3;
 
 use super::{
-    CacheTier, GpuAccumulate, GpuBackend, GpuPathCache, GpuSceneRef,
-    tests::{acquire_or_skip, bits},
+    CacheTier, GpuAccumulate, GpuBackend, GpuPass, GpuPathCache, GpuSceneRef,
+    tests::acquire_or_skip,
 };
 use crate::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts, tool::StoneGeometry},
     optics::{
-        fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
             Camera, EnvironmentSource, LightingPreset, build_plane_soa, pixel_rotations,
             sample_draws,
             surface::SurfaceScene,
-            transport::{PreparedMaterial, trace_spectral_ray_prepared},
+            transport::{PreparedMaterial, TraceRay, TraceRequest, trace_spectral_ray_prepared},
         },
     },
     renderer::{
         adaptive::LiveTiles,
-        frame_scene::FrameScene,
-        gpu::frame::classify_material,
+        frame_scene::{FrameScene, StoneExtras},
         path_cache::{
-            BuildSettings, CacheOptions, DISPERSION_GATE_BG, PathCacheFrame,
-            build::dispersion_b_minus_g, layout::tile_rect, shade::pick_position,
+            BuildSettings, CacheOptions, PathCacheFrame, layout::tile_rect, shade::pick_position,
         },
     },
     simd::PlanesSoA32,
@@ -135,7 +132,7 @@ impl Fixture {
         let planes = StandardGemCuts::standard_round_brilliant();
         let soa = build_plane_soa(&planes);
         Self {
-            camera: Camera::new(0.35, 0.28, 5.0, 18.0),
+            camera: Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera"),
             planes,
             material,
             soa,
@@ -175,6 +172,7 @@ impl Fixture {
             max_bounces: MAX_BOUNCES,
             environment: self.environment,
             estimator: None,
+            interior_extent: None,
         }
     }
 }
@@ -206,13 +204,8 @@ fn cache_frame_with<'s, 'a>(
     soa: &'s PlanesSoA32,
     options: CacheOptions,
 ) -> PathCacheFrame<'s, 'a> {
-    PathCacheFrame::new(
-        scene,
-        soa,
-        (&[], Fluorescence::none(), SurfaceScene::IDEAL),
-        options,
-    )
-    .expect("the stone may use the cache")
+    PathCacheFrame::new(scene, soa, StoneExtras::plain(), options)
+        .expect("the stone may use the cache")
 }
 
 /// Per frame pixel (row-major): true when the cache has no positions for it, so the live path
@@ -251,11 +244,13 @@ fn cached_pass(
     let mut half_b = vec![fill; frame_len()];
     let never_cancel = AtomicBool::new(false);
     let outcome = backend.try_accumulate_cached_live_cancellable(
-        &fixture.gpu_scene(),
-        &[],
-        &SurfaceScene::IDEAL,
-        sample_offset,
-        spp,
+        GpuPass {
+            scene: &fixture.gpu_scene(),
+            tools: &[],
+            surface: &SurfaceScene::IDEAL,
+            sample_offset,
+            spp,
+        },
         live,
         cache,
         &mut accum,
@@ -276,15 +271,18 @@ fn uncached_pass(
     let mut half_b = vec![Vec3::ZERO; frame_len()];
     let never_cancel = AtomicBool::new(false);
     let outcome = backend.try_accumulate_geom_surface_live_cancellable(
-        &fixture.gpu_scene(),
-        &[],
-        &SurfaceScene::IDEAL,
-        sample_offset,
-        spp,
+        GpuPass {
+            scene: &fixture.gpu_scene(),
+            tools: &[],
+            surface: &SurfaceScene::IDEAL,
+            sample_offset,
+            spp,
+        },
         live,
         &mut accum,
         &mut half_b,
         &never_cancel,
+        &mut crate::optics::raytracer::FrameSolveReport::default(),
     );
     assert_eq!(outcome, GpuAccumulate::Done);
     (accum, half_b)
@@ -309,74 +307,7 @@ fn cached_tile_total(pixels: &[Vec3], live: &LiveTiles, index: u32, rest: &[bool
     total
 }
 
-/// The phase B kernel against `Shader::shade_sample`: with one sample per pass the value a cached
-/// pixel gets IS the sample (plus its residual completion), so every cached pixel of every sample
-/// index can be compared with the CPU twin.
-#[test]
-fn the_phase_b_kernel_matches_the_cpu_shader_sample_for_sample() {
-    let Some(backend) =
-        acquire_or_skip("the_phase_b_kernel_matches_the_cpu_shader_sample_for_sample")
-    else {
-        return;
-    };
-    assert_phase_b_twin(&backend, &Fixture::new());
-}
-
-/// The phase B kernel's absorption (`pcb_principal_alphas`, `pcb_optical_depth`) against the CPU
-/// shader on the colored benchmark sapphire.
-#[test]
-fn the_phase_b_kernel_matches_the_cpu_shader_on_a_colored_sapphire() {
-    let Some(backend) =
-        acquire_or_skip("the_phase_b_kernel_matches_the_cpu_shader_on_a_colored_sapphire")
-    else {
-        return;
-    };
-    assert_phase_b_twin(&backend, &Fixture::colored());
-}
-
-/// The shared body of the phase B twins: eight single-sample passes of `fixture`'s stone against
-/// the CPU shader.
-fn assert_phase_b_twin(backend: &GpuBackend, fixture: &Fixture) {
-    let scene = fixture.scene();
-    let frame = cache_frame(&scene, &fixture.soa);
-    let cache = GpuPathCache::new(&frame, CacheTier::Vram);
-    let live = LiveTiles::all(FRAME.0, FRAME.1, TILE);
-
-    let (mut compared, mut outliers) = (0_usize, 0_usize);
-    let mut worst = 0.0_f32;
-    for sample in 0..8_u32 {
-        let (outcome, accum, _) =
-            cached_pass(backend, fixture, &cache, &live, (sample, 1), Vec3::ZERO);
-        assert_eq!(outcome, GpuAccumulate::Done);
-        for y in 0..FRAME.1 {
-            for x in 0..FRAME.0 {
-                let rot = pixel_rotations(y * FRAME.0 + x);
-                // Pixels the cache has no positions for are the path tracer's: not a twin.
-                let Some(parts) = frame.shade_sample((x, y), sample, &rot) else {
-                    continue;
-                };
-                let cpu = parts.total();
-                let gpu = accum[(y * FRAME.0 + x) as usize];
-                compared += 1;
-                let error = (gpu - cpu).abs();
-                let allowed =
-                    cpu.abs().max(gpu.abs()) * SAMPLE_REL_TOL + Vec3::splat(SAMPLE_ABS_TOL);
-                worst = worst.max((error / allowed).max_element());
-                if error.cmpgt(allowed).any() {
-                    outliers += 1;
-                }
-            }
-        }
-    }
-    println!(
-        "phase B twin: {compared} samples compared, {outliers} outliers, worst error/tolerance {worst:.2}"
-    );
-    assert!(compared > 0, "the stone must cover some pixels");
-    assert!(
-        (outliers as f64) <= SAMPLE_OUTLIER_SHARE * compared as f64,
-        "{outliers} of {compared} samples are outside the twin tolerance"
-    );
-}
+mod twin;
 
 /// The batches of a cached and an uncached run of the cached-mean test.
 struct MeanRun {
@@ -571,16 +502,20 @@ fn position_reference(
                         );
                         let draws = sample_draws(pixel, sample, &rot);
                         let xyz = trace_spectral_ray_prepared(
-                            ray,
-                            geom,
-                            &fixture.soa,
-                            &[],
+                            TraceRequest::new(
+                                TraceRay {
+                                    initial_ray: ray,
+                                    max_bounces: MAX_BOUNCES,
+                                    environment: scene.environment,
+                                    rng_seed: draws.seed,
+                                    hero_rand: draws.hero_rand,
+                                },
+                                geom,
+                                &fixture.soa,
+                                crate::geometry::tool::PreparedTools::none(),
+                                &[],
+                            ),
                             &prepared,
-                            Fluorescence::none(),
-                            MAX_BOUNCES,
-                            scene.environment,
-                            draws.seed,
-                            draws.hero_rand,
                             None,
                             SurfaceScene::IDEAL,
                         );
@@ -760,374 +695,4 @@ fn assert_cached_mean(backend: &GpuBackend, fixture: &Fixture) -> [(f64, f64, f6
         }
         (cached, reference, variance.sqrt())
     })
-}
-
-/// Nothing in a pass may depend on when an upload happens, on the slab size or on the tier: one
-/// run with a slab per tile and an artificial delay in every upload equals a run with one big
-/// resident slab, bit for bit.
-#[test]
-fn the_output_does_not_depend_on_upload_timing_slab_size_or_tier() {
-    let Some(backend) =
-        acquire_or_skip("the_output_does_not_depend_on_upload_timing_slab_size_or_tier")
-    else {
-        return;
-    };
-    let fixture = Fixture::new();
-    let scene = fixture.scene();
-    let frame = cache_frame(&scene, &fixture.soa);
-    let live = LiveTiles::all(FRAME.0, FRAME.1, TILE);
-    let pass = (5, 24);
-
-    let streaming = GpuPathCache::new(&frame, CacheTier::SystemRam)
-        .with_slab_budget_bytes(1)
-        .with_stage_delay(Duration::from_millis(3));
-    let (outcome, slow, slow_half) =
-        cached_pass(&backend, &fixture, &streaming, &live, pass, Vec3::ZERO);
-    assert_eq!(outcome, GpuAccumulate::Done);
-    assert!(streaming.planned_slabs() > 1, "one slab per tile streams");
-    assert_eq!(
-        slabs_on_gpu(&backend),
-        0,
-        "the system-RAM tier drops slabs after use"
-    );
-
-    let resident = GpuPathCache::new(&frame, CacheTier::Vram);
-    let (outcome, fast, fast_half) =
-        cached_pass(&backend, &fixture, &resident, &live, pass, Vec3::ZERO);
-    assert_eq!(outcome, GpuAccumulate::Done);
-    assert_eq!(resident.planned_slabs(), 1);
-    assert!(
-        slabs_on_gpu(&backend) > 0,
-        "the video-memory tier keeps its slab"
-    );
-    assert_eq!(bits(&slow), bits(&fast));
-    assert_eq!(bits(&slow_half), bits(&fast_half));
-
-    // A second pass over the resident slab uploads nothing and gives the same bits again.
-    let (_, again, again_half) =
-        cached_pass(&backend, &fixture, &resident, &live, pass, Vec3::ZERO);
-    assert_eq!(bits(&fast), bits(&again));
-    assert_eq!(bits(&fast_half), bits(&again_half));
-
-    backend.release_path_cache(&resident);
-    assert_eq!(slabs_on_gpu(&backend), 0);
-}
-
-/// Slabs of any cache currently on the GPU.
-fn slabs_on_gpu(backend: &GpuBackend) -> usize {
-    let mutex = backend.renderer.as_ref().expect("a GPU backend");
-    let renderer = mutex.lock().expect("the renderer lock");
-    renderer.cached_slab_count()
-}
-
-/// Whether the GPU completion of material class `class` is available on this device, as the
-/// renderer reports it (`None` when it has no answer for the class).
-fn completes_on_gpu(backend: &GpuBackend, class: u32) -> Option<bool> {
-    let mutex = backend.renderer.as_ref().expect("a GPU backend");
-    let renderer = mutex.lock().expect("the renderer lock");
-    renderer.completes_on_gpu(class)
-}
-
-/// Pixels outside the live tiles are untouched, and the half buffer follows the sample parity.
-#[test]
-fn only_live_tiles_change_and_half_b_follows_the_sample_parity() {
-    let Some(backend) =
-        acquire_or_skip("only_live_tiles_change_and_half_b_follows_the_sample_parity")
-    else {
-        return;
-    };
-    let fixture = Fixture::new();
-    let scene = fixture.scene();
-    let frame = cache_frame(&scene, &fixture.soa);
-    let cache = GpuPathCache::new(&frame, CacheTier::Vram);
-    let live = LiveTiles::from_indices(FRAME.0, FRAME.1, TILE, vec![1, 5, 6]);
-
-    let (outcome, accum, half_b) = cached_pass(&backend, &fixture, &cache, &live, (3, 1), SENTINEL);
-    assert_eq!(outcome, GpuAccumulate::Done);
-    let in_live = |index: usize| {
-        let index = u32::try_from(index).expect("a frame index fits a u32");
-        let (x, y) = (index % FRAME.0, index / FRAME.0);
-        live.indices().contains(&frame.tile_of((x, y)))
-    };
-    for index in 0..frame_len() {
-        if in_live(index) {
-            // One odd sample: the sum IS the odd half, bitwise.
-            assert_eq!(
-                accum[index].to_array().map(f32::to_bits),
-                half_b[index].to_array().map(f32::to_bits)
-            );
-        } else {
-            assert_eq!(
-                accum[index], SENTINEL,
-                "pixel {index} is outside the live tiles"
-            );
-            assert_eq!(half_b[index], SENTINEL);
-        }
-    }
-
-    // One even sample: half-buffer B receives nothing.
-    let (outcome, _, half_b) = cached_pass(&backend, &fixture, &cache, &live, (4, 1), Vec3::ZERO);
-    assert_eq!(outcome, GpuAccumulate::Done);
-    assert!(half_b.iter().all(|p| *p == Vec3::ZERO));
-    backend.release_path_cache(&cache);
-}
-
-/// The declines: another frame size, and a cancelled pass.
-#[test]
-fn a_mismatched_or_cancelled_pass_leaves_the_buffers_untouched() {
-    let Some(backend) =
-        acquire_or_skip("a_mismatched_or_cancelled_pass_leaves_the_buffers_untouched")
-    else {
-        return;
-    };
-    let fixture = Fixture::new();
-    let scene = fixture.scene();
-    let frame = cache_frame(&scene, &fixture.soa);
-    let cache = GpuPathCache::new(&frame, CacheTier::Vram);
-
-    let wrong_size = LiveTiles::all(FRAME.0 + TILE, FRAME.1, TILE);
-    let (outcome, accum, half_b) =
-        cached_pass(&backend, &fixture, &cache, &wrong_size, (0, 2), SENTINEL);
-    assert_eq!(outcome, GpuAccumulate::Declined);
-    assert!(accum.iter().chain(&half_b).all(|p| *p == SENTINEL));
-
-    let wrong_tile = LiveTiles::all(FRAME.0, FRAME.1, TILE * 2);
-    let (outcome, accum, _) =
-        cached_pass(&backend, &fixture, &cache, &wrong_tile, (0, 2), SENTINEL);
-    assert_eq!(outcome, GpuAccumulate::Declined);
-    assert!(accum.iter().all(|p| *p == SENTINEL));
-
-    let live = LiveTiles::all(FRAME.0, FRAME.1, TILE);
-    let mut accum = vec![SENTINEL; frame_len()];
-    let mut half_b = vec![SENTINEL; frame_len()];
-    let cancelled = AtomicBool::new(true);
-    let outcome = backend.try_accumulate_cached_live_cancellable(
-        &fixture.gpu_scene(),
-        &[],
-        &SurfaceScene::IDEAL,
-        0,
-        4,
-        &live,
-        &cache,
-        &mut accum,
-        &mut half_b,
-        &cancelled,
-    );
-    assert_eq!(outcome, GpuAccumulate::Cancelled);
-    assert!(accum.iter().chain(&half_b).all(|p| *p == SENTINEL));
-    backend.release_path_cache(&cache);
-}
-
-/// What a sample-for-sample comparison of a cached pass with its CPU twin found.
-#[derive(Default)]
-struct TwinCounts {
-    compared: usize,
-    fired: usize,
-    fired_outliers: usize,
-    kept_outliers: usize,
-    worst: f32,
-}
-
-/// Runs `samples` single-sample cached passes over every tile and compares each cached pixel with
-/// `PathCacheFrame::shade_sample(...).total()` (the CPU kept part plus the CPU completion), under
-/// the file's per-sample tolerance. Also asserts the half buffer bit for bit against the sample
-/// parity.
-fn compare_with_cpu_twin(
-    backend: &GpuBackend,
-    fixture: &Fixture,
-    frame: &PathCacheFrame<'_, '_>,
-    cache: &GpuPathCache<'_, '_, '_>,
-    samples: u32,
-) -> TwinCounts {
-    let live = LiveTiles::all(FRAME.0, FRAME.1, TILE);
-    let mut counts = TwinCounts::default();
-    for sample in 0..samples {
-        let (outcome, accum, half_b) =
-            cached_pass(backend, fixture, cache, &live, (sample, 1), Vec3::ZERO);
-        assert_eq!(outcome, GpuAccumulate::Done);
-        if sample.is_multiple_of(2) {
-            assert!(
-                half_b.iter().all(|p| *p == Vec3::ZERO),
-                "half B must stay empty on the even sample {sample}"
-            );
-        } else {
-            assert_eq!(
-                bits(&half_b),
-                bits(&accum),
-                "half B is the sum on the odd sample {sample}"
-            );
-        }
-        for y in 0..FRAME.1 {
-            for x in 0..FRAME.0 {
-                let rot = pixel_rotations(y * FRAME.0 + x);
-                let Some(parts) = frame.shade_sample((x, y), sample, &rot) else {
-                    continue;
-                };
-                let cpu = parts.total();
-                let gpu = accum[(y * FRAME.0 + x) as usize];
-                let error = (gpu - cpu).abs();
-                let allowed =
-                    cpu.abs().max(gpu.abs()) * SAMPLE_REL_TOL + Vec3::splat(SAMPLE_ABS_TOL);
-                counts.worst = counts.worst.max((error / allowed).max_element());
-                counts.compared += 1;
-                counts.fired += usize::from(parts.traced);
-                if error.cmpgt(allowed).any() {
-                    if parts.traced {
-                        counts.fired_outliers += 1;
-                    } else {
-                        counts.kept_outliers += 1;
-                    }
-                }
-            }
-        }
-    }
-    counts
-}
-
-/// Prints the counts of a twin run.
-fn print_twin_counts(name: &str, counts: &TwinCounts) {
-    let share = |part: usize, whole: usize| part as f64 / whole.max(1) as f64;
-    let unfired = counts.compared - counts.fired;
-    println!(
-        "{name}: {} samples compared, {} fired ({:.1} %), {} fired outliers ({:.2} % of fired), {} unfired outliers ({:.2} % of unfired), worst error/tolerance {:.2}",
-        counts.compared,
-        counts.fired,
-        100.0 * share(counts.fired, counts.compared),
-        counts.fired_outliers,
-        100.0 * share(counts.fired_outliers, counts.fired),
-        counts.kept_outliers,
-        100.0 * share(counts.kept_outliers, unfired),
-        counts.worst
-    );
-}
-
-/// The shared body of the completion twins: 16 single-sample passes at the coarse cutoff, GPU
-/// completion (or, with `host_completion`, the host fallback) against the CPU shader.
-fn run_twin(name: &str, fixture: &Fixture, host_completion: bool) {
-    let Some(backend) = acquire_or_skip(name) else {
-        return;
-    };
-    let scene = fixture.scene();
-    let frame = cache_frame_with(&scene, &fixture.soa, options_with_cutoff(COARSE_CUTOFF));
-    let mut cache = GpuPathCache::new(&frame, CacheTier::Vram);
-    if host_completion {
-        cache = cache.with_cpu_completion();
-    }
-    let counts = compare_with_cpu_twin(&backend, fixture, &frame, &cache, 16);
-    print_twin_counts(name, &counts);
-    if !host_completion {
-        assert_eq!(
-            completes_on_gpu(&backend, classify_material(&fixture.material)),
-            Some(true),
-            "the completion must be available wherever the live megakernel runs; check the device storage-buffer limit"
-        );
-    }
-    assert!(
-        counts.fired as f64 >= MIN_FIRED_SHARE * counts.compared as f64,
-        "only {} of {} samples fired; raise the cutoff of the fixture",
-        counts.fired,
-        counts.compared
-    );
-    // With the host fallback the completion is the same CPU code on both sides.
-    let outlier_share = if host_completion {
-        SAMPLE_OUTLIER_SHARE
-    } else {
-        COMPLETION_OUTLIER_SHARE
-    };
-    assert!(
-        counts.fired_outliers as f64 <= outlier_share * counts.fired as f64,
-        "{} of {} fired samples are outside the twin tolerance",
-        counts.fired_outliers,
-        counts.fired
-    );
-    let unfired = counts.compared - counts.fired;
-    assert!(
-        counts.kept_outliers as f64 <= SAMPLE_OUTLIER_SHARE * unfired.max(1) as f64,
-        "{} of {unfired} unfired samples are outside the twin tolerance",
-        counts.kept_outliers
-    );
-    backend.release_path_cache(&cache);
-}
-
-/// The GPU completion is the CPU completion: every cached pixel of 16 samples at a coarse cutoff
-/// (most samples fire) matches `PathCacheFrame::shade_sample` on a sapphire-like stone.
-#[test]
-fn the_gpu_completion_matches_the_cpu_completion_sample_for_sample() {
-    run_twin(
-        "the_gpu_completion_matches_the_cpu_completion_sample_for_sample",
-        &Fixture::new(),
-        false,
-    );
-}
-
-/// The same twin on a moissanite-like stone, where every branch is a per-bin record.
-#[test]
-fn the_gpu_completion_matches_the_cpu_completion_on_a_dispersive_birefringent_stone() {
-    let material = GemMaterial::new_custom(
-        "cached gpu test moissanite-like",
-        2.65,
-        0.07,
-        0.043,
-        [0.0; 3],
-    );
-    assert!(
-        dispersion_b_minus_g(&material) > DISPERSION_GATE_BG,
-        "every branch must be a per-bin record"
-    );
-    run_twin(
-        "the_gpu_completion_matches_the_cpu_completion_on_a_dispersive_birefringent_stone",
-        &Fixture::with_material(material),
-        false,
-    );
-}
-
-/// The host completion fallback still equals the CPU shader (the same code on both sides).
-#[test]
-fn the_host_completion_fallback_still_matches_the_cpu_twin() {
-    run_twin(
-        "the_host_completion_fallback_still_matches_the_cpu_twin",
-        &Fixture::new(),
-        true,
-    );
-}
-
-/// A GPU-completed pass depends neither on the order fired samples are appended in nor on the
-/// slab layout: a streaming cache, a resident one and a second resident run give equal bits in the
-/// sum and half B at a coarse cutoff.
-#[test]
-fn a_gpu_completed_pass_does_not_depend_on_the_fired_order_or_the_slab_layout() {
-    let Some(backend) = acquire_or_skip(
-        "a_gpu_completed_pass_does_not_depend_on_the_fired_order_or_the_slab_layout",
-    ) else {
-        return;
-    };
-    let fixture = Fixture::new();
-    let scene = fixture.scene();
-    let frame = cache_frame_with(&scene, &fixture.soa, options_with_cutoff(COARSE_CUTOFF));
-    let live = LiveTiles::all(FRAME.0, FRAME.1, TILE);
-    let pass = (5, 24);
-
-    let streaming = GpuPathCache::new(&frame, CacheTier::SystemRam)
-        .with_slab_budget_bytes(1)
-        .with_stage_delay(Duration::from_millis(3));
-    let (outcome, slow, slow_half) =
-        cached_pass(&backend, &fixture, &streaming, &live, pass, Vec3::ZERO);
-    assert_eq!(outcome, GpuAccumulate::Done);
-    assert!(streaming.planned_slabs() > 1, "one slab per tile streams");
-
-    let resident = GpuPathCache::new(&frame, CacheTier::Vram);
-    let (outcome, fast, fast_half) =
-        cached_pass(&backend, &fixture, &resident, &live, pass, Vec3::ZERO);
-    assert_eq!(outcome, GpuAccumulate::Done);
-    assert_eq!(bits(&slow), bits(&fast));
-    assert_eq!(bits(&slow_half), bits(&fast_half));
-
-    let (_, again, again_half) =
-        cached_pass(&backend, &fixture, &resident, &live, pass, Vec3::ZERO);
-    assert_eq!(bits(&fast), bits(&again));
-    assert_eq!(bits(&fast_half), bits(&again_half));
-
-    backend.release_path_cache(&streaming);
-    backend.release_path_cache(&resident);
-    assert_eq!(slabs_on_gpu(&backend), 0);
 }

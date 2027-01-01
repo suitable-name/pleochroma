@@ -1,13 +1,15 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
+import { PopupPlace } from "../../models/popup_place.slint";
 import { ViewportModel } from "../../models/viewport.slint";
-import { EditorModel } from "../../models/editor.slint";
 import { PhysicscolorModel } from "../../models/physics_color.slint";
 import { LchEditor } from "../material_editor/lch_editor.slint";
-import { BodyColorEditorModel } from "../../models/body_color_editor.slint";
+import { BodyColorEditorModel, ColorEditorHost } from "../../models/body_color_editor.slint";
 import { Zoning } from "../../models/zoning.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPopover } from "@pleochroma-kit/components/kit/menu.slint";
 
-// One text row of the colour popup ("Material Default", a color variant, "Custom Color..."): an
+// One text row of the color popup ("Material Default", a color variant, "Custom Color..."): an
 // optional color dot, a hover highlight and a check mark on the selected row. `tip` is the
 // tooltip (the per-direction colors of a pleochroic variant). Tab reaches it, Space or Enter
 // picks it.
@@ -39,11 +41,10 @@ component ColorChoiceRow inherits Rectangle {
         }
     }
 
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
-
     row_focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.clicked();
                 return accept;
@@ -57,6 +58,7 @@ component ColorChoiceRow inherits Rectangle {
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.clicked(); }
     }
+    if root.tip != "": Tooltip { TooltipText { text: @markdown("\{root.tip}"); } }
     HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
@@ -96,7 +98,7 @@ component ColorChoiceRow inherits Rectangle {
     }
 }
 
-// One round colour swatch of the popup. The name (`label`) is the tooltip and what a screen
+// One round color swatch of the popup. The name (`label`) is the tooltip and what a screen
 // reader reads; Tab reaches it, Space or Enter picks it.
 component ColorSwatch inherits Rectangle {
     in property <string> label;
@@ -128,11 +130,10 @@ component ColorSwatch inherits Rectangle {
         }
     }
 
-    Tooltip { text: @markdown("\{root.full_tip}"); }
-
     swatch_focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.picked();
                 return accept;
@@ -146,6 +147,7 @@ component ColorSwatch inherits Rectangle {
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.picked(); }
     }
+    Tooltip { TooltipText { text: @markdown("\{root.full_tip}"); } }
 }
 
 // One action row of the Color Zoning section ("Edit Zones...", "Remove Zoning"): the look of a
@@ -173,11 +175,10 @@ component ColorActionRow inherits Rectangle {
         }
     }
 
-    Tooltip { text: @markdown("\{root.hint}"); }
-
     action_focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.clicked();
                 return accept;
@@ -191,6 +192,7 @@ component ColorActionRow inherits Rectangle {
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.clicked(); }
     }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     Text {
         x: 8px;
         width: parent.width - 16px;
@@ -202,15 +204,15 @@ component ColorActionRow inherits Rectangle {
     }
 }
 
-// The Stone tab's "Preview colour" (shown only while a material preview is on; the design's own
-// colour is the Body Color there). A quick colour change: a pill with a colour dot that opens a
+// The Stone tab's "Preview color" (shown only while a material preview is on; the design's own
+// color is the Body Color there). A quick color change: a pill with a color dot that opens a
 // small popup -- the same list as the design's Body Color box for the viewed material: "Material
 // Default", its color variants, the nine one-color presets (only for a stone that looks the same
 // in every direction) and "Custom Color..." (the per-direction editor). No custom material
 // is needed. While the view shows the linked open design a pick is that design's own
-// colour (undoable, like the Body Color box); otherwise it only changes this view. Rust
+// color (undoable, like the Body Color box); otherwise it only changes this view. Rust
 // (`gui::render::render_body_color`) owns every decision and pushes everything shown here
-// through `ViewportModel.render_color_*`; this file holds no colour logic.
+// through `ViewportModel.render_color_*`; this file holds no color logic.
 //
 // Below the colors sits the Color Zoning section (`Zoning.typical_pattern_*`, see
 // `gui::editor::stone_pattern`): the typical zoning patterns of the stone's species, "Edit Zones..."
@@ -221,11 +223,22 @@ component ColorActionRow inherits Rectangle {
 // The pill is a button for the keyboard and a screen reader too: Tab reaches it, Space or
 // Enter opens the popup, and the popup's rows and swatches are Tab stops of their own.
 export component RenderColorControl inherits Rectangle {
-    // Set by the toolbar from the viewport width: drops the "Color" label, the dot stays.
-    in property <bool> compact: false;
-
-    // Inside the popup: the colour picker is shown instead of just the list.
-    property <bool> picker_open: false;
+    // Inside the popup: the color picker is shown instead of just the list.
+    property <bool> picker_open: BodyColorEditorModel.open_host == ColorEditorHost.picture;
+    // A stored "Save as Variant..." made in this editor closes the popup it stands in.
+    property <int> variants_saved: BodyColorEditorModel.variants_saved;
+    changed variants_saved => {
+        if BodyColorEditorModel.saved_host == ColorEditorHost.picture {
+            popup.close();
+        }
+    }
+    // A popup that closes gives its editor back.
+    property <bool> popup_open: popup.is-open;
+    changed popup_open => {
+        if !root.popup_open {
+            BodyColorEditorModel.close_requested(ColorEditorHost.picture);
+        }
+    }
 
     // What the pill shows is recomputed by Rust when the control appears and when it opens;
     // later changes of the design or the viewport material are tracked once, in `EditorModel`
@@ -245,7 +258,6 @@ export component RenderColorControl inherits Rectangle {
             : "Color -- try this stone in another color without making a custom material. Only this view changes; the design is not touched.");
 
     function open_popup() {
-        root.picker_open = false;
         ViewportModel.render_color_refresh();
         popup.show();
     }
@@ -268,11 +280,10 @@ export component RenderColorControl inherits Rectangle {
         }
     }
 
-    Tooltip { text: @markdown("\{root.tip}"); }
-
     pill_focus := FocusScope {
         enabled: ViewportModel.render_color_enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.open_popup();
                 return accept;
@@ -286,13 +297,14 @@ export component RenderColorControl inherits Rectangle {
         mouse-cursor: ViewportModel.render_color_enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.open_popup(); }
     }
+    Tooltip { TooltipText { text: @markdown("\{root.tip}"); } }
 
     pill_layout := HorizontalLayout {
         padding-left: 9px;
         padding-right: 9px;
         spacing: 6px;
         alignment: center;
-        // The colour dot: the colour the stone renders in, or a hollow ring for
+        // The color dot: the color the stone renders in, or a hollow ring for
         // "Material default".
         VerticalLayout {
             alignment: center;
@@ -303,11 +315,11 @@ export component RenderColorControl inherits Rectangle {
                 background: ViewportModel.render_color_has_swatch ? ViewportModel.render_color_current : transparent;
                 border-width: ViewportModel.render_color_has_swatch ? 1px : 2px;
                 border-color: ViewportModel.render_color_has_swatch ? Theme.border-control : Theme.text-secondary;
-                opacity: (ViewportModel.render_color_busy || Zoning.typical_pattern_busy) ? 0.5 : 1.0;
+                opacity: Zoning.typical_pattern_busy ? 0.5 : 1.0;
             }
         }
-        if !root.compact: Text {
-            text: (ViewportModel.render_color_busy || Zoning.typical_pattern_busy) ? "Matching..." : "Color";
+        Text {
+            text: Zoning.typical_pattern_busy ? "Matching..." : "Color";
             font-size: 11px;
             font-weight: 600;
             color: Theme.text-primary;
@@ -317,21 +329,20 @@ export component RenderColorControl inherits Rectangle {
 
     popup := PopupWindow {
         x: 0px;
-        y: root.height + 4px;
+        // As tall as the card, or as the larger side of the window around the button allows: the
+        // card scrolls then, so the zoning controls are never cut off at the window's edge.
+        y: PopupPlace.offset_y(root.absolute-position.y, root.height, self.height, 4px);
         width: 276px;
+        height: PopupPlace.fit_height(root.absolute-position.y, root.height, card.preferred-height, 4px);
         // Clicks inside (the picker's square, its hex box) must not close it; a choice
         // closes it explicitly.
         close-policy: PopupClosePolicy.close-on-click-outside;
 
-        Rectangle {
-            background: Theme.surface-dialog;
-            border-radius: Theme.radius-md;
-            border-width: 1px;
-            border-color: Theme.border-dialog;
-            drop-shadow-blur: 16px;
-            drop-shadow-color: Theme.modal-shadow;
-            height: card.preferred-height;
+        KitPopover {
+            title: "Color Menu";
+            close => { popup.close(); }
 
+            ScrollView {
             card := VerticalLayout {
                 padding: 10px;
                 spacing: 8px;
@@ -435,28 +446,22 @@ export component RenderColorControl inherits Rectangle {
                 }
 
                 ColorChoiceRow {
-                    label: "Custom Color (Tone, Saturation, Hue)\u{2026}";
+                    label: "Custom Color (Tone, Saturation, Hue)...";
                     tip: ViewportModel.render_color_custom_tip;
                     selected: ViewportModel.render_color_index == ViewportModel.render_color_custom_index;
                     enabled: ViewportModel.render_color_colors_enabled;
                     clicked => {
-                        root.picker_open = true;
-                        // 0 = this design (one undo step), 2 = this view only.
-                        BodyColorEditorModel.target = ViewportModel.render_color_targets_design ? 0 : 2;
-                        BodyColorEditorModel.open_requested();
+                        BodyColorEditorModel.open_requested(ColorEditorHost.picture);
                     }
                 }
 
                 if root.picker_open: LchEditor {
+                    host: ColorEditorHost.picture;
                     enabled: ViewportModel.render_color_colors_enabled;
                     apply_hint: ViewportModel.render_color_targets_design
                         ? "Use this color for the design. It is one step you can undo."
                         : "Use this color for this view only. The design is not changed.";
-                    applied => {
-                        root.picker_open = false;
-                        popup.close();
-                    }
-                    cancelled => { root.picker_open = false; }
+                    applied => { popup.close(); }
                 }
 
                 // Color Zoning: the typical patterns of the species (one click each), the
@@ -497,7 +502,7 @@ export component RenderColorControl inherits Rectangle {
                         }
                     }
                     ColorActionRow {
-                        label: "Edit Zones\u{2026}";
+                        label: "Edit Zones...";
                         hint: "Open the Color Pattern editor for this stone to change its zones, their colors and their shapes.";
                         enabled: Zoning.stone_pattern_enabled && !Zoning.pattern_editor_open;
                         clicked => {
@@ -522,6 +527,7 @@ export component RenderColorControl inherits Rectangle {
                         accessible-role: AccessibleRole.text;
                     }
                 }
+            }
             }
         }
     }

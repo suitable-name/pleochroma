@@ -27,10 +27,10 @@ pub fn hash_planes(planes: &[GpuFacetPlane]) -> u64 {
 /// stone keeps exactly the key [`hash_planes`] gives it and no existing cache is
 /// invalidated.
 ///
-/// Tools are `Pod` like planes, so this is again one byte-slice hash; `DefaultHasher::new()`
-/// has fixed keys (no `RandomState`), so the key is the same on every run of one build. The
-/// algorithm is not specified across Rust releases: the key is for in-memory caches only,
-/// never for anything stored.
+/// Tools are `Pod` like planes, so this is again one byte-slice hash.
+///
+/// The key is for in-memory caches only, never for anything stored: the hashing algorithm
+/// of `DefaultHasher` is not specified across Rust releases.
 #[must_use]
 pub fn hash_geometry(geom: StoneGeometry<'_>) -> u64 {
     let bytes: &[u8] = bytemuck::cast_slice(geom.planes);
@@ -50,6 +50,19 @@ mod tests {
     use super::*;
     use crate::geometry::{cuts::StandardGemCuts, tool::ToolPrimitive};
     use glam::Vec3;
+
+    /// The key docs say the hash is for in-memory caches only and never stored,
+    /// and promise no stability between process launches.
+    #[test]
+    fn hash_key_docs_state_in_memory_only_and_promise_no_stability() {
+        let source = include_str!("plane_hash.rs");
+        assert!(source.contains(concat!(
+            "in-memory caches ",
+            "only, never for anything stored"
+        )));
+        assert!(!source.contains(concat!("across ", "runs")));
+        assert!(!source.contains(concat!("every ", "run")));
+    }
 
     #[test]
     fn hash_geometry_equals_hash_planes_when_there_are_no_tools() {

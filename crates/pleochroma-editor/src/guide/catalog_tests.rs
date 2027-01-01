@@ -2,13 +2,18 @@
 //! shared `STEPS`, and the catalogue of generated guides.
 
 use super::{
-    EIGHT_FOLD_INDICES, EVENTS, Goal, GoalContext, Guide, GuideCatalog, GuideCategory, GuideStep,
-    HIGHLIGHT_TARGETS, MANUAL, NEW_DESIGN_CREATED, STEPS, WELCOME_TOUR_ID, WORKED_EXAMPLE_ID,
-    goal_from_completion, goal_met, goal_reached, is_valid_guide_id, static_guides,
+    EVENTS, Goal, GoalContext, Guide, GuideCatalog, GuideCategory, GuideStep, HIGHLIGHT_TARGETS,
+    MANUAL, NEW_DESIGN_CREATED, Perform, STEPS, StartingState, UiFact, WELCOME_TOUR_ID,
+    WORKED_EXAMPLE_ID, WebLibrary, goal_from_completion, goal_met, is_valid_guide_id,
+    lesson_start_spec,
+    start::started_session,
+    static_guides,
     tests::{design_with, tier},
     worked_example_guide,
 };
-use pleochroma_cut_core::Design;
+use crate::EditorSession;
+use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma_cut_core::{ConstraintTier, FreshDesignSpec};
 
 #[test]
 fn built_in_guide_ids_are_unique_and_well_formed() {
@@ -30,6 +35,83 @@ fn every_built_in_guide_is_fit_to_run() {
     for guide in static_guides() {
         assert_eq!(guide.problem(), None, "guide {:?}", guide.id);
     }
+}
+
+/// The editor's web contract mirrors the facts the browser reports: view modes, inspector
+/// tabs, the History tab's view, the Optimize tab's view, whether the library list is narrowed,
+/// whether the Rough Planner's rough has a Crystal Axis, whether the Deep Solve button is
+/// usable, the Optimize weights, the interface mode, High Contrast and Larger Handles. Every
+/// alternative of an `Any` goal must satisfy that contract.
+fn unsupported_web_report(goal: &Goal) -> Option<&Goal> {
+    match goal {
+        Goal::All(goals) | Goal::Any(goals) => goals.iter().find_map(unsupported_web_report),
+        Goal::Ui(
+            UiFact::HistoryView(_)
+            | UiFact::OptimizeView(_)
+            | UiFact::LibraryNarrowed(_)
+            | UiFact::RoughAxisKnown(_)
+            | UiFact::DeepSolveAvailable(_)
+            | UiFact::OptimizeAim(_)
+            | UiFact::Interface(_)
+            | UiFact::HighContrast(_)
+            | UiFact::LargerHandles(_),
+        )
+        | Goal::InspectorTab(_)
+        | Goal::Manual
+        | Goal::Event(_)
+        | Goal::TierMatches { .. }
+        | Goal::TierExists(_)
+        | Goal::TierCountAtLeast(_)
+        | Goal::Material(_)
+        | Goal::SolvedClosed
+        | Goal::YieldApplied
+        | Goal::FreshDesign { .. }
+        | Goal::ConcaveTierMatches { .. }
+        | Goal::GearIndexOffset(_)
+        | Goal::CheaterOffset { .. }
+        | Goal::DesignRebuilt { .. }
+        | Goal::Check { .. } => None,
+        Goal::ViewMode(mode) => (!(0..=5).contains(mode)).then_some(goal),
+    }
+}
+
+#[test]
+fn a_web_step_never_waits_for_a_fact_the_web_cannot_report() {
+    let catalog = GuideCatalog::new();
+    for library in [WebLibrary::Available, WebLibrary::Unavailable] {
+        let guides = catalog.web_guides(library);
+        let mut has_view = false;
+        let mut has_tab = false;
+        for guide in &guides {
+            for step in &guide.steps {
+                if let Some(goal) = unsupported_web_report(&step.goal) {
+                    panic!(
+                        "{library:?}, {}, {:?} needs an unsupported report {goal:?}",
+                        guide.id, step.title
+                    );
+                }
+                has_view |= matches!(step.goal, Goal::ViewMode(_));
+                has_tab |= matches!(step.goal, Goal::InspectorTab(_));
+            }
+        }
+        assert!(has_view, "no view modes checked for {library:?}");
+        assert!(has_tab, "no inspector tabs checked for {library:?}");
+    }
+}
+
+/// Every `UiFact` and every view mode of 0 to 5 has a web report, so a nested goal's only
+/// unsupported alternative is a view mode the browser has no tab for; the search still finds
+/// it behind an `Any` and does not count the alternative as false.
+#[test]
+fn a_nested_web_goal_reports_an_unsupported_alternative() {
+    let goal = Goal::All(vec![
+        Goal::SolvedClosed,
+        Goal::Any(vec![Goal::ViewMode(3), Goal::ViewMode(9)]),
+    ]);
+    assert!(matches!(
+        unsupported_web_report(&goal),
+        Some(Goal::ViewMode(9))
+    ));
 }
 
 #[test]
@@ -92,64 +174,69 @@ fn every_shared_completion_key_becomes_a_real_goal() {
     assert!(goal_from_completion("no_such_goal").is_none());
 }
 
-/// A spread of designs: empty, each tier added in turn, with a material, with a yield.
-fn designs() -> Vec<Design> {
-    let g1 = tier("G1", 90.0, &EIGHT_FOLD_INDICES);
-    let p1 = tier("P1", -40.0, &EIGHT_FOLD_INDICES);
-    let c1 = tier("C1", 34.5, &EIGHT_FOLD_INDICES);
-    let table = tier("T", 0.0, &[]);
-    let mut all = vec![
-        design_with(&[]),
-        design_with(std::slice::from_ref(&g1)),
-        design_with(&[g1.clone(), p1.clone()]),
-        design_with(&[g1.clone(), p1.clone(), c1.clone()]),
-        design_with(&[g1.clone(), p1.clone(), c1.clone(), table.clone()]),
-        design_with(&[tier("G1", 0.0, &EIGHT_FOLD_INDICES)]),
-        design_with(&[tier("G1", 90.0, &EIGHT_FOLD_INDICES[..7])]),
-        design_with(&[tier("T", 0.0, &[12.0])]),
-        design_with(&[tier("t", 0.04, &[0.0])]),
-    ];
-    let mut diamond = design_with(&[g1, p1, c1, table]);
-    diamond.material.name = Some("Diamond".to_owned());
-    all.push(diamond.clone());
-    diamond.girdle_diameter_mm = Some(6.5);
-    all.push(diamond);
-    all
-}
-
-/// The guide the desktop runs decides exactly what the shared `goal_reached` decides, for
-/// every step, design and solve verdict -- so the web app and the desktop never disagree
-/// about when a step is done.
 #[test]
-fn the_worked_example_goals_agree_with_the_shared_predicates() {
-    let guide = worked_example_guide();
-    for design in designs() {
-        for solved_closed in [false, true] {
-            let ctx = GoalContext::new(&design).solved_closed(solved_closed);
-            for (built, shared) in guide.steps.iter().zip(STEPS) {
-                assert_eq!(
-                    goal_met(&built.goal, &ctx),
-                    goal_reached(shared.completion, &design, solved_closed),
-                    "step {:?}, {} tiers, solved {solved_closed}",
-                    shared.title,
-                    design.tiers.len()
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn the_new_design_step_waits_for_the_event_and_nothing_else() {
+fn the_new_design_step_needs_the_event_and_the_empty_96_tooth_blank() {
     let guide = worked_example_guide();
     let first = &guide.steps[0];
-    let design = design_with(&[]);
-    assert!(!goal_met(&first.goal, &GoalContext::new(&design)));
+    let blank = design_with(&[]);
     let seen = [NEW_DESIGN_CREATED.to_owned()];
-    assert!(goal_met(
-        &first.goal,
-        &GoalContext::new(&design).events(&seen)
-    ));
+    assert!(
+        !goal_met(&first.goal, &GoalContext::new(&blank)),
+        "the blank does not complete the step without the event"
+    );
+    assert!(
+        goal_met(&first.goal, &GoalContext::new(&blank).events(&seen)),
+        "the event and the fresh empty blank complete the step"
+    );
+    let narrow = EditorSession::from_template(
+        FreshDesignSpec {
+            gear_teeth: 64,
+            ..lesson_start_spec(0)
+        },
+        0,
+    );
+    assert!(
+        !goal_met(&first.goal, &GoalContext::new(&narrow.design).events(&seen)),
+        "a 64-tooth fresh design does not complete the step"
+    );
+    let template = started_session(&StartingState::Template(1)).expect("a template start");
+    assert_eq!(
+        template.design.tiers.len(),
+        8,
+        "the Standard Round Brilliant"
+    );
+    assert!(
+        !goal_met(
+            &first.goal,
+            &GoalContext::new(&template.design).events(&seen)
+        ),
+        "a template design does not complete the step"
+    );
+}
+
+/// A tier that closes against whatever vertex the solver finds.
+fn unspecified(mut tier: ConstraintTier) -> ConstraintTier {
+    tier.constraint = MeetConstraint::MeetExisting;
+    tier
+}
+
+#[test]
+fn the_walkthroughs_tier_steps_need_an_exact_scale_value() {
+    let guide = worked_example_guide();
+    let table_step = &guide.steps[4];
+    assert_eq!(table_step.title, "Add the table");
+    let free_table = design_with(&[unspecified(tier("T", 0.0, &[]))]);
+    assert!(
+        !goal_met(&table_step.goal, &GoalContext::new(&free_table)),
+        "an Unspecified Vertex table completes {}",
+        table_step.title
+    );
+    let pinned = design_with(&[tier("T", 0.0, &[])]);
+    assert!(
+        goal_met(&table_step.goal, &GoalContext::new(&pinned)),
+        "an exact scale value table completes {}",
+        table_step.title
+    );
 }
 
 #[test]
@@ -240,6 +327,45 @@ fn a_generated_guide_joins_the_catalogue_and_a_second_one_with_its_id_replaces_i
     assert_eq!(catalog.all()[0].id, static_guides()[0].id);
 }
 
+/// A generated guide brings its own recipes: adding it to the catalogue never runs the
+/// built-in recipe attachment, so a step whose goal alone implies a recipe keeps `None`,
+/// while a recipe the guide came with stays exactly as given.
+#[test]
+fn a_generated_guide_keeps_its_own_recipes_and_gets_none_from_the_table() {
+    let own = Perform::solve();
+    let guide = small_guide("build-with-recipe").step(
+        GuideStep::new("Solve it", "Press Solve.")
+            .actions(["Click Solve."])
+            .check("a closed stone.")
+            .goal(Goal::SolvedClosed, "a solve that closes")
+            .perform(own.clone()),
+    );
+    let mut catalog = GuideCatalog::new();
+    catalog.add_generated(guide).expect("fit to run");
+    let added = catalog
+        .get("build-with-recipe")
+        .expect("the generated guide is in the catalogue");
+    assert_eq!(
+        added.steps[0].perform, None,
+        "the goal's own recipe is not attached to a generated guide"
+    );
+    assert_eq!(
+        added.steps[1].perform,
+        Some(own),
+        "the recipe the guide brought stays"
+    );
+    // Built-in guides do get theirs when the catalogue is built.
+    let built_in = catalog.get(WORKED_EXAMPLE_ID).expect("the worked example");
+    assert!(
+        built_in.steps.iter().any(|step| step.perform.is_some()),
+        "the worked example carries recipes"
+    );
+    assert!(
+        built_in.steps.iter().any(GuideStep::is_manual),
+        "its reading steps keep none"
+    );
+}
+
 #[test]
 fn a_generated_guide_may_not_take_a_built_in_id() {
     let mut catalog = GuideCatalog::new();
@@ -297,4 +423,46 @@ fn a_guide_whose_steps_share_a_title_is_refused() {
             .problem()
             .is_some_and(|p| p.contains("Add the girdle"))
     );
+}
+
+/// Whether `text` tells the learner to use Back or the previous step. The guide panel's Back
+/// button never leaves a lesson, so a first step must not send the learner to it; text about
+/// another control (the help window's Back and Forward, a library button that starts with
+/// Back) is not this.
+fn asks_for_back(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "use back",
+        "press back",
+        "press the back",
+        "click back",
+        "click the back",
+        "back to leave",
+        "back button",
+        "previous step",
+    ]
+    .into_iter()
+    .any(|phrase| text.contains(phrase))
+}
+
+#[test]
+fn no_first_step_sends_the_learner_back() {
+    let mut offenders = Vec::new();
+    for guide in static_guides() {
+        let Some(first) = guide.steps.first() else {
+            continue;
+        };
+        let mut fields = vec![
+            first.intro.as_str(),
+            first.check.as_str(),
+            first.why.as_str(),
+        ];
+        fields.extend(first.actions.iter().map(String::as_str));
+        for field in fields {
+            if asks_for_back(field) {
+                offenders.push(format!("{}: {field:?}", guide.id));
+            }
+        }
+    }
+    assert!(offenders.is_empty(), "{}", offenders.join("\n"));
 }

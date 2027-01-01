@@ -1,21 +1,22 @@
 //! Tests of the zoned absorption in the CPU tracer: the segment optical depth
-//! per zone, the bit-exact reduction to the unzoned path, the bicolour render, the zoned
+//! per zone, the bit-exact reduction to the unzoned path, the bicolor render, the zoned
 //! scattering estimator and the zone swatches.
 
 use super::{
     NUM_CHANNELS,
     absorption::{
-        apply_absorption, apply_segment_absorption, channel_absorption_alphas_assigned,
+        apply_absorption_solved, apply_segment_absorption_solved, channel_absorption_alphas_solved,
         spectral_absorption,
     },
     camera::{Camera, Ray},
     environment::LightingPreset,
     refraction::{RayMaterialContext, build_ray_wavelength_cache},
     scattering::{
+        HazeScatterParams,
         hg::{ZonedScatterParams, maybe_scatter_or_extinguish_zoned},
         maybe_scatter_or_extinguish,
     },
-    transport::trace_spectral_ray,
+    transport::{TraceRay, trace_spectral_ray},
     zoned::{ZoneAlphas, segment_optical_depths},
 };
 use crate::{
@@ -139,12 +140,11 @@ fn a_zone_covering_the_whole_segment_absorbs_bit_identically_to_no_zones() {
         let dir = dir.normalize();
         let mut a = unit_stokes();
         let mut b = unit_stokes();
-        apply_absorption(&ctx_plain, &cache_plain, dir, false, len, &mut a);
-        apply_segment_absorption(
+        apply_absorption_solved(&ctx_plain, &cache_plain, (dir, false, None), len, &mut a);
+        apply_segment_absorption_solved(
             &ctx_zoned,
             &cache_zoned,
-            dir,
-            false,
+            (dir, false, None),
             (Ray { origin, dir }, len),
             &mut b,
         );
@@ -166,7 +166,7 @@ fn segment_optical_depth_follows_the_zone_of_each_part_of_the_segment() {
     let scale = 3.0;
     let base = band_zone(450.0, 40.0, 0.20);
     let right = band_zone(610.0, 40.0, 0.12);
-    let material = probe("bicolour")
+    let material = probe("bicolor")
         .with_zoning(zoned(
             base.clone(),
             vec![half_space(DVec3::X, right.clone())],
@@ -188,7 +188,7 @@ fn segment_optical_depth_follows_the_zone_of_each_part_of_the_segment() {
             origin: Vec3::new(x0, 0.0, 0.0),
             dir: Vec3::X,
         };
-        let depths = segment_optical_depths(&ctx, &cache, Vec3::X, false, ray, len)
+        let depths = segment_optical_depths(&ctx, &cache, (Vec3::X, false, None), ray, len)
             .expect("a zoned material gives zoned depths");
         let mm = f64::from(len) * f64::from(scale);
         for (k, depth) in depths.iter().enumerate() {
@@ -212,7 +212,46 @@ fn segment_optical_depth_follows_the_zone_of_each_part_of_the_segment() {
         origin: Vec3::ZERO,
         dir: Vec3::X,
     };
-    assert!(segment_optical_depths(&ctx_plain, &cache_plain, Vec3::X, false, ray, 1.0).is_none());
+    assert!(
+        segment_optical_depths(&ctx_plain, &cache_plain, (Vec3::X, false, None), ray, 1.0)
+            .is_none()
+    );
+}
+
+/// `ZoneAbsorption::alpha` with a mode is the tracer's evaluation (`channel_tensors`):
+/// the `beta_ray` of a tensor is read only on a biaxial host, so a uniaxial host with a biaxial
+/// tensor gives the uniaxial form, and a biaxial host the biaxial one.
+#[test]
+fn zone_alpha_with_a_mode_equals_the_tracers_channel_tensors() {
+    let flat = |peak: f32| vec![AbsorptionBand::new(550.0, 1.0e6, peak)];
+    let zone = ZoneAbsorption::per_mm(AbsorptionTensor::biaxial(flat(1.0), flat(2.0), flat(6.0)));
+    let c_axis = Vec3::Z;
+    let alpha_axis = Some(Vec3::X);
+    let e_mode_hat = Vec3::new(0.6, 0.64, 0.48);
+    let mut values = [0.0_f64; 2];
+    for (slot, is_biaxial) in values.iter_mut().zip([false, true]) {
+        let mode = crate::optics::zoning::PleochroicMode {
+            e_mode_hat,
+            c_axis,
+            alpha_axis,
+            is_biaxial,
+        };
+        let tensors =
+            super::zoned::channel_tensors(&zone, &LAMBDAS, c_axis, alpha_axis, is_biaxial);
+        for (k, tensor) in tensors.iter().enumerate() {
+            let got = zone.alpha(f64::from(LAMBDAS[k]), Some(&mode));
+            let want = f64::from(tensor.quadratic_form(e_mode_hat));
+            assert!(
+                (got - want).abs() <= 1.0e-6 * (1.0 + want.abs()),
+                "biaxial host {is_biaxial}, channel {k}: {got} vs {want}"
+            );
+        }
+        *slot = zone.alpha(550.0, Some(&mode));
+    }
+    assert!(
+        (values[0] - values[1]).abs() > 1.0e-3,
+        "the two hosts must differ for the test to mean anything"
+    );
 }
 
 fn x_chromaticity(sum: Vec3) -> f32 {
@@ -224,7 +263,7 @@ fn half_chromaticities(material: &GemMaterial) -> (f32, f32) {
     const GRID: usize = 16;
     const SAMPLES: u32 = 32;
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let mut left = Vec3::ZERO;
     let mut right = Vec3::ZERO;
     for iy in 0..GRID {
@@ -236,13 +275,17 @@ fn half_chromaticities(material: &GemMaterial) -> (f32, f32) {
                 let seed =
                     super::sampling::hash_u32(pixel_id ^ super::sampling::hash_u32(s ^ 0x20_4E));
                 pixel += trace_spectral_ray(
-                    ray,
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces: 16,
+                        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+                        rng_seed: seed,
+                        hero_rand: crate::optics::raytracer::unit_from_u32(
+                            super::sampling::hash_u32(seed),
+                        ),
+                    },
                     &planes,
                     material,
-                    16,
-                    LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
-                    seed,
-                    (super::sampling::hash_u32(seed) as f32) / 4_294_967_295.0,
                     None,
                 );
             }
@@ -256,16 +299,16 @@ fn half_chromaticities(material: &GemMaterial) -> (f32, f32) {
     (x_chromaticity(left), x_chromaticity(right))
 }
 
-/// A bicolour stone (one half absorbs red and looks blue-green, the other absorbs blue and
+/// A bicolor stone (one half absorbs red and looks blue-green, the other absorbs blue and
 /// looks yellow): the two image halves differ in hue, and mirroring the zones mirrors the
 /// difference. The test does not assume which image side the stone's +X lands on.
 #[test]
-fn a_bicolour_stone_renders_its_two_halves_in_different_hues() {
+fn a_bicolor_stone_renders_its_two_halves_in_different_hues() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let scale = absorption_path_scale_for(AbsorptionUnit::PerMm, 7.0, measure_model_width(&planes))
         .expect("the round brilliant has a measurable width");
     let build = |normal: DVec3| {
-        probe("bicolour probe")
+        probe("bicolor probe")
             .with_zoning(zoned(
                 band_zone(450.0, 40.0, 0.20),
                 vec![half_space(normal, band_zone(610.0, 40.0, 0.12))],
@@ -301,8 +344,9 @@ fn zoned_scattering_matches_the_homogeneous_estimator_for_a_single_zone() {
     let cache_zoned = build_ray_wavelength_cache(&ctx_zoned);
     let zoned_cache = cache_zoned.zoned.as_ref().expect("zoned cache");
     let k_hat = Vec3::new(0.0, 0.0, 1.0);
-    let zone_alphas: ZoneAlphas = zoned_cache.zone_alphas(&ctx_zoned, &cache_zoned, k_hat, false);
-    let alphas = channel_absorption_alphas_assigned(&ctx_plain, &cache_plain, k_hat, false);
+    let zone_alphas: ZoneAlphas =
+        zoned_cache.zone_alphas_solved(&ctx_zoned, &cache_zoned, k_hat, false, None);
+    let alphas = channel_absorption_alphas_solved(&ctx_plain, &cache_plain, k_hat, false, None);
     let ray = Ray {
         origin: Vec3::new(-0.2, 0.1, -0.9),
         dir: k_hat,
@@ -317,15 +361,17 @@ fn zoned_scattering_matches_the_homogeneous_estimator_for_a_single_zone() {
         let mut pdf_h = [1.0_f32; NUM_CHANNELS];
         let mut pdf_z = [1.0_f32; NUM_CHANNELS];
         let homogeneous = maybe_scatter_or_extinguish(
-            &alphas,
-            sigma_s,
-            g,
-            0,
-            ray.dir,
-            hit_t,
-            scale,
-            rng_seed,
-            0,
+            HazeScatterParams {
+                alphas: &alphas,
+                sigma_s_model: sigma_s,
+                g,
+                hero_idx: 0,
+                ray_dir: ray.dir,
+                hit_t,
+                path_scale: scale,
+                rng_seed,
+                bounce: 0,
+            },
             &mut stokes_h,
             &mut pdf_h,
         );
@@ -401,7 +447,7 @@ fn identical_zones_with_scattering_render_like_the_unzoned_stone() {
         .with_absorption_path_scale(scale)
         .with_scattering(0.5, 0.3);
 
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let mean = |material: &GemMaterial| {
         let mut sum = Vec3::ZERO;
         for iy in 0..GRID {
@@ -413,13 +459,17 @@ fn identical_zones_with_scattering_render_like_the_unzoned_stone() {
                     let seed =
                         super::sampling::hash_u32(pixel_id ^ super::sampling::hash_u32(s ^ 0x5CA7));
                     sum += trace_spectral_ray(
-                        ray,
+                        TraceRay {
+                            initial_ray: ray,
+                            max_bounces: 16,
+                            environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+                            rng_seed: seed,
+                            hero_rand: crate::optics::raytracer::unit_from_u32(
+                                super::sampling::hash_u32(seed),
+                            ),
+                        },
                         &planes,
                         material,
-                        16,
-                        LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
-                        seed,
-                        (super::sampling::hash_u32(seed) as f32) / 4_294_967_295.0,
                         None,
                     );
                 }
@@ -436,7 +486,7 @@ fn identical_zones_with_scattering_render_like_the_unzoned_stone() {
     );
 }
 
-/// The swatches list the base zone first, then the zones in order, each with its own colour.
+/// The swatches list the base zone first, then the zones in order, each with its own color.
 #[test]
 fn zone_swatches_list_the_base_zone_first() {
     let material = probe("swatches")
@@ -531,15 +581,17 @@ fn a_dichroic_zone_shows_along_down_the_c_axis_and_across_for_the_extraordinary_
 
     // Along the c axis: both modes see Along. The clear base zone stays clear.
     for is_extraordinary in [false, true] {
-        let alphas: ZoneAlphas = zoned_cache.zone_alphas(&ctx, &cache, Vec3::Y, is_extraordinary);
+        let alphas: ZoneAlphas =
+            zoned_cache.zone_alphas_solved(&ctx, &cache, Vec3::Y, is_extraordinary, None);
         close(&alphas[1], &along_alpha, "down the axis, zone");
         close(&alphas[0], &[0.0; NUM_CHANNELS], "down the axis, base");
     }
 
     // Across the c axis: the ordinary mode sees Along, the extraordinary mode sees Across.
-    let ordinary: ZoneAlphas = zoned_cache.zone_alphas(&ctx, &cache, Vec3::X, false);
+    let ordinary: ZoneAlphas = zoned_cache.zone_alphas_solved(&ctx, &cache, Vec3::X, false, None);
     close(&ordinary[1], &along_alpha, "across, ordinary mode");
-    let extraordinary: ZoneAlphas = zoned_cache.zone_alphas(&ctx, &cache, Vec3::X, true);
+    let extraordinary: ZoneAlphas =
+        zoned_cache.zone_alphas_solved(&ctx, &cache, Vec3::X, true, None);
     close(
         &extraordinary[1],
         &across_alpha,

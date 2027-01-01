@@ -4,8 +4,9 @@
 //! revision replaces it, and a design whose file states none (or that has no design file) is
 //! mirrored with no surface finish stored.
 
+use super::record::{allow_inserts, refuse_inserts};
 use crate::{
-    options::{MirrorOptions, MirrorOutcome},
+    options::{MirrorCounts, MirrorOptions, MirrorOutcome},
     sync::run_mirror_sync,
     testing::{FakeTransport, design_record_at, design_summary_at, temp_db},
 };
@@ -38,7 +39,7 @@ fn design_text(finished: bool) -> Vec<u8> {
     let schedule = ScheduleTable {
         gemcad_version: "5.0".to_string(),
         gear_teeth: 96,
-        gear_reference_angle: 0.0,
+        gear_index_offset: 0.0,
         symmetry_order: 4,
         mirror: true,
         refractive_index: 1.54,
@@ -56,8 +57,15 @@ fn design_text(finished: bool) -> Vec<u8> {
     design::to_string(&file).expect("serializes").into_bytes()
 }
 
-/// Mirrors the design at `revision`; `file` is the design file attached to it, if any.
+/// Mirrors the design at `revision`; `file` is the design file attached to it, if any. No
+/// design may fail.
 fn sync(db: &Arc<Mutex<Database>>, revision: u32, file: Option<Vec<u8>>) {
+    let counts = run(db, revision, file);
+    assert_eq!(counts.failed, 0, "{counts:?}");
+}
+
+/// [`sync`] that returns what the pass counted.
+fn run(db: &Arc<Mutex<Database>>, revision: u32, file: Option<Vec<u8>>) -> MirrorCounts {
     let mut record = design_record_at(1, "Finished Brilliant", URL, "v1", revision);
     let mut transport_files = Vec::new();
     if let Some(bytes) = file {
@@ -90,10 +98,10 @@ fn sync(db: &Arc<Mutex<Database>>, revision: u32, file: Option<Vec<u8>>) {
         &AtomicBool::new(false),
         |_| {},
     );
-    assert!(
-        matches!(outcome, MirrorOutcome::Completed(ref c) if c.failed == 0),
-        "{outcome:?}"
-    );
+    let MirrorOutcome::Completed(counts) = outcome else {
+        panic!("expected Completed, got {outcome:?}");
+    };
+    counts
 }
 
 fn stored(db: &Arc<Mutex<Database>>) -> StoredSurfaceFinish {
@@ -103,6 +111,28 @@ fn stored(db: &Arc<Mutex<Database>>) -> StoredSurfaceFinish {
         .unwrap()
         .expect("the design was mirrored");
     guard.diagram_surface_finish(id).unwrap()
+}
+
+#[test]
+fn a_design_whose_finish_failed_is_retried_by_the_next_sync() {
+    let (db, path) = temp_db();
+    refuse_inserts(&path, "diagram_surface_finish");
+    let counts = run(&db, 0, Some(design_text(true)));
+    assert_eq!(counts.failed, 1);
+    assert_eq!(
+        db.lock().unwrap().diagram_entry_id_for_url(URL).unwrap(),
+        None
+    );
+
+    allow_inserts(&path, "diagram_surface_finish");
+    let counts = run(&db, 0, Some(design_text(true)));
+    assert_eq!(counts.new_count, 1);
+    assert_eq!(
+        stored(&db).tiers[0].grade.surface.as_deref(),
+        Some("Commercial")
+    );
+    drop(db);
+    std::fs::remove_file(&path).ok();
 }
 
 #[test]

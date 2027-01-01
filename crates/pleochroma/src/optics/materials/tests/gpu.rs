@@ -8,8 +8,8 @@ use crate::{
         materials::GemMaterial,
     },
     renderer::buffers::{
-        GpuGemMaterial, MAX_ABSORPTION_BANDS, band_shape, crystal_system, dispersion_model_type,
-        optical_character,
+        GpuGemMaterial, GpuZoneDecline, MAX_ABSORPTION_BANDS, band_shape, crystal_system,
+        dispersion_model_type, optical_character,
     },
 };
 use glam::Vec3;
@@ -53,7 +53,7 @@ fn encode_places_the_o_and_e_band_sets_in_their_own_slots() {
 
     assert_eq!(gpu.o_ray_band_count, 2);
     assert_eq!(gpu.e_ray_band_count, 3);
-    assert_eq!(gpu.is_pleochroic, 1);
+    assert_eq!(gpu.reserved_120, 0);
     assert_eq!(gpu.has_beta_ray, 0);
     assert_eq!(gpu.beta_ray_band_count, 0);
 
@@ -104,6 +104,34 @@ fn encode_places_dispersion_axis_and_class_in_their_slots() {
     assert_eq!(gpu.crystal_system, crystal_system::TETRAGONAL);
     assert_eq!(gpu.optical_character, optical_character::UNIAXIAL_POSITIVE);
     assert_eq!(gpu.has_extraordinary_dispersion, 0);
+}
+
+/// The word at offset 120 of the material upload is a reserved zero for
+/// a pleochroic, an isotropic and a beta-ray stone, the stored `is_pleochroic` bit does not reach
+/// the bytes (the upload follows the band data only), and the next field keeps its offset. Fails
+/// when the word carries the stored bit (1 for Sapphire and Tanzanite).
+#[test]
+fn the_material_upload_carries_no_pleochroism_flag() {
+    let word = |material: &GemMaterial| -> [u8; 4] {
+        let gpu = GpuGemMaterial::encode(material);
+        let bytes = bytemuck::bytes_of(&gpu);
+        [bytes[120], bytes[121], bytes[122], bytes[123]]
+    };
+    for name in ["Sapphire", "Diamond", "Tanzanite"] {
+        let material = GemMaterial::by_name(name).expect("built-in");
+        assert_eq!(word(&material), [0, 0, 0, 0], "{name}");
+    }
+
+    let sapphire = GemMaterial::by_name("Sapphire").expect("built-in");
+    let mut flag_cleared = sapphire.clone();
+    flag_cleared.absorption.is_pleochroic = false;
+    assert_eq!(
+        bytemuck::bytes_of(&GpuGemMaterial::encode(&flag_cleared)),
+        bytemuck::bytes_of(&GpuGemMaterial::encode(&sapphire)),
+        "the upload depends on the band data only"
+    );
+
+    assert_eq!(core::mem::offset_of!(GpuGemMaterial, o_ray_band_count), 124);
 }
 
 /// A biaxial built-in sets the biaxial-delta flag of its GPU encoding.
@@ -160,18 +188,26 @@ fn a_custom_material_with_a_dispersion_model_encodes_that_model() {
     assert_eq!(gpu.dispersion.param_a, [1.7, 0.006, 0.0001, 0.0]);
 }
 
-/// A band set longer than the GPU capacity is truncated to [`MAX_ABSORPTION_BANDS`]
-/// entries and the stored count never exceeds the array length.
+/// A band set longer than the GPU capacity is refused (never truncated, so the GPU never
+/// renders fewer bands than the CPU), while a set of exactly [`MAX_ABSORPTION_BANDS`] encodes.
+/// Fails when the over-long set is truncated with only a warning.
 #[test]
-fn encode_truncates_an_over_long_band_set_to_the_gpu_capacity() {
+fn encode_refuses_an_over_long_band_set_instead_of_truncating() {
+    let bands = |n: usize| -> Vec<AbsorptionBand> {
+        (0..n)
+            .map(|i| AbsorptionBand::new((450 + 10 * i) as f32, 5.0, 1.0))
+            .collect()
+    };
     let mut material = probe_material();
-    let too_many: Vec<AbsorptionBand> = (0..MAX_ABSORPTION_BANDS + 2)
-        .map(|i| AbsorptionBand::new((450 + 10 * i) as f32, 5.0, 1.0))
-        .collect();
-    material.absorption = AbsorptionTensor::isotropic(too_many);
+    material.absorption = AbsorptionTensor::isotropic(bands(MAX_ABSORPTION_BANDS + 2));
+    assert_eq!(
+        GpuGemMaterial::try_encode(&material).err(),
+        Some(GpuZoneDecline::TooManyBands)
+    );
+    assert!(!material.gpu_supported());
 
-    let gpu = GpuGemMaterial::encode(&material);
-
+    material.absorption = AbsorptionTensor::isotropic(bands(MAX_ABSORPTION_BANDS));
+    let gpu = GpuGemMaterial::try_encode(&material).expect("a full set fits");
     assert_eq!(gpu.o_ray_band_count as usize, MAX_ABSORPTION_BANDS);
     assert_eq!(gpu.e_ray_band_count as usize, MAX_ABSORPTION_BANDS);
     let last = &gpu.o_ray_bands[MAX_ABSORPTION_BANDS - 1];
@@ -179,4 +215,29 @@ fn encode_truncates_an_over_long_band_set_to_the_gpu_capacity() {
         last.center_nm,
         (450 + 10 * (MAX_ABSORPTION_BANDS - 1)) as f32
     );
+}
+
+/// The pipeline classifier runs before the `gpu_supported` routing check on some paths, so
+/// it must give a class for a material the GPU declines (kind only, no feature bits) instead of
+/// reaching the panic in `GpuGemMaterial::encode`. The probe is a uniaxial stone, so the class is
+/// exactly the uniaxial kind with no feature bit and no tables bit. Fails (panics) on a
+/// classifier that calls `encode`, and on one that lets a declined material carry feature bits.
+#[cfg(feature = "gpu")]
+#[test]
+fn classifying_a_declined_material_gives_its_kind_and_no_feature_bits() {
+    use crate::{
+        optics::tables::OpticsTables,
+        renderer::gpu::frame::{classify_material_with_tables, material_class},
+    };
+
+    let mut material = probe_material();
+    material.absorption = AbsorptionTensor::isotropic(
+        (0..MAX_ABSORPTION_BANDS + 2)
+            .map(|i| AbsorptionBand::new((450 + 10 * i) as f32, 5.0, 1.0))
+            .collect(),
+    );
+    assert!(!material.gpu_supported());
+    let class = classify_material_with_tables(&material, OpticsTables::Off);
+    assert_eq!(class & material_class::FEATURE_MASK, 0);
+    assert_eq!(class, material_class::UNIAXIAL);
 }

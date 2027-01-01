@@ -1,12 +1,11 @@
-//! Tests for the overall verdict: the levels for constructed inputs, what [`gather()`] reads off
-//! real designs. The fix tests (every fix gives the edit it promises as ONE undo step) are in
-//! the `fixes` child module and share the fixtures below; the meet-point and girdle-level
-//! reasons, and their snap fix, are in the `meets` child module.
+//! Tests for the overall verdict, including what [`gather()`] reads off real designs.
+//! The action tests exercise planning, applying the edit and undo. The `meets`
+//! tests cover the meet-point and girdle-level reasons.
 
 use super::{
     BRILLIANCE_CHECK_BELOW_PCT, BRILLIANCE_PROBLEM_BELOW_PCT, EXTINCTION_CHECK_PCT,
     EXTINCTION_PROBLEM_PCT, FixAction, Level, MAX_LISTED_WINDOWING_TIERS, ProportionFact, Reason,
-    ReasonKind, SolveFacts, TierWindowing, VerdictInputs, WINDOWING_CHECK_PCT,
+    ReasonKind, SolveFacts, TierWindowing, TiltWindowing, VerdictInputs, WINDOWING_CHECK_PCT,
     WINDOWING_CHECK_READS_TILT, WINDOWING_PROBLEM_PCT, WINDOWING_TILT_CHECK_PCT,
     WINDOWING_TILT_PROBLEM_PCT, evaluate, gather, measured::optics_reasons_with,
 };
@@ -17,9 +16,22 @@ use pleochroma_cut_core::{
 };
 use std::collections::BTreeSet;
 
+mod add_table;
+mod concave;
 mod fixes;
+mod fixtures;
 mod meets;
+mod optics;
+mod planes;
+mod proportions;
+mod snap;
+mod steepen;
+mod teeth;
 mod vanish_notice;
+mod walk;
+mod wording;
+
+use fixtures::deep_and_table;
 
 // ---------------------------------------------------------------------------------------
 // Fixtures
@@ -80,12 +92,21 @@ fn column(windowing: f32, brilliance: f32, extinction: f32) -> MetricColumn {
         windowing_pct: windowing,
         brilliance_pct: brilliance,
         extinction_pct: extinction,
+        extinct_by_head_pct: None,
     }
 }
 
 /// A sound stone's optics: little windowing, good brilliance, moderate extinction.
 fn sound_optics() -> MetricColumn {
     column(4.0, 70.0, 12.0)
+}
+
+/// A tilted windowing reading of `pct` percent taken at the small-tilt pose.
+fn tilt_at(pct: f32) -> TiltWindowing {
+    TiltWindowing {
+        tilt_deg: crate::ri_range::SMALL_TILT_DEG,
+        pct,
+    }
 }
 
 fn fractional(tier_index: usize, name: &str, requested: f64) -> ManufacturabilityWarning {
@@ -229,41 +250,67 @@ fn optical_thresholds_sit_on_the_named_constants() {
     let level_of = |optics: MetricColumn| evaluate(&closed().with_optics(Some(optics))).level;
     let base = sound_optics();
 
-    // Windowing: more than 15 % is a Check, more than 30 % a Problem.
+    // Windowing: more than 15 % is a Check, more than 28 % a Problem.
     let at = |windowing: f32| MetricColumn {
         windowing_pct: windowing,
         ..base
     };
+    assert_eq!(level_of(at(WINDOWING_CHECK_PCT.next_down())), Level::Good);
     assert_eq!(level_of(at(WINDOWING_CHECK_PCT)), Level::Good);
-    assert_eq!(level_of(at(WINDOWING_CHECK_PCT + 0.01)), Level::Check);
+    assert_eq!(level_of(at(WINDOWING_CHECK_PCT.next_up())), Level::Check);
+    assert_eq!(
+        level_of(at(WINDOWING_PROBLEM_PCT.next_down())),
+        Level::Check
+    );
     assert_eq!(level_of(at(WINDOWING_PROBLEM_PCT)), Level::Check);
-    assert_eq!(level_of(at(WINDOWING_PROBLEM_PCT + 0.01)), Level::Problem);
+    assert_eq!(
+        level_of(at(WINDOWING_PROBLEM_PCT.next_up())),
+        Level::Problem
+    );
     assert!((WINDOWING_CHECK_PCT - 15.0).abs() < f32::EPSILON);
-    assert!((WINDOWING_PROBLEM_PCT - 30.0).abs() < f32::EPSILON);
+    assert!((WINDOWING_PROBLEM_PCT - 28.0).abs() < f32::EPSILON);
 
     // Extinction.
     let at = |extinction: f32| MetricColumn {
         extinction_pct: extinction,
         ..base
     };
+    assert_eq!(level_of(at(EXTINCTION_CHECK_PCT.next_down())), Level::Good);
     assert_eq!(level_of(at(EXTINCTION_CHECK_PCT)), Level::Good);
-    assert_eq!(level_of(at(EXTINCTION_CHECK_PCT + 0.01)), Level::Check);
+    assert_eq!(level_of(at(EXTINCTION_CHECK_PCT.next_up())), Level::Check);
+    assert_eq!(
+        level_of(at(EXTINCTION_PROBLEM_PCT.next_down())),
+        Level::Check
+    );
     assert_eq!(level_of(at(EXTINCTION_PROBLEM_PCT)), Level::Check);
-    assert_eq!(level_of(at(EXTINCTION_PROBLEM_PCT + 0.01)), Level::Problem);
+    assert_eq!(
+        level_of(at(EXTINCTION_PROBLEM_PCT.next_up())),
+        Level::Problem
+    );
+    assert!((EXTINCTION_CHECK_PCT - 33.0).abs() < f32::EPSILON);
+    assert!((EXTINCTION_PROBLEM_PCT - 53.0).abs() < f32::EPSILON);
 
     // Brilliance: too LITTLE light is the problem.
     let at = |brilliance: f32| MetricColumn {
         brilliance_pct: brilliance,
         ..base
     };
+    assert_eq!(
+        level_of(at(BRILLIANCE_CHECK_BELOW_PCT.next_up())),
+        Level::Good
+    );
     assert_eq!(level_of(at(BRILLIANCE_CHECK_BELOW_PCT)), Level::Good);
     assert_eq!(
-        level_of(at(BRILLIANCE_CHECK_BELOW_PCT - 0.01)),
+        level_of(at(BRILLIANCE_CHECK_BELOW_PCT.next_down())),
+        Level::Check
+    );
+    assert_eq!(
+        level_of(at(BRILLIANCE_PROBLEM_BELOW_PCT.next_up())),
         Level::Check
     );
     assert_eq!(level_of(at(BRILLIANCE_PROBLEM_BELOW_PCT)), Level::Check);
     assert_eq!(
-        level_of(at(BRILLIANCE_PROBLEM_BELOW_PCT - 0.01)),
+        level_of(at(BRILLIANCE_PROBLEM_BELOW_PCT.next_down())),
         Level::Problem
     );
 }
@@ -297,7 +344,7 @@ fn the_windowing_check_ignores_the_tilt_while_the_constant_is_off() {
         let tilted = evaluate(
             &closed()
                 .with_optics(Some(column(9.0, 70.0, 12.0)))
-                .with_small_tilt_windowing(Some(40.0)),
+                .with_small_tilt_windowing(Some(tilt_at(40.0))),
         );
         assert_eq!(plain, tilted);
         assert_eq!(tilted.level, Level::Good);
@@ -306,7 +353,7 @@ fn the_windowing_check_ignores_the_tilt_while_the_constant_is_off() {
     // The same holds with the switch given explicitly.
     let optics = column(9.0, 70.0, 12.0);
     assert_eq!(
-        optics_reasons_with(&optics, Some(40.0), false),
+        optics_reasons_with(&optics, Some(tilt_at(40.0)), false),
         [] as [Reason; 0]
     );
     assert_eq!(
@@ -317,25 +364,34 @@ fn the_windowing_check_ignores_the_tilt_while_the_constant_is_off() {
 
 #[test]
 fn the_windowing_check_takes_the_larger_reading_when_the_constant_is_on() {
-    assert!((WINDOWING_TILT_CHECK_PCT - 15.0).abs() < f32::EPSILON);
-    assert!((WINDOWING_TILT_PROBLEM_PCT - 30.0).abs() < f32::EPSILON);
-    let level_of = |table_up: f32, tilted: Option<f32>| {
+    assert!((WINDOWING_TILT_CHECK_PCT - 16.0).abs() < f32::EPSILON);
+    assert!((WINDOWING_TILT_PROBLEM_PCT - 31.0).abs() < f32::EPSILON);
+    let level_of = |table_up: f32, tilted: Option<TiltWindowing>| {
         optics_reasons_with(&column(table_up, 70.0, 12.0), tilted, true)
             .first()
             .map(|found| found.level)
     };
     // The tilt reading is larger and past its Check limit.
-    assert_eq!(level_of(9.0, Some(22.0)), Some(Level::Check));
+    assert_eq!(level_of(9.0, Some(tilt_at(22.0))), Some(Level::Check));
     assert_eq!(
-        level_of(9.0, Some(WINDOWING_TILT_PROBLEM_PCT + 0.01)),
+        level_of(9.0, Some(tilt_at(WINDOWING_TILT_PROBLEM_PCT.next_up()))),
         Some(Level::Problem)
     );
     // On the limit is not past it.
-    assert_eq!(level_of(9.0, Some(WINDOWING_TILT_CHECK_PCT)), None);
-    // The tilt reading is smaller: the table-up figure decides, as before.
-    assert_eq!(level_of(20.0, Some(5.0)), Some(Level::Check));
-    assert_eq!(level_of(9.0, Some(5.0)), None);
-    // No tilt reading yet: the table-up figure decides, as before.
+    assert_eq!(level_of(9.0, Some(tilt_at(WINDOWING_TILT_CHECK_PCT))), None);
+    let below = WINDOWING_TILT_CHECK_PCT.next_down();
+    let above = WINDOWING_TILT_CHECK_PCT.next_up();
+    assert_eq!(level_of(9.0, Some(tilt_at(below))), None);
+    assert_eq!(level_of(9.0, Some(tilt_at(above))), Some(Level::Check));
+    let below = WINDOWING_TILT_PROBLEM_PCT.next_down();
+    assert_eq!(level_of(9.0, Some(tilt_at(below))), Some(Level::Check));
+    let on = WINDOWING_TILT_PROBLEM_PCT;
+    assert_eq!(level_of(9.0, Some(tilt_at(on))), Some(Level::Check));
+    // A tied or smaller tilt leaves the table-up figure in charge.
+    assert_eq!(level_of(30.0, Some(tilt_at(30.0))), Some(Level::Problem));
+    assert_eq!(level_of(20.0, Some(tilt_at(5.0))), Some(Level::Check));
+    assert_eq!(level_of(9.0, Some(tilt_at(5.0))), None);
+    // No tilt reading yet: the table-up figure decides.
     assert_eq!(level_of(20.0, None), Some(Level::Check));
     assert_eq!(level_of(9.0, None), None);
 }
@@ -352,26 +408,38 @@ fn the_sensing_limits_equal_the_verdict_check_limits() {
 #[test]
 fn the_tilted_sentence_names_the_tilt_and_gives_the_table_up_figure() {
     let optics = column(9.0, 70.0, 12.0);
-    let reasons = optics_reasons_with(&optics, Some(22.0), true);
+    let reasons = optics_reasons_with(&optics, Some(tilt_at(22.0)), true);
     assert_eq!(reasons.len(), 1, "{reasons:?}");
     assert_eq!(reasons[0].kind, ReasonKind::OpticalWindowing);
     assert_eq!(
         reasons[0].text,
-        "About 22 % of the stone leaks light straight out of the bottom when the stone is tilted by 10\u{b0} (windowing). Table up it is about 9 %."
+        "About 22 % of the face is a window when the stone is tilted by 10\u{b0}: you look straight through it (windowing). Table up it is about 9 %."
     );
 }
 
 #[test]
-fn the_table_up_sentence_is_unchanged_in_both_states() {
+fn the_table_up_sentence_is_the_same_in_both_states() {
     let optics = column(45.0, 70.0, 12.0);
-    let expected = "About 45 % of the stone leaks light straight out of the bottom (windowing).";
+    let expected = "About 45 % of the face is a window: you look straight through it (windowing).";
     for reads_tilt in [false, true] {
-        for tilted in [None, Some(10.0)] {
+        for tilted in [None, Some(tilt_at(10.0))] {
             let reasons = optics_reasons_with(&optics, tilted, reads_tilt);
             assert_eq!(reasons[0].text, expected);
             assert_eq!(reasons[0].level, Level::Problem);
         }
     }
+}
+
+#[test]
+fn the_brilliance_reason_speaks_of_light_through_the_stone() {
+    let reasons = optics_reasons_with(&column(4.0, 20.0, 12.0), None, false);
+    let [reason] = reasons.as_slice() else {
+        panic!("one reason: {reasons:?}");
+    };
+    assert_eq!(
+        reason.text,
+        "Only about 20 % of the light comes back through the stone to the eye with the table up."
+    );
 }
 
 #[test]
@@ -446,14 +514,15 @@ fn a_tier_with_an_old_style_name_is_called_by_its_standard_code() {
             .any(|text| text.starts_with("P1: an index position sits between gear teeth")),
         "{texts:?}"
     );
-    // Without the display names the reasons fall back to the names the findings carry.
+    // Without the display names the reasons fall back to the tier position, never the
+    // old-style name.
     inputs.tier_names.clear();
     let fallback = evaluate(&inputs);
     assert!(
         fallback
             .reasons
             .iter()
-            .any(|reason| reason.text.starts_with("3: at 38.0\u{b0}")),
+            .any(|reason| reason.text.starts_with("tier 3: at 38.0\u{b0}")),
         "{:?}",
         fallback.reasons
     );
@@ -528,6 +597,32 @@ fn a_fully_cut_away_tier_offers_removal_after_a_question() {
     assert!(question.starts_with("Remove Deep"), "{question}");
 }
 
+/// The sentence names what the check establishes (the facet does not reach the surface),
+/// not a cause (a later tier) it never establishes.
+#[test]
+fn a_vanishing_facet_is_told_as_not_reaching_the_surface() {
+    let mut inputs = closed();
+    for (warning, want) in [
+        (
+            vanishing(3, "Deep", 1, 1),
+            "its facet does not reach the stone's surface.",
+        ),
+        (
+            vanishing(3, "Deep", 4, 4),
+            "all 4 of its facets do not reach the stone's surface.",
+        ),
+        (
+            vanishing(3, "Deep", 1, 4),
+            "1 of 4 facets does not reach the stone's surface.",
+        ),
+    ] {
+        inputs.warnings = vec![warning];
+        let text = evaluate(&inputs).reasons[0].text.clone();
+        assert!(text.ends_with(want), "{text}");
+        assert!(!text.contains("later tier"), "{text}");
+    }
+}
+
 #[test]
 fn a_partly_cut_away_tier_offers_removal_only_when_the_facets_can_be_told_apart() {
     let mut inputs = closed();
@@ -576,7 +671,7 @@ fn only_proportions_outside_the_window_count() {
 fn an_unnamed_tier_reads_as_its_number() {
     let mut inputs = closed();
     inputs.warnings = vec![fractional(4, "  ", 2.5)];
-    assert!(evaluate(&inputs).reasons[0].text.starts_with("Tier 5:"));
+    assert!(evaluate(&inputs).reasons[0].text.starts_with("tier 5:"));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -669,26 +764,6 @@ fn a_pavilion_below_the_critical_angle_is_listed_and_fixable() {
 }
 
 #[test]
-fn a_crown_without_a_table_is_found() {
-    let with_table = brilliant();
-    let without = brilliant_keeping(&[
-        "Star",
-        "Crown Main",
-        "Upper Girdle",
-        "Girdle",
-        "Pavilion Main",
-        "Lower Girdle",
-        "Culet",
-    ]);
-    let solved = without.solve().expect("every tier is pinned");
-    let inputs = gather(&without, Some(&solved), 1.54, None);
-    assert!(inputs.missing_table);
-    assert_eq!(inputs.solve, SolveFacts::Closed);
-    let solved = with_table.solve().expect("every tier is pinned");
-    assert!(!gather(&with_table, Some(&solved), 1.54, None).missing_table);
-}
-
-#[test]
 fn a_fully_cut_away_tier_is_found_with_its_removal_offered() {
     let design = deep_and_table();
     let solved = design.solve().expect("must solve");
@@ -706,17 +781,4 @@ fn a_fully_cut_away_tier_is_found_with_its_removal_offered() {
             .as_deref()
             .is_some_and(|q| q.contains("Deep"))
     );
-}
-
-/// A crown facet "Deep" that a later, shallower table cuts away completely.
-fn deep_and_table() -> Design {
-    design_with(vec![
-        tier(
-            "Deep",
-            30.0,
-            MeetConstraint::ScaleReference(0.95),
-            &[0.0, 24.0, 48.0, 72.0],
-        ),
-        tier("T", 0.0, MeetConstraint::ScaleReference(0.2), &[]),
-    ])
 }

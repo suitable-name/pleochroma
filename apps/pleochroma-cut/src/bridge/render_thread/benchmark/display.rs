@@ -1,6 +1,6 @@
 //! The production display functions and framebuffer pool, called synchronously.
 
-use super::{measure, scene::checksum};
+use super::{PassNumber, measure, scene::checksum};
 use crate::bridge::{
     pixel_buffer::FramebufferTransfer,
     render_thread::denoise::{DenoiseScratch, FirstHitSnapshot},
@@ -8,8 +8,8 @@ use crate::bridge::{
 use glam::Vec3;
 use pleochroma::renderer::{
     denoise::{AtrousDenoiser, AtrousParams},
-    frame_denoise::denoise_and_tonemap_frame_with_params_into_cancellable,
-    tonemap::{live_cpu_budget, tonemap_to_rgba_into},
+    frame_denoise::denoise_and_tonemap_frame_with_params_threads_into_cancellable,
+    tonemap::{live_cpu_budget, tonemap_to_rgba_with_threads_into},
 };
 use serde_json::{Value, json};
 use std::{sync::atomic::AtomicBool, time::Instant};
@@ -49,10 +49,10 @@ impl Display {
         denoise: bool,
         converged: bool,
         id: usize,
-        pass: usize,
+        pass: PassNumber,
     ) -> (Value, Instant) {
         // Matches DisplayWork::fill: copy radiance always, guides only when consumed.
-        let ((), snapshot_ms) = measure(id, pass, "display_snapshot_copy", || {
+        let ((), snapshot_ms) = measure(id, Some(pass), "display_snapshot_copy", || {
             self.accum.clear();
             self.accum.extend_from_slice(snapshot.accum_buffer);
             self.depth.clear();
@@ -67,20 +67,21 @@ impl Display {
                     .extend_from_slice(snapshot.first_hit_path_sig);
             }
         });
+        // `0` is the machine's count: once converged the display uses every core.
         let display_threads = if converged {
-            usize::MAX
+            0
         } else {
             live_cpu_budget::partition().1
         };
-        let ((image, ready_at), display_ms) = live_cpu_budget::with_limit(display_threads, || {
-            measure(id, pass, "display_denoise_tonemap_framebuffer", || {
+        let ((image, ready_at), display_ms) =
+            measure(id, Some(pass), "display_denoise_tonemap_framebuffer", || {
                 if self.dimensions != (snapshot.width, snapshot.height) {
                     self.dimensions = (snapshot.width, snapshot.height);
                     self.transfer = FramebufferTransfer::new(snapshot.width, snapshot.height);
                 }
                 let image = self.transfer.fill_with(|rgba| {
                     if denoise {
-                        let _ = denoise_and_tonemap_frame_with_params_into_cancellable(
+                        let _ = denoise_and_tonemap_frame_with_params_threads_into_cancellable(
                             FirstHitSnapshot {
                                 width: snapshot.width,
                                 height: snapshot.height,
@@ -97,21 +98,22 @@ impl Display {
                                 filtered_buf: &mut self.filtered,
                             },
                             &AtrousParams::default(),
+                            display_threads,
                             rgba,
                             &AtomicBool::new(false),
                         );
                     } else {
-                        tonemap_to_rgba_into(
+                        tonemap_to_rgba_with_threads_into(
                             &self.accum,
                             1.0 / snapshot.current_sample_count.max(1) as f32,
+                            display_threads,
                             rgba,
                         );
                     }
                 });
                 (image, Instant::now())
-            })
-        });
-        let (validation, validation_ms) = measure(id, pass, "output_validation", || {
+            });
+        let (validation, validation_ms) = measure(id, Some(pass), "output_validation", || {
             json!({
                 "rgba_fnv1a64": checksum(bytemuck::cast_slice(image.as_slice())),
                 "finite_accumulation": self.accum.iter().all(|color| color.is_finite()),

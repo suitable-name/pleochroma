@@ -1,11 +1,12 @@
 import { Slider, LineEdit } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
-import { BodyColorEditorModel } from "../../models/body_color_editor.slint";
-import { EditorModel } from "../../models/editor.slint";
+import { BodyColorEditorModel, ColorEditorHost } from "../../models/body_color_editor.slint";
 import { ColorPicker } from "color_picker.slint";
 import { TipButton } from "../compact_controls.slint";
 import { TipBox, FieldCaption } from "../tip_box.slint";
 import { ChipToggle } from "../chip_toggle.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
 
 // One labelled slider with a readout: Tone, Saturation or Hue.
 component LchRow inherits HorizontalLayout {
@@ -31,6 +32,7 @@ component LchRow inherits HorizontalLayout {
             enabled: root.enabled;
             minimum: root.minimum;
             maximum: root.maximum;
+            step: 1;
             value <=> root.value;
             accessible-label: root.label;
             accessible-description: root.hint;
@@ -49,30 +51,38 @@ component LchRow inherits HorizontalLayout {
 }
 
 // Body-color editor: Tone (L*), Saturation (C*) and Hue (h) sliders, the hue/saturation/brightness
-// picker as an alternative input, a reachability badge, and swatches of the solved color at 3, 5
-// and 10 mm and at the stone's own path. The color depends on size, so the same pick is deeper
-// in a larger stone. State lives in `BodyColorEditorModel`, which Rust solves on a background
+// picker as an alternative input, a reachability badge, and swatches of the solved color in
+// stones 3, 5 and 10 mm wide and in the stone itself. The color depends on size, so the same
+// pick is deeper in a larger stone. State lives in `BodyColorEditorModel`, which Rust solves on a background
 // thread. `applied` fires after Rust stores the color; `cancelled` closes the editor unchanged.
-// The caller opens it with `BodyColorEditorModel.open_requested()`.
+// A host opens it with `BodyColorEditorModel.open_requested(its host)` and mounts it only while
+// `BodyColorEditorModel.open_host` names it.
 export component LchEditor inherits Rectangle {
     in property <bool> enabled: true;
+    // The place that shows this editor; its buttons name it.
+    in property <ColorEditorHost> host;
     // Tooltip of the Apply Color button; what the color applies to depends on the caller.
     in property <string> apply_hint: "Use this color for the design. It is one step you can undo.";
     callback applied();
     callback cancelled();
 
     property <bool> picker_open: false;
-    // The "Save as Variant..." name row is open, and the name typed in it.
-    property <bool> naming: false;
-    property <string> variant_name: "";
+    // The library is storing the colors of this editor, so nothing that changes them works. The
+    // material dialog's editor offers no save and stays usable.
+    property <bool> saving: BodyColorEditorModel.saving_variant && BodyColorEditorModel.can_save_variant;
 
-    // Saves the colors under the typed name. The name row closes and the editor is done only when
-    // Rust saved them; otherwise Rust reports why in a toast and the row stays open.
+    // Starts the save of the colors under the typed name. It closes nothing: Rust closes the name
+    // row and raises `variants_saved` once the colors are stored.
     function save_variant() {
-        if (root.variant_name != "" && BodyColorEditorModel.save_variant_requested(root.variant_name)) {
-            root.naming = false;
-            root.applied();
+        if (BodyColorEditorModel.variant_name != "" && !BodyColorEditorModel.saving_variant) {
+            BodyColorEditorModel.save_variant_requested(BodyColorEditorModel.variant_name);
         }
+    }
+
+    // What "Cancel" does, and Escape anywhere in the editor.
+    function cancel() {
+        BodyColorEditorModel.close_requested(root.host);
+        root.cancelled();
     }
 
     background: Theme.surface-sunken;
@@ -80,6 +90,30 @@ export component LchEditor inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border-dialog;
     height: content.preferred-height;
+
+    // Escape closes one thing: the open picker, else the open name row, else the editor. It never
+    // reaches the host; every other key goes on.
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                // The keyboard may be on a button outside the open part, such as "Hide Picker".
+                if root.picker_open && !root.saving {
+                    root.picker_open = false;
+                    tip-button-picker-open.focus();
+                } else if BodyColorEditorModel.naming && BodyColorEditorModel.can_save_variant {
+                    BodyColorEditorModel.naming = false;
+                    save_as.focus();
+                } else {
+                    root.cancel();
+                }
+                return accept;
+            }
+            return reject;
+        }
 
     content := VerticalLayout {
         padding: 8px;
@@ -107,21 +141,21 @@ export component LchEditor inherits Rectangle {
                     border-color: Theme.border-dialog;
                     accessible-role: AccessibleRole.image;
                     accessible-label: axis_label + " color";
-                    Tooltip { text: @markdown("\{BodyColorEditorModel.axis_hints[row]}"); }
+                    Tooltip { TooltipText { text: @markdown("\{BodyColorEditorModel.axis_hints[row]}"); } }
                 }
                 ChipToggle {
                     horizontal-stretch: 1;
                     text: axis_label + ": " + BodyColorEditorModel.axis_families[row];
                     hint: BodyColorEditorModel.axis_hints[row];
                     active: BodyColorEditorModel.axis_active == row;
-                    enabled: root.enabled;
+                    enabled: root.enabled && !root.saving;
                     toggled => { BodyColorEditorModel.axis_selected(row); }
                 }
             }
         }
 
         LchRow {
-            enabled: root.enabled;
+            enabled: root.enabled && !root.saving;
             label: "Tone";
             hint: "How light or dark the color is (CIE L*, 0 black to 100 white). A darker tone means more absorption.";
             minimum: 0.0;
@@ -131,7 +165,7 @@ export component LchEditor inherits Rectangle {
             moved => { BodyColorEditorModel.lch_edited(BodyColorEditorModel.tone, BodyColorEditorModel.chroma, BodyColorEditorModel.hue); }
         }
         LchRow {
-            enabled: root.enabled;
+            enabled: root.enabled && !root.saving;
             label: "Saturation";
             hint: "How rich the color is (CIE C*, 0 gray). Very rich colors are not all reachable at every size; the badge says so.";
             minimum: 0.0;
@@ -141,7 +175,7 @@ export component LchEditor inherits Rectangle {
             moved => { BodyColorEditorModel.lch_edited(BodyColorEditorModel.tone, BodyColorEditorModel.chroma, BodyColorEditorModel.hue); }
         }
         LchRow {
-            enabled: root.enabled;
+            enabled: root.enabled && !root.saving;
             label: "Hue";
             hint: "The basic color in degrees around the color wheel (CIE h): about 30 red, 90 yellow, 140 green, 260 blue.";
             minimum: 0.0;
@@ -151,7 +185,7 @@ export component LchEditor inherits Rectangle {
             moved => { BodyColorEditorModel.lch_edited(BodyColorEditorModel.tone, BodyColorEditorModel.chroma, BodyColorEditorModel.hue); }
         }
 
-        // The solved colour at each reference path.
+        // The solved color in stones of three sizes and in this one.
         HorizontalLayout {
             spacing: 6px;
             for swatch[index] in BodyColorEditorModel.swatches: VerticalLayout {
@@ -184,43 +218,63 @@ export component LchEditor inherits Rectangle {
             accessible-role: AccessibleRole.text;
         }
 
-        if root.picker_open: ColorPicker {
+        if root.picker_open && !root.saving: ColorPicker {
+            initial: BodyColorEditorModel.edited_color;
             apply_label: "Use";
             applied(c) => {
                 root.picker_open = false;
                 BodyColorEditorModel.picker_picked(c);
+                tip-button-picker-open.focus();
             }
-            cancelled => { root.picker_open = false; }
+            cancelled => {
+                root.picker_open = false;
+                tip-button-picker-open.focus();
+            }
         }
 
         // "Save as Variant...": name the colors being edited and keep them as a variant of this
         // material, listed under My Variants for every design of it.
-        if root.naming && BodyColorEditorModel.can_save_variant: HorizontalLayout {
+        if BodyColorEditorModel.naming && BodyColorEditorModel.can_save_variant: HorizontalLayout {
             spacing: 6px;
             TipBox {
                 horizontal-stretch: 1;
                 hint: "The name of the variant, for example Padparadscha. Enter saves it.";
                 LineEdit {
                     min-width: 0px;
-                    text <=> root.variant_name;
+                    text <=> BodyColorEditorModel.variant_name;
+                    read-only: root.saving;
                     placeholder-text: "Variant Name";
                     accessible-label: "Variant Name";
                     init => { self.focus(); self.select-all(); }
-                    changed has-focus => { EditorModel.text_focus = self.has-focus; }
-                    accepted => { root.save_variant(); }
+                    accepted => {
+                        KeyboardModel.take_enter();
+                        root.save_variant();
+                    }
+                    key-pressed(event) => {
+                        if event.text == Key.Escape {
+                            BodyColorEditorModel.naming = false;
+                            save_as.focus();
+                            return accept;
+                        }
+                        return reject;
+                    }
                 }
             }
             TipButton {
-                enabled: root.enabled && root.variant_name != "";
-                text: "Save";
-                hint: root.variant_name == "" ? "Type a name first." : "Save these colors as a variant of this material and use it on this design. It is one step you can undo.";
+                // Also off while the colors are being matched or the match failed.
+                enabled: root.enabled && !root.saving && BodyColorEditorModel.variant_name != "" && BodyColorEditorModel.has_solution && !BodyColorEditorModel.busy;
+                text: root.saving ? "Saving..." : "Save";
+                hint: BodyColorEditorModel.variant_name == "" ? "Type a name first." : (BodyColorEditorModel.has_solution ? "Save these colors as a variant of this material and use it on this design. It is one step you can undo." : "Wait for the color to finish matching, then save it.");
                 primary: true;
                 clicked => { root.save_variant(); }
             }
             TipButton {
                 text: "Cancel";
                 hint: "Do not save a variant.";
-                clicked => { root.naming = false; }
+                clicked => {
+                    BodyColorEditorModel.naming = false;
+                    save_as.focus();
+                }
             }
         }
 
@@ -229,18 +283,18 @@ export component LchEditor inherits Rectangle {
         HorizontalLayout {
             spacing: 6px;
             tip-button-picker-open := TipButton {
+                enabled: !root.saving;
                 text: root.picker_open ? "Hide Picker" : "Use Picker...";
                 hint: "Choose the color with the hue, saturation and brightness picker instead; the sliders then show its tone, saturation and hue.";
                 clicked => { root.picker_open = !root.picker_open; }
             }
-            if BodyColorEditorModel.can_save_variant: TipButton {
-                enabled: root.enabled && BodyColorEditorModel.has_solution && !BodyColorEditorModel.busy && !root.naming;
+            // Always built, so the name row can give it the keyboard back.
+            save_as := TipButton {
+                visible: BodyColorEditorModel.can_save_variant;
+                enabled: BodyColorEditorModel.can_save_variant && root.enabled && !root.saving && BodyColorEditorModel.has_solution && !BodyColorEditorModel.busy && !BodyColorEditorModel.naming;
                 text: "Save as Variant...";
                 hint: "Keep these colors under a name as a variant of this material, to pick again for any design of it. The material itself and its other designs do not change.";
-                clicked => {
-                    root.variant_name = BodyColorEditorModel.suggest_variant_name();
-                    root.naming = true;
-                }
+                clicked => { BodyColorEditorModel.suggest_variant_name(); }
             }
             Rectangle { horizontal-stretch: 1; }
         }
@@ -250,18 +304,20 @@ export component LchEditor inherits Rectangle {
             TipButton {
                 text: "Cancel";
                 hint: "Close the editor without applying a color.";
-                clicked => { root.cancelled(); }
+                clicked => { root.cancel(); }
             }
             TipButton {
-                enabled: root.enabled && BodyColorEditorModel.has_solution && !BodyColorEditorModel.busy;
+                enabled: root.enabled && !root.saving && BodyColorEditorModel.has_solution && !BodyColorEditorModel.busy;
                 text: "Apply Color";
                 hint: root.apply_hint;
                 primary: true;
                 clicked => {
-                    BodyColorEditorModel.apply_requested();
-                    root.applied();
+                    BodyColorEditorModel.apply_requested(root.host);
+                    // A refused press keeps the editor open beside its message.
+                    if BodyColorEditorModel.open_host != root.host { root.applied(); }
                 }
             }
         }
+    }
     }
 }

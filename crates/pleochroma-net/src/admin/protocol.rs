@@ -21,10 +21,18 @@
 //! [`AdminRequest::Subscribe`] starts the push stream: [`AdminPush::Status`] at most once a
 //! second and only when something changed, [`AdminPush::Event`], [`AdminPush::Log`] at the
 //! subscribed level, and a [`AdminPush::Heartbeat`] every [`HEARTBEAT_INTERVAL`].
+//!
+//! # The log stream
+//!
+//! Each [`LogLine`] carries the id of the coordinator's run and a sequence number that grows for
+//! every line of that run. A subscription names the last line the administrator holds
+//! (`after`); the coordinator then sends only the lines after it. When the run id of the cursor
+//! is not the coordinator's own (it restarted), the administrator gets the whole backlog and
+//! starts its own copy again.
 
 use super::status::{
-    CoordinatorEvent, CoordinatorStatus, IssuedToken, JobId, LogLevel, LogLine, SettingsPatch,
-    TokenId, WorkerId,
+    CoordinatorEvent, CoordinatorStatus, IssuedToken, JobId, LogCursor, LogLevel, LogLine,
+    SettingsPatch, TokenId,
 };
 use crate::messages::{PeerRole, error_codes};
 use serde::{Deserialize, Serialize};
@@ -72,6 +80,10 @@ pub enum AdminRequest {
         status_ms: u32,
         /// The least severe log level to push, or `None` for no log lines.
         level: Option<LogLevel>,
+        /// The last log line the administrator already holds. The coordinator sends only the
+        /// lines after it, so a reconnect does not send the backlog again. `None`, or a cursor
+        /// of another run of the coordinator (it restarted), sends the whole backlog.
+        after: Option<LogCursor>,
     },
     /// Ask for one status snapshot now.
     Status {
@@ -125,12 +137,17 @@ pub enum AdminRequest {
         /// The job.
         id: JobId,
     },
-    /// Disconnect a joined render computer.
+    /// Disconnect a joined render computer (every connection it has open). It may rejoin.
+    ///
+    /// A render computer is named by its certificate fingerprint, never by its label: two
+    /// computers can carry the same label. Renaming a render computer and removing its
+    /// access are [`AdminRequest::Rename`] and [`AdminRequest::Revoke`] with the same
+    /// fingerprint, under the same permission as for any device.
     DisconnectWorker {
         /// Names the response.
         req_id: u64,
-        /// The render computer's registry id.
-        id: WorkerId,
+        /// The certificate fingerprint, 64 lowercase hex characters.
+        fingerprint: String,
     },
     /// Change the safe settings.
     ApplySettings {
@@ -255,15 +272,16 @@ impl std::error::Error for AdminError {}
 ///
 /// Variant order is wire-load-bearing: append only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)] // `Status` mirrors the push; replies are rare and short-lived
 pub enum AdminReply {
     /// Done, nothing to return (`Subscribe`, `CancelToken`, `Revoke`, `Rename`, `CancelJob`,
     /// `DeleteJob`, `DisconnectWorker`, `ApplySettings`, `Restart`).
     Done,
     /// The new pairing code (the answer to `IssueToken`). Secret: handle with care.
     Token(IssuedToken),
-    /// A status snapshot (the answer to `Status`).
-    Status(CoordinatorStatus),
+    /// A status snapshot (the answer to `Status`). Boxed so this enum stays as small as its
+    /// other variants; a box is encoded exactly as its content, so the wire form is the same
+    /// (`a_boxed_status_is_encoded_as_the_status_itself`).
+    Status(Box<CoordinatorStatus>),
     /// One piece of a job picture (the answer to `FetchResult`). Pieces arrive in order;
     /// the one with `last == true` ends the transfer.
     ResultChunk {
@@ -284,10 +302,10 @@ pub enum AdminReply {
 ///
 /// Variant order is wire-load-bearing: append only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)] // `Status` is the contract's shape; one lives at a time
 pub enum AdminPush {
-    /// A status snapshot: at most once a second, and only when it changed.
-    Status(CoordinatorStatus),
+    /// A status snapshot: at most once a second, and only when it changed. Boxed like
+    /// [`AdminReply::Status`], with the same wire form.
+    Status(Box<CoordinatorStatus>),
     /// Something happened.
     Event(CoordinatorEvent),
     /// A log line at or above the subscribed level.
@@ -342,11 +360,13 @@ mod tests {
                 req_id: 1,
                 status_ms: 1000,
                 level: Some(LogLevel::Info),
+                after: Some(LogCursor { run: 77, seq: 4 }),
             },
             AdminRequest::Subscribe {
                 req_id: 2,
                 status_ms: 2500,
                 level: None,
+                after: None,
             },
             AdminRequest::Status { req_id: 3 },
             AdminRequest::IssueToken {
@@ -377,7 +397,7 @@ mod tests {
             },
             AdminRequest::DisconnectWorker {
                 req_id: 10,
-                id: WorkerId(4),
+                fingerprint: "ef".repeat(32),
             },
             AdminRequest::ApplySettings {
                 req_id: 11,
@@ -400,13 +420,15 @@ mod tests {
         let status =
             CoordinatorStatus::minimal("Studio PC", "0.12.0", 45, CoordinatorState::Running);
         vec![
-            AdminPush::Status(status.clone()),
+            AdminPush::Status(Box::new(status.clone())),
             AdminPush::Event(CoordinatorEvent::AdminAction {
                 who: "Laptop (ab12cd34)".to_string(),
                 action: "revoke".to_string(),
                 target: "S23".to_string(),
             }),
             AdminPush::Log(LogLine {
+                run: 77,
+                seq: 5,
                 time: 5,
                 level: LogLevel::Warn,
                 target: "serve".to_string(),
@@ -420,10 +442,31 @@ mod tests {
                     id: TokenId(3),
                     token: "TOKEN".to_string(),
                     link: "pleochroma://pair?t=TOKEN".to_string(),
-                    expires_at: 600,
+                    name: "Attic PC".to_string(),
+                    expires_in_secs: 180,
                 }),
             ),
-            AdminPush::ok(3, AdminReply::Status(status)),
+            AdminPush::Event(CoordinatorEvent::TokenClaimed {
+                id: Some(TokenId(3)),
+                role: PeerRole::Worker,
+                fingerprint: "ab".repeat(32),
+                peer: "10.0.0.2:4000".parse().unwrap(),
+            }),
+            AdminPush::Event(CoordinatorEvent::TokenClaimed {
+                id: None,
+                role: PeerRole::Viewer,
+                fingerprint: "cd".repeat(32),
+                peer: "10.0.0.3:4000".parse().unwrap(),
+            }),
+            AdminPush::err(
+                14,
+                AdminError::new(error_codes::REQUEST_IN_FLIGHT, "Try again in a moment."),
+            ),
+            AdminPush::err(
+                15,
+                AdminError::new(error_codes::JOB_STORE_FAILED, "The job store failed."),
+            ),
+            AdminPush::ok(3, AdminReply::Status(Box::new(status))),
             AdminPush::ok(
                 13,
                 AdminReply::ResultChunk {
@@ -449,6 +492,37 @@ mod tests {
             let back: AdminRequest = postcard::from_bytes(&bytes).unwrap();
             assert_eq!(back, request);
         }
+    }
+
+    /// A subscription carries the last log line the administrator holds, and the line carries
+    /// its run and sequence number.
+    #[test]
+    fn a_subscription_carries_the_log_cursor_and_a_line_its_sequence() {
+        let line = LogLine {
+            run: 9,
+            seq: 12,
+            time: 1,
+            level: LogLevel::Info,
+            target: "t".to_string(),
+            message: "m".to_string(),
+        };
+        let subscribe = AdminRequest::Subscribe {
+            req_id: 1,
+            status_ms: 1000,
+            level: Some(LogLevel::Debug),
+            after: Some(line.cursor()),
+        };
+        let mut wire = Vec::new();
+        write_message(&mut wire, &subscribe).unwrap();
+        let back: AdminRequest = read_control_message(&mut wire.as_slice()).unwrap();
+        assert_eq!(back, subscribe);
+        assert!(matches!(
+            back,
+            AdminRequest::Subscribe {
+                after: Some(LogCursor { run: 9, seq: 12 }),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -536,20 +610,21 @@ mod tests {
                 id: TokenId(3),
                 token: "SECRET-TOKEN".to_string(),
                 link: "pleochroma://pair?t=SECRET-TOKEN".to_string(),
-                expires_at: 0,
+                name: "Attic PC".to_string(),
+                expires_in_secs: 0,
             }),
         );
         assert!(!format!("{push:?}").contains("SECRET"));
     }
 
-    /// A status the readers would refuse is refused at the sender: every control reader stops
-    /// at one MiB, so a larger frame would cost the administrator its connection.
+    /// a status the readers would refuse is refused at the sender: every control reader
+    /// stops at one MiB, so a larger frame would cost the administrator its connection.
     #[test]
     fn a_status_over_the_control_limit_is_refused_when_it_is_written() {
         let mut status =
             CoordinatorStatus::minimal("Studio PC", "0.12.0", 45, CoordinatorState::Running);
         status.warnings = vec!["w".repeat(1024); 1100];
-        let push = AdminPush::Status(status);
+        let push = AdminPush::Status(Box::new(status));
 
         let mut wire = Vec::new();
         let err = crate::messages::write_control_message(&mut wire, &push).unwrap_err();
@@ -564,16 +639,34 @@ mod tests {
         );
         assert!(wire.is_empty(), "nothing is written before the refusal");
 
-        let small = AdminPush::Status(CoordinatorStatus::minimal(
+        let small = AdminPush::Status(Box::new(CoordinatorStatus::minimal(
             "Studio PC",
             "0.12.0",
             45,
             CoordinatorState::Running,
-        ));
+        )));
         crate::messages::write_control_message(&mut wire, &small).unwrap();
         assert_eq!(
             read_control_message::<_, AdminPush>(&mut wire.as_slice()).unwrap(),
             small
         );
+    }
+
+    /// A box adds nothing to the wire form: the push is its variant index (0) followed by the
+    /// status's own bytes, and the reply is its index (2) followed by the same bytes. The
+    /// variants were boxed to drop a lint exception, with no change on the wire.
+    #[test]
+    fn a_boxed_status_is_encoded_as_the_status_itself() {
+        let status =
+            CoordinatorStatus::minimal("Studio PC", "0.12.0", 45, CoordinatorState::Running);
+        let own = postcard::to_allocvec(&status).unwrap();
+
+        let push = postcard::to_allocvec(&AdminPush::Status(Box::new(status.clone()))).unwrap();
+        assert_eq!(push[0], 0, "Status is the first push variant");
+        assert_eq!(&push[1..], own.as_slice());
+
+        let reply = postcard::to_allocvec(&AdminReply::Status(Box::new(status))).unwrap();
+        assert_eq!(reply[0], 2, "Status is the third reply variant");
+        assert_eq!(&reply[1..], own.as_slice());
     }
 }

@@ -95,11 +95,17 @@ impl TierDesignFeatures {
     /// Panics if an internal caller violates the suffix-width invariant.
     #[must_use]
     pub fn to_feature_vector(&self) -> Vec<f32> {
-        assert!(self.valid_width(), "invalid design tier suffix width");
-        let mut values = self.static_features.to_vec();
-        values.resize(TIER_STATIC_DIM, 0.0);
-        values.extend([self.current_mast, self.current_anchor]);
+        let mut values = Vec::with_capacity(Self::FEATURE_DIM);
+        self.append_features(&mut values);
         values
+    }
+
+    pub(super) fn append_features(&self, out: &mut Vec<f32>) {
+        assert!(self.valid_width(), "invalid design tier suffix width");
+        let end = out.len() + TIER_STATIC_DIM;
+        out.extend_from_slice(&self.static_features);
+        out.resize(end, 0.0);
+        out.extend([self.current_mast, self.current_anchor]);
     }
 }
 
@@ -152,11 +158,17 @@ impl GlobalDesignFeatures {
     /// Panics if an internal caller violates the suffix-width invariant.
     #[must_use]
     pub fn to_feature_vector(&self) -> Vec<f32> {
-        assert!(self.valid_width(), "invalid design global suffix width");
-        let mut values = self.features.to_vec();
-        values.resize(rough::GLOBAL_DESIGN_DIM, 0.0);
-        values.push(self.current_width_ratio);
+        let mut values = Vec::with_capacity(Self::FEATURE_DIM);
+        self.append_features(&mut values);
         values
+    }
+
+    pub(super) fn append_features(&self, out: &mut Vec<f32>) {
+        assert!(self.valid_width(), "invalid design global suffix width");
+        let end = out.len() + rough::GLOBAL_DESIGN_DIM;
+        out.extend_from_slice(&self.features);
+        out.resize(end, 0.0);
+        out.push(self.current_width_ratio);
     }
 }
 
@@ -176,13 +188,13 @@ pub fn validate_design_representation(design: &Design) -> Result<(), String> {
     let resolver = MeetNameResolver::new(&inputs);
     let scale_mm = target_scale_mm(design);
     for (index, tier) in design.tiers.iter().enumerate() {
-        if let Some(target) = design.tier_target(index) {
-            if !target.is_usable() {
-                return Err(format!(
-                    "tier {index} carries an unusable target ({target:?}): its value must be \
-                     finite and above zero"
-                ));
-            }
+        if let Some(target) = design.tier_target(index)
+            && !target.is_usable()
+        {
+            return Err(format!(
+                "tier {index} carries an unusable target ({target:?}): its value must be \
+                 finite and above zero"
+            ));
         }
         program::orbit(
             design,
@@ -354,8 +366,7 @@ fn tier_context(
             FacetSide::Pavilion => -1.0,
         }),
         hinge.map_or(0.0, |h| flag(h.wall_edge)),
-        (design.meta.gear_reference_angle / f64::from(design.meta.gear_teeth.unsigned_abs()))
-            as f32,
+        (design.meta.gear_index_offset / f64::from(design.meta.gear_teeth.unsigned_abs())) as f32,
         (design.cheater_offset_deg(index).unwrap_or(0.0) / 360.0) as f32,
         design.meta.gear_teeth as f32 / 720.0,
         orbit.len() as f32 / MAX_ORBIT_POSITIONS as f32,

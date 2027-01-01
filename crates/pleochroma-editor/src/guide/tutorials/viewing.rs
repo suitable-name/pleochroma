@@ -9,12 +9,12 @@
 //! - `library`: importing designs, searching and filtering the library, loading a design from
 //!   it, and the Rough Planner.
 //! - `surface_finish` and `render_effects`: the grade of a tier's polish, the direction of its
-//!   scratches, silk, play-of-color and per-ray curves (helpers and goals in `effects_common`).
+//!   scratches, silk, play-of-color and per-ray curves (goals in `effects_common`).
 //! - `color_variants`: picking, making and saving a color variant, and coloring the zones of a
 //!   color pattern from variants.
 //! - `stone_effects`, `optical`, `render_jobs`, `crystal_axis`, `crystal_axis_rough` and
-//!   `rough_color`: the Stone tab's effects, optical diagnostics, render jobs, the crystal axis
-//!   in the editor and in the Rough Planner, and rough color.
+//!   `ametrine`: the Stone tab's effects, optical diagnostics, render jobs, the crystal axis
+//!   in the editor and in the Rough Planner, and the built-in Ametrine material.
 //! - `app`: the Simple | Advanced switch, high contrast, the interface scale, larger handles,
 //!   the command palette, the keyboard, the manual and the glossary.
 //!
@@ -25,14 +25,15 @@
 //! the result counts. The tests in `viewing_tests` play every lesson in a real `EditorSession`:
 //! each step's goal is false before the learner's action and true after it.
 //!
-//! A lesson about a dialog (Preferences, the Material Editor, the Rough Planner) cannot show its
-//! own panel while the dialog is open, so the step that sends the learner there carries every
-//! instruction it needs and waits for the one event the dialog raises. The next step is read
-//! once the dialog is closed.
+//! The guide panel stays on screen beside an open dialog (Preferences, the Material Editor)
+//! unless the window is too narrow for both, and the Rough Planner is a window of its own. So
+//! the step that sends the learner there carries every instruction it needs and waits for the
+//! one event the dialog raises. The next step is read once the dialog is closed.
 
+mod ametrine;
 mod app;
 mod color_variants;
-mod crystal_axis;
+pub mod crystal_axis;
 mod crystal_axis_rough;
 mod effects_common;
 mod library;
@@ -42,12 +43,14 @@ mod planner;
 mod render;
 mod render_effects;
 mod render_jobs;
-mod rough_color;
 mod solid;
 mod stone_effects;
 mod surface_finish;
 
-use crate::guide::{EIGHT_FOLD_INDICES, Goal, GoalContext, Group, Guide, same_index_set};
+use crate::guide::{
+    EIGHT_FOLD_INDICES, Goal, GoalContext, Group, Guide, GuideStep, Perform, same_index_set,
+    tier_position,
+};
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{ConstraintTier, Design};
 
@@ -105,8 +108,8 @@ const ANGLE_SLACK_DEG: f64 = 0.05;
 /// snap to a hundredth).
 const MAST_SLACK: f64 = 0.005;
 
-/// Undo only: the Solid viewport and its pills are never locked, so a lesson about them keeps
-/// every other panel still and leaves Undo for a slip.
+/// Undo only: the Solid viewport and its view buttons are never locked, so a lesson about them
+/// keeps every other panel still and leaves Undo for a slip.
 const VIEWPORT: &[Group] = &[Group::History];
 
 /// [`VIEWPORT`] with the tier table, for a lesson that also picks a row.
@@ -115,25 +118,29 @@ const VIEWPORT_TABLE: &[Group] = &[Group::TierTable, Group::History];
 /// [`VIEWPORT`] with the view tabs (the Design place and the catalogue tabs).
 const VIEWPORT_TABS: &[Group] = &[Group::ViewTabs, Group::History];
 
+/// [`VIEWPORT_TABS`] with the file operations, for a step that opens the picture export.
+const VIEWPORT_TABS_FILES: &[Group] = &[Group::ViewTabs, Group::FileOps, Group::History];
+
 /// File operations (Save, Open, Load Selected, the export menu) and Undo.
 const FILES: &[Group] = &[Group::FileOps, Group::History];
 
 /// The Advanced controls (cutting mode, Preferences, the Simple | Advanced switch) and Undo.
 const ADVANCED: &[Group] = &[Group::Advanced, Group::History];
 
-/// Every viewing, output, library and app tutorial, in the order the browser lists them.
+/// Every viewing, output, library and app tutorial, in registration order. The browser groups
+/// them by `guide::curriculum`.
 #[must_use]
 pub fn guides() -> Vec<Guide> {
     let mut guides = Vec::new();
     guides.extend(solid::guides());
     guides.extend(render::guides());
     guides.extend(stone_effects::guides());
-    guides.push(optical::guide());
+    guides.extend(optical::guides());
     guides.extend(output::guides());
     guides.extend(render_jobs::guides());
     guides.extend(library::guides());
     guides.extend(planner::guides());
-    guides.extend(rough_color::guides());
+    guides.extend(ametrine::guides());
     guides.extend(crystal_axis::guides());
     guides.extend(crystal_axis_rough::guides());
     guides.extend(surface_finish::guides());
@@ -153,9 +160,23 @@ fn event(name: &str) -> Goal {
     Goal::Event(name.to_owned())
 }
 
+/// The click on Path-Traced that every lesson asking for the traced picture shares.
+///
+/// The group of view buttons has no caption of its own, so a lesson names the buttons by their
+/// text and their place; in a narrow window the button reads "Path".
+pub const CLICK_PATH_TRACED: &str = "Click [[Path-Traced]] among the view buttons at the top left of the picture (it reads Path in a narrow window), and give the picture a moment to settle.";
+
+/// The look-for line of the shared Path-Traced step: the view buttons show the tracer chosen,
+/// beside the Solid layer or on its own.
+pub const PATH_TRACED_CHECK: &str = "The picture shows the stone lit with traced light, and the view buttons show Path-Traced as chosen, with Solid chosen as well or on its own.";
+
+/// The explanation of the shared Path-Traced step: the Solid view is flat-shaded, and the
+/// traced picture measures the light in the stone.
+pub const PATH_TRACED_WHY: &str = "The Solid view is flat-shaded and shows neither the color of the material nor its effects. From Solid, the click gives Solid and Path-Traced, which shows them too; click Solid to turn the flat layer off. The traced picture also measures the light in the stone, so the verdict can turn to Problem and a red banner can appear for a stone that loses much light. That is the verdict at work, not an error in this lesson.";
+
 /// The Path-Traced picture shows alone (view mode 1) or with the Solid layer (mode 2).
 ///
-/// The view pills are toggles: from Solid, one click on Path-Traced gives both layers, so a
+/// The view buttons are toggles: from Solid, one click on Path-Traced gives both layers, so a
 /// step that says "Click Path-Traced" must accept both modes.
 fn path_traced_view() -> Goal {
     Goal::Any(vec![Goal::ViewMode(1), Goal::ViewMode(2)])
@@ -167,13 +188,49 @@ fn ray_traced_view() -> Goal {
     Goal::Any(vec![Goal::ViewMode(4), Goal::ViewMode(5)])
 }
 
+/// The row of the tier called `name` (case and surrounding spaces do not matter).
+fn tier_row(design: &Design, name: &str) -> Option<usize> {
+    tier_position(design, name)
+}
+
 /// The tier called `name` (case and surrounding spaces do not matter).
 fn tier_called<'a>(design: &'a Design, name: &str) -> Option<&'a ConstraintTier> {
-    design.tiers.iter().find(|tier| {
-        tier.names()
-            .iter()
-            .any(|known| known.trim().eq_ignore_ascii_case(name.trim()))
-    })
+    tier_row(design, name).and_then(|at| design.tiers.get(at))
+}
+
+/// The Stone tab's controls (the `DesignSettings` group gates them) and Undo.
+const EFFECTS: &[Group] = &[Group::DesignSettings, Group::History];
+
+/// The step that picks `material` in the Stone tab (the step every materials lesson opens its
+/// action steps with).
+fn pick_material(material: &str, intro: &'static str, why: &'static str) -> GuideStep {
+    GuideStep::new(format!("Choose {material}"), intro)
+        .actions([
+            "Open the [[Stone]] tab of the side panel ([[View]] > [[Stone Properties...]], or Ctrl+Alt+1)."
+                .to_owned(),
+            format!("Set [[Material]] to {material}. It applies at once."),
+        ])
+        .check(format!("The Stone tab shows {material}."))
+        .why(why)
+        .goal(
+            Goal::Material(material.to_owned()),
+            format!("the material set to {material}"),
+        )
+        .highlight("stone_tab")
+        .allow(EFFECTS)
+}
+
+/// The step that switches the Path-Traced view on, where the color of the material and its
+/// effects show.
+fn path_traced(intro: &'static str) -> GuideStep {
+    GuideStep::new("Look at it in Path-Traced", intro)
+        .actions([CLICK_PATH_TRACED])
+        .check(PATH_TRACED_CHECK)
+        .why(PATH_TRACED_WHY)
+        .goal(path_traced_view(), "The Path-Traced view")
+        .perform(Perform::ViewMode(1))
+        .highlight("view_modes")
+        .allow(VIEWPORT)
 }
 
 /// The tier of the design that stands for `original`, if the learner has not renamed or deleted
@@ -223,7 +280,7 @@ fn rich_untouched(ctx: &GoalContext<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EditorSession, templates::template_spec};
+    use crate::{EditorSession, loading::naming::name_tokens, templates::template_spec};
     use pleochroma_cut_core::MaterialSelection;
     use std::time::Duration;
 
@@ -238,7 +295,7 @@ mod tests {
             .design
             .tiers
             .iter()
-            .position(|tier| tier.names().iter().any(|known| known.trim() == name))
+            .position(|tier| name_tokens(&tier.name).any(|known| known == name))
             .unwrap_or_else(|| panic!("no tier is called {name:?}"))
     }
 
@@ -287,6 +344,19 @@ mod tests {
         assert!(!depth_moved(&ctx));
         assert!(!index_moved(&ctx));
         assert!(rich_untouched(&ctx));
+    }
+
+    #[test]
+    fn the_shared_path_step_names_no_lesson_specific_effect() {
+        let step = path_traced("x");
+        for text in [&step.check, &step.why] {
+            for lesson_specific in ["silk", "polish", "colors you chose"] {
+                assert!(
+                    !text.contains(lesson_specific),
+                    "the shared Path-Traced step names {lesson_specific:?}: {text}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -353,9 +423,13 @@ mod tests {
         let session = rich_session();
         let mut design = session.design.clone();
         let at = row(&session, "Crown Main");
+        let legacy = " Tier / Crown Main // ";
+        design.tiers[at].name = legacy.to_owned();
         design.tiers[at].angle_deg = 50.0;
         assert!(angle_moved(&GoalContext::new(&design)));
         assert!(tier_called(&design, " crown main ").is_some());
         assert!(tier_called(&design, "No Such Tier").is_none());
+        assert!(tier_called(&design, " ").is_none());
+        assert_eq!(design.tiers[at].name, legacy);
     }
 }

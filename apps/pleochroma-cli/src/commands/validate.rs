@@ -14,21 +14,22 @@
 
 use super::{deliver, key_values, list_block, open};
 use crate::{
-    args::{ValidateArgs, lighting_name},
+    args::ValidateArgs,
     format::{INDEX_DECIMALS, PERCENT_DECIMALS, fixed, json_number, json_text},
     load::Loaded,
     materials::{Catalogue, resolve_scoring},
     outcome::{CliError, CommandResult, EXIT_OK, EXIT_PROBLEM},
     stone::{Closure, analyze},
 };
-use pleochroma_cut_core::Design;
+use pleochroma::color::metrics::FIGURE_MODEL_VERSION;
+use pleochroma_cut_core::{AlignedMasts, Design};
 use pleochroma_editor::{
     retarget::{
         metrics::{MetricColumn, measure_column_with_finishes},
         plan::tier_display_names,
     },
     solve_policy::design_to_gpu_planes_from_solved,
-    verdict::{FixAction, Level, Reason, ReasonKind, Verdict, evaluate, gather},
+    verdict::{FixAction, Level, Reason, ReasonKind, SolveFacts, Verdict, evaluate, gather},
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -52,7 +53,6 @@ struct Report {
     optics: Option<MetricColumn>,
     material: Option<String>,
     n_d: f64,
-    lighting: &'static str,
     notes: Vec<String>,
 }
 
@@ -87,30 +87,31 @@ fn judge(loaded: &Loaded, catalogue: &Catalogue, args: &ValidateArgs) -> Result<
         n_d
     };
     // A solve that left a tier unplaced has no stone to read: it is judged as not solved.
-    let solved = if analysis.closure == Closure::NotSolved {
-        None
-    } else {
-        analysis.solved.as_deref()
+    let solved = match analysis.closure {
+        Closure::NotSolved | Closure::Incomplete(_) => None,
+        Closure::Closed | Closure::Unbounded | Closure::Degenerate => analysis.solved.as_deref(),
     };
-    let inputs = gather(design, solved, n_d, analysis.failure.as_deref());
+    let mut inputs = gather(design, solved, n_d, analysis.failure.as_deref());
+    if let Closure::Incomplete(reason) = analysis.closure {
+        inputs.solve = SolveFacts::Incomplete(reason);
+    }
     let optics = match (&scoring, solved) {
-        (Some(scoring), Some(solved)) if analysis.is_closed() => {
-            // Sized by the design's girdle diameter, like the render.
-            let gpu_planes = design_to_gpu_planes_from_solved(design, solved);
-            let gem = scoring.sized_gem(design, &gpu_planes);
-            let planes = design.planes_from_solved(solved);
-            // The stone with its concave tools and its frosted facets and girdle (none for a
-            // flat polished design), as the Compare window draws it and the status strip's
-            // verdict is read off.
-            let tools = design.tools_for_scoring(&planes);
-            let finishes = design.facet_finishes_from_solved(solved, &gpu_planes);
-            Some(measure_column_with_finishes(
-                &planes,
-                &tools,
-                &finishes,
-                &gem,
-                args.lighting,
-            ))
+        (Some(scoring), Some(solved))
+            if analysis.is_closed() && inputs.solve == SolveFacts::Closed =>
+        {
+            // A mast list that does not fit the design has no stone to measure: no optics.
+            AlignedMasts::new(design, solved).and_then(|masts| {
+                // Sized by the design's girdle width, like the render.
+                let gpu_planes = design_to_gpu_planes_from_solved(design, solved);
+                let gem = scoring.sized_gem(design, &gpu_planes);
+                let planes = design.planes_from_aligned(&masts);
+                // The stone with its concave tools and its frosted facets and girdle (none for
+                // a flat polished design), as the Compare window draws it and the status
+                // strip's verdict is read off.
+                let tools = design.tools_for_scoring(&planes);
+                let finishes = design.facet_finishes_from_solved(solved, &gpu_planes);
+                measure_column_with_finishes(&planes, &tools, &finishes, &gem)
+            })
         }
         _ => None,
     };
@@ -120,7 +121,6 @@ fn judge(loaded: &Loaded, catalogue: &Catalogue, args: &ValidateArgs) -> Result<
         optics,
         material: scoring.map(|scoring| scoring.label),
         n_d,
-        lighting: lighting_name(args.lighting),
         notes,
     })
 }
@@ -180,6 +180,7 @@ fn text_report(loaded: &Loaded, report: &Report) -> String {
         rows.push(("Optics", optics_text(optics)));
     }
     let mut text = key_values(&rows);
+    let _ = writeln!(text, "Figure model {FIGURE_MODEL_VERSION}");
     let reasons: Vec<String> = report
         .verdict
         .reasons
@@ -232,13 +233,13 @@ fn json_report(loaded: &Loaded, report: &Report) -> String {
         "file": loaded.file_name,
         "material": report.material,
         "refractive_index": json_number(report.n_d, 4),
-        "lighting": report.lighting,
         "verdict": report.verdict.level.word(),
         "level": report.verdict.level.code(),
         "headline": report.verdict.headline,
         "reasons": reasons,
         "warnings": report.warnings,
         "optics": optics,
+        "figure_model": FIGURE_MODEL_VERSION,
         "notes": report.notes,
     }))
 }
@@ -271,7 +272,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &ValidateArgs) -> Comma
 /// that does not solve is not an error: it is the verdict Problem, exit code 4.
 pub fn run(args: &ValidateArgs) -> CommandResult {
     let (loaded, catalogue) = open(&args.design, args.db.as_deref())?;
-    execute(&loaded, &catalogue, args)
+    loaded.with_load_notes(execute(&loaded, &catalogue, args))
 }
 
 #[cfg(test)]
@@ -279,9 +280,7 @@ mod tests {
     use super::*;
     use crate::{args::MaterialArg, testing};
     use pleochroma::geometry::meet_solver::MeetConstraint;
-    use pleochroma_cut_core::{
-        CANONICAL_LIGHTING_PRESET, ConstraintTier, Edit, PreformSpec, ScheduleMeta, TierFrosting,
-    };
+    use pleochroma_cut_core::{ConstraintTier, Edit, PreformSpec, ScheduleMeta, TierFrosting};
     use pleochroma_editor::retarget::metrics::{measure_column, measure_column_with_tools};
     use std::path::PathBuf;
 
@@ -290,7 +289,6 @@ mod tests {
             design: PathBuf::new(),
             json,
             material,
-            lighting: CANONICAL_LIGHTING_PRESET,
             out: None,
             db: None,
         }
@@ -325,7 +323,7 @@ mod tests {
         assert!(
             report.verdict.reasons.iter().all(|reason| !matches!(
                 reason.kind,
-                ReasonKind::DoesNotSolve | ReasonKind::NotClosed
+                ReasonKind::DoesNotSolve | ReasonKind::NotClosed | ReasonKind::IncompleteSolid
             )),
             "{:?}",
             report.verdict
@@ -388,6 +386,23 @@ mod tests {
         assert_ne!(reasons.len(), 0);
         assert!(reasons[0]["text"].is_string());
         assert!(value["optics"].is_null());
+    }
+
+    /// Fails when the verdict does not name the figure model of its optics.
+    #[test]
+    fn the_json_names_the_figure_model() {
+        let loaded = Loaded::in_memory(unsolvable(), "lonely.psdd");
+        let ri = Some(MaterialArg::Ri(1.76));
+        let json =
+            execute(&loaded, &Catalogue::default(), &args(ri.clone(), true)).expect("a verdict");
+        let value: Value = serde_json::from_str(&json.stdout).expect("valid JSON");
+        assert_eq!(value["figure_model"], 2);
+        let text = execute(&loaded, &Catalogue::default(), &args(ri, false)).expect("a verdict");
+        assert!(
+            text.stdout.contains("\nFigure model 2\n"),
+            "{}",
+            text.stdout
+        );
     }
 
     #[test]
@@ -527,9 +542,9 @@ mod tests {
         let scoring =
             resolve_scoring(&design, &Catalogue::default(), ri().as_ref()).expect("scoring");
         let gem = scoring.sized_gem(&design, &design_to_gpu_planes_from_solved(&design, &solved));
-        let lighting = CANONICAL_LIGHTING_PRESET;
-        let carved = measure_column_with_tools(&planes, &tools, &gem, lighting);
-        let shell = measure_column(&planes, &gem, lighting);
+        let carved =
+            measure_column_with_tools(&planes, &tools, &gem).expect("the carved stone measures");
+        let shell = measure_column(&planes, &gem).expect("the shell measures");
         assert_eq!(optics, carved);
         assert_ne!(optics, shell, "the grooves and dimples change the optics");
 
@@ -573,22 +588,20 @@ mod tests {
             resolve_scoring(&frosted, &Catalogue::default(), ri().as_ref()).expect("scoring");
         let gem = scoring.sized_gem(&frosted, &gpu);
         assert_eq!(
-            frosted_optics,
+            Some(frosted_optics),
             measure_column_with_finishes(
                 &planes,
                 &frosted.tools_for_scoring(&planes),
                 &finishes,
-                &gem,
-                CANONICAL_LIGHTING_PRESET
+                &gem
             )
         );
         // A polished design is the plain column it always was.
         assert_eq!(
-            polished_optics,
+            Some(polished_optics),
             measure_column(
                 &polished.planes_from_solved(&polished.solve().expect("solves")),
-                &scoring.sized_gem(&polished, &gpu),
-                CANONICAL_LIGHTING_PRESET
+                &scoring.sized_gem(&polished, &gpu)
             )
         );
     }

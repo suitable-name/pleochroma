@@ -1,13 +1,18 @@
-// Environment-sampling, CMF-integration and white-balance kernels -- driven by
+// Environment-sampling and CMF-integration kernels -- driven by
 // `renderer::gpu::environment_check`.
 //
-// Translations of, in order: `color::cie1931::cie_1931_cmf` (the single source of
+// The five kernels behind the five environment checks, each the twin of one CPU function:
+// `cmf_main`: `color::cie1931::cie_1931_cmf` (the single source of
 // truth for the CIE 1931 CMF, tabulated at 5nm and linearly interpolated -- see that
-// module's doc comment for why it is a table, not a fit),
-// `optics::raytracer::blackbody_spectrum`, `optics::raytracer::sample_studio_environment`
-// (plus the `optics::studio_rig::StudioRig` key/fill/ring directions it depends on),
-// and `optics::raytracer::compute_illuminant_white_balance` (the 401-point 380..=780nm
-// von Kries integration).
+// module's doc comment for why it is a table, not a fit) and
+// `optics::raytracer::environment::d65_relative_spectral_power`;
+// `blackbody_main`: `optics::raytracer::blackbody_spectrum`;
+// `studio_env_main`: `optics::raytracer::sample_studio_environment`
+// (plus the `optics::studio_rig::StudioRig` key/fill/ring directions it depends on);
+// `sun_nee_main`: the analytic sun's NEE sampler, pdf and radiance factor, against the
+// twins in `optics::raytracer::environment::rig`;
+// `hdr_env_radiance_main` (in `environment_b.wgsl`, the same unit):
+// `renderer::env_map::EnvironmentMap::radiance_at`.
 //
 // Every output is a flat `array<f32>` (never `array<vec3<f32>>`/`array<vec2<f32>>`)
 // specifically to sidestep WGSL's storage-array element-stride rounding for vec2/vec3
@@ -48,9 +53,9 @@ fn powi_u(base: f32, exp: u32) -> f32 {
 //
 // CIE 1931 2-degree observer, tabulated at 5nm (CIE 15:2004 Table T.4, 380-780nm)
 // and linearly interpolated -- ported identically to shaders/furnace.wgsl and the CMF
-// region of shaders/spectral_transport.wgsl (all three copies transcribed by hand from
-// `color::cie1931::CIE_1931_TABLE`, so an edit to one must be mirrored into the other
-// two by hand too). Uses the real tabulated observer rather than a Wyman/Sloan/Shirley
+// region of shaders/spectral_transport.wgsl. The table is not copied: `build.rs` writes it
+// from `color::cie1931::CIE_1931_TABLE`'s data file into every unit that uses it, so only the
+// lookup is a copy. Uses the real tabulated observer rather than a Wyman/Sloan/Shirley
 // Gaussian-lobe fit, which carries 1-3% XYZ error against it -- see `color::cie1931`'s
 // module doc comment. Deliberately plain f32 arithmetic in the same fixed order as that
 // Rust function (floor, fraction, `lo + (hi - lo) * t`), no mul_add/fma, no f64
@@ -61,93 +66,12 @@ const CIE_15_2004_CMF_START_NM: f32 = 380.0;
 const CIE_15_2004_CMF_STEP_NM: f32 = 5.0;
 const CIE_15_2004_CMF_LAST_INDEX: u32 = 80u;
 // CIE_15_2004_CMF_START_NM + 80.0 * CIE_15_2004_CMF_STEP_NM, precomputed since WGSL
-// `const` initializers can't call CIE_15_2004_CMF_TABLE.length() the way Rust's
-// `CIE_1931_TABLE.len()` can.
+// `const` initializers can't take the table length the way Rust's `CIE_1931_TABLE.len()` can.
 const CIE_15_2004_CMF_END_NM: f32 = 780.0;
 
-const CIE_15_2004_CMF_TABLE: array<vec3<f32>, 81> = array<vec3<f32>, 81>(
-    vec3<f32>(0.0014, 0.0000, 0.0065), // 380nm
-    vec3<f32>(0.0022, 0.0001, 0.0105), // 385nm
-    vec3<f32>(0.0042, 0.0001, 0.0201), // 390nm
-    vec3<f32>(0.0076, 0.0002, 0.0362), // 395nm
-    vec3<f32>(0.0143, 0.0004, 0.0679), // 400nm
-    vec3<f32>(0.0232, 0.0006, 0.1102), // 405nm
-    vec3<f32>(0.0435, 0.0012, 0.2074), // 410nm
-    vec3<f32>(0.0776, 0.0022, 0.3713), // 415nm
-    vec3<f32>(0.1344, 0.0040, 0.6456), // 420nm
-    vec3<f32>(0.2148, 0.0073, 1.0391), // 425nm
-    vec3<f32>(0.2839, 0.0116, 1.3856), // 430nm
-    vec3<f32>(0.3285, 0.0168, 1.6230), // 435nm
-    vec3<f32>(0.3483, 0.0230, 1.7471), // 440nm
-    vec3<f32>(0.3481, 0.0298, 1.7826), // 445nm
-    vec3<f32>(0.3362, 0.0380, 1.7721), // 450nm
-    vec3<f32>(0.3187, 0.0480, 1.7441), // 455nm
-    vec3<f32>(0.2908, 0.0600, 1.6692), // 460nm
-    vec3<f32>(0.2511, 0.0739, 1.5281), // 465nm
-    vec3<f32>(0.1954, 0.0910, 1.2876), // 470nm
-    vec3<f32>(0.1421, 0.1126, 1.0419), // 475nm
-    vec3<f32>(0.0956, 0.1390, 0.8130), // 480nm
-    vec3<f32>(0.0580, 0.1693, 0.6162), // 485nm
-    vec3<f32>(0.0320, 0.2080, 0.4652), // 490nm
-    vec3<f32>(0.0147, 0.2586, 0.3533), // 495nm
-    vec3<f32>(0.0049, 0.3230, 0.2720), // 500nm
-    vec3<f32>(0.0024, 0.4073, 0.2123), // 505nm
-    vec3<f32>(0.0093, 0.5030, 0.1582), // 510nm
-    vec3<f32>(0.0291, 0.6082, 0.1117), // 515nm
-    vec3<f32>(0.0633, 0.7100, 0.0782), // 520nm
-    vec3<f32>(0.1096, 0.7932, 0.0573), // 525nm
-    vec3<f32>(0.1655, 0.8620, 0.0422), // 530nm
-    vec3<f32>(0.2257, 0.9149, 0.0298), // 535nm
-    vec3<f32>(0.2904, 0.9540, 0.0203), // 540nm
-    vec3<f32>(0.3597, 0.9803, 0.0134), // 545nm
-    vec3<f32>(0.4334, 0.9950, 0.0087), // 550nm
-    vec3<f32>(0.5121, 1.0000, 0.0057), // 555nm
-    vec3<f32>(0.5945, 0.9950, 0.0039), // 560nm
-    vec3<f32>(0.6784, 0.9786, 0.0027), // 565nm
-    vec3<f32>(0.7621, 0.9520, 0.0021), // 570nm
-    vec3<f32>(0.8425, 0.9154, 0.0018), // 575nm
-    vec3<f32>(0.9163, 0.8700, 0.0017), // 580nm
-    vec3<f32>(0.9786, 0.8163, 0.0014), // 585nm
-    vec3<f32>(1.0263, 0.7570, 0.0011), // 590nm
-    vec3<f32>(1.0567, 0.6949, 0.0010), // 595nm
-    vec3<f32>(1.0622, 0.6310, 0.0008), // 600nm
-    vec3<f32>(1.0456, 0.5668, 0.0006), // 605nm
-    vec3<f32>(1.0026, 0.5030, 0.0003), // 610nm
-    vec3<f32>(0.9384, 0.4412, 0.0002), // 615nm
-    vec3<f32>(0.8544, 0.3810, 0.0002), // 620nm
-    vec3<f32>(0.7514, 0.3210, 0.0001), // 625nm
-    vec3<f32>(0.6424, 0.2650, 0.0000), // 630nm
-    vec3<f32>(0.5419, 0.2170, 0.0000), // 635nm
-    vec3<f32>(0.4479, 0.1750, 0.0000), // 640nm
-    vec3<f32>(0.3608, 0.1382, 0.0000), // 645nm
-    vec3<f32>(0.2835, 0.1070, 0.0000), // 650nm
-    vec3<f32>(0.2187, 0.0816, 0.0000), // 655nm
-    vec3<f32>(0.1649, 0.0610, 0.0000), // 660nm
-    vec3<f32>(0.1212, 0.0446, 0.0000), // 665nm
-    vec3<f32>(0.0874, 0.0320, 0.0000), // 670nm
-    vec3<f32>(0.0636, 0.0232, 0.0000), // 675nm
-    vec3<f32>(0.0468, 0.0170, 0.0000), // 680nm
-    vec3<f32>(0.0329, 0.0119, 0.0000), // 685nm
-    vec3<f32>(0.0227, 0.0082, 0.0000), // 690nm
-    vec3<f32>(0.0158, 0.0057, 0.0000), // 695nm
-    vec3<f32>(0.0114, 0.0041, 0.0000), // 700nm
-    vec3<f32>(0.0081, 0.0029, 0.0000), // 705nm
-    vec3<f32>(0.0058, 0.0021, 0.0000), // 710nm
-    vec3<f32>(0.0041, 0.0015, 0.0000), // 715nm
-    vec3<f32>(0.0029, 0.0010, 0.0000), // 720nm
-    vec3<f32>(0.0020, 0.0007, 0.0000), // 725nm
-    vec3<f32>(0.0014, 0.0005, 0.0000), // 730nm
-    vec3<f32>(0.0010, 0.0004, 0.0000), // 735nm
-    vec3<f32>(0.0007, 0.0002, 0.0000), // 740nm
-    vec3<f32>(0.0005, 0.0002, 0.0000), // 745nm
-    vec3<f32>(0.0003, 0.0001, 0.0000), // 750nm
-    vec3<f32>(0.0002, 0.0001, 0.0000), // 755nm
-    vec3<f32>(0.0002, 0.0001, 0.0000), // 760nm
-    vec3<f32>(0.0001, 0.0000, 0.0000), // 765nm
-    vec3<f32>(0.0001, 0.0000, 0.0000), // 770nm
-    vec3<f32>(0.0001, 0.0000, 0.0000), // 775nm
-    vec3<f32>(0.0000, 0.0000, 0.0000), // 780nm
-);
+// The observer table is `cie_tables.cmf` (`@group(0) @binding(220)`); `build.rs` writes the
+// declaration into `environment.generated.wgsl` and the host fills the buffer from
+// `color/cie1931/table.rs`.
 
 fn cie_1931_cmf(l: f32) -> vec3<f32> {
     if (!(CIE_15_2004_CMF_START_NM <= l && l <= CIE_15_2004_CMF_END_NM)) {
@@ -157,14 +81,17 @@ fn cie_1931_cmf(l: f32) -> vec3<f32> {
     let index0 = min(u32(floor(position)), CIE_15_2004_CMF_LAST_INDEX - 1u);
     let index1 = index0 + 1u;
     let t = position - f32(index0);
-    let lo = CIE_15_2004_CMF_TABLE[index0];
-    let hi = CIE_15_2004_CMF_TABLE[index1];
+    let lo = cie_tables.cmf[index0].xyz;
+    let hi = cie_tables.cmf[index1].xyz;
     return lo + (hi - lo) * t;
 }
 
 @group(0) @binding(0) var<storage, read> cmf_lambdas: array<f32>;
 @group(0) @binding(1) var<storage, read_write> cmf_out: array<f32>;
+@group(0) @binding(15) var<storage, read_write> d65_out: array<f32>;
 
+// Both table lookups of the `cie_tables` binding for each wavelength: the observer into
+// `cmf_out` (three floats each) and the D65 relative power into `d65_out`.
 @compute @workgroup_size(64)
 fn cmf_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -175,6 +102,7 @@ fn cmf_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     cmf_out[idx * 3u + 0u] = xyz.x;
     cmf_out[idx * 3u + 1u] = xyz.y;
     cmf_out[idx * 3u + 2u] = xyz.z;
+    d65_out[idx] = d65_relative_spectral_power(cmf_lambdas[idx]);
 }
 
 // ---------------------------------------------------------------------------------
@@ -192,32 +120,48 @@ fn blackbody_spectrum(lambda_nm: f32, temp_k: f32) -> f32 {
     return clamp(powi_u(560.0 / lambda_nm, 5u) * ratio, 0.01, 20.0);
 }
 
-// Tabulated D65 relative spectral power, `optics::raytracer::environment`'s
-// `CIE_D65_SPD_380_780_10NM` and `d65_relative_spectral_power`, ported identically to
-// `shaders/spectral_transport.wgsl`. Duplicated rather than shared: this module and the
-// production megakernel are independent WGSL modules with no shared-include mechanism.
-const CIE_D65_SPD_380_780_10NM: array<f32, 41> = array<f32, 41>(
-    49.9755, 54.6482, 82.7549, 91.4860, 93.4318, 86.6823, 104.865, 117.008, 117.812, 114.861,
-    115.923, 108.811, 109.354, 107.802, 104.790, 107.689, 104.405, 104.046, 100.000, 96.3342,
-    95.7880, 88.6856, 90.0062, 89.5991, 87.6987, 83.2886, 83.6992, 80.0268, 80.2146, 82.2778,
-    78.2842, 69.7213, 71.6091, 74.3496, 61.6045, 69.8856, 75.0870, 63.5928, 46.4182, 66.8054,
-    63.3828,
-);
+// The D65 lookup needs correctly rounded division where a floating divide may use a
+// rounded reciprocal. The divisor is odd_divisor * 2^binary_shift. The input is zero
+// or positive normal and the quotient, when nonzero, is normal in this lookup.
+fn d65_divide(value: f32, odd_divisor: u32, base_shift: u32, binary_shift: u32) -> f32 {
+    if (value == 0.0) {
+        return value;
+    }
+    let bits = bitcast<u32>(value);
+    let implicit_bit = 0x00800000u;
+    let significand = (bits & 0x007fffffu) | implicit_bit;
+    // Shift just enough to normalize the quotient. Even /100 needs at most 29 numerator bits.
+    let needs_bit = (significand << base_shift) < odd_divisor * implicit_bit;
+    let shift = base_shift + select(0u, 1u, needs_bit);
+    let numerator = significand << shift;
+    let quotient = numerator / odd_divisor;
+    let remainder = numerator - quotient * odd_divisor;
+    // The odd divisor rules out a tie. Addition into the exponent handles a rounding carry.
+    let rounded = quotient + select(0u, 1u, 2u * remainder > odd_divisor);
+    let exponent = (bits >> 23u) - shift - binary_shift;
+    return bitcast<f32>((exponent << 23u) + (rounded - implicit_bit));
+}
 
+fn d65_interpolate(frac: f32, v0: f32, v1: f32) -> f32 {
+    let power = fma(frac, v1 - v0, v0);
+    return d65_divide(power, 25u, 4u, 2u);
+}
+
+// CIE 15:2004 table T.3 in the same two segments as the Rust lookup. Each segment has
+// its own coordinate origin, and the 560 nm normalization is applied after interpolation.
 fn d65_relative_spectral_power(lambda_nm: f32) -> f32 {
-    let start_nm: f32 = 380.0;
-    let step_nm: f32 = 10.0;
-    let last_index: u32 = 40u; // CIE_D65_SPD_380_780_10NM.len() - 1
-
-    let clamped = clamp(lambda_nm, start_nm, fma(step_nm, f32(last_index), start_nm));
-    let position = (clamped - start_nm) / step_nm;
-    let index0 = min(u32(floor(position)), last_index - 1u);
-    let index1 = index0 + 1u;
-    let frac = position - f32(index0);
-
-    let v0 = CIE_D65_SPD_380_780_10NM[index0];
-    let v1 = CIE_D65_SPD_380_780_10NM[index1];
-    return fma(frac, v1 - v0, v0) / 100.0;
+    if (lambda_nm < 380.0) {
+        let clamped = max(lambda_nm, 300.0);
+        let position = d65_divide(clamped - 300.0, 5u, 2u, 1u);
+        let index = min(u32(floor(position)), 7u);
+        let frac = position - f32(index);
+        return d65_interpolate(frac, cie_tables.d65_uv[index].x, cie_tables.d65_uv[index + 1u].x);
+    }
+    let clamped = clamp(lambda_nm, 380.0, 780.0);
+    let position = d65_divide(clamped - 380.0, 5u, 2u, 1u);
+    let index = min(u32(floor(position)), 39u);
+    let frac = position - f32(index);
+    return d65_interpolate(frac, cie_tables.d65[index].x, cie_tables.d65[index + 1u].x);
 }
 
 struct BlackbodyCase {
@@ -277,6 +221,11 @@ struct StudioEnvCase {
     tent_ground: f32,
     // `TentParams::flat`.
     tent_flat: f32,
+    // The unit zenith of the two viewer lightings (`EnvironmentSource::sky_axis`), at
+    // offsets 100, 104 and 108.
+    sky_axis_x: f32,
+    sky_axis_y: f32,
+    sky_axis_z: f32,
 }
 
 fn studio_rig_key_dir(light_yaw: f32, light_pitch: f32) -> vec3<f32> {
@@ -322,12 +271,19 @@ fn observer_visibility(d: vec3<f32>, observer: vec3<f32>, shadow: vec2<f32>) -> 
     return 1.0 - smoothstep_f32(shadow.x, shadow.y, dot(d, observer));
 }
 
-fn horizon_blend(d: vec3<f32>) -> f32 {
-    return smoothstep_f32(-0.05, 0.05, d.y);
+// `rig::horizon_blend_cos`: the blend of a direction whose cosine to the zenith is `c`.
+fn horizon_blend_cos(c: f32) -> f32 {
+    return smoothstep_f32(-0.05, 0.05, c);
 }
 
-fn sample_iso_hemisphere(d: vec3<f32>, spec_power: f32, exposure: f32, observer: vec3<f32>, shadow: vec2<f32>, tray: f32) -> f32 {
-    let horizon = horizon_blend(d);
+// The blend about the table's zenith `+y`, for the lightings that do not follow the viewer.
+fn horizon_blend(d: vec3<f32>) -> f32 {
+    return horizon_blend_cos(d.y);
+}
+
+// `sky_axis` is the unit zenith of the dome (`rig::height_about`).
+fn sample_iso_hemisphere(d: vec3<f32>, spec_power: f32, exposure: f32, observer: vec3<f32>, shadow: vec2<f32>, tray: f32, sky_axis: vec3<f32>) -> f32 {
+    let horizon = horizon_blend_cos(dot(d, sky_axis));
     let vis = observer_visibility(d, observer, shadow);
     if (tray > 0.0) {
         // Lit tray below the horizon: `fma((1 - h) * vis, tray, h * vis)`.
@@ -365,7 +321,8 @@ fn sample_daylight_dome(
 
 // ASET-style contrast view (model id 4): `optics::raytracer::environment::rig::aset_radiance`.
 // `spec_power` is the wavelength in nm here (the callers pass it for model 4), not an
-// illuminant power. Zones by `d.y` = sin(elevation): green 0-45, red 45-75, blue 75-90.
+// illuminant power. Zones by `dot(d, sky_axis)` = sin(elevation) about the sky axis: green
+// 0-45, red 45-75, blue 75-90.
 const ASET_RED_NM: f32 = 610.0;
 const ASET_GREEN_NM: f32 = 540.0;
 const ASET_BLUE_NM: f32 = 460.0;
@@ -392,10 +349,12 @@ fn aset_radiance(
     shadow: vec2<f32>,
     tray: f32,
     d65: f32,
+    sky_axis: vec3<f32>,
 ) -> f32 {
-    let horizon = horizon_blend(d);
-    let s45 = smoothstep_f32(ASET_EDGE_45_LO, ASET_EDGE_45_HI, d.y);
-    let s75 = smoothstep_f32(ASET_EDGE_75_LO, ASET_EDGE_75_HI, d.y);
+    let height = dot(d, sky_axis);
+    let horizon = horizon_blend_cos(height);
+    let s45 = smoothstep_f32(ASET_EDGE_45_LO, ASET_EDGE_45_HI, height);
+    let s75 = smoothstep_f32(ASET_EDGE_75_LO, ASET_EDGE_75_HI, height);
     let red = (s45 * (1.0 - s75)) * horizon;
     let green = (1.0 - s45) * horizon;
     let blue = s75 * horizon;
@@ -425,7 +384,7 @@ const SUN_RADIANCE: f32 = 40000.0;
 
 // `rig::sun_radiance_factor`.
 fn daylight_sun_factor(key_dir: vec3<f32>) -> f32 {
-    return SUN_RADIANCE * horizon_blend(key_dir);
+    return SUN_RADIANCE * smoothstep_f32(0.0, 0.05, key_dir.y);
 }
 
 fn daylight_sun_radiance(
@@ -488,22 +447,55 @@ fn daylight_sun_cone_direction(key_dir: vec3<f32>, u0: f32, u1: f32) -> vec3<f32
 }
 
 // `rig::sun_nee_pdf`: the solid-angle pdf of `daylight_sun_cone_direction` at the unit
-// direction `dir` -- 1 / solid angle inside the disc, 0 outside.
+// direction `dir` -- 1 / solid angle inside the disc, 0 outside it and while the horizon fade has
+// switched the sun off (no light-sampling technique then).
 fn daylight_sun_nee_pdf(dir: vec3<f32>, key_dir: vec3<f32>) -> f32 {
-    if (dot(dir, key_dir) >= SUN_DISC_COS) {
+    if (dot(dir, key_dir) >= SUN_DISC_COS && daylight_sun_factor(key_dir) > 0.0) {
         return 1.0 / SUN_SOLID_ANGLE;
     }
     return 0.0;
 }
 
+// `rig::daylight_sun_effective_mis`: the weight a path-sampled escape along the unit
+// direction `d` gives its radiance in the daylight-sun model when the sun's light sampling has the
+// balance weight `light_weight`. Light sampling draws the sun disc only, so only the sun's share
+// of the radiance takes it: (rest + w * sun) / (rest + sun), with rest = sky + aureole + ground.
+// Outside the disc, or with the sun switched off by the horizon fade, the weight is 1.
+fn daylight_sun_effective_mis(
+    light_weight: f32,
+    d: vec3<f32>,
+    key_dir: vec3<f32>,
+    observer: vec3<f32>,
+    shadow: vec2<f32>,
+) -> f32 {
+    let sun_dot = dot(d, key_dir);
+    if (sun_dot < SUN_DISC_COS) {
+        return 1.0;
+    }
+    let sun = daylight_sun_factor(key_dir);
+    if (sun <= 0.0) {
+        return 1.0;
+    }
+    let horizon = horizon_blend(d);
+    let sky = fma(0.08, 1.0 - max(d.y, 0.0), 0.10);
+    let glow = max(sun_dot, 0.0);
+    let glow2 = glow * glow;
+    let glow4 = glow2 * glow2;
+    let aureole = (glow4 * glow4) * 0.30;
+    let vis = observer_visibility(d, observer, shadow);
+    let above = (sky + aureole) * (horizon * vis);
+    let ground = 0.04 * (1.0 - horizon);
+    let rest = above + ground;
+    return fma(light_weight, sun, rest) / (rest + sun);
+}
+
 // optics::raytracer::environment::sample_light_tent -- needs `studio_rig_ring_dir` for
 // the three black cards on ring slots 4/8/12, so it lives here rather than in the shared
 // prelude with the other lit models.
-fn sample_light_tent(
+// The direction-only part of the tent (everything except `spec_power * exposure`).
+fn light_tent_geometry(
     d: vec3<f32>,
-    spec_power: f32,
     spot_mult: f32,
-    exposure: f32,
     key_dir: vec3<f32>,
     fill_dir: vec3<f32>,
     sin_lp: f32,
@@ -537,7 +529,98 @@ fn sample_light_tent(
         // The lit tray replaces the tent's own ground term.
         ground = ((1.0 - horizon) * vis) * tray;
     }
-    return (above + ground) * (spec_power * exposure);
+    return above + ground;
+}
+
+fn sample_light_tent(
+    d: vec3<f32>,
+    spec_power: f32,
+    spot_mult: f32,
+    exposure: f32,
+    key_dir: vec3<f32>,
+    fill_dir: vec3<f32>,
+    sin_lp: f32,
+    light_yaw: f32,
+    observer: vec3<f32>,
+    shadow: vec2<f32>,
+    tent: vec4<f32>,
+    tent_flat: f32,
+    tray: f32,
+) -> f32 {
+    return light_tent_geometry(d, spot_mult, key_dir, fill_dir, sin_lp, light_yaw, observer, shadow, tent, tent_flat, tray)
+        * (spec_power * exposure);
+}
+
+// The studio rig's wavelength-free terms for one unit direction: the background, the softbox, the
+// fill and each ring light the direction hits, in the order the radiance chain adds them (slot 0
+// is the background), plus the tray blend. `studio_rig_geometry` is the one writer and resets the
+// count on every call; `studio_rig_radiance` reads them; nothing passes them to a function.
+const RIG_TERM_SLOTS: u32 = 3u + RING_LIGHT_COUNT;
+var<private> RIG_TERM: array<f32, RIG_TERM_SLOTS> = array<f32, RIG_TERM_SLOTS>();
+var<private> RIG_TERM_COUNT: u32 = 0u;
+var<private> RIG_TRAY_ON: bool = false;
+var<private> RIG_HORIZON: f32 = 0.0;
+var<private> RIG_TRAY_TERM: f32 = 0.0;
+
+// The direction-only part of `sample_studio_rig`, into `RIG_TERM` and the tray scalars.
+fn studio_rig_geometry(
+    d: vec3<f32>,
+    spot_mult: f32,
+    exposure: f32,
+    key_dir: vec3<f32>,
+    fill_dir: vec3<f32>,
+    sin_lp: f32,
+    light_yaw: f32,
+    tray: f32,
+) {
+    RIG_TERM_COUNT = 0u;
+    RIG_TRAY_ON = false;
+    RIG_TERM[0] = max(fma(0.012, fma(d.y, 0.5, 0.5), 0.015), 0.005) * exposure;
+    RIG_TERM_COUNT = 1u;
+
+    let key_dot = max(dot(d, key_dir), 0.0);
+    if (key_dot > 0.0) {
+        RIG_TERM[RIG_TERM_COUNT] = powi_u(key_dot, 28u) * 12.0 * spot_mult * exposure;
+        RIG_TERM_COUNT = RIG_TERM_COUNT + 1u;
+    }
+
+    let fill_dot = max(dot(d, fill_dir), 0.0);
+    if (fill_dot > 0.0) {
+        RIG_TERM[RIG_TERM_COUNT] = powi_u(fill_dot, 18u) * 4.5 * exposure;
+        RIG_TERM_COUNT = RIG_TERM_COUNT + 1u;
+    }
+
+    for (var i: u32 = 0u; i < RING_LIGHT_COUNT; i = i + 1u) {
+        let ring_dir = studio_rig_ring_dir(i, light_yaw, sin_lp);
+        let ring_dot = max(dot(d, ring_dir), 0.0);
+        if (ring_dot > 0.96) {
+            let spark = (ring_dot - 0.96) / 0.04;
+            RIG_TERM[RIG_TERM_COUNT] = powi_u(spark, 6u) * 22.0 * spot_mult * exposure;
+            RIG_TERM_COUNT = RIG_TERM_COUNT + 1u;
+        }
+    }
+
+    if (tray > 0.0) {
+        // The lit tray replaces everything below the horizon:
+        // `fma(h, rig, ((g * tray) * exposure) * S)`.
+        let horizon = horizon_blend(d);
+        RIG_HORIZON = horizon;
+        RIG_TRAY_TERM = ((1.0 - horizon) * tray) * exposure;
+        RIG_TRAY_ON = true;
+    }
+}
+
+// The wavelength-dependent chain of `sample_studio_rig` over the terms `studio_rig_geometry`
+// left: the same fma steps in the same order.
+fn studio_rig_radiance(spec_power: f32) -> f32 {
+    var radiance = RIG_TERM[0] * spec_power;
+    for (var i: u32 = 1u; i < RIG_TERM_COUNT; i = i + 1u) {
+        radiance = fma(RIG_TERM[i], spec_power, radiance);
+    }
+    if (RIG_TRAY_ON) {
+        radiance = fma(RIG_HORIZON, radiance, RIG_TRAY_TERM * spec_power);
+    }
+    return radiance;
 }
 
 fn sample_studio_rig(
@@ -551,39 +634,8 @@ fn sample_studio_rig(
     light_yaw: f32,
     tray: f32,
 ) -> f32 {
-    let bg_val = max(fma(0.012, fma(d.y, 0.5, 0.5), 0.015), 0.005) * exposure;
-    var radiance = bg_val * spec_power;
-
-    let key_dot = max(dot(d, key_dir), 0.0);
-    if (key_dot > 0.0) {
-        let softbox = powi_u(key_dot, 28u) * 12.0 * spot_mult * exposure;
-        radiance = fma(softbox, spec_power, radiance);
-    }
-
-    let fill_dot = max(dot(d, fill_dir), 0.0);
-    if (fill_dot > 0.0) {
-        let fill = powi_u(fill_dot, 18u) * 4.5 * exposure;
-        radiance = fma(fill, spec_power, radiance);
-    }
-
-    for (var i: u32 = 0u; i < RING_LIGHT_COUNT; i = i + 1u) {
-        let ring_dir = studio_rig_ring_dir(i, light_yaw, sin_lp);
-        let ring_dot = max(dot(d, ring_dir), 0.0);
-        if (ring_dot > 0.96) {
-            let spark = (ring_dot - 0.96) / 0.04;
-            let intensity = powi_u(spark, 6u) * 22.0 * spot_mult * exposure;
-            radiance = fma(intensity, spec_power, radiance);
-        }
-    }
-
-    if (tray > 0.0) {
-        // The lit tray replaces everything below the horizon:
-        // `fma(h, rig, ((g * tray) * exposure) * S)`.
-        let horizon = horizon_blend(d);
-        radiance = fma(horizon, radiance, (((1.0 - horizon) * tray) * exposure) * spec_power);
-    }
-
-    return radiance;
+    studio_rig_geometry(d, spot_mult, exposure, key_dir, fill_dir, sin_lp, light_yaw, tray);
+    return studio_rig_radiance(spec_power);
 }
 
 fn studio_dispatch(
@@ -601,10 +653,11 @@ fn studio_dispatch(
     tent: vec4<f32>,
     tent_flat: f32,
     tray: f32,
+    sky_axis: vec3<f32>,
 ) -> f32 {
     switch (model) {
         case 1u: {
-            return sample_iso_hemisphere(d, spec_power, exposure, observer, shadow, tray);
+            return sample_iso_hemisphere(d, spec_power, exposure, observer, shadow, tray, sky_axis);
         }
         case 2u: {
             return sample_light_tent(d, spec_power, spot_mult, exposure, key_dir, fill_dir, sin_lp, light_yaw, observer, shadow, tent, tent_flat, tray);
@@ -617,7 +670,7 @@ fn studio_dispatch(
             if (tray > 0.0) {
                 d65 = d65_relative_spectral_power(spec_power);
             }
-            return aset_radiance(d, spec_power, exposure, key_dir, observer, shadow, tray, d65);
+            return aset_radiance(d, spec_power, exposure, key_dir, observer, shadow, tray, d65, sky_axis);
         }
         case 5u: {
             return daylight_sun_radiance(d, spec_power, exposure, key_dir, observer, shadow, tray);
@@ -626,6 +679,16 @@ fn studio_dispatch(
             return sample_studio_rig(d, spec_power, spot_mult, exposure, key_dir, fill_dir, sin_lp, light_yaw, tray);
         }
     }
+}
+
+// The unit direction of a studio lookup; a zero or non-finite one is looked up as the zero
+// vector (the CPU twin is `normalize_or_zero` in `rig::direction_lighting_base`).
+fn studio_direction(v: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    if (l2 > 0.0 && l2 <= 3.402823e38) {
+        return normalize(v);
+    }
+    return vec3<f32>(0.0);
 }
 
 fn sample_studio_environment(
@@ -643,8 +706,9 @@ fn sample_studio_environment(
     tent: vec4<f32>,
     tent_flat: f32,
     tray: f32,
+    sky_axis: vec3<f32>,
 ) -> f32 {
-    let d = normalize(dir_in);
+    let d = studio_direction(dir_in);
     var spec_power: f32 = 0.0;
     if (use_d65 != 0.0) {
         spec_power = d65_relative_spectral_power(lambda_nm);
@@ -675,264 +739,7 @@ fn sample_studio_environment(
         tent,
         tent_flat,
         tray,
+        sky_axis,
     );
 }
 
-@group(0) @binding(4) var<storage, read> studio_cases: array<StudioEnvCase>;
-@group(0) @binding(5) var<storage, read_write> studio_out: array<f32>;
-
-@compute @workgroup_size(64)
-fn studio_env_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= arrayLength(&studio_cases)) {
-        return;
-    }
-    let c = studio_cases[idx];
-    studio_out[idx] = sample_studio_environment(
-        vec3<f32>(c.dir_x, c.dir_y, c.dir_z),
-        c.lambda_nm,
-        c.temp_k,
-        c.spot_mult,
-        c.exposure,
-        c.light_yaw,
-        c.light_pitch,
-        c.use_d65,
-        c.model,
-        vec3<f32>(c.observer_x, c.observer_y, c.observer_z),
-        vec2<f32>(c.head_shadow_outer_cos, c.head_shadow_inner_cos),
-        vec4<f32>(c.tent_walls, c.tent_cards, c.tent_spark, c.tent_ground),
-        c.tent_flat,
-        c.tray,
-    );
-}
-
-// ---------------------------------------------------------------------------------
-// Analytic sun NEE: `daylight_sun_cone_direction` / `daylight_sun_nee_pdf` /
-// `daylight_sun_factor` against `optics::raytracer::environment::rig`'s `sun_cone_direction` /
-// `sun_nee_pdf` / `sun_radiance_factor` -- driven by `environment_check::run_sun_nee`.
-// Eight floats per case in, eight out: (sample.xyz, pdf at the sample, pdf at the probe
-// direction, sun factor, 0, 0).
-// ---------------------------------------------------------------------------------
-
-struct SunNeeCase {
-    key_yaw: f32,
-    key_pitch: f32,
-    u0: f32,
-    u1: f32,
-    probe_x: f32,
-    probe_y: f32,
-    probe_z: f32,
-    _pad0: f32,
-}
-
-@group(0) @binding(12) var<storage, read> sun_nee_cases: array<SunNeeCase>;
-@group(0) @binding(13) var<storage, read_write> sun_nee_out: array<f32>;
-
-@compute @workgroup_size(64)
-fn sun_nee_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= arrayLength(&sun_nee_cases)) {
-        return;
-    }
-    let c = sun_nee_cases[idx];
-    let key_dir = studio_rig_key_dir(c.key_yaw, c.key_pitch);
-    let dir = daylight_sun_cone_direction(key_dir, c.u0, c.u1);
-    let probe = normalize(vec3<f32>(c.probe_x, c.probe_y, c.probe_z));
-    let base = idx * 8u;
-    sun_nee_out[base + 0u] = dir.x;
-    sun_nee_out[base + 1u] = dir.y;
-    sun_nee_out[base + 2u] = dir.z;
-    sun_nee_out[base + 3u] = daylight_sun_nee_pdf(dir, key_dir);
-    sun_nee_out[base + 4u] = daylight_sun_nee_pdf(probe, key_dir);
-    sun_nee_out[base + 5u] = daylight_sun_factor(key_dir);
-    sun_nee_out[base + 6u] = 0.0;
-    sun_nee_out[base + 7u] = 0.0;
-}
-
-// ---------------------------------------------------------------------------------
-// renderer::env_map::EnvironmentMap::{direction_to_uv, sample_bilinear,
-// radiance_at}, plus renderer::env_map_spectrum::rgb_to_spectral_radiance.
-//
-// A separate copy of `shaders/spectral_transport.wgsl`'s `hdr_direction_to_uv`,
-// `hdr_env_sample_bilinear`, `hdr_env_radiance_at`, `asymmetric_gaussian` and
-// `rgb_to_spectral_radiance`. This module and the megakernel share no include mechanism, so
-// the copies are kept in sync by hand, like the other duplicated functions here
-// (`blackbody_spectrum`, the CMF table, `d65_relative_spectral_power`). Each copy keeps the
-// megakernel's function name: `renderer::gpu::shader_validation_tests::copies::
-// same_named_functions_agree_everywhere_they_are_defined` compares same-named bodies, and an
-// `hdr_`-prefixed private name would opt the copy out of that check.
-// `renderer::gpu::environment_check::run_hdr_env_radiance` tests this copy against the CPU.
-// ---------------------------------------------------------------------------------
-
-fn asymmetric_gaussian(x: f32, mu: f32, sigma_lo: f32, sigma_hi: f32) -> f32 {
-    var sigma: f32 = sigma_hi;
-    if (x < mu) {
-        sigma = sigma_lo;
-    } else {
-        sigma = sigma_hi;
-    }
-    let t = (x - mu) / sigma;
-    return exp(-0.5 * t * t);
-}
-
-fn rgb_to_spectral_radiance(r: f32, g: f32, b: f32, lambda_nm: f32) -> f32 {
-    let rc = max(r, 0.0);
-    let gc = max(g, 0.0);
-    let bc = max(b, 0.0);
-    // Neutral part min(r, g, b) on the wide bumps; chroma remainder on the narrow bumps.
-    let w = min(min(rc, gc), bc);
-    let cr = rc - w;
-    let cg = gc - w;
-    let cb = bc - w;
-    // 3x3 correction so the wide bump basis reproduces the neutral part under the CMFs.
-    let n_r = fma(0.823989868, w, fma(-0.305067778, w, 0.263915569 * w));
-    let n_g = fma(-0.297157794, w, fma(1.25289488, w, -0.461147606 * w));
-    let n_b = fma(0.0788375437, w, fma(-0.122806296, w, 1.23178256 * w));
-    let neutral = fma(
-        n_r, asymmetric_gaussian(lambda_nm, 615.0, 45.0, 65.0),
-        fma(
-            n_g, asymmetric_gaussian(lambda_nm, 545.0, 45.0, 45.0),
-            n_b * asymmetric_gaussian(lambda_nm, 465.0, 40.0, 45.0),
-        ),
-    );
-    // Entrywise-positive 3x3 for the narrow bumps: non-negative chroma gives
-    // non-negative coefficients, so the chroma spectrum is exact.
-    let k_r = fma(1.0995291, cr, fma(0.08711245, cg, 0.01771266 * cb));
-    let k_g = fma(0.007455747, cr, fma(1.3345385, cg, 0.014020192 * cb));
-    let k_b = fma(0.02487475, cr, fma(0.058899768, cg, 1.2609048 * cb));
-    let saturated = fma(
-        k_r, asymmetric_gaussian(lambda_nm, 635.0, 28.0, 39.2),
-        fma(
-            k_g, asymmetric_gaussian(lambda_nm, 540.0, 28.0, 28.0),
-            k_b * asymmetric_gaussian(lambda_nm, 450.0, 25.2, 28.0),
-        ),
-    );
-    return max(0.0, neutral + saturated);
-}
-
-struct HdrEnvDims {
-    width: u32,
-    height: u32,
-    _pad0: u32,
-    _pad1: u32,
-}
-
-struct HdrEnvCase {
-    dir_x: f32,
-    dir_y: f32,
-    dir_z: f32,
-    lambda_nm: f32,
-}
-
-@group(0) @binding(8) var<storage, read> hdr_env_cases: array<HdrEnvCase>;
-@group(0) @binding(9) var<storage, read_write> hdr_env_out: array<f32>;
-@group(0) @binding(10) var<storage, read> hdr_texels: array<vec4<f32>>;
-@group(0) @binding(11) var<uniform> hdr_env_dims: HdrEnvDims;
-
-fn hdr_wrap_x(x: i32, width: i32) -> u32 {
-    let w = max(width, 1);
-    return u32(((x % w) + w) % w);
-}
-
-fn hdr_clamp_y(y: i32, height: i32) -> u32 {
-    return u32(clamp(y, 0, max(height, 1) - 1));
-}
-
-fn hdr_texel(x: u32, y: u32, width: u32) -> vec3<f32> {
-    return hdr_texels[y * width + x].xyz;
-}
-
-fn hdr_direction_to_uv(dir: vec3<f32>) -> vec2<f32> {
-    let d = normalize(dir);
-    let cy = clamp(d.y, -1.0, 1.0);
-    let theta = atan2(sqrt(max((1.0 - cy) * (1.0 + cy), 0.0)), cy);
-    let phi = atan2(d.x, d.z);
-    let v = theta / PI;
-    let u = fract(phi / (2.0 * PI));
-    return vec2<f32>(u, v);
-}
-
-// renderer::env_map::EnvRotation::to_map: a world direction into the HDR map's frame (a turn by
-// -yaw about +Y). `rot` = (cos, sin) of the map's yaw, computed on the CPU; exactly (1, 0) returns
-// `dir` untouched, so an unrotated map keeps its bits.
-fn hdr_world_to_map(dir: vec3<f32>, rot: vec2<f32>) -> vec3<f32> {
-    if (rot.x == 1.0 && rot.y == 0.0) {
-        return dir;
-    }
-    return vec3<f32>(fma(rot.x, dir.x, -(rot.y * dir.z)), dir.y, fma(rot.x, dir.z, rot.y * dir.x));
-}
-
-fn hdr_env_sample_bilinear(u_in: f32, v_in: f32) -> vec3<f32> {
-    // A bound map is never empty; the floor keeps the wrap's `%` away from a zero width.
-    let width = max(hdr_env_dims.width, 1u);
-    let height = max(hdr_env_dims.height, 1u);
-    let width_i = i32(width);
-    let height_i = i32(height);
-
-    let u_wrapped = fract(u_in);
-    let v_clamped = clamp(v_in, 0.0, 1.0);
-    let fx = fma(u_wrapped, f32(width), -0.5);
-    let fy = fma(v_clamped, f32(height), -0.5);
-
-    let x0 = floor(fx);
-    let y0 = floor(fy);
-    let tx = fx - x0;
-    let ty = fy - y0;
-
-    let x0i = hdr_wrap_x(i32(x0), width_i);
-    let x1i = hdr_wrap_x(i32(x0) + 1, width_i);
-    let y0i = hdr_clamp_y(i32(y0), height_i);
-    let y1i = hdr_clamp_y(i32(y0) + 1, height_i);
-
-    let p00 = hdr_texel(x0i, y0i, width);
-    let p10 = hdr_texel(x1i, y0i, width);
-    let p01 = hdr_texel(x0i, y1i, width);
-    let p11 = hdr_texel(x1i, y1i, width);
-
-    let top = fma(p10, vec3<f32>(tx), p00 * (1.0 - tx));
-    let bottom = fma(p11, vec3<f32>(tx), p01 * (1.0 - tx));
-    return fma(bottom, vec3<f32>(ty), top * (1.0 - ty));
-}
-
-// The megakernel reads the map's exposure and yaw from its transport uniform
-// (`params.hdr_exposure`, `params.hdr_rot_cos`, `params.hdr_rot_sin` in
-// `transport_bounce/02_scene_bindings.wgsl`). This module carries just those three fields in
-// its own uniform (binding 14), so `hdr_rgb_at_exposure`, `hdr_rot` and `hdr_env_radiance_at`
-// keep the megakernel's text. At exposure 1.0 and rotation (1, 0) the texel and the direction
-// pass through untouched, as `EnvironmentMap::radiance_at` on the CPU.
-struct HdrEnvCheckParams {
-    hdr_exposure: f32,
-    hdr_rot_cos: f32,
-    hdr_rot_sin: f32,
-    _pad0: f32,
-}
-
-@group(0) @binding(14) var<uniform> params: HdrEnvCheckParams;
-
-fn hdr_rgb_at_exposure(rgb: vec3<f32>) -> vec3<f32> {
-    let exposure = params.hdr_exposure;
-    if (exposure == 1.0) {
-        return rgb;
-    }
-    return rgb * exposure;
-}
-
-fn hdr_rot() -> vec2<f32> {
-    return vec2<f32>(params.hdr_rot_cos, params.hdr_rot_sin);
-}
-
-fn hdr_env_radiance_at(dir: vec3<f32>, lambda_nm: f32) -> f32 {
-    let uv = hdr_direction_to_uv(hdr_world_to_map(dir, hdr_rot()));
-    let rgb = hdr_rgb_at_exposure(hdr_env_sample_bilinear(uv.x, uv.y));
-    return rgb_to_spectral_radiance(rgb.x, rgb.y, rgb.z, lambda_nm);
-}
-
-@compute @workgroup_size(64)
-fn hdr_env_radiance_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= arrayLength(&hdr_env_cases)) {
-        return;
-    }
-    let c = hdr_env_cases[idx];
-    hdr_env_out[idx] = hdr_env_radiance_at(vec3<f32>(c.dir_x, c.dir_y, c.dir_z), c.lambda_nm);
-}

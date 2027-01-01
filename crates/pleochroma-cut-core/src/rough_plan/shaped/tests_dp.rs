@@ -161,6 +161,8 @@ pub(super) fn cylinder_fixture(cells: [usize; 3]) -> ClipFixture {
     ClipFixture::new(&model, settings_with(1, 0.3, 0.2, 0.5), 99, cells)
 }
 
+/// `size_table_lanes` is the shared lane builder (`build_piece_table_lanes`), not a copy
+/// of it: its table is the serial one for every lane count.
 #[test]
 fn the_size_table_on_lanes_is_the_serial_table_with_one_event_per_plane() {
     let fx = cylinder_fixture([8, 8, 8]);
@@ -212,6 +214,8 @@ fn the_size_table_on_lanes_is_the_serial_table_with_one_event_per_plane() {
     }
 }
 
+/// The events of the serial clipped build (one per `GRID_POLL_PIECES` entries) and its
+/// cancel points, on a 5 x 5 x 5 grid in the default suite.
 #[test]
 fn the_clipped_build_reports_one_event_per_1024_pieces_and_cancels_on_any_of_them() {
     // A 5 x 5 x 5 grid is 15^3 = 3,375 table entries (four poll intervals), so the four builds
@@ -307,6 +311,8 @@ fn a_range_jobs_concatenate_to_the_serial_table() {
     assert_eq!(a_range_blocks(&fx, Some(&serial.classes)), serial);
 }
 
+/// The job build over lanes (the lane build of the clipped table) is the serial table for
+/// every lane count, with its events, on a 6 x 6 x 6 grid in the default suite.
 #[test]
 fn the_job_build_is_the_serial_table_for_any_lane_count() {
     let fx = corner_cut_fixture();
@@ -540,13 +546,12 @@ fn plain_model() -> RoughModel {
 }
 
 /// The number of cells a run of `len_mm` covers along `axis`: `len = g * unit - kerf`.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the rounded ratio is a small non-negative cell count"
-)]
 fn cells_of(grid: &ShapedGrid, axis: usize, len_mm: f64) -> usize {
-    ((len_mm + grid.kerf_mm) / grid.unit[axis]).round() as usize
+    // The cell count whose run is nearest to `len_mm`.
+    let miss = |g: &usize| (*g as f64).mul_add(grid.unit[axis], -grid.kerf_mm) - len_mm;
+    (1..=grid.cells[axis])
+        .min_by(|a, b| miss(a).abs().total_cmp(&miss(b).abs()))
+        .expect("a grid has at least one cell per axis")
 }
 
 /// The sum of the table values of the pieces of `tree`, each piece found from its

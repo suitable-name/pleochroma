@@ -1,17 +1,36 @@
 import { TrainerTheme } from "../theme.slint";
-import { ChartData } from "../models.slint";
+import { ChartData, TrainingController } from "../models.slint";
 
 // A line chart over a ChartData: title and latest value, y-axis min / max, x-axis first / last,
 // grid, optional goal line, and an honest empty state.
 export component Chart inherits Rectangle {
     in property <ChartData> data;
+    in property <int> series;
     in property <color> line: TrainerTheme.accent-cyan;
+    private property <length> plot-width: plot-area.width;
+    private property <length> plot-height: plot-area.height;
+    private property <length> plot-stroke: 2px;
+    private property <bool> over-plot: plot-touch.has-hover;
+    private property <string> sample-tip;
+    function report-size() {
+        TrainingController.chart_size(root.series, root.plot-width / 1px, root.plot-height / 1px);
+    }
+    function sample-under-pointer() {
+        root.sample-tip = root.data.has_data && root.over-plot && root.plot-width > root.plot-stroke
+            ? TrainingController.chart_tooltip(root.series, (plot-touch.mouse-x - root.plot-stroke / 2) / (root.plot-width - root.plot-stroke))
+            : "";
+    }
+    init => { root.report-size(); }
+    changed plot-width => { root.report-size(); }
+    changed plot-height => { root.report-size(); }
+    changed over-plot => { root.sample-under-pointer(); }
+    changed data => { root.sample-under-pointer(); }
 
     min-height: 150px;
     background: TrainerTheme.bg-card;
     border-radius: TrainerTheme.radius;
     border-width: 1px;
-    border-color: ta.has-hover ? TrainerTheme.border-medium : TrainerTheme.border-subtle;
+    border-color: root.over-plot ? TrainerTheme.border-medium : TrainerTheme.border-subtle;
 
     accessible-role: text;
     accessible-label: root.data.title + (root.data.has_data ? ", latest " + root.data.latest + " " + root.data.unit : ", no data yet");
@@ -70,7 +89,7 @@ export component Chart inherits Rectangle {
                 }
             }
             // Plot area
-            Rectangle {
+            plot-area := Rectangle {
                 background: TrainerTheme.bg-input;
                 border-radius: 4px;
                 clip: true;
@@ -85,6 +104,7 @@ export component Chart inherits Rectangle {
                     height: parent.height;
                     viewbox-width: 1000;
                     viewbox-height: 400;
+                    fit: fill;
                     commands: root.data.reference;
                     stroke: TrainerTheme.accent-amber;
                     stroke-width: 1px;
@@ -95,9 +115,10 @@ export component Chart inherits Rectangle {
                     height: parent.height;
                     viewbox-width: 1000;
                     viewbox-height: 400;
+                    fit: fill;
                     commands: root.data.commands;
                     stroke: root.line;
-                    stroke-width: 2px;
+                    stroke-width: root.plot-stroke;
                     stroke-line-join: round;
                     fill: transparent;
                 }
@@ -111,6 +132,10 @@ export component Chart inherits Rectangle {
                     width: parent.width - 24px;
                     x: 12px;
                     height: parent.height;
+                }
+                plot-touch := TouchArea {
+                    mouse-cursor: MouseCursor.default;
+                    moved => { root.sample-under-pointer(); }
                 }
             }
         }
@@ -132,8 +157,7 @@ export component Chart inherits Rectangle {
             }
         }
     }
-    ta := TouchArea { mouse-cursor: MouseCursor.default; }
-    if root.data.help != "": Tooltip {
-        text: @markdown("\{root.data.help}");
+    if root.data.help != "" || root.sample-tip != "": Tooltip {
+        text: root.sample-tip != "" ? @markdown("\{root.sample-tip}") : @markdown("\{root.data.help}");
     }
 }

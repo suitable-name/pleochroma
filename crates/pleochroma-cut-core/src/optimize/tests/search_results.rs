@@ -6,6 +6,9 @@
 //! pure geometry, so the fast score the search accepts on and the full score the result
 //! is gated on agree exactly, and a run is certain to find a better design: some angle
 //! always has a direction that keeps more of the rough.
+//!
+//! Every test runs on a self-contained stand-in (the brilliant of [`super::stand_ins`]) and
+//! also on the library design when the library holds it.
 
 use super::{
     super::{
@@ -15,11 +18,16 @@ use super::{
         optimize_design_with,
     },
     anchored::{anchored_options, hinge_points},
-    fixtures::{imported_rbc, pinned_mast, rbc_445, uncertified_outcome, yield_only_weights},
+    fixtures::{
+        imported_rbc, pinned_mast, rbc_445, uncertified_candidate, uncertified_outcome,
+        yield_only_weights,
+    },
+    stand_ins::{imported, meet_derived, on_each},
 };
 use crate::{
-    design::{Design, tier_plane_ranges},
+    design::{Design, is_horizontal_angle, tier_plane_ranges},
     edit::History,
+    preform::PreformSpec,
 };
 use pleochroma::{
     geometry::{
@@ -43,6 +51,15 @@ fn small_config(max_evaluations: usize) -> OptimizeConfig {
         max_evaluations,
         polish_start_step_deg: None,
         ..OptimizeConfig::default()
+    }
+}
+
+/// `config` starting at half a degree, so that the stand-in's whole-stone stretch stays inside
+/// the one-degree bounds and is accepted.
+fn short_steps(config: OptimizeConfig) -> OptimizeConfig {
+    OptimizeConfig {
+        initial_step_deg: 0.5,
+        ..config
     }
 }
 
@@ -78,14 +95,15 @@ fn state_of(design: &Design, free: &[usize], candidate: &OptimizeCandidate) -> V
 
 #[test]
 fn default_request_matches_plain_search_and_flat_depths_can_be_unlocked() {
-    let Some(imported) = imported_rbc() else {
-        return;
-    };
+    on_each(imported(), imported_rbc(), check_default_request);
+}
+
+fn check_default_request(imported: &Design) {
     let material = GemMaterial::diamond();
     let config = small_config(4);
-    let plain = optimize_design(&imported, &material, &config, &SearchHooks::default()).unwrap();
+    let plain = optimize_design(imported, &material, &config, &SearchHooks::default()).unwrap();
     let default = optimize_design_with(
-        &imported,
+        imported,
         &material,
         &config,
         &OptimizeOptions::default(),
@@ -100,7 +118,7 @@ fn default_request_matches_plain_search_and_flat_depths_can_be_unlocked() {
         ..Default::default()
     };
     let result = optimize_design_with(
-        &imported,
+        imported,
         &material,
         &config,
         &options,
@@ -112,10 +130,10 @@ fn default_request_matches_plain_search_and_flat_depths_can_be_unlocked() {
     for candidate in result.candidates {
         assert_eq!(candidate.changes.len(), 0);
         assert_ne!(candidate.mast_changes.len(), 0);
-        let accepted = crate::optimize::materialize_candidate(&imported, &candidate)
+        let accepted = crate::optimize::materialize_candidate(imported, &candidate)
             .unwrap()
             .0;
-        crate::meet_preservation::MeetPreservationBaseline::capture(&imported)
+        crate::meet_preservation::MeetPreservationBaseline::capture(imported)
             .unwrap()
             .validate(
                 &accepted,
@@ -133,6 +151,8 @@ struct AnchoredRun {
     config: OptimizeConfig,
     result: OptimizeResult,
     final_full_reports: usize,
+    /// The girdle facets, the table and the culet: tiers no candidate may turn.
+    fixed: &'static [usize],
 }
 
 fn run_anchored(
@@ -165,66 +185,82 @@ fn anchored_config() -> OptimizeConfig {
     }
 }
 
-/// The run every test below inspects, done once: an imported design (every tier
-/// pinned), anchored tiers varied about their hinges, each within one degree, three
-/// candidates wanted.
-fn anchored_run() -> Option<&'static AnchoredRun> {
-    static RUN: OnceLock<Option<AnchoredRun>> = OnceLock::new();
-    RUN.get_or_init(|| {
-        let design = imported_rbc()?;
-        let options = bounded_anchored_options(&design, 3);
-        let config = anchored_config();
-        let (result, final_full_reports) = run_anchored(&design, &options, &config);
-        Some(AnchoredRun {
-            design,
-            options,
-            config,
-            result,
-            final_full_reports,
+/// The run the tests below inspect: an imported design (every tier pinned), anchored tiers
+/// varied about their hinges, each within one degree, three candidates wanted. It searched and
+/// kept candidates, so no test that loops over them passes on nothing.
+fn inspected_run(design: Design, config: OptimizeConfig, fixed: &'static [usize]) -> AnchoredRun {
+    for &tier in fixed {
+        assert!(
+            !candidate::angle_is_variable(design.tiers[tier].angle_deg),
+            "tier {tier} is a girdle facet, a table or a culet"
+        );
+    }
+    let options = bounded_anchored_options(&design, 3);
+    let (result, final_full_reports) = run_anchored(&design, &options, &config);
+    assert!(result.outcome.evaluations > 0, "the run searched");
+    assert!(!result.candidates.is_empty(), "the run keeps candidates");
+    AnchoredRun {
+        design,
+        options,
+        config,
+        result,
+        final_full_reports,
+        fixed,
+    }
+}
+
+/// Runs `check` on the stand-in's run and on the library design's, each searched once.
+fn on_anchored_runs(check: impl Fn(&AnchoredRun)) {
+    static STAND_IN: OnceLock<AnchoredRun> = OnceLock::new();
+    static LIBRARY: OnceLock<Option<AnchoredRun>> = OnceLock::new();
+    let stand_in = STAND_IN
+        .get_or_init(|| inspected_run(imported(), short_steps(anchored_config()), &[0, 4, 7]));
+    let library = LIBRARY
+        .get_or_init(|| {
+            imported_rbc().map(|design| inspected_run(design, anchored_config(), &[2, 3, 11]))
         })
-    })
-    .as_ref()
+        .as_ref();
+    on_each(stand_in, library, |run| check(run));
 }
 
 #[test]
 fn an_imported_design_improves_once_anchored_tiers_may_vary() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
-    let outcome = &run.result.outcome;
-    assert!(outcome.evaluations > 0);
-    assert!(
-        !outcome.changes.is_empty(),
-        "yield can always be improved: some anchored tier must have moved"
-    );
-    assert!(outcome.after_score <= outcome.before_score);
-    assert!(
-        outcome.after_yield_loss_pct <= outcome.before_yield_loss_pct,
-        "the yield is the objective here"
-    );
+    on_anchored_runs(|run| {
+        let outcome = &run.result.outcome;
+        assert!(outcome.evaluations > 0);
+        assert!(
+            !outcome.changes.is_empty(),
+            "yield can always be improved: some anchored tier must have moved"
+        );
+        assert!(outcome.after_score <= outcome.before_score);
+        assert!(
+            outcome.after_yield_loss_pct <= outcome.before_yield_loss_pct,
+            "the yield is the objective here"
+        );
+    });
 }
 
 #[test]
 fn the_best_candidate_is_the_plain_outcome() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
-    let best = run
-        .result
-        .best_candidate()
-        .expect("a run that changed something has a best candidate");
-    assert_eq!(best.changes, run.result.outcome.changes);
-    assert_eq!(best.mast_changes, run.result.mast_changes);
-    assert_eq!(best.after, run.result.outcome.after);
-    assert_eq!(best.score, run.result.outcome.after_score);
-    assert_eq!(best.yield_loss_pct, run.result.outcome.after_yield_loss_pct);
+    on_anchored_runs(|run| {
+        let best = run
+            .result
+            .best_candidate()
+            .expect("a run that changed something has a best candidate");
+        assert_eq!(best.changes, run.result.outcome.changes);
+        assert_eq!(best.mast_changes, run.result.mast_changes);
+        assert_eq!(best.after, run.result.outcome.after);
+        assert_eq!(best.score, run.result.outcome.after_score);
+        assert_eq!(best.yield_loss_pct, run.result.outcome.after_yield_loss_pct);
+    });
 }
 
 #[test]
 fn candidates_are_ranked_bounded_and_distinct() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
+    on_anchored_runs(check_ranking);
+}
+
+fn check_ranking(run: &AnchoredRun) {
     let candidates = &run.result.candidates;
     assert!(
         (1..=3).contains(&candidates.len()),
@@ -268,65 +304,72 @@ fn candidates_are_ranked_bounded_and_distinct() {
     }
 }
 
+/// Every scoring of the result reports the final stage. "No more than one scoring
+/// per kept candidate" holds only for a run whose `Full` gate passes every state (this
+/// yield-only run); a run whose gate refuses states may score up to `FULL_GATE_RESERVE` more,
+/// and the pool is sized for exactly that.
 #[test]
 fn every_scoring_of_the_result_reports_the_final_stage() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
-    assert!(
-        run.final_full_reports >= run.result.candidates.len(),
-        "{} FinalFull reports for {} candidates",
-        run.final_full_reports,
-        run.result.candidates.len()
-    );
-    // Yield is pure geometry, so the `Full` gate passes every state this run scores: one scoring
-    // per kept candidate, and no fallback. A run whose gate refuses states (an optical run)
-    // scores up to `FULL_GATE_RESERVE` more, which this fixture cannot show.
-    assert!(
-        run.final_full_reports <= 3,
-        "this yield-only run scores one state per kept candidate and no fallback"
-    );
+    on_anchored_runs(|run| {
+        assert_eq!(
+            run.options.pool_capacity(),
+            run.options.candidate_capacity() + super::super::options::FULL_GATE_RESERVE,
+            "the pool holds the kept candidates plus the reserve a refusing gate can use"
+        );
+        assert!(
+            run.final_full_reports >= run.result.candidates.len(),
+            "{} FinalFull reports for {} candidates",
+            run.final_full_reports,
+            run.result.candidates.len()
+        );
+        // Yield is pure geometry, so the `Full` gate passes every state this run scores: one
+        // scoring per kept candidate, and no fallback. A run whose gate refuses states (an
+        // optical run) scores up to `FULL_GATE_RESERVE` more, which these fixtures cannot show.
+        assert!(
+            run.final_full_reports <= run.options.candidate_capacity(),
+            "this yield-only run scores one state per kept candidate and no fallback"
+        );
+    });
 }
 
 #[test]
 fn only_movable_free_tiers_change_and_bounds_hold() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
-    let free = free_tier_indices_with(&run.design, &run.options);
-    for kept in &run.result.candidates {
-        for change in &kept.changes {
+    on_anchored_runs(|run| {
+        let free = free_tier_indices_with(&run.design, &run.options);
+        for kept in &run.result.candidates {
+            for change in &kept.changes {
+                assert!(
+                    free.contains(&change.index),
+                    "tier {} is not free",
+                    change.index
+                );
+                assert!(candidate::angle_is_variable(change.from_deg));
+                assert!(
+                    (change.to_deg - change.from_deg).abs() <= BOUND_DEG + 1e-9,
+                    "tier {} moved {} -> {}, past its bound",
+                    change.index,
+                    change.from_deg,
+                    change.to_deg
+                );
+                assert_eq!(
+                    change.to_deg.is_sign_negative(),
+                    change.from_deg.is_sign_negative(),
+                    "tier {} changed side",
+                    change.index
+                );
+            }
+        }
+        // The table and the girdle facets are in no change at all.
+        for &fixed in run.fixed {
             assert!(
-                free.contains(&change.index),
-                "tier {} is not free",
-                change.index
-            );
-            assert!(candidate::angle_is_variable(change.from_deg));
-            assert!(
-                (change.to_deg - change.from_deg).abs() <= BOUND_DEG + 1e-9,
-                "tier {} moved {} -> {}, past its bound",
-                change.index,
-                change.from_deg,
-                change.to_deg
-            );
-            assert_eq!(
-                change.to_deg.is_sign_negative(),
-                change.from_deg.is_sign_negative(),
-                "tier {} changed side",
-                change.index
+                run.result
+                    .candidates
+                    .iter()
+                    .all(|c| c.changes.iter().all(|change| change.index != fixed)),
+                "tier {fixed} must never move"
             );
         }
-    }
-    // The table (tier 11) and the girdle facets (2, 3) are in no change at all.
-    for fixed in [2usize, 3, 11] {
-        assert!(
-            run.result
-                .candidates
-                .iter()
-                .all(|c| c.changes.iter().all(|change| change.index != fixed)),
-            "tier {fixed} must never move"
-        );
-    }
+    });
 }
 
 /// Angles and depths are independent variables of the projection: a flat pinned tier (the
@@ -335,24 +378,30 @@ fn only_movable_free_tiers_change_and_bounds_hold() {
 /// a depth only moves on a tier the projection may move, from the mast the design pinned.
 #[test]
 fn every_mast_change_is_on_a_movable_tier_and_starts_from_the_pinned_mast() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
-    let movable = crate::optimize::constrained::movable_masts(&run.design, &run.options);
-    for candidate in &run.result.candidates {
-        for mast in &candidate.mast_changes {
-            assert!(
-                movable.contains(&mast.index),
-                "tier {} has a mast change but its depth is locked",
-                mast.index
-            );
-            assert_eq!(
-                mast.from_mast.to_bits(),
-                pinned_mast(&run.design, mast.index).to_bits()
-            );
-            assert_ne!(mast.from_mast.to_bits(), mast.to_mast.to_bits());
+    on_anchored_runs(|run| {
+        let movable = crate::optimize::constrained::movable_masts(&run.design, &run.options);
+        assert!(
+            run.result
+                .candidates
+                .iter()
+                .any(|candidate| !candidate.mast_changes.is_empty()),
+            "some candidate moves a depth"
+        );
+        for candidate in &run.result.candidates {
+            for mast in &candidate.mast_changes {
+                assert!(
+                    movable.contains(&mast.index),
+                    "tier {} has a mast change but its depth is locked",
+                    mast.index
+                );
+                assert_eq!(
+                    mast.from_mast.to_bits(),
+                    pinned_mast(&run.design, mast.index).to_bits()
+                );
+                assert_ne!(mast.from_mast.to_bits(), mast.to_mast.to_bits());
+            }
         }
-    }
+    });
 }
 
 /// An applied candidate is guaranteed by the projection's contract: the whole original meet
@@ -361,9 +410,10 @@ fn every_mast_change_is_on_a_movable_tier_and_starts_from_the_pinned_mast() {
 /// `max_junction_displacement`), so a facet need not still pass through its hinge.
 #[test]
 fn applied_candidates_keep_the_original_meets_within_the_policy() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
+    on_anchored_runs(check_applied_meets);
+}
+
+fn check_applied_meets(run: &AnchoredRun) {
     let baseline = crate::meet_preservation::MeetPreservationBaseline::capture(&run.design)
         .expect("the fixture's network is captured");
     let policy = run.options.preservation_policy;
@@ -412,9 +462,10 @@ fn applied_candidates_keep_the_original_meets_within_the_policy() {
 
 #[test]
 fn applying_the_result_is_one_exact_undo_step() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
+    on_anchored_runs(check_one_undo_step);
+}
+
+fn check_one_undo_step(run: &AnchoredRun) {
     let mut design = run.design.clone();
     let mut history = History::new();
     let touched = apply_optimize_result(&mut history, &mut design, &run.result)
@@ -463,81 +514,42 @@ fn applying_the_result_is_one_exact_undo_step() {
 
 #[test]
 fn the_same_inputs_give_the_same_result_candidates_and_masts_included() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
-    let (again, _) = run_anchored(&run.design, &run.options, &run.config);
-    assert_eq!(again, run.result);
-}
-
-#[test]
-fn a_candidate_that_no_longer_validates_is_dropped_not_fatal() {
-    let Some(run) = anchored_run() else {
-        return;
-    };
-    assert!(
-        !run.result.candidates.is_empty(),
-        "the fixture run must keep candidates"
-    );
-    let baseline =
-        crate::meet_preservation::MeetPreservationBaseline::capture(&run.design).unwrap();
-    // No junction may travel at all: every changed candidate fails its re-validation,
-    // while the unchanged design still validates.
-    let mut options = run.options.clone();
-    options.preservation_policy = crate::meet_preservation::PreservationPolicy {
-        max_junction_displacement: 0.0,
-        ..crate::meet_preservation::PreservationPolicy::OPTIMIZE
-    };
-    let mut result = run.result.clone();
-    // Nothing is known about the candidates (an empty `scored`), so each is validated here.
-    let basis = crate::optimize::provenance::StampBasis {
-        diagnostics_start: crate::meet_preservation::SearchDiagnostics::default(),
-        original_facts: baseline
-            .validate(&run.design, options.preservation_policy)
-            .expect("the unchanged design validates under the strict policy"),
-        scored: Vec::new(),
-    };
-    crate::optimize::provenance::stamp_result_since(
-        &run.design,
-        &GemMaterial::diamond(),
-        &run.config,
-        &options,
-        &baseline,
-        &basis,
-        &mut result,
-    )
-    .expect("a failing rival must not become a solver error");
-    assert_eq!(result.candidates.len(), 0);
-    assert_eq!(result.outcome.changes.len(), 0);
-    assert_eq!(result.mast_changes.len(), 0);
-    assert_eq!(
-        result.outcome.after_score.to_bits(),
-        result.outcome.before_score.to_bits()
-    );
-    assert!(
-        result.outcome.provenance.is_some(),
-        "the unchanged design is still stamped"
-    );
+    on_anchored_runs(|run| {
+        let (again, _) = run_anchored(&run.design, &run.options, &run.config);
+        assert_eq!(again, run.result);
+    });
 }
 
 // --- the girdle guard, end to end ---
 
+/// A design, its table tier, the run's configuration, and whether the run is known to keep a
+/// candidate.
+type GuardCase = (Design, usize, OptimizeConfig, bool);
+
 #[test]
 fn a_guarded_run_returns_only_candidates_that_keep_the_girdle_and_the_table() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let mut options = bounded_anchored_options(&design, 2);
-    options.min_girdle_fraction = Some(0.5);
-    let config = small_config(16);
-    let (result, _) = run_anchored(&design, &options, &config);
+    on_each(
+        // The stand-in's whole-stone stretch thickens the girdle, so the guard admits it.
+        (imported(), 0, short_steps(small_config(16)), true),
+        imported_rbc().map(|design| (design, 11, small_config(16), false)),
+        check_guarded_run,
+    );
+}
 
+fn check_guarded_run((design, table, config, must_keep): &GuardCase) {
+    let mut options = bounded_anchored_options(design, 2);
+    options.min_girdle_fraction = Some(0.5);
+    let (result, _) = run_anchored(design, &options, config);
+    assert!(result.outcome.evaluations > 0, "the run searched");
+    assert!(!must_keep || !result.candidates.is_empty());
+
+    assert!(is_horizontal_angle(design.tiers[*table].angle_deg));
     let solved = design.solve().expect("fixture must solve");
     let baseline_planes = design.planes_from_solved(&solved);
     let baseline_girdle = measure_solid(&baseline_planes)
         .and_then(|m| m.girdle_thickness)
-        .expect("RBC-445 has a live girdle band");
-    let table_ranges = tier_plane_ranges(&design, &solved);
+        .expect("the design has a live girdle band");
+    let table_ranges = tier_plane_ranges(design, &solved);
 
     for candidate in &result.candidates {
         let mut applied = design.clone();
@@ -556,7 +568,7 @@ fn a_guarded_run_returns_only_candidates_that_keep_the_girdle_and_the_table() {
             panic!("an applied candidate must close");
         };
         assert!(
-            guard::ring_present(&mesh, &table_ranges[11]),
+            guard::ring_present(&mesh, &table_ranges[*table]),
             "the table facet must survive"
         );
     }
@@ -566,10 +578,11 @@ fn a_guarded_run_returns_only_candidates_that_keep_the_girdle_and_the_table() {
 
 #[test]
 fn cancellation_before_baseline_capture_returns_an_explicit_cancelled_error() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let options = bounded_anchored_options(&design, 3);
+    on_each(imported(), imported_rbc(), check_cancel_before_capture);
+}
+
+fn check_cancel_before_capture(design: &Design) {
+    let options = bounded_anchored_options(design, 3);
     let material = GemMaterial::diamond();
     let cancel = AtomicBool::new(true);
     let hooks = SearchHooks {
@@ -577,7 +590,7 @@ fn cancellation_before_baseline_capture_returns_an_explicit_cancelled_error() {
         on_progress: None,
         on_start: None,
     };
-    let result = optimize_design_with(&design, &material, &small_config(30), &options, &hooks);
+    let result = optimize_design_with(design, &material, &small_config(30), &options, &hooks);
     assert!(matches!(
         result,
         Err(crate::DesignSolveError::Preservation(
@@ -587,15 +600,16 @@ fn cancellation_before_baseline_capture_returns_an_explicit_cancelled_error() {
 }
 
 /// A cancel raised from a progress report in the middle of the coordinate stage ends the run
-/// at the next tier decision: two axial tries and the first pair that reaches three
-/// evaluations are all that were spent. The partial result is still a stamped result that
+/// at the next tier decision: the axial line search alone reaches three evaluations and is all
+/// that was spent. The partial result is still a stamped result that
 /// reads no worse than the start.
 #[test]
 fn a_cancel_during_the_coordinate_stage_stops_within_one_pair_and_keeps_a_stamped_result() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let options = bounded_anchored_options(&design, 1);
+    on_each(imported(), imported_rbc(), check_cancel_in_coordinate_stage);
+}
+
+fn check_cancel_in_coordinate_stage(design: &Design) {
+    let options = bounded_anchored_options(design, 1);
     let cancel = AtomicBool::new(false);
     let on_progress = |evaluations: usize, stage: SearchStage| {
         if stage == SearchStage::Coordinate && evaluations >= 3 {
@@ -608,7 +622,7 @@ fn a_cancel_during_the_coordinate_stage_stops_within_one_pair_and_keeps_a_stampe
         on_start: None,
     };
     let result = optimize_design_with(
-        &design,
+        design,
         &GemMaterial::diamond(),
         &small_config(30),
         &options,
@@ -616,8 +630,8 @@ fn a_cancel_during_the_coordinate_stage_stops_within_one_pair_and_keeps_a_stampe
     )
     .expect("the imported design must solve");
     assert!(result.outcome.cancelled, "the run says it was cancelled");
-    // Two axial tries make two evaluations and a pair adds at most two: the first report at
-    // or above three is three or four, and the cancel is read before the next decision.
+    // The line search makes at most four evaluations: the first report at or above three is
+    // three or four, and the cancel is read before the next decision.
     assert!(
         (3..=4).contains(&result.outcome.evaluations),
         "{} evaluations",
@@ -631,3 +645,5 @@ fn a_cancel_during_the_coordinate_stage_stops_within_one_pair_and_keeps_a_stampe
 }
 
 mod apply;
+mod axial_tries;
+mod stamping;

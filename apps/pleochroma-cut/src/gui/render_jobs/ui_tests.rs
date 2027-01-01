@@ -1,19 +1,16 @@
-//! Tests of the render queue's Slint-free layer: the Jobs window's rows, the controller's
-//! decisions, the script folder and the "Add to Queue" helpers.
+//! Tests of the render queue: the Jobs window's rows, the controller's decisions, the script
+//! folder and the "Add to Queue" helpers.
 //!
-//! Nothing here needs a window, a database or a renderer.
+//! Only the test of the script facts needs a window, and none needs a graphics card. Some tests
+//! open an in-memory library or a temp folder.
 
 use super::{
-    capture_still::{plan_still_outputs, still_label, still_summary},
     capture_video::{VideoFacts, video_label, video_summary},
-    controller::{BulkOutcome, after_finish, apply_bulk_compute, next_job},
     execute::{ExecContext, execute_job},
-    rows::{FactsMap, JobFacts, LiveProgress, queue_view, row_view},
+    rows::{FactsMap, JobFacts, queue_view},
     script_export::{BundleOptions, build_bundle, bundle_folder_name, write_bundle},
 };
-use crate::{bridge::export_thread::ExportParams, settings::LocalComputeTarget};
-#[cfg(all(feature = "beam", beam_tests))]
-use pleochroma::renderer::accel_beam::BeamPhase;
+use crate::settings::LocalComputeTarget;
 use pleochroma::{
     geometry::cuts::StandardGemCuts,
     optics::{fluorescence::Fluorescence, materials::GemMaterial, raytracer::LightingPreset},
@@ -28,12 +25,13 @@ use pleochroma_render_jobs::{
     ComputeChoice, FailureKind, JobColorSpace, JobKind, JobOutcome, JobProgress, JobSink,
     LocalEngines, RenderJobFile, StillJob, TiltVideoJob, TransferChoice, codec,
     job::{DesignInfo, HdrSource, JobCompute, OverlaySelection},
+    rows::{LiveProgress, RowFlag, RowView},
     script::{RemoteArgs, ScriptFlavor},
-    state::{APP_CLOSING_NOTE, INTERRUPTED_NOTE, JobState, StopReason},
+    state::INTERRUPTED_NOTE,
 };
 use pleochroma_vault::{
-    db::sqlite::{Database, RenderJobState},
-    model::render_job::{NewRenderJob, RenderJobMeta},
+    db::sqlite::{RenderJobKind, RenderJobState},
+    model::render_job::RenderJobMeta,
 };
 use std::{
     path::{Path, PathBuf},
@@ -42,14 +40,20 @@ use std::{
 
 // ---- Fixtures --------------------------------------------------------------------------
 
-fn meta(id: i64, kind: &str, state: &str, done: u32, total: u32) -> RenderJobMeta {
+fn meta(
+    id: i64,
+    kind: RenderJobKind,
+    state: RenderJobState,
+    done: u32,
+    total: u32,
+) -> RenderJobMeta {
     RenderJobMeta {
         job_id: id,
         position: id,
-        kind: kind.to_string(),
+        kind,
         label: format!("Job {id}"),
         summary: "A summary".to_string(),
-        state: state.to_string(),
+        state,
         frames_done: done,
         frames_total: total,
         output_path: "/out/gem.png".to_string(),
@@ -63,12 +67,12 @@ fn meta(id: i64, kind: &str, state: &str, done: u32, total: u32) -> RenderJobMet
     }
 }
 
-fn still(id: i64, state: &str) -> RenderJobMeta {
-    meta(id, "still", state, 0, 1)
+fn still(id: i64, state: RenderJobState) -> RenderJobMeta {
+    meta(id, RenderJobKind::Still, state, 0, 1)
 }
 
-fn video(id: i64, state: &str, done: u32) -> RenderJobMeta {
-    meta(id, "tilt_video", state, done, 181)
+fn video(id: i64, state: RenderJobState, done: u32) -> RenderJobMeta {
+    meta(id, RenderJobKind::TiltVideo, state, done, 181)
 }
 
 fn progress(done: u32, total: u32, fraction: f32, eta: Option<f64>) -> JobProgress {
@@ -77,44 +81,58 @@ fn progress(done: u32, total: u32, fraction: f32, eta: Option<f64>) -> JobProgre
         frames_total: total,
         fraction,
         eta_secs: eta,
+        stage: None,
         note: None,
-        beam_phase: None,
     }
 }
 
 /// The buttons of a row as a word list, in the window's order.
-fn buttons(row: &super::rows::RowView) -> Vec<&'static str> {
+fn buttons(row: &RowView) -> Vec<&'static str> {
     [
-        (row.can_run_next, "run_next"),
-        (row.can_move_up, "up"),
-        (row.can_move_down, "down"),
-        (row.can_pause, "pause"),
-        (row.can_resume, "resume"),
-        (row.can_restart, "restart"),
-        (row.can_cancel, "cancel"),
-        (row.can_show, "show"),
-        (row.can_delete, "delete"),
+        (RowFlag::CanRunNext, "run_next"),
+        (RowFlag::CanMoveUp, "up"),
+        (RowFlag::CanMoveDown, "down"),
+        (RowFlag::CanPause, "pause"),
+        (RowFlag::CanResume, "resume"),
+        (RowFlag::CanRestart, "restart"),
+        (RowFlag::CanCancel, "cancel"),
+        (RowFlag::CanShow, "show"),
+        (RowFlag::CanDelete, "delete"),
     ]
     .into_iter()
-    .filter_map(|(on, word)| on.then_some(word))
+    .filter_map(|(flag, word)| row.has(flag).then_some(word))
     .collect()
 }
 
-/// A lone row (so neither Up nor Down shows).
-fn single(meta: &RenderJobMeta, live: Option<&JobProgress>) -> super::rows::RowView {
-    row_view(meta, 0, 1, live, None)
+/// The window's row of `meta` when it is the only job (so neither Up nor Down shows), with
+/// the progress of its render and the facts the controller read of it.
+fn lone_row(meta: &RenderJobMeta, live: Option<&JobProgress>, facts: Option<JobFacts>) -> RowView {
+    let live = live.map(|progress| LiveProgress {
+        job_id: meta.job_id,
+        progress: progress.clone(),
+    });
+    let facts: FactsMap = facts
+        .map(|facts| (meta.job_id, facts))
+        .into_iter()
+        .collect();
+    let mut view = queue_view(std::slice::from_ref(meta), false, live.as_ref(), &facts);
+    view.rows.remove(0)
+}
+
+/// [`lone_row`] of a job whose facts are not read yet.
+fn single(meta: &RenderJobMeta, live: Option<&JobProgress>) -> RowView {
+    lone_row(meta, live, None)
 }
 
 // ---- Rows --------------------------------------------------------------------------
 
 #[test]
 fn a_waiting_still_row() {
-    let row = single(&still(7, "queued"), None);
+    let row = single(&still(7, RenderJobState::Queued), None);
     assert_eq!(row.id, 7);
-    assert_eq!(row.number_text, "1");
     assert_eq!(row.label, "Job 7");
     assert_eq!(row.kind_text, "Still Image");
-    assert_eq!(row.state_word, "queued");
+    assert_eq!("queued", row.state_word);
     assert_eq!(row.state_text, "Queued");
     assert_eq!(row.summary, "A summary");
     assert_eq!(row.progress_text, "Waiting");
@@ -123,55 +141,10 @@ fn a_waiting_still_row() {
     assert_eq!(buttons(&row), ["run_next", "pause", "cancel", "delete"]);
 }
 
-/// A running job with beam tracing on names its phase; a job without beams is unchanged.
-#[cfg(all(feature = "beam", beam_tests))]
-#[test]
-fn a_running_beam_row_shows_its_phase() {
-    let mut beams = still(1, "running");
-    beams.summary = format!("A summary{}", super::rows::BEAM_DETAIL);
-    let tracing = progress(0, 1, 0.3, None);
-    assert_eq!(
-        single(&beams, Some(&tracing)).progress_text,
-        "30% \u{b7} tracing beams"
-    );
-    // The phase the export reports wins over the note: a stale "Beams:" note from the previous
-    // frame must still read "tracing" while the report says Tracing.
-    let mut stale = progress(0, 1, 0.3, None);
-    stale.note = Some("Beams: 142k leaves, 0.8 % residual".to_string());
-    stale.beam_phase = Some(BeamPhase::Tracing);
-    assert_eq!(
-        single(&beams, Some(&stale)).progress_text,
-        "30% \u{b7} tracing beams"
-    );
-    // The reported Finishing phase shows without any note (the residual runs for most of the job).
-    let mut residual = progress(0, 1, 0.6, None);
-    residual.beam_phase = Some(BeamPhase::Finishing);
-    assert_eq!(
-        single(&beams, Some(&residual)).progress_text,
-        "60% \u{b7} finishing"
-    );
-    // A report that carries no phase (a video frame) falls back to the closing note.
-    let mut finishing = progress(0, 1, 0.8, Some(60.0));
-    finishing.note = Some("Beams: 142k leaves, 0.8 % residual".to_string());
-    assert_eq!(
-        single(&beams, Some(&finishing)).progress_text,
-        "80% \u{b7} finishing \u{b7} about 1 min left"
-    );
-    // Without beams the same progress reads as it always did.
-    assert_eq!(
-        single(&still(1, "running"), Some(&finishing)).progress_text,
-        "80% \u{b7} about 1 min left"
-    );
-    // The phase shows only while the job runs.
-    let mut waiting = still(1, "queued");
-    waiting.summary = beams.summary;
-    assert_eq!(single(&waiting, None).progress_text, "Waiting");
-}
-
 #[test]
 fn a_running_still_row_shows_percent_and_time_left() {
     let live = progress(0, 1, 0.42, Some(190.0));
-    let row = single(&still(1, "running"), Some(&live));
+    let row = single(&still(1, RenderJobState::Running), Some(&live));
     assert_eq!(row.state_text, "Running");
     assert_eq!(row.progress_text, "42% \u{b7} about 3 min left");
     assert_eq!(row.progress, 0.42);
@@ -179,17 +152,17 @@ fn a_running_still_row_shows_percent_and_time_left() {
 
     let no_estimate = progress(0, 1, 0.42, None);
     assert_eq!(
-        single(&still(1, "running"), Some(&no_estimate)).progress_text,
+        single(&still(1, RenderJobState::Running), Some(&no_estimate)).progress_text,
         "42%"
     );
-    let starting = single(&still(1, "running"), None);
+    let starting = single(&still(1, RenderJobState::Running), None);
     assert_eq!(starting.progress_text, "Starting");
     assert_eq!(starting.progress, 0.0);
 }
 
 #[test]
 fn a_paused_still_starts_again_from_the_beginning() {
-    let row = single(&still(1, "paused"), None);
+    let row = single(&still(1, RenderJobState::Paused), None);
     assert_eq!(
         row.progress_text,
         "Paused \u{b7} starts again from the beginning"
@@ -200,7 +173,7 @@ fn a_paused_still_starts_again_from_the_beginning() {
         ["run_next", "resume", "restart", "cancel", "delete"]
     );
 
-    let mut interrupted = still(1, "paused");
+    let mut interrupted = still(1, RenderJobState::Paused);
     interrupted.error_text = Some(INTERRUPTED_NOTE.to_string());
     assert_eq!(
         single(&interrupted, None).progress_text,
@@ -211,21 +184,21 @@ fn a_paused_still_starts_again_from_the_beginning() {
 
 #[test]
 fn a_done_still_names_its_file_and_can_be_shown() {
-    let mut done = still(1, "done");
+    let mut done = still(1, RenderJobState::Done);
     done.result_path = Some("/out/gem (2).png".to_string());
     let row = single(&done, None);
     assert_eq!(row.progress_text, "Saved: gem (2).png");
     assert_eq!(row.progress, 1.0);
-    assert!(row.can_show);
+    assert!(row.has(RowFlag::CanShow));
     assert_eq!(buttons(&row), ["restart", "show", "delete"]);
 
     // Without a recorded result there is nothing to show.
-    assert!(!single(&still(1, "done"), None).can_show);
+    assert!(!single(&still(1, RenderJobState::Done), None).has(RowFlag::CanShow));
 }
 
 #[test]
 fn a_failed_row_carries_the_error_in_red_text() {
-    let mut failed = still(1, "failed");
+    let mut failed = still(1, RenderJobState::Failed);
     failed.error_text = Some("The HDR map is missing.".to_string());
     let row = single(&failed, None);
     assert_eq!(row.state_text, "Failed");
@@ -233,13 +206,13 @@ fn a_failed_row_carries_the_error_in_red_text() {
     assert_eq!(row.progress_text, "");
     assert_eq!(buttons(&row), ["run_next", "resume", "restart", "delete"]);
 
-    let no_text = single(&still(1, "failed"), None);
+    let no_text = single(&still(1, RenderJobState::Failed), None);
     assert_eq!(no_text.error_text, "The job failed.");
 }
 
 #[test]
 fn a_cancelled_row_can_only_be_restarted_or_deleted() {
-    let row = single(&still(1, "cancelled"), None);
+    let row = single(&still(1, RenderJobState::Cancelled), None);
     assert_eq!(row.progress_text, "Cancelled");
     assert_eq!(row.progress, -1.0);
     assert_eq!(buttons(&row), ["restart", "delete"]);
@@ -248,7 +221,7 @@ fn a_cancelled_row_can_only_be_restarted_or_deleted() {
 #[test]
 fn tilt_video_rows_speak_in_frames() {
     let live = progress(36, 181, 0.2, Some(720.0));
-    let running = single(&video(1, "running", 36), Some(&live));
+    let running = single(&video(1, RenderJobState::Running, 36), Some(&live));
     assert_eq!(running.kind_text, "Tilt Video");
     assert_eq!(
         running.progress_text,
@@ -256,251 +229,77 @@ fn tilt_video_rows_speak_in_frames() {
     );
     assert_eq!(running.progress, 0.2);
     assert_eq!(
-        single(&video(1, "running", 0), None).progress_text,
+        single(&video(1, RenderJobState::Running, 0), None).progress_text,
         "Frame 1 of 181"
     );
 
-    let waiting_fresh = single(&video(1, "queued", 0), None);
+    let waiting_fresh = single(&video(1, RenderJobState::Queued, 0), None);
     assert_eq!(waiting_fresh.progress_text, "Waiting");
     assert_eq!(waiting_fresh.progress, -1.0);
-    let waiting_partway = single(&video(1, "queued", 36), None);
+    let waiting_partway = single(&video(1, RenderJobState::Queued, 36), None);
     assert_eq!(
         waiting_partway.progress_text,
         "Waiting \u{b7} 36 of 181 frames done"
     );
     assert_eq!(waiting_partway.progress, 36.0_f32 / 181.0_f32);
 
-    let paused = single(&video(1, "paused", 36), None);
+    let paused = single(&video(1, RenderJobState::Paused, 36), None);
     assert_eq!(paused.progress_text, "Paused at frame 37 of 181");
     assert_eq!(paused.progress, 36.0_f32 / 181.0_f32);
     assert_eq!(
-        single(&video(1, "paused", 0), None).progress_text,
+        single(&video(1, RenderJobState::Paused, 0), None).progress_text,
         "Paused at frame 1 of 181"
     );
 
-    let mut failed = video(1, "failed", 5);
+    let mut failed = video(1, RenderJobState::Failed, 5);
     failed.error_text = Some("A frame failed.".to_string());
     let failed = single(&failed, None);
     assert_eq!(failed.progress_text, "5 of 181 frames done");
     assert_eq!(failed.error_text, "A frame failed.");
 
-    let mut done = video(1, "done", 181);
+    let mut done = video(1, RenderJobState::Done, 181);
     done.result_path = Some("/out/video/tilt.mp4".to_string());
     assert_eq!(single(&done, None).progress_text, "Saved: tilt.mp4");
 }
 
 #[test]
 fn only_the_first_row_hides_up_and_only_the_last_hides_down() {
-    let metas = [still(1, "queued"), still(2, "queued"), still(3, "queued")];
-    let first = row_view(&metas[0], 0, 3, None, None);
-    let middle = row_view(&metas[1], 1, 3, None, None);
-    let last = row_view(&metas[2], 2, 3, None, None);
-    assert_eq!((first.can_move_up, first.can_move_down), (false, true));
-    assert_eq!((middle.can_move_up, middle.can_move_down), (true, true));
-    assert_eq!((last.can_move_up, last.can_move_down), (true, false));
-    assert_eq!(
-        (first.number_text, middle.number_text, last.number_text),
-        ("1".to_string(), "2".to_string(), "3".to_string())
-    );
-}
-
-#[test]
-fn an_unknown_state_word_gives_a_neutral_row_with_only_delete() {
-    let row = row_view(&still(4, "frozen"), 1, 3, None, None);
-    assert_eq!(row.state_word, "unknown");
-    assert_eq!(row.state_text, "Unknown");
-    assert_eq!(row.progress, -1.0);
-    assert_eq!(row.progress_text, "");
-    assert_eq!(row.error_text, "");
-    assert_eq!(buttons(&row), ["delete"]);
-}
-
-#[test]
-fn the_chip_is_hidden_with_no_jobs_and_when_only_finished_jobs_remain() {
-    let empty = queue_view(&[], false, None, &FactsMap::new());
-    assert_eq!(empty.rows, Vec::<super::rows::RowView>::new());
-    assert!(!empty.chip_visible);
-    assert!(!empty.can_start_queue);
-    assert_eq!(empty.queue_status, "");
-    assert_eq!(empty.chip_progress, -1.0);
-
-    let finished = queue_view(
-        &[still(1, "done"), still(2, "cancelled")],
-        false,
-        None,
-        &FactsMap::new(),
-    );
-    assert!(!finished.chip_visible);
-    assert!(!finished.can_start_queue);
-    assert_eq!(finished.queue_status, "1 done");
-
-    // A started queue shows the chip even when the last job just finished.
-    let started = queue_view(&[still(1, "done")], true, None, &FactsMap::new());
-    assert!(started.chip_visible);
-    assert!(started.queue_running);
-    assert_eq!(started.chip_text, "Jobs");
-}
-
-#[test]
-fn a_paused_job_keeps_the_chip_on_screen() {
-    let view = queue_view(&[still(1, "paused")], false, None, &FactsMap::new());
-    assert!(view.chip_visible);
-    assert!(!view.can_start_queue);
-    assert_eq!(view.chip_text, "Jobs: 1 paused");
-}
-
-#[test]
-fn waiting_jobs_show_the_chip_and_the_queue_line() {
-    let metas = [still(1, "done"), still(2, "queued"), still(3, "queued")];
-    let view = queue_view(&metas, false, None, &FactsMap::new());
-    assert!(view.chip_visible);
-    assert!(view.can_start_queue);
-    assert_eq!(view.chip_text, "Jobs: 2 waiting");
-    assert_eq!(view.chip_progress, -1.0);
-    assert_eq!(view.queue_status, "2 waiting \u{b7} 1 done");
-    assert_eq!(view.rows.len(), 3);
-}
-
-#[test]
-fn a_running_job_gives_the_chip_its_place_and_percent() {
     let metas = [
-        still(1, "done"),
-        still(2, "running"),
-        still(3, "queued"),
-        still(4, "queued"),
-        still(5, "paused"),
+        still(1, RenderJobState::Queued),
+        still(2, RenderJobState::Queued),
+        still(3, RenderJobState::Queued),
     ];
-    let live = LiveProgress {
-        job_id: 2,
-        progress: progress(0, 1, 0.42, Some(60.0)),
+    let rows = queue_view(&metas, false, None, &FactsMap::new()).rows;
+    let [first, middle, last] = rows.as_slice() else {
+        panic!("three jobs give three rows, got {rows:?}");
     };
-    let view = queue_view(&metas, true, Some(&live), &FactsMap::new());
-    assert!(view.chip_visible);
-    assert_eq!(view.chip_text, "Rendering 2 of 4 \u{b7} 42%");
-    assert_eq!(view.chip_progress, 0.42);
-    assert_eq!(
-        view.queue_status,
-        "1 running \u{b7} 2 waiting \u{b7} 1 paused \u{b7} 1 done"
-    );
-    assert_eq!(view.rows[1].progress_text, "42% \u{b7} about 1 min left");
-
-    // Progress of another job is ignored, and a running job without progress shows 0%.
-    let other = LiveProgress {
-        job_id: 9,
-        progress: progress(0, 1, 0.9, None),
-    };
-    let view = queue_view(&metas, true, Some(&other), &FactsMap::new());
-    assert_eq!(view.chip_text, "Rendering 2 of 4 \u{b7} 0%");
-    assert_eq!(view.chip_progress, 0.0);
-    assert_eq!(view.rows[1].progress_text, "Starting");
-}
-
-// ---- The controller's decisions ---------------------------------------------------
-
-fn done_outcome() -> JobOutcome {
-    JobOutcome::Done {
-        result: PathBuf::from("/out/a.png"),
-        note: None,
-    }
-}
-
-fn failed_outcome(frames_done: u32) -> JobOutcome {
-    JobOutcome::Failed {
-        kind: FailureKind::Render,
-        message: "boom".to_string(),
-        frames_done,
-    }
+    let arrows = |row: &RowView| (row.has(RowFlag::CanMoveUp), row.has(RowFlag::CanMoveDown));
+    assert_eq!(arrows(first), (false, true));
+    assert_eq!(arrows(middle), (true, true));
+    assert_eq!(arrows(last), (true, false));
 }
 
 #[test]
-fn a_finished_run_is_done_and_the_queue_goes_on() {
-    let plan = after_finish(&done_outcome(), None, true, 181);
-    assert_eq!(plan.new_state, JobState::Done);
-    assert_eq!(plan.frames_done, 181);
-    assert_eq!(
-        plan.result_path,
-        Some(PathBuf::from("/out/a.png").to_string_lossy().into_owned())
-    );
-    assert_eq!(plan.error_text, None);
-    assert!(plan.start_next);
-    assert!(plan.queue_running);
-}
-
-#[test]
-fn pause_queue_and_a_closing_app_stop_the_queue_after_any_ending() {
-    for stop in [StopReason::PauseQueue, StopReason::AppClosing] {
-        let done = after_finish(&done_outcome(), Some(stop), true, 1);
-        assert_eq!(done.new_state, JobState::Done);
-        assert!(!done.start_next);
-        assert!(!done.queue_running);
-
-        let failed = after_finish(&failed_outcome(2), Some(stop), true, 10);
-        assert_eq!(failed.new_state, JobState::Failed);
-        assert!(!failed.start_next);
-    }
-}
-
-#[test]
-fn a_queue_that_was_not_running_starts_nothing_after_a_run() {
-    let plan = after_finish(&done_outcome(), None, false, 1);
-    assert_eq!(plan.new_state, JobState::Done);
-    assert!(!plan.start_next);
-    assert!(!plan.queue_running);
-}
-
-#[test]
-fn a_failed_run_keeps_its_message_and_frames() {
-    let plan = after_finish(&failed_outcome(3), None, true, 181);
-    assert_eq!(plan.new_state, JobState::Failed);
-    assert_eq!(plan.frames_done, 3);
-    assert_eq!(plan.error_text.as_deref(), Some("boom"));
-    assert_eq!(plan.result_path, None);
-    assert!(plan.start_next);
-}
-
-#[test]
-fn a_stopped_run_follows_the_spec_table() {
-    let stopped = JobOutcome::Stopped { frames_done: 36 };
-    // (why it was stopped, new state, the queue goes on, the note left)
-    let table = [
-        (Some(StopReason::Pause), JobState::Paused, true, None),
-        (Some(StopReason::PauseQueue), JobState::Paused, false, None),
-        (Some(StopReason::Cancel), JobState::Cancelled, true, None),
-        (
-            Some(StopReason::AppClosing),
-            JobState::Paused,
-            false,
-            Some(APP_CLOSING_NOTE),
-        ),
-        (None, JobState::Paused, true, None),
-    ];
-    for (stop, state, goes_on, note) in table {
-        let plan = after_finish(&stopped, stop, true, 181);
-        assert_eq!(plan.new_state, state, "{stop:?}");
-        assert_eq!(plan.start_next, goes_on, "{stop:?}");
-        assert_eq!(plan.queue_running, goes_on, "{stop:?}");
-        assert_eq!(plan.frames_done, 36, "{stop:?}");
-        assert_eq!(plan.result_path, None, "{stop:?}");
-        assert_eq!(plan.error_text.as_deref(), note, "{stop:?}");
-    }
-}
-
-#[test]
-fn the_next_job_is_the_first_waiting_one_and_unknown_states_are_skipped() {
+fn the_rows_carry_the_ids_of_their_jobs_in_the_order_of_the_list() {
     let metas = [
-        still(1, "done"),
-        still(2, "frozen"),
-        still(3, "paused"),
-        still(4, "queued"),
-        still(5, "queued"),
+        still(5, RenderJobState::Queued),
+        still(3, RenderJobState::Queued),
+        still(9, RenderJobState::Queued),
     ];
-    assert_eq!(next_job(&metas), Some(4));
-    assert_eq!(next_job(&metas[..3]), None);
-    assert_eq!(next_job(&[]), None);
-    // A "Run Next" row (moved to the top) goes first.
-    let moved = [metas[4].clone(), metas[3].clone()];
-    assert_eq!(next_job(&moved), Some(5));
+    let rows = queue_view(&metas, false, None, &FactsMap::new()).rows;
+    let ids: Vec<i32> = rows.iter().map(|row| row.id).collect();
+    assert_eq!(ids, [5, 3, 9]);
+    assert!(!rows[0].has(RowFlag::CanMoveUp));
+    assert!(!rows[2].has(RowFlag::CanMoveDown));
 }
+
+// ---- The chip and the queue line: the child file `ui_tests/chip_tests.rs` --------------------
+
+mod chip_tests;
+
+// ---- The controller's decisions: the child file `ui_tests/controller_tests.rs` ---------------
+
+mod controller_tests;
 
 // ---- The script folder ----------------------------------------------------------
 
@@ -602,6 +401,7 @@ fn video_kind() -> JobKind {
         overlay: OverlaySelection::default(),
         curves: None,
         more_curves: Vec::new(),
+        curves_model: pleochroma_render_jobs::job::TILT_CURVES_FIGURE_MODEL,
         keep_frames: false,
         video_name: "round".to_string(),
         accel: pleochroma::renderer::accel::RenderAccel::default(),
@@ -619,7 +419,7 @@ fn options(outputs_beside: bool, flavors: Vec<ScriptFlavor>) -> BundleOptions {
             remote_only: false,
         }),
         outputs_beside,
-        header_note: "Exported 2026-10-06 14:03 UTC by Pleochroma Cut 0.0.0.".to_string(),
+        header_note: "Exported 2026-10-06 14:03 by Pleochroma Cut 0.0.0.".to_string(),
     }
 }
 
@@ -676,14 +476,17 @@ fn diagnostics_style() -> OpticalPresentation {
 }
 
 /// A job file asks for diagnostics under ASET: the executor refuses it as an input problem
-/// before it renders anything.
+/// before it renders anything, and leaves nothing in the folder of its output.
 #[test]
 fn a_diagnostic_job_under_aset_fails_as_input_before_any_render() {
-    let mut job = file(TOKEN_A, "ASET", "/never/written.png", None, still_kind());
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = dir.path().join("out").join("gem.png");
+    let output = out.to_str().expect("a UTF-8 temp path");
+    let mut job = file(TOKEN_A, "ASET", output, None, still_kind());
     job.scene.lighting_preset = LightingPreset::Aset;
     job.optical_diagnostics = Some(super::convert::job_diagnostics(diagnostics_style()));
     let ctx = ExecContext {
-        base_dir: PathBuf::from("/never"),
+        base_dir: dir.path().to_path_buf(),
         local_compute: LocalComputeTarget::Cpu,
         worker: None,
         compute_override: None,
@@ -698,7 +501,14 @@ fn a_diagnostic_job_under_aset_fails_as_input_before_any_render() {
     };
     assert_eq!(kind, FailureKind::Input);
     assert!(message.contains("ASET"), "{message}");
-    assert!(!Path::new("/never/written.png").exists());
+    let entries = std::fs::read_dir(dir.path()).expect("the temp folder");
+    assert_eq!(entries.count(), 0);
+
+    // The same job without the diagnostics renders into that folder.
+    job.optical_diagnostics = None;
+    let outcome = execute_job(&job, &ctx, &AtomicBool::new(false), &mut NullSink);
+    assert!(matches!(outcome, JobOutcome::Done { .. }), "{outcome:?}");
+    assert!(out.exists());
 }
 
 /// The presentation a job file freezes comes back unchanged, and the model version the file
@@ -725,7 +535,15 @@ fn diagnostic_presentation_survives_the_job_file() {
     assert_eq!(super::convert::diagnostic_presentation(frozen), style);
 }
 
-#[path = "ui_tests_bundle.rs"]
+/// The figure model the job crate demands of tilt curves is the figures' own.
+#[test]
+fn the_jobs_curve_model_is_the_figure_model() {
+    assert_eq!(
+        pleochroma_render_jobs::job::TILT_CURVES_FIGURE_MODEL,
+        pleochroma::color::metrics::FIGURE_MODEL_VERSION
+    );
+}
+
 mod bundle;
 
 // ---- The estimator in job files ----------------------------------------------------------
@@ -769,184 +587,32 @@ fn the_scene_the_app_writes_into_a_job_records_the_estimator_it_is_built_with() 
     assert_eq!(scene.estimator, default_estimator());
 }
 
-// ---- Row layout flags, facts and bulk compute -----------------------------------------------
+mod facts_tests;
 
-const fn facts(compute: ComputeChoice, is_ray: bool) -> JobFacts {
-    JobFacts { compute, is_ray }
-}
+// ---- The Export Script section -------------------------------------------------
 
 #[test]
-fn each_state_has_its_one_big_button_and_its_edit_flag() {
-    let mut done = still(1, "done");
-    done.result_path = Some("/out/gem.png".to_string());
-    let cases = [
-        (still(1, "queued"), 1, true, false),
-        (still(1, "running"), 1, false, true),
-        (still(1, "paused"), 2, true, false),
-        (still(1, "failed"), 2, true, false),
-        (done, 3, true, false),
-        (still(1, "cancelled"), 4, true, false),
-    ];
-    for (meta, primary, can_edit, show_cancel) in cases {
-        let row = single(&meta, None);
-        assert_eq!(row.primary_action, primary, "{}", meta.state);
-        assert_eq!(row.can_edit, can_edit, "{}", meta.state);
-        assert_eq!(row.show_cancel, show_cancel, "{}", meta.state);
-        assert!(row.has_menu && row.can_duplicate && row.can_copy && row.can_load_view);
-        assert!(!row.unknown_state);
-        assert_eq!(row.label_tooltip, "Job 1");
-    }
-    // A finished job with no result file has nothing to show.
-    assert_eq!(single(&still(1, "done"), None).primary_action, 0);
-}
+fn without_a_coordinator_the_script_renders_here() {
+    pleochroma_cut_ui_units::on_ui_thread(|| {
+        use slint::ComponentHandle as _;
 
-#[test]
-fn an_unknown_state_row_has_no_action_no_edit_and_no_badge() {
-    let row = row_view(
-        &still(4, "frozen"),
-        1,
-        3,
-        None,
-        Some(facts(ComputeChoice::Remote, false)),
-    );
-    assert!(row.unknown_state && row.has_menu && row.can_delete);
-    assert_eq!(row.primary_action, 0);
-    assert!(!row.can_edit && !row.can_duplicate && !row.can_copy && !row.can_load_view);
-    assert_eq!(row.compute_label, "");
-}
+        let ui = crate::MainWindow::new().expect("the window is built");
+        let model = ui.global::<crate::RenderJobsModel>();
+        let worker = crate::settings::WorkerSettings {
+            address: "render-box.local:7878".to_owned(),
+            ..crate::settings::WorkerSettings::default()
+        };
 
-#[test]
-fn the_compute_badge_and_the_kind_line_come_from_the_facts() {
-    let queued = still(1, "queued");
-    assert_eq!(single(&queued, None).compute_label, "");
-    let words = [
-        (ComputeChoice::Local, "Local Only"),
-        (ComputeChoice::Remote, "Remote Only"),
-        (ComputeChoice::Both, "Local + Remote"),
-    ];
-    for (choice, label) in words {
-        let row = row_view(&queued, 0, 1, None, Some(facts(choice, false)));
-        assert_eq!(row.compute_label, label);
-        assert_eq!(row.kind_text, "Still Image");
-        assert!(row.is_still);
-    }
-    let ray = row_view(&queued, 0, 1, None, Some(facts(ComputeChoice::Local, true)));
-    assert!(ray.kind_text.contains("Ray-Traced"));
-    let clip = row_view(
-        &video(2, "paused", 3),
-        0,
-        1,
-        None,
-        Some(facts(ComputeChoice::Both, false)),
-    );
-    assert!(!clip.is_still);
-    assert_eq!(clip.kind_text, "Tilt Video");
-}
+        super::wiring::publish_script_facts(&ui, 2, Some(&worker));
+        model.set_script_target_index(2);
+        super::wiring::publish_script_facts(&ui, 2, Some(&worker));
+        assert_eq!(model.get_script_remote_label(), "render-box.local:7878");
+        assert_eq!(model.get_script_target_index(), 2);
+        assert!(model.get_compute_remote_enabled());
 
-#[test]
-fn the_window_knows_whether_any_job_exists_and_pick_mode_ends_without_one() {
-    assert!(!queue_view(&[], false, None, &FactsMap::new()).has_jobs);
-    assert!(queue_view(&[still(1, "done")], false, None, &FactsMap::new()).has_jobs);
-    assert!(super::rows::pick_mode_after_publish(true, true, true));
-    assert!(!super::rows::pick_mode_after_publish(true, false, true));
-    assert!(!super::rows::pick_mode_after_publish(true, true, false));
-    assert!(!super::rows::pick_mode_after_publish(false, true, true));
-}
-
-/// Queues `job` in `db` in `state` with `frames_done` finished frames.
-fn queue_row(db: &Database, job: &RenderJobFile, state: &str, frames_done: u32) -> i64 {
-    let text = codec::to_text(job).expect("the job encodes");
-    let id = db
-        .add_render_job(
-            &NewRenderJob {
-                kind: "still",
-                label: &job.label,
-                summary: "A summary",
-                frames_total: 1,
-                output_path: &job.output,
-                snapshot_version: job.format,
-                snapshot: &text,
-            },
-            1,
-        )
-        .expect("the job is added");
-    let state = RenderJobState::parse(state).expect("a known state");
-    db.set_render_job_state(id, state, None, 2).expect("state");
-    db.set_render_job_progress(id, state, frames_done, 2)
-        .expect("progress");
-    id
-}
-
-fn plain_job(label: &str) -> RenderJobFile {
-    let mut job = file(TOKEN_A, label, "/out/gem.png", None, still_kind());
-    job.format = pleochroma_render_jobs::format_for(&job);
-    job
-}
-
-fn compute_of(db: &Database, id: i64) -> ComputeChoice {
-    let row = db.get_render_job(id).expect("reads").expect("exists");
-    codec::from_text(&row.snapshot)
-        .expect("decodes")
-        .compute
-        .target
-}
-
-/// Bulk compute stores the choice in waiting, paused and failed jobs, leaves a Ray-Traced job
-/// on this computer, skips the running one, and never changes a state or a frame count.
-#[test]
-fn bulk_compute_skips_and_counts_and_changes_no_state() {
-    let db = Database::new(Some(":memory:")).expect("vault");
-    let queued = queue_row(&db, &plain_job("a"), "queued", 0);
-    let failed = queue_row(&db, &plain_job("b"), "failed", 0);
-    let paused = queue_row(&db, &plain_job("c"), "paused", 0);
-    let done = queue_row(&db, &plain_job("d"), "done", 1);
-    let running = queue_row(&db, &plain_job("e"), "running", 0);
-    let mut ray_job = plain_job("f");
-    ray_job.engine = pleochroma::renderer::engine::EngineSpec {
-        engine: pleochroma::renderer::engine::RenderEngine::RayTraced,
-        ray: pleochroma::renderer::engine::RayOptions::default(),
-    };
-    ray_job.format = pleochroma_render_jobs::format_for(&ray_job);
-    let ray = queue_row(&db, &ray_job, "queued", 0);
-
-    let before = db.list_render_jobs().expect("lists");
-    // The paused job is the one the controller says renders now (a stale row): it is skipped.
-    let outcome = apply_bulk_compute(&db, &before, ComputeChoice::Both, Some(paused));
-    assert_eq!(
-        outcome,
-        BulkOutcome {
-            written: vec![queued, failed],
-            already: 0,
-            ray_local: 1,
-            had_started: 1,
-            refused: 0,
-        }
-    );
-    for id in [queued, failed] {
-        assert_eq!(compute_of(&db, id), ComputeChoice::Both);
-    }
-    for id in [paused, done, running, ray] {
-        assert_eq!(compute_of(&db, id), ComputeChoice::Local);
-    }
-
-    // No state, frame count, label or position moved.
-    let after = db.list_render_jobs().expect("lists");
-    for (old, new) in before.iter().zip(&after) {
-        assert_eq!(
-            (&old.state, old.frames_done, &old.label, old.position),
-            (&new.state, new.frames_done, &new.label, new.position)
-        );
-    }
-
-    // Asking again: the two stored jobs already have it, the paused one is written now.
-    let again = apply_bulk_compute(&db, &after, ComputeChoice::Both, None);
-    assert_eq!(again.written, [paused]);
-    assert_eq!(again.already, 2);
-
-    // A Ray-Traced job accepts Local Only (it has it already).
-    let local = apply_bulk_compute(&db, &after, ComputeChoice::Local, None);
-    assert_eq!(local.written.len(), 3);
-    assert_eq!(local.already, 1);
-    assert_eq!(compute_of(&db, queued), ComputeChoice::Local);
-    assert_eq!(local.ray_local, 0);
+        super::wiring::publish_script_facts(&ui, 2, None);
+        assert_eq!(model.get_script_remote_label(), "");
+        assert_eq!(model.get_script_target_index(), 0);
+        assert!(!model.get_compute_remote_enabled());
+    });
 }

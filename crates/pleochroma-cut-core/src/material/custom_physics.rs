@@ -19,7 +19,7 @@ use pleochroma::optics::{
         CrystalFrame, Family, MAX_FAMILIES,
         bragg::{StructureKind, StructureSpec},
     },
-    materials::{GemMaterial, OpticalCharacter},
+    materials::{GemMaterial, MaterialProblem, OpticalCharacter},
 };
 use pleochroma_formats::native::DispersionModelDto;
 use serde::{Deserialize, Serialize};
@@ -276,11 +276,10 @@ pub fn biaxial_curves_are_ordered(
     const STEP_NM: f32 = 5.0;
     // 380, 385, ... 780: the edges are whole multiples of the step, so both are sampled exactly.
     const STEP_COUNT: u16 = 80;
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "the grid's last wavelength, compared exactly below: kept as a plain multiply and add"
-    )]
-    const LAST_NM: f32 = STEP_COUNT as f32 * STEP_NM + DispersionModel::BAND_MIN_NM;
+    // The grid's last wavelength, compared exactly below: the span first, then the shift, as
+    // two rounded operations, so no fused multiply-add can move the edge off the band's bound.
+    const STEP_SPAN_NM: f32 = STEP_COUNT as f32 * STEP_NM;
+    const LAST_NM: f32 = STEP_SPAN_NM + DispersionModel::BAND_MIN_NM;
     const _: () = assert!(
         LAST_NM == DispersionModel::BAND_MAX_NM,
         "the sampled 5 nm grid must end exactly at the band's upper edge"
@@ -291,6 +290,80 @@ pub fn biaxial_curves_are_ordered(
             let beta = base.evaluate(lambda);
             alpha.evaluate(lambda) < beta && beta < gamma.evaluate(lambda)
         })
+}
+
+/// Why `curves` cannot be used on `material`: a sentence that names the two rays and a
+/// wavelength at which their order is broken.
+///
+/// `None` when they can be used, and when the material's optical character does not read them.
+/// Curves `material` already carries are left aside. The rays must be in order at every traced
+/// wavelength (`GemMaterial::validate`), and a biaxial pair strictly apart from the beta curve
+/// from 380 to 780 nm ([`biaxial_curves_are_ordered`]).
+#[must_use]
+pub fn per_axis_curve_problem(
+    material: &GemMaterial,
+    curves: &PerAxisDispersion,
+) -> Option<String> {
+    let mut trial = GemMaterial {
+        uniaxial_extraordinary_dispersion: None,
+        biaxial_principal_dispersion: None,
+        ..material.clone()
+    };
+    let base = trial.dispersion;
+    // The rays from the lowest index to the highest.
+    let (rays, strict) = match *curves {
+        PerAxisDispersion::Uniaxial(e) => {
+            let rays = match trial.optical_character {
+                OpticalCharacter::UniaxialNegative => {
+                    vec![("extraordinary", e), ("ordinary", base)]
+                }
+                OpticalCharacter::UniaxialPositive => {
+                    vec![("ordinary", base), ("extraordinary", e)]
+                }
+                _ => return None,
+            };
+            trial.uniaxial_extraordinary_dispersion = Some(e);
+            (rays, false)
+        }
+        PerAxisDispersion::Biaxial([alpha, gamma]) => {
+            trial.biaxial_delta_beta_alpha?;
+            trial.biaxial_principal_dispersion = Some([alpha, gamma]);
+            (
+                vec![("alpha", alpha), ("beta", base), ("gamma", gamma)],
+                true,
+            )
+        }
+    };
+    let crossed_in_view = matches!(
+        curves,
+        PerAxisDispersion::Biaxial([alpha, gamma])
+            if !biaxial_curves_are_ordered(&base, alpha, gamma)
+    );
+    if !crossed_in_view && trial.validate() != Err(MaterialProblem::PrincipalIndices) {
+        return None;
+    }
+    Some(broken_order_sentence(&rays, strict))
+}
+
+/// The sentence for the first wavelength at which two neighbors of `rays` (lowest index first)
+/// are out of order: visible wavelengths first, then the shorter ones the tracer reads too.
+fn broken_order_sentence(rays: &[(&str, DispersionModel)], strict: bool) -> String {
+    (380_u16..=780)
+        .chain(300..380)
+        .find_map(|nm| {
+            rays.windows(2).find_map(|pair| {
+                let (low_name, low) = pair[0];
+                let (high_name, high) = pair[1];
+                let (low, high) = (low.evaluate(f32::from(nm)), high.evaluate(f32::from(nm)));
+                (low > high || (strict && low >= high)).then(|| {
+                    format!(
+                        "At {nm} nm the {low_name}-ray index is not below the {high_name}-ray \
+                         index."
+                    )
+                })
+            })
+        })
+        .unwrap_or_else(|| "The per-axis curves cross or lie in the wrong order.".to_owned())
 }
 
 /// `material` with the render-physics data of a custom material applied: the per-axis curves,

@@ -1,5 +1,6 @@
 //! Tests that a library row and the snapshot the crate writes for it build the same stone. Both
-//! paths run the one build of `CustomBuild::build`; these tests keep the two adapters honest.
+//! paths run the one build of `CustomBuild::build`; these tests keep the two adapters honest
+//! (one function over a library row and a design file's snapshot).
 
 use super::*;
 use crate::native::try_gem_material_from_custom_snapshot;
@@ -77,6 +78,42 @@ fn biaxial_row(name: &str) -> LibraryMaterial<'_> {
     }
 }
 
+/// A non-finite axis angle is dropped by the row and by the file, so the stone keeps
+/// the material's own axis on both paths (the file never turns NaN into 0).
+#[test]
+fn a_non_finite_axis_angle_is_dropped_by_the_row_and_by_the_file() {
+    for tilt in [f32::NAN, f32::INFINITY] {
+        let row = LibraryMaterial {
+            c_axis_tilt_deg: Some(tilt),
+            c_axis_azimuth_deg: Some(45.0),
+            ..uniaxial_row("Bad Axis")
+        };
+        let material = assert_paths_agree(&row);
+        assert_eq!(
+            material.c_axis,
+            uniaxial_row("Plain Axis").gem_material().c_axis
+        );
+    }
+}
+
+/// A recipe beside stored bands leaves the path scale at the per-millimetre value
+/// on both paths (never 1.0 from the bands alone).
+#[test]
+fn a_recipe_beside_bands_keeps_the_per_millimetre_path_scale_on_both_paths() {
+    let mode = ColorMode::physics(ruby(), [0.4, 0.9, 1.8]);
+    let recipe_json = mode.try_to_json().expect("serialises");
+    let bands_json = absorption_bands_to_json(&BANDS).expect("rows serialise");
+    let row = LibraryMaterial {
+        absorption_rgb: [0.4, 0.9, 1.8],
+        color_recipe_json: Some(&recipe_json),
+        absorption_bands_json: Some(&bands_json),
+        ..uniaxial_row("Both")
+    };
+    let (from_row, from_file) = both(&row);
+    assert_eq!(from_row.absorption_path_scale, PER_MM_PATH_SCALE);
+    assert_eq!(from_file.absorption_path_scale, PER_MM_PATH_SCALE);
+}
+
 #[test]
 fn a_plain_triple_color_builds_the_same_stone_from_the_row_and_the_file() {
     let material = assert_paths_agree(&uniaxial_row("Triple"));
@@ -140,7 +177,7 @@ fn per_ray_bands_on_a_uniaxial_material_build_the_same_stone_from_the_row_and_th
     assert_eq!(material, uniaxial_row("Misfit").gem_material());
 }
 
-/// The case of the review finding: a recipe that is active while bands are stored beside it. The
+/// A recipe that is active while bands are stored beside it. The
 /// row colors by the recipe alone, the file applies the bands and the recipe on top; the stones
 /// are the same.
 #[test]

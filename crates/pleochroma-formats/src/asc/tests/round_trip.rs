@@ -4,7 +4,12 @@
 //! must equal `parse_asc(x)` for every one of them.
 
 use super::{
-    super::{mark_reconstructed, parse_asc, parse_asc_bytes, to_asc_string},
+    super::{
+        ANGLE_TABLE_EXPORT_NOTE, ANGLE_TABLE_NOTE, AscSchedule, NOT_CLOSED_SOLID_MARKER,
+        RECONSTRUCTED_MARKER, RECOVERED_MARKER, is_angle_table_marker, is_marker_header,
+        is_reconstruction_marker, mark_reconstructed, parse_asc, parse_asc_bytes, title_header,
+        to_asc_string,
+    },
     fixtures::{
         ASC_GIRDLE_NAMED_G, ASC_GIRDLE_NAMED_G_NO_NOTES, asc_for_fun, asc_large_texas_star,
         asc_round_trichecker_12, asc_shah_replica_no_names, assert_round_trips, real_sample,
@@ -78,6 +83,85 @@ fn mark_reconstructed_prepends_marker_header_once() {
     // Calling it again must not stack a second marker.
     mark_reconstructed(&mut schedule, "a different note");
     assert_eq!(schedule.headers.len(), original_header_count + 1);
+}
+
+/// A schedule with these header lines and nothing else.
+fn schedule_with(headers: &[&str]) -> AscSchedule {
+    AscSchedule {
+        headers: headers.iter().map(|line| (*line).to_owned()).collect(),
+        ..AscSchedule::default()
+    }
+}
+
+#[test]
+fn a_marker_is_known_by_its_first_word() {
+    let mut marked = AscSchedule::default();
+    mark_reconstructed(&mut marked, "x");
+    assert!(is_reconstruction_marker(&marked.headers[0]));
+    assert!(is_reconstruction_marker("RECONSTRUCTED by hand"));
+    for line in ["Not RECONSTRUCTED", "reconstructed", ""] {
+        assert!(!is_reconstruction_marker(line), "{line:?}");
+    }
+}
+
+#[test]
+fn a_second_mark_changes_nothing_and_another_first_line_is_kept_below() {
+    let mut titled = schedule_with(&["Title"]);
+    mark_reconstructed(&mut titled, "a");
+    mark_reconstructed(&mut titled, "b");
+    assert_eq!(titled.headers.len(), 2);
+    assert!(is_reconstruction_marker(&titled.headers[0]));
+
+    let mut later = schedule_with(&["Title", "RECONSTRUCTED by hand"]);
+    mark_reconstructed(&mut later, "a");
+    assert_eq!(later.headers.len(), 3);
+    assert!(is_reconstruction_marker(&later.headers[0]));
+
+    let mut empty = schedule_with(&[]);
+    mark_reconstructed(&mut empty, "a");
+    assert_eq!(empty.headers.len(), 1);
+}
+
+#[test]
+fn an_angle_table_marker_is_told_from_solved_masts() {
+    assert_eq!(ANGLE_TABLE_NOTE, "angle-table reconstruction");
+    assert!(ANGLE_TABLE_EXPORT_NOTE.starts_with("exported from a stored angle/index table"));
+    for note in [ANGLE_TABLE_EXPORT_NOTE, ANGLE_TABLE_NOTE] {
+        assert!(is_angle_table_marker(&format!("{RECONSTRUCTED_MARKER}{note}")), "{note}");
+    }
+    let solved = format!("{RECONSTRUCTED_MARKER}solved via MeetPointSolver");
+    for line in [solved.as_str(), "angle-table reconstruction", ""] {
+        assert!(!is_angle_table_marker(line), "{line:?}");
+    }
+}
+
+#[test]
+fn a_marker_is_never_the_title() {
+    let r = format!("{RECONSTRUCTED_MARKER}x");
+    let c = format!("{RECOVERED_MARKER} -- x");
+    let n = format!("{NOT_CLOSED_SOLID_MARKER} -- x");
+    let title = |headers: &[&str]| {
+        title_header(&schedule_with(headers).headers).map(str::to_owned)
+    };
+    let river = Some("River Stone".to_owned());
+    for headers in [
+        &[r.as_str(), "River Stone"][..],
+        &[c.as_str(), "River Stone"],
+        &[n.as_str(), "River Stone"],
+        &[n.as_str(), r.as_str(), " River Stone "],
+        &["River Stone", r.as_str()],
+    ] {
+        assert_eq!(title(headers), river, "{headers:?}");
+    }
+    for headers in [&[r.as_str()][..], &[], &["  ", "Second"], &[r.as_str(), ""]] {
+        assert_eq!(title(headers), None, "{headers:?}");
+    }
+    for line in [r.as_str(), &c, &n, NOT_CLOSED_SOLID_MARKER] {
+        assert!(is_marker_header(line), "{line}");
+    }
+    for line in ["River Stone", ""] {
+        assert!(!is_marker_header(line), "{line:?}");
+    }
 }
 
 #[test]

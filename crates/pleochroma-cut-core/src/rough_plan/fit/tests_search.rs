@@ -5,10 +5,10 @@ use std::f64::consts::PI;
 use glam::DVec3;
 
 use super::{
-    BASIN_ALIGNMENT, EXACT_LEVEL, EXACT_ORIENTATIONS, EXACT_SPINS, OrientCandidate,
-    POLISH_DIAGONAL_BELOW, POLISH_MIN_STEP, POLISH_START_STEP, PoseLimits, SCREEN_LEVEL,
-    SCREEN_ORIENTATIONS, SCREEN_SPINS, SingleFit, StonePose, TOP_KEEP, insert_candidate,
-    merge_fits_scored,
+    BASIN_ALIGNMENT, EXACT_LEVEL, EXACT_ORIENTATIONS, EXACT_SPINS, Objective, OrientCandidate,
+    OrientRegion, POLISH_DIAGONAL_BELOW, POLISH_MIN_STEP, POLISH_START_STEP, PoseLimits,
+    SCREEN_LEVEL, SCREEN_ORIENTATIONS, SCREEN_SPINS, SingleFit, StonePose, TOP_KEEP,
+    insert_candidate, merge_fits_scored,
     orient::{
         Quat, diagonal_perturbation, direction_count, generate_orientations, perturbation,
         screening_orientations,
@@ -36,24 +36,37 @@ fn about(axis: usize, degrees: f64) -> Quat {
 
 /// The scales of `kept`, in order.
 fn scales(kept: &[OrientCandidate]) -> Vec<f64> {
-    kept.iter().map(|candidate| candidate.0).collect()
+    kept.iter().map(|candidate| candidate.key).collect()
+}
+
+/// A candidate of the volume objective: its key is its scale.
+fn volume_candidate(k: f64, quat: Quat, center: [f64; 3]) -> OrientCandidate {
+    OrientCandidate::new(k, None, quat, center)
 }
 
 /// Every bit of a list of candidates, so two searches compare exactly.
-fn candidate_bits(kept: &[OrientCandidate]) -> Vec<[u64; 8]> {
+fn candidate_bits(kept: &[OrientCandidate]) -> Vec<[u64; 9]> {
     kept.iter()
-        .map(|&(k, quat, centre)| {
-            [
-                k.to_bits(),
-                quat.w.to_bits(),
-                quat.x.to_bits(),
-                quat.y.to_bits(),
-                quat.z.to_bits(),
-                centre[0].to_bits(),
-                centre[1].to_bits(),
-                centre[2].to_bits(),
-            ]
-        })
+        .map(
+            |&OrientCandidate {
+                 key,
+                 k,
+                 quat,
+                 center,
+             }| {
+                [
+                    k.to_bits(),
+                    quat.w.to_bits(),
+                    quat.x.to_bits(),
+                    quat.y.to_bits(),
+                    quat.z.to_bits(),
+                    center[0].to_bits(),
+                    center[1].to_bits(),
+                    center[2].to_bits(),
+                    key.to_bits(),
+                ]
+            },
+        )
         .collect()
 }
 
@@ -64,17 +77,17 @@ fn a_basin_keeps_only_its_best_orientation() {
 
     let centre = [0.0; 3];
     let mut kept: Vec<OrientCandidate> = Vec::new();
-    insert_candidate(&mut kept, (1.0, Quat::IDENTITY, centre), 4);
+    insert_candidate(&mut kept, volume_candidate(1.0, Quat::IDENTITY, centre), 4);
     // 2 degrees away (alignment cos 1 degree = 0.99985) and worse: the same basin, dropped.
-    insert_candidate(&mut kept, (0.99, about(1, 2.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(0.99, about(1, 2.0), centre), 4);
     assert_eq!(scales(&kept), [1.0]);
     // 3 degrees away and better: replaces the held orientation of its basin.
-    insert_candidate(&mut kept, (1.01, about(0, 3.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(1.01, about(0, 3.0), centre), 4);
     assert_eq!(scales(&kept), [1.01]);
     // 90 degrees away (alignment cos 45 degrees = 0.707): a new basin, even though worse.
-    insert_candidate(&mut kept, (0.5, about(2, 90.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(0.5, about(2, 90.0), centre), 4);
     // 1 degree from that one and worse: dropped.
-    insert_candidate(&mut kept, (0.4, about(2, 91.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(0.4, about(2, 91.0), centre), 4);
     assert_eq!(scales(&kept), [1.01, 0.5]);
 }
 
@@ -85,15 +98,19 @@ fn a_full_list_only_admits_a_better_basin() {
     let centre = [0.0; 3];
     let mut kept: Vec<OrientCandidate> = Vec::new();
     for (scale, degrees) in [(5.0, 0.0), (4.0, 30.0), (3.0, 60.0), (2.0, 90.0)] {
-        insert_candidate(&mut kept, (scale, about(2, degrees), centre), 4);
+        insert_candidate(
+            &mut kept,
+            volume_candidate(scale, about(2, degrees), centre),
+            4,
+        );
     }
     assert_eq!(scales(&kept), [5.0, 4.0, 3.0, 2.0]);
 
     // A fifth basin that does not beat the worst one changes nothing ...
-    insert_candidate(&mut kept, (1.5, about(2, 120.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(1.5, about(2, 120.0), centre), 4);
     assert_eq!(scales(&kept), [5.0, 4.0, 3.0, 2.0]);
     // ... one that does takes the place of the worst.
-    insert_candidate(&mut kept, (2.5, about(2, 120.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(2.5, about(2, 120.0), centre), 4);
     assert_eq!(scales(&kept), [5.0, 4.0, 3.0, 2.5]);
 }
 
@@ -103,16 +120,16 @@ fn a_candidate_between_two_basins_replaces_both() {
     // A candidate at 8 degrees is 4 degrees (alignment 0.9976) from each, so it is in both.
     let centre = [0.0; 3];
     let mut kept: Vec<OrientCandidate> = Vec::new();
-    insert_candidate(&mut kept, (2.0, about(2, 0.0), centre), 4);
-    insert_candidate(&mut kept, (1.5, about(2, 16.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(2.0, about(2, 0.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(1.5, about(2, 16.0), centre), 4);
     assert_eq!(scales(&kept), [2.0, 1.5]);
 
     // Worse than one of them: dropped.
-    insert_candidate(&mut kept, (1.8, about(2, 8.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(1.8, about(2, 8.0), centre), 4);
     assert_eq!(scales(&kept), [2.0, 1.5]);
 
     // Better than both: they make way for it.
-    insert_candidate(&mut kept, (3.0, about(2, 8.0), centre), 4);
+    insert_candidate(&mut kept, volume_candidate(3.0, about(2, 8.0), centre), 4);
     assert_eq!(scales(&kept), [3.0]);
 }
 
@@ -133,20 +150,24 @@ fn a_cube_in_a_cube_keeps_distinct_orientations() {
     let (kept, _) = search_orientations(
         &hull,
         &orients,
-        &region,
-        &pairs,
+        OrientRegion {
+            region: &region,
+            pairs: &pairs,
+        },
         &mut workspace,
         None,
+        Objective::Volume,
         &mut || true,
     )
     .expect("not cancelled");
 
     assert_eq!(kept.len(), TOP_KEEP);
-    for (idx, (scale, quat, _)) in kept.iter().enumerate() {
-        assert!(*scale > 1.0 - 1e-6, "orientation {idx} has k = {scale}");
-        for (other_idx, (_, other, _)) in kept.iter().enumerate().skip(idx + 1) {
+    for (idx, held) in kept.iter().enumerate() {
+        let (scale, quat) = (held.k, held.quat);
+        assert!(scale > 1.0 - 1e-6, "orientation {idx} has k = {scale}");
+        for (other_idx, other) in kept.iter().enumerate().skip(idx + 1) {
             assert!(
-                quat.alignment(*other) < BASIN_ALIGNMENT,
+                quat.alignment(other.quat) < BASIN_ALIGNMENT,
                 "orientations {idx} and {other_idx} share a basin"
             );
         }
@@ -233,20 +254,23 @@ fn pruning_leaves_the_search_result_bit_identical() {
         let (full, full_solves) = search_orientations(
             hull,
             &orients,
-            region,
-            &[],
+            OrientRegion { region, pairs: &[] },
             &mut workspace,
             None,
+            Objective::Volume,
             &mut || true,
         )
         .expect("not cancelled");
         let (pruned, pruned_solves) = search_orientations(
             hull,
             &orients,
-            region,
-            &pairs,
+            OrientRegion {
+                region,
+                pairs: &pairs,
+            },
             &mut workspace,
             None,
+            Objective::Volume,
             &mut || true,
         )
         .expect("not cancelled");
@@ -366,7 +390,7 @@ fn the_polish_ends_within_half_a_step_of_a_ridge() {
         "k_start = {k_start}"
     );
 
-    let (k_end, _, quat_end) = polish_orientation(
+    let (k_end, _, quat_end, _) = polish_orientation(
         start,
         k_start,
         t_start,
@@ -376,6 +400,7 @@ fn the_polish_ends_within_half_a_step_of_a_ridge() {
         PoseLimits {
             guard: None,
             cone: None,
+            objective: Objective::Volume,
         },
     );
     assert!(k_end >= 0.999, "polish stopped at k = {k_end}");
@@ -484,6 +509,65 @@ fn a_long_design_on_a_cube_diagonal_survives_the_shortlist() {
     assert!(!chosen.contains(&2) && !chosen.contains(&3));
 }
 
+/// The `Quat` doc says what the type is: every quaternion of the orientation
+/// tables is a unit quaternion and the product of two is one again (up to rounding).
+#[test]
+fn the_orientation_tables_hold_unit_quaternions_and_products_stay_unit() {
+    let norm = |q: Quat| {
+        q.w.mul_add(q.w, q.x.mul_add(q.x, q.y.mul_add(q.y, q.z * q.z)))
+            .sqrt()
+    };
+    let table = screening_orientations();
+    assert_ne!(table.len(), 0, "the table holds orientations");
+    for orient in &table {
+        assert!((norm(orient.quat) - 1.0).abs() < 1e-12, "{:?}", orient.quat);
+    }
+    for pair in table.windows(2) {
+        let product = pair[0].quat.mul(pair[1].quat);
+        assert!((norm(product) - 1.0).abs() < 1e-12, "{product:?}");
+    }
+}
+
+/// The shortlist cap `max(48, 4 * keep)` ranks by the scores it is given, so a
+/// larger `keep` only ever adds designs to the shortlist: the designs of `keep = 1` are all in the
+/// shortlist of `keep = n`, in the same order, and the cut-off is the score of the last design
+/// kept. This statement holds for the Volume objective (plain and cone passes); a Preferred
+/// rule's scored pass hands in scores that already are volume times factor (see
+/// `the_scored_pass_shortlists_by_volume_times_factor`).
+#[test]
+fn a_larger_keep_only_adds_designs_to_the_shortlist() {
+    // 100 designs whose raw volume is not their id order, so the cut is not a prefix of ids.
+    let scores: Vec<(i64, f64)> = (0..100_i64)
+        .map(|id| {
+            (
+                id,
+                f64::from(u32::try_from((id * 37) % 101).expect("small")),
+            )
+        })
+        .collect();
+    let single = shortlist(&scores, 1);
+    assert_eq!(single.len(), 48, "the floor of the cap");
+    for keep in [2_usize, 12, 13, 25, 40] {
+        let wide = shortlist(&scores, keep);
+        assert_eq!(wide.len(), (4 * keep).clamp(48, 100), "keep = {keep}");
+        assert_eq!(
+            wide[..single.len()],
+            single[..],
+            "keep = {keep} ranks the same"
+        );
+    }
+    let volume = |id: i64| scores.iter().find(|s| s.0 == id).expect("known id").1;
+    let cutoff = volume(*single.last().expect("a shortlist"));
+    for &(id, score) in &scores {
+        if !single.contains(&id) {
+            assert!(
+                score <= cutoff,
+                "design {id} was cut above the last one kept"
+            );
+        }
+    }
+}
+
 #[test]
 fn edge_and_corner_cut_planes_have_no_partner() {
     // An edge plane (normal along (0, 1, 1)) and a corner plane (normal along (-1, -1, -1))
@@ -536,6 +620,8 @@ fn required_rule(
     .expect("a rule that applies")
 }
 
+/// `PoseLimits::allows` refuses a pose that is 60 degrees off, though a half turn of a box
+/// stone would reach the target.
 #[test]
 fn an_exact_fit_is_held_to_the_pose_it_is_delivered_in() {
     // The axis lies in the x/z plane at azimuth 30 and the rule wants the line at azimuth 150.
@@ -559,30 +645,48 @@ fn an_exact_fit_is_held_to_the_pose_it_is_delivered_in() {
     let limits = PoseLimits {
         guard: None,
         cone: Some(&rule),
+        objective: Objective::Volume,
     };
     assert!(!limits.allows(&identity));
 }
 
+/// The cone top-up adds the table normal near the axis and the one near its opposite.
 #[test]
 fn a_tight_cone_is_topped_up_on_both_sides_of_the_axis() {
     // The cone is 2 degrees wide: the grid has no direction in it, and the table normal near the
     // axis and the one near its opposite both satisfy the rule.
-    let slanted = CrystalOrientation::from_angles(37.0, 123.0, None);
-    let rule = required_rule(OrientationRuleKind::TableAcross, 2.0, slanted);
-    let axis = rule.orientation.axis.direction();
-    let kept = within_cone(
-        generate_orientations(EXACT_LEVEL, EXACT_SPINS),
-        &rule,
-        EXACT_SPINS,
-    );
-    let along = |sign: f64| {
-        kept.iter()
-            .any(|orient| DVec3::from_array(orient.axes[1]).dot(axis) * sign > 0.99)
+    let grid = generate_orientations(EXACT_LEVEL, EXACT_SPINS);
+    let cosine_2 = 2.0_f64.to_radians().cos();
+    let near = |orients: &[super::orient::Orientation], axis: DVec3, sign: f64| {
+        orients
+            .iter()
+            .any(|orient| DVec3::from_array(orient.axes[1]).dot(axis) * sign > cosine_2)
     };
-    assert!(along(1.0), "no table normal near the axis");
-    assert!(along(-1.0), "no table normal near the opposite of the axis");
+    // An axis with no grid direction within 2 degrees of its opposite (or of itself): whatever
+    // the kept set holds there comes from the top-up, not from the grid by chance.
+    let (slanted, axis) = [(37.0, 123.0), (25.0, 70.0), (61.0, 200.0), (80.0, 300.0)]
+        .into_iter()
+        .map(|(tilt, azimuth)| {
+            let orientation = CrystalOrientation::from_angles(tilt, azimuth, None);
+            (orientation, orientation.axis.direction())
+        })
+        .find(|&(_, axis)| !near(&grid, axis, -1.0) && !near(&grid, axis, 1.0))
+        .expect("an axis the level-8 grid has no direction near");
+    assert!(
+        !near(&grid, axis, -1.0),
+        "the grid has no direction near -axis"
+    );
+    let rule = required_rule(OrientationRuleKind::TableAcross, 2.0, slanted);
+    let kept = within_cone(grid, &rule, EXACT_SPINS);
+    assert!(near(&kept, axis, 1.0), "no table normal near the axis");
+    assert!(
+        near(&kept, axis, -1.0),
+        "no table normal near the opposite of the axis"
+    );
 }
 
+/// On an exact tie the pose numbers are the last ranking key, so both entry points of the
+/// rule fit (which join their passes in different orders) keep the same pose.
 #[test]
 fn equal_values_rank_the_same_whatever_order_the_fits_arrive_in() {
     let fit = |axes: [[f64; 3]; 3]| SingleFit {
@@ -600,4 +704,50 @@ fn equal_values_rank_the_same_whatever_order_the_fits_arrive_in() {
     let forward = merge_fits_scored(vec![first.clone(), second.clone()], 1, &|_| None);
     let backward = merge_fits_scored(vec![second, first], 1, &|_| None);
     assert_eq!(forward, backward);
+}
+
+/// The "too few table directions" threshold counts directions, never spins: a table is
+/// starved below `MIN_TABLE_DIRECTIONS` distinct directions (15 yes, 16 and 17 no) whatever its
+/// spin count, and a cone with enough directions is not topped up.
+#[test]
+fn the_top_up_threshold_counts_table_directions_not_spins() {
+    use super::{
+        orient::orientations_for,
+        ruled::{table_direction_count, table_is_starved},
+    };
+
+    let directions = |n: usize| -> Vec<[f64; 3]> {
+        (0..n)
+            .map(|i| {
+                let angle = i as f64 * 0.37;
+                [angle.cos(), angle.sin(), 0.0]
+            })
+            .collect()
+    };
+    for spins in [4, 16, 32] {
+        for (count, starved) in [(15, true), (16, false), (17, false)] {
+            let table = orientations_for(&directions(count), spins);
+            assert_eq!(table.len(), count * spins);
+            assert_eq!(table_direction_count(&table), count, "{spins} spins");
+            assert_eq!(table_is_starved(table_direction_count(&table)), starved);
+        }
+    }
+
+    // A wide cone keeps many directions: the result is the filtered table, nothing appended.
+    let rule = required_rule(
+        OrientationRuleKind::TableAcross,
+        60.0,
+        CrystalOrientation::from_angles(0.0, 0.0, None),
+    );
+    let table = generate_orientations(EXACT_LEVEL, 4);
+    let filtered: Vec<_> = table
+        .iter()
+        .copied()
+        .filter(|orient| rule.factor_for_exact_axes(&orient.axes) > 0.0)
+        .collect();
+    assert!(
+        !table_is_starved(table_direction_count(&filtered)),
+        "the wide cone must keep enough directions to reach this path"
+    );
+    assert_eq!(within_cone(table, &rule, 4), filtered);
 }

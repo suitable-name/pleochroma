@@ -1,0 +1,9 @@
+# The Linux byte pins checked by run_pins.sh. Each case must compare the reference on the
+# compiled x86_64 GNU/Linux target and write its reached receipt after that comparison.
+# PIN_STEP  CARGO_TARGET_SOURCE  EXACT_TEST_NAME
+cpu-accumulate-pins crates/pleochroma:src/lib.rs renderer::gpu::pin_tests::cpu_accumulate_diamond_light_tent_pin
+cpu-accumulate-pins crates/pleochroma:src/lib.rs renderer::gpu::pin_tests::cpu_accumulate_zircon_frosted_daylight_pin
+sheet-bytes apps/pleochroma-cut:src/lib.rs gui::editor::identity_pins::edit_sheet_retarget_optimize::cutting_sheet_and_diagram_bytes_are_pinned
+solid-identity-pins apps/pleochroma-cut:tests/solid_identity_pins.rs solid_identity_pin_box
+solid-identity-pins apps/pleochroma-cut:tests/solid_identity_pins.rs solid_identity_pin_rbc_445
+solid-identity-pins apps/pleochroma-cut:tests/solid_identity_pins.rs solid_identity_pin_crackotto_step_full_pipeline

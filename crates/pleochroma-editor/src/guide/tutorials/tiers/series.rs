@@ -1,15 +1,8 @@
 //! The step ladder (plain and linked), mirroring to the other block, relations between tiers,
 //! and arithmetic in the number fields.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "a tutorial is its step text; splitting it would only scatter the wording"
-)]
-
 use super::{FORM, MAIN, STAR, TABLE, TABLE_ADVANCED, check, is_driven, tier_called};
-use crate::guide::{
-    Goal, GoalContext, Guide, GuideCategory, GuideStep, StartingState, same_index_set,
-};
+use crate::guide::{Goal, Guide, GuideCategory, GuideStep, StartingState, same_index_set};
 use pleochroma::geometry::meet_solver::MeetConstraint;
 
 /// The lessons of this file, in browser order.
@@ -21,14 +14,6 @@ pub fn guides() -> Vec<Guide> {
         tier_relations(),
         arithmetic_in_fields(),
     ]
-}
-
-/// A tier of this design sits at `angle_deg` (within 0.05 degrees) on the main ring.
-fn has_main_ring_at(ctx: &GoalContext<'_>, angle_deg: f64) -> bool {
-    let gear = f64::from(ctx.design.meta.gear_teeth_abs());
-    ctx.design.tiers.iter().any(|tier| {
-        (tier.angle_deg - angle_deg).abs() < 0.05 && same_index_set(&tier.indices, &MAIN, gear)
-    })
 }
 
 /// The three rungs of the ladders the two ladder lessons build, at these angles.
@@ -60,10 +45,10 @@ fn step_series() -> Guide {
             "A step cut has a row of tiers whose angles climb by a fixed step. Generate Steps writes the whole ladder in one go.",
         )
         .actions([
-            "Click Steps / Mirror above the tier table to open the ladder form.",
+            "Click [[Steps / Mirror]] above the tier table to open the ladder form.",
             "Its fields are the name, the start angle, the step, the count N, the indices and an optional anchor.",
         ])
-        .why("Each rung after the first meets the one before it. The first rung meets the anchor you give, or, left blank, an anchor already in the design.")
+        .why("Each rung after the first meets the one before it. The anchor is an exact scale value the first rung is pinned to; left blank, the first rung meets whatever vertex the solver finds, so the design needs an anchor elsewhere. The Advanced interface shows Steps / Mirror; Simple hides it.")
         .highlight("tier_table")
         .allow(TABLE_ADVANCED),
     )
@@ -76,10 +61,10 @@ fn step_series() -> Guide {
             "Fill in the form: name Step, start 30, step 4, N 3, indices 0:12:96.",
             "Leave anchor empty.",
             "Leave Keep Linked unticked.",
-            "Click Generate.",
+            "Click [[Generate]].",
         ])
         .check("three new rows, Step1, Step2 and Step3, at 30.00, 34.00 and 38.00.")
-        .why("The rungs are named Step1, Step2 and so on, counting on past any name already in use.")
+        .why("The Advanced interface shows Generate in the Steps / Mirror form. The rungs are named Step1, Step2 and so on, counting on past any name already in use.")
         .goal(rungs(30.0, 4.0), "Step1, Step2 and Step3 at 30, 34 and 38")
         .highlight("tier_table")
         .allow(TABLE_ADVANCED),
@@ -90,7 +75,7 @@ fn step_series() -> Guide {
             "After Generate, each rung is an ordinary tier.",
         )
         .actions([
-            "Double-click the ANGLE cell of Step2.",
+            "Double-click the angle of Step2.",
             "Type 35 and press Enter.",
         ])
         .check("Step2 reads 35.00; Step1 and Step3 did not move.")
@@ -126,13 +111,13 @@ fn linked_series() -> Guide {
             "Keep Linked gives every rung after the first a relation to the first: its angle plus its own number of steps.",
         )
         .actions([
-            "Click Steps / Mirror to open the ladder form.",
+            "Click [[Steps / Mirror]] to open the ladder form.",
             "Fill in the form: name Step, start 30, step 4, N 3, indices 0:12:96.",
             "Tick Keep Linked.",
-            "Click Generate.",
+            "Click [[Generate]].",
         ])
         .check("Step2 and Step3 show a link icon beside their angles.")
-        .why("Step2 becomes Step1 + 4 and Step3 becomes Step1 + 8.")
+        .why("Step2 becomes Step1 + 4 and Step3 becomes Step1 + 8. The Advanced interface shows Steps / Mirror; Simple hides it.")
         .goal(
             Goal::All(vec![
                 rungs(30.0, 4.0),
@@ -153,7 +138,7 @@ fn linked_series() -> Guide {
             "The linked rungs follow the first, so the first is the one to edit.",
         )
         .actions([
-            "Double-click the ANGLE cell of Step1.",
+            "Double-click the angle of Step1.",
             "Type 32 and press Enter.",
         ])
         .check("Step2 reads 36.00 and Step3 reads 40.00 without being touched.")
@@ -169,7 +154,7 @@ fn linked_series() -> Guide {
         )
         .actions([
             "Click the Step3 row.",
-            "In the Tier tab, click Remove Relation.",
+            "In the Tier tab, click [[Remove Relation]].",
         ])
         .check("Step3 loses its link icon and keeps 40.00.")
         .why("Removing a relation keeps the angle the tier has now. From then on you can edit it on its own.")
@@ -192,7 +177,7 @@ fn linked_series() -> Guide {
         )
         .actions([
             "Start the Angle field of a tier with =, for example =Step1+2.",
-            "The Tier relations lesson shows how.",
+            "The Tier Relations lesson shows how.",
         ])
         .why("Every control is unlocked again."),
     )
@@ -213,17 +198,17 @@ fn mirror_to_other_block() -> Guide {
         )
         .actions([
             "Click the Pavilion Main row.",
-            "Click Steps / Mirror above the tier table.",
+            "Click [[Steps / Mirror]] above the tier table.",
             "Leave the name suffix as it is.",
-            "Click Mirror.",
+            "Click [[Mirror]].",
         ])
         .check("a new last row with the angle 40.00 and the same indices.")
-        .why("The copy goes to the opposite block (a pavilion tier becomes a crown tier) with the same angle size, and everything else is kept. The copy's name gets the suffix, so it never clashes with the original.")
+        .why("The copy goes to the opposite block (a pavilion tier becomes a crown tier) with the same angle size, and everything else is kept. The copy's name gets the suffix, so it never clashes with the original. The Advanced interface shows Steps / Mirror; Simple hides it.")
+        // A mirrored copy is named by `unique_mirror_name`: whitespace becomes `_` and the
+        // suffix follows, so the copy of Pavilion Main is `Pavilion_Main'`.
         .goal(
-            check("a tier at 40 degrees on the main ring", |ctx| {
-                has_main_ring_at(ctx, 40.0)
-            }),
-            "a copy of Pavilion Main at 40.0",
+            Goal::tier("Pavilion_Main'", 40.0).with_indices(&MAIN),
+            "the copy Pavilion_Main' at 40.0",
         )
         .highlight("tier_table")
         .allow(TABLE_ADVANCED),
@@ -236,15 +221,14 @@ fn mirror_to_other_block() -> Guide {
         .actions([
             "Click the Crown Main row.",
             "Change the name suffix to b.",
-            "Click Mirror.",
+            "Click [[Mirror]].",
         ])
         .check("a new last row with the angle 34.50 and a P code.")
         .why("A tier with several names, such as P1/P2, gets the suffix on each of them.")
+        // The copy of Crown Main with suffix `b` is named `Crown_Mainb` (whitespace becomes `_`).
         .goal(
-            check("a pavilion tier at 34.5 degrees on the main ring", |ctx| {
-                has_main_ring_at(ctx, -34.5)
-            }),
-            "a copy of Crown Main on the pavilion at 34.5",
+            Goal::tier("Crown_Mainb", -34.5).with_indices(&MAIN),
+            "the copy Crown_Mainb at 34.5",
         )
         .highlight("tier_table")
         .allow(TABLE_ADVANCED),
@@ -255,7 +239,7 @@ fn mirror_to_other_block() -> Guide {
             "Mirrored tiers are added at the end of the table. The cutting sheet still cuts the pavilion and girdle rows first, then the crown rows, then the table, so a copy joins the other rows of its side in table order.",
         )
         .actions([
-            "Use the up and down buttons of a row, or Alt+Up and Alt+Down, to move a copy where you want it.",
+            "Use Move Up and Move Down in the row's \u{2026} menu, or Alt+Up and Alt+Down, to move a copy where you want it.",
             "Press Ctrl+Z to take a copy back.",
         ])
         .why("Every control is unlocked again."),
@@ -263,6 +247,10 @@ fn mirror_to_other_block() -> Guide {
 }
 
 fn tier_relations() -> Guide {
+    tier_relations_late(tier_relations_early())
+}
+
+fn tier_relations_early() -> Guide {
     Guide::new(
         "tiers-relations",
         "Tier Relations",
@@ -313,7 +301,7 @@ fn tier_relations() -> Guide {
             "Edit the tier that is followed and watch the other one move.",
         )
         .actions([
-            "Double-click the ANGLE cell of Crown Main.",
+            "Double-click the angle of Crown Main.",
             "Type 36 and press Enter.",
         ])
         .check("Pavilion Main moved to 42.50 by itself.")
@@ -328,6 +316,10 @@ fn tier_relations() -> Guide {
         .highlight("tier_table")
         .allow(TABLE),
     )
+}
+
+fn tier_relations_late(guide: Guide) -> Guide {
+    guide
     .step(
         GuideStep::new(
             "Stop following",
@@ -335,7 +327,7 @@ fn tier_relations() -> Guide {
         )
         .actions([
             "Click the Pavilion Main row.",
-            "In the Tier tab, click Remove Relation.",
+            "In the Tier tab, click [[Remove Relation]].",
         ])
         .check("the link icon is gone and the angle stays 42.50.")
         .why("A tier that follows a relation cannot be nudged or edited by hand, which is why the table explains it when you try.")
@@ -358,8 +350,8 @@ fn tier_relations() -> Guide {
         )
         .actions([
             "=C1-4 follows C1, 4 degrees shallower.",
-            "=(P1+P3)/2 sits half way between P1 and P3.",
-            "A relation that would loop, or give an angle outside 0 to 90 degrees, is refused with the reason.",
+            "=(P1+P3)/2 sits half way from P1 to P3.",
+            "A relation cannot loop. Its angle must be greater than 0° and less than 90°, outside the girdle tolerance.",
         ])
         .why("Every control is unlocked again."),
     )
@@ -421,7 +413,7 @@ fn arithmetic_in_fields() -> Guide {
         .actions([
             "Click the Crown Main row.",
             "Under Facets, type 96/16 in the position box.",
-            "Click + Add.",
+            "Click [[+ Add]].",
         ])
         .check("Crown Main gains the ring at 6, 18, 30 and so on up to 90.")
         .why("96/16 is 6, half way between the main facets. Its whole ring comes with it.")

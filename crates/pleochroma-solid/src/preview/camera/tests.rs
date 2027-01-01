@@ -2,12 +2,15 @@
 //! a margin, for wide, square and tall images and from any orbit angle.
 
 use super::{
-    RESET_POSE, fit_distance_for_radius, fit_distance_for_view, orbit_distance_bounds,
-    planar_bounding_radius, standard_view,
+    NARROWEST_FIT_ASPECT, RESET_POSE, StandardView, fit_distance_for_radius, fit_distance_for_view,
+    orbit_distance_bounds, planar_bounding_radius, planar_bounding_radius_cached, standard_view,
 };
 use crate::{
     mesh_cache::MeshCache,
-    preview::{StoneGeometryBuf, view::with_min_aspect},
+    preview::{
+        StoneGeometryBuf,
+        view::{SOLID_MIN_ASPECT, with_min_aspect},
+    },
     raster::project_point,
 };
 use glam::{DVec3, Vec3};
@@ -24,7 +27,8 @@ use pleochroma::{
 const HEIGHT: u32 = 600;
 /// Wide (the Live view's 16:9 render), square and tall (a narrow docked viewport).
 const ASPECTS: [f32; 3] = [16.0 / 9.0, 1.0, 0.5];
-/// Orbit angles, including views from below and straight down.
+/// Orbit angles, including views from below (-1.2 rad) and from almost straight above (1.5
+/// rad, just short of the pole at pi / 2).
 const YAWS: [f32; 4] = [0.0, 0.6, 1.3, 2.5];
 const PITCHES: [f32; 4] = [-1.2, 0.0, 0.45, 1.5];
 
@@ -41,12 +45,8 @@ fn mesh_positions(stone: &StoneGeometryBuf) -> Vec<DVec3> {
 }
 
 fn image_size(aspect: f32) -> (u32, u32) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a test image width from a small positive aspect"
-    )]
-    let width = (HEIGHT as f32 * aspect).round() as u32;
+    let width = u32::try_from(crate::stroke::round_to_i32(HEIGHT as f32 * aspect))
+        .expect("a test image width from a small positive aspect");
     (width, HEIGHT)
 }
 
@@ -89,7 +89,8 @@ fn the_fitted_stone_is_inside_the_image_from_every_angle() {
             let distance = fit_distance_for_view(radius, aspect);
             for yaw in YAWS {
                 for pitch in PITCHES {
-                    let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG);
+                    let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG)
+                        .expect("the fitted distance is a valid camera");
                     let (min_x, max_x, min_y, max_y) = projected_box(&positions, &camera, size);
                     let (width, height) = (size.0 as f32, size.1 as f32);
                     assert!(
@@ -119,7 +120,8 @@ fn the_fitted_round_stone_fills_most_of_the_shorter_side() {
         let distance = fit_distance_for_view(radius, aspect);
         for yaw in YAWS {
             for pitch in PITCHES {
-                let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG);
+                let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG)
+                    .expect("the fitted distance is a valid camera");
                 let (min_x, max_x, min_y, max_y) = projected_box(&positions, &camera, size);
                 let fill = (max_x - min_x).max(max_y - min_y) / short;
                 assert!(
@@ -134,14 +136,15 @@ fn the_fitted_round_stone_fills_most_of_the_shorter_side() {
 
 /// The shared Fit ([`standard_view`] kind 5) is the Fit for a picture at least as wide
 /// as tall. The web and mobile apps never draw a tall one: their Solid raster is widened
-/// to at least `SOLID_MIN_ASPECT` (1.6) by [`with_min_aspect`].
+/// to at least [`SOLID_MIN_ASPECT`] by [`with_min_aspect`].
 #[test]
 fn the_web_and_mobile_fit_is_inside_their_min_aspect_raster() {
-    const SOLID_MIN_ASPECT: f32 = 1.6;
     for (name, stone) in stones() {
         let positions = mesh_positions(&stone);
         let radius = planar_bounding_radius(&stone).expect("the fixture closes");
-        let distance = standard_view(5, RESET_POSE, radius).distance;
+        let distance = standard_view(StandardView::Fit, RESET_POSE, radius, super::FreeBand::FULL)
+            .pose
+            .distance;
         assert!(
             (distance - fit_distance_for_view(radius, SOLID_MIN_ASPECT)).abs() < 1e-6,
             "{name}: the shared Fit is the desktop's for a wide picture"
@@ -152,7 +155,8 @@ fn the_web_and_mobile_fit_is_inside_their_min_aspect_raster() {
             let inset = 0.05 * size.0.min(size.1) as f32;
             for yaw in YAWS {
                 for pitch in PITCHES {
-                    let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG);
+                    let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG)
+                        .expect("the fitted distance is a valid camera");
                     let (min_x, max_x, min_y, max_y) = projected_box(&positions, &camera, size);
                     let (width, height) = (size.0 as f32, size.1 as f32);
                     assert!(
@@ -177,7 +181,8 @@ fn the_vertical_only_fit_crops_a_tall_image() {
     let positions = mesh_positions(&stone);
     let radius = planar_bounding_radius(&stone).expect("the fixture closes");
     let size = image_size(0.5);
-    let camera = Camera::new(0.0, 0.0, fit_distance_for_radius(radius), DEFAULT_FOV_DEG);
+    let camera = Camera::new(0.0, 0.0, fit_distance_for_radius(radius), DEFAULT_FOV_DEG)
+        .expect("the fitted distance is a valid camera");
     let (min_x, max_x, _, _) = projected_box(&positions, &camera, size);
     assert!(
         min_x < 0.0 && max_x > size.0 as f32,
@@ -186,13 +191,21 @@ fn the_vertical_only_fit_crops_a_tall_image() {
     );
 }
 
-/// A very tall image needs a distance past the orbit clamp's far end; the caller keeps
-/// the fitted distance there rather than clamping the stone back out of the frame.
+/// The far end of the zoom range is derived from the fit distance of the narrowest
+/// picture, so the Fit of every picture down to that aspect is inside the range and is
+/// never clamped back into cropping the stone; a picture narrower still needs a
+/// distance past it, which the caller keeps rather than clamping.
 #[test]
-fn a_very_tall_image_fits_beyond_the_orbit_clamp() {
-    let (_, far) = orbit_distance_bounds(1.0);
-    assert!(fit_distance_for_view(1.0, 0.25) > far);
-    assert!(fit_distance_for_view(1.0, 1.0) < far);
+fn the_far_bound_holds_the_fit_of_the_narrowest_picture() {
+    for radius in [0.4, 1.0, 1.5, 7.0] {
+        let (near, far) = orbit_distance_bounds(radius);
+        assert!(near < far);
+        assert!(
+            fit_distance_for_view(radius, NARROWEST_FIT_ASPECT) < far,
+            "radius {radius}: the narrowest picture's Fit is inside the range"
+        );
+        assert!(fit_distance_for_view(radius, 0.25) > far);
+    }
 }
 
 fn box_planes(half: Vec3) -> Vec<(Vec3, f32)> {
@@ -213,11 +226,52 @@ fn the_planar_radius_matches_the_drawn_mesh() {
     for (name, stone) in stones() {
         let mut cache = MeshCache::default();
         let drawn = cache
-            .get_or_build_geometry_keyed(stone.cache_key(), &stone)
+            .get_or_build_geometry(&stone)
             .expect("the fixture closes")
             .bounding_radius();
         let planar = planar_bounding_radius(&stone).expect("the fixture closes");
         assert!((planar - drawn).abs() < 1e-9, "{name}: {planar} vs {drawn}");
+    }
+}
+
+/// With a cache the radius of a tool-free stone comes from the mesh the renderer already
+/// built: no second build, and the same value.
+#[test]
+fn the_cached_planar_radius_builds_nothing_the_renderer_built() {
+    for (name, stone) in stones() {
+        let mut cache = MeshCache::default();
+        assert!(cache.get_or_build_geometry(&stone).is_some());
+        assert_eq!(cache.build_count(), 1);
+        let cached = planar_bounding_radius_cached(&stone, &mut cache).expect("the fixture closes");
+        assert_eq!(cache.build_count(), 1, "{name}: the mesh was reused");
+        let planar = planar_bounding_radius(&stone).expect("the fixture closes");
+        assert!((cached - planar).abs() < 1e-9, "{name}");
+    }
+}
+
+/// The radius measured from the arrangement's vertex set (no rings, no mesh) is the
+/// farthest vertex of the mesh built from the same planes, for several designs.
+#[test]
+fn the_planar_radius_is_the_farthest_vertex_of_the_built_mesh() {
+    let mut designs: Vec<(&str, StoneGeometryBuf)> = stones().into_iter().collect();
+    designs.push((
+        "unit box",
+        StoneGeometryBuf::from_halfspaces(&box_planes(Vec3::ONE)),
+    ));
+    designs.push((
+        "flat slab",
+        StoneGeometryBuf::from_halfspaces(&box_planes(Vec3::new(1.4, 0.3, 0.9))),
+    ));
+    for (name, stone) in designs {
+        let farthest = mesh_positions(&stone)
+            .iter()
+            .map(|position| position.length())
+            .fold(0.0_f64, f64::max);
+        let planar = planar_bounding_radius(&stone).expect("the design closes");
+        assert!(
+            (planar - farthest).abs() < 1e-12,
+            "{name}: {planar} vs {farthest}"
+        );
     }
 }
 
@@ -237,11 +291,22 @@ fn the_planar_radius_encloses_a_carved_stone_and_needs_a_closed_solid() {
     };
     let mut cache = MeshCache::default();
     let drawn = cache
-        .get_or_build_geometry_keyed(carved.cache_key(), &carved)
+        .get_or_build_geometry(&carved)
         .expect("the grooved box closes")
         .bounding_radius();
     let planar = planar_bounding_radius(&carved).expect("the box closes");
     assert!(planar >= drawn - 1e-9, "{planar} < {drawn}");
+    let builds = cache.build_count();
+    let measured = planar_bounding_radius_cached(&carved, &mut cache).expect("the box closes");
+    assert_eq!(
+        measured, planar,
+        "a stone with tools is measured by its planes"
+    );
+    assert_eq!(
+        cache.build_count(),
+        builds,
+        "and the carved mesh is not evicted"
+    );
 
     let open = StoneGeometryBuf::from_halfspaces(&[(Vec3::X, 1.0), (Vec3::NEG_X, 1.0)]);
     assert!(planar_bounding_radius(&open).is_none());

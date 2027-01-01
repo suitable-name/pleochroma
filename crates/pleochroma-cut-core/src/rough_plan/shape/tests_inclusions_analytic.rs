@@ -12,14 +12,13 @@ use glam::DVec3;
 
 use super::{
     BoxFace, BoxState, HullError, InclusionFault, InclusionSet, PrimitivePose, PrimitiveShape,
-    RoughBase, RoughCut, RoughMesh, RoughModel, ShapeError,
-    inclusions::cached_meshes,
-    mesh_fixture::{box_hull, stone_enters_box},
-    primitive_mesh,
+    RoughBase, RoughCut, RoughMesh, RoughModel, ShapeError, inclusions::cached_meshes,
+    mesh_fixture::stone_enters_box, primitive_mesh,
 };
 use crate::rough_plan::{
-    Axis, CandidateDesign, DesignHull, PlanInput, PlanPath, RoughLayout, plan_with_piece_cap,
-    tests::{box_design, settings_with},
+    Axis, PlanInput, PlanPath, RoughLayout, plan_with_piece_cap,
+    shaped::tests_common::{TEST_PIECE_CAP, two_designs as designs, two_hulls as hulls},
+    tests::settings_with,
 };
 
 /// Where the inclusion of [`with_box`] is.
@@ -86,24 +85,6 @@ fn relative(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs()
 }
 
-fn designs() -> Vec<CandidateDesign> {
-    vec![
-        box_design(1),
-        CandidateDesign {
-            entry_id: 2,
-            width: 1.0,
-            length: 1.6,
-            height: 0.6,
-            volume: 0.5,
-            orientation: None,
-        },
-    ]
-}
-
-fn hulls() -> Vec<DesignHull> {
-    vec![box_hull(1, 1.0, 1.0, 1.0), box_hull(2, 1.0, 0.6, 1.6)]
-}
-
 /// Writes one progress line to stderr at most every 20 seconds, straight to the handle so the
 /// test harness does not hold it back until the test ends.
 struct Heartbeat {
@@ -147,11 +128,6 @@ const HEARTBEAT_IN_MATERIAL: &str =
     "every_stone_of_a_cylinder_or_pebble_with_an_inclusion_stays_in_the_material";
 /// The heartbeat label of `a_plan_around_an_inclusion_is_the_same_twice`.
 const HEARTBEAT_TWICE: &str = "a_plan_around_an_inclusion_is_the_same_twice";
-
-/// The cap on the piece table's entries of the slow plans of this file: seven cells per axis
-/// for a cube (21,952 entries) against sixteen (2.5 million) on the default grid. The properties
-/// these tests check do not depend on the resolution.
-const TEST_PIECE_CAP: usize = 25_000;
 
 /// The cap of the plans that run by default: four cells per axis for a cube (10 x 10 x 10 =
 /// 1,000 entries), about a twenty-second of the slow plans' table, so a plan runs in a few
@@ -314,6 +290,8 @@ fn small_plan(model: &RoughModel, _label: &'static str) -> Vec<RoughLayout> {
     run(model)
 }
 
+/// The keep-out of the inclusion for the block, the cylinder and the pebble runs in the
+/// default run, on the small table; the 25,000-entry table keeps its ignored twin.
 #[test]
 fn no_stone_enters_the_inclusion_of_any_kind_on_a_small_table() {
     check_no_stone_enters(small_plan);
@@ -356,6 +334,7 @@ fn check_no_stone_enters(plan: Planner) {
     }
 }
 
+/// "every stone stays in the material" runs in the default run, on the small table.
 #[test]
 fn every_stone_of_a_cylinder_or_pebble_with_an_inclusion_stays_in_the_material_on_a_small_table() {
     check_stones_stay_in_the_material(small_plan);
@@ -396,6 +375,7 @@ fn check_stones_stay_in_the_material(plan: Planner) {
     }
 }
 
+/// "the plan is the same twice" runs in the default run, on the small table.
 #[test]
 fn a_plan_around_an_inclusion_is_the_same_twice_on_a_small_table() {
     check_plan_is_the_same_twice(small_plan);
@@ -421,6 +401,7 @@ fn check_plan_is_the_same_twice(plan: Planner) {
     }
 }
 
+/// This plan runs on the small table (`run`), not on the default mesh cap.
 #[test]
 fn edge_and_corner_cuts_still_work_with_inclusions() {
     let (_, block) = kinds()[0];

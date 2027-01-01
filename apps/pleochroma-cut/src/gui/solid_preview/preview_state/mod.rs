@@ -18,9 +18,15 @@
 //! The plan worker hands its frame over through [`SolidPreviewState::submit`], using the
 //! `Weak` handle back to this state (`self_weak`).
 //!
-//! The "Unbounded" check is split: [`plan_worker::build_planned_frame`] plans, and the render
-//! worker's `resolve_planned_state` in `pleochroma_solid` finishes it. That step reuses the
-//! mesh the planner built, so the mesh cache hits.
+//! Every queued request carries its picture token through planning, drawing and delivery.
+//! The sink shows only the current picture. A plan for a different picture of the same
+//! document can still publish its solved design without drawing.
+//!
+//! Whether the planes close a stone is found out by the render worker, which builds the mesh
+//! (`resolve_planned` in `pleochroma_solid`); the planner builds none.
+//!
+//! A panic of either worker costs one picture and not the thread. The failure is remembered
+//! (`health`), and the picture is dimmed and named until a good one has been drawn.
 //!
 //! # Where `last_solved` lives
 //!
@@ -40,18 +46,20 @@
 //! The planner, the request types, the render worker's state machine and its draw step
 //! live in `pleochroma_solid::preview`, shared with the web app. This module keeps the
 //! threads, the gates and the Slint pixel-buffer conversion, and re-exports the shared items.
-//! `tests::pins` holds the byte-identity pins of the rendered output.
+//! The byte-identity pins of the rendered output live in the crate
+//! (`pleochroma_solid::preview::test_pins`); `tests::pins` checks this app's frame path against
+//! them.
 
-#[cfg(test)]
-use super::facet_map::FacetMap;
 use super::{
-    live_update, mesh_cache::MeshCache, raster::SolidRasterizer, to_diagram_pixel_buffer,
-    to_pixel_buffer,
+    mesh_cache::MeshCache, raster::SolidRasterizer, to_diagram_pixel_buffer, to_pixel_buffer,
 };
 
 use crate::bridge::render_thread::RedrawGate;
 
 mod controller;
+mod draw_state;
+mod health;
+mod picture;
 mod plan_worker;
 mod render;
 mod request;
@@ -61,10 +69,16 @@ mod state;
 mod tests;
 mod types;
 
-pub use controller::SolidPreviewState;
-pub use request::ReplanRequest;
-pub use sink::{DEFAULT_MESH_BOUNDING_RADIUS, LateFindings, PreviewFrame, PreviewSink};
+pub use controller::{SolidPreviewState, StoneRedraw};
+pub use health::{PICTURE_FAILED_TEXT, PictureFailure};
+pub use picture::{PictureSubject, PictureToken, Verdict};
+pub use request::{ReplanRequest, StampedPlan};
+pub use sink::{DEFAULT_MESH_BOUNDING_RADIUS, FiledPlan, LateFindings, PreviewFrame, PreviewSink};
+#[cfg(test)]
+pub(in crate::gui) use render::tracer_planes;
+#[cfg(test)]
+pub(in crate::gui) use sink::NullSink;
 pub use types::{
-    CameraPose, FacetOverlay, FacetOwners, FrameGeometry, PickBuffer, SolidLastSolved,
+    CameraPose, FacetOverlay, FacetOwners, FrameGeometry, LastSolved, PickBuffer, SolidLastSolved,
     SolidPickState,
 };

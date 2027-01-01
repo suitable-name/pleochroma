@@ -1,7 +1,8 @@
 //! The zoning wire extension (`render` feature only).
 //!
-//! Colour zones travel BESIDE the scene, never inside it. The extension needs no protocol bump
-//! of its own. A coordinator serves zoned scenes too (see the last section).
+//! Color zones travel BESIDE the scene, never inside it. The extension needs no protocol bump
+//! of its own. A coordinator serves zoned scenes too (see the last section). Zones are sent
+//! for every engine: the Ray-Traced engine renders them too.
 //!
 //! # Why a separate message
 //!
@@ -12,7 +13,10 @@
 //! variants after it, up to index 13, were appended later), written immediately BEFORE the
 //! request it belongs to; the receiving worker keeps it
 //! by `request_id` and re-attaches the zones to the decoded scene
-//! (`ZoningPayload::attach_to_scene` / `attach_to_batch`).
+//! (`ZoningPayload::attach_to_scene` / `attach_to_batch`). The request is a render, a batch, or
+//! an analysis of the stone (tilt curves, RI range, pattern score): an analysis of a zoned
+//! material measures the zones too, so its request carries them like a render. A payload whose
+//! request never claims it is dropped when the request ends.
 //!
 //! # The capability bit, and the proof a default build never sees it
 //!
@@ -22,7 +26,7 @@
 //! 1. A zoning viewer writes `HELLO` + marker ([`write_hello_message`]).
 //! 2. A worker's `read_hello` decodes with `postcard::from_bytes`, which ignores trailing
 //!    bytes (postcard 1.1.3, `de::from_bytes` returns after the value without checking the
-//!    remainder), so a DEFAULT worker pairs with a zoning viewer exactly as before and replies
+//!    remainder), so a DEFAULT worker pairs with a zoning viewer like any other and replies
 //!    with a plain `WELCOME`.
 //! 3. A zoning worker replies with `WELCOME` + marker ONLY when it saw the marker in the
 //!    `HELLO` ([`write_welcome_message`]). A default viewer never sends the marker, so it never
@@ -30,7 +34,7 @@
 //!    unaffected.
 //! 4. A zoning viewer strips the marker with [`split_welcome_tail`] and then decodes as usual:
 //!    no marker means "no zoning support" (a default worker), the marker means "supported", any
-//!    other trailing byte is refused as before.
+//!    other trailing byte is refused.
 //!
 //! So the only bytes that differ between builds are the marker, and it appears only between two
 //! zoning builds, or on a `HELLO` that a default worker provably ignores.
@@ -94,6 +98,7 @@ pub struct ZoningPayload {
 
 /// Why a [`ZoningPayload`] cannot be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ZoningPayloadError {
     /// The payload names more than [`MAX_ZONED_ENTRIES`] materials.
     TooManyEntries {
@@ -182,7 +187,7 @@ impl std::fmt::Display for ZoningPayloadError {
             ),
             Self::FluorescentScene { item_id } => write!(
                 f,
-                "{} has fluorescent emitters, which zoned materials do not support",
+                "{} has glowing emitters, which zoned materials do not support",
                 target(*item_id)
             ),
             Self::TooManyBands { item_id, count } => write!(
@@ -254,10 +259,6 @@ impl ZoningPayload {
     /// zones (nothing to send).
     #[must_use]
     pub fn for_scene(request_id: u32, scene: &SceneState) -> Option<Self> {
-        // The Ray-Traced engine ignores zones: it traces the material's carried base absorption.
-        if scene.engine.is_ray() {
-            return None;
-        }
         scene.material.zoning.as_ref().map(|zoning| Self {
             request_id,
             materials: vec![ZonedMaterialEntry {
@@ -273,7 +274,6 @@ impl ZoningPayload {
     pub fn for_batch(request_id: u32, items: &[super::BatchItem]) -> Option<Self> {
         let mut materials: Vec<ZonedMaterialEntry> = items
             .iter()
-            .filter(|item| !item.scene.engine.is_ray())
             .filter_map(|item| {
                 item.scene
                     .material
@@ -576,8 +576,30 @@ mod tests {
         assert!(ZoningPayload::for_batch(1, &[item(1, None)]).is_none());
     }
 
-    /// The payload is written without cloning it into a boxed `ClientMessage`, and the bytes
-    /// are the ones the tagged variant encodes to.
+    /// zones are sent for every engine; a Ray-Traced zoned scene or batch item
+    /// gets its payload like a Path-Traced one.
+    #[test]
+    fn a_ray_traced_zoned_scene_and_batch_item_get_their_payload() {
+        use pleochroma::renderer::engine::{EngineSpec, RayOptions, RenderEngine};
+        let ray = EngineSpec {
+            engine: RenderEngine::RayTraced,
+            ray: RayOptions {
+                aa_taps: 4,
+                fire: false,
+            },
+        };
+        let mut zoned_scene = scene(Some(zoned()));
+        zoned_scene.engine = ray;
+        let single = ZoningPayload::for_scene(3, &zoned_scene).expect("a payload");
+        assert_eq!(single.materials.len(), 1);
+        let mut zoned_item = item(5, Some(zoned()));
+        zoned_item.scene.engine = ray;
+        let batch = ZoningPayload::for_batch(4, &[zoned_item]).expect("a payload");
+        assert_eq!(batch.materials[0].item_id, Some(5));
+    }
+
+    /// `write_zoning_payload` serializes from the borrow, without boxing a clone, and
+    /// writes the bytes the tagged variant encodes to.
     #[test]
     fn the_payload_is_written_as_the_tagged_variant() {
         let payload = ZoningPayload::for_scene(5, &scene(Some(zoned()))).unwrap();
@@ -611,8 +633,8 @@ mod tests {
             4
         );
         assert_eq!(
-            PROTOCOL_VERSION, 47,
-            "zoning itself needs no protocol bump; the pinned value moves with the other changes"
+            PROTOCOL_VERSION, 53,
+            "zoning itself needs no protocol bump; the pinned value moves with the other changes, and 53 appended the match count of a library search"
         );
     }
 
@@ -704,7 +726,7 @@ mod tests {
         );
     }
 
-    /// A payload may not choose how many bands every path segment evaluates, and the scene's
+    /// a payload may not choose how many bands every path segment evaluates, and the scene's
     /// own absorption must be the base zone it is documented to equal.
     #[test]
     fn band_counts_are_capped_and_the_base_zone_must_match_the_material() {
@@ -763,4 +785,6 @@ mod tests {
     }
 
     mod handshake_tests;
+    mod softness_tests;
+    mod wire_bounds_tests;
 }

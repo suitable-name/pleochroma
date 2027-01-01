@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! GemCad 5.0
-//! g 96 0.0                                       <- gear teeth, reference angle
+//! g 96 0.0                                       <- gear teeth, index offset
 //! y 6 y                                           <- symmetry order, mirror flag (y/n)
 //! I 1.72                                          <- refractive index
 //! H PC 45.149  Round Trichecker-12                <- header/title lines (repeatable)
@@ -55,10 +55,10 @@
 //! [`AscSchedule::line_ending`]; the writer reproduces it (a schedule built by hand
 //! defaults to CRLF, as `GemCAD` writes).
 //!
-//! Long index lists wrap onto continuation lines that do not start with `a`: they start
-//! with a bare number, `n` or `G`. [`parse_asc`] treats any line that does not start with
-//! a known record keyword (`GemCad`, `g`, `y`, `I`, `H`, `F`, `a`) as a continuation of
-//! the open `a` record.
+//! Long index lists wrap onto continuation lines starting with a number, `n` or `G`.
+//! When a tier ends a line with a pending `n` marker, the next non-comment, nonblank
+//! line continues that tier even if its first word is a record keyword such as `a`.
+//! [`parse_asc_with_locations`] reports the start of each tier as the reader parsed it.
 //!
 //! [`parse_asc`] is also lenient about: continuation lines with no `a` prefix, facet
 //! names that are plain numbers (told apart from indices only by position right after an
@@ -78,7 +78,8 @@
 //! Writing is fallible. [`to_asc_string`] returns [`AscWriteError`] for the version, a header,
 //! footnote or tier notes string containing a newline or carriage return, since that
 //! would split the field across lines, for a non-finite number
-//! ([`AscWriteError::NonFiniteValue`]), and for a gear tooth count, symmetry order or
+//! ([`AscWriteError::NonFiniteValue`]) or one beyond 1e6 in magnitude
+//! ([`AscWriteError::ValueTooLarge`]), and for a gear tooth count, symmetry order or
 //! refractive index outside the range [`parse_asc`] accepts
 //! ([`AscWriteError::GearTeethOutOfRange`], [`AscWriteError::SymmetryOrderOutOfRange`],
 //! [`AscWriteError::RefractiveIndexOutOfRange`]).
@@ -98,6 +99,9 @@
 
 mod decode;
 mod error;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod hostile_inputs;
+mod locations;
 mod meet_instruction;
 mod parse;
 mod schedule;
@@ -109,12 +113,16 @@ mod tests;
 
 pub use decode::{decode_asc_bytes, parse_asc_bytes};
 pub use error::AscParseError;
+pub use locations::{AscLocations, parse_asc_with_locations};
 pub use meet_instruction::MeetInstruction;
 pub use parse::{parse_asc, parse_asc_with_gear_line};
 pub use schedule::{AscLineEnding, AscSchedule};
 pub(crate) use schedule::{DEFAULT_GEAR_TEETH, DEFAULT_REFRACTIVE_INDEX, DEFAULT_SYMMETRY_ORDER};
-pub use tier::AscTier;
+pub use tier::{AscTier, AscTierError};
 pub(crate) use write::one_line;
 pub use write::{
-    AscWriteError, asc_safe_tier_name, is_asc_safe_tier_name, mark_reconstructed, to_asc_string,
+    ANGLE_TABLE_EXPORT_NOTE, ANGLE_TABLE_NOTE, AscWriteError, NOT_CLOSED_SOLID_MARKER,
+    RECONSTRUCTED_MARKER, RECOVERED_MARKER, asc_safe_tier_name, is_angle_table_marker,
+    is_asc_safe_tier_name, is_marker_header, is_reconstruction_marker, mark_reconstructed,
+    title_header, to_asc_string,
 };

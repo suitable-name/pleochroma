@@ -220,6 +220,57 @@ fn a_map_and_the_choice_survive_a_restart() {
     assert!(original.bitwise_eq(&reloaded), "a reload lights the same");
 }
 
+/// The name a state started on the same files reads.
+fn name_after_a_restart(mock: &Arc<MockPlatform>) -> Option<Arc<str>> {
+    let next = Arc::new(MockPlatform::new(mock.app_dirs().clone()));
+    let mut state = state_on(&next);
+    restore(&mut state);
+    assert!(state.hdr.is_available(), "the map itself is stored");
+    state.hdr.name()
+}
+
+/// Fails when the map's file name is lost by a restart, a map stored without a name
+/// gets one, a save that failed leaves the earlier map unnamed or renamed, or clearing
+/// leaves the name's file.
+#[test]
+fn the_maps_name_is_stored_with_the_map() {
+    let mock = Arc::new(MockPlatform::default());
+    let mut state = state_on(&mock);
+    let named = |display_name: &str| PickedFile {
+        display_name: display_name.to_owned(),
+        bytes: radiance_bytes(32, 16),
+    };
+    import(&mut state, &named(" loft\nhall.hdr ")).expect("imports");
+    // One line, without the surrounding spaces.
+    assert_eq!(state.hdr.name().as_deref(), Some("loft hall.hdr"));
+    assert_eq!(
+        name_after_a_restart(&mock).as_deref(),
+        Some("loft hall.hdr")
+    );
+
+    // A directory where the temporary map goes: the new map cannot be written.
+    let hdr_dir = mock.app_dirs().files.join("hdr");
+    let blocker = hdr_dir.join("current.envmap.tmp");
+    std::fs::create_dir_all(&blocker).expect("blocker");
+    assert!(import(&mut state, &named("other.hdr")).is_err());
+    assert_eq!(state.hdr.name().as_deref(), Some("loft hall.hdr"));
+    assert_eq!(
+        name_after_a_restart(&mock).as_deref(),
+        Some("loft hall.hdr")
+    );
+    std::fs::remove_dir(&blocker).expect("unblock");
+
+    // A map stored before the name was kept.
+    std::fs::remove_file(hdr_dir.join("current.name")).expect("the stored name");
+    assert_eq!(name_after_a_restart(&mock), None);
+
+    import(&mut state, &named("sky.hdr")).expect("imports");
+    assert_eq!(name_after_a_restart(&mock).as_deref(), Some("sky.hdr"));
+    clear(&mut state);
+    assert_eq!(state.hdr.name(), None);
+    assert!(!hdr_dir.join("current.name").exists());
+}
+
 #[test]
 fn active_loads_lazily_without_a_loader() {
     let mock = Arc::new(MockPlatform::default());

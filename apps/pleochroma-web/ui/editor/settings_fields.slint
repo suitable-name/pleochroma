@@ -1,0 +1,47 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { AppModel } from "../models/app_model.slint";
+
+// Small widgets shared by the Design Settings dialog and its section files: a muted label,
+// a section title, a 1px rule and a labelled text field bound to a model string.
+export component Lbl inherits Text {
+    font-size: 10px;
+    color: Theme.text-muted;
+}
+
+export component Section inherits Text {
+    font-size: 11px;
+    font-weight: 700;
+    color: Theme.text-primary;
+}
+
+export component Rule inherits Rectangle {
+    height: 1px;
+    background: Theme.border-subtle;
+}
+
+// A labelled text field bound to a global string.
+export component TextField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder: "";
+    in property <bool> enabled: true;
+    in-out property <string> value;
+    callback edited();
+    callback accepted();
+    spacing: 3px;
+    Lbl { text: root.label; }
+    LineEdit {
+        // The style's LineEdit is at least 160px wide; without this, rows of two or more fields
+        // overflow the dialog and the whole body scrolls sideways.
+        min-width: 0px;
+        accessible-label: root.label;
+        enabled: root.enabled;
+        text <=> root.value;
+        placeholder-text: root.placeholder;
+        edited => { root.edited(); }
+        accepted => { root.accepted(); }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+        changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+    }
+}

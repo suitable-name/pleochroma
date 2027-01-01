@@ -86,10 +86,6 @@ impl TrayMirror {
     /// The arithmetic is plain multiplies and adds, repeated operation for operation by the
     /// WGSL twins.
     #[must_use]
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "the WGSL twins state the same plain operations"
-    )]
     pub fn hit(&self, origin: Vec3, dir: Vec3) -> Option<FloorHit> {
         let downward = dir.y < -MIN_DOWNWARD_Y;
         let above = origin.y > self.plane_y;
@@ -97,12 +93,16 @@ impl TrayMirror {
             return None;
         }
         let t = (self.plane_y - origin.y) / dir.y;
-        let point = Vec3::new(origin.x + dir.x * t, self.plane_y, origin.z + dir.z * t);
+        // Each product is bound before it is added: two roundings, as the WGSL twins state them.
+        let along_x = dir.x * t;
+        let along_z = dir.z * t;
+        let point = Vec3::new(origin.x + along_x, self.plane_y, origin.z + along_z);
         let c = (-dir.y).clamp(0.0, 1.0);
         let m = 1.0 - c;
         let m2 = m * m;
         let m5 = m2 * m2 * m;
-        let fresnel = self.reflectance + (1.0 - self.reflectance) * m5;
+        let share = (1.0 - self.reflectance) * m5;
+        let fresnel = self.reflectance + share;
         Some(FloorHit {
             point,
             reflected: Vec3::new(dir.x, -dir.y, dir.z),
@@ -156,6 +156,8 @@ mod tests {
         assert!(m.hit(Vec3::new(f32::NAN, 2.0, 0.0), Vec3::NAN).is_none());
     }
 
+    /// A ray whose downward component is subnormal (so `t` overflows to infinity) is a
+    /// miss, never a hit with a non-finite point. Fails on the code before `MIN_DOWNWARD_Y`.
     #[test]
     fn a_subnormal_downward_component_misses_instead_of_giving_a_non_finite_point() {
         let m = mirror(0.5);
@@ -167,7 +169,8 @@ mod tests {
         assert!(grazing.point.is_finite());
     }
 
-    /// The downward floor is a strict comparison: `-dir.y == 1e-12` misses, a little more hits.
+    /// The downward floor is a strict comparison: `-dir.y == MIN_DOWNWARD_Y` misses, a
+    /// little more hits (a `<=` in `hit` fails the first assertion).
     #[test]
     fn the_minimum_downward_component_is_a_strict_bound() {
         let m = mirror(0.5);
@@ -183,7 +186,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::suboptimal_flops, reason = "restates hit's plain operations")]
     fn hit_point_lies_exactly_on_the_plane() {
         let m = TrayMirror::new(-0.37, 0.04).expect("valid");
         let dir = Vec3::new(0.3, -0.8, 0.2).normalize();
@@ -197,8 +199,9 @@ mod tests {
         let t = (hit.point.y - 1.3) / dir.y;
         // `t` is `hit`'s own parameter: `hit.point.y` is `plane_y` exactly, so the same
         // operations give the same bits.
-        assert_eq!(hit.point.x.to_bits(), (0.1 + dir.x * t).to_bits());
-        assert_eq!(hit.point.z.to_bits(), (-0.4 + dir.z * t).to_bits());
+        let (along_x, along_z) = (dir.x * t, dir.z * t);
+        assert_eq!(hit.point.x.to_bits(), (0.1 + along_x).to_bits());
+        assert_eq!(hit.point.z.to_bits(), (-0.4 + along_z).to_bits());
     }
 
     #[test]

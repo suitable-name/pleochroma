@@ -5,10 +5,12 @@ import { GuideModel } from "../../models/guide.slint";
 import { HistoryModel, HistoryRowData, HistoryThumb } from "../../models/history.slint";
 import { VariantsModel } from "../../models/variants.slint";
 import { TrialsModel } from "../../models/trials.slint";
+import { TypedDrafts } from "../../models/typed_drafts.slint";
 import { CompactIcon } from "../compact_controls.slint";
 import { VariantsSection } from "variants_section.slint";
 import { TrialsView } from "trials_view.slint";
 import { KitSegmentBar, KitSegment, KitBadge, KitIconButton } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A flag: "keep this as a trial".
 global HistoryIcons {
@@ -78,7 +80,9 @@ component HistoryRowView inherits Rectangle {
         clip: true;
         accessible-role: AccessibleRole.list-item;
         accessible-label: root.step.title + ", " + root.step.detail + (root.step.current ? ", now" : "");
-        accessible-description: root.row_hint;
+        accessible-description: root.row_hint + (root.thumb.waiting
+            ? " Drawing preview."
+            : (root.thumb.text == "" ? "" : " Preview unavailable: " + root.thumb.text + "."));
         accessible-enabled: root.usable;
         accessible-item-selectable: true;
         accessible-item-selected: root.step.current;
@@ -88,12 +92,11 @@ component HistoryRowView inherits Rectangle {
             }
         }
 
-        Tooltip { text: @markdown("\{root.row_hint}"); }
-
         touch := TouchArea {
             enabled: root.usable;
             clicked => { root.chosen(); }
         }
+        Tooltip { TooltipText { text: @markdown("\{root.row_hint}"); } }
 
         HorizontalLayout {
             padding: 5px;
@@ -102,29 +105,22 @@ component HistoryRowView inherits Rectangle {
 
             // The picture. A fixed box either way, so a row without a picture yet never
             // shifts the layout when it arrives.
-            Rectangle {
+            picture_box := Rectangle {
                 width: 64px;
-                height: 48px;
+                height: HistoryModel.picture_height;
                 background: Theme.surface-sunken;
                 border-radius: 8px;
                 clip: true;
                 opacity: root.step.undone ? 0.6 : 1.0;
 
-                if root.thumb.state == 1: Image {
+                if root.thumb.text == "": Image {
                     source: root.thumb.picture;
                     width: 100%;
                     height: 100%;
                     image-fit: contain;
                 }
-                if root.thumb.state == 0: Text {
-                    text: "Drawing";
-                    font-size: 9px;
-                    color: Theme.text-muted;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                if root.thumb.state == 2: Text {
-                    text: "Does Not Solve";
+                if root.thumb.text != "": Text {
+                    text: root.thumb.text;
                     font-size: 9px;
                     color: Theme.text-muted;
                     wrap: word-wrap;
@@ -216,9 +212,10 @@ component HistorySteps inherits Rectangle {
         HistoryModel.opened();
     }
 
-    // Whenever the history moves, the cursor goes back to following the current step.
-    property <int> tracked_current: HistoryModel.current_position;
-    changed tracked_current => {
+    // Whenever the design stands somewhere else, the cursor goes back to following the current
+    // step.
+    property <int> tracked_moves: HistoryModel.moves;
+    changed tracked_moves => {
         root.cursor_position = -1;
     }
 
@@ -326,7 +323,11 @@ export component HistoryTab inherits Rectangle {
     }
     init => { root.leave_hidden_view(); }
     changed advanced => { root.leave_hidden_view(); }
-    changed tracked_view => { root.leave_hidden_view(); }
+    // The views of this tab hold typed fields too; one that goes is applied in the same pass.
+    changed tracked_view => {
+        root.leave_hidden_view();
+        TypedDrafts.settle_removed();
+    }
 
     VerticalLayout {
         spacing: 8px;

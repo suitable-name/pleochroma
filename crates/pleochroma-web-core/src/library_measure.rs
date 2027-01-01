@@ -180,7 +180,8 @@ pub fn design_of_file(file: &AttachedFile) -> Result<Design, String> {
     }
     let kind = DesignFileKind::from_file_name(name)
         .ok_or_else(|| format!("\"{name}\" is not a design file."))?;
-    let converted = design_file_to_asc_text(name, kind, &file.content)?;
+    let converted =
+        design_file_to_asc_text(name, kind, &file.content).map_err(|error| error.to_string())?;
     design_from_asc_text(&converted.asc_file_name, &converted.asc_text, None)
         .map(|loaded| {
             let mut design = loaded.design;

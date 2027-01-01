@@ -1,0 +1,44 @@
+// The parts of the figures card's Zones (ASET-style) block: the stacked bar and a legend cell.
+import { PleoPalette } from "palette.slint";
+
+// The four-part stacked bar of the Zones (ASET-style) block. The shares are percentages of the
+// stone's face in the order red, green, blue, dark.
+export component AsetBar inherits Rectangle {
+    in property <[float]> shares;
+    in property <float> k: 1;
+    property <length> w: self.width;
+    height: 8px * root.k;
+    border-radius: 4px * root.k;
+    clip: true;
+    background: PleoPalette.border-subtle;
+    if root.shares.length >= 4: Rectangle { x: 0px; width: root.w * root.shares[0] / 100; height: 100%; background: PleoPalette.aset-red; }
+    if root.shares.length >= 4: Rectangle { x: root.w * root.shares[0] / 100; width: root.w * root.shares[1] / 100; height: 100%; background: PleoPalette.aset-green; }
+    if root.shares.length >= 4: Rectangle { x: root.w * (root.shares[0] + root.shares[1]) / 100; width: root.w * root.shares[2] / 100; height: 100%; background: PleoPalette.aset-blue; }
+    if root.shares.length >= 4: Rectangle { x: root.w * (root.shares[0] + root.shares[1] + root.shares[2]) / 100; width: root.w * root.shares[3] / 100; height: 100%; background: PleoPalette.aset-dark; }
+    // The bar's own 1 px edge, so the Dark segment reads against the card.
+    Rectangle { border-width: 1px; border-color: PleoPalette.chip-edge; border-radius: 4px * root.k; }
+}
+
+// One legend cell of the zones block: a dot in the zone's color, its name and its share as a bare
+// number (the block's header says "% of the face"). Four cells share the row equally; the
+// accessible label keeps the full reading ("Red 44 %").
+export component AsetKey inherits Rectangle {
+    in property <color> ink;
+    in property <string> name;
+    in property <string> value;
+    in property <float> k: 1;
+    in property <length> font-base: 11px;
+    horizontal-stretch: 1;
+    height: 18px * root.k;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.name + " " + root.value + " %";
+    HorizontalLayout {
+        spacing: 3px * root.k;
+        VerticalLayout {
+            alignment: center;
+            Rectangle { width: 6px * root.k; height: 6px * root.k; border-radius: 3px * root.k; background: root.ink; border-width: 1px; border-color: PleoPalette.chip-edge; }
+        }
+        Text { text: root.name; font-size: root.font-base * 10 / 11; color: PleoPalette.text-secondary; vertical-alignment: center; }
+        Text { text: root.value; font-size: root.font-base; font-weight: 700; color: PleoPalette.text-primary; vertical-alignment: center; }
+    }
+}

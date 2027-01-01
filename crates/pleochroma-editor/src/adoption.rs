@@ -3,11 +3,11 @@
 //! An imported design pins every tier to the depth its file recorded and keeps the file's meet
 //! instruction aside ([`pleochroma_cut_core::ConstraintTier::imported_meet`]). The two do not
 //! always agree: the meet the solver finds for the instruction can land at another depth than
-//! the recorded one. Adopt replaces the pinned depth by the meet, so this module says how far
-//! each adopted tier moved.
+//! the recorded one. Adopt replaces the whole rule, including targets and picked corners.
+//! Only a previous numeric mast gives a signed movement to compare.
 //!
-//! [`AdoptionBaseline::capture`] reads the pinned depths before the Adopt edit, and
-//! [`AdoptionBaseline::report`] compares them with a solve of the design after it. Each UI calls
+//! [`AdoptionBaseline::capture`] records the offered tiers before the edit, and
+//! [`AdoptionBaseline::report`] compares the tiers that switched. Each UI calls
 //! the first right before it adopts and the second when its own solve has landed, and shows
 //! [`AdoptionReport::sentence`].
 //!
@@ -19,15 +19,23 @@
 //! The solver needs one tier pinned to a depth in every block (crown, pavilion, girdle); a block
 //! without one has no solve ([`pleochroma_cut_core::MissingAnchor`]). Adopt trades pinned depths
 //! for meets, so it never takes the last one of a block: [`kept_pinned`] names the tiers an
-//! Adopt leaves pinned, [`adoptable`] says which tiers can adopt at all, and the report names
-//! the tiers that stayed pinned ([`AdoptionReport::kept`]).
+//! Adopt leaves pinned, [`adopt_all_targets`] names the rows an Adopt All switches, [`adoptable`]
+//! says which tiers can adopt at all, and the report names the tiers that stayed pinned
+//! ([`AdoptionReport::kept`]).
 
-use pleochroma::geometry::{
-    meet_solver::{Block, MeetConstraint, SolveStrategy, SolvedTier, classify_blocks},
-    stone_metrics::measure_solid,
+use crate::{
+    depth_rule::{DepthSource, depth_source, fixes_depth},
+    tier_label::{flat_labels, message_label_in},
+};
+use pleochroma::{
+    geometry::{
+        meet_solver::{Block, MeetConstraint, SolveStrategy, SolvedTier, classify_blocks},
+        stone_metrics::measure_solid,
+    },
+    render_setup::anchor_width_of,
 };
 use pleochroma_cut_core::{
-    ConstraintTier, Design, EditError, EditRefusal, MEET_TOLERANCE_FRACTION, mm_per_unit,
+    ConstraintTier, Design, EditError, EditRefusal, MEET_TOLERANCE_FRACTION, TierId, mm_per_unit,
 };
 use std::collections::BTreeSet;
 
@@ -44,52 +52,32 @@ const NAMED_SHIFTS: usize = 3;
 /// The blocks, in the order a refusal names them.
 const BLOCKS: [Block; 3] = [Block::Crown, Block::Pavilion, Block::Girdle];
 
-/// Whether `tier` is pinned to a depth: what gives its block a fixed depth.
-const fn is_pinned(tier: &ConstraintTier) -> bool {
-    matches!(tier.constraint, MeetConstraint::ScaleReference(_))
+/// The stated rule the tier does not yet follow. Replacing a target or
+/// a picked corner counts even when the underlying constraint is identical.
+pub(crate) fn unadopted_meet(design: &Design, index: usize) -> Option<&MeetConstraint> {
+    let tier = design.tiers.get(index)?;
+    tier.imported_meet.as_ref().filter(|stated| {
+        **stated != tier.constraint
+            || matches!(depth_source(design, index), Some(DepthSource::Target(_)))
+            || design.tier_meet_pick(index).is_some()
+    })
 }
 
-/// Whether `tier` has a meet its file stated that it does not follow yet.
-fn has_meet_to_adopt(tier: &ConstraintTier) -> bool {
-    tier.imported_meet
-        .as_ref()
-        .is_some_and(|stated| *stated != tier.constraint)
-}
-
-/// Whether adopting `tier`'s imported meet takes a fixed depth out of its block: the tier is
-/// pinned now and the meet it switches to is not a depth.
-fn gives_up_depth(tier: &ConstraintTier) -> bool {
-    is_pinned(tier)
-        && tier
-            .imported_meet
-            .as_ref()
-            .is_some_and(|stated| !matches!(stated, MeetConstraint::ScaleReference(_)))
-}
-
-/// Whether the tier at `index` can adopt its imported meet now, with `blocks` the block of
-/// every tier of `design` (`classify_blocks`, aligned with `design.tiers`).
-///
-/// It can when it has a meet to adopt and the switch leaves its block a tier pinned to a depth.
+/// Whether this single-row switch leaves a fixed depth in its block.
 pub(crate) fn can_adopt_in(design: &Design, blocks: &[Block], index: usize) -> bool {
-    let (Some(tier), Some(block)) = (design.tiers.get(index), blocks.get(index)) else {
+    let (Some(stated), Some(block)) = (unadopted_meet(design, index), blocks.get(index)) else {
         return false;
     };
-    let another_stays = || {
-        design
-            .tiers
-            .iter()
-            .zip(blocks)
-            .enumerate()
-            .any(|(other, (stays, its_block))| {
-                other != index && its_block == block && is_pinned(stays)
-            })
-    };
-    has_meet_to_adopt(tier) && (!gives_up_depth(tier) || another_stays())
+    matches!(stated, MeetConstraint::ScaleReference(_))
+        || !fixes_depth(design, index)
+        || blocks.iter().enumerate().any(|(other, its_block)| {
+            other != index && its_block == block && fixes_depth(design, other)
+        })
 }
 
 /// For every tier of `design`, whether its own Adopt can switch it now: it has a meet its file
-/// stated that it does not follow yet, and it is not the last tier of its block that is pinned
-/// to a depth.
+/// stated that it does not follow yet, and the change does not take away the
+/// last fixed depth of its block.
 ///
 /// The tier table offers Adopt on exactly these rows.
 #[must_use]
@@ -100,32 +88,51 @@ pub fn adoptable(design: &Design) -> Vec<bool> {
         .collect()
 }
 
+/// The rows "Adopt all" switches on `design`, in tier order.
+///
+/// Every tier in `only` (`None`: every tier) that still has an imported meet it does not
+/// follow and is not one of the tiers the Adopt leaves pinned ([`kept_pinned`]). The session's
+/// Adopt All builds its edits from these rows, so a lesson that judges whether Adopt All has
+/// work left counts the same tiers.
+#[must_use]
+pub fn adopt_all_targets(design: &Design, only: Option<&BTreeSet<usize>>) -> Vec<usize> {
+    let kept = kept_pinned(design, only);
+    (0..design.tiers.len())
+        .filter(|&index| only.is_none_or(|set| set.contains(&index)))
+        .filter(|&index| unadopted_meet(design, index).is_some())
+        .filter(|&index| !kept.iter().any(|&(stays, _)| stays == index))
+        .collect()
+}
+
 /// The tiers an Adopt of `only` (`None`: every tier) leaves pinned although they have a meet to
 /// adopt, each with its block, in tier order.
 ///
-/// Where the Adopt would switch every pinned tier of a block, the first of them in tier order
-/// stays pinned: the block keeps one fixed depth and the design keeps its solve. A block that has
-/// no pinned tier before the Adopt keeps nothing, because the Adopt does not make it worse.
+/// A target or a scale fixes depth, including a new scale supplied by the Adopt.
+/// When a block would lose its last fixed depth, it keeps the first such tier.
 #[must_use]
 pub fn kept_pinned(design: &Design, only: Option<&BTreeSet<usize>>) -> Vec<(usize, Block)> {
     let blocks = classify_blocks(&design.meet_tier_inputs());
-    let switches = |index: usize, tier: &ConstraintTier| {
-        only.is_none_or(|set| set.contains(&index))
-            && has_meet_to_adopt(tier)
-            && gives_up_depth(tier)
-    };
     let mut kept = Vec::new();
     for block in BLOCKS {
         let mut first_switching = None;
         let mut another_stays = false;
-        for (index, (tier, its_block)) in design.tiers.iter().zip(&blocks).enumerate() {
-            if *its_block != block || !is_pinned(tier) {
+        for (index, its_block) in blocks.iter().enumerate() {
+            if *its_block != block {
                 continue;
             }
-            if switches(index, tier) {
-                first_switching = first_switching.or(Some(index));
-            } else {
+            let stated = only
+                .is_none_or(|set| set.contains(&index))
+                .then(|| unadopted_meet(design, index))
+                .flatten();
+            let fixed = fixes_depth(design, index);
+            if stated.map_or(fixed, |rule| {
+                matches!(rule, MeetConstraint::ScaleReference(_))
+            }) {
                 another_stays = true;
+                break;
+            }
+            if fixed {
+                first_switching = first_switching.or(Some(index));
             }
         }
         if !another_stays && let Some(index) = first_switching {
@@ -142,14 +149,10 @@ pub fn kept_pinned(design: &Design, only: Option<&BTreeSet<usize>>) -> Vec<(usiz
 #[must_use]
 pub fn refusal(design: &Design, kept: &[(usize, Block)]) -> Option<EditError> {
     let &(first, block) = kept.first()?;
+    let codes = flat_labels(&design.tiers);
     let labels: Vec<String> = kept
         .iter()
-        .map(|&(index, _)| {
-            design
-                .tiers
-                .get(index)
-                .map_or_else(|| label("", index), |tier| label(&tier.name, index))
-        })
+        .map(|&(index, _)| message_label_in(design, &codes, index))
         .collect();
     let sentence = if let [only] = labels.as_slice() {
         let word = block_word(block);
@@ -189,68 +192,70 @@ fn listed(names: &[String]) -> String {
     }
 }
 
-/// One tier about to be adopted that is pinned to a depth.
+/// The identity, old depth source and intended rule of an offered tier.
 #[derive(Debug, Clone, PartialEq)]
-struct PinnedTier {
-    /// The tier's position in `design.tiers`.
+struct OfferedTier {
     index: usize,
-    /// The tier's name, to tell that the position still holds the same tier afterwards.
+    id: Option<TierId>,
+    // A manually assembled schedule can lack IDs. Require the exact row there,
+    // allowing only the intended change of constraint.
+    unidentified: Option<Box<ConstraintTier>>,
     name: String,
-    /// The pinned depth, in design (mast) units.
-    mast: f64,
+    prior: DepthSource,
+    stated: MeetConstraint,
+    kept: bool,
 }
 
-/// The pinned depths of the tiers an Adopt is about to switch to their imported meets.
+impl OfferedTier {
+    fn position(&self, design: &Design) -> Option<usize> {
+        if let Some(id) = self.id {
+            return if design.tier_id_at(self.index) == Some(id) {
+                Some(self.index)
+            } else {
+                design.index_of_tier_id(id)
+            };
+        }
+        let original = self.unidentified.as_deref()?;
+        let current = design.tiers.get(self.index)?;
+        let mut expected = original.clone();
+        expected.constraint.clone_from(&self.stated);
+        (design.tier_id_at(self.index).is_none() && (current == original || *current == expected))
+            .then_some(self.index)
+    }
+}
+
+/// The tiers in scope for Adopt, including any fixed depths the block keeps.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AdoptionBaseline {
-    /// The tiers pinned to a depth, in tier order.
-    pinned: Vec<PinnedTier>,
-    /// How many of the tiers to adopt are not pinned to a depth of their own: another meet or
-    /// an authored target sets their depth, so there is no number to compare.
-    unpinned: usize,
-    /// The positions the Adopt leaves pinned although they have a meet to adopt: each is the
-    /// one fixed depth its block keeps ([`kept_pinned`]).
-    kept: Vec<usize>,
+    offered: Vec<OfferedTier>,
 }
 
 impl AdoptionBaseline {
-    /// Reads `design` before an Adopt. `only` restricts it to those tier positions ("Adopt
-    /// Sel.", or one row's Adopt); `None` takes every tier ("Adopt All").
-    ///
-    /// A tier counts when it has an imported meet that it has not adopted yet. One that
-    /// already follows its imported meet does not move, so it is left out. The tiers the Adopt
-    /// leaves pinned ([`kept_pinned`]) are noted, so the report can name them.
+    /// Captures tiers with an outstanding stated instruction. `only` restricts
+    /// the offer to one row or the selected rows. `None` takes every tier.
     #[must_use]
     pub fn capture(design: &Design, only: Option<&BTreeSet<usize>>) -> Self {
-        let mut baseline = Self {
-            kept: kept_pinned(design, only)
-                .into_iter()
-                .map(|(index, _)| index)
-                .collect(),
-            ..Self::default()
-        };
-        for (index, tier) in design.tiers.iter().enumerate() {
-            if only.is_some_and(|set| !set.contains(&index)) {
-                continue;
-            }
-            let Some(stated) = &tier.imported_meet else {
-                continue;
-            };
-            if *stated == tier.constraint {
-                continue;
-            }
-            match &tier.constraint {
-                MeetConstraint::ScaleReference(mast) if design.tier_target(index).is_none() => {
-                    baseline.pinned.push(PinnedTier {
-                        index,
-                        name: tier.name.clone(),
-                        mast: *mast,
-                    });
-                }
-                _ => baseline.unpinned += 1,
-            }
-        }
-        baseline
+        let kept = kept_pinned(design, only);
+        let offered = design
+            .tiers
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| only.is_none_or(|set| set.contains(index)))
+            .filter_map(|(index, tier)| {
+                let stated = unadopted_meet(design, index)?.clone();
+                let id = design.tier_id_at(index);
+                Some(OfferedTier {
+                    index,
+                    id,
+                    unidentified: id.is_none().then(|| Box::new(tier.clone())),
+                    name: tier.name.clone(),
+                    prior: depth_source(design, index)?,
+                    stated,
+                    kept: kept.iter().any(|&(at, _)| index == at),
+                })
+            })
+            .collect();
+        Self { offered }
     }
 
     /// [`Self::capture`] for the one tier at `index` (a row's own Adopt).
@@ -262,37 +267,40 @@ impl AdoptionBaseline {
     /// Whether there is no tier to adopt at all.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.pinned.is_empty() && self.unpinned == 0
+        self.offered.is_empty()
     }
 
-    /// Compares the pinned depths with `solved`, a solve of `design` as it is after the Adopt.
+    /// Compares the tiers that now follow their stated rule. Pass an empty
+    /// slice without a solve. Without a usable solve, including a failed row
+    /// or too many planes, explicit scales compare directly, while meets
+    /// without an exact depth count as unsolved. A misaligned solve is rejected.
     ///
-    /// `None` when `solved` is not aligned with `design.tiers`, or when there is nothing to
-    /// say: no captured tier is adopted in `design` (the Adopt was undone, or the tiers were
-    /// removed or renamed since).
-    ///
-    /// Lengths are in millimetres when the design's girdle diameter gives a scale, otherwise
-    /// a percentage of the stone's size (its largest extent). Measures the solid once.
+    /// Reports kept anchors even when nothing switched. Returns `None` when
+    /// no adopted or kept tier remains. Measures the solid once for the size
+    /// and the scale in millimetres, when a girdle width is available.
     #[must_use]
     pub fn report(&self, design: &Design, solved: &[SolvedTier]) -> Option<AdoptionReport> {
-        if solved.len() != design.tiers.len() {
+        if !solved.is_empty() && solved.len() != design.tiers.len() {
             return None;
         }
-        let metrics = measure_solid(&design.planes_from_solved(solved));
+        if solved.is_empty() || !crate::solve_policy::usable_geometry(design, solved) {
+            return self.report_at(design, &[], None, None);
+        }
+        let masts = pleochroma_cut_core::AlignedMasts::new(design, solved)?;
+        let metrics = measure_solid(&design.planes_from_aligned(&masts));
         let size = metrics
             .as_ref()
             .map(|measured| measured.length_axis.max(measured.total_height));
         let scale = design
             .girdle_diameter_mm
-            .zip(metrics.as_ref())
-            .and_then(|(girdle_mm, measured)| mm_per_unit(girdle_mm, measured.width_axis));
+            .zip(metrics.as_ref().and_then(anchor_width_of))
+            .and_then(|(girdle_mm, width)| mm_per_unit(girdle_mm, width));
         self.report_at(design, solved, size, scale)
     }
 
     /// [`Self::report`] with the stone's `size` and the millimetres per design unit given.
     ///
-    /// Without a usable `size` (the stone does not close) the largest pinned depth stands in:
-    /// a depth is about half the stone.
+    /// A missing size leaves movement in mast units.
     fn report_at(
         &self,
         design: &Design,
@@ -300,51 +308,66 @@ impl AdoptionBaseline {
         size: Option<f64>,
         mm_per_unit: Option<f64>,
     ) -> Option<AdoptionReport> {
+        let codes = flat_labels(&design.tiers);
         let mut shifts = Vec::new();
         let mut unsolved = 0;
         let mut kept = Vec::new();
-        for pinned in &self.pinned {
-            let (Some(tier), Some(now)) =
-                (design.tiers.get(pinned.index), solved.get(pinned.index))
-            else {
+        let mut unpinned = 0;
+        for offered in &self.offered {
+            let Some(index) = offered.position(design) else {
                 continue;
             };
-            if tier.name != pinned.name {
+            let Some(tier) = design.tiers.get(index) else {
+                continue;
+            };
+            if tier.name != offered.name || tier.imported_meet.as_ref() != Some(&offered.stated) {
                 continue;
             }
-            if is_pinned(tier) {
-                // Still pinned: the Adopt left it as its block's fixed depth, or it was undone.
-                if self.kept.contains(&pinned.index) {
-                    kept.push(label(&pinned.name, pinned.index));
+            if unadopted_meet(design, index).is_some() {
+                if offered.kept && depth_source(design, index) == Some(offered.prior) {
+                    kept.push(message_label_in(design, &codes, index));
                 }
                 continue;
             }
-            let estimated = matches!(
-                now.strategy,
-                SolveStrategy::LeastSquaresFallback | SolveStrategy::Failed
-            );
-            if estimated || !now.mast.is_finite() {
-                unsolved += 1;
+            let DepthSource::Depth(mast) = offered.prior else {
+                unpinned += 1;
+                continue;
+            };
+            if !mast.is_finite() {
+                unpinned += 1;
                 continue;
             }
+            let now = match offered.stated {
+                MeetConstraint::ScaleReference(depth) => Some(depth),
+                _ => solved
+                    .get(index)
+                    .filter(|row| {
+                        !matches!(
+                            row.strategy,
+                            SolveStrategy::LeastSquaresFallback | SolveStrategy::Failed
+                        )
+                    })
+                    .map(|row| row.mast),
+            };
+            let Some(shift) = now
+                .map(|depth| depth - mast)
+                .filter(|delta| delta.is_finite())
+            else {
+                unsolved += 1;
+                continue;
+            };
             shifts.push(AdoptionShift {
-                tier: pinned.index,
-                label: label(&pinned.name, pinned.index),
-                shift: now.mast - pinned.mast,
+                tier: index,
+                label: message_label_in(design, &codes, index),
+                shift,
             });
         }
-        if shifts.is_empty() && unsolved == 0 {
+        if shifts.is_empty() && unsolved == 0 && unpinned == 0 && kept.is_empty() {
             return None;
         }
         let size = size
             .filter(|size| size.is_finite() && *size > 0.0)
-            .unwrap_or_else(|| {
-                2.0 * self
-                    .pinned
-                    .iter()
-                    .map(|pinned| pinned.mast.abs())
-                    .fold(0.0, f64::max)
-            });
+            .unwrap_or(0.0);
         shifts.sort_by(|a, b| {
             b.shift
                 .abs()
@@ -354,21 +377,11 @@ impl AdoptionBaseline {
         Some(AdoptionReport {
             shifts,
             unsolved,
-            unpinned: self.unpinned,
+            unpinned,
             kept,
             size,
-            mm_per_unit,
+            mm_per_unit: mm_per_unit.filter(|scale| scale.is_finite() && *scale > 0.0),
         })
-    }
-}
-
-/// What a person reads for a tier: its name, or `Tier N` for an unnamed one.
-fn label(name: &str, index: usize) -> String {
-    let name = name.trim();
-    if name.is_empty() {
-        format!("Tier {}", index + 1)
-    } else {
-        name.to_string()
     }
 }
 
@@ -377,9 +390,10 @@ fn label(name: &str, index: usize) -> String {
 pub struct AdoptionShift {
     /// The tier's position in `design.tiers`.
     pub tier: usize,
-    /// The tier's name, or `Tier N`.
+    /// The tier's name in a message: its own name, or `tier N (code)` for an unnamed or
+    /// old-style tier (the tier table's Name column rule).
     pub label: String,
-    /// The solved depth minus the pinned depth, in design (mast) units. Negative is a deeper
+    /// The adopted depth minus the pinned depth, in design (mast) units. Negative is a deeper
     /// cut.
     pub shift: f64,
 }
@@ -389,17 +403,18 @@ pub struct AdoptionShift {
 pub struct AdoptionReport {
     /// Every compared tier, the largest move first (ties in tier order).
     pub shifts: Vec<AdoptionShift>,
-    /// Adopted tiers whose solved depth is an estimate or a placeholder, so nothing is compared.
+    /// Adopted tiers without an exact solve or a finite depth difference.
     pub unsolved: usize,
-    /// Adopted tiers that were not pinned to a depth of their own before.
+    /// Adopted tiers whose previous rule supplied no comparable numeric mast.
     pub unpinned: usize,
-    /// The tiers the Adopt left pinned although they have a meet to adopt, by name (or
-    /// `Tier N`), in tier order: each is the one fixed depth its block keeps.
+    /// The tiers the Adopt left pinned although they have a meet to adopt, by their message
+    /// name (own name, or `tier N (code)` for an unnamed or old-style tier), in tier order:
+    /// each is the one fixed depth its block keeps.
     pub kept: Vec<String>,
-    /// The stone's size (its largest extent), in design units: what a move is a percentage of
-    /// when there are no millimetres.
+    /// The stone's measured size (its largest extent), in design units: what a move is a percentage of
+    /// when there are no millimetres. Zero when no size could be measured.
     pub size: f64,
-    /// Millimetres per design unit, when the design's girdle diameter gives a scale.
+    /// Millimetres per design unit, when the design's girdle width gives a scale.
     pub mm_per_unit: Option<f64>,
 }
 
@@ -412,6 +427,7 @@ impl AdoptionReport {
     }
 
     /// The tiers whose meet lands off the pinned depth, the largest move first.
+    /// Without a measured size, show every nonzero movement.
     #[must_use]
     pub fn off(&self) -> Vec<&AdoptionShift> {
         let tolerance = self.tolerance();
@@ -422,11 +438,13 @@ impl AdoptionReport {
     }
 
     /// Whether the report deserves a warning rather than a plain notice: a tier moved by more
-    /// than [`NOTABLE_SHIFT_FRACTION`] of the stone's size, or a tier has no exact solve.
+    /// than [`NOTABLE_SHIFT_FRACTION`] of the measured size, or a tier lacks a usable
+    /// result. Without an extent there is no relative threshold.
     #[must_use]
     pub fn is_notable(&self) -> bool {
         let limit = NOTABLE_SHIFT_FRACTION * self.size;
-        self.unsolved > 0 || self.shifts.iter().any(|shift| shift.shift.abs() > limit)
+        self.unsolved > 0
+            || (self.size > 0.0 && self.shifts.iter().any(|shift| shift.shift.abs() > limit))
     }
 
     /// A move as text: `0.31 mm deeper`, or `0.40 % of the stone's size shallower` without a
@@ -434,13 +452,21 @@ impl AdoptionReport {
     fn shift_text(&self, shift: f64) -> String {
         let direction = if shift < 0.0 { "deeper" } else { "shallower" };
         let amount = shift.abs();
-        match self.mm_per_unit {
-            Some(scale) => format!("{} mm {direction}", figure(amount * scale)),
-            None if self.size > 0.0 => format!(
-                "{} % of the stone's size {direction}",
-                figure(100.0 * amount / self.size)
-            ),
-            None => format!("{amount:.4} in mast units {direction}"),
+        if let Some(scale) = self.mm_per_unit {
+            let mm = amount * scale;
+            if mm.is_finite() && mm >= 0.0005 {
+                return format!("{} mm {direction}", figure(mm));
+            }
+        } else if self.size > 0.0 {
+            let percent = amount / self.size * 100.0;
+            if percent.is_finite() && percent >= 0.0005 {
+                return format!("{} % of the stone's size {direction}", figure(percent));
+            }
+        }
+        if amount < 0.000_05 {
+            format!("{amount:e} in mast units {direction}")
+        } else {
+            format!("{amount:.4} in mast units {direction}")
         }
     }
 
@@ -449,7 +475,7 @@ impl AdoptionReport {
     /// One adopted tier reads `P3's meet lands 0.31 mm deeper than its pinned depth.`; several
     /// read `2 of 12 meets land off their pinned depths: P3 0.31 mm deeper, C2 0.050 mm
     /// shallower.`, naming at most three and counting the rest. A sentence each follows for
-    /// tiers without an exact solve, for tiers that were not pinned, and for the tiers that
+    /// tiers without an exact solve, for tiers without a previous numeric mast, and for tiers that
     /// stayed pinned as the fixed depth of their block (`P1 stays pinned, because every block
     /// needs one fixed depth.`).
     #[must_use]
@@ -503,13 +529,9 @@ impl AdoptionReport {
         }
         match self.unpinned {
             0 => {}
-            1 => sentences.push(
-                "1 adopted tier was not pinned to a depth, so it has nothing to compare."
-                    .to_string(),
-            ),
+            1 => sentences.push("1 adopted tier had no numeric mast to compare.".to_string()),
             count => sentences.push(format!(
-                "{count} adopted tiers were not pinned to a depth, so they have nothing to \
-                 compare."
+                "{count} adopted tiers had no numeric mast to compare."
             )),
         }
         match self.kept.as_slice() {

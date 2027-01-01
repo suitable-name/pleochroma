@@ -2,6 +2,7 @@ import { Theme } from "../theme.slint";
 import { KitButton } from "kit/kit.slint";
 import { EditorModel } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // Inline badge for `EditorModel.material_guess_text` (e.g. "Sapphire? (from RI 1.76)"). A
 // one-click "Set Material" button confirms the guess (`EditorModel.set_material_from_guess`), and
@@ -35,7 +36,7 @@ export component MaterialGuessBadge inherits HorizontalLayout {
             }
             // A guess is never stated as fact: the tooltip says so and lists the other close
             // matches.
-            Tooltip { text: @markdown("A guess from the refractive index alone: the design does not say which material it is. \{EditorModel.material_guess_other_candidates_text}"); }
+            Tooltip { TooltipText { text: @markdown("A guess from the refractive index alone: the design does not say which material it is. \{EditorModel.material_guess_other_candidates_text}"); } }
         }
     }
     // Not offered for a material the load already applied: it is the design's material.

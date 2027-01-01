@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import { EditorModel } from "../models/editor.slint";
 import { TemplateGalleryModel, TemplateCardData } from "../models/templates.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One gallery card: a solid thumbnail of the template (drawn by a worker thread the
 // first time the dialog opens, then kept -- `gui::editor::templates`), its name and
@@ -29,16 +30,11 @@ component TemplateCard inherits Rectangle {
     accessible-description: root.card.description;
     accessible-checkable: true;
     accessible-checked: root.selected;
-    accessible-enabled: root.card.ready;
-    accessible-action-default => {
-        if root.card.ready {
-            root.picked();
-        }
-    }
+    accessible-enabled: true;
+    accessible-action-default => { root.picked(); }
 
     // Tab reaches each card; Space or Enter picks it.
     card_focus := FocusScope {
-        enabled: root.card.ready;
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
                 root.picked();
@@ -49,11 +45,10 @@ component TemplateCard inherits Rectangle {
     }
 
     card_touch := TouchArea {
-        enabled: root.card.ready;
-        mouse-cursor: root.card.ready ? MouseCursor.pointer : MouseCursor.default;
+        mouse-cursor: pointer;
         clicked => { root.picked(); }
     }
-    Tooltip { text: @markdown("\{root.card.description}"); }
+    Tooltip { TooltipText { text: @markdown("\{root.card.description}"); } }
 
     VerticalLayout {
         padding: 6px;
@@ -124,8 +119,6 @@ component TemplateSection inherits VerticalLayout {
 // `TemplateGalleryModel` (filled by `gui::editor::templates::setup_template_gallery`);
 // picking one writes `EditorModel.new_template_index` -- the number the dialog's Create
 // and the guides read -- and tells Rust, which refreshes the dialog's options.
-//
-// Every card is selectable (`TemplateCardData.ready` is always true today).
 export component TemplateGallery inherits Rectangle {
     height: sections.preferred-height;
 

@@ -1,0 +1,105 @@
+import { RoughPill, ElidedText } from "../rough_planner/fields.slint";
+
+// The tools above the photo of the Locate window: what a click marks, Undo Click, Clear and the
+// zoom.
+export component MarkTools inherits HorizontalLayout {
+    in property <string> view_title;
+    // The active tool, written by Rust.
+    in property <int> mode_index;
+    in property <bool> busy;
+    in-out property <int> zoom: 1;
+    // The cutter chose a tool; Rust answers with `mode_index`.
+    callback mode_changed(int);
+    callback undo_click();
+    callback clear_view();
+
+    in property <string> wait;
+
+    height: 22px;
+    spacing: 6px;
+
+    ElidedText {
+        text: root.view_title;
+        font_size: 12px;
+        font_weight: 700;
+        tip: true;
+    }
+    point_tool := RoughPill {
+        text: "Point";
+        hint: "Click once per view where the inclusion shows.";
+        choice: true;
+        active: root.mode_index == 0;
+        enabled: !root.busy;
+        reason: root.wait;
+        clicked => { root.mode_changed(0); }
+    }
+    line_tool := RoughPill {
+        text: "Line";
+        hint: "Click along a feather or silk bundle seen edge-on: the same vertices in the same order in every view.";
+        choice: true;
+        active: root.mode_index == 1;
+        enabled: !root.busy;
+        reason: root.wait;
+        clicked => { root.mode_changed(1); }
+    }
+    polygon_tool := RoughPill {
+        text: "Polygon";
+        hint: "Click around a flat inclusion: the same corners in the same order in every view.";
+        choice: true;
+        active: root.mode_index == 2;
+        enabled: !root.busy;
+        reason: root.wait;
+        clicked => { root.mode_changed(2); }
+    }
+    outline_tool := RoughPill {
+        text: "Outline";
+        hint: "Click around the outline of the stone in this photo. The alignment fits the scan to these outlines.";
+        choice: true;
+        active: root.mode_index == 3;
+        enabled: !root.busy;
+        reason: root.wait;
+        clicked => { root.mode_changed(3); }
+    }
+    RoughPill {
+        text: "Undo Click";
+        hint: "Take back the last click of the chosen tool in this view.";
+        enabled: !root.busy;
+        reason: root.wait;
+        clicked => { root.undo_click(); }
+    }
+    RoughPill {
+        text: "Clear";
+        hint: "Remove everything the chosen tool marked in this view.";
+        enabled: !root.busy;
+        reason: root.wait;
+        clicked => { root.clear_view(); }
+    }
+    RoughPill {
+        text: "1x";
+        hint: "Show the whole photo.";
+        choice: true;
+        active: root.zoom == 1;
+        clicked => { root.zoom = 1; }
+    }
+    RoughPill {
+        text: "2x";
+        hint: "Zoom in twice. Scroll to move around.";
+        choice: true;
+        active: root.zoom == 2;
+        clicked => { root.zoom = 2; }
+    }
+    RoughPill {
+        text: "4x";
+        hint: "Zoom in four times. Scroll to move around.";
+        choice: true;
+        active: root.zoom == 4;
+        clicked => { root.zoom = 4; }
+    }
+    RoughPill {
+        text: "8x";
+        hint: "Zoom in eight times. Scroll to move around.";
+        choice: true;
+        active: root.zoom == 8;
+        clicked => { root.zoom = 8; }
+    }
+}

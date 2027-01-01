@@ -1,7 +1,7 @@
 //! The render engine and the render physics the pool sends to its Workers, per scene.
 
 use super::{
-    handle::WorkerHandle,
+    port::WorkerHandle,
     render_pool::{Inner, RenderPool},
 };
 use crate::protocol::ToWorker;

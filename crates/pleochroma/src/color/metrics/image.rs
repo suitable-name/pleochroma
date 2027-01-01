@@ -1,29 +1,27 @@
 //! Deterministic perspective sampling using exactly the renderer camera convention.
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::{
-    classify::{
-        ApertureSampleContext, RayClassification, classify_ray, classify_ray_pair_detailed,
-    },
-    image_scint::TemporalSampler,
+    image_scint::{CentreReading, TemporalSampler},
     image_types::{
         MAX_DIAGNOSTIC_PIXELS, OpticalImage, OpticalImageError, OpticalImageRequest, OpticalPixel,
-        RayDetail,
     },
+    ledger::{ImageLight, ImageSample, SampleBuffers, SampleClass, metric_sky},
     pose_batch::resolve_threads,
     prepared::PreparedEval,
 };
-use crate::optics::raytracer::Camera;
+use crate::{optics::raytracer::Camera, share_out::share_out};
 
 /// Centre first, then a fixed low-discrepancy prefix, independent of scheduling.
 ///
 /// The digit sum stays a plain product added to `y`, never a fused multiply-add: that would
 /// re-round it and could move the jitter offsets the optical-image goldens were recorded with.
 /// The product is its own binding so no clippy version suggests fusing it.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a sub-pixel offset in [0, 1) needs only f32 precision"
-)]
+///
+/// A sub-pixel offset in [0, 1) needs only f32 precision.
 pub(super) fn offset(sample: u32) -> (f32, f32) {
     if sample == 0 {
         return (0.5, 0.5);
@@ -38,7 +36,7 @@ pub(super) fn offset(sample: u32) -> (f32, f32) {
         n /= 3;
         scale /= 3.0;
     }
-    (radical as f32, y as f32)
+    (crate::cast::f64_to_f32(radical), crate::cast::f64_to_f32(y))
 }
 
 /// Rejects requests the sampler cannot honour, returning the number of pixels to allocate.
@@ -82,8 +80,7 @@ fn validate_request(r: &OpticalImageRequest<'_>) -> Result<usize, OpticalImageEr
         || c.forward.dot(c.right).abs() > 0.001
         || c.forward.dot(c.up).abs() > 0.001
         || c.right.dot(c.up).abs() > 0.001
-        || !c.fov_tan.is_finite()
-        || c.fov_tan <= 0.0
+        || !crate::optics::raytracer::camera::is_projection_scale(c.fov_tan)
         || [c.forward, c.right, c.up]
             .iter()
             .any(|v| (v.length_squared() - 1.0).abs() > 0.01)
@@ -107,25 +104,54 @@ struct PixelSampler<'a> {
     /// Samples per pixel.
     samples: u32,
     want_fire: bool,
-    ctx: &'a ApertureSampleContext<'a>,
+    eval: &'a PreparedEval<'a>,
+    /// The sky, head and dome axis every sample is scored under.
+    light: ImageLight,
     /// Beauty dimensions the camera rays are generated against.
     projection: [u32; 2],
     /// Projection pixel of this image's top-left corner (the tile origin, or zero).
     origin: [u32; 2],
     /// Projection pixels per image pixel: 1 for a tile, the draft upscale otherwise.
     scale: [f32; 2],
-    zero_dispersion: bool,
+}
+
+/// Adds one sample that meets the stone to `pixel`.
+fn add_sample(pixel: &mut OpticalPixel, sample: &ImageSample, want_fire: bool) {
+    pixel.hits += 1;
+    let class = match sample.class {
+        SampleClass::Window => 0,
+        SampleClass::Extinct(_) => 1,
+        SampleClass::Lit => 2,
+        SampleClass::Unclassified => 3,
+    };
+    pixel.classes[class] += 1;
+    pixel.energy_brilliance += sample.energy_brilliance;
+    pixel.energy_glare += sample.energy_glare;
+    if want_fire {
+        if let Some(spread) = sample.spread_deg {
+            pixel.fire_sum_deg += spread;
+            pixel.fire_qualified += 1;
+        } else {
+            pixel.fire_rejected += 1;
+        }
+    }
 }
 
 impl PixelSampler<'_> {
-    /// Classifies every sample of pixel `(x, y)`; `Err` on cancellation.
+    /// Traces every sample of pixel `(x, y)`; `Err` on cancellation.
+    ///
+    /// Also returns the reading of the centre sample (`None` when the centre ray misses the
+    /// stone or has no lightness): the image's own camera of the scintillation layer, which
+    /// therefore does not trace that ray a second time.
     fn sample_pixel(
         &self,
         x: u32,
         y: u32,
         cancelled: &impl Fn() -> bool,
-    ) -> Result<OpticalPixel, OpticalImageError> {
+        buffers: &mut SampleBuffers,
+    ) -> Result<(OpticalPixel, Option<CentreReading>), OpticalImageError> {
         let mut pixel = OpticalPixel::default();
+        let mut centre = None;
         let mut first_facet = None;
         for sample in 0..self.samples {
             if cancelled() {
@@ -135,74 +161,34 @@ impl PixelSampler<'_> {
             // The renderer centres beauty pixel `x` at screen coordinate `x` (the guide pass
             // and the un-jittered sample generate their rays there), so this pixel's
             // `[x, x + 1)` extent, in edge coordinates, is shifted back by half a pixel.
+            let screen_x = (x as f32 + jx) * self.scale[0];
+            let screen_y = (y as f32 + jy) * self.scale[1];
             let ray = self.camera.generate_ray(
-                (x as f32 + jx) * self.scale[0] + (self.origin[0] as f32 - 0.5),
-                (y as f32 + jy) * self.scale[1] + (self.origin[1] as f32 - 0.5),
+                screen_x + (self.origin[0] as f32 - 0.5),
+                screen_y + (self.origin[1] as f32 - 0.5),
                 self.projection[0] as f32,
                 self.projection[1] as f32,
                 0.0,
                 0.0,
             );
-            let mut detail = RayDetail::default();
-            // The beauty render centres the head-shadow cone on this pixel's own eye
-            // direction, not on the camera axis.
-            let observer = -ray.dir;
-            // An anisotropic stone traces both eigenmodes of the camera ray (ordinary first),
-            // each classified like an isotropic ray and counted once; an isotropic stone's ray
-            // is traced once.
-            let pair;
-            let single;
-            let traces: &[RayClassification] = if self.ctx.stone.modes.is_some() {
-                let Some(modes) =
-                    classify_ray_pair_detailed(self.ctx, ray, observer, Some(&mut detail))
-                else {
-                    continue;
-                };
-                pair = modes;
-                pixel.modes = 2;
-                &pair
-            } else {
-                let Some(class) = classify_ray(self.ctx, ray, observer, Some(&mut detail)) else {
-                    continue;
-                };
-                single = [class];
-                &single
+            let Some(traced) = self.light.sample(self.eval, ray, self.want_fire, buffers) else {
+                continue;
             };
-            pixel.hits += 1;
+            add_sample(&mut pixel, &traced, self.want_fire);
             if sample == 0 {
-                pixel.centre = detail;
+                pixel.centre = traced.detail;
+                centre = traced.lightness.map(|lightness| CentreReading {
+                    eye: -ray.dir,
+                    lightness,
+                });
             }
             if let Some(id) = first_facet {
-                pixel.mixed_facets |= detail.entry_facet != Some(id);
+                pixel.mixed_facets |= traced.detail.entry_facet != Some(id);
             } else {
-                first_facet = detail.entry_facet;
-            }
-            for class in traces {
-                let bucket = match class {
-                    RayClassification::Windowed => 0,
-                    RayClassification::Extinct { .. } => 1,
-                    RayClassification::Returned(returned) => {
-                        if self.want_fire {
-                            if let Some((angle, weight)) = returned.fire {
-                                if angle.is_finite() && weight.is_finite() {
-                                    pixel.fire_sum_deg +=
-                                        (if self.zero_dispersion { 0.0 } else { angle }) * weight;
-                                    pixel.fire_qualified += 1;
-                                } else {
-                                    pixel.fire_rejected += 1;
-                                }
-                            } else {
-                                pixel.fire_rejected += 1;
-                            }
-                        }
-                        2
-                    }
-                    RayClassification::EntryBlocked | RayClassification::Invalid => 3,
-                };
-                pixel.classes[bucket] += 1;
+                first_facet = traced.detail.entry_facet;
             }
         }
-        Ok(pixel)
+        Ok((pixel, centre))
     }
 }
 
@@ -212,27 +198,28 @@ impl PixelSampler<'_> {
 /// in any order and on any thread; nothing is shared between rows.
 struct RowTracer<'a> {
     sampler: PixelSampler<'a>,
-    /// The scintillation temporal term, when requested.
+    /// The scintillation layer, when requested.
     temporal: Option<TemporalSampler<'a>>,
     width: u32,
 }
 
 impl RowTracer<'_> {
-    /// Appends the pixels of row `y`, left to right, to `out`; `Err` on cancellation.
+    /// Writes the pixels of row `y`, left to right, into `out` (one slot per pixel of the row);
+    /// `Err` on cancellation.
     fn trace_row(
         &self,
         y: u32,
         cancelled: &impl Fn() -> bool,
-        out: &mut Vec<OpticalPixel>,
+        buffers: &mut SampleBuffers,
+        out: &mut [OpticalPixel],
     ) -> Result<(), OpticalImageError> {
-        for x in 0..self.width {
-            let mut pixel = self.sampler.sample_pixel(x, y, cancelled)?;
-            if pixel.hits > 0
-                && let Some(temporal) = &self.temporal
-            {
-                temporal.apply(x, y, &mut pixel, cancelled)?;
+        for (x, slot) in (0..self.width).zip(out.iter_mut()) {
+            let (mut pixel, centre) = self.sampler.sample_pixel(x, y, cancelled, buffers)?;
+            if let (Some(temporal), Some(centre)) = (&self.temporal, centre) {
+                let light = &self.sampler.light;
+                temporal.apply([x, y], &mut pixel, centre, light, buffers, cancelled)?;
             }
-            out.push(pixel);
+            *slot = pixel;
         }
         Ok(())
     }
@@ -246,7 +233,7 @@ impl RowTracer<'_> {
 fn evaluate_with(
     r: &OpticalImageRequest<'_>,
     cancelled: &impl Fn() -> bool,
-    fill: impl FnOnce(&RowTracer<'_>, &mut Vec<OpticalPixel>) -> Result<(), OpticalImageError>,
+    fill: impl FnOnce(&RowTracer<'_>, &mut [OpticalPixel]) -> Result<(), OpticalImageError>,
 ) -> Result<OpticalImage, OpticalImageError> {
     let count = validate_request(r)?;
     let projection = r.projection_size.unwrap_or([r.width, r.height]);
@@ -254,28 +241,18 @@ fn evaluate_with(
     if cancelled() {
         return Err(OpticalImageError::Cancelled);
     }
-    let prepared = PreparedEval::new_finished(r.geometry, r.finishes, r.material, r.environment)
-        .ok_or(OpticalImageError::EmptyGeometry)?;
-    let ctx = ApertureSampleContext {
-        stone: prepared.stone(),
-        nd: prepared.nd,
-        n_f: prepared.n_f,
-        n_c: prepared.n_c,
-        cam_forward: c.forward,
-        cam_right: c.right,
-        cam_up: c.up,
-        fan: prepared.fan,
-        lighting: &prepared.lighting,
-        want_fire: r.want_fire,
-    };
+    let stone = super::FinishedStone::new(r.geometry, r.finishes);
+    let prepared =
+        PreparedEval::new_finished(stone, r.material).ok_or(OpticalImageError::EmptyGeometry)?;
     let mut image = OpticalImage {
         width: r.width,
         height: r.height,
         samples: r.samples,
         fire_computed: r.want_fire,
         scint_computed: r.want_scintillation,
+        energy_computed: true,
         origin: r.tile_origin.unwrap_or([0, 0]),
-        pixels: Vec::with_capacity(count),
+        pixels: vec![OpticalPixel::default(); count],
         total: OpticalPixel::default(),
     };
     let scale = if r.tile_origin.is_some() {
@@ -291,36 +268,38 @@ fn evaluate_with(
             camera: c,
             samples: r.samples,
             want_fire: r.want_fire,
-            ctx: &ctx,
+            eval: &prepared,
+            light: ImageLight::new(metric_sky(&r.environment), -c.forward),
             projection,
             origin: image.origin,
             scale,
-            zero_dispersion: prepared.n_f.to_bits() == prepared.n_c.to_bits(),
         },
-        // Validation guarantees a pose whenever scintillation is requested.
         temporal: r
-            .pose
-            .filter(|_| r.want_scintillation)
-            .map(|pose| TemporalSampler::new(r, &prepared, pose, projection, image.origin, scale)),
+            .want_scintillation
+            .then(|| TemporalSampler::new(c, &prepared, projection, image.origin, scale)),
         width: r.width,
     };
     fill(&tracer, &mut image.pixels)?;
     for pixel in &image.pixels {
         image.total.hits += pixel.hits;
-        image.total.modes = image.total.modes.max(pixel.modes);
         for (sum, n) in image.total.classes.iter_mut().zip(pixel.classes) {
             *sum += n;
         }
         image.total.fire_sum_deg += pixel.fire_sum_deg;
         image.total.fire_qualified += pixel.fire_qualified;
         image.total.fire_rejected += pixel.fire_rejected;
+        image.total.energy_brilliance += pixel.energy_brilliance;
+        image.total.energy_glare += pixel.energy_glare;
     }
     Ok(image)
 }
 
-/// Computes all base classes together; optional Fire companions only for returned rays.
+/// Computes all base classes together; the dispersion of the main leaf only where Fire is
+/// asked for.
 ///
-/// Cancellation is checked per pixel and per sample (each path is bounded to ten bounces).
+/// Cancellation is checked per pixel and per sample. A sample follows its light until a share
+/// is below [`CHAIN_CUTOFF`](super::CHAIN_CUTOFF) or a chain has
+/// [`CHAIN_MAX_SEGMENTS`](super::CHAIN_MAX_SEGMENTS) internal segments.
 /// The caller chooses a sampling resolution and must label it when exporting an upscale.
 /// Runs on the calling thread; [`evaluate_optical_image_threaded`] spreads the same work
 /// over a thread team and returns the identical image.
@@ -333,9 +312,18 @@ pub fn evaluate_optical_image(
     request: &OpticalImageRequest<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<OpticalImage, OpticalImageError> {
-    evaluate_with(request, &cancelled, |tracer, pixels| {
-        for y in 0..request.height {
-            tracer.trace_row(y, &cancelled, pixels)?;
+    image_on_this_thread(request, &cancelled)
+}
+
+/// The image, traced on the calling thread.
+fn image_on_this_thread(
+    request: &OpticalImageRequest<'_>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<OpticalImage, OpticalImageError> {
+    evaluate_with(request, cancelled, |tracer, pixels| {
+        let mut buffers = SampleBuffers::new();
+        for (y, row) in (0..request.height).zip(pixels.chunks_mut(request.width as usize)) {
+            tracer.trace_row(y, cancelled, &mut buffers, row)?;
         }
         Ok(())
     })
@@ -364,71 +352,44 @@ pub fn evaluate_optical_image_threaded(
 ) -> Result<OpticalImage, OpticalImageError> {
     let threads = resolve_threads(Some(threads)).min(request.height.max(1) as usize);
     if threads == 1 {
-        return evaluate_optical_image(request, cancelled);
+        return image_on_this_thread(request, &cancelled);
     }
     evaluate_with(request, &cancelled, |tracer, pixels| {
-        trace_rows_parallel(tracer, request.height, threads, &cancelled, pixels)
+        trace_rows_parallel(tracer, threads, &cancelled, pixels)
     })
 }
 
-/// Traces rows `0..height` on `threads` scoped workers and appends them to `pixels` in row
-/// order. A worker claims the next unclaimed row until none is left or a worker has failed.
+/// Traces every row of `pixels` (`tracer.width` pixels each) on `threads` workers, the calling thread among them. A
+/// worker claims the next unclaimed row, a disjoint `chunks_mut` slice of the image's own
+/// preallocated pixels, until none is left or a worker has failed; no row is buffered or sorted.
+/// On `Err` (cancellation) the image is dropped by the caller, so no partial image escapes.
 fn trace_rows_parallel(
     tracer: &RowTracer<'_>,
-    height: u32,
     threads: usize,
     cancelled: &(impl Fn() -> bool + Sync),
-    pixels: &mut Vec<OpticalPixel>,
+    pixels: &mut [OpticalPixel],
 ) -> Result<(), OpticalImageError> {
-    type Rows = Vec<(u32, Vec<OpticalPixel>)>;
-    let next = AtomicU32::new(0);
+    let rows = Mutex::new((0_u32..).zip(pixels.chunks_mut(tracer.width as usize)));
     let failed = AtomicBool::new(false);
-    let (next, failed) = (&next, &failed);
-    let per_thread: Vec<Result<Rows, OpticalImageError>> = std::thread::scope(|scope| {
-        #[expect(
-            clippy::needless_collect,
-            reason = "every thread must be spawned before the first join, or they run one by one"
-        )]
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(move || {
-                    let mut rows = Rows::new();
-                    while !failed.load(Ordering::Relaxed) {
-                        let y = next.fetch_add(1, Ordering::Relaxed);
-                        if y >= height {
-                            break;
-                        }
-                        let mut row = Vec::with_capacity(tracer.width as usize);
-                        if let Err(error) = tracer.trace_row(y, cancelled, &mut row) {
-                            failed.store(true, Ordering::Relaxed);
-                            return Err(error);
-                        }
-                        rows.push((y, row));
-                    }
-                    Ok(rows)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
-    });
-    let mut rows = Rows::new();
-    for result in per_thread {
-        rows.extend(result?);
-    }
-    rows.sort_unstable_by_key(|&(y, _)| y);
-    for (_, row) in rows {
-        pixels.extend(row);
-    }
-    Ok(())
+    let (rows, failed) = (&rows, &failed);
+    share_out((0..threads).collect(), |_: usize| {
+        // One set of buffers per worker, made before it claims a row.
+        let mut buffers = SampleBuffers::new();
+        while !failed.load(Ordering::Relaxed) {
+            let claimed = rows.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some((y, row)) = claimed else {
+                break;
+            };
+            if let Err(error) = tracer.trace_row(y, cancelled, &mut buffers, row) {
+                failed.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+        Ok(())
+    })
+    .into_iter()
+    .collect()
 }
 
 #[cfg(test)]
-#[path = "image_tests.rs"]
 mod tests;

@@ -173,6 +173,27 @@ fn concave_tiers_stay_at_the_end_of_their_section_with_the_dependency_pass() {
     );
 }
 
+/// A tier a hair off 90 degrees is a girdle for the cutting order, as it is for the
+/// solver's block classification, the hinge and the girdle band: it is cut with the pavilion
+/// and is the sizing tier. A tier outside the shared tolerance stays a crown facet.
+#[test]
+fn a_tier_a_hair_off_ninety_degrees_is_cut_as_a_girdle() {
+    let tiers = vec![
+        pinned("P1", -40.0),
+        pinned("G1", 89.999_97),
+        pinned("C1", 30.0),
+        pinned("C2", 89.99),
+        pinned("T", 0.0),
+    ];
+    assert!(tiers[1].is_girdle());
+    assert!(!tiers[3].is_girdle());
+    let [pavilion, crown, table] = flat_cutting_sections(&tiers);
+    assert_eq!(pavilion, [0, 1]);
+    assert_eq!(crown, [2, 3]);
+    assert_eq!(table, [4]);
+    assert_eq!(design(tiers).sizing_tier(), Some(1));
+}
+
 #[test]
 fn the_order_is_the_same_every_time() {
     let tiers = vec![

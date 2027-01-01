@@ -3,28 +3,36 @@
 //!
 //! # Two algorithms
 //!
-//! Shift mode on a design with nothing pinned is angle arithmetic checked against the original
-//! meets, built right here on the page (`pleochroma_editor::retarget::retarget_view`), so
-//! dragging the crown slider is live. A design whose crown or pavilion facets are pinned by a
-//! scale reference cannot take an angle-only change without detaching meets, so Shift asks the
-//! solve Worker for the full check instead
-//! (`SolveRequest::Retarget` in Shift mode): the answer carries the angles AND the masts the
-//! check moved, and Apply commits both together with `retarget::apply_with_anchors`, which
-//! validates the exact state once more. A change the check refuses shows its verdict and
-//! offers nothing to apply.
+//! A check or search belongs to the inputs it was asked for (`inputs`): typing in the RI
+//! Override field drops the held proposal at once, and an answer or an Apply whose inputs
+//! no longer match is refused.
 //!
-//! Optimize mode searches the free tiers for the target material; that search runs in the
-//! solve Worker as `SolveRequest::Retarget`, with the same progress and cancel as the Optimize
-//! tab, and its rows come back as plain data that the page turns back into a
-//! `RetargetProposal`. A tier still pinned by a scale reference cannot be searched, so
-//! Optimize mode refuses up front and names the tiers.
+//! Shift mode builds the plan right here on the page (`build_shift_plan`, synchronous, no
+//! solve) and shows its rows at once. The solve Worker then runs the desktop's own check on
+//! the same plan (`SolveRequest::Retarget` in Shift mode), whatever is pinned: the answer
+//! replaces the rows with the checked angles and carries the masts the check moved, and Apply
+//! commits both together with `retarget::apply_with_anchors`, which validates the exact state
+//! once more. Apply stays disabled until the check answers; a change the check refuses shows
+//! its verdict and offers nothing to apply.
 //!
-//! # What differs from the desktop
+//! Optimize mode runs the desktop's search from the Shift result (pinned facets turn about
+//! their hinges) in the solve Worker as `SolveRequest::Retarget`, with the same progress and
+//! cancel as the Optimize tab. Its best option comes back as rows, masts and verdict, the
+//! same plain data as a checked Shift.
 //!
-//! There is no viewport ghost preview or visual before/after compare window; a cancelled
-//! Optimize-mode search keeps no partial result (see `editor::optimize`).
+//! # Compare and preview
+//!
+//! The dialog embeds the compare view (`crate::editor::compare`, `CompareModel.embedded-open`)
+//! on the held proposal: the live design before and the candidate Apply would commit after.
+//! Its Keep After runs this module's [`apply`] after the compare guard confirms the proposal
+//! is still the one compared. There is no viewport ghost preview; a cancelled Optimize-mode
+//! search keeps no partial result (see `editor::optimize`).
 
+mod compare;
+mod inputs;
 mod view;
+
+pub use compare::{RetargetGuard, RetargetSides, current_guard, request};
 
 use crate::{
     AppWindow, RetargetModel,
@@ -36,27 +44,30 @@ use crate::{
     editor::{edit::Dirty, inspector::finish, optimize},
     workers,
 };
-use pleochroma_cut_core::{Edit, MaterialSelection, ResolvedMaterial};
+use pleochroma::geometry::meet_solver::SolvedTier;
+use pleochroma_cut_core::MaterialSelection;
 use pleochroma_editor::{
+    baseline_view::Origin,
     material::design_material_options,
+    material_lookup::StoneMaterial,
     retarget::{
-        self, AnchorChange, CrownShift, RetargetMode, RetargetProposal,
+        self, AnchorChange, CrownShift, RetargetProposal,
         view::{
-            RetargetView, initial_target_index, resolve_target_selection,
-            resolved_material_from_selection, retarget_view, target_display_name,
-            target_material_selection,
+            RetargetView, TargetForm, initial_target, plan_view, resolve_target,
+            resolve_target_selection, target_display_name,
         },
     },
+    trials::TrialOrigin,
 };
 use pleochroma_web_core::{
     solve::{RetargetModeData, RetargetParams, SolveRequest, SolveResponse, design_to_toml},
     solve_error::SolveError,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 
 /// The proposal waiting for Apply, with the generation it was built against and the masts that
-/// go with its angles (empty for an angle-only proposal).
+/// go with its angles (empty when no mast moved).
 struct Held {
     proposal: RetargetProposal,
     anchors: Vec<AnchorChange>,
@@ -70,6 +81,8 @@ struct Runtime {
     held: Option<Held>,
     /// A search is running in the Worker.
     searching: bool,
+    /// What the held proposal or the running search was built from.
+    inputs: Option<inputs::Inputs>,
 }
 
 thread_local! {
@@ -82,6 +95,7 @@ fn next_epoch() -> u64 {
         let mut rt = rt.borrow_mut();
         rt.epoch += 1;
         rt.held = None;
+        rt.inputs = None;
         std::mem::take(&mut rt.searching)
     });
     if was_searching && let Ok(pool) = workers::pool() {
@@ -92,7 +106,7 @@ fn next_epoch() -> u64 {
 }
 
 /// The dialog was asked to open: seeds the target from the design's own material and
-/// builds the first (Shift) proposal.
+/// builds the first (Shift) plan and starts its check.
 fn open(ctx: &Ctx) {
     let Some(ui) = ctx.ui.upgrade() else {
         return;
@@ -105,29 +119,77 @@ fn open(ctx: &Ctx) {
     model.set_crown_follows_pavilion(true);
     model.set_is_busy(false);
     model.set_progress(-1.0);
-    {
+    let seed_error = {
         let app = ctx.state.borrow();
         let Some(design_state) = app.design.as_ref() else {
             return;
         };
         let material = &design_state.session.design.material;
         let options = design_material_options(&app.custom_materials);
-        model.set_target_material_index(initial_target_index(material, &options));
-        model.set_target_ri_override_text(
-            material
-                .refractive_index_override
-                .map_or_else(String::new, |v| format!("{v}"))
-                .into(),
-        );
+        let initial = initial_target(material, &options);
+        model.set_target_material_index(initial.combo_index);
+        model.set_target_ri_override_text(initial.ri_text.into());
         model.set_material_options(ModelRc::new(VecModel::from(
             options
                 .into_iter()
                 .map(SharedString::from)
                 .collect::<Vec<_>>(),
         )));
-    }
+        initial.error
+    };
     model.set_is_open(true);
+    if let Some(message) = seed_error {
+        view::push_target_error(&model, &message);
+        return;
+    }
     rebuild(ctx);
+}
+
+/// The dialog's displayed material list, exactly as the user sees it.
+fn shown_options(model: &RetargetModel<'_>) -> Vec<String> {
+    model
+        .get_material_options()
+        .iter()
+        .map(Into::into)
+        .collect()
+}
+
+/// Whether the dialog and the design still say what the held or running proposal was built
+/// from.
+fn stands(ctx: &Ctx) -> bool {
+    let now = inputs::current(ctx);
+    RUNTIME.with(|rt| {
+        let rt = rt.borrow();
+        now.is_some() && rt.inputs == now
+    })
+}
+
+/// A key was typed in the RI Override field: what is held or being computed belongs to the
+/// old index, so it goes at once. The new value is checked when the field is accepted or
+/// left.
+fn target_edited(ctx: &Ctx) {
+    let Some(ui) = ctx.ui.upgrade() else {
+        return;
+    };
+    let model = ui.global::<RetargetModel>();
+    let was_searching = RUNTIME.with(|rt| rt.borrow().searching);
+    next_epoch();
+    crate::editor::compare::close_embedded(ctx);
+    model.set_is_busy(false);
+    model.set_progress(-1.0);
+    model.set_can_apply(false);
+    model.set_target_readout(SharedString::new());
+    view::push_view(
+        &model,
+        &RetargetView {
+            notes: vec!["Press Enter or leave the field to check the new index.".to_string()],
+            ..RetargetView::default()
+        },
+    );
+    if was_searching {
+        // A solve that was queued behind the search has to run again.
+        crate::app::solve::auto_solve(ctx);
+    }
 }
 
 /// The target, mode or crown controls changed: rebuilds the proposal.
@@ -136,7 +198,20 @@ fn rebuild(ctx: &Ctx) {
         return;
     };
     let model = ui.global::<RetargetModel>();
+    // Leaving the RI field reports a change too: an unchanged input keeps its checked result.
+    let kept = RUNTIME.with(|rt| {
+        let rt = rt.borrow();
+        rt.searching || rt.held.is_some()
+    });
+    if kept && stands(ctx) {
+        return;
+    }
     let epoch = next_epoch();
+    let asked = inputs::current(ctx);
+    RUNTIME.with(|rt| rt.borrow_mut().inputs = asked);
+    // A rebuild drops the held proposal: the embedded comparison closes until the new
+    // proposal is ready.
+    crate::editor::compare::close_embedded(ctx);
     model.set_is_busy(false);
     model.set_progress(-1.0);
     let crown = CrownShift {
@@ -146,6 +221,7 @@ fn rebuild(ctx: &Ctx) {
     };
     let combo_index = model.get_target_material_index();
     let ri_text = model.get_target_ri_override_text();
+    let options = shown_options(&model);
     let mode_optimize = model.get_mode_index() == 1;
 
     let prepared = {
@@ -154,23 +230,18 @@ fn rebuild(ctx: &Ctx) {
             return;
         };
         let design = &design_state.session.design;
-        // An unparseable override is reported, not silently resolved against the
-        // design's own material.
-        resolve_target_selection(design, &app.custom_materials, combo_index, &ri_text).map(
-            |selection| {
-                let target = resolved_material_from_selection(&selection, &app.custom_materials);
-                let (scope, _blocks) = retarget::retarget_scope(design);
-                let anchored = retarget::anchored_tiers_in(design, &scope);
-                (
-                    selection,
-                    target,
-                    design_state.session.current_generation(),
-                    anchored,
-                )
-            },
-        )
+        let form = TargetForm {
+            options: &options,
+            combo_index,
+            ri_override_text: ri_text.as_str(),
+        };
+        // An unparseable override, a stale list or a material the catalog cannot resolve is
+        // reported, not silently resolved against the design's own material.
+        resolve_target(design, &app.custom_materials, form).map(|(selection, target)| {
+            (selection, target, design_state.session.current_generation())
+        })
     };
-    let (selection, target, generation, anchored) = match prepared {
+    let (selection, target, generation) = match prepared {
         Ok(prepared) => prepared,
         Err(message) => {
             view::push_target_error(&model, &message);
@@ -179,32 +250,6 @@ fn rebuild(ctx: &Ctx) {
     };
     view::push_target_readout(&model, &selection, &target);
     if mode_optimize {
-        if anchored.is_empty() {
-            start_search(
-                ctx,
-                epoch,
-                generation,
-                &selection,
-                target,
-                crown,
-                RetargetModeData::Optimize,
-            );
-        } else {
-            let refusal = RetargetView {
-                anchored_errors: anchored
-                    .iter()
-                    .map(|(index, name)| format!("#{index} \"{name}\""))
-                    .collect(),
-                ..RetargetView::default()
-            };
-            view::push_view(&model, &refusal);
-            model.set_can_apply(false);
-        }
-        return;
-    }
-    if !anchored.is_empty() {
-        // Pinned facets: an angle-only change would detach their meets and the page has no
-        // way to carry the masts that keep them, so the Worker runs the full check.
         start_search(
             ctx,
             epoch,
@@ -212,29 +257,66 @@ fn rebuild(ctx: &Ctx) {
             &selection,
             target,
             crown,
-            RetargetModeData::Shift,
+            RetargetModeData::Optimize,
         );
         return;
     }
-    let (built, proposal) = {
+    start_shift(ctx, &model, epoch, generation, &selection, target, crown);
+}
+
+/// Shift mode: builds the plan on the page, shows its rows at once and asks the Worker to
+/// check it ([`start_search`]); Apply stays disabled until the answer arrives.
+fn start_shift(
+    ctx: &Ctx,
+    model: &RetargetModel<'_>,
+    epoch: u64,
+    generation: u64,
+    selection: &MaterialSelection,
+    target: StoneMaterial,
+    crown: CrownShift,
+) {
+    let planned = {
         let app = ctx.state.borrow();
         let Some(design_state) = app.design.as_ref() else {
             return;
         };
-        retarget_view(
-            &design_state.session.design,
-            &target,
-            crown,
-            RetargetMode::Shift,
-            &app.custom_materials,
-        )
+        let design = &design_state.session.design;
+        retarget::build_shift_plan(design, &target, crown, &app.custom_materials)
+            .map(|plan| plan_view(&plan).with_tier_names(design))
     };
-    view::push_view(&model, &built);
-    hold(&model, epoch, proposal, Vec::new(), generation);
+    match planned {
+        Ok(shown) => {
+            view::push_view(model, &shown);
+            model.set_can_apply(false);
+            start_search(
+                ctx,
+                epoch,
+                generation,
+                selection,
+                target,
+                crown,
+                RetargetModeData::Shift,
+            );
+        }
+        Err(problem) => {
+            // The sentence the Worker's Shift answer carries for an unusable source index.
+            view::push_view(
+                model,
+                &RetargetView {
+                    solve_error: problem.to_string(),
+                    ..RetargetView::default()
+                },
+            );
+            model.set_can_apply(false);
+        }
+    }
 }
 
-/// Keeps `proposal` and the masts that go with it for Apply (when it is still this epoch's).
+/// Keeps `proposal` and the masts that go with it for Apply (when it is still this epoch's),
+/// and points the dialog's embedded comparison at it: a held proposal opens the compare
+/// view, none drops it. `ctx` must not hold a borrow of the state.
 fn hold(
+    ctx: &Ctx,
     model: &RetargetModel<'_>,
     epoch: u64,
     proposal: Option<RetargetProposal>,
@@ -242,7 +324,7 @@ fn hold(
     generation: u64,
 ) {
     let has = proposal.is_some();
-    RUNTIME.with(|rt| {
+    let updated = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         if rt.epoch == epoch {
             rt.held = proposal.map(|proposal| Held {
@@ -250,19 +332,29 @@ fn hold(
                 anchors,
                 generation,
             });
+            true
+        } else {
+            false
         }
     });
     model.set_can_apply(has);
+    if updated {
+        if has {
+            crate::editor::compare::open_retarget_embedded(ctx);
+        } else {
+            crate::editor::compare::close_embedded(ctx);
+        }
+    }
 }
 
-/// Sends the Retarget request to the Worker: the Optimize-mode search, or (for a design with
-/// pinned facets) the Shift-mode check.
+/// Sends the Retarget request to the Worker: the Optimize-mode search, or the Shift-mode check
+/// of the plan the page built and already shows.
 fn start_search(
     ctx: &Ctx,
     epoch: u64,
     generation: u64,
     selection: &MaterialSelection,
-    target: ResolvedMaterial,
+    target: StoneMaterial,
     crown: CrownShift,
     mode: RetargetModeData,
 ) {
@@ -329,11 +421,15 @@ fn start_search(
         if checking {
             "Checking the change against the original meets..."
         } else {
-            "Searching from the design as it is..."
+            "Searching from the Shift result..."
         }
         .into(),
     );
-    view::push_view(&model, &RetargetView::default());
+    if !checking {
+        // A new search replaces whatever rows an earlier plan or search left; the Shift plan
+        // was just pushed and stays visible while the check runs.
+        view::push_view(&model, &RetargetView::default());
+    }
     let weak = ctx.ui.clone();
     let future = pool
         .solve()
@@ -348,9 +444,9 @@ fn start_search(
             }
         });
     let ctx = ctx.clone();
-    wasm_bindgen_futures::spawn_local(async move {
+    crate::platform::spawn_local(async move {
         let result = future.await;
-        finish_search(&ctx, epoch, generation, &target, result);
+        finish_search(&ctx, epoch, generation, &target, crown, mode, result);
     });
 }
 
@@ -359,7 +455,9 @@ fn finish_search(
     ctx: &Ctx,
     epoch: u64,
     generation: u64,
-    target: &ResolvedMaterial,
+    target: &StoneMaterial,
+    crown: CrownShift,
+    mode: RetargetModeData,
     result: Result<SolveResponse, SolveError>,
 ) {
     if RUNTIME.with(|rt| rt.borrow().epoch) != epoch {
@@ -372,26 +470,45 @@ fn finish_search(
     let model = ui.global::<RetargetModel>();
     model.set_is_busy(false);
     model.set_progress(-1.0);
+    // An answer for other inputs than the dialog now shows is not offered.
+    if !stands(ctx) {
+        view::push_view(
+            &model,
+            &RetargetView {
+                notes: vec![
+                    "The target or the design changed while it was being checked -- change any control to check again."
+                        .to_string(),
+                ],
+                ..RetargetView::default()
+            },
+        );
+        model.set_can_apply(false);
+        return;
+    }
     match result {
         Ok(SolveResponse::Retargeted(data)) => {
-            let proposal = data.to_proposal(target.clone());
             let anchors = data.to_anchors();
+            let (rows, proposal, solve_error) = match data.to_proposal(target.clone()) {
+                None => (Vec::new(), None, data.solve_error),
+                Some(proposal) => match checked_rows(ctx, target, crown, mode, &proposal) {
+                    Ok(rows) => (rows, Some(proposal), data.solve_error),
+                    Err(problem) => (Vec::new(), None, problem),
+                },
+            };
             // The check's verdict heads the notes of a change it accepted.
             let mut notes = data.notes;
             if proposal.is_some() && !data.validity_headline.is_empty() {
                 notes.insert(0, data.validity_headline);
             }
-            let shown = RetargetView {
-                rows: proposal
-                    .iter()
-                    .flat_map(|p| p.rows.iter().map(retarget::view::row_view))
-                    .collect(),
-                notes,
-                anchored_errors: data.anchored_errors,
-                solve_error: data.solve_error,
-            };
-            view::push_view(&model, &shown);
-            hold(&model, epoch, proposal, anchors, generation);
+            view::push_view(
+                &model,
+                &RetargetView {
+                    rows,
+                    notes,
+                    solve_error,
+                },
+            );
+            hold(ctx, &model, epoch, proposal, anchors, generation);
         }
         Ok(SolveResponse::InvalidDesign { message }) => {
             show_message(
@@ -421,6 +538,35 @@ fn finish_search(
     }
 }
 
+/// The table of a checked answer: every tier the Shift plan lists, at the angles `proposal`
+/// commits, so each tier a note names has a row, as in the desktop's dialog.
+fn checked_rows(
+    ctx: &Ctx,
+    target: &StoneMaterial,
+    crown: CrownShift,
+    mode: RetargetModeData,
+    proposal: &RetargetProposal,
+) -> Result<Vec<retarget::view::RetargetRowView>, String> {
+    let app = ctx.state.borrow();
+    let Some(design_state) = app.design.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let design = &design_state.session.design;
+    let angles: Vec<(usize, f64)> = proposal
+        .rows
+        .iter()
+        .map(|row| (row.tier_index, row.new_angle))
+        .collect();
+    let plan = retarget::build_shift_plan(design, target, crown, &app.custom_materials)
+        .map_err(|problem| problem.to_string())?;
+    let shown = if mode == RetargetModeData::Shift {
+        plan.with_delivered_angles(design, &angles)
+    } else {
+        plan.with_angles(design, &angles)
+    };
+    Ok(plan_view(&shown).with_tier_names(design).rows)
+}
+
 /// Cancel search.
 fn cancel_search(ctx: &Ctx) {
     let Some(ui) = ctx.ui.upgrade() else {
@@ -428,6 +574,7 @@ fn cancel_search(ctx: &Ctx) {
     };
     let model = ui.global::<RetargetModel>();
     next_epoch();
+    crate::editor::compare::close_embedded(ctx);
     model.set_is_busy(false);
     model.set_progress(-1.0);
     model.set_can_apply(false);
@@ -442,9 +589,10 @@ fn cancel_search(ctx: &Ctx) {
     crate::app::solve::auto_solve(ctx);
 }
 
-/// Close: drops the proposal and any running search.
+/// Close: drops the proposal, the embedded comparison and any running search.
 fn close(ctx: &Ctx) {
     next_epoch();
+    crate::editor::compare::close_embedded(ctx);
     if let Some(ui) = ctx.ui.upgrade() {
         let model = ui.global::<RetargetModel>();
         model.set_is_open(false);
@@ -453,8 +601,9 @@ fn close(ctx: &Ctx) {
 }
 
 /// Apply: the angle retarget and the target material as one undo step, so no tier is left
-/// reading against the old material.
-fn apply(ctx: &Ctx) {
+/// reading against the old material. Records the design before the apply as a trial. Also
+/// runs the embedded comparison's Keep After (after its stale guard).
+pub fn apply(ctx: &Ctx) {
     let Some(ui) = ctx.ui.upgrade() else {
         return;
     };
@@ -462,17 +611,38 @@ fn apply(ctx: &Ctx) {
     let Some(held) = RUNTIME.with(|rt| rt.borrow_mut().held.take()) else {
         return;
     };
+    // The dialog's embedded comparison ends with the apply, whether it commits or refuses.
+    crate::editor::compare::close_embedded(ctx);
     let combo_index = model.get_target_material_index();
     let ri_text = model.get_target_ri_override_text();
+    let options = shown_options(&model);
+    if refuses_changed_target(ctx, held.generation) {
+        return;
+    }
     let outcome = {
         let mut app = ctx.state.borrow_mut();
         let custom = app.custom_materials.clone();
+        let before_masts = app.current_solved().map(<[SolvedTier]>::to_vec);
         let Some(design_state) = app.design.as_mut() else {
             return;
         };
         if design_state.session.current_generation() == held.generation {
+            let before = design_state.session.design.clone();
             let design = &design_state.session.design;
-            let selection = target_material_selection(design, &custom, combo_index, &ri_text);
+            let form = TargetForm {
+                options: &options,
+                combo_index,
+                ri_override_text: ri_text.as_str(),
+            };
+            // The stored selection comes from the list the user saw; a list that changed
+            // since refuses Apply instead of storing another material.
+            let selection = match resolve_target_selection(design, &custom, form) {
+                Ok(selection) => selection,
+                Err(message) => {
+                    show_message(ctx, MessageKind::Error, &message);
+                    return;
+                }
+            };
             let name = target_display_name(&selection);
             let material_change = (selection != design.material).then_some(selection);
             // Angles and masts together, validated once more against the design as it is now.
@@ -484,18 +654,10 @@ fn apply(ctx: &Ctx) {
                         return;
                     }
                 };
-            let edit = match material_change {
-                Some(material) => Edit::Batch(vec![
-                    angle_edit,
-                    Edit::SetMaterial {
-                        material: Box::new(material),
-                    },
-                ]),
-                None => angle_edit,
-            };
-            let edit = pleochroma_editor::optimize_view::edits_for_relation_session(
+            let edit = retarget::retarget_edit(
                 &design_state.session.design,
-                edit,
+                angle_edit,
+                material_change.as_ref(),
             );
             // The tiers whose angle changes: none when the Shift has nothing to move (a
             // material with a smaller critical angle), and Apply then changes the material only.
@@ -508,16 +670,19 @@ fn apply(ctx: &Ctx) {
             design_state
                 .session
                 .apply(edit)
-                .map(|_| (moved, name))
+                .map(|_| (moved, name, before, before_masts))
                 .map_err(Some)
         } else {
             Err(None)
         }
     };
     match outcome {
-        Ok((applied, name)) => {
+        Ok((applied, name, before, before_masts)) => {
+            record_before_retarget(ctx, before, before_masts);
             next_epoch();
             model.set_is_open(false);
+            // The applied design is the new Baseline, so hand-tuning starts from the result.
+            crate::editor::baseline::install(ctx, Origin::Retarget);
             finish(ctx, Dirty::All);
             let text = if applied == 0 {
                 format!("Changed the material to {name}. No angle had to move.")
@@ -535,17 +700,60 @@ fn apply(ctx: &Ctx) {
     }
 }
 
+/// Refuses, with its message, an Apply whose dialog no longer names what the proposal of
+/// this design was checked for. A design that moved on since `generation` is Apply's own
+/// refusal.
+fn refuses_changed_target(ctx: &Ctx, generation: u64) -> bool {
+    let same_design = ctx.state.borrow().generation() == Some(generation);
+    let refused = same_design && !stands(ctx);
+    if refused {
+        show_message(
+            ctx,
+            MessageKind::Error,
+            "The target changed since this retarget proposal was checked -- press Enter in the RI field or pick the material again.",
+        );
+    }
+    refused
+}
+
+/// Records `design`, the design before a Retarget apply, with its masts as a trial; its
+/// figures are not known, so "Re-score Trials" scores them.
+fn record_before_retarget(
+    ctx: &Ctx,
+    design: pleochroma_cut_core::Design,
+    solved: Option<Vec<SolvedTier>>,
+) {
+    let _ = crate::editor::trials::record_design(
+        ctx,
+        design,
+        solved,
+        TrialOrigin::BeforeRetarget,
+        None,
+    );
+    crate::editor::trials::own_edit_recorded(ctx);
+}
+
 /// Registers the dialog's callbacks.
 pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<RetargetModel>();
     let c = ctx.clone();
-    model.on_open(move || open(&c));
+    model.on_open(move || {
+        if crate::editor::settle_typed(&c) {
+            open(&c);
+        }
+    });
     let c = ctx.clone();
     model.on_close(move || close(&c));
     let c = ctx.clone();
     model.on_proposal_changed(move || rebuild(&c));
     let c = ctx.clone();
+    model.on_target_edited(move || target_edited(&c));
+    let c = ctx.clone();
     model.on_cancel_optimize(move || cancel_search(&c));
     let c = ctx.clone();
-    model.on_apply(move || apply(&c));
+    model.on_apply(move || {
+        if crate::editor::settle_typed(&c) {
+            apply(&c);
+        }
+    });
 }

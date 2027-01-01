@@ -1,0 +1,335 @@
+// The Angle Sweep dialog's chart: a line per figure over the swept angles. Each line is
+// scaled to its own lowest and highest value (so figures of different size can sit on one
+// chart); the legend under the chart says what each line's top and bottom mean.
+//
+// Moving the pointer over the plot reads off the nearest angle; a click selects it (the
+// table follows). With the keyboard, Tab reaches the plot and Left and Right choose the previous
+// or next angle. Rust draws everything from `SweepModel`: it owns the path data, the guide
+// positions and the readout sentence. The desktop's `sweep_dialog/sweep_chart.slint`.
+import { Theme } from "../../components/theme.slint";
+import { GuideModel } from "../../models/guide_model.slint";
+import { SweepModel } from "../sweep_model.slint";
+import { SweepStyle } from "sweep_style.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// One figure's toggle above the chart: a colored dot and the figure's name.
+component SeriesPill inherits Rectangle {
+    in property <string> text;
+    in property <color> tone;
+    in property <bool> shown;
+    // A dashed line gets a short dash sample in place of the dot.
+    in property <bool> dashed;
+    callback toggled();
+
+    height: 22px;
+    width: pill_label.preferred-width + 32px;
+    border-radius: 11px;
+    background: root.shown ? Theme.tint-neutral : Theme.surface-chip;
+    border-width: pill_focus.has-focus ? 2px : 1px;
+    border-color: pill_focus.has-focus ? Theme.accent-cyan-hover : (root.shown ? root.tone : Theme.border-dialog);
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-description: "Show or hide this figure's line on the chart.";
+    accessible-checkable: true;
+    accessible-checked: root.shown;
+    accessible-action-default => {
+        if GuideModel.allows-advanced() {
+            root.toggled();
+        }
+    };
+
+    pill_focus := FocusScope {
+        enabled: GuideModel.allows-advanced();
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    pill_touch := TouchArea {
+        enabled: GuideModel.allows-advanced();
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+    Tooltip { TooltipText { text: @markdown("Show or hide the line for this figure on the chart. The table keeps its column either way."); } }
+
+    if !root.dashed: Rectangle {
+        x: 9px;
+        y: (parent.height - self.height) / 2;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.shown ? root.tone : Theme.text-disabled;
+    }
+    // Two dashes, the pattern of the line itself.
+    if root.dashed: Rectangle {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: 4px;
+        height: 2px;
+        background: root.shown ? root.tone : Theme.text-disabled;
+    }
+    if root.dashed: Rectangle {
+        x: 14px;
+        y: (parent.height - self.height) / 2;
+        width: 4px;
+        height: 2px;
+        background: root.shown ? root.tone : Theme.text-disabled;
+    }
+    pill_label := Text {
+        x: 23px;
+        y: (parent.height - self.height) / 2;
+        text: root.text;
+        font-size: 10px;
+        font-weight: 600;
+        color: root.shown ? Theme.text-primary : Theme.text-muted;
+    }
+}
+
+export component SweepChart inherits VerticalLayout {
+    // A narrow card: the line switches stand two to a row.
+    in property <bool> narrow;
+    // The card has room for the seven figure pills in one row (about 700 px).
+    in property <bool> wide: true;
+    // The width the chart has, from the card: its own width would be a binding loop.
+    in property <length> room;
+    // The tilt averages make it ten pills, too many for one row of any card. A row wider than the
+    // card would stretch the chart past its edge, where it cannot be tapped.
+    property <int> pills-per-row: root.narrow ? 2 : (root.wide && SweepModel.columns.length <= 7 ? 7 : 5);
+    spacing: 6px;
+
+    // Tells Rust the plot's pixel size (for the dash length) and to redraw the lines.
+    function report_size() {
+        if SweepModel.plot-width != plot.width || SweepModel.plot-height != plot.height {
+            SweepModel.plot-width = plot.width;
+            SweepModel.plot-height = plot.height;
+            SweepModel.plot-resized();
+        }
+    }
+
+    // Which lines the chart draws.
+    GridLayout {
+        vertical-stretch: 0;
+        spacing: 6px;
+        Text {
+            row: 0;
+            col: 0;
+            text: "Lines:";
+            font-size: 10px;
+            font-weight: 700;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
+        for column[i] in SweepModel.columns: series-pill-title := SeriesPill {
+            row: Math.floor(i / root.pills-per-row);
+            col: Math.mod(i, root.pills-per-row) + 1;
+            text: column.title;
+            tone: SweepStyle.series_color(column.series);
+            shown: column.shown;
+            dashed: SweepStyle.series_dashed(column.series);
+            toggled => { SweepModel.toggle-series(column.series); }
+        }
+        Rectangle {
+            row: 0;
+            col: root.pills-per-row + 1;
+            horizontal-stretch: 1;
+        }
+    }
+
+    // The plot takes the spare height of the dialog; the rows around it keep their own height.
+    plot := Rectangle {
+        min-height: 120px;
+        preferred-height: 150px;
+        max-height: 420px;
+        vertical-stretch: 1;
+        background: Theme.chart-bg;
+        border-width: 1px;
+        border-color: Theme.chart-border;
+        border-radius: Theme.radius-sm;
+        clip: true;
+
+        // Rust cuts the dashed line into dashes of a fixed pixel length, so it needs the size.
+        init => { root.report_size(); }
+        changed width => { root.report_size(); }
+        changed height => { root.report_size(); }
+
+        // Reference lines at 25, 50 and 75 percent of the height.
+        Rectangle { y: plot.height * 0.25; width: 100%; height: 1px; background: Theme.chart-grid; }
+        Rectangle { y: plot.height * 0.5; width: 100%; height: 1px; background: Theme.chart-grid-mid; }
+        Rectangle { y: plot.height * 0.75; width: 100%; height: 1px; background: Theme.chart-grid; }
+
+        // The design's own angle.
+        if SweepModel.current-x >= 0: Rectangle {
+            x: plot.width * SweepModel.current-x / 100 - 0.5px;
+            y: 0px;
+            width: 1px;
+            height: plot.height;
+            background: Theme.text-muted;
+        }
+        if SweepModel.current-x >= 0: Text {
+            // Right of the marker line; left of it when there is no room, so the line never
+            // strikes through the word.
+            x: plot.width * SweepModel.current-x / 100 + 4px + self.width + 2px <= plot.width
+                ? plot.width * SweepModel.current-x / 100 + 4px
+                : plot.width * SweepModel.current-x / 100 - 4px - self.width;
+            y: 2px;
+            text: "Current";
+            font-size: 9px;
+            color: Theme.text-muted;
+        }
+
+        // The selected row: a band and a line.
+        if SweepModel.selected-x >= 0: Rectangle {
+            x: plot.width * SweepModel.selected-x / 100 - 3px;
+            y: 0px;
+            width: 6px;
+            height: plot.height;
+            background: Theme.tint-neutral;
+        }
+        if SweepModel.selected-x >= 0: Rectangle {
+            x: plot.width * SweepModel.selected-x / 100 - 0.5px;
+            y: 0px;
+            width: 1px;
+            height: plot.height;
+            background: Theme.text-primary;
+        }
+
+        for line in SweepModel.paths: Path {
+            x: 0px;
+            y: 0px;
+            width: plot.width;
+            height: plot.height;
+            fit: fill;
+            commands: line.commands;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            stroke: SweepStyle.series_color(line.series);
+            stroke-width: 1.5px;
+            fill: transparent;
+        }
+
+        // The pointer.
+        if SweepModel.hover-x >= 0: Rectangle {
+            x: plot.width * SweepModel.hover-x / 100 - 0.5px;
+            y: 0px;
+            width: 1px;
+            height: plot.height;
+            background: Theme.chart-crosshair;
+        }
+
+        // Left and Right choose the previous or next angle, Home and End the first or last; the
+        // table and the readout follow, exactly as for a click.
+        plot_focus := FocusScope {
+            enabled: GuideModel.allows-advanced();
+            accessible-role: AccessibleRole.slider;
+            accessible-label: "Angle on the Chart";
+            accessible-description: "Left and Right choose the previous or next angle. The table and the readout below follow.";
+            accessible-value: SweepModel.selected-row < 0 ? "none chosen" : "" + (SweepModel.selected-row + 1) + " of " + SweepModel.rows.length;
+            accessible-value-minimum: 0;
+            accessible-value-maximum: max(SweepModel.rows.length - 1, 0);
+            accessible-value-step: 1;
+            accessible-action-increment => { SweepModel.step-row(1); }
+            accessible-action-decrement => { SweepModel.step-row(0); }
+            key-pressed(event) => {
+                if !self.enabled { return reject; }
+                if event.text == Key.RightArrow {
+                    SweepModel.step-row(1);
+                    return accept;
+                } else if event.text == Key.LeftArrow {
+                    SweepModel.step-row(0);
+                    return accept;
+                } else if event.text == Key.Home {
+                    SweepModel.step-row(2);
+                    return accept;
+                } else if event.text == Key.End {
+                    SweepModel.step-row(3);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        plot_touch := TouchArea {
+            enabled: GuideModel.allows-advanced();
+            mouse-cursor: pointer;
+            pointer-event(event) => {
+                // A touch has no hover: the press itself reads off the angle under the finger.
+                if event.kind == PointerEventKind.move || event.kind == PointerEventKind.down {
+                    SweepModel.chart-hover(self.mouse-x / self.width);
+                }
+            }
+            changed has-hover => {
+                if !self.has-hover {
+                    SweepModel.chart-hover(-1.0);
+                }
+            }
+            clicked => {
+                plot_focus.focus();
+                // Select from the position of this click, not from the last hover: a tap without
+                // any movement has no cached hover (or a stale one from another place).
+                SweepModel.chart-hover(self.mouse-x / self.width);
+                if SweepModel.hover-row >= 0 {
+                    SweepModel.select-row(SweepModel.hover-row);
+                }
+            }
+        }
+
+        // The keyboard focus ring, drawn over the plot.
+        if plot_focus.has-focus: Rectangle {
+            border-width: 2px;
+            border-color: Theme.accent-cyan-hover;
+            border-radius: Theme.radius-sm;
+        }
+
+        Tooltip { TooltipText { text: @markdown("Move the pointer over the chart to read off an angle, and click to select it. With the keyboard, Tab to the chart, then Left and Right choose an angle."); } }
+    }
+
+    // The ends of the angle axis.
+    HorizontalLayout {
+        vertical-stretch: 0;
+        Text { text: SweepModel.axis-low; font-size: 9px; color: Theme.text-muted; }
+        Text {
+            horizontal-stretch: 1;
+            text: "Angle (Degrees)";
+            font-size: 9px;
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+        }
+        Text { text: SweepModel.axis-high; font-size: 9px; color: Theme.text-muted; horizontal-alignment: right; }
+    }
+
+    // What the top and bottom of each line mean.
+    Rectangle {
+        vertical-stretch: 0;
+        height: SweepStyle.legend_height(root.room, SweepModel.legend.length);
+        for item[i] in SweepModel.legend: legend_entry := Text {
+            x: Math.mod(i, SweepStyle.legend_columns(root.room)) * SweepStyle.legend_column;
+            y: Math.floor(i / SweepStyle.legend_columns(root.room)) * SweepStyle.legend_line;
+            text: item.text;
+            font-size: 9px;
+            font-weight: 600;
+            color: SweepStyle.series_color(item.series);
+            accessible-role: AccessibleRole.text;
+        }
+    }
+
+    // The angle under the pointer, else the selected angle.
+    Rectangle {
+        height: root.narrow ? 48px : 32px;
+        vertical-stretch: 0;
+        Text {
+            width: 100%;
+            height: 100%;
+            text: SweepModel.readout-text;
+            font-size: 11px;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+    }
+}

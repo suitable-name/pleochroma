@@ -213,12 +213,14 @@ impl Linear {
 /// exact (erf) GELU would make the two forward passes disagree.
 #[inline]
 #[must_use]
-#[allow(
-    clippy::suboptimal_flops,
-    reason = "operation order mirrors the Burn model; the equivalence test depends on it"
-)]
 pub fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + (x * 0.797_884_6 * (1.0 + 0.044_715 * x * x)).tanh())
+    // Each product rounds before the following operation, matching the Burn twin.
+    let scaled_input = x * 0.797_884_6;
+    let quadratic = (0.044_715 * x) * x;
+    let curvature = 1.0 + quadratic;
+    let activation = (scaled_input * curvature).tanh();
+    let half_input = 0.5 * x;
+    half_input * (1.0 + activation)
 }
 
 /// Two-layer feed-forward block: `fc2(gelu(fc1(x)))`.
@@ -325,10 +327,6 @@ impl LayerNorm {
     ///
     /// # Errors
     /// [`ModelError::Dimension`] when `x` does not match the width of `gamma`/`beta`.
-    #[allow(
-        clippy::suboptimal_flops,
-        reason = "operation order mirrors the Burn model; the equivalence test depends on it"
-    )]
     pub fn forward(&self, x: &[f32]) -> Result<Vec<f32>, ModelError> {
         if self.gamma.len() != x.len() || self.beta.len() != x.len() {
             return Err(ModelError::Dimension {
@@ -347,15 +345,21 @@ impl LayerNorm {
 
         Ok(x.iter()
             .zip(self.gamma.iter().zip(&self.beta))
-            .map(|(&v, (&g, &b))| ((v - mean) / std) * g + b)
+            .map(|(&v, (&g, &b))| {
+                let normalized = (v - mean) / std;
+                // Burn rounds the affine product before the bias addition.
+                let scaled = normalized * g;
+                scaled + b
+            })
             .collect())
     }
 }
 
-/// Reusable softmax buffers for [`MultiHeadAttention::forward_with_scratch`]; they grow to the
-/// token count on first use and are cleared, not freed, between calls.
+/// Reusable packed observation and softmax buffers. Each grows on demand and keeps its
+/// capacity between policy calls.
 #[derive(Debug, Default, Clone)]
 pub struct InferenceScratch {
+    pub(super) observation: Vec<f32>,
     scores: Vec<f32>,
     exps: Vec<f32>,
 }
@@ -455,10 +459,6 @@ impl MultiHeadAttention {
     ///
     /// # Errors
     /// [`ModelError`] when the head configuration is inconsistent or a token has the wrong width.
-    #[allow(
-        clippy::suboptimal_flops,
-        reason = "operation order mirrors the Burn model; the equivalence test depends on it"
-    )]
     pub fn forward(&self, tokens: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ModelError> {
         self.forward_with_scratch(tokens, &mut InferenceScratch::default())
     }
@@ -468,10 +468,6 @@ impl MultiHeadAttention {
     ///
     /// # Errors
     /// [`ModelError`] when the head configuration is inconsistent or a token has the wrong width.
-    #[allow(
-        clippy::suboptimal_flops,
-        reason = "operation order mirrors the Burn model; the equivalence test depends on it"
-    )]
     pub fn forward_with_scratch(
         &self,
         tokens: &[Vec<f32>],
@@ -541,7 +537,9 @@ impl MultiHeadAttention {
                     let weight = e / exp_sum;
                     let v_h = &values[j][offset..offset + head_dim];
                     for (d, &val) in v_h.iter().enumerate() {
-                        out[i][offset + d] += weight * val;
+                        // Each product rounds before the row sum, as in the Burn twin.
+                        let weighted_value = weight * val;
+                        out[i][offset + d] += weighted_value;
                     }
                 }
             }
@@ -612,6 +610,21 @@ mod tests {
         assert!(MultiHeadAttention::new(10, 3, 0).is_err());
         assert!(MultiHeadAttention::new(10, 0, 0).is_err());
         assert!(MultiHeadAttention::new(12, 3, 0).is_ok());
+    }
+
+    #[test]
+    fn layer_norm_rounds_the_affine_product_before_cancellation() {
+        let gamma = 1.25_f32;
+        let normalized = 1.0_f32 / 2.0_f32.sqrt();
+        let rounded = (f64::from(normalized) * f64::from(gamma)) as f32;
+        let norm = LayerNorm {
+            gamma: vec![gamma, gamma],
+            beta: vec![0.0, -rounded],
+            eps: 1.0,
+        };
+
+        assert_ne!(normalized.mul_add(gamma, -rounded), 0.0);
+        assert_eq!(norm.forward(&[-1.0, 1.0]).unwrap(), vec![-rounded, 0.0]);
     }
 
     #[test]

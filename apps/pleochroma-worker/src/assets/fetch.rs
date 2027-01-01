@@ -12,34 +12,50 @@
 //!
 //! While waiting, a `PING` is answered, a `CANCEL` of this request or a pipelined
 //! `RenderRequest` ends the wait with `DONE { cancelled: true }` (exactly like a
-//! streaming request), and anything else is ignored as it would be mid-stream.
+//! streaming request), and anything else is answered as it would be mid-stream (a request is
+//! refused with `REQUEST_IN_FLIGHT`). A client that keeps sending messages does not extend the
+//! wait or silence the heartbeat. Pinned by `tests::a_message_during_the_wait_for_a_map_is_answered_not_ignored`,
+//! `tests::a_client_that_keeps_sending_messages_cannot_extend_the_wait_for_a_map` and
+//! `tests::the_heartbeat_is_written_while_the_client_keeps_sending_messages`.
 
 use super::{AssetCache, HeldAsset, decoded};
-use crate::stream_emit::{self, RawPoll, TimeoutRead, TimeoutWrite};
+use crate::{
+    blocks::{
+        clock::{Clock, SystemClock},
+        deadline_stream::{read_payload_within, write_within},
+        thread_start::{SystemThreads, ThreadStarter},
+    },
+    serve::ConnectionTimeouts,
+    stream_emit::{self, RawPoll, TimeoutRead, TimeoutWrite},
+};
 use pleochroma::renderer::env_map::EnvironmentMap;
 use pleochroma_net::{
     framing::FramingError,
     messages::{
-        AssetError, ClientMessage, Done, ErrorMsg, NetError, Progress, RenderRequest, Stats,
-        StreamEvent, error_codes, hash_hex, read_asset_payload,
+        AssetError, AssetHeader, ClientMessage, Done, ErrorMsg, MAX_ASSET_LEN, NetError, Progress,
+        RenderRequest, Stats, StreamEvent, error_codes, hash_hex, read_asset_payload,
     },
     scene::HdrEnvironment,
 };
 use std::{
-    io::{Read, Write},
-    sync::{Arc, mpsc},
+    io::{self, Read, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
 /// How long the client has to START sending a requested asset.
 pub const ASSET_WAIT: Duration = Duration::from_secs(60);
 
-/// Per-read deadline while an asset payload is arriving (a stall this long mid-payload
-/// ends the connection).
-const PAYLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The part of an asset payload's deadline that does not depend on its size.
+const PAYLOAD_BASE: Duration = Duration::from_secs(60);
 
-/// Bounds every write this module makes (heartbeats, `NEED_ASSET`, `DONE`).
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The slowest upload the payload deadline allows, in bytes per second: the whole payload gets
+/// [`PAYLOAD_BASE`] plus its length at this rate, however the bytes trickle in.
+pub const PAYLOAD_MIN_RATE: u64 = 128 * 1024;
 
 /// How often the wait loop polls for the client's next message.
 const POLL: Duration = Duration::from_millis(100);
@@ -82,8 +98,8 @@ pub struct Pending<'a> {
     pub hdr: &'a HdrEnvironment,
 }
 
-/// Resolves `pending.hdr` -- see the module doc comment. Restores blocking reads and no
-/// write timeout before returning.
+/// Resolves `pending.hdr` -- see the module doc comment. Restores blocking reads and the
+/// connection's standing write timeout before returning.
 ///
 /// # Errors
 ///
@@ -93,43 +109,51 @@ pub fn ensure_environment<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     cache: &AssetCache,
     pending: Pending<'_>,
+    timeouts: &ConnectionTimeouts,
 ) -> Result<Fetched, NetError> {
     let hash = pending.hdr.content_hash;
     // The decoded registry is process-wide; only a hash this node obtained itself may
-    // skip the protocol (see `AssetCache::has_held`).
-    if cache.has_held(&hash)
-        && let Some(map) = decoded::lookup(&hash)
-    {
-        return Ok(Fetched::Ready(map));
+    // skip the protocol (see `AssetCache::has_held`). A decoded map is held to the size the
+    // scene declares, exactly as a fresh decode is.
+    if cache.has_held(&hash) {
+        match decoded::resolve(pending.hdr, || None) {
+            Ok(decoded::Resolved::Ready(map)) => return Ok(Fetched::Ready(map)),
+            Err(reason) => return Ok(Fetched::Failed(map_refused(&reason, pending))),
+            Ok(decoded::Resolved::Missing) => {}
+        }
     }
-    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-    let result = from_cache_or_client(stream, cache, pending);
+    // Bounds every write of the fetch (heartbeats, `NEED_ASSET`, `DONE`) by the request bound.
+    timeouts.arm_request_write(stream);
+    let result = from_cache_or_client(stream, cache, pending, timeouts);
     let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(None);
+    timeouts.arm_standing_write(stream);
     result
 }
 
 /// The on-disk cache's copy if it has one, else the client's -- decoded.
-fn from_cache_or_client<S: Read + Write + TimeoutRead>(
+fn from_cache_or_client<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     cache: &AssetCache,
     pending: Pending<'_>,
+    timeouts: &ConnectionTimeouts,
 ) -> Result<Fetched, NetError> {
     let bytes = match cache.get(&pending.hdr.content_hash) {
         Some(bytes) => bytes,
-        None => match request_from_client(stream, cache, pending)?.into_ready() {
+        None => match request_from_client(stream, cache, pending, timeouts)?.into_ready() {
             Ok(bytes) => bytes,
             Err(other) => return Ok(other),
         },
     };
-    decode_with_heartbeats(stream, pending, Arc::new(bytes))
+    decode_with_heartbeats(stream, pending, Arc::new(bytes), timeouts.request_write)
 }
 
 /// The coordinator's resolve: holds the bytes `pending.hdr` names for the job.
 ///
-/// They are already in `cache` (not read now), else asked of the viewer exactly as
-/// [`ensure_environment`] does. With `decode` (the own lane renders) the decoded map is
-/// resolved too. Restores blocking reads and no write timeout before returning.
+/// Bytes that a live job already holds are shared (no second copy, no second read); else
+/// they are read from `cache` and verified (the cache hashes what it returns), else asked of
+/// the viewer exactly as [`ensure_environment`] does. With `decode` (the own lane renders) the
+/// decoded map is resolved too. Restores blocking reads and the standing write timeout before
+/// returning.
 ///
 /// # Errors
 ///
@@ -139,11 +163,12 @@ pub fn ensure_held<S: Read + Write + TimeoutRead + TimeoutWrite>(
     cache: &Arc<AssetCache>,
     pending: Pending<'_>,
     decode: bool,
+    timeouts: &ConnectionTimeouts,
 ) -> Result<Fetched<Arc<HeldAsset>>, NetError> {
-    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-    let result = hold(stream, cache, pending, decode);
+    timeouts.arm_request_write(stream);
+    let result = hold(stream, cache, pending, decode, timeouts);
     let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(None);
+    timeouts.arm_standing_write(stream);
     result
 }
 
@@ -152,22 +177,30 @@ pub fn ensure_held<S: Read + Write + TimeoutRead + TimeoutWrite>(
 /// The bytes are pinned in memory for the job (see [`HeldAsset`]) rather than re-read from
 /// the on-disk cache later: an LRU eviction must not make a joined worker's `NEED_ASSET`
 /// fail and drop an otherwise healthy connection.
-fn hold<S: Read + Write + TimeoutRead>(
+fn hold<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     cache: &Arc<AssetCache>,
     pending: Pending<'_>,
     decode: bool,
+    timeouts: &ConnectionTimeouts,
 ) -> Result<Fetched<Arc<HeldAsset>>, NetError> {
     let hash = pending.hdr.content_hash;
-    let received: Arc<Vec<u8>> = match cache.get(&hash) {
-        Some(bytes) => Arc::new(bytes),
-        None => match request_from_client(stream, cache, pending)?.into_ready() {
-            Ok(bytes) => Arc::new(bytes),
-            Err(other) => return Ok(other),
-        },
+    let received: Arc<Vec<u8>> = if let Some(bytes) = cache.pinned_bytes(&hash) {
+        bytes
+    } else {
+        let bytes = match cache.get(&hash) {
+            Some(bytes) => bytes,
+            None => match request_from_client(stream, cache, pending, timeouts)?.into_ready() {
+                Ok(bytes) => bytes,
+                Err(other) => return Ok(other),
+            },
+        };
+        let bytes = Arc::new(bytes);
+        cache.pin_bytes(&hash, &bytes);
+        bytes
     };
     let map = if decode {
-        match decode_held(stream, cache, pending, Some(&received))?.into_ready() {
+        match decode_held(stream, pending, &received, timeouts.request_write)?.into_ready() {
             Ok(map) => Some(map),
             Err(other) => return Ok(other),
         }
@@ -176,98 +209,133 @@ fn hold<S: Read + Write + TimeoutRead>(
     };
     Ok(Fetched::Ready(Arc::new(HeldAsset::new(
         *pending.hdr,
-        Arc::clone(cache),
-        Some(received),
+        received,
         map,
     ))))
 }
 
-/// The decoded map for a coordinator's own lane: already decoded in this process, else
-/// decoded from `received` (just sent by the viewer) or the cache's copy.
-fn decode_held<S: Write>(
+/// The decoded map for a coordinator's own lane: already decoded in this process (and of the
+/// declared size), else decoded from `received`.
+fn decode_held<S: Write + TimeoutWrite>(
     stream: &mut S,
-    cache: &AssetCache,
     pending: Pending<'_>,
-    received: Option<&Arc<Vec<u8>>>,
+    received: &Arc<Vec<u8>>,
+    write: Duration,
 ) -> Result<Fetched, NetError> {
-    let hash = pending.hdr.content_hash;
-    if let Some(map) = decoded::lookup(&hash) {
-        return Ok(Fetched::Ready(map));
+    match decoded::resolve(pending.hdr, || None) {
+        Ok(decoded::Resolved::Ready(map)) => return Ok(Fetched::Ready(map)),
+        Err(reason) => return Ok(Fetched::Failed(map_refused(&reason, pending))),
+        Ok(decoded::Resolved::Missing) => {}
     }
-    let bytes = received.cloned().or_else(|| cache.get(&hash).map(Arc::new));
-    let Some(bytes) = bytes else {
-        return Ok(Fetched::Failed(asset_failed(
-            format!(
-                "HDR map {}: the coordinator's asset cache lost it; send the request again",
-                hash_hex(&hash)
-            ),
-            pending.request_id,
-        )));
-    };
-    decode_with_heartbeats(stream, pending, bytes)
+    decode_with_heartbeats(stream, pending, Arc::clone(received), write)
+}
+
+/// The error of a decoded map that is not what the scene declared.
+fn map_refused(reason: &str, pending: Pending<'_>) -> ErrorMsg {
+    asset_failed(
+        format!("HDR map {}: {reason}", hash_hex(&pending.hdr.content_hash)),
+        pending.request_id,
+    )
 }
 
 /// Sends `NEED_ASSET` and waits for the bytes (see the module doc comment); verified
 /// bytes are also stored in `cache`.
-fn request_from_client<S: Read + Write + TimeoutRead>(
+fn request_from_client<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     cache: &AssetCache,
     pending: Pending<'_>,
+    timeouts: &ConnectionTimeouts,
 ) -> Result<Fetched<Vec<u8>>, NetError> {
+    let waits = Waits {
+        asset: cache.asset_wait(),
+        heartbeat: stream_emit::HEARTBEAT_INTERVAL,
+        idle: timeouts.idle_read,
+        write: timeouts.request_write,
+        replies: timeouts.replies(timeouts.request_write),
+    };
+    request_within(stream, cache, pending, &waits, SystemClock)
+}
+
+/// How long the wait for a requested asset lasts and how often it is told to be alive.
+pub(super) struct Waits {
+    /// The client has this long to start sending the asset.
+    pub(super) asset: Duration,
+    /// A heartbeat is written when this long has passed since the last one.
+    pub(super) heartbeat: Duration,
+    /// The read timeout the connection gets back after the payload is read: its idle bound.
+    pub(super) idle: Duration,
+    /// The time one event written during the wait (`NEED_ASSET`, a heartbeat, a cancelled
+    /// `DONE`) gets in all: the connection's request write bound.
+    pub(super) write: Duration,
+    /// How a message that arrives meanwhile is answered (a `PONG`): under the request write
+    /// bound, which is put back afterwards.
+    pub(super) replies: crate::serve::ReplyWrites,
+}
+
+/// [`request_from_client`] with the waits passed in. The deadline and the heartbeat are looked
+/// at on every turn of the loop, so a client that keeps sending messages (a `PING` every few
+/// milliseconds) can neither extend the wait nor starve the heartbeat.
+pub(super) fn request_within<S, C>(
+    stream: &mut S,
+    cache: &AssetCache,
+    pending: Pending<'_>,
+    waits: &Waits,
+    clock: C,
+) -> Result<Fetched<Vec<u8>>, NetError>
+where
+    S: Read + Write + TimeoutRead + TimeoutWrite,
+    C: Clock,
+{
     let hash = pending.hdr.content_hash;
     tracing::info!(
         "request {}: asking the client for HDR map {}",
         pending.request_id,
         hash_hex(&hash)
     );
-    pleochroma_net::messages::write_stream_event(
+    write_event(
         stream,
+        waits.write,
+        &clock,
         &StreamEvent::NeedAsset { content_hash: hash },
-        None,
     )?;
     let started = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut timeouts = stream_emit::TimeoutCache::new();
     loop {
-        let message = match stream_emit::poll_raw_client_message(stream, POLL, &mut timeouts)? {
+        if started.elapsed() >= waits.asset {
+            return Ok(Fetched::Failed(asset_failed(
+                format!(
+                    "the client did not send HDR map {} within {} s",
+                    hash_hex(&hash),
+                    waits.asset.as_secs()
+                ),
+                pending.request_id,
+            )));
+        }
+        if last_heartbeat.elapsed() >= waits.heartbeat {
+            write_heartbeat(stream, pending.request_id, waits.write, &clock)?;
+            last_heartbeat = Instant::now();
+        }
+        let message = match stream_emit::poll_raw_client_message(
+            stream,
+            &waits.replies.on_clock(&clock),
+            POLL,
+            &mut timeouts,
+        )? {
             RawPoll::Closed => return Ok(Fetched::Closed),
-            RawPoll::Pending => {
-                if started.elapsed() > ASSET_WAIT {
-                    return Ok(Fetched::Failed(asset_failed(
-                        format!(
-                            "the client did not send HDR map {} within {} s",
-                            hash_hex(&hash),
-                            ASSET_WAIT.as_secs()
-                        ),
-                        pending.request_id,
-                    )));
-                }
-                if last_heartbeat.elapsed() >= stream_emit::HEARTBEAT_INTERVAL {
-                    write_heartbeat(stream, pending.request_id)?;
-                    last_heartbeat = Instant::now();
-                }
-                continue;
-            }
+            RawPoll::Pending => continue,
             RawPoll::Message(message) => message,
         };
         match message {
             ClientMessage::Asset(header) if header.content_hash == hash => {
-                let _ = stream.set_read_timeout(Some(PAYLOAD_READ_TIMEOUT));
-                let bytes = match read_asset_payload(stream, &header) {
+                let bytes = match read_verified_asset(stream, &header, waits.idle)? {
                     Ok(bytes) => bytes,
-                    Err(e @ (AssetError::HashMismatch | AssetError::LengthMismatch { .. })) => {
+                    Err(sentence) => {
                         return Ok(Fetched::Failed(asset_failed(
-                            format!("HDR map {}: {e}", hash_hex(&hash)),
+                            format!("HDR map {}: {sentence}", hash_hex(&hash)),
                             pending.request_id,
                         )));
                     }
-                    Err(AssetError::TooLarge { len }) => {
-                        return Err(NetError::Framing(FramingError::FrameTooLarge {
-                            len,
-                            max: pleochroma_net::messages::MAX_ASSET_LEN,
-                        }));
-                    }
-                    Err(AssetError::Framing(e)) => return Err(NetError::Framing(e)),
                 };
                 if let Err(e) = cache.put(&hash, &bytes) {
                     tracing::warn!("asset cache: not storing {}: {e}", hash_hex(&hash));
@@ -276,36 +344,27 @@ fn request_from_client<S: Read + Write + TimeoutRead>(
             }
             ClientMessage::Asset(other) => {
                 // Not the asset this request is waiting for: consume it to stay in sync.
-                discard_asset(stream, &other)?;
+                discard_asset(stream, &other, &clock)?;
             }
-            ClientMessage::Ping { nonce } => pleochroma_net::messages::write_stream_event(
-                stream,
-                &StreamEvent::Pong { nonce },
-                None,
-            )?,
-            // The zones of a request pipelined behind this one; kept for it.
-            #[cfg(feature = "worker")]
-            ClientMessage::ZoningPayload(payload) => crate::serve::zoning::stash(*payload),
             ClientMessage::Cancel(cancel) if cancel.request_id == pending.request_id => {
-                write_cancelled_done(stream, pending)?;
+                write_cancelled_done(stream, pending, waits.write, &clock)?;
                 return Ok(Fetched::Superseded(None));
             }
             ClientMessage::RenderRequest(next) => {
-                write_cancelled_done(stream, pending)?;
+                write_cancelled_done(stream, pending, waits.write, &clock)?;
                 return Ok(Fetched::Superseded(Some(next)));
             }
-            // A contribution while this request waits for its HDR map: consume its payload
-            // frame to keep the stream in sync (the `other` arm below never reads payloads).
-            ClientMessage::Contribution(header) => {
-                pleochroma_net::messages::discard_contribution_payload(stream, &header)?;
+            // Everything else is answered, never dropped: a `PING` gets its `PONG`, a request is
+            // refused with `REQUEST_IN_FLIGHT` in its own reply family, a payload frame nobody
+            // asked for is consumed, the zones of a pipelined request are kept.
+            other => {
+                crate::serve::answer_in_flight(
+                    stream,
+                    other,
+                    crate::serve::LibraryMode::Refuse,
+                    &waits.replies.on_clock(&clock),
+                )?;
             }
-            // A durable job request is not served mid-request, but a `PutAsset`'s payload
-            // frame must still be consumed.
-            ClientMessage::Job(job) => crate::jobs::ignore_in_flight(stream, &job)?,
-            other => tracing::debug!(
-                "request {}: ignoring {other:?} while waiting for its HDR map",
-                pending.request_id
-            ),
         }
     }
 }
@@ -317,38 +376,134 @@ fn request_from_client<S: Read + Write + TimeoutRead>(
 /// # Errors
 ///
 /// [`NetError`] when the payload cannot be read in sync.
-pub fn discard_asset<S: Read>(
+pub fn discard_asset<S: Read + TimeoutRead, C: Clock>(
     stream: &mut S,
     header: &pleochroma_net::messages::AssetHeader,
+    clock: &C,
 ) -> Result<(), NetError> {
     tracing::debug!(
         "discarding an unrequested asset {} ({} bytes)",
         hash_hex(&header.content_hash),
         header.len
     );
-    match pleochroma_net::messages::discard_asset_payload(stream, header) {
+    let budget = payload_budget(u64::from(header.len));
+    let result = read_payload_within(stream, budget, clock, "discarded asset", |mut input| {
+        pleochroma_net::messages::discard_asset_payload(&mut input, header)
+    });
+    match result {
         Ok(()) | Err(AssetError::HashMismatch | AssetError::LengthMismatch { .. }) => Ok(()),
         Err(AssetError::TooLarge { len }) => Err(NetError::Framing(FramingError::FrameTooLarge {
-            len,
-            max: pleochroma_net::messages::MAX_ASSET_LEN,
+            len: u64::from(len),
+            max: MAX_ASSET_LEN,
         })),
         Err(AssetError::Framing(e)) => Err(NetError::Framing(e)),
+        // A failure this build does not know: the payload may not have been read in step, so
+        // the connection ends with the error's own words.
+        Err(e) => Err(NetError::Framing(FramingError::Io(io::Error::other(
+            e.to_string(),
+        )))),
+    }
+}
+/// The time a payload of `len` bytes gets: [`PAYLOAD_BASE`] plus `len` at [`PAYLOAD_MIN_RATE`].
+#[must_use]
+pub fn payload_budget(len: u64) -> Duration {
+    PAYLOAD_BASE + Duration::from_secs(len / PAYLOAD_MIN_RATE)
+}
+
+/// Reads and verifies the payload frame `header` announces: the one place an uploaded asset is
+/// read, for a viewer's answer to `NEED_ASSET` and for a durable job's `PutAsset` alike.
+///
+/// The whole payload gets one deadline ([`payload_budget`]), however the bytes trickle in; a
+/// peer that sends a byte every few seconds does not keep the connection. The connection's
+/// read timeout is put back to `idle` afterwards (the connection's idle bound).
+///
+/// The outer error ends the connection (the payload could not be read in sync: too large,
+/// truncated, the deadline); the inner one is a sentence for an asset the peer sent wrongly
+/// (its bytes are not the hash it named, or not the length it announced) after the stream was
+/// read to the end of the frame.
+///
+/// # Errors
+///
+/// [`NetError`] as above.
+pub fn read_verified_asset<S: Read + TimeoutRead>(
+    stream: &mut S,
+    header: &AssetHeader,
+    idle: Duration,
+) -> Result<Result<Vec<u8>, String>, NetError> {
+    read_within(stream, header, payload_budget(u64::from(header.len)), idle)
+}
+
+/// [`read_verified_asset`] with the time allowed passed in.
+pub(super) fn read_within<S: Read + TimeoutRead>(
+    stream: &mut S,
+    header: &AssetHeader,
+    budget: Duration,
+    idle: Duration,
+) -> Result<Result<Vec<u8>, String>, NetError> {
+    let read = read_payload_within(stream, budget, SystemClock, "asset payload", |mut input| {
+        read_asset_payload(&mut input, header)
+    });
+    let _ = stream.set_read_timeout(Some(idle));
+    match read {
+        Ok(bytes) => Ok(Ok(bytes)),
+        Err(error @ (AssetError::HashMismatch | AssetError::LengthMismatch { .. })) => {
+            Ok(Err(error.to_string()))
+        }
+        Err(AssetError::TooLarge { len }) => Err(NetError::Framing(FramingError::FrameTooLarge {
+            len: u64::from(len),
+            max: MAX_ASSET_LEN,
+        })),
+        Err(AssetError::Framing(error)) => Err(NetError::Framing(error)),
+        // A failure this build does not know: the payload may not have been read in step, so
+        // the connection ends with the error's own words.
+        Err(error) => Err(NetError::Framing(FramingError::Io(io::Error::other(
+            error.to_string(),
+        )))),
     }
 }
 
 /// Decodes `bytes` on a helper thread (see `decoded::decode_and_register`), writing a
 /// `PROGRESS` heartbeat every `HEARTBEAT_INTERVAL` meanwhile so the client's liveness
 /// watchdog sees a large decode as progress, not silence.
-fn decode_with_heartbeats<S: Write>(
+fn decode_with_heartbeats<S: Write + TimeoutWrite>(
     stream: &mut S,
     pending: Pending<'_>,
     bytes: Arc<Vec<u8>>,
+    write: Duration,
+) -> Result<Fetched, NetError> {
+    decode_with_heartbeats_using(&SystemThreads, stream, pending, bytes, write)
+}
+
+/// [`decode_with_heartbeats`] with the step that starts the decode thread given. When the system
+/// refuses the thread the answer is an `ASSET_FAILED` for this request at once: nothing is
+/// decoded, registered or written, and no wait loop begins.
+pub(super) fn decode_with_heartbeats_using<S: Write + TimeoutWrite>(
+    starter: &impl ThreadStarter,
+    stream: &mut S,
+    pending: Pending<'_>,
+    bytes: Arc<Vec<u8>>,
+    write: Duration,
 ) -> Result<Fetched, NetError> {
     let hdr = *pending.hdr;
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(decoded::decode_and_register(&hdr, &bytes));
+    // Raised when this request ends, however it ends: a decode that has not started by then
+    // (it waits for the process-wide decode lock) never does.
+    let ended = EndsRequest(Arc::new(AtomicBool::new(false)));
+    let abandoned = Arc::clone(&ended.0);
+    let spawn_result = starter.start("hdr-decode", move || {
+        let _ = tx.send(decoded::decode_and_register_unless(
+            &hdr, &bytes, &abandoned,
+        ));
     });
+    if let Err(error) = spawn_result {
+        return Ok(Fetched::Failed(asset_failed(
+            format!(
+                "HDR map {}: the server could not start a thread to decode it ({error})",
+                hash_hex(&hdr.content_hash)
+            ),
+            pending.request_id,
+        )));
+    }
     loop {
         match rx.recv_timeout(stream_emit::HEARTBEAT_INTERVAL) {
             Ok(Ok(map)) => return Ok(Fetched::Ready(map)),
@@ -361,7 +516,9 @@ fn decode_with_heartbeats<S: Write>(
                     pending.request_id,
                 )));
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => write_heartbeat(stream, pending.request_id)?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                write_heartbeat(stream, pending.request_id, write, SystemClock)?;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Ok(Fetched::Failed(asset_failed(
                     "decoding the HDR map panicked".to_string(),
@@ -372,22 +529,70 @@ fn decode_with_heartbeats<S: Write>(
     }
 }
 
-/// A bare `PROGRESS { samples_done: 0 }`: proof of life before any sample exists.
-fn write_heartbeat<S: Write>(stream: &mut S, request_id: u32) -> Result<(), NetError> {
-    pleochroma_net::messages::write_stream_event(
+/// Raises its flag when dropped: the request that waits for a decode has ended.
+struct EndsRequest(Arc<AtomicBool>);
+
+impl Drop for EndsRequest {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Writes `event`, one event of the fetch exchange, under one deadline of `write` for the whole
+/// event, read against `clock`, and puts `write` back as the stream's write bound. A peer that
+/// takes one byte per bound does not keep the event, or the connection thread, alive.
+fn write_event<S, C>(
+    stream: &mut S,
+    write: Duration,
+    clock: C,
+    event: &StreamEvent,
+) -> Result<(), NetError>
+where
+    S: Write + TimeoutWrite,
+    C: Clock,
+{
+    let now = clock.now();
+    let deadline = now.checked_add(write).unwrap_or(now);
+    write_within(
         stream,
+        deadline,
+        clock,
+        "asset fetch event",
+        write,
+        |mut out| pleochroma_net::messages::write_stream_event(&mut out, event, None),
+    )
+}
+
+/// A bare `PROGRESS { samples_done: 0 }`: proof of life before any sample exists.
+fn write_heartbeat<S: Write + TimeoutWrite, C: Clock>(
+    stream: &mut S,
+    request_id: u32,
+    write: Duration,
+    clock: C,
+) -> Result<(), NetError> {
+    write_event(
+        stream,
+        write,
+        clock,
         &StreamEvent::Progress(Progress {
             request_id,
             samples_done: 0,
+            rows_done: 0,
         }),
-        None,
     )
 }
 
 /// `DONE { cancelled: true }` for a request cancelled before it traced anything.
-fn write_cancelled_done<S: Write>(stream: &mut S, pending: Pending<'_>) -> Result<(), NetError> {
-    pleochroma_net::messages::write_stream_event(
+fn write_cancelled_done<S: Write + TimeoutWrite, C: Clock>(
+    stream: &mut S,
+    pending: Pending<'_>,
+    write: Duration,
+    clock: C,
+) -> Result<(), NetError> {
+    write_event(
         stream,
+        write,
+        clock,
         &StreamEvent::Done(Done {
             request_id: pending.request_id,
             cancelled: true,
@@ -398,7 +603,6 @@ fn write_cancelled_done<S: Write>(stream: &mut S, pending: Pending<'_>) -> Resul
                 reclaimed_samples: 0,
             },
         }),
-        None,
     )
 }
 

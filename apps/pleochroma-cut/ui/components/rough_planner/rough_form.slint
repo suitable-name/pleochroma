@@ -4,8 +4,9 @@ import { Zoning } from "../../models/zoning.slint";
 import { KitIcons, KitIconButton, KitButton, KitCombo, KitSegment, KitSegmentBar } from "../kit/kit.slint";
 import { RoughUi } from "state.slint";
 import { PlanField, ShapeTile, NoteChip } from "parts.slint";
-import { ElidedText, WrapText } from "fields.slint";
-import { ScanCard, ScanReport } from "scan_card.slint";
+import { ElidedText } from "fields.slint";
+import { WrapText } from "../kit/kit.slint";
+import { ScanCard, ScanRefusal, ScanReport } from "scan_card.slint";
 
 // The inclusions of the rough: closed shapes inside it where no stone may go. They still count
 // as material in the weight and the yield. Adding or removing one is an undo step. Every rough
@@ -96,6 +97,7 @@ component InclusionSection inherits VerticalLayout {
             if RoughPlanModel.inclusion_placement_possible: HorizontalLayout {
                 spacing: 6px;
                 PlanField {
+                    field: "inclusion-x";
                     label: "Position X";
                     alabel: "Position X (mm)";
                     unit: "mm";
@@ -105,6 +107,7 @@ component InclusionSection inherits VerticalLayout {
                     value <=> RoughPlanModel.inclusion_x_mm;
                 }
                 PlanField {
+                    field: "inclusion-y";
                     label: "Position Y";
                     alabel: "Position Y (mm)";
                     unit: "mm";
@@ -114,6 +117,7 @@ component InclusionSection inherits VerticalLayout {
                     value <=> RoughPlanModel.inclusion_y_mm;
                 }
                 PlanField {
+                    field: "inclusion-z";
                     label: "Position Z";
                     alabel: "Position Z (mm)";
                     unit: "mm";
@@ -135,6 +139,7 @@ component InclusionSection inherits VerticalLayout {
             if RoughPlanModel.inclusion_placement_possible && RoughPlanModel.inclusion_kind_index == 1: HorizontalLayout {
                 spacing: 6px;
                 PlanField {
+                    field: "inclusion-size-x";
                     label: "Diameter";
                     alabel: "Diameter (mm)";
                     unit: "mm";
@@ -148,6 +153,7 @@ component InclusionSection inherits VerticalLayout {
             if RoughPlanModel.inclusion_placement_possible && RoughPlanModel.inclusion_kind_index >= 2: HorizontalLayout {
                 spacing: 6px;
                 PlanField {
+                    field: "inclusion-size-x";
                     label: RoughPlanModel.inclusion_kind_index == 2 ? "Axis X" : "Edge X";
                     alabel: RoughPlanModel.inclusion_kind_index == 2 ? "Axis X (mm)" : "Edge X (mm)";
                     unit: "mm";
@@ -159,6 +165,7 @@ component InclusionSection inherits VerticalLayout {
                     value <=> RoughPlanModel.inclusion_size_x_mm;
                 }
                 PlanField {
+                    field: "inclusion-size-y";
                     label: RoughPlanModel.inclusion_kind_index == 2 ? "Axis Y" : "Edge Y";
                     alabel: RoughPlanModel.inclusion_kind_index == 2 ? "Axis Y (mm)" : "Edge Y (mm)";
                     unit: "mm";
@@ -170,6 +177,7 @@ component InclusionSection inherits VerticalLayout {
                     value <=> RoughPlanModel.inclusion_size_y_mm;
                 }
                 PlanField {
+                    field: "inclusion-size-z";
                     label: RoughPlanModel.inclusion_kind_index == 2 ? "Axis Z" : "Edge Z";
                     alabel: RoughPlanModel.inclusion_kind_index == 2 ? "Axis Z (mm)" : "Edge Z (mm)";
                     unit: "mm";
@@ -187,6 +195,7 @@ component InclusionSection inherits VerticalLayout {
                 PlanField {
                     horizontal-stretch: 0;
                     preferred-width: 110px;
+                    field: "inclusion-margin";
                     label: "Margin";
                     alabel: "Margin of a New Inclusion in Millimeters";
                     unit: "mm";
@@ -237,28 +246,33 @@ component InclusionSection inherits VerticalLayout {
 
     // Photo-based entry points: they need a mesh to trace through, so scan roughs only. Small
     // ghost buttons under the inclusions.
-    if RoughPlanModel.locate_possible: HorizontalLayout {
-        spacing: 6px;
-        alignment: start;
-        KitButton {
-            text: "Locate from Photos...";
-            kind: 2;
-            h: 28px;
-            enabled: root.editable;
-            accessible-label: "Locate Inclusion from Photos...";
-            hint: RoughPlanModel.running ? "Not while a plan is running. Wait for it to finish, or cancel it."
-                : (RoughPlanModel.mesh_busy ? "Wait for the mesh to finish loading."
-                : "Find an inclusion from photos of the rough taken on a fixed camera rig. Light from the inclusion bends at the surface, so the position is worked out through the mesh.");
-            clicked => { RoughPlanModel.locate_inclusion(); }
+    if RoughPlanModel.locate_possible: VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            alignment: start;
+            KitButton {
+                text: "Locate from Photos...";
+                kind: 2;
+                h: 28px;
+                enabled: root.editable;
+                accessible-label: "Locate Inclusion from Photos...";
+                hint: RoughPlanModel.running ? "Not while a plan is running. Wait for it to finish, or cancel it."
+                    : (RoughPlanModel.mesh_busy ? "Wait for the mesh to finish loading."
+                    : "Find an inclusion from photos of the rough taken on a fixed camera rig. Light from the inclusion bends at the surface, so the position is worked out through the mesh.");
+                clicked => { RoughPlanModel.locate_inclusion(); }
+            }
         }
-        KitButton {
-            text: "Rough Color...";
-            kind: 2;
-            h: 28px;
-            enabled: root.editable;
-            hint: RoughPlanModel.running || RoughPlanModel.mesh_busy ? "Not while a plan is running or a mesh is loading."
-                : "Work out the color of the stone, and of color zones inside it, from photos of the rough on a backlit rig.";
-            clicked => { Zoning.open_rough_colour(); }
+        HorizontalLayout {
+            alignment: start;
+            KitButton {
+                text: "Rough Color...";
+                kind: 2;
+                h: 28px;
+                enabled: root.editable;
+                hint: RoughPlanModel.running || RoughPlanModel.mesh_busy ? "Not while a plan is running or a mesh is loading."
+                    : "Work out the color of the stone, and of color zones inside it, from photos of the rough on a backlit rig.";
+                clicked => { Zoning.open_rough_colour(); }
+            }
         }
     }
 }
@@ -309,14 +323,19 @@ export component RoughForm inherits VerticalLayout {
         }
     }
 
-    // A scan: the file card and, once it is read, the import report.
-    if RoughPlanModel.base_kind == 3: ScanCard {}
-    if RoughPlanModel.base_kind == 3 && RoughPlanModel.scan_verdict >= 0 && !RoughPlanModel.mesh_busy: ScanReport {}
+    // A refused file, whatever the shape of the rough is.
+    if RoughPlanModel.scan_refusal_text != "" && !RoughPlanModel.mesh_busy: ScanRefusal {}
+
+    // A scan: the file card (for a rough that is one, while one is read and while a refused file
+    // waits for another unit) and, once it is read, the import report.
+    if RoughPlanModel.scan_card_shown: ScanCard {}
+    if RoughPlanModel.scan_verdict >= 0 && !RoughPlanModel.mesh_busy: ScanReport {}
 
     // Block or Pebble dimensions (X, Y, Z in mm)
     if RoughPlanModel.base_kind == 0 || RoughPlanModel.base_kind == 2: HorizontalLayout {
         spacing: 6px;
         PlanField {
+            field: "rough-x";
             label: "Rough X";
             alabel: "Rough X (mm)";
             unit: "mm";
@@ -327,6 +346,7 @@ export component RoughForm inherits VerticalLayout {
             committed => { RoughPlanModel.base_field_committed(); }
         }
         PlanField {
+            field: "rough-y";
             label: "Rough Y";
             alabel: "Rough Y (mm)";
             unit: "mm";
@@ -337,6 +357,7 @@ export component RoughForm inherits VerticalLayout {
             committed => { RoughPlanModel.base_field_committed(); }
         }
         PlanField {
+            field: "rough-z";
             label: "Rough Z";
             alabel: "Rough Z (mm)";
             unit: "mm";
@@ -354,6 +375,7 @@ export component RoughForm inherits VerticalLayout {
         HorizontalLayout {
             spacing: 6px;
             PlanField {
+                field: "cylinder-diameter";
                 label: "Diameter";
                 alabel: "Diameter (mm)";
                 unit: "mm";
@@ -364,6 +386,7 @@ export component RoughForm inherits VerticalLayout {
                 committed => { RoughPlanModel.base_field_committed(); }
             }
             PlanField {
+                field: "cylinder-length";
                 label: "Length";
                 alabel: "Length (mm)";
                 unit: "mm";
@@ -430,7 +453,17 @@ export component RoughForm inherits VerticalLayout {
             enabled: !RoughPlanModel.running && RoughPlanModel.materials.length > 0;
             label: "Material of the Rough";
             hint: "The gem material of the rough. Its specific gravity turns the volume of the model into carats.";
-            selected(i) => { RoughPlanModel.base_field_committed(); }
+            selected(i) => {
+                if RoughPlanModel.refused_field == "material" {
+                    RoughPlanModel.refused_field = "";
+                }
+                RoughPlanModel.base_field_committed();
+            }
+        }
+        if RoughPlanModel.problem("material") != "": WrapText {
+            text: RoughPlanModel.problem("material");
+            font_size: 11px;
+            text_color: Theme.danger;
         }
     }
     if RoughPlanModel.materials.length == 0: WrapText {
@@ -444,6 +477,7 @@ export component RoughForm inherits VerticalLayout {
     HorizontalLayout {
         spacing: 6px;
         PlanField {
+            field: "carat";
             label: "Carat";
             alabel: "Carat (ct)";
             unit: "ct";
@@ -458,11 +492,11 @@ export component RoughForm inherits VerticalLayout {
             KitButton {
                 text: "Fit to Weight";
                 h: 30px;
-                enabled: root.editable && RoughPlanModel.weight_check_level != 0;
-                hint: RoughPlanModel.running ? "Not while a plan is running. Wait for it to finish, or cancel it."
+                enabled: root.editable && RoughPlanModel.materials.length > 0;
+                hint: "Scale the model up or down until its weight matches the carat you typed.";
+                reason: RoughPlanModel.running ? "Not while a plan is running. Wait for it to finish, or cancel it."
                     : (RoughPlanModel.mesh_busy ? "Wait for the mesh to finish loading."
-                    : (RoughPlanModel.weight_check_level == 0 ? "Type a weighed carat first, so there is a weight to scale the model to."
-                    : "Scale the model up or down until its weight matches the carat you typed."));
+                    : "No material with a known specific gravity is available.");
                 clicked => { RoughPlanModel.fit_to_weight(); }
             }
         }

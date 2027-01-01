@@ -1,0 +1,33 @@
+// The angle box of the Tune view. It tells every keystroke; `entered` comes on Enter and when it is left.
+import { LineEdit } from "std-widgets.slint";
+import { AppModel } from "../models/app_model.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+export component TuneAngleField inherits Rectangle {
+    in-out property <string> text;
+    in property <bool> enabled: true;
+    in property <string> hint: "Type an angle in degrees, or a relation such as =P1 + 2. Enter applies it as one undo step.";
+    callback typed(string);
+    callback entered();
+
+    field := LineEdit {
+        width: 100%;
+        height: 100%;
+        font-size: 11px;
+        enabled: root.enabled;
+        text <=> root.text;
+        accessible-label: "Tune Angle";
+        accessible-description: root.hint;
+        edited(text) => { root.typed(text); }
+        accepted(text) => { root.entered(); }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+        changed has-focus => {
+            AppModel.report-text-focus(self.has-focus);
+            // The field's own Paste menu takes the keyboard without the box being left.
+            if !self.has-focus && !KeyboardModel.context_menu() { root.entered(); }
+        }
+    }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}

@@ -1,52 +1,44 @@
-//! Scenarios: the secondary windows (Help, Compare, Locate, Rig, Rough Color, Color Pattern) and
-//! what closing the main window does to them. The Rough Planner has its own file.
+//! Scenarios: the secondary windows (Locate, Rig, Rough Color, Color Pattern) and what closing the
+//! main window does to them. The Rough Planner, the Help window and the compare window have their
+//! own files.
 //!
-//! GAP: the Help window has no route to the glossary of its own (`open_glossary` is only handled
-//! on the main window), so `help_window` opens the glossary through the main window's `HelpModel`
-//! while the Help window is up. GAP: Locate is opened without a mesh rough (its gating button is
-//! bypassed through the callback), so the photo and alignment states are not reached; they need a
-//! mesh file the harness does not build.
+//! Locate is driven without a scan by `locate_and_rig` and with one by the scenario of
+//! `locate_scan`.
 
 use super::{Scenario, dialogs, existing_install};
 use crate::support::{
     Ctx, HarnessApp, SecondaryWindow,
     app::{pump, wait_until},
-    coverage,
+    effects::Credit,
 };
 use pleochroma_cut::{
-    CompareModel, EditorModel, HelpModel, MainWindow, RoughPlanModel, harness_support,
+    HelpModel, RoughPlanModel,
+    harness_effects::judges::app_windows::{left_open, not_open},
+    harness_support,
 };
-use slint::{ComponentHandle, Model, platform::WindowEvent};
+use pleochroma_cut_ui_units::{ElementHandle, element_holds_keyboard, keys};
+use slint::{
+    ComponentHandle, LogicalPosition, LogicalSize, Model as _,
+    platform::{PointerEventButton, WindowEvent},
+};
 use std::time::Duration;
 
-/// Every secondary window, for "is anything still open" checks.
-const ALL_WINDOWS: [SecondaryWindow; 7] = [
-    SecondaryWindow::Compare,
-    SecondaryWindow::RoughPlanner,
-    SecondaryWindow::Locate,
-    SecondaryWindow::Rig,
-    SecondaryWindow::RoughColor,
-    SecondaryWindow::Help,
-    SecondaryWindow::ColorPattern,
-];
+mod locate_scan;
+pub(in crate::scenarios) mod secondary_windows_pattern;
+use secondary_windows_pattern::color_pattern_window;
 
 /// The scenarios of this file.
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
-            name: "help_window",
-            seed: existing_install,
-            run: help_window,
-        },
-        Scenario {
-            name: "compare_window",
-            seed: existing_install,
-            run: compare_window,
-        },
-        Scenario {
             name: "locate_and_rig",
             seed: existing_install,
             run: locate_and_rig,
+        },
+        Scenario {
+            name: "rig_window_asks",
+            seed: existing_install,
+            run: rig_window_asks,
         },
         Scenario {
             name: "closing_main_closes_all",
@@ -63,241 +55,74 @@ pub fn scenarios() -> Vec<Scenario> {
             seed: existing_install,
             run: color_pattern_window,
         },
+        Scenario {
+            name: "escape_closes_every_window",
+            seed: existing_install,
+            run: escape_closes_every_window,
+        },
+        Scenario {
+            name: "locate_inclusion_on_a_scan",
+            seed: existing_install,
+            run: locate_scan::locate_inclusion_on_a_scan,
+        },
     ]
 }
 
 /// Closes a secondary window the way its title-bar button does.
-fn close_with_title_bar(window: &slint::Window) {
+pub(super) fn close_with_title_bar(window: &slint::Window) {
     window.dispatch_event(WindowEvent::CloseRequested);
     pump(200);
 }
 
 /// Waits until `which` is open or closed.
-fn wait_open(which: SecondaryWindow, open: bool, seconds: u64) -> bool {
+pub(super) fn wait_open(which: SecondaryWindow, open: bool, seconds: u64) -> bool {
     wait_until(Duration::from_secs(seconds), || {
         harness_support::is_window_open(which) == open
     })
 }
 
-/// Opens the Help window with F1 and with `HelpModel.open_topic`; searches the manual and gets
-/// hits; opens the glossary; closes the window with its own close callback and with the title
-/// bar. The window is open exactly when expected each time.
-fn help_window(ctx: &mut Ctx<'_>) {
-    let ui = ctx.app.ui().clone_strong();
-    ctx.press("F1");
-    let opened = wait_open(SecondaryWindow::Help, true, 10);
-    ctx.expect(opened, "help-opens-f1", "F1 did not open the Help window");
-    if !opened {
-        return;
-    }
-    ctx.sweep_secondary(SecondaryWindow::Help, "opened with F1");
-    search_manual(ctx);
-    ui.global::<HelpModel>().invoke_open_glossary("".into());
-    pump(300);
-    ctx.expect(
-        ui.global::<HelpModel>().get_glossary_open(),
-        "help-glossary",
-        "the glossary did not open while the Help window was up",
-    );
-    ui.global::<HelpModel>().set_glossary_open(false);
-    pump(150);
-    if let Some(window) = harness_support::help_window() {
-        window.global::<HelpModel>().invoke_close_window();
-    }
-    pump(300);
-    ctx.expect(
-        !harness_support::is_window_open(SecondaryWindow::Help),
-        "help-closes",
-        "the Help window is still open after its close callback",
-    );
-    topic_then_title_bar(ctx, &ui);
-    ctx.check_health("Help window");
-}
-
-/// Searches the open Help window for a term the manual certainly holds and sweeps the results.
-fn search_manual(ctx: &mut Ctx<'_>) {
-    let Some(window) = harness_support::help_window() else {
-        return;
-    };
-    let model = window.global::<HelpModel>();
-    model.set_search_text("facet".into());
-    model.invoke_search("facet".into());
-    let found = wait_until(Duration::from_secs(10), || {
-        model.get_searching() && model.get_hits().row_count() > 0
-    });
-    ctx.expect(
-        found,
-        "help-search",
-        format!(
-            "searching the manual for \"facet\" gave no hits (status: {})",
-            model.get_status()
-        ),
-    );
-    if found {
-        coverage::record_callback("HelpModel.search");
-        ctx.sweep_secondary(SecondaryWindow::Help, "search results");
-    }
-    model.set_search_text("".into());
-    model.invoke_search("".into());
-    pump(200);
-}
-
-/// `HelpModel.open_topic` shows the window again with a chapter; the title-bar close hides it.
-fn topic_then_title_bar(ctx: &mut Ctx<'_>, ui: &MainWindow) {
-    ui.global::<HelpModel>()
-        .invoke_open_topic("05-solving#what-solve-does".into());
-    let opened = wait_open(SecondaryWindow::Help, true, 10);
-    ctx.expect(
-        opened,
-        "help-opens-topic",
-        "HelpModel.open_topic did not open the Help window",
-    );
-    if !opened {
-        return;
-    }
-    coverage::record_callback("HelpModel.open_topic");
-    let chapter = harness_support::help_window()
-        .map_or(0, |w| w.global::<HelpModel>().get_blocks().row_count());
-    ctx.expect(
-        chapter > 0,
-        "help-chapter",
-        "the opened topic shows no content",
-    );
-    ctx.sweep_secondary(SecondaryWindow::Help, "opened on a topic");
-    if let Some(window) = harness_support::help_window() {
-        close_with_title_bar(window.window());
-    }
-    ctx.expect(
-        !harness_support::is_window_open(SecondaryWindow::Help),
-        "help-closes-title-bar",
-        "the Help window is still open after the title-bar close",
-    );
-}
-
-/// Brings a design and a snapshot of it up, edits the design, and opens the snapshot compare
-/// window (what "Compare visually" does); returns once the window is open and its session built.
-fn open_snapshot_compare(app: &HarnessApp) -> bool {
-    let ui = app.ui().clone_strong();
-    if !dialogs::make_template_design(&ui) {
-        return false;
-    }
-    ui.global::<EditorModel>().invoke_snapshot_design();
-    let _ = wait_until(Duration::from_secs(15), || {
-        ui.global::<EditorModel>().get_has_snapshot()
-    });
-    if !dialogs::nudge_first_tier(&ui) {
-        return false;
-    }
-    ui.global::<CompareModel>().invoke_open_snapshot();
-    if !wait_open(SecondaryWindow::Compare, true, 10) {
-        return false;
-    }
-    wait_until(Duration::from_secs(40), || {
-        harness_support::compare_window()
-            .is_some_and(|w| !w.global::<CompareModel>().get_status().contains("Solving"))
-    })
-}
-
-/// A design, a snapshot, an edit; the snapshot compare window opens, solves both sides, sweeps
-/// clean, survives a click-everything pass, and closes with its own Close callback.
-///
-/// No strong clone of the main window is held in this function: the smoke pass relaunches the
-/// app, and a clone kept across that keeps the old main window, and every database handle its
-/// callbacks hold, alive after its shutdown.
-fn compare_window(ctx: &mut Ctx<'_>) {
-    if !dialogs::create_template_design(ctx) {
-        return;
-    }
-    {
-        let editor = ctx.app.ui().global::<EditorModel>();
-        editor.invoke_snapshot_design();
-        let _ = wait_until(Duration::from_secs(15), || editor.get_has_snapshot());
-    }
-    if !dialogs::edit_design(ctx) {
-        return;
-    }
-    ctx.app.ui().global::<CompareModel>().invoke_open_snapshot();
-    let opened = wait_open(SecondaryWindow::Compare, true, 10);
-    ctx.expect(
-        opened,
-        "compare-opens",
-        "CompareModel.open_snapshot did not open the compare window (snapshot taken, design edited)",
-    );
-    if !opened {
-        return;
-    }
-    coverage::record_callback("CompareModel.open_snapshot");
-    ctx.wait_for(
-        "the compare sides are solved",
-        Duration::from_secs(40),
-        || {
-            harness_support::compare_window()
-                .is_some_and(|w| !w.global::<CompareModel>().get_status().contains("Solving"))
-        },
-    );
-    ctx.sweep_secondary(SecondaryWindow::Compare, "snapshot compare");
-    ctx.check_health("compare window");
-    let _stats = ctx.smoke_secondary(
-        SecondaryWindow::Compare,
-        "snapshot compare",
-        &mut |app: &mut HarnessApp| {
-            let _ = open_snapshot_compare(app);
-        },
-    );
-    // The smoke pass relaunched the app; bring the window back for the close check.
-    if !harness_support::is_window_open(SecondaryWindow::Compare) && !open_snapshot_compare(ctx.app)
-    {
-        ctx.expect(
-            false,
-            "compare-reopens",
-            "the compare window could not be reopened",
-        );
-        return;
-    }
-    if let Some(window) = harness_support::compare_window() {
-        window.global::<CompareModel>().invoke_close();
-    }
-    pump(400);
-    ctx.expect(
-        !harness_support::is_window_open(SecondaryWindow::Compare),
-        "compare-closes",
-        "the compare window is still open after its Close callback",
-    );
-    coverage::record_callback("CompareModel.close");
-    ctx.check_health("compare window closed");
-}
-
 /// Locate opens from the planner, Rig from Locate; both sweep; closing Rig then Locate leaves
 /// both closed.
 fn locate_and_rig(ctx: &mut Ctx<'_>) {
-    let ui = ctx.app.ui().clone_strong();
-    ui.global::<RoughPlanModel>().invoke_open();
-    let planner = wait_open(SecondaryWindow::RoughPlanner, true, 10);
-    ctx.expect(planner, "planner-opens", "the Rough Planner did not open");
-    let Some(planner_window) = harness_support::rough_planner_window().filter(|_| planner) else {
+    if let Err(why) = open_window(ctx.app, SecondaryWindow::RoughPlanner) {
+        ctx.expect(false, "planner-opens", why);
         return;
-    };
+    }
     pump(300);
-    planner_window
-        .global::<RoughPlanModel>()
-        .invoke_locate_inclusion();
-    let locate = wait_open(SecondaryWindow::Locate, true, 10);
-    ctx.expect(
-        locate,
-        "locate-opens",
-        "locate_inclusion did not open the Locate window",
-    );
-    if !locate {
+    let credit = Credit::callback("RoughPlanModel.locate_inclusion");
+    let locate = open_window(ctx.app, SecondaryWindow::Locate);
+    credit.judge(locate.is_ok());
+    if let Err(why) = locate {
+        ctx.expect(false, "locate-opens", why);
         return;
     }
-    coverage::record_callback("RoughPlanModel.locate_inclusion");
-    ctx.sweep_secondary(SecondaryWindow::Locate, "Locate window");
     if let Some(window) = harness_support::locate_window() {
-        window.invoke_edit_rigs();
+        for tool in [1, 3, 0] {
+            window.invoke_mode_changed(tool);
+            ctx.expect(
+                window.get_mode_index() == tool,
+                "locate-tool-follows",
+                "the chosen tool of the Locate window did not follow its pill",
+            );
+        }
+        let pressed = press_in_locate(&window, |label| label == "Line");
+        ctx.expect(
+            pressed && window.get_mode_index() == 1,
+            "locate-tool-follows",
+            "a press of the pill Line did not choose the tool",
+        );
+        window.invoke_mode_changed(0);
     }
-    let rig = wait_open(SecondaryWindow::Rig, true, 10);
-    ctx.expect(rig, "rig-opens", "Edit Rigs did not open the Rig window");
+    ctx.sweep_secondary(SecondaryWindow::Locate, "Locate window");
+    a_photo_row_keeps_the_keyboard(ctx);
+    the_marking_tools_are_off_while_a_job_runs(ctx);
+    a_long_message_is_shown_whole(ctx);
+    the_legend_names_the_axis(ctx);
+    let opened = open_window(ctx.app, SecondaryWindow::Rig);
+    let rig = opened.is_ok();
+    ctx.expect(rig, "rig-opens", opened.err().unwrap_or_default());
     if rig {
+        a_new_rig_is_not_picked(ctx);
         ctx.sweep_secondary(SecondaryWindow::Rig, "Rig window");
         if let Some(window) = harness_support::rig_window() {
             close_with_title_bar(window.window());
@@ -319,601 +144,528 @@ fn locate_and_rig(ctx: &mut Ctx<'_>) {
     ctx.check_health("Locate and Rig windows");
 }
 
-/// The Rough colour wizard opens from the planner, sweeps clean, and closes with the title bar.
-fn rough_color_window(ctx: &mut Ctx<'_>) {
-    use pleochroma_cut::Zoning;
+/// More Tab presses than the Locate window has controls.
+const MAX_TABS: usize = 80;
+
+/// Whether "Replace..." of the first view holds the keyboard.
+fn replace_holds_keyboard(window: &pleochroma_cut::LocateWindow) -> bool {
+    Ctx::secondary_view(SecondaryWindow::Locate).is_some_and(|view| {
+        view.by_label("Replace...")
+            .iter()
+            .any(|element| element_holds_keyboard(window, element))
+    })
+}
+
+/// A click on the photo changes its row in place, so "Replace..." keeps the keyboard.
+fn a_photo_row_keeps_the_keyboard(ctx: &mut Ctx<'_>) {
+    let Some(window) = harness_support::locate_window() else {
+        return;
+    };
+    let photo = ctx.scratch_file("locate-focus.png");
+    if let Err(error) = image::RgbImage::new(400, 300).save(&photo) {
+        ctx.expect(false, "locate-photo-fixture", format!("Could not write a photo: {error}"));
+        return;
+    }
+    harness_support::queue_picker_path(photo);
+    window.invoke_load_photo(0);
+    let shown = wait_until(Duration::from_secs(60), || window.get_has_photo());
+    ctx.expect(shown, "locate-photo-shown", "the loaded photo is not shown");
+    if !shown {
+        return;
+    }
+    pump(200);
+    let reached = (0..MAX_TABS).any(|_| {
+        keys(&window, "Tab");
+        replace_holds_keyboard(&window)
+    });
+    ctx.expect(reached, "locate-replace-reached", "Tab never reached Replace...");
+    window.invoke_canvas_clicked(0.5, 0.5);
+    pump(200);
+    ctx.expect(
+        !reached || replace_holds_keyboard(&window),
+        "locate-row-keeps-keyboard",
+        "a click on the photo took the keyboard from Replace...",
+    );
+}
+
+/// The first shown element of the Locate window whose label `wanted` accepts.
+fn locate_element(wanted: impl Fn(&str) -> bool) -> Option<ElementHandle> {
+    Ctx::secondary_view(SecondaryWindow::Locate)?
+        .elements()
+        .into_iter()
+        .find(|element| {
+            element
+                .accessible_label()
+                .is_some_and(|label| wanted(label.as_str()))
+        })
+}
+
+/// Presses the middle of that element with the pointer; false when it is not shown.
+fn press_in_locate(window: &pleochroma_cut::LocateWindow, wanted: impl Fn(&str) -> bool) -> bool {
+    let Some(element) = locate_element(wanted) else {
+        return false;
+    };
+    let (at, size) = (element.absolute_position(), element.size());
+    let position = LogicalPosition::new(
+        size.width.mul_add(0.5, at.x),
+        size.height.mul_add(0.5, at.y),
+    );
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowEvent::PointerMoved { position },
+        WindowEvent::PointerPressed { position, button },
+        WindowEvent::PointerReleased { position, button },
+    ] {
+        window.window().dispatch_event(event);
+    }
+    pump(600);
+    true
+}
+
+/// While a job runs a press on the photo marks nothing and the zoom goes on working. The
+/// photo and its point are those of the check before.
+fn the_marking_tools_are_off_while_a_job_runs(ctx: &mut Ctx<'_>) {
+    let Some(window) =
+        harness_support::locate_window().filter(pleochroma_cut::LocateWindow::get_has_photo)
+    else {
+        return;
+    };
+    let photo = |label: &str| label.starts_with("Photo, ");
+    let marks = || window.get_markers().row_count();
+    ctx.expect(marks() == 1, "locate-point-marked", "the photo does not hold one point");
+    window.invoke_mode_changed(3);
+    window.set_busy(true);
+    pump(200);
+    let pressed = press_in_locate(&window, photo) && press_in_locate(&window, |l| l == "2x");
+    ctx.expect(
+        pressed && marks() == 1 && window.get_zoom() == 2,
+        "locate-frozen-while-busy",
+        "a press marked the photo during a job, or the zoom did not answer",
+    );
+    window.set_busy(false);
+    pump(200);
+    let pressed = press_in_locate(&window, photo);
+    ctx.expect(
+        pressed && marks() == 2,
+        "locate-marks-after-the-job",
+        "a press after the job did not add the outline vertex",
+    );
+    window.set_zoom(1);
+    window.invoke_mode_changed(0);
+}
+
+/// At the minimum size a long message is shown whole, and a short one does not move the photo.
+fn a_long_message_is_shown_whole(ctx: &mut Ctx<'_>) {
+    let Some(window) = harness_support::locate_window() else {
+        return;
+    };
+    window.set_error_text("".into());
+    window.set_status_text(
+        "Marks restored. If the alignment is shown as not used, align the mesh to the rig \
+         again; otherwise press Solve to solve them again."
+            .into(),
+    );
+    pump(200);
+    ctx.sweep_secondary(SecondaryWindow::Locate, "long message");
+    // The sweep leaves the window at its default size.
+    window.window().set_size(LogicalSize::new(960.0, 560.0));
+    let photo_top = |text: &str| {
+        window.set_status_text(text.into());
+        pump(200);
+        locate_element(|label| label.starts_with("Photo, "))
+            .map(|photo| photo.absolute_position().y)
+    };
+    let (empty, short) = (photo_top(""), photo_top("Reading the photo..."));
+    ctx.expect(
+        empty.zip(short).is_some_and(|(a, b)| (a - b).abs() < 0.5),
+        "locate-message-keeps-its-line",
+        format!("the photo moved with a short message: {empty:?}, {short:?}"),
+    );
+    window.window().set_size(LogicalSize::new(1260.0, 820.0));
+    pump(200);
+}
+
+/// The legend under the photo names the purple line only while the axis is drawn.
+fn the_legend_names_the_axis(ctx: &mut Ctx<'_>) {
+    let Some(window) = harness_support::locate_window() else {
+        return;
+    };
+    window.set_axis_shown(true);
+    pump(200);
+    let named = locate_element(|label| label.ends_with("Purple: the crystal axis of the rough."));
+    ctx.expect(
+        named.is_some(),
+        "locate-legend-names-the-axis",
+        "the legend does not name the purple line",
+    );
+    window.set_axis_shown(false);
+    pump(200);
+    ctx.expect(
+        locate_element(|label| label.contains("Purple")).is_none(),
+        "locate-legend-without-axis",
+        "the legend names a purple line that is not drawn",
+    );
+}
+
+/// After New Rig the picker is empty and says that the rig is not stored, while the Locate
+/// window keeps the stored one.
+fn a_new_rig_is_not_picked(ctx: &mut Ctx<'_>) {
+    let (Some(rig), Some(locate)) = (
+        harness_support::rig_window(),
+        harness_support::locate_window(),
+    ) else {
+        return;
+    };
+    rig.invoke_save_rig();
+    pump(300);
+    rig.invoke_new_rig();
+    pump(300);
+    ctx.expect(
+        rig.get_rig_index() == -1,
+        "new-rig-not-picked",
+        format!("the rig picker shows row {} after New Rig", rig.get_rig_index()),
+    );
+    let view = Ctx::secondary_view(SecondaryWindow::Rig);
+    let said = view
+        .as_ref()
+        .is_some_and(|view| !view.by_label("New rig, not saved yet").is_empty());
+    ctx.expect(said, "new-rig-said", "nothing says that the new rig is not saved");
+    let delete = view
+        .and_then(|view| view.by_label("Delete Rig").into_iter().next())
+        .and_then(|pill| pill.accessible_enabled());
+    ctx.expect(
+        delete == Some(false),
+        "new-rig-cannot-be-deleted",
+        format!("Delete Rig is enabled: {delete:?}"),
+    );
+    ctx.expect(
+        locate.get_rig_names().row_count() == 1 && locate.get_rig_index() == 0,
+        "locate-keeps-the-stored-rig",
+        "the Locate window does not list the one stored rig as picked",
+    );
+}
+
+/// Opens the Rig window from the planner and the Locate window; `None` after a finding.
+fn opened_rig_window(ctx: &mut Ctx<'_>) -> Option<pleochroma_cut::RigWindow> {
     let ui = ctx.app.ui().clone_strong();
     ui.global::<RoughPlanModel>().invoke_open();
     let planner = wait_open(SecondaryWindow::RoughPlanner, true, 10);
     ctx.expect(planner, "planner-opens", "the Rough Planner did not open");
-    let Some(planner_window) = harness_support::rough_planner_window().filter(|_| planner) else {
+    let planner_window = harness_support::rough_planner_window().filter(|_| planner)?;
+    pump(300);
+    planner_window
+        .global::<RoughPlanModel>()
+        .invoke_locate_inclusion();
+    let locate = wait_open(SecondaryWindow::Locate, true, 10);
+    ctx.expect(locate, "locate-opens", "the Locate window did not open");
+    harness_support::locate_window()?.invoke_edit_rigs();
+    let rig = wait_open(SecondaryWindow::Rig, true, 10);
+    ctx.expect(rig, "rig-opens", "Edit Rigs did not open the Rig window");
+    harness_support::rig_window()
+}
+
+/// The Rig window asks before an edited form is replaced or a rig is deleted, and closing the
+/// program names the unsaved rig.
+fn rig_window_asks(ctx: &mut Ctx<'_>) {
+    let ui = ctx.app.ui().clone_strong();
+    let Some(rig) = opened_rig_window(ctx) else {
         return;
     };
+    rig.invoke_save_rig();
     pump(300);
-    planner_window.global::<Zoning>().invoke_open_rough_colour();
-    let opened = wait_open(SecondaryWindow::RoughColor, true, 10);
+    rig.invoke_field_edited(0, 1, "99".into());
+    rig.invoke_new_rig();
+    pump(200);
     ctx.expect(
-        opened,
-        "colour-opens",
-        "Zoning.open_rough_colour did not open the wizard",
+        rig.get_question_open(),
+        "rig-asks",
+        "New Rig with an edited form asked nothing",
     );
-    if !opened {
+    let cancel = Credit::callback("RigWindow.question_cancel");
+    rig.invoke_question_cancel();
+    pump(100);
+    cancel.judge(!rig.get_question_open() && rig.get_rig_index() == 0);
+
+    rig.invoke_new_rig();
+    pump(200);
+    let no = Credit::callback("RigWindow.question_no");
+    rig.invoke_question_no();
+    pump(200);
+    no.judge(!rig.get_question_open() && rig.get_rig_index() == -1);
+
+    rig.invoke_rig_selected(0);
+    pump(200);
+    rig.invoke_delete_rig();
+    pump(200);
+    ctx.expect(
+        rig.get_question_open(),
+        "rig-delete-asks",
+        "Delete Rig asked nothing",
+    );
+    rig.invoke_question_no();
+    pump(200);
+    ctx.expect(
+        rig.get_rig_names().row_count() == 0,
+        "rig-deleted",
+        "the rig is still listed after Delete was answered",
+    );
+
+    rig.invoke_save_rig();
+    pump(300);
+    rig.invoke_field_edited(0, 1, "99".into());
+    let yes = Credit::callback("RigWindow.question_yes");
+    rig.invoke_new_rig();
+    pump(200);
+    rig.invoke_question_yes();
+    pump(200);
+    yes.judge(!rig.get_question_open() && rig.get_rig_index() == -1);
+
+    rig.invoke_field_edited(0, 1, "98".into());
+    dialogs::request_main_close(&ui);
+    pump(300);
+    ctx.expect(
+        ui.get_close_confirm_open()
+            && ui.get_close_question().message.contains("The camera rig"),
+        "close-names-the-rig",
+        "closing did not name the unsaved rig",
+    );
+    ui.invoke_close_confirm_discard();
+    pump(300);
+    ctx.check_health("the Rig window's questions");
+}
+
+/// The Rough color wizard opens from the planner, sweeps clean, and closes with the title bar.
+fn rough_color_window(ctx: &mut Ctx<'_>) {
+    if let Err(why) = open_window(ctx.app, SecondaryWindow::RoughPlanner) {
+        ctx.expect(false, "planner-opens", why);
         return;
     }
-    coverage::record_callback("Zoning.open_rough_colour");
-    ctx.sweep_secondary(SecondaryWindow::RoughColor, "Rough colour wizard");
+    pump(300);
+    let credit = Credit::callback("Zoning.open_rough_colour");
+    let opened = open_window(ctx.app, SecondaryWindow::RoughColor);
+    credit.judge(opened.is_ok());
+    if let Err(why) = opened {
+        ctx.expect(false, "color-opens", why);
+        return;
+    }
+    ctx.sweep_secondary(SecondaryWindow::RoughColor, "Rough color wizard");
     if let Some(window) = harness_support::rough_color_window() {
         close_with_title_bar(window.window());
     }
     ctx.expect(
         !harness_support::is_window_open(SecondaryWindow::RoughColor),
-        "colour-closes",
-        "the Rough colour wizard is still open after the title-bar close",
+        "color-closes",
+        "the Rough color wizard is still open after the title-bar close",
     );
-    ctx.check_health("Rough colour wizard");
+    ctx.check_health("Rough color wizard");
 }
 
-/// The Color Pattern window opens on a seeded Watermelon pattern, sweeps clean at both sizes in
-/// each view (Slice, Crystal, the swapped pair) and with each overlay up (the Start From gallery,
-/// the Add and Layer menus, the color picker), takes edits and an undo, asks before discarding,
-/// and closes.
-fn color_pattern_window(ctx: &mut Ctx<'_>) {
-    use pleochroma_cut::ColorPatternModel;
-    let ui = ctx.app.ui().clone_strong();
-    harness_support::open_color_pattern_window(&ui);
-    let opened = wait_open(SecondaryWindow::ColorPattern, true, 10);
-    ctx.expect(
-        opened,
-        "pattern-opens",
-        "the Color Pattern window did not open",
+/// Sends Escape to the shown window `which`.
+fn press_escape(which: SecondaryWindow) {
+    if let Some(shown) = which.shown_window() {
+        // A refused chord leaves the window open, which the caller reports.
+        if uiprobe::view::press(shown.window(), "Escape").is_ok() {
+            pump(200);
+        }
+    }
+}
+
+/// The planner window, opened when it is shut.
+fn planner_window(app: &HarnessApp) -> Result<pleochroma_cut::RoughPlannerWindow, String> {
+    if harness_support::rough_planner_window().is_none() {
+        open_window(app, SecondaryWindow::RoughPlanner)?;
+        pump(300);
+    }
+    harness_support::rough_planner_window().ok_or_else(|| "the planner is gone".to_owned())
+}
+
+/// Opens `which` the way the app does and waits until it is shown.
+///
+/// A window that opens from another one opens that one first when it is shut.
+fn open_window(app: &HarnessApp, which: SecondaryWindow) -> Result<(), String> {
+    let ui = app.ui().clone_strong();
+    match which {
+        SecondaryWindow::Help => ui.global::<HelpModel>().invoke_open_context_help(),
+        SecondaryWindow::RoughPlanner => ui.global::<RoughPlanModel>().invoke_open(),
+        SecondaryWindow::RoughColor => planner_window(app)?
+            .global::<pleochroma_cut::Zoning>()
+            .invoke_open_rough_colour(),
+        SecondaryWindow::Compare => super::compare_windows::open_snapshot_compare(app)?,
+        SecondaryWindow::Locate => planner_window(app)?
+            .global::<RoughPlanModel>()
+            .invoke_locate_inclusion(),
+        SecondaryWindow::Rig => {
+            if harness_support::locate_window().is_none() {
+                open_window(app, SecondaryWindow::Locate)?;
+            }
+            harness_support::locate_window()
+                .ok_or_else(|| "the Locate window is gone".to_owned())?
+                .invoke_edit_rigs();
+        }
+        SecondaryWindow::ColorPattern => harness_support::open_color_pattern_window(&ui),
+        SecondaryWindow::MaterialReference => ui
+            .global::<pleochroma_cut::EditorModel>()
+            .invoke_open_material_reference("Diamond".into()),
+        SecondaryWindow::Paths => ui.global::<pleochroma_cut::PathsModel>().invoke_pop_out(),
+    }
+    if wait_open(which, true, 10) {
+        Ok(())
+    } else {
+        Err(format!("{} did not open", which.label()))
+    }
+}
+
+/// The second view of the Locate window is chosen with Tab and Space, and its row keeps the
+/// keyboard. Loads a photo first, which the caller looks for after Escape.
+fn choose_the_second_view(ctx: &mut Ctx<'_>) -> bool {
+    let Some(window) = harness_support::locate_window() else {
+        return false;
+    };
+    let photo = ctx.scratch_file("locate-escape.png");
+    if let Err(error) = image::RgbImage::new(400, 300).save(&photo) {
+        ctx.expect(false, "escape-photo-fixture", format!("Could not write a photo: {error}"));
+        return false;
+    }
+    harness_support::queue_picker_path(photo);
+    window.invoke_load_photo(0);
+    let loaded = wait_until(Duration::from_secs(60), || {
+        window.get_slots().row_data(0).is_some_and(|slot| {
+            slot.loaded && slot.file.as_str() == "locate-escape.png"
+        })
+    });
+    ctx.expect(loaded, "escape-photo-loaded", "the photo was not loaded");
+    let Some(second) = window.get_slots().row_data(1) else {
+        ctx.expect(false, "escape-second-view", "the rig has no second view");
+        return loaded;
+    };
+    let held = |window: &pleochroma_cut::LocateWindow| {
+        locate_element(|label| label.starts_with(second.name.as_str()))
+            .is_some_and(|row| element_holds_keyboard(window, &row))
+    };
+    let reached = (0..MAX_TABS).any(|_| {
+        keys(&window, "Tab");
+        held(&window)
+    });
+    if reached {
+        keys(&window, "Space");
+        pump(200);
+    }
+    let chosen = ctx.expect(
+        reached
+            && window.get_slots().row_data(1).is_some_and(|slot| slot.active && !slot.loaded)
+            && !window.get_has_photo()
+            && held(&window),
+        "escape-second-view",
+        "Tab and Space did not choose the empty second view and keep keyboard focus on it",
     );
-    let Some(window) = harness_support::color_pattern_window().filter(|_| opened) else {
+    loaded && chosen
+}
+
+/// Reopens Locate, verifies both views, and shows the original photo again.
+fn locate_keeps_both_views(ctx: &mut Ctx<'_>) {
+    if let Err(why) = open_window(ctx.app, SecondaryWindow::Locate) {
+        ctx.expect(false, "escape-reopen-locate", why);
+        return;
+    }
+    let Some(window) = harness_support::locate_window() else {
+        ctx.expect(false, "escape-reopen-locate", "Locate was lost after reopening");
         return;
     };
-    pump(300);
-    let model = window.global::<ColorPatternModel>();
-    ctx.sweep_secondary(SecondaryWindow::ColorPattern, "opening view");
-    // The view switch: Slice, then Crystal; Stone needs an open design and falls back to Slice
-    // without one, so only the two always-present views are asserted.
-    for (view, label) in [(1, "Slice view"), (2, "Crystal view")] {
-        model.invoke_view_changed(view);
-        pump(400);
-        ctx.expect(
-            model.get_view() == view,
-            "pattern-view-switch",
-            format!(
-                "view_changed({view}) left the stage on view {}",
-                model.get_view()
-            ),
-        );
-        ctx.sweep_secondary(SecondaryWindow::ColorPattern, label);
-    }
-    model.invoke_view_changed(1);
-    pump(200);
-    // The inset's expand button swaps the main picture with the inset one.
-    let before = model.get_view();
-    model.invoke_swap_views();
-    pump(300);
+    let slots = window.get_slots();
     ctx.expect(
-        model.get_view() != before,
-        "pattern-swap-views",
-        "swap_views left the main picture unchanged",
+        slots.row_data(1).is_some_and(|slot| slot.active && !slot.loaded)
+            && slots.row_data(0).is_some_and(|slot| {
+                !slot.active && slot.loaded && slot.file.as_str() == "locate-escape.png"
+            })
+            && !window.get_has_photo(),
+        "escape-keeps-locate-views",
+        "the empty second view or the first view's saved photo was lost after Escape",
     );
-    ctx.sweep_secondary(SecondaryWindow::ColorPattern, "swapped views");
-    model.invoke_view_changed(1);
-    pump(200);
-    pattern_gallery(ctx, &window);
-    pattern_layers(ctx, &window);
-    pattern_color_forms(ctx, &window);
-    pattern_picker(ctx, &window);
-    model.invoke_cancel();
-    pump(200);
-    ctx.expect(
-        model.get_confirm_discard(),
-        "pattern-discard-asks",
-        "Cancel with edits did not ask before discarding",
-    );
-    ctx.sweep_secondary(SecondaryWindow::ColorPattern, "discard bar");
-    model.invoke_discard_confirmed();
-    pump(300);
-    ctx.expect(
-        !harness_support::is_window_open(SecondaryWindow::ColorPattern),
-        "pattern-closes",
-        "the Color Pattern window is still open after Discard",
-    );
-    ctx.check_health("Color Pattern window");
+    window.invoke_select_view(0);
+    ctx.wait_for("the first view shows its original photo", Duration::from_secs(10), || {
+        window.get_slots().row_data(0).is_some_and(|slot| slot.active && slot.loaded)
+            && window.get_has_photo()
+    });
+    press_escape(SecondaryWindow::Locate);
 }
 
-/// The color controls of the Color Pattern window on a sapphire host: the From variant
-/// dropdown turns a picked color into a variant of the material (and says where it comes
-/// from), and "Custom color" turns it back. Convert gives a one-color (legacy) zone the
-/// host's Along and Across form. `ColorPatternModel` is on the coverage allow list
-/// (`coverage_allow.rs`): this is where `variant_picked` and `convert_legacy` are driven.
-fn pattern_color_forms(ctx: &mut Ctx<'_>, window: &pleochroma_cut::ColorPatternWindow) {
-    use pleochroma_cut::ColorPatternModel;
-    let model = window.global::<ColorPatternModel>();
-    model.invoke_select_row(0);
-    pump(200);
-    let count = slint::Model::row_count(&model.get_variant_labels());
-    ctx.expect(
-        count > 1,
-        "pattern-variants-offered",
-        "the Color Pattern window of a sapphire offers no color variant besides Custom color",
-    );
-    // A one-color (legacy) zone shows the amber notice; Convert gives it the host's form. The zone
-    // may not be legacy, in which case the callback is a no-op the window must survive.
-    let legacy = model.get_legacy_notice();
-    model.invoke_convert_legacy();
-    pump(300);
-    ctx.expect(
-        !legacy || !model.get_legacy_notice(),
-        "pattern-legacy-converted",
-        "Convert left the legacy-color notice up",
-    );
-    if count < 2 {
-        return;
-    }
-    // The last variant: the zone takes the variant's colors and says where they come from.
-    let last = i32::try_from(count).unwrap_or(2) - 1;
-    model.invoke_variant_picked(last);
-    pump(300);
-    ctx.expect(
-        model.get_variant_index() == last && !model.get_variant_caption().is_empty(),
-        "pattern-variant-picked",
-        format!("the From variant entry {last} was not the zone's variant afterwards"),
-    );
-    ctx.sweep_secondary(SecondaryWindow::ColorPattern, "From variant");
-    // Custom color turns the variant back into picked colors.
-    model.invoke_variant_picked(0);
-    pump(300);
-    ctx.expect(
-        model.get_variant_index() == 0 && model.get_variant_caption().is_empty(),
-        "pattern-variant-custom",
-        "Custom color did not turn the variant back into picked colors",
-    );
-    // Every variant of the sapphire turns into picked colors, whether or not its row form carries
-    // bands. A variant with a narrow energy band keeps its color and gets bands solved for it; a
-    // colorless one takes the host's two-color form.
-    for index in 1..count {
-        let index = i32::try_from(index).unwrap_or(0);
-        model.invoke_variant_picked(index);
+/// Every secondary window closes with Escape; Locate keeps its selection and first photo.
+fn escape_closes_every_window(ctx: &mut Ctx<'_>) {
+    for which in SecondaryWindow::ALL {
+        if let Err(why) = open_window(ctx.app, which) {
+            ctx.expect(false, "escape-opens", why);
+            continue;
+        }
         pump(150);
-        model.invoke_variant_picked(0);
-        pump(150);
-        ctx.expect(
-            model.get_variant_index() == 0,
-            "pattern-variant-each",
-            format!(
-                "Custom color on variant {index} left the zone on variant {}",
-                model.get_variant_index()
-            ),
-        );
+        let loaded = which == SecondaryWindow::Locate && choose_the_second_view(ctx);
+        let credit = match which {
+            SecondaryWindow::RoughPlanner => Some(Credit::callback("RoughPlannerWindow.close_window")),
+            SecondaryWindow::Locate => Some(Credit::callback("LocateWindow.close_window")),
+            SecondaryWindow::Rig => Some(Credit::callback("RigWindow.close_window")),
+            SecondaryWindow::RoughColor => {
+                Some(Credit::callback("RoughColourWindow.close_window"))
+            }
+            _ => None,
+        };
+        press_escape(which);
+        let closed = wait_open(which, false, 10);
+        if let Some(credit) = credit {
+            credit.judge(closed);
+        }
+        ctx.expect(closed, "escape-closes", format!("{which:?} ignored Escape"));
+        if loaded && closed {
+            locate_keeps_both_views(ctx);
+        }
     }
+    ctx.check_health("Escape in every window");
 }
 
-/// The names of the layer list, top layer first.
-fn pattern_names(model: &pleochroma_cut::ColorPatternModel<'_>) -> Vec<String> {
-    model
-        .get_zone_rows()
-        .iter()
-        .map(|row| row.name.to_string())
+/// Every secondary window with whether it is open.
+fn windows_now() -> Vec<(&'static str, bool)> {
+    SecondaryWindow::ALL
+        .into_iter()
+        .map(|which| (which.label(), harness_support::is_window_open(which)))
         .collect()
 }
 
-/// The "Start From" gallery: it opens over the window, offers the typical zoning of the sapphire
-/// and the templates. It takes a preset name, deletes the saved preset again and closes on a
-/// pick.
-/// It ends with a typical pattern in place, so the layer pass has layers to work on.
-fn pattern_gallery(ctx: &mut Ctx<'_>, window: &pleochroma_cut::ColorPatternWindow) {
-    use pleochroma_cut::ColorPatternModel;
-    let model = window.global::<ColorPatternModel>();
-    model.invoke_open_gallery();
-    pump(400);
-    ctx.expect(
-        model.get_gallery_open(),
-        "pattern-gallery-opens",
-        "open_gallery did not open the gallery",
-    );
-    // The harness material is a sapphire: its typical patterns are offered in their own section.
-    ctx.expect(
-        slint::Model::row_count(&model.get_typical_tiles()) == 3
-            && !model.get_typical_section().is_empty(),
-        "pattern-typical-offered",
-        "the gallery did not offer the three typical sapphire patterns",
-    );
-    ctx.expect(
-        slint::Model::row_count(&model.get_template_tiles()) > 0,
-        "pattern-templates-offered",
-        "the gallery offered no template",
-    );
-    ctx.sweep_secondary(SecondaryWindow::ColorPattern, "Start From gallery");
-    // The name field of "Save Current" suggests a name and goes away on cancel.
-    model.invoke_save_preset();
-    pump(200);
-    ctx.expect(
-        model.get_preset_naming() && !model.get_preset_name().is_empty(),
-        "pattern-preset-naming",
-        "Save Current did not open the name field with a suggested name",
-    );
-    ctx.sweep_secondary(SecondaryWindow::ColorPattern, "gallery preset name");
-    model.invoke_preset_name_cancelled();
-    pump(200);
-    ctx.expect(
-        !model.get_preset_naming(),
-        "pattern-preset-cancelled",
-        "the name field stayed open after it was cancelled",
-    );
-    pattern_gallery_picks(ctx, window);
-}
-
-/// The second half of the gallery pass: a saved preset's tile and its delete, then a pick from
-/// each section and a close without a pick.
-fn pattern_gallery_picks(ctx: &mut Ctx<'_>, window: &pleochroma_cut::ColorPatternWindow) {
-    use pleochroma_cut::ColorPatternModel;
-    let model = window.global::<ColorPatternModel>();
-    // Save a preset, find its tile, delete it again.
-    let name = "Harness Preset";
-    model.invoke_save_preset();
-    pump(100);
-    model.invoke_preset_name_committed(name.into());
-    pump(300);
-    let tile = model
-        .get_preset_tiles()
-        .iter()
-        .position(|tile| tile.label.as_str() == name);
-    ctx.expect(
-        tile.is_some(),
-        "pattern-preset-saved",
-        "a committed preset name did not add a preset tile",
-    );
-    if let Some(tile) = tile {
-        model.invoke_preset_delete(i32::try_from(tile).unwrap_or(0));
-        pump(300);
-        ctx.expect(
-            model
-                .get_preset_tiles()
-                .iter()
-                .all(|tile| tile.label.as_str() != name),
-            "pattern-preset-deleted",
-            "preset_delete left the preset's tile in the gallery",
-        );
-    }
-    // Picking a tile closes the gallery and is one undo step.
-    model.invoke_template_picked(0);
-    pump(300);
-    ctx.expect(
-        !model.get_gallery_open() && model.get_can_undo(),
-        "pattern-template-picked",
-        "a template pick did not close the gallery and offer Undo",
-    );
-    model.invoke_undo();
-    pump(200);
-    model.invoke_open_gallery();
-    pump(200);
-    if slint::Model::row_count(&model.get_preset_tiles()) > 0 {
-        model.invoke_preset_picked(0);
-        pump(300);
-        ctx.expect(
-            !model.get_gallery_open(),
-            "pattern-preset-picked",
-            "a preset pick did not close the gallery",
-        );
-        model.invoke_open_gallery();
-        pump(200);
-    }
-    model.invoke_typical_picked(0);
-    pump(300);
-    ctx.expect(
-        !model.get_gallery_open() && model.get_can_undo(),
-        "pattern-typical-edits",
-        "a typical pattern pick did not close the gallery and offer Undo",
-    );
-    // Close without a pick, too.
-    model.invoke_open_gallery();
-    pump(200);
-    model.invoke_close_gallery();
-    pump(200);
-    ctx.expect(
-        !model.get_gallery_open(),
-        "pattern-gallery-closes",
-        "close_gallery left the gallery open",
-    );
-}
-
-/// The layer list: select, hide, add (from the Add menu), rename, duplicate, move, reorder and
-/// delete, with the Add menu and a card's menu opened by clicking their buttons.
-fn pattern_layers(ctx: &mut Ctx<'_>, window: &pleochroma_cut::ColorPatternWindow) {
-    use super::main_window::click_in;
-    use pleochroma_cut::ColorPatternModel;
-    let model = window.global::<ColorPatternModel>();
-    let rows = |model: &pleochroma_cut::ColorPatternModel<'_>| {
-        slint::Model::row_count(&model.get_zone_rows())
-    };
-    ctx.expect(
-        rows(&model) >= 3,
-        "pattern-layers-listed",
-        "a typical pattern did not give at least two layers and the base",
-    );
-    if rows(&model) < 3 {
-        return;
-    }
-    model.invoke_select_row(1);
-    pump(200);
-    ctx.expect(
-        model.get_selected_row() == 1,
-        "pattern-select-row",
-        "select_row(1) did not select the second row",
-    );
-    // The eye hides a layer for this session only: no undo step.
-    let undo = model.get_can_undo();
-    model.invoke_toggle_hidden(0);
-    pump(200);
-    ctx.expect(
-        model
-            .get_zone_rows()
-            .row_data(0)
-            .is_some_and(|row| row.hidden)
-            && model.get_can_undo() == undo,
-        "pattern-hide-layer",
-        "toggle_hidden did not hide the top layer without an undo step",
-    );
-    ctx.sweep_secondary(SecondaryWindow::ColorPattern, "hidden layer");
-    model.invoke_toggle_hidden(0);
-    pump(200);
-    ctx.expect(
-        model
-            .get_zone_rows()
-            .row_data(0)
-            .is_some_and(|row| !row.hidden),
-        "pattern-show-layer",
-        "a second toggle_hidden did not show the top layer again",
-    );
-    // Add from the Add menu: click "Add", look at the menu, click its first shape.
-    let before = rows(&model);
-    if model.get_can_add_zone() {
-        if let Some(view) = ctx.secondary_view(SecondaryWindow::ColorPattern) {
-            let opened = click_in(&view, "Add");
-            pump(200);
-            ctx.expect(opened, "pattern-add-button", "the Add button was not found");
-            ctx.sweep_secondary(SecondaryWindow::ColorPattern, "Add menu");
-            let shape = model
-                .get_shape_options()
-                .row_data(0)
-                .map_or_default(|shape| shape.to_string());
-            if let Some(view) = ctx.secondary_view(SecondaryWindow::ColorPattern) {
-                // The Advanced shape row carries the same names as radio buttons, ahead of the
-                // menu in document order: take the menu entry, which is a button.
-                let added = click_button_in(&view, &shape);
-                pump(300);
-                ctx.expect(
-                    added && rows(&model) == before + 1 && model.get_selected_row() == 0,
-                    "pattern-add-menu",
-                    format!("the Add menu's '{shape}' did not add a selected top layer"),
-                );
-            }
-        }
-    } else {
-        ctx.expect(
-            !model.get_add_zone_hint().is_empty(),
-            "pattern-add-hint",
-            "a full pattern gave no reason why Add is off",
-        );
-    }
-    model.invoke_add_zone(1);
-    pump(200);
-    // Rename, then duplicate when there is room.
-    model.invoke_rename_row(0, "Harness Core".into());
-    pump(200);
-    ctx.expect(
-        pattern_names(&model)
-            .first()
-            .is_some_and(|name| name == "Harness Core"),
-        "pattern-rename",
-        "rename_row did not rename the top layer",
-    );
-    let count = rows(&model);
-    if model.get_can_add_zone() {
-        model.invoke_duplicate_row(0);
-        pump(200);
-        ctx.expect(
-            rows(&model) == count + 1,
-            "pattern-duplicate",
-            "duplicate_row did not add a layer",
-        );
-    }
-    pattern_layer_moves(ctx, window);
-}
-
-/// Activates the first button (not a radio button or tab of the same name) labelled `label`.
-fn click_button_in(view: &crate::support::WindowView, label: &str) -> bool {
-    let target = view
-        .by_label(label)
-        .into_iter()
-        .find(|e| e.accessible_role() == Some(uiprobe::AccessibleRole::Button));
-    target.is_some_and(|element| {
-        element.invoke_accessible_default_action();
-        true
-    })
-}
-
-/// The second half of the layer pass: the card menu's Move Down, then move, reorder and delete
-/// through the model callbacks.
-fn pattern_layer_moves(ctx: &mut Ctx<'_>, window: &pleochroma_cut::ColorPatternWindow) {
-    use super::main_window::click_in;
-    use pleochroma_cut::ColorPatternModel;
-    let model = window.global::<ColorPatternModel>();
-    let rows = |model: &pleochroma_cut::ColorPatternModel<'_>| {
-        slint::Model::row_count(&model.get_zone_rows())
-    };
-    let names = pattern_names(&model);
-    if let Some(view) = ctx.secondary_view(SecondaryWindow::ColorPattern) {
-        let opened = click_in(&view, "Layer menu");
-        pump(200);
-        ctx.expect(
-            opened,
-            "pattern-card-menu",
-            "a card's Layer menu button was not found",
-        );
-        ctx.sweep_secondary(SecondaryWindow::ColorPattern, "Layer menu");
-        if let Some(view) = ctx.secondary_view(SecondaryWindow::ColorPattern) {
-            click_in(&view, "Move Down");
-            pump(300);
-        }
-        ctx.expect(
-            pattern_names(&model).get(1) == names.first(),
-            "pattern-move-menu",
-            "the Layer menu's Move Down did not move the top layer below the second one",
-        );
-    }
-    let names = pattern_names(&model);
-    model.invoke_move_row(1, -1);
-    pump(200);
-    ctx.expect(
-        pattern_names(&model).first() == names.get(1),
-        "pattern-move-up",
-        "move_row(1, -1) did not move the second layer to the top",
-    );
-    let names = pattern_names(&model);
-    model.invoke_reorder_row(0, 1);
-    pump(200);
-    ctx.expect(
-        pattern_names(&model).get(1) == names.first(),
-        "pattern-reorder",
-        "reorder_row(0, 1) did not drop the top layer on the second row",
-    );
-    // The base can neither be moved nor deleted.
-    let last = i32::try_from(rows(&model)).unwrap_or(1) - 1;
-    let base_rows = rows(&model);
-    model.invoke_delete_row(last);
-    pump(200);
-    ctx.expect(
-        rows(&model) == base_rows,
-        "pattern-base-stays",
-        "delete_row removed the base layer",
-    );
-    model.invoke_delete_row(0);
-    pump(200);
-    ctx.expect(
-        rows(&model) == base_rows - 1,
-        "pattern-delete",
-        "delete_row did not remove the top layer",
-    );
-    ctx.sweep_secondary(SecondaryWindow::ColorPattern, "layers edited");
-}
-
-/// The color picker popover: it opens on a tile of the selected layer, takes the L, C and H
-/// fields, plane and hue-strip drags, a hex value and a variant chip, cancels without a change,
-/// and applies as one undo step.
-fn pattern_picker(ctx: &mut Ctx<'_>, window: &pleochroma_cut::ColorPatternWindow) {
-    use pleochroma_cut::ColorPatternModel;
-    let model = window.global::<ColorPatternModel>();
-    model.invoke_select_row(0);
-    pump(200);
-    let Some(slot) = model.get_color_tiles().row_data(0).map(|tile| tile.slot) else {
-        ctx.expect(
-            false,
-            "pattern-tiles",
-            "the selected layer offered no color tile",
-        );
-        return;
-    };
-    model.invoke_open_picker(slot);
-    pump(500);
-    ctx.expect(
-        model.get_picker_open() && !model.get_picker_title().is_empty(),
-        "pattern-picker-opens",
-        "open_picker did not open the picker with a title",
-    );
-    ctx.sweep_secondary(SecondaryWindow::ColorPattern, "color picker");
-    model.invoke_picker_lch_changed(60.0, 40.0, 200.0);
-    pump(300);
-    ctx.expect(
-        (model.get_picker_l() - 60.0).abs() < 1.0,
-        "pattern-picker-lightness",
-        format!(
-            "picker_lch_changed left the lightness at {}",
-            model.get_picker_l()
-        ),
-    );
-    // A drag on the plane and on the hue strip: down, move, up.
-    for phase in 0..3 {
-        model.invoke_picker_plane_pointer(0.3, 0.4, phase);
-    }
-    for phase in 0..3 {
-        model.invoke_picker_hue_pointer(0.5, phase);
-    }
-    pump(300);
-    ctx.expect(
-        model.get_picker_open(),
-        "pattern-picker-drags",
-        "a drag on the picker's plane or hue strip closed it",
-    );
-    model.invoke_picker_hex_committed("#3366aa".into());
-    pump(300);
-    ctx.expect(
-        !model.get_picker_hex().is_empty(),
-        "pattern-picker-hex",
-        "a committed hex value left the picker's hex field empty",
-    );
-    if slint::Model::row_count(&model.get_picker_variants()) > 0 {
-        model.invoke_picker_variant_picked(0);
-        pump(300);
-    }
-    model.invoke_picker_cancelled();
-    pump(200);
-    ctx.expect(
-        !model.get_picker_open(),
-        "pattern-picker-cancels",
-        "picker_cancelled left the picker open",
-    );
-    // Open again, change the color and apply once the solve is through.
-    model.invoke_open_picker(slot);
-    pump(500);
-    model.invoke_picker_lch_changed(45.0, 55.0, 20.0);
-    pump(800);
-    model.invoke_picker_applied();
-    pump(400);
-    ctx.expect(
-        !model.get_picker_open() && model.get_can_undo(),
-        "pattern-picker-applies",
-        "picker_applied did not close the picker with an undo step",
-    );
-}
-
-/// Help and the Rough Planner are open; closing the main window (the title-bar request, with the
-/// close guard answered Discard if it appears) leaves no secondary window open.
+/// Closing the main window closes every other window of the app. All nine are open before:
+/// Compare on an edited design, Locate and Camera Rig from the planner.
 fn closing_main_closes_all(ctx: &mut Ctx<'_>) {
-    let ui = ctx.app.ui().clone_strong();
-    ui.global::<HelpModel>().invoke_open_context_help();
-    ui.global::<RoughPlanModel>().invoke_open();
-    let both = wait_until(Duration::from_secs(10), || {
-        harness_support::is_window_open(SecondaryWindow::Help)
-            && harness_support::is_window_open(SecondaryWindow::RoughPlanner)
-    });
-    ctx.expect(
-        both,
-        "windows-open",
-        "Help and the Rough Planner did not both open",
-    );
-    dialogs::request_main_close(&ui);
-    if ui.get_close_confirm_open() {
-        ui.invoke_close_confirm_discard();
+    for which in SecondaryWindow::ALL {
+        if let Err(why) = open_window(ctx.app, which) {
+            ctx.expect(false, "windows-open", why);
+            return;
+        }
     }
-    pump(400);
+    let missing = not_open(&windows_now());
+    if !ctx.expect(
+        missing.is_none(),
+        "windows-open",
+        missing.unwrap_or_default(),
+    ) {
+        return;
+    }
+    let ui = ctx.app.ui().clone_strong();
+    dialogs::request_main_close(&ui);
+    pump(200);
     ctx.expect(
-        !ui.window().is_visible(),
+        ui.get_close_confirm_open(),
+        "close-asks",
+        "closing did not ask about the edited design",
+    );
+    ui.invoke_close_confirm_discard();
+    let hidden = wait_until(Duration::from_secs(10), || !ui.window().is_visible());
+    ctx.expect(
+        hidden,
         "main-closes",
         "the main window is still visible after the close request",
     );
-    let open: Vec<String> = ALL_WINDOWS
-        .iter()
-        .filter(|w| harness_support::is_window_open(**w))
-        .map(|w| format!("{w:?}"))
-        .collect();
+    pump(400);
+    let left = left_open(&windows_now());
     ctx.expect(
-        open.is_empty(),
+        left.is_none(),
         "secondary-windows-closed",
-        format!("secondary windows still open after the main window closed: {open:?}"),
+        left.unwrap_or_default(),
     );
     ctx.check_health("closing the main window");
 }

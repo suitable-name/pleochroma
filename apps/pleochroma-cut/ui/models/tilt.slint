@@ -1,15 +1,40 @@
-import { ViewportModel } from "viewport.slint";
+import { GuideModel } from "guide.slint";
+import { Theme } from "../theme.slint";
+
+// One further curve of the four-axis sweep, in percent: the values of the four axes (181 tilts
+// each, -90 to +90 degrees; -1 is a tilt without a reading, table curves only) and `strokes`, the
+// curve of each axis cut into its own line style, with a gap where there is no reading. `dash`
+// names that style: 0 solid, 1 dashed, 2 long dashes, 3 wide dashes, 4 short dashes, 5 dotted
+// (`gui::tilt::extras`).
+export struct TiltExtraCurve {
+    values: [[float]],
+    strokes: [string],
+    dash: int,
+}
+
+// The twelve further curves the chart can draw. The copied table has four more columns, which
+// stay in Rust. All are empty until a sweep of the stone on screen has finished.
+export struct TiltExtraCurves {
+    head_shadow: TiltExtraCurve,
+    open_brilliance: TiltExtraCurve,
+    other_brilliance: TiltExtraCurve,
+    other_windowing: TiltExtraCurve,
+    other_extinction: TiltExtraCurve,
+    even_brightness: TiltExtraCurve,
+    fading_brightness: TiltExtraCurve,
+    table_brilliance: TiltExtraCurve,
+    table_windowing: TiltExtraCurve,
+    table_head_shadow: TiltExtraCurve,
+    even_table_brightness: TiltExtraCurve,
+    fading_table_brightness: TiltExtraCurve,
+}
+
+// The smallest tilt at which the stone windows: not known, never up to 90 degrees, or reached
+// at `tilt_to_window_deg`.
+export enum TiltToWindowState { unavailable, never, crossed }
 
 export global TiltModel {
     in-out property <bool> dialog_open: false;
-
-    in property <[float]> graph_brilliance: [20.0, 25.0, 32.0, 42.0, 50.0, 58.0, 65.0, 72.0, 78.0, 82.0, 84.0, 85.0, 84.0, 82.0, 80.0, 76.0, 70.0, 62.0, 50.0];
-    in property <[float]> graph_extinction: [65.0, 58.0, 50.0, 40.0, 32.0, 25.0, 18.0, 14.0, 10.0, 8.0, 6.0, 5.0, 6.0, 7.0, 9.0, 12.0, 18.0, 26.0, 38.0];
-    in property <[float]> graph_windowing: [40.0, 35.0, 28.0, 20.0, 15.0, 10.0, 8.0, 6.0, 5.0, 4.0, 4.0, 5.0, 6.0, 8.0, 10.0, 14.0, 18.0, 24.0, 30.0];
-
-    in property <string> graph_brilliance_path: "";
-    in property <string> graph_extinction_path: "";
-    in property <string> graph_windowing_path: "";
 
     in property <[[float]]> graph_brilliance_extra_axes: [];
     in property <[[float]]> graph_extinction_extra_axes: [];
@@ -18,32 +43,50 @@ export global TiltModel {
     in property <[string]> graph_extinction_extra_paths: [];
     in property <[string]> graph_windowing_extra_paths: [];
     in property <bool> extra_axes_loading: false;
-    in property <float> cam_pitch_deg: 45.0;
+    // Why the last sweep gave no curves; empty otherwise.
+    in property <string> curves_problem: "";
+    // What the same sweep yields besides the three curves (`gui::tilt::extras`).
+    in property <TiltExtraCurves> extra_curves;
+    in property <TiltToWindowState> tilt_to_window_state: TiltToWindowState.unavailable;
+    // Unrounded degrees, 0 to 90; means something only while the state is `crossed`.
+    in property <float> tilt_to_window_deg: 0;
+    // The badge's words for the two values above, empty while not known.
+    pure callback tilt_to_window_text(TiltToWindowState, float) -> string;
 
-    in property <string> cached_curve_material: "";
-    pure callback is_cached_curve_material_stale(string, string) -> bool;
-    callback rerender_curve_with_current_material();
+    // The material the curves on screen were swept in; empty while there are none.
+    in property <string> curves_material: "";
+    // Sweeps the curves again, also when they describe the loaded stone already.
+    callback recompute_curves();
 
-    // True when the geometry, material or light the curves were swept against no longer matches
-    // the loaded ones (`gui::tilt::tilt_profile`'s `AxesCacheKey` comparison). Unlike
-    // `cached_curve_material`, which only compares the material of a cached preview image.
-    // `performance_graph_dialog.slint` shows it as a `StaleBadge` with "Recompute".
+    // True when the stone or its material is not the one the curves were swept for
+    // (`gui::tilt::tilt_profile`, `AxesCacheKey`). The light of the picture is no part of it: the
+    // curves are scored under the fixed tilt standard. `performance_graph_dialog.slint` shows it
+    // as a `StaleBadge` with "Recompute".
     in property <bool> curves_stale: false;
 
     in property <image> hover_preview_image;
     in property <bool> hover_ready: false;
+    // A picture is being traced. When this and `hover_ready` are both false, `hover_status` says
+    // why there is none.
+    in property <bool> hover_pending: false;
     in property <string> hover_status: "";
     in-out property <bool> hover_diagnostics: false;
     in-out property <bool> hover_inspect: false;
-    in-out property <int> hover_axis: 0;
-    in-out property <float> hover_tilt: 0;
+    in property <int> hover_axis: 0;
+    in property <float> hover_tilt: 0;
+    // The tilt chosen on the chart, -90 to 90. The inspection shows it.
+    in-out property <float> chosen_tilt: 0;
+    // The dialog closed: the picture and the inspection end.
     callback cancel_hover();
+    // Closing abandons the sweep in flight and keeps curves that already landed.
+    callback cancel_sweep();
     // Closing the dialog keeps the video section's values for the next start of the app
     // (`gui::tilt::video_export`, `output_defaults::remember_tilt`).
     callback dialog_closed();
     changed dialog_open => {
         if !dialog_open {
             cancel_hover();
+            cancel_sweep();
             dialog_closed();
         }
     }
@@ -53,18 +96,80 @@ export global TiltModel {
     callback request_tilt_profile_axes();
     callback copy_curve_data();
 
-    // The Tilt Curve button's open/close sequence with its stale-cache check, shared by the viewport
-    // toolbar (`solid_viewport.slint`) and the command bar. A `function`
-    // rather than a `callback`: its body lives here and no Rust handler is needed.
+    // Opens the dialog and asks for its curves (`gui::tilt::tilt_profile` sweeps only when the
+    // stone or its material changed). Open already: nothing changes.
+    public function open_dialog() {
+        if root.dialog_open { return; }
+        root.dialog_open = true;
+        root.request_tilt_profile_axes();
+    }
+    // The "Tilt Chart" buttons' open and close. A `function` rather than a `callback`: its body
+    // lives here and no Rust handler is needed.
     public function toggle_dialog() {
-        dialog_open = !dialog_open;
-        if dialog_open {
-            if cached_curve_material != "" && is_cached_curve_material_stale(cached_curve_material, ViewportModel.material_options[ViewportModel.selected_material_index]) {
-                rerender_curve_with_current_material();
-            } else {
-                request_tilt_profile_axes();
-            }
-        }
+        if root.dialog_open { root.dialog_open = false; } else { root.open_dialog(); }
+    }
+}
+
+// One curve the dialog's four Advanced switches can add: its legend and hover name, whether
+// its switch shows it, the channel whose pill hides it too (-1 none, 0 Brilliance, 1 Windowing,
+// 2 Extinction), its color and the legend column it stands in.
+export struct TiltOverlayCurve {
+    name: string,
+    shown: bool,
+    channel: int,
+    ink: color,
+    column: int,
+    curve: TiltExtraCurve,
+}
+
+// The added curves of the tilt dialog. `curves` is the one binding of a series to its name,
+// color and switch: the chart, the legend and the hover card all read it.
+export global TiltOverlayModel {
+    in-out property <bool> head_shadow_on: false;
+    in-out property <bool> motions_on: false;
+    in-out property <bool> skies_on: false;
+    in-out property <bool> table_on: false;
+
+    // Whether the sweep on screen holds the further curves.
+    out property <bool> available: TiltModel.extra_curves.head_shadow.strokes.length >= 4;
+    // Whether the switches act: Advanced interface and a sweep with the further curves.
+    out property <bool> live: GuideModel.shows_advanced() && root.available;
+    // Whether any switch is on and acts.
+    out property <bool> drawing: root.live
+        && (root.head_shadow_on || root.motions_on || root.skies_on || root.table_on);
+    out property <bool> motions_drawn: root.live && root.motions_on;
+
+    property <bool> head: root.live && root.head_shadow_on;
+    property <bool> motions: root.live && root.motions_on;
+    property <bool> skies: root.live && root.skies_on;
+    property <bool> table: root.live && root.table_on;
+
+    out property <[TiltOverlayCurve]> curves: [
+        { name: "Head Shadow", shown: root.head, channel: -1, ink: Theme.chart-head-shadow, column: 0, curve: TiltModel.extra_curves.head_shadow },
+        { name: "Brilliance, walk-around", shown: root.motions, channel: 0, ink: Theme.accent-cyan, column: 0, curve: TiltModel.extra_curves.other_brilliance },
+        { name: "Windowing, walk-around", shown: root.motions, channel: 1, ink: Theme.accent-amber, column: 0, curve: TiltModel.extra_curves.other_windowing },
+        { name: "Extinction, walk-around", shown: root.motions, channel: 2, ink: Theme.chart-extinction, column: 0, curve: TiltModel.extra_curves.other_extinction },
+        { name: "Brilliance, no head", shown: root.skies, channel: -1, ink: Theme.chart-open-sky, column: 1, curve: TiltModel.extra_curves.open_brilliance },
+        { name: "Brightness, even dome, 10° head", shown: root.skies, channel: -1, ink: Theme.chart-even-sky, column: 1, curve: TiltModel.extra_curves.even_brightness },
+        { name: "Brightness, fading dome, 10° head", shown: root.skies, channel: -1, ink: Theme.chart-fading-sky, column: 1, curve: TiltModel.extra_curves.fading_brightness },
+        { name: "Brilliance, table", shown: root.table, channel: 0, ink: Theme.accent-cyan, column: 0, curve: TiltModel.extra_curves.table_brilliance },
+        { name: "Windowing, table", shown: root.table, channel: 1, ink: Theme.accent-amber, column: 0, curve: TiltModel.extra_curves.table_windowing },
+        { name: "Head Shadow, table", shown: root.table && root.head, channel: -1, ink: Theme.chart-head-shadow, column: 1, curve: TiltModel.extra_curves.table_head_shadow },
+        { name: "Brightness, even dome, table", shown: root.table && root.skies, channel: -1, ink: Theme.chart-even-sky, column: 1, curve: TiltModel.extra_curves.even_table_brightness },
+        { name: "Brightness, fading dome, table", shown: root.table && root.skies, channel: -1, ink: Theme.chart-fading-sky, column: 1, curve: TiltModel.extra_curves.fading_table_brightness },
+    ];
+
+    // Whether the pill of `channel` leaves its curves drawn.
+    public pure function channel_on(channel: int, brilliance: bool, windowing: bool, extinction: bool) -> bool {
+        return channel == 0 ? brilliance : channel == 1 ? windowing : channel == 2 ? extinction : true;
+    }
+
+    // All four switches off: on each opening of the dialog and on leaving Advanced.
+    public function reset() {
+        root.head_shadow_on = false;
+        root.motions_on = false;
+        root.skies_on = false;
+        root.table_on = false;
     }
 }
 
@@ -77,32 +182,39 @@ export struct TiltPosePreview {
     end: image,
 }
 
+// The values of the video section that the Simple interface hides.
+export struct HiddenTiltVideoValues { color_space_index: int, bounce_index: int, transfer_index: int, uses_coordinator: bool, filename_template: string }
+
 // Settings and progress for a tilt-performance video (one rendered frame per swept angle,
 // muxed into a video): the collapsible "Export tilt video" section of
-// `performance_graph_dialog.slint`. The `in-out` properties persist across dialog re-opens in
-// the session, like `ExportModel`'s quality settings. The section's expanded state and the
-// large-run confirmation live on the dialog (`PerformanceGraphDialog.video_export_expanded`,
-// `confirmed_large_run`) and reset each time it opens.
+// `performance_graph_dialog.slint`. The values are kept in the settings file
+// (`gui::render::output_defaults`) and are there again at the next start. The section's expanded
+// state and the large-run confirmation live on the dialog
+// (`PerformanceGraphDialog.video_export_expanded`, `confirmed_request`) and reset each time it
+// opens.
 export global TiltVideoExportModel {
     // Renderer: 0 Path-Traced, 1 Ray-Traced. AA applies only to Ray-Traced.
     in-out property <int> engine_index: 0;
     in-out property <int> ray_taps: 16;
     in-out property <bool> ray_fire: true;
-    // Sweep: start and end in whole degrees (`SpinBox`, bound directly as `int`). The step is a
-    // fractional degree value from a `LineEdit`, clamped in Rust to
-    // `gui::tilt::video_export::params::{MIN_STEP_DEG, MAX_STEP_DEG}` (0.01..=5.0).
+    // Sweep: start and end in whole degrees (`SpinBox`, bound directly as `int`). The step is the
+    // text of its field, from 0.01 to 5 degrees; Rust reads it where it uses it
+    // (`params::step_of_text`), so no second value can be old.
     in-out property <int> start_angle_deg: -90;
     in-out property <int> end_angle_deg: 90;
-    in-out property <float> step_deg: 1.0;
-    // Parses and clamps the step text. Slint has no string-to-float parse, so Rust does it
-    // (`params::clamp_step_deg`). A value that does not parse gives `1.0`, as a non-finite one
-    // does.
-    pure callback parse_step_deg(string) -> float;
+    // The step as typed. Rust reads it.
+    in-out property <string> step_text: "1";
+    // The step field has the keyboard.
+    in-out property <bool> step_held: false;
+    // The sentence that names the range when a text is no step, else empty.
+    pure callback step_problem(string) -> string;
+    // The step a text means, in degrees; 0 when it is none. The step chips of both tilt video dialogs ask it.
+    pure callback step_value(string) -> float;
     // The axes the video shows, in click order, which is the order it shows them: indices of the
     // chart's axes (0: 0°, 1: 45°, 2: 90°, 3: 135°), each at most once. Empty means the chart's
     // selected axis alone. One axis is one Start -> End pass; several rock through face-up in
     // turn, 0 -> End -> Start -> 0 each, with no cut (`params::frame_poses`). Rust writes it.
-    in-out property <[int]> video_axes: [];
+    in property <[int]> video_axes: [];
     // Clicks an axis chip: adds it last, or removes it and moves the later ones up.
     callback toggle_video_axis(int);
     // "Turn Stone 90°": turns every frame and the Start and End pictures a quarter turn, so a long
@@ -111,7 +223,16 @@ export global TiltVideoExportModel {
     // The Start and End pictures of every axis, drawn by Rust after
     // `request_pose_previews(chart_axis)`.
     in property <[TiltPosePreview]> pose_previews: [];
+    // Why the pictures above are missing: the picture size is over the rasterizer's limit, the
+    // drawing thread could not start, or the drawing failed; empty when they drew.
+    in property <string> pose_preview_note: "";
     callback request_pose_previews(int);
+    // The square one Start or End picture fits into.
+    out property <length> pose_edge: 120px;
+    // What ffmpeg can make of the video, empty when it can make an MP4.
+    in property <string> encoder_note: "";
+    // Asks once whenever the section is unfolded.
+    callback check_encoder();
     in-out property <int> fps_index: 1; // 0: 24fps, 1: 30fps, 2: 60fps
 
     // Resolution: an index into `params::RESOLUTION_PRESETS` (7 square, then 5 16:9 presets from
@@ -123,6 +244,9 @@ export global TiltVideoExportModel {
     // The index that means "Custom" (`params::CUSTOM_RESOLUTION_INDEX`), so the combo never keeps
     // a second copy of the preset table's length.
     pure callback custom_resolution_index() -> int;
+    // What to say under the resolution (preset, custom width, custom height): a sentence when
+    // the MP4 is written smaller than the frames, else empty (`params::size_note`).
+    pure callback video_size_note(int, int, int) -> string;
 
     // Quality: the same controls as `export_dialog.slint` (samples, bounce ladder, color space),
     // kept as this dialog's own state so tuning a video never changes the still-image settings.
@@ -132,8 +256,11 @@ export global TiltVideoExportModel {
     // it from the last-used value (`AppSettings::output.tilt_video`) at start-up and writes it
     // back when a video starts.
     in-out property <int> selected_bounce_index: 2;
-    // "Transfer": 0 = Full data, 1 = Final picture only (one PNG per frame from the remote; local
-    // lanes stay idle). Seeded from the last-used choice, or the remote's default before one was
+    in property <int> custom_bounces: 12;
+    // "Transfer": 0 = Full data, 1 = Final picture only (one PNG per frame from the remote; this
+    // computer's idle CPU and GPU still trace a share while
+    // `SettingsModel.contribute_to_final_picture` is on, the default). Seeded from the
+    // last-used choice, or the remote's default before one was
     // made. Shown only while a remote is configured (`RemoteWorkerModel.availability.configured`).
     in-out property <int> transfer_index: 0;
     // "Compute": 0 = Local only, 1 = Remote only, 2 = Local + Remote (the still-image export's
@@ -150,7 +277,10 @@ export global TiltVideoExportModel {
     // Folder name for the template (first argument). The second is the dialog's
     // `selected_axis_index` (kept in Slint, see `performance_graph_dialog.slint`), the third
     // `video_axes`; the preview matches what Start Video Export would run.
-    pure callback preview_video_folder_name(string, int, [int]) -> string;
+    // The name follows every setting by itself: Rust reads the properties while the text is
+    // computed, and Slint notes each of them. `video_axes` is passed because a list that changes
+    // in place is seen only through `tracked_rows`. The request key is not read.
+    pure callback preview_video_folder_name(string, int, [int], string) -> string;
 
     // Overlay: which swept metrics are drawn into each frame. Brilliance, windowing and extinction
     // are the curve's own channels. Tilt brilliance is the axis's mean over the sweep, a different
@@ -164,7 +294,8 @@ export global TiltVideoExportModel {
     in-out property <bool> metric_angle: true;
 
     // Encoding: PNG frames are always written, then muxed into an MP4 (ffmpeg on PATH) or a GIF
-    // (fallback). With `keep_frames` off (the default) the PNGs are deleted after a successful run.
+    // (fallback). With `keep_frames` off (the default) the PNGs are deleted once an MP4 in full
+    // size is written; else they stay.
     in-out property <bool> keep_frames: false;
 
     // "Stone Shadow" and "Tray Reflection" in every frame, both off by default: a tilt video shows
@@ -185,22 +316,26 @@ export global TiltVideoExportModel {
     // job's `keep_path_cache`). It stands in for the still export's "Keep for Re-Renders".
     in-out property <bool> path_cache: false;
     in-out property <bool> keep_video_cache: false;
-    // Whether the path cache and beam tracing can be used at all, as in `ExportModel`: Rust sets
-    // both at start-up, `false` under exit collection.
+    // Whether the path cache can be used at all, as in `ExportModel`: Rust sets it at start-up,
+    // `false` under exit collection.
     in property <bool> path_cache_available: true;
-    in property <bool> beam_available: true;
-
-    // "Beam Tracing (Faceted Stones)" for every frame, as in `ExportModel`. Every frame is a new
-    // pose, so each builds its own beams.
-    in-out property <bool> beam: false;
 
     // Frame count estimate: a pure callback into `params::frame_count`, not reimplemented in
-    // Slint, so the number shown never disagrees with the frames rendered. The fourth argument
-    // is `video_axes`.
-    pure callback frame_count(float, float, float, [int]) -> int;
+    // Slint, so the number shown never disagrees with the frames rendered. The third argument
+    // is the step text, the fourth `video_axes`. 0 for a text that is no step.
+    pure callback frame_count(float, float, string, [int]) -> int;
     // How many of those frames are rendered: a rocking video shows every angle again on its
-    // way back, and those frames are copies (`params::rendered_pose_count`).
-    pure callback rendered_frame_count(float, float, float, [int]) -> int;
+    // way back, and those frames are copies (`params::rendered_pose_count`, which counts without
+    // listing the frames). 0 for a text that is no step.
+    pure callback rendered_frame_count(float, float, string, [int]) -> int;
+    // Every setting that shapes the run, as one text, for the chart's axis given. A change of any
+    // of them changes it.
+    pure callback run_key(int) -> string;
+    // Whether a run of so many frames asks before it starts.
+    pure callback asks_first(int) -> bool;
+    // Whether a value the Simple interface hides is off its default.
+    // `video_export::advanced_in_use` decides.
+    pure callback advanced_in_use(HiddenTiltVideoValues) -> bool;
     // Rough per-frame render time in seconds. 0.0 means no estimate yet (no frame has landed in
     // this session or a prior one), not instant.
     in property <float> last_frame_seconds: 0.0;
@@ -210,6 +345,8 @@ export global TiltVideoExportModel {
     in property <float> progress: 0.0; // 0.0..=1.0
     in property <int> current_frame: 0;
     in property <int> total_frames: 0;
+    // The frames are done and are being joined; `progress` counts the encode.
+    in property <bool> encoding: false;
     // A short "about N s/min/h left" reading alongside `progress`'s percentage --
     // `""` while there isn't yet enough history for an estimate (see
     // `gui::progress_eta::EtaEstimator`), never a raw seconds count.

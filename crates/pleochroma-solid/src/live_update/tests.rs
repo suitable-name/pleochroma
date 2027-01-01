@@ -2,48 +2,47 @@
 
 use super::*;
 use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
-use std::cell::Cell;
 
-/// Always reports `0.0` -- for every test whose branch never reaches the
-/// [`DirtySolver`] call at all (so the clock value is irrelevant), plus the
-/// "resolves within budget" case (`elapsed` is then always `0 <= budget`).
-struct ZeroClock;
+mod basis_tests;
+mod outcome_tests;
 
-impl Clock for ZeroClock {
-    fn now_ms(&self) -> f64 {
-        0.0
+/// The plan of the finished stone: [`plan_preview_limited`] at [`CutLimit::Finished`].
+fn plan_preview(
+    design: &Design,
+    last_solved: Option<&[SolvedTier]>,
+    dirty: &BTreeSet<usize>,
+    solver: &dyn DirtySolver,
+) -> PreviewPlan {
+    plan_limited(design, last_solved, dirty, solver, CutLimit::Finished)
+}
+
+/// The basis a caller of the old `(last_solved, dirty)` pair meant: no masts is a full
+/// solve, masts with nothing dirty are the masts of this design, masts with a dirty set are a
+/// chain.
+fn basis_of<'a>(
+    last_solved: Option<&'a [SolvedTier]>,
+    dirty: &'a BTreeSet<usize>,
+) -> PlanBasis<'a> {
+    match last_solved {
+        None => PlanBasis::FullSolve,
+        Some(masts) if dirty.is_empty() => PlanBasis::Current(masts),
+        Some(previous) => PlanBasis::Chain { previous, dirty },
     }
 }
 
-/// Reports `0.0` on its first call and `after_ms` on every call after --
-/// simulates a slow [`DirtySolver::resolve_dirty`] without a real
-/// `std::thread::sleep` (this crate must stay thread-free; see the crate
-/// README). [`plan_preview`] reads the clock exactly once immediately before
-/// and once immediately after the solver call, so two canned readings are
-/// exactly what it needs.
-struct JumpClock {
-    calls: Cell<u32>,
-    after_ms: f64,
+/// [`plan_preview_limited`] with the masts and the dirty set the way the tests spell them
+/// ([`basis_of`]).
+fn plan_limited(
+    design: &Design,
+    last_solved: Option<&[SolvedTier]>,
+    dirty: &BTreeSet<usize>,
+    solver: &dyn DirtySolver,
+    limit: CutLimit,
+) -> PreviewPlan {
+    plan_preview_limited(design, basis_of(last_solved, dirty), solver, limit)
 }
 
-impl JumpClock {
-    const fn new(after_ms: f64) -> Self {
-        Self {
-            calls: Cell::new(0),
-            after_ms,
-        }
-    }
-}
-
-impl Clock for JumpClock {
-    fn now_ms(&self) -> f64 {
-        let call = self.calls.get();
-        self.calls.set(call + 1);
-        if call == 0 { 0.0 } else { self.after_ms }
-    }
-}
-
-/// Proves a branch of [`plan_preview`] never falls through to `resolve_dirty`.
+/// Proves a branch of [`plan_preview_limited`] never falls through to `resolve_dirty`.
 struct PanicSolver;
 
 impl DirtySolver for PanicSolver {
@@ -57,8 +56,7 @@ impl DirtySolver for PanicSolver {
     }
 }
 
-/// Returns `result` immediately -- the "resolve finished" case, paired with
-/// either [`ZeroClock`] (within budget) or [`JumpClock`] (over budget).
+/// Returns `result` immediately -- the "resolve finished" case.
 struct InstantSolver {
     result: Vec<SolvedTier>,
 }
@@ -91,6 +89,8 @@ fn pinned_design() -> Design {
         PreformSpec::block(1.0, 1.0, 1.0),
         ScheduleMeta {
             gear_teeth: 96,
+            symmetry_order: 8,
+            refractive_index: 1.54,
             ..ScheduleMeta::default()
         },
         vec![tier("Table", 0.0, MeetConstraint::ScaleReference(0.5))],
@@ -104,6 +104,8 @@ fn free_design() -> Design {
         PreformSpec::block(2.0, 1.0, 2.0),
         ScheduleMeta {
             gear_teeth: 96,
+            symmetry_order: 8,
+            refractive_index: 1.54,
             ..ScheduleMeta::default()
         },
         vec![
@@ -116,22 +118,14 @@ fn free_design() -> Design {
 #[test]
 fn pinned_only_design_never_calls_the_solver() {
     let design = pinned_design();
-    let plan = plan_preview(
-        &design,
-        None,
-        &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
-        &PanicSolver,
-        &ZeroClock,
-        None,
-    );
+    let plan = plan_preview(&design, None, &BTreeSet::new(), &PanicSolver);
     assert_eq!(plan.freshness, Freshness::Pinned);
     assert_ne!(plan.planes, [] as [(Vec3, f32); 0]);
     assert_eq!(plan.solved.map(|s| s.len()), Some(1));
 }
 
 #[test]
-fn cheap_free_design_resolves_fresh_within_budget() {
+fn a_free_design_with_a_dirty_tier_resolves_fresh() {
     let design = free_design();
     let previous = design.solve().expect("fixture must solve");
     let solver = InstantSolver {
@@ -139,48 +133,10 @@ fn cheap_free_design_resolves_fresh_within_budget() {
     };
     let dirty = BTreeSet::from([1]);
 
-    let plan = plan_preview(
-        &design,
-        Some(&previous),
-        &dirty,
-        Duration::from_millis(50),
-        &solver,
-        &ZeroClock,
-        None,
-    );
+    let plan = plan_preview(&design, Some(&previous), &dirty, &solver);
     assert_eq!(plan.freshness, Freshness::Fresh);
     assert!(plan.solved.is_some());
     assert_ne!(plan.planes, [] as [(Vec3, f32); 0]);
-}
-
-#[test]
-fn over_budget_solver_reports_stale_with_the_edited_tier_pending() {
-    let design = free_design();
-    let previous = design.solve().expect("fixture must solve");
-    let solver = InstantSolver {
-        result: previous.clone(),
-    };
-    let dirty = BTreeSet::from([1]);
-    let budget = Duration::from_millis(5);
-
-    let plan = plan_preview(
-        &design,
-        Some(&previous),
-        &dirty,
-        budget,
-        &solver,
-        &JumpClock::new(40.0),
-        None,
-    );
-    match plan.freshness {
-        Freshness::Stale { pending } => assert_eq!(pending, dirty),
-        other => panic!("expected Stale, got {other:?}"),
-    }
-    assert!(
-        plan.solved.is_some(),
-        "the fresh (late) result must still be chained forward as the next \
-             call's last_solved, even though this frame reports Stale"
-    );
 }
 
 #[test]
@@ -191,15 +147,7 @@ fn misaligned_previous_falls_back_to_a_full_solve() {
     let stale_previous: Vec<SolvedTier> = Vec::new();
     let dirty = BTreeSet::from([1]);
 
-    let plan = plan_preview(
-        &design,
-        Some(&stale_previous),
-        &dirty,
-        DEFAULT_PREVIEW_BUDGET,
-        &PanicSolver,
-        &ZeroClock,
-        None,
-    );
+    let plan = plan_preview(&design, Some(&stale_previous), &dirty, &PanicSolver);
     assert_eq!(plan.freshness, Freshness::Fresh);
     assert_eq!(plan.solved.map(|s| s.len()), Some(design.tiers.len()));
 }
@@ -207,48 +155,29 @@ fn misaligned_previous_falls_back_to_a_full_solve() {
 #[test]
 fn no_previous_at_all_also_falls_back_to_a_full_solve() {
     let design = free_design();
-    let plan = plan_preview(
-        &design,
-        None,
-        &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
-        &PanicSolver,
-        &ZeroClock,
-        None,
-    );
+    let plan = plan_preview(&design, None, &BTreeSet::new(), &PanicSolver);
     assert_eq!(plan.freshness, Freshness::Fresh);
     assert!(plan.solved.is_some());
 }
 
-/// A `Some` tier cutoff must actually shrink the drawn arrangement (via
-/// `Design::planes_through_tier`) relative to the same design's uncut
-/// `plan_preview` result, not just pass through as a no-op.
+/// A cut step limit must actually shrink the drawn arrangement relative to the same
+/// design's finished plan, not just pass through as a no-op.
 #[test]
-fn tier_cutoff_truncates_the_drawn_plane_arrangement() {
+fn a_step_limit_truncates_the_drawn_plane_arrangement() {
     let design = free_design();
-    let full = plan_preview(
+    let full = plan_preview(&design, None, &BTreeSet::new(), &PanicSolver);
+    let truncated = plan_limited(
         &design,
         None,
         &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
         &PanicSolver,
-        &ZeroClock,
-        None,
-    );
-    let truncated = plan_preview(
-        &design,
-        None,
-        &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
-        &PanicSolver,
-        &ZeroClock,
-        Some(0),
+        CutLimit::Steps(1),
     );
     assert_eq!(full.freshness, Freshness::Fresh);
     assert_eq!(truncated.freshness, Freshness::Fresh);
     assert!(
         truncated.planes.len() < full.planes.len(),
-        "cutting off after tier 0 must drop tier 1's own facet(s) from the drawn \
+        "stopping after step 1 must drop tier 1's own facet(s) from the drawn \
              arrangement: full={}, truncated={}",
         full.planes.len(),
         truncated.planes.len()
@@ -261,10 +190,6 @@ fn tier_cutoff_truncates_the_drawn_plane_arrangement() {
 fn limit_visible_tiers_names_the_tiers_a_cut_keeps() {
     let design = free_design();
     assert_eq!(limit_visible_tiers(&design, CutLimit::Finished), None);
-    assert_eq!(
-        limit_visible_tiers(&design, CutLimit::ThroughTier(0)),
-        Some(vec![true, false])
-    );
     assert_eq!(
         limit_visible_tiers(&design, CutLimit::Steps(0)),
         Some(vec![false, false]),
@@ -282,6 +207,56 @@ fn limit_visible_tiers_names_the_tiers_a_cut_keeps() {
     assert_eq!(limit_visible_tiers(&design, CutLimit::Steps(99)), None);
 }
 
+/// A cut is described for both kinds of tier, and its flat list is the one of
+/// `limit_visible_tiers`.
+#[test]
+fn a_cut_names_the_concave_tiers_it_keeps() {
+    let design = Design::concave_fixture();
+    let order = design.preview_steps();
+    let groove = order
+        .iter()
+        .position(|step| *step == TierRef::Concave(0))
+        .expect("the groove is a cutting step");
+    assert_eq!(groove, 3, "the groove is the fourth step");
+    for steps in 0..order.len() {
+        let limit = CutLimit::Steps(steps);
+        let cut = limit_cut_tiers(&design, limit).expect("a partial cut");
+        assert_eq!(Some(&cut.flat), limit_visible_tiers(&design, limit).as_ref());
+        assert_eq!(cut.concave[0], steps > groove, "after {steps} steps");
+        assert_eq!(cut.flat.len(), design.tiers.len());
+        assert_eq!(cut.concave.len(), design.concave_tiers.len());
+    }
+    for limit in [
+        CutLimit::Finished,
+        CutLimit::Steps(order.len()),
+        CutLimit::Steps(99),
+    ] {
+        assert_eq!(limit_cut_tiers(&design, limit), None, "{limit:?}");
+    }
+    let flat_only = limit_cut_tiers(&free_design(), CutLimit::Steps(1)).expect("a partial cut");
+    assert_eq!(flat_only.concave, [] as [bool; 0]);
+}
+
+#[test]
+fn a_cut_hides_what_it_does_not_keep() {
+    let cut = CutTiers {
+        flat: vec![true, false],
+        concave: vec![false, true],
+    };
+    let tiers = [
+        TierRef::Flat(0),
+        TierRef::Flat(1),
+        TierRef::Flat(9),
+        TierRef::Concave(0),
+        TierRef::Concave(1),
+        TierRef::Concave(9),
+    ];
+    assert_eq!(
+        tiers.map(|tier| cut.hides(tier)),
+        [false, true, false, true, false, false]
+    );
+}
+
 /// The restriction agrees with the planes actually drawn: the count of facet planes
 /// a cut keeps is the preform's plus the visible tiers' own.
 #[test]
@@ -294,71 +269,46 @@ fn the_visible_tiers_account_for_the_drawn_plane_count() {
     let rough = planes_for_display(&design, &solved, CutLimit::Steps(0)).len();
     assert_eq!(rough, preform);
     let flags = limit_visible_tiers(&design, CutLimit::Steps(1)).expect("a partial cut");
-    let map = crate::facet_map::FacetMap::from_design_cut(&design, &solved, &[], Some(&flags));
+    let masts = pleochroma_cut_core::AlignedMasts::new(&design, &solved).expect("aligned");
+    let map = crate::facet_map::FacetMap::from_design_cut(&design, &masts, &[], Some(&flags));
     assert_eq!(map.facet_count(), one_step);
     assert!(one_step > rough && one_step < full);
 }
 
-/// A cutoff at or past the last tier gives the full arrangement, through `plan_preview`.
-/// Uses `design.tiers.len()` rather than `usize::MAX`: `planes_through_tier` computes
-/// `through_tier + 1`, which would overflow.
+/// A step limit at or past the last step gives the full arrangement.
 #[test]
-fn tier_cutoff_past_the_last_tier_matches_the_full_arrangement() {
+fn a_step_limit_past_the_last_step_matches_the_full_arrangement() {
     let design = free_design();
-    let full = plan_preview(
+    let full = plan_preview(&design, None, &BTreeSet::new(), &PanicSolver);
+    let uncut = plan_limited(
         &design,
         None,
         &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
         &PanicSolver,
-        &ZeroClock,
-        None,
-    );
-    let uncut = plan_preview(
-        &design,
-        None,
-        &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
-        &PanicSolver,
-        &ZeroClock,
-        Some(design.tiers.len()),
+        CutLimit::Steps(design.preview_step_count() + 3),
     );
     assert_eq!(full.planes.len(), uncut.planes.len());
 }
 
 /// A design stored crown-first with a pavilion groove: the planes must follow cutting
-/// order like the tools do, or the groove is carved into a stone with no pavilion.
+/// order like the tools do, or the groove is carved into a stone with no pavilion. The
+/// first steps of the reversed design are the ones of the design stored in cutting order.
 #[test]
-fn concave_tier_cutoff_follows_cutting_order_for_the_planes() {
-    let mut design = Design::concave_fixture();
+fn a_step_limit_follows_cutting_order_for_the_planes_of_a_concave_design() {
+    let stored_in_order = Design::concave_fixture();
+    let mut reversed = stored_in_order.clone();
     // Stored: C40, C32, P-38, P-42, G90; cut: P-38, P-42, G90, (Groove), C40, C32, ...
-    design.tiers.reverse();
-    let uncut = plan_preview(
-        &design,
-        None,
-        &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
-        &PanicSolver,
-        &ZeroClock,
-        None,
-    );
-    let cut = plan_preview(
-        &design,
-        None,
-        &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
-        &PanicSolver,
-        &ZeroClock,
-        Some(0),
-    );
-    assert!(cut.solved.is_some());
-    assert_eq!(
-        visible_flat_tiers(&design, 0),
-        [true, false, true, true, true],
-        "everything cut before the stored-first crown tier, and that tier"
-    );
-    // Only the second crown tier (stored 1, four facets) is hidden.
-    assert_eq!(cut.planes.len() + 4, uncut.planes.len());
+    reversed.tiers.reverse();
+    for steps in 1..=3 {
+        let in_order = plan_with(&stored_in_order, None, CutLimit::Steps(steps), &PanicSolver);
+        let after = plan_with(&reversed, None, CutLimit::Steps(steps), &PanicSolver);
+        assert!(after.solved.is_some());
+        assert_eq!(
+            after.planes.len(),
+            in_order.planes.len(),
+            "step {steps} draws the same tiers whatever the storage order"
+        );
+    }
 }
 
 /// A design whose only tiers are free, so there is no anchor to solve from.
@@ -367,6 +317,8 @@ fn unsolvable_design() -> Design {
         PreformSpec::block(2.0, 1.0, 2.0),
         ScheduleMeta {
             gear_teeth: 96,
+            symmetry_order: 8,
+            refractive_index: 1.54,
             ..ScheduleMeta::default()
         },
         vec![
@@ -374,6 +326,93 @@ fn unsolvable_design() -> Design {
             tier("C2", 40.0, MeetConstraint::MeetExisting),
         ],
     )
+}
+
+/// Fails every solve with one error, so a test reaches the `Err` arm of the planner on
+/// the branch it chooses (a full solve or a dirty resolve).
+struct ErrSolver {
+    err: DesignSolveError,
+}
+
+impl ErrSolver {
+    /// The error the real solve of `design` returns.
+    fn of_the_solve_of(design: &Design) -> Self {
+        Self {
+            err: design.solve().expect_err("the design must not solve"),
+        }
+    }
+}
+
+impl DirtySolver for ErrSolver {
+    fn solve(&self, _design: &Design) -> Result<Vec<SolvedTier>, DesignSolveError> {
+        Err(self.err.clone())
+    }
+
+    fn resolve_dirty(
+        &self,
+        _design: &Design,
+        _previous: &[SolvedTier],
+        _dirty: &BTreeSet<usize>,
+    ) -> Result<Vec<SolvedTier>, DesignSolveError> {
+        Err(self.err.clone())
+    }
+}
+
+/// The `Err` arm on an aligned `last_solved` with a dirty tier: the failed resolve is
+/// `Unsolvable`, chains no masts, and the stone drawn is the one the previous masts
+/// describe, dimmed. Fails if that arm drew nothing, dropped the held stone, or reported
+/// the plan as fresh or not held over.
+#[test]
+fn an_aligned_previous_whose_resolve_fails_is_held_over_with_its_own_stone() {
+    let design = unsolvable_design();
+    let solver = ErrSolver::of_the_solve_of(&design);
+    let previous = vec![SolvedTier::given(0.5), SolvedTier::given(0.6)];
+
+    let plan = plan_limited(
+        &design,
+        Some(&previous),
+        &BTreeSet::from([1]),
+        &solver,
+        CutLimit::Finished,
+    );
+
+    assert_eq!(plan.freshness, Freshness::Unsolvable(solver.err));
+    assert!(plan.solved.is_none(), "a failed resolve chains no masts");
+    assert!(plan.held_over, "the held stone is drawn dimmed");
+    assert_ne!(plan.planes, [] as [(Vec3, f32); 0]);
+    assert_eq!(
+        plan.planes,
+        narrow_planes(design.planes_from_solved(&previous)),
+        "the stone held over is the previous masts' own"
+    );
+}
+
+/// A design without tiers has nothing to solve: it takes the pinned path (no solver call)
+/// and draws the preform alone, whatever the limit. Fails if the planner solved, panicked
+/// on the empty mast list, or drew anything but the rough.
+#[test]
+fn a_design_without_tiers_plans_the_preform_alone() {
+    let design = Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        ScheduleMeta {
+            gear_teeth: 96,
+            symmetry_order: 8,
+            refractive_index: 1.54,
+            ..ScheduleMeta::default()
+        },
+        Vec::new(),
+    );
+    for limit in [CutLimit::Finished, CutLimit::Steps(0), CutLimit::Steps(1)] {
+        let plan = plan_with(&design, None, limit, &PanicSolver);
+        assert_eq!(plan.freshness, Freshness::Pinned, "{limit:?}");
+        assert_eq!(plan.solved.as_ref().map(Vec::len), Some(0), "{limit:?}");
+        assert_eq!(
+            plan.planes.len(),
+            design.preform.planes().len(),
+            "{limit:?}"
+        );
+        assert!(!plan.held_over, "{limit:?}");
+    }
 }
 
 /// One mast, standing in for a `last_solved` that predates an add or remove.
@@ -391,15 +430,7 @@ fn plan_with(
     limit: CutLimit,
     solver: &dyn DirtySolver,
 ) -> PreviewPlan {
-    plan_preview_limited(
-        design,
-        last_solved,
-        &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
-        solver,
-        &ZeroClock,
-        limit,
-    )
+    plan_limited(design, last_solved, &BTreeSet::new(), solver, limit)
 }
 
 /// A design that does not solve, planned against a misaligned `last_solved` (after an add
@@ -411,8 +442,6 @@ fn an_unsolvable_design_with_misaligned_masts_does_not_panic() {
     let stale = one_stale_mast();
     for limit in [
         CutLimit::Finished,
-        CutLimit::ThroughTier(0),
-        CutLimit::ThroughTier(5),
         CutLimit::Steps(1),
         CutLimit::Steps(2),
         CutLimit::Steps(99),
@@ -436,6 +465,28 @@ fn the_rough_is_drawn_even_when_the_design_does_not_solve() {
     let plan = plan_with(&design, None, CutLimit::Steps(0), &PanicSolver);
     assert!(matches!(plan.freshness, Freshness::Unsolvable(_)));
     assert_eq!(plan.planes.len(), design.preform.planes().len());
+}
+
+/// Only a picture that rests on masts that are not current is held over. The
+/// rough rests on none, so an unsolvable design's rough is a valid stone; the same design at
+/// step one or finished is held over, and a solved plan never is.
+#[test]
+fn only_a_plan_that_shows_a_tier_of_an_unsolvable_design_is_held_over() {
+    let design = unsolvable_design();
+    let solver = ErrSolver::of_the_solve_of(&design);
+    // A dirty tier makes the aligned list resolve (and fail); an empty set would return the
+    // list itself as current.
+    let dirty = BTreeSet::from([0]);
+    let held =
+        |limit, last: Option<&[SolvedTier]>| plan_limited(&design, last, &dirty, &solver, limit);
+    let previous = vec![SolvedTier::given(0.5), SolvedTier::given(0.6)];
+    for last in [None, Some(previous.as_slice())] {
+        assert!(!held(CutLimit::Steps(0), last).held_over, "the rough");
+        assert!(held(CutLimit::Steps(1), last).held_over, "step one");
+        assert!(held(CutLimit::Finished, last).held_over, "finished");
+    }
+    let current = plan_with(&free_design(), None, CutLimit::Finished, &PanicSolver);
+    assert!(!current.held_over, "a solved plan is current");
 }
 
 #[test]
@@ -466,26 +517,46 @@ fn steps_count_whole_tiers_and_the_last_step_is_the_finished_stone() {
     assert_eq!(one.planes.len(), rough + 1, "one tier, one facet plane");
     assert!(one.planes.len() < finished.planes.len());
     assert_eq!(all.planes, finished.planes);
-    let through_first = plan_with(&design, None, CutLimit::ThroughTier(0), &PanicSolver);
+    let first_tier = design.try_planes_after_steps(&design.solve().expect("solves"), 1);
     assert_eq!(
-        one.planes, through_first.planes,
-        "on a planar design one step is 'through tier 0'"
+        Some(one.planes.len()),
+        first_tier.ok().map(|planes| planes.len()),
+        "the plan's step one is the design's own first cutting step"
     );
 }
 
-/// The dirty-subgraph branch (aligned masts, a real `resolve_dirty`) must honour the
-/// step limit too, not only the full-solve branch.
+/// The chain branch ([`PlanBasis::Chain`]: earlier masts, a dirty tier, a `resolve_dirty`) must
+/// honour the step limit too, not only the full-solve branch.
 #[test]
-fn a_step_limit_applies_on_the_dirty_subgraph_branch_too() {
+fn a_step_limit_applies_on_the_chain_branch_too() {
     let design = free_design();
     let previous = design.solve().expect("fixture must solve");
     let solver = InstantSolver {
         result: previous.clone(),
     };
-    let plan = plan_with(&design, Some(&previous), CutLimit::Steps(1), &solver);
+    let plan = plan_limited(
+        &design,
+        Some(&previous),
+        &BTreeSet::from([1]),
+        &solver,
+        CutLimit::Steps(1),
+    );
     assert_eq!(plan.freshness, Freshness::Fresh);
     assert_eq!(plan.planes.len(), design.preform.planes().len() + 1);
     assert_eq!(plan.solved.map(|masts| masts.len()), Some(2));
+}
+
+/// Guard row: this file names no partial-graph branch, because the planner has the chain branch
+/// only (the word is assembled below so the guard does not match itself).
+#[test]
+fn the_tests_speak_of_the_chain_branch_only() {
+    let source = include_str!("tests.rs");
+    let stale = ["sub", "graph"].concat();
+    let hits: Vec<&str> = source
+        .lines()
+        .filter(|line| line.to_lowercase().contains(&stale))
+        .collect();
+    assert_eq!(hits.len(), 0, "stale words: {hits:?}");
 }
 
 #[test]
@@ -505,11 +576,7 @@ fn display_geometry_of_a_planar_design_has_no_tools_and_follows_the_limit() {
 fn display_geometry_never_panics_on_misaligned_masts() {
     let design = free_design();
     let stale = one_stale_mast();
-    for limit in [
-        CutLimit::Finished,
-        CutLimit::ThroughTier(0),
-        CutLimit::Steps(1),
-    ] {
+    for limit in [CutLimit::Finished, CutLimit::Steps(1)] {
         let geometry = display_geometry(&design, &stale, limit);
         assert!(geometry.planes.is_empty(), "{limit:?}");
         assert!(geometry.tools.is_empty(), "{limit:?}");
@@ -560,9 +627,8 @@ fn crackotto_step_design() -> Option<Design> {
 }
 
 /// Timing measurement, not a correctness check. It calls `Design::resolve_dirty` directly
-/// with `std::time::Instant`, since an injected [`Clock`] would defeat the timing. It is
-/// gated off wasm32 as well as `#[ignore]`d, since `Instant::now` panics on
-/// `wasm32-unknown-unknown` (see the crate README).
+/// with `std::time::Instant`. It is gated off wasm32 as well as `#[ignore]`d, since
+/// `Instant::now` panics on `wasm32-unknown-unknown` (see the crate README).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "timing measurement, not a correctness check -- run with \
@@ -585,17 +651,14 @@ fn timing_resolve_dirty_on_crackotto_step_103_tier() {
     let start = std::time::Instant::now();
     let result = edited
         .resolve_dirty(&baseline, &dirty)
-        .expect("subgraph resolve");
+        .expect("chain resolve");
     let elapsed = start.elapsed();
     assert_eq!(result.len(), 103);
 
-    println!(
-        "CrackOtto-Step (103 tiers): resolve_dirty for a single-tier edit: {elapsed:?} \
-             (DEFAULT_PREVIEW_BUDGET = {DEFAULT_PREVIEW_BUDGET:?})"
-    );
+    println!("CrackOtto-Step (103 tiers): resolve_dirty for a single-tier edit: {elapsed:?}");
 }
 
-/// The Rich Teaching Design (four `ScaleReference` tiers) with a 6.5 mm girdle diameter.
+/// The Rich Teaching Design (four `ScaleReference` tiers) with a 6.5 mm girdle width.
 fn rich_teaching_design() -> Design {
     let spec = pleochroma_cut_core::templates::TEMPLATES
         .iter()
@@ -623,15 +686,7 @@ fn a_pinned_design_with_a_tier_target_is_solved_not_read_off() {
     let mut design = rich_teaching_design();
     assert_eq!(design.tiers[0].name, "Pavilion Main");
     // Without a target the fast path stays.
-    let untargeted = plan_preview(
-        &design,
-        None,
-        &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
-        &PanicSolver,
-        &ZeroClock,
-        None,
-    );
+    let untargeted = plan_preview(&design, None, &BTreeSet::new(), &PanicSolver);
     assert_eq!(untargeted.freshness, Freshness::Pinned);
     assert!(is_pinned(&design));
 
@@ -644,15 +699,7 @@ fn a_pinned_design_with_a_tier_target_is_solved_not_read_off() {
         !is_pinned(&design),
         "a target keeps the design off the fast path"
     );
-    let plan = plan_preview(
-        &design,
-        None,
-        &BTreeSet::new(),
-        DEFAULT_PREVIEW_BUDGET,
-        &RealSolver,
-        &ZeroClock,
-        None,
-    );
+    let plan = plan_preview(&design, None, &BTreeSet::new(), &RealSolver);
     assert_ne!(plan.freshness, Freshness::Pinned);
     let expected: Vec<f64> = design
         .solve()

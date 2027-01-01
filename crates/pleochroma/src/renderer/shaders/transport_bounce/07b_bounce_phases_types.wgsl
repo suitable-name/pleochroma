@@ -17,13 +17,13 @@ struct BounceRay {
     is_extraordinary: bool,
     have_prev_plane_normal: bool,
     path_escaped: bool,
-    lambdas: array<f32, 8>,
-    stokes: array<vec4<f32>, 8>,
-    radiance: array<f32, 8>,
-    path_pdf: array<f32, 8>,
-    split_radiance: array<f32, 8>,
-    compat: array<u32, 8>,
 }
+
+// The staged exit directions of the current bounce: slot k holds xyz = dir_k and
+// w = transmitted_intensity for every channel k whose bit is set in `BounceHit.split_mask`. The
+// slots of clear bits are not read. One writer per event: `collect_stage_leaf` and the two arms
+// that stage a split; `bounce_resolve_splits` reads them within the same invocation.
+var<private> HIT_SPLIT_DIR: array<vec4<f32>, 8> = array<vec4<f32>, 8>();
 
 // What one bounce step hands from one phase to the next. Lives only inside one step.
 struct BounceHit {
@@ -38,17 +38,20 @@ struct BounceHit {
     arm: u32,                        // ARM_* below, chosen by the surface phase
     split_mask: u32,                 // bit k set: channel k has a deferred exit split
     split_mis_weight: f32,
-    split_dir: array<vec4<f32>, 8>,  // xyz = dir_k, w = transmitted_intensity
     idx: IndexSetup,                 // the surface phase's index setup (megakernel), see `idx_valid`
-    idx_valid: bool,                 // true once `bounce_surface` stored `idx`; the arms then skip a recompute
+    idx_valid: bool,                 // true once `bounce_surface` stored `idx` and filled the `IDX_` tables; the arms then skip a recompute
 }
 
 // What a parked bounce carries from its surface phase to its arm (the gated megakernel loop,
 // `transport_bounce_front` / `transport_bounce_back` in `08f`). The `BounceHit` fields the arm,
-// the split resolution and the tail read, and nothing else: no arrays, and not the index setup,
-// which the arm recomputes.
+// the split resolution and the tail read, and nothing else: no arrays. The scalar index setup
+// travels in `idx`; its per-channel tables (`IDX_`, `08a`) keep the parked bounce's values, since
+// `bounce_index_setup` is their only writer and does not run between the front and the back half.
+// `idx_valid` says the setup is stored.
 struct BouncePark {
     pending: bool,
+    idx_valid: bool,
+    idx: IndexSetup,
     hit: HitInfo,
     hit_point: vec3<f32>,
     shading_normal: vec3<f32>,
@@ -95,7 +98,7 @@ fn collect_stage_leaf(h: ptr<function, BounceHit>, k: u32, dir: vec3<f32>, inten
     let value = max(intensity, 0.0) * weight;
     if (value > 0.0) {
         (*h).split_mask = (1u << k) | (*h).split_mask;
-        (*h).split_dir[k] = vec4<f32>(dir, value);
+        HIT_SPLIT_DIR[k] = vec4<f32>(dir, value);
         (*h).split_mis_weight = 1.0;
     }
 }
@@ -112,12 +115,6 @@ fn bounce_ray_from_pointers(
     is_extraordinary: ptr<function, bool>,
     have_prev_plane_normal: ptr<function, bool>,
     path_escaped: ptr<function, bool>,
-    lambdas: ptr<function, array<f32, 8>>,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    radiance: ptr<function, array<f32, 8>>,
-    path_pdf: ptr<function, array<f32, 8>>,
-    split_radiance: ptr<function, array<f32, 8>>,
-    compat: ptr<function, array<u32, 8>>,
 ) -> BounceRay {
     var s = BounceRay();
     s.origin = (*current_origin);
@@ -131,14 +128,6 @@ fn bounce_ray_from_pointers(
     s.is_extraordinary = (*is_extraordinary);
     s.have_prev_plane_normal = (*have_prev_plane_normal);
     s.path_escaped = (*path_escaped);
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        s.lambdas[k] = (*lambdas)[k];
-        s.stokes[k] = (*stokes)[k];
-        s.radiance[k] = (*radiance)[k];
-        s.path_pdf[k] = (*path_pdf)[k];
-        s.split_radiance[k] = (*split_radiance)[k];
-        s.compat[k] = (*compat)[k];
-    }
     return s;
 }
 
@@ -155,11 +144,6 @@ fn bounce_ray_to_pointers(
     is_extraordinary: ptr<function, bool>,
     have_prev_plane_normal: ptr<function, bool>,
     path_escaped: ptr<function, bool>,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    radiance: ptr<function, array<f32, 8>>,
-    path_pdf: ptr<function, array<f32, 8>>,
-    split_radiance: ptr<function, array<f32, 8>>,
-    compat: ptr<function, array<u32, 8>>,
 ) {
     (*current_origin) = s.origin;
     (*current_dir) = s.dir;
@@ -172,11 +156,4 @@ fn bounce_ray_to_pointers(
     (*is_extraordinary) = s.is_extraordinary;
     (*have_prev_plane_normal) = s.have_prev_plane_normal;
     (*path_escaped) = s.path_escaped;
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        (*stokes)[k] = s.stokes[k];
-        (*radiance)[k] = s.radiance[k];
-        (*path_pdf)[k] = s.path_pdf[k];
-        (*split_radiance)[k] = s.split_radiance[k];
-        (*compat)[k] = s.compat[k];
-    }
 }

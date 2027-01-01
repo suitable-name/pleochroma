@@ -158,6 +158,44 @@ fn checked_input<'a>(
     }
 }
 
+/// The schedule rebuilt from a one-row angle table titled "Checked".
+fn rebuilt_checked_schedule() -> AscSchedule {
+    let rows = [table_row("T", "0", "0, 24")];
+    reconstruct_asc_schedule_checked(&checked_input(Some("1.76"), Some("96"), &rows))
+        .expect("the table reads")
+        .expect("a row gives a schedule")
+        .schedule
+}
+
+#[test]
+fn the_files_of_a_rebuilt_design_do_not_change() {
+    let schedule = rebuilt_checked_schedule();
+    assert_eq!(
+        schedule.headers,
+        [
+            "RECONSTRUCTED -- mast distances are solved, not original -- exported from a \
+             stored angle/index table, not an original .asc file -- mast distances and \
+             index-wheel/symmetry metadata beyond the gear-tooth count were not part of that \
+             table and are placeholders",
+            "Checked",
+        ]
+    );
+}
+
+#[test]
+fn an_imported_rebuilt_schedule_is_listed_under_its_title() {
+    let listed = |schedule: &AscSchedule| {
+        let text = asc::to_asc_string(schedule).expect("the schedule writes");
+        let imported = import_asc("checked.asc", &text, None).expect("the text imports");
+        imported.entry.title
+    };
+    let mut schedule = rebuilt_checked_schedule();
+    assert_eq!(listed(&schedule), "Checked");
+    // Only the marker is left, so the file name stands in.
+    schedule.headers.truncate(1);
+    assert_eq!(listed(&schedule), "checked");
+}
+
 #[test]
 fn reconstruct_asc_schedule_round_trips_through_to_asc_string() {
     let settings = [AngleSetting {
@@ -262,7 +300,7 @@ fn reconstruct_asc_schedule_errors_on_an_unparsable_angle_naming_the_tier() {
     let err = reconstruct_asc_schedule_checked(&checked_input(Some("1.76"), Some("96"), &settings))
         .expect_err("an unparsable angle must be a hard error, never a silent 0.0");
     assert!(
-        err.contains("P2"),
+        err.to_string().contains("P2"),
         "error must name the offending tier: {err}"
     );
 }
@@ -276,7 +314,7 @@ fn reconstruct_asc_schedule_errors_on_an_unparsable_refractive_index() {
         reconstruct_asc_schedule_checked(&checked_input(Some("garbage"), Some("96"), &settings))
             .expect_err("an unparsable refractive index must be a hard error, never a silent 0.0");
     assert!(
-        err.contains("garbage"),
+        err.to_string().contains("garbage"),
         "error should mention the offending text: {err}"
     );
 }
@@ -298,6 +336,8 @@ fn a_checked_schedule_without_an_index_writes_and_parses_back() {
     assert!((reparsed.refractive_index - 1.54).abs() < 1e-9);
 }
 
+/// An index that is not finite or not above 1 and a gear of 0 (or beyond the reader's
+/// limit) are errors, as the `.asc` reader refuses them; no `I 0` or gear 0 is ever written.
 #[test]
 fn the_checked_form_refuses_what_the_asc_reader_refuses() {
     let settings = [table_row("T", "0\u{b0}", "0")];
@@ -326,18 +366,8 @@ fn the_checked_form_refuses_what_the_asc_reader_refuses() {
 #[test]
 fn a_pavilion_tier_with_a_word_for_a_name_comes_back_on_the_pavilion_side() {
     let tiers = [
-        AscTier {
-            angle_deg: -41.0,
-            name: "Main".to_string(),
-            indices: vec![0.0, 24.0],
-            ..AscTier::default()
-        },
-        AscTier {
-            angle_deg: 35.0,
-            name: "Crown".to_string(),
-            indices: vec![12.0],
-            ..AscTier::default()
-        },
+        AscTier::new(-41.0, 0.0, "Main", vec![0.0, 24.0]),
+        AscTier::new(35.0, 0.0, "Crown", vec![12.0]),
     ];
     let rows = angle_settings_from_tiers(&tiers);
     assert_eq!(rows[0].facet, "Main");
@@ -350,32 +380,56 @@ fn a_pavilion_tier_with_a_word_for_a_name_comes_back_on_the_pavilion_side() {
     assert!((found.schedule.tiers[1].angle_deg - 35.0).abs() < f64::EPSILON);
 }
 
+/// A crown tier whose label reads as a pavilion name keeps its side: the stored angle text
+/// carries an explicit plus sign that the rebuild trusts, where it would otherwise guess the
+/// pavilion side from the label.
+#[test]
+fn a_crown_tier_with_a_pavilion_looking_name_comes_back_on_the_crown_side() {
+    let tiers = [
+        AscTier::new(35.0, 0.0, "PF1", vec![12.0]),
+        AscTier::new(-41.0, 0.0, "PF2", vec![0.0]),
+    ];
+    let rows = angle_settings_from_tiers(&tiers);
+    assert_eq!(rows[0].angle, "+35\u{b0}");
+    assert_eq!(rows[1].angle, "-41\u{b0}");
+    let found = reconstruct_asc_schedule_checked(&checked_input(Some("1.76"), Some("96"), &rows))
+        .expect("rebuilds")
+        .expect("rows");
+    assert!((found.schedule.tiers[0].angle_deg - 35.0).abs() < f64::EPSILON);
+    assert!((found.schedule.tiers[1].angle_deg - -41.0).abs() < f64::EPSILON);
+}
+
+/// A crown tier named by a digit and one named by a letter do not both become "C1".
 #[test]
 fn crown_tiers_named_by_a_digit_or_a_letter_get_distinct_labels() {
-    let crown = |name: &str| AscTier {
-        angle_deg: 40.0,
-        name: name.to_string(),
-        indices: vec![0.0],
-        ..AscTier::default()
-    };
+    let crown = |name: &str| AscTier::new(40.0, 0.0, name, vec![0.0]);
     let rows = angle_settings_from_tiers(&[crown("1"), crown("A"), crown("T")]);
     let labels: Vec<&str> = rows.iter().map(|r| r.facet.as_str()).collect();
     assert_eq!(labels, ["C1", "C2", "C3"]);
 }
 
 /// The girdle planes are written after the main ones, as a catalogue row writes them.
+/// A local import stores main + girdle planes ("16+16") as a catalogue row does, which
+/// the facet-count filter reads as 16 main and 16 girdle facets, not as one bare total.
 #[test]
 fn the_facet_count_text_separates_the_girdle_planes() {
-    let tier = |angle_deg: f64, count: usize| AscTier {
-        angle_deg,
-        indices: (0..count)
-            .map(|i| f64::from(u32::try_from(i).unwrap()))
-            .collect(),
-        ..AscTier::default()
+    let tier = |angle_deg: f64, count: usize| {
+        AscTier::new(
+            angle_deg,
+            0.0,
+            "",
+            (0..count)
+                .map(|i| f64::from(u32::try_from(i).unwrap()))
+                .collect(),
+        )
     };
     assert_eq!(
         facets_count_text(&[tier(-41.0, 8), tier(35.0, 8), tier(90.0, 16)]),
         "16+16"
+    );
+    assert_eq!(
+        crate::model::facets::parse_facets_count(Some("16+16")),
+        (Some(16), Some(16))
     );
     assert_eq!(facets_count_text(&[tier(-41.0, 8), tier(0.0, 0)]), "9");
 }

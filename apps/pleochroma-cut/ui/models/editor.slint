@@ -1,102 +1,108 @@
 import { ViewportModel } from "viewport.slint";
-import { PathsModel } from "paths.slint";
-import { AngleItem, ConcaveFormData, DeepSolveTierRow, EditorTierItem, GearRemapRow, IndexChipItem, OptimizeChangeRow, OptimizeResultRow } from "../types.slint";
+import { AngleItem, ConcaveFormData, DeepSolveTierRow, EditorTierItem, TierTableEntry, GearRemapRow, IndexChipItem, OptimizeChangeRow, OptimizeResultRow, NewDesignField } from "../types.slint";
+
+// The part of the Tiers tab's layout the cutter changed by hand.
+export enum LayoutPart { dock-width, inspector-height, inspector-fold, tier-table-fold }
+
+// The open design's solve. `stale`: edited since the last one. `failed`: it gave no valid stone.
+export enum SolverState { solved, solving, stale, failed }
 
 export global EditorModel {
     in property <bool> enabled: false;
-    // Whether a REAL design is installed -- `false` only for the startup
-    // placeholder (`EditorState::fresh`) before anything is created, loaded or
-    // restored. Pushed from Rust (`gui::editor::view::push_has_design`, mirroring
-    // `EditorState::has_design`) on every install path: New Design/templates,
-    // Load Selected, Open/Open Recent/the startup restore. Gates the
-    // empty-state card grid (`components/app/viewport_overlay.slint`): a design
-    // with zero tiers is still a design and must stay visible.
+    // Whether a design is installed, including an empty design. The startup placeholder has none.
+    // Rust pushes this on New, Load, Open and recovery.
     in property <bool> has_design: false;
 
     in-out property <int> selected_tier_index: -1;
+    // Explicit show-tier request. The dock consumes it after layout, including on a remount.
+    in-out property <string> tier_reveal_identity: "";
     callback selected_tier_changed(int);
-    changed selected_tier_index => { selected_tier_changed(selected_tier_index); }
+    changed selected_tier_index => {
+        if root.tier_reveal_identity != ""
+            && (root.selected_tier_index < 0 || root.selected_tier_index >= root.tier_form_identities.length
+                || root.tier_reveal_identity != root.tier_form_identities[root.selected_tier_index]) {
+            root.tier_reveal_identity = "";
+        }
+        selected_tier_changed(selected_tier_index);
+    }
 
     // The selected tier's picked meet corner, for the Meet Point row of the Tier tab. `meet_pick_state`:
-    // 0 none, 1 met, 2 dormant, 3 off the stone, 4 lost, 5 solving (the design is newer than its solve;
-    // the row waits). The chip and the note are the row's texts.
+    // 0 none, 1 met, 2 dormant, 3 off the stone, 4 lost, 5 solving (waiting for newer masts),
+    // 6 unavailable (the corner needs a solved, closed stone). The chip and note are the row's texts.
     in property <int> meet_pick_state: 0;
     in property <string> meet_pick_chip: "";
     in property <string> meet_pick_note: "";
     // Forget the picked corner of the tier at this index.
     callback meet_pick_clear(int);
 
-    // Bumped whenever the tier-edit form must go blank. A monotonically increasing
-    // counter (not a flag) so going from -1 to -1 again still fires `changed`.
-    // EditorView watches this to re-seed/clear EditorInspector's form.
-    in-out property <int> form_reset_pulse: 0;
-    // Bumped right before a selection move the cutter made that Slint cannot mark itself: a facet
-    // click in the 3D view or the diagram (Rust sets the selection) and a "+ Add Tier" start. The
-    // Tier form reads it when it handles the move and applies a pending change first. Rust wraps it.
+    // Bumped whenever the tier-edit form must go blank: a counter, not a flag, so going from -1
+    // to -1 again still fires `changed`. EditorView watches it to re-seed or clear the form.
+    // It says nothing about the design: a removed tier raises it too.
+    in property <int> form_reset_pulse: 0;
+    // Counted up when another design is open: New, Load Selected, Open, recovery. Not for an
+    // edit, however large. Rust raises it (`gui::editor::design_moved`).
+    in property <int> design_opened_pulse: 0;
+    // Bumped before a selection move the cutter made, by `pick_tier` and `start_tier` (the new-tier
+    // starts) and nothing else. The Tier form then applies a pending change first.
     in-out property <int> user_pick_serial: 0;
-    // A design was opened, created or replaced: the Stone tab carries the old app-level stone
-    // values onto the first one (one-shot migration) and shows the design's own effects.
+    // Another design is open. Rust carries stone values from the settings onto the first design
+    // ever opened, once; after that the call does nothing.
     callback stone_design_opened();
-    changed form_reset_pulse => {
-        stone_design_opened();
-        ViewportModel.render_color_refresh();
-    }
-    // The colour readouts (the material chips, the Stone tab's colour control) follow the design
-    // and the viewport material. They are tracked HERE, once, instead of in every chip and
-    // control, so one design change costs one Rust refresh, not one per mounted widget.
-    property <int> tracked_viewport_material: ViewportModel.selected_material_index;
-    changed tracked_viewport_material => { ViewportModel.render_color_refresh(); }
-    changed body_color_readout => { ViewportModel.render_color_refresh(); }
-    changed design_material_is_physics => { ViewportModel.render_color_refresh(); }
-    changed design_material_is_zoned => { ViewportModel.render_color_refresh(); }
-    // The Stone tab's "Girdle width (mm)" field (text, arithmetic allowed; blank clears): one
-    // undoable edit of the design's girdle diameter, the same value as the Preform tab's field.
-    callback apply_stone_width(string);
-    // An explicit "use this material" action (Save & Apply in the material editor, the planner's
-    // "Use Color"): sets the open design's material by name, plus the girdle width when it is
-    // above zero, as ONE undoable edit, and ends any preview. Returns 0 when the design took it,
-    // 1 when there is no editable design on the viewport (a library design is shown; the caller
-    // then uses the library view selection instead) and 2 when the design was busy and nothing
-    // was applied (`gui::render::material::ExplicitApply`, `apply_explicit_material`).
+    changed design_opened_pulse => { stone_design_opened(); }
+    // Counted up by Rust when the picture took the design's girdle width (`push_stone_fields`).
+    in property <int> stone_width_pulse: 0;
+    // What the color readouts (the material chips, the color control) follow beside a change of the
+    // design (`gui::editor::design_moved`): whose stone is on the picture, its material, its width
+    // and the design's color. One value, so that Rust works the readouts out once per turn.
+    property <string> render_color_key: "\{ViewportModel.view_owner}\n\{root.stone_width_pulse}\n\{root.design_material_is_physics ? 1 : 0}\{root.design_material_is_zoned ? 1 : 0}\n\{ViewportModel.view_material_name}\n\{root.body_color_readout}";
+    changed render_color_key => { ViewportModel.render_color_refresh(); }
+    // The girdle width field of the Stone and Preform tabs (text, arithmetic allowed; blank
+    // clears): one undoable edit of the design's girdle width. Answers "" or why not.
+    callback commit_stone_width(string) -> string;
+    // Apply a named material and optional positive width together, ending preview.
+    // Returns 0 on success, 1 for a library viewport, 2 when the editor is busy, or 3 while a render job's view shows.
     callback apply_named_material(string, float) -> int;
+    // Derive the viewport's material again from the open design, after the material lists
+    // changed. A preview, a library design or a job's stone stays as it is.
+    callback resync_render_material();
 
-    // Bumped when the design changed and the selected tier is still in range (see
-    // `gui::editor::view::panel_stale`). `EditorView` re-seeds the inspector's form from the tier
-    // as the edit left it, so an open form does not show pre-edit values. Unlike
-    // `form_reset_pulse`, which blanks the form.
-    // `form_reseed_tier_count_changed` is set just before each bump; a pulse carries no payload.
-    in-out property <int> form_reseed_pulse: 0;
-    // Whether the edit that bumped `form_reseed_pulse` changed the tier count (add, remove, or
-    // their undo and redo). `EditorInspector.reseed_after_external_change` treats a dirty form
-    // differently in that case.
-    in-out property <bool> form_reseed_tier_count_changed: false;
+    // Reseed the tier form after a design edit. The count-change flag belongs to the same pulse.
+    in property <int> form_reseed_pulse: 0;
+    in property <[string]> tier_form_identities;
+    in property <string> tier_form_revision;
+    // The note and the cheater offset of each tier of `tier_form_identities` ("" for none and for a concave row).
+    in property <[string]> tier_note_texts;
+    in property <[string]> tier_cheater_texts;
+    // What the design holds for one tier: its identity, cheater offset (true) or note (false), and
+    // `tier_form_revision`, which only makes a binding ask again after an edit.
+    pure callback saved_tier_annotation(string, bool, string) -> string;
+    in-out property <string> tier_form_commit_identity;
+    in-out property <string> tier_form_commit_revision;
+    in property <bool> live_effect_edit_pending;
+    in-out property <bool> tier_form_conflict_pending;
+    callback tier_form_row(string) -> int;
+    // Whether the edit that bumped `form_reseed_pulse` changed the tier count (add, remove, or their undo and
+    // redo). `EditorInspector.reseed_after_external_change` treats a dirty form differently in that case.
+    in property <bool> form_reseed_tier_count_changed: false;
 
-    // Bumped by Ctrl+F to focus the tier filter box. A counter, not a direct call: the filter
-    // sits inside an `if` branch that the root shortcut scope cannot reach by element id. A
-    // counter also fires `changed` on every press, since writing the same value does not.
+    // Bumped by Ctrl+Shift+F to focus the tier filter box, which sits in an `if` branch that the
+    // root shortcut scope cannot reach by id. A counter fires `changed` on every press.
     in-out property <int> filter_focus_pulse: 0;
-    // The value of `filter_focus_pulse` that `EditorView` last acted on. The view is not mounted
-    // while the short one-pane layout shows the 3D view, so a pulse can arrive before it exists:
-    // its `init` compares the two and focuses the box when they differ.
+    // The `filter_focus_pulse` that `EditorView` last acted on. A pulse can arrive while the view is
+    // not mounted (one-pane layout on the 3D view): its `init` compares the two and focuses the box.
     in-out property <int> filter_focus_seen: 0;
 
-    // --- Showing the right area for an action ---------------------------------------------
-    // On a short narrow window the Design place shows ONE pane at a time (`Tab3dContent.one_pane`):
-    // 0 the 3D view, 1 the tier editor. An action whose result or controls are in the other
-    // pane asks for it here. `Tab3dContent` owns the pane and reads the request in `init` and
-    // in a `changed` handler (it may be mounted only after the request), compares `pane_pulse`
-    // with `pane_seen` and then sets the pane. A guide step that points into a pane wins over
-    // the request, and a later pick on the pane switch wins over both. In every other layout
-    // both panes are on screen and the request does nothing.
-    // `pane_request` -1 asks only for the guide step's own pane ("Show Me Where").
+    // A guide action can reveal the Panes it needs. A pane request of -1 reveals the current step.
     in-out property <int> pane_request: 1;
     in-out property <int> pane_pulse: 0;
     in-out property <int> pane_seen: 0;
-    // The request is for a short visit (picking a meet corner in the 3D view): when it switched
-    // the pane, `Tab3dContent` notes the pane it left in `pane_return` (-1: nothing to go back
-    // to), and `release_temporary_pane` goes back there.
+    // A short visit (picking a meet corner in the 3D view): `Tab3dContent` notes the pane it left
+    // in `pane_return` (-1: none), and `release_temporary_pane` goes back there.
     in-out property <bool> pane_temporary: false;
     in-out property <int> pane_return: -1;
+    // The pane on screen in the one-pane layout: 0 the picture, 1 the side panel; -1 while both
+    // show.
+    in-out property <int> pane_shown: -1;
     // Asks for `pane` (0 the 3D view, 1 the tier editor) in the one-pane layout.
     public function request_pane(pane: int) {
         root.pane_temporary = false;
@@ -124,28 +130,33 @@ export global EditorModel {
         root.pane_temporary = false;
         root.pane_return = -1;
     }
-    // Shows the Tier form where a tier is written: the inspector's Tier tab, the inspector and
-    // the tier table unfolded, and the tier editor pane. Callers check the guide's lock
-    // (`GuideModel.allows_tier_form()`) themselves, as their buttons do.
-    public function show_tier_form() {
-        root.inspector_tab = 0;
-        root.inspector_collapsed = false;
-        root.tier_table_collapsed = false;
-        root.request_pane(1);
-    }
-    // Selects the tier at `index` and shows it in the Tier form (`show_tier_form`). The two
-    // flags are the guide's locks, `GuideModel.allows_tier_form()` and `allows_tier_table()`,
-    // passed in because `models/guide.slint` imports this file and not the other way round.
-    // With the form locked the tier is only selected, and the tier table unfolded when that is
-    // allowed.
-    public function show_tier(index: int, form_allowed: bool, table_allowed: bool) {
+    // Shows the Tier form (`gui::commands::run::show_tier_form`). Callers check
+    // `GuideModel.allows_tier_form()` themselves, as their buttons do.
+    callback show_tier_form();
+    // Selects the tier in this row and shows it: the Tier form, or only the table while a lesson
+    // locks the form.
+    callback show_tier(int);
+    // Selects tier `index` (-1: the new-tier form) as the cutter's own move: the Tier form applies
+    // a pending change first. A move the program makes writes `selected_tier_index` directly.
+    public function pick_tier(index: int) {
+        if index != root.selected_tier_index { root.user_pick_serial += 1; }
         root.selected_tier_index = index;
-        if form_allowed {
-            root.show_tier_form();
-        } else if table_allowed {
-            root.tier_table_collapsed = false;
-        }
     }
+    // A new tier was asked for: counted up by `start_tier`, answered by the inspector, which
+    // fills in the girdle preset (angle 90, exact scale value 1) when `new_tier_preset` says so.
+    in-out property <int> new_tier_pulse: 0;
+    in-out property <bool> new_tier_concave: false;
+    out property <bool> new_tier_preset: false;
+    function start_tier(concave: bool, preset: bool) {
+        root.user_pick_serial += 1;
+        root.new_tier_concave = concave;
+        root.new_tier_preset = preset;
+        root.new_tier_pulse += 1;
+        root.selected_tier_index = -1;
+        root.show_tier_form();
+    }
+    public function begin_new_tier(concave: bool) { root.start_tier(concave, false); }
+    public function begin_girdle_facet() { root.start_tier(false, true); }
     // Puts the cursor into the tier filter box (Ctrl+Shift+F, "Filter Tiers"): the
     // tier table unfolded, the tier editor pane, then the focus pulse.
     public function focus_tier_filter() {
@@ -157,11 +168,13 @@ export global EditorModel {
     // Path the startup prompt offers to open, or "" for no offer. The editor
     // still starts blank either way; this only offers to avoid surprising silent
     // reopening of yesterday's work, which would hide a crash-recovery file.
-    in-out property <string> startup_restore_path: "";
+    in property <string> startup_restore_path: "";
     // Whether that path is a leftover AUTOSAVE (a previous run that did not shut
     // down cleanly) rather than an ordinary recent file. Changes the wording, and
     // the stakes: an autosave holds work that was never saved at all.
     in property <bool> startup_restore_is_autosave: false;
+    // The look for a design to offer is still running.
+    in property <bool> startup_restore_pending: false;
     callback startup_restore_accept();
     callback startup_restore_dismiss();
     // Removes the offered autosave file from disk and dismisses the prompt --
@@ -174,42 +187,36 @@ export global EditorModel {
     callback startup_restore_forget();
 
     in property <[EditorTierItem]> tiers: [];
+    // Whether a row of `tiers` is detached; pushed with them. The Simple interface hides Detach
+    // and says so with a note.
+    in property <bool> any_tier_detached: false;
+    // How many rows of `tiers` are flat; concave rows follow them.
+    in property <int> flat_tier_count: 0;
+    // The tier table's rows: a heading where the block changes, then the tiers (built with `tiers`).
+    in property <[TierTableEntry]> table_rows: [];
     // The row whose "..." menu is open, copied by `TierRowActions.open()` in that row. The menu's
     // items read the tier from here, never from the row: a `PopupWindow` inside a `for` row could
     // act on another row's tier (Delete on Tier 3 removed Tier 1).
     in-out property <EditorTierItem> row_menu_item;
 
-    // The tier table's search/filter box. Slint owns the typed text; Rust
-    // performs the substring test via the pure callback below. This keeps
-    // typing responsive (no round trip) while letting each row's visibility
-    // binding react to changes without explicit Rust pushes.
+    // The typed tier filter feeds Rust’s predicate and reacts to tier-list changes.
     in-out property <string> tier_filter_text: "";
     pure callback tier_matches_filter(string, string) -> bool;
-    // Whether a tier in the given list already carries the name (any case; a `/`-joined name
-    // counts each of its names). The quick-add buttons (Table, Girdle, Culet) use it to switch
-    // themselves off while their name is taken, as saving would be refused. Pass `tiers` so the
-    // answer is asked again whenever the list changes.
+    // Check names case-insensitively, including every name in a slash-separated list.
+    // Rust reads the rows with `tracked_rows`, so a binding follows a row that changes in place.
     pure callback tier_name_taken([EditorTierItem], string) -> bool;
     in property <bool> can_undo: false;
     in property <bool> can_redo: false;
     in property <string> status_text: "";
     in property <bool> status_is_problem: false;
 
-    // One-shot "Meets" combo override, read by `EditorInspector.load_tier_into_form` when
-    // `selected_tier_index` next changes, then reset to -1. The table's "Add Anchor" action uses
-    // it to open the Tier tab on "Exact scale value" (`constraint_kind == 2`). -1 means no
-    // suggestion: load the tier's own kind.
+    // One-use Meets kind override for the next tier load. -1 uses the tier’s saved kind.
     in-out property <int> suggested_constraint_kind: -1;
-
-    // --- R3B ---
-    // Set by the tier list's "Add Tier" menu (Girdle Facet Preset); the Tier form fills in a girdle
-    // facet (90 degrees, exact scale value 1) when it sees it, then clears it.
-    in-out property <bool> girdle_preset_pending: false;
 
     // One-time explainer card shown when a design's solve first fails with
     // `MissingAnchor`. The dismiss callback argument is the "Don't show again"
     // checkbox state, which persists the suppression via `AppSettings`.
-    in-out property <bool> anchor_explainer_open: false;
+    in property <bool> anchor_explainer_open: false;
     callback anchor_explainer_dismiss(bool);
 
     in-out property <int> preform_shape_index: 1;
@@ -217,7 +224,7 @@ export global EditorModel {
     in-out property <string> preform_length_over_width: "1.00";
     in-out property <string> preform_depth: "1.20";
     // Millimeter equivalent of Half-Width/Depth above, shown read-only alongside
-    // the editable model-unit fields; empty until girdle diameter anchors scale.
+    // the editable model-unit fields; empty until a girdle width anchors the scale.
     in property <string> preform_half_width_mm_text: "";
     in property <string> preform_depth_mm_text: "";
     // Where the design's rough came from when it is a planned piece from the Rough Planner
@@ -225,25 +232,17 @@ export global EditorModel {
     // Empty for a block or cylinder.
     in property <string> preform_source_note: "";
 
-    // Y-offset in millimeters (cutter's own measurement, not model units).
-    // Unlike Half-Width/Depth, this is typed directly in mm; Rust converts
-    // through the design's mm-per-unit factor when applying. Error toast if
-    // girdle diameter has not anchored that scale yet.
+    // Y-offset in millimeters, blank when no solved girdle width gives a scale.
     in-out property <string> preform_y_offset_mm: "0.00";
-    callback apply_preform_y_offset(string);
 
-    // The scratch text of the girdle width, edited by both the Stone tab and the Preform tab
-    // (both commit it on Enter or when the field loses focus).
-    in-out property <string> girdle_diameter_mm: "";
-    // The design's own girdle diameter, "" when unset, in the same format Rust seeds the scratch
-    // with. The Stone tab's note compares the two, so it never claims text that is only typed
-    // has been saved.
+    // The design's own girdle width with four decimals, "" when unset.
+    // `commit_stone_width` writes it.
     in property <string> design_girdle_diameter_text: "";
-    in-out property <string> specific_gravity_override: "";
-    // The middle `int` is always 0: the Yield tab's selection is not read, and `preform_tab.slint`
-    // passes a literal. Handled in
-    // `callbacks::tier_actions::design_forms::setup_apply_yield_inputs_callback`.
-    callback apply_yield_inputs(string, int, string);
+    // The design's specific gravity override with four decimals, "" when it has none.
+    // `commit_specific_gravity` writes it.
+    in property <string> design_specific_gravity_text: "";
+    // The Preform tab's Specific Gravity Override: one undoable edit. Answers "" or why not.
+    callback commit_specific_gravity(string) -> string;
 
     in property <string> volumetric_yield_text: "";
     in property <string> carat_weight_text: "";
@@ -251,32 +250,29 @@ export global EditorModel {
     in property <string> preform_fit_warning: "";
 
     in property <[string]> material_combo_options: ["(none)"];
-    in-out property <int> material_combo_index: 0;
-    in-out property <string> ri_override_text: "";
+    in property <int> material_combo_index: 0;
+    // The design's material by name, "Custom RI" for an index without a name, "" for none; it stays while the list asks.
+    in property <string> material_title: "";
+    // The cutter picked Custom RI... and has not typed the index yet.
+    in property <bool> custom_ri_pending;
+    // The design has an index and no material name.
+    in property <bool> custom_ri_set;
+    out property <bool> custom_ri: root.custom_ri_pending || root.custom_ri_set;
+    // Escape in the field that asks for the custom index: the design keeps its material.
+    callback custom_ri_dismissed();
+    // The design's own index override with four decimals, "" for none. `commit_ri_override` writes it.
+    in property <string> design_ri_override_text: "";
+    // Applies the typed RI Override. "" when applied or unchanged, else why not; it shows no message.
+    callback commit_ri_override(string) -> string;
     in property <string> effective_ri_text: "";
-    // Where `effective_ri_text` came from: typed override, catalogue material,
-    // built-in preset, or legacy design value. Shown in the inspector alongside
-    // the "Eff. RI" chip.
+    // Where `effective_ri_text` came from (typed override, catalogue, built-in, legacy value).
     in property <string> ri_source_text: "";
     in property <string> critical_angle_text: "";
-    // --- R2S ---
-    // The Stone tab's identity card: the material's crystal family ("Trigonal · uniaxial (-) ·
-    // built-in") and its dispersion in the B-G convention ("0.044"), with the chip's tooltip. All
-    // three are "" while the design names no known material
-    // (`gui::editor::view::inspector::material_identity`).
+    // Material identity card strings derived from the design material.
     in property <string> material_family_text: "";
     in property <string> material_dispersion_text: "";
     in property <string> material_dispersion_tip: "";
-    // The material facts on the identity card (`gui::editor::view::inspector::push_gem_card`):
-    // the SG, Mohs and Toughness chips, one cleavage line and, for a custom material with no
-    // data, one muted line. `gem_card_shown` is false while no known material is named.
-    // `gem_name` is the material the facts describe; the library view shows them only while it
-    // names the material on show. `gem_sg` ("3.53") and `gem_mohs` ("8", "7.5-8") are bare
-    // values for their chips, `gem_toughness` is the whole chip text ("Toughness Fair"); each is
-    // "" while no source gives the value. `gem_cleavage` is the cleavage text ("perfect basal
-    // {001}") and `gem_cleavage_warns` is true when it is a cutting risk. `gem_empty` is true for
-    // a custom material with no gem data at all. Care, fracture and sources live on the details
-    // page.
+    // Facts and Material Reference link for the design material. Blank fields have no published value.
     in property <bool> gem_card_shown: false;
     in property <string> gem_name: "";
     in property <string> gem_sg: "";
@@ -285,30 +281,24 @@ export global EditorModel {
     in property <string> gem_cleavage: "";
     in property <bool> gem_cleavage_warns: false;
     in property <bool> gem_empty: false;
-    // The identity chips of the material `gem_name` names, for the library card (which has no
-    // design to read them from): `gem_ri` ("1.6200"), `gem_critical` ("38.10°") and
-    // `gem_dispersion` ("0.014", the B-G figure). Each is "" while no material is named.
+    // The identity chips of `gem_name`, for the library card (no design there): `gem_ri` ("1.6200"),
+    // `gem_critical` ("38.10°"), `gem_dispersion` ("0.014", B-G). Each is "" while none is named.
     in property <string> gem_ri: "";
     in property <string> gem_critical: "";
     in property <string> gem_dispersion: "";
     // Open the Material Reference window on the material with this name.
     callback open_material_reference(string);
-    // --- end R2S ---
-    // The design's color combo: "Material Default" (the material's own color), the material's
-    // color variants, the nine generic presets (only for a material that looks the same in every
-    // direction), then the last entry "Custom..." (the color editor). A keyed list pushed from
-    // Rust (`gui::editor::body_color_combo`, `pleochroma_editor::material::color_entries`): the
-    // length varies with the material, and the index only means something against THIS list,
-    // so Rust resolves an Apply's index against the list it last pushed.
+    // Material choices and the active design choice. Rust resolves indices against this list.
     in property <[string]> body_color_options: ["Material Default"];
-    in-out property <int> body_color_index: 0;
-    // The face-up swatch of each combo row (transparent for "Custom...") and its tooltip text
-    // (for a stone with two or three colors the color of each direction). Parallel to
-    // `body_color_options`; the Stone tab shows the selected row's.
+    // The row of the design's own color. Rust writes it on every refresh; a pick asks `body_color_picked`.
+    in property <int> body_color_index: 0;
+    // The design's color face up; transparent when it is not known.
+    in property <color> design_color_swatch;
+    // The face-up swatch of each combo row (transparent for "Custom...") and its tooltip text (for a stone
+    // with two or three colors each direction's color). Parallel to `body_color_options`.
     in property <[color]> body_color_swatches: [];
-    // The second half of each row's tile: the color across the crystal axis of a pleochroic entry,
-    // else the same color as `body_color_swatches`. Parallel to it; a tile with no entry here
-    // (a list not pushed yet) shows one color.
+    // The second half of each row's tile: the color across the crystal axis of a pleochroic entry, else as
+    // `body_color_swatches`. Parallel to it; a tile with no entry here (list not pushed yet) shows one color.
     in property <[color]> body_color_swatches_across: [];
     in property <[string]> body_color_tips: [];
     // The design keeps a single legacy color on a material whose own color depends on the
@@ -322,54 +312,51 @@ export global EditorModel {
     // "Nearest Variant" of a legacy color: apply the variant of the material (the material's own
     // color included) whose face-up color is closest to the legacy one (one undo step).
     callback convert_to_nearest_variant();
-    // The Design settings colour editor (the combo's last entry, "Custom...") keeps its
-    // state in `BodyColorEditorModel` (`models/body_color_editor.slint`).
-    // The linked viewport's material name with its color (`Sapphire (Yellow)`),
-    // empty while the design has no color override or the viewport is unlinked.
-    // Shown beside the Stone tab's material chip.
+    // Design-side color, and the chip readout shared with the Stone tab.
     in property <string> body_color_readout: "";
-    // The design's material is a custom material whose color is a physics recipe. The per-design
-    // color (a legacy color or a color variant) replaces the whole absorption tensor, i.e. the
-    // physical color, so the color combo is greyed out for it ("replaces the physical color")
-    // until a physics override exists (follow-up). `physics_override_conflict` is true when a
-    // color is already set on such a design -- shown as a warning (it still wins until cleared).
+    // The material as the panels name it: the body-color variant while the view follows the design.
+    public pure function shown_material() -> string {
+        return ViewportModel.render_color_targets_design && root.body_color_readout != ""
+            ? root.body_color_readout : ViewportModel.traced_material_text;
+    }
+    // A custom material may have a physics color recipe. A design color still overrides it.
     in property <bool> design_material_is_physics: false;
     in property <bool> physics_override_conflict: false;
-    // The material has colour zones, and its colour is those zones: the body-colour override
-    // does not apply, so the colour controls are greyed out with a note.
+    // The material has color zones, and its color is those zones: the body-color override
+    // does not apply, so the color controls are greyed out with a note.
     in property <bool> design_material_is_zoned: false;
-    // (material combo index, RI override text, body color combo index).
-    callback apply_design_material(int, string, int);
+    // A row of `material_combo_options` was picked.
+    callback material_picked(int);
+    // A row of `body_color_options` was picked.
+    callback body_color_picked(int);
 
-    // Inferred material shown as a guess, never a fact. Imported `.asc` files
-    // carry only refractive index, so unnamed designs show a nearest-n_D guess
-    // (tolerance 0.02). `material_guess_text` is the full label with "?";
-    // empty when design names a material or nothing built-in is close enough.
-    // `material_guess_name` is the bare species to write back on acceptance.
-    // `material_guess_other_candidates_text` lists other built-ins in tooltip.
+    // Inferred material for imports without a material. The tooltip lists other candidates.
     in property <string> material_guess_text: "";
     in property <string> material_guess_name: "";
     in property <string> material_guess_other_candidates_text: "";
-    // True when the badge labels a material Load Selected already applied from the library
-    // entry (the design's own material, still marked inferred): the badge then offers no
-    // "Set Material" button, since there is nothing left to confirm.
+    // True when Load Selected already applied the badge's material from the library entry (the
+    // design's own, still marked inferred): there is then no "Set Material" button.
     in property <bool> material_guess_applied: false;
-    // Explicit one-click confirmation of the guess (not a silent auto-fill).
-    // Writes as an ordinary, undoable `Edit::SetMaterial`.
+    // One-click confirmation of the guess, an ordinary undoable `Edit::SetMaterial`.
     callback set_material_from_guess(string);
 
-    // Live critical-angle guidance in the Tier form's Angle field, updated on
-    // every keystroke (not just on acceptance). Shows the same margin/estimate
-    // the MARGIN column displays for saved rows. `level`: 0 safe / 1 marginal /
-    // 2 windows / -1 nothing to show.
+    // Live critical-angle guidance. Tones 0, 1, 2 and -1 denote safe, close, window and unavailable.
     in property <string> angle_live_margin_text: "";
     in property <int> angle_live_margin_level: -1;
     in property <bool> angle_live_margin_is_estimate: false;
-    callback angle_live_preview(string);
+    callback angle_live_preview();
 
-    in-out property <int> gear_index: 1;
-    in-out property <string> gear_custom_text: "96";
-    callback gear_apply(int, string);
+    // The gears of the New Design form; the last entry is a typed one. Set once with the window.
+    in property <[string]> gear_options: [];
+    out property <int> gear_custom_index: root.gear_options.length - 1;
+    // The Design sheet's segments and the one the design's gear is.
+    in property <[string]> gear_segments: [];
+    in property <int> gear_segment: 0;
+    in property <string> gear_custom_text: "96";
+    // The open design's gear, a tooth count.
+    in property <int> gear_teeth: 96;
+    // A tooth count as text; `true` when the remap dialog opened.
+    callback gear_apply(string) -> bool;
     in property <bool> gear_remap_open: false;
     in property <[GearRemapRow]> gear_remap_rows: [];
     // The gear change the dialog is about (tooth counts) and how many rows fall between two
@@ -380,14 +367,18 @@ export global EditorModel {
     callback gear_remap_confirm();
     callback gear_remap_cancel();
 
-    in-out property <string> symmetry_order_text: "8";
-    in-out property <bool> mirror: true;
-    callback apply_symmetry(string, bool);
-    // A live "N tiers would become incomplete orbits" dry-run preview of the
-    // proposed Symmetry Order/Mirror change, shown before Apply commits anything.
-    // Empty until the first request or when typed order doesn't parse.
+    in property <string> symmetry_order_text: "8";
+    in property <bool> mirror: true;
+    // `true` when the design has this symmetry now.
+    callback apply_symmetry(string, bool) -> bool;
+    // A dry run of the proposed Symmetry Order/Mirror change: how many tiers would become
+    // incomplete orbits, or why it cannot be applied. Empty until the first request.
     in property <string> symmetry_preview_text: "";
-    callback request_symmetry_preview(string, bool);
+    // The proposed order cannot be applied; `symmetry_preview_text` says why.
+    in property <bool> symmetry_preview_refused: false;
+    // `true` when this is a change of the design's symmetry, or a text that is refused; the two
+    // properties above say what it does or why not.
+    callback request_symmetry_preview(string, bool) -> bool;
 
     in property <string> material_suggestion_text: "";
     in property <string> material_suggestion_name: "";
@@ -404,17 +395,14 @@ export global EditorModel {
     in-out property <string> new_symmetry_order_text: "8";
     in-out property <bool> new_mirror: true;
     in-out property <int> new_material_index: 0;
-    // Shared source of truth for material options (pushed from Rust every
-    // refresh, rather than hand-maintained in the dialog).
+    // The built-in materials, set once when the window is set up.
     in property <[string]> new_material_options: [];
-    // "Start from" template choice (0 empty, 1 standard round brilliant). On the
-    // model rather than local to the dialog because both the Create button and
-    // the Return-key handler need to read it; a dialog-local value would be
-    // invisible to the second call site. Starts at 1: the dialog opens on the
-    // round brilliant; the guides set it to 0 so their first step sees Empty.
+    // New design template. The guides start with 0 (Empty), and 1 is the standard round brilliant.
     in-out property <int> new_template_index: 1;
 
     callback new_design_create(int, string, string, string, int, string, string, bool, int, int);
+    // Why the text cannot be used in this field of New Design's Empty form, "" when it can.
+    pure callback new_design_problem(NewDesignField, string) -> string;
 
     callback load_selected();
     callback solve();
@@ -426,30 +414,56 @@ export global EditorModel {
 
     callback undo();
     callback redo();
-    callback apply_preform(int, string, string, string);
+    callback commit_preform(int, string, string, string, string) -> bool;
+    in-out property <bool> preform_edit_pending;
+    in property <string> preform_edit_epoch;
+    in property <int> applied_preform_shape;
+    in property <string> applied_preform_half_width;
+    in property <string> applied_preform_ratio;
+    in property <string> applied_preform_depth;
+    in property <string> applied_preform_y;
+    // The cutter typed or dragged a girdle offset that is not applied. The offset cannot be
+    // compared with `applied_preform_y`: that is empty while the design is not solved.
+    in-out property <bool> preform_y_typed;
+    public pure function preform_geometry_differs() -> bool {
+        return root.preform_shape_index != root.applied_preform_shape
+            || root.preform_half_width != root.applied_preform_half_width
+            || root.preform_length_over_width != root.applied_preform_ratio
+            || root.preform_depth != root.applied_preform_depth;
+    }
+    public pure function preform_differs() -> bool {
+        return root.preform_geometry_differs() || root.preform_y_typed;
+    }
     callback save_tier(int, string, int, string, string, string);
-    // The concave tier form's Save/Add: `index` is the concave tier's position in
-    // `design.concave_tiers`, or -1 to add one. A separate callback rather than a
-    // wider `save_tier`, whose six arguments stay as they are.
+    // The concave tier form's Save/Add: `index` is the concave tier's position in `design.concave_tiers`, or
+    // -1 to add one. A separate callback rather than a wider `save_tier`, whose six arguments stay as they are.
     callback save_concave_tier(int, ConcaveFormData);
-    // "+ Add Concave Tier" (tier table toolbar, command bar): Rust opens the inspector's
-    // Tier tab on a blank concave form (`inspector_concave_mode`).
+    // 'Concave Tier' of the Add Tier menu, palette and lessons: Rust calls `begin_new_tier(true)`.
     callback add_concave_tier();
-    // A concave tier read back as form fields at full precision (`concave_tier_form_fields`),
-    // for the inspector to seed its draft from; `index` is the table position of a
-    // concave row. Pure: it reads the design and changes nothing.
+    // A concave tier read back as form fields at full precision (`concave_tier_form_fields`), for the
+    // inspector to seed its draft from; `index` is a concave row's table position. Pure: it changes nothing.
     pure callback concave_form_data(int) -> ConcaveFormData;
     callback remove_tier(int);
     callback toggle_detach(int);
     callback inline_set_angle(int, string);
+    // Applies a typed angle to the tier with this entry of `tier_form_identities`. Answers "" when the angle
+    // is applied or unchanged, else the sentence that says why not; it shows no message itself.
+    callback commit_tier_angle(string, string) -> string;
     callback nudge_angle(int, float);
+    // Applies the angle nudges this window's tier list has queued (`gui::editor::callbacks::tier_actions::nudge`):
+    // `true` when the design is busy and they could not be applied yet. Every action that reads the design asks
+    // first, through `drain_pending_edits`. The queue belongs to the handler, so each window has its own;
+    // without a handler nothing is queued and it answers `false`.
+    callback flush_pending_nudges() -> bool;
     callback duplicate_tier(int);
     callback toggle_multi_select(int);
+    // Ticks (true) or unticks (false) one flat tier. Nothing happens when it is so already.
+    callback set_multi_select(int, bool);
     // Shift+click range select: replaces `multi_selected` set with all tiers
     // between the current selection anchor and this index, inclusive.
     callback select_tier_range(int);
     callback export_asc();
-    // The same edited schedule as an experimental Gem Cut Studio `.gcs` file
+    // The same edited cutting instructions as a Gem Cut Studio `.gcs` file
     // (`gui::editor::native_io::export::setup_export_asc_callback`).
     callback export_gcs();
     // "Export Cutting Sheet (HTML)...": the standard template as a self-contained web page,
@@ -458,22 +472,20 @@ export global EditorModel {
     // "Export Cutting Sheet (PDF)...": the standard template alone, as a PDF ready to print
     // (`gui::editor::native_io::export::setup_export_cutting_sheet_callback`).
     callback export_cutting_sheet_pdf();
+    // The Cutting Instructions list shows the selected library design, not the open one: opens that design in
+    // the editor (Load Selected, with its question about unsaved changes) and then does `action` on it,
+    // 1 = Print / PDF, 2 = Start Cut Mode, 3 = show its tiers (`gui::editor::landing`). A failed load does nothing.
+    callback act_on_selected_design(int);
     // 2D diagram alone as PNG, sharing the cut sheet's rendering path.
     callback export_diagram();
-    // Explicit "Save As" action; distinct from `save_native` (the File > Save
-    // action, writing the `.psdd` design file) which writes directly to the
-    // design's known file when one exists. `open_native` is File > Open.
+    // Explicit "Save As" action; distinct from `save_native` (the File > Save action, writing the `.psdd`
+    // design file) which writes directly to the design's known file when one exists. `open_native` is File > Open.
     callback save_native_as();
     callback save_native();
     callback open_native();
     callback adopt_meet(int);
 
-    // Multi-select batch actions and the tier list's own "N selected" indicator
-    // (`editor_tier_table.slint`'s header) -- see `gui::editor::callbacks::
-    // tier_actions::setup_clear_multi_select_callback`/`setup_remove_multi_selected_
-    // callback`. Pushed alongside every `tiers` refresh from the same
-    // `apply_multi_selection` call site that already patches each row's own
-    // `multi_selected` flag, so the two never disagree.
+    // Batch actions and the selected count use the editor’s live multi-selection.
     in property <int> multi_selected_count: 0;
     callback clear_multi_select();
     callback remove_multi_selected();
@@ -482,34 +494,16 @@ export global EditorModel {
     // or +1 (later) in cut order.
     callback move_tier(int, int);
 
-    // "Complete orbit" -- expands the tier's incomplete orbit unit(s) to their full
-    // symmetric membership via `Design::add_orbit_member`, shown on the tier
-    // table's ORBIT cell whenever `EditorTierItem::orbit_incomplete` is set.
+    // "Complete Orbit" -- expands the tier's incomplete orbit unit(s) to their full symmetric membership via
+    // `Design::add_orbit_member`, shown on the ORBIT cell whenever `EditorTierItem::orbit_incomplete` is set.
     callback complete_orbit(int);
 
-    // Per-facet editing callbacks (declared here only because a global's
-    // callback must be declared in the file that owns the global -- see this
-    // file's own module-level convention). The first
-    // argument is always the tier index; the second is the index-wheel
-    // position for the three facet callbacks, or the tooth count to rotate by
-    // for `tier_rotate_indices`. No handler body belongs here -- see
-    // `gui::editor::callbacks` for where these are actually wired.
+    // Facet actions are wired in the editor. Positions are index-wheel coordinates.
     callback facet_remove(int, float);
     callback facet_toggle_detach(int, float);
-    callback facet_add(int, float);
-    callback tier_rotate_indices(int, float);
     callback tier_mirror_indices(int);
 
-    // Tier-table actions, declared here for the same reason as the facet
-    // callbacks above (the table lives in `editor_tier_table.slint`, which
-    // cannot declare a callback on a global it does not own). Wired in
-    // `gui::editor::callbacks::tier_actions`.
-    //
-    // `adopt_all` takes every tier whose solved angle the solver has already
-    // proposed and applies the whole set as one undoable batch.
-    // `pin_to_mast` takes the tier index to convert to a `ScaleReference`
-    // constraint against the current solve's mast.
-    // `highlight_tooth` takes an index-wheel position; -1 clears the tint.
+    // Tier actions take table positions. Highlight takes a wheel position, with -1 clearing the tint.
     callback adopt_all();
     // Like `adopt_all` but restricted to the multi-selection, as one undo step.
     callback adopt_selected();
@@ -518,75 +512,42 @@ export global EditorModel {
     callback pin_to_mast(int);
     callback highlight_tooth(int);
 
-    // Chip row for the inspector's currently loaded tier: one entry per
-    // index-wheel position, each flagging whether that occurrence is detached.
-    // Top-level property (not a field on `EditorTierItem`) because the tier list
-    // is built on a background thread and shipped inside a `Send` struct, which
-    // cannot contain `ModelRc`. Pushed on every tier edit or selection change.
+    // One facet chip per position of the selected tier, rebuilt after edits or selection changes.
     in property <[IndexChipItem]> selected_tier_chips: [];
 
-    // Cheater offset for the inspector's currently loaded tier. Top-level
-    // property (like `selected_tier_chips` above) describing only the loaded
-    // tier, not every row. Empty string means no offset set.
-    in-out property <string> selected_tier_cheater_offset_text: "";
-    callback apply_cheater_offset(int, string);
+    // The note and the cheater offset of one tier, named by its entry in `tier_form_identities`. They answer ""
+    // when the text is applied or unchanged, else the sentence that says why not, and show no message.
+    callback commit_tier_note(string, string) -> string;
+    callback commit_tier_cheater(string, string) -> string;
 
-    // Per-tier cutter-authored free-text note. Top-level property describing
-    // only the inspector's currently loaded tier. Empty string means no note set.
-    in-out property <string> selected_tier_note_text: "";
-    callback apply_tier_note(int, string);
-
-    // How the inspector's currently loaded tier is frosted (`Design::tier_frosting`): the whole
-    // tier (`selected_tier_frosted`, the Frosted toggle's state) or only some of its facets
-    // (`selected_tier_frosted_partly`, shown as a note; the chips mark which). Both are false for
-    // a polished tier. `set_tier_frosted` and `toggle_facet_frosted` are undoable edits.
-    in-out property <bool> selected_tier_frosted: false;
+    // The loaded tier's finish (0 polished, 1 frosted, 2 ground), ground note and hidden values.
+    in property <int> selected_tier_finish;
+    in property <string> selected_tier_ground_note;
+    in property <bool> selected_tier_hides_values;
     in property <bool> selected_tier_frosted_partly: false;
     callback set_tier_frosted(int, bool);
     callback toggle_facet_frosted(int, float);
 
     // Unsaved-changes tracking for Save/Discard/Cancel guards and UI badges.
-    // Driven by Rust-side dirty tracking, but also recomputed reactively here:
-    // watching `tiers` reassignment catches edits from all paths.
-    in-out property <bool> is_dirty: false;
+    // Worked out in Rust: `push_tiers` calls `recompute_dirty` after every push of the tiers.
+    in property <bool> is_dirty: false;
     callback recompute_dirty();
-    changed tiers => { recompute_dirty(); }
 
-    // The Save/Discard/Cancel dialog New/Load Selected/Open show in front of
-    // their own destructive replace-the-design step whenever `is_dirty` is true --
-    // see `gui::editor::callbacks::tier_actions::setup_unsaved_guard_dispatch` for
-    // the Rust side, and `gui::editor::state::PendingUnsavedAction` for what "Save"/
-    // "Discard" actually resume.
-    in-out property <bool> unsaved_dialog_open: false;
+    // Save/Discard/Cancel guards a pending New, Load Selected or Open.
+    in property <bool> unsaved_dialog_open: false;
     in property <string> unsaved_dialog_message: "";
+    // `false` when only a filled form is at risk: there is nothing to save.
+    in property <bool> unsaved_dialog_can_save: true;
     callback unsaved_dialog_save();
     callback unsaved_dialog_discard();
     callback unsaved_dialog_cancel();
 
-    // A single in-window Yes/No confirmation shared by every write-path
-    // decision that needs one -- "this design is not a closed solid, write
-    // anyway?" and "overwrite an existing file that belongs to a different
-    // design?". Generic on purpose (heading/message/primary label are all
-    // set by whichever call site opens it, mirroring
-    // `unsaved_dialog_*` above), since the two
-    // situations never overlap and sharing one dialog is simpler than two
-    // near-identical ones. `write_confirm_primary_label` names the
-    // affirmative action ("Save Anyway", "Overwrite"); Cancel (always shown
-    // by `ConfirmActionDialog`) is the decline, matching the native
-    // dialog's own Yes/No shape -- declining produces no toast.
+    // Shared confirmation for write paths. Rust retains the pending action until the answer.
     in-out property <bool> write_confirm_open: false;
     in property <string> write_confirm_heading: "";
     in property <string> write_confirm_message: "";
     in property <string> write_confirm_primary_label: "";
-    // Whether THIS particular write-confirm prompt offers "Don't ask again"
-    // at all (`gui::editor::
-    // native_io::ask_write_confirm`'s `suppress_key` -- `None` for a call site
-    // that never offers it, e.g. the unsaved-changes/fingerprint-mismatch guards,
-    // which are separate dialogs anyway). `write_confirm_dont_ask` is the
-    // checkbox's own live state, bound two-way to `ConfirmActionDialog.dont_ask`
-    // at the mount site (`app.slint`) -- `native_io`'s accept handler reads it
-    // once, at the moment of acceptance, to decide whether to persist the
-    // suppression.
+    // Whether this prompt offers suppression. It applies to the specific confirmation only.
     in property <bool> write_confirm_show_dont_ask: false;
     in-out property <bool> write_confirm_dont_ask: false;
     callback write_confirm_accept();
@@ -594,44 +555,40 @@ export global EditorModel {
 
     in property <bool> deep_solve_available: false;
     in property <string> deep_solve_hint: "";
-    // `deep_solve_hint` broken into short lines (`\n`) for the built-in Tooltip, which cannot
-    // wrap; the log popup and the accessible description keep the plain `deep_solve_hint`.
-    in property <string> deep_solve_tooltip: "";
     in property <bool> deep_solve_running: false;
     in property <string> deep_solve_status: "";
     in property <bool> deep_solve_status_is_problem: false;
-    // True once the design has changed since `deep_solve_status` was computed. Pushed on every
-    // edit (`gui::editor::view::push_stale_content`). Drives `stale_badge.slint` beside the Deep
-    // Solve line. The result text is badged, never cleared.
+    // True once the design has changed since `deep_solve_status` was computed. Pushed on every edit
+    // (`gui::editor::view::panel_stale::push_stale_content`). Drives `stale_badge.slint`; the result text is never cleared.
     in property <bool> deep_solve_stale: false;
-    // [`deep_solve_stale`]'s Optimize counterpart -- true once the design has
-    // moved on from the generation `EditorState::pending_optimize`'s currently
-    // held (appliable) result was computed against.
+    // The last Deep Solve has ended (accepted, refused, failed or cancelled) and the design has
+    // not changed since. The status strip tells the end only then.
+    in property <bool> deep_solve_end_is_current: false;
+    // True while the list of the Optimize tab holds a run that does not describe the design as it is now.
+    // The same fact as `OptimizeModel.results_stale`, for the status strip and the Details window.
     in property <bool> optimize_stale: false;
     callback deep_solve();
     // Abandons a running Solve or auto-solve. `Design::solve` has no checkpoint, so the worker
     // keeps running; its in-flight result is discarded and the editor returns at once.
     callback solve_cancel();
     callback deep_solve_cancel();
-    // Per-tier table behind `deep_solve_status`'s aggregate verdict: one row per
-    // tier whose mast the verified repair disagreed with. Empty on cancellation,
-    // full agreement, or before a run completes.
+    // One row per tier whose mast the last complete run would change. Empty while a run goes and when every
+    // tier agrees. A cancelled or failed run brings the rows of the run before it back.
     in property <[DeepSolveTierRow]> deep_solve_tier_rows: [];
     // Opt-in "Pin to verified mast" action: applies the verified repair as a
     // scale constraint for that tier (no-op with toast if the run is stale).
     callback pin_verified_mast(string);
 
-    // Cutter's typed printed proportions (Vol/W^3, L/W, C/W, P/W, H/W) for
-    // Deep Solve's external verification. Empty field means "not typed"; blank
-    // text matches how catalogue figures tolerate missing columns.
-    in-out property <string> printed_vol_w3_text: "";
-    in-out property <string> printed_lw_text: "";
-    in-out property <string> printed_cw_text: "";
-    in-out property <string> printed_pw_text: "";
-    in-out property <string> printed_hw_text: "";
-    // Parses the five fields above and commits those that parse as positive
-    // finite numbers into the design's printed proportions.
-    callback apply_printed_proportions(string, string, string, string, string);
+    // The design's printed proportions (Vol/W^3, L/W, C/W, P/W, H/W), which Deep Solve checks against.
+    // Rust writes the five texts whenever the stored figures changed. An empty text is a figure not stated.
+    in property <string> printed_vol_w3_text: "";
+    in property <string> printed_lw_text: "";
+    in property <string> printed_cw_text: "";
+    in property <string> printed_pw_text: "";
+    in property <string> printed_hw_text: "";
+    // Commits one printed proportion: the key of the figure (vol-w3, lw, cw, pw, hw) and the typed text.
+    // Answers an empty text when applied or unchanged, else why not. It shows no message itself.
+    callback commit_printed_proportion(string, string) -> string;
 
     in property <bool> optimize_available: false;
     in property <string> optimize_hint: "";
@@ -642,15 +599,18 @@ export global EditorModel {
     // Per-tier table of changes: one row per tier a pending result would move,
     // with magnitude. Empty while there is no current un-applied result.
     in property <[OptimizeChangeRow]> optimize_change_rows: [];
+    // True while the picked candidate can be applied to the design as it is now.
     in property <bool> optimize_can_apply: false;
+    // A Cancel of Optimize was taken; the run ends after the try it is in.
+    in property <bool> optimize_cancelling: false;
     in-out property <string> optimize_weight_windowing: "1.0";
     in-out property <string> optimize_weight_extinction: "1.0";
     in-out property <string> optimize_weight_tilt_brilliance: "1.0";
-    // Optical weights above are free-form text (any positive number); yield is a
-    // bounded 0..1 slider where 0.0 is the default (reproduces previous runs).
+    // The optical weights above are free-form text (zero or any positive number); yield is a
+    // slider from 0 to `OptimizeModel.max_yield_weight`, where 0.0 is the default.
     in-out property <float> optimize_weight_yield: 0.0;
-    // Face-up colour weight, signed, -3..3: negative favours a lighter stone, positive a
-    // deeper and stronger colour, 0 leaves the colour out of the score.
+    // Face-up color weight, signed, -3..3: negative favours a lighter stone, positive a
+    // deeper and stronger color, 0 leaves the color out of the score.
     in-out property <float> optimize_weight_tone: 0.0;
     // The "Lively" weight of Custom, 0..30 objective points per unit of severity; 0 leaves the
     // pattern term out. The "Lively" tile sets it to the term's start weight (shown, not read).
@@ -668,41 +628,28 @@ export global EditorModel {
     // shared viewport before apply.
     callback optimize_preview_toggled(bool);
 
-    // Derived notion of "what is running right now" computed from the three
-    // `*_running` flags. Prevents overlapping operations. "" means nothing is
-    // running; shown in the status strip so a cutter always sees activity. A Design Paths run
-    // (`PathsModel.running`, which also holds while "Look at This Design" reads the stone) counts
-    // as a job of its own: the buttons of the other jobs disable as they do for each other.
-    out property <string> busy_action: solve_running
-        ? "Solve"
-        : (deep_solve_running ? "Deep Solve" : (optimize_running ? "Optimize" : (PathsModel.running ? "Design Paths" : "")));
+    // The name of the running job that blocks a Solve, "" for none; it locks the other solve
+    // and exploration buttons. Written by `gui::long_jobs`.
+    in property <string> busy_action: "";
 
     in property <[string]> manufacturability_warnings: [];
     // Per-warning tier index: -1 for lines with no specific tier. Parallel to
     // `manufacturability_warnings` (same length, same order) to link warnings to
     // tiers in the table.
     in property <[int]> manufacturability_warning_tiers: [];
-    // Every manufacturability finding of the last pass. The list above holds the same findings
-    // (the ones about concave tiers on their table row, the ones about the whole design at -1),
-    // so this equals its length. 0 until a pass lands; the status strip shows the larger of the
-    // two.
+    // Complete manufacturability findings. The summary shows at most the first two.
     in property <int> manufacturability_warning_count: 0;
-    // How many of those findings are problem facets (a facet that vanishes or comes out very
-    // small): the number of the Baseline strip's "Problem Facets" figure. 0 before a solve, which
-    // the status strip leaves out.
+    // How many of those findings are problem facets (a facet that vanishes or comes out very small): the
+    // Baseline strip's "Problem Facets" figure. 0 before a solve, which the status strip leaves out.
     in property <int> manufacturability_facet_count: 0;
 
-    // Solver's state as a real tri-state: one of "solving" | "stale" | "solved"
-    // | "failed" (plain string, not enum). Lets the UI show persistent status and
-    // the button respond correctly to edits without flipping color on every
-    // keystroke.
-    in property <string> solve_state: "solved";
+    in property <SolverState> solve_state: SolverState.solved;
     in property <int> last_solve_duration_ms: 0;
     // Facet count from the current solve (not tier count; facets are what a
     // cutter checks against published designs). 0 until a solve completes.
     in property <int> facet_count: 0;
 
-    // "Set Baseline" captures the current design + its solved masts as the Baseline (the ids
+    // "Set as Baseline" captures the current design + its solved masts as the Baseline (the ids
     // keep their "snapshot" names: tutorial routes use them).
     // "Compare to Baseline" diffs that Baseline against current state.
     callback snapshot_design();
@@ -711,47 +658,44 @@ export global EditorModel {
     // "nothing yet" and "available" look different.
     in property <bool> has_snapshot: false;
 
-    // Computes the full 4-axis tilt-performance sweep for the design currently
-    // open (not a catalogue row) off the UI thread. Saves the result when the
-    // design is in the catalogue; otherwise shows it but explains it wasn't
-    // persisted.
+    // Compute the design’s four-axis tilt performance with an optional persisted summary.
     callback compute_tilt_curves_for_open_design();
 
-    // Short label naming the design currently under edit: the paired `.asc`'s
-    // bare file name or "Untitled design". Shown in the status strip.
+    // The open design in the status strip: its `.asc` file name or "Untitled design".
     in property <string> design_label: "Untitled design";
 
     // Design metadata: `design_title` is `meta.headers[0]`; `design_extra_headers`
-    // is every further header; `design_footnotes` every footnote line; each
-    // joined/split on `"; "`. `design_gear_reference_angle` is plain text.
-    in-out property <string> design_title: "";
-    in-out property <string> design_extra_headers: "";
-    in-out property <string> design_footnotes: "";
-    in-out property <string> design_gear_reference_angle: "0.0";
-    callback apply_design_meta(string, string, string, string);
+    // is every further header; `design_footnotes` every footnote line; headers and
+    // footnotes are joined with line breaks. `design_gear_index_offset` is plain text.
+    in property <string> design_title: "";
+    in property <string> design_extra_headers: "";
+    in property <string> design_footnotes: "";
+    in property <string> design_gear_index_offset: "0.0";
+    // Commit one typed detail of the design. Each answers "" when it is applied or unchanged,
+    // else the sentence that says why not, and shows no message itself.
+    callback commit_design_title(string) -> string;
+    callback commit_design_headers(string) -> string;
+    callback commit_design_footnotes(string) -> string;
+    callback commit_index_offset(string) -> string;
 
-    // Where the last Save / Export .asc wrote. `last_saved_path` is the
-    // full path (for the reveal below); `last_saved_label` is the bare file name
-    // (for the status strip). Both empty until the first write of the session.
+    // Where the last Save wrote the open design's own file. `last_saved_path` is the full path (for the reveal
+    // below); `last_saved_label` is the bare file name (for the status strip). Both empty until the first save.
     in property <string> last_saved_path: "";
     in property <string> last_saved_label: "";
-    // Opens the folder containing `last_saved_path` in the OS file manager,
-    // through the same per-platform dispatch the Help menu's user manual uses.
-    // Wired in `gui::mod`, not `gui::editor`, because that is where the
-    // dispatch helper lives.
+    // Show the last saved file’s containing folder.
     callback reveal_last_saved_path();
+    // Copies everything the Details window shows.
+    callback copy_details();
 
-    // Proportion readouts a cutter quotes: table %, crown height, pavilion
-    // depth, total depth, length-to-width. Read "-" when the design doesn't
-    // solve/close rather than a misleading zero.
+    // Proportion readouts a cutter quotes: table %, crown height, pavilion depth, total depth,
+    // length-to-width. "-" when the design doesn't solve/close, not a misleading zero.
     in property <string> proportions_table_pct: "-";
     in property <string> proportions_crown_height: "-";
     in property <string> proportions_pavilion_depth: "-";
     in property <string> proportions_total_depth: "-";
     in property <string> proportions_length_to_width: "-";
 
-    // Additional proportion readouts: girdle thickness and printed C/W%, P/W%,
-    // G/W% ratios. Same "-" fallback and solve-dependence as above.
+    // Girdle thickness and the printed C/W%, P/W% and G/W% ratios, "-" as above.
     in property <string> girdle_thickness_text: "-";
     in property <string> crown_to_width_text: "-";
     in property <string> pavilion_to_width_text: "-";
@@ -771,127 +715,45 @@ export global EditorModel {
     in property <int> proportion_verdict_girdle_level: -1;
     in property <string> proportion_verdict_girdle_reason: "";
 
-    // The design's own cut order (angle/facet/index/notes), as the same rows
-    // "Export Edited .asc" would write -- fed to a `CuttingTableView`-style
-    // readout in a "Schedule" inspector tab, so the cutter can see the design
-    // actually being edited rather than only ever the catalogue's original
-    // schedule. Empty while the design is stale/unsolved --
-    // `EditorInspector` shows an explanatory placeholder in that case rather
-    // than a stale schedule that no longer matches the tier table.
+    // Cutting instructions in cut order. Clear them when a solve is stale.
     in property <[AngleItem]> cutting_rows: [];
+    // There are instructions to copy. A property, so that a menu item that asks for the command
+    // follows it: a row count read in Rust registers no dependency.
+    out property <bool> instructions_ready: root.has_design && root.cutting_rows.length > 0;
 
-    // Validation message for the tier-edit form, shown under the form. Set by
-    // `report_tier_form_error` (`gui::editor::callbacks::tier_actions`) for each parse or apply
-    // error, and cleared on a successful save.
+    // Validation message under the tier-edit form. `report_tier_form_error` (in
+    // `gui::editor::callbacks::tier_actions`) sets it; a successful save clears it.
     in-out property <string> tier_form_error: "";
 
     // The field `tier_form_error` concerns: "angle", "name", "indices", "constraint", or ""
     // for a general error. The inspector puts a red border on that control.
     in-out property <string> tier_form_error_field: "";
 
-    // Slint-only UI state that Rust never reads: the command bar's hover hint (one line under
-    // the button row), and the inspector's active tab (Tier, Preform or Optimize).
-    in-out property <string> hover_hint: "";
+    // The inspector's open tab: 0 Tier, 1 Preform, 2 Optimize, 4 History
+    // (`pleochroma_editor::guide::InspectorTab`). Components and Rust read and set it.
     in-out property <int> inspector_tab: 0;
-    // Whether the inspector's Tier tab shows the concave form for an "Add" draft
-    // (selection -1). A selected concave row shows it regardless. Set by Rust's
-    // `add_concave_tier` and cleared in Slint when a flat row is selected or "New Tier"
-    // is pressed, hence in-out. Purely UI state, like `inspector_tab`.
+    // Which form a new tier's draft uses; the inspector writes it for a new draft and a loaded row.
     in-out property <bool> inspector_concave_mode: false;
 
-    // Dock layout sizes and collapse flags, persisted by `gui::editor_layout` through
-    // `layout_changed`, which fires after each value is updated. `dock_width` is the
-    // viewport|dock split (`SplitHandle` in `app.slint`), `inspector_height` the table|inspector
-    // split in `editor_view.slint`. `remap_collapsed` is persisted, but no `SectionHeader`
-    // binds to it, so it has no visible effect.
+    // The width the cutter chose for the Tiers tab; what is drawn is `WindowState.tiers_width`.
     in-out property <length> dock_width: 640px;
+    // The height the cutter chose for the inspector; `EditorView` works out what is drawn.
     in-out property <length> inspector_height: 260px;
-    in-out property <bool> settings_collapsed: false;
     in-out property <bool> inspector_collapsed: false;
     // The tier table section (`editor_tier_table.slint`): collapsed, only its
     // "TIERS" header row shows and the inspector stretches to fill the dock (the
-    // stored `inspector_height` is kept for when the table is expanded again).
+    // chosen `inspector_height` is kept for when the table is expanded again).
     in-out property <bool> tier_table_collapsed: false;
-    in-out property <bool> remap_collapsed: false;
-    callback layout_changed();
-    changed dock_width => { layout_changed(); }
-    changed inspector_height => { layout_changed(); }
-    changed settings_collapsed => { layout_changed(); }
-    changed inspector_collapsed => { layout_changed(); }
-    changed tier_table_collapsed => { layout_changed(); }
-    changed remap_collapsed => { layout_changed(); }
-
-    // True while a text field in the Design place has keyboard focus. Every such `LineEdit` sets it
-    // from `changed has-focus`. `app.slint`'s global shortcuts read it so that Ctrl+Z and Ctrl+Y
-    // do not undo a design edit while a value is being typed. A last-write-wins flag: a focus
-    // move between two fields can leave it false for one frame. A field unmounted while it has
-    // focus never reports the change, so the Design panel clears the flag when it folds or
-    // switches tab.
-    in-out property <bool> text_focus: false;
+    // Fired by the controls themselves, after the new value is written. A clamp, a lesson or an
+    // automatic fold does not fire it: only what the cutter chose is kept.
+    callback layout_edited(LayoutPart);
 
     // Builds `count` tiers via step series (e.g. emerald-cut ladder) as one
     // batch, applied as a single undo step. Takes name prefix, start angle,
-    // angle step, tier count, comma-separated index list, and optional anchor.
-    callback generate_step_series(string, string, string, int, string, string);
+    // angle step, tier count (as typed), comma-separated index list, and optional anchor.
+    callback generate_step_series(string, string, string, string, string, string);
 
     // "Mirror to other block": duplicates the tier at `index` with angle negated
     // and name suffixed (e.g. `"'"`). Takes the name suffix as argument.
     callback mirror_tier_to_other_block(int, string);
-
-    // --- The four manual Design Paths commands (`tier_builder_popover.slint`) ---
-    // Add Culet Facets and Add Break Facets (Add Tier menu), Split Tier and Merge with (a tier row's
-    // menu). Rust (`explore_commands.rs`) reads the in-out values below and writes the rest.
-    //
-    // Which command's window is open: 0 none, 1 Add Culet Facets, 2 Add Break Facets, 3 Split Tier,
-    // 4 Merge with. A window closes itself when this stops being its own number.
-    in-out property <int> builder_kind: 0;
-    // Where the window stands: 0 closed, 1 reading the stone, 2 the stone can be cut (its ghost shows),
-    // 3 it cannot be cut (`builder_refusal` says why), 4 working out new inputs.
-    in property <int> builder_status: 0;
-    in property <string> builder_title: "";
-    // The window's first line.
-    in property <string> builder_intro: "";
-    // The choices: index sets, corners ("Meet At"), merge partners.
-    in property <[string]> builder_index_sets: [];
-    in property <[string]> builder_meets: [];
-    in property <[string]> builder_partners: [];
-    // Whether "Meet At" can be used, and what it reads when it cannot.
-    in property <bool> builder_meets_enabled: false;
-    in property <string> builder_meets_placeholder: "";
-    // The hint after the angle field, and the line about what the command makes.
-    in property <string> builder_angle_hint: "";
-    in property <string> builder_note: "";
-    // Why the inputs cannot be cut, and whether it is about the angle (the field then turns red).
-    in property <string> builder_refusal: "";
-    in property <bool> builder_refusal_on_angle: false;
-    // The window's inputs. The angle is a plain number in degrees from the horizontal.
-    in-out property <int> builder_index_set: 0;
-    in-out property <int> builder_meet: 0;
-    in-out property <int> builder_partner: 0;
-    // Break facets: 0 pavilion side, 1 crown side.
-    in-out property <int> builder_side: 0;
-    // Split: the tooth offset, 1 to 3.
-    in-out property <int> builder_teeth: 1;
-    in-out property <string> builder_angle: "";
-    // A row's "Merge with" item: which row was asked (-1 while the answer is on its way) and how many
-    // tiers it can merge with.
-    in property <int> builder_probe_tier: -1;
-    in property <int> builder_probe_partners: 0;
-    // A command run from the palette asks the toolbar or the row to show its window: the counter
-    // changes, and the kind and row say which window.
-    in property <int> builder_request_count: 0;
-    in property <int> builder_request_kind: 0;
-    in property <int> builder_request_tier: -1;
-    // Opens a command's window: the kind (1 to 4) and the tier row (-1 for the Add menu's commands).
-    callback builder_open(int, int);
-    // The same from the command palette: a refusal is a toast, a stone that can be cut opens the window.
-    callback builder_palette(int, int);
-    // The inputs changed: builds the stone again and moves the ghost.
-    callback builder_update();
-    // "Add", "Split" or "Merge": cuts the stone as one Undo step.
-    callback builder_apply();
-    // "Cancel": closes the window and takes the ghost off the stone.
-    callback builder_cancel();
-    // Asks whether the tier row can merge with another tier (fills `builder_probe_*`).
-    callback builder_probe(int);
 }

@@ -1,8 +1,11 @@
 import { Theme } from "../theme.slint";
-import { ComboBox, Slider, LineEdit, ScrollView, CheckBox } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { ViewportModel } from "../models/viewport.slint";
 import { PhysicscolorModel } from "../models/physics_color.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 import { DispersionEditorModel } from "../models/dispersion_editor.slint";
+import { MaterialRulesModel } from "../models/material_rules.slint";
 import { ColorVariantsModel } from "../models/color_variants.slint";
 import { GuideModel } from "../models/guide.slint";
 import { HelpTopics } from "../models/help.slint";
@@ -19,7 +22,7 @@ import { MaterialCrystalClassification } from "material_editor/crystal_classific
 import { MaterialCrystalAxisRow, CrystalAxisEditorModel } from "material_editor/crystal_axis_row.slint";
 import { Zoning } from "../models/zoning.slint";
 import { ColorPatternSection } from "material_editor/color_pattern_section.slint";
-import { MaterialAxisCurves } from "material_editor/axis_curves.slint";
+import { AxisCurvesModel, MaterialAxisCurves } from "material_editor/axis_curves.slint";
 import { MaterialInclusionFamilies } from "material_editor/inclusion_families.slint";
 import { MaterialStructureParams } from "material_editor/structure_params.slint";
 import { MaterialColorSection } from "material_editor/color_section.slint";
@@ -29,73 +32,96 @@ import { MaterialGemDataSection } from "material_editor/gem_data_section.slint";
 // The Gem Material Editor.
 //
 // Simple and Advanced (`GuideModel.shows_advanced()`): the Simple interface keeps the template,
-// the name, the refractive index, dispersion and specific gravity sliders and the colour. It hides
+// the name, the sliders for the refractive index and the dispersion, the color and the Gem Data
+// section with the specific gravity. It hides
 // the birefringence slider, the crystal system and optical character, and the Coefficients
 // mode of the refractive-index curve (a material that already has coefficients keeps showing
 // them). Their values stay and still apply; a line says so when one is off its default
 // (`advanced_in_use` below). The validity warning stays visible in both modes, because it is
 // the reason a Save can be disabled.
 //
-// Keyboard: Tab walks every control. Escape asks before it discards edits, Return saves, and
-// while the physics section shows Ctrl+Z / Ctrl+Y undo and redo its recipe.
-export component MaterialEditorDialog inherits Rectangle {
-    // Delete asks for confirmation first. A design that references this custom material would
-    // otherwise silently fall back to a built-in of the same name, or Diamond.
+// Keyboard: Tab walks every control. Escape asks before it discards edits. Enter saves from
+// every field, as the Save button does; it never applies the material to the design. While the
+// physics section shows, Ctrl+Z and Ctrl+Y undo and redo its recipe.
+export component MaterialEditorDialog inherits ModalScope {
+    title: "Gem Material Editor";
+    layer: 300;
+    // Why the dialog cannot be closed right now, "" when it can.
+    property <string> held_reason: Zoning.pattern_editor_open
+        ? MaterialRulesModel.save_blocked(root.mat_name, true, false, false, false)
+        : ViewportModel.material_saving ? "The material is being saved. The dialog closes when that is done." : "";
+    dismissable: root.held_reason == "";
+    dismissed => { root.request_close(); }
+    can_confirm: root.can_save && !ViewportModel.material_saving;
+    confirmed => { root.request_save(false); }
+    other_key(event) => {
+        // The dialog's own recipe undo stack (50 entries), active only while the physics
+        // section is shown; the design's undo underneath is not reachable here.
+        if PhysicscolorModel.show_physics_section {
+            if KeyboardModel.chord(event, "z", false) {
+                PhysicscolorModel.undo();
+            } else if KeyboardModel.chord(event, "y", false) || KeyboardModel.chord(event, "z", true) {
+                PhysicscolorModel.redo();
+            }
+        }
+    }
+
+    // Delete asks for confirmation first: the material cannot be brought back, and an open design
+    // that uses it is not traced any more.
     property <bool> confirm_delete_open: false;
     // An empty name cannot be saved or deleted. Rust checks it too, but rejecting it here keeps
     // Save and Delete visibly disabled instead of silently doing nothing.
-    property <bool> name_is_blank: root.mat_name == "";
-    // Answers from Rust (`gui::optics::custom_materials`), recomputed on every edit of the name.
-    // Slint cannot search a list inside an expression, and the Rust answer matches the save check.
-    property <bool> name_is_existing_custom: ViewportModel.material_name_is_existing_custom;
-    property <bool> name_collides_with_builtin: ViewportModel.material_name_collides_with_builtin;
+    property <bool> name_is_blank: ViewportModel.material_name_is_blank;
 
-    // Save is disabled for a built-in name, which Rust refuses anyway, so the reason shows up
+    // Save is disabled for a name Rust refuses (`material_name_problem`), so the reason shows up
     // before the click. `disp_section.save_ok` is false while the Dispersion section holds
     // coefficients the engine cannot use (an unreadable field, a resonance inside the visible
     // range, an index below 1); the section says why.
-    property <bool> can_save: root.optics_valid && !root.name_is_blank && !root.name_collides_with_builtin
+    property <bool> can_save: root.optics_valid && !root.name_is_blank && ViewportModel.material_name_problem == ""
         && disp_section.save_ok && curves_section.save_ok && structure_section.save_ok
         && gem_section.save_ok
+        && PhysicscolorModel.mode_error == "" && !PhysicscolorModel.solving
+        && ViewportModel.material_draft_error == ""
         && !Zoning.pattern_editor_open;
 
-    // Why Save is not available, in plain words (the tooltip of the dimmed Save buttons).
-    property <string> save_blocked_reason: Zoning.pattern_editor_open ? "Close the Color Pattern window first."
-        : root.name_is_blank ? "Give the material a name first."
-        : (root.name_collides_with_builtin ? "This is the name of a built-in material. Pick another name."
+    // Why Save is not available, in plain words (the tooltip of the dimmed Save buttons). The
+    // sentences of the shared checks come from `MaterialRulesModel.save_blocked`, the ones only
+    // the desktop has (a running calculation, a draft error, Gem Data) stand between them.
+    property <string> name_reason: ViewportModel.material_name_problem != "" ? ViewportModel.material_name_problem
+        : MaterialRulesModel.save_blocked(root.mat_name, false, false, false, false);
+    property <string> section_reason: MaterialRulesModel.save_blocked(
+        root.mat_name, false, !curves_section.save_ok, !structure_section.save_ok, false);
+    property <string> save_blocked_reason: Zoning.pattern_editor_open
+        ? MaterialRulesModel.save_blocked(root.mat_name, true, false, false, false)
+        : PhysicscolorModel.solving ? "Wait for the color calculation to finish."
+        : ViewportModel.material_draft_error != "" ? ViewportModel.material_draft_error
+        : PhysicscolorModel.mode_error != "" ? PhysicscolorModel.mode_error
+        : (root.name_is_blank || ViewportModel.material_name_problem != "") ? root.name_reason
+        : gem_section.sg_reason != "" ? gem_section.sg_reason
         : (!root.optics_valid ? root.optics_validation_message
-        : (!curves_section.save_ok ? "The per-axis curves cannot be used yet. The Per-Axis Curves section says why."
-        : (!structure_section.save_ok ? "The Play-of-Color section needs its longest color to be at least its shortest."
+        : ((!curves_section.save_ok || !structure_section.save_ok) ? root.section_reason
         : (!gem_section.save_ok ? gem_section.save_blocked_reason
-        : "The refractive-index coefficients cannot be used yet. The section above says why.")))));
+        : MaterialRulesModel.save_blocked(root.mat_name, false, false, false, true))));
 
-    // Saving over an existing custom name overwrites it, so both Save buttons first ask
-    // "Overwrite?". `pending_apply` remembers which Save button was pressed (Save or
-    // Save & Apply), so the confirmation can forward the right `apply` flag.
-    property <bool> confirm_overwrite_open: false;
-    property <bool> pending_apply: false;
-
+    // Saving over an existing custom name overwrites it: the save job finds that out, writes
+    // nothing and sets `material_overwrite_asked`, which shows the question below.
     function request_save(apply: bool) {
+        if (ViewportModel.material_saving) { return; }
         if (!root.can_save) {
             return;
         }
-        if (root.name_is_existing_custom) {
-            root.pending_apply = apply;
-            root.confirm_overwrite_open = true;
-        } else {
-            root.save_material(
-                root.mat_name,
-                root.ri_val,
-                root.disp_val,
-                root.biref_val,
-                root.selected_color_preset,
-                root.selected_crystal_system_idx,
-                root.selected_optical_character_idx,
-                root.biaxial_delta_beta_alpha_val,
-                root.sg_val,
-                apply
-            );
-        }
+        root.save_material(
+            root.mat_name,
+            root.ri_val,
+            root.disp_val,
+            root.biref_val,
+            root.selected_color_preset,
+            root.selected_crystal_system_idx,
+            root.selected_optical_character_idx,
+            root.biaxial_delta_beta_alpha_val,
+            root.sg_val,
+            apply
+        );
     }
 
     // Baselines: the state the dialog opened with, either the literal defaults below or a
@@ -109,7 +135,7 @@ export component MaterialEditorDialog inherits Rectangle {
     property <float> baseline_biref_val: 0.000;
     property <int> baseline_color_preset: 0;
     property <int> baseline_template_idx: 0;
-    property <int> baseline_crystal_system_idx: 0;
+    property <int> baseline_crystal_system_idx: 7;
     property <int> baseline_optical_character_idx: 0;
     property <float> baseline_biaxial_delta_beta_alpha_val: 0.0;
     property <bool> is_dirty: root.mat_name != root.baseline_mat_name
@@ -132,22 +158,25 @@ export component MaterialEditorDialog inherits Rectangle {
         // The per-axis curves, the inclusion families and the play-of-color structure.
         || curves_section.dirty || families_section.dirty || structure_section.dirty
         // The Gem Data section's entries.
-        || gem_section.dirty;
+        || gem_section.dirty
+        // The "relative to stone" check box, while it is drawn.
+        || (Zoning.show_relative_to_stone
+            && Zoning.material_relative_to_stone != Zoning.material_relative_stored);
     property <bool> discard_confirm_open: false;
+    // The app's close guard reads the flag. `changed` does not run for the first value, so
+    // `init` writes it too.
+    changed is_dirty => { ViewportModel.material_editor_dirty = self.is_dirty; }
 
     // The editor was opened on a named material (the Material Reference's "Edit Material..." or
     // "Duplicate as Custom...") and not on the design's own: `ViewportModel.material_editor_edit_name`
     // held its name when the dialog was built. `named_source` is that name; `is_new_material` says
     // the values are the start of a new material (a copy or a built-in's values), so closing
     // asks before discarding them. Set once, in `init`.
-    property <bool> opened_for_named: false;
     property <string> named_source: "";
     property <bool> is_new_material: false;
-    // The Color Pattern buttons act on the design's material (`gui::color_pattern`). They are
-    // offered only when that is the material this dialog edits.
-    property <bool> pattern_buttons_ok: !root.opened_for_named
-        || (!root.is_new_material
-            && root.named_source == ViewportModel.material_options[ViewportModel.selected_material_index]);
+    // Pattern actions write to the saved source. A name change becomes a copy on Save.
+    property <bool> pattern_buttons_ok: !root.is_new_material
+        && ViewportModel.material_name_matches_source && ViewportModel.material_draft_error == "";
 
     // Copies the pre-filled values (`ViewportModel.selected_custom_material_*`) into the fields and
     // their baselines. The name is the caller's.
@@ -173,32 +202,31 @@ export component MaterialEditorDialog inherits Rectangle {
         root.baseline_color_preset = root.selected_color_preset;
     }
 
-    // After the editor closed on a named material, the editor's fields for the design's own
-    // material are pushed again, so the Stone tab's "New/Edit Material..." behaves as before.
-    function restore_design_fields() {
-        if (root.opened_for_named) {
-            ViewportModel.selected_material_changed_for_editor_prefill();
-        }
-    }
+
 
     // Pre-fills every optics field from a custom material's saved values
     // (`ViewportModel.selected_custom_material_*`), read from the original database row by
-    // `gui::optics::custom_materials::push_selected_custom_material_fields`. When the material
-    // is not a valid custom material, every field keeps its literal default. A name-only
+    // `gui::optics::custom_materials::opening::push_selected_custom_material_fields`. When the
+    // material is not a valid custom material, every field keeps its literal default. A name-only
     // pre-fill is never done: Save would then overwrite a real custom material's optics with
     // default values.
     //
     // Two sources. When `ViewportModel.material_editor_edit_name` is set, the material is that
-    // one: Rust pushed its values (`material_editor_prefill_for`) before it opened the dialog,
+    // one: Rust pushed its values (`open_material_editor_on`) before it opened the dialog,
     // because the sections below read their state as they are built. Otherwise it is the design's
     // material, and `mat_name` reads the render-material combo's current entry.
     init => {
+        // The comparison lists are shared with the physics history while this dialog is open.
+        // Each opening starts a new draft, so a previous dialog's comparison never carries over.
+        disp_section.left_at = [];
+        curves_section.left_at = [];
         if (ViewportModel.material_editor_edit_name != "") {
-            root.opened_for_named = true;
             root.named_source = ViewportModel.material_editor_edit_name;
             root.is_new_material = ViewportModel.material_editor_as_copy
-                || ViewportModel.material_editor_new_name != "";
+                || ViewportModel.material_editor_new_name != ""
+                || ViewportModel.material_editor_copy_name != "";
             root.mat_name = ViewportModel.material_editor_new_name != "" ? ViewportModel.material_editor_new_name
+                : ViewportModel.material_editor_copy_name != "" ? ViewportModel.material_editor_copy_name
                 : (ViewportModel.material_editor_as_copy ? root.named_source + " Copy" : root.named_source);
             if (ViewportModel.selected_custom_material_valid) {
                 root.load_stored_fields();
@@ -208,28 +236,39 @@ export component MaterialEditorDialog inherits Rectangle {
             // The Color Variants section built itself on the design's material; open it on this one.
             ColorVariantsModel.opened(root.named_source);
         } else if (ViewportModel.selected_custom_material_valid) {
-            root.mat_name = ViewportModel.material_options[ViewportModel.selected_material_index];
+            root.is_new_material = ViewportModel.material_editor_copy_name != "";
+            root.mat_name = root.is_new_material ? ViewportModel.material_editor_copy_name
+                : ViewportModel.view_material_name;
             root.load_stored_fields();
-            root.baseline_mat_name = root.mat_name;
+            root.baseline_mat_name = root.is_new_material ? "" : root.mat_name;
         }
         // Every open rebuilds the physics state from the selected material (nothing leaks
         // from a previous open): mode, recipe, undo stack, locks and picked color.
+        root.sync_draft_optics();
         PhysicscolorModel.dialog_opened();
+        ViewportModel.material_name_edited(root.mat_name);
         // The request is spent. It is cleared only now: `dialog_opened` reads
         // `material_editor_edit_name` to pick the default host crystal of the edited material.
         ViewportModel.material_editor_edit_name = "";
         ViewportModel.material_editor_as_copy = false;
         ViewportModel.material_editor_new_name = "";
         // A template asked for by name (the Material Reference's "Duplicate as Custom...") is
-        // loaded as if it had been picked in the combo, once; the request is then spent.
+        // loaded over the values of the named source, as if it had been picked in the combo,
+        // once; the request is then spent. It stays behind `load_stored_fields()`: the other
+        // order would overwrite the template's optics and swatch.
         if (ViewportModel.material_editor_template != "") {
             template_sel.choose_template(ViewportModel.material_editor_template);
             ViewportModel.material_editor_template = "";
+            // `changed` does not see what `init` writes after its first write of the drafts.
+            root.sync_draft_optics();
         }
+        ViewportModel.material_editor_dirty = root.is_dirty;
     }
 
-    // A host choice (or a garnet's end-member mix) proposes RI, dispersion, birefringence, SG
-    // and the crystal classification; the physics state pushes them here as one proposal.
+    // A host choice proposes the whole optics form; another mix of end members proposes the
+    // index and the gravity only.
+    property <int> mix_serial: PhysicscolorModel.mix_serial;
+    changed mix_serial => { root.ri_val = PhysicscolorModel.prefill_ri; root.sg_val = PhysicscolorModel.prefill_sg; }
     property <int> prefill_serial: PhysicscolorModel.prefill_serial;
     changed prefill_serial => {
         // The proposal is a refractive index and a dispersion number: the Simple mode.
@@ -243,12 +282,77 @@ export component MaterialEditorDialog inherits Rectangle {
         root.selected_optical_character_idx = PhysicscolorModel.prefill_optical_character_idx;
         root.biaxial_delta_beta_alpha_val = PhysicscolorModel.prefill_biaxial_delta;
     }
-    // Picking a template likewise proposes a refractive index and a dispersion number (the
-    // template selector assigns them itself): back to the Simple mode, so they take effect.
-    changed selected_template_idx => {
-        disp_section.reset_to_simple();
-        curves_section.reset_to_simple();
+    function sync_draft_optics() {
+        PhysicscolorModel.draft_values = root.draft_values;
+        PhysicscolorModel.draft_choices = root.draft_choices;
+        PhysicscolorModel.draft_coefficients = root.draft_coefficients;
     }
+
+    property <[float]> draft_values: [root.ri_val, root.disp_val, root.biref_val, root.sg_val, root.biaxial_delta_beta_alpha_val];
+    property <[int]> draft_choices: [
+        root.selected_crystal_system_idx, root.selected_optical_character_idx,
+        disp_section.mode, disp_section.kind, AxisCurvesModel.mode, AxisCurvesModel.kinds[0], AxisCurvesModel.kinds[1],
+        AxisCurvesModel.filled_kinds[0], AxisCurvesModel.filled_kinds[1]
+    ];
+    property <[string]> draft_coefficients: [
+        disp_section.t0, disp_section.t1, disp_section.t2, disp_section.t3, disp_section.t4, disp_section.t5,
+        AxisCurvesModel.texts[0], AxisCurvesModel.texts[1], AxisCurvesModel.texts[2],
+        AxisCurvesModel.texts[3], AxisCurvesModel.texts[4], AxisCurvesModel.texts[5],
+        AxisCurvesModel.texts[6], AxisCurvesModel.texts[7], AxisCurvesModel.texts[8],
+        AxisCurvesModel.texts[9], AxisCurvesModel.texts[10], AxisCurvesModel.texts[11],
+        AxisCurvesModel.filled_texts[0], AxisCurvesModel.filled_texts[1], AxisCurvesModel.filled_texts[2],
+        AxisCurvesModel.filled_texts[3], AxisCurvesModel.filled_texts[4], AxisCurvesModel.filled_texts[5],
+        AxisCurvesModel.filled_texts[6], AxisCurvesModel.filled_texts[7], AxisCurvesModel.filled_texts[8],
+        AxisCurvesModel.filled_texts[9], AxisCurvesModel.filled_texts[10], AxisCurvesModel.filled_texts[11]
+    ];
+    changed draft_values => { PhysicscolorModel.draft_values = root.draft_values; }
+    changed draft_choices => { PhysicscolorModel.draft_choices = root.draft_choices; }
+    changed draft_coefficients => { PhysicscolorModel.draft_coefficients = root.draft_coefficients; }
+
+    property <int> restore_serial: PhysicscolorModel.restore_serial;
+    changed restore_serial => {
+        root.ri_val = PhysicscolorModel.restored_values[0];
+        root.disp_val = PhysicscolorModel.restored_values[1];
+        root.biref_val = PhysicscolorModel.restored_values[2];
+        root.sg_val = PhysicscolorModel.restored_values[3];
+        root.biaxial_delta_beta_alpha_val = PhysicscolorModel.restored_values[4];
+        root.selected_crystal_system_idx = PhysicscolorModel.restored_choices[0];
+        root.selected_optical_character_idx = PhysicscolorModel.restored_choices[1];
+        disp_section.mode = PhysicscolorModel.restored_choices[2];
+        disp_section.kind = PhysicscolorModel.restored_choices[3];
+        disp_section.t0 = PhysicscolorModel.restored_coefficients[0];
+        disp_section.t1 = PhysicscolorModel.restored_coefficients[1];
+        disp_section.t2 = PhysicscolorModel.restored_coefficients[2];
+        disp_section.t3 = PhysicscolorModel.restored_coefficients[3];
+        disp_section.t4 = PhysicscolorModel.restored_coefficients[4];
+        disp_section.t5 = PhysicscolorModel.restored_coefficients[5];
+        AxisCurvesModel.mode = PhysicscolorModel.restored_choices[4];
+        AxisCurvesModel.kinds = [PhysicscolorModel.restored_choices[5], PhysicscolorModel.restored_choices[6]];
+        AxisCurvesModel.texts = [
+            PhysicscolorModel.restored_coefficients[6], PhysicscolorModel.restored_coefficients[7],
+            PhysicscolorModel.restored_coefficients[8], PhysicscolorModel.restored_coefficients[9],
+            PhysicscolorModel.restored_coefficients[10], PhysicscolorModel.restored_coefficients[11],
+            PhysicscolorModel.restored_coefficients[12], PhysicscolorModel.restored_coefficients[13],
+            PhysicscolorModel.restored_coefficients[14], PhysicscolorModel.restored_coefficients[15],
+            PhysicscolorModel.restored_coefficients[16], PhysicscolorModel.restored_coefficients[17]
+        ];
+        // Each curve's fill travels with its fields through undo and redo.
+        AxisCurvesModel.filled_kinds = [PhysicscolorModel.restored_choices[7], PhysicscolorModel.restored_choices[8]];
+        AxisCurvesModel.filled_texts = [
+            PhysicscolorModel.restored_coefficients[18], PhysicscolorModel.restored_coefficients[19],
+            PhysicscolorModel.restored_coefficients[20], PhysicscolorModel.restored_coefficients[21],
+            PhysicscolorModel.restored_coefficients[22], PhysicscolorModel.restored_coefficients[23],
+            PhysicscolorModel.restored_coefficients[24], PhysicscolorModel.restored_coefficients[25],
+            PhysicscolorModel.restored_coefficients[26], PhysicscolorModel.restored_coefficients[27],
+            PhysicscolorModel.restored_coefficients[28], PhysicscolorModel.restored_coefficients[29]
+        ];
+        // The fields were written from outside: what the model lists kept does not belong to them.
+        disp_section.texts_replaced();
+        curves_section.texts_replaced();
+        disp_section.left_at = PhysicscolorModel.restored_dispersion_left_at;
+        curves_section.left_at = PhysicscolorModel.restored_axes_left_at;
+    }
+
     // The fantasy picker's fit selects the matching preset (or "Custom (keep)").
     property <int> fantasy_serial: PhysicscolorModel.fantasy_serial;
     changed fantasy_serial => {
@@ -256,9 +360,6 @@ export component MaterialEditorDialog inherits Rectangle {
     }
 
     function request_close() {
-        if Zoning.pattern_editor_open {
-            return;
-        }
         if root.is_dirty {
             root.discard_confirm_open = true;
         } else {
@@ -266,11 +367,6 @@ export component MaterialEditorDialog inherits Rectangle {
         }
     }
 
-    in property <[string]> base_templates: [
-        "Custom", "Cubic Zirconia", "Diamond", "Emerald", "Quartz", "Ruby", "Sapphire",
-        "Spinel", "Synthetic Moissanite", "Tanzanite", "Topaz", "Zircon"
-    ];
-    
     // Every write reports the new name to Rust (the collision answers above). `changed`, not
     // the LineEdit's `edited`, so the preset template's assignment is covered too.
     in-out property <string> mat_name: "Custom Diamond";
@@ -290,9 +386,9 @@ export component MaterialEditorDialog inherits Rectangle {
     // Crystal-optically complete custom materials. These mirror
     // `pleochroma::optics::materials::CrystalSystem`/`OpticalCharacter` and
     // `GemMaterial::biaxial_delta_beta_alpha`; `gui::optics::crystal_optics` maps the combo
-    // indices to those enums. Defaults (0, 0) are Cubic/Isotropic, the same as what
-    // `GemMaterial::new_custom` infers for the default birefringence of 0.000.
-    in-out property <int> selected_crystal_system_idx: 0;
+    // indices to those enums. A new material starts with no recorded crystal system
+    // (index 7) and an isotropic optical character (index 0).
+    in-out property <int> selected_crystal_system_idx: 7;
     in-out property <int> selected_optical_character_idx: 0;
     // n_beta - n_alpha at the sodium D line -- only meaningful (and only shown) when
     // `selected_optical_character_idx` is one of the two biaxial options (index 3/4).
@@ -303,41 +399,28 @@ export component MaterialEditorDialog inherits Rectangle {
     property <bool> is_biaxial: root.selected_optical_character_idx >= 3;
 
     // A setting that Simple mode hides is off its default: a birefringence, a crystal system or
-    // an optical character other than the Cubic / Isotropic the dialog opens with. (The
+    // an optical character other than the initial Not recorded / Isotropic. (The
     // coefficients mode is not counted: while it is in use it stays visible.)
-    property <bool> advanced_in_use: Math.abs(root.biref_val) > 0.0001
-        || root.selected_crystal_system_idx != 0
-        || root.selected_optical_character_idx != 0;
+    property <bool> advanced_in_use: MaterialRulesModel.advanced_in_use(
+        root.biref_val, root.selected_crystal_system_idx, root.selected_optical_character_idx);
 
-    // Validity of the character and birefringence combination. Save is disabled for a
-    // contradictory combination rather than silently changing its sign or saving it.
-    // Isotropic needs zero birefringence. A uniaxial sign must match the sign of `biref_val`,
-    // as `GemMaterial::new_custom` infers it. A biaxial character needs positive birefringence
-    // (`birefringence_delta` = n_gamma - n_alpha, never negative) and a
-    // `biaxial_delta_beta_alpha_val` between 0 and it (n_alpha <= n_beta <= n_gamma).
-    // Biaxial(+) and Biaxial(-) are not separated by these numbers: that sign is an independent
-    // property (the acute bisectrix).
-    property <bool> optics_valid:
-        root.selected_optical_character_idx == 0 ? Math.abs(root.biref_val) < 0.0001 :
-        root.selected_optical_character_idx == 1 ? root.biref_val > 0.0001 :
-        root.selected_optical_character_idx == 2 ? root.biref_val < -0.0001 :
-        (root.biref_val > 0.0001
-            && root.biaxial_delta_beta_alpha_val >= 0.0
-            && root.biaxial_delta_beta_alpha_val <= root.biref_val);
-
-    property <string> optics_validation_message:
-        root.optics_valid ? "" :
-        root.selected_optical_character_idx == 0 ? "Isotropic requires zero birefringence (\u{394}n = 0)." :
-        root.selected_optical_character_idx == 1 ? "Uniaxial (+) requires positive birefringence (\u{394}n > 0)." :
-        root.selected_optical_character_idx == 2 ? "Uniaxial (\u{2212}) requires negative birefringence (\u{394}n < 0)." :
-        root.biref_val <= 0.0001 ? "Biaxial requires positive birefringence (\u{394}n > 0)." :
-        "n\u{03b2} \u{2212} n\u{03b1} must be between 0 and the birefringence.";
+    // Validity of the character and birefringence combination: the shared rule both dialogs
+    // and the save itself use. Save is disabled for a contradictory combination rather than
+    // silently changing its sign or saving it.
+    property <string> optics_validation_message: MaterialRulesModel.optics_message(
+        disp_section.mode == 0, root.ri_val, root.disp_val, root.selected_optical_character_idx,
+        root.biref_val, root.biaxial_delta_beta_alpha_val);
+    property <bool> optics_valid: root.optics_validation_message == "";
 
     callback close();
     close => {
-        root.restore_design_fields();
+        PhysicscolorModel.dialog_closed();
         ViewportModel.material_editor_open = false;
+        ViewportModel.material_editor_closed();
     }
+    // A save or delete that was stored: the editor closes when this answer comes.
+    property <int> done_serial: ViewportModel.material_editor_done;
+    changed done_serial => { root.close(); }
     // Arguments: name, ri, dispersion, birefringence, color_idx, crystal_system_idx,
     // optical_character_idx, biaxial_delta_beta_alpha, sg (`0.0` = not recorded), apply.
     // `apply` also switches the live render to this material. Without it, a cutter can save
@@ -351,62 +434,13 @@ export component MaterialEditorDialog inherits Rectangle {
         // it, and a model replaces `ri` and `disp` with its own n_d and n_F - n_C.
         DispersionEditorModel.save_json = disp_section.model_json;
         ViewportModel.save_custom_material(
-            name, ri, disp, biref, color_idx, crystal_system_idx, optical_character_idx, biaxial_delta_beta_alpha, sg, apply,
-            PhysicscolorModel.mode_json
+            name, ri, disp, biref, color_idx, crystal_system_idx, optical_character_idx, biaxial_delta_beta_alpha, sg, apply
         );
-        root.restore_design_fields();
-        ViewportModel.material_editor_open = false;
     }
     callback delete_material(string);
     delete_material(name) => {
         ViewportModel.delete_custom_material(name);
-        root.restore_design_fields();
-        ViewportModel.material_editor_open = false;
     }
-
-    // Full viewport modal backdrop
-    background: Theme.overlay-backdrop;
-
-    TouchArea {
-        clicked => { root.request_close(); }
-    }
-
-    // Escape asks before it cancels. Return saves (`request_save(false)`, a no-op while
-    // `can_save` is false). It is bound for every field because each one is a single-line
-    // input, combo or slider, so Return never needs to insert a newline.
-    //
-    // Every other key is `accept`ed, not `reject`ed, so it does not bubble on to the shortcuts
-    // (such as Ctrl+S) of the design underneath.
-    key_scope := FocusScope {
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                root.request_close();
-                return accept;
-            }
-            if event.text == Key.Return {
-                root.request_save(false);
-                return accept;
-            }
-            // Ctrl-Z / Ctrl-Y (Ctrl-Shift-Z): the dialog's own recipe undo stack (50 entries),
-            // active only while the physics section is shown; the design's undo underneath is
-            // not reachable here.
-            if (event.modifiers.control || event.modifiers.meta) && PhysicscolorModel.show_physics_section {
-                if event.text == "z" && !event.modifiers.shift {
-                    PhysicscolorModel.undo();
-                    return accept;
-                }
-                if event.text == "y" || (event.text == "z" && event.modifiers.shift) {
-                    PhysicscolorModel.redo();
-                    return accept;
-                }
-            }
-            // Tab and Shift+Tab keep walking the controls.
-            if event.text == Key.Tab || event.text == Key.Backtab {
-                return reject;
-            }
-            accept
-        }
 
         // Modal Card Container
         Rectangle {
@@ -425,7 +459,7 @@ export component MaterialEditorDialog inherits Rectangle {
             clip: true;
 
             // Isolate clicks inside modal
-            TouchArea {}
+            Shield {}
 
             content := VerticalLayout {
                 padding: 16px;
@@ -461,6 +495,8 @@ export component MaterialEditorDialog inherits Rectangle {
                         IconButton {
                             icon: @image-url("../icons/close.svg");
                             hint: "Close the material editor. It asks first if there are unsaved edits.";
+                            enabled: root.held_reason == "";
+                            reason: root.held_reason;
                             tint: Theme.text-muted;
                             hover_fill: Theme.surface-control-hover;
                             clicked => { root.request_close(); }
@@ -488,7 +524,6 @@ export component MaterialEditorDialog inherits Rectangle {
                 // Base template selector and material name
                 // (`material_editor/template_selector.slint`).
                 template_sel := MaterialTemplateSelector {
-                    base_templates: root.base_templates;
                     selected_template_idx <=> root.selected_template_idx;
                     mat_name <=> root.mat_name;
                     ri_val <=> root.ri_val;
@@ -498,6 +533,12 @@ export component MaterialEditorDialog inherits Rectangle {
                     selected_crystal_system_idx <=> root.selected_crystal_system_idx;
                     selected_optical_character_idx <=> root.selected_optical_character_idx;
                     biaxial_delta_beta_alpha_val <=> root.biaxial_delta_beta_alpha_val;
+                    // A template proposes a refractive index and a dispersion number: back to
+                    // the Simple mode, so they take effect.
+                    loaded => {
+                        disp_section.reset_to_simple();
+                        curves_section.reset_to_simple();
+                    }
                 }
 
                 // Refractive index curve: the sliders (Simple) or Sellmeier/Cauchy coefficients
@@ -507,6 +548,7 @@ export component MaterialEditorDialog inherits Rectangle {
                 disp_section := MaterialDispersionCoefficients {
                     ri_val <=> root.ri_val;
                     disp_val <=> root.disp_val;
+                    left_at <=> PhysicscolorModel.draft_dispersion_left_at;
                 }
 
                 // Refractive index, dispersion and birefringence sliders
@@ -516,6 +558,7 @@ export component MaterialEditorDialog inherits Rectangle {
                     disp_val <=> root.disp_val;
                     biref_val <=> root.biref_val;
                     show_dispersion_sliders: disp_section.mode == 0;
+                    character_idx: root.selected_optical_character_idx;
                 }
 
                 // Crystal classification, biaxial n-beta/n-alpha, and the optics-validity and
@@ -528,8 +571,7 @@ export component MaterialEditorDialog inherits Rectangle {
                     is_biaxial: root.is_biaxial;
                     optics_valid: root.optics_valid;
                     optics_validation_message: root.optics_validation_message;
-                    name_collides_with_builtin: root.name_collides_with_builtin;
-                    mat_name: root.mat_name;
+                    name_problem: ViewportModel.material_name_problem;
                     locked_by_host: PhysicscolorModel.optics_locked;
                 }
 
@@ -545,10 +587,11 @@ export component MaterialEditorDialog inherits Rectangle {
                 // Rust reads when Save runs.
                 curves_section := MaterialAxisCurves {
                     character_idx: root.selected_optical_character_idx;
-                    ri_val: root.ri_val;
-                    disp_val: root.disp_val;
+                    ri_val: disp_section.index_now;
+                    disp_val: disp_section.dispersion_now;
                     biref_val: root.biref_val;
                     delta_val: root.biaxial_delta_beta_alpha_val;
+                    left_at <=> PhysicscolorModel.draft_axes_left_at;
                 }
                 families_section := MaterialInclusionFamilies {
                     character_idx: root.selected_optical_character_idx;
@@ -564,7 +607,7 @@ export component MaterialEditorDialog inherits Rectangle {
                 // below changes the base zone only.
                 if Zoning.pattern_state != 4 && root.pattern_buttons_ok: ColorPatternSection {}
                 if Zoning.pattern_state != 4 && !root.pattern_buttons_ok: Text {
-                    text: "The color pattern of this material is changed from a design that uses it.";
+                    text: "Save this copy before changing its color pattern.";
                     font-size: 10px;
                     color: Theme.text-muted;
                     wrap: word-wrap;
@@ -587,36 +630,57 @@ export component MaterialEditorDialog inherits Rectangle {
                     } // end body_col
                 } // end body := ScrollView
 
+                // Why the color cannot be saved (`PhysicscolorModel.mode_error`); Save is off.
+                if PhysicscolorModel.mode_error != "": Text {
+                    text: PhysicscolorModel.mode_error;
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: Theme.accent-amber;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+
+                if ViewportModel.material_draft_error != "": Text {
+                    text: ViewportModel.material_draft_error;
+                    font-size: 10px;
+                    color: Theme.accent-amber;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+
                 Rectangle { height: 1px; background: Theme.surface-raised; }
 
                 // Action buttons
                 HorizontalLayout {
                     spacing: 8px;
 
-                    // Opens the confirmation overlay below rather than deleting at once. Enabled
-                    // only for an existing custom name (`name_is_existing_custom`).
+                    // Opens the confirmation overlay below rather than deleting at once. Off for
+                    // anything but the saved material the dialog shows, also when this version
+                    // cannot edit it (`material_delete_blocked`).
                     ActionButton {
-                        width: 84px;
+                        width: max(84px, self.natural_width);
                         height: 32px;
                         text: "Delete";
-                        hint: root.name_is_existing_custom ? "Delete this custom material for good. You are asked to confirm first." : "Only a saved custom material can be deleted. This name is not one.";
+                        hint: "Delete this custom material for good. You are asked to confirm first.";
+                        reason: root.held_reason != "" ? root.held_reason : ViewportModel.material_delete_blocked;
                         icon: @image-url("../icons/trash.svg");
                         fill: Theme.danger-surface;
                         hover_fill: Theme.danger-surface-hover;
                         ink: Theme.danger;
                         edge: Theme.danger-border;
-                        enabled: root.name_is_existing_custom && !Zoning.pattern_editor_open;
+                        enabled: root.held_reason == "" && ViewportModel.material_delete_blocked == "";
                         clicked => { root.confirm_delete_open = true; }
                     }
 
                     // Cancel Button
                     ActionButton {
-                        width: 76px;
+                        width: max(76px, self.natural_width);
                         height: 32px;
                         text: "Cancel";
                         hint: "Close the editor. It asks first if there are unsaved edits.";
                         ink: Theme.text-secondary;
-                        enabled: !Zoning.pattern_editor_open;
+                        enabled: root.held_reason == "";
+                        reason: root.held_reason;
                         clicked => { root.request_close(); }
                     }
 
@@ -626,11 +690,11 @@ export component MaterialEditorDialog inherits Rectangle {
                     ActionButton {
                         horizontal-stretch: 1;
                         height: 32px;
-                        text: "Save";
+                        text: ViewportModel.material_saving ? "Saving..." : "Save";
                         hint: root.can_save ? "Save this material without changing the material in the live render." : root.save_blocked_reason;
                         font_size: 12px;
                         weight: 700;
-                        enabled: root.can_save;
+                        enabled: root.can_save && !ViewportModel.material_saving;
                         clicked => { root.request_save(false); }
                     }
 
@@ -648,61 +712,44 @@ export component MaterialEditorDialog inherits Rectangle {
                         edge: Theme.accent-cyan;
                         font_size: 12px;
                         weight: 700;
-                        enabled: root.can_save;
+                        enabled: root.can_save && !ViewportModel.material_saving;
                         clicked => { root.request_save(true); }
                     }
                 }
             }
         }
-    }
 
     // Delete confirmation -- a full-viewport overlay ON TOP of the card above (same
     // stacking idiom as the modal card itself), since one click here permanently
     // removes the row from the database.
     if root.confirm_delete_open: ConfirmActionDialog {
-        heading: "Delete Material";
-        message: "Permanently delete the custom material \"" + root.mat_name
-            + "\"? This cannot be undone. Any design currently selecting it will fall back to a built-in material of the same name, or Diamond.";
+        heading: MaterialRulesModel.delete_title;
+        message: MaterialRulesModel.delete_text(root.mat_name);
         primary_label: "Delete";
         secondary_label: "";
         primary_hint: "Delete the custom material for good.";
         primary => {
-            // `delete_material` already closes the editor (`ViewportModel.material_editor_open`).
+            // The editor closes when the answer to `delete_material` comes.
             root.delete_material(root.mat_name);
             root.confirm_delete_open = false;
         }
         cancel => { root.confirm_delete_open = false; }
     }
 
-    // Asks before overwriting an existing custom material (see `request_save`).
-    if root.confirm_overwrite_open: ConfirmActionDialog {
-        heading: "Overwrite Material";
-        message: "A custom material named \"" + root.mat_name
-            + "\" already exists. Overwrite it with these values? Any design currently using it will pick up the change.";
+    // Asks before overwriting an existing custom material: the save job found the name taken.
+    if ViewportModel.material_overwrite_asked != "": ConfirmActionDialog {
+        heading: MaterialRulesModel.overwrite_title;
+        message: MaterialRulesModel.overwrite_text(ViewportModel.material_overwrite_asked);
         primary_label: "Overwrite";
         secondary_label: "";
         primary_hint: "Replace the saved material with these values.";
-        primary => {
-            root.confirm_overwrite_open = false;
-            root.save_material(
-                root.mat_name,
-                root.ri_val,
-                root.disp_val,
-                root.biref_val,
-                root.selected_color_preset,
-                root.selected_crystal_system_idx,
-                root.selected_optical_character_idx,
-                root.biaxial_delta_beta_alpha_val,
-                root.sg_val,
-                root.pending_apply
-            );
-        }
-        cancel => { root.confirm_overwrite_open = false; }
+        primary => { ViewportModel.overwrite_confirmed(); }
+        cancel => { ViewportModel.overwrite_declined(); }
     }
 
     if root.discard_confirm_open: ConfirmActionDialog {
-        heading: "Discard Changes?";
-        message: "This custom material has unsaved edits. Discard them?";
+        heading: MaterialRulesModel.discard_title;
+        message: MaterialRulesModel.discard_text;
         primary_label: "";
         secondary_label: "Discard";
         secondary_hint: "Close the editor and throw the edits away.";

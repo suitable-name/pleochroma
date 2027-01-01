@@ -1,14 +1,16 @@
 //! The "Remote Lanes for Batches" spin box in the remote coordinator panel.
 //!
-//! It sets how many pictures a preview or tilt batch keeps in flight on the remote at once
-//! (`remote_worker_dialog.slint`), persisted as `AppSettings::remote_batch_lanes`.
+//! It sets how many pictures a preview batch, and how many designs a tilt or RI range batch,
+//! keeps on the coordinator at once (`remote_worker_dialog.slint`), persisted as
+//! `AppSettings::remote_batch_lanes`.
 //!
 //! The sibling "Pictures per Preview Request" spin box persists
 //! `AppSettings::remote_preview_batch_size` the same way.
 //!
-//! The batches read the setting fresh from the settings snapshot each time one starts
-//! (`gui::batch::preview::wiring`, `gui::batch::tilt::wiring`), so a change takes effect
-//! on the next batch and never touches one already running.
+//! All three batches read the number fresh from the settings snapshot each time one starts
+//! (`gui::batch::preview::wiring`, `gui::batch::tilt::wiring`,
+//! `gui::batch::ri_range::wiring`), so a change takes effect on the next batch of pictures or
+//! designs and never touches one already running.
 
 use crate::{MainWindow, RemoteWorkerModel, settings::SettingsPersister};
 use slint::ComponentHandle;
@@ -55,6 +57,25 @@ pub fn setup_remote_batch_lanes(ui: &MainWindow, settings_store: &Arc<SettingsPe
             }
         });
 
+    ui.global::<RemoteWorkerModel>()
+        .set_remote_batch_lanes_chosen(
+            settings_store
+                .snapshot()
+                .settings
+                .remote_flags
+                .remote_batch_lanes_user_set,
+        );
+
+    let automatic_store = Arc::clone(settings_store);
+    let automatic_ui_weak = ui.as_weak();
+    ui.global::<RemoteWorkerModel>()
+        .on_remote_batch_lanes_automatic(move || {
+            automatic_store.update(|s| s.settings.clear_remote_batch_lanes());
+            if let Some(ui) = automatic_ui_weak.upgrade() {
+                show_lanes(&ui, &automatic_store);
+            }
+        });
+
     let settings_store = Arc::clone(settings_store);
     let ui_weak = ui.as_weak();
     ui.global::<RemoteWorkerModel>()
@@ -65,12 +86,54 @@ pub fn setup_remote_batch_lanes(ui: &MainWindow, settings_store: &Arc<SettingsPe
                 s.settings
                     .set_remote_batch_lanes(lanes.max(1).cast_unsigned());
             });
-            let stored = spin_box_value(settings_store.snapshot().settings.remote_batch_lanes);
-            if let Some(ui) = ui_weak.upgrade()
-                && ui.global::<RemoteWorkerModel>().get_remote_batch_lanes() != stored
-            {
-                ui.global::<RemoteWorkerModel>()
-                    .set_remote_batch_lanes(stored);
+            if let Some(ui) = ui_weak.upgrade() {
+                show_lanes(&ui, &settings_store);
             }
         });
+}
+
+/// Writes the stored lane count and whether the cutter chose it back to the dialog.
+fn show_lanes(ui: &MainWindow, settings_store: &SettingsPersister) {
+    let snapshot = settings_store.snapshot();
+    let model = ui.global::<RemoteWorkerModel>();
+    let stored = spin_box_value(snapshot.settings.remote_batch_lanes);
+    if model.get_remote_batch_lanes() != stored {
+        model.set_remote_batch_lanes(stored);
+    }
+    model.set_remote_batch_lanes_chosen(
+        snapshot.settings.remote_flags.remote_batch_lanes_user_set,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::model::{DEFAULT_REMOTE_BATCH_LANES, SettingsFile};
+
+    /// Choosing a count marks it as chosen, also when it is the usual number, and "Automatic"
+    /// takes the choice back.
+    #[test]
+    fn an_automatic_lane_count_forgets_the_choice() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let folder = tempfile::TempDir::new().expect("a temporary folder");
+            let store = Arc::new(SettingsPersister::spawn(
+                folder.path().join("settings.toml"),
+                SettingsFile::default(),
+            ));
+            let ui = MainWindow::new().expect("the window is built");
+            setup_remote_batch_lanes(&ui, &store);
+            let model = ui.global::<RemoteWorkerModel>();
+            assert!(!model.get_remote_batch_lanes_chosen());
+
+            model.invoke_remote_batch_lanes_changed(4);
+            assert!(model.get_remote_batch_lanes_chosen());
+
+            model.invoke_remote_batch_lanes_automatic();
+            assert!(!model.get_remote_batch_lanes_chosen());
+            let stored = store.snapshot();
+            assert_eq!(stored.settings.remote_batch_lanes, DEFAULT_REMOTE_BATCH_LANES);
+            assert!(!stored.settings.remote_flags.remote_batch_lanes_user_set);
+            assert_eq!(model.get_remote_batch_lanes(), 4);
+        });
+    }
 }

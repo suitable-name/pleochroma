@@ -95,17 +95,24 @@ const fn rank(level: SimdLevel) -> u8 {
 // is a runtime CPUID check, not `const`-compatible, so only the non-x86_64 arm can be `const fn`.
 #[cfg(target_arch = "x86_64")]
 fn detect_level() -> SimdLevel {
-    // The AVX-512 level also calls `avx2,fma` kernels (`exp_f32x8_avx2`), so it needs AVX2 too.
-    if std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-    {
-        return SimdLevel::Avx512;
+    level_for_features(
+        std::arch::is_x86_feature_detected!("avx512f"),
+        std::arch::is_x86_feature_detected!("avx2"),
+        std::arch::is_x86_feature_detected!("fma"),
+    )
+}
+
+/// The dispatch level for a CPU feature set. The AVX-512 level also calls `avx2,fma`
+/// kernels (`exp_f32x8_avx2`), so it needs AVX2 and FMA as well as AVX-512F.
+#[cfg(target_arch = "x86_64")]
+const fn level_for_features(avx512f: bool, avx2: bool, fma: bool) -> SimdLevel {
+    if avx512f && avx2 && fma {
+        SimdLevel::Avx512
+    } else if avx2 && fma {
+        SimdLevel::Avx2
+    } else {
+        SimdLevel::Scalar
     }
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        return SimdLevel::Avx2;
-    }
-    SimdLevel::Scalar
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -118,6 +125,19 @@ mod tests {
     use super::*;
 
     const LEVELS: [SimdLevel; 3] = [SimdLevel::Scalar, SimdLevel::Avx2, SimdLevel::Avx512];
+
+    /// The AVX-512 level is reported only when AVX2 and FMA are present too, because it
+    /// calls `avx2,fma` kernels; AVX-512F alone must not select it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_avx512_level_requires_avx2_and_fma() {
+        assert_eq!(level_for_features(true, true, true), SimdLevel::Avx512);
+        assert_eq!(level_for_features(true, false, true), SimdLevel::Scalar);
+        assert_eq!(level_for_features(true, true, false), SimdLevel::Scalar);
+        assert_eq!(level_for_features(true, false, false), SimdLevel::Scalar);
+        assert_eq!(level_for_features(false, true, true), SimdLevel::Avx2);
+        assert_eq!(level_for_features(false, false, false), SimdLevel::Scalar);
+    }
 
     /// The cap table: a named level caps, anything else leaves the detected level, and the
     /// result never exceeds the detected level.

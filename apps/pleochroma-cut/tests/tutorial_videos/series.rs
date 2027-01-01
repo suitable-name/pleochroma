@@ -9,12 +9,14 @@
 //! of the workspace. The argument `--series` (`crate::config::ARG_SERIES`, which the
 //! `cargo tutorial-series` alias passes) stands for `1`.
 
-use crate::series_table;
+use crate::{config::Config, series_render, series_table};
 use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
+    process::ExitCode,
 };
+use uiprobe::recording::RecorderOptions;
 
 /// The table of the workspace, relative to its root.
 const DEFAULT_TABLE: &str = "designs/series.toml";
@@ -64,6 +66,62 @@ fn table_path(manifest: &Path, value: &OsStr) -> PathBuf {
         manifest.join("..").join("..").join(DEFAULT_TABLE)
     } else {
         PathBuf::from(named)
+    }
+}
+
+/// Renders the vertical videos of the episodes that `wanted` selects again.
+///
+/// Each comes from its recording and log in the series folder; the texts are the table's.
+/// Fails when an episode fails or none is selected.
+pub fn render_again(config: &Config, episodes: &[Episode], wanted: &[String]) -> ExitCode {
+    let ffmpeg = RecorderOptions::default().ffmpeg;
+    let dir = config.series_dir();
+    let chosen: Vec<&Episode> = episodes
+        .iter()
+        .filter(|episode| {
+            series_table::is_wanted(
+                &episode.slug,
+                &[episode.title.as_str(), episode.design_name.as_str()],
+                wanted,
+            )
+        })
+        .collect();
+    let outcome = series_render::render_each(
+        &chosen,
+        |episode| episode.slug.as_str(),
+        |episode| {
+            let wording = series_render::Wording {
+                title: &episode.title,
+                footer: &episode.footer,
+                font: &episode.font,
+            };
+            let pass = series_render::render_again(
+                &ffmpeg,
+                &dir,
+                &episode.slug,
+                &wording,
+                episode.split,
+            )?;
+            for line in pass.lines() {
+                println!("{line}");
+            }
+            if let Some(note) = pass.captions_note(&episode.id) {
+                println!("tutorial-videos: {note}");
+            }
+            Ok(())
+        },
+    );
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problems) => {
+            for problem in problems {
+                eprintln!(
+                    "tutorial-videos: {}",
+                    config.safe_text(&problem, "the vertical pass")
+                );
+            }
+            ExitCode::FAILURE
+        }
     }
 }
 

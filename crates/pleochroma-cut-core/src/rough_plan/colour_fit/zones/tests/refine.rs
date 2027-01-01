@@ -17,7 +17,7 @@ fn analytic(
         for (parameter, truth) in &truths {
             let value = parameter_value(&zoned.zones[0].shape, *parameter).expect("a parameter");
             for k in 0..40 {
-                let g = 0.5 + 0.05 * f64::from(k);
+                let g = 0.05f64.mul_add(f64::from(k), 0.5);
                 residuals.push((g * (value - truth)).tanh());
             }
         }
@@ -169,6 +169,9 @@ fn the_refinement_reports_nothing_to_do_and_honours_cancel() {
     ));
 }
 
+/// A step that is zero evaluates no trial geometry (only the start and the one
+/// Jacobian column, 2 evaluations instead of 5), and an evaluation with fewer validity flags than
+/// residuals is an error, not a panic.
 #[test]
 fn a_start_at_the_optimum_tries_no_step_and_a_ragged_evaluation_is_refused() {
     // The residual is zero at the truth: the step is zero and no trial geometry is evaluated,
@@ -211,6 +214,9 @@ fn a_start_at_the_optimum_tries_no_step_and_a_ragged_evaluation_is_refused() {
     ));
 }
 
+/// A zone whose boundary no longer meets the mesh surface (a half space moved off the
+/// stone) is listed in `detached_zones`, so the result flags a move the validity check alone lets
+/// through.
 #[test]
 fn a_zone_that_has_left_the_mesh_is_reported() {
     let mesh = box_mesh(DVec3::splat(5.0)).expect("a cube");
@@ -224,6 +230,7 @@ fn a_zone_that_has_left_the_mesh_is_reported() {
     assert_eq!(detached_zones(&both, &mesh), [2]);
 }
 
+/// The refinement loop and the surface traces give the same bits run to run.
 #[test]
 fn the_refinement_and_the_surface_traces_are_identical_run_to_run() {
     // Both are single-threaded and use ordered maps. The `Debug` text of a float prints the
@@ -255,4 +262,19 @@ fn the_refinement_and_the_surface_traces_are_identical_run_to_run() {
         traces(),
         "the surface traces differ from run to run"
     );
+}
+
+/// The refinement's docs say why every evaluation traces the rig again (the zones never
+/// steer a ray, but rebuilding records needs every sample's legs, hundreds of times the records'
+/// memory, for a trace that is 0.1 % of an evaluation), so trace-once is not re-proposed.
+#[test]
+fn the_refinement_docs_say_why_every_evaluation_traces_again() {
+    const SOURCE: &str = include_str!("../refine.rs");
+    for phrase in [
+        "Every evaluation traces the rig again, on purpose.",
+        "The zones never steer a ray",
+        "The trace is 0.1 % of an evaluation",
+    ] {
+        assert!(SOURCE.contains(phrase), "refine.rs docs lack: {phrase}");
+    }
 }

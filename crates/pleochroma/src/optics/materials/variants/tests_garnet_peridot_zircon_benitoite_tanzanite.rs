@@ -255,8 +255,7 @@ fn face_up_and_direction_colors_match_the_fit_records() {
     for (material, key, face, directions) in ENTRIES {
         let (dirs, _) = app_labs(material, key, Illuminant::D65);
         let unpolarised = face_up_oriented(&variant(material, key), Illuminant::D65);
-        let de = delta_e_2000(unpolarised, face);
-        if de >= TOLERANCE_DE2000 {
+        if let Err(de) = compare_fit_lab(unpolarised, face, delta_e_2000) {
             lines.push(format!(
                 "{key}: face-up [{:.3}, {:.3}, {:.3}] vs recorded {face:?}, dE2000 {de}",
                 unpolarised[0], unpolarised[1], unpolarised[2]
@@ -267,8 +266,7 @@ fn face_up_and_direction_colors_match_the_fit_records() {
         }
         assert_eq!(dirs.len(), directions.len(), "{key}: direction count");
         for (i, (got, want)) in dirs.iter().zip(directions).enumerate() {
-            let de = delta_e_2000(*got, *want);
-            if de >= TOLERANCE_DE2000 {
+            if let Err(de) = compare_fit_lab(*got, *want, delta_e_2000) {
                 lines.push(format!(
                     "{key}: direction {i} [{:.3}, {:.3}, {:.3}] vs recorded {want:?}, dE2000 {de}",
                     got[0], got[1], got[2]
@@ -424,6 +422,47 @@ fn colorless_zircon_is_empty_and_not_pleochroic() {
     assert!(v.absorption.o_ray.is_empty() && v.absorption.e_ray.is_empty());
 }
 
+fn compare_fit_lab(
+    observed: [f64; 3],
+    expected: [f64; 3],
+    delta: impl FnOnce([f64; 3], [f64; 3]) -> f64,
+) -> Result<(), String> {
+    for (label, xyz) in [("observed", observed), ("expected", expected)] {
+        if let Some(component) = xyz.iter().position(|v| !v.is_finite()) {
+            return Err(format!("{label} Lab component {component} is non-finite"));
+        }
+    }
+    let de = delta(observed, expected);
+    if !de.is_finite() || de < 0.0 || de >= TOLERANCE_DE2000 {
+        return Err(format!("invalid or out-of-budget delta E: {de}"));
+    }
+    Ok(())
+}
+
+fn assert_live_key(actual: &str, expected: &str) {
+    assert_eq!(actual, expected, "resolved variant key");
+}
+
+#[test]
+fn catalogue_comparison_rejects_invalid_lab_delta_and_resolved_key() {
+    let lab = [50.0, 12.0, -6.0];
+    assert!(compare_fit_lab(lab, lab, delta_e_2000).is_ok());
+    for component in 0..3 {
+        let mut bad = lab;
+        bad[component] = f64::NAN;
+        for (observed, expected) in [(bad, lab), (lab, bad), (bad, bad)] {
+            let error = compare_fit_lab(observed, expected, delta_e_2000).unwrap_err();
+            assert!(error.contains(&format!("Lab component {component}")));
+        }
+    }
+    let error = compare_fit_lab(lab, lab, |_, _| f64::NAN).unwrap_err();
+    assert!(error.contains("delta E"));
+    let mut resolved = variant("Zircon", "zircon.blue");
+    assert_live_key(&resolved.key, "zircon.blue");
+    resolved.key.push_str(".corrupt");
+    assert!(std::panic::catch_unwind(|| assert_live_key(&resolved.key, "zircon.blue")).is_err());
+}
+
 #[test]
 fn keys_listed_in_the_tests_are_the_data_file_keys() {
     let expected: [&str; 21] = [
@@ -449,7 +488,8 @@ fn keys_listed_in_the_tests_are_the_data_file_keys() {
         "tanzanite.unheated",
         "tanzanite.green_zoisite",
     ];
-    for (i, (_, key, _, _)) in ENTRIES.iter().enumerate() {
-        assert_eq!(*key, expected[i]);
+    for ((material, key, _, _), expected) in ENTRIES.iter().zip(expected) {
+        let resolved = variant(material, key);
+        assert_live_key(&resolved.key, expected);
     }
 }

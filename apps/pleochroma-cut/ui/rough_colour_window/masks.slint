@@ -1,0 +1,96 @@
+import { Theme } from "../theme.slint";
+import { RoughPill, RoughField } from "../components/rough_planner/fields.slint";
+import { StepTitle, Note } from "../components/rough_colour/parts.slint";
+import { LegendRow } from "../components/rough_colour/types.slint";
+
+export component ColourMasksStep inherits VerticalLayout {
+    in property <[LegendRow]> legend;
+    in-out property <int> brush_mode;
+    in property <bool> busy;
+    in property <string> busy_reason;
+    in-out property <string> brush_radius_text;
+    in property <string> edge_band_hint;
+    in-out property <string> edge_band_text;
+    in property <string> mask_text;
+
+    callback clear_brush();
+    callback typed_committed();
+
+    spacing: 6px;
+    StepTitle { text: "MASKS"; }
+    Note { text: "Pixels with a color here are left out of the fit. Brush away reflections, stains or anything else that is not the stone's color."; }
+    for entry in root.legend: HorizontalLayout {
+        spacing: 6px;
+        Rectangle {
+            width: 12px;
+            height: 12px;
+            border-radius: 2px;
+            background: entry.swatch;
+        }
+        Text {
+            text: entry.name;
+            font-size: 10px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        RoughPill {
+            text: "Brush Off";
+            hint: "Clicks on the picture do nothing.";
+            choice: true;
+            active: root.brush_mode == 0;
+            clicked => {
+                root.brush_mode = 0;
+            }
+        }
+        RoughPill {
+            text: "Exclude";
+            hint: "Click the picture to leave a round patch out of the fit.";
+            choice: true;
+            active: root.brush_mode == 1;
+            clicked => {
+                root.brush_mode = 1;
+            }
+        }
+        RoughPill {
+            text: "Restore";
+            hint: "Click to take your own exclusion off a patch.";
+            choice: true;
+            active: root.brush_mode == 2;
+            clicked => {
+                root.brush_mode = 2;
+            }
+        }
+        RoughPill {
+            text: "Clear Brush";
+            hint: "Remove all your exclusions in this view.";
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => {
+                root.clear_brush();
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        RoughField {
+            label: "Brush Radius (px)";
+            hint: "The radius of a click, in working pixels (the picture is about 384 pixels across).";
+            value <=> root.brush_radius_text;
+        }
+        RoughField {
+            label: "Edge Band (px)";
+            hint: root.edge_band_hint;
+            editable: !root.busy;
+            reason: root.busy_reason;
+            value <=> root.edge_band_text;
+            committed => { root.typed_committed(); }
+        }
+    }
+    Note {
+        text: root.mask_text;
+        text_color: Theme.text-secondary;
+    }
+}

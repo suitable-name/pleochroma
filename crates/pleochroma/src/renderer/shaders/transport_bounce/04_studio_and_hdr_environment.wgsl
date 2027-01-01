@@ -21,11 +21,10 @@ fn studio_rig_ring_dir(i: u32, light_yaw: f32, sin_lp: f32) -> vec3<f32> {
 
 // `optics::raytracer::environment::sample_light_tent`. It needs `studio_rig_ring_dir` for the
 // black cards on ring slots 4, 8 and 12, so it lives here, not with the other lit models.
-fn sample_light_tent(
+// The direction-only part of the tent (everything except `spec_power * exposure`).
+fn light_tent_geometry(
     d: vec3<f32>,
-    spec_power: f32,
     spot_mult: f32,
-    exposure: f32,
     key_dir: vec3<f32>,
     fill_dir: vec3<f32>,
     sin_lp: f32,
@@ -59,7 +58,98 @@ fn sample_light_tent(
         // The lit tray replaces the tent's own ground term.
         ground = ((1.0 - horizon) * vis) * tray;
     }
-    return (above + ground) * (spec_power * exposure);
+    return above + ground;
+}
+
+fn sample_light_tent(
+    d: vec3<f32>,
+    spec_power: f32,
+    spot_mult: f32,
+    exposure: f32,
+    key_dir: vec3<f32>,
+    fill_dir: vec3<f32>,
+    sin_lp: f32,
+    light_yaw: f32,
+    observer: vec3<f32>,
+    shadow: vec2<f32>,
+    tent: vec4<f32>,
+    tent_flat: f32,
+    tray: f32,
+) -> f32 {
+    return light_tent_geometry(d, spot_mult, key_dir, fill_dir, sin_lp, light_yaw, observer, shadow, tent, tent_flat, tray)
+        * (spec_power * exposure);
+}
+
+// The studio rig's wavelength-free terms for one unit direction: the background, the softbox, the
+// fill and each ring light the direction hits, in the order the radiance chain adds them (slot 0
+// is the background), plus the tray blend. `studio_rig_geometry` is the one writer and resets the
+// count on every call; `studio_rig_radiance` reads them; nothing passes them to a function.
+const RIG_TERM_SLOTS: u32 = 3u + RING_LIGHT_COUNT;
+var<private> RIG_TERM: array<f32, RIG_TERM_SLOTS> = array<f32, RIG_TERM_SLOTS>();
+var<private> RIG_TERM_COUNT: u32 = 0u;
+var<private> RIG_TRAY_ON: bool = false;
+var<private> RIG_HORIZON: f32 = 0.0;
+var<private> RIG_TRAY_TERM: f32 = 0.0;
+
+// The direction-only part of `sample_studio_rig`, into `RIG_TERM` and the tray scalars.
+fn studio_rig_geometry(
+    d: vec3<f32>,
+    spot_mult: f32,
+    exposure: f32,
+    key_dir: vec3<f32>,
+    fill_dir: vec3<f32>,
+    sin_lp: f32,
+    light_yaw: f32,
+    tray: f32,
+) {
+    RIG_TERM_COUNT = 0u;
+    RIG_TRAY_ON = false;
+    RIG_TERM[0] = max(fma(0.012, fma(d.y, 0.5, 0.5), 0.015), 0.005) * exposure;
+    RIG_TERM_COUNT = 1u;
+
+    let key_dot = max(dot(d, key_dir), 0.0);
+    if (key_dot > 0.0) {
+        RIG_TERM[RIG_TERM_COUNT] = powi_u(key_dot, 28u) * 12.0 * spot_mult * exposure;
+        RIG_TERM_COUNT = RIG_TERM_COUNT + 1u;
+    }
+
+    let fill_dot = max(dot(d, fill_dir), 0.0);
+    if (fill_dot > 0.0) {
+        RIG_TERM[RIG_TERM_COUNT] = powi_u(fill_dot, 18u) * 4.5 * exposure;
+        RIG_TERM_COUNT = RIG_TERM_COUNT + 1u;
+    }
+
+    for (var i: u32 = 0u; i < RING_LIGHT_COUNT; i = i + 1u) {
+        let ring_dir = studio_rig_ring_dir(i, light_yaw, sin_lp);
+        let ring_dot = max(dot(d, ring_dir), 0.0);
+        if (ring_dot > 0.96) {
+            let spark = (ring_dot - 0.96) / 0.04;
+            RIG_TERM[RIG_TERM_COUNT] = powi_u(spark, 6u) * 22.0 * spot_mult * exposure;
+            RIG_TERM_COUNT = RIG_TERM_COUNT + 1u;
+        }
+    }
+
+    if (tray > 0.0) {
+        // The lit tray replaces everything below the horizon:
+        // `fma(h, rig, ((g * tray) * exposure) * S)`.
+        let horizon = horizon_blend(d);
+        RIG_HORIZON = horizon;
+        RIG_TRAY_TERM = ((1.0 - horizon) * tray) * exposure;
+        RIG_TRAY_ON = true;
+    }
+}
+
+// The wavelength-dependent chain of `sample_studio_rig` over the terms `studio_rig_geometry`
+// left: the same fma steps in the same order.
+fn studio_rig_radiance(spec_power: f32) -> f32 {
+    var radiance = RIG_TERM[0] * spec_power;
+    for (var i: u32 = 1u; i < RIG_TERM_COUNT; i = i + 1u) {
+        radiance = fma(RIG_TERM[i], spec_power, radiance);
+    }
+    if (RIG_TRAY_ON) {
+        radiance = fma(RIG_HORIZON, radiance, RIG_TRAY_TERM * spec_power);
+    }
+    return radiance;
 }
 
 fn sample_studio_rig(
@@ -73,39 +163,8 @@ fn sample_studio_rig(
     light_yaw: f32,
     tray: f32,
 ) -> f32 {
-    let bg_val = max(fma(0.012, fma(d.y, 0.5, 0.5), 0.015), 0.005) * exposure;
-    var radiance = bg_val * spec_power;
-
-    let key_dot = max(dot(d, key_dir), 0.0);
-    if (key_dot > 0.0) {
-        let softbox = powi_u(key_dot, 28u) * 12.0 * spot_mult * exposure;
-        radiance = fma(softbox, spec_power, radiance);
-    }
-
-    let fill_dot = max(dot(d, fill_dir), 0.0);
-    if (fill_dot > 0.0) {
-        let fill = powi_u(fill_dot, 18u) * 4.5 * exposure;
-        radiance = fma(fill, spec_power, radiance);
-    }
-
-    for (var i: u32 = 0u; i < RING_LIGHT_COUNT; i = i + 1u) {
-        let ring_dir = studio_rig_ring_dir(i, light_yaw, sin_lp);
-        let ring_dot = max(dot(d, ring_dir), 0.0);
-        if (ring_dot > 0.96) {
-            let spark = (ring_dot - 0.96) / 0.04;
-            let intensity = powi_u(spark, 6u) * 22.0 * spot_mult * exposure;
-            radiance = fma(intensity, spec_power, radiance);
-        }
-    }
-
-    if (tray > 0.0) {
-        // The lit tray replaces everything below the horizon:
-        // `fma(h, rig, ((g * tray) * exposure) * S)`.
-        let horizon = horizon_blend(d);
-        radiance = fma(horizon, radiance, (((1.0 - horizon) * tray) * exposure) * spec_power);
-    }
-
-    return radiance;
+    studio_rig_geometry(d, spot_mult, exposure, key_dir, fill_dir, sin_lp, light_yaw, tray);
+    return studio_rig_radiance(spec_power);
 }
 
 fn studio_dispatch(
@@ -123,10 +182,11 @@ fn studio_dispatch(
     tent: vec4<f32>,
     tent_flat: f32,
     tray: f32,
+    sky_axis: vec3<f32>,
 ) -> f32 {
     switch (model) {
         case 1u: {
-            return sample_iso_hemisphere(d, spec_power, exposure, observer, shadow, tray);
+            return sample_iso_hemisphere(d, spec_power, exposure, observer, shadow, tray, sky_axis);
         }
         case 2u: {
             return sample_light_tent(d, spec_power, spot_mult, exposure, key_dir, fill_dir, sin_lp, light_yaw, observer, shadow, tent, tent_flat, tray);
@@ -139,7 +199,7 @@ fn studio_dispatch(
             if (tray > 0.0) {
                 d65 = d65_relative_spectral_power(spec_power);
             }
-            return aset_radiance(d, spec_power, exposure, key_dir, observer, shadow, tray, d65);
+            return aset_radiance(d, spec_power, exposure, key_dir, observer, shadow, tray, d65, sky_axis);
         }
         case 5u: {
             return daylight_sun_radiance(d, spec_power, exposure, key_dir, observer, shadow, tray);
@@ -159,6 +219,16 @@ fn studio_spectral_power(lambda_nm: f32) -> f32 {
     return blackbody_spectrum(lambda_nm, params.studio_temp_k);
 }
 
+// The unit direction of a studio lookup; a zero or non-finite one is looked up as the zero
+// vector (the CPU twin is `normalize_or_zero` in `rig::direction_lighting_base`).
+fn studio_direction(v: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    if (l2 > 0.0 && l2 <= 3.402823e38) {
+        return normalize(v);
+    }
+    return vec3<f32>(0.0);
+}
+
 // `key_dir`, `fill_dir` and `sin_lp` are constant for a whole ray. The caller computes them once
 // per ray and passes them in, rather than once per channel.
 fn sample_studio_environment_with_rig(
@@ -169,7 +239,7 @@ fn sample_studio_environment_with_rig(
     sin_lp: f32,
     observer: vec3<f32>,
 ) -> f32 {
-    let d = normalize(dir_in);
+    let d = studio_direction(dir_in);
     var spec_power = studio_spectral_power(lambda_nm);
     if (params.studio_model == 4u) {
         // The ASET model reads the wavelength itself (`rig::aset_spec_input`).
@@ -191,6 +261,7 @@ fn sample_studio_environment_with_rig(
         vec4<f32>(params.tent_walls, params.tent_cards, params.tent_spark, params.tent_ground),
         params.tent_flat,
         params.backdrop,
+        params.sky_axis.xyz,
     );
 }
 
@@ -281,7 +352,85 @@ fn sample_environment_with_rig(
     return sample_studio_environment_with_rig(dir, lambda_nm, key_dir, fill_dir, sin_lp, observer);
 }
 
-// The dispersion, absorption and polarization helpers (`spectral_absorption`,
+// One direction, many wavelengths: `sample_environment_geometry` evaluates what does not depend on
+// the wavelength once and `sample_environment_radiance` finishes each channel, with the value
+// `sample_environment_with_rig` returns for that direction and wavelength. The geometry call is
+// the one writer of these scratch values; nothing passes them to a function.
+var<private> ENV_DIR: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);
+var<private> ENV_KEY_DIR: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);
+var<private> ENV_FILL_DIR: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);
+var<private> ENV_SIN_LP: f32 = 0.0;
+var<private> ENV_OBSERVER: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);
+var<private> ENV_TENT_GEOMETRY: f32 = 0.0;
+
+// True for the studio models that fall to the rig arm of `studio_dispatch`.
+fn studio_model_is_rig(model: u32) -> bool {
+    return model == 0u || model > 5u;
+}
+
+fn sample_environment_geometry(
+    dir: vec3<f32>,
+    key_dir: vec3<f32>,
+    fill_dir: vec3<f32>,
+    sin_lp: f32,
+    observer: vec3<f32>,
+) {
+    ENV_DIR = dir;
+    ENV_KEY_DIR = key_dir;
+    ENV_FILL_DIR = fill_dir;
+    ENV_SIN_LP = sin_lp;
+    ENV_OBSERVER = observer;
+    if (params.env_mode == 0u || params.env_mode == 2u) {
+        return;
+    }
+    let d = studio_direction(dir);
+    if (params.studio_model == 2u) {
+        ENV_TENT_GEOMETRY = light_tent_geometry(
+            d,
+            params.studio_spot_mult,
+            key_dir,
+            fill_dir,
+            sin_lp,
+            params.studio_light_yaw,
+            observer,
+            vec2<f32>(params.head_shadow_outer_cos, params.head_shadow_inner_cos),
+            vec4<f32>(params.tent_walls, params.tent_cards, params.tent_spark, params.tent_ground),
+            params.tent_flat,
+            params.backdrop,
+        );
+    } else if (studio_model_is_rig(params.studio_model)) {
+        studio_rig_geometry(
+            d,
+            params.studio_spot_mult,
+            params.studio_exposure,
+            key_dir,
+            fill_dir,
+            sin_lp,
+            params.studio_light_yaw,
+            params.backdrop,
+        );
+    }
+}
+
+// The radiance of wavelength `lambda_nm` along the direction of the last
+// `sample_environment_geometry` call. The models whose wavelength use is not a plain spectral
+// power factor (iso hemisphere, daylight dome, ASET, sun) run in full per call.
+fn sample_environment_radiance(lambda_nm: f32) -> f32 {
+    if (params.env_mode == 0u) {
+        return rgb_to_spectral_radiance(params.l0, params.l0, params.l0, lambda_nm);
+    } else if (params.env_mode == 2u) {
+        return hdr_env_radiance_at(ENV_DIR, lambda_nm);
+    }
+    if (params.studio_model == 2u) {
+        return ENV_TENT_GEOMETRY * (studio_spectral_power(lambda_nm) * params.studio_exposure);
+    }
+    if (studio_model_is_rig(params.studio_model)) {
+        return studio_rig_radiance(studio_spectral_power(lambda_nm));
+    }
+    return sample_studio_environment_with_rig(ENV_DIR, lambda_nm, ENV_KEY_DIR, ENV_FILL_DIR, ENV_SIN_LP, ENV_OBSERVER);
+}
+
+// The dispersion, absorption and polarization helpers (`absorption_band_term`,
 // `electric_field_direction`, `isotropic_channel_alpha`, ...) are in `transport_physics/`, which
 // `build.rs` concatenates ahead of this file.
 

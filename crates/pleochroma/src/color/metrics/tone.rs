@@ -1,4 +1,4 @@
-//! The face-up tone: the CIELAB colour of the light a stone returns to the observer at one
+//! The face-up tone: the CIELAB color of the light a stone returns to the observer at one
 //! pose.
 //!
 //! Each visibly returned ray carries a Fresnel weight `w_i` and an internal path `L_i`
@@ -20,13 +20,25 @@
 //! ([`PrincipalRay`]: weight, path, per-axis path) instead of the histogram, and the mixture is
 //! `T(lambda) = sum_i w_i exp(-s sum_p alpha_p(lambda) D_ip) / sum_i w_i`
 //! ([`principal_transmittance`]).
+//!
+//! An accumulator is fed leaf by leaf from a pose's ledger ([`ToneAccumulator::offer_leaf`],
+//! through [`sink::ToneSink`]).
 
 use glam::Vec3;
 
+use super::{
+    ledger::{Leaf, LeafPaths},
+    pattern::narrow,
+    zone_path::{ZonePath, zoned_transmittance},
+};
 use crate::{
-    color::{body_color::body_color_from_spectra, principal_axes::principal_alphas},
+    color::{
+        body_color::{BodyColor, try_body_color_from_spectra},
+        principal_axes::principal_alphas,
+    },
+    observation::{Observation, ObservationCoverage, ObservationReason, ObservationStatus},
     optics::{
-        absorption::{AbsorptionBand, AbsorptionTensor},
+        absorption::{AbsorptionBand, AbsorptionTensor, body_transmittance},
         materials::GemMaterial,
         raytracer::{
             EnvironmentSource, LightingPreset,
@@ -35,6 +47,8 @@ use crate::{
     },
 };
 
+pub(super) mod sink;
+
 /// Number of path-length bins of the tone histogram.
 pub(super) const PATH_BINS: usize = 128;
 
@@ -42,16 +56,16 @@ pub(super) const PATH_BINS: usize = 128;
 /// a ray that travels further lands in the last bin.
 pub(super) const MAX_PATH_HALF_WIDTHS: f32 = 12.0;
 
-/// The face-up colour of the light a stone returns to the eye at one pose.
+/// The face-up color of the light a stone returns to the eye at one pose.
 ///
-/// Lab values are relative to the illuminant's own white, so a colourless stone is
+/// Lab values are relative to the illuminant's own white, so a colorless stone is
 /// neutral (`l_star` 100, `chroma` 0) under every lighting preset; the `srgb` swatch is
 /// adapted to the screen's D65 the way the live render white-balances that preset.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaceUpTone {
-    /// CIELAB lightness: 100 = colourless, 0 = black (no returned light at all).
+    /// CIELAB lightness: 100 = colorless, 0 = black (no returned light at all).
     pub l_star: f32,
-    /// CIELAB chroma `C*ab = sqrt(a*^2 + b*^2)`: the colour strength.
+    /// CIELAB chroma `C*ab = sqrt(a*^2 + b*^2)`: the color strength.
     pub chroma: f32,
     /// CIELAB hue angle in degrees, `0 ..= 360`; for display only (0 when `chroma < 0.5`).
     pub hue_deg: f32,
@@ -60,7 +74,8 @@ pub struct FaceUpTone {
     /// `sum w_i L_i / sum w_i`, in model units: how far the returned light travels
     /// through the stone on average (independent of the material and the size scale).
     pub mean_path_units: f32,
-    /// `returned / total` rays, the same figure as `brilliance_pct / 100`.
+    /// The returned share of the light, as the caller of the tone gives it: the
+    /// `brilliance_pct / 100` of the same call.
     pub returned_fraction: f32,
 }
 
@@ -120,15 +135,11 @@ impl ToneIlluminant {
     /// Relative spectral power at `lambda_nm`: the D65 table when falling back or when the
     /// preset itself is a D65 one, else the preset's own Planckian fit.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the spectral tables take an f32 wavelength; nanometres are in the normal float range"
-    )]
     pub fn spectral_power(&self, lambda_nm: f64) -> f64 {
         if self.fallback_to_d65 || self.preset.uses_d65() {
-            f64::from(d65_relative_spectral_power(lambda_nm as f32))
+            f64::from(d65_relative_spectral_power(narrow(lambda_nm)))
         } else {
-            f64::from(self.preset.spectral_power(lambda_nm as f32))
+            f64::from(self.preset.spectral_power(narrow(lambda_nm)))
         }
     }
 
@@ -162,21 +173,28 @@ pub(super) struct PrincipalRay {
     pub(super) principal_path: [f32; 3],
 }
 
-/// Collects the returned rays of one evaluation, in grid order: into the path histogram, or,
+/// Collects the returned light of one pose: into the path histogram, or,
 /// for a pleochroic material ([`Self::with_principal_paths`]), into the per-ray list.
 pub(super) struct ToneAccumulator {
     /// Fresnel weight summed per path-length bin (unused while `rays` is `Some`).
     bins: [f32; PATH_BINS],
     /// The returned rays with their per-axis paths; `Some` only for a pleochroic material.
     rays: Option<Vec<PrincipalRay>>,
+    /// The per-zone path of every ray of `rays`, in the same order, for a zoned stone (see
+    /// [`Self::offer_zoned`]); empty for a stone without color zones.
+    zone_paths: Vec<ZonePath>,
+    /// Whether the rays' zone paths are kept ([`Self::with_zone_paths`]).
+    keeps_zone_paths: bool,
+    /// An entry was offered without the paths its mode needs: a leaf without its side record,
+    /// or a ray without its zone path in a zone accumulator. The tone is then unavailable
+    /// rather than a silent fall back to the histogram or the base tensor.
+    missing_paths: bool,
+    /// Every cell on the stone of a ledger was left out as not finite: there is no tone.
+    without_sample: bool,
     /// `sum w_i L_i`.
     weighted_path: f32,
     /// `sum w_i`.
     weight_sum: f32,
-    /// Visibly returned rays offered.
-    returned: u32,
-    /// Every traced ray (the denominator of the returned fraction).
-    total: u32,
     /// Path length per bin, model units.
     bin_width: f32,
 }
@@ -187,22 +205,34 @@ impl ToneAccumulator {
         Self {
             bins: [0.0; PATH_BINS],
             rays: None,
+            zone_paths: Vec::new(),
+            keeps_zone_paths: false,
+            missing_paths: false,
+            without_sample: false,
             weighted_path: 0.0,
             weight_sum: 0.0,
-            returned: 0,
-            total: 0,
             bin_width: MAX_PATH_HALF_WIDTHS * half_width / PATH_BINS as f32,
         }
     }
 
-    /// An empty accumulator for a pleochroic material: it keeps every returned ray with its
-    /// per-axis path (at most 18 x 18 x 5 entries) instead of the histogram, and
-    /// [`Self::finish`] evaluates `T(lambda) = sum_i w_i exp(-s sum_p alpha_p(lambda) D_ip) /
-    /// sum_i w_i`. Feed it with [`Self::offer_principal`].
+    /// An empty accumulator for a pleochroic material: it keeps every entry with its per-axis
+    /// path instead of the histogram (one entry per lit `Refracted` leaf of the pose), and its
+    /// tone is that of `T(lambda) =
+    /// sum_i w_i exp(-s sum_p alpha_p(lambda) D_ip) / sum_i w_i`. Feed it with
+    /// [`Self::offer_leaf`] or [`Self::offer_zoned`].
     pub(super) fn with_principal_paths(half_width: f32) -> Self {
         Self {
             rays: Some(Vec::new()),
             ..Self::new(half_width)
+        }
+    }
+
+    /// [`Self::with_principal_paths`] that also keeps every ray's path per color zone, for a
+    /// zoned stone: [`Self::offer_zoned`] then feeds the zone-by-zone evaluation.
+    pub(super) fn with_zone_paths(half_width: f32) -> Self {
+        Self {
+            keeps_zone_paths: true,
+            ..Self::with_principal_paths(half_width)
         }
     }
 
@@ -212,27 +242,31 @@ impl ToneAccumulator {
         self.rays.is_some()
     }
 
-    /// The returned rays kept so far with their per-axis paths, in grid order; empty for a
-    /// histogram accumulator.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the doubling tracer (lane CA-C3), which splits these rays by mode"
-        )
-    )]
+    /// The returned rays kept so far with their per-axis paths, in the order offered; empty for
+    /// a histogram accumulator.
+    #[cfg(test)]
     pub(super) fn principal_rays(&self) -> &[PrincipalRay] {
         self.rays.as_deref().unwrap_or_default()
     }
 
     /// Adds one returned ray: [`Self::offer`] for a histogram accumulator (`principal_path`
     /// ignored), else the ray joins the per-axis list.
+    ///
+    /// A zone accumulator ([`Self::with_zone_paths`]) must be fed by [`Self::offer_zoned`]; a ray
+    /// offered here has no zone path, and the tone of that accumulator is then unavailable.
+    #[cfg(test)]
     pub(super) fn offer_principal(
         &mut self,
         transmittance: f32,
         path_len: f32,
         principal_path: [f32; 3],
     ) {
+        self.missing_paths |= self.keeps_zone_paths;
+        self.push_ray(transmittance, path_len, principal_path);
+    }
+
+    /// The ray joins the per-axis list (or the histogram).
+    fn push_ray(&mut self, transmittance: f32, path_len: f32, principal_path: [f32; 3]) {
         let Some(rays) = self.rays.as_mut() else {
             self.offer(transmittance, path_len);
             return;
@@ -242,44 +276,203 @@ impl ToneAccumulator {
             path_len,
             principal_path,
         });
-        self.weighted_path += path_len * transmittance;
+        let weighted = path_len * transmittance;
+        self.weighted_path += weighted;
         self.weight_sum += transmittance;
-        self.returned += 1;
     }
 
-    /// Counts one traced ray (every classified ray, returned or not).
-    pub(super) const fn count_total(&mut self) {
-        self.total += 1;
+    /// `offer_principal` for a ray of a zoned stone: it also keeps the ray's path per color
+    /// zone and principal axis, which [`Self::observe_returning`] then evaluates zone by zone. Only an
+    /// accumulator built by [`Self::with_principal_paths`] keeps it (a histogram one cannot).
+    pub(super) fn offer_zoned(
+        &mut self,
+        transmittance: f32,
+        path_len: f32,
+        principal_path: [f32; 3],
+        zone_path: ZonePath,
+    ) {
+        self.push_ray(transmittance, path_len, principal_path);
+        if self.keeps_zone_paths {
+            self.zone_paths.push(zone_path);
+        }
+    }
+
+    /// Adds one `Refracted` leaf of a ledger that lights the eye with `weight`: by its length
+    /// in the histogram mode, by the paths of its side record in the two others.
+    ///
+    /// A leaf without its record in one of those two modes makes the tone unavailable, at any
+    /// weight. A leaf the eye gets nothing from, or whose weight or length is not finite, is no
+    /// entry. The returned fraction of the tone is the caller's ([`Self::observe_returning`]).
+    pub(super) fn offer_leaf(&mut self, weight: f32, leaf: &Leaf, paths: Option<&LeafPaths>) {
+        let usable = weight > 0.0 && weight.is_finite() && leaf.len.is_finite();
+        if !self.wants_principal_paths() {
+            if usable {
+                self.offer(weight, leaf.len);
+            }
+            return;
+        }
+        match paths {
+            None => self.missing_paths = true,
+            Some(paths) if usable => {
+                self.offer_zoned(weight, leaf.len, paths.principal, paths.zones);
+            }
+            Some(_) => {}
+        }
     }
 
     /// Adds one returned ray with Fresnel weight `transmittance` and internal path
     /// `path_len` (model units).
     pub(super) fn offer(&mut self, transmittance: f32, path_len: f32) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a non-negative path over the bin width; `as` saturates (NaN gives 0) and the bin is clamped below"
-        )]
-        let bin = ((path_len / self.bin_width) as usize).min(PATH_BINS - 1);
+        // A non-negative path over the bin width; the cast saturates (NaN gives 0) and the bin is
+        // clamped below.
+        let bin = crate::cast::f32_to_usize(path_len / self.bin_width).min(PATH_BINS - 1);
         self.bins[bin] += transmittance;
-        self.weighted_path += path_len * transmittance;
+        let weighted = path_len * transmittance;
+        self.weighted_path += weighted;
         self.weight_sum += transmittance;
-        self.returned += 1;
     }
 
     /// Turns the histogram (or, for a pleochroic material, the per-ray list) into the tone of
-    /// `material` under `illuminant`.
+    /// `material` under `illuminant`, with a returned fraction of 1.
+    ///
+    /// A tone that cannot be taken (the illuminant's spectrum is NaN, infinite or negative) is
+    /// [`FaceUpTone::NONE`] here; [`Self::observe_returning`] tells the two apart. Test-only: no
+    /// production caller may read a tone without its status.
+    #[cfg(test)]
     pub(super) fn finish(&self, material: &GemMaterial, illuminant: ToneIlluminant) -> FaceUpTone {
-        let returned_fraction = self.returned as f32 / self.total.max(1) as f32;
+        self.observe_returning(material, illuminant, 1.0)
+            .value
+            .unwrap_or(FaceUpTone::NONE)
+    }
+
+    /// The `l_star` of the tone, for a caller that reads nothing else; `None` where the tone is
+    /// unavailable. The lightness does not depend on the returned fraction, so none is asked
+    /// for.
+    pub(super) fn l_star(&self, material: &GemMaterial, illuminant: ToneIlluminant) -> Option<f32> {
+        let tone = self.observe_returning(material, illuminant, 0.0).value?;
+        Some(tone.l_star)
+    }
+
+    /// The tone with its status: a measured tone, or an unavailable observation
+    /// ([`ObservationReason::NonFinite`]) where the illuminant's spectrum is invalid, so no NaN
+    /// reaches `l_star`, `chroma` or `hue_deg`. `returned_fraction` is the caller's: the
+    /// Brilliance of the same call divided by 100.
+    pub(super) fn observe_returning(
+        &self,
+        material: &GemMaterial,
+        illuminant: ToneIlluminant,
+        returned_fraction: f32,
+    ) -> Observation<FaceUpTone> {
+        self.observe_returning_with(material, illuminant, returned_fraction, |lambda| {
+            illuminant.spectral_power(lambda)
+        })
+    }
+
+    /// [`Self::observe_returning`] under the explicit illuminant curve `spd(lambda)`; the one
+    /// body of the tone's colorimetry. Missing paths and an invalid spectrum make the tone
+    /// unavailable also where no light returns.
+    pub(super) fn observe_returning_with(
+        &self,
+        material: &GemMaterial,
+        illuminant: ToneIlluminant,
+        returned_fraction: f32,
+        spd: impl Fn(f64) -> f64,
+    ) -> Observation<FaceUpTone> {
+        let measured = |tone| Observation {
+            value: Some(tone),
+            coverage: ObservationCoverage::new(ObservationStatus::Measured, 1, 1),
+        };
+        let color = match self.spectral_color(material, illuminant, &spd) {
+            Ok(color) => color,
+            Err(reason) => return Observation::unavailable(reason, 1),
+        };
         if self.weight_sum <= 0.0 {
-            return FaceUpTone {
+            return measured(FaceUpTone {
                 returned_fraction,
                 ..FaceUpTone::NONE
-            };
+            });
         }
 
+        let [l, a, b] = color.lab;
+        let chroma = a.hypot(b);
+        let hue_deg = if chroma < 0.5 {
+            0.0
+        } else {
+            let deg = b.atan2(a).to_degrees();
+            if deg < 0.0 { deg + 360.0 } else { deg }
+        };
+
+        let (l_star, chroma_f32, hue_f32) = (narrow(l), narrow(chroma), narrow(hue_deg));
+        measured(FaceUpTone {
+            l_star,
+            chroma: chroma_f32,
+            hue_deg: hue_f32,
+            srgb: color.srgb,
+            mean_path_units: self.weighted_path / self.weight_sum,
+            returned_fraction,
+        })
+    }
+
+    /// The color of the returned light under `spd`: from the histogram, the per-ray axis list or,
+    /// for a zone accumulator, the per-ray zone paths.
+    ///
+    /// Missing paths, and a zone accumulator on a material without zones, are an
+    /// [`ObservationReason::InvalidInput`], never a silent fall back to the base tensor. A
+    /// ledger without a finite cell is [`ObservationReason::NonFinite`].
+    fn spectral_color(
+        &self,
+        material: &GemMaterial,
+        illuminant: ToneIlluminant,
+        spd: &impl Fn(f64) -> f64,
+    ) -> Result<BodyColor, ObservationReason> {
+        if self.missing_paths {
+            return Err(ObservationReason::InvalidInput);
+        }
+        if self.without_sample {
+            return Err(ObservationReason::NonFinite);
+        }
+        let scale = non_negative_keeping_nan(f64::from(material.absorption_path_scale));
+        if self.keeps_zone_paths {
+            let rays = self.rays.as_deref().unwrap_or_default();
+            let complete = self.zone_paths.len() == rays.len();
+            let Some(zoned) = material.zoning.as_ref().filter(|_| complete) else {
+                return Err(ObservationReason::InvalidInput);
+            };
+            return try_body_color_from_spectra(
+                |lambda| zoned_transmittance(rays, &self.zone_paths, zoned, scale, lambda),
+                spd,
+                illuminant.display_adaptation(),
+            )
+            .map_err(|_| ObservationReason::NonFinite);
+        }
+        let tensor = &material.absorption;
+        let color = self.rays.as_deref().map_or_else(
+            || {
+                try_body_color_from_spectra(
+                    self.histogram_transmittance(tensor, scale),
+                    spd,
+                    illuminant.display_adaptation(),
+                )
+            },
+            |rays| {
+                try_body_color_from_spectra(
+                    |lambda| principal_transmittance(rays, tensor, scale, lambda),
+                    spd,
+                    illuminant.display_adaptation(),
+                )
+            },
+        );
+        color.map_err(|_| ObservationReason::NonFinite)
+    }
+
+    /// The transmittance spectrum of the histogram: the unpolarised rule of
+    /// `body_color::body_colors` over the occupied bins.
+    fn histogram_transmittance<'a>(
+        &'a self,
+        tensor: &'a AbsorptionTensor,
+        scale: f64,
+    ) -> impl Fn(f64) -> f64 + 'a {
         // Occupied bins only: (normalised weight, bin-centre path scaled to absorption units).
-        let scale = f64::from(material.absorption_path_scale.max(0.0));
         let weight_sum = f64::from(self.weight_sum);
         let occupied: Vec<(f64, f64)> = self
             .bins
@@ -292,86 +485,59 @@ impl ToneAccumulator {
             })
             .collect();
 
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "band evaluation takes an f32 wavelength; nanometres are in the normal float range"
-        )]
-        let alpha_of = |bands: &[AbsorptionBand], lambda: f64| -> f64 {
-            f64::from(
-                bands
-                    .iter()
-                    .map(|band| band.evaluate(lambda as f32))
-                    .sum::<f32>(),
-            )
-            .max(0.0)
-        };
-        let mixture = |alpha: f64| -> f64 {
-            occupied
-                .iter()
-                .fold(0.0, |acc, &(w, path)| acc + w * (-alpha * path).exp())
-        };
-
-        let tensor = &material.absorption;
-        // The unpolarised rule of `body_color::body_colors`.
-        let t_fn = |lambda: f64| -> f64 {
-            let t_o = mixture(alpha_of(&tensor.o_ray, lambda));
+        move |lambda: f64| -> f64 {
+            // A negative coefficient is clear; an unknown (NaN) one stays unknown and reaches the
+            // colorimetry as opaque, as in `body_color`.
+            let alpha_of = |bands: &[AbsorptionBand]| -> f64 {
+                non_negative_keeping_nan(f64::from(
+                    bands
+                        .iter()
+                        .map(|band| band.evaluate(narrow(lambda)))
+                        .sum::<f32>(),
+                ))
+            };
+            let mixture = |alpha: f64| -> f64 {
+                occupied.iter().fold(0.0, |acc, &(w, path)| {
+                    let term = w * body_transmittance(alpha, path);
+                    acc + term
+                })
+            };
+            // The unpolarised rule of `body_color::body_colors`.
+            let t_o = mixture(alpha_of(&tensor.o_ray));
             tensor.beta_ray.as_ref().map_or_else(
                 || {
-                    if tensor.is_pleochroic {
-                        let t_e = mixture(alpha_of(&tensor.e_ray, lambda));
-                        (2.0 * t_o + t_e) / 3.0
+                    if tensor.pleochroic() {
+                        let t_e = mixture(alpha_of(&tensor.e_ray));
+                        let two_t_o = 2.0 * t_o;
+                        (two_t_o + t_e) / 3.0
                     } else {
                         t_o
                     }
                 },
                 |beta_bands| {
-                    let t_b = mixture(alpha_of(beta_bands, lambda));
-                    let t_e = mixture(alpha_of(&tensor.e_ray, lambda));
+                    let t_b = mixture(alpha_of(beta_bands));
+                    let t_e = mixture(alpha_of(&tensor.e_ray));
                     (t_o + t_b + t_e) / 3.0
                 },
             )
-        };
-
-        // A pleochroic material is evaluated from its per-ray list, not the histogram.
-        let colour = self.rays.as_ref().map_or_else(
-            || {
-                body_color_from_spectra(
-                    t_fn,
-                    |lambda| illuminant.spectral_power(lambda),
-                    illuminant.display_adaptation(),
-                )
-            },
-            |rays| {
-                body_color_from_spectra(
-                    |lambda| principal_transmittance(rays, tensor, scale, lambda),
-                    |lambda| illuminant.spectral_power(lambda),
-                    illuminant.display_adaptation(),
-                )
-            },
-        );
-
-        let [l, a, b] = colour.lab;
-        let chroma = a.hypot(b);
-        let hue_deg = if chroma < 0.5 {
-            0.0
-        } else {
-            let deg = b.atan2(a).to_degrees();
-            if deg < 0.0 { deg + 360.0 } else { deg }
-        };
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the tone's storage precision; L*, chroma and hue are in the normal float range"
-        )]
-        let (l_star, chroma_f32, hue_f32) = (l as f32, chroma as f32, hue_deg as f32);
-        FaceUpTone {
-            l_star,
-            chroma: chroma_f32,
-            hue_deg: hue_f32,
-            srgb: colour.srgb,
-            mean_path_units: self.weighted_path / self.weight_sum,
-            returned_fraction,
         }
+    }
+}
+
+/// `x` with a negative value made 0 by an explicit test, so an unknown (NaN) value stays NaN
+/// (`f64::max` would turn it into 0, a clear stone).
+fn non_negative_keeping_nan(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else { x }
+}
+
+/// The optical depth one principal axis adds: the coefficient times the path along it, 0 where
+/// the ray has no path along that axis (an infinite coefficient times a zero path is no
+/// absorption, not NaN). An unknown coefficient stays NaN.
+pub(super) fn axis_depth(alpha: f64, path: f32) -> f64 {
+    if path == 0.0 {
+        0.0
+    } else {
+        alpha * f64::from(path)
     }
 }
 
@@ -390,11 +556,11 @@ pub(super) fn principal_transmittance(
     let alpha = principal_alphas(tensor, lambda_nm);
     let (sum, weight_sum) = rays.iter().fold((0.0f64, 0.0f64), |(sum, weights), ray| {
         let w = f64::from(ray.weight);
-        let depth = scale
-            * (alpha[2] * f64::from(ray.principal_path[2])
-                + (alpha[1] * f64::from(ray.principal_path[1])
-                    + alpha[0] * f64::from(ray.principal_path[0])));
-        (sum + w * (-depth).exp(), weights + w)
+        let term_c = axis_depth(alpha[2], ray.principal_path[2]);
+        let term_b = axis_depth(alpha[1], ray.principal_path[1]);
+        let term_a = axis_depth(alpha[0], ray.principal_path[0]);
+        let weighted = w * body_transmittance(term_c + (term_b + term_a), scale);
+        (sum + weighted, weights + w)
     });
     if weight_sum > 0.0 {
         sum / weight_sum
@@ -404,185 +570,4 @@ pub(super) fn principal_transmittance(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        color::body_color::{Illuminant, body_color},
-        optics::materials::body_color::BODY_COLOR_PRESETS,
-    };
-
-    fn bits3(v: Vec3) -> [u32; 3] {
-        v.to_array().map(f32::to_bits)
-    }
-
-    #[test]
-    fn the_mixture_is_lighter_than_the_mean_path() {
-        let material = GemMaterial::diamond().with_body_color(BODY_COLOR_PRESETS[1].absorption_rgb);
-        let mut acc = ToneAccumulator::new(1.0);
-        for path in [0.5, 4.0] {
-            acc.count_total();
-            acc.offer(1.0, path);
-        }
-        let illuminant =
-            ToneIlluminant::for_environment(LightingPreset::Daylight.studio(1.0, 0.85, 0.95));
-        let tone = acc.finish(&material, illuminant);
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "band evaluation takes an f32 wavelength; nanometres are in the normal float range"
-        )]
-        let alpha = |lambda: f64| -> f64 {
-            f64::from(
-                material
-                    .absorption
-                    .o_ray
-                    .iter()
-                    .map(|band| band.evaluate(lambda as f32))
-                    .sum::<f32>(),
-            )
-        };
-        let mean_path = body_color(alpha, 2.25, Illuminant::D65);
-        assert!(
-            f64::from(tone.l_star) > mean_path.lab[0],
-            "mixture L* {} must exceed Beer-Lambert of the mean path {}",
-            tone.l_star,
-            mean_path.lab[0]
-        );
-        assert!((tone.mean_path_units - 2.25).abs() < 1e-5);
-    }
-
-    fn tone_bits(t: FaceUpTone) -> [u32; 7] {
-        [
-            t.l_star.to_bits(),
-            t.chroma.to_bits(),
-            t.hue_deg.to_bits(),
-            u32::from(t.srgb[0]),
-            u32::from(t.srgb[1]),
-            t.mean_path_units.to_bits(),
-            t.returned_fraction.to_bits(),
-        ]
-    }
-
-    /// A non-pleochroic accumulator (the histogram path) takes the principal path as a no-op:
-    /// the tone is bit-identical to feeding the same rays through `offer`.
-    #[test]
-    fn a_histogram_accumulator_ignores_the_principal_path() {
-        let material = GemMaterial::diamond().with_body_color(BODY_COLOR_PRESETS[1].absorption_rgb);
-        let illuminant =
-            ToneIlluminant::for_environment(LightingPreset::Daylight.studio(1.0, 0.85, 0.95));
-        let mut plain = ToneAccumulator::new(1.0);
-        let mut offered = ToneAccumulator::new(1.0);
-        for (weight, path) in [(0.9f32, 0.5f32), (0.7, 2.5), (0.8, 4.0), (0.6, 9.0)] {
-            plain.count_total();
-            offered.count_total();
-            plain.offer(weight, path);
-            offered.offer_principal(weight, path, [path, 0.0, 0.0]);
-        }
-        assert!(!offered.wants_principal_paths());
-        assert_eq!(offered.principal_rays(), []);
-        assert_eq!(
-            tone_bits(plain.finish(&material, illuminant)),
-            tone_bits(offered.finish(&material, illuminant))
-        );
-    }
-
-    /// For an isotropic tensor the per-axis split is irrelevant: any split of a path gives the
-    /// plain Beer-Lambert mixture over the total paths.
-    #[test]
-    fn an_isotropic_tensor_ignores_how_the_path_splits() {
-        let tensor = AbsorptionTensor::isotropic(vec![AbsorptionBand::new(550.0, 40.0, 0.4)]);
-        let rays = [
-            PrincipalRay {
-                weight: 0.5,
-                path_len: 2.0,
-                principal_path: [1.0, 0.5, 0.5],
-            },
-            PrincipalRay {
-                weight: 1.0,
-                path_len: 1.0,
-                principal_path: [0.3, 0.3, 0.4],
-            },
-        ];
-        let scale = 1.3;
-        let alpha = principal_alphas(&tensor, 550.0)[0];
-        let expected =
-            0.5f64.mul_add((-alpha * 2.0 * scale).exp(), (-alpha * 1.0 * scale).exp()) / 1.5;
-        let got = principal_transmittance(&rays, &tensor, scale, 550.0);
-        assert!((got - expected).abs() < 1e-6, "{got} vs {expected}");
-    }
-
-    /// A pleochroic accumulator keeps the rays, and moving the same path from the ordinary to
-    /// the extraordinary axis changes the tone.
-    #[test]
-    fn a_pleochroic_accumulator_depends_on_the_axis_split() {
-        let mut material = GemMaterial::sapphire();
-        material.absorption = AbsorptionTensor::uniaxial(
-            vec![AbsorptionBand::new(580.0, 60.0, 0.5)],
-            vec![AbsorptionBand::new(450.0, 50.0, 0.5)],
-        );
-        let illuminant =
-            ToneIlluminant::for_environment(LightingPreset::Daylight.studio(1.0, 0.85, 0.95));
-        let tone_of = |split: [f32; 3]| {
-            let mut acc = ToneAccumulator::with_principal_paths(1.0);
-            assert!(acc.wants_principal_paths());
-            for path in [1.5f32, 2.5] {
-                acc.count_total();
-                acc.offer_principal(0.8, path, split.map(|s| s * path));
-            }
-            assert_eq!(acc.principal_rays().len(), 2);
-            assert_eq!(acc.principal_rays()[1].path_len, 2.5);
-            acc.finish(&material, illuminant)
-        };
-        let ordinary = tone_of([1.0, 0.0, 0.0]);
-        let extraordinary = tone_of([0.0, 0.0, 1.0]);
-        assert_ne!(ordinary.srgb, extraordinary.srgb);
-        assert_eq!(
-            ordinary.mean_path_units.to_bits(),
-            extraordinary.mean_path_units.to_bits()
-        );
-    }
-
-    #[test]
-    fn uv_lamps_and_hdr_maps_fall_back_to_d65() {
-        let uv = ToneIlluminant::for_environment(LightingPreset::UvLamp365.studio(1.0, 0.85, 0.95));
-        assert!(uv.fallback_to_d65);
-        assert!(!uv.uses_preset_light());
-        assert_eq!(
-            uv.spectral_power(550.0).to_bits(),
-            f64::from(d65_relative_spectral_power(550.0)).to_bits()
-        );
-        assert!(uv.display_adaptation().is_none());
-
-        for preset in [LightingPreset::Daylight, LightingPreset::Incandescent] {
-            let ill = ToneIlluminant::for_environment(preset.studio(1.0, 0.85, 0.95));
-            assert!(!ill.fallback_to_d65);
-            assert!(ill.uses_preset_light());
-            assert_eq!(
-                ill.spectral_power(550.0).to_bits(),
-                f64::from(preset.spectral_power(550.0)).to_bits()
-            );
-        }
-
-        for preset in [
-            LightingPreset::Daylight,
-            LightingPreset::IsoHemisphere,
-            LightingPreset::DaylightDome,
-            LightingPreset::UvLamp365,
-            LightingPreset::UvLamp395,
-        ] {
-            let ill = ToneIlluminant::for_environment(preset.studio(1.0, 0.85, 0.95));
-            assert!(ill.display_adaptation().is_none(), "{preset:?}");
-        }
-        for preset in [
-            LightingPreset::Incandescent,
-            LightingPreset::RingLights,
-            LightingPreset::DarkSpotlight,
-            LightingPreset::LightTent,
-        ] {
-            let ill = ToneIlluminant::for_environment(preset.studio(1.0, 0.85, 0.95));
-            let expected = environment_white_balance(preset.studio(1.0, 0.85, 0.95));
-            let got = ill.display_adaptation().expect("Planckian preset adapts");
-            assert_eq!(bits3(got), bits3(expected), "{preset:?}");
-        }
-    }
-}
+mod tests;

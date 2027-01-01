@@ -1,9 +1,9 @@
 //! The four printed sheet views as line drawings: crisp black facet outlines with their tier
 //! labels, for the cutting-instructions template of the HTML and PDF sheets.
 //!
-//! Each view uses the layout of its raster twin ([`super::render_diagram_single_panel`] and
-//! [`super::render_diagram_end_view`]): the same [`compute_single_panel_layout`], projected
-//! with [`project_point`]. A vector view of `width` x `height` drawing units lines up with
+//! Each view uses the layout of its raster twin ([`super::try_render_diagram_single_panel`] and
+//! [`super::try_render_diagram_end_view`]): the same [`super::layout::compute_single_panel_layout`],
+//! projected with [`super::layout::project_point`]. A vector view of `width` x `height` drawing units lines up with
 //! the raster frame of `width` x `height` pixels: same centre, scale and index-wheel ring.
 //!
 //! # Hidden lines
@@ -15,20 +15,42 @@
 //! borders a facet turned away, so it is on the silhouette and drawn as
 //! [`LineWeight::Outline`]. Corners are matched in the
 //! drawing's own coordinates within a small tolerance, so the two copies of a shared edge are
-//! found even when their end points differ in the last bits.
+//! found even when their end points differ in the last bits; an edge that one piece repeats
+//! (a sliver) counts once.
 //!
 //! A concave design keeps the raster's rules for its tool pieces: a crown or pavilion piece is
 //! drawn only on the view of its own block, and a seam between two pieces of one curved facet is
-//! not drawn unless it is on the silhouette. A non-convex stone can still show an edge that a
-//! facet in front of it would hide; the raster's depth test has no line-drawing twin here.
+//! not drawn, unless only one of the two pieces is drawn: then the seam is drawn at edge weight.
+//! A non-convex stone can still show an edge that a facet in front of it would hide; the
+//! raster's depth test has no line-drawing twin here.
+//!
+//! # Text on paper
+//!
+//! The sizes of every text are defined in points on paper. The view is told the scale of its
+//! placement ([`PrintSettings::points_per_unit`]) and sets no text below [`MIN_PRINT_PT`]: a
+//! label that does not fit its facet at that size becomes a leader label, never a smaller one.
+//! The tiers that find no place in any view are listed in [`VectorView::unlabelled`].
+//!
+//! Every text is measured by shaping it with `pleochroma-text`, the font the sheet draws it with:
+//! a label's box is as wide as the shaped run and as tall as its ink, and each [`VectorLabel`]
+//! carries its string, weight, advance and baseline, so the sheet draws exactly what was
+//! measured. One measurer serves all four views of a call.
 //!
 //! # Labels
 //!
-//! Every drawn facet carries its label ([`DiagramStyle::facet_labels`]). The label sits at the
-//! centroid of the facet's largest drawn piece when its box fits inside that piece, first at the
-//! full size, then smaller (a corner repeated where an edge is seen end-on does not count against
-//! the fit). A facet too small to hold it gets a leader label instead: the smaller label outside
-//! the stone, joined by a thin [`LineWeight::Leader`] line to a point inside the facet.
+//! The crown and pavilion views label every drawn facet ([`DiagramStyle::facet_labels`]): the
+//! label marks the position of each facet on the wheel. The profile and end views label a tier
+//! once, on its facet with the largest visible area in the view, and give no label to a facet
+//! that is a hairline there (its screen box is narrower than one edge stroke); a tier that has
+//! only hairlines in a side view is labelled in another view. Tiers are told apart by the ids in
+//! [`PrintSettings::facet_tiers`], not by their label text.
+//!
+//! The label sits at the centroid of the facet's largest drawn piece when its box fits inside
+//! that piece, first at the full size, then (crown and pavilion only) smaller (a corner repeated
+//! where an edge is seen end-on does not count against the fit; a piece whose corners collapse
+//! into fewer than three holds no label). A facet too small to hold it gets a leader label
+//! instead: the smaller label outside the stone, joined by a thin [`LineWeight::Leader`] line to
+//! a point inside the facet.
 //!
 //! - **Where.** On the crown and pavilion views a leader label goes into the free band between
 //!   the stone's silhouette and the index wheel's ticks, outward from the view's centre through
@@ -38,66 +60,65 @@
 //!   "outward" is straight up or down from the girdle, on the facet's own side.
 //! - **Clear.** A leader label overlaps no other label, tooth number or the caption, stays inside
 //!   the view and keeps clear of the stone and the ticks. Its leader crosses no text and no other
-//!   leader.
-//! - **Every tier.** The facets that carry one label text are a tier. A tier without a label
-//!   inside any of its facets gets one leader label before any other facet gets one, with the
-//!   rules above relaxed one at a time until it has one: its leader may cross other leaders, then
-//!   the label may sit on the stone, then anywhere. Only then do the remaining facets get a leader
-//!   label, each where a clear spot is still free. When space runs out, a tier that already has a
-//!   label loses its extra labels; no tier loses its last one.
+//!   leader, runs through no label and passes no other leader's start.
+//! - **Every tier.** The facets that carry one tier are served outermost first. A tier without a
+//!   label inside any of its facets gets one leader label before any other facet gets one, with
+//!   the rules above relaxed one at a time until it has one: its leader may cross other leaders,
+//!   then the label may sit on the ticks, then on the stone, then the leader may pass another
+//!   leader's start, then an earlier leader may run through the label, then the leader may cross
+//!   text (the label still lies inside the view and overlaps no text). Only then do the
+//!   remaining facets get a leader label, each where a clear spot is still free; a facet that
+//!   finds none ends the extra labels of its tier, not those of the other tiers. When space runs
+//!   out, a tier that already has a label loses its extra labels; a tier with none that finds no
+//!   place at any level is reported, never printed smaller or on top of other text.
 //!
-//! The placement is deterministic: the facets are taken in facet order and the tiers in the order
-//! of their first facet, and no hash-map order decides anything.
+//! The placement is deterministic: the facets are taken in a fixed order and the tiers in the
+//! order of their outermost facet, and no hash-map order decides anything.
 //!
 //! The crown and pavilion views keep the index wheel: one [`LineWeight::Tick`] per tooth and the
 //! tooth numbers at every long tick, tooth 0 written as the gear's tooth count, as the template's
 //! index lists write it.
 
+mod grid;
 mod leaders;
+mod pieces;
+mod shapes;
+mod sizes;
 
-use self::leaders::{LeaderLabel, place_leader_labels};
-use super::{
-    DiagramConfig, DiagramStyle, NORMAL_EPS, PanelKind,
-    layout::{
-        LARGE_FRAME_MIN_HEIGHT, PanelLayout, compute_single_panel_layout, facet_normals,
-        project_point, wheel_direction,
+#[cfg(test)]
+use self::leaders::LeaderLabel;
+pub use self::sizes::MIN_PRINT_PT;
+use self::{
+    leaders::{Request, place_leader_labels},
+    pieces::{
+        Piece, TierKey, facing_pieces, label_spots, one_per_tier, push_facet_lines,
+        push_inside_labels,
     },
-    legend::tick_stride,
-    render::turned_quarter,
+    sizes::{Measurer, TextSizes},
 };
-use crate::raster::screen_centroid;
-use glam::DVec3;
-use pleochroma::geometry::{meet_solver::Block, stone_metrics::SolidMesh};
+use super::{
+    DiagramConfig, DiagramStyle, PanelKind,
+    layout::{
+        LARGE_FRAME_MIN_HEIGHT, LONG_TICK_OUTER, NUMBER_RADIUS, PanelLayout, TICK_INNER,
+        compute_turned_single_panel_layout, index_azimuth, tooth_number, wheel_direction,
+    },
+    legend::{is_major_tick, tick_stride},
+    render::Turn,
+};
+use crate::{diagram2d::geometry::TextBox, text::TextMetrics};
+use pleochroma::geometry::stone_metrics::SolidMesh;
+use pleochroma_text::{FAMILY, Weight};
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
-    fmt::Write as _,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt::{self, Write as _},
 };
 
-/// A facet label's font size as a fraction of the view's shorter side.
-const LABEL_SIZE: f32 = 0.032;
-/// The index wheel's tooth numbers, as a fraction of the view's shorter side.
-const TOOTH_SIZE: f32 = 0.026;
-/// The caption's font size, as a fraction of the view's shorter side.
-const CAPTION_SIZE: f32 = 0.03;
-/// The smaller size a label is tried at when it does not fit at [`LABEL_SIZE`].
-const LABEL_SHRINK: f32 = 0.7;
-/// A label's estimated width per character, in ems (Helvetica's digits are 0.556, its capitals
-/// 0.611 to 0.778; a little extra keeps a margin).
-const LABEL_EM_PER_CHAR: f32 = 0.62;
-/// A label's box height in ems: Helvetica's cap height (0.718) plus a margin.
-const LABEL_BOX_EMS: f32 = 0.9;
-/// How far below a label's centre its baseline sits, in ems: half Helvetica's cap height, so
-/// capitals and digits are centred on the label's point.
-pub const BASELINE_DROP_EMS: f32 = 0.359;
+/// How far a facet's screen box must reach, in edge strokes, to be more than a hairline in a
+/// side view: a facet whose shorter box side is below this gets no label and no leader start.
+const HAIRLINE_EDGE_STROKES: f32 = 1.0;
 /// Two projected corners closer than this fraction of the view's longer side are one corner.
 const CORNER_TOLERANCE: f32 = 1e-4;
-/// Where the index wheel's ticks start, as a fraction of the wheel's radius.
-const TICK_INNER: f32 = 0.94;
-/// Where the index wheel's long ticks end, as a fraction of the wheel's radius.
-const LONG_TICK_OUTER: f32 = 1.08;
-/// Twice the area, in square drawing units, below which a piece is a sliver: the mean of its
-/// corners stands in for its centroid.
-const SLIVER_DOUBLED_AREA: f32 = 1e-3;
 
 /// One of the four sheet views as a line drawing, in drawing units (`y` grows downward, as on a
 /// page or in SVG).
@@ -107,14 +128,24 @@ pub struct VectorView {
     pub width: f32,
     /// The drawing's height, in drawing units.
     pub height: f32,
+    /// How many points on paper one drawing unit is where the view is placed
+    /// ([`PrintSettings::points_per_unit`]).
+    pub points_per_unit: f32,
     /// `CROWN`, `PROFILE`, `END` or `PAVILION`.
     pub caption: String,
+    /// The caption as a measured text: centred under the drawing in a view at least
+    /// [`LARGE_FRAME_MIN_HEIGHT`] tall (the band the layout keeps free there), else centred in
+    /// the band above it, as the raster twin places its caption.
+    pub caption_label: VectorLabel,
     /// Every line, in a deterministic order: facet edges first, then the index wheel's ticks,
     /// then the leader lines in facet order.
     pub lines: Vec<VectorLine>,
     /// Every text but the caption, each centred on its point: the facet labels inside their
     /// facets, then the tooth numbers, then the leader labels in facet order.
     pub labels: Vec<VectorLabel>,
+    /// The label text of every tier that has a facet in this view but is labelled in none of the
+    /// four views, in tier order. Empty when every tier is labelled somewhere.
+    pub unlabelled: Vec<String>,
 }
 
 /// One straight line of a [`VectorView`].
@@ -143,17 +174,34 @@ pub enum LineWeight {
     Leader,
 }
 
-/// A piece of text of a [`VectorView`], centred on `(x, y)`.
+/// A piece of text of a [`VectorView`], centred on `(x, y)`, with the measures of its shaped run.
+///
+/// The sheet draws exactly what was measured: `text` in the `pleochroma-text` face of `weight`
+/// ([`pleochroma_text::FAMILY`]) at `size`, the pen starting `advance / 2` left of `x` on the
+/// baseline `baseline_drop` below `y`. The box of `box_width` x `box_height` centred on
+/// `(x, y)` holds the ink of the text; it is what the facet fit and the label placement use.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorLabel {
     /// The text (a tier code, a tooth number, a caption).
     pub text: String,
+    /// The weight of the family the text is set in.
+    pub weight: Weight,
     /// Horizontal centre, in drawing units.
     pub x: f32,
     /// Vertical centre, in drawing units (`y` down).
     pub y: f32,
     /// Font size (the em), in drawing units.
     pub size: f32,
+    /// The width of the shaped run, in drawing units: where the text ends relative to its pen
+    /// start, kerning included.
+    pub advance: f32,
+    /// How far below `y` the baseline sits, in drawing units: half the font's cap height, so
+    /// capitals and digits are centred on the label's point.
+    pub baseline_drop: f32,
+    /// The width of the label's box, in drawing units: at least `advance`.
+    pub box_width: f32,
+    /// The height of the label's box, in drawing units.
+    pub box_height: f32,
 }
 
 impl VectorView {
@@ -170,22 +218,58 @@ impl VectorView {
         }
     }
 
-    /// Where the caption is printed: centred under the drawing in a view at least
-    /// [`LARGE_FRAME_MIN_HEIGHT`] tall (the band the layout keeps free there), else centred in
-    /// the band above it, as the raster twin places its caption.
+    /// The size of `label` on paper, in points.
     #[must_use]
-    pub fn caption_label(&self) -> VectorLabel {
-        let size = self.width.min(self.height) * CAPTION_SIZE;
-        let y = if self.height >= LARGE_FRAME_MIN_HEIGHT as f32 {
-            size.mul_add(-0.75, self.height)
-        } else {
-            (self.height * 0.06).clamp(10.0, 20.0) / 2.0
-        };
-        VectorLabel {
-            text: self.caption.clone(),
-            x: self.width / 2.0,
-            y,
-            size,
+    pub fn size_pt(&self, label: &VectorLabel) -> f32 {
+        label.size * self.points_per_unit
+    }
+}
+
+/// Why [`render_vector_views`] drew nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorViewError {
+    /// The frame has no area, or the mesh no facet.
+    NothingToDraw,
+    /// The scale of the placement is not a positive, finite number of points per unit.
+    BadScale,
+    /// A coordinate of the drawing is not finite (a corner of the mesh is NaN or infinite).
+    NotFinite,
+    /// The font that measures the text could not be opened (the compiled-in files are checked by
+    /// the tests of `pleochroma-text`, so this is not expected).
+    Text,
+}
+
+impl fmt::Display for VectorViewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NothingToDraw => "the frame has no area or the mesh no facet",
+            Self::BadScale => "the scale of the placement is not a positive finite number",
+            Self::NotFinite => "a coordinate of the drawing is not finite",
+            Self::Text => "the font that measures the text could not be opened",
+        })
+    }
+}
+
+impl std::error::Error for VectorViewError {}
+
+/// What the printed views need to know about their placement and their tiers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrintSettings {
+    /// How many points on paper one drawing unit is where the views are placed. Every text is set
+    /// in points and never below [`MIN_PRINT_PT`].
+    pub points_per_unit: f32,
+    /// The tier of each facet, indexed by facet id. A facet it does not name stands for its own
+    /// label text.
+    pub facet_tiers: Vec<Option<usize>>,
+}
+
+impl PrintSettings {
+    /// Settings for views placed at `points_per_unit`, without tier ids.
+    #[must_use]
+    pub const fn new(points_per_unit: f32) -> Self {
+        Self {
+            points_per_unit,
+            facet_tiers: Vec::new(),
         }
     }
 }
@@ -196,44 +280,75 @@ impl VectorView {
 /// (from `-X`, the stone turned a quarter turn) and the pavilion (from `-Y`).
 ///
 /// Each view is `config.width` x `config.height` drawing units and is laid out as its raster
-/// twin of that many pixels. `style` supplies the facet labels and the concave tool blocks; its
-/// colors are not used (a line drawing is black on white). `None` for a zero-sized `config` or
-/// a mesh with no facets.
-#[must_use]
+/// twin of that many pixels. `style` supplies the facet labels and the concave tool blocks
+/// (`facet_labels`, `tool_facet_block`); every other field of it is ignored: its colors (the
+/// `*_color` fields and `background`, since a line drawing is black on white), its overlay
+/// fields (`flagged`, `selected`, `hovered`, `selected_facet`, `multi_selected`,
+/// `moved`, `provisional`, `facet_index_on_gear`, `meet_marker_pairs`) and its
+/// `display_scale`: the printed text size comes from `print`. `config` supplies the size and the
+/// index wheel's teeth and offset; its `symmetry_order` and `mirror` draw no guides here.
+/// `print` supplies the scale of the placement and the tier of every facet.
+///
+/// # Errors
+///
+/// [`VectorViewError::NothingToDraw`] for a zero-sized `config` or a mesh with no facets,
+/// [`VectorViewError::BadScale`] for a scale that is not positive and finite, and
+/// [`VectorViewError::NotFinite`] when a coordinate of the drawing is not finite, and
+/// [`VectorViewError::Text`] when the font that measures the text cannot be opened.
 pub fn render_vector_views(
     mesh: &SolidMesh,
     config: &DiagramConfig,
     style: &DiagramStyle,
-) -> Option<[VectorView; 4]> {
+    print: &PrintSettings,
+) -> Result<[VectorView; 4], VectorViewError> {
     if config.width == 0 || config.height == 0 || mesh.rings.is_empty() {
-        return None;
+        return Err(VectorViewError::NothingToDraw);
     }
-    let wheel = Wheel {
-        teeth: config.gear_teeth.max(1),
-        reference: config.gear_reference_angle,
-    };
-    let turned = turned_quarter(mesh);
-    Some([
-        vector_view(mesh, config, style, PanelKind::Crown, "CROWN", wheel),
-        vector_view(mesh, config, style, PanelKind::Profile, "PROFILE", wheel),
-        vector_view(&turned, config, style, PanelKind::Profile, "END", wheel),
-        vector_view(mesh, config, style, PanelKind::Pavilion, "PAVILION", wheel),
-    ])
+    if !(print.points_per_unit.is_finite() && print.points_per_unit > 0.0) {
+        return Err(VectorViewError::BadScale);
+    }
+    let inputs = Inputs::new(config, style, print)?;
+    let drawn = [
+        draw_view(mesh, &inputs, PanelKind::Crown, "CROWN")?,
+        draw_view(mesh, &inputs, PanelKind::Profile, "PROFILE")?,
+        draw_seen(mesh, &inputs, PanelKind::Profile, Turn::Quarter, "END")?,
+        draw_view(mesh, &inputs, PanelKind::Pavilion, "PAVILION")?,
+    ];
+    Ok(finish_views(drawn))
+}
+
+/// The views of `drawn`, each with the tiers that are visible in it and labelled in none of the
+/// four.
+fn finish_views(drawn: [Drawn; 4]) -> [VectorView; 4] {
+    let labelled: BTreeSet<TierKey> = drawn
+        .iter()
+        .flat_map(|view| view.labelled.iter().cloned())
+        .collect();
+    drawn.map(|mut one| {
+        one.view.unlabelled = one
+            .visible
+            .iter()
+            .filter(|(tier, _)| !labelled.contains(*tier))
+            .map(|(_, text)| text.clone())
+            .collect();
+        one.view
+    })
 }
 
 /// `view` as a standalone SVG document: black lines and text on a white ground, the view's own
 /// drawing units as the `viewBox`, so the picture scales to whatever box it is placed in.
 ///
 /// The lines of one weight are one `<path>`, the leaders first so every other line is drawn over
-/// them; every label and the caption is a `<text>` centred on its point. Deterministic: two
-/// decimals per number, nothing else varies.
+/// them; every label and the caption is a `<text>` centred on its point, in the family of
+/// `pleochroma-text` and the weight it was measured in. Deterministic: two decimals per number,
+/// nothing else varies.
 #[must_use]
 pub fn view_to_svg(view: &VectorView) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" role=\"img\" \
-         aria-label=\"{}\" font-family=\"Helvetica, Arial, sans-serif\">\
+         aria-label=\"{}\" font-family=\"{FAMILY}, sans-serif\">\
          <rect width=\"{}\" height=\"{}\" fill=\"#ffffff\"/>",
         number(view.width),
         number(view.height),
@@ -270,15 +385,16 @@ pub fn view_to_svg(view: &VectorView) -> String {
     for label in view
         .labels
         .iter()
-        .chain(std::iter::once(&view.caption_label()))
+        .chain(std::iter::once(&view.caption_label))
     {
         let _ = write!(
             out,
-            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" text-anchor=\"middle\" \
-             fill=\"#000000\">{}</text>",
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"{}\" \
+             text-anchor=\"middle\" fill=\"#000000\">{}</text>",
             number(label.x),
-            number(label.size.mul_add(BASELINE_DROP_EMS, label.y)),
+            number(label.y + label.baseline_drop),
             number(label.size),
+            label.weight.class(),
             xml_escape(&label.text)
         );
     }
@@ -286,13 +402,23 @@ pub fn view_to_svg(view: &VectorView) -> String {
     out
 }
 
-/// One number of an SVG: two decimals, and a value that rounds to zero is a plain `0.00`.
-fn number(value: f32) -> String {
-    if value.abs() < 0.005 {
-        "0.00".to_string()
-    } else {
-        format!("{value:.2}")
+/// A number of an SVG, written straight into the output: two decimals, and a value that rounds
+/// to zero is a plain `0.00`.
+struct Number(f32);
+
+impl fmt::Display for Number {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.abs() < 0.005 {
+            f.write_str("0.00")
+        } else {
+            write!(f, "{:.2}", self.0)
+        }
     }
+}
+
+/// `value` as an SVG number.
+const fn number(value: f32) -> Number {
+    Number(value)
 }
 
 /// `text` safe inside SVG text and attribute values.
@@ -316,198 +442,203 @@ fn xml_escape(text: &str) -> String {
 struct Wheel {
     /// Number of teeth, never `0`.
     teeth: u32,
-    /// The schedule's reference angle, in index units.
-    reference: f32,
+    /// The schedule's index offset, in teeth.
+    index_offset: f64,
 }
 
-/// One drawn piece of a facet, projected into the view.
-struct Piece {
-    /// The facet the piece belongs to.
-    facet_id: usize,
-    /// The ring's corners in drawing units, in ring order.
-    points: Vec<(f32, f32)>,
-    /// Parallel to `points`: segment `i -> i + 1` is a seam inside one curved facet.
-    seam: Vec<bool>,
+/// What every view of one call shares.
+struct Inputs<'a> {
+    config: &'a DiagramConfig,
+    style: &'a DiagramStyle,
+    print: &'a PrintSettings,
+    wheel: Wheel,
+    /// The measurer of every text of the call: one per call, so a view that draws many labels
+    /// shapes each text once per size.
+    text: RefCell<Measurer>,
+    /// The proportions of that measurer's fonts, for the layout's caption row.
+    metrics: TextMetrics,
 }
 
-/// One view: the facet lines and labels of the pieces facing the viewer, then the wheel, then
-/// the leader labels of the facets too small for their label.
-fn vector_view(
+impl<'a> Inputs<'a> {
+    /// The inputs of one call.
+    fn new(
+        config: &'a DiagramConfig,
+        style: &'a DiagramStyle,
+        print: &'a PrintSettings,
+    ) -> Result<Self, VectorViewError> {
+        let mut measurer = Measurer::new()?;
+        let metrics = measurer.metrics()?;
+        Ok(Self {
+            config,
+            style,
+            print,
+            wheel: Wheel {
+                teeth: config.gear_teeth.max(1),
+                index_offset: config.gear_index_offset,
+            },
+            text: RefCell::new(measurer),
+            metrics,
+        })
+    }
+}
+
+/// The caption of a `width` x `height` view, set at `size`: centred under the drawing in a view
+/// at least [`LARGE_FRAME_MIN_HEIGHT`] tall, else in the band above it.
+fn caption_label(
+    caption: &str,
+    (width, height): (f32, f32),
+    size: f32,
+    measurer: &mut Measurer,
+) -> VectorLabel {
+    let y = if height >= LARGE_FRAME_MIN_HEIGHT as f32 {
+        size.mul_add(-0.75, height)
+    } else {
+        (height * 0.06).clamp(10.0, 20.0) / 2.0
+    };
+    measurer
+        .measure(caption, size)
+        .label(caption, (width / 2.0, y))
+}
+
+/// One view as drawn, with what the cross-view check of the tiers needs.
+struct Drawn {
+    /// The drawing; its `unlabelled` list is filled in once all four views are known.
+    view: VectorView,
+    /// Its leader labels, each with its facet (what the tests check them against).
+    #[cfg(test)]
+    leaders: Vec<LeaderLabel>,
+    /// Every tier with a labelled facet in the view, with its label text, hairline facets
+    /// included.
+    visible: BTreeMap<TierKey, String>,
+    /// The tiers that got a label in this view, inside a facet or by a leader.
+    labelled: BTreeSet<TierKey>,
+}
+
+/// One view of `mesh`: the facet lines and labels of the pieces facing the viewer, then the
+/// wheel, then the leader labels of the facets too small for their label.
+fn draw_view(
     mesh: &SolidMesh,
-    config: &DiagramConfig,
-    style: &DiagramStyle,
+    inputs: &Inputs<'_>,
     kind: PanelKind,
     caption: &str,
-    wheel: Wheel,
-) -> VectorView {
-    vector_view_with_leaders(mesh, config, style, kind, caption, wheel).0
+) -> Result<Drawn, VectorViewError> {
+    draw_seen(mesh, inputs, kind, Turn::None, caption)
 }
 
-/// [`vector_view`], and the leader labels it placed, each with the facet it names.
-fn vector_view_with_leaders(
+/// [`draw_view`] of `mesh` as seen under `turn`: the end view is the profile panel under a
+/// quarter turn, drawn without a turned copy of the mesh.
+fn draw_seen(
     mesh: &SolidMesh,
-    config: &DiagramConfig,
-    style: &DiagramStyle,
+    inputs: &Inputs<'_>,
     kind: PanelKind,
+    turn: Turn,
     caption: &str,
-    wheel: Wheel,
-) -> (VectorView, Vec<LeaderLabel>) {
-    let layout = compute_single_panel_layout(mesh, config.width, config.height, kind);
+) -> Result<Drawn, VectorViewError> {
+    let layout = compute_turned_single_panel_layout(
+        mesh,
+        inputs.config.width,
+        inputs.config.height,
+        kind,
+        inputs.metrics,
+        turn == Turn::Quarter,
+    );
+    let pieces = facing_pieces(mesh, &layout, inputs.style, turn);
+    assemble(inputs, &layout, &pieces, caption)
+}
+
+/// Whether every number of `layout` and of the corners of `pieces` is finite.
+fn all_finite(layout: &PanelLayout, pieces: &[Piece]) -> bool {
+    [
+        layout.center_x,
+        layout.center_y,
+        layout.scale,
+        layout.wheel_radius_px,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+        && pieces
+            .iter()
+            .flat_map(|piece| piece.points.iter())
+            .all(|&(x, y)| x.is_finite() && y.is_finite())
+}
+
+/// The drawing of `pieces` under `layout`: lines, labels, wheel and leader labels.
+fn assemble(
+    inputs: &Inputs<'_>,
+    layout: &PanelLayout,
+    pieces: &[Piece],
+    caption: &str,
+) -> Result<Drawn, VectorViewError> {
+    if !all_finite(layout, pieces) {
+        return Err(VectorViewError::NotFinite);
+    }
+    let (width, height) = (inputs.config.width as f32, inputs.config.height as f32);
+    let points_per_unit = inputs.print.points_per_unit;
+    let sizes = TextSizes::new(width, height, points_per_unit);
+    let mut measurer = inputs.text.borrow_mut();
     let mut view = VectorView {
-        width: config.width as f32,
-        height: config.height as f32,
+        width,
+        height,
+        points_per_unit,
         caption: caption.to_string(),
+        caption_label: caption_label(caption, (width, height), sizes.caption, &mut measurer),
         lines: Vec::new(),
         labels: Vec::new(),
+        unlabelled: Vec::new(),
     };
-    let pieces = facing_pieces(mesh, &layout, style);
-    push_facet_lines(&mut view, &pieces);
-    let spots = label_spots(&pieces, style);
-    let fitted = push_inside_labels(&mut view, &pieces, &spots);
-    if kind.has_index_wheel() {
-        push_index_wheel(&mut view, &layout, wheel);
+    let side_view = !layout.kind.has_index_wheel();
+    push_facet_lines(&mut view, pieces);
+    let all_spots = label_spots(
+        pieces,
+        inputs.style,
+        &inputs.print.facet_tiers,
+        corner_tolerance(&view),
+        &mut measurer,
+        sizes,
+    );
+    let mut visible: BTreeMap<TierKey, String> = BTreeMap::new();
+    for spot in &all_spots {
+        visible
+            .entry(spot.tier.clone())
+            .or_insert_with(|| spot.text.to_string());
     }
-    let leaders = place_leader_labels(&view, &layout, &pieces, &spots, &fitted);
+    let spots = if side_view {
+        let hairline = view.stroke_width(LineWeight::Edge) * HAIRLINE_EDGE_STROKES;
+        one_per_tier(all_spots, hairline)
+    } else {
+        all_spots
+    };
+    let fitted = push_inside_labels(&mut view, pieces, &spots, side_view);
+    if layout.kind.has_index_wheel() {
+        push_index_wheel(&mut view, layout, inputs.wheel, sizes.tooth, &mut measurer);
+    }
+    drop(measurer);
+    let leaders = place_leader_labels(&Request {
+        view: &view,
+        layout,
+        pieces,
+        spots: &spots,
+        fitted: &fitted,
+        sizes,
+    });
     for leader in &leaders {
         view.lines.extend(leader.line);
         view.labels.push(leader.label.clone());
     }
-    (view, leaders)
-}
-
-/// Whether a facet with outward `normal` faces the viewer of a `kind` panel.
-fn faces_viewer(kind: PanelKind, normal: DVec3) -> bool {
-    let eps = f64::from(NORMAL_EPS);
-    match kind {
-        PanelKind::Crown => normal.y > eps,
-        PanelKind::Pavilion => normal.y < -eps,
-        PanelKind::Profile => normal.z > eps,
-    }
-}
-
-/// Whether a `kind` view may show a concave tool piece of a tier in `block` -- the raster's own
-/// rule: crown and pavilion pieces only on their own view, every piece on a side view.
-const fn view_shows_block(kind: PanelKind, block: Block) -> bool {
-    matches!(
-        (kind, block),
-        (PanelKind::Crown, Block::Crown)
-            | (PanelKind::Pavilion, Block::Pavilion)
-            | (PanelKind::Profile, _)
-    )
-}
-
-/// Every piece of `mesh` that faces the viewer of `layout`'s view, projected.
-fn facing_pieces(mesh: &SolidMesh, layout: &PanelLayout, style: &DiagramStyle) -> Vec<Piece> {
-    let facet_normal = facet_normals(mesh);
-    let mut pieces = Vec::new();
-    for (ring_index, (facet_id, ring)) in mesh.rings.iter().enumerate() {
-        let normal = mesh.piece_normals.as_ref().map_or_else(
-            || facet_normal.get(*facet_id).copied().flatten(),
-            |normals| normals.get(ring_index).copied(),
-        );
-        let Some(normal) = normal else {
-            continue;
-        };
-        if !faces_viewer(layout.kind, normal) {
-            continue;
-        }
-        if let Some(block) = style.tool_facet_block.get(*facet_id).copied().flatten()
-            && !view_shows_block(layout.kind, block)
-        {
-            continue;
-        }
-        if ring.len() < 3 {
-            continue;
-        }
-        let flags = mesh
-            .edge_visible
-            .as_ref()
-            .and_then(|visible| visible.get(ring_index));
-        let points = ring
-            .iter()
-            .map(|&p| {
-                let (x, y, _) = project_point(p, layout);
-                (x, y)
-            })
-            .collect();
-        let seam = (0..ring.len())
-            .map(|segment| {
-                flags
-                    .and_then(|flags| flags.get(segment))
-                    .is_some_and(|&drawn| !drawn)
-            })
-            .collect();
-        pieces.push(Piece {
-            facet_id: *facet_id,
-            points,
-            seam,
-        });
-    }
-    pieces
-}
-
-/// The projected corners of one view, merged within a tolerance: the corner id of a point is the
-/// id of the first corner within `tolerance` of it on both axes.
-struct Corners {
-    tolerance: f32,
-    points: Vec<(f32, f32)>,
-    cells: HashMap<(i64, i64), Vec<usize>>,
-}
-
-impl Corners {
-    fn new(tolerance: f32) -> Self {
-        Self {
-            tolerance: tolerance.max(1e-6),
-            points: Vec::new(),
-            cells: HashMap::new(),
-        }
-    }
-
-    /// The grid cell (one tolerance wide) `point` falls in.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a view's coordinates over its tolerance stay far inside the i64 range"
-    )]
-    fn cell(&self, point: (f32, f32)) -> (i64, i64) {
-        (
-            (point.0 / self.tolerance).floor() as i64,
-            (point.1 / self.tolerance).floor() as i64,
-        )
-    }
-
-    /// The id of the corner at `point`, a new one when no known corner is within the tolerance.
-    fn id(&mut self, point: (f32, f32)) -> usize {
-        let (cx, cy) = self.cell(point);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                let Some(ids) = self.cells.get(&(cx + dx, cy + dy)) else {
-                    continue;
-                };
-                for &id in ids {
-                    let known = self.points[id];
-                    if (known.0 - point.0).abs() <= self.tolerance
-                        && (known.1 - point.1).abs() <= self.tolerance
-                    {
-                        return id;
-                    }
-                }
-            }
-        }
-        let id = self.points.len();
-        self.points.push(point);
-        self.cells.entry((cx, cy)).or_default().push(id);
-        id
-    }
-}
-
-/// One edge of the drawn pieces, after the copies of a shared edge are merged.
-struct EdgeUse {
-    /// The corner ids of its ends, in the order it was first met.
-    ends: (usize, usize),
-    /// How many drawn pieces have it.
-    count: usize,
-    /// Whether some copy is a real facet edge rather than a seam of a curved facet.
-    drawn: bool,
+    let labelled: BTreeSet<TierKey> = spots
+        .iter()
+        .zip(&fitted)
+        .filter(|&(_, &fits)| fits)
+        .map(|(spot, _)| spot.tier.clone())
+        .chain(leaders.iter().map(|leader| leader.tier.clone()))
+        .collect();
+    Ok(Drawn {
+        view,
+        #[cfg(test)]
+        leaders,
+        visible,
+        labelled,
+    })
 }
 
 /// The distance, in drawing units, within which two projected corners of `view` are one corner.
@@ -515,236 +646,26 @@ const fn corner_tolerance(view: &VectorView) -> f32 {
     view.width.max(view.height) * CORNER_TOLERANCE
 }
 
-/// The facet lines of `pieces`: each edge once, an edge of one drawn piece as the outline.
-fn push_facet_lines(view: &mut VectorView, pieces: &[Piece]) {
-    let mut corners = Corners::new(corner_tolerance(view));
-    let mut edges: Vec<EdgeUse> = Vec::new();
-    let mut lookup: HashMap<(usize, usize), usize> = HashMap::new();
-    for piece in pieces {
-        let ids: Vec<usize> = piece.points.iter().map(|&p| corners.id(p)).collect();
-        for (segment, &from) in ids.iter().enumerate() {
-            let to = ids[(segment + 1) % ids.len()];
-            if from == to {
-                continue;
-            }
-            let seam = piece.seam.get(segment).copied().unwrap_or(false);
-            match lookup.entry((from.min(to), from.max(to))) {
-                Entry::Occupied(slot) => {
-                    let edge = &mut edges[*slot.get()];
-                    edge.count += 1;
-                    edge.drawn |= !seam;
-                }
-                Entry::Vacant(slot) => {
-                    slot.insert(edges.len());
-                    edges.push(EdgeUse {
-                        ends: (from, to),
-                        count: 1,
-                        drawn: !seam,
-                    });
-                }
-            }
-        }
-    }
-    for edge in edges {
-        let weight = if edge.count == 1 {
-            LineWeight::Outline
-        } else if edge.drawn {
-            LineWeight::Edge
-        } else {
-            continue;
-        };
-        view.lines.push(VectorLine {
-            from: corners.points[edge.ends.0],
-            to: corners.points[edge.ends.1],
-            weight,
-        });
-    }
-}
-
-/// Whether `point` lies inside the convex polygon `polygon` (either winding), boundary included.
-///
-/// A point within `tolerance` of an edge's line counts as on it, and an edge shorter than
-/// `tolerance` is skipped: it is a corner repeated where an edge is seen end-on, and its
-/// direction is noise that would otherwise put every point outside.
-fn inside_convex(polygon: &[(f32, f32)], point: (f32, f32), tolerance: f32) -> bool {
-    let mut side = 0.0f32;
-    for (index, &from) in polygon.iter().enumerate() {
-        let to = polygon[(index + 1) % polygon.len()];
-        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-        let length = dx.hypot(dy);
-        if length <= tolerance {
-            continue;
-        }
-        let distance = dx.mul_add(point.1 - from.1, -(dy * (point.0 - from.0))) / length;
-        if distance.abs() <= tolerance {
-            continue;
-        }
-        if side == 0.0 {
-            side = distance.signum();
-        } else if distance.signum() != side {
-            return false;
-        }
-    }
-    true
-}
-
-/// Half the width and half the height of the box of `text` set at font size `size`,
-/// `em_per_char` ems wide per character.
-fn text_half(text: &str, size: f32, em_per_char: f32) -> (f32, f32) {
-    (
-        em_per_char * size * text.chars().count() as f32 / 2.0,
-        LABEL_BOX_EMS * size / 2.0,
-    )
-}
-
-/// Whether a label of `text` at font size `size`, centred on `centre`, fits inside `polygon`
-/// (`tolerance` as for [`inside_convex`]).
-fn label_fits(
-    polygon: &[(f32, f32)],
-    centre: (f32, f32),
-    text: &str,
-    size: f32,
-    tolerance: f32,
-) -> bool {
-    let (half_width, half_height) = text_half(text, size, LABEL_EM_PER_CHAR);
-    [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
-        .iter()
-        .all(|&(sx, sy)| {
-            inside_convex(
-                polygon,
-                (
-                    sx.mul_add(half_width, centre.0),
-                    sy.mul_add(half_height, centre.1),
-                ),
-                tolerance,
-            )
-        })
-}
-
-/// A point inside the convex `polygon`: its centroid, computed relative to its first corner so
-/// that a tiny polygon far from the origin keeps it inside; the mean of its corners for a sliver.
-fn interior_point(polygon: &[(f32, f32)]) -> (f32, f32) {
-    let Some(&origin) = polygon.first() else {
-        return (0.0, 0.0);
-    };
-    let relative: Vec<(f32, f32)> = polygon
-        .iter()
-        .map(|&(x, y)| (x - origin.0, y - origin.1))
-        .collect();
-    let (mut doubled_area, mut sum_x, mut sum_y) = (0.0f32, 0.0f32, 0.0f32);
-    for (index, &(x0, y0)) in relative.iter().enumerate() {
-        let (x1, y1) = relative[(index + 1) % relative.len()];
-        let cross = x0.mul_add(y1, -(x1 * y0));
-        doubled_area += cross;
-        sum_x = (x0 + x1).mul_add(cross, sum_x);
-        sum_y = (y0 + y1).mul_add(cross, sum_y);
-    }
-    if doubled_area.abs() <= SLIVER_DOUBLED_AREA {
-        let count = relative.len() as f32;
-        let (total_x, total_y) = relative
-            .iter()
-            .fold((0.0f32, 0.0f32), |(acc_x, acc_y), &(x, y)| {
-                (acc_x + x, acc_y + y)
-            });
-        return (origin.0 + total_x / count, origin.1 + total_y / count);
-    }
-    let thrice = 3.0 * doubled_area;
-    (origin.0 + sum_x / thrice, origin.1 + sum_y / thrice)
-}
-
-/// One drawn facet with a label: where the label goes inside it, and where a leader to a label
-/// outside it starts.
-struct LabelSpot<'a> {
-    /// The facet.
-    facet_id: usize,
-    /// Its label (on the sheet, its tier code).
-    text: &'a str,
-    /// The centroid of its largest drawn piece, where a label inside it is centred.
-    centre: (f32, f32),
-    /// A point inside that piece ([`interior_point`]), where a leader line starts.
-    anchor: (f32, f32),
-    /// The index of that piece among the view's pieces.
-    piece: usize,
-}
-
-/// The label spot of every drawn facet with a non-empty label, in facet order.
-fn label_spots<'a>(pieces: &[Piece], style: &'a DiagramStyle) -> Vec<LabelSpot<'a>> {
-    // Largest piece per facet, by area; a `BTreeMap` keeps the spots in facet order.
-    let mut largest: BTreeMap<usize, (f32, (f32, f32), usize)> = BTreeMap::new();
-    for (index, piece) in pieces.iter().enumerate() {
-        let projected: Vec<(f32, f32, f32)> =
-            piece.points.iter().map(|&(x, y)| (x, y, 0.0)).collect();
-        let (area, cx, cy) = screen_centroid(&projected);
-        let entry = largest
-            .entry(piece.facet_id)
-            .or_insert((area, (cx, cy), index));
-        if area > entry.0 {
-            *entry = (area, (cx, cy), index);
-        }
-    }
-    let mut spots = Vec::with_capacity(largest.len());
-    for (facet_id, (_, centre, piece)) in largest {
-        let Some(text) = style.facet_labels.get(facet_id) else {
-            continue;
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        spots.push(LabelSpot {
-            facet_id,
-            text: text.as_str(),
-            centre,
-            anchor: interior_point(&pieces[piece].points),
-            piece,
-        });
-    }
-    spots
-}
-
-/// The label of every spot whose label fits inside its piece (first at the full size, then
-/// smaller), centred on the piece's centroid. Returns, per spot, whether its label went in.
-fn push_inside_labels(
-    view: &mut VectorView,
-    pieces: &[Piece],
-    spots: &[LabelSpot<'_>],
-) -> Vec<bool> {
-    let full = view.width.min(view.height) * LABEL_SIZE;
-    let tolerance = corner_tolerance(view);
-    let mut fitted = Vec::with_capacity(spots.len());
-    for spot in spots {
-        let polygon = &pieces[spot.piece].points;
-        let size = [full, full * LABEL_SHRINK]
-            .into_iter()
-            .find(|&size| label_fits(polygon, spot.centre, spot.text, size, tolerance));
-        if let Some(size) = size {
-            view.labels.push(VectorLabel {
-                text: spot.text.to_string(),
-                x: spot.centre.0,
-                y: spot.centre.1,
-                size,
-            });
-        }
-        fitted.push(size.is_some());
-    }
-    fitted
-}
-
 /// The index wheel of a crown or pavilion view, as the raster draws it (`legend.rs`): a tick per
 /// tooth (every k-th past the raster's cap), a longer tick every 8th (every 4th up to 64 teeth)
-/// with its tooth number, tooth 0 written as the tooth count.
-fn push_index_wheel(view: &mut VectorView, layout: &PanelLayout, wheel: Wheel) {
+/// with its tooth number, tooth 0 written as the tooth count. The numbers are set at `size`.
+fn push_index_wheel(
+    view: &mut VectorView,
+    layout: &PanelLayout,
+    wheel: Wheel,
+    size: f32,
+    measurer: &mut Measurer,
+) {
     let mirrored = matches!(layout.kind, PanelKind::Pavilion);
-    let major_every = if wheel.teeth <= 64 { 4 } else { 8 };
     let radius = layout.wheel_radius_px;
     let inner = radius * TICK_INNER;
-    let label_radius = radius * 1.2;
+    let label_radius = radius * NUMBER_RADIUS;
     let stride = tick_stride(wheel.teeth);
-    let size = view.width.min(view.height) * TOOTH_SIZE;
+    let mut numbers: Vec<TextBox> = Vec::new();
     for tooth in (0..wheel.teeth).step_by(stride as usize) {
-        let phi =
-            2.0 * std::f32::consts::PI * (tooth as f32 + wheel.reference) / wheel.teeth as f32;
+        let phi = index_azimuth(f64::from(tooth), wheel.index_offset, wheel.teeth);
         let (right, up) = wheel_direction(phi, mirrored);
-        let major = (tooth / stride).is_multiple_of(major_every);
+        let major = is_major_tick(tooth, stride, wheel.teeth);
         let outer = if major {
             radius * LONG_TICK_OUTER
         } else {
@@ -762,23 +683,55 @@ fn push_index_wheel(view: &mut VectorView, layout: &PanelLayout, wheel: Wheel) {
             weight: LineWeight::Tick,
         });
         if major {
-            let text = if tooth == 0 {
-                wheel.teeth.to_string()
-            } else {
-                tooth.to_string()
-            };
+            let text = tooth_number(tooth, wheel.teeth).to_string();
             let (x, y) = at(label_radius);
             // Kept inside the view, as the raster keeps its numbers inside the panel.
-            let (half_width, half_height) = text_half(&text, size, LABEL_EM_PER_CHAR);
-            view.labels.push(VectorLabel {
-                x: x.min(view.width - half_width).max(half_width),
-                y: y.min(view.height - half_height).max(half_height),
-                text,
-                size,
-            });
+            let measure = measurer.measure(&text, size);
+            let (half_width, half_height) = measure.half;
+            let label = measure.label(
+                &text,
+                (
+                    x.min(view.width - half_width).max(half_width),
+                    y.min(view.height - half_height).max(half_height),
+                ),
+            );
+            // The number of tooth 0 is always printed; a later number whose box would
+            // overlap one already placed is left out (its tick stays), as on the raster wheel.
+            let area = TextBox::of_label(&label);
+            let clear = !numbers.iter().any(|&other| other.overlaps(area));
+            if tooth == 0 || clear {
+                numbers.push(area.grown(size * 0.1));
+                view.labels.push(label);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_budget;
+#[cfg(test)]
+mod tests_concave;
+#[cfg(test)]
+mod tests_grid;
+#[cfg(test)]
+mod tests_ladder;
+#[cfg(test)]
+mod tests_pin_data;
+#[cfg(test)]
+mod tests_pins;
+#[cfg(test)]
+mod tests_print;
+#[cfg(test)]
+mod tests_regress;
+#[cfg(test)]
+mod tests_rules;
+#[cfg(test)]
+mod tests_svg;
+#[cfg(test)]
+mod tests_template;
+#[cfg(test)]
+mod tests_text;
+#[cfg(test)]
+mod tests_turn;

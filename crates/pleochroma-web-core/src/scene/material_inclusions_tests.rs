@@ -228,3 +228,50 @@ fn the_record_refuses_what_the_net_twin_refuses_and_takes_what_it_takes() {
         None
     );
 }
+
+/// The record's check is the structure's own decoder rule (one shared
+/// `BraggStructure::validate`), so what the page lets through is never refused by a worker's
+/// decode, including a normal of length 0.5 or 1.0004 that the old copy judged differently.
+#[test]
+fn the_record_check_and_the_structure_decoder_agree() {
+    use pleochroma::optics::inclusions::bragg::BraggStructure;
+    let structured = MaterialInclusionsSpec::of_material(&labradorite_custom("B")).expect("set");
+    let base = structured.structure.expect("structure");
+    let variants = [
+        base,
+        BraggStructure {
+            normal: Vec3::new(0.0, 0.5, 0.0),
+            ..base
+        },
+        BraggStructure {
+            normal: Vec3::new(0.0, 1.0004, 0.0),
+            ..base
+        },
+        BraggStructure {
+            normal: Vec3::new(0.0, 1.002, 0.0),
+            ..base
+        },
+        BraggStructure {
+            purity: 0.9,
+            ..base
+        },
+        BraggStructure {
+            cell_size: f32::NAN,
+            ..base
+        },
+        BraggStructure {
+            lambda_low_nm: 800.0,
+            lambda_high_nm: 500.0,
+            ..base
+        },
+    ];
+    for structure in variants {
+        let bytes = postcard::to_allocvec(&structure).unwrap();
+        let decodes = postcard::from_bytes::<BraggStructure>(&bytes).is_ok();
+        let record = MaterialInclusionsSpec {
+            families: Vec::new(),
+            structure: Some(structure),
+        };
+        assert_eq!(record.validate().is_ok(), decodes, "{structure:?}");
+    }
+}

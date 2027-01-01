@@ -3,10 +3,9 @@
 use super::*;
 use crate::model::{entry::FacetingDiagramEntry, material_match::RiPresetCandidate};
 
-/// An in-memory database with one design; nothing is written to disk, so the returned path is
-/// empty and removing it does nothing.
-fn temp_db_with_one_entry() -> (Database, i64, std::path::PathBuf) {
-    let path = std::path::PathBuf::new();
+/// An in-memory database with one design; nothing is written to disk, so there is no file to
+/// remove.
+fn temp_db_with_one_entry() -> (Database, i64) {
     let db = Database::new(Some(":memory:")).unwrap();
     let entry_id = db
         .save_diagram_entry(
@@ -18,7 +17,7 @@ fn temp_db_with_one_entry() -> (Database, i64, std::path::PathBuf) {
             "local-import",
         )
         .unwrap();
-    (db, entry_id, path)
+    (db, entry_id)
 }
 
 /// The fingerprint every test render is stored with.
@@ -52,19 +51,86 @@ fn bump_revision(db: &Database, entry_id: i64) {
 }
 
 #[test]
+fn the_mark_keeps_the_pictures_and_the_stamp() {
+    let (db, first) = temp_db_with_one_entry();
+    let save = |title: &str| {
+        db.save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: title.to_string(),
+                url: format!("local://{title}.asc"),
+                design_id: String::new(),
+            },
+            "local-import",
+        )
+        .unwrap()
+    };
+    save_current(&db, first, Some(&[1]), Some(&[2]), 7);
+    db.set_preview_material(
+        first,
+        "Sapphire",
+        None,
+        crate::model::preview::PreviewMaterialSource::DesignFile,
+    )
+    .unwrap();
+    let stamp = db.entry_updated_at(first).unwrap();
+    let images = db.get_preview_images(first).unwrap();
+
+    assert!(db.mark_preview_fingerprint(first, "mark", stamp).unwrap());
+    assert_eq!(db.get_preview_images(first).unwrap(), images);
+    assert_eq!(db.entry_updated_at(first).unwrap(), stamp);
+    assert_eq!(
+        db.entries_with_preview_fingerprint("mark").unwrap(),
+        vec![first]
+    );
+
+    let other_stamp = Some(stamp.unwrap_or(0) + 1);
+    assert!(
+        !db.mark_preview_fingerprint(first, "other", other_stamp)
+            .unwrap()
+    );
+    assert_eq!(
+        db.entries_with_preview_fingerprint("mark").unwrap(),
+        vec![first]
+    );
+
+    let second = save("second");
+    let second_stamp = db.entry_updated_at(second).unwrap();
+    assert!(
+        db.mark_preview_fingerprint(second, "mark", second_stamp)
+            .unwrap()
+    );
+    assert_eq!(db.get_preview_images(second).unwrap().front, None);
+    assert_eq!(
+        db.entries_with_preview_fingerprint("mark").unwrap(),
+        vec![first, second]
+    );
+
+    let gone = save("gone");
+    let gone_stamp = db.entry_updated_at(gone).unwrap();
+    db.delete_diagram_entry(gone).unwrap();
+    assert!(
+        !db.mark_preview_fingerprint(gone, "mark", gone_stamp)
+            .unwrap()
+    );
+    assert_eq!(
+        db.entries_with_preview_fingerprint("nobody").unwrap(),
+        Vec::<i64>::new()
+    );
+}
+
+#[test]
 fn get_preview_images_on_a_design_with_no_row_returns_all_none() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     assert_eq!(
         db.get_preview_images(entry_id).unwrap(),
         crate::model::preview::PreviewImages::default()
     );
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn get_front_preview_returns_only_the_front_bytes() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     assert_eq!(db.get_front_preview(entry_id).unwrap(), None, "no row yet");
     assert_eq!(db.get_front_preview(entry_id + 99).unwrap(), None);
 
@@ -76,12 +142,11 @@ fn get_front_preview_returns_only_the_front_bytes() {
     assert_eq!(db.get_front_preview(entry_id).unwrap(), None);
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn ensure_preview_material_with_a_single_match_persists_it_without_the_rng() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     let candidates = [RiPresetCandidate {
         name: "Quartz".to_string(),
         refractive_index: 1.545,
@@ -96,12 +161,11 @@ fn ensure_preview_material_with_a_single_match_persists_it_without_the_rng() {
         Some("Quartz")
     );
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn ensure_preview_material_never_re_rolls_once_persisted() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     let first_round = [
         RiPresetCandidate {
             name: "A".to_string(),
@@ -132,12 +196,11 @@ fn ensure_preview_material_never_re_rolls_once_persisted() {
     assert_eq!(second.as_deref(), Some("A"));
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn ensure_preview_material_with_no_candidates_returns_none_and_persists_nothing() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     let mut rng = || -> f64 { panic!("must not be called: nothing to pick from") };
     let picked = db
         .ensure_preview_material(entry_id, 1.54, &[], 0.01, &mut rng)
@@ -145,12 +208,11 @@ fn ensure_preview_material_with_no_candidates_returns_none_and_persists_nothing(
     assert_eq!(picked, None);
     assert_eq!(db.get_preview_images(entry_id).unwrap().material, None);
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn save_preview_images_round_trips_and_leaves_material_untouched() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     let candidates = [RiPresetCandidate {
         name: "Sapphire".to_string(),
         refractive_index: 1.762,
@@ -171,12 +233,11 @@ fn save_preview_images_round_trips_and_leaves_material_untouched() {
     assert_eq!(loaded.material.as_deref(), Some("Sapphire"));
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn save_preview_images_allows_one_view_to_be_none_when_its_render_failed() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     let front = vec![9u8, 9, 9];
     save_current(&db, entry_id, Some(&front), None, 1_700_000_001);
 
@@ -188,12 +249,11 @@ fn save_preview_images_allows_one_view_to_be_none_when_its_render_failed() {
     assert_eq!(loaded.generated_at, Some(1_700_000_001));
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn entry_ids_missing_previews_excludes_generated_and_ignored_entries() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     // A second entry with a generated preview -- must not appear.
     let generated_entry = db
         .save_diagram_entry(
@@ -225,14 +285,13 @@ fn entry_ids_missing_previews_excludes_generated_and_ignored_entries() {
     assert_eq!(missing, vec![entry_id]);
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 /// A render made with other parameters (or before fingerprints existed) is listed
 /// as missing; one made with the current parameters is not.
 #[test]
 fn entry_ids_missing_previews_lists_a_row_whose_fingerprint_differs() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     save_current(&db, entry_id, Some(&[1]), Some(&[2]), 1);
 
     let current = db
@@ -258,14 +317,13 @@ fn entry_ids_missing_previews_lists_a_row_whose_fingerprint_differs() {
     assert_eq!(legacy, vec![entry_id]);
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 /// A row with only one of its two views is listed (the attempt stamp is set, but the
 /// design still needs a render); re-saving both views clears it again.
 #[test]
 fn entry_ids_missing_previews_lists_a_row_with_either_view_missing() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
 
     save_current(&db, entry_id, Some(&[1]), None, 1);
     assert_eq!(
@@ -292,14 +350,13 @@ fn entry_ids_missing_previews_lists_a_row_with_either_view_missing() {
     );
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 /// The caller's fingerprint function sees the row's persisted material, so a
 /// fingerprint that names it can tell two designs with different materials apart.
 #[test]
 fn entry_ids_missing_previews_hands_the_persisted_material_to_the_fingerprint_function() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     let candidates = [RiPresetCandidate {
         name: "Sapphire".to_string(),
         refractive_index: 1.762,
@@ -327,14 +384,13 @@ fn entry_ids_missing_previews_hands_the_persisted_material_to_the_fingerprint_fu
     );
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 /// The refuse path: a render whose design changed while it was being made must not
 /// overwrite anything.
 #[test]
 fn save_preview_images_refuses_a_write_after_the_design_changed() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     save_current(&db, entry_id, Some(&[1, 1]), Some(&[2, 2]), 10);
 
     let read_before_render = db.entry_updated_at(entry_id).unwrap();
@@ -364,14 +420,13 @@ fn save_preview_images_refuses_a_write_after_the_design_changed() {
     );
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 /// A refused first write leaves no row behind, so the design still counts as
 /// missing its previews.
 #[test]
 fn a_refused_first_write_creates_no_row() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     let read_before_render = db.entry_updated_at(entry_id).unwrap();
     bump_revision(&db, entry_id);
 
@@ -397,14 +452,32 @@ fn a_refused_first_write_creates_no_row() {
     );
 
     drop(db);
-    std::fs::remove_file(&path).ok();
+}
+
+/// Only two stored pictures are a whole pair, and a table that cannot be read is an error.
+#[test]
+fn a_whole_pair_is_known_without_reading_it() {
+    let (db, entry_id) = temp_db_with_one_entry();
+    assert!(!db.has_both_preview_images(entry_id).unwrap());
+    save_current(&db, entry_id, Some(&[1]), None, 1);
+    assert!(!db.has_both_preview_images(entry_id).unwrap());
+    save_current(&db, entry_id, None, Some(&[2]), 1);
+    assert!(!db.has_both_preview_images(entry_id).unwrap());
+    save_current(&db, entry_id, Some(&[1]), Some(&[2]), 1);
+    assert!(db.has_both_preview_images(entry_id).unwrap());
+    assert!(!db.has_both_preview_images(entry_id + 99).unwrap());
+
+    db.conn.execute("DROP TABLE diagram_previews", []).unwrap();
+    assert!(db.has_both_preview_images(entry_id).is_err());
+
+    drop(db);
 }
 
 /// `None` is the legacy "never stamped" revision: it matches a `NULL`
 /// `updated_at` and nothing else.
 #[test]
 fn a_null_revision_matches_only_an_expected_none() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     db.conn
         .execute(
             "UPDATE diagram_entries SET updated_at = NULL WHERE id = ?1",
@@ -423,12 +496,11 @@ fn a_null_revision_matches_only_an_expected_none() {
     );
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn save_preview_images_for_a_deleted_entry_writes_nothing() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     let revision = db.entry_updated_at(entry_id).unwrap();
     db.delete_diagram_entry(entry_id).unwrap();
 
@@ -439,19 +511,18 @@ fn save_preview_images_for_a_deleted_entry_writes_nothing() {
     assert!(db.entry_updated_at(entry_id).is_err());
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
-/// One call removes the images, the extents and the hull of a design, and nothing of
-/// another design.
+/// One call removes the images, the tilt curves, the extents and the hull of a design, and
+/// nothing of another design.
 #[test]
-fn invalidate_design_caches_removes_every_cache_of_one_design() {
+fn deleting_the_caches_of_one_design_leaves_the_others() {
     use crate::model::{
         solid_extents::{SolidExtents, SolidExtentsSource},
         solid_hull::SolidHull,
     };
 
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     let other = db
         .save_diagram_entry(
             &FacetingDiagramEntry {
@@ -475,6 +546,18 @@ fn invalidate_design_caches_removes_every_cache_of_one_design() {
     };
     for id in [entry_id, other] {
         save_current(&db, id, Some(&[1]), Some(&[2]), 5);
+        let revision = db.entry_updated_at(id).unwrap();
+        assert!(
+            db.save_tilt_curves(
+                id,
+                &crate::db::sqlite::tilt_curves::flat_tilt_curves(55.0),
+                5,
+                FINGERPRINT,
+                crate::model::tilt_curves::TILT_FIGURE_MODEL,
+                revision
+            )
+            .unwrap()
+        );
         db.save_solid_extents_and_hull(
             id,
             Some(extents),
@@ -484,23 +567,17 @@ fn invalidate_design_caches_removes_every_cache_of_one_design() {
         )
         .unwrap();
     }
-    let epoch = db.solid_extents_epoch();
-
-    db.invalidate_design_caches(entry_id).unwrap();
+    Database::delete_design_caches(&db.conn, entry_id).unwrap();
 
     assert_eq!(db.get_preview_images(entry_id).unwrap().generated_at, None);
+    assert!(!db.has_tilt_curves(entry_id).unwrap());
     assert!(db.solid_extents_for(&[entry_id]).unwrap().is_empty());
     assert!(db.solid_hulls_for(&[entry_id]).unwrap().is_empty());
-    assert_ne!(
-        db.solid_extents_epoch(),
-        epoch,
-        "a measurement in flight is refused"
-    );
     assert_eq!(db.get_preview_images(other).unwrap().generated_at, Some(5));
+    assert!(db.has_tilt_curves(other).unwrap());
     assert_eq!(db.solid_extents_for(&[other]).unwrap().len(), 1);
     assert_eq!(db.solid_hulls_for(&[other]).unwrap().len(), 1);
     drop(db);
-    std::fs::remove_file(path).ok();
 }
 
 /// Deleting the owning `diagram_entries` row cascades to `diagram_previews`, while a
@@ -509,7 +586,7 @@ fn invalidate_design_caches_removes_every_cache_of_one_design() {
 /// `entry_id`).
 #[test]
 fn preview_row_survives_a_diagram_details_re_sync_but_not_entry_deletion() {
-    let (db, entry_id, path) = temp_db_with_one_entry();
+    let (db, entry_id) = temp_db_with_one_entry();
     // A first import: writes diagram_details for the first time.
     db.save_diagram_detail(
         &crate::model::detail::FacetingDiagramDetail::default(),
@@ -536,5 +613,4 @@ fn preview_row_survives_a_diagram_details_re_sync_but_not_entry_deletion() {
     );
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }

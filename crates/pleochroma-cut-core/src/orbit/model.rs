@@ -14,6 +14,11 @@ use crate::design::ScheduleMeta;
 /// (teeth are always >= 1 apart), so distinct teeth are never conflated.
 pub const INDEX_TOLERANCE: f64 = 1e-3;
 
+/// Two index-wheel positions closer than this on the gear ring are the same position. This is
+/// the crate's one rule for "the same position" (the orbit edit builders and the edit apply
+/// step both use it): position `0` and position `gear_teeth_abs` are the same tooth.
+pub const SAME_POSITION_EPSILON: f64 = 1e-6;
+
 /// How close two residues (positions modulo the orbit step) must lie to belong to one cluster
 /// or one mirror-folded unit: four times [`INDEX_TOLERANCE`]. A residue is one position's
 /// remainder, snapped to 0 within one tolerance; two residues of the same orbit can each be a
@@ -115,6 +120,15 @@ fn is_axis_residue(residue: f64, step: f64) -> bool {
         || ring_distance(residue, step / 2.0, step) < CLUSTER_TOLERANCE
 }
 
+/// The member count of a complete orbit unit: `order`, twice that when `doubled` (a mirrored
+/// off-axis residue), computed in `u64` and held to `longest`, the largest length the target's
+/// `usize` can take (`u64::MAX` on a 64-bit target, `u32::MAX` on wasm32), so it saturates
+/// there instead of wrapping.
+fn unit_len(order: u32, doubled: bool, longest: u64) -> usize {
+    let len = u64::from(order) * if doubled { 2 } else { 1 };
+    usize::try_from(len.min(longest)).unwrap_or(usize::MAX)
+}
+
 /// Groups `indices` into their orbit units under `meta`'s
 /// `symmetry_order`/`mirror`/`gear_teeth_abs` -- see the module docs.
 ///
@@ -157,14 +171,20 @@ pub fn orbit_units(indices: &[f64], meta: &ScheduleMeta) -> Vec<OrbitUnit> {
         }
     }
 
-    // Pass 2: fold a mirror-paired residue and its image into one unit.
+    // Pass 2: fold a mirror-paired residue and its image into one unit. The order is a `u32`
+    // a direct caller may set to anything: the length saturates, so it cannot overflow a
+    // 32-bit `usize` (wasm32) however large the order is.
+    let longest = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
     let mut units: Vec<(f64, Vec<f64>, usize)> = Vec::new();
     for (residue, members) in clusters {
         let (key, expected_len) = if meta.mirror && !is_axis_residue(residue, step) {
             let mirror_residue = (step - residue).rem_euclid(step);
-            (residue.min(mirror_residue), symmetry_order as usize * 2)
+            (
+                residue.min(mirror_residue),
+                unit_len(symmetry_order, true, longest),
+            )
         } else {
-            (residue, symmetry_order as usize)
+            (residue, unit_len(symmetry_order, false, longest))
         };
         match units
             .iter_mut()
@@ -244,4 +264,49 @@ pub fn expected_orbit(
         positions.pop();
     }
     positions
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::{ScheduleMeta, orbit_units, unit_len};
+
+    /// The length of an orbit unit is computed in `u64` and held to the target's
+    /// longest `usize`: on a 32-bit width (`u32::MAX`) the order `u32::MAX` doubled saturates
+    /// instead of wrapping, and every length that fits comes out exact.
+    #[test]
+    fn the_unit_length_saturates_at_the_pointer_width_instead_of_wrapping() {
+        let narrow = u64::from(u32::MAX);
+        let widest = usize::try_from(narrow).unwrap_or(usize::MAX);
+        assert_eq!(unit_len(u32::MAX, true, narrow), widest);
+        assert_eq!(unit_len(u32::MAX, false, narrow), widest);
+        assert_eq!(unit_len(u32::MAX / 2 + 1, true, narrow), widest);
+        assert_eq!(unit_len(4, true, narrow), 8);
+        assert_eq!(unit_len(4, false, narrow), 4);
+        assert_eq!(unit_len(0, true, narrow), 0);
+        assert_eq!(unit_len(720, true, u64::MAX), 1440);
+    }
+
+    /// `orbit_units` is total for a direct caller: the largest `u32` order (the
+    /// edit path bounds it at 720) gives a unit of the order's length, or twice it for a mirrored
+    /// off-axis residue, without overflow.
+    #[test]
+    fn orbit_units_with_an_unbounded_symmetry_order_does_not_overflow() {
+        let order = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        for mirror in [false, true] {
+            let meta = ScheduleMeta {
+                gear_teeth: 96,
+                symmetry_order: u32::MAX,
+                mirror,
+                ..ScheduleMeta::default()
+            };
+            let units = orbit_units(&[1.0], &meta);
+            assert_eq!(units.len(), 1, "mirror {mirror}");
+            let len = units[0].expected_len;
+            assert!(
+                len == order || (mirror && len == order.saturating_mul(2)),
+                "mirror {mirror}: {len}"
+            );
+            assert!(!units[0].is_complete());
+        }
+    }
 }

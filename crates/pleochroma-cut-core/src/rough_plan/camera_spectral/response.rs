@@ -1,5 +1,7 @@
 //! The camera sensitivity matrix and tier 1 (measured) import.
 
+use pleochroma::cast::f64_to_usize;
+
 use super::{
     GRID_FIRST_NM, GRID_LEN, GRID_STEP_NM, SpectralError,
     csv::{parse_table, resample_to_grid},
@@ -13,8 +15,20 @@ pub enum ResponseTier {
     Measured,
     /// Solved from reference filters photographed in the rig.
     FilterCalibrated,
-    /// Built from a camera-to-XYZ matrix and the CIE 1931 colour matching functions.
+    /// Built from a camera-to-XYZ matrix and the CIE 1931 color matching functions.
     MatrixFallback,
+}
+
+impl ResponseTier {
+    /// The tier in words, for the calibration notes the user reads.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Measured => "measured curves",
+            Self::FilterCalibrated => "calibrated from reference filters",
+            Self::MatrixFallback => "built from a color matrix",
+        }
+    }
 }
 
 /// A 3 x 81 spectral sensitivity matrix on the 380 to 780 nm, 5 nm grid.
@@ -41,12 +55,8 @@ pub(super) fn interpolate_on_grid(values: &[f64; GRID_LEN], lambda_nm: f64) -> f
     if !(0.0..=(GRID_LEN - 1) as f64).contains(&position) {
         return 0.0;
     }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "position is checked to lie in 0..=GRID_LEN-1 above, so the floor is a small non-negative index"
-    )]
-    let lo = (position.floor() as usize).min(GRID_LEN - 2);
+    // `position` is checked to lie in 0..=GRID_LEN-1 above, so the floor is a small index.
+    let lo = f64_to_usize(position.floor()).min(GRID_LEN - 2);
     let t = position - lo as f64;
     (values[lo + 1] - values[lo]).mul_add(t, values[lo])
 }

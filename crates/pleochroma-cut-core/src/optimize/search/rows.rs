@@ -34,7 +34,7 @@ use crate::{
         look::{EQUAL_ANGLE_DEG, RowSearch},
         polish,
         pool::CandidatePool,
-        space::{MIN_HINGE_MAST, SearchSpace},
+        space::{SearchSpace, write_hinge_depth},
     },
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
@@ -353,10 +353,9 @@ impl RowFrame {
             // A flat tier's plane lies at the height `sign * depth`.
             let depth = mast.abs();
             let moved = (k - 1.0).mul_add(sign.mul_add(-fixed, depth), depth);
-            if !(moved.is_finite() && moved > MIN_HINGE_MAST) {
+            if !write_hinge_depth(&mut flat_tier.constraint, moved) {
                 return false;
             }
-            flat_tier.constraint = MeetConstraint::ScaleReference(moved);
         }
         true
     }
@@ -404,15 +403,21 @@ impl RowsStageOutcome {
 /// The evaluations the row stage may spend: `share` of `max_evaluations`, rounded down and
 /// never above it. A share that is not a number or is not positive gives none.
 fn row_budget(max_evaluations: usize, share: f64) -> usize {
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "an evaluation budget is far below 2^52, and the product is non-negative and \
-                  rounded down before it is converted back"
-    )]
-    let budget = (max_evaluations as f64 * share.clamp(0.0, 1.0)).floor() as usize;
+    // An evaluation budget is far below 2^52, and the product is non-negative and rounded
+    // down before it is converted back.
+    let budget =
+        pleochroma::cast::f64_to_usize((max_evaluations as f64 * share.clamp(0.0, 1.0)).floor());
     budget.min(max_evaluations)
+}
+
+/// The smallest turn, in degrees, that tells a row point from the design the run started with.
+const TURNED_DEG: f64 = 1e-9;
+
+/// Whether `state` turns a free tier of `start`, beyond the rounding of a point that comes back
+/// to it.
+fn turns_a_tier(start: &Design, state: &Design, free: &[usize]) -> bool {
+    free.iter()
+        .any(|&i| (state.tiers[i].angle_deg - start.tiers[i].angle_deg).abs() > TURNED_DEG)
 }
 
 /// The row stage: coordinated row moves from `design`, before the per-tier stages.
@@ -421,8 +426,8 @@ fn row_budget(max_evaluations: usize, share: f64) -> usize {
 /// does not run (zero evaluations) when no row variable exists or the budget is below the
 /// number of variables plus two (the simplex and one step). It reports
 /// [`SearchStage::Rows`] after every evaluation with a count that starts at zero, and never
-/// evaluates more often than its budget. Every point that scores below the starting design's
-/// `Fast` score is offered to the candidate pool, and the best one is the stage's design.
+/// evaluates more often than its budget. Every accepted point is offered to the candidate pool,
+/// and the best one that scores below the starting design's `Fast` score is the stage's design.
 pub(super) fn run_rows_stage(
     design: &Design,
     config: &OptimizeConfig,
@@ -459,13 +464,19 @@ pub(super) fn run_rows_stage(
                 f32::INFINITY,
                 |candidate| match evaluate_in_context(&candidate, ctx) {
                     CandidateOutcome::Rejected => f32::INFINITY,
-                    CandidateOutcome::Accepted { score, design } => {
-                        if score < start_score {
-                            pool.offer_design(&design, free, score);
+                    CandidateOutcome::Accepted {
+                        score,
+                        design: accepted,
+                    } => {
+                        // Whatever its score says against the start's: the `Full` ratings
+                        // decide that. The start itself, which a row point can come back to,
+                        // is no state to offer.
+                        if score < start_score || turns_a_tier(design, &accepted, free) {
+                            pool.offer_design(&accepted, free, score);
                         }
                         let best_so_far = best.as_ref().map_or(start_score, |&(_, s)| s);
                         if score < best_so_far {
-                            best = Some((*design, score));
+                            best = Some((*accepted, score));
                         }
                         score
                     }
@@ -500,5 +511,8 @@ pub(super) fn run_rows_stage(
 }
 
 #[cfg(test)]
-#[path = "rows_tests.rs"]
+mod map_tests;
+#[cfg(test)]
+mod stage_tests;
+#[cfg(test)]
 mod tests;

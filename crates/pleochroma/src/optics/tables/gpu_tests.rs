@@ -13,6 +13,7 @@ use super::{
     pack_disabled_gpu_words, pack_gpu_words,
 };
 use crate::{
+    cast::f64_to_f32,
     optics::materials::GemMaterial,
     renderer::gpu::{GpuContext, compute, test_support::require_gpu},
 };
@@ -72,8 +73,10 @@ fn run_kernel(
         &pipeline,
         &bind_group,
         (groups, 1, 1),
-    );
-    compute::readback::<f32>(&ctx.device, &ctx.queue, &out_buffer, out_len)
+    )
+    .expect("the optics table kernel finishes");
+    ctx.checked_readback::<f32>(&out_buffer, out_len, entry)
+        .expect("the optics table kernel reads back")
 }
 
 fn close(cpu: f32, gpu: f32) -> bool {
@@ -176,20 +179,19 @@ fn a_disabled_buffer_serves_nothing_on_the_gpu() {
 
 /// Cases `(n1, n2, cos_i, cos_t)` over the index range: entries and exits that a table serves,
 /// plus interfaces it must decline (no air side, index outside the range, key outside `[0, 1]`).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the probe values are rounded to f32, the precision of the kernels"
-)]
+///
+/// The probe values are rounded to f32, the precision of the kernels.
 fn fresnel_cases(n_lo: f32, n_hi: f32) -> Vec<f32> {
     let mut cases = Vec::new();
     for j in 0..=12u32 {
         let n = (n_hi - n_lo).mul_add(j as f32 / 12.0, n_lo);
         for i in 0..=60u32 {
             let u = (i as f32 + 0.37) / 61.0;
-            let other = (1.0
-                - f64::from(u).mul_add(-f64::from(u), 1.0) / (f64::from(n) * f64::from(n)))
-            .max(0.0)
-            .sqrt() as f32;
+            let other = f64_to_f32(
+                (1.0 - f64::from(u).mul_add(-f64::from(u), 1.0) / (f64::from(n) * f64::from(n)))
+                    .max(0.0)
+                    .sqrt(),
+            );
             cases.extend_from_slice(&[1.0, n, u, other]);
             cases.extend_from_slice(&[n, 1.0, other, u]);
         }

@@ -16,11 +16,11 @@ use super::{
 
 /// How far from a cut plane a BVH node still counts as straddling it, as a fraction of the
 /// mesh's size: ten times [`CUT_SHIFT_FRACTION`].
-const PRUNE_SLACK_FRACTION: f64 = 1e-9;
+pub(super) const PRUNE_SLACK_FRACTION: f64 = 1e-9;
 
 /// What a cut plane is in the frame of a volume computation.
 #[derive(Debug, Clone, Copy)]
-struct Cut {
+pub(super) struct Cut {
     /// Unit outward normal.
     n: DVec3,
     /// Offset in the frame centred on the mesh, already moved by the cut shift.
@@ -32,7 +32,7 @@ struct Cut {
 impl RoughMesh {
     /// The cuts as normalised planes in the frame centred on the mesh, deduplicated: of
     /// equal normals only the tighter one is kept.
-    fn effective_cuts(&self, cuts: &[(DVec3, f64)], origin: DVec3) -> Vec<Cut> {
+    pub(super) fn effective_cuts(&self, cuts: &[(DVec3, f64)], origin: DVec3) -> Vec<Cut> {
         let shift = CUT_SHIFT_FRACTION * (self.hi - self.lo).max_element();
         let mut kept: Vec<Cut> = Vec::new();
         for (index, &(n, m)) in cuts.iter().enumerate() {
@@ -99,7 +99,12 @@ impl RoughMesh {
 
     /// Calls `each` with every triangle of the mesh that `cuts` leave something of, clipped, in
     /// the frame centred on `origin`, in ascending triangle order.
-    fn for_each_clipped(&self, origin: DVec3, cuts: &[Cut], mut each: impl FnMut(&[DVec3])) {
+    pub(super) fn for_each_clipped(
+        &self,
+        origin: DVec3,
+        cuts: &[Cut],
+        mut each: impl FnMut(&[DVec3]),
+    ) {
         let mut current: Vec<DVec3> = Vec::with_capacity(8);
         let mut next: Vec<DVec3> = Vec::with_capacity(8);
         for (t, clip) in self.clip_candidates(origin, cuts) {
@@ -152,31 +157,32 @@ impl RoughMesh {
     /// triangles on an edge agree on them exactly and the segments chain into closed
     /// loops whatever the rounding. A vertex exactly on the plane counts as inside (the
     /// cut shift makes that the generic case).
-    #[expect(
-        clippy::many_single_char_names,
-        reason = "entry and exit crossings, loop and vertex names are short by convention"
-    )]
     fn cap_polygons(&self, origin: DVec3, cuts: &[Cut], which: usize) -> Vec<Vec<DVec3>> {
         let cut = cuts[which];
         let mut next: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
         let mut points: BTreeMap<(u32, u32), DVec3> = BTreeMap::new();
-        for t in self.crossing_triangles(origin, &cut) {
-            let tri = &self.tris[t as usize];
-            let v = tri.map(|k| self.verts[k as usize] - origin);
-            let s = v.map(|p| cut.n.dot(p) - cut.m);
-            let inside = s.map(|x| x <= 0.0);
+        for crossing in self.crossing_triangles(origin, &cut) {
+            let tri = &self.tris[crossing as usize];
+            let corner = tri.map(|index| self.verts[index as usize] - origin);
+            let side = corner.map(|point| cut.n.dot(point) - cut.m);
+            let inside = side.map(|distance| distance <= 0.0);
             let mut entry = None;
             let mut exit = None;
-            for k in 0..3 {
-                let l = (k + 1) % 3;
-                if inside[k] == inside[l] {
+            for from in 0..3 {
+                let to = (from + 1) % 3;
+                if inside[from] == inside[to] {
                     continue;
                 }
-                let (a, b) = if tri[k] < tri[l] { (k, l) } else { (l, k) };
-                let key = (tri[a], tri[b]);
-                let point = v[a] + (v[b] - v[a]) * (s[a] / (s[a] - s[b]));
+                let (lower, upper) = if tri[from] < tri[to] {
+                    (from, to)
+                } else {
+                    (to, from)
+                };
+                let key = (tri[lower], tri[upper]);
+                let point = corner[lower]
+                    + (corner[upper] - corner[lower]) * (side[lower] / (side[lower] - side[upper]));
                 points.entry(key).or_insert(point);
-                if inside[k] {
+                if inside[from] {
                     exit = Some(key);
                 } else {
                     entry = Some(key);

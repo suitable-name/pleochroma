@@ -2,13 +2,15 @@
 //! loose shells, coordinates far from the origin, and the queries that share work.
 
 use super::{
+    build::NESTING_TRIANGLE_TESTS,
     geometry::{index_u32, ray_box_interval},
-    tests::{shells, solid},
+    tests::{cube_shell, shells, solid},
     triangulate::triangulate,
     *,
 };
-use crate::rough_plan::shape::mesh_fixture::{C_SHAPE_OBJ, CUBE_OBJ, parse_obj};
+use crate::rough_plan::shape::mesh_fixture::{C_SHAPE_OBJ, CUBE_OBJ, icosphere, parse_obj};
 
+/// A zero-area stitching triangle does not open a watertight mesh.
 #[test]
 fn a_flat_stitching_triangle_leaves_a_closed_mesh_closed() {
     // A vertex `m` in the middle of the cube's edge `a b`: the face on one side is triangulated
@@ -40,6 +42,8 @@ fn a_flat_stitching_triangle_leaves_a_closed_mesh_closed() {
     }
 }
 
+/// The mesh build refuses an inclusion wrapped around an existing one.
+/// An inclusion that wraps an inclusion or a hollow of the rough is refused.
 #[test]
 fn an_inclusion_wrapped_around_an_existing_one_is_refused() {
     let one = RoughMesh::with_inclusions(&solid(0.0, 20.0), &[solid(8.0, 12.0)]).expect("one");
@@ -75,6 +79,77 @@ fn loose_shells_inside_a_body_are_cavities_whichever_way_they_are_wound() {
     );
     assert!(!mesh.contains_point(DVec3::splat(3.0)), "inside a void");
     assert!(mesh.contains_point(DVec3::splat(4.5)), "between two voids");
+}
+
+/// The nesting of many loose shells casts its rays through the BVH, so the triangle tests
+/// stay a small fraction of one test of every body triangle per shell.
+///
+/// The body is an icosphere of 20,480 triangles with 216 small cubes inside it (217 shells).
+/// The old scan tested every triangle of the body for each cube's probe, three rays each, about
+/// `216 * 3 * 20,480 = 13 million` tests (the box of the body holds every probe). The BVH walk
+/// visits a few hundred candidate triangles per ray, about `651 * 400 = 260,000` at the most,
+/// below the bound of a sixteenth of `shells * body triangles` (278,000).
+#[test]
+fn shell_nesting_does_not_test_every_triangle_against_every_shell() {
+    let (sphere_points, sphere_tris) = icosphere(5, 100.0);
+    let body_triangles = sphere_tris.len();
+    assert_eq!(body_triangles, 20_480);
+    let body = RoughMesh::new(&sphere_points, &sphere_tris).expect("a closed sphere");
+    let (mut points, mut tris) = (sphere_points, sphere_tris);
+    for i in 0..6_u32 {
+        for j in 0..6_u32 {
+            for k in 0..6_u32 {
+                let (small, small_tris) = cube_shell(0.0, 4.0, false);
+                let offset = DVec3::new(f64::from(i), f64::from(j), f64::from(k)) * 20.0
+                    + DVec3::splat(-50.0);
+                let base = index_u32(points.len());
+                points.extend(small.into_iter().map(|p| p + offset));
+                tris.extend(small_tris.into_iter().map(|tri| tri.map(|v| v + base)));
+            }
+        }
+    }
+    let shell_count = 217;
+    assert_eq!(tris.len(), body_triangles + 216 * 12);
+    NESTING_TRIANGLE_TESTS.with(|count| count.set(0));
+    let mesh = RoughMesh::new(&points, &tris).expect("a body with 216 voids");
+    let tested = NESTING_TRIANGLE_TESTS.with(std::cell::Cell::get);
+    // Every cube is a void inside the body, whichever way it is wound.
+    let expected = 216.0f64.mul_add(-64.0, body.volume());
+    assert!((mesh.volume() - expected).abs() < 1e-3, "{}", mesh.volume());
+    assert!(tested > 0, "the nesting ran and was counted");
+    assert!(
+        tested * 16 < shell_count * body_triangles,
+        "{tested} triangle tests for {shell_count} shells over {body_triangles} body triangles"
+    );
+}
+
+/// The float to `i64` conversion of the weld grid and the self-intersection report truncates
+/// toward zero and saturates, as a cast does.
+#[test]
+fn the_cast_free_float_to_i64_conversion_truncates_and_saturates() {
+    use super::geometry::saturating_i64;
+    for (x, expected) in [
+        (0.0, 0),
+        (-0.0, 0),
+        (0.9, 0),
+        (-0.9, 0),
+        (1.0, 1),
+        (-1.0, -1),
+        (2.5, 2),
+        (-2.5, -2),
+        (4_503_599_627_370_497.0, 4_503_599_627_370_497),
+        (-9_007_199_254_740_993.0, -9_007_199_254_740_992),
+        (1.0e18, 1_000_000_000_000_000_000),
+        (9.2e18, 9_200_000_000_000_000_000),
+        (1.0e19, i64::MAX),
+        (-1.0e19, i64::MIN),
+        (f64::INFINITY, i64::MAX),
+        (f64::NEG_INFINITY, i64::MIN),
+        (f64::NAN, 0),
+        (-9_223_372_036_854_775_808.0, i64::MIN),
+    ] {
+        assert_eq!(saturating_i64(x), expected, "{x}");
+    }
 }
 
 #[test]
@@ -136,6 +211,8 @@ fn a_translated_mesh_answers_as_one_built_in_place() {
     }
 }
 
+/// A scaled copy is one mesh build (`scaled_and_translated`), bit for bit what scaling and
+/// then moving gave with two builds.
 #[test]
 fn scaling_and_moving_in_one_build_equals_scaling_then_moving() {
     let (points, tris) = parse_obj(C_SHAPE_OBJ);

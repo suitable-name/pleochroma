@@ -1,6 +1,6 @@
 [package]
 name = "pleochroma-trainer"
-version = "0.12.4"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Suitable-Name"]
@@ -20,6 +20,9 @@ cuda = ["pleochroma-ai/cuda"]
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 cast_precision_loss = { level = "allow" }
+
+[lib]
+path = "src/lib.rs"
 
 [[bin]]
 name = "pleochroma-trainer"

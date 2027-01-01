@@ -1,0 +1,137 @@
+// Trials: the designs a cutter kept to compare or restore, each with its five main figures
+// against the Baseline. Session only: the list is emptied when another design opens and is
+// never written to the library.
+//
+// Rust owns everything the view shows (`src/editor/trials`): the cells already carry their
+// text, tone and tooltip, so the view only draws what it is given. Trials are named by their
+// number in every callback, so a row stays the same trial when the list is sorted differently
+// or another trial is deleted.
+
+// One figure of one trial.
+export struct TrialCellItem {
+    // The trial's value, e.g. "20.6", or a dash where the trial has no figure.
+    text: string,
+    // The signed change since the Baseline, e.g. "+1.8"; empty without a Baseline.
+    change-text: string,
+    // 0 about the same (or not comparable), 1 better, 2 worse.
+    tone: int,
+    // The trial has the best value of the list in this figure.
+    best: bool,
+    // The Baseline and trial values, or why the figure is grey.
+    tooltip: string,
+}
+
+// One row of the table; the first line of the view ("B") is the Baseline as a row of its own.
+export struct TrialRow {
+    // The trial's number; 0 for the Baseline row.
+    number: int,
+    // The automatic label, e.g. "P1 40.75 -> 41.25" (the Baseline row: "Baseline: opened 4 min ago").
+    label: string,
+    // The cutter's note; empty when there is none.
+    note: string,
+    // Where the trial came from: "Manual", "Sweep", "Optimize Candidate" and so on.
+    origin: string,
+    starred: bool,
+    // The trial has scored figures at all (it may have to wait for a solve or a re-score).
+    has-metrics: bool,
+    // Always one cell per entry of `TrialsModel.columns`, in that order.
+    cells: [TrialCellItem],
+}
+
+// One line of the selected trial's figures block: a value and its change.
+export struct TrialFigureRow {
+    label: string,
+    // The value with its unit, e.g. "12 %".
+    value: string,
+    // The signed change, "same" inside the noise band; empty when there is nothing to read it against.
+    change: string,
+    // 0 about the same, 1 better, 2 worse.
+    tone: int,
+    tooltip: string,
+}
+
+// A captioned group of rows of the figures block.
+export struct TrialFigureGroup {
+    title: string,
+    rows: [TrialFigureRow],
+}
+
+export global TrialsModel {
+    // The trials in the order of `sort-index`.
+    in property <[TrialRow]> rows;
+    // The names of the figure columns: "Bril.", "Wind.", "Ext.", "Fire", "Yield".
+    in property <[string]> columns;
+    // The trial that is selected (and previewed on the stone); -1 for none.
+    in-out property <int> selected: -1;
+    // What the stone shows of the selected trial ("shown on the stone", "being solved", ...);
+    // empty when it shows something else.
+    in property <string> selected-preview;
+    // The hint of the selected row.
+    in property <string> selected-hint;
+    // The selected trial's label, for the card under the table.
+    in property <string> selected-label;
+    // The order of the table: an entry of `sort-options`.
+    in-out property <int> sort-index: 0;
+    in property <[string]> sort-options;
+    // One trial per committed edit, at most one per second. Off until the cutter turns it on.
+    in-out property <bool> record-every-change: false;
+    // The sentence that replaces the table while there are no trials.
+    in property <string> empty-text;
+    // The Baseline as the first line of the table.
+    in property <TrialRow> baseline-row;
+    // A design is open, so a trial can be kept.
+    in property <bool> design-open: false;
+    // Some trials were scored in another material, with other optics, under another crystal
+    // axis, or not at all, and "Re-score Trials" would score them now.
+    in property <bool> rescore-needed: false;
+    // Trials are being scored.
+    in property <bool> rescoring: false;
+    // The figures block of the selected trial's detail; empty without a selection.
+    in property <[TrialFigureGroup]> selected-figures;
+    // The heading of the changes in the figures block.
+    in property <string> figures-against;
+    // How to read the chips; under the list.
+    in property <string> legend-text;
+    // The selected trial carries no pattern figures: "Pattern not measured." and the link.
+    in property <bool> pattern-missing: false;
+    // The pattern of the selected trial is being measured.
+    in property <bool> pattern-measuring: false;
+    // The longest trial note that is kept, in characters; set by the Rust side.
+    in property <int> note-limit: 0;
+
+    // Selects the trial with this number and previews it on the stone; the selected one again
+    // clears the selection and puts the real design back.
+    callback select(int);
+    // Brings the selected trial's design back, as one undo step.
+    callback restore();
+    // Opens the Compare window with the selected trial and the design now.
+    callback compare();
+    // Keeps the selected trial's design as the Baseline.
+    callback set-as-baseline();
+    // Opens the variant save for the selected trial's design.
+    callback save-as-variant();
+    // Removes the selected trial.
+    callback delete();
+    // Flips the star of the trial with this number.
+    callback toggle-star(int);
+    // The field's text: what is typed, else the stored note. Rust writes it.
+    in-out property <string> note-text;
+    // Why the typed note was refused, "" when it was not.
+    in property <string> note-problem;
+    // The cutter typed in the field.
+    callback note-typed(string);
+    // The trial's number as text and the note. Answers "" when it is kept, else the sentence
+    // why not.
+    callback commit-trial-note(string, string) -> string;
+    // The cutter picked an entry of `sort-options`.
+    callback sort-changed(int);
+    // The "Record Every Change" box was ticked or cleared.
+    callback record-every-change-toggled(bool);
+    // Keeps the design as it is now as a trial (the button, Ctrl+Shift+K, the palette).
+    callback keep-trial();
+    // Scores the trials that were scored in another material, with other optics, under another
+    // crystal axis, or not at all, under the design's material, optics and axis.
+    callback rescore();
+    // Traces the pattern of the selected trial (and of the Baseline's design) under the grading tray.
+    callback measure-pattern();
+}

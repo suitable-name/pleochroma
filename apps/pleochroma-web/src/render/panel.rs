@@ -9,14 +9,23 @@
 use super::live;
 use crate::{
     AppWindow, RenderModel,
-    app::{Ctx, persist::schedule_save, state::WebApp},
-    editor::guide::raise,
+    app::{
+        Ctx,
+        diagnostics::console_warn,
+        persist::schedule_save,
+        push::{MessageKind, show_message},
+        state::WebApp,
+    },
+    editor::guide::check_progress,
     io::{IncomingFile, open_files},
+    platform::{FileRequest, files},
 };
-use pleochroma::render_setup::inclusion_scale;
 use pleochroma_web_core::{
-    guide_events::changed_effects,
-    settings::{RenderSettings, render_material_biaxial_text, render_material_is_biaxial},
+    advanced_in_use,
+    settings::{
+        AxisSwitches, LightSwitches, RenderSettings, render_material_biaxial_text,
+        render_material_is_biaxial,
+    },
 };
 use slint::ComponentHandle;
 
@@ -48,44 +57,27 @@ pub(super) fn push_panel(ui: &AppWindow, app: &WebApp) {
     model.set_bounces(settings.max_bounces.cast_signed());
     model.set_engine(settings.engine);
     model.set_ray_taps(settings.ray_taps);
-    model.set_ray_fire(settings.ray_fire);
+    model.set_ray_fire(settings.light.ray_fire);
     model.set_target_spp(settings.target_spp.cast_signed());
     model.set_denoise(settings.denoise);
-    model.set_frosted_girdle(settings.frosted_girdle);
     model.set_link_material(settings.link_material);
-    model.set_c_axis_override(settings.c_axis_override);
+    model.set_c_axis_override(settings.axis.c_axis_override);
     model.set_c_axis_tilt_deg(settings.c_axis_tilt_deg);
     model.set_c_axis_azimuth_deg(settings.c_axis_azimuth_deg);
-    model.set_c_axis_second_on(settings.c_axis_second_on);
+    model.set_c_axis_second_on(settings.axis.c_axis_second_on);
     model.set_c_axis_second_deg(settings.c_axis_second_deg);
-    model.set_inclusion_sigma_s(settings.inclusion_sigma_s);
-    model.set_inclusion_position(inclusion_scale::sigma_s_to_position(
-        settings.inclusion_sigma_s,
-    ));
-    model.set_edge_rounding(settings.edge_rounding_radius);
     model.set_stone_width_mm(settings.stone_width_mm);
-    model.set_use_hdr(settings.use_hdr);
+    model.set_use_hdr(settings.light.use_hdr);
     model.set_hdr_yaw_deg(settings.hdr_yaw_deg);
-    model.set_hdr_follows_camera(settings.hdr_follows_camera);
+    model.set_hdr_follows_camera(settings.light.hdr_follows_camera);
     model.set_gpu_enabled(settings.gpu_enabled);
+    model.set_advanced_in_use(advanced_in_use::render(settings));
 }
 
 /// `settings` with the panel's values (sanitised).
 fn read_panel(ui: &AppWindow, settings: &RenderSettings) -> RenderSettings {
     let model = ui.global::<RenderModel>();
     let unsigned = |value: i32| u32::try_from(value).unwrap_or(0);
-    // The coefficient follows the slider only when the slider moved: an untouched panel keeps
-    // the stored value exactly (a stored value above the slider's top would otherwise be pulled
-    // down to it by any other edit).
-    let position = model.get_inclusion_position();
-    let inclusion_sigma_s =
-        if (position - inclusion_scale::sigma_s_to_position(settings.inclusion_sigma_s)).abs()
-            > 1e-6
-        {
-            inclusion_scale::position_to_sigma_s(position)
-        } else {
-            settings.inclusion_sigma_s
-        };
     RenderSettings {
         exposure: model.get_exposure(),
         light_yaw_deg: model.get_light_yaw_deg(),
@@ -95,20 +87,24 @@ fn read_panel(ui: &AppWindow, settings: &RenderSettings) -> RenderSettings {
         max_bounces: unsigned(model.get_bounces()),
         engine: model.get_engine(),
         ray_taps: model.get_ray_taps(),
-        ray_fire: model.get_ray_fire(),
+        light: LightSwitches {
+            ray_fire: model.get_ray_fire(),
+            use_hdr: model.get_use_hdr(),
+            // Set below, by `with_hdr_follow`.
+            hdr_follows_camera: settings.light.hdr_follows_camera,
+        },
         target_spp: unsigned(model.get_target_spp()),
         denoise: model.get_denoise(),
-        frosted_girdle: model.get_frosted_girdle(),
         link_material: model.get_link_material(),
-        c_axis_override: model.get_c_axis_override(),
+        axis: AxisSwitches {
+            c_axis_override: model.get_c_axis_override(),
+            c_axis_second_on: model.get_c_axis_second_on(),
+            show_crystal_axis: settings.axis.show_crystal_axis,
+        },
         c_axis_tilt_deg: model.get_c_axis_tilt_deg(),
         c_axis_azimuth_deg: model.get_c_axis_azimuth_deg(),
-        c_axis_second_on: model.get_c_axis_second_on(),
         c_axis_second_deg: model.get_c_axis_second_deg(),
-        inclusion_sigma_s,
-        edge_rounding_radius: model.get_edge_rounding(),
         stone_width_mm: model.get_stone_width_mm(),
-        use_hdr: model.get_use_hdr(),
         hdr_yaw_deg: model.get_hdr_yaw_deg(),
         gpu_enabled: model.get_gpu_enabled(),
         ..settings.clone()
@@ -123,22 +119,38 @@ fn on_edited(ctx: &Ctx) {
     let Some(ui) = ctx.ui.upgrade() else {
         return;
     };
-    let (denoise_changed, gpu_enabled_changed, gpu_enabled, effects) = {
+    let (denoise_changed, gpu_enabled_changed, gpu_enabled, link_changed, map_switched) = {
         let mut app = ctx.state.borrow_mut();
         let next = read_panel(&ui, &app.settings);
+        let map_switched = next.light.use_hdr != app.settings.light.use_hdr;
         let denoise_changed = next.denoise != app.settings.denoise;
         let gpu_enabled_changed = next.gpu_enabled != app.settings.gpu_enabled;
+        let link_changed = next.link_material != app.settings.link_material;
         let gpu_enabled = next.gpu_enabled;
-        let effects = changed_effects(&app.settings, &next);
         app.settings = next;
-        (denoise_changed, gpu_enabled_changed, gpu_enabled, effects)
+        (
+            denoise_changed,
+            gpu_enabled_changed,
+            gpu_enabled,
+            link_changed,
+            map_switched,
+        )
     };
+    // Switching the map on or off is a choice of map: a lighting still on its way keeps it.
+    if map_switched {
+        super::design_lighting::picked_map(super::design_lighting::opening_mark());
+    }
+    // A stored change may be the renderer the Render view shows, which a goal reads.
+    check_progress(ctx);
     push_panel(&ui, &ctx.state.borrow());
     schedule_save(ctx);
-    // The stone effects a lesson step may wait for, once the setting is in.
-    for event in effects {
-        raise(ctx, event);
+    if link_changed {
+        // The Stone tab's Crystal Axis card says whether the picture follows the design.
+        crate::editor::inspector::refresh(ctx);
     }
+    // The Crystal Axis overlay and the HUD's Axis figure follow the Render Settings' material,
+    // its Crystal Axis override and the link switch.
+    crate::views::axis_overlay::refresh(ctx);
     if denoise_changed {
         live::denoise_setting_changed(ctx);
     }
@@ -147,23 +159,36 @@ fn on_edited(ctx: &Ctx) {
     }
 }
 
-/// "Load HDR environment...": the picker, filtered to `.hdr`, into the app's own
+/// "Load HDR Map...": the picker, filtered to `.hdr`, into the app's own
 /// file loading (`io::open_files`, which checks the browser caps and keeps the map).
 fn load_hdr(ctx: &Ctx) {
     let ctx = ctx.clone();
-    wasm_bindgen_futures::spawn_local(async move {
-        let Some(handle) = rfd::AsyncFileDialog::new()
-            .add_filter("Radiance HDR Environment Map (.hdr)", &["hdr"])
-            .pick_file()
-            .await
-        else {
+    let asked = super::design_lighting::opening_mark();
+    crate::platform::spawn_local(async move {
+        let request = FileRequest {
+            label: "Radiance HDR Map (.hdr)".to_owned(),
+            extensions: vec!["hdr".to_owned()],
+            multiple: false,
+        };
+        let picked = match files::pick(request).await {
+            Ok(picked) => picked,
+            Err(error) => {
+                console_warn(&format!("the file picker failed: {error}"));
+                return;
+            }
+        };
+        let Some(picked) = picked.into_iter().next() else {
             return;
         };
-        let file = IncomingFile {
-            name: handle.file_name(),
-            bytes: handle.read().await,
-        };
-        open_files(&ctx, vec![file]);
+        let name = picked.name.clone();
+        match picked.read().await {
+            Ok(bytes) => open_files(&ctx, vec![IncomingFile { name, bytes }], asked),
+            Err(_) => show_message(
+                &ctx,
+                MessageKind::Error,
+                &format!("Could not read the file \"{name}\"."),
+            ),
+        }
     });
 }
 

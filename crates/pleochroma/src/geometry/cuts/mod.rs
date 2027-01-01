@@ -15,11 +15,14 @@ mod database_angles;
 mod emerald;
 mod error;
 mod facet_spec;
+pub(in crate::geometry) mod gear;
+pub use gear::{GearAngleError, MAX_GEAR_TEETH};
 mod round_brilliant;
 #[cfg(test)]
 mod tests;
 
-pub use asc_schedule::normals_coincide;
+pub use asc_schedule::{AscPlaneError, AscPlanes, PlaneOwner, normals_coincide};
+pub use database_angles::DatabaseAnglesError;
 pub use error::CutError;
 pub use facet_spec::FacetSpec;
 pub use round_brilliant::STANDARD_ROUND_BRILLIANT_GIRDLE_FACETS;

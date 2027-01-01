@@ -43,52 +43,56 @@ fn oriented_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx >= arrayLength(&oriented_cases)) {
         return;
     }
-    let c = oriented_cases[idx];
+    let header = oriented_cases[idx].header;
+    let haze = oriented_cases[idx].haze;
+    let u = oriented_cases[idx].u;
     let m = OrientedMedium(
-        c.header.x, c.haze.x, c.haze.y, c.haze.z,
-        c.dir0, c.dir1, c.dir2, c.dir3,
-        c.par0, c.par1, c.par2, c.par3,
+        header.x, haze.x, haze.y, haze.z,
+        oriented_cases[idx].dir0, oriented_cases[idx].dir1,
+        oriented_cases[idx].dir2, oriented_cases[idx].dir3,
+        oriented_cases[idx].par0, oriented_cases[idx].par1,
+        oriented_cases[idx].par2, oriented_cases[idx].par3,
     );
-    let w_i = c.w_i.xyz;
-    let w_o = c.w_o.xyz;
+    let w_i = oriented_cases[idx].w_i.xyz;
+    let w_o = oriented_cases[idx].w_o.xyz;
     let base = idx * 65u;
 
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        oriented_out[base + k] = ori_sigma_s(m, w_i, c.lambdas[k]);
+        RAY_LAMBDAS[k] = oriented_cases[idx].lambdas[k];
+    }
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        oriented_out[base + k] = ori_sigma_s(m, w_i, RAY_LAMBDAS[k]);
     }
 
-    var per_channel: array<f32, 8> = array<f32, 8>();
-    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        per_channel[k] = 0.0;
-    }
-    let hero_phase = ori_channel_phases(m, c.lambdas, w_i, w_o, &per_channel);
+    let hero_phase = ori_channel_phases(m, w_i, w_o);
     oriented_out[base + 8u] = hero_phase;
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        oriented_out[base + 9u + k] = per_channel[k];
+        oriented_out[base + 9u + k] = ORI_PHASE[k];
     }
 
-    let sampled = ori_sample_direction(m, w_i, c.lambdas[0], c.u.x, c.u.y, c.u.z);
+    let sampled = ori_sample_direction(m, w_i, RAY_LAMBDAS[0], u.x, u.y, u.z);
     oriented_out[base + 17u] = sampled.x;
     oriented_out[base + 18u] = sampled.y;
     oriented_out[base + 19u] = sampled.z;
 
-    var stokes: array<vec4<f32>, 8> = c.stokes_in;
-    var path_pdf: array<f32, 8> = c.path_pdf_in;
-    let result = maybe_scatter_oriented(
-        m, c.lambdas, c.alphas, w_i, c.haze.w, c.header.y, c.header.z, &stokes, &path_pdf,
-    );
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        RAY_STOKES[k] = oriented_cases[idx].stokes_in[k];
+        RAY_PATH_PDF[k] = oriented_cases[idx].path_pdf_in[k];
+        SEG_ALPHAS[k] = oriented_cases[idx].alphas[k];
+    }
+    let result = maybe_scatter_oriented(m, w_i, haze.w, header.y, header.z);
     oriented_out[base + 20u] = f32(result.scattered);
     oriented_out[base + 21u] = result.t_free;
     oriented_out[base + 22u] = result.new_dir.x;
     oriented_out[base + 23u] = result.new_dir.y;
     oriented_out[base + 24u] = result.new_dir.z;
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        oriented_out[base + 25u + k * 4u + 0u] = stokes[k].x;
-        oriented_out[base + 25u + k * 4u + 1u] = stokes[k].y;
-        oriented_out[base + 25u + k * 4u + 2u] = stokes[k].z;
-        oriented_out[base + 25u + k * 4u + 3u] = stokes[k].w;
+        oriented_out[base + 25u + k * 4u + 0u] = RAY_STOKES[k].x;
+        oriented_out[base + 25u + k * 4u + 1u] = RAY_STOKES[k].y;
+        oriented_out[base + 25u + k * 4u + 2u] = RAY_STOKES[k].z;
+        oriented_out[base + 25u + k * 4u + 3u] = RAY_STOKES[k].w;
     }
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        oriented_out[base + 57u + k] = path_pdf[k];
+        oriented_out[base + 57u + k] = RAY_PATH_PDF[k];
     }
 }

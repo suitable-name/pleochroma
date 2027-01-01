@@ -6,9 +6,11 @@ pub(in crate::gui::editor) mod field;
 mod present;
 mod worker;
 
-pub(in crate::gui::editor) use export_wait::details_then;
-#[cfg(feature = "ui-harness")]
-pub(in crate::gui) use worker::holds_database;
+use worker::trace_for;
+
+pub(in crate::gui::editor) use export_wait::{SheetTrace, details_then};
+pub(in crate::gui::editor) use worker::{carry_over, note_solved};
 pub(in crate::gui) use worker::{
-    design_changed, design_cleared, latest, note_solved, release_window_state, setup, when_ready,
+    Admission, DesignKey, Settled, WaitEnd, WaitFor, admission_for, design_changed, design_cleared,
+    latest, latest_for, listen_for_saves, release_window_state, setup, when_settled,
 };

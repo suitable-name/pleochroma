@@ -1,7 +1,10 @@
 import { SpinBox, ComboBox, CheckBox, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { RenderModel } from "render_model.slint";
+import { OpticalModel } from "../models/optical_model.slint";
 import { Pills } from "render_settings_panel.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { StillJobsModel } from "still_jobs.slint";
 
 // One labelled row.
 component Row inherits HorizontalLayout {
@@ -17,9 +20,9 @@ component Row inherits HorizontalLayout {
     @children
 }
 
-// File > Export PNG: size, samples, color space and denoise, then a progress bar with
-// Cancel while the export renders on the render Workers (`src/render/export.rs`). Covers
-// the window; the live render pauses meanwhile.
+// File > Export PNG: size, samples, color space, denoise and the optional optical diagnostics,
+// then a progress bar with Cancel while the export renders on the render Workers
+// (`src/render/export.rs`). Covers the window; the live render pauses meanwhile.
 export component ExportDialog inherits Rectangle {
     background: Theme.overlay-backdrop;
 
@@ -77,6 +80,7 @@ export component ExportDialog inherits Rectangle {
                     maximum: 4096;
                     step-size: 64;
                     value <=> RenderModel.export-long-edge;
+                    accessible-label: "Long Edge (px)";
                     edited => { RenderModel.export-edited(); }
                 }
             }
@@ -95,6 +99,7 @@ export component ExportDialog inherits Rectangle {
                     maximum: 4096;
                     step-size: 16;
                     value <=> RenderModel.export-spp;
+                    accessible-label: "Samples per Pixel";
                     edited => { RenderModel.export-edited(); }
                 }
             }
@@ -118,6 +123,7 @@ export component ExportDialog inherits Rectangle {
                     enabled: !RenderModel.export-running;
                     model: ["sRGB", "Display P3", "Rec.2020"];
                     current-index <=> RenderModel.export-color-space;
+                    accessible-label: "Color Space";
                     selected => { RenderModel.export-edited(); }
                 }
             }
@@ -126,6 +132,12 @@ export component ExportDialog inherits Rectangle {
                 text: "Denoise (the live view's filter)";
                 checked <=> RenderModel.export-denoise;
                 toggled => { RenderModel.export-edited(); }
+            }
+            if RenderModel.engine == 0: CheckBox {
+                enabled: !RenderModel.export-running;
+                text: "Include Optical Diagnostics (4 Samples/Pixel)";
+                accessible-description: "Adds the diagnostic picture and its companion legend file to the export.";
+                checked <=> OpticalModel.include-still;
             }
 
             if RenderModel.export-running || RenderModel.export-status != "": VerticalLayout {
@@ -160,6 +172,19 @@ export component ExportDialog inherits Rectangle {
                 if !RenderModel.export-running: Button {
                     text: "Close";
                     clicked => { RenderModel.export-close(); }
+                }
+                if !RenderModel.export-running: Rectangle {
+                    border-width: GuideModel.highlight-target == "add_to_queue_button" ? 2px : 0px;
+                    border-color: Theme.accent-cyan;
+                    border-radius: Theme.radius-sm;
+                    HorizontalLayout {
+                        padding: 2px;
+                        Button {
+                            text: "Add to Queue";
+                            enabled: GuideModel.allows-file-ops();
+                            clicked => { StillJobsModel.add-to-queue(); }
+                        }
+                    }
                 }
                 if !RenderModel.export-running: Button {
                     text: "Export";

@@ -1,6 +1,7 @@
 import { Theme } from "../../theme.slint";
-import { KitIcon, KitIcons, KitCard } from "../kit/kit.slint";
+import { KitIcon, KitIcons, KitCard, WrapText } from "../kit/kit.slint";
 import { DataRow } from "../../models/material_reference.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // Shared pieces of the Material Reference window.
 
@@ -14,15 +15,6 @@ export global RefStyle {
     // A number or text that is not recorded.
     public pure function is_missing(t: string) -> bool {
         return t == "" || t == "\u{2014}";
-    }
-
-    // An index with four decimals ("1.7408"); `Math.round` keeps the f32 noise out of the text.
-    public pure function four_decimals(v: float) -> string {
-        let r = Math.round(v * 10000);
-        let whole = Math.floor(r / 10000);
-        let frac = r - whole * 10000;
-        let pad = frac < 10 ? "000" : (frac < 100 ? "00" : (frac < 1000 ? "0" : ""));
-        return whole + "." + pad + frac;
     }
 }
 
@@ -77,7 +69,7 @@ export component RefPill inherits Rectangle {
     accessible-role: AccessibleRole.text;
     accessible-label: root.text;
     accessible-description: root.hint;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     pill_text := Text {
         x: 10px;
         height: parent.height;
@@ -86,28 +78,6 @@ export component RefPill inherits Rectangle {
         font-weight: 600;
         color: root.highlight ? Theme.accent-cyan : Theme.text-secondary;
         vertical-alignment: center;
-    }
-}
-
-// Wrapped text that reports its wrapped height. A `Text` with `wrap` inside a layout is measured
-// before the layout has given it its width, so a card around it comes out too short; this wrapper
-// fixes the text's width to its own and takes its height from the text.
-export component WrapText inherits Rectangle {
-    in property <string> text;
-    in property <length> font-size: 12px;
-    in property <int> font-weight: 400;
-    in property <brush> ink: Theme.text-primary;
-
-    height: wrapped.preferred-height;
-    wrapped := Text {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        text: root.text;
-        font-size: root.font-size;
-        font-weight: root.font-weight;
-        color: root.ink;
-        wrap: word-wrap;
     }
 }
 
@@ -145,7 +115,7 @@ export component RefDataRow inherits VerticalLayout {
         Rectangle {
             horizontal-stretch: 1;
             height: value_text.preferred-height;
-            if root.item.tooltip != "": Tooltip { text: @markdown("\{root.item.tooltip}"); }
+            if root.item.tooltip != "": Tooltip { TooltipText { text: @markdown("\{root.item.tooltip}"); } }
             value_text := Text {
                 x: 0px;
                 y: 0px;
@@ -180,7 +150,7 @@ export component RefDataRow inherits VerticalLayout {
             horizontal-stretch: 1;
             text: "Sources differ: " + root.item.note;
             font-size: 10px;
-            ink: Theme.accent-amber;
+            text_color: Theme.accent-amber;
         }
     }
 }

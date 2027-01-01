@@ -11,12 +11,15 @@ export global FacetingMachineModel {
     // The distance in millimetres of the line of the dop arm from the lap centre. 0 means the arm
     // points at the lap centre.
     in-out property <float> mast_distance_mm: 0.0;
+    // The cutter chose "Mast to the Side": its slider stays, also while it passes zero. Rust ends it
+    // when the numbers are loaded or reset.
+    in-out property <bool> mast_aside: false;
     // The contact radii of the last polishing pass, in millimetres.
     in-out property <float> sweep_inner_mm: 40.0;
     in-out property <float> sweep_outer_mm: 80.0;
     // The sweep as a name: 0 Narrow, 1 Typical, 2 Wide, 3 Custom. Rust keeps it in step with the
     // two radii.
-    in-out property <int> sweep_preset: 1;
+    in property <int> sweep_preset: 1;
     // The scratch angles the sweep gives, as one plain line ("Scratches run 0 to 18 degrees from
     // the girdle."). Rust writes it after every change.
     in property <string> angles_text: "";

@@ -1,7 +1,7 @@
 //! Machine-readable record of one harness run.
 //!
 //! The report helpers in `common` and the phase modules feed every ULP comparison and
-//! every Tier 3 image comparison into a process-global recorder as they print it, the named
+//! every Tier 3 image comparison into the run recorder as they print it, the named
 //! checks without ULP statistics (layout echoes, RNG bit-exactness, determinism runs, polyhedron,
 //! tools, chunking, wavefront, specialisation, event wavefront, exit collection) go through
 //! [`record_check`], and `main` adds one pass/fail entry per check group. When `--json <path>` was given,
@@ -14,85 +14,21 @@
 //! The JSON is written by hand: the example deliberately takes no serialisation
 //! dependency (the crate's near-zero-dependency policy).
 
-use std::{
-    fmt::Write as _,
-    path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+use std::{fmt::Write as _, path::Path};
+
+use pleochroma::renderer::gpu::{
+    estimator_check::{FurnaceResult, ImageComparisonResult},
+    self_check_error::SelfCheck,
 };
 
-use pleochroma::renderer::gpu::estimator_check::{
-    FurnaceComponents, FurnaceResult, ImageComparisonResult,
+// The command line, the check verdict and the JSON literals need no GPU: they live in the
+// library (`pleochroma::renderer::harness_summary`), where the normal `cargo test` runs their
+// tests.
+pub use pleochroma::renderer::harness_summary::{USAGE, check_verdict, parse_cli};
+use pleochroma::renderer::{
+    harness_record::HARNESS_SCHEMA,
+    harness_summary::{UlpTuple, checks_array_json, json_string, ulp_tuple_invariant},
 };
-
-/// Usage text printed after a command-line error.
-pub const USAGE: &str = "usage: gpu_equivalence_harness [--transport-regressions] [--json <path> --date <YYYY-MM-DD>]\n  \
-     --transport-regressions   run only the focused transport regression checks\n  \
-     --json <path>   write a machine-readable run summary to <path>\n  \
-     --date <date>   run date recorded in that summary (required with --json; the harness \
-     never reads the clock)";
-
-/// Parsed command line.
-#[derive(Debug, Default)]
-pub struct CliOptions {
-    /// Where to write the JSON summary, if requested.
-    pub json_path: Option<PathBuf>,
-    /// The run date recorded in the summary (`YYYY-MM-DD`); present exactly when
-    /// `json_path` is.
-    pub date: Option<String>,
-    /// Run the focused transport regression suite rather than the full harness.
-    pub transport_regressions: bool,
-}
-
-/// Parses the harness's command line (without the program name).
-///
-/// `--json <path>` and `--date <YYYY-MM-DD>` must be given together or not at all, so a
-/// committed summary always carries the date of the run it records.
-///
-/// # Errors
-///
-/// Returns a one-line message for an unknown argument, a missing value, a malformed date,
-/// or an unpaired `--json` / `--date`.
-pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions, String> {
-    let mut options = CliOptions::default();
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--transport-regressions" => options.transport_regressions = true,
-            "--json" => {
-                let path = args.next().ok_or("--json needs a path")?;
-                options.json_path = Some(PathBuf::from(path));
-            }
-            "--date" => {
-                let date = args.next().ok_or("--date needs a YYYY-MM-DD value")?;
-                if !is_iso_date(&date) {
-                    return Err(format!("--date must look like YYYY-MM-DD, got `{date}`"));
-                }
-                options.date = Some(date);
-            }
-            other => return Err(format!("unknown argument `{other}`")),
-        }
-    }
-    if options.json_path.is_some() && options.date.is_none() {
-        return Err("--json needs --date <YYYY-MM-DD>".to_owned());
-    }
-    if options.json_path.is_none() && options.date.is_some() {
-        return Err("--date only applies together with --json".to_owned());
-    }
-    Ok(options)
-}
-
-/// Whether `text` has the shape `YYYY-MM-DD` (digits and two dashes; not a calendar check).
-fn is_iso_date(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == 10
-        && bytes.iter().enumerate().all(|(index, byte)| {
-            if index == 4 || index == 7 {
-                *byte == b'-'
-            } else {
-                byte.is_ascii_digit()
-            }
-        })
-}
 
 /// Which family of ULP comparisons a record belongs to; the summary reports the maximum
 /// genuine ULP per family.
@@ -166,8 +102,15 @@ struct ImageRecord {
     over_3_sigma_expected_fraction: f64,
     max_abs_z: f64,
     largest_cluster: u64,
+    /// The XYZ components (0 = X, 1 = Y, 2 = Z) whose own comparison fails.
+    failing_channels: Vec<usize>,
     passed: bool,
 }
+
+mod json;
+mod verdict_tree;
+use json::identity_json;
+use verdict_tree::Probe;
 
 /// One check group's verdict.
 struct GroupRecord {
@@ -175,6 +118,10 @@ struct GroupRecord {
     passed: bool,
     /// The panic message when the group ended in a panic instead of a verdict.
     panic: Option<String>,
+    /// The text of the [`SelfCheckError`](pleochroma::renderer::gpu::self_check_error::SelfCheckError)
+    /// when a self-check of the group could not produce a measurement (naming the check).
+    error: Option<String>,
+    children: Vec<Probe>,
 }
 
 /// One check recorded by name: a layout echo, an RNG comparison, a determinism run and the like,
@@ -190,12 +137,11 @@ struct CheckRecord {
 /// listed in the JSON and on the verdict line and never counts as a pass.
 struct SkippedRecord {
     name: String,
-    reason: &'static str,
+    reason: String,
 }
 
 /// The reason of a check that needs the `stone-shadow` cargo feature.
-#[cfg(not(feature = "stone-shadow"))]
-pub const NO_STONE_SHADOW: &str = "built without the stone-shadow feature";
+const NO_STONE_SHADOW: &str = "built without the stone-shadow feature";
 
 /// One energy anchor with its existing-output contribution diagnostics.
 struct FurnaceRecord {
@@ -204,20 +150,38 @@ struct FurnaceRecord {
     passed: bool,
 }
 
-/// Everything recorded so far in this process.
-struct Recorder {
+/// Everything recorded so far in this run. The run owns one and hands it down by `&mut` to every
+/// check and to every `record_*` function: there is no process-wide recorder.
+pub struct Recorder {
     ulp: Vec<UlpRecord>,
     images: Vec<ImageRecord>,
     groups: Vec<GroupRecord>,
     furnaces: Vec<FurnaceRecord>,
     checks: Vec<CheckRecord>,
     skipped: Vec<SkippedRecord>,
+    pending: Vec<Probe>,
     /// The distinct adapter labels the production frame renderers of the run picked.
     frame_renderer_adapters: Vec<String>,
+    /// The distinct stage-end lists (`8,16`; empty for one dispatch) those renderers ran with.
+    frame_renderer_stage_ends: Vec<String>,
 }
 
 impl Recorder {
-    const fn new() -> Self {
+    /// Notes the adapter and the stage ends of one production frame renderer, once per distinct
+    /// value, so the JSON shows which kernel layout (staged or single) was qualified.
+    fn note_frame_renderer(&mut self, label: &str, stage_ends: &[u32]) {
+        let ends = stage_ends.iter().map(u32::to_string).collect::<Vec<_>>();
+        for (known, value) in [
+            (&mut self.frame_renderer_adapters, label.to_owned()),
+            (&mut self.frame_renderer_stage_ends, ends.join(",")),
+        ] {
+            if !known.contains(&value) {
+                known.push(value);
+            }
+        }
+    }
+
+    pub const fn new() -> Self {
         Self {
             ulp: Vec::new(),
             images: Vec::new(),
@@ -225,7 +189,9 @@ impl Recorder {
             furnaces: Vec::new(),
             checks: Vec::new(),
             skipped: Vec::new(),
+            pending: Vec::new(),
             frame_renderer_adapters: Vec::new(),
+            frame_renderer_stage_ends: Vec::new(),
         }
     }
 
@@ -254,9 +220,11 @@ impl Recorder {
         } else {
             "ALL EXECUTED CHECKS PASSED"
         };
-        if !passed {
-            return "FAILED -- see diagnostics above".to_owned();
-        }
+        let suite = if passed && self.complete() {
+            suite
+        } else {
+            "FAILED"
+        };
         let mut line = format!(
             "{suite}: {} groups, {} named checks, {} ULP checks, {} image comparisons, {} furnace anchors",
             self.groups.len(),
@@ -281,8 +249,18 @@ impl Recorder {
         line
     }
 
+    fn complete(&self) -> bool {
+        !self.groups.is_empty()
+            && self.groups.iter().all(|group| group.passed)
+            && self.pending.is_empty()
+            && self.skipped.is_empty()
+    }
+
     /// The whole summary document.
     fn to_json(&self, header: &RunHeader<'_>, passed: bool) -> String {
+        let complete = self.complete();
+        let passed = passed && complete;
+        let qualified = report_qualified(header.suite, passed, complete, build_status());
         let groups: Vec<String> = self
             .groups
             .iter()
@@ -291,10 +269,15 @@ impl Recorder {
                     .panic
                     .as_deref()
                     .map_or_else(|| "null".to_owned(), json_string);
+                let error = g
+                    .error
+                    .as_deref()
+                    .map_or_else(|| "null".to_owned(), json_string);
+                let children = g.children.iter().map(Probe::json).collect::<Vec<_>>().join(", ");
+                let passing = g.children.iter().filter(|probe| probe.passed()).count();
                 format!(
-                    "    {{ \"name\": {}, \"passed\": {}, \"panic\": {panic} }}",
-                    json_string(g.name),
-                    g.passed
+                    "    {{ \"name\": {}, \"passed\": {}, \"panic\": {panic}, \"error\": {error}, \"probe_count\": {}, \"passed_probes\": {passing}, \"children\": [{children}] }}",
+                    json_string(g.name), g.passed, g.children.len(),
                 )
             })
             .collect();
@@ -305,7 +288,7 @@ impl Recorder {
                 format!(
                     "    {{ \"name\": {}, \"reason\": {} }}",
                     json_string(&s.name),
-                    json_string(s.reason)
+                    json_string(&s.reason)
                 )
             })
             .collect();
@@ -314,26 +297,40 @@ impl Recorder {
             .iter()
             .map(|label| json_string(label))
             .collect();
+        let frame_stage_ends: Vec<String> = self
+            .frame_renderer_stage_ends
+            .iter()
+            .map(|ends| json_string(ends))
+            .collect();
         let staged_env = std::env::var("PLEOCHROMA_STAGED")
             .ok()
             .map_or_else(|| "null".to_owned(), |value| json_string(&value));
-        let checks: Vec<String> = self.checks.iter().map(CheckRecord::to_json).collect();
+        let check_rows: Vec<(String, u64, bool)> = self
+            .checks
+            .iter()
+            .map(|c| (c.name.clone(), c.comparisons, c.passed))
+            .collect();
+        let checks = checks_array_json(&check_rows);
         let tiers: Vec<String> = UlpTier::ALL.iter().map(|&t| self.tier_json(t)).collect();
         let ulp_checks: Vec<String> = self.ulp.iter().map(UlpRecord::to_json).collect();
         let images: Vec<String> = self.images.iter().map(ImageRecord::to_json).collect();
         let furnaces: Vec<String> = self.furnaces.iter().map(FurnaceRecord::to_json).collect();
+        let identity = identity_json(header);
         format!(
-            "{{\n  \"schema\": 2,\n  \"date\": {},\n  \"build_id\": {},\n  \"adapter\": {},\n  \
-             \"frame_renderer_adapters\": [{}],\n  \"pleochroma_staged_env\": {staged_env},\n  \"suite\": {},\n  \
-             \"passed\": {passed},\n  \"skipped_checks\": [\n{}\n  ],\n  \"checks\": [\n{}\n  ],\n  \"groups\": [\n{}\n  ],\n  \"tiers\": {{\n{}\n  }},\n  \
+            "{{\n  \"schema\": {HARNESS_SCHEMA},\n  \"date\": {},\n  \"build_id\": {},\n  \"adapter\": {},\n{identity}  \
+             \"frame_renderer_adapters\": [{}],\n  \"frame_renderer_stage_ends\": [{}],\n  \"pleochroma_staged_env\": {staged_env},\n  \"suite\": {},\n  \
+             \"passed\": {passed},\n  \"qualified\": {qualified},\n  \"shader_diagnostic\": {},\n  \"numerical_dependency_verified\": {},\n  \"skipped_checks\": [\n{}\n  ],\n  \"checks\": {},\n  \"groups\": [\n{}\n  ],\n  \"tiers\": {{\n{}\n  }},\n  \
              \"ulp_checks\": [\n{}\n  ],\n  \"image_comparisons\": [\n{}\n  ],\n  \"furnace_components\": [\n{}\n  ]\n}}\n",
             json_string(header.date),
             json_string(header.build_id),
             json_string(header.adapter),
             frame_adapters.join(", "),
+            frame_stage_ends.join(", "),
             json_string(header.suite),
+            pleochroma::SHADER_DIAGNOSTIC,
+            pleochroma::NUMERICAL_DEPENDENCY_VERIFIED,
             skipped.join(",\n"),
-            checks.join(",\n"),
+            checks,
             groups.join(",\n"),
             tiers.join(",\n"),
             ulp_checks.join(",\n"),
@@ -343,138 +340,21 @@ impl Recorder {
     }
 }
 
-impl CheckRecord {
-    fn to_json(&self) -> String {
-        format!(
-            "    {{ \"name\": {}, \"comparisons\": {}, \"passed\": {} }}",
-            json_string(&self.name),
-            self.comparisons,
-            self.passed
-        )
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::new()
     }
-}
-
-impl FurnaceRecord {
-    fn to_json(&self) -> String {
-        let r = &self.result;
-        let components = r
-            .gpu_components
-            .as_ref()
-            .map_or_else(|| "null".to_owned(), components_json);
-        format!(
-            "    {{ \"label\": {}, \"passed\": {}, \"analytic_target\": {}, \"cpu_mean\": {}, \
-             \"gpu_mean\": {}, \"cpu_relative_error\": {}, \"gpu_relative_error\": {}, \
-             \"cpu_gpu_z\": [{}, {}, {}], \"decomposition\": {} }}",
-            json_string(&self.label),
-            self.passed,
-            xyz_json(r.analytic_target.to_array()),
-            xyz_json(r.cpu_mean.to_array()),
-            xyz_json(r.gpu_mean.to_array()),
-            json_number(f64::from(r.cpu_relative_error)),
-            json_number(f64::from(r.gpu_relative_error)),
-            json_number(r.cpu_gpu_z[0]),
-            json_number(r.cpu_gpu_z[1]),
-            json_number(r.cpu_gpu_z[2]),
-            components,
-        )
-    }
-}
-
-fn xyz_json(xyz: [f32; 3]) -> String {
-    format!(
-        "[{}, {}, {}]",
-        json_number(f64::from(xyz[0])),
-        json_number(f64::from(xyz[1])),
-        json_number(f64::from(xyz[2]))
-    )
-}
-
-fn components_json(c: &FurnaceComponents) -> String {
-    let samples: Vec<String> = c.samples.iter().map(|sample| {
-        let continuation = sample.continuation_xyz.map_or_else(|| "null".to_owned(), |v| xyz_json(v.to_array()));
-        let residual = sample.residual_xyz.map_or_else(|| "null".to_owned(), |v| xyz_json(v.to_array()));
-        format!("{{ \"reason\": {}, \"pixel\": {}, \"sample\": {}, \"final_xyz\": {}, \"continuation_xyz\": {}, \"residual_xyz\": {} }}",
-            json_string(sample.reason), sample.pixel, sample.sample, xyz_json(sample.final_xyz.to_array()), continuation, residual)
-    }).collect();
-    format!(
-        "{{ \"diagnostic_only\": true, \"residual_includes_integration_roundoff\": true, \
-         \"continuation_includes_surface_nee\": true, \"residual_estimates\": \"hg_scatter_nee\", \
-         \"expected_samples\": {}, \"valid_samples\": {}, \"malformed_buffers\": {}, \
-         \"non_finite_samples\": {}, \"malformed_compat_samples\": {}, \"negative_residual_samples\": {}, \
-         \"final_mean\": {}, \"continuation_mean\": {}, \"residual_mean\": {}, \
-         \"residual_abs_floor\": {}, \"residual_rel_floor\": {}, \"samples\": [{}] }}",
-        c.expected_samples,
-        c.valid_samples,
-        c.malformed_buffers,
-        c.non_finite_samples,
-        c.malformed_compat_samples,
-        c.negative_residual_samples,
-        xyz_json(c.final_mean.to_array()),
-        xyz_json(c.continuation_mean.to_array()),
-        xyz_json(c.residual_mean.to_array()),
-        json_number(f64::from(c.residual_abs_floor)),
-        json_number(f64::from(c.residual_rel_floor)),
-        samples.join(", "),
-    )
-}
-
-impl UlpRecord {
-    fn to_json(&self) -> String {
-        let budget = self
-            .budget
-            .map_or_else(|| "null".to_owned(), |b| b.to_string());
-        format!(
-            "    {{ \"tier\": {}, \"label\": {}, \"comparisons\": {}, \"max_genuine_ulp\": {}, \
-             \"max_raw_ulp\": {}, \"exempted\": {}, \"budget\": {budget}, \"passed\": {} }}",
-            json_string(self.tier.label()),
-            json_string(&self.label),
-            self.comparisons,
-            self.max_genuine_ulp,
-            self.max_raw_ulp,
-            self.exempted,
-            self.passed
-        )
-    }
-}
-
-impl ImageRecord {
-    fn to_json(&self) -> String {
-        format!(
-            "    {{ \"label\": {}, \"width\": {}, \"height\": {}, \"total_pixels\": {}, \
-             \"cpu_samples_per_pixel\": {}, \"gpu_samples_per_pixel\": {}, \"mean_z\": {}, \
-             \"over_3_sigma_count\": {}, \"over_3_sigma_expected_fraction\": {}, \
-             \"max_abs_z\": {}, \"largest_cluster\": {}, \"passed\": {} }}",
-            json_string(&self.label),
-            self.width,
-            self.height,
-            self.total_pixels,
-            self.cpu_samples_per_pixel,
-            self.gpu_samples_per_pixel,
-            json_number(self.mean_z),
-            self.over_3_sigma_count,
-            json_number(self.over_3_sigma_expected_fraction),
-            json_number(self.max_abs_z),
-            self.largest_cluster,
-            self.passed
-        )
-    }
-}
-
-/// The process-global recorder. The harness is single-threaded; the mutex only keeps the
-/// static sound.
-static RECORDER: Mutex<Recorder> = Mutex::new(Recorder::new());
-
-/// Runs `f` on the recorder, tolerating a poisoned lock (a panicking check must not hide
-/// what was recorded before it).
-fn with_recorder<R>(f: impl FnOnce(&mut Recorder) -> R) -> R {
-    f(&mut RECORDER.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// Records one ULP comparison.
-pub fn record_ulp(summary: &UlpComparison<'_>) {
-    let record = UlpRecord {
-        tier: summary.tier,
-        label: summary.label.to_owned(),
+///
+/// The ULP tuple comes from the check's own accumulator, the exempted count included.
+///
+/// A tuple no accumulator can produce (raw maximum below the genuine one, unequal maxima with no
+/// exemption, more exemptions than comparisons, a pass over the budget, an empty population)
+/// fails the probe with the violated invariant as its reason.
+pub fn record_ulp(recorder: &mut Recorder, summary: &UlpComparison<'_>) {
+    let tuple = UlpTuple {
         comparisons: summary.comparisons as u64,
         max_genuine_ulp: u64::from(summary.max_genuine_ulp),
         max_raw_ulp: u64::from(summary.max_raw_ulp),
@@ -482,34 +362,133 @@ pub fn record_ulp(summary: &UlpComparison<'_>) {
         budget: summary.budget.map(u64::from),
         passed: summary.passed,
     };
-    with_recorder(|recorder| recorder.ulp.push(record));
-}
-
-/// Whether a check that compared `comparisons` values and `passed` its own gate counts as passed:
-/// a check that compared nothing proves nothing.
-const fn check_verdict(comparisons: usize, passed: bool) -> bool {
-    passed && comparisons > 0
+    let invariant = ulp_tuple_invariant(&tuple);
+    let passed = summary.passed && invariant.is_ok();
+    let reason = invariant
+        .err()
+        .map(|why| format!("impossible ULP tuple: {why}"));
+    let record = UlpRecord {
+        tier: summary.tier,
+        label: summary.label.to_owned(),
+        comparisons: tuple.comparisons,
+        max_genuine_ulp: tuple.max_genuine_ulp,
+        max_raw_ulp: tuple.max_raw_ulp,
+        exempted: tuple.exempted,
+        budget: tuple.budget,
+        passed,
+    };
+    recorder.pending.push(Probe::measured(
+        summary.label,
+        summary.comparisons,
+        Some(passed),
+        reason,
+    ));
+    recorder.ulp.push(record);
 }
 
 /// Records one named check and returns whether it passed. A check with zero comparisons fails.
 /// `comparisons` is what the check compared: values, cases, bytes, pixels or runs.
-pub fn record_check(name: &str, comparisons: usize, passed: bool) -> bool {
+pub fn record_check(recorder: &mut Recorder, name: &str, comparisons: usize, passed: bool) -> bool {
     let verdict = check_verdict(comparisons, passed);
     if comparisons == 0 {
         println!("  {name}: FAIL -- the check compared nothing");
     }
-    with_recorder(|recorder| {
-        recorder.checks.push(CheckRecord {
-            name: name.to_owned(),
-            comparisons: comparisons as u64,
-            passed: verdict,
-        });
+    recorder
+        .pending
+        .push(Probe::measured(name, comparisons, Some(verdict), None));
+    recorder.checks.push(CheckRecord {
+        name: name.to_owned(),
+        comparisons: comparisons as u64,
+        passed: verdict,
     });
     verdict
 }
 
+/// Records a required observation with its statistical decision and reason.
+pub fn record_check_observed(
+    recorder: &mut Recorder,
+    name: &str,
+    comparisons: usize,
+    passed: Option<bool>,
+    detail: &str,
+) -> bool {
+    let probe = Probe::measured(name, comparisons, passed, Some(detail.to_owned()));
+    probe.display();
+    let passed = probe.passed();
+    recorder.checks.push(CheckRecord {
+        name: name.to_owned(),
+        comparisons: comparisons as u64,
+        passed,
+    });
+    recorder.pending.push(probe);
+    passed
+}
+
+pub fn record_dispatch(
+    recorder: &mut Recorder,
+    id: &str,
+    evidence: verdict_tree::DispatchEvidence,
+) {
+    let probe = Probe::dispatch(id, evidence);
+    probe.display();
+    recorder.pending.push(probe);
+}
+
+pub use verdict_tree::DispatchEvidence;
+
+pub fn record_diagnostic(
+    recorder: &mut Recorder,
+    id: &str,
+    comparisons: usize,
+    observation: String,
+) {
+    let probe = Probe::diagnostic(id, comparisons, observation);
+    probe.display();
+    recorder.pending.push(probe);
+}
+
+pub fn record_required_skip(recorder: &mut Recorder, name: &str, reason: &str) {
+    let probe = Probe::skipped(name, reason);
+    probe.display();
+    recorder.pending.push(probe);
+    recorder.skipped.push(SkippedRecord {
+        name: name.to_owned(),
+        reason: reason.to_owned(),
+    });
+}
+
+const fn build_status() -> (bool, bool) {
+    (
+        pleochroma::SHADER_DIAGNOSTIC,
+        pleochroma::NUMERICAL_DEPENDENCY_VERIFIED,
+    )
+}
+
+fn report_qualified(
+    suite: &str,
+    passed: bool,
+    complete: bool,
+    (diagnostic, verified): (bool, bool),
+) -> bool {
+    suite == "full" && passed && complete && !diagnostic && verified
+}
+
+pub fn qualified(recorder: &Recorder, passed: bool, focused: bool) -> bool {
+    let suite = if focused {
+        "transport_regressions"
+    } else {
+        "full"
+    };
+    report_qualified(suite, passed, recorder.complete(), build_status())
+}
+
 /// Records one Tier 3 statistical image comparison.
-pub fn record_image(label: &str, result: &ImageComparisonResult, passed: bool) {
+pub fn record_image(
+    recorder: &mut Recorder,
+    label: &str,
+    result: &ImageComparisonResult,
+    passed: bool,
+) {
     let record = ImageRecord {
         label: label.to_owned(),
         width: result.width,
@@ -522,29 +501,36 @@ pub fn record_image(label: &str, result: &ImageComparisonResult, passed: bool) {
         over_3_sigma_expected_fraction: result.over_3_sigma_expected,
         max_abs_z: result.max_abs_z,
         largest_cluster: result.cluster_sizes.first().copied().unwrap_or(0) as u64,
+        failing_channels: result.failing_channels.clone(),
         passed,
     };
-    with_recorder(|recorder| recorder.images.push(record));
+    recorder.pending.push(Probe::measured(
+        label,
+        result.total_pixels,
+        Some(passed),
+        None,
+    ));
+    recorder.images.push(record);
 }
 
-/// A named check group, run by [`run_groups`].
-pub type Group<'a> = (&'static str, Box<dyn FnOnce() -> bool + 'a>);
+/// A named check group, run by [`run_groups`]: whether every check passed, or the error of a
+/// self-check that could not produce a measurement. The group records into the run's recorder.
+pub type Group<'a> = (
+    &'static str,
+    Box<dyn FnOnce(&mut Recorder) -> SelfCheck<bool> + 'a>,
+);
 
-/// Records the adapter a production frame renderer picked (once per distinct label).
-pub fn record_frame_renderer_adapter(label: &str) {
-    with_recorder(|recorder| {
-        if !recorder
-            .frame_renderer_adapters
-            .iter()
-            .any(|known| known == label)
-        {
-            recorder.frame_renderer_adapters.push(label.to_owned());
-        }
-    });
+/// Records the adapter a production frame renderer picked and the stage ends it runs with (once
+/// per distinct value).
+pub fn record_frame_renderer_adapter(recorder: &mut Recorder, label: &str, stage_ends: &[u32]) {
+    recorder.note_frame_renderer(label, stage_ends);
 }
 
 /// A named group that runs `check`.
-pub fn group<'a>(name: &'static str, check: impl FnOnce() -> bool + 'a) -> Group<'a> {
+pub fn group<'a>(
+    name: &'static str,
+    check: impl FnOnce(&mut Recorder) -> SelfCheck<bool> + 'a,
+) -> Group<'a> {
     (name, Box::new(check))
 }
 
@@ -560,69 +546,144 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// Runs every group in order -- a failing or panicking group never stops the later ones --
 /// records each group's verdict and returns whether all of them passed.
 ///
-/// A library check that panics (many `expect` a readback, and a rejected dispatch panics the
-/// checks that read the device's failure flag) ends its group as failed, with the message in the
-/// JSON, instead of ending the run with no summary.
-pub fn run_groups(groups: Vec<Group<'_>>) -> bool {
-    let mut all_passed = true;
+/// A self-check that could not produce a measurement (a refused submission, a poll timeout, a
+/// failed mapping, a recorded device failure) returns a `SelfCheckError` naming the check; the
+/// group ends as failed with that text in the console and in the JSON's `error` entry. A genuine
+/// panic of a group is still caught and recorded in the `panic` entry, so no failure ends the
+/// run without a summary.
+pub fn run_groups(recorder: &mut Recorder, groups: Vec<Group<'_>>) -> bool {
+    let mut all_passed = !groups.is_empty();
     for (name, run) in groups {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-        let (passed, panic) = match outcome {
-            Ok(passed) => (passed, None),
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *recorder)));
+        let (passed, panic, error) = match outcome {
+            Ok(Ok(passed)) => (passed, None, None),
+            Ok(Err(error)) => {
+                let message = error.message().to_owned();
+                println!("[{name}] FAIL -- a check could not run: {message}");
+                (false, None, Some(message))
+            }
             Err(payload) => {
                 let message = panic_message(payload.as_ref());
                 println!("[{name}] FAIL -- the group panicked: {message}");
-                (false, Some(message))
+                (false, Some(message), None)
             }
         };
-        all_passed &= passed;
-        record_group(name, passed, panic);
+        all_passed &= record_group(recorder, name, passed, panic, error);
     }
-    all_passed
+    execution_passed(recorder, all_passed)
 }
 
-/// Records one check group's overall verdict; `panic` is the message of a group that panicked
-/// (recorded as failed).
-fn record_group(name: &'static str, passed: bool, panic: Option<String>) {
-    with_recorder(|recorder| {
-        recorder.groups.push(GroupRecord {
-            name,
-            passed,
-            panic,
-        });
-    });
+pub fn execution_passed(recorder: &Recorder, passed: bool) -> bool {
+    passed && recorder.complete()
 }
 
-/// Records one check the build left out. It is listed in the JSON and on the verdict line and
-/// does not count as passed.
-#[cfg_attr(
-    feature = "stone-shadow",
-    expect(dead_code, reason = "only a build without stone-shadow skips checks")
-)]
-pub fn record_skipped(name: &str, reason: &'static str) {
-    println!("{name}: SKIPPED ({reason}); this check is not qualified by this run");
-    with_recorder(|recorder| {
-        recorder.skipped.push(SkippedRecord {
-            name: name.to_owned(),
-            reason,
-        });
+/// Records one check group's overall verdict; `panic` is the message of a group that panicked and
+/// `error` the text of a self-check that could not run (both recorded as failed).
+fn record_group(
+    recorder: &mut Recorder,
+    name: &'static str,
+    passed: bool,
+    panic: Option<String>,
+    error: Option<String>,
+) -> bool {
+    let mut children = std::mem::take(&mut recorder.pending);
+    if (!passed && children.iter().all(Probe::accepts_group))
+        || !children.iter().any(Probe::mandatory)
+    {
+        let reason = panic
+            .as_ref()
+            .or(error.as_ref())
+            .cloned()
+            .unwrap_or_else(|| {
+                if passed {
+                    "no probe was recorded".to_owned()
+                } else {
+                    "group reported an unrecorded failure".to_owned()
+                }
+            });
+        children.push(Probe::measured(
+            "group_execution",
+            0,
+            Some(false),
+            Some(reason),
+        ));
+    }
+    let passed = children.iter().all(Probe::accepts_group);
+    println!(
+        "[{name}] {} ({} of {} probes passed)",
+        if passed { "PASS" } else { "FAIL" },
+        children.iter().filter(|probe| probe.passed()).count(),
+        children.len()
+    );
+    recorder.groups.push(GroupRecord {
+        name,
+        passed,
+        panic,
+        error,
+        children,
     });
+    passed
+}
+
+/// Runs a check that needs the `stone-shadow` feature with the checks `available` holds. A build
+/// without the feature has none: the check is recorded as a mandatory skipped probe and fails the
+/// group; the full run enables the feature.
+pub fn run_or_skip_stone_shadow<S: ?Sized>(
+    recorder: &mut Recorder,
+    name: &str,
+    available: Option<&S>,
+    run: impl FnOnce(&mut Recorder, &S) -> SelfCheck<bool>,
+) -> SelfCheck<bool> {
+    let Some(checks) = available else {
+        record_required_skip(recorder, name, NO_STONE_SHADOW);
+        return Ok(false);
+    };
+    run(recorder, checks)
 }
 
 /// The final verdict line, built from what the recorder holds.
-pub fn verdict_line(passed: bool, focused: bool) -> String {
-    with_recorder(|recorder| recorder.verdict(passed, focused))
+pub fn verdict_line(recorder: &Recorder, passed: bool, focused: bool) -> String {
+    recorder.verdict(passed, focused)
 }
 
 /// Records one HDR furnace with its host-only decomposition of existing readback.
-pub fn record_furnace(label: &str, result: &FurnaceResult, passed: bool) {
-    with_recorder(|recorder| {
-        recorder.furnaces.push(FurnaceRecord {
-            label: label.to_owned(),
-            result: result.clone(),
-            passed,
-        });
+pub fn record_furnace(recorder: &mut Recorder, label: &str, result: &FurnaceResult, passed: bool) {
+    let comparisons = result
+        .total_cpu_samples
+        .saturating_add(result.total_gpu_samples);
+    recorder
+        .pending
+        .push(Probe::measured(label, comparisons, Some(passed), None));
+    recorder.furnaces.push(FurnaceRecord {
+        label: label.to_owned(),
+        result: result.clone(),
+        passed,
     });
+}
+
+/// What the harness knows about the adapter it ran on, for the header of the record.
+pub struct AdapterIdentity {
+    /// The adapter's name, device type, backend and ids.
+    pub label: String,
+    /// The adapter's driver name.
+    pub driver: String,
+    /// The adapter's driver info text.
+    pub driver_info: String,
+    /// The adapter's feature names.
+    pub features: Vec<String>,
+}
+
+impl AdapterIdentity {
+    /// The identity of a run that found no adapter.
+    pub fn unavailable() -> Self {
+        Self {
+            label: "unavailable".to_owned(),
+            driver: String::new(),
+            driver_info: String::new(),
+            features: Vec::new(),
+        }
+    }
 }
 
 /// The identifying header of a run summary.
@@ -635,6 +696,28 @@ pub struct RunHeader<'a> {
     pub build_id: &'a str,
     /// The adapter's name, device type and backend.
     pub adapter: &'a str,
+    /// The adapter's driver name.
+    pub driver: &'a str,
+    /// The adapter's driver info text.
+    pub driver_info: &'a str,
+    /// The adapter's feature names.
+    pub features: &'a [String],
+}
+
+/// The report document of `recorder`, for tests outside this module.
+#[cfg(test)]
+pub fn report_text(recorder: &Recorder, header: &RunHeader<'_>, passed: bool) -> String {
+    recorder.to_json(header, passed)
+}
+
+#[cfg(test)]
+pub fn emit_test_json(recorder: &Recorder, header: &RunHeader<'_>, passed: bool) {
+    use std::io::Write as _;
+    let json = recorder.to_json(header, passed);
+    std::io::stdout()
+        .lock()
+        .write_all(json.as_bytes())
+        .expect("write measured GPU evidence");
 }
 
 /// Writes the recorded run to `path` as JSON.
@@ -642,88 +725,24 @@ pub struct RunHeader<'a> {
 /// # Errors
 ///
 /// Returns the I/O error from writing the file.
-pub fn write_json(path: &Path, header: &RunHeader<'_>, passed: bool) -> std::io::Result<()> {
-    let json = with_recorder(|recorder| recorder.to_json(header, passed));
+pub fn write_json(
+    recorder: &Recorder,
+    path: &Path,
+    header: &RunHeader<'_>,
+    passed: bool,
+) -> std::io::Result<()> {
+    let json = recorder.to_json(header, passed);
     std::fs::write(path, json)
 }
 
-/// `text` as a JSON string literal. Control characters become spaces: none occurs in the
-/// labels this harness produces, and dropping them keeps the output valid.
-fn json_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// `value` as a JSON number, or `null` when it is NaN or infinite.
-fn json_number(value: f64) -> String {
-    if value.is_finite() {
-        value.to_string()
-    } else {
-        "null".to_owned()
-    }
-}
+#[cfg(test)]
+mod recorder_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod report_json_tests;
 
-    #[test]
-    fn focused_transport_mode_is_explicit_and_does_not_break_json_pairing() {
-        assert!(!parse_cli([]).unwrap().transport_regressions);
-        let args = [
-            "--transport-regressions",
-            "--json",
-            "run.json",
-            "--date",
-            "2026-10-23",
-        ];
-        let options = parse_cli(args.map(str::to_owned)).unwrap();
-        assert!(options.transport_regressions);
-        assert!(
-            parse_cli(["--transport-regressions", "--json", "run.json"].map(str::to_owned))
-                .is_err()
-        );
-        let header = RunHeader {
-            suite: "transport_regressions",
-            date: "2026-10-23",
-            build_id: "test",
-            adapter: "test",
-        };
-        let json = Recorder::new().to_json(&header, true);
-        assert!(json.contains("\"suite\": \"transport_regressions\""));
-    }
+#[cfg(test)]
+mod cli_tests;
 
-    #[test]
-    fn a_check_with_zero_comparisons_fails_and_every_check_is_named_in_the_json() {
-        assert!(check_verdict(1, true));
-        assert!(!check_verdict(0, true));
-        assert!(!check_verdict(5, false));
-        let mut recorder = Recorder::new();
-        recorder.checks.push(CheckRecord {
-            name: "layout echo".to_owned(),
-            comparisons: 16,
-            passed: true,
-        });
-        let header = RunHeader {
-            suite: "full",
-            date: "2026-11-20",
-            build_id: "test",
-            adapter: "test",
-        };
-        let json = recorder.to_json(&header, true);
-        assert!(
-            json.contains("{ \"name\": \"layout echo\", \"comparisons\": 16, \"passed\": true }")
-        );
-        assert!(recorder.verdict(true, false).contains("1 named checks"));
-    }
-}
+#[cfg(test)]
+mod duplicate_key_tests;

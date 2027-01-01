@@ -1,6 +1,16 @@
 import { LightingPresetItem } from "../types.slint";
 import { RemoteWorkerModel } from "remote_worker.slint";
 
+// What the Simple interface hides in the export dialog.
+export struct HiddenExportValues {
+    color_space_index: int,
+    compute_target_index: int,
+    transfer_index: int,
+    max_bounces: int,
+    remote_reachable: bool,
+    lightings_ticked: int,
+}
+
 // High-resolution render export, independent of the live viewport
 // (`bridge::export_thread`). `ExportDialog` reads this directly; `GlobalDialogsOverlay`
 // only needs `is_open` to decide whether to instantiate the dialog at all.
@@ -19,7 +29,7 @@ export global ExportModel {
     // stays exact mid-drag. 10.0 (1024 samples) is the default.
     in-out property <float> sample_exponent_raw: 10.0;
     // "Adaptive Sampling": each part of the picture stops once it is clean enough, and the
-    // samples setting becomes the most any part gets. Off renders exactly as before. Seeded
+    // samples setting becomes the most any part gets. Off gives every part that count. Seeded
     // every time the dialog opens and written back like the other settings
     // (`gui::render::output_defaults`); the Rust side ignores it for the Ray-Traced renderer.
     in-out property <bool> adaptive_sampling: false;
@@ -27,24 +37,14 @@ export global ExportModel {
     // `pleochroma::renderer::adaptive::TARGET_NOISE_PRESETS`.
     in-out property <int> target_noise_index: 1;
     // "Path Cache": shade the stone from cached light paths, and "Keep for Re-Renders": write
-    // the cache to disk. Off renders exactly as before. Remembered like the adaptive box; the
+    // the cache to disk. Off uses no cached paths. Remembered like the adaptive box; the
     // Rust side ignores both for the Ray-Traced renderer.
     in-out property <bool> path_cache: false;
     in-out property <bool> keep_path_cache: false;
-    // Whether the path cache and beam tracing can be used at all. Rust sets both every time the
-    // dialog opens: `false` under exit collection, the app's default estimator, which uses
-    // neither; the boxes are then greyed out with a note.
+    // Whether the path cache can be used at all. Rust sets it every time the dialog opens:
+    // `false` under exit collection, the app's default estimator, which does not use it; the
+    // controls are then left out.
     in property <bool> path_cache_available: true;
-    in property <bool> beam_available: true;
-    // "Beam Tracing (Faceted Stones)": follow the light through the stone as beams and finish the
-    // picture with path samples. Off renders exactly as before. Remembered like the path cache
-    // box; the Rust side ignores it for the Ray-Traced renderer.
-    in-out property <bool> beam: false;
-    // "Keep Beams for Re-Renders": store the beams on disk, so rendering the same view again starts
-    // from them. Remembered like the beam box; `beam_keep_available` is `false` for a build that
-    // cannot store beams (Rust sets it every time the dialog opens), which greys the box out.
-    in-out property <bool> keep_beams: false;
-    in property <bool> beam_keep_available: true;
     // Export color space: 0 = sRGB (default, untagged), 1 = Display P3, 2 = Rec.2020. Both
     // wide-gamut choices embed an ICC profile (`pleochroma::render_setup::icc_profile::build`)
     // so a viewer never reads the file as sRGB.
@@ -72,9 +72,12 @@ export global ExportModel {
     // remembered like `compute_target_index` -- the export's OWN cap, independent of the live
     // viewport's.
     in-out property <int> bounce_index: 2;
+    in property <int> custom_bounces: 12;
     // "Transfer": 0 = Full data (float radiance, merged with the
     // local lanes), 1 = Final picture only (the remote renders AND tone-maps; one PNG
-    // comes back, the local lanes stay idle). Seeded every time the dialog opens
+    // comes back; this computer's idle CPU and GPU still trace a share of it while
+    // `SettingsModel.contribute_to_final_picture` is on, which is the default).
+    // Seeded every time the dialog opens
     // (`populate_fanout_presets`) from the last-used choice, or from the remote
     // endpoint's own default while none was made yet; read by Rust
     // when the export starts. Only shown while a remote is available and the Compute
@@ -82,12 +85,15 @@ export global ExportModel {
     in-out property <int> transfer_index: 0;
 
     // Preset fan-out: every export-usable preset
-    // (`gui::render_export::setup_populate_export_fanout_presets_callback` rebuilds
-    // this every time the dialog opens), each with its own checkbox (`item.selected`,
+    // (`gui::render::render_export::wiring::setup_populate_export_fanout_presets_callback`
+    // rebuilds this every time the dialog opens), each with its own checkbox (`item.selected`,
     // toggled via `toggle_preset_selected`). A selected preset produces an ADDITIONAL
     // rendered file alongside the current-view render, named from the same template
     // with `{preset}` filled in -- see `bridge::export_thread`'s module doc comment.
     in property <[LightingPresetItem]> fanout_presets: [];
+    // How many of `fanout_presets` are ticked: Rust keeps it in step on every open and toggle, so
+    // the Simple view's "advanced settings are in use" note reacts to a ticked preset.
+    in property <int> fanout_selected_count: 0;
     callback toggle_preset_selected(int);
     callback populate_fanout_presets();
 
@@ -104,9 +110,11 @@ export global ExportModel {
     // text field; Rust persists every edit via `filename_template_changed`.
     in property <string> directory: "";
     callback change_directory();
-    // --- R3D --- The Files page's "Open Exports Folder": opens `directory` (this model's) in the
-    // file manager, else the folder of the last file the app wrote, else `./exports/`.
+    // The Files page's "Open Exports Folder": opens `directory` (this model's) in the
+    // file manager, else the folder of the last export, of the last save, else `./exports/`.
     callback open_exports_folder(string);
+    // The file the last export of a design wrote; Open Exports Folder starts from its folder.
+    in property <string> last_export_path: "";
     in-out property <string> filename_template: "";
     callback filename_template_changed(string);
     // Live "resolves to" preview of the filename template, for THIS export: the template,
@@ -118,6 +126,13 @@ export global ExportModel {
     pure callback filename_template_unknown_placeholders(string) -> string;
 
     in property <bool> is_exporting: false;
+    // 0 nothing, 1 Start Export, 2 Add to Queue was pressed and its folder, maps or stone are
+    // being prepared, 3 the jobs of Add to Queue are being written.
+    in property <int> preparing: 0;
+    // A still export runs or is being prepared.
+    out property <bool> still_active: root.is_exporting || root.preparing == 1;
+    // The dialog's settings cannot be changed.
+    out property <bool> settings_locked: root.is_exporting || root.preparing != 0;
     in property <float> progress: 0.0; // 0.0 .. 1.0
     // A short "about N s/min/h left" reading alongside `progress`'s percentage --
     // `""` while there isn't yet enough history for an estimate (see
@@ -127,19 +142,26 @@ export global ExportModel {
     // The last one-off note the running export reported (the path cache's size estimate, or
     // the reason it is not used), kept under the progress bar. Cleared when a job starts.
     in property <string> progress_note: "";
+    // What runs when it is not the samples ("Computing the stone shadow... 45%"); empty while
+    // the samples are traced.
+    in property <string> stage_text: "";
     in property <bool> has_error: false;
     // Live preview: a small in-progress thumbnail of the accumulation buffer, pushed
     // alongside `progress` at up to ~2 updates/sec (see
-    // `bridge::export_thread::preview::PreviewThrottle`). `preview_samples_done` is
-    // also the "has a preview arrived yet" flag -- 0 until the first tick.
+    // `bridge::export_thread::preview::PreviewThrottle`).
     in property <image> preview_image;
+    // Samples of the preview on screen; 0 until the first samples of a picture are traced.
+    // The diagnostics pass leaves it as it is.
     in property <int> preview_samples_done: 0;
     in property <int> preview_samples_total: 0;
 
-    // Whether a setting that Simple mode hides is off its default: color-space index,
-    // transfer index and whether a remote is reachable, in that order
-    // (`gui::render::render_export::advanced`, which holds the rule and its tests).
-    pure callback advanced_in_use(int, int, bool) -> bool;
+    // Whether a setting that Simple mode hides is off its default, asked with the values of
+    // `HiddenExportValues` (`gui::render::render_export::advanced`, which holds the rule and its
+    // tests).
+    pure callback advanced_in_use(HiddenExportValues) -> bool;
+    // Samples per pixel of a still, asked with the renderer index, the anti-aliasing rays and the
+    // slider's raw exponent (`gui::render::render_export::advanced`).
+    pure callback still_samples(int, int, float) -> int;
 
     // width, height, samples-per-pixel, color-space index, compute-target index, max
     // ray bounces (the resolved rung VALUE, not the pill index).
@@ -147,14 +169,14 @@ export global ExportModel {
     callback cancel_export();
     callback check_remote_availability();
 
-    // Not while an export runs: the dialog is then only being shown again (the header's export
-    // indicator), and refreshing would reset the preset checkboxes and the Transfer choice
-    // the running export was started with.
-    // Closing keeps the dialog's values for the next time it opens
-    // (`gui::render::output_defaults::remember_still`).
+    // Not while an export runs or is being prepared: the dialog is then only being shown again
+    // (the header's export indicator), and refreshing would reset the preset checkboxes and the
+    // Transfer choice that export was started with.
+    // Closing keeps the dialog's values for the next time it opens and drops the result it showed
+    // (`gui::render::render_export::wiring`).
     callback dialog_closed();
     changed is_open => {
-        if root.is_open && !root.is_exporting {
+        if root.is_open && !root.settings_locked {
             root.check_remote_availability();
             root.populate_fanout_presets();
         }

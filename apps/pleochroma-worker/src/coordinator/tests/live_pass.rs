@@ -4,31 +4,29 @@
 //! reply relayed under the viewer's `request_id`.
 
 use super::{
-    fixtures::{bundle, coordinator_args, pki_with_server, start, tls_client, wait_for},
-    support::{ViewerStream, close, scene, send, spawn_worker, viewer},
+    fixtures::{bundles, coordinator},
+    support::{Deadline, ViewerStream, close, read_event, send, spawn_worker, viewer},
 };
-use crate::{coordinator::LivenessConfig, render_core::live::reference_live_pass};
-use glam::Vec3;
-use pleochroma::{
-    optics::{
-        absorption::{AbsorptionBand, AbsorptionTensor},
-        materials::GemMaterial,
-        zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
+use crate::{
+    render_core::live::reference_live_pass,
+    test_support::{
+        WAIT, scene,
+        server::{tls_client, wait_for},
+        zoned_material,
     },
-    renderer::adaptive::{AdaptiveRun, AdaptiveSettings, NoiseMetric, Pass},
 };
+use glam::Vec3;
+use pleochroma::renderer::adaptive::{AdaptiveRun, AdaptiveSettings, NoiseMetric, Pass};
 use pleochroma_net::{
     SceneState,
     client::handshake_with_hello,
     handshake,
     messages::{
-        ClientMessage, ErrorMsg, LivePassRequest, LiveTileSet, PeerRole, StreamEvent,
-        ZoningPayload, decode_live_sums, error_codes, scatter_live, write_zoning_payload,
+        ClientMessage, ErrorMsg, LivePassRequest, LiveTileSet, StreamEvent, ZoningPayload,
+        decode_live_sums, error_codes, scatter_live, write_zoning_payload,
     },
 };
-use std::{sync::Arc, time::Duration};
-
-const WAIT: Duration = Duration::from_secs(20);
+use std::sync::Arc;
 
 /// Eight-pixel tiles and eight-sample passes: a small frame has many tiles and a few checks.
 fn settings() -> AdaptiveSettings {
@@ -60,10 +58,14 @@ fn remote_pass(
             live: LiveTileSet::from_live(&pass.live),
         })),
     );
+    let mut deadline = Deadline::standard();
+    let mut heartbeats = 0_u32;
     loop {
-        let (event, payload) = pleochroma_net::messages::read_stream_event(client).unwrap();
+        let (event, payload) = read_event(client, &mut deadline, || {
+            format!("live pass {request_id}: {heartbeats} heartbeats, no reply")
+        });
         match event {
-            StreamEvent::Progress(_) => {}
+            StreamEvent::Progress(_) => heartbeats += 1,
             StreamEvent::LivePass(header) => {
                 assert_eq!(header.request_id, request_id, "the viewer's own id");
                 assert_eq!(header.first_sample, pass.first_sample);
@@ -102,12 +104,10 @@ fn adaptive(
 /// image (CPU on both sides, so no GPU twin tolerance is in play).
 #[test]
 fn an_adaptive_render_through_a_joined_worker_equals_the_local_adaptive_render() {
-    let pki = pki_with_server("live-pass-e2e");
-    let viewer_bundle = bundle(&pki, "laptop", PeerRole::Viewer);
-    let worker_bundle = bundle(&pki, "box", PeerRole::Worker);
-    let handle = start(&coordinator_args(&pki), LivenessConfig::default());
+    let handle = coordinator("live-pass-e2e");
+    let (viewer_bundle, worker_bundle) = bundles(&handle);
     let registry = Arc::clone(handle.registry.as_ref().unwrap());
-    spawn_worker(handle.worker_addr.unwrap(), &worker_bundle);
+    spawn_worker(&handle, &worker_bundle);
     assert!(wait_for(WAIT, || registry.capacity().workers == 1));
     let (_, mut client) = viewer(handle.viewer_addr, &viewer_bundle);
 
@@ -134,35 +134,15 @@ fn an_adaptive_render_through_a_joined_worker_equals_the_local_adaptive_render()
     );
 }
 
-/// A bicolor stone: the base absorbs red, a half space (+X side) absorbs blue.
-fn zoned_material() -> GemMaterial {
-    let band = |center: f32| {
-        ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
-            center, 60.0, 1.0,
-        )]))
-    };
-    let mut zoned = ZonedAbsorption::new(band(640.0));
-    zoned.zones.push(Zone {
-        shape: ZoneShape::HalfSpace {
-            normal: glam::DVec3::X,
-            offset: 0.0,
-        },
-        absorption: band(450.0),
-    });
-    GemMaterial::diamond().with_zoning(zoned)
-}
-
 /// A zoned live pass through a render-less coordinator keeps its zones: the coordinator
 /// re-attaches the zones the viewer sent ahead of the request and sends them again ahead of
 /// the joined worker's copy. The pass equals the zoned reference and differs from the unzoned.
 #[test]
 fn a_zoned_live_pass_through_a_joined_worker_keeps_its_zones() {
-    let pki = pki_with_server("live-pass-zoned");
-    let viewer_bundle = bundle(&pki, "laptop", PeerRole::Viewer);
-    let worker_bundle = bundle(&pki, "box", PeerRole::Worker);
-    let handle = start(&coordinator_args(&pki), LivenessConfig::default());
+    let handle = coordinator("live-pass-zoned");
+    let (viewer_bundle, worker_bundle) = bundles(&handle);
     let registry = Arc::clone(handle.registry.as_ref().unwrap());
-    spawn_worker(handle.worker_addr.unwrap(), &worker_bundle);
+    spawn_worker(&handle, &worker_bundle);
     assert!(wait_for(WAIT, || registry.capacity().workers == 1));
 
     let mut client = tls_client(handle.viewer_addr, &viewer_bundle);
@@ -197,12 +177,10 @@ fn a_zoned_live_pass_through_a_joined_worker_keeps_its_zones() {
 /// viewer's id, and the connection stays usable.
 #[test]
 fn a_bad_live_pass_is_refused_by_the_coordinator_and_the_connection_keeps_serving() {
-    let pki = pki_with_server("live-pass-refused");
-    let viewer_bundle = bundle(&pki, "laptop", PeerRole::Viewer);
-    let worker_bundle = bundle(&pki, "box", PeerRole::Worker);
-    let handle = start(&coordinator_args(&pki), LivenessConfig::default());
+    let handle = coordinator("live-pass-refused");
+    let (viewer_bundle, worker_bundle) = bundles(&handle);
     let registry = Arc::clone(handle.registry.as_ref().unwrap());
-    spawn_worker(handle.worker_addr.unwrap(), &worker_bundle);
+    spawn_worker(&handle, &worker_bundle);
     assert!(wait_for(WAIT, || registry.capacity().workers == 1));
     let (_, mut client) = viewer(handle.viewer_addr, &viewer_bundle);
 

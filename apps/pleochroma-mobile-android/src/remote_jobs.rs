@@ -132,7 +132,7 @@ fn start_now(window: &AppWindow, choose: impl FnOnce(&[JobInfo]) -> Option<Op>) 
             (Arc::clone(app.platform()), app.settings.remote.clone())
         };
         model.set_jobs_busy(true);
-        model.set_jobs_status("Contacting the endpoint…".into());
+        model.set_jobs_status("Contacting the endpoint...".into());
         let weak = window.as_weak();
         runtime.queue.submit(move || {
             let flag = || cancelled.load(Ordering::Acquire);

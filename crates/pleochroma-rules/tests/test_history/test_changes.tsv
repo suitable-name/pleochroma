@@ -1,0 +1,185 @@
+# Every earlier test whose name its package no longer has: moved <package> <file or folder/> <member folder> <how many>,
+# or removed <package> <file or folder/> <how many> <why>.
+moved	pleochroma	build/source_files.rs	crates/pleochroma/build	4
+moved	pleochroma	build/source_hash.rs	crates/pleochroma/build	3
+moved	pleochroma	examples/meet_oracle_probe/db.rs	crates/pleochroma-example-support	1
+moved	pleochroma	examples/meet_solver_validation/db.rs	crates/pleochroma-example-support	1
+moved	pleochroma	tests/rules/production_part.rs	crates/pleochroma-rules	1
+moved	pleochroma	tests/wgpu_facts.rs	crates/pleochroma-rules	1
+moved	pleochroma-cli	src/commands/render_job/shader_hint.rs	crates/pleochroma	7
+moved	pleochroma-cut	src/bridge/optical_overlay/export.rs	crates/pleochroma-editor	2
+moved	pleochroma-cut	src/bridge/optical_overlay/hover.rs	crates/pleochroma-editor	2
+moved	pleochroma-cut	src/bridge/optical_overlay/lifecycle.rs	crates/pleochroma-editor	4
+moved	pleochroma-cut	src/bridge/optical_overlay/pattern_layers.rs	crates/pleochroma-editor	6
+moved	pleochroma-cut	src/bridge/optical_overlay/status.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/bridge/optical_overlay/summary.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/bridge/remote/remote_render/connection/batch_client.rs	crates/pleochroma-net	1
+moved	pleochroma-cut	src/gui/color_pattern/colors.rs	crates/pleochroma-editor	4
+moved	pleochroma-cut	src/gui/color_pattern/cross_section.rs	crates/pleochroma-editor	15
+moved	pleochroma-cut	src/gui/color_pattern/edit.rs	crates/pleochroma-editor	22
+moved	pleochroma-cut	src/gui/color_pattern/form.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/color_pattern/gallery.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/color_pattern/lch.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/color_pattern/model.rs	crates/pleochroma-editor	10
+moved	pleochroma-cut	src/gui/color_pattern/order.rs	crates/pleochroma-editor	2
+moved	pleochroma-cut	src/gui/color_pattern/own.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/color_pattern/picker.rs	crates/pleochroma-editor	3
+moved	pleochroma-cut	src/gui/color_pattern/presets.rs	crates/pleochroma-editor	4
+moved	pleochroma-cut	src/gui/color_pattern/stone.rs	crates/pleochroma-editor	6
+moved	pleochroma-cut	src/gui/color_pattern/thumbs.rs	crates/pleochroma-editor	2
+moved	pleochroma-cut	src/gui/color_pattern/typical.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/color_pattern/undo.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/color_pattern/variants.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/color_pattern/view.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/commands/palette.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/commands/recents.rs	crates/pleochroma-editor	4
+moved	pleochroma-cut	src/gui/commands/rules.rs	crates/pleochroma-editor	7
+moved	pleochroma-cut	src/gui/commands/search.rs	crates/pleochroma-editor	13
+moved	pleochroma-cut	src/gui/editor/baseline/tests.rs	crates/pleochroma-editor	14
+moved	pleochroma-cut	src/gui/editor/callbacks/tier_actions/materials_symmetry.rs	crates/pleochroma-editor	4
+moved	pleochroma-cut	src/gui/editor/callbacks/tier_actions/planned_stone.rs	crates/pleochroma-editor	4
+moved	pleochroma-cut	src/gui/editor/callbacks/tier_actions/surface.rs	crates/pleochroma-editor	9
+moved	pleochroma-cut	src/gui/editor/callbacks/tier_actions/tests.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/editor/compare/metrics.rs	crates/pleochroma-editor	23
+moved	pleochroma-cut	src/gui/editor/compare/tests.rs	crates/pleochroma-editor	29
+moved	pleochroma-cut	src/gui/editor/compare/tests/rolled_concave_reference_ray.rs	crates/pleochroma-editor	8
+moved	pleochroma-cut	src/gui/editor/deep_solve.rs	crates/pleochroma-editor	2
+moved	pleochroma-cut	src/gui/editor/explore/tests.rs	crates/pleochroma-editor	23
+moved	pleochroma-cut	src/gui/editor/manipulate/crystal_axis_overlay.rs	crates/pleochroma-editor	3
+moved	pleochroma-cut	src/gui/editor/manipulate/handles.rs	crates/pleochroma-editor	3
+moved	pleochroma-cut	src/gui/editor/manipulate/live_crystal_axis.rs	crates/pleochroma-editor	3
+moved	pleochroma-cut	src/gui/editor/manipulate/slice/provisional.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/editor/manipulate/surface_overlay.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/editor/manipulate/tests.rs	crates/pleochroma-editor	16
+moved	pleochroma-cut	src/gui/editor/manipulate/tests_large_handles.rs	crates/pleochroma-editor	3
+moved	pleochroma-cut	src/gui/editor/native_io/save_helpers.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/editor/raw_text/tests.rs	crates/pleochroma-editor	11
+moved	pleochroma-cut	src/gui/editor/relation_ui/logic.rs	crates/pleochroma-editor	12
+moved	pleochroma-cut	src/gui/editor/ri_chart/dash.rs	crates/pleochroma-editor	2
+moved	pleochroma-cut	src/gui/editor/ri_range/present.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/editor/state/design_identity.rs	crates/pleochroma-vault	6
+moved	pleochroma-cut	src/gui/editor/stone_pattern/typical.rs	crates/pleochroma-editor	3
+moved	pleochroma-cut	src/gui/editor/sweep/form.rs	crates/pleochroma-editor	9
+moved	pleochroma-cut	src/gui/editor/sweep/heatmap.rs	crates/pleochroma-editor	11
+moved	pleochroma-cut	src/gui/editor/sweep/present.rs	crates/pleochroma-editor	13
+moved	pleochroma-cut	src/gui/editor/sweep/present2d.rs	crates/pleochroma-editor	10
+moved	pleochroma-cut	src/gui/editor/sweep/state.rs	crates/pleochroma-editor	7
+moved	pleochroma-cut	src/gui/editor/sweep/state2d.rs	crates/pleochroma-editor	12
+moved	pleochroma-cut	src/gui/editor/trials/pattern_measure.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/editor/trials/tests.rs	crates/pleochroma-editor	20
+moved	pleochroma-cut	src/gui/editor/tune_panel/tests.rs	crates/pleochroma-editor	21
+moved	pleochroma-cut	src/gui/editor/variants/tests.rs	crates/pleochroma-editor	26
+moved	pleochroma-cut	src/gui/help/glossary.rs	crates/pleochroma-editor	6
+moved	pleochroma-cut	src/gui/help/markdown/tests.rs	crates/pleochroma-editor	15
+moved	pleochroma-cut	src/gui/optics/c_axis.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/optics/custom_materials/crystal_axis.rs	crates/pleochroma-editor	3
+moved	pleochroma-cut	src/gui/optics/custom_materials/curves.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/optics/custom_materials/inclusions/tests.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/optics/dispersion_editor/tests.rs	crates/pleochroma-editor	20
+moved	pleochroma-cut	src/gui/preferences.rs	crates/pleochroma-editor	3
+moved	pleochroma-cut	src/gui/render/crystal_axis_ui.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/render/faceting_machine_ui.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/render/inclusion_effects.rs	crates/pleochroma-editor	8
+moved	pleochroma-cut	src/gui/render/structure_effects.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/render_jobs/edit/tests_save.rs	crates/pleochroma-render-jobs	1
+moved	pleochroma-cut	src/gui/render_jobs/ui_tests_bundle.rs	crates/pleochroma-render-jobs	1
+moved	pleochroma-cut	src/gui/rough_plan/axis/layouts.rs	crates/pleochroma-cut-core	4
+moved	pleochroma-cut	src/gui/rough_plan/axis/panel.rs	crates/pleochroma-editor	6
+moved	pleochroma-cut	src/gui/rough_plan/axis/rows.rs	crates/pleochroma-editor	9
+moved	pleochroma-cut	src/gui/rough_plan/axis/rules.rs	crates/pleochroma-editor	9
+moved	pleochroma-cut	src/gui/rough_plan/axis/state.rs	crates/pleochroma-editor	2
+moved	pleochroma-cut	src/gui/rough_plan/axis/stone.rs	crates/pleochroma-editor	6
+moved	pleochroma-cut	src/gui/rough_plan/base.rs	crates/pleochroma-editor	9
+moved	pleochroma-cut	src/gui/rough_plan/carat.rs	crates/pleochroma-editor	4
+moved	pleochroma-cut	src/gui/rough_plan/cut_faces.rs	crates/pleochroma-editor	10
+moved	pleochroma-cut	src/gui/rough_plan/cut_rows.rs	crates/pleochroma-editor	10
+moved	pleochroma-cut	src/gui/rough_plan/editing.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/gui/rough_plan/editor_link.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/rough_plan/exclusions.rs	crates/pleochroma-editor	4
+moved	pleochroma-cut	src/gui/rough_plan/format.rs	crates/pleochroma-editor	12
+moved	pleochroma-cut	src/gui/rough_plan/inputs.rs	crates/pleochroma-editor	14
+moved	pleochroma-cut	src/gui/rough_plan/legend.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/rough_plan/library_link.rs	crates/pleochroma-editor	2
+moved	pleochroma-cut	src/gui/rough_plan/metrics.rs	crates/pleochroma-editor	13
+moved	pleochroma-cut	src/gui/rough_plan/metrics/group/tests.rs	crates/pleochroma-editor	19
+moved	pleochroma-cut	src/gui/rough_plan/obj_import.rs	crates/pleochroma-cut-core	17
+moved	pleochroma-cut	src/gui/rough_plan/run/axis_plan.rs	crates/pleochroma-cut-core	6
+moved	pleochroma-cut	src/gui/rough_plan/run/hulls.rs	crates/pleochroma-cut-core	9
+moved	pleochroma-cut	src/gui/rough_plan/run/scan/tests.rs	crates/pleochroma-cut-core	11
+moved	pleochroma-cut	src/gui/rough_plan/run/tests.rs	crates/pleochroma-cut-core	3
+moved	pleochroma-cut	src/gui/rough_plan/run/tests.rs	crates/pleochroma-editor	7
+moved	pleochroma-cut	src/gui/rough_plan/run/tracker.rs	crates/pleochroma-editor	6
+moved	pleochroma-cut	src/gui/rough_plan/saved/naming.rs	crates/pleochroma-cut-core	10
+moved	pleochroma-cut	src/gui/rough_plan/saved/open.rs	crates/pleochroma-editor	2
+moved	pleochroma-cut	src/gui/rough_plan/saved/staleness/tests.rs	crates/pleochroma-cut-core	22
+moved	pleochroma-cut	src/gui/rough_plan/saved/tests.rs	crates/pleochroma-cut-core	33
+moved	pleochroma-cut	src/gui/rough_plan/saved/tests_analytic_inclusions.rs	crates/pleochroma-cut-core	9
+moved	pleochroma-cut	src/gui/rough_plan/saved/tests_axis.rs	crates/pleochroma-cut-core	7
+moved	pleochroma-cut	src/gui/rough_plan/saved/tests_checks.rs	crates/pleochroma-cut-core	6
+moved	pleochroma-cut	src/gui/rough_plan/saved/tests_shape.rs	crates/pleochroma-cut-core	3
+moved	pleochroma-cut	src/gui/rough_plan/session.rs	crates/pleochroma-editor	11
+moved	pleochroma-cut	src/gui/rough_plan/shape_worker/inclusions/tests.rs	crates/pleochroma-cut-core	6
+moved	pleochroma-cut	src/gui/rough_plan/steps.rs	crates/pleochroma-editor	8
+moved	pleochroma-cut	src/gui/rough_plan/view/axis_gizmo.rs	crates/pleochroma-editor	4
+moved	pleochroma-cut	src/gui/rough_plan/view/compose.rs	crates/pleochroma-editor	13
+moved	pleochroma-cut	src/gui/rough_plan/view/design_info.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	src/gui/rough_plan/view/design_mesh/tests.rs	crates/pleochroma-editor	12
+moved	pleochroma-cut	src/gui/rough_plan/view/picking.rs	crates/pleochroma-editor	10
+moved	pleochroma-cut	src/gui/rough_plan/view/render/tests.rs	crates/pleochroma-editor	10
+moved	pleochroma-cut	src/gui/rough_plan/view/scene/tests.rs	crates/pleochroma-editor	13
+moved	pleochroma-cut	src/gui/rough_plan/view/state.rs	crates/pleochroma-editor	5
+moved	pleochroma-cut	src/mesh_io/face.rs	crates/pleochroma-cut-core	4
+moved	pleochroma-cut	src/mesh_io/inclusion.rs	crates/pleochroma-cut-core	10
+moved	pleochroma-cut	src/mesh_io/inclusion/tests_placement.rs	crates/pleochroma-cut-core	14
+moved	pleochroma-cut	src/mesh_io/tests.rs	crates/pleochroma-cut-core	18
+moved	pleochroma-cut	src/mesh_io/tests_report.rs	crates/pleochroma-cut-core	12
+moved	pleochroma-cut	src/settings/model/lighting_values.rs	crates/pleochroma-vault	12
+moved	pleochroma-cut	src/settings/model/ui_preferences.rs	crates/pleochroma-editor	1
+moved	pleochroma-cut	tests/tutorial_videos/section_folders_tests.rs	apps/pleochroma-cut/test-support	2
+moved	pleochroma-cut	tests/tutorial_videos/series_captions_tests.rs	apps/pleochroma-cut/test-support	6
+moved	pleochroma-cut	tests/tutorial_videos/series_plan_tests.rs	apps/pleochroma-cut/test-support	10
+moved	pleochroma-cut	tests/tutorial_videos/series_table_tests.rs	apps/pleochroma-cut/test-support	5
+moved	pleochroma-cut-core	tests/doc_facts.rs	crates/pleochroma-rules	3
+moved	pleochroma-net	tests/doc_facts.rs	crates/pleochroma-rules	3
+moved	pleochroma-vault	src/db/sqlite/tests/zoning_store.rs	apps/pleochroma-cut	1
+moved	pleochroma-vault	tests/doc_facts.rs	crates/pleochroma-rules	3
+moved	pleochroma-worker	src/render_cmd/shader_hint.rs	crates/pleochroma	5
+moved	pleochroma-worker	tests/doc_facts/other_texts.rs	crates/pleochroma-rules	1
+removed	pleochroma	src/color/metrics/accumulate.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	pleochroma	src/color/metrics/classify.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	pleochroma	src/color/metrics/fan.rs	7	the pose figures are summed from the light record of color/metrics/ledger
+removed	pleochroma	src/color/metrics/lighting.rs	11	the pose figures are summed from the light record of color/metrics/ledger
+removed	pleochroma	src/color/metrics/ray_trace.rs	3	the pose figures are summed from the light record of color/metrics/ledger
+removed	pleochroma	src/color/metrics/scintillation.rs	1	the pose figures are summed from the light record of color/metrics/ledger
+removed	pleochroma	src/color/metrics/scintillation_pole_tests.rs	2	the pose figures are summed from the light record of color/metrics/ledger
+removed	pleochroma	src/color/metrics/visibility.rs	7	the pose figures are summed from the light record of color/metrics/ledger
+removed	pleochroma	src/renderer/accel_beam.rs	9	the beam engine is not in the tree
+removed	pleochroma	src/renderer/adaptive/tests_offset.rs	14	the adaptive tile measure takes no noise offset
+removed	pleochroma	src/renderer/beam/	625	the beam engine is not in the tree
+removed	pleochroma	src/renderer/gpu/beam/	167	the beam engine is not in the tree
+removed	pleochroma	src/renderer/gpu_backend/backend/beam.rs	1	the beam engine is not in the tree
+removed	pleochroma	src/renderer/gpu_backend/backend/beam_loss_tests.rs	6	the beam engine is not in the tree
+removed	pleochroma	src/renderer/gpu_backend/backend/warmup_beam_tests.rs	2	the beam engine is not in the tree
+removed	pleochroma	src/renderer/path_cache/persist_beam_tests.rs	6	the beam engine is not in the tree
+removed	pleochroma	src/renderer/path_cache/tests_bounce_beam.rs	4	the beam engine is not in the tree
+removed	pleochroma	src/renderer/path_cache/tests_key_beam.rs	2	the beam engine is not in the tree
+removed	pleochroma	tests/beam_alloc_probe.rs	3	the beam engine is not in the tree
+removed	pleochroma	tests/beam_relight_has_no_option_form.rs	2	the beam engine is not in the tree
+removed	pleochroma	tests/beam_run_script_covers_gated_modules.rs	3	the beam engine is not in the tree
+removed	pleochroma	tests/beam_run_script_lists_slow_rows.rs	10	the beam engine is not in the tree
+removed	pleochroma	tests/beam_test_only_items_stay_gated.rs	2	the beam engine is not in the tree
+removed	pleochroma	tests/beam_thread_quota_is_a_parameter.rs	1	the beam engine is not in the tree
+removed	pleochroma-cli	src/args/tests_beam.rs	13	the beam engine is not in the tree
+removed	pleochroma-cut	src/bridge/export_thread/remote/beam_tiles.rs	5	the beam engine is not in the tree
+removed	pleochroma-cut	src/bridge/export_thread/worker/core/beam/tests.rs	20	the beam engine is not in the tree
+removed	pleochroma-cut	src/bridge/export_thread/worker/core/beam/tests_keep.rs	8	the beam engine is not in the tree
+removed	pleochroma-cut	src/bridge/export_thread/worker/core/beam/tests_remote.rs	10	the beam engine is not in the tree
+removed	pleochroma-cut	src/bridge/export_thread/worker/core/beam_off_tests.rs	2	the beam engine is not in the tree
+removed	pleochroma-cut	src/bridge/render_thread/ray_beams/tests.rs	17	the beam engine is not in the tree
+removed	pleochroma-cut	src/bridge/render_thread/still_beams/tests.rs	22	the beam engine is not in the tree
+removed	pleochroma-cut	src/settings/model/tests_beam_keys.rs	2	the beam engine is not in the tree
+removed	pleochroma-net	src/messages/beam_tiles.rs	11	the beam engine is not in the tree
+removed	pleochroma-worker	src/coordinator/tests/beam_tiles.rs	5	the beam engine is not in the tree
+removed	pleochroma-worker	src/render_core/beam.rs	2	the beam engine is not in the tree
+removed	pleochroma-worker	src/serve/tests/beam_refusal.rs	1	the beam engine is not in the tree
+removed	pleochroma-worker	src/serve/tests/beam_tiles.rs	6	the beam engine is not in the tree

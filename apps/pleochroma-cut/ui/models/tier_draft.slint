@@ -1,0 +1,101 @@
+// The Tier tab's draft: what the cutter typed into the flat and the concave tier form, the
+// baseline it was loaded from and the request a refused move left open.
+//
+// It lives here, not in `EditorInspector`, because the Edit tab (and with it the inspector) is
+// unmounted while another tab shows. A draft held by the component died with it; held by this
+// global it survives the remount, and `EditorInspector.resume_after_mount` settles it against
+// the design as it is then.
+import { ConcaveFormData, ConcaveFormGap, ConcaveToolPicture } from "../types.slint";
+import { EditorModel } from "editor.slint";
+
+export global TierDraft {
+    // The tool of a concave draft on the stone, for the gear's number of teeth.
+    pure callback concave_tool_picture(ConcaveFormData, float) -> ConcaveToolPicture;
+    // What the parser would refuse first in a concave draft, for the gear's number of teeth.
+    pure callback concave_form_gap(ConcaveFormData, float) -> ConcaveFormGap;
+
+    // Flat tier form.
+    in-out property <string> tier_angle: "0.0";
+    in-out property <int> tier_constraint_kind: 0;
+    in-out property <string> tier_constraint_text: "";
+    in-out property <bool> tier_constraint_share: false;
+    in-out property <string> tier_name: "";
+    in-out property <string> tier_indices: "";
+
+    // What the margin bar under the Angle field depends on. Rust reads the values itself.
+    property <string> margin_inputs: root.loaded_tier_identity + "\u{1}" + root.loaded_tier_index
+        + "\u{1}" + root.tier_name + "\u{1}" + root.tier_angle + "\u{1}" + EditorModel.effective_ri_text;
+    changed margin_inputs => { EditorModel.angle_live_preview(); }
+
+    // Concave tier form.
+    in-out property <string> c_name: "";
+    in-out property <string> c_angle: "";
+    in-out property <string> c_indices: "";
+    in-out property <string> c_instructions: "";
+    in-out property <int> c_tool: 0;
+    in-out property <string> c_theta: "";
+    in-out property <string> c_x: "";
+    in-out property <string> c_y: "";
+    in-out property <string> c_z: "";
+    in-out property <string> c_diameter: "";
+    in-out property <string> c_tool_angle: "";
+    in-out property <bool> c_reciprocating: false;
+
+    // Shared by the inspector and lesson Next. Line edits cannot contain the separator.
+    out property <string> concave_signature: root.c_name + "\u{1}" + root.c_angle + "\u{1}" + root.c_indices + "\u{1}"
+        + root.c_instructions + "\u{1}" + root.c_tool + "\u{1}" + root.c_theta + "\u{1}" + root.c_x + "\u{1}"
+        + root.c_y + "\u{1}" + root.c_z + "\u{1}" + root.c_diameter + "\u{1}" + root.c_tool_angle + "\u{1}"
+        + (root.c_reciprocating ? "1" : "0");
+
+    // The tier the draft belongs to: its row when it was last seen, its stable identity (the row
+    // moves, the identity does not) and the design revision it was loaded at.
+    in-out property <int> loaded_tier_index: -1;
+    in-out property <string> loaded_tier_identity: "";
+    in-out property <string> loaded_tier_revision: "";
+
+    // The values the draft was loaded with: `form_dirty` compares against them.
+    in-out property <string> loaded_angle_snapshot: "0.0";
+    in-out property <int> loaded_constraint_kind_snapshot: 0;
+    in-out property <string> loaded_constraint_text_snapshot: "";
+    in-out property <bool> loaded_constraint_share_snapshot: false;
+    in-out property <string> loaded_name_snapshot: "";
+    in-out property <string> loaded_indices_snapshot: "";
+    in-out property <string> loaded_concave_snapshot: "";
+
+    // The move a dirty draft refused (`pending_load_index`, -1 for "Add Tier") and the stable
+    // identity of its target, so a removed or reordered row cannot be loaded by a stale index.
+    in-out property <int> pending_load_index: -1;
+    in-out property <string> pending_load_identity: "";
+    in-out property <bool> show_dirty_warning: false;
+    in-out property <bool> dirty_warning_refused: false;
+    // The kind of the start a dirty draft refused.
+    in-out property <bool> pending_concave: false;
+    // The refused start was the girdle preset: "Discard Draft, Start New" opens the new form with it.
+    in-out property <bool> pending_girdle_preset: false;
+    // The `EditorModel.new_tier_pulse` the form has answered.
+    in-out property <int> new_tier_seen: 0;
+
+    // The `EditorModel.form_reset_pulse` this draft has been settled against: a reset that came
+    // while the form was not on screen blanks it.
+    in-out property <int> form_reset_seen: 0;
+
+    // Forgets the move a dirty draft refused, and with it the notice.
+    public function drop_pending_load() {
+        root.show_dirty_warning = false;
+        root.dirty_warning_refused = false;
+        root.pending_load_index = -1;
+        root.pending_load_identity = "";
+        root.pending_girdle_preset = false;
+    }
+
+    // The row a refused move lands on once it is resolved: its tier's current row when the request
+    // knows the tier by identity (`row_of_identity`, -1 when the tier is gone), else the recorded
+    // row; -1 when that row is not in the table (`tier_count` rows) any more. A removed or
+    // reordered row can then never be loaded through a stale index.
+    public pure function target_row(index: int, has_identity: bool, row_of_identity: int, tier_count: int) -> int {
+        if (has_identity) {
+            return row_of_identity >= 0 && row_of_identity < tier_count ? row_of_identity : -1;
+        }
+        return index >= 0 && index < tier_count ? index : -1;
+    }
+}

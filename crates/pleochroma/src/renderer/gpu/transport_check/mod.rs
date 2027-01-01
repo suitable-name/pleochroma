@@ -3,7 +3,7 @@
 //!
 //! Every case bank is compared against the REAL CPU function it was translated from. The real
 //! functions are `optics::raytracer::refraction::{compute_channel_transmission,
-//! compute_uniaxial_exit_transmission, context::narrow_compat}` (`p6_exit_splitting`), the four
+//! compute_uniaxial_exit_transmission, context::narrow_compat}` (`exit_splitting`), the four
 //! `optics::polarization::MuellerMatrix` constructors plus `StokesVector::apply_matrix`,
 //! `optics::raytracer::signed_frame_rotation_psi`, `optics::raytracer::tir_phase_delta`,
 //! `optics::dispersion::DispersionModel::evaluate`, `optics::raytracer::spectral_absorption`,
@@ -26,22 +26,27 @@
 
 use crate::renderer::gpu::{
     compute,
+    self_check_error::{InCheck, SelfCheck},
     ulp::{ulp_distance, within_tolerance},
 };
 
 mod absorption_pleochroism;
 mod bragg;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod crystal_boundary;
 mod dispersion;
 mod eigenmodes_biaxial;
 mod eigenmodes_uniaxial;
+mod exit_splitting;
+#[cfg(test)]
+mod fma_twin_tests;
 mod frame_and_tir;
 mod fresnel;
 mod nee;
 mod oriented;
-mod p2_uniaxial_fresnel;
-mod p6_exit_splitting;
 mod scattering;
 mod surface;
+mod uniaxial_fresnel;
 
 pub use surface::{
     SurfAlbedoCase, SurfGroundCase, SurfLobeCase, SurfTisCase, SurfWordCase, run_surface_albedo,
@@ -49,14 +54,16 @@ pub use surface::{
 };
 
 pub use nee::{
-    BalanceHeuristicCase, Dist1dFindBucketCase, Dist2dPdfCase, Dist2dSampleCase, NeeHgScatterCase,
-    run_balance_heuristic, run_dist1d_find_bucket, run_dist2d_pdf, run_dist2d_sample,
+    BalanceHeuristicCase, Dist1dFindBucketCase, Dist2dPdfCase, Dist2dSampleCase, NeeGroundCase,
+    NeeHgScatterCase, run_balance_heuristic, run_dist1d_find_bucket, run_dist2d_pdf,
+    run_dist2d_sample, run_dist2d_sample_zero_height, run_dist2d_sample_zero_width, run_nee_ground,
     run_nee_hg_scatter,
 };
 
 pub use absorption_pleochroism::{
     AbsorptionBandGpu, AbsorptionCase, AssignedModeAlphaUniaxialCase, PleochroicCase,
-    run_absorption, run_assigned_mode_alpha_uniaxial, run_isotropic_alpha,
+    run_absorption, run_absorption_over_count, run_assigned_mode_alpha_uniaxial,
+    run_isotropic_alpha,
 };
 pub use bragg::{BraggCase, run_bragg};
 pub use dispersion::{DispersionCase, run_dispersion};
@@ -80,10 +87,10 @@ pub use fresnel::{
     run_fresnel_transmission,
 };
 pub use oriented::{OrientedCase, run_oriented};
-pub use p2_uniaxial_fresnel::{
+pub use uniaxial_fresnel::{
     EntrySolvePairCase, InternalSolveCase, run_entry_solve_pair, run_internal_solve,
 };
-pub use p6_exit_splitting::{
+pub use exit_splitting::{
     ChannelTransmissionCase, NarrowCompatCase, NarrowCompatResult, UniaxialExitTransmissionCase,
     run_channel_transmission, run_narrow_compat, run_uniaxial_exit_transmission,
 };
@@ -287,7 +294,7 @@ fn run_stokes_case_bank<C: bytemuck::Pod + Clone + std::fmt::Debug>(
     config: &StokesCaseBankConfig,
     cases: &[C],
     cpu_fn: impl Fn(&C) -> [f32; 4],
-) -> UlpCheckResult<C> {
+) -> SelfCheck<UlpCheckResult<C>> {
     let total = cases.len();
     let in_buf = compute::upload(
         &ctx.device,
@@ -322,9 +329,9 @@ fn run_stokes_case_bank<C: bytemuck::Pod + Clone + std::fmt::Debug>(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 4);
-    ctx.assert_no_failure(config.entry_point);
+    )
+    .in_check(config.entry_point)?;
+    let gpu_out: Vec<f32> = ctx.checked_readback(&out_buf, total * 4, config.entry_point)?;
 
     let mut acc = UlpAccumulator::new(
         entry_point_label(config.entry_point),
@@ -337,7 +344,7 @@ fn run_stokes_case_bank<C: bytemuck::Pod + Clone + std::fmt::Debug>(
             acc.record(case, comp, cpu[c_idx], gpu_out[idx * 4 + c_idx]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 const fn entry_point_label(entry_point: &str) -> &'static str {
@@ -353,25 +360,27 @@ const fn entry_point_label(entry_point: &str) -> &'static str {
 /// One `#[test]` per case bank, so `cargo test` runs every bank, not only the harness example.
 ///
 /// Each test runs its bank on a real adapter and requires every compared value inside the
-/// bank's budget. It skips with a printed note when no adapter exists (`PLEOCHROMA_REQUIRE_GPU=1`
+/// bank's budget. It skips with a reported skip when no adapter exists (`PLEOCHROMA_REQUIRE_GPU=1`
 /// turns that into a failure), like the other hardware tests. A bank is one line of the table
 /// below; add or delete the line together with the bank.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod bank_tests {
-    use crate::renderer::gpu::merge_tests::renderer_or_skip;
+    use crate::renderer::gpu::{merge_tests::renderer_or_skip, self_check_error::SelfCheckError};
 
     /// Declares one test per `name => bank` line: `bank` is the bank's `run_*` function, which
-    /// takes the context and returns a result with `passed()`.
+    /// takes the context and returns a result with `passed()`, or the error of a check that could
+    /// not run (which fails the test with the check's name in its text).
     macro_rules! bank_tests {
         ($($test:ident => $run:path,)+) => {
             $(
                 #[test]
-                fn $test() {
+                fn $test() -> Result<(), SelfCheckError> {
                     let Some(renderer) = renderer_or_skip(stringify!($test)) else {
-                        return;
+                        return Ok(());
                     };
-                    let result = $run(renderer.context());
+                    let result = $run(renderer.context())?;
                     assert!(result.passed(), "{}: {result:#?}", stringify!($run));
+                    Ok(())
                 }
             )+
         };
@@ -379,6 +388,7 @@ mod bank_tests {
 
     bank_tests! {
         absorption_bank_passes => super::run_absorption,
+        absorption_band_count_above_eight_passes => super::run_absorption_over_count,
         isotropic_alpha_bank_passes => super::run_isotropic_alpha,
         assigned_mode_alpha_uniaxial_bank_passes => super::run_assigned_mode_alpha_uniaxial,
         bragg_bank_passes => super::run_bragg,
@@ -403,10 +413,17 @@ mod bank_tests {
         dist1d_find_bucket_bank_passes => super::run_dist1d_find_bucket,
         dist2d_pdf_bank_passes => super::run_dist2d_pdf,
         dist2d_sample_bank_passes => super::run_dist2d_sample,
+        // The shipped HDR column wrap (`hdr_wrap_x`) with a map of width 0 in the dims buffer.
+        dist2d_sample_zero_width_bank_passes => super::run_dist2d_sample_zero_width,
+        dist2d_sample_zero_height_bank_passes => super::run_dist2d_sample_zero_height,
         nee_hg_scatter_bank_passes => super::run_nee_hg_scatter,
+        // The shipped `nee_contribution_ground` of the frosted arm.
+        nee_ground_bank_passes => super::run_nee_ground,
         oriented_bank_passes => super::run_oriented,
         entry_solve_pair_bank_passes => super::run_entry_solve_pair,
         internal_solve_bank_passes => super::run_internal_solve,
+        // The three exit-splitting banks compare the GPU with the tracer's own functions
+        // (`compute_channel_transmission`, `compute_uniaxial_exit_transmission`, `narrow_compat`).
         channel_transmission_bank_passes => super::run_channel_transmission,
         uniaxial_exit_transmission_bank_passes => super::run_uniaxial_exit_transmission,
         narrow_compat_bank_passes => super::run_narrow_compat,
@@ -418,5 +435,28 @@ mod bank_tests {
         surface_word_bank_passes => super::run_surface_word,
         surface_albedo_bank_passes => super::run_surface_albedo,
         surface_ground_bank_passes => super::run_surface_ground,
+    }
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::UlpAccumulator;
+
+    /// A bank that compared nothing (a renamed material drops its cases) does
+    /// not pass; the same bank with one comparison inside the budget does, and one outside the
+    /// budget does not.
+    #[test]
+    fn a_bank_with_zero_comparisons_does_not_pass() {
+        let empty = UlpAccumulator::<u8>::new("empty", 8, 1e-6).finish();
+        assert_eq!(empty.total_comparisons, 0);
+        assert!(!empty.passed(), "zero comparisons must not pass");
+
+        let mut acc = UlpAccumulator::<u8>::new("one", 8, 1e-6);
+        acc.record(&0, "x", 1.0, 1.0);
+        assert!(acc.finish().passed());
+
+        let mut acc = UlpAccumulator::<u8>::new("off", 8, 1e-6);
+        acc.record(&0, "x", 1.0, 2.0);
+        assert!(!acc.finish().passed());
     }
 }

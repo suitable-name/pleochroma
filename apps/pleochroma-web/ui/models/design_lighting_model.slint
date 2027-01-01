@@ -1,0 +1,12 @@
+// The browser's "Lighting This Design Opens With" group in Render Settings
+// (`ui/components/render_settings_panel.slint`): whether the group can save the lighting for the
+// open design (`available`: a design is open and the library store exists), whether the library
+// holds a lighting row for it (`has-saved`), the row's summary line, and its two buttons. Rust
+// fills these from `src/render/design_lighting.rs`.
+export global DesignLightingModel {
+    in property <bool> available;
+    in property <bool> has-saved;
+    in property <string> summary;
+    callback use-for-design();
+    callback forget-for-design();
+}

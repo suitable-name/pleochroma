@@ -4,6 +4,7 @@ use super::{
     buffers::{self, Buffers},
     diagnostics::Counters,
     fan::FanGeometry,
+    measurement::assemble,
     postprocess::Postprocess,
     prepare,
     tone_cuda::ToneCuda,
@@ -20,11 +21,8 @@ use pleochroma::{
         raytracer::{FacetFinish, LightingPreset},
     },
 };
-use pleochroma_cut_core::{ObjectiveComponents, optimize::ObjectiveFidelity};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use pleochroma_cut_core::optimize::ObjectiveFidelity;
+use std::sync::{Arc, atomic::Ordering};
 
 pub(super) struct CudaState {
     context: Arc<CudaContext>,
@@ -64,7 +62,7 @@ struct DeviceCandidate {
 }
 struct PoseRun<'a> {
     fan: FanGeometry,
-    cancel: &'a AtomicBool,
+    cancelled: &'a dyn Fn() -> bool,
     device: DeviceCandidate,
     preset: LightingPreset,
 }
@@ -184,8 +182,19 @@ impl CudaState {
         &mut self,
         candidates: &[super::worker::Candidate],
     ) -> Result<Vec<ScoredOptics>, OpticalError> {
+        let cancelled = || {
+            candidates
+                .iter()
+                .all(super::worker::Candidate::is_cancelled)
+        };
+        if cancelled() {
+            return Err(OpticalError::Cancelled);
+        }
         let batch = self.pack_fast_batch(candidates)?;
-        let metrics = self.trace_fast_batch(&batch)?;
+        let metrics = self.trace_fast_batch(&batch, &cancelled)?;
+        if cancelled() {
+            return Err(OpticalError::Cancelled);
+        }
         self.reduce_fast_batch(candidates, &batch, &metrics)
     }
 
@@ -206,7 +215,7 @@ impl CudaState {
             .chain((0..candidates.len()).filter(|&i| !candidates[i].tools.is_empty()));
         for i in indices {
             let c = &candidates[i];
-            if c.planes.is_empty() {
+            if c.planes.is_empty() || !c.fan.is_measured() {
                 continue;
             }
             let stone = c.stone();
@@ -272,7 +281,11 @@ impl CudaState {
         })
     }
 
-    fn trace_fast_batch(&mut self, batch: &PackedBatch) -> Result<Vec<[f32; 3]>, OpticalError> {
+    fn trace_fast_batch(
+        &mut self,
+        batch: &PackedBatch,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Option<[f32; 3]>>, OpticalError> {
         self.context.bind_to_thread().map_err(runtime_error)?;
         let ray_count = batch.ray_count;
         let planar_rays = batch.planar_rays;
@@ -300,6 +313,10 @@ impl CudaState {
             ] {
                 if len == 0 {
                     continue;
+                }
+                if cancelled() {
+                    self.stream.synchronize().map_err(runtime_error)?;
+                    return Err(OpticalError::Cancelled);
                 }
                 let begin = u32::try_from(start).map_err(runtime_error)?;
                 let rays = u32::try_from(len).map_err(runtime_error)?;
@@ -340,24 +357,23 @@ impl CudaState {
         &mut self,
         candidates: &[super::worker::Candidate],
         batch: &PackedBatch,
-        metrics: &[[f32; 3]],
+        metrics: &[Option<[f32; 3]>],
     ) -> Result<Vec<ScoredOptics>, OpticalError> {
         let mut results = Vec::with_capacity(candidates.len());
         let mut tones = Vec::new();
         let mut tone_slots = Vec::new();
         for (i, candidate) in candidates.iter().enumerate() {
-            let Some(slot) = batch.metric_slots[i] else {
-                results.push(empty_score());
+            let Some(slot) = batch.metric_slots[i].filter(|_| !candidate.is_cancelled()) else {
+                results.push(ScoredOptics::no_geometry());
                 continue;
             };
             let row = metrics
                 .get(slot)
                 .ok_or_else(|| runtime_error("native metric result missing"))?;
-            results.push(ScoredOptics {
-                components: components(*row),
-                tone: FaceUpTone::NONE,
-                poses: 1,
-            });
+            results.push(assemble(&[*row], FaceUpTone::NONE, ObjectiveFidelity::Fast));
+            if row.is_none() {
+                continue;
+            }
             let (start, end, modes) = batch.ranges[i];
             tones.push(ToneRequest {
                 material: &candidate.material,
@@ -385,14 +401,14 @@ impl CudaState {
         material: &GemMaterial,
         fidelity: ObjectiveFidelity,
         preset: LightingPreset,
-        cancel: &AtomicBool,
+        cancelled: &dyn Fn() -> bool,
         fan: FanGeometry,
     ) -> Result<ScoredOptics, OpticalError> {
-        if cancel.load(Ordering::Relaxed) {
+        if cancelled() {
             return Err(OpticalError::Cancelled);
         }
-        if stone.geom.planes.is_empty() {
-            return Ok(empty_score());
+        if stone.geometry().planes.is_empty() || !fan.is_measured() {
+            return Ok(ScoredOptics::no_geometry());
         }
         let device = self.upload_candidate(stone, material, fan)?;
         let poses = prepare::poses(fidelity);
@@ -401,32 +417,12 @@ impl CudaState {
             &poses,
             PoseRun {
                 fan,
-                cancel,
+                cancelled,
                 device,
                 preset,
             },
         )?;
-        let components = if matches!(fidelity, ObjectiveFidelity::Fast) {
-            components(rows[0])
-        } else {
-            let (mut b, mut e, mut w) = (0.0f64, 0.0f64, 0.0f64);
-            for row in &rows[1..] {
-                b += f64::from(row[0]);
-                e += f64::from(row[1]);
-                w += f64::from(row[2]);
-            }
-            let n = (rows.len() - 1) as f64;
-            ObjectiveComponents {
-                tilt_brilliance_pct: (b / n) as f32,
-                extinction_pct: (e / n) as f32,
-                windowing_pct: (w / n) as f32,
-            }
-        };
-        Ok(ScoredOptics {
-            components,
-            tone,
-            poses: rows.len(),
-        })
+        Ok(assemble(&rows, tone, fidelity))
     }
 
     fn upload_candidate(
@@ -436,8 +432,8 @@ impl CudaState {
         fan: FanGeometry,
     ) -> Result<DeviceCandidate, OpticalError> {
         self.context.bind_to_thread().map_err(runtime_error)?;
-        let packed_planes: Vec<f32> = stone
-            .geom
+        let geometry = stone.geometry();
+        let packed_planes: Vec<f32> = geometry
             .planes
             .iter()
             .flat_map(|p| [p.normal[0], p.normal[1], p.normal[2], p.d])
@@ -446,7 +442,7 @@ impl CudaState {
         buffers::upload(
             &self.stream,
             &mut self.buffers.tools,
-            &tools::pack(stone.geom.tools),
+            &tools::pack(geometry.tools),
         )?;
         let params = prepare::material_params(material, fan);
         let modes = if params[0] == 0.0 { 1 } else { 2 };
@@ -456,10 +452,11 @@ impl CudaState {
             &mut self.buffers.finishes,
             &prepare::finishes(stone),
         )?;
-        let np = i32::try_from(stone.geom.planes.len()).map_err(runtime_error)?;
-        let nt = i32::try_from(stone.geom.tools.len()).map_err(runtime_error)?;
-        let nf = if stone.finishes.contains(&FacetFinish::Frosted) {
-            i32::try_from(stone.finishes.len()).map_err(runtime_error)?
+        let np = i32::try_from(geometry.planes.len()).map_err(runtime_error)?;
+        let nt = i32::try_from(geometry.tools.len()).map_err(runtime_error)?;
+        let finishes = stone.finishes();
+        let nf = if finishes.contains(&FacetFinish::Frosted) {
+            i32::try_from(finishes.len()).map_err(runtime_error)?
         } else {
             0
         };
@@ -471,16 +468,20 @@ impl CudaState {
         material: &GemMaterial,
         poses: &[(f32, f32)],
         run: PoseRun<'_>,
-    ) -> Result<(Vec<[f32; 3]>, FaceUpTone), OpticalError> {
+    ) -> Result<(Vec<Option<[f32; 3]>>, FaceUpTone), OpticalError> {
         let mut results = Vec::with_capacity(poses.len());
         let mut tone = FaceUpTone::NONE;
         for (tile_index, tile) in poses.chunks(self.max_poses).enumerate() {
-            if run.cancel.load(Ordering::Relaxed) {
+            if (run.cancelled)() {
+                self.stream.synchronize().map_err(runtime_error)?;
                 return Err(OpticalError::Cancelled);
             }
             let first = tile_index == 0;
             let rows = self.trace_pose_tile(tile, run.device, run.fan, first, run.preset)?;
-            if first {
+            if (run.cancelled)() {
+                return Err(OpticalError::Cancelled);
+            }
+            if first && rows.first().is_some_and(Option::is_some) {
                 let request = ToneRequest {
                     material,
                     preset: run.preset,
@@ -496,7 +497,7 @@ impl CudaState {
                     .ok_or_else(|| runtime_error("native face-up tone missing"))?;
             }
             results.extend(rows);
-            if run.cancel.load(Ordering::Relaxed) {
+            if (run.cancelled)() {
                 return Err(OpticalError::Cancelled);
             }
         }
@@ -510,7 +511,7 @@ impl CudaState {
         fan: FanGeometry,
         first: bool,
         preset: LightingPreset,
-    ) -> Result<Vec<[f32; 3]>, OpticalError> {
+    ) -> Result<Vec<Option<[f32; 3]>>, OpticalError> {
         let DeviceCandidate { np, nt, nf, modes } = device;
         let per_pose = self.cell_count * 5 * modes * 12;
         buffers::ensure(
@@ -581,24 +582,5 @@ impl CudaState {
             tile.len() as u32,
             rays,
         )
-    }
-}
-
-fn components(row: [f32; 3]) -> ObjectiveComponents {
-    ObjectiveComponents {
-        tilt_brilliance_pct: row[0],
-        extinction_pct: row[1],
-        windowing_pct: row[2],
-    }
-}
-fn empty_score() -> ScoredOptics {
-    ScoredOptics {
-        components: ObjectiveComponents {
-            windowing_pct: 5.0,
-            extinction_pct: 5.0,
-            tilt_brilliance_pct: 85.0,
-        },
-        tone: FaceUpTone::NONE,
-        poses: 0,
     }
 }

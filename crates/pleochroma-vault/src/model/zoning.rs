@@ -1,13 +1,15 @@
-//! Rows of the zoning, rough-colour, pose, pattern and colour-variant side tables.
+//! Rows of the zoning, rough-color, pose, pattern and color-variant side tables.
 //!
 //! The vault never parses these payloads: `zoned_json` and `fit_json` are opaque JSON text,
 //! and the photo `data` is an opaque blob whose layout `encoding` names. The application
 //! (`pleochroma-cut`) owns every format, so a change to one needs no migration here.
 
-/// The fitted rough colour of one saved rough plan (`rough_colour`).
+use super::material::CustomMaterialRow;
+
+/// The fitted rough color of one saved rough plan (`rough_colour`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoughColourRow {
-    /// The saved rough plan this colour belongs to (`saved_rough_plans.plan_id`).
+    /// The saved rough plan this color belongs to (`saved_rough_plans.plan_id`).
     pub plan_id: i64,
     /// The zoned absorption in the rough frame, as JSON text.
     pub zoned_json: String,
@@ -15,7 +17,7 @@ pub struct RoughColourRow {
     pub fit_json: String,
     /// The application's format version of both texts.
     pub version: u32,
-    /// Unix seconds when the colour was stored.
+    /// Unix seconds when the color was stored.
     pub created: i64,
 }
 
@@ -100,6 +102,100 @@ impl StoneChoiceRow {
     }
 }
 
+/// The saved plan row a checked writer compares (`saved_rough_plans`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPlanStamp {
+    /// Unix seconds of the last change of the plan.
+    pub updated_at: i64,
+    /// The format version of the payload.
+    pub payload_version: u32,
+    /// The stored plan text.
+    pub payload: String,
+}
+
+/// What identifies one cached photo image without holding its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhotoStamp {
+    /// The rig view.
+    pub view: u32,
+    /// The application's name for the image.
+    pub kind: String,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// The layout of the bytes.
+    pub encoding: String,
+    /// Size of the stored bytes.
+    pub byte_len: u64,
+    /// Digest of the bytes; comparable only within one process.
+    pub digest: u64,
+}
+
+/// The stored plan, color and photos of a saved plan as a writer read them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColourRevision {
+    /// The plan row, `None` when the plan does not exist.
+    pub plan: Option<SavedPlanStamp>,
+    /// The color row, `None` when the plan has no color.
+    pub colour: Option<RoughColourRow>,
+    /// The cached photos, ordered by view then kind.
+    pub photos: Vec<PhotoStamp>,
+}
+
+impl ColourRevision {
+    /// Whether `other` holds the same color and photos, whatever its plan row says.
+    #[must_use]
+    pub fn holds_same_colour(&self, other: &Self) -> bool {
+        let colour = |revision: &Self| {
+            revision.colour.as_ref().map(|row| {
+                (
+                    row.version,
+                    row.created,
+                    row.zoned_json.clone(),
+                    row.fit_json.clone(),
+                )
+            })
+        };
+        colour(self) == colour(other) && self.photos == other.photos
+    }
+}
+
+/// A plan's stored color with its cached photos, as one read transaction saw them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredColour {
+    /// What the plan held.
+    pub revision: ColourRevision,
+    /// The cached photo rows, ordered by view then kind.
+    pub photos: Vec<RoughColourPhotoRow>,
+}
+
+/// The stored plan, color and pose choices of a saved plan as a writer read them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoseRevision {
+    /// The plan row, `None` when the plan does not exist.
+    pub plan: Option<SavedPlanStamp>,
+    /// The color row, `None` when the plan has no color.
+    pub colour: Option<RoughColourRow>,
+    /// The color wizard's pose choices.
+    pub wizard: Vec<StonePoseChoiceRow>,
+    /// The planner's own stone choices.
+    pub planner: Vec<StoneChoiceRow>,
+    /// Whether the plan's Stone Orientation is "Best Color".
+    pub best_color: bool,
+}
+
+/// What became of a checked write of pose choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoseWrite {
+    /// Every row was written.
+    Stored,
+    /// The stored data is not what the writer had read; nothing was written.
+    Changed,
+    /// The writer took the write back before the commit; nothing was written.
+    Withdrawn,
+}
+
 /// The zones of one custom material (`material_zoning`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialZoningRow {
@@ -128,11 +224,35 @@ pub struct MaterialPatternRow {
     pub version: u32,
 }
 
+/// Everything the library holds under one custom material's name, as a checked writer compares
+/// it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMaterial {
+    /// The material row (`custom_gem_materials`).
+    pub row: CustomMaterialRow,
+    /// Its zones (`material_zoning`), if any.
+    pub zoning: Option<MaterialZoningRow>,
+    /// Its Color Pattern (`material_pattern`), if any.
+    pub pattern: Option<MaterialPatternRow>,
+    /// Whether "Use Color" made it and nobody edited it since.
+    pub adopted: bool,
+}
+
+/// What a checked write of a material did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MaterialSwap {
+    /// The write happened; this is what is stored under the name now (`None`: nothing).
+    Written(Option<Box<StoredMaterial>>),
+    /// What is stored differed from what was expected; nothing was written.
+    Changed,
+}
+
 /// One color variant a cutter saved for a material (`material_color_variants`).
 ///
 /// The vault never parses `variant_json`: the application owns the format (see
 /// `pleochroma_cut::gui::optics::color_variant_store`). The two timestamps are written by the
-/// vault itself; a row handed to a writer may carry any text there, it is ignored.
+/// vault itself; a row handed to `save` may carry any text there, it is ignored; `insert_as_is`
+/// stores the two times it is given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialColorVariantRow {
     /// The variant's stable key (`user.<uuid>`), unique across all materials.

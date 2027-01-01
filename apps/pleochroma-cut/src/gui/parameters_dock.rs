@@ -3,11 +3,13 @@
 //! The panel itself is Slint (`ui/components/design_panel.slint`, state in
 //! `ui/models/parameters.slint`'s `ParametersModel`). This module pushes the saved state into
 //! `ParametersModel` at start-up, offers [`show_panel`] as the one Rust way to open a tab, and
-//! writes the state back through the debounced settings writer on every change, the same shape
-//! as `gui::editor_layout`. The tabs' own controls keep their existing wiring
-//! (`gui::render::*`); nothing here touches them.
+//! writes the state back through the debounced settings writer on every change. The tabs' own
+//! controls keep their existing wiring (`gui::render::*`); nothing here touches them.
 
-use crate::{MainWindow, ParametersModel, settings::SettingsPersister};
+use crate::{
+    MainWindow, ParametersModel,
+    settings::{SettingsPersister, model::STONE_FOLD_BITS},
+};
 use slint::ComponentHandle;
 use std::sync::Arc;
 
@@ -31,6 +33,16 @@ impl PanelTab {
     /// The Slint `panel_tab` index of this tab.
     const fn index(self) -> i32 {
         self as i32
+    }
+
+    /// The tab's name as its segment reads.
+    pub(in crate::gui) const fn label(self) -> &'static str {
+        match self {
+            Self::Tiers => "Tiers",
+            Self::Stone => "Stone",
+            Self::Lighting => "Lighting",
+            Self::Render => "Render",
+        }
     }
 }
 
@@ -68,9 +80,9 @@ const fn model_state_for(panel_tab: i32) -> (bool, i32) {
 
 /// The fold mask of the Stone tab's cards with `bit` set or cleared; bits outside the four cards
 /// are dropped.
-const fn fold_mask_with(mask: i32, bit: i32, open: bool) -> i32 {
-    let bit = bit & 0b1111;
-    let mask = mask & 0b1111;
+fn fold_mask_with(mask: i32, bit: i32, open: bool) -> i32 {
+    let bit = bit & i32::from(STONE_FOLD_BITS);
+    let mask = mask & i32::from(STONE_FOLD_BITS);
     if open { mask | bit } else { mask & !bit }
 }
 
@@ -80,15 +92,14 @@ const fn fold_mask_with(mask: i32, bit: i32, open: bool) -> i32 {
 ///
 /// The assignments below queue `ParametersModel`'s own `changed` handlers, so `layout_changed`
 /// fires once after the first layout pass with the values just applied. That write stores what
-/// is already stored; it is harmless, so no first-firing guard is needed (unlike
-/// `editor_layout`, whose flag marks a layout as touched).
+/// is already stored; it is harmless, so no first-firing guard is needed.
 pub(super) fn setup_parameters_dock(ui: &MainWindow, settings_store: &Arc<SettingsPersister>) {
     let saved = settings_store.snapshot().settings;
     let model = ui.global::<ParametersModel>();
     let (tiers_shown, active_tab) = model_state_for(tab_from_saved(saved.design_panel_tab));
     model.set_tiers_shown(tiers_shown);
     model.set_active_tab(active_tab);
-    model.set_open(!saved.design_panel_folded);
+    model.set_open(!saved.layout_flags.design_panel_folded);
 
     model.set_stone_folds(i32::from(saved.stone_folds_open));
 
@@ -115,7 +126,7 @@ pub(super) fn setup_parameters_dock(ui: &MainWindow, settings_store: &Arc<Settin
         let folded = !model.get_open();
         let tab = tab_to_saved(model.get_panel_tab());
         settings_store.update(|s| {
-            s.settings.design_panel_folded = folded;
+            s.settings.layout_flags.design_panel_folded = folded;
             s.settings.design_panel_tab = tab;
         });
     });
@@ -154,6 +165,8 @@ mod tests {
         assert_eq!(fold_mask_with(2, 4, true), 6);
         assert_eq!(fold_mask_with(6, 2, false), 4);
         assert_eq!(fold_mask_with(0, 0b1_0000, true), 0);
+        assert_eq!(fold_mask_with(i32::from(u8::MAX), 1, false), 0b1110);
+        assert_eq!(STONE_FOLD_BITS, 0b1111);
     }
 
     #[test]

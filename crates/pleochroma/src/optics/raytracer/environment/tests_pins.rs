@@ -13,7 +13,6 @@
 //! table in paste-ready form.
 
 use super::*;
-use crate::optics::studio_rig::StudioRig;
 
 /// The three wavelengths each direction is evaluated at.
 const LAMBDAS: [f32; 3] = [450.0, 550.0, 650.0];
@@ -263,11 +262,14 @@ fn row_hash(
     shadow_deg: f32,
     dirs: &[Vec3],
 ) -> u64 {
-    let rig = StudioRig::new(pose.0, pose.1);
     let environment = preset
         .studio(EXPOSURE, pose.0, pose.1)
         .with_head_shadow(shadow_deg)
         .with_backdrop(0.0);
+    let lights = environment
+        .studio_lights()
+        .expect("a studio preset builds a studio environment");
+    let rig = *lights.rig();
     let cosines = head_shadow_cosines(environment.head_shadow_deg());
     let mut hash = FNV_OFFSET;
     // The wavelengths are run-time values in every render. As compile-time constants LLVM may
@@ -276,7 +278,7 @@ fn row_hash(
     let lambdas = std::hint::black_box(LAMBDAS);
     for &dir in dirs {
         let channels =
-            sample_environment_channels(environment, dir, &lambdas, Some(&rig), observer);
+            sample_environment_channels(environment, dir, &lambdas, Some(&lights), observer);
         for (&lambda, &value) in lambdas.iter().zip(&channels) {
             let single = sample_studio_environment_with_rig_shadow(
                 dir,

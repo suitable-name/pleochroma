@@ -1,37 +1,39 @@
-//! The helpers every move builder shares (blueprint 3.3 and 3.4).
+//! The helpers every move builder shares.
 //!
-//! - H1 [`depth_candidates`]: a new or re-cut tier never gets a free depth; its candidates are the
+//! - [`depth_candidates`]: a new or re-cut tier never gets a free depth; its candidates are the
 //!   corners the stone cut so far offers.
-//! - H2 [`adopt_in_place`]: a tier pinned to a depth that passes through a corner is turned into a
+//! - [`adopt_in_place`]: a tier pinned to a depth that passes through a corner is turned into a
 //!   picked meet at that corner, and nothing moves.
+//! - [`corner_keeps_facets`]: whether a picked corner leaves a tier's facets as real as they were
+//!   before the move (a re-pick passes over a nearer corner that would vanish or undersize them).
 //! - [`index_candidates`]: the index sets a new tier may take, from the gear and the symmetry.
 //! - [`angle_is_safe`], [`new_angle_is_safe`], [`settle_relations`] and [`next_free_name`]: the
 //!   rules the gate checks, offered to the builders so a seed is built to pass them.
 //!
 //! None of these changes a design; they return edits and plain data.
 
-use super::base::{BaseAnalysis, compare_indices, read_stone, stone_size};
+use super::base::{BaseAnalysis, compare_indices, read_stone, stone_size, warning_counts};
 use crate::{
     design::{
         Design, MEET_TOLERANCE_FRACTION, PickCorner, compute_tier_labels, is_girdle_angle,
         is_horizontal_angle,
     },
     edit::Edit,
+    manufacturability::{
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability_flat_with_geometry,
+    },
     optimize::MAX_SAFE_CANDIDATE_ANGLE_DEG,
-    orbit::{expected_orbit, orbit_units},
+    orbit::{SAME_POSITION_EPSILON, expected_orbit, orbit_units},
 };
 use pleochroma::geometry::meet_solver::{Block, SolveStrategy, SolvedTier};
 
-/// The most index sets [`index_candidates`] returns (blueprint 3.4).
+/// The most index sets [`index_candidates`] returns.
 pub const MAX_INDEX_SETS: usize = 6;
-
-/// Two index positions closer than this (in teeth) are the same position.
-const SAME_TOOTH: f64 = 1e-6;
 
 /// A follower's angle may differ from its relation's result by this much, in degrees.
 const RELATION_TOLERANCE_DEG: f64 = 1e-9;
 
-/// H1: the corners tier `tier` can be cut to on the stone cut before it, shallowest first.
+/// The corners tier `tier` can be cut to on the stone cut before it, shallowest first.
 ///
 /// These are [`Design::pick_corners`] without the corners that have an unnamed tier (a name is what
 /// a picked meet is stored by), ordered by the mast that puts the tier through the corner and then by
@@ -54,7 +56,7 @@ pub fn depth_candidates(design: &Design, solved: &[SolvedTier], tier: usize) -> 
     corners
 }
 
-/// H2: the edit that turns `tier` from a depth it holds into a picked meet at the corner it
+/// The edit that turns `tier` from a depth it holds into a picked meet at the corner it
 /// already passes through, or `None` when there is none to adopt.
 ///
 /// The corner is the one whose mast equals the tier's solved mast within
@@ -87,6 +89,44 @@ pub fn adopt_in_place(design: &Design, solved: &[SolvedTier], tier: usize) -> Op
     design.meet_pick_edit(tier, &corner)
 }
 
+/// Whether the pick `trial` holds for `tier` leaves the tier's facets as real as in `base`.
+///
+/// That is, the candidate solves and closes, and its vanished and undersized facet counts on the
+/// tier are no higher than the base tier's (the same comparison as the gate's step 6).
+///
+/// A re-pick uses this to pass over a nearer corner at which the tier's facet would vanish or
+/// shrink into a sliver.
+#[must_use]
+pub fn corner_keeps_facets(base: &BaseAnalysis, trial: &Design, tier: usize) -> bool {
+    let Some(id) = trial.tier_id_at(tier) else {
+        return false;
+    };
+    let Ok(solved) = trial.solve() else {
+        return false;
+    };
+    if solved.len() != trial.tiers.len()
+        || solved
+            .iter()
+            .any(|held| held.strategy == SolveStrategy::Failed)
+    {
+        return false;
+    }
+    let Some(reading) = read_stone(trial, &solved) else {
+        return false;
+    };
+    let warnings = check_manufacturability_flat_with_geometry(
+        trial,
+        &solved,
+        Some(&reading.mesh),
+        Some(&reading.metrics),
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    );
+    let counts = warning_counts(&warnings);
+    let now = counts.get(&id).copied().unwrap_or_default();
+    let before = base.warning_counts.get(&id).copied().unwrap_or_default();
+    now.vanishing <= before.vanishing && now.undersized <= before.undersized
+}
+
 /// One tooth per orbit unit of every tier of `block`, in tier order.
 fn block_teeth(base: &BaseAnalysis, block: Block) -> Vec<f64> {
     base.tiers_of_block(block)
@@ -106,7 +146,7 @@ fn bisector_teeth(base: &BaseAnalysis, cut_into: &[usize], ring: f64) -> Vec<f64
         .flat_map(|tier| tier.indices.iter().map(|index| index.rem_euclid(ring)))
         .collect();
     azimuths.sort_by(f64::total_cmp);
-    azimuths.dedup_by(|a, b| (*a - *b).abs() < SAME_TOOTH);
+    azimuths.dedup_by(|a, b| (*a - *b).abs() < SAME_POSITION_EPSILON);
     let Some(&first) = azimuths.first() else {
         return Vec::new();
     };
@@ -129,10 +169,10 @@ fn same_set(left: &[f64], right: &[f64]) -> bool {
         && left
             .iter()
             .zip(right)
-            .all(|(a, b)| (a - b).abs() < SAME_TOOTH)
+            .all(|(a, b)| (a - b).abs() < SAME_POSITION_EPSILON)
 }
 
-/// The index sets (blueprint 3.4) a new tier of `block` may take when it
+/// The index sets a new tier of `block` may take when it
 /// cuts into the tiers `cut_into`.
 ///
 /// Each set is the whole orbit of one seed tooth under the design's symmetry order and mirror

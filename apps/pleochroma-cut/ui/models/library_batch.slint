@@ -1,0 +1,46 @@
+// The library batch that is hidden: a preview, tilt-curve or RI range batch that runs (or waits
+// with its summary) while its dialog is closed. The status strip shows it as one chip, and the
+// Library menu brings it back. Everything is derived from the batches' own globals.
+//
+// Exported from `exports.slint`, so Rust can answer `chip_text` (`gui::batch`).
+import { BatchModel } from "batch.slint";
+import { RiBatchModel } from "ri_batch.slint";
+
+export global LibraryBatchModel {
+    // Running or finished, and the dialog is closed. A tilt run of the open design is no library
+    // batch.
+    out property <bool> preview_hidden: (BatchModel.preview_batch_running || BatchModel.preview_done) && !BatchModel.preview_visible;
+    out property <bool> tilt_hidden: !BatchModel.tilt_single && (BatchModel.tilt_batch_running || BatchModel.tilt_done) && !BatchModel.tilt_visible;
+    out property <bool> ri_hidden: (RiBatchModel.running || RiBatchModel.done) && !RiBatchModel.visible;
+    out property <bool> chip_visible: self.preview_hidden || self.tilt_hidden || self.ri_hidden;
+
+    // What the chip shows, of the first hidden batch: previews, tilt curves, RI ranges.
+    out property <string> kind: self.preview_hidden ? "preview" : self.tilt_hidden ? "tilt" : self.ri_hidden ? "ri" : "";
+    out property <bool> done: self.preview_hidden ? BatchModel.preview_done
+        : self.tilt_hidden ? BatchModel.tilt_done
+        : self.ri_hidden && RiBatchModel.done;
+    property <int> completed: self.preview_hidden ? BatchModel.preview_design_index
+        : self.tilt_hidden ? BatchModel.tilt_design_index
+        : RiBatchModel.design_index;
+    property <int> total: self.preview_hidden ? BatchModel.preview_design_total
+        : self.tilt_hidden ? BatchModel.tilt_design_total
+        : RiBatchModel.design_total;
+
+    // The text of the chip of a batch that runs; a batch that is done shows its heading.
+    pure callback chip_text(string, int, int) -> string;
+    out property <string> label: !self.done ? self.chip_text(self.kind, self.completed, self.total)
+        : self.preview_hidden ? BatchModel.preview_heading
+        : self.tilt_hidden ? BatchModel.tilt_heading
+        : RiBatchModel.heading;
+
+    // Makes the hidden dialog visible again.
+    public function show() {
+        if (self.preview_hidden) {
+            BatchModel.preview_visible = true;
+        } else if (self.tilt_hidden) {
+            BatchModel.tilt_visible = true;
+        } else if (self.ri_hidden) {
+            RiBatchModel.visible = true;
+        }
+    }
+}

@@ -19,20 +19,19 @@ use super::{
 use crate::{
     gpu_geometry::{GeometryDiagnostics, GpuGeometry},
     gpu_optics::{
-        CudaOpticalScorer, FanExtent, OpticalDiagnostics, OpticalError, OpticalWork, ScoredOptics,
+        CudaOpticalScorer, FanExtent, OpticalDiagnostics, OpticalError, OpticalMeasurement,
+        OpticalWork, ScoredOptics,
     },
     gpu_solid::{GpuSolid, SolidDiagnostics, SolidResult},
 };
 
 /// Arithmetic identity for geometry, projection and optical CUDA execution.
 ///
-/// Persisted validation and oracle caches must not mix this route with older math. A stalled
-/// projection certifies at most four deferred line trials, the smallest residual first.
-///
-/// `cuda-env-v8` (0.12.3): the genuinely-biaxial branch of `wave_index` mirrors the CPU's
-/// shifted Fresnel solve, so weakly birefringent materials score with the CPU indices instead
-/// of the naive `B^2 - 4C` ones.
-pub const CUDA_ENVIRONMENT_MATH: &str = "cuda-env-v8";
+/// v9 uses damped box-constrained QR with bound release and a separate witness budget.
+/// Projection screens require proofs and retarget travel uses synchronized authoritative
+/// capture. Solids use binding-first face ownership, and CUDA optics use grouped CSG
+/// boundaries, geometry-scaled ray tolerances and required measured poses.
+pub const CUDA_ENVIRONMENT_MATH: &str = "cuda-env-v9";
 
 /// The physical execution route and cumulative work of one training run.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -64,7 +63,7 @@ pub struct EnvExecution {
     optical_fallbacks: AtomicU64,
     last_fallback: Mutex<Option<String>>,
     failure: Mutex<Option<String>>,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for EnvExecution {
@@ -81,7 +80,21 @@ impl EnvExecution {
     /// # Errors
     /// Returns missing CUDA/NVRTC support or kernel initialization errors.
     pub fn new_cuda(ordinal: usize) -> Result<Arc<Self>, String> {
-        let solid = GpuSolid::new_cuda(ordinal)?;
+        Self::new_cuda_scoped(ordinal, Arc::default())
+    }
+
+    /// Start native environment services with a run-owned cancellation flag.
+    ///
+    /// The caller sets the flag when retiring the run. Resource owners finish their
+    /// active tile and release it safely. Use a fresh flag for a different run.
+    ///
+    /// # Errors
+    /// Returns missing CUDA/NVRTC support or kernel initialization errors.
+    pub fn new_cuda_scoped(
+        ordinal: usize,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>, String> {
+        let solid = GpuSolid::new_cuda_scoped(ordinal, Arc::clone(&cancelled))?;
         Ok(Arc::new(Self {
             optics: CudaOpticalScorer::new(ordinal, 128).map_err(|error| error.to_string())?,
             geometry: GpuGeometry::new_cuda_with_solid(ordinal, Arc::clone(&solid))?,
@@ -90,7 +103,7 @@ impl EnvExecution {
             optical_fallbacks: AtomicU64::new(0),
             last_fallback: Mutex::new(None),
             failure: Mutex::new(None),
-            cancelled: AtomicBool::new(false),
+            cancelled,
         }))
     }
 
@@ -101,11 +114,23 @@ impl EnvExecution {
     pub fn check(&self) -> Result<(), String> {
         self.geometry.check()?;
         self.solid.check()?;
-        let failure = self.failure.lock().map_err(|error| error.to_string())?;
-        if let Some(error) = failure.as_ref() {
-            return Err(error.clone());
+        let failure = self
+            .failure
+            .lock()
+            .map_err(|error| error.to_string())?
+            .clone();
+        if let Some(error) = failure {
+            return Err(error);
         }
         self.optics.diagnostics().first_error.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn check_work(&self) -> Result<(), EvalFailure> {
+        self.check().map_err(|_| EvalFailure::NonFiniteScore)?;
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(EvalFailure::Cancelled);
+        }
+        Ok(())
     }
 
     /// Read work counters without waiting for the optical kernel's execution lock.
@@ -145,12 +170,21 @@ impl EnvExecution {
         fidelity: ObjectiveFidelity,
         lighting: LightingPreset,
     ) -> Result<Option<PendingOptics>, EvalFailure> {
-        if self.check().is_err() {
-            return Err(EvalFailure::NonFiniteScore);
+        self.check_work()?;
+        match self.optics.supports(stone, material) {
+            Ok(()) => {}
+            Err(OpticalError::Unsupported(reason)) => {
+                self.record_optical_fallback(reason);
+                return Ok(None);
+            }
+            Err(error) => {
+                self.latch_runtime_error(&error);
+                return Err(EvalFailure::NonFiniteScore);
+            }
         }
         // Match the reference's quantized f32 planes, not authored f64 geometry.
         let fan_planes: Vec<_> = stone
-            .geom
+            .geometry()
             .planes
             .iter()
             .map(|plane| {
@@ -167,16 +201,20 @@ impl EnvExecution {
         let extent = self
             .solid
             .measure_extent(&fan_planes, &self.cancelled)
-            .map_err(|_| EvalFailure::NonFiniteScore)?
+            .map_err(|error| solid_eval_failure(&error))?
             .filter(|extent| extent.width.is_finite() && extent.width > 0.0)
             .map_or(FanExtent::UNMEASURED, |extent| FanExtent {
                 half_width: (extent.width * 0.5) as f32,
                 bounding_radius: extent.radius as f32,
             });
-        match self
-            .optics
-            .prepare_with_width(stone, material, fidelity, lighting, extent)
-        {
+        match self.optics.prepare_validated_with_width(
+            stone,
+            material,
+            fidelity,
+            lighting,
+            extent,
+            Some(&self.cancelled),
+        ) {
             Ok(work) => {
                 let mut pending = PendingOptics {
                     execution: Arc::clone(self),
@@ -186,17 +224,23 @@ impl EnvExecution {
                 pending.poll();
                 Ok(Some(pending))
             }
-            Err(OpticalError::Unsupported(reason)) => {
-                self.optical_fallbacks.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut last) = self.last_fallback.lock() {
-                    *last = Some(reason);
-                }
-                Ok(None)
-            }
             Err(error) => {
-                self.optical_failure(&error);
+                self.latch_runtime_error(&error);
                 Err(EvalFailure::NonFiniteScore)
             }
+        }
+    }
+
+    pub(super) fn record_optical_fallback(&self, reason: String) {
+        self.optical_fallbacks.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut last) = self.last_fallback.lock() {
+            *last = Some(reason);
+        }
+    }
+
+    fn latch_runtime_error(&self, error: &OpticalError) {
+        if error.is_service_failure() {
+            self.optical_failure(error);
         }
     }
 
@@ -213,10 +257,18 @@ impl EnvExecution {
         planes: &[(glam::DVec3, f64)],
         tools: &[ToolPrimitive],
     ) -> Result<SolidResult, EvalFailure> {
-        self.check().map_err(|_| EvalFailure::NonFiniteScore)?;
+        self.check_work()?;
         self.solid
             .build_and_measure(planes, tools)
-            .map_err(|_| EvalFailure::NonFiniteScore)
+            .map_err(|error| solid_eval_failure(&error))
+    }
+}
+
+fn solid_eval_failure(error: &str) -> EvalFailure {
+    if error == crate::gpu_solid::ENUMERATION_CANCELLED {
+        EvalFailure::Cancelled
+    } else {
+        EvalFailure::NonFiniteScore
     }
 }
 
@@ -224,6 +276,7 @@ impl EnvCore {
     pub(super) fn set_execution(&mut self, execution: Arc<EnvExecution>) {
         self.space.set_gpu_geometry(Arc::clone(&execution.geometry));
         self.execution = Some(execution);
+        self.invalidate_work();
     }
 }
 
@@ -291,15 +344,27 @@ pub(super) struct PendingOptics {
     result: Option<Result<ScoredOptics, EvalFailure>>,
 }
 
+/// The result when at least one pose was evaluated. No evaluated pose means the figures are the
+/// "no geometry" ones ([`ScoredOptics::no_geometry`]); a score or a training sample never rests
+/// on them (FX45, seen).
+///
+/// # Errors
+///
+/// [`EvalFailure::NonFiniteScore`] for a result with no pose.
+pub(super) const fn require_poses(result: ScoredOptics) -> Result<ScoredOptics, EvalFailure> {
+    if result.has_poses() {
+        Ok(result)
+    } else {
+        Err(EvalFailure::NonFiniteScore)
+    }
+}
+
 impl PendingOptics {
     pub(super) fn poll(&mut self) -> bool {
         if self.result.is_some() {
             return true;
         }
         let work = self.work.as_mut().expect("unfinished optical ticket");
-        if self.execution.cancelled.load(Ordering::Relaxed) {
-            work.cancel();
-        }
         let result = match self.execution.optics.try_submit(work) {
             Ok(false) => return false,
             Ok(true) => {
@@ -320,21 +385,15 @@ impl PendingOptics {
                 self.execution
                     .optical_requests
                     .fetch_add(1, Ordering::Relaxed);
-                // No evaluated pose means the figures are the "no geometry" placeholders; a
-                // score or a training sample never rests on them.
-                if result.poses == 0 {
-                    Err(EvalFailure::NonFiniteScore)
+                if result.measurement == OpticalMeasurement::Complete {
+                    require_poses(result)
                 } else {
-                    Ok(result)
+                    Err(EvalFailure::NonFiniteScore)
                 }
             }
+            Err(OpticalError::Cancelled) => Err(EvalFailure::Cancelled),
             Err(error) => {
-                // Cancellation is a control outcome, not an infrastructure failure: latching
-                // it as the run's first fatal optical error would fail every later `check`
-                // with a "cancelled" verdict.
-                if !matches!(error, OpticalError::Cancelled) {
-                    self.execution.optical_failure(&error);
-                }
+                self.execution.latch_runtime_error(&error);
                 Err(EvalFailure::NonFiniteScore)
             }
         });
@@ -348,6 +407,12 @@ impl PendingOptics {
             ));
             return Err(EvalFailure::NonFiniteScore);
         }
-        self.result.take().expect("ready optical result")
+        let result = self.result.take().expect("ready optical result")?;
+        self.execution.check_work()?;
+        Ok(result)
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_poll_tests.rs"]
+mod poll_tests;

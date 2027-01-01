@@ -5,6 +5,8 @@
 //! 129 values by linear interpolation. The relative error of the interpolation is at most
 //! `ln(2)^2 / (8 * 128^2)`, which is 3.7e-6, well inside the 1e-4 bound the tests enforce.
 
+use crate::cast::{f32_to_u32, f64_to_f32};
+
 /// Number of interpolation cells of the `2^-f` table.
 pub const EXP_CELLS: usize = 128;
 
@@ -33,26 +35,20 @@ impl Default for ExpTable {
 }
 
 /// `2^-n` for the integral `n` in `[0, 126]`, built from the exponent bits.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "n is an integral float in [0, 126], so it converts exactly"
-)]
-const fn pow2_neg(n: f32) -> f32 {
-    f32::from_bits((127 - n as u32) << 23)
+///
+/// `n` is an integral float in that range, so it converts exactly.
+fn pow2_neg(n: f32) -> f32 {
+    f32::from_bits((127 - f32_to_u32(n)) << 23)
 }
 
 impl ExpTable {
     /// Builds the table; the values are computed in `f64` and rounded once to `f32`.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the f64 table values are rounded to f32 on purpose"
-    )]
     pub fn new() -> Self {
         let mut values = [0.0f32; EXP_VALUES];
         for (i, slot) in values.iter_mut().enumerate() {
-            *slot = (-(i as f64) / EXP_CELLS as f64).exp2() as f32;
+            // The f64 table values are rounded to f32 on purpose.
+            *slot = f64_to_f32((-(i as f64) / EXP_CELLS as f64).exp2());
         }
         Self { values }
     }

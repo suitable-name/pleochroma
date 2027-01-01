@@ -28,6 +28,7 @@ use pleochroma_editor::{
         AUTO_SOLVE_DEBOUNCE, SolveCostEstimate, should_schedule_auto_solve,
         should_solve_synchronously_for,
     },
+    view_model::rows::LastSolve,
 };
 use pleochroma_web_core::solve::{
     SolveOutcome, SolveResponse, TierWarning, solve_design, to_solved_tiers,
@@ -42,6 +43,9 @@ pub struct SolvedSnapshot {
     pub generation: u64,
     /// One entry per tier, in tier order.
     pub tiers: Vec<SolvedTier>,
+    /// The same readings tagged with the tier ids of the design they were solved for, for
+    /// the stale rows after an edit; `None` when the readings cannot be paired with its tiers.
+    pub last_solve: Option<LastSolve>,
     /// The solid-status line (`status_text_and_is_problem_from_solved`).
     pub status: String,
     /// Whether `status` describes a problem.
@@ -128,6 +132,16 @@ impl SolveState {
     #[must_use]
     pub fn last_tiers(&self) -> Option<&[SolvedTier]> {
         self.solved.as_ref().map(|solved| solved.tiers.as_slice())
+    }
+
+    /// The newest successful solve's readings tagged with the tier ids they were solved for,
+    /// any generation (for stale display); `None` when there is no solve or its readings
+    /// cannot be paired with the solved design's tiers.
+    #[must_use]
+    pub fn last_solve(&self) -> Option<&LastSolve> {
+        self.solved
+            .as_ref()
+            .and_then(|solved| solved.last_solve.as_ref())
     }
 
     /// The viewport planes, only if the solve is of `generation`.
@@ -364,7 +378,13 @@ pub fn install(
     }
     match response {
         SolveResponse::Solved(outcome) => {
-            install_outcome(&mut state.solve, generation, outcome, took);
+            install_outcome(
+                &mut state.solve,
+                &state.session.design,
+                generation,
+                outcome,
+                took,
+            );
         }
         SolveResponse::InvalidDesign { message } => {
             fail(
@@ -406,7 +426,13 @@ pub fn install_failure(
 }
 
 /// Stores a finished [`SolveOutcome`].
-fn install_outcome(solve: &mut SolveState, generation: u64, outcome: SolveOutcome, took: Duration) {
+fn install_outcome(
+    solve: &mut SolveState,
+    design: &Design,
+    generation: u64,
+    outcome: SolveOutcome,
+    took: Duration,
+) {
     let SolveOutcome {
         solved,
         error,
@@ -421,9 +447,12 @@ fn install_outcome(solve: &mut SolveState, generation: u64, outcome: SolveOutcom
         fail(solve, generation, message, took);
         return;
     };
+    let tiers = to_solved_tiers(&solved);
+    let last_solve = LastSolve::new(design, tiers.clone());
     solve.solved = Some(SolvedSnapshot {
         generation,
-        tiers: to_solved_tiers(&solved),
+        tiers,
+        last_solve,
         status: status_text,
         problem: status_is_problem,
         took,

@@ -63,6 +63,7 @@ component MetricRow inherits Rectangle {
 }
 
 export component OverviewPanel inherits ScrollView {
+    in property <color> chart-line: TrainerTheme.accent-green;
     horizontal-scrollbar-policy: always-off;
 
     VerticalLayout {
@@ -97,7 +98,7 @@ export component OverviewPanel inherits ScrollView {
                 KpiCard {
                     title: "BEST TRAINING SCORE";
                     value: UiState.figure(TrainingController.has_best, TrainingController.best_score, 2);
-                    tip: "Lowest final objective score reached by a completed training episode.";
+                    tip: "Lowest final objective loss reached by a completed episode, in points. Lower is better. Weighted windowing, extinction and lost tilt brilliance can include yield and face-up tone loss, plus a penalty for a specified shape target.";
                     accent: TrainerTheme.accent-amber;
                 }
                 KpiCard {
@@ -143,7 +144,8 @@ export component OverviewPanel inherits ScrollView {
             spacing: 10px;
             Chart {
                 data: TrainingController.reward_chart;
-                line: TrainerTheme.accent-green;
+                series: 0;
+                line: root.chart-line;
                 min-height: 230px;
                 horizontal-stretch: 3;
             }

@@ -1,4 +1,4 @@
-//! Tests of M8, the girdle facets (blueprint 3.5): the doubling of the girdle and the removal of a
+//! Tests of M8, the girdle facets: the doubling of the girdle and the removal of a
 //! clipping tier, on the standard round brilliant.
 
 use super::{GIRDLE, brilliant_base, diamond};
@@ -12,7 +12,8 @@ use crate::{
             girdle::{GirdleChange, GirdleFacets, GirdleParams, build},
         },
         types::{
-            ExploreOptions, GateFailure, GateFailureKind, GirdleState, MoveFamily, WeaknessKind,
+            ExploreOptions, GateFailure, GateFailureKind, GirdleState, MoveFamily, Switch,
+            Switches, WeaknessKind,
         },
     },
     orbit::{OrbitUnit, expected_orbit, orbit_units},
@@ -24,7 +25,7 @@ fn outline_may_change(max_seeds: usize) -> SeedLimits {
     SeedLimits {
         max_seeds,
         options: ExploreOptions {
-            keep_outline: false,
+            switches: Switches::ALL_ON.with(Switch::KeepOutline, false),
             ..ExploreOptions::default()
         },
     }
@@ -155,7 +156,7 @@ fn the_gate_may_judge_the_changed_outline_but_finds_no_fault_of_the_builder() {
 #[test]
 fn a_removal_takes_the_added_tier_away_again() {
     let base = brilliant_base();
-    let grown: BaseAnalysis = BaseAnalysis::build(&doubled().design, &diamond())
+    let grown: BaseAnalysis = BaseAnalysis::build(&doubled().design, &diamond(), None)
         .expect("the doubled brilliant solves and closes");
     let removal = GirdleParams {
         change: GirdleChange::Remove,

@@ -109,6 +109,7 @@ export global Navigation {
         else if (target == 29) { ChoiceSheet.open = false; }
         else if (target == 30) {
             exit-armed = true;
+            Shell.toast-dismissed();
             Shell.toast-text = exit-hint;
             Shell.toast-visible = true;
         }

@@ -4,8 +4,8 @@
 //! field), which would refuse every saved run with a misleading "changed" error. These
 //! identities name their fields explicitly with stable spellings: a field enters only by being
 //! listed here, a `revision` bump marks a change of meaning, and a refused resume names the
-//! fields that differ. Recovery bundles store both forms; a resume is accepted when either
-//! matches.
+//! fields that differ. Recovery bundles use this identity whenever present. The Debug form
+//! is retained for reading historical bundles and reconstructing old validation journals.
 //!
 //! Adding a field to a list: give it the value that reproduces the behaviour before the field
 //! existed in the list's `ADDED_*` table, so bundles saved without it still match while that
@@ -284,9 +284,18 @@ pub(super) fn config_identity(cfg: &RunConfig) -> SemanticIdentity {
 }
 
 /// The field-level identity of the corpus (see `DatasetSplit::semantic_identity_fields`).
-pub(super) fn corpus_identity(split: &DatasetSplit) -> SemanticIdentity {
-    SemanticIdentity {
+pub(super) fn corpus_identity(
+    split: &DatasetSplit,
+) -> Result<SemanticIdentity, super::RunnerError> {
+    Ok(SemanticIdentity {
         revision: CORPUS_IDENTITY_REVISION,
+        fields: split.canonical_identity_fields()?,
+    })
+}
+
+pub(super) fn legacy_corpus_identity(split: &DatasetSplit) -> SemanticIdentity {
+    SemanticIdentity {
+        revision: 1,
         fields: split.semantic_identity_fields(),
     }
 }
@@ -334,7 +343,7 @@ mod tests {
                 "gone: x -> (no longer recorded)".to_owned(),
             ]
         );
-        assert!(saved.changes(&saved, &[]).is_empty());
+        assert_eq!(saved.changes(&saved, &[]), [] as [String; 0]);
     }
 
     #[test]
@@ -342,7 +351,10 @@ mod tests {
         let saved = identity(&[("a", "1")]);
         let at_default = identity(&[("a", "1"), ("new", "off")]);
         let changed = identity(&[("a", "1"), ("new", "on")]);
-        assert!(saved.changes(&at_default, &[("new", "off")]).is_empty());
+        assert_eq!(
+            saved.changes(&at_default, &[("new", "off")]),
+            [] as [String; 0]
+        );
         assert_eq!(saved.changes(&changed, &[("new", "off")]).len(), 1);
     }
 

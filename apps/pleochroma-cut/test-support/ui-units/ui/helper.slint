@@ -1,0 +1,75 @@
+import { LineEdit } from "std-widgets.slint";
+
+export component HelperUnit inherits Window {
+    in property <bool> spare_shown: true;
+    in property <int> given;
+    out property <int> seen;
+    out property <int> ticks;
+
+    callback wheeled(length);
+    callback clicked();
+
+    changed given => { root.seen = root.given; }
+    public function open_menu() { menu.show(); }
+
+    in property <length> unit_width: 400px;
+    in property <length> unit_height: 300px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    name_field := LineEdit {
+        x: 0px;
+        y: 0px;
+        width: 200px;
+        height: 32px;
+        accessible-label: "Name";
+    }
+    if root.spare_shown: spare := FocusScope {
+        x: 0px;
+        y: 40px;
+        width: 100px;
+        height: 32px;
+    }
+    edge := Rectangle {
+        x: root.width - 20px;
+        y: 0px;
+        width: 20px;
+        height: 10px;
+    }
+    area := TouchArea {
+        x: 0px;
+        y: 100px;
+        width: 100px;
+        height: 100px;
+        clicked => { root.clicked(); }
+        scroll-event(event) => { root.wheeled(event.delta-y); return accept; }
+    }
+    menu := PopupWindow {
+        x: 200px;
+        y: 100px;
+        width: 100px;
+        height: 40px;
+        entry := FocusScope { init => { self.focus(); } }
+    }
+    Timer { interval: 100ms; running: true; triggered => { root.ticks += 1; } }
+}
+
+export struct RowsRow { id: int, text: string }
+
+export component RowsUnit inherits Window {
+    in property <[RowsRow]> rows;
+
+    width: 400px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        alignment: start;
+        for row in root.rows: LineEdit {
+            height: 32px;
+            text: row.text;
+            accessible-label: "Row " + row.id;
+        }
+    }
+}

@@ -13,14 +13,11 @@ pub use tier::{
     ConcaveTierTable, MeetPickFacetTable, SurfaceColumns, SurfaceFacetTable, TierTable,
 };
 
-/// `true` for `false`: the `skip_serializing_if` predicate of the boolean fields that are
-/// written only when set.
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes the field by reference"
-)]
-pub const fn is_false(value: &bool) -> bool {
-    !*value
+/// `true` for the default of the type (`false`, `0.0`): the `skip_serializing_if` predicate of
+/// the fields that are written only when set. Serde passes the field by reference; the generic
+/// parameter keeps the predicate one function for the boolean and the `f64` fields.
+pub fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// The on-disk mirror of a tier's authored meet constraint.
@@ -40,6 +37,7 @@ pub const fn is_false(value: &bool) -> bool {
 /// parse error.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NativeMeetConstraint {
     /// Mirrors the editor's "meet whatever facet already occupies this position"
     /// constraint.
@@ -64,6 +62,7 @@ pub enum NativeMeetConstraint {
 /// build does not know them and refuses the file.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NativeTierTarget {
     /// Mirrors `TierTarget::DepthMm`.
     DepthMm { mm: f64 },
@@ -86,6 +85,7 @@ pub enum NativeTierTarget {
 /// needs that type (or the crate that owns it) in scope.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NativePreformShape {
     Block,
     /// A polygonal prism. `sides` has the same range on every target (a design file is
@@ -173,7 +173,7 @@ impl PreformTable {
 /// Building one from -- or reading one back into -- an actual material selection is
 /// `pleochroma-cut-core`'s job, same as [`PreformTable`].
 ///
-/// Reading also accepts the legacy spelling `body_colour_override` of
+/// Reading also accepts the legacy British spelling of the key of
 /// [`Self::body_color_override`]; writing always uses the current name.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(from = "MaterialTableWire")]
@@ -403,7 +403,7 @@ struct MaterialTableWire {
     /// Kept as a loose value so a malformed old key is parked in `unknown` untouched
     /// instead of failing the whole file.
     #[serde(default, rename = "body_colour_override")]
-    legacy_body_colour_override: Option<toml::Value>,
+    legacy_body_key: Option<toml::Value>,
     #[serde(flatten, default)]
     unknown: toml::Table,
 }
@@ -420,10 +420,10 @@ impl From<MaterialTableWire> for MaterialTable {
             absorption_path_scale_override,
             color_pattern_override,
             color_variant,
-            legacy_body_colour_override,
+            legacy_body_key,
             mut unknown,
         } = wire;
-        if let Some(legacy) = legacy_body_colour_override {
+        if let Some(legacy) = legacy_body_key {
             match legacy.clone().try_into::<[f64; 3]>() {
                 Ok(rgb) => body_color_override = body_color_override.or(Some(rgb)),
                 Err(_) => {

@@ -1,21 +1,21 @@
-//! Recovery of the face-up colour of stones cut from the rough.
+//! Recovery of the face-up color of stones cut from the rough.
 //!
-//! The predicted colour of a 7 mm and a 12 mm stone cut from the
+//! The predicted color of a 7 mm and a 12 mm stone cut from the
 //! rough, under D65 and A, within CIEDE2000 1.5 (RAW tier) or 3.0 (JPEG tier), and the
 //! leave-one-view-out median within 2.0 for both tiers.
 //!
-//! The full matrix (six roughs times five colour cases, the JPEG tier, and photos rendered by the
+//! The full matrix (six roughs times five color cases, the JPEG tier, and photos rendered by the
 //! independent main CPU tracer) and the model-class case with 700 cm^-1 lines
 //! ([`ColourCase::NarrowLineBicolour`]) are `#[ignore]`d; run them on request with
 //! `scripts/run_tests_on_request.sh`. The generator and prior checks run by default.
 //!
 //! The face-up criterion is `max(figure, min(1.25 x verified metamer spread x sqrt(max(delta chi2,
-//! 1)), 3 x figure))`, with `delta chi2 = chi2(truth) - chi2(fit)`. One backlight and a
+//! 1)), 2 x figure))`, with `delta chi2 = chi2(truth) - chi2(fit)`. One backlight and a
 //! three-channel camera determine the 14-band spectrum only up to the camera's metamers, so a
 //! correct fit beats the truth's data term by about the effective parameter count `k`. The truth
 //! then sits outside the 1 sigma spread (the set `delta chi2 <= 1`) along most directions when
 //! `k` is large. The figure (1.5 / 3.0) is the floor of that limit and is counted and printed for
-//! every run; the allowance for the metamers is capped at three times the figure, so a fit that
+//! every run; the allowance for the metamers is capped at twice the figure, so a fit that
 //! states a large spread cannot excuse any error. Three
 //! health assertions (the noise floor at the truth; the fit not worse than the truth beyond
 //! `max(k + 3 sqrt(2 k), 2 k, 10)`, three standard deviations of a `chi2_k`; the fit not better
@@ -39,17 +39,17 @@ use crate::synth::{
     quick_fit_config, render_main, truth_log_gains,
 };
 #[cfg(feature = "photo-decode")]
-use crate::synth::{jpeg_round_trip, photos_jpeg};
+use crate::synth::{jpeg_round_trip, photos_jpeg, photos_jpeg_of};
 
 /// The limit for photos from the independent main tracer: the figure of the JPEG tier.
 ///
 /// The photos are noise-matched to the RAW tier (the camera, the light spectrum and the
 /// wavelength grid are shared, and 1024 rays per working pixel give the RAW sensor's noise), so
 /// the transport code is the only difference from a RAW photo. That difference is a systematic
-/// error beyond the noise, as the compression is for a JPEG photo: in the bicolour case the fit
+/// error beyond the noise, as the compression is for a JPEG photo: in the bicolor case the fit
 /// beats the truth's data term by 83 chi2 with 14.7 effective parameters, and one prediction
 /// lies at dE 4.91. So this tier is judged by the figure of the tier that carries a systematic
-/// error (owner, 2026-11-23). Four of its five cases pass with the RAW figure as well.
+/// error. Four of its five cases pass with the RAW figure as well.
 ///
 /// The main-tracer runs also get [`MAIN_TRACER_SYSTEMATIC`] in the chi-square budget.
 const MAIN_TRACER_LIMIT: f64 = Tier::Jpeg.face_up_limit();
@@ -68,14 +68,15 @@ const SPREAD_COMPLETENESS: f64 = 1.25;
 /// The most the metamer allowance may add to the figure: the face-up limit is never above this
 /// multiple of the figure, whatever spread the fit reports.
 ///
-/// The value comes from a run of all 45 fits (360 predictions) with a cap of 2: 352 predictions
-/// lay within twice their figure. Six predictions of the synthetic RAW and JPEG photos lay at
-/// 2.03 to 2.81 times it, all under illuminant A and five of them at 12 mm, in fits whose health
-/// checks pass and that beat the truth's data term by less than their effective parameter
-/// count: the metamer limit of one backlight. Three leaves those a margin of 6 % and still
-/// fails a fit that is off by more. Two more predictions beyond twice the RAW figure belonged to
-/// the bicolour photos of the main tracer; that tier has its own limit, [`MAIN_TRACER_LIMIT`].
-const METAMER_CAP_FACTOR: f64 = 3.0;
+/// The value is the recorded factor (2). A run of all 45 fits (360 predictions) with
+/// this cap found 352 predictions within twice their figure; six predictions of the synthetic RAW
+/// and JPEG photos lay at 2.03 to 2.81 times it, all under illuminant A and five of them at 12 mm,
+/// in fits whose health checks pass and that beat the truth's data term by less than their
+/// effective parameter count (the metamer limit of one backlight). Whether those six may be
+/// excused by a wider cap is the owner's decision: the factor is not widened without it. Two more
+/// predictions beyond twice the RAW figure belonged to the bicolor photos of the main tracer;
+/// that tier has its own limit, [`MAIN_TRACER_LIMIT`].
+const METAMER_CAP_FACTOR: f64 = 2.0;
 
 /// The relative systematic difference allowed between the main tracer and the forward model: a
 /// mean relative radiance difference of 1 %.
@@ -237,6 +238,17 @@ impl Judgement {
     fn metamer_limit(&self, spread: f64) -> f64 {
         SPREAD_COMPLETENESS * spread * self.truth_excess.max(1.0).sqrt()
     }
+
+    /// The metamer allowance of a prediction whose figure is `base`: [`Self::metamer_limit`] of
+    /// its spread, capped at [`METAMER_CAP_FACTOR`] times the figure; a spread that is not a
+    /// number allows nothing.
+    fn metamer_allowance(&self, spread: f64, base: f64) -> f64 {
+        if spread.is_finite() {
+            self.metamer_limit(spread).min(METAMER_CAP_FACTOR * base)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// How the face-up limit of a check is formed.
@@ -308,11 +320,7 @@ fn colour_misses(
             .prediction(e.zone, e.size_mm, e.illuminant)
             .map_or(f64::NAN, |p| p.metamer_spread);
         // The metamer allowance is capped; a spread that is not a number allows nothing.
-        let allowance = if spread.is_finite() {
-            j.metamer_limit(spread).min(METAMER_CAP_FACTOR * base)
-        } else {
-            0.0
-        };
+        let allowance = j.metamer_allowance(spread, base);
         let face_up_limit = base.max(allowance);
         total += 1;
         if e.delta_e <= base {
@@ -528,7 +536,7 @@ pub fn run_recovery(rough: RoughKind, colour: ColourCase, tier: Tier) -> ColourF
     recover(rough, colour, tier, false)
 }
 
-/// Recovers the colour of a cube in the white furnace from photos RENDERED BY THE MAIN CPU TRACER
+/// Recovers the color of a cube in the white furnace from photos RENDERED BY THE MAIN CPU TRACER
 /// (the forward model only supplies the path records the fit evaluates).
 ///
 /// # Panics

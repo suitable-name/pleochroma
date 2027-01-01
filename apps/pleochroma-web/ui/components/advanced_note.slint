@@ -1,0 +1,47 @@
+import { Theme } from "theme.slint";
+
+// One quiet line that tells the cutter the Simple interface is hiding something that matters:
+// a hidden control holds a value that is not its default: a cheater offset on the open tier,
+// an Optimize, Preform, render settings, Design Settings or Retarget parked value the cutter
+// changed. Nothing is lost -- the value still applies -- but without the line a design could
+// behave in a way the panel gives no hint about. The caller decides when to show it (`if
+// !GuideModel.shows-advanced() && <in use>`).
+//
+// The sentence is the same everywhere in the page on purpose, so it is easy to recognise.
+// The desktop draws an SVG information icon; the browser's UI has no icon files, so the mark
+// is drawn in text with the same muted color.
+export component AdvancedNote inherits HorizontalLayout {
+    spacing: 4px;
+    VerticalLayout {
+        alignment: start;
+        padding-top: 1px;
+        Rectangle {
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.text-muted;
+            accessible-role: AccessibleRole.image;
+            accessible-label: "Information";
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "i";
+                font-size: 8px;
+                font-weight: 700;
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+    Text {
+        horizontal-stretch: 1;
+        text: "Some advanced settings are in use. Switch to Advanced to see them.";
+        font-size: 9px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        vertical-alignment: center;
+        accessible-role: AccessibleRole.text;
+    }
+}

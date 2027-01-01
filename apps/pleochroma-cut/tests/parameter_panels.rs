@@ -6,110 +6,240 @@
 //!
 //! - only the explicit "Preview as..." handler sets the viewport material to "not linked to the
 //!   design" (a silent unlink would show a picture that is not the design);
-//! - the Stone tab and the Preform tab edit one stone width (`EditorModel.girdle_diameter_mm`),
-//!   and the legacy app-level `SettingsModel.stone_width_mm` is read-only for the dock;
+//! - the Stone tab and the Preform tab edit one stone width (one draft, `draft_id: "stone-width"`),
+//!   and the width of the stone on the picture lives in the render context alone: no property of
+//!   the UI models holds it a second time;
 //! - no Slint file carries the "Linked to design" toggle.
 //!
-//! It only reads the sources as text, like `guide_highlights.rs` and `theme_tokens.rs`.
+//! It only reads the sources as text, like `tests/rules/guide_hooks.rs` and `theme_tokens.rs`.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
+use pleochroma_cut_test_support::app_source::{
+    parts, parts_text, production_sources, source, sources,
 };
+use pleochroma_rules::SourceText;
 
-/// Every file with the extension `extension` under `dir`, as (path relative to the crate, text).
-fn collect(dir: &Path, extension: &str, found: &mut Vec<(String, String)>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect(&path, extension, found);
-        } else if path.extension().is_some_and(|ext| ext == extension) {
-            let text = fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-            found.push((relative(&path), text));
-        }
-    }
+/// The file whose preview handler may unlink the viewport material.
+const MATERIAL: &str = "src/gui/render/material.rs";
+/// The link flag, as Slint reads its name.
+const LINK: &str = "viewport-material-linked";
+/// A dashed property name with its global, for the check of the name folding.
+const WIDTH: &str = "SettingsModel.stone-width-mm";
+
+/// What every call of the link's setter in the code of `source` passes, white space removed.
+fn link_arguments(source: &SourceText) -> Vec<String> {
+    const CALL: &str = "set_viewport_material_linked(";
+    let code = source.code();
+    code.match_indices(CALL)
+        .map(|(at, _)| {
+            let mut depth = 0_usize;
+            code[at + CALL.len()..]
+                .chars()
+                .take_while(|&ch| {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' if depth == 0 => return false,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    true
+                })
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        })
+        .collect()
 }
 
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+/// Whether an argument of the link's setter is the literal `true`.
+fn is_plain_true(argument: &str) -> bool {
+    matches!(argument, "true" | "true,")
 }
 
-fn relative(path: &Path) -> String {
-    path.strip_prefix(root())
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+fn name_character(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-')
 }
 
-/// The text of every file with `extension` under `folder` of this crate.
-fn sources(folder: &str, extension: &str) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    collect(&root().join(folder), extension, &mut found);
-    assert!(!found.is_empty(), "no .{extension} files under {folder}/");
-    found
+/// Where `name` stands in `folded` as a whole word.
+fn places<'a>(folded: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    folded
+        .match_indices(name)
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            !folded[..at].ends_with(name_character)
+                && !folded[at + name.len()..].starts_with(name_character)
+        })
 }
 
-fn read(path: &str) -> String {
-    fs::read_to_string(root().join(path))
-        .unwrap_or_else(|error| panic!("cannot read {path}: {error}"))
+/// The lines of the code and strings of the file at `path` and of its parts, one after the other.
+fn component_lines(path: &str) -> Vec<String> {
+    parts(path)
+        .iter()
+        .flat_map(|part| {
+            part.code_and_strings()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
-/// The lines of `source` that are code: not a `//` comment (nor a `///` / `//!` doc line).
-fn code_lines(source: &str) -> impl Iterator<Item = &str> {
-    source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
+/// The line of `text` that the byte `at` stands on, trimmed.
+fn line_at(text: &str, at: usize) -> String {
+    let start = text[..at].rfind('\n').map_or(0, |end| end + 1);
+    text[start..].lines().next().unwrap_or_default().trim().to_owned()
 }
 
+/// Whether what stands before and after a name writes the property.
+fn writes(before: &str, after: &str) -> bool {
+    let after = after.trim_start();
+    let assigns = ["<=>", "+=", "-=", "*=", "/="]
+        .iter()
+        .any(|operator| after.starts_with(operator))
+        || after
+            .strip_prefix('=')
+            .is_some_and(|rest| !rest.starts_with(['=', '>']));
+    assigns
+        || before
+            .trim_end_matches(|ch: char| name_character(ch) || ch == '.')
+            .trim_end()
+            .ends_with("<=>")
+}
+
+/// The lines of a folded Slint text that write the property `name`.
+fn slint_writes(folded: &str, name: &str) -> Vec<String> {
+    places(folded, name)
+        .filter(|&at| writes(&folded[..at], &folded[at + name.len()..]))
+        .map(|at| line_at(folded, at))
+        .collect()
+}
+
+/// The lines of a folded Slint text that name `name` at all.
+fn slint_names(folded: &str, name: &str) -> Vec<String> {
+    places(folded, name).map(|at| line_at(folded, at)).collect()
+}
+
+/// A binding that only a trailing or block comment mentions is not code, so it cannot satisfy the
+/// stone-width, tab-row or `changed` checks.
 #[test]
-fn only_the_preview_handler_unlinks_the_viewport_material() {
-    let mut setters = Vec::new();
-    for (path, text) in sources("src", "rs") {
-        // The statement may be wrapped over several lines (`false,\n)` included), so drop all
-        // whitespace from the code and read the argument right after the call.
-        let code: String = code_lines(&text)
-            .flat_map(str::chars)
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        for (at, _) in code.match_indices("set_viewport_material_linked(") {
-            let argument = &code[at + "set_viewport_material_linked(".len()..];
-            if argument.starts_with("false)") || argument.starts_with("false,)") {
-                setters.push(path.clone());
-            }
-        }
-    }
-    assert_eq!(
-        setters,
-        ["src/gui/render/material.rs"],
-        "only `on_preview_material_chosen` may set the viewport material to not linked"
+fn a_trailing_or_block_comment_is_not_a_panel_binding() {
+    let masked = SourceText::new("sample.slint", "Row { /* draft_id: \"stone-width\" */ }\nx: 1; // draft_id: \"stone-width\"")
+        .unwrap_or_else(|| panic!("read sample"))
+        .code_and_strings();
+    assert!(
+        !masked.lines().any(|line| line.contains("draft_id: \"stone-width\"")),
+        "{masked}"
     );
 }
 
 #[test]
-fn no_slint_file_unlinks_the_material_or_keeps_the_old_toggle() {
-    for (path, text) in sources("ui", "slint") {
-        for line in code_lines(&text) {
-            // A write is `viewport_material_linked =`; `=>` makes it a read handler.
-            let assigns = line.contains("viewport_material_linked <=>")
-                || line.contains("<=> ViewportModel.viewport_material_linked")
-                || line
-                    .match_indices("viewport_material_linked =")
-                    .any(|(at, needle)| !line[at + needle.len()..].starts_with('>'));
-            assert!(!assigns, "{path} writes viewport_material_linked: {line}");
-            assert!(
-                !line.contains("LinkedToggle") && !line.contains("Linked to design"),
-                "{path} still carries the Linked toggle: {line}"
-            );
+fn a_link_that_is_not_the_literal_true_is_found() {
+    let cases: [(&str, &[&str], bool); 6] = [
+        ("m.set_viewport_material_linked(linked);", &["linked"], false),
+        ("m.set_viewport_material_linked(false);", &["false"], false),
+        ("m.set_viewport_material_linked(\n    !preview,\n);", &["!preview,"], false),
+        ("m.set_viewport_material_linked(true);", &["true"], true),
+        ("m.set_viewport_material_linked(\n    true,\n);", &["true,"], true),
+        ("// m.set_viewport_material_linked(false);", &[], true),
+    ];
+    for (text, arguments, allowed) in cases {
+        let sample = SourceText::new("a.rs", text).unwrap_or_else(|| panic!("read sample"));
+        let found = link_arguments(&sample);
+        assert_eq!(found, arguments, "{text}");
+        assert_eq!(
+            found.iter().all(|argument| is_plain_true(argument)),
+            allowed,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn only_the_preview_handler_unlinks_the_viewport_material() {
+    let mut unlinking = Vec::new();
+    let mut linking = Vec::new();
+    for file in production_sources() {
+        for argument in link_arguments(&file) {
+            if file.path() == MATERIAL {
+                unlinking.push(argument);
+            } else {
+                assert!(
+                    is_plain_true(&argument),
+                    "{} passes `{argument}`: only `on_preview_material_chosen` may set the viewport \
+                     material to not linked",
+                    file.path()
+                );
+                linking.push(file.path().to_owned());
+            }
         }
     }
+    assert_eq!(unlinking, ["false"], "{MATERIAL}");
+    for expected in [
+        "src/gui/editor/callbacks/tier_actions/materials_symmetry.rs",
+        "src/gui/editor/callbacks/tier_actions/viewport_material.rs",
+    ] {
+        assert!(
+            linking.iter().any(|path| path == expected),
+            "{expected} was not read: {linking:?}"
+        );
+    }
+}
+
+#[test]
+fn a_slint_name_with_dashes_is_the_same_name() {
+    let folded = |text: &str| {
+        SourceText::new("a.slint", text)
+            .unwrap_or_else(|| panic!("read sample"))
+            .folded()
+    };
+    for written in [
+        "ViewportModel.viewport-material-linked = false;",
+        "ViewportModel.viewport_material_linked = false;",
+        "ViewportModel.viewport-material-linked += 1;",
+        "viewport_material_linked <=> root.x;",
+        "checked <=> ViewportModel.viewport-material-linked;",
+    ] {
+        assert_eq!(slint_writes(&folded(written), LINK).len(), 1, "{written}");
+    }
+    for read in [
+        "changed viewport_material_linked => { }",
+        "if ViewportModel.viewport_material_linked == true: X { }",
+        "in-out property <bool> viewport_material_linked: true;",
+        "viewport_material_linked_too = 1;",
+        "// viewport_material_linked = false;",
+    ] {
+        assert_eq!(
+            slint_writes(&folded(read), LINK),
+            [] as [String; 0],
+            "{read}"
+        );
+    }
+    for named in [
+        "x: SettingsModel.stone-width-mm;",
+        "x: SettingsModel.stone_width_mm;",
+    ] {
+        assert_eq!(slint_names(&folded(named), WIDTH).len(), 1, "{named}");
+    }
+}
+
+#[test]
+fn no_slint_file_unlinks_the_material_or_keeps_the_old_toggle() {
+    for file in sources("ui", "slint") {
+        let folded = file.folded();
+        assert_eq!(
+            slint_writes(&folded, LINK),
+            [] as [String; 0],
+            "{} writes {LINK}",
+            file.path()
+        );
+        assert!(
+            !folded.contains("LinkedToggle") && !folded.contains("Linked to design"),
+            "{} still carries the Linked toggle",
+            file.path()
+        );
+    }
     // The render pipeline relies on this read handler.
-    let viewport = read("ui/models/viewport.slint");
+    let viewport = source("ui/models/viewport.slint").folded();
     assert!(
-        code_lines(&viewport).any(|line| line.contains("changed viewport_material_linked =>")),
+        viewport.contains("changed viewport-material-linked =>"),
         "ui/models/viewport.slint must keep `changed viewport_material_linked =>`"
     );
 }
@@ -120,44 +250,66 @@ fn the_stone_tab_and_the_preform_tab_share_one_stone_width() {
         "ui/components/parameters_panel/stone_tab.slint",
         "ui/components/editor_inspector/preform_tab.slint",
     ] {
-        let text = read(path);
+        let text = parts_text(path);
         assert!(
-            code_lines(&text).any(|line| line.contains("<=> EditorModel.girdle_diameter_mm")),
-            "{path} must edit EditorModel.girdle_diameter_mm"
+            text.contains("draft_id: \"stone-width\""),
+            "{path} must edit the draft of the girdle width"
         );
     }
 }
 
+/// The stone size is the design's axis-aligned width (`measure_model_width`), so the Stone tab's
+/// Girdle Width hint states the axis rule next to the control.
 #[test]
-fn the_panels_last_tab_is_seeded_once_not_bound_live() {
-    let text = read("ui/components/parameters_panel/parameters_panel.slint");
+fn the_stone_tab_girdle_width_hint_states_the_axis_rule() {
+    let text = parts_text("ui/components/parameters_panel/stone_tab.slint");
+    let flat = text.replace("\\n", " ");
     assert!(
-        code_lines(&text).any(|line| line.contains("init => { root.last_tab")),
-        "parameters_panel.slint must seed `last_tab` in `init`"
+        flat.contains("measured along the design's own axes")
+            && flat.contains("turned about its vertical axis reports its axis-aligned extent"),
+        "the Girdle Width hint must state that the width is the axis-aligned extent"
     );
-    for line in code_lines(&text) {
-        assert!(
-            !line.contains("last_tab: ParametersModel"),
-            "`last_tab` must not be a live binding to the active tab: {line}"
-        );
-    }
+}
+
+/// The library card's dispersion chip waits for the data of the very material on show, like the
+/// RI and critical-angle chips (`lib_facts_shown`). The color group still offers the clearing
+/// "Default" tile for an unlocked physics conflict.
+#[test]
+fn the_library_dispersion_chip_waits_for_the_material_on_show() {
+    let lines = component_lines("ui/components/parameters_panel/stone_tab.slint");
+    let chip = lines
+        .iter()
+        .find(|line| line.contains("EditorModel.gem_dispersion != \"\""))
+        .expect("the library card has a dispersion chip");
+    assert!(
+        chip.contains("root.lib_facts_shown"),
+        "the dispersion chip must be gated on lib_facts_shown: {chip}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("root.unlocked && EditorModel.physics_override_conflict")),
+        "an unlocked physics conflict keeps the clearing Default tile enabled"
+    );
 }
 
 #[test]
 fn the_design_panel_owns_the_tab_row_and_the_form_holds_none() {
-    let panel = read("ui/components/design_panel.slint");
+    let panel = source("ui/components/design_panel.slint").code_and_strings();
     assert!(
-        code_lines(&panel)
+        panel
+            .lines()
             .any(|line| line.contains("labels: [\"Tiers\", \"Stone\", \"Lighting\", \"Render\"]")),
         "design_panel.slint must carry the four-tab row"
     );
     assert!(
-        code_lines(&panel)
+        panel
+            .lines()
             .any(|line| line.contains("selected(i) => { ParametersModel.show_panel(i); }")),
         "the tab row must open its tab through ParametersModel.show_panel"
     );
-    let form = read("ui/components/parameters_panel/parameters_panel.slint");
-    for line in code_lines(&form) {
+    let form = source("ui/components/parameters_panel/parameters_panel.slint").code_and_strings();
+    for line in form.lines() {
         assert!(
             !line.contains("KitFillSegments") && !line.contains("floating"),
             "parameters_panel.slint holds the embedded form only, no tab row or floating mode: {line}"
@@ -165,19 +317,43 @@ fn the_design_panel_owns_the_tab_row_and_the_form_holds_none() {
     }
 }
 
+/// The render context is the one home of the width of the stone on the picture.
 #[test]
-fn the_old_app_level_stone_width_is_read_only_for_the_dock() {
-    let settings = read("ui/models/settings.slint");
-    assert!(
-        code_lines(&settings).any(|line| line.contains("in property <float> stone_width_mm")),
-        "SettingsModel.stone_width_mm must stay an `in` property (a legacy value Rust feeds)"
+fn the_stones_width_lives_in_the_render_context_only() {
+    for file in sources("ui", "slint") {
+        assert_eq!(
+            slint_names(&file.folded(), "stone-width-mm"),
+            [] as [String; 0],
+            "{} holds the width of the stone a second time",
+            file.path()
+        );
+    }
+    let second_home: Vec<String> = production_sources()
+        .iter()
+        .filter(|file| {
+            let code = file.code();
+            code.contains("set_stone_width_mm(") || code.contains("get_stone_width_mm(")
+        })
+        .map(|file| file.path().to_owned())
+        .collect();
+    assert_eq!(second_home, [] as [String; 0]);
+}
+
+#[test]
+fn the_library_card_shows_the_sentence_rust_wrote() {
+    let tab = component_lines("ui/components/parameters_panel/stone_tab.slint");
+    assert_eq!(
+        tab.iter()
+            .filter(|line| line.contains("SettingsModel.library_width_note"))
+            .count(),
+        1,
+        "the library card shows the sentence Rust wrote"
     );
-    for (path, text) in sources("ui/components/parameters_panel", "slint") {
-        for line in code_lines(&text) {
-            assert!(
-                !line.contains("SettingsModel.stone_width_mm"),
-                "{path} reads the legacy app-level width: {line}"
-            );
-        }
+    for file in sources("ui", "slint") {
+        assert!(
+            !file.code_and_strings().contains("7 mm, the default"),
+            "{} names the width in a fixed text",
+            file.path()
+        );
     }
 }

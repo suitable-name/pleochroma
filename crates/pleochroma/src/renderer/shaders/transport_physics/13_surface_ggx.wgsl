@@ -45,15 +45,19 @@ const GROUND_TABLE_WORDS: u32 = 2720u;
 
 // `surface::unit_draw`.
 fn surface_unit_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
-    return f32(hash_u32(rng_seed ^ hash_u32(bounce ^ stream))) / 4294967295.0;
+    return unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ stream)));
 }
 
 // ---------------------------------------------------------------------------------
 // The packed word (`FacetSurface`).
 // ---------------------------------------------------------------------------------
 
+// The bits of the word that hold the kind (`facet_finish::KIND_MASK` of
+// `renderer::buffers::girdle_finish`): 0 ideal, 1 frosted, 2 polished with roughness, 3 ground.
+const FACET_FINISH_KIND_MASK: u32 = 3u;
+
 fn surf_kind(word: u32) -> u32 {
-    return word & 3u;
+    return word & FACET_FINISH_KIND_MASK;
 }
 
 fn surf_level(word: u32) -> u32 {
@@ -67,12 +71,12 @@ fn surf_is_ground(word: u32) -> bool {
 
 // `FacetSurface::has_roughness`.
 fn surf_has_roughness(word: u32) -> bool {
-    return (word & 3u) == 2u && surf_level(word) > 0u;
+    return surf_kind(word) == 2u && surf_level(word) > 0u;
 }
 
 // `FacetSurface::rq_nm`.
 fn surf_rq_nm(word: u32) -> f32 {
-    if ((word & 3u) == 2u) {
+    if (surf_kind(word) == 2u) {
         return f32(surf_level(word)) / 10.0;
     }
     return 0.0;

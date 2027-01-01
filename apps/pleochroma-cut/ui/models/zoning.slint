@@ -1,34 +1,26 @@
-// Rough colour and colour zoning from rig photos. The elements that show it read the properties
+// Rough color and color zoning from rig photos. The elements that show it read the properties
 // below.
 //
 // A global is instantiated once per top-level window (the main window and the Rough Planner
 // window each have their own), so Rust sets it on each window it builds.
-
-// One zone of a zoned material, as the material dialog's read-only "Zones..." list shows it.
-export struct MaterialZoneRow {
-    // "Base zone" or "Zone 2: Cylinder".
-    title: string,
-    // The key numbers ("outer radius 3.2") or "Everywhere no zone covers".
-    params: string,
-    // The colour of the zone at the face-up path.
-    swatch: color,
-}
 
 export global Zoning {
     // The Rough planner's "Rough Color..." button: opens the color wizard.
     callback open_rough_colour();
 
     // --- Rough Planner window instance -----------------------------------------------------
-    // The shown plan has a stored rough colour: the previews are coloured by it and the
+    // The shown plan has a stored rough color: the previews are colored by it and the
     // orientation choice and "Use Color" are offered.
     in property <bool> colour_available: false;
+    // The plan has a rough color that cannot be shown; the sentence says why. Empty otherwise.
+    in property <string> colour_problem: "";
     // "Stone Orientation": 0 keep the planner's pose, 1 the pose with the most of the wanted
-    // zone face-up. Rust pushes it from the stored choices.
+    // zone face-up. Rust pushes the choice stored with the plan.
     in property <int> pose_option: 0;
     // The user picked an orientation (0 or 1); Rust stores it for every layout and redraws.
     callback pose_option_changed(int);
     // "Use Color" on a design row: result index, group index. Rust adopts the first stone of
-    // that design in the result as a coloured material, selects it in the editor and sets the
+    // that design in the result as a colored material, selects it in the editor and sets the
     // editor's stone width to the stone's real width.
     callback adopt_colour(int, int);
 
@@ -40,6 +32,9 @@ export global Zoning {
     callback edit_stone_pattern();
     callback reset_stone_pattern();
     callback refresh_stone_pattern();
+    // The Material Editor loaded the preset template of this name (also "Custom"): a new material
+    // takes its color zones from it.
+    callback template_chosen(string);
     // Typical zoning of the stone's species ("Hexagonal Banding" for a sapphire): one entry per
     // pattern, empty for a species that has none. Shown in the Color popup and the Stone tab.
     in property <[string]> typical_pattern_labels;
@@ -59,15 +54,12 @@ export global Zoning {
     // The tilt of the material's own Crystal Axis, degrees (the axis while "Set for This Stone" is
     // off).
     in property <float> material_axis_tilt_deg: 0.0;
-    // The zones of the custom material the material dialog shows; empty for a plain one.
-    in property <[MaterialZoneRow]> material_zone_rows;
-    // The material the zones above belong to ("" for a plain one). A save under another name
-    // copies its zones to the new name.
-    in property <string> material_zone_source;
     // "Zone geometry relative to stone size": the zones scale with the stone width setting. Rust
     // sets it from the stored zones when the dialog fills; the dialog's checkbox changes it and
     // Rust reads it when the material is saved.
     in-out property <bool> material_relative_to_stone;
+    // The setting as stored; the dialog compares the check box with it.
+    in property <bool> material_relative_stored: false;
     // The checkbox above is offered: the material has zones made by the Rough Color wizard and no
     // stored pattern (a pattern keeps its own size setting in the Color Pattern editor).
     in property <bool> show_relative_to_stone: false;
@@ -77,6 +69,10 @@ export global Zoning {
     // and Remove), 2 a built-in pattern (read-only), 3 the material's color is not band rows yet
     // (pick a color first), 4 not offered (the material has a stored recipe): the section is hidden.
     in property <int> pattern_state: 0;
+    // The buttons the section offers, decided together with `pattern_state`.
+    in property <bool> pattern_can_add: true;
+    in property <bool> pattern_can_edit: false;
+    in property <bool> pattern_can_remove: false;
     // "Watermelon \u{b7} 2 zones \u{b7} scales with stone size".
     in property <string> pattern_summary;
     // The zone colors for the strip, base zone first.
@@ -93,7 +89,7 @@ export global Zoning {
     // The Color Pattern window is open on this material: the dialog's Save, Delete and Cancel and
     // the section's buttons are off until it closes.
     in property <bool> pattern_editor_open: false;
-    // The color editor is open under the section for a zone color of the pattern window ("Pick..."
-    // there). Rust sets it; the editor's Apply and Cancel clear it.
-    in-out property <bool> pattern_pick_open: false;
+    // The library is being read or written for the Color Pattern window or a removal: the
+    // section's buttons are off until it has answered.
+    in property <bool> pattern_opening;
 }

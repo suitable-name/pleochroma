@@ -9,14 +9,21 @@
 //! of the raytracer's `bytemuck`/`chull`/`glam`/`wgpu` dependency tree), so
 //! [`pick_ri_preset`] is generic over [`RiPresetCandidate`] -- plain `(String, f64)`
 //! data -- instead of `GemMaterial` directly. `apps/pleochroma-cut` adapts
-//! `GemMaterial::all_materials()` into `&[RiPresetCandidate]` before calling in.
+//! `GemMaterial::built_in()` into `&[RiPresetCandidate]` before calling in.
 //!
 //! Refractive index is conventionally quoted at the sodium D line (589.3 nm), matching
 //! this crate's `diagram_details.refractive_index` column. A caller building
-//! `RiPresetCandidate`s from `GemMaterial::all_materials()` (which stores a full
+//! `RiPresetCandidate`s from `GemMaterial::built_in()` (which stores a full
 //! dispersion curve, not one RI number) MUST evaluate it at that same 589.3 nm, or
 //! numbers under different conventions get silently compared -- a bug this module can't
 //! detect since it never sees a wavelength.
+
+/// Reads a stored refractive index. It must be finite and greater than one.
+#[must_use]
+pub fn usable_index(text: Option<&str>) -> Option<f64> {
+    text.and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 1.0)
+}
 
 /// One candidate preset [`pick_ri_preset`] can match against.
 ///
@@ -38,9 +45,11 @@ pub struct RiPresetCandidate {
 ///   [`pick_ri_preset_by`] to break the tie by merit instead). Stateless: the
 ///   "rolled once per design forever" guarantee is the caller's
 ///   ([`crate::db::sqlite::Database::ensure_preview_material_by`]) persistence logic.
-/// - No match -> the candidate with smallest `|refractive_index - target_ri|`. A tie in
-///   this fallback uses the same random rule as multiple matches above.
-/// - `candidates` empty -> `None`.
+/// - No match -> the candidate with smallest `|refractive_index - target_ri|`, if that is at
+///   most [`NEAREST_PRESET_MAX_DISTANCE`] away. A tie in this fallback uses the same random
+///   rule as multiple matches above.
+/// - `candidates` empty, `target_ri` not a finite number, or every candidate farther than
+///   [`NEAREST_PRESET_MAX_DISTANCE`] -> `None`; the caller decides what to render in.
 ///
 /// `random_unit` must return `[0.0, 1.0)` each call (out-of-range is clamped
 /// defensively). It's a parameter, not a hardcoded RNG, so this stays deterministically
@@ -77,25 +86,29 @@ pub fn pick_ri_preset_by<'a>(
     }
 }
 
-/// The candidates that fit `target_ri`: every one within `tolerance`, or, when none is,
-/// those with the smallest `|refractive_index - target_ri|`. Empty only for no candidates.
+/// How far the nearest-match fallback of [`ri_shortlist`] reaches.
 ///
-/// The nearest-match fallback has no distance limit: a `target_ri` far outside every preset
-/// (0, or 3.5) picks the lowest or the highest one. A `target_ri` that is not a number names no
-/// preset closer than another, so every candidate is shortlisted. The match is by number only;
-/// no name is compared here.
+/// A preset whose refractive index differs from the target by more than this is not a match,
+/// however near it is to the other presets. Real presets lie within about 0.2 of each other
+/// over 1.3 to 2.9, so half a unit leaves a gap between two presets and the ends of the range
+/// matched and a target that is no refractive index (0, 3.5) unmatched.
+pub const NEAREST_PRESET_MAX_DISTANCE: f64 = 0.5;
+
+/// The candidates that fit `target_ri`: every one within `tolerance`, or the nearest ones.
+///
+/// When none is within `tolerance`, those with the smallest `|refractive_index - target_ri|`
+/// count, as long as that distance is at most [`NEAREST_PRESET_MAX_DISTANCE`]. Empty for no
+/// candidates, for a target that is not a finite number, and for a target farther than the
+/// bound from every candidate (a caller then has no preset and decides what to render in).
+/// The match is by number only; no name is compared here.
 #[must_use]
-#[expect(
-    clippy::float_cmp,
-    reason = "the closest distance is the min of the very same expression, so equality is exact"
-)]
 pub fn ri_shortlist(
     target_ri: f64,
     candidates: &[RiPresetCandidate],
     tolerance: f64,
 ) -> Vec<&RiPresetCandidate> {
-    if target_ri.is_nan() {
-        return candidates.iter().collect();
+    if !target_ri.is_finite() {
+        return Vec::new();
     }
     let within: Vec<&RiPresetCandidate> = candidates
         .iter()
@@ -104,26 +117,26 @@ pub fn ri_shortlist(
     if !within.is_empty() {
         return within;
     }
-    // fold, not Iterator::min, since f64 is only PartialOrd.
-    let closest = candidates
+    let distance = |c: &RiPresetCandidate| (c.refractive_index - target_ri).abs();
+    // A NaN preset index has a NaN distance, which `total_cmp` sorts above every number, so it
+    // is never the closest while a numbered candidate exists.
+    let Some(closest) = candidates
         .iter()
-        .map(|c| (c.refractive_index - target_ri).abs())
-        .fold(f64::INFINITY, f64::min);
-    // Exact equality is intentional: both sides derive from the same target_ri.
+        .map(distance)
+        .min_by(f64::total_cmp)
+        .filter(|closest| *closest <= NEAREST_PRESET_MAX_DISTANCE)
+    else {
+        return Vec::new();
+    };
     candidates
         .iter()
-        .filter(|c| (c.refractive_index - target_ri).abs() == closest)
+        .filter(|c| distance(c).total_cmp(&closest).is_eq())
         .collect()
 }
 
 /// An index in `0..len` from one `random_unit()` draw; `0` for a `len` of zero, which has no
 /// index to give.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "r is in [0, 0.999999999] so r * len is within 0..len"
-)]
 pub fn uniform_index(len: usize, random_unit: &mut dyn FnMut() -> f64) -> usize {
     let r = random_unit();
     // 0.999_999_999 not 1.0 so an (incorrect) exact 1.0 input still lands on the last
@@ -133,12 +146,27 @@ pub fn uniform_index(len: usize, random_unit: &mut dyn FnMut() -> f64) -> usize 
     } else {
         0.0
     };
-    ((r * len as f64) as usize).min(len.saturating_sub(1))
+    let scaled = r * len as f64;
+    // floor(scaled) for scaled in [0, len): the number of whole steps 1..len it has reached,
+    // counted so that no float-to-integer conversion is involved.
+    (1..len).filter(|&step| step as f64 <= scaled).count()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_usable_index_is_a_finite_number_above_one() {
+        for text in [None, Some(""), Some("abc"), Some("1.0"), Some("1"), Some("0.9"),
+            Some("-2"), Some("NaN"), Some("inf")]
+        {
+            assert_eq!(usable_index(text), None, "{text:?}");
+        }
+        for (text, index) in [("1.0001", 1.0001), (" 1.54 ", 1.54), ("2.417", 2.417)] {
+            assert_eq!(usable_index(Some(text)), Some(index), "{text}");
+        }
+    }
 
     fn candidate(name: &str, ri: f64) -> RiPresetCandidate {
         RiPresetCandidate {
@@ -152,15 +180,47 @@ mod tests {
         move || value
     }
 
+    /// A target that is not a number matches no preset (shortlisting every
+    /// candidate would pick one at random).
     #[test]
-    fn a_target_that_is_not_a_number_shortlists_every_candidate() {
+    fn a_nan_target_picks_no_preset() {
         let candidates = [candidate("A", 1.40), candidate("B", 1.60)];
-        assert_eq!(ri_shortlist(f64::NAN, &candidates, 0.01).len(), 2);
-        assert!(
-            ri_shortlist(f64::NAN, &[], 0.01).is_empty(),
-            "no candidate gives no shortlist"
-        );
+        assert_eq!(ri_shortlist(f64::NAN, &candidates, 0.01).len(), 0);
+        assert_eq!(ri_shortlist(f64::INFINITY, &candidates, 0.01).len(), 0);
+        let mut rng = || -> f64 { panic!("nothing to choose from") };
+        assert_eq!(pick_ri_preset(f64::NAN, &candidates, 0.01, &mut rng), None);
         assert_eq!(uniform_index(0, &mut fixed(0.5)), 0);
+    }
+
+    /// The nearest-match fallback stops at [`NEAREST_PRESET_MAX_DISTANCE`]: a refractive
+    /// index of 0 or 3.5 is no gemstone and picks neither the lowest nor the highest preset,
+    /// while a target just inside the bound still takes the nearest one.
+    #[test]
+    fn ri_of_0_or_3_5_picks_no_preset() {
+        let candidates = [candidate("A", 1.40), candidate("B", 1.60)];
+        let mut rng = || -> f64 { panic!("nothing to choose from") };
+        assert_eq!(pick_ri_preset(0.0, &candidates, 0.01, &mut rng), None);
+        assert_eq!(pick_ri_preset(3.5, &candidates, 0.01, &mut rng), None);
+        let near = 1.60 + NEAREST_PRESET_MAX_DISTANCE - 0.01;
+        assert_eq!(
+            pick_ri_preset(near, &candidates, 0.01, &mut rng).map(|c| c.name.as_str()),
+            Some("B")
+        );
+    }
+
+    /// `uniform_index` without a float-to-integer cast still gives the index of the
+    /// slice of `[0, 1)` the draw falls in, and the last one for an out-of-range draw.
+    #[test]
+    fn the_uniform_index_is_the_slice_of_the_unit_interval_the_draw_falls_in() {
+        assert_eq!(uniform_index(4, &mut fixed(0.0)), 0);
+        assert_eq!(uniform_index(4, &mut fixed(0.24)), 0);
+        assert_eq!(uniform_index(4, &mut fixed(0.25)), 1);
+        assert_eq!(uniform_index(4, &mut fixed(0.74)), 2);
+        assert_eq!(uniform_index(4, &mut fixed(0.999)), 3);
+        assert_eq!(uniform_index(4, &mut fixed(1.0)), 3);
+        assert_eq!(uniform_index(4, &mut fixed(-3.0)), 0);
+        assert_eq!(uniform_index(4, &mut fixed(f64::NAN)), 0);
+        assert_eq!(uniform_index(1, &mut fixed(0.9)), 0);
     }
 
     #[test]

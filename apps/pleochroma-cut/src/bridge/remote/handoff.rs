@@ -2,7 +2,7 @@
 //!
 //! While the user manipulates the gem's orientation, the viewport renders locally at low spp
 //! through the ordinary progressive accumulation (`render_thread`). Once the orientation
-//! settles (no mouse button held for an orbit or light drag, `RenderContext::camera_drag_held`,
+//! settles (no gesture holds the view, `RenderContext`'s `Holds::view_held`,
 //! and no movement for the 250 ms `poll::POSE_SETTLE_DEBOUNCE` since the last change or the
 //! button release), the drag-time local preview is discarded, never summed into anything, and
 //! a new image epoch starts that a configured remote worker contributes to:
@@ -40,19 +40,23 @@
 //!   first chunk `RenderRequest` has just been dispatched -- this state covers the
 //!   connect/handshake/dispatch window, before any reply has started streaming back.
 //! - [`HandoffState::RemoteRendering`]: the worker's reply stream has started and the
-//!   remote lane is working through its chunks (later chunks' `WELCOME`s are no-ops).
+//!   remote lane is working through its chunks (later chunks' `WELCOME`s are no-ops). It is
+//!   also entered from `Idle` when a finished lane gets work again
+//!   ([`HandoffEvent::RemoteResumed`]).
 //! - [`HandoffState::Cancelled`]: the user resumed dragging while
 //!   [`Settling`](HandoffState::Settling) or [`RemoteRendering`](HandoffState::RemoteRendering)
 //!   was in progress. Transient --
 //!   the very next [`HandoffEvent::OrientationChanged`] (which is, in practice, exactly
 //!   what's still arriving from the still-ongoing drag) moves straight to
-//!   [`Previewing`](HandoffState::Previewing).
+//!   [`Previewing`](HandoffState::Previewing). A single discrete change (one wheel step, one
+//!   click) has no further event: the settle debounce then settles from `Cancelled` exactly
+//!   as from `Previewing`.
 //!
 //! A completed remote render (`served_by() == Remote`) leaves this machine in `Idle`
 //! indefinitely -- there is no timeout or separate "settled" state, because `Idle`
 //! already means exactly that: nothing is dragging, and whatever's on screen is settled.
-//! The caller is the one that decides how long the CALLER'S OWN `remote_active` flag
-//! (outside this module -- see `render_thread::RenderContext::remote_active`'s doc
+//! The caller is the one that decides how long the CALLER'S OWN `remote.active` flag
+//! (outside this module -- see `render_thread::RenderContext::remote.active`'s doc
 //! comment) keeps the settled epoch (and, in `RemoteOnly`, the local-tracing pause) in
 //! place while that image is displayed;
 //! [`HandoffEvent::SceneInvalidated`] is how the caller reports back here, once it does
@@ -84,8 +88,8 @@ pub enum HandoffState {
 
 /// Which backend produced the image currently on screen, as the Slint panel shows it.
 ///
-/// Updated only on a successful remote completion or when a fresh local preview starts; a failed or
-/// cancelled remote attempt leaves it unchanged.
+/// Set to `Remote` by a finished remote render, back to `Local` when a preview starts or the
+/// scene is invalidated. A failed or cancelled remote attempt leaves it unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageSource {
     Local,
@@ -101,7 +105,7 @@ pub enum HandoffEvent {
     OrientationChanged,
     /// The settle debounce elapsed with no further `OrientationChanged` since the last
     /// one (and, for a drag, since the mouse button was released -- the orchestrator
-    /// never fires this while `RenderContext::camera_drag_held` holds).
+    /// never fires this while `Holds::view_held` holds).
     /// `worker_available` is decided by the caller at the moment the timer fires
     /// (a worker is configured AND was reachable last time this session checked) --
     /// this machine has no I/O of its own to determine that itself.
@@ -117,9 +121,10 @@ pub enum HandoffEvent {
     /// The scene changed for a reason that has nothing to do with camera/light
     /// orientation -- material, lighting preset, sample target, resolution, bounce
     /// count, exposure, c-axis override, girdle finish, edge rounding, stone width, an
-    /// HDR environment load/clear, a lighting-preset apply, or a different design being
-    /// loaded (see `render_thread::frame_helpers::resolve_remote_ownership` for the exhaustive
-    /// enumeration) -- observed while a completed remote render was still the
+    /// HDR environment load/clear, a lighting-preset apply, or a different design. Any
+    /// change that sets `RenderContext::dirty` while a finished remote picture is shown
+    /// counts; `render_thread::frame_helpers::resolve_remote_ownership` detects it, so no
+    /// caller has to report one. It arrives while a completed remote render is still the
     /// displayed image (`served_by() == Remote`). Never changes `state`: there is
     /// nothing here to discard or cancel -- the render loop already reset its own
     /// accumulation buffer via the very same `ctx.dirty = true` write that produced this
@@ -136,6 +141,10 @@ pub enum HandoffEvent {
     /// The caller decides when this is warranted (including never re-dispatching an
     /// epoch whose remote lane already gave up); from any other state it is a no-op.
     Redispatch,
+    /// The finished lane of a settled picture has work again, because the sample target was
+    /// changed: `Idle` -> `RemoteRendering`, without actions. From any other state it is a
+    /// no-op.
+    RemoteResumed,
 }
 
 /// Outputs of [`HandoffMachine::handle`] -- what the caller must actually carry out
@@ -215,8 +224,8 @@ impl HandoffMachine {
             SendRenderRequestToWorker,
         };
         use HandoffEvent::{
-            OrientationChanged, Redispatch, RemoteDone, RemoteFailed, RemoteStreamStarted,
-            SettleElapsed,
+            OrientationChanged, Redispatch, RemoteDone, RemoteFailed, RemoteResumed,
+            RemoteStreamStarted, SettleElapsed,
         };
         use HandoffState::{Cancelled, Idle, Previewing, RemoteRendering, Settling};
 
@@ -227,7 +236,7 @@ impl HandoffMachine {
             // -- The debounce elapsed, or a settled view whose epoch was released
             // -- (non-drag) re-dispatches ---------------------------------------------
             (
-                Previewing,
+                Previewing | Cancelled,
                 SettleElapsed {
                     worker_available: true,
                 },
@@ -237,7 +246,7 @@ impl HandoffMachine {
                 vec![DiscardLocalPreview, SendRenderRequestToWorker],
             ),
             (
-                Previewing,
+                Previewing | Cancelled,
                 SettleElapsed {
                     worker_available: false,
                 },
@@ -247,7 +256,7 @@ impl HandoffMachine {
             }
 
             // -- The dispatched request's reply stream begins ------------------------
-            (Settling, RemoteStreamStarted) => (RemoteRendering, vec![]),
+            (Settling, RemoteStreamStarted) | (Idle, RemoteResumed) => (RemoteRendering, vec![]),
 
             // -- Interrupted by the user dragging again ------------------------------
             (Settling | RemoteRendering, OrientationChanged) => {
@@ -263,8 +272,11 @@ impl HandoffMachine {
             (state, _) => (state, vec![]),
         };
 
+        let was_rendering = self.state == RemoteRendering;
         self.state = next_state;
-        if matches!(event, HandoffEvent::RemoteDone) && next_state == HandoffState::Idle {
+        // Only a `RemoteDone` that ends an active remote render attributes the image to the
+        // remote: a stray one in `Idle` shows no remote image.
+        if matches!(event, HandoffEvent::RemoteDone) && was_rendering && next_state == Idle {
             self.served_by = ImageSource::Remote;
         } else if matches!(event, HandoffEvent::OrientationChanged)
             && next_state == HandoffState::Previewing
@@ -551,12 +563,82 @@ mod tests {
         assert_eq!(m.state(), HandoffState::Previewing);
     }
 
+    /// One discrete change while a dispatch is pending cancels the
+    /// epoch and leaves `Cancelled`; with no second orientation event the settle must still
+    /// start a fresh epoch (action list, state and source asserted).
+    #[test]
+    fn a_single_change_during_settling_recovers_by_settling_again() {
+        let mut m = HandoffMachine::new();
+        m.handle(HandoffEvent::OrientationChanged);
+        m.handle(HandoffEvent::SettleElapsed {
+            worker_available: true,
+        });
+        assert_eq!(m.state(), HandoffState::Settling);
+        assert_eq!(
+            m.handle(HandoffEvent::OrientationChanged),
+            vec![
+                HandoffAction::SendCancelToWorker,
+                HandoffAction::DiscardRemotePartial
+            ]
+        );
+        assert_eq!(m.state(), HandoffState::Cancelled);
+        // Silence: the debounce elapses.
+        assert_eq!(
+            m.handle(HandoffEvent::SettleElapsed {
+                worker_available: true
+            }),
+            vec![
+                HandoffAction::DiscardLocalPreview,
+                HandoffAction::SendRenderRequestToWorker
+            ]
+        );
+        assert_eq!(m.state(), HandoffState::Settling);
+        assert_eq!(m.served_by(), ImageSource::Local);
+    }
+
+    /// The same recovery without a worker converges locally in `Idle`,
+    /// and a dispatch that was blocked or failed (`RemoteFailed` in `Settling`) leaves `Idle`
+    /// with the source still local.
+    #[test]
+    fn cancelled_without_a_worker_and_a_failed_dispatch_both_end_idle_and_local() {
+        let mut m = HandoffMachine::new();
+        m.handle(HandoffEvent::OrientationChanged);
+        m.handle(HandoffEvent::SettleElapsed {
+            worker_available: true,
+        });
+        m.handle(HandoffEvent::OrientationChanged);
+        assert_eq!(
+            m.handle(HandoffEvent::SettleElapsed {
+                worker_available: false
+            }),
+            Vec::new()
+        );
+        assert_eq!(
+            (m.state(), m.served_by()),
+            (HandoffState::Idle, ImageSource::Local)
+        );
+
+        let mut m = HandoffMachine::new();
+        m.handle(HandoffEvent::Redispatch);
+        assert_eq!(m.state(), HandoffState::Settling);
+        m.handle(HandoffEvent::RemoteFailed);
+        assert_eq!(
+            (m.state(), m.served_by()),
+            (HandoffState::Idle, ImageSource::Local)
+        );
+    }
+
     #[test]
     fn stray_events_in_unexpected_states_are_harmless_no_ops() {
         let mut m = HandoffMachine::new();
         // RemoteDone/RemoteFailed/RemoteStreamStarted while Idle: no-op.
         assert_eq!(m.handle(HandoffEvent::RemoteDone), Vec::new());
         assert_eq!(m.state(), HandoffState::Idle);
+        assert_eq!(
+            m.served_by(),
+            ImageSource::Local,
+            "an unsolicited DONE in Idle shows no remote image"
+        );
         assert_eq!(m.handle(HandoffEvent::RemoteFailed), Vec::new());
         assert_eq!(m.state(), HandoffState::Idle);
         assert_eq!(m.handle(HandoffEvent::RemoteStreamStarted), Vec::new());
@@ -572,37 +654,5 @@ mod tests {
         assert_eq!(m.state(), HandoffState::Idle);
     }
 
-    #[test]
-    fn every_state_and_event_combination_terminates_without_panicking() {
-        // Exhaustive sweep: no (state, event) pair may panic, regardless of how
-        // unrealistic the ordering -- a real caller driving this off async
-        // socket/timer events can't be trusted to always deliver a "sensible" order.
-        let events = [
-            HandoffEvent::OrientationChanged,
-            HandoffEvent::SettleElapsed {
-                worker_available: true,
-            },
-            HandoffEvent::SettleElapsed {
-                worker_available: false,
-            },
-            HandoffEvent::RemoteStreamStarted,
-            HandoffEvent::RemoteDone,
-            HandoffEvent::RemoteFailed,
-            HandoffEvent::SceneInvalidated,
-            HandoffEvent::Redispatch,
-        ];
-
-        for &event in &events {
-            let mut m = HandoffMachine::new();
-            m.handle(event); // from Idle
-            m.handle(HandoffEvent::OrientationChanged);
-            m.handle(event); // from Previewing
-            m.handle(HandoffEvent::SettleElapsed {
-                worker_available: true,
-            });
-            m.handle(event); // from Settling
-            m.handle(HandoffEvent::RemoteStreamStarted);
-            m.handle(event); // from RemoteRendering
-        }
-    }
+    mod transitions;
 }

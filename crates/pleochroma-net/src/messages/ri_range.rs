@@ -27,11 +27,14 @@ use crate::{messages::ErrorMsg, scene::SceneState};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// How long a coordinator waits for a forwarded `RI_RANGE` request's reply.
+/// How long a coordinator waits for the reply of a forwarded analysis (`RI_RANGE`,
+/// `PATTERN_SCORE`, `TILT_CURVES`), and the base of the viewer's reply deadlines.
 ///
-/// After this it judges the joined worker lost and answers `ALL_WORKERS_LOST`. A trace sends
-/// nothing until its one reply (about 10 s in a release build, minutes unoptimized).
-pub const COORDINATOR_TRACE_TIMEOUT: Duration = Duration::from_secs(300);
+/// After this it judges the joined worker lost and answers `ALL_WORKERS_LOST`. These requests
+/// send nothing until their one reply, so the bound covers the whole computation and the wait
+/// for processors before it. It is generous on purpose, for a heavy stone on a server with four
+/// cores; a viewer's cancel ends the request at once.
+pub const COORDINATOR_TRACE_TIMEOUT: Duration = Duration::from_mins(20);
 
 /// How long a coordinator waits for an idle joined worker to forward an `RI_RANGE` request to,
 /// before it answers `NO_RENDER_CAPACITY`.
@@ -158,6 +161,7 @@ mod tests {
         }
     }
 
+    /// the reply type has a validator for NaN, infinity and `n_low > n_high`.
     #[test]
     fn a_result_with_a_non_finite_or_inverted_bound_is_refused() {
         let result = |n_low, n_high| RiRangeResult {
@@ -174,7 +178,7 @@ mod tests {
         assert!(result(Some(0.2), None).validate().is_err());
     }
 
-    /// Variant order is the wire format: `Range`, `Cancelled`, `Error`.
+    /// variant order is the wire format: `Range`, `Cancelled`, `Error`.
     #[test]
     fn the_response_variants_keep_their_indices() {
         let first = |r: &RiRangeResponse| postcard::to_allocvec(r).unwrap()[0];

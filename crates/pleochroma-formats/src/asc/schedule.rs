@@ -11,6 +11,7 @@ use std::fmt;
 /// writes CRLF. A parsed file keeps its own ending, since most catalogue files are LF and
 /// re-exporting them must not rewrite every line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum AscLineEnding {
     /// A bare line feed.
     Lf,
@@ -68,8 +69,11 @@ pub struct AscSchedule {
     /// encodes this as a negative number (an internal handedness/direction
     /// convention); use [`Self::gear_teeth_abs`] for the actual tooth count.
     pub gear_teeth: i32,
-    /// The `g` line's second field: the index wheel's reference angle.
-    pub gear_reference_angle: f64,
+    /// The `g` line's second field: the index wheel's offset, in teeth (neither degrees nor
+    /// radians). A facet's azimuth is `phi = 2 pi (index + offset) / teeth`, with `teeth` the
+    /// absolute tooth count [`Self::gear_teeth_abs`]; an offset of 3 on a 96 gear turns every
+    /// facet by 11.25 degrees.
+    pub gear_index_offset: f64,
     /// Rotational symmetry order (the `y` line's first field).
     pub symmetry_order: u32,
     /// Mirror-symmetry flag (the `y` line's second field, `y`/`n`).

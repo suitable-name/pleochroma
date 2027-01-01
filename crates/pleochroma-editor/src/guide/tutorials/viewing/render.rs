@@ -1,24 +1,27 @@
 //! The traced picture and its lighting rigs, the side panel's look tabs, a design's saved
 //! lighting, and custom materials: the two sliders, typed coefficients and a Color Pattern.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "a tutorial is its step text; splitting it would only scatter the wording"
-)]
-
-use super::{ADVANCED, VIEWPORT, event, path_traced_view};
+use super::{ADVANCED, CLICK_PATH_TRACED, VIEWPORT, event, path_traced_view};
 use crate::guide::{
     Goal, Group, Guide, GuideCategory, GuideStep, Perform, StartingState,
     tutorials::viewing_events::{
         COEFFICIENT_MATERIAL_SAVED, CUSTOM_MATERIAL_SAVED, DESIGN_LIGHTING_FORGOTTEN,
-        DESIGN_LIGHTING_SAVED, LIGHTING_PRESET_CHOSEN, PATTERN_EDITOR_OPENED, PATTERN_SAVED,
-        PATTERN_TEMPLATE_PICKED,
+        DESIGN_LIGHTING_SAVED, LIGHTING_PRESET_CHOSEN, PATTERN_EDITOR_OPENED,
+        PATTERN_TEMPLATE_PICKED, PATTERN_WATERMELON_SAVED,
     },
 };
 
 /// The Stone tab's material controls (its "New/Edit material..." button; the `DesignSettings`
 /// group gates them) and Undo.
 const MATERIALS: &[Group] = &[Group::DesignSettings, Group::History];
+
+/// The step that changes the design's material: the Stone tab's Material list, its Material Menu
+/// (the `DesignSettings` group gates both), the Advanced controls it shows and Undo.
+const ADVANCED_MATERIALS: &[Group] = &[Group::DesignSettings, Group::Advanced, Group::History];
+
+/// The Stone tab's material controls and Undo, plus Advanced: the Material Editor's Refractive
+/// Index Curve switch that turns to Coefficients is an Advanced control, and the step shows it.
+const COEFFICIENTS: &[Group] = &[Group::DesignSettings, Group::Advanced, Group::History];
 
 /// The lessons of this file, in browser order.
 pub fn guides() -> Vec<Guide> {
@@ -44,10 +47,8 @@ fn picture_and_lighting() -> Guide {
             "Look at the traced picture",
             "The picture shows the physically based stone when you ask for a traced view: the light, the material and the dispersion as they really behave.",
         )
-        .actions([
-            "Click Path-Traced in the mode segment at the top left of the picture (it reads Path in a narrow window).",
-        ])
-        .check("The picture shows the stone lit with traced light and settles after a moment; the status pill at the bottom right shows the progress. The mode segment shows Path-Traced as chosen, with Solid chosen as well or on its own.")
+        .actions([CLICK_PATH_TRACED])
+        .check("The picture shows the stone lit with traced light and settles after a moment; the status pill at the bottom right shows the progress. The view buttons show Path-Traced as chosen, with Solid chosen as well or on its own.")
         .why("The Solid view is quick and flat-shaded. Path-Traced is slower and shows color play, so it settles after a moment. From Solid, the click gives Solid combined with Path-Traced; click Solid to turn the flat layer off.")
         .goal(path_traced_view(), "The Path-Traced view")
         .perform(Perform::ViewMode(1))
@@ -61,9 +62,9 @@ fn picture_and_lighting() -> Guide {
         )
         .actions([
             "Drag to turn the stone, and scroll to zoom.",
-            "In the traced views, right-drag, or Shift and left-drag, moves the light; a middle-drag pans.",
+            "In the traced views, right-drag, or drag with the Shift key held and the left button, moves the light; a middle-drag pans.",
             "Click the mouse button at the bottom left to see all the gestures (Gestures); it opens by itself the first time and closes when you first drag in the view.",
-            "Front, Top and Turn 90\u{b0} snap the camera to the standard poses; Reset Camera next to them puts the camera and the light back. Below about 1040 px of picture width these tools fold into a View menu.",
+            "[[Front]], [[Top]] and [[Turn 90\u{b0}]] snap the camera to the standard poses; [[Reset Camera]] next to them puts the camera and the light back. Below about 1040 px of picture width these tools fold into a View menu.",
         ])
         .why("Turning the stone turns it in every view mode, so Solid, Path-Traced and Ray-Traced always show the same pose.")
         .allow(VIEWPORT),
@@ -74,11 +75,11 @@ fn picture_and_lighting() -> Guide {
             "The Lighting tab of the side panel changes the light the stone sits in.",
         )
         .actions([
-            "Open the Lighting tab in the tab row of the side panel (or press Ctrl+Alt+2). The rig card at the top shows the rig the picture is lit by.",
-            "Click Change on the rig card and choose a different rig in the gallery, for example Gem Studio Ring Lights or Daylight sky + direct sun.",
+            "Open the [[Lighting]] tab in the tab row of the side panel (or press Ctrl+Alt+2). The rig card at the top shows the rig the picture is lit by.",
+            "Click [[Change]] on the rig card and choose a different rig in the gallery, for example Gem Studio Ring Lights, or the daylight rig.",
         ])
         .check("A toast names the rig, and the picture starts again under the new light.")
-        .why("The gallery lists LIT MODELS, STUDIO and ANALYSIS rigs. The studio rigs give hard sparkle on a dark backdrop. The lit models (Grading tray, Light tent + black cards, Daylight sky + direct sun) show what the stone looks like in a real scene.")
+        .why("The gallery lists LIT MODELS, STUDIO and ANALYSIS rigs. The studio rigs give hard sparkle on a dark backdrop. The lit models (Grading tray, Light Tent + Black Cards, Daylight Sky + Direct Sun) show what the stone looks like in a real scene.")
         .goal(event(LIGHTING_PRESET_CHOSEN), "A lighting rig chosen")
         .highlight("lighting_tab")
         .allow(VIEWPORT),
@@ -90,11 +91,11 @@ fn picture_and_lighting() -> Guide {
         )
         .actions([
             "The Lighting button in the tab row of the side panel (or Ctrl+Alt+2) opens the tab; the step has opened it for you.",
-            "From the top it holds the rig card (with Change, which opens the gallery of rigs), MAIN LIGHT (the dome, the azimuth and elevation fields, Exposure), SURROUNDINGS (the backdrop As Lit, Black, Gray, White, Stone Shadow, Tray Reflection, STONE POSE and the HDR map), the Viewer card (Surface Glare and Head Shadow) and SAVED LIGHTINGS.",
-            "The Viewer card and the Tilt, Turn and Spin rows of STONE POSE are Advanced controls; the step shows them for you.",
-            "The Stone button (Ctrl+Alt+1) opens the Stone tab, the Render button (Ctrl+Alt+3) the Render tab, and Tiers brings back the tier editor.",
+            "From the top it holds the rig card (with [[Change]], which opens the gallery of rigs), MAIN LIGHT (the dome, the azimuth and elevation fields, [[Exposure]]), SURROUNDINGS (the backdrop [[As Lit]], [[Black]], [[Gray]], [[White]], [[Stone Shadow]], [[Tray Reflection]], STONE POSE, the HDR map), the Viewer card ([[Surface Glare]] and [[Head Shadow]]) and the list of saved lightings.",
+            "The Viewer card and the [[Tilt]], [[Turn]] and [[Spin]] rows of STONE POSE are Advanced controls; the step shows them for you.",
+            "The Stone button (Ctrl+Alt+1) opens the Stone tab, the Render button (Ctrl+Alt+3) the Render tab, and [[Tiers]] brings back the tier editor.",
         ])
-        .why("A saved lighting stores the whole look at once: the rig, the main light direction, the exposure, the glare, the backdrop, Stone Shadow, the head shadow and the HDR map. The camera pose is stored only when you switch on Include the camera pose.")
+        .why("Advanced shows Surface Glare and Head Shadow on the Viewer card and Tilt, Turn and Spin under STONE POSE. A saved lighting stores the rig, main light direction, exposure, glare, backdrop, Stone Shadow, head shadow and HDR map. The camera pose is stored only when you switch on Include the camera pose.")
         .highlight("lighting_tab")
         .allow(ADVANCED),
     )
@@ -104,20 +105,20 @@ fn picture_and_lighting() -> Guide {
             "The material belongs to the design and is changed in the Stone tab of the side panel.",
         )
         .actions([
-            "Open the Stone tab (the Stone button of the tab row, or Ctrl+Alt+1). Its Material drop-down changes the design's own material, and you can undo it.",
-            "Preview As... (an Advanced control; the step shows it for you) shows the same stone in another material without changing the design. While it is on, an amber Previewing badge says so under the mode segment and in the export dialogs, and Back to Design ends it.",
-            "The Material Menu (the \u{2026} button on the material card) holds RI Override and New/Edit Material..., which opens the Material Editor (see the custom materials tutorial).",
+            "Open the [[Stone]] tab (the Stone button of the tab row, or Ctrl+Alt+1). Its Material drop-down changes the design's own material, and you can undo it.",
+            "[[Preview As...]] (an Advanced control; the step shows it for you) shows the same stone in another material without changing the design. While it is on, an amber Previewing badge says so under the view buttons and in the export dialogs, and [[Back to Design]] ends it.",
+            "The Material Menu (the \u{2026} button on the material card) holds [[RI Override]] and [[New/Edit Material...]], which opens the Material Editor (see the custom materials tutorial).",
         ])
-        .why("A preview never starts by itself, so the picture, an export and the tilt video always use the design's material unless you can see the Previewing badge.")
+        .why("A preview never starts by itself, so the picture, an export and the tilt video always use the design's material unless you can see the Previewing badge. The [[Advanced]] interface shows Preview As...; Simple hides it.")
         .highlight("stone_tab")
-        .allow(ADVANCED),
+        .allow(ADVANCED_MATERIALS),
     )
     .step(
         GuideStep::new(
             "Back to the Tiers tab",
             "The Tiers tab is where you change the design.",
         )
-        .actions(["Click Tiers in the tab row of the side panel."])
+        .actions(["Click [[Tiers]] in the tab row of the side panel."])
         .why("Every control is unlocked again.")
         .highlight("tiers_tab"),
     )
@@ -137,11 +138,11 @@ fn design_lighting() -> Guide {
             "A design can remember the lighting you see on it, so it always opens under the light you chose.",
         )
         .actions([
-            "Open the Lighting tab in the tab row of the side panel (or press Ctrl+Alt+2).",
-            "Click Change on the rig card and choose the rig you want this design to keep.",
+            "Open the [[Lighting]] tab in the tab row of the side panel (or press Ctrl+Alt+2).",
+            "Click [[Change]] on the rig card and choose a rig that you want this design to keep.",
         ])
         .check("A toast names the rig.")
-        .why("The main light, exposure, surface glare, head shadow, the backdrop, Stone Shadow and an environment map belong to the lighting too; the Lighting tab changes them.")
+        .why("The main light, exposure, surface glare, head shadow, the backdrop, Stone Shadow and an HDR map belong to the lighting too; the Lighting tab changes them.")
         .goal(event(LIGHTING_PRESET_CHOSEN), "A lighting rig chosen")
         .highlight("lighting_tab")
         .allow(VIEWPORT),
@@ -154,7 +155,7 @@ fn design_lighting() -> Guide {
         .actions([
             "Keep the Lighting tab open (Ctrl+Alt+2 brings it back).",
             "Scroll to SAVED LIGHTINGS and look for the group called Lighting This Design Opens With under the chips.",
-            "Click Use This Lighting for This Design.",
+            "Click [[Use This Lighting for This Design]].",
         ])
         .check("A toast says Saved. This design will open with this lighting.")
         .why("The lighting is kept in your library on this computer, never in the design file. Saving again replaces it.")
@@ -169,7 +170,7 @@ fn design_lighting() -> Guide {
         )
         .actions([
             "Keep the Lighting tab open.",
-            "Under Lighting This Design Opens With, click Forget for This Design (it appears once lighting is saved). The design's own saved lighting wears a star among the saved chips.",
+            "Under Lighting This Design Opens With, click [[Forget for This Design]] (it appears once lighting is saved). The design's own saved lighting wears a star among the saved chips.",
         ])
         .check("A toast says This design now uses your normal lighting.")
         .goal(event(DESIGN_LIGHTING_FORGOTTEN), "Lighting forgotten for this design")
@@ -208,7 +209,7 @@ fn custom_material() -> Guide {
             "A body color, and the specific gravity if you know it, which the Rough Planner uses to turn volume into carats.",
             "Load Preset Template starts you from a built-in material to tweak.",
         ])
-        .why("A custom material is saved in your library and appears in every material list, after the built-ins.")
+        .why("A custom material is saved in your library and appears by name alongside the built-ins.")
         .highlight("stone_tab")
         .allow(MATERIALS),
     )
@@ -218,11 +219,11 @@ fn custom_material() -> Guide {
             "The Material Editor opens over the window, so this step carries everything you need.",
         )
         .actions([
-            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
+            "Open the [[Stone]] tab of the side panel ([[View]] > [[Stone Properties...]], or Ctrl+Alt+1), open the [[Material Menu]] (the \u{2026} button on the material card) and click [[New/Edit Material...]], which opens the Material Editor.",
             "Optionally pick a Load Preset Template, for example Quartz.",
             "Type a Material Name that no built-in material uses, for example Tutorial glass.",
-            "Move the Refractive Index (nd) and Dispersion sliders to values you like.",
-            "Click Save. Save & Apply would also make it the design's material.",
+            "Move the Refractive Index (nd) and [[Dispersion]] sliders to values you like.",
+            "Click [[Save]]. Save & Apply would also make it the design's material.",
         ])
         .check("A toast says Saved custom material with the name you typed.")
         .why("The name must not be one of the built-in names, because that would hide the built-in material everywhere. Save is refused with a message if it is.")
@@ -236,9 +237,9 @@ fn custom_material() -> Guide {
             "Saving only adds the material to the lists. The design keeps its own material until you change it.",
         )
         .actions([
-            "In the Stone tab, open the Material drop-down: your material is listed after the built-ins.",
+            "In the [[Stone]] tab, open the [[Material]] drop-down and scroll to your material in the alphabetical list.",
             "Pick it. It applies at once, and you can undo it.",
-            "To change or remove it later, open the Material Editor, pick it and use Save or Delete.",
+            "To change or remove it later, open the [[Gem Material Editor]], pick it and use [[Save]] or [[Delete]].",
         ])
         .why("Every control is unlocked again."),
     )
@@ -258,8 +259,8 @@ fn material_coefficients() -> Guide {
             "Two sliders describe a curve with two numbers: the index at the yellow sodium line and the spread between blue and red. A published fit describes it exactly.",
         )
         .actions([
-            "Sellmeier, 3 terms: n squared is 1 plus three terms; fields B1, B2, B3, C1, C2, C3. Glass catalogs print this form.",
-            "Sellmeier, 1 term: the same with one term; fields B1 and C1.",
+            "Sellmeier, 3 Terms: n squared is 1 plus three terms; fields B1, B2, B3, C1, C2, C3. Glass catalogs print this form.",
+            "Sellmeier, 1 term: the same with one term, which has only the first B and C fields.",
             "Cauchy: n = A + B/λ² + C/λ^4; fields A, B and C.",
             "The wavelength λ is always in micrometers, so 589 nm is 0.589.",
         ])
@@ -273,17 +274,17 @@ fn material_coefficients() -> Guide {
             "The Material Editor opens over the window, so this step carries everything you need.",
         )
         .actions([
-            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
-            "Switch Refractive Index Curve from Simple to Coefficients.",
-            "Choose the Sellmeier, 3 terms model, then pick Glass (N-BK7) in Copy From to fill the six fields.",
+            "Open the [[Stone]] tab of the side panel ([[View]] > [[Stone Properties...]], or Ctrl+Alt+1), open the [[Material Menu]] (the \u{2026} button on the material card) and click [[New/Edit Material...]], which opens the Material Editor.",
+            "Switch Refractive Index Curve from Simple to [[Coefficients]].",
+            "Choose the [[Sellmeier, 3 Terms]] model, then pick [[Glass (N-BK7)]] in [[Copy From]] to fill the six fields.",
             "Change one number a little and watch the readout under the fields: nd, nF, nC, the spread and the Abbe number.",
-            "Type a Material Name that no built-in material uses, for example Tutorial coefficients, and click Save.",
+            "Type a [[Material Name]] that no built-in material uses, for example Tutorial coefficients, and click [[Save]].",
         ])
         .check("A toast says Saved custom material with the name you typed.")
-        .why("Save stays disabled while a field is not a number or the curve cannot be traced; the red line under the fields says why.")
+        .why("The Refractive Index Curve switch is an [[Advanced]] control; the step shows it for you. Save stays disabled while a field is not a number or the curve cannot be traced; the red line under the fields says why.")
         .goal(event(COEFFICIENT_MATERIAL_SAVED), "A coefficient material saved")
         .highlight("stone_tab")
-        .allow(MATERIALS),
+        .allow(COEFFICIENTS),
     )
     .step(
         GuideStep::new(
@@ -293,7 +294,7 @@ fn material_coefficients() -> Guide {
         .actions([
             "A red message means the curve cannot be traced: a resonance (a Sellmeier C) inside 300 to 800 nm, an index at or below 1, or a calculation that divides by zero.",
             "A C is the resonance wavelength squared in µm², so a resonance at 100 nm is C = 0.01. A resonance in the visible range is nearly always a unit slip.",
-            "An amber message is a warning and Save still works: an index that rises with wavelength, an Abbe number outside 5 to 120, or no fire at all.",
+            "An amber message is a warning and [[Save]] still works: an index that rises with wavelength, an Abbe number outside 5 to 120, or no fire at all.",
         ])
         .why("Switching a material back to Simple and saving replaces the curve with a fit of nd and the spread. Every control is unlocked again."),
     )
@@ -314,8 +315,8 @@ fn color_pattern() -> Guide {
         )
         .actions([
             "A pattern belongs to a saved custom material that has a body color. This lesson makes one, adds the Watermelon template to it and looks at the stone.",
-            "Templates start you off: Uniform, Bicolor, Tricolor, Banded, Watermelon, Reverse Watermelon, Core and Rim, Split and Sectors. Every zone can be changed afterward.",
-            "The zones show in the Path-Traced views, where light travels through the stone. The Solid view and Ray-Traced show the base color.",
+            "Templates start you off: Uniform, Bicolor, Tricolor, Banded, Watermelon, Reverse Watermelon, [[Core and Rim]], Split, Sectors. Every zone can be changed afterward.",
+            "The zones show in the [[Path-Traced]] and [[Ray-Traced]] views, where light travels through the stone. The Solid view alone shows a flat color.",
         ])
         .why("A pattern is kept with its material in your library on this computer, so every design that uses the material shows it.")
         .highlight("stone_tab")
@@ -327,10 +328,10 @@ fn color_pattern() -> Guide {
             "The Material Editor opens over the window, so this step carries everything you need.",
         )
         .actions([
-            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
-            "Pick a Load Preset Template, for example Quartz, and type a Material Name that no built-in material uses, for example Tutorial tourmaline.",
-            "Under Color, click Pick..., set a color with Tone, Saturation and Hue (a Saturation of about 40 gives a visible color), wait for Matching... to end and click Apply Color.",
-            "Click Save & Apply. The material becomes the design's material.",
+            "Open the [[Stone]] tab of the side panel ([[View]] > [[Stone Properties...]], or Ctrl+Alt+1), open the [[Material Menu]] (the \u{2026} button on the material card) and click [[New/Edit Material...]], which opens the Material Editor.",
+            "Pick a [[Load Preset Template]], for example Quartz, and type a [[Material Name]] that no built-in material uses, for example Tutorial tourmaline.",
+            "Under Color, click [[Pick...]], set a color with [[Tone]], [[Saturation]] and [[Hue]] (a Saturation of about 40 gives a visible color), wait for Matching... to end and click [[Apply Color]].",
+            "Click [[Save & Apply]]. The material becomes the design's material.",
         ])
         .check("A toast says Saved custom material with the name you typed.")
         .why("A pattern starts from the material's own color, and only a color made with Pick... gives it one. A swatch alone does not: the Color Pattern section then says Pick a color for this material first.")
@@ -344,12 +345,12 @@ fn color_pattern() -> Guide {
             "The Color Pattern window opens over the editor too, so this step carries everything you need.",
         )
         .actions([
-            "In the Stone tab open the Material Menu and click New/Edit Material... again. The editor shows your material and its Color Pattern section.",
-            "Click Add Pattern... and the Color Pattern window opens.",
-            "Click Start From... in the header. In the gallery under Templates click Watermelon, and wait for Solving colors... to end.",
-            "Above the stage click Slice in the Stone | Slice | Crystal switch: a slice of the stone shows the green Rim around the pink Core.",
-            "In the Layers panel click the Core card, then move its Size slider to make the core larger or smaller. In the Advanced interface the Shape and its numbers take the place of the Size slider.",
-            "Click Save to Material. The window closes.",
+            "In the [[Stone]] tab open the [[Material Menu]] and click [[New/Edit Material...]] again. The editor shows your material and its Color Pattern section.",
+            "Click [[Add Pattern...]] and the pattern window opens.",
+            "Click [[Start From...]] in the header. In the gallery under Templates click [[Watermelon]], and wait for Solving colors... to end.",
+            "Above the stage click [[Slice]] in the Stone | Slice | Crystal switch: a slice of the stone shows the green Rim around the pink Core.",
+            "In the Layers panel click the [[Core]] card, then move the slider under its colors to make the core larger or smaller. In the Advanced interface the Shape and its numbers take the place of that slider.",
+            "Click [[Save to Material]]. The window closes.",
         ])
         .check("A toast says Saved the color pattern of your material, and the Color Pattern section shows a strip of two colors.")
         .why("Save to Material stores the pattern with the material and closes the window, and Cancel closes it and keeps the pattern as it was. Picking a tile in Start From... replaces the layers, and Undo brings them back; Undo and Redo in the window also take back single edits.")
@@ -357,7 +358,7 @@ fn color_pattern() -> Guide {
             Goal::All(vec![
                 event(PATTERN_EDITOR_OPENED),
                 event(PATTERN_TEMPLATE_PICKED),
-                event(PATTERN_SAVED),
+                event(PATTERN_WATERMELON_SAVED),
             ]),
             "The Watermelon pattern saved",
         )
@@ -371,10 +372,10 @@ fn color_pattern() -> Guide {
         )
         .actions([
             "Close the Material Editor if it is still open.",
-            "Click Path-Traced in the mode segment at the top left of the picture (it reads Path in a narrow window), and give the picture a moment to settle.",
+            CLICK_PATH_TRACED,
         ])
         .check("The picture shows a green rim around a pink core.")
-        .why("From Solid, the click gives Solid combined with Path-Traced, which shows the zones too; click Solid to turn the flat layer off. Ray-Traced shows only the base color.")
+        .why("From Solid, the click gives Solid combined with Path-Traced, which shows the zones too; click Solid to turn the flat layer off. Ray-Traced shows the zones too.")
         .goal(path_traced_view(), "The Path-Traced view")
         .perform(Perform::ViewMode(1))
         .highlight("view_modes")
@@ -386,10 +387,10 @@ fn color_pattern() -> Guide {
             "A pattern can be edited again at any time.",
         )
         .actions([
-            "Open New/Edit Material... from the Stone tab's Material Menu and click Edit Pattern... to change the zones. Remove Pattern takes the zones away and keeps the base color.",
+            "Open [[New/Edit Material...]] from the Stone tab's Material Menu and click [[Edit Pattern...]] to change the zones. Remove Pattern takes the zones away and keeps the base color.",
             "Start From... in the Color Pattern window opens the gallery. Its Save Current... tile keeps a pattern under a name, and the tile then sits under My Presets and loads it again for another material. The x on a preset tile deletes it.",
             "Add in the Layers panel puts up to four layers on top of the base layer. Upper layers cover lower ones, and the top layer is listed first.",
-            "A stone of a species known for its zoning, such as a sapphire or a tourmaline, also offers Typical Zoning in one click: open the Color pill above the picture (or look in the Stone tab, below the Color Pattern card) and pick a pattern. It uses the stone's own color, or the material's color variants where it has them.",
+            "A stone of a species known for its zoning, such as a sapphire or a tourmaline, also offers Typical Zoning in one step: open the [[Color]] pill above the picture (or look in the Stone tab, below the Color Pattern card) and pick a pattern. It uses the stone's own color, or the material's color variants where it has them.",
             "A zone can also take its color from a color variant of the material: pick one in the From variant list of the layer. The Zone Colors From Variants lesson shows it.",
         ])
         .why("Every control is unlocked again."),

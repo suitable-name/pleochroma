@@ -1,0 +1,77 @@
+import { Theme } from "../../theme.slint";
+import { EditorModel } from "../../models/editor.slint";
+import { GuideModel } from "../../models/guide.slint";
+
+// The frame of the Tiers tab's inspector: its height in the dock, what the open tab needs of it,
+// the guide's outline and lock, and the tab's spoken name. `EditorInspector` puts the header and
+// the tab bodies into it, writes `body_content_h` and binds the two facts about the Tier form.
+export component InspectorFrame inherits Rectangle {
+    // The Tier tab shows the concave form.
+    in property <bool> concave_shown;
+    // The Tier form holds the concave form or a new tier's draft.
+    in property <bool> blank_or_concave_shown;
+    // Header-row-only height while collapsed (the `SectionHeader`'s own 24px
+    // plus this component's 8px top/bottom padding) -- see `EditorModel.
+    // inspector_collapsed`'s own doc comment (`ui/models/editor.slint`).
+    property <length> header_height: 40px;
+    // The height the dock gives this section while it does not stretch. `EditorView` works it
+    // out from the chosen height; a mount without that view shows the chosen height itself.
+    in property <length> shown_height: EditorModel.inspector_height;
+    // While the tier table above is collapsed (and this section is open) the
+    // inspector stretches to fill the dock; the chosen `inspector_height` is left
+    // alone and applies again once the table is expanded. No explicit `height`:
+    // a layout child with one is fixed at it and never stretches, so the size is
+    // given as min/preferred/max instead (all equal unless stretching).
+    property <bool> fills_dock: EditorModel.tier_table_collapsed && !EditorModel.inspector_collapsed;
+    property <length> fixed_height: EditorModel.inspector_collapsed ? root.header_height : root.shown_height;
+    vertical-stretch: root.fills_dock ? 1 : 0;
+    // The least height the open tab needs: its header and a form area of `body_min`. A shorter
+    // dock scrolls as a whole (`EditorView`'s `dock_scroll`) rather than squeezing the form.
+    // The Tier form's body is taller (Angle and Meets with their labels need ~130 px).
+    out property <length> body_min: EditorModel.inspector_tab == 4 ? 190px : (EditorModel.inspector_tab == 0 ? 150px : 120px);
+    property <length> content_min: 16px + 24px + 6px + root.body_min;
+    // The Optimize tab is long (objective, run settings, status, the candidate list with Preview,
+    // Compare and Apply, the figures of the picked one). It does not scroll inside the inspector: the
+    // inspector grows by what the tab needs beyond `body_min` and the dock scrolls as a whole, so
+    // "Apply This Candidate" is one wheel turn of the dock away, not hidden behind a second,
+    // small scroll area. The same holds in Simple mode for a new flat tier form and for the concave
+    // form, whose Add/Save button is the last row: it must never be cut by the shown height.
+    // `body_content_h` is the measured minimum height of the open tab's content
+    // (written by `EditorInspector`'s `inspector_body`).
+    in-out property <length> body_content_h: 0px;
+    property <bool> grows_to_fit: EditorModel.inspector_tab == 2
+        || (EditorModel.inspector_tab == 0 && !root.advanced && root.blank_or_concave_shown);
+    out property <length> grow: (root.grows_to_fit && !EditorModel.inspector_collapsed) ? max(0px, root.body_content_h - root.body_min) : 0px;
+    // The inspector's own least height WITHOUT that growth: what `EditorView` clamps the shown
+    // height against (that height must not be inflated by one tab's long content).
+    out property <length> base_floor: EditorModel.inspector_collapsed ? root.header_height : (root.fills_dock ? max(160px, root.content_min) : root.content_min);
+    // The shown height is the PREFERRED one (never below `content_min`). A collapsed inspector
+    // is exactly its header row.
+    min-height: root.base_floor + root.grow;
+    preferred-height: EditorModel.inspector_collapsed ? root.header_height : max(root.fixed_height, root.content_min + root.grow);
+    max-height: EditorModel.inspector_collapsed ? root.header_height : (root.fills_dock ? 100000px : max(root.fixed_height, root.content_min + root.grow));
+    background: Theme.bg-darkest;
+    border-radius: Theme.radius-sm;
+    // The worked-example guide's outline while a step points at the Tier or the
+    // Preform tab (the pill itself is outlined too, see `InspectorTabPills`).
+    property <bool> guide_highlighted: GuideModel.highlight_target == "inspector_tier" || GuideModel.highlight_target == "preform_tab";
+    // Whether the worked-example guide leaves the CURRENT tab's group usable --
+    // Tier: tier form, Preform: preform tab, Optimize: advanced, History: undo and
+    // redo.
+    out property <bool> tab_unlocked: EditorModel.inspector_tab == 0 ? GuideModel.allows_tier_form()
+        : EditorModel.inspector_tab == 1 ? GuideModel.allows_preform_tab()
+        : EditorModel.inspector_tab == 2 ? GuideModel.allows_advanced()
+        : EditorModel.inspector_tab == 4 ? GuideModel.allows_history()
+        : true;
+    // Whether the Advanced interface shows. Each tab hides its own advanced controls.
+    out property <bool> advanced: GuideModel.shows_advanced();
+    // The name of the open tab, for a screen reader.
+    out property <string> tab_name: EditorModel.inspector_tab == 0
+        ? (root.concave_shown ? "Concave tier form" : "Tier form")
+        : EditorModel.inspector_tab == 1 ? "Preform"
+        : EditorModel.inspector_tab == 2 ? "Optimize"
+        : "History";
+    border-width: root.guide_highlighted ? 2px : 1px;
+    border-color: root.guide_highlighted ? Theme.accent-cyan : Theme.border-subtle;
+    clip: true;
+}

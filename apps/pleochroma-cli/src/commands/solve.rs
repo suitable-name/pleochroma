@@ -5,6 +5,7 @@ use crate::{
     args::SolveArgs,
     format::{count_noun, json_text},
     load::Loaded,
+    materials::Catalogue,
     outcome::{CliError, CommandResult, EXIT_DESIGN, Outcome},
     stone::{Analysis, analyze},
 };
@@ -80,13 +81,18 @@ fn json_report(
 /// [`CliError`] when the design or the library cannot be opened, or the design cannot be written.
 pub fn run(args: &SolveArgs) -> CommandResult {
     let (loaded, catalogue) = open(&args.design, args.db.as_deref())?;
+    loaded.with_load_notes(execute(&loaded, &catalogue, args))
+}
+
+/// `solve` on the opened file.
+fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &SolveArgs) -> CommandResult {
     let analysis = analyze(&loaded.design);
     let problem = analysis.problem(&loaded.design);
     if let Some(problem) = problem {
         let report = if args.json {
-            json_report(&loaded, &analysis, Some(problem.as_str()), None)
+            json_report(loaded, &analysis, Some(problem.as_str()), None)
         } else {
-            text_report(&loaded, &analysis)
+            text_report(loaded, &analysis)
         };
         let error = CliError::design(format!("the design is not a usable stone: {problem}"));
         return Ok(Outcome {
@@ -97,7 +103,7 @@ pub fn run(args: &SolveArgs) -> CommandResult {
         });
     }
     let (mut outcome, written) = if let Some(path) = &args.out {
-        let text = loaded.design_text(&loaded.design, &catalogue)?;
+        let text = loaded.design_text(&loaded.design, catalogue)?;
         (
             Outcome::default().with_file(path.clone(), text),
             Some(path.to_string_lossy().into_owned()),
@@ -106,9 +112,9 @@ pub fn run(args: &SolveArgs) -> CommandResult {
         (Outcome::default(), None)
     };
     outcome.stdout = if args.json {
-        json_report(&loaded, &analysis, None, written.as_deref())
+        json_report(loaded, &analysis, None, written.as_deref())
     } else {
-        text_report(&loaded, &analysis)
+        text_report(loaded, &analysis)
     };
     Ok(outcome)
 }

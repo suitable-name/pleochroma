@@ -35,7 +35,7 @@ pub mod studio_rig;
 ///
 /// Off by default; with them off every result is identical to the closed forms.
 pub mod tables;
-/// Colour zoning.
+/// Color zoning.
 ///
 /// Zone types, path-length kernels and the zoned segment optical depth.
 pub mod zoning;
@@ -44,7 +44,7 @@ pub use fluorescence::{EmissionBand, Fluorescence, FluorescentEmitter};
 pub use fresnel::fresnel_dielectric;
 pub use materials::GemMaterial;
 pub use raytracer::{
-    Camera, EnvironmentSource, HitRecord, LightingPreset, LightingRigParams, Ray,
+    Camera, CameraError, EnvironmentSource, HitRecord, LightingPreset, LightingRigParams, Ray,
     intersect_polyhedron, trace_spectral_ray, xyz_to_rgb_in_space, xyz_to_srgb_gamma,
 };
 pub use studio_rig::StudioRig;

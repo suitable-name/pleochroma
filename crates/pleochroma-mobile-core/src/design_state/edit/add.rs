@@ -85,7 +85,7 @@ fn add_from_form(
         original_notes: None,
         other_tier_names: other_names.clone(),
     })?;
-    // An unnamed tier can never be a meet target: name it like the desktop's Save Tier.
+    // Give a new unnamed tier the shared default name so other tiers can meet it.
     if tier.name.is_empty() {
         tier.name = next_free_block_name(tier.angle_deg, &other_names);
     }
@@ -100,13 +100,14 @@ fn add_from_form(
     if pleochroma_cut_core::design::labelling::name_indicates_pavilion(&tier.name) {
         tier.angle_deg = -tier.angle_deg.abs();
     }
-    let (index, edit) = tier_save_edit(&session.design, -1, tier, selected);
+    let (index, edit) =
+        tier_save_edit(&session.design, -1, tier, selected).map_err(|error| error.to_string())?;
     apply_edit(session, edit)?;
-    let label = session
-        .design
-        .tiers
-        .get(index)
-        .map_or_else(String::new, |tier| tier_nudge_label(tier, index));
+    let label = if index < session.design.tiers.len() {
+        tier_nudge_label(&session.design, index)
+    } else {
+        String::new()
+    };
     Ok(Added {
         index,
         label,

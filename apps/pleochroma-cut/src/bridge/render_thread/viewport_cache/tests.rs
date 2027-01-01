@@ -2,6 +2,7 @@
 //! refuses, and the mean of a cached CPU pass against the traced one. No adapter needed.
 
 use super::*;
+use crate::{bridge::render_thread::gpu_backend::PassStage, harness_support::refuse_next_thread};
 use pleochroma::{
     geometry::cuts::StandardGemCuts,
     optics::{
@@ -11,8 +12,32 @@ use pleochroma::{
     },
     renderer::cpu_frame::trace_pixels_interleaved_surface,
 };
+use pleochroma_cut_test_support::markdown::Page;
 
 const SIZE: (u32, u32) = (32, 32);
+
+/// A material the preparation refuses refuses the
+/// cache for this accumulation, with no panic; a valid one leaves the stage untouched.
+#[test]
+fn a_material_the_preparation_refuses_refuses_the_viewport_cache() {
+    let good = GemMaterial::diamond();
+    let mut cache = ViewportCache::default();
+    assert!(cache.prepare_or_refuse(&good).is_some());
+    assert!(!cache.is_refused(), "a valid material refuses nothing");
+
+    let broken = good.clone().with_scattering(0.5, f32::NAN);
+    assert!(cache.prepare_or_refuse(&broken).is_none());
+    assert!(cache.is_refused());
+    assert!(
+        !cache.sync(CacheWanted {
+            applies: true,
+            reset: false,
+            samples: u32::MAX,
+            size: SIZE,
+        }),
+        "a refused stone is not built again in this accumulation"
+    );
+}
 
 /// Runs `check` on a frame of the standard brilliant in `material`, `spp` samples from
 /// `sample_offset`.
@@ -22,7 +47,7 @@ fn with_frame<R>(
     check: impl FnOnce(&BackendFrame<'_>) -> R,
 ) -> R {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.3, 0.4, 5.0, 18.0);
+    let camera = Camera::new(0.3, 0.4, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let frame = BackendFrame {
         width: SIZE.0,
         height: SIZE.1,
@@ -35,11 +60,13 @@ fn with_frame<R>(
         fluorescence: Fluorescence::none(),
         facet_finishes: &[],
         surface: SurfaceScene::IDEAL,
+        ray_surface_words: &[],
         material,
         max_bounces: 4,
         environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
         spp,
         sample_offset,
+        scene_generation: None,
     };
     check(&frame)
 }
@@ -96,14 +123,14 @@ fn the_viewport_cache_never_applies_under_exit_collection() {
 }
 
 #[test]
-fn the_cache_waits_for_sixty_four_still_samples() {
+fn the_cache_waits_for_the_still_samples() {
     assert_eq!(VIEWPORT_CACHE_AFTER_SPP, 64);
     let mut cache = ViewportCache::default();
-    for samples in [0, 1, 32, 63] {
+    for samples in [0, 1, VIEWPORT_CACHE_AFTER_SPP - 1] {
         assert!(!cache.sync(want(samples, false)), "{samples} samples");
     }
-    assert!(cache.sync(want(64, false)));
-    assert!(cache.sync(want(65, false)));
+    assert!(cache.sync(want(VIEWPORT_CACHE_AFTER_SPP, false)));
+    assert!(cache.sync(want(VIEWPORT_CACHE_AFTER_SPP + 1, false)));
     let off = CacheWanted {
         applies: false,
         ..want(500, false)
@@ -158,9 +185,8 @@ fn a_stone_the_cache_cannot_serve_is_refused_until_the_accumulation_resets() {
         assert!(!cache.sync(want(70, false)), "no second attempt");
         // The ordinary pass is all that is left, and says so.
         let mut accum = vec![Vec3::ZERO; (SIZE.0 * SIZE.1) as usize];
-        let mut scratch = Vec::new();
         assert_eq!(
-            cache.accumulate(None, frame, &mut accum, &mut scratch, &cancel),
+            cache.accumulate(None, frame, &mut accum, &cancel),
             CacheOutcome::Unavailable
         );
         assert!(accum.iter().all(|pixel| *pixel == Vec3::ZERO), "untouched");
@@ -194,13 +220,18 @@ fn a_cached_cpu_pass_has_the_traced_mean_and_keeps_its_tiles() {
         let soa = build_plane_soa(frame.planes);
         trace_pixels_interleaved_surface(
             &scene,
-            (frame.tools, frame.fluorescence, frame.surface),
+            StoneExtras {
+                tools: frame.tools,
+                fluorescence: frame.fluorescence,
+                surface: frame.surface,
+            },
             &soa,
             0,
             1,
             0,
             512,
         )
+        .expect("a valid frame")
     });
     with_frame(&material, (offset, spp), |frame| {
         let cancel = never();
@@ -208,9 +239,8 @@ fn a_cached_cpu_pass_has_the_traced_mean_and_keeps_its_tiles() {
         assert!(cache.ensure_built(frame, &cancel));
         let bytes = cache.built_bytes();
         let mut accum = vec![Vec3::ZERO; (SIZE.0 * SIZE.1) as usize];
-        let mut scratch = Vec::new();
         assert_eq!(
-            cache.accumulate(None, frame, &mut accum, &mut scratch, &cancel),
+            cache.accumulate(None, frame, &mut accum, &cancel),
             CacheOutcome::Done
         );
         assert!(cache.is_built(), "the tiles come back after the pass");
@@ -237,7 +267,7 @@ fn a_cached_cpu_pass_has_the_traced_mean_and_keeps_its_tiles() {
         // A second pass adds on, and the tiles survive it too.
         let before = accum.clone();
         assert_eq!(
-            cache.accumulate(None, frame, &mut accum, &mut scratch, &cancel),
+            cache.accumulate(None, frame, &mut accum, &cancel),
             CacheOutcome::Done
         );
         assert!(accum.iter().zip(&before).all(|(a, b)| a.y >= b.y));
@@ -252,10 +282,9 @@ fn a_cancelled_cached_pass_adds_nothing() {
         let mut cache = ViewportCache::default();
         assert!(cache.ensure_built(frame, &never()));
         let mut accum = vec![Vec3::ZERO; (SIZE.0 * SIZE.1) as usize];
-        let mut scratch = Vec::new();
         let cancelled = AtomicBool::new(true);
         assert_eq!(
-            cache.accumulate(None, frame, &mut accum, &mut scratch, &cancelled),
+            cache.accumulate(None, frame, &mut accum, &cancelled),
             CacheOutcome::Cancelled
         );
         assert!(accum.iter().all(|pixel| *pixel == Vec3::ZERO));
@@ -264,6 +293,81 @@ fn a_cancelled_cached_pass_adds_nothing() {
 }
 
 #[test]
-fn the_caps_are_the_documented_ones() {
-    assert_eq!(VIEWPORT_CACHE_CAP_BYTES, 4 * 1024 * 1024 * 1024);
+fn a_refused_thread_changes_neither_the_cache_nor_its_pass() {
+    let material = spinel();
+    with_frame(&material, (64, 2), |frame| {
+        let cancel = never();
+        let run = |refuse: bool| {
+            let arm = |name: &'static str| {
+                (refuse && live_cpu_budget::partition().0 > 1).then(|| refuse_next_thread(name))
+            };
+            let mut cache = ViewportCache::default();
+            let tiles = arm("cache-tiles");
+            let built = cache.ensure_built(frame, &cancel);
+            let rows = arm("cache-rows");
+            let mut accum = vec![Vec3::ZERO; (SIZE.0 * SIZE.1) as usize];
+            let outcome = cache.accumulate(None, frame, &mut accum, &cancel);
+            assert!(tiles.is_none_or(|fault| fault.reached()));
+            assert!(rows.is_none_or(|fault| fault.reached()));
+            let sums: Vec<[u32; 3]> = accum
+                .iter()
+                .map(|pixel| pixel.to_array().map(f32::to_bits))
+                .collect();
+            (built, outcome, cache.built_bytes(), sums)
+        };
+        let with_helpers = run(false);
+        let alone = run(true);
+        assert!(with_helpers.0 && alone.0);
+        assert_eq!(
+            (with_helpers.1, alone.1),
+            (CacheOutcome::Done, CacheOutcome::Done)
+        );
+        assert_eq!(with_helpers.2, alone.2);
+        assert_eq!(with_helpers.3, alone.3);
+    });
+}
+
+/// The half-written stage of a failed pass is not used, and the next cached pass is the
+/// processor's.
+#[test]
+fn a_cached_pass_whose_card_fails_is_left_to_the_ordinary_pass() {
+    let material = spinel();
+    with_frame(&material, (64, 1), |frame| {
+        let cancel = never();
+        let mut cache = ViewportCache::default();
+        assert!(cache.ensure_built(frame, &cancel));
+        let mut viewport = ViewportGpu::without_card();
+        viewport.fail_passes_at(Some(PassStage::BeforeRadiance));
+        let mut accum = vec![Vec3::ZERO; (SIZE.0 * SIZE.1) as usize];
+        let failed = cache.accumulate(
+            Some((&mut viewport, false)),
+            frame,
+            &mut accum,
+            &cancel,
+        );
+        assert_eq!(failed, CacheOutcome::Unavailable);
+        assert!(cache.is_built());
+        assert!(cache.take_solve_report().is_clean());
+
+        viewport.fail_passes_at(None);
+        let next = cache.accumulate(
+            Some((&mut viewport, false)),
+            frame,
+            &mut accum,
+            &cancel,
+        );
+        assert_eq!(next, CacheOutcome::Done);
+        assert!(accum.iter().any(|pixel| *pixel != Vec3::ZERO));
+    });
+}
+
+/// The limit the manual states for the stored light paths is the one of the code.
+#[test]
+fn the_manual_states_the_memory_limit_of_instant_lighting() {
+    let gb = VIEWPORT_CACHE_CAP_BYTES >> 30;
+    let section = Page::topic("17-preferences-and-accessibility#instant-lighting-changes");
+    assert_eq!(gb, 4);
+    assert_eq!(VIEWPORT_CACHE_CAP_BYTES % (1 << 30), 0);
+    let sentence = format!("up to {gb} GB and never on disk");
+    assert!(section.contains(&sentence), "the manual does not say: {sentence}");
 }

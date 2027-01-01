@@ -60,7 +60,7 @@ fn the_ray_traced_engine_does_not_use_the_tables() {
     ] {
         let message = error(line);
         assert!(message.contains("--optics-tables"), "{line}: {message}");
-        assert!(message.contains("path-traced"), "{line}: {message}");
+        assert!(message.contains("Path-Traced"), "{line}: {message}");
     }
     // Without the flag the Ray Traced engine is accepted with the tables off.
     assert!(parse(&argv("render a.job.json --engine ray")).is_ok());

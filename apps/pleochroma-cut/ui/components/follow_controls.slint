@@ -1,0 +1,216 @@
+// Controls that show a value they do not own: the value of a model row, a computed one or one that
+// can be refused. A standard widget bound one way stops following at the first pick or keystroke;
+// these write the model's value into the widget again after every pick and every change.
+import { ComboBox, CheckBox, SpinBox, LineEdit } from "std-widgets.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { TipBox } from "tip_box.slint";
+
+// A combo box. `index: -1` is "nothing picked".
+export component FollowCombo inherits Rectangle {
+    in property <[string]> options;
+    in property <int> index;
+    in property <string> label;
+    in property <string> hint;
+    // Why the control is greyed out.
+    in property <string> reason;
+    // Off where the row around the control shows the same sentence.
+    in property <bool> show_hint: true;
+    in property <bool> enabled: true;
+    // The owner writes the model inside this callback; the control then shows the model.
+    callback picked(int);
+
+    // The text is written with the row: the standard combo looks the row up again from a text
+    // that still names the old one.
+    function show_model() {
+        if (combo.current-index != root.index) {
+            combo.current-index = root.index;
+            combo.current-value = root.options[root.index];
+        }
+    }
+
+    forward-focus: combo;
+    min-width: tip.min-width;
+    min-height: tip.min-height;
+    preferred-width: tip.preferred-width;
+    preferred-height: tip.preferred-height;
+
+    // The standard combo picks a row by itself when its list changes.
+    property <int> shown: combo.current-index;
+    init => { root.show_model(); }
+    changed index => { root.show_model(); }
+    changed shown => { root.show_model(); }
+
+    tip := TipBox {
+        width: 100%;
+        height: 100%;
+        hint: root.show_hint ? root.hint : "";
+        reason: root.show_hint && !root.enabled ? root.reason : "";
+        combo := ComboBox {
+            min-width: 0px;
+            model: root.options;
+            enabled: root.enabled;
+            accessible-label: root.label;
+            accessible-description: !root.enabled && root.reason != "" ? root.reason : root.hint;
+            selected(value) => {
+                root.picked(self.current-index);
+                root.show_model();
+            }
+        }
+    }
+}
+
+// A check box.
+export component FollowCheck inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <string> hint;
+    in property <string> reason;
+    in property <bool> show_hint: true;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    forward-focus: box;
+    min-width: tip.min-width;
+    min-height: tip.min-height;
+    preferred-width: tip.preferred-width;
+    preferred-height: tip.preferred-height;
+
+    init => { box.checked = root.checked; }
+    changed checked => { box.checked = root.checked; }
+
+    tip := TipBox {
+        width: 100%;
+        height: 100%;
+        hint: root.show_hint ? root.hint : "";
+        reason: root.show_hint && !root.enabled ? root.reason : "";
+        box := CheckBox {
+            text: root.text;
+            enabled: root.enabled;
+            accessible-description: !root.enabled && root.reason != "" ? root.reason : root.hint;
+            toggled => {
+                root.toggled(self.checked);
+                self.checked = root.checked;
+            }
+        }
+    }
+}
+
+// A spin box. A refused number is replaced by the model's at once.
+export component FollowSpin inherits Rectangle {
+    in property <int> value;
+    in property <int> minimum;
+    in property <int> maximum: 100;
+    in property <int> step: 1;
+    in property <string> label;
+    in property <string> hint;
+    in property <string> reason;
+    in property <bool> show_hint: true;
+    in property <bool> enabled: true;
+    callback edited(int);
+
+    forward-focus: spin;
+    min-width: tip.min-width;
+    min-height: tip.min-height;
+    preferred-width: tip.preferred-width;
+    preferred-height: tip.preferred-height;
+
+    // The standard box rewrites its text when it sees its number change. A typed number that is
+    // put back in the same pass is no change to it and stays on screen, so a refused number is
+    // put back two passes later.
+    property <int> refused;
+    property <int> restoring;
+    changed refused => { root.restoring += 1; }
+    changed restoring => { spin.value = root.value; }
+
+    init => { spin.value = root.value; }
+    changed value => {
+        if (spin.value != root.value) { spin.value = root.value; }
+    }
+
+    tip := TipBox {
+        width: 100%;
+        height: 100%;
+        hint: root.show_hint ? root.hint : "";
+        reason: root.show_hint && !root.enabled ? root.reason : "";
+        spin := SpinBox {
+            min-width: 0px;
+            minimum: root.minimum;
+            maximum: root.maximum;
+            step-size: root.step;
+            enabled: root.enabled;
+            accessible-label: root.label;
+            accessible-description: !root.enabled && root.reason != "" ? root.reason : root.hint;
+            edited(v) => {
+                root.edited(v);
+                // An accepted number is the model's already and is not written again.
+                if (self.value != root.value) { root.refused += 1; }
+            }
+        }
+    }
+}
+
+// A text field in a model row. `committed` comes once for an entry, on Enter or on leaving.
+export component FollowField inherits Rectangle {
+    in property <string> value;
+    in property <string> label;
+    in property <string> hint;
+    in property <string> reason;
+    in property <bool> show_hint: true;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    // 0px: the widget's own size.
+    in property <length> font_size;
+    out property <string> text: edit.text;
+    callback edited(string);
+    callback committed(string);
+
+    // Something was typed and `committed` did not come for it yet.
+    property <bool> dirty;
+
+    function leave() {
+        if (root.dirty) {
+            root.dirty = false;
+            root.committed(edit.text);
+        }
+    }
+
+    forward-focus: edit;
+    min-width: tip.min-width;
+    min-height: tip.min-height;
+    preferred-width: tip.preferred-width;
+    preferred-height: tip.preferred-height;
+
+    init => { edit.text = root.value; }
+    // An echo of the typed text changes nothing here; another value is a reset and ends the entry.
+    changed value => {
+        if (edit.text != root.value) {
+            edit.text = root.value;
+            root.dirty = false;
+        }
+    }
+
+    tip := TipBox {
+        width: 100%;
+        height: 100%;
+        hint: root.show_hint ? root.hint : "";
+        reason: root.show_hint && !root.enabled ? root.reason : "";
+        edit := LineEdit {
+            min-width: 0px;
+            enabled: root.enabled;
+            placeholder-text: root.placeholder;
+            font-size: root.font_size;
+            accessible-label: root.label;
+            accessible-description: !root.enabled && root.reason != "" ? root.reason : root.hint;
+            accessible-action-default => { self.focus(); }
+            edited(text) => {
+                root.dirty = true;
+                root.edited(text);
+            }
+            accepted => { root.leave(); }
+            changed has-focus => {
+                // The field's own Paste menu gives the keyboard back: that is no leaving.
+                if (!self.has-focus && !KeyboardModel.context_menu()) { root.leave(); }
+            }
+        }
+    }
+}

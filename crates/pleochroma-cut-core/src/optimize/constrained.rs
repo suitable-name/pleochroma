@@ -5,7 +5,7 @@ use super::{
     space::{MIN_HINGE_MAST, SearchSpace, settle_relations},
 };
 use crate::{
-    design::{Design, is_girdle_angle, is_horizontal_angle},
+    design::{AlignedMasts, Design, is_girdle_angle, is_horizontal_angle},
     meet_preservation::{
         CertifiedGeometry, MeetPreservationBaseline, PreservationPolicy, PreservationViolation,
         telemetry::PhaseSlot,
@@ -14,10 +14,13 @@ use crate::{
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolveControl, SolvedTier};
 use std::sync::{Arc, atomic::AtomicBool};
 
-#[path = "projection_probes.rs"]
+mod flat_restore;
 pub(super) mod projection_probes;
-#[path = "projection_step.rs"]
 mod projection_step;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod trace_tests;
 
 /// The local trust region of a projection's angle variables, in degrees.
 const ANGLE_TRUST_DEG: f64 = 5.0;
@@ -42,6 +45,7 @@ fn certified(
         planes: found.planes,
         mesh: found.mesh,
         metrics: found.metrics,
+        schedule: found.schedule,
     });
     (design, Certified { solved, geometry })
 }
@@ -93,8 +97,8 @@ pub fn project_preserved_design_controlled(
 pub struct ProjectionReport {
     /// Exactly what [`project_preserved_design_controlled`] returns for the same inputs.
     pub result: Result<Design, PreservationViolation>,
-    /// The last candidate the gate refused while the projection ran: the seed, a line-search
-    /// probe or the final iterate, whichever was assessed last. `None` when the projection
+    /// The last candidate the gate refused while the projection ran: the seed or a
+    /// line-search probe, whichever was assessed last. `None` when the projection
     /// accepted a design, stopped before any assessment (a stale proposal, a failed capture,
     /// a cancellation) or never formed a candidate.
     pub last_probe: Option<Design>,
@@ -140,9 +144,68 @@ struct Trace {
     last_probe: Option<Design>,
     closest_probe: Option<Design>,
     iterations: u64,
+    /// What a test scripts and reads back of the line searches.
+    #[cfg(test)]
+    script: Script,
+}
+
+/// A test's hold on the line searches of one projection.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Script {
+    /// Every line-search probe in the order tried: correction, factor, what came of it.
+    tried: Vec<(u64, f64, Tried)>,
+    /// The probe (correction, factor) whose residuals are treated as unreadable.
+    blind: Option<(u64, f64)>,
+    /// Fewer corrections than [`MAX_CORRECTIONS`].
+    corrections: Option<usize>,
+}
+
+/// What came of one line-search probe; the two figures are squared residuals.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tried {
+    Outside,
+    Unbuildable,
+    Certified,
+    NoResidual,
+    NotImproved { before: f64, after: f64 },
+    Improved { before: f64, after: f64 },
+}
+
+/// What the corrections of one projection are searched within.
+struct Correcting<'a, 'c> {
+    /// The seeded proposal every probe is materialized from.
+    proposed: &'a Design,
+    /// The variables of the seed, the centre of the trust region.
+    origin: &'a [f64],
+    /// The trust region of each variable.
+    limits: &'a [f64],
+    space: &'a SearchSpace,
+    control: &'a SolveControl<'c>,
+    /// The turn the request asks for.
+    turn: &'a [f64],
+}
+
+/// What the line search of one correction found.
+enum Searched {
+    /// The gate accepted a probe.
+    Certified(Box<(Design, Certified)>),
+    /// A refused probe whose squared residual is strictly smaller.
+    Improved {
+        next: Vec<f64>,
+        residual: Vec<f64>,
+        error: PreservationViolation,
+    },
 }
 
 impl Trace {
+    /// Note what came of the probe at `factor` of the present correction.
+    #[cfg(test)]
+    fn tried(&mut self, factor: f64, what: Tried) {
+        self.script.tried.push((self.iterations, factor, what));
+    }
+
     /// Note a candidate the gate has just refused.
     fn refused(&mut self, candidate: &Design) {
         if self.record_probes {
@@ -173,7 +236,9 @@ fn project_traced(
         )?),
     };
     let solved = crate::meet_preservation::solve_checked_controlled(original, control)?;
-    let planes = original.planes_from_solved(&solved);
+    let masts = AlignedMasts::try_new(original, &solved)
+        .map_err(|e| PreservationViolation::InvalidBaseline(e.to_string()))?;
+    let planes = original.planes_from_aligned(&masts);
     let free = super::candidate::free_tier_indices_with(original, options);
     let anchors = super::space::measure_anchors(original, options, &free, &solved, &planes);
     let feasible = FeasibleSpace {
@@ -294,12 +359,15 @@ impl FeasibleSpace {
         result.ok_or_else(|| {
             if control.is_cancelled() {
                 PreservationViolation::Cancelled
-            } else if matches!(reason, PreservationViolation::StaleCandidate) {
+            } else if matches!(
+                reason,
+                PreservationViolation::StaleCandidate | PreservationViolation::Cancelled
+            ) {
                 reason
             } else {
                 PreservationViolation::ProjectionFailed {
                     stage: stage.into(),
-                    reason: reason.to_string(),
+                    reason: Box::new(reason),
                 }
             }
         })
@@ -358,22 +426,24 @@ impl FeasibleSpace {
             return None;
         }
         let seed = self.seeded(proposed)?;
-        let Some(origin) = self.parameters(&seed) else {
+        let Some(parameters) = self.parameters(&seed) else {
             // A proposal that adopted a pinned depth back to a meet has no mast to move.
             *reason = PreservationViolation::StaleCandidate;
             return None;
         };
         // The already-feasible shortcut must obey the same parameter bounds as projection.
         // In particular, Shift may suggest an angle outside the requested search range.
-        let seed = self.materialize(&seed, &origin, space)?;
-        let proposed = &seed;
-        let turn = self.requested_turn(proposed);
+        let seed = self.materialize(&seed, &parameters, space)?;
+        let turn = self.requested_turn(&seed);
         let turn: &[f64] = &turn;
         // One solve answers both questions: is the seed already feasible and, if it is
         // not, where do its junctions sit. The same holds for every probe below.
-        let first = self
-            .baseline
-            .assess(proposed, self.policy, control, Some(turn));
+        // The proposal passed `same_authoring` above and the seed only moves its editable
+        // parameters, so the authoring check is not paid a second time.
+        let (seed, first) = self.assessed_seed(seed, control, turn);
+        // The trust region is centred on the seed as assessed, whose flats may have moved.
+        let origin = self.parameters(&seed)?;
+        let proposed = &seed;
         let mut residual = match first.verdict {
             // A gate that handed over no solve certifies nothing. The seed is the certified
             // design itself and nothing reads `proposed` after this return, so it moves.
@@ -389,7 +459,18 @@ impl FeasibleSpace {
         // Degrees and normalized mast units: the same physical scales bound the
         // complete projection and regularize each correction, including weak columns.
         let limits = self.trust_limits(x.len());
-        for _ in 0..MAX_CORRECTIONS {
+        let at = Correcting {
+            proposed,
+            origin: &origin,
+            limits: &limits,
+            space,
+            control,
+            turn,
+        };
+        let corrections = MAX_CORRECTIONS;
+        #[cfg(test)]
+        let corrections = trace.script.corrections.unwrap_or(corrections);
+        for _ in 0..corrections {
             self.baseline.telemetry.iteration();
             trace.iterations += 1;
             if cancelled() {
@@ -408,76 +489,99 @@ impl FeasibleSpace {
             *stage = "bounded correction";
             projection_step::bound_correction(&mut correction, &x, &origin, &limits)?;
             let before: f64 = current.iter().map(|r| r * r).sum();
-            let mut accepted = None;
             *stage = "line search (no improving bounded correction)";
-            for factor in [1.0, 0.5, 0.25, 0.125] {
-                let next: Vec<_> = x
-                    .iter()
-                    .zip(&correction)
-                    .map(|(v, dx)| v + factor * dx)
-                    .collect();
-                // Explicit local trust region: angles <= 5 degrees, masts <= 10% of unit.
-                if leaves_trust_region(&next, &origin, &limits) {
-                    continue;
-                }
-                let Some(probe) = self.materialize(proposed, &next, space) else {
-                    continue;
-                };
-                let assessment = self
-                    .baseline
-                    .assess(&probe, self.policy, control, Some(turn));
-                match assessment.verdict {
-                    // Near numerical precision a valid point need not improve squared
-                    // residuals further. The authoritative gate accepts it as it is.
-                    Ok(_) => {
-                        return Some(certified(probe, assessment.solved?, assessment.geometry));
-                    }
-                    Err(error) => {
-                        trace.refused(&probe);
-                        let Some(r) = assessment.residuals else {
-                            continue;
-                        };
-                        let after: f64 = r.iter().map(|r| r * r).sum();
-                        if after < before {
-                            trace.reached(&probe);
-                            accepted = Some((next, r, error));
-                            break;
-                        }
-                    }
+            match self.line_search(&at, &x, &correction, before, trace)? {
+                Searched::Certified(found) => return Some(*found),
+                Searched::Improved {
+                    next,
+                    residual: improved,
+                    error,
+                } => {
+                    x = next;
+                    residual = Some(improved);
+                    *reason = error;
                 }
             }
-            let (next, r, error) = accepted?;
-            x = next;
-            residual = Some(r);
-            *reason = error;
         }
-        let candidate = self.materialize(proposed, &x, space)?;
+        // No last assessment: `x` is an accepted line-search probe the gate already refused
+        // with the reason held here, so judging it again could only repeat that refusal.
         *stage = "iteration limit";
-        self.judged(candidate, turn, control, reason, trace)
+        None
     }
 
-    /// The final iterate as the gate judges it: certified, or refused with its reason.
-    fn judged(
+    /// The first of the full, half, quarter and eighth `correction` from `x` that the gate
+    /// accepts or that strictly lowers the squared residual from `before`; `None` when none
+    /// does.
+    fn line_search(
         &self,
-        candidate: Design,
-        turn: &[f64],
-        control: &SolveControl<'_>,
-        reason: &mut PreservationViolation,
+        at: &Correcting<'_, '_>,
+        x: &[f64],
+        correction: &[f64],
+        before: f64,
         trace: &mut Trace,
-    ) -> Option<(Design, Certified)> {
-        let assessment = self
-            .baseline
-            .assess(&candidate, self.policy, control, Some(turn));
-        if let Err(error) = assessment.verdict {
-            trace.refused(&candidate);
-            *reason = error;
-            return None;
+    ) -> Option<Searched> {
+        for factor in [1.0, 0.5, 0.25, 0.125] {
+            let next: Vec<_> = x
+                .iter()
+                .zip(correction)
+                .map(|(v, dx)| v + factor * dx)
+                .collect();
+            // Explicit local trust region: angles <= 5 degrees, masts <= 10% of unit.
+            if leaves_trust_region(&next, at.origin, at.limits) {
+                #[cfg(test)]
+                trace.tried(factor, Tried::Outside);
+                continue;
+            }
+            let Some(probe) = self.materialize(at.proposed, &next, at.space) else {
+                #[cfg(test)]
+                trace.tried(factor, Tried::Unbuildable);
+                continue;
+            };
+            // The probe derives from the authoring-checked proposal through
+            // `materialize`, which moves only editable parameters.
+            let assessment =
+                self.baseline
+                    .assess_authored(&probe, self.policy, at.control, Some(at.turn));
+            match assessment.verdict {
+                // Near numerical precision a valid point need not improve squared
+                // residuals further. The authoritative gate accepts it as it is.
+                Ok(_) => {
+                    #[cfg(test)]
+                    trace.tried(factor, Tried::Certified);
+                    let found = certified(probe, assessment.solved?, assessment.geometry);
+                    return Some(Searched::Certified(Box::new(found)));
+                }
+                Err(error) => {
+                    trace.refused(&probe);
+                    let residuals = assessment.residuals;
+                    #[cfg(test)]
+                    let residuals = residuals.filter(|_| {
+                        trace.script.blind.is_none_or(|(correction, blinded)| {
+                            correction != trace.iterations || blinded.to_bits() != factor.to_bits()
+                        })
+                    });
+                    let Some(residual) = residuals else {
+                        #[cfg(test)]
+                        trace.tried(factor, Tried::NoResidual);
+                        continue;
+                    };
+                    let after: f64 = residual.iter().map(|r| r * r).sum();
+                    if after < before {
+                        #[cfg(test)]
+                        trace.tried(factor, Tried::Improved { before, after });
+                        trace.reached(&probe);
+                        return Some(Searched::Improved {
+                            next,
+                            residual,
+                            error,
+                        });
+                    }
+                    #[cfg(test)]
+                    trace.tried(factor, Tried::NotImproved { before, after });
+                }
+            }
         }
-        Some(certified(
-            candidate,
-            assessment.solved?,
-            assessment.geometry,
-        ))
+        None
     }
 
     /// The proposal with every non-free, non-relation-follower angle and every
@@ -504,7 +608,7 @@ impl FeasibleSpace {
 
     /// The finite-difference probes of one correction: the Jacobian of the junction residuals
     /// at the iterate `x`, where they are `current`.
-    const fn probes<'a>(
+    fn probes<'a>(
         &'a self,
         proposed: &'a Design,
         x: &'a [f64],
@@ -517,6 +621,9 @@ impl FeasibleSpace {
             x,
             current,
             space,
+            pool: projection_probes::Pool::process(),
+            #[cfg(test)]
+            watch: None,
         }
     }
 
@@ -561,13 +668,26 @@ impl FeasibleSpace {
             // normalized round trip `(m / s) * s` is not always `m`, and a last-bit
             // difference would list an untouched depth as a change. The magnitude is
             // compared, as `parameters` reads it.
-            if let MeetConstraint::ScaleReference(current) = candidate.tiers[index].constraint
-                && (current.abs() / self.baseline.scale()).to_bits() == mast.to_bits()
-            {
-                continue;
+            let MeetConstraint::ScaleReference(current) = &mut candidate.tiers[index].constraint
+            else {
+                return None;
+            };
+            let depth = if (current.abs() / self.baseline.scale()).to_bits() == mast.to_bits() {
+                current.abs()
+            } else {
+                mast * self.baseline.scale()
+            };
+            // Both the seed and corrections propose magnitudes. Only the original
+            // authoring state determines which sign the resulting edit must carry.
+            let MeetConstraint::ScaleReference(stored) =
+                self.baseline.original().tiers[index].constraint
+            else {
+                return None;
+            };
+            if !stored.is_finite() || stored == 0.0 || !depth.is_finite() || depth <= 0.0 {
+                return None;
             }
-            candidate.tiers[index].constraint =
-                MeetConstraint::ScaleReference(mast * self.baseline.scale());
+            *current = depth.copysign(stored);
         }
         settle_relations(&mut candidate).then_some(candidate)
     }

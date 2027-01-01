@@ -44,6 +44,30 @@ fn chroma_codes_are_exact_at_one_and_within_the_stated_error() {
     assert!(!chroma_in_range(1.51) && !chroma_in_range(0.66) && !chroma_in_range(f64::NAN));
 }
 
+/// The docs of `forward` and `ViewRecords::mc_mean_clear` bound the
+/// record-weighted mean factor of a channel by the codec range `1 / 1.5 ..= 1.5`. That holds
+/// because every decodable code lies in the range, so any weighted mean of codes does too.
+#[test]
+fn every_chroma_code_and_so_any_weighted_mean_lies_in_the_codec_range() {
+    use super::super::{CHROMA_LIMIT, CHROMA_MAX_CODE, chroma_decode, chroma_in_range};
+    let slack = 1e-12;
+    let (lo, hi) = (1.0 / CHROMA_LIMIT - slack, CHROMA_LIMIT + slack);
+    for code in 0..=CHROMA_MAX_CODE {
+        let factor = chroma_decode(code);
+        assert!(
+            (lo..=hi).contains(&factor),
+            "code {code} decodes to {factor}"
+        );
+    }
+    assert!(chroma_in_range(chroma_decode(0) * (1.0 + slack)));
+    // A weighted mean of the two extremes, for several weights, stays inside.
+    for k in 0..=10 {
+        let w = f64::from(k) / 10.0;
+        let mean = w.mul_add(chroma_decode(0), (1.0 - w) * chroma_decode(CHROMA_MAX_CODE));
+        assert!((lo..=hi).contains(&mean), "weight {w}: mean {mean}");
+    }
+}
+
 const OBLIQUE: DVec3 = DVec3::new(-60.0, 30.0, 20.0);
 
 /// The oblique polished cube of the other tests, lit by a panel with this white frame. The cube
@@ -66,16 +90,12 @@ fn oblique_with(frame: WhiteFrame, threads: usize) -> Fixture {
 }
 
 /// A panel that is redder to the right, bluer to the left and greener downwards.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the white-frame level precision; the levels are within 0.8..=1.2"
-)]
 fn coloured_panel(c: usize, x: f64, y: f64) -> f32 {
-    match c {
-        0 => (0.8 + 0.4 * x / 200.0) as f32,
-        1 => (0.9 + 0.2 * y / 200.0) as f32,
-        _ => (1.2 - 0.4 * x / 200.0) as f32,
-    }
+    pleochroma::cast::f64_to_f32(match c {
+        0 => 0.8 + 0.4 * x / 200.0,
+        1 => 0.9 + 0.2 * y / 200.0,
+        _ => 1.2 - 0.4 * x / 200.0,
+    })
 }
 
 /// The relative differences of channel `c` of two predictions at the pixels usable in both.
@@ -92,7 +112,7 @@ fn channel_differences(a: &ForwardRecords, b: &ForwardRecords, alpha: f64, c: us
         .collect()
 }
 
-/// A coloured panel gradient is reproduced per channel: channel `c` of a trace under the coloured
+/// A colored panel gradient is reproduced per channel: channel `c` of a trace under the colored
 /// frame equals channel `c` of a trace under the grey frame that holds only channel `c`'s levels,
 /// to the quantisation of the chroma codes, with and without absorption. A grey reduction (the
 /// mean of the channels) is more than a percent off in the red channel, so the test would fail
@@ -103,7 +123,7 @@ fn a_coloured_panel_gradient_is_reproduced_per_channel() {
     let coloured = oblique_with(graded_frame(coloured_panel), 2).trace();
     assert!(
         !coloured.views[0].chroma.is_empty(),
-        "a coloured panel stores colour codes"
+        "a colored panel stores color codes"
     );
     assert_eq!(
         coloured.views[0].chroma.len(),
@@ -126,7 +146,7 @@ fn a_coloured_panel_gradient_is_reproduced_per_channel() {
     }
 
     // The grey reduction (the mean of the channels) misses the red channel by more than a percent,
-    // so the coloured frame is really tested.
+    // so the colored frame is really tested.
     let grey_mean = oblique_with(
         graded_frame(|_, x, y| {
             (coloured_panel(0, x, y) + coloured_panel(1, x, y) + coloured_panel(2, x, y)) / 3.0
@@ -143,7 +163,7 @@ fn a_coloured_panel_gradient_is_reproduced_per_channel() {
         "the gray reduction would differ from the red channel by {worst_grey}"
     );
 
-    // Determinism for 1, 4 and 16 threads, and the cache round trip with colour codes.
+    // Determinism for 1, 4 and 16 threads, and the cache round trip with color codes.
     for threads in [1, 4, 16] {
         let again = oblique_with(graded_frame(coloured_panel), threads).trace();
         assert_eq!(again.views, coloured.views, "{threads} threads");
@@ -153,7 +173,7 @@ fn a_coloured_panel_gradient_is_reproduced_per_channel() {
     assert_eq!(decoded.views, coloured.views);
     assert_ne!(decoded.views[0].chroma, [] as [u8; 0]);
 
-    // The store checks the colour codes.
+    // The store checks the color codes.
     let mut broken = coloured.views[0].clone();
     assert!(broken.check_offsets(1, 16).is_ok());
     broken.chroma.pop();
@@ -162,43 +182,35 @@ fn a_coloured_panel_gradient_is_reproduced_per_channel() {
     assert!(broken.check_offsets(1, 16).is_err(), "a code out of range");
 }
 
-/// A grey panel (even one whose brightness varies) stores no colour codes and gives equal
-/// channels, exactly the grey model; a panel whose colour varies by less than the quantisation is
+/// A grey panel (even one whose brightness varies) stores no color codes and gives equal
+/// channels, exactly the grey model; a panel whose color varies by less than the quantisation is
 /// stored as grey and agrees with it to well within that bound.
 #[test]
 fn a_grey_panel_is_unchanged_and_a_nearly_grey_one_stays_within_the_quantisation() {
     use super::super::CHROMA_MAX_REL_ERROR;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the white-frame level precision; the levels are within 0.8..=1.2"
-    )]
-    let brightness = |x: f64| (0.8 + 0.4 * x / 200.0) as f32;
+    let brightness = |x: f64| pleochroma::cast::f64_to_f32(0.8 + 0.4 * x / 200.0);
     let grey = oblique_with(graded_frame(|_, x, _| brightness(x)), 2).trace();
     assert_eq!(grey.views[0].chroma, [] as [u8; 0]);
     let prediction = evaluate(&grey, &|_, _| 0.1);
     let mut seen = 0;
     for (rgb, ok) in prediction[0].rgb.iter().zip(&prediction[0].valid) {
         if *ok {
-            #[expect(
-                clippy::float_cmp,
-                reason = "a gray panel must give bit-identical channels (the gray model)"
-            )]
-            let grey_pixel = rgb[0] == rgb[1] && rgb[1] == rgb[2];
+            // A grey panel must give bit-identical channels (the grey model).
+            let grey_pixel =
+                rgb[0].to_bits() == rgb[1].to_bits() && rgb[1].to_bits() == rgb[2].to_bits();
             assert!(grey_pixel, "{rgb:?}");
             seen += 1;
         }
     }
     assert!(seen >= 16);
 
-    // Colour that changes by 0.1 percent across the photo: over the 20 pixel shift of the exit
+    // Color that changes by 0.1 percent across the photo: over the 20 pixel shift of the exit
     // light that is 0.01 percent, far below half a code step.
     let delta = [0.001_f64, 0.0, -0.001];
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the white-frame level precision; the levels are within 0.8..=1.2"
-    )]
     let nearly = oblique_with(
-        graded_frame(|c, x, _| (f64::from(brightness(x)) * (1.0 + delta[c] * x / 200.0)) as f32),
+        graded_frame(|c, x, _| {
+            pleochroma::cast::f64_to_f32(f64::from(brightness(x)) * (1.0 + delta[c] * x / 200.0))
+        }),
         2,
     )
     .trace();
@@ -219,7 +231,7 @@ fn a_grey_panel_is_unchanged_and_a_nearly_grey_one_stays_within_the_quantisation
     }
 }
 
-/// Light whose colour differs from the camera ray's own pixel by more than the stored range is
+/// Light whose color differs from the camera ray's own pixel by more than the stored range is
 /// flagged like light from an unseen place, so the pixel is dropped instead of silently biased.
 #[test]
 fn light_beyond_the_chroma_range_is_flagged() {
@@ -239,7 +251,7 @@ fn light_beyond_the_chroma_range_is_flagged() {
     let view = &abrupt.views[0];
     assert!(
         (0..view.pixel_count()).any(|p| view.status[p] & super::super::status::FLAGGED_LIGHT != 0),
-        "some pixel is dropped for its out-of-range colour"
+        "some pixel is dropped for its out-of-range color"
     );
     assert!(abrupt.valid_pixels() < flat.valid_pixels());
 }
@@ -330,14 +342,12 @@ fn graded_frame(level: impl Fn(usize, f64, f64) -> f32) -> WhiteFrame {
 fn the_exit_ratio_follows_each_channel_of_the_white_frame() {
     let pose = ortho_pose(DVec3::new(-100.0, 0.0, 0.0));
     // The red level rises 0.4 across the photo, the blue falls by 0.4, the green stays 1.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the white-frame level precision; the levels are within 0.8..=1.2"
-    )]
-    let ramp = |c: usize, x: f64, _y: f64| match c {
-        0 => (0.8 + 0.4 * x / 200.0) as f32,
-        2 => (1.2 - 0.4 * x / 200.0) as f32,
-        _ => 1.0,
+    let ramp = |c: usize, x: f64, _y: f64| {
+        pleochroma::cast::f64_to_f32(match c {
+            0 => 0.8 + 0.4 * x / 200.0,
+            2 => 1.2 - 0.4 * x / 200.0,
+            _ => 1.0,
+        })
     };
     let frame = graded_frame(ramp);
     let lighting = RigLighting::backlight(
@@ -406,8 +416,8 @@ fn a_mostly_unseen_pixel_is_dropped_for_its_lambertian_light() {
     assert_eq!(records.valid_pixels(), 0);
 }
 
-/// A white frame of another photo size than the view's camera image would be read at the wrong
-/// pixels without any message: the trace refuses it.
+/// A white frame of another photo size than the view's camera image would be read at the
+/// wrong pixels without any message: the trace refuses it.
 #[test]
 fn a_white_frame_of_another_size_than_the_camera_image_is_refused() {
     let mut fixture = cube_fixture(DVec3::new(-100.0, 0.0, 0.0), 1.5, 1.5);
@@ -453,8 +463,8 @@ fn a_white_frame_of_another_size_than_the_camera_image_is_refused() {
         .expect("nothing to check");
 }
 
-/// A holder between the camera and the stone hides the stone: the camera ray ends at the holder
-/// and no pixel has records, where the same rig without the holder traces them.
+/// A holder between the camera and the stone hides the stone: the camera ray ends at the
+/// holder and no pixel has records, where the same rig without the holder traces them.
 #[test]
 fn a_holder_in_front_of_the_stone_makes_the_pixels_dark() {
     let position = DVec3::new(-100.0, 0.0, 0.0);

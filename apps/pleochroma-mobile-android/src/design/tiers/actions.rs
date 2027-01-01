@@ -6,7 +6,7 @@ use std::rc::Rc;
 use pleochroma_mobile_core::{
     app_state::AppState,
     design_state::{
-        EditOutcome, EditRefusal, QuickAdd, add_tier, adopt_all, adopt_selected, clear_multi,
+        EditOutcome, EditRefusal, Edited, QuickAdd, add_tier, adopt_all, adopt_selected, clear_multi,
         complete_orbit, mirror_indices, offset_multi, quick_add, redo, remove, remove_multi,
         select_all, select_tier, toggle_multi, undo,
     },
@@ -44,6 +44,13 @@ pub(super) fn wire(window: &AppWindow, state: &Shared) {
 
     model.on_undo(handler0(window, state, |window, state| {
         run_edit(window, state, undo);
+    }));
+    window.global::<crate::Shell>().on_toast_undo(handler0(window, state, |window, state| {
+        if let Some(action) = toast::take_removal_undo(window) {
+            run_edit(window, state, |app| {
+                action.apply_to(app).unwrap_or_else(|| Ok(Edited::default()))
+            });
+        }
     }));
     model.on_redo(handler0(window, state, |window, state| {
         run_edit(window, state, redo);

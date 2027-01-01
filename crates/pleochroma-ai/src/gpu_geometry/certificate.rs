@@ -21,7 +21,7 @@ const CAPACITY: usize = 8;
 pub(super) struct ArrangementRefutations(Mutex<VecDeque<Vec<[u64; 4]>>>);
 
 #[cfg(any(feature = "cuda", test))]
-fn plane_bits((normal, distance): &Plane) -> [u64; 4] {
+const fn plane_bits((normal, distance): &Plane) -> [u64; 4] {
     [
         normal.x.to_bits(),
         normal.y.to_bits(),
@@ -140,7 +140,7 @@ impl Certificates {
     }
 }
 
-pub(crate) fn same_state(a: &Design, b: &Design) -> bool {
+pub fn same_state(a: &Design, b: &Design) -> bool {
     a == b
         && a.tier_ids_eq(b)
         && a.tier_ids == b.tier_ids
@@ -165,8 +165,8 @@ pub(crate) fn same_state(a: &Design, b: &Design) -> bool {
         })
 }
 
-/// Pure arithmetic adapted from meet_preservation/shape.rs::validate and
-/// network.rs::validate_solved. The production gate has already certified all
+/// Pure arithmetic adapted from `meet_preservation/shape.rs::validate` and
+/// `network.rs::validate_solved`. The production gate has already certified all
 /// topology, incidence, gauge and outline requirements under the original policy.
 /// Only these shape/displacement limits change when a request grants less travel
 /// than the finished candidate's own turn. Rechecking them avoids a second solve
@@ -315,5 +315,56 @@ mod tests {
             !requested_shape_holds(start, facts, policy),
             "lost measurable geometry is never zero"
         );
+    }
+    #[test]
+    fn every_requested_limit_distinguishes_adjacent_representable_values() {
+        let mut design = Design::concave_fixture();
+        design.concave_tiers.clear();
+        design.concave_tier_ids.clear();
+        let baseline = MeetPreservationBaseline::capture(&design).expect("baseline");
+        let facts = baseline
+            .validate(&design, PreservationPolicy::OPTIMIZE)
+            .expect("facts");
+        // Zero-centered synthetic facts make each tested ULP a distinct actual delta.
+        let mut before = baseline.shape();
+        before.aspect = 0.0;
+        before.table_percent = Some(0.0);
+        before.crown = Some(0.0);
+        before.pavilion = Some(0.0);
+        before.girdle = Some(0.0);
+        let policy = PreservationPolicy::RETARGET;
+        let limits = [
+            policy.max_aspect_change,
+            policy.max_table_percent_change,
+            policy.max_depth_change,
+            policy.max_depth_change,
+            policy.max_girdle_change,
+            policy.max_junction_displacement,
+        ];
+        for (measure, limit) in limits.into_iter().enumerate() {
+            for (value, accepted) in [
+                (limit.next_down(), true),
+                (limit, true),
+                (limit.next_up(), false),
+            ] {
+                let mut candidate = facts;
+                candidate.shape = before;
+                candidate.shape_distance = 0.0;
+                match measure {
+                    0 => candidate.shape.aspect = value,
+                    1 => candidate.shape.table_percent = Some(value),
+                    2 => candidate.shape.crown = Some(value),
+                    3 => candidate.shape.pavilion = Some(value),
+                    4 => candidate.shape.girdle = Some(value),
+                    5 => candidate.shape_distance = value,
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    requested_shape_holds(before, candidate, policy),
+                    accepted,
+                    "measure {measure} at {value}"
+                );
+            }
+        }
     }
 }

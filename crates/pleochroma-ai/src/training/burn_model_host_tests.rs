@@ -9,6 +9,8 @@ use crate::{
     env::{
         GLOBAL_DIM, GemstoneObservation, GlobalFeature, MEAN_BOUND, TIER_DIM, TierFeature,
         WEIGHT_FRACTION_INDEX,
+        design_features::{GlobalDesignFeatures, TierDesignFeatures},
+        material_features::MaterialFeatures,
     },
     model::GemstoneSetAttentionNetwork,
     training::{BurnTrainer, ModelShape, PpoConfig},
@@ -55,7 +57,7 @@ fn tier(seed: usize, index: usize) -> TierFeature {
         constraint_kind: 0.5,
         relation_driven: 0.0,
         target_driven: 0.0,
-        design: Default::default(),
+        design: TierDesignFeatures::default(),
     }
 }
 
@@ -105,9 +107,9 @@ fn observation(seed: usize, tiers: usize) -> GemstoneObservation {
             scattering_sigma_s: g(27).abs(),
             lighting_index: (seed % 4) as f32 / 3.0,
             tone_available: 1.0,
-            design: Default::default(),
-            source_material: Default::default(),
-            target_material: Default::default(),
+            design: GlobalDesignFeatures::default(),
+            source_material: MaterialFeatures::default(),
+            target_material: MaterialFeatures::default(),
             shape_table_available: 0.0,
             shape_ratio_available: 0.0,
             min_girdle_keep_ratio: 0.5,
@@ -267,7 +269,7 @@ fn profiled_forward_preserves_outputs_and_exposes_actual_padded_shapes() {
     assert_eq!(empty, HostPolicyBatch::default());
     assert_eq!(stages, HostForwardDiagnostics::default());
     let (means, stages) = model.forward_means_host_profiled(&[], &[]).unwrap();
-    assert!(means.is_empty());
+    assert_eq!(means.len(), 0);
     assert_eq!(stages, HostForwardDiagnostics::default());
 }
 

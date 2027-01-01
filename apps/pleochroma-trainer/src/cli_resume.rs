@@ -10,8 +10,10 @@
 
 use std::{
     error::Error,
-    fs::{self, File, OpenOptions},
+    fs::File,
+    io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -19,22 +21,34 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cli_args::{CliArgs, build_config},
     cli_run_reporting::RunRecords,
-    dataset,
     runner::{Algorithm, TrainingRunner},
 };
 
+#[path = "cli_resume_native.rs"]
+pub mod native;
+#[path = "cli_resume_outputs.rs"]
+mod outputs;
+#[path = "cli_resume_prepare.rs"]
+mod preparation;
+#[path = "cli_resume_stamps.rs"]
+mod stamps;
 #[path = "cli_resume_io.rs"]
 mod storage;
 #[cfg(test)]
 #[path = "cli_resume_tests.rs"]
 mod tests;
 
-type ResumeResult<T> = Result<T, Box<dyn Error>>;
+pub use outputs::{OutputPlan, Role};
+pub use preparation::prepare;
+#[cfg(test)]
+use preparation::{open_session, resume_prefix};
+
+pub type ResumeResult<T> = Result<T, Box<dyn Error>>;
 const RESUME_SCHEMA: u32 = 1;
 
 /// Work to perform after restoring the last completed training iteration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum ResumePhase {
+pub enum ResumePhase {
     Training,
     ValidationPending,
     FinalEvaluationPending,
@@ -50,10 +64,20 @@ struct RunState {
     args: CliArgs,
     database: Option<PathBuf>,
     records: RunRecords,
+    #[serde(default)]
+    identity: Option<RunIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RunIdentity {
+    original: outputs::Destination,
+    owner: outputs::Destination,
+    root_id: native::FileId,
+    inputs: Vec<outputs::Input>,
 }
 
 /// Owns the run lock until the CLI exits, including during initialization/evaluation.
-pub(super) struct RecoverySession {
+pub struct RecoverySession {
     prefix: PathBuf,
     root: PathBuf,
     manifest: PathBuf,
@@ -62,10 +86,33 @@ pub(super) struct RecoverySession {
     restored_iteration: Option<usize>,
     phase: ResumePhase,
     records: RunRecords,
-    _lock: File,
+    lock: File,
+    identity: RunIdentity,
+    plan: Arc<OutputPlan>,
 }
 
 impl RecoverySession {
+    pub(super) const fn output_plan(&self) -> &Arc<OutputPlan> {
+        &self.plan
+    }
+
+    pub(super) fn verify_inputs(&self) -> io::Result<()> {
+        self.check_root()?;
+        self.plan.verify_inputs()
+    }
+
+    fn check_root(&self) -> io::Result<()> {
+        self.plan.verify_leases()?;
+        preparation::check_root(&self.root, self.identity.root_id, &self.lock)
+    }
+
+    fn storage_guard<'a>(&'a self, root: &'a dyn Fn() -> io::Result<()>) -> storage::Guard<'a> {
+        storage::Guard {
+            plan: &self.plan,
+            verify_root: root,
+        }
+    }
+
     pub(super) fn database_path(&self) -> Option<&Path> {
         self.database.as_deref()
     }
@@ -75,14 +122,22 @@ impl RecoverySession {
     }
 
     /// Mutable evaluation journal, separate from immutable training generations.
-    pub(super) fn validation_directory(&self, iteration: usize, backend: &str) -> PathBuf {
+    pub(super) fn validation_directory(
+        &self,
+        iteration: usize,
+        backend: &str,
+    ) -> ResumeResult<PathBuf> {
+        self.verify_inputs()?;
         // A physics or policy route change must not mix completed cases into an older journal,
         // so each route gets its own namespace and older directories are kept.
         let route = crate::runner::environment_route(backend);
-        self.root.join(format!(
+        let directory = self.root.join(format!(
             "validation-v{}-{route}-{iteration:08}",
             crate::runner::EvalReport::REVISION
-        ))
+        ));
+        preparation::check_journal(&directory)?;
+        preparation::check_journal(&self.root.join("reference-cases-v1"))?;
+        Ok(directory)
     }
 
     pub(super) const fn is_resumed(&self) -> bool {
@@ -97,18 +152,13 @@ impl RecoverySession {
         std::mem::take(&mut self.records)
     }
 
-    /// Removes validation journals older than `finished`, the latest validation whose result
-    /// is committed; returns warnings.
-    pub(super) fn prune_validation_journals(&self, finished: usize) -> Vec<String> {
-        storage::prune_validation_journals(&self.root, finished)
-    }
-
     pub(super) fn restore_runner(&self, runner: &mut TrainingRunner) -> ResumeResult<()> {
+        self.verify_inputs()?;
         if let Some(directory) = &self.restored {
-            runner.restore_recovery(directory)?;
-            if Some(runner.stats().iteration) != self.restored_iteration {
-                return Err("runner snapshot and resume manifest disagree on iteration".into());
-            }
+            let iteration = self
+                .restored_iteration
+                .ok_or("recovery session is missing its restored iteration")?;
+            runner.restore_recovery_at(directory, Some(iteration))?;
         }
         Ok(())
     }
@@ -123,9 +173,8 @@ impl RecoverySession {
     ) -> ResumeResult<()> {
         runner.sync_update()?;
         let iteration = runner.stats().iteration;
-        let pending = tempfile::Builder::new()
-            .prefix(&format!("generation-{iteration:08}-"))
-            .tempdir_in(&self.root)?;
+        self.verify_inputs()?;
+        let pending = storage::begin(&self.root)?;
         runner.save_recovery(pending.path())?;
         runner.save_checkpoint(&pending.path().join("model.ckpt.json"))?;
         let state = RunState {
@@ -135,68 +184,21 @@ impl RecoverySession {
             phase,
             args: args.clone(),
             database: self.database.clone(),
-            records: records.clone(),
+            records: records.persisted(),
+            identity: Some(self.identity.clone()),
         };
         let resume = storage::write_json_stamped(&pending.path().join("resume.json"), &state)?;
         storage::publish(
-            pending,
+            &pending,
             &self.root,
             &self.manifest,
             iteration,
             Some(&resume),
+            Some(&self.storage_guard(&|| self.check_root())),
         )?;
         self.phase = phase;
         Ok(())
     }
-}
-
-/// Resolves paths/configuration before loading a corpus or initializing a compute device.
-pub(super) fn prepare(
-    mut parsed: CliArgs,
-    raw: &[String],
-) -> ResumeResult<(CliArgs, RecoverySession)> {
-    if let Some(target) = &parsed.resume {
-        let overrides = validate_resume_flags(raw)?;
-        let prefix = resume_prefix(Path::new(target))?;
-        let mut session = open_session(prefix)?;
-        let bundle = storage::read_committed(&session.root, &session.manifest)?;
-        for warning in storage::sweep_stale_generations(&session.root, &session.manifest) {
-            eprintln!("warning: {warning}");
-        }
-        let state: RunState = storage::read_json(&bundle.join("resume.json"))?;
-        validate_state(&state)?;
-        let mut args = state.args;
-        args.resume = Some(session.prefix.to_string_lossy().into_owned());
-        args.warm_start = None;
-        // Omitted overrides keep the recorded values, the backend included.
-        for note in apply_resume_overrides(&mut args, &parsed, &overrides)? {
-            println!("{note}");
-        }
-        session.database = state.database;
-        session.phase = state.phase;
-        session.records = state.records;
-        session.restored = Some(bundle);
-        session.restored_iteration = Some(state.iteration);
-        return Ok((args, session));
-    }
-
-    normalize_paths(&mut parsed)?;
-    let prefix = new_prefix(&parsed)?;
-    let mut session = open_session(prefix)?;
-    if session.manifest.exists() {
-        return Err(format!(
-            "run {} already has a recovery checkpoint; use --resume {} or a new --save-weights name",
-            session.prefix.display(), session.prefix.display()
-        ).into());
-    }
-    // A killed first save of an earlier attempt can leave an unpublished generation.
-    for warning in storage::sweep_stale_generations(&session.root, &session.manifest) {
-        eprintln!("warning: {warning}");
-    }
-    if !parsed.fixture && (parsed.design_dir.is_none() || parsed.include_library) {
-        session.database = Some(fs::canonicalize(dataset::find_db_path()?)?);
-    }
-    Ok((parsed, session))
 }
 
 fn validate_state(state: &RunState) -> ResumeResult<()> {
@@ -255,7 +257,7 @@ fn validate_resume_flags(raw: &[String]) -> ResumeResult<Vec<&'static str>> {
     let mut index = 0;
     while index < raw.len() {
         let (flag, width) = match raw[index].as_str() {
-            "--resume" => (None, 2),
+            "--resume" | "--recover-generation" | "--fork-stats" | "--fork-weights" => (None, 2),
             "--no-update-check" => (None, 1),
             "--relabel" => (Some("--relabel"), 1),
             "--device" => (Some("--device"), 2),
@@ -331,61 +333,6 @@ fn apply_resume_overrides(
         .collect())
 }
 
-fn open_session(prefix: PathBuf) -> ResumeResult<RecoverySession> {
-    let root = suffixed(&prefix, ".run");
-    fs::create_dir_all(&root)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join("writer.lock"))?;
-    lock.try_lock().map_err(|error| {
-        format!(
-            "cannot lock run {} (another trainer may own it): {error}",
-            prefix.display()
-        )
-    })?;
-    Ok(RecoverySession {
-        manifest: suffixed(&prefix, ".latest.json"),
-        prefix,
-        root,
-        database: None,
-        restored: None,
-        restored_iteration: None,
-        phase: ResumePhase::Training,
-        records: RunRecords::default(),
-        _lock: lock,
-    })
-}
-
-fn normalize_paths(args: &mut CliArgs) -> ResumeResult<()> {
-    args.stats_path = absolute(Path::new(&args.stats_path))?
-        .to_string_lossy()
-        .into_owned();
-    if args.weights_path.is_none() {
-        args.weights_path = Some(
-            suffixed(
-                &prefix_from_output(Path::new(&args.stats_path))?,
-                ".ckpt.json",
-            )
-            .to_string_lossy()
-            .into_owned(),
-        );
-    }
-    for path in [
-        &mut args.weights_path,
-        &mut args.design_dir,
-        &mut args.warm_start,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        *path = absolute(Path::new(path))?.to_string_lossy().into_owned();
-    }
-    Ok(())
-}
-
 /// Deserialized settings bypass the CLI parser, so check its bounds again before allocating.
 fn validate_saved_args(args: &CliArgs) -> ResumeResult<()> {
     args.validate()?;
@@ -439,66 +386,4 @@ fn validate_saved_args(args: &CliArgs) -> ResumeResult<()> {
         return Err("saved exploration, sampling fraction or line search is invalid".into());
     }
     Ok(())
-}
-
-fn new_prefix(args: &CliArgs) -> ResumeResult<PathBuf> {
-    let output = args.weights_path.as_deref().unwrap_or(&args.stats_path);
-    prefix_from_output(Path::new(output))
-}
-
-fn resume_prefix(target: &Path) -> ResumeResult<PathBuf> {
-    let path = absolute(target)?;
-    let text = path.to_string_lossy();
-    if let Some(prefix) = text
-        .strip_suffix(".latest.json")
-        .or_else(|| text.strip_suffix(".run"))
-    {
-        return Ok(PathBuf::from(prefix));
-    }
-    // An exact existing manifest prefix wins before interpreting an output-file suffix.
-    if suffixed(&path, ".latest.json").is_file() {
-        return Ok(path);
-    }
-    let prefix = prefix_from_output(&path)?;
-    if suffixed(&prefix, ".latest.json").is_file() {
-        return Ok(prefix);
-    }
-    if path.is_file() {
-        return Err(format!(
-            "{} is a weight-only checkpoint, not a recovery state. Its optimizer/replay cannot be recovered; use --warm-start {} with the original training flags",
-            path.display(), path.display()
-        ).into());
-    }
-    Err(format!(
-        "no latest recovery checkpoint for {} (expected {})",
-        path.display(),
-        suffixed(&prefix, ".latest.json").display()
-    )
-    .into())
-}
-
-fn prefix_from_output(path: &Path) -> ResumeResult<PathBuf> {
-    let path = absolute(path)?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("run path needs a UTF-8 file name")?;
-    let stem = name
-        .strip_suffix(".ckpt.json")
-        .or_else(|| name.strip_suffix(".json"))
-        .unwrap_or(name);
-    if stem.is_empty() || stem == "." || stem == ".." {
-        return Err("run name is empty".into());
-    }
-    Ok(path.with_file_name(stem))
-}
-
-fn absolute(path: &Path) -> std::io::Result<PathBuf> {
-    std::path::absolute(path)
-}
-
-fn suffixed(path: &Path, suffix: &str) -> PathBuf {
-    let mut value = path.as_os_str().to_owned();
-    value.push(suffix);
-    PathBuf::from(value)
 }

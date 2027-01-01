@@ -9,10 +9,11 @@
 //! backend answers from its last pushed status and waits only for the commands' replies.
 //! Errors are plain words for the user and never contain a token, a pairing link or a key.
 
+pub use super::events::EventReceiver;
 pub use pleochroma_net::{
     admin::status::{
         AccessRole, Capabilities, CoordinatorEvent, CoordinatorState, CoordinatorStatus,
-        DeviceStatus, IssuedToken, JobId, LogLevel, LogLine, SettingsPatch, TokenId, WorkerId,
+        DeviceStatus, IssuedToken, JobId, LogCursor, LogLevel, LogLine, SettingsPatch, TokenId,
     },
     messages::PeerRole,
     tls::Fingerprint,
@@ -24,11 +25,32 @@ pub trait CoordinatorBackend: Send + Sync {
     fn status(&self) -> CoordinatorStatus;
 
     /// A new stream of events from now on. Each call returns its own receiver; a receiver
-    /// that is dropped is forgotten by the sender.
-    fn events(&self) -> std::sync::mpsc::Receiver<CoordinatorEvent>;
+    /// that is dropped is forgotten by the sender. A receiver that fell behind (or lost events
+    /// on the way) reports it through [`EventReceiver::take_lagged`]: the page then re-reads the
+    /// status and re-checks its pending code.
+    fn events(&self) -> EventReceiver;
 
     /// The newest `limit` log lines at `min` severity or more severe, oldest first.
     fn logs(&self, min: tracing::Level, limit: usize) -> Vec<LogLine>;
+
+    /// The log lines after `after` (the last line a reader holds), at `min` severity or more
+    /// severe, oldest first. A cursor of another run of the coordinator (it restarted) or none
+    /// at all gives the newest `limit` lines, as `logs` does.
+    fn logs_after(
+        &self,
+        min: tracing::Level,
+        after: Option<LogCursor>,
+        limit: usize,
+    ) -> Vec<LogLine> {
+        let lines = self.logs(min, limit);
+        match after {
+            Some(cursor) if lines.iter().any(|l| l.run == cursor.run) => lines
+                .into_iter()
+                .filter(|l| l.run == cursor.run && l.seq > cursor.seq)
+                .collect(),
+            _ => lines,
+        }
+    }
 
     /// Makes a one-time pairing code for a Viewer or Worker (and, on the local backend only,
     /// a Monitor or Admin). `default_name` is the name the new device gets until renamed.
@@ -40,7 +62,12 @@ pub trait CoordinatorBackend: Send + Sync {
     fn issue_token(&self, role: PeerRole, default_name: &str) -> Result<IssuedToken, String>;
 
     /// Cancels a pairing code that has not been used. Unknown ids are ignored.
-    fn cancel_token(&self, id: TokenId);
+    ///
+    /// # Errors
+    ///
+    /// A plain sentence when the request could not be made (no running coordinator, or a
+    /// remote connection that is gone): the code then runs out by itself.
+    fn cancel_token(&self, id: TokenId) -> Result<(), String>;
 
     /// Removes a device's access and disconnects it at once.
     ///
@@ -72,12 +99,14 @@ pub trait CoordinatorBackend: Send + Sync {
     /// Plain words when the job is unknown or the caller may not.
     fn delete_job(&self, id: JobId) -> Result<(), String>;
 
-    /// Disconnects a joined render computer. It may rejoin.
+    /// Disconnects a joined render computer, named by its certificate fingerprint (a label
+    /// is not unique). It may rejoin. Renaming a render computer and removing its access are
+    /// [`Self::rename`] and [`Self::revoke`] with the same fingerprint.
     ///
     /// # Errors
     ///
     /// Plain words when it is not joined or the caller may not.
-    fn disconnect_worker(&self, id: WorkerId) -> Result<(), String>;
+    fn disconnect_worker(&self, fp: &Fingerprint) -> Result<(), String>;
 
     /// Applies the set fields of `patch` after validating all of them; applies nothing when
     /// any field is invalid.
@@ -94,8 +123,35 @@ pub trait CoordinatorBackend: Send + Sync {
     /// Plain words when it cannot restart or the caller may not.
     fn restart(&self) -> Result<(), String>;
 
+    /// Turns "accept any client certificate" on or off on the running coordinator, so the
+    /// change needs no restart. The saved setting is the caller's to write. Returns whether it
+    /// changed what runs: `Ok(false)` when nothing runs here (the saved value is used at the
+    /// next start) or this backend has no such switch (a remote coordinator is never given
+    /// this one, see [`SettingsPatch`]).
+    ///
+    /// # Errors
+    ///
+    /// Plain words when the running coordinator could not take it.
+    fn set_accept_any_certificate(&self, _on: bool) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// What the running coordinator of this computer was started with that only a restart
+    /// changes (ports, who can connect, limits, certificate names, data folder, library file).
+    /// `None` while nothing runs here and for a remote coordinator (its own list of waiting
+    /// settings comes in the status).
+    fn start_values(&self) -> Option<crate::control::status::StartValues> {
+        None
+    }
+
     /// What this caller may do; the pages grey out what is false.
     fn capabilities(&self) -> Capabilities;
+
+    /// Whether this is a coordinator on another computer: its settings are another store, and
+    /// a call to it waits for the network.
+    fn is_remote(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -110,8 +166,8 @@ mod tests {
         fn status(&self) -> CoordinatorStatus {
             CoordinatorStatus::minimal("Test", "0", 45, CoordinatorState::Stopped)
         }
-        fn events(&self) -> std::sync::mpsc::Receiver<CoordinatorEvent> {
-            std::sync::mpsc::channel().1
+        fn events(&self) -> EventReceiver {
+            super::super::events::event_channel().1
         }
         fn logs(&self, _min: tracing::Level, _limit: usize) -> Vec<LogLine> {
             Vec::new()
@@ -121,10 +177,13 @@ mod tests {
                 id: TokenId(1),
                 token: "secret".to_string(),
                 link: "link".to_string(),
-                expires_at: 0,
+                name: "Phone".to_string(),
+                expires_in_secs: 0,
             })
         }
-        fn cancel_token(&self, _id: TokenId) {}
+        fn cancel_token(&self, _id: TokenId) -> Result<(), String> {
+            Ok(())
+        }
         fn revoke(&self, _fp: &Fingerprint) -> Result<(), String> {
             Ok(())
         }
@@ -137,7 +196,7 @@ mod tests {
         fn delete_job(&self, _id: JobId) -> Result<(), String> {
             Ok(())
         }
-        fn disconnect_worker(&self, _id: WorkerId) -> Result<(), String> {
+        fn disconnect_worker(&self, _fp: &Fingerprint) -> Result<(), String> {
             Ok(())
         }
         fn apply_settings(&self, _patch: &SettingsPatch) -> Result<(), String> {

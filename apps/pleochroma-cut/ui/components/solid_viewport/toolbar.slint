@@ -5,10 +5,12 @@ import { GuideModel } from "../../models/guide.slint";
 import { HelpTopics } from "../../models/help.slint";
 import { HelpButton } from "../help_button.slint";
 import { PreviewBadge } from "../material_chip.slint";
-import { KitGlass, KitIcon } from "../kit/kit.slint";
+import { KitGlass } from "../kit/kit.slint";
+// The toolbar's buttons and the divider inside a glass group.
+import { ToolDivider, ToolToggle } from "../gem_viewport/view_parts.slint";
 // The mouse button and gestures card.
-import { GesturesButton } from "../gem_viewport/gestures.slint";
-// The camera buttons, Tilt Curve, Diagnostics, Export and Help on one glass, and the two menus
+import { GesturesButton, GestureRow } from "../gem_viewport/gestures.slint";
+// The camera buttons, Tilt Chart, Diagnostics, Export and Help on one glass, and the two menus
 // they open.
 import { GemViewportToolbarActions } from "../gem_viewport/toolbar_actions.slint";
 import { ExportMenu, ViewMenu } from "../gem_viewport/view_menus.slint";
@@ -18,7 +20,9 @@ import { StatusPill, TraceNoteChip } from "../gem_viewport/status_pill.slint";
 import { LiveCutBadge } from "../gem_viewport/live_cut_badge.slint";
 import { LiveRenderProgress } from "../gem_viewport/render_progress.slint";
 // The overlay toggles (the SHOW group, or the Show menu on a narrow picture).
-import { ShowItem, ShowMenuButton, ShowState } from "show_menu.slint";
+import { ShowMenu, ShowMenuButton, ShowState } from "show_menu.slint";
+// Where the three menus open.
+import { PopupPlace } from "../../models/popup_place.slint";
 // The Cut To scrubber along the bottom edge.
 import { CutSlider } from "cut_scrubber.slint";
 // A running catalogue-wide batch (tilt sweep or preview render) sets
@@ -27,15 +31,18 @@ import { CutSlider } from "cut_scrubber.slint";
 // image doesn't read as current. Mirrors `StatusPill`'s identical
 // `batch_suspends_tracer` property.
 import { BatchModel } from "../../models/batch.slint";
+import { RiBatchModel } from "../../models/ri_batch.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { RayTracedNote } from "../../models/ray_traced_note.slint";
 
 // The design viewport's toolbar, on glass. The picture fills the view and the controls float over
 // it:
 //   * top left   the mode segment (Solid / Path-Traced / Ray-Traced / Diagram);
 //   * top right  one glass group (`GemViewportToolbarActions`): the camera buttons (a "View" menu
-//                under 1040 px of picture), Tilt Curve, Diagnostics, Export (a menu) and the "?"
+//                under 1040 px of picture), Tilt Chart, Diagnostics, Export (a menu) and the "?"
 //                button. In Diagram mode it is Reset View and the Crown / Pavilion / Profile
 //                selectors, then the "?" button;
-//   * second row the SHOW group of overlay toggles (Preform, Snap, Crystal Axis, Surface Finish,
+//   * second row the SHOW group of overlay toggles (Tint preform faces, Snap, Crystal Axis, Surface Finish,
 //                Slice, Pick Meet); below 900 px the toggles fold into a "Show" menu;
 //   * bottom     the Cut To scrubber (`cut_scrubber.slint`); above it, at the left, the mouse
 //                button that opens the gestures card, then the status line, and at the right the
@@ -52,15 +59,8 @@ import { BatchModel } from "../../models/batch.slint";
 // View" button can reset them.
 //
 // Accessible labels are the old pill names (the visible text may be shorter), because tutorial
-// routes and the UI harness find the controls by them. Simple mode hides the Tilt Curve toggle
+// routes and the UI harness find the controls by them. Simple mode hides the Tilt Chart toggle
 // (`GuideModel.shows_advanced()`).
-
-// A thin divider inside a glass group.
-component Div inherits Rectangle {
-    width: 1px;
-    height: 20px;
-    background: Theme.border-medium;
-}
 
 // The "?" button of the Diagram's toolbar: the manual page for the Diagram.
 component ToolbarHelp inherits VerticalLayout {
@@ -99,8 +99,6 @@ component ModeSeg inherits Rectangle {
     accessible-checked: root.selected;
     accessible-action-default => { root.picked(); }
 
-    Tooltip { text: @markdown("\{root.hint}"); }
-
     seg_focus := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -124,76 +122,7 @@ component ModeSeg inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.picked(); }
     }
-}
-
-// A labelled button in a glass group: an icon and a short name, with a cyan surface while it is
-// on. `checkable` says a screen reader it is a toggle; leave it off for a plain action. The name
-// is always the accessible label, even when `show_text` hides it.
-component ToolToggle inherits Rectangle {
-    in property <string> icon;
-    in property <string> text;
-    // One plain sentence: what it does. The tooltip and the accessible description.
-    in property <string> hint;
-    in property <bool> on: false;
-    in property <bool> show_text: true;
-    in property <bool> checkable: true;
-    in property <bool> enabled: true;
-    // The open tutorial step is about this button: it gets a cyan outline.
-    in property <bool> highlighted: false;
-    callback clicked();
-
-    height: 30px;
-    width: tlay.preferred-width;
-    border-radius: 8px;
-    opacity: root.enabled ? 1.0 : 0.45;
-    background: root.on ? Theme.accent-cyan-surface : (tool_touch.has-hover && root.enabled ? Theme.bg-card-hover : transparent);
-    border-width: tool_focus.has-focus || root.highlighted ? 2px : 0px;
-    border-color: tool_focus.has-focus ? Theme.accent-cyan-hover : Theme.accent-cyan;
-
-    accessible-role: AccessibleRole.button;
-    accessible-label: root.text;
-    accessible-description: root.hint;
-    accessible-checkable: root.checkable;
-    accessible-checked: root.on;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled {
-            root.clicked();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    tool_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-    tlay := HorizontalLayout {
-        padding-left: root.icon != "" && !root.show_text ? 8px : 10px;
-        padding-right: root.icon != "" && !root.show_text ? 8px : 10px;
-        spacing: 6px;
-        if root.icon != "": VerticalLayout {
-            alignment: center;
-            KitIcon { d: root.icon; size: 15px; ink: root.on ? Theme.accent-cyan : Theme.text-secondary; }
-        }
-        if root.show_text: Text {
-            text: root.text;
-            font-size: 12px;
-            color: root.on ? Theme.text-primary : Theme.text-secondary;
-            vertical-alignment: center;
-        }
-    }
-    tool_touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.clicked(); }
-    }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // Diagram mode's own buttons: Reset View (the diagram's zoom and pan back to normal) and the
@@ -249,7 +178,7 @@ component DiagramTools inherits HorizontalLayout {
 }
 
 // The contents of the Diagram's glass: its buttons and, when `with_help`, the "?" button. The
-// Tilt Curve toggle lives in the command bar.
+// Tilt Chart toggle lives in the command bar.
 component DiagramGroup inherits HorizontalLayout {
     in property <bool> with_help: false;
     in-out property <float> diagram_zoom: 1.0;
@@ -267,7 +196,7 @@ component DiagramGroup inherits HorizontalLayout {
     }
     if root.with_help: VerticalLayout {
         alignment: center;
-        Div { }
+        ToolDivider { }
     }
     if root.with_help: ToolbarHelp { }
 }
@@ -297,13 +226,27 @@ export component SolidViewportToolbar inherits Rectangle {
     in-out property <float> diagram_zoom: 1.0;
     in-out property <length> diagram_pan_x: 0px;
     in-out property <length> diagram_pan_y: 0px;
-    // The Show menu is open (only drawn while `compact`).
-    in-out property <bool> show_open: false;
     // True while the person drags in the view (`SolidViewportView.is_dragging`): an open gestures
     // card closes at once.
     in property <bool> dragging: false;
-    // Which toolbar menu is open: 0 none, 1 View, 2 Export.
-    property <int> menu: 0;
+    // The bottom edge of the figures card at the left (`DesignOverlays.figures_bottom`), 0 without one.
+    in property <length> figures_bottom: 0px;
+    in property <length> figures_right: 0px;
+    // Keep room beside the stacked groups for short-picture diagnostics. The controls retain
+    // their accessible names in the compact tool glass.
+    in property <bool> share_diagnostics_row: false;
+    property <length> stacked_tools_width: 0px;
+    property <length> show_button_width: 0px;
+    property <length> cut_note_width: 0px;
+    property <length> show_controls_width: (root.show_button ? root.show_button_width : 0px)
+        + (root.fits_show && root.cut_note ? root.cut_note_width + (root.show_button ? 8px : 0px) : 0px);
+    out property <length> stacked_controls_right: root.stacked ? 12px + max(
+        modes.preferred-width,
+        max(root.fits_tools ? root.stacked_tools_width : 0px, root.show_controls_width)) : root.width;
+    // Where the View and Export menus open: the left edge of the View button and the right edge
+    // of the Export button.
+    property <length> view_x;
+    property <length> export_x;
 
     // Short mode names and the Show menu.
     property <bool> compact: root.width < 900px;
@@ -312,9 +255,9 @@ export component SolidViewportToolbar inherits Rectangle {
     // The tools glass no longer fits beside the mode segment.
     property <bool> stacked: root.width < 600px;
     // Narrower still, View and Export lose their texts.
-    property <bool> tight: root.width < 384px;
+    out property <bool> tight: root.width < 384px || (root.stacked && root.share_diagnostics_row);
     // A traced picture is on screen; `clean` is one without the Solid layer.
-    property <bool> traced: SolidPreviewModel.path_selected || SolidPreviewModel.ray_selected;
+    property <bool> traced: SolidPreviewModel.traced;
     property <bool> clean: root.traced && !SolidPreviewModel.combined;
     property <bool> view_only: ViewportModel.view_only;
     // With a design to cut, in every mode that draws the stone: the Solid and Both
@@ -323,7 +266,7 @@ export component SolidViewportToolbar inherits Rectangle {
     // finished design, not a clean traced picture (its cut shows as `LiveCutBadge`) and not a
     // picture of another design. Kept while a cut is active even if the solid is momentarily
     // missing, so the cut can always be undone.
-    property <bool> wants_cut: !root.clean && !root.view_only && SolidPreviewModel.view_mode != 3 && SolidPreviewModel.cut_step_count > 0 && (SolidPreviewModel.has_solid || SolidPreviewModel.path_selected || SolidPreviewModel.ray_selected || SolidPreviewModel.tier_cutoff != -1);
+    property <bool> wants_cut: !root.clean && !root.view_only && SolidPreviewModel.view_mode != 3 && SolidPreviewModel.cut_step_count > 0 && (SolidPreviewModel.has_solid || SolidPreviewModel.traced || SolidPreviewModel.tier_cutoff != -1);
     // The cut note beside Show, while a clean traced picture shows a stone cut back.
     property <bool> cut_note: root.clean && !root.view_only && SolidPreviewModel.tier_cutoff != -1;
     // The row of the tools, and of the Show control.
@@ -335,77 +278,70 @@ export component SolidViewportToolbar inherits Rectangle {
     // The rows' bottom edge: 12px + a 36px row, 8px and another row (and again when stacked),
     // counting only the rows that show.
     out property <length> top_height: root.fits_show ? (root.stacked ? 136px : 92px) : (root.stacked && root.fits_tools ? 92px : 48px);
+    // A menu whose button is not drawn any more closes.
+    property <bool> show_button: root.fits_show && root.compact && ShowState.any;
+    changed show_button => { if !root.show_button { show_menu.close(); } }
+    property <bool> tools_shown: SolidPreviewModel.view_mode != 3 && (!root.stacked || root.fits_tools);
+    changed tools_shown => { if !root.tools_shown { export_menu.close(); } }
+    property <bool> view_button: root.tools_shown && (root.narrow || root.stacked);
+    changed view_button => { if !root.view_button { view_menu.close(); } }
     // The scrubber shows only where it clears the top rows.
     property <bool> has_cut: root.wants_cut && root.height >= root.top_height + 72px;
     // The room the Cut To scrubber takes along the bottom edge (52px and its margins), or none.
     out property <length> bottom_inset: root.has_cut ? 64px : 0px;
     // The status line (28px and its margins) clears the top rows and the scrubber.
     property <bool> fits_status: root.height >= root.top_height + root.bottom_inset + 52px;
-    // The mouse button clears them too, and its card (about 240px tall) has room inside the view.
-    property <bool> fits_gestures: root.height >= root.top_height + root.bottom_inset + 56px && root.height >= root.bottom_inset + 256px;
+    // The figures card, opened by hand in a short view, ends above the bottom row (its top is 48px
+    // over the scrubber, less a gap).
+    property <bool> clear_of_figures: root.figures_bottom <= root.bottom_row_top - 4px;
+    // The mouse button clears them too, and its tightly laid out card has room inside the view.
+    property <bool> fits_gestures: root.clear_of_figures
+        && root.height >= root.top_height + root.bottom_inset + 56px
+        && root.height >= root.bottom_inset + gestures_button.tight_height + 28px;
+    // The open card's measured edges tell the "no tiers yet" hint where it can stand.
+    out property <length> gestures_top: gestures_button.card_top;
+    out property <length> gestures_right: root.fits_gestures && gestures_button.open && !ViewportModel.figures_help_open
+        ? gestures_button.card_right : 0px;
     // The render's status pill shows at the bottom right: always while a Path-Traced picture is
     // on screen, and for a Ray-Traced one while it renders or an action holds it still.
     property <bool> pill_on: root.traced && root.fits_status && (SolidPreviewModel.path_selected || ViewportModel.render_progress_visible || ViewportModel.render_hold_reason != "");
-    // The room the pill takes, so the status line left of it elides before it reaches the pill.
-    property <length> pill_room: root.pill_on ? (ViewportModel.render_hold_reason != "" ? 460px : 350px) : 0px;
+    property <bool> note_on: root.traced && root.fits_status && ViewportModel.trace_note != "";
+    // The pill, the mouse button and a readable status line fit side by side with the time left.
+    property <bool> short_pill: root.width < 720px;
+    // The actual top of the mouse button, trace note and status pill.
+    out property <length> bottom_row_top: root.height - root.bottom_inset - 48px;
+    // What the note chip and the pill want; the row below writes it.
+    property <length> right_width: 0px;
+    // The left edge of the status line, right of the mouse button.
+    property <length> bottom_left: root.fits_gestures ? 56px : 12px;
+    // The width the note chip and the pill want, so the status line ends before them.
+    property <length> pill_room: root.pill_on || root.note_on ? root.right_width + 8px : 0px;
 
     // The gestures of this view, for the card behind the mouse button. The Diagram has no orbit:
     // its drag pans the picture. A picture of another design has no facet to click and no handle,
     // and a traced picture moves the light with the right button.
-    property <[{k: string, v: string}]> gestures_solid: [
-        { k: "Drag", v: "Orbit the stone" },
-        { k: "Ctrl + drag", v: "Pan" },
-        { k: "Middle drag", v: "Pan" },
-        { k: "Scroll", v: "Zoom" },
-        { k: "Click a facet", v: "Select its tier" },
-        { k: "Drag a handle", v: "Change the facet" },
+    property <bool> diagram: SolidPreviewModel.view_mode == 3;
+    property <[GestureRow]> gestures: [
+        { k: "Drag", v: root.diagram ? "Pan the picture" : "Orbit the stone", shown: true },
+        { k: "Right drag", v: "Move the light", shown: root.traced },
+        { k: "Ctrl + drag", v: "Pan", shown: !root.diagram },
+        { k: "Middle drag", v: "Pan", shown: true },
+        { k: "Scroll", v: "Zoom", shown: true },
+        { k: "Double-click", v: "Enlarge a panel", shown: root.diagram },
+        { k: "Click a facet", v: "Select its tier", shown: !root.view_only },
+        { k: "Drag a handle", v: "Change the facet", shown: !root.view_only && SolidPreviewModel.shows_facets },
     ];
-    property <[{k: string, v: string}]> gestures_solid_view: [
-        { k: "Drag", v: "Orbit the stone" },
-        { k: "Ctrl + drag", v: "Pan" },
-        { k: "Middle drag", v: "Pan" },
-        { k: "Scroll", v: "Zoom" },
-    ];
-    property <[{k: string, v: string}]> gestures_traced: [
-        { k: "Drag", v: "Orbit the stone" },
-        { k: "Right drag", v: "Move the light" },
-        { k: "Ctrl + drag", v: "Pan" },
-        { k: "Middle drag", v: "Pan" },
-        { k: "Scroll", v: "Zoom" },
-        { k: "Click a facet", v: "Select its tier" },
-    ];
-    property <[{k: string, v: string}]> gestures_traced_solid: [
-        { k: "Drag", v: "Orbit the stone" },
-        { k: "Right drag", v: "Move the light" },
-        { k: "Ctrl + drag", v: "Pan" },
-        { k: "Scroll", v: "Zoom" },
-        { k: "Click a facet", v: "Select its tier" },
-        { k: "Drag a handle", v: "Change the facet" },
-    ];
-    property <[{k: string, v: string}]> gestures_traced_view: [
-        { k: "Drag", v: "Orbit the stone" },
-        { k: "Right drag", v: "Move the light" },
-        { k: "Ctrl + drag", v: "Pan" },
-        { k: "Middle drag", v: "Pan" },
-        { k: "Scroll", v: "Zoom" },
-    ];
-    property <[{k: string, v: string}]> gestures_diagram: [
-        { k: "Drag", v: "Pan the picture" },
-        { k: "Scroll", v: "Zoom" },
-        { k: "Double-click", v: "Enlarge a panel" },
-        { k: "Click a facet", v: "Select its tier" },
-    ];
+    // The rows that are shown: the three of every view, and one for each condition that holds.
+    property <int> gesture_rows: 3 + (root.traced ? 1 : 0) + (root.diagram ? 1 : 0) + (root.diagram ? 0 : 1) + (root.view_only ? 0 : 1) + (!root.view_only && SolidPreviewModel.shows_facets ? 1 : 0);
 
     // A running catalogue batch suspends the Path-traced and Both images, which then stay
     // frozen, so the status strip reports it first.
-    property <bool> batch_suspends_tracer: BatchModel.tilt_batch_running || BatchModel.preview_batch_running;
+    property <bool> batch_suspends_tracer: BatchModel.tilt_batch_running || BatchModel.preview_batch_running || RiBatchModel.running;
     // Status states the actual condition (one edit behind, catching up). Solve is suggested
     // only when nothing has solved yet (`SolidPreviewModel.has_solid` false).
-    // The Ray-Traced caveat shown when nothing more urgent is up. The tooltip version has
-    // short lines so it fits the inspector's width.
-    property <string> ray_note: "Ray-Traced: approximate color and frost; one index per color chain. No polarization, doubling, haze, zoning or edge rounding; bounce-limited.";
-    property <string> ray_note_tip: "Ray-Traced: approximate color and frost;\none index per color chain. No polarization,\ndoubling, haze, zoning or edge rounding;\nbounce-limited.";
-    property <string> status_text: root.batch_suspends_tracer && (SolidPreviewModel.path_selected || SolidPreviewModel.ray_selected) ? "Live render paused -- a catalog batch is running in the background." : (SolidPreviewModel.stale ? (SolidPreviewModel.has_solid ? "Preview one edit behind -- updating." : "Not solved -- click Solve to refresh.") : (SolidPreviewModel.status != "" ? SolidPreviewModel.status : (SolidPreviewModel.ray_selected ? root.ray_note : "")));
+    // The Ray-Traced caveat is shown when nothing more urgent is up: neither a status nor a note
+    // of the render. Its tooltip says it in full.
+    property <string> status_text: root.batch_suspends_tracer && SolidPreviewModel.traced ? "Live render paused -- a library batch is running in the background." : (SolidPreviewModel.status != "" ? SolidPreviewModel.status : (SolidPreviewModel.ray_selected && !root.note_on ? RayTracedNote.short : ""));
 
     // Top left: the mode. Solid toggles its edge layer over either tracer; only one tracer may be
     // selected. Diagram is exclusive, and offered only for the editor's own design.
@@ -439,7 +375,7 @@ export component SolidViewportToolbar inherits Rectangle {
             ModeSeg {
                 text: root.compact ? "Ray" : "Ray-Traced";
                 label: "Ray-Traced";
-                hint: "Ray-Traced is an approximation: one index per color chain and averaged color; no polarization, doubling, haze, zoning, edge rounding or diffuse frost light. Energy past the bounce limit is omitted.";
+                hint: RayTracedNote.full;
                 accessible-role: AccessibleRole.button;
                 accessible-label: "Ray-Traced";
                 selected: SolidPreviewModel.ray_selected;
@@ -463,7 +399,16 @@ export component SolidViewportToolbar inherits Rectangle {
         narrow: root.narrow;
         tight: root.tight;
         path: SolidPreviewModel.path_selected;
-        menu <=> root.menu;
+        view_open: view_menu.is-open;
+        export_open: export_menu.is-open;
+        open_view(at) => {
+            root.view_x = at - root.absolute-position.x;
+            view_menu.show();
+        }
+        open_export(at) => {
+            root.export_x = at - root.absolute-position.x;
+            export_menu.show();
+        }
     }
     if !root.stacked && SolidPreviewModel.view_mode == 3: KitGlass {
         x: parent.width - self.width - 12px;
@@ -482,10 +427,21 @@ export component SolidViewportToolbar inherits Rectangle {
     if root.stacked && root.fits_tools && SolidPreviewModel.view_mode != 3: GemViewportToolbarActions {
         x: 12px;
         y: 56px;
+        init => { root.stacked_tools_width = self.width; }
+        changed width => { root.stacked_tools_width = self.width; }
         narrow: true;
         tight: root.tight;
         path: SolidPreviewModel.path_selected;
-        menu <=> root.menu;
+        view_open: view_menu.is-open;
+        export_open: export_menu.is-open;
+        open_view(at) => {
+            root.view_x = at - root.absolute-position.x;
+            view_menu.show();
+        }
+        open_export(at) => {
+            root.export_x = at - root.absolute-position.x;
+            export_menu.show();
+        }
     }
     if root.stacked && SolidPreviewModel.view_mode == 3: KitGlass {
         x: parent.width - self.width - 12px;
@@ -542,22 +498,28 @@ export component SolidViewportToolbar inherits Rectangle {
                         icon: ShowState.icons[kind];
                         text: ShowState.texts[kind];
                         hint: ShowState.hints[kind];
+                        reason: ShowState.reasons[kind];
                         on: ShowState.on[kind];
-                        highlighted: ShowState.targets[kind] != "" && GuideModel.highlight_target == ShowState.targets[kind];
+                        highlighted: ShowState.guided(kind);
                         clicked => { ShowState.toggle(kind); }
                     }
                 }
             }
         }
         if root.compact && ShowState.any: ShowMenuButton {
-            open: root.show_open;
+            init => { root.show_button_width = self.width; }
+            changed width => { root.show_button_width = self.width; }
+            open: show_menu.is-open;
             count: ShowState.count;
-            clicked => { root.show_open = !root.show_open; }
+            clicked => { show_menu.show(); }
         }
         // The cut, while a clean traced picture shows a stone cut back by the Cut To slider.
         if root.cut_note: VerticalLayout {
             alignment: center;
-            LiveCutBadge { }
+            LiveCutBadge {
+                init => { root.cut_note_width = self.width; }
+                changed width => { root.cut_note_width = self.width; }
+            }
         }
     }
 
@@ -577,27 +539,28 @@ export component SolidViewportToolbar inherits Rectangle {
 
     // Bottom left: the mouse button and its gestures card. It opens by itself until the owner
     // has seen it once (`ViewportModel.gestures_seen`).
-    if root.fits_gestures: GesturesButton {
+    gestures_button := GesturesButton {
+        visible: root.fits_gestures;
         x: 12px;
-        y: parent.height - 48px - root.bottom_inset;
+        y: root.bottom_row_top;
         room_above: self.y - 8px;
+        room_right: root.width - self.x - 12px;
+        panel_bottom: root.figures_bottom;
+        panel_right: root.figures_right - self.x;
         open_by_default: !ViewportModel.gestures_seen;
         // The figures help opens over the card's place; the card waits behind it.
-        covered: ViewportModel.figures_help_open;
+        covered: !root.fits_gestures || ViewportModel.figures_help_open;
         dragging: root.dragging;
-        items: SolidPreviewModel.view_mode == 3
-            ? root.gestures_diagram
-            : (root.traced
-                ? (root.view_only ? root.gestures_traced_view : (root.clean ? root.gestures_traced : root.gestures_traced_solid))
-                : (root.view_only ? root.gestures_solid_view : root.gestures_solid));
+        items: root.gestures;
+        rows: root.gesture_rows;
         extra_line: SolidPreviewModel.view_mode == 3 ? "" : "Alt+drag or Ctrl+Shift+drag: turn the stone freely on the tray";
         dismissed => { ViewportModel.gestures_seen_set(true); }
     }
 
     // Bottom group, right of the mouse button: the preview badge (when the picture uses a preview
     // material) above the status line.
-    if root.fits_status: VerticalLayout {
-        x: root.fits_gestures ? 56px : 12px;
+    if root.fits_status && root.clear_of_figures: VerticalLayout {
+        x: root.bottom_left;
         y: 0px;
         width: parent.width - self.x - 12px;
         height: parent.height - root.bottom_inset;
@@ -610,7 +573,7 @@ export component SolidViewportToolbar inherits Rectangle {
         }
         if root.status_text != "": HorizontalLayout {
             alignment: start;
-            Rectangle {
+            status_line := Rectangle {
                 height: 28px;
                 width: min(status_label.preferred-width + 20px, max(100px, root.width - 80px - root.pill_room));
                 background: Theme.glass-bg;
@@ -620,7 +583,7 @@ export component SolidViewportToolbar inherits Rectangle {
 
                 accessible-role: AccessibleRole.text;
                 accessible-label: root.status_text;
-                Tooltip { text: @markdown("\{root.status_text == root.ray_note ? root.ray_note_tip : root.status_text}"); }
+                Tooltip { TooltipText { text: @markdown("\{root.status_text == RayTracedNote.short ? RayTracedNote.full : root.status_text}"); } }
 
                 status_label := Text {
                     text: root.status_text;
@@ -637,69 +600,58 @@ export component SolidViewportToolbar inherits Rectangle {
         }
     }
 
-    // Bottom right: the trace note and the render's status. It ends before the gestures button.
-    if root.pill_on: HorizontalLayout {
-        x: root.fits_gestures ? 56px : 12px;
-        y: parent.height - 48px - root.bottom_inset;
-        width: parent.width - self.x - 12px;
+    // Bottom right: the trace note and the render's status, each when there is one. The row ends
+    // before the gestures button.
+    if root.pill_on || root.note_on: right_group := HorizontalLayout {
+        property <length> wanted: self.preferred-width;
+        property <bool> shares_status: root.note_on && root.clear_of_figures && root.status_text != "";
+        changed wanted => { root.right_width = self.wanted; }
+        init => { root.right_width = self.wanted; }
+        // A visible status line keeps 100 px and an 8 px gap. The trace note gives way first.
+        x: root.bottom_left + (self.shares_status ? 108px : 0px);
+        y: root.bottom_row_top;
+        width: max(0px, parent.width - self.x - 12px);
         height: 36px;
         spacing: 8px;
         alignment: end;
 
-        if SolidPreviewModel.path_selected && ViewportModel.trace_note != "": VerticalLayout {
+        if root.note_on: VerticalLayout {
             alignment: center;
-            TraceNoteChip { }
+            TraceNoteChip {
+                shares_status: right_group.shares_status;
+            }
         }
-        StatusPill {
-            narrow: true;
+        if root.pill_on: status_pill := StatusPill {
+            narrow: root.short_pill;
             has_button: SolidPreviewModel.path_selected;
             hold: ViewportModel.render_hold_reason;
         }
     }
 
-    // The Show menu, open from its button; a click anywhere else closes it. The scrim sits under
-    // the menu and over the rest, so it takes the click instead of the viewport's drag area.
-    if root.show_open && root.compact: TouchArea {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        clicked => { root.show_open = false; }
-    }
-    if root.show_open && root.compact: Rectangle {
+    // The three menus. They stand here, not at their buttons: a popup needs a parent that lives
+    // longer than the button.
+    show_menu := PopupWindow {
         x: 12px;
-        y: root.show_y + 42px;
+        y: root.show_y + PopupPlace.offset_y(root.absolute-position.y + root.show_y, 36px, self.height, 4px);
         width: 300px;
-        height: menu_list.preferred-height;
-        background: Theme.popup-surface;
-        border-radius: 12px;
-        border-width: 1px;
-        border-color: Theme.border-dialog;
-        drop-shadow-blur: 24px;
-        drop-shadow-color: Theme.shadow-heavy;
-        menu_list := VerticalLayout {
-            padding: 6px;
-            spacing: 2px;
-            for kind in 6: VerticalLayout { if ShowState.shown[kind]: ShowItem { kind: kind; } }
-        }
+        height: PopupPlace.fit_height(root.absolute-position.y + root.show_y, 36px, show_list.wanted_height, 4px);
+        close-policy: close-on-click-outside;
+        show_list := ShowMenu { close => { show_menu.close(); } }
     }
-
-    // The View and Export menus, open from the tools; a click anywhere else closes them.
-    if root.menu != 0: TouchArea {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        clicked => { root.menu = 0; }
+    view_menu := PopupWindow {
+        x: root.view_x;
+        y: root.tools_y + PopupPlace.offset_y(root.absolute-position.y + root.tools_y, 36px, self.height, 4px);
+        width: 190px;
+        height: PopupPlace.fit_height(root.absolute-position.y + root.tools_y, 36px, view_list.wanted_height, 4px);
+        close-policy: close-on-click-outside;
+        view_list := ViewMenu { close => { view_menu.close(); } }
     }
-    if root.menu == 1: ViewMenu {
-        x: root.stacked ? 12px : max(12px, root.width - self.width - 160px);
-        y: root.tools_y + 42px;
-        closed => { root.menu = 0; }
-    }
-    if root.menu == 2: ExportMenu {
-        x: max(12px, root.stacked ? 288px - self.width : root.width - self.width - 12px);
-        y: root.tools_y + 42px;
-        closed => { root.menu = 0; }
+    export_menu := PopupWindow {
+        x: max(12px, root.export_x - self.width);
+        y: root.tools_y + PopupPlace.offset_y(root.absolute-position.y + root.tools_y, 36px, self.height, 4px);
+        width: 250px;
+        height: PopupPlace.fit_height(root.absolute-position.y + root.tools_y, 36px, export_list.wanted_height, 4px);
+        close-policy: close-on-click-outside;
+        export_list := ExportMenu { close => { export_menu.close(); } }
     }
 }

@@ -4,8 +4,9 @@
 //! written to and read back from the native file, and checked on the cutting sheet and on
 //! the solid preview's pick buffer. The solid frame is pinned by agreement between independent
 //! paths: the session's design and the reloaded one draw the same bytes, and the tools change
-//! the picture. An absolute golden value would hold the platform math library's bits, so the
-//! pick pin is compared on Windows only and is `None` until a Windows value is recorded.
+//! the picture. An absolute golden value holds the platform math library's bits, so the pick
+//! pin is compared on x86_64 Linux with glibc only (`scripts/run_pins.sh` runs the test); a
+//! failure prints the value to record.
 
 use pleochroma_cut::gui::solid_preview::mesh_cache::fnv1a_64;
 use pleochroma_cut_core::{
@@ -20,11 +21,14 @@ use pleochroma_editor::{
     tier_save::concave_tier_save_edit,
     view_model::solid_status::design_to_gpu_geometry,
 };
-use pleochroma_solid::preview::{CameraPose, PreviewPipeline, RedrawRequest, StoneGeometryBuf};
+use pleochroma_solid::preview::{
+    CameraPose, GearWheel, PreviewPipeline, RedrawRequest, StoneGeometryBuf, ViewMode, ViewSerial,
+    test_pins::PINNED_PLATFORM,
+};
 
-/// Golden FNV of the concave fixture's solid pick buffer for [`camera`], recorded on
-/// Windows only (see this file's module doc comment).
-const PICK_PIN: Option<u64> = None;
+/// Golden FNV of the concave fixture's solid pick buffer for [`camera`], of x86_64 Linux with
+/// glibc (see this file's module doc comment).
+const PICK_PIN: u64 = 0xc121_7ac7_8e16_fe34;
 
 /// The fixture's flat half in a fresh session, and its concave tiers on their own.
 ///
@@ -46,8 +50,9 @@ fn save_through_the_form(session: &mut EditorSession, index: Option<usize>, tier
     let fields = concave_tier_form_fields(tier);
     let parsed = parse_concave_tier_form(&fields, session.design.meta.gear_teeth)
         .expect("the form accepts what it just read back");
-    let edit = concave_tier_save_edit(&session.design, index, parsed);
-    session.apply(edit).expect("the save edit applies");
+    if let Some(edit) = concave_tier_save_edit(&session.design, index, parsed) {
+        session.apply(edit).expect("the save edit applies");
+    }
 }
 
 /// The session the callbacks would hold after authoring the whole fixture by hand.
@@ -76,21 +81,26 @@ fn solid_frame(design: &Design) -> (u64, u64, usize) {
     let mut pipeline = PreviewPipeline::new();
     let frame = pipeline
         .render(RedrawRequest::Reproject {
-            geometry: StoneGeometryBuf {
+            geometry: std::sync::Arc::new(StoneGeometryBuf {
                 planes,
                 tools,
                 placements,
                 frosted: Vec::new(),
-            },
+                preform_plane_count: 0,
+            }),
             camera: camera(),
             size: (160, 120),
-            view_mode: 0,
-            gear: Some((design.meta.gear_teeth_abs(), 0.0)),
+            view_mode: ViewMode::Solid,
+            stone_generation: 0,
+            echo: false,
+            gear: Some(GearWheel::teeth_only(design.meta.gear_teeth_abs(), 0.0)),
+            view_serial: ViewSerial::next(),
+            overlay: None,
         })
         .expect("a reproject always resolves");
     let pick: Vec<u8> = frame
         .pick
-        .pick
+        .pick()
         .iter()
         .flat_map(|id| id.to_le_bytes())
         .collect();
@@ -296,10 +306,16 @@ fn the_solid_pick_buffer_is_the_same_before_and_after_the_native_file_and_shows_
     );
     assert_ne!(flat_image, image);
 
-    if cfg!(windows)
-        && let Some(pinned) = PICK_PIN
-    {
-        assert_eq!(pick, pinned);
+    if PINNED_PLATFORM {
+        assert_eq!(
+            pick,
+            PICK_PIN,
+            "the pick buffer moved; record it as\nconst PICK_PIN: u64 = 0x{:04x}_{:04x}_{:04x}_{:04x};",
+            pick >> 48,
+            (pick >> 32) & 0xffff,
+            (pick >> 16) & 0xffff,
+            pick & 0xffff
+        );
     }
 }
 
@@ -309,7 +325,7 @@ fn a_file_export_warns_and_keeps_the_concave_tiers_as_footnotes() {
     assert_eq!(
         design.export_warnings(),
         [ManufacturabilityWarning::ConcaveTiersOmittedFromExport { count: 2 }],
-        "the export dialog is told two tiers are left out of the tier list"
+        "the export dialog is told two tiers are left out of the file's tiers"
     );
     let solved = design.solve().expect("the fixture solves");
     let schedule = design.to_asc_schedule_for_export(&solved);

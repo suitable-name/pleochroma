@@ -1,4 +1,4 @@
-//! A build without the `adaptive-sampling` feature refuses protocol v37 live passes through the
+//! A build without the `adaptive-sampling` feature refuses live passes through the
 //! real connection handler: each request is answered with `UNSUPPORTED_REQUEST` naming the missing
 //! feature, and the connection keeps serving the next one.
 

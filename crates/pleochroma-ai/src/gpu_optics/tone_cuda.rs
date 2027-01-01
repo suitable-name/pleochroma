@@ -23,8 +23,7 @@ mod resident;
 pub(super) const WAVELENGTHS: usize = 401;
 pub(super) type ToneSpectrum = [f64; WAVELENGTHS];
 
-const MAX_INPUTS: usize = 128;
-const MAX_PATHS: usize = 4096;
+use super::capacity::{MAX_TONE_PATHS as MAX_PATHS, TONE_CHUNK as MAX_INPUTS};
 const TILE_ROWS: usize = 8192;
 
 /// One accumulator in original path/bin order. A path is [weight, D0, D1, D2].
@@ -163,7 +162,7 @@ impl ToneCuda {
         &mut self,
         inputs: &[ToneInput],
     ) -> Result<Vec<ToneSpectrum>, OpticalError> {
-        validate(inputs)?;
+        validate(inputs, true)?;
         let alpha: Vec<f64> = inputs
             .iter()
             .flat_map(|input| input.alpha.iter().flatten().copied())
@@ -346,13 +345,25 @@ struct Row {
     path: usize,
 }
 
-fn validate(inputs: &[ToneInput]) -> Result<(), OpticalError> {
+/// Request limits and malformed tone inputs are request-level `Unsupported` outcomes, so the
+/// worker refuses the request without latching a service failure. Device and kernel errors
+/// keep the `Runtime` produced by [`error`].
+fn validate(inputs: &[ToneInput], sampled_alpha: bool) -> Result<(), OpticalError> {
     if inputs.len() > MAX_INPUTS {
-        return Err(error("more than 128 tone candidates in one batch"));
+        let count = inputs.len();
+        return Err(OpticalError::Unsupported(format!(
+            "CUDA tone spectrum: tone chunk has {count} candidates; native limit is {MAX_INPUTS}"
+        )));
     }
     for input in inputs {
-        if input.alpha.len() != WAVELENGTHS
-            || input.paths.len() > MAX_PATHS
+        if input.paths.len() > MAX_PATHS {
+            let count = input.paths.len();
+            return Err(OpticalError::Unsupported(format!(
+                "CUDA tone spectrum: tone input has {count} paths; native limit is {MAX_PATHS}"
+            )));
+        }
+        if (sampled_alpha && input.alpha.len() != WAVELENGTHS)
+            || (!sampled_alpha && !input.alpha.is_empty())
             || !(1..=3).contains(&input.channels)
             || (input.principal && input.channels != 1)
             || !input.scale.is_finite()
@@ -370,7 +381,9 @@ fn validate(inputs: &[ToneInput]) -> Result<(), OpticalError> {
                 .flatten()
                 .any(|x| !x.is_finite() || *x < 0.0)
         {
-            return Err(error("invalid or oversized tone input"));
+            return Err(OpticalError::Unsupported(
+                "CUDA tone spectrum: invalid tone input".into(),
+            ));
         }
     }
     Ok(())
@@ -442,10 +455,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "the depth and the sums are written as `a * b + c`, the expressions the CPU metrics evaluate"
-    )]
     fn reference(input: &ToneInput) -> ToneSpectrum {
         let sums = std::array::from_fn(|channel| {
             std::array::from_fn(|wave| {
@@ -455,8 +464,8 @@ mod tests {
                 let alpha = input.alpha[wave];
                 input.paths.iter().fold(0.0, |sum, path| {
                     let depth = if input.principal {
-                        input.scale
-                            * (alpha[2] * path[3] + (alpha[1] * path[2] + alpha[0] * path[1]))
+                        let [a, b, c] = std::array::from_fn(|i| alpha[i] * path[i + 1]);
+                        input.scale * (c + (b + a))
                     } else {
                         let slot = if input.channels == 2 && channel == 1 {
                             2
@@ -465,7 +474,8 @@ mod tests {
                         };
                         alpha[slot] * path[1]
                     };
-                    sum + path[0] * (-depth).exp()
+                    let weighted = path[0] * (-depth).exp();
+                    sum + weighted
                 })
             })
         });
@@ -577,5 +587,43 @@ mod tests {
                 .expect("resident spectra");
             assert_reference(&actual, inputs);
         }
+    }
+
+    /// P2-17 missed defect (A3): a request above a native tone limit is `Unsupported`, not a
+    /// `Runtime` service failure that would latch the worker.
+    #[test]
+    #[ignore = "requires a native CUDA device and NVRTC; explicitly exercises spectral kernels"]
+    fn oversized_and_invalid_tone_requests_are_unsupported_not_service_failures() {
+        let context = CudaContext::new(0).expect("CUDA device 0");
+        let stream = context.new_stream().expect("CUDA tone stream");
+        let mut cuda = ToneCuda::new(context, stream).expect("compile native tone kernels");
+        let too_many: Vec<_> = (0..=MAX_INPUTS)
+            .map(|seed| input(false, 1, 2, seed))
+            .collect();
+        let error = cuda
+            .spectra(&too_many)
+            .expect_err("a tone chunk above native candidate capacity");
+        let limit = MAX_INPUTS.to_string();
+        assert!(
+            matches!(&error, OpticalError::Unsupported(reason)
+                if reason.contains("candidates") && reason.contains(limit.as_str())),
+            "{error}"
+        );
+        assert!(!error.is_service_failure());
+        let error = cuda
+            .spectra(&[input(false, 1, MAX_PATHS + 1, 3)])
+            .expect_err("a tone input above native path capacity");
+        let limit = MAX_PATHS.to_string();
+        assert!(
+            matches!(&error, OpticalError::Unsupported(reason)
+                if reason.contains("paths") && reason.contains(limit.as_str())),
+            "{error}"
+        );
+        assert!(!error.is_service_failure());
+        let error = cuda
+            .spectra(&[input(false, 4, 2, 5)])
+            .expect_err("an unsupported tone channel count");
+        assert!(matches!(&error, OpticalError::Unsupported(_)), "{error}");
+        assert!(!error.is_service_failure());
     }
 }

@@ -10,22 +10,36 @@
 //! certificate authority. [`remove`] deletes both. Forgetting a coordinator here does not
 //! revoke its certificate on the coordinator; that takes "Remove access" there.
 //!
+//! The file is read as `CoordinatorSettings::load` reads its file: a file that is not there is an
+//! empty list, a file that cannot be read stops every write (nothing is overwritten with a list
+//! that was only assumed), and a file that is not TOML is set aside as
+//! `remotes.toml.broken-<stamp>`. An entry this build does not understand (an unknown role, an id
+//! it would not make: a newer version's file, a hand edit) is kept as it is and written back with
+//! the others.
+//!
 //! No function in this module logs, prints or returns a code, a pairing link or a key.
 
 use pleochroma_net::{
     admin::status::AccessRole,
-    enroll::{ClaimedBundle, claim_any},
+    enroll::{ClaimAnyOutcome, ClaimedBundle, claim_any},
     messages::PeerRole,
     pairing::PairingLink,
     tls,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod storage;
+#[cfg(test)]
+mod tests;
+
+use storage::{CredentialPaths, CredentialVersion, Rename, swap_credentials};
 
 /// The file that lists the remote coordinators.
 pub const REMOTES_FILE: &str = "remotes.toml";
@@ -69,12 +83,37 @@ pub struct RemoteEntry {
     pub last_seen: Option<u64>,
 }
 
-/// `remotes.toml` as written to disk.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct DiskFile {
+/// `remotes.toml` as it is read: one raw table per coordinator.
+#[derive(Debug, Default, Deserialize)]
+struct RawFile {
     /// One table per coordinator.
     #[serde(default)]
-    remote: Vec<DiskEntry>,
+    remote: Vec<toml::Table>,
+}
+
+/// What `remotes.toml` holds: the entries this build understands and the tables it does not.
+#[derive(Debug, Default)]
+struct Loaded {
+    /// The usable entries, in file order.
+    entries: Vec<RemoteEntry>,
+    /// Tables kept as they were read, written back after the entries.
+    unknown: Vec<toml::Table>,
+}
+
+impl Loaded {
+    /// Every id the file uses, understood or not: a new id must not be one of them (its
+    /// credentials folder would be shared).
+    fn taken_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|e| e.id.0.clone())
+            .chain(
+                self.unknown
+                    .iter()
+                    .filter_map(|t| t.get("id").and_then(toml::Value::as_str).map(str::to_owned)),
+            )
+            .collect()
+    }
 }
 
 /// One `[[remote]]` table.
@@ -164,7 +203,7 @@ pub fn cert_dir_in(base: &Path, id: &RemoteId) -> PathBuf {
 }
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
-    FILES.lock().unwrap_or_else(PoisonError::into_inner)
+    crate::blocks::lock::lock(&FILES)
 }
 
 /// Every saved coordinator, in the order they were added; empty before the settings load.
@@ -181,9 +220,17 @@ pub fn list() -> Vec<RemoteEntry> {
 /// render computer, the coordinator cannot be reached or refuses the code, or the credentials
 /// cannot be saved.
 pub fn add_from_link(link: &str) -> Result<RemoteId, String> {
+    add_from_link_with(link, base_dir().as_deref(), redeem)
+}
+
+fn add_from_link_with(
+    link: &str,
+    base: Option<&Path>,
+    claim: impl FnOnce(&str, &[SocketAddr]) -> Result<ClaimAnyOutcome, String>,
+) -> Result<RemoteId, String> {
     let parsed = PairingLink::parse(link).map_err(|e| e.to_string())?;
     check_link_role(parsed.role)?;
-    let base = base_dir().ok_or_else(settings_not_ready)?;
+    let base = base.ok_or_else(settings_not_ready)?;
     let ca_fingerprint = tls::fingerprint_to_hex(
         &pleochroma_net::token::decode(parsed.token())
             .map_err(|_| "That is not a valid pairing code.".to_owned())?
@@ -194,7 +241,9 @@ pub fn add_from_link(link: &str) -> Result<RemoteId, String> {
         .iter()
         .map(|a| SocketAddr::new(a.ip(), parsed.enroll_port))
         .collect();
-    let outcome = claim_any(parsed.token(), &enroll_addrs).map_err(|e| e.to_string())?;
+    let name = display_name(&parsed.name);
+    check_pairing_destination(base, &name, &ca_fingerprint)?;
+    let outcome = claim(parsed.token(), &enroll_addrs)?;
 
     // The address that answered goes first.
     let mut addresses: Vec<String> = Vec::with_capacity(parsed.addrs.len());
@@ -206,12 +255,7 @@ pub fn add_from_link(link: &str) -> Result<RemoteId, String> {
     {
         addresses.push(addr.to_string());
     }
-    let name = if parsed.name.trim().is_empty() {
-        "Coordinator".to_owned()
-    } else {
-        parsed.name
-    };
-    add_in(&base, &name, addresses, &ca_fingerprint, &outcome.bundle)
+    add_in(base, &name, addresses, &ca_fingerprint, &outcome.bundle).map_err(after_redemption)
 }
 
 /// Redeems a bare `GW1-` code against the computer at `address` and saves it.
@@ -224,6 +268,15 @@ pub fn add_from_link(link: &str) -> Result<RemoteId, String> {
 ///
 /// As [`add_from_link`], plus an address that is not an IPv4 address.
 pub fn add_from_code(code: &str, address: &str) -> Result<RemoteId, String> {
+    add_from_code_with(code, address, base_dir().as_deref(), redeem)
+}
+
+fn add_from_code_with(
+    code: &str,
+    address: &str,
+    base: Option<&Path>,
+    claim: impl FnOnce(&str, &[SocketAddr]) -> Result<ClaimAnyOutcome, String>,
+) -> Result<RemoteId, String> {
     let viewer = parse_viewer_address(address)?;
     let enroll_port = viewer
         .port()
@@ -233,25 +286,54 @@ pub fn add_from_code(code: &str, address: &str) -> Result<RemoteId, String> {
         .map_err(|_| "That is not a valid pairing code.".to_owned())?;
     let ca_fingerprint = tls::fingerprint_to_hex(&decoded.ca_fingerprint);
     drop(decoded);
-    let base = base_dir().ok_or_else(settings_not_ready)?;
-    let outcome = claim_any(code.trim(), &[SocketAddr::new(viewer.ip(), enroll_port)])
-        .map_err(|e| e.to_string())?;
+    let base = base.ok_or_else(settings_not_ready)?;
     let name = format!("Computer at {}", viewer.ip());
+    check_pairing_destination(base, &name, &ca_fingerprint)?;
+    let outcome = claim(code.trim(), &[SocketAddr::new(viewer.ip(), enroll_port)])?;
     add_in(
-        &base,
+        base,
         &name,
         vec![viewer.to_string()],
         &ca_fingerprint,
         &outcome.bundle,
     )
+    .map_err(after_redemption)
+}
+
+fn after_redemption(mut error: String) -> String {
+    if error.ends_with('.') {
+        error.pop();
+    }
+    crate::enroll_client::token_spent(error)
+}
+
+fn redeem(token: &str, addrs: &[SocketAddr]) -> Result<ClaimAnyOutcome, String> {
+    claim_any(token, addrs).map_err(|error| error.to_string())
+}
+
+fn check_pairing_destination(base: &Path, name: &str, ca_fingerprint: &str) -> Result<(), String> {
+    let _guard = lock();
+    let check = || {
+        let loaded = load_for_pairing(base)?;
+        let (existing, id) = pairing_slot(&loaded, name, ca_fingerprint);
+        let paths = CredentialPaths::new(base, &id);
+        paths.check(existing.is_some())?;
+        storage::probe_list_parent(base)?;
+        paths.probe_key()
+    };
+    check().map_err(|error| format!("{}. The code was not used.", error.trim_end_matches('.')))
 }
 
 /// Forgets a coordinator on this computer: deletes its credentials folder and its entry. It
 /// cannot revoke the certificate on the coordinator. An unknown id is ignored.
-pub fn remove(id: &RemoteId) {
-    if let Some(base) = base_dir() {
-        remove_in(&base, id);
-    }
+///
+/// # Errors
+///
+/// Plain words when the credentials could not be deleted (a key file in use) or the list could
+/// not be read or written: the coordinator is then still saved, and the answer says so.
+pub fn remove(id: &RemoteId) -> Result<(), String> {
+    let base = base_dir().ok_or_else(settings_not_ready)?;
+    remove_in(&base, id)
 }
 
 /// The saved coordinator with `id`.
@@ -260,49 +342,85 @@ pub fn find_in(base: &Path, id: &RemoteId) -> Option<RemoteEntry> {
     list_in(base).into_iter().find(|e| &e.id == id)
 }
 
-/// Changes one saved entry and writes the file. Returns false when the id is unknown or the
-/// file cannot be written.
+/// Changes one saved entry and writes the file. Returns false when the id is unknown, the file
+/// cannot be read (nothing is written then) or cannot be written.
 pub fn update_in(base: &Path, id: &RemoteId, change: impl FnOnce(&mut RemoteEntry)) -> bool {
     let _guard = lock();
-    let mut entries = load_unlocked(base);
-    let Some(entry) = entries.iter_mut().find(|e| &e.id == id) else {
+    let Ok(mut loaded) = load_checked(base) else {
+        return false;
+    };
+    let Some(entry) = loaded.entries.iter_mut().find(|e| &e.id == id) else {
         return false;
     };
     change(entry);
-    save_unlocked(base, &entries).is_ok()
+    save_unlocked(base, &loaded).is_ok()
 }
 
-/// Every entry in `base/remotes.toml`.
+/// Every entry in `base/remotes.toml` that this build understands. A file that cannot be read
+/// lists nothing (and is not written to).
 #[must_use]
 pub fn list_in(base: &Path) -> Vec<RemoteEntry> {
     let _guard = lock();
-    load_unlocked(base)
+    load_checked(base).map_or_else(
+        |reason| {
+            tracing::warn!("{reason}");
+            Vec::new()
+        },
+        |loaded| loaded.entries,
+    )
 }
 
-/// Writes `entries` as `base/remotes.toml`.
+/// Writes `entries` as `base/remotes.toml`, keeping the tables this build does not understand.
 ///
 /// # Errors
 ///
-/// Plain words when the file cannot be written.
+/// Plain words when the file cannot be read or written.
 pub fn save_in(base: &Path, entries: &[RemoteEntry]) -> Result<(), String> {
     let _guard = lock();
-    save_unlocked(base, entries)
+    let mut loaded = load_checked(base)?;
+    loaded.entries = entries.to_vec();
+    save_unlocked(base, &loaded)
 }
 
 /// [`remove`] for the settings folder `base`.
-pub fn remove_in(base: &Path, id: &RemoteId) {
+///
+/// # Errors
+///
+/// As [`remove`].
+pub fn remove_in(base: &Path, id: &RemoteId) -> Result<(), String> {
+    remove_with(base, id, &|path: &Path| std::fs::remove_dir_all(path))
+}
+
+/// [`remove_in`] with the way a folder is deleted given.
+fn remove_with(
+    base: &Path,
+    id: &RemoteId,
+    delete: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<(), String> {
     if !valid_id(&id.0) {
-        return;
+        return Ok(());
     }
     let _guard = lock();
-    let mut entries = load_unlocked(base);
-    let before = entries.len();
-    entries.retain(|e| &e.id != id);
-    if entries.len() != before {
-        // A failed write leaves the entry; the folder is removed either way so no key stays.
-        let _ = save_unlocked(base, &entries);
+    let mut loaded = load_checked(base)?;
+    let dir = cert_dir_in(base, id);
+    // The credentials go first and a failure stops here: the coordinator stays listed, so the
+    // window never says "forgotten" about a key that is still on the disk.
+    match delete(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "The access for this coordinator could not be deleted ({e}), so it is still saved. Close anything that uses the folder {} and try again.",
+                dir.display()
+            ));
+        }
     }
-    let _ = std::fs::remove_dir_all(cert_dir_in(base, id));
+    let before = loaded.entries.len();
+    loaded.entries.retain(|e| &e.id != id);
+    if loaded.entries.len() != before {
+        save_unlocked(base, &loaded)?;
+    }
+    Ok(())
 }
 
 /// Stores a claimed bundle and its entry under `base`. A coordinator that is already saved
@@ -310,8 +428,9 @@ pub fn remove_in(base: &Path, id: &RemoteId) {
 ///
 /// # Errors
 ///
-/// Plain words: the certificate is not a monitor or administrator certificate, or the
-/// credentials or the file cannot be written.
+/// Plain words: the certificate is not a monitor or administrator certificate, or the list, the
+/// credentials or the file cannot be read or written. An interrupted restoration leaves
+/// the previous credentials in the backup folder.
 pub fn add_in(
     base: &Path,
     name: &str,
@@ -319,32 +438,60 @@ pub fn add_in(
     ca_fingerprint: &str,
     bundle: &ClaimedBundle,
 ) -> Result<RemoteId, String> {
-    let _guard = lock();
-    let mut entries = load_unlocked(base);
-    let existing = entries
+    add_with(
+        base,
+        name,
+        addresses,
+        ca_fingerprint,
+        bundle,
+        &|from, to| std::fs::rename(from, to),
+        &save_for_pairing,
+    )
+}
+
+fn pairing_slot(loaded: &Loaded, name: &str, ca_fingerprint: &str) -> (Option<usize>, RemoteId) {
+    let existing = loaded
+        .entries
         .iter()
-        .position(|e| e.ca_fingerprint == ca_fingerprint);
+        .position(|entry| entry.ca_fingerprint == ca_fingerprint);
     let id = existing.map_or_else(
-        || RemoteId(unique_id(name, &entries)),
-        |i| entries[i].id.clone(),
+        || RemoteId(unique_id(name, &loaded.taken_ids())),
+        |index| loaded.entries[index].id.clone(),
     );
+    (existing, id)
+}
 
-    // Write into a staging folder first, so a refused bundle leaves nothing behind and a
-    // re-pairing never loses the old credentials to a failure.
-    let remotes = base.join(REMOTES_DIR);
-    let staging = remotes.join(format!(".staging-{}", id.0));
-    let _ = std::fs::remove_dir_all(&staging);
-    let role = stage_bundle(&staging, bundle).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&staging);
-    })?;
+/// [`add_in`] with the way a folder is renamed and the way the list is saved given.
+fn add_with(
+    base: &Path,
+    name: &str,
+    addresses: Vec<String>,
+    ca_fingerprint: &str,
+    bundle: &ClaimedBundle,
+    rename: &Rename<'_>,
+    save: &dyn Fn(&Path, &Loaded) -> Result<bool, String>,
+) -> Result<RemoteId, String> {
+    let _guard = lock();
+    let mut loaded = load_for_pairing(base)?;
+    let (existing, id) = pairing_slot(&loaded, name, ca_fingerprint);
+    let paths = CredentialPaths::new(base, &id);
+    let restore = paths.check(existing.is_some())?;
+    let stage = paths.stage()?;
+    let candidate = stage.path().join("candidate");
+    let role = stage_bundle(&candidate, bundle)?;
+    let candidate_version = CredentialVersion::capture(&candidate)?;
 
-    let target = remotes.join(&id.0);
-    let _ = std::fs::remove_dir_all(&target);
-    std::fs::rename(&staging, &target).map_err(|e| {
-        let _ = std::fs::remove_dir_all(&staging);
-        format!("Could not save the access for {name}: {e}")
-    })?;
-
+    if restore {
+        paths.restore(rename)?;
+    }
+    let previous = paths
+        .target
+        .try_exists()
+        .map_err(|error| format!("Could not inspect the previous access: {error}"))?
+        .then(|| CredentialVersion::capture(&paths.target))
+        .transpose()?;
+    let had_previous = swap_credentials(&candidate, &paths.target, &paths.backup, rename)
+        .map_err(|error| format!("Could not save the coordinator access: {error}"))?;
     let entry = RemoteEntry {
         id: id.clone(),
         name: name.to_owned(),
@@ -353,30 +500,40 @@ pub fn add_in(
         ca_fingerprint: ca_fingerprint.to_owned(),
         last_seen: Some(unix_now()),
     };
-    if let Some(i) = existing {
-        entries[i] = entry;
+    if let Some(index) = existing {
+        loaded.entries[index] = entry;
     } else {
-        entries.push(entry);
+        loaded.entries.push(entry);
     }
-    save_unlocked(base, &entries)?;
-    Ok(id)
+    match paths.sync_installed().and_then(|()| save(base, &loaded)) {
+        Ok(true) => {
+            if let Some(previous) = previous {
+                paths.retire_backup(&previous);
+            }
+            Ok(id)
+        }
+        Ok(false) => {
+            let backup = if had_previous {
+                " The previous credentials were kept in the backup folder."
+            } else {
+                ""
+            };
+            Err(format!(
+                "The new access is in place, but the coordinator list could not be synced.{backup}"
+            ))
+        }
+        Err(reason) => Err(
+            match paths.undo_save(&candidate_version, had_previous, rename) {
+                Ok(()) => reason,
+                Err(error) => format!("{}. {error}", reason.trim_end_matches('.')),
+            },
+        ),
+    }
 }
 
 /// Writes the bundle into `dir` and returns the access level of its certificate.
 fn stage_bundle(dir: &Path, bundle: &ClaimedBundle) -> Result<AccessRole, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create the access folder: {e}"))?;
-    std::fs::write(dir.join(crate::pki::CA_CERT_FILE), &bundle.ca_pem)
-        .map_err(|e| format!("Could not save the access: {e}"))?;
-    std::fs::write(
-        dir.join(crate::pki::CLIENT_CERT_FILE),
-        &bundle.client_cert_pem,
-    )
-    .map_err(|e| format!("Could not save the access: {e}"))?;
-    tls::write_private_key_pem(
-        &dir.join(crate::pki::CLIENT_KEY_FILE),
-        &bundle.client_key_pem,
-    )
-    .map_err(|e| format!("Could not save the access safely: {e}"))?;
+    crate::enroll_client::write_bundle(dir, bundle)?;
 
     let certs = tls::load_certs(&dir.join(crate::pki::CLIENT_CERT_FILE))
         .map_err(|_| "The coordinator sent a certificate this computer cannot read.".to_owned())?;
@@ -415,8 +572,23 @@ fn settings_not_ready() -> String {
     "The settings folder is not ready yet. Try again in a moment.".to_owned()
 }
 
+/// The name a pairing link gives its coordinator: the link's own name, or "Coordinator" when the
+/// link has none. The "Add a coordinator" card shows the same name that gets saved.
+#[must_use]
+pub fn display_name(link_name: &str) -> String {
+    if link_name.trim().is_empty() {
+        "Coordinator".to_owned()
+    } else {
+        link_name.to_owned()
+    }
+}
+
 /// `ip` or `ip:port` as a viewer address.
-fn parse_viewer_address(text: &str) -> Result<SocketAddr, String> {
+///
+/// # Errors
+///
+/// Plain words when the text is no IPv4 address, is the unspecified address, or has port 0.
+pub fn parse_viewer_address(text: &str) -> Result<SocketAddr, String> {
     let text = text.trim();
     let bad =
         || "Type the coordinator's address like 192.168.1.20 or 192.168.1.20:7878.".to_owned();
@@ -434,16 +606,16 @@ fn parse_viewer_address(text: &str) -> Result<SocketAddr, String> {
     }
 }
 
-/// A short id from `name` that no entry uses yet.
-fn unique_id(name: &str, entries: &[RemoteEntry]) -> String {
+/// A short id from `name` that no id in `taken` uses yet.
+fn unique_id(name: &str, taken: &[String]) -> String {
     let base = slug(name);
-    let taken = |candidate: &str| entries.iter().any(|e| e.id.0 == candidate);
-    if !taken(&base) {
+    let is_taken = |candidate: &str| taken.iter().any(|id| id == candidate);
+    if !is_taken(&base) {
         return base;
     }
     (2_u32..=u32::MAX)
         .map(|n| format!("{base}-{n}"))
-        .find(|candidate| !taken(candidate))
+        .find(|candidate| !is_taken(candidate))
         .unwrap_or_else(|| base.clone())
 }
 
@@ -473,267 +645,110 @@ fn slug(name: &str) -> String {
     }
 }
 
-/// Reads `base/remotes.toml`. A file that cannot be parsed is set aside as
-/// `remotes.toml.broken` and the list starts empty.
-fn load_unlocked(base: &Path) -> Vec<RemoteEntry> {
-    let path = base.join(REMOTES_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    toml::from_str::<DiskFile>(&text).map_or_else(
-        |_| {
-            let _ = std::fs::rename(&path, base.join(format!("{REMOTES_FILE}.broken")));
-            Vec::new()
-        },
-        |file| {
-            file.remote
-                .into_iter()
-                .filter_map(DiskEntry::into_entry)
-                .collect()
-        },
-    )
+/// Reads the list for pairing without moving a damaged file aside. A refusal must leave
+/// the settings and credentials as they were.
+fn load_for_pairing(base: &Path) -> Result<Loaded, String> {
+    if !storage::list_present(base)? {
+        return Ok(Loaded::default());
+    }
+    let text = std::fs::read_to_string(base.join(REMOTES_FILE))
+        .map_err(|error| format!("The coordinator list could not be read: {error}."))?;
+    parse(&text)
+        .map_err(|_| "The coordinator list is damaged. Repair it before pairing.".to_owned())
 }
 
-/// Writes `entries` to a temporary file and renames it over `base/remotes.toml`.
-fn save_unlocked(base: &Path, entries: &[RemoteEntry]) -> Result<(), String> {
-    let file = DiskFile {
-        remote: entries.iter().map(DiskEntry::from).collect(),
+/// Reads `base/remotes.toml`: not there is an empty list; a file that cannot be read is an error
+/// (every write stops on it); a file that is not TOML is set aside as
+/// `remotes.toml.broken-<stamp>` and the list starts empty.
+fn load_checked(base: &Path) -> Result<Loaded, String> {
+    let path = base.join(REMOTES_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Loaded::default()),
+        Err(e) => {
+            return Err(format!(
+                "The list of coordinators could not be read ({e}), so nothing was changed. Close anything that uses {} and try again.",
+                path.display()
+            ));
+        }
     };
-    let text = toml::to_string_pretty(&file)
-        .map_err(|e| format!("Could not write the list of coordinators: {e}"))?;
+    if let Ok(loaded) = parse(&text) {
+        Ok(loaded)
+    } else {
+        let kept = broken_path(&path);
+        std::fs::rename(&path, &kept).map_err(|e| {
+            format!(
+                "The list of coordinators is damaged and could not be set aside ({e}), so nothing was changed."
+            )
+        })?;
+        tracing::warn!(
+            "the list of coordinators was damaged and is kept as {}",
+            kept.display()
+        );
+        Ok(Loaded::default())
+    }
+}
+
+/// The new name of an unreadable list: `remotes.toml.broken-<YYYYMMDD-HHMMSS>` (UTC), with `-2`,
+/// `-3` ... added when that name is taken, so an earlier kept copy is never overwritten.
+fn broken_path(path: &Path) -> PathBuf {
+    let stamp = super::utc_stamp();
+    let file = path.file_name().map_or_else(
+        || REMOTES_FILE.to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let mut candidate = path.with_file_name(format!("{file}.broken-{stamp}"));
+    let mut n = 2_u32;
+    while candidate.exists() {
+        candidate = path.with_file_name(format!("{file}.broken-{stamp}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// Splits the text of `remotes.toml` into the entries this build understands and the tables it
+/// does not.
+fn parse(text: &str) -> Result<Loaded, toml::de::Error> {
+    let file: RawFile = toml::from_str(text)?;
+    let mut loaded = Loaded::default();
+    for table in file.remote {
+        match toml::Value::Table(table.clone())
+            .try_into::<DiskEntry>()
+            .ok()
+            .and_then(DiskEntry::into_entry)
+        {
+            Some(entry) => loaded.entries.push(entry),
+            None => loaded.unknown.push(table),
+        }
+    }
+    Ok(loaded)
+}
+
+fn list_text(loaded: &Loaded) -> Result<String, toml::ser::Error> {
+    let mut remote = Vec::with_capacity(loaded.entries.len() + loaded.unknown.len());
+    for entry in &loaded.entries {
+        remote.push(toml::Value::try_from(DiskEntry::from(entry))?);
+    }
+    remote.extend(loaded.unknown.iter().cloned().map(toml::Value::Table));
+    let mut file = toml::Table::new();
+    file.insert("remote".to_owned(), toml::Value::Array(remote));
+    toml::to_string_pretty(&file)
+}
+
+/// Writes the entries, then the tables kept as they were read, to a temporary file and renames it
+/// over `base/remotes.toml`.
+fn save_unlocked(base: &Path, loaded: &Loaded) -> Result<(), String> {
+    let text = list_text(loaded)
+        .map_err(|error| format!("Could not write the list of coordinators: {error}"))?;
     std::fs::create_dir_all(base)
         .map_err(|e| format!("Could not create the settings folder: {e}"))?;
-    let path = base.join(REMOTES_FILE);
-    let tmp = base.join(format!("{REMOTES_FILE}.tmp"));
-    std::fs::write(&tmp, text)
-        .map_err(|e| format!("Could not write the list of coordinators: {e}"))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("Could not write the list of coordinators: {e}"))
+    // Synced before the rename, so a crash cannot leave a zero-length list.
+    crate::blocks::atomic_write::write_atomic(&base.join(REMOTES_FILE), text.as_bytes())
+        .map_err(|error| format!("Could not write the list of coordinators: {error}"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    /// A fresh empty folder under the system temp folder.
-    fn temp_base(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pleochroma-remotes-test-{tag}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or(Duration::ZERO)
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn entry(id: &str, role: AccessRole) -> RemoteEntry {
-        RemoteEntry {
-            id: RemoteId(id.to_owned()),
-            name: format!("Name of {id}"),
-            addresses: vec!["192.168.1.20:7878".to_owned(), "10.0.0.5:7878".to_owned()],
-            role,
-            ca_fingerprint: "ab".repeat(32),
-            last_seen: Some(1_700_000_000),
-        }
-    }
-
-    /// A pairing link for `role` with a well-formed token.
-    fn link_for(role: PeerRole) -> String {
-        let token = pleochroma_net::token::encode(&[3_u8; 32], &[7_u8; 32]);
-        PairingLink::new(
-            role,
-            "Garage server",
-            vec!["127.0.0.1:7878".parse().unwrap()],
-            7879,
-            token,
-        )
-        .build()
-        .unwrap()
-    }
-
-    /// A claimed bundle for `role`, made by a throw-away certificate authority.
-    fn bundle_for(base: &Path, role: PeerRole) -> ClaimedBundle {
-        let pki_dir = base.join("pki");
-        crate::pki::init(&pki_dir).unwrap();
-        let issued = crate::pki::issue_client_in_memory(&pki_dir, "Laptop", role).unwrap();
-        ClaimedBundle {
-            ca_pem: issued.ca_pem,
-            client_cert_pem: issued.client_cert_pem,
-            client_key_pem: zeroize::Zeroizing::new(issued.client_key_pem),
-        }
-    }
-
-    #[test]
-    fn remotes_toml_round_trips() {
-        let base = temp_base("roundtrip");
-        assert_eq!(list_in(&base), [] as [RemoteEntry; 0]);
-        let entries = vec![
-            entry("garage-server", AccessRole::Admin),
-            RemoteEntry {
-                last_seen: None,
-                ..entry("attic", AccessRole::Monitor)
-            },
-        ];
-        save_in(&base, &entries).unwrap();
-        assert_eq!(list_in(&base), entries);
-        let text = std::fs::read_to_string(base.join(REMOTES_FILE)).unwrap();
-        assert!(text.contains("[[remote]]"), "{text}");
-        assert!(text.contains("role = \"admin\""), "{text}");
-        assert!(!base.join(format!("{REMOTES_FILE}.tmp")).exists());
-        std::fs::remove_dir_all(&base).ok();
-    }
-
-    #[test]
-    fn unusable_entries_are_skipped_and_a_broken_file_is_set_aside() {
-        let base = temp_base("skip");
-        std::fs::write(
-            base.join(REMOTES_FILE),
-            "[[remote]]\nid = \"../evil\"\nname = \"x\"\nrole = \"admin\"\nca_fingerprint = \"\"\n\
-             [[remote]]\nid = \"good\"\nname = \"x\"\nrole = \"local\"\nca_fingerprint = \"\"\n\
-             [[remote]]\nid = \"fine\"\nname = \"x\"\nrole = \"monitor\"\nca_fingerprint = \"\"\n",
-        )
-        .unwrap();
-        let listed = list_in(&base);
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, RemoteId("fine".to_owned()));
-        assert_eq!(listed[0].role, AccessRole::Monitor);
-
-        std::fs::write(base.join(REMOTES_FILE), "this is [not toml").unwrap();
-        assert_eq!(list_in(&base), [] as [RemoteEntry; 0]);
-        assert!(base.join(format!("{REMOTES_FILE}.broken")).exists());
-        std::fs::remove_dir_all(&base).ok();
-    }
-
-    #[test]
-    fn ids_are_short_safe_and_unique() {
-        assert_eq!(slug("Garage server"), "garage-server");
-        assert_eq!(slug("  Büro-PC (2) "), "b-ro-pc-2");
-        assert_eq!(slug("!!!"), "coordinator");
-        assert!(valid_id(&slug(&"x".repeat(200))));
-        assert!(!valid_id(""));
-        assert!(!valid_id("../x"));
-        assert!(!valid_id("A"));
-        assert!(!valid_id(".staging-x"));
-        let taken = vec![entry("garage-server", AccessRole::Admin)];
-        assert_eq!(unique_id("Garage server", &taken), "garage-server-2");
-        assert_eq!(unique_id("Attic", &taken), "attic");
-    }
-
-    #[test]
-    fn a_viewer_link_is_refused_in_plain_words() {
-        let err = add_from_link(&link_for(PeerRole::Viewer)).unwrap_err();
-        assert!(
-            err.starts_with("This code is for a phone or viewer"),
-            "{err}"
-        );
-        assert!(!err.contains("GW1"), "{err}");
-    }
-
-    #[test]
-    fn a_worker_link_is_refused_in_plain_words() {
-        let err = add_from_link(&link_for(PeerRole::Worker)).unwrap_err();
-        assert!(
-            err.starts_with("This code is for a render computer"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn text_that_is_not_a_link_is_refused() {
-        let err = add_from_link("hello there").unwrap_err();
-        assert!(err.contains("pairing link"), "{err}");
-        assert!(add_from_code("not-a-code", "192.168.1.20").is_err());
-        assert!(
-            add_from_code(
-                &pleochroma_net::token::encode(&[1; 32], &[2; 32]),
-                "not an address"
-            )
-            .unwrap_err()
-            .contains("address")
-        );
-    }
-
-    #[test]
-    fn viewer_addresses_default_their_port() {
-        assert_eq!(
-            parse_viewer_address("192.168.1.20").unwrap(),
-            "192.168.1.20:7878".parse().unwrap()
-        );
-        assert_eq!(
-            parse_viewer_address(" 10.0.0.5:9000 ").unwrap(),
-            "10.0.0.5:9000".parse().unwrap()
-        );
-        assert!(parse_viewer_address("0.0.0.0").is_err());
-        assert!(parse_viewer_address("::1").is_err());
-        assert!(parse_viewer_address("host.local").is_err());
-    }
-
-    #[test]
-    fn a_monitor_bundle_is_stored_and_removed() {
-        let base = temp_base("store");
-        let bundle = bundle_for(&base, PeerRole::Monitor);
-        let id = add_in(
-            &base,
-            "Garage server",
-            vec!["192.168.1.20:7878".to_owned()],
-            &"cd".repeat(32),
-            &bundle,
-        )
-        .unwrap();
-        assert_eq!(id, RemoteId("garage-server".to_owned()));
-        let dir = cert_dir_in(&base, &id);
-        for file in ["ca.pem", "client.pem", "client.key"] {
-            assert!(dir.join(file).is_file(), "{file}");
-        }
-        let saved = find_in(&base, &id).unwrap();
-        assert_eq!(saved.role, AccessRole::Monitor);
-        assert_eq!(saved.addresses, vec!["192.168.1.20:7878".to_owned()]);
-        assert!(saved.last_seen.is_some());
-        let toml_text = std::fs::read_to_string(base.join(REMOTES_FILE)).unwrap();
-        assert!(!toml_text.contains("PRIVATE"), "{toml_text}");
-
-        // The same authority again keeps the id and replaces the access.
-        let admin_bundle = bundle_for(&temp_base("store-admin"), PeerRole::Admin);
-        let again = add_in(
-            &base,
-            "Garage server",
-            vec!["192.168.1.21:7878".to_owned()],
-            &"cd".repeat(32),
-            &admin_bundle,
-        )
-        .unwrap();
-        assert_eq!(again, id);
-        assert_eq!(list_in(&base).len(), 1);
-        assert_eq!(find_in(&base, &id).unwrap().role, AccessRole::Admin);
-
-        assert!(update_in(&base, &id, |e| e.last_seen = Some(5)));
-        assert_eq!(find_in(&base, &id).unwrap().last_seen, Some(5));
-        assert!(!update_in(&base, &RemoteId("nobody".to_owned()), |_| {}));
-
-        remove_in(&base, &id);
-        assert_eq!(list_in(&base), [] as [RemoteEntry; 0]);
-        assert!(!dir.exists());
-        remove_in(&base, &RemoteId("../pki".to_owned()));
-        assert!(base.join("pki").exists(), "an unsafe id deletes nothing");
-        std::fs::remove_dir_all(&base).ok();
-    }
-
-    #[test]
-    fn a_viewer_certificate_is_refused_after_the_claim_and_leaves_nothing() {
-        let base = temp_base("viewer-cert");
-        let bundle = bundle_for(&base, PeerRole::Viewer);
-        let err = add_in(&base, "Garage", vec![], &"ef".repeat(32), &bundle).unwrap_err();
-        assert!(
-            err.starts_with("This code is for a phone or viewer"),
-            "{err}"
-        );
-        assert_eq!(list_in(&base), [] as [RemoteEntry; 0]);
-        assert!(!cert_dir_in(&base, &RemoteId("garage".to_owned())).exists());
-        assert!(!base.join(REMOTES_DIR).join(".staging-garage").exists());
-        std::fs::remove_dir_all(&base).ok();
-    }
+fn save_for_pairing(base: &Path, loaded: &Loaded) -> Result<bool, String> {
+    let text = list_text(loaded)
+        .map_err(|error| format!("Could not write the list of coordinators: {error}"))?;
+    storage::publish_list(base, &text)
 }

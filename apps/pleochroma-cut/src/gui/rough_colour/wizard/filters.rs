@@ -10,7 +10,8 @@
 //! (linear, relative to the empty rig: a photo of the filter divided by the white frame) and
 //! `spectrum-file` is a `wavelength_nm, transmission` table (fractions, not percent), given
 //! relative to the folder of the set file. Commas, semicolons or tabs separate the fields. One
-//! leading header line whose `r` field is not a number is skipped.
+//! leading header line whose `r` field is not a number is skipped. A byte order mark at the start
+//! is ignored.
 
 use pleochroma_cut_core::rough_plan::camera_spectral::{ReferenceFilter, SpectralError};
 use std::path::{Path, PathBuf};
@@ -69,6 +70,7 @@ fn fields(line: &str) -> Vec<&str> {
 ///
 /// [`FilterSetError`] for a malformed line or an empty set.
 pub fn parse_filter_set(text: &str) -> Result<Vec<FilterEntry>, FilterSetError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut entries = Vec::new();
     let mut header_allowed = true;
     for (index, raw) in text.lines().enumerate() {
@@ -133,26 +135,58 @@ pub fn spectrum_path(set_file: &Path, entry: &FilterEntry) -> PathBuf {
     }
 }
 
+/// The filters of a set and which spectrum files do not cover the whole 380 to 780 nm grid.
+#[derive(Debug, Clone)]
+pub struct LoadedFilters {
+    /// The filters, in the order of the set file.
+    pub filters: Vec<ReferenceFilter>,
+    /// The filters whose spectrum file covers only `[first, last]` nm; outside it the calibration
+    /// assumed the end values, which it cannot test.
+    pub partial_range: Vec<(String, [f64; 2])>,
+}
+
+impl LoadedFilters {
+    /// One sentence per filter with a truncated spectrum, for the calibration notes and the
+    /// saved report. Complete spectra give none.
+    #[must_use]
+    pub fn coverage_notes(&self) -> Vec<String> {
+        self.partial_range
+            .iter()
+            .map(|(name, [first, last])| {
+                format!(
+                    "Filter {name}: its spectrum covers only {first:.0} to {last:.0} nm; outside that range the end values were assumed, which the calibration cannot test."
+                )
+            })
+            .collect()
+    }
+}
+
 /// Reads a filter-set file and the spectrum files it names.
 ///
 /// # Errors
 ///
 /// A sentence for the window: unreadable files, malformed lines, rejected spectra.
-pub fn load_filter_set(set_file: &Path) -> Result<Vec<ReferenceFilter>, String> {
+pub fn load_filter_set(set_file: &Path) -> Result<LoadedFilters, String> {
     let text = std::fs::read_to_string(set_file)
         .map_err(|e| format!("Could not read {}: {e}", set_file.display()))?;
     let entries = parse_filter_set(&text).map_err(|e| format!("{}: {e}", set_file.display()))?;
     let mut filters = Vec::with_capacity(entries.len());
+    let mut partial_range = Vec::new();
     for entry in &entries {
         let path = spectrum_path(set_file, entry);
         let table = std::fs::read_to_string(&path)
             .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-        let (filter, _partial_range) =
-            ReferenceFilter::from_csv_checked(&entry.name, &table, entry.rgb)
-                .map_err(|e: SpectralError| format!("Filter {}: {e}", entry.name))?;
+        let (filter, range) = ReferenceFilter::from_csv_checked(&entry.name, &table, entry.rgb)
+            .map_err(|e: SpectralError| format!("Filter {}: {e}", entry.name))?;
+        if let Some(range) = range {
+            partial_range.push((entry.name.clone(), range));
+        }
         filters.push(filter);
     }
-    Ok(filters)
+    Ok(LoadedFilters {
+        filters,
+        partial_range,
+    })
 }
 
 #[cfg(test)]
@@ -168,6 +202,29 @@ mod tests {
         assert_eq!(entries[0].rgb, [0.9, 0.1, 0.05]);
         assert_eq!(entries[1].spectrum, "sub/blue.csv");
         assert_eq!(entries[1].rgb, [0.1, 0.2, 0.8]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_line() {
+        let plain = "# my filters\nname, r, g, b, file\n\nred, 0.9, 0.1, 0.05, red.csv\nblue;0.1;0.2;0.8;sub/blue.csv\n";
+        assert_eq!(
+            parse_filter_set(&format!("\u{feff}{plain}")),
+            parse_filter_set(plain)
+        );
+        for (text, name) in [
+            ("\u{feff}a, 0.1, 0.2, 0.3, a.csv", "a"),
+            (
+                "\u{feff}name, r, g, b, file\nred, 0.9, 0.1, 0.05, red.csv",
+                "red",
+            ),
+        ] {
+            let entries = parse_filter_set(text).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, name);
+        }
+        assert_eq!(parse_filter_set("\u{feff}"), Err(FilterSetError::Empty));
+        let inside = parse_filter_set("a, 0.1, 0.2, 0.3, \u{feff}a.csv").unwrap();
+        assert_eq!(inside[0].spectrum, "\u{feff}a.csv");
     }
 
     #[test]
@@ -222,5 +279,29 @@ mod tests {
     fn a_missing_file_is_a_sentence() {
         let message = load_filter_set(Path::new("/definitely/not/here/set.csv")).unwrap_err();
         assert!(message.starts_with("Could not read"));
+    }
+
+    /// A truncated spectrum is disclosed by filter name; complete
+    /// spectra give no warning.
+    #[test]
+    fn only_filters_with_a_truncated_spectrum_get_a_coverage_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("full.csv", "380,0.8\n780,0.6\n");
+        write("short.csv", "450,0.8\n650,0.6\n");
+        write(
+            "set.csv",
+            "full, 0.5, 0.5, 0.5, full.csv\nshort, 0.4, 0.4, 0.4, short.csv\n",
+        );
+        let loaded = load_filter_set(&dir.path().join("set.csv")).unwrap();
+        assert_eq!(loaded.filters.len(), 2);
+        let notes = loaded.coverage_notes();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("Filter short:"), "{notes:?}");
+        assert!(notes[0].contains("450 to 650 nm"), "{notes:?}");
+
+        write("set_full.csv", "full, 0.5, 0.5, 0.5, full.csv\n");
+        let complete = load_filter_set(&dir.path().join("set_full.csv")).unwrap();
+        assert_eq!(complete.coverage_notes(), [] as [String; 0]);
     }
 }

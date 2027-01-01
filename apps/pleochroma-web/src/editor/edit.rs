@@ -18,12 +18,12 @@ use crate::{
     },
     views,
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::{Edit, design::TierRef};
+use pleochroma_cut_core::design::TierRef;
 use pleochroma_editor::{
     adoption::AdoptionBaseline,
     guide::solving_events::SOLVE_REQUESTED,
-    session::{RemoveTierError, selection_after_remove},
+    manipulate::text::pin_toast,
+    session::{LadderForm, RemoveTierError, selection_after_remove},
 };
 use pleochroma_web_core::guide_events::auto_solve_event;
 use std::collections::BTreeSet;
@@ -51,8 +51,11 @@ impl Dirty {
 
 /// What every edit ends with: remembers which tiers went stale, refreshes the design
 /// summary (name, dirty marker, undo/redo), schedules the auto-solve and the
-/// `sessionStorage` save, redraws the Solid/Diagram views and brings the tier table up to
-/// date. Call with no `RefCell` borrow held.
+/// `sessionStorage` save, redraws the Solid/Diagram views, brings the tier table up to
+/// date, refreshes the Tune view ([`super::tune::design_changed`]) and the Paths view
+/// ([`super::paths::design_changed`]), and lets Edit as Text follow
+/// ([`super::raw_text::design_moved`]). A Design Paths preview on the stone ends with the
+/// edit (`views::end_candidate`). Call with no `RefCell` borrow held.
 ///
 /// This is the one place the finish-only edits (material, render effects, frosting, surface,
 /// note, RI range; `Edit::keeps_masts`) are told apart from the rest: such an edit moves no
@@ -66,16 +69,23 @@ pub fn finish_edit(ctx: &Ctx, dirty: Dirty) {
 
 /// [`finish_edit`] without the finish-only check of a single new edit, for a step that has
 /// already decided what happens to the solve itself (a History-tab jump, which may have
-/// crossed many steps: its newest undo entry says nothing about them).
+/// crossed many steps: its newest undo entry says nothing about them). Edit as Text follows the
+/// design here ([`super::raw_text::design_moved`]).
 pub fn finish_edit_after_solve(ctx: &Ctx, dirty: Dirty) {
     table::mark_stale(dirty);
+    super::baseline::figures::solve_kept(ctx);
     if let Some(ui) = ctx.ui.upgrade() {
         push_design(&ui, &ctx.state.borrow());
     }
     auto_solve(ctx);
     schedule_save(ctx);
     views::request_refresh(ctx);
+    views::end_candidate(ctx);
     table::sync(ctx);
+    super::tune::design_changed(ctx);
+    super::paths::design_changed(ctx);
+    super::raw_text::design_moved(ctx);
+    super::sweep::design_changed(ctx);
     super::guide::check_progress(ctx);
 }
 
@@ -134,15 +144,7 @@ fn remove_concave_at(ctx: &Ctx, index: usize) {
         None | Some(Ok(None)) => {}
         Some(Ok(Some(removed))) => {
             finish_concave_edit(ctx);
-            let plural = if removed.facet_count == 1 { "" } else { "s" };
-            show_message(
-                ctx,
-                MessageKind::Info,
-                &format!(
-                    "Removed {} ({} facet{plural}), Undo",
-                    removed.name, removed.facet_count
-                ),
-            );
+            show_message(ctx, MessageKind::Info, &removed.toast_text());
         }
         Some(Err(e)) => show_message(ctx, MessageKind::Error, &e.to_string()),
     }
@@ -158,6 +160,7 @@ fn remove_anyway_message(error: &RemoveTierError) -> String {
              references?",
             labels.join(", ")
         ),
+        RemoveTierError::Plan(e) => e.to_string(),
         RemoveTierError::Edit(e) => e.to_string(),
     }
 }
@@ -179,15 +182,7 @@ fn remove_tier_at(ctx: &Ctx, index: usize, cascade: bool) {
         None => {}
         Some(Ok(removed)) => {
             finish_edit(ctx, Dirty::All);
-            let plural = if removed.facet_count == 1 { "" } else { "s" };
-            show_message(
-                ctx,
-                MessageKind::Info,
-                &format!(
-                    "Removed {} ({} facet{plural}), Undo",
-                    removed.name, removed.facet_count
-                ),
-            );
+            show_message(ctx, MessageKind::Info, &removed.toast_text());
         }
         Some(Err(e @ RemoveTierError::HasDependants { .. })) => {
             let c = ctx.clone();
@@ -458,21 +453,22 @@ fn pin(ctx: &Ctx, index: i32) {
         return;
     };
     let result = with_app(ctx, |app| {
-        Some(app.design.as_mut()?.session.apply(Edit::SetConstraint {
-            index,
-            constraint: MeetConstraint::ScaleReference(mast),
+        let session = &mut app.design.as_mut()?.session;
+        Some(session.pin_tier(index, mast).map(|pin| {
+            pin.map(|pin| pin_toast(&session.design, index, mast, pin.replaced.as_ref()))
         }))
     });
     match result {
         None => {}
-        Some(Ok(_)) => {
+        Some(Ok(Some(text))) => {
             finish_edit(ctx, Dirty::one(index));
-            show_message(
-                ctx,
-                MessageKind::Info,
-                &format!("Pinned tier {} at {mast:.4}", index + 1),
-            );
+            show_message(ctx, MessageKind::Info, &text);
         }
+        Some(Ok(None)) => show_message(
+            ctx,
+            MessageKind::Info,
+            "This tier is already pinned at this depth.",
+        ),
         Some(Err(e)) => show_message(ctx, MessageKind::Error, &e.to_string()),
     }
 }
@@ -480,7 +476,7 @@ fn pin(ctx: &Ctx, index: i32) {
 /// The block letter's click: flips a facet at exactly 0 degrees between Crown ("0") and
 /// Pavilion ("-0") by committing that text to its angle.
 fn flip_block(ctx: &Ctx, index: i32, to_crown: bool) {
-    super::nudge::commit_angle(ctx, index, if to_crown { "0" } else { "-0" });
+    let _ = super::nudge::commit_angle(ctx, index, if to_crown { "0" } else { "-0" });
 }
 
 /// The missing-anchor row's "Add Anchor": selects the tier and opens the inspector's Tier
@@ -516,10 +512,10 @@ fn remove_multi_with(ctx: &Ctx, cascade: bool) {
         Some(outcome)
     });
     match result {
-        None | Some(Ok(0)) => {}
-        Some(Ok(count)) => {
+        None | Some(Ok(None)) => {}
+        Some(Ok(Some(removed))) => {
             finish_edit(ctx, Dirty::All);
-            show_message(ctx, MessageKind::Info, &format!("Removed {count} tier(s)."));
+            show_message(ctx, MessageKind::Info, &removed.sentence());
         }
         Some(Err(e @ RemoveTierError::HasDependants { .. })) => {
             let c = ctx.clone();
@@ -531,11 +527,8 @@ fn remove_multi_with(ctx: &Ctx, cascade: bool) {
                 move || remove_multi_with(&c, true),
             );
         }
-        // Some removals may have gone through before the failing one.
-        Some(Err(e)) => {
-            finish_edit(ctx, Dirty::All);
-            show_message(ctx, MessageKind::Error, &e.to_string());
-        }
+        // A refused or failed removal changed nothing.
+        Some(Err(e)) => show_message(ctx, MessageKind::Error, &e.to_string()),
     }
 }
 
@@ -563,25 +556,11 @@ fn delete_selected(ctx: &Ctx) {
     }
 }
 
-/// "Generate steps": a ladder of tiers appended after the last one.
-fn generate_steps(
-    ctx: &Ctx,
-    name_prefix: &str,
-    start: &str,
-    step: &str,
-    count: i32,
-    indices: &str,
-    anchor: &str,
-) {
+/// "Generate steps": a ladder of tiers appended after the last one, linked to its first
+/// tier when `form.linked`.
+fn generate_steps(ctx: &Ctx, form: &LadderForm<'_>) {
     let result = with_app(ctx, |app| {
-        Some(app.design.as_mut()?.session.generate_step_series(
-            name_prefix,
-            start,
-            step,
-            count,
-            indices,
-            anchor,
-        ))
+        Some(app.design.as_mut()?.session.generate_ladder(form))
     });
     match result {
         None => {}
@@ -590,11 +569,7 @@ fn generate_steps(
                 ctx,
                 Dirty::Tiers((series.start_index..series.start_index + series.added).collect()),
             );
-            show_message(
-                ctx,
-                MessageKind::Info,
-                &format!("Generated {} tier(s).", series.added),
-            );
+            show_message(ctx, MessageKind::Info, &series.message());
         }
         Some(Err(e)) => show_message(ctx, MessageKind::Error, &e),
     }
@@ -620,11 +595,12 @@ fn mirror_to_other_block(ctx: &Ctx, index: i32, suffix: &str) {
         None | Some(Ok(None)) => {}
         Some(Ok(Some(mirrored))) => {
             finish_edit(ctx, Dirty::one(mirrored.new_index));
-            show_message(
-                ctx,
-                MessageKind::Info,
-                &format!("Mirrored to {}", mirrored.label),
-            );
+            let kind = if mirrored.lost_meets() {
+                MessageKind::Warning
+            } else {
+                MessageKind::Info
+            };
+            show_message(ctx, kind, &mirrored.sentence());
         }
         Some(Err(e)) => show_message(ctx, MessageKind::Error, &e.to_string()),
     }
@@ -677,38 +653,112 @@ fn set_auto_solve_budget(ctx: &Ctx, budget_ms: i32) {
 /// Wires the editing callbacks of `TierTableModel`.
 pub fn wire(model: &TierTableModel<'_>, ctx: &Ctx) {
     let c = ctx.clone();
-    model.on_remove_tier(move |index| remove_tier(&c, index));
-    let c = ctx.clone();
-    model.on_duplicate_tier(move |index| duplicate_tier(&c, index));
-    let c = ctx.clone();
-    model.on_move_tier(move |index, direction| move_tier(&c, index, direction));
-    let c = ctx.clone();
-    model.on_toggle_detach(move |index| toggle_detach(&c, index));
-    let c = ctx.clone();
-    model.on_adopt(move |index| adopt(&c, index));
-    let c = ctx.clone();
-    model.on_pin(move |index| pin(&c, index));
-    let c = ctx.clone();
-    model.on_flip_block(move |index, to_crown| flip_block(&c, index, to_crown));
-    let c = ctx.clone();
-    model.on_add_anchor(move |index| add_anchor(&c, index));
-    let c = ctx.clone();
-    model.on_delete_selected(move || delete_selected(&c));
-    let c = ctx.clone();
-    model.on_remove_multi(move || remove_multi(&c));
-    let c = ctx.clone();
-    model.on_adopt_all(move || adopt_many(&c, false));
-    let c = ctx.clone();
-    model.on_adopt_selected(move || adopt_many(&c, true));
-    let c = ctx.clone();
-    model.on_generate_steps(move |name, start, step, count, indices, anchor| {
-        generate_steps(&c, &name, &start, &step, count, &indices, &anchor);
+    model.on_remove_tier(move |index| {
+        if crate::editor::settle_typed(&c) {
+            remove_tier(&c, index);
+        }
     });
     let c = ctx.clone();
-    model.on_mirror_to_other_block(move |index, suffix| mirror_to_other_block(&c, index, &suffix));
+    model.on_duplicate_tier(move |index| {
+        if crate::editor::settle_typed(&c) {
+            duplicate_tier(&c, index);
+        }
+    });
     let c = ctx.clone();
-    model.on_solve(move || solve(&c));
+    model.on_move_tier(move |index, direction| {
+        if crate::editor::settle_typed(&c) {
+            move_tier(&c, index, direction);
+        }
+    });
+    let c = ctx.clone();
+    model.on_toggle_detach(move |index| {
+        if crate::editor::settle_typed(&c) {
+            toggle_detach(&c, index);
+        }
+    });
+    let c = ctx.clone();
+    model.on_adopt(move |index| {
+        if crate::editor::settle_typed(&c) {
+            adopt(&c, index);
+        }
+    });
+    let c = ctx.clone();
+    model.on_pin(move |index| {
+        if crate::editor::settle_typed(&c) {
+            pin(&c, index);
+        }
+    });
+    let c = ctx.clone();
+    model.on_flip_block(move |index, to_crown| {
+        if crate::editor::settle_typed(&c) {
+            flip_block(&c, index, to_crown);
+        }
+    });
+    let c = ctx.clone();
+    model.on_add_anchor(move |index| {
+        if crate::editor::settle_typed(&c) {
+            add_anchor(&c, index);
+        }
+    });
+    wire_many(model, ctx);
+    let c = ctx.clone();
+    model.on_generate_steps(move |name, start, step, count, indices, anchor, linked| {
+        if crate::editor::settle_typed(&c) {
+            generate_steps(
+                &c,
+                &LadderForm {
+                    name_prefix: &name,
+                    start_angle: &start,
+                    angle_step: &step,
+                    count: &count,
+                    indices: &indices,
+                    anchor: &anchor,
+                    linked,
+                },
+            );
+        }
+    });
+    let c = ctx.clone();
+    model.on_mirror_to_other_block(move |index, suffix| {
+        if crate::editor::settle_typed(&c) {
+            mirror_to_other_block(&c, index, &suffix);
+        }
+    });
+    let c = ctx.clone();
+    model.on_solve(move || {
+        if crate::editor::settle_typed(&c) {
+            solve(&c);
+        }
+    });
     let c = ctx.clone();
     model.on_set_auto_solve_budget_ms(move |budget_ms| set_auto_solve_budget(&c, budget_ms));
     super::edit_add::wire(model, ctx);
+}
+
+/// Wires the callbacks that change several tiers at once.
+fn wire_many(model: &TierTableModel<'_>, ctx: &Ctx) {
+    let c = ctx.clone();
+    model.on_delete_selected(move || {
+        if crate::editor::settle_typed(&c) {
+            delete_selected(&c);
+        }
+    });
+    let c = ctx.clone();
+    model.on_remove_multi(move || {
+        if crate::editor::settle_typed(&c) {
+            remove_multi(&c);
+        }
+    });
+    let c = ctx.clone();
+    model.on_adopt_all(move || {
+        if crate::editor::settle_typed(&c) {
+            adopt_many(&c, false);
+        }
+    });
+    let c = ctx.clone();
+    model.on_adopt_selected(move || {
+        if crate::editor::settle_typed(&c) {
+            adopt_many(&c, true);
+        }
+    });
 }

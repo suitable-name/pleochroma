@@ -1,0 +1,72 @@
+export enum KeyboardHolder { control, line, text, popup, nothing }
+
+export global KeyboardModel {
+    callback holder() -> KeyboardHolder;
+    // Moves the keyboard to the next focus stop (true) or the previous one, as Tab and
+    // Shift+Tab do. In an open popup the walk stays in the popup and wraps.
+    callback step(bool);
+    // Whether a context menu (Cut, Copy, Paste) is open. It has the keyboard for the moment and
+    // gives it back: a field that ends when it loses the keyboard must not end for it.
+    callback context_menu() -> bool;
+
+    in-out property <int> home_call: 0;
+    in-out property <int> home_layer: -1;
+    in-out property <int> aside_call: 0;
+    in-out property <bool> shown: true;
+    in-out property <bool> enter_taken: false;
+    in-out property <int> enter_layer: -1;
+
+    public function call_home_from(layer: int) {
+        root.home_layer = layer;
+        root.home_call += 1;
+    }
+
+    public function call_home() {
+        root.call_home_from(-1);
+    }
+
+    public function typing() -> bool {
+        let held = root.holder();
+        return held == KeyboardHolder.line || held == KeyboardHolder.text;
+    }
+
+    public function take_enter() {
+        root.enter_taken = true;
+    }
+
+    pure public function chord(event: KeyEvent, letter: string, shift: bool) -> bool {
+        return (event.modifiers.control || event.modifiers.meta)
+            && !event.modifiers.alt
+            && event.modifiers.shift == shift
+            && event.text.to-lowercase() == letter;
+    }
+}
+
+export component KeyboardSurface inherits FocusScope {
+    in property <int> layer: 0;
+    in property <bool> takes_home: true;
+    callback came_home();
+
+    private property <int> home_call: KeyboardModel.home_call;
+    changed home_call => {
+        if root.takes_home && root.layer >= KeyboardModel.home_layer {
+            KeyboardModel.home_layer = root.layer;
+            self.focus();
+            root.came_home();
+        }
+    }
+}
+
+export component KeyboardWatch {
+    in property <bool> at_rest;
+
+    Timer {
+        interval: 100ms;
+        running: KeyboardModel.shown && !root.at_rest;
+        triggered => {
+            if KeyboardModel.holder() == KeyboardHolder.nothing {
+                KeyboardModel.call_home();
+            }
+        }
+    }
+}

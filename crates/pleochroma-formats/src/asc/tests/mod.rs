@@ -15,5 +15,6 @@ mod header_and_tier_parsing;
 mod header_validation_errors;
 mod meet_instruction;
 mod round_trip;
+mod tier_checked;
 mod tier_quirks;
 mod write_safety;

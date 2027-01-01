@@ -1,0 +1,48 @@
+import { RoughPill } from "../components/rough_planner/fields.slint";
+import { ReportRow } from "../components/locate/photo_canvas.slint";
+import { StepTitle, Note, Rows } from "../components/rough_colour/parts.slint";
+import { ImportSlot } from "../components/rough_colour/types.slint";
+import { PhotoFilesRow } from "../components/rough_colour/photo_files_row.slint";
+
+export component ColourPhotosStep inherits VerticalLayout {
+    in property <bool> busy;
+    in property <string> busy_reason;
+    in property <[ImportSlot]> slots;
+    in property <[ReportRow]> consistency_rows;
+
+    callback use_locate_photos();
+    callback load_file(int, int);
+    callback clear_view_files(int);
+    callback clear_frames(int, int);
+    callback prepare();
+
+    spacing: 6px;
+    StepTitle { text: "PHOTOS PER VIEW"; }
+    Note { text: "Load the stone photo and its white frame for each view, a dark frame if you have one, and optionally a second, shorter exposure. RAW, TIFF, PNG and JPEG are read; files are never copied."; }
+    RoughPill {
+        text: "Use the Photos of the Locate Window";
+        hint: "Take the stone photos already loaded in the Locate Inclusion from Photos window.";
+        enabled: !root.busy;
+        reason: root.busy_reason;
+        clicked => { root.use_locate_photos(); }
+    }
+    for slot[i] in root.slots: PhotoFilesRow {
+        slot: slot;
+        busy: root.busy;
+        load(kind) => { root.load_file(i, kind); }
+        clear => { root.clear_view_files(i); }
+        clear_frames(kind) => { root.clear_frames(i, kind); }
+    }
+    HorizontalLayout {
+        alignment: start;
+        RoughPill {
+            text: "Prepare Photos";
+            hint: "Decode, calibrate and mask every complete view. This reads the photos and can take a minute.";
+            active: true;
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => { root.prepare(); }
+        }
+    }
+    Rows { rows: root.consistency_rows; }
+}

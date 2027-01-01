@@ -1,0 +1,41 @@
+[package]
+name = "pleochroma-text"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+description = "Text that Pleochroma draws itself and that must look the same on every machine: Noto Sans Regular and Bold compiled in, shaping, measuring, drawing and font subsets."
+# The Rust code is MIT like the rest of the workspace. The font files in `fonts/` are under the
+# SIL Open Font License 1.1 (`fonts/OFL.txt`).
+license = "MIT AND OFL-1.1"
+repository = { workspace = true }
+homepage = { workspace = true }
+documentation = "https://docs.rs/pleochroma-text"
+keywords = ["gemstone", "font", "text", "noto"]
+categories = ["rendering", "text-processing"]
+publish = { workspace = true }
+readme = "README.md"
+# `fonts/**` must be in the package: the sources include the files at compile time, and the
+# license asks that its text travels with them.
+include = ["fonts/**", "src/**", "README.md"]
+
+[dependencies]
+# Font parsing and metrics; the shared parser and types of the libraries below.
+read-fonts = { workspace = true }
+font-types = { workspace = true }
+skrifa = { workspace = true }
+# Shaping: GSUB, kerning and mark positioning.
+harfrust = { workspace = true }
+# Anti-aliased glyph coverage from outlines.
+zeno = { workspace = true }
+# The font face written for the HTML sheet (cmap and table assembly).
+write-fonts = { workspace = true }
+# The glyph subset with renumbered glyph ids (no variable-font support, see the root manifest).
+subsetter = { workspace = true }
+
+[dev-dependencies]
+# The source-tree rules that `tests/rules.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
+
+[lints]
+workspace = true

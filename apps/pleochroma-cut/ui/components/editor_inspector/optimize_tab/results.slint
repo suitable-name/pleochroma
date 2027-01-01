@@ -1,0 +1,219 @@
+import { FollowCheck } from "../../follow_controls.slint";
+import { Theme } from "../../../theme.slint";
+import { TiltWindows } from "../../../models/tilt_windows.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { CompareModel } from "../../../models/compare.slint";
+import { GuideModel } from "../../../models/guide.slint";
+import { OptimizeModel, OptimizeRunState } from "../../../models/optimize.slint";
+import { ChangeList } from "change_list.slint";
+import { WarningLine } from "../../warning_line.slint";
+import { TipButton } from "../../compact_controls.slint";
+import { WrapNote } from "../wrap_note.slint";
+import { CandidateRowView } from "../candidate_row.slint";
+import { KitSection } from "../../kit/kit.slint";
+import { R3Wide, R3Link } from "../../kit/r3c.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The results of a run: the starting stone and the ranked candidates, the picked candidate with
+// Preview, Compare and Apply, its figures, the changed tiers and the Explore Paths offer.
+export component OptimizeResults inherits VerticalLayout {
+    // `false` while the worked-example guide locks the tab.
+    in property <bool> unlocked;
+    // The run's own report is open. The tab keeps it: the status box above reads it, and it
+    // survives a new run.
+    in-out property <bool> details_open;
+
+    // Picks a row of the candidate list: -1 is the starting stone (preview off), anything else a
+    // candidate (preview on). Shared by a click and the Up and Down keys.
+    function pick(index: int) {
+        // A run the design has moved past offers no pick: the stale line says why. The verdict
+        // is Rust's (`OptimizeModel.results_stale`); this file holds no rule of its own.
+        if OptimizeModel.results_stale {
+            return;
+        }
+        OptimizeModel.select_candidate(index);
+        EditorModel.optimize_preview_toggled(index >= 0);
+    }
+
+    spacing: 6px;
+
+    KitSection {
+        label: "RESULTS";
+        Rectangle { horizontal-stretch: 1; }
+        if OptimizeModel.run_state == OptimizeRunState.found && EditorModel.optimize_status != "": VerticalLayout {
+            alignment: center;
+            R3Link {
+                text: root.details_open ? "Hide details" : "Details";
+                hint: "What the last run found: evaluations, starts, time and what the polish added.";
+                clicked => { root.details_open = !root.details_open; }
+            }
+        }
+    }
+    if OptimizeModel.results_stale: WarningLine {
+        text: "The design changed after this run. Run Optimize again to apply a candidate.";
+        font_size: 9px;
+    }
+    // The list is one Tab stop; Up and Down pick the row above or below, like a click.
+    list_focus := FocusScope {
+        enabled: root.unlocked;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Optimize Candidates";
+        accessible-description: "Up and Down pick the starting stone or a candidate. The picked candidate is previewed.";
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.DownArrow {
+                if OptimizeModel.selected_candidate < OptimizeModel.candidate_rows.length - 1 {
+                    root.pick(OptimizeModel.selected_candidate + 1);
+                }
+                return accept;
+            } else if event.text == Key.UpArrow {
+                if OptimizeModel.selected_candidate >= 0 {
+                    root.pick(OptimizeModel.selected_candidate - 1);
+                }
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            spacing: 6px;
+            CandidateRowView {
+                item: OptimizeModel.baseline_row;
+                selected: OptimizeModel.selected_candidate < 0;
+                ringed: list_focus.has-focus && OptimizeModel.selected_candidate < 0;
+                active: root.unlocked && !OptimizeModel.results_stale;
+                clicked => {
+                    list_focus.focus();
+                    root.pick(-1);
+                }
+            }
+            for candidate_row[index] in OptimizeModel.candidate_rows: CandidateRowView {
+                item: candidate_row;
+                selected: OptimizeModel.selected_candidate == index;
+                ringed: list_focus.has-focus && OptimizeModel.selected_candidate == index;
+                active: root.unlocked && !OptimizeModel.results_stale;
+                clicked => {
+                    list_focus.focus();
+                    root.pick(index);
+                }
+            }
+        }
+    }
+
+    // --- The picked candidate: Preview, Compare and Apply first, then its figures and the
+    // tiers it changes ---
+    if OptimizeModel.selected_candidate >= 0: VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            // Shows the picked candidate's geometry in the shared viewport before
+            // Apply; picking a row turns it on.
+            preview_check := FollowCheck {
+                text: "Preview";
+                checked: OptimizeModel.previewing;
+                enabled: root.unlocked && EditorModel.optimize_can_apply;
+                hint: "Show the picked candidate in the picture so you can look at it before you apply it.";
+                reason: root.unlocked ? "The design changed after this run. Run Optimize again." : GuideModel.locked_hint;
+                toggled(on) => {
+                    if CompareModel.optimizer_inline_open { CompareModel.close(); }
+                    EditorModel.optimize_preview_toggled(on);
+                }
+            }
+            // Opens the comparison of the picked candidate in place of the picture; its button
+            // Apply This Candidate runs `EditorModel.optimize_apply()`.
+            TipButton {
+                enabled: root.unlocked && EditorModel.optimize_can_apply;
+                text: "Compare...";
+                hint: "Compare this candidate in the editor: side by side, with a split\nslider, or as an overlay, with optical figures and tilt averages.";
+                clicked => { CompareModel.open_optimize(); }
+            }
+        }
+        // Only enabled while there is a real, current (not stale) candidate to commit.
+        // Goes through `History::apply`, never a direct mutation, so it is one undoable
+        // step like every other edit.
+        R3Wide {
+            enabled: root.unlocked && EditorModel.optimize_can_apply;
+            text: "Apply This Candidate";
+            hint: "Commit the picked candidate as one undoable edit.\nTiers that follow a relation move with it.";
+            h: 38px;
+            clicked => { EditorModel.optimize_apply(); }
+        }
+        // Per-component before/after: windowing, extinction, tilt brilliance and yield
+        // loss each get their own row, with the blended score last, rather than one
+        // number that could hide a trade-off.
+        // The predicted face-up color before and after, as the screen shows that light.
+        if OptimizeModel.tone_swatches.has: Rectangle {
+            height: 16px;
+            Tooltip { TooltipText { text: @markdown("The predicted color of the light the stone returns face-up, before\nand after, under the grading tray, the light every optimization rates\nwith. Shown as your screen shows that light (white-balanced like the\ntraced picture)."); } }
+            HorizontalLayout {
+                spacing: 4px;
+                Text { text: "Face-Up Color"; font-size: 10px; color: Theme.text-secondary; vertical-alignment: center; accessible-role: AccessibleRole.text; }
+                Rectangle { width: 14px; Rectangle { width: 14px; height: 14px; y: (parent.height - self.height) / 2; border-radius: 3px; background: OptimizeModel.tone_swatches.before; } }
+                Text { text: "->"; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; }
+                Rectangle { width: 14px; Rectangle { width: 14px; height: 14px; y: (parent.height - self.height) / 2; border-radius: 3px; background: OptimizeModel.tone_swatches.after; } }
+                Text { text: OptimizeModel.tone_swatches.before_text + " -> " + OptimizeModel.tone_swatches.after_text; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.text; }
+                Text { horizontal-stretch: 1; text: OptimizeModel.tone_swatches.lighting; font-size: 9px; color: Theme.text-muted; overflow: elide; vertical-alignment: center; accessible-role: AccessibleRole.text; }
+            }
+        }
+        if EditorModel.optimize_result_rows.length > 0: VerticalLayout {
+            spacing: 2px;
+            for row in EditorModel.optimize_result_rows: HorizontalLayout {
+                spacing: 4px;
+                Text { horizontal-stretch: 1; text: row.label; font-size: 11px; color: Theme.text-secondary; overflow: elide; accessible-role: AccessibleRole.text; }
+                Text { text: row.before; font-size: 11px; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+                Text { text: "->"; font-size: 11px; color: Theme.text-muted; }
+                Text {
+                    text: (row.direction > 0 ? "▲ " : (row.direction < 0 ? "▼ " : "")) + row.after;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: row.direction > 0 ? Theme.accent-emerald
+                        : (row.direction < 0 ? Theme.accent-ruby : Theme.text-primary);
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+            // Says how the pattern rows at the end of the table are rated; empty while
+            // they are not shown (they wait for the measurement).
+            if OptimizeModel.result_note != "": WrapNote {
+                text: OptimizeModel.result_note;
+                font_size: 9px;
+            }
+        }
+        // Which tiers the picked candidate would change, and by how much.
+        if EditorModel.optimize_change_rows.length > 0: ChangeList { }
+        // Why there is no list of changed tiers.
+        if OptimizeModel.change_note != "": WrapNote {
+            text: OptimizeModel.change_note;
+            font_size: 10px;
+        }
+    }
+    // How to read the cards above.
+    WrapNote {
+        text: "Windowing (Wind.), tilt brilliance (Bril., all tilts to " + TiltWindows.scored + "), extinction (Ext.) and yield loss as percentages. ▲ green beats the starting stone, ▼ red is worse. Tone is the face-up lightness L* with its predicted color. Click a card to preview it.";
+        font_size: 10px;
+    }
+    // --- The offer after a run that found nothing or little: opens Paths, never by itself ---
+    if OptimizeModel.paths_offer != "" && !OptimizeModel.results_stale: Rectangle {
+        background: Theme.bg-input;
+        border-radius: Theme.radius-sm;
+        border-width: 1px;
+        border-color: Theme.accent-emerald;
+        VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            WrapNote {
+                text: OptimizeModel.paths_offer;
+                font_size: 10px;
+                ink: Theme.accent-emerald;
+            }
+            HorizontalLayout {
+                R3Link {
+                    text: "Explore Paths";
+                    hint: "Tries structural changes the Optimize search cannot make, and keeps the ones that can be cut.";
+                    reason: GuideModel.locked_hint;
+                    enabled: root.unlocked;
+                    clicked => { OptimizeModel.explore_paths_clicked(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+}

@@ -328,23 +328,45 @@ fn a_convex_mesh_with_an_unreferenced_vertex_inside_is_the_hull_of_all_its_point
 /// The noise moves the three notch walls by less than this, either way.
 const NOISE_JITTER_MM: f64 = 0.8;
 
+/// The whole plan of the noisy scanned C on a small table (`TEST_PIECE_CAP`): where the
+/// stones stand does not depend on the resolution, so every assertion of the full plan but the
+/// volume ratio at its end holds here in the default suite.
 #[test]
-#[ignore = "slow rough-planner test (over 60 s on the default grid); run with --ignored. The small-grid sibling below checks every assertion but the volume ratio at the end"]
+fn a_noisy_scanned_notch_still_holds_stones_beside_it_and_none_in_it_on_a_small_table() {
+    check_noisy_notch_plan(Some(TEST_PIECE_CAP));
+}
+
+#[test]
+#[ignore = "slow rough-planner test (over 60 s on the default grid); run with --ignored. The small-table form above runs the same body without the volume ratio at the end"]
 fn a_noisy_scanned_notch_still_holds_stones_beside_it_and_none_in_it() {
-    let (points, tris) = noisy_c_shape(2, NOISE_JITTER_MM);
-    // The default grid: this test is about the whole plan, so it does not use `run`'s small
-    // table.
-    let default_plan = |model: &RoughModel| {
-        let settings = settings_with(3, 0.3, 0.2, 1.0);
-        let (designs, hulls) = (designs(), hulls());
-        let input = PlanInput {
-            model,
-            settings: &settings,
-            designs: &designs,
-            hulls: &hulls,
-        };
-        plan(&input, &mut |_| true).expect("not cancelled")
+    check_noisy_notch_plan(None);
+}
+
+/// The plan of `model` as the application runs it (`None`: the default grid) or on a table of at
+/// most `piece_cap` entries.
+fn plan_of(model: &RoughModel, piece_cap: Option<usize>) -> Vec<RoughLayout> {
+    let settings = settings_with(3, 0.3, 0.2, 1.0);
+    let (designs, hulls) = (designs(), hulls());
+    let input = PlanInput {
+        model,
+        settings: &settings,
+        designs: &designs,
+        hulls: &hulls,
     };
+    piece_cap
+        .map_or_else(
+            || plan(&input, &mut |_| true),
+            |cap| plan_with_piece_cap(&input, cap, &mut |_| true),
+        )
+        .expect("not cancelled")
+}
+
+/// The body of the two whole-plan tests of the noisy notch: no stone leaves the scanned solid or
+/// reaches past the noise band, some stone stands beside the notch, and on the default grid the
+/// noise costs a little clearance, not the whole arm.
+fn check_noisy_notch_plan(piece_cap: Option<usize>) {
+    let (points, tris) = noisy_c_shape(2, NOISE_JITTER_MM);
+    let default_plan = |model: &RoughModel| plan_of(model, piece_cap);
     let model = RoughModel::new(import_parts(&points, &tris), Vec::new());
     let mesh = model.mesh().expect("the noisy C is still not convex");
     let layouts = default_plan(&model);
@@ -352,7 +374,7 @@ fn a_noisy_scanned_notch_still_holds_stones_beside_it_and_none_in_it() {
     let placed: usize = layouts.iter().map(RoughLayout::stone_count).sum();
     assert!(placed > 0, "no stone was placed beside the notch");
     // Where a wall bulges into the nominal notch there is material, and a stone may stand in
-    // it: the nominal notch box cannot tell that from a stone in air (the run of 2026-11-22
+    // it: the nominal notch box cannot tell that from a stone in air (a run
     // counted 17 stones inside it). What no stone may do is leave the scanned solid, or reach
     // past the noise band into the notch.
     let hulls = hulls();
@@ -394,14 +416,19 @@ fn a_noisy_scanned_notch_still_holds_stones_beside_it_and_none_in_it() {
             .map(|l| l.total_volume_mm3)
             .fold(0.0, f64::max)
     };
-    // The noise costs a little clearance, not the whole arm.
-    assert!(
-        best(&layouts) > 0.5 * best(&default_plan(&c_model())),
-        "{}",
-        best(&layouts)
-    );
+    // The noise costs a little clearance, not the whole arm. On a small table a cell is as
+    // coarse as the noise, so the ratio is only checked on the default grid.
+    if piece_cap.is_none() {
+        assert!(
+            best(&layouts) > 0.5 * best(&default_plan(&c_model())),
+            "{}",
+            best(&layouts)
+        );
+    }
 }
 
+/// The same property as the whole plan of the noisy C, on a 3 x 3 x 3 grid of the
+/// positional DP alone.
 #[test]
 fn a_noisy_scanned_notch_keeps_stones_beside_it_and_none_in_it_on_a_small_grid() {
     // The fast sibling of the full plan above: the same noisy fixture and cutting-plane rows

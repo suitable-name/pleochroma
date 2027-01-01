@@ -4,29 +4,47 @@
 //!
 //! 1. the sensor values are scaled `(v - black) / (white - black)` with the per-position black
 //!    and white levels of the file;
-//! 2. a Bayer mosaic is demosaiced by plain **bilinear interpolation**: a missing colour at a
-//!    pixel is the mean of the samples of that colour in the 3 by 3 neighbourhood that lie
+//! 2. a Bayer mosaic is demosaiced by plain **bilinear interpolation**: a missing color at a
+//!    pixel is the mean of the samples of that color in the 3 by 3 neighborhood that lie
 //!    inside the image;
 //! 3. the crop area the file recommends (else the active area) is cut out;
-//! 4. nothing else: no white balance, no colour matrix, no tone curve. The pixels are
-//!    camera-native linear RGB, and the file's colour data go to [`CameraColour`].
+//! 4. nothing else: no white balance, no color matrix, no tone curve. The pixels are
+//!    camera-native linear RGB, and the file's color data go to [`CameraColour`].
 //!
-//! Only 2 by 2 Bayer sensors (and files that already hold three colours per pixel) are
-//! supported. Other mosaics (X-Trans) and four-colour sensors are refused with
+//! Only 2 by 2 Bayer sensors (and files that already hold three colors per pixel) are
+//! supported. Other mosaics (X-Trans) and four-color sensors are refused with
 //! [`PhotometryError::Unsupported`].
 
 use std::path::Path;
 
+use pleochroma::cast::f64_to_f32;
 use rawler::{
     decoders::RawDecodeParams,
+    imgop::xyz::Illuminant,
     rawimage::{RawImage, RawPhotometricInterpretation},
     rawsource::RawSource,
 };
 
 use super::{
     demosaic::demosaic_bilinear,
-    linear::{CameraColour, CaptureMeta, ColourMatrix, LinearImage, PhotometryError, SourceKind},
+    linear::{
+        CameraColour, CaptureMeta, LinearImage, PhotometryError, SourceKind, check_photo_size,
+    },
 };
+use crate::rough_plan::camera_spectral::invert3;
+
+/// The illuminants of a color matrix in the order they are taken: daylight first, D65 before
+/// the others because every camera table has it.
+const PREFERRED: [Illuminant; 8] = [
+    Illuminant::D65,
+    Illuminant::D55,
+    Illuminant::D75,
+    Illuminant::D50,
+    Illuminant::Daylight,
+    Illuminant::C,
+    Illuminant::B,
+    Illuminant::A,
+];
 
 fn rawler_error(error: impl std::fmt::Display) -> PhotometryError {
     PhotometryError::Decode(error.to_string())
@@ -42,7 +60,14 @@ fn rawler_error(error: impl std::fmt::Display) -> PhotometryError {
 /// [`PhotometryError::Decode`] when rawler refuses the file, [`PhotometryError::Unsupported`]
 /// for a sensor layout this module does not demosaic.
 pub fn decode_raw_file(path: &Path) -> Result<LinearImage, PhotometryError> {
-    std::panic::catch_unwind(|| decode_raw_file_inner(path)).unwrap_or_else(|_| {
+    contain_panics(|| decode_raw_file_inner(path))
+}
+
+/// Runs a RAW decode and turns a panic inside it into [`PhotometryError::Decode`].
+pub(super) fn contain_panics(
+    decode: impl FnOnce() -> Result<LinearImage, PhotometryError> + std::panic::UnwindSafe,
+) -> Result<LinearImage, PhotometryError> {
+    std::panic::catch_unwind(decode).unwrap_or_else(|_| {
         Err(PhotometryError::Decode(
             "the RAW decoder failed on this file".to_owned(),
         ))
@@ -51,13 +76,18 @@ pub fn decode_raw_file(path: &Path) -> Result<LinearImage, PhotometryError> {
 
 fn decode_raw_file_inner(path: &Path) -> Result<LinearImage, PhotometryError> {
     let source = RawSource::new(path).map_err(rawler_error)?;
-    let decoder = rawler::get_decoder(&source).map_err(rawler_error)?;
+    decode_raw_source(&source)
+}
+
+/// Decodes a RAW or DNG file that is already open or held in memory.
+pub(super) fn decode_raw_source(source: &RawSource) -> Result<LinearImage, PhotometryError> {
+    let decoder = rawler::get_decoder(source).map_err(rawler_error)?;
     let params = RawDecodeParams::default();
     let raw = decoder
-        .raw_image(&source, &params, false)
+        .raw_image(source, &params, false)
         .map_err(rawler_error)?;
     let mut meta = capture_meta_of(&raw);
-    if let Ok(metadata) = decoder.raw_metadata(&source, &params) {
+    if let Ok(metadata) = decoder.raw_metadata(source, &params) {
         let exif = &metadata.exif;
         meta.exposure_time_s = exif
             .exposure_time
@@ -85,23 +115,35 @@ fn capture_meta_of(raw: &RawImage) -> CaptureMeta {
     }
 }
 
-/// The camera's own colour data from a decoded RAW.
-fn colour_of(raw: &RawImage) -> CameraColour {
-    let mut color_matrices: Vec<ColourMatrix> = raw
-        .color_matrix
-        .iter()
-        .map(|(illuminant, values)| ColourMatrix {
-            illuminant: u16::from(*illuminant),
-            xyz_to_camera: values.clone(),
-        })
-        .collect();
-    color_matrices.sort_by_key(|m| m.illuminant);
-    CameraColour {
-        as_shot_wb: raw.wb_coeffs,
-        xyz_to_cam: raw.xyz_to_cam,
-        camera_to_xyz: raw.cam_to_xyz(),
-        color_matrices,
+/// The camera's own color data, or `None` when the file has no usable matrix.
+fn colour_of(raw: &RawImage) -> Option<CameraColour> {
+    // The map has no order of its own, so the fallback takes the smallest illuminant.
+    let flat = raw
+        .color_matrix_find_first(PREFERRED)
+        .map(|(_, matrix)| matrix)
+        .or_else(|| {
+            raw.color_matrix
+                .iter()
+                .min_by_key(|(illuminant, _)| **illuminant)
+                .map(|(_, matrix)| matrix.clone())
+        })?;
+    if flat.len() != 9 || !flat.iter().all(|value| value.is_finite()) {
+        return None;
     }
+    // The rows are red, green and blue of XYZ to camera.
+    let xyz_to_camera: [[f64; 3]; 3] = std::array::from_fn(|row| {
+        std::array::from_fn(|column| f64::from(flat[row * 3 + column]))
+    });
+    let inverse = invert3(&xyz_to_camera).ok()?;
+    Some(CameraColour {
+        camera_to_xyz: std::array::from_fn(|row| {
+            std::array::from_fn(|column| {
+                inverse[row]
+                    .get(column)
+                    .map_or(0.0, |&value| f64_to_f32(value))
+            })
+        }),
+    })
 }
 
 /// The value of a level list at sample position `index`; the last entry when the list is
@@ -129,8 +171,10 @@ fn bayer_levels(levels: &[f32]) -> [f32; 4] {
 /// # Errors
 ///
 /// [`PhotometryError::Unsupported`] for sensors other than a 2 by 2 Bayer mosaic or
-/// three-colour data; [`PhotometryError::Invalid`] for inconsistent sizes.
+/// three-color data; [`PhotometryError::Invalid`] for inconsistent sizes;
+/// [`PhotometryError::TooLarge`] above [`MAX_PHOTO_PIXELS`](super::MAX_PHOTO_PIXELS) pixels.
 pub fn linear_from_raw(raw: &RawImage) -> Result<LinearImage, PhotometryError> {
+    check_photo_size(raw.width, raw.height)?;
     let (width, height, cpp) = (raw.width, raw.height, raw.cpp);
     let data = raw.data.as_f32();
     let expected = width
@@ -202,7 +246,7 @@ pub fn linear_from_raw(raw: &RawImage) -> Result<LinearImage, PhotometryError> {
     let mut image = LinearImage::from_pixels(width, height, pixels, SourceKind::Raw)?;
     image.non_linear_source = false;
     image.demosaiced = demosaiced;
-    image.colour = Some(colour_of(raw));
+    image.colour = colour_of(raw);
     Ok(crop_to_recommended_area(image, raw))
 }
 

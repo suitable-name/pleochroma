@@ -3,99 +3,77 @@
 //! equivalence checks, and material-class kernel specialisation.
 
 use pleochroma::{
-    geometry::{StandardGemCuts, tool::StoneGeometry},
-    optics::raytracer::environment::{LightingPreset, TrayMirror, tray_plane_y},
-    renderer::gpu::{GpuContext, estimator_check},
+    optics::raytracer::environment::LightingPreset,
+    renderer::gpu::{GpuContext, estimator_check, self_check_error::SelfCheck},
 };
 
-#[cfg(not(feature = "stone-shadow"))]
-use crate::summary::{NO_STONE_SHADOW, record_skipped};
 use crate::{
+    checks::{LightingChecks, brilliant_tray_mirror},
     common::{new_frame_renderer, report_image_comparison_material},
-    summary::record_check,
+    summary::{Recorder, record_check, run_or_skip_stone_shadow},
 };
 
 /// Tier 3 image comparisons for the lighting models. Returns whether every check passed.
-pub fn run_lighting_model_checks(ctx: &GpuContext) -> bool {
+pub fn run_lighting_model_checks(rec: &mut Recorder, gpu: &dyn LightingChecks) -> SelfCheck<bool> {
     println!();
     println!("== Lighting models: Tier 3 statistical image comparisons ==");
     let iso_passed = report_image_comparison_material(
+        rec,
         &format!("Diamond, {}", LightingPreset::IsoHemisphere.label()),
-        &estimator_check::run_image_comparison_iso_hemisphere(ctx),
+        &gpu.iso_hemisphere()?,
     );
     let light_tent_passed = report_image_comparison_material(
+        rec,
         &format!("Diamond, {}", LightingPreset::LightTent.label()),
-        &estimator_check::run_image_comparison_light_tent(ctx),
+        &gpu.light_tent()?,
     );
     let daylight_dome_passed = report_image_comparison_material(
+        rec,
         &format!("Diamond, {}", LightingPreset::DaylightDome.label()),
-        &estimator_check::run_image_comparison_daylight_dome(ctx),
+        &gpu.daylight_dome()?,
     );
     let daylight_sun_passed = report_image_comparison_material(
+        rec,
         &format!("Diamond, {}", LightingPreset::DaylightSun.label()),
-        &estimator_check::run_image_comparison_daylight_sun(ctx),
+        &gpu.daylight_sun()?,
     );
     let daylight_sun_frosted_passed = report_image_comparison_material(
+        rec,
         &format!(
             "Diamond, frosted girdle, {} (sun NEE + MIS)",
             LightingPreset::DaylightSun.label()
         ),
-        &estimator_check::run_image_comparison_daylight_sun_frosted_girdle(ctx),
+        &gpu.daylight_sun_frosted_girdle()?,
     );
     let aset_passed = report_image_comparison_material(
+        rec,
         &format!("Diamond, {}", LightingPreset::Aset.label()),
-        &estimator_check::run_image_comparison_aset(ctx),
+        &gpu.aset()?,
     );
     let glare_zero_passed = report_image_comparison_material(
+        rec,
         "Diamond, Daylight D65, surface glare 0.0",
-        &estimator_check::run_image_comparison_surface_glare(ctx, 0.0),
+        &gpu.surface_glare(0.0)?,
     );
     let glare_half_passed = report_image_comparison_material(
+        rec,
         "Diamond, Daylight D65, surface glare 0.5",
-        &estimator_check::run_image_comparison_surface_glare(ctx, 0.5),
+        &gpu.surface_glare(0.5)?,
     );
-    #[cfg(feature = "stone-shadow")]
-    let shadow_passed = report_image_comparison_material(
+    let shadow_passed = run_or_skip_stone_shadow(
+        rec,
         "Diamond, Stone Shadow",
-        &estimator_check::run_image_comparison_tray_shadow(
-            ctx,
-            &pleochroma::renderer::gpu::environment_check::build_tray_shadow_check_map(),
-        ),
-    );
-    #[cfg(not(feature = "stone-shadow"))]
-    let shadow_passed = {
-        record_skipped("Diamond, Stone Shadow", NO_STONE_SHADOW);
-        true
-    };
-    // The mirror plane is the stone's tray plane (the culet), which every gpu build computes,
-    // so this check does not need `stone-shadow`.
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let plane_y = tray_plane_y(StoneGeometry::planes_only(&planes))
-        .expect("the standard round brilliant bounds a closed solid");
-    let mirror = TrayMirror::new(plane_y, 0.04).expect("a finite plane and a positive reflectance");
-    let mirror_passed = report_image_comparison_material(
-        "Diamond, Tray Reflection 4 %",
-        &estimator_check::run_image_comparison_tray_mirror(ctx, mirror, None),
-    );
-    // Its own line, so a failing mirror-only comparison still prints this one. The shadow map
-    // comes from `build_tray_shadow_check_map` (`stone-shadow`), and the mirror sits on the
-    // map's plane, as in production.
-    #[cfg(feature = "stone-shadow")]
-    let mirror_shadow_passed = {
-        let map = pleochroma::renderer::gpu::environment_check::build_tray_shadow_check_map();
-        let on_map_plane = TrayMirror::new(map.plane_y(), 0.04)
-            .expect("a finite plane and a positive reflectance");
-        report_image_comparison_material(
-            "Diamond, Tray Reflection 4 % with Stone Shadow",
-            &estimator_check::run_image_comparison_tray_mirror(ctx, on_map_plane, Some(&map)),
-        )
-    };
-    #[cfg(not(feature = "stone-shadow"))]
-    let mirror_shadow_passed = {
-        record_skipped("Diamond, Tray Reflection + Stone Shadow", NO_STONE_SHADOW);
-        true
-    };
-    iso_passed
+        gpu.stone_shadow(),
+        |rec, shadow| {
+            Ok(report_image_comparison_material(
+                rec,
+                "Diamond, Stone Shadow",
+                &shadow.image()?,
+            ))
+        },
+    )?;
+    let (mirror_passed, mirror_shadow_passed) = run_tray_mirror_checks(rec, gpu)?;
+    Ok(iso_passed
         && shadow_passed
         && mirror_passed
         && mirror_shadow_passed
@@ -105,7 +83,35 @@ pub fn run_lighting_model_checks(ctx: &GpuContext) -> bool {
         && daylight_sun_frosted_passed
         && aset_passed
         && glare_zero_passed
-        && glare_half_passed
+        && glare_half_passed)
+}
+
+/// The tray-mirror image comparisons: the mirror alone, then the mirror with the stone shadow.
+/// Returns whether each of the two passed.
+fn run_tray_mirror_checks(rec: &mut Recorder, gpu: &dyn LightingChecks) -> SelfCheck<(bool, bool)> {
+    // The mirror plane is the stone's tray plane (the culet), which every gpu build computes,
+    // so this check does not need `stone-shadow`.
+    let mirror_passed = report_image_comparison_material(
+        rec,
+        "Diamond, Tray Reflection 4 %",
+        &gpu.tray_mirror(brilliant_tray_mirror())?,
+    );
+    // Its own line, so a failing mirror-only comparison still prints this one. The shadow map
+    // comes from `build_tray_shadow_check_map` (`stone-shadow`), and the mirror sits on the
+    // map's plane, as in production.
+    let mirror_shadow_passed = run_or_skip_stone_shadow(
+        rec,
+        "Diamond, Tray Reflection + Stone Shadow",
+        gpu.stone_shadow(),
+        |rec, shadow| {
+            Ok(report_image_comparison_material(
+                rec,
+                "Diamond, Tray Reflection 4 % with Stone Shadow",
+                &shadow.mirror_image()?,
+            ))
+        },
+    )?;
+    Ok((mirror_passed, mirror_shadow_passed))
 }
 
 /// The production frame renderer's own check: a chunked dispatch (`pixel_offset != 0`).
@@ -115,13 +121,18 @@ pub fn run_lighting_model_checks(ctx: &GpuContext) -> bool {
 /// for why that matters. Builds its own `GpuFrameRenderer` rather than reusing the
 /// harness's `GpuContext`, because owning the device and pipeline across frames is part
 /// of what this checks.
-pub fn run_chunk_check() -> bool {
+pub fn run_chunk_check(rec: &mut Recorder) -> SelfCheck<bool> {
     println!();
     println!("== Production frame renderer: chunked dispatch ==");
-    match new_frame_renderer() {
+    match new_frame_renderer(rec) {
         Ok(mut renderer) => {
-            let r = pleochroma::renderer::gpu::frame::run_chunk_equivalence(&mut renderer);
-            let passed = record_check("chunked dispatch, bit-exact", r.total_pixels, r.passed());
+            let r = pleochroma::renderer::gpu::frame::run_chunk_equivalence(&mut renderer)?;
+            let passed = record_check(
+                rec,
+                "chunked dispatch, bit-exact",
+                r.total_pixels,
+                r.passed(),
+            );
             println!(
                 "[Chunking] one dispatch vs {} chunks, bit-exact ... {}",
                 r.chunks_forced,
@@ -131,11 +142,11 @@ pub fn run_chunk_check() -> bool {
                 "  {} / {} pixels differ, max |delta| = {:e}",
                 r.differing_pixels, r.total_pixels, r.max_abs_diff
             );
-            passed
+            Ok(passed)
         }
         Err(e) => {
             println!("[Chunking] FAIL -- could not build a frame renderer: {e}");
-            false
+            Ok(false)
         }
     }
 }
@@ -147,13 +158,14 @@ pub fn run_chunk_check() -> bool {
 /// (`renderer::gpu::frame::run_wavefront_determinism`), the wavefront-pipeline
 /// counterpart of [`run_chunk_check`]/`estimator_check::run_determinism`. Builds its own
 /// `GpuFrameRenderer` for the same reason `run_chunk_check` does.
-pub fn run_wavefront_pipeline_checks() -> bool {
+pub fn run_wavefront_pipeline_checks(rec: &mut Recorder) -> SelfCheck<bool> {
     println!();
     println!("== Wavefront transport pipeline ==");
-    match new_frame_renderer() {
+    match new_frame_renderer(rec) {
         Ok(mut renderer) => {
-            let equiv = pleochroma::renderer::gpu::frame::run_pipeline_equivalence(&mut renderer);
+            let equiv = pleochroma::renderer::gpu::frame::run_pipeline_equivalence(&mut renderer)?;
             let equiv_passed = record_check(
+                rec,
                 "wavefront vs megakernel, twin rule",
                 equiv.total_pixels,
                 equiv.passed(),
@@ -167,10 +179,11 @@ pub fn run_wavefront_pipeline_checks() -> bool {
                 equiv.differing_pixels, equiv.total_pixels, equiv.tier, equiv.max_abs_diff
             );
 
-            let det = pleochroma::renderer::gpu::frame::run_wavefront_determinism(&mut renderer);
+            let det = pleochroma::renderer::gpu::frame::run_wavefront_determinism(&mut renderer)?;
             // Bit-exact means no pixel differs at all: no tolerance, and a non-finite
             // difference is a difference.
             let det_passed = record_check(
+                rec,
                 "wavefront determinism, two runs",
                 det.total_pixels,
                 det.passed() && det.differing_pixels == 0 && det.max_abs_diff <= 0.0,
@@ -184,11 +197,11 @@ pub fn run_wavefront_pipeline_checks() -> bool {
                 det.differing_pixels, det.total_pixels, det.max_abs_diff
             );
 
-            equiv_passed && det_passed
+            Ok(equiv_passed && det_passed)
         }
         Err(e) => {
             println!("[Wavefront] FAIL -- could not build a frame renderer: {e}");
-            false
+            Ok(false)
         }
     }
 }
@@ -199,20 +212,26 @@ pub fn run_wavefront_pipeline_checks() -> bool {
 /// [`pleochroma::renderer::gpu::frame::run_specialisation_equivalence`]'s doc comment for
 /// why GENERIC-vs-specialised is NOT required to be bit-exact (that rigorous
 /// correctness gate is [`run_specialisation_image_comparison_check`] below).
-fn run_specialisation_check() -> bool {
+fn run_specialisation_check(rec: &mut Recorder) -> SelfCheck<bool> {
     println!();
     println!("== Production frame renderer: material-class kernel specialisation ==");
-    match new_frame_renderer() {
+    match new_frame_renderer(rec) {
         Ok(mut renderer) => {
-            let r = pleochroma::renderer::gpu::frame::run_specialisation_equivalence(&mut renderer);
-            let mut all_passed =
-                record_check("specialisation cases ran", r.cases.len(), r.passed());
-            for case in &r.cases {
-                let case_passed = record_check(
-                    &format!("specialisation self-determinism: {}", case.material_name),
-                    case.total_pixels,
-                    case.passed(),
-                );
+            let r =
+                pleochroma::renderer::gpu::frame::run_specialisation_equivalence(&mut renderer)?;
+            // The rows come from the library rule, so a failing case is recorded
+            // once, under its own name, and "cases ran" only says that cases ran.
+            let cases: Vec<_> = r
+                .cases
+                .iter()
+                .map(|c| (c.material_name.clone(), c.total_pixels, c.passed()))
+                .collect();
+            let mut rows =
+                pleochroma::renderer::harness_summary::specialisation_rows(&cases).into_iter();
+            let (ran_name, ran_count, ran_passed) = rows.next().expect("the cases-ran row");
+            let mut all_passed = record_check(rec, &ran_name, ran_count, ran_passed);
+            for (case, (name, count, passed)) in r.cases.iter().zip(rows) {
+                let case_passed = record_check(rec, &name, count, passed);
                 all_passed &= case_passed;
                 println!(
                     "[Specialisation] {} (class={}): same pipeline twice, self-deterministic ... {}",
@@ -231,11 +250,11 @@ fn run_specialisation_check() -> bool {
                     case.generic_vs_specialised_max_abs_diff
                 );
             }
-            all_passed
+            Ok(all_passed)
         }
         Err(e) => {
             println!("[Specialisation] FAIL -- could not build a frame renderer: {e}");
-            false
+            Ok(false)
         }
     }
 }
@@ -246,7 +265,10 @@ fn run_specialisation_check() -> bool {
 /// representative material per class. See
 /// [`pleochroma::renderer::gpu::estimator_check::run_specialisation_image_comparison`]'s doc
 /// comment for why this (not bit-exact equality) is the right instrument.
-fn run_specialisation_image_comparison_check(ctx: &GpuContext) -> bool {
+fn run_specialisation_image_comparison_check(
+    rec: &mut Recorder,
+    ctx: &GpuContext,
+) -> SelfCheck<bool> {
     println!();
     println!(
         "== Production frame renderer: material-class specialisation, Tier 3 statistical comparison =="
@@ -259,18 +281,21 @@ fn run_specialisation_image_comparison_check(ctx: &GpuContext) -> bool {
     let mut all_passed = true;
     for (name, class_label) in materials {
         // Bare built-in on purpose (scale 1.0, no `material_for_stone`): this compares CPU
-        // against GPU on the same material, so only parity matters, not the render's colour scale.
+        // against GPU on the same material, so only parity matters, not the render's color scale.
         let material =
             pleochroma::optics::materials::GemMaterial::by_name(name).unwrap_or_else(|| {
                 panic!("{name:?} is a built-in material in GemMaterial::all_materials()")
             });
-        let result = estimator_check::run_specialisation_image_comparison(ctx, &material);
-        all_passed &= report_image_comparison_material(
-            &format!("{name}, {class_label}, GENERIC vs specialised"),
-            &result,
-        );
+        let results = estimator_check::run_specialisation_image_comparison(ctx, &material)?;
+        for (channel, result) in ["X", "Y", "Z"].into_iter().zip(&results) {
+            all_passed &= report_image_comparison_material(
+                rec,
+                &format!("{name}, {class_label}, GENERIC vs specialised {channel}"),
+                result,
+            );
+        }
     }
-    all_passed
+    Ok(all_passed)
 }
 
 /// Kernel specialisation, the FEATURE bits: one material per compile-time feature (an
@@ -278,16 +303,17 @@ fn run_specialisation_image_comparison_check(ctx: &GpuContext) -> bool {
 /// through its specialised pipeline against the GENERIC pipeline with every feature compiled in.
 /// [`run_specialisation_image_comparison_check`] cannot see a wrong feature bit: its GENERIC side
 /// takes the material's own. X, Y and Z are each z-tested.
-fn run_specialisation_feature_check(ctx: &GpuContext) -> bool {
+fn run_specialisation_feature_check(rec: &mut Recorder, ctx: &GpuContext) -> SelfCheck<bool> {
     println!();
     println!(
         "== Production frame renderer: specialisation feature bits vs every-feature GENERIC, Tier 3 =="
     );
     let mut all_passed = true;
     for case in estimator_check::SpecialisationFeatureCase::ALL {
-        let results = estimator_check::run_specialisation_feature_image_comparison(ctx, case);
+        let results = estimator_check::run_specialisation_feature_image_comparison(ctx, case)?;
         for (component, result) in ["X", "Y", "Z"].into_iter().zip(&results) {
             all_passed &= report_image_comparison_material(
+                rec,
                 &format!(
                     "{}, specialised vs all-features GENERIC [{component}]",
                     case.label()
@@ -296,7 +322,7 @@ fn run_specialisation_feature_check(ctx: &GpuContext) -> bool {
             );
         }
     }
-    all_passed
+    Ok(all_passed)
 }
 
 /// Every kernel-specialisation check: GPU dispatch determinism per specialised
@@ -305,9 +331,12 @@ fn run_specialisation_feature_check(ctx: &GpuContext) -> bool {
 /// ([`run_specialisation_image_comparison_check`]) and per feature bit
 /// ([`run_specialisation_feature_check`]). Combined purely to keep `main`
 /// under clippy's function-length lint.
-pub fn run_all_specialisation_checks(ctx: &GpuContext) -> bool {
-    let specialisation_passed = run_specialisation_check();
-    let specialisation_image_comparison_passed = run_specialisation_image_comparison_check(ctx);
-    let specialisation_feature_passed = run_specialisation_feature_check(ctx);
-    specialisation_passed && specialisation_image_comparison_passed && specialisation_feature_passed
+pub fn run_all_specialisation_checks(rec: &mut Recorder, ctx: &GpuContext) -> SelfCheck<bool> {
+    let specialisation_passed = run_specialisation_check(rec)?;
+    let specialisation_image_comparison_passed =
+        run_specialisation_image_comparison_check(rec, ctx)?;
+    let specialisation_feature_passed = run_specialisation_feature_check(rec, ctx)?;
+    Ok(specialisation_passed
+        && specialisation_image_comparison_passed
+        && specialisation_feature_passed)
 }

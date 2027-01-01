@@ -1,86 +1,81 @@
 //! Saving an edited render job: the Save table, the optimistic guard, the label rule, and the one path that inserts a new job.
 //!
-//! Every function here runs on the UI thread. The token of a job never changes on a save; a new
-//! job (Duplicate, Save as New Job, a copy) always gets a fresh one.
+//! Reading and writing the library happens on a worker (`on_job_writer`). The token of a job
+//! never changes on a save; a new job (Duplicate, Save as New Job, a copy) always gets a fresh
+//! one.
 
 use super::{
-    load::load_job_for_edit,
-    naming::{JobKindTag, automatic_label, reserve_in},
+    load::{forget_job_zones, job_of_row, load_from},
+    material::JobMaterials,
+    naming::{JobKindTag, automatic_label, queued_outputs, reserve_in},
+    output::taken_note,
 };
 use crate::{
     MainWindow,
     bridge::render_thread::RenderContext,
-    gui::render_jobs::{
-        capture_video::{VideoFacts, video_summary},
-        controller::{is_running, job_changed, unix_now},
-        convert::{self, vault_state},
+    gui::{
+        background::{Lost, run_in_background},
+        render_jobs::{
+            add::{add_until_free, insert_all},
+            controller::{claim_job, unix_now},
+            convert::{self, vault_state},
+            job_summary::job_summary,
+            tray_notice::TrayDrop,
+        },
+        vault_desk::{self, Vault},
     },
     settings::SettingsPersister,
 };
-use pleochroma::render_setup::StonePose;
 use pleochroma_render_jobs::{
-    JobKind, RenderJobFile, codec,
-    edit::{EditMode, JobEdit, edit_rule, label_after_edit},
+    RenderJobFile, codec,
+    edit::{Decision, EditRefusal, JobEdit, Requeue, decide, edit_rule, label_after_edit},
     job::{format_for, new_job_token},
-    state::JobState,
 };
 use pleochroma_vault::{
-    db::sqlite::{Database, ExpectedRow, UpdatedJob},
-    model::render_job::{NewRenderJob, RenderJobMeta},
+    db::sqlite::{Database, ExpectedRow, RenderJobState, UpdatedJob},
+    model::render_job::RenderJobMeta,
 };
 use std::{
-    cell::RefCell,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
-/// The shared handles the edit code needs: the job list, the render context and the settings.
+/// The shared handles the edit code needs: the render context and the settings. The job list is
+/// reached over the vault desk.
 #[derive(Clone)]
 pub(in crate::gui) struct EditDeps {
-    /// The design library, which holds the job list.
-    pub(in crate::gui) db: Arc<Mutex<Database>>,
     /// The live render context (materials, lighting).
     pub(in crate::gui) render_ctx: Arc<Mutex<RenderContext>>,
     /// The settings.
     pub(in crate::gui) settings_store: Arc<SettingsPersister>,
 }
 
+/// The sentence for a write that gave back no row.
+const NOT_SAVED: &str = "The job could not be saved.";
+
 impl EditDeps {
-    /// The locked database; a poisoned lock is used as it is.
-    pub(in crate::gui) fn db(&self) -> MutexGuard<'_, Database> {
-        self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The materials of the window as one value. The plain lock, not `RenderContext::lock`:
+    /// that one compares the scene when its guard ends and may cancel a frame, which a reader
+    /// must not do.
+    pub(in crate::gui) fn materials(&self) -> JobMaterials {
+        JobMaterials::of(&self.render_ctx.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The handles `setup` stored (UI thread only).
-    static DEPS: RefCell<Option<EditDeps>> = const { RefCell::new(None) };
+    static DEPS: Option<EditDeps>, holds: Option::is_some;
 }
 
 /// Stores the handles of the main window; called by `edit::setup`.
-pub(super) fn install_deps(deps: EditDeps) {
-    DEPS.with(|cell| *cell.borrow_mut() = Some(deps));
+pub(in crate::gui::render_jobs) fn install_deps(deps: EditDeps) {
+    DEPS.set(Some(deps));
 }
 
 /// The handles `edit::setup` stored, or `None` before it ran.
 #[must_use]
 pub(in crate::gui) fn deps() -> Option<EditDeps> {
-    DEPS.with(|cell| cell.borrow().clone())
-}
-
-/// Forgets the handles a previous main window stored. See `gui::window_release`.
-pub fn release_window_state() {
-    let old = DEPS.with(|cell| cell.borrow_mut().take());
-    drop(old);
-}
-
-/// Names this module's holder in `out` while it is still set. See
-/// `gui::window_release::live_holders`.
-#[cfg(feature = "ui-harness")]
-pub fn note_holders(out: &mut Vec<&'static str>) {
-    if DEPS.with(|cell| cell.borrow().is_some()) {
-        out.push("render_jobs::edit::save DEPS (vault, render context)");
-    }
+    DEPS.peek(Clone::clone)
 }
 
 /// How a save ended.
@@ -90,127 +85,14 @@ pub(in crate::gui) enum SaveOutcome {
     Saved,
     /// A new job was inserted with this id.
     Created(i64),
-    /// The row no longer has the seeded state or `frames_done`.
+    /// The row holds another job than the one the dialog was opened with, or it is gone.
     RowChanged,
+    /// The job rendered further; nothing was written. The row as it is now.
+    Progressed(ExpectedRow),
     /// A done or cancelled job whose compute or transfer changed: ask "Render this job again?".
     AskRequeue,
     /// The save was refused; the sentence says why.
     Refused(String),
-}
-
-/// The answer to the three-button question of a done or cancelled job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::gui) enum Requeue {
-    /// The question was not asked yet.
-    NotAsked,
-    /// Store the choice and keep the state.
-    SaveOnly,
-    /// Put the job back in the queue and render it from the start.
-    RenderAgain,
-}
-
-/// What a save writes besides the job itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SavePlan {
-    /// The state the row gets; `None` keeps it.
-    pub(super) new_state: Option<JobState>,
-    /// Whether the finished frames and the result are cleared.
-    pub(super) reset_progress: bool,
-}
-
-/// What the Save table says for one edit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Decision {
-    /// Write the row like this.
-    Write(SavePlan),
-    /// Ask "Render this job again?" first.
-    Ask,
-}
-
-/// The Save table of the edit dialog.
-///
-/// `only_label` is `JobEdit::only_label_or_name`, `resets` is `JobEdit::resets_progress`.
-#[must_use]
-pub(super) const fn decide(
-    mode: EditMode,
-    only_label: bool,
-    resets: bool,
-    requeue: Requeue,
-) -> Decision {
-    let queued = Some(JobState::Queued);
-    if resets {
-        return Decision::Write(SavePlan {
-            new_state: match mode {
-                EditMode::InPlace => None,
-                EditMode::KeepFramesRequeue | EditMode::RequeueWithConfirm => queued,
-            },
-            reset_progress: true,
-        });
-    }
-    if only_label {
-        return Decision::Write(SavePlan {
-            new_state: None,
-            reset_progress: false,
-        });
-    }
-    match mode {
-        EditMode::InPlace => Decision::Write(SavePlan {
-            new_state: None,
-            reset_progress: false,
-        }),
-        EditMode::KeepFramesRequeue => Decision::Write(SavePlan {
-            new_state: queued,
-            reset_progress: false,
-        }),
-        EditMode::RequeueWithConfirm => match requeue {
-            Requeue::NotAsked => Decision::Ask,
-            Requeue::SaveOnly => Decision::Write(SavePlan {
-                new_state: None,
-                reset_progress: false,
-            }),
-            Requeue::RenderAgain => Decision::Write(SavePlan {
-                new_state: queued,
-                reset_progress: true,
-            }),
-        },
-    }
-}
-
-/// The detail line of a job in the list, rebuilt after an edit.
-#[must_use]
-pub(super) fn summary_for(job: &RenderJobFile) -> String {
-    let material = &job.scene.material.name;
-    match &job.kind {
-        JobKind::Still(still) => {
-            format!(
-                "{material} \u{b7} {} \u{d7} {} \u{b7} {} samples \u{b7} {} bounces \u{b7} {} \u{b7} {}",
-                job.scene.width,
-                job.scene.height,
-                still.samples_per_pixel,
-                job.scene.max_bounces,
-                still.color_space.label(),
-                job.scene.lighting_preset.label(),
-            ) + &convert::adaptive_detail(still.accel.adaptive.as_ref())
-                + &convert::path_cache_detail(still.accel.path_cache.as_ref())
-                + &convert::beam_detail(still.accel.beam.as_ref())
-                + &convert::stone_pose_detail(StonePose::from_array(job.scene.stone_pose))
-        }
-        JobKind::TiltVideo(video) => {
-            video_summary(&VideoFacts {
-                start_deg: video.start_deg,
-                end_deg: video.end_deg,
-                step_deg: video.step_deg,
-                frames: video.total_frames as usize,
-                fps: video.fps,
-                width: job.scene.width,
-                height: job.scene.height,
-                samples: video.samples_per_pixel,
-                material: material.clone(),
-            }) + &convert::adaptive_detail(video.accel.adaptive.as_ref())
-                + &convert::path_cache_detail(video.accel.path_cache.as_ref())
-                + &convert::beam_detail(video.accel.beam.as_ref())
-        }
-    }
 }
 
 /// The job after `edit`, with the label rule applied: the label is rebuilt only while it still
@@ -225,13 +107,23 @@ pub(super) fn prepared_job(job: &RenderJobFile, edit: &JobEdit) -> Result<Render
     if new.label.trim().is_empty() {
         new.label = automatic_label(&new);
     }
-    if new.scene.material.name != job.scene.material.name {
-        new.design.material.clone_from(&new.scene.material.name);
+    // Curves measured for this save must be those the job renders with.
+    if edit.curves.is_some() {
+        new.validate().map_err(|error| error.to_string())?;
     }
     Ok(new)
 }
 
-/// Rewrites job `meta.job_id` with `edit`, if the row still has the seeded state and frames.
+/// Whether a save would throw away work that the dialog has not shown: the job rendered further after it was opened.
+pub(super) fn loses_unseen_work(shown: &ExpectedRow, now: &ExpectedRow, resets: bool) -> bool {
+    let finished = now.state == RenderJobState::Done && shown.state != RenderJobState::Done;
+    resets && (finished || now.frames_done > shown.frames_done)
+}
+
+/// Rewrites job `meta.job_id` with `edit`, as the state of the row at the save allows.
+///
+/// `job` must be the job the row holds; [`save_row`] checks that. A save that would start the
+/// job over writes nothing when it rendered further than `shown` says.
 ///
 /// The token never changes. A failed job with a label-only edit stays failed. No export
 /// default and no lighting setting is written.
@@ -239,37 +131,29 @@ pub(super) fn write_edit(
     db: &Database,
     meta: &RenderJobMeta,
     job: &RenderJobFile,
-    seeded: &ExpectedRow,
+    shown: &ExpectedRow,
     edit: &JobEdit,
     requeue: Requeue,
     running: bool,
 ) -> SaveOutcome {
-    if meta.state != seeded.state
-        || meta.frames_done != seeded.frames_done
-        || meta.revision != seeded.revision
-    {
-        return SaveOutcome::RowChanged;
-    }
-    let Some(state) = JobState::parse(&meta.state) else {
-        return SaveOutcome::Refused("This job has a state this version does not know.".into());
-    };
     if running {
-        return SaveOutcome::Refused("This job is rendering. Pause it first.".into());
+        return SaveOutcome::Refused(EditRefusal::Running.to_string());
     }
-    let mode = match edit_rule(state) {
+    let mode = match edit_rule(convert::job_state(meta.state)) {
         Ok(mode) => mode,
-        Err(sentence) => return SaveOutcome::Refused(sentence.to_string()),
+        Err(refusal) => return SaveOutcome::Refused(refusal.to_string()),
     };
+    // The row just read, so that a runner cannot slip in between the check and the write.
+    let stored_row = ExpectedRow::from_meta(meta);
+    let resets = edit.resets_progress(job);
+    if loses_unseen_work(shown, &stored_row, resets) {
+        return SaveOutcome::Progressed(stored_row);
+    }
     let new = match prepared_job(job, edit) {
         Ok(new) => new,
         Err(sentence) => return SaveOutcome::Refused(sentence),
     };
-    let plan = match decide(
-        mode,
-        edit.only_label_or_name(),
-        edit.resets_progress(job),
-        requeue,
-    ) {
+    let plan = match decide(mode, edit.only_label_or_name(), resets, requeue) {
         Decision::Ask => return SaveOutcome::AskRequeue,
         Decision::Write(plan) => plan,
     };
@@ -279,7 +163,7 @@ pub(super) fn write_edit(
     };
     let updated = UpdatedJob {
         label: new.label.clone(),
-        summary: summary_for(&new),
+        summary: job_summary(&new),
         output_path: new.output.clone(),
         frames_total: new.frames_total(),
         snapshot_version: new.format,
@@ -287,16 +171,10 @@ pub(super) fn write_edit(
         new_state: plan.new_state.map(vault_state),
         reset_progress: plan.reset_progress,
     };
-    match db.update_render_job_at(meta.job_id, seeded, &updated, unix_now()) {
+    match db.update_render_job_at(meta.job_id, &stored_row, &updated, unix_now()) {
         Ok(true) => {
             // The zones now live in the job file itself.
-            let dropped = crate::gui::rough_colour::store::delete_job_zoning(db, meta.job_id);
-            if let Err(error) = dropped {
-                tracing::warn!(
-                    "The colour zones of render job {} were not removed: {error:#}",
-                    meta.job_id
-                );
-            }
+            forget_job_zones(db, meta.job_id);
             SaveOutcome::Saved
         }
         Ok(false) => SaveOutcome::RowChanged,
@@ -304,52 +182,85 @@ pub(super) fn write_edit(
     }
 }
 
-/// Inserts `job` as a new queued row right after `after_id`: fresh token, a free output, the
-/// summary rebuilt. Returns the new id.
+/// A job that was added to the queue, and where it will write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::gui) struct QueuedJob {
+    /// The id of its row.
+    pub(in crate::gui) id: i64,
+    /// The picture or the frame folder of the stored row.
+    pub(in crate::gui) output: PathBuf,
+}
+
+/// `job` as a new one: a token of its own, `now` as its date, the scene frozen for the file,
+/// the format and a label.
 ///
 /// # Errors
 ///
-/// A sentence when the job breaks a rule or the database refuses it.
-pub(super) fn insert_after(
-    db: &Database,
-    after_id: i64,
-    mut job: RenderJobFile,
-) -> Result<i64, String> {
-    let taken: Vec<PathBuf> = match db.render_job_output_paths() {
-        Ok(paths) => paths.into_iter().map(PathBuf::from).collect(),
-        Err(error) => return Err(format!("The render job list could not be read: {error}")),
-    };
-    let reserved = reserve_in(
-        Path::new(&job.output),
-        JobKindTag::of(&job),
-        &taken,
-        &|path| path.exists(),
-    );
-    job.output = reserved.to_string_lossy().into_owned();
+/// The sentence of the rule the job breaks.
+pub(super) fn stamped(mut job: RenderJobFile, now: i64) -> Result<RenderJobFile, String> {
     job.token = new_job_token();
+    job.created_at = now;
+    // Every writer of a job freezes its scene for the file before it stamps the format.
+    convert::freeze_scene_for_file(&mut job)?;
     job.format = format_for(&job);
     if job.label.trim().is_empty() {
         job.label = automatic_label(&job);
     }
-    job.validate().map_err(|error| error.to_string())?;
-    let text = codec::to_text(&job).map_err(|error| error.to_string())?;
-    let summary = summary_for(&job);
-    let id = db
-        .add_render_job(
-            &NewRenderJob {
-                kind: job.kind_word(),
-                label: &job.label,
-                summary: &summary,
-                frames_total: job.frames_total(),
-                output_path: &job.output,
-                snapshot_version: job.format,
-                snapshot: &text,
-            },
-            unix_now(),
-        )
-        .map_err(|error| format!("The job could not be saved: {error}"))?;
-    place_after(db, after_id, id);
-    Ok(id)
+    // A copy keeps the curves of its source, stale or not; the run measures stale ones.
+    job.validate_stored().map_err(|error| error.to_string())?;
+    Ok(job)
+}
+
+/// Inserts `jobs` right behind `after_id`, in order; `None` when another job holds one of
+/// their outputs now.
+///
+/// # Errors
+///
+/// The sentence of [`insert_all`].
+pub(super) fn insert_behind(
+    db: &Database,
+    after_id: i64,
+    jobs: &[RenderJobFile],
+    now: i64,
+) -> Result<Option<Vec<i64>>, String> {
+    let ids = insert_all(db, jobs, now)?;
+    if let Some(ids) = &ids {
+        let mut after = after_id;
+        for &id in ids {
+            place_after(db, after, id);
+            after = id;
+        }
+    }
+    Ok(ids)
+}
+
+/// Queues `job` right behind `after_id` with a free output and a token of its own. It asks the
+/// disk and locks the library, so only a worker calls it.
+///
+/// # Errors
+///
+/// A sentence when the job breaks a rule or the library refuses it.
+pub(in crate::gui) fn queue_new_job(
+    vault: &Vault,
+    after_id: i64,
+    job: &RenderJobFile,
+) -> Result<QueuedJob, String> {
+    let now = unix_now();
+    let mut output = PathBuf::new();
+    let ids = add_until_free(
+        vec![stamped(job.clone(), now)?],
+        || vault.read(|db| queued_outputs(db, None)),
+        &|path| path.exists(),
+        |jobs| {
+            let ids = vault.write(|db| insert_behind(db, after_id, jobs, now));
+            if let Some(first) = jobs.first() {
+                output = PathBuf::from(&first.output);
+            }
+            ids
+        },
+    )?;
+    let id = ids.first().copied().ok_or_else(|| NOT_SAVED.to_owned())?;
+    Ok(QueuedJob { id, output })
 }
 
 /// Moves job `id` to the place right after `after_id`. A failure leaves the job at the end.
@@ -375,68 +286,256 @@ fn place_after(db: &Database, after_id: i64, id: i64) {
     }
 }
 
+/// Runs `work` with the library on a thread of its own ("render-job-write"): for writes that
+/// look at the disk first.
+pub(in crate::gui) fn on_job_writer<T: Send + 'static>(
+    ui: &MainWindow,
+    work: impl FnOnce(&Vault) -> T + Send + 'static,
+    done: impl FnOnce(&MainWindow, Result<T, Lost>) + 'static,
+) {
+    let vault = vault_desk::vault();
+    run_in_background(
+        "render-job-write",
+        ui,
+        move || with_vault(vault, work),
+        move |ui: &MainWindow, answer| done(ui, answer.flatten()),
+    );
+}
+
+/// `work` on the library; [`Lost::Closed`] without one.
+pub(super) fn with_vault<T>(
+    vault: Option<Vault>,
+    work: impl FnOnce(&Vault) -> T,
+) -> Result<T, Lost> {
+    vault.map(|vault| work(&vault)).ok_or(Lost::Closed)
+}
+
 /// Saves `edit` as a new job after `id`: Save as New Job.
-fn create_from_edit(
-    db: &Database,
+pub(super) fn create_from_edit(
+    vault: &Vault,
     id: i64,
     job: &RenderJobFile,
     edit: &JobEdit,
-) -> Result<i64, String> {
-    let new = prepared_job(job, edit)?;
-    insert_after(db, id, new)
+) -> Result<QueuedJob, String> {
+    queue_new_job(vault, id, &prepared_job(job, edit)?)
 }
 
-/// Saves the edit of row `id`. UI thread only.
-///
-/// `seeded` is the state and `frames_done` the dialog was seeded with: the save writes only while
-/// the row still has them. `as_new` saves a new job after `id` instead and always works.
-/// `requeue` carries the answer of the three-button question.
-pub(in crate::gui) fn save_edit(
-    ui: &MainWindow,
-    id: i64,
-    seeded: &ExpectedRow,
-    edit: &JobEdit,
-    as_new: bool,
-    requeue: Requeue,
-) -> SaveOutcome {
-    let Some(deps) = deps() else {
-        return SaveOutcome::Refused("The job list is not available.".into());
-    };
-    let (meta, job) = match load_job_for_edit(ui, id) {
-        Ok(loaded) => loaded,
-        Err(sentence) => return SaveOutcome::Refused(sentence),
-    };
-    if as_new {
-        let created = create_from_edit(&deps.db(), id, &job, edit);
-        return match created {
-            Ok(new_id) => {
-                job_changed(ui, new_id);
-                SaveOutcome::Created(new_id)
-            }
-            Err(sentence) => SaveOutcome::Refused(sentence),
-        };
-    }
-    let running = is_running(id);
-    let outcome = write_edit(&deps.db(), &meta, &job, seeded, edit, requeue, running);
-    if outcome == SaveOutcome::Saved {
-        job_changed(ui, id);
-    }
-    outcome
-}
-
-/// Inserts `job` as a new queued row right after `after_id`; reserves its output. The one path
-/// for Duplicate, Save as New Job and every copy.
+/// Queues a new job made from job `source` with `make`, and the sentence for what the new job
+/// lacks of the source's stored options.
 ///
 /// # Errors
 ///
-/// A sentence when the job breaks a rule or the database refuses it.
-pub(in crate::gui) fn insert_job_after(
-    ui: &MainWindow,
-    after_id: i64,
-    job: RenderJobFile,
-) -> Result<i64, String> {
-    let deps = deps().ok_or_else(|| "The job list is not available.".to_string())?;
-    let id = insert_after(&deps.db(), after_id, job)?;
-    job_changed(ui, id);
-    Ok(id)
+/// The sentence that the source cannot be read, or that of `make`; nothing is said then.
+pub(super) fn queued_from(
+    vault: &Vault,
+    source: i64,
+    make: impl FnOnce(&Vault) -> Result<QueuedJob, String>,
+) -> Result<(QueuedJob, Option<String>), String> {
+    let dropped = vault.read(|db| TrayDrop::of_row(db, source))?;
+    let queued = make(vault)?;
+    let notice =
+        dropped.map(|dropped| dropped.sentence(&format!("the new job {}", queued.id)));
+    Ok((queued, notice))
+}
+
+/// A queued copy of job `id` right after it, with its own output: Duplicate.
+///
+/// # Errors
+///
+/// The sentence that the job cannot be read or queued.
+pub(super) fn duplicate_on(
+    vault: &Vault,
+    id: i64,
+) -> Result<(QueuedJob, Option<String>), String> {
+    queued_from(vault, id, |vault| {
+        let (_, job) = vault.read(|db| load_from(db, id))?;
+        queue_new_job(vault, id, &job)
+    })
+}
+
+/// [`write_edit`] on the row of job `id` as it is stored, and the sentence for what the save
+/// left out of it.
+///
+/// The row must still hold `job`; its state, frames and revision may have moved.
+pub(super) fn save_row(
+    db: &Database,
+    id: i64,
+    shown: &ExpectedRow,
+    job: &RenderJobFile,
+    edit: &JobEdit,
+    requeue: Requeue,
+    running: bool,
+) -> (SaveOutcome, Option<String>) {
+    let row = match db.get_render_job(id) {
+        Ok(Some(row)) => row,
+        Ok(None) => return (SaveOutcome::RowChanged, None),
+        Err(error) => {
+            let sentence = format!("The job could not be read: {error}");
+            return (SaveOutcome::Refused(sentence), None);
+        }
+    };
+    if !job_of_row(db, &row).is_ok_and(|stored| stored == *job) {
+        return (SaveOutcome::RowChanged, None);
+    }
+    let dropped = TrayDrop::of_text(&row.snapshot);
+    let outcome = write_edit(db, &row.meta, job, shown, edit, requeue, running);
+    let notice = dropped
+        .filter(|_| outcome == SaveOutcome::Saved)
+        .map(|dropped| dropped.sentence(&format!("job {id}")));
+    (outcome, notice)
+}
+
+/// What one press of a save button asks the worker to do.
+pub(super) struct SaveOrder {
+    /// The job the dialog edits.
+    pub(super) id: i64,
+    /// The state and the finished frames the dialog shows.
+    pub(super) expected: ExpectedRow,
+    /// The job as the dialog loaded it.
+    pub(super) job: RenderJobFile,
+    /// The changes, with the output as it was asked for.
+    pub(super) edit: JobEdit,
+    /// Save as New Job instead of Save Changes.
+    pub(super) as_new: bool,
+    /// The answer of the three-button question.
+    pub(super) requeue: Requeue,
+}
+
+/// What a save did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SaveAnswer {
+    /// How it ended.
+    pub(super) outcome: SaveOutcome,
+    /// The sentence for a tray option the written job no longer holds.
+    pub(super) notice: Option<String>,
+    /// The sentence about a numbered output.
+    pub(super) taken: Option<String>,
+}
+
+impl SaveAnswer {
+    /// A save that was refused with `sentence`.
+    pub(super) const fn refused(sentence: String) -> Self {
+        Self {
+            outcome: SaveOutcome::Refused(sentence),
+            notice: None,
+            taken: None,
+        }
+    }
+}
+
+/// Writes `order` to the library. Save Changes writes only while the row still holds the job
+/// the dialog was opened with; a new output gets the first free name. Only a worker calls it.
+pub(super) fn write_save(vault: &Vault, order: &SaveOrder, running: bool) -> SaveAnswer {
+    if order.as_new {
+        return write_as_new(vault, order);
+    }
+    order.edit.output.as_ref().map_or_else(
+        || vault.write(|db| claim_and_save(db, order, &order.edit, running)),
+        |wanted| write_to_new_output(vault, order, wanted, running),
+    )
+}
+
+/// Save as New Job.
+fn write_as_new(vault: &Vault, order: &SaveOrder) -> SaveAnswer {
+    let wanted = order
+        .edit
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&order.job.output));
+    let made = queued_from(vault, order.id, |vault| {
+        create_from_edit(vault, order.id, &order.job, &order.edit)
+    });
+    match made {
+        Ok((queued, notice)) => SaveAnswer {
+            outcome: SaveOutcome::Created(queued.id),
+            notice,
+            taken: taken_note(&wanted, &queued.output),
+        },
+        Err(sentence) => SaveAnswer::refused(sentence),
+    }
+}
+
+/// Save Changes with a new output: the name is looked for on the disk before the write, as a
+/// new job does.
+fn write_to_new_output(
+    vault: &Vault,
+    order: &SaveOrder,
+    wanted: &Path,
+    running: bool,
+) -> SaveAnswer {
+    let own = PathBuf::from(&order.job.output);
+    let kind = JobKindTag::of(&order.job);
+    let saved = save_until_free(
+        wanted,
+        kind,
+        || vault.read(|db| queued_outputs(db, Some(&own))),
+        &|path| path.exists(),
+        |path| {
+            vault.write(|db| {
+                let queued = queued_outputs(db, Some(&own))?;
+                if reserve_in(path, kind, &queued, &|_| false) != path {
+                    return Ok(None);
+                }
+                let edit = JobEdit {
+                    output: Some(path.to_path_buf()),
+                    ..order.edit.clone()
+                };
+                Ok(Some(claim_and_save(db, order, &edit, running)))
+            })
+        },
+    );
+    match saved {
+        Ok((answer, path)) => {
+            let taken =
+                taken_note(wanted, &path).filter(|_| answer.outcome == SaveOutcome::Saved);
+            SaveAnswer { taken, ..answer }
+        }
+        Err(sentence) => SaveAnswer::refused(sentence),
+    }
+}
+
+/// Takes the claim of the job and saves `edit` into its row.
+fn claim_and_save(db: &Database, order: &SaveOrder, edit: &JobEdit, running: bool) -> SaveAnswer {
+    let _claim = match claim_job(db, order.id) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return SaveAnswer::refused(EditRefusal::Running.to_string()),
+        Err(error) => {
+            return SaveAnswer::refused(format!("The job could not be claimed: {error}"));
+        }
+    };
+    let (outcome, notice) = save_row(
+        db,
+        order.id,
+        &order.expected,
+        &order.job,
+        edit,
+        order.requeue,
+        running,
+    );
+    SaveAnswer {
+        outcome,
+        notice,
+        taken: None,
+    }
+}
+
+/// How often a save looks for a free name before it gives up.
+const NAME_ATTEMPTS: usize = 8;
+
+/// Saves under the first free name of `wanted`; begins again (at most 8 times) when `save`
+/// finds the name taken (`None`).
+pub(super) fn save_until_free<R>(
+    wanted: &Path,
+    kind: JobKindTag,
+    mut taken: impl FnMut() -> Result<Vec<PathBuf>, String>,
+    exists: &dyn Fn(&Path) -> bool,
+    mut save: impl FnMut(&Path) -> Result<Option<R>, String>,
+) -> Result<(R, PathBuf), String> {
+    for _ in 0..NAME_ATTEMPTS {
+        let path = reserve_in(wanted, kind, &taken()?, exists);
+        if let Some(saved) = save(&path)? {
+            return Ok((saved, path));
+        }
+    }
+    Err("The job list changed while the job was saved. Try again.".to_owned())
 }

@@ -236,10 +236,10 @@ fn start_autosave(state: &Shared) {
 /// something replaced the restored session before that turn (the preview's `--template`,
 /// a file opened at launch), because it would name a design that is no longer shown.
 fn restore_last_design(window: &AppWindow, state: &Shared) {
-    let restored = document::restore(&mut state.borrow_mut());
-    if restored.is_none() {
+    let Some(restored) = document::restore(&mut state.borrow_mut()) else {
         return;
-    }
+    };
+    let message = restored.message();
     // A design of a library entry that was deleted meanwhile must not come back as that
     // entry's working copy.
     library::settle_restored(window, state);
@@ -252,7 +252,7 @@ fn restore_last_design(window: &AppWindow, state: &Shared) {
             let replaced = state.borrow().session.current_generation() != restored_generation;
             super::after_edit(&window, &state);
             if !replaced {
-                handle::toast(&window, "Restored your last design");
+                handle::toast(&window, &message);
             }
         }
     });

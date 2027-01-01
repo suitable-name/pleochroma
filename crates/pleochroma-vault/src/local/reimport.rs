@@ -13,7 +13,11 @@ use crate::model::{
     file::AttachedFile,
 };
 
-use super::{design_attachment_position, native_design_attachment_position, same_design};
+use super::{
+    DesignFileKind, design_attachment_position, is_native_design_name, naming,
+    native_design_attachment_position,
+    same_design::{self, Proof, Sameness},
+};
 
 /// The attachment of `files` a stored entry opens from, if there is one.
 ///
@@ -60,6 +64,36 @@ pub fn holds_same_file(detail: &FacetingDiagramDetail, stored: &FullDiagramRecor
                 .attached_files
                 .iter()
                 .any(|file| file.name == fresh.name && file.content == fresh.content)
+        })
+}
+
+/// Whether two file names are design files of one kind: both `.psdd`, or both `.asc`, `.gem` or
+/// `.gcs` alike. Letter case of the extension does not matter.
+fn same_design_file_kind(a: &str, b: &str) -> bool {
+    let native = |name: &str| native_design_attachment_position([name]).is_some();
+    if native(a) || native(b) {
+        return native(a) && native(b);
+    }
+    matches!(
+        (DesignFileKind::from_file_name(a), DesignFileKind::from_file_name(b)),
+        (Some(x), Some(y)) if x == y
+    )
+}
+
+/// Whether `stored` holds every design file `detail` would store, by kind and bytes: the file
+/// NAME is not compared, because a row of a numbered family (`round (2).asc`) holds the bytes
+/// of a file that arrives as `round.asc`. A fresh parse with no design file is never the same.
+fn holds_same_bytes(detail: &FacetingDiagramDetail, stored: &FullDiagramRecord) -> bool {
+    let mut fresh_designs = detail
+        .attached_files
+        .iter()
+        .filter(|file| is_design_file_name(&file.name))
+        .peekable();
+    fresh_designs.peek().is_some()
+        && fresh_designs.all(|fresh| {
+            stored.attached_files.iter().any(|file| {
+                same_design_file_kind(&file.name, &fresh.name) && file.content == fresh.content
+            })
         })
 }
 
@@ -164,7 +198,9 @@ fn text_fields(detail: &FacetingDiagramDetail) -> [(FieldSet, Option<&str>); 19]
 ///    design.
 /// 3. The title the fresh file states and the title the stored file states (read from the stored
 ///    file, not from the row, which the owner may have renamed) are equal after trimming and
-///    case folding: the same design; different titles are two designs.
+///    case folding AND the cut structure of the two schedules agrees (the gear and, per tier,
+///    its side and index positions, in any order): the same design; different titles or a
+///    different cut are two designs.
 ///
 /// A file on either side that cannot be read counts as the same design.
 ///
@@ -186,14 +222,144 @@ pub fn reconcile_import(
         if skip_identical {
             return ImportTarget::Identical;
         }
-    } else if !same_design::is_same_design(&fresh.attached_files, existing) {
+    } else if same_design::sameness(&fresh.attached_files, existing) == Sameness::Different {
         return ImportTarget::OtherDesign;
     }
+    settle_row(entry, fresh, existing);
+    ImportTarget::Replaced
+}
+
+/// What an import may do to the rows of a name family.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SettleRules<'a> {
+    /// A file the row already holds leaves the row alone.
+    pub skip_identical: bool,
+    /// Rows another file of the same import stands for: only a design file with the row's own
+    /// `[meta].id` replaces them.
+    pub by_id_only: &'a [i64],
+}
+
+/// What a fresh file may do with one row of its name family.
+enum Claim {
+    /// The row holds these design files already.
+    SameFiles,
+    /// The file is a version of the row's design.
+    SameDesign,
+    /// The row is not this file's.
+    No,
+}
+
+/// The file name of a local `url`.
+fn local_name(url: &str) -> &str {
+    url.strip_prefix("local://").unwrap_or(url)
+}
+
+/// What the file `fresh`, named `fresh_name`, may do with `row`.
+///
+/// A row of another kind (another extension) needs proof: an unreadable stored file is no proof
+/// for a name of another kind, and a schedule without a design file must not take the design
+/// file of a row away (its preform and authored meets). A row in `by_id_only` takes only a
+/// design file with its own `[meta].id`.
+fn claims_row(
+    fresh_name: &str,
+    fresh: &FacetingDiagramDetail,
+    row: &FullDiagramRecord,
+    by_id_only: &[i64],
+) -> Claim {
+    if holds_same_bytes(fresh, row) {
+        return Claim::SameFiles;
+    }
+    let other_kind = naming::other_extension(fresh_name, local_name(&row.url));
+    let protected = by_id_only.contains(&row.entry_id);
+    let claimed = match same_design::sameness(&fresh.attached_files, row) {
+        Sameness::Same(proof) => {
+            (!protected || proof == Proof::DesignId)
+                && (!other_kind
+                    || has_design_document(&fresh.attached_files)
+                    || !has_design_document(&row.attached_files))
+        }
+        Sameness::Unknown => !other_kind && !protected,
+        Sameness::Different => false,
+    };
+    if claimed {
+        Claim::SameDesign
+    } else {
+        Claim::No
+    }
+}
+
+/// Whether `files` hold a `.psdd`.
+fn has_design_document(files: &[AttachedFile]) -> bool {
+    files.iter().any(|file| is_native_design_name(&file.name))
+}
+
+/// Settles a fresh parse against the whole name family of its file name.
+///
+/// `family` holds the rows
+/// of the name and of its numbered names in all four design kinds
+/// (`Database::local_family_for_file_name`), in any order of the kinds.
+///
+/// - An empty family: [`ImportTarget::Absent`], no row.
+/// - The candidates are the rows of the file's own kind in the order given, then the rows of
+///   another kind in the order given. The first candidate that holds the same design files (same
+///   kind and bytes, names aside): [`ImportTarget::Identical`] on that row, or
+///   [`ImportTarget::Replaced`] when [`SettleRules::skip_identical`] is not set.
+/// - Else the first candidate the file may claim as its design (the rules of
+///   [`reconcile_import`]; a row of another kind only with proof, a row in
+///   [`SettleRules::by_id_only`] only by its id): [`ImportTarget::Replaced`] on that row, `entry`
+///   and `fresh` settled against it. A caller stores the file under the name of that row, so a
+///   numbered row keeps its url.
+/// - Else [`ImportTarget::OtherDesign`], no row: nothing was changed.
+pub fn reconcile_import_among<'a>(
+    entry: &mut FacetingDiagramEntry,
+    fresh: &mut FacetingDiagramDetail,
+    family: &'a [FullDiagramRecord],
+    rules: &SettleRules<'_>,
+) -> (ImportTarget, Option<&'a FullDiagramRecord>) {
+    if family.is_empty() {
+        return (ImportTarget::Absent, None);
+    }
+    let fresh_name = local_name(&entry.url).to_owned();
+    let other =
+        |row: &&FullDiagramRecord| naming::other_extension(&fresh_name, local_name(&row.url));
+    let candidates = family
+        .iter()
+        .filter(|row| !other(row))
+        .chain(family.iter().filter(&other));
+    let mut same = None;
+    for row in candidates {
+        match claims_row(&fresh_name, fresh, row, rules.by_id_only) {
+            Claim::SameFiles => {
+                if rules.skip_identical {
+                    return (ImportTarget::Identical, Some(row));
+                }
+                settle_row(entry, fresh, row);
+                return (ImportTarget::Replaced, Some(row));
+            }
+            Claim::SameDesign => {
+                same.get_or_insert(row);
+            }
+            Claim::No => {}
+        }
+    }
+    if let Some(row) = same {
+        settle_row(entry, fresh, row);
+    }
+    same.map_or((ImportTarget::OtherDesign, None), |row| {
+        (ImportTarget::Replaced, Some(row))
+    })
+}
+
+/// Settles `entry` and `fresh` against the row they replace: a hand-edited title stays.
+fn settle_row(
+    entry: &mut FacetingDiagramEntry,
+    fresh: &mut FacetingDiagramDetail,
+    existing: &FullDiagramRecord,
+) {
     if existing.hand_edits.contains(FieldSet::TITLE) {
         entry.title.clone_from(&existing.title);
     }
     settle_detail(fresh, existing);
-    ImportTarget::Replaced
 }
 
 /// Settles the fields of the row being replaced into the fresh detail, by the three rules of
@@ -453,6 +619,8 @@ mod tests {
         }
     }
 
+    /// The order the docs of `design_file.rs` and `reimport.rs` state: `.psdd`, else the
+    /// first `.asc`, else `.gem`, else `.gcs`.
     #[test]
     fn the_primary_attachment_prefers_a_design_file_then_asc_then_gem_then_gcs() {
         let files = vec![
@@ -497,7 +665,8 @@ mod tests {
         assert!(!holds_same_file(&fresh_with(Vec::new()), &stored));
     }
 
-    /// Every design file of the fresh parse must match, not one of them.
+    /// Every design file of the fresh parse must match, not one of them: an edited `.asc`
+    /// beside an unchanged `.psdd` is not the same file.
     #[test]
     fn an_edited_schedule_beside_an_unchanged_design_file_is_not_the_same_file() {
         let stored = stored_with(vec![file("a.asc", b"one"), file("a.psdd", b"two")]);

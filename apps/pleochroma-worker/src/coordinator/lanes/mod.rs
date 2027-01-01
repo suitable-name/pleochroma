@@ -19,18 +19,22 @@
 //! with no traffic at all, and the worker drops it out from under the job. Each
 //! `JoinedWorkerLane` therefore runs its own small heartbeat thread
 //! ([`held_ping_loop`]) for as long as it holds a connection idle between chunks,
-//! `PING`ing it well before that deadline. `render_chunk` holds the same lock for the
-//! whole of an actual request, so the heartbeat only touches a connection that is between
-//! chunks. The heartbeat holds that lock only to lift the connection out and put it back,
-//! never across the `PING`/`PONG` round trip. While the connection is out, `render_chunk`
-//! may check out a different idle worker instead of waiting (see
-//! [`try_heartbeat_once`](self::try_heartbeat_once)).
+//! `PING`ing it well before that deadline (see `held` for the one state the lane and the
+//! heartbeat share). The heartbeat only touches a connection that is between
+//! chunks and holds the state lock only to lift the connection out and put it back, never
+//! across the `PING`/`PONG` round trip, which has an absolute deadline. A chunk that arrives
+//! while the ping is out waits for it and then runs on that same connection. The heartbeat's
+//! clock is the connection's own last byte, which the registry hands over at checkout, so a connection that idled before the job took it is pinged at once.
 //!
 //! On any failed chunk the lane lets go before the pool's backoff pause: a broken stream
 //! is [`WorkerHandle::discard`]ed (unregistered; `join` reconnects by itself), a worker
 //! that merely refused the chunk is checked back in (idle, pinged again). The next chunk
-//! then checks out ANY idle eligible worker -- possibly the same machine reconnected
-//! under a new id -- so no idle connection is ever held through a pause. When the job
+//! then checks out an idle eligible connection of the SAME computer (its own id, or one with
+//! its certificate label: the machine reconnected under a new id) and never another
+//! computer's, so the rate and the load a job books under the lane's key are those of the
+//! machine that did the work; with none to take the lane reports `lost` and the job's
+//! late-lane feed gives a replacement computer a lane of its own. No idle
+//! connection is ever held through a pause. When the job
 //! ends the lanes are dropped and every connection still held is checked back in.
 //!
 //! Lanes come and go while a job runs. A worker that registers (or becomes idle) while a
@@ -81,31 +85,41 @@
 //! so it never counts toward retiring a lane more than once.
 
 mod chunk;
+mod fault;
+#[cfg(test)]
+pub(in crate::coordinator) mod fixtures;
+mod held;
+mod reader;
+#[cfg(test)]
+mod release_tests;
+mod stall;
 
-pub use chunk::LaneTimeouts;
-pub(in crate::coordinator) use chunk::{POLL, PatientReader, WRITE_TIMEOUT};
+pub use reader::LaneTimeouts;
+pub(in crate::coordinator) use reader::{POLL, PROGRESS_STALL, PatientReader, WRITE_TIMEOUT};
+pub(in crate::coordinator) use stall::StallClock;
 
 use super::registry::{Registry, WorkerHandle, WorkerInfo};
 use crate::{
     assets::{HeldAsset, TrayPin},
+    blocks::thread_start::spawn_named,
     cli::ComputeMode,
     validate::MAX_SAMPLES_PER_REQUEST,
 };
-use glam::Vec3;
+use held::{ChunkEnd, Held, held_ping_loop};
 use pleochroma::renderer::gpu_backend::GpuBackend;
 use pleochroma_dispatch::{CancelToken, ChunkResult, SampleRange, WorkerLane};
 use pleochroma_net::{
     SceneState,
-    messages::{ClientMessage, RequestIntent, StreamEvent, error_codes},
+    messages::{LostLight, RequestIntent, error_codes},
     radiance::PayloadDecoder,
+    tls::Fingerprint,
 };
 use std::{
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, TryLockError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::{Duration, Instant},
 };
 
 /// What a joined worker must accept to take part in a job.
@@ -187,7 +201,7 @@ impl JobLanes {
     }
 
     /// Keeps `worker_id` out of the rest of this job.
-    fn exclude(&self, worker_id: u32) {
+    pub(in crate::coordinator) fn exclude(&self, worker_id: u32) {
         let mut excluded = self.lock_excluded();
         if !excluded.contains(&worker_id) {
             excluded.push(worker_id);
@@ -195,7 +209,7 @@ impl JobLanes {
     }
 
     fn lock_excluded(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
-        self.excluded.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::blocks::lock::lock(&self.excluded)
     }
 }
 
@@ -209,27 +223,31 @@ pub(in crate::coordinator) fn next_worker_request_id() -> u32 {
     NEXT_WORKER_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// A [`JoinedWorkerLane`]'s connection and when it last saw traffic, shared with its own
-/// heartbeat thread ([`held_ping_loop`]) -- see the module doc comment.
-struct Held {
-    handle: Mutex<Option<WorkerHandle>>,
-    last_traffic: Mutex<Instant>,
-    /// The lane's connection broke (a chunk or a heartbeat found it dead) and no
-    /// replacement has been checked out since: see [`WorkerLane::lost`].
-    gone: AtomicBool,
+/// The one computer a [`JoinedWorkerLane`] works on: the id of the connection it started with
+/// and the certificate fingerprint shared by every connection of that computer, across
+/// reconnects (the label is a name two computers can share).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Computer {
+    worker_id: u32,
+    fingerprint: Option<Fingerprint>,
 }
 
-/// How long a checked-out connection may go without traffic before a lane pings it itself,
-/// well under the 45 s a joined worker hangs up at (`join::session::JOIN_IDLE_TIMEOUT`).
-/// The registry's liveness pings skip checked-out connections, so the lane must do it.
-const HELD_PING_INTERVAL: Duration = Duration::from_secs(15);
+impl Computer {
+    const fn of(info: &WorkerInfo) -> Self {
+        Self {
+            worker_id: info.worker_id,
+            fingerprint: info.fingerprint,
+        }
+    }
 
-/// How often [`held_ping_loop`] wakes to check -- short so [`JoinedWorkerLane`]'s `Drop`
-/// never waits long for it to notice `stop`.
-const HELD_PING_POLL: Duration = Duration::from_millis(200);
-
-/// How long one heartbeat `PING` may take to get its `PONG`.
-const HELD_PING_DEADLINE: Duration = Duration::from_secs(5);
+    /// Whether `info`'s connection belongs to this computer: the connection the lane started
+    /// with (given back after a refused chunk), or another that carries the same certificate.
+    /// A connection without one is told apart by its id alone.
+    fn owns(&self, info: &WorkerInfo) -> bool {
+        info.worker_id == self.worker_id
+            || (self.fingerprint.is_some() && info.fingerprint == self.fingerprint)
+    }
+}
 
 /// A lane over one joined worker connection (see the module doc comment for how it
 /// holds and replaces its connection).
@@ -240,45 +258,102 @@ pub struct JoinedWorkerLane {
     /// held HDR map, the excluded workers.
     job: Arc<JobLanes>,
     held: Arc<Held>,
+    /// The computer this lane was made for: its first connection's id and certificate
+    /// label. A lane only ever takes connections of this computer, so the rate and the load the
+    /// job books under the lane's key are always those of the machine that did the work.
+    computer: Computer,
     /// The payload decoder every chunk of this lane reuses, so its plane buffer (one
     /// frame, ~25 MB at 1080p) and zstd context are allocated once, not per request.
-    /// Only locked inside `run_on`, which already runs under the `held.handle` lock.
+    /// Only locked inside `run_on`, which only one chunk at a time reaches.
     decoder: Mutex<PayloadDecoder>,
+    /// Why the worker's own answer ended the job, until [`WorkerLane::fatal`]
+    /// hands it over once.
+    fatal: Mutex<Option<String>>,
     heartbeat_stop: Arc<AtomicBool>,
     heartbeat: Option<thread::JoinHandle<()>>,
+    /// The connection the lane started with, for [`Self::yield_check`].
+    started_with: WorkerInfo,
+    /// Asked between chunks with [`Self::started_with`]: `true` when a request that waits for a
+    /// worker could use this one, and the lane then gives its connection up if the
+    /// job keeps another lane ([`WorkerLane::should_yield`]).
+    yield_check: Option<YieldCheck>,
 }
 
+/// What a lane asks about its worker between two chunks, see [`JoinedWorkerLane::with_yield_check`].
+pub type YieldCheck = Arc<dyn Fn(&WorkerInfo) -> bool + Send + Sync>;
+
 impl JoinedWorkerLane {
+    /// The lane gives its connection up between chunks whenever `check` says a waiting request
+    /// could use the worker (and the pool still has another lane for the job).
+    #[must_use]
+    pub fn with_yield_check(mut self, check: YieldCheck) -> Self {
+        self.yield_check = Some(check);
+        self
+    }
+
     /// A lane starting on the checked-out `handle`, for the job `job` describes.
     ///
     /// Spawns this lane's own heartbeat thread (see the module doc comment); a spawn failure
     /// (vanishingly unlikely) just means no heartbeat, not a construction failure -- the ordinary
     /// liveness deadlines still apply, just without the extra margin.
     #[must_use]
-    pub fn new(handle: WorkerHandle, registry: Arc<Registry>, job: Arc<JobLanes>) -> Self {
+    pub fn new(mut handle: WorkerHandle, registry: Arc<Registry>, job: Arc<JobLanes>) -> Self {
         let name = format!("joined worker #{}", handle.info().worker_id);
-        let held = Arc::new(Held {
-            handle: Mutex::new(Some(handle)),
-            last_traffic: Mutex::new(Instant::now()),
-            gone: AtomicBool::new(false),
-        });
+        let computer = Computer::of(handle.info());
+        let started_with = handle.info().clone();
+        // The connection's own last byte, not the moment the lane got it.
+        handle.track_traffic();
+        let held = Arc::new(Held::new(handle));
         let heartbeat_stop = Arc::new(AtomicBool::new(false));
         let heartbeat = {
             let held = Arc::clone(&held);
             let stop = Arc::clone(&heartbeat_stop);
-            thread::Builder::new()
-                .name(format!("{name}-heartbeat"))
-                .spawn(move || held_ping_loop(&held, &stop))
-                .ok()
+            spawn_named(&format!("{name}-heartbeat"), move || {
+                held_ping_loop(&held, &stop);
+            })
+            .ok()
         };
         Self {
             name,
             registry,
             job,
             held,
+            computer,
             decoder: Mutex::new(PayloadDecoder::new()),
+            fatal: Mutex::new(None),
             heartbeat_stop,
             heartbeat,
+            started_with,
+            yield_check: None,
+        }
+    }
+
+    fn set_fatal(&self, reason: String) {
+        crate::blocks::lock::lock(&self.fatal).get_or_insert(reason);
+    }
+
+    /// Gives the connection this lane holds back to the registry (idle again, so another
+    /// job or request can take it) and returns whether it held one.
+    ///
+    /// For a lane the pool has ended (retired, removed or finished): the pool keeps the lane
+    /// object until the run returns, and without this its worker would stay checked out and
+    /// idle for the rest of the run. A lane that is inside a chunk right now keeps
+    /// its connection (the chunk's own end decides); so does a lane that later renders again,
+    /// which checks out a worker like any lane that lost its connection.
+    pub fn release(&self) -> bool {
+        self.held.release()
+    }
+
+    /// Frees the decoder's plane buffer, one frame of this lane's memory charge: an ended
+    /// lane's object stays in the pool until the run returns, its reservation does not. A
+    /// decoder in use belongs to a running chunk and is left alone.
+    pub fn free_buffers(&self) {
+        match self.decoder.try_lock() {
+            Ok(mut decoder) => *decoder = PayloadDecoder::new(),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                *poisoned.into_inner() = PayloadDecoder::new();
+            }
+            Err(TryLockError::WouldBlock) => {}
         }
     }
 
@@ -292,17 +367,19 @@ impl JoinedWorkerLane {
         range: SampleRange,
         cancel: &CancelToken,
     ) -> (ChunkResult, Option<String>) {
-        let pixels = scene.width as usize * scene.height as usize;
         let worker_id = handle.info().worker_id;
-        let mut total = ChunkResult::complete(vec![Vec3::ZERO; pixels], 0, None);
+        // No frame is allocated up front: the first part's sum is moved in, and only a second
+        // part of a split range adds to it.
+        let mut total = ChunkResult::complete(Vec::new(), 0, None);
         let mut rest = range;
         let mut parts = 0;
+        let pixels = u64::from(scene.width) * u64::from(scene.height);
         while !rest.is_empty() {
-            let take = rest.samples.min(MAX_SAMPLES_PER_REQUEST);
+            let take = rest.samples().min(MAX_SAMPLES_PER_REQUEST);
             let request = chunk::worker_request(
                 next_worker_request_id(),
                 scene,
-                (rest.first_sample, take),
+                (rest.first_sample(), take),
                 self.job.intent,
             );
             let exchange = chunk::Exchange {
@@ -310,9 +387,10 @@ impl JoinedWorkerLane {
                 cancel,
                 timeouts: self.job.timeouts,
                 asset: self.job.asset.as_deref(),
+                preparing: self.registry.preparing_counts(),
             };
             let mut reply = {
-                let mut decoder = self.decoder.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut decoder = crate::blocks::lock::lock(&self.decoder);
                 chunk::run_request(handle.stream(), request, &mut decoder, exchange)
             };
             parts += 1;
@@ -331,11 +409,11 @@ impl JoinedWorkerLane {
                 );
                 self.job.exclude(worker_id);
             }
-            let usable = if reply.done == take || reply.prefix {
-                reply.done
-            } else {
-                0
-            };
+            if let Some(reason) = reply.fatal.take() {
+                self.set_fatal(reason);
+            }
+            // `settle` already dropped what is not a prefix of the chunk.
+            let usable = reply.done;
             if usable > 0 {
                 if parts == 1 {
                     // `total.sum` is still all +0.0 here, and `reply.sum` also started at
@@ -350,6 +428,7 @@ impl JoinedWorkerLane {
                     }
                 }
                 total.done += usable;
+                total.lost = total.lost.add(reply.lost, pixels);
             }
             total.rate = if parts == 1 { reply.rate } else { None };
             if usable < take || reply.broken.is_some() {
@@ -377,36 +456,32 @@ impl WorkerLane for JoinedWorkerLane {
         range: SampleRange,
         cancel: &CancelToken,
     ) -> ChunkResult {
-        let mut slot = self
-            .held
-            .handle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let handle = slot
-            .take()
-            .or_else(|| Registry::checkout(&self.registry, |w| self.job.accepts(w)));
+        let handle = self.held.begin_chunk().or_else(|| {
+            Registry::checkout(&self.registry, |w| {
+                self.computer.owns(w) && self.job.accepts(w)
+            })
+        });
         let Some(mut handle) = handle else {
-            self.held.gone.store(true, Ordering::Relaxed);
+            self.held.end_chunk(ChunkEnd::Lost);
             return ChunkResult::failed("no idle joined worker to take the chunk".to_string());
         };
-        self.held.gone.store(false, Ordering::Relaxed);
+        // The lane reads the connection's bytes, so its own record of the last one is ours.
+        handle.track_traffic();
         let (result, broken) = self.run_on(&mut handle, scene, range, cancel);
-        *self
-            .held
-            .last_traffic
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        handle.note_traffic();
         match broken {
             Some(why) => {
-                self.held.gone.store(true, Ordering::Relaxed);
+                self.held.end_chunk(ChunkEnd::Lost);
                 handle.discard(&why);
             }
             // A clean chunk keeps the connection for the next one; a refused one goes
             // back to the registry before the pool's backoff pause.
-            None if result.error.is_none() => *slot = Some(handle),
-            None => drop(handle),
+            None if result.error.is_none() => self.held.end_chunk(ChunkEnd::Keep(handle)),
+            None => {
+                self.held.end_chunk(ChunkEnd::Released);
+                drop(handle);
+            }
         }
-        drop(slot);
         result
     }
 
@@ -414,118 +489,36 @@ impl WorkerLane for JoinedWorkerLane {
     /// the lane while others remain, and a worker that registers again (under a new id)
     /// is then given a lane of its own.
     fn lost(&self) -> bool {
-        self.held.gone.load(Ordering::Relaxed)
+        self.held.lost()
+    }
+
+    /// The worker's own answer says no other worker can do better with this job:
+    /// the pool ends the run with this reason instead of retrying. Reported once.
+    fn fatal(&self) -> Option<String> {
+        crate::blocks::lock::lock(&self.fatal).take()
+    }
+
+    /// A request is waiting for a worker like this one: the pool ends this lane
+    /// between chunks, when the job has another lane, and the connection goes back (see
+    /// [`Self::release`]).
+    fn should_yield(&self) -> bool {
+        self.yield_check
+            .as_ref()
+            .is_some_and(|check| check(&self.started_with))
     }
 }
 
 impl Drop for JoinedWorkerLane {
-    /// Stops and joins this lane's heartbeat thread -- bounded by [`HELD_PING_POLL`],
-    /// not [`HELD_PING_INTERVAL`], so ending a job never waits long per lane.
+    /// Stops this lane's heartbeat thread and joins it. The thread is woken at once
+    /// (`unpark`), so ending a job -- which checks the connection in and hands the viewer
+    /// its result only after its lanes are dropped -- waits for nothing but a heartbeat
+    /// `PING` already in flight (bounded by its absolute deadline, and only after a long
+    /// silence), not for the thread's next poll.
     fn drop(&mut self) {
-        self.heartbeat_stop.store(true, Ordering::Relaxed);
+        self.heartbeat_stop.store(true, Ordering::Release);
         if let Some(thread) = self.heartbeat.take() {
+            thread.thread().unpark();
             let _ = thread.join();
-        }
-    }
-}
-
-/// One [`JoinedWorkerLane`]'s heartbeat thread body (see the module doc comment): while
-/// `stop` isn't set, every [`HELD_PING_INTERVAL`] with no other traffic, `PING`s the
-/// connection currently idling in `held.handle`, if any.
-///
-/// `render_chunk` holds `held.handle`'s lock for the WHOLE duration of an actual
-/// request, so a successful `try_lock` here, finding a connection in it, means the lane
-/// is genuinely between chunks right now -- never mid-request, never racing
-/// `render_chunk`'s own use of the same connection.
-fn held_ping_loop(held: &Held, stop: &AtomicBool) {
-    while !stop.load(Ordering::Relaxed) {
-        thread::sleep(HELD_PING_POLL);
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let due = held
-            .last_traffic
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .elapsed()
-            >= HELD_PING_INTERVAL;
-        if due {
-            try_heartbeat_once(held);
-        }
-    }
-}
-
-/// One heartbeat attempt for [`held_ping_loop`]: pings the connection currently idling
-/// in `held.handle`, if any, bumping `held.last_traffic` on success or discarding the
-/// connection on failure. A no-op when nothing is checked out there right now, or when
-/// `render_chunk` is already using it (`try_lock` finds it busy).
-///
-/// `held.handle`'s lock is taken only to lift the connection out and, on success, to put
-/// it back -- never held across the ping itself (a network round trip): while it is out,
-/// `render_chunk`'s own blocking `lock()` sees `None` and checks out a fresh idle worker
-/// from the registry rather than waiting, which is fine -- this worker's registry slot
-/// stays `CheckedOut` for as long as this `JoinedWorkerLane` exists regardless of whether
-/// its handle currently sits in `held.handle` or in this function's local `handle`, so
-/// nothing else can ever pick up the SAME connection out from under this ping.
-fn try_heartbeat_once(held: &Held) {
-    let mut slot = match held.handle.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            // `render_chunk` is using the connection right now: real traffic, no
-            // heartbeat needed.
-            return;
-        }
-    };
-    let Some(mut handle) = slot.take() else {
-        // Nothing checked out right now (lost earlier); `render_chunk` checks out
-        // a replacement on its own next call.
-        return;
-    };
-    drop(slot);
-    match ping_held(&mut handle) {
-        Ok(()) => {
-            *held
-                .last_traffic
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Instant::now();
-            *held.handle.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
-        }
-        Err(why) => {
-            tracing::info!(
-                "coordinator job: heartbeat ping to worker #{} failed while it idled between \
-                 chunks: {why}",
-                handle.info().worker_id
-            );
-            handle.discard(&why);
-            held.gone.store(true, Ordering::Relaxed);
-            // `held.handle` stays `None`; `render_chunk`'s own checkout picks a
-            // replacement on its next call, unless the pool removes the lane first.
-        }
-    }
-}
-
-/// Sends `PING` on `handle`'s connection and waits (bounded by [`HELD_PING_DEADLINE`])
-/// for the matching `PONG`.
-fn ping_held(handle: &mut WorkerHandle) -> Result<(), String> {
-    // A fixed nonce is fine: this exchange is fully synchronous, with `held.handle`'s
-    // lock excluding `render_chunk` for its duration, so nothing else could be waiting
-    // on a PONG of its own over this connection at the same time.
-    const NONCE: u64 = 0x4845_4152_5442_4954; // "HEARTBIT" in ASCII hex, arbitrary.
-    let mut conn = handle.stream();
-    conn.set_timeouts(Some(HELD_PING_DEADLINE), Some(HELD_PING_DEADLINE))
-        .map_err(|e| format!("could not arm the heartbeat ping deadline: {e}"))?;
-    pleochroma_net::messages::write_message(&mut conn, &ClientMessage::Ping { nonce: NONCE })
-        .map_err(|e| format!("heartbeat PING failed: {e}"))?;
-    loop {
-        let (event, _payload) = pleochroma_net::messages::read_stream_event(&mut conn)
-            .map_err(|e| format!("heartbeat: no PONG ({e})"))?;
-        match event {
-            StreamEvent::Pong { nonce: NONCE } => {
-                let _ = conn.set_timeouts(None, None);
-                return Ok(());
-            }
-            other => tracing::debug!("coordinator: ignoring {other:?} from a held idle worker"),
         }
     }
 }
@@ -566,6 +559,20 @@ impl OwnLane {
         self.pin = Arc::new(TrayPin::new(Some(intent)));
         self
     }
+
+    /// The CPU tracer threads this lane's chunks use (`0`: all cores).
+    #[must_use]
+    pub const fn threads(&self) -> usize {
+        self.threads
+    }
+}
+
+/// Runs `run` with the plain flag of a [`CancelToken::mirror`], which the tracer takes:
+/// `cancel()` raises it at once, with no thread and no delay, and the link ends when `run`
+/// returns.
+fn with_mirror_flag<R>(cancel: &CancelToken, run: impl FnOnce(&AtomicBool) -> R) -> R {
+    let mirror = cancel.mirror();
+    run(mirror.flag())
 }
 
 impl WorkerLane for OwnLane {
@@ -579,105 +586,205 @@ impl WorkerLane for OwnLane {
         range: SampleRange,
         cancel: &CancelToken,
     ) -> ChunkResult {
-        let traced = crate::stream_emit::trace_range(
-            scene,
-            (range.first_sample, range.samples),
-            self.threads,
-            self.compute_mode,
-            &self.gpu,
-            cancel.as_flag(),
-            &self.pin,
+        let traced = with_mirror_flag(cancel, |flag| {
+            crate::stream_emit::trace_range(
+                scene,
+                (range.first_sample(), range.samples()),
+                self.threads,
+                self.compute_mode,
+                &self.gpu,
+                flag,
+                &self.pin,
+            )
+        });
+        let lost = LostLight::of_report(
+            &traced.lost,
+            u64::from(scene.width) * u64::from(scene.height),
         );
-        if traced.panicked {
-            return ChunkResult::partial(
+        let result = if traced.panicked {
+            ChunkResult::partial(
                 traced.sum,
                 traced.done,
                 "the own lane's tracer panicked on this scene".to_string(),
-            );
-        }
-        if let Some(error) = traced.failed {
-            return ChunkResult::partial(traced.sum, traced.done, error.message);
-        }
-        if traced.done < range.samples {
-            return ChunkResult::partial(traced.sum, traced.done, "cancelled".to_string());
-        }
-        ChunkResult::complete(traced.sum, traced.done, None)
+            )
+        } else if let Some(error) = traced.failed {
+            ChunkResult::partial(traced.sum, traced.done, error.message)
+        } else if traced.done < range.samples() {
+            ChunkResult::partial(traced.sum, traced.done, "cancelled".to_string())
+        } else {
+            ChunkResult::complete(traced.sum, traced.done, None)
+        };
+        result.with_lost(lost)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coordinator::LivenessConfig;
-    use pleochroma_net::messages::{Backend, PayloadEncoding, RenderCapability};
-    use std::{
-        net::{TcpListener, TcpStream},
-        thread,
-    };
 
-    /// A checked-out [`WorkerHandle`] over a real loopback TCP pair, and the far end
-    /// (kept open so the connection stays live).
-    fn checked_out_handle() -> (WorkerHandle, TcpStream) {
-        let registry = Registry::new(LivenessConfig::default());
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
-        let addr = listener
-            .local_addr()
-            .expect("a bound listener has a local address");
-        let near = TcpStream::connect(addr).expect("connect to our own listener");
-        let far = listener
-            .accept()
-            .expect("accept the connection just made")
-            .0;
-        let worker_id = registry.allocate_id();
-        let info = WorkerInfo {
+    /// The flag handed to the tracer is raised by `cancel()` itself: it is read right
+    /// after, with no wait (a polling watcher needed up to 5 ms and could fail this), and it
+    /// starts up when the token was cancelled before the call.
+    #[test]
+    fn the_tracers_flag_is_raised_by_cancel_without_a_wait() {
+        let token = CancelToken::new();
+        let seen = with_mirror_flag(&token, |flag| {
+            assert!(!flag.load(Ordering::Acquire), "an uncancelled token");
+            token.cancel();
+            flag.load(Ordering::Acquire)
+        });
+        assert!(seen, "the flag was up right after cancel()");
+        assert!(with_mirror_flag(&token, |flag| flag.load(Ordering::Acquire)));
+    }
+
+    /// A lane over a worker that answers its first chunk with `ERROR` of `code`.
+    fn refused_with(code: u32) -> (JoinedWorkerLane, ChunkResult) {
+        let (handle, far, registry) = fixtures::checked_out_handle();
+        fixtures::refuse_one_request(far, code);
+        let job = Arc::new(JobLanes::new(
+            LaneNeed::pixels(1),
+            None,
+            LaneTimeouts::default(),
+        ));
+        let lane = JoinedWorkerLane::new(handle, registry, job);
+        let range = SampleRange::new(0, 1).expect("one sample is a range");
+        let result = lane.render_chunk(
+            &crate::test_support::tiny_scene(),
+            range,
+            &CancelToken::new(),
+        );
+        assert!(result.error.is_some(), "a refused chunk reports its error");
+        (lane, result)
+    }
+
+    fn info(worker_id: u32, label: Option<&str>) -> WorkerInfo {
+        WorkerInfo {
             worker_id,
-            capability: RenderCapability {
-                backend: Backend::Cpu { threads: 1 },
+            capability: pleochroma_net::messages::RenderCapability {
+                backend: pleochroma_net::messages::Backend::Cpu { threads: 1 },
                 max_pixels: 1_000,
                 min_cadence_ms: 100,
                 hdr: false,
             },
             peer: None,
-            label: None,
-            payload_encoding: PayloadEncoding::Raw,
+            label: label.map(str::to_owned),
+            fingerprint: label.map(crate::coordinator::test_fingerprint),
+            payload_encoding: pleochroma_net::messages::PayloadEncoding::Raw,
             source_differs: false,
-        };
-        registry.insert(info, Box::new(near), None);
-        let handle =
-            Registry::checkout(&registry, |_| true).expect("the just-inserted worker is idle");
-        (handle, far)
+            batch_credits: 0,
+        }
     }
 
-    /// A peer that reads exactly one `PING` and answers `PONG` with the same nonce,
-    /// then stops (a stand-in for a joined worker's own request loop between chunks).
-    fn answer_one_ping(mut far: TcpStream) {
-        thread::spawn(move || {
-            let message: ClientMessage = pleochroma_net::messages::read_message(&mut far)
-                .expect("the heartbeat sends exactly one PING");
-            let ClientMessage::Ping { nonce } = message else {
-                panic!("expected ClientMessage::Ping, got {message:?}");
-            };
-            pleochroma_net::messages::write_stream_event(
-                &mut far,
-                &StreamEvent::Pong { nonce },
-                None,
+    /// Two computers that carry the same label are two computers: a lane made for one
+    /// never takes a connection of the other.
+    #[test]
+    fn a_lane_tells_two_computers_with_one_label_apart() {
+        let mut other = info(8, Some("studio"));
+        other.fingerprint = Some([0xEE; 32]);
+        let first = Computer::of(&info(3, Some("studio")));
+        assert!(!first.owns(&other), "same label, another certificate");
+        assert!(
+            first.owns(&info(9, Some("studio"))),
+            "the same certificate again"
+        );
+    }
+
+    /// A lane takes back its own connection or one of its computer's certificate (a
+    /// reconnect), and never another computer's, so rates and load are booked under the key of
+    /// the machine that did the work.
+    #[test]
+    fn a_lane_never_changes_computer() {
+        let labelled = Computer::of(&info(3, Some("studio")));
+        assert!(
+            labelled.owns(&info(3, Some("studio"))),
+            "its own connection"
+        );
+        assert!(
+            labelled.owns(&info(7, Some("studio"))),
+            "the same computer, reconnected"
+        );
+        assert!(!labelled.owns(&info(8, Some("laptop"))), "another computer");
+        assert!(
+            !labelled.owns(&info(9, None)),
+            "an unlabelled connection is another computer"
+        );
+
+        let bare = Computer::of(&info(4, None));
+        assert!(bare.owns(&info(4, None)), "its own connection");
+        assert!(
+            !bare.owns(&info(5, None)),
+            "without a label only the id tells computers apart"
+        );
+        assert!(!bare.owns(&info(6, Some("studio"))));
+    }
+
+    /// A lane whose computer left reports itself lost instead of taking another worker.
+    #[test]
+    fn a_lane_whose_computer_is_gone_reports_lost_not_another_worker() {
+        let (handle, far, registry) = fixtures::checked_out_handle();
+        let job = Arc::new(JobLanes::new(
+            LaneNeed::pixels(1),
+            None,
+            LaneTimeouts::default(),
+        ));
+        let lane = JoinedWorkerLane::new(handle, Arc::clone(&registry), job);
+        // The lane's computer disconnects while another computer stands idle.
+        drop(far);
+        let (_other, _other_far) = fixtures::insert_worker(&registry, Some("laptop"));
+        assert!(lane.release(), "the lane gives its idle connection back");
+        let own_id = lane.computer.worker_id;
+        registry.remove(own_id, "test: the computer left");
+        let range = SampleRange::new(0, 1).expect("one sample is a range");
+        let result = lane.render_chunk(
+            &crate::test_support::tiny_scene(),
+            range,
+            &CancelToken::new(),
+        );
+        assert!(
+            result.error.is_some(),
+            "no connection of its own computer to carry the chunk"
+        );
+        assert!(
+            lane.lost(),
+            "the lane is lost, for the job's late-lane feed to replace"
+        );
+        assert_eq!(
+            result.error.as_deref(),
+            Some("no idle joined worker to take the chunk")
+        );
+        assert!(
+            Registry::checkout(&registry, |_| true).is_some(),
+            "the other computer was never taken"
+        );
+    }
+
+    /// A final refusal ends the job once. The viewer gets the coordinator's own wording
+    /// and the trusted code name, without the worker's message.
+    #[test]
+    fn a_worker_refusing_the_job_makes_the_lane_report_it_once() {
+        let (lane, result) = refused_with(error_codes::VALIDATION_FAILED);
+        // A failed chunk carries no full-frame zero buffer to the pool.
+        assert!(
+            result.sum.is_empty(),
+            "no frame is allocated for a failed chunk"
+        );
+        let reason = lane.fatal().expect("the job is refused for good");
+        assert_eq!(
+            reason,
+            format!(
+                "joined worker #{} refused the job (VALIDATION_FAILED)",
+                lane.computer.worker_id
             )
-            .expect("writing PONG must not fail on a live loopback socket");
-        });
+        );
+        assert!(!reason.contains("the worker says no"), "{reason}");
+        assert!(lane.fatal().is_none(), "reported once");
     }
 
+    /// A worker that is merely busy costs the chunk a retry, not the job.
     #[test]
-    fn ping_held_succeeds_against_a_peer_that_answers_pong() {
-        let (mut handle, far) = checked_out_handle();
-        answer_one_ping(far);
-        ping_held(&mut handle).expect("a live peer answering PONG must succeed");
-    }
-
-    #[test]
-    fn ping_held_fails_against_a_silent_peer() {
-        let (mut handle, _far) = checked_out_handle();
-        // `_far` is kept alive (not dropped) but never answers -- `ping_held` must
-        // still fail once `HELD_PING_DEADLINE` passes, not hang.
-        assert!(ping_held(&mut handle).is_err());
+    fn a_busy_worker_leaves_the_job_to_the_pools_retries() {
+        let (lane, _) = refused_with(error_codes::REQUEST_IN_FLIGHT);
+        assert!(lane.fatal().is_none());
+        assert!(!lane.lost(), "a refusal does not break the connection");
     }
 }

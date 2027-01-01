@@ -1,8 +1,25 @@
 use super::*;
-use pleochroma::optics::{
-    absorption::{AbsorptionTensor, legacy_rgb_bands},
-    dispersion::DispersionModel,
+use pleochroma::{
+    cast::f64_to_f32,
+    geometry::GpuFacetPlane,
+    optics::{
+        absorption::{AbsorptionTensor, legacy_rgb_bands},
+        dispersion::DispersionModel,
+    },
+    render_setup,
 };
+use pleochroma_cut_core::{StoneRenderEffects, material::MaterialSelection};
+
+fn resolved(selection: &MaterialSelection, lookup: &dyn MaterialLookup) -> StoneMaterial {
+    resolve_stone_material(selection, 1.90, lookup).expect("a valid explicit selection")
+}
+
+fn named(name: &str) -> MaterialSelection {
+    MaterialSelection {
+        name: Some(name.to_owned()),
+        ..MaterialSelection::none()
+    }
+}
 
 // --- EditorMaterialLookup::specific_gravity ---
 
@@ -108,14 +125,29 @@ fn material_for_refractive_index_refuses_when_nothing_is_close() {
     assert!(material_for_refractive_index(1.90).is_none());
 }
 
-/// An unnamed selection traces as the material the traced name picks, not as diamond, whose
-/// empty absorption bands would render the stone colorless.
+/// A legacy schedule matches a real sapphire. A same-named custom material can
+/// only win an explicit lookup.
 #[test]
-fn traced_gem_material_honours_the_traced_name_for_an_unnamed_selection() {
-    let custom_list: [GemMaterial; 0] = [];
-    let lookup = EditorMaterialLookup::new(&custom_list);
-    let gem = traced_gem_material("Sapphire", &MaterialSelection::none(), &lookup)
-        .expect("Sapphire is a built-in");
+fn guessed_sapphire_uses_the_builtin_and_rates_at_the_actual_width() {
+    let mut design = fresh_design();
+    design.girdle_diameter_mm = Some(12.0);
+    design.meta.refractive_index = 1.76;
+    design.material = named("  ");
+    let mut shadow = GemMaterial::diamond();
+    shadow.name = "Sapphire".to_owned();
+    let stone = design_stone_material(&design, &[shadow]).expect("legacy sapphire");
+    assert_eq!(
+        stone.source(),
+        &MaterialSource::Guessed {
+            name: "Sapphire".to_owned(),
+            index: 1.76,
+        }
+    );
+    assert_eq!(
+        stone.source_note().as_deref(),
+        Some("Rated as Sapphire, guessed from the refractive index 1.7600.")
+    );
+    let gem = stone.rendered(12.0);
     let expected = GemMaterial::by_name("Sapphire").expect("Sapphire is a built-in");
     assert_eq!(gem.name, expected.name);
     assert_eq!(gem.absorption, expected.absorption);
@@ -123,33 +155,19 @@ fn traced_gem_material_honours_the_traced_name_for_an_unnamed_selection() {
         !gem.absorption.o_ray.is_empty(),
         "test premise: Sapphire must carry real absorption bands, or this test cannot tell it apart from diamond"
     );
+    let planes = pleochroma::geometry::cuts::StandardGemCuts::standard_round_brilliant();
+    let rated = render_setup::material_for_stone(expected, 12.0, &planes);
+    assert_ne!(rated, gem);
+    assert_eq!(stone.rated(&design, &planes), rated);
+    assert_eq!(stone.n_d(), f64::from(gem.dispersion.n_d()));
+    assert_eq!(
+        stone.critical_angle_deg(),
+        pleochroma_cut_core::critical_angle_deg(stone.n_d())
+    );
+    assert_eq!(material_guess(&design, 1.76).expect("guess").1, "Sapphire");
 }
 
-/// An RI override still flattens the dispersion -- the traced name decides WHICH
-/// material, the override decides its index, exactly as `resolved_gem_material` does.
-#[test]
-fn traced_gem_material_applies_the_refractive_index_override() {
-    let selection = MaterialSelection {
-        name: None,
-        specific_gravity_override: None,
-        refractive_index_override: Some(1.66),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    let custom_list: [GemMaterial; 0] = [];
-    let lookup = EditorMaterialLookup::new(&custom_list);
-    let gem = traced_gem_material("Quartz", &selection, &lookup).expect("Quartz is a built-in");
-    assert!((f64::from(gem.dispersion.evaluate(400.0)) - 1.66).abs() < 1e-6);
-    assert!((f64::from(gem.dispersion.evaluate(700.0)) - 1.66).abs() < 1e-6);
-}
-
-/// A body-color override reaches BOTH resolution paths -- the optimizer/tilt
-/// curve's `resolved_gem_material` and the render's `traced_gem_material` -- and
-/// changes only the absorption: the name (and so every SG/RI lookup by name) and
-/// the dispersion stay sapphire's own.
+/// Both the renderer and the rating path see the selected color and host.
 #[test]
 fn a_body_color_override_reaches_both_resolution_paths() {
     let yellow = [0.2f32, 0.4, 2.8];
@@ -163,54 +181,28 @@ fn a_body_color_override_reaches_both_resolution_paths() {
     let expected_absorption = AbsorptionTensor::isotropic(legacy_rgb_bands(yellow));
     let base = GemMaterial::sapphire();
 
-    let resolved = resolved_gem_material(&selection, &lookup);
-    let traced =
-        traced_gem_material("Sapphire", &selection, &lookup).expect("Sapphire is a built-in");
+    let stone = resolved(&selection, &lookup);
+    let design = fresh_design();
+    let resolved = stone.rated(&design, &[]);
+    let traced = stone.rendered(0.0);
     for gem in [&resolved, &traced] {
         assert_eq!(gem.name, "Sapphire");
         assert_eq!(gem.dispersion, base.dispersion);
         assert_eq!(gem.absorption, expected_absorption);
     }
+    assert_eq!(resolved, render_setup::material_for_stone(traced, 0.0, &[]));
+}
+
+#[test]
+fn resolving_an_unknown_name_is_refused_as_not_in_catalog() {
     assert_eq!(
-        resolved, traced,
-        "the two paths must describe the same stone"
+        resolve_stone_material(&named("Kryptonite"), 1.76, &BuiltinMaterials),
+        Err(MaterialProblem::NotInCatalog("Kryptonite".to_owned()))
     );
 }
 
-/// With both overrides set, both apply: flat dispersion at the typed RI AND the
-/// color's absorption.
 #[test]
-fn ri_and_body_color_overrides_compose() {
-    let blue = [2.8f32, 1.2, 0.1];
-    let selection = MaterialSelection {
-        name: Some("Quartz".to_string()),
-        refractive_index_override: Some(1.60),
-        ..MaterialSelection::none()
-    }
-    .with_body_color(Some(blue));
-    let custom_list: [GemMaterial; 0] = [];
-    let lookup = EditorMaterialLookup::new(&custom_list);
-    let gem = resolved_gem_material(&selection, &lookup);
-    assert!((f64::from(gem.dispersion.evaluate(450.0)) - 1.60).abs() < 1e-6);
-    assert_eq!(
-        gem.absorption,
-        AbsorptionTensor::isotropic(legacy_rgb_bands(blue))
-    );
-}
-
-/// Refuses rather than substituting: an unresolvable name leaves
-/// `RenderContext::material_override` unset, so the by-name lookup in
-/// `bridge::render_thread::context::resolve_material` decides on its own instead of
-/// being overridden by a material nobody asked for.
-#[test]
-fn traced_gem_material_refuses_an_unknown_name() {
-    let custom_list: [GemMaterial; 0] = [];
-    let lookup = EditorMaterialLookup::new(&custom_list);
-    assert!(traced_gem_material("Kryptonite", &MaterialSelection::none(), &lookup).is_none());
-}
-
-#[test]
-fn resolved_gem_material_uses_the_real_dispersion_curve_with_no_override() {
+fn a_named_stone_material_renders_with_the_real_dispersion_curve_with_no_override() {
     let selection = MaterialSelection {
         name: Some("Quartz".to_string()),
         specific_gravity_override: None,
@@ -223,77 +215,9 @@ fn resolved_gem_material_uses_the_real_dispersion_curve_with_no_override() {
     };
     let custom_list: [GemMaterial; 0] = [];
     let lookup = EditorMaterialLookup::new(&custom_list);
-    let gem = resolved_gem_material(&selection, &lookup);
+    let gem = resolved(&selection, &lookup).rendered(7.0);
     let expected = GemMaterial::by_name("Quartz").unwrap();
     assert_eq!(gem.dispersion, expected.dispersion);
-}
-
-#[test]
-fn resolved_gem_material_flattens_dispersion_to_the_override_value() {
-    let selection = MaterialSelection {
-        name: Some("Diamond".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: Some(1.70),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    let custom_list: [GemMaterial; 0] = [];
-    let lookup = EditorMaterialLookup::new(&custom_list);
-    let gem = resolved_gem_material(&selection, &lookup);
-    // Evaluated at several wavelengths -- a flat fit must agree everywhere,
-    // not just at the sodium D line the override was authored against.
-    for lambda in [450.0f32, 589.3, 650.0] {
-        assert!((f64::from(gem.dispersion.evaluate(lambda)) - 1.70).abs() < 1e-4);
-    }
-    // Every other field (crystal system, absorption, c-axis) stays whatever
-    // the resolved base material ("Diamond") already had -- only dispersion
-    // is replaced.
-    let base = GemMaterial::diamond();
-    assert_eq!(gem.crystal_system, base.crystal_system);
-    assert_eq!(gem.absorption, base.absorption);
-}
-
-/// A custom material built from Sellmeier coefficients keeps its curve through every
-/// path a design's material resolves by (lookup, optimizer/tilt resolution, render
-/// trace); only an RI override flattens it, by design.
-#[test]
-fn a_custom_dispersion_model_survives_every_resolution_path_until_an_ri_override() {
-    let model = GemMaterial::by_name("Glass (N-BK7)")
-        .expect("N-BK7 is a built-in")
-        .dispersion;
-    assert!(matches!(model, DispersionModel::Sellmeier3 { .. }));
-    let custom = GemMaterial::new_custom_with_dispersion("My Glass", model, 0.0, [0.0; 3]);
-    let custom_list = [custom];
-    let lookup = EditorMaterialLookup::new(&custom_list);
-
-    let found = lookup
-        .lookup("my glass")
-        .expect("custom materials match any case");
-    assert_eq!(found.dispersion, model);
-
-    let selection = MaterialSelection {
-        name: Some("My Glass".to_string()),
-        ..MaterialSelection::none()
-    };
-    assert_eq!(resolved_gem_material(&selection, &lookup).dispersion, model);
-    let traced =
-        traced_gem_material("My Glass", &selection, &lookup).expect("the custom name resolves");
-    assert_eq!(traced.dispersion, model);
-
-    // The documented exception: a typed RI override replaces the curve with a flat one
-    // at that index.
-    let overridden = MaterialSelection {
-        refractive_index_override: Some(1.60),
-        ..selection
-    };
-    let flat = resolved_gem_material(&overridden, &lookup);
-    assert_ne!(flat.dispersion, model);
-    for lambda in [450.0f32, 589.3, 700.0] {
-        assert!((f64::from(flat.dispersion.evaluate(lambda)) - 1.60).abs() < 1e-4);
-    }
 }
 
 /// At sapphire's own RI, the nearest-first list must start with Sapphire
@@ -329,26 +253,26 @@ fn nearest_built_in_material_finds_quartz_for_its_own_ri() {
 
 #[test]
 fn nearest_built_in_material_returns_none_outside_tolerance() {
-    // 1.9999 sits roughly halfway between Spinel (~1.727) and Zircon
-    // (~1.923)/Tanzanite (~1.69) -- nothing in the table is genuinely close,
-    // so a tight tolerance must find nothing rather than force a match.
+    let zircon = pleochroma_cut_core::built_in_refractive_index("Zircon").unwrap();
+    let cz = pleochroma_cut_core::built_in_refractive_index("Cubic Zirconia").unwrap();
+    assert!(zircon < 1.9999 && 1.9999 < cz, "1.9999 lies between them");
     assert_eq!(nearest_built_in_material(1.9999, 0.001), None);
 }
 
 #[test]
 fn nearest_built_in_material_picks_the_closest_when_two_are_within_tolerance() {
-    // Diamond (~2.417) and Cubic Zirconia (~2.15-2.2ish) may both fall within
-    // a generous tolerance of some intermediate n_d -- the closer one must
-    // win, not merely list order.
-    let diamond_n_d = pleochroma_cut_core::built_in_refractive_index("Diamond").unwrap();
-    let (name, _) = nearest_built_in_material(diamond_n_d - 0.02, 0.5).unwrap();
-    assert_eq!(name, "Diamond");
+    // Quartz comes after Emerald in the candidate list and lies closer to this sample.
+    let emerald = pleochroma_cut_core::built_in_refractive_index("Emerald").unwrap();
+    let quartz = pleochroma_cut_core::built_in_refractive_index("Quartz").unwrap();
+    let sample = 0.25_f64.mul_add(emerald - quartz, quartz);
+    let (name, _) = nearest_built_in_material(sample, emerald - quartz).unwrap();
+    assert_eq!(name, "Quartz");
 }
 
 // --- Selection round trip: every `MaterialCatalogue` entry must resolve to
 // a `GemMaterial` of the SAME name and RI on the render side ---
 
-/// `EditorMaterialLookup::lookup` and the render's `resolve_material` share one precedence: a
+/// `EditorMaterialLookup::lookup` and the render's `find_material` share one precedence: a
 /// custom material by case-insensitive name first, then the built-ins. This is the round trip a
 /// design's `MaterialSelection::name` takes from a picker to the traced render.
 #[test]
@@ -381,7 +305,7 @@ fn every_catalogue_entry_resolves_to_a_gem_material_of_its_own_name_and_ri() {
             color_pattern_override: None,
             color_variant_override: None,
         };
-        let resolved = resolved_gem_material(&selection, &lookup);
+        let resolved = resolved(&selection, &lookup).rendered(7.0);
         assert_eq!(
             resolved.name, entry.name,
             "catalog entry {:?} resolved to the wrong material",
@@ -398,56 +322,73 @@ fn every_catalogue_entry_resolves_to_a_gem_material_of_its_own_name_and_ri() {
     }
 }
 
-/// The render-path counterpart of the round trip above: `traced_gem_material`
-/// (what `view::sync_viewport_material_link` actually calls) must agree too,
-/// for every catalogue entry, with no RI override in play.
+/// The same catalog round trip through the design's rendering path.
 #[test]
 fn every_catalogue_entry_traces_as_a_gem_material_of_its_own_name() {
     let catalogue = pleochroma_cut_core::MaterialCatalogue::build(&[]);
-    let lookup = EditorMaterialLookup::new(&[]);
+    let mut design = fresh_design();
     for entry in catalogue.entries() {
-        let gem = traced_gem_material(&entry.name, &MaterialSelection::none(), &lookup)
-            .unwrap_or_else(|| panic!("{} must resolve via traced_gem_material", entry.name));
+        design.material = named(&entry.name);
+        let gem = design_stone_material(&design, &[])
+            .unwrap_or_else(|error| panic!("{}: {error}", entry.name))
+            .rendered(7.0);
         assert_eq!(gem.name, entry.name);
     }
 }
-
-// --- traced_material_for: an unresolvable name refuses with a reason ---
 
 fn fresh_design() -> Design {
     crate::EditorSession::fresh().design
 }
 
 #[test]
-fn traced_material_for_names_a_resolvable_built_in_selection() {
+fn design_stone_material_names_a_resolvable_built_in_selection() {
     let mut design = fresh_design();
     design.material.name = Some("Sapphire".to_string());
-    let (name, unresolved) = traced_material_for(&design, &[]);
-    assert_eq!(name, "Sapphire");
-    assert_eq!(unresolved, None);
+    let stone = design_stone_material(&design, &[]).expect("Sapphire");
+    assert_eq!(stone.name(), "Sapphire");
+    assert_eq!(
+        stone.source(),
+        &MaterialSource::Named("Sapphire".to_owned())
+    );
+    assert_eq!(stone.source_note(), None);
 }
 
 #[test]
-fn traced_material_for_names_a_resolvable_custom_selection() {
+fn design_stone_material_names_a_resolvable_custom_selection() {
     let mut design = fresh_design();
     design.material.name = Some("My Garnet".to_string());
     let mut custom = GemMaterial::diamond();
     custom.name = "My Garnet".to_string();
-    let (name, unresolved) = traced_material_for(&design, &[custom]);
-    assert_eq!(name, "My Garnet");
-    assert_eq!(unresolved, None);
+    let stone = design_stone_material(&design, &[custom]).expect("My Garnet");
+    assert_eq!(stone.name(), "My Garnet");
+    assert_eq!(
+        stone.source(),
+        &MaterialSource::Named("My Garnet".to_owned())
+    );
+    assert_eq!(stone.source_note(), None);
 }
 
 /// A name that resolves through neither the built-in table nor the custom materials (a deleted
 /// custom material, or a hand-edited name) must refuse, not report itself resolved.
 #[test]
-fn traced_material_for_refuses_a_name_no_catalogue_resolves() {
+fn design_stone_material_refuses_a_name_no_catalogue_resolves() {
     let mut design = fresh_design();
     design.material.name = Some("Deleted Custom Garnet".to_string());
-    let (name, unresolved) = traced_material_for(&design, &[]);
-    assert_eq!(name, "");
-    let reason = unresolved.expect("an unresolvable name must refuse, not substitute");
-    assert!(reason.contains("Deleted Custom Garnet"));
+    design.meta.refractive_index = f64::from(GemMaterial::diamond().dispersion.n_d());
+    for typed in [None, Some(design.meta.refractive_index)] {
+        design.material.refractive_index_override = typed;
+        let problem = design_stone_material(&design, &[]).expect_err("deleted name");
+        assert_eq!(
+            problem,
+            MaterialProblem::NotInCatalog("Deleted Custom Garnet".to_owned())
+        );
+        assert_eq!(
+            problem.sentence(),
+            "Material Deleted Custom Garnet is not in the library. Pick a material in \
+             the Stone tab, or save the custom material again."
+        );
+        assert_eq!(material_guess(&design, 1.76), None);
+    }
 }
 
 // --- applied_material_guess ---
@@ -486,7 +427,9 @@ fn an_unsupported_pattern_version_renders_the_plain_material_and_is_named() {
     design.material.color_pattern_override = Some(pattern);
 
     let plain = GemMaterial::sapphire();
-    let rendered = with_design_pattern(plain.clone(), &design);
+    let stone = design_stone_material(&design, &[]).expect("Sapphire");
+    let rendered = stone.rendered(9.0);
+    assert_eq!(stone.pattern_problem(9.0), design_pattern_problem(&design));
     assert_eq!(rendered.absorption, plain.absorption);
     assert_eq!(rendered.absorption_unit, plain.absorption_unit);
     assert!(rendered.zoning.is_none());
@@ -502,3 +445,240 @@ fn an_unsupported_pattern_version_renders_the_plain_material_and_is_named() {
     );
     assert!(problem.contains("material's own color"), "{problem}");
 }
+
+#[test]
+fn named_and_inferred_diamond_are_distinct_from_an_unmatched_schedule() {
+    let mut design = fresh_design();
+    let diamond = GemMaterial::diamond();
+    let index = f64::from(diamond.dispersion.n_d());
+    design.meta.refractive_index = index;
+    design.material = named("Diamond");
+    let explicit = design_stone_material(&design, &[]).expect("named");
+    assert_eq!(explicit.source(), &MaterialSource::Named("Diamond".into()));
+    assert_eq!(explicit.rendered(9.0), diamond);
+    design.material = MaterialSelection::none();
+    let inferred = design_stone_material(&design, &[]).expect("matched");
+    assert_eq!(
+        inferred.source(),
+        &MaterialSource::Guessed {
+            name: "Diamond".into(),
+            index,
+        }
+    );
+    assert_eq!(inferred.rendered(9.0), diamond);
+    design.meta.refractive_index = 1.90;
+    let problem = design_stone_material(&design, &[]).expect_err("no match");
+    assert_eq!(problem, MaterialProblem::NoMaterial(1.90));
+    assert_eq!(
+        problem.sentence(),
+        "Pick a target material in the Stone tab: this design names none, and its \
+         refractive index 1.9000 matches no listed material within 0.02."
+    );
+}
+
+#[derive(Default)]
+struct CountedLookup(std::cell::Cell<usize>);
+
+impl MaterialLookup for CountedLookup {
+    fn lookup(&self, name: &str) -> Option<GemMaterial> {
+        self.0.set(self.0.get() + 1);
+        let mut custom = GemMaterial::sapphire();
+        custom.name = "Diamond".to_owned();
+        EditorMaterialLookup::new(&[custom]).lookup(name)
+    }
+
+    fn specific_gravity(&self, _: &str) -> Option<f64> {
+        panic!("resolving optics should not ask for specific gravity")
+    }
+}
+
+#[test]
+fn a_named_target_uses_its_custom_host_once_and_keeps_the_override() {
+    let lookup = CountedLookup::default();
+    let mut selection = named("diamond");
+    selection.refractive_index_override = Some(1.612_345);
+    let stone = resolved(&selection, &lookup);
+    let expected = GemMaterial::sapphire();
+    assert_eq!(stone.name(), "Diamond");
+    assert_eq!(stone.source_note(), None);
+    assert_eq!(stone.n_d(), 1.612_345);
+    let before = stone.clone();
+    for mm in [8.0, 0.0, 8.0] {
+        let gem = stone.rendered(mm);
+        assert_eq!(gem.absorption, expected.absorption);
+        assert_eq!(gem.optical_character, expected.optical_character);
+        assert_eq!(gem.dispersion.n_d(), 1.612_345);
+        let effects = StoneRenderEffects::default();
+        assert_eq!(stone.rated_at(mm, &effects, &[]).dispersion, gem.dispersion);
+    }
+    assert_eq!(stone, before);
+    assert_eq!(lookup.0.get(), 1);
+}
+
+#[test]
+fn invalid_index_never_reaches_a_lookup_or_guess() {
+    let lookup = CountedLookup::default();
+    let mut design = fresh_design();
+    for index in invalid_index::INVALID_INDICES {
+        for selection in [named("Diamond"), MaterialSelection::none()] {
+            design.material = selection;
+            design.material.refractive_index_override = Some(index);
+            let error = resolve_stone_material(&design.material, 1.76, &lookup)
+                .expect_err("invalid explicit index");
+            invalid_index::assert_index_problem(&error, index);
+            assert_eq!(material_guess(&design, 1.76), None);
+        }
+    }
+    assert_eq!(lookup.0.get(), 0);
+}
+
+#[test]
+fn typed_indices_are_flat_isotropic_and_accept_color_without_a_species() {
+    use pleochroma::optics::materials::OpticalCharacter;
+
+    let lookup = CountedLookup::default();
+    let mut design = fresh_design();
+    let sapphire = f64::from(GemMaterial::sapphire().dispersion.n_d());
+    for index in [sapphire, 1.90] {
+        design.material = MaterialSelection {
+            refractive_index_override: Some(index),
+            ..MaterialSelection::none()
+        };
+        let plain = resolved(&design.material, &lookup);
+        assert_eq!(plain.source(), &MaterialSource::Typed(index));
+        assert_eq!(plain.name(), format!("Custom RI {index:.4}"));
+        assert_eq!(material_guess(&design, 1.76), None);
+        let gem = plain.rendered(7.0);
+        assert_eq!(gem.optical_character, OpticalCharacter::Isotropic);
+        assert_eq!(gem.birefringence_delta, 0.0);
+        assert_eq!(gem.absorption, AbsorptionTensor::isotropic(Vec::new()));
+        for wavelength in [400.0, 589.3, 700.0] {
+            assert_eq!(gem.dispersion.evaluate(wavelength), f64_to_f32(index));
+        }
+        let yellow = [0.2, 0.4, 2.8];
+        let colored = design.material.clone().with_body_color(Some(yellow));
+        let stone = resolved(&colored, &lookup);
+        assert_eq!(
+            stone.source_note(),
+            Some(format!(
+                "Rated using the typed refractive index {index:.4}."
+            ))
+        );
+        assert_eq!(stone.rendered(7.0), gem.with_body_color(yellow));
+    }
+    assert_eq!(lookup.0.get(), 0);
+}
+
+fn cube(half_width: f32) -> Vec<GpuFacetPlane> {
+    use glam::Vec3;
+    [Vec3::X, Vec3::Y, Vec3::Z]
+        .into_iter()
+        .flat_map(|axis| [axis, -axis])
+        .map(|normal| GpuFacetPlane::try_new(normal, -half_width).expect("a valid cube face"))
+        .collect()
+}
+
+#[test]
+fn typed_bands_are_sized_from_each_model_with_no_cumulative_correction() {
+    let mut design = fresh_design();
+    let bands = [[560.0, 80.0, 0.4]];
+    design.material = MaterialSelection {
+        refractive_index_override: Some(1.76),
+        ..MaterialSelection::none()
+    }
+    .with_body_color_bands(None, Some(bands.to_vec()), Some(24.5));
+    let stone = design_stone_material(&design, &[]).expect("typed index");
+    let original = stone.rendered(7.0);
+    assert_eq!(original.absorption_path_scale, 24.5);
+    assert_eq!(
+        original.absorption,
+        GemMaterial::sapphire()
+            .with_body_color_bands(&bands, 1.0)
+            .absorption
+    );
+    assert_ne!(
+        render_setup::measure_model_width(&cube(1.0)),
+        render_setup::measure_model_width(&cube(2.0))
+    );
+    for width in [None, Some(11.0), Some(f64::MAX), Some(f64::NAN), Some(-2.0)] {
+        design.girdle_diameter_mm = width;
+        let mm = if width == Some(11.0) { 11.0 } else { 7.0 };
+        for half in [1.0, 2.0, 1.0] {
+            let planes = cube(half);
+            let measured = render_setup::measure_model_width(&planes).expect("closed cube");
+            let gem = stone.rated(&design, &planes);
+            assert_eq!(gem.absorption, original.absorption);
+            assert_eq!(gem.absorption_path_scale, f64_to_f32(mm / measured));
+        }
+    }
+    assert_eq!(stone.rendered(7.0), original);
+}
+
+#[test]
+fn only_the_target_pattern_is_sized_and_oriented_for_each_geometry() {
+    use pleochroma_cut_core::{
+        CrystalAxis,
+        material::pattern::{PatternAxis, TemplateId, follow_noted_pattern, template},
+    };
+
+    let mut design = fresh_design();
+    design.render_effects.c_axis_override_enabled = true;
+    design.render_effects.c_axis_tilt_deg = 90.0;
+    design.render_effects.c_axis_azimuth_deg = 0.0;
+    let patterned = |axis, wavelength| {
+        let mut pattern = template(TemplateId::Bicolor, axis);
+        for at in pattern.unsolved_colors() {
+            pattern.set_color_bands(at, vec![[wavelength, 40.0, 0.3]]);
+        }
+        let mut selection = named("Sapphire");
+        selection.color_pattern_override = Some(pattern);
+        selection
+    };
+    design.material = patterned(PatternAxis::ACROSS, 420.0);
+    let target = patterned(PatternAxis::FollowsCrystalAxis, 520.0);
+    let stone = resolved(&target, &BuiltinMaterials);
+    let original = stone.clone();
+    let gamma = CrystalAxis::slider_direction(90.0, 0.0);
+    for mm in [12.0, 5.0, 12.0] {
+        design.girdle_diameter_mm = Some(mm);
+        let base = target.apply_overrides_at_width(GemMaterial::sapphire(), mm);
+        let other = design
+            .material
+            .apply_overrides_at_width(GemMaterial::sapphire(), mm);
+        assert!(base.zoning.is_some());
+        assert_ne!(base.zoning, other.zoning);
+        assert_eq!(stone.rendered(mm), base);
+        for planes in [cube(1.0), cube(2.0)] {
+            let mut expected = render_setup::material_for_stone_oriented(
+                base.clone(),
+                f64_to_f32(mm),
+                &planes,
+                Some((gamma, None)),
+            );
+            follow_noted_pattern(&mut expected);
+            let rated = stone.rated(&design, &planes);
+            assert_eq!(rated.c_axis, gamma);
+            assert_eq!(rated, expected);
+        }
+    }
+    assert_eq!(stone, original);
+
+    // Refusing a malformed target must never resurrect the valid original pattern.
+    let mut broken = target;
+    let pattern = broken
+        .color_pattern_override
+        .as_mut()
+        .expect("target pattern");
+    pattern.version = pleochroma_cut_core::material::pattern::PATTERN_FORMAT_VERSION + 1;
+    let invalid = resolved(&broken, &BuiltinMaterials);
+    assert_eq!(design_pattern_problem(&design), None);
+    assert!(invalid.pattern_problem(12.0).is_some());
+    assert!(invalid.rated(&design, &cube(1.0)).zoning.is_none());
+}
+
+// An index override keeps the species' dispersion.
+mod index_override;
+mod inference;
+mod invalid_index;
+mod notice;
+mod width;

@@ -12,9 +12,9 @@ use glam::DVec3;
 use super::{
     RoughBase,
     hull::{
-        BUILT_EDITED_CAP, InclusionInfo, add_inclusion_points, built_edited_copies, edited_outer,
-        import_hull, import_mesh, inclusion_list, is_edited_built, is_registered, mesh,
-        recomputed_id, remove_inclusion,
+        BUILT_EDITED_CAP, InclusionInfo, add_inclusion_meshes, add_inclusion_points,
+        built_edited_copies, edited_outer, has_mesh, import_hull, import_mesh, inclusion_list,
+        is_edited_built, is_registered, mesh, place_mesh, recomputed_id, remove_inclusion,
     },
     mesh::RoughMesh,
     mesh_fixture::{C_SHAPE_OBJ, CUBE_OBJ, parse_obj},
@@ -73,6 +73,8 @@ fn cube_rough(size: f64) -> RoughBase {
     import_hull(&cube_at(DVec3::ZERO, size).0).expect("a cube")
 }
 
+/// Inclusion edits register recipes, not roots of their own: twenty edits keep at most
+/// `BUILT_EDITED_CAP` built meshes alive and every id still resolves.
 #[test]
 fn twenty_edits_all_resolve_and_at_most_the_cap_stay_built() {
     let bases = chain(cube_rough(40.7311), 20);
@@ -109,6 +111,13 @@ fn an_evicted_edit_is_built_again_to_the_mesh_and_the_id_it_had() {
     assert_eq!(recomputed_id(&bases[0]), Some(first), "the same content id");
 }
 
+/// The outer arrays (vertices, planes, tree) of a mesh rough are one copy shared by every
+/// edit, so an edit costs its bodies and not a whole mesh.
+///
+/// Adding an inclusion to a rough that has some does not run `RoughMesh::new` (weld
+/// and self-intersection phases) on its outer mesh again: `Start::outer_and_bodies` hands out the
+/// recipe's `Arc`, so the mesh is the very same allocation after every further edit. Only a rough
+/// read back from a saved plan (`Held::Loaded`) rebuilds its outer mesh, once, as a reload does.
 #[test]
 fn every_edit_of_a_rough_shares_one_outer_mesh() {
     let bases = chain(cube_rough(41.2217), 6);
@@ -119,6 +128,7 @@ fn every_edit_of_a_rough_shares_one_outer_mesh() {
     }
 }
 
+/// The first edit of an imported mesh clones nothing of it.
 #[test]
 fn the_first_edit_of_a_mesh_rough_shares_the_mesh_of_its_import() {
     let (points, tris) = parse_obj(C_SHAPE_OBJ);
@@ -201,4 +211,116 @@ fn the_inclusions_of_an_evicted_edit_are_listed_without_building_it() {
     let listed = inclusion_list(first);
     assert_eq!(listed, vec![InclusionInfo::of(&body)]);
     assert!(!is_edited_built(first), "listing built nothing");
+}
+
+#[test]
+fn asking_whether_an_evicted_rough_has_a_mesh_builds_nothing() {
+    let steps = chain(cube_rough(43.7), 6);
+    let first = id_of(&steps[0]);
+    assert!(!is_edited_built(first), "the first edit is no longer built");
+    assert!(has_mesh(first), "an edited rough has a mesh");
+    assert!(!is_edited_built(first), "asking built nothing");
+}
+
+#[test]
+fn a_rough_has_a_mesh_when_its_root_has_one() {
+    let convex = cube_rough(45.3117);
+    let convex_scaled = convex.try_scaled(1.25).expect("a hull scales");
+    let (points, tris) = parse_obj(C_SHAPE_OBJ);
+    let points: Vec<DVec3> = points.iter().map(|&p| p * 1.4437).collect();
+    let (c_shape, _) = import_mesh(&points, &tris).expect("imports");
+    let c_scaled = c_shape.try_scaled(1.25).expect("a mesh scales");
+    let edited = add_cube(&cube_rough(45.7719), grid(1)[0]);
+    let edited_scaled = edited.try_scaled(1.25).expect("an edited rough scales");
+    for (what, base, expected) in [
+        ("convex hull without triangles", convex, false),
+        ("its scaled copy", convex_scaled, false),
+        ("C-shape", c_shape, true),
+        ("scaled C-shape", c_scaled, true),
+        ("edited", edited, true),
+        ("edited, then scaled", edited_scaled, true),
+    ] {
+        assert_eq!(has_mesh(id_of(&base)), expected, "{what}");
+    }
+    assert!(!has_mesh(0xdead_beef_0000_0001), "an unknown id");
+
+    let block = RoughBase::Block {
+        x_mm: 10.0,
+        y_mm: 8.0,
+        z_mm: 6.0,
+    };
+    let cylinder = RoughBase::Cylinder {
+        diameter_mm: 8.0,
+        length_mm: 12.0,
+        axis: crate::rough_plan::Axis::Y,
+    };
+    let pebble = RoughBase::Pebble {
+        x_mm: 10.0,
+        y_mm: 8.0,
+        z_mm: 6.0,
+    };
+    for base in [block, cylinder, pebble] {
+        assert!(!base.has_mesh(), "{base:?}");
+    }
+    assert!(c_shape.has_mesh());
+}
+
+/// Adding an empty list of inclusions to a mesh rough registers nothing new
+/// and hands the rough's own mesh on: `add_inclusion_meshes` takes the `register_unchanged` path
+/// (an `Arc::clone` of the held mesh, no copy of it), so the base is the one it was given and
+/// its mesh is the very same allocation.
+#[test]
+fn adding_no_inclusions_to_a_mesh_rough_keeps_its_base_and_its_one_mesh() {
+    let (points, tris) = parse_obj(C_SHAPE_OBJ);
+    let scale = 1.3121;
+    let points: Vec<DVec3> = points.iter().map(|&p| p * scale).collect();
+    let (root, _) = import_mesh(&points, &tris).expect("imports");
+    let before = mesh(id_of(&root)).expect("a non-convex rough keeps its mesh");
+    let again = add_inclusion_meshes(&root, &[], 0.0).expect("nothing to add");
+    assert_eq!(again, root, "the same rough under the same id");
+    let after = mesh(id_of(&again)).expect("it still has its mesh");
+    assert!(std::sync::Arc::ptr_eq(&before, &after), "one mesh, no copy");
+}
+
+/// A mesh that needs neither a scale nor a move (its hull starts at the
+/// origin) is handed on as the very `Arc` it came in, not copied in full; a move or a scale
+/// still builds a new mesh, and the result of each is the mesh it should be.
+#[test]
+fn a_mesh_that_needs_no_move_is_handed_on_without_a_copy() {
+    let (points, tris) = cube_at(DVec3::ZERO, 20.0);
+    let held = std::sync::Arc::new(RoughMesh::new(&points, &tris).expect("a closed cube"));
+
+    let same = place_mesh(Some(std::sync::Arc::clone(&held)), None, DVec3::ZERO)
+        .expect("no move cannot fail")
+        .expect("a mesh stays a mesh");
+    assert!(std::sync::Arc::ptr_eq(&held, &same), "the Arc, not a copy");
+
+    let lo = DVec3::new(1.0, 2.0, 3.0);
+    let moved = place_mesh(Some(std::sync::Arc::clone(&held)), None, lo)
+        .expect("a move of a cube works")
+        .expect("a mesh stays a mesh");
+    assert!(
+        !std::sync::Arc::ptr_eq(&held, &moved),
+        "a move builds a new mesh"
+    );
+    assert_eq!(
+        *moved,
+        held.translated(-lo).expect("the same move"),
+        "the moved mesh is the translated one"
+    );
+
+    let scaled = place_mesh(Some(std::sync::Arc::clone(&held)), Some(2.0), DVec3::ZERO)
+        .expect("a scale of a cube works")
+        .expect("a mesh stays a mesh");
+    assert!(
+        !std::sync::Arc::ptr_eq(&held, &scaled),
+        "a scale builds a new mesh"
+    );
+    assert_eq!(*scaled, held.scaled(2.0).expect("the same scale"));
+
+    assert_eq!(
+        place_mesh(None, Some(2.0), lo),
+        Ok(None),
+        "no mesh stays none"
+    );
 }

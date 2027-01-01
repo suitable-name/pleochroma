@@ -234,7 +234,7 @@ fn facet_helpers_follow_the_asc_conventions() {
 fn converts_to_an_asc_schedule() {
     let schedule = gem_to_asc_schedule(&sample_design());
     assert_eq!(schedule.gear_teeth, -96);
-    assert_eq!(schedule.gear_reference_angle, 48.0);
+    assert_eq!(schedule.gear_index_offset, 48.0);
     assert_eq!(schedule.symmetry_order, 4);
     assert!(schedule.mirror);
     assert_eq!(schedule.headers, ["Étoile de France", "by A. Designer"]);
@@ -548,39 +548,13 @@ fn a_design_without_facets_warns_that_it_cannot_be_read_back() {
     };
     let schedule = gem_to_asc_schedule(&design);
     assert_eq!(schedule.tiers, [] as [AscTier; 0]);
-    assert!(schedule.warnings.iter().any(|w| w.contains("no facets")));
+    assert!(schedule.warnings.iter().any(|w| w.contains(
+        "the .gem file has no facets, so the design has no tiers and cannot be read back"
+    )));
 }
 
-/// Facets of one tier number with different settings split into separate tiers in
-/// file order, however the tier numbers interleave.
-#[test]
-fn interleaved_tier_numbers_group_in_order_of_first_appearance() {
-    let mut facets = Vec::new();
-    for (number, angle, teeth) in [
-        (1, 40.0, 12.0),
-        (2, 30.0, 12.0),
-        (1, 40.0, 36.0),
-        (1, 45.0, 60.0),
-        (2, 30.0, 84.0),
-    ] {
-        facets.push(GemFacet {
-            tier: number,
-            ..facet(angle, 0.8, teeth, 96, 0.0)
-        });
-    }
-    let design = GemDesign {
-        facets,
-        gear: 96,
-        symmetry: 1,
-        refractive_index: 1.54,
-        ..GemDesign::default()
-    };
-    let schedule = gem_to_asc_schedule(&design);
-    assert_eq!(schedule.tiers.len(), 3);
-    assert_eq!(schedule.tiers[0].indices, [12.0, 36.0]);
-    assert_eq!(schedule.tiers[1].indices, [12.0, 84.0]);
-    assert_eq!(schedule.tiers[2].indices, [60.0]);
-}
+mod grouping;
+mod median;
 
 #[test]
 fn a_failed_varint_retry_reports_the_byte_framing_error() {
@@ -660,6 +634,49 @@ fn design_with_trailer(
     }
 }
 
+/// A decoded trailer with a refractive index or gear offset beyond 1e6 is
+/// replaced, with a warning that names it, before the tooth is computed. Fails with an
+/// `is_finite` check and when the tooth is computed from the stated offset.
+#[test]
+fn trailer_numbers_beyond_the_bound_are_replaced_before_the_tooth_is_computed() {
+    let decoded = |refractive_index, gear_offset| {
+        let design = GemDesign {
+            facets: vec![facet(42.0, 0.8, 12.0, 96, 0.0)],
+            symmetry: 1,
+            gear: 96,
+            refractive_index,
+            gear_offset,
+            unknown_7fff: 0x7FFF,
+            ..GemDesign::default()
+        };
+        parse_gem(&encode_gem(&design)).expect("the fixture decodes")
+    };
+    // (stated index, stated offset, the warning, index, offset, tooth)
+    let cases = [
+        (1e300, 0.0, Some("refractive index"), 1.54, 0.0, 12.0),
+        (1.6, 1e300, Some("gear offset"), 1.6, 0.0, 12.0),
+        (1.6, -1e300, Some("gear offset"), 1.6, 0.0, 12.0),
+        (1.6, 0.0, None, 1.6, 0.0, 12.0),
+        // In range, the offset is kept: the same plane is tooth 6 + 12.
+        (1.6, 6.0, None, 1.6, 6.0, 18.0),
+    ];
+    for (ri, offset, warning, expected_ri, expected_offset, tooth) in cases {
+        let schedule = gem_to_asc_schedule(&decoded(ri, offset));
+        if let Some(field) = warning {
+            assert_eq!(schedule.warnings.len(), 1, "{:?}", schedule.warnings);
+            assert!(schedule.warnings[0].contains(field), "{field}");
+            assert!(schedule.warnings[0].contains("beyond 1e6"));
+        } else {
+            assert_eq!(schedule.warnings, [] as [String; 0]);
+        }
+        for read in [&schedule, &reparse(&schedule)] {
+            assert_eq!(read.refractive_index, expected_ri);
+            assert_eq!(read.gear_index_offset, expected_offset);
+            assert_eq!(read.tiers[0].indices, [tooth], "{ri} {offset}");
+        }
+    }
+}
+
 #[test]
 fn the_converted_sample_design_reparses_as_asc() {
     let schedule = gem_to_asc_schedule(&sample_design());
@@ -695,7 +712,7 @@ fn a_zero_or_absurd_gear_and_a_non_finite_offset_are_defaulted_with_warnings() {
     for gear in [0, 721, -721, i32::MAX, i32::MIN] {
         let schedule = gem_to_asc_schedule(&design_with_trailer(gear, 4, 1.54, f64::NAN));
         assert_eq!(schedule.gear_teeth, 96, "gear {gear}");
-        assert_eq!(schedule.gear_reference_angle, 0.0);
+        assert_eq!(schedule.gear_index_offset, 0.0);
         assert_eq!(schedule.warnings.len(), 2, "{:?}", schedule.warnings);
         let reparsed = reparse(&schedule);
         assert_eq!(reparsed.gear_teeth, 96);
@@ -710,101 +727,4 @@ fn a_zero_or_absurd_gear_and_a_non_finite_offset_are_defaulted_with_warnings() {
     }
 }
 
-/// The corpus directory from `PLEOCHROMA_FORMAT_CORPUS_DIR`.
-fn corpus_dir() -> std::path::PathBuf {
-    std::env::var_os("PLEOCHROMA_FORMAT_CORPUS_DIR")
-        .expect("set PLEOCHROMA_FORMAT_CORPUS_DIR to the fmt_probe directory")
-        .into()
-}
-
-/// Every file in `dir` with extension `ext`, sorted by name.
-fn corpus_files(dir: &std::path::Path, ext: &str) -> Vec<std::path::PathBuf> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .expect("corpus directory")
-        .map(|entry| entry.expect("directory entry").path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
-        .collect();
-    files.sort();
-    files
-}
-
-#[test]
-#[ignore = "reads the .gem corpus from PLEOCHROMA_FORMAT_CORPUS_DIR"]
-fn corpus_all_gem_files_parse() {
-    let files = corpus_files(&corpus_dir().join("gem"), "gem");
-    let (mut parsed, mut scaled, mut preforms, mut failures) = (0, 0, 0, Vec::new());
-    for path in &files {
-        match parse_gem(&std::fs::read(path).expect("read .gem")) {
-            Ok(design) => {
-                parsed += 1;
-                scaled += usize::from((design.vertex_scale - 1.0).abs() > 1e-6);
-                preforms += usize::from(design.preform.is_some());
-            }
-            Err(e) => failures.push(format!("{}: {e}", path.display())),
-        }
-    }
-    println!(
-        "gem corpus: {parsed}/{} parsed, {scaled} with vertex_scale != 1, {preforms} with a preform",
-        files.len()
-    );
-    assert!(failures.is_empty(), "{failures:#?}");
-    assert_ne!(files.len(), 0);
-}
-
-/// Compares a `.gem` against its exact `.asc` export tier by tier.
-fn assert_matches_asc(gem_id: u32, asc_id: u32) {
-    let dir = corpus_dir();
-    let gem_bytes = std::fs::read(dir.join(format!("gem/{gem_id}.gem"))).expect("read .gem");
-    let asc_bytes = std::fs::read(dir.join(format!("asc/{asc_id}.asc"))).expect("read .asc");
-    let from_gem = gem_to_asc_schedule(&parse_gem(&gem_bytes).expect("parse .gem"));
-    let asc = crate::asc::parse_asc_bytes(&asc_bytes).expect("parse .asc");
-    assert_eq!(from_gem.gear_teeth, asc.gear_teeth, "{gem_id}: gear");
-    assert_eq!(
-        from_gem.tiers.len(),
-        asc.tiers.len(),
-        "{gem_id}: tier count"
-    );
-    let teeth = f64::from(asc.gear_teeth_abs());
-    let norm = |i: f64| {
-        let r = i.rem_euclid(teeth);
-        if r < 1e-9 { teeth } else { r }
-    };
-    for (k, (g, a)) in from_gem.tiers.iter().zip(&asc.tiers).enumerate() {
-        assert!(
-            (g.angle_deg - a.angle_deg).abs() < 1e-6,
-            "{gem_id} tier {k}: angle"
-        );
-        assert_eq!(
-            g.angle_deg.is_sign_negative(),
-            a.angle_deg.is_sign_negative(),
-            "{gem_id} tier {k}: side"
-        );
-        assert!(
-            (g.mast - a.mast.abs()).abs() < 1e-6,
-            "{gem_id} tier {k}: mast"
-        );
-        let mut gi: Vec<f64> = g.indices.iter().map(|&i| norm(i)).collect();
-        let mut ai: Vec<f64> = a.indices.iter().map(|&i| norm(i)).collect();
-        gi.sort_by(f64::total_cmp);
-        ai.sort_by(f64::total_cmp);
-        assert_eq!(gi.len(), ai.len(), "{gem_id} tier {k}: index count");
-        for (x, y) in gi.iter().zip(&ai) {
-            assert!(
-                (x - y).abs() < 1e-6,
-                "{gem_id} tier {k}: indices {gi:?} vs {ai:?}"
-            );
-        }
-    }
-    println!(
-        "gem {gem_id} vs asc {asc_id}: {} tiers match",
-        asc.tiers.len()
-    );
-}
-
-#[test]
-#[ignore = "reads the .gem/.asc corpus from PLEOCHROMA_FORMAT_CORPUS_DIR"]
-fn corpus_gem_matches_exact_asc_exports() {
-    assert_matches_asc(6095, 994);
-    assert_matches_asc(6367, 2488);
-    assert_matches_asc(6508, 158);
-}
+mod corpus;

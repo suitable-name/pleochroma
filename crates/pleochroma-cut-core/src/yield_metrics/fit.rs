@@ -4,7 +4,7 @@
 //! The facets are measured without the preform, because the combined arrangement always fits inside
 //! the preform.
 
-use crate::design::Design;
+use crate::design::{AlignedMasts, Design};
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
     stone_metrics::{SolidMetrics, SolidStatus, build_solid_mesh_and_measure, measure_solid},
@@ -34,6 +34,25 @@ pub fn exceeds_preform(design: &Design, solved: &[SolvedTier]) -> Option<Preform
     exceeds_preform_with(design, solved, None)
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
+thread_local! {
+    /// How many rough-fit checks (schedule build, mesh walk, measure walk) this thread ran: the
+    /// probe of the scale-only path. Compiled for this crate's tests and the
+    /// `test-fixtures` feature only.
+    static FIT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of rough-fit checks this thread ran so far.
+///
+/// Test support, available in this crate's tests and with the `test-fixtures` feature: a test
+/// takes it before and after a call and asserts the difference, to pin that the call runs no
+/// rough-fit check (or exactly one).
+#[cfg(any(test, feature = "test-fixtures"))]
+#[must_use]
+pub fn fit_checks_run() -> usize {
+    FIT_CHECKS.with(std::cell::Cell::get)
+}
+
 /// [`exceeds_preform`] for a caller that already measured the rough.
 ///
 /// `rough` is `measure_solid(&design.preform.planes())` when the caller has it. It is used when
@@ -45,7 +64,9 @@ pub(super) fn exceeds_preform_with(
     solved: &[SolvedTier],
     rough: Option<&SolidMetrics>,
 ) -> Option<PreformFit> {
-    let schedule = design.to_asc_schedule_from_solved(solved);
+    #[cfg(any(test, feature = "test-fixtures"))]
+    FIT_CHECKS.with(|count| count.set(count.get() + 1));
+    let schedule = design.geometry_schedule_from_solved(solved);
     let preform_planes = design.preform.planes_offset(design.preform_y_offset);
     // The facet planes as the production arrangement has them, cheater offsets applied: the
     // arrangement lists the rough's planes first.
@@ -84,18 +105,21 @@ pub(super) fn exceeds_preform_with(
 /// the volume of the concave-carved mesh when the design has concave tiers
 /// ([`Design::measure_from_solved_geom`], i.e. `build_solid_mesh_geom`).
 ///
-/// Without concave tiers this is exactly `measure_solid(&design.planes_from_solved(solved))`,
-/// so planar yield figures do not move. Concave tiers that cannot be resolved
+/// Without concave tiers this is exactly `measure_solid(&design.planes_from_aligned(masts))`,
+/// so planar yield figures do not move. `None` when `solved` is not one entry per tier of
+/// `design`. Concave tiers that cannot be resolved
 /// (an invalid tier, too many placements) fall back to the flat stone: a yield
 /// figure that is slightly high is a better answer for a half-edited design than
 /// none, and the validation error is reported elsewhere.
 pub(super) fn finished_metrics(design: &Design, solved: &[SolvedTier]) -> Option<SolidMetrics> {
+    let masts = AlignedMasts::new(design, solved)?;
+    let flat = || measure_solid(&design.planes_from_aligned(&masts));
     if design.concave_tiers.is_empty() {
-        return measure_solid(&design.planes_from_solved(solved));
+        return flat();
     }
     design
-        .measure_from_solved_geom(solved)
-        .unwrap_or_else(|_| measure_solid(&design.planes_from_solved(solved)))
+        .measure_from_solved_geom(masts.as_slice())
+        .unwrap_or_else(|_| flat())
 }
 
 /// The worst violation of `planes`' half-spaces (`n . x <= m`) by any of `vertices`: the
@@ -128,7 +152,7 @@ pub(super) fn worst_halfspace_violation(
 /// The schedule's own facet-plane-only measured extents against the stated preform's
 /// own, all in model (mast) units. Only ever constructed (by [`exceeds_preform`])
 /// when at least one axis genuinely exceeds -- see [`Self::exceeds_any`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PreformFit {
     /// Width of the design, in mast units.
     pub design_width: f64,

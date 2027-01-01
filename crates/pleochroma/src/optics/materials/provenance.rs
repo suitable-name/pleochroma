@@ -113,9 +113,9 @@ Winter 2024) and Cr:Al2O3 \
                 BeAl2O4: Walling-alpha), valid 0.25-2.6 um; the other two principal indices \
                 from the same paper's fits",
             absorption: "E.F. Farrell & R.E. Newnham, American Mineralogist 50 (1965), for the \
-                trichroism and the Cr3+ band systems; beta and gamma measured on Caltech GRR 874 \
-                (Lake Manyara; G. R. Rossman) plus the Fe3+ bands of GRR 171; alpha is not \
-                measured and is estimated from gamma",
+                trichroism and the Cr3+ band systems; β and γ measured on Caltech GRR 874 \
+                (Lake Manyara; G. R. Rossman) plus the Fe3+ bands of GRR 171; α is not \
+                measured and is estimated from γ",
             absorption_estimated: true,
         },
     ),
@@ -127,9 +127,9 @@ Winter 2024) and Cr:Al2O3 \
                 Society's cited range 1.61-1.638; its B-G interval 0.0141 is converted to F-C \
                 with the ratio 0.579",
             absorption: "K. Nassau, Gemstone Enhancement (2nd ed., Butterworth-Heinemann, 1994), \
-                for the color center of London and Sky Blue topaz; alpha and beta measured on the \
-                electron-irradiated Caltech GRR 825c; gamma is not measured and is taken equal to \
-                beta",
+                for the color center of London and Sky Blue topaz; α and β measured on the \
+                electron-irradiated Caltech GRR 825c; γ is not measured and is taken equal to \
+                β",
             absorption_estimated: true,
         },
     ),
@@ -232,9 +232,9 @@ Winter 2024) and Cr:Al2O3 \
             dispersion: "Alexandrite's Walling et al. (1980) Sellmeier shape with only the \
                 leading constant retargeted, so that n_d is this variety's 1.746 (see \
                 Alexandrite)",
-            absorption: "Farrell & Newnham, Am. Mineral. 50 (1965), for the Fe3+ bands; beta and \
-                gamma from the Caltech spectra of GRR 171 (Minas Gerais, 1.193 mm); alpha was \
-                never measured and is estimated as the mean of beta and gamma; mixed with a \
+            absorption: "Farrell & Newnham, Am. Mineral. 50 (1965), for the Fe3+ bands; β and \
+                γ from the Caltech spectra of GRR 171 (Minas Gerais, 1.193 mm); α was \
+                never measured and is estimated as the mean of β and γ; mixed with a \
                 part of the Alexandrite Cr3+ spectrum (GRR 874)",
             absorption_estimated: true,
         },
@@ -357,7 +357,7 @@ Winter 2024) and Cr:Al2O3 \
                 Introduction to the Rock-Forming Minerals) and the dispersion figure 0.020, \
                 treated as B-G and converted to F-C with the ratio 0.579",
             absorption: "Caltech Mineral Spectroscopy Server San Carlos olivine spectra GRR 418 \
-                alpha, beta and gamma (G. R. Rossman); GIA's peridot characterisation for the \
+                α, β and γ (G. R. Rossman); GIA's peridot characterisation for the \
                 473 and 490 nm Fe2+ bands",
             absorption_estimated: false,
         },
@@ -406,7 +406,7 @@ Winter 2024) and Cr:Al2O3 \
                 Cauchy fit from n_d = 1.634 and the dispersion figure 0.016, treated as B-G and \
                 converted to F-C with the ratio 0.579. The source of the two figures is not \
                 named in the material definition",
-            absorption: "Caltech spectra of M. N. Taran (colour-zoned Fe-Ti andalusite, Brazil, \
+            absorption: "Caltech spectra of M. N. Taran (color-zoned Fe-Ti andalusite, Brazil, \
                 light zone, FeO 0.35 wt%), mixed 0.65 with 0.35 of the Greener variant (an \
                 estimated Mn3+ part), refitted; the mix matches the median hue of dealer photos",
             absorption_estimated: false,
@@ -504,7 +504,7 @@ Winter 2024) and Cr:Al2O3 \
                 one-pole Sellmeier curves that share one pole; extrapolated below 535 nm",
             absorption: "Rossman, Caltech Mineral Spectroscopy Server, Titanite1478 \
                 (yellow-green, Madagascar, 3.91 mm, E par b and E par c), a digitised figure; \
-                beta is E par b as measured; gamma and alpha are estimated from E par c",
+                β is E par b as measured; γ and α are estimated from E par c",
             absorption_estimated: true,
         },
     ),

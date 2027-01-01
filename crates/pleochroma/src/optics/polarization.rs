@@ -37,22 +37,17 @@ impl StokesVector {
         Vec4::new(self.i, self.q, self.u, self.v)
     }
 
-    /// Not `const fn`: glam's `Vec4` is reached through a `Deref` on `x86_64`, which a const
-    /// fn cannot use (E0015). Only glam's wasm32 scalar layout is const-eligible.
-    #[must_use]
-    // `missing_const_for_fn` fires only under `target_arch = "wasm32"`. A `const` body there
-    // would need a `cfg`-duplicated function, so the lint is allowed for that target alone.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(
-            clippy::missing_const_for_fn,
-            reason = "const-eligible only on wasm32's scalar glam backend; see above"
-        )
-    )]
     /// Inverse of [`Self::to_vec4`]: reinterprets a plain [`Vec4`] (`x, y, z, w`) as
     /// `i, q, u, v`.
-    pub fn from_vec4(v: Vec4) -> Self {
-        Self::new(v.x, v.y, v.z, v.w)
+    ///
+    /// Not `const fn`: glam's `Vec4` is reached through a `Deref` on `x86_64`, which a const
+    /// fn cannot use. Reading through the `From` conversion, a trait call that is
+    /// never `const`, keeps `missing_const_for_fn` quiet on wasm32's scalar glam backend as
+    /// well.
+    #[must_use]
+    pub fn from_vec4(vector: Vec4) -> Self {
+        let [intensity, linear_q, linear_u, circular_v] = <[f32; 4]>::from(vector);
+        Self::new(intensity, linear_q, linear_u, circular_v)
     }
 
     /// Total intensity `I`, clamped to be non-negative.

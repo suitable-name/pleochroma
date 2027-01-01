@@ -14,19 +14,10 @@
          applies the selection rule of section 7.4: a run passes when it is as good as the
          baseline (changed_area_pct <= baseline + 0.1, worst_tile_de <= 1.1 x baseline,
          glint_recall >= 0.99) on every scene.
-      4. with -Beam: a fixed-spp run at the adaptive cap with --beam (beam tracing plus the
-         adaptive residual), judged by the same rule against the baseline, with its seconds and the
-         beam stats parsed from the "Beams: ..." note of the run's log (<scene>\beam_*.log);
-      5. with -EngineMatrix (implies -Beam): the beam run repeated with --compute local and
-         --local cpu, --local gpu and --local cpu+gpu (hybrid), each next to a fixed-spp baseline
-         on the same engines, so the table shows the beam speed-up per engine.
-    Steps 4 and 5 (the beam rows) need a CLI built with `--features beam`; beam tracing is
-    retired. `bash scripts/bench_render_accel.sh --with-beam` builds one into target/beam.
     Everything is written to results.json in the output folder and summarised in a table.
 
     Every render runs the CLI's own estimator, exit collection (the apps' estimator), so REF,
-    REF2 and the baselines are exit-collection renders. The beam rows render branching through
-    their own flags.
+    REF2 and the baselines are exit-collection renders.
 
     The script starts no build. Reference renders at 16k to 32k samples take a long time:
     run it on a quiet machine, and use -Scene to run a few scenes at a time.
@@ -48,17 +39,6 @@
     (it has --adaptive, --target-noise X, --noise-metric relative|absolute on render / tilt-video);
     the script stops with a message when the CLI has none.
 
-.PARAMETER Beam
-    Also run the beam step. Needs a CLI built with `--features beam` (it has --beam on
-    render / tilt-video); the script stops with a message when the CLI has none.
-
-.PARAMETER BeamArgs
-    Extra arguments for the beam runs only, for example --beam-residual-min-spp, 64.
-
-.PARAMETER EngineMatrix
-    Also run the engine matrix (implies -Beam, so the beam CLI). Do not put --local or --compute in -RenderArgs
-    with it: the matrix sets them itself.
-
 .PARAMETER DryRun
     Print the render commands of every scene and run nothing (no CLI needed).
 #>
@@ -69,9 +49,6 @@ param(
     [string[]]$Scene = @(),
     [string[]]$RenderArgs = @(),
     [switch]$Adaptive,
-    [switch]$Beam,
-    [string[]]$BeamArgs = @(),
-    [switch]$EngineMatrix,
     [switch]$DryRun
 )
 
@@ -91,29 +68,15 @@ $AdaptiveTargets = @(
     @{ metric = 'absolute'; values = @(3.0, 2.0, 1.5, 1.0, 0.7) }
 )
 
-if ($EngineMatrix) { $Beam = [switch]$true }
-
-# The engine flags of the matrix rows: the label and the flags.
-$MatrixRows = @(
-    @{ label = 'cpu'; flags = @('--compute', 'local', '--local', 'cpu') },
-    @{ label = 'gpu'; flags = @('--compute', 'local', '--local', 'gpu') },
-    @{ label = 'hybrid'; flags = @('--compute', 'local', '--local', 'cpu+gpu') }
-)
-
 if (-not $DryRun -and -not (Get-Command $Cli -ErrorAction SilentlyContinue)) {
     throw "Cannot find '$Cli'. Give the path of pleochroma-cli with -Cli."
 }
 
-# Beam tracing is retired: only a CLI built with `--features beam` has --beam.
-if (($Beam -or $Adaptive) -and -not $DryRun) {
+if ($Adaptive -and -not $DryRun) {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'   # the CLI's stderr lines must not become terminating errors
     $CliHelp = & $Cli render --help 2>&1 | Out-String
     $ErrorActionPreference = $previousPreference
-    if ($Beam -and -not ([string]$CliHelp).Contains('--beam')) {
-        Write-Error -ErrorAction Continue 'this CLI has no beam tracer: build pleochroma-cli with --features beam (beam tracing is retired)'
-        exit 1
-    }
     # Adaptive sampling is an optional build feature (non-default).
     if ($Adaptive -and -not ([string]$CliHelp).Contains('--adaptive')) {
         Write-Error -ErrorAction Continue 'this CLI has no adaptive sampling: build pleochroma-cli with --features adaptive-sampling'
@@ -135,7 +98,7 @@ function Invoke-Cli {
 
 function Invoke-CliLogged {
     # Invoke-Cli for renders: the CLI's progress and "note:" lines are on stderr, so they are
-    # merged into the returned lines (for NAME.log and the beam stats) and still shown.
+    # merged into the returned lines (for NAME.log) and still shown.
     param([Parameter(Mandatory)][string[]]$CliArgs)
     Write-Host ('> {0} {1}' -f $Cli, ($CliArgs -join ' '))
     if ($DryRun) { return @() }
@@ -236,7 +199,7 @@ function Invoke-Render {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $named = @($SceneEntry.render_args) + $RenderArgs + $Extra
     $common = $named + @('--sample-offset', "$SampleOffset")
-    # The CLI's output (progress and "note:" lines) is kept as NAME.log: the beam stats come from it.
+    # The CLI's output (progress and "note:" lines) is kept as NAME.log.
     $log = Join-Path $Folder ($Name + '.log')
     if ($SceneEntry.kind -eq 'tilt_video') {
         $raw = Join-Path $Folder ($Name + '_raw')
@@ -258,57 +221,6 @@ function Invoke-Render {
     if (-not $DryRun) { [System.IO.File]::WriteAllText($log, (($output | ForEach-Object { "$_" }) -join "`n") + "`n", $Utf8NoBom) }
     $script:LastSeconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)
     return $raw
-}
-
-function Get-BeamStats {
-    # The beam stats of a run, read from its log: the "Beams: N leaves, X % residual" note (null
-    # when the run printed none) and every note line.
-    param([Parameter(Mandatory)][string]$Folder, [Parameter(Mandatory)][string]$Name)
-    $lines = @(Get-Content -LiteralPath (Join-Path $Folder ($Name + '.log')))
-    $beamLine = @($lines | Where-Object { $_ -match 'Beams:' }) | Select-Object -Last 1
-    $leaves = $null
-    $residual = $null
-    # An old abbreviated "142k" form is read as 142000.
-    if ($beamLine -match 'Beams:\s+(\d+)(k?)\s+leaves,\s+([0-9.]+)\s+%\s+residual') {
-        $leaves = [long]$Matches[1]
-        if ($Matches[2] -eq 'k') { $leaves = $leaves * 1000 }
-        $residual = [double]::Parse($Matches[3], $Invariant)
-    }
-    return [ordered]@{
-        beams_line   = $beamLine
-        leaves       = $leaves
-        residual_pct = $residual
-        notes        = @($lines | Where-Object { $_ -match '^note:' })
-    }
-}
-
-function Invoke-BeamRow {
-    # One beam render at the adaptive cap, judged against the baseline; returns one row of "beam".
-    param(
-        [Parameter(Mandatory)]$SceneEntry,
-        [Parameter(Mandatory)][string]$RunJob,
-        [Parameter(Mandatory)][string]$Job,
-        [Parameter(Mandatory)][string]$Folder,
-        [Parameter(Mandatory)][string]$Ref,
-        [Parameter(Mandatory)][string]$Ref2,
-        [Parameter(Mandatory)]$Baseline,
-        [Parameter(Mandatory)][string]$Mode,
-        [Parameter(Mandatory)][string]$Engine,
-        [string[]]$EngineFlags = @(),
-        $EngineBaseline = $null
-    )
-    $name = 'beam_' + $Mode
-    $run = Invoke-Render -SceneEntry $SceneEntry -JobPath $RunJob -Folder $Folder -Name $name -SampleOffset 0 -Extra ($EngineFlags + @('--beam') + $BeamArgs)
-    $figures = Compare-Scene -SceneEntry $SceneEntry -Ref $Ref2 -Run $run -Job $Job -Ref2 $Ref -ErrorPngPrefix (Join-Path $Folder ($name + '_error'))
-    $figures['seconds'] = $script:LastSeconds
-    return [ordered]@{
-        mode            = $Mode
-        engine          = $Engine
-        passes          = (Test-Passes -Figures $figures -Baseline $Baseline)
-        figures         = $figures
-        engine_baseline = $EngineBaseline
-        stats           = (Get-BeamStats -Folder $Folder -Name $name)
-    }
 }
 
 function Compare-Scene {
@@ -374,15 +286,6 @@ foreach ($entry in $scenes) {
         Invoke-Render -SceneEntry $entry -JobPath $job -Folder $folder -Name 'ref' -SampleOffset 0 -ProgressFolder $dryProgress | Out-Null
         Invoke-Render -SceneEntry $entry -JobPath $job -Folder $folder -Name 'ref2' -SampleOffset $referenceSpp | Out-Null
         Invoke-Render -SceneEntry $entry -JobPath $dryJob -Folder $folder -Name 'baseline' -SampleOffset 0 | Out-Null
-        if ($Beam) {
-            Invoke-Render -SceneEntry $entry -JobPath $dryJob -Folder $folder -Name 'beam_fixed' -SampleOffset 0 -Extra (@('--beam') + $BeamArgs) | Out-Null
-        }
-        if ($EngineMatrix) {
-            foreach ($row in $MatrixRows) {
-                Invoke-Render -SceneEntry $entry -JobPath $dryJob -Folder $folder -Name ('baseline_' + $row.label) -SampleOffset 0 -Extra $row.flags | Out-Null
-                Invoke-Render -SceneEntry $entry -JobPath $dryJob -Folder $folder -Name ('beam_' + $row.label) -SampleOffset 0 -Extra ($row.flags + @('--beam') + $BeamArgs) | Out-Null
-            }
-        }
         continue
     }
 
@@ -420,34 +323,17 @@ foreach ($entry in $scenes) {
         convergence   = $curve
         baseline      = $null
         adaptive      = @()
-        beam          = @()
     }
 
-    # The fixed-spp baseline at the cap (with -Adaptive or -Beam), then the beam runs
-    # (-Beam, -EngineMatrix) and the adaptive renders for every target of both metrics.
-    if ($Adaptive -or $Beam) {
+    # The fixed-spp baseline at the cap (with -Adaptive), then the adaptive renders for every
+    # target of both metrics.
+    if ($Adaptive) {
         $adaptiveJob = New-AdaptiveJob -SceneEntry $entry -JobPath $job -Folder $folder
         $base = Invoke-Render -SceneEntry $entry -JobPath $adaptiveJob -Folder $folder -Name 'baseline' -SampleOffset 0
         $baseSeconds = $script:LastSeconds
         $baseline = Compare-Scene -SceneEntry $entry -Ref $ref2 -Run $base -Job $job -Ref2 $ref -ErrorPngPrefix (Join-Path $folder 'baseline_error')
         $baseline['seconds'] = $baseSeconds
         $record['baseline'] = $baseline
-    }
-    # Step 4 (only with -Beam): the same cap with beams on the engines of -RenderArgs.
-    if ($Beam) {
-        $rowCommon = @{ SceneEntry = $entry; RunJob = $adaptiveJob; Job = $job; Folder = $folder; Ref = $ref; Ref2 = $ref2; Baseline = $baseline }
-        $record['beam'] += , (Invoke-BeamRow @rowCommon -Mode 'fixed' -Engine 'default')
-    }
-    # Step 5 (only with -EngineMatrix): fixed-spp and beam runs on CPU, GPU and hybrid.
-    if ($EngineMatrix) {
-        foreach ($row in $MatrixRows) {
-            $engineName = 'baseline_' + $row.label
-            $engineRun = Invoke-Render -SceneEntry $entry -JobPath $adaptiveJob -Folder $folder -Name $engineName -SampleOffset 0 -Extra $row.flags
-            $engineSeconds = $script:LastSeconds
-            $engineBaseline = Compare-Scene -SceneEntry $entry -Ref $ref2 -Run $engineRun -Job $job -Ref2 $ref -ErrorPngPrefix (Join-Path $folder ($engineName + '_error'))
-            $engineBaseline['seconds'] = $engineSeconds
-            $record['beam'] += , (Invoke-BeamRow @rowCommon -Mode $row.label -Engine $row.label -EngineFlags $row.flags -EngineBaseline $engineBaseline)
-        }
     }
     if ($Adaptive) {
         foreach ($group in $AdaptiveTargets) {
@@ -543,47 +429,6 @@ if ($Adaptive) {
     Write-Host 'Selection (loosest target that passes on every scene)'
     foreach ($metric in $selection.Keys) {
         Write-Host ('  {0}: {1}' -f $metric, ($selection[$metric] | ConvertTo-Json -Compress -Depth 6))
-    }
-}
-
-if ($Beam) {
-    Write-Host 'Beam runs (against the fixed-spp baseline at the same cap; the engines of -RenderArgs)'
-    foreach ($sceneRecord in $results.scenes) {
-        @($sceneRecord.beam | Where-Object { $_.engine -eq 'default' }) | ForEach-Object {
-            [pscustomobject]@{
-                scene            = $sceneRecord.id
-                mode             = $_.mode
-                passes           = $_.passes
-                changed_area_pct = $_.figures.changed_area_pct
-                worst_tile_de    = $_.figures.worst_tile_de
-                glint_recall     = $_.figures.glint_recall
-                seconds          = $_.figures.seconds
-                baseline_seconds = $sceneRecord.baseline.seconds
-                leaves           = $_.stats.leaves
-                residual_pct     = $_.stats.residual_pct
-            }
-        } | Format-Table -AutoSize
-    }
-}
-
-if ($EngineMatrix) {
-    Write-Host 'Engine matrix (beam run against the fixed-spp run on the same engines; speedup = baseline seconds / beam seconds)'
-    foreach ($sceneRecord in $results.scenes) {
-        @($sceneRecord.beam | Where-Object { $_.engine -ne 'default' }) | ForEach-Object {
-            [pscustomobject]@{
-                scene            = $sceneRecord.id
-                engine           = $_.engine
-                passes           = $_.passes
-                changed_area_pct = $_.figures.changed_area_pct
-                worst_tile_de    = $_.figures.worst_tile_de
-                glint_recall     = $_.figures.glint_recall
-                beam_seconds     = $_.figures.seconds
-                baseline_seconds = $_.engine_baseline.seconds
-                speedup          = if ($_.figures.seconds -gt 0) { [math]::Round($_.engine_baseline.seconds / $_.figures.seconds, 2) } else { $null }
-                leaves           = $_.stats.leaves
-                residual_pct     = $_.stats.residual_pct
-            }
-        } | Format-Table -AutoSize
     }
 }
 

@@ -1,3 +1,4 @@
+import { Theme } from "../../theme.slint";
 import { RenderEffectsModel } from "../../models/render_effects.slint";
 import { StoneSlider } from "../kit/stone.slint";
 
@@ -5,8 +6,12 @@ import { StoneSlider } from "../kit/stone.slint";
 // every facet edge, as on a stone that has been worn or knocked about. The first slider is the
 // band's width (0 is off), the second how rough the band is. Both are saved in the design as one
 // undoable step.
+//
+// `saved_note` is the closing sentence of the tooltips (where the value lives); `ray_traced` is
+// true while the view is the Ray-Traced one, which does not draw the worn edges.
 export component EdgesSection inherits VerticalLayout {
     in property <string> saved_note;
+    in property <bool> ray_traced: false;
 
     spacing: 6px;
 
@@ -29,5 +34,13 @@ export component EdgesSection inherits VerticalLayout {
         maximum: 1.0;
         value <=> RenderEffectsModel.edge_wear;
         moved(val) => { RenderEffectsModel.edges_edited(); }
+    }
+
+    if root.ray_traced && RenderEffectsModel.edge_width > 0.0: Text {
+        text: "Ray-Traced ignores Abraded Edges. Switch to Path-Traced to see them.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
     }
 }

@@ -23,17 +23,26 @@ use std::collections::BTreeMap;
 use super::{candidate::evaluate_candidate_pair, objective::ObjectiveFidelity, polish};
 
 mod config;
+mod descents;
 mod multi;
 mod result;
 mod rows;
 mod stages;
 pub(super) mod sweep;
 
+#[cfg(test)]
+mod dispatch_tests;
+#[cfg(test)]
+mod test_support;
+
 use config::default_polish_evaluations;
 pub use config::{
     OptimizeConfig, effective_starts, inclusive_max_evaluations, inclusive_max_evaluations_for,
 };
-use result::build_result;
+use descents::{Stages, run_from_rows};
+#[cfg(test)]
+pub(super) use multi::seen;
+use result::{ResultInputs, build_result, changes_something};
 use rows::RowsStageOutcome;
 use stages::{StartRun, baseline_report, run_polish_stage, run_search};
 
@@ -41,13 +50,15 @@ use stages::{StartRun, baseline_report, run_polish_stage, run_search};
 ///
 /// This allows a caller's progress ticker to distinguish between "the counter is
 /// frozen because nothing is happening" (a real hang) and "the counter is frozen
-/// because this stage does not advance it" (the two fixed [`ObjectiveFidelity::Full`]
-/// scorings that bracket every run, and the polish stage, which both report their
-/// own evaluations).
+/// because this stage reports different work" (the baseline score, any
+/// [`ObjectiveFidelity::Full`] checks of proposed results, and polish, which reports
+/// its own evaluations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchStage {
     /// Scoring `design` exactly as given, at [`ObjectiveFidelity::Full`], before
-    /// any candidate is tried -- always exactly one report, evaluations `0`.
+    /// any candidate is tried -- always exactly one report, evaluations `0`. It is reported
+    /// when the scoring starts, before it runs, not after it: a caller that times stages
+    /// from the reports has this scoring's time in the span that follows the report.
     BaselineFull,
     /// The coordinate-descent stage (see [`optimize_design`]'s "Algorithm"
     /// section).
@@ -118,17 +129,18 @@ impl SearchStage {
 /// possible: `cancel` is polled once per tier decision, and `on_progress` is
 /// invoked with the running evaluation count and the active [`SearchStage`] at
 /// every point this module's own doc comment on [`SearchStage`] names -- including
-/// the polish stage's own evaluations and the two fixed full-fidelity scorings.
+/// the polish stage's own evaluations, the baseline score, and the full-fidelity
+/// checking of proposed results when the run reaches it.
 ///
 /// Every field defaults to `None` ([`SearchHooks::default`]) for a caller (e.g. a
 /// test) that wants none of them.
 #[derive(Default)]
 pub struct SearchHooks<'a> {
     /// Flag polled during the search; setting it stops the search early. The search stops
-    /// within one candidate pair, but a state that is still to be reported is finished first:
-    /// the accepted end point of a run that changed something is scored at
-    /// [`ObjectiveFidelity::Full`] (a validating solve and one tilt sweep) after a cancel,
-    /// and that scoring cannot be interrupted.
+    /// within one candidate pair, and the final scoring honors it as well: the validating
+    /// solve and the [`ObjectiveFidelity::Full`] sweep of the end point are stopped by the
+    /// flag too. A run cancelled before its end point was scored reports the design unchanged
+    /// (no candidate, `cancelled` set).
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     /// Callback invoked with the evaluation count and current stage.
     pub on_progress: Option<&'a dyn Fn(usize, SearchStage)>,
@@ -244,10 +256,9 @@ pub struct OptimizeOutcome {
     pub evaluations: usize,
     /// Proposed angle changes, one per modified tier.
     pub changes: Vec<AngleChange>,
-    /// `true` iff [`SearchHooks::cancel`] was observed set before the search would
-    /// otherwise have stopped on its own -- `after`/`after_score`/`changes` still
-    /// reflect the best state found up to that point, a real partial result never
-    /// discarded.
+    /// `true` iff [`SearchHooks::cancel`] was observed set before the run ended on its own.
+    /// A cancel that reaches the final ratings publishes nothing partial: `after` is
+    /// `before` and `changes` is empty.
     pub cancelled: bool,
     /// How many of `evaluations` were spent in the polish stage (see
     /// [`OptimizeConfig::polish_start_step_deg`]) -- `0` when the coordinate stage
@@ -390,6 +401,8 @@ fn unchanged_result(
 /// - let `ScaleReference` tiers with a hinge move too
 ///   ([`OptimizeOptions::vary_anchored`]; their masts follow their hinges, reported as
 ///   [`OptimizeResult::mast_changes`]),
+/// - let a tier with a target turn without a hinge, leaving the target to set its depth
+///   ([`OptimizeOptions::vary_anchored`]),
 /// - confine tiers to angle ranges ([`OptimizeOptions::angle_bounds`]),
 /// - reject candidates that lose the girdle band or a table facet
 ///   ([`OptimizeOptions::min_girdle_fraction`]),
@@ -400,8 +413,8 @@ fn unchanged_result(
 /// The weights may also carry a face-up tone term
 /// ([`ObjectiveWeights::tone_weight`](super::objective::ObjectiveWeights::tone_weight),
 /// `tone_goal`). The result always reports the tones ([`OptimizeResult::tone_before`],
-/// [`OptimizeCandidate::tone`](super::OptimizeCandidate::tone)) and the lighting preset they
-/// were measured under ([`OptimizeResult::lighting`]); [`OptimizeResult::tone_goal`] is
+/// [`OptimizeCandidate::tone`](super::OptimizeCandidate::tone)) and the lighting the run
+/// toned under ([`OptimizeResult::lighting`]); [`OptimizeResult::tone_goal`] is
 /// `Some` iff the tone was weighted.
 ///
 /// # Several candidates
@@ -464,38 +477,16 @@ pub fn optimize_design_with(
         return Ok(result);
     }
 
-    let mut space = SearchSpace::new(options, baseline.anchors.clone());
-    space.feasible = Some(super::constrained::FeasibleSpace {
-        baseline: baseline.preservation.clone(),
-        free: baseline.free.clone(),
-        masts: super::constrained::movable_masts(design, options),
-        policy: options.preservation_policy,
-        // The request is a projection-only input (`OptimizeOptions::turn_request`): a search
-        // judges every probe by its own turn, and its scoring identity does not record one.
-        turn_request: None,
-    });
-    let ctx = SearchContext {
-        cancel: hooks.cancel,
+    let space = search_space(design, options, &baseline);
+    let ctx = search_context(
+        design,
         material,
-        weights: &config.weights,
-        baseline_warnings: &baseline.warnings,
-        lighting: config.lighting,
-        space: &space,
-        guard: baseline.guard.as_ref(),
-        shape_target: options.active_shape_target(),
-        pattern_term: options.active_pattern_term(),
-        preform_volume: preform_volume(design),
-        look_gate: options
-            .look_guard
-            .as_ref()
-            .zip(baseline.look.as_ref())
-            .map(|(guard, baseline)| LookGate { guard, baseline }),
-        look_badges: if options.look_badges && options.look_guard.is_none() {
-            baseline.look.as_ref()
-        } else {
-            None
-        },
-    };
+        config,
+        options,
+        &baseline,
+        &space,
+        hooks.cancel,
+    );
     let pool = CandidatePool::new(
         options.pool_capacity(),
         options.separation_deg(config.min_step_deg),
@@ -511,19 +502,21 @@ pub fn optimize_design_with(
         ctx: &ctx,
         baseline: &baseline,
     };
-    let (current, rivals, summary) =
+    let (current, mut rivals, summary) =
         run_from_rows(&stages, config, hooks, design, row_outcome).with_rivals(&baseline.free);
+    // A pool state that is the start again is no candidate: rating it would only cost time.
+    rivals.retain(|rival| changes_something(design, &rival.design));
 
-    let (mut result, scored) = build_result(
+    let (mut result, scored) = build_result(&ResultInputs {
         design,
-        &current,
-        &rivals,
-        options.candidate_capacity(),
-        &ctx,
-        &baseline,
+        current: &current,
+        rivals: &rivals,
+        keep: options.candidate_capacity(),
+        ctx: &ctx,
+        baseline: &baseline,
         hooks,
-        &summary,
-    );
+        summary: &summary,
+    })?;
     super::provenance::stamp_result_since(
         design,
         material,
@@ -540,249 +533,56 @@ pub fn optimize_design_with(
     Ok(result)
 }
 
-/// What stays the same for every descent of one run.
-#[derive(Clone, Copy)]
-struct Stages<'a> {
-    options: &'a OptimizeOptions,
-    ctx: &'a SearchContext<'a>,
-    baseline: &'a Baseline,
+/// The space a run over `design` searches: the request's angle bounds, the measured hinges and
+/// the projection onto the starting design's meet network.
+fn search_space(design: &Design, options: &OptimizeOptions, baseline: &Baseline) -> SearchSpace {
+    let mut space = SearchSpace::new(options, baseline.anchors.clone());
+    space.feasible = Some(super::constrained::FeasibleSpace {
+        baseline: baseline.preservation.clone(),
+        free: baseline.free.clone(),
+        masts: super::constrained::movable_masts(design, options),
+        policy: options.preservation_policy,
+        // The request is a projection-only input (`OptimizeOptions::turn_request`): a search
+        // judges every probe by its own turn, and its scoring identity does not record one.
+        turn_request: None,
+    });
+    space
 }
 
-/// Where the per-tier stages of a run ended ([`run_from_rows`]).
-struct RunEnd {
-    /// The end point of the run: of two descents, the one with the lower `Fast` score.
-    current: Design,
-    pool: CandidatePool,
-    summary: SearchRunSummary,
-    /// The end point of the other descent, when the run descended twice.
-    other_end: Option<Design>,
-}
-
-impl RunEnd {
-    /// The end point, the alternatives to it (best `Fast` score first) and the summary.
-    ///
-    /// The alternatives are the pool's other states over the free tiers `free`. A run that
-    /// descended twice reads its other end point first among them.
-    fn with_rivals(self, free: &[usize]) -> (Design, Vec<Design>, SearchRunSummary) {
-        let Self {
-            current,
-            pool,
-            summary,
-            other_end,
-        } = self;
-        let entries = match &other_end {
-            Some(other) => pool.rivals_led_by(&current, other, free),
-            None => pool.rivals_for_design(&current, free),
-        };
-        let rivals = entries
-            .into_iter()
-            .filter_map(|entry| entry.design)
-            .collect();
-        (current, rivals, summary)
-    }
-}
-
-/// Evaluations per free tier a second descent must still find in the budget.
+/// What every stage of a run reads: the fixed inputs, the gates and the space.
 ///
-/// The figure every start of a multi-start run must be able to afford (`effective_starts`),
-/// a little under four sweeps.
-const SECOND_DESCENT_PER_TIER: usize = 8;
-
-/// Runs `run` with hooks whose progress counts are raised by `offset`.
-///
-/// A caller's counter then keeps climbing from one stage of the run to the next. With no
-/// offset `hooks` are handed on as they are.
-fn with_shifted_progress<T>(
-    hooks: &SearchHooks<'_>,
-    offset: usize,
-    run: impl FnOnce(&SearchHooks<'_>) -> T,
-) -> T {
-    if offset == 0 {
-        return run(hooks);
-    }
-    let shifted_progress = |evaluations: usize, stage: SearchStage| {
-        hooks.report(evaluations + offset, stage);
-    };
-    let shifted = SearchHooks {
-        cancel: hooks.cancel,
-        on_progress: hooks
-            .on_progress
-            .map(|_| &shifted_progress as &dyn Fn(usize, SearchStage)),
-        on_start: hooks.on_start,
-    };
-    run(&shifted)
-}
-
-/// One descent of the per-tier stages from `start`, whose `Fast` score is `start_score`.
-///
-/// The single descent, or the multi-start search when [`effective_starts`] of `config` is
-/// above one. A multi-start run builds its own pools, so `pool` is offered into the merged
-/// one afterwards.
-fn descend(
-    stages: &Stages<'_>,
-    config: &OptimizeConfig,
-    hooks: &SearchHooks<'_>,
-    start: &Design,
-    start_score: f32,
-    pool: CandidatePool,
-) -> (Design, CandidatePool, SearchRunSummary) {
-    let Stages {
-        options,
-        ctx,
-        baseline,
-    } = *stages;
-    let starts = effective_starts(config, baseline.free.len());
-    if starts <= 1 {
-        return run_single_start(start, config, ctx, baseline, pool, hooks, start_score);
-    }
-    let (current, mut merged, summary) = multi::run_multi_start(
-        &multi::MultiRun {
-            design: start,
-            config,
-            options,
-            ctx,
-            baseline,
-            starts,
-            start_score,
-        },
-        hooks,
-    );
-    for entry in pool.into_entries() {
-        merged.offer_entry(entry);
-    }
-    (current, merged, summary)
-}
-
-/// The summary of a run that descended twice, and whether the second end point is the run's.
-///
-/// `first` already holds every evaluation up to the second descent, `second` is the second
-/// descent alone. The end point with the lower `Fast` score wins, the first one on equal
-/// scores. The starts
-/// of both descents count, the second's after the first's, so
-/// [`OptimizeResult::best_start`] still names the descent the end point came from.
-fn merged_descents(
-    first: &SearchRunSummary,
-    second: &SearchRunSummary,
-) -> (SearchRunSummary, bool) {
-    let second_wins = second.end_score.total_cmp(&first.end_score).is_lt();
-    let winner = if second_wins { second } else { first };
-    let summary = SearchRunSummary {
-        evaluations: first.evaluations + second.evaluations,
-        cancelled: second.cancelled,
-        polish_evaluations: first.polish_evaluations + second.polish_evaluations,
-        polish_improvement: winner.polish_improvement,
-        starts_run: first.starts_run + second.starts_run,
-        best_start: if second_wins {
-            first.starts_run + second.best_start
-        } else {
-            first.best_start
-        },
-        end_score: winner.end_score,
-    };
-    (summary, second_wins)
-}
-
-/// The per-tier stages of [`optimize_design_with`], run from where the row stage ended.
-///
-/// A cancelled row stage ends the run there. Otherwise the descent starts from the row
-/// stage's design and `Fast` score with the budget the rows left
-/// ([`OptimizeConfig::max_evaluations`] minus the row evaluations), and its progress counts
-/// continue from the row evaluations, so a caller's counter keeps climbing from the first
-/// stage to the last. The summary's evaluations include the rows.
-///
-/// # The second descent
-///
-/// A row stage that moved the stone sends the descent into the basin it found, which is not
-/// always the better one: on the Portuguese design of tuning round T (2026-11-24) the run
-/// with the row stage ended 0.57 points below the run without it, on the stand-in of the
-/// day before 1.23 points above. A keep-look run converges on a fraction of its budget (a
-/// quarter on both), so when the rows moved the stone, the run was not cancelled and at
-/// least [`SECOND_DESCENT_PER_TIER`] evaluations per free tier are left of
-/// [`OptimizeConfig::max_evaluations`], the per-tier stages run a second time from the
-/// starting design itself with what is left. Both descents feed one candidate pool. The end
-/// point with the lower `Fast` score is the run's ([`merged_descents`]), and the other one
-/// is handed back so the `Full` gate reads it first among the alternatives.
-///
-/// A run whose row stage spent nothing (every free run, and every keep-look run that did not
-/// ask for the row search) takes `config` and `hooks` as they are and never descends twice.
-fn run_from_rows(
-    stages: &Stages<'_>,
-    config: &OptimizeConfig,
-    hooks: &SearchHooks<'_>,
+/// A request with a look guard gates every candidate on it. A request that only asks for look
+/// badges measures a report at the final scoring and gates nothing.
+fn search_context<'a>(
     design: &Design,
-    rows: RowsStageOutcome,
-) -> RunEnd {
-    let RowsStageOutcome {
-        design: row_design,
-        score: row_score,
-        evaluations: offset,
-        cancelled: rows_cancelled,
-        pool: row_pool,
-    } = rows;
-    if rows_cancelled {
-        let summary = SearchRunSummary {
-            evaluations: offset,
-            cancelled: true,
-            polish_evaluations: 0,
-            polish_improvement: 0.0,
-            starts_run: 1,
-            best_start: 0,
-            end_score: row_score,
-        };
-        return RunEnd {
-            current: row_design,
-            pool: row_pool,
-            summary,
-            other_end: None,
-        };
-    }
-    let before_fast = stages.baseline.before_score_fast;
-    let after_rows = OptimizeConfig {
-        max_evaluations: config.max_evaluations.saturating_sub(offset),
-        ..*config
-    };
-    let (first_end, pool, mut first) = with_shifted_progress(hooks, offset, |run_hooks| {
-        descend(
-            stages,
-            &after_rows,
-            run_hooks,
-            &row_design,
-            row_score,
-            row_pool,
-        )
-    });
-    first.evaluations += offset;
-
-    // The row stage hands on the starting design and its score when no point improved on it.
-    let rows_moved = row_score < before_fast;
-    let left = config.max_evaluations.saturating_sub(first.evaluations);
-    let needed = SECOND_DESCENT_PER_TIER * stages.baseline.free.len().max(1);
-    if !rows_moved || first.cancelled || left < needed {
-        return RunEnd {
-            current: first_end,
-            pool,
-            summary: first,
-            other_end: None,
-        };
-    }
-    let second_config = OptimizeConfig {
-        max_evaluations: left,
-        ..*config
-    };
-    let (second_end, pool, second) = with_shifted_progress(hooks, first.evaluations, |run_hooks| {
-        descend(stages, &second_config, run_hooks, design, before_fast, pool)
-    });
-    let (summary, second_wins) = merged_descents(&first, &second);
-    let (current, other) = if second_wins {
-        (second_end, first_end)
-    } else {
-        (first_end, second_end)
-    };
-    RunEnd {
-        current,
-        pool,
-        summary,
-        other_end: Some(other),
+    material: &'a GemMaterial,
+    config: &'a OptimizeConfig,
+    options: &'a OptimizeOptions,
+    baseline: &'a Baseline,
+    space: &'a SearchSpace,
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+) -> SearchContext<'a> {
+    SearchContext {
+        cancel,
+        material,
+        weights: &config.weights,
+        baseline_warnings: &baseline.warnings,
+        lighting: config.lighting,
+        space,
+        guard: baseline.guard.as_ref(),
+        shape_target: options.active_shape_target(),
+        pattern_term: options.active_pattern_term(),
+        preform_volume: preform_volume(design),
+        look_gate: options
+            .look_guard
+            .as_ref()
+            .zip(baseline.look.as_ref())
+            .map(|(guard, baseline)| LookGate { guard, baseline }),
+        look_badges: if options.look_badges && options.look_guard.is_none() {
+            baseline.look.as_ref()
+        } else {
+            None
+        },
     }
 }
 
@@ -908,9 +708,6 @@ struct SearchRunSummary {
     /// Which start's end point is the result (`0` is the design's own descent).
     best_start: usize,
     /// The `Fast` score of the end point: what two descents of one run are compared by
-    /// ([`merged_descents`]).
+    /// (`descents::merged_descents`).
     end_score: f32,
 }
-
-#[cfg(test)]
-mod descent_tests;

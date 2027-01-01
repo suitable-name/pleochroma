@@ -360,7 +360,8 @@ fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sap
   [variant.absorption]
   pleochroic = true
   o_ray = [
-    { center_nm = 333.3, width_nm = 1712.7, peak = 20.93, shape = "energy" },
+    # Unreviewed UV edge. No spectrum: the charge transfer band is derived (3.72 eV level, width of the Ni3+ band), see the fit record.
+    { center_nm = 333.3, width_nm = 1712.7, peak = 20.93, shape = "energy", stand_in = true },
     { center_nm = 645.0, width_nm = 1274.0, peak = 0.1046, shape = "energy" },
     { center_nm = 440.0, width_nm = 1274.0, peak = 0.1046, shape = "energy" },
     { center_nm = 600.0, width_nm = 1274.0, peak = 0.03854, shape = "energy" },
@@ -368,7 +369,8 @@ fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sap
     { center_nm = 429.4, width_nm = 1274.0, peak = 0.01285, shape = "energy" },
   ]
   e_ray = [
-    { center_nm = 333.3, width_nm = 1712.7, peak = 20.93, shape = "energy" },
+    # Unreviewed UV edge. No spectrum: the charge transfer band is derived (3.72 eV level, width of the Ni3+ band), see the fit record.
+    { center_nm = 333.3, width_nm = 1712.7, peak = 20.93, shape = "energy", stand_in = true },
     { center_nm = 645.0, width_nm = 1274.0, peak = 0.1046, shape = "energy" },
     { center_nm = 440.0, width_nm = 1274.0, peak = 0.1046, shape = "energy" },
     { center_nm = 600.0, width_nm = 1274.0, peak = 0.03854, shape = "energy" },
@@ -385,7 +387,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Lab-grown: the Ti3+ bands are secondary data without a primary spectrum on file, and the titanium content is chosen.",
-  "Ti3+ rows of data/chromophores.toml: bands at 490 and 540 nm, the E par c ray the stronger one (confidence secondary, no primary source on file)",
+  "Ti3+ rows of data/chromophores.toml: bands at 490 and 540 nm, the E par c ray the stronger one (confidence secondary, source Report p.8, Corundum table, Ti3+ row)",
   "Recipe of the corundum growth chemistry (docs/chromophores/corundum-fermi-model-2026-11.md): 500 ppm Ti of the Al sites (200 ppma) grown from the melt in argon; 93 % of the titanium is Ti3+ (186 ppma) and 7 % colorless Ti4+",
 ]
 fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sapphire-titanium-pink-lab"
@@ -783,7 +785,8 @@ fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#ale
   [variant.absorption]
   pleochroic = true
   o_ray = [
-    { center_nm = 295.7, width_nm = 2793.8, peak = 11.76, shape = "energy" },
+    # Unreviewed UV edge. The alpha ray is unmeasured (no alpha spectrum on the Caltech server); it is built from the gamma ray, see the fit record.
+    { center_nm = 295.7, width_nm = 2793.8, peak = 11.76, shape = "energy", stand_in = true },
     { center_nm = 424.7, width_nm = 1512.2, peak = 0.2992, shape = "energy" },
     { center_nm = 573.9, width_nm = 943.6, peak = 0.1803, shape = "energy" },
     { center_nm = 442.2, width_nm = 412.5, peak = 0.1707, shape = "energy" },

@@ -1,11 +1,11 @@
 //! Public staged work for dependency-aware training coordinators.
 
 use super::{
-    ContinuousTierAction, GemstoneObservation, OptimizerEnv, RetargetEnv, Step, StepWork,
-    TeacherLabel, TeacherLabelWork, TierProbe, common::CoreStep,
+    ContinuousTierAction, GemstoneObservation, OptimizerEnv, RetargetEnv, StagedWorkError, Step,
+    StepWork, TeacherLabel, TeacherLabelWork, TierProbe, common::CoreStep,
 };
 
-fn with_observation(
+const fn with_observation(
     outcome: CoreStep,
     observation: GemstoneObservation,
 ) -> Step<GemstoneObservation> {
@@ -49,75 +49,100 @@ macro_rules! continuations {
             /// Assemble a ready result and prepare the next teacher candidate on a worker.
             ///
             /// Returns true only when the entire finalizer is complete. Otherwise poll the
-            /// work again before dispatching the next advance. Keep this environment unchanged.
-            pub fn advance_teacher_label(&self, work: &mut TeacherLabelWork) -> bool {
+            /// work again before dispatching the next advance.
+            ///
+            /// # Errors
+            /// Returns an error when the environment has changed since preparation.
+            pub fn advance_teacher_label(
+                &self,
+                work: &mut TeacherLabelWork,
+            ) -> Result<bool, StagedWorkError> {
                 self.advance_teacher_label_adaptive(work, &|| false)
             }
 
             /// Advances ready results and optionally prepares the rest of the search in parallel.
+            ///
+            /// # Errors
+            /// Returns an error when the environment has changed since preparation.
             pub fn advance_teacher_label_adaptive(
                 &self,
                 work: &mut TeacherLabelWork,
                 parallel: &(dyn Fn() -> bool + Sync),
-            ) -> bool {
+            ) -> Result<bool, StagedWorkError> {
                 self.core.advance_teacher_label(work, parallel)
             }
 
             /// Consume a completed finalizer from this unchanged environment.
             ///
-            /// # Panics
-            /// Panics unless `advance_teacher_label` has returned true.
-            pub fn complete_teacher_label(&self, work: TeacherLabelWork) -> TeacherLabel {
-                work.complete()
+            /// # Errors
+            /// Returns an error when the environment has changed or the search is incomplete.
+            pub fn complete_teacher_label(
+                &self,
+                work: TeacherLabelWork,
+            ) -> Result<TeacherLabel, StagedWorkError> {
+                work.complete(&self.core)
             }
 
-            /// Prepare the first line-search candidate without waiting for CUDA optics.
+            /// Prepare the first usable scale without waiting for CUDA optics.
             ///
-            /// Keep this environment unchanged until committing the completed work.
+            /// Scales advance serially in input order. Keep this environment unchanged
+            /// until committing the completed work.
             pub fn prepare_step_scaled(
                 &self,
                 action: &ContinuousTierAction,
                 scales: &[f64],
             ) -> StepWork {
-                self.prepare_step_scaled_adaptive(action, scales, &|| false)
+                self.core.prepare_step_scaled(action, scales)
             }
 
-            /// Prepare a step. Scales run strictly in order (a smaller one only after a
-            /// rejection); `parallel` is kept for the staged API and never consulted.
+            /// Compatibility bridge to [`Self::prepare_step_scaled`]. The callback is never called.
+            #[deprecated(
+                since = "0.13.0",
+                note = "use prepare_step_scaled for ordered scale search"
+            )]
             pub fn prepare_step_scaled_adaptive(
                 &self,
                 action: &ContinuousTierAction,
                 scales: &[f64],
-                parallel: &(dyn Fn() -> bool + Sync),
+                _parallel: &(dyn Fn() -> bool + Sync),
             ) -> StepWork {
-                self.core.prepare_step_scaled(action, scales, parallel)
+                self.prepare_step_scaled(action, scales)
             }
 
-            /// Assemble a ready result and prepare the next scale on a CPU worker.
+            /// Assemble a ready result and prepare the next scale only after a rejection.
             ///
             /// Returns true only after the first accepted scale or the last rejection.
             /// Otherwise poll the work before dispatching the next advance.
-            pub fn advance_step(&self, work: &mut StepWork) -> bool {
-                self.advance_step_adaptive(work, &|| false)
+            ///
+            /// # Errors
+            /// Returns an error when the environment has changed since preparation.
+            pub fn advance_step(&self, work: &mut StepWork) -> Result<bool, StagedWorkError> {
+                self.core.advance_step(work)
             }
 
-            /// Advance a ready step; the next scale is prepared only after a rejection.
+            /// Compatibility bridge to [`Self::advance_step`]. The callback is never called.
+            ///
+            /// # Errors
+            /// Returns an error when the environment has changed since preparation.
+            #[deprecated(since = "0.13.0", note = "use advance_step for ordered scale search")]
             pub fn advance_step_adaptive(
                 &self,
                 work: &mut StepWork,
-                parallel: &(dyn Fn() -> bool + Sync),
-            ) -> bool {
-                self.core.advance_step(work, parallel)
+                _parallel: &(dyn Fn() -> bool + Sync),
+            ) -> Result<bool, StagedWorkError> {
+                self.advance_step(work)
             }
 
             /// Commit the completed step and build its resulting observation exactly once.
             ///
-            /// # Panics
-            /// Panics unless `advance_step` has returned true. This must be the same
-            /// unchanged environment that prepared the work.
-            pub fn complete_step(&mut self, work: StepWork) -> Step<GemstoneObservation> {
-                let outcome = self.core.complete_step(work);
-                with_observation(outcome, self.build_observation())
+            /// # Errors
+            /// Refuses foreign, stale or unfinished work without modifying the environment.
+            pub fn complete_step(
+                &mut self,
+                work: StepWork,
+            ) -> Result<Step<GemstoneObservation>, StagedWorkError> {
+                let outcome = self.core.complete_step(work)?;
+                Ok(with_observation(outcome, self.build_observation()))
             }
         }
     };

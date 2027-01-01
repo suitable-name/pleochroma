@@ -1,4 +1,4 @@
-//! The multi-step search: paths of up to `steps` structural moves (plan section 4).
+//! The multi-step search: paths of up to `steps` structural moves.
 //!
 //! A run whose budget has `steps` above 1 comes here from [`super::search`] after stage 1.
 //!
@@ -39,7 +39,9 @@
 //! - **One place.** Every full score goes through the run's [`FinalScorer`]. At the first
 //!   [`super::score::ScoreFailure::Unavailable`] the scorer is given up and everything after is
 //!   scored with [`LocalScorer`]; the final stage scores again on this computer every finalist and
-//!   ancestor whose figures came from the scorer. The result has one `scored_on`.
+//!   ancestor whose figures came from the scorer. The result has one `scored_on`. A stone that no
+//!   scorer can measure ([`super::score::ScoreFailure::InvalidStone`]) drops out alone; the
+//!   scorer stays.
 //! - **Progress.** Every report carries its step. A design reports its own stages with its own
 //!   totals; the full scores of the carried designs report under the step that made them; the
 //!   final stage and the choice report under the last step reached.
@@ -48,8 +50,15 @@
 //!
 //! Every constant is a start value until the owner's calibration sessions.
 
+mod carry;
+
+pub use carry::{
+    CARRY_PER_FAMILY, CarryEntry, ChainUtility, DIP_ALLOWANCE, ROOT_DIP_FLOOR, admits, carried,
+    chain_utility,
+};
+
 use super::{
-    plan::default_target,
+    observations::FinalistObservationBatch,
     score::{
         CandidateFacts, FinalScorer, LocalScorer, ScreenKind, candidate_inputs, final_figures,
         screening_inputs,
@@ -65,134 +74,9 @@ use super::{
         MAX_PATHS, MoveFamily, MoveParams, Path, PathFigures, PathId, PathStep, ScoredOn,
         SenseInputs, TriedSummary, WeaknessKind,
     },
-    utility::{Utility, new_facets_too_small, path_utility},
+    utility::new_facets_too_small,
 };
 use std::collections::{BTreeMap, BTreeSet};
-
-/// How far the screening chain utility of a carried child may fall below its parent's.
-///
-/// Start value until the calibration.
-pub const DIP_ALLOWANCE: f32 = 0.10;
-
-/// How far below the run's base the screening chain utility of a carried child may be.
-///
-/// Start value until the calibration.
-pub const ROOT_DIP_FLOOR: f32 = 0.25;
-
-/// The most children of one last-move family carried on after one step.
-///
-/// Start value until the calibration.
-pub const CARRY_PER_FAMILY: usize = 2;
-
-// ---------------------------------------------------------------------------------------------
-// Chain utility and the carry rule
-// ---------------------------------------------------------------------------------------------
-
-/// What a design is worth against the run's base: the weakness it serves best and its utility.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChainUtility {
-    /// The target with the best utility: the path's `addresses`.
-    pub addresses: WeaknessKind,
-    /// The path utility for that target, the other fired weaknesses guarded.
-    pub utility: Utility,
-}
-
-/// The chain utility of `candidate` against `base`, both at one fidelity.
-///
-/// Every weakness of `fired` (the base's, most severe first) is tried as the target with the others
-/// guarded; when nothing fired, the default targets of `families` (the chain's) are tried with
-/// nothing guarded. The best [`path_utility`] wins; a tie keeps the earlier target. `None` when
-/// there is no target at all.
-#[must_use]
-pub fn chain_utility(
-    base: &SenseInputs,
-    candidate: &SenseInputs,
-    fired: &[WeaknessKind],
-    families: &BTreeSet<MoveFamily>,
-) -> Option<ChainUtility> {
-    let mut targets: Vec<WeaknessKind> = fired.to_vec();
-    if targets.is_empty() {
-        for &family in families {
-            let target = default_target(family);
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
-        }
-    }
-    let mut best: Option<ChainUtility> = None;
-    for target in targets {
-        let others: Vec<WeaknessKind> = fired
-            .iter()
-            .copied()
-            .filter(|&kind| kind != target)
-            .collect();
-        let utility = path_utility(base, candidate, target, &others);
-        if best
-            .as_ref()
-            .is_none_or(|held| utility.utility > held.utility.utility)
-        {
-            best = Some(ChainUtility {
-                addresses: target,
-                utility,
-            });
-        }
-    }
-    best
-}
-
-/// A child as the carry rule sees it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CarryEntry {
-    /// The expansion that made it, counted over the run (the base's is 0).
-    pub node: usize,
-    /// Its job number in that expansion.
-    pub job: usize,
-    /// The family of its last move.
-    pub family: MoveFamily,
-    /// Its screening chain utility.
-    pub utility: f32,
-    /// Its parent's screening chain utility; 0 for a child of the base.
-    pub parent_utility: f32,
-}
-
-/// Whether the carry rule admits `entry`: at least its parent's utility minus [`DIP_ALLOWANCE`],
-/// and at least minus [`ROOT_DIP_FLOOR`].
-#[must_use]
-pub const fn admits(entry: &CarryEntry) -> bool {
-    entry.utility >= entry.parent_utility - DIP_ALLOWANCE && entry.utility >= -ROOT_DIP_FLOOR
-}
-
-/// The places in `entries` of the children carried on, best first.
-///
-/// The admitted ones ([`admits`]) go by utility descending, ties to the lower node and then the
-/// lower job, at most [`CARRY_PER_FAMILY`] per family and at most `count` in all.
-#[must_use]
-pub fn carried(entries: &[CarryEntry], count: usize) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..entries.len())
-        .filter(|&at| admits(&entries[at]))
-        .collect();
-    order.sort_by(|&a, &b| {
-        let (first, second) = (&entries[a], &entries[b]);
-        second
-            .utility
-            .total_cmp(&first.utility)
-            .then_with(|| first.node.cmp(&second.node))
-            .then_with(|| first.job.cmp(&second.job))
-    });
-    let mut per_family: BTreeMap<MoveFamily, usize> = BTreeMap::new();
-    let mut chosen: Vec<usize> = Vec::new();
-    for at in order {
-        if chosen.len() >= count {
-            break;
-        }
-        let taken = per_family.entry(entries[at].family).or_insert(0);
-        if *taken < CARRY_PER_FAMILY {
-            *taken += 1;
-            chosen.push(at);
-        }
-    }
-    chosen
-}
 
 // ---------------------------------------------------------------------------------------------
 // The run
@@ -261,6 +145,7 @@ struct Chains<'s> {
     expansions: usize,
     /// Whether the run's scorer was given up.
     gave_up: bool,
+    finalist_batches: Vec<FinalistObservationBatch>,
 }
 
 /// The multi-step run of `root`, after its stage 1.
@@ -290,42 +175,27 @@ pub(super) fn run(root: &Search<'_>) -> ExploreResult {
     chains.conclude(&finalists, false, last)
 }
 
-/// `figures` with whether the run's scorer measured them.
-fn tagged(
-    figures: Vec<Option<MeasuredFigures>>,
-    from_scorer: bool,
-) -> Vec<Option<(MeasuredFigures, bool)>> {
-    figures
-        .into_iter()
-        .map(|entry| entry.map(|measured| (measured, from_scorer)))
-        .collect()
-}
-
-/// Measures `stones` in full for step `step` under the one-place rule of the whole run.
-///
-/// The run's scorer measures until it is unavailable; then it is given up (`gave_up` is set) and
-/// this call and every later one measure with [`LocalScorer`]. An entry is `None` for a stone the
-/// cancel hook kept from being measured.
+/// Measures stones under the one-place rule and records the outcome of every scoring pass.
 fn measure_stones(
     root: &Search<'_>,
     gave_up: &mut bool,
     stones: &[&GatedStone],
     step: usize,
-) -> Vec<Option<(MeasuredFigures, bool)>> {
-    if *gave_up {
-        return tagged(root.final_stage(&LocalScorer, stones, step).0, false);
+    batches: &mut Vec<FinalistObservationBatch>,
+) -> Vec<Option<MeasuredFigures>> {
+    if !*gave_up {
+        let scorer: &dyn FinalScorer = root.run.scorer;
+        let (figures, unavailable) = root.final_stage(scorer, stones, step, batches);
+        if !unavailable {
+            return figures;
+        }
+        scorer.gave_up();
+        *gave_up = true;
+        if root.cancelled() {
+            return vec![None; stones.len()];
+        }
     }
-    let scorer: &dyn FinalScorer = root.run.scorer;
-    let (figures, unavailable) = root.final_stage(scorer, stones, step);
-    if !unavailable {
-        return tagged(figures, true);
-    }
-    scorer.gave_up();
-    *gave_up = true;
-    if root.cancelled() {
-        return vec![None; stones.len()];
-    }
-    tagged(root.final_stage(&LocalScorer, stones, step).0, false)
+    root.final_stage(&LocalScorer, stones, step, batches).0
 }
 
 impl<'s> Chains<'s> {
@@ -345,6 +215,7 @@ impl<'s> Chains<'s> {
             tried: TriedSummary::default(),
             expansions: 0,
             gave_up: false,
+            finalist_batches: Vec::new(),
         }
     }
 
@@ -439,6 +310,7 @@ impl<'s> Chains<'s> {
             extra: root.run.extra,
             hooks: root.run.hooks,
             scorer: root.run.scorer,
+            specific_gravity: root.run.specific_gravity,
         };
         let girdle = self
             .families_of(at)
@@ -505,14 +377,11 @@ impl<'s> Chains<'s> {
         screen: &SenseInputs,
     ) -> Vec<usize> {
         let root = self.root;
-        let before = parent.map_or_default(|at| self.families_of(at));
-        let Expansion {
-            state, finalists, ..
-        } = expansion;
+        let prior_families = parent.map_or_default(|at| self.families_of(at));
         let mut taken = Vec::new();
-        for finalist in finalists {
-            let job = &state.jobs[finalist.job];
-            let mut families = before.clone();
+        for finalist in expansion.finalists {
+            let job = &expansion.state.jobs[finalist.job];
+            let mut families = prior_families.clone();
             families.insert(job.family);
             let inputs = screening_inputs(
                 &root.sense.inputs,
@@ -524,6 +393,10 @@ impl<'s> Chains<'s> {
             let Some(score) = chain_utility(screen, &inputs, &self.fired, &families) else {
                 continue;
             };
+            let before = parent.map_or((&root.base.design, &root.base.shape), |at| {
+                let child = &self.children[at];
+                (&child.stone.design, &child.facts.shape)
+            });
             taken.push(self.children.len());
             self.children.push(Child {
                 parent,
@@ -531,7 +404,11 @@ impl<'s> Chains<'s> {
                 job: finalist.job,
                 step,
                 family: job.family,
-                params: job.seed.params.clone(),
+                params: super::realized_params(
+                    &job.seed.params,
+                    before,
+                    (&finalist.stone.design, &finalist.facts.shape),
+                ),
                 stone: finalist.stone,
                 facts: finalist.facts,
                 screened: score.utility.utility,
@@ -560,17 +437,27 @@ impl<'s> Chains<'s> {
         let children = &self.children;
         let (unique, alias) = dedupe_by_hash(items, |at| children[at].stone.gated.planes_hash);
         let stones: Vec<&GatedStone> = unique.iter().map(|&at| &children[at].stone).collect();
-        let measured = measure_stones(self.root, &mut self.gave_up, &stones, step);
+        let measured = measure_stones(
+            self.root,
+            &mut self.gave_up,
+            &stones,
+            step,
+            &mut self.finalist_batches,
+        );
         for (&at, &place) in items.iter().zip(&alias) {
-            if let Some(Some((result, from_scorer))) = measured.get(place) {
-                let child = &mut self.children[at];
-                let (figures, region_lightness) = final_figures(result.clone(), &child.facts);
-                child.full = Some(Full {
-                    figures,
-                    region_lightness,
-                    from_scorer: *from_scorer,
+            let child = &mut self.children[at];
+            child.full = measured
+                .get(place)
+                .and_then(Option::as_ref)
+                .and_then(|result| {
+                    let (figures, region_lightness) =
+                        final_figures(result.clone(), &child.facts).ok()?;
+                    Some(Full {
+                        figures,
+                        region_lightness,
+                        from_scorer: !self.gave_up,
+                    })
                 });
-            }
         }
     }
 
@@ -647,7 +534,13 @@ impl<'s> Chains<'s> {
             root.run.scorer.place()
         };
         let stopped_early = stopped || root.cancelled();
-        root.result(self.tried, paths, stopped_early, scored_on)
+        root.result(
+            self.tried,
+            paths,
+            stopped_early,
+            scored_on,
+            self.finalist_batches,
+        )
     }
 
     /// The selection entries of the usable `candidates` (ascending), each with the contenders among
@@ -752,19 +645,14 @@ impl<'s> Chains<'s> {
     fn path_step(&self, at: usize) -> PathStep {
         let child = &self.children[at];
         let score = self.full_score(at);
+        let full = score.as_ref().and(child.full.as_ref());
         PathStep {
             family: child.family,
             params: child.params.clone(),
             design: child.stone.design.clone(),
-            utility: score
-                .as_ref()
-                .map_or(child.screened, |score| score.utility.utility),
-            full_figures: score.is_some(),
-            figures: child
-                .full
-                .as_ref()
-                .filter(|_| score.is_some())
-                .map(|full| full.figures.clone()),
+            utility: score.map_or(child.screened, |score| score.utility.utility),
+            full_figures: full.is_some(),
+            figures: full.map(|measured| measured.figures.clone()),
         }
     }
 
@@ -779,8 +667,6 @@ impl<'s> Chains<'s> {
             .collect();
         let mut chain = root.prefix.clone();
         chain.extend(steps.iter().map(|step| step.params.clone()));
-        let mut gated = child.stone.gated.clone();
-        gated.shape = child.facts.shape;
         Path {
             id,
             parent: root.parent,
@@ -792,7 +678,7 @@ impl<'s> Chains<'s> {
             addresses: item.score.addresses,
             figures: item.figures.clone(),
             base_figures: root.sense.inputs.figures.clone(),
-            gated,
+            gated: super::realized::path_gate(&child.stone, child.facts.shape),
             utility: item.score.utility.utility,
             costs: item.score.utility.costs.clone(),
         }

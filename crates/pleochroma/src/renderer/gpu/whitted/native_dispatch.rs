@@ -3,7 +3,10 @@
 use super::{WhittedGpuError, WhittedGpuRenderer, WhittedGpuScene};
 use crate::{
     diag::{self, Engine, PrepareStep, Step, StepGuard, StepKind},
-    renderer::{buffers::whitted::GpuWhittedParams, gpu::compute},
+    renderer::{
+        buffers::whitted::GpuWhittedParams,
+        gpu::{GpuContext, compute},
+    },
 };
 use glam::Vec3;
 use std::{sync::mpsc, time::Instant};
@@ -170,12 +173,19 @@ impl Slot {
         }
     }
 
+    /// Writes the chunk's parameters, dispatches its pixels, copies the output into the staging
+    /// buffer and starts the map.
+    ///
+    /// # Errors
+    ///
+    /// [`WhittedGpuError::DeviceLost`] if the queue did not start the submission: the read-back
+    /// would hold a buffer nobody filled.
     fn submit(
         &self,
         renderer: &WhittedGpuRenderer,
         range: WhittedGpuRange,
         scene: &WhittedGpuScene,
-    ) -> Pending {
+    ) -> Result<Pending, WhittedGpuError> {
         let mut params = scene.params;
         params.range = [
             range.first_pixel,
@@ -214,39 +224,42 @@ impl Slot {
             0,
             u64::from(range.pixels) * 12,
         );
-        let submission = renderer.ctx.queue.submit(Some(encoder.finish()));
+        let submission = compute::submit(&renderer.ctx.queue, Some(encoder.finish()))
+            .map_err(|error| super::operation_failed(&renderer.ctx, &error.to_string()))?;
         let receiver = compute::begin_map_read(&self.staging);
-        Pending {
+        Ok(Pending {
             staging: self.staging.clone(),
             submission,
             receiver,
             pixels: range.pixels,
-        }
+        })
     }
 }
 
 impl Pending {
-    fn read(&self, device: &wgpu::Device, result: &mut Vec<Vec3>) -> Result<(), WhittedGpuError> {
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(self.submission.clone()),
-                timeout: Some(compute::GPU_WAIT_TIMEOUT),
-            })
-            .map_err(|error| WhittedGpuError::DeviceLost(error.to_string()))?;
+    fn read(&self, ctx: &GpuContext, result: &mut Vec<Vec3>) -> Result<(), WhittedGpuError> {
+        let failed = |symptom: String| super::operation_failed(ctx, &symptom);
+        compute::wait_for_submission(
+            &ctx.device,
+            self.submission.clone(),
+            compute::GPU_WAIT_TIMEOUT,
+        )
+        .map_err(|error| failed(error.to_string()))?;
         self.receiver
             .recv_timeout(compute::GPU_WAIT_TIMEOUT)
-            .map_err(|error| WhittedGpuError::DeviceLost(error.to_string()))?
-            .map_err(|error| WhittedGpuError::DeviceLost(error.to_string()))?;
+            .map_err(|error| failed(error.to_string()))?
+            .map_err(|error| failed(error.to_string()))?;
         let data = self
             .staging
             .slice(..u64::from(self.pixels) * 12)
             .get_mapped_range()
-            .map_err(|error| WhittedGpuError::DeviceLost(error.to_string()))?;
+            .map_err(|error| failed(error.to_string()))?;
         let floats: &[f32] = bytemuck::cast_slice(&data);
         super::check_finite(floats)?;
         for xyz in floats.as_chunks::<3>().0 {
             result.push(Vec3::new(xyz[0], xyz[1], xyz[2]));
         }
+        drop(data);
         Ok(())
     }
 }
@@ -379,9 +392,7 @@ impl WhittedGpuRenderer {
         }
         let values = result?;
         if let Some(error) = validation {
-            return Err(WhittedGpuError::Declined(format!(
-                "Ray-Traced dispatch: {error}"
-            )));
+            return Err(super::dispatch_declined(&error));
         }
         self.healthy()?;
         Ok(values)
@@ -421,8 +432,9 @@ impl WhittedGpuRenderer {
                     )
                 });
             slot.bind(self, scene);
-            pending.push(slot.submit(self, *range, scene));
+            let submitted = slot.submit(self, *range, scene);
             self.slots[index] = Some(slot);
+            pending.push(submitted?);
         }
         if let Some(first) = &mut first_trace {
             first.dispatched();
@@ -434,7 +446,7 @@ impl WhittedGpuRenderer {
                 return Ok(None);
             }
             let waited = diag::process_ms();
-            if let Err(error) = chunk.read(&self.ctx.device, &mut values) {
+            if let Err(error) = chunk.read(&self.ctx, &mut values) {
                 tracing::warn!(
                     target: diag::TRACER_TARGET,
                     engine = "Ray-Traced",
@@ -488,5 +500,4 @@ fn split_turn(mut range: WhittedGpuRange, chunk: u32, chunks: usize) -> Vec<Whit
 pub(super) use super::scheduling::ChunkTiming;
 
 #[cfg(test)]
-#[path = "native_dispatch_tests.rs"]
 mod tests;

@@ -5,8 +5,9 @@ import { EditorTierTable } from "editor_tier_table.slint";
 import { EditorInspector } from "editor_inspector.slint";
 import { SplitHandle } from "split_handle.slint";
 import { Theme } from "../theme.slint";
-import { EditorModel } from "../models/editor.slint";
+import { EditorModel, LayoutPart } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
+import { ControlRules } from "../models/control_rules.slint";
 
 // The Tiers tab's resizable-width content: a one-row command bar, the design settings, the tier
 // table (the only part that always stretches vertically), a `SplitHandle`, and a tabbed
@@ -19,8 +20,8 @@ import { GuideModel } from "../models/guide.slint";
 //
 // Guide-driven reveal: while the guide highlights the inspector's Tier tab
 // (`GuideModel.highlight_target == "inspector_tier"`), `reveal_tier_form` un-collapses the
-// inspector, selects the Tier tab and grows it to at least `tier_form_inspector_height`, so the
-// Angle, Meets, Name and Indices rows show without scrolling.
+// inspector, selects the Tier tab and shows it at least `tier_form_inspector_height` high, so
+// the Angle, Meets, Name and Indices rows show without scrolling.
 export component EditorView inherits Rectangle {
     background: Theme.bg-card;
     border-radius: Theme.radius-md;
@@ -57,125 +58,46 @@ export component EditorView inherits Rectangle {
         inspector.reseed_after_external_change(EditorModel.form_reseed_tier_count_changed);
     }
 
-    // Re-clamps a persisted `EditorModel.inspector_height` against this dock's actual height. A
-    // height saved on a tall monitor would otherwise clip the inspector's Save/Add Tier row on a
-    // shorter one. Uses the same formula as the drag handler below: `6px` is the `SplitHandle`
-    // thickness, and `56px` is the 12px top and bottom padding plus four 8px gaps.
-    function reclamp_inspector_height() {
-        EditorModel.inspector_height = clamp(
-            EditorModel.inspector_height,
-            root.inspector_floor,
-            root.inspector_height_ceiling()
-        );
-    }
+    // The inspector's height is worked out here. `EditorModel.inspector_height` is the height the
+    // cutter chose: only the drag of the split (and the start-up) writes it, so a short window or
+    // a taller tab never overwrites it.
+    //
     // The least the inspector can be: its `base_floor`, which follows the open tab and the strip's
-    // rows. Not `min-height`: the Optimize tab is taller, and the stored height must not be
-    // clamped up to it. While collapsed, the stored height is not applied and this 160px floor
+    // rows. Not `min-height`: the Optimize tab is taller, and the chosen height must not be
+    // clamped up to it. While collapsed, the chosen height is not applied and this 160px floor
     // applies instead.
     property <length> inspector_floor: EditorModel.inspector_collapsed ? 160px : inspector.base_floor;
+    // A lesson asked for a form of at least this height; 0px: nobody did.
+    property <length> asked_height: 0px;
     // What is left of the dock for the inspector after the command bar, the design settings, the
     // table's current minimum (>= 4 rows of tiers), the 6px `SplitHandle`, and the dock padding
-    // plus gaps (`56px`, the same total the drag handler's `24px + 32px` spells out). May be
-    // below the inspector's floor on a short dock: the dock then scrolls (see `dock_scroll`).
-    // While the table is collapsed it needs only its 40px header row.
-    function dock_room_for_inspector() -> length {
-        return root.height - cmd.height - settings.height - tier_table.min-height - 6px - 56px;
-    }
-    // The tallest the inspector may be: `dock_room_for_inspector`, never below the floor.
-    function inspector_height_ceiling() -> length {
-        return max(root.inspector_floor, root.dock_room_for_inspector());
-    }
-    // The table minimum changes with its actual toolbar content (for example when
-    // Steps / Mirror opens). Keep the inspector within the space that remains.
-    property <length> tracked_tier_table_min_height: tier_table.min-height;
-    changed tracked_tier_table_min_height => {
-        root.fold_design_when_short();
-        root.reclamp_inspector_height();
-    }
-    // The inspector minimum changes with its tab (the Tier tab adds the Save/Add Tier row), the
-    // Baseline strip's rows and the collapsed state: re-clamp the stored height against it.
-    property <length> tracked_inspector_floor: root.inspector_floor;
-    changed tracked_inspector_floor => {
-        root.fold_design_when_short();
-        root.reclamp_inspector_height();
-    }
-
-    // DESIGN is folded automatically when the dock cannot hold it together with the table and the
-    // inspector's minimum. Only its header stays, and the inspector takes the room
-    // (`make_room_for_inspector`). This is checked again whenever a size it depends on changes
-    // (dock height, table minimum, inspector floor), not once at mount, since the sizes at mount
-    // are those of an empty design.
-    //
-    // It never fights the user: once DESIGN is opened by a click or a guide step, the check stops
-    // for this mount (`design_fold_locked`).
-    property <bool> design_fold_locked: false;
-    property <bool> design_auto_folded: false;
-    property <bool> tracked_settings_collapsed: EditorModel.settings_collapsed;
-    changed tracked_settings_collapsed => {
-        if !root.tracked_settings_collapsed {
-            root.design_fold_locked = true;
-        }
-    }
-    function fold_design_when_short() {
-        if root.design_fold_locked || root.height <= 0px {
-            return;
-        }
-        if root.design_auto_folded && !EditorModel.settings_collapsed {
-            root.design_fold_locked = true;
-            return;
-        }
-        if !EditorModel.settings_collapsed && !EditorModel.inspector_collapsed
-            && !EditorModel.tier_table_collapsed
-            && root.dock_room_for_inspector() < root.inspector_floor {
-            root.design_auto_folded = true;
-            EditorModel.settings_collapsed = true;
-            root.make_room_for_inspector();
-            // Once more after the layout settles around the folded DESIGN, which changes the room.
-            fold_settle.running = true;
-        }
-    }
-    fold_settle := Timer {
-        interval: 150ms;
-        running: false;
-        triggered => {
-            self.running = false;
-            if root.design_auto_folded && !root.design_fold_locked && EditorModel.settings_collapsed {
-                root.make_room_for_inspector();
-            }
-        }
-    }
-    // Height the Tier tab needs for its title, the four authored rows, the pinned Save/Add row and
+    // plus gaps (`56px`). May be below the inspector's floor on a short dock: the dock then
+    // scrolls (see `dock_scroll`). While the table is collapsed it needs only its 40px header
+    // row. The minimum heights are read, not the heights: those follow from the value here.
+    property <length> inspector_room: root.height - cmd.min-height - settings.min-height - tier_table.min-height - 6px - 56px;
+    // The tallest the inspector may be: the room, never below the floor.
+    property <length> inspector_ceiling: max(root.inspector_floor, root.inspector_room);
+    property <length> shown_inspector_height: clamp(max(EditorModel.inspector_height, root.asked_height), root.inspector_floor, root.inspector_ceiling);
+    // Height the Tier tab needs for its title, the four authored rows, the button row and
     // the header and metrics strip, with about 40px of slack. The Baseline strip adds about 120px.
     property <length> tier_form_inspector_height: 460px;
-    // Brings the Tier form fully into view for the guide: un-collapses the
-    // inspector, selects the Tier tab and grows (never shrinks) the inspector to
-    // `tier_form_inspector_height`, clamped to what the dock can afford. Writing
-    // `inspector_height` fires `EditorModel.layout_changed`, so the new height
-    // persists like a manual drag would.
+    // Brings the Tier form fully into view for the guide: un-collapses the inspector, selects the
+    // Tier tab and makes room for it.
     function reveal_tier_form() {
         EditorModel.inspector_tab = 0;
         root.make_room_for_inspector();
     }
-    // Un-collapses the inspector and grows (never shrinks) it to
-    // `tier_form_inspector_height`, clamped to what the dock can afford. On a short window the
-    // DESIGN fields leave the inspector no room for its tab: they are folded (one click on DESIGN
-    // unfolds them again) and the inspector takes that room. Writing `inspector_height` fires
-    // `EditorModel.layout_changed`, so the new height persists like a manual drag would.
+    // Un-collapses the inspector and asks for at least `tier_form_inspector_height`, as far as
+    // the dock can afford it. The chosen height stays: the request goes when the guide closes.
     function make_room_for_inspector() {
         EditorModel.inspector_collapsed = false;
-        if root.inspector_height_ceiling() < root.tier_form_inspector_height
-            && !EditorModel.settings_collapsed {
-            EditorModel.settings_collapsed = true;
-            EditorModel.inspector_height = max(EditorModel.inspector_height,
-                min(root.tier_form_inspector_height,
-                    root.inspector_height_ceiling() + settings.height - 40px));
-            return;
+        root.asked_height = root.tier_form_inspector_height;
+    }
+    property <bool> guide_open: GuideModel.open;
+    changed guide_open => {
+        if !root.guide_open {
+            root.asked_height = 0px;
         }
-        EditorModel.inspector_height = clamp(
-            max(EditorModel.inspector_height, root.tier_form_inspector_height),
-            root.inspector_floor,
-            root.inspector_height_ceiling()
-        );
     }
     property <string> tracked_guide_target: GuideModel.highlight_target;
     changed tracked_guide_target => {
@@ -192,12 +114,8 @@ export component EditorView inherits Rectangle {
         if root.tracked_guide_target == "tier_table" {
             EditorModel.tier_table_collapsed = false;
         }
-        // A step that outlines DESIGN needs it open and left open: no automatic fold.
-        if root.tracked_guide_target == "design_settings" {
-            root.design_fold_locked = true;
-        }
     }
-    // The tier filter's focus pulse (Ctrl+F, "Filter Tiers"; `EditorModel.focus_tier_filter`).
+    // The tier filter's focus pulse (Ctrl+Shift+F, "Filter Tiers"; `EditorModel.focus_tier_filter`).
     // While this view is mounted, `EditorTierTable` answers the pulse itself and this only notes
     // it as seen. In the short one-pane layout the pulse can arrive while the 3D view is up and
     // this view does not exist: `init` below then finds it unseen and focuses the box one moment
@@ -214,16 +132,44 @@ export component EditorView inherits Rectangle {
             tier_table.focus_filter();
         }
     }
-    // A single `init` (Slint rejects a second one on the same element) for the dock reclamp and
-    // the remount re-seed. `app.slint` recreates this view on each Edit-tab visit, so a fresh
-    // `inspector` starts on its compiled defaults. `tracked_selected_tier_index` already equals
-    // the selection at construction, so no `changed` fires. The form is loaded here instead.
-    init => {
-        if GuideModel.highlight_target == "design_settings" {
-            root.design_fold_locked = true;
+    // A tier picked while this view was not mounted (a warning pressed from another tab of the
+    // side panel): no `changed` fires for it, so the table's cursor, and with it the row, is
+    // put on it one moment later, once the fresh table is laid out.
+    reveal_selection_after_mount := Timer {
+        interval: 50ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            tier_table.focus_row(EditorModel.selected_tier_index);
         }
-        root.fold_design_when_short();
-        root.reclamp_inspector_height();
+    }
+    // An explicit show-tier action can arrive before the dock mounts (while the library still
+    // owns the picture). Wait until the dock is laid out, then reveal in both scroll areas once.
+    Timer {
+        interval: 50ms;
+        running: EditorModel.tier_reveal_identity != "" && !EditorModel.tier_table_collapsed
+            && dock_scroll.visible-height > 0px;
+        triggered => {
+            let identity = EditorModel.tier_reveal_identity;
+            let index = EditorModel.selected_tier_index;
+            EditorModel.tier_reveal_identity = "";
+            if index >= 0 && index < EditorModel.tiers.length
+                && identity == EditorModel.tier_form_identities[index]
+                && (GuideModel.allows_tier_form() || GuideModel.allows_tier_table()) {
+                let row_y = tier_table.reveal_row(index);
+                let top = row_y - dock_scroll.absolute-position.y - dock_scroll.content-y;
+                let wanted = ControlRules.reveal_y(top, tier_table.row_h, dock_scroll.content-y, dock_scroll.visible-height);
+                dock_scroll.content-y = Math.clamp(wanted, min(0px, dock_scroll.visible-height - dock_scroll.content-height), 0px);
+            }
+        }
+    }
+
+    // A single `init` (Slint rejects a second one on the same element) for a guide step that
+    // needs room and for the remount re-seed. `app.slint` recreates this view on each Edit-tab
+    // visit, so a fresh `inspector` starts on its compiled defaults.
+    // `tracked_selected_tier_index` already equals the selection at construction, so no
+    // `changed` fires. The form is loaded here instead.
+    init => {
         // Re-created on every Edit-tab remount, so a guide step already sitting on
         // the Tier tab must reveal it here too (no `changed` fires for a binding
         // that starts at its final value).
@@ -237,20 +183,17 @@ export component EditorView inherits Rectangle {
         if GuideModel.highlight_target == "tier_table" {
             EditorModel.tier_table_collapsed = false;
         }
-        // A fresh inspector holds its literal defaults. Snapshot them so the blank form reads
-        // clean; otherwise the first tier click warns about unsaved changes to the new tier draft.
-        inspector.snapshot_form();
-        inspector.load_tier_into_form(EditorModel.selected_tier_index);
+        // The tier draft lives in `TierDraft`, not in the inspector, so it survives this remount:
+        // a dirty draft is kept and settled against the design as it is now, a clean form is
+        // seeded fresh (a blank one reads clean, so the first tier click does not warn).
+        inspector.resume_after_mount();
+        reveal_selection_after_mount.running = EditorModel.selected_tier_index >= 0;
         // A filter-focus pulse sent while this view was not mounted (see
         // `tracked_filter_focus_pulse`).
         if EditorModel.filter_focus_seen != EditorModel.filter_focus_pulse {
             EditorModel.filter_focus_seen = EditorModel.filter_focus_pulse;
             filter_focus_after_mount.running = true;
         }
-    }
-    changed height => {
-        root.fold_design_when_short();
-        root.reclamp_inspector_height();
     }
 
     // The whole dock scrolls when the window is too short for its minimum content
@@ -271,13 +214,13 @@ export component EditorView inherits Rectangle {
         padding: 12px;
         spacing: 8px;
 
-        // Keep the inline File menu above later dock sections while it is open.
+        // The hint line lies over the section below.
         cmd := EditorCommandBar {
             z: 1;
             // The dock's own width less the column's padding: what the bar has to fit into.
             available: root.width - 24px;
         }
-        settings := EditorDesignSettings {}
+        settings := EditorDesignSettings { }
 
         // `vertical-stretch`/`min-height`/`max-height` follow
         // `EditorModel.tier_table_collapsed` inside `EditorTierTable` itself.
@@ -308,21 +251,27 @@ export component EditorView inherits Rectangle {
         // the table is collapsed (the inspector then stretches to fill the dock).
         if !EditorModel.inspector_collapsed && !EditorModel.tier_table_collapsed: SplitHandle {
             vertical: true;
-            dragged(d) => {
-                // Dragging the bar down shrinks the inspector and gives the room to the table.
-                // The upper bound is what the dock has left after the command bar, the settings,
-                // the table's minimum, this handle, the padding and the gaps. The inspector can
-                // therefore never make the dock taller than its column, which would just clip.
-                EditorModel.inspector_height = clamp(
-                    EditorModel.inspector_height - d,
-                    root.inspector_floor,
-                    root.inspector_height_ceiling()
-                );
-                EditorModel.layout_changed();
+            label: "Inspector Height";
+            hint: "Drag to give the inspector or the tier table more room. Up and Down do the same.";
+            // Dragging the bar down shrinks the inspector and gives the room to the table.
+            // The upper bound is what the dock has left after the command bar, the settings,
+            // the table's minimum, this handle, the padding and the gaps. The inspector can
+            // therefore never make the dock taller than its column, which would just clip.
+            // The handle works with the shown height, so the bar follows the pointer at once in
+            // a short window, and a drag against the limit leaves the chosen height alone.
+            size: root.shown_inspector_height;
+            smallest: root.inspector_floor;
+            largest: root.inspector_ceiling;
+            resized(s) => {
+                EditorModel.inspector_height = s;
+                root.asked_height = 0px;
+                EditorModel.layout_edited(LayoutPart.inspector-height);
             }
         }
 
-        inspector := EditorInspector {}
+        inspector := EditorInspector {
+            shown_height: root.shown_inspector_height;
+        }
 
         // Both table and inspector collapsed: nothing else stretches, so this
         // keeps the two header rows at the top instead of spread over the dock.

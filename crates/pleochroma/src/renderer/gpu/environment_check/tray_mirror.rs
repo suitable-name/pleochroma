@@ -3,7 +3,10 @@
 use super::UlpAccumulator;
 use crate::{
     optics::raytracer::environment::{TrayMirror, tray_shadow::pack_gpu_words_with_mirror},
-    renderer::gpu::{GpuContext, compute},
+    renderer::gpu::{
+        GpuContext, compute,
+        self_check_error::{InCheck, SelfCheck},
+    },
 };
 use glam::Vec3;
 
@@ -57,13 +60,18 @@ fn build_tray_mirror_cases(count: usize) -> Vec<TrayMirrorCase> {
 /// absolute error of about 1.4e-6. 2e-6 bounds that; for values of about 0.5 and more the 64 ULP
 /// budget (about 4e-6) is the wider one and stays the rule.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
-/// Panics on GPU API misuse.
-#[must_use]
+///
+/// On GPU API misuse.
 pub fn run_tray_mirror_floor(
     ctx: &GpuContext,
     mirror: TrayMirror,
-) -> super::UlpCheckResult<TrayMirrorCase> {
+) -> SelfCheck<super::UlpCheckResult<TrayMirrorCase>> {
     let cases = build_tray_mirror_cases(4096);
     // The lookup prefix of the tray unit holds `tm_floor` and the binding; the environment
     // wrapper after it needs the production parameters, which this test kernel does not bind.
@@ -108,8 +116,10 @@ pub fn run_tray_mirror_floor(
         &pipeline,
         &[(190, &data), (191, &input), (192, &output), (193, &count)],
     );
-    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bindings, (64, 1, 1));
-    let results: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &output, cases.len() * 4);
+    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bindings, (64, 1, 1))
+        .in_check("environment_check::tray_mirror")?;
+    let results: Vec<f32> =
+        ctx.checked_readback(&output, cases.len() * 4, "environment_check::tray_mirror")?;
     let mut comparison = UlpAccumulator::new("tray mirror floor", 64, 2e-6);
     for (case, result) in cases.iter().zip(results.as_chunks::<4>().0) {
         let origin = Vec3::new(case.origin[0], case.origin[1], case.origin[2]);
@@ -123,7 +133,7 @@ pub fn run_tray_mirror_floor(
             comparison.record(case, "fresnel", hit.fresnel, result[2]);
         }
     }
-    comparison.finish()
+    Ok(comparison.finish())
 }
 
 #[test]
@@ -135,7 +145,7 @@ fn the_tray_mirror_floor_matches_the_cpu() {
     };
     for (plane_y, r0) in [(0.3_f32, 0.04_f32), (-0.9, 1.0), (0.0, 0.5)] {
         let mirror = TrayMirror::new(plane_y, r0).expect("valid mirror");
-        let result = run_tray_mirror_floor(&ctx, mirror);
+        let result = run_tray_mirror_floor(&ctx, mirror).expect("the tray mirror floor check runs");
         assert!(result.passed(), "plane {plane_y}, R0 {r0}: {result:?}");
     }
 }

@@ -1,4 +1,4 @@
-//! Tests of the planner integration of rough colour: frames, pose choice, adoption, codecs and
+//! Tests of the planner integration of rough color: frames, pose choice, adoption, codecs and
 //! the cached photos. Pure geometry and bytes; no database.
 
 use super::*;
@@ -13,7 +13,6 @@ use crate::rough_plan::{
 use glam::DVec3;
 use pleochroma::optics::{
     absorption::{AbsorptionBand, AbsorptionTensor},
-    materials::{AbsorptionUnit, GemMaterial},
     zoning::{
         MAX_ZONES, Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption, ZoningError, zone_lengths,
     },
@@ -195,7 +194,8 @@ fn the_face_up_prediction_splits_the_path_between_the_zones() {
     let stone = cube_stone();
     let layers = layered();
     let height = box_height(&stone);
-    let up = face_up_prediction_with_height(&layers, &stone, &stone.pose, height);
+    let predictor = FaceUpPredictor::new(&layers);
+    let up = predictor.predict(&stone, &stone.pose, height);
     // Table up: every line starts at y = 3. Zone 1 (above y = 1) is 2 mm of each. The centre
     // line is 6 mm long and the ring lines 3.75 mm, so zone 1 is 18 of the 36 mm.
     assert!((up.fractions[1] - 0.5).abs() < EPS, "{:?}", up.fractions);
@@ -204,7 +204,7 @@ fn the_face_up_prediction_splits_the_path_between_the_zones() {
     assert!(up.path_mm > 0.0, "a face-up path in mm");
 
     let flipped = pose_variant(&stone.pose, 1).unwrap();
-    let down = face_up_prediction_with_height(&layers, &stone, &flipped, height);
+    let down = predictor.predict(&stone, &flipped, height);
     // Table down: only the centre line reaches y = 1 at all (2 of 36 mm).
     assert!(
         (down.fractions[1] - 2.0 / 36.0).abs() < EPS,
@@ -218,15 +218,11 @@ fn best_colour_turns_a_watermelon_stone_so_the_core_is_face_up() {
     let stone = cube_stone();
     let rough = watermelon();
     let height = box_height(&stone);
-    let canonical =
-        face_up_prediction_with_height(&rough, &stone, &stone.pose, height).fractions[1];
-    let flipped = face_up_prediction_with_height(
-        &rough,
-        &stone,
-        &pose_variant(&stone.pose, 1).unwrap(),
-        height,
-    )
-    .fractions[1];
+    let predictor = FaceUpPredictor::new(&rough);
+    let canonical = predictor.predict(&stone, &stone.pose, height).fractions[1];
+    let flipped = predictor
+        .predict(&stone, &pose_variant(&stone.pose, 1).unwrap(), height)
+        .fractions[1];
     assert!(
         flipped > canonical + 0.05,
         "the core lies below the center, so turning the stone over shows more of it: \
@@ -238,7 +234,7 @@ fn best_colour_turns_a_watermelon_stone_so_the_core_is_face_up() {
         choose_pose(&rough, &stone, false, PoseGoal::KeepCanonical),
         0
     );
-    // "Best colour": the most core face-up is the lowest-index pose that turns the stone over.
+    // "Best color": the most core face-up is the lowest-index pose that turns the stone over.
     assert_eq!(
         choose_pose(&rough, &stone, false, PoseGoal::MostOfZone(1)),
         1
@@ -294,6 +290,8 @@ fn sideways_stone() -> PlacedStone {
     }
 }
 
+/// The face-up prediction takes the stone's own height and reads the ring from
+/// the pose's axes, not the rough-axis bounding box.
 #[test]
 fn the_face_up_prediction_reads_the_height_and_the_ring_from_the_right_axes() {
     let stone = sideways_stone();
@@ -301,12 +299,8 @@ fn the_face_up_prediction_reads_the_height_and_the_ring_from_the_right_axes() {
     // The centre line (8 mm, y = 0) misses the zone above y = 1. The ring is 1.25 mm wide along
     // y and 1.5 mm along z; only the line at angle 0 (y = 1.25) lies above y = 1, over its whole
     // length of 8 * (0.75 * 0.5 + 0.25) = 5 mm. The weight is 8 + 8 * 5 = 48 mm.
-    let up = face_up_prediction_with_height(
-        &layers,
-        &stone,
-        &stone.pose,
-        stone.stone_size_mm[stone.table_axis.index()],
-    );
+    let predictor = FaceUpPredictor::new(&layers);
+    let up = predictor.predict(&stone, &stone.pose, box_height(&stone));
     assert!(
         (up.fractions[1] - 5.0 / 48.0).abs() < EPS,
         "{:?}",
@@ -314,7 +308,7 @@ fn the_face_up_prediction_reads_the_height_and_the_ring_from_the_right_axes() {
     );
     // A stone only 5 mm high along its table normal has shorter lines: 5 mm in the centre, 3.125
     // mm in the ring, so the zone holds 3.125 of 30 mm.
-    let low = face_up_prediction_with_height(&layers, &stone, &stone.pose, 5.0);
+    let low = predictor.predict(&stone, &stone.pose, 5.0);
     assert!(
         (low.fractions[1] - 3.125 / 30.0).abs() < EPS,
         "{:?}",
@@ -322,6 +316,27 @@ fn the_face_up_prediction_reads_the_height_and_the_ring_from_the_right_axes() {
     );
 }
 
+#[test]
+fn one_predictor_serves_every_stone_and_pose() {
+    let predictor = FaceUpPredictor::new(&layered());
+    let share = |stone: &PlacedStone, pose: &StonePose, height_mm: f64| {
+        predictor.predict(stone, pose, height_mm).fractions[1]
+    };
+    let cube = cube_stone();
+    let flipped = pose_variant(&cube.pose, 1).unwrap();
+    assert!((share(&cube, &cube.pose, 6.0) - 0.5).abs() < EPS);
+    assert!((share(&cube, &flipped, 6.0) - 2.0 / 36.0).abs() < EPS);
+    let sideways = sideways_stone();
+    assert!((share(&sideways, &sideways.pose, 8.0) - 5.0 / 48.0).abs() < EPS);
+    assert!((share(&sideways, &sideways.pose, 5.0) - 3.125 / 30.0).abs() < EPS);
+    // Lines without a length lie in no zone.
+    let far = identity_pose([0.0, -100.0, 0.0], 1.0);
+    let none = predictor.predict(&cube, &far, 0.0);
+    assert_eq!(none.fractions, [0.0; MAX_ZONES + 1]);
+}
+
+/// A zoning placed by a pose keeps the pose's frame, so it must not follow the crystal axis
+/// (the renderer would replace the stone frame by the axis frame).
 #[test]
 fn a_zoning_placed_by_a_pose_does_not_follow_the_crystal_axis() {
     let mut rough = watermelon();
@@ -403,7 +418,6 @@ fn adopting_a_stone_keeps_the_base_zone_as_band_rows_and_the_zones_in_the_stone_
     };
     let adopted = adopt_colour("Melon", "Round", &rough, &placement, 7.0).expect("adoptable");
     assert_eq!(adopted.material_name, "Melon - Round color");
-    assert!((adopted.stone_width_mm - 7.0).abs() < EPS);
     assert_eq!(adopted.base_bands, vec![[480.0, 40.0, 0.05]]);
     assert_eq!(adopted.zoning.zones.len(), 1);
     adopted.zoning.validate().unwrap();
@@ -416,15 +430,6 @@ fn adopting_a_stone_keeps_the_base_zone_as_band_rows_and_the_zones_in_the_stone_
         ..placement
     };
     assert!(adopt_colour("Melon", "Round", &rough, &broken, 7.0).is_none());
-
-    // The material renders the base zone where zones are ignored, and is per millimetre.
-    let host = GemMaterial::by_name("Quartz").unwrap_or_else(GemMaterial::diamond);
-    let material = adopted_material(&host, &adopted, 2.0);
-    assert_eq!(material.name, "Melon - Round color");
-    assert_eq!(material.absorption_unit, AbsorptionUnit::PerMm);
-    assert_eq!(material.absorption, rough.base.tensor);
-    assert_eq!(material.zoning.as_ref(), Some(&adopted.zoning));
-    assert!((material.absorption_path_scale - 2.0).abs() < 1e-6);
 }
 
 #[test]
@@ -464,25 +469,18 @@ fn a_base_zone_of_energy_bands_keeps_its_rows_and_round_trips() {
 }
 
 #[test]
-fn a_planned_stone_previews_with_the_hosts_optics_and_the_ropes_zones() {
-    let rough = layered();
-    let placement = StonePlacement {
-        pose: identity_pose([0.0, 1.0, 0.0], 1.0),
-        design: DesignPlacement::IDENTITY,
-    };
-    let host = GemMaterial::diamond();
-    let material = stone_preview_material(&host, &rough, &placement).expect("usable");
-    let zoning = material.zoning.as_ref().expect("zones installed");
+fn the_zones_move_into_the_stone_frame_with_their_lengths() {
+    let pose = identity_pose([0.0, 1.0, 0.0], 1.0);
+    let zoning = zones_in_stone_frame(&layered(), &pose, &DesignPlacement::IDENTITY)
+        .expect("usable");
     // The plane y = 1 of the rough is the plane y = 0 of a stone centred at y = 1.
-    let frame = rough_to_stone_frame(&placement.pose, &placement.design).unwrap();
+    let frame = rough_to_stone_frame(&pose, &DesignPlacement::IDENTITY).expect("usable");
     let lengths = zone_lengths(
-        zoning,
-        frame.point(DVec3::new(0.0, 0.0, 0.0)),
+        &zoning,
+        frame.point(DVec3::ZERO),
         frame.point(DVec3::new(0.0, 2.0, 0.0)),
     );
-    assert!((lengths[0] - 1.0).abs() < 1e-9 && (lengths[1] - 1.0).abs() < 1e-9);
-    assert_eq!(material.birefringence_delta, host.birefringence_delta);
-    assert_eq!(material.absorption_unit, AbsorptionUnit::PerMm);
+    assert!((lengths[0] - 1.0).abs() < EPS && (lengths[1] - 1.0).abs() < EPS);
 }
 
 #[test]
@@ -548,6 +546,41 @@ fn invalid_or_hostile_zone_text_is_refused() {
     );
 }
 
+/// A fit report of a newer fit is refused with the fit's own counter, and the message
+/// names the fit format, not the zoning format; a zones refusal keeps its cause.
+#[test]
+fn a_newer_fit_report_names_the_fit_format_and_a_zones_refusal_keeps_its_cause() {
+    let error = CodecError::UnsupportedFitVersion(FIT_VERSION + 4);
+    let text = error.to_string();
+    assert!(
+        text.contains(&format!("fit format {}", FIT_VERSION + 4))
+            && text.contains(&format!("reads fit format {FIT_VERSION}")),
+        "{text}"
+    );
+    // Force the two counters apart in the message of the zoning version: it names its own.
+    let zoning = CodecError::UnsupportedVersion(ZONING_FORMAT_VERSION + 4).to_string();
+    assert!(
+        zoning.contains(&format!("reads format {ZONING_FORMAT_VERSION}"))
+            && !zoning.contains("fit"),
+        "{zoning}"
+    );
+    let mut newer = minimal_fit(2);
+    newer.version = FIT_VERSION + 4;
+    assert_eq!(
+        stored_with(&newer).fit(),
+        Err(CodecError::UnsupportedFitVersion(FIT_VERSION + 4))
+    );
+    // The cause of a refused zoning is the kernels' error value, not text.
+    let mut soft = watermelon();
+    soft.boundary_softness_mm = -1.0;
+    assert_eq!(
+        encode_zoned(&soft),
+        Err(CodecError::Zoning(ZoningError::BadSoftness))
+    );
+}
+
+/// Hostile zone text beyond the zone count (a negative softness, a non-unit quaternion)
+/// is refused with the kernels' own error, and a text over the limit is refused before parsing.
 #[test]
 fn hostile_zone_values_are_refused_with_their_cause() {
     let mut value = serde_json::to_value(watermelon()).unwrap();
@@ -622,11 +655,12 @@ fn minimal_fit(n_zones: usize) -> ColourFit {
         residual_rms: 0.0,
         suggest_zoning: false,
         warnings: Vec::new(),
+        setup: None,
     }
 }
 
 /// The stored record of `fit` over the two-zone `layered()` zoning, as a row that was not
-/// written by `RoughColour::new` would be.
+/// written by the constructor of the rough-color record would be.
 fn stored_with(fit: &ColourFit) -> RoughColour {
     RoughColour {
         zoned: layered(),
@@ -636,6 +670,9 @@ fn stored_with(fit: &ColourFit) -> RoughColour {
     }
 }
 
+/// The `decode_fit` and `RoughColour::fit` cases: a stored fit report that parses but breaks its own rules (a chosen index past
+/// the models, residual maps that do not match their grid, a zone count that differs from the
+/// zoning's) is refused when read back, not trusted.
 #[test]
 fn a_stored_fit_that_breaks_its_own_rules_is_refused_not_trusted() {
     // The control: a consistent report is read back.
@@ -683,6 +720,38 @@ fn a_stored_fit_that_breaks_its_own_rules_is_refused_not_trusted() {
         Err(CodecError::Invalid(_))
     ));
 
+    // A comparison that scores another number of models than were fitted.
+    let mut too_many_scores = minimal_fit(2);
+    let extra_score = too_many_scores.comparison.scores[0].clone();
+    too_many_scores.comparison.scores.push(extra_score);
+    assert!(matches!(
+        stored_with(&too_many_scores).fit(),
+        Err(CodecError::Invalid(_))
+    ));
+    let mut no_scores = minimal_fit(2);
+    no_scores.comparison.scores.clear();
+    assert!(matches!(
+        stored_with(&no_scores).fit(),
+        Err(CodecError::Invalid(_))
+    ));
+
+    // A number that is not finite (JSON cannot carry it, so the rule is checked on the report
+    // itself, as the decoder applies it to every parsed report).
+    for spoil in [
+        |fit: &mut ColourFit| fit.structured_score = f64::NAN,
+        |fit: &mut ColourFit| fit.residual_rms = f64::INFINITY,
+        |fit: &mut ColourFit| fit.comparison.noise_scale2 = f64::NAN,
+        |fit: &mut ColourFit| fit.comparison.scores[0].aic = f64::NEG_INFINITY,
+        |fit: &mut ColourFit| fit.fits[0].cost = f64::NAN,
+    ] {
+        let mut spoiled = minimal_fit(2);
+        spoil(&mut spoiled);
+        assert!(
+            spoiled.validate().is_err(),
+            "a non-finite number is refused"
+        );
+    }
+
     // A report of a newer fit is refused by its version, not by the rules of this one.
     let mut newer = minimal_fit(2);
     newer.version = FIT_VERSION + 1;
@@ -692,5 +761,8 @@ fn a_stored_fit_that_breaks_its_own_rules_is_refused_not_trusted() {
         Err(CodecError::UnsupportedFitVersion(FIT_VERSION + 1))
     );
 }
+
+mod hostile;
+mod setup;
 
 // The cached photos are tested in `tests_photo`.

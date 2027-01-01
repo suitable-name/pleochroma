@@ -9,12 +9,16 @@
 //! from [`crate::renderer::denoise`] and the tone curve from [`crate::renderer::tonemap`].
 //! The test `denoised_output_is_pinned_to_the_pre_move_gui_code` pins the output bytes.
 //!
-//! CPU only (the denoiser and tone-mapper are `std::thread::scope` loops): no `GpuBackend`
-//! turn is needed.
+//! CPU only (the denoiser and tone-mapper split their work over helper threads and the calling
+//! one): no `GpuBackend` turn is needed.
 
-use crate::renderer::{
-    denoise::{AtrousDenoiser, AtrousParams, GBuffers},
-    tonemap::{effective_thread_count, tonemap_to_rgba_with_threads_into},
+use crate::{
+    renderer::{
+        denoise::{AtrousDenoiser, AtrousParams, GBuffers},
+        frame_scene::frame_pixel_count,
+        tonemap::{effective_thread_count, pixels_per_chunk, tonemap_to_rgba_with_threads_into},
+    },
+    share_out::share_out,
 };
 use glam::Vec3;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,20 +32,12 @@ pub fn denoise_and_tonemap_frame(
     scratch: &mut DenoiseScratch<'_>,
 ) -> Vec<u8> {
     let bytes = frame_pixel_count(frame.width, frame.height)
-        .and_then(|pixels| pixels.checked_mul(4))
+        .checked_mul(4)
         .unwrap_or(0);
     let mut rgba = vec![0u8; bytes];
     denoise_and_tonemap_frame_into(frame, scratch, &mut rgba);
     rgba
 }
-
-/// `width * height`, or `None` when the product overflows `usize` (a 32-bit target).
-const fn frame_pixel_count(width: u32, height: u32) -> Option<usize> {
-    (width as usize).checked_mul(height as usize)
-}
-
-/// Fewest pixels a scoped tone-map thread is given; smaller frames convert inline.
-const MIN_PIXELS_PER_THREAD: usize = 4096;
 
 /// Denoises and tone-maps one frame into the caller's `width * height * 4` RGBA buffer.
 ///
@@ -101,16 +97,35 @@ pub fn denoise_and_tonemap_frame_with_params_into_cancellable(
     rgba: &mut [u8],
     cancel: &AtomicBool,
 ) -> bool {
+    denoise_and_tonemap_frame_with_params_threads_into_cancellable(
+        frame, scratch, params, 0, rgba, cancel,
+    )
+}
+
+/// [`denoise_and_tonemap_frame_with_params_into_cancellable`] on `threads` worker threads
+/// (`0` means the machine's count, the convention of
+/// [`effective_thread_count`](crate::renderer::tonemap::effective_thread_count)).
+///
+/// A live view that must leave cores to the tracer passes its share here; the denoiser and the
+/// tone-mapper both use exactly that count. The picture is bit-identical for every count.
+#[must_use]
+pub fn denoise_and_tonemap_frame_with_params_threads_into_cancellable(
+    frame: FirstHitSnapshot<'_>,
+    scratch: &mut DenoiseScratch<'_>,
+    params: &AtrousParams,
+    threads: usize,
+    rgba: &mut [u8],
+    cancel: &AtomicBool,
+) -> bool {
     if cancel.load(Ordering::Relaxed) {
         return false;
     }
     if frame.current_sample_count == 0 {
         scratch.filtered_buf.clear();
-        scratch.filtered_buf.resize(
-            frame_pixel_count(frame.width, frame.height).unwrap_or(0),
-            Vec3::ZERO,
-        );
-        return tonemap_cancellable(scratch.filtered_buf, rgba, cancel);
+        scratch
+            .filtered_buf
+            .resize(frame_pixel_count(frame.width, frame.height), Vec3::ZERO);
+        return tonemap_cancellable(scratch.filtered_buf, threads, rgba, cancel);
     }
 
     let inv_samples = 1.0 / frame.current_sample_count as f32;
@@ -135,46 +150,59 @@ pub fn denoise_and_tonemap_frame_with_params_into_cancellable(
         height: frame.height as usize,
         spp: frame.current_sample_count,
     };
-    if !scratch
-        .denoiser
-        .denoise_into_cancellable(&gbuffers, params, scratch.filtered_buf, cancel)
-    {
+    if !scratch.denoiser.denoise_into_with_threads_cancellable(
+        &gbuffers,
+        params,
+        scratch.filtered_buf,
+        threads,
+        cancel,
+    ) {
         return false;
     }
 
     // `filtered_buf` is already averaged and filtered, so no further scaling.
-    tonemap_cancellable(scratch.filtered_buf, rgba, cancel)
+    tonemap_cancellable(scratch.filtered_buf, threads, rgba, cancel)
 }
 
-/// Converts in parallel, checking cancellation between pixel blocks.
-fn tonemap_cancellable(colors: &[Vec3], rgba: &mut [u8], cancel: &AtomicBool) -> bool {
+/// Converts in parallel on `threads` threads (`0` = the machine's count), checking
+/// cancellation between pixel blocks.
+fn tonemap_cancellable(
+    colors: &[Vec3],
+    threads: usize,
+    rgba: &mut [u8],
+    cancel: &AtomicBool,
+) -> bool {
     let count = colors.len().min(rgba.len() / 4);
     if count == 0 || cancel.load(Ordering::Relaxed) {
         return !cancel.load(Ordering::Relaxed);
     }
-    let threads = effective_thread_count(0).max(1);
-    let per_thread = count.div_ceil(threads).max(MIN_PIXELS_PER_THREAD);
-    let convert = |colors: &[Vec3], rgba: &mut [u8]| {
-        for (pixels, bytes) in colors.chunks(1024).zip(rgba.chunks_mut(4096)) {
+    let threads = effective_thread_count(threads).max(1);
+    let per_thread = pixels_per_chunk(count, threads);
+    #[cfg(test)]
+    let audit = super::thread_audit::WorkAudit::active(super::thread_audit::Stage::Tonemap);
+    let convert = |partition: usize, colors: &[Vec3], rgba: &mut [u8]| {
+        for (block, (pixels, bytes)) in colors.chunks(1024).zip(rgba.chunks_mut(4096)).enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
             tonemap_to_rgba_with_threads_into(pixels, 1.0, 1, bytes);
+            #[cfg(test)]
+            if let Some(audit) = &audit {
+                let start = partition * per_thread + block * 1024;
+                audit.completed(0, start..start + pixels.len());
+            }
+            #[cfg(not(test))]
+            let _ = (partition, block);
         }
     };
-    if per_thread >= count {
-        convert(&colors[..count], &mut rgba[..count * 4]);
-    } else {
-        std::thread::scope(|scope| {
-            for (pixels, bytes) in colors[..count]
-                .chunks(per_thread)
-                .zip(rgba[..count * 4].chunks_mut(per_thread * 4))
-            {
-                let convert = &convert;
-                scope.spawn(move || convert(pixels, bytes));
-            }
-        });
-    }
+    share_out(
+        colors[..count]
+            .chunks(per_thread)
+            .zip(rgba[..count * 4].chunks_mut(per_thread * 4))
+            .enumerate()
+            .collect(),
+        |(partition, (pixels, bytes))| convert(partition, pixels, bytes),
+    );
     !cancel.load(Ordering::Relaxed)
 }
 
@@ -212,6 +240,11 @@ pub struct DenoiseScratch<'a> {
     /// Receives the filtered average, then tone-mapped.
     pub filtered_buf: &'a mut Vec<Vec3>,
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod stage_thread_tests;
+#[cfg(test)]
+mod tonemap_tests;
 
 #[cfg(test)]
 mod tests {
@@ -306,7 +339,8 @@ mod tests {
         // Pinned with the exact gamut walk (`gamut::project_to_gamut_bounded`).
         const PINNED: u64 = 0xe69b_333f_9a39_7df9;
         let planes = StandardGemCuts::standard_round_brilliant();
-        let camera = Camera::new(PIN_POSE.0, PIN_POSE.1, PIN_POSE.2, 42.0);
+        let camera = Camera::new(PIN_POSE.0, PIN_POSE.1, PIN_POSE.2, 42.0)
+            .expect("a fixed pose is a valid camera");
         let accum = pin_accum();
 
         let before = pre_move_denoise_and_tonemap(
@@ -348,12 +382,214 @@ mod tests {
         assert_eq!(hash, PINNED, "pre-move hash: {hash:#018x}");
     }
 
+    /// Live CPU budget: the thread count of the display and guide stages is
+    /// an argument, not hidden per-thread state. `effective_thread_count` returns its argument
+    /// whatever the calling thread did before, and the denoised frame and the guide prepass
+    /// are bit-identical for every count the live view may pass.
+    #[test]
+    fn the_thread_count_is_an_argument_and_changes_no_byte() {
+        use crate::renderer::{
+            guide_pass::{GuideBuffers, GuideRun, generate_guide_buffers_into_geom_threads},
+            tonemap::effective_thread_count,
+        };
+        assert_eq!(effective_thread_count(3), 3);
+        assert_eq!(effective_thread_count(1), 1);
+        assert!(effective_thread_count(0) >= 1);
+
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let camera = Camera::new(PIN_POSE.0, PIN_POSE.1, PIN_POSE.2, 42.0)
+            .expect("a fixed pose is a valid camera");
+        let accum = pin_accum();
+        let reference = generate_guide_buffers(PIN_SIZE.0, PIN_SIZE.1, &camera, &planes);
+        let never = AtomicBool::new(false);
+        let mut denoiser = AtrousDenoiser::new();
+        let (mut avg_color_buf, mut filtered_buf) = (Vec::new(), Vec::new());
+        let mut baseline = vec![0u8; (PIN_SIZE.0 * PIN_SIZE.1 * 4) as usize];
+        for threads in [0usize, 1, 3, 64] {
+            let mut guides = GuideBuffers::miss(PIN_SIZE.0, PIN_SIZE.1);
+            assert!(generate_guide_buffers_into_geom_threads(
+                PIN_SIZE.0,
+                PIN_SIZE.1,
+                &camera,
+                crate::geometry::tool::StoneGeometry::planes_only(&planes),
+                GuideRun {
+                    n_d: 0.0,
+                    threads,
+                    cancel: &never,
+                },
+                &mut guides,
+            ));
+            assert_eq!(guides.depth, reference.depth, "guides at {threads} threads");
+            assert_eq!(guides.facet_id, reference.facet_id);
+
+            let mut rgba = vec![0u8; baseline.len()];
+            assert!(
+                denoise_and_tonemap_frame_with_params_threads_into_cancellable(
+                    FirstHitSnapshot {
+                        width: PIN_SIZE.0,
+                        height: PIN_SIZE.1,
+                        current_sample_count: PIN_SAMPLES,
+                        accum_buffer: &accum,
+                        first_hit_depth: &guides.depth,
+                        first_hit_normal: &guides.normal,
+                        first_hit_facet_id: &guides.facet_id,
+                        first_hit_path_sig: &guides.path_sig,
+                    },
+                    &mut DenoiseScratch {
+                        denoiser: &mut denoiser,
+                        avg_color_buf: &mut avg_color_buf,
+                        filtered_buf: &mut filtered_buf,
+                    },
+                    &AtrousParams::default(),
+                    threads,
+                    &mut rgba,
+                    &never,
+                )
+            );
+            if threads == 0 {
+                baseline = rgba;
+            } else {
+                assert_eq!(rgba, baseline, "frame at {threads} threads");
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn audited_frame(
+        width: u32,
+        height: u32,
+        threads: usize,
+        cancel: &AtomicBool,
+    ) -> (bool, Vec<u8>) {
+        let pixels = (width * height) as usize;
+        let accum: Vec<_> = (0..pixels)
+            .map(|i| Vec3::new((i % 31) as f32, (i % 19) as f32, (i % 13) as f32) * 0.03)
+            .collect();
+        let depth = vec![1.0; pixels];
+        let normal = vec![Vec3::Y; pixels];
+        let facets = vec![0; pixels];
+        let snapshot = FirstHitSnapshot {
+            width,
+            height,
+            current_sample_count: 3,
+            accum_buffer: &accum,
+            first_hit_depth: &depth,
+            first_hit_normal: &normal,
+            first_hit_facet_id: &facets,
+            first_hit_path_sig: &[],
+        };
+        let mut rgba = vec![0u8; pixels * 4];
+        let complete = denoise_and_tonemap_frame_with_params_threads_into_cancellable(
+            snapshot,
+            &mut DenoiseScratch {
+                denoiser: &mut AtrousDenoiser::new(),
+                avg_color_buf: &mut Vec::new(),
+                filtered_buf: &mut Vec::new(),
+            },
+            &AtrousParams {
+                num_passes: 2,
+                ..AtrousParams::default()
+            },
+            threads,
+            &mut rgba,
+            cancel,
+        );
+        (complete, rgba)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn frame_filter_rows_and_tonemap_blocks_are_owned_once_across_thread_splits() {
+        use crate::renderer::thread_audit::{Stage, WorkAudit};
+        let cancel = AtomicBool::new(false);
+        for (width, height, max_tonemap) in [
+            (127, 1, 1),
+            (127, 2, 1),
+            (127, 3, 1),
+            (63, 65, 1),
+            (64, 64, 1),
+            (65, 65, 2),
+            (129, 129, 4),
+        ] {
+            let (complete, expected) = audited_frame(width, height, 1, &cancel);
+            assert!(complete);
+            for threads in [1, 2, 4] {
+                for (stage, workers, extent, phases) in [
+                    (
+                        Stage::DenoiseFilter,
+                        threads.min(height as usize),
+                        height as usize,
+                        2,
+                    ),
+                    (
+                        Stage::Tonemap,
+                        threads.min(max_tonemap),
+                        (width * height) as usize,
+                        1,
+                    ),
+                ] {
+                    let ((complete, rgba), audit) =
+                        WorkAudit::capture(stage, workers, None, || {
+                            audited_frame(width, height, threads, &cancel)
+                        });
+                    assert!(complete);
+                    audit.assert_exact_partitions(extent, phases);
+                    assert_eq!(rgba, expected);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancelling_after_real_filter_work_keeps_tonemap_unwritten() {
+        use crate::renderer::thread_audit::{Stage, WorkAudit};
+        use std::sync::Arc;
+        for threads in [1, 2, 4] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let ((complete, rgba), audit) = WorkAudit::capture(
+                Stage::DenoiseFilter,
+                threads,
+                Some(Arc::clone(&stop)),
+                || audited_frame(65, 33, threads, &stop),
+            );
+            assert!(!complete);
+            audit.assert_stopped_in_first_phase(33);
+            assert!(rgba.iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancelling_after_tonemap_blocks_leaves_a_known_unwritten_tail() {
+        use crate::renderer::thread_audit::{Stage, WorkAudit};
+        use std::sync::Arc;
+        for threads in [1, 2, 4] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let ((complete, rgba), audit) =
+                WorkAudit::capture(Stage::Tonemap, threads, Some(Arc::clone(&stop)), || {
+                    audited_frame(129, 129, threads, &stop)
+                });
+            assert!(!complete);
+            audit.assert_stopped_in_first_phase(129 * 129);
+            let written = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[3] == 255)
+                .count();
+            assert_eq!(written, threads * 1024);
+            assert_eq!(&rgba[rgba.len() - 4..], &[0; 4]);
+        }
+    }
+
     /// Writing into a reused byte buffer gives the bytes the allocating form returns, and
     /// the scratch carries no history between calls.
     #[test]
     fn the_into_form_matches_the_allocating_form() {
         let planes = StandardGemCuts::standard_round_brilliant();
-        let camera = Camera::new(PIN_POSE.0, PIN_POSE.1, PIN_POSE.2, 42.0);
+        let camera = Camera::new(PIN_POSE.0, PIN_POSE.1, PIN_POSE.2, 42.0)
+            .expect("a fixed pose is a valid camera");
         let accum = pin_accum();
         let guides = generate_guide_buffers(PIN_SIZE.0, PIN_SIZE.1, &camera, &planes);
         let snapshot = FirstHitSnapshot {

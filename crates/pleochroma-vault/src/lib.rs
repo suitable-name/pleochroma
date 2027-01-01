@@ -31,6 +31,6 @@ pub mod local;
 pub mod model;
 /// Published designs for the workspace's tests, read from the design library.
 ///
-/// Only with the `test-designs` feature (tests and examples).
-#[cfg(feature = "test-designs")]
+/// Only with the `test-designs` feature (tests and examples) and in this crate's own tests.
+#[cfg(any(feature = "test-designs", all(test, feature = "sqlite")))]
 pub mod test_designs;

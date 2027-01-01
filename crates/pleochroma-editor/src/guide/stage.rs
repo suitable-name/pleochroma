@@ -1,10 +1,11 @@
 //! The stage of a guided tutorial step: the view, panels, inspector tabs and camera focus.
 //!
-//! Pure data and derivation rules, with no UI dependencies.
+//! Pure data and derivation rules, with no UI dependencies. The camera focus is derived in
+//! the sibling `stage_focus` module.
 
 use super::{
-    Goal, Guide, GuideStep,
-    perform::{Perform, TierEntry},
+    Goal, Guide, GuideStep, HistoryView, InspectorTab, OptimizeView, Perform, UiFact,
+    perform::command_edits_design, stage_focus::derive_focus, valid_view_mode,
 };
 
 /// What the Design place shows.
@@ -69,15 +70,25 @@ pub struct Stage {
     pub view: StageView,
     /// Whether the library list should be shown, hidden, or kept.
     pub library: LibraryPanel,
-    /// Inspector tab: 0 Tier, 1 Preform, 2 Optimize, 3 Schedule, 4 History.
-    pub inspector_tab: Option<i32>,
+    /// The inspector tab. Leave the current tab open for `None`.
+    pub inspector_tab: Option<InspectorTab>,
+    /// The History view a step starts from; a step that waits for a History view starts from
+    /// Steps.
+    pub history_view: Option<HistoryView>,
+    /// The Optimize view a step starts from; a step that waits for an Optimize view starts from
+    /// Search.
+    pub optimize_view: Option<OptimizeView>,
+    /// The Optimize tab's Keep the Design's Look switch, when the step's text says how it
+    /// stands; `None` leaves the switch as it is.
+    pub keep_look: Option<bool>,
     /// Whether the tier table section in the inspector should be expanded.
     pub expand_tier_table: bool,
     /// Whether the design settings section in the inspector should be expanded.
     pub expand_settings: bool,
     /// Look tab of the side panel (`stone`, `lighting`, `render_output`).
     pub parameters_tab: Option<&'static str>,
-    /// Solid preview view mode (0 Solid, 1 Path, 2 Solid+Path, 3 Diagram, 4 Ray, 5 Solid+Ray).
+    /// The view mode a step starts from (0 Solid, 1 Path, 2 Solid+Path, 3 Diagram, 4 Ray,
+    /// 5 Solid+Ray); a step that waits for a view mode starts from Solid.
     pub solid_view_mode: Option<i32>,
     /// Camera focus target.
     pub focus: CameraFocus,
@@ -89,6 +100,9 @@ impl Default for Stage {
             view: StageView::Either,
             library: LibraryPanel::Keep,
             inspector_tab: None,
+            history_view: None,
+            optimize_view: None,
+            keep_look: None,
             expand_tier_table: false,
             expand_settings: false,
             parameters_tab: None,
@@ -101,13 +115,24 @@ impl Default for Stage {
 /// Per-guide override values.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StageOverride {
+    /// Overrides [`Stage::view`]; `None` keeps the derived view.
     pub view: Option<StageView>,
+    /// Overrides [`Stage::library`]; `None` keeps the derived library panel.
     pub library: Option<LibraryPanel>,
-    pub inspector_tab: Option<i32>,
+    /// Overrides [`Stage::inspector_tab`]; `None` leaves the choice to the next staging rule.
+    pub inspector_tab: Option<InspectorTab>,
+    /// Overrides [`Stage::expand_tier_table`]; `None` keeps the derived state.
     pub expand_tier_table: Option<bool>,
+    /// Overrides [`Stage::expand_settings`]; `None` keeps the derived state.
     pub expand_settings: Option<bool>,
+    /// Overrides [`Stage::parameters_tab`]; `None` keeps the derived tab.
     pub parameters_tab: Option<&'static str>,
+    /// Overrides [`Stage::solid_view_mode`]; an invalid mode is ignored. A mode set here wins
+    /// over the Solid a view-mode goal stages.
     pub solid_view_mode: Option<i32>,
+    /// Overrides [`Stage::keep_look`]; `None` keeps the derived switch.
+    pub keep_look: Option<bool>,
+    /// Overrides [`Stage::focus`]; `None` keeps the derived focus.
     pub focus: Option<CameraFocus>,
 }
 
@@ -121,6 +146,7 @@ impl StageOverride {
         expand_settings: None,
         parameters_tab: None,
         solid_view_mode: None,
+        keep_look: None,
         focus: None,
     };
 
@@ -165,6 +191,12 @@ const fn ov_library(l: LibraryPanel) -> StageOverride {
     StageOverride::library(l)
 }
 
+const fn ov_keep_look(keep: bool) -> StageOverride {
+    StageOverride {
+        keep_look: Some(keep),
+        ..StageOverride::EMPTY
+    }
+}
 /// Per-guide override table entries.
 ///
 /// Order: specific step title overrides first, then guide-wide (`None`) overrides.
@@ -184,8 +216,6 @@ pub const OVERRIDES: &[(&str, Option<&str>, StageOverride)] = &[
     ("library-planner-results", None, ov_both(StageView::Either, LibraryPanel::Shown)),
     ("library-planner-saved-plans", None, ov_both(StageView::Either, LibraryPanel::Shown)),
     ("library-planner-open-in-editor", None, ov_both(StageView::Either, LibraryPanel::Shown)),
-    ("library-rough-color-wizard", None, ov_both(StageView::Either, LibraryPanel::Shown)),
-    ("library-rough-color-in-planner", None, ov_both(StageView::Either, LibraryPanel::Shown)),
     ("planning-override-orientation", None, ov_both(StageView::Either, LibraryPanel::Shown)),
     // The last step of the traced-picture lesson sends the learner back to the Tiers tab; every
     // other step of the lesson shows a look tab.
@@ -204,6 +234,9 @@ pub const OVERRIDES: &[(&str, Option<&str>, StageOverride)] = &[
     ("prefs-larger-handles", None, ov_library(LibraryPanel::Keep)),
     ("app-help-viewer", None, ov_library(LibraryPanel::Keep)),
     ("app-glossary", None, ov_library(LibraryPanel::Keep)),
+    // The Optimize lesson's "Look at what may change" step says Keep the Design's Look stays off
+    // for the lesson's search.
+    ("optimizing-optimize", Some("Look at what may change"), ov_keep_look(false)),
 ];
 
 /// The stage of step `index` of `guide`.
@@ -212,104 +245,40 @@ pub fn stage_for(guide: &Guide, index: usize) -> Stage {
     let Some(step) = guide.steps.get(index) else {
         return Stage::default();
     };
+    stage_with_overrides(&guide.id, step, OVERRIDES)
+}
 
-    let mut view: Option<StageView> = None;
-    let mut library: Option<LibraryPanel> = None;
-    let mut inspector_tab: Option<Option<i32>> = None;
-    let mut expand_tier_table: Option<bool> = None;
-    let mut expand_settings: Option<bool> = None;
-    let mut parameters_tab: Option<Option<&'static str>> = None;
-    let mut solid_view_mode: Option<Option<i32>> = None;
-    let mut focus: Option<CameraFocus> = None;
-
-    // Rule 1: Per-guide override table.
-    // Check specific step title matches first, then guide-level matches.
-    for &(g_id, s_title, ov) in OVERRIDES {
-        if g_id == guide.id && s_title == Some(step.title.as_str()) {
-            apply_override(
-                ov,
-                &mut view,
-                &mut library,
-                &mut inspector_tab,
-                &mut expand_tier_table,
-                &mut expand_settings,
-                &mut parameters_tab,
-                &mut solid_view_mode,
-                &mut focus,
-            );
-            break;
-        }
-    }
-    for &(g_id, s_title, ov) in OVERRIDES {
-        if g_id == guide.id && s_title.is_none() {
-            apply_override(
-                ov,
-                &mut view,
-                &mut library,
-                &mut inspector_tab,
-                &mut expand_tier_table,
-                &mut expand_settings,
-                &mut parameters_tab,
-                &mut solid_view_mode,
-                &mut focus,
-            );
-            break;
+pub(super) fn stage_with_overrides(
+    guide_id: &str,
+    step: &GuideStep,
+    overrides: &[(&str, Option<&str>, StageOverride)],
+) -> Stage {
+    let mut plan = StagePlan::default();
+    for title in [Some(step.title.as_str()), None] {
+        if let Some(&(_, _, settings)) = overrides
+            .iter()
+            .find(|&&(id, target, _)| id == guide_id && target == title)
+        {
+            plan.apply_override(settings);
         }
     }
 
-    // Rule 2: Highlight target.
-    apply_highlight_target(
-        &step.highlight_target,
-        &mut view,
-        &mut library,
-        &mut inspector_tab,
-        &mut expand_tier_table,
-        &mut expand_settings,
-        &mut parameters_tab,
-    );
-
-    // Rule 3: Goal.
-    apply_goal(
-        &step.goal,
-        step.perform.as_ref(),
-        &mut view,
-        &mut inspector_tab,
-        &mut solid_view_mode,
-    );
-
-    // Rule 4: Recipe (Perform).
-    if let Some(perf) = &step.perform {
-        apply_recipe(
-            perf,
-            &mut view,
-            &mut inspector_tab,
-            &mut expand_tier_table,
-            &mut parameters_tab,
-        );
+    plan.apply_highlight_target(&step.highlight_target);
+    let mut requested_tabs = Vec::new();
+    plan.apply_goal(&step.goal, &mut requested_tabs);
+    if !requested_tabs.is_empty() {
+        plan.inspector_tab = starting_tab(&requested_tabs);
     }
-
-    // Rule 6: Camera Focus (if not decided by an override).
-    if focus.is_none() {
-        focus = Some(derive_focus(step));
+    match &step.perform {
+        // The director films a direct switch. A sequence starts from the goal's stage.
+        Some(Perform::InspectorTab(_)) => {
+            let _ = plan.view.get_or_insert(StageView::Tiers);
+            plan.inspector_tab = Setting::Keep;
+        }
+        Some(recipe) => plan.apply_recipe(recipe),
+        None => {}
     }
-
-    // Rule 5: Defaults.
-    let resolved_view = view.unwrap_or(StageView::Either);
-    let resolved_library = library.unwrap_or(match resolved_view {
-        StageView::Tiers | StageView::Look => LibraryPanel::Hidden,
-        StageView::Either => LibraryPanel::Keep,
-    });
-
-    Stage {
-        view: resolved_view,
-        library: resolved_library,
-        inspector_tab: inspector_tab.unwrap_or(None),
-        expand_tier_table: expand_tier_table.unwrap_or(false),
-        expand_settings: expand_settings.unwrap_or(false),
-        parameters_tab: parameters_tab.unwrap_or(None),
-        solid_view_mode: solid_view_mode.unwrap_or(None),
-        focus: focus.unwrap_or(CameraFocus::Keep),
-    }
+    plan.resolve(step)
 }
 
 /// The stage that must be in place before the video's first frame (= `stage_for(guide, 0)`; a
@@ -331,393 +300,260 @@ pub fn opening_stage(guide: &Guide) -> Stage {
     stage
 }
 
-#[expect(
-    clippy::option_option,
-    clippy::too_many_arguments,
-    reason = "internal helper populating unassigned fields; Option<Option<T>> distinguishes unset vs explicitly set to None"
-)]
-const fn apply_override(
-    ov: StageOverride,
-    view: &mut Option<StageView>,
-    library: &mut Option<LibraryPanel>,
-    inspector_tab: &mut Option<Option<i32>>,
-    expand_tier_table: &mut Option<bool>,
-    expand_settings: &mut Option<bool>,
-    parameters_tab: &mut Option<Option<&'static str>>,
-    solid_view_mode: &mut Option<Option<i32>>,
-    focus: &mut Option<CameraFocus>,
-) {
-    if view.is_none() && ov.view.is_some() {
-        *view = ov.view;
+/// Only an unset field can take a default from a later rule.
+#[derive(Default)]
+enum Setting<T> {
+    #[default]
+    Unset,
+    Keep,
+    Set(T),
+}
+
+impl<T> Setting<T> {
+    fn set_if_unset(&mut self, value: T) {
+        if matches!(self, Self::Unset) {
+            *self = Self::Set(value);
+        }
     }
-    if library.is_none() && ov.library.is_some() {
-        *library = ov.library;
-    }
-    if inspector_tab.is_none() && ov.inspector_tab.is_some() {
-        *inspector_tab = Some(ov.inspector_tab);
-    }
-    if expand_tier_table.is_none() && ov.expand_tier_table.is_some() {
-        *expand_tier_table = ov.expand_tier_table;
-    }
-    if expand_settings.is_none() && ov.expand_settings.is_some() {
-        *expand_settings = ov.expand_settings;
-    }
-    if parameters_tab.is_none() && ov.parameters_tab.is_some() {
-        *parameters_tab = Some(ov.parameters_tab);
-    }
-    if solid_view_mode.is_none() && ov.solid_view_mode.is_some() {
-        *solid_view_mode = Some(ov.solid_view_mode);
-    }
-    if focus.is_none() && ov.focus.is_some() {
-        *focus = ov.focus;
+
+    fn resolve(self) -> Option<T> {
+        match self {
+            Self::Set(value) => Some(value),
+            Self::Unset | Self::Keep => None,
+        }
     }
 }
 
-#[expect(
-    clippy::option_option,
-    reason = "Option<Option<T>> distinguishes unset vs explicitly set to None"
-)]
-fn apply_highlight_target(
-    target: &str,
-    view: &mut Option<StageView>,
-    library: &mut Option<LibraryPanel>,
-    inspector_tab: &mut Option<Option<i32>>,
-    expand_tier_table: &mut Option<bool>,
-    expand_settings: &mut Option<bool>,
-    parameters_tab: &mut Option<Option<&'static str>>,
-) {
-    match target {
-        "inspector_tier" => {
-            let _ = view.get_or_insert(StageView::Tiers);
-            let _ = inspector_tab.get_or_insert(Some(0));
-        }
-        "preform_tab" => {
-            let _ = view.get_or_insert(StageView::Tiers);
-            let _ = inspector_tab.get_or_insert(Some(1));
-        }
-        "optimize_tab" | "tune_accept_button" | "paths_mode" | "paths_explore_button" => {
-            let _ = view.get_or_insert(StageView::Tiers);
-            let _ = inspector_tab.get_or_insert(Some(2));
-        }
-        "history_tab" => {
-            let _ = view.get_or_insert(StageView::Tiers);
-            let _ = inspector_tab.get_or_insert(Some(4));
-        }
-        "tier_table" => {
-            let _ = view.get_or_insert(StageView::Tiers);
-            let _ = expand_tier_table.get_or_insert(true);
-        }
-        "design_settings" => {
-            let _ = view.get_or_insert(StageView::Tiers);
-            let _ = expand_settings.get_or_insert(true);
-        }
-        "solve_button"
-        | "auto_solve"
-        | "deep_solve_button"
-        | "retarget_button"
-        | "cutting_mode_button"
-        | "snapshot_button"
-        | "compare_button"
-        | "sweep_two_tiers"
-        | "keep_trial_button"
-        | "export_asc_button"
-        | "export_menu"
-        | "save_button"
-        | "open_button"
-        | "load_button"
-        | "verdict_badge"
-        | "solid_viewport"
-        | "view_modes"
-        | "cut_slider"
-        | "snap_pill"
-        | "slice_pill"
-        | "crystal_axis_toggle"
-        | "tiers_tab"
-        | "paths_gallery"
-        | "new_design_dialog" => {
-            let _ = view.get_or_insert(StageView::Tiers);
-        }
-        "stone_tab" | "pattern_add_button" => {
-            let _ = parameters_tab.get_or_insert(Some("stone"));
-            let _ = view.get_or_insert(StageView::Either);
-        }
-        "lighting_tab" => {
-            let _ = parameters_tab.get_or_insert(Some("lighting"));
-            let _ = view.get_or_insert(StageView::Either);
-        }
-        "render_output_tab" => {
-            let _ = parameters_tab.get_or_insert(Some("render_output"));
-            let _ = view.get_or_insert(StageView::Either);
-        }
-        "design_tab" | "mode_switch" => {
-            let _ = view.get_or_insert(StageView::Either);
-        }
-        "library_search" | "library_filters" | "library_import" => {
-            let _ = library.get_or_insert(LibraryPanel::Shown);
-        }
-        _ => {}
-    }
+/// A switch must start outside every alternative named by the goal, even in nested groups.
+fn starting_tab(requested: &[InspectorTab]) -> Setting<InspectorTab> {
+    [
+        InspectorTab::Tier,
+        InspectorTab::Preform,
+        InspectorTab::Optimize,
+        InspectorTab::History,
+    ]
+    .into_iter()
+    .find(|tab| !requested.contains(tab))
+    .map_or(Setting::Keep, Setting::Set)
 }
 
-#[expect(
-    clippy::option_option,
-    reason = "Option<Option<T>> distinguishes unset vs explicitly set to None"
-)]
-fn apply_goal(
-    goal: &Goal,
-    perform: Option<&Perform>,
-    view: &mut Option<StageView>,
-    inspector_tab: &mut Option<Option<i32>>,
-    solid_view_mode: &mut Option<Option<i32>>,
-) {
-    match goal {
-        Goal::TierMatches { .. }
-        | Goal::TierExists(_)
-        | Goal::TierCountAtLeast(_)
-        | Goal::ConcaveTiersAtLeast(_)
-        | Goal::DesignRebuilt { .. }
-        | Goal::SolvedClosed
-        | Goal::YieldApplied
-        | Goal::Material(_) => {
-            if view.is_none() {
-                *view = Some(StageView::Tiers);
-            }
-        }
-        Goal::InspectorTab(t) => {
-            if view.is_none() {
-                *view = Some(StageView::Tiers);
-            }
-            // If the step's recipe is Perform::InspectorTab, the stage leaves the tab alone
-            // and the director films the switch. Otherwise, stage starts at the tab before t.
-            let is_perform_tab = matches!(perform, Some(Perform::InspectorTab(_)));
-            if is_perform_tab {
-                *inspector_tab = Some(None);
-            } else {
-                let before = i32::from(*t == 0);
-                *inspector_tab = Some(Some(before));
-            }
-        }
-        Goal::ViewMode(_) => {
-            if view.is_none() {
-                *view = Some(StageView::Tiers);
-            }
-            if solid_view_mode.is_none() {
-                *solid_view_mode = Some(None);
-            }
-        }
-        Goal::All(inner) | Goal::Any(inner) => {
-            for g in inner {
-                apply_goal(g, perform, view, inspector_tab, solid_view_mode);
-            }
-        }
-        _ => {}
-    }
+#[derive(Default)]
+struct StagePlan {
+    view: Option<StageView>,
+    library: Option<LibraryPanel>,
+    inspector_tab: Setting<InspectorTab>,
+    history_view: Setting<HistoryView>,
+    optimize_view: Setting<OptimizeView>,
+    keep_look: Setting<bool>,
+    expand_tier_table: Option<bool>,
+    expand_settings: Option<bool>,
+    parameters_tab: Option<&'static str>,
+    solid_view_mode: Setting<i32>,
+    focus: Option<CameraFocus>,
 }
 
-#[expect(
-    clippy::option_option,
-    reason = "Option<Option<T>> distinguishes unset vs explicitly set to None"
-)]
-fn apply_recipe(
-    perf: &Perform,
-    view: &mut Option<StageView>,
-    inspector_tab: &mut Option<Option<i32>>,
-    expand_tier_table: &mut Option<bool>,
-    parameters_tab: &mut Option<Option<&'static str>>,
-) {
-    match perf {
-        Perform::Tier(_)
-        | Perform::ConcaveTier { .. }
-        | Perform::SelectTier(_)
-        | Perform::Steps(_)
-        | Perform::MirrorTier { .. }
-        | Perform::ClearRelation(_)
-        | Perform::TierNote { .. }
-        | Perform::CheaterOffset { .. } => {
-            if view.is_none() {
-                *view = Some(StageView::Tiers);
-            }
-            if inspector_tab.is_none() {
-                *inspector_tab = Some(Some(0));
-            }
-            if expand_tier_table.is_none() {
-                *expand_tier_table = Some(true);
-            }
+impl StagePlan {
+    fn resolve(self, step: &GuideStep) -> Stage {
+        let view = self.view.unwrap_or(StageView::Either);
+        let library = self.library.unwrap_or(match view {
+            StageView::Tiers | StageView::Look => LibraryPanel::Hidden,
+            StageView::Either => LibraryPanel::Keep,
+        });
+        Stage {
+            view,
+            library,
+            inspector_tab: self.inspector_tab.resolve(),
+            history_view: self.history_view.resolve(),
+            optimize_view: self.optimize_view.resolve(),
+            keep_look: self.keep_look.resolve(),
+            expand_tier_table: self.expand_tier_table.unwrap_or(false),
+            expand_settings: self.expand_settings.unwrap_or(false),
+            parameters_tab: self.parameters_tab,
+            solid_view_mode: self.solid_view_mode.resolve(),
+            focus: self.focus.unwrap_or_else(|| derive_focus(step)),
         }
-        Perform::Yield { .. } => {
-            if view.is_none() {
-                *view = Some(StageView::Tiers);
-            }
-            if inspector_tab.is_none() {
-                *inspector_tab = Some(Some(1));
-            }
-        }
-        Perform::Material(_) => {
-            if parameters_tab.is_none() {
-                *parameters_tab = Some(Some("stone"));
-            }
-        }
-        Perform::Command(id) => {
-            if (id.starts_with("solve.") || id.starts_with("tiers.") || id == "edit.undo")
-                && view.is_none()
-            {
-                *view = Some(StageView::Tiers);
-            }
-        }
-        Perform::Sequence(parts) => {
-            for part in parts {
-                apply_recipe(part, view, inspector_tab, expand_tier_table, parameters_tab);
-            }
-        }
-        Perform::NewDesign { .. } if view.is_none() => {
-            *view = Some(StageView::Tiers);
-        }
-        _ => {}
     }
-}
 
-fn derive_focus(step: &GuideStep) -> CameraFocus {
-    // Check for Whole stone targets/goals/recipes first.
-    if matches!(
-        &step.goal,
-        Goal::SolvedClosed | Goal::YieldApplied | Goal::FreshDesign { .. }
-    ) {
-        return CameraFocus::Whole;
-    }
-    if matches!(
-        step.highlight_target.as_str(),
-        "new_design_dialog" | "solve_button" | "auto_solve" | "deep_solve_button" | "verdict_badge"
-    ) {
-        return CameraFocus::Whole;
-    }
-    if let Some(perf) = &step.perform {
-        if matches!(perf, Perform::NewDesign { .. } | Perform::Yield { .. }) {
-            return CameraFocus::Whole;
+    fn apply_override(&mut self, settings: StageOverride) {
+        self.view = self.view.or(settings.view);
+        self.library = self.library.or(settings.library);
+        if let Some(tab) = settings.inspector_tab {
+            self.inspector_tab.set_if_unset(tab);
         }
-        if let Perform::Command(cmd) = perf
-            && cmd.starts_with("solve.")
+        self.expand_tier_table = self.expand_tier_table.or(settings.expand_tier_table);
+        self.expand_settings = self.expand_settings.or(settings.expand_settings);
+        self.parameters_tab = self.parameters_tab.or(settings.parameters_tab);
+        if let Some(keep) = settings.keep_look {
+            self.keep_look.set_if_unset(keep);
+        }
+        if let Some(mode) = settings
+            .solid_view_mode
+            .filter(|&mode| valid_view_mode(mode))
         {
-            return CameraFocus::Whole;
+            self.solid_view_mode.set_if_unset(mode);
+        }
+        self.focus = self.focus.or(settings.focus);
+    }
+
+    fn show_inspector(&mut self, tab: InspectorTab) {
+        let _ = self.view.get_or_insert(StageView::Tiers);
+        self.inspector_tab.set_if_unset(tab);
+    }
+
+    fn show_parameters(&mut self, tab: &'static str) {
+        let _ = self.parameters_tab.get_or_insert(tab);
+        let _ = self.view.get_or_insert(StageView::Either);
+    }
+
+    fn apply_highlight_target(&mut self, target: &str) {
+        // No outline at all, or the Render Jobs lessons' controls outside the Design place
+        // (the export dialog's Add to Queue, the header's Jobs chip and the Render Jobs
+        // window's buttons): they pin no stage of their own, and their guides set the view
+        // guide-wide.
+        if matches!(
+            target,
+            "" | "add_to_queue_button"
+                | "render_jobs_chip"
+                | "start_queue_button"
+                | "pause_queue_button"
+                | "export_script_button"
+                | "job_resume_button"
+        ) {
+            return;
+        }
+        match target {
+            "inspector_tier" => self.show_inspector(InspectorTab::Tier),
+            "preform_tab" => self.show_inspector(InspectorTab::Preform),
+            "optimize_tab" | "tune_accept_button" | "paths_mode" | "paths_explore_button" => {
+                self.show_inspector(InspectorTab::Optimize);
+            }
+            "history_tab" => self.show_inspector(InspectorTab::History),
+            "tier_table" => {
+                let _ = self.view.get_or_insert(StageView::Tiers);
+                let _ = self.expand_tier_table.get_or_insert(true);
+            }
+            "design_settings" => {
+                let _ = self.view.get_or_insert(StageView::Tiers);
+                let _ = self.expand_settings.get_or_insert(true);
+            }
+            "solve_button"
+            | "auto_solve"
+            | "deep_solve_button"
+            | "retarget_button"
+            | "cutting_mode_button"
+            | "snapshot_button"
+            | "compare_button"
+            | "sweep_two_tiers"
+            | "keep_trial_button"
+            | "export_asc_button"
+            | "export_menu"
+            | "save_button"
+            | "open_button"
+            | "load_button"
+            | "verdict_badge"
+            | "solid_viewport"
+            | "view_modes"
+            | "cut_slider"
+            | "snap_pill"
+            | "slice_pill"
+            | "crystal_axis_toggle"
+            | "tiers_tab"
+            | "paths_gallery"
+            | "new_design_dialog" => {
+                let _ = self.view.get_or_insert(StageView::Tiers);
+            }
+            "stone_tab" | "pattern_add_button" => self.show_parameters("stone"),
+            "lighting_tab" => self.show_parameters("lighting"),
+            "render_output_tab" => self.show_parameters("render_output"),
+            "design_tab" | "mode_switch" => {
+                let _ = self.view.get_or_insert(StageView::Either);
+            }
+            "library_search" | "library_filters" | "library_import" => {
+                let _ = self.library.get_or_insert(LibraryPanel::Shown);
+            }
+            // The picture's Export button opens the Export menu, on the Look side.
+            "render_export_button" => {
+                let _ = self.view.get_or_insert(StageView::Look);
+            }
+            // Unknown text: `Guide::problem` refuses it before a guide is offered.
+            _ => {}
         }
     }
 
-    // Next, check tier from Goal.
-    if let Some(focus) = focus_from_goal(&step.goal) {
-        return focus;
-    }
-
-    // Next, check recipe (Perform).
-    if let Some(perf) = &step.perform
-        && let Some(focus) = focus_from_perform(perf)
-    {
-        return focus;
-    }
-
-    // Check step title and intro words.
-    let text = format!("{} {}", step.title, step.intro).to_lowercase();
-    if text.contains("crown") {
-        return CameraFocus::Crown;
-    }
-    if text.contains("pavilion") || text.contains("culet") {
-        return CameraFocus::Pavilion;
-    }
-    if text.contains("girdle") {
-        return CameraFocus::Girdle;
-    }
-    if text.contains("table") {
-        return CameraFocus::Top;
-    }
-
-    CameraFocus::Keep
-}
-
-fn focus_from_goal(goal: &Goal) -> Option<CameraFocus> {
-    match goal {
-        Goal::TierMatches {
-            name, angle_deg, ..
-        } => focus_from_name_and_angle(name, Some(*angle_deg)),
-        Goal::TierExists(name) => focus_from_name_and_angle(name, None),
-        Goal::All(inner) | Goal::Any(inner) => inner.iter().find_map(focus_from_goal),
-        _ => None,
-    }
-}
-
-fn focus_from_perform(perf: &Perform) -> Option<CameraFocus> {
-    match perf {
-        Perform::Tier(entry) => focus_from_tier_entry(entry),
-        Perform::SelectTier(name)
-        | Perform::MirrorTier { tier: name, .. }
-        | Perform::ClearRelation(name)
-        | Perform::TierNote { tier: name, .. }
-        | Perform::CheaterOffset { tier: name, .. } => focus_from_name_and_angle(name, None),
-        Perform::Steps(series) => {
-            let angle = series.start.parse::<f64>().ok();
-            focus_from_name_and_angle(&series.name, angle)
+    fn apply_goal(&mut self, goal: &Goal, requested_tabs: &mut Vec<InspectorTab>) {
+        match goal {
+            Goal::TierMatches { .. }
+            | Goal::TierExists(_)
+            | Goal::TierCountAtLeast(_)
+            | Goal::ConcaveTierMatches { .. }
+            | Goal::CheaterOffset { .. }
+            | Goal::DesignRebuilt { .. }
+            | Goal::SolvedClosed
+            | Goal::YieldApplied
+            | Goal::GearIndexOffset(_)
+            | Goal::Material(_) => {
+                let _ = self.view.get_or_insert(StageView::Tiers);
+            }
+            Goal::InspectorTab(tab) => {
+                let _ = self.view.get_or_insert(StageView::Tiers);
+                requested_tabs.push(*tab);
+            }
+            Goal::ViewMode(mode) if valid_view_mode(*mode) => {
+                let _ = self.view.get_or_insert(StageView::Tiers);
+                if goal.reads_view_mode() {
+                    self.solid_view_mode.set_if_unset(0);
+                }
+            }
+            Goal::Ui(UiFact::HistoryView(_)) => {
+                self.history_view.set_if_unset(HistoryView::Steps);
+            }
+            Goal::Ui(UiFact::OptimizeView(_)) => {
+                self.optimize_view.set_if_unset(OptimizeView::Search);
+            }
+            Goal::All(inner) | Goal::Any(inner) => {
+                for part in inner {
+                    self.apply_goal(part, requested_tabs);
+                }
+            }
+            _ => {}
         }
-        Perform::Sequence(parts) => parts.iter().find_map(focus_from_perform),
-        _ => None,
     }
-}
 
-fn focus_from_tier_entry(entry: &TierEntry) -> Option<CameraFocus> {
-    let name = entry.name.as_deref().or(entry.edit.as_deref())?;
-    let angle = entry.angle.as_deref().and_then(|a| a.parse::<f64>().ok());
-    focus_from_name_and_angle(name, angle)
-}
-
-fn focus_from_name_and_angle(name: &str, angle: Option<f64>) -> Option<CameraFocus> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        if let Some(deg) = angle {
-            return focus_from_angle(deg);
+    fn apply_recipe(&mut self, recipe: &Perform) {
+        match recipe {
+            Perform::Tier(_)
+            | Perform::TierAction(_)
+            | Perform::AddConcaveTier(_)
+            | Perform::EditConcaveTier { .. }
+            | Perform::SelectTier(_)
+            | Perform::Steps(_)
+            | Perform::MirrorTier { .. }
+            | Perform::ClearRelation(_)
+            | Perform::TierNote { .. }
+            | Perform::CheaterOffset { .. } => {
+                self.show_inspector(InspectorTab::Tier);
+                let _ = self.expand_tier_table.get_or_insert(true);
+            }
+            Perform::Yield { .. } => self.show_inspector(InspectorTab::Preform),
+            Perform::GearIndexOffset(_) => {
+                let _ = self.view.get_or_insert(StageView::Tiers);
+                let _ = self.expand_settings.get_or_insert(true);
+            }
+            Perform::Material(_) => {
+                let _ = self.parameters_tab.get_or_insert("stone");
+            }
+            Perform::Command(id) if command_edits_design(id) => {
+                let _ = self.view.get_or_insert(StageView::Tiers);
+            }
+            Perform::Sequence(parts) => {
+                for part in parts {
+                    self.apply_recipe(part);
+                }
+            }
+            Perform::NewDesign { .. } => {
+                let _ = self.view.get_or_insert(StageView::Tiers);
+            }
+            _ => {}
         }
-        return None;
-    }
-
-    let first_char = trimmed.chars().next()?.to_ascii_uppercase();
-    match first_char {
-        'C' => return Some(CameraFocus::Crown),
-        'P' => return Some(CameraFocus::Pavilion),
-        'G' => return Some(CameraFocus::Girdle),
-        'T' => return Some(CameraFocus::Top),
-        _ => {}
-    }
-
-    let lower = trimmed.to_lowercase();
-    if lower.contains("crown")
-        || lower.contains("star")
-        || lower.contains("break")
-        || lower.contains("kite")
-    {
-        return Some(CameraFocus::Crown);
-    }
-    if lower.contains("pavilion") || lower.contains("culet") {
-        return Some(CameraFocus::Pavilion);
-    }
-    if lower.contains("girdle") {
-        return Some(CameraFocus::Girdle);
-    }
-    if lower.contains("table") {
-        return Some(CameraFocus::Top);
-    }
-
-    if let Some(deg) = angle {
-        return focus_from_angle(deg);
-    }
-
-    None
-}
-
-fn focus_from_angle(angle_deg: f64) -> Option<CameraFocus> {
-    if (angle_deg - 90.0).abs() <= 0.05 {
-        Some(CameraFocus::Girdle)
-    } else if angle_deg.abs() <= 0.05 {
-        Some(CameraFocus::Top)
-    } else if angle_deg > 0.0 && angle_deg < 90.0 {
-        Some(CameraFocus::Crown)
-    } else if angle_deg < 0.0 {
-        Some(CameraFocus::Pavilion)
-    } else {
-        None
     }
 }

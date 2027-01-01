@@ -26,5 +26,8 @@ pub use buffer::{EpisodeEnd, RolloutBuffer, TrajectoryStep};
 pub use burn_model::{BurnForward, BurnSetAttention, HostPolicyBatch};
 pub use burn_ppo::{BurnTrainer, MAX_TIERS_LIMIT, ModelShape, TrainBatch};
 pub use error::TrainError;
-pub use imitation::{ImitationBatch, ImitationConfig, ImitationMetrics};
-pub use ppo::{LrSchedule, PpoConfig, TrainingMetrics, effective_learning_rate};
+pub use imitation::{
+    ImitationBatch, ImitationConfig, ImitationMemoryDiagnostics, ImitationMemorySample,
+    ImitationMetrics, ImitationReplay, ImitationRowData,
+};
+pub use ppo::{LrSchedule, PpoConfig, PpoSampleMetrics, TrainingMetrics, effective_learning_rate};

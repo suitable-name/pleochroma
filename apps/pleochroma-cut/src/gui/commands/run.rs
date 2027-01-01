@@ -12,15 +12,21 @@
 //! already.
 
 use crate::{
-    EditorModel, ExportModel, GuideModel, LibraryModel, MainWindow, ManipulateModel,
-    ParametersModel, PreferencesModel, SolidPreviewModel, TuneModel, VariantsModel,
+    CuttingTableModel, EditorModel, ExportModel, GuideModel, LibraryModel, MainWindow,
+    ManipulateModel, ParametersModel, PathBuilderModel, PreferencesModel, SolidPreviewModel,
+    VariantsModel,
     gui::{
+        messages::MessageKind,
         parameters_dock::{PanelTab, show_panel},
+        show_toast,
         tutorial_events::raise,
     },
 };
-use pleochroma_editor::guide::viewing_events;
-use slint::ComponentHandle;
+use pleochroma_editor::guide::{HistoryView, InspectorTab, OptimizeView, viewing_events};
+use slint::{ComponentHandle, Model as _};
+
+mod optimize_view;
+pub use optimize_view::{leave_tune_view, show_optimize_view};
 
 /// The Design place.
 pub const TAB_3D: i32 = 0;
@@ -33,7 +39,7 @@ pub const TAB_FILES: i32 = 2;
 pub fn show_tab(ui: &MainWindow, tab: i32) {
     if ui.get_active_tab() != tab {
         ui.set_active_tab(tab);
-        ui.invoke_active_tab_changed(tab);
+        ui.invoke_active_tab_changed();
     }
 }
 
@@ -86,65 +92,108 @@ pub fn request_pane(ui: &MainWindow, pane: i32) {
     ui.global::<EditorModel>().invoke_request_pane(pane);
 }
 
-/// Shows the Design place with the tier at `index` selected and loaded in the Tier form: the
-/// Tiers tab, the inspector and the tier table unfolded, the tier editor pane. While a guide
-/// step locks the Tier form the tier is only selected (`EditorModel.show_tier`).
-pub fn show_tier(ui: &MainWindow, index: i32) {
+/// Shows the Tier form where a tier is written: the Design place with the editor's design, the
+/// Tiers tab of the side panel, the inspector's Tier tab and the tier table unfolded, the tier
+/// editor pane. Callers check `GuideModel.allows_tier_form()` themselves.
+pub fn show_tier_form(ui: &MainWindow) {
     show_edit_view(ui);
-    let guide = ui.global::<GuideModel>();
-    ui.global::<EditorModel>().invoke_show_tier(
-        index,
-        guide.invoke_allows_tier_form(),
-        guide.invoke_allows_tier_table(),
-    );
+    reveal_tier_form(ui);
 }
 
-/// Unfolds the tier table and asks for the tier editor pane: where a change to the tier list
-/// shows.
+/// The part of [`show_tier_form`] on the Design place.
+fn reveal_tier_form(ui: &MainWindow) {
+    show_panel(ui, PanelTab::Tiers);
+    let editor = ui.global::<EditorModel>();
+    editor.set_inspector_tab(InspectorTab::Tier.index());
+    editor.set_inspector_collapsed(false);
+    editor.set_tier_table_collapsed(false);
+    request_pane(ui, PANE_TIER_EDITOR);
+}
+
+/// Selects the tier in row `index` as a pick of the cutter and shows it: the Design place and
+/// the Tier form, or only the tier table while a guide step locks the form. While it locks both
+/// the tier is only selected.
+///
+/// It counts as a pick because every caller is a press of the cutter, and the Tier form applies
+/// a pending change before it loads another tier. Showing the selected tier is no pick.
+pub fn show_tier(ui: &MainWindow, index: i32) {
+    show_edit_view(ui);
+    let editor = ui.global::<EditorModel>();
+    editor.invoke_pick_tier(index);
+    let guide = ui.global::<GuideModel>();
+    if guide.invoke_allows_tier_form() {
+        reveal_tier_form(ui);
+    } else if guide.invoke_allows_tier_table() {
+        reveal_tier_table(ui);
+    } else {
+        editor.set_tier_reveal_identity(slint::SharedString::default());
+        return;
+    }
+    let identity = usize::try_from(index)
+        .ok()
+        .and_then(|row| editor.get_tier_form_identities().row_data(row))
+        .unwrap_or_default();
+    editor.set_tier_reveal_identity(identity);
+}
+
+/// Shows the Design place with the Tiers tab of the side panel and the tier table unfolded, in
+/// the tier editor pane: where a change to the tier list shows.
 fn show_tier_table(ui: &MainWindow) {
+    show_edit_view(ui);
+    reveal_tier_table(ui);
+}
+
+/// The part of [`show_tier_table`] on the Design place.
+fn reveal_tier_table(ui: &MainWindow) {
+    show_panel(ui, PanelTab::Tiers);
     ui.global::<EditorModel>().set_tier_table_collapsed(false);
     request_pane(ui, PANE_TIER_EDITOR);
+}
+
+/// Answers `EditorModel.show_tier_form` and `EditorModel.show_tier`. The handlers borrow no
+/// editor state, so another callback may call them.
+pub(in crate::gui) fn install_navigation(ui: &MainWindow) {
+    let model = ui.global::<EditorModel>();
+    let weak = ui.as_weak();
+    model.on_show_tier_form(move || {
+        if let Some(ui) = weak.upgrade() {
+            show_tier_form(&ui);
+        }
+    });
+    let weak = ui.as_weak();
+    model.on_show_tier(move |index| {
+        if let Some(ui) = weak.upgrade() {
+            show_tier(&ui, index);
+        }
+    });
 }
 
 /// Opens the inspector's Tier tab ready to author a new tier.
 pub fn add_tier(ui: &MainWindow) {
     show_edit_view(ui);
-    let editor = ui.global::<EditorModel>();
-    editor.set_selected_tier_index(-1);
-    // The Tier tab with the inspector unfolded, the tier table (the new tier appears there)
-    // and the tier editor pane: the same reveal as every "+ Add Tier" button.
-    editor.invoke_show_tier_form();
+    ui.global::<EditorModel>().invoke_begin_new_tier(false);
 }
 
-/// Shows inspector tab `tab` (0 Tier, 1 Preform, 2 Optimize, 4 History; 3 was the Schedule tab, now the Cutting Instructions page), expanded, in the tier editor pane.
-pub fn show_inspector_tab(ui: &MainWindow, tab: i32) {
+/// Shows inspector tab `tab`, unfolded, on the Tiers tab of the side panel, in the tier editor
+/// pane.
+pub fn show_inspector_tab(ui: &MainWindow, tab: InspectorTab) {
     show_edit_view(ui);
+    show_panel(ui, PanelTab::Tiers);
     let editor = ui.global::<EditorModel>();
-    editor.set_inspector_tab(tab);
+    editor.set_inspector_tab(tab.index());
     editor.set_inspector_collapsed(false);
     request_pane(ui, PANE_TIER_EDITOR);
 }
 
-/// `EditorModel.inspector_tab` of the Optimize tab.
-const OPTIMIZE_TAB: i32 = 2;
-
-/// Puts the Optimize tab on its Search view (weights, status, candidates), like its "Search"
-/// segment. Does nothing when Search is showing already.
-pub fn show_optimize_search_view(ui: &MainWindow) {
-    let tune = ui.global::<TuneModel>();
-    if tune.get_active() {
-        tune.set_active(false);
-        tune.invoke_mode_changed();
-    }
+/// Shows the History tab on `view`, expanded.
+pub fn show_history_view(ui: &MainWindow, view: HistoryView) {
+    show_inspector_tab(ui, InspectorTab::History);
+    ui.global::<VariantsModel>().set_view(view.index());
 }
-
-/// `EditorModel.inspector_tab` of the History tab, which hosts the Variants view.
-const HISTORY_TAB: i32 = 4;
 
 /// Shows the History tab's Variants view (the list of saved variants), expanded.
 pub fn show_variants(ui: &MainWindow) {
-    show_inspector_tab(ui, HISTORY_TAB);
-    ui.global::<VariantsModel>().set_view(1);
+    show_history_view(ui, HistoryView::Variants);
 }
 
 /// Opens the form that saves the open design as a variant, like the Variants view's
@@ -165,21 +214,24 @@ pub fn duplicate_selected_tier(ui: &MainWindow) {
     }
 }
 
-/// `EditorModel.builder_palette` kind of the Add menu's "Add Culet Facets".
+/// `PathBuilderModel.builder_open` kind of the Add menu's "Add Culet Facets".
 const BUILDER_CULET: i32 = 1;
-/// `EditorModel.builder_palette` kind of the Add menu's "Add Break Facets".
+/// `PathBuilderModel.builder_open` kind of the Add menu's "Add Break Facets".
 const BUILDER_BREAK: i32 = 2;
-/// `EditorModel.builder_palette` kind of the row menu's "Split Tier...".
+/// `PathBuilderModel.builder_open` kind of the row menu's "Split Tier...".
 const BUILDER_SPLIT: i32 = 3;
-/// `EditorModel.builder_palette` kind of the row menu's "Merge with...".
+/// `PathBuilderModel.builder_open` kind of the row menu's "Merge with...".
 const BUILDER_MERGE: i32 = 4;
 
-/// Shows the tier table, where the command's window opens, then asks for the window of the
-/// builder `kind` on tier row `row` (-1 for the Add menu's commands).
+/// Opens the window of the builder `kind` on tier row `row` (-1 for the Add menu's commands).
+/// The window floats over the side panel; the tier table under it shows the tier the command is
+/// about. The picture pane is asked for by the command itself.
 fn open_tier_builder(ui: &MainWindow, kind: i32, row: i32) {
     show_edit_view(ui);
-    show_tier_table(ui);
-    ui.global::<EditorModel>().invoke_builder_palette(kind, row);
+    show_panel(ui, PanelTab::Tiers);
+    let editor = ui.global::<EditorModel>();
+    editor.set_tier_table_collapsed(false);
+    ui.global::<PathBuilderModel>().invoke_builder_open(kind, row);
 }
 
 /// Opens the window of "Add Culet Facets", like the Add menu's item.
@@ -234,10 +286,11 @@ pub fn clear_tier_selection(ui: &MainWindow) {
     ui.global::<EditorModel>().set_selected_tier_index(-1);
 }
 
-/// Moves the keyboard focus to the tier filter box, like Ctrl+Shift+F: the side panel on its
-/// Tiers tab, the tier table unfolded, the tier editor pane, then the focus pulse
-/// (`EditorModel.focus_tier_filter`, the function the key calls).
+/// Moves the keyboard focus to the tier filter box, like Ctrl+Shift+F, from any place: the Design
+/// place, the side panel on its Tiers tab, the tier table unfolded, the tier editor pane, then
+/// the focus pulse (`EditorModel.focus_tier_filter`).
 pub fn focus_tier_filter(ui: &MainWindow) {
+    show_edit_view(ui);
     show_panel(ui, PanelTab::Tiers);
     ui.global::<EditorModel>().invoke_focus_tier_filter();
 }
@@ -246,8 +299,8 @@ pub fn focus_tier_filter(ui: &MainWindow) {
 /// The tab's Search view is shown first, so the weights the run uses and its progress are on
 /// screen.
 pub fn optimize(ui: &MainWindow) {
-    show_inspector_tab(ui, OPTIMIZE_TAB);
-    show_optimize_search_view(ui);
+    show_inspector_tab(ui, InspectorTab::Optimize);
+    show_optimize_view(ui, OptimizeView::Search);
     let editor = ui.global::<EditorModel>();
     editor.invoke_optimize(
         editor.get_optimize_weight_windowing(),
@@ -261,7 +314,6 @@ pub fn optimize(ui: &MainWindow) {
 /// Opens the Paths view of the Optimize tab, like a Check's "Explore Paths" button and the Optimize
 /// result's offer. Nothing runs: the run starts only from the view's own button.
 pub fn explore_paths(ui: &MainWindow) {
-    show_inspector_tab(ui, OPTIMIZE_TAB);
     crate::gui::editor::open_paths(ui);
 }
 
@@ -350,7 +402,13 @@ pub fn open_render_and_output(ui: &MainWindow) {
 }
 
 /// Folds the side panel to its rail, or unfolds it on the tab it was showing, like Ctrl+E.
+/// From another tab the panel is not on screen, so this goes to the Design place and leaves the
+/// panel as it is.
 pub fn toggle_side_panel(ui: &MainWindow) {
+    if ui.get_active_tab() != TAB_3D {
+        show_tab(ui, TAB_3D);
+        return;
+    }
     let parameters = ui.global::<ParametersModel>();
     if parameters.get_open() {
         parameters.invoke_collapse();
@@ -387,6 +445,39 @@ pub fn back_to_my_view(ui: &MainWindow) {
         .invoke_back_to_my_view();
 }
 
+/// Runs `act` with the design selected in the library list; without one it does nothing.
+pub(super) fn with_selected_design(ui: &MainWindow, act: impl FnOnce(&LibraryModel<'_>, i32)) {
+    let library = ui.global::<LibraryModel>();
+    let id = library.get_selected_entry_id();
+    if id >= 0 {
+        act(&library, id);
+    }
+}
+
+/// "Copy Cutting Instructions". The text typed into a field is applied first; a refusal of it
+/// stops the copy.
+pub fn copy_cutting_instructions(ui: &MainWindow) {
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
+    copy_applied_rows(ui);
+}
+
+/// Puts the rows of the cutting instructions on the clipboard, or says that the applied edit
+/// took them away.
+pub(super) fn copy_applied_rows(ui: &MainWindow) {
+    let rows = ui.global::<EditorModel>().get_cutting_rows();
+    if rows.row_count() == 0 {
+        show_toast(
+            ui,
+            "The design changed. Solve it, then copy the cutting instructions.",
+            MessageKind::Info,
+        );
+    } else {
+        ui.global::<CuttingTableModel>().invoke_copy_rows(rows);
+    }
+}
+
 /// "Update Job from This View" from the palette. "This view" is the picture of the Design place,
 /// so it is shown first: the cutter sees what the job takes over.
 pub fn update_job_from_view(ui: &MainWindow) {
@@ -394,3 +485,6 @@ pub fn update_job_from_view(ui: &MainWindow) {
     ui.global::<crate::RenderJobsModel>()
         .invoke_update_job_from_view();
 }
+
+#[cfg(test)]
+mod tests;

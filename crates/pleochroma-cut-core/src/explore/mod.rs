@@ -13,8 +13,8 @@
 //!
 //! - [`types`]: every shared data type, the run request and the run result included.
 //! - [`base`]: [`BaseAnalysis`], the base design analysed once per run.
-//! - [`gate`]: the gate H3, ten steps every candidate passes at every stage.
-//! - [`helpers`]: H1 [`depth_candidates`], H2 [`adopt_in_place`] and [`index_candidates`], and the
+//! - [`gate`]: the gate, ten steps every candidate passes at every stage.
+//! - [`helpers`]: [`depth_candidates`], [`adopt_in_place`] and [`index_candidates`], and the
 //!   rules the builders share with the gate.
 //! - [`moves`]: the [`Move`] trait, the seed types and [`builtin_moves`].
 //! - [`sense`], [`plan`], [`utility`], [`search`], [`select`], [`score`]: sensing, which weakness
@@ -36,11 +36,14 @@ pub mod deep;
 pub mod gate;
 pub mod helpers;
 pub mod moves;
+mod observations;
 pub mod plan;
+mod realized;
 pub mod score;
 pub mod search;
 pub mod select;
 pub mod sense;
+mod sense_measurement;
 pub mod types;
 pub mod utility;
 
@@ -54,11 +57,13 @@ pub use helpers::{
     new_angle_is_safe, next_free_name, relations_hold, settle_relations,
 };
 pub use moves::{Applicability, BuildRefusal, Move, MoveProposer, Seed, SeedLimits, builtin_moves};
+pub use observations::{ExploreObservations, FinalistObservationBatch};
 pub use plan::{
     BASE_SENSE_UNITS, BASE_SENSE_UNITS_WIDE, CONTROL_FAMILIES, ExplorePlan, FINAL_SCORE_UNITS,
     FINAL_SCORE_UNITS_WIDE, FamilyPlan, NOTHING_FIRED_SEEDS_PER_FAMILY, PlanCounts,
     REFINE_EVALUATION_UNITS, SCREEN_UNITS, default_target, moves_for,
 };
+pub use realized::{applied_tier_params, realized_params};
 pub use score::{
     CandidateFacts, FinalScorer, LocalScorer, Perturbed, ROBUSTNESS_KEEP_FRACTION,
     ROBUSTNESS_STEP_DEG, ScoreFailure, ScreenFigures, ScreenKind, candidate_facts,
@@ -67,13 +72,14 @@ pub use score::{
 };
 pub use search::{
     ExploreRun, MIN_RATING_RANGE_DEG, candidate_seed, explore_design_run, explore_design_with,
-    explore_further_run, explore_further_with, pattern_goal_for, run_cache_key, run_cache_key_on,
+    explore_further_run, pattern_goal_for, run_cache_key, run_cache_key_on,
 };
 pub use select::{Contender, SelectionRules, select_paths};
 pub use sense::{
     DARK_POCKET_MIN_POSES, MeasuredFigures, ROCK_STACK_POSES, SensedStone,
-    dark_pocket_min_poses_for, detect, goal_severity, measure_stone, path_figures,
-    reference_fire_index, sense_design, weakness_severity, weakness_severity_second_grid,
+    dark_pocket_min_poses_for, detect, goal_severity, measure_stone, measure_stone_observed,
+    path_figures, reference_fire_index, sense_design, sense_design_observed, weakness_severity,
+    weakness_severity_second_grid,
 };
 pub use types::{
     BaseSummary, BudgetPreset, CARRY_FLOOR, CARRY_START, Cost, DEFAULT_MAX_PATHS, ExploreBudget,
@@ -92,14 +98,14 @@ pub use types::{
     STANDARD_REFINE_EVALUATIONS, STANDARD_REFINE_SCOPE, STANDARD_REFINEMENT_SOLVES,
     STANDARD_REFINEMENT_UNITS, STANDARD_SCREENING_UNITS, STANDARD_SEEDS_PER_FAMILY, STANDARD_STEPS,
     STANDARD_TOTAL_UNITS, STANDARD_TOTAL_UNITS_WIDE, ScoredOn, SenseInputs, SenseResult,
-    ShapeFigures, THOROUGH_CARRY, THOROUGH_FAMILIES, THOROUGH_FINAL_SCORING_UNITS,
-    THOROUGH_GATE_CHECKS, THOROUGH_KEEP_PER_FAMILY, THOROUGH_LATER_KEEP_PER_DESIGN,
-    THOROUGH_LATER_PROBE_PER_DESIGN, THOROUGH_LATER_SEEDS_PER_FAMILY, THOROUGH_PROBE_EVALUATIONS,
-    THOROUGH_PROBE_PER_FAMILY, THOROUGH_REFINE_EVALUATIONS, THOROUGH_REFINE_SCOPE,
-    THOROUGH_REFINEMENT_SOLVES, THOROUGH_REFINEMENT_UNITS, THOROUGH_SCREENING_UNITS,
-    THOROUGH_SEEDS_PER_FAMILY, THOROUGH_STEPS, THOROUGH_TOTAL_UNITS, THOROUGH_TOTAL_UNITS_WIDE,
-    TILT_RATING_WIDE_DEG, TableUpFigures, TriedSummary, WarningCounts, Weakness, WeaknessKind,
-    WeaknessValue,
+    ShapeFigures, Switch, Switches, THOROUGH_CARRY, THOROUGH_FAMILIES,
+    THOROUGH_FINAL_SCORING_UNITS, THOROUGH_GATE_CHECKS, THOROUGH_KEEP_PER_FAMILY,
+    THOROUGH_LATER_KEEP_PER_DESIGN, THOROUGH_LATER_PROBE_PER_DESIGN,
+    THOROUGH_LATER_SEEDS_PER_FAMILY, THOROUGH_PROBE_EVALUATIONS, THOROUGH_PROBE_PER_FAMILY,
+    THOROUGH_REFINE_EVALUATIONS, THOROUGH_REFINE_SCOPE, THOROUGH_REFINEMENT_SOLVES,
+    THOROUGH_REFINEMENT_UNITS, THOROUGH_SCREENING_UNITS, THOROUGH_SEEDS_PER_FAMILY, THOROUGH_STEPS,
+    THOROUGH_TOTAL_UNITS, THOROUGH_TOTAL_UNITS_WIDE, TILT_RATING_WIDE_DEG, TableUpFigures,
+    TriedSummary, WarningCounts, Weakness, WeaknessKind, WeaknessValue,
 };
 pub use utility::{Utility, path_utility, target_gain};
 
@@ -110,4 +116,9 @@ pub use utility::{Utility, path_utility, target_gain};
 ///
 /// Version 2: the refinement is ranked on its probed score and may vary more tiers, a path may hold
 /// several steps, and the budgets and the plan counts carry the new fields.
-pub const EXPLORE_MODEL_VERSION: u32 = 2;
+///
+/// Version 3: S1 also fires on a face that is mostly the viewer's reflection, the gain on a
+/// weakness past full severity counts, and the pavilion move clears the critical angle.
+///
+/// Version 4: S5 uses the calibrated small-tilt windowing limit.
+pub const EXPLORE_MODEL_VERSION: u32 = 4;

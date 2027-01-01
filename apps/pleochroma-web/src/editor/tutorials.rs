@@ -3,7 +3,7 @@
 //!
 //! Which lessons exist, how they are grouped and searched, and the "Done" bookkeeping are pure
 //! functions in `pleochroma_editor::guide` (`browser_rows`, `progress_text`, ...); the lessons
-//! listed are the web views of `editor::guide::offered_guides`, so a learner sees only what the
+//! listed are the web views of `editor::guide::with_offers`, so a learner sees only what the
 //! browser can complete, in the browser's words. This module turns them into Slint rows
 //! (`ui/components/tutorial_browser.slint`'s `TutorialsModel`), starts the chosen lesson through
 //! `editor::guide::start_guide`, and keeps the finished lessons in `localStorage` under
@@ -17,15 +17,13 @@ use crate::{
     app::{Ctx, persist},
     editor::guide,
 };
+use pleochroma_editor::guide::TUTORIALS_OPENED;
 use pleochroma_web_core::{
     storage_keys::{TutorialMarks, tutorials_key},
     tutorial_list::{TutorialRow, listing},
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{cell::RefCell, collections::BTreeSet};
-
-/// The event the browser reports when it opens (a lesson may wait for it).
-pub const TUTORIALS_OPENED: &str = "tutorials_opened";
 
 thread_local! {
     /// The finished lessons, read from `localStorage` on first use.
@@ -84,9 +82,10 @@ fn row_data(row: &TutorialRow) -> TutorialRowData {
 /// Fills the browser's list for `query` (the rows and the progress line are
 /// `pleochroma_web_core::tutorial_list::listing`'s).
 fn fill_browser(ui: &AppWindow, query: &str) {
-    let guides = guide::offered_guides();
     let has_design = ui.global::<AppModel>().get_has_design();
-    let (rows, line) = listing(&guides, &finished_ids(), has_design, query);
+    let finished = finished_ids();
+    let (rows, line) =
+        guide::with_offers(|offers| listing(offers.offered(), &finished, has_design, query));
     let rows: Vec<TutorialRowData> = rows.iter().map(row_data).collect();
     let model = ui.global::<TutorialsModel>();
     model.set_rows(ModelRc::new(VecModel::from(rows)));

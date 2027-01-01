@@ -40,6 +40,36 @@ fn calc(text: &str) -> Result<f64, ExprError> {
         .eval(&mut |_| Err(ExprError::UnknownName("no names here".to_owned())))
 }
 
+#[test]
+fn a_relation_reads_a_decimal_comma() {
+    let design = design_with(&[("C1", 40.0), ("Main 1,2", 30.0)]);
+    let expected = TierRelation::parse_user("C1 - 2.5", &design).unwrap();
+    for text in ["C1 - 2,5", "= C1 - 2,5"] {
+        let relation = TierRelation::parse_user(text, &design).unwrap();
+        assert_eq!(relation, expected, "{text}");
+        assert_eq!(relation.to_canonical(), "@0 - 2.5");
+    }
+    assert_eq!(
+        TierRelation::parse_user("[Main 1,2] + 1,5", &design)
+            .unwrap()
+            .to_canonical(),
+        "@1 + 1.5"
+    );
+    for text in ["C1 * 1.5 - 2,5", "C1 - 1,2,3", "C1 - ,5"] {
+        assert!(
+            matches!(
+                TierRelation::parse_user(text, &design),
+                Err(RelationError::Parse(message)) if message.starts_with("This relation cannot be read:")
+            ),
+            "{text}"
+        );
+    }
+    assert!(matches!(
+        TierRelation::parse_canonical("@0 - 2,5"),
+        Err(RelationError::Parse(message)) if message.starts_with("The saved relation cannot be read")
+    ));
+}
+
 // --- the parser ---------------------------------------------------------------------
 
 #[test]
@@ -506,6 +536,7 @@ fn only_a_facet_tier_may_follow_a_relation() {
     );
 }
 
+/// Two designs with different relations are not equal.
 #[test]
 fn designs_compare_relations_by_tier_position() {
     let mut a = design_with(&[("A", 10.0), ("B", 40.0)]);

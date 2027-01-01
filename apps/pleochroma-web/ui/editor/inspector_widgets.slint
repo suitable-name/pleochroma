@@ -1,10 +1,10 @@
 import { Button } from "std-widgets.slint";
 import { Theme } from "../components/theme.slint";
 import { GuideModel } from "../models/guide_model.slint";
-import { DesignSettingsModel } from "design_settings.slint";
+import { StoneModel } from "stone_model.slint";
 
 // The small parts the inspector's tabs share. The desktop has the same parts in
-// `proportion_verdicts.slint`, `material_guess.slint` and `critical_angle_bar.slint`.
+// `proportion_verdicts.slint` and `material_guess.slint`.
 
 // A small muted field label.
 export component FieldLabel inherits Text {
@@ -59,11 +59,43 @@ export component VerdictChip inherits Rectangle {
     }
 }
 
+// The Meet Point row's chip. `tone`: 1 pick mode is armed (accent-cyan), 2 the pick is met
+// (accent-emerald), 3 the pick failed (accent-amber), 4 the pick is dormant (text-muted),
+// 0 plain (text-secondary).
+export component MeetChip inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0;
+
+    property <color> ink: root.tone == 1 ? Theme.accent-cyan : (root.tone == 2 ? Theme.accent-emerald : (root.tone == 3 ? Theme.accent-amber : (root.tone == 4 ? Theme.text-muted : Theme.text-secondary)));
+    property <color> edge: root.tone == 4 ? Theme.border-subtle : root.ink;
+    property <color> fill: root.tone == 1 || root.tone == 2 || root.tone == 3 ? root.ink.with-alpha(0.14) : transparent;
+
+    height: 20px;
+    width: label.preferred-width + 14px;
+    background: root.fill;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: root.edge;
+
+    label := Text {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        font-size: 10px;
+        font-weight: 600;
+        color: root.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 // The inferred-material badge with a one-click "Set material"; renders nothing while
 // there is no guess (a named material, or nothing built in close enough).
 export component MaterialGuessBadge inherits HorizontalLayout {
     spacing: 6px;
-    visible: DesignSettingsModel.guess-text != "";
+    visible: StoneModel.guess-text != "";
 
     Rectangle {
         width: guess-lbl.preferred-width + 10px;
@@ -73,7 +105,7 @@ export component MaterialGuessBadge inherits HorizontalLayout {
         border-width: 1px;
         border-color: Theme.accent-amber;
         guess-lbl := Text {
-            text: DesignSettingsModel.guess-text;
+            text: StoneModel.guess-text;
             font-size: 10px;
             font-italic: true;
             color: Theme.accent-amber;
@@ -84,57 +116,8 @@ export component MaterialGuessBadge inherits HorizontalLayout {
     Button {
         text: "Set Material";
         enabled: GuideModel.allows-design-settings();
-        clicked => { DesignSettingsModel.set-material-from-guess(); }
+        clicked => { StoneModel.set-material-from-guess(); }
     }
     Rectangle { horizontal-stretch: 1; }
 }
 
-// A colored bar for how far an angle sits from the critical angle at the design's
-// refractive index. `level` is 0 safe / 1 marginal / 2 windows / -1 nothing to show.
-export component CriticalAngleBar inherits Rectangle {
-    in property <string> margin-text: "";
-    in property <int> level: -1;
-    in property <bool> is-estimate: false;
-
-    property <color> bar-color: root.level == 0 ? Theme.accent-emerald : (root.level == 1 ? Theme.accent-amber : Theme.danger);
-    property <string> reason: root.level == 2
-        ? "Below the critical angle -- light leaks through."
-        : (root.level == 1
-            ? "Within 2\u{b0} of the critical angle -- a thin margin."
-            : (root.level == 0 ? "Comfortably past the critical angle." : ""));
-
-    visible: root.level >= 0;
-    height: root.level >= 0 ? 22px : 0px;
-
-    VerticalLayout {
-        spacing: 2px;
-        Rectangle {
-            height: 6px;
-            border-radius: 3px;
-            background: Theme.bg-input;
-            Rectangle {
-                x: 0;
-                width: parent.width * (root.level == 0 ? 1.0 : (root.level == 1 ? 0.66 : 0.33));
-                height: 100%;
-                border-radius: 3px;
-                background: root.bar-color;
-            }
-        }
-        HorizontalLayout {
-            spacing: 4px;
-            Text {
-                text: root.margin-text + (root.is-estimate ? " (estimate)" : "");
-                font-size: 9px;
-                font-weight: 700;
-                color: root.bar-color;
-            }
-            Text {
-                horizontal-stretch: 1;
-                text: root.reason;
-                font-size: 9px;
-                color: Theme.text-muted;
-                overflow: elide;
-            }
-        }
-    }
-}

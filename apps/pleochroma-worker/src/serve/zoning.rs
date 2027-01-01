@@ -15,9 +15,11 @@
 //! Every one of those readers runs on the connection's own thread (the emitter is the
 //! connection thread, with the tracer on a helper), and threading a stash through all of their
 //! signatures would touch every default code path for a feature that is off by default. The
-//! stash is bounded ([`MAX_STASHED`]), keyed by request id, consumed on use, and emptied when a
-//! connection starts and ends ([`ConnectionGuard`]), so a payload can never leak into another
-//! connection served by the same thread.
+//! stash is bounded ([`MAX_STASHED`], a guard against a hostile peer), keyed by request id,
+//! claimed by the request it names ([`attach_to_render`], [`attach_to_batch`], or [`discard`]
+//! for a request that uses no zones or is refused), and emptied when a connection starts and
+//! ends ([`ConnectionGuard`]), so a payload can never leak into another connection served by
+//! the same thread.
 //!
 //! # What the worker cannot know
 //!
@@ -69,6 +71,15 @@ pub fn take(request_id: u32) -> Option<ZoningPayload> {
             .position(|held| held.request_id == request_id)?;
         stash.remove(at)
     })
+}
+
+/// Drops the payload for `request_id`, if one is stashed.
+///
+/// For a request that carries an id and uses no zones (an analysis request) and for every
+/// refusal before the attach: the request claims its payload when it is read, so a payload
+/// never waits for a LATER request that reuses the id.
+pub fn discard(request_id: u32) {
+    drop(take(request_id));
 }
 
 /// Drops every stashed payload.
@@ -136,15 +147,9 @@ pub fn attach_to_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{
-            absorption::AbsorptionTensor,
-            fluorescence::Fluorescence,
-            materials::GemMaterial,
-            raytracer::LightingPreset,
-            zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
-        },
+    use pleochroma::optics::{
+        absorption::AbsorptionTensor,
+        zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
     };
     use pleochroma_net::messages::BatchItem;
 
@@ -166,42 +171,13 @@ mod tests {
         zoned
     }
 
-    fn scene(zoned: bool) -> SceneState {
-        let mut material = GemMaterial::diamond();
+    /// The shared 8 x 8 diamond scene (`test_support::scene`), zoned when `zoned`.
+    fn eight_by_eight(zoned: bool) -> SceneState {
+        let mut scene = crate::test_support::scene::scene(8, 8);
         if zoned {
-            material = material.with_zoning(zones());
+            scene.material = scene.material.with_zoning(zones());
         }
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width: 8,
-            height: 8,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material,
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: pleochroma_net::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: pleochroma_net::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
+        scene
     }
 
     /// What the worker holds after decoding: the scene without its zones.
@@ -213,7 +189,7 @@ mod tests {
     #[test]
     fn a_stashed_payload_is_attached_once_and_then_gone() {
         let _guard = ConnectionGuard::new();
-        let local = scene(true);
+        let local = eight_by_eight(true);
         stash(ZoningPayload::for_scene(7, &local).unwrap());
         assert!(has(7));
 
@@ -228,10 +204,30 @@ mod tests {
         assert!(other.material.zoning.is_none());
     }
 
+    /// A payload claimed by `discard` (an analysis request, a refused render) is gone,
+    /// so a later unzoned request with the same id gets no foreign zones.
+    #[test]
+    fn a_discarded_payload_never_meets_a_later_request_with_the_same_id() {
+        let _guard = ConnectionGuard::new();
+        let local = eight_by_eight(true);
+        stash(ZoningPayload::for_scene(9, &local).unwrap());
+        discard(9);
+        assert!(!has(9));
+
+        let mut later = received(&eight_by_eight(false));
+        assert_eq!(attach_to_render(9, &mut later), Ok(false));
+        assert!(later.material.zoning.is_none());
+
+        // Discarding an id nothing was stashed for, or another id, changes nothing.
+        stash(ZoningPayload::for_scene(10, &local).unwrap());
+        discard(11);
+        assert!(has(10));
+    }
+
     #[test]
     fn an_unfitting_payload_is_refused_with_a_reason() {
         let _guard = ConnectionGuard::new();
-        let local = scene(true);
+        let local = eight_by_eight(true);
         let mut payload = ZoningPayload::for_scene(3, &local).unwrap();
         // Five extra zones: over the four-zone limit.
         let extra = payload.materials[0].zoning.zones[0].clone();
@@ -251,7 +247,7 @@ mod tests {
         let items = vec![
             BatchItem {
                 item_id: 1,
-                scene: scene(true),
+                scene: eight_by_eight(true),
                 first_sample: 0,
                 samples: 4,
                 width: 8,
@@ -259,7 +255,7 @@ mod tests {
             },
             BatchItem {
                 item_id: 2,
-                scene: scene(false),
+                scene: eight_by_eight(false),
                 first_sample: 0,
                 samples: 4,
                 width: 8,
@@ -297,7 +293,7 @@ mod tests {
     #[test]
     fn eviction_follows_insertion_order_not_id_order() {
         let _guard = ConnectionGuard::new();
-        let local = scene(true);
+        let local = eight_by_eight(true);
         let max = u32::try_from(MAX_STASHED).unwrap();
         // Fill with high ids, then stash a wrapped (low) id last.
         for id in 0..max {
@@ -318,7 +314,7 @@ mod tests {
     #[test]
     fn the_stash_is_bounded_and_a_connection_starts_and_ends_empty() {
         let guard = ConnectionGuard::new();
-        let local = scene(true);
+        let local = eight_by_eight(true);
         let max = u32::try_from(MAX_STASHED).unwrap();
         for id in 0..(max + 4) {
             stash(ZoningPayload::for_scene(id, &local).unwrap());

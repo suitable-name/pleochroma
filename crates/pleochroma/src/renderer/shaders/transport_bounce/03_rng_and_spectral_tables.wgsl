@@ -11,7 +11,7 @@ const PIXEL_JITTER_Y_ROTATION_STREAM: u32 = 0x63D81B23u;
 const HERO_WAVELENGTH_ROTATION_STREAM: u32 = 0x1B873593u;
 
 fn low_discrepancy_base2(n: u32) -> f32 {
-    return f32(reverseBits(n)) / 4294967296.0;
+    return below_one(f32(reverseBits(n)) / 4294967296.0);
 }
 
 // Prime-base radical inverse, as `optics::raytracer::radical_inverse_base`. Base 2 uses the
@@ -29,7 +29,7 @@ fn radical_inverse_base(n_in: u32, base: u32) -> f32 {
         inv_base = inv_base / f32(base);
         n = n / base;
     }
-    return val;
+    return below_one(val);
 }
 
 fn cranley_patterson_rotate(x: f32, offset: f32) -> f32 {
@@ -72,32 +72,47 @@ fn blackbody_spectrum(lambda_nm: f32, temp_k: f32) -> f32 {
     return clamp(powi_u(560.0 / lambda_nm, 5u) * ratio, 0.01, 20.0);
 }
 
-// CIE 15:2004 D65 table of the "D65 Daylight" preset, used instead of `blackbody_spectrum` when
-// `studio_use_d65` is set. A `const` array: 41 `f32`s need no bind-group slot or upload.
-const CIE_D65_SPD_380_780_10NM: array<f32, 41> = array<f32, 41>(
-    49.9755, 54.6482, 82.7549, 91.4860, 93.4318, 86.6823, 104.865, 117.008, 117.812, 114.861,
-    115.923, 108.811, 109.354, 107.802, 104.790, 107.689, 104.405, 104.046, 100.000, 96.3342,
-    95.7880, 88.6856, 90.0062, 89.5991, 87.6987, 83.2886, 83.6992, 80.0268, 80.2146, 82.2778,
-    78.2842, 69.7213, 71.6091, 74.3496, 61.6045, 69.8856, 75.0870, 63.5928, 46.4182, 66.8054,
-    63.3828,
-);
+// The D65 lookup needs correctly rounded division where a floating divide may use a
+// rounded reciprocal. The divisor is odd_divisor * 2^binary_shift. The input is zero
+// or positive normal and the quotient, when nonzero, is normal in this lookup.
+fn d65_divide(value: f32, odd_divisor: u32, base_shift: u32, binary_shift: u32) -> f32 {
+    if (value == 0.0) {
+        return value;
+    }
+    let bits = bitcast<u32>(value);
+    let implicit_bit = 0x00800000u;
+    let significand = (bits & 0x007fffffu) | implicit_bit;
+    // Shift just enough to normalize the quotient. Even /100 needs at most 29 numerator bits.
+    let needs_bit = (significand << base_shift) < odd_divisor * implicit_bit;
+    let shift = base_shift + select(0u, 1u, needs_bit);
+    let numerator = significand << shift;
+    let quotient = numerator / odd_divisor;
+    let remainder = numerator - quotient * odd_divisor;
+    // The odd divisor rules out a tie. Addition into the exponent handles a rounding carry.
+    let rounded = quotient + select(0u, 1u, 2u * remainder > odd_divisor);
+    let exponent = (bits >> 23u) - shift - binary_shift;
+    return bitcast<f32>((exponent << 23u) + (rounded - implicit_bit));
+}
 
-// Ported op for op from `d65_relative_spectral_power` in
-// `optics::raytracer::environment::spectral`. Normalized by the 100.000 entry, which is at 560 nm,
-// and clamped to the table edges outside 380-780 nm.
+fn d65_interpolate(frac: f32, v0: f32, v1: f32) -> f32 {
+    let power = fma(frac, v1 - v0, v0);
+    return d65_divide(power, 25u, 4u, 2u);
+}
+
+// CIE 15:2004 table T.3 in the same two segments as the Rust lookup. Each segment has
+// its own coordinate origin, and the 560 nm normalization is applied after interpolation.
 fn d65_relative_spectral_power(lambda_nm: f32) -> f32 {
-    let start_nm: f32 = 380.0;
-    let step_nm: f32 = 10.0;
-    let last_index: u32 = 40u; // CIE_D65_SPD_380_780_10NM.len() - 1
-
-    let clamped = clamp(lambda_nm, start_nm, fma(step_nm, f32(last_index), start_nm));
-    let position = (clamped - start_nm) / step_nm;
-    let index0 = min(u32(floor(position)), last_index - 1u);
-    let index1 = index0 + 1u;
-    let frac = position - f32(index0);
-
-    let v0 = CIE_D65_SPD_380_780_10NM[index0];
-    let v1 = CIE_D65_SPD_380_780_10NM[index1];
-    return fma(frac, v1 - v0, v0) / 100.0;
+    if (lambda_nm < 380.0) {
+        let clamped = max(lambda_nm, 300.0);
+        let position = d65_divide(clamped - 300.0, 5u, 2u, 1u);
+        let index = min(u32(floor(position)), 7u);
+        let frac = position - f32(index);
+        return d65_interpolate(frac, cie_tables.d65_uv[index].x, cie_tables.d65_uv[index + 1u].x);
+    }
+    let clamped = clamp(lambda_nm, 380.0, 780.0);
+    let position = d65_divide(clamped - 380.0, 5u, 2u, 1u);
+    let index = min(u32(floor(position)), 39u);
+    let frac = position - f32(index);
+    return d65_interpolate(frac, cie_tables.d65[index].x, cie_tables.d65[index + 1u].x);
 }
 

@@ -1,11 +1,11 @@
 import { Theme } from "../theme.slint";
-import { EditorModel } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
+import { HoverHint } from "../models/hover_hint.slint";
 import { UndoRedoGroup, SolveGroup } from "editor_command_bar/edit_groups.slint";
 import { AnalysisGroup, SnapshotGroup } from "editor_command_bar/analysis_groups.slint";
 import { BarDivider } from "editor_command_bar/bar_parts.slint";
 import { FileMenu } from "editor_command_bar/file_menu.slint";
-// The "?" at the right end of the hint line opens the manual page on this bar.
+// The "?" at the right end of the bar, beside File, opens the manual page on this bar.
 import { HelpButton } from "help_button.slint";
 import { HelpTopics } from "../models/help.slint";
 
@@ -13,20 +13,19 @@ import { HelpTopics } from "../models/help.slint";
 // the Undo/Redo group that shows the same text.
 export { UndoRedoLabels } from "editor_command_bar/edit_groups.slint";
 
-// `EditorModel.solve_state` (not `status_is_problem`) is the signal the Solve button
-// (`SolveGroup`) and `EditorStatusStrip`'s persistent state segment key off:
+// `EditorModel.solve_state` (a `SolverState`, not `status_is_problem`) is the signal the Solve
+// button (`SolveGroup`) and `EditorStatusStrip`'s persistent state segment key off:
 // `status_is_problem` is set `true` by every edit's stale-marker refresh and cannot tell
-// "needs a Solve" apart from "solved, but genuinely failed". `solve_state`/
-// `last_solve_duration_ms` are pushed from `gui/editor/view.rs` and
-// `gui/editor/auto_solve.rs`.
+// "needs a Solve" apart from "solved, but genuinely failed". `solve_state` and
+// `last_solve_duration_ms` are pushed from `gui::editor::view` and `gui::editor::auto_solve`.
 
 // The Tiers tab's command bar: ONE row,
 //
-//   [Undo][Redo] | [Solved v][Deep Solve] | [Retarget...][Tilt Curves][Tilt Chart][Cut Mode]
+//   [Undo][Redo] | [Solved v][Deep Solve] | [Retarget...][Tilt Batch...][Tilt Chart][Cut Mode]
 //                | [Baseline v] |                                                       [File v] ?
 //
 // The solve state IS the Solve button (`SolveGroup`): its body solves again and its chevron opens
-// Auto-Solve and Abandon Solve. Cut Mode is a button (it opens a full-screen view), not a
+// Auto-Solve and Cancel Solve. Cut Mode is a button (it opens a full-screen view), not a
 // Design | Cut switch. The Baseline is a menu (`SnapshotGroup`).
 //
 // Everything the tier table (+ Add Tier / + Add Concave Tier, Duplicate, Delete, Move
@@ -34,33 +33,27 @@ export { UndoRedoLabels } from "editor_command_bar/edit_groups.slint";
 // is deliberately NOT repeated here. Each group is its own component.
 //
 // A dock too narrow for the icon-only row (`two_rows`) puts the Retarget-to-Baseline groups on a
-// second row. Above that the row keeps one line by dropping words, never buttons: from
-// `EditorModel.dock_width` of `all_text_dock` (990 px) every button shows its name; from
-// `some_text_dock` (840 px) Deep Solve, Retarget and Cut Mode do; narrower, icons only (each keeps its
-// name as the accessible label and in its tooltip), and the Solve button its shortest wording.
+// second row. Above that the row keeps one line by dropping words, never buttons: from a panel
+// width of 990 px every button shows its name; from 840 px Deep Solve, Retarget and Cut Mode do;
+// narrower, icons only (each keeps its name as the accessible label and in its tooltip).
 //
 // The bar's minimum width must never depend on a transient state (a solve running, the Save
 // warning), because the dock grows to it: the Solve slot has one width, the Save warning is an icon
 // inside the File button (`FileMenu`), and Deep Solve and Cancel Deep Solve share one slot.
 //
-// No caption text lives under any one button: hovering any control sets
-// `EditorModel.hover_hint`, shown in an overlay under the row that takes no room while it
-// is empty -- see `hover_hint`'s own doc comment on `EditorModel`.
+// No caption text lives under any one button: the button under the pointer owns `HoverHint`,
+// whose text is shown in an overlay under the row that takes no room while it is empty.
 //
-// The width choices are keyed off `EditorModel.dock_width`, a value set externally (the drag handle
-// in `app.slint`), never off this bar's own width: reading `self.width` and feeding it back into a
-// child's `width` is a `layoutinfo-h -> layout-cache -> width -> ... -> narrow` binding loop the
-// `.slint` compiler rejects.
+// The width choices are keyed off `available`, which the panel passes in, never off this bar's own
+// width: that would be a binding loop.
 export component EditorCommandBar inherits Rectangle {
-    // Keyed off `EditorModel.dock_width` (external), never this bar's own width.
-    property <bool> all_text: EditorModel.dock_width >= 990px;
-    property <bool> some_text: EditorModel.dock_width >= 840px;
-    property <bool> compact: EditorModel.dock_width < 760px;
-
-    // The width the dock gives this bar (`EditorView` passes its own width less the padding).
-    // External like `dock_width`, so reading it is no binding loop. Unlike `dock_width` it is also
-    // right in the narrow stack, where the dock is as wide as the window allows.
+    // The width the dock gives this bar (`EditorView` passes its own width less the padding). It
+    // comes from outside, so reading it is no binding loop, and it is right in the narrow stack too.
     in property <length> available: 100000px;
+    // The side panel's width: the room of the bar and the panel's 12 px padding on both sides.
+    property <length> panel_width: root.available + 24px;
+    property <bool> all_text: root.panel_width >= 990px;
+    property <bool> some_text: root.panel_width >= 840px;
     // Under `two_rows_below` the icon-only bar no longer fits one row (it needs about 610 px):
     // Retarget, the tilt buttons, Cut Mode and Baseline move to a second row, so File and the
     // manual button stay inside the dock instead of being cut off at its right edge.
@@ -68,6 +61,12 @@ export component EditorCommandBar inherits Rectangle {
     property <bool> two_rows: root.available < root.two_rows_below;
     property <length> row_height: 32px;
     property <length> gap: 6px;
+
+    // Buttons that leave with the interface cannot clear the hint line themselves.
+    property <bool> advanced: GuideModel.shows_advanced();
+    changed advanced => {
+        HoverHint.clear(HoverHint.owner);
+    }
 
     // The bar's size is stated outright (the hint overlay below is not part of it): the three
     // groups are placed by hand, each exactly once, so the same buttons serve both arrangements.
@@ -80,23 +79,20 @@ export component EditorCommandBar inherits Rectangle {
     max-height: self.min-height;
 
     // Every row is 32 px, the height of its buttons, so nothing sits a pixel or two off its
-    // neighbours' centre line. The groups sit above the hover hint below, so an open menu covers
-    // it, and the first row above the second, so the Solve menu covers the second row.
+    // neighbours' centre line.
     lead := HorizontalLayout {
         x: 0px;
         y: 0px;
-        z: 3;
         width: self.preferred-width;
         height: root.row_height;
         spacing: root.gap;
         UndoRedoGroup {}
         BarDivider {}
-        SolveGroup { deep_text: root.some_text; compact: root.compact; }
+        SolveGroup { deep_text: root.some_text; }
     }
     tools := HorizontalLayout {
         x: root.two_rows ? 0px : lead.width + root.gap;
         y: root.two_rows ? root.row_height + 2px : 0px;
-        z: 2;
         width: self.preferred-width;
         height: root.row_height;
         spacing: root.gap;
@@ -108,7 +104,6 @@ export component EditorCommandBar inherits Rectangle {
     trail := HorizontalLayout {
         x: root.width - self.width;
         y: 0px;
-        z: 4;
         width: self.preferred-width;
         height: root.row_height;
         spacing: root.gap;
@@ -126,25 +121,23 @@ export component EditorCommandBar inherits Rectangle {
     // The hover hint: an overlay under the bar that takes no room of its own. Shown only while
     // there is a hint, on an opaque card over the content below the bar. It wraps to three lines
     // and clips anything longer. It ignores the pointer.
-    if EditorModel.hover_hint != "": Rectangle {
+    if HoverHint.text != "": hint_card := Rectangle {
         y: root.height + 2px;
         width: root.width;
         height: 50px;
-        z: 0;
         background: Theme.bg-card;
         border-width: 1px;
         border-color: Theme.border-subtle;
         border-radius: Theme.radius-sm;
-        // The hint is a tooltip for the buttons (they are plain buttons, which have none
-        // of their own); a screen reader gets the same words from each button's
-        // description, so this line is not read twice.
+        // The hint repeats the button's tooltip in a fixed place. A screen reader gets it
+        // from the button's description, so this line is not read.
         accessible-role: AccessibleRole.none;
         Text {
             x: 6px;
             y: 4px;
             width: parent.width - 12px;
             height: parent.height - 8px;
-            text: EditorModel.hover_hint;
+            text: HoverHint.text;
             font-size: 11px;
             color: Theme.text-secondary;
             wrap: word-wrap;

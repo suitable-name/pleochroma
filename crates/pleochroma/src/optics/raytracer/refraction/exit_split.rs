@@ -11,7 +11,11 @@ use crate::optics::{
     raytracer::{
         NUM_CHANNELS,
         camera::Ray,
-        environment::{sample_environment_channel_at, sample_environment_channels_at_with_bases},
+        environment::{
+            effective_light_mis, sample_environment_channel_at_with_basis,
+            sample_environment_channels_at_with_bases,
+        },
+        intersect::leaving_origin,
         intersect_stone::intersect_stone_soa,
     },
     tables::{OpticsTableSet, fresnel_amplitudes},
@@ -30,19 +34,22 @@ thread_local! {
 /// The exit split does not follow a channel that re-enters the stone. On a concave stone that is
 /// common (the far wall of a groove is hit by many exits), so the concave white-furnace test
 /// reads this to report the loss apart from its gate. The unit is the dropped channel's
-/// transmitted intensity (one unit is one fully transmitted channel sample). Always `0.0` in a
-/// release build, where the counter does not exist.
+/// transmitted intensity times the `split_mis_weight` the split applies to the radiance it would
+/// have added (one unit is one fully transmitted channel sample under no competing technique).
+/// Always `0.0` in a release build, where the counter does not exist.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 #[must_use]
 pub fn exit_split_truncated_energy_take() -> f64 {
-    #[cfg(debug_assertions)]
-    {
-        TRUNCATED_ENERGY.with(|e| e.replace(0.0))
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        0.0
-    }
+    TRUNCATED_ENERGY.with(|e| e.replace(0.0))
+}
+
+/// Returns `0.0` in release builds, where the exit-split energy counter does not exist.
+#[cfg(not(debug_assertions))]
+#[doc(hidden)]
+#[must_use]
+pub const fn exit_split_truncated_energy_take() -> f64 {
+    0.0
 }
 
 /// Scalar inputs of [`compute_channel_transmission`]: channel k's Fresnel transmission at a
@@ -71,7 +78,7 @@ pub struct ChannelTransmissionInputs {
 /// The one spelling [`compute_channel_transmission`] and [`channel_unpol_reflectance`] share, so
 /// the two agree bit for bit.
 fn clamped_unpol_reflectance(perpendicular: f32, parallel: f32) -> f32 {
-    (0.5 * parallel.mul_add(parallel, perpendicular * perpendicular))
+    crate::optics::fresnel::unpolarized_reflectance(perpendicular, parallel)
         .clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX)
 }
 
@@ -88,10 +95,6 @@ pub(super) fn channel_unpol_reflectance(
     clamped_unpol_reflectance(amplitudes.r_s, amplitudes.r_p)
 }
 
-#[expect(
-    clippy::similar_names,
-    reason = "the s/p polarisation pair t_s_k/t_p_k is the established Fresnel naming"
-)]
 /// Channel k's transmitted Stokes state at a refract or exit interface and its unpolarized
 /// reflectance `r_unpol_k`.
 ///
@@ -111,12 +114,12 @@ pub fn compute_channel_transmission(
         incident_stokes_k,
     } = inputs;
     // From the optics lookup tables when they serve this interface (`tables` is `None` by
-    // default), else the closed forms this function always used, bit for bit.
+    // default); with `tables == None` the closed forms are used, bit for bit.
     let amplitudes = fresnel_amplitudes(tables, n1k, n2k, cos_i, cos_t_k);
-    let t_s_k = amplitudes.t_s;
-    let t_p_k = amplitudes.t_p;
+    let t_perp_k = amplitudes.t_s;
+    let t_par_k = amplitudes.t_p;
     let trans_matrix_k =
-        MuellerMatrix::fresnel_transmission(n1k, n2k, cos_i, cos_t_k, t_s_k, t_p_k);
+        MuellerMatrix::fresnel_transmission(n1k, n2k, cos_i, cos_t_k, t_perp_k, t_par_k);
     let incident_k =
         if entering_anisotropic && let Some((cos_2psi_x, sin_2psi_x)) = entry_mode_azimuth2 {
             let i_k = incident_stokes_k.i;
@@ -164,22 +167,35 @@ pub(super) fn try_split_exit_channel(
     transmitted_intensity: f32,
 ) {
     let probe = Ray {
-        origin: hit_point + dir_k * 1e-4,
+        origin: leaf_origin(exit, hit_point, dir_k),
         dir: dir_k,
     };
+    // The light technique's weight applies to the light-sampled radiance along this
+    // channel's own direction (the whole radiance for an HDR map, the sun disc's share for the
+    // analytic sun).
+    let split_mis_weight = effective_light_mis(
+        exit.environment,
+        exit.studio.as_ref(),
+        exit.observer,
+        dir_k,
+        exit.split_mis_weight,
+    );
     if intersect_stone_soa(probe, exit.plane_soa, exit.plane_soa.len(), exit.tools).is_some() {
         // Bounded re-entry: decline to trace further (energy-loss truncation only). On a
         // concave stone this is the biggest energy risk in transport, so record it.
         #[cfg(debug_assertions)]
-        TRUNCATED_ENERGY.with(|e| e.set(e.get() + f64::from(transmitted_intensity.max(0.0))));
+        TRUNCATED_ENERGY.with(|e| {
+            e.set(e.get() + truncated_energy(transmitted_intensity, split_mis_weight));
+        });
         return;
     }
-    let env_spectral = sample_environment_channel_at(
+    let env_spectral = sample_environment_channel_at_with_basis(
         exit.environment,
         probe.origin,
         dir_k,
         lambda_k,
-        exit.studio_rig.as_ref(),
+        &exit.spectral_bases[k],
+        exit.studio.as_ref(),
         exit.observer,
     );
     // `split_mis_weight` is `1.0` outside a transmit-out event with a live incoming NEE
@@ -187,10 +203,29 @@ pub(super) fn try_split_exit_channel(
     // the unweighted addition exactly whenever no competing light-sampling technique is
     // in play.
     exit.split_radiance[k] = f32::mul_add(
-        transmitted_intensity.max(0.0) * exit.split_mis_weight,
+        transmitted_intensity.max(0.0) * split_mis_weight,
         env_spectral,
         exit.split_radiance[k],
     );
+}
+
+/// Where the probe and the environment lookup of a leaf along `dir` start: the restart offset
+/// past `hit_point`, or past the hull for a direction that runs behind the sharp facet of a
+/// rounded edge ([`leaving_origin`]).
+fn leaf_origin(exit: &ExitSplitCtx<'_>, hit_point: Vec3, dir: Vec3) -> Vec3 {
+    if exit.rounded_edges {
+        leaving_origin(hit_point, dir, exit.plane_soa)
+    } else {
+        hit_point + dir * 1e-4
+    }
+}
+
+/// The energy [`try_split_exit_channel`] drops for one declined channel: the radiance it would have
+/// added is `transmitted_intensity.max(0.0) * split_mis_weight` times the environment, so the
+/// counter carries the same weight and the white-furnace add-back restores what was lost.
+#[cfg(debug_assertions)]
+fn truncated_energy(transmitted_intensity: f32, split_mis_weight: f32) -> f64 {
+    f64::from(transmitted_intensity.max(0.0) * split_mis_weight)
 }
 
 /// The techniques that leave the gem at this event, as a channel bit mask: those whose channel is
@@ -291,12 +326,13 @@ pub(super) fn deposit_exit_leaves(
         if weight <= 0.0 {
             continue;
         }
-        let env_spectral = sample_environment_channel_at(
+        let env_spectral = sample_environment_channel_at_with_basis(
             exit.environment,
-            event.hit_point + dir * 1e-4,
+            leaf_origin(exit, event.hit_point, dir),
             dir,
             leaves.lambdas[k],
-            exit.studio_rig.as_ref(),
+            &exit.spectral_bases[k],
+            exit.studio.as_ref(),
             exit.observer,
         );
         collect.collected[k] = f32::mul_add(intensity * weight, env_spectral, collect.collected[k]);
@@ -327,11 +363,11 @@ pub(super) fn deposit_entry_leaf(
     let exit = &*event.exit;
     let env_spectral = sample_environment_channels_at_with_bases(
         exit.environment,
-        event.hit_point + leaf.dir * 1e-4,
+        leaf_origin(exit, event.hit_point, leaf.dir),
         leaf.dir,
         leaf.lambdas,
         &exit.spectral_bases,
-        exit.studio_rig.as_ref(),
+        exit.studio.as_ref(),
         exit.observer,
     );
     let scale = collect.entry_leaf_scale;
@@ -346,9 +382,33 @@ pub(super) fn deposit_entry_leaf(
 mod collect_weight_tests {
     use super::*;
     use crate::{
-        optics::raytracer::environment::sample_environment_channels_at,
+        optics::raytracer::environment::{
+            sample_environment_channel_at, sample_environment_channels_at,
+        },
         renderer::env_map::SpectralBasis,
     };
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn taking_truncated_exit_energy_clears_the_counter() {
+        let dropped = 1.25_f64;
+        TRUNCATED_ENERGY.with(|energy| energy.set(dropped));
+        assert_eq!(
+            exit_split_truncated_energy_take().to_bits(),
+            dropped.to_bits()
+        );
+        assert_eq!(
+            exit_split_truncated_energy_take().to_bits(),
+            0.0_f64.to_bits()
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn taking_truncated_exit_energy_is_const_zero_in_release() {
+        const TRUNCATED: f64 = exit_split_truncated_energy_take();
+        assert_eq!(TRUNCATED.to_bits(), 0.0_f64.to_bits());
+    }
 
     /// With every technique alive and producing the leaf, the weight is one.
     #[test]
@@ -408,12 +468,15 @@ mod collect_weight_tests {
             tray_shadow: None,
             tray_mirror: None,
             head_shadow_deg: crate::optics::raytracer::DEFAULT_HEAD_SHADOW_DEG,
+            sky_axis: glam::Vec3::Y,
         }
     }
 
-    /// The rig of [`lit_studio`]'s light pose, which a studio lookup needs prebuilt.
-    fn lit_studio_rig() -> crate::optics::studio_rig::StudioRig {
-        crate::optics::studio_rig::StudioRig::new(0.0, 0.85)
+    /// The lights of [`lit_studio`]'s light pose, which a studio lookup needs prebuilt.
+    fn lit_studio_lights() -> crate::optics::raytracer::StudioLights {
+        lit_studio()
+            .studio_lights()
+            .expect("lit_studio is a Studio environment")
     }
 
     /// Whether two leaf radiances agree to a few ULP.
@@ -428,17 +491,19 @@ mod collect_weight_tests {
         let soa = crate::simd::PlanesSoA32::from_normals_d(std::iter::empty(), 0);
         let mut split = [0.0f32; NUM_CHANNELS];
         let lambdas = [450.0f32, 470.0, 490.0, 510.0, 530.0, 550.0, 570.0, 590.0];
-        let rig = lit_studio_rig();
+        let lights = lit_studio_lights();
         let mut exit_ctx = ExitSplitCtx {
             plane_soa: &soa,
-            tools: &[],
+            tools: crate::geometry::tool::PreparedTools::none(),
             environment: lit_studio(),
-            studio_rig: Some(rig),
+            studio: Some(lights),
             observer: Vec3::ZERO,
             split_radiance: &mut split,
             enabled: true,
             compat: [u8::MAX; NUM_CHANNELS],
+            field_solve_failures: crate::optics::raytracer::FieldSolveFailures::NONE,
             split_mis_weight: 1.0,
+            rounded_edges: false,
             direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
             spectral_bases: lambdas.map(SpectralBasis::at),
         };
@@ -478,7 +543,7 @@ mod collect_weight_tests {
                 dir * 1e-4,
                 dir,
                 lambdas[k],
-                Some(&rig),
+                Some(&lights),
                 Vec3::ZERO,
             );
             let expected = if k == 5 || k == 6 {
@@ -502,17 +567,19 @@ mod collect_weight_tests {
         let soa = crate::simd::PlanesSoA32::from_normals_d(std::iter::empty(), 0);
         let mut split = [0.0f32; NUM_CHANNELS];
         let lambdas = [450.0f32, 470.0, 490.0, 510.0, 530.0, 550.0, 570.0, 590.0];
-        let rig = lit_studio_rig();
+        let lights = lit_studio_lights();
         let mut exit_ctx = ExitSplitCtx {
             plane_soa: &soa,
-            tools: &[],
+            tools: crate::geometry::tool::PreparedTools::none(),
             environment: lit_studio(),
-            studio_rig: Some(rig),
+            studio: Some(lights),
             observer: Vec3::ZERO,
             split_radiance: &mut split,
             enabled: true,
             compat: [u8::MAX; NUM_CHANNELS],
+            field_solve_failures: crate::optics::raytracer::FieldSolveFailures::NONE,
             split_mis_weight: 1.0,
+            rounded_edges: false,
             direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
             spectral_bases: lambdas.map(SpectralBasis::at),
         };
@@ -543,7 +610,7 @@ mod collect_weight_tests {
             dir * 1e-4,
             dir,
             &lambdas,
-            Some(&rig),
+            Some(&lights),
             Vec3::ZERO,
         );
         let weight = leaf_mis_weight(u8::MAX, &path_pdf, 2, u8::MAX);
@@ -566,6 +633,57 @@ mod collect_weight_tests {
         assert_eq!(untouched, [0.0f32; NUM_CHANNELS]);
     }
 
+    /// A split channel that leaves a rounded edge behind the sharp facet
+    /// sees the environment along its own direction, also on a stone with a tool cut into it.
+    /// Fails when the probe starts inside the hull and the channel is declined.
+    #[test]
+    fn a_channel_leaving_behind_the_sharp_facet_is_not_dropped() {
+        let planes = crate::geometry::cuts::StandardGemCuts::standard_round_brilliant();
+        let soa = crate::optics::raytracer::intersect::build_plane_soa(&planes);
+        let dimple = [crate::geometry::tool::ToolPrimitive::ball(
+            Vec3::new(0.0, -0.3, 0.0),
+            0.1,
+        )];
+        let tools = crate::geometry::tool::PreparedTools::new(&dimple);
+        let lambdas = [450.0f32, 470.0, 490.0, 510.0, 530.0, 550.0, 570.0, 590.0];
+        // A point on a facet, found from above, and a direction into the stone from it.
+        let above = Ray {
+            origin: Vec3::new(0.1, 3.0, 0.1),
+            dir: Vec3::NEG_Y,
+        };
+        let hit = crate::optics::raytracer::intersect_polyhedron(above, &planes)
+            .expect("the ray meets the crown");
+        let point = above.origin + hit.t * above.dir;
+        let dir = Vec3::NEG_Y;
+        let mut split = [0.0f32; NUM_CHANNELS];
+        let mut exit_ctx = ExitSplitCtx {
+            plane_soa: &soa,
+            tools: &tools,
+            environment: lit_studio(),
+            studio: Some(lit_studio_lights()),
+            observer: Vec3::ZERO,
+            split_radiance: &mut split,
+            enabled: true,
+            compat: [u8::MAX; NUM_CHANNELS],
+            field_solve_failures: crate::optics::raytracer::FieldSolveFailures::NONE,
+            split_mis_weight: 1.0,
+            rounded_edges: true,
+            direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
+            spectral_bases: lambdas.map(SpectralBasis::at),
+        };
+        try_split_exit_channel(&mut exit_ctx, point, 0, 550.0, dir, 0.5);
+        let env = sample_environment_channel_at(
+            lit_studio(),
+            leaving_origin(point, dir, &soa),
+            dir,
+            550.0,
+            Some(&lit_studio_lights()),
+            Vec3::ZERO,
+        );
+        assert!(env > 0.0, "premise: the studio is lit below");
+        assert!(close(split[0], 0.5 * env), "{} vs {}", split[0], 0.5 * env);
+    }
+
     /// The densities come back for every live channel; a channel that died stays dead.
     #[test]
     fn restore_densities_keeps_the_dead_dead() {
@@ -574,5 +692,48 @@ mod collect_weight_tests {
         now[3] = 0.0;
         restore_densities(&saved, &mut now);
         assert_eq!(now, [1.0, 2.0, 3.0, 0.0, 5.0, 6.0, 7.0, 8.0]);
+    }
+
+    /// The truncation counter weighs a declined channel by the same `split_mis_weight`
+    /// the split applies to the radiance it would have added, so the furnace add-back restores
+    /// the energy that was actually lost (a weight of one reproduces the plain intensity).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_truncation_counter_carries_the_split_mis_weight() {
+        let planes = crate::geometry::cuts::StandardGemCuts::standard_round_brilliant();
+        let soa = crate::optics::raytracer::intersect::build_plane_soa(&planes);
+        let lambdas = [450.0f32, 470.0, 490.0, 510.0, 530.0, 550.0, 570.0, 590.0];
+        // From above the table, straight down: the probe enters the stone, so the split declines.
+        let hit_point = Vec3::new(0.0, 3.0, 0.0);
+        let dir = Vec3::new(0.0, -1.0, 0.0);
+        let _ = exit_split_truncated_energy_take();
+        for (weight, intensity, expected) in [(1.0f32, 0.5f32, 0.5f64), (0.25, 0.5, 0.125)] {
+            let mut split = [0.0f32; NUM_CHANNELS];
+            let mut exit_ctx = ExitSplitCtx {
+                plane_soa: &soa,
+                tools: crate::geometry::tool::PreparedTools::none(),
+                environment: lit_studio(),
+                studio: Some(lit_studio_lights()),
+                observer: Vec3::ZERO,
+                split_radiance: &mut split,
+                enabled: true,
+                compat: [u8::MAX; NUM_CHANNELS],
+                field_solve_failures: crate::optics::raytracer::FieldSolveFailures::NONE,
+                split_mis_weight: weight,
+                rounded_edges: false,
+                direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
+                spectral_bases: lambdas.map(SpectralBasis::at),
+            };
+            try_split_exit_channel(&mut exit_ctx, hit_point, 0, 550.0, dir, intensity);
+            assert_eq!(
+                split, [0.0f32; NUM_CHANNELS],
+                "a declined channel adds no radiance"
+            );
+            let truncated = exit_split_truncated_energy_take();
+            assert!(
+                (truncated - expected).abs() < 1e-12,
+                "weight {weight}: counter {truncated}, expected {expected}"
+            );
+        }
     }
 }

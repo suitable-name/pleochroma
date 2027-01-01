@@ -6,55 +6,63 @@
 //! `detail`).
 
 use super::{
-    deps,
-    detail::{self, Selected},
+    deps, detail, page,
     pictures::{self, PictureJob, PictureLight, Slot},
+    refused,
     run::{self, Outcome, RunRequest, Tick},
-    sense_run::{self, form_or_toast, other_action_running},
-    state::{DetailCache, Level, PendingRun, RunProgress, StoredRun, move_selection, with_panel},
-    view::{self, each_model},
+    sense_run::{self, form_or_toast},
+    state::{
+        DetailCache, Landing, Origin, PanelState, PendingRun, StoredRun, next_run, next_run_id,
+        with_panel,
+    },
+    view,
 };
 use crate::{
-    MainWindow, OpticalModel, PathsModel,
+    MainWindow, OpticalModel, PathsAlone, PathsModel, PathsSection,
+    bridge::render_thread::RenderContext,
     gui::{
-        batch::pattern_score::RemoteScorer,
+        background::CancelOnDrop,
         editor::{
-            callbacks::{HistoryMove, refresh_after_renumbering_move},
             compare::{VariantSide, open_variants_compare},
-            material_lookup::{EditorMaterialLookup, resolved_gem_material},
-            trials::{self, TrialOrigin},
-            variants::save_design,
-            view::{submit_design_ghost_preview, submit_preview_replan},
+            stone_preview::{self, PreviewRequest, PreviewStatus},
+            view::reclaim_viewport_for_editor,
         },
-        render::render_hold::{self, HoldReason},
+        long_jobs::{self, JobSpec, JobTicket},
+        messages::MessageKind,
         show_toast,
         tutorial_events::raise,
+        view_modes::EditViewMode,
     },
-    settings::SettingsPersister,
 };
-use pleochroma_cut_core::explore::{ExploreResult, Path, ScoredOn, run_cache_key_on};
+use kept::{remote_scorer, restore_from_cache, show_kept, show_run};
+use pleochroma_cut_core::explore::ExploreResult;
 use pleochroma_editor::{
     explore_view::{
-        RockedPose, measured_rate, plan_apply, plan_apply_step, rocked_pose,
-        text::{SHORT_RESULT_LIMIT, family_title, path_title},
+        RockLayer, RockedPose, RunForm, RunProgress, Switch,
+        observations::{announces_finished, is_complete_run},
+        measured_rate, rocked_pose, selection_after_dismiss, selection_after_restore,
+        text::{
+            BUSY_TEXT, SHORT_RESULT_LIMIT, family_title, previewing_text, showing_layer_text,
+        },
+        visible_indices,
     },
-    guide::solving_events::{PATHS_APPLIED, PATHS_FINISHED, PATHS_PREVIEWED},
-    trials::{RunFigures, TrialPattern},
+    guide::{
+        InspectorTab,
+        solving_events::{PATHS_FINISHED, PATHS_PREVIEWED},
+    },
+    long_jobs::LongJob,
+    material_lookup::design_stone_material,
+    stone_preview::PreviewOwner,
 };
 use slint::ComponentHandle;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
-/// The "Optimize" tab of the inspector.
-const OPTIMIZE_TAB: i32 = 2;
+/// The kept runs and how a finished one comes on screen.
+mod kept;
 
-/// Said when a path is applied to a design that changed since the run.
-const STALE_TEXT: &str = "The design changed since this run. Explore Paths again to apply a path.";
-
-/// Said when a card or a step of "Apply up to Here" is no longer in the shown result.
-const GONE_TEXT: &str = "That path or step is no longer in the result.";
-
-/// Said when the editor state is borrowed by something else.
-const BUSY_TEXT: &str = "The editor is busy. Try again in a moment.";
+pub(super) use kept::filed_key;
+#[cfg(test)]
+pub(super) use kept::{FreshRequest, kept_fresh_run, kept_run};
 
 // ---------------------------------------------------------------------------------------------
 // The mode
@@ -62,75 +70,32 @@ const BUSY_TEXT: &str = "The editor is busy. Try again in a moment.";
 
 /// The Paths view was picked (the segment or the Simple button): the Optimize tab's other view
 /// goes away, and the last result of an unchanged design shows at once.
-pub(super) fn mode_changed(ui: &MainWindow) {
-    crate::gui::commands::show_optimize_search_view(ui);
+fn mode_changed(ui: &MainWindow) {
+    crate::gui::commands::leave_tune_view(ui);
     // The narrow stack shows the cards first: the changes fold is closed.
-    each_model(ui, |model| {
-        if model.get_cover_layout() {
-            model.set_changes_open(false);
-        }
-    });
+    let model = ui.global::<PathsModel>();
+    if model.get_cover_layout() {
+        model.set_changes_open(false);
+    }
     restore_from_cache(ui);
-    view::push_all(ui);
+    page::cards_changed(ui, true);
 }
 
-/// Opens the Paths view from outside (a Check, the Optimize offer).
+/// Opens the Paths view from outside (a Check, the Optimize offer, the palette).
 pub(super) fn open_paths(ui: &MainWindow) {
-    crate::gui::commands::show_inspector_tab(ui, OPTIMIZE_TAB);
-    each_model(ui, |model| model.set_active(true));
+    crate::gui::commands::show_inspector_tab(ui, InspectorTab::Optimize);
+    show_paths_view(ui);
+}
+
+/// Makes Paths the view of the Optimize tab.
+pub(super) fn show_paths_view(ui: &MainWindow) {
+    ui.global::<PathsModel>().set_active(true);
     mode_changed(ui);
 }
 
-/// Shows the stored run of the open design and form, when one is kept and nothing shows.
-fn restore_from_cache(ui: &MainWindow) {
-    if with_panel(|panel| !panel.levels.is_empty() || panel.busy()) {
-        return;
-    }
-    let Some(deps) = deps() else {
-        return;
-    };
-    let Some(form) = form_or_toast(ui) else {
-        return;
-    };
-    let Some((design, generation)) = deps.open_design() else {
-        return;
-    };
-    let custom = deps.custom_materials();
-    let mut selection = design.material.clone();
-    let _ = pleochroma_editor::optimize_view::default_optimize_material_ri(
-        &design,
-        &mut selection,
-        &custom,
-    );
-    let gem = resolved_gem_material(&selection, &EditorMaterialLookup::new(&custom));
-    // The render server's key first, then this computer's: a run that fell back to this computer
-    // was stored under the place that really scored it.
-    let mut places = Vec::new();
-    if let Some(remote) = remote_scorer() {
-        places.push(ScoredOn::Worker(remote.server_name().to_owned()));
-    }
-    places.push(ScoredOn::ThisComputer);
-    let (config, options) = (form.config(), form.options());
-    let found = places.iter().find_map(|place| {
-        let key = run_cache_key_on(&design, &gem, &config, &options, place);
-        with_panel(|panel| panel.cache.get(key))
-    });
-    let Some(run) = found else {
-        return;
-    };
-    with_panel(|panel| {
-        panel.levels = vec![Level::new(run, "")];
-        panel.generation = generation;
-        panel.detail = DetailCache::default();
-    });
-    start_pictures(ui);
-}
-
-/// The render server as the final scorer, when one is set.
-fn remote_scorer() -> Option<Arc<RemoteScorer>> {
-    let persister = SettingsPersister::installed_for_this_thread()?;
-    let settings = persister.snapshot().settings;
-    RemoteScorer::from_endpoint(settings.remote.as_ref()).map(Arc::new)
+/// Takes the Paths view off the Optimize tab.
+pub(super) fn leave_paths_view(ui: &MainWindow) {
+    ui.global::<PathsModel>().set_active(false);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -140,34 +105,51 @@ fn remote_scorer() -> Option<Arc<RemoteScorer>> {
 /// "Explore Paths" and "Explore Further": starts a run from the open design, or from the path
 /// `further` names.
 pub(super) fn start_run(ui: &MainWindow, further: Option<(Arc<StoredRun>, usize)>) {
+    if let Some(form) = form_or_toast(ui) {
+        start_run_with(ui, &form, further);
+    }
+}
+
+/// Starts a run with `form`. `true` when it began, or when its kept result is on screen.
+pub(super) fn start_run_with(
+    ui: &MainWindow,
+    form: &RunForm,
+    further: Option<(Arc<StoredRun>, usize)>,
+) -> bool {
     let Some(deps) = deps() else {
-        return;
+        return false;
     };
-    if with_panel(|panel| panel.busy()) {
-        return;
+    // A run and a look of this panel hold the job too, so a press while one works says why.
+    if let Some(reason) = long_jobs::refusal(LongJob::DesignPaths) {
+        show_toast(ui, &reason, MessageKind::Info);
+        return false;
     }
-    if let Some(reason) = other_action_running(ui) {
-        show_toast(ui, &reason, "info");
-        return;
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return false;
     }
-    let Some(form) = form_or_toast(ui) else {
-        return;
+    let (Some((open, _)), Some(origin)) = (deps.open_design(), deps.origin()) else {
+        show_toast(ui, BUSY_TEXT, MessageKind::Info);
+        return false;
     };
-    let Some((open, generation)) = deps.open_design() else {
-        show_toast(ui, BUSY_TEXT, "info");
-        return;
-    };
+    // Explore Further goes on from what the level was made for: a level of another design, stone
+    // or document is never continued.
+    if further.is_some() && refused(ui, &deps) {
+        return false;
+    }
     let custom = deps.custom_materials();
-    let mut selection = open.material.clone();
-    let _ = pleochroma_editor::optimize_view::default_optimize_material_ri(
-        &open,
-        &mut selection,
-        &custom,
-    );
-    let gem = resolved_gem_material(&selection, &EditorMaterialLookup::new(&custom));
+    let gem = match design_stone_material(&open, &custom) {
+        Ok(stone_material) => stone_material.rendered(0.0),
+        Err(problem) => {
+            show_toast(ui, &problem.sentence(), MessageKind::Warning);
+            return false;
+        }
+    };
     let remote = remote_scorer();
     let first_level = further.is_none();
     let chain_material = further.as_ref().map(|(run, _)| (*run.material).clone());
+    let further_from = further
+        .as_ref()
+        .map(|(run, index)| Box::new(run.result.paths[*index].clone()));
     let (design, further_request, from_title) = match further {
         Some((run, index)) => {
             let path = &run.result.paths[index];
@@ -179,113 +161,121 @@ pub(super) fn start_run(ui: &MainWindow, further: Option<(Arc<StoredRun>, usize)
         }
         None => (open, None, String::new()),
     };
+    let specific_gravity = deps.gravity_of(&design);
     let pending = PendingRun {
         design: Arc::new(design.clone()),
         gem: Arc::new(gem),
+        specific_gravity,
         config: form.config(),
         options: form.options(),
         size_label: form.size.label(),
-        generation,
+        origin,
         from_title,
         first_level,
+        further_from,
     };
+    // The same design, options and seed give the same result: a kept one is shown.
+    if show_kept(ui, &pending, remote.as_deref()) {
+        return true;
+    }
     let request = RunRequest {
         design,
-        selection,
         custom,
+        specific_gravity,
         material: chain_material,
         config: pending.config,
         options: pending.options.clone(),
         remote: remote.clone(),
         further: further_request,
     };
-    begin(ui, &deps, pending, request, remote.is_some());
+    begin(ui, &deps, pending, request, remote.is_some())
 }
 
-/// Marks the panel busy, starts the worker and registers the activity.
+/// Takes the job of a run, marks the panel busy and starts the worker. A run that may not start
+/// changes nothing and answers `false`.
 fn begin(
     ui: &MainWindow,
     deps: &super::Deps,
     pending: PendingRun,
     request: RunRequest,
     on_server: bool,
-) {
+) -> bool {
+    let cancel = CancelOnDrop::new();
+    let Some(ticket) = begin_job(ui) else {
+        return false;
+    };
+    // A path previewed on the stone is taken off before any run starts,
+    // Explore Further included, so the viewport shows the real design again.
+    end_preview(ui);
+    page::back_to_paths(ui);
     if pending.first_level {
-        end_preview(ui);
         pictures::clear();
         with_panel(super::state::PanelState::drop_result);
     }
     let epoch = with_panel(|panel| {
-        panel.epoch += 1;
+        panel.epoch = next_run();
         panel.progress = RunProgress::default();
-        panel.fell_back = false;
-        panel.scoring_on_server = on_server;
-        panel.cancelling = false;
-        panel.status.clear();
+        panel.server.fell_back = false;
+        panel.server.scoring_on_server = on_server;
+        panel.in_flight.cancelling = false;
+        panel.status = None;
+        // A run replaces the cards, so an open detail page closes with them.
+        panel.detail_open = false;
         panel.run_base = None;
         panel.run_light = Some(PictureLight::capture(&deps.render_ctx));
         panel.pending = Some(pending);
+        panel.ticket = Some(ticket);
         panel.epoch
     });
-    render_hold::begin(ui, &deps.render_ctx, HoldReason::Optimize);
-    let cancel = run::spawn(ui.as_weak(), request, epoch, on_tick, on_done);
-    let activity = super::super::auto_solve::activity().map(|registry| {
-        let flag = Arc::clone(&cancel);
-        registry.start(
-            "explore",
-            "Design Paths",
-            Some(Box::new(move || {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            })),
-        )
-    });
-    with_panel(|panel| {
-        panel.cancel = Some(cancel);
-        panel.activity = activity;
-    });
+    run::spawn(
+        &ui.as_weak(),
+        request,
+        cancel.shared(),
+        epoch,
+        on_tick,
+        on_done,
+    );
+    with_panel(|panel| panel.cancel = Some(cancel));
     // A run start opens the gallery in every layout: its header carries the run line.
-    // A run replaces the cards, so an open detail page closes with them.
-    each_model(ui, |model| {
-        model.set_gallery_open(true);
-        model.set_detail_open(false);
-    });
+    ui.global::<PathsModel>().set_gallery_open(true);
     view::push_all(ui);
+    true
+}
+
+/// The job of a run, with the chip whose Cancel stops it; `None`, with the refusal told, while
+/// another job blocks it.
+fn begin_job(ui: &MainWindow) -> Option<JobTicket> {
+    let weak = ui.as_weak();
+    let spec = JobSpec::with_chip(
+        LongJob::DesignPaths,
+        "Design Paths",
+        Box::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                stop(&ui);
+            }
+        }),
+    );
+    long_jobs::begin_or_tell(ui, spec)
 }
 
 /// The ticker's report, on the UI thread.
-fn on_tick(ui: &MainWindow, epoch: u64, tick: Tick) {
-    let fraction = with_panel(|panel| {
-        if panel.epoch != epoch {
-            return None;
-        }
-        panel.progress = tick.progress;
-        if tick.gave_up || tick.progress.restarted {
-            panel.fell_back = true;
-        }
-        if let Some(base) = tick.base {
-            panel.run_base = Some(base);
-        }
-        (tick.progress.total > 0).then(|| {
-            let fraction = tick.progress.done as f32 / tick.progress.total as f32;
-            (fraction.clamp(0.0, 1.0), panel.activity)
-        })
-    });
-    if let Some((fraction, Some(id))) = fraction
-        && let Some(registry) = super::super::auto_solve::activity()
-    {
-        registry.progress(id, fraction);
+pub(super) fn on_tick(ui: &MainWindow, epoch: u64, tick: Tick) {
+    let has_base = tick.base.is_some();
+    let fraction = with_panel(|panel| panel.apply_tick(epoch, tick));
+    if let Some((fraction, Some(job))) = fraction {
+        long_jobs::progress(job, fraction);
     }
-    view::push_all(ui);
+    view::push_run(ui);
+    if has_base {
+        view::push_base(ui);
+    }
 }
 
-/// Lets the activity and the render hold go.
+/// Ends the job of the run. The ticket leaves the panel first: ending it runs Slint code.
 fn end_run_services(ui: &MainWindow) {
-    if let Some(deps) = deps() {
-        render_hold::end(ui, &deps.render_ctx, HoldReason::Optimize);
-    }
-    let activity = with_panel(|panel| panel.activity.take());
-    if let (Some(id), Some(registry)) = (activity, super::super::auto_solve::activity()) {
-        registry.finish(id);
+    let ticket = with_panel(|panel| panel.ticket.take());
+    if let Some(ticket) = ticket {
+        ticket.finish(ui);
     }
 }
 
@@ -296,107 +286,143 @@ fn on_done(ui: &MainWindow, epoch: u64, outcome: Outcome) {
             return None;
         }
         panel.cancel = None;
-        panel.cancelling = false;
-        panel.fell_back = panel.fell_back || outcome.gave_up || panel.progress.restarted;
+        panel.in_flight.cancelling = false;
+        let gave_up = matches!(&outcome, Outcome::Finished(finished) if finished.gave_up);
+        panel.server.fell_back = panel.server.fell_back || gave_up || panel.progress.restarted;
         panel.pending.take()
     });
     let Some(pending) = pending else {
         return;
     };
     end_run_services(ui);
-    let Outcome {
-        result,
-        material,
-        elapsed,
-        ..
-    } = outcome;
-    let Some(result) = result else {
-        with_panel(|panel| {
-            "That path is no longer in the result.".clone_into(&mut panel.status);
-            panel.status_tone = 2;
-            panel.progress = RunProgress::default();
-        });
+    // A result of document A is never filed under document B.
+    if let Some(now) = replaced_since(&pending) {
+        with_panel(|panel| panel.discard_replaced_run(&now));
+        let status = with_panel(|panel| panel.status_text());
+        show_toast(ui, &status, MessageKind::Warning);
         view::push_all(ui);
         return;
-    };
-    store_result(ui, &pending, result, material, elapsed.as_secs_f64());
+    }
+    match with_panel(|panel| panel.land(outcome, &pending.origin)) {
+        Landing::Show(finished) => store_result(
+            ui,
+            &pending,
+            finished.result,
+            finished.material,
+            finished.elapsed.as_secs_f64(),
+        ),
+        // "Cancelling" on the button was the answer.
+        Landing::Cancelled => view::push_all(ui),
+        Landing::Problem(text) => {
+            show_toast(ui, &text, MessageKind::Error);
+            view::push_all(ui);
+        }
+    }
+}
+
+/// The open design, when its document is another one than the run started from.
+fn replaced_since(pending: &PendingRun) -> Option<Origin> {
+    deps()
+        .and_then(|deps| deps.origin())
+        .filter(|now| !pending.origin.is_same_document(now))
+}
+
+/// The open document was replaced: every result and picture of the old
+/// one goes, and a run in flight is cancelled.
+pub(super) fn document_replaced(ui: &MainWindow) {
+    pictures::clear();
+    with_panel(|panel| {
+        panel.drop_result();
+        if let Some(cancel) = &panel.cancel {
+            cancel.cancel();
+            panel.in_flight.cancelling = true;
+        }
+    });
+    sense_run::drop_sense(ui);
+    ui.global::<PathsModel>().set_gallery_open(false);
+    view::push_all(ui);
 }
 
 /// Files a finished run, shows its cards and starts their pictures.
-fn store_result(
+pub(super) fn store_result(
     ui: &MainWindow,
     pending: &PendingRun,
     result: ExploreResult,
     material: pleochroma::optics::materials::GemMaterial,
     elapsed_seconds: f64,
 ) {
-    let key = run_cache_key_on(
-        &pending.design,
-        &pending.gem,
-        &pending.config,
-        &pending.options,
-        &result.scored_on,
-    );
+    let key = filed_key(pending, &result.scored_on);
     let light = with_panel(|panel| panel.run_light.take());
     let short = result.paths.len() < SHORT_RESULT_LIMIT;
-    let stopped = result.stopped_early;
+    let complete = is_complete_run(&result);
     let units = pending
         .config
         .budget
         .total_units_for(pending.config.tilt_rating_range_deg);
     let run = Arc::new(StoredRun {
+        id: next_run_id(),
         key,
         result: Arc::new(result),
         design: Arc::clone(&pending.design),
         material: Arc::new(material),
+        gem: Arc::clone(&pending.gem),
+        specific_gravity: pending.specific_gravity,
         size_label: pending.size_label,
         light: std::sync::Mutex::new(light),
     });
     let base = with_panel(|panel| {
-        panel.cache.insert(Arc::clone(&run));
-        if pending.first_level {
-            panel.levels = vec![Level::new(Arc::clone(&run), "")];
-        } else {
-            panel
-                .levels
-                .push(Level::new(Arc::clone(&run), &pending.from_title));
-        }
-        panel.generation = pending.generation;
-        panel.previewed = None;
-        panel.detail = DetailCache::default();
+        panel.keep_run(&run);
         panel.progress = RunProgress::default();
-        if !stopped {
+        if complete && !panel.server.fell_back {
             panel.rate = measured_rate(units, elapsed_seconds).or(panel.rate);
+        }
+        if short {
+            panel.page.set_open(PathsSection::Tried, true);
         }
         panel.run_base.take()
     });
-    let fresh = deps().is_none_or(|deps| {
-        deps.generation()
-            .is_none_or(|now| now == pending.generation)
-    });
+    // A borrowed editor state cannot say which design is open, so the result counts as not fresh.
+    let fresh = deps()
+        .and_then(|deps| deps.origin())
+        .is_some_and(|now| pending.origin.is_current(&now));
+    let news = finished_is_news(fresh, &run.result);
     if pending.first_level
         && fresh
         && let Some(base) = base
     {
-        sense_run::store(ui, pending.generation, &base);
+        sense_run::store(ui, pending.origin.generation, base);
     }
-    if short {
-        each_model(ui, |model| model.set_tried_open(true));
+    let from = if pending.first_level {
+        ""
+    } else {
+        &pending.from_title
+    };
+    // A preview started while the run worked is taken off before the new cards replace its path.
+    show_run(ui, &run, from, pending.origin.clone(), pending.first_level);
+    if news {
+        raise(ui, PATHS_FINISHED);
     }
-    start_pictures(ui);
-    view::push_all(ui);
-    raise(ui, PATHS_FINISHED);
+}
+
+/// Whether a finished run is news for the lesson: it is of the open design and has an answer.
+#[must_use]
+pub(super) const fn finished_is_news(fresh: bool, result: &ExploreResult) -> bool {
+    fresh && announces_finished(result)
 }
 
 /// "Cancel".
 pub(super) fn stop(ui: &MainWindow) {
     with_panel(|panel| {
         if let Some(cancel) = &panel.cancel {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            panel.cancelling = true;
+            cancel.cancel();
+            panel.in_flight.cancelling = true;
         }
     });
-    view::push_all(ui);
+    let job = with_panel(|panel| panel.ticket.as_ref().map(JobTicket::id));
+    if let Some(job) = job {
+        long_jobs::stopping(job);
+    }
+    view::push_run(ui);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -427,7 +453,6 @@ pub(super) fn start_pictures(ui: &MainWindow) {
         run.set_picture_light(light.clone());
         light
     });
-    mark_light_difference(&deps);
     let mut jobs = vec![PictureJob {
         slot: Slot::Base,
         design: Arc::clone(&run.design),
@@ -443,15 +468,21 @@ pub(super) fn start_pictures(ui: &MainWindow) {
             tilt_deg: pose.tilt_deg,
         });
     }
+    with_panel(PanelState::pictures_replaced);
     pictures::start(ui, &run.material, &light, &run.design, jobs);
+    // Asked after the start, which has cleared the mark of an earlier worker.
+    mark_light_difference(&deps);
 }
 
 /// Sets whether the viewport's light differs from the shown result's; `true` when it changed.
 pub(super) fn mark_light_difference(deps: &super::Deps) -> bool {
     let shown = with_panel(|panel| panel.level().map(|level| Arc::clone(&level.run)));
+    // Pictures whose worker never ran or died are offered again the same way.
     let differs = shown.is_some_and(|run| {
-        run.picture_light()
-            .is_some_and(|made| !made.same_as(&PictureLight::capture(&deps.render_ctx)))
+        pictures::worker_lost()
+            || run
+                .picture_light()
+                .is_some_and(|made| !made.same_as(&PictureLight::capture(&deps.render_ctx)))
     });
     with_panel(|panel| std::mem::replace(&mut panel.can_refresh_pictures, differs) != differs)
 }
@@ -460,29 +491,11 @@ pub(super) fn mark_light_difference(deps: &super::Deps) -> bool {
 // The cards
 // ---------------------------------------------------------------------------------------------
 
-/// Puts the real design back in the viewport.
-fn restore_viewport(ui: &MainWindow) {
-    let Some(deps) = deps() else {
-        return;
-    };
-    if let Ok(state) = deps.state.try_borrow() {
-        submit_preview_replan(
-            ui,
-            &deps.render_ctx,
-            &deps.preview_state,
-            &deps.solid_last_solved,
-            &state,
-            BTreeSet::new(),
-            false,
-        );
-    }
-}
-
-/// Ends a preview that is on the stone.
+/// Ends the preview of a path that holds the stone; another owner's preview stays. Never call
+/// it inside `with_panel`.
 pub(super) fn end_preview(ui: &MainWindow) {
-    let was = with_panel(|panel| panel.previewed.take().is_some());
-    if was {
-        restore_viewport(ui);
+    if let Some((owner @ PreviewOwner::Path { .. }, _)) = stone_preview::current(ui) {
+        stone_preview::end(ui, &owner);
     }
 }
 
@@ -493,10 +506,7 @@ pub(super) fn select(ui: &MainWindow, card: i32) {
             level.selected = card;
         }
     });
-    if ui.global::<PathsModel>().get_detail_open() {
-        detail::fill(ui);
-    }
-    view::push_all(ui);
+    page::cards_changed(ui, false);
 }
 
 /// "Preview" of a card, a toggle.
@@ -505,212 +515,48 @@ pub(super) fn preview(ui: &MainWindow, card: i32) {
         return;
     };
     let path = &selected.run.result.paths[selected.path_index];
-    if with_panel(|panel| panel.previewed) == Some(path.id) {
-        end_preview(ui);
+    let owner = PreviewOwner::Path {
+        run: selected.run.id,
+        path: path.id,
+    };
+    if stone_preview::status_of(ui, &owner) != PreviewStatus::Off {
+        stone_preview::end(ui, &owner);
         view::push_all(ui);
         return;
     }
-    let Some(deps) = deps() else {
-        return;
-    };
-    if !submit_design_ghost_preview(ui, &deps.render_ctx, &deps.preview_state, &path.design) {
-        show_toast(ui, "The preview could not be started.", "error");
-        return;
-    }
-    with_panel(|panel| panel.previewed = Some(path.id));
-    view::push_all(ui);
-    raise(ui, PATHS_PREVIEWED);
-}
-
-/// "Compare…": the base and the path in the Compare window.
-pub(super) fn compare(ui: &MainWindow, card: i32) {
-    let Some(selected) = detail::path_for_card(card) else {
-        return;
-    };
-    let path = &selected.run.result.paths[selected.path_index];
-    open_variants_compare(
+    // A refusal is told by the preview itself.
+    let shown = stone_preview::show(
         ui,
-        VariantSide {
-            design: (*selected.run.design).clone(),
-            label: "Your design".to_owned(),
-        },
-        VariantSide {
+        PreviewRequest {
+            owner,
             design: path.design.clone(),
-            label: detail::title_of(&selected),
+            reveal: true,
         },
     );
-}
-
-/// "Apply": one undo step, with the design before and the path kept as trials.
-pub(super) fn apply(ui: &MainWindow, card: i32) {
-    let Some(selected) = detail::path_for_card(card) else {
-        return;
-    };
-    apply_selected(ui, &selected, None);
-}
-
-/// "Apply up to Here": the design after step `step` (from 1) as one undo step.
-///
-/// Built like [`apply`]. A card with no result behind it ends at once, as with the card's other
-/// buttons; a step that is not in its path only says so.
-pub(super) fn apply_step(ui: &MainWindow, card: i32, step: i32) {
-    let Some(selected) = detail::path_for_card(card) else {
-        return;
-    };
-    let steps = selected.run.result.paths[selected.path_index].steps.len();
-    match usize::try_from(step) {
-        Ok(number) if (1..=steps).contains(&number) => {
-            apply_selected(ui, &selected, Some(number));
-        }
-        _ => show_toast(ui, GONE_TEXT, "warning"),
-    }
-}
-
-/// The title of the path of `path` up to step `step` (from 1), as its card would read.
-#[must_use]
-fn title_up_to(path: &Path, step: usize) -> String {
-    let later = path.steps.len().saturating_sub(step);
-    let kept = path.chain.len().saturating_sub(later);
-    let family = path
-        .steps
-        .get(step.saturating_sub(1))
-        .map_or(path.family, |kept_step| kept_step.family);
-    path_title(&path.chain[..kept], family)
-}
-
-/// Applies the path of `selected`, or its design after step `step` (from 1, in range).
-fn apply_selected(ui: &MainWindow, selected: &Selected, step: Option<usize>) {
-    let Some(deps) = deps() else {
-        return;
-    };
-    let path = &selected.run.result.paths[selected.path_index];
-    let Ok(mut state) = deps.state.try_borrow_mut() else {
-        show_toast(ui, BUSY_TEXT, "info");
-        return;
-    };
-    if state.current_generation() != with_panel(|panel| panel.generation) {
-        show_toast(ui, STALE_TEXT, "warning");
-        return;
-    }
-    let planned = match step {
-        Some(number) => plan_apply_step(&state.design, path, number),
-        None => plan_apply(&state.design, path),
-    };
-    let plan = match planned {
-        Ok(plan) => plan,
-        Err(error) => {
-            show_toast(ui, &error.message(), "warning");
-            return;
-        }
-    };
-    let held = trials::hold(&state, plan.before_origin, None);
-    let applied = state
-        .session
-        .try_apply_mapped(plan.edit.clone(), Some(&plan.label));
-    let (change, renumbering) = match applied {
-        Ok(applied) => applied,
-        Err(error) => {
-            show_toast(
-                ui,
-                &format!("The design cannot take this path. {error}"),
-                "error",
-            );
-            return;
-        }
-    };
-    let base = selected.run.result.base.figures.clone();
-    let before = trials::record_held(ui, &state, held);
-    let after = trials::record_trial(ui, &state, plan.applied_origin, None);
-    set_trial_figures(before, &base, &base);
-    let applied_figures = step.map_or(Some(&path.figures), |number| {
-        path.steps
-            .get(number.saturating_sub(1))
-            .and_then(|kept| kept.figures.as_ref())
-    });
-    if let Some(figures) = applied_figures {
-        set_trial_figures(after, figures, &base);
-    }
-    with_panel(|panel| panel.previewed = None);
-    refresh_after_renumbering_move(
-        ui,
-        &deps.render_ctx,
-        &deps.preview_state,
-        &deps.solid_last_solved,
-        &state,
-        &HistoryMove::new(change, renumbering),
-    );
-    drop(state);
     view::push_all(ui);
-    let title = step.map_or_else(
-        || detail::title_of(selected),
-        |number| title_up_to(path, number),
-    );
-    show_toast(ui, &format!("Applied \"{title}\"."), "success");
-    raise(ui, PATHS_APPLIED);
-}
-
-/// Hands a trial the figures of the run it came from.
-fn set_trial_figures(
-    number: Option<u32>,
-    path: &pleochroma_cut_core::explore::PathFigures,
-    base: &pleochroma_cut_core::explore::PathFigures,
-) {
-    if let Some(number) = number {
-        trials::set_pattern(
-            number,
-            TrialPattern::Run(Box::new(RunFigures {
-                path: path.clone(),
-                base: base.clone(),
-            })),
-        );
+    if shown {
+        let text = previewing_text(&detail::title_of(&selected));
+        page::show_picture_alone(ui, PathsAlone::Preview, &text);
+        raise(ui, PATHS_PREVIEWED);
     }
 }
 
-/// "Keep as Trial": the path's design as a trial of the open document.
-pub(super) fn keep_as_trial(ui: &MainWindow, card: i32) {
-    let Some(selected) = detail::path_for_card(card) else {
-        return;
-    };
-    let Some(deps) = deps() else {
-        return;
-    };
+/// The two sides of "Compare...": the open design, and the path of `selected`.
+pub(super) fn compare_sides(selected: &detail::Selected) -> [VariantSide; 2] {
     let path = &selected.run.result.paths[selected.path_index];
-    let Ok(state) = deps.state.try_borrow() else {
-        show_toast(ui, BUSY_TEXT, "info");
-        return;
-    };
-    let number = trials::record_design(
-        ui,
-        &state,
-        path.design.clone(),
-        None,
-        TrialOrigin::PathCandidate,
-        Some(detail::title_of(&selected)),
-    );
-    set_trial_figures(number, &path.figures, &path.base_figures);
-    drop(state);
-    show_toast(ui, "Kept as a trial.", "success");
+    [
+        VariantSide::open_design(),
+        VariantSide::fixed(path.design.clone(), detail::title_of(selected)),
+    ]
 }
 
-/// "Save as Variant…": the path's design as a variant of the open design.
-pub(super) fn save_as_variant(ui: &MainWindow, card: i32) {
+/// "Compare...": the open design and the path in the Compare window.
+pub(super) fn compare(_ui: &MainWindow, card: i32) {
     let Some(selected) = detail::path_for_card(card) else {
         return;
     };
-    let Some(deps) = deps() else {
-        return;
-    };
-    let path = &selected.run.result.paths[selected.path_index];
-    let Ok(state) = deps.state.try_borrow() else {
-        show_toast(ui, BUSY_TEXT, "info");
-        return;
-    };
-    let epoch = state
-        .design_epoch
-        .load(std::sync::atomic::Ordering::Relaxed);
-    drop(state);
-    let title = path_title(&path.chain, path.family);
-    save_design(ui, path.design.clone(), &title, "", epoch);
+    let [open, path] = compare_sides(&selected);
+    open_variants_compare(open, path);
 }
 
 /// "Explore Further" from a card.
@@ -726,29 +572,48 @@ pub(super) fn dismiss(ui: &MainWindow, card: i32) {
         return;
     };
     let id = selected.run.result.paths[selected.path_index].id;
-    if with_panel(|panel| panel.previewed) == Some(id) {
-        end_preview(ui);
-    }
+    stone_preview::end(
+        ui,
+        &PreviewOwner::Path {
+            run: selected.run.id,
+            path: id,
+        },
+    );
     with_panel(|panel| {
         if let Some(level) = panel.level_mut() {
+            // The selection follows its path id, not its position.
+            let shown: Vec<u32> = visible_indices(&level.run.result, &level.dismissed)
+                .into_iter()
+                .map(|index| level.run.result.paths[index].id.0)
+                .collect();
+            level.selected = selection_after_dismiss(&shown, level.selected, id.0);
             level.dismissed.insert(id.0);
-            let left = selected.count.saturating_sub(1);
-            if level.selected >= 0 {
-                level.selected = move_selection(level.selected, left, 0);
-            }
         }
     });
-    view::push_all(ui);
+    page::cards_changed(ui, true);
 }
 
 /// "Show dismissed (n)".
 pub(super) fn show_dismissed(ui: &MainWindow) {
     with_panel(|panel| {
         if let Some(level) = panel.level_mut() {
+            // The selection follows its path id back into the full list.
+            let shown: Vec<u32> = visible_indices(&level.run.result, &level.dismissed)
+                .into_iter()
+                .map(|index| level.run.result.paths[index].id.0)
+                .collect();
+            let all: Vec<u32> = level
+                .run
+                .result
+                .paths
+                .iter()
+                .map(|path| path.id.0)
+                .collect();
+            level.selected = selection_after_restore(&shown, &all, level.selected);
             level.dismissed.clear();
         }
     });
-    view::push_all(ui);
+    page::cards_changed(ui, true);
 }
 
 /// The breadcrumb's "Start".
@@ -756,73 +621,58 @@ pub(super) fn breadcrumb_start(ui: &MainWindow) {
     end_preview(ui);
     with_panel(|panel| {
         panel.levels.truncate(1);
-        panel.detail = DetailCache::default();
+        panel.reset_detail(DetailCache::default());
     });
     start_pictures(ui);
-    view::push_all(ui);
+    page::cards_changed(ui, true);
 }
 
-/// "Explore Again Without Meet Points": the option off, then a new run.
+/// "Explore Again Without Meet Points": a run with the option off. The option on screen changes
+/// only when that run began, so the form names what the result was made with.
 pub(super) fn explore_again_without_meet_points(ui: &MainWindow) {
-    each_model(ui, |model| model.set_keep_meet_points(false));
-    start_run(ui, None);
-}
-
-// ---------------------------------------------------------------------------------------------
-// The detail page and the live layers
-// ---------------------------------------------------------------------------------------------
-
-/// "More": the page of a card.
-pub(super) fn open_detail(ui: &MainWindow, card: i32) {
-    with_panel(|panel| {
-        if let Some(level) = panel.level_mut() {
-            level.selected = card;
-        }
-    });
-    detail::fill(ui);
-    view::push_all(ui);
-}
-
-/// "‹" and "›" on the page: `step` is -1 or 1.
-pub(super) fn step_detail(ui: &MainWindow, step: i32) {
-    let Some(now) = detail::selected() else {
+    let Some(form) = form_or_toast(ui) else {
         return;
     };
-    let next = move_selection(i32::try_from(now.card).unwrap_or(-1), now.count, step);
-    with_panel(|panel| {
-        if let Some(level) = panel.level_mut() {
-            level.selected = next;
-        }
-    });
-    detail::fill(ui);
-    view::push_all(ui);
+    let form = RunForm {
+        switches: form.switches.with(Switch::KeepMeetPoints, false),
+        ..form
+    };
+    if start_run_with(ui, &form, None) {
+        ui.global::<PathsModel>().set_keep_meet_points(false);
+        view::push_all(ui);
+    }
 }
 
-/// "Show in Live Render": the 3D tab, Ray-Traced, Optical Diagnostics on, and the layer.
-///
-/// The layers need their own look (`OpticalModel.look_at_design`): without a finished look the
-/// layer waits and the poll switches it on when the look has landed ([`super::poll`]).
+// ---------------------------------------------------------------------------------------------
+// The live layers
+// ---------------------------------------------------------------------------------------------
+
+/// The link of a weakness row: the Path-Traced view with Optical Diagnostics on and the row's
+/// layer. A library design or a job view on the picture gives it back to the open design first.
+/// The overlay looks at the design first when it has to.
 pub(super) fn show_in_live_render(ui: &MainWindow, layer: i32) {
-    crate::gui::commands::set_solid_view_mode(ui, RAY_TRACED_MODE);
+    let Some(layer) = RockLayer::from_code(layer) else {
+        return;
+    };
+    let Some(deps) = deps() else {
+        return;
+    };
+    let owner = RenderContext::lock(&deps.render_ctx).planes_owner;
+    // Before the view is set: the end of a job view brings back the view the cutter had.
+    if stone_preview::gives_the_picture_back(owner) {
+        let Ok(state) = deps.state.try_borrow() else {
+            show_toast(ui, BUSY_TEXT, MessageKind::Info);
+            return;
+        };
+        reclaim_viewport_for_editor(ui, &deps.render_ctx, &state);
+    }
+    crate::gui::commands::set_solid_view_mode(ui, EditViewMode::PathTraced.raw());
     let optical = ui.global::<OpticalModel>();
     optical.set_enabled(true);
-    if optical.get_pattern_sensed() {
-        switch_layer(ui, layer);
-    } else {
-        with_panel(|panel| panel.pending_layer = Some(layer));
-        optical.invoke_look_at_design();
-    }
+    optical.set_panel_open(true);
+    optical.invoke_show_layer(layer.code());
+    page::show_picture_alone(ui, PathsAlone::Layer, &showing_layer_text(layer));
 }
 
-/// `SolidPreviewModel.view_mode` of the Ray-Traced view.
-const RAY_TRACED_MODE: i32 = 4;
-
-/// Switches on the layer a weakness row names: 1 Viewer's Reflection, 2 Static When Rocked.
-pub(super) fn switch_layer(ui: &MainWindow, layer: i32) {
-    let optical = ui.global::<OpticalModel>();
-    match layer {
-        1 => optical.set_viewer_reflection(true),
-        2 => optical.set_static_when_rocked(true),
-        _ => {}
-    }
-}
+#[cfg(test)]
+mod tests;

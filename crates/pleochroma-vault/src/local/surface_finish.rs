@@ -4,13 +4,24 @@
 //! Read from the file's tiers (`surface`, `surface_rq_nm`, `surface_lap_deg`, `surface_aniso`,
 //! `surface_no_sweep`, `ground_alpha`, `surface_facets`) and from its `[render_effects]`
 //! (`edge_abrasion_*`). A file that sets none of them reads as the default, empty finish.
+//!
+//! A facet entry names the slot whose index is the same wheel position on the file's gear: a
+//! position at the gear is the position 0.
 
+#[cfg(feature = "sqlite")]
+use crate::model::frosting::StoredTierFrosting;
 use crate::model::surface_finish::{
     StoredEdgeAbrasion, StoredSurfaceFinish, StoredSurfaceGrade, StoredTierSurface,
 };
-use pleochroma_formats::native::{SurfaceFacetTable, TierTable, design::DesignFile};
+#[cfg(any(feature = "sqlite", test))]
+use pleochroma_formats::native::SAME_INDEX_EPSILON;
+use pleochroma_formats::native::{
+    SurfaceFacetTable, TierTable, design::DesignFile, same_wheel_position,
+};
 
-use super::native_design::{SAME_INDEX_EPSILON, parse_document};
+#[cfg(feature = "sqlite")]
+use super::native_design::frosting_of_with;
+use super::native_design::parse_document;
 
 /// The grade a tier's own keys state.
 fn tier_grade(tier: &TierTable) -> StoredSurfaceGrade {
@@ -36,36 +47,95 @@ fn facet_grade(facet: &SurfaceFacetTable) -> StoredSurfaceGrade {
     }
 }
 
-/// The surface of tier `tier`, with each facet entry named by its slot in the tier's `indices`.
-/// An entry whose position is none of the tier's `indices` names nothing and is dropped.
-fn tier_surface(position: u32, tier: &TierTable) -> StoredTierSurface {
+/// How a file's facet position is matched to a slot of the tier's `indices`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelMatch {
+    /// The editor's rule: the same position on the file's gear, where a position at the gear
+    /// is the position `0` ([`same_wheel_position`]).
+    OnGear,
+    /// The mapping before the gear was applied (plain `|a - b| < SAME_INDEX_EPSILON`). Used
+    /// only by the repair migration (`Database::migrate_gear_twin_facets`), to recognise the
+    /// rows that mapping stored and that nobody has edited since.
+    #[cfg(any(feature = "sqlite", test))]
+    Exact,
+}
+
+impl WheelMatch {
+    /// Whether the positions `a` and `b` are one facet on a wheel of `gear` teeth.
+    pub fn same(self, a: f64, b: f64, gear: f64) -> bool {
+        match self {
+            Self::OnGear => same_wheel_position(a, b, gear),
+            #[cfg(any(feature = "sqlite", test))]
+            Self::Exact => (a - b).abs() < SAME_INDEX_EPSILON,
+        }
+    }
+}
+
+/// The surface of tier `tier`, with each facet entry named by its slot in the tier's `indices`
+/// on a wheel of `gear` teeth. An entry whose position is none of the tier's `indices` names
+/// nothing and is dropped.
+///
+/// With [`WheelMatch::OnGear`] the entries are ordered by position (stable) before they are
+/// stored, so that when two land on one slot the larger position wins, as in the editor's
+/// `normalised_on_gear` (the entry at the gear beats the one at `0`). [`WheelMatch::Exact`]
+/// keeps the file's order, as the mapping did before the gear was applied.
+fn tier_surface(
+    position: u32,
+    tier: &TierTable,
+    gear: f64,
+    matching: WheelMatch,
+) -> StoredTierSurface {
     let indices = tier.indices.as_deref().unwrap_or_default();
-    let facets = tier
+    let mut named: Vec<(f64, u32, StoredSurfaceGrade)> = tier
         .surface_facets
         .iter()
         .filter_map(|facet| {
             let slot = indices
                 .iter()
-                .position(|&index| (index - facet.at).abs() < SAME_INDEX_EPSILON)?;
-            Some((u32::try_from(slot).ok()?, facet_grade(facet)))
+                .position(|&index| matching.same(index, facet.at, gear))?;
+            Some((facet.at, u32::try_from(slot).ok()?, facet_grade(facet)))
         })
         .collect();
+    if matching == WheelMatch::OnGear {
+        named.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
     StoredTierSurface {
         tier: position,
         grade: tier_grade(tier),
-        facets,
+        facets: named
+            .into_iter()
+            .map(|(_, slot, grade)| (slot, grade))
+            .collect(),
     }
+}
+
+/// The gear of `file`'s wheel as the comparison wants it.
+fn gear_of(file: &DesignFile) -> f64 {
+    f64::from(file.schedule.gear_teeth.unsigned_abs())
 }
 
 /// The surface finish `file` states: its tiers' grades by schedule position, and the edge
 /// abrasion of its render effects. Empty for a file that states none.
 #[must_use]
 pub fn surface_finish_of(file: &DesignFile) -> StoredSurfaceFinish {
+    surface_finish_with(file, WheelMatch::OnGear)
+}
+
+/// [`surface_finish_of`] with the wheel rule chosen.
+fn surface_finish_with(file: &DesignFile, matching: WheelMatch) -> StoredSurfaceFinish {
+    let gear = gear_of(file);
     let tiers = file
         .tiers
         .iter()
         .enumerate()
-        .filter_map(|(position, tier)| Some(tier_surface(u32::try_from(position).ok()?, tier)))
+        .filter_map(|(position, tier)| {
+            Some(tier_surface(
+                u32::try_from(position).ok()?,
+                tier,
+                gear,
+                matching,
+            ))
+        })
         .collect();
     let edge = file
         .render_effects
@@ -86,6 +156,38 @@ pub fn surface_finish_of(file: &DesignFile) -> StoredSurfaceFinish {
 #[must_use]
 pub fn surface_finish_of_bytes(bytes: &[u8]) -> StoredSurfaceFinish {
     parse_document(bytes).map_or_default(|file| surface_finish_of(&file))
+}
+
+/// The finish and frosting rows of one design file, mapped by both wheel rules.
+///
+/// `legacy_*` is what a build that compared positions without the gear stored, `fixed_*` what
+/// is stored now. For `Database::migrate_gear_twin_facets`, which repairs the rows of designs
+/// where the two differ and nobody has edited the rows since the import.
+#[cfg(feature = "sqlite")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct GearTwinRows {
+    /// The finish as the pre-gear mapping stored it.
+    pub legacy_finish: StoredSurfaceFinish,
+    /// The finish as the mapping stores it now.
+    pub fixed_finish: StoredSurfaceFinish,
+    /// The frosting as the pre-gear mapping stored it.
+    pub legacy_frosting: Vec<StoredTierFrosting>,
+    /// The frosting as the mapping stores it now.
+    pub fixed_frosting: Vec<StoredTierFrosting>,
+}
+
+/// Both mappings of the design file `bytes`; `None` for bytes that are not a readable design
+/// file.
+#[cfg(feature = "sqlite")]
+#[must_use]
+pub fn gear_twin_rows(bytes: &[u8]) -> Option<GearTwinRows> {
+    let file = parse_document(bytes)?;
+    Some(GearTwinRows {
+        legacy_finish: surface_finish_with(&file, WheelMatch::Exact),
+        fixed_finish: surface_finish_with(&file, WheelMatch::OnGear),
+        legacy_frosting: frosting_of_with(&file, WheelMatch::Exact),
+        fixed_frosting: frosting_of_with(&file, WheelMatch::OnGear),
+    })
 }
 
 #[cfg(test)]
@@ -200,6 +302,53 @@ pub mod tests {
         assert_eq!(c2.grade.lap_deg, Some(90.0));
         assert_eq!(c2.grade.aniso, Some(2.0));
         assert!(c2.grade.no_sweep);
+    }
+
+    fn facet_at(at: f64, surface: &str) -> SurfaceFacetTable {
+        SurfaceFacetTable {
+            at,
+            surface: Some(surface.to_string()),
+            ..SurfaceFacetTable::default()
+        }
+    }
+
+    fn graded(surface: &str) -> StoredSurfaceGrade {
+        StoredSurfaceGrade {
+            surface: Some(surface.to_string()),
+            ..StoredSurfaceGrade::default()
+        }
+    }
+
+    /// An entry named by the gear twin of an index (96 for
+    /// the zero tooth of a 96 gear) keeps its slot instead of being dropped.
+    #[test]
+    fn a_facet_named_by_the_gear_twin_of_an_index_keeps_its_slot() {
+        let file = file_of(vec![tier("C1").with_surface(SurfaceColumns {
+            facets: vec![facet_at(96.0, "Commercial")],
+            ..SurfaceColumns::default()
+        })]);
+        let finish = surface_finish_of(&file);
+        assert_eq!(finish.tiers.len(), 1);
+        assert_eq!(finish.tiers[0].facets, vec![(0, graded("Commercial"))]);
+        // The mapping before the gear dropped it.
+        assert!(surface_finish_with(&file, WheelMatch::Exact).is_empty());
+    }
+
+    /// Two entries on one wheel position keep the one at the
+    /// gear, the winner of the editor's `normalised_on_gear`, whatever their order in the file.
+    #[test]
+    fn two_entries_on_one_wheel_position_keep_the_one_at_the_gear() {
+        for entries in [
+            vec![facet_at(0.0, "Fine"), facet_at(96.0, "Commercial")],
+            vec![facet_at(96.0, "Commercial"), facet_at(0.0, "Fine")],
+        ] {
+            let file = file_of(vec![tier("C1").with_surface(SurfaceColumns {
+                facets: entries,
+                ..SurfaceColumns::default()
+            })]);
+            let finish = surface_finish_of(&file);
+            assert_eq!(finish.tiers[0].facets, vec![(0, graded("Commercial"))]);
+        }
     }
 
     #[test]

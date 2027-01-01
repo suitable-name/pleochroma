@@ -1,3 +1,8 @@
+#[path = "src/hash.rs"]
+mod hash;
+
+const NUMERICAL_PACKAGES: &str = include_str!("numerical-lock-packages.txt");
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // Source/dependency edits can relink the binary without editing this build script.
@@ -6,6 +11,7 @@ fn main() {
         "src/",
         "Cargo.toml",
         "Cargo.lock",
+        "numerical-lock-packages.txt",
         "../../Cargo.toml",
         "../../Cargo.lock",
         "../../.cargo/",
@@ -18,6 +24,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PLEOCHROMA_BUILD_REVISION");
     println!("cargo:rerun-if-env-changed=PLEOCHROMA_BUILD_DIRTY");
     build_provenance();
+    numerical_provenance();
     watch_git_identity();
 
     #[cfg(feature = "gui")]
@@ -73,6 +80,65 @@ fn build_provenance() {
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=PLEOCHROMA_BUILD_REVISION={revision}");
     println!("cargo:rustc-env=PLEOCHROMA_BUILD_DIRTY={dirty}");
+}
+
+fn numerical_provenance() {
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    if let Some(compiler) = rustc_version() {
+        println!("cargo:rustc-env=PLEOCHROMA_BUILD_RUSTC={compiler}");
+    }
+    if let Ok(target) = std::env::var("TARGET") {
+        println!("cargo:rustc-env=PLEOCHROMA_BUILD_TARGET={target}");
+    }
+    let Ok(bytes) = std::fs::read("Cargo.lock") else {
+        return;
+    };
+    let fingerprint = hash::fnv1a64(bytes.iter().copied());
+    println!("cargo:rustc-env=PLEOCHROMA_BUILD_LOCK_FNV1A64={fingerprint:016x}");
+    if let Ok(lock) = std::str::from_utf8(&bytes) {
+        let packages = numerical_versions(lock);
+        println!("cargo:rustc-env=PLEOCHROMA_BUILD_NUMERICAL_VERSIONS={packages}");
+    }
+}
+
+fn rustc_version() -> Option<String> {
+    let output = std::process::Command::new(std::env::var_os("RUSTC")?)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let output = String::from_utf8(output.stdout).ok()?;
+    output.lines().next().map(str::to_owned)
+}
+
+fn numerical_versions(lock: &str) -> String {
+    let mut name = None;
+    let mut packages = Vec::new();
+    for line in lock.lines() {
+        if line == "[[package]]" {
+            name = None;
+        } else if let Some(package) = quoted_value(line, "name = ") {
+            name = NUMERICAL_PACKAGES
+                .lines()
+                .any(|pattern| {
+                    pattern
+                        .strip_suffix('*')
+                        .map_or_else(|| package == pattern, |prefix| package.starts_with(prefix))
+                })
+                .then_some(package);
+        } else if let Some(version) = quoted_value(line, "version = ")
+            && let Some(package) = name.take()
+        {
+            packages.push(format!("{package}@{version}"));
+        }
+    }
+    packages.join(" ")
+}
+
+fn quoted_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.strip_prefix(key)?.strip_prefix('"')?.strip_suffix('"')
 }
 
 fn valid_revision(revision: &str) -> bool {

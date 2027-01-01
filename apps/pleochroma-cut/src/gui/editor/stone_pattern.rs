@@ -3,8 +3,13 @@
 //! The Color popup and the Stone tab also offer the typical zoning of the stone's species
 //! ([`typical`]), applied through the same guarded [`Port::apply`] as the Color Pattern editor.
 
+pub(super) mod on_view;
 mod typical;
 
+#[cfg(test)]
+mod tests;
+
+use crate::gui::messages::MessageKind;
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -12,34 +17,57 @@ use std::{
 };
 
 use pleochroma::optics::materials::{
-    AbsorptionUnit, CrystalSystem, GemMaterial,
+    AbsorptionUnit, GemMaterial,
     variants::{ColorVariant, TensorRank, host_rank},
 };
 use pleochroma_cut_core::{
-    CrystalAxis, MaterialSelection,
-    material::pattern::{ColorPattern, OwnColor, VARIANT_SEED_LCH, layers_across_axis},
+    CrystalAxis, Edit, MaterialSelection,
+    material::pattern::{ColorPattern, OwnColor, VARIANT_SEED_LCH},
 };
-use pleochroma_editor::material_lookup::{EditorMaterialLookup, traced_gem_material_at_width};
+use pleochroma_editor::{
+    color_pattern::{
+        own_color,
+        stone::{
+            CaptureFacts, CaptureMaterial, CaptureRefusal, DESIGN_BUSY_HINT, MATERIAL_CHANGED_HINT,
+            MATERIAL_UNKNOWN_HINT, NO_DESIGN_HINT, PREVIEW_PATTERN_HINT, STONE_CHANGED_HINT,
+            STONE_PATTERN_HINT, StoneCheck, StonePatternOpening, StoneSource, TYPICAL_STONE_CHANGED_HINT,
+            TypicalState, axis_can_lay_layers_upright, capture_refusal, seed_stone_pattern,
+            state_of, stone_pattern_apply_edit, stone_source, stone_source_refusal,
+            takes_two_colors, typical_pattern_edit,
+        },
+    },
+    lch_color::shown_stone_width_mm,
+    material_lookup::{EditorMaterialLookup, resolve_stone_material},
+};
 use slint::ComponentHandle;
 
-use super::{render_color::MaterialEdit, state::EditorState};
+pub(in crate::gui::editor) use typical::drop_request as drop_typical_request;
+
+use super::{render_color::DesignEdit, state::EditorState};
 use crate::{
     MainWindow, ViewportModel, Zoning,
     bridge::render_thread::{ColorTarget, PlanesOwner, RenderContext},
     gui::{
+        background::{Lost, Question},
         color_pattern::{
-            StonePatternOpening, open_stone_pattern, own_color, seed_stone_pattern, zone_variants,
+            open_stone_pattern, saved_zone_variants, stone_on_view_moved, zone_variants,
         },
-        rough_colour::material_zones::registered_vault,
-        show_toast,
+        optics::draft_session::DraftSession,
+        show_toast, vault_desk,
     },
 };
 
-#[derive(Clone)]
-struct DesignTarget {
-    epoch: u64,
-    generation: u64,
-    material: MaterialSelection,
+/// The open design is another one now (an edit, Undo, Redo, a jump, New, Open): the color
+/// controls and the Color Zoning card show it. Called with no borrow of the editor state held.
+pub(super) fn design_moved(ui: &MainWindow) {
+    ui.global::<ViewportModel>().invoke_render_color_refresh();
+}
+
+/// The preview's pattern changed. An edit of the design is announced by `design_moved`.
+fn refresh_preview(ui: &MainWindow, on_design: bool) {
+    if !on_design {
+        ui.global::<ViewportModel>().invoke_render_color_refresh();
+    }
 }
 
 #[derive(Clone)]
@@ -50,7 +78,10 @@ struct Target {
     /// The custom materials the design resolves its material in.
     custom: Arc<Vec<GemMaterial>>,
     width: f32,
-    design: Option<DesignTarget>,
+    /// The open design's stone, when the view shows it; `None` for a preview.
+    design: Option<StoneSource>,
+    /// The open design a preview of the editor's own stone belongs to; 0 for any other stone.
+    epoch: u64,
     pattern: Option<ColorPattern>,
 }
 
@@ -61,103 +92,181 @@ impl Target {
     /// untinted source; otherwise the stone shows its own color (a view tint included).
     fn own_material(&self) -> GemMaterial {
         match &self.design {
-            Some(design) => traced_gem_material_at_width(
-                &self.material.name,
-                &design.material.clone().with_color_pattern(None),
+            // The traced name is pinned in the selection, so the legacy index (0.0) is never
+            // read. A refusal keeps the stone's own captured material, which is the stone the
+            // pattern edit is about, not another species.
+            Some(design) => resolve_stone_material(
+                &MaterialSelection {
+                    name: Some(self.material.name.clone()),
+                    ..design.selection.clone().with_color_pattern(None)
+                },
+                0.0,
                 &EditorMaterialLookup::new(&self.custom),
-                effective_width(self.width),
             )
-            .unwrap_or_else(|| self.material.clone()),
+            .map_or_else(
+                |_| self.material.clone(),
+                |stone| stone.rendered(shown_stone_width_mm(self.width)),
+            ),
             None if self.pattern.is_some() => self.material.clone(),
             None => self.rendered.clone(),
         }
     }
 }
 
-/// The stone width a pattern is resolved at, millimeters (the default for an unset width).
-fn effective_width(width: f32) -> f64 {
-    if width > 0.0 {
-        f64::from(width)
-    } else {
-        f64::from(pleochroma::render_setup::PHYSICS_DEFAULT_STONE_WIDTH_MM)
+/// Whether a preview is still the one an edit was prepared for. Camera movement is harmless.
+fn same_target(before: &Target, now: &Target) -> bool {
+    before.width.to_bits() == now.width.to_bits()
+        && same_owner(before.owner, now.owner)
+        && before.epoch == now.epoch
+        && before.material.name == now.material.name
+        && before.pattern == now.pattern
+}
+
+/// Whether both owners hold the same preview: the editor's stone whatever its edit, else the
+/// very same owner.
+fn same_owner(a: PlanesOwner, b: PlanesOwner) -> bool {
+    matches!(
+        (a, b),
+        (PlanesOwner::Editor { .. }, PlanesOwner::Editor { .. })
+    ) || a == b
+}
+
+/// Why an edit prepared for `before` may not be applied to the stone `now`, or `None`. A
+/// design follows the shared rule; a preview, [`same_target`].
+fn stale_refusal(before: &Target, now: &Target) -> Option<&'static str> {
+    match (&before.design, &now.design) {
+        (Some(a), Some(b)) => stone_source_refusal(a, Some(b)),
+        (None, None) => (!same_target(before, now)).then_some(STONE_CHANGED_HINT),
+        _ => Some(STONE_CHANGED_HINT),
     }
 }
 
-/// Camera movement is harmless; changing the stone or its material invalidates an edit.
-fn same_target(before: &Target, now: &Target) -> bool {
-    if before.width.to_bits() != now.width.to_bits() {
-        return false;
+/// Whether the stone `expected` was left: `target` and `owner` are what the view shows now,
+/// `epoch` is the open design's.
+fn was_left(expected: &Target, target: ColorTarget, owner: PlanesOwner, epoch: u64) -> bool {
+    expected.design.as_ref().map_or_else(
+        || target == ColorTarget::Design || !owner.same_stone(expected.owner),
+        |design| target != ColorTarget::Design || design.epoch != epoch,
+    )
+}
+
+/// The sentence a chip shows for the refusal `why`: the two texts about the Color Pattern window
+/// become the chip's own.
+fn chip_refusal(why: &str) -> &str {
+    if why == STONE_CHANGED_HINT || why == MATERIAL_CHANGED_HINT {
+        TYPICAL_STONE_CHANGED_HINT
+    } else {
+        why
     }
-    match (&before.design, &now.design) {
-        (Some(a), Some(b)) => {
-            a.epoch == b.epoch
-                && a.generation == b.generation
-                && a.material == b.material
-                && before.material.name == now.material.name
-        }
-        (None, None) => {
-            before.owner == now.owner
-                && before.material.name == now.material.name
-                && before.pattern == now.pattern
-        }
-        _ => false,
+}
+
+/// The title of the pattern editor opened on the stone `target`.
+fn opening_label(target: &Target) -> String {
+    let kind = if target.design.is_some() {
+        "This Stone"
+    } else {
+        "Preview"
+    };
+    format!("{} — {kind}", target.material.name)
+}
+
+/// What `capture` reads of the stone on view, under the lock.
+struct OnView {
+    target: ColorTarget,
+    owner: PlanesOwner,
+    material: GemMaterial,
+    rendered: GemMaterial,
+    width: f32,
+    pattern: Option<ColorPattern>,
+    custom: Arc<Vec<GemMaterial>>,
+}
+
+/// The stone on view as the render context holds it, or why it cannot be edited. Whether a
+/// design is open is asked by the caller, after the lock is released.
+fn on_view(ctx: &RenderContext) -> Result<OnView, CaptureRefusal> {
+    let base = ctx.base_pattern_material();
+    let material = if ctx.material_unresolved.is_some() {
+        CaptureMaterial::Unresolved
+    } else if ctx.physics_color() {
+        CaptureMaterial::PhysicsRecipe
+    } else {
+        base.as_ref().map_or(CaptureMaterial::Unknown, |found| {
+            CaptureMaterial::Resolved(&found.name)
+        })
+    };
+    if let Some(refusal) = capture_refusal(&CaptureFacts {
+        material,
+        has_planes: !ctx.active_planes.is_empty(),
+        has_design: true,
+    }) {
+        return Err(refusal);
     }
+    let material = base.ok_or(CaptureRefusal::MaterialUnknown)?;
+    Ok(OnView {
+        target: ctx.color_target(),
+        owner: ctx.planes_owner,
+        rendered: ctx
+            .tinted_material_override()
+            .unwrap_or_else(|| material.clone()),
+        material,
+        width: ctx.stone_width_mm,
+        pattern: ctx.current_view_color_pattern().cloned(),
+        custom: Arc::clone(&ctx.custom_materials),
+    })
 }
 
 #[derive(Clone)]
 struct Port {
     state: Rc<RefCell<EditorState>>,
     ctx: Arc<Mutex<RenderContext>>,
-    edit: MaterialEdit,
+    edit: DesignEdit,
+    /// The main window's drafts: the pattern editor opens in that window.
+    drafts: DraftSession,
+    /// The newest press of Edit Zones; all copies of the port share it.
+    opening: Question,
 }
 
 impl Port {
     fn capture(&self) -> Result<Target, String> {
-        let (target, owner, material, rendered, width, pattern, custom) = {
+        let OnView {
+            target,
+            owner,
+            material,
+            rendered,
+            width,
+            pattern,
+            custom,
+        } = {
             let ctx = RenderContext::lock(&self.ctx);
-            if ctx.material_unresolved.is_some() {
-                return Err(
-                    "Resolve the stone's missing material before editing its pattern.".into(),
-                );
-            }
-            if ctx.physics_color() {
-                return Err("This material's physics recipe determines its color.".into());
-            }
-            if ctx.active_planes.is_empty() {
-                return Err("Select or open a stone first.".into());
-            }
-            let material = ctx
-                .base_pattern_material()
-                .ok_or("The stone's material could not be resolved.")?;
-            (
-                ctx.color_target(),
-                ctx.planes_owner,
-                material.clone(),
-                ctx.tinted_material_override().unwrap_or(material),
-                ctx.stone_width_mm,
-                ctx.current_view_color_pattern().cloned(),
-                Arc::clone(&ctx.custom_materials),
-            )
+            on_view(&ctx).map_err(|refusal| refusal.hint().to_owned())?
         };
         let design = if target == ColorTarget::Design {
-            let st = self
-                .state
-                .try_borrow()
-                .map_err(|_| "The design is busy. Try again in a moment.")?;
+            let st = self.state.try_borrow().map_err(|_| DESIGN_BUSY_HINT)?;
             if !st.has_design {
-                return Err("Open a design first.".into());
+                return Err(NO_DESIGN_HINT.into());
             }
-            Some(DesignTarget {
-                epoch: st.design_epoch.load(Ordering::SeqCst),
-                generation: st.generation.load(Ordering::SeqCst),
-                material: st.design.material.clone(),
-            })
+            Some(
+                stone_source(
+                    &st.design,
+                    &custom,
+                    st.design_epoch.load(Ordering::SeqCst),
+                )
+                .ok_or(MATERIAL_UNKNOWN_HINT)?,
+            )
         } else {
             None
         };
         let pattern = design
             .as_ref()
-            .map_or(pattern, |d| d.material.color_pattern_override.clone());
+            .map_or(pattern, |d| d.selection.color_pattern_override.clone());
+        let epoch = match (owner, &design) {
+            (PlanesOwner::Editor { .. }, None) => {
+                let st = self.state.try_borrow().map_err(|_| DESIGN_BUSY_HINT)?;
+                st.design_epoch.load(Ordering::SeqCst)
+            }
+            (PlanesOwner::Editor { .. }, Some(source)) => source.epoch,
+            _ => 0,
+        };
         Ok(Target {
             owner,
             material,
@@ -165,62 +274,128 @@ impl Port {
             custom,
             width,
             design,
+            epoch,
             pattern,
         })
     }
 
+    /// The stone on view, when it is still the one `expected` was captured from.
+    fn current(&self, expected: &RefCell<Target>) -> Result<Target, String> {
+        let now = self.capture()?;
+        if let Some(refusal) = stale_refusal(&expected.borrow(), &now) {
+            return Err(refusal.to_owned());
+        }
+        if !RenderContext::lock(&self.ctx).matches_pattern_material(&expected.borrow().material) {
+            return Err(MATERIAL_CHANGED_HINT.to_owned());
+        }
+        Ok(now)
+    }
+
+    /// Whether the stone `expected` can still take a pattern; `None` while the design is being
+    /// edited, when it cannot be told.
+    fn still_there(&self, expected: &RefCell<Target>) -> Option<Result<(), String>> {
+        if self.state.try_borrow().is_err() {
+            return None;
+        }
+        Some(self.current(expected).map(|_| ()))
+    }
+
+    /// Puts `pattern` on the stone `expected` (`None`: removes it). `false` when the stone
+    /// already had it: nothing was edited.
     fn apply(
         &self,
         expected: &RefCell<Target>,
         pattern: Option<ColorPattern>,
-    ) -> Result<(), String> {
-        let now = self.capture()?;
-        if !same_target(&expected.borrow(), &now) {
-            return Err(
-                "The stone or its material changed. Reopen Color Pattern for the current stone."
-                    .into(),
-            );
-        }
-        if !RenderContext::lock(&self.ctx).matches_pattern_material(&expected.borrow().material) {
-            return Err("The material changed. Reopen Color Pattern for the current stone.".into());
-        }
-        if let Some(pattern) = &pattern {
-            pleochroma_cut_core::material::pattern::apply_color_pattern(
-                now.material.clone(),
-                pattern,
-                f64::from(now.width),
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        if let Some(design) = &now.design {
-            let next = design.material.clone().with_color_pattern(pattern);
-            (self.edit)(&|current| (current != &next).then(|| next.clone()))?;
+    ) -> Result<bool, String> {
+        let now = self.current(expected)?;
+        let changed = if now.design.is_some() {
+            let edit = {
+                let st = self.state.try_borrow().map_err(|_| DESIGN_BUSY_HINT)?;
+                stone_pattern_apply_edit(&st.design, &now.material, pattern, f64::from(now.width))?
+            };
+            self.edit_design(edit)?
         } else {
-            RenderContext::lock(&self.ctx).set_view_color_pattern(pattern)?;
-        }
+            let changed = now.pattern != pattern;
+            if changed {
+                RenderContext::lock(&self.ctx).set_view_color_pattern(pattern)?;
+            }
+            changed
+        };
         // Repeated Apply in the same window is allowed, but an unrelated edit is not.
+        *expected.borrow_mut() = self.capture()?;
+        Ok(changed)
+    }
+
+    /// Applies a species' typical `pattern` to the stone `expected`. On a design a
+    /// Watermelon's Crystal Axis through the table is part of the same undo step, and a
+    /// refused axis leaves the pattern off too; a preview takes the pattern alone.
+    fn apply_typical_pattern(
+        &self,
+        expected: &RefCell<Target>,
+        pattern: ColorPattern,
+    ) -> Result<(), String> {
+        let now = self.current(expected)?;
+        if now.design.is_none() {
+            return self.apply(expected, Some(pattern)).map(|_| ());
+        }
+        let edit = {
+            let st = self.state.try_borrow().map_err(|_| DESIGN_BUSY_HINT)?;
+            typical_pattern_edit(&st.design, &now.custom, pattern)?
+        };
+        self.edit_design(edit)?;
         *expected.borrow_mut() = self.capture()?;
         Ok(())
     }
 
+    /// Applies `edit` to the open design; `false` when there is nothing to apply.
+    fn edit_design(&self, edit: Option<Edit>) -> Result<bool, String> {
+        let Some(edit) = edit else {
+            return Ok(false);
+        };
+        (self.edit)(edit)?;
+        Ok(true)
+    }
+
+    /// Whether the stone `expected` is not the one on view any more. A state that is held
+    /// answers `false`: the apply then says that the design is busy.
+    fn left_behind(&self, expected: &Target) -> bool {
+        let (target, owner) = {
+            let ctx = RenderContext::lock(&self.ctx);
+            (ctx.color_target(), ctx.planes_owner)
+        };
+        let Ok(st) = self.state.try_borrow() else {
+            return false;
+        };
+        was_left(expected, target, owner, st.design_epoch.load(Ordering::SeqCst))
+    }
+
     fn present(&self, ui: &MainWindow) {
+        #[cfg(feature = "ui-harness")]
+        crate::harness_support::note_stone_card_refresh();
         let zoning = ui.global::<Zoning>();
         match self.capture() {
             Ok(target) => {
                 zoning.set_stone_pattern_enabled(true);
                 zoning.set_stone_pattern_overridden(target.pattern.is_some());
-                zoning.set_stone_pattern_hint(if target.design.is_some() {
-                    "Color zones for this stone. Saved with the design; Undo restores the previous pattern."
-                } else {
-                    "Preview only. Open the design for editing before editing zones to save them with the design."
-                }.into());
-                typical::push(&zoning, &typical::state_of(&target));
+                zoning.set_stone_pattern_hint(
+                    if target.design.is_some() {
+                        STONE_PATTERN_HINT
+                    } else {
+                        PREVIEW_PATTERN_HINT
+                    }
+                    .into(),
+                );
+                typical::push(
+                    &zoning,
+                    &state_of(&target.material.name, target.pattern.as_ref()),
+                );
                 // The Stone tab compares the axis tilt itself, so the hint follows the axis
                 // controls without another refresh.
-                zoning.set_pattern_layers_across_axis(
-                    target.pattern.as_ref().is_some_and(layers_across_axis),
-                );
-                zoning.set_material_axis_tilt_deg(crate::gui::render::inclusion_effects::narrow(
+                zoning.set_pattern_layers_across_axis(axis_can_lay_layers_upright(
+                    target.pattern.as_ref(),
+                    &target.material,
+                ));
+                zoning.set_material_axis_tilt_deg(pleochroma_editor::structure_card::narrow(
                     CrystalAxis::from_direction(target.material.c_axis.as_dvec3()).tilt_deg(),
                 ));
             }
@@ -228,10 +403,11 @@ impl Port {
                 zoning.set_stone_pattern_enabled(false);
                 zoning.set_stone_pattern_overridden(false);
                 zoning.set_stone_pattern_hint(message.into());
-                typical::push(&zoning, &typical::TypicalState::default());
+                typical::push(&zoning, &TypicalState::default());
                 zoning.set_pattern_layers_across_axis(false);
             }
         }
+        stone_on_view_moved(&self.drafts, &self.ctx);
     }
 
     /// The pattern `material` would have as a Uniform seed, for the stone `width` millimeters
@@ -267,83 +443,92 @@ impl Port {
         let choice = target
             .design
             .as_ref()
-            .and_then(|design| design.material.color_variant_override.as_ref());
+            .and_then(|design| design.selection.color_variant_override.as_ref());
         Ok(own_color(&own_material, choice, variants, seed_lch, width))
     }
 
-    /// The design of the stone the viewport shows, for the Color Pattern window's Stone view: the
-    /// editor's own design while it owns the viewport (also when the pattern is only a view tint,
-    /// as for a guessed material), or a Library row's design when the row has a design file. A
-    /// row with only an angle table has placeholder depths, and a render job or the built-in
-    /// placeholder cut is not a design, so those give `None` and the window shows the Slice.
-    fn shown_design(&self, owner: PlanesOwner) -> Option<pleochroma_cut_core::Design> {
-        match owner {
-            PlanesOwner::Editor { .. } => {
-                let st = self.state.try_borrow().ok()?;
-                st.has_design.then(|| st.design.clone())
-            }
-            PlanesOwner::Catalogue { entry_id } => {
-                let vault = registered_vault()?;
-                // One row and one parse, once when the window opens.
-                let full = pleochroma_vault::db::sqlite::Database::with_read_connection_for(
-                    crate::gui::db_path().as_deref(),
-                    &vault,
-                    |database| database.get_diagram_full(entry_id),
-                )
-                .ok()??;
-                let loaded = super::loading::design_from_full_record(&full).ok()?;
-                (!loaded.used_placeholder).then_some(loaded.design)
-            }
-            PlanesOwner::Builtin | PlanesOwner::Job { .. } => None,
+    /// Captures the stone and asks the library for the saved colors of its material. The
+    /// editor opens when they are here. The error is the sentence why the stone cannot be
+    /// captured or seeded; nothing is asked then.
+    fn open(&self, ui: &MainWindow) -> Result<(), String> {
+        let target = self.capture()?;
+        let pattern = match &target.pattern {
+            Some(pattern) => pattern.clone(),
+            None => self.seed(&target.rendered, shown_stone_width_mm(target.width))?,
+        };
+        let asked = self.opening.ask();
+        let name = target.material.name.clone();
+        let port = self.clone();
+        vault_desk::read(
+            ui,
+            asked,
+            move |vault| vault.read(|db| saved_zone_variants(db, &name)),
+            move |ui: &MainWindow, answer| port.land_opening(ui, target, pattern, answer),
+        );
+        Ok(())
+    }
+
+    /// The library answered: opens the editor, unless the stone was left meanwhile.
+    fn land_opening(
+        &self,
+        ui: &MainWindow,
+        expected: Target,
+        pattern: ColorPattern,
+        answer: Result<Vec<ColorVariant>, Lost>,
+    ) {
+        let opened = match answer {
+            Err(lost) => Err(lost.sentence("The zones could not be opened")),
+            Ok(_) if self.left_behind(&expected) => return,
+            Ok(saved) => self.open_with(ui, expected, pattern, &saved),
+        };
+        if let Err(message) = opened {
+            show_toast(ui, &message, MessageKind::Warning);
         }
     }
 
-    fn open(&self, ui: &MainWindow) -> Result<(), String> {
-        let target = self.capture()?;
-        let shown_design = self.shown_design(target.owner);
-        let width = effective_width(target.width);
-        let pattern = if let Some(pattern) = &target.pattern {
-            pattern.clone()
-        } else {
-            self.seed(&target.rendered, width)?
-        };
+    /// Opens the editor on the stone `expected` with the cutter's `saved` colors of its
+    /// material. The error is the sentence why it cannot: the stone is another one now.
+    fn open_with(
+        &self,
+        ui: &MainWindow,
+        expected: Target,
+        pattern: ColorPattern,
+        saved: &[ColorVariant],
+    ) -> Result<(), String> {
+        let expected = RefCell::new(expected);
+        self.current(&expected)?;
+        let target = expected.borrow().clone();
+        let width = shown_stone_width_mm(target.width);
         // What the editor's typical patterns are built on; a stone whose color cannot be read
-        // back opens the editor without them being offered on the right color. The saved colors
-        // of the material come from the main window's vault.
-        let vault = registered_vault();
-        let variants = zone_variants(&target.material, vault.as_deref());
+        // back opens the editor without them being offered on the right color.
+        let variants = zone_variants(&target.material, saved);
         let own = self.own_color(&target, width, &variants).ok();
+        let label = opening_label(&target);
+        let targets_design = target.design.is_some();
         let port = self.clone();
-        let expected = RefCell::new(target.clone());
         let weak = ui.as_weak();
+        let expected = Rc::new(expected);
+        let (check_port, checked) = (self.clone(), Rc::clone(&expected));
+        let still_there: Rc<StoneCheck> = Rc::new(move || check_port.still_there(&checked));
         open_stone_pattern(
             ui,
+            &self.drafts,
             StonePatternOpening {
-                label: format!(
-                    "{} — {}",
-                    target.material.name,
-                    if target.design.is_some() {
-                        "This Stone"
-                    } else {
-                        "Preview"
-                    }
-                ),
+                label,
                 pattern,
                 stone_width_mm: width,
-                two_colors_allowed: target.material.crystal_system != CrystalSystem::Cubic
-                    && target.material.birefringence_delta.abs() > f32::EPSILON,
+                two_colors_allowed: takes_two_colors(&target.material),
                 own,
                 base_material: target.material,
-                targets_design: target.design.is_some(),
-                shown_design,
+                targets_design,
                 apply: Rc::new(move |pattern| {
-                    port.apply(&expected, Some(pattern.clone()))?;
-                    if let Some(ui) = weak.upgrade() {
-                        ui.global::<ViewportModel>().invoke_render_color_refresh();
-                        port.present(&ui);
+                    let changed = port.apply(&expected, Some(pattern.clone()))?;
+                    if changed && let Some(ui) = weak.upgrade() {
+                        refresh_preview(&ui, targets_design);
                     }
-                    Ok(())
+                    Ok(changed)
                 }),
+                still_there,
             },
         );
         Ok(())
@@ -355,19 +540,23 @@ pub(super) fn setup(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     ctx: &Arc<Mutex<RenderContext>>,
-    edit: MaterialEdit,
+    edit: DesignEdit,
+    drafts: &DraftSession,
 ) {
     let port = Port {
         state: Rc::clone(state),
         ctx: Arc::clone(ctx),
         edit,
+        drafts: drafts.clone(),
+        opening: Question::default(),
     };
     let (weak, opening) = (ui.as_weak(), port.clone());
     ui.global::<Zoning>().on_edit_stone_pattern(move || {
         if let Some(ui) = weak.upgrade()
+            && crate::gui::editor::drain_pending_edits(&ui)
             && let Err(message) = opening.open(&ui)
         {
-            show_toast(&ui, &message, "warning");
+            show_toast(&ui, &message, MessageKind::Warning);
         }
     });
     let (weak, reset) = (ui.as_weak(), port.clone());
@@ -375,14 +564,19 @@ pub(super) fn setup(
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let result = reset
-            .capture()
-            .and_then(|target| reset.apply(&RefCell::new(target), None));
-        if let Err(message) = result {
-            show_toast(&ui, &message, "warning");
+        if !crate::gui::editor::drain_pending_edits(&ui) {
+            return;
         }
-        ui.global::<ViewportModel>().invoke_render_color_refresh();
-        reset.present(&ui);
+        let result = reset.capture().and_then(|target| {
+            let on_design = target.design.is_some();
+            reset
+                .apply(&RefCell::new(target), None)
+                .map(|_| on_design)
+        });
+        match result {
+            Ok(on_design) => refresh_preview(&ui, on_design),
+            Err(message) => show_toast(&ui, &message, MessageKind::Warning),
+        }
     });
     let (weak, typical) = (ui.as_weak(), port.clone());
     ui.global::<Zoning>()
@@ -390,11 +584,14 @@ pub(super) fn setup(
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
             let Ok(index) = usize::try_from(index) else {
                 return;
             };
             if let Err(message) = typical.apply_typical(&ui, index) {
-                show_toast(&ui, &message, "warning");
+                show_toast(&ui, &message, MessageKind::Warning);
             }
         });
     let weak = ui.as_weak();
@@ -406,51 +603,3 @@ pub(super) fn setup(
     ui.global::<Zoning>().invoke_refresh_stone_pattern();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn preview(entry_id: i64) -> Target {
-        let material = GemMaterial::ametrine();
-        Target {
-            owner: PlanesOwner::Catalogue { entry_id },
-            rendered: material.clone(),
-            material,
-            custom: Arc::default(),
-            width: 7.0,
-            design: None,
-            pattern: None,
-        }
-    }
-
-    #[test]
-    fn a_preview_edit_cannot_land_on_another_stone_or_size() {
-        let before = preview(12);
-        assert!(same_target(&before, &before));
-        assert!(!same_target(&before, &preview(13)));
-        let mut resized = before.clone();
-        resized.width = 12.0;
-        assert!(!same_target(&before, &resized));
-    }
-
-    #[test]
-    fn replacing_or_editing_a_design_invalidates_its_pending_pattern() {
-        let mut before = preview(12);
-        before.owner = PlanesOwner::Editor { generation: 10 };
-        before.design = Some(DesignTarget {
-            epoch: 2,
-            generation: 10,
-            material: MaterialSelection::none(),
-        });
-        let mut now = before.clone();
-        // A delayed preview frame can change its owner stamp without changing the design.
-        now.owner = PlanesOwner::Editor { generation: 9 };
-        assert!(same_target(&before, &now));
-        now.design.as_mut().unwrap().epoch = 3;
-        assert!(!same_target(&before, &now));
-        now.design.as_mut().unwrap().epoch = 2;
-        now.design.as_mut().unwrap().generation = 11;
-        assert!(!same_target(&before, &now));
-        assert!(!same_target(&before, &preview(12)));
-    }
-}

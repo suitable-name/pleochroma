@@ -68,21 +68,6 @@ pub fn megakernel_live_source() -> Option<&'static str> {
     SOURCE.get_or_init(|| live_variant(SHADER_SRC)).as_deref()
 }
 
-/// The reference megakernel's live variant (beam residual passes): the megakernel patched with the
-/// exact-match reference edits, the signature lanes and the kept test, over the live pixel list,
-/// built once. `None` when any anchor of the reference variant or the lookup line drifted.
-#[cfg(feature = "beam")]
-#[must_use]
-pub fn reference_live_megakernel_source() -> Option<&'static str> {
-    static SOURCE: OnceLock<Option<String>> = OnceLock::new();
-    SOURCE
-        .get_or_init(|| {
-            crate::renderer::gpu::beam::reference_source::reference_kept_megakernel_for_live()
-                .and_then(|text| live_variant(&text))
-        })
-        .as_deref()
-}
-
 /// The `ew_generate` unit's live variant of the event wavefront, built once.
 #[must_use]
 pub fn event_wavefront_live_generate_source() -> Option<&'static str> {
@@ -96,26 +81,19 @@ pub fn event_wavefront_live_generate_source() -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use naga::{
-        front::wgsl,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
 
     use super::{
         LIVE_PIXEL_LOOKUP, LIVE_PIXELS_BINDING, LIVE_REDUCE_ENTRY, LIVE_REDUCE_SHADER_SRC,
         PIXEL_LOOKUP, event_wavefront_live_generate_source, live_pixels_decl, live_variant,
         megakernel_live_source,
     };
-    use crate::renderer::gpu::{event_wavefront::EwKernel, frame::SHADER_SRC};
-
-    fn validate(name: &str, source: &str) -> naga::Module {
-        let module = wgsl::parse_str(source)
-            .unwrap_or_else(|e| panic!("{name} does not parse: {}", e.emit_to_string(source)));
-        Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{name} does not validate: {}", e.emit_to_string(source)));
-        module
-    }
+    use crate::renderer::{
+        gpu::{
+            event_wavefront::EwKernel,
+            frame::{GpuReduceLiveParams, SHADER_SRC},
+        },
+        shader_validation_tests::module_cache::validated,
+    };
 
     #[test]
     fn the_shipped_units_hold_the_pixel_lookup_exactly_once() {
@@ -132,6 +110,19 @@ mod tests {
         assert!(live_variant(&twice).is_none());
     }
 
+    /// The declaration of the live list takes its binding from [`LIVE_PIXELS_BINDING`],
+    /// the one literal, so the declaration and the bindings that fill it cannot drift apart.
+    #[test]
+    fn the_live_declaration_uses_the_published_binding_constant() {
+        let decl = live_pixels_decl();
+        assert!(
+            decl.contains(&format!(
+                "@binding({LIVE_PIXELS_BINDING}) var<storage, read> live_pixels"
+            )),
+            "{decl}"
+        );
+    }
+
     #[test]
     fn the_live_variant_changes_only_the_lookup_and_adds_the_list() {
         let live = megakernel_live_source().expect("the megakernel unit holds the lookup");
@@ -146,10 +137,7 @@ mod tests {
     #[test]
     fn the_live_megakernel_reaches_the_list_and_the_plain_one_does_not() {
         let reached = |source: &str, entry: &str| -> Vec<u32> {
-            let module = validate("transport unit", source);
-            let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-                .validate(&module)
-                .expect("validated above");
+            let (module, info) = &*validated("transport unit", source);
             let index = module
                 .entry_points
                 .iter()
@@ -178,42 +166,10 @@ mod tests {
         assert_eq!(without, plain_sorted, "only the list binding is added");
     }
 
-    #[cfg(all(feature = "beam", beam_tests))]
-    #[test]
-    fn the_live_reference_megakernel_reaches_the_list_and_the_kept_buffers() {
-        use super::reference_live_megakernel_source;
-
-        let source = reference_live_megakernel_source().expect("the reference live source");
-        assert!(source.contains(LIVE_PIXEL_LOOKUP));
-        assert!(!source.contains(PIXEL_LOOKUP));
-        let module = validate("reference live megakernel", source);
-        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .expect("validated above");
-        let index = module
-            .entry_points
-            .iter()
-            .position(|ep| ep.name == "transport_main")
-            .expect("entry point exists");
-        let uses = info.get_entry_point(index);
-        let reached: Vec<u32> = module
-            .global_variables
-            .iter()
-            .filter(|(handle, _)| !uses[*handle].is_empty())
-            .filter_map(|(_, var)| var.binding.as_ref().map(|b| b.binding))
-            .collect();
-        for binding in [LIVE_PIXELS_BINDING, 210, 211, 212, 213] {
-            assert!(reached.contains(&binding), "binding {binding} not reached");
-        }
-    }
-
     #[test]
     fn the_live_event_wavefront_generate_reaches_the_list() {
         let source = event_wavefront_live_generate_source().expect("live source");
-        let module = validate("ew_generate live", source);
-        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .expect("validated above");
+        let (module, info) = &*validated("ew_generate live", source);
         let index = module
             .entry_points
             .iter()
@@ -229,12 +185,47 @@ mod tests {
 
     #[test]
     fn the_live_reduce_kernel_validates_and_has_its_entry_point() {
-        let module = validate("reduce_xyz_live.wgsl", LIVE_REDUCE_SHADER_SRC);
+        let (module, _) = &*validated("reduce_xyz_live.wgsl", LIVE_REDUCE_SHADER_SRC);
         assert!(
             module
                 .entry_points
                 .iter()
                 .any(|ep| ep.name == LIVE_REDUCE_ENTRY)
         );
+    }
+
+    /// The uniform the host writes and the struct the live reduce reads have the same fields, in
+    /// the same order, at the same offsets, and the same size.
+    #[test]
+    fn the_live_reduce_params_match_their_wgsl_struct() {
+        use std::mem::offset_of;
+        let (module, _) = &*validated("reduce_xyz_live.wgsl", LIVE_REDUCE_SHADER_SRC);
+        let (members, span) = module
+            .types
+            .iter()
+            .find_map(|(_, ty)| match &ty.inner {
+                naga::TypeInner::Struct { members, span }
+                    if ty.name.as_deref() == Some("GpuReduceLiveParams") =>
+                {
+                    Some((members, *span))
+                }
+                _ => None,
+            })
+            .expect("the kernel declares GpuReduceLiveParams");
+        let wgsl: Vec<(&str, usize)> = members
+            .iter()
+            .map(|m| (m.name.as_deref().unwrap_or_default(), m.offset as usize))
+            .collect();
+        let host = [
+            ("num_pixels", offset_of!(GpuReduceLiveParams, num_pixels)),
+            ("num_samples", offset_of!(GpuReduceLiveParams, num_samples)),
+            (
+                "sample_offset",
+                offset_of!(GpuReduceLiveParams, sample_offset),
+            ),
+            ("lost_tail", offset_of!(GpuReduceLiveParams, lost_tail)),
+        ];
+        assert_eq!(wgsl, host);
+        assert_eq!(span as usize, size_of::<GpuReduceLiveParams>());
     }
 }

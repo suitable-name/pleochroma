@@ -1,9 +1,10 @@
 // The running background activities that the status strip and command bar show.
 // `gui::editor::activity::ActivityRegistry` is the only writer of `activities` and
-// `now_ms` (`in-out` only so `ActivityRegistry::sync_model` can set them). It pushes one
-// `ActivityItem` per running action (auto-solve, Deep Solve, Optimize, Baseline compare,
-// tilt and video export, trace generation).
-import { Theme } from "../theme.slint";
+// `now_ms`. It pushes one
+// `ActivityItem` per running action. Every long-running action registers there while it
+// runs: inside the editor through `start` or the job ticket (`long_jobs::JobTicket`), from
+// elsewhere through `ActivityModel.start_external`. The model is changed in place: a row
+// keeps its identity while its activity runs, and the clock never touches the rows.
 
 // One running, or just-finished (until the next sync removes it), background operation.
 // `progress` is -1.0 when no fraction is known, otherwise in [0.0, 1.0]. `started_ms` is
@@ -11,6 +12,7 @@ import { Theme } from "../theme.slint";
 // `ActivityModel.now_ms` it gives the elapsed time: `(now_ms - started_ms) / 1000`.
 export struct ActivityItem {
     id: int,
+    // What kind of work it is ("trace"). No component shows it; tests wait for one kind.
     kind: string,
     label: string,
     progress: float,
@@ -19,9 +21,9 @@ export struct ActivityItem {
 }
 
 export global ActivityModel {
-    in-out property <[ActivityItem]> activities: [];
+    in property <[ActivityItem]> activities: [];
     // Ticked about once a second while `activities` is non-empty. See `ActivityItem.started_ms`.
-    in-out property <int> now_ms: 0;
+    in property <int> now_ms: 0;
     // True while at least one activity runs.
     out property <bool> busy: activities.length > 0;
     // Cancels the activity with this `id`. Ignored for an unknown id or one started with

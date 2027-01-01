@@ -9,7 +9,8 @@ use crate::{
         raytracer::{
             DEFAULT_HEAD_SHADOW_COSINES, EnvironmentSource, LightingPreset,
             environment::{
-                TrayMirror, TrayShadowMap, hdr_rgb_at_exposure, head_shadow_cosines,
+                LightingModel, ShadowTray, TrayMirror, TrayShadowMap, hdr_rgb_at_exposure,
+                head_shadow_cosines, rig::height_about,
                 sample_studio_environment_with_rig_shadow_tray,
                 sample_studio_environment_with_rig_spec_power_shadow_tray,
             },
@@ -29,11 +30,16 @@ enum Source<'a> {
         shadow: [f32; 2],
         rgb: Vec3,
         backdrop: f32,
+        /// The zenith of the sky (`EnvironmentSource::sky_axis`).
+        sky_axis: Vec3,
     },
     Aset {
+        /// Built about `+Y`: entry `i` is the sky at height `2 i / 1023 - 1`.
         table: Box<[Vec3; 1024]>,
         rgb: Vec3,
         backdrop: f32,
+        /// The zenith of the sky; the table is read at the height about it.
+        sky_axis: Vec3,
     },
     /// An HDR map at the scene's exposure, turned by `rotation` (`EnvironmentSource::HdrMap`).
     Hdr {
@@ -74,11 +80,16 @@ pub enum WhittedGpuEnv<'a> {
         tray_shadow: Option<&'a TrayShadowMap>,
         /// The glossy tray (`wt_floor` on the device); `None` for a matte tray.
         tray_mirror: Option<TrayMirror>,
+        /// The zenith of the sky (`wt.sky_axis` on the device).
+        sky_axis: Vec3,
     },
     Aset {
+        /// Built about `+Y`; the kernel reads it at the height about `sky_axis`.
         table: &'a [Vec3; 1024],
         rgb: Vec3,
         backdrop: f32,
+        /// The zenith of the sky (`wt.sky_axis` on the device).
+        sky_axis: Vec3,
     },
     /// The map's texels (uploaded as they are), the exposure the kernel scales them by and the
     /// map's yaw (the kernel rotates the lookup direction into the map frame).
@@ -102,6 +113,7 @@ impl<'a> WhittedEnv<'a> {
                 shadow,
                 rgb,
                 backdrop,
+                sky_axis,
             } => WhittedGpuEnv::Studio {
                 preset: *preset,
                 exposure: *exposure,
@@ -111,15 +123,18 @@ impl<'a> WhittedEnv<'a> {
                 backdrop: *backdrop,
                 tray_shadow: self.tray_shadow.as_deref(),
                 tray_mirror: self.mirror,
+                sky_axis: *sky_axis,
             },
             Source::Aset {
                 table,
                 rgb,
                 backdrop,
+                sky_axis,
             } => WhittedGpuEnv::Aset {
                 table,
                 rgb: *rgb,
                 backdrop: *backdrop,
+                sky_axis: *sky_axis,
             },
             Source::Hdr {
                 map,
@@ -179,9 +194,9 @@ impl<'a> WhittedEnv<'a> {
             } => {
                 let rig = StudioRig::new(light_yaw, light_pitch);
                 let rgb = illuminant_rgb(environment);
+                let sky_axis = environment.sky_axis();
                 if preset == LightingPreset::Aset {
                     let table = Box::new(std::array::from_fn(|row| {
-                        #[expect(clippy::cast_precision_loss, reason = "table index is below 1024")]
                         let y = (row as f32 / 1023.0).mul_add(2.0, -1.0);
                         // Operation order mirrors the WGSL twin in `00_bindings.wgsl`; the square
                         // is a separate binding so clippy does not suggest a fused multiply-add.
@@ -197,8 +212,11 @@ impl<'a> WhittedEnv<'a> {
                                 exposure,
                                 &rig,
                                 Vec3::ZERO,
-                                DEFAULT_HEAD_SHADOW_COSINES,
-                                backdrop,
+                                ShadowTray {
+                                    shadow: DEFAULT_HEAD_SHADOW_COSINES,
+                                    tray: backdrop,
+                                    sky_axis: Vec3::Y,
+                                },
                             )
                         })
                     }));
@@ -206,6 +224,7 @@ impl<'a> WhittedEnv<'a> {
                         table,
                         rgb,
                         backdrop,
+                        sky_axis,
                     }
                 } else {
                     Source::Studio {
@@ -215,6 +234,7 @@ impl<'a> WhittedEnv<'a> {
                         shadow: head_shadow_cosines(head_shadow_deg),
                         rgb,
                         backdrop,
+                        sky_axis,
                     }
                 }
             }
@@ -242,6 +262,43 @@ impl<'a> WhittedEnv<'a> {
         self.mirror
     }
 
+    /// The HDR map this sampler reads and the turn it is looked up under, when it is an HDR
+    /// environment. The frosted quadrature draws directions from the map's luminance
+    /// distribution with it.
+    pub(super) fn hdr_map(&self) -> Option<(&EnvironmentMap, EnvRotation)> {
+        match &self.source {
+            Source::Hdr { map, rotation, .. } => Some((map, *rotation)),
+            Source::OwnedHdr { map, rotation, .. } => Some((map.as_ref(), *rotation)),
+            _ => None,
+        }
+    }
+
+    /// An HDR environment's radiance at `dir` as the texel whose cell holds the direction, at the
+    /// scene's exposure; `None` for any other environment. The frosted quadrature weighs it
+    /// against the map's piecewise-constant sampling density, which the interpolated
+    /// [`Self::leaf`] does not match.
+    pub(super) fn hdr_texel(&self, dir: Vec3) -> Option<Vec3> {
+        let (map, rotation) = self.hdr_map()?;
+        let exposure = match &self.source {
+            Source::Hdr { exposure, .. } | Source::OwnedHdr { exposure, .. } => *exposure,
+            _ => return None,
+        };
+        Some(Vec3::from_array(hdr_rgb_at_exposure(
+            map.radiance_rgb_nearest(rotation.to_map(dir)),
+            exposure,
+        )))
+    }
+
+    /// The unit direction of the analytic sun disc, when this is the `DaylightSun` rig.
+    pub(super) fn sun_direction(&self) -> Option<Vec3> {
+        match &self.source {
+            Source::Studio { preset, rig, .. } if preset.model() == LightingModel::DaylightSun => {
+                Some(rig.key_dir)
+            }
+            _ => None,
+        }
+    }
+
     /// The same sampler with `mirror` as its glossy tray (tests only).
     #[cfg(test)]
     #[must_use]
@@ -256,9 +313,10 @@ impl<'a> WhittedEnv<'a> {
     /// ([`hdr_rgb_at_exposure`]) looked up at the direction rotated into the map's frame; the
     /// WGSL twin is `wt_hdr_at_exposure(wt_hdr(dir))`.
     ///
-    /// The ASET lookup clamps `dir.y` to `[-1, 1]`, so `y = 1` reads the last table row and
-    /// `y = -1` the first. A NaN `dir.y` reads row 0 with a NaN blend factor and so gives NaN
-    /// radiance without panicking.
+    /// The ASET lookup takes the height of `dir` about the sky axis (`dir.y` when the axis is
+    /// `+Y`) and clamps it to `[-1, 1]`, so height `1` reads the last table row and `-1` the
+    /// first. A NaN height reads row 0 with a NaN blend factor and so gives NaN radiance
+    /// without panicking.
     #[must_use]
     pub fn leaf(&self, dir: Vec3, observer: Vec3) -> Vec3 {
         match &self.source {
@@ -285,24 +343,32 @@ impl<'a> WhittedEnv<'a> {
                 shadow,
                 rgb,
                 backdrop,
+                sky_axis,
             } => {
                 // One arithmetic path for every head-shadow setting and for the lit
                 // backdrop tray (`backdrop` = its radiance at exposure 1, 0.0 = As Lit):
                 // a primary miss, a window and a reflection all call it, so they agree.
                 let geometry = sample_studio_environment_with_rig_spec_power_shadow_tray(
-                    dir, *preset, *exposure, rig, observer, 1.0, *shadow, *backdrop,
+                    dir,
+                    *preset,
+                    *exposure,
+                    rig,
+                    observer,
+                    1.0,
+                    ShadowTray {
+                        shadow: *shadow,
+                        tray: *backdrop,
+                        sky_axis: *sky_axis,
+                    },
                 );
                 *rgb * geometry
             }
-            Source::Aset { table, .. } => {
-                let position = (dir.y.clamp(-1.0, 1.0) + 1.0) * 511.5;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped table coordinate is in 0..=1023"
-                )]
-                let lower = position as usize;
-                #[expect(clippy::cast_precision_loss, reason = "table index is below 1024")]
+            Source::Aset {
+                table, sky_axis, ..
+            } => {
+                let position = (height_about(dir, *sky_axis).clamp(-1.0, 1.0) + 1.0) * 511.5;
+                // The clamped table coordinate is in 0..=1023.
+                let lower = crate::cast::f32_to_usize(position);
                 let fraction = position - lower as f32;
                 table[lower].lerp(table[(lower + 1).min(1023)], fraction)
             }
@@ -322,6 +388,7 @@ impl<'a> WhittedEnv<'a> {
             shadow,
             rgb,
             backdrop,
+            sky_axis,
         } = &self.source
             && let Some(factors) = self
                 .tray_shadow
@@ -337,8 +404,11 @@ impl<'a> WhittedEnv<'a> {
                         rig,
                         observer,
                         1.0,
-                        *shadow,
-                        (*backdrop * factor).max(f32::MIN_POSITIVE),
+                        ShadowTray {
+                            shadow: *shadow,
+                            tray: (*backdrop * factor).max(f32::MIN_POSITIVE),
+                            sky_axis: *sky_axis,
+                        },
                     )
                 }));
         }
@@ -384,6 +454,7 @@ impl<'a> WhittedEnv<'a> {
                 shadow,
                 rgb,
                 backdrop,
+                sky_axis,
             } => Source::Studio {
                 preset,
                 exposure,
@@ -391,15 +462,18 @@ impl<'a> WhittedEnv<'a> {
                 shadow,
                 rgb,
                 backdrop,
+                sky_axis,
             },
             Source::Aset {
                 table,
                 rgb,
                 backdrop,
+                sky_axis,
             } => Source::Aset {
                 table,
                 rgb,
                 backdrop,
+                sky_axis,
             },
             #[cfg(test)]
             Source::Constant(rgb) => Source::Constant(rgb),

@@ -285,7 +285,7 @@ fn releasing_the_buffers_keeps_the_encoding_and_the_output_identical() {
     assert_eq!((packet.encoding, packet.bytes.to_vec()), before);
 }
 
-/// Alternating two encodings reuses one encoder for each; none is rebuilt per frame.
+/// alternating two encodings reuses one encoder for each; none is rebuilt per frame.
 #[test]
 fn alternating_encodings_keep_one_encoder_each() {
     let policy = AdaptiveEncoderPolicy::adaptive(&PayloadEncoding::default_accept_list(), false)

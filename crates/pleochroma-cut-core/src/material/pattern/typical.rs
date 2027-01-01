@@ -313,9 +313,12 @@ static TOURMALINE: [TypicalPattern; 4] = [
     TypicalPattern::new(TemplateId::Bicolor, tourmaline_bicolor),
     TypicalPattern::new(TemplateId::Tricolor, tourmaline_tricolor),
 ];
-static AMETHYST_PATTERNS: [TypicalPattern; 2] = [
-    TypicalPattern::new(TemplateId::Sectors, amethyst_sectors),
-    TypicalPattern::new(TemplateId::Split, amethyst_split),
+/// Amethyst and citrine zone in their own hue: deeper r sectors in a paler body, and a straight
+/// split (citrine is mostly heated amethyst and keeps its sector zoning). Purple against yellow is
+/// Ametrine.
+static QUARTZ_OWN_HUE_PATTERNS: [TypicalPattern; 2] = [
+    TypicalPattern::new(TemplateId::Sectors, own_hue_sectors),
+    TypicalPattern::new(TemplateId::Split, own_hue_split),
 ];
 /// Ametrine is purple and yellow in one crystal: a straight split and the three sectors.
 static AMETRINE_PATTERNS: [TypicalPattern; 2] = [
@@ -338,7 +341,7 @@ static TOPAZ: [TypicalPattern; 1] = [TypicalPattern::new(TemplateId::Bicolor, to
 /// | Emerald | Hexagonal Banding, Core and Rim |
 /// | Other beryls (Aquamarine, Morganite, Heliodor, ...) | Core and Rim |
 /// | Tourmaline | Watermelon, Reverse Watermelon, Bicolor, Tricolor |
-/// | Amethyst | Sectors, Split |
+/// | Amethyst, Citrine | Sectors, Split |
 /// | Ametrine | Split, Sectors |
 /// | Fluorite | Banded, Tricolor |
 /// | Topaz | Bicolor |
@@ -359,8 +362,8 @@ pub fn typical_patterns(material_name: &str) -> &'static [TypicalPattern] {
         &BERYL
     } else if is("tourmaline") {
         &TOURMALINE
-    } else if is("amethyst") {
-        &AMETHYST_PATTERNS
+    } else if is("amethyst") || is("citrine") {
+        &QUARTZ_OWN_HUE_PATTERNS
     } else if is("ametrine") {
         &AMETRINE_PATTERNS
     } else if is("fluorite") {
@@ -666,7 +669,7 @@ fn tourmaline_tricolor(
     )
 }
 
-fn amethyst_sectors(own: &OwnColor, _variants: &[ColorVariant], axis: PatternAxis) -> ColorPattern {
+fn own_hue_sectors(own: &OwnColor, _variants: &[ColorVariant], axis: PatternAxis) -> ColorPattern {
     assemble(
         TemplateId::Sectors,
         axis,
@@ -674,7 +677,7 @@ fn amethyst_sectors(own: &OwnColor, _variants: &[ColorVariant], axis: PatternAxi
     )
 }
 
-fn amethyst_split(own: &OwnColor, _variants: &[ColorVariant], axis: PatternAxis) -> ColorPattern {
+fn own_hue_split(own: &OwnColor, _variants: &[ColorVariant], axis: PatternAxis) -> ColorPattern {
     recolored_with(
         template(TemplateId::Split, axis),
         [own.shade(paler), own.color()],
@@ -682,7 +685,7 @@ fn amethyst_split(own: &OwnColor, _variants: &[ColorVariant], axis: PatternAxis)
 }
 
 /// Purple and yellow halves, as the Ametrine preset has them. The stone's own color only says
-/// how many directions a color has, since citrine and ametrine are defined by the two colors.
+/// how many directions a color has, since ametrine is defined by its two colors.
 /// The amethyst and citrine variants are used when the stone has them.
 fn ametrine_split(own: &OwnColor, variants: &[ColorVariant], axis: PatternAxis) -> ColorPattern {
     // The pair is (amethyst, citrine): the purple half and the yellow half as they are.

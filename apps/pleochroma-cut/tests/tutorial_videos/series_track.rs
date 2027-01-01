@@ -102,15 +102,15 @@ pub fn region(at: Duration, rect: (f32, f32, f32, f32)) {
     });
 }
 
-/// A step begins at `at`: the two lines of the caption bar, and whether a second part of the
-/// video starts here.
-pub fn step(at: Duration, title: &str, detail: &str, cut: bool) {
+/// A step begins at `at`: the two lines of the caption bar, and whether a part of the video
+/// starts here.
+pub fn step(at: Duration, title: &str, detail: &str, opens_part: bool) {
     with_log(|log| {
         log.events.push(Event::Step {
             t: ms(at),
             title: title.to_owned(),
             detail: detail.to_owned(),
-            cut,
+            opens_part,
         });
     });
 }

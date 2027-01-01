@@ -18,7 +18,7 @@
 //!   (`target = { kind = "center_point" }`). A file that holds a share or a center point is
 //!   written as version 6, so that an older build refuses it instead of dropping the target.
 //! - Which of a tier's symmetry-generated facets are exempt from group propagation.
-//! - A real-world millimeter binding for the design's girdle diameter -- `.asc` is
+//! - A real-world millimeter binding for the design's girdle width -- `.asc` is
 //!   unitless.
 //! - A material preset and specific-gravity/refractive-index override.
 //!
@@ -56,9 +56,12 @@
 mod custom_material;
 pub mod design;
 mod fingerprint;
+#[cfg(test)]
+mod observe;
 mod schema;
 #[cfg(test)]
 mod tests;
+mod wheel;
 
 pub use custom_material::{
     ColorRecipeDto, CustomGemDataTable, CustomMaterialSnapshot, DispersionModelDto,
@@ -71,3 +74,4 @@ pub use schema::{
     HistoryTable, MaterialTable, MeetPickFacetTable, NativeMeetConstraint, NativePreformShape,
     NativeTierTarget, PreformTable, SourceTable, SurfaceColumns, SurfaceFacetTable, TierTable,
 };
+pub use wheel::{SAME_INDEX_EPSILON, same_wheel_position};

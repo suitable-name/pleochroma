@@ -4,6 +4,14 @@
 //! page, and the README can quote them.
 
 use crate::args::Topic;
+use pages_jobs::{IMAGE_COMPARE, RENDER, SAPPHIRE, TILT_VIDEO};
+use pages_metrics::METRICS;
+
+mod calibrate;
+mod pages_jobs;
+mod pages_metrics;
+#[cfg(test)]
+mod tests;
 
 const ROOT: &str = "\
 pleochroma-cli: solve, check, optimize, retarget, sweep and export faceting designs without a window.
@@ -40,8 +48,9 @@ explore takes one design, not several: pleochroma-cli explore --help.
 Options for every command:
   -h, --help     Show the page of a command (pleochroma-cli retarget --help).
   -V, --version  Show the version.
+  --licenses     Show the license of this program and of the Noto Sans font it draws text with.
   --no-update-check
-                 Do not ask GitHub for a newer release first. Without it, a newer release
+                 Do not ask GitHub for a newer release. Without it, a newer release
                  is named in one info line on standard error (never on standard output);
                  the variable PLEOCHROMA_NO_UPDATE_CHECK (any value) does the same.
   --radv-workaround on|off
@@ -56,7 +65,8 @@ Material and lighting:
   --ri N            A bare refractive index instead (a flat, non-dispersive material).
   --db FILE         A design library (facet_diagrams.sqlite), opened read-only, for its
                     custom materials.
-  --lighting NAME   daylight, incandescent, ring, spotlight, iso (or grading: the grading
+  --lighting NAME   metrics only: a second light to see the figures in (no rating follows it):
+                    daylight, incandescent, ring, spotlight, iso (or grading: the grading
                     tray, the default), tent, dome (sky, no sun), sun (sky plus direct sun),
                     tray (white tray), shop, window, illuminant-a or aset.
 
@@ -168,96 +178,9 @@ warnings. Exit code 2 when the design does not solve or does not close.
   --db FILE    A design library, for custom materials.
 ";
 
-const METRICS: &str = "\
-Usage: pleochroma-cli metrics <design>... [--material NAME | --ri N] [--tilt]
-                              [--tilt-range DEG] [--aset-grid] [--ri-range] [--pattern]
-                              [--json | --csv] [--lighting NAME]
-                              [--out FILE | --out-dir DIR] [--db FILE]
-
-Table-up windowing, brilliance, extinction, fire, scintillation, contrast and the zone
-shares, the proportions of the stone and its yield. With --tilt the tilt performance is
-averaged too: the mean over every tilt to 90 degrees on four axes (181 angles each, about a
-second and a half). --tilt-range DEG narrows the mean to the tilts up to DEG degrees from table
-up (15, 20, 30, 45, 60 or 90), as the Tilt Average Range preference does for Compare and the
-Baseline figures; the report then names the range in the tilt heading, and --json and --csv
-add it as tilt_range_deg (the last CSV column). The command line never reads the app's
-settings. Optimize, sweep and the other scoring commands always rate all tilts to 90 degrees.
-
-With --ri-range the stone is traced across refractive indices from 1.40 to 2.70 and the
-report adds the range the design works in. It prints the table of the traced steps (the
-0.05 grid and the bisection points): the index, the windowing table up, and the windowing,
-brilliance and extinction at 10 degrees of tilt, each in percent, then the low bound and the
-high bound, the range as a sheet states it, and the row at the design's own index. The high
-bound is marked uncalibrated until its thresholds are calibrated. The trace takes about 350
-pose evaluations, each in a flat material of the step's index; the design's own index (its
-material, or --ri) only picks the own row. --json adds an ri_range object with the same rows
-and bounds. With --csv the report is that table (a header line, the own row, then one
-line per step, the bounds repeated on each line) instead of the one row of figures.
-
-With --pattern the report adds the figures of the face pattern, by region: the center, the
-mid ring, the rim and the whole face. They come from one stack of 13 poses on a 64 x 64 grid
-(table up, then the stone rocked 2, 4 and 6 degrees about two axes). Per region: Bright, Viewer's
-reflection and Dark (shares of the cells table up), the light mix (High light, Low light,
-Overhead, and Light mix from 0 to 100), Static area, Flashes when rocked, Pattern size, Sparkle,
-Direction spread (degrees), Virtual facets (a count) and Overhead contrast. Face-wide it adds the
-dark pocket, the windowing at 5, 10, 15 and 20 degrees of tilt, and the pattern model version.
-It also prints both terms of Scintillation side by side: table_up_scintillation_rock_pct (the
-rock term, the figure printed as table_up_scintillation_pct) and table_up_scintillation_yaw_pct
-(the yaw term it replaced), for comparing the two. The pattern follows --lighting; the app's
-Paths ratings always use the grading tray, the default. The pattern figures are start values
-until they are calibrated. They take a few seconds. The text report prints them in their own
-blocks, --json adds them to figures, and --csv appends them as the last columns before
-tilt_range_deg. The tilt rows stay the --tilt means: --pattern adds no second tilt figure.
-The region figures are printed for two grids, the second shifted by half a cell (keys with the
-prefix pattern_grid2_), so that the sampling noise can be read off the difference. For a
-colored stone it also prints the lightness (L*) of the center, the mid ring and the rim
-(pattern_center_lightness, pattern_mid_lightness, pattern_rim_lightness); they are empty for a
-material that does not absorb light.
-
-Contrast (0 to 100) is Pleochroma's own measure: 100 times the mean difference in Blue share
-between neighboring spots of the 18 x 18 face-up grid (left-right and up-down pairs of
-spots that are both on the stone). The zone shares are the percentages of the stone's face
-whose light leaves in the red (45-75 deg), green (0-45 deg) or blue (75-90 deg) zone of the
-Contrast view (ASET-style) lighting, or goes dark. Dark is leak (out through the pavilion,
-the windowing rays) plus lost (no exit within the bounce budget, or out sideways); only
-leak corresponds to ASET leakage. The zones and Contrast do not depend on --lighting. With
---aset-grid the text report also prints the Blue share of every spot, so Contrast can be
-recomputed by hand. ASET is a registered trademark of the Gemological Institute of America,
-Inc. (GIA). Pleochroma is not affiliated with or endorsed by GIA or the American Gem Society.
-
-Without --material or --ri the design's own material is used; a design with none is scored
-with its refractive index as a flat material, and the report says so.
-
-Two girdle figures, both as a percentage of the width:
-  girdle_pct_of_width       (\"Girdle thickness\") the full height of the girdle faces, from
-                            their highest corner to their lowest. On a brilliant it includes
-                            the scallops the break facets cut, so it reads high; it is the
-                            girdle the total depth adds up with.
-  girdle_line_pct_of_width  (\"Girdle line\") the thinnest thickness at the girdle line, the
-                            corners where the girdle faces meet: the girdle the editor's
-                            verdict and the cutting sheet read. Empty (null in JSON, n/a in
-                            text) when the stone has no girdle line. It is the LAST CSV column,
-                            so scripts that read the columns by position keep working.
-
-  --material NAME   Score in this material.
-  --ri N            Score in a material of this refractive index.
-  --tilt            Also average the tilt performance (every tilt to 90 degrees, four axes).
-  --tilt-range DEG  With --tilt: average only the tilts up to DEG degrees (15, 20, 30, 45, 60
-                    or 90; default 90).
-  --ri-range        Also trace the range of refractive indices the stone works in.
-  --aset-grid       Also print the 18 x 18 Blue shares Contrast is computed from (text only).
-  --pattern         Also report the face pattern by region, the dark pocket, the windowing at
-                    small tilts and both terms of Scintillation.
-  --json | --csv    Print JSON, or a header line and one row, instead of text.
-  --lighting NAME   The light the score is taken under (default grading, the grading tray).
-  --out FILE        Write the report to FILE instead of printing it.
-  --out-dir DIR     With several designs: write each report to DIR/<name>.txt (.json, .csv).
-  --db FILE         A design library, for custom materials.
-";
-
 const VALIDATE: &str = "\
 Usage: pleochroma-cli validate <design>... [--json] [--material NAME | --ri N]
-                               [--lighting NAME] [--out FILE | --out-dir DIR] [--db FILE]
+                               [--out FILE | --out-dir DIR] [--db FILE]
 
 Lists the manufacturability warnings and the overall verdict of the desktop editor's status
 strip: Good, Check or Problem, with the reasons. Exit code 4 when the verdict is Problem,
@@ -267,9 +190,10 @@ and at least one is a Problem.
   --json            Print JSON instead of text.
   --material NAME   Judge the optics in this material instead of the design's own.
   --ri N            Judge the optics in a material of this refractive index.
-  --lighting NAME   The light the optics are measured under (default grading, the grading tray).
   --out FILE        Write the report to FILE instead of printing it.
   --out-dir DIR     With several designs: write each report to DIR/<name>.txt (.json).
+
+The optics are always measured under the grading tray, as the editor's status strip does.
   --db FILE         A design library, for custom materials.
 ";
 
@@ -278,7 +202,6 @@ Usage: pleochroma-cli optimize <design>... [--preset NAME] [--budget N] [--start
                                [--vary-anchored] [--candidates N]
                                [--keep-look [--share-tolerance X] [--share-floor X]
                                 [--share-view top|true] [--row-search] [--row-share X]]
-                               [--lighting NAME]
                                [--json] [--out FILE.psdd | --out-dir DIR] [--db FILE]
 
 Runs the Optimize tab's search on the design's own material and lists the ranked candidates.
@@ -295,7 +218,9 @@ Without --keep-look the table also says whether each candidate keeps the design'
                      starts, and --starts 1 is the plain single descent.
   --seed N           The search seed (default 0). The same inputs give the same result.
   --vary-anchored    Turn pinned (scale-reference) tiers about their girdle edges too. On by
-                     default when every tier is pinned, as in the tab.
+                     default when every tier is pinned, as in the tab. The table and the
+                     culet are never turned; with this on, their depth can follow the
+                     meets. The girdle stays.
   --candidates N     How many ranked candidates to keep, 1 to 5 (default 3).
   --keep-look        Keep the design's look: fine-tune angles only (each facet's share within a
                      fifth, rows in order, tight proportions). Off by default here, as in
@@ -311,12 +236,12 @@ Without --keep-look the table also says whether each candidate keeps the design'
                      itself. Takes two to three times as long. Needs --keep-look.
   --row-share X      Tuning: turn the row search on and set the part of the budget it may
                      spend, 0 to 0.5 (default 0.15). Needs --keep-look.
-  --lighting NAME    The light the search scores and tones under (default grading, the canonical
-                     preset: a run without --lighting is scored under the grading tray).
   --json             Print JSON instead of text.
   --out FILE         Save the best candidate as a .psdd file.
   --out-dir DIR      With several designs: save each best candidate as DIR/<name>.psdd.
   --db FILE          A design library, for custom materials.
+
+The search scores and tones under the grading tray, as the tab does: there is no --lighting.
 ";
 
 const EXPLORE: &str = "\
@@ -390,7 +315,7 @@ Usage: pleochroma-cli retarget <design>... (--material NAME | --ri N) [--mode sh
                                [--crown-follow | --crown-fraction F | --crown-ratio]
                                [--preset NAME]
                                [--range DEG] [--budget N] [--seed N] [--no-keep-look]
-                               [--girdle-allowance] [--lighting NAME]
+                               [--girdle-allowance]
                                [--json] [--out FILE.psdd | --out-dir DIR] [--db FILE]
 
 Adapts the facet angles to another material with the Retarget dialog's engine and validity
@@ -433,17 +358,19 @@ option to let one through. The design's material is set to the target in the sav
                        table and culet size and the crown-to-pavilion ratio are kept exactly; the
                        result text says which step was used. On in the dialog; off here unless
                        given, so a result that is refused without it may be valid with it.
-  --lighting NAME      The light everything is scored under (default grading, the grading tray).
   --json               Print JSON instead of text.
   --out FILE           Save the retargeted design as a .psdd file.
   --out-dir DIR        With several designs: save each as DIR/<name>.psdd.
   --db FILE            A design library, for custom materials.
+
+The optical figures are always scored under the grading tray, as the dialog scores them:
+there is no --lighting.
 ";
 
 const SWEEP: &str = "\
 Usage: pleochroma-cli sweep <design>... --tier NAME --from A --to B --step S [--tilt]
                             [--csv FILE | --out-dir DIR] [--json] [--material NAME | --ri N]
-                            [--lighting NAME] [--db FILE]
+                            [--db FILE]
 
 Sets one tier to every angle from A to B in steps of S, solves and scores each one, and
 prints the table, from the flattest angle to the steepest. The design's own angle is always
@@ -455,14 +382,17 @@ JSON keeps the stored signed ones (a pavilion angle is negative).
   --tier NAME       The tier: its name (P1, G1/G2), or #N for the Nth row of the tier list.
   --from A --to B   The range in degrees from flat, either end first.
   --step S          The distance between angles; at most 200 angles in all.
-  --tilt            Also average the tilt performance of every row (about 1.4 s a row).
+  --tilt            Also average the tilt performance of every row. One full sweep took
+                    about 29.5 s on the 16-thread Linux reference system. A row traced
+                    on one thread takes longer.
   --csv FILE        Write the rows as CSV to FILE.
   --out-dir DIR     With several designs: write each one's rows to DIR/<name>.csv.
   --json            Print JSON instead of text.
   --material NAME   Score in this material instead of the design's own.
   --ri N            Score in a material of this refractive index.
-  --lighting NAME   The light the score is taken under (default grading, the grading tray).
   --db FILE         A design library, for custom materials.
+
+Every row is scored under the grading tray, as the editor's sweep does: there is no --lighting.
 ";
 
 const SNAP_MEETS: &str = "\
@@ -500,7 +430,7 @@ validate).
   --out-dir DIR        With several designs: save each as DIR/<name>.psdd.
   --dry-run            Only report what would move. Nothing is written, even with --out.
   --max-move MM        Move a tier at most this many millimeters. Needs the design's girdle
-                       diameter (the stone's size); a design without one refuses it: use
+                       width; a design without one refuses it: use
                        --max-move-fraction instead.
   --max-move-fraction F
                        Move a tier at most this share of the stone's size (default 0.02, that
@@ -526,18 +456,17 @@ otherwise.
                        (CRLF line ends).
   --format psdd        A self-contained .psdd design file (the older name pleochroma is
                        accepted too).
-  --format gcs         A Gem Cut Studio file (experimental: written to the published
-                       Gem Cut Studio 1.1 file description and read back by this program, but
-                       not yet opened in Gem Cut Studio itself; check a design whose facet
-                       positions are not mirrored about index 0 before relying on it).
+  --format gcs         A Gem Cut Studio file, written to the published Gem Cut Studio 1.1
+                       file description. Frosted tiers and facets are kept; a concave tier
+                       is written as footnotes only.
   --format html        The cutting instructions as a web page in the standard template,
                        headed by the design's title, designer and notes, followed by
                        shaded renderings, the masts and the carat estimate.
   --format pdf         The same cutting instructions as a PDF: the standard template on
                        US Letter pages, the views as line drawings.
   --out FILE           Where to write it.
-  --out-dir DIR        With several designs: write each as DIR/<name>.<extension of the format>.
-                       --format is then required.
+  --out-dir DIR        With several designs: write each as DIR/<name>.<extension of the
+                       format>. --format is then required.
   --db FILE            A design library, for custom materials.
   --date TEXT          The date the html or pdf sheet prints beside the designer, for
                        example 'October 2026'. Without it no date is printed, so the sheet
@@ -594,392 +523,7 @@ holding the percentile tables and the look table. A whole library at five target
 hours: start with --targets sapphire --limit 200. Exit code 0 when the census ran.
 ";
 
-const RENDER: &str = "\
-Usage: pleochroma-cli render JOB.job.json [--out FILE.png] [--local cpu|gpu|cpu+gpu]
-                             [--remote HOST:PORT --cert-dir FOLDER]
-                             [--compute local|remote|both] [--transfer full|final]
-                             [--contribute-local] [--quiet] [--material NAME]
-                             [--color-pattern NAME] [--color-variant KEY] [--highlights whiten|keep-color] [--meter]
-                             [--stone-shadow on|off] [--tray-reflection PERCENT]
-                             [--stone-pose TILT,TURN[,SPIN]]
-                             [--raw-out FILE.plraw] [--progress-raw FOLDER] [--sample-offset N]
-@ADAPTIVE_USAGE_RENDER@
-                             [--path-cache] [--persist-cache] [--cache-dir FOLDER]
-@BEAM_USAGE_RENDER@
-                             [--optics-tables] [--verbose]
-
-Renders the still picture a render job file describes. The file is written by the desktop
-app's render queue (File > Render Jobs...), which also exports scripts that call this command.
-It renders with the app's own engine, so the picture is the one the app would have made.
-
-  --out FILE.png          Write the picture here instead of where the job says.
-  --material NAME         Render the job's stone in another built-in material (any letter
-                          case), sized for the job's stone width as the app sizes it. An
-                          unknown name is refused with the list of materials.
-  --color-variant KEY     Render the job's material in one of its built-in color variants,
-                          at the job's stone width: the full key (ruby.thai) or the part after
-                          the dot (thai). An unknown key is refused with the material's keys.
-  --color-pattern NAME    Render the stone in one of its material's typical color patterns
-                          (Hexagonal Banding, Watermelon, ...; any letter case, spaces or
-                          dashes), built on the material's own color as the Color Pattern
-                          window builds it. A Watermelon or Reverse Watermelon also turns the
-                          Crystal Axis through the table, as the app does. Not with
-                          --color-variant.
-  --highlights RULE       How colors too bright for the screen are shown: keep-color (default,
-                          they keep their hue and saturation and are dimmed; only light
-                          brighter than white turns white) or whiten (they keep their
-                          brightness and turn paler). With a remote worker, whiten needs
-                          --transfer full.
-  --meter                 Read the job's exposure as a correction on top of the lighting's
-                          light meter, as the app meters its live view (white paper shows the
-                          same under every lighting). For a job written before the meter or by
-                          hand; a job lit by an HDR map keeps its exposure.
-  --stone-shadow on|off   Override Stone Shadow. Studio lights with a backdrop only.
-                          Computes a Final quality map before the first sample. Tilt-video
-                          takes it too.
-  --tray-reflection PERCENT
-                          Override Tray Reflection: how mirror-like the surface under the
-                          stone is, as its reflectance straight on, 0 to 100 (0 is the matte
-                          tray). About 4 looks like black acrylic or glass, 100 is a mirror;
-                          glancing views reflect more. Studio lights with a backdrop only.
-                          Written to the job as format 4 (format 5 with color zones, 6 with
-                          a turned HDR map). Tilt-video takes it too.
-  --stone-pose TILT,TURN[,SPIN]
-                          Stand the stone on the tray in this pose: TILT 0 to 180 degrees
-                          (90 stands the table upright), TURN and SPIN 0 to 360. Written to
-                          the job as format 8. Not for tilt-video.
-  --engine path|ray    Replace the job renderer: spectral Path Traced or deterministic Ray Traced.
-                          Ray uses the job AA tap count; its tint follows the absorption spectrum.
-  --local ENGINES         The engines of this computer: cpu, gpu or cpu+gpu (default cpu+gpu).
-                          gpu needs a build with the gpu feature; without it everything renders
-                          on the processor and a note says so.
-                          A gpu build keeps the graphics card's compiled shaders in the pleochroma
-                          folder of your user cache folder; this only speeds up the next start.
-                          The first GPU render after an install or an update compiles them; the CLI says so.
-  --radv-workaround on|off
-                          Mesa's RADV driver (AMD, Linux, gpu build) mis-schedules the GPU kernel,
-                          so some zoned stones (opal) and stones with oriented inclusions
-                          render wrong. on sets
-                          ACO_DEBUG=nosched (about 10 % slower GPU). Default: on only with an AMD
-                          GPU on the amdgpu kernel driver. PLEOCHROMA_RADV_WORKAROUND does the
-                          same; an ACO_DEBUG you set yourself is left alone.
-  --remote HOST:PORT      Also use a remote worker. Needs --cert-dir.
-  --cert-dir FOLDER       The folder with ca.pem, client.pem and client.key. Needs --remote.
-  --compute WHERE         Replace the job's choice: local, remote or both. remote and both
-                          need --remote.
-  --transfer WHAT         Replace the job's choice: full (raw sample data) or final (the
-                          finished picture only).
-  --contribute-local      With --transfer final: this computer renders a share too.
-  --quiet                 No progress lines (notes and errors are still printed).
-@VERBOSE@
-  --raw-out FILE.plraw    Also write the finished picture as a PLRAW1 file, for image-compare:
-                          per pixel the mean CIE XYZ before the tone map, and the number of
-                          samples behind it. The PNG is written as usual. Not with a remote
-                          worker's finished picture (--transfer final).
-  --progress-raw FOLDER   Also write PLRAW1 snapshots FOLDER/spp_NNNNNN.plraw (NNNNNN is the
-                          samples per pixel) at every power of two from 16 up, and the final
-                          image. A snapshot is taken at the first batch boundary at or after
-                          the power of two; the file says how many samples it holds. Only for
-                          a render on this computer (not with --compute remote or both).
-  --sample-offset N       Start at sample N instead of 0 (a whole number). The same samples per
-                          pixel, drawn from other sample indices: a second, independent
-                          render of the same picture. Not with --engine ray, nor with
-                          --transfer final.
-@ADAPTIVE_FLAGS_RENDER@
-  --path-cache            Shade the stone from a path cache: the paths of light inside it are
-                          worked out once per pixel and reused for every sample. It is a quick
-                          preview for trying lights on a kept view: facet edges are approximate,
-                          so render the final picture without it. Used only together with
-                          --persist-cache (a cache that is not kept never repays its build, and
-                          a note says so). Uses memory (a note gives the size and where it
-                          lives); a stone it cannot serve (the stone shadow, the tray
-                          reflection, opal, frosted facets, a scattering body, concave tiers)
-                          renders as without it, and a note says why. Overrides the job's own
-                          path cache setting. Not with --engine ray. Renders this run with the
-                          branching estimator, which the path cache needs; the run says so.
-  --persist-cache         Keep the path cache on disk for re-renders of the same view, light
-                          changes included; implies --path-cache. A second run loads it instead
-                          of building it.
-  --cache-dir FOLDER      Where kept path caches live. Default: the app's render_cache folder,
-                          beside its settings file. Only used when a cache is kept.
-@BEAM_FLAGS_RENDER@
-  --optics-tables         Read the Fresnel reflection and transmission and the absorption
-                          exponential from lookup tables built for the job's material (accurate
-                          to about 2e-5), on the processor and on the graphics card alike,
-                          instead of computing them at every interface. The picture is the same
-                          within the tables' accuracy but not bit for bit. Whether it renders
-                          faster depends on the machine (it is off by default). Only for the
-                          path-traced renderer; a remote worker renders without the tables. Not
-                          with --engine ray.
-
-Output: standard output is the path of the picture written, one line. Standard error carries
-the progress and the estimated time left (one rewritten line on a terminal, a line per 10
-percent otherwise), notes, and the line 'wrote PATH'. A name that is taken is not
-overwritten: the job's name gets ' (2)' and so on.
-
-Exit codes: 0 done; 1 the command line is wrong, or the job file holds a tilt video;
-2 the job file cannot be used (not a job file, newer format, invalid values, an HDR map that
-is missing or changed); 3 a file could not be read or written; 5 the render failed or was
-stopped.
-";
-
-const TILT_VIDEO: &str = "\
-Usage: pleochroma-cli tilt-video JOB.job.json [--out-dir FOLDER] [--restart]
-                                  [--local cpu|gpu|cpu+gpu] [--remote HOST:PORT --cert-dir FOLDER]
-                                  [--compute local|remote|both] [--transfer full|final]
-                                  [--contribute-local] [--quiet] [--material NAME]
-                                  [--color-pattern NAME] [--color-variant KEY] [--highlights whiten|keep-color] [--meter]
-                                  [--stone-shadow on|off] [--tray-reflection PERCENT]
-                                  [--raw-out FOLDER] [--sample-offset N]
-@ADAPTIVE_USAGE_TILT@
-                                  [--path-cache] [--persist-cache] [--cache-dir FOLDER]
-@BEAM_USAGE_TILT@
-                                  [--optics-tables] [--verbose]
-
-Renders the tilt performance video a render job file describes: every frame as a picture,
-then the video. The file is written by the desktop app's render queue (File > Render Jobs...),
-which also exports scripts that call this command. It renders with the app's own engine.
-
-A video resumes by default. Frames the same job already wrote to its folder are kept, and
-only the missing ones are rendered, so a run that stopped part way (Ctrl+C, a power cut)
-continues where it stopped. Frames are written atomically. --restart deletes this job's
-frames first and starts at frame one. A folder that holds another job's frames is refused.
-Frames made with the branching estimator (a run with --path-cache or --persist-cache, or an
-older job file) are not continued by a run with exit collection, nor the reverse: --restart
-renders them again.
-
-  --out-dir FOLDER        The frame folder, instead of the one the job names.
-  --restart               Start again from the first frame.
-  --material NAME         Render the job's stone in another built-in material (any letter
-                          case), sized for the job's stone width as the app sizes it. An
-                          unknown name is refused with the list of materials.
-  --color-variant KEY     Render the job's material in one of its built-in color variants,
-                          at the job's stone width: the full key (ruby.thai) or the part after
-                          the dot (thai). An unknown key is refused with the material's keys.
-  --color-pattern NAME    Render the stone in one of its material's typical color patterns
-                          (Hexagonal Banding, Watermelon, ...; any letter case, spaces or
-                          dashes), built on the material's own color as the Color Pattern
-                          window builds it. A Watermelon or Reverse Watermelon also turns the
-                          Crystal Axis through the table, as the app does. Not with
-                          --color-variant.
-  --highlights RULE       How colors too bright for the screen are shown: keep-color (default,
-                          they keep their hue and saturation and are dimmed; only light
-                          brighter than white turns white) or whiten (they keep their
-                          brightness and turn paler). With a remote worker, whiten needs
-                          --transfer full.
-  --meter                 Read the job's exposure as a correction on top of the lighting's
-                          light meter, as the app meters its live view. A job lit by an HDR map
-                          keeps its exposure.
-  --stone-shadow on|off   Override the job's Stone Shadow in every frame. Studio lights with a
-                          backdrop only. Computes a Final quality map before the first sample.
-  --tray-reflection PERCENT
-                          Override the job's Tray Reflection: how mirror-like the surface under
-                          the stone is, as its reflectance straight on, 0 to 100 (0 is the
-                          matte tray). About 4 looks like black acrylic or glass, 100 is a
-                          mirror. Studio lights with a backdrop only.
-                          Each of these options makes a different video: give it its own
-                          --out-dir (the folder of the plain run is refused as another job's).
-  --engine path|ray      Replace the job renderer: spectral Path Traced or deterministic Ray Traced.
-                          Ray uses the job AA tap count; its tint follows the absorption spectrum.
-  --local ENGINES         The engines of this computer: cpu, gpu or cpu+gpu (default cpu+gpu).
-                          gpu needs a build with the gpu feature; without it everything renders
-                          on the processor and a note says so.
-                          A gpu build keeps the graphics card's compiled shaders in the pleochroma
-                          folder of your user cache folder; this only speeds up the next start.
-                          The first GPU render after an install or an update compiles them; the CLI says so.
-  --radv-workaround on|off
-                          Mesa's RADV driver (AMD, Linux, gpu build) mis-schedules the GPU kernel,
-                          so some zoned stones (opal) and stones with oriented inclusions
-                          render wrong. on sets
-                          ACO_DEBUG=nosched (about 10 % slower GPU). Default: on only with an AMD
-                          GPU on the amdgpu kernel driver. PLEOCHROMA_RADV_WORKAROUND does the
-                          same; an ACO_DEBUG you set yourself is left alone.
-  --remote HOST:PORT      Also use a remote worker. Needs --cert-dir.
-  --cert-dir FOLDER       The folder with ca.pem, client.pem and client.key. Needs --remote.
-  --compute WHERE         Replace the job's choice: local, remote or both. remote and both
-                          need --remote. remote traces nothing on this computer (it only
-                          receives and saves the frames and encodes the video); if the
-                          remote is missing or drops, the run stops with an error and a
-                          later run continues from the frames already written.
-  --transfer WHAT         Replace the job's choice: full (raw sample data) or final (the
-                          finished picture only).
-  --contribute-local      With --transfer final: this computer renders a share too.
-  --quiet                 No progress lines (notes and errors are still printed).
-@VERBOSE@
-  --raw-out FOLDER        Also write every frame this run renders as a PLRAW1 file,
-                          FOLDER/frame_NNNN.plraw, numbered like the PNG frames, for
-                          image-compare: per pixel the mean CIE XYZ before the tone map, and
-                          the number of samples behind it. A frame that is only copied from an
-                          earlier pose, or was already on disk, gets none. Not with a remote
-                          worker's finished pictures (--transfer final).
-  --sample-offset N       Start every frame at sample N instead of 0 (a whole number): a
-                          second, independent render of the same video. Not with --engine ray,
-                          nor with --transfer final. (--progress-raw is for render only.)
-@ADAPTIVE_FLAGS_TILT@
-  --path-cache            Shade the stone of every frame from a path cache: the paths of light
-                          inside it are worked out once per pixel and reused for every sample.
-                          A quick preview with approximate facet edges, used only together with
-                          --persist-cache. Uses memory (a note gives the size and where it
-                          lives); a stone it cannot serve renders as without it, and a note says
-                          why. Overrides the job's own path cache setting. Not with --engine ray.
-                          Renders this run with the branching estimator, which the path cache needs;
-                          the run says so.
-  --persist-cache         Keep every frame's path cache on disk for re-renders; implies
-                          --path-cache. Takes disk space (the Preferences limit applies).
-  --cache-dir FOLDER      Where kept path caches live. Default: the app's render_cache folder,
-                          beside its settings file. Only used when a cache is kept.
-@BEAM_FLAGS_TILT@
-  --optics-tables         Read the Fresnel reflection and transmission and the absorption
-                          exponential of every frame from lookup tables built for the job's
-                          material (accurate to about 2e-5), on the processor and on the
-                          graphics card alike. The frames are the same within the tables'
-                          accuracy but not bit for bit, so this makes a different video: give
-                          it its own --out-dir. Off by default; whether it renders faster
-                          depends on the machine. A remote worker renders without the tables.
-                          Not with --engine ray.
-
-Output: standard output is the path written, one line: the MP4 or GIF, or the frame folder
-when no video could be made (a note says why). Standard error carries the progress and the
-estimated time left (one rewritten line on a terminal, a line per finished frame otherwise),
-notes, and the line 'wrote PATH'. Unless the job keeps its frames, they are deleted once the
-video exists.
-
-Exit codes: 0 done; 1 the command line is wrong, or the job file holds a still picture;
-2 the job file cannot be used (not a job file, newer format, invalid values, an HDR map that
-is missing or changed, a folder of another job); 3 a file could not be read or written;
-5 the render failed or was stopped.
-";
-
-const IMAGE_COMPARE: &str = "\
-Usage: pleochroma-cli image-compare REF.plraw RUN.plraw [--ref2 REF2.plraw]
-                                    [--tonemap-from JOB.job.json] [--error-png FILE.png]
-                                    [--json] [--out FILE]
-
-Compares two renders of the same scene as a viewer would see them, for the render-acceleration
-benchmark. The files are the PLRAW1 images that render and tilt-video write with --raw-out and
---progress-raw: the mean CIE XYZ of every pixel before the tone map, and the number of samples
-behind it. REF is the reference, RUN the image under test; both need the same width and height.
-
-Both images go through the render's own tone map (the ACES curve at exposure 1, the
-keep-color rule for over-bright colors; the job's exposure is already part of the XYZ values)
-into the color space of the written picture. The difference of two pixels is Delta E 2000
-(CIEDE2000) between their display colors.
-
-  --ref2 FILE          A second, independent reference of the same scene (rendered with
-                       --sample-offset equal to the first one's samples). Adds the noise floor.
-  --tonemap-from JOB   Take the color space of the pictures from this render job
-                       (sRGB, Display P3 or Rec.2020). Without it the defaults of a new job
-                       are used: sRGB.
-  --error-png FILE     Write a false-color Delta E map: black 0, blue 1, green 2, yellow 5,
-                       red 10 or more, in between linear. An 8-bit PNG.
-  --json               Print JSON (keys sorted) instead of text.
-  --out FILE           Write the report to FILE instead of printing it.
-
-Report, one \"key: value\" line each (or the JSON keys of the same names):
-  noise_floor_de.mean, noise_floor_de.p99
-                       Mean and 99th percentile of Delta E between REF and REF2 (only with
-                       --ref2).
-  changed_area_pct     Percent of pixels whose Delta E between REF and RUN is above
-                       max(1.0, noise_floor_de.p99); the threshold is 1.0 without --ref2.
-  changed_threshold_de The threshold just used.
-  worst_tile_de        The largest mean Delta E of any 16 x 16 tile (edge tiles may be smaller).
-  glint_recall         The share of REF's glint pixels that are glint pixels in RUN; null (the
-                       text report says no glints) when REF has none, for example when so many
-                       pixels clip to white that the percentile is the brightest value. A glint
-                       is a pixel brighter than the 99.9th percentile of the
-                       image's display luminance and at least 4 times the median of its 5 x 5
-                       neighbourhood (the borders repeat their edge pixels). RUN uses its own
-                       percentile.
-  samples_used         The sum of RUN's per-pixel sample counts.
-  max_spp              The largest per-pixel count of RUN.
-  samples_saving       1 - samples_used / (width x height x max_spp).
-  mean_de, p99_de      Mean and 99th percentile of Delta E between REF and RUN.
-
-Percentiles are nearest-rank: the value at rank ceil(p x n) of the sorted values. Everything is
-deterministic: the same files give the same bytes.
-
-Exit codes: 0 done; 1 the command line is wrong, or the images differ in size; 2 the job file
-cannot be used; 3 a file could not be read (not a PLRAW1 image, or the wrong length) or written.
-";
-
-const SAPPHIRE: &str = "\
-Usage: pleochroma-cli sapphire --dopant ELEMENT=PPMA [--dopant ELEMENT=PPMA]...
-                               [--atmosphere reducing|neutral|oxidizing|strongly_oxidizing]
-                               [--growth melt|flux] [--fermi EV]
-                               [--anneal reducing|oxidizing|beryllium]... [--path-mm MM] [--json]
-
-Works out the growth chemistry of a lab-grown sapphire (corundum) and its color. The charge
-state of every dopant follows from the Fermi level: the level the dopants, the native
-vacancies and the free carriers settle at in the growth atmosphere, at the temperature where
-the charge states freeze in (the growth temperature, or the last anneal's). The command
-prints the conditions, the Fermi level, the charge states of each dopant, the native
-vacancies, the crystal check and the color at a path, from the same model as the Material
-Editor.
-
-Every amount is in ppma of all atoms, whatever unit the Material Editor keeps the element in.
-Elements: Ti, V, Cr, Mn, Fe, Co, Ni, Cu, Mo, Ru and Pd as dopants, and Mg, Be, Si and Ge as
-co-dopants that move the Fermi level. Co-dopants go through --dopant too. An element that is
-not offered is refused with the list.
-
-  --dopant ELEMENT=PPMA
-               A dopant and its amount in ppma of all atoms (for example Cr=20); repeat it for
-               more elements, each once. At least one is needed.
-  --atmosphere NAME
-               The growth atmosphere: reducing, neutral (default), oxidizing or
-               strongly_oxidizing (strongly-oxidizing is accepted too).
-  --growth melt|flux
-               The growth method: melt (default) or flux (a lower freeze-in temperature).
-  --fermi EV   Fix the Fermi level, in eV above the valence band (0 to the band gap, 9.31).
-               The charge states then follow your level, and the report says how much of a
-               co-dopant (Mg, Be, Si or Ge) brings the dopants' own level there.
-  --anneal reducing|oxidizing|beryllium
-               An anneal after growth: it sets the atmosphere and temperature again, and the
-               charge states settle there. Repeat it for several; each once.
-  --path-mm MM The path through the stone for the color, in millimeters (default 5).
-  --json       Print JSON instead of text: the same data in one object.
-
-Text report: the growth method, atmosphere and freeze-in temperature (in degrees Celsius),
-whether an anneal set them, the Fermi level used and the dopants' own; for each element its
-charge states with their shares (shares above 0.5 %, and whether its levels are only
-estimates); the native vacancies in ppma; with --fermi the co-dopant amount that reaches the
-level; the crystal check (Passes, At Risk or Fails) with each reason and its rule; and the
-unpolarised color in CIE L*a*b* under D65 and illuminant A, with the sRGB hex.
-
-Examples:
-  pleochroma-cli sapphire --dopant Ni=20 --dopant Cr=20 --atmosphere oxidizing
-  pleochroma-cli sapphire --dopant Cr=40 --dopant Mg=5 --fermi 3.0 --json
-
-Exit codes: 0 done; 1 the command line is wrong, or an element is not offered or the Fermi
-level lies outside the band gap; 2 the model cannot be used.
-";
-
-#[cfg(feature = "beam")]
-const BEAM_USAGE_RENDER: &str =
-    "                             [--beam] [--beam-residual-min-spp N] [--beam-batch-tiles N]
-                             [--beam-region-mode end-intersection|per-node] [--beam-nodes N]
-                             [--keep-beams]
-";
-#[cfg(not(feature = "beam"))]
-const BEAM_USAGE_RENDER: &str = "";
-
-#[cfg(feature = "beam")]
-const BEAM_USAGE_TILT: &str =
-    "                                  [--beam] [--beam-residual-min-spp N] [--beam-batch-tiles N]
-                                  [--beam-region-mode end-intersection|per-node] [--beam-nodes N]
-                                  [--keep-beams]
-";
-#[cfg(not(feature = "beam"))]
-const BEAM_USAGE_TILT: &str = "";
-
-#[cfg(feature = "beam")]
-const VERBOSE: &str =
-    "  --verbose               Also print the renderer's debug log lines to standard error (the
-                          beam tracer's per-batch lines among them). The RUST_LOG variable
-                          sets the filter; default: warnings, the beam tracer's per-batch
-                          lines, the GPU's decline reasons, the adaptive passes and the
-                          CPU+GPU split of every batch.
-";
-#[cfg(all(not(feature = "beam"), feature = "adaptive-sampling"))]
+#[cfg(feature = "adaptive-sampling")]
 const VERBOSE: &str =
     "  --verbose               Also print the renderer's debug log lines to standard error. The
                           RUST_LOG variable sets the filter; default: warnings, the GPU's
@@ -992,67 +536,6 @@ const VERBOSE: &str =
                           RUST_LOG variable sets the filter; default: warnings, the GPU's
                           decline reasons and the CPU+GPU split of every batch.
 ";
-
-#[cfg(feature = "beam")]
-const BEAM_FLAGS_RENDER: &str =
-    "  --beam                  Trace the stone's facets as beams of light: each picture region
-                          that light reaches by the same chain of facets is shaded exactly, and
-                          sampling only covers what the beams leave out, so a faceted stone
-                          cleans up in far fewer samples. A stone it cannot serve (the stone
-                          shadow, the tray reflection, rounded edges, concave, opal, frosted
-                          facets, depth of field) renders as without it, and a note says why.
-                          With --path-cache, beams win for the stones they serve. Overrides the
-                          job's own beam setting. Runs on this computer and on a remote worker
-                          (--compute remote|both), which renders whole tiles. Not with --engine
-                          ray. Renders this run with the branching estimator, which beam tracing
-                          needs; the run says so.
-  --beam-residual-min-spp N
-                          The samples per pixel every stone pixel gets at least for what the
-                          beams leave out (1 to 65536, default 64). Implies --beam.
-  --beam-batch-tiles N    Tiles traced and shaded together (1 to 4096, default 256); fewer
-                          tiles use less memory. Implies --beam.
-  --beam-region-mode M    How a region is kept across a color interval: end-intersection
-                          (default) or per-node. Implies --beam.
-  --beam-nodes N          Color samples across the spectrum, a multiple of 8 from 8 to 256
-                          (default 48). Implies --beam.
-  --keep-beams            Keep the beams on disk for re-renders of the same view (light changes
-                          included): a second run loads them instead of tracing the facets
-                          again, and takes its residual from the minimum samples of
-                          --beam-residual-min-spp in one pass. Implies --beam. Renders on this
-                          computer only; takes disk space (the Preferences limit applies) and
-                          uses --cache-dir.
-";
-#[cfg(not(feature = "beam"))]
-const BEAM_FLAGS_RENDER: &str = "";
-
-#[cfg(feature = "beam")]
-const BEAM_FLAGS_TILT: &str =
-    "  --beam                  Trace the stone's facets of every frame as beams of light: each
-                          picture region that light reaches by the same chain of facets is
-                          shaded exactly, and sampling only covers what the beams leave out.
-                          A stone it cannot serve renders as without it, and a note says why.
-                          With --path-cache, beams win for the stones they serve. Overrides
-                          the job's own beam setting. Runs on this computer and on a remote
-                          worker (--compute remote|both), which renders whole tiles. Not with
-                          --engine ray. Renders this run with the branching estimator, which beam
-                          tracing needs; the run says so.
-  --beam-residual-min-spp N
-                          The samples per pixel every stone pixel gets at least for what the
-                          beams leave out (1 to 65536, default 64). Implies --beam.
-  --beam-batch-tiles N    Tiles traced and shaded together (1 to 4096, default 256); fewer
-                          tiles use less memory. Implies --beam.
-  --beam-region-mode M    How a region is kept across a color interval: end-intersection
-                          (default) or per-node. Implies --beam.
-  --beam-nodes N          Color samples across the spectrum, a multiple of 8 from 8 to 256
-                          (default 48). Implies --beam.
-  --keep-beams            Keep every frame's beams on disk for re-renders of the same video,
-                          but only together with --persist-cache (a frame is a new view, so the
-                          beams are kept per frame, like the path cache). Implies --beam.
-                          Renders on this computer only; takes disk space (the Preferences
-                          limit applies).
-";
-#[cfg(not(feature = "beam"))]
-const BEAM_FLAGS_TILT: &str = "";
 
 #[cfg(feature = "adaptive-sampling")]
 const ADAPTIVE_USAGE_RENDER: &str =
@@ -1075,10 +558,11 @@ const ADAPTIVE_FLAGS_RENDER: &str =
     "  --adaptive              Stop sampling the parts of the picture that have converged: the
                           samples per pixel become a cap, and each 16 x 16 pixel tile stops once
                           it is clean enough (never before --min-spp). Fewer samples for the
-                          same picture. Only for the path-traced renderer on this computer (not
-                          with --engine ray, nor with a remote worker). A note says how many
-                          samples were saved. With --raw-out the counts of the PLRAW1 file are
-                          the real ones per pixel; --progress-raw snapshots follow the passes.
+                          same picture. Only for the Path-Traced renderer (not with --engine
+                          ray). With --compute both or remote a coordinator that has adaptive
+                          sampling takes a share of the tiles. A note says how many samples were
+                          saved. With --raw-out the counts of the PLRAW1 file are the real ones
+                          per pixel; --progress-raw snapshots follow the passes.
   --target-noise X        The noise at which a tile stops; implies --adaptive. With the relative
                           metric a fraction below 1 (default 0.01, one percent of the tile's
                           lightness); with the absolute one a Delta E (default 1).
@@ -1091,9 +575,10 @@ const ADAPTIVE_FLAGS_RENDER: &str =
   --gpu-convergence       With --adaptive: keep the picture's sums on the graphics card and
                           measure the tiles there, reading back one value per tile per pass
                           instead of the whole picture. Only when every pass runs on this
-                          computer's GPU (not with a remote worker, --local cpu or
-                          --progress-raw); otherwise a note says it was not used and the
-                          standard adaptive path renders. Does not turn --adaptive on.
+                          computer's GPU (not with a coordinator, --local cpu,
+                          --progress-raw or --persist-cache); otherwise a note says it was not
+                          used and the standard adaptive path renders. Does not turn --adaptive
+                          on.
 ";
 #[cfg(not(feature = "adaptive-sampling"))]
 const ADAPTIVE_FLAGS_RENDER: &str = "";
@@ -1103,11 +588,11 @@ const ADAPTIVE_FLAGS_TILT: &str =
     "  --adaptive              Stop sampling the parts of each frame that have converged: the
                           samples per pixel become a cap, and each 16 x 16 pixel tile stops once
                           it is clean enough (never before --min-spp). Every frame runs it on its
-                          own. Only for the path-traced renderer on this computer (not with
-                          --engine ray, nor with a remote worker). A note per frame says how many
-                          samples were saved. Each setting makes a different video: give it its
-                          own --out-dir. With --raw-out the counts of the PLRAW1 files are the
-                          real ones per pixel.
+                          own. Only for the Path-Traced renderer (not with --engine ray). With
+                          --compute both or remote a coordinator that has adaptive sampling takes
+                          a share of the tiles. A note per frame says how many samples were saved.
+                          Each setting makes a different video: give it its own --out-dir. With
+                          --raw-out the counts of the PLRAW1 files are the real ones per pixel.
   --target-noise X        The noise at which a tile stops; implies --adaptive. With the relative
                           metric a fraction below 1 (default 0.01, one percent of the tile's
                           lightness); with the absolute one a Delta E (default 1).
@@ -1120,24 +605,18 @@ const ADAPTIVE_FLAGS_TILT: &str =
   --gpu-convergence       With --adaptive: keep each frame's sums on the graphics card and
                           measure the tiles there, reading back one value per tile per pass
                           instead of the whole frame. Only when every pass runs on this
-                          computer's GPU (not with a remote worker or --local cpu); otherwise a
-                          note says it was not used and the standard adaptive path renders the
-                          frame. Does not turn --adaptive on and does not change the frame folder.
+                          computer's GPU (not with a coordinator, --local cpu or
+                          --persist-cache); otherwise a note says it was not used and the
+                          standard adaptive path renders the frame. Does not turn --adaptive on
+                          and does not change the frame folder.
 ";
 #[cfg(not(feature = "adaptive-sampling"))]
 const ADAPTIVE_FLAGS_TILT: &str = "";
 
-/// The parts of the `render` and `tilt-video` pages that depend on the `beam` feature: each
-/// `(marker line, text)` replaces the marker's line in the page. With the feature the texts are
-/// the beam flags and the entries that name them; without it the flags do not exist, so the
-/// usage lines and flag entries are empty.
-const BEAM_PARTS: [(&str, &str); 5] = [
-    ("@BEAM_USAGE_RENDER@\n", BEAM_USAGE_RENDER),
-    ("@BEAM_USAGE_TILT@\n", BEAM_USAGE_TILT),
-    ("@VERBOSE@\n", VERBOSE),
-    ("@BEAM_FLAGS_RENDER@\n", BEAM_FLAGS_RENDER),
-    ("@BEAM_FLAGS_TILT@\n", BEAM_FLAGS_TILT),
-];
+/// The part of the `render` and `tilt-video` pages whose text depends on the build: the
+/// `(marker line, text)` replaces the marker's line in the page (the `--verbose` entry names the
+/// adaptive passes only in a build that has them).
+const VERBOSE_PARTS: [(&str, &str); 1] = [("@VERBOSE@\n", VERBOSE)];
 
 /// The parts of the `render` and `tilt-video` pages that differ with the `adaptive-sampling`
 /// feature: each `(marker line, text)` replaces the marker's line in the page. With the feature
@@ -1171,10 +650,11 @@ pub fn text(topic: Topic) -> String {
         Topic::TiltVideo => TILT_VIDEO,
         Topic::ImageCompare => IMAGE_COMPARE,
         Topic::Sapphire => SAPPHIRE,
+        Topic::CalibratePrecision => calibrate::CALIBRATE_PRECISION,
     };
-    // The beam tracing and adaptive sampling parts of the render and tilt-video pages (see
-    // `BEAM_PARTS` and `ADAPTIVE_PARTS`).
-    let page = BEAM_PARTS
+    // The build-dependent parts of the render and tilt-video pages (see `VERBOSE_PARTS` and
+    // `ADAPTIVE_PARTS`).
+    let page = VERBOSE_PARTS
         .into_iter()
         .chain(ADAPTIVE_PARTS)
         .fold(page.to_string(), |page, (marker, part)| {
@@ -1188,547 +668,4 @@ pub fn text(topic: Topic) -> String {
     );
     #[cfg(not(feature = "physical-color"))]
     page
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const EVERY_TOPIC: [Topic; 17] = [
-        Topic::Explore,
-        Topic::Sapphire,
-        Topic::Materials,
-        Topic::Render,
-        Topic::TiltVideo,
-        Topic::ImageCompare,
-        Topic::Root,
-        Topic::Info,
-        Topic::Solve,
-        Topic::Metrics,
-        Topic::Validate,
-        Topic::Optimize,
-        Topic::Retarget,
-        Topic::Sweep,
-        Topic::SnapMeets,
-        Topic::Export,
-        Topic::Census,
-    ];
-
-    #[test]
-    fn every_page_is_non_empty_and_ends_in_a_line_feed() {
-        for topic in EVERY_TOPIC {
-            let page = text(topic);
-            assert!(page.len() > 100, "{topic:?}");
-            assert!(page.ends_with('\n'), "{topic:?}");
-        }
-    }
-
-    #[test]
-    fn every_command_page_starts_with_its_usage_line() {
-        for (topic, word) in [
-            (Topic::Info, "info"),
-            (Topic::Materials, "materials"),
-            (Topic::Solve, "solve"),
-            (Topic::Metrics, "metrics"),
-            (Topic::Validate, "validate"),
-            (Topic::Optimize, "optimize"),
-            (Topic::Explore, "explore"),
-            (Topic::Retarget, "retarget"),
-            (Topic::Sweep, "sweep"),
-            (Topic::SnapMeets, "snap-meets"),
-            (Topic::Export, "export"),
-            (Topic::Census, "census"),
-            (Topic::Render, "render"),
-            (Topic::TiltVideo, "tilt-video"),
-            (Topic::ImageCompare, "image-compare"),
-            (Topic::Sapphire, "sapphire"),
-        ] {
-            let page = text(topic);
-            assert!(
-                page.starts_with(&format!("Usage: pleochroma-cli {word} ")),
-                "{word}"
-            );
-            assert_eq!(Topic::of(word), topic);
-        }
-    }
-
-    #[test]
-    fn the_root_page_lists_every_command_and_exit_code() {
-        let page = text(Topic::Root);
-        for word in [
-            "info",
-            "materials",
-            "solve",
-            "metrics",
-            "validate",
-            "optimize",
-            "explore",
-            "retarget",
-            "sweep",
-            "snap-meets",
-            "export",
-            "census",
-            "render",
-            "tilt-video",
-            "image-compare",
-            "sapphire",
-        ] {
-            assert!(page.contains(&format!("  {word} ")), "{word}");
-        }
-        for code in ["  0  ", "  1  ", "  2  ", "  3  ", "  4  ", "  5  "] {
-            assert!(page.contains(code), "{code:?}");
-        }
-    }
-
-    #[test]
-    fn the_root_page_explains_several_designs_and_the_command_pages_take_them() {
-        let root = text(Topic::Root);
-        for phrase in [
-            "Several designs:",
-            "==> FILE <==",
-            "--out-dir DIR",
-            "refused before anything runs",
-            "the others still run",
-        ] {
-            assert!(root.contains(phrase), "the root page lacks {phrase:?}");
-        }
-        for (topic, word) in [
-            (Topic::Info, "info"),
-            (Topic::Solve, "solve"),
-            (Topic::Metrics, "metrics"),
-            (Topic::Validate, "validate"),
-            (Topic::Optimize, "optimize"),
-            (Topic::Retarget, "retarget"),
-            (Topic::Sweep, "sweep"),
-            (Topic::SnapMeets, "snap-meets"),
-            (Topic::Export, "export"),
-        ] {
-            let page = text(topic);
-            assert!(
-                page.starts_with(&format!("Usage: pleochroma-cli {word} <design>... ")),
-                "{word}"
-            );
-        }
-    }
-
-    /// The metrics page explains both girdle figures and names the last CSV column.
-    #[test]
-    fn the_metrics_page_explains_both_girdle_figures() {
-        let page = text(Topic::Metrics);
-        for phrase in [
-            "girdle_pct_of_width",
-            "girdle_line_pct_of_width",
-            "full height of the girdle faces",
-            "thinnest thickness at the girdle line",
-            "LAST CSV column",
-        ] {
-            assert!(page.contains(phrase), "the metrics page lacks {phrase:?}");
-        }
-    }
-
-    /// The page quotes the default limit and the sheet's words as the code has them, and
-    /// says where millimeters come from.
-    #[test]
-    fn the_snap_meets_page_quotes_the_default_limit_and_the_sheet_words() {
-        let page = text(Topic::SnapMeets);
-        let default = pleochroma_cut_core::DEFAULT_SNAP_MAX_MOVE_FRACTION;
-        assert!(page.contains(&format!("(default {default},")), "{page}");
-        for phrase in [
-            "its depth (\"Cut to depth 2.81 mm.\")",
-            "Still no meet point: T (0.83 mm off)",
-            "(moved 0.03 mm, now meets P1, G1)",
-            "girdle width",
-            "nothing is written",
-            "4 some tier still has no meet point, or the snap cut facets away",
-            "Cut away by the snap: P3 (all 10 facets) and C3 (3 of 10 facets)",
-            "would break the stone (nothing is written)",
-            "Snap to Meets",
-        ] {
-            assert!(page.contains(phrase), "the page lacks {phrase:?}");
-        }
-        let root = text(Topic::Root);
-        assert!(
-            root.contains("snap-meets: a tier still has no meet point"),
-            "{root}"
-        );
-    }
-
-    #[test]
-    fn the_retarget_page_says_only_valid_applies_and_the_gcs_label_says_why() {
-        let retarget = text(Topic::Retarget);
-        assert!(
-            retarget.contains("Only a Valid verdict applies"),
-            "{retarget}"
-        );
-        assert!(retarget.contains("same verdict line"), "{retarget}");
-        let export = text(Topic::Export);
-        assert!(
-            export.contains("not yet opened in Gem Cut Studio"),
-            "{export}"
-        );
-    }
-
-    #[test]
-    fn the_pages_say_angles_are_positive_and_json_keeps_the_signed_ones() {
-        let root = text(Topic::Root);
-        assert!(root.contains("positive number"), "{root}");
-        assert!(root.contains("JSON keeps the stored"), "{root}");
-        assert!(root.contains("a pavilion angle is negative"), "{root}");
-
-        let sweep = text(Topic::Sweep);
-        assert!(sweep.contains("Angles are positive numbers"), "{sweep}");
-        assert!(sweep.contains("--from 39 --to 43"), "{sweep}");
-        assert!(sweep.contains("A sign in front is ignored"), "{sweep}");
-        assert!(
-            !sweep.contains("Angles are signed like the tier"),
-            "the old rule is gone: {sweep}"
-        );
-        assert!(
-            !sweep.contains("pavilion angles are negative"),
-            "the old rule is gone: {sweep}"
-        );
-
-        let info = text(Topic::Info);
-        assert!(info.contains("standard code"), "{info}");
-        assert!(info.contains("positive number"), "{info}");
-    }
-
-    #[test]
-    fn each_render_page_names_the_engine_flags() {
-        let render = text(Topic::Render);
-        assert!(render.contains("--stone-shadow on|off"));
-        assert!(render.contains("--tray-reflection PERCENT"));
-        assert!(
-            render.contains("[--stone-pose TILT,TURN[,SPIN]]"),
-            "the usage block lacks the flag"
-        );
-        let pose_flat = render.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            pose_flat.contains(
-                "Stand the stone on the tray in this pose: TILT 0 to 180 degrees (90 stands \
-                 the table upright), TURN and SPIN 0 to 360. Written to the job as format 8. \
-                 Not for tilt-video."
-            ),
-            "{pose_flat}"
-        );
-        assert!(
-            render.contains("[--tray-reflection PERCENT]"),
-            "the usage block lacks the flag"
-        );
-        assert!(
-            render.contains("[--stone-shadow on|off]"),
-            "the usage block lacks the flag"
-        );
-        // Lines wrap, so compare the page with its white space folded.
-        let flat = render.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("before the first sample"), "{flat}");
-        #[cfg(all(feature = "beam", beam_tests))]
-        assert_eq!(
-            flat.matches("cannot serve (the stone shadow,").count(),
-            2,
-            "the path-cache and beam lists both name the stone shadow: {flat}"
-        );
-        #[cfg(not(feature = "beam"))]
-        assert_eq!(
-            flat.matches("cannot serve (the stone shadow,").count(),
-            1,
-            "the path-cache list names the stone shadow: {flat}"
-        );
-        let engine_flags: &[&str] = &[
-            "--engine",
-            "--local",
-            "--remote",
-            "--cert-dir",
-            "--compute",
-            "--transfer",
-            "--contribute-local",
-            "--quiet",
-            "--material",
-            "--color-pattern",
-            "--color-variant",
-            "--highlights",
-            "keep-color",
-            "--meter",
-            #[cfg(all(feature = "beam", beam_tests))]
-            "--beam",
-            #[cfg(all(feature = "beam", beam_tests))]
-            "--beam-residual-min-spp",
-            #[cfg(all(feature = "beam", beam_tests))]
-            "--beam-batch-tiles",
-            #[cfg(all(feature = "beam", beam_tests))]
-            "--beam-region-mode",
-            #[cfg(all(feature = "beam", beam_tests))]
-            "--beam-nodes",
-            "--verbose",
-        ];
-        for (topic, own) in [
-            (Topic::Render, "--out"),
-            (Topic::TiltVideo, "--out-dir"),
-            (Topic::TiltVideo, "--restart"),
-        ] {
-            let page = text(topic);
-            assert!(page.contains(own), "{topic:?} page lacks {own}");
-            for name in engine_flags {
-                assert!(page.contains(name), "{topic:?} page lacks {name}");
-            }
-            assert!(page.contains("gpu feature"), "{topic:?}");
-        }
-    }
-
-    /// Every marker of `BEAM_PARTS` and `ADAPTIVE_PARTS` is replaced, and without the `beam`
-    /// feature no page names a beam flag.
-    #[test]
-    fn the_beam_parts_leave_no_marker_and_a_default_build_no_beam_flag() {
-        for topic in EVERY_TOPIC {
-            let page = text(topic);
-            assert!(!page.contains('@'), "{topic:?}: a marker is left: {page}");
-            #[cfg(not(feature = "beam"))]
-            assert!(
-                !page.contains("--beam") && !page.contains("--keep-beams"),
-                "{topic:?}: {page}"
-            );
-        }
-    }
-
-    /// A build without the `adaptive-sampling` feature has no adaptive flag, so no page names one
-    /// (nor the adaptive passes of `--verbose`).
-    #[cfg(not(feature = "adaptive-sampling"))]
-    #[test]
-    fn a_build_without_adaptive_sampling_names_no_adaptive_flag() {
-        for topic in EVERY_TOPIC {
-            let page = text(topic);
-            for word in [
-                "--adaptive",
-                "--target-noise",
-                "--min-spp",
-                "--noise-metric",
-                "--gpu-convergence",
-                "adaptive passes",
-            ] {
-                assert!(!page.contains(word), "{topic:?} names {word}: {page}");
-            }
-        }
-    }
-
-    /// A build with the feature names every adaptive flag on both the `render` and the
-    /// `tilt-video` page, in the usage block and in the entries.
-    #[cfg(feature = "adaptive-sampling")]
-    #[test]
-    fn a_build_with_adaptive_sampling_names_every_adaptive_flag() {
-        for topic in [Topic::Render, Topic::TiltVideo] {
-            let page = text(topic);
-            for flag in [
-                "--adaptive",
-                "--target-noise",
-                "--min-spp",
-                "--noise-metric",
-                "--gpu-convergence",
-            ] {
-                assert!(page.matches(flag).count() >= 2, "{topic:?} lacks {flag}");
-            }
-            assert!(
-                page.contains("[--adaptive] [--target-noise X]"),
-                "{topic:?}"
-            );
-        }
-    }
-
-    /// Asserts that the page of every topic names each of its flags.
-    fn assert_pages_name_their_flags(flags: &[(Topic, &[&str])]) {
-        for (topic, names) in flags {
-            let page = text(*topic);
-            for name in *names {
-                assert!(page.contains(name), "{topic:?} page lacks {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn each_page_names_the_flags_its_command_takes() {
-        let flags: [(Topic, &[&str]); 6] = [
-            (Topic::Info, &["--json", "--out", "--out-dir", "--db"]),
-            (Topic::Solve, &["--out", "--out-dir", "--json", "--db"]),
-            (
-                Topic::Metrics,
-                &[
-                    "--material",
-                    "--ri",
-                    "--tilt",
-                    "--tilt-range",
-                    "--aset-grid",
-                    "--ri-range",
-                    "--pattern",
-                    "--json",
-                    "--csv",
-                    "--lighting",
-                    "--out",
-                    "--out-dir",
-                ],
-            ),
-            (
-                Topic::Validate,
-                &[
-                    "--json",
-                    "--material",
-                    "--ri",
-                    "--lighting",
-                    "--out",
-                    "--out-dir",
-                ],
-            ),
-            (
-                Topic::Optimize,
-                &[
-                    "--preset",
-                    "--budget",
-                    "--starts",
-                    "--seed",
-                    "--vary-anchored",
-                    "--candidates",
-                    "--keep-look",
-                    "--share-tolerance",
-                    "--share-floor",
-                    "--share-view",
-                    "--row-search",
-                    "--row-share",
-                    "--out",
-                    "--out-dir",
-                ],
-            ),
-            (
-                Topic::Explore,
-                &[
-                    "--material",
-                    "--ri",
-                    "--budget",
-                    "--rate-tilt",
-                    "--paths",
-                    "--seed",
-                    "--moves",
-                    "--families",
-                    "--block",
-                    "--keep-outline",
-                    "--keep-meets",
-                    "--add-facets",
-                    "--remove-merge",
-                    "--table-crown",
-                    "--json",
-                    "--csv",
-                    "--out",
-                    "--write-designs",
-                    "--quiet",
-                    "--db",
-                ],
-            ),
-        ];
-        assert_pages_name_their_flags(&flags);
-    }
-
-    /// The explore page lists every move type word and says what the tilt rows are headed, that
-    /// there is no `--lighting` and that it takes one design.
-    #[test]
-    fn the_explore_page_names_every_move_type_and_the_rated_tilt_heading() {
-        let page = text(Topic::Explore);
-        for (word, _) in crate::args::FAMILY_NAMES {
-            assert!(page.contains(word), "the explore page lacks {word}");
-        }
-        for phrase in [
-            "Rated tilt, to \u{b1}30\u{b0}",
-            "tilt_rating_range_deg",
-            "pattern_model_version",
-            "no --lighting",
-            "takes one design",
-            "Meet-point appears only when no tier lacks a meet",
-        ] {
-            assert!(page.contains(phrase), "the explore page lacks {phrase:?}");
-        }
-        assert!(text(Topic::Root).contains("explore takes one design"));
-    }
-
-    #[test]
-    fn the_later_pages_name_the_flags_their_commands_take() {
-        let flags: [(Topic, &[&str]); 7] = [
-            (
-                Topic::Materials,
-                &[
-                    "--json",
-                    "--csv",
-                    "--markdown",
-                    "--sort",
-                    "--desc",
-                    "--filter",
-                    "--dispersion",
-                    "--bands",
-                    "--curves",
-                    "--out",
-                    "--db",
-                ],
-            ),
-            (
-                Topic::Retarget,
-                &[
-                    "--material",
-                    "--ri",
-                    "--mode",
-                    "--crown-follow",
-                    "--crown-fraction",
-                    "--crown-ratio",
-                    "--range",
-                    "--no-keep-look",
-                    "--girdle-allowance",
-                    "--out",
-                    "--out-dir",
-                ],
-            ),
-            (
-                Topic::Sweep,
-                &[
-                    "--tier",
-                    "--from",
-                    "--to",
-                    "--step",
-                    "--tilt",
-                    "--csv",
-                    "--out-dir",
-                ],
-            ),
-            (
-                Topic::SnapMeets,
-                &[
-                    "--out",
-                    "--out-dir",
-                    "--dry-run",
-                    "--max-move",
-                    "--max-move-fraction",
-                    "--db",
-                ],
-            ),
-            (Topic::Export, &["--format", "--out", "--out-dir"]),
-            (
-                Topic::Census,
-                &[
-                    "--templates",
-                    "--fixtures",
-                    "--db",
-                    "--all",
-                    "--ids",
-                    "--limit",
-                    "--offset",
-                    "--targets",
-                    "--modes",
-                    "--crown",
-                    "--budget",
-                    "--timings",
-                    "--out",
-                    "--out-dir",
-                    "--json",
-                ],
-            ),
-            (
-                Topic::ImageCompare,
-                &["--ref2", "--tonemap-from", "--error-png", "--json", "--out"],
-            ),
-        ];
-        assert_pages_name_their_flags(&flags);
-    }
 }

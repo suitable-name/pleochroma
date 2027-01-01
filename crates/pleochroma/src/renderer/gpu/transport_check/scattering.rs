@@ -4,218 +4,18 @@ use crate::{
     optics::{
         polarization::StokesVector,
         raytracer::{
-            henyey_greenstein_phase, maybe_scatter_or_extinguish,
-            sample_henyey_greenstein_direction,
+            HazeScatterParams, maybe_scatter_or_extinguish, sample_henyey_greenstein_direction,
+            scattering::hg::{clamped_asymmetry, clamped_sigma_s},
         },
     },
     renderer::gpu::compute,
 };
 use glam::Vec3;
 
-use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult};
+use super::{InCheck, SHADER_SRC, SelfCheck, UlpAccumulator, UlpCheckResult};
 
-// ---------------------------------------------------------------------------------
-// GPU port: optics::raytracer::henyey_greenstein_phase.
-// Compared against the real CPU function.
-// ---------------------------------------------------------------------------------
-
-/// One input case for the hg phase check.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct HgPhaseCase {
-    cos_theta: f32,
-    g: f32,
-    _pad0: f32,
-    _pad1: f32,
-}
-
-/// ULP budget for every case outside the near-degenerate corner.
-///
-/// See [`is_hg_phase_near_degenerate`]. `pow(x, 1.5)` diverges across platforms more than the
-/// `sqrt`/`exp` calls of the other budgets, so this leaves headroom above them. The NEE path
-/// evaluates the phase directly as a MIS density, so the budget stays tight.
-const HG_PHASE_ULP_BUDGET: u32 = 64;
-
-/// ULP budget for the near-degenerate corner of [`is_hg_phase_near_degenerate`].
-///
-/// There `g` and `cos_theta` are both within 0.1 of an extreme (+1 or -1), the denominator
-/// `1 + g^2 - 2*g*cos_theta` sits near its `1e-6` clamp, and `pow(x, 1.5)` amplifies the
-/// rounding difference between CPU `mul_add` and GPU `fma`. The wide budget is confined to this
-/// corner: the NEE path evaluates the phase directly for its MIS weight, so a real porting error
-/// must not hide behind this headroom.
-const HG_PHASE_NEAR_DEGENERATE_ULP_BUDGET: u32 = 16384;
-
-/// Absolute floor for the phase comparison outside the near-degenerate corner.
-///
-/// The isotropic phase is about 0.08 and the smallest value of the bank is of order 1e-4, so the
-/// floor only exempts values far below anything the bank produces: a wrong constant of a
-/// relative size above the ULP budget fails at every `g`.
-const HG_PHASE_ABS_FLOOR: f32 = 1e-6;
-
-/// Absolute floor for the phase comparison in the near-degenerate corner.
-///
-/// Near `cos_theta -> 1, g -> 1` the phase spikes as the denominator approaches its clamp, and
-/// the spike value is numerically sensitive; the floor keeps that regime from dominating the ULP
-/// budget.
-const HG_PHASE_NEAR_DEGENERATE_ABS_FLOOR: f32 = 1e-3;
-
-/// True when `g` and `cos_theta` are both at least 0.9 in absolute value.
-///
-/// This is the corner [`HG_PHASE_NEAR_DEGENERATE_ULP_BUDGET`] covers. The 0.9 threshold, rather
-/// than 0.95, keeps bank entries such as `g = -0.95` inside it despite f32 rounding in `v + 1.0`.
-fn is_hg_phase_near_degenerate(case: &HgPhaseCase) -> bool {
-    fn near_an_extreme(v: f32) -> bool {
-        v.abs() >= 0.9
-    }
-    near_an_extreme(case.g) && near_an_extreme(case.cos_theta)
-}
-
-/// Merges the near-degenerate accumulator's [`UlpCheckResult`] into the ordinary one, so
-/// [`run_hg_phase`] still reports one result. `primary` supplies the label.
-/// Counts are summed. The worst case comes from the group that failed its own budget if only
-/// one did, else from the group with the larger `max_ulp`. Budget and floor follow the winning
-/// group, so `budget`, `max_ulp` and `argmax` can be read together.
-fn merge_hg_phase_results(
-    mut primary: UlpCheckResult<HgPhaseCase>,
-    secondary: UlpCheckResult<HgPhaseCase>,
-) -> UlpCheckResult<HgPhaseCase> {
-    // A failing group's `max_ulp` and `argmax` must win over a passing group's. Otherwise the
-    // corner's within-budget maximum (budget 16384) could be reported as the argmax of a failure
-    // in the ordinary group (budget 64). Decided before the counts are summed below.
-    let secondary_wins = if primary.passed() == secondary.passed() {
-        secondary.max_ulp > primary.max_ulp
-    } else {
-        !secondary.passed()
-    };
-    primary.total_comparisons += secondary.total_comparisons;
-    primary.over_budget_count += secondary.over_budget_count;
-    primary.exempted_count += secondary.exempted_count;
-    primary.max_raw_ulp = primary.max_raw_ulp.max(secondary.max_raw_ulp);
-    if secondary_wins {
-        primary.max_ulp = secondary.max_ulp;
-        primary.argmax = secondary.argmax;
-        primary.budget = secondary.budget;
-        primary.abs_floor = secondary.abs_floor;
-    }
-    primary
-        .over_budget_samples
-        .extend(secondary.over_budget_samples);
-    primary.over_budget_samples.truncate(8);
-    primary
-}
-
-fn build_hg_phase_cases() -> Vec<HgPhaseCase> {
-    let mut cases = Vec::new();
-    let cos_thetas: Vec<f32> = (0..=20).map(|i| (i as f32).mul_add(0.1, -1.0)).collect();
-    let gs = [-0.95f32, -0.7, -0.4, -0.1, 0.0, 0.1, 0.4, 0.7, 0.95];
-    for &ct in &cos_thetas {
-        for &g in &gs {
-            cases.push(HgPhaseCase {
-                cos_theta: ct,
-                g,
-                _pad0: 0.0,
-                _pad1: 0.0,
-            });
-        }
-    }
-    // Adversarial: exact forward/backward directions, near-isotropic g, near-extreme g and
-    // the exact g == 0 case. Pairs with `cos_theta` and `g` both at an extreme (e.g. 1.0 and
-    // 0.999) drive the denominator `1 + g^2 - 2*g*cos_theta` down to its `1e-6` clamp. That is
-    // a genuine near-singularity, and CPU and GPU rounding can land on either side of the floor.
-    // `pow` then amplifies the difference. `g = 0.98` keeps the case strongly peaked without
-    // sitting on the singularity.
-    let adversarial = [
-        (1.0f32, 0.98),
-        (1.0, -0.98),
-        (-1.0, 0.98),
-        (-1.0, -0.98),
-        (1.0, 0.0),
-        (-1.0, 0.0),
-        (0.0, 0.0),
-        (0.5, 1e-4),
-        (0.5, -1e-4),
-    ];
-    for &(ct, g) in &adversarial {
-        cases.push(HgPhaseCase {
-            cos_theta: ct,
-            g,
-            _pad0: 0.0,
-            _pad1: 0.0,
-        });
-    }
-    cases
-}
-
-fn cpu_hg_phase(c: &HgPhaseCase) -> f32 {
-    henyey_greenstein_phase(c.cos_theta, c.g)
-}
-
-/// Runs the hg phase check against the CPU reference.
-///
-/// # Panics
-///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_hg_phase(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<HgPhaseCase> {
-    let cases = build_hg_phase_cases();
-    let total = cases.len();
-    let in_buf = compute::upload(
-        &ctx.device,
-        "hg phase in",
-        &cases,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let out_buf = compute::zeroed_buffer::<f32>(
-        &ctx.device,
-        "hg phase out",
-        total,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let pipeline =
-        compute::create_compute_pipeline(&ctx.device, "hg_phase_main", SHADER_SRC, "hg_phase_main");
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "hg phase bind group",
-        &pipeline,
-        &[(30, &in_buf), (31, &out_buf)],
-    );
-    let workgroups = u32::try_from(total)
-        .expect("the dispatched case count fits in u32")
-        .div_ceil(64);
-    compute::dispatch_and_wait(
-        &ctx.device,
-        &ctx.queue,
-        &pipeline,
-        &bind_group,
-        (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
-
-    // Two accumulators, not one -- the near-degenerate corner
-    // (`is_hg_phase_near_degenerate`) is checked against the wide budget, every other
-    // case against the tight one, so a real porting error on the path that matters
-    // (the NEE path, see `HG_PHASE_NEAR_DEGENERATE_ULP_BUDGET`'s doc comment) cannot
-    // hide behind headroom the corner alone needs.
-    let mut ordinary = UlpAccumulator::new(
-        "henyey_greenstein_phase",
-        HG_PHASE_ULP_BUDGET,
-        HG_PHASE_ABS_FLOOR,
-    );
-    let mut near_degenerate = UlpAccumulator::new(
-        "henyey_greenstein_phase (near g,cos_theta -> +-1)",
-        HG_PHASE_NEAR_DEGENERATE_ULP_BUDGET,
-        HG_PHASE_NEAR_DEGENERATE_ABS_FLOOR,
-    );
-    for (idx, case) in cases.iter().enumerate() {
-        let acc = if is_hg_phase_near_degenerate(case) {
-            &mut near_degenerate
-        } else {
-            &mut ordinary
-        };
-        acc.record(case, "phase", cpu_hg_phase(case), gpu_out[idx]);
-    }
-    merge_hg_phase_results(ordinary.finish(), near_degenerate.finish())
-}
+mod hg_phase;
+pub use hg_phase::{HgPhaseCase, run_hg_phase};
 
 // ---------------------------------------------------------------------------------
 // GPU port: optics::raytracer::sample_henyey_greenstein_direction.
@@ -307,11 +107,17 @@ fn cpu_hg_sample(c: &HgSampleCase) -> [f32; 3] {
 
 /// Runs the hg sample check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_hg_sample(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<HgSampleCase> {
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
+pub fn run_hg_sample(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<HgSampleCase>> {
     let cases = build_hg_sample_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -347,8 +153,10 @@ pub fn run_hg_sample(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<H
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 3);
+    )
+    .in_check("scattering::run_directions")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total * 3, "scattering::run_directions")?;
 
     let mut acc = UlpAccumulator::new(
         "sample_henyey_greenstein_direction",
@@ -361,7 +169,7 @@ pub fn run_hg_sample(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<H
             acc.record(case, comp, cpu[c_idx], gpu_out[idx * 3 + c_idx]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -416,7 +224,15 @@ fn scatter_varied_inputs() -> ([f32; 8], [[f32; 4]; 8], [f32; 8]) {
     (varied_alphas, varied_stokes, varied_pdf)
 }
 
+/// The general grid (where a ray may also survive to the facet) followed by the forced-scatter
+/// bank of the hostile asymmetries.
 fn build_scatter_cases() -> Vec<ScatterOrExtinguishCase> {
+    let mut cases = build_general_scatter_cases();
+    cases.extend(scatter_extreme_asymmetry_cases());
+    cases
+}
+
+fn build_general_scatter_cases() -> Vec<ScatterOrExtinguishCase> {
     let mut cases = Vec::new();
     let (varied_alphas, varied_stokes, varied_pdf) = scatter_varied_inputs();
     let uniform_zero_alphas = [0.0f32; 8];
@@ -467,7 +283,56 @@ fn build_scatter_cases() -> Vec<ScatterOrExtinguishCase> {
     cases
 }
 
-/// Returns `(scattered, t_free, new_dir, stokes_out, path_pdf_out)`.
+/// The asymmetries a material can carry that the Henyey-Greenstein sampler must never see raw:
+/// NaN, `+-1` and `+-inf` (where `denom = 2 g u1 + 1 - g` is 0 or not finite) and
+/// two values past the bound. Every ray scatters whatever its seed: without absorption and with
+/// `sigma_s` 1.5 the free path is at most `-ln(1e-7) / 1.5` (10.75), far below `hit_t`
+/// 1000. So the sampled direction is compared with the CPU, which clamps `g` with
+/// `clamped_asymmetry` (NaN to 0, then `|g| <= 0.999`); `hg_clamped_asymmetry` does the same.
+fn scatter_extreme_asymmetry_cases() -> Vec<ScatterOrExtinguishCase> {
+    /// The facet distance of the forced bank, past every free path the sampler can draw.
+    const FORCED_HIT_T: f32 = 1.0e3;
+    let (_, varied_stokes, varied_pdf) = scatter_varied_inputs();
+    let ray_dirs = [
+        Vec3::Z,
+        Vec3::new(0.3, 0.9, 0.1).normalize(),
+        Vec3::new(-0.6, 0.2, 0.77).normalize(),
+    ];
+    let mut cases = Vec::new();
+    for g in [
+        f32::NAN,
+        1.0,
+        -1.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        5.0,
+        -5.0,
+    ] {
+        for ray_dir in ray_dirs {
+            for seed in [0u32, 1, 7, 42, 1000, 0xDEAD_BEEF, 0xC0FF_EE00, 0x1234_5678] {
+                cases.push(ScatterOrExtinguishCase {
+                    sigma_s: 1.5,
+                    g,
+                    hit_t: FORCED_HIT_T,
+                    rng_seed: seed,
+                    bounce: 0,
+                    path_scale: 1.0,
+                    _pad1: 0,
+                    _pad2: 0,
+                    ray_dir: ray_dir.to_array(),
+                    _pad3: 0.0,
+                    alphas: [0.0; 8],
+                    stokes_in: varied_stokes,
+                    path_pdf_in: varied_pdf,
+                });
+            }
+        }
+    }
+    cases
+}
+
+/// Returns `(scattered, t_free, new_dir, stokes_out, path_pdf_out)`. It clamps `sigma_s` and `g`
+/// like `scatter_or_survive` does where the tracer reads a material.
 fn cpu_scatter_or_extinguish(
     c: &ScatterOrExtinguishCase,
 ) -> (bool, f32, [f32; 3], [[f32; 4]; 8], [f32; 8]) {
@@ -481,15 +346,19 @@ fn cpu_scatter_or_extinguish(
     });
     let mut path_pdf = c.path_pdf_in;
     let outcome = maybe_scatter_or_extinguish(
-        &c.alphas,
-        c.sigma_s,
-        c.g,
-        0,
-        Vec3::from_array(c.ray_dir),
-        c.hit_t,
-        c.path_scale,
-        c.rng_seed,
-        c.bounce,
+        HazeScatterParams {
+            alphas: &c.alphas,
+            // The values as the tracer reads them from a material (`scatter_or_survive`); the
+            // shader applies the same limits inside its function.
+            sigma_s_model: clamped_sigma_s(c.sigma_s),
+            g: clamped_asymmetry(c.g),
+            hero_idx: 0,
+            ray_dir: Vec3::from_array(c.ray_dir),
+            hit_t: c.hit_t,
+            path_scale: c.path_scale,
+            rng_seed: c.rng_seed,
+            bounce: c.bounce,
+        },
         &mut stokes,
         &mut path_pdf,
     );
@@ -504,50 +373,18 @@ fn cpu_scatter_or_extinguish(
 
 /// Runs the scatter or extinguish check against the CPU reference.
 ///
+/// # Errors
+///
+/// As [`run_hg_sample`].
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_scatter_or_extinguish(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<ScatterOrExtinguishCase> {
+) -> SelfCheck<UlpCheckResult<ScatterOrExtinguishCase>> {
     let cases = build_scatter_cases();
-    let total = cases.len();
-    let in_buf = compute::upload(
-        &ctx.device,
-        "scatter in",
-        &cases,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let out_buf = compute::zeroed_buffer::<f32>(
-        &ctx.device,
-        "scatter out",
-        total * 45,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let pipeline = compute::create_compute_pipeline(
-        &ctx.device,
-        "scatter_or_extinguish_main",
-        SHADER_SRC,
-        "scatter_or_extinguish_main",
-    );
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "scatter bind group",
-        &pipeline,
-        &[(34, &in_buf), (35, &out_buf)],
-    );
-    let workgroups = u32::try_from(total)
-        .expect("the dispatched case count fits in u32")
-        .div_ceil(64);
-    compute::dispatch_and_wait(
-        &ctx.device,
-        &ctx.queue,
-        &pipeline,
-        &bind_group,
-        (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 45);
+    let gpu_out = dispatch_scatter_cases(ctx, &cases)?;
 
     let mut acc = UlpAccumulator::new(
         "maybe_scatter_or_extinguish",
@@ -557,7 +394,7 @@ pub fn run_scatter_or_extinguish(
     for (idx, case) in cases.iter().enumerate() {
         let (cpu_scattered, cpu_t_free, cpu_new_dir, cpu_stokes, cpu_pdf) =
             cpu_scatter_or_extinguish(case);
-        let base = idx * 45;
+        let base = idx * SCATTER_OUT_FLOATS;
         acc.record(
             case,
             "scattered",
@@ -582,7 +419,59 @@ pub fn run_scatter_or_extinguish(
             acc.record(case, "path_pdf", cpu_pdf[k], gpu_out[base + 37 + k]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+/// Floats of one case in the kernel's output: hit flag, free path, direction, 8 Stokes vectors
+/// and 8 path densities.
+const SCATTER_OUT_FLOATS: usize = 45;
+
+/// Runs `scatter_or_extinguish_main` over `cases` and returns its output floats.
+fn dispatch_scatter_cases(
+    ctx: &crate::renderer::gpu::GpuContext,
+    cases: &[ScatterOrExtinguishCase],
+) -> SelfCheck<Vec<f32>> {
+    let total = cases.len();
+    let in_buf = compute::upload(
+        &ctx.device,
+        "scatter in",
+        cases,
+        wgpu::BufferUsages::STORAGE,
+    );
+    let out_buf = compute::zeroed_buffer::<f32>(
+        &ctx.device,
+        "scatter out",
+        total * SCATTER_OUT_FLOATS,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let pipeline = compute::create_compute_pipeline(
+        &ctx.device,
+        "scatter_or_extinguish_main",
+        SHADER_SRC,
+        "scatter_or_extinguish_main",
+    );
+    let bind_group = compute::bind_buffers(
+        &ctx.device,
+        "scatter bind group",
+        &pipeline,
+        &[(34, &in_buf), (35, &out_buf)],
+    );
+    let workgroups = u32::try_from(total)
+        .expect("the dispatched case count fits in u32")
+        .div_ceil(64);
+    compute::dispatch_and_wait(
+        &ctx.device,
+        &ctx.queue,
+        &pipeline,
+        &bind_group,
+        (workgroups, 1, 1),
+    )
+    .in_check("scattering::run_tensors")?;
+    ctx.checked_readback(
+        &out_buf,
+        total * SCATTER_OUT_FLOATS,
+        "scattering::run_tensors",
+    )
 }
 
 #[cfg(test)]
@@ -600,5 +489,137 @@ mod tests {
             .count();
         assert!(scattered > 0, "no case scatters");
         assert!(scattered < cases.len(), "every case scatters");
+    }
+
+    /// What one forced case answered.
+    #[derive(Clone, Copy)]
+    struct ForcedRow {
+        g: f32,
+        hit: bool,
+        dir: [f32; 3],
+        densities: [f32; 8],
+    }
+
+    /// The hostile asymmetries the forced bank must hold, each on its own.
+    const HOSTILE: [(&str, f32); 7] = [
+        ("NaN", f32::NAN),
+        ("+inf", f32::INFINITY),
+        ("-inf", f32::NEG_INFINITY),
+        ("+1", 1.0),
+        ("-1", -1.0),
+        ("+5", 5.0),
+        ("-5", -5.0),
+    ];
+
+    /// The failures of the forced bank: a hostile class without a row, and every row that did
+    /// not scatter, has a direction off unit length by more than `1e-5`, or a density that is
+    /// not finite.
+    fn forced_scatter_failures(rows: &[ForcedRow]) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (label, g) in HOSTILE {
+            let of_class: Vec<&ForcedRow> = rows
+                .iter()
+                .filter(|row| {
+                    if g.is_nan() {
+                        row.g.is_nan()
+                    } else {
+                        row.g.to_bits() == g.to_bits()
+                    }
+                })
+                .collect();
+            if of_class.is_empty() {
+                failures.push(format!("{label}: no case"));
+            }
+            for row in of_class {
+                let length_error = (Vec3::from_array(row.dir).length() - 1.0).abs();
+                if !row.hit {
+                    failures.push(format!("{label}: no scatter"));
+                } else if length_error.is_nan() || length_error > 1e-5 {
+                    failures.push(format!("{label}: direction {:?}", row.dir));
+                } else if !row.densities.iter().all(|density| density.is_finite()) {
+                    failures.push(format!("{label}: densities {:?}", row.densities));
+                }
+            }
+        }
+        failures
+    }
+
+    fn cpu_forced_rows() -> Vec<ForcedRow> {
+        scatter_extreme_asymmetry_cases()
+            .iter()
+            .map(|case| {
+                let (hit, _, dir, _, densities) = cpu_scatter_or_extinguish(case);
+                ForcedRow {
+                    g: case.g,
+                    hit,
+                    dir,
+                    densities,
+                }
+            })
+            .collect()
+    }
+
+    /// Every ray of every hostile asymmetry scatters into a
+    /// unit direction with finite densities, so the GPU comparison has a real value to match.
+    /// Fails on one missed scatter, a direction off unit length by `5e-5`, or a hostile value
+    /// missing from the bank. The general grid keeps its own surviving rays.
+    #[test]
+    fn every_extreme_asymmetry_case_scatters_with_a_unit_direction() {
+        let rows = cpu_forced_rows();
+        assert_eq!(forced_scatter_failures(&rows), [] as [String; 0]);
+
+        let mut one_miss = rows.clone();
+        one_miss[0].hit = false;
+        assert_eq!(forced_scatter_failures(&one_miss), ["NaN: no scatter"]);
+
+        let mut long = rows.clone();
+        let last = long.len() - 1;
+        long[last].dir = [0.0, 0.0, 1.000_05];
+        assert_eq!(forced_scatter_failures(&long).len(), 1);
+
+        for (label, g) in HOSTILE {
+            let without: Vec<ForcedRow> = rows
+                .iter()
+                .copied()
+                .filter(|row| row.g.to_bits() != g.to_bits())
+                .collect();
+            assert_eq!(
+                forced_scatter_failures(&without),
+                [format!("{label}: no case")]
+            );
+        }
+
+        let survived = build_general_scatter_cases()
+            .iter()
+            .map(cpu_scatter_or_extinguish)
+            .filter(|(hit, _, _, _, densities)| {
+                !hit && densities.iter().all(|density| density.is_finite())
+            })
+            .count();
+        assert!(survived > 0, "the general grid keeps rays that survive");
+    }
+
+    /// The kernel answers the forced bank by the same rule.
+    /// Fails when the WGSL clamp lets a hostile asymmetry through or a ray does not scatter.
+    #[test]
+    fn the_kernel_scatters_every_extreme_asymmetry_case() {
+        let name = "the_kernel_scatters_every_extreme_asymmetry_case";
+        let Some(ctx) = crate::renderer::gpu::test_support::context_or_skip(name) else {
+            return;
+        };
+        let cases = scatter_extreme_asymmetry_cases();
+        let out = dispatch_scatter_cases(&ctx, &cases).expect("the forced bank ran");
+        let rows: Vec<ForcedRow> = cases
+            .iter()
+            .zip(out.as_chunks::<SCATTER_OUT_FLOATS>().0)
+            .map(|(case, floats)| ForcedRow {
+                g: case.g,
+                hit: floats[0].to_bits() == 1.0f32.to_bits(),
+                dir: [floats[2], floats[3], floats[4]],
+                densities: std::array::from_fn(|k| floats[37 + k]),
+            })
+            .collect();
+        assert_eq!(rows.len(), cases.len());
+        assert_eq!(forced_scatter_failures(&rows), [] as [String; 0]);
     }
 }

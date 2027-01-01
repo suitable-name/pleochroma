@@ -136,10 +136,8 @@ impl FrameDiff {
 
 /// The mean, over the pixels that are finite in both frames, of the pixel's largest absolute
 /// channel in either frame; 0 when there is no such pixel.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the mean of f32 values is in f32 range"
-)]
+///
+/// The mean of f32 values is in f32 range.
 fn frame_level(a: &[Vec3], b: &[Vec3]) -> f32 {
     let mut sum = 0.0f64;
     let mut count = 0usize;
@@ -152,7 +150,7 @@ fn frame_level(a: &[Vec3], b: &[Vec3]) -> f32 {
     if count == 0 {
         return 0.0;
     }
-    (sum / count as f64) as f32
+    crate::cast::f64_to_f32(sum / count as f64)
 }
 
 /// Compares `a` against `b` (same length) for a pass of `spp` samples per pixel.
@@ -161,10 +159,9 @@ fn frame_level(a: &[Vec3], b: &[Vec3]) -> f32 {
 ///
 /// Panics if the slices differ in length.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the §7.2 golden tolerance is defined with separately rounded operations; a fused form could flip a borderline pixel"
-)]
+///
+/// The §7.2 golden tolerance is defined with separately rounded operations (a fused form could
+/// flip a borderline pixel), so the products are named before they are added.
 pub fn compare_frames(a: &[Vec3], b: &[Vec3], spp: u32) -> FrameDiff {
     assert_eq!(a.len(), b.len(), "frames must have the same pixel count");
     let spp_tol = 1e-6 * spp as f32;
@@ -195,7 +192,8 @@ pub fn compare_frames(a: &[Vec3], b: &[Vec3], spp: u32) -> FrameDiff {
                 let d = (va - vb).abs();
                 diff.max_abs_diff = diff.max_abs_diff.max(d);
                 let largest = va.abs().max(vb.abs());
-                if d > 1e-5 * largest + spp_tol {
+                let scaled = 1e-5 * largest;
+                if d > scaled + spp_tol {
                     tol_fail = true;
                 }
                 if d > FrameDiff::ROUNDING_RELATIVE_BOUND * (largest + level) {

@@ -1,0 +1,608 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { MaterialColorVariantsSection } from "../../../ui/components/material_editor/color_variants_section.slint";
+import { LchEditor } from "../../../ui/components/material_editor/lch_editor.slint";
+import { ColorEditorHost } from "../../../ui/models/body_color_editor.slint";
+import { TipButton } from "../../../ui/components/compact_controls.slint";
+import { KeyboardModel, KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/parts.slint";
+import { ConfirmActionDialog } from "../../../ui/components/confirm_action_dialog.slint";
+import { WindowState } from "../../../ui/components/app/window_state.slint";
+import { SweepDialog } from "../../../ui/components/sweep_dialog.slint";
+import { SweepModel } from "../../../ui/models/sweep.slint";
+import { TierBuilderPopover } from "../../../ui/components/tier_builder_popover.slint";
+import { VerdictPopover } from "../../../ui/components/verdict_popover.slint";
+import { GuideOverlayLayer } from "../../../ui/components/guide_panel.slint";
+import { MaterialEditorDialog } from "../../../ui/components/material_editor_dialog.slint";
+import { ViewportModel } from "../../../ui/models/viewport.slint";
+import { MetadataEditorDialog } from "../../../ui/components/metadata_editor_dialog.slint";
+import { LibraryModel } from "../../../ui/models/library.slint";
+import { ImportDialog } from "../../../ui/components/import_dialog.slint";
+import { AnchorExplainer } from "../../../ui/components/anchor_explainer.slint";
+import { FloatingPanels } from "../../../ui/components/app/floating_panels.slint";
+import { EditorDesignSettings } from "../../../ui/components/editor_design_settings.slint";
+import { DesignSheet } from "../../../ui/components/editor_design_sheet.slint";
+import { DesignSheetModel } from "../../../ui/models/design_sheet.slint";
+import { GearRemapDialog } from "../../../ui/components/editor_gear_remap_dialog.slint";
+import { EditorModel } from "../../../ui/models/editor.slint";
+import { ShortcutOverlay } from "../../../ui/components/shortcut_overlay.slint";
+import { ShortcutsModel } from "../../../ui/models/shortcuts.slint";
+import { RetargetDialog } from "../../../ui/components/retarget_dialog.slint";
+import { RetargetModel } from "../../../ui/models/retarget.slint";
+import { LibrarySessionBanner } from "../../../ui/components/app/library_session_banner.slint";
+import { SettingsRecoveryBanner } from "../../../ui/components/app/settings_recovery_banner.slint";
+import { GlossaryDialog } from "../../../ui/components/glossary_dialog.slint";
+import { RoughPlanModel } from "../../../ui/models/rough_plan.slint";
+import { ConfirmReplaceRow, ConfirmOverwriteRow } from "../../../ui/components/rough_planner/save_name_row.slint";
+
+// The two questions of the Rough Planner's results column, built while their flag is set.
+export component PlannerQuestionsUnit inherits Window {
+    width: 380px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        alignment: start;
+        if RoughPlanModel.confirm_replace_open: ConfirmReplaceRow { }
+        if RoughPlanModel.confirm_overwrite_open: ConfirmOverwriteRow { }
+    }
+}
+
+// The Color Variants section in a scrolled area of a dialog that counts its dismissals.
+export component ColorVariantsUnit inherits Window {
+    callback dismissed();
+    out property <length> scrolled: view.content-y;
+    width: 440px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+    modal := ModalScope {
+        title: "Gem Material Editor";
+        dismissed => { root.dismissed(); }
+        view := ScrollView {
+            content-width: self.visible-width;
+            // As the dialog's body has it: a layout of its own, so the area knows its height.
+            VerticalLayout {
+                section := MaterialColorVariantsSection { }
+            }
+        }
+    }
+    KeyboardWatch { at_rest: modal.has-focus; }
+}
+
+// The color editor in a dialog, with a button standing for the host's own.
+export component LchEditorDialogUnit inherits Window {
+    in-out property <bool> editing: true;
+    callback dismissed();
+    width: 400px;
+    height: 800px;
+    default-font-family: "FixedTestFont";
+    modal := ModalScope {
+        title: "Gem Material Editor";
+        dismissed => { root.dismissed(); }
+        VerticalLayout {
+            alignment: start;
+            opener := TipButton {
+                text: "Host";
+                hint: "Stands for the button that opens the editor.";
+            }
+            if root.editing: LchEditor {
+                host: ColorEditorHost.material-dialog;
+                cancelled => {
+                    root.editing = false;
+                    opener.focus();
+                }
+            }
+        }
+    }
+    KeyboardWatch { at_rest: modal.has-focus; }
+}
+
+// The glossary dialog alone.
+export component GlossaryDialogUnit inherits Window {
+    width: 800px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    GlossaryDialog { width: 100%; height: 100%; }
+}
+
+// The Design row with its sheet mounted as the main window mounts it, and a button the sheet
+// lies over.
+export component DesignSheetUnit inherits Window {
+    in property <length> unit_width: 900px;
+    in property <length> unit_height: 800px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    in property <length> row_top: 72px;
+    in property <length> row_left: 20px;
+    in property <bool> row_shown: true;
+    callback behind_pressed();
+
+    if root.row_shown: row := EditorDesignSettings {
+        x: root.row_left;
+        y: root.row_top;
+        width: 560px;
+        height: 48px;
+    }
+    behind := KitButton {
+        x: 780px;
+        y: 760px;
+        text: "Behind";
+        clicked => { root.behind_pressed(); }
+    }
+    if DesignSheetModel.open: sheet := DesignSheet {
+        width: 100%;
+        height: 100%;
+        layer: 392;
+    }
+}
+
+// The gear change dialog mounted as the main window mounts it, over a button it covers.
+export component GearRemapDialogUnit inherits Window {
+    width: 900px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    callback behind_pressed();
+
+    KitButton {
+        x: 10px;
+        y: 10px;
+        text: "Behind";
+        hint: "A button the dialog lies over.";
+        clicked => { root.behind_pressed(); }
+    }
+    if EditorModel.gear_remap_open: dialog := GearRemapDialog { width: 100%; height: 100%; layer: 404; }
+}
+
+// The Gem Material Editor inside a surface that stands for the window, built while
+// `ViewportModel.material_editor_open` is set. `leaked` counts the keys that reached the window.
+export component MaterialEditorDialogUnit inherits Window {
+    in property <length> unit_width: 700px;
+    in property <length> unit_height: 900px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    out property <int> leaked: 0;
+    base := KeyboardSurface {
+        width: 100%;
+        height: 100%;
+        layer: 0;
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            root.leaked += 1;
+            return accept;
+        }
+        if ViewportModel.material_editor_open: editor := MaterialEditorDialog { width: 100%; height: 100%; layer: 300; }
+    }
+    KeyboardWatch { at_rest: base.has-focus; }
+}
+
+// The Import Designs dialog with a question of the app above it, mounted as the window does.
+export component ImportDialogUnit inherits Window {
+    in property <bool> question_open;
+    callback answered(string);
+    width: 1000px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    if LibraryModel.import_open: dialog := ImportDialog { width: 100%; height: 100%; z: 394; layer: 394; }
+    if root.question_open: question := ConfirmActionDialog {
+        width: 100%;
+        height: 100%;
+        z: 916;
+        layer: 916;
+        heading: "Update Existing Design?";
+        primary_label: "Continue";
+        secondary_label: "";
+        primary => { root.answered("continue"); }
+        cancel => { root.answered("cancel"); }
+    }
+}
+
+// The metadata editor, mounted the same way while `LibraryModel.metadata_editor_open` is set.
+export component MetadataEditorDialogUnit inherits Window {
+    width: 700px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    out property <int> leaked: 0;
+    base := KeyboardSurface {
+        width: 100%;
+        height: 100%;
+        layer: 0;
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            root.leaked += 1;
+            return accept;
+        }
+        if LibraryModel.metadata_editor_open: editor := MetadataEditorDialog { width: 100%; height: 100%; layer: 406; }
+    }
+    KeyboardWatch { at_rest: base.has-focus; }
+}
+
+// The anchor card over a window that keeps Tab for the card.
+export component AnchorCardUnit inherits Window {
+    in property <bool> shown: true;
+    width: 800px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            return accept;
+        }
+        if root.shown: AnchorExplainer { width: 100%; height: 100%; z: 912; layer: 912; }
+    }
+}
+
+export component GuideLayerUnit inherits Window {
+    in property <bool> open;
+    in property <bool> parked;
+    callback dismissed();
+    callback other(string);
+    callback base_key(string);
+
+    width: 900px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            root.base_key(event.text);
+            return accept;
+        }
+        spare := KitButton { text: "Spare"; }
+        if root.open: dialog := ModalScope {
+            title: "Dialog";
+            layer: 430;
+            z: 430;
+            dismissed => { root.dismissed(); }
+            other_key(event) => { root.other(event.text); }
+        }
+        guide := GuideOverlayLayer {
+            width: 100%;
+            height: 100%;
+            z: 600;
+            parked: root.parked;
+        }
+    }
+}
+
+// The Angle Sweep dialog alone; a test sets the size of the window.
+export component SweepDialogUnit inherits Window {
+    in property <length> unit_width: 1048px;
+    in property <length> unit_height: 480px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface { width: 100%; height: 100%; }
+    KeyboardWatch { at_rest: base.has-focus; }
+    if SweepModel.dialog_open: sheet := SweepDialog { width: 100%; height: 100%; z: 10; layer: 10; }
+}
+
+export component TierBuilderUnit inherits Window {
+    width: 400px;
+    height: 420px;
+    default-font-family: "FixedTestFont";
+    in property <int> kind: 1;
+    in property <int> status: 2;
+    in property <string> merge_reach;
+    in-out property <int> side <=> builder.side;
+    in-out property <int> teeth <=> builder.teeth;
+    callback edited();
+    callback apply();
+    callback cancel();
+    builder := TierBuilderPopover {
+        width: 100%;
+        kind: root.kind;
+        status: root.status;
+        merge_reach: root.merge_reach;
+        edited => { root.edited(); }
+        apply => { root.apply(); }
+        cancel => { root.cancel(); }
+    }
+}
+
+// The main window's floating panels over a surface that stands for the stone, inside a surface
+// that takes the keys no panel took.
+export component FloatingPanelsUnit inherits Window {
+    in property <bool> design_place;
+    in property <bool> beside;
+    in property <length> panel_width;
+    callback stone_clicked();
+    callback stone_wheeled(length);
+    callback outer_key(string, bool);
+    public function focus_window() { base.focus(); }
+
+    in property <length> unit_width: 1600px;
+    in property <length> unit_height: 900px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            root.outer_key(event.text, event.modifiers.control);
+            return accept;
+        }
+        stone := TouchArea {
+            clicked => { root.stone_clicked(); }
+            scroll-event(event) => { root.stone_wheeled(event.delta-y); accept }
+        }
+        FloatingPanels {
+            width: 100%;
+            height: 100%;
+            design_place: root.design_place;
+            beside: root.beside;
+            panel_width: root.panel_width;
+        }
+    }
+}
+
+export component VerdictPopoverUnit inherits Window {
+    width: 500px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    popover := VerdictPopover {}
+    public function open() { popover.show(); }
+}
+
+// The keyboard shortcut list mounted as the main window mounts it, over a button.
+export component ShortcutOverlayUnit inherits Window {
+    width: 700px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    callback behind_pressed();
+
+    behind := KitButton {
+        x: 0px;
+        y: 0px;
+        text: "Behind";
+        clicked => { root.behind_pressed(); }
+    }
+    if ShortcutsModel.open: overlay := ShortcutOverlay {
+        width: 100%;
+        height: 100%;
+        layer: 434;
+    }
+}
+
+export component ModalScopeUnit inherits Window {
+    in property <bool> open;
+    in property <bool> controls: true;
+    in property <bool> dismissable: true;
+    in property <bool> closes_outside: true;
+    in property <bool> can_confirm;
+    in property <bool> focus_on_open: true;
+    in property <bool> dim: true;
+    in property <bool> enabled: true;
+    in property <bool> takes_enter;
+    in property <bool> inner_open;
+    in property <bool> inner_can_confirm;
+
+    callback dismissed();
+    callback confirmed();
+    callback other(string, bool);
+    callback window_key(string);
+    callback under_wheel();
+    callback behind_pressed();
+    callback field_accepted();
+    callback first_pressed();
+    callback inner_confirmed();
+
+    width: 600px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            root.window_key(event.text);
+            return accept;
+        }
+        under := TouchArea {
+            scroll-event(event) => { root.under_wheel(); accept }
+        }
+        behind := KitButton {
+            x: 0px;
+            y: 0px;
+            text: "Behind";
+            clicked => { root.behind_pressed(); }
+        }
+        if root.open: dialog := ModalScope {
+            title: "Example";
+            layer: 400;
+            z: 400;
+            dismissable: root.dismissable;
+            closes_outside: root.closes_outside;
+            can_confirm: root.can_confirm;
+            focus_on_open: root.focus_on_open;
+            dim: root.dim;
+            enabled: root.enabled;
+            dismissed => { root.dismissed(); }
+            confirmed => { root.confirmed(); }
+            other_key(event) => { root.other(event.text, event.modifiers.control); }
+
+            card := Rectangle {
+                z: 5;
+                x: 150px;
+                y: 100px;
+                width: 300px;
+                height: 200px;
+                Shield {}
+                if root.controls: VerticalLayout {
+                    alignment: start;
+                    padding: 8px;
+                    spacing: 8px;
+                    first := KitButton {
+                        text: "First";
+                        clicked => { root.first_pressed(); }
+                    }
+                    name-field := LineEdit {
+                        accessible-label: "Name";
+                        accepted => {
+                            root.field_accepted();
+                            if root.takes_enter { KeyboardModel.take_enter(); }
+                        }
+                    }
+                    last := KitButton { text: "Last"; }
+                }
+            }
+
+            if root.inner_open: inner := ModalScope {
+                title: "Inner";
+                layer: 600;
+                z: 600;
+                can_confirm: root.inner_can_confirm;
+                confirmed => { root.inner_confirmed(); }
+                inner-field := LineEdit { accessible-label: "Inner"; }
+            }
+        }
+    }
+}
+
+export component QuestionUnit inherits Window {
+    in property <bool> dialog_open;
+    in-out property <bool> question_open;
+    in property <bool> window_question_open;
+    in property <string> primary: "Clear";
+    in property <string> secondary: "Keep";
+    in property <string> tertiary;
+    in property <bool> may_cancel: true;
+
+    callback dialog_dismissed();
+    callback cancelled();
+    callback answered();
+    // Which answer of the question was given.
+    callback picked(string);
+    // A key that reached the scope behind the dialogs.
+    callback behind_key(string);
+
+    width: 600px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            // A rejected Tab comes by here on its way to the window, which moves the keyboard.
+            if event.text != Key.Tab && event.text != Key.Backtab {
+                root.behind_key(event.text);
+            }
+            reject
+        }
+        if root.dialog_open: dialog := ModalScope {
+            title: "Dialog";
+            layer: 420;
+            z: 420;
+            dismissed => { root.dialog_dismissed(); }
+            Rectangle {
+                width: 300px;
+                height: 200px;
+                Shield {}
+                KitButton { text: "First"; }
+            }
+            if root.question_open: question := ConfirmActionDialog {
+                heading: "Clear the Cache?";
+                primary_label: root.primary;
+                secondary_label: root.secondary;
+                tertiary_label: root.tertiary;
+                dismissable: root.may_cancel;
+                cancel => {
+                    root.picked("cancel");
+                    root.question_open = false;
+                    root.cancelled();
+                }
+                primary => {
+                    root.picked("primary");
+                    root.answered();
+                }
+                secondary => {
+                    root.picked("secondary");
+                    root.question_open = false;
+                }
+                tertiary => { root.picked("tertiary"); }
+            }
+        }
+        if root.window_question_open: window-question := ModalScope {
+            title: "Window";
+            layer: 900;
+            z: 900;
+        }
+    }
+    KeyboardWatch { at_rest: base.has-focus; }
+}
+
+export component RetargetDialogUnit inherits Window {
+    in property <bool> short_view;
+    width: 1280px;
+    height: root.short_view ? 480px : 900px;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            accept
+        }
+        KitButton { text: "Behind"; }
+        if root.short_view: background_scroll := ScrollView {
+            width: parent.width;
+            height: parent.height;
+            content-height: 1200px;
+            background_marker := Rectangle { width: 16px; height: 16px; x: 8px; y: 80px; }
+        }
+        if RetargetModel.is_open || RetargetModel.compare_open: RetargetDialog {
+            width: 100%;
+            height: 100%;
+            z: 402;
+            layer: 402;
+        }
+    }
+}
+
+export component LibrarySessionBannerUnit inherits Window {
+    // Wide enough for the three buttons of the temporary library side by side in the test font.
+    width: 900px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+    LibrarySessionBanner { width: 100%; height: 100%; }
+}
+
+export component SettingsRecoveryBannerUnit inherits Window {
+    width: 700px;
+    height: 160px;
+    default-font-family: "FixedTestFont";
+    SettingsRecoveryBanner { width: 100%; height: 100%; }
+}
+
+export component WindowStateUnit inherits Window {
+    in property <length> state_width: 1600px;
+    in property <int> state_tab;
+    in property <bool> close_question_open;
+    out property <string> open_dialog: state.open_dialog;
+    out property <bool> dialog_open: state.dialog_open;
+    out property <bool> overlay_open: state.overlay_open;
+    out property <bool> consent: state.update_consent_open;
+    out property <bool> radv: state.radv_prompt_open;
+    out property <bool> welcome: state.welcome_open;
+    out property <bool> at_top: state.toast_at_top;
+    out property <bool> lifted: state.guide_lifted;
+    out property <length> tiers_width: state.tiers_width;
+    out property <length> tiers_width_max: state.tiers_width_max;
+    out property <length> panel_width: state.panel_width;
+    out property <bool> edit_wide: state.edit_wide;
+
+    width: 600px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    state := WindowState {
+        window_width: root.state_width;
+        active_tab: root.state_tab;
+        close_confirm_open: root.close_question_open;
+        main_at_rest: true;
+    }
+}

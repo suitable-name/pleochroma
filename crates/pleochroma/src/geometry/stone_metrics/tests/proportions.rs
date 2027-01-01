@@ -1,6 +1,8 @@
 //! [`StoneProportions`] coverage: the table-percent readout and its `None`
 //! case, plus the `to_mm` scale conversion.
 
+pub(super) const SOURCE: &str = file!();
+
 use glam::DVec3;
 
 use crate::geometry::stone_metrics::{
@@ -67,8 +69,8 @@ fn stone_proportions_reads_100_percent_table_on_a_plain_box() {
     );
 }
 
-/// A table cut into several rings with one facet id (as a tool carves it) reads the extent
-/// of all of them, not of the first.
+/// A table cut into several rings with one facet id (as a tool carves it) reads the
+/// extent of all of them, not of the first.
 #[test]
 fn table_percent_spans_every_ring_of_a_carved_table() {
     let planes = vec![
@@ -96,6 +98,33 @@ fn table_percent_spans_every_ring_of_a_carved_table() {
     mesh.rings.push((2, strip(0.2, 1.0)));
     let proportions = StoneProportions::from_solid(&metrics, &mesh, &planes);
     assert!((proportions.table_percent.expect("a table") - 100.0).abs() < 1e-6);
+}
+
+/// `table_percent` is tested between 0 and 100 too: a hip-roofed block cut flat at
+/// `y = 0.5` has a table of half the stone's width (the roofs `x + y = 1` reach `x = 0.5`
+/// there), so the readout is 50, not the 100 of a plain box.
+#[test]
+fn table_percent_reads_the_table_extent_of_a_truncated_hip_roof() {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let planes = vec![
+        (DVec3::X, 1.0),
+        (DVec3::NEG_X, 1.0),
+        (DVec3::Z, 1.0),
+        (DVec3::NEG_Z, 1.0),
+        (DVec3::NEG_Y, 0.5),
+        (DVec3::Y, 0.5),
+        (DVec3::new(s, s, 0.0), s),
+        (DVec3::new(-s, s, 0.0), s),
+        (DVec3::new(0.0, s, s), s),
+        (DVec3::new(0.0, s, -s), s),
+    ];
+    let metrics = measure_solid(&planes).expect("truncated roof must measure");
+    let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+        panic!("truncated roof must close");
+    };
+    let proportions = StoneProportions::from_solid(&metrics, &mesh, &planes);
+    let table = proportions.table_percent.expect("the flat top is a table");
+    assert!((table - 50.0).abs() < 1e-6, "table percent {table}");
 }
 
 /// The hip-roofed block has no facet with an outward normal near

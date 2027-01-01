@@ -2,12 +2,13 @@
 //! specific-gravity lookup, and the material-override resolution in
 //! [`super::materials`].
 
-use super::{
-    JobDesignNames, JobStone, PlanesOwner, RenderContext,
-    materials::{resolve_material, resolve_material_with_override},
+use super::{DesignNames, JobStone, PlanesOwner, RemoteFlags, RenderContext};
+use pleochroma::{
+    geometry::cuts::StandardGemCuts, optics::materials::GemMaterial, render_setup::find_material,
 };
-use pleochroma::{geometry::cuts::StandardGemCuts, optics::materials::GemMaterial};
 use std::sync::Arc;
+
+mod design_color;
 
 // ---- PlanesOwner / claim_active_planes ------------------------
 
@@ -170,8 +171,6 @@ fn a_nonzero_stone_width_claim_for_the_same_owner_is_not_an_owner_change() {
         None,
         PlanesOwner::Editor { generation: 1 },
     ));
-    // A second claim at the same or a newer generation is a re-solved design, not a
-    // different stone, so the warning does not fire.
     assert!(ctx.claim_active_planes(
         Arc::new(Vec::new()),
         None,
@@ -322,48 +321,37 @@ fn custom_gem_data_finds_an_entry_case_insensitively() {
     assert_eq!(ctx.custom_gem_data("Custom Diamond"), None);
 }
 
-// ---- resolve_material_with_override -----------------------
-
 #[test]
-fn no_override_falls_through_to_the_plain_by_name_lookup() {
-    let materials = GemMaterial::all_materials();
-    let by_name = resolve_material(&materials, &[], "Diamond").expect("Diamond resolves");
-    let via_override_fn =
-        resolve_material_with_override(&materials, &[], None, "Diamond").expect("Diamond resolves");
-    assert_eq!(by_name.name, via_override_fn.name);
-    assert_eq!(by_name.dispersion, via_override_fn.dispersion);
-}
+fn the_base_material_is_the_override_else_the_name() {
+    let quartz = GemMaterial::new_custom("Quartz-ish", 1.5442, 0.013, 0.0, [0.0; 3]);
+    let mut garnet = GemMaterial::new_custom("My Garnet", 1.74, 0.02, 0.0, [0.0; 3]);
+    garnet.zoning = GemMaterial::ametrine().zoning;
+    let ctx = RenderContext {
+        custom_materials: Arc::new(vec![garnet]),
+        ..RenderContext::default()
+    };
 
-#[test]
-fn an_override_wins_regardless_of_what_material_name_says() {
-    let materials = GemMaterial::all_materials();
-    let quartz = GemMaterial::new_custom("Quartz-ish", 1.5442, 0.013, 0.0, [0.0, 0.0, 0.0]);
-    let resolved = resolve_material_with_override(
-        &materials,
-        &[],
-        Some(&quartz),
-        "Diamond", // the stale/fallback name a design with no real material carries
-    )
-    .expect("an explicit override always resolves");
-    assert_eq!(resolved.name, quartz.name);
-    assert_eq!(resolved.dispersion, quartz.dispersion);
-}
-
-#[test]
-fn an_unrecognized_name_refuses_rather_than_substituting_diamond() {
-    // `resolve_material` never falls back to Diamond (see its doc comment), so a deleted
-    // or misspelled name is told apart from a real Diamond.
-    let materials = GemMaterial::all_materials();
-    assert_eq!(
-        resolve_material(&materials, &[], "no such stone"),
-        None,
-        "an unrecognized name must refuse, not silently resolve to Diamond"
-    );
-    assert_eq!(
-        resolve_material_with_override(&materials, &[], None, "no such stone"),
-        None,
-        "with no override, the by-name refusal must still propagate"
-    );
+    for (name, override_material, base_name, host_name) in [
+        ("Diamond", None, Some("Diamond"), Some("Diamond")),
+        ("Diamond", Some(quartz), Some("Quartz-ish"), None),
+        ("no such stone", None, None, None),
+        ("my garnet", None, Some("My Garnet"), Some("My Garnet")),
+    ] {
+        let ctx = RenderContext {
+            material_name: name.to_owned(),
+            material_override: override_material,
+            custom_materials: Arc::clone(&ctx.custom_materials),
+            ..RenderContext::default()
+        };
+        let expected = ctx.material_override.as_ref().or_else(|| {
+            base_name.and_then(|name| find_material(&ctx.custom_materials, name))
+        });
+        assert_eq!(ctx.base_material(), expected);
+        assert_eq!(ctx.active_n_d().to_bits(), expected.map_or(0.0, |m| m.dispersion.n_d()).to_bits());
+        assert_eq!(ctx.zoned_material(), name == "my garnet");
+        assert_eq!(ctx.color_host().as_ref().map(|m| m.name.as_str()), host_name);
+        assert_eq!(ctx.tinted_material_override(), ctx.material_override);
+    }
 }
 
 // ---- Final-picture live transfer ---------------------------------------------------
@@ -381,14 +369,42 @@ fn a_display_only_epoch_acts_as_remote_only_until_released() {
     assert_eq!(effective_live_target(LocalOnly, true), LocalOnly);
 
     let mut ctx = RenderContext {
-        live_display_only: true,
-        remote_active: true,
+        remote: RemoteFlags {
+            active: true,
+            display_only: true,
+            answered: true,
+        },
         ..RenderContext::default()
     };
     assert_eq!(ctx.effective_live_target(), RemoteOnly);
     ctx.release_remote();
-    assert!(!ctx.live_display_only);
+    assert!(!ctx.remote.display_only);
     assert_eq!(ctx.effective_live_target(), Both);
+}
+
+/// A failed remote picture restarts only a view that had stopped tracing here.
+#[test]
+fn a_failed_remote_picture_restarts_only_a_view_that_had_stopped() {
+    let filled = |answered| RenderContext {
+        dirty: false,
+        remote: RemoteFlags {
+            active: true,
+            display_only: true,
+            answered,
+        },
+        live_epoch: Some(Arc::new(crate::bridge::sample_cursor::LiveEpoch::new(4, 4, 16))),
+        ..RenderContext::default()
+    };
+    for (answered, restarted) in [(false, false), (true, true)] {
+        let mut ctx = filled(answered);
+        ctx.release_failed_remote();
+        assert_eq!(ctx.remote, RemoteFlags::default(), "{answered}");
+        assert!(ctx.live_epoch.is_none(), "{answered}");
+        assert_eq!(ctx.dirty, restarted, "{answered}");
+    }
+    let mut ctx = filled(false);
+    ctx.release_remote();
+    assert!(ctx.dirty);
 }
 
 #[test]
@@ -425,9 +441,10 @@ fn a_job_stone(frosted: Vec<u32>) -> JobStone {
         planes: Arc::new(StandardGemCuts::emerald_cut()),
         tools: Arc::new(Vec::new()),
         placements: Vec::new(),
+        preform_planes: 0,
         frosted,
         effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        design: JobDesignNames {
+        design: DesignNames {
             title: "Job design".to_string(),
             designer: "Cutter".to_string(),
             shape: "Emerald".to_string(),
@@ -543,6 +560,7 @@ fn a_geometry_claim_replaces_planes_tools_and_placements_together() {
         Arc::new(StandardGemCuts::emerald_cut()),
         Arc::clone(&tools),
         vec![(1, 0)],
+        0,
         None,
         PlanesOwner::Editor { generation: 1 },
     ));
@@ -557,6 +575,7 @@ fn a_planes_only_claim_clears_the_previous_designs_tools() {
         Arc::new(StandardGemCuts::emerald_cut()),
         a_ball(),
         vec![(0, 0)],
+        0,
         None,
         PlanesOwner::Editor { generation: 1 },
     ));
@@ -586,6 +605,7 @@ fn a_refused_geometry_claim_leaves_the_tools_untouched() {
         Arc::new(StandardGemCuts::emerald_cut()),
         Arc::clone(&tools),
         vec![(0, 0)],
+        0,
         None,
         PlanesOwner::Editor { generation: 9 },
     ));
@@ -593,6 +613,7 @@ fn a_refused_geometry_claim_leaves_the_tools_untouched() {
         Arc::new(StandardGemCuts::standard_round_brilliant()),
         Arc::new(Vec::new()),
         Vec::new(),
+        0,
         None,
         PlanesOwner::Editor { generation: 3 },
     ));
@@ -610,8 +631,59 @@ fn re_claiming_a_planar_stone_keeps_the_same_empty_tool_arc_so_the_scene_identit
         Arc::new(StandardGemCuts::emerald_cut()),
         Arc::new(Vec::new()),
         Vec::new(),
+        0,
         None,
         PlanesOwner::Editor { generation: 1 },
     ));
     assert!(Arc::ptr_eq(&ctx.active_tools, &before));
+}
+
+// ---- the preform count travels with the planes ------------------------------------
+
+/// A claim with a preform count stores it with the planes, `active_stone` (the stone a
+/// camera-follow `Reproject` carries) reads it back, a planes-only claim has none, a refused
+/// claim leaves it alone, and a job stone carries its own.
+#[test]
+fn the_preform_count_travels_with_the_planes_into_the_stone_a_reproject_carries() {
+    let mut ctx = RenderContext::default();
+    assert!(ctx.claim_active_geometry(
+        Arc::new(StandardGemCuts::emerald_cut()),
+        Arc::new(Vec::new()),
+        Vec::new(),
+        6,
+        None,
+        PlanesOwner::Editor { generation: 4 },
+    ));
+    assert_eq!(ctx.active_preform_planes, 6);
+    let stone = crate::gui::render::picture_stone::active_stone(&ctx);
+    assert_eq!(stone.preform_plane_count, 6);
+    assert_eq!(stone.planes.len(), ctx.active_planes.len());
+
+    // A refused (stale) claim changes neither the planes nor the count.
+    assert!(!ctx.claim_active_geometry(
+        Arc::new(StandardGemCuts::standard_round_brilliant()),
+        Arc::new(Vec::new()),
+        Vec::new(),
+        2,
+        None,
+        PlanesOwner::Editor { generation: 1 },
+    ));
+    assert_eq!(ctx.active_preform_planes, 6);
+
+    // A planes-only claim is a stone without a preform.
+    assert!(ctx.claim_active_planes(
+        Arc::new(StandardGemCuts::standard_round_brilliant()),
+        None,
+        PlanesOwner::Catalogue { entry_id: 2 },
+    ));
+    assert_eq!(ctx.active_preform_planes, 0);
+
+    let mut job = a_job_stone(Vec::new());
+    job.preform_planes = 3;
+    assert!(ctx.claim_job_geometry(9, job));
+    assert_eq!(ctx.active_preform_planes, 3);
+    assert_eq!(
+        crate::gui::render::picture_stone::active_stone(&ctx).preform_plane_count,
+        3
+    );
 }

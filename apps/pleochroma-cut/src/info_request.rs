@@ -1,8 +1,8 @@
 //! `pleochroma-cut --help` and `--version`: recognized and answered before any window.
 //!
-//! A release build uses the Windows GUI subsystem, so it has no console of its own and
-//! `--help` used to open the editor. `main` calls [`answer_if_requested`] first of all, before
-//! Slint, the GPU or the RADV workaround's restart wait are touched.
+//! A release build uses the Windows GUI subsystem, so it has no console of its own, and a
+//! `--help` nobody answers would open the editor. `main` calls [`answer_if_requested`] first
+//! of all, before Slint, the GPU or the RADV workaround's restart wait are touched.
 //!
 //! Where the text goes:
 //! - Windows with a standard output the process was started with (a redirect or a pipe):
@@ -86,62 +86,52 @@ pub fn text_for(request: InfoRequest) -> String {
 
 /// Answers `--help` or `--version` when the line asks for it.
 ///
-/// Returns `true` when the request was answered and the program should exit with status 0
-/// without opening anything. Call it before any window, Slint or GPU call.
+/// Returns `None` when the line asks for nothing and the program goes on. `Some(true)` means
+/// the answer was shown and the program should exit with status 0 without opening anything;
+/// `Some(false)` means it could not be shown by any way and the program should exit with a
+/// failure. Call it before any window, Slint or GPU call.
 #[must_use]
-pub fn answer_if_requested(args: impl IntoIterator<Item = OsString>) -> bool {
-    let Some(request) = info_request(args) else {
-        return false;
-    };
-    show(&text_for(request), request);
-    true
+pub fn answer_if_requested(args: impl IntoIterator<Item = OsString>) -> Option<bool> {
+    let request = info_request(args)?;
+    Some(show(&text_for(request), request))
 }
 
 #[cfg(not(windows))]
-fn show(text: &str, _request: InfoRequest) {
+fn show(text: &str, _request: InfoRequest) -> bool {
     use std::io::Write as _;
     // A closed pipe (`| head`) is no reason to fail.
     let _ = std::io::stdout().write_all(text.as_bytes());
+    true
 }
 
 #[cfg(windows)]
-fn show(text: &str, request: InfoRequest) {
-    windows_output::show(text, request);
+fn show(text: &str, request: InfoRequest) -> bool {
+    windows_output::show(text, request)
 }
 
-/// The Windows output paths. Raw `kernel32` and `user32` declarations, as the worker's
-/// console launcher does, so no extra crate is needed.
+/// Tries the ways in order and stops at the first that works. `false` when none does.
+#[cfg(any(windows, test))]
+fn first_that_works(ways: &[&dyn Fn() -> bool]) -> bool {
+    ways.iter().any(|way| way())
+}
+
+/// The Windows output paths, through the typed `windows-sys` bindings.
 #[cfg(windows)]
 mod windows_output {
     use super::InfoRequest;
-    use std::{io::Write as _, os::windows::ffi::OsStrExt as _};
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetStdHandle(standard_handle: u32) -> isize;
-        fn AttachConsole(process_id: u32) -> i32;
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn MessageBoxW(window: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
-    }
-
-    /// `STD_OUTPUT_HANDLE`, which is `(DWORD)-11`.
-    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
-    /// `ATTACH_PARENT_PROCESS`, which is `(DWORD)-1`.
-    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
-    /// `INVALID_HANDLE_VALUE`, which is `(HANDLE)-1`.
-    const INVALID_HANDLE_VALUE: isize = -1;
-    /// `MB_OK | MB_ICONINFORMATION`.
-    const MB_OK_INFORMATION: u32 = 0x0000_0040;
+    use std::{io::Write as _, os::windows::ffi::OsStrExt as _, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE},
+        UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW},
+    };
 
     /// Whether the process was started with a usable standard output (a redirect, a pipe, or a
     /// console program's own console).
     fn has_standard_output() -> bool {
         // SAFETY: `GetStdHandle` takes a constant selector and reads no memory of ours.
         let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-        handle != 0 && handle != INVALID_HANDLE_VALUE
+        !handle.is_null() && handle != INVALID_HANDLE_VALUE
     }
 
     /// Writes `text` to the parent's console, which this process attaches to first. `false`
@@ -161,8 +151,8 @@ mod windows_output {
         console.write_all(b"\r\n").is_ok() && console.write_all(text.as_bytes()).is_ok()
     }
 
-    /// Shows `text` in a native message box.
-    fn message_box(text: &str, request: InfoRequest) {
+    /// Shows `text` in a native message box. `false` when the box cannot be shown.
+    fn message_box(text: &str, request: InfoRequest) -> bool {
         let caption = match request {
             InfoRequest::Help => "Pleochroma Cut: help",
             InfoRequest::Version => "Pleochroma Cut: version",
@@ -178,28 +168,42 @@ mod windows_output {
         let caption = wide(caption);
         // SAFETY: both pointers come from live, NUL-terminated `Vec<u16>` buffers that outlive
         // the call (it blocks until the box is closed); a null owner window is allowed.
-        unsafe {
-            MessageBoxW(0, body.as_ptr(), caption.as_ptr(), MB_OK_INFORMATION);
-        }
+        let shown = unsafe {
+            MessageBoxW(
+                null_mut(),
+                body.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            )
+        };
+        shown != 0
     }
 
     /// Shows `text` by the first way that works: standard output, the parent console, a
-    /// message box.
-    pub fn show(text: &str, request: InfoRequest) {
-        if has_standard_output() {
-            let _ = std::io::stdout().write_all(text.as_bytes());
-            return;
-        }
-        if !write_to_parent_console(text) {
-            message_box(text, request);
-        }
+    /// message box. `false` when none of them does.
+    pub fn show(text: &str, request: InfoRequest) -> bool {
+        super::first_that_works(&[
+            &|| {
+                if !has_standard_output() {
+                    return false;
+                }
+                // A closed pipe (`--help | more`, ended early) is no failure.
+                let _ = std::io::stdout().write_all(text.as_bytes());
+                true
+            },
+            &|| write_to_parent_console(text),
+            &|| message_box(text, request),
+        ])
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{InfoRequest, info_request, text_for, usage_text, version_line};
-    use std::ffi::OsString;
+    use super::{
+        InfoRequest, answer_if_requested, first_that_works, info_request, text_for, usage_text,
+        version_line,
+    };
+    use std::{cell::Cell, ffi::OsString};
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
@@ -276,6 +280,34 @@ mod tests {
         assert!(usage.contains("--version"));
         assert!(usage.contains("pleochroma-cli --help"));
         assert!(usage.starts_with(&version_line()));
+    }
+
+    #[test]
+    fn the_answer_goes_the_first_way_that_works_and_a_failure_is_told() {
+        let calls = Cell::new(0);
+        let counted = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        assert!(first_that_works(&[&|| false, &|| true, &counted]));
+        assert_eq!(calls.get(), 0);
+        assert!(first_that_works(&[&|| false, &counted]));
+        assert_eq!(calls.get(), 1);
+        assert!(!first_that_works(&[&|| false, &|| false]));
+        assert!(!first_that_works(&[]));
+    }
+
+    #[test]
+    fn a_line_without_a_request_is_not_answered() {
+        assert_eq!(answer_if_requested(os(&["design.psdd"])), None);
+        assert_eq!(answer_if_requested(os(&[])), None);
+        #[cfg(not(windows))]
+        assert_eq!(answer_if_requested(os(&["--version"])), Some(true));
+    }
+
+    #[test]
+    fn the_information_check_logs_nothing() {
+        assert!(!include_str!("info_request.rs").contains(concat!("tracing", "::")));
     }
 
     #[test]

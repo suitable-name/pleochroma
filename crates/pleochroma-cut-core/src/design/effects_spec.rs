@@ -10,13 +10,16 @@
 //! An inclusion preset is a name from the catalogue (`'static`), so the type stays `Copy`; a
 //! name the catalogue does not know (a file from a newer build) reads as "no inclusions".
 
-use pleochroma::optics::{
-    inclusions::{
-        bragg::{DEFAULT_SEED, StructurePattern, StructureSpec},
-        catalogue,
-        spec::{DEFAULT_DENSITY, InclusionSpec, Sheen, SilkColor},
+use pleochroma::{
+    cast::f64_to_f32,
+    optics::{
+        inclusions::{
+            bragg::{DEFAULT_SEED, StructurePattern, StructureSpec},
+            catalogue,
+            spec::{DEFAULT_DENSITY, InclusionSpec, Sheen, SilkColor},
+        },
+        raytracer::surface::EdgeAbrasion,
     },
-    raytracer::surface::EdgeAbrasion,
 };
 
 /// Largest band width of the abraded edge, in model units.
@@ -128,6 +131,18 @@ impl InclusionEffects {
         })
     }
 
+    /// The choice `spec` stands for; `None` for a preset the catalogue does not have.
+    #[must_use]
+    pub fn from_spec(spec: &InclusionSpec) -> Option<Self> {
+        Some(Self {
+            preset: canonical_preset(&spec.preset)?,
+            density: f64::from(spec.density),
+            turn_deg: spec.turn_deg.map(f64::from),
+            sheen: spec.sheen,
+            color: spec.color,
+        })
+    }
+
     /// This choice with every value inside its legal range.
     #[must_use]
     pub fn sanitised(self) -> Self {
@@ -143,15 +158,11 @@ impl InclusionEffects {
 
     /// The renderer's spec for this choice.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the spec is f32; the design keeps f64 so a TOML value round-trips exactly"
-    )]
     pub fn to_spec(&self) -> InclusionSpec {
         InclusionSpec {
             preset: self.preset.to_owned(),
-            density: self.density as f32,
-            turn_deg: self.turn_deg.map(|turn| turn as f32),
+            density: f64_to_f32(self.density),
+            turn_deg: self.turn_deg.map(f64_to_f32),
             sheen: self.sheen,
             color: self.color,
         }
@@ -218,19 +229,15 @@ impl StructureEffects {
 
     /// The renderer's spec for this choice.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the spec is f32; the design keeps f64 so a TOML value round-trips exactly"
-    )]
     pub fn to_spec(&self) -> StructureSpec {
         StructureSpec {
             pattern: self.pattern,
             seed: self.seed,
-            size: self.size.map(|size| size as f32),
-            color_low_nm: self.color_low_nm as f32,
-            color_high_nm: self.color_high_nm as f32,
-            purity: self.purity as f32,
-            coverage: self.coverage as f32,
+            size: self.size.map(f64_to_f32),
+            color_low_nm: f64_to_f32(self.color_low_nm),
+            color_high_nm: f64_to_f32(self.color_high_nm),
+            purity: f64_to_f32(self.purity),
+            coverage: f64_to_f32(self.coverage),
         }
     }
 
@@ -267,17 +274,23 @@ impl EdgeAbrasionEffects {
         }
     }
 
+    /// The setting `edge` stands for: the inverse of [`Self::to_abrasion`].
+    #[must_use]
+    pub fn from_abrasion(edge: &EdgeAbrasion) -> Self {
+        Self {
+            width: f64::from(edge.width),
+            alpha: f64::from(edge.alpha),
+            halo_rq_nm: f64::from(edge.halo_rq_nm),
+        }
+    }
+
     /// The renderer's setting.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the renderer's setting is f32; the design keeps f64 so a TOML value round-trips exactly"
-    )]
-    pub const fn to_abrasion(&self) -> EdgeAbrasion {
+    pub fn to_abrasion(&self) -> EdgeAbrasion {
         EdgeAbrasion {
-            width: self.width as f32,
-            alpha: self.alpha as f32,
-            halo_rq_nm: self.halo_rq_nm as f32,
+            width: f64_to_f32(self.width),
+            alpha: f64_to_f32(self.alpha),
+            halo_rq_nm: f64_to_f32(self.halo_rq_nm),
         }
     }
 }
@@ -315,6 +328,8 @@ mod tests {
         assert_eq!(sheen_from_word("Glossy"), None);
     }
 
+    /// The stored ranges equal the tracer's clamps (350 to 900 nm, purity 0.01 to 0.3,
+    /// size 0.01 to 5), so a shown value always has an effect; the Silk Turn stays in `0..=180`.
     #[test]
     fn sanitising_keeps_values_in_range() {
         let wild = InclusionEffects {
@@ -388,6 +403,55 @@ mod tests {
         assert_eq!(default.seed, DEFAULT_SEED);
 
         assert!(!EdgeAbrasionEffects::default().to_abrasion().active());
+    }
+
+    #[test]
+    fn the_effects_of_a_spec_are_the_spec_again() {
+        let full = InclusionSpec {
+            preset: "Fine Silk".into(),
+            density: 0.35,
+            turn_deg: Some(30.0),
+            sheen: Some(Sheen::Soft),
+            color: Some(SilkColor::Blue),
+        };
+        let bare = InclusionSpec {
+            turn_deg: None,
+            sheen: None,
+            color: None,
+            ..full.clone()
+        };
+        for spec in [&full, &bare] {
+            let read = InclusionEffects::from_spec(spec).expect("a known preset");
+            assert_eq!(read.to_spec(), *spec);
+        }
+        let lower = InclusionSpec {
+            preset: "fine silk".into(),
+            ..bare
+        };
+        assert_eq!(
+            InclusionEffects::from_spec(&lower).map(|read| read.preset),
+            Some("Fine Silk")
+        );
+        let unknown = InclusionSpec {
+            preset: "No Such Preset".into(),
+            ..full
+        };
+        assert_eq!(InclusionEffects::from_spec(&unknown), None);
+
+        for edge in [
+            EdgeAbrasion {
+                width: 0.02,
+                alpha: 0.4,
+                halo_rq_nm: 25.0,
+            },
+            EdgeAbrasionEffects::default().to_abrasion(),
+        ] {
+            assert_eq!(EdgeAbrasionEffects::from_abrasion(&edge).to_abrasion(), edge);
+        }
+        assert_eq!(
+            EdgeAbrasionEffects::from_abrasion(&EdgeAbrasionEffects::default().to_abrasion()),
+            EdgeAbrasionEffects::default()
+        );
     }
 
     #[test]

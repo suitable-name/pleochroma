@@ -1,5 +1,7 @@
 //! The rough of an imported triangle mesh: its outline, and whether the mesh is kept beside it.
 
+use std::sync::Arc;
+
 use glam::DVec3;
 use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
 
@@ -57,12 +59,13 @@ pub fn import_mesh(
         Err(err) => return import_without_mesh(points, err),
     };
     let own = hull_outline(mesh.vertices())?;
+    let mesh = Arc::new(mesh);
     if let Some(faces) = own.simplified_from {
         // A simplified outline holds air, so the mesh stays even if it is convex.
-        let base = register_planes(&own.planes, Some(&mesh), Some(faces))?;
+        let base = register_planes(&own.planes, Some(mesh), Some(faces))?;
         return Ok((base, None));
     }
-    import_exact(points, &mesh, own).map(|base| (base, None))
+    import_exact(points, mesh, own).map(|base| (base, None))
 }
 
 /// Whether some point of `points` lies outside the hull `planes` by more than the hull's
@@ -78,7 +81,11 @@ fn has_stray(points: &[DVec3], planes: &[(DVec3, f64)]) -> bool {
 /// it when the mesh is genuinely smaller than that hull, else the plain hull of the mesh's own
 /// vertices (a point outside it is a stray vertex, which is not part of the rough; the hull of
 /// all of `points` is used when none is, as [`import_hull`](super::import_hull) gives).
-fn import_exact(points: &[DVec3], mesh: &RoughMesh, own: Outline) -> Result<RoughBase, HullError> {
+fn import_exact(
+    points: &[DVec3],
+    mesh: Arc<RoughMesh>,
+    own: Outline,
+) -> Result<RoughBase, HullError> {
     if measure_solid_with_vertices(&own.planes)
         .is_some_and(|(metrics, _)| mesh.volume() < metrics.volume * (1.0 - 1e-6))
     {

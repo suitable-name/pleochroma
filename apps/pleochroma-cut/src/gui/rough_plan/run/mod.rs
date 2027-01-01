@@ -1,16 +1,19 @@
 //! Worker thread orchestration and execution for rough planning.
 //!
 //! A run resolves the candidate designs, measures what the catalogue has no extents or
-//! hull for, plans on scoped threads ([`drive`]) and hands the finished layouts to
-//! [`show_layouts`], which loads the previews and metrics and pushes the result rows.
+//! hull for, plans on scoped threads (the core's `plan_with`, with the [`Tracker`] as its hooks)
+//! and formats the result rows on the same thread; the window thread then shows them. A run ends
+//! as finished, cancelled or failed.
 
 mod axis_plan;
-mod drive;
+mod compute;
 #[cfg(test)]
-mod drive_tests;
-mod hulls;
+mod hooks_tests;
 mod results;
+#[cfg(test)]
+pub(in crate::gui::rough_plan) use results::{install_list, store_new_list};
 mod scan;
+mod shown;
 mod stages;
 mod start;
 mod state;
@@ -19,31 +22,29 @@ mod tests;
 mod tracker;
 
 use super::{
-    format::{group_thousands, load_titles, to_i32},
-    host::{Host, on_host},
-    inputs::{FilterSnapshot, sorted_unique},
-    saved::{convert::CandidateSource, dto::DesignShape, format::design_shape},
+    host::{self, Host, on_host},
+    inputs::sorted_unique,
+    saved::convert::CandidateSource,
 };
 use crate::{
     RoughPlanModel, RoughPlannerWindow,
-    gui::{batch::batch_queue::local_lane_count, tutorial_events::raise},
-    plan_limit::{MAX_LIMIT_SECS, nothing_found_message, stop_note},
+    gui::{
+        background::panic_text,
+        library::search::{FilterSnapshot, resolve_filtered_entry_ids},
+        thread_start::start_thread_sized,
+        tutorial_events::raise,
+    },
 };
-use pleochroma_cut_core::rough_plan::{
-    CandidateDesign, PlacedStone, PlanInput, PlanSettings, RoughLayout, RoughModel,
-    orientation::{PlanSettingsOverrides, apply_suggested_poses},
+use pleochroma_cut_core::rough_plan::candidates::{
+    Candidates, no_candidates_message, without_excluded,
 };
 use pleochroma_editor::guide::viewing_events::ROUGH_PLAN_FINISHED;
 use pleochroma_vault::{
     db::sqlite::Database,
-    model::{
-        solid_extents::{SolidExtentsSource, StoredSolidExtents},
-        solid_hull::SolidHull,
-    },
+    model::{solid_extents::StoredSolidExtents, solid_hull::SolidHull},
 };
 use slint::{ComponentHandle, Weak};
 use std::{
-    any::Any,
     collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
@@ -55,17 +56,21 @@ use std::{
 };
 use tracing::warn;
 
+use self::compute::run_plan;
 pub(super) use self::{
-    axis_plan::{fit_in_original_frame, free_kit, load_design_kit, refit},
-    hulls::{rotate_into_caliper_frame, to_caliper_frame},
+    axis_plan::LibraryStore,
     results::show_layouts,
-    start::{guard_unsaved_results, start_plan},
-    state::{DesignStatus, ResultsSource, RunState, ShownLayouts},
+    start::{guard_unsaved_results, push_limit_field, start_plan},
+    shown::{RowsBasis, ShownPlan},
+    state::{
+        Asked, ListKind, PoseSnapshot, ResultsRevision, ResultsSource, RunState, Screen,
+        ShownLayouts,
+    },
 };
-use self::{
-    drive::drive,
-    hulls::prepare_design_hulls,
-    tracker::{Progress, Tracker},
+#[cfg(test)]
+pub(in crate::gui::rough_plan) use self::start::restore_previous;
+pub(super) use pleochroma_cut_core::rough_plan::{
+    job::fit_in_original_frame, saved::staleness::DesignStatus,
 };
 
 /// The smallest gap between two progress pushes to the UI thread, unless forced.
@@ -74,6 +79,9 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 /// The stage line while a cancel request is being honoured.
 const CANCELLING_STAGE: &str = "Cancelling...";
 
+/// The status line after a cancelled plan.
+const CANCELLED_MESSAGE: &str = "Planning cancelled.";
+
 /// Stack size of the planner's worker threads. Generous, since the core's layout
 /// trees are built on them.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -81,8 +89,8 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// A progress sink every worker thread shares by reference: it throttles the pushes to
 /// the UI thread and carries the cancel flag.
 ///
-/// The `Weak<RoughPlannerWindow>` sits behind a `Mutex` so the sink is `Sync` and the
-/// scoped threads of [`scan`] and [`stages`] can all report through the one instance.
+/// The `Weak<RoughPlannerWindow>` sits behind a `Mutex` so the sink is `Sync`: the scan's lanes
+/// and the planner's lanes report through the one instance.
 pub struct Reporter {
     ui_weak: Mutex<Weak<RoughPlannerWindow>>,
     last_push: Mutex<Option<Instant>>,
@@ -111,15 +119,17 @@ impl Reporter {
             .unwrap_or_else(PoisonError::into_inner) = text;
     }
 
+    /// The line under the progress bar as it stands now.
+    pub fn best_text(&self) -> String {
+        self.best_text
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Whether the user asked to cancel.
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
-    }
-
-    /// Stops the run from inside: every lane that polls [`Reporter::cancelled`] ends. Used
-    /// when one lane panicked and the plan is lost anyway.
-    pub fn abort(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
     }
 
     /// The stage line to show for `stage`: once the user asked to cancel, "Cancelling..."
@@ -142,18 +152,18 @@ impl Reporter {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let now = Instant::now();
-            if !force && last.is_some_and(|at| now.duration_since(at) < PROGRESS_INTERVAL) {
+            if !force
+                && last.is_some_and(|at| {
+                    now.saturating_duration_since(at).as_millis() < PROGRESS_INTERVAL.as_millis()
+                })
+            {
                 return;
             }
             *last = Some(now);
         }
         let stage = self.shown_stage(stage).to_string();
         let fraction = fraction.clamp(0.0, 1.0);
-        let best = self
-            .best_text
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let best = self.best_text();
         let weak = self.ui_weak.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let model = ui.global::<RoughPlanModel>();
@@ -174,70 +184,26 @@ pub enum IdSource {
     Library,
 }
 
-/// Shown when the source has designs but every one of them is excluded from the planner.
-pub const ALL_EXCLUDED_MESSAGE: &str = "Every candidate design is excluded from planning. \
-     Restore one under Candidate Designs, or widen the filter.";
-
-/// The ids a run plans, and how many of the source's designs were left out
-/// because they are excluded from the planner.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Candidates {
-    /// The plannable ids, sorted ascending and unique.
-    pub ids: Vec<i64>,
-    /// How many ids of the source were excluded.
-    pub excluded: usize,
-}
-
-/// `ids` without the members of `excluded`, and how many were removed. The order of `ids`
-/// is kept.
-fn without_excluded(ids: Vec<i64>, excluded: &BTreeSet<i64>) -> (Vec<i64>, usize) {
-    let before = ids.len();
-    let kept: Vec<i64> = ids
-        .into_iter()
-        .filter(|id| !excluded.contains(id))
-        .collect();
-    let removed = before - kept.len();
-    (kept, removed)
-}
-
-/// The message for a source that left no design to plan: the two plain ones when nothing
-/// was excluded, [`ALL_EXCLUDED_MESSAGE`] when the exclusions emptied it.
-const fn no_candidates_message(filtered: bool, excluded: usize) -> &'static str {
-    if excluded > 0 {
-        ALL_EXCLUDED_MESSAGE
-    } else if filtered {
-        "No designs match the current filters."
-    } else {
-        "The library has no designs yet."
-    }
-}
-
 impl IdSource {
     /// The candidates of the source: its sorted ids without the designs excluded from the
     /// planner, and how many were left out. `Err` is the message for the window's
     /// `error_text`.
     pub fn resolve(&self, db: &Mutex<Database>) -> Result<Candidates, String> {
-        let (ids, filtered) = match self {
-            Self::Filter(snapshot) => (
-                snapshot
-                    .query(db)
-                    .map_err(|e| format!("Could not resolve the filtered set: {e}"))?,
-                true,
-            ),
-            Self::Library => (
-                db.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .all_entry_ids()
-                    .map(sorted_unique)
-                    .map_err(|e| format!("Could not list the library: {e}"))?,
-                false,
-            ),
-        };
-        let excluded_ids = db
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .planner_excluded_ids()
-            .map_err(|e| format!("Could not read the designs excluded from planning: {e}"))?;
+        self.resolve_through(crate::gui::reader_path().as_deref(), db)
+    }
+
+    /// [`Self::resolve`] reading through a connection of its own to `read_path`, so the
+    /// library-wide queries do not hold the shared lock. Both lists come from one snapshot.
+    fn resolve_through(
+        &self,
+        read_path: Option<&str>,
+        db: &Mutex<Database>,
+    ) -> Result<Candidates, String> {
+        let listed = Database::with_read_connection_for(read_path, db, |library| {
+            library.in_read_snapshot(|library| self.listed_in(library))
+        });
+        let (ids, filtered, excluded_ids) =
+            listed.map_err(|e| format!("Could not read the library: {e}"))??;
         let (ids, excluded) = without_excluded(ids, &excluded_ids);
         if ids.is_empty() {
             Err(no_candidates_message(filtered, excluded).to_string())
@@ -245,180 +211,57 @@ impl IdSource {
             Ok(Candidates { ids, excluded })
         }
     }
+
+    /// The source's sorted ids, whether a filter narrowed them, and the excluded designs.
+    fn listed_in(&self, library: &Database) -> Result<(Vec<i64>, bool, BTreeSet<i64>), String> {
+        let (ids, filtered) = match self {
+            Self::Filter(snapshot) => (
+                resolve_filtered_entry_ids(library, snapshot)
+                    .map(sorted_unique)
+                    .map_err(|e| format!("Could not resolve the filtered set: {e}"))?,
+                true,
+            ),
+            Self::Library => (
+                library
+                    .all_entry_ids()
+                    .map(sorted_unique)
+                    .map_err(|e| format!("Could not list the library: {e}"))?,
+                false,
+            ),
+        };
+        let excluded_ids = library
+            .planner_excluded_ids()
+            .map_err(|e| format!("Could not read the designs excluded from planning: {e}"))?;
+        Ok((ids, filtered, excluded_ids))
+    }
 }
 
 /// One run's inputs: a snapshot, so editing the model while it runs changes nothing.
 pub struct PlanJob {
+    source_frame: Option<pleochroma_cut_core::rough_plan::shape::hull::SourceFrame>,
     /// Where the candidate design ids come from.
     pub ids: IdSource,
-    /// The modelled rough.
-    pub model: RoughModel,
-    /// Design cap, stone cap, losses, minimum width and specific gravity.
-    pub settings: PlanSettings,
-    /// The material's name (for saving and labels).
-    pub material_name: String,
+    /// The platform-free job: the modelled rough, settings, material name, Crystal Axis rules
+    /// and locked stones. Its ids are filled in from [`Self::ids`] when the run starts.
+    pub job: pleochroma_cut_core::rough_plan::job::PlanJob,
     /// The weighed carat of the rough, if one was entered.
     pub weighed_ct: Option<f64>,
     /// Whether the candidates were the library filter's designs or the whole library.
     pub candidate_source: CandidateSource,
-    /// The scan plan time limit in seconds, `0` for none. Only a mesh rough obeys it
-    /// (see [`crate::plan_limit`]).
+    /// The scan plan time limit in seconds, `0` for none. A plan obeys it when the core's
+    /// `job::obeys_time_limit` says so.
     pub time_limit_secs: u32,
-    /// The Crystal Axis settings: the plan's rule and the rules of single designs. With the
-    /// rough's orientation they give each design the rule it is cut under; the default has
-    /// no axis rule.
-    pub overrides: PlanSettingsOverrides,
-    /// The stones the cutter locked: the plan keeps their pieces out of the rough and lists them
-    /// in every layout (empty for a plan that locks nothing).
-    pub locked: Vec<PlacedStone>,
-}
-
-/// A finished run.
-pub struct Finished {
-    /// The layouts and everything they were planned from.
-    pub shown: ShownLayouts,
-    /// The summary line, including the time the planning took.
-    pub summary: String,
-    /// Designs that were measured but cannot be planned with (angle-table geometry, or
-    /// geometry that relies on its preform). Designs that could not be loaded or
-    /// measured at all are named in `summary` instead.
-    pub skipped: usize,
-    /// Whether the scan plan time limit stopped the plan, so its layouts are a partial search
-    /// (the window offers Plan Again with More Time).
-    pub stopped: bool,
 }
 
 /// How a run ended.
 pub enum PlanOutcome {
-    /// The plan finished; the layouts and the summary are ready to show.
-    Done(Box<Finished>),
+    /// The plan finished; the layouts, with everything they were planned from and the summary
+    /// line, are ready to show.
+    Done(Box<ShownPlan>),
     /// The user cancelled.
     Cancelled,
     /// The plan could not run; the message is for the window's `error_text`.
     Failed(String),
-}
-
-/// The plannable designs: rows measured from a design file whose figures are all finite
-/// and positive, in `entry_id` order.
-fn candidates_from(stored: &BTreeMap<i64, StoredSolidExtents>) -> Vec<CandidateDesign> {
-    stored
-        .iter()
-        .filter_map(|(&entry_id, row)| {
-            if row.source != SolidExtentsSource::DesignFile {
-                return None;
-            }
-            let extents = row.extents?;
-            // Checked on the stored figures: `f64::min` and `max` treat a NaN operand as
-            // absent, so a NaN caliper would otherwise come out as a finite pair.
-            let usable = [
-                extents.width_caliper,
-                extents.length_caliper,
-                extents.height,
-                extents.volume,
-            ]
-            .iter()
-            .all(|figure| figure.is_finite() && *figure > 0.0);
-            usable.then(|| CandidateDesign {
-                entry_id,
-                width: extents.width_caliper.min(extents.length_caliper),
-                length: extents.width_caliper.max(extents.length_caliper),
-                height: extents.height,
-                volume: extents.volume,
-                orientation: None,
-            })
-        })
-        .collect()
-}
-
-/// The summary suffix naming designs left out because they are excluded from the planner
-/// ("; 3 designs excluded from planning"), empty when there are none.
-fn excluded_note(count: usize) -> String {
-    match count {
-        0 => String::new(),
-        1 => "; 1 design excluded from planning".to_string(),
-        n => format!("; {} designs excluded from planning", group_thousands(n)),
-    }
-}
-
-/// The summary suffix naming designs that could not be loaded or measured
-/// ("; 3 designs could not be measured"), empty when there are none.
-fn unmeasured_note(count: usize) -> String {
-    match count {
-        0 => String::new(),
-        1 => "; 1 design could not be measured".to_string(),
-        n => format!("; {} designs could not be measured", group_thousands(n)),
-    }
-}
-
-/// The summary suffix naming designs skipped because their concave tiers (curved-tool
-/// cuts) could not be resolved ("; 2 designs skipped: concave tiers could not be
-/// resolved"), empty when there are none. They are never planned as flat stones: that
-/// would overstate their yield and carat. Nothing is saved for them, so the next run
-/// tries again.
-fn concave_note(count: usize) -> String {
-    match count {
-        0 => String::new(),
-        1 => "; 1 design skipped: its concave tiers could not be resolved".to_string(),
-        n => format!(
-            "; {} designs skipped: their concave tiers could not be resolved",
-            group_thousands(n)
-        ),
-    }
-}
-
-/// The summary suffix for measurements the cache could not keep ("; cache could not be
-/// saved (2 designs)"), empty when every measurement was saved. Those designs were still
-/// planned with, from memory; the next run measures them again.
-fn cache_note(save_failures: usize) -> String {
-    match save_failures {
-        0 => String::new(),
-        1 => "; cache could not be saved (1 design)".to_string(),
-        n => format!(
-            "; cache could not be saved ({} designs)",
-            group_thousands(n)
-        ),
-    }
-}
-
-/// The summary suffix for designs that were planned as boxes only because they have no
-/// usable outline ("; 4 designs without an outline were only planned as boxes"), empty
-/// when every design was fitted by its outline.
-fn outline_note(count: usize) -> String {
-    match count {
-        0 => String::new(),
-        1 => "; 1 design without an outline was only planned as a box".to_string(),
-        n => format!(
-            "; {} designs without an outline were only planned as boxes",
-            group_thousands(n)
-        ),
-    }
-}
-
-/// Checks that the model is a rough that exists, so an invalid one says why instead of
-/// planning nothing.
-///
-/// # Errors
-///
-/// Returns the message for the window's `error_text`.
-fn validate_model(model: &RoughModel) -> Result<(), String> {
-    model.measure().map(|_| ()).map_err(|e| e.to_string())
-}
-
-/// The summary line of a run.
-fn summary_text(layouts: usize, designs: usize, elapsed: Duration, note: &str) -> String {
-    if layouts == 0 {
-        return format!(
-            "No layout fits: the rough is too small for the minimum stone width, or no \
-             measured design is small enough{note}."
-        );
-    }
-    format!(
-        "{layouts} layout{} from {} design{} -- {:.1} s{note}",
-        if layouts == 1 { "" } else { "s" },
-        group_thousands(designs),
-        if designs == 1 { "" } else { "s" },
-        elapsed.as_secs_f64()
-    )
 }
 
 /// Why gathering the designs stopped early.
@@ -428,7 +271,7 @@ enum GatherStop {
 }
 
 /// The cached extents and hulls of the candidate designs.
-struct Gathered {
+pub(super) struct Gathered {
     stored: BTreeMap<i64, StoredSolidExtents>,
     hulls: BTreeMap<i64, SolidHull>,
     /// Whether a scan ran (it takes a share of the progress bar).
@@ -437,6 +280,10 @@ struct Gathered {
     save_failures: usize,
     /// Designs skipped because their concave tiers could not be resolved.
     concave_unresolved: usize,
+    /// Designs skipped because their file does not give the designed stone.
+    unresolved: usize,
+    /// Designs skipped because their reconstruction stopped before producing geometry.
+    incomplete: usize,
 }
 
 /// Loads the cached extents and hulls of `ids` and measures whatever has none. What the
@@ -456,6 +303,7 @@ fn gather(db: &Mutex<Database>, reporter: &Reporter, ids: &[i64]) -> Result<Gath
         stored.extend(fresh_extents);
         hulls.extend(fresh_hulls);
     }
+    outcome.remove_unusable(&mut stored, &mut hulls);
     scan::merge_measured(&mut stored, &mut hulls, outcome.measured);
     Ok(Gathered {
         stored,
@@ -463,256 +311,141 @@ fn gather(db: &Mutex<Database>, reporter: &Reporter, ids: &[i64]) -> Result<Gath
         scanned: !missing.is_empty(),
         save_failures: outcome.save_failures,
         concave_unresolved: outcome.concave_unresolved,
+        unresolved: outcome.unresolved,
+        incomplete: outcome.incomplete.len(),
     })
 }
 
-/// The sentence tail that says what the plan left out or could not use: the excluded designs,
-/// the ids with no row, the concave designs left unresolved, the cache that could not be
-/// written, and the designs planned as boxes only.
-///
-/// `designs` is (plannable designs, designs covered by a fitted outline or its exact twin);
-/// every other plannable design has no outline in the fit and is planned as a box only.
-fn plan_note(
-    excluded: usize,
-    id_count: usize,
-    gathered: &Gathered,
-    designs: (usize, usize),
-) -> String {
-    let boxes_only = designs.0.saturating_sub(designs.1);
-    // The concave-unresolved designs have no row either, but get their own note.
-    let unmeasured = id_count
-        .saturating_sub(gathered.stored.len())
-        .saturating_sub(gathered.concave_unresolved);
-    format!(
-        "{}{}{}{}{}",
-        excluded_note(excluded),
-        unmeasured_note(unmeasured),
-        concave_note(gathered.concave_unresolved),
-        cache_note(gathered.save_failures),
-        outline_note(boxes_only)
-    )
-}
-
-/// Runs a whole plan. Panics anywhere in it (including the scoped threads) reach the
-/// caller, which catches them.
-pub fn run_plan(db: &Mutex<Database>, job: &PlanJob, reporter: &Reporter) -> PlanOutcome {
-    let started = Instant::now();
-    if let Err(message) = validate_model(&job.model) {
-        return PlanOutcome::Failed(message);
-    }
-    let Candidates { ids, excluded } = match job.ids.resolve(db) {
-        Ok(candidates) => candidates,
-        Err(message) => return PlanOutcome::Failed(message),
-    };
-    let gathered = match gather(db, reporter, &ids) {
-        Ok(gathered) => gathered,
-        Err(GatherStop::Cancelled) => return PlanOutcome::Cancelled,
-        Err(GatherStop::Failed(message)) => return PlanOutcome::Failed(message),
-    };
-    let mut designs = candidates_from(&gathered.stored);
-    axis_plan::resolve_designs(db, job, &mut designs, (&gathered.stored, &gathered.hulls));
-    let prepared = prepare_design_hulls(&gathered.stored, &gathered.hulls);
-    if prepared.stale > 0 || prepared.skipped > 0 || prepared.duplicates > 0 {
-        warn!(
-            "Rough planner: {} cached outlines no longer match their extents and {} are \
-             unusable (those designs are planned as boxes only); {} repeat an earlier \
-             design's outline exactly (fitted once)",
-            prepared.stale, prepared.skipped, prepared.duplicates
-        );
-    }
-    // Rows that exist but are not plannable (angle table, preform-bounded) are
-    // "skipped"; ids with no row at all could not be loaded or measured (they are not
-    // saved, so the next run retries them) and are named in the summary instead.
-    let skipped = gathered.stored.len().saturating_sub(designs.len());
-    let note = plan_note(
-        excluded,
-        ids.len(),
-        &gathered,
-        (designs.len(), prepared.hulls.len() + prepared.duplicates),
-    );
-    if designs.is_empty() {
-        let summary = format!(
-            "None of the {} selected designs has a usable design file{note}.",
-            group_thousands(ids.len())
-        );
-        return finished(
-            job,
-            (Vec::new(), Vec::new()),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            summary,
-            skipped,
-            false,
-        );
-    }
-
-    // Locked stones leave their pieces out of the rough; without any the rough is the job's own.
-    let base = match axis_plan::plan_base(job) {
-        Ok(base) => base,
-        Err(message) => return PlanOutcome::Failed(message),
-    };
-    let input = PlanInput {
-        model: &base.model,
-        settings: &job.settings,
-        designs: &designs,
-        hulls: &prepared.hulls,
-    };
-    let scan_band = if gathered.scanned {
-        scan::SCAN_BAND
-    } else {
-        0.0
-    };
-    let tracker = Tracker::new(reporter, scan_band, input.path()).with_limit(job.time_limit_secs);
-    let driven = drive(&input, local_lane_count(), &tracker);
-    let limit_secs = u64::from(job.time_limit_secs.min(MAX_LIMIT_SECS));
-    // The user's cancel wins over the limit (`time_stopped` is false after a cancel).
-    let stopped = tracker.time_stopped();
-    let mut layouts = match driven {
-        Some(layouts) => layouts,
-        None if stopped => Vec::new(),
-        None => return PlanOutcome::Cancelled,
-    };
-    // The search valued each stone at the best box pose of its rule: the layouts take that pose.
-    for layout in &mut layouts {
-        apply_suggested_poses(layout, &designs);
-    }
-    if stopped && layouts.is_empty() {
-        return PlanOutcome::Failed(nothing_found_message(limit_secs));
-    }
-    // A Preferred rule trades weight for orientation: the plan also gives the two ends of the
-    // trade and the balance between (a plan without such a rule has none).
-    let alternatives = match axis_plan::alternatives(&input, &layouts, local_lane_count(), &tracker)
-    {
-        Some(alternatives) => alternatives,
-        None if tracker.time_stopped() => Vec::new(),
-        None => return PlanOutcome::Cancelled,
-    };
-    let rough_volume = job.model.measure().ok().map(|measure| measure.volume_mm3);
-    let assembled = axis_plan::assemble(layouts, alternatives, &base, &job.locked, rough_volume);
-    let titles = load_titles(db, &assembled.0);
-    let shapes = planned_shapes(&gathered.stored, &assembled.0);
-    let mut summary = summary_text(assembled.0.len(), designs.len(), started.elapsed(), &note);
-    if stopped {
-        summary = format!("{summary}. {}", stop_note(limit_secs));
-    }
-    // The limit may also have ended the alternatives, which `stopped` did not see: the window
-    // offers more time then as well.
-    let limit_hit = stopped || tracker.time_stopped();
-    finished(job, assembled, titles, shapes, summary, skipped, limit_hit)
-}
-
-/// The shape of every design the layouts use, as this run measured it (designs whose
-/// planes did not close have no shape).
-fn planned_shapes(
-    stored: &BTreeMap<i64, StoredSolidExtents>,
-    layouts: &[RoughLayout],
-) -> BTreeMap<i64, DesignShape> {
-    layouts
-        .iter()
-        .flat_map(|layout| layout.stones.iter().map(|stone| stone.entry_id))
-        .filter_map(|id| {
-            let extents = stored.get(&id)?.extents.as_ref()?;
-            Some((id, design_shape(extents)))
-        })
-        .collect()
-}
-
-/// The finished run of `job` with `layouts`; `stopped` is whether the time limit ended it.
-fn finished(
-    job: &PlanJob,
-    (layouts, labels): (Vec<RoughLayout>, Vec<String>),
-    titles: BTreeMap<i64, String>,
-    shapes: BTreeMap<i64, DesignShape>,
-    summary: String,
-    skipped: usize,
-    stopped: bool,
-) -> PlanOutcome {
-    PlanOutcome::Done(Box::new(Finished {
-        shown: ShownLayouts {
-            layouts,
-            plan_model: Some(job.model.clone()),
-            plan_settings: Some(job.settings),
-            material_name: job.material_name.clone(),
-            weighed_ct: job.weighed_ct,
-            candidate_source: job.candidate_source,
-            titles,
-            statuses: BTreeMap::new(),
-            shapes,
-            source: ResultsSource::Planned,
-            plan_overrides: PlanSettingsOverrides {
-                stones: BTreeMap::new(),
-                ..job.overrides.clone()
-            },
-            labels,
-            refreshed: false,
-        },
-        summary,
-        skipped,
-        stopped,
-    }))
-}
-
-/// A readable message for a `catch_unwind` payload.
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_string())
-}
-
-/// The run is over: the window stops showing progress. A tutorial step may wait for the
-/// finished plan, and the result cards are on screen by now.
-fn end_run(host: &Rc<Host>) {
+/// Takes the window out of the running state, however the run ended: the job's ticket ends
+/// and the progress display is cleared, with the bar at `progress`.
+pub(super) fn leave_running(host: &Rc<Host>, progress: f32) {
+    start::end_plan_job(host);
     let model = host.window.global::<RoughPlanModel>();
     model.set_running(false);
     model.set_stage("".into());
     model.set_best_so_far_text("".into());
-    model.set_progress_fraction(1.0);
-    if let Some(main) = host.main.upgrade() {
-        raise(&main, ROUGH_PLAN_FINISHED);
+    model.set_progress_fraction(progress);
+}
+
+/// How a run ended for the cutter.
+#[derive(Debug, PartialEq, Eq)]
+enum RunEnd {
+    /// The layouts of the plan are on screen.
+    Finished,
+    /// The cutter asked for the end.
+    Cancelled,
+    /// The plan could not run or could not be shown; the message is for the window's
+    /// `error_text`.
+    Failed(String),
+}
+
+/// The run is over: the progress goes, and the window says how it ended. A tutorial step may
+/// wait for a finished plan, and the result cards are on screen by now.
+fn end_run(host: &Rc<Host>, end: RunEnd) {
+    let progress = if end == RunEnd::Finished { 1.0 } else { 0.0 };
+    #[cfg(feature = "ui-harness")]
+    let receipt = plan_receipt(host, &end);
+    leave_running(host, progress);
+    match end {
+        RunEnd::Finished => {
+            if let Some(main) = host.main.upgrade() {
+                raise(&main, ROUGH_PLAN_FINISHED);
+            }
+        }
+        // The results the run set aside come back, so a run without layouts of its own
+        // never leaves an empty list behind.
+        RunEnd::Cancelled => {
+            start::restore_previous(host);
+            super::saved::show_status(host, CANCELLED_MESSAGE);
+        }
+        RunEnd::Failed(message) => {
+            start::restore_previous(host);
+            super::saved::show_error(host, &message);
+        }
+    }
+    // The material list that waited for the run is shown now.
+    host::run_over(host);
+    #[cfg(feature = "ui-harness")]
+    if let Some((action, receipt)) = receipt {
+        crate::harness_support::note_plan_ended(action, receipt);
+    }
+}
+
+#[cfg(feature = "ui-harness")]
+fn plan_receipt(host: &Host, end: &RunEnd) -> Option<(u64, crate::harness_effects::PlanReceipt)> {
+    use crate::harness_effects::{PlanEnd, PlanReceipt};
+
+    let mut session = host.session.borrow_mut();
+    let action = session.plan_action.take()?;
+    let end = match end {
+        RunEnd::Finished => PlanEnd::Finished,
+        RunEnd::Cancelled => PlanEnd::Cancelled,
+        RunEnd::Failed(_) => PlanEnd::Failed,
+    };
+    let result_identity =
+        (end == PlanEnd::Finished).then(|| session.run.revision.identity());
+    Some((action, PlanReceipt { end, result_identity }))
+}
+
+/// What the worker of a run hands back.
+enum RunAnswer {
+    /// The plan and its formatted rows, or why they could not be formatted.
+    Layouts {
+        /// The plan of the run.
+        plan: Box<ShownPlan>,
+        /// Its rows.
+        rendered: Result<results::Rendered, String>,
+    },
+    /// The cutter asked for the end.
+    Cancelled,
+    /// The plan could not run; the message is for the window's `error_text`.
+    Failed(String),
+}
+
+/// The answer for `outcome`: a finished plan gets its rows here, on the run's own thread, so no
+/// second thread can be refused.
+fn answer_of(db: &Mutex<Database>, outcome: PlanOutcome, reporter: &Reporter) -> RunAnswer {
+    match outcome {
+        PlanOutcome::Done(_) if reporter.cancelled() => RunAnswer::Cancelled,
+        PlanOutcome::Done(plan) => {
+            reporter.report("Preparing the layouts...", 1.0, true);
+            #[cfg(feature = "ui-harness")]
+            crate::harness_support::PLAN_FORMAT_WORKERS.wait();
+            #[cfg(feature = "ui-harness")]
+            if crate::harness_support::take_plan_format_fault() {
+                return RunAnswer::Layouts {
+                    plan,
+                    rendered: Err("Could not format the layouts.".to_owned()),
+                };
+            }
+            let rendered = results::render_result(db, &plan, None, None);
+            RunAnswer::Layouts { plan, rendered }
+        }
+        PlanOutcome::Cancelled => RunAnswer::Cancelled,
+        PlanOutcome::Failed(message) => RunAnswer::Failed(message),
+    }
+}
+
+/// The answer that counts: once the cutter asked for the end, it is a cancel, whatever the
+/// worker sent.
+fn unless_cancelled(answer: RunAnswer, cancelled: bool) -> RunAnswer {
+    if cancelled {
+        RunAnswer::Cancelled
+    } else {
+        answer
     }
 }
 
 /// Shows a finished run on the UI thread. The window keeps its progress display until
 /// the result rows are pushed, so it never flashes an empty result list.
-fn apply_outcome(host: &Rc<Host>, outcome: PlanOutcome) {
-    let model = host.window.global::<RoughPlanModel>();
-    match outcome {
-        PlanOutcome::Done(finished) => {
-            let Finished {
-                shown,
-                summary,
-                skipped,
-                stopped,
-            } = *finished;
-            model.set_skipped_count(to_i32(skipped));
-            model.set_stage("Preparing the results...".into());
-            {
-                let mut session = host.session.borrow_mut();
-                session.run.summary = Some(summary);
-                session.run.stopped_pending = stopped;
-            }
-            results::show_layouts(host, shown, Some(end_run));
+fn apply_outcome(host: &Rc<Host>, answer: RunAnswer) {
+    match answer {
+        RunAnswer::Layouts { plan, rendered } => {
+            let end = results::show_run(host, *plan, rendered);
+            end_run(host, end);
         }
-        PlanOutcome::Cancelled => {
-            model.set_running(false);
-            model.set_stage("".into());
-            model.set_best_so_far_text("".into());
-            model.set_progress_fraction(0.0);
-            // The results the run set aside come back, so a cancel never leaves an empty
-            // list behind.
-            start::restore_previous(host);
-            model.set_summary("Planning cancelled.".into());
-        }
-        PlanOutcome::Failed(message) => {
-            model.set_running(false);
-            model.set_stage("".into());
-            model.set_best_so_far_text("".into());
-            model.set_progress_fraction(0.0);
-            start::restore_previous(host);
-            model.set_error_text(message.into());
-        }
+        RunAnswer::Cancelled => end_run(host, RunEnd::Cancelled),
+        RunAnswer::Failed(message) => end_run(host, RunEnd::Failed(message)),
     }
 }
 
@@ -724,35 +457,37 @@ pub fn spawn_worker(
     job: PlanJob,
     cancel: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("rough-plan".to_string())
-        .stack_size(WORKER_STACK_BYTES)
-        .spawn(move || {
-            let run_flag = Arc::clone(&cancel);
-            let reporter = Reporter::new(ui_weak.clone(), cancel);
-            let outcome = catch_unwind(AssertUnwindSafe(|| run_plan(&db, &job, &reporter)))
-                .unwrap_or_else(|payload| {
-                    let message = panic_message(&*payload);
-                    warn!("Rough planner panicked: {message}");
-                    PlanOutcome::Failed(format!("Internal error: {message}"))
-                });
-            let _ = ui_weak.upgrade_in_event_loop(move |_ui| {
-                on_host(|host| {
-                    // A window closed and opened again meanwhile is a new host: the old
-                    // run's outcome is not its own.
-                    let is_this_run = host
-                        .session
-                        .borrow()
-                        .cancel
-                        .as_ref()
-                        .is_some_and(|flag| Arc::ptr_eq(flag, &run_flag));
-                    if is_this_run {
-                        apply_outcome(host, outcome);
-                    }
-                });
+    start_thread_sized("rough-plan", WORKER_STACK_BYTES, move || {
+        #[cfg(feature = "ui-harness")]
+        crate::harness_support::PLAN_WORKERS.wait();
+        let run_flag = Arc::clone(&cancel);
+        let reporter = Reporter::new(ui_weak.clone(), cancel);
+        let answer = catch_unwind(AssertUnwindSafe(|| {
+            answer_of(&db, run_plan(&db, &job, &reporter), &reporter)
+        }))
+        .unwrap_or_else(|payload| {
+            let message = panic_text(&*payload);
+            warn!("Rough planner panicked: {message}");
+            RunAnswer::Failed(format!("Internal error: {message}"))
+        });
+        let _ = ui_weak.upgrade_in_event_loop(move |_ui| {
+            on_host(|host| {
+                // A window closed and opened again meanwhile is a new host: the old
+                // run's outcome is not its own.
+                let is_this_run = host
+                    .session
+                    .borrow()
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| Arc::ptr_eq(flag, &run_flag));
+                if is_this_run {
+                    let cancelled = run_flag.load(Ordering::Relaxed);
+                    apply_outcome(host, unless_cancelled(answer, cancelled));
+                }
             });
-        })
-        .map(|_handle| ())
+        });
+    })
+    .map(|_handle| ())
 }
 
 /// Registers the Plan, Cancel, keep-toggle, re-plan and Plan Again with More Time callbacks

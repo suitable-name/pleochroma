@@ -1,0 +1,59 @@
+// The computed body color under the two lamps, the whole stone and the glow readout.
+
+import { Theme } from "../../../theme.slint";
+import { PhysicscolorModel } from "../../../models/physics_color.slint";
+import { FieldCaption } from "../../tip_box.slint";
+import { Swatch } from "parts.slint";
+
+export component ColorReadout inherits VerticalLayout {
+    spacing: 6px;
+    FieldCaption {
+        text: "Computed Body Color:";
+        hint: "The color the recipe gives, in daylight (D65) and in warm lamp light (3200 K). A doubly refracting stone shows a different color for each ray: o is the ordinary ray, e the extraordinary one, beta the middle ray of a biaxial stone.";
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Text { text: "D65"; font-size: 10px; font-weight: 600; color: Theme.text-muted; width: 44px; vertical-alignment: center; }
+        Swatch { swatch: PhysicscolorModel.d65_unpol; caption: "unpol."; reader: "Daylight, Unpolarized"; }
+        Swatch { swatch: PhysicscolorModel.d65_o; caption: "o"; reader: "Daylight, Ordinary Ray"; }
+        Swatch { swatch: PhysicscolorModel.d65_e; caption: "e"; reader: "Daylight, Extraordinary Ray"; }
+        if PhysicscolorModel.has_beta : Swatch { swatch: PhysicscolorModel.d65_beta; caption: "\u{3b2}"; reader: "Daylight, Beta Ray"; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Text { text: "3200 K"; font-size: 10px; font-weight: 600; color: Theme.text-muted; width: 44px; vertical-alignment: center; }
+        Swatch { swatch: PhysicscolorModel.a_unpol; caption: "unpol."; reader: "Lamp Light, Unpolarized"; }
+        Swatch { swatch: PhysicscolorModel.a_o; caption: "o"; reader: "Lamp Light, Ordinary Ray"; }
+        Swatch { swatch: PhysicscolorModel.a_e; caption: "e"; reader: "Lamp Light, Extraordinary Ray"; }
+        if PhysicscolorModel.has_beta : Swatch { swatch: PhysicscolorModel.a_beta; caption: "\u{3b2}"; reader: "Lamp Light, Beta Ray"; }
+    }
+    Text { text: PhysicscolorModel.color_change_text; font-size: 9px; font-weight: 600; color: Theme.accent-purple; }
+    if PhysicscolorModel.show_stone : HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Text { text: PhysicscolorModel.stone_text; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; }
+        Swatch { swatch: PhysicscolorModel.stone_d65; caption: "D65"; reader: "Whole Stone, Daylight"; }
+        Swatch { swatch: PhysicscolorModel.stone_a; caption: "3200 K"; reader: "Whole Stone, Lamp Light"; }
+    }
+
+    // ---- Fluorescence: the analytic glow of the recipe's emitters under the UV lamps ----
+    fluorescence_slot := VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Text { text: PhysicscolorModel.fluorescence_text; font-size: 10px; font-weight: 600; color: Theme.text-secondary; vertical-alignment: center; }
+            if PhysicscolorModel.quench_text != "" : Text { text: "\u{b7} " + PhysicscolorModel.quench_text; font-size: 10px; font-weight: 600; color: Theme.accent-purple; vertical-alignment: center; }
+        }
+        if PhysicscolorModel.has_glow : HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Text { text: "UV 365"; font-size: 10px; font-weight: 600; color: Theme.text-muted; width: 44px; vertical-alignment: center; }
+            Swatch { swatch: PhysicscolorModel.glow365; caption: PhysicscolorModel.glow365_text; reader: "Glow under a 365 nanometer lamp"; }
+            Text { text: "UV 395"; font-size: 10px; font-weight: 600; color: Theme.text-muted; width: 44px; vertical-alignment: center; }
+            Swatch { swatch: PhysicscolorModel.glow395; caption: PhysicscolorModel.glow395_text; reader: "Glow under a 395 nanometer lamp"; }
+        }
+    }
+}

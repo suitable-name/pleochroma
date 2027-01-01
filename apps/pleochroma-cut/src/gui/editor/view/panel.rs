@@ -1,169 +1,182 @@
-//! The editor panel refresh after a solve.
+//! The editor panel refresh from a solve.
 //!
-//! [`refresh_editor_panel`] and [`refresh_editor_panel_from_solve`] derive every panel field
-//! from one solve result. [`super::panel_stale`] is the counterpart that does not solve.
+//! [`refresh_editor_panel`] and [`refresh_editor_panel_from_solve_with`] derive every panel
+//! field from one solve result. [`super::panel_stale`] is the counterpart that does not solve.
 
 use super::{
     design_label::design_label,
     inspector::refresh_design_settings,
+    solved_panel::PanelLook,
     panel_stale::refresh_deep_solve_availability,
+    preform_push::{push_preform_shape, push_preform_y_offset, sync_preform_edit_epoch},
+    solved_fields::SolvedFields,
     state::{
-        EditorState, ScratchDelta, apply_multi_selection, apply_proposed_angles,
-        cutting_instructions_rows, preform_y_offset_mm_text, proportion_verdicts,
-        push_multi_selected_count, push_rows, push_tiers, tier_items_from_result,
+        EditorState, ScratchGroup, ScratchGroups, push_rows, tier_items_from_result,
         tier_items_from_solved_with_warnings,
     },
+    tier_rows::{RowMarks, push_marked_rows},
 };
-// The `_from_solved` text helpers are re-exported here and through `view`.
 use crate::{
-    AngleItem, EditorModel, EditorTierItem, MainWindow, UndoRedoLabels,
+    AngleItem, EditorModel, EditorTierItem, MainWindow, SolverState, UndoRedoLabels,
     bridge::render_thread::RenderContext,
+    gui::editor::{auto_solve, callbacks::adoption_notice, verdict},
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
-use pleochroma_cut_core::{Design, DesignSolveError, ManufacturabilityWarning, PreformShape};
+use pleochroma_cut_core::{Design, DesignSolveError, ManufacturabilityWarning};
+// The `_from_solved` text helpers are re-exported here and through `view` for the tests.
+#[cfg(test)]
 pub(in crate::gui::editor) use pleochroma_editor::view_model::yield_report::{
     girdle_and_ratio_texts_from_solved, preform_mm_texts_from_solved, proportions_texts_from_solved,
 };
 use pleochroma_editor::{
-    loading::preform_source_note,
+    cut_sheet::SheetMaterials,
     view_model::{
         rows::{manufacturability_warnings_counted, manufacturability_warnings_counted_with},
         solid_status::status_text_and_is_problem_from_result,
-        yield_report::{proportions_texts_from_result, yield_report_texts_from_result},
+        yield_report::{ProportionVerdicts, yield_report_texts_from_result},
     },
 };
 use slint::{ComponentHandle, SharedString};
-use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 
 /// Refreshes the editor's panels from `state`, solving `state.design` once. The shared viewport
-/// is not touched; see [`super::viewport::refresh_all`].
+/// is not touched.
 ///
 /// Every other panel field is derived from that one solve result, so a refresh costs one solve.
-/// The startup paint is the only caller of this function. A user action with a design goes
-/// through [`refresh_editor_panel_from_solve`] with a solve the caller has gated itself, and an
-/// edit that must not solve goes through [`super::panel_stale::refresh_editor_panel_stale`].
+/// The startup paint of the empty placeholder is the only caller. A user action with a design
+/// goes through [`super::viewport::refresh_all`], and an edit that must not solve goes through
+/// [`super::panel_stale::refresh_editor_panel_stale`].
 ///
-/// Returns the solve result, so [`super::viewport::refresh_all`] can reuse it for the viewport.
+/// Returns the solve result.
 pub(in crate::gui::editor) fn refresh_editor_panel(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     state: &EditorState,
 ) -> Option<Vec<SolvedTier>> {
     let solved_result = state.design.solve();
-    refresh_editor_panel_from_solve(ui, render_ctx, state, solved_result)
+    // The placeholder has no tiers, so it has no findings.
+    refresh_editor_panel_from_solve_with(ui, render_ctx, state, solved_result, Some(&[]))
 }
 
-/// [`refresh_editor_panel`] with the solve already done. A caller that has solved `state.design`
-/// itself passes the result in, so it is not solved twice. [`super::viewport::refresh_all`]
-/// is the caller: it times the solve and reuses the result here.
-pub(in crate::gui::editor) fn refresh_editor_panel_from_solve(
-    ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    state: &EditorState,
-    solved_result: Result<Vec<SolvedTier>, DesignSolveError>,
-) -> Option<Vec<SolvedTier>> {
-    refresh_editor_panel_from_solve_with(ui, render_ctx, state, solved_result, FindingsPass::Inline)
-}
-
-/// Where the manufacturability findings of a panel refresh come from.
-#[derive(Clone, Copy)]
-pub(in crate::gui::editor) enum FindingsPass<'a> {
-    /// The full pass, run on the calling (UI) thread: its concave-tool check builds the stone's
-    /// solid.
-    Inline,
-    /// The plan worker's findings for these same masts (the geometry is unchanged, so a
-    /// finish-only edit may reuse them), or `None` when none are at hand: the row builders then
-    /// run the cheap pass, as for a frame without findings (see
-    /// `rows::tier_items_from_solved_with_warnings`).
-    Worker(Option<&'a [ManufacturabilityWarning]>),
-}
-
-/// [`refresh_editor_panel_from_solve`] with the findings' source named. The finish-only refresh
-/// passes [`FindingsPass::Worker`], so a haze or frosting commit never re-runs the whole
-/// manufacturability pass on the UI thread.
+/// [`refresh_editor_panel`] with the solve already done. `findings` are those of these masts,
+/// or `None` when none are at hand. A caller on the window thread gives them for a design that
+/// solves: without them the shared row builders would run the whole pass, whose checks build the
+/// stone's solid, right there.
 pub(in crate::gui::editor) fn refresh_editor_panel_from_solve_with(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     state: &EditorState,
     solved_result: Result<Vec<SolvedTier>, DesignSolveError>,
-    pass: FindingsPass<'_>,
+    findings: Option<&[ManufacturabilityWarning]>,
 ) -> Option<Vec<SolvedTier>> {
-    // Computed once per refresh. Each group below is gated on its own `ScratchDelta` flag.
+    // Computed once per refresh. Each group below is gated on its own `ScratchGroup`.
     let delta = state.record_scratch_push();
-    let n_d = refresh_design_settings(ui, render_ctx, state, &delta);
-    // Derived from the same solve everything else on this refresh uses, never a
-    // second one. Zero when the design does not currently solve, which reads as
-    // "nothing to count yet" rather than as a stale figure.
-    let facet_count = solved_result.as_ref().ok().map_or(0, |solved| {
-        i32::try_from(super::solve_results::facet_count_from_solved(
-            &state.design,
-            solved,
-        ))
-        .unwrap_or(i32::MAX)
-    });
-    ui.global::<EditorModel>().set_facet_count(facet_count);
+    let n_d = refresh_design_settings(ui, render_ctx, state, delta);
     let solved = solved_result.as_ref().ok();
 
     // The rows come from the held result, failed or not: a failed solve is not repeated.
-    let tiers = match (pass, &solved_result) {
-        (FindingsPass::Worker(findings), Ok(solved)) => {
-            tier_items_from_solved_with_warnings(&state.design, solved, n_d, findings)
-        }
-        _ => tier_items_from_result(&state.design, &solved_result, n_d),
-    };
+    let tiers = solved.map_or_else(
+        || tier_items_from_result(&state.design, &solved_result, n_d),
+        |solved| tier_items_from_solved_with_warnings(&state.design, solved, n_d, findings),
+    );
     push_tier_list_and_undo_redo(ui, state, tiers);
     // The inspector form follows the design the list now shows: an adopt, retarget
     // apply, optimize apply or deep-solve pin changes the selected tier's values.
     super::panel_stale::sync_tier_form_with_design(ui, state);
 
-    // Read from the held result: `Design::status` would solve the design again.
-    let (status_text, is_problem) =
-        status_text_and_is_problem_from_result(&state.design, &solved_result);
-    ui.global::<EditorModel>()
-        .set_status_text(status_text.into());
-    ui.global::<EditorModel>().set_status_is_problem(is_problem);
-    ui.global::<EditorModel>()
-        .set_solve_state(if is_problem { "failed" } else { "solved" }.into());
+    push_status(ui, state, &solved_result);
 
-    // Opens the anchor explainer once per session, for a design that lacks an anchor.
-    if super::state::should_open_anchor_explainer(solved_result.is_err()) {
-        ui.global::<EditorModel>().set_anchor_explainer_open(true);
+    let look = push_solve_dependent_panel_fields(
+        ui,
+        render_ctx,
+        state,
+        delta,
+        &solved_result,
+        n_d,
+        findings,
+    );
+    if solved_result.is_ok() {
+        auto_solve::note_panel(state.current_generation(), look, findings.is_some());
+    } else {
+        auto_solve::forget_panel();
     }
-
-    push_solve_dependent_panel_fields(ui, render_ctx, state, &delta, &solved_result, n_d, pass);
 
     ui.global::<EditorModel>()
         .set_design_label(design_label(state).into());
-    let rows: Vec<AngleItem> = solved.map_or_else(Vec::new, |solved| {
-        cutting_instructions_rows(&state.design, solved)
-    });
-    push_rows(
-        &ui.global::<EditorModel>().get_cutting_rows(),
-        rows,
-        |model| {
-            ui.global::<EditorModel>().set_cutting_rows(model);
-        },
-    );
 
     refresh_deep_solve_availability(ui, state);
-    super::panel_stale::refresh_optimize_availability(ui, state);
+    super::panel_stale::refresh_optimize_availability(ui, state, solved.map(Vec::as_slice));
     solved_result.ok()
 }
 
-/// The warnings, preform, yield and proportion pushes of [`refresh_editor_panel_from_solve`].
-/// Split out to stay under the function-length lint. An `Err` in `solved_result` is a design
-/// that does not solve, and these fields show the failed-solve text from it.
+/// The status line of a solve. It does not depend on the look of the design, so after a change
+/// of the look alone a panel that reads "solved" keeps it.
+fn push_status(
+    ui: &MainWindow,
+    state: &EditorState,
+    solved_result: &Result<Vec<SolvedTier>, DesignSolveError>,
+) {
+    let model = ui.global::<EditorModel>();
+    // The model starts as "solved" with an empty strip, which has no line to keep.
+    if solved_result.is_ok()
+        && model.get_solve_state() == SolverState::Solved
+        && !model.get_status_text().is_empty()
+    {
+        return;
+    }
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::note_stone_measured();
+    // Read from the held result: `Design::status` would solve the design again.
+    let (status_text, is_problem) =
+        status_text_and_is_problem_from_result(&state.design, solved_result);
+    model.set_status_text(status_text.into());
+    model.set_status_is_problem(is_problem);
+    model.set_solve_state(if is_problem {
+        SolverState::Failed
+    } else {
+        SolverState::Solved
+    });
+}
+
+/// The warnings, preform, yield and solve-result pushes of
+/// [`refresh_editor_panel_from_solve_with`]. Split out to stay under the function-length lint.
+/// An `Err` in `solved_result` is a design that does not solve, and these fields show the
+/// failed-solve text from it.
 fn push_solve_dependent_panel_fields(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     state: &EditorState,
-    delta: &ScratchDelta,
+    delta: ScratchGroups,
     solved_result: &Result<Vec<SolvedTier>, DesignSolveError>,
     n_d: f64,
-    pass: FindingsPass<'_>,
-) {
-    push_manufacturability_and_preform_scratch(ui, state, delta, solved_result.as_ref().ok(), pass);
-    push_yield_and_proportions(ui, render_ctx, state, delta, solved_result, n_d);
+    findings: Option<&[ManufacturabilityWarning]>,
+) -> PanelLook {
+    let solved = solved_result.as_ref().ok();
+    push_manufacturability_and_preform_scratch(ui, state, delta, solved, findings);
+    let look = push_yield(ui, render_ctx, state, solved_result);
+    // Behind no gate, and after the preform's edit epoch: these are results, not form edits.
+    // An Adopt's notice rides on this solve, whether it solved or not.
+    match solved_result {
+        Ok(solved) => {
+            let fields = Arc::new(fields_of_the_solve(state, solved, n_d));
+            verdict::on_solved(ui, &state.design, Some(solved), n_d);
+            push_solved_fields(ui, &state.design, solved, &fields);
+            auto_solve::file_solved_fields(state.current_generation(), fields);
+        }
+        Err(error) => push_unsolved_fields(ui, &state.design, &error.to_string(), n_d),
+    }
+    look
+}
+
+/// The fields of the solve `solved` at the index `n_d`: the measured ones of the same masts are
+/// taken over, with the cutting rows made anew.
+fn fields_of_the_solve(state: &EditorState, solved: &[SolvedTier], n_d: f64) -> SolvedFields {
+    auto_solve::solved_fields_of_masts(state.current_generation())
+        .filter(|held| held.n_d.to_bits() == n_d.to_bits())
+        .map_or_else(
+            || SolvedFields::of(&state.design, solved, n_d),
+            |held| held.with_rows_of(&state.design, solved),
+        )
 }
 
 /// The warnings and preform push half of [`push_solve_dependent_panel_fields`]. Split out to
@@ -171,17 +184,19 @@ fn push_solve_dependent_panel_fields(
 fn push_manufacturability_and_preform_scratch(
     ui: &MainWindow,
     state: &EditorState,
-    delta: &ScratchDelta,
+    delta: ScratchGroups,
     solved: Option<&Vec<SolvedTier>>,
-    pass: FindingsPass<'_>,
+    findings: Option<&[ManufacturabilityWarning]>,
 ) {
     // Kept as tagged pairs so each warning keeps its tier index.
-    let (tagged_warnings, counts) = match (pass, solved) {
-        (FindingsPass::Worker(findings), Some(solved)) => {
-            manufacturability_warnings_counted_with(&state.design, solved, findings)
-        }
-        _ => manufacturability_warnings_counted(&state.design, solved.map(Vec::as_slice)),
-    };
+    let (tagged_warnings, counts) = solved.map_or_else(
+        || {
+            #[cfg(feature = "ui-harness")]
+            crate::harness_support::note_stone_measured();
+            manufacturability_warnings_counted(&state.design, None)
+        },
+        |solved| manufacturability_warnings_counted_with(&state.design, solved, findings),
+    );
     super::panel_stale::push_warning_counts(ui, counts);
     let warning_tiers: Vec<i32> = tagged_warnings
         .iter()
@@ -209,66 +224,38 @@ fn push_manufacturability_and_preform_scratch(
         },
     );
 
-    if delta.preform {
-        let preform = &state.design.preform;
-        // A planned piece shows its bounding box in the Block form; the note under the shape
-        // says where it came from (empty for a block or cylinder).
-        ui.global::<EditorModel>()
-            .set_preform_shape_index(match preform.shape {
-                PreformShape::Block | PreformShape::Planes(_) => 0,
-                PreformShape::Cylinder { .. } => 1,
-            });
-        ui.global::<EditorModel>()
-            .set_preform_source_note(preform_source_note(preform).into());
-        ui.global::<EditorModel>()
-            .set_preform_half_width(format!("{:.4}", preform.half_width).into());
-        ui.global::<EditorModel>()
-            .set_preform_length_over_width(format!("{:.4}", preform.length_over_width).into());
-        ui.global::<EditorModel>()
-            .set_preform_depth(format!("{:.4}", preform.depth).into());
-        // The mm equivalents of the fields above. Without a solve there is no scale, so both
-        // are blank.
-        let (preform_half_width_mm, preform_depth_mm) = solved.map_or_else(
-            || (String::new(), String::new()),
-            |solved| preform_mm_texts_from_solved(&state.design, solved),
-        );
-        ui.global::<EditorModel>()
-            .set_preform_half_width_mm_text(preform_half_width_mm.into());
-        ui.global::<EditorModel>()
-            .set_preform_depth_mm_text(preform_depth_mm.into());
-        // From the same solve as the mm texts above.
-        let mm_per_unit = solved.and_then(|solved| state.design.mm_per_unit_from_solved(solved));
-        ui.global::<EditorModel>().set_preform_y_offset_mm(
-            preform_y_offset_mm_text(state.design.preform_y_offset, mm_per_unit).into(),
-        );
+    sync_preform_edit_epoch(ui, state);
+    if delta.changed(ScratchGroup::Preform) {
+        push_preform_shape(ui, &state.design.preform);
     }
 }
 
-/// The yield and proportion push half of [`push_solve_dependent_panel_fields`]. Split out to
-/// stay under the function-length lint.
+/// The yield push half of [`push_solve_dependent_panel_fields`]. Split out to stay under the
+/// function-length lint.
 ///
-/// `render_ctx` supplies the custom materials' specific gravities, so a custom catalogue
-/// material's own gravity reaches the carat-weight estimate.
-fn push_yield_and_proportions(
+/// `render_ctx` supplies the custom catalogue materials and their recorded specific gravities,
+/// so a custom material's own refractive index and gravity reach the yield figures.
+fn push_yield(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     state: &EditorState,
-    delta: &ScratchDelta,
     solved_result: &Result<Vec<SolvedTier>, DesignSolveError>,
-    n_d: f64,
-) {
-    let solved = solved_result.as_ref().ok();
-    // Seeds the Yield form's scratch buffers when the design changed, then pushes the
-    // read-only figures, which are always pushed.
-    push_yield_material_scratch(ui, state, delta);
-    let custom_sg = Arc::clone(
-        &render_ctx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .custom_material_specific_gravity,
+) -> PanelLook {
+    // The design's own yield values, then the read-only figures, which are always pushed.
+    push_design_yield_texts(ui, state);
+    let look = PanelLook::of(&RenderContext::lock(render_ctx));
+    #[cfg(feature = "ui-harness")]
+    if solved_result.is_ok() {
+        crate::harness_support::note_stone_measured();
+    }
+    let (vol_yield_text, carat_text, sg_used_text, fit_text) = yield_report_texts_from_result(
+        &state.design,
+        solved_result,
+        SheetMaterials {
+            custom: &look.custom,
+            specific_gravity: &look.custom_sg,
+        },
     );
-    let (vol_yield_text, carat_text, sg_used_text, fit_text) =
-        yield_report_texts_from_result(&state.design, solved_result, &custom_sg);
     ui.global::<EditorModel>()
         .set_volumetric_yield_text(vol_yield_text.into());
     ui.global::<EditorModel>()
@@ -277,71 +264,11 @@ fn push_yield_and_proportions(
         .set_specific_gravity_used_text(sg_used_text.into());
     ui.global::<EditorModel>()
         .set_preform_fit_warning(fit_text.into());
-
-    let (table_pct, crown_height, pavilion_depth, total_depth, length_to_width) =
-        proportions_texts_from_result(&state.design, solved_result);
-    ui.global::<EditorModel>()
-        .set_proportions_table_pct(table_pct.into());
-    ui.global::<EditorModel>()
-        .set_proportions_crown_height(crown_height.into());
-    ui.global::<EditorModel>()
-        .set_proportions_pavilion_depth(pavilion_depth.into());
-    ui.global::<EditorModel>()
-        .set_proportions_total_depth(total_depth.into());
-    ui.global::<EditorModel>()
-        .set_proportions_length_to_width(length_to_width.into());
-
-    // Girdle thickness and the crown, pavilion and girdle ratios. A design that does not solve
-    // reads "-" for all four.
-    let (girdle_thickness, crown_to_width, pavilion_to_width, girdle_to_width) = solved
-        .map_or_else(
-            || {
-                let dash = || "-".to_string();
-                (dash(), dash(), dash(), dash())
-            },
-            |solved| girdle_and_ratio_texts_from_solved(&state.design, solved),
-        );
-    ui.global::<EditorModel>()
-        .set_girdle_thickness_text(girdle_thickness.into());
-    ui.global::<EditorModel>()
-        .set_crown_to_width_text(crown_to_width.into());
-    ui.global::<EditorModel>()
-        .set_pavilion_to_width_text(pavilion_to_width.into());
-    ui.global::<EditorModel>()
-        .set_girdle_to_width_text(girdle_to_width.into());
-
-    push_proportion_verdicts_from_solved(ui, &state.design, solved.map(Vec::as_slice), n_d);
+    look
 }
 
-/// Computes and pushes the Preform tab's five proportion verdict chips, using the reference
-/// table of `pleochroma_cut_core::proportions_windows`. Every path that publishes a solve's
-/// numbers calls this, so the chips never lag behind the numbers: the synchronous solve, the
-/// background solve's completion and a finished solid-preview replan. It also feeds the
-/// overall verdict through `verdict::on_solved`.
-///
-/// The chips show "nothing to judge" (level `-1`, empty reason) when `solved` is `None` or the
-/// design has no tiers, since a bare preform has no crown or pavilion angles to judge.
-///
-/// The verdict type is private to `state`, so it is not named here. It is computed and
-/// consumed inside this function.
-pub(in crate::gui::editor) fn push_proportion_verdicts_from_solved(
-    ui: &MainWindow,
-    design: &Design,
-    solved: Option<&[SolvedTier]>,
-    n_d: f64,
-) {
-    // The overall Good / Check / Problem verdict follows the same solves these chips do
-    // (see `gui::editor::verdict`): one call here covers the synchronous Solve, a background
-    // solve's completion and a finished solid-preview replan.
-    crate::gui::editor::verdict::on_solved(ui, design, solved, n_d);
-    let verdicts = (!design.tiers.is_empty())
-        .then_some(solved)
-        .flatten()
-        .and_then(|solved| {
-            design
-                .stone_proportions(solved)
-                .map(|proportions| proportion_verdicts(design, solved, &proportions, n_d))
-        });
+/// Assigns the five proportion verdict chips; `None` shows "nothing to judge".
+fn push_proportion_verdicts(ui: &MainWindow, verdicts: Option<&ProportionVerdicts>) {
     let push = |level: i32,
                 reason: &str,
                 set_level: fn(&MainWindow, i32),
@@ -349,7 +276,7 @@ pub(in crate::gui::editor) fn push_proportion_verdicts_from_solved(
         set_level(ui, level);
         set_reason(ui, reason.into());
     };
-    let (level, reason) = verdicts.as_ref().map_or((-1, String::new()), |v| {
+    let (level, reason) = verdicts.map_or((-1, String::new()), |v| {
         (v.table_pct.level, v.table_pct.reason.clone())
     });
     push(
@@ -364,7 +291,7 @@ pub(in crate::gui::editor) fn push_proportion_verdicts_from_solved(
                 .set_proportion_verdict_table_reason(v);
         },
     );
-    let (level, reason) = verdicts.as_ref().map_or((-1, String::new()), |v| {
+    let (level, reason) = verdicts.map_or((-1, String::new()), |v| {
         (v.crown_angle.level, v.crown_angle.reason.clone())
     });
     push(
@@ -379,7 +306,7 @@ pub(in crate::gui::editor) fn push_proportion_verdicts_from_solved(
                 .set_proportion_verdict_crown_angle_reason(v);
         },
     );
-    let (level, reason) = verdicts.as_ref().map_or((-1, String::new()), |v| {
+    let (level, reason) = verdicts.map_or((-1, String::new()), |v| {
         (v.pavilion_angle.level, v.pavilion_angle.reason.clone())
     });
     push(
@@ -394,7 +321,7 @@ pub(in crate::gui::editor) fn push_proportion_verdicts_from_solved(
                 .set_proportion_verdict_pavilion_angle_reason(v);
         },
     );
-    let (level, reason) = verdicts.as_ref().map_or((-1, String::new()), |v| {
+    let (level, reason) = verdicts.map_or((-1, String::new()), |v| {
         (v.total_depth_pct.level, v.total_depth_pct.reason.clone())
     });
     push(
@@ -409,7 +336,7 @@ pub(in crate::gui::editor) fn push_proportion_verdicts_from_solved(
                 .set_proportion_verdict_total_depth_reason(v);
         },
     );
-    let (level, reason) = verdicts.as_ref().map_or((-1, String::new()), |v| {
+    let (level, reason) = verdicts.map_or((-1, String::new()), |v| {
         (v.girdle_pct.level, v.girdle_pct.reason.clone())
     });
     push(
@@ -426,85 +353,386 @@ pub(in crate::gui::editor) fn push_proportion_verdicts_from_solved(
     );
 }
 
-/// Patches `state.pending_optimize`'s
-/// `AngleChange`s onto `tiers` via [`apply_proposed_angles`] -- but only when
-/// that pending result still applies to `state`'s CURRENT generation, the same
-/// check [`super::panel_stale::refresh_optimize_availability`] already makes
-/// for `EditorModel.optimize_can_apply`. A superseded result (an edit landed
-/// since Optimize last ran) must not paint a ghost angle for a design it no
-/// longer describes.
-fn apply_pending_optimize_ghost(tiers: &mut [EditorTierItem], state: &EditorState) {
-    let current_generation = state.generation.load(AtomicOrdering::Relaxed);
-    let pending = state
-        .pending_optimize
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some((outcome, started_generation)) = pending.as_ref()
-        && *started_generation == current_generation
-    {
-        apply_proposed_angles(tiers, &outcome.changes);
-    }
-}
-
-/// Applies the multi-select highlight, pushes `tiers` into `EditorModel.tiers` with the
-/// multi-select count and the selected tier's chips, and refreshes the undo and redo state.
-/// Shared by [`refresh_editor_panel_from_solve`] and [`super::panel_stale::push_stale_content`],
-/// which differ only in how `tiers` is built.
+/// Pushes `tiers`, marked from `state`, into `EditorModel.tiers` with the selected tier's chips,
+/// and refreshes the undo and redo state. Shared by [`refresh_editor_panel_from_solve_with`] and
+/// [`super::panel_stale::push_stale_content`], which differ only in how `tiers` is built.
 pub(super) fn push_tier_list_and_undo_redo(
     ui: &MainWindow,
     state: &EditorState,
-    mut tiers: Vec<EditorTierItem>,
+    tiers: Vec<EditorTierItem>,
 ) {
-    apply_multi_selection(&mut tiers, &state.multi_selected);
-    apply_pending_optimize_ghost(&mut tiers, state);
-    push_tiers(ui, tiers);
-    // Pushed from the `&EditorState` in hand, not from the `recompute_dirty` callback that
-    // `changed tiers` fires inside `push_tiers`. That callback runs while the caller holds the
-    // state, so reading it there would panic on the `RefCell`.
+    push_marked_rows(ui, &RowMarks::of(state), tiers);
+    // Pushed from the state in hand. The `recompute_dirty` callback that `push_tiers` invokes
+    // finds the state held and skips.
     ui.global::<EditorModel>().set_is_dirty(state.is_dirty());
-    push_multi_selected_count(ui, state.multi_selected.len());
     super::inspector::push_selected_tier_chips(ui, state);
     ui.global::<EditorModel>()
-        .set_can_undo(state.history.can_undo());
+        .set_can_undo(state.history().can_undo());
     ui.global::<EditorModel>()
-        .set_can_redo(state.history.can_redo());
+        .set_can_redo(state.history().can_redo());
     // A step with words of its own ("Open variant ...") keeps them in the hints.
     ui.global::<UndoRedoLabels>()
         .set_undo_label(state.undo_hint().into());
     ui.global::<UndoRedoLabels>()
         .set_redo_label(state.redo_hint().into());
+    // Every solved, stale and finish-only refresh passes here.
+    crate::gui::editor::design_moved::note(ui, state);
 }
 
-/// Seeds the Yield form's girdle-diameter and material scratch fields from the design. Each
-/// field is gated on its own [`ScratchDelta`] flag. Shared with the stale panel, which seeds
-/// the same fields whether or not a solve ran.
-pub(super) fn push_yield_material_scratch(
+/// Pushes the five proportion texts (table, crown height, pavilion depth, total depth, length to
+/// width).
+fn set_proportion_texts(
     ui: &MainWindow,
-    state: &EditorState,
-    delta: &ScratchDelta,
+    (table_pct, crown_height, pavilion_depth, total_depth, length_to_width): (
+        String,
+        String,
+        String,
+        String,
+        String,
+    ),
 ) {
+    let model = ui.global::<EditorModel>();
+    model.set_proportions_table_pct(table_pct.into());
+    model.set_proportions_crown_height(crown_height.into());
+    model.set_proportions_pavilion_depth(pavilion_depth.into());
+    model.set_proportions_total_depth(total_depth.into());
+    model.set_proportions_length_to_width(length_to_width.into());
+}
+
+/// Pushes the girdle thickness and the crown, pavilion and girdle ratio texts.
+fn set_girdle_ratio_texts(
+    ui: &MainWindow,
+    (girdle_thickness, crown_to_width, pavilion_to_width, girdle_to_width): (
+        String,
+        String,
+        String,
+        String,
+    ),
+) {
+    let model = ui.global::<EditorModel>();
+    model.set_girdle_thickness_text(girdle_thickness.into());
+    model.set_crown_to_width_text(crown_to_width.into());
+    model.set_pavilion_to_width_text(pavilion_to_width.into());
+    model.set_girdle_to_width_text(girdle_to_width.into());
+}
+
+/// Pushes the preform's half-width and depth in millimetres.
+fn set_preform_mm_texts(
+    ui: &MainWindow,
+    (half_width_mm, depth_mm): (String, String),
+) {
+    let model = ui.global::<EditorModel>();
+    model.set_preform_half_width_mm_text(half_width_mm.into());
+    model.set_preform_depth_mm_text(depth_mm.into());
+}
+
+/// Assigns every solve-dependent field of one solve of `design`, as built in `fields`: the
+/// proportion and girdle texts, the preform in millimetres and its offset, the facet count, the
+/// cutting instructions and the verdict chips. It measures nothing.
+///
+/// The refresh after a change of the look, the background solve's completion and the
+/// solid-preview frame of the budget fallback all call this, so a design shows the same numbers
+/// whichever path solved it. Independent of the preform scratch delta: these are results, not
+/// form edits.
+pub(in crate::gui::editor) fn push_solved_fields(
+    ui: &MainWindow,
+    design: &Design,
+    solved: &[SolvedTier],
+    fields: &SolvedFields,
+) {
+    let readout = &fields.readout;
+    set_proportion_texts(ui, readout.proportions.clone());
+    set_girdle_ratio_texts(ui, readout.girdle_and_ratios.clone());
+    set_preform_mm_texts(ui, readout.preform_mm.clone());
+    push_preform_y_offset(ui, design.preform_y_offset, readout.mm_per_unit);
+    ui.global::<EditorModel>()
+        .set_facet_count(fields.facet_count);
+    push_rows(
+        &ui.global::<EditorModel>().get_cutting_rows(),
+        fields.cutting_rows.clone(),
+        |model| {
+            ui.global::<EditorModel>().set_cutting_rows(model);
+        },
+    );
+    push_proportion_verdicts(ui, readout.verdicts.as_ref());
+    // An Adopt's notice rides on this same solve instead of asking for a second one.
+    adoption_notice::deliver_solved(ui, design, solved);
+}
+
+/// [`push_solved_fields`] for a design that does not solve: "-" for the proportions and the
+/// girdle ratios, no millimetres, no facets, no cutting instructions and verdict chips with
+/// nothing to judge. `error` says why it does not solve, for a waiting Adopt notice. Nothing is
+/// solved or measured here.
+pub(in crate::gui::editor) fn push_unsolved_fields(
+    ui: &MainWindow,
+    design: &Design,
+    error: &str,
+    n_d: f64,
+) {
+    let dash = || "-".to_string();
+    set_proportion_texts(ui, (dash(), dash(), dash(), dash(), dash()));
+    set_girdle_ratio_texts(ui, (dash(), dash(), dash(), dash()));
+    set_preform_mm_texts(ui, (String::new(), String::new()));
+    push_preform_y_offset(ui, design.preform_y_offset, None);
+    ui.global::<EditorModel>().set_facet_count(0);
+    push_rows(
+        &ui.global::<EditorModel>().get_cutting_rows(),
+        Vec::<AngleItem>::new(),
+        |model| {
+            ui.global::<EditorModel>().set_cutting_rows(model);
+        },
+    );
+    verdict::on_solved(ui, design, None, n_d);
+    push_proportion_verdicts(ui, None);
+    adoption_notice::deliver_unsolved(ui, design, error);
+}
+
+/// Pushes the design's own girdle width and specific gravity override ("" when unset), on every
+/// refresh. The yield fields show them until something is typed. Shared with the stale panel,
+/// which pushes them whether or not a solve ran.
+pub(super) fn push_design_yield_texts(ui: &MainWindow, state: &EditorState) {
+    let model = ui.global::<EditorModel>();
     let girdle_text = state
         .design
         .girdle_diameter_mm
         .map_or_else(String::new, |mm| format!("{mm:.4}"));
-    // The design's own value is pushed on every refresh (not gated on the scratch delta): the
-    // Stone tab's "Saved in the design" note reads it, never the scratch.
-    ui.global::<EditorModel>()
-        .set_design_girdle_diameter_text(girdle_text.as_str().into());
-    if delta.girdle {
-        ui.global::<EditorModel>()
-            .set_girdle_diameter_mm(girdle_text.into());
+    model.set_design_girdle_diameter_text(girdle_text.into());
+    // The material itself is named by the Design Settings material combo
+    // (`EditorModel.material_combo_index`), not here.
+    let gravity_text = state
+        .design
+        .material
+        .specific_gravity_override
+        .map_or_else(String::new, |sg| format!("{sg:.4}"));
+    model.set_design_specific_gravity_text(gravity_text.into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::editor::{
+        callbacks::test_window::{TestWindow, round_brilliant},
+        state::cutting_instructions_rows,
+    };
+    use pleochroma::geometry::meet_solver::MeetConstraint;
+    use pleochroma_cut_ui_units::on_ui_thread;
+    use slint::Model as _;
+    use std::time::Duration;
+
+    /// The standard round brilliant with a girdle width of 6 mm, so that it has a scale.
+    fn sized_window() -> TestWindow {
+        let mut design = round_brilliant();
+        design.girdle_diameter_mm = Some(6.0);
+        TestWindow::on(design)
     }
-    if delta.material {
-        // The material itself is named by the Design Settings material combo
-        // (`EditorModel.material_combo_index`), not here.
-        ui.global::<EditorModel>().set_specific_gravity_override(
-            state
+
+    fn refresh(w: &TestWindow) {
+        let state = w.state.borrow();
+        let _ = refresh_editor_panel_from_solve_with(
+            &w.ui,
+            &w.render_ctx,
+            &state,
+            state.design.solve(),
+            Some(&[]),
+        );
+    }
+
+    /// The half-width and depth in millimeters and the offset's field.
+    fn millimeters(w: &TestWindow) -> [String; 3] {
+        let model = w.ui.global::<EditorModel>();
+        [
+            model.get_preform_half_width_mm_text().to_string(),
+            model.get_preform_depth_mm_text().to_string(),
+            model.get_preform_y_offset_mm().to_string(),
+        ]
+    }
+
+    #[test]
+    fn another_finish_measures_one_stone() {
+        use crate::gui::editor::{
+            auto_solve::{file_solved_fields, stash_editor_state},
+            view::solved_fields::built_here,
+        };
+        use pleochroma_cut_core::Edit;
+        use pleochroma_editor::material_pick::{material_pick_edit, named_material};
+
+        on_ui_thread(|| {
+            let w = sized_window();
+            // A stone without a material weighs nothing, so the carat line needs a gravity.
+            w.state
+                .borrow_mut()
                 .design
                 .material
-                .specific_gravity_override
-                .map_or_else(String::new, |sg| format!("{sg:.4}"))
-                .into(),
-        );
+                .specific_gravity_override = Some(3.52);
+            stash_editor_state(&w.state);
+            let model = w.ui.global::<EditorModel>();
+            refresh(&w);
+            let (generation, masts) = {
+                let state = w.state.borrow();
+                (
+                    state.current_generation(),
+                    state.design.solve().expect("it solves"),
+                )
+            };
+            let n_d = w.state.borrow().design.effective_refractive_index_with(&[]);
+            let design = w.state.borrow().design.clone();
+            file_solved_fields(
+                generation,
+                Arc::new(SolvedFields::of(&design, &masts, n_d)),
+            );
+            let figures = || {
+                (
+                    model.get_facet_count(),
+                    model.get_proportions_table_pct(),
+                    model.get_status_text(),
+                )
+            };
+            let shown = figures();
+            let edit = |edit: Edit| {
+                let mut state = w.state.borrow_mut();
+                state.apply(edit).expect("the edit applies");
+                // The solve of the generation before stands in the fields; no mast cache is
+                // wired here, so the refresh is asked for directly.
+                let _ = refresh_editor_panel_from_solve_with(
+                    &w.ui,
+                    &w.render_ctx,
+                    &state,
+                    Ok(masts.clone()),
+                    Some(&[]),
+                );
+            };
+            let carried = |edit_of: Edit| {
+                let before = w.state.borrow().current_generation();
+                crate::gui::editor::auto_solve::carry_masts(before, before + 1);
+                edit(edit_of);
+            };
+
+            let built = built_here();
+            let mut effects = w.state.borrow().design.render_effects;
+            effects.girdle_frosted = true;
+            carried(Edit::SetRenderEffects { effects });
+            assert_eq!(built_here(), built, "a finish measures nothing");
+            assert_eq!(figures(), shown);
+            assert!(!model.get_carat_weight_text().is_empty());
+
+            // Emptied first, so that the rows seen below are the ones this refresh makes.
+            model.set_cutting_rows(slint::ModelRc::default());
+            carried(Edit::SetTierNote {
+                index: 0,
+                note: Some("Polish twice".to_owned()),
+            });
+            assert_eq!(built_here(), built, "a note measures nothing");
+            let rows: Vec<_> = model.get_cutting_rows().iter().collect();
+            let expected = cutting_instructions_rows(&w.state.borrow().design, &masts);
+            assert!(expected.iter().any(|row| row.notes.contains("Polish twice")));
+            assert_eq!(rows, expected);
+
+            let material = {
+                let state = w.state.borrow();
+                named_material(
+                    &state.design.material,
+                    state.design.meta.refractive_index,
+                    "Sapphire",
+                )
+            };
+            let pick = material_pick_edit(&w.state.borrow().design, material);
+            carried(pick);
+            assert_eq!(built_here(), built + 1, "another index is judged anew");
+
+            // An edit that is not carried: the held figures are those of other masts.
+            edit(Edit::SetTierNote {
+                index: 0,
+                note: None,
+            });
+            assert_eq!(built_here(), built + 2, "other masts are measured");
+        });
+    }
+
+    #[test]
+    fn a_refresh_from_known_masts_brings_the_millimeters_back() {
+        on_ui_thread(|| {
+            let w = sized_window();
+            let model = w.ui.global::<EditorModel>();
+            // A draft typed over another document: the refresh ends it before the offset.
+            model.set_preform_edit_epoch("99".into());
+            model.set_preform_y_typed(true);
+            model.set_preform_y_offset_mm("7.77".into());
+            refresh(&w);
+            let first = millimeters(&w);
+            for text in &first {
+                assert!(!text.is_empty(), "{first:?}");
+            }
+            assert_ne!(first[2], "7.77");
+            assert!(model.get_facet_count() > 0);
+            assert_ne!(model.get_proportions_table_pct(), "-");
+            let expected = {
+                let state = w.state.borrow();
+                let solved = state.design.solve().expect("it solves");
+                cutting_instructions_rows(&state.design, &solved).len()
+            };
+            assert_eq!(model.get_cutting_rows().row_count(), expected);
+
+            model.set_preform_half_width_mm_text("".into());
+            model.set_preform_depth_mm_text("".into());
+            model.set_preform_y_offset_mm("".into());
+            w.state
+                .borrow_mut()
+                .set_tier_angle(2, 35.0, Duration::ZERO)
+                .expect("the angle applies");
+            refresh(&w);
+            let second = millimeters(&w);
+            for text in &second {
+                assert!(!text.is_empty(), "{second:?}");
+            }
+            assert_eq!(second[0], first[0]);
+            assert_eq!(second[1], first[1]);
+        });
+    }
+
+    #[test]
+    fn a_design_that_does_not_solve_shows_no_old_figures() {
+        on_ui_thread(|| {
+            let w = sized_window();
+            let model = w.ui.global::<EditorModel>();
+            refresh(&w);
+            assert!(model.get_facet_count() > 0);
+
+            for tier in &mut w.state.borrow_mut().design.tiers {
+                if matches!(tier.constraint, MeetConstraint::ScaleReference(_)) {
+                    tier.constraint = MeetConstraint::MeetExisting;
+                }
+            }
+            refresh(&w);
+
+            for text in [
+                model.get_proportions_table_pct(),
+                model.get_proportions_crown_height(),
+                model.get_proportions_pavilion_depth(),
+                model.get_proportions_total_depth(),
+                model.get_proportions_length_to_width(),
+                model.get_girdle_thickness_text(),
+                model.get_crown_to_width_text(),
+                model.get_pavilion_to_width_text(),
+                model.get_girdle_to_width_text(),
+            ] {
+                assert_eq!(text, "-");
+            }
+            assert_eq!(model.get_preform_half_width_mm_text(), "");
+            assert_eq!(model.get_preform_depth_mm_text(), "");
+            assert_eq!(model.get_applied_preform_y(), "");
+            assert_eq!(model.get_facet_count(), 0);
+            assert_eq!(model.get_cutting_rows().row_count(), 0);
+            assert_eq!(
+                [
+                    model.get_proportion_verdict_table_level(),
+                    model.get_proportion_verdict_crown_angle_level(),
+                    model.get_proportion_verdict_pavilion_angle_level(),
+                    model.get_proportion_verdict_total_depth_level(),
+                    model.get_proportion_verdict_girdle_level(),
+                ],
+                [-1; 5]
+            );
+            assert_eq!(model.get_solve_state(), SolverState::Failed);
+        });
     }
 }

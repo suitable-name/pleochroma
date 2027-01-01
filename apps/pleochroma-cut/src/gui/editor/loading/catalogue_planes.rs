@@ -5,10 +5,10 @@
 //! remote) all resolve through it.
 //!
 //! The design file comes first: the attachment `super::design`'s
-//! `design_from_attachment` picks (the first `.asc`, else `.gem`, else `.gcs`,
-//! converted to `.asc` cutting instructions), loaded as a `Design` and solved into
-//! its planes. The angle table is only the fallback, used when the record has no
-//! design file or the file does not read, convert, parse or solve. The fallback
+//! `design_from_attachment` picks (the native `.psdd` file, else the first `.asc`, `.gem` or
+//! `.gcs`, converted to cutting instructions; a damaged `.psdd` falls back to those), loaded
+//! as a `Design` and solved into its planes. The angle table is only the fallback, used when
+//! the record has no design file or the file does not read, convert, parse or solve. The fallback
 //! is `gui::library::detail::reconstruct_planes` over the angle-settings rows, not the
 //! zero-mast placeholder schedule `design_from_full_record` hands the editor (its facet
 //! planes all pass through the origin).
@@ -23,7 +23,7 @@
 //! tools ([`CataloguePlanes::render_tools`]): a design file's own concave tiers placed
 //! against its planes, the way the editor places them, and, for a record whose design file
 //! carries none (an `.asc` keeps them as footnotes) or that has no design file at all, the
-//! concave rows of its angle table ([`tools_from_table_rows`]; the rows hold the tool at
+//! concave rows of its angle table (`tools_from_table_rows`; the rows hold the tool at
 //! the cutting sheet's rounded precision, see `ConcaveTier::from_table_row`).
 //!
 //! The design file also decides what the stone is made of and how big it is:
@@ -33,7 +33,10 @@
 //! consumers draw and score a design in that material at that size, as the editor and the
 //! exports do (`gui::batch::catalogue_material`).
 
-use super::design::{AttachedDesign, design_from_attachment};
+use super::{
+    design::{AttachedDesign, AttachmentError, READERS, design_from_attachment},
+    RecoveryNotice, recovery_notice,
+};
 use glam::DVec3;
 use pleochroma::geometry::{GpuFacetPlane, cuts::FacetSpec, tool::ToolPrimitive};
 use pleochroma_cut_core::{
@@ -43,6 +46,7 @@ use pleochroma_cut_core::{
     },
     material::MaterialSelection,
     native::CustomMaterialSnapshot,
+    rough_plan::measure::{SolvedArrangement, solved_arrangement},
 };
 use pleochroma_vault::model::entry::FullDiagramRecord;
 use tracing::{debug, warn};
@@ -50,7 +54,7 @@ use tracing::{debug, warn};
 /// Where [`resolve_catalogue_planes`] took a record's planes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CataloguePlanesSource {
-    /// The record's design-file attachment (`.asc`, else `.gem`, else `.gcs`).
+    /// The record's design file (`.psdd`, else `.asc`, `.gem` or `.gcs`).
     DesignFile,
     /// The angle-settings table: the record has no design file, or it did not
     /// read, convert, parse or solve.
@@ -65,9 +69,10 @@ pub struct CataloguePlanes {
     pub planes: Vec<GpuFacetPlane>,
     /// The index gear's tooth count.
     pub gear_teeth: u32,
-    /// The index gear's reference angle, in teeth (`0.0` from the angle table,
-    /// which records none).
-    pub gear_reference_angle: f32,
+    /// The index gear's index offset, in teeth (`0.0` from the angle table,
+    /// which records none); see
+    /// [`pleochroma_cut_core::design::ScheduleMeta::gear_index_offset`].
+    pub gear_index_offset: f64,
     /// Which source the planes came from.
     pub source: CataloguePlanesSource,
     /// How many of the leading `planes` are the design's preform planes rather
@@ -85,12 +90,14 @@ pub struct CataloguePlanes {
     /// describes: a consumer that measures or plans must skip the design rather
     /// than treat it as flat. (Display-only consumers just draw the flat planes.)
     pub concave_error: Option<String>,
+    /// Why a design attachment could not be used, or a marker preserved from a recovery file.
+    pub recovery_notice: Option<String>,
     /// The concave tools the stone is DRAWN and MEASURED with (the detail view, the
     /// preview and tilt-curve batches), placed against `planes` -- the whole arrangement,
     /// preform planes included -- exactly as the editor and the Compare window place them.
     /// For a design file with concave tiers these are
     /// [`Design::concave_tools_from_planes`]'s; for a record with none, the tools its angle
-    /// table's concave rows describe ([`tools_from_table_rows`]). Empty for a planar design
+    /// table's concave rows describe (`tools_from_table_rows`). Empty for a planar design
     /// and when the tiers do not resolve (the flat stone is drawn then, as everywhere).
     /// Unlike [`Self::tools`], which the rough planner reads and which is empty on the
     /// angle-table path, this is never empty for a record whose concave tiers resolve.
@@ -102,7 +109,7 @@ pub struct CataloguePlanes {
     /// scale. `Some` for every design file, though the selection may name no material
     /// (an imported schedule); `None` on the angle-table path, which carries none.
     pub material: Option<MaterialSelection>,
-    /// The design file's girdle diameter in millimetres (`Design::girdle_diameter_mm`),
+    /// The design file's girdle width in millimetres (`Design::girdle_diameter_mm`),
     /// kept only when it is finite and positive. `None` when the file sets none ("not set":
     /// the 7 mm calibration) and on the angle-table path.
     pub girdle_diameter_mm: Option<f64>,
@@ -119,18 +126,54 @@ pub struct CataloguePlanes {
     /// (`bridge::render_effects::surface_table`), for a thumbnail to pick the words of the
     /// planes it draws. Empty on the angle-table path and when no tier sets a surface.
     pub surface_table: Vec<(GpuFacetPlane, u32)>,
+    /// The record's stored frosting does not fit its angle table, so the stone is shown
+    /// polished.
+    pub finishes_unavailable: bool,
+}
+
+/// How far a record's planes can be trusted. Every consumer matches it: only [`Self::Measured`]
+/// geometry may be measured, planned or labelled as the stone itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeometryFidelity<'a> {
+    /// The record's own design file solved: the stone as designed.
+    Measured,
+    /// Rebuilt from the supplied cutting instructions: its planes are theirs, but facet depths
+    /// are approximate.
+    Schedule,
+    /// Not the designed stone: a stock placeholder for a missing schedule, invalid schedule data,
+    /// unresolved concave tiers or a recovered file. The reason says why. A diagnostic
+    /// reconstruction may be drawn with it, never measured.
+    Approximate(&'a str),
+}
+
+impl CataloguePlanes {
+    /// The fidelity of these planes; see [`GeometryFidelity`].
+    #[must_use]
+    pub fn fidelity(&self) -> GeometryFidelity<'_> {
+        if let Some(reason) = self
+            .concave_error
+            .as_deref()
+            .or(self.recovery_notice.as_deref())
+        {
+            return GeometryFidelity::Approximate(reason);
+        }
+        match self.source {
+            CataloguePlanesSource::DesignFile => GeometryFidelity::Measured,
+            CataloguePlanesSource::AngleTable => GeometryFidelity::Schedule,
+        }
+    }
 }
 
 /// Resolves `full`'s facet planes: the design file first, the angle table only as
 /// the fallback. See this module's doc comment for the rule and its consumers.
 ///
 /// Reading, converting, parsing and solving the design file all run inside
-/// `gui::library::local::catch_file_panic`, so a design file that panics anywhere
+/// `gui::background::guarded`, so a design file that panics anywhere
 /// in that chain falls back to the angle table like one that fails cleanly. Logs
 /// the source used for every record at debug level, and a design file that could
 /// not be used at warn level.
 ///
-/// Blocking: it parses the design file and runs a full meet-point solve, with no cancel
+/// Blocking: it parses the design file and runs one full meet-point solve, with no cancel
 /// point. A caller that answers a user action calls it on
 /// a worker thread, as the library detail view does; the batches already run it on
 /// theirs.
@@ -148,8 +191,9 @@ pub fn resolve_catalogue_planes(full: &FullDiagramRecord) -> CataloguePlanes {
 /// `pleochroma::geometry::facet_finishes_with_frosted` take, so the previews and the detail
 /// view can render the finish the editor shows.
 ///
-/// Empty for a design without frosting and on the angle-table path (which states none: its
-/// rows have no notation for it), so a caller that ignores it renders exactly as before.
+/// Empty for a design without frosting. On the angle-table path the record's stored rows
+/// name the planes of their tiers (the table itself has no notation for frosting), so a
+/// caller that ignores the list renders exactly as before.
 #[must_use]
 pub fn resolve_catalogue_planes_with_frosting(
     full: &FullDiagramRecord,
@@ -168,106 +212,144 @@ pub fn resolve_catalogue_planes_with_frosting(
             "Catalog design #{}: no design file, planes from the angle table",
             full.entry_id
         ),
-        Err(e) => warn!(
-            "Catalog design #{}: the design file could not be used ({e}); planes from \
-             the angle table",
-            full.entry_id
-        ),
+        Err(error) => {
+            warn!("Catalog design #{}: {}", full.entry_id, error.message);
+            let (mut diagnostic, specs) = angle_table_planes_with_specs(full);
+            if error.concave {
+                diagnostic.concave_error = Some(error.message);
+                diagnostic.render_tools.clear();
+                diagnostic.render_placements.clear();
+            } else {
+                diagnostic.recovery_notice = Some(error.message);
+            }
+            let frosted = table_frosting(full, &mut diagnostic, &specs);
+            return (diagnostic, frosted);
+        }
     }
-    (angle_table_planes(full), Vec::new())
+    let (mut resolved, specs) = angle_table_planes_with_specs(full);
+    let frosted = table_frosting(full, &mut resolved, &specs);
+    (resolved, frosted)
+}
+
+/// The planes of `resolved`, the angle-table stone of `full` built from `specs`, that the
+/// record's stored frosting names. Frosting that does not fit the table sets
+/// [`CataloguePlanes::finishes_unavailable`] and names none.
+fn table_frosting(
+    full: &FullDiagramRecord,
+    resolved: &mut CataloguePlanes,
+    specs: &[FacetSpec],
+) -> Vec<u32> {
+    if full.frosting.is_empty() {
+        return Vec::new();
+    }
+    let counts: Vec<usize> = specs
+        .iter()
+        .map(|spec| {
+            pleochroma::geometry::cuts::StandardGemCuts::try_from_database_angles(
+                std::slice::from_ref(spec),
+                resolved.gear_teeth,
+            )
+            .map_or(0, |planes| planes.len())
+        })
+        .collect();
+    let frosted = crate::gui::library::detail::table_frosted_planes(
+        &counts,
+        resolved.planes.len(),
+        full.frosting
+            .iter()
+            .map(|tier| (tier.tier, tier.facets.as_slice())),
+    );
+    resolved.finishes_unavailable = frosted.is_none();
+    frosted.unwrap_or_default()
 }
 
 /// `full`'s planes from its design-file attachment, with the indices of the frosted ones.
+///
+/// The design is solved once (`pleochroma_cut_core::rough_plan::measure::solved_arrangement`):
+/// the planes, preform plane count, concave tools and concave error are its measuring rule's, and
+/// this function builds the render-only extras (frosting, surface table, render tools, material)
+/// from the same masts.
 ///
 /// `Ok(None)` when it has none; `Err` (a ready message) when it has one that does not read,
 /// convert, parse or solve, or panics doing so.
 fn design_file_planes(
     full: &FullDiagramRecord,
-) -> Result<Option<(CataloguePlanes, Vec<u32>)>, String> {
-    let guarded = crate::gui::library::local::catch_file_panic(std::panic::AssertUnwindSafe(
-        || {
+) -> Result<Option<(CataloguePlanes, Vec<u32>)>, AttachmentError> {
+    let guarded =
+        crate::gui::background::guarded("resolving a library design file", || {
             let AttachedDesign {
                 loaded,
                 custom_material,
-            } = match design_from_attachment(full)? {
+                ..
+            } = match design_from_attachment(full, &READERS)? {
                 Ok(attached) => attached,
-                Err(e) => return Some(Err(e.message)),
+                Err(e) => return Some(Err(e)),
             };
             let design = &loaded.design;
-            let resolved = design
-                .solve()
-                .map(|solved| {
-                    // `Design::planes` is `solve` then `planes_from_solved`; solving
-                    // once here lets the concave tools reuse the masts.
-                    let halfspaces = design.planes_from_solved(&solved);
-                    // Without concave tiers there is nothing to resolve.
-                    let (tools, concave_error) = if design.concave_tiers.is_empty() {
-                        (Vec::new(), None)
-                    } else {
-                        match design.facet_geometry_from_solved(&solved) {
-                            Ok((_, tools)) => (tools, None),
-                            Err(e) => (Vec::new(), Some(e.to_string())),
-                        }
-                    };
-                    let (render_tools, render_placements) =
-                        design_render_tools(full, design, &halfspaces);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "f32 is the stored angle precision; a gear reference angle in degrees is in the normal float range"
-                    )]
-                    let gear_reference_angle = loaded.design.meta.gear_reference_angle as f32;
-                    let frosted = design.frosted_planes_from_solved(&solved);
-                    let surface_table =
-                        crate::bridge::render_effects::surface_table(design, Some(&solved));
-                    let planes = CataloguePlanes {
-                        // Same sign flip as `state::design_to_gpu_planes`: `planes()`
-                        // is `n . x <= m`, the tracer's plane is `n . x + d <= 0`.
-                        planes: halfspaces
-                            .into_iter()
-                            .map(|(normal, offset)| {
-                                #[expect(
-                                    clippy::cast_possible_truncation,
-                                    reason = "f32 is the GPU plane precision; offsets are in the normal float range"
-                                )]
-                                let d = -offset as f32;
-                                GpuFacetPlane::new(normal.as_vec3(), d)
-                            })
-                            .collect(),
-                        gear_teeth: loaded.design.meta.gear_teeth_abs(),
-                        gear_reference_angle,
-                        source: CataloguePlanesSource::DesignFile,
-                        // `planes_offset` (what `planes()` prepends) returns the same
-                        // count as `planes()`; only the +Y/-Y offsets differ.
-                        preform_plane_count: loaded.design.preform.planes().len(),
-                        tools,
-                        concave_error,
-                        render_tools,
-                        render_placements,
-                        material: Some(design.material.clone()),
-                        girdle_diameter_mm: design
-                            .girdle_diameter_mm
-                            .filter(|mm| mm.is_finite() && *mm > 0.0),
-                        custom_material,
-                        render_effects: design.render_effects,
-                        surface_table,
-                    };
-                    (planes, frosted)
-                })
-                .map_err(|e| format!("its cutting instructions do not solve: {e}"));
-            Some(resolved)
-        },
-    ));
+            let SolvedArrangement {
+                solved,
+                halfspaces,
+                measuring,
+            } = match solved_arrangement(design) {
+                Ok(arrangement) => arrangement,
+                Err(message) => return Some(Err(attachment_error(design, &message))),
+            };
+            let recovery_notice = recovery_notice(design).map(RecoveryNotice::sentence);
+            let (render_tools, render_placements) = if recovery_notice.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                design_render_tools(full, design, &halfspaces)
+            };
+            let frosted = design.frosted_planes_from_solved(&solved);
+            let surface_table =
+                crate::bridge::render_effects::surface_table(design, Some(&solved));
+            let planes = CataloguePlanes {
+                planes: measuring.planes,
+                gear_teeth: design.meta.gear_teeth_abs(),
+                gear_index_offset: design.meta.gear_index_offset,
+                source: CataloguePlanesSource::DesignFile,
+                preform_plane_count: measuring.preform_plane_count,
+                tools: measuring.tools,
+                concave_error: measuring.concave_error,
+                recovery_notice,
+                render_tools,
+                render_placements,
+                material: Some(design.material.clone()),
+                girdle_diameter_mm: design
+                    .girdle_diameter_mm
+                    .filter(|mm| mm.is_finite() && *mm > 0.0),
+                custom_material,
+                render_effects: design.render_effects,
+                surface_table,
+                finishes_unavailable: false,
+            };
+            Some(Ok((planes, frosted)))
+        });
     match guarded {
         Ok(result) => result.transpose(),
-        Err(panic_msg) => Err(format!("internal error: {panic_msg}")),
+        Err(panic_msg) => Err(AttachmentError::plain(format!(
+            "internal error: {panic_msg}"
+        ))),
+    }
+}
+
+/// The attachment error for `design`: `message`, led by the recovery notice when there is one,
+/// and marked concave when the design has concave tiers.
+fn attachment_error(design: &Design, message: &str) -> AttachmentError {
+    AttachmentError {
+        message: recovery_notice(design).map_or_else(
+            || message.to_owned(),
+            |notice| format!("{} {message}", notice.sentence()),
+        ),
+        concave: !design.concave_tiers.is_empty(),
     }
 }
 
 /// `full`'s planes rebuilt from its angle-settings rows by
 /// `gui::library::detail::reconstruct_planes`.
 ///
-/// The gear tooth count is 96 when the record has no usable one. There is no reference angle.
-fn angle_table_planes(full: &FullDiagramRecord) -> CataloguePlanes {
+/// The gear tooth count is 96 when the record has no usable one. There is no index offset.
+fn angle_table_planes_with_specs(full: &FullDiagramRecord) -> (CataloguePlanes, Vec<FacetSpec>) {
     let facet_specs: Vec<FacetSpec> = full
         .angle_settings
         .iter()
@@ -312,22 +394,34 @@ fn angle_table_planes(full: &FullDiagramRecord) -> CataloguePlanes {
         } else {
             (Vec::new(), Vec::new())
         };
-    CataloguePlanes {
-        planes,
-        gear_teeth,
-        gear_reference_angle: 0.0,
-        source: CataloguePlanesSource::AngleTable,
-        preform_plane_count: 0,
-        tools: Vec::new(),
-        concave_error: None,
-        render_tools,
-        render_placements,
-        material: None,
-        girdle_diameter_mm: None,
-        custom_material: None,
-        render_effects: StoneRenderEffects::default(),
-        surface_table: Vec::new(),
-    }
+    let geometry_issue = if facet_specs.is_empty() {
+        Some("The design has no usable cutting instructions.".to_owned())
+    } else if planes.is_empty() {
+        Some("The cutting instructions contain invalid gear or angle data.".to_owned())
+    } else {
+        None
+    };
+    (
+        CataloguePlanes {
+            planes,
+            gear_teeth,
+            gear_index_offset: 0.0,
+            source: CataloguePlanesSource::AngleTable,
+            preform_plane_count: 0,
+            tools: Vec::new(),
+            concave_error: None,
+            recovery_notice: geometry_issue,
+            render_tools,
+            render_placements,
+            material: None,
+            girdle_diameter_mm: None,
+            custom_material: None,
+            render_effects: StoneRenderEffects::default(),
+            surface_table: Vec::new(),
+            finishes_unavailable: false,
+        },
+        facet_specs,
+    )
 }
 
 /// The tools `full`'s stone is drawn and measured with, for a design file solved to
@@ -352,13 +446,13 @@ fn design_render_tools(
     if !full.angle_settings.iter().any(|row| row.tool.is_some()) {
         return (Vec::new(), Vec::new());
     }
-    let preform = design.preform.planes().len().min(halfspaces.len());
+    let preform = design.preform.plane_count().min(halfspaces.len());
     table_tools(
         full,
         design.concave_frame,
         &halfspaces[preform..],
         design.meta.gear_teeth,
-        design.meta.gear_reference_angle,
+        design.meta.gear_index_offset,
     )
 }
 
@@ -368,7 +462,7 @@ fn table_tools(
     frame: ConcaveFrame,
     facets: &[(DVec3, f64)],
     gear_teeth: i32,
-    gear_reference_angle: f64,
+    gear_index_offset: f64,
 ) -> (Vec<ToolPrimitive>, ToolPlacements) {
     let rows = full
         .angle_settings
@@ -382,13 +476,13 @@ fn table_tools(
             tool: row.tool.as_deref().unwrap_or_default(),
             tool_line: row.tool_line.as_deref().unwrap_or_default(),
         });
-    tools_from_table_rows(frame, rows, facets, gear_teeth, gear_reference_angle)
+    tools_from_table_rows(frame, rows, facets, gear_teeth, gear_index_offset)
 }
 
 /// The tools the concave `rows` of a library angle table describe, placed on the flat stone.
 ///
 /// `facets` (`n . x <= m`) is that stone, of an index gear with `gear_teeth` teeth and the
-/// given reference angle -- the library's way of drawing and measuring a design that has no
+/// given index offset (in teeth) -- the library's way of drawing and measuring a design that has no
 /// concave tiers of its own to resolve.
 ///
 /// The rows keep the tools at the cutting sheet's rounded precision, so a tool is placed to
@@ -400,12 +494,12 @@ fn table_tools(
 /// states, and [`ConcaveFrame::V0`] for a record without one. A stored design never moves its
 /// tools.
 #[must_use]
-pub fn tools_from_table_rows<'a>(
+fn tools_from_table_rows<'a>(
     frame: ConcaveFrame,
     rows: impl IntoIterator<Item = ConcaveTableRow<'a>>,
     facets: &[(DVec3, f64)],
     gear_teeth: i32,
-    gear_reference_angle: f64,
+    gear_index_offset: f64,
 ) -> (Vec<ToolPrimitive>, ToolPlacements) {
     let tiers: Result<Vec<ConcaveTier>, String> = rows
         .into_iter()
@@ -421,238 +515,15 @@ pub fn tools_from_table_rows<'a>(
             return (Vec::new(), Vec::new());
         }
     };
-    resolve_tiers_on_planes_in(frame, facets, &tiers, gear_teeth, gear_reference_angle)
-        .unwrap_or_else(|error| {
+    resolve_tiers_on_planes_in(frame, facets, &tiers, gear_teeth, gear_index_offset).unwrap_or_else(
+        |error| {
             warn!(
                 "The angle table's concave rows do not resolve ({error}); drawing the flat stone"
             );
             (Vec::new(), Vec::new())
-        })
+        },
+    )
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gui::batch::test_records::{angle_table_record, design_file_text, record_with};
-    use pleochroma_cut_core::native::{DesignExtras, design_to_string};
-
-    /// A design file hands back its whole material selection (the overrides included),
-    /// its girdle diameter and its custom-material snapshot beside the planes.
-    #[test]
-    fn a_design_file_hands_back_its_material_its_size_and_its_custom_snapshot() {
-        let snapshot = CustomMaterialSnapshot::new(1.74, 0.02, 0.0, None, "Cubic", "Isotropic");
-        let selection = MaterialSelection {
-            name: Some("My Garnet".to_string()),
-            refractive_index_override: Some(1.75),
-            ..MaterialSelection::none()
-        }
-        .with_body_color(Some([0.2, 0.4, 2.8]));
-        let text = design_file_text(selection, Some(9.0), Some(&snapshot));
-        let resolved = resolve_catalogue_planes(&record_with("garnet.psdd", text.into_bytes()));
-
-        assert_eq!(resolved.source, CataloguePlanesSource::DesignFile);
-        let material = resolved
-            .material
-            .expect("a design file has a material selection");
-        assert_eq!(material.name.as_deref(), Some("My Garnet"));
-        assert_eq!(material.refractive_index_override, Some(1.75));
-        assert!(material.body_color_override.is_some());
-        assert_eq!(resolved.girdle_diameter_mm, Some(9.0));
-        assert_eq!(
-            resolved.custom_material.map(|snapshot| snapshot.mean_ri),
-            Some(1.74)
-        );
-    }
-
-    /// A built-in material has no snapshot to restore, and a file with no girdle diameter
-    /// is "not set".
-    #[test]
-    fn a_built_in_material_and_no_girdle_diameter_leave_those_fields_empty() {
-        let selection = MaterialSelection {
-            name: Some("Sapphire".to_string()),
-            ..MaterialSelection::none()
-        };
-        let text = design_file_text(selection, None, None);
-        let resolved = resolve_catalogue_planes(&record_with("sapphire.psdd", text.into_bytes()));
-
-        assert_eq!(resolved.source, CataloguePlanesSource::DesignFile);
-        assert_eq!(
-            resolved
-                .material
-                .and_then(|material| material.name)
-                .as_deref(),
-            Some("Sapphire")
-        );
-        assert_eq!(resolved.girdle_diameter_mm, None);
-        assert!(resolved.custom_material.is_none());
-    }
-
-    /// The angle-table rows a library import writes for `design`'s concave tiers
-    /// (`apply_concave_rows`): the facet cells and the tool's two texts.
-    fn concave_rows(design: &Design) -> Vec<pleochroma_vault::model::angle::AngleSetting> {
-        design
-            .concave_tiers
-            .iter()
-            .map(|tier| pleochroma_vault::model::angle::AngleSetting {
-                facet: tier.name.clone(),
-                angle: format!("{}\u{b0}", tier.angle_deg),
-                index: tier
-                    .indices
-                    .iter()
-                    .map(f64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                notes: tier.instructions.clone(),
-                tool: Some(tier.tool.code().to_owned()),
-                tool_line: Some(tier.second_line_fields().join("  ")),
-                ..Default::default()
-            })
-            .collect()
-    }
-
-    /// A design file with concave tiers resolves its render tools against the whole arrangement.
-    ///
-    /// That is the editor's and the Compare window's rule; the planner's `tools` stay on the
-    /// facet stone and are left as they were.
-    ///
-    /// The reference is what the editor computes: the design the editor's loader reads from
-    /// the attachment, solved in f64, its tools placed on that exact f64 arrangement
-    /// (`Design::concave_tools_from_solved`). It is NOT recomputed from
-    /// `CataloguePlanes::planes`: those are the tracer's f32 `n . x + d <= 0` planes (rounded,
-    /// re-normalized), so tools placed on their widened copies differ from the editor's in the
-    /// low f32 bits, and the library does not place tools on them.
-    #[test]
-    fn a_design_file_with_concave_tiers_has_render_tools() {
-        let design = Design::concave_fixture();
-        let text = design_to_string(&design, None, &DesignExtras::default()).expect("serializes");
-        let record = record_with("fixture.psdd", text.into_bytes());
-        let resolved = resolve_catalogue_planes(&record);
-
-        assert_eq!(resolved.source, CataloguePlanesSource::DesignFile);
-        assert!(resolved.concave_error.is_none());
-        let editor_design = design_from_attachment(&record)
-            .expect("the record has a design attachment")
-            .unwrap_or_else(|e| panic!("the editor's loader reads it: {}", e.message))
-            .loaded
-            .design;
-        let solved = editor_design.solve().expect("the fixture solves");
-        let (tools, placements) = editor_design
-            .concave_tools_from_solved(&solved)
-            .expect("the fixture resolves");
-        assert_eq!(
-            resolved.render_tools.len(),
-            design.concave_placement_count()
-        );
-        assert_eq!(resolved.render_tools.len(), tools.len());
-        assert_eq!(resolved.render_placements, placements);
-        assert_eq!(
-            bytemuck::cast_slice::<ToolPrimitive, u8>(&resolved.render_tools),
-            bytemuck::cast_slice::<ToolPrimitive, u8>(&tools),
-            "the very tools the editor places"
-        );
-    }
-
-    /// A planar design has no render tools, so the previews draw and measure it as a flat stone.
-    #[test]
-    fn a_planar_design_has_no_render_tools() {
-        let text = design_file_text(MaterialSelection::none(), None, None);
-        let resolved = resolve_catalogue_planes(&record_with("flat.psdd", text.into_bytes()));
-        assert!(resolved.render_tools.is_empty() && resolved.render_placements.is_empty());
-        assert_eq!(
-            resolve_catalogue_planes(&angle_table_record()).render_tools,
-            [] as [pleochroma::geometry::ToolPrimitive; 0]
-        );
-    }
-
-    /// A record with no design file but concave rows in its angle table draws and measures
-    /// its tools; `tools` (the planner's) stays empty and `concave_error` unset.
-    #[test]
-    fn concave_rows_of_an_angle_table_become_render_tools() {
-        let mut full = angle_table_record();
-        full.angle_settings
-            .extend(concave_rows(&Design::concave_fixture()));
-        let resolved = resolve_catalogue_planes(&full);
-
-        assert_eq!(resolved.source, CataloguePlanesSource::AngleTable);
-        assert!(resolved.tools.is_empty() && resolved.concave_error.is_none());
-        assert!(
-            !resolved.render_tools.is_empty(),
-            "the table's concave rows are tools of the stone"
-        );
-        assert_eq!(
-            resolved.render_tools.len(),
-            resolved.render_placements.len()
-        );
-    }
-
-    /// A row that cannot be read leaves no tools: the flat stone, never a half-resolved set.
-    #[test]
-    fn an_unreadable_concave_row_draws_the_flat_stone() {
-        let mut full = angle_table_record();
-        let mut rows = concave_rows(&Design::concave_fixture());
-        rows[0].tool_line = Some("not a tool line".to_owned());
-        full.angle_settings.extend(rows);
-        assert_eq!(
-            resolve_catalogue_planes(&full).render_tools,
-            [] as [pleochroma::geometry::ToolPrimitive; 0]
-        );
-    }
-
-    /// The frosted planes of a catalogue design are the planes of its frosted tiers.
-    ///
-    /// The record's stored rows apply to the design read from its design file. A design without
-    /// rows names none, and neither does the angle-table path (it has no notation for frosting).
-    #[test]
-    fn the_stored_frosting_names_the_frosted_planes_of_the_stone() {
-        use crate::gui::batch::test_records::gem_record;
-        use pleochroma_vault::model::frosting::StoredTierFrosting;
-
-        let mut full = gem_record();
-        let (polished, none) = resolve_catalogue_planes_with_frosting(&full);
-        assert_eq!(polished.source, CataloguePlanesSource::DesignFile);
-        assert!(none.is_empty(), "no rows: nothing is frosted");
-
-        // The synthetic gem's tier 2 is its crown, eight facets.
-        full.frosting = vec![StoredTierFrosting::whole(2)];
-        let (frosted_stone, frosted) = resolve_catalogue_planes_with_frosting(&full);
-        assert_eq!(
-            frosted_stone.planes.len(),
-            polished.planes.len(),
-            "frosting changes no geometry"
-        );
-        assert_eq!(frosted.len(), 8, "{frosted:?}");
-        assert!(
-            frosted.windows(2).all(|pair| pair[0] < pair[1]),
-            "ascending"
-        );
-        assert!(
-            frosted.iter().all(|&index| {
-                let index = index as usize;
-                index >= frosted_stone.preform_plane_count && index < frosted_stone.planes.len()
-            }),
-            "facet planes of the stone: {frosted:?}"
-        );
-        assert_eq!(
-            resolve_catalogue_planes(&full).planes.len(),
-            frosted_stone.planes.len(),
-            "the plain resolver is the same stone"
-        );
-
-        // The angle table states no frosting, so even stored rows name no plane there.
-        let mut table = angle_table_record();
-        table.frosting = vec![StoredTierFrosting::whole(0)];
-        let (resolved, frosted) = resolve_catalogue_planes_with_frosting(&table);
-        assert_eq!(resolved.source, CataloguePlanesSource::AngleTable);
-        assert_eq!(frosted, [] as [u32; 0]);
-    }
-
-    /// The angle table carries no material, size or snapshot.
-    #[test]
-    fn the_angle_table_path_has_no_material_size_or_snapshot() {
-        let resolved = resolve_catalogue_planes(&angle_table_record());
-        assert_eq!(resolved.source, CataloguePlanesSource::AngleTable);
-        assert!(resolved.material.is_none());
-        assert_eq!(resolved.girdle_diameter_mm, None);
-        assert!(resolved.custom_material.is_none());
-    }
-}
+mod tests;

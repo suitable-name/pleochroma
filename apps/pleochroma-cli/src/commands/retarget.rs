@@ -26,6 +26,8 @@
 //! `.psdd` file with the new material; without it nothing is written, which makes the
 //! command a dry run.
 
+#[cfg(test)]
+mod look_tests;
 mod report;
 
 use super::open;
@@ -36,15 +38,16 @@ use crate::{
     outcome::{CliError, CommandResult, EXIT_DESIGN, Outcome},
     stone::analyze,
 };
-use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{Design, Edit, History, MaterialSelection, ObjectivePreset};
 use pleochroma_editor::{
     EditorSession,
+    material_lookup::StoneMaterial,
     retarget::{
         RetargetPlan, apply_with_anchors, build_shift_plan,
-        check::{CheckInputs, GirdleAllowance, check_retarget},
+        check::{CheckInputs, GirdleAllowance, MetricsRequest, check_retarget},
         metrics::RetargetMetrics,
-        search::{SearchInputs, SearchSettings, run_search},
+        retarget_edit,
+        search::{SearchInputs, SearchSettings, StartPoint, run_search},
         validity::{RetargetValidity, ValidityStatus},
     },
 };
@@ -64,6 +67,10 @@ struct SearchFacts {
     /// the look: the stone the search started from changes it and no stone that keeps it was
     /// found from there.
     look_start: bool,
+    /// Where the reported run started; [`StartPoint::Whole`] when the options come from the
+    /// second start at the whole change of the critical angle, which scored a better option
+    /// than the run from the first start.
+    start: StartPoint,
     evaluations: usize,
     free_tiers: usize,
     options: usize,
@@ -101,7 +108,7 @@ fn gate(validity: &RetargetValidity) -> Result<(), String> {
 fn shift_decision(
     design: &Design,
     plan: &RetargetPlan,
-    current: Option<&GemMaterial>,
+    current: Option<&StoneMaterial>,
     args: &RetargetArgs,
 ) -> Decision {
     let check = check_retarget(&CheckInputs {
@@ -109,7 +116,7 @@ fn shift_decision(
         design,
         plan,
         current_gem: current,
-        lighting: args.lighting,
+        metrics: MetricsRequest::Measure,
     });
     let change = gate(&check.validity).and_then(|()| check.validated_edit(design));
     Decision {
@@ -130,12 +137,13 @@ fn shift_decision(
 fn search_decision(
     design: &Design,
     plan: &RetargetPlan,
-    current: Option<&GemMaterial>,
+    current: Option<&StoneMaterial>,
     args: &RetargetArgs,
 ) -> Result<Decision, CliError> {
     let defaults = SearchSettings::default();
     let settings = SearchSettings {
         preset: args.preset,
+        weights: None,
         range_deg: args.range_deg.unwrap_or(defaults.range_deg),
         evaluations: args.budget.unwrap_or(defaults.evaluations),
         seed: args.seed,
@@ -148,8 +156,8 @@ fn search_decision(
         design,
         plan,
         current_gem: current,
-        lighting: args.lighting,
         settings: &settings,
+        checked: None,
     };
     let report = run_search(&inputs, &AtomicBool::new(false), &|_, _| {})
         .map_err(|error| CliError::design(error.to_string()))?;
@@ -163,6 +171,7 @@ fn search_decision(
         keep_look: settings.keep_look,
         look_fallback: report.look_fallback,
         look_start: report.look_start,
+        start: report.start,
         evaluations: report.evaluations,
         free_tiers: report.free_tiers,
         options: report.candidates.len(),
@@ -209,19 +218,10 @@ fn search_decision(
 ///
 /// The refusal text when the session does not take the edit or the result is not a stone.
 fn apply(design: &Design, edit: Edit, selection: &MaterialSelection) -> Result<Design, String> {
-    let edit = pleochroma_editor::optimize_view::edits_for_relation_session(design, edit);
-    let mut edits = match edit {
-        Edit::Batch(edits) => edits,
-        single => vec![single],
-    };
-    if *selection != design.material {
-        edits.push(Edit::SetMaterial {
-            material: Box::new(selection.clone()),
-        });
-    }
+    let edit = retarget_edit(design, edit, Some(selection));
     let mut session = EditorSession::with_history(design.clone(), History::new());
     session
-        .try_apply(Edit::Batch(edits))
+        .try_apply(edit)
         .map_err(|error| format!("the change could not be applied: {error}"))?;
     if let Some(problem) = analyze(&session.design).problem(&session.design) {
         return Err(format!(
@@ -242,7 +242,8 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &RetargetArgs) -> Comma
     let design = &loaded.design;
     let target = resolve_scoring(design, catalogue, Some(&args.target))?;
     analyze(design).require_stone(design)?;
-    let plan = build_shift_plan(design, &target.resolved, args.crown, catalogue.custom());
+    let plan = build_shift_plan(design, &target.resolved, args.crown, catalogue.custom())
+        .map_err(|problem| CliError::design(problem.sentence()))?;
     if plan.is_empty() {
         return Err(CliError::design(
             "none of the facet angles can move: every crown and pavilion tier is flat or follows \
@@ -302,7 +303,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &RetargetArgs) -> Comma
 /// the module documentation.
 pub fn run(args: &RetargetArgs) -> CommandResult {
     let (loaded, catalogue) = open(&args.design, args.db.as_deref())?;
-    execute(&loaded, &catalogue, args)
+    loaded.with_load_notes(execute(&loaded, &catalogue, args))
 }
 
 #[cfg(test)]
@@ -314,7 +315,6 @@ mod tests {
         outcome::{EXIT_OK, EXIT_USAGE},
         testing,
     };
-    use pleochroma_cut_core::CANONICAL_LIGHTING_PRESET;
     use pleochroma_editor::retarget::{
         CrownShift,
         validity::{InvalidReason, ValidityFigures},
@@ -341,7 +341,6 @@ mod tests {
             seed: 0,
             keep_look: true,
             girdle_allowance: false,
-            lighting: CANONICAL_LIGHTING_PRESET,
             json: false,
             out: out.map(PathBuf::from),
             db: None,
@@ -354,7 +353,7 @@ mod tests {
 
     /// The quartz case, where the Shift moves the 1.72 brilliant: the critical angle rises by
     /// 4.8 degrees and the pavilion main (40.75 degrees, 5.2 over its own critical angle) has to
-    /// steepen by 1.6 to stay 2 degrees over the new one. The census of 2026-11-26 has this
+    /// steepen by 1.6 to stay 2 degrees over the new one. The census has this
     /// stone valid at a quarter and at half of the whole change, on either side of that.
     fn quartz() -> MaterialArg {
         MaterialArg::Named("Quartz".to_string())
@@ -585,6 +584,23 @@ mod tests {
         let outcome = execute(&loaded(), &Catalogue::default(), &wanted).expect("an outcome");
         let value: Value = serde_json::from_str(&outcome.stdout).expect("valid JSON");
         assert_eq!(value["crown"]["follow_pavilion"], true);
+    }
+
+    /// Fails when the report of a retarget does not name the figure model of its figures.
+    #[test]
+    fn the_json_names_the_figure_model() {
+        let mut wanted = args(quartz(), CrownShift::default(), None);
+        wanted.json = true;
+        let outcome = execute(&loaded(), &Catalogue::default(), &wanted).expect("retargets");
+        let value: Value = serde_json::from_str(&outcome.stdout).expect("valid JSON");
+        assert_eq!(value["figure_model"], 2);
+        wanted.json = false;
+        let text = execute(&loaded(), &Catalogue::default(), &wanted).expect("retargets");
+        assert!(
+            text.stdout.contains("\nFigure model 2\n"),
+            "{}",
+            text.stdout
+        );
     }
 
     #[test]

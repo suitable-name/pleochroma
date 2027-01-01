@@ -13,7 +13,9 @@
 //! `history_undo_and_redo_of_a_removal_keep_the_tier_ids` (`tests/edit_roundtrip.rs`) pin
 //! this through [`super::Design::tier_ids_eq`].
 /// Stable identifier of one tier slot; never reused within a design.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct TierId(pub u64);
 
 impl TierId {

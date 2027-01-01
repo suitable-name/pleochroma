@@ -3,7 +3,7 @@
 
 use super::{
     model::{Guide, GuideCategory},
-    start::{StartPlan, plan_start},
+    start::start_block_reason,
 };
 use std::collections::BTreeSet;
 
@@ -76,10 +76,7 @@ pub fn browser_rows(
                 category,
                 first_in_category: first,
                 done: completed.contains(&guide.id),
-                blocked: match plan_start(&guide.starting_state, has_design) {
-                    StartPlan::Blocked(reason) => Some(reason),
-                    _ => None,
-                },
+                blocked: start_block_reason(&guide.starting_state, has_design),
                 step_count: guide.steps.len(),
             });
             first = false;

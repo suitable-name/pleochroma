@@ -1,0 +1,612 @@
+import { Button, TextEdit, ScrollView, ListView } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { RawTextModel, RawTextDiffRow } from "../models/raw_text_model.slint";
+import { BaselineModel } from "../models/baseline_model.slint";
+import { UserGuideModel } from "../components/user_guide_dialog.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { WebFonts } from "../components/fonts.slint";
+
+// The standard button with a tooltip. It sizes itself like the standard button does and takes
+// Tab, Space and Enter from it.
+component TipButton inherits Rectangle {
+    in property <string> text;
+    // One plain sentence: what the button does. Shown as the tooltip and read after the label.
+    in property <string> hint;
+    in property <bool> enabled: true;
+    // The accent look (Apply while the text is valid and changes the design).
+    in property <bool> primary: false;
+    callback clicked();
+
+    min-width: tip_button.min-width;
+    min-height: tip_button.min-height;
+    preferred-width: tip_button.preferred-width;
+    preferred-height: tip_button.preferred-height;
+    forward-focus: tip_button;
+
+    tip_button := Button {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        enabled: root.enabled;
+        primary: root.primary;
+        accessible-label: root.text;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// A standard widget (the text box) with a tooltip.
+component TipBox inherits Rectangle {
+    // One plain sentence: what the field is for. Empty: no tooltip.
+    in property <string> hint;
+
+    min-width: slot.min-width;
+    min-height: slot.min-height;
+    preferred-width: slot.preferred-width;
+    preferred-height: slot.preferred-height;
+
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+
+    slot := VerticalLayout {
+        @children
+    }
+}
+
+// The small round "?" button the title bar carries: a click opens the browser's User Guide.
+component HelpButton inherits Rectangle {
+    // What the tooltip says.
+    in property <string> hint;
+
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    background: press.has_hover ? Theme.bg-elevated : Theme.bg-card;
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : Theme.border-medium;
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: "Help: " + root.hint;
+    accessible-description: press.said;
+    accessible-action-default => { UserGuideModel.open = true; }
+
+    Text {
+        text: "?";
+        font-size: 11px;
+        font-weight: 700;
+        color: Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    press := KitPress {
+        hint: root.hint;
+        pressed => { UserGuideModel.open = true; }
+    }
+}
+
+// A square button that shows only a glyph (the dialog's close "x"). With no text of its own,
+// `hint` is both the tooltip and the screen-reader label.
+component IconButton inherits Rectangle {
+    // What the button does, in a few plain words. Tooltip and label.
+    in property <string> hint;
+    in property <color> tint: Theme.text-muted;
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+    border-radius: Theme.radius-sm;
+    background: press.has_hover ? Theme.bg-elevated : transparent;
+    border-width: press.held ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.hint;
+    accessible-description: press.said;
+    accessible-action-default => { root.clicked(); }
+
+    Text {
+        text: "\u{2715}";
+        font-size: 13px;
+        color: root.tint;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    press := KitPress {
+        hint: root.hint;
+        pressed => { root.clicked(); }
+    }
+}
+
+// The "Edit as Text" dialog (Edit > Edit as Text..., and the command palette): the open
+// design's cutting instructions as `.asc` text, exactly as Save .asc would write them, in a
+// box you can edit. The text is checked a moment after each edit; the check names the line of
+// a problem and, when the text is fine, lists what applying it would change and what it would
+// lose. Apply turns the text into the design as one undoable change; Revert writes the text
+// again. "Compare with..." shows the text against the saved file or the Baseline, line by
+// line.
+//
+// Mounted by `app.slint` inside an Escape-handling `FocusScope`, like the other modal dialogs.
+// The state lives in `RawTextModel`, driven by `src/editor/raw_text.rs`. A click on the
+// backdrop does nothing: a stray click must not discard edits.
+export component RawTextDialog inherits Rectangle {
+    background: Theme.overlay-backdrop;
+    forward-focus: editor;
+
+    // Choosing what to compare with (the footer shows the choices instead of its buttons).
+    property <bool> choosing_source: false;
+    // The text cannot be edited while it is being written or when it could not be written.
+    property <bool> editable: !RawTextModel.busy && RawTextModel.load-error == "";
+    // Why Apply is greyed out, or what it does. The tooltip of the Apply button.
+    property <string> apply_hint: !root.editable
+        ? (RawTextModel.busy ? "Wait a moment: the cut depths are still being worked out." : "The instructions cannot be shown as text, so there is nothing to apply.")
+        : (RawTextModel.can-apply
+            ? "Turn the text into the design. It is one change, and Undo takes it back."
+            : "Nothing to apply yet: change the text so that the check below says it is fine, or fix the problem the check names.");
+
+    // Watches the comparison closing so the box takes the keyboard focus back.
+    property <bool> compare_shown: RawTextModel.compare-open;
+    changed compare_shown => {
+        if !self.compare_shown {
+            editor.focus();
+        }
+    }
+
+    function cancel_source() {
+        root.choosing_source = false;
+        if !RawTextModel.compare-open && !RawTextModel.confirm-discard && !RawTextModel.confirm-revert {
+            editor.focus();
+        }
+    }
+
+    public function step_back() {
+        if RawTextModel.compare-open {
+            RawTextModel.compare-open = false;
+        } else if root.choosing_source {
+            root.cancel_source();
+        } else {
+            RawTextModel.request-close();
+        }
+    }
+
+    TouchArea {} // Swallows clicks on the backdrop.
+
+    Rectangle {
+        width: min(980px, parent.width - 40px);
+        height: min(780px, parent.height - 40px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.surface-dialog;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.modal-shadow;
+        clip: true;
+
+        TouchArea {} // Isolates clicks inside the dialog from the backdrop above.
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            // --- Title bar ---
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: RawTextModel.compare-open ? "Compare the Text" : "Edit as Text";
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    HelpButton { hint: "Open the manual page on editing the cutting instructions as text"; }
+                }
+
+                IconButton {
+                    hint: "Close Edit as Text. If the text has edits that were not applied, you are asked first.";
+                    tint: Theme.text-muted;
+                    clicked => { RawTextModel.request-close(); }
+                }
+            }
+
+            // --- The editing view ---
+            if !RawTextModel.compare-open: Text {
+                text: "These are the cutting instructions as .asc text, the same text Save .asc writes. "
+                    + "Change it and choose Apply to change the design in one step that Undo takes back.";
+                font-size: 11px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+
+            if !RawTextModel.compare-open: Text {
+                text: RawTextModel.omitted;
+                font-size: 11px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+
+            // The box stays mounted while the comparison shows, so the editor keeps its undo
+            // history and cursor; it only collapses to nothing.
+            Rectangle {
+                visible: !RawTextModel.compare-open;
+                vertical-stretch: RawTextModel.compare-open ? 0 : 3;
+                min-height: RawTextModel.compare-open ? 0px : 140px;
+                max-height: RawTextModel.compare-open ? 0px : 16777215px;
+
+                TipBox {
+                    width: 100%;
+                    height: 100%;
+                    hint: "The cutting instructions as .asc text. Edit it freely; the check below updates a moment after each change.";
+                    editor := TextEdit {
+                        text <=> RawTextModel.text;
+                        font-family: WebFonts.mono;
+                        font-size: 12px;
+                        wrap: no-wrap;
+                        read-only: !root.editable;
+                        accessible-label: "Cutting instructions as .asc text";
+                        accessible-description: "Edit the text. Apply, below, turns it into the design.";
+                        edited(new_text) => { RawTextModel.text-edited(new_text); }
+                    }
+                }
+
+                if RawTextModel.busy: Rectangle {
+                    background: Theme.overlay-backdrop;
+                    border-radius: 4px;
+
+                    Text {
+                        text: "Working out the cut depths...";
+                        font-size: 12px;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if RawTextModel.load-error != "": Rectangle {
+                    background: Theme.danger-surface;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: Theme.danger-border;
+
+                    Text {
+                        x: 12px;
+                        y: 12px;
+                        width: parent.width - 24px;
+                        text: "The instructions cannot be shown as text yet. " + RawTextModel.load-error;
+                        font-size: 12px;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // The live check: one sentence, red when the text has a problem.
+            if !RawTextModel.compare-open && RawTextModel.status != "": Rectangle {
+                background: RawTextModel.status-kind == 2 ? Theme.danger-surface
+                    : (RawTextModel.status-kind == 1 ? Theme.surface-info : transparent);
+                border-radius: 4px;
+                border-width: RawTextModel.status-kind == 2 ? 1px : 0px;
+                border-color: Theme.danger-border;
+                height: status_text.preferred-height + 12px;
+
+                accessible-role: AccessibleRole.text;
+                accessible-label: RawTextModel.status;
+
+                status_text := Text {
+                    x: 10px;
+                    y: 6px;
+                    width: parent.width - 20px;
+                    text: RawTextModel.status;
+                    font-size: 12px;
+                    font-weight: RawTextModel.status-kind == 2 ? 700 : 400;
+                    color: RawTextModel.status-kind == 2 ? Theme.danger : Theme.text-primary;
+                    wrap: word-wrap;
+                }
+            }
+
+            // What applying the text would change and what it would lose.
+            if !RawTextModel.compare-open && (RawTextModel.changed-lines.length > 0 || RawTextModel.lost-lines.length > 0): ScrollView {
+                vertical-stretch: 1;
+                min-height: 64px;
+
+                VerticalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    if RawTextModel.changed-lines.length > 0: Text {
+                        text: "Applying this text will change";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Theme.accent-cyan;
+                    }
+
+                    for line in RawTextModel.changed-lines: Text {
+                        text: line;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    if RawTextModel.lost-lines.length > 0: HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        Text {
+                            text: "\u{26A0}";
+                            font-size: 11px;
+                            color: Theme.accent-amber;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: "It will also lose or ignore";
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: Theme.accent-amber;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    for line in RawTextModel.lost-lines: Text {
+                        text: line;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // --- The comparison view ---
+            if RawTextModel.compare-open: Text {
+                text: RawTextModel.compare-title;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+
+            if RawTextModel.compare-open: Text {
+                text: RawTextModel.compare-busy ? "Reading the other text..." : RawTextModel.compare-summary;
+                font-size: 11px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+
+            if RawTextModel.compare-open: Rectangle {
+                vertical-stretch: 1;
+                min-height: 140px;
+                background: Theme.bg-input;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+
+                diff_list := ListView {
+                    // A row is as wide as its whole line, so the list scrolls sideways and a
+                    // long line is never cut off at the right edge.
+                    for row in RawTextModel.diff-rows: Rectangle {
+                        height: 18px;
+                        width: max(diff_list.visible-width, 44px + 44px + 3px + 36px + 12px + line_text.preferred-width);
+
+                        accessible-role: AccessibleRole.list-item;
+                        accessible-label: (row.kind == 1 ? "Added: " : (row.kind == 2 ? "Removed: " : "")) + row.text;
+
+                        // The tint behind a changed line. Color is never the only cue: an
+                        // added line has only a new line number, a removed line only an old one.
+                        Rectangle {
+                            background: row.kind == 1 ? Theme.compare-added
+                                : (row.kind == 2 ? Theme.compare-removed : transparent);
+                            opacity: 0.18;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            spacing: 8px;
+
+                            Text {
+                                width: 44px;
+                                text: row.old-line;
+                                font-family: WebFonts.mono;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 44px;
+                                text: row.new-line;
+                                font-family: WebFonts.mono;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 3px;
+                                background: row.kind == 1 ? Theme.compare-added
+                                    : (row.kind == 2 ? Theme.compare-removed : transparent);
+                            }
+
+                            line_text := Text {
+                                horizontal-stretch: 1;
+                                text: row.text;
+                                wrap: no-wrap;
+                                font-family: WebFonts.mono;
+                                font-size: 12px;
+                                font-italic: row.kind == 3;
+                                color: row.kind == 3 ? Theme.text-muted : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- The footer ---
+            // Asking whether to throw away edits that were not applied.
+            if RawTextModel.confirm-discard: HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Close without applying? The edits in the box will be lost.";
+                    font-size: 12px;
+                    color: Theme.accent-amber;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                TipButton {
+                    text: "Keep Editing";
+                    hint: "Go back to the text and keep your edits.";
+                    clicked => { RawTextModel.confirm-discard = false; }
+                }
+
+                TipButton {
+                    text: "Discard Edits";
+                    hint: "Close Edit as Text and throw away the edits that were not applied. The design stays as it is.";
+                    primary: true;
+                    clicked => {
+                        RawTextModel.confirm-discard = false;
+                        RawTextModel.close();
+                    }
+                }
+            }
+
+            // Asking whether Revert may throw the edits away.
+            if !RawTextModel.confirm-discard && !RawTextModel.compare-open && RawTextModel.confirm-revert: HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Write the text again from the design? The edits in the box will be lost.";
+                    font-size: 12px;
+                    color: Theme.accent-amber;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                TipButton {
+                    text: "Keep Editing";
+                    hint: "Go back to the text and keep your edits.";
+                    clicked => { RawTextModel.confirm-revert = false; }
+                }
+
+                TipButton {
+                    text: "Revert";
+                    hint: "Throw away the edits and write the text again from the design.";
+                    primary: true;
+                    clicked => {
+                        RawTextModel.confirm-revert = false;
+                        RawTextModel.revert();
+                    }
+                }
+            }
+
+            // Choosing what to compare with.
+            if !RawTextModel.confirm-discard && !RawTextModel.compare-open && !RawTextModel.confirm-revert && root.choosing_source: HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Compare the Text in the Box With:";
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+
+                TipButton {
+                    text: "Saved File on Disk";
+                    hint: "Show the text in the box against the .psdd file last saved to disk, line by line.";
+                    init => { self.focus(); }
+                    clicked => {
+                        root.choosing_source = false;
+                        RawTextModel.compare(0);
+                    }
+                }
+
+                TipButton {
+                    text: "Baseline";
+                    hint: BaselineModel.has-baseline
+                        ? "Show the text in the box against the Baseline, line by line."
+                        : "There is no Baseline yet. Set one with Set as Baseline in the command bar.";
+                    enabled: BaselineModel.has-baseline;
+                    clicked => {
+                        root.choosing_source = false;
+                        RawTextModel.compare(1);
+                    }
+                }
+
+                TipButton {
+                    text: "Cancel";
+                    hint: "Return to the text without comparing.";
+                    clicked => { root.cancel_source(); }
+                }
+            }
+
+            // The comparison's own footer.
+            if !RawTextModel.confirm-discard && RawTextModel.compare-open: HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                TipButton {
+                    text: "Back to the Text";
+                    hint: "Leave the comparison and return to the text you were editing.";
+                    primary: true;
+                    clicked => { RawTextModel.compare-open = false; }
+                }
+            }
+
+            // The editing footer.
+            if !RawTextModel.confirm-discard && !RawTextModel.compare-open && !RawTextModel.confirm-revert && !root.choosing_source: HorizontalLayout {
+                spacing: 8px;
+
+                TipButton {
+                    text: "Compare With...";
+                    hint: root.editable ? "Show the text in the box against the saved file or the Baseline, line by line." : "The text cannot be compared while it is not shown.";
+                    enabled: root.editable;
+                    clicked => { root.choosing_source = true; }
+                }
+
+                TipButton {
+                    text: "Revert";
+                    hint: root.editable && RawTextModel.text-differs
+                        ? "Write the text again from the design, throwing away your edits in the box. You are asked first."
+                        : "Nothing to revert: the text is the same as what the design writes.";
+                    enabled: root.editable && RawTextModel.text-differs;
+                    clicked => { RawTextModel.confirm-revert = true; }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                TipButton {
+                    text: "Close";
+                    hint: "Close Edit as Text. If the text has edits that were not applied, you are asked first. Escape does the same.";
+                    clicked => { RawTextModel.request-close(); }
+                }
+
+                TipButton {
+                    text: "Apply";
+                    hint: root.apply_hint;
+                    primary: true;
+                    enabled: root.editable && RawTextModel.can-apply;
+                    clicked => { RawTextModel.apply(); }
+                }
+            }
+        }
+    }
+}

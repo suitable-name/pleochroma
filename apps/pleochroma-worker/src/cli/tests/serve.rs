@@ -3,9 +3,17 @@
 use crate::cli::{
     ALL_INTERACTIVE_WORKERS, Command, ComputeMode, DEFAULT_BIND, DEFAULT_JOBS_PER_VIEWER,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_JOB_MEMORY_MIB, DEFAULT_MAX_PREAUTH_PER_IP,
-    DEFAULT_WHOLE_IMAGE_PIXEL_SAMPLES, DEFAULT_WHOLE_IMAGE_SECS, ServeArgs, parse,
+    DEFAULT_WHOLE_IMAGE_PIXEL_SAMPLES, DEFAULT_WHOLE_IMAGE_SECS, Library, ServeArgs, Start,
+    TlsServing, Transport, parse,
 };
 use std::path::PathBuf;
+
+/// The default TLS transport with `change` applied to it.
+fn tls(change: impl FnOnce(&mut TlsServing)) -> Transport {
+    let mut serving = TlsServing::default();
+    change(&mut serving);
+    Transport::Tls(serving)
+}
 
 fn default_serve_args() -> ServeArgs {
     ServeArgs {
@@ -16,18 +24,10 @@ fn default_serve_args() -> ServeArgs {
         cert: None,
         key: None,
         allowlist: None,
-        trust_any_client_cert: false,
-        insecure_no_tls: false,
+        transport: tls(|_| {}),
         compute_mode: ComputeMode::Hybrid,
         render: false,
-        enroll_bind: None,
-        no_enroll: false,
-        worker_bind: None,
-        worker_enroll_bind: None,
-        no_workers: false,
-        worker_allowlist: None,
-        db: None,
-        no_library: false,
+        library: Library::Default,
         max_connections: DEFAULT_MAX_CONNECTIONS,
         max_preauth_per_ip: DEFAULT_MAX_PREAUTH_PER_IP,
         interactive_workers: ALL_INTERACTIVE_WORKERS,
@@ -38,6 +38,7 @@ fn default_serve_args() -> ServeArgs {
         jobs_per_viewer: DEFAULT_JOBS_PER_VIEWER,
         payload_encoding: pleochroma_net::messages::adaptive::PayloadChoice::Auto,
         allow_remote_admin: false,
+        asset_cache_dir: None,
     }
 }
 
@@ -67,7 +68,7 @@ fn serve_no_library_defaults_off_parses_and_refuses_db() {
         parse(&argv)
     };
     let no_library = |args: &[&str]| match parsed(args) {
-        Ok(Command::Serve(serve)) => serve.no_library,
+        Ok(Command::Serve(serve)) => serve.no_library(),
         other => panic!("expected Serve, got {other:?}"),
     };
     assert!(!no_library(&[]));
@@ -130,7 +131,9 @@ fn parses_the_small_picture_flags() {
         panic!("expected Serve")
     };
     assert!((bare.whole_image_secs - 2.0).abs() < f64::EPSILON);
-    assert_eq!(bare.whole_image_pixel_samples, 64 * 1024 * 1024);
+    // The default is 64 true millions (the Settings window shows "64 million"); the number was
+    // 64 * 1024 * 1024 before, which the window labelled "million" but was not.
+    assert_eq!(bare.whole_image_pixel_samples, 64_000_000);
     assert_eq!(bare.jobs_per_viewer, 8);
 
     for (flag, bad) in [
@@ -226,7 +229,7 @@ fn parses_serve_tls_flags() {
             cert: Some(PathBuf::from("server.pem")),
             key: Some(PathBuf::from("server.key")),
             allowlist: Some(PathBuf::from("trusted.txt")),
-            trust_any_client_cert: true,
+            transport: tls(|serving| serving.trust_any_client_cert = true),
             ..default_serve_args()
         }))
     );
@@ -238,7 +241,7 @@ fn parses_serve_insecure_no_tls_flag() {
     assert_eq!(
         parse(&argv).unwrap(),
         Command::Serve(Box::new(ServeArgs {
-            insecure_no_tls: true,
+            transport: Transport::InsecureNoTls,
             ..default_serve_args()
         }))
     );
@@ -312,10 +315,14 @@ fn parses_serve_worker_port_flags() {
     assert_eq!(
         parse(&argv).unwrap(),
         Command::Serve(Box::new(ServeArgs {
-            worker_bind: Some("0.0.0.0:9880".to_string()),
-            worker_enroll_bind: Some("0.0.0.0:9881".to_string()),
-            worker_allowlist: Some(PathBuf::from("workers.txt")),
-            no_workers: true,
+            transport: tls(|serving| {
+                serving.workers = crate::cli::WorkerPort {
+                    start: Start::Off,
+                    bind: Some("0.0.0.0:9880".to_string()),
+                    enroll_bind: Some("0.0.0.0:9881".to_string()),
+                    allowlist: Some(PathBuf::from("workers.txt")),
+                };
+            }),
             ..default_serve_args()
         }))
     );
@@ -362,7 +369,7 @@ fn parses_serve_db_flag() {
     assert_eq!(
         parse(&argv).unwrap(),
         Command::Serve(Box::new(ServeArgs {
-            db: Some(PathBuf::from("custom.sqlite")),
+            library: Library::Db(PathBuf::from("custom.sqlite")),
             ..default_serve_args()
         }))
     );
@@ -394,6 +401,18 @@ fn serve_rejects_a_zero_max_connections() {
     let argv = ["serve", "--max-connections", "0"].map(String::from);
     let err = parse(&argv).unwrap_err();
     assert!(err.contains("--max-connections"), "{err}");
+    // The one check is the flag's own; a second, unreachable one after the loop (the
+    // default is 64 and the flag refuses 0) must not come back.
+    assert!(err.contains("must be positive"), "{err}");
+    for (name, text) in [
+        ("parse.rs", include_str!("../parse.rs")),
+        ("serve_flags.rs", include_str!("../serve_flags.rs")),
+    ] {
+        assert!(
+            !text.contains("max_connections == 0"),
+            "{name}: the flag's own positive check is the only place that refuses a zero --max-connections"
+        );
+    }
 }
 
 #[test]
@@ -442,8 +461,12 @@ fn parses_serve_enroll_flags() {
     assert_eq!(
         parse(&argv).unwrap(),
         Command::Serve(Box::new(ServeArgs {
-            enroll_bind: Some("127.0.0.1:7879".to_string()),
-            no_enroll: true,
+            transport: tls(|serving| {
+                serving.pairing = crate::cli::PairingPort {
+                    start: Start::Off,
+                    bind: Some("127.0.0.1:7879".to_string()),
+                };
+            }),
             ..default_serve_args()
         }))
     );

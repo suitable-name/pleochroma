@@ -15,27 +15,30 @@
 //!   that meets the bounding sphere and then the stone, tools included. It is the same for
 //!   every band.
 //! - **Redirected fraction `C`.** Forward photons drawn from the emission table cross a disc
-//!   the size of the bounding sphere, enter the stone, and follow reflections and refractions
-//!   with unbiased per-band Fresnel branching, absorption from the Ray-Traced model's binned
-//!   absorption, and Russian roulette after eight bounces. The internal path follows the hero
-//!   band's index (photon index modulo 20); each band's own direction is resolved only at the
-//!   final refraction out of the stone (the exit-split approximation of the path tracer).
-//!   Each band that leaves heading down lands on the tray and is splatted bilinearly in
-//!   double precision.
+//!   the size of the bounding sphere. Each full twenty-photon stratum within a chunk selects
+//!   every spectral band once in a rotated order. A photon uses its selected band's index and Fresnel probabilities at
+//!   every interface, including re-entry across cavities, and attenuates only within the
+//!   stone. Russian roulette starts after eight bounces. A landing contributes to that
+//!   band only, weighted by twenty to account for the selection probability. The tray
+//!   splat accumulates in double precision.
 //! - **Filter and fade.** Only `C` is filtered, by a separable Gaussian (sigma 0.75 texel,
 //!   radius 2, clamped at the edges), so geometric shadow edges stay sharp. The build bakes a
 //!   smoothstep border fade towards one into the texels; lookups interpolate texel and band
 //!   centres with plain multiplies and adds that the GPU lookup repeats operation for operation.
-//! - **Extent.** The map's half-extent is the reach of the shadow tip for the lowest
-//!   shadow-casting light (the stone's horizontal radius plus its height over the tray divided
-//!   by the tangent of that light's elevation, with 10 % margin), between three and eight
-//!   horizontal radii. The resolution per side grows by the same factor over three radii, at
-//!   most twice. Lighting without a discrete light keeps three radii.
+//! - **Extent.** The map is the square box that holds the stone's surroundings (three
+//!   horizontal radii, inside the border fade) and the shadow every vertex of the stone casts
+//!   under every discrete light, each light evaluated no lower than 0.15 rad, the lowest pitch
+//!   a front end offers. Its centre is the middle of that box, with a 2 % margin. The
+//!   resolution per side grows by the same factor over three radii, at most twice. Lighting
+//!   without a discrete light, and a pose whose shadow fits it, keep the three-radius map
+//!   centred on the stone.
 //! - **Approximations.** A hazy material attenuates each interior photon segment by
-//!   `exp(-sigma_s * length)`, so a thicker haze darkens the shadow continuously; frosted facets and edge rounding are treated as polished and sharp; a zoned
-//!   material casts the shadow of its base zone alone (`GemMaterial::absorption`, which
-//!   `with_zoning` sets to the base tensor), so a bicolor stone's shadow and caustic carry one
-//!   color while the stone itself shows every zone; there is no interreflection with the tray.
+//!   `exp(-sigma_s * length)`, so a thicker haze darkens the shadow continuously; frosted facets and edge rounding are treated as polished and sharp; there is no
+//!   interreflection with the tray.
+//! - **Zones.** A zoned material's photons add each zone's optical depth over the part of every
+//!   interior segment inside that zone (`zoned::ZonedAbsorptionMap`, the path tracer's own zone
+//!   kernels), so a bicolor stone's shadow and caustic carry the colors of the zones the photons
+//!   crossed, as the stone itself does.
 //! - **Determinism.**Seeds depend only on the texel or photon-chunk index, and photon
 //!   chunks are reduced in chunk order, so the map's bits do not depend on the thread count.
 //!
@@ -60,7 +63,7 @@ pub const TRAY_SHADOW_FIRST_CENTER_NM: f32 = 390.0;
 /// Wavelength spacing between band centres, in nanometres.
 pub const TRAY_SHADOW_BAND_WIDTH_NM: f32 = 20.0;
 /// Bumped when the map's physics changes; part of every key.
-pub const TRAY_SHADOW_MODEL_VERSION: u32 = 2;
+pub const TRAY_SHADOW_MODEL_VERSION: u32 = 5;
 
 /// Sampling budget for a live view or a final image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,9 +114,10 @@ pub enum TrayShadowOff {
     AsLit,
     /// A panorama has no supported analytic light table.
     Hdr,
-    /// The contrast light is outside the shadow model.
-    Aset,
-    /// The ultraviolet light is outside the shadow model.
+    /// The light stays with the viewer while the shadow's plane is fixed to the stone
+    /// (`LightingPreset::stays_with_viewer`).
+    StaysWithViewer,
+    /// The line lamp's light is outside the shadow model.
     UvLamp,
     /// The geometry does not bound a usable stone.
     DegenerateStone,
@@ -126,7 +130,7 @@ impl TrayShadowOff {
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
-            Self::AsLit | Self::Hdr | Self::Aset | Self::UvLamp => {
+            Self::AsLit | Self::Hdr | Self::StaysWithViewer | Self::UvLamp => {
                 "Stone shadow needs a studio light with a backdrop."
             }
             Self::DegenerateStone => "Stone shadow needs a closed, nondegenerate stone.",
@@ -153,13 +157,10 @@ pub struct TrayShadowMap {
 }
 
 impl TrayShadowMap {
-    /// Constructs a map from already faded ratios. Built with the `stone-shadow` precompute and in
-    /// tests, its only callers; the checks on its storage and geometry are debug assertions, so a
-    /// render thread never panics in release. The precompute declines nonfinite data before it
-    /// calls this.
+    /// Constructs a fixture map from already faded ratios.
     ///
     /// `key` must identify the content; tests must not reuse a key for different factors.
-    #[cfg(any(test, feature = "stone-shadow"))]
+    #[cfg(any(test, all(feature = "stone-shadow", feature = "gpu-self-test")))]
     #[must_use]
     pub(crate) fn from_parts(
         plane_y: f32,
@@ -231,6 +232,8 @@ mod build;
 #[cfg(feature = "stone-shadow")]
 mod cache;
 #[cfg(feature = "stone-shadow")]
+mod filter;
+#[cfg(feature = "stone-shadow")]
 mod gather;
 #[cfg(feature = "stone-shadow")]
 mod geometry;
@@ -240,6 +243,8 @@ mod lights;
 mod photons;
 #[cfg(feature = "stone-shadow")]
 mod rng;
+#[cfg(feature = "stone-shadow")]
+mod zoned;
 
 #[cfg(feature = "stone-shadow")]
 pub use build::{
@@ -250,6 +255,16 @@ pub use cache::{shared_tray_shadow, shared_tray_shadow_with_threads};
 #[cfg(all(test, feature = "stone-shadow"))]
 mod tests_build;
 #[cfg(all(test, feature = "stone-shadow"))]
+mod tests_extent;
+#[cfg(all(test, feature = "stone-shadow"))]
+mod tests_filter;
+#[cfg(all(test, feature = "stone-shadow"))]
 mod tests_physics;
 #[cfg(all(test, feature = "stone-shadow"))]
 mod tests_plane;
+#[cfg(all(test, feature = "stone-shadow"))]
+mod tests_spectral;
+#[cfg(all(test, feature = "stone-shadow"))]
+mod tests_symmetry;
+#[cfg(all(test, feature = "stone-shadow"))]
+mod tests_zoned;

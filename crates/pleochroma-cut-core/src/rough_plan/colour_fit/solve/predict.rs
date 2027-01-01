@@ -1,6 +1,6 @@
-//! Predicted face-up colours and their uncertainty.
+//! Predicted face-up colors and their uncertainty.
 //!
-//! The colour of a stone of width `W` mm made of one zone is the body colour
+//! The color of a stone of width `W` mm made of one zone is the body color
 //! (`pleochroma::color::body_color::body_color`) of that zone's absorption over the face-up
 //! path `MODEL_UNIT_FACE_UP_PATH * W / REFERENCE_MODEL_WIDTH` mm ([`face_up_path_mm`]):
 //! `render_setup::MODEL_UNIT_FACE_UP_PATH` is the representative light path of a face-up stone
@@ -11,7 +11,7 @@
 //! units grows with its width and its millimetres per unit shrink by the same factor.
 //!
 //! The uncertainty is the posterior covariance of the model parameters propagated through the
-//! colour with a central-difference Jacobian (`Lab` changes with the parameters of its own zone
+//! color with a central-difference Jacobian (`Lab` changes with the parameters of its own zone
 //! only), `C_lab = J C J^T`. The CIEDE2000 radius is the root mean square CIEDE2000 distance of
 //! the posterior from the prediction: `sqrt(trace(R C_lab R^T))`, where `R` is the local linear
 //! map from a Lab offset to the CIEDE2000 residual vector
@@ -20,8 +20,8 @@
 //! The radius is the posterior WITH the smoothness and magnitude priors, which fill the null
 //! space of the data and so make it overconfident. The **metamer spread**
 //! ([`ZonePrediction::metamer_spread`]) is the honest counterpart: the largest face-up CIEDE2000
-//! from the fitted colour among the verified end points of the constrained extremisation of the
-//! reported colours over `Delta chi2 <= 1` of the data-only optimum (see `extremes`). The
+//! from the fitted color among the verified end points of the constrained extremisation of the
+//! reported colors over `Delta chi2 <= 1` of the data-only optimum (see `extremes`). The
 //! ellipsoid estimate (`metamer_steps`, unverified) is kept as
 //! [`ZonePrediction::metamer_spread_unverified`] for comparison.
 
@@ -52,7 +52,7 @@ pub(super) fn face_up_width_mm(path_mm: f64) -> f64 {
     path_mm * REFERENCE_MODEL_WIDTH / f64::from(MODEL_UNIT_FACE_UP_PATH)
 }
 
-/// The Lab colour of `zone` over `path_mm` under `illuminant`.
+/// The Lab color of `zone` over `path_mm` under `illuminant`.
 pub(super) fn zone_lab(
     model: &dyn SpectralModel,
     zone: usize,
@@ -103,7 +103,7 @@ const METAMER_STEP_CAP: f64 = 2.0;
 /// change exceeds [`METAMER_STEP_CAP`] is scaled down to it (inside the ellipsoid), and the
 /// result is clamped to the model bounds. The quadratic form is exact only for small steps, so
 /// the figure is an estimate, not a bound; it is meant to show whether the data can tell
-/// colours apart at all.
+/// colors apart at all.
 ///
 /// This returns the full-length steps (parameters then gains) at the full ellipsoid, already
 /// capped; [`candidate_point`] applies a fraction of a step. These candidates only feed the
@@ -168,7 +168,10 @@ pub(super) fn candidate_point(
     hi: &[f64],
 ) -> Vec<f64> {
     (0..x.len())
-        .map(|i| (x[i] + fraction * step[i]).clamp(lo[i], hi[i]))
+        .map(|i| {
+            let advance = fraction * step[i];
+            (x[i] + advance).clamp(lo[i], hi[i])
+        })
         .collect()
 }
 
@@ -223,10 +226,11 @@ pub(super) fn predictions(
                 ];
                 let map = delta_e_map(lab);
                 let mut radius2 = 0.0;
-                for a in 0..3 {
+                for map_row in &map {
                     for b in 0..3 {
                         for c in 0..3 {
-                            radius2 += map[a][b] * c_lab[b][c] * map[a][c];
+                            let term = map_row[b] * c_lab[b][c] * map_row[c];
+                            radius2 += term;
                         }
                     }
                 }

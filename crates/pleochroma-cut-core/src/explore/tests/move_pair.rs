@@ -1,4 +1,4 @@
-//! Tests of M11, the angle shift of one tier pair (blueprint 3.5), on the standard round brilliant.
+//! Tests of M11, the angle shift of one tier pair, on the standard round brilliant.
 //!
 //! The brilliant pins every tier to a depth, so the meet-preserving projection may find no state
 //! that holds the junctions for a shift; what the tests prove is what holds for every seed that

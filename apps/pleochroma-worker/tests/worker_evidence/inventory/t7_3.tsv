@@ -1,0 +1,77 @@
+7d54ce689001c88f	T7.3-P1	WK-011	own-lane-switch-applies-live	required	Render on this computer takes effect without a restart
+7d54ce689001c88f	T7.3-P1	WK-011	own-lane-mode-applies-live	required	The own lane mode takes effect without a restart
+7d54ce689001c88f	T7.3-P1	WK-011	own-lane-threads-apply-live	required	The own lane thread count takes effect without a restart
+7d54ce689001c88f	T7.3-P1	WK-011	controls-show-saved-values	required	Own lane controls show the saved values and do not snap back, also while the coordinator is stopped
+7d54ce689001c88f	T7.3-P1	WK-011	automatic-threads-stays-automatic	required	Saved Automatic threads is shown as Automatic, not as the resolved thread count
+7d54ce689001c88f	T7.3-P1	WK-011	own-lane-restart-strip	superseded	A restart strip says the own lane change applies after a restart
+efb9abbedf0d35fd	T7.3-P1	WK-012	remote-pairing-applies-live	required	Allow pairing takes effect at once on the administered coordinator
+efb9abbedf0d35fd	T7.3-P1	WK-012	remote-discovery-applies-live	required	Announce takes effect at once on the administered coordinator
+efb9abbedf0d35fd	T7.3-P1	WK-012	remote-switches-show-saved	required	Remote switches show the saved value and do not snap back
+efb9abbedf0d35fd	T7.3-P1	WK-012	restart-note-names-coordinator	required	Settings that need a restart show a note naming the coordinator, from its own comparison
+efb9abbedf0d35fd	T7.3-P1	WK-012	pairing-switches-restart-note	superseded	Allow pairing and Announce show that they take effect only after a restart
+4e1afb8a674257ff	T7.3-P1	WK-013	page-problem-drawn-without-join	required	A problem outside a running join is drawn on the worker page
+4e1afb8a674257ff	T7.3-P1	WK-013	tick-keeps-page-problem	required	The tick writes only the join's problem and does not erase the page's own problem
+9058dd42462a05eb	T7.3-P1	WK-014	failed-join-shows-problem-and-retry	required	A join that cannot start or ends by itself shows the problem and a Try again
+9058dd42462a05eb	T7.3-P1	WK-014	failed-join-offers-run-coordinator	required	The page offers Run a coordinator on this computer again while in worker mode with no join
+9058dd42462a05eb	T7.3-P1	WK-014	failed-join-keeps-worker-mode	required	The run mode is not switched back to Here automatically
+9058dd42462a05eb	T7.3-P1	WK-014	failed-join-auto-switches-here	superseded	A join that cannot start sets the run mode back to Here by itself
+0c87ca9d3264d991	T7.3-P2	WK-116	restart-needed-is-derived	required	restart-needed is the coordinator's comparison of saved and running values, not a latch
+0c87ca9d3264d991	T7.3-P2	WK-116	remote-restart-keeps-local-strip	required	Restarting a remote coordinator does not clear this computer's restart strip
+0c87ca9d3264d991	T7.3-P2	WK-116	outside-change-raises-strip	required	A restart-only change made by a remote administrator raises the strip here
+0c87ca9d3264d991	T7.3-P2	WK-116	strip-clears-on-restart-or-revert	required	The strip goes after any restart and when the value is changed back
+0c87ca9d3264d991	T7.3-P2	WK-116	one-shared-restart-strip	required	Settings, Render computers and Library share one restart strip
+c3af8145785f83ed	T7.3-P2	WK-117	connect-stops-local-coordinator	required	Connect says so and stops this computer's coordinator
+c3af8145785f83ed	T7.3-P2	WK-117	stop-restarts-local-coordinator	required	Stopping the join starts this computer's coordinator again
+c3af8145785f83ed	T7.3-P2	WK-117	both-run-notice-only	superseded	Connect keeps both running and the page only states that the next start differs
+54ee0c0346b5af13	T7.3-P2	WK-118	restore-stops-and-starts	required	A restore stops the coordinator, restores and starts it again
+54ee0c0346b5af13	T7.3-P2	WK-118	restore-refreshes-all-pages	required	After a restore every page, theme and Help choice reflects the restored settings
+54ee0c0346b5af13	T7.3-P2	WK-118	backup-mode-matched-exhaustively	required	An unknown backup dialog mode never falls into the destructive restore
+41936a3fe37e5f5c	T7.3-P2	WK-119	failed-save-stops-claim	required	A failed settings save after a claim stops, shows the error and does not join the old coordinator
+41936a3fe37e5f5c	T7.3-P2	WK-119	bundle-swapped-after-save	required	The new certificate bundle replaces the old one only after the settings are saved
+16638da45779bfba	T7.3-P2	WK-120	render-page-under-line-limit	required	render.rs is split so that no file exceeds 800 lines, with no lint attribute added
+16638da45779bfba	T7.3-P2	WK-120	render-split-behaviour-pinned	required	The render page behaviour is pinned by a test before the split
+e1d1826436489115	T7.3-P2	WK-121	settings-page-under-line-limit	required	settings.rs is split so that no file exceeds 800 lines, with no lint attribute added
+e1d1826436489115	T7.3-P2	WK-121	settings-split-behaviour-pinned	required	The settings page behaviour is pinned by a test before the split
+6f1f8d0399a3a5bc	T7.3-P2	WK-122	worker-mode-under-line-limit	required	worker_mode.rs is split so that no file exceeds 800 lines, with no lint attribute added
+6f1f8d0399a3a5bc	T7.3-P2	WK-122	worker-split-behaviour-pinned	required	The worker mode behaviour is pinned by a test before the split
+0753900f2b0eb099	T7.3-P3	WK-386	hardware-line-threads-once	required	The Help page hardware line states the thread count once
+0753900f2b0eb099	T7.3-P3	WK-386	hardware-from-join-without-coordinator	required	The hardware line names the helper's own hardware, also with no coordinator running
+daa8ca92c8128ad9	T7.3-P3	WK-387	stopping-until-join-finished	required	Stop shows Stopping and Start stays disabled until the old join has finished
+9fecc8635f1a3b9a	T7.3-P3	WK-388	one-picker-per-window	required	Only one picker can be open per window
+9fecc8635f1a3b9a	T7.3-P3	WK-388	stale-picker-result-ignored	required	A picker result is applied only if the page is still editable
+c445408c120e6282	T7.3-P3	WK-389	render-errors-worded-for-window	required	Render failures arrive typed and the window shows no command-line wording
+3257baee333575d2	T7.3-P3	WK-390	serve-config-option	required	serve reads the settings file given with --config and flags win over the file
+3257baee333575d2	T7.3-P3	WK-390	shown-command-is-true	required	The shown command uses current_exe with --config and reproduces the window's settings
+3257baee333575d2	T7.3-P3	WK-390	windows-quoting-edge-cases	unconfirmed	Windows quoting keeps a value ending in a backslash or containing a percent sign intact
+a3c05dd10b49f35a	T7.3-P3	WK-391	overwrite-asks-first	required	A question is asked before an existing output picture is replaced
+a3c05dd10b49f35a	T7.3-P3	WK-391	output-written-atomically	required	The picture is written to a temporary file and renamed
+a3c05dd10b49f35a	T7.3-P3	WK-391	png-appended-only-when-missing	required	.png is appended only when the extension is missing and a folder path is not turned into a file
+a3c05dd10b49f35a	T7.3-P3	WK-391	sample-count-kept-per-engine	required	Switching engines and back keeps each engine's sample count
+a3c05dd10b49f35a	T7.3-P3	WK-391	cancel-shows-cancelling	required	Cancel shows Cancelling from the click until the render has finished
+fcea96e916f602f6	T7.3-P3	WK-392	port-range-and-message-agree	required	The port parser, its message and the model accept the same range
+fcea96e916f602f6	T7.3-P3	WK-392	empty-name-means-computer-name	required	An empty name sets the name back to the computer's name
+fcea96e916f602f6	T7.3-P3	WK-392	stepper-ranges-match-model	required	Stepper ranges match the model so one click never pulls a valid value down
+fcea96e916f602f6	T7.3-P3	WK-392	megapixels-shown-faithfully	required	A non-whole megapixel value is not shown clamped or truncated
+ae2f9e4519e20d73	T7.3-P3	WK-393	claimed-code-ends-dialog	required	A used Monitor or Admin code ends the countdown and clears the link from the clipboard
+ae2f9e4519e20d73	T7.3-P3	WK-393	spawn-failure-reported	required	Thread creation failure is reported, not a UI-thread panic
+ae2f9e4519e20d73	T7.3-P3	WK-393	access-rows-use-shared-helper	required	The access list uses remote_devices ordering or the unused helper is deleted
+27d1c0529861d165	T7.3-P3	WK-394	sync-rows-once	required	sync_rows is not duplicated between render and remote admin
+27d1c0529861d165	T7.3-P3	WK-394	ago-text-once	required	One ago helper gives the same text on Settings and Overview
+27d1c0529861d165	T7.3-P3	WK-394	one-code-dialog	required	The three code dialogs share one implementation
+27d1c0529861d165	T7.3-P3	WK-394	opener-logic-once	required	The open-folder or file opener logic exists once
+27d1c0529861d165	T7.3-P3	WK-394	max-threads-and-mode-index-once	required	max_threads and the mode index mapping exist once
+27d1c0529861d165	T7.3-P3	WK-394	unix-now-imported-path	required	Imported unix_now is not also called by full path
+91b561a98bdd0e77	T7.3-P3	WK-395	settings-backend-doc-true	required	The settings.rs doc about which backend is used is true
+91b561a98bdd0e77	T7.3-P3	WK-395	tick-interval-doc-true	required	The worker mode doc states the real tick interval
+91b561a98bdd0e77	T7.3-P3	WK-395	link-wiping-doc-true	required	The claim about where the pairing link is held and wiped is true
+91b561a98bdd0e77	T7.3-P3	WK-395	start-problem-doc-true	required	The doc that a start problem shows on the page is true
+91b561a98bdd0e77	T7.3-P3	WK-395	render-ui-thread-doc-true	required	The render.rs doc about what is read on the UI thread is true
+91b561a98bdd0e77	T7.3-P3	WK-395	tools-command-doc-true	required	The tools.rs doc about the headless command is true
+37f721fc8fce7b0c	T7.3-P3	WK-396	add-dialog-state-tested	required	The add dialog state machine is tested for generation, claim, expiry and cancel target
+37f721fc8fce7b0c	T7.3-P3	WK-396	restart-comparison-tested	required	The restart-needed rule is tested
+37f721fc8fce7b0c	T7.3-P3	WK-396	claimed-failed-save-tested	required	claimed() with a failed save is tested
+37f721fc8fce7b0c	T7.3-P3	WK-396	own-lane-refresh-tested	required	The own-lane refresh rule is tested
+37f721fc8fce7b0c	T7.3-P3	WK-396	engine-chosen-tested	required	engine_chosen is tested
+37f721fc8fce7b0c	T7.3-P3	WK-396	windows-quoting-tested	required	Windows quoting edge cases are tested
+37f721fc8fce7b0c	T7.3-P3	WK-396	util-text-tests-once	required	clock_text and mask_link are tested once in util.rs
+37f721fc8fce7b0c	T7.3-P3	WK-396	worker-test-unique-temp	required	The worker mode test uses a unique temp name

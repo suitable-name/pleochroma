@@ -58,14 +58,14 @@ fn the_file_version_follows_the_content() {
 
     let mut design = simple_design();
     assert_eq!(
-        design_to_file(&design, None, &DesignExtras::default()).version,
+        design_to_file(&design, None, &DesignExtras::default()).version(),
         DESIGN_VERSION
     );
     let planes = PreformSpec::block(2.0, 1.0, 2.0).planes();
     design.preform =
         PreformSpec::from_planes(planes, "a sawn piece".to_owned()).expect("the block closes");
     let file = design_to_file(&design, None, &DesignExtras::default());
-    assert_eq!(file.version, DESIGN_VERSION_PLANES);
+    assert_eq!(file.version(), DESIGN_VERSION_PLANES);
     let loaded =
         design_from_str(&design_to_string(&design, None, &DesignExtras::default()).expect("saves"))
             .expect("opens");

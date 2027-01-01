@@ -5,7 +5,7 @@
 //! physical stone size). Shared by the desktop viewer and the browser app, so both resolve a
 //! design's rendered material the same way for the same settings -- see `crate::render_setup`.
 
-use super::{plane_hash::hash_planes, stone_width::measure_model_width};
+use super::stone_width::measure_model_width;
 use crate::{
     geometry::plane::GpuFacetPlane,
     optics::{
@@ -15,49 +15,16 @@ use crate::{
     },
 };
 use glam::Vec3;
-use std::cell::Cell;
 
-/// Resolves the current gem material by name: custom materials take priority over the
-/// built-in presets.
-///
-/// Returns `None` when `material_name` matches neither table -- deliberately no
-/// `materials[0]` (Diamond) fallback, so a caller cannot silently
-/// trace/export/tilt-sweep an unrecognized or unset name as a different stone.
-///
-/// Exact (ASCII case-insensitive) names only, unlike `GemMaterial::by_name`, which also accepts
-/// surrounding words and aliases: a stored material name must resolve to exactly that entry.
+/// Borrows a material by its exact name, ignoring ASCII case.
+/// Custom materials take precedence over built-in presets.
+/// Returns `None` if neither catalog has the name.
 #[must_use]
-pub fn resolve_material(
-    materials: &[GemMaterial],
-    custom_materials: &[GemMaterial],
-    material_name: &str,
-) -> Option<GemMaterial> {
-    custom_materials
+pub fn find_material<'a>(custom: &'a [GemMaterial], name: &str) -> Option<&'a GemMaterial> {
+    custom
         .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(material_name))
-        .or_else(|| {
-            materials
-                .iter()
-                .find(|m| m.name.eq_ignore_ascii_case(material_name))
-        })
-        .cloned()
-}
-
-/// Prefers `material_override` over the plain by-name lookup [`resolve_material`]
-/// already does.
-///
-/// Like `resolve_material` -- returns `None` rather than substituting a different
-/// stone when neither the override nor the name resolves.
-#[must_use]
-pub fn resolve_material_with_override(
-    materials: &[GemMaterial],
-    custom_materials: &[GemMaterial],
-    material_override: Option<&GemMaterial>,
-    material_name: &str,
-) -> Option<GemMaterial> {
-    material_override
-        .cloned()
-        .or_else(|| resolve_material(materials, custom_materials, material_name))
+        .chain(GemMaterial::built_in())
+        .find(|material| material.name.eq_ignore_ascii_case(name))
 }
 
 /// Every opt-in render-time material override bundled into one struct, to keep call
@@ -123,18 +90,29 @@ pub fn apply_material_overrides(
     apply_material_overrides_with_inclusions(material, overrides, model_width, None)
 }
 
-/// A crystal-axis override the optics can use: `None` for a zero or non-finite vector (no
-/// direction), the vector itself when its squared length is within 1e-6 of 1 (about 5e-7 in
-/// length), so a unit axis stays bit for bit; otherwise the normalised vector.
-fn usable_axis(axis: Vec3) -> Option<Vec3> {
+/// A crystal-axis override the optics can use.
+///
+/// `None` for a zero or non-finite vector (no direction), the vector itself when its squared
+/// length is within 1e-6 of 1 (about 5e-7 in length), so a unit axis stays bit for bit;
+/// otherwise the normalised vector. A finite vector too long to square is scaled by its
+/// largest component first, so it keeps its direction.
+///
+/// The one filter of every axis override, the render's and the scoring scenes'; its result
+/// passes `GemMaterial::validate` as a `c_axis`.
+#[must_use]
+pub fn usable_axis(axis: Vec3) -> Option<Vec3> {
     let len_sq = axis.length_squared();
-    if !len_sq.is_finite() || len_sq <= f32::MIN_POSITIVE {
+    if !axis.is_finite() || len_sq <= f32::MIN_POSITIVE {
         return None;
     }
     if (len_sq - 1.0).abs() <= 1e-6 {
         return Some(axis);
     }
-    Some(axis / len_sq.sqrt())
+    if len_sq.is_finite() {
+        return Some(axis / len_sq.sqrt());
+    }
+    let scaled = axis / axis.abs().max_element();
+    Some(scaled / scaled.length())
 }
 
 /// [`apply_material_overrides`] plus the design's oriented-inclusion choice.
@@ -159,11 +137,13 @@ fn usable_axis(axis: Vec3) -> Option<Vec3> {
 ///
 /// # Zoned hosts with a Bragg structure
 ///
-/// A zoned host with a Bragg structure (opal or labradorite colour on a zoned stone) takes
+/// A zoned host with a Bragg structure (opal or labradorite color on a zoned stone) takes
 /// `maybe_scatter_oriented_zoned_bragg` (CPU, `scattering::oriented_zoned`) and
 /// `bounce_scatter_sample_zoned_bragg` (WGSL, `08b_extend_scatter.wgsl`): the structure reflects,
 /// the zones keep their absorption per segment, and scattering-point next-event estimation stays
-/// off, as for every zoned host.
+/// off, as for every zoned host. It is off for every stone with a Bragg structure, zoned or not:
+/// the structure reflects by delta tracking and the shadow ray has no such term
+/// (`try_scatter_step_oriented`).
 ///
 /// `None`, or a spec that resolves to nothing
 /// (unknown preset for the material, zero density), is exactly [`apply_material_overrides`], bit
@@ -278,6 +258,9 @@ pub fn material_for_stone(
 /// [`material_for_stone`]. The orientation goes through the same override rules as the
 /// render ([`apply_material_overrides`]): an isotropic material ignores the c-axis, and
 /// only a biaxial one takes the second direction.
+///
+/// Measuring walks the solid, and this entry measures on every call; a caller that prepares
+/// several materials for one design measures once and calls [`material_for_measured_stone`].
 #[must_use]
 pub fn material_for_stone_oriented(
     material: GemMaterial,
@@ -286,7 +269,29 @@ pub fn material_for_stone_oriented(
     orientation: Option<(Vec3, Option<Vec3>)>,
 ) -> GemMaterial {
     let model_width = if needs_model_width(&material) {
-        measure_model_width_cached(planes)
+        measure_model_width(planes)
+    } else {
+        None
+    };
+    material_for_measured_stone(material, stone_width_mm, model_width, orientation)
+}
+
+/// [`material_for_stone_oriented`] for a stone whose model width the caller measured
+/// ([`measure_model_width`] of the stone's planes); `None` means the planes have no measurable
+/// width.
+///
+/// The width is a pure function of the planes, so a caller that prepares several materials or
+/// frames for one design measures once and calls this for each; the result is bit-equal to
+/// [`material_for_stone_oriented`] on the same planes.
+#[must_use]
+pub fn material_for_measured_stone(
+    material: GemMaterial,
+    stone_width_mm: f32,
+    model_width: Option<f64>,
+    orientation: Option<(Vec3, Option<Vec3>)>,
+) -> GemMaterial {
+    let model_width = if needs_model_width(&material) {
+        model_width
     } else {
         None
     };
@@ -301,33 +306,6 @@ pub fn material_for_stone_oriented(
         },
         model_width,
     )
-}
-
-thread_local! {
-    /// The last design measured by [`material_for_stone_oriented`] on this thread, as
-    /// `(hash_planes, plane count, model width)`.
-    ///
-    /// Measuring enumerates every plane triple, while a comparison or sweep sizes many
-    /// materials on one design in a row. The width is a pure function of the planes, so
-    /// reusing it changes no result. The plane count corroborates the hash.
-    ///
-    /// A 64-bit hash collision with an equal plane count (about 2^-64 per design pair) would
-    /// serve the other design's width and mis-size the absorption.
-    static LAST_WIDTH: Cell<Option<(u64, usize, Option<f64>)>> = const { Cell::new(None) };
-}
-
-/// [`measure_model_width`] with a one-entry per-thread cache keyed by [`hash_planes`].
-fn measure_model_width_cached(planes: &[GpuFacetPlane]) -> Option<f64> {
-    let key = hash_planes(planes);
-    if let Some((_, _, width)) = LAST_WIDTH
-        .with(Cell::get)
-        .filter(|&(hash, count, _)| hash == key && count == planes.len())
-    {
-        return width;
-    }
-    let width = measure_model_width(planes);
-    LAST_WIDTH.with(|last| last.set(Some((key, planes.len(), width))));
-    width
 }
 
 /// The stone width in millimetres the absorption was calibrated for, and the width assumed
@@ -355,9 +333,11 @@ pub const REFERENCE_MODEL_WIDTH: f64 = 2.0;
 /// so over this many units of path the stone shows the color the swatch shows over one unit.
 /// A larger or smaller stone then scales physically (`width / 7`).
 ///
-/// It is the median of the face-up mean path of the round brilliant and the emerald cut, each
-/// rescaled to the reference width. The test `model_unit_face_up_path_matches_the_measured_cuts`
-/// re-measures it. Stored absorption numbers are not changed; the constant is applied only in
+/// It is the single path that gives the face-up color of a stone: Beer-Lambert over this many
+/// units has the lightness of all the light that the round brilliant and the emerald cut
+/// return, at the median of the two, each rescaled to the reference width. The mean path of
+/// that light is longer, because the light of the long paths is the dimmest. The test
+/// `model_unit_face_up_path_matches_the_measured_cuts` re-measures both. Stored absorption numbers are not changed; the constant is applied only in
 /// [`absorption_path_scale_for`], and the color-to-triple solver (`nearest_legacy_rgb`) keeps
 /// solving at one unit so its outputs stay comparable with stored triples and the swatch.
 pub const MODEL_UNIT_FACE_UP_PATH: f32 = 2.83;
@@ -408,10 +388,6 @@ pub fn absorption_path_scale_for(
     stone_width_mm: f32,
     model_width: Option<f64>,
 ) -> Option<f32> {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the render precision; a width ratio is in the normal float range"
-    )]
     let scale = match unit {
         AbsorptionUnit::ModelUnit => {
             // `effective_stone_width_mm` maps an unset (0.0) width to 7 mm, i.e. factor 1.0; a
@@ -428,12 +404,12 @@ pub fn absorption_path_scale_for(
             // exactly 1.0, so the ratio leaves a reference-width design's scale bit-identical.
             let base = width_mm / PHYSICS_DEFAULT_STONE_WIDTH_MM / MODEL_UNIT_FACE_UP_PATH;
             let ratio = REFERENCE_MODEL_WIDTH / model_width;
-            (f64::from(base) * ratio) as f32
+            crate::cast::f64_to_f32(f64::from(base) * ratio)
         }
         AbsorptionUnit::PerMm => {
             let model_width = model_width.filter(|w| *w > 1e-9)?;
             let width_mm = f64::from(effective_stone_width_mm(stone_width_mm));
-            (width_mm / model_width) as f32
+            crate::cast::f64_to_f32(width_mm / model_width)
         }
     };
     (scale.is_finite() && scale > 0.0).then_some(scale)
@@ -469,11 +445,7 @@ pub fn stone_width_for_scale(
         }
         AbsorptionUnit::PerMm => scale * model_width.filter(|w| *w > 1e-9)?,
     };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the precision of every stored width; a stone width is a few dozen mm"
-    )]
-    let width_mm = width_mm as f32;
+    let width_mm = crate::cast::f64_to_f32(width_mm);
     (width_mm.is_finite() && width_mm > 0.0).then_some(width_mm)
 }
 

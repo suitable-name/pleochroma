@@ -2,7 +2,7 @@
 //! which built-in [`GemMaterial`] preset to render it in.
 //!
 //! Storage lives in `pleochroma_vault::model::preview`, which stays `pleochroma`-free, so the
-//! rendering and the `GemMaterial::all_materials()` -> `RiPresetCandidate` adaptation live
+//! rendering and the `GemMaterial::built_in()` -> `RiPresetCandidate` adaptation live
 //! here. `gui::batch::preview` is the one caller: it renders each [`PreviewView`] with
 //! [`render_view`] or [`render_view_remote_checked`], then saves both views with
 //! `Database::save_preview_images`.
@@ -22,66 +22,67 @@
 //! size. Both are settings (`AppSettings::preview_size`/`preview_spp`), since they trade
 //! quality for time.
 //!
-//! # Render path: GPU with a CPU scanline fallback, one full-resolution dispatch
+//! # Render path
 //!
-//! Each view is one call: [`GpuBackend::try_accumulate`] runs the whole `spp` budget in a
-//! single dispatch, and `export_thread::batch::render_batch` (the CPU scanline tracer the
-//! export path uses) takes over if the GPU declines. A preview is never split into batches;
-//! cancellation and per-view panic isolation happen between items in `gui::batch::preview`.
+//! A path-traced batch prepares each view on a producer thread (`prepare_view`) and hands it to
+//! one GPU stream; the sums that come back are finished with [`finish_view`]. A view the card
+//! declines is traced on the processor from the same [`ViewScene`]. [`render_view`] draws without
+//! a card: the Ray-Traced previews, and every preview of a build without the `gpu` feature.
+//! Cancellation ends a trace within one sample of each thread; panics are contained per view in
+//! `gui::batch::preview`.
 
-use crate::{
-    bridge::{
-        export_thread::{self, SceneSnapshot},
-        preview_wait::{
-            PREVIEW_CANCEL_ACK_WAIT, PREVIEW_PROGRESS_STALL, PREVIEW_REMOTE_MAX_WALL,
-            ProgressWatch, RemoteShortfall,
-        },
-        remote::{
-            remote_can_render,
-            remote_render::{self, RemoteRenderHandle, RemoteRenderRequest, RemoteUpdate},
-        },
-    },
-    settings::WorkerSettings,
+use crate::bridge::{
+    StopCheck,
+    export_thread::{self, SceneSnapshot, TrayOptions},
 };
 use glam::Vec3;
 #[cfg(feature = "gpu")]
-use pleochroma::renderer::gpu::frame::{DeclineReason, PreparedPicture};
+use pleochroma::{
+    optics::raytracer::surface::SurfaceScene,
+    renderer::{
+        gpu::frame::{DeclineReason, PreparedPicture},
+        gpu_backend::GpuSceneRef,
+    },
+};
 use pleochroma::{
     geometry::{plane::GpuFacetPlane, tool::ToolPrimitive},
     optics::{
+        fluorescence::Fluorescence,
         materials::GemMaterial,
-        raytracer::{Camera, DEFAULT_FOV_DEG, DEFAULT_POSE, LightingPreset, surface::SurfaceScene},
+        raytracer::{
+            Camera, CameraError, DEFAULT_FOV_DEG, DEFAULT_POSE, FrameSolveReport, LightingPreset,
+            transport::PreparedMaterialError,
+        },
     },
     render_setup::Backdrop,
-    renderer::{
-        env_map::EnvironmentMap,
-        gpu_backend::{GpuBackend, GpuSceneRef},
-        tonemap::tonemap_to_rgba,
-    },
+    renderer::tonemap::tonemap_to_rgba,
 };
-use pleochroma_net::{SceneState, client::Accumulator, scene::effects::SceneEffects};
+use pleochroma_net::scene::effects::SceneEffects;
 use pleochroma_vault::model::material_match::RiPresetCandidate;
 use std::{
-    io::Cursor,
     sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError},
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 mod cpu_permits;
 mod fingerprint;
 mod ray;
+mod remote_view;
 mod solid;
+#[cfg(test)]
+pub use ray::RayPoseError;
 pub use ray::render_rgba_at_pose_ray;
+#[cfg(test)]
+use remote_view::{Step, classify, remote_snapshot};
+pub use remote_view::{checked_preview_png, remote_batch_item, render_view_remote_checked};
 
 pub use fingerprint::{
-    AxisKey, CacheKind, EffectsKey, FingerprintMaterial, cache_fingerprint, frosting_hash,
-    zones_hash,
+    AxisKey, CacheKind, EffectsKey, FingerprintMaterial, cache_fingerprint, cache_fingerprint_with,
+    frosting_hash, untraceable_text, unusable_geometry_text,
 };
-pub use solid::render_view_solid_with_tools;
+pub use solid::{SolidPreviewError, StandIn, preview_distance};
 
 /// Refractive index is conventionally quoted at the sodium D line -- see
 /// `pleochroma_vault::model::material_match`'s module doc comment for why every
@@ -103,29 +104,25 @@ pub fn material_ri_at_sodium_d(material: &GemMaterial) -> f64 {
     f64::from(material.dispersion.evaluate(SODIUM_D_NM))
 }
 
-/// Camera pose shared by both preview views -- see this module's doc comment for the
-/// pitch convention. `yaw`/`distance`/`light_yaw`/`light_pitch`/`exposure` all match
-/// `settings::model::app_settings::DEFAULT_CAMERA_*`/`DEFAULT_LIGHT_*` (the live
-/// viewport's own fresh-install defaults), so a preview thumbnail frames and exposes like
-/// a plain, undialled-in render of the design. The one deliberate difference is the
-/// surround: see [`PREVIEW_LIGHTING_PRESET`] (white tray, 8 degree head shadow).
+/// Yaw of every preview: the shared `DEFAULT_POSE`, not the live view's own default
+/// (`DEFAULT_CAMERA_YAW`). Both views of a design use it.
 const PREVIEW_YAW: f32 = DEFAULT_POSE.yaw;
+/// The camera distance of a preview whose planes do not close a solid. Every other stone is
+/// fitted into the picture (`solid::preview_distance`).
 const PREVIEW_DISTANCE: f32 = DEFAULT_POSE.distance;
-/// Light yaw of every preview and tilt sweep, `pub` for `gui::batch::tilt`.
+/// Light yaw of every preview and tilt sweep, in radians.
 ///
 /// It is fixed, not the live viewport's light: a filter over stored curves, such as "windowing
 /// stays under 20% within +/-45 degrees", only means the same thing if every design was swept under
 /// the same light.
 pub const PREVIEW_LIGHT_YAW: f32 = 0.85;
-/// Fixed light pitch used for previews.
+/// Light pitch of every preview and tilt sweep, in radians, fixed like [`PREVIEW_LIGHT_YAW`].
 pub const PREVIEW_LIGHT_PITCH: f32 = 0.95;
-/// The lighting preset every stored tilt-curve set is scored under.
+/// The lighting preset a remote tilt request's `SceneState` carries.
 ///
-/// Used locally and remotely (in the `SceneState` a remote worker receives), so both lanes
-/// describe the same lighting. The ISO hemisphere, a uniform lit dome, the grading standard
-/// the optimizer's `CANONICAL_LIGHTING_PRESET` also uses, at the preview light pose. Its
-/// label is part of the tilt-curve cache fingerprint, so curves scored under another preset
-/// are stale.
+/// The ISO hemisphere, the grading standard the optimizer's `CANONICAL_LIGHTING_PRESET` also
+/// names. The sweep takes no lighting: a worker ignores it, and it is not part of the
+/// tilt-curve cache fingerprint.
 pub const BATCH_TILT_LIGHTING_PRESET: LightingPreset = LightingPreset::IsoHemisphere;
 /// Exposure of every catalogue preview. Part of the preview fingerprint
 /// (`fingerprint::cache_fingerprint`), so changing it renders the previews again.
@@ -147,34 +144,57 @@ const PREVIEW_LIGHTING_PRESET: LightingPreset = LightingPreset::WhiteTray;
 /// default is 16): smaller, so the shadow does not black out the table of a stone seen
 /// from above. Part of the preview fingerprint.
 const PREVIEW_HEAD_SHADOW_DEG: f32 = 8.0;
-/// The tray every catalogue preview renders on: the user's Thumbnail Backdrop
+/// The tray every catalogue preview renders on: the user's Preview Backdrop
 /// (`AppSettings::thumbnail_backdrop`, Grey by default, so a colorless stone stands apart
 /// from it), as a [`Backdrop`] index. Held here, process-wide, so every preview path (local,
 /// remote, Ray-Traced drafts, the Compare window) and the preview fingerprint read the same
 /// choice; the settings wiring sets it at startup and on every change
-/// ([`set_thumbnail_backdrop_index`]).
-static THUMBNAIL_BACKDROP: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(Backdrop::Grey.index());
+/// ([`set_thumbnail_backdrop`]).
+static THUMBNAIL_BACKDROP: AtomicBackdrop = AtomicBackdrop::new(Backdrop::Grey);
 
-/// Sets the tray catalogue previews render on (a [`Backdrop`] index). Changing it changes the
-/// preview fingerprint, so stored previews become outdated.
-pub fn set_thumbnail_backdrop_index(index: i32) {
-    THUMBNAIL_BACKDROP.store(
-        Backdrop::from_index(index).index(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+/// A [`Backdrop`] that every thread can read and set, kept as its index.
+struct AtomicBackdrop(AtomicI32);
+
+impl AtomicBackdrop {
+    /// A store that starts with `backdrop`.
+    const fn new(backdrop: Backdrop) -> Self {
+        Self(AtomicI32::new(backdrop.index()))
+    }
+
+    /// Keeps `backdrop` in place of the one held.
+    fn set(&self, backdrop: Backdrop) {
+        self.0.store(backdrop.index(), Ordering::Relaxed);
+    }
+
+    /// The backdrop held.
+    fn get(&self) -> Backdrop {
+        Backdrop::from_index(self.0.load(Ordering::Relaxed))
+    }
 }
 
-/// The tray catalogue previews currently render on.
-fn thumbnail_backdrop() -> Backdrop {
-    Backdrop::from_index(THUMBNAIL_BACKDROP.load(std::sync::atomic::Ordering::Relaxed))
+/// Sets the tray previews are drawn on. It is part of the preview fingerprint, so stored
+/// previews become outdated.
+pub fn set_thumbnail_backdrop(backdrop: Backdrop) {
+    THUMBNAIL_BACKDROP.set(backdrop);
+}
+
+/// The Preview Backdrop as it is set now. A request reads it once, on the window thread, and
+/// its worker resolves it with [`PreviewOptics::of`].
+pub fn thumbnail_backdrop() -> Backdrop {
+    THUMBNAIL_BACKDROP.get()
 }
 
 /// The name of the thumbnail tray in the preview fingerprint (with `TRAY_MODEL_VERSION`),
 /// instead of a radiance, so a change of the light pose or the preview rig leaves the
 /// fingerprint alone. A change of the tray model makes stored previews stale.
+#[cfg(test)]
 fn thumbnail_backdrop_name() -> &'static str {
-    match thumbnail_backdrop() {
+    backdrop_name(thumbnail_backdrop())
+}
+
+/// The fingerprint name of `backdrop` (see `thumbnail_backdrop_name`).
+const fn backdrop_name(backdrop: Backdrop) -> &'static str {
+    match backdrop {
         Backdrop::AsLit => "as-lit",
         Backdrop::Grey => "grey",
         Backdrop::White => "white",
@@ -186,11 +206,10 @@ fn thumbnail_backdrop_name() -> &'static str {
 /// [`PREVIEW_LIGHTING_PRESET`] at the fixed preview light pose.
 ///
 /// Every choice is resolved ONCE per process. The resolve integrates the rig's irradiance
-/// (about 2-3 ms) and the library keeps a one-entry cache keyed by (preset, pose); the live
-/// view, the exports and the preview workers resolve different keys on different threads, so
-/// a per-preview call would evict the live view's entry on every thumbnail and make it pay
-/// the integral again.
-fn preview_backdrop() -> f32 {
+/// (about 2-3 ms). The library keeps the last few values for all callers; the live view, the
+/// exports and the preview workers ask for other lights, so a call per preview would push their
+/// values out.
+fn tray_radiance(backdrop: Backdrop) -> f32 {
     static TRAYS: LazyLock<[f32; 4]> = LazyLock::new(|| {
         [0, 1, 2, 3].map(|index| {
             Backdrop::from_index(index).resolve(
@@ -200,8 +219,49 @@ fn preview_backdrop() -> f32 {
             )
         })
     });
-    TRAYS[usize::try_from(thumbnail_backdrop().index()).unwrap_or(1)]
+    TRAYS[usize::try_from(backdrop.index()).unwrap_or(1)]
 }
+
+/// The preview optics that a job's pictures and its cache key share, resolved ONCE from the
+/// process-wide Preview Backdrop: the tray choice and its radiance. A job carries one value
+/// ([`PreviewJob::optics`]), so its two views, every backend (GPU, CPU, remote worker,
+/// Ray-Traced) and the fingerprint it is stored under ([`cache_fingerprint_with`]) cannot see
+/// two different backdrops when the setting changes while the job runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewOptics {
+    backdrop: Backdrop,
+    radiance: f32,
+}
+
+impl PreviewOptics {
+    /// The optics of `backdrop`.
+    #[must_use]
+    pub fn of(backdrop: Backdrop) -> Self {
+        Self {
+            backdrop,
+            radiance: tray_radiance(backdrop),
+        }
+    }
+
+    /// The optics of the Preview Backdrop as it is set now: read it once per job.
+    #[must_use]
+    pub fn current() -> Self {
+        Self::of(thumbnail_backdrop())
+    }
+
+    /// The tray radiance every picture of the job carries.
+    #[must_use]
+    pub const fn radiance(self) -> f32 {
+        self.radiance
+    }
+
+    /// The backdrop choice.
+    #[must_use]
+    pub const fn backdrop(self) -> Backdrop {
+        self.backdrop
+    }
+}
+
 /// Surface glare of every preview (the live view's neutral value). Part of the preview
 /// fingerprint, with the tray name: both decide pixels.
 const PREVIEW_SURFACE_GLARE: f32 = 1.0;
@@ -221,34 +281,34 @@ impl PreviewView {
     const fn pitch(self) -> f32 {
         match self {
             Self::Front => 0.0,
-            Self::Top => std::f32::consts::FRAC_PI_2,
+            Self::Top => pleochroma::optics::raytracer::camera::FACE_UP_PITCH,
         }
     }
 }
 
-/// Whether `material` carries no colour zones.
+/// Whether `material` carries no color zones.
 const fn is_unzoned(material: &GemMaterial) -> bool {
     material.zoning.is_none()
 }
 
 /// Builds the `RiPresetCandidate` list `pleochroma_vault::model::material_match::
 /// pick_ri_preset` matches a design's own refractive index against -- one candidate per
-/// `GemMaterial::all_materials()` entry, evaluated at the sodium D line (see
+/// `GemMaterial::built_in()` entry, evaluated at the sodium D line (see
 /// [`SODIUM_D_NM`]). The one place in this crate that performs this adaptation, since
 /// `pleochroma_vault` is deliberately `pleochroma`-free.
 ///
-/// A built-in with colour zones (the zoned Ametrine) is left out: the pick is a
-/// write-once guess for a design that names no material, and a bicolour guess would make every
-/// preview and tilt curve of such a design two-coloured.
+/// A built-in with color zones (the zoned Ametrine) is left out: the pick is a
+/// write-once guess for a design that names no material, and a bicolor guess would make every
+/// preview and tilt curve of such a design two-colored.
 #[must_use]
 pub fn ri_candidates() -> Vec<RiPresetCandidate> {
-    GemMaterial::all_materials()
-        .into_iter()
-        .filter(is_unzoned)
+    GemMaterial::built_in()
+        .iter()
+        .filter(|material| is_unzoned(material))
         .map(|material| {
-            let refractive_index = material_ri_at_sodium_d(&material);
+            let refractive_index = material_ri_at_sodium_d(material);
             RiPresetCandidate {
-                name: material.name,
+                name: material.name.clone(),
                 refractive_index,
             }
         })
@@ -275,12 +335,19 @@ pub struct PreviewJob<'a> {
     /// on a remote worker, as the live viewport and the exports trace them. Empty for a
     /// polished design.
     pub frosted: &'a [u32],
+    /// Whether the design frosts its girdle band (`render_effects.girdle_frosted`), traced
+    /// `Frosted` in addition to `frosted`, locally and on a remote worker, as the live viewport and
+    /// the exports trace it.
+    pub girdle_frosted: bool,
     /// The design's render physics (inclusions, play-of-color, facet surface finish, abraded
     /// edge) with the user's faceting machine; the default record for a design that sets none.
-    /// Ignored by the Ray-Traced engine.
+    /// The Ray-Traced engine draws only its ground facets.
     pub effects: &'a SceneEffects,
     /// Gem material the stone is rendered with.
     pub material: &'a GemMaterial,
+    /// The material's physics color data, as the viewport traces it; `None` without any. The
+    /// picture is then traced on the CPU, and the Ray-Traced engine refuses it.
+    pub physics_color: Option<&'a Arc<Fluorescence>>,
     /// Square render dimension in pixels: `AppSettings::preview_size` or a caller override.
     pub size: u32,
     /// Samples per pixel -- `AppSettings::preview_spp`.
@@ -288,6 +355,68 @@ pub struct PreviewJob<'a> {
     /// Bounce cap of the render. Fixed rather than a setting: see
     /// `gui::batch::preview::engine::PREVIEW_MAX_BOUNCES`.
     pub max_bounces: u32,
+    /// The backdrop optics of the whole job, resolved once ([`PreviewOptics::current`] at the
+    /// start of the job): both views and every backend read this, never the global setting.
+    pub optics: PreviewOptics,
+    /// The camera distance that fits the stone ([`preview_distance`]), one for both views.
+    pub distance: f32,
+}
+
+/// The scene of a preview: `stone` in the previews' light and framing, seen from `pose`
+/// (yaw, pitch, distance, roll).
+fn studio_scene(
+    stone: &PoseScene<'_>,
+    (yaw, pitch, distance, roll): (f32, f32, f32, f32),
+    max_bounces: u32,
+    optics: PreviewOptics,
+) -> SceneSnapshot {
+    SceneSnapshot {
+        camera_roll: roll,
+        // Centred, whatever the live view's framing.
+        camera_pan: [0.0, 0.0],
+        // The stone as designed, whatever the Stone Pose.
+        stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
+        engine: pleochroma::renderer::engine::EngineSpec::default(),
+        optical_diagnostics: None,
+        yaw,
+        pitch,
+        distance,
+        light_yaw: PREVIEW_LIGHT_YAW,
+        light_pitch: PREVIEW_LIGHT_PITCH,
+        material: stone.material.clone(),
+        lighting_preset: PREVIEW_LIGHTING_PRESET,
+        max_bounces,
+        exposure: PREVIEW_EXPOSURE,
+        backdrop: optics.radiance(),
+        active_planes: stone.planes.to_vec(),
+        // A concave design's grooves and dimples; empty for a planar one.
+        tools: stone.tools.to_vec(),
+        fluorescence: stone.physics_color.cloned().unwrap_or_default(),
+        // The planes the design frosts and its girdle band, as the live viewport traces them.
+        // Empty when nothing is frosted, which means every facet is Polished.
+        facet_finishes: pleochroma::geometry::facet_finishes_with_frosted(
+            stone.planes,
+            stone.girdle_frosted,
+            stone.frosted,
+        ),
+        // Previews use the analytic studio rig, never an HDR map: a batch must not depend
+        // on whatever map the live viewport had loaded.
+        env_map: None,
+        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
+        surface_glare: PREVIEW_SURFACE_GLARE,
+        head_shadow_deg: PREVIEW_HEAD_SHADOW_DEG,
+        tray: TrayOptions::NONE,
+        effects: stone.effects.cloned().unwrap_or_default(),
+    }
+}
+
+/// The camera `scene` is seen through.
+fn scene_camera(scene: &SceneSnapshot) -> Result<Camera, CameraError> {
+    Ok(
+        Camera::new(scene.yaw, scene.pitch, scene.distance, DEFAULT_FOV_DEG)?
+            .with_roll(scene.camera_roll)
+            .with_pan(scene.camera_pan),
+    )
 }
 
 /// One catalogue view's scene: the CPU tracer's snapshot and camera, and the source of the GPU request.
@@ -304,56 +433,20 @@ pub struct ViewScene {
 
 impl ViewScene {
     /// The scene of `job`'s `view`, in the catalogue lighting and framing.
-    fn new(job: &PreviewJob<'_>, view: PreviewView) -> Self {
-        let scene = SceneSnapshot {
-            camera_roll: 0.0,
-            // A thumbnail is centred whatever the live view's framing.
-            camera_pan: [0.0, 0.0],
-            // And shows the stone as designed, whatever the Stone Pose.
-            stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            optical_diagnostics: None,
-            yaw: PREVIEW_YAW,
-            pitch: view.pitch(),
-            distance: solid::preview_distance(job.planes),
-            light_yaw: PREVIEW_LIGHT_YAW,
-            light_pitch: PREVIEW_LIGHT_PITCH,
-            material: job.material.clone(),
-            lighting_preset: PREVIEW_LIGHTING_PRESET,
-            max_bounces: job.max_bounces,
-            exposure: PREVIEW_EXPOSURE,
-            backdrop: preview_backdrop(),
-            active_planes: job.planes.to_vec(),
-            // A concave design's grooves and dimples; empty for a planar one.
-            tools: job.tools.to_vec(),
-            fluorescence: Arc::default(),
-            // No frosted girdle for a catalogue thumbnail; the planes the design frosts are
-            // traced frosted. Empty when nothing is frosted, which means every facet is Polished.
-            facet_finishes: pleochroma::geometry::facet_finishes_with_frosted(
-                job.planes,
-                false,
-                job.frosted,
-            ),
-            // Thumbnails use the analytic studio rig, never an HDR map: a batch must not depend
-            // on whatever map the live viewport had loaded.
-            env_map: None,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            surface_glare: PREVIEW_SURFACE_GLARE,
-            head_shadow_deg: PREVIEW_HEAD_SHADOW_DEG,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            stone_closed: true,
-            effects: job.effects.clone(),
-        };
-        let camera = Camera::new(scene.yaw, scene.pitch, scene.distance, DEFAULT_FOV_DEG)
-            .with_roll(scene.camera_roll)
-            .with_pan(scene.camera_pan);
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// [`CameraError`] when the view's pose does not make a camera.
+    fn new(job: &PreviewJob<'_>, view: PreviewView) -> Result<Self, CameraError> {
+        let pose = (PREVIEW_YAW, view.pitch(), job.distance, 0.0);
+        let scene = studio_scene(&pose_scene_of(job), pose, job.max_bounces, job.optics);
+        let camera = scene_camera(&scene)?;
+        Ok(Self {
             scene,
             camera,
             size: job.size,
             spp: job.spp,
-        }
+        })
     }
 
     /// Square picture size in pixels.
@@ -370,24 +463,25 @@ impl ViewScene {
         self.spp
     }
 
+    /// The lighting of this view's picture: the studio light of its snapshot, turned for the
+    /// view's camera, as the CPU batch takes it.
+    #[cfg(any(feature = "gpu", test))]
+    fn lighting(&self) -> pleochroma::optics::raytracer::EnvironmentSource<'_> {
+        self.scene.lighting_for(&self.camera, self.scene.yaw)
+    }
+
     /// Runs `f` with the GPU request of this view: the scene, and the surface input of its trace.
     ///
     /// The concave tools ride with the planes to the GPU (they are `self.scene.tools`, the
     /// job's own); a stone beyond the kernels' tool limit declines there and is traced on the
     /// CPU, which reads them too. The facet surfaces, machine and abraded edge travel with the
     /// request; the CPU fallback reads them from the scene.
+    #[cfg(feature = "gpu")]
     fn with_gpu_scene<R>(&self, f: impl FnOnce(&GpuSceneRef<'_>, SurfaceScene<'_>) -> R) -> R {
-        let environment = self
-            .scene
-            .lighting_preset
-            .studio(
-                self.scene.exposure,
-                self.scene.light_yaw,
-                self.scene.light_pitch,
-            )
-            .with_backdrop(self.scene.backdrop);
+        let environment = self.lighting();
         let traced = self.scene.traced_material();
         let gpu_scene = GpuSceneRef {
+            interior_extent: None,
             camera: &self.camera,
             width: self.size,
             height: self.size,
@@ -407,26 +501,38 @@ impl ViewScene {
     ///
     /// Each fallback render takes its fair share of the core pool and spawns exactly that many
     /// threads (see `cpu_permits`).
+    ///
+    /// `None` when the view's material cannot be prepared (the view has no picture), or when
+    /// `cancel` ended the trace.
     #[cfg(feature = "gpu")]
     #[must_use]
-    pub fn trace_on_cpu(&self) -> Vec<Vec3> {
+    pub fn trace_on_cpu(&self, cancel: &AtomicBool) -> Option<(Vec<Vec3>, FrameSolveReport)> {
         let mut accum = vec![Vec3::ZERO; (self.size as usize) * (self.size as usize)];
-        self.trace_on_cpu_into(&mut accum);
-        accum
+        let report = self.trace_on_cpu_into(&mut accum, cancel)?;
+        Some((accum, report))
     }
 
     /// [`Self::trace_on_cpu`] into a zeroed `accum` of `size * size` sums.
-    fn trace_on_cpu_into(&self, accum: &mut [Vec3]) {
+    fn trace_on_cpu_into(
+        &self,
+        accum: &mut [Vec3],
+        cancel: &AtomicBool,
+    ) -> Option<FrameSolveReport> {
         let permits = cpu_permits::acquire_share();
-        export_thread::batch::render_batch_with_threads(
+        let report = export_thread::batch::render_batch_with_threads(
             (self.size, self.size),
             self.spp,
             0,
             &self.camera,
             &self.scene,
             accum,
-            permits.threads(),
-        );
+            (permits.threads(), &|| cancel.load(Ordering::Relaxed)),
+        )
+        .inspect_err(|error| {
+            tracing::warn!(%error, "preview: the view's material cannot be prepared; no picture");
+        })
+        .ok()?;
+        (!cancel.load(Ordering::Relaxed)).then_some(report)
     }
 }
 
@@ -442,18 +548,31 @@ pub struct PreparedView {
     pub picture: Result<PreparedPicture, DeclineReason>,
 }
 
+/// Why a view with physics color data is not the GPU's.
+#[cfg(feature = "gpu")]
+const PHYSICS_COLOR_ON_CPU: &str =
+    "A material that glows under its own emission is traced on the CPU only";
+
 /// Builds `job`'s `view` for the GPU stream: [`ViewScene`] plus its [`PreparedPicture`].
 ///
 /// All CPU work of a GPU request, free of the device, so producer threads run it ahead of the
 /// stream. The Ray-Traced engine has no GPU copy and never calls this.
+///
+/// # Errors
+///
+/// [`CameraError`] when the view's pose does not make a camera.
 #[cfg(feature = "gpu")]
-#[must_use]
-pub fn prepare_view(job: &PreviewJob<'_>, view: PreviewView) -> PreparedView {
-    let scene = ViewScene::new(job, view);
-    let picture = scene.with_gpu_scene(|gpu_scene, surface| {
-        PreparedPicture::build(gpu_scene, &scene.scene.tools, surface)
-    });
-    PreparedView { scene, picture }
+pub fn prepare_view(job: &PreviewJob<'_>, view: PreviewView) -> Result<PreparedView, CameraError> {
+    let scene = ViewScene::new(job, view)?;
+    // The GPU kernels draw no physics color data: such a view is the CPU tracer's.
+    let picture = if scene.scene.fluorescence.is_empty() {
+        scene.with_gpu_scene(|gpu_scene, surface| {
+            PreparedPicture::build(gpu_scene, &scene.scene.tools, surface)
+        })
+    } else {
+        Err(DeclineReason(PHYSICS_COLOR_ON_CPU))
+    };
+    Ok(PreparedView { scene, picture })
 }
 
 /// The one shared tone-map + PNG step: `accum` (`1.0 / spp` scale, untagged sRGB) as PNG bytes.
@@ -465,35 +584,105 @@ pub fn finish_view(size: u32, accum: &[Vec3], spp: u32) -> Option<Vec<u8>> {
     pleochroma::render_setup::encode_preview_png(size, size, accum, spp)
 }
 
-/// Renders `job`'s design from `view`'s camera pose, tone-maps it via
-/// `pleochroma::renderer::tonemap::tonemap_to_rgba` (the same path every other sRGB
-/// render in this app uses), and returns PNG bytes ready for
-/// `Database::save_preview_images`.
+/// One picture without a graphics card: the Ray-Traced engine, or the path tracer on the
+/// processor. The local lanes use it, and the stream's producers while no stream is open.
+///
+/// Beside the bytes comes what the picture lost to failed field solves, on the engine that
+/// traced it (clean for a Ray-Traced picture, which solves no crystal field).
 ///
 /// The PNG encode step can theoretically fail on an internal buffer-size mismatch;
 /// that case returns `None` rather than panicking, and `gui::batch::preview` treats it
 /// like a caught panic for this one view. A genuine panic inside the tracer itself is
-/// not caught here -- `gui::batch::preview::engine::render_item_local` already wraps each call
-/// in `catch_unwind` at the single-item granularity its progress reports at.
+/// not caught here: the caller catches it, one view at a time.
 ///
-/// This is the local lanes' one-picture call (the Ray-Traced batches, and every batch of a
-/// build without the `gpu` feature); the stream pipeline uses [`prepare_view`] and
-/// [`finish_view`] instead.
+/// `cancel` ends a CPU trace within one sample of each thread; a cancelled view is `None`.
 #[must_use]
-pub fn render_view(job: &PreviewJob<'_>, view: PreviewView, gpu: &GpuBackend) -> Option<Vec<u8>> {
+pub fn render_view(
+    job: &PreviewJob<'_>,
+    view: PreviewView,
+    cancel: &AtomicBool,
+) -> Option<(Vec<u8>, FrameSolveReport)> {
     if job.engine.is_ray() {
-        return ray::render_view_ray(job, view);
+        return ray::render_view_ray(job, view, cancel)
+            .map(|png| (png, FrameSolveReport::default()));
     }
-    let scene = ViewScene::new(job, view);
-    let pixel_count = (job.size as usize) * (job.size as usize);
-    let mut accum = vec![Vec3::ZERO; pixel_count];
-    let traced_on_gpu = scene.with_gpu_scene(|gpu_scene, surface| {
-        gpu.try_accumulate_geom_surface(gpu_scene, job.tools, &surface, 0, job.spp, &mut accum)
-    });
-    if !traced_on_gpu {
-        scene.trace_on_cpu_into(&mut accum);
+    // A view whose pose makes no camera has no picture.
+    let scene = ViewScene::new(job, view).ok()?;
+    let mut accum = vec![Vec3::ZERO; (job.size as usize) * (job.size as usize)];
+    // A material the preparation refuses has no picture.
+    let lost = scene.trace_on_cpu_into(&mut accum, cancel)?;
+    finish_view(job.size, &accum, job.spp).map(|png| (png, lost))
+}
+
+/// Why [`render_rgba_at_pose`] drew nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PoseRenderError {
+    /// The pose's angles or distance do not make a camera.
+    Camera(CameraError),
+    /// The material (or its zoning) cannot be prepared for spectral transport.
+    Material(PreparedMaterialError),
+    /// The caller's stop check ended the trace before the picture was whole.
+    Cancelled,
+}
+
+impl std::fmt::Display for PoseRenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Camera(error) => write!(f, "the camera is not valid: {error}"),
+            Self::Material(error) => write!(f, "the material cannot be prepared: {error}"),
+            Self::Cancelled => f.write_str("the render was cancelled"),
+        }
     }
-    finish_view(job.size, &accum, job.spp)
+}
+
+impl std::error::Error for PoseRenderError {}
+
+impl From<CameraError> for PoseRenderError {
+    fn from(error: CameraError) -> Self {
+        Self::Camera(error)
+    }
+}
+
+impl From<PreparedMaterialError> for PoseRenderError {
+    fn from(error: PreparedMaterialError) -> Self {
+        Self::Material(error)
+    }
+}
+
+/// The stone and material a pose render draws ([`render_rgba_at_pose`],
+/// [`render_rgba_at_pose_ray`]): one value instead of a long argument list.
+#[derive(Clone, Copy)]
+pub struct PoseScene<'a> {
+    /// Facet planes of the stone.
+    pub planes: &'a [GpuFacetPlane],
+    /// The concave tools cut into `planes`, empty for a planar stone.
+    pub tools: &'a [ToolPrimitive],
+    /// The planes the design frosts (ascending indices into `planes`), empty for none.
+    pub frosted: &'a [u32],
+    /// Whether the girdle band is frosted as well (`render_effects.girdle_frosted`).
+    pub girdle_frosted: bool,
+    /// Gem material the stone is rendered with.
+    pub material: &'a GemMaterial,
+    /// The design's render effects (inclusions, structure, surface finish, abraded edge);
+    /// `None` for a plain stone. Ray-Traced draws only their ground facets.
+    pub effects: Option<&'a SceneEffects>,
+    /// The material's physics color data; Ray-Traced refuses a material that has some.
+    pub physics_color: Option<&'a Arc<Fluorescence>>,
+}
+
+/// The stone of a job, as a pose render takes it.
+const fn pose_scene_of<'a>(job: &PreviewJob<'a>) -> PoseScene<'a> {
+    PoseScene {
+        planes: job.planes,
+        tools: job.tools,
+        frosted: job.frosted,
+        girdle_frosted: job.girdle_frosted,
+        material: job.material,
+        // As in the live Ray-Traced view: ground facets are drawn, the rest of the effects
+        // is left out, and a material with physics color data is refused.
+        effects: Some(job.effects),
+        physics_color: job.physics_color,
+    }
 }
 
 /// Renders `planes` minus the concave `tools` in `material` on the CPU at an arbitrary
@@ -509,371 +698,52 @@ pub fn render_view(job: &PreviewJob<'_>, view: PreviewView, gpu: &GpuBackend) ->
 /// `Camera::new`'s convention -- the same one the solid rasterizer projects with,
 /// so a traced frame lines up with the solid frame rendered at the same pose.
 ///
-/// CPU only ([`export_thread::batch::render_batch`], the tracer [`render_view`]
-/// falls back to): the compare window must never compete with the live viewport for
-/// the shared GPU adapter. A zero `size` component returns an empty buffer.
+/// CPU only ([`export_thread::batch::render_batch_with_threads`], the tracer [`render_view`]
+/// runs): the compare window must never compete with the live viewport for
+/// the shared GPU adapter. A zero `size` component returns an empty buffer. The picture stands
+/// on the backdrop of `optics`.
 /// `frosted` lists the planes the design frosts (indices into `planes`, ascending), traced
 /// `Frosted` like the live viewport and the exports do; empty for a design without frosting.
-#[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the pose render's seven parameters plus the frosted planes; a bundling struct would only rename them"
-)]
+/// `girdle_frosted` frosts the girdle band as well (the design's own
+/// `render_effects.girdle_frosted`, as the live viewport and the exports read it).
+///
+/// # Errors
+///
+/// [`PoseRenderError::Camera`] when `camera_pose` does not make a camera,
+/// [`PoseRenderError::Material`] when `material` cannot be prepared for the tracer,
+/// [`PoseRenderError::Cancelled`] when `stop` (asked before every sample) said `true`.
 pub fn render_rgba_at_pose(
-    planes: &[GpuFacetPlane],
-    tools: &[ToolPrimitive],
-    frosted: &[u32],
-    material: &GemMaterial,
+    stone: &PoseScene<'_>,
     camera_pose: (f32, f32, f32, f32),
     size: (u32, u32),
     spp: u32,
     max_bounces: u32,
-) -> Vec<u8> {
+    optics: PreviewOptics,
+    stop: StopCheck<'_>,
+) -> Result<(Vec<u8>, FrameSolveReport), PoseRenderError> {
     let (width, height) = size;
     if width == 0 || height == 0 {
-        return Vec::new();
+        return Ok((Vec::new(), FrameSolveReport::default()));
     }
-    let (yaw, pitch, distance, roll) = camera_pose;
     let spp = spp.max(1);
-    let scene = SceneSnapshot {
-        camera_roll: roll,
-        // The compare window frames its stones centred.
-        camera_pan: [0.0, 0.0],
-        stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        optical_diagnostics: None,
-        yaw,
-        pitch,
-        distance,
-        light_yaw: PREVIEW_LIGHT_YAW,
-        light_pitch: PREVIEW_LIGHT_PITCH,
-        material: material.clone(),
-        lighting_preset: PREVIEW_LIGHTING_PRESET,
-        max_bounces,
-        exposure: PREVIEW_EXPOSURE,
-        backdrop: preview_backdrop(),
-        active_planes: planes.to_vec(),
-        // The compare window's concave tools (grooves, dimples), empty for a planar
-        // stone (see `gui::editor::compare`).
-        tools: tools.to_vec(),
-        fluorescence: Arc::default(),
-        // Every facet Polished (the analytic studio rig, as `render_view`'s own snapshot) except
-        // the planes the design frosts; empty when it frosts none.
-        facet_finishes: pleochroma::geometry::facet_finishes_with_frosted(planes, false, frosted),
-        env_map: None,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        surface_glare: PREVIEW_SURFACE_GLARE,
-        head_shadow_deg: PREVIEW_HEAD_SHADOW_DEG,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        stone_closed: true,
-        effects: SceneEffects::default(),
-    };
-    let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG).with_roll(roll);
+    let scene = studio_scene(stone, camera_pose, max_bounces, optics);
+    let camera = scene_camera(&scene)?;
     let mut accum = vec![Vec3::ZERO; (width as usize) * (height as usize)];
-    export_thread::batch::render_batch(width, height, spp, 0, &camera, &scene, &mut accum);
-    tonemap_to_rgba(&accum, 1.0 / spp as f32)
-}
-
-/// The request id of every preview remote dispatch. Each dispatch opens its own one-shot
-/// connection ([`remote_render::spawn_remote_render`]), so no request is pipelined behind
-/// another on the same socket.
-const PREVIEW_REQUEST_ID: u32 = 1;
-
-/// The environment every catalogue thumbnail is rendered under: always the analytic
-/// studio rig (see `render_view`'s `env_map: None`), never an HDR map.
-const PREVIEW_ENV_MAP: Option<&Arc<EnvironmentMap>> = None;
-
-/// The remote counterpart of [`render_view`]: dispatches `job`'s view as one
-/// `RenderRequest` covering the whole `job.spp` budget in a single request (a preview
-/// is small enough to never need an export's batched-request chunking) against
-/// `worker`, blocking until it finishes, fails, or `cancel` is observed.
-///
-/// Returns an error on any kind of shortfall -- connection failure, worker rejection,
-/// cancellation, a missed progress/wall deadline, or fewer samples than asked for -- so
-/// `gui::batch::preview`'s remote lane can decide what's next: under
-/// `LiveComputeTarget::Both` it requeues the item for a guaranteed local retry via
-/// [`render_view`]; under `RemoteOnly` the failure is final and surfaced. A partial remote
-/// result is discarded and the whole image retraced locally: a preview is cheap to redo,
-/// unlike an export, which keeps the worker's partial samples.
-///
-/// Every shortfall comes back as a [`RemoteShortfall`] naming the reason. Deadlines: the wait
-/// gives up (after sending a `CANCEL` and allowing [`PREVIEW_CANCEL_ACK_WAIT`] for its
-/// acknowledgement) when the reported `samples_done` has not advanced for
-/// [`PREVIEW_PROGRESS_STALL`], or the request has run past
-/// [`PREVIEW_REMOTE_MAX_WALL`].
-///
-/// Deadlines are needed because the transport's own liveness rule is silence-based and a
-/// coordinator heartbeats every couple of seconds whether or not its tracer advances: a
-/// wedged remote would otherwise park the batch's remote lane on one item forever, and a
-/// Cancel could never complete either. Every shortfall is logged at `warn!` with the
-/// view, so a failing remote shows in `pleochroma-cut.log`.
-///
-/// # Errors
-///
-/// A [`RemoteShortfall`] naming why no image was produced: a refused, failed or
-/// unsupported request, a cancel, a missed deadline, a disconnected update channel, a
-/// short sample count, or a PNG encode failure.
-pub fn render_view_remote_checked(
-    job: &PreviewJob<'_>,
-    view: PreviewView,
-    worker: &WorkerSettings,
-    cancel: &AtomicBool,
-) -> Result<Vec<u8>, RemoteShortfall> {
-    let result = dispatch_remote_view(job, view, worker, cancel);
-    if let Err(shortfall) = &result {
-        tracing::warn!(?view, %shortfall, "remote preview render fell short");
+    let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    let lost = export_thread::batch::render_batch_with_threads(
+        (width, height),
+        spp,
+        0,
+        &camera,
+        &scene,
+        &mut accum,
+        (threads, stop),
+    )?;
+    if stop() {
+        return Err(PoseRenderError::Cancelled);
     }
-    result
-}
-
-/// The scene a remote worker traces for `job`'s `view` -- the same lighting, camera and
-/// backdrop [`render_view`] uses locally, shared by the single-request path and the
-/// batch path ([`remote_batch_item`]).
-fn remote_scene(job: &PreviewJob<'_>, view: PreviewView) -> SceneState {
-    // The material's own inclusions are not in its serde bytes; they ride in the record, as
-    // `scene_snapshot` sends them. The plain Ray-Traced engine ignores the record.
-    let mut effects = job.effects.clone();
-    if !job.engine.is_ray() {
-        effects.material_inclusions =
-            pleochroma_net::scene::material_inclusions::MaterialInclusions::of_material(
-                job.material,
-            );
-    }
-    SceneState {
-        engine: job.engine,
-        width: job.size,
-        height: job.size,
-        yaw: PREVIEW_YAW,
-        camera_roll: 0.0,
-        // Centred, as `render_view` traces it locally.
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        // Thumbnails are lit by the studio rig, so there is no map to turn.
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::default_estimator(),
-        pitch: view.pitch(),
-        distance: solid::preview_distance(job.planes),
-        light_yaw: PREVIEW_LIGHT_YAW,
-        light_pitch: PREVIEW_LIGHT_PITCH,
-        exposure: PREVIEW_EXPOSURE,
-        max_bounces: job.max_bounces,
-        lighting_preset: PREVIEW_LIGHTING_PRESET,
-        material: job.material.clone(),
-        planes: job.planes.to_vec(),
-        girdle_frosted: false,
-        backdrop: preview_backdrop(),
-        environment: pleochroma_net::scene::SceneEnvironment::Studio,
-        surface_glare: PREVIEW_SURFACE_GLARE,
-        tools: job.tools.to_vec(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: PREVIEW_HEAD_SHADOW_DEG,
-        frosted_planes: job.frosted.to_vec(),
-        effects,
-    }
-}
-
-/// One picture of a `BatchRenderRequest`: `job`'s `view` over the whole
-/// `job.spp` budget, answered by the worker with a finished PNG. `item_id` is the item's
-/// index within its batch.
-///
-/// # Errors
-///
-/// [`RemoteShortfall::Failed`] when the shared remote-render rule refuses (never, for the
-/// studio-lit catalogue thumbnails).
-pub fn remote_batch_item(
-    item_id: u32,
-    job: &PreviewJob<'_>,
-    view: PreviewView,
-) -> Result<pleochroma_net::messages::BatchItem, RemoteShortfall> {
-    if let Err(refusal) = remote_can_render(PREVIEW_ENV_MAP, false) {
-        return Err(RemoteShortfall::Failed(format!(
-            "remote render refused: {refusal:?}"
-        )));
-    }
-    Ok(pleochroma_net::messages::BatchItem {
-        item_id,
-        scene: remote_scene(job, view),
-        first_sample: 0,
-        samples: job.spp,
-        width: job.size,
-        height: job.size,
-    })
-}
-
-/// The body of [`render_view_remote_checked`], separated so the single `warn!` covers
-/// every early return.
-fn dispatch_remote_view(
-    job: &PreviewJob<'_>,
-    view: PreviewView,
-    worker: &WorkerSettings,
-    cancel: &AtomicBool,
-) -> Result<Vec<u8>, RemoteShortfall> {
-    // The shared remote-render rule (`bridge::remote::guard`). Catalogue thumbnails
-    // always use the analytic studio rig -- `render_view`'s snapshot hard-codes
-    // `env_map: None` -- so this never refuses today; it is asked anyway so a future
-    // per-design environment cannot silently start mixing lighting between the local
-    // and remote lanes of a batch.
-    if let Err(refusal) = remote_can_render(PREVIEW_ENV_MAP, false) {
-        return Err(RemoteShortfall::Failed(format!(
-            "remote render refused: {refusal:?}"
-        )));
-    }
-    let scene = remote_scene(job, view);
-    let accumulator = Arc::new(Mutex::new(Accumulator::new(job.size, job.size)));
-    let (tx, rx) = mpsc::channel::<RemoteUpdate>();
-    let handle = remote_render::spawn_remote_render(
-        RemoteRenderRequest {
-            worker: worker.clone(),
-            request_id: PREVIEW_REQUEST_ID,
-            scene,
-            first_sample: 0,
-            samples: job.spp,
-            width: job.size,
-            height: job.size,
-            intent: pleochroma_net::messages::RequestIntent::Batch,
-            display_only: false,
-        },
-        Arc::clone(&accumulator),
-        move |update| {
-            let _ = tx.send(update);
-        },
-    );
-
-    wait_for_remote(&rx, &handle, cancel)?;
-
-    let acc = accumulator
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let done = acc.samples_done();
-    if done < job.spp {
-        return Err(RemoteShortfall::ShortSamples {
-            done,
-            wanted: job.spp,
-        });
-    }
-    let png =
-        pleochroma::render_setup::encode_preview_png(job.size, job.size, acc.buffer(), job.spp);
-    drop(acc);
-    png.ok_or_else(|| RemoteShortfall::Failed("could not encode the preview PNG".to_owned()))
-}
-
-/// What one [`RemoteUpdate`] means for the wait in [`wait_for_remote`].
-enum Step {
-    /// The request ended: `Ok` for a completed `Done`, `Err` for everything else terminal.
-    Terminal(Result<(), RemoteShortfall>),
-    /// A `samples_done` report to feed the [`ProgressWatch`].
-    Progress(u32),
-    /// The remote is building its shader cache: alive, so the stall clock restarts.
-    Preparing,
-    /// Nothing the wait acts on (connection notices, preview frames, capability news).
-    Ignore,
-}
-
-/// Sorts one update into a [`Step`]. Only `Progress` and `Frame` carry a `samples_done`
-/// worth watching: a `DisplayFrame` repeats a count the preceding `Frame` already
-/// reported, and a `Preview` carries none.
-fn classify(update: RemoteUpdate) -> Step {
-    match update {
-        RemoteUpdate::Done {
-            cancelled: true, ..
-        } => Step::Terminal(Err(RemoteShortfall::Cancelled)),
-        RemoteUpdate::Done {
-            cancelled: false, ..
-        } => Step::Terminal(Ok(())),
-        RemoteUpdate::Failed { message, .. } => {
-            Step::Terminal(Err(RemoteShortfall::Failed(message)))
-        }
-        RemoteUpdate::Unsupported { message, .. } => {
-            Step::Terminal(Err(RemoteShortfall::Unsupported(message)))
-        }
-        RemoteUpdate::Progress { samples_done, .. } | RemoteUpdate::Frame { samples_done, .. } => {
-            Step::Progress(samples_done)
-        }
-        RemoteUpdate::Preparing { .. } => Step::Preparing,
-        RemoteUpdate::Connected { .. }
-        | RemoteUpdate::Preview { .. }
-        | RemoteUpdate::DisplayFrame { .. }
-        | RemoteUpdate::FinalImage { .. }
-        | RemoteUpdate::CapabilityChanged { .. } => Step::Ignore,
-    }
-}
-
-/// Blocks until the remote request reaches a terminal update, forwarding `cancel` as a
-/// `CANCEL` and enforcing the progress-stall and wall-clock deadlines. On a deadline the
-/// request is cancelled and given [`PREVIEW_CANCEL_ACK_WAIT`] to acknowledge before the
-/// shortfall is returned; a batch Cancel gets the same bound, so a wedged remote cannot
-/// keep Cancel from completing.
-fn wait_for_remote(
-    rx: &mpsc::Receiver<RemoteUpdate>,
-    handle: &RemoteRenderHandle,
-    cancel: &AtomicBool,
-) -> Result<(), RemoteShortfall> {
-    let mut watch = ProgressWatch::new(Instant::now());
-    let mut cancelled_at: Option<Instant> = None;
-    loop {
-        if cancelled_at.is_none() && cancel.load(Ordering::Relaxed) {
-            handle.cancel();
-            cancelled_at = Some(Instant::now());
-        }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(update) => match classify(update) {
-                Step::Terminal(outcome) => return outcome,
-                Step::Progress(samples_done) => watch.observe(samples_done, Instant::now()),
-                Step::Preparing => watch.preparing(Instant::now()),
-                Step::Ignore => {}
-            },
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Err(RemoteShortfall::Disconnected),
-        }
-        let now = Instant::now();
-        if cancelled_at.is_some_and(|at| now.duration_since(at) > PREVIEW_CANCEL_ACK_WAIT) {
-            return Err(RemoteShortfall::Cancelled);
-        }
-        if let Some(shortfall) = watch.verdict(now, PREVIEW_PROGRESS_STALL, PREVIEW_REMOTE_MAX_WALL)
-        {
-            handle.cancel();
-            await_cancel_ack(rx);
-            return Err(shortfall);
-        }
-    }
-}
-
-/// Waits at most [`PREVIEW_CANCEL_ACK_WAIT`] for any terminal update after a `CANCEL`
-/// was sent, discarding it -- the caller already knows why it gave up. Returns early when
-/// the update channel closes, which means the one-shot thread has ended too.
-fn await_cancel_ack(rx: &mpsc::Receiver<RemoteUpdate>) {
-    let deadline = Instant::now() + PREVIEW_CANCEL_ACK_WAIT;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return;
-        }
-        match rx.recv_timeout(remaining) {
-            Ok(update) => {
-                if matches!(classify(update), Step::Terminal(_)) {
-                    return;
-                }
-            }
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
-        }
-    }
-}
-
-/// PNG-encodes `rgba` (`width * height * 4` bytes) into memory. The preview path's
-/// counterpart of the `Srgb` branch of `export_thread::tonemap_png`, without an ICC profile or
-/// file I/O: a cached preview is always sRGB and is stored as bytes, never written to a path.
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
-    let mut bytes = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
-        .ok()?;
-    Some(bytes)
+    Ok((tonemap_to_rgba(&accum, 1.0 / spp as f32), lost))
 }
 
 #[cfg(test)]
-#[path = "preview_render_tests.rs"]
 mod tests;

@@ -6,7 +6,7 @@
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/tourmaline/elbaite_usakos_yellow.a; downloaded 2026-10-27; wavelengths sorted ascending, duplicate wavelengths dropped, rows above 1300 nm dropped, values unchanged
 # caltech_header: Elbaite, Usakos Mine, Namibia, very pale yellow crystal | 5.353 mm, E perp c
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech
-# note: very pale; original 271.7-1103.8 nm; written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md)
+# note: very pale; original 271.7-1103.8 nm; written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md). Baseline and reflection calibration are unavailable. Signed recorded absorbance is preserved; absolute physical absorption from these traces is unsupported.
 lambda_nm,A
 271.66,0.1300
 272.26,0.1391

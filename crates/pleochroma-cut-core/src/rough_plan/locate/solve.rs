@@ -197,3 +197,43 @@ pub(super) fn levenberg_marquardt(
         stop,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{LmStop, levenberg_marquardt};
+
+    /// `LmFit::stop` tells a cap from convergence, a missing descent and a bad start.
+    #[test]
+    fn the_stop_reason_tells_a_cap_from_convergence() {
+        let steps = [1e-3];
+        let line = |p: &[f64]| vec![p[0] - 3.0];
+        let done = levenberg_marquardt(&[0.0], &steps, 100, &line);
+        assert_eq!(done.stop, LmStop::Converged);
+        assert!((done.params[0] - 3.0).abs() < 1e-6);
+        let cut = levenberg_marquardt(&[0.0], &steps, 1, &line);
+        assert_eq!(cut.stop, LmStop::IterationCap);
+        assert_eq!(cut.iterations, 1);
+        // A residual that does not depend on the parameter has no descent direction.
+        let flat = levenberg_marquardt(&[0.0], &steps, 100, &|_| vec![1.0]);
+        assert_eq!(flat.stop, LmStop::NoDescent);
+        let broken = levenberg_marquardt(&[0.0], &steps, 100, &|_| vec![f64::NAN]);
+        assert_eq!(broken.stop, LmStop::NonFinite);
+        assert_eq!(broken.iterations, 0);
+    }
+
+    /// After a rejected try the unchanged Jacobian is reused: a run that only rejects
+    /// evaluates the residuals once at the start, twice for the one central-difference column,
+    /// and once per try (the old loop repeated the two column evaluations in every try).
+    #[test]
+    fn a_rejected_try_reuses_the_jacobian() {
+        let calls = std::cell::Cell::new(0_usize);
+        let flat = |_: &[f64]| {
+            calls.set(calls.get() + 1);
+            vec![1.0]
+        };
+        let fit = levenberg_marquardt(&[0.0], &[1e-3], 100, &flat);
+        assert_eq!(fit.stop, LmStop::NoDescent);
+        assert!(fit.iterations > 5, "{} tries", fit.iterations);
+        assert_eq!(calls.get(), 1 + 2 + fit.iterations);
+    }
+}

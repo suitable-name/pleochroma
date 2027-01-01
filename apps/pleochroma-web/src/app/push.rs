@@ -6,10 +6,11 @@
 
 use super::{
     Ctx,
-    settings::{lighting_options, material_options},
+    settings::lighting_options,
     state::{SolveState, WebApp},
 };
 use crate::{AppModel, AppWindow, RenderModel};
+use pleochroma::optics::raytracer::camera::FACE_UP_PITCH;
 use slint::{ComponentHandle, ModelRc, SharedString, TimerMode, VecModel};
 use std::{rc::Rc, time::Duration};
 
@@ -59,18 +60,14 @@ pub fn push_all(ui: &AppWindow, app: &WebApp) {
 /// the HDR name and the surface-glare slider.
 pub fn push_settings(ui: &AppWindow, app: &WebApp) {
     let model = ui.global::<AppModel>();
-    let materials = material_options(&app.custom_materials);
-    let material_index = materials
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case(&app.settings.material))
-        .unwrap_or(0);
-    model.set_material_options(string_model(materials));
-    model.set_material_index(i32::try_from(material_index).unwrap_or(i32::MAX));
+    crate::render::live::header_material::push(ui, app);
     model.set_lighting_options(string_model(lighting_options()));
     model.set_lighting_index(app.settings.lighting_preset().index());
     model.set_view_tab(app.settings.view_tab);
     model.set_yaw(app.view.yaw);
     model.set_pitch(app.view.pitch);
+    // The orbit drag's stops: table-up and table-down.
+    model.set_pitch_limit(FACE_UP_PITCH);
     model.set_distance(app.view.distance);
     model.set_hdr_name(
         app.hdr
@@ -83,7 +80,8 @@ pub fn push_settings(ui: &AppWindow, app: &WebApp) {
         .set_surface_glare_percent(app.settings.surface_glare_percent());
 }
 
-/// The design summary: presence, name, source, dirty marker, tier count, undo/redo.
+/// The design summary: presence, name, source, dirty marker, tier count, undo/redo. A changed
+/// open design (or another one) also starts the Variants view's page over (`editor::variants`).
 pub fn push_design(ui: &AppWindow, app: &WebApp) {
     let model = ui.global::<AppModel>();
     let Some(design) = &app.design else {
@@ -95,6 +93,7 @@ pub fn push_design(ui: &AppWindow, app: &WebApp) {
         model.set_tier_count(0);
         model.set_can_undo(false);
         model.set_can_redo(false);
+        crate::editor::variants::design_changed(ui, app);
         return;
     };
     model.set_has_design(true);
@@ -103,8 +102,9 @@ pub fn push_design(ui: &AppWindow, app: &WebApp) {
     model.set_design_info(design.info_text().into());
     model.set_is_dirty(design.session.is_dirty());
     model.set_tier_count(i32::try_from(design.session.design.tiers.len()).unwrap_or(i32::MAX));
-    model.set_can_undo(design.session.history.can_undo());
-    model.set_can_redo(design.session.history.can_redo());
+    model.set_can_undo(design.session.history().can_undo());
+    model.set_can_redo(design.session.history().can_redo());
+    crate::editor::variants::design_changed(ui, app);
 }
 
 /// The solve status line (and whether it describes a problem).

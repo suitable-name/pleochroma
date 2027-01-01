@@ -55,4 +55,10 @@ fn main() {
         echo_bands(i, 1u);
         echo_bands(i, 2u);
     }
+    for (var s: u32 = 0u; s < 24u; s = s + 1u) {
+        zone_out.sides[s] = zone_in.sides[s];
+    }
+    for (var g: u32 = 0u; g < ZONE_GL_POINTS; g = g + 1u) {
+        zone_out.gauss[g] = zone_in.gauss[g];
+    }
 }

@@ -9,7 +9,7 @@ use pleochroma::{
     geometry::cuts::StandardGemCuts,
     optics::{
         materials::GemMaterial,
-        raytracer::{LightingPreset, Ray, hash_u32, trace_spectral_ray},
+        raytracer::{LightingPreset, Ray, TraceRay, hash_u32, trace_spectral_ray},
     },
 };
 
@@ -82,13 +82,15 @@ fn paired_difference_stats(seeds: u32) -> [(f64, f64); 3] {
     };
     let trace = |material: &GemMaterial, seed: u32| {
         trace_spectral_ray(
-            ray,
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+                rng_seed: seed,
+                hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+            },
             &planes,
             material,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
             None,
         )
     };
@@ -137,26 +139,15 @@ fn test_birefringence_splits_produce_measurable_difference_zircon_vs_flat() {
     let mut sum_flat = Vec3::ZERO;
     for i in 0..samples {
         let seed = paired_seed(i);
-        sum_birefringent += trace_spectral_ray(
-            ray,
-            &planes,
-            &zircon,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
-        sum_flat += trace_spectral_ray(
-            ray,
-            &planes,
-            &zircon_flat,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
+        let trace_ray = TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+            rng_seed: seed,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+        };
+        sum_birefringent += trace_spectral_ray(trace_ray, &planes, &zircon, None);
+        sum_flat += trace_spectral_ray(trace_ray, &planes, &zircon_flat, None);
     }
     let avg_birefringent = sum_birefringent / samples as f32;
     let avg_flat = sum_flat / samples as f32;
@@ -178,11 +169,11 @@ fn test_birefringence_splits_produce_measurable_difference_zircon_vs_flat() {
     // The bound has two parts. `4 * std_err` is the sampling noise of the mean over these seeds.
     // `3e-3` is the shift allowed on top of it: the two materials are different stones, so their
     // expected renders need not agree exactly, and a run cannot exclude a true shift of about
-    // that size. The run of 2026-11-11 measured X +8.4e-4, Y +6.3e-4 and Z -4.9e-5 with standard
+    // that size. A run measured X +8.4e-4, Y +6.3e-4 and Z -4.9e-5 with standard
     // errors of 1.0e-3, 1.1e-3 and 2.0e-3, so the bound is near 7e-3, 7e-3 and 1.1e-2.
     //
-    // The `3e-3` is not derived. It is the upper bound the 64-sample difference had until that
-    // round (about eight times the 3.7e-4 measured then), kept as the allowance. So this is a
+    // The `3e-3` is not derived. It is an upper bound on the 64-sample difference (about eight
+    // times a measured 3.7e-4), kept as the allowance. So this is a
     // coarse guard against a large shift; the slab test named above checks the physics itself.
     for (tag, (mean, std_dev)) in ["X", "Y", "Z"]
         .into_iter()
@@ -220,13 +211,15 @@ fn zircon_vs_flat_difference_by_sample() {
     };
     let trace = |material: &GemMaterial, seed: u32| {
         trace_spectral_ray(
-            ray,
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+                rng_seed: seed,
+                hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+            },
             &planes,
             material,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
             None,
         )
     };
@@ -288,26 +281,15 @@ fn test_cubic_material_ignores_birefringence_delta_bit_identical() {
     };
 
     for seed in [1337u32, 42, 999, 7] {
-        let xyz_a = trace_spectral_ray(
-            ray,
-            &planes,
-            &diamond,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
-        let xyz_b = trace_spectral_ray(
-            ray,
-            &planes,
-            &diamond_spurious_biref,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
+        let trace_ray = TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+            rng_seed: seed,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+        };
+        let xyz_a = trace_spectral_ray(trace_ray, &planes, &diamond, None);
+        let xyz_b = trace_spectral_ray(trace_ray, &planes, &diamond_spurious_biref, None);
         assert_eq!(
             xyz_a, xyz_b,
             "Cubic material rendering must be bit-identical regardless of birefringence_delta (seed={seed})"
@@ -338,13 +320,15 @@ fn test_non_dispersive_custom_material_renders_stably_under_spectral_mis() {
 
     for seed in [1u32, 2, 3, 100, 4242] {
         let xyz = trace_spectral_ray(
-            ray,
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+                rng_seed: seed,
+                hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+            },
             &planes,
             &flat,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
             None,
         );
         assert!(

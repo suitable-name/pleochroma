@@ -7,7 +7,10 @@
 use super::{
     clip::{CLASS_PARTIAL, ClippedTable},
     ctx::ShapedCtx,
-    dp::{plan_shaped_for_order, solve_order},
+    dp::{
+        ShapedAltParams, better_of_free_and_capped, plan_shaped_alternatives,
+        plan_shaped_for_order, solve_order,
+    },
     dp_capped::solve_order_capped,
     grid::ShapedGrid,
     tests::corner_cut_model,
@@ -18,8 +21,8 @@ use super::{
     uniform::shaped_uniform_layouts,
 };
 use crate::rough_plan::{
-    Axis, BoxFace, CandidateDesign, CutOrder, DesignHull, NEG, PlanInput, PlanProgress,
-    PlanSettings, RoughBase, RoughCut, RoughLayout, RoughModel, pareto_front, plan,
+    Axis, BoxFace, CandidateDesign, CutOrder, CutPlan, DesignHull, NEG, PlanInput, PlanProgress,
+    PlanSettings, RoughBase, RoughCut, RoughLayout, RoughModel, Valuer, pareto_front, plan,
     plan_with_piece_cap,
     shape::mesh_fixture::box_hull,
     tests::{Lcg, box_design, close, random_designs, settings_with},
@@ -179,6 +182,7 @@ fn the_capped_shaped_dp_equals_brute_force_on_cut_roughs() {
     assert!(partial > 0, "the cuts must leave partial pieces");
 }
 
+/// A capped order never returns less volume than its count DP builds.
 #[test]
 fn a_capped_order_never_returns_less_than_the_count_dp_builds() {
     let settings = settings_with(3, 0.3, 0.2, 0.5);
@@ -218,6 +222,32 @@ fn a_capped_order_never_returns_less_than_the_count_dp_builds() {
         }
     }
     assert!(checked > 0);
+}
+
+fn layout_worth(volume: f64) -> RoughLayout {
+    RoughLayout {
+        cut_order: CutOrder::ALL[0],
+        stones: Vec::new(),
+        cut_plan: CutPlan { slabs: Vec::new() },
+        total_carat: 0.0,
+        total_volume_mm3: volume,
+        yield_fraction: 0.0,
+        exact_fit: false,
+    }
+}
+
+/// A free layout the fitter left worth less (75 against the 90 of the count DP's tree)
+/// gives way to the count DP's layouts; it keeps a tie and a lead.
+#[test]
+fn a_free_layout_worth_less_than_the_count_dp_gives_way_to_it() {
+    let valuer = Valuer::default();
+    let pick = |free: f64, capped: f64| {
+        let (free, capped) = (vec![layout_worth(free)], vec![layout_worth(capped)]);
+        better_of_free_and_capped(free, capped, 3, &valuer)
+    };
+    assert_eq!(pick(75.0, 90.0), vec![layout_worth(90.0)]);
+    assert_eq!(pick(90.0, 90.0), vec![layout_worth(90.0)]);
+    assert_eq!(pick(95.0, 90.0), vec![layout_worth(95.0)]);
 }
 
 #[test]
@@ -300,6 +330,8 @@ fn the_capped_shaped_dp_ticks_and_cancels() {
     assert!(binding_orders > 0, "no order held more than one piece");
 }
 
+/// The uniform pass drops a built layout past the stone cap (a merge of leading empty
+/// cells can raise the built count above the scored one), so no layout exceeds the cap.
 #[test]
 fn the_shaped_uniform_pass_keeps_the_stone_cap() {
     let free = settings_with(1, 0.3, 0.2, 1.0);
@@ -356,6 +388,8 @@ fn the_shaped_uniform_pass_keeps_the_stone_cap() {
     assert!(layouts.iter().all(|l| l.stone_count() <= 3));
 }
 
+/// The stone cap's effect on the plan's list does not depend on the resolution, so it
+/// runs on a small table.
 #[test]
 fn a_stone_cap_bounds_every_shaped_layout_and_a_loose_cap_changes_nothing() {
     let model = chamfered_bar();
@@ -399,6 +433,9 @@ fn a_stone_cap_bounds_every_shaped_layout_and_a_loose_cap_changes_nothing() {
     assert_eq!(run(99), free);
 }
 
+/// The layout of a stone cap is not "free layout within the cap": a binding cap is
+/// solved by the count DP, and every round of the alternatives goes through the same
+/// `plan_shaped_for_order`, so `ShapedAltParams::settings` carries the cap into each round.
 #[test]
 fn the_capped_shaped_dp_beats_a_truncated_uncapped_layout_on_every_order() {
     // 20 x 10 x 10 mm, no kerf or allowance, on a grid of 5 mm cells: two cubes of 10 mm
@@ -446,6 +483,79 @@ fn the_capped_shaped_dp_beats_a_truncated_uncapped_layout_on_every_order() {
             capped[0].total_volume_mm3
         );
         assert!(capped[0].total_volume_mm3 > truncated, "{order}");
+    }
+}
+
+/// The stone cap binds every round of `plan_shaped_alternatives`, not only the
+/// baseline: on a 40 x 10 x 10 mm block the free alternatives round (the cube design dropped, the
+/// bar left) lays out two bars, so a cap of one stone must give a round of one stone, from the
+/// free baseline and from the capped one alike.
+#[test]
+fn a_stone_cap_binds_every_round_of_the_shaped_alternatives() {
+    let free = settings_with(2, 0.0, 0.0, 0.01);
+    let one_stone = PlanSettings {
+        max_stones: 1,
+        ..free
+    };
+    let model = RoughModel::new(
+        RoughBase::Block {
+            x_mm: 40.0,
+            y_mm: 10.0,
+            z_mm: 10.0,
+        },
+        Vec::new(),
+    );
+    let designs = cube_and_bar();
+    let front = pareto_front(&designs);
+    let ctx = ShapedCtx::new(&model, &free).expect("ctx");
+    let grid = grid_with_cells(&ctx, &free, [8, 2, 2]);
+    let table = clipped_for(&ctx, &grid, &front, &free);
+    let order = CutOrder::ALL[0];
+    let baseline = |settings: &PlanSettings| {
+        plan_shaped_for_order(&grid, &table, &ctx, &front, order, settings, &mut |_| true)
+            .expect("not cancelled")
+            .remove(0)
+    };
+    let alternatives = |best: &RoughLayout, settings: &PlanSettings| {
+        let params = ShapedAltParams {
+            grid: &grid,
+            classes: &table.classes,
+            ctx: &ctx,
+            all_designs: &designs,
+            best,
+            settings,
+            lanes: 1,
+        };
+        plan_shaped_alternatives(&params, &mut |_| true).expect("not cancelled")
+    };
+
+    // Without a cap the round of the alternatives holds a layout of two bars.
+    let free_best = baseline(&free);
+    assert!(
+        free_best.stone_count() > 2,
+        "{} stones",
+        free_best.stone_count()
+    );
+    let free_groups = alternatives(&free_best, &free);
+    assert_ne!(free_groups.len(), 0);
+    assert!(
+        free_groups[0]
+            .layouts
+            .iter()
+            .any(|layout| layout.stone_count() > 1),
+        "the free round lays out more than one stone, so the cap has something to bind"
+    );
+
+    // With the cap every layout of every round holds one stone at most.
+    for best in [&free_best, &baseline(&one_stone)] {
+        let groups = alternatives(best, &one_stone);
+        assert_ne!(groups.len(), 0);
+        for group in &groups {
+            assert_ne!(group.layouts.len(), 0);
+            for layout in &group.layouts {
+                assert!(layout.stone_count() <= 1, "{} stones", layout.stone_count());
+            }
+        }
     }
 }
 
@@ -560,6 +670,8 @@ fn both_caps_on_a_shaped_rough() {
     }
 }
 
+/// A whole plan of a cylinder with a stone cap, on a small table: the bound holds on any
+/// grid.
 #[test]
 fn a_stone_cap_bounds_every_layout_of_a_cylinder() {
     let model = RoughModel::new(

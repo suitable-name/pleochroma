@@ -1,21 +1,11 @@
 //! Tests for the orientation a cutting plan carries: the sentence, the rule and Reason of a stone
 //! the Rough Planner handed over, and a custom material's own default axis.
 
-use super::{CuttingPlan, build_plan, build_plan_with_default};
-use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta};
-
-fn round_brilliant() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
-}
-
-fn plan_of(design: &Design) -> CuttingPlan {
-    let solved = design.solve().expect("every flat tier solves");
-    build_plan(design, &solved, &[]).expect("a design with tiers has a plan")
-}
+use super::{
+    build_plan, build_plan_with_default,
+    tests_support::{plan_of, round_brilliant},
+};
+use pleochroma_cut_core::Design;
 
 /// A sapphire round brilliant with its Crystal Axis set to `tilt` / `azimuth`.
 fn oriented_sapphire(tilt: f64, azimuth: f64) -> Design {

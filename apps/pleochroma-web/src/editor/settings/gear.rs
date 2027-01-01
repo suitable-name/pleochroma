@@ -10,11 +10,11 @@ use crate::{
         Ctx,
         push::{MessageKind, show_message},
     },
-    editor::{edit::Dirty, inspector::finish},
+    editor::{edit::Dirty, inspector::finish, new_design::string_model},
 };
 use pleochroma_cut_core::{Edit, RemapRounding};
 use pleochroma_editor::material::{
-    gear_choice_to_teeth, gear_index_from_teeth, gear_remap_preview,
+    gear_choice_to_teeth, gear_index_from_teeth, gear_option_labels, gear_remap_preview,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::RefCell;
@@ -34,30 +34,38 @@ thread_local! {
     static PENDING: RefCell<Option<PendingRemap>> = const { RefCell::new(None) };
 }
 
-/// Pushes the preview rows of `pending` against the current design.
-fn push_rows(ctx: &Ctx, model: &DesignSettingsModel<'_>, pending: &PendingRemap) {
-    let rows: Vec<GearRemapRow> = ctx
-        .state
-        .borrow()
-        .design
-        .as_ref()
-        .map_or_else(Vec::new, |d| {
-            gear_remap_preview(
-                &d.session.design,
-                pending.from_gear,
-                pending.to_gear,
-                pending.rounding,
-            )
-            .into_iter()
-            .map(|row| GearRemapRow {
-                name: row.name.into(),
-                old_indices: row.old_indices.into(),
-                new_indices: row.new_indices.into(),
-                non_integral: row.non_integral,
-            })
-            .collect()
-        });
+/// Pushes the preview rows of `pending` against the current design; `Err` carries the
+/// edit's refusal when the remap cannot be previewed.
+fn push_rows(
+    ctx: &Ctx,
+    model: &DesignSettingsModel<'_>,
+    pending: &PendingRemap,
+) -> Result<(), String> {
+    let preview = {
+        let app = ctx.state.borrow();
+        app.design.as_ref().map_or_else(
+            || Ok(Vec::new()),
+            |d| {
+                gear_remap_preview(
+                    &d.session.design,
+                    pending.from_gear,
+                    pending.to_gear,
+                    pending.rounding,
+                )
+            },
+        )
+    };
+    let rows: Vec<GearRemapRow> = preview?
+        .into_iter()
+        .map(|row| GearRemapRow {
+            name: row.name.into(),
+            old_indices: row.old_indices.into(),
+            new_indices: row.new_indices.into(),
+            non_integral: row.non_integral,
+        })
+        .collect();
     model.set_gear_remap_rows(ModelRc::new(VecModel::from(rows)));
+    Ok(())
 }
 
 /// Apply Gear: previews the remap and opens the confirmation.
@@ -94,7 +102,10 @@ fn apply_gear(ctx: &Ctx) {
         show_message(ctx, MessageKind::Info, "Already using this gear.");
         return;
     }
-    push_rows(ctx, &model, &pending);
+    if let Err(message) = push_rows(ctx, &model, &pending) {
+        show_message(ctx, MessageKind::Error, &message);
+        return;
+    }
     PENDING.with(|cell| *cell.borrow_mut() = Some(pending));
     model.set_gear_remap_open(true);
 }
@@ -110,12 +121,22 @@ fn set_rounding(ctx: &Ctx, index: i32) {
         2 => RemapRounding::Ceil,
         _ => RemapRounding::Nearest,
     };
-    PENDING.with(|cell| {
-        if let Some(pending) = cell.borrow_mut().as_mut() {
-            pending.rounding = rounding;
-            push_rows(ctx, &model, pending);
+    let refused = PENDING.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let pending = borrow.as_mut()?;
+        let previous = pending.rounding;
+        pending.rounding = rounding;
+        match push_rows(ctx, &model, pending) {
+            Ok(()) => None,
+            Err(message) => {
+                pending.rounding = previous;
+                Some(message)
+            }
         }
     });
+    if let Some(message) = refused {
+        show_message(ctx, MessageKind::Error, &message);
+    }
 }
 
 /// Confirm: the remap and the new schedule as one undo step.
@@ -187,8 +208,13 @@ fn cancel(ctx: &Ctx) {
 
 /// Registers the gear callbacks.
 pub(super) fn wire(model: &DesignSettingsModel<'_>, ctx: &Ctx) {
+    model.set_gear_options(string_model(gear_option_labels()));
     let c = ctx.clone();
-    model.on_apply_gear(move || apply_gear(&c));
+    model.on_apply_gear(move || {
+        if crate::editor::settle_typed(&c) {
+            apply_gear(&c);
+        }
+    });
     let c = ctx.clone();
     model.on_remap_set_rounding(move |index| set_rounding(&c, index));
     let c = ctx.clone();

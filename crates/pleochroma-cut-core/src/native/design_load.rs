@@ -11,11 +11,12 @@ use super::{
         structure_held_whole, surface_columns_held_whole,
     },
     load::{
-        MaterialResolution, apply_tier_frosting, apply_tier_ids_and_targets, apply_tier_meet_picks,
-        apply_tier_relations, cheater_offsets_from_native, material_resolution_of,
-        raw_tier_frosting_from_native, raw_tier_ids_from_native, raw_tier_meet_picks_from_native,
-        raw_tier_relations_from_native, raw_tier_targets_from_native, reserve_concave_ids,
-        restore_concave_tiers, tier_from_table_with_full_geometry, tier_notes_from_native,
+        MaterialResolution, TierTableFault, apply_tier_frosting, apply_tier_ids_and_targets,
+        apply_tier_meet_picks, apply_tier_relations, cheater_offsets_from_native,
+        material_resolution_of, raw_tier_frosting_from_native, raw_tier_ids_from_native,
+        raw_tier_meet_picks_from_native, raw_tier_relations_from_native,
+        raw_tier_targets_from_native, reserve_concave_ids, restore_concave_tiers,
+        tier_from_table_with_full_geometry, tier_notes_from_native,
     },
     snapshot::{check_custom_snapshot, custom_snapshot_notes},
     unknown_keys::UnknownFileKeys,
@@ -33,8 +34,8 @@ use pleochroma_formats::native::{
     ConcaveTierTable, CustomMaterialSnapshot, MaterialTable, MeetPickFacetTable, SurfaceColumns,
     TierTable,
     design::{
-        self, AttachmentBlob, AttachmentTable, CrystalAxisPlanTable, DesignFile, DesignFileError,
-        DesignMetadata, RenderEffectsTable, ScheduleTable, attachment_blobs,
+        self, AttachmentBlob, CrystalAxisPlanTable, DesignFile, DesignFileError, DesignMetadata,
+        RenderEffectsTable, ScheduleTable, attachment_blobs,
     },
 };
 use std::{collections::BTreeMap, fmt, sync::Arc};
@@ -162,11 +163,28 @@ pub struct LoadedDesign {
     pub load_notes: Vec<String>,
 }
 
+/// What an open message appends for [`LoadedDesign::load_notes`] (`" Notes: one; two."`);
+/// empty when there is nothing to tell.
+///
+/// The notes are sentences of their own, so the full stop that ends each is left out before
+/// they are joined.
+#[must_use]
+pub fn load_notes_suffix(notes: &[String]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = notes
+        .iter()
+        .map(|note| note.trim_end_matches('.'))
+        .collect();
+    format!(" Notes: {}.", parts.join("; "))
+}
+
 fn schedule_meta_from_table(table: &ScheduleTable) -> ScheduleMeta {
     ScheduleMeta {
         gemcad_version: table.gemcad_version.clone(),
         gear_teeth: table.gear_teeth,
-        gear_reference_angle: table.gear_reference_angle,
+        gear_index_offset: table.gear_index_offset,
         symmetry_order: table.symmetry_order,
         mirror: table.mirror,
         refractive_index: table.refractive_index,
@@ -241,11 +259,12 @@ fn render_effects_from_table(table: &RenderEffectsTable) -> (StoneRenderEffects,
 
 /// Rebuilds a [`Design`] from a design file.
 ///
-/// The file is checked first as [`design::parse`] checks a text (its structure, every number
-/// and the attachments), so a file built by hand is held to the same rules. Every tier's id,
-/// note, cheater offset and target are read from the tier's own
+/// The file is checked first as [`design::parse`] checks a text (its structure and every
+/// number, then the attachments), so a file built by hand is held to the same rules. Every
+/// tier's id, note, cheater offset and target are read from the tier's own
 /// record. A tier with no id gets a fresh one; ids the file names are kept. The
-/// attachments are decoded and their size and SHA-256 re-checked. Tier relations are
+/// attachments are decoded and their size and SHA-256 checked in one pass, which also
+/// yields the blobs. Tier relations are
 /// restored and applied (a stored angle that drifted from its relation is corrected),
 /// and keys this build does not claim are kept on [`Design::file_extras`] so the next
 /// save writes them back.
@@ -257,7 +276,7 @@ fn render_effects_from_table(table: &RenderEffectsTable) -> (StoneRenderEffects,
 /// [`DesignFileError::Attachments`] for attachments that do not verify;
 /// [`DesignLoadError::Relation`] for a relation that cannot be read or satisfied.
 pub fn design_from_file(file: DesignFile) -> Result<LoadedDesign, DesignLoadError> {
-    design::validate(&file).map_err(|error| match error {
+    design::validate_without_attachments(&file).map_err(|error| match error {
         DesignFileError::TierMissingGeometry { index } => {
             DesignLoadError::TierMissingGeometry { index }
         }
@@ -316,6 +335,18 @@ fn apply_material_for_load(
     Ok(())
 }
 
+/// Sets the refractive-index range choice of `design` from `meta`, with a sentence in `notes`
+/// for each stated end that cannot be used.
+fn apply_ri_range(design: &mut Design, meta: &DesignMetadata, notes: &mut Vec<String>) {
+    design.ri_range_choice = meta.ri_range_choice();
+    for key in meta.unused_ri_range_keys() {
+        notes.push(format!(
+            "The value of {key} is not a usable refractive index (a number of at most 1000000) \
+             and is not used. The file keeps it."
+        ));
+    }
+}
+
 /// Restores the concave tiers of a file in the frame the file states for them.
 fn restore_concave_in_frame(
     design: &mut Design,
@@ -339,9 +370,24 @@ fn constraint_tiers_from_tables(
         .enumerate()
         .map(|(index, saved)| {
             tier_from_table_with_full_geometry(saved)
-                .ok_or(DesignLoadError::TierMissingGeometry { index })
+                .map_err(|fault| tier_fault_error(fault, index))
         })
         .collect()
+}
+
+/// The load error for `fault` of the tier at `index`. A kind this build does not know
+/// is a file error naming the field, never a missing-geometry error. Pulled out of
+/// [`constraint_tiers_from_tables`] so the mapping is tested without such a kind.
+pub(super) fn tier_fault_error(fault: TierTableFault, index: usize) -> DesignLoadError {
+    match fault {
+        TierTableFault::MissingGeometry => DesignLoadError::TierMissingGeometry { index },
+        TierTableFault::UnknownKind(field) => {
+            DesignLoadError::File(DesignFileError::InvalidField {
+                field,
+                reason: format!("tier {} holds a kind this build does not know", index + 1),
+            })
+        }
+    }
 }
 
 /// [`design_from_file`] for a file whose attachments are already decoded and verified
@@ -364,7 +410,6 @@ fn design_from_verified(
         concave_tiers,
         concave_frame,
         meta,
-        attachments: attachment_tables,
         unknown,
         ..
     } = file;
@@ -397,7 +442,7 @@ fn design_from_verified(
     );
     design.preform_y_offset = preform.y_offset;
     apply_material_for_load(&mut design, &material, &mut load_notes)?;
-    design.ri_range_choice = meta.ri_range_choice();
+    apply_ri_range(&mut design, &meta, &mut load_notes);
     design.tier_notes = notes;
     design.cheater_offsets_deg = offsets;
     reserve_concave_ids(&mut design, &concave_tiers);
@@ -409,6 +454,7 @@ fn design_from_verified(
         .map_err(|(index, error)| DesignLoadError::Relation { index, error })?;
     restore_concave_in_frame(&mut design, concave_tiers, &concave_frame)?;
     let surfaces = surfaces_not_held_whole(&design, &raw_surfaces, &mut load_notes);
+    note_unknown_attachment_roles(&attachments, &mut load_notes);
     let extras = UnknownFileKeys {
         top: unknown,
         preform: preform.unknown,
@@ -422,7 +468,6 @@ fn design_from_verified(
             .as_ref()
             .map_or_default(|table| table.unknown.clone()),
         meet_picks: meet_picks_with_keys(&design.tier_ids, &raw_meet_picks),
-        attachments: attachment_keys(&attachment_tables, &mut load_notes),
         ..parked_tables(
             render_effects.as_ref(),
             crystal_axis_plan.as_ref(),
@@ -521,7 +566,7 @@ fn surfaces_not_held_whole(
 ) -> BTreeMap<TierId, SurfaceColumns> {
     let mut kept = BTreeMap::new();
     for (index, (columns, &id)) in raw.iter().zip(&design.tier_ids).enumerate() {
-        if surface_columns_held_whole(columns) {
+        if surface_columns_held_whole(columns, f64::from(design.meta.gear_teeth_abs())) {
             continue;
         }
         let name = design
@@ -534,23 +579,17 @@ fn surfaces_not_held_whole(
     kept
 }
 
-/// The keys of each attachment entry that this build does not claim, by the attachment's name,
-/// with a sentence in `notes` for an entry whose role it does not know.
-fn attachment_keys(
-    tables: &[AttachmentTable],
-    notes: &mut Vec<String>,
-) -> BTreeMap<String, toml::Table> {
-    let mut keys = BTreeMap::new();
-    for table in tables.iter().filter(|table| !table.unknown.is_empty()) {
-        if table.unknown.contains_key("role") {
+/// One sentence in `notes` for each attachment whose role this build does not know. The role
+/// and every other unclaimed key stay on the blob itself (see [`AttachmentBlob::extensions`]).
+fn note_unknown_attachment_roles(attachments: &[AttachmentBlob], notes: &mut Vec<String>) {
+    for blob in attachments {
+        if blob.extensions.holds_unknown_role() {
             notes.push(format!(
                 "The attachment {} has a role this version does not know. It is kept as it is.",
-                table.name
+                blob.name
             ));
         }
-        keys.insert(table.name.clone(), table.unknown.clone());
     }
-    keys
 }
 
 /// The non-empty unknown-key tables of a tier list, matched to the tier ids in order.

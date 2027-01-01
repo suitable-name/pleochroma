@@ -55,6 +55,8 @@ export component ConcaveFormTab inherits VerticalLayout {
         if InspectorModel.focus-pending && InspectorModel.focus-target == "concave-name" {
             InspectorModel.focus-pending = false;
             name-edit.focus();
+            // A focus taken during creation runs no `changed has-focus`.
+            AppModel.report-text-focus(name-edit.has-focus);
         }
     }
 
@@ -142,8 +144,11 @@ export component ConcaveFormTab inherits VerticalLayout {
         name-edit := LineEdit {
             enabled: root.unlocked;
             text <=> InspectorModel.c-name;
+            accessible-label: "Facet Name";
             accepted => { InspectorModel.save-concave(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             edited => { root.clear-field-error("name"); }
         }
     }
@@ -155,9 +160,12 @@ export component ConcaveFormTab inherits VerticalLayout {
         LineEdit {
             enabled: root.unlocked;
             text <=> InspectorModel.c-angle;
+            accessible-label: "Angle in Degrees";
             placeholder-text: "e.g. -42";
             accepted => { InspectorModel.save-concave(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             edited => { root.clear-field-error("angle"); }
         }
     }
@@ -167,20 +175,26 @@ export component ConcaveFormTab inherits VerticalLayout {
         LineEdit {
             enabled: root.unlocked;
             text <=> InspectorModel.c-indices;
+            accessible-label: "Index Positions";
             placeholder-text: "e.g. 0, 24, 48, 72";
             accepted => { InspectorModel.save-concave(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             edited => { root.clear-field-error("indices"); }
         }
     }
     ConcaveRow {
-        label: "Instructions (printed on the facet line of the cutting sheet)";
+        label: "Note (printed on the facet line of the cutting sheet)";
         LineEdit {
             enabled: root.unlocked;
             text <=> InspectorModel.c-instructions;
+            accessible-label: "Note, Cutting Instructions";
             placeholder-text: "optional";
             accepted => { InspectorModel.save-concave(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
         }
     }
 
@@ -199,6 +213,7 @@ export component ConcaveFormTab inherits VerticalLayout {
                 "Sphere (SPH)",
             ];
             current-index <=> InspectorModel.c-tool;
+            accessible-label: "Tool Shape";
             selected => {
                 root.clear-field-error("tool");
                 root.clear-field-error("tool_angle");
@@ -206,57 +221,72 @@ export component ConcaveFormTab inherits VerticalLayout {
         }
     }
     ConcaveRow {
-        label: "Theta (deg) -- azimuth of the tool's axis; blank is 0";
+        label: "Turn (deg) -- azimuth of the tool's axis; blank is 0";
         invalid: root.field-error == "theta";
         LineEdit {
             enabled: root.unlocked;
             text <=> InspectorModel.c-theta;
+            accessible-label: "Turn, Tool Azimuth in Degrees";
             placeholder-text: "0";
             accepted => { InspectorModel.save-concave(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             edited => { root.clear-field-error("theta"); }
         }
     }
     ConcaveRow {
-        label: "X / Y / Z -- tool displacement as ratios of the stone width; blank is 0";
+        label: "Position X / Y / Z -- tool displacement as ratios of the girdle width; blank is 0";
         invalid: root.field-error == "x" || root.field-error == "y" || root.field-error == "z";
         HorizontalLayout {
             spacing: 4px;
             LineEdit {
                 enabled: root.unlocked;
                 text <=> InspectorModel.c-x;
+                accessible-label: "Position X, Tool Displacement";
                 placeholder-text: "X";
                 accepted => { InspectorModel.save-concave(); }
-                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                property <int> claim-probe: AppModel.focus-probe;
+                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                 edited => { root.clear-field-error("x"); }
             }
             LineEdit {
                 enabled: root.unlocked;
                 text <=> InspectorModel.c-y;
+                accessible-label: "Position Y, Tool Displacement";
                 placeholder-text: "Y";
                 accepted => { InspectorModel.save-concave(); }
-                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                property <int> claim-probe: AppModel.focus-probe;
+                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                 edited => { root.clear-field-error("y"); }
             }
             LineEdit {
                 enabled: root.unlocked;
                 text <=> InspectorModel.c-z;
+                accessible-label: "Position Z, Tool Displacement";
                 placeholder-text: "Z";
                 accepted => { InspectorModel.save-concave(); }
-                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                property <int> claim-probe: AppModel.focus-probe;
+                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                 edited => { root.clear-field-error("z"); }
             }
         }
     }
     ConcaveRow {
-        label: "D/W -- tool diameter over stone width; must be positive";
+        label: "D/W -- tool diameter over girdle width; must be positive";
         invalid: root.field-error == "diameter";
         LineEdit {
             enabled: root.unlocked;
             text <=> InspectorModel.c-diameter;
+            accessible-label: "D/W, Tool Diameter over Girdle Width";
             placeholder-text: "e.g. 0.25";
             accepted => { InspectorModel.save-concave(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             edited => { root.clear-field-error("diameter"); }
         }
     }
@@ -266,9 +296,12 @@ export component ConcaveFormTab inherits VerticalLayout {
         LineEdit {
             enabled: root.unlocked && root.has-tool-angle;
             text <=> InspectorModel.c-tool-angle;
+            accessible-label: "Tool Angle, Included Angle in Degrees";
             placeholder-text: root.has-tool-angle ? "e.g. 60" : "n/a";
             accepted => { InspectorModel.save-concave(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             edited => { root.clear-field-error("tool_angle"); }
         }
     }
@@ -293,7 +326,7 @@ export component ConcaveFormTab inherits VerticalLayout {
         Divider {}
         Text { text: "Sheet Line"; font-size: 11px; font-weight: 700; color: Theme.text-primary; }
         InfoLine { text: InspectorModel.concave-sheet-line; }
-        if InspectorModel.concave-orbit-status != "": Text {
+        if GuideModel.shows-advanced(): Text {
             text: "Orbit: " + InspectorModel.concave-orbit-status;
             font-size: 10px;
             color: InspectorModel.concave-orbit-incomplete ? Theme.accent-amber : Theme.accent-emerald;

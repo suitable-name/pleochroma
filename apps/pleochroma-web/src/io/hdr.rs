@@ -25,7 +25,7 @@ pub const MAX_HDR_HEIGHT: u32 = 4096;
 pub fn accept_hdr(file_name: &str, bytes: Vec<u8>) -> Result<HdrUpload, String> {
     if bytes.len() > MAX_HDR_FILE_BYTES {
         return Err(format!(
-            "\"{file_name}\" is {:.1} MiB; environment maps are limited to 64 MiB in the browser.",
+            "\"{file_name}\" is {:.1} MiB; HDR maps are limited to 64 MiB in the browser.",
             bytes.len() as f64 / (1024.0 * 1024.0)
         ));
     }
@@ -43,7 +43,7 @@ pub fn accept_hdr(file_name: &str, bytes: Vec<u8>) -> Result<HdrUpload, String> 
     }
     if width > MAX_HDR_WIDTH || height > MAX_HDR_HEIGHT {
         return Err(format!(
-            "\"{file_name}\" is {width} x {height}; environment maps are limited to \
+            "\"{file_name}\" is {width} x {height}; HDR maps are limited to \
              {MAX_HDR_WIDTH} x {MAX_HDR_HEIGHT} in the browser."
         ));
     }

@@ -1,4 +1,29 @@
-// ViewportState operations, kept in their own file to stay under 800 lines.
+//! The operations of [`ViewportState`]: configuration, queries, the camera and view, pointer
+//! input, and how jobs are made and finished frames land. The type and its fields are in the
+//! parent module, which this module imports from by name.
+
+use std::{collections::BTreeSet, sync::Arc};
+
+use pleochroma_editor::manipulate::{
+    HandleTarget, ProvisionalSlice, ScreenPoint, gesture::kind_to_int, target::masts_of_generation,
+    text,
+};
+use pleochroma_solid::preview::{
+    CameraPose, DEFAULT_MESH_BOUNDING_RADIUS,
+    camera::{self, OrbitDrag, RESET_POSE, StandardView},
+    panel_kind_from_index,
+    view::{ContainFit, panel_index_or_none, toggle_enlarged_panel},
+};
+
+use super::{
+    Env, FIT_VIEW, FrameKey, HandleOverlay, JobInputs, Options, Outcome, Pinch, Pointer,
+    RESET_VIEW, ViewMode, ViewportState,
+    frame::{self, FrameKind, RasterFrame, RasterJob},
+    gesture::{Button, Context, EDGE_GUARD_PX, Gesture},
+    handle_scale_for, pinch_distance, sane_scale, slice,
+    transform::{MAX_ZOOM, ViewTransform, pixel_at},
+};
+
 impl ViewportState {
     // ---- configuration -------------------------------------------------------------
 
@@ -7,6 +32,10 @@ impl ViewportState {
     /// `compact` says the viewport spans the window's width, so its left and right edges
     /// belong to the system back gesture. Returns whether anything changed.
     pub fn set_view(&mut self, width: f32, height: f32, scale_factor: f32, compact: bool) -> bool {
+        if !(width.is_finite() && height.is_finite()) {
+            // A view that has not laid out yet can report NaN: keep the last real size.
+            return false;
+        }
         let guard = if compact { EDGE_GUARD_PX } else { 0.0 };
         let scale = sane_scale(scale_factor);
         let changed = self.view_size != (width, height)
@@ -71,6 +100,16 @@ impl ViewportState {
     /// Marks the picture as owing a new job.
     pub(crate) const fn touch(&mut self) {
         self.revision += 1;
+    }
+
+    /// The open design was replaced wholesale (New, Open, Load, close). The generation
+    /// counter continues across the replacement, so the next job carries a new epoch: the
+    /// raster worker then drops the previous design's mesh cache, masts and planes, and no
+    /// frame of the old stone can be drawn (a design that does not close would otherwise
+    /// show the last closed stone of the previous one).
+    pub(crate) const fn design_replaced(&mut self) {
+        self.design_epoch += 1;
+        self.touch();
     }
 
     /// Shows or hides the manipulation handles (the Handles chip).
@@ -172,6 +211,7 @@ impl ViewportState {
     pub fn tier_of_facet(&self, facet: u32) -> Option<usize> {
         self.frame
             .as_ref()?
+            .tables
             .facet_tier
             .get(facet as usize)
             .copied()
@@ -210,17 +250,16 @@ impl ViewportState {
         };
         let at = |p: ScreenPoint| fit.to_view(p.x, p.y);
         let layout = &target.layout;
+        let dragged = self.drag.as_ref().map(|drag| drag.start.kind);
+        // A hidden handle is neither drawn nor hit; the one being dragged stays.
         HandleOverlay {
             visible: true,
             anchor: at(layout.anchor),
             angle: at(layout.angle_tip),
             depth: at(layout.depth_tip),
             index: at(layout.index_tip),
-            index_visible: !target.frame.is_indexless(),
-            active: self
-                .drag
-                .as_ref()
-                .map_or(-1, |drag| kind_to_int(drag.start.kind)),
+            shown: target.shown_handles(true, dragged),
+            active: dragged.map_or(-1, kind_to_int),
         }
     }
 
@@ -238,8 +277,15 @@ impl ViewportState {
                 self.provisional_hint()
             };
         }
-        self.active_target(selected_tier)
-            .map_or_default(|target| text::handle_select_hint(&target.label))
+        self.active_target(selected_tier).map_or_default(|target| {
+            target.driven_by.as_deref().map_or_else(
+                || {
+                    let shown = target.shown_handles(true, None);
+                    text::handle_select_hint_for(&target.label, shown)
+                },
+                |relation| text::angle_follows_relation_hint(&target.label, relation),
+            )
+        })
     }
 
     // ---- camera and view -----------------------------------------------------------
@@ -263,8 +309,17 @@ impl ViewportState {
         let before = self.camera;
         self.camera = if kind == RESET_VIEW {
             RESET_POSE
+        } else if let Some(view) = StandardView::from_index(kind) {
+            camera::standard_view(
+                view,
+                self.camera,
+                self.bounding_radius(),
+                camera::FreeBand::FULL,
+            )
+            .pose
         } else {
-            camera::standard_view(kind, self.camera, self.bounding_radius())
+            // An unknown pill leaves the picture as it is.
+            return;
         };
         self.solid_view = ViewTransform::IDENTITY;
         if kind == RESET_VIEW || kind == FIT_VIEW {
@@ -276,7 +331,11 @@ impl ViewportState {
     /// Orbits by `(dx, dy)` logical px.
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         let before = self.camera;
-        self.camera = camera::orbit_step(self.camera, dx, dy);
+        // Which way up the picture is, is taken once, at the first step of the drag.
+        let drag = *self
+            .orbit_drag
+            .get_or_insert_with(|| OrbitDrag::begin(before));
+        self.camera = drag.step(before, dx, dy);
         self.note_camera_change(before);
     }
 
@@ -325,7 +384,7 @@ impl ViewportState {
 
     /// A double tap at `(x, y)`: resets the Solid view, enlarges or restores a diagram
     /// panel.
-    fn double_tap(&mut self, x: f32, y: f32) {
+    pub(super) fn double_tap(&mut self, x: f32, y: f32) {
         match self.mode {
             ViewMode::Solid | ViewMode::Render => self.set_standard_view(RESET_VIEW),
             // One panel at a time: there is nothing to enlarge, the double tap fits it.
@@ -340,7 +399,8 @@ impl ViewportState {
                     let (px, py) = pixel_at(fit, size, x, y)?;
                     frame.diagram.as_ref()?.panel_at(px, py)
                 });
-                self.enlarged_panel = toggle_enlarged_panel(self.enlarged_panel, panel);
+                let current = panel_kind_from_index(self.enlarged_panel);
+                self.enlarged_panel = panel_index_or_none(toggle_enlarged_panel(current, panel));
                 self.diagram_view = ViewTransform::IDENTITY;
             }
         }
@@ -350,6 +410,11 @@ impl ViewportState {
 
     /// Feeds a raw pointer event through the recognizer and acts on the result.
     pub fn pointer(&mut self, event: Pointer, env: &mut Env<'_>) -> Outcome {
+        // A press, release or cancel ends the orbit drag that was running; a move
+        // continues it.
+        if !matches!(event, Pointer::Move { .. }) {
+            self.orbit_drag = None;
+        }
         let gesture = match event {
             Pointer::Down {
                 finger,
@@ -496,7 +561,7 @@ impl ViewportState {
         let text = self
             .frame
             .as_ref()
-            .and_then(|frame| frame.hover_text.get(facet as usize))
+            .and_then(|frame| frame.tables.hover_text.get(facet as usize))
             .filter(|text| !text.is_empty())
             .cloned();
         let Some(text) = text else {
@@ -547,13 +612,13 @@ impl ViewportState {
         selected_tier: Option<usize>,
         multi_selected: &BTreeSet<usize>,
     ) -> FrameKey {
-        let provisional = self.slice.session.is_some();
         FrameKey {
-            generation: if provisional {
-                PROVISIONAL_GENERATION
-            } else {
-                generation
-            },
+            // A provisional design is keyed by its revision, so an edit of it replans.
+            generation: self
+                .slice
+                .session
+                .as_ref()
+                .map_or(generation, ProvisionalSlice::generation),
             solved,
             selected_tier,
             multi_selected: multi_selected.clone(),
@@ -573,10 +638,16 @@ impl ViewportState {
         let provisional = self.slice.session.as_ref();
         let (design, generation, chain) = match provisional {
             Some(session) => {
-                let (masts, dirty) = session.replan_chain(self.committed_masts.as_deref());
+                // Chained from only when solved for the session's own base design.
+                let committed = masts_of_generation(
+                    self.committed_solve(),
+                    session.tier_index,
+                    session.base_generation,
+                );
+                let (masts, dirty) = session.replan_chain(committed);
                 (
                     Arc::clone(&session.design),
-                    PROVISIONAL_GENERATION,
+                    session.generation(),
                     masts.map(|masts| (masts, dirty)),
                 )
             }
@@ -598,6 +669,8 @@ impl ViewportState {
             selected_tier: inputs.selected_tier,
             multi_selected: inputs.multi_selected,
             high_contrast: inputs.high_contrast,
+            display_scale: self.scale_factor.get(),
+            design_epoch: self.design_epoch,
             selected_facet: self.outlined_facet(inputs.generation, inputs.selected_tier),
             provisional_facets: self.slice.outline.clone(),
             moved_facets: self.moved_facets.clone(),
@@ -606,6 +679,22 @@ impl ViewportState {
             want_handles: self.handles_on,
             provisional: provisional.is_some(),
         }
+    }
+
+    /// The diagram of a frame that was replaced, if any: hand it to
+    /// [`frame::RasterWorker::recycle_diagram`] before the next job runs. Never the diagram
+    /// that is on screen, so `pick_at` and `panel_at` keep answering on the held frame.
+    pub const fn take_spent_diagram(
+        &mut self,
+    ) -> Option<pleochroma_solid::diagram2d::DiagramFrame> {
+        self.spent_diagram.take()
+    }
+
+    /// The Solid pick buffer of a frame that was replaced, if any: hand it to
+    /// [`frame::RasterWorker::recycle_pick`] before the next job runs. Never the buffer of the
+    /// frame on screen, so a lookup keeps answering on the held frame.
+    pub const fn take_spent_pick(&mut self) -> Option<pleochroma_solid::preview::PickBuffer> {
+        self.spent_pick.take()
     }
 
     /// Takes a finished frame. The caller makes the image from `frame.rgba` first; the
@@ -618,26 +707,41 @@ impl ViewportState {
         frame.rgba = Vec::new();
         if let Some(masts) = frame.masts.take() {
             if frame.provisional {
-                if let Some(session) = self.slice.session.as_mut() {
+                // Only the picture of the design as it is now: a frame that was in flight
+                // when an edit landed solved the design before it.
+                if let Some(session) = self.slice.session.as_mut()
+                    && session.answers(frame.generation)
+                {
                     session.note_masts(masts);
                 }
             } else {
-                self.committed_masts = Some(masts);
+                self.committed_masts = Some((frame.masts_generation, masts));
             }
         }
         self.status.clone_from(&frame.status);
+        let drawn = pleochroma_editor::manipulate::DrawnFrame::of(&frame.tables, frame.held_over);
         let target = if frame.provisional {
             frame.geometry.as_ref().and_then(|geometry| {
                 self.slice
                     .session
                     .as_mut()
-                    .and_then(|session| session.place(geometry))
+                    .filter(|session| session.answers(frame.generation))
+                    .and_then(|session| session.place(geometry, drawn))
             })
         } else {
             frame.target.clone()
         };
         self.target = target;
-        self.frame = Some(frame);
+        // The frame it replaces is no longer read: its diagram becomes the spent one (the
+        // newer spent diagram wins when the app has not taken the last one yet).
+        if let Some(old) = self.frame.replace(frame) {
+            if let Some(spent) = old.diagram {
+                self.spent_diagram = Some(spent);
+            }
+            if let Some(pick) = old.pick {
+                self.spent_pick = Some(pick);
+            }
+        }
         let outline_changed = self.slice_sync_outline();
         if outline_changed {
             self.touch();

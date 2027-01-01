@@ -8,10 +8,12 @@
 
 use glam::Vec3;
 
+use crate::optics::raytracer::FrameSolveReport;
+
 use super::{
     AdaptiveSettings, AdaptiveSettingsError, LiveTiles,
     map::ConvergenceMap,
-    metric::{count_f32, live_tile_noises_with_offset},
+    metric::{count_f32, live_tile_noises},
 };
 
 /// One pass to trace: `spp` samples starting at the absolute index `first_sample`, for `live`.
@@ -53,6 +55,8 @@ pub struct AdaptiveImage {
     pub pixels: Vec<Vec3>,
     /// Samples traced over the whole frame (the sum of `counts`).
     pub samples_traced: u64,
+    /// The pixels that lost light to a failed field solve; their means are not a measurement.
+    pub solve_report: FrameSolveReport,
 }
 
 /// Convergence checks per doubling of the sample count in a growing run past its minimum.
@@ -95,11 +99,13 @@ impl AdaptiveRun {
         height: u32,
     ) -> Result<Self, AdaptiveSettingsError> {
         settings.validate()?;
+        crate::renderer::scene_admission::FrameLayout::new(width, height)
+            .map_err(AdaptiveSettingsError::Scene)?;
         Ok(Self {
             settings,
             width,
             height,
-            map: ConvergenceMap::new(width, height, settings.tile),
+            map: ConvergenceMap::try_new(width, height, settings.tile)?,
             sample_offset: 0,
             done: 0,
             pending: None,
@@ -173,6 +179,26 @@ impl AdaptiveRun {
         &self.map
     }
 
+    /// Gives the run a new sample cap.
+    ///
+    /// The counts, the stopped tiles and the samples done stay; a pass that is pending is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rule the settings with `max_spp` break, so a cap below the minimum samples is
+    /// refused; the run is then unchanged.
+    pub fn set_max_spp(&mut self, max_spp: u32) -> Result<(), AdaptiveSettingsError> {
+        let settings = AdaptiveSettings {
+            max_spp,
+            ..self.settings
+        };
+        settings.validate()?;
+        self.settings = settings;
+        self.pending = None;
+        Ok(())
+    }
+
     /// Samples per pixel that every pass so far added (the count of the live tiles).
     #[must_use]
     pub const fn samples_done(&self) -> u32 {
@@ -186,12 +212,22 @@ impl AdaptiveRun {
     ///
     /// Asking again before [`Self::finish_pass`] returns the same pass.
     pub fn next_pass(&mut self) -> Option<Pass> {
+        self.next_pass_within(u32::MAX)
+    }
+
+    /// [`Self::next_pass`] with a pass of at most `longest` samples per pixel.
+    ///
+    /// The pass is a multiple of the pass size and never shorter than one pass size, except at
+    /// the cap. Asking again before [`Self::finish_pass`] gives a pass for the new limit.
+    pub fn next_pass_within(&mut self, longest: u32) -> Option<Pass> {
         let left = self.settings.max_spp.saturating_sub(self.done);
         if left == 0 || self.map.is_done() {
             self.pending = None;
             return None;
         }
-        let spp = self.pass_size().min(left);
+        let pass_spp = self.settings.pass_spp;
+        let limit = (longest / pass_spp * pass_spp).max(pass_spp);
+        let spp = self.pass_size().min(limit).min(left);
         // Sample indices past `u32::MAX` would repeat earlier ones: the run ends instead.
         let Some(first_sample) = self
             .sample_offset
@@ -215,94 +251,18 @@ impl AdaptiveRun {
     /// (full-frame buffers); `scale` multiplies the means before the display tone-map. Does
     /// nothing when no pass is pending.
     pub fn finish_pass(&mut self, sum: &[Vec3], half_b: &[Vec3], scale: f32) {
-        self.finish_pass_with_offset(sum, half_b, scale, None);
-    }
-
-    /// [`Self::finish_pass`] with a beam part added to both half means (beam guide section 12.4).
-    ///
-    /// `offset`, when given, is laid out like `sum` and `half_b` (one entry per pixel of the
-    /// full-frame buffers); the check compares `offset + mean_a` against `offset + mean_b`, so the
-    /// noise it judges is the total's. With `None` this is [`Self::finish_pass`], bit for bit.
-    pub fn finish_pass_with_offset(
-        &mut self,
-        sum: &[Vec3],
-        half_b: &[Vec3],
-        scale: f32,
-        offset: Option<&[Vec3]>,
-    ) {
         let Some(check) = self.close_pending_pass() else {
             return;
         };
-        let noises = live_tile_noises_with_offset(
+        let noises = live_tile_noises(
             sum,
             half_b,
-            offset,
             &check.live,
             (check.samples, check.odd_samples),
             scale,
             self.settings.metric,
         );
         self.settle(&check.live, &noises);
-    }
-
-    /// Restricts the run to `tiles`: every other tile is stopped from the start, with no samples.
-    ///
-    /// This is the batch run of the beam residual (beam guide section 12.4): the run only ever
-    /// sees the batch's tiles live, so [`Self::next_pass`] hands out those tiles only and the run
-    /// is done when they have converged. The dilation rule reads the batch's own errors alone: a
-    /// tile outside `tiles` counts as calm, so a batch border never holds a tile back (the
-    /// documented beam-mode difference, deterministic because batch membership is fixed). With
-    /// every tile of the frame in `tiles` the run is the unrestricted run. `tiles` of another
-    /// frame size or tile edge leaves no tile live. Call it before the first pass.
-    ///
-    /// The state reached has the members live and unmeasured, and every other tile stopped with
-    /// no samples and error 0. It is built directly as a sparse map ([`ConvergenceMap::sparse`]),
-    /// so the cost follows the batch, not the frame; [`Self::new_restricted`] skips the full map
-    /// that `new` would build first.
-    #[must_use]
-    pub fn restricted_to(mut self, tiles: &LiveTiles) -> Self {
-        self.map = self.restricted_map(tiles);
-        self
-    }
-
-    /// Starts a run over a `width` x `height` frame restricted to `tiles` from the start.
-    ///
-    /// The same run as `new(..)?.restricted_to(tiles)`, bit for bit, without the full-frame tile
-    /// map `new` allocates: the work and memory follow `tiles`, not the frame. See
-    /// [`Self::restricted_to`] for the restriction rules.
-    ///
-    /// # Errors
-    ///
-    /// Returns the rule `settings` breaks, see [`AdaptiveSettings::validate`].
-    pub fn new_restricted(
-        settings: AdaptiveSettings,
-        width: u32,
-        height: u32,
-        tiles: &LiveTiles,
-    ) -> Result<Self, AdaptiveSettingsError> {
-        settings.validate()?;
-        let mut run = Self {
-            settings,
-            width,
-            height,
-            map: ConvergenceMap::sparse(width, height, settings.tile, &[]),
-            sample_offset: 0,
-            done: 0,
-            pending: None,
-            growing: false,
-        };
-        run.map = run.restricted_map(tiles);
-        Ok(run)
-    }
-
-    /// The sparse map of the restriction to `tiles`; a different frame size or tile edge gives no
-    /// live tile.
-    fn restricted_map(&self, tiles: &LiveTiles) -> ConvergenceMap {
-        let fits = tiles.width() == self.width
-            && tiles.height() == self.height
-            && tiles.tile() == self.settings.tile;
-        let members: &[u32] = if fits { tiles.indices() } else { &[] };
-        ConvergenceMap::sparse(self.width, self.height, self.settings.tile, members)
     }
 
     /// What the check after the pending pass compares, or `None` when no pass is pending or
@@ -414,6 +374,32 @@ impl AdaptiveRun {
         out
     }
 
+    /// `sum` as one running sum of [`Self::samples_done`] samples, into `out` (its storage is
+    /// reused).
+    ///
+    /// A live tile's sum is copied as it is. The sum of a stopped tile is scaled from its own
+    /// count, so that every pixel divided by `samples_done` is that pixel's own mean.
+    pub fn running_sum_into(&self, sum: &[Vec3], out: &mut Vec<Vec3>) {
+        out.clear();
+        out.extend_from_slice(sum);
+        let width = self.width as usize;
+        for (index, state) in (0_u32..).zip(self.map.states()) {
+            if state.spp == 0 || state.spp == self.done {
+                continue;
+            }
+            let scale = count_f32(self.done) / count_f32(state.spp);
+            let (x0, y0, x1, y1) = self.map.tile_rect(index);
+            for y in y0..y1 {
+                let row = y as usize * width;
+                if let Some(values) = out.get_mut(row + x0 as usize..row + x1 as usize) {
+                    for value in values {
+                        *value *= scale;
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs the whole render with `trace` and returns the image.
     ///
     /// `trace(pass, sum, half_b)` must add the pass to the full-frame buffers as the pass
@@ -438,6 +424,7 @@ impl AdaptiveRun {
             samples_traced: self.samples_traced(),
             sum,
             half_b,
+            solve_report: FrameSolveReport::default(),
         }
     }
 }

@@ -2,6 +2,7 @@
 //! refusing what the design cannot hold.
 
 use super::{ParsedText, TextProblem, list, same, same_all};
+use crate::loading::naming::name_tokens;
 use pleochroma_cut_core::Design;
 use pleochroma_formats::asc::AscTier;
 
@@ -10,17 +11,45 @@ fn first_free(taken: &[bool], matches: impl Fn(usize) -> bool) -> Option<usize> 
     (0..taken.len()).find(|&index| !taken[index] && matches(index))
 }
 
+/// Whether two tier lines are equal in every field the text shows: name, angle, indices,
+/// mast and notes.
+fn same_line(a: &AscTier, b: &AscTier) -> bool {
+    a.name() == b.name()
+        && same(a.angle_deg, b.angle_deg)
+        && same_all(&a.indices, &b.indices)
+        && same(a.mast, b.mast)
+        && a.notes == b.notes
+}
+
 /// For each tier of the edited text, the position of the tier it continues in the text the
 /// design produced, or `None` for a tier the text adds.
 ///
-/// Three passes, each only over what the earlier ones left: the first unmatched tier of the
-/// same name; a renamed line with the same angle and indices; and, when the tier count did
+/// Four passes, each only over what the earlier ones left: a line equal in every field, in
+/// order; the first unmatched tier of the same non-empty name, preferring one with the same
+/// angle and indices (an empty name is no evidence of identity, so unnamed tiers never pair
+/// by name); a renamed line with the same angle and indices; and, when the tier count did
 /// not change, the tier in the same position (a line edited in more than one place).
 pub(super) fn pair_tiers(base: &[AscTier], edited: &[AscTier]) -> Vec<Option<usize>> {
     let mut taken = vec![false; base.len()];
     let mut pairs: Vec<Option<usize>> = vec![None; edited.len()];
     for (pair, tier) in pairs.iter_mut().zip(edited) {
-        *pair = first_free(&taken, |i| base[i].name == tier.name);
+        *pair = first_free(&taken, |i| same_line(&base[i], tier));
+        if let Some(index) = *pair {
+            taken[index] = true;
+        }
+    }
+    for (pair, tier) in pairs.iter_mut().zip(edited) {
+        if pair.is_some() || tier.name().is_empty() {
+            continue;
+        }
+        *pair = first_free(&taken, |i| {
+            base[i].name() == tier.name()
+                && same(base[i].angle_deg, tier.angle_deg)
+                && same_all(&base[i].indices, &tier.indices)
+        });
+        if pair.is_none() {
+            *pair = first_free(&taken, |i| base[i].name() == tier.name());
+        }
         if let Some(index) = *pair {
             taken[index] = true;
         }
@@ -101,7 +130,11 @@ fn check_concave_gear(
 /// angle outside -90 to 90 degrees, an index off the gear, a name a concave tier already
 /// has, and (at the gear line) any change of the gear while the design has concave tiers.
 /// A value the text did not change is not checked (a catalogue design may carry values
-/// outside these ranges), except that every index is checked again when the gear changed.
+/// outside these ranges): the angle and the name are checked only when the text changed
+/// or added them. Indices are checked when the text changed them, and again on every line
+/// when the gear changed, except the placeholder index the writer puts on a tier without
+/// indices (the culet): a line whose index list is still the base line's keeps its
+/// design tier's empty list and is not refused for being off a smaller gear.
 pub(super) fn check_edited(
     design: &Design,
     base: &ParsedText,
@@ -124,9 +157,17 @@ pub(super) fn check_edited(
                 ),
             ));
         }
+        // The writer writes the gear's tooth count as the index of a tier without indices
+        // (a culet). That number is a placeholder, not a value of the design: a line whose
+        // index list is still the base line's is skipped while the design tier has none.
+        let placeholder = pair.is_some_and(|index| {
+            design.tiers[index].indices.is_empty()
+                && same_all(&base.schedule.tiers[index].indices, &tier.indices)
+        });
         let indices_are_new =
             gear_changed || before.is_none_or(|b| !same_all(&b.indices, &tier.indices));
         if indices_are_new
+            && !placeholder
             && let Some(bad) = tier
                 .indices
                 .iter()
@@ -139,15 +180,19 @@ pub(super) fn check_edited(
                 ),
             ));
         }
-        if let Some(clash) = design.concave_tiers.iter().find(|concave| {
-            !concave.name.is_empty() && tier.names().contains(&concave.name.as_str())
-        }) {
+        let names_are_new = before.is_none_or(|b| b.names() != tier.names());
+        if names_are_new
+            && let Some(clash) = design
+                .concave_tiers
+                .iter()
+                .map(|concave| concave.name.trim())
+                .find(|&wanted| {
+                    name_tokens(tier.name()).any(|name| name.eq_ignore_ascii_case(wanted))
+                })
+        {
             return Err(TextProblem::at(
                 line,
-                format!(
-                    "The name {} belongs to a concave tier. Pick another name.",
-                    clash.name
-                ),
+                format!("The name {clash} belongs to a concave tier. Pick another name."),
             ));
         }
     }

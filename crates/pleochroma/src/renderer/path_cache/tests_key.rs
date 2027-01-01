@@ -1,6 +1,6 @@
 //! Tests of the cache key and its canonical encoding.
 
-use glam::{Mat4, Vec3};
+use glam::Vec3;
 
 use super::{
     key::{
@@ -26,11 +26,7 @@ const SIZE: u32 = 12;
 
 /// The key of a rig seen at `size` pixels square with the default settings.
 fn key_of(rig: &Rig, size: u32) -> CacheKey {
-    CacheKey::from_scene(
-        &rig.scene(size, 8),
-        Mat4::IDENTITY,
-        &BuildSettings::default(),
-    )
+    CacheKey::from_scene(&rig.scene(size, 8), &BuildSettings::default())
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -70,11 +66,7 @@ fn the_encoding_starts_with_the_documented_header_and_the_plane_list() {
     let rig = Rig::cube_from_above(glass());
     let scene = rig.scene(SIZE, 8);
     let settings = BuildSettings::default();
-    let bytes = canonical_bytes(&CacheKeyInputs::from_scene(
-        &scene,
-        Mat4::IDENTITY,
-        &settings,
-    ));
+    let bytes = canonical_bytes(&CacheKeyInputs::from_scene(&scene, &settings));
     assert_eq!(&bytes[0..6], b"PCKEY1");
     assert_eq!(bytes[6..10], CACHE_FORMAT_VERSION.to_le_bytes());
     assert_eq!(bytes[10..14], 6_u32.to_le_bytes());
@@ -96,8 +88,7 @@ fn the_code_version_is_part_of_the_encoding() {
     let scene = rig.scene(SIZE, 8);
     let settings = BuildSettings::default();
     let bytes = canonical_bytes(
-        &CacheKeyInputs::from_scene(&scene, Mat4::IDENTITY, &settings)
-            .with_optics_tables(OpticsTables::Off),
+        &CacheKeyInputs::from_scene(&scene, &settings).with_optics_tables(OpticsTables::Off),
     );
     let mut tail = u32::try_from(CODE_VERSION.len())
         .expect("a short version")
@@ -110,23 +101,31 @@ fn the_code_version_is_part_of_the_encoding() {
         format!("{}+{}", env!("CARGO_PKG_VERSION"), crate::SOURCE_HASH),
         "the code identity is the crate version and the source hash"
     );
-    assert!(bytes.ends_with(&tail));
+    // The text sits once, at its documented place: after the target noise (an `f32`) and the
+    // metric tag (one byte) of the build settings. Whatever follows it (tables, highlight rule)
+    // is not part of this test.
+    let at: Vec<usize> = bytes
+        .windows(tail.len())
+        .enumerate()
+        .filter(|(_, window)| *window == tail.as_slice())
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(at.len(), 1, "the code version occurs once: {at:?}");
+    let at = at[0];
+    assert!(bytes[at - 1] <= 1, "the metric tag precedes the version");
+    assert_eq!(
+        bytes[at - 5..at - 1],
+        settings.sanitized().target_noise.to_bits().to_le_bytes(),
+        "the target noise precedes the metric tag"
+    );
 }
 
 #[test]
 fn the_encoding_and_the_key_are_canonical() {
     let rig = Rig::cube_from_above(uniaxial_glass());
     let settings = BuildSettings::default();
-    let first = canonical_bytes(&CacheKeyInputs::from_scene(
-        &rig.scene(SIZE, 8),
-        Mat4::IDENTITY,
-        &settings,
-    ));
-    let second = canonical_bytes(&CacheKeyInputs::from_scene(
-        &rig.scene(SIZE, 8),
-        Mat4::IDENTITY,
-        &settings,
-    ));
+    let first = canonical_bytes(&CacheKeyInputs::from_scene(&rig.scene(SIZE, 8), &settings));
+    let second = canonical_bytes(&CacheKeyInputs::from_scene(&rig.scene(SIZE, 8), &settings));
     assert_eq!(first, second);
     assert_eq!(key_of(&rig, SIZE), key_of(&rig, SIZE));
     // A rig rebuilt from scratch with equal inputs has the same key.
@@ -156,9 +155,9 @@ fn the_key_prints_as_32_lowercase_hex_digits_and_parses_back() {
 fn lighting_exposure_and_background_are_not_in_the_key() {
     let rig = Rig::cube_from_above(glass());
     let mut scene = rig.scene(SIZE, 8);
-    let before = CacheKey::from_scene(&scene, Mat4::IDENTITY, &BuildSettings::default());
+    let before = CacheKey::from_scene(&scene, &BuildSettings::default());
     scene.environment = LightingPreset::LightTent.studio(3.5, 0.9, 0.1);
-    let other_light = CacheKey::from_scene(&scene, Mat4::IDENTITY, &BuildSettings::default());
+    let other_light = CacheKey::from_scene(&scene, &BuildSettings::default());
     assert_eq!(before, other_light);
 }
 
@@ -168,7 +167,7 @@ fn the_optics_table_mode_changes_the_key_and_off_changes_nothing() {
     let rig = Rig::cube_from_above(glass());
     let scene = rig.scene(SIZE, 8);
     let settings = BuildSettings::default();
-    let inputs = CacheKeyInputs::from_scene(&scene, Mat4::IDENTITY, &settings);
+    let inputs = CacheKeyInputs::from_scene(&scene, &settings);
     let off = inputs.with_optics_tables(OpticsTables::Off);
     let on = inputs.with_optics_tables(OpticsTables::On);
     assert_ne!(CacheKey::new(&off), CacheKey::new(&on));
@@ -182,57 +181,30 @@ fn the_optics_table_mode_changes_the_key_and_off_changes_nothing() {
         on_bytes[off_bytes.len() + 2..],
         OPTICS_TABLES_REVISION.to_le_bytes()
     );
-    #[cfg(all(feature = "beam", beam_tests))]
-    {
-        use super::key::beam_cache_key;
-        use crate::renderer::beam::BeamSettings;
-        let beam = BeamSettings::default();
-        assert_ne!(
-            beam_cache_key(&off, &beam, 8),
-            beam_cache_key(&on, &beam, 8)
-        );
-        assert_eq!(beam_cache_key(&on, &beam, 8), beam_cache_key(&on, &beam, 8));
-    }
 }
 
-/// A finer lighting tolerance is another beam key: it changes the leaves, so kept ones do not fit.
-#[cfg(all(feature = "beam", beam_tests))]
+/// The key is a function of the scene and the build settings only; the camera pose is
+/// one of its parts, and the same scene with the same settings gives the same key.
 #[test]
-fn the_lighting_tolerance_changes_the_beam_key() {
-    use super::key::beam_cache_key;
-    use crate::renderer::beam::BeamSettings;
-    let rig = Rig::cube_from_above(glass());
-    let scene = rig.scene(SIZE, 8);
-    let build = BuildSettings::default();
-    let inputs = CacheKeyInputs::from_scene(&scene, Mat4::IDENTITY, &build);
-    let beam = BeamSettings::default();
-    let finer = BeamSettings {
-        lighting_tolerance: beam.lighting_tolerance * 0.5,
-        ..beam
-    };
-    assert_ne!(
-        beam_cache_key(&inputs, &beam, 8),
-        beam_cache_key(&inputs, &finer, 8)
-    );
-}
-
-#[test]
-fn the_pose_changes_the_key() {
+fn the_key_is_a_function_of_the_scene_and_the_settings_only() {
     let base = Rig::cube_from_above(glass());
     let moved = Rig::new(
         base.planes.clone(),
         glass(),
-        Camera::new(0.02, std::f32::consts::FRAC_PI_2, 8.0, 24.0),
+        Camera::new(0.02, std::f32::consts::FRAC_PI_2, 8.0, 24.0)
+            .expect("a fixed pose is a valid camera"),
     );
     let zoomed = Rig::new(
         base.planes.clone(),
         glass(),
-        Camera::new(0.0, std::f32::consts::FRAC_PI_2, 7.0, 24.0),
+        Camera::new(0.0, std::f32::consts::FRAC_PI_2, 7.0, 24.0)
+            .expect("a fixed pose is a valid camera"),
     );
     let wider = Rig::new(
         base.planes.clone(),
         glass(),
-        Camera::new(0.0, std::f32::consts::FRAC_PI_2, 8.0, 30.0),
+        Camera::new(0.0, std::f32::consts::FRAC_PI_2, 8.0, 30.0)
+            .expect("a fixed pose is a valid camera"),
     );
     let key = key_of(&base, SIZE);
     assert_ne!(key, key_of(&moved, SIZE));
@@ -240,12 +212,7 @@ fn the_pose_changes_the_key() {
     assert_ne!(key, key_of(&wider, SIZE));
 
     let scene = base.scene(SIZE, 8);
-    let rotated = CacheKey::from_scene(
-        &scene,
-        Mat4::from_rotation_y(0.01),
-        &BuildSettings::default(),
-    );
-    assert_ne!(key, rotated);
+    assert_eq!(key, CacheKey::from_scene(&scene, &BuildSettings::default()));
 }
 
 #[test]
@@ -307,7 +274,7 @@ fn the_design_and_the_resolution_change_the_key() {
 fn the_build_settings_change_the_key() {
     let rig = Rig::cube_from_above(glass());
     let scene = rig.scene(SIZE, 8);
-    let key = |settings: BuildSettings| CacheKey::from_scene(&scene, Mat4::IDENTITY, &settings);
+    let key = |settings: BuildSettings| CacheKey::from_scene(&scene, &settings);
     let base = key(BuildSettings::default());
     assert_ne!(
         base,
@@ -372,11 +339,7 @@ fn the_build_settings_change_the_key() {
     // The bounce limit shapes the records too.
     assert_ne!(
         base,
-        CacheKey::from_scene(
-            &rig.scene(SIZE, 9),
-            Mat4::IDENTITY,
-            &BuildSettings::default()
-        )
+        CacheKey::from_scene(&rig.scene(SIZE, 9), &BuildSettings::default())
     );
 }
 
@@ -387,7 +350,7 @@ fn finishes_count_by_plane_not_by_slice_length() {
     let key = |finishes: &[FacetFinish]| {
         let mut scene = rig.scene(SIZE, 8);
         scene.facet_finishes = finishes;
-        CacheKey::from_scene(&scene, Mat4::IDENTITY, &settings)
+        CacheKey::from_scene(&scene, &settings)
     };
     let none = key(&[]);
     // A slice padded with the default finish renders the same, so it keys the same.

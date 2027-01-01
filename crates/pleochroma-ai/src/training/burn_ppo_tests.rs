@@ -4,15 +4,18 @@
 use super::*;
 use crate::env::{GLOBAL_DIM, MOBILITY_INDEX, TIER_DIM};
 
+#[path = "burn_ppo_backend_tests.rs"]
+mod backend_tests;
+#[path = "burn_ppo_bucket_tests.rs"]
+mod bucket_tests;
+
 const DT: usize = TIER_DIM;
 const DG: usize = GLOBAL_DIM;
 
-#[allow(
-    clippy::suboptimal_flops,
-    reason = "fixed test-input generator; fusing would change the inputs the tests were tuned on"
-)]
 fn val(i: usize) -> f32 {
-    ((i as f32) * 0.37 + 0.11).sin() * 0.8
+    // Preserve the deterministic fixture's separately rounded phase.
+    let phase = (i as f32) * 0.37;
+    (phase + 0.11).sin() * 0.8
 }
 
 fn shape(max_tiers: usize) -> ModelShape {
@@ -104,37 +107,6 @@ fn current_log_probs(tr: &BurnTrainer, d: &Data) -> Vec<f32> {
     host_vec(lp).unwrap()
 }
 
-#[cfg(feature = "cuda")]
-fn assert_export_parity(tr: &BurnTrainer, data: &Data) {
-    let exported = tr.model.export_to_set_attention().unwrap();
-    let rollout = tr
-        .rollout_model()
-        .forward_host(&data.states, &data.n_tiers)
-        .unwrap();
-    for (index, (state, &n_tiers)) in data.states.iter().zip(&data.n_tiers).enumerate() {
-        let tokens: Vec<Vec<f32>> = state[DG..]
-            .chunks_exact(DT)
-            .take(n_tiers)
-            .map(<[f32]>::to_vec)
-            .collect();
-        let (policy, value) = exported.forward(&tokens, &state[..DG]).unwrap();
-        for tier in 0..n_tiers {
-            assert!(
-                (policy.mean[tier] - rollout.means[index][tier]).abs() < 1e-4,
-                "mean {index}/{tier}"
-            );
-            assert!(
-                (policy.log_std[tier] - rollout.log_stds[index][tier]).abs() < 1e-4,
-                "log std {index}/{tier}"
-            );
-        }
-        assert!(
-            (value - rollout.values[index]).abs() < 1e-4,
-            "value {index}"
-        );
-    }
-}
-
 /// Weights of the sensitivity and gain heads of the trainer's model, read back to the host.
 fn head_weights(tr: &BurnTrainer) -> (Vec<f32>, Vec<f32>) {
     let net = tr.model.export_to_set_attention().unwrap();
@@ -156,7 +128,7 @@ fn padded_tiers_do_not_change_log_prob_or_entropy() {
 
     let eval = |tr: &BurnTrainer, d: &Data| {
         let zeros = [0.0f32];
-        let p = tr.pack(&d.batch(&zeros), &[0]);
+        let p = tr.pack_at_width(&d.batch(&zeros), &[0], tr.max_tiers);
         let out = tr.model.forward(p.tiers, p.globals, p.mask);
         let (lp, ent) =
             masked_log_prob_and_entropy(p.actions, out.mean, out.log_std, p.action_mask);
@@ -212,8 +184,10 @@ fn pack_builds_the_action_mask_from_real_and_free() {
     let p = tr.pack(&d.batch(&old), &[0]);
     let real = host_vec(p.mask).unwrap();
     let act = host_vec(p.action_mask).unwrap();
-    for k in 0..6 {
-        assert_eq!(real[k], if k < nt { 1.0 } else { 0.0 });
+    assert_eq!(real.len(), nt);
+    assert_eq!(act.len(), nt);
+    for k in 0..nt {
+        assert_eq!(real[k], 1.0);
         let free = k < nt && k % 2 == 0;
         assert_eq!(act[k], if free { 1.0 } else { 0.0 }, "tier {k}");
     }
@@ -236,7 +210,9 @@ fn pack_copies_states_and_ppo_columns_in_the_order_of_the_indices() {
     let tiers = host_vec(p.tiers).unwrap();
     let mask = host_vec(p.mask).unwrap();
     let actions = host_vec(p.actions).unwrap();
-    let tier_values = max_tiers * DT;
+    let bucket_width = 4;
+    let tier_values = bucket_width * DT;
+    assert_eq!(tiers.len(), order.len() * tier_values);
     for (row, &sample) in order.iter().enumerate() {
         let state = &d.states[sample];
         assert_eq!(
@@ -246,19 +222,19 @@ fn pack_copies_states_and_ppo_columns_in_the_order_of_the_indices() {
         );
         assert_eq!(
             tiers[row * tier_values..(row + 1) * tier_values],
-            state[DG..],
+            state[DG..DG + tier_values],
             "tiers {row}"
         );
         let n = d.n_tiers[sample];
-        for k in 0..max_tiers {
+        for k in 0..bucket_width {
             assert_eq!(
-                mask[row * max_tiers + k],
+                mask[row * bucket_width + k],
                 if k < n { 1.0 } else { 0.0 },
                 "mask {row},{k}"
             );
             // Actions are zero-padded to the tier axis.
             let want = if k < n { d.actions[sample][k] } else { 0.0 };
-            assert_eq!(actions[row * max_tiers + k], want, "action {row},{k}");
+            assert_eq!(actions[row * bucket_width + k], want, "action {row},{k}");
         }
     }
     assert_eq!(host_vec(p.returns).unwrap(), [d.returns[2], d.returns[0]]);
@@ -385,7 +361,7 @@ fn positive_advantages_raise_the_log_prob_of_taken_actions() {
         ..PpoConfig::default()
     };
     let mut tr = BurnTrainer::new_cpu(shape(6), config).unwrap();
-    tr.load_weights(&GemstoneSetAttentionNetwork::new(DT, DG, 16, 4, 2, 0xC0FFEE).unwrap())
+    tr.load_weights(&GemstoneSetAttentionNetwork::new(DT, DG, 16, 4, 2, 0x00C0_FFEE).unwrap())
         .unwrap();
     let mut d = synthetic(16, 6, |_| 1.0);
     draw_actions_from_the_policy(&tr, &mut d, 0x5EED);
@@ -566,6 +542,11 @@ fn epoch_loop_stops_early_when_kl_exceeds_target() {
     let initial = tight.model.export_to_set_attention().unwrap();
     let m = tight.train_rollout_epochs(&d.batch(&old)).unwrap();
     assert!(m.early_stopped);
+    assert_eq!(m.attempted_minibatches, 1);
+    assert_eq!(m.refused_minibatches, 1);
+    assert_eq!(m.applied_minibatches, 0);
+    assert_eq!(m.measured_samples, 8);
+    assert!(m.applied_samples.is_none());
     assert_eq!(tight.update_count(), 0);
     assert_eq!(tight.model.export_to_set_attention().unwrap(), initial);
     assert!(
@@ -578,14 +559,42 @@ fn epoch_loop_stops_early_when_kl_exceeds_target() {
         .unwrap()
         .with_seed(3);
     let old = shifted(&loose);
-    assert!(
-        !loose
-            .train_rollout_epochs(&d.batch(&old))
-            .unwrap()
-            .early_stopped
-    );
+    let full = loose.train_rollout_epochs(&d.batch(&old)).unwrap();
+    assert!(!full.early_stopped);
     // 4 epochs x (16 samples / 8 per mini-batch) = 8 updates.
     assert_eq!(loose.update_count(), 8);
+    assert_eq!(full.attempted_minibatches, 8);
+    assert_eq!(full.applied_minibatches, 8);
+    assert_eq!(full.measured_samples, 64);
+    assert_eq!(full.applied_samples.unwrap().samples, 64);
+}
+
+#[test]
+fn the_second_ppo_minibatch_can_refuse_after_an_actual_first_adam_step() {
+    let config = PpoConfig {
+        target_kl: 1e-3,
+        learning_rate: 1e-5,
+        mini_batch_size: 8,
+        epochs_per_batch: 2,
+        ..PpoConfig::default()
+    };
+    let mut trainer = BurnTrainer::new_cpu(shape(6), config)
+        .unwrap()
+        .with_seed(89);
+    let initial = trainer.model.export_to_set_attention().unwrap();
+    let data = synthetic(9, 6, |_| 1.0);
+    let mut old = current_log_probs(&trainer, &data);
+    let mut order: Vec<_> = (0..old.len()).collect();
+    Prng::new(89).shuffle(&mut order);
+    old[order[8]] += 0.3;
+    let metrics = trainer.train_rollout_epochs(&data.batch(&old)).unwrap();
+    assert_eq!(metrics.attempted_minibatches, 2);
+    assert_eq!(metrics.applied_minibatches, 1);
+    assert_eq!(metrics.refused_minibatches, 1);
+    assert_eq!(metrics.measured_samples, 9);
+    assert_eq!(metrics.applied_samples.unwrap().samples, 8);
+    assert_eq!(trainer.update_count(), 1);
+    assert_ne!(trainer.model.export_to_set_attention().unwrap(), initial);
 }
 
 #[test]
@@ -628,67 +637,56 @@ fn invalid_trainer_arguments_are_rejected() {
 }
 
 #[test]
-fn explicit_cuda_preserves_invalid_configuration_errors_before_backend_access() {
-    let invalid = PpoConfig {
-        mini_batch_size: 0,
-        ..PpoConfig::default()
-    };
-    assert!(matches!(
-        BurnTrainer::new_cuda(shape(6), invalid),
-        Err(TrainError::InvalidConfig(_))
-    ));
-    assert!(matches!(
-        BurnTrainer::new_cuda(shape(0), PpoConfig::default()),
-        Err(TrainError::InvalidConfig(_))
-    ));
-    let invalid_model = ModelShape {
-        d_tier: MOBILITY_INDEX,
-        ..shape(6)
-    };
-    assert!(matches!(
-        BurnTrainer::new_cuda(invalid_model, PpoConfig::default()),
-        Err(TrainError::InvalidConfig(_))
-    ));
-}
+fn failed_import_keeps_weights_adam_and_update_count() {
+    use crate::model::validation_fixtures::NETWORK_CORRUPTIONS;
 
-#[cfg(not(feature = "cuda"))]
-#[test]
-fn explicit_cuda_without_feature_returns_an_actionable_error() {
-    let error = match BurnTrainer::new_cuda(shape(6), PpoConfig::default()) {
-        Err(error) => error,
-        Ok(_) => panic!("CUDA was unexpectedly available without its feature"),
-    };
-    let TrainError::DeviceUnavailable(message) = error else {
-        panic!("expected DeviceUnavailable, got {error:?}");
-    };
-    assert!(message.contains("--features cuda"), "{message}");
-}
+    let initial = GemstoneSetAttentionNetwork::new(DT, DG, 16, 4, 2, 55).unwrap();
+    let mut trainer = BurnTrainer::new_cpu(shape(6), PpoConfig::default()).unwrap();
+    let mut control = BurnTrainer::new_cpu(shape(6), PpoConfig::default()).unwrap();
+    trainer.load_weights(&initial).unwrap();
+    control.load_weights(&initial).unwrap();
 
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires an NVIDIA CUDA device at hardware index 0"]
-fn cuda_ppo_update_and_packed_export_match_pure_inference() {
-    let mut trainer = BurnTrainer::new_cuda(shape(6), PpoConfig::default()).unwrap();
-    let data = synthetic(4, 6, |index| if index % 2 == 0 { 1.0 } else { -1.0 });
-    let old_log_probs = current_log_probs(&trainer, &data);
+    let data = synthetic(4, 6, |i| if i.is_multiple_of(2) { 1.0 } else { -1.0 });
+    let old = current_log_probs(&control, &data);
+    trainer.train_batch(&data.batch(&old)).unwrap();
+    control.train_batch(&data.batch(&old)).unwrap();
     let before = trainer.model.export_to_set_attention().unwrap();
-    let metrics = trainer.train_batch(&data.batch(&old_log_probs)).unwrap();
-    assert_eq!(trainer.update_count(), 1);
-    assert!(
-        [
-            metrics.policy_loss,
-            metrics.value_loss,
-            metrics.entropy,
-            metrics.approx_kl,
-            metrics.clip_fraction,
-            metrics.grad_norm,
-        ]
-        .into_iter()
-        .all(f32::is_finite),
-        "non-finite PPO metrics: {metrics:?}"
+    assert_ne!(before, initial);
+    let count = trainer.update_count();
+    assert!(count > 0);
+    let shuffle = trainer.shuffle.clone();
+
+    for &(name, corrupt) in NETWORK_CORRUPTIONS {
+        let mut candidate = before.clone();
+        corrupt(&mut candidate);
+        let direct = BurnSetAttention::from_set_attention(&candidate, &Device::flex());
+        assert!(
+            matches!(direct, Err(TrainError::ShapeMismatch(message)) if message.contains(name)),
+            "direct import of {name}"
+        );
+        let install = trainer.load_weights(&candidate);
+        assert!(
+            matches!(install, Err(TrainError::ShapeMismatch(message)) if message.contains(name)),
+            "trainer import of {name}"
+        );
+        assert_eq!(
+            trainer.model.export_to_set_attention().unwrap(),
+            before,
+            "{name}"
+        );
+        assert_eq!(trainer.update_count(), count, "{name}");
+        assert_eq!(trainer.shuffle, shuffle, "{name}");
+    }
+
+    // The next update uses the accumulated moments. Resetting Adam on failure would diverge.
+    let old = current_log_probs(&control, &data);
+    trainer.train_batch(&data.batch(&old)).unwrap();
+    control.train_batch(&data.batch(&old)).unwrap();
+    assert_eq!(trainer.update_count(), control.update_count());
+    assert_eq!(
+        trainer.model.export_to_set_attention().unwrap(),
+        control.model.export_to_set_attention().unwrap()
     );
-    assert_ne!(trainer.model.export_to_set_attention().unwrap(), before);
-    assert_export_parity(&trainer, &data);
 }
 
 #[test]

@@ -1,8 +1,8 @@
-//! The picture toolbar's quick colour change, as the render pipeline sees it.
+//! The picture toolbar's quick color change, as the render pipeline sees it.
 //!
-//! A cutter can recolour the rendered stone from the toolbar without making a custom
+//! A cutter can recolor the rendered stone from the toolbar without making a custom
 //! material. When the view shows the editor's open design with the render material linked
-//! to it, the pick is the design's own colour override and already travels in
+//! to it, the pick is the design's own color override and already travels in
 //! `RenderContext::material_override` (see
 //! `gui::editor::view::inspector::sync_viewport_material_link`).
 //! In every other case (a library design, or the render material unlinked) the pick is
@@ -19,11 +19,12 @@
 //! analysis. The decisions are plain functions ([`color_target`], [`effective_view_color`])
 //! so they are tested without a window.
 
-use super::{PlanesOwner, RenderContext, resolve_material, resolve_material_with_override};
+use super::{PlanesOwner, RenderContext};
+use pleochroma::render_setup::find_material;
 use pleochroma::optics::{
-    absorption::BandShape,
+    absorption::AbsorptionBand,
     materials::{
-        AbsorptionUnit, GemMaterial,
+        GemMaterial,
         variants::{ColorVariant, VariantProvenance},
     },
 };
@@ -32,17 +33,17 @@ use pleochroma_cut_core::{
     material::{CUSTOM_VARIANT_KEY, VariantChoice},
 };
 
-/// Who a colour pick in the picture toolbar changes.
+/// Who a color pick in the picture toolbar changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorTarget {
-    /// The open design's own colour override: an undoable edit, like the Stone tab's
-    /// colour box.
+    /// The open design's own color override: an undoable edit, like the Stone tab's
+    /// color box.
     Design,
-    /// Only the colour the view renders; the design and the catalogue are not touched.
+    /// Only the color the view renders; the design and the catalogue are not touched.
     View,
 }
 
-/// Where a colour pick goes: into the design only while the view shows the editor's
+/// Where a color pick goes: into the design only while the view shows the editor's
 /// open design (`owner`) with the render material linked to it (`linked`).
 #[must_use]
 pub const fn color_target(linked: bool, owner: PlanesOwner) -> ColorTarget {
@@ -99,48 +100,38 @@ impl ViewVariant {
             .is_ok()
     }
 
-    /// Everything that decides what the variant renders, as bit patterns, for the scene identity
-    /// (a floating point `NaN` can then never make a key unequal to itself): the unit, the
-    /// reference path, every band of every ray, the material and whether it is a Custom Color
-    /// (both decide [`Self::fits`]). The label and key text are not part of it.
+    /// Whether both variants render the same, as the scene identity compares them. Numbers are
+    /// compared as bit patterns (a floating point `NaN` equals itself): the unit, the reference
+    /// path, every band of every ray, the material and whether it is a Custom Color (both decide
+    /// [`Self::fits`]). The label and key text do not count. Nothing is allocated.
     #[must_use]
-    pub fn identity_words(&self) -> Vec<u32> {
-        let tensor = &self.choice.absorption;
-        let mut words = vec![
-            match self.choice.unit {
-                AbsorptionUnit::ModelUnit => 0,
-                AbsorptionUnit::PerMm => 1,
-            },
-            self.choice.reference_path_mm.to_bits(),
-            u32::from(tensor.is_pleochroic),
-            u32::from(self.choice.key == CUSTOM_VARIANT_KEY),
-        ];
-        words.extend(self.material.bytes().map(u32::from));
-        let beta = tensor.beta_ray.as_deref();
-        for (marker, set) in [
-            (1_u32, Some(tensor.o_ray.as_slice())),
-            (2, Some(tensor.e_ray.as_slice())),
-            (3, beta),
-        ] {
-            let Some(set) = set else {
-                continue;
-            };
-            words.push(marker);
-            words.push(u32::try_from(set.len()).unwrap_or(u32::MAX));
-            for band in set {
-                words.extend([
-                    band.center_nm.to_bits(),
-                    band.width_nm.to_bits(),
-                    band.peak.to_bits(),
-                    match band.shape {
-                        BandShape::GaussianWavelength => 0,
-                        BandShape::GaussianEnergy => 1,
-                    },
-                ]);
+    pub fn renders_like(&self, other: &Self) -> bool {
+        let (mine, theirs) = (&self.choice, &other.choice);
+        let (tensor, other_tensor) = (&mine.absorption, &theirs.absorption);
+        mine.unit == theirs.unit
+            && mine.reference_path_mm.to_bits() == theirs.reference_path_mm.to_bits()
+            && tensor.pleochroic() == other_tensor.pleochroic()
+            && (mine.key == CUSTOM_VARIANT_KEY) == (theirs.key == CUSTOM_VARIANT_KEY)
+            && self.material == other.material
+            && bands_alike(&tensor.o_ray, &other_tensor.o_ray)
+            && bands_alike(&tensor.e_ray, &other_tensor.e_ray)
+            && match (&tensor.beta_ray, &other_tensor.beta_ray) {
+                (None, None) => true,
+                (Some(mine), Some(theirs)) => bands_alike(mine, theirs),
+                _ => false,
             }
-        }
-        words
     }
+}
+
+/// Whether two band sets have the same bands, bit for bit.
+fn bands_alike(mine: &[AbsorptionBand], theirs: &[AbsorptionBand]) -> bool {
+    mine.len() == theirs.len()
+        && mine.iter().zip(theirs).all(|(a, b)| {
+            a.center_nm.to_bits() == b.center_nm.to_bits()
+                && a.width_nm.to_bits() == b.width_nm.to_bits()
+                && a.peak.to_bits() == b.peak.to_bits()
+                && a.shape == b.shape
+        })
 }
 
 /// The picture toolbar's view-only color.
@@ -207,13 +198,38 @@ impl ViewColor {
     pub fn band_rows(&self) -> Option<&[[f32; 3]]> {
         self.bands.as_deref().filter(|rows| !rows.is_empty())
     }
+
+    /// Whether both colors render the same, as the scene identity compares them: the triple,
+    /// the band rows ([`Self::band_rows`]) and the variants ([`ViewVariant::renders_like`]),
+    /// numbers as bit patterns. Nothing is allocated.
+    #[must_use]
+    pub fn renders_like(&self, other: &Self) -> bool {
+        let rows_alike = match (self.band_rows(), other.band_rows()) {
+            (None, None) => true,
+            (Some(mine), Some(theirs)) => {
+                mine.len() == theirs.len()
+                    && mine
+                        .iter()
+                        .zip(theirs)
+                        .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))
+            }
+            _ => false,
+        };
+        self.triple.map(f32::to_bits) == other.triple.map(f32::to_bits)
+            && rows_alike
+            && match (&self.variant, &other.variant) {
+                (None, None) => true,
+                (Some(mine), Some(theirs)) => mine.renders_like(theirs),
+                _ => false,
+            }
+    }
 }
 
-/// The view colour that is in force: `view` only when picks go to the view ([`ColorTarget::View`])
-/// and the traced material does not define its own colour (`physics`).
+/// The view color that is in force: `view` only when picks go to the view ([`ColorTarget::View`])
+/// and the traced material does not define its own color (`physics`).
 ///
-/// A design's own override is never a view colour, and a material with a physics recipe is never
-/// recoloured.
+/// A design's own override is never a view color, and a material with a physics recipe is never
+/// recolored.
 #[must_use]
 pub fn effective_view_color<T>(view: Option<T>, target: ColorTarget, physics: bool) -> Option<T> {
     match (target, physics) {
@@ -222,51 +238,39 @@ pub fn effective_view_color<T>(view: Option<T>, target: ColorTarget, physics: bo
     }
 }
 
-/// The built-in material table, built once: the hook below runs every frame while a
-/// view color is in force.
-fn builtin_materials() -> &'static [GemMaterial] {
-    GemMaterial::built_in()
-}
-
 impl RenderContext {
-    /// Who a colour pick changes right now: see [`color_target`].
+    /// Who a color pick changes right now: see [`color_target`].
     #[must_use]
     pub const fn color_target(&self) -> ColorTarget {
-        color_target(self.material_linked, self.planes_owner)
+        color_target(self.follows.material_linked, self.planes_owner)
     }
 
-    /// The view-only body colour that applies to the stone being rendered, if any: see
+    /// The view-only body color that applies to the stone being rendered, if any: see
     /// [`effective_view_color`]. Part of the scene identity, so a change restarts the
     /// accumulation (local and remote).
     #[must_use]
-    pub fn effective_view_body_color(&self) -> Option<ViewColor> {
-        // Asked every frame: nothing else is computed while the setting is off.
+    pub fn effective_view_body_color(&self) -> Option<&ViewColor> {
+        // Asked every frame: nothing else is computed while the setting is off or dormant.
         let view = self.view_body_color.as_ref()?;
-        if self.current_view_color_pattern().is_some() {
+        if self.color_target() != ColorTarget::View || self.current_view_color_pattern().is_some() {
             return None;
         }
         effective_view_color(
-            Some(view.clone()),
+            Some(view),
             self.color_target(),
             self.physics_color() || self.zoned_material(),
         )
     }
 
     /// Whether the material being traced (the override when set, else the by-name lookup) has
-    /// colour zones. Its colour is its zones, so no view colour applies to it (like a physics
+    /// color zones. Its color is its zones, so no view color applies to it (like a physics
     /// recipe, see [`effective_view_color`]).
     #[must_use]
     pub fn zoned_material(&self) -> bool {
         if let Some(pattern) = self.current_view_color_pattern() {
             return !pattern.zones.is_empty();
         }
-        resolve_material_with_override(
-            builtin_materials(),
-            &self.custom_materials,
-            self.material_override.as_ref(),
-            &self.material_name,
-        )
-        .is_some_and(|material| material.zoning.is_some())
+        self.base_material().is_some_and(|material| material.zoning.is_some())
     }
 
     /// The face-up colors of the zones of the material being traced (the base zone first, each a
@@ -275,14 +279,7 @@ impl RenderContext {
     #[must_use]
     pub fn zone_swatch_colors(&self) -> Vec<[f32; 3]> {
         self.patterned_view_material()
-            .or_else(|| {
-                resolve_material_with_override(
-                    builtin_materials(),
-                    &self.custom_materials,
-                    self.material_override.as_ref(),
-                    &self.material_name,
-                )
-            })
+            .or_else(|| self.base_material().cloned())
             .map_or_else(Vec::new, |material| {
                 // The colors a viewer sees through the table: the stone's own Crystal Axis and
                 // Second Axis decide which of a two-color zone's colors that is.
@@ -295,14 +292,14 @@ impl RenderContext {
             })
     }
 
-    /// [`Self::material_override`] with the view colour applied: the material every
+    /// [`Self::material_override`] with the view color applied: the material every
     /// render of this context uses in place of the raw override.
     ///
-    /// With no view colour in force this is exactly `material_override.clone()`. With one,
+    /// With no view color in force this is exactly `material_override.clone()`. With one,
     /// the material that would have been rendered (the override, or the by-name lookup) is
-    /// recoloured the way a design's own colour override recolours it
+    /// recolored the way a design's own color override recolors it
     /// (`GemMaterial::with_body_color`): same species, optics and name, isotropic absorption
-    /// of the chosen colour. A color that carries the L*C*h editor's band rows takes them
+    /// of the chosen color. A color that carries the L*C*h editor's band rows takes them
     /// instead (`GemMaterial::with_body_color_bands`, per millimetre like a design's own
     /// bands; the render setup then sizes the material from the stone width). A name that
     /// resolves to nothing stays unresolved (`None` with no override).
@@ -315,14 +312,7 @@ impl RenderContext {
         let Some(color) = self.effective_view_body_color() else {
             return self.material_override.clone();
         };
-        resolve_material_with_override(
-            builtin_materials(),
-            &self.custom_materials,
-            self.material_override.as_ref(),
-            &self.material_name,
-        )
-        .map(|material| recolored(material, &color))
-        .or_else(|| self.material_override.clone())
+        self.base_material().cloned().map(|material| recolored(material, color))
     }
 
     /// The material whose colors the toolbar offers: the traced material (the override's name,
@@ -336,7 +326,7 @@ impl RenderContext {
             .map_or(self.material_name.as_str(), |material| {
                 material.name.as_str()
             });
-        resolve_material(builtin_materials(), &self.custom_materials, name)
+        find_material(&self.custom_materials, name).cloned()
     }
 }
 
@@ -366,421 +356,4 @@ fn recolored(material: GemMaterial, color: &ViewColor) -> GemMaterial {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma::optics::materials::body_color::BODY_COLOR_PRESETS;
-    use std::sync::Arc;
-
-    const YELLOW: [f32; 3] = BODY_COLOR_PRESETS[5].absorption_rgb;
-    const EDITOR: PlanesOwner = PlanesOwner::Editor { generation: 3 };
-    const LIBRARY: PlanesOwner = PlanesOwner::Catalogue { entry_id: 7 };
-
-    fn view_ctx(name: &str, colour: Option<[f32; 3]>) -> RenderContext {
-        RenderContext {
-            material_name: name.to_string(),
-            view_body_color: colour.map(ViewColor::triple_only),
-            material_linked: false,
-            ..Default::default()
-        }
-    }
-
-    /// The seven-band rows an L*C*h solve produces: `[centre_nm, width_nm, amplitude_per_mm]`.
-    fn band_rows() -> Vec<[f32; 3]> {
-        vec![[460.0, 45.0, 0.25], [580.0, 60.0, 0.1]]
-    }
-
-    #[test]
-    fn a_banded_view_color_recolours_with_bands_and_per_mm() {
-        use pleochroma::optics::materials::AbsorptionUnit;
-
-        let rows = band_rows();
-        let mut ctx = view_ctx("Sapphire", None);
-        ctx.view_body_color = Some(ViewColor {
-            triple: YELLOW,
-            bands: Some(rows.clone()),
-            variant: None,
-        });
-        let tinted = ctx.tinted_material_override().expect("Sapphire resolves");
-        let base = GemMaterial::sapphire();
-        let expected =
-            GemMaterial::sapphire().with_body_color_bands(&rows, base.absorption_path_scale);
-        assert_eq!(tinted.name, "Sapphire", "the species name must not change");
-        assert_eq!(tinted.dispersion, base.dispersion);
-        assert_eq!(tinted.absorption, expected.absorption);
-        assert_eq!(tinted.absorption_unit, AbsorptionUnit::PerMm);
-        assert_ne!(
-            tinted.absorption,
-            GemMaterial::sapphire().with_body_color(YELLOW).absorption,
-            "the bands win over the triple"
-        );
-
-        // Bands that are empty fall back to the triple (a colourless solve).
-        ctx.view_body_color = Some(ViewColor {
-            triple: YELLOW,
-            bands: Some(Vec::new()),
-            variant: None,
-        });
-        let triple_only = ctx.tinted_material_override().expect("Sapphire resolves");
-        assert_eq!(triple_only.absorption_unit, AbsorptionUnit::ModelUnit);
-        assert_eq!(
-            triple_only.absorption,
-            GemMaterial::sapphire().with_body_color(YELLOW).absorption
-        );
-    }
-
-    #[test]
-    fn a_pick_goes_to_the_design_only_while_the_view_shows_the_linked_open_design() {
-        assert_eq!(color_target(true, EDITOR), ColorTarget::Design);
-        assert_eq!(color_target(false, EDITOR), ColorTarget::View);
-        assert_eq!(color_target(true, LIBRARY), ColorTarget::View);
-        assert_eq!(color_target(false, LIBRARY), ColorTarget::View);
-        let job = PlanesOwner::Job { job_id: 4 };
-        assert_eq!(color_target(true, job), ColorTarget::View);
-        assert_eq!(color_target(false, job), ColorTarget::View);
-        assert_eq!(color_target(true, PlanesOwner::Builtin), ColorTarget::View);
-        assert_eq!(color_target(false, PlanesOwner::Builtin), ColorTarget::View);
-    }
-
-    #[test]
-    fn the_view_colour_applies_only_to_the_view_and_never_to_a_physics_material() {
-        assert_eq!(
-            effective_view_color(Some(YELLOW), ColorTarget::View, false),
-            Some(YELLOW)
-        );
-        assert_eq!(
-            effective_view_color(Some(YELLOW), ColorTarget::Design, false),
-            None,
-            "a design colour is the design's own override, never a view colour on top"
-        );
-        assert_eq!(
-            effective_view_color(Some(YELLOW), ColorTarget::View, true),
-            None,
-            "a material that defines its own colour is not recoloured"
-        );
-        assert_eq!(
-            effective_view_color(None::<[f32; 3]>, ColorTarget::View, false),
-            None
-        );
-    }
-
-    #[test]
-    fn without_a_view_colour_the_override_is_passed_through_untouched() {
-        let mut ctx = view_ctx("Sapphire", None);
-        assert_eq!(ctx.tinted_material_override(), None);
-        ctx.material_override = Some(GemMaterial::diamond());
-        assert_eq!(ctx.tinted_material_override(), Some(GemMaterial::diamond()));
-    }
-
-    #[test]
-    fn a_view_colour_recolours_the_named_material_and_keeps_its_optics() {
-        let tinted = view_ctx("Sapphire", Some(YELLOW))
-            .tinted_material_override()
-            .expect("Sapphire resolves");
-        let base = GemMaterial::sapphire();
-        let expected = GemMaterial::sapphire().with_body_color(YELLOW);
-        assert_eq!(tinted.name, "Sapphire", "the species name must not change");
-        assert_eq!(tinted.dispersion, base.dispersion);
-        assert_eq!(tinted.absorption, expected.absorption);
-        assert_ne!(
-            tinted.absorption, base.absorption,
-            "test premise: the yellow variant differs from sapphire's own colour"
-        );
-    }
-
-    #[test]
-    fn a_view_colour_recolours_a_custom_material_found_by_name() {
-        let mut custom = GemMaterial::diamond();
-        custom.name = "My Garnet".to_string();
-        let mut ctx = view_ctx("my garnet", Some(YELLOW));
-        ctx.custom_materials = Arc::new(vec![custom.clone()]);
-        let tinted = ctx.tinted_material_override().expect("custom resolves");
-        assert_eq!(tinted.name, "My Garnet");
-        assert_eq!(tinted.absorption, custom.with_body_color(YELLOW).absorption);
-    }
-
-    #[test]
-    fn a_view_colour_goes_on_top_of_an_override_material() {
-        let mut ctx = view_ctx("Diamond", Some(YELLOW));
-        ctx.material_override = Some(GemMaterial::sapphire());
-        let tinted = ctx.tinted_material_override().expect("override resolves");
-        assert_eq!(tinted.name, "Sapphire", "the override decides the species");
-        assert_eq!(
-            tinted.absorption,
-            GemMaterial::sapphire().with_body_color(YELLOW).absorption
-        );
-    }
-
-    #[test]
-    fn the_linked_open_design_keeps_its_own_colour_and_ignores_the_view_setting() {
-        let design_material =
-            GemMaterial::sapphire().with_body_color(BODY_COLOR_PRESETS[1].absorption_rgb);
-        let mut ctx = view_ctx("Sapphire", Some(YELLOW));
-        ctx.material_override = Some(design_material.clone());
-        ctx.planes_owner = EDITOR;
-        ctx.material_linked = true;
-        assert_eq!(ctx.effective_view_body_color(), None);
-        assert_eq!(ctx.tinted_material_override(), Some(design_material));
-
-        // Unlinking turns the view colour back on, on top of the dropdown material.
-        ctx.material_linked = false;
-        ctx.material_override = None;
-        assert_eq!(
-            ctx.effective_view_body_color(),
-            Some(ViewColor::triple_only(YELLOW))
-        );
-        // A library design takes the view colour even while the link toggle is on.
-        ctx.material_linked = true;
-        ctx.planes_owner = LIBRARY;
-        assert_eq!(
-            ctx.effective_view_body_color(),
-            Some(ViewColor::triple_only(YELLOW))
-        );
-    }
-
-    #[test]
-    fn a_physics_material_is_not_recoloured() {
-        let mut custom = GemMaterial::diamond();
-        custom.name = "Physics Ruby".to_string();
-        let mut ctx = view_ctx("Physics Ruby", Some(YELLOW));
-        ctx.custom_materials = Arc::new(vec![custom]);
-        ctx.set_custom_material_physics("Physics Ruby", true);
-        assert_eq!(ctx.effective_view_body_color(), None);
-        assert_eq!(ctx.tinted_material_override(), None);
-    }
-
-    /// A zoned material's colour is its zones: a view colour must not recolour it (that would
-    /// swap its `PerMm` zones for a `ModelUnit` triple and change the zone path scale).
-    #[test]
-    fn a_zoned_material_is_not_recoloured() {
-        use pleochroma::optics::{
-            absorption::AbsorptionTensor,
-            zoning::{ZoneAbsorption, ZonedAbsorption},
-        };
-        let zoning = ZonedAbsorption::new(ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(
-            Vec::new(),
-        )));
-        let mut custom = GemMaterial::diamond().with_zoning(zoning);
-        custom.name = "Zoned Rough".to_string();
-        let mut ctx = view_ctx("zoned rough", Some(YELLOW));
-        ctx.custom_materials = Arc::new(vec![custom]);
-        assert!(ctx.zoned_material());
-        assert_eq!(ctx.effective_view_body_color(), None);
-        assert_eq!(ctx.tinted_material_override(), None);
-        assert!(!view_ctx("Sapphire", Some(YELLOW)).zoned_material());
-    }
-
-    #[test]
-    fn an_unresolved_name_stays_unresolved_instead_of_turning_into_something_else() {
-        let ctx = view_ctx("No Such Stone", Some(YELLOW));
-        assert_eq!(ctx.tinted_material_override(), None);
-    }
-
-    #[test]
-    fn changing_the_effective_view_colour_restarts_the_scene_but_a_dormant_one_does_not() {
-        let mut ctx = view_ctx("Sapphire", None);
-        let first = ctx.scene_generation();
-        ctx.view_body_color = Some(ViewColor::triple_only(YELLOW));
-        let second = ctx.scene_generation();
-        assert!(
-            second > first,
-            "a new view colour must restart accumulation"
-        );
-        assert_eq!(ctx.scene_generation(), second, "nothing changed since");
-
-        // The same setting held by a design-driven view is dormant: not a scene change.
-        ctx.planes_owner = EDITOR;
-        ctx.material_linked = true;
-        let third = ctx.scene_generation();
-        assert!(
-            third > second,
-            "the colour stopped applying, the scene changed"
-        );
-        ctx.view_body_color = Some(ViewColor::triple_only(BODY_COLOR_PRESETS[2].absorption_rgb));
-        assert_eq!(
-            ctx.scene_generation(),
-            third,
-            "a view colour that does not apply must not restart the render"
-        );
-    }
-
-    // --- Color variants as the view color ---
-
-    use pleochroma::optics::absorption::{AbsorptionBand, AbsorptionTensor};
-
-    /// A pleochroic (distinct o and e sets) uniaxial choice under `key`.
-    fn pleochroic_choice(key: &str) -> VariantChoice {
-        VariantChoice {
-            key: key.to_owned(),
-            label: "Test Pink".to_owned(),
-            absorption: AbsorptionTensor::uniaxial(
-                vec![AbsorptionBand::energy(550.0, 1500.5, 0.35)],
-                vec![AbsorptionBand::new(430.0, 40.0, 0.12)],
-            ),
-            unit: AbsorptionUnit::PerMm,
-            reference_path_mm: 6.0,
-        }
-    }
-
-    /// A one-set isotropic Custom Color.
-    fn isotropic_choice() -> VariantChoice {
-        VariantChoice {
-            key: CUSTOM_VARIANT_KEY.to_owned(),
-            label: "Custom Color".to_owned(),
-            absorption: AbsorptionTensor::isotropic(vec![AbsorptionBand::new(520.0, 50.0, 0.2)]),
-            unit: AbsorptionUnit::PerMm,
-            reference_path_mm: 5.0,
-        }
-    }
-
-    #[test]
-    fn a_view_variant_on_a_pleochroic_host_keeps_its_pleochroism() {
-        let chosen = pleochroic_choice("sapphire.test");
-        let mut ctx = view_ctx("Sapphire", None);
-        ctx.view_body_color = Some(ViewColor::from_variant("Sapphire", chosen.clone()));
-        let tinted = ctx.tinted_material_override().expect("Sapphire resolves");
-        let base = GemMaterial::sapphire();
-        assert!(tinted.absorption.is_pleochroic, "o and e stay different");
-        assert!(tinted.zoning.is_none());
-        assert_eq!(tinted.absorption, chosen.absorption);
-        assert_eq!(tinted.absorption_unit, AbsorptionUnit::PerMm);
-        assert_eq!(tinted.name, base.name);
-        assert_eq!(tinted.dispersion, base.dispersion);
-        assert_eq!(tinted.birefringence_delta, base.birefringence_delta);
-    }
-
-    #[test]
-    fn a_legacy_view_color_on_a_pleochroic_host_still_renders_as_saved() {
-        let tinted = view_ctx("Sapphire", Some(YELLOW))
-            .tinted_material_override()
-            .expect("Sapphire resolves");
-        assert!(
-            !tinted.absorption.is_pleochroic,
-            "the legacy triple is one color"
-        );
-        assert_eq!(
-            tinted.absorption,
-            GemMaterial::sapphire().with_body_color(YELLOW).absorption
-        );
-    }
-
-    #[test]
-    fn a_variant_that_does_not_fit_the_host_leaves_the_hosts_own_color() {
-        // A pleochroic variant on an isotropic host.
-        let mut ctx = view_ctx("Diamond", None);
-        ctx.view_body_color = Some(ViewColor::from_variant(
-            "Sapphire",
-            pleochroic_choice("sapphire.test"),
-        ));
-        let tinted = ctx.tinted_material_override().expect("Diamond resolves");
-        assert_eq!(tinted.absorption, GemMaterial::diamond().absorption);
-
-        // An isotropic Custom Color on a pleochroic host.
-        let mut ctx = view_ctx("Sapphire", None);
-        ctx.view_body_color = Some(ViewColor::from_variant("Sapphire", isotropic_choice()));
-        let tinted = ctx.tinted_material_override().expect("Sapphire resolves");
-        assert_eq!(tinted.absorption, GemMaterial::sapphire().absorption);
-    }
-
-    #[test]
-    fn a_named_variant_belongs_to_its_material_and_a_custom_color_to_any_host_of_its_rank() {
-        let sapphire = GemMaterial::sapphire();
-        let ruby = GemMaterial::by_name("Ruby").expect("a built-in");
-        let named = ViewVariant::new("Sapphire", pleochroic_choice("sapphire.test"));
-        assert!(named.fits(&sapphire));
-        let mut upper = GemMaterial::sapphire();
-        upper.name = "SAPPHIRE".to_owned();
-        assert!(named.fits(&upper), "ASCII case is ignored");
-        assert!(!named.fits(&ruby), "another material, though the same rank");
-
-        let custom = ViewVariant::new("Sapphire", pleochroic_choice(CUSTOM_VARIANT_KEY));
-        assert!(custom.fits(&sapphire));
-        assert!(custom.fits(&ruby), "a Custom Color belongs to no material");
-        assert!(
-            !custom.fits(&GemMaterial::diamond()),
-            "but the rank must match"
-        );
-    }
-
-    #[test]
-    fn the_variants_identity_covers_every_band_the_unit_and_the_material() {
-        let base = ViewVariant::new("Sapphire", pleochroic_choice("sapphire.test"));
-        // The same content built again has the same words.
-        let again = ViewVariant::new("Sapphire", pleochroic_choice("sapphire.test"));
-        assert_eq!(base.identity_words(), again.identity_words());
-
-        let mut other_peak = base.clone();
-        other_peak.choice.absorption.e_ray[0].peak = 0.13;
-        assert_ne!(other_peak.identity_words(), base.identity_words());
-
-        let mut other_unit = base.clone();
-        other_unit.choice.unit = AbsorptionUnit::ModelUnit;
-        assert_ne!(other_unit.identity_words(), base.identity_words());
-
-        let mut other_material = base.clone();
-        other_material.material = "Ruby".to_owned();
-        assert_ne!(other_material.identity_words(), base.identity_words());
-
-        let mut other_label = base.clone();
-        other_label.choice.label = "Renamed".to_owned();
-        assert_eq!(
-            other_label.identity_words(),
-            base.identity_words(),
-            "a label does not change what renders"
-        );
-    }
-
-    #[test]
-    fn the_color_host_is_the_traced_material_without_any_color() {
-        let mut ctx = view_ctx("Sapphire", None);
-        ctx.material_override =
-            Some(GemMaterial::sapphire().with_color_variant_tensor(
-                pleochroic_choice("x").absorption,
-                AbsorptionUnit::PerMm,
-            ));
-        let host = ctx.color_host().expect("Sapphire resolves");
-        assert_eq!(host.absorption, GemMaterial::sapphire().absorption);
-
-        let mut custom = GemMaterial::diamond();
-        custom.name = "My Garnet".to_string();
-        let mut ctx = view_ctx("my garnet", None);
-        ctx.custom_materials = Arc::new(vec![custom]);
-        assert_eq!(ctx.color_host().expect("custom resolves").name, "My Garnet");
-        assert_eq!(view_ctx("No Such Stone", None).color_host(), None);
-    }
-
-    #[test]
-    fn a_view_color_reads_back_as_the_color_fields_of_a_selection() {
-        let chosen = pleochroic_choice("sapphire.test");
-        let variant = ViewColor::from_variant("Sapphire", chosen.clone()).as_selection();
-        assert_eq!(variant.color_variant_override, Some(chosen));
-        assert_eq!(variant.body_color_override, None);
-
-        let banded = ViewColor {
-            triple: YELLOW,
-            bands: Some(band_rows()),
-            variant: None,
-        }
-        .as_selection();
-        assert_eq!(banded.body_color_override, Some(YELLOW));
-        assert_eq!(banded.body_color_bands_override, Some(band_rows()));
-        assert_eq!(banded.color_variant_override, None);
-
-        let plain = ViewColor::triple_only(YELLOW).as_selection();
-        assert_eq!(plain.body_color_override, Some(YELLOW));
-        assert_eq!(plain.body_color_bands_override, None);
-    }
-
-    #[test]
-    fn a_view_variant_is_dormant_while_the_linked_open_design_drives_the_color() {
-        let mut ctx = view_ctx("Sapphire", None);
-        ctx.view_body_color = Some(ViewColor::from_variant(
-            "Sapphire",
-            pleochroic_choice("sapphire.test"),
-        ));
-        assert!(ctx.effective_view_body_color().is_some());
-        ctx.planes_owner = EDITOR;
-        ctx.material_linked = true;
-        assert_eq!(ctx.effective_view_body_color(), None);
-        assert_eq!(ctx.tinted_material_override(), None);
-    }
-}
+mod tests;

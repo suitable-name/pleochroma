@@ -1,9 +1,11 @@
 import { Theme } from "../theme.slint";
+import { PopupPlace } from "../models/popup_place.slint";
 import { PathsCard, PathsBadge, PathsChip, PathsPictures } from "../models/paths.slint";
 import { WrapNote } from "editor_inspector/wrap_note.slint";
 import { R3Link, R3Delta } from "kit/r3c.slint";
 import { KitIcon, KitIcons, KitGlass, KitBadge } from "kit/kit.slint";
-import { TierMenuSurface, TierMenuItem, TierMenuSeparator } from "editor_tier_table/tier_menu_parts.slint";
+import { KitMenu, KitMenuItem, KitMenuRule } from "@pleochroma-kit/components/kit/menu.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A cuttability badge: neutral, earned (emerald) or a warning (amber). The tooltip names what the
 // badge means (the floating tiers of "2 tiers without a meet point").
@@ -16,7 +18,7 @@ export component CutBadge inherits KitBadge {
     accessible-role: AccessibleRole.text;
     accessible-label: root.badge.text;
     accessible-description: root.badge.tooltip;
-    if root.badge.tooltip != "": Tooltip { text: @markdown("\{root.badge.tooltip}"); }
+    if root.badge.tooltip != "": Tooltip { TooltipText { text: @markdown("\{root.badge.tooltip}"); } }
 }
 
 // The cut badges of a card or of the detail page, wrapped by their measured widths: a badge stays on
@@ -81,7 +83,7 @@ export component BadgeFlow inherits Rectangle {
     property <int> ln7: root.ln6 + (root.join7 ? 0 : 1);
     property <int> last_line: (root.count > 7 ? root.ln7 : (root.count > 6 ? root.ln6 : (root.count > 5 ? root.ln5 : (root.count > 4 ? root.ln4 : (root.count > 3 ? root.ln3 : (root.count > 2 ? root.ln2 : (root.count > 1 ? root.ln1 : root.ln0)))))));
 
-    height: root.count > 0 ? (root.last_line + 1) * 20px + root.last_line * 5px : 0px;
+    height: root.count > 0 ? (min(root.last_line, 3) + 1) * 20px + min(root.last_line, 3) * 5px : 0px;
 
     m0 := Text { visible: false; accessible-role: none; font-size: 11px; font-weight: 600; text: root.label(0); }
     m1 := Text { visible: false; accessible-role: none; font-size: 11px; font-weight: 600; text: root.label(1); }
@@ -91,22 +93,18 @@ export component BadgeFlow inherits Rectangle {
     m5 := Text { visible: false; accessible-role: none; font-size: 11px; font-weight: 600; text: root.label(5); }
     m6 := Text { visible: false; accessible-role: none; font-size: 11px; font-weight: 600; text: root.label(6); }
     m7 := Text { visible: false; accessible-role: none; font-size: 11px; font-weight: 600; text: root.label(7); }
-    if root.angles_only && 0 == 0: KitBadge { x: root.x0; y: root.ln0 * 25px; text: "Angles only"; }
-    if root.count > 0 && root.off <= 0: CutBadge { x: root.x0; y: root.ln0 * 25px; badge: root.badges[0 - root.off]; }
-    if root.angles_only && 1 == 0: KitBadge { x: root.x1; y: root.ln1 * 25px; text: "Angles only"; }
-    if root.count > 1 && root.off <= 1: CutBadge { x: root.x1; y: root.ln1 * 25px; badge: root.badges[1 - root.off]; }
-    if root.angles_only && 2 == 0: KitBadge { x: root.x2; y: root.ln2 * 25px; text: "Angles only"; }
-    if root.count > 2 && root.off <= 2: CutBadge { x: root.x2; y: root.ln2 * 25px; badge: root.badges[2 - root.off]; }
-    if root.angles_only && 3 == 0: KitBadge { x: root.x3; y: root.ln3 * 25px; text: "Angles only"; }
-    if root.count > 3 && root.off <= 3: CutBadge { x: root.x3; y: root.ln3 * 25px; badge: root.badges[3 - root.off]; }
-    if root.angles_only && 4 == 0: KitBadge { x: root.x4; y: root.ln4 * 25px; text: "Angles only"; }
-    if root.count > 4 && root.off <= 4: CutBadge { x: root.x4; y: root.ln4 * 25px; badge: root.badges[4 - root.off]; }
-    if root.angles_only && 5 == 0: KitBadge { x: root.x5; y: root.ln5 * 25px; text: "Angles only"; }
-    if root.count > 5 && root.off <= 5: CutBadge { x: root.x5; y: root.ln5 * 25px; badge: root.badges[5 - root.off]; }
-    if root.angles_only && 6 == 0: KitBadge { x: root.x6; y: root.ln6 * 25px; text: "Angles only"; }
-    if root.count > 6 && root.off <= 6: CutBadge { x: root.x6; y: root.ln6 * 25px; badge: root.badges[6 - root.off]; }
-    if root.angles_only && 7 == 0: KitBadge { x: root.x7; y: root.ln7 * 25px; text: "Angles only"; }
-    if root.count > 7 && root.off <= 7: CutBadge { x: root.x7; y: root.ln7 * 25px; badge: root.badges[7 - root.off]; }
+
+    // The place of slot `k`: the measured chain above, read by slot.
+    function slot_x(k: int) -> length {
+        return k <= 0 ? root.x0 : (k == 1 ? root.x1 : (k == 2 ? root.x2 : (k == 3 ? root.x3 : (k == 4 ? root.x4 : (k == 5 ? root.x5 : (k == 6 ? root.x6 : root.x7))))));
+    }
+    function slot_line(k: int) -> int {
+        return k <= 0 ? root.ln0 : (k == 1 ? root.ln1 : (k == 2 ? root.ln2 : (k == 3 ? root.ln3 : (k == 4 ? root.ln4 : (k == 5 ? root.ln5 : (k == 6 ? root.ln6 : root.ln7))))));
+    }
+    // "Angles only" takes slot 0 when set (`off` is 1), the model's badge j takes slot j + off.
+    // At most four lines, so the card keeps its height; the rest is on the detail page.
+    for k in root.off: KitBadge { x: root.slot_x(k); y: root.slot_line(k) * 25px; text: "Angles only"; }
+    for b[j] in root.badges: CutBadge { visible: root.slot_line(j + root.off) < 4; x: root.slot_x(j + root.off); y: root.slot_line(j + root.off) * 25px; badge: b; }
 }
 
 // A delta chip of a card: the figure, its value and its change, colored by better or worse.
@@ -152,16 +150,21 @@ component ChipFlow inherits Rectangle {
     property <int> line3: root.line2 + (root.join3 ? 0 : 1);
     property <int> last_line: root.chips.length > 3 ? root.line3 : (root.chips.length > 2 ? root.line2 : (root.chips.length > 1 ? root.line1 : 0));
 
-    height: root.chips.length > 0 ? (root.last_line + 1) * 18px + root.last_line * 5px : 0px;
+    height: root.chips.length > 0 ? (min(root.last_line, 2) + 1) * 18px + min(root.last_line, 2) * 5px : 0px;
 
     m0 := Text { visible: false; accessible-role: none; font-size: 10px; font-weight: 700; text: root.label(0); }
     m1 := Text { visible: false; accessible-role: none; font-size: 10px; font-weight: 700; text: root.label(1); }
     m2 := Text { visible: false; accessible-role: none; font-size: 10px; font-weight: 700; text: root.label(2); }
     m3 := Text { visible: false; accessible-role: none; font-size: 10px; font-weight: 700; text: root.label(3); }
-    if root.chips.length > 0: PathChip { x: 0px; y: 0px; chip: root.chips[0]; }
-    if root.chips.length > 1: PathChip { x: root.x1; y: root.line1 * 23px; chip: root.chips[1]; }
-    if root.chips.length > 2: PathChip { x: root.x2; y: root.line2 * 23px; chip: root.chips[2]; }
-    if root.chips.length > 3: PathChip { x: root.x3; y: root.line3 * 23px; chip: root.chips[3]; }
+
+    function slot_x(k: int) -> length {
+        return k <= 0 ? 0px : (k == 1 ? root.x1 : (k == 2 ? root.x2 : root.x3));
+    }
+    function slot_line(k: int) -> int {
+        return k <= 0 ? 0 : (k == 1 ? root.line1 : (k == 2 ? root.line2 : root.line3));
+    }
+    // At most three lines of chips, so the card keeps its height; the detail page shows them all.
+    for c[j] in root.chips: PathChip { visible: root.slot_line(j) < 3; x: root.slot_x(j); y: root.slot_line(j) * 23px; chip: c; }
 }
 
 // A text button of the card's action row. `reader_label` names the card for a screen reader.
@@ -172,8 +175,11 @@ export component PathButton inherits Rectangle {
     // 0 plain, 1 primary (Apply), 2 on (Previewing).
     in property <int> kind: 0;
     in property <bool> enabled: true;
+    // Why the button is greyed out. Shown in place of the hint while it is.
+    in property <string> reason;
     in property <length> w: 92px;
     callback clicked();
+    property <string> said: !root.enabled && root.reason != "" ? root.reason : root.hint;
 
     width: max(root.w, btn_text.preferred-width + 16px);
     height: 28px;
@@ -186,7 +192,7 @@ export component PathButton inherits Rectangle {
     border-color: fs.has-focus ? Theme.accent-cyan-hover : (root.kind == 1 ? Theme.accent-cyan : (root.kind == 2 ? Theme.accent-cyan : Theme.border-dialog));
     accessible-role: AccessibleRole.button;
     accessible-label: root.reader_label != "" ? root.reader_label : root.text;
-    accessible-description: root.hint;
+    accessible-description: root.said;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
@@ -194,10 +200,10 @@ export component PathButton inherits Rectangle {
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     fs := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.clicked();
                 return accept;
@@ -224,6 +230,7 @@ export component PathButton inherits Rectangle {
             root.clicked();
         }
     }
+    if root.said != "": Tooltip { TooltipText { text: @markdown("\{root.said}"); } }
 }
 
 // One picture of a card: face up or rocked, with its caption on glass and, while it is still the
@@ -236,9 +243,17 @@ export component CardPicture inherits Rectangle {
     in property <image> alt_source;
     in property <string> alt_caption;
     in property <string> tag;
-    callback clicked();
+    // The gallery's selection area owns the pointer. Detail pictures only track local hover.
+    in property <bool> use_card_pointer: false;
+    in property <bool> card_hovered: false;
+    in property <length> pointer_x;
+    in property <length> pointer_y;
 
-    property <bool> swap: pic_touch.has-hover && root.alt_source.width > 0;
+    property <bool> pointer_inside: root.card_hovered
+        && root.pointer_x >= root.absolute-position.x && root.pointer_x < root.absolute-position.x + root.width
+        && root.pointer_y >= root.absolute-position.y && root.pointer_y < root.absolute-position.y + root.height;
+    property <bool> swap: root.alt_source.width > 0
+        && (root.use_card_pointer ? root.pointer_inside : pic_touch.has-hover);
 
     border-radius: Theme.radius-sm;
     background: Theme.bg-darkest;
@@ -246,7 +261,7 @@ export component CardPicture inherits Rectangle {
     border-color: Theme.accent-cyan;
     clip: true;
     accessible-role: AccessibleRole.image;
-    accessible-label: root.caption;
+    accessible-label: root.swap ? root.alt_caption : root.caption;
     Image {
         x: 4px;
         y: 4px;
@@ -287,13 +302,15 @@ export component CardPicture inherits Rectangle {
         }
     }
     pic_touch := TouchArea {
-        clicked => { root.clicked(); }
+        enabled: !root.use_card_pointer && root.alt_source.width > 0;
     }
 }
 
 // The "···" button of a card.
 component MoreButton inherits Rectangle {
     in property <bool> open: false;
+    // The Advanced interface has the Variants and Trials entries in the menu.
+    in property <bool> advanced: true;
     in property <string> reader_label;
     callback clicked();
 
@@ -305,10 +322,11 @@ component MoreButton inherits Rectangle {
     border-color: fs.has-focus ? Theme.accent-cyan-hover : (root.open ? Theme.accent-cyan : Theme.border-dialog);
     accessible-role: AccessibleRole.button;
     accessible-label: root.reader_label;
-    accessible-description: "Save as Variant, Keep as Trial, Explore Further, Dismiss";
+    accessible-description: root.advanced ? "Save as Variant, Keep as Trial, Explore Further, Dismiss" : "Explore Further, Dismiss";
+    accessible-expandable: true;
+    accessible-expanded: root.open;
     accessible-action-default => { root.clicked(); }
 
-    Tooltip { text: @markdown("More actions for this path."); }
     fs := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -333,14 +351,20 @@ component MoreButton inherits Rectangle {
             root.clicked();
         }
     }
+    Tooltip { TooltipText { text: @markdown("More actions for this path."); } }
 }
 
-// The card's action row: Preview (a toggle), Compare…, Apply, and the "···" menu. Used on the card
-// and on the detail page's head. Every callback is one action of the blueprint's 6.3.
+// The card's action row: Preview (a toggle), Compare..., Apply, and the "···" menu. Used on the card
+// and on the detail page's head. Every callback is one action on the path.
 export component PathActions inherits Rectangle {
     // The path's title, for the accessible names ("Apply Culet facets").
     in property <string> title;
     in property <bool> previewed: false;
+    in property <bool> preview_shown: false;
+    // Why Apply and Explore Further cannot be used now; empty when they can.
+    in property <string> refusal;
+    // The Simple interface shows no Variants and no Trials, so the menu offers neither there.
+    in property <bool> advanced: true;
     callback preview();
     callback compare();
     callback apply();
@@ -356,13 +380,13 @@ export component PathActions inherits Rectangle {
         w: 92px;
         text: root.previewed ? "Previewing" : "Preview";
         reader_label: (root.previewed ? "Previewing " : "Preview ") + root.title;
-        hint: root.previewed ? "The path is in the 3D view. Press to end the preview." : "Show this path on the stone in the 3D view. Nothing changes until you apply it.";
+        hint: !root.previewed ? "Show this path in the picture. Nothing changes until you apply it." : root.preview_shown ? "The path is in the picture. Press to end the preview." : "This view shows your design. Switch to Solid or Diagram to see the path. Press to end the preview.";
         kind: root.previewed ? 2 : 0;
         clicked => { root.preview(); }
     }
     compare_button := PathButton {
         w: 92px;
-        text: "Compare…";
+        text: "Compare...";
         reader_label: "Compare " + root.title;
         hint: "Compare your design and this path side by side in the Compare window.";
         clicked => { root.compare(); }
@@ -371,95 +395,232 @@ export component PathActions inherits Rectangle {
         w: 76px;
         text: "Apply";
         reader_label: "Apply " + root.title;
-        hint: "Apply this path as one undoable step. Your design stays in the Trials list.";
+        hint: root.advanced ? "Apply this path as one undoable step. Your design stays in the Trials list." : "Apply this path as one undoable step. One Undo brings your design back.";
         kind: 1;
+        enabled: root.refusal == "";
+        reason: root.refusal;
         clicked => { root.apply(); }
     }
     Rectangle { horizontal-stretch: 1; }
     more_button := MoreButton {
+        open: root.menu_open;
+        advanced: root.advanced;
         reader_label: "More actions for " + root.title;
         clicked => { card_menu.show(); }
     }
     }
 
+    // The entry that waits for the menu to close: an entry inside an `if` reaches this component
+    // only through the menu, which is gone once it has closed. "" for none.
+    property <string> picked;
+    property <bool> menu_open: card_menu.is-open;
+    changed menu_open => { if !root.menu_open { root.act_on_the_choice(); } }
+    function act_on_the_choice() {
+        let choice = root.picked;
+        root.picked = "";
+        if choice == "variant" {
+            root.save_as_variant();
+        } else if choice == "trial" {
+            root.keep_as_trial();
+        }
+    }
+
     card_menu := PopupWindow {
         x: root.width - self.width;
-        y: root.height + 4px;
+        y: PopupPlace.offset_y(root.absolute-position.y, root.height, self.height, 4px);
         width: 210px;
-        height: menu_lay.preferred-height;
-        TierMenuSurface {
-            width: 100%;
-            height: 100%;
-            drop-shadow-blur: 16px;
-            drop-shadow-color: Theme.shadow-medium;
-            menu_lay := VerticalLayout {
-                padding: 4px;
-                save_variant_item := TierMenuItem {
-                    text: "Save as Variant…";
-                    label: "Save as Variant " + root.title;
-                    icon: KitIcons.save;
-                    activated => {
-                        card_menu.close();
-                        root.save_as_variant();
-                    }
+        height: PopupPlace.fit_height(root.absolute-position.y, root.height, list.wanted_height, 4px);
+        close-policy: close-on-click-outside;
+        list := KitMenu {
+            title: "Path Actions";
+            close => { card_menu.close(); }
+            if root.advanced: save_variant_entry := KitMenuItem {
+                text: "Save as Variant...";
+                label: "Save as Variant " + root.title;
+                hint: "Keep this path as a named variant in your library, without applying it.";
+                icon: KitIcons.save;
+                activated => { root.picked = "variant"; card_menu.close(); }
+            }
+            if root.advanced: KitMenuItem {
+                text: "Keep as Trial";
+                label: "Keep as Trial " + root.title;
+                hint: "Add this path to the Trials list.";
+                icon: KitIcons.star;
+                activated => { root.picked = "trial"; card_menu.close(); }
+            }
+            KitMenuItem {
+                text: "Explore Further";
+                label: "Explore Further from " + root.title;
+                hint: "Start a new run from this path's design.";
+                icon: KitIcons.sparkle;
+                enabled: root.refusal == "";
+                reason: root.refusal;
+                activated => {
+                    card_menu.close();
+                    root.explore_further();
                 }
-                TierMenuItem {
-                    text: "Keep as Trial";
-                    label: "Keep as Trial " + root.title;
-                    icon: KitIcons.star;
-                    activated => {
-                        card_menu.close();
-                        root.keep_as_trial();
-                    }
-                }
-                TierMenuItem {
-                    text: "Explore Further";
-                    label: "Explore Further from " + root.title;
-                    icon: KitIcons.sparkle;
-                    activated => {
-                        card_menu.close();
-                        root.explore_further();
-                    }
-                }
-                TierMenuSeparator { }
-                TierMenuItem {
-                    text: "Dismiss";
-                    label: "Dismiss " + root.title;
-                    icon: KitIcons.close;
-                    ink: Theme.text-secondary;
-                    activated => {
-                        card_menu.close();
-                        root.dismiss();
-                    }
+            }
+            KitMenuRule { }
+            KitMenuItem {
+                text: "Dismiss";
+                label: "Dismiss " + root.title;
+                hint: "Remove this card from this result. Show Dismissed brings it back.";
+                icon: KitIcons.close;
+                ink: Theme.text-secondary;
+                activated => {
+                    card_menu.close();
+                    root.dismiss();
                 }
             }
         }
     }
 }
 
-// A path card of the gallery (blueprint 6.3), in two forms with the same parts:
-// - stacked (card narrower than 560 px), about 400 px tall: title and "Addresses" line, the two
+// The title line of a card: the title, the "N steps" badge, the badge "In the view" while the
+// path is drawn in the picture, and under it the "Addresses" line when there is one. The caller
+// sets the spacing between the two lines.
+component CardTitle inherits VerticalLayout {
+    in property <PathsCard> d;
+    in property <bool> preview_shown;
+
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.d.title;
+            font-size: 13px;
+            font-weight: 700;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+            Tooltip { TooltipText { text: @markdown("\{root.d.title}"); } }
+        }
+        if root.d.steps > 1: VerticalLayout {
+            alignment: center;
+            KitBadge { text: root.d.steps + " steps"; }
+        }
+        if root.preview_shown: VerticalLayout {
+            alignment: center;
+            KitBadge { text: "In the view"; fill: Theme.accent-cyan-surface; ink: Theme.accent-cyan; }
+        }
+    }
+    if root.d.addresses != "": Text {
+        text: root.d.addresses;
+        font-size: 11px;
+        color: Theme.text-muted;
+        overflow: elide;
+        Tooltip { TooltipText { text: @markdown("\{root.d.addresses}"); } }
+    }
+}
+
+// The two pictures of a path, face up and rocked, each `side` wide. With `swaps` the rocked
+// picture shows the base design's while the pointer is over it.
+export component PicturePair inherits HorizontalLayout {
+    in property <PathsPictures> pictures;
+    in property <length> side;
+    in property <int> tilt_deg;
+    in property <string> hover_label;
+    in property <bool> swaps: true;
+    in property <bool> use_card_pointer: false;
+    in property <bool> card_hovered: false;
+    in property <length> pointer_x;
+    in property <length> pointer_y;
+
+    // An image that is never set: a picture with nothing to swap to.
+    property <image> no_image;
+
+    height: root.side;
+    spacing: 8px;
+    alignment: start;
+    horizontal-stretch: 0;
+
+    CardPicture { width: root.side; source: root.pictures.face; caption: "Face up"; tag: root.pictures.tag; }
+    CardPicture {
+        width: root.side;
+        source: root.pictures.rocked;
+        caption: "Rocked " + Math.abs(root.tilt_deg) + "°";
+        alt_source: root.swaps ? root.pictures.base_rocked : root.no_image;
+        alt_caption: root.hover_label;
+        tag: root.pictures.tag;
+        use_card_pointer: root.use_card_pointer;
+        card_hovered: root.card_hovered;
+        pointer_x: root.pointer_x;
+        pointer_y: root.pointer_y;
+    }
+}
+
+// The text block of a path: the sentence, the cutting status (amber with a warning) with "More"
+// at its end while `more_shown`, and the badges. `limited` cuts the two texts to the lines a card
+// has room for. The caller sets the spacing.
+export component PathText inherits VerticalLayout {
+    in property <PathsCard> d;
+    in property <bool> limited;
+    in property <bool> more_shown;
+    // Counts the calls for the keyboard: each new one gives it to "More".
+    in property <int> more_calls;
+    callback more();
+
+    if root.d.sentence != "": WrapNote {
+        text: root.d.sentence;
+        max_lines: root.limited ? 3 : 0;
+        font_size: 12px;
+        ink: Theme.text-primary;
+    }
+    if root.d.status_line != "" || root.more_shown: HorizontalLayout {
+        spacing: 8px;
+        WrapNote {
+            horizontal-stretch: 1;
+            text: root.d.status_line;
+            max_lines: root.limited ? 2 : 0;
+            font_size: 11px;
+            ink: root.d.has_warning ? Theme.accent-amber : Theme.text-secondary;
+        }
+        if root.more_shown: R3Link {
+            text: "More";
+            reader_label: "More about " + root.d.title;
+            hint: "Open the page of this path: every figure, the regions, the maps and what changes on the sheet.";
+            property <int> calls: root.more_calls;
+            changed calls => { self.focus(); }
+            clicked => { root.more(); }
+        }
+    }
+    if root.d.badges.length > 0 || root.d.angles_only: BadgeFlow { badges: root.d.badges; angles_only: root.d.angles_only; }
+}
+
+// A path card of the gallery, in two forms with the same parts. The gallery sets one height for
+// all cards of a form (`PathsMetrics.card_h`, `card_h_row`); the actions stand at the lower edge.
+// - stacked (card narrower than 560 px): title and "Addresses" line, the two
 //   pictures at min(200, (card - 32) / 2), the sentence, the cutting-status line with "More" at its
 //   right end, the badges, the chips, the actions;
-// - row (a single column of 560 px or more), about 235 px: the pictures at 150 px with the text
+// - row (a single column of 560 px or more): the pictures at 150 px with the text
 //   column to their right, the chips in one line across the card, the actions along the bottom.
 // The "Your design now" tile (`is_base`) has no sentence, no "More" and no actions.
 // Selected: the app's selected-row border. Previewed: filled, with the tag "In the view".
+// One selection area covers the card behind its own controls and supplies hover to the pictures.
 export component PathCard inherits Rectangle {
     in property <PathsCard> d;
     in property <PathsPictures> pictures;
     in property <bool> is_base: false;
     in property <bool> selected: false;
+    in property <bool> keyboard_selected: false;
     in property <bool> previewed: false;
+    // The previewed path is drawn in the picture now.
+    in property <bool> preview_shown: false;
     in property <bool> row_form: false;
-    // The card's width, from the gallery's column rule (6.1, rule 4); the card sets its own width
-    // from it, so nothing inside it asks the layout for one.
+    // The card's width, from the gallery's columns (`PathsGallery.card_w`); the card sets its own
+    // width from it, so nothing inside it asks the layout for one.
     in property <length> card_w: 340px;
+    // The card's height, the same for every card of the gallery. The actions are pinned to the
+    // bottom edge.
+    in property <length> card_h: 540px;
     // The Advanced interface shows "More" (the detail page).
     in property <bool> advanced: true;
     // The label on the rocked picture while it shows the base design's.
-    in property <string> hover_label: "Your design, rocked 10°";
+    in property <string> hover_label;
+    // Why Apply and Explore Further cannot be used now; empty when they can.
+    in property <string> refusal;
     callback clicked();
+    callback focus_selection();
     callback preview();
     callback compare();
     callback apply();
@@ -469,182 +630,129 @@ export component PathCard inherits Rectangle {
     callback explore_further();
     callback dismiss();
 
+    property <int> more_calls: 0;
+    // Gives the keyboard to "More".
+    public function focus_more() {
+        root.more_calls += 1;
+    }
+
     property <length> pic: root.row_form ? 150px : min(200px, (root.card_w - 32px) / 2);
-    // An image that is never set: the base tile's rocked picture has nothing to swap to.
-    property <image> no_image;
-    property <string> rocked_caption: "Rocked " + Math.abs(root.d.rocked_tilt_deg) + "°";
+    // "More" opens the page of the path; the base tile has none.
+    property <bool> more_shown: root.advanced && !root.is_base;
+    // The base tile often has no text, and a layout that draws nothing would still get the
+    // spacing of the card.
+    property <bool> has_text: root.d.sentence != "" || root.d.status_line != "" || root.d.badges.length > 0 || root.d.angles_only || root.more_shown;
 
     width: root.card_w;
-    height: lay.preferred-height;
+    height: root.card_h;
+    clip: true;
     background: root.previewed ? Theme.surface-selected : Theme.surface-raised;
     border-radius: 12px;
-    border-width: root.selected ? 2px : 1px;
-    border-color: root.selected ? Theme.accent-cyan : (root.previewed || root.is_base ? Theme.border-medium : Theme.border-subtle);
+    border-width: root.selected || root.keyboard_selected ? 2px : 1px;
+    border-color: root.keyboard_selected ? Theme.accent-cyan-hover
+        : (root.selected ? Theme.accent-cyan : (root.previewed || root.is_base ? Theme.border-medium : Theme.border-subtle));
     accessible-role: AccessibleRole.list-item;
     accessible-label: root.is_base ? root.d.title : "Path " + root.d.title;
-    accessible-description: root.d.sentence;
-    accessible-action-default => { root.clicked(); }
+    accessible-description: root.d.addresses + " " + root.d.sentence + " " + root.d.status_line;
+    accessible-enabled: !root.is_base;
+    accessible-item-selectable: !root.is_base;
+    accessible-item-selected: root.selected && !root.is_base;
+    accessible-action-default => { root.select_card(); }
 
-    TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+    function select_card() {
+        if !root.is_base {
+            root.clicked();
+        }
+    }
+
+    // The gallery owns the keyboard focus so it survives when this card scrolls out of view.
+    card_touch := TouchArea {
+        enabled: !root.is_base;
+        mouse-cursor: root.is_base ? default : pointer;
+        clicked => {
+            root.select_card();
+            root.focus_selection();
+        }
     }
     lay := VerticalLayout {
         padding: 12px;
+        padding-bottom: root.is_base ? 12px : 48px;
         spacing: 8px;
+        alignment: start;
         // Stacked: the title block first, then the pictures.
-        if !root.row_form: HorizontalLayout {
+        if !root.row_form: CardTitle { spacing: 8px; d: root.d; preview_shown: root.previewed && root.preview_shown; }
+        if !root.row_form: PicturePair {
+            side: root.pic;
+            pictures: root.pictures;
+            tilt_deg: root.d.rocked_tilt_deg;
+            hover_label: root.hover_label;
+            swaps: !root.is_base;
+            use_card_pointer: true;
+            card_hovered: card_touch.has-hover;
+            pointer_x: card_touch.absolute-position.x + card_touch.mouse-x;
+            pointer_y: card_touch.absolute-position.y + card_touch.mouse-y;
+        }
+        if !root.row_form && root.has_text: PathText {
             spacing: 8px;
-            Text {
-                horizontal-stretch: 1;
-                text: root.d.title;
-                font-size: 13px;
-                font-weight: 700;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            if root.d.steps > 1: VerticalLayout {
-                alignment: center;
-                KitBadge { text: root.d.steps + " steps"; }
-            }
-            if root.previewed: VerticalLayout {
-                alignment: center;
-                KitBadge { text: "In the view"; fill: Theme.accent-cyan-surface; ink: Theme.accent-cyan; }
-            }
+            d: root.d;
+            limited: true;
+            more_shown: root.more_shown;
+            more_calls: root.more_calls;
+            more => { root.more(); }
         }
-        if !root.row_form && root.d.addresses != "": Text {
-            text: root.d.addresses;
-            font-size: 11px;
-            color: Theme.text-muted;
-            overflow: elide;
-        }
-        if !root.row_form: HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
-            height: root.pic;
-            CardPicture { width: root.pic; source: root.pictures.face; caption: "Face up"; tag: root.pictures.tag; clicked => { root.clicked(); } }
-            CardPicture {
-                width: root.pic;
-                source: root.pictures.rocked;
-                caption: root.rocked_caption;
-                alt_source: root.is_base ? root.no_image : root.pictures.base_rocked;
-                alt_caption: root.hover_label;
-                tag: root.pictures.tag;
-                clicked => { root.clicked(); }
-            }
-        }
-        if !root.row_form && root.d.sentence != "": WrapNote {
-            text: root.d.sentence;
-            font_size: 12px;
-            ink: Theme.text-primary;
-        }
-        if !root.row_form && (root.d.status_line != "" || (root.advanced && !root.is_base)): HorizontalLayout {
-            spacing: 8px;
-            WrapNote {
-                horizontal-stretch: 1;
-                text: root.d.status_line;
-                font_size: 11px;
-                ink: root.d.has_warning ? Theme.accent-amber : Theme.text-secondary;
-            }
-            if root.advanced && !root.is_base: R3Link {
-                text: "More";
-                reader_label: "More about " + root.d.title;
-                hint: "Open the page of this path: every figure, the regions, the maps and what changes on the sheet.";
-                clicked => { root.more(); }
-            }
-        }
-        if !root.row_form && (root.d.badges.length > 0 || root.d.angles_only): BadgeFlow { badges: root.d.badges; angles_only: root.d.angles_only; }
         if !root.row_form && root.d.chips.length > 0: ChipFlow { chips: root.d.chips; }
 
         // Row form, band 1: the pictures on the left, the text column to their right.
         if root.row_form: HorizontalLayout {
             spacing: 12px;
-            HorizontalLayout {
-                spacing: 8px;
+            PicturePair {
                 width: root.pic * 2 + 8px;
-                height: root.pic;
-                horizontal-stretch: 0;
-                alignment: start;
-                CardPicture { width: root.pic; source: root.pictures.face; caption: "Face up"; tag: root.pictures.tag; clicked => { root.clicked(); } }
-                CardPicture {
-                    width: root.pic;
-                    source: root.pictures.rocked;
-                    caption: root.rocked_caption;
-                    alt_source: root.is_base ? root.no_image : root.pictures.base_rocked;
-                    alt_caption: root.hover_label;
-                    tag: root.pictures.tag;
-                    clicked => { root.clicked(); }
-                }
+                side: root.pic;
+                pictures: root.pictures;
+                tilt_deg: root.d.rocked_tilt_deg;
+                hover_label: root.hover_label;
+                swaps: !root.is_base;
+                use_card_pointer: true;
+                card_hovered: card_touch.has-hover;
+                pointer_x: card_touch.absolute-position.x + card_touch.mouse-x;
+                pointer_y: card_touch.absolute-position.y + card_touch.mouse-y;
             }
             VerticalLayout {
                 horizontal-stretch: 1;
                 min-width: 0px;
                 spacing: 6px;
                 alignment: start;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.d.title;
-                        font-size: 13px;
-                        font-weight: 700;
-                        color: Theme.text-primary;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    if root.d.steps > 1: VerticalLayout {
-                        alignment: center;
-                        KitBadge { text: root.d.steps + " steps"; }
-                    }
-                    if root.previewed: VerticalLayout {
-                        alignment: center;
-                        KitBadge { text: "In the view"; fill: Theme.accent-cyan-surface; ink: Theme.accent-cyan; }
-                    }
+                CardTitle { spacing: 6px; d: root.d; preview_shown: root.previewed && root.preview_shown; }
+                if root.has_text: PathText {
+                    spacing: 6px;
+                    d: root.d;
+                    limited: true;
+                    more_shown: root.more_shown;
+                    more_calls: root.more_calls;
+                    more => { root.more(); }
                 }
-                if root.d.addresses != "": Text {
-                    text: root.d.addresses;
-                    font-size: 11px;
-                    color: Theme.text-muted;
-                    overflow: elide;
-                }
-                if root.d.sentence != "": WrapNote {
-                    text: root.d.sentence;
-                    font_size: 12px;
-                    ink: Theme.text-primary;
-                }
-                if root.d.status_line != "" || (root.advanced && !root.is_base): HorizontalLayout {
-                    spacing: 8px;
-                    WrapNote {
-                        horizontal-stretch: 1;
-                        text: root.d.status_line;
-                        font_size: 11px;
-                        ink: root.d.has_warning ? Theme.accent-amber : Theme.text-secondary;
-                    }
-                    if root.advanced && !root.is_base: R3Link {
-                                text: "More";
-                        reader_label: "More about " + root.d.title;
-                        hint: "Open the page of this path: every figure, the regions, the maps and what changes on the sheet.";
-                        clicked => { root.more(); }
-                    }
-                }
-                if root.d.badges.length > 0 || root.d.angles_only: BadgeFlow { badges: root.d.badges; angles_only: root.d.angles_only; }
             }
         }
         // Row form, band 2: the chips across the whole card, as many to a line as their measured
         // widths allow.
         if root.row_form && root.d.chips.length > 0: ChipFlow { chips: root.d.chips; }
-        // Band 3: the actions.
-        if !root.is_base: PathActions {
-            title: root.d.title;
-            previewed: root.previewed;
-            preview => { root.preview(); }
-            compare => { root.compare(); }
-            apply => { root.apply(); }
-            save_as_variant => { root.save_as_variant(); }
-            keep_as_trial => { root.keep_as_trial(); }
-            explore_further => { root.explore_further(); }
-            dismiss => { root.dismiss(); }
-        }
+    }
+    // Band 3: the actions, at the bottom edge of the card.
+    if !root.is_base: PathActions {
+        x: 12px;
+        y: root.height - self.height - 12px;
+        width: root.width - 24px;
+        title: root.d.title;
+        previewed: root.previewed;
+        preview_shown: root.preview_shown;
+        refusal: root.refusal;
+        advanced: root.advanced;
+        preview => { root.preview(); }
+        compare => { root.compare(); }
+        apply => { root.apply(); }
+        save_as_variant => { root.save_as_variant(); }
+        keep_as_trial => { root.keep_as_trial(); }
+        explore_further => { root.explore_further(); }
+        dismiss => { root.dismiss(); }
     }
 }

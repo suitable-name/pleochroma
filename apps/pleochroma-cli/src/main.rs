@@ -27,29 +27,9 @@ fn enable_gpu_pipeline_cache() {
     }
 }
 
-/// Applies the RADV scheduler workaround (Mesa's AMD driver mis-schedules the GPU kernel) the
-/// way the worker does, through `pleochroma::renderer::gpu_driver`.
-///
-/// Sets `ACO_DEBUG` and the Mesa shader-cache folder (`<cache>/pleochroma-cli`) unless `setting`
-/// (`--radv-workaround` or `PLEOCHROMA_RADV_WORKAROUND`) is off or the user set `ACO_DEBUG`
-/// already. `None` means on only with an AMD GPU on the `amdgpu` kernel driver. Must run before
-/// any thread starts and before the GPU is touched.
-#[cfg(feature = "gpu")]
-fn apply_radv_workaround(setting: Option<bool>) {
-    use pleochroma::renderer::gpu_driver::{amd_gpu_present, apply, platform_cache_dir};
-    let wanted = setting.unwrap_or_else(amd_gpu_present);
-    let cache_root = platform_cache_dir().map(|dir| dir.join("pleochroma-cli"));
-    // Nothing logs here: the command line has no subscriber, and its output stays deterministic.
-    let _status = apply(wanted, cache_root.as_deref());
-}
-
-/// Takes the RADV workaround switch out of `args` and, in a `gpu` build, applies it and points
-/// the GPU pipeline cache at its folder. Exits with the usage code on a bad value.
-///
-/// Must run first, while the process is still single-threaded: the driver reads the environment
-/// when the GPU device is created.
-fn start_gpu_environment(args: &mut Vec<String>) {
-    let setting = match pleochroma_cli::radv_workaround::take_setting(
+/// Takes the RADV workaround switch out of `args`. Exits with the usage code on a bad value.
+fn take_radv_setting(args: &mut Vec<String>) -> Option<bool> {
+    match pleochroma_cli::radv_workaround::take_setting(
         args,
         std::env::var_os(pleochroma_cli::radv_workaround::ENV).as_deref(),
     ) {
@@ -58,19 +38,25 @@ fn start_gpu_environment(args: &mut Vec<String>) {
             eprintln!("error: {message}\ntry: pleochroma-cli --help");
             std::process::exit(pleochroma_cli::EXIT_USAGE);
         }
-    };
-    #[cfg(feature = "gpu")]
-    {
-        apply_radv_workaround(setting);
-        enable_gpu_pipeline_cache();
     }
-    #[cfg(not(feature = "gpu"))]
-    let _ = setting;
 }
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    start_gpu_environment(&mut args);
+    let setting = take_radv_setting(&mut args);
+    #[cfg(feature = "gpu")]
+    {
+        use pleochroma::renderer::gpu_driver::{amd_gpu_present, apply, platform_cache_dir};
+
+        let wanted = setting.unwrap_or_else(amd_gpu_present);
+        let cache_root = platform_cache_dir().map(|dir| dir.join("pleochroma-cli"));
+        // SAFETY: startup has only parsed arguments and read the environment and sysfs.
+        // No other thread or GPU initialization can access the environment yet.
+        let _status = unsafe { apply(wanted, cache_root.as_deref()) };
+        enable_gpu_pipeline_cache();
+    }
+    #[cfg(not(feature = "gpu"))]
+    let _ = setting;
     let skip = std::env::var_os(pleochroma_cli::NO_UPDATE_CHECK_ENV);
     let check = pleochroma_cli::take_update_check(&mut args, skip.as_deref()).then(|| {
         pleochroma_update::start_cli_check(

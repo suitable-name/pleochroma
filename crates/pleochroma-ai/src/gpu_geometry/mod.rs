@@ -29,11 +29,13 @@ mod request_cache;
 #[cfg(test)]
 mod tests;
 pub(crate) use certificate::same_state as same_design_state;
-pub(crate) use projection::Projection;
+pub(crate) use projection::{PrepareParams, Projection};
 pub(crate) use projection_diagnostics::{
-    GatePhase, ProjectionMissReason, cacheable_violation, diagnostic_reason,
+    FallbackCacheBypass, GatePhase, ProjectionMissReason, cacheable_violation, diagnostic_reason,
 };
 pub use projection_diagnostics::{ProjectionFallbackDiagnostics, ProjectionGateDiagnostics};
+#[cfg(all(test, not(feature = "cuda")))]
+pub(crate) use request_cache::CAPACITY as REQUEST_CACHE_CAPACITY;
 pub(crate) use request_cache::RequestCache;
 
 /// Per-run geometry counters. CPU validation is required even for CUDA projections.
@@ -95,8 +97,7 @@ pub struct GeometryDiagnostics {
     /// Deferred trials left uncertified because their request reached the per-request
     /// certification cap. They are not refusals; the request reports its miss.
     pub deferred_trials_uncertified: u64,
-    /// Improving or terminal iterates whose residual rows exceed the limit that every
-    /// accepted state satisfies, so no CPU gate ran for them.
+    /// Legacy diagnostic. Current hosts never reject by numeric residual magnitude.
     pub residual_screened_gates: u64,
     /// Completed CPU gates called by the cached projection or explicit certification.
     /// The original fallback projection's internal gates remain in baseline telemetry.
@@ -140,7 +141,7 @@ pub struct GeometryDiagnostics {
     pub fallback_rejection_examples: BTreeMap<String, String>,
     /// Stages reported by failed original CPU projection calls.
     pub fallback_failure_stages: BTreeMap<String, u64>,
-    /// Completed CPU gate counts/times separated into seed, trial, final and certification.
+    /// Completed CPU gate counts/times separated into seed, trial and explicit certification phases.
     pub gate_phases: BTreeMap<String, ProjectionGateDiagnostics>,
 }
 
@@ -168,7 +169,6 @@ struct Counters {
     line_trial_gates_avoided: AtomicU64,
     line_trial_gates_deferred: AtomicU64,
     deferred_uncertified: AtomicU64,
-    screened: AtomicU64,
     gates: AtomicU64,
     gate_ns: AtomicU64,
     cache_hits: AtomicU64,
@@ -240,6 +240,28 @@ impl GpuGeometry {
         }
     }
 
+    #[cfg(all(test, not(feature = "cuda")))]
+    pub(crate) fn cpu_test_service() -> Arc<Self> {
+        Arc::new(Self {
+            counters: Counters::default(),
+            failure: Mutex::new(None),
+            unsupported: Mutex::new(BTreeMap::new()),
+            solid: None,
+        })
+    }
+
+    #[cfg(all(test, not(feature = "cuda")))]
+    pub(crate) fn latch_test_failure(&self, message: String) {
+        self.fail(message);
+    }
+
+    /// Inject the cancellation outcome normally returned by the owning solid service.
+    #[cfg(all(test, not(feature = "cuda")))]
+    pub(crate) fn cancel_cpu_test_service(&self) {
+        *self.failure.lock().expect("test service lock") =
+            Some(crate::gpu_solid::ENUMERATION_CANCELLED.into());
+    }
+
     /// Read cumulative counters for the owning run, including all fallbacks.
     #[must_use]
     pub fn diagnostics(&self) -> GeometryDiagnostics {
@@ -279,7 +301,7 @@ impl GpuGeometry {
             line_trial_gates_avoided: c.line_trial_gates_avoided.load(Ordering::Relaxed),
             line_trial_gates_deferred: c.line_trial_gates_deferred.load(Ordering::Relaxed),
             deferred_trials_uncertified: c.deferred_uncertified.load(Ordering::Relaxed),
-            residual_screened_gates: c.screened.load(Ordering::Relaxed),
+            residual_screened_gates: 0,
             cpu_gate_calls: c.gates.load(Ordering::Relaxed),
             cpu_gate_ms: c.gate_ns.load(Ordering::Relaxed) as f64 / 1e6,
             certificate_cache_hits: c.cache_hits.load(Ordering::Relaxed),
@@ -363,14 +385,43 @@ impl GpuGeometry {
         }
     }
 
-    pub(crate) fn record_fallback_cache(&self, reason: ProjectionMissReason, succeeded: bool) {
+    pub(crate) fn record_fallback_lookup(&self, reason: ProjectionMissReason, hit: bool) {
         if let Ok(mut counts) = self.counters.classified.lock() {
             let outcome = counts.fallback(reason);
-            if succeeded {
+            outcome.cache_lookups += 1;
+            if hit {
                 outcome.cached_successes += 1;
             } else {
-                outcome.cached_refusals += 1;
+                outcome.cache_misses += 1;
             }
+        }
+    }
+
+    pub(crate) fn record_fallback_eligible(&self, reason: ProjectionMissReason, evicted: bool) {
+        if let Ok(mut counts) = self.counters.classified.lock() {
+            let outcome = counts.fallback(reason);
+            outcome.cache_eligible_results += 1;
+            outcome.cache_evictions += u64::from(evicted);
+        }
+    }
+
+    pub(crate) fn record_fallback_invalidation(&self, reason: ProjectionMissReason) {
+        if let Ok(mut counts) = self.counters.classified.lock() {
+            counts.fallback(reason).cache_invalidations += 1;
+        }
+    }
+
+    pub(crate) fn record_fallback_bypass(
+        &self,
+        reason: ProjectionMissReason,
+        bypass: FallbackCacheBypass,
+    ) {
+        if let Ok(mut counts) = self.counters.classified.lock() {
+            *counts
+                .fallback(reason)
+                .cache_bypasses_by_reason
+                .entry(bypass.label().into())
+                .or_default() += 1;
         }
     }
 
@@ -378,10 +429,6 @@ impl GpuGeometry {
         self.counters
             .line_trial_gates_deferred
             .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn screened_gate(&self) {
-        self.counters.screened.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn uncertified_deferred_trials(&self, count: u64) {
@@ -425,7 +472,18 @@ impl GpuGeometry {
             .map_or(Ok(()), |error| Err(error.clone()))
     }
 
+    pub(crate) fn check_work(&self) -> Result<(), String> {
+        self.check()?;
+        if self.solid.as_ref().is_some_and(|solid| solid.cancelled()) {
+            return Err(crate::gpu_solid::ENUMERATION_CANCELLED.into());
+        }
+        Ok(())
+    }
+
     fn fail(&self, reason: String) {
+        if reason == crate::gpu_solid::ENUMERATION_CANCELLED {
+            return;
+        }
         self.counters.failures.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut failure) = self.failure.lock()
             && failure.is_none()

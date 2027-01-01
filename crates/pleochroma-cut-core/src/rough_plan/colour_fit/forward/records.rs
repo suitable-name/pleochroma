@@ -1,6 +1,9 @@
 //! The stored result of the forward trace: path records per (view, pixel, bin).
 
-use pleochroma::optics::zoning::MAX_ZONES;
+use pleochroma::{
+    cast::{f64_to_f32, f64_to_u32},
+    optics::zoning::MAX_ZONES,
+};
 
 use crate::rough_plan::photometry::WorkingGrid;
 
@@ -42,18 +45,14 @@ pub fn chroma_decode(code: u8) -> f64 {
 /// a factor that is not positive (a dead channel) gets code 0. See [`chroma_in_range`] to tell
 /// whether the factor was representable.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "steps are clamped to -limit..=limit and shifted by limit, so the code is in 0..=2 * limit"
-)]
 pub fn chroma_encode(chroma: f64) -> u8 {
     if chroma.is_nan() || chroma <= 0.0 {
         return 0;
     }
     let steps = (chroma.ln() / CHROMA_LOG_SPAN * f64::from(CHROMA_NEUTRAL)).round();
     let limit = f64::from(CHROMA_NEUTRAL);
-    (steps.clamp(-limit, limit) + limit) as u8
+    // Steps are clamped to -limit..=limit and shifted by limit, so the code is in 0..=2 * limit.
+    u8::try_from(f64_to_u32(steps.clamp(-limit, limit) + limit)).unwrap_or(u8::MAX)
 }
 
 /// Whether `chroma` lies inside the stored range `1 / 1.5 ..= 1.5`.
@@ -66,7 +65,7 @@ pub fn chroma_in_range(chroma: f64) -> bool {
 ///
 /// `lengths[z]` is the path length in mm inside zone `z` (0 is the base zone); `weight` is the
 /// mean over the pixel's samples of the path throughput (Fresnel, microfacet and roulette
-/// weights) times the relative light level at the exit, averaged over the three colour channels.
+/// weights) times the relative light level at the exit, averaged over the three color channels.
 /// `chroma[c]` is the factor by which channel `c` differs from that average (the exit light of an
 /// edge-lit panel is not grey): the weight of the record in channel `c` is
 /// `weight * chroma[c]`. Records carry no absorption: for any candidate absorption the
@@ -76,7 +75,7 @@ pub fn chroma_in_range(chroma: f64) -> bool {
 /// This is the working form (compression, tests, [`RecordSlice::get`]). A [`ViewRecords`] stores
 /// the records flat, `n_zones` lengths and the weight per record, plus three one-byte chroma codes
 /// per record when the light is not grey (see [`ViewRecords::chroma`]), so a uniform stone costs
-/// 8 bytes per record on a grey panel and 11 on a coloured one, a four-zone stone 24 and 27;
+/// 8 bytes per record on a grey panel and 11 on a colored one, a four-zone stone 24 and 27;
 /// entries of `lengths` from `n_zones` on are zero.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PathRecord {
@@ -123,15 +122,12 @@ impl<'a> RecordSlice<'a> {
         let zones = self.stride - 1;
         let mut lengths = [0.0_f32; LENGTHS];
         lengths[..zones].copy_from_slice(&record[..zones]);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the record storage precision; decoded chroma is within 1 / 1.5 ..= 1.5"
-        )]
+        // f32 is the record storage precision; decoded chroma is within 1 / 1.5 ..= 1.5.
         let chroma = self.chroma.get(3 * i..3 * i + 3).map_or([1.0; 3], |codes| {
             [
-                chroma_decode(codes[0]) as f32,
-                chroma_decode(codes[1]) as f32,
-                chroma_decode(codes[2]) as f32,
+                f64_to_f32(chroma_decode(codes[0])),
+                f64_to_f32(chroma_decode(codes[1])),
+                f64_to_f32(chroma_decode(codes[2])),
             ]
         });
         PathRecord {
@@ -183,7 +179,7 @@ pub struct PixelLoss {
     pub invalid: f32,
     /// Weight of paths removed because they passed an inclusion (before re-normalising).
     pub inclusion: f32,
-    /// Share of the exit light that came from the Lambertian mean (flagged), or whose colour
+    /// Share of the exit light that came from the Lambertian mean (flagged), or whose color
     /// differed from the camera ray's own pixel by more than the stored chroma range (a factor
     /// outside `1 / 1.5 ..= 1.5` in some channel, [`CHROMA_LIMIT`]).
     pub flagged: f32,
@@ -266,10 +262,10 @@ pub struct ViewRecords {
     pub mc_variance: Vec<f32>,
     /// The Monte-Carlo estimate of the pixel's mean transmittance of the clear stone (absorption
     /// 0) under the channel MEAN of the light: the sum of the record weights. It is the quantity
-    /// the adaptive sampling converges on. For a coloured panel (`chroma` non-empty) the clear
+    /// the adaptive sampling converges on. For a colored panel (`chroma` non-empty) the clear
     /// prediction of channel `c` is this times the record-weighted mean factor of that channel
-    /// (within the codec range, a few percent); the exact per-channel figure is `evaluate` at
-    /// zero absorption.
+    /// (the mean factor lies within the codec range `1 / 1.5 ..= 1.5`, a few percent for a real
+    /// panel); the exact per-channel figure is `evaluate` at zero absorption.
     pub mc_mean_clear: Vec<f32>,
     /// The variance of that estimate (of the mean, not of one sample).
     pub mc_variance_clear: Vec<f32>,
@@ -284,10 +280,10 @@ pub struct ViewRecords {
     /// All records, pixel-major, then bin, flat: `stride` floats per record (the lengths of the
     /// zones in use, then the weight).
     pub records: Vec<f32>,
-    /// The per-channel colour of the records' light: three codes (red, green, blue) per record,
+    /// The per-channel color of the records' light: three codes (red, green, blue) per record,
     /// in record order, each standing for the factor [`chroma_decode`] by which the record's
     /// weight is multiplied in that channel. **Empty when every code is [`CHROMA_NEUTRAL`]** (a
-    /// grey panel, a uniform surround, a frame whose colour varies by less than the quantisation):
+    /// grey panel, a uniform surround, a frame whose color varies by less than the quantisation):
     /// such a view costs nothing and evaluates with the grey arithmetic. The codes are log-spaced
     /// over `1 / 1.5 ..= 1.5`, so a stored factor is within [`CHROMA_MAX_REL_ERROR`] (0.16 %) of
     /// the traced one.

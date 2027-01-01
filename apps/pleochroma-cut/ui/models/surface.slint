@@ -67,7 +67,8 @@ export global SurfaceModel {
     callback facet_option_chosen(int, float, int);
 
     // --- The Show Surface Finish overlay -------------------------------------------------------
-    // The toolbar pill and the section's switch.
+    // The toolbar pill and the section's switch. Write it and nothing else:
+    // `SurfaceFinishWatcher` tells Rust.
     in-out property <bool> show_overlay: false;
     // Whether marks are drawn: the switch is on, the stone has a surface finish and a frame is
     // shown.

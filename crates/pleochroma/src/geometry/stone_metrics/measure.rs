@@ -5,11 +5,12 @@
 use glam::DVec3;
 
 use super::{
-    EPS_FACE, GIRDLE_NY,
-    arrangement::{Arrangement, try_arrange, volume_from_rings},
+    GIRDLE_NY,
+    arrangement::{ArrangeFailure, Arrangement, try_arrange_shell, try_vec},
     caliper::caliper_extents,
-    mesh::{FaceRing, face_area},
-    types::SolidMetrics,
+    closing::Shell,
+    mesh::FaceRing,
+    types::{SolidIncompleteReason, SolidMetrics},
 };
 
 /// The largest `|m|` among `planes`, NaN-propagating.
@@ -54,58 +55,82 @@ pub(in crate::geometry) fn max_abs_offset(planes: &[(DVec3, f64)]) -> f64 {
 /// [`build_solid_mesh_and_measure`](super::build_solid_mesh_and_measure), does not.
 #[must_use]
 pub fn measure_solid(planes: &[(DVec3, f64)]) -> Option<SolidMetrics> {
-    measure_solid_inner(planes).map(|(metrics, _)| metrics)
+    measure_solid_checked(planes).ok().flatten()
 }
 
-/// [`measure_solid`] plus the solid's distinct vertices (in `planes`' own units).
+/// Measures one bounded solid, reporting resource exhaustion separately from
+/// the absence of a physically valid measurement.
 ///
-/// Evaluates the plane arrangement identically to [`measure_solid`], returning
-/// both the physical metrics and the deduplicated vertex positions in `planes`'
-/// original coordinate frame.
+/// # Errors
+///
+/// Returns an incomplete reason when the arrangement exceeds a resource limit.
+pub fn measure_solid_checked(
+    planes: &[(DVec3, f64)],
+) -> Result<Option<SolidMetrics>, SolidIncompleteReason> {
+    measure_with(planes, |_, metrics| Ok(metrics))
+}
+
+/// [`measure_solid`] plus the solid's distinct vertices in input units.
 #[must_use]
 pub fn measure_solid_with_vertices(planes: &[(DVec3, f64)]) -> Option<(SolidMetrics, Vec<DVec3>)> {
-    measure_solid_inner(planes)
+    measure_solid_with_vertices_checked(planes).ok().flatten()
 }
 
-fn measure_solid_inner(planes: &[(DVec3, f64)]) -> Option<(SolidMetrics, Vec<DVec3>)> {
-    // `try_arrange`, not `arrange`: a failed measure needs no escaping-plane scan.
-    let arr = try_arrange(planes).ok()?;
-    measure_from_arrangement(&arr, None)
-}
-
-/// The measuring half of [`measure_solid_with_vertices`], from an arrangement
-/// already built (by [`try_arrange`] or [`arrange`](super::arrangement::arrange)).
+/// Metrics and distinct vertices, with resource exhaustion separate from
+/// the absence of a physically valid measurement.
 ///
-/// `rings`, when supplied, must be [`face_rings`](super::arrangement::face_rings)
-/// of the same arrangement: the volume then reads each stored ring instead of
-/// rebuilding it. Either way the volume is the same `m * area / 3` sum in plane
-/// order, bit for bit.
-pub(super) fn measure_from_arrangement(
-    arr: &Arrangement,
-    rings: Option<&[FaceRing]>,
-) -> Option<(SolidMetrics, Vec<DVec3>)> {
-    let volume: f64 = rings.map_or_else(
-        || {
-            arr.deduped
-                .iter()
-                .map(|&(n, m)| m * face_area(n, m, &arr.verts) / 3.0)
-                .sum()
-        },
-        |rings| volume_from_rings(arr, rings),
-    );
-    measure_from_arrangement_with_volume(arr, volume)
+/// # Errors
+///
+/// Returns an incomplete reason when the arrangement exceeds a resource limit.
+pub fn measure_solid_with_vertices_checked(
+    planes: &[(DVec3, f64)],
+) -> Result<Option<(SolidMetrics, Vec<DVec3>)>, SolidIncompleteReason> {
+    measure_with(planes, |arr, metrics| {
+        scaled_vertices(arr).map(|vertices| (metrics, vertices))
+    })
 }
 
-/// [`measure_from_arrangement`] for a caller that already summed the arrangement's volume
-/// (in the normalised frame): the same `m * area / 3` sum, so the result is bit for bit the
-/// same, without a second pass over the faces.
+fn measure_with<T>(
+    planes: &[(DVec3, f64)],
+    collect: impl FnOnce(&Arrangement, SolidMetrics) -> Result<T, SolidIncompleteReason>,
+) -> Result<Option<T>, SolidIncompleteReason> {
+    let Shell { arr, rings, volume } = match try_arrange_shell(planes, 0) {
+        Ok(shell) => shell,
+        Err(ArrangeFailure::Incomplete(reason)) => return Err(reason),
+        Err(ArrangeFailure::TooFewVertices(_) | ArrangeFailure::Unbounded { .. }) => {
+            return Ok(None);
+        }
+    };
+    measure_from_arrangement_with_volume(&arr, &rings, volume)
+        .map(|metrics| collect(&arr, metrics))
+        .transpose()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SCALED_VERTEX_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn scaled_vertices(arr: &Arrangement) -> Result<Vec<DVec3>, SolidIncompleteReason> {
+    let mut scaled = try_vec(arr.verts.len())?;
+    scaled.extend(arr.verts.iter().map(|vertex| vertex.v * arr.scale));
+    #[cfg(test)]
+    SCALED_VERTEX_COPIES.with(|count| count.set(count.get() + scaled.len()));
+    Ok(scaled)
+}
+
 pub(super) fn measure_from_arrangement_with_volume(
     arr: &Arrangement,
-    volume: f64,
-) -> Option<(SolidMetrics, Vec<DVec3>)> {
-    let planes = &arr.deduped;
+    rings: &[FaceRing],
+    normalized_volume: f64,
+) -> Option<SolidMetrics> {
+    #[cfg(any(test, feature = "solid-build-probe"))]
+    if arr.observed {
+        super::build_probe::record(|counts| counts.measurements += 1);
+    }
     let verts = &arr.verts;
     let scale = arr.scale;
+    let volume = normalized_volume * scale * scale * scale;
     if !(volume.is_finite() && volume > 0.0) {
         return None;
     }
@@ -116,18 +141,19 @@ pub(super) fn measure_from_arrangement_with_volume(
         .fold(f64::NEG_INFINITY, f64::max);
     let y_min = verts.iter().map(|s| s.v.y).fold(f64::INFINITY, f64::min);
 
-    // Girdle band: vertical extent of the vertices lying on any vertical plane.
-    let mut girdle_top = f64::NEG_INFINITY;
-    let mut girdle_bottom = f64::INFINITY;
-    for &(n, m) in planes.iter().filter(|(n, _)| n.y.abs() <= GIRDLE_NY) {
-        for s in verts {
-            if (n.dot(s.v) - m).abs() <= EPS_FACE {
-                girdle_top = girdle_top.max(s.v.y);
-                girdle_bottom = girdle_bottom.min(s.v.y);
+    let (mut girdle_top, mut girdle_bottom) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (&(normal, _), face) in arr.deduped.iter().zip(rings) {
+        if normal.y.abs() > GIRDLE_NY * normal.length() {
+            continue;
+        }
+        if let Some((ring, _)) = face {
+            for vertex in ring {
+                girdle_top = girdle_top.max(vertex.y);
+                girdle_bottom = girdle_bottom.min(vertex.y);
             }
         }
     }
-    let has_girdle = girdle_top >= girdle_bottom;
+    let has_girdle = girdle_top > girdle_bottom;
 
     let x_max = verts
         .iter()
@@ -146,22 +172,16 @@ pub(super) fn measure_from_arrangement_with_volume(
     let (width_caliper, length_caliper) =
         caliper_extents(&outline).unwrap_or((width_axis, length_axis));
 
-    let vertex_count = verts.len();
-    let scaled_verts = verts.iter().map(|s| s.v * scale).collect();
-
-    Some((
-        SolidMetrics {
-            volume: volume * scale * scale * scale,
-            width_axis: width_axis * scale,
-            length_axis: length_axis * scale,
-            width_caliper: width_caliper * scale,
-            length_caliper: length_caliper * scale,
-            total_height: (y_max - y_min) * scale,
-            crown_height: has_girdle.then_some((y_max - girdle_top) * scale),
-            pavilion_depth: has_girdle.then_some((girdle_bottom - y_min) * scale),
-            girdle_thickness: has_girdle.then_some((girdle_top - girdle_bottom) * scale),
-            vertex_count,
-        },
-        scaled_verts,
-    ))
+    Some(SolidMetrics {
+        volume,
+        width_axis: width_axis * scale,
+        length_axis: length_axis * scale,
+        width_caliper: width_caliper * scale,
+        length_caliper: length_caliper * scale,
+        total_height: (y_max - y_min) * scale,
+        crown_height: has_girdle.then_some((y_max - girdle_top) * scale),
+        pavilion_depth: has_girdle.then_some((girdle_bottom - y_min) * scale),
+        girdle_thickness: has_girdle.then_some((girdle_top - girdle_bottom) * scale),
+        vertex_count: verts.len(),
+    })
 }

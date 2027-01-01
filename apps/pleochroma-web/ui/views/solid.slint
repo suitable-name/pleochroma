@@ -6,7 +6,13 @@ import { ManipulateModel } from "../components/manipulate_model.slint";
 import { SolidToolbar } from "../components/solid_toolbar.slint";
 import { SolidTooltip } from "../components/solid_tooltip.slint";
 import { ManipulateOverlay, SliceLineOverlay } from "../components/manipulate_overlay.slint";
-import { ManipulateHintBar } from "../components/manipulate_hint.slint";
+import { HintStripSize, ManipulateHintBar } from "../components/manipulate_hint.slint";
+import { MeetPickOverlay } from "../components/meet_pick_overlay.slint";
+import { SurfaceFinishOverlay } from "../components/surface_finish_overlay.slint";
+import { CrystalAxisOverlay } from "../components/crystal_axis_overlay.slint";
+import { CrystalAxisModel } from "../components/crystal_axis_model.slint";
+import { SurfaceModel } from "../editor/surface_model.slint";
+import { EditFigures } from "edit_figures.slint";
 
 // The Solid tab: the desktop's `solid_viewport.slint` in its Solid view mode.
 // `src/views/` rasterizes the design with `pleochroma_solid` into
@@ -17,12 +23,22 @@ import { ManipulateHintBar } from "../components/manipulate_hint.slint";
 // - moving without a button pressed hovers (`SolidModel.hover`), a click that
 //   barely moved (under 3 px) picks (`SolidModel.click`) -- an orbit drag that
 //   ends over a facet never re-selects it;
-// - Escape clears the tier selection, Up/Down/PageUp/PageDown step through it;
+// - Escape cancels a handle drag in progress, leaves pick mode, drops a slice line being
+//   drawn, discards a provisional slice tier or leaves Slice mode, and last clears the
+//   tier selection; Up/Down/PageUp/PageDown step through the selection;
 // - the direct-manipulation tools (`ManipulateModel`, the desktop's pointer wiring):
 //   a left press on a drag handle's tip grabs the handle instead of orbiting and
 //   drives it until release (Shift for fine snapping, Escape cancels); with the
 //   Slice tool on (pill or S) a left drag draws a line instead of orbiting; Enter
-//   keeps and F flips a provisional slice tier.
+//   keeps and F flips a provisional slice tier;
+// - the Crystal Axis handles (`CrystalAxisModel`, `src/views/manip/axis_drag.rs`): a
+//   left press on the round handle at the axis line's upper end (or the Second Axis
+//   handle of a biaxial stone) drags it to turn the axis, Escape puts it back, and a
+//   press beside the handle orbits as before;
+// - pick mode (pill, M or the Tier tab's Pick in View): the corners the selected tier
+//   can be cut to are drawn as rings over the stone as it is before the tier is cut;
+//   the pointer or the arrow keys light a ring, a click that barely moved or Enter
+//   cuts the tier to it, Escape leaves and puts the Cut slider back.
 export component SolidView inherits Rectangle {
     // Kept for `main_area.slint`, which mounts this view with no bindings.
     in property <image> frame: SolidModel.frame;
@@ -40,14 +56,27 @@ export component SolidView inherits Rectangle {
     // released or Escape drops the line. While set, pointer moves stretch the line:
     // no orbit, no hover pick, no facet click.
     property <bool> slice-dragging: false;
+    // True from a left press that grabbed a Crystal Axis handle (`CrystalAxisModel.pressed`
+    // returned true) until the button is released or Escape cancels it. While set, pointer
+    // moves drive the axis drag instead of the orbit and the release selects no facet.
+    property <bool> axis-dragging: false;
     // Set by a handle or slice press and left set until the next press elsewhere:
     // the release after such a gesture ends in a `clicked` that must not also pick
     // whatever facet ends up under the pointer.
     property <bool> swallow-click: false;
     // Whether the hint strip under the toolbar is showing.
-    property <bool> hint-visible: ManipulateModel.hint-text != "" || ManipulateModel.provisional-active;
+    property <bool> hint-visible: ManipulateModel.hint-text != "" || ManipulateModel.provisional-active || ManipulateModel.pick-mode;
+    // The strip's height: one line, more where the sentence does not fit one.
+    property <length> hint-height: HintStripSize.height(root.width);
+    // The desktop's `DesignOverlays` placement (`overlay_stack.slint`) of the editor's figures
+    // card: 12 px from the left, under the toolbar's pill rows and the hint strip, and not
+    // mounted when the view is too short for the folded card (36 px) above the bottom row.
+    // The rows end 10 px (the toolbar's padding) and the strip 16 px further down than their
+    // heights say; 8 px stay free above the card.
+    property <length> edit-figures-top: toolbar.top-height + (root.hint-visible ? 24px + root.hint-height : 18px);
+    property <bool> edit-figures-fit: root.height - 64px - (toolbar.top-height + 24px + root.hint-height) >= 36px;
 
-    background: #080a0f;
+    background: Theme.viewport-bg;
     border-radius: Theme.radius-md;
     // The guided lesson's outline around the picture (`solid_viewport`).
     border-width: GuideModel.highlight-target == "solid_viewport" ? 2px : 1px;
@@ -79,16 +108,32 @@ export component SolidView inherits Rectangle {
         wrap: word-wrap;
     }
 
+    // The Show Surface Finish marks (`SurfaceModel`, pushed by `src/views/surface_overlay.rs`),
+    // over the stone and under the toolbar and handles.
+    if SurfaceModel.overlay-visible: SurfaceFinishOverlay { }
+
     focus := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape {
-                // Innermost first: a handle drag in progress is cancelled (the design
-                // goes back to how it was at the press); then a slice line being
-                // drawn is dropped; then a provisional tier is discarded; then Slice
+                // Innermost first: a Crystal Axis handle drag is cancelled (the design
+                // goes back to how it was at the press); then a facet handle drag is
+                // cancelled; then pick mode is left (nothing changes); then a slice line
+                // being drawn is dropped; then a provisional tier is discarded; then Slice
                 // mode itself is left; only a plain Escape clears the selection.
+                if CrystalAxisModel.dragging {
+                    root.axis-dragging = false;
+                    CrystalAxisModel.drag-cancel();
+                    return accept;
+                }
                 if ManipulateModel.dragging {
                     root.handle-dragging = false;
                     ManipulateModel.drag-cancel();
+                    return accept;
+                }
+                // Pick mode ends before any Slice rung; nothing changes.
+                if ManipulateModel.pick-mode {
+                    ManipulateModel.pick-mode = false;
+                    ManipulateModel.pick-toggled();
                     return accept;
                 }
                 if root.slice-dragging {
@@ -106,6 +151,20 @@ export component SolidView inherits Rectangle {
                     return accept;
                 }
                 SolidModel.clear-selection();
+                return accept;
+            } else if ManipulateModel.pick-mode && event.text == Key.Return {
+                // Enter picks the lit ring.
+                ManipulateModel.pick-accept();
+                return accept;
+            } else if ManipulateModel.pick-mode && (event.text == Key.RightArrow || event.text == Key.DownArrow) {
+                ManipulateModel.pick-step(1);
+                return accept;
+            } else if ManipulateModel.pick-mode && (event.text == Key.LeftArrow || event.text == Key.UpArrow) {
+                ManipulateModel.pick-step(-1);
+                return accept;
+            } else if (event.text == "m" || event.text == "M") && !ManipulateModel.dragging && !root.handle-dragging && !root.slice-dragging && !event.modifiers.control && !event.modifiers.meta && (ManipulateModel.pick-mode || ManipulateModel.pick-available) {
+                ManipulateModel.pick-mode = !ManipulateModel.pick-mode;
+                ManipulateModel.pick-toggled();
                 return accept;
             } else if event.text == Key.Return && ManipulateModel.provisional-active {
                 // Enter keeps the provisional slice tier (one undo step).
@@ -139,6 +198,9 @@ export component SolidView inherits Rectangle {
                 if !self.has-hover {
                     SolidModel.pointer-left();
                     // Lights no handle once the pointer has left the view.
+                    if !root.axis-dragging {
+                        CrystalAxisModel.hover-left();
+                    }
                     if !root.handle-dragging {
                         ManipulateModel.handle-hover(-1px, -1px);
                     }
@@ -149,33 +211,57 @@ export component SolidView inherits Rectangle {
                 // handle instead of starting an orbit, and while it is held the
                 // pointer moves (with `event.modifiers.shift` for fine snapping) drive
                 // the handle. `PointerEventKind.move`, not the `moved` callback below,
-                // carries the modifiers; `moved` keeps the orbit and hover paths.
+                // carries the modifiers; `moved` keeps the orbit and hover paths, and fires only
+                // while a button is held, so a plain hover calls it from here.
                 if event.kind == PointerEventKind.move {
-                    if root.handle-dragging {
+                    if root.axis-dragging {
+                        CrystalAxisModel.drag-move(self.mouse-x, self.mouse-y);
+                    } else if root.handle-dragging {
                         ManipulateModel.drag-move(self.mouse-x, self.mouse-y, event.modifiers.shift);
                     } else if root.slice-dragging {
                         ManipulateModel.slice-move(self.mouse-x, self.mouse-y);
-                    } else if !root.dragging && ManipulateModel.handles-visible {
-                        ManipulateModel.handle-hover(self.mouse-x, self.mouse-y);
+                    } else if !root.dragging && ManipulateModel.pick-mode {
+                        // Pick mode: the pointer lights the ring under it; nothing else hovers.
+                        ManipulateModel.pick-hover(self.mouse-x, self.mouse-y);
+                        CrystalAxisModel.hover-left();
+                    } else if !root.dragging {
+                        if ManipulateModel.handles-visible {
+                            ManipulateModel.handle-hover(self.mouse-x, self.mouse-y);
+                        }
+                        // The Crystal Axis handle under the pointer lights and hints too.
+                        if CrystalAxisModel.overlay-visible {
+                            CrystalAxisModel.hover(self.mouse-x, self.mouse-y);
+                        }
+                    }
+                    if !self.pressed {
+                        self.moved();
                     }
                 } else if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                     root.swallow-click = false;
-                    if ManipulateModel.handles-visible {
+                    // The Crystal Axis handles come first unless the Slice tool or pick mode
+                    // owns the pointer; a locked press shows its hint and falls through.
+                    if !ManipulateModel.slice-mode && !ManipulateModel.pick-mode && CrystalAxisModel.overlay-visible && CrystalAxisModel.pressed(self.mouse-x, self.mouse-y) {
+                        root.axis-dragging = true;
+                    }
+                    if !root.axis-dragging && ManipulateModel.handles-visible {
                         let hit = ManipulateModel.handle-hit-test(self.mouse-x, self.mouse-y);
                         if hit >= 0 {
                             ManipulateModel.drag-begin(hit, self.mouse-x, self.mouse-y);
                             // Rust sets `dragging` only when it grants the drag; a
                             // refused press falls through to the orbit below.
                             root.handle-dragging = ManipulateModel.dragging;
+                            // Its release is still a handle's: it selects no facet, and
+                            // so keeps the selection the handles sit on.
+                            root.swallow-click = true;
                         }
                     }
                     // Slice mode: a press that did not grab a handle (the provisional
                     // tier's handles stay grabbable) draws a line instead of orbiting.
-                    if !root.handle-dragging && ManipulateModel.slice-mode {
+                    if !root.axis-dragging && !root.handle-dragging && ManipulateModel.slice-mode && !ManipulateModel.pick-mode {
                         ManipulateModel.slice-begin(self.mouse-x, self.mouse-y);
                         root.slice-dragging = true;
                     }
-                    if root.handle-dragging || root.slice-dragging {
+                    if root.axis-dragging || root.handle-dragging || root.slice-dragging {
                         root.swallow-click = true;
                     } else {
                         root.last-x = self.mouse-x;
@@ -185,6 +271,14 @@ export component SolidView inherits Rectangle {
                     }
                     focus.focus();
                 } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                    if root.axis-dragging {
+                        root.axis-dragging = false;
+                        if event.kind == PointerEventKind.up {
+                            CrystalAxisModel.drag-end();
+                        } else {
+                            CrystalAxisModel.drag-cancel();
+                        }
+                    }
                     if root.handle-dragging {
                         root.handle-dragging = false;
                         if event.kind == PointerEventKind.up {
@@ -201,12 +295,18 @@ export component SolidView inherits Rectangle {
                             ManipulateModel.slice-cancel();
                         }
                     }
+                    // Pick mode: a left release that moved under 4 px picks the ring under
+                    // the pointer. `clicked` fires before this and leaves pick mode's releases
+                    // alone.
+                    if event.kind == PointerEventKind.up && ManipulateModel.pick-mode && root.dragging && root.drag-distance < 4 {
+                        ManipulateModel.pick-click(self.mouse-x, self.mouse-y);
+                    }
                     root.dragging = false;
                 }
             }
             moved => {
-                if root.handle-dragging || root.slice-dragging {
-                    // The handle drag / slice line owns the pointer: no orbit, no hover pick.
+                if root.axis-dragging || root.handle-dragging || root.slice-dragging {
+                    // The axis drag, handle drag or slice line owns the pointer: no orbit, no hover pick.
                     return;
                 }
                 if root.dragging {
@@ -216,12 +316,14 @@ export component SolidView inherits Rectangle {
                     root.last-y = self.mouse-y;
                     root.drag-distance += Math.abs(dx) + Math.abs(dy);
                     SolidModel.orbit(dx, dy);
-                } else {
+                } else if !ManipulateModel.pick-mode {
+                    // Pick mode: the pointer lights the ring under it; no facet hovers.
                     SolidModel.hover(self.mouse-x, self.mouse-y);
                 }
             }
             clicked => {
-                if root.drag-distance < 3 && !root.swallow-click {
+                // In pick mode the release belongs to the rings: no facet is selected.
+                if root.drag-distance < 3 && !root.swallow-click && !ManipulateModel.pick-mode {
                     SolidModel.click(self.mouse-x, self.mouse-y);
                 }
             }
@@ -232,6 +334,10 @@ export component SolidView inherits Rectangle {
         }
     }
 
+    // The Crystal Axis overlay (`CrystalAxisModel`, pushed by `src/views/axis_overlay.rs`), over
+    // the stone, under the facet handles and the toolbar.
+    if CrystalAxisModel.overlay-visible: CrystalAxisOverlay { }
+
     // The angle/depth/index drag handles of the selected facet, above the image
     // (`ManipulateModel`, pushed by `src/views/manip/`). Pointer input is never
     // handled here: the touch area above stays the only pointer target.
@@ -240,8 +346,12 @@ export component SolidView inherits Rectangle {
     // The Slice tool's rubber band while a line is being drawn.
     if ManipulateModel.slice-line-visible: SliceLineOverlay { }
 
-    // The one-line hint under the toolbar row (with the Slice tool's buttons at its
-    // right end); hidden while it has nothing to say.
+    // The Pick Meet corner rings: the armed rings, or the ring of the selected tier's own
+    // pick while the mode is off (Rust publishes none in other views).
+    if ManipulateModel.pick-rings.length > 0: MeetPickOverlay { }
+
+    // The hint under the toolbar row (with the Slice tool's buttons at its right end or, on a
+    // narrow view, under the text); hidden while it has nothing to say.
     if root.hint-visible: ManipulateHintBar {
         toolbar-height: toolbar.top-height;
     }
@@ -253,12 +363,30 @@ export component SolidView inherits Rectangle {
         text: SolidModel.hover-text;
     }
 
+    // The editor's figures card at the left of the picture (`EditFigures`): the face-up figures
+    // with their change since the Baseline and Keep as Trial in Advanced, the figures alone
+    // under FACE-UP in Simple. It folds to one line when the view is narrower than 900 px, the
+    // desktop's rule, and by itself when its open height does not fit. Mounted only while a
+    // design is open, and not for an empty design (no tiers: no figures to show).
+    // While the figures' explanation is open the card lies over the toolbar: in a narrow view
+    // that popover rises above the card and would otherwise be covered by the toolbar's rows.
+    if AppModel.has-design && AppModel.tier-count > 0 && root.edit-figures-fit: EditFigures {
+        z: SolidModel.figures-help-open ? 1 : 0;
+        x: 12px;
+        y: root.edit-figures-top;
+        narrow: root.width < 900px;
+        room: root.height - 64px - self.y;
+        view_top: root.absolute-position.y;
+        view_right: root.absolute-position.x + root.width - 12px;
+        view_bottom: root.absolute-position.y + root.height - 64px;
+    }
+
     toolbar := SolidToolbar {}
 
     // Below the hint strip when it is showing.
     if SolidModel.timing-text != "": Text {
         x: root.width - self.width - 12px;
-        y: toolbar.top-height + (root.hint-visible ? 42px : 16px);
+        y: toolbar.top-height + (root.hint-visible ? 20px + root.hint-height : 16px);
         text: SolidModel.timing-text;
         font-size: 10px;
         color: Theme.text-muted;

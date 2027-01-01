@@ -6,6 +6,7 @@
 //! `pleochroma_vault::local::design_file_to_asc_text`, which the record loader and the
 //! worker also use. This module only picks the format from a file path.
 
+use pleochroma_formats::native::design::RiRangeChoice;
 use pleochroma_vault::local::{DesignFileKind, design_file_to_asc_text};
 use std::path::Path;
 
@@ -61,6 +62,8 @@ pub struct ConvertedDesign {
     /// notation for it. The editor applies it with `Design::apply_imported_frosting`, and the
     /// library stores it with the row, since the `.asc` text cannot hold it.
     pub frosting: Vec<(usize, pleochroma_formats::gcs::GcsTierFrosting)>,
+    /// The refractive index range a `.gcs` file states; `Off` for a `.gem`.
+    pub ri_range: RiRangeChoice,
 }
 
 /// Parses `bytes` as a `format` file and converts it to `.asc` cutting
@@ -75,13 +78,14 @@ pub fn convert_foreign_design(
     format: ForeignFormat,
     bytes: &[u8],
 ) -> Result<ConvertedDesign, String> {
-    design_file_to_asc_text(format.dotted_extension(), format.kind(), bytes).map(|file| {
-        ConvertedDesign {
+    design_file_to_asc_text(format.dotted_extension(), format.kind(), bytes)
+        .map(|file| ConvertedDesign {
             asc_text: file.asc_text,
             warnings: file.warnings,
             frosting: file.frosting,
-        }
-    })
+            ri_range: file.ri_range,
+        })
+        .map_err(|error| error.to_string())
 }
 
 /// A synthetic `.gem` design and a tiny `.gem` encoder, shared by the import tests
@@ -168,5 +172,46 @@ pub mod test_gem {
             push_gem_string(&mut out, "");
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ForeignFormat, RiRangeChoice, convert_foreign_design,
+        test_gem::{SYNTHETIC_GEM_TIERS, encode_gem},
+    };
+    use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta};
+
+    #[test]
+    fn a_picked_file_brings_the_range_of_its_one_conversion() {
+        let schedule = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        )
+        .to_asc_schedule()
+        .expect("the design exports");
+        let stated = RiRangeChoice::Designer {
+            low: 1.7,
+            high: Some(2.15),
+        };
+        let gcs = pleochroma_formats::gcs::to_gcs_string_with_ri_range(&schedule, &[], stated)
+            .expect("the schedule writes as .gcs");
+
+        let converted =
+            convert_foreign_design(ForeignFormat::Gcs, gcs.as_bytes()).expect("converts");
+        let RiRangeChoice::Designer { low, high } = converted.ri_range else {
+            panic!("the stated range, got {:?}", converted.ri_range);
+        };
+        assert!((low - 1.7).abs() < 1e-9, "{low}");
+        assert!(
+            high.is_some_and(|high| (high - 2.15).abs() < 1e-9),
+            "{high:?}"
+        );
+
+        let gem = encode_gem(SYNTHETIC_GEM_TIERS, 96, "x");
+        let converted = convert_foreign_design(ForeignFormat::Gem, &gem).expect("converts");
+        assert_eq!(converted.ri_range, RiRangeChoice::Off);
     }
 }

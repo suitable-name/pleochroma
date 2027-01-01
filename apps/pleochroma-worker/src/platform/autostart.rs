@@ -1,10 +1,11 @@
-//! Start at login (decision D10): off by default, and when on it starts the coordinator in the
+//! Start at login: off by default, and when on it starts the coordinator in the
 //! tray only (`<program> --minimized`), so no window opens at login.
 //!
 //! The entry belongs to the current user and runs only while that user is logged in:
 //!
 //! - Windows: the value `PleochromaCoordinator` under
-//!   `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, written with `reg.exe`.
+//!   `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, read and written through
+//!   the registry API (see `run_key`).
 //! - macOS: the launch agent `~/Library/LaunchAgents/com.pleochroma.coordinator.plist`. It is
 //!   read at the next login, so nothing is loaded now.
 //! - Linux and other desktops: the XDG autostart file
@@ -18,6 +19,11 @@ use std::{
     sync::OnceLock,
 };
 
+#[cfg(windows)]
+use super::run_key;
+#[cfg(any(unix, test))]
+use crate::blocks::atomic_write::write_atomic;
+
 /// The flag the login entry passes: start in the tray, no window.
 pub const MINIMIZED_FLAG: &str = "--minimized";
 
@@ -28,13 +34,67 @@ const CONFIG_FLAG: &str = "--config";
 /// the program with the same one. Set once by [`set_config`].
 static CONFIG: OnceLock<PathBuf> = OnceLock::new();
 
-/// Remembers the `--config` file of this run (absolute, so the login entry works from any
-/// folder). Called once at start-up; `None` leaves the entry without `--config`.
+/// The program path of this run, found once. See [`program_path_from`].
+static PROGRAM: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+
+/// Remembers the `--config` file and the program path of this run.
+///
+/// The file is kept absolute, so the login entry works from any folder; both are taken before
+/// an update can replace the program. Called once at start-up; `None` leaves the entry without `--config`.
 pub fn set_config(config: Option<&Path>) {
+    let _ = program();
     if let Some(file) = config {
         let full = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
         let _ = CONFIG.set(full);
     }
+}
+
+/// The program path the login entry starts, resolved the first time it is asked for (at start,
+/// by [`set_config`]) and then kept.
+fn program() -> Result<&'static Path, &'static str> {
+    PROGRAM
+        .get_or_init(|| {
+            program_path_from(
+                std::env::var_os("APPIMAGE"),
+                std::env::current_exe().map_err(|e| e.to_string()),
+            )
+        })
+        .as_ref()
+        .map(PathBuf::as_path)
+        .map_err(String::as_str)
+}
+
+/// The path without the ` (deleted)` mark the system appends to the path of a running program
+/// whose file was replaced or removed (Linux, `/proc/self/exe`).
+fn without_deleted_mark(path: PathBuf) -> PathBuf {
+    let stripped = path
+        .to_str()
+        .and_then(|text| text.strip_suffix(" (deleted)"))
+        .map(PathBuf::from);
+    stripped.unwrap_or(path)
+}
+
+/// The program path a login entry must start.
+///
+/// An `AppImage` runs from a folder it mounts anew at every start, so its own path (`current`)
+/// never lasts: the `APPIMAGE` variable names the file the user keeps, and that is the path.
+/// Otherwise it is the path of the running program, without the ` (deleted)` mark a package
+/// update leaves on it while the old program still runs. `current` is the result of
+/// `std::env::current_exe`, its error already as text.
+///
+/// # Errors
+///
+/// A message in plain words when no path is known.
+pub fn program_path_from(
+    appimage: Option<std::ffi::OsString>,
+    current: Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    if let Some(file) = appimage.filter(|file| !file.is_empty()) {
+        return Ok(PathBuf::from(file));
+    }
+    current
+        .map(without_deleted_mark)
+        .map_err(|e| format!("could not find this program's own path: {e}"))
 }
 
 /// The remembered `--config` file, if the run has one.
@@ -42,20 +102,11 @@ fn config() -> Option<&'static Path> {
     CONFIG.get().map(PathBuf::as_path)
 }
 
-/// The Windows `Run` value's name.
-#[cfg_attr(not(windows), allow(dead_code))]
-const RUN_VALUE: &str = "PleochromaCoordinator";
-
-/// The Windows `Run` key.
-#[cfg_attr(not(windows), allow(dead_code))]
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-
 /// The launch agent's label and file stem.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const AGENT_LABEL: &str = "com.pleochroma.coordinator";
 
 /// The XDG autostart file's name.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 const DESKTOP_FILE: &str = "pleochroma-coordinator.desktop";
 
 /// Makes the program start at login, in the tray.
@@ -65,9 +116,8 @@ const DESKTOP_FILE: &str = "pleochroma-coordinator.desktop";
 /// A message in plain words when the program's own path is unknown or the entry cannot be
 /// written.
 pub fn enable() -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("could not find this program's own path: {e}"))?;
-    enable_for(&exe, config())
+    let exe = program().map_err(str::to_owned)?;
+    enable_for(exe, config())
 }
 
 /// Removes the login entry. Succeeds when there is none.
@@ -92,7 +142,37 @@ pub fn is_enabled() -> bool {
 /// folder).
 #[must_use]
 pub fn is_current() -> bool {
-    std::env::current_exe().is_ok_and(|exe| entry_is_current(&exe, config()))
+    program().is_ok_and(|exe| entry_is_current(exe, config()))
+}
+
+/// Makes the login entry match the "start at login" setting.
+///
+/// An entry that points at another program path or settings file (the program was moved or
+/// updated) is written again; one that is current is left alone.
+///
+/// # Errors
+///
+/// The errors of [`enable`] and [`disable`].
+pub fn sync(wanted: bool) -> Result<(), String> {
+    sync_with(wanted, is_current, enable, disable)
+}
+
+/// [`sync`] with the three steps given. Switched off there is no look first: the removal
+/// succeeds when there is no entry and reports a registry or file that could not be reached,
+/// which a look would hide.
+fn sync_with(
+    wanted: bool,
+    current: impl FnOnce() -> bool,
+    write: impl FnOnce() -> Result<(), String>,
+    remove: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if !wanted {
+        remove()
+    } else if current() {
+        Ok(())
+    } else {
+        write()
+    }
 }
 
 /// The command a login entry runs: the program's full path in quotes, then `--config <file>`
@@ -205,7 +285,7 @@ fn xml_escape(text: &str) -> String {
 }
 
 /// The user's home folder.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(unix)]
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -213,7 +293,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// Where the macOS launch agent file goes.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(target_os = "macos")]
 fn launch_agent_path() -> Option<PathBuf> {
     Some(
         home_dir()?
@@ -224,7 +304,7 @@ fn launch_agent_path() -> Option<PathBuf> {
 }
 
 /// Where the XDG autostart file goes.
-#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn desktop_entry_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -233,18 +313,22 @@ fn desktop_entry_path() -> Option<PathBuf> {
     Some(base.join("autostart").join(DESKTOP_FILE))
 }
 
-/// Writes `text` to `path`, creating the folder first.
-#[cfg_attr(windows, allow(dead_code))]
+/// Writes `text` to `path` all or nothing, creating the folder first: a crash or a full disk
+/// leaves the old entry (or none), never half of one.
+#[cfg(any(unix, test))]
 fn write_entry(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    }
-    std::fs::write(path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
+    write_atomic(path, text.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// Whether the entry file at `path` holds exactly `text`.
+#[cfg(any(unix, test))]
+fn file_holds(path: &Path, text: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|have| have == text)
 }
 
 /// Removes a file; a file that is already gone is success.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(unix, test))]
 fn remove_entry(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -255,79 +339,25 @@ fn remove_entry(path: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn enable_for(exe: &Path, config: Option<&Path>) -> Result<(), String> {
-    use super::common::{COMMAND_TIMEOUT, run_bounded};
-    let command = command_line(exe, config);
-    let done = run_bounded(
-        "reg",
-        &[
-            "add",
-            RUN_KEY,
-            "/v",
-            RUN_VALUE,
-            "/t",
-            "REG_SZ",
-            "/d",
-            command.as_str(),
-            "/f",
-        ],
-        COMMAND_TIMEOUT,
-    );
-    match done {
-        Some(out) if out.success => Ok(()),
-        _ => Err("could not add the login entry to the registry".to_owned()),
-    }
+    run_key::write_result(run_key::write(&command_line(exe, config)))
 }
 
+/// Removes the value. One call to the registry, no look first: a value that is not there is
+/// success, and a registry that cannot be reached is an error, never taken for "absent".
 #[cfg(windows)]
 fn disable_entry() -> Result<(), String> {
-    use super::common::{COMMAND_TIMEOUT, run_bounded};
-    if !entry_exists() {
-        return Ok(());
-    }
-    let done = run_bounded(
-        "reg",
-        &["delete", RUN_KEY, "/v", RUN_VALUE, "/f"],
-        COMMAND_TIMEOUT,
-    );
-    match done {
-        Some(out) if out.success => Ok(()),
-        _ => Err("could not remove the login entry from the registry".to_owned()),
-    }
+    run_key::removal_result(run_key::delete())
 }
 
 #[cfg(windows)]
 fn entry_exists() -> bool {
-    use super::common::{COMMAND_TIMEOUT, run_bounded};
-    run_bounded("reg", &["query", RUN_KEY, "/v", RUN_VALUE], COMMAND_TIMEOUT)
-        .is_some_and(|out| out.success)
+    matches!(run_key::read(), Ok(Some(_)))
 }
 
 #[cfg(windows)]
 fn entry_is_current(exe: &Path, config: Option<&Path>) -> bool {
-    use super::common::{COMMAND_TIMEOUT, run_bounded};
-    // `reg query` prints in the OEM code page, which the captured text decodes as UTF-8, so a
-    // non-ASCII character in a path arrives as replacement characters. Both sides are reduced
-    // to their ASCII letters with one marker per run of other characters before they compare.
-    run_bounded("reg", &["query", RUN_KEY, "/v", RUN_VALUE], COMMAND_TIMEOUT).is_some_and(|out| {
-        out.success && ascii_shape(&out.stdout).contains(&ascii_shape(&command_line(exe, config)))
-    })
-}
-
-/// `text` with every run of non-ASCII characters replaced by one `?`.
-#[cfg(windows)]
-fn ascii_shape(text: &str) -> String {
-    let mut shape = String::with_capacity(text.len());
-    let mut in_run = false;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            shape.push(ch);
-            in_run = false;
-        } else if !in_run {
-            shape.push('?');
-            in_run = true;
-        }
-    }
-    shape
+    run_key::read()
+        .is_ok_and(|value| run_key::is_current_value(value.as_deref(), &command_line(exe, config)))
 }
 
 #[cfg(target_os = "macos")]
@@ -338,9 +368,7 @@ fn enable_for(exe: &Path, config: Option<&Path>) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn entry_is_current(exe: &Path, config: Option<&Path>) -> bool {
-    launch_agent_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .is_some_and(|text| text == launch_agent_plist(exe, config))
+    launch_agent_path().is_some_and(|path| file_holds(&path, &launch_agent_plist(exe, config)))
 }
 
 #[cfg(target_os = "macos")]
@@ -361,9 +389,7 @@ fn enable_for(exe: &Path, config: Option<&Path>) -> Result<(), String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn entry_is_current(exe: &Path, config: Option<&Path>) -> bool {
-    desktop_entry_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .is_some_and(|text| text == desktop_entry(exe, config))
+    desktop_entry_path().is_some_and(|path| file_holds(&path, &desktop_entry(exe, config)))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -399,6 +425,7 @@ const fn entry_exists() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
 
     #[test]
     fn command_line_quotes_the_program_and_adds_the_flag() {
@@ -458,6 +485,120 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_program_still_writes_its_own_path_into_the_entry() {
+        // After a package update `/proc/self/exe` reads `<path> (deleted)`.
+        let current = Ok(PathBuf::from("/usr/bin/pleochroma-worker (deleted)"));
+        let exe = program_path_from(None, current).unwrap();
+        assert_eq!(exe, PathBuf::from("/usr/bin/pleochroma-worker"));
+        let text = desktop_entry(&exe, None);
+        assert!(
+            text.contains("\nExec=/usr/bin/pleochroma-worker --minimized\n"),
+            "{text}"
+        );
+        assert!(!text.contains("deleted"));
+        let plist = launch_agent_plist(&exe, None);
+        assert!(!plist.contains("deleted"));
+    }
+
+    /// At start an entry that names another program path is written again, a current one
+    /// is left alone, and with the setting off the entry is removed without a look. Fails when
+    /// the comparison is dropped or the window no longer asks for it at start.
+    #[test]
+    fn a_login_entry_naming_another_program_path_is_written_again() {
+        let dir = TempDir::new("autostart-rewrite");
+        let file = dir.join(DESKTOP_FILE);
+        write_entry(&file, &desktop_entry(Path::new("/old/worker"), None)).unwrap();
+        let wanted = desktop_entry(Path::new("/new/worker"), None);
+        let written = std::cell::Cell::new(0);
+        let start = || {
+            sync_with(
+                true,
+                || file_holds(&file, &wanted),
+                || {
+                    written.set(written.get() + 1);
+                    write_entry(&file, &wanted)
+                },
+                || panic!("the setting is on"),
+            )
+        };
+        start().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), wanted);
+        start().unwrap();
+        assert_eq!(written.get(), 1, "a current entry is left alone");
+        sync_with(
+            false,
+            || panic!("no look before a removal"),
+            || panic!("nothing is written"),
+            || remove_entry(&file),
+        )
+        .unwrap();
+        assert!(!file.exists());
+        let window = include_str!("../gui/app.rs");
+        assert!(window.contains("sync_autostart(backend.writes().local());"));
+        // The queued job reads the setting when it runs, so an older choice is never written
+        // back.
+        assert!(window.contains("autostart::sync(window_settings().start_at_login)"));
+    }
+
+    /// The program path is taken when the run starts, before an update can replace the
+    /// program, and never carries the mark of a deleted file.
+    #[test]
+    fn the_program_path_is_resolved_at_start_without_the_deleted_mark() {
+        set_config(None);
+        let kept = PROGRAM.get().expect("resolved at start").as_ref();
+        assert!(
+            !kept
+                .expect("a path")
+                .display()
+                .to_string()
+                .contains("(deleted)")
+        );
+        let current = Ok(PathBuf::from("/usr/bin/pleochroma-worker (deleted)"));
+        assert_eq!(
+            program_path_from(None, current),
+            Ok(PathBuf::from("/usr/bin/pleochroma-worker"))
+        );
+    }
+
+    #[test]
+    fn an_app_image_is_started_through_the_file_the_user_keeps() {
+        // The mounted copy changes at every start; the variable names the file that lasts.
+        let mounted = Ok(PathBuf::from(
+            "/tmp/.mount_pleoABC123/usr/bin/pleochroma-worker",
+        ));
+        let exe = program_path_from(Some("/home/a/Pleochroma.AppImage".into()), mounted).unwrap();
+        assert_eq!(exe, PathBuf::from("/home/a/Pleochroma.AppImage"));
+        let text = desktop_entry(&exe, None);
+        assert!(
+            text.contains("\nExec=/home/a/Pleochroma.AppImage --minimized\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_empty_app_image_variable_is_ignored_and_a_plain_path_is_kept() {
+        let plain = Ok(PathBuf::from("/opt/pw/worker"));
+        let exe = program_path_from(Some(std::ffi::OsString::new()), plain.clone()).unwrap();
+        assert_eq!(exe, PathBuf::from("/opt/pw/worker"));
+        assert_eq!(program_path_from(None, plain).unwrap(), exe);
+        // A folder that merely contains the words keeps them.
+        let odd = Ok(PathBuf::from("/opt/(deleted) files/worker"));
+        assert_eq!(
+            program_path_from(None, odd).unwrap(),
+            PathBuf::from("/opt/(deleted) files/worker")
+        );
+    }
+
+    #[test]
+    fn an_unknown_program_path_is_an_error_in_plain_words() {
+        let error = program_path_from(None, Err("no such thing".to_owned())).unwrap_err();
+        assert!(
+            error.contains("own path") && error.contains("no such thing"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn the_entry_files_have_their_own_names() {
         assert_eq!(DESKTOP_FILE, "pleochroma-coordinator.desktop");
         assert_eq!(AGENT_LABEL, "com.pleochroma.coordinator");
@@ -465,13 +606,36 @@ mod tests {
 
     #[test]
     fn write_and_remove_round_trip_in_a_folder() {
-        let dir = std::env::temp_dir().join(format!("pleochroma-autostart-{}", std::process::id()));
+        let dir = TempDir::new("autostart-round-trip");
         let file = dir.join("autostart").join(DESKTOP_FILE);
         write_entry(&file, "text").unwrap();
         assert!(file.exists());
         remove_entry(&file).unwrap();
         remove_entry(&file).unwrap();
         assert!(!file.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_entry_replaces_the_file_whole_and_leaves_no_temporary_file() {
+        let dir = TempDir::new("autostart-atomic");
+        let file = dir.join("autostart").join(DESKTOP_FILE);
+        write_entry(&file, "first entry, the longer text").unwrap();
+        write_entry(&file, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+        let names: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(DESKTOP_FILE)]);
+    }
+
+    #[test]
+    fn write_entry_names_the_file_when_it_cannot_write() {
+        let dir = TempDir::new("autostart-blocked");
+        // A file where the folder should be: the folder cannot be created.
+        let blocker = dir.join("autostart");
+        std::fs::write(&blocker, "x").unwrap();
+        let error = write_entry(&blocker.join(DESKTOP_FILE), "text").unwrap_err();
+        assert!(error.contains(DESKTOP_FILE), "{error}");
     }
 }

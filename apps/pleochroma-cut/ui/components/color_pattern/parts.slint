@@ -1,5 +1,7 @@
 import { Theme } from "../../theme.slint";
 import { KitButton, KitGlass, KitIconButton, KitSegment, KitSwatch, KitCombo, KitSlider } from "../kit/kit.slint";
+import { ValueSlider } from "../value_slider.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // Small controls of the Color Pattern window. Every interactive one carries a tooltip (`hint`),
 // an accessible label and a keyboard path (Tab to it, Space or Enter to press it), and draws
@@ -20,8 +22,8 @@ export component PatternLabel inherits Text {
 // half `color_b`. The Gem Material Editor's Color Pattern section uses it too
 // (`components/material_editor/color_pattern_section.slint`), so its API is shared.
 export component PatternSwatch inherits Rectangle {
-    in property <color> color_a: #888888;
-    in property <color> color_b: #888888;
+    in property <color> color_a: Theme.swatch-empty;
+    in property <color> color_b: Theme.swatch-empty;
     in property <bool> split: false;
     width: 20px;
     height: 14px;
@@ -84,14 +86,14 @@ export component PatternSlider inherits HorizontalLayout {
     // only the slider track gives way when the card is narrow.
     in property <length> label_width: 96px;
     in property <length> readout_width: 104px;
-    in-out property <float> value;
+    in property <float> value;
     callback moved(float);
 
     spacing: 10px;
     height: 28px;
     Rectangle {
         width: root.label_width;
-        if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+        if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
         Text {
             x: 0px;
             width: parent.width;
@@ -104,16 +106,21 @@ export component PatternSlider inherits HorizontalLayout {
             accessible-role: AccessibleRole.text;
         }
     }
-    PatternSliderBox {
+    VerticalLayout {
         horizontal-stretch: 1;
-        hint: root.hint;
-        label: root.label;
-        enabled: root.enabled;
-        minimum: root.minimum;
-        maximum: root.maximum;
-        step: root.step;
-        value <=> root.value;
-        moved(v) => { root.moved(v); }
+        alignment: center;
+        ValueSlider {
+            label: root.label;
+            hint: root.hint;
+            value_text: root.value_text;
+            enabled: root.enabled;
+            minimum: root.minimum;
+            maximum: root.maximum;
+            step: root.step;
+            fine_step: root.step / 10;
+            value: root.value;
+            moved(v) => { root.moved(v); }
+        }
     }
     Text {
         width: root.readout_width;
@@ -130,5 +137,5 @@ export component PatternSlider inherits HorizontalLayout {
 // A thin vertical divider for toolbars.
 export component PatternDivider inherits Rectangle {
     width: 1px;
-    background: Theme.high-contrast ? Theme.border-medium : #ffffff1a;
+    background: Theme.glass-edge;
 }

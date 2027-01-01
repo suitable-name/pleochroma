@@ -53,16 +53,17 @@ pub fn apply_run_state(
 pub fn apply_setup(c: &TrainingController<'_>, s: &ProgressSnapshot) {
     c.set_model_mode(s.mode_index());
     c.set_model_tier_name(s.tier.code_str().into());
-    c.set_is_corpus_mode(s.is_corpus_mode);
-    c.set_is_universal_spectrum(s.is_universal_spectrum);
+    c.set_is_corpus_mode(s.corpus_scope == crate::sampling::CorpusScope::All);
+    c.set_training_focus_title(s.training_focus_title.as_str().into());
+    c.set_is_universal_spectrum(s.material_scope == crate::sampling::MaterialScope::Spectrum);
     c.set_train_designs_count(clamp_i32(s.train_count));
     c.set_val_designs_count(clamp_i32(s.val_count));
     c.set_test_designs_count(clamp_i32(s.test_count));
     c.set_tier_count(clamp_i32(s.tier_count));
     c.set_source_material(s.src_material_name.as_str().into());
-    c.set_source_ri(s.src_n_d);
+    c.set_source_ri(format_refractive_index(s.src_n_d).into());
     c.set_target_material(s.tgt_material_name.as_str().into());
-    c.set_target_ri(s.tgt_n_d);
+    c.set_target_ri(format_refractive_index(s.tgt_n_d).into());
     c.set_learning_rate(s.learning_rate);
     c.set_rollout_size(clamp_i32(s.rollout_size));
     c.set_batch_size(clamp_i32(s.batch_size));
@@ -119,11 +120,8 @@ pub fn apply_display(c: &TrainingController<'_>, s: &ProgressSnapshot) {
 
 /// The figures that come from the latest metric point; none given means "not measured".
 pub fn apply_point(c: &TrainingController<'_>, point: Option<&IterationMetricPoint>) {
-    let loss = point
-        .map(|p| p.imitation_loss)
-        .filter(|loss| loss.is_finite() && *loss > 0.0);
-    c.set_has_loss(loss.is_some());
-    c.set_imitation_loss(loss.unwrap_or_default());
+    let loss = point.and_then(IterationMetricPoint::measured_imitation_loss);
+    apply_loss(c, loss);
     let cosine = point.and_then(|p| p.train_cosine);
     c.set_has_cosine(cosine.is_some());
     c.set_train_cosine(cosine.unwrap_or_default());
@@ -137,6 +135,11 @@ pub fn apply_point(c: &TrainingController<'_>, point: Option<&IterationMetricPoi
     c.set_val_oracle_ratio(ratio.unwrap_or_default());
 }
 
+pub(super) fn apply_loss(c: &TrainingController<'_>, loss: Option<f32>) {
+    c.set_has_loss(loss.is_some());
+    c.set_imitation_loss(loss.unwrap_or_default());
+}
+
 /// Back to "nothing measured yet" (a worker restart, leaving an import without a live run).
 pub fn clear_display(c: &TrainingController<'_>) {
     apply_display(c, &ProgressSnapshot::default());
@@ -144,6 +147,10 @@ pub fn clear_display(c: &TrainingController<'_>) {
     c.set_has_optics(false);
     c.set_display_design_title("".into());
     apply_point(c, None);
+}
+
+fn format_refractive_index(value: Option<f64>) -> String {
+    value.map_or_else(String::new, |value| format!("{value:.3}"))
 }
 
 #[cfg(test)]
@@ -171,5 +178,73 @@ mod tests {
     fn a_live_worker_keeps_its_own_status() {
         assert_eq!(status_label("Paused", true, false), "Paused");
         assert_eq!(status_label("Idle", true, false), "Idle");
+    }
+
+    struct HeadlessPlatform;
+
+    impl slint::platform::Platform for HeadlessPlatform {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(
+                slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::NewBuffer,
+                ),
+            )
+        }
+    }
+
+    fn point_with(
+        loss: Option<crate::stats::observations::LossAvailability>,
+        raw: f32,
+    ) -> IterationMetricPoint {
+        let mut point = super::super::charts::test_point(4);
+        point.imitation_loss_availability = loss;
+        point.imitation_loss = raw;
+        point
+    }
+
+    /// MET-01: the live KPI shows a measured zero as zero and hides every unavailable state,
+    /// keyed on typed availability rather than on the scalar magnitude.
+    #[test]
+    fn the_loss_kpi_shows_a_measured_zero_and_hides_unavailable_states() {
+        use crate::stats::observations::LossAvailability;
+        use slint::ComponentHandle;
+        slint::platform::set_platform(Box::new(HeadlessPlatform)).expect("headless Slint platform");
+        let window = crate::AppWindow::new().expect("headless window");
+        let c = window.global::<TrainingController>();
+        for (availability, shown, value) in [
+            (Some(LossAvailability::Measured(0.0)), true, 0.0_f32),
+            (Some(LossAvailability::Measured(2.5)), true, 2.5),
+            (Some(LossAvailability::NoUpdate), false, 0.0),
+            (Some(LossAvailability::NoSupervision), false, 0.0),
+            (Some(LossAvailability::NonFinite), false, 0.0),
+            (Some(LossAvailability::Ppo), false, 0.0),
+            (Some(LossAvailability::Measured(f32::NAN)), false, 0.0),
+            (None, false, 0.0),
+        ] {
+            apply_point(&c, Some(&point_with(availability, 0.0)));
+            assert_eq!(c.get_has_loss(), shown, "{availability:?}");
+            assert_eq!(c.get_imitation_loss(), value, "{availability:?}");
+            apply_point(&c, Some(&point_with(availability, 9.0)));
+            assert_eq!(
+                c.get_has_loss(),
+                shown,
+                "the raw scalar is not used: {availability:?}"
+            );
+            assert_eq!(
+                c.get_imitation_loss(),
+                value,
+                "the raw scalar is not used: {availability:?}"
+            );
+        }
+        apply_point(&c, None);
+        assert!(!c.get_has_loss());
+        assert_eq!(c.get_imitation_loss(), 0.0);
+        apply_loss(&c, Some(0.0));
+        assert!(c.get_has_loss());
+        assert_eq!(c.get_imitation_loss(), 0.0);
+        apply_loss(&c, None);
+        assert!(!c.get_has_loss());
     }
 }

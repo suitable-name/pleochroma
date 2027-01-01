@@ -1,15 +1,28 @@
-//! Tests for [`next_batch_size`]'s adaptive sub-batch sizing, plus manual (`#[ignore]`d)
-//! wall-clock repros against real tracers.
+//! Tests for [`next_batch_size`]'s adaptive sub-batch sizing and for the cancel point of the CPU
+//! pass. The manual wall-clock repro loops this file used to hold (they printed timings against
+//! the real tracers and asserted nothing) are gone: the `BatchRamp` tests in `sizing.rs` pin
+//! the same growth rules with injected durations.
 
 use super::fixtures::tiny_scene;
 use crate::{
-    render_core,
-    stream_emit::{sizing, sizing::next_batch_size},
+    assets::TrayPin,
+    cli::ComputeMode,
+    render_core::{claim_row, hybrid::job_key},
+    stream_emit::{
+        sizing::{self, SubbatchSeeds, next_batch_size},
+        tracer::trace_range_seeded,
+    },
 };
-use pleochroma_net::SceneState;
-use std::time::Duration;
+use pleochroma::renderer::gpu_backend::GpuBackend;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-/// The streamed target, the one these tests and repros were written against.
+/// The streamed target, the one these tests were written against.
 const TARGET: Duration = sizing::TARGET_SUBBATCH;
 
 #[test]
@@ -48,122 +61,70 @@ fn next_batch_size_never_exceeds_the_absolute_cap_even_under_adversarial_timing(
     assert_eq!(batch, sizing::MAX_SUBBATCH);
 }
 
+/// A job that ends on a sub-batch cut short by its own size (here a one-sample job
+/// against a remembered 64) must not change the remembered size. Telling the controller
+/// that 64 samples took the time of one would grow the stored seed 4x per job.
 #[test]
-#[ignore = "manual repro: prints wall-clock batch growth against the real GPU tracer"]
-fn repro_batch_growth_runaway_against_real_gpu_tracer() {
-    use pleochroma::renderer::gpu_backend::GpuBackend;
-    let gpu = GpuBackend::acquire();
-    assert!(
-        gpu.adapter_label().is_some(),
-        "this probe requires a real adapter -- run probe_gpu_adapter first"
+fn a_job_shorter_than_the_remembered_size_leaves_the_remembered_size_alone() {
+    let gpu = GpuBackend::disabled();
+    let scene = tiny_scene();
+    // A store of this test's own: no other test can see or change its seed.
+    let seeds = SubbatchSeeds::isolated();
+    let key = job_key(&gpu, &scene, 3, ComputeMode::OnlyCpu);
+    seeds.remember(key, sizing::TARGET_SUBBATCH_FINAL_ONLY, 64);
+
+    let cancel = AtomicBool::new(false);
+    let pin = Arc::new(TrayPin::new(None));
+    let traced = trace_range_seeded(
+        &scene,
+        (0, 1),
+        (3, ComputeMode::OnlyCpu),
+        &gpu,
+        (&cancel, &pin),
+        &seeds,
     );
 
-    let scene = SceneState {
-        width: 800,
-        height: 600,
-        max_bounces: 6,
-        ..tiny_scene()
-    };
-    let total_samples: u32 = 65_536; // MAX_SAMPLES_PER_REQUEST
-    // Skip one untimed warm-up dispatch: the first GPU call pays adapter/pipeline
-    // warm-up not representative of steady-state throughput.
-    let _ = render_core::trace_samples_with_gpu(&gpu, &scene, 0, 1, 0);
-    let mut produced: u32 = 0;
-    let mut batch_size: u32 = 1;
-    let mut step = 0;
-    let wall_start = std::time::Instant::now();
-    while produced < total_samples {
-        let this_batch = batch_size.min(total_samples - produced);
-        let start = std::time::Instant::now();
-        let _ = render_core::trace_samples_with_gpu(&gpu, &scene, produced, this_batch, 0);
-        let elapsed = start.elapsed();
-        eprintln!(
-            "step {step}: batch={this_batch} elapsed={elapsed:?} produced_after={} wall_total={:?}",
-            produced + this_batch,
-            wall_start.elapsed()
-        );
-        produced += this_batch;
-        batch_size = next_batch_size(batch_size, elapsed, TARGET);
-        step += 1;
-        if step > 30 {
-            break;
-        }
-    }
-}
-
-#[test]
-#[ignore = "manual repro: prints wall-clock batch growth against the real GPU tracer, cheap scene"]
-fn repro_batch_growth_runaway_against_real_gpu_tracer_cheap_scene() {
-    use pleochroma::renderer::gpu_backend::GpuBackend;
-    let gpu = GpuBackend::acquire();
-    assert!(
-        gpu.adapter_label().is_some(),
-        "this probe requires a real adapter -- run probe_gpu_adapter first"
+    assert_eq!(traced.done, 1);
+    assert_eq!(
+        seeds.seeded(key, sizing::TARGET_SUBBATCH_FINAL_ONLY),
+        64,
+        "a one-sample job says nothing about the converged size"
     );
-
-    // Small resolution, low bounce count: makes per-sample GPU cost tiny relative to
-    // fixed per-dispatch overhead, to see whether that dominance makes batches overshoot.
-    let scene = SceneState {
-        width: 64,
-        height: 48,
-        max_bounces: 2,
-        ..tiny_scene()
-    };
-    let total_samples: u32 = 65_536;
-    let _ = render_core::trace_samples_with_gpu(&gpu, &scene, 0, 1, 0);
-    let mut produced: u32 = 0;
-    let mut batch_size: u32 = 1;
-    let mut step = 0;
-    let wall_start = std::time::Instant::now();
-    while produced < total_samples {
-        let this_batch = batch_size.min(total_samples - produced);
-        let start = std::time::Instant::now();
-        let _ = render_core::trace_samples_with_gpu(&gpu, &scene, produced, this_batch, 0);
-        let elapsed = start.elapsed();
-        eprintln!(
-            "step {step}: batch={this_batch} elapsed={elapsed:?} produced_after={} wall_total={:?}",
-            produced + this_batch,
-            wall_start.elapsed()
-        );
-        produced += this_batch;
-        batch_size = next_batch_size(batch_size, elapsed, TARGET);
-        step += 1;
-        if step > 30 {
-            break;
-        }
-    }
 }
 
+/// The row-claim step of the CPU pass (`claim_row`) stops on `cancel`: once it is up no
+/// further row is claimed (the shared counter stays where it was) and the pass is marked
+/// abandoned, which makes `trace_into` return `false`. Driven step by step, so it is
+/// deterministic.
 #[test]
-#[ignore = "manual repro: prints wall-clock batch growth against the real CPU tracer"]
-fn repro_batch_growth_runaway_against_real_tracer() {
-    // Mirrors `run_tracer`'s loop against a scene closer to real usage than this file's
-    // other tiny fixtures, to see whether thread-spawn/dispatch overhead alone (no GPU)
-    // makes early batches look "free" and compounds into one giant batch.
-    let scene = SceneState {
-        width: 64,
-        height: 48,
-        max_bounces: 2,
-        ..tiny_scene()
-    };
-    let total_samples: u32 = 65_536; // MAX_SAMPLES_PER_REQUEST
-    let mut produced: u32 = 0;
-    let mut batch_size: u32 = 1;
-    let mut step = 0;
-    while produced < total_samples {
-        let this_batch = batch_size.min(total_samples - produced);
-        let start = std::time::Instant::now();
-        let _ = render_core::trace_samples(&scene, produced, this_batch, 0);
-        let elapsed = start.elapsed();
-        eprintln!(
-            "step {step}: batch={this_batch} elapsed={elapsed:?} produced_after={}",
-            produced + this_batch
-        );
-        produced += this_batch;
-        batch_size = next_batch_size(batch_size, elapsed, TARGET);
-        step += 1;
-        if step > 30 {
-            break;
-        }
-    }
+fn a_cpu_pass_claims_no_row_once_cancel_is_raised() {
+    let (cancel, abandoned) = (AtomicBool::new(false), AtomicBool::new(false));
+    let next_row = AtomicUsize::new(0);
+
+    assert_eq!(claim_row(&cancel, &next_row, 4, &abandoned), Some(0));
+    assert_eq!(claim_row(&cancel, &next_row, 4, &abandoned), Some(1));
+    assert!(!abandoned.load(Ordering::Relaxed));
+
+    cancel.store(true, Ordering::Release);
+    assert_eq!(claim_row(&cancel, &next_row, 4, &abandoned), None);
+    assert_eq!(claim_row(&cancel, &next_row, 4, &abandoned), None);
+    assert_eq!(
+        next_row.load(Ordering::Relaxed),
+        2,
+        "rows 2 and 3 stay untraced"
+    );
+    assert!(
+        abandoned.load(Ordering::Relaxed),
+        "the pass reports the cancel"
+    );
+}
+
+/// Running out of rows is the normal end of a pass, not an abandoned one.
+#[test]
+fn a_cpu_pass_that_runs_out_of_rows_is_not_abandoned() {
+    let (cancel, abandoned) = (AtomicBool::new(false), AtomicBool::new(false));
+    let next_row = AtomicUsize::new(0);
+    assert_eq!(claim_row(&cancel, &next_row, 1, &abandoned), Some(0));
+    assert_eq!(claim_row(&cancel, &next_row, 1, &abandoned), None);
+    assert!(!abandoned.load(Ordering::Relaxed));
 }

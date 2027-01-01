@@ -10,8 +10,8 @@
 //!   back to the planner, so CPU partitions trace it.
 
 use super::{
-    handle::WorkerHandle,
     now_ms,
+    port::WorkerHandle,
     render_callbacks::{Deferred, GpuEvent},
     render_pool::{Inner, RenderPool, SlotState},
     render_spawn::spawn_gpu_worker,
@@ -63,7 +63,7 @@ impl RenderPool {
     pub fn set_gpu_enabled(&self, enabled: bool) {
         let deferred = {
             let mut inner = self.inner.borrow_mut();
-            inner.gpu_enabled = enabled;
+            inner.gpu_permit.enabled = enabled;
             if enabled {
                 inner.ensure_gpu_worker()
             } else {
@@ -76,14 +76,14 @@ impl RenderPool {
     /// Whether GPU rendering is enabled in settings.
     #[must_use]
     pub fn is_gpu_enabled(&self) -> bool {
-        self.inner.borrow().gpu_enabled
+        self.inner.borrow().gpu_permit.enabled
     }
 
     /// Sets whether GPU rendering is admitted for execution.
     pub fn set_gpu_admitted(&self, admitted: bool) {
         let deferred = {
             let mut inner = self.inner.borrow_mut();
-            inner.gpu_admitted = admitted;
+            inner.gpu_permit.admitted = admitted;
             inner.schedule()
         };
         self.finish(deferred);
@@ -92,7 +92,7 @@ impl RenderPool {
     /// Whether GPU rendering is admitted for execution.
     #[must_use]
     pub fn is_gpu_admitted(&self) -> bool {
-        self.inner.borrow().gpu_admitted
+        self.inner.borrow().gpu_permit.admitted
     }
 
     /// Whether the GPU worker is ready to receive commands.
@@ -386,7 +386,7 @@ impl Inner {
     /// Hands the GPU Worker the next full pass when it is ready, idle, admitted and the
     /// scene is eligible.
     pub(super) fn schedule_gpu(&mut self, deferred: &mut Deferred) {
-        if !(self.gpu_enabled && self.gpu_admitted) || self.spec.is_none() {
+        if !(self.gpu_permit.enabled && self.gpu_permit.admitted) || self.spec.is_none() {
             return;
         }
         let scene_id = self.scene_id;

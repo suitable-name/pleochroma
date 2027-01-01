@@ -5,15 +5,12 @@
 //! `library/tutorial_state.rs` and `raise_effect_events` do, so a step that waits for a state
 //! ("Clear it", "Put everything back", "Off") is not finished by the next keystroke.
 //!
-//! - [`library_events`] and [`library_is_narrowed`]: the library's search box and filters.
-//! - [`changed_effects`]: the render panel's stone effects (haze, frosted girdle, edge rounding).
+//! - [`library_events`] and [`library_is_narrowed`]: the library's search box, filters and the
+//!   Rough Planner's id filter. The lessons' reset step waits for the narrowed state
+//!   [`library_is_narrowed`] reports, not for an event.
 //! - [`auto_solve_event`]: the Auto list's Off or a time.
-//! - [`depth_cut_completed`]: the frame that answers a Slice depth edit.
 
-use crate::{
-    library_view::{ALL, LibraryQuery},
-    settings::RenderSettings,
-};
+use crate::library_view::{ALL, LibraryQuery};
 use pleochroma_editor::guide::{solving_events, viewing_events};
 
 /// Whether a combo value restricts the list (empty and "All" do not).
@@ -22,8 +19,8 @@ fn restricts(value: &str) -> bool {
     !value.is_empty() && value != ALL
 }
 
-/// Whether the search or a filter narrows the list. The sort order is not a filter, and
-/// "Show Ignored" only widens the list, so neither counts.
+/// Whether the search, a filter or the Rough Planner's id filter narrows the list. The sort
+/// order is not a filter, and "Show Ignored" only widens the list, so neither counts.
 #[must_use]
 pub fn library_is_narrowed(query: &LibraryQuery) -> bool {
     !query.text.trim().is_empty()
@@ -31,6 +28,7 @@ pub fn library_is_narrowed(query: &LibraryQuery) -> bool {
         || restricts(&query.gear)
         || restricts(&query.tag)
         || query.concave_only
+        || query.id_filter.is_some()
 }
 
 /// The tutorial events a change of the library query from `before` to `after` raises, in order.
@@ -44,39 +42,19 @@ pub fn library_events(before: &LibraryQuery, after: &LibraryQuery) -> Vec<&'stat
             raised.push(viewing_events::LIBRARY_SEARCH_CLEARED);
         }
     }
-    if before.shape != after.shape
-        || before.gear != after.gear
-        || before.tag != after.tag
+    if before.shape != after.shape || before.gear != after.gear {
+        raised.push(viewing_events::LIBRARY_SHAPE_OR_GEAR_CHOSEN);
+    }
+    if before.sort != after.sort {
+        raised.push(viewing_events::LIBRARY_SORTED);
+    }
+    if before.tag != after.tag
         || before.concave_only != after.concave_only
         || before.show_ignored != after.show_ignored
-        || before.sort != after.sort
     {
         raised.push(viewing_events::LIBRARY_FILTERED);
     }
-    if library_is_narrowed(before) && !library_is_narrowed(after) {
-        raised.push(viewing_events::LIBRARY_FILTERS_RESET);
-    }
     raised
-}
-
-/// The lesson events for the stone effects that `next` changes against `before`.
-///
-/// The inclusion haze, the frosted girdle and the edge rounding each have their own event, as
-/// in the desktop's `raise_effect_events`. The stone width belongs to the design (Apply Yield
-/// Inputs), so it raises none.
-#[must_use]
-pub fn changed_effects(before: &RenderSettings, next: &RenderSettings) -> Vec<&'static str> {
-    let mut events = Vec::new();
-    if before.inclusion_sigma_s.to_bits() != next.inclusion_sigma_s.to_bits() {
-        events.push(viewing_events::STONE_HAZE_CHANGED);
-    }
-    if before.frosted_girdle != next.frosted_girdle {
-        events.push(viewing_events::STONE_GIRDLE_FROSTED_CHANGED);
-    }
-    if before.edge_rounding_radius.to_bits() != next.edge_rounding_radius.to_bits() {
-        events.push(viewing_events::STONE_EDGE_ROUNDING_CHANGED);
-    }
-    events
 }
 
 /// The lesson event for choosing `budget_ms` in the Auto list: `Off` or a time.
@@ -89,110 +67,10 @@ pub const fn auto_solve_event(budget_ms: u32) -> &'static str {
     }
 }
 
-/// Whether the frame that landed answers the pending depth edit with a facet that reaches the
-/// stone (the desktop's rule, `slice/provisional.rs`).
-///
-/// A frame answers the edit when the provisional tier's requested mast is the pending one and
-/// the solved mast of the frame is that depth. The request stays pending until such a frame
-/// shows a facet on the stone, so a late or zero-facet frame never raises the event early.
-#[must_use]
-pub fn depth_cut_completed(
-    pending: &mut Option<f64>,
-    requested: Option<f64>,
-    landed: Option<f64>,
-    reaches_stone: bool,
-) -> bool {
-    let Some(expected) = *pending else {
-        return false;
-    };
-    let tolerance = 1.0e-9 * expected.abs().max(1.0e-12);
-    let requested_matches = requested.is_some_and(|value| {
-        value.is_finite() && expected.is_finite() && (value - expected).abs() <= tolerance
-    });
-    let landed_matches = landed.is_some_and(|value| {
-        value.is_finite() && expected.is_finite() && (value - expected.abs()).abs() <= tolerance
-    });
-    if !requested_matches || !landed_matches || !reaches_stone {
-        return false;
-    }
-    *pending = None;
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::library_view::LibrarySort;
-
-    #[test]
-    fn a_frame_that_shows_the_pinned_depth_on_the_stone_answers_the_edit() {
-        let mut pending = Some(0.5);
-        assert!(depth_cut_completed(
-            &mut pending,
-            Some(0.5),
-            Some(0.5),
-            true
-        ));
-        assert_eq!(pending, None);
-    }
-
-    #[test]
-    fn without_an_edit_no_frame_answers() {
-        let mut pending = None;
-        assert!(!depth_cut_completed(
-            &mut pending,
-            Some(0.5),
-            Some(0.5),
-            true
-        ));
-    }
-
-    #[test]
-    fn a_frame_of_another_depth_leaves_the_edit_pending() {
-        let mut pending = Some(0.5);
-        assert!(!depth_cut_completed(
-            &mut pending,
-            Some(0.4),
-            Some(0.4),
-            true
-        ));
-        assert!(!depth_cut_completed(
-            &mut pending,
-            Some(0.5),
-            Some(0.4),
-            true
-        ));
-        assert_eq!(pending, Some(0.5));
-    }
-
-    #[test]
-    fn a_frame_with_no_facet_on_the_stone_leaves_the_edit_pending() {
-        let mut pending = Some(0.5);
-        assert!(!depth_cut_completed(
-            &mut pending,
-            Some(0.5),
-            Some(0.5),
-            false
-        ));
-        assert_eq!(pending, Some(0.5));
-        assert!(depth_cut_completed(
-            &mut pending,
-            Some(0.5),
-            Some(0.5),
-            true
-        ));
-    }
-
-    #[test]
-    fn a_signed_request_lands_as_an_absolute_mast() {
-        let mut pending = Some(-0.5);
-        assert!(depth_cut_completed(
-            &mut pending,
-            Some(-0.5),
-            Some(0.5),
-            true
-        ));
-    }
 
     fn with_text(text: &str) -> LibraryQuery {
         LibraryQuery {
@@ -232,6 +110,15 @@ mod tests {
     }
 
     #[test]
+    fn an_id_filter_narrows_the_library() {
+        let query = LibraryQuery {
+            id_filter: Some(vec![2]),
+            ..LibraryQuery::default()
+        };
+        assert!(library_is_narrowed(&query));
+    }
+
+    #[test]
     fn spaces_the_all_entry_the_sort_and_show_ignored_are_no_filter() {
         let query = LibraryQuery {
             text: "   ".to_owned(),
@@ -254,10 +141,7 @@ mod tests {
         );
         assert_eq!(
             library_events(&with_text("r"), &none),
-            [
-                viewing_events::LIBRARY_SEARCH_CLEARED,
-                viewing_events::LIBRARY_FILTERS_RESET
-            ]
+            [viewing_events::LIBRARY_SEARCH_CLEARED]
         );
         assert_eq!(
             library_events(&with_text("r"), &with_text("rb")),
@@ -274,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn a_combo_a_chip_or_the_sort_is_a_filter_change() {
+    fn a_shape_or_gear_choice_a_sort_change_and_a_chip_change_each_report_their_own_event() {
         let none = LibraryQuery::default();
         let shape = LibraryQuery {
             shape: "Round".to_owned(),
@@ -282,7 +166,15 @@ mod tests {
         };
         assert_eq!(
             library_events(&none, &shape),
-            [viewing_events::LIBRARY_FILTERED]
+            [viewing_events::LIBRARY_SHAPE_OR_GEAR_CHOSEN]
+        );
+        let gear = LibraryQuery {
+            gear: "72".to_owned(),
+            ..LibraryQuery::default()
+        };
+        assert_eq!(
+            library_events(&none, &gear),
+            [viewing_events::LIBRARY_SHAPE_OR_GEAR_CHOSEN]
         );
         let sorted = LibraryQuery {
             sort: LibrarySort::OldestFirst,
@@ -290,7 +182,7 @@ mod tests {
         };
         assert_eq!(
             library_events(&none, &sorted),
-            [viewing_events::LIBRARY_FILTERED]
+            [viewing_events::LIBRARY_SORTED]
         );
         let widened = LibraryQuery {
             show_ignored: true,
@@ -300,10 +192,18 @@ mod tests {
             library_events(&none, &widened),
             [viewing_events::LIBRARY_FILTERED]
         );
+        let tag = LibraryQuery {
+            tag: "Round".to_owned(),
+            ..LibraryQuery::default()
+        };
+        assert_eq!(
+            library_events(&none, &tag),
+            [viewing_events::LIBRARY_FILTERED]
+        );
     }
 
     #[test]
-    fn only_taking_the_last_narrowing_off_is_a_reset() {
+    fn taking_a_filter_off_is_a_filter_change() {
         let round = LibraryQuery {
             shape: "Round".to_owned(),
             ..LibraryQuery::default()
@@ -312,7 +212,9 @@ mod tests {
             concave_only: true,
             ..round.clone()
         };
-        // Narrowing further, and taking one of two off, are not resets.
+        // Narrowing further and taking the chip off raise only LIBRARY_FILTERED; choosing
+        // All Shapes raises the shape event; the reset step waits for the narrowed state, not
+        // for an event.
         assert_eq!(
             library_events(&round, &round_concave),
             [viewing_events::LIBRARY_FILTERED]
@@ -321,62 +223,10 @@ mod tests {
             library_events(&round_concave, &round),
             [viewing_events::LIBRARY_FILTERED]
         );
-        // Taking the last one off is.
         assert_eq!(
             library_events(&round, &LibraryQuery::default()),
-            [
-                viewing_events::LIBRARY_FILTERED,
-                viewing_events::LIBRARY_FILTERS_RESET
-            ]
+            [viewing_events::LIBRARY_SHAPE_OR_GEAR_CHOSEN]
         );
-    }
-
-    #[test]
-    fn an_untouched_panel_changes_no_stone_effect() {
-        let settings = RenderSettings::default();
-        assert_eq!(
-            changed_effects(&settings, &settings.clone()),
-            [] as [&str; 0]
-        );
-    }
-
-    #[test]
-    fn each_stone_effect_reports_its_own_event() {
-        let before = RenderSettings::default();
-        let haze = RenderSettings {
-            inclusion_sigma_s: before.inclusion_sigma_s + 1.0,
-            ..before.clone()
-        };
-        assert_eq!(
-            changed_effects(&before, &haze),
-            [viewing_events::STONE_HAZE_CHANGED]
-        );
-        let frosted = RenderSettings {
-            frosted_girdle: !before.frosted_girdle,
-            ..before.clone()
-        };
-        assert_eq!(
-            changed_effects(&before, &frosted),
-            [viewing_events::STONE_GIRDLE_FROSTED_CHANGED]
-        );
-        let rounded = RenderSettings {
-            edge_rounding_radius: before.edge_rounding_radius + 0.01,
-            ..before.clone()
-        };
-        assert_eq!(
-            changed_effects(&before, &rounded),
-            [viewing_events::STONE_EDGE_ROUNDING_CHANGED]
-        );
-    }
-
-    #[test]
-    fn a_change_that_is_not_a_stone_effect_reports_nothing() {
-        let before = RenderSettings::default();
-        let louder = RenderSettings {
-            exposure: before.exposure + 0.5,
-            ..before.clone()
-        };
-        assert_eq!(changed_effects(&before, &louder), [] as [&str; 0]);
     }
 
     #[test]

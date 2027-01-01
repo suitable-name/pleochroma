@@ -5,7 +5,7 @@ use super::{
     PatternError, PatternTensorRows, PatternZone, ZoneColor,
 };
 use pleochroma::optics::{
-    absorption::{AbsorptionBand, AbsorptionTensor, BandShape},
+    absorption::{AbsorptionBand, AbsorptionTensor, BandShape, is_clear_ray_row},
     zoning::{Zone, ZoneAbsorption, ZonedAbsorption},
 };
 
@@ -24,9 +24,12 @@ pub const EXACT_COLOR_LABEL: &str = "Current Color";
 
 /// A row is usable when every number is finite and its centre, width and amplitude are positive
 /// (the rule of `GemMaterial::with_body_color_bands` and `absorption_bands_from_json`; a centre
-/// of zero would divide by zero in an energy band's `1e7 / centre`).
+/// of zero would divide by zero in an energy band's `1e7 / centre`), or when it is the explicit
+/// clear ray row (`CLEAR_RAY_ROW`, amplitude exactly zero). Every other
+/// row of amplitude zero is not usable.
 pub fn usable_row(row: &[f32; 3]) -> bool {
-    row.iter().all(|v| v.is_finite()) && row[0] > 0.0 && row[1] > 0.0 && row[2] > 0.0
+    is_clear_ray_row(row)
+        || (row.iter().all(|v| v.is_finite()) && row[0] > 0.0 && row[1] > 0.0 && row[2] > 0.0)
 }
 
 /// The absorption bands of body-color rows (`[centre_nm, width_nm, amplitude_per_mm]` each).
@@ -192,13 +195,13 @@ pub(super) fn pattern_color(
             };
         }
     }
-    if let (true, Some(beta)) = (tensor.is_pleochroic, &tensor.beta_ray) {
+    if let (true, Some(beta)) = (tensor.pleochroic(), &tensor.beta_ray) {
         PatternColor::Trichroic {
             alpha: color(&tensor.o_ray),
             beta: color(beta),
             gamma: color(&tensor.e_ray),
         }
-    } else if tensor.is_pleochroic {
+    } else if tensor.pleochroic() {
         PatternColor::Dichroic {
             along: color(&tensor.o_ray),
             across: color(&tensor.e_ray),
@@ -230,6 +233,27 @@ impl ColorPattern {
         if self.zones.is_empty() {
             return Ok(None);
         }
+        self.zoned_with_base().map(Some)
+    }
+
+    /// The zones a stored material needs to render exactly as this pattern: [`Self::to_zoned`],
+    /// except that a pattern without shaped zones whose base is not one plain color
+    /// ([`PatternColor::Dichroic`], [`PatternColor::Trichroic`] or [`PatternColor::Variant`]) gives
+    /// a zoning of the base alone. The material's band column holds a single ray's rows, so only
+    /// the base zone's tensor keeps every ray and the axis of such a Uniform pattern.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::to_zoned`].
+    pub fn to_stored_zoned(&self) -> Result<Option<ZonedAbsorption>, PatternError> {
+        if self.zones.is_empty() && !matches!(self.base.color, PatternColor::Single(_)) {
+            return self.zoned_with_base().map(Some);
+        }
+        self.to_zoned()
+    }
+
+    /// The base zone and every shaped zone as one validated zoning (possibly with no shaped zones).
+    fn zoned_with_base(&self) -> Result<ZonedAbsorption, PatternError> {
         if self.zones.len() > MAX_PATTERN_ZONES {
             return Err(PatternError::TooManyZones);
         }
@@ -246,7 +270,7 @@ impl ColorPattern {
         zoned
             .validate()
             .map_err(|error| PatternError::from_zoning(error, &self.base, &self.zones))?;
-        Ok(Some(zoned))
+        Ok(zoned)
     }
 
     /// A pattern that renders exactly like `zoned` (the Rough Color wizard's zones). Each

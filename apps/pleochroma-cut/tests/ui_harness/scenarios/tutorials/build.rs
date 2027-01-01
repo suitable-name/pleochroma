@@ -10,14 +10,26 @@
 
 use super::{
     BuildPlan, SALT_DESIGNS, drive,
-    drive::{snap, wait_real},
+    drive::snap,
     library_source::{
-        LibrarySource, relaunch_with_database, shuffled, tier_rows_in_database, tier_rows_of_asc,
+        LibrarySource, OriginalGeometry, built_geometry, geometry_label, relaunch_with_database,
+        same_geometry, shuffled, tier_geometry_in_database, tier_geometry_of_asc,
+        tier_rows_in_database, tier_rows_of_asc,
     },
     selection, verify_finished,
 };
-use crate::support::{Ctx, coverage, sample_designs};
-use pleochroma_cut::{BuildDesignModel, EditorModel, LibraryModel, MainWindow, ViewportModel};
+use crate::support::{Ctx, Skip, app::pump, driving, effects::Credit, library_designs, wait_real};
+use pleochroma_cut::{
+    BatchModel, BuildDesignModel, EditorModel, SolverState, GuideModel, LibraryModel, MainWindow,
+    TutorialsModel, ViewportModel,
+    harness_effects::{
+        judges::lesson_walk::{entry_problem, too_few_designs},
+        steps::lesson_manifest,
+    },
+    harness_routes::control::Control,
+    harness_support,
+};
+use pleochroma_editor::guide::{REBUILD_MAST_REL_TOL, WELCOME_TOUR_ID, mast_within};
 use slint::{ComponentHandle, Model};
 use std::{path::PathBuf, time::Duration};
 
@@ -42,19 +54,22 @@ struct Chosen {
     title: String,
     /// Tier rows of the original, when its `.asc` could be read.
     original_rows: Option<usize>,
+    /// The original's flat tiers with their solved masts; `None` when its `.asc` could not be
+    /// read.
+    original_geometry: Option<OriginalGeometry>,
 }
 
-/// Runs the lesson of `plan` (slot `slot`) end to end.
-pub fn run(ctx: &mut Ctx<'_>, slot: usize, plan: &BuildPlan) {
-    ctx.report.set_context(plan.name.to_owned());
+/// Runs the lesson of `plan` end to end.
+pub fn run(ctx: &mut Ctx<'_>, plan: &BuildPlan) {
+    ctx.report.set_context(plan.name.clone());
     let Some(library) = prepare_library(ctx, plan) else {
         return;
     };
-    let Some(chosen) = choose_design(ctx, slot, plan, library.copy_path()) else {
+    let Some(chosen) = choose_design(ctx, plan, library.copy_path()) else {
         return;
     };
     let scope = if plan.fixture_title.is_some() {
-        plan.name.to_owned()
+        plan.name.clone()
     } else {
         format!("{} [{}]", plan.name, chosen.title)
     };
@@ -64,15 +79,70 @@ pub fn run(ctx: &mut Ctx<'_>, slot: usize, plan: &BuildPlan) {
         chosen.entry_id, chosen.title
     ));
     ctx.check_health(&format!("{scope}: design selected"));
-    wait_for_click_open(ctx, &scope);
-    let Some(guide_id) = start_lesson(ctx, &scope, &chosen) else {
+    wait_for_click_open(ctx, &scope, OPEN_TIMEOUT);
+    let Some(guide_id) = start_lesson(ctx, &scope, &chosen, library.copy_path().is_some()) else {
         return;
     };
-    let stats = drive::drive_guide(ctx, &scope, &guide_id, None);
-    verify_finished(ctx, &scope, &guide_id, &stats);
+    let geometry = format!("library-entry:{}", chosen.entry_id);
+    let stats = drive::drive_guide(ctx, &scope, &guide_id, &geometry, None);
+    // A generated lesson has no catalogue entry: the panel's own step count is the request.
+    let requested = lesson_manifest(&guide_id, &geometry, stats.steps);
+    verify_finished(ctx, &scope, &guide_id, &requested, &stats);
     if !stats.aborted {
         compare_with_original(ctx, &scope, &chosen);
     }
+}
+
+/// A lesson is asked for and, with no turn between, the welcome tour is started: the ready
+/// lesson leaves the tour on screen and the browser lists it as startable.
+pub(super) fn a_ready_lesson_leaves_a_running_tutorial_alone(ctx: &mut Ctx<'_>) {
+    let name = "build:a_ready_lesson_leaves_a_running_tutorial_alone";
+    ctx.report.set_context(name.to_owned());
+    let Some(title) = library_designs().first().map(|design| design.title) else {
+        ctx.expect(false, "build-library", "the fixture library is empty");
+        return;
+    };
+    let plan = BuildPlan {
+        name: name.to_owned(),
+        fixture_title: Some(title),
+        nth: 0,
+    };
+    if !ctx.relaunch_with_library(&library_designs()) {
+        return;
+    }
+    let Some(chosen) = choose_fixture(ctx, &plan, title) else {
+        return;
+    };
+    wait_for_click_open(ctx, name, OPEN_TIMEOUT);
+    let ui = ctx.app.ui().clone_strong();
+    let build = ui.global::<BuildDesignModel>();
+    build.invoke_start(chosen.entry_id);
+    ui.global::<GuideModel>()
+        .invoke_start_guide(WELCOME_TOUR_ID.into());
+    let done = wait_real(GENERATE_TIMEOUT, || !build.get_busy());
+    let opened = wait_real(OPEN_TIMEOUT, || snap(&ui).open);
+    let state = snap(&ui);
+    ctx.expect(
+        done && opened && state.id == WELCOME_TOUR_ID,
+        "ready-lesson-waits",
+        format!(
+            "generation finished: {done}, guide on screen: {} (toast: {})",
+            state.id,
+            ui.get_toast_message()
+        ),
+    );
+    let tutorials = ui.global::<TutorialsModel>();
+    tutorials.invoke_open_browser();
+    pump(150);
+    let rows = tutorials.get_rows();
+    ctx.expect(
+        (0..rows.row_count())
+            .filter_map(|at| rows.row_data(at))
+            .any(|row| row.id.starts_with("build:") && row.blocked_reason.is_empty()),
+        "waiting-lesson-listed",
+        "the browser does not list the waiting lesson as startable",
+    );
+    ctx.check_health(name);
 }
 
 /// The library the app was launched on for a lesson.
@@ -99,10 +169,11 @@ impl PreparedLibrary {
 fn prepare_library(ctx: &mut Ctx<'_>, plan: &BuildPlan) -> Option<PreparedLibrary> {
     match &selection().source {
         LibrarySource::Fixtures => ctx
-            .relaunch_with_library(&sample_designs())
+            .relaunch_with_library(&library_designs())
             .then_some(PreparedLibrary::Fixtures),
         LibrarySource::Database(original) => {
-            // The original is only read by the file copy; the app and the harness use the copy.
+            // The original is opened read-only for the snapshot; the app and the harness use the
+            // copy.
             let copy = match relaunch_with_database(ctx, original) {
                 Ok(copy) => copy,
                 Err(error) => {
@@ -123,9 +194,58 @@ fn prepare_library(ctx: &mut Ctx<'_>, plan: &BuildPlan) -> Option<PreparedLibrar
                 );
                 return None;
             }
-            Some(PreparedLibrary::Copy(copy))
+            dismiss_idle_startup_preview(ctx).then_some(PreparedLibrary::Copy(copy))
         }
     }
+}
+
+/// Declines only a settled startup preview question through its own Not Now button.
+fn dismiss_idle_startup_preview(ctx: &mut Ctx<'_>) -> bool {
+    if !ctx.wait_for("the startup preview scan finishes", LIBRARY_TIMEOUT, || {
+        !harness_support::startup_preview_scan_pending()
+    }) {
+        return false;
+    }
+    let ui = ctx.app.ui().clone_strong();
+    let batch = ui.global::<BatchModel>();
+    if !ctx.expect(
+        !batch.get_preview_batch_running() && !batch.get_tilt_batch_running(),
+        "build-startup-preview",
+        "a catalogue batch is already running before the library lesson",
+    ) {
+        return false;
+    }
+    if !batch.get_preview_visible() && !batch.get_preview_confirming() {
+        return true;
+    }
+    let idle_startup = batch.get_preview_visible()
+        && batch.get_preview_confirming()
+        && batch.get_preview_offer_count() > 0
+        && !batch.get_preview_offer_counting()
+        && !batch.get_preview_offer_from_import()
+        && !batch.get_preview_offer_regenerate()
+        && !batch.get_preview_done()
+        && !batch.get_pending_tilt()
+        && !batch.get_tilt_visible()
+        && !batch.get_tilt_confirming();
+    if !ctx.expect(
+        idle_startup,
+        "build-startup-preview",
+        "the preview dialog is not an idle startup offer",
+    ) {
+        return false;
+    }
+    let control = Control::named("Not Now").inside_component("PreviewBatchDialog");
+    let credit = match driving::pointer_press(ctx.app, control) {
+        Ok(credit) => credit,
+        Err(why) => return ctx.expect(false, "build-startup-preview", why),
+    };
+    let dismissed = !batch.get_preview_visible()
+        && !batch.get_preview_confirming()
+        && !batch.get_preview_batch_running()
+        && !harness_support::startup_preview_scan_pending();
+    credit.judge(dismissed);
+    ctx.expect(dismissed, "build-startup-preview", "Not Now did not dismiss the startup offer")
 }
 
 fn list_rows(ui: &MainWindow) -> usize {
@@ -143,6 +263,7 @@ fn list_items(ui: &MainWindow) -> Vec<(i32, String)> {
 
 /// Selects library entry `id` and waits for its detail. Returns whether it shows an `.asc` file.
 fn select_and_check_asc(ctx: &Ctx<'_>, id: i32) -> bool {
+    let credit = Credit::callback("LibraryModel.select_diagram");
     ctx.app
         .ui()
         .global::<LibraryModel>()
@@ -154,9 +275,7 @@ fn select_and_check_asc(ctx: &Ctx<'_>, id: i32) -> bool {
             .get_selected_entry_id()
             == id
     });
-    if selected {
-        coverage::record_callback("LibraryModel.select_diagram");
-    }
+    credit.judge(selected);
     // The selection is set at once, but the attachment list follows with the detail from a worker
     // (`gui::library::detail::local_load::apply_metadata`): wait until the detail is the entry's.
     // An unreadable design drops the selection again, which ends the wait too.
@@ -173,7 +292,6 @@ fn select_and_check_asc(ctx: &Ctx<'_>, id: i32) -> bool {
 /// Picks and selects the design of `plan`.
 fn choose_design(
     ctx: &mut Ctx<'_>,
-    slot: usize,
     plan: &BuildPlan,
     copy: Option<&std::path::Path>,
 ) -> Option<Chosen> {
@@ -182,31 +300,29 @@ fn choose_design(
     }
     let copy = copy?;
     let items = shuffled(list_items(ctx.app.ui()), selection().seed, SALT_DESIGNS);
-    let mut eligible = 0;
+    let tried = items.len().min(MAX_SCAN);
+    let mut usable = 0;
     for (id, title) in items.into_iter().take(MAX_SCAN) {
         if !select_and_check_asc(ctx, id) {
             continue;
         }
-        if eligible == slot {
+        if usable == plan.nth {
             return Some(Chosen {
                 entry_id: id,
                 title,
                 original_rows: tier_rows_in_database(copy, i64::from(id)),
+                original_geometry: tier_geometry_in_database(copy, i64::from(id)),
             });
         }
-        eligible += 1;
+        usable += 1;
     }
-    ctx.report.note(format!(
-        "{}: the connected library has only {eligible} design(s) with an .asc file among the \
-         first {MAX_SCAN} tried; nothing to build for this slot",
-        plan.name
-    ));
+    ctx.skip(Skip::NotOnThisMachine(too_few_designs(usable, tried)));
     None
 }
 
 /// The fixture design called `title`, found in the list and selected.
 fn choose_fixture(ctx: &mut Ctx<'_>, plan: &BuildPlan, title: &str) -> Option<Chosen> {
-    let designs = sample_designs();
+    let designs = library_designs();
     let fixture = designs.iter().find(|design| design.title == title)?;
     let wanted = title.to_lowercase();
     let items = list_items(ctx.app.ui());
@@ -240,23 +356,24 @@ fn choose_fixture(ctx: &mut Ctx<'_>, plan: &BuildPlan, title: &str) -> Option<Ch
         entry_id: *id,
         title: listed.clone(),
         original_rows: tier_rows_of_asc(fixture.file_name, &fixture.asc, None),
+        original_geometry: tier_geometry_of_asc(fixture.file_name, &fixture.asc, None),
     })
 }
 
 /// A click on a library row opens the design for editing once the selection has rested, and that
 /// load must not land after the lesson has started. Waits until the clicked design is the editor's
-/// (the picture is the editor's design and the tier table has rows). A design that stays held back
-/// is only a note: the lesson starts from the selection either way.
-fn wait_for_click_open(ctx: &mut Ctx<'_>, scope: &str) {
+/// (the picture is the editor's design and the tier table has rows). A design that does not open in
+/// time is a finding, because the lesson would be compared with the design before it. The lesson is
+/// still tried.
+fn wait_for_click_open(ctx: &mut Ctx<'_>, scope: &str, limit: Duration) {
     let ui = ctx.app.ui();
-    let settled = wait_real(OPEN_TIMEOUT, || {
+    let settled = wait_real(limit, || {
         ui.global::<ViewportModel>().get_view_owner() == 1
             && ui.global::<EditorModel>().get_tiers().row_count() > 0
     });
-    if !settled {
-        ctx.report.note(format!(
-            "{scope}: the clicked design did not open in the editor within {OPEN_TIMEOUT:?}"
-        ));
+    if let Some(problem) = entry_problem(scope, settled, limit) {
+        ctx.report
+            .add_simple("MainWindow", "build-entry-not-open", problem);
     }
 }
 
@@ -267,7 +384,12 @@ fn error_toast(ui: &MainWindow) -> Option<String> {
 }
 
 /// Presses "Build this design" and waits for the lesson to open. Returns its guide id.
-fn start_lesson(ctx: &mut Ctx<'_>, scope: &str, chosen: &Chosen) -> Option<String> {
+fn start_lesson(ctx: &mut Ctx<'_>, scope: &str, chosen: &Chosen, from_database: bool) -> Option<String> {
+    // Recheck after the selected design opened. Do not pump again between the cleared offer,
+    // the selection readback, and the callback that claims the lesson launch.
+    if from_database && !dismiss_idle_startup_preview(ctx) {
+        return None;
+    }
     let selected = ctx
         .app
         .ui()
@@ -284,6 +406,7 @@ fn start_lesson(ctx: &mut Ctx<'_>, scope: &str, chosen: &Chosen) -> Option<Strin
         );
         return None;
     }
+    let credit = Credit::callback("BuildDesignModel.start_selected");
     ctx.app
         .ui()
         .global::<BuildDesignModel>()
@@ -298,9 +421,7 @@ fn start_lesson(ctx: &mut Ctx<'_>, scope: &str, chosen: &Chosen) -> Option<Strin
             (s.open && s.id.starts_with("build:")) || error_toast(ui).is_some()
         });
     let state = snap(ui);
-    if opened && state.open && error_toast(ui).is_none() {
-        coverage::record_callback("BuildDesignModel.start_selected");
-    }
+    credit.judge(generated && opened && state.open && error_toast(ui).is_none());
     if let Some(message) = error_toast(ui) {
         ctx.report.add_simple(
             "MainWindow",
@@ -332,7 +453,7 @@ fn compare_with_original(ctx: &mut Ctx<'_>, scope: &str, chosen: &Chosen) {
     let ui = ctx.app.ui();
     let solved = wait_real(SOLVE_TIMEOUT, || {
         let editor = ui.global::<EditorModel>();
-        editor.get_solve_state().as_str() == "solved" && !editor.get_status_is_problem()
+        editor.get_solve_state() == SolverState::Solved && !editor.get_status_is_problem()
     });
     let rows = ui.global::<EditorModel>().get_tiers().row_count();
     if !solved {
@@ -354,5 +475,101 @@ fn compare_with_original(ctx: &mut Ctx<'_>, scope: &str, chosen: &Chosen) {
              rebuilt goal only"
         )),
     }
+    compare_geometry(ctx, scope, chosen);
     ctx.check_health(&format!("{scope}: built design compared"));
+}
+
+/// Two solved designs with the same tier count can differ in every
+/// angle. The built design's tiers, as the editor stores them (signed angles, raw indices),
+/// must contain every flat tier of the original.
+fn compare_geometry(ctx: &mut Ctx<'_>, scope: &str, chosen: &Chosen) {
+    let Some(original) = &chosen.original_geometry else {
+        ctx.report.note(format!(
+            "{scope}: the original's tier geometry could not be read; only the count was compared"
+        ));
+        return;
+    };
+    let Some((gear, built)) = built_geometry() else {
+        ctx.report.add_simple(
+            "MainWindow",
+            "build-tier-geometry",
+            format!("{scope}: the editor has no live design to compare with the original"),
+        );
+        return;
+    };
+    if gear != original.gear_teeth {
+        ctx.report.add_simple(
+            "MainWindow",
+            "build-tier-geometry",
+            format!(
+                "{scope}: the built design's gear is {gear} teeth, the original's {}",
+                original.gear_teeth
+            ),
+        );
+        return;
+    }
+    // Each flat tier row, in stored order, carries the unrounded solved mast (empty until
+    // solved); the flat rows come first, matching the design's stored flat tiers.
+    let tiers = ctx.app.ui().global::<EditorModel>().get_tiers();
+    let masts: Vec<Option<f64>> = (0..tiers.row_count())
+        .filter_map(|at| tiers.row_data(at))
+        .map(|row| row.mast_full.as_str().trim().parse::<f64>().ok())
+        .collect();
+    let gear = f64::from(original.gear_teeth);
+    let mut used = vec![false; built.len()];
+    let mut missing: Vec<String> = Vec::new();
+    let mut off: Vec<String> = Vec::new();
+    let mut unsolved = 0_usize;
+    for wanted in &original.tiers {
+        let Some((at, _)) = built
+            .iter()
+            .enumerate()
+            .find(|(at, have)| !used[*at] && same_geometry(have, &wanted.geometry, gear))
+        else {
+            missing.push(geometry_label(&wanted.geometry));
+            continue;
+        };
+        used[at] = true;
+        let got = masts.get(at).copied().flatten();
+        // The depth is compared within the lesson's own tolerance (`REBUILD_MAST_REL_TOL`).
+        match (wanted.mast, got) {
+            (Some(wanted_mast), Some(got))
+                if mast_within(got, wanted_mast, REBUILD_MAST_REL_TOL) => {}
+            (Some(wanted_mast), got) => off.push(format!(
+                "{}: built {got:?}, original {wanted_mast:.4}",
+                geometry_label(&wanted.geometry)
+            )),
+            (None, _) => unsolved += 1,
+        }
+    }
+    if unsolved > 0 {
+        ctx.report.note(format!(
+            "{scope}: {unsolved} tier(s) of the original have no solved mast; their depth was not compared"
+        ));
+    }
+    let spare: Vec<String> = built
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !used[*at])
+        .map(|(_, tier)| geometry_label(tier))
+        .collect();
+    if !missing.is_empty() || !spare.is_empty() {
+        ctx.report.add_simple(
+            "MainWindow",
+            "build-tier-geometry",
+            format!(
+                "{scope}: the built design's tiers differ from the original's (angle|indices): \
+                 missing {missing:?}, unexpected {spare:?}"
+            ),
+        );
+    }
+    if !off.is_empty() {
+        ctx.report.add_simple(
+            "MainWindow",
+            "build-tier-depth",
+            format!(
+                "{scope}: solved depths differ from the original's beyond {REBUILD_MAST_REL_TOL}: {off:?}"
+            ),
+        );
+    }
 }

@@ -103,7 +103,7 @@ fn internal_mode_coupling_draw(
     }
     // The integer-to-float conversion rounds the top draws to exactly 1.0. A share of 1.0 means
     // the reflected extraordinary mode carries no flux, so no draw may pick it.
-    let split_rand = f32(discrete_draw(seed0, bounce, MODE_COUPLING_STREAM)) / 4294967295.0;
+    let split_rand = unit_from_u32(discrete_draw(seed0, bounce, MODE_COUPLING_STREAM));
     return p_o < 1.0 && split_rand >= p_o;
 }
 

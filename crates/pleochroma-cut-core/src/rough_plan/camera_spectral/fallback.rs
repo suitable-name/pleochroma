@@ -1,4 +1,4 @@
-//! Tier 3: a camera response from a camera-to-XYZ matrix and the CIE 1931 colour matching
+//! Tier 3: a camera response from a camera-to-XYZ matrix and the CIE 1931 color matching
 //! functions.
 //!
 //! With `M` the matrix that maps camera RGB to XYZ, the camera responds to a spectral line at
@@ -25,7 +25,7 @@ use super::{
     GRID_LEN, SpectralError, grid_wavelength_nm,
     response::{CameraResponse, ResponseTier},
 };
-use pleochroma::color::cie1931::cie_1931_cmf;
+use pleochroma::{cast::f64_to_f32, color::cie1931::cie_1931_cmf};
 
 type Mat3 = [[f64; 3]; 3];
 
@@ -74,7 +74,7 @@ pub(super) fn mul_vec3(a: &Mat3, v: [f64; 3]) -> [f64; 3] {
     out
 }
 
-pub(super) fn invert3(m: &Mat3) -> Result<Mat3, SpectralError> {
+pub(in crate::rough_plan) fn invert3(m: &Mat3) -> Result<Mat3, SpectralError> {
     let c00 = m[1][1].mul_add(m[2][2], -(m[1][2] * m[2][1]));
     let c01 = m[1][2].mul_add(m[2][0], -(m[1][0] * m[2][2]));
     let c02 = m[1][0].mul_add(m[2][1], -(m[1][1] * m[2][0]));
@@ -148,11 +148,8 @@ impl CameraResponse {
         };
         let inverse = invert3(&native)?;
         let columns: [[f64; 3]; GRID_LEN] = std::array::from_fn(|i| {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "the CIE tables are sampled at f32 wavelengths; grid wavelengths are 380..780 nm"
-            )]
-            let cmf = cie_1931_cmf(grid_wavelength_nm(i) as f32);
+            // The CIE tables are sampled at f32 wavelengths; grid wavelengths are 380..780 nm.
+            let cmf = cie_1931_cmf(f64_to_f32(grid_wavelength_nm(i)));
             let xyz = [f64::from(cmf[0]), f64::from(cmf[1]), f64::from(cmf[2])];
             mul_vec3(&inverse, xyz)
         });

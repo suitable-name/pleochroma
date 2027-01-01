@@ -42,21 +42,13 @@ fn resolve(db: &Mutex<Database>, entry_id: i64, solid: bool) -> super::engine::R
         name: "Quartz".to_string(),
         refractive_index: 1.545,
     }];
-    let gpu_retired = AtomicBool::new(false);
     let angle_table_entries = Mutex::new(BTreeSet::new());
     let ctx = BatchContext {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        ray_draft: false,
-        db,
         material_candidates: &candidates,
-        custom_materials: &[],
-        preview_size: 8,
-        preview_spp: 1,
         solid,
-        gpu_retired: &gpu_retired,
-        angle_table_entries: &angle_table_entries,
+        ..BatchContext::for_tests(db, &angle_table_entries)
     };
-    resolve_design(&ctx, entry_id).expect("the design resolves")
+    resolve_design(&ctx, entry_id, &AtomicBool::new(false)).expect("the design resolves")
 }
 
 #[test]
@@ -97,11 +89,15 @@ fn a_library_design_with_a_frosted_tier_resolves_a_non_empty_frosted_plane_set()
         planes: &resolved.planes,
         tools: &resolved.tools,
         frosted: &resolved.frosted,
+        girdle_frosted: resolved.girdle_frosted,
         effects: &pleochroma_net::scene::effects::SceneEffects::default(),
         material: &resolved.material,
+        physics_color: None,
         size: 8,
         spp: 1,
         max_bounces: 4,
+        optics: crate::bridge::preview_render::PreviewOptics::current(),
+        distance: resolved.preview_distance(),
     };
     for view in [PreviewView::Front, PreviewView::Top] {
         let item = remote_batch_item(0, &job, view).expect("the studio scene is sendable");

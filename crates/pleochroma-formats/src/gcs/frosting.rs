@@ -14,6 +14,7 @@ use super::{design::GcsDesign, tier::GcsTier};
 
 /// How one tier is frosted.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GcsTierFrosting {
     /// Every facet of the tier.
     Whole,

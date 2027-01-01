@@ -1,6 +1,9 @@
 //! Initial state of the live renderer.
 
-use super::{PlanesOwner, RenderContext, scene_identity::SceneIdentity};
+use super::{
+    Holds, PictureSwitches, PlanesOwner, RelativeZones, RemoteFlags, RenderContext, Suspension,
+    ViewFollows, ViewOptions, scene_identity::SceneIdentity,
+};
 use crate::settings::model::{LiveComputeTarget, LocalComputeTarget, LocalPreviewScale};
 use pleochroma::{
     geometry::cuts::StandardGemCuts,
@@ -9,6 +12,7 @@ use pleochroma::{
     },
     render_setup::StonePose,
 };
+use pleochroma_cut_core::crystal_axis::ColorPresetMemo;
 use pleochroma_net::scene::effects::SceneEffects;
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -24,29 +28,28 @@ impl Default for RenderContext {
             camera_pan: [0.0, 0.0],
             frame_shift: 0.0,
             distance: DEFAULT_POSE.distance,
-            light_yaw: 0.85, // ~48 degrees azimuth
-            // 72 degrees elevation, the `AppSettings` default.
+            // The light direction of `AppSettings::default()`.
+            light_yaw: crate::settings::model::DEFAULT_LIGHT_YAW_DEG.to_radians(),
             light_pitch: crate::settings::model::DEFAULT_LIGHT_PITCH_DEG.to_radians(),
             material_name: "Diamond".to_string(),
             material_override: None,
             view_body_color: None,
             view_color_pattern: None,
-            material_linked: true,
+            follows: ViewFollows::default(),
             lighting_preset: LightingPreset::RingLights,
             backdrop: crate::settings::model::Backdrop::default(),
             surface_glare: 1.0,
             head_shadow_deg: pleochroma::optics::raytracer::DEFAULT_HEAD_SHADOW_DEG,
-            stone_shadow: false,
+            switches: PictureSwitches::default(),
             tray_reflection: 0.0,
             stone_pose: StonePose::IDENTITY,
-            pose_drag_held: false,
+            holds: Holds::default(),
             target_samples: 256,
             max_bounces: DEFAULT_MAX_BOUNCES,
             exposure: 1.0,
             inclusion_sigma_s: 0.0,
             c_axis_override: None,
             alpha_axis_override: None,
-            girdle_frosted: false,
             edge_rounding_radius: 0.0,
             scene_effects: SceneEffects::default(),
             surface_table: Vec::new(),
@@ -56,14 +59,25 @@ impl Default for RenderContext {
             active_frosted: Arc::new(Vec::new()),
             active_tools: Arc::new(Vec::new()),
             active_placements: Vec::new(),
+            // The built-in round brilliant has no preform.
+            active_preform_planes: 0,
             design_gear: None,
             planes_owner: PlanesOwner::Builtin,
+            optical_overlay: crate::bridge::optical_overlay::OverlayState::default(),
             editor_generation: None,
+            editor_document: None,
             catalogue_over_generation: None,
+            catalogue_own_material: None,
+            catalogue_row: None,
             job_design: None,
+            job_fluorescence: None,
+            job_material_width: None,
+            job_light: None,
             material_unresolved: None,
             editor_material_stash: None,
             custom_materials: Arc::new(Vec::new()),
+            relative_zones: RelativeZones::default(),
+            color_presets: ColorPresetMemo::default(),
             custom_material_specific_gravity: Arc::new(Vec::new()),
             custom_material_gem_data: Arc::new(Vec::new()),
             custom_material_physics: Arc::new(Vec::new()),
@@ -71,31 +85,26 @@ impl Default for RenderContext {
             pending_color_choice: None,
             running: true,
             dirty: true,
-            paused: false,
-            tab_visible: true,
-            denoise_enabled: true,
+            suspend: Suspension::default(),
             redisplay_requested: false,
-            remote_active: false,
+            remote: RemoteFlags::default(),
             live_epoch: None,
             export_active_count: 0,
             live_compute_target: LiveComputeTarget::Both,
-            live_display_only: false,
             local_compute_target: LocalComputeTarget::CpuGpu,
             local_preview_scale: LocalPreviewScale::Off,
-            adaptive_viewport: false,
-            path_cache_viewport: false,
-            instant_lighting: false,
-            #[cfg(feature = "beam")]
-            beam_viewport: false,
-            #[cfg(feature = "beam")]
-            beam_instant_lighting: false,
-            camera_moving: false,
-            camera_drag_held: false,
+            options: ViewOptions::default(),
             env_map: None,
+            env_map_source: None,
+            env_map_pending: None,
             hdr_yaw: 0.0,
-            hdr_follows_camera: false,
             scene_identity: SceneIdentity::default(),
+            #[cfg(feature = "ui-harness")]
+            optical_pass: None,
             frame_cancel: Arc::new(AtomicBool::new(false)),
+            view_closed: Arc::default(),
+            wake: Arc::default(),
+            light_watch: super::light::LightWatch::default(),
         }
     }
 }

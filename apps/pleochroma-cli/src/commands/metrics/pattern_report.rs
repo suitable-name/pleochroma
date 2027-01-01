@@ -1,40 +1,35 @@
 //! `metrics --pattern`: the pattern figures of the stone, by region, for the calibration sessions.
 //!
 //! The figures are those of `pleochroma::color::metrics::pattern_figures` on one stack of the rock
-//! request (grid 64, 13 poses), traced under the command's lighting (the grading tray unless
-//! `--lighting` says otherwise; the app's Paths ratings always use the grading tray). The report
-//! adds the dark pocket, the windowing at small tilts (5, 10, 15 and 20 degrees) and the model
-//! version of the pattern, and prints the two terms of Scintillation side by side: the rock (the
-//! figure the command prints as `table_up_scintillation_pct`) and the yaw term it replaced. The
-//! two comparison columns are [`SCINTILLATION_ROCK_KEY`] and [`SCINTILLATION_YAW_KEY`]; the
-//! calibration lane removes them after the owner accepts the calibration report.
+//! request (grid 64, 13 poses). The report adds the dark pocket, the windowing at small tilts
+//! (5, 10, 15 and 20 degrees), the lightness of the regions and the model version of the
+//! pattern. All of it is measured under the standard (the grading tray) whatever `--lighting`
+//! says.
 //!
 //! The region figures are printed for two grids: the rock grid and the same grid shifted by half
 //! a cell (`PatternRequest::second_grid`), so the sampling noise of each figure can be read off
 //! the difference. The second grid's columns carry the prefix `pattern_grid2_` and are the
 //! constants [`GRID2_CENTER_KEYS`], [`GRID2_MID_KEYS`], [`GRID2_RIM_KEYS`] and [`GRID2_FACE_KEYS`].
+//!
+//! The second grid prints no dark pocket and no lightness. `--precision` pairs both
+//! ([`PatternReport::others`]): the dark pocket on the rock grid and on the screening grid a
+//! search reads it from, the lightness on its own grid, each against the same grid shifted by
+//! half a cell.
 
-use super::{Figure, TABLE_UP_PITCH};
-use crate::{materials::Scoring, outcome::CliError};
-use pleochroma::{
-    color::metrics::{
-        FinishedStone, PATTERN_MODEL_VERSION, PatternRequest, PatternStack, RegionFigures,
-        dark_pocket_pct, evaluate_pattern_stack_finished, evaluate_region_lightness_finished,
-        evaluate_tilt_window_finished_threaded, pattern_figures,
-        scintillation_yaw_term_for_calibration, small_tilt_windowing,
-    },
-    geometry::{StoneGeometry, meet_solver::SolvedTier},
-    optics::LightingPreset,
+use super::{
+    Figure,
+    precision::{ABSENT, NOT_MEASURED, Pair, pattern_pair},
+    stone::ScoredStone,
 };
-use pleochroma_cut_core::{
-    Design,
-    optimize::{CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW},
+use crate::outcome::CliError;
+use pleochroma::color::metrics::{
+    PATTERN_MODEL_VERSION, PatternRequest, PatternStack, REGION_LIGHTNESS_GRID, RegionFigures,
+    canonical_environment, dark_pocket_pct, evaluate_pattern_stack_finished,
+    evaluate_region_lightness_finished, evaluate_region_lightness_shifted_finished,
+    evaluate_tilt_window_finished_threaded, pattern_figures, small_tilt_windowing,
 };
-use pleochroma_editor::solve_policy::design_to_gpu_planes_from_solved;
+use pleochroma_cut_core::explore::{DARK_POCKET_MIN_POSES, dark_pocket_min_poses_for};
 use std::sync::atomic::AtomicBool;
-
-/// The heading of the two Scintillation terms.
-const GROUP_SCINTILLATION: &str = "Scintillation, rock and yaw terms (calibration)";
 
 /// The heading of the figures that belong to the whole face and not to one region.
 const GROUP_FACE_WIDE: &str = "Pattern, face-wide";
@@ -78,18 +73,6 @@ const GROUP_GRID2_RIM: &str = "Second grid, shifted by half a cell (calibration)
 
 /// The heading of the second grid's whole face.
 const GROUP_GRID2_FACE: &str = "Second grid, shifted by half a cell (calibration): whole face";
-
-/// The column of the rock term of Scintillation, the figure the app and the scoring tools use.
-/// A later lane removes this column and [`SCINTILLATION_YAW_KEY`] by name.
-pub(super) const SCINTILLATION_ROCK_KEY: &str = "table_up_scintillation_rock_pct";
-
-/// The column of the old yaw term of Scintillation, kept for the calibration comparison only.
-/// A later lane removes this column and [`SCINTILLATION_ROCK_KEY`] by name.
-pub(super) const SCINTILLATION_YAW_KEY: &str = "table_up_scintillation_yaw_pct";
-
-/// The number of poses in which a cell must be dark for the dark pocket (detector S6). A start
-/// value until the calibration.
-const DARK_POCKET_MIN_POSES: usize = 10;
 
 /// The widest tilt traced for the small-tilt windowing: the windowing is read at 5, 10, 15 and 20
 /// degrees, so a window of 20 degrees holds all four.
@@ -261,87 +244,50 @@ fn small_tilt_figures(readings: Option<[f32; 4]>) -> [Figure; 4] {
     ]
 }
 
-/// Measures the pattern figures of the stone of `design`, whose solve is `solved`, under
-/// `lighting` at the canonical light pose. `rock_scintillation_pct` is the table-up Scintillation
-/// the command already measured (the rock term).
+/// What `--pattern` measures.
+pub(super) struct PatternReport {
+    /// The columns of the report, in print order.
+    pub(super) figures: Vec<Figure>,
+    /// The comparisons of the two grids the columns have no pair for; empty unless asked.
+    pub(super) others: Vec<Pair>,
+}
+
+/// The stack of `request` on `stone`.
+fn stack_of(stone: &ScoredStone, request: &PatternRequest) -> Result<PatternStack, CliError> {
+    evaluate_pattern_stack_finished(stone.finished(), &stone.gem, request, None, &|| false)
+        .ok_or_else(|| CliError::design("the pattern of the stone could not be traced"))
+}
+
+/// Measures the pattern figures of `stone` under the standard; with `paired` also the
+/// comparisons of [`PatternReport::others`].
 ///
 /// # Errors
 ///
 /// [`CliError`] when the pattern cannot be traced (the trace only stops when it is cancelled,
 /// which the command never does, so this is a safety net).
-pub(super) fn measure(
-    design: &Design,
-    solved: &[SolvedTier],
-    scoring: &Scoring,
-    lighting: LightingPreset,
-    rock_scintillation_pct: f32,
-) -> Result<Vec<Figure>, CliError> {
-    let planes_gpu = design_to_gpu_planes_from_solved(design, solved);
-    let planes = design.planes_from_solved(solved);
-    let tools = design.tools_for_scoring(&planes);
-    let finishes = design.facet_finishes_from_solved(solved, &planes_gpu);
-    let stone = FinishedStone::new(
-        StoneGeometry {
-            planes: &planes_gpu,
-            tools: &tools,
-        },
-        &finishes,
-    );
-    let gem = &scoring.sized_gem(design, &planes_gpu);
-    let environment = lighting.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
+pub(super) fn of_stone(stone: &ScoredStone, paired: bool) -> Result<PatternReport, CliError> {
+    let gem = &stone.gem;
+    let environment = canonical_environment();
     let never = || false;
-    let stack = evaluate_pattern_stack_finished(
-        stone,
-        gem,
-        environment,
-        &PatternRequest::rock(),
-        None,
-        &never,
-    )
-    .ok_or_else(|| CliError::design("the pattern of the stone could not be traced"))?;
+    let stack = stack_of(stone, &PatternRequest::rock())?;
     let figures = pattern_figures(&stack);
-    let second = evaluate_pattern_stack_finished(
-        stone,
-        gem,
-        environment,
-        &PatternRequest::second_grid(),
-        None,
-        &never,
-    )
-    .ok_or_else(|| CliError::design("the second grid of the pattern could not be traced"))?;
+    let second = stack_of(stone, &PatternRequest::second_grid())?;
+    let finished = stone.finished();
     let window = evaluate_tilt_window_finished_threaded(
-        stone,
+        finished,
         gem,
-        environment,
         None,
         SMALL_TILT_TRACE_DEG,
         &AtomicBool::new(false),
     );
     let small_tilt = window.and_then(|traced| small_tilt_windowing(&traced));
-    let absorbs = !gem.absorption.o_ray.is_empty() || !gem.absorption.e_ray.is_empty();
-    let lightness = if absorbs {
-        evaluate_region_lightness_finished(stone, gem, environment, None, &never)
+    let lightness = if gem.absorbs() {
+        evaluate_region_lightness_finished(finished, gem, environment, None, &never)
     } else {
         None
     };
-    let yaw_pct =
-        scintillation_yaw_term_for_calibration(stone, gem, 0.0, TABLE_UP_PITCH, environment);
 
-    let mut all = vec![
-        Figure::percent(
-            GROUP_SCINTILLATION,
-            SCINTILLATION_ROCK_KEY,
-            "Scintillation, rock term",
-            Some(f64::from(rock_scintillation_pct)),
-        ),
-        Figure::percent(
-            GROUP_SCINTILLATION,
-            SCINTILLATION_YAW_KEY,
-            "Scintillation, yaw term",
-            Some(f64::from(yaw_pct)),
-        ),
-    ];
-    all.extend(region_rows(GROUP_CENTER, &CENTER_KEYS, &figures.center));
+    let mut all = Vec::from(region_rows(GROUP_CENTER, &CENTER_KEYS, &figures.center));
     all.extend(region_rows(GROUP_MID, &MID_KEYS, &figures.mid));
     all.extend(region_rows(GROUP_RIM, &RIM_KEYS, &figures.rim));
     all.extend(region_rows(GROUP_FACE, &FACE_KEYS, &figures.face));
@@ -360,7 +306,79 @@ pub(super) fn measure(
         usize::try_from(PATTERN_MODEL_VERSION).unwrap_or(usize::MAX),
     ));
     all.extend(second_grid_rows(&second));
-    Ok(all)
+    let others = if paired {
+        other_pairs(stone, [&stack, &second], lightness)?
+    } else {
+        Vec::new()
+    };
+    Ok(PatternReport {
+        figures: all,
+        others,
+    })
+}
+
+/// The dark pocket of two stacks of one request, the second on the shifted grid, each with the
+/// pose count its request asks for.
+fn pocket_pair([plain, shifted]: [&PatternStack; 2]) -> Pair {
+    let pocket = |stack: &PatternStack| {
+        let min_poses = dark_pocket_min_poses_for(stack.poses.len());
+        Some(f64::from(dark_pocket_pct(stack, min_poses)))
+    };
+    pattern_pair(
+        "pattern_dark_pocket_pct",
+        "percent",
+        plain.grid,
+        [pocket(plain), pocket(shifted)],
+        NOT_MEASURED,
+    )
+}
+
+/// The pairs of the dark pocket and of the region lightness.
+///
+/// The dark pocket is read on the rock grid and on the screening grid, the lightness on its own
+/// grid, each against the shifted grid. `rock` are the two stacks of the report and `lightness`
+/// its readings.
+fn other_pairs(
+    stone: &ScoredStone,
+    rock: [&PatternStack; 2],
+    lightness: Option<[f32; 3]>,
+) -> Result<Vec<Pair>, CliError> {
+    let screening = PatternRequest::screening();
+    let shifted_screening = PatternRequest {
+        half_cell_shift: true,
+        ..screening
+    };
+    let screened = [
+        stack_of(stone, &screening)?,
+        stack_of(stone, &shifted_screening)?,
+    ];
+    let mut pairs = vec![pocket_pair(rock), pocket_pair([&screened[0], &screened[1]])];
+    // A material that absorbs no light has no tone to read.
+    let colored = stone.gem.absorbs();
+    let shifted = colored
+        .then(|| {
+            evaluate_region_lightness_shifted_finished(
+                stone.finished(),
+                &stone.gem,
+                canonical_environment(),
+                None,
+                &|| false,
+            )
+        })
+        .flatten();
+    let missing = if colored { NOT_MEASURED } else { ABSENT };
+    for (region, key) in LIGHTNESS_KEYS.iter().enumerate() {
+        let values =
+            [lightness, shifted].map(|readings| readings.map(|values| f64::from(values[region])));
+        pairs.push(pattern_pair(
+            key,
+            "L*",
+            REGION_LIGHTNESS_GRID,
+            values,
+            missing,
+        ));
+    }
+    Ok(pairs)
 }
 
 /// The region figures of the second grid, under the `pattern_grid2_` keys.
@@ -385,7 +403,53 @@ fn second_grid_rows(stack: &PatternStack) -> Vec<Figure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pleochroma::color::metrics::{CellState, PatternCell, PatternPose};
     use std::collections::BTreeSet;
+
+    /// A 2 x 2 face of `poses` poses; the first cell is unlit in the first `dark` of them.
+    fn stack(poses: usize, dark: usize) -> PatternStack {
+        let cell = |state| PatternCell {
+            state,
+            zone: [0.0; 3],
+            exit: None,
+            path: None,
+        };
+        let poses = (0..poses)
+            .map(|pose| {
+                let first = if pose < dark {
+                    CellState::Unlit
+                } else {
+                    CellState::Lit
+                };
+                PatternPose {
+                    cells: [first, CellState::Lit, CellState::Lit, CellState::Lit]
+                        .map(cell)
+                        .to_vec(),
+                }
+            })
+            .collect();
+        PatternStack {
+            grid: 2,
+            region: vec![1; 4],
+            poses,
+        }
+    }
+
+    /// The dark pocket is read on each stack with the pose count of its request: 10 of 13
+    /// and, for the 5 poses of a screening, ceil(10 x 5 / 13) = 4. One cell of four is 25 %.
+    /// Fails when the screening stacks take the minimum of the rock stack or one grid is read
+    /// twice.
+    #[test]
+    fn the_dark_pocket_pair_reads_both_grids_with_their_pose_count() {
+        for (poses, dark, value) in [(13, 10, 25.0_f64), (13, 9, 0.0), (5, 4, 25.0), (5, 3, 0.0)] {
+            let pair = pocket_pair([&stack(poses, dark), &stack(poses, 0)]);
+            assert_eq!(
+                (pair.value, pair.shifted, pair.abs_difference),
+                (Some(value), Some(0.0), Some(value)),
+                "{dark} of {poses}"
+            );
+        }
+    }
 
     #[test]
     fn every_key_of_the_four_regions_is_distinct_and_starts_with_pattern() {
@@ -471,11 +535,5 @@ mod tests {
         let traced = small_tilt_figures(Some([90.0, 80.0, 70.0, 60.0]));
         assert_eq!(traced[1].key, "pattern_window_tilt_10_pct");
         assert_eq!(traced[1].value_text(), "80.00");
-    }
-
-    #[test]
-    fn the_two_scintillation_columns_have_the_names_a_later_lane_removes() {
-        assert_eq!(SCINTILLATION_ROCK_KEY, "table_up_scintillation_rock_pct");
-        assert_eq!(SCINTILLATION_YAW_KEY, "table_up_scintillation_yaw_pct");
     }
 }

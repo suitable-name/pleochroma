@@ -29,6 +29,40 @@ fn shared_curve_entries_equal_their_source() {
     );
 }
 
+/// O3 item 4: Labradorite and Moonstone hold the F-C dispersion they state (B-G 0.012 times the
+/// house ratio 0.579), and a custom material typed with the same numbers gets the same curve.
+#[test]
+fn the_feldspar_curves_hold_the_f_minus_c_dispersion_they_state() {
+    let stated = 0.012_f32 * 0.579;
+    for (name, n_d) in [("Labradorite", 1.5625_f32), ("Moonstone", 1.523)] {
+        let built_in = GemMaterial::by_name(name).expect("built-in");
+        let got = built_in.dispersion.n_f() - built_in.dispersion.n_c();
+        assert!(
+            (got - stated).abs() < 1.0e-6,
+            "{name}: {got} against {stated}"
+        );
+
+        let custom = GemMaterial::new_custom("x", n_d, stated, 0.0, [0.0; 3]);
+        let (
+            DispersionModel::Cauchy {
+                a: a_built,
+                b: b_built,
+                ..
+            },
+            DispersionModel::Cauchy {
+                a: a_custom,
+                b: b_custom,
+                ..
+            },
+        ) = (&built_in.dispersion, &custom.dispersion)
+        else {
+            panic!("{name}: both curves are Cauchy");
+        };
+        assert_eq!(b_built.to_bits(), b_custom.to_bits(), "{name}");
+        assert!((a_built - a_custom).abs() < 1.0e-6, "{name}");
+    }
+}
+
 /// Verifies every built-in material's computed Abbe number
 /// `V_d = (n_d - 1) / (n_F - n_C)` against a trusted-source reference value, so a
 /// future mistyped coefficient (Sellmeier or Cauchy) gets caught instead of
@@ -98,6 +132,27 @@ fn builtin_material_abbe_numbers_match_published_values() {
         );
     }
 }
+/// The Abbe numbers that the comments at the materials state are those of the curves.
+#[test]
+fn the_abbe_numbers_in_the_comments_are_those_of_the_curves() {
+    for (name, stated) in [
+        ("Peridot", 57.77_f32),
+        ("YAG", 52.55),
+        ("Grossular Garnet (Tsavorite)", 45.28),
+        ("Chrysoberyl (Yellow)", 74.36),
+        ("Glass (N-BK7)", 64.13),
+    ] {
+        let got = GemMaterial::by_name(name)
+            .expect("built-in")
+            .dispersion
+            .abbe_number();
+        assert!(
+            got.is_some_and(|abbe| (abbe - stated).abs() < 0.02),
+            "{name}: {got:?} against {stated}"
+        );
+    }
+}
+
 /// Companion to `builtin_material_abbe_numbers_match_published_values`: pins `n_d` at the
 /// sodium D line (589.3nm) for the re-sourced materials. `n_d` sets the critical angle, so
 /// brilliance, windowing and extinction depend on it. A change of more than about 0.002 is
@@ -169,7 +224,7 @@ fn every_builtin_dispersion_curve_stays_physical_at_the_sampled_band_edges() {
 /// Each target material resolves by its own exact name, and its `n(589.3nm)` matches the
 /// target table below within the given tolerance.
 #[test]
-fn m4_new_species_match_their_target_n_d_within_tolerance() {
+fn new_species_match_their_target_n_d_within_tolerance() {
     // (name, target n_D, tolerance)
     let expected: &[(&str, f32, f32)] = &[
         ("Aquamarine", 1.577, 0.002),

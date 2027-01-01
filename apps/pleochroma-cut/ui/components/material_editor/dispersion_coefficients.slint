@@ -1,10 +1,13 @@
 import { ComboBox, LineEdit } from "std-widgets.slint";
+import { TipBox } from "../tip_box.slint";
 import { Theme } from "../../theme.slint";
 import { FormRow } from "../editor_inspector/form_row.slint";
 import { WarningLine } from "../warning_line.slint";
+import { FollowCombo } from "../follow_controls.slint";
 import { DispersionEditorModel, DispersionView } from "../../models/dispersion_editor.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { SegmentPill } from "../pill_button.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One labelled coefficient field: a `FormRow` with a number input and its own error line.
 component CoefficientField inherits VerticalLayout {
@@ -22,11 +25,15 @@ component CoefficientField inherits VerticalLayout {
         label_width: 56px;
         invalid: root.error != "";
         error: root.error;
-        LineEdit {
-            text <=> root.value;
-            placeholder-text: root.placeholder;
-            accessible-label: "Coefficient " + root.label;
-            accessible-description: root.tooltip;
+        coefficient_tip := TipBox {
+            hint: root.tooltip;
+            horizontal-stretch: 1;
+            LineEdit {
+                text <=> root.value;
+                placeholder-text: root.placeholder;
+                accessible-label: "Coefficient " + root.label;
+                accessible-description: coefficient_tip.said;
+            }
         }
     }
 }
@@ -40,7 +47,8 @@ component CoefficientField inherits VerticalLayout {
 //
 // The Simple interface (`GuideModel.shows_advanced()` is false) hides the switch and keeps the
 // plain refractive-index and dispersion sliders. A material that already has coefficients
-// (`mode == 1`) keeps the switch and its editor in every interface, so it can always be left.
+// (`mode == 1`) keeps the switch and its editor in every interface, so it can always be left; the
+// switch then stays until the dialog closes, so that leaving can be taken back.
 //
 // `ri_val` / `disp_val` are the dialog's own Simple-mode numbers, two-way bound: leaving the
 // Coefficients mode copies the model's n_d and n_F - n_C into them, and entering it with empty
@@ -77,16 +85,17 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
     property <string> baseline_signature: "s";
     out property <bool> dirty: root.signature != root.baseline_signature;
 
-    property <[string]> kind_options: ["Sellmeier, 1 Term", "Sellmeier, 3 Terms", "Cauchy"];
     property <DispersionView> view: DispersionEditorModel.evaluate(
         root.kind, [root.t0, root.t1, root.t2, root.t3, root.t4, root.t5]);
     property <[string]> copy_names: DispersionEditorModel.copy_options(root.kind);
-    property <bool> fields_empty: root.t0 == "" && root.t1 == "" && root.t2 == ""
-        && root.t3 == "" && root.t4 == "" && root.t5 == "";
-    property <string> formula:
-        root.kind == 2 ? "n = A + B/λ² + C/λ⁴, with the wavelength λ in µm."
-        : root.kind == 1 ? "n² = 1 + B1·λ²/(λ² − C1) + B2·λ²/(λ² − C2) + B3·λ²/(λ² − C3), with the wavelength λ in µm."
-        : "n² = 1 + B1·λ²/(λ² − C1), with the wavelength λ in µm.";
+    // Leaving Coefficients records the sliders' values. A replacement clears the comparison.
+    in-out property <[float]> left_at: [];
+    // The Coefficients mode was left with the switch, which stays then.
+    property <bool> was_used: false;
+    // The index and the dispersion that hold now: the typed curve's while it is usable, else the sliders'.
+    out property <float> index_now: root.mode == 1 && root.view.valid ? root.view.n_d_value : root.ri_val;
+    out property <float> dispersion_now: root.mode == 1 && root.view.valid ? root.view.delta_value : root.disp_val;
+    property <string> formula: DispersionEditorModel.formula(root.kind);
 
     // Hover text of coefficient field `index`.
     pure function tip(index: int) -> string {
@@ -110,30 +119,45 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
         root.t3 = DispersionEditorModel.prefill_texts[3];
         root.t4 = DispersionEditorModel.prefill_texts[4];
         root.t5 = DispersionEditorModel.prefill_texts[5];
+        root.texts_replaced();
         root.baseline_signature = root.signature;
     }
 
-    // Back to the Simple mode without touching `ri_val` / `disp_val`: the dialog calls this when a
-    // template or a physics host has just proposed those numbers itself.
+    // A template or physics host proposes fresh Simple values and invalidates the comparison.
     public function reset_to_simple() {
+        root.left_at = [];
         root.mode = 0;
     }
 
-    function clear_texts() {
-        root.t0 = "";
-        root.t1 = "";
-        root.t2 = "";
-        root.t3 = "";
-        root.t4 = "";
-        root.t5 = "";
+    function set_texts(texts: [string]) {
+        root.t0 = texts[0];
+        root.t1 = texts[1];
+        root.t2 = texts[2];
+        root.t3 = texts[3];
+        root.t4 = texts[4];
+        root.t5 = texts[5];
+    }
+
+    // Replacement texts belong to the current kind. Undo separately restores the comparison.
+    public function texts_replaced() {
+        DispersionEditorModel.curve_refilled(0, root.kind);
+        if (root.mode == 1) {
+            root.left_at = [];
+        }
     }
 
     function switch_to_simple() {
-        if (root.mode == 1 && root.view.valid) {
+        // A second press must not note numbers that a slider was moved to since.
+        if (root.mode == 0) {
+            return;
+        }
+        if (root.view.valid) {
             // The model's n_d and n_F - n_C become the sliders' values (kept inside their range).
             root.ri_val = Math.min(Math.max(root.view.n_d_value, 1.30), 3.20);
             root.disp_val = Math.min(Math.max(root.view.delta_value, 0.0), 0.210);
         }
+        root.left_at = [root.ri_val, root.disp_val];
+        root.was_used = true;
         root.mode = 0;
     }
 
@@ -141,19 +165,26 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
         if (root.mode == 1) {
             return;
         }
+        let fits = DispersionEditorModel.texts_still_fit(
+            [root.t0, root.t1, root.t2, root.t3, root.t4, root.t5], root.left_at, [root.ri_val, root.disp_val]);
+        root.left_at = [];
         root.mode = 1;
-        if (root.fields_empty) {
+        if (!fits) {
             // The Cauchy fit of the sliders' numbers: the same curve the Simple mode would trace,
             // as a starting point to edit.
             root.kind = 2;
             root.t0 = DispersionEditorModel.cauchy_seed(root.ri_val, root.disp_val, 0);
             root.t1 = DispersionEditorModel.cauchy_seed(root.ri_val, root.disp_val, 1);
             root.t2 = DispersionEditorModel.cauchy_seed(root.ri_val, root.disp_val, 2);
+            root.t3 = "";
+            root.t4 = "";
+            root.t5 = "";
+            root.texts_replaced();
         }
     }
 
-    // The mode switch (Advanced mode, or a material that already has coefficients).
-    if GuideModel.shows_advanced() || root.mode == 1 : HorizontalLayout {
+    // The mode switch (Advanced mode, or a material that has coefficients or had them just now).
+    if GuideModel.shows_advanced() || root.mode == 1 || root.was_used : HorizontalLayout {
         spacing: 10px;
         alignment: start;
         Text {
@@ -163,7 +194,7 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
             color: Theme.text-secondary;
             vertical-alignment: center;
         }
-        SegmentPill {
+        simple-mode := SegmentPill {
             width: 70px;
             text: "Simple";
             hint: "Type a refractive index and one dispersion number. The curve is a smooth fit through them.";
@@ -182,19 +213,24 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
     if root.mode == 1 : VerticalLayout {
         spacing: 8px;
 
-        // Model kind. Choosing another kind starts its fields empty: the same number means
-        // something else in each equation.
-        FormRow {
+        // Model kind. Each kind keeps its own numbers while the dialog is open: the same number means
+        // something else in each equation, so they are never shown under another kind.
+        model_row := FormRow {
             label: "Model";
-            tooltip: "The kind of equation the coefficients belong to. Sellmeier is the usual choice for glass and crystals, Cauchy for a quick fit. Choosing another model clears the fields.";
+            tooltip: "The kind of equation the coefficients belong to. Sellmeier is the usual choice for glass and crystals, Cauchy for a quick fit. Each model keeps its own numbers.";
             label_width: 56px;
-            ComboBox {
-                model: root.kind_options;
-                current-index <=> root.kind;
-                accessible-label: "Dispersion Model";
-                accessible-description: "Choosing another model clears the coefficient fields.";
-                selected(value) => {
-                    root.clear_texts();
+            model_tip := TipBox {
+                hint: model_row.tooltip;
+                horizontal-stretch: 1;
+                ComboBox {
+                    model: DispersionEditorModel.kind_labels;
+                    current-index <=> root.kind;
+                    accessible-label: "Dispersion Model";
+                    accessible-description: model_tip.said;
+                    selected(value) => {
+                        root.set_texts(DispersionEditorModel.switch_kind(
+                            0, root.kind, [root.t0, root.t1, root.t2, root.t3, root.t4, root.t5]));
+                    }
                 }
             }
         }
@@ -205,20 +241,22 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
             label: "Copy From";
             tooltip: "Fill the fields with the coefficients of a built-in material, as a starting point.";
             label_width: 56px;
-            ComboBox {
-                model: root.copy_names;
-                current-index: 0;
-                accessible-label: "Copy Coefficients from a Built-In Material";
-                selected(name) => {
-                    if (self.current-index > 0) {
-                        root.t0 = DispersionEditorModel.coefficient(root.kind, name, 0);
-                        root.t1 = DispersionEditorModel.coefficient(root.kind, name, 1);
-                        root.t2 = DispersionEditorModel.coefficient(root.kind, name, 2);
-                        root.t3 = DispersionEditorModel.coefficient(root.kind, name, 3);
-                        root.t4 = DispersionEditorModel.coefficient(root.kind, name, 4);
-                        root.t5 = DispersionEditorModel.coefficient(root.kind, name, 5);
+            // The first entry stands for "nothing copied", so the combo goes back to it.
+            FollowCombo {
+                options: root.copy_names;
+                index: 0;
+                label: "Copy Coefficients from a Built-In Material";
+                hint: "Fill the fields with the coefficients of a built-in material, as a starting point.";
+                show_hint: false;
+                picked(i) => {
+                    if (i > 0) {
+                        root.t0 = DispersionEditorModel.coefficient(root.kind, root.copy_names[i], 0);
+                        root.t1 = DispersionEditorModel.coefficient(root.kind, root.copy_names[i], 1);
+                        root.t2 = DispersionEditorModel.coefficient(root.kind, root.copy_names[i], 2);
+                        root.t3 = DispersionEditorModel.coefficient(root.kind, root.copy_names[i], 3);
+                        root.t4 = DispersionEditorModel.coefficient(root.kind, root.copy_names[i], 4);
+                        root.t5 = DispersionEditorModel.coefficient(root.kind, root.copy_names[i], 5);
                     }
-                    self.current-index = 0;
                 }
             }
         }
@@ -288,7 +326,7 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
             spacing: 6px;
             Rectangle {
                 horizontal-stretch: 1;
-                Tooltip { text: @markdown("n_d: the refractive index for yellow light (587.6 nm). It is the one number a gem catalog prints. See the glossary."); }
+                Tooltip { TooltipText { text: @markdown("n_d: the refractive index for yellow light (589.3 nm, the sodium line). It is the one number a gem catalog prints. A glass catalog may give it for 587.6 nm, which is slightly higher. See the glossary."); } }
                 VerticalLayout {
                     Text { text: "nd"; font-size: 9px; color: Theme.text-muted; }
                     Text { text: root.view.n_d; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; }
@@ -296,7 +334,7 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
             }
             Rectangle {
                 horizontal-stretch: 1;
-                Tooltip { text: @markdown("n_F: the refractive index for blue light (486.1 nm)."); }
+                Tooltip { TooltipText { text: @markdown("n_F: the refractive index for blue light (486.1 nm)."); } }
                 VerticalLayout {
                     Text { text: "nF"; font-size: 9px; color: Theme.text-muted; }
                     Text { text: root.view.n_f; font-size: 11px; font-weight: 700; color: Theme.text-primary; }
@@ -304,7 +342,7 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
             }
             Rectangle {
                 horizontal-stretch: 1;
-                Tooltip { text: @markdown("n_C: the refractive index for red light (656.3 nm)."); }
+                Tooltip { TooltipText { text: @markdown("n_C: the refractive index for red light (656.3 nm)."); } }
                 VerticalLayout {
                     Text { text: "nC"; font-size: 9px; color: Theme.text-muted; }
                     Text { text: root.view.n_c; font-size: 11px; font-weight: 700; color: Theme.text-primary; }
@@ -312,7 +350,7 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
             }
             Rectangle {
                 horizontal-stretch: 1;
-                Tooltip { text: @markdown("The dispersion: n_F minus n_C, the difference between the blue and the red index. The bigger it is, the more fire the stone shows. See the glossary."); }
+                Tooltip { TooltipText { text: @markdown("The dispersion: n_F minus n_C, the difference between the blue and the red index. The bigger it is, the more fire the stone shows. See the glossary."); } }
                 VerticalLayout {
                     Text { text: "ΔnF−C"; font-size: 9px; color: Theme.text-muted; }
                     Text { text: root.view.delta; font-size: 11px; font-weight: 700; color: Theme.accent-purple; }
@@ -320,7 +358,7 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
             }
             Rectangle {
                 horizontal-stretch: 1;
-                Tooltip { text: @markdown("Abbe number: (nd − 1) divided by (nF − nC). A lower number means more dispersion and more fire. Gem materials sit between about 5 and 120."); }
+                Tooltip { TooltipText { text: @markdown("Abbe number: (nd − 1) divided by (nF − nC). A lower number means more dispersion and more fire. Gem materials sit between about 5 and 120."); } }
                 VerticalLayout {
                     Text { text: "Abbe Number"; font-size: 9px; color: Theme.text-muted; overflow: elide; }
                     Text { text: root.view.abbe; font-size: 11px; font-weight: 700; color: Theme.accent-amber; }
@@ -360,7 +398,7 @@ export component MaterialDispersionCoefficients inherits VerticalLayout {
                     border-radius: Theme.radius-sm;
                     accessible-role: AccessibleRole.image;
                     accessible-label: "Refractive Index Against Wavelength, from " + root.view.curve_bottom + " to " + root.view.curve_top;
-                    Tooltip { text: @markdown("The refractive index over the visible wavelengths, scaled to its own spread: blue light bends most, red least."); }
+                    Tooltip { TooltipText { text: @markdown("The refractive index over the visible wavelengths, scaled to its own spread: blue light bends most, red least."); } }
                     Path {
                         width: 100%;
                         height: 100%;

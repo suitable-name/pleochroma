@@ -14,7 +14,7 @@
 //! - `train_branching_fallback`: one frame per material with the library default,
 //!   `Estimator::Branching`, the estimator of the frames where exit collection does not
 //!   apply (tools, fluorescence, ground or rough facets, Tray Reflection, next-event
-//!   estimation) and of the path-cache and beam runs.
+//!   estimation) and of the path-cache runs.
 //! - `train_adaptive`: the adaptive CPU render (`cpu_frame::render_adaptive_surface`).
 //! - `train_lighting`: every `LightingPreset::ALL` entry, which covers all six
 //!   `LightingModel`s (Studio, `IsoHemisphere`, `LightTent`, `DaylightDome`, `Aset` and
@@ -30,13 +30,13 @@
 //!   over every `PROFILE_AZIMUTHS_DEG` axis, as used by the worker's `TILT_CURVES` request
 //!   and the cut app's tilt panel.
 //! - `train_gpu`: only with `--features gpu` and an adapter present. The CPU-side chunked
-//!   dispatch and readback in `renderer::gpu::hybrid`. The WGSL compute shader itself is
+//!   dispatch and readback of `GpuFrameRenderer::accumulate`. The WGSL compute shader itself is
 //!   not trained, since LLVM PGO cannot see it.
 //! - `train_guide`: the guide prepass with the path signature (`n_d = 1.76`) at 800x600 and
 //!   1080p (`stages_extra`).
 //! - `train_denoise_signature`: the A-Trous denoiser with a path signature at 800x600
 //!   (`stages_extra`). `train_tracer` also denoises every second preset with a signature.
-//! - `train_tilt_sweep`: `evaluate_all_axes_profiles_geom` and `_stepped_geom`, 724
+//! - `train_tilt_sweep`: `evaluate_all_axes_profiles_geom` and `_stepped_geom`, 721
 //!   evaluations each at `PGO_SCALE=1` (`stages_extra`).
 //! - `train_ray`, `train_path_cache`, `train_zoned`, `train_inclusions`, `train_tools`,
 //!   `train_ground`, `train_nee_scatter`, `train_tables`, `train_optical_image`
@@ -82,9 +82,14 @@
 //! PGO_SCALE=0.05 cargo run --release -p pleochroma --features hdr,serde --example pgo_train
 //! ```
 
+mod schedules;
 mod stages;
 mod stages_extra;
 mod stages_paths;
+
+use pleochroma_example_support::{
+    pgo_scale_rules as scale_rules, pgo_training_run as training_run,
+};
 
 use pleochroma::optics::raytracer::{Estimator, set_default_estimator};
 #[cfg(feature = "gpu")]
@@ -95,10 +100,11 @@ use stages::{
 };
 use stages_extra::{train_denoise_signature, train_guide, train_tilt_sweep};
 use stages_paths::{
-    train_ground, train_inclusions, train_nee_scatter, train_optical_image, train_path_cache,
-    train_ray, train_tables, train_tools, train_zoned,
+    skipped_scenes, train_ground, train_inclusions, train_nee_scatter, train_optical_image,
+    train_path_cache, train_ray, train_tables, train_tools, train_zoned,
 };
 use std::time::Instant;
+use training_run::exit_code;
 
 /// `PGO_SCALE` environment variable (default `1.0`, clamped to a sane positive range),
 /// read once and shared by every stage below.
@@ -237,4 +243,12 @@ fn main() {
          tables={tables_checksum:.3} image={image_checksum:.3} gpu={gpu_checksum:.3})",
         start.elapsed()
     );
+    // A scene the engine refused leaves its path cold in the profile. The run fails,
+    // so the instrumented build is not used to optimise an untrained path.
+    let skipped = skipped_scenes();
+    let code = exit_code(skipped);
+    if code != 0 {
+        eprintln!("pgo_train: {skipped} training scene(s) were refused (see SKIPPED above)");
+        std::process::exit(code);
+    }
 }

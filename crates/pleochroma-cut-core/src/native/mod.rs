@@ -30,9 +30,11 @@
 //! The comparison is the private `schedules_equal_ignoring_refractive_index` in `save`.
 
 mod axis_curves;
+mod compat_color;
 mod convert;
 mod design_file;
 mod design_load;
+pub mod design_serde;
 mod dispersion_dto;
 mod effects_io;
 mod load;
@@ -44,6 +46,7 @@ mod unknown_keys;
 mod variant_io;
 
 pub use axis_curves::{axis_dispersion_dtos, with_snapshot_physics};
+pub use compat_color::CompatColorMemo;
 pub use dispersion_dto::{
     dispersion_dto_from_json, dispersion_model_dto, dispersion_model_from_dto,
     dispersion_model_from_json, dispersion_model_to_json,
@@ -51,11 +54,13 @@ pub use dispersion_dto::{
 pub use unknown_keys::UnknownFileKeys;
 
 pub use design_file::{
-    DESIGN_HISTORY_LIMIT, DesignExtras, design_file_to_string, design_to_file, design_to_string,
-    design_to_string_with_draft,
+    DESIGN_HISTORY_LIMIT, DesignExtras, design_file_to_string, design_to_file,
+    design_to_file_remembering, design_to_identity_file, design_to_string,
+    design_to_string_remembering, design_to_string_with_draft,
 };
 pub use design_load::{
     ConcaveTierLoadError, DesignLoadError, LoadedDesign, design_from_file, design_from_str,
+    load_notes_suffix,
 };
 pub use load::MaterialResolution;
 pub use save::{
@@ -67,7 +72,7 @@ pub(crate) use snapshot::gem_material_from_custom_snapshot;
 pub use snapshot::{
     SnapshotColor, check_custom_snapshot, custom_snapshot_notes, snapshot_color,
     try_color_recipe_dto, try_gem_material_from_custom_snapshot,
-    try_gem_material_from_custom_snapshot_keeping_recipe,
+    try_gem_material_from_custom_snapshot_keeping_recipe, unused_snapshot_curves_sentence,
 };
 
 pub use pleochroma_formats::native::{

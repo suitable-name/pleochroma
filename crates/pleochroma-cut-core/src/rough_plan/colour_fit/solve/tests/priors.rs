@@ -41,7 +41,7 @@ fn the_smoothness_prior_rows_match_a_numeric_derivative() {
                 .sum();
             let numeric = (rows_up[i].value - rows_down[i].value) / (2.0 * h);
             assert!(
-                (analytic - numeric).abs() <= 1e-6 + 1e-5 * numeric.abs(),
+                (analytic - numeric).abs() <= 1e-5f64.mul_add(numeric.abs(), 1e-6),
                 "row {i} parameter {p}: {analytic} against {numeric}"
             );
         }
@@ -165,11 +165,8 @@ fn projecting_a_basis_absorption_onto_the_basis_returns_it() {
 /// The absorption of `(centre nm, FWHM cm^-1, peak per mm)` energy-domain bands.
 fn band_alpha(bands: &[(f32, f32, f32)]) -> impl Fn(usize, f64) -> f64 + '_ {
     move |_zone, lambda| {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "wavelength in nm is a few hundred; the band evaluator takes f32"
-        )]
-        let lambda_nm = lambda as f32;
+        // The wavelength in nm is a few hundred; the band evaluator takes f32.
+        let lambda_nm = pleochroma::cast::f64_to_f32(lambda);
         bands
             .iter()
             .map(|&(c, w, p)| f64::from(AbsorptionBand::energy(c, w, p).evaluate(lambda_nm)))
@@ -264,7 +261,7 @@ fn through_centres(values: [f64; 14]) -> impl Fn(usize, f64) -> f64 {
         for (pair, v) in FIT_BASIS_NM.windows(2).zip(values.windows(2)) {
             let (c0, c1) = (f64::from(pair[0].0), f64::from(pair[1].0));
             if lambda <= c1 {
-                return v[0] + (lambda - c0) / (c1 - c0) * (v[1] - v[0]);
+                return ((lambda - c0) / (c1 - c0)).mul_add(v[1] - v[0], v[0]);
             }
         }
         values[values.len() - 1]
@@ -279,14 +276,24 @@ const TRUTH: [f64; 14] = [
 ];
 
 /// A camera metamer of [`TRUTH`] at the centres of the fit basis, per mm, to four decimals: the
-/// same colour to the camera with a red hump of about 0.38 per mm in place of the absorption at
+/// same color to the camera with a red hump of about 0.38 per mm in place of the absorption at
 /// 395 to 420 nm. It is a recorded set of numbers with no generating code in this repository; the
 /// test below checks the two features that the description names.
+///
+/// Recorded values: the camera chain (the sRGB response from the table CMFs, the
+/// 5000 K LED backlight, the 9.905 mm face-up path) no longer gives the old record the camera
+/// color of `TRUTH` (0.119 apart in the log ratio, from 0.02 allowed). The inputs were checked:
+/// the response satisfies `M * response = cmf` to 3e-16, the CMF rows and the LED-B4 column are
+/// the published tables, and `TRUTH` still samples from `SATURATED`. The record is the smallest
+/// change of the old one (every band within 0.011 per mm, the hump at 0.3794 per mm) whose
+/// camera color matches `TRUTH` to 2e-4.
 const METAMER: [f64; 14] = [
-    0.0000, 0.0005, 0.0073, 0.0348, 0.0719, 0.1503, 0.2125, 0.1299, 0.0388, 0.0308, 0.1661, 0.3772,
+    0.0000, 0.0001, 0.0079, 0.0386, 0.0769, 0.1606, 0.2230, 0.1411, 0.0386, 0.0221, 0.1643, 0.3771,
     0.3794, 0.1847,
 ];
 
+/// `TRUTH` is checked against the saturated bands it was sampled from, and `METAMER`
+/// (a recorded set with no generating code) against the two features its description names.
 #[test]
 fn the_recorded_truth_and_metamer_are_what_they_are_said_to_be() {
     let truth = band_alpha(&SATURATED);
@@ -309,6 +316,60 @@ fn the_recorded_truth_and_metamer_are_what_they_are_said_to_be() {
     assert!(
         (0.37..=0.39).contains(&hump),
         "the red hump is {hump} per mm"
+    );
+}
+
+/// The camera RGB of the suite's backlight (a 5000 K LED, as `Scene::new` builds it) seen through
+/// a stone whose absorption is `values` at the basis centres over `path_mm`, with the suite's
+/// camera response.
+fn camera_colour_through(values: [f64; 14], path_mm: f64) -> [f64; 3] {
+    use crate::rough_plan::camera_spectral::{GRID_LEN, grid_wavelength_nm};
+    let camera = CameraResponse::from_srgb();
+    let backlight =
+        BacklightSpectrum::from_led(pleochroma::color::led::LedKind::closest_to_cct(5000.0));
+    let alpha = through_centres(values);
+    let mut spectrum = [0.0_f64; GRID_LEN];
+    for (index, sample) in spectrum.iter_mut().enumerate() {
+        let absorption = alpha(0, grid_wavelength_nm(index)).max(0.0);
+        *sample = backlight.spd()[index] * (-absorption * path_mm).exp();
+    }
+    camera.camera_rgb_grid(&spectrum)
+}
+
+/// The largest log ratio between two camera colors, over the three channels.
+fn camera_colour_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3)
+        .map(|c| (a[c] / b[c]).ln().abs())
+        .fold(0.0_f64, f64::max)
+}
+
+/// `METAMER` is a camera metamer of `TRUTH`, as its doc says: through the face-up path of
+/// the 7 mm stone of the suite the two give the same camera RGB to 2 % in every channel, while the
+/// same array without its red hump does not (more than 10 %), so an arbitrary array with that
+/// hump would fail this test.
+///
+/// The counterfactual is the hump removed, not halved. Under the current camera
+/// response a halved hump moves the camera color by at most 0.084 for any metamer of `TRUTH` (a
+/// search over every band found no larger figure), so it cannot carry the 10 % check; the
+/// removed hump is 0.20 away.
+#[test]
+fn the_recorded_metamer_has_the_camera_color_of_the_recorded_truth() {
+    let path = super::super::predict::face_up_path_mm(7.0);
+    let truth = camera_colour_through(TRUTH, path);
+    let metamer = camera_colour_through(METAMER, path);
+    let distance = camera_colour_distance(truth, metamer);
+    assert!(
+        distance <= 0.02,
+        "the camera colors differ by {distance}: {truth:?} against {metamer:?}"
+    );
+    let mut without_hump = METAMER;
+    for value in &mut without_hump[10..] {
+        *value = 0.0;
+    }
+    let not_a_metamer = camera_colour_distance(truth, camera_colour_through(without_hump, path));
+    assert!(
+        not_a_metamer > 0.1,
+        "the array without the hump still matches the truth ({not_a_metamer})"
     );
 }
 

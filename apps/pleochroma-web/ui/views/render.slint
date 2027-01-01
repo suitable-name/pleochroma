@@ -1,11 +1,21 @@
 import { Button } from "std-widgets.slint";
 import { Theme } from "../components/theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 import { AppModel } from "../models/app_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
 import { RenderModel } from "../components/render_model.slint";
 import { RenderSettingsPanel } from "../components/render_settings_panel.slint";
 import { MetricsHud } from "../components/metrics_hud.slint";
 import { MetricsModel, TiltModel } from "../components/metrics_model.slint";
+import { SurfaceFinishOverlay } from "../components/surface_finish_overlay.slint";
+import { CrystalAxisOverlay } from "../components/crystal_axis_overlay.slint";
+import { CrystalAxisModel } from "../components/crystal_axis_model.slint";
+import { SurfaceModel } from "../editor/surface_model.slint";
+import { OpticalModel } from "../models/optical_model.slint";
+import { OpticalPanel } from "../components/optical_panel.slint";
+import { ManipulateModel } from "../components/manipulate_model.slint";
+import { ManipulateHintBar } from "../components/manipulate_hint.slint";
+import { JobViewBanner, JobViewModel } from "../components/job_view_banner.slint";
 
 // A small toolbar pill over the render view.
 component ViewPill inherits Rectangle {
@@ -15,26 +25,38 @@ component ViewPill inherits Rectangle {
     in property <bool> highlighted: false;
     // The tooltip (what the pill does).
     in property <string> hint;
+    // A pill whose tool can be used right now; a disabled pill shows its reason in the
+    // tooltip, does not react to the pointer and reads muted.
+    in property <bool> enabled: true;
     callback clicked();
     height: 24px;
     width: label.preferred-width + 16px;
     accessible-role: button;
     accessible-label: root.text;
-    border-radius: Theme.radius-sm;
-    background: root.active ? Theme.accent-cyan-surface : (touch.has-hover ? #1e293be0 : #0f172ad0);
-    border-width: root.highlighted ? 2px : 1px;
-    border-color: (root.active || root.highlighted) ? Theme.accent-cyan : Theme.border-medium;
-    touch := TouchArea {
-        clicked => { root.clicked(); }
+    accessible-enabled: root.enabled;
+    accessible-description: press.said;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
     }
-    Tooltip { text: @markdown("\{root.hint}"); }
+    border-radius: Theme.radius-sm;
+    background: root.active ? Theme.accent-cyan-surface : (press.has_hover ? Theme.hint-surface : Theme.hud-surface);
+    border-width: press.held || root.highlighted ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : ((root.active || root.highlighted) ? Theme.accent-cyan : Theme.border-medium);
     label := Text {
         text: root.text;
         font-size: 11px;
         font-weight: 600;
-        color: root.active ? Theme.accent-cyan : Theme.text-secondary;
+        color: !root.enabled ? Theme.text-muted : (root.active ? Theme.accent-cyan : Theme.text-secondary);
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.hint;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -45,14 +67,25 @@ component ViewPill inherits Rectangle {
 // - Viewport size: `changed width/height` forward this element's size to
 //   `AppModel.render-size-changed`, which `src/render/viewport.rs` debounces and
 //   clamps (DPR-aware) into a render-target size.
-// - Orbit: dragging writes `AppModel.yaw/pitch` with the desktop's signs, factor and
-//   pitch clamp, and reports every change through `AppModel.camera-changed`; the
-//   renderer keeps accumulating at every pose (no low-resolution preview while orbiting).
+// - Orbit: dragging writes `AppModel.yaw/pitch` with the desktop's signs and factor, the
+//   pitch held to `AppModel.pitch-limit` either way (table-up and table-down), and reports
+//   every change through `AppModel.camera-changed`; the renderer keeps accumulating at
+//   every pose (no low-resolution preview while orbiting).
+// - Crystal Axis handles: a left press on the marker of `CrystalAxisModel` grabs it
+//   (`CrystalAxisModel.pressed`) instead of starting an orbit, drags turn the axis, and
+//   Escape puts it back (`src/views/manip/axis_drag.rs`).
 export component RenderView inherits Rectangle {
-    background: #101014;
+    // True from a left press that grabbed a Crystal Axis handle (`CrystalAxisModel.pressed`
+    // returned true) until the button is released or Escape cancels it. While set, pointer
+    // moves drive the axis drag instead of the orbit.
+    property <bool> axis-dragging: false;
+
+    background: Theme.viewport-bg;
     border-radius: Theme.radius-md;
-    border-width: 1px;
-    border-color: Theme.border-subtle;
+    // The guided lesson's outline around the picture (`solid_viewport`), as the Solid view
+    // draws it: the Crystal Axis handle lesson points at the picture on this tab too.
+    border-width: GuideModel.highlight-target == "solid_viewport" ? 2px : 1px;
+    border-color: GuideModel.highlight-target == "solid_viewport" ? Theme.accent-cyan : Theme.border-subtle;
     clip: true;
 
     // Also on mount: `changed` does not fire for the initial size, and the raster would
@@ -68,29 +101,111 @@ export component RenderView inherits Rectangle {
         image-fit: contain;
     }
 
+    // Optical Diagnostics (`OpticalModel`, pushed by `src/render/optical.rs`): the diagnostic map
+    // over the picture in the same letterbox, and the two rock layers' map when a look at the
+    // design drew them. It never enters the exported picture unless the export opts in.
+    if OpticalModel.ready: Image {
+        source: OpticalModel.image;
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+    }
+    if OpticalModel.pattern-ready: Image {
+        source: OpticalModel.pattern-image;
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+    }
+
+    // The picture's one TouchArea: dragging orbits the stone, and while a diagnostic map is up a
+    // pointer move reports its place in the map to `OpticalModel.hover` (image fractions of the
+    // picture's contained letterbox). One TouchArea, so the map never takes the orbit drag.
+    // A left press on a Crystal Axis handle grabs the handle first and drives the axis drag.
     TouchArea {
         property <length> last-x;
         property <length> last-y;
 
+        changed has-hover => {
+            if !self.has-hover && !root.axis-dragging {
+                CrystalAxisModel.hover-left();
+            }
+            // The read-out belongs to the point under the pointer: none is, outside.
+            if !self.has-hover {
+                OpticalModel.hover(-1.0, -1.0);
+            }
+        }
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
-                self.last-x = self.mouse-x;
-                self.last-y = self.mouse-y;
+                if (event.button == PointerEventButton.left && CrystalAxisModel.overlay-visible && CrystalAxisModel.pressed(self.mouse-x, self.mouse-y)) {
+                    root.axis-dragging = true;
+                } else {
+                    self.last-x = self.mouse-x;
+                    self.last-y = self.mouse-y;
+                    RenderModel.camera-moving(true);
+                }
+            } else if (root.axis-dragging && (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel)) {
+                root.axis-dragging = false;
+                if event.kind == PointerEventKind.up {
+                    CrystalAxisModel.drag-end();
+                } else {
+                    CrystalAxisModel.drag-cancel();
+                }
+            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                RenderModel.camera-moving(false);
+            } else if (event.kind == PointerEventKind.move) {
+                if root.axis-dragging {
+                    CrystalAxisModel.drag-move(self.mouse-x, self.mouse-y);
+                } else if !self.pressed && CrystalAxisModel.overlay-visible {
+                    CrystalAxisModel.hover(self.mouse-x, self.mouse-y);
+                }
+                // `moved` fires only while a button is held; its hover path runs from here.
+                if !self.pressed {
+                    self.moved();
+                }
             }
         }
         moved => {
+            if root.axis-dragging {
+                return;
+            }
             if (self.pressed) {
                 // Signs and factor follow the desktop's `on_camera_orbit` (pleochroma-cut,
                 // `src/gui/render/camera_lighting.rs`): the drag rotates the stone, hence the
                 // negative yaw.
                 AppModel.yaw -= (self.mouse-x - self.last-x) / 1px * 0.008;
                 AppModel.pitch += (self.mouse-y - self.last-y) / 1px * 0.008;
-                AppModel.pitch = Math.max(-1.48, Math.min(1.48, AppModel.pitch));
+                AppModel.pitch = Math.max(-AppModel.pitch-limit, Math.min(AppModel.pitch-limit, AppModel.pitch));
                 AppModel.camera-changed(AppModel.yaw, AppModel.pitch, AppModel.distance);
+            } else if OpticalModel.ready {
+                // An `image-fit: contain` picture of `aspect` centered in the view.
+                let view-width = self.width / 1px;
+                let view-height = self.height / 1px;
+                let aspect = Math.max(0.000001, OpticalModel.aspect);
+                let shown-width = Math.min(view-width, view-height * aspect);
+                let shown-height = shown-width / aspect;
+                let left = (view-width - shown-width) / 2.0;
+                let top = (view-height - shown-height) / 2.0;
+                OpticalModel.hover((self.mouse-x / 1px - left) / shown-width, (self.mouse-y / 1px - top) / shown-height);
             }
             self.last-x = self.mouse-x;
             self.last-y = self.mouse-y;
         }
+    }
+
+    // The Show Surface Finish marks (`SurfaceModel`, pushed by `src/views/surface_overlay.rs`),
+    // over the render picture and under the toolbar.
+    if SurfaceModel.overlay-visible: SurfaceFinishOverlay { }
+
+    // The Crystal Axis overlay (`CrystalAxisModel`, pushed by `src/views/axis_overlay.rs`): the
+    // axis lines and markers over the render picture (in its contain letterbox), under the
+    // toolbar.
+    if CrystalAxisModel.overlay-visible: CrystalAxisOverlay { }
+
+    // The manipulate hint line under the toolbar: the Crystal Axis handle's hint while the
+    // pointer is over it or it is dragged, and the guide's locked hint on a locked press.
+    // The Solid-only Slice and pick mode hints stay in the Solid view.
+    if ManipulateModel.hint-text != "" && !ManipulateModel.slice-mode && !ManipulateModel.pick-mode && !ManipulateModel.provisional-active: ManipulateHintBar {
+        toolbar-height: 24px;
     }
 
     // Why nothing (new) renders: solving, an unresolved material, a failed solve.
@@ -99,7 +214,7 @@ export component RenderView inherits Rectangle {
         height: overlay.preferred-height;
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
-        background: #1c202ce0;
+        background: Theme.bg-card.transparentize(0.12);
         border-radius: Theme.radius-md;
         border-width: 1px;
         border-color: Theme.border-medium;
@@ -116,13 +231,14 @@ export component RenderView inherits Rectangle {
     }
 
     // Progress, top left; on a view too narrow to hold it beside the toolbar buttons
-    // (270px), it drops to the row under them instead of running beneath them.
+    // (355px, with the Crystal Axis pill), it drops to the row under them instead of running
+    // beneath them.
     if RenderModel.progress-text != "": Rectangle {
         x: 8px;
-        y: root.width < progress.preferred-width + 16px + 8px + 270px + 8px ? 38px : 8px;
+        y: root.width < progress.preferred-width + 16px + 8px + 355px + 8px ? 38px : 8px;
         width: min(progress.preferred-width + 16px, root.width - 16px);
         height: 22px;
-        background: #000000a0;
+        background: Theme.glass-bg;
         border-radius: 4px;
         progress := Text {
             // A Text does not fill its parent by itself; the width lets a long line elide.
@@ -130,7 +246,7 @@ export component RenderView inherits Rectangle {
             width: parent.width - 8px;
             height: parent.height;
             text: RenderModel.progress-text;
-            color: white;
+            color: Theme.text-primary;
             font-size: 11px;
             vertical-alignment: center;
             horizontal-alignment: center;
@@ -149,16 +265,18 @@ export component RenderView inherits Rectangle {
         y: root.height - self.height - 8px - (RenderModel.workers-failed ? 50px : 0px) - (root.width < 560px ? 36px : 0px);
     }
 
-    // Toolbar, top right: the Tilt Curve dialog, the Denoise toggle and the settings
-    // panel button.
+    // Toolbar, top right: the Tilt Chart button (Advanced), the Denoise toggle, the Show
+    // Surface Finish toggle, the Crystal Axis toggle (an anisotropic material only), the
+    // Diagnostics panel button and the settings panel button. Opening one panel closes the
+    // other.
     HorizontalLayout {
         width: self.preferred-width;
         x: root.width - self.width - 8px;
         y: 8px;
         height: 24px;
         spacing: 4px;
-        ViewPill {
-            text: "Tilt Curve";
+        if GuideModel.shows-advanced(): ViewPill {
+            text: "Tilt Chart";
             hint: "Plot brilliance, windowing and extinction against tilt from table-up.";
             active: TiltModel.open;
             clicked => { TiltModel.toggle-dialog(); }
@@ -173,16 +291,66 @@ export component RenderView inherits Rectangle {
             }
         }
         ViewPill {
+            text: "Surface Finish";
+            hint: "Show the surface finish of the tiers over the stone: a dot on each finished facet, tinted by its grade, and a tick along the direction of its scratches. Set the finish in the Tier tab's Surface Finish section.";
+            active: SurfaceModel.show-overlay;
+            clicked => {
+                SurfaceModel.show-overlay = !SurfaceModel.show-overlay;
+                SurfaceModel.overlay-changed();
+            }
+        }
+        ViewPill {
+            text: "Diagnostics";
+            hint: "Show or hide the optical diagnostics: windowing, extinction, brilliance, fire and scintillation drawn over the stone.";
+            active: OpticalModel.panel-open;
+            clicked => {
+                OpticalModel.panel-open = !OpticalModel.panel-open;
+                if OpticalModel.panel-open { RenderModel.panel-open = false; }
+            }
+        }
+        // Crystal Axis: the stone's crystal axis over the picture, with a handle to turn it
+        // (`CrystalAxisModel`). On the Render tab the picture follows the design only while
+        // Linked to Design is on, so the pill is disabled otherwise (its tooltip says why).
+        ViewPill {
+            text: "Crystal Axis";
+            hint: !CrystalAxisModel.render-linked ? "The picture uses the Render Settings' own material: switch Linked to Design on." : "Show the stone's crystal axis over it, with a handle to turn it. A biaxial stone also shows its Second Axis. It switches on by itself the first time you set the axis.";
+            visible: CrystalAxisModel.available;
+            enabled: CrystalAxisModel.render-linked;
+            active: CrystalAxisModel.show-axis;
+            highlighted: GuideModel.highlight-target == "crystal_axis_toggle";
+            clicked => {
+                CrystalAxisModel.show-axis = !CrystalAxisModel.show-axis;
+                CrystalAxisModel.show-axis-toggled(CrystalAxisModel.show-axis);
+            }
+        }
+        ViewPill {
             text: "Settings";
-            hint: "Exposure, light, backdrop, bounces, samples and the environment map.";
+            hint: "Exposure, light, backdrop, bounces, samples and the HDR map.";
             active: RenderModel.panel-open;
             highlighted: GuideModel.highlight-target == "lighting_tab";
-            clicked => { RenderModel.panel-open = !RenderModel.panel-open; }
+            clicked => {
+                RenderModel.panel-open = !RenderModel.panel-open;
+                if RenderModel.panel-open { OpticalModel.panel-open = false; }
+            }
         }
+    }
+
+    // Whose view the picture shows, under the toolbar (the panels open over it).
+    if JobViewModel.job-id >= 0: JobViewBanner {
+        width: min(360px, root.width - 16px);
+        x: (root.width - self.width) / 2;
+        y: 66px;
     }
 
     if RenderModel.panel-open: RenderSettingsPanel {
         width: min(260px, root.width - 16px);
+        height: min(560px, root.height - 44px);
+        x: root.width - self.width - 8px;
+        y: 38px;
+    }
+
+    if OpticalModel.panel-open: OpticalPanel {
+        width: min(300px, root.width - 16px);
         height: min(560px, root.height - 44px);
         x: root.width - self.width - 8px;
         y: 38px;

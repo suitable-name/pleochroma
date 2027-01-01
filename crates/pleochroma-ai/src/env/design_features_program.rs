@@ -25,7 +25,7 @@ pub(super) fn orbit(design: &Design, indices: &[f64], cheater: f64) -> Result<Ve
             super::super::features::index_azimuth(
                 index,
                 design.meta.gear_teeth,
-                design.meta.gear_reference_angle,
+                design.meta.gear_index_offset,
                 cheater,
             )
             .map(|angle| (angle.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU) as f32)

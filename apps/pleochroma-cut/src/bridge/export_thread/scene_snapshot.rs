@@ -5,21 +5,21 @@ use crate::bridge::{
     frame_cache::stone_width::StoneWidthCache,
     render_effects::words_for_planes,
     render_thread::{
-        MaterialOverrides, RenderContext, apply_material_overrides, resolve_material_with_override,
+        MaterialOverrides, RenderContext, apply_material_overrides,
     },
 };
+use pleochroma::render_setup::{TrayLight, find_material};
 use pleochroma::{
     geometry::{
         facet_finishes_with_frosted, girdle_facet_finishes,
         plane::GpuFacetPlane,
-        tool::{StoneGeometry, ToolPrimitive},
+        tool::ToolPrimitive,
     },
     optics::{
         fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            EnvironmentSource, FacetFinish, LightingPreset,
-            environment::tray_plane_y,
+            Camera, EnvironmentSource, FacetFinish, LightingPreset,
             surface::{FacetSurface, ScratchBasis, SurfaceScene},
         },
     },
@@ -36,6 +36,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod tray_options;
+pub use tray_options::{StoneLook, TrayOptions};
+
 /// A read-only snapshot of everything a render needs, captured out of the live `RenderContext`
 /// under one short lock.
 ///
@@ -43,8 +46,8 @@ use std::{
 /// from the requested export dimensions.
 ///
 /// `Clone`: a preset fan-out clones one capture and overlays each preset's light, camera and
-/// env-map fields (`gui::render_export::apply_preset_to_scene`). All fanned-out renders then
-/// share one material, geometry and bounce cap.
+/// env-map fields (`apply_preset_to_scene` in `gui::render::render_export`). All fanned-out
+/// renders then share one material, geometry and bounce cap.
 #[derive(Clone)]
 pub struct SceneSnapshot {
     /// Frozen renderer and its deterministic options.
@@ -92,37 +95,28 @@ pub struct SceneSnapshot {
     /// Head-shadow radius in degrees (`RenderContext::head_shadow_deg`, `0.0` = off): exports
     /// follow the viewport's value. Lit analytic presets only; an HDR map ignores it.
     pub head_shadow_deg: f32,
-    /// Whether the stone casts its spectral shadow onto the backdrop paper.
-    pub stone_shadow: bool,
-    /// Head-on reflectance of the glossy tray under the stone (`RenderContext::tray_reflection`,
-    /// `0.0..=1.0`, `0.0` = off): exports follow the viewport's value. Studio lights with a
-    /// backdrop only; see [`Self::effective_tray_reflection`].
-    pub tray_reflection: f32,
-    /// Whether the stone is a closed, nondegenerate solid, so the tray plane under it exists.
-    /// Resolved once at capture (and once per job scene) from [`Self::active_planes`] and
-    /// [`Self::tools`], and only when the shadow or the reflection is asked for; `true`
-    /// otherwise. A stone that is not closed renders its local part matte, and the scenes
-    /// handed to a remote worker, a joined worker or a job carry the shadow off and the
-    /// reflection `0` (see [`Self::remote_stone_shadow`]). Because it is resolved lazily, a
-    /// writer of the shadow or the reflection after capture must re-resolve it: the saved
-    /// lighting overlay (`apply_preset_to_scene`) is the second one.
-    pub stone_closed: bool,
+    /// The spectral Stone Shadow on the backdrop paper and the head-on reflectance of the
+    /// glossy tray under the stone (`RenderContext::tray_reflection`, `0.0..=1.0`, `0.0` =
+    /// off), with whether the stone is a closed solid, so that the tray plane under it exists.
+    /// Exports follow the viewport's values. A stone that is not closed renders its local part
+    /// matte, and the scenes handed to a remote worker, a joined worker or a job carry the
+    /// shadow off and the reflection `0` (see [`Self::remote_stone_shadow`]). Studio lights
+    /// with a backdrop only; see [`Self::effective_tray_reflection`].
+    pub tray: TrayOptions,
     /// Facet planes of the active design.
     pub active_planes: Vec<GpuFacetPlane>,
     /// The concave tools cut out of `active_planes` (`RenderContext::active_tools`);
-    /// empty for a planar design, which is then exported exactly as before. A tool-bearing
-    /// scene is traced by the GPU kernels with its tools (`scene_routes_to_gpu_with_tools`, up
-    /// to `GPU_MAX_TOOL_PRIMITIVES`; beyond that on the CPU) and sent to a remote worker as
-    /// `SceneState::tools`.
+    /// empty for a planar design. A tool-bearing scene is traced by the GPU kernels with its
+    /// tools (`scene_routes_to_gpu_with_tools`, up to `GPU_MAX_TOOL_PRIMITIVES`; beyond that on
+    /// the CPU) and sent to a remote worker as `SceneState::tools`.
     pub tools: Vec<ToolPrimitive>,
-    /// The material's fluorescent emitters (`RenderContext::active_fluorescence`, resolved
-    /// from the physics recipe), empty for every non-fluorescent material, which then exports
-    /// exactly as before. A fluorescent scene is traced on the CPU alone and sent to a remote
-    /// worker as `SceneState::fluorescence`. An `Arc` so a fan-out's clones share the sampling
-    /// tables the first trace builds.
+    /// The material's own light sources (`RenderContext::active_fluorescence`, resolved from the
+    /// physics recipe), empty for every other material. A scene with such sources is traced on
+    /// the CPU alone and sent to a remote worker as `SceneState::fluorescence`. An `Arc` so a
+    /// fan-out's clones share the sampling tables the first trace builds.
     pub fluorescence: Arc<Fluorescence>,
     /// Frosted girdle and authored frosting: `girdle_facet_finishes(&active_planes)` when
-    /// `RenderContext::girdle_frosted` was on at capture time, with the planes the design
+    /// `RenderContext::switches.girdle_frosted` was on at capture time, with the planes the design
     /// frosts (`RenderContext::active_frosted`, or the finished stone's own) marked `Frosted`
     /// too; empty when neither applies -- already resolved here (rather than a bare `bool`
     /// re-classified per batch) since `active_planes` never changes mid-export.
@@ -139,28 +133,32 @@ pub struct SceneSnapshot {
     /// How [`Self::env_map`] is turned (`RenderContext::hdr_orientation`): its yaw and whether it
     /// turns with the camera. Captured only with a map and the default (unturned) otherwise, so a
     /// studio scene never carries a stale value. Every export, remote scene, job file and tilt
-    /// frame reads it through [`Self::environment_at`], the way the live view does.
+    /// frame reads it through [`Self::lighting_for`], the way the live view does.
     pub hdr_orientation: HdrOrientation,
     /// The design's render physics (inclusions, play-of-color, facet surface finish, abraded
     /// edge) with the capturing user's faceting machine; the default record when the design
-    /// sets none, which renders exactly as before. Local tracers take [`Self::traced_material`]
+    /// sets none, which changes nothing in the render. Local tracers take [`Self::traced_material`]
     /// and [`Self::surface_scene`]; a remote worker is sent the record as it is
-    /// (`SceneState::effects`) and applies it to [`Self::material`] itself. Ray-Traced scenes
-    /// carry the default record (the plain image engine ignores the physics).
+    /// (`SceneState::effects`) and applies it to [`Self::material`] itself. A Ray-Traced scene
+    /// carries only the ground facet words, which that engine draws frosted; it ignores the
+    /// rest of the physics.
     pub effects: SceneEffects,
 }
 
 impl SceneSnapshot {
-    /// The frozen lighting with the backdrop resolved at the captured light pose, for the
-    /// scene's own camera yaw ([`Self::environment_at`] at [`Self::yaw`]).
-    pub(super) fn environment(&self) -> EnvironmentSource<'_> {
-        self.environment_at(self.yaw)
+    /// The lighting of a picture seen through `camera`: [`Self::environment_at`] `cam_yaw`,
+    /// turned for that camera ([`EnvironmentSource::for_viewer`]). Every traced picture of
+    /// this scene takes it, each frame of an animation with its own camera and yaw.
+    pub(in crate::bridge) fn lighting_for(&self, camera: &Camera, cam_yaw: f32) -> EnvironmentSource<'_> {
+        self.environment_at(cam_yaw).for_viewer(camera.forward)
     }
 
-    /// The frozen lighting for a render seen from `cam_yaw`: an HDR map is turned by
+    /// The frozen lighting fixed to the stone, with the backdrop resolved at the captured
+    /// light pose, for the camera yaw `cam_yaw`: an HDR map is turned by
     /// [`Self::hdr_orientation`] (its yaw, plus `cam_yaw` when it turns with the camera), so a
-    /// tilt frame or an axis that orbits the stone gets its own rotation.
-    pub(super) fn environment_at(&self, cam_yaw: f32) -> EnvironmentSource<'_> {
+    /// tilt frame or an axis that orbits the stone gets its own rotation. A picture takes
+    /// [`Self::lighting_for`].
+    pub(in crate::bridge) fn environment_at(&self, cam_yaw: f32) -> EnvironmentSource<'_> {
         self.env_map.as_deref().map_or_else(
             || {
                 self.lighting_preset
@@ -176,28 +174,28 @@ impl SceneSnapshot {
         )
     }
 
-    /// Whether this lighting can apply its saved Stone Shadow preference to the paper.
-    #[must_use]
-    pub fn stone_shadow_enabled(&self) -> bool {
-        self.stone_shadow
-            && self.env_map.is_none()
-            && self.backdrop > 0.0
-            && self.lighting_preset != LightingPreset::Aset
-            && !self.lighting_preset.is_uv_lamp()
+    const fn tray_light(&self) -> TrayLight {
+        TrayLight {
+            hdr: self.env_map.is_some(),
+            preset: self.lighting_preset,
+            backdrop: self.backdrop,
+        }
     }
 
-    /// The tray reflectance this lighting can apply: [`Self::tray_reflection`] on a studio light
-    /// with a backdrop (not As Lit, an HDR map, ASET or an ultraviolet lamp), otherwise `0.0`.
-    /// [`Self::remote_tray_reflection`] is what the remote scenes carry.
+    /// Whether this lighting can apply its saved Stone Shadow preference to the paper.
+    #[must_use]
+    pub const fn stone_shadow_enabled(&self) -> bool {
+        self.tray.stone_shadow() && self.tray_light().is_lit()
+    }
+
+    /// The tray reflectance this lighting can apply: the one of [`Self::tray`] on an analytic
+    /// light with a lit backdrop under a preset [`LightingPreset::tray_options_apply`] accepts,
+    /// otherwise `0.0`. [`Self::remote_tray_reflection`] is what the remote scenes carry.
     #[must_use]
     pub fn effective_tray_reflection(&self) -> f32 {
-        if self.tray_reflection > 0.0
-            && self.env_map.is_none()
-            && self.backdrop > 0.0
-            && self.lighting_preset != LightingPreset::Aset
-            && !self.lighting_preset.is_uv_lamp()
-        {
-            self.tray_reflection
+        let reflection = self.tray.reflection();
+        if reflection > 0.0 && self.tray_light().is_lit() {
+            reflection
         } else {
             0.0
         }
@@ -214,8 +212,8 @@ impl SceneSnapshot {
     /// coordinator, joined worker, job file): [`Self::stone_shadow_enabled`] for a closed stone,
     /// off for a stone that is not closed, which the worker would refuse.
     #[must_use]
-    pub fn remote_stone_shadow(&self) -> bool {
-        self.stone_closed && self.stone_shadow_enabled()
+    pub const fn remote_stone_shadow(&self) -> bool {
+        self.tray.stone_closed() && self.stone_shadow_enabled()
     }
 
     /// The tray reflectance every scene that leaves the program carries:
@@ -223,25 +221,16 @@ impl SceneSnapshot {
     /// closed, which the worker would refuse.
     #[must_use]
     pub fn remote_tray_reflection(&self) -> f32 {
-        if self.stone_closed {
+        if self.tray.stone_closed() {
             self.effective_tray_reflection()
         } else {
             0.0
         }
     }
 
-    /// Whether the stone bounds a closed solid, resolved once per scene. Only a scene that asks
-    /// for the Stone Shadow or a Tray Reflection looks: the tray plane is the one both build on,
-    /// so a stone without it has neither. Any other scene reports `true`.
-    #[must_use]
-    pub fn stone_closed_for(
-        stone_shadow: bool,
-        tray_reflection: f32,
-        planes: &[GpuFacetPlane],
-        tools: &[ToolPrimitive],
-    ) -> bool {
-        let asked = stone_shadow || tray_reflection > 0.0;
-        !asked || tray_plane_y(StoneGeometry { planes, tools }).is_some()
+    /// Changes the two tray options and looks at the stone again.
+    pub fn set_tray_options(&mut self, stone_shadow: bool, reflection: f32) {
+        self.tray = TrayOptions::of(stone_shadow, reflection, &self.active_planes, &self.tools);
     }
 
     /// This scene with its stone turned into [`Self::stone_pose`], the scene every local tracer,
@@ -252,9 +241,9 @@ impl SceneSnapshot {
     /// with the stone. The finishes are index-based and stay as captured, and the pose of the
     /// result is the identity, so nothing turns the stone twice.
     ///
-    /// Borrowed and untouched for the identity pose, which keeps every picture, hash and golden
-    /// as it was. A remote worker takes the pose from the original scene instead (the inclusions
-    /// would not survive the wire, and the worker poses its own scene).
+    /// Borrowed and untouched for the identity pose, so a stone as designed is traced with its
+    /// own numbers. A remote worker takes the pose from the original scene instead (the
+    /// inclusions would not survive the wire, and the worker poses its own scene).
     #[must_use]
     pub fn posed(&self) -> Cow<'_, Self> {
         if self.stone_pose.is_identity() {
@@ -306,45 +295,57 @@ impl SceneSnapshot {
         self.effects.surface_scene(surfaces)
     }
 
+    /// The scene of `ctx` as the viewport shows it, for the tests.
+    ///
     /// # Errors
     ///
-    /// Refuses (returning the cutter-facing reason) rather than capturing a scene
-    /// that would trace as the wrong stone: when `RenderContext::material_unresolved`
-    /// is already set, or when -- despite that check -- neither `material_override`
-    /// nor `material_name` resolves to a real material. Every caller must handle
-    /// this by aborting the export/dispatch/tilt-video render, not by substituting
-    /// a default material (see `resolve_material`'s own doc comment for why).
+    /// The refusals of [`Self::capture_finished`].
+    #[cfg(test)]
     pub fn capture(ctx: &Mutex<RenderContext>) -> Result<Self, String> {
         Self::capture_finished(ctx, None)
     }
 
-    /// [`Self::capture`] for the live remote view: the pan is the picture's
+    /// The scene of the live remote view: the pan is the picture's
     /// ([`RenderContext::view_pan`], the cutter's pan plus the app's framing shift), so the remote
-    /// image lies where the local one is drawn. Exports and render jobs use [`Self::capture`] and
-    /// [`Self::capture_finished`], which keep the cutter's own pan.
+    /// image lies where the local one is drawn. Exports and render jobs use
+    /// [`Self::capture_finished`], which keeps the cutter's own pan.
     ///
     /// # Errors
     ///
-    /// The same refusals as [`Self::capture`].
-    pub fn capture_live(ctx: &Mutex<RenderContext>) -> Result<Self, String> {
-        let mut snapshot = Self::capture(ctx)?;
-        snapshot.camera_pan = RenderContext::lock(ctx).view_pan();
-        Ok(snapshot)
+    /// The same refusals as [`Self::capture_finished`].
+    pub fn capture_live(ctx: &Mutex<RenderContext>) -> Result<LiveScene, String> {
+        // One lock, so that the scene, its pan and its generation belong to one moment.
+        let (captured, pan, generation) = {
+            let mut guard = ctx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let captured = Captured::copy(&guard, None, None)?;
+            (captured, guard.view_pan(), guard.scene_generation())
+        };
+        let mut snapshot = captured.finish()?;
+        snapshot.camera_pan = pan;
+        Ok(LiveScene {
+            snapshot,
+            generation,
+        })
     }
 
-    /// [`Self::capture`] for a scene that leaves the program (the high-resolution export,
-    /// the tilt video, the tilt curves): `finished` is the whole stone to draw in place of
-    /// the planes and concave tools the context holds, which follow the Cut slider.
+    /// A scene that leaves the program (the high-resolution export, the tilt video, the tilt
+    /// curves): `finished` is the whole stone to draw in place of the planes and concave tools
+    /// the context holds, which follow the Cut slider.
     ///
     /// `None` -- and an empty `finished`, which would draw nothing -- keeps the context's
-    /// own stone, so the live remote dispatch and every caller that wants what the viewport
-    /// shows go through [`Self::capture`] unchanged. The substitute is applied before
-    /// anything is derived from the planes (the stone-width scale of the material, the
+    /// own stone, for a caller that wants what the viewport shows. The substitute is applied
+    /// before anything is derived from the planes (the stone-width scale of the material, the
     /// frosted-girdle classification), so the whole scene describes one stone.
     ///
     /// # Errors
     ///
-    /// The same refusals as [`Self::capture`].
+    /// Refuses, with the sentence for the cutter, rather than capturing a scene that would
+    /// trace as the wrong stone: when `RenderContext::material_unresolved` is set, when the
+    /// material's name resolves to nothing, or when the tracer cannot prepare the material
+    /// (`PreparedMaterial::validate_for_transport`). Every caller ends the export, dispatch or
+    /// video with it and never puts a default material in its place.
     pub fn capture_finished(
         ctx: &Mutex<RenderContext>,
         finished: Option<&StoneGeometryBuf>,
@@ -355,12 +356,13 @@ impl SceneSnapshot {
     /// [`Self::capture_finished`] for a scene that will be rendered with `engine`, which can
     /// differ from the engine the view shows: the render physics (inclusions, silk,
     /// play-of-color, facet surfaces, abraded edge, machine) are captured when `engine` reads
-    /// them (Path-Traced) and left out when it does not (Ray-Traced), whatever the view uses.
+    /// them (Path-Traced) and reduced to the ground facet words when it does not (Ray-Traced),
+    /// whatever the view uses.
     /// The snapshot carries `engine`.
     ///
     /// # Errors
     ///
-    /// The same refusals as [`Self::capture`].
+    /// The same refusals as [`Self::capture_finished`].
     pub fn capture_finished_for_engine(
         ctx: &Mutex<RenderContext>,
         finished: Option<&StoneGeometryBuf>,
@@ -376,117 +378,159 @@ impl SceneSnapshot {
         finished: Option<&StoneGeometryBuf>,
         engine: Option<pleochroma::renderer::engine::EngineSpec>,
     ) -> Result<Self, String> {
+        let captured = {
+            let guard = ctx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Captured::copy(&guard, finished, engine)?
+        };
+        captured.finish()
+    }
+}
+
+/// The scene the live view shows, and the generation it has in the same moment.
+pub struct LiveScene {
+    /// The scene, with the picture's pan.
+    pub snapshot: SceneSnapshot,
+    /// The context's scene generation when the scene was copied.
+    pub generation: u64,
+}
+
+/// What a capture copies out of the context under its lock.
+struct Captured {
+    /// The scene as copied: the resolved material before the overrides, no facet finishes and
+    /// no tray options yet.
+    scene: SceneSnapshot,
+    overrides: MaterialOverrides,
+    frozen_scale: Option<f32>,
+    frosted: Vec<u32>,
+    girdle_frosted: bool,
+    /// Whether the material's own inclusion set still has to join the effects.
+    takes_material_set: bool,
+    stone_shadow: bool,
+    tray_reflection: f32,
+}
+
+impl Captured {
+    /// Copies what the scene needs out of the context, with the refusals the context alone
+    /// decides. Nothing here measures the stone.
+    fn copy(
+        ctx: &RenderContext,
+        finished: Option<&StoneGeometryBuf>,
+        engine: Option<pleochroma::renderer::engine::EngineSpec>,
+    ) -> Result<Self, String> {
         let finished = finished.filter(|stone| !stone.planes.is_empty());
-        let guard = ctx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(reason) = &guard.material_unresolved {
+        if let Some(reason) = &ctx.material_unresolved {
             return Err(reason.clone());
         }
-        let engine = engine.unwrap_or(guard.engine);
-        let materials = GemMaterial::all_materials();
-        // The export uses the same RI/custom material override as the live viewport, so it
-        // does not fall back to the by-name lookup. The override also carries the picture
-        // toolbar's view-only color, so the export, tilt video and remote workers match the
-        // cutter's choice.
-        let material_override = guard.tinted_material_override();
-        let Some(material) = resolve_material_with_override(
-            &materials,
-            &guard.custom_materials,
-            material_override.as_ref(),
-            &guard.material_name,
-        ) else {
+        let engine = engine.unwrap_or(ctx.engine);
+        // Use the live viewport's material, including the picture toolbar's view color.
+        let Some(material) = ctx
+            .tinted_material_override()
+            .or_else(|| find_material(&ctx.custom_materials, &ctx.material_name).cloned())
+        else {
             return Err(format!(
                 "'{}' is not a built-in preset or a saved custom material -- nothing to \
                  export.",
-                guard.material_name
+                ctx.material_name
             ));
         };
-        // The sliders and toggles are part of what the user sees, so the export carries them.
-        // They are applied here, not in the shared `resolve_material`, so an export with
-        // nothing dialled in stays identical to a plain by-name resolve. A fresh
-        // `StoneWidthCache` is used because this runs once per export.
-        //
-        // `active_planes`/`tools` are the stone the scene draws, taken before the overrides
-        // that measure the planes. The copy here is the one deep copy `capture` makes.
-        let (active_planes, tools, frosted) = stone_drawn(&guard, finished);
-        let material = apply_material_overrides(
-            material,
-            &MaterialOverrides {
-                inclusion_sigma_s: guard.inclusion_sigma_s,
-                c_axis_override: guard.c_axis_override,
-                alpha_axis_override: guard.alpha_axis_override,
-                edge_rounding_radius: guard.edge_rounding_radius,
-                stone_width_mm: guard.stone_width_mm,
-            },
-            &active_planes,
-            &mut StoneWidthCache::new(),
-        );
-        let facet_finishes = facet_finishes_for(&active_planes, &frosted, guard.girdle_frosted);
+        // `active_planes`/`tools` are the stone the scene draws, the one the overrides measure.
+        // The copy here is the one deep copy `capture` makes.
+        let (active_planes, tools, frosted) = stone_drawn(ctx, finished);
         // The render physics follow the engine the scene is rendered with, not the view's.
-        // The material's own inclusions are not in its serde bytes, so they ride in the record.
-        // A set the wire cannot represent is left out, and the remote guard keeps the render
-        // local.
-        let effects = effects_for(
-            &guard,
-            engine,
-            finished.is_some(),
-            &active_planes,
-            &material,
-        );
-        let mut snapshot = Self {
+        let (effects, takes_material_set) =
+            effects_for(ctx, engine, finished.is_some(), &active_planes);
+        let scene = SceneSnapshot {
             engine,
             optical_diagnostics: None,
-            yaw: guard.yaw,
-            pitch: guard.pitch,
-            camera_roll: guard.camera_roll,
-            camera_pan: guard.camera_pan,
+            yaw: ctx.yaw,
+            pitch: ctx.pitch,
+            camera_roll: ctx.camera_roll,
+            camera_pan: ctx.camera_pan,
             // The clamped pose, the one both tabs show: an export or a queued job shows what the
             // viewport shows.
-            stone_pose: guard.stone_pose.clamped(),
-            distance: guard.distance,
-            light_yaw: guard.light_yaw,
-            light_pitch: guard.light_pitch,
+            stone_pose: ctx.stone_pose.clamped(),
+            distance: ctx.distance,
+            light_yaw: ctx.light_yaw,
+            light_pitch: ctx.light_pitch,
             material,
-            lighting_preset: guard.lighting_preset,
-            max_bounces: guard.max_bounces,
+            lighting_preset: ctx.lighting_preset,
+            max_bounces: ctx.max_bounces,
             // The metered exposure the live view renders with, so an export, a render job and
             // the remote scene show what the viewport shows.
-            exposure: guard.effective_exposure(),
-            backdrop: guard.backdrop.resolve(
-                guard.lighting_preset,
-                guard.light_yaw,
-                guard.light_pitch,
-            ),
-            surface_glare: guard.surface_glare,
-            head_shadow_deg: guard.head_shadow_deg,
-            stone_shadow: guard.stone_shadow,
-            tray_reflection: guard.tray_reflection,
-            // Resolved below, once the context's lock is released.
-            stone_closed: true,
+            exposure: ctx.effective_exposure(),
+            backdrop: ctx.effective_backdrop(),
+            surface_glare: ctx.surface_glare,
+            head_shadow_deg: ctx.head_shadow_deg,
+            tray: TrayOptions::NONE,
             active_planes,
             tools,
-            fluorescence: guard.active_fluorescence().unwrap_or_default(),
-            facet_finishes,
+            fluorescence: ctx.active_fluorescence().unwrap_or_default(),
+            facet_finishes: Vec::new(),
             // `Arc::clone`, not a deep copy of the decoded panorama.
-            env_map: guard.env_map.clone(),
+            env_map: ctx.env_map.clone(),
             // Only a loaded map is turned; a studio scene carries the default.
-            hdr_orientation: if guard.env_map.is_some() {
-                guard.hdr_orientation()
+            hdr_orientation: if ctx.env_map.is_some() {
+                ctx.hdr_orientation()
             } else {
                 HdrOrientation::default()
             },
             effects,
         };
-        drop(guard);
-        // The B-rep is built outside the lock: every live dispatch and hover preview captures.
-        snapshot.stone_closed = Self::stone_closed_for(
-            snapshot.stone_shadow,
-            snapshot.tray_reflection,
-            &snapshot.active_planes,
-            &snapshot.tools,
+        Ok(Self {
+            scene,
+            overrides: MaterialOverrides {
+                inclusion_sigma_s: ctx.inclusion_sigma_s,
+                c_axis_override: ctx.c_axis_override,
+                alpha_axis_override: ctx.alpha_axis_override,
+                edge_rounding_radius: ctx.edge_rounding_radius,
+                stone_width_mm: ctx.stone_width_mm,
+            },
+            frozen_scale: ctx.frozen_absorption_scale(),
+            frosted,
+            girdle_frosted: ctx.switches.girdle_frosted,
+            takes_material_set,
+            stone_shadow: ctx.switches.stone_shadow,
+            tray_reflection: ctx.tray_reflection,
+        })
+    }
+
+    /// The stone's measures, finishes, checks and tray, without the context.
+    fn finish(self) -> Result<SceneSnapshot, String> {
+        let mut scene = self.scene;
+        // The sliders and toggles are part of what the user sees, so the export carries them.
+        // They are applied here, not in the shared `find_material`, so an export with
+        // nothing dialled in stays identical to a plain by-name resolve. The width is
+        // measured for every capture, because a capture has no cache to keep it in, and that
+        // is why it happens without the lock.
+        let material = apply_material_overrides(
+            scene.material,
+            &self.overrides,
+            &scene.active_planes,
+            &mut StoneWidthCache::new(),
         );
-        Ok(snapshot)
+        scene.material = if let Some(scale) = self.frozen_scale {
+            material.with_absorption_path_scale(scale)
+        } else {
+            material
+        };
+        scene.facet_finishes =
+            facet_finishes_for(&scene.active_planes, &self.frosted, self.girdle_frosted);
+        // The material's own inclusions are not in its serde bytes, so they ride in the record.
+        // A set the wire cannot represent is left out, and the remote guard keeps the render
+        // local.
+        if self.takes_material_set {
+            scene.effects.material_inclusions = MaterialInclusions::of_material(&scene.material);
+        }
+        let traced = scene.traced_material();
+        pleochroma::optics::raytracer::transport::PreparedMaterial::validate_for_transport(&traced)
+            .map_err(|error| {
+                crate::bridge::render_thread::material_refusal(&scene.material.name, error)
+            })?;
+        drop(traced);
+        scene.set_tray_options(self.stone_shadow, self.tray_reflection);
+        Ok(scene)
     }
 }
 
@@ -516,7 +560,8 @@ fn stone_drawn(
 
 /// The finish of every facet. An empty `Vec` is the off position: `trace_spectral_ray_with_finish`
 /// treats it as `trace_spectral_ray`, since every facet reads `FacetFinish::default()`.
-fn facet_finishes_for(
+#[must_use]
+pub fn facet_finishes_for(
     active_planes: &[GpuFacetPlane],
     frosted: &[u32],
     girdle_frosted: bool,
@@ -532,824 +577,72 @@ fn facet_finishes_for(
 
 /// The render physics for a scene rendered with `engine`; `substituted` is whether the stone is
 /// the finished one, whose planes have their own facet words from the whole-stone table.
+/// A Ray-Traced scene keeps the ground facet words alone ([`ground_words`]).
+///
+/// The second value is whether the material's own inclusion set still has to be added to the
+/// record: for a path-traced scene that does not show a job's planes.
 fn effects_for(
     ctx: &RenderContext,
     engine: pleochroma::renderer::engine::EngineSpec,
     substituted: bool,
     active_planes: &[GpuFacetPlane],
-    material: &GemMaterial,
-) -> SceneEffects {
+) -> (SceneEffects, bool) {
     if engine.is_ray() {
-        SceneEffects::default()
-    } else {
-        let mut effects = ctx.scene_effects.clone();
-        if substituted {
-            effects.facet_surfaces = words_for_planes(&ctx.surface_table, active_planes);
-        }
-        effects.machine = if effects.has_surface() {
-            MachineSpec::from_machine(&ctx.faceting_machine)
+        let words = if substituted {
+            words_for_planes(&ctx.surface_table, active_planes)
         } else {
-            MachineSpec::default()
+            ctx.scene_effects.facet_surfaces.clone()
         };
-        effects.material_inclusions = MaterialInclusions::of_material(material);
-        effects
+        let record = SceneEffects {
+            facet_surfaces: ground_words(words),
+            ..SceneEffects::default()
+        };
+        return (record, false);
+    }
+    let mut effects = ctx.scene_effects.clone();
+    if !substituted
+        && matches!(
+            ctx.planes_owner,
+            crate::bridge::render_thread::PlanesOwner::Job { .. }
+        )
+    {
+        return (effects, false);
+    }
+    if substituted {
+        effects.facet_surfaces = words_for_planes(&ctx.surface_table, active_planes);
+    }
+    effects.machine = if effects.has_surface() {
+        MachineSpec::from_machine(&ctx.faceting_machine)
+    } else {
+        MachineSpec::default()
+    };
+    effects.material_inclusions = None;
+    (effects, true)
+}
+
+/// `words` with every word that is no ground facet made ideal; empty when no facet is ground.
+/// It is all the Ray-Traced engine reads of a surface finish: a ground facet is drawn frosted.
+fn ground_words(words: Vec<u32>) -> Vec<u32> {
+    let ideal = FacetSurface::IDEAL.packed();
+    let kept: Vec<u32> = words
+        .into_iter()
+        .map(|word| {
+            if FacetSurface::from_packed(word).is_ground() {
+                word
+            } else {
+                ideal
+            }
+        })
+        .collect();
+    if kept.iter().all(|word| *word == ideal) {
+        Vec::new()
+    } else {
+        kept
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use glam::Vec3;
-    use pleochroma::renderer::env_map::EnvRotation;
+mod tests;
 
-    /// The captured orientation turns the HDR environment: the map's yaw alone while it is
-    /// fixed in the world, plus the camera yaw of each call while it turns with the camera,
-    /// and an unturned or studio scene stays on the identity rotation.
-    #[test]
-    fn environment_at_turns_an_hdr_map_by_its_orientation_and_the_camera_yaw() {
-        let map = Arc::new(EnvironmentMap::uniform(2, 2, [1.0, 1.0, 1.0]));
-        let capture = |yaw: f32, follows: bool, with_map: bool| {
-            SceneSnapshot::capture(&Mutex::new(RenderContext {
-                env_map: with_map.then(|| Arc::clone(&map)),
-                hdr_yaw: yaw,
-                hdr_follows_camera: follows,
-                ..Default::default()
-            }))
-            .expect("the default material resolves")
-        };
-
-        let fixed = capture(0.7, false, true);
-        assert_eq!(fixed.hdr_orientation.yaw.to_bits(), 0.7_f32.to_bits());
-        for cam_yaw in [0.0, 0.4, 2.5] {
-            assert_eq!(
-                fixed.environment_at(cam_yaw).hdr_rotation(),
-                EnvRotation::from_yaw(0.7),
-                "a map fixed in the world ignores the camera yaw ({cam_yaw})"
-            );
-        }
-
-        let follows = capture(0.7, true, true);
-        assert!(follows.hdr_orientation.follows_camera);
-        for cam_yaw in [0.0, 0.4, 2.5] {
-            assert_eq!(
-                follows.environment_at(cam_yaw).hdr_rotation(),
-                EnvRotation::from_yaw(0.7 + cam_yaw),
-                "a map that turns with the camera adds each call's yaw ({cam_yaw})"
-            );
-        }
-        assert_ne!(
-            follows.environment_at(0.4).hdr_rotation(),
-            follows.environment_at(1.4).hdr_rotation(),
-            "two axes get two rotations"
-        );
-
-        let unturned = capture(0.0, false, true);
-        assert!(unturned.environment_at(1.0).hdr_rotation().is_identity());
-        let studio = capture(0.7, true, false);
-        assert_eq!(studio.hdr_orientation, HdrOrientation::default());
-        assert!(studio.environment_at(1.0).hdr_rotation().is_identity());
-    }
-
-    /// The export resolves the effective material (RI override or unlisted custom material)
-    /// as the live viewport does, not by a plain name lookup that cannot hold an override.
-    #[test]
-    fn capture_prefers_the_material_override_over_the_by_name_lookup() {
-        let override_dispersion = pleochroma::optics::dispersion::DispersionModel::Cauchy {
-            a: 1.62,
-            b: 0.0,
-            c: 0.0,
-        };
-        let mut overridden = GemMaterial::diamond();
-        overridden.name = "Custom RI 1.62".to_string();
-        overridden.dispersion = override_dispersion;
-
-        let with_override = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            material_name: "Diamond".to_string(),
-            material_override: Some(overridden),
-            ..Default::default()
-        }))
-        .expect("Diamond resolves");
-        assert_eq!(
-            with_override.material.dispersion, override_dispersion,
-            "the override's flattened dispersion (its RI) must reach the exported \
-             scene, not the by-name material's own dispersion curve"
-        );
-
-        let without_override = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            material_name: "Diamond".to_string(),
-            material_override: None,
-            ..Default::default()
-        }))
-        .expect("Diamond resolves");
-        assert_eq!(
-            without_override.material.dispersion,
-            GemMaterial::diamond().dispersion,
-            "with no override, the export keeps resolving by name exactly as before"
-        );
-    }
-
-    /// The inclusion slider must reach the exported scene. Guards the override in
-    /// `SceneSnapshot::capture` against a bare `resolve_material` call.
-    #[test]
-    fn capture_carries_the_inclusion_setting_into_the_exported_scene() {
-        let off = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            inclusion_sigma_s: 0.0,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(
-            off.material.scattering_sigma_s, 0.0,
-            "the off position must leave the material untouched"
-        );
-
-        let on = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            inclusion_sigma_s: 1.25,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(
-            on.material.scattering_sigma_s, 1.25,
-            "a dialled-in inclusion amount must reach the exported scene"
-        );
-        assert_eq!(
-            on.material.scattering_g,
-            GemMaterial::DEFAULT_SCATTERING_G,
-            "anisotropy comes from the crate's default, matching the live path"
-        );
-    }
-
-    /// Crystal-axis override must reach the export, but must leave an isotropic
-    /// material's `c_axis` alone even when the override is on
-    /// (`RenderContext::default().material_name` is "Diamond", isotropic).
-    #[test]
-    fn capture_carries_the_c_axis_override_into_the_exported_scene() {
-        let off = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            c_axis_override: None,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(
-            off.material.c_axis,
-            GemMaterial::diamond().c_axis,
-            "the off (\"as cut\") position must leave the material's own c_axis untouched"
-        );
-
-        let on = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            material_name: "Sapphire".to_string(),
-            c_axis_override: Some(Vec3::X),
-            ..Default::default()
-        }))
-        .expect("Sapphire resolves");
-        assert_eq!(
-            on.material.c_axis,
-            Vec3::X,
-            "a dialled-in override on an anisotropic material must reach the exported scene"
-        );
-
-        let isotropic_guarded = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            material_name: "Diamond".to_string(),
-            c_axis_override: Some(Vec3::X),
-            ..Default::default()
-        }))
-        .expect("Diamond resolves");
-        assert_eq!(
-            isotropic_guarded.material.c_axis,
-            GemMaterial::diamond().c_axis,
-            "an override dialled in for an isotropic material must be ignored, matching \
-             apply_material_overrides's own guard"
-        );
-    }
-
-    /// The Second Axis reaches the export for a biaxial material only: a uniaxial or an
-    /// isotropic one keeps its own (unset) alpha axis, matching `apply_material_overrides`.
-    #[test]
-    fn capture_carries_the_second_axis_into_a_biaxial_scene_only() {
-        let alpha = Vec3::Z;
-        let biaxial = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            material_name: "Tanzanite".to_string(),
-            c_axis_override: Some(Vec3::X),
-            alpha_axis_override: Some(alpha),
-            ..Default::default()
-        }))
-        .expect("Tanzanite resolves");
-        assert_eq!(biaxial.material.alpha_axis, Some(alpha));
-
-        let uniaxial = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            material_name: "Sapphire".to_string(),
-            c_axis_override: Some(Vec3::X),
-            alpha_axis_override: Some(alpha),
-            ..Default::default()
-        }))
-        .expect("Sapphire resolves");
-        assert_eq!(uniaxial.material.alpha_axis, None);
-
-        let unset = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            material_name: "Tanzanite".to_string(),
-            ..Default::default()
-        }))
-        .expect("Tanzanite resolves");
-        assert_eq!(
-            unset.material.alpha_axis, None,
-            "no override leaves alpha alone"
-        );
-    }
-
-    /// Edge-rounding's own seam guard, same shape as the inclusion test above.
-    #[test]
-    fn capture_carries_the_edge_rounding_setting_into_the_exported_scene() {
-        let off = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            edge_rounding_radius: 0.0,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(
-            off.material.edge_rounding_radius, 0.0,
-            "the off position must leave the material untouched"
-        );
-
-        let on = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            edge_rounding_radius: 0.02,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(
-            on.material.edge_rounding_radius, 0.02,
-            "a dialled-in edge-rounding radius must reach the exported scene"
-        );
-    }
-
-    /// The off position must leave `absorption_path_scale` at the base material's
-    /// default (`1.0`), and a dialled-in width must scale a per-model-unit material (the
-    /// default Diamond) by `width / 7 mm` and a per-millimetre one by the ratio to the
-    /// design's measured model-unit girdle width, matching
-    /// `apply_material_overrides`'s computation exactly.
-    #[test]
-    fn capture_carries_the_stone_width_setting_into_the_exported_scene() {
-        let off = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            stone_width_mm: 0.0,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        let face_up = pleochroma::render_setup::MODEL_UNIT_FACE_UP_PATH;
-        assert_eq!(
-            off.material.absorption_path_scale,
-            1.0 / face_up,
-            "the off position gives a per-model-unit material the face-up calibration scale only"
-        );
-
-        let default_ctx = RenderContext::default();
-        let model_width = pleochroma::geometry::stone_metrics::measure_solid(
-            &default_ctx
-                .active_planes
-                .iter()
-                .map(|p| {
-                    (
-                        glam::DVec3::new(
-                            f64::from(p.normal[0]),
-                            f64::from(p.normal[1]),
-                            f64::from(p.normal[2]),
-                        ),
-                        -f64::from(p.d),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-        .expect("default active_planes must measure")
-        .width_axis;
-
-        let on = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            stone_width_mm: 6.5,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        let expected_scale = 6.5_f32 / 7.0 / face_up;
-        assert!(
-            (on.material.absorption_path_scale - expected_scale).abs() < 1e-4,
-            "a dialled-in stone width must reach the exported scene as the expected \
-             absorption_path_scale: got {}, expected {expected_scale}",
-            on.material.absorption_path_scale
-        );
-
-        // A per-millimetre (band) colour takes the design's model width, and 7 mm while no size
-        // is set.
-        let banded = pleochroma::optics::materials::GemMaterial::diamond()
-            .with_body_color_bands(&[[550.0, 60.0, 0.3]], 1.0);
-        for (width_mm, expected_mm) in [(0.0_f32, 7.0_f64), (6.5, 6.5)] {
-            let banded_on = SceneSnapshot::capture(&Mutex::new(RenderContext {
-                stone_width_mm: width_mm,
-                material_override: Some(banded.clone()),
-                ..Default::default()
-            }))
-            .expect("the override resolves");
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "f32 is the render precision of absorption_path_scale; the ratio is small"
-            )]
-            let expected = (expected_mm / model_width) as f32;
-            assert!(
-                (banded_on.material.absorption_path_scale - expected).abs() < 1e-4,
-                "{width_mm} mm: got {}, expected {expected}",
-                banded_on.material.absorption_path_scale
-            );
-        }
-    }
-
-    /// The Stone Shadow toggle reaches the export snapshot, and `stone_shadow_enabled` drops it
-    /// when the backdrop is As Lit.
-    #[test]
-    fn capture_carries_the_stone_shadow_to_the_export() {
-        let ctx = Mutex::new(RenderContext::default());
-        let capture = || SceneSnapshot::capture(&ctx).expect("the default stone resolves");
-        assert!(!capture().stone_shadow_enabled());
-        ctx.lock().expect("context").stone_shadow = true;
-        assert!(capture().stone_shadow_enabled());
-        ctx.lock().expect("context").backdrop = crate::settings::model::Backdrop::AsLit;
-        assert!(!capture().stone_shadow_enabled());
-    }
-
-    /// The Tray Reflection reaches the export snapshot, and `effective_tray_reflection` drops it
-    /// when the backdrop is As Lit.
-    #[test]
-    fn capture_carries_the_tray_reflection_to_the_export() {
-        let ctx = Mutex::new(RenderContext::default());
-        let capture = || SceneSnapshot::capture(&ctx).expect("the default stone resolves");
-        assert_eq!(capture().effective_tray_reflection().to_bits(), 0);
-        assert!(!capture().tray_reflection_applies());
-        ctx.lock().expect("context").tray_reflection = 0.04;
-        let on = capture();
-        assert_eq!(on.tray_reflection.to_bits(), 0.04f32.to_bits());
-        assert_eq!(on.effective_tray_reflection().to_bits(), 0.04f32.to_bits());
-        assert!(on.tray_reflection_applies());
-        ctx.lock().expect("context").backdrop = crate::settings::model::Backdrop::AsLit;
-        assert_eq!(capture().effective_tray_reflection().to_bits(), 0);
-        assert!(!capture().tray_reflection_applies());
-    }
-
-    /// A stone that is not closed keeps the toggles for the local matte fallback, but the scenes
-    /// that leave the program carry the shadow off and the reflection `0`.
-    #[test]
-    fn a_stone_that_is_not_closed_sends_no_shadow_and_no_reflection() {
-        let degenerate = Mutex::new(RenderContext {
-            stone_shadow: true,
-            tray_reflection: 0.04,
-            active_planes: Arc::new(Vec::new()),
-            ..Default::default()
-        });
-        let open = SceneSnapshot::capture(&degenerate).expect("the default material resolves");
-        assert!(!open.stone_closed);
-        assert!(open.stone_shadow_enabled(), "the local fallback still asks");
-        assert!(
-            open.tray_reflection_applies(),
-            "the local fallback still asks"
-        );
-        assert!(!open.remote_stone_shadow());
-        assert_eq!(open.remote_tray_reflection().to_bits(), 0);
-
-        let closed = Mutex::new(RenderContext {
-            stone_shadow: true,
-            tray_reflection: 0.04,
-            ..Default::default()
-        });
-        let closed = SceneSnapshot::capture(&closed).expect("the default material resolves");
-        assert!(closed.stone_closed);
-        assert!(closed.remote_stone_shadow());
-        assert_eq!(closed.remote_tray_reflection().to_bits(), 0.04f32.to_bits());
-
-        // Nothing asked for, nothing looked at: the flag stays `true`.
-        let plain = Mutex::new(RenderContext {
-            active_planes: Arc::new(Vec::new()),
-            ..Default::default()
-        });
-        let plain = SceneSnapshot::capture(&plain).expect("the default material resolves");
-        assert!(plain.stone_closed);
-    }
-
-    /// The viewport's pan reaches the export snapshot, and an untouched context captures the
-    /// centred stone.
-    #[test]
-    fn capture_carries_the_camera_pan_into_the_exported_scene() {
-        let centred = SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
-            .expect("default resolves");
-        assert_eq!(centred.camera_pan, [0.0, 0.0]);
-
-        let panned = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            camera_pan: [0.4, -0.25],
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(panned.camera_pan, [0.4, -0.25]);
-    }
-
-    /// The app's framing shift (Fit, the framing on load) moves the live picture only: the
-    /// export's scene keeps the cutter's pan, and the live remote view's scene adds the shift.
-    #[test]
-    fn the_framing_shift_reaches_the_live_view_and_never_the_export() {
-        let ctx = Mutex::new(RenderContext {
-            camera_pan: [0.4, -0.25],
-            frame_shift: 0.25,
-            ..Default::default()
-        });
-        let export = SceneSnapshot::capture(&ctx).expect("default resolves");
-        assert_eq!(export.camera_pan, [0.4, -0.25]);
-        let finished = SceneSnapshot::capture_finished(&ctx, None).expect("default resolves");
-        assert_eq!(finished.camera_pan, [0.4, -0.25]);
-        let live = SceneSnapshot::capture_live(&ctx).expect("default resolves");
-        assert_eq!(live.camera_pan, [0.4, -0.5]);
-    }
-
-    /// The export takes the clamped Stone Pose from the context, and an untouched context
-    /// captures the stone as designed.
-    #[test]
-    fn capture_carries_the_stone_pose_into_the_exported_scene() {
-        let plain = SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
-            .expect("default resolves");
-        assert!(plain.stone_pose.is_identity());
-        assert!(
-            matches!(plain.posed(), Cow::Borrowed(_)),
-            "no pose, no copy"
-        );
-
-        let pose = StonePose {
-            tilt_deg: 60.0,
-            turn_deg: 30.0,
-            spin_deg: 10.0,
-        };
-        let posed = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            stone_pose: pose,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(posed.stone_pose, pose);
-        let beyond = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            stone_pose: StonePose {
-                tilt_deg: 400.0,
-                ..pose
-            },
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(beyond.stone_pose.tilt_deg.to_bits(), 180.0f32.to_bits());
-    }
-
-    /// A tilt scene shows the stone as designed.
-    #[test]
-    fn clearing_the_stone_pose_gives_the_stone_as_designed() {
-        let mut scene = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            stone_pose: StonePose {
-                tilt_deg: 45.0,
-                turn_deg: 0.0,
-                spin_deg: 0.0,
-            },
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert!(!scene.stone_pose.is_identity());
-        scene.clear_stone_pose();
-        assert!(scene.stone_pose.is_identity());
-        assert!(matches!(scene.posed(), Cow::Borrowed(_)));
-    }
-
-    /// The posed scene holds the turned stone, keeps the finishes and the closed flag, and has no
-    /// pose left to apply twice.
-    #[test]
-    fn a_posed_scene_holds_the_turned_stone_and_no_pose() {
-        let pose = StonePose {
-            tilt_deg: 90.0,
-            turn_deg: 0.0,
-            spin_deg: 0.0,
-        };
-        let scene = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            stone_pose: pose,
-            girdle_frosted: true,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        let posed = scene.posed();
-        assert!(matches!(posed, Cow::Owned(_)));
-        assert!(posed.stone_pose.is_identity());
-        assert_eq!(posed.active_planes.len(), scene.active_planes.len());
-        assert_eq!(posed.facet_finishes, scene.facet_finishes, "index-based");
-        let r = pose.rotation();
-        for (before, after) in scene.active_planes.iter().zip(&posed.active_planes) {
-            let expected = r * Vec3::from(before.normal);
-            assert!((Vec3::from(after.normal) - expected).length() < 1e-5);
-            assert!((after.d - before.d).abs() < 1e-6, "d is kept");
-        }
-        assert!(
-            (posed.material.c_axis - r * scene.material.c_axis).length() < 1e-5,
-            "the crystal axis turns with the stone"
-        );
-        assert_eq!(
-            posed.effects.scratch,
-            ScratchBasis::new(r * Vec3::Y, r * Vec3::X)
-        );
-        assert!(
-            matches!(posed.traced_material(), Cow::Borrowed(_)),
-            "the effects hold no inclusion set that could be applied again"
-        );
-        assert_eq!(scene.stone_pose, pose, "the captured scene is not changed");
-    }
-
-    /// The viewport's surface glare reaches the export snapshot, and the default
-    /// (`1.0`) is what an untouched context captures.
-    #[test]
-    fn capture_carries_the_surface_glare_into_the_exported_scene() {
-        let default = SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
-            .expect("default resolves");
-        assert_eq!(default.surface_glare.to_bits(), 1.0f32.to_bits());
-
-        let dimmed = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            surface_glare: 0.25,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(dimmed.surface_glare.to_bits(), 0.25f32.to_bits());
-    }
-
-    /// The viewport's head-shadow radius reaches the export snapshot. The default is 16.
-    #[test]
-    fn capture_carries_the_head_shadow_into_the_exported_scene() {
-        let default = SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
-            .expect("default resolves");
-        assert_eq!(default.head_shadow_deg.to_bits(), 16.0f32.to_bits());
-
-        let off = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            head_shadow_deg: 0.0,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(off.head_shadow_deg.to_bits(), 0.0f32.to_bits());
-    }
-
-    /// The girdle-frosted toggle is captured as a resolved per-facet finish list, not
-    /// a bare `bool`, so `run_export`/`render_batch` need no further classification.
-    #[test]
-    fn capture_carries_the_girdle_frosted_setting_into_the_exported_scene() {
-        let off = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            girdle_frosted: false,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert!(
-            off.facet_finishes.is_empty(),
-            "the off position must carry no per-facet finish data"
-        );
-
-        let on = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            girdle_frosted: true,
-            ..Default::default()
-        }))
-        .expect("default resolves");
-        assert_eq!(
-            on.facet_finishes,
-            girdle_facet_finishes(&RenderContext::default().active_planes),
-            "the on position must carry the same classification the live viewport uses"
-        );
-    }
-
-    /// A finished stone handed to `capture_finished` replaces the context's planes and
-    /// tools -- and the derived frosted-girdle list follows it -- while an empty one (a
-    /// design that did not solve) leaves the context's own stone alone.
-    #[test]
-    fn capture_finished_draws_the_substitute_stone_and_ignores_an_empty_one() {
-        let ctx = Mutex::new(RenderContext {
-            girdle_frosted: true,
-            ..Default::default()
-        });
-        let own = ctx.lock().unwrap().active_planes.to_vec();
-        assert!(own.len() > 4);
-        let finished = StoneGeometryBuf {
-            planes: own[..4].to_vec(),
-            tools: Vec::new(),
-            placements: Vec::new(),
-            frosted: Vec::new(),
-        };
-
-        let swapped = SceneSnapshot::capture_finished(&ctx, Some(&finished)).expect("resolves");
-        assert_eq!(swapped.active_planes, finished.planes);
-        assert_eq!(
-            swapped.facet_finishes,
-            girdle_facet_finishes(&finished.planes),
-            "the girdle classification describes the substitute stone"
-        );
-
-        let empty = StoneGeometryBuf {
-            planes: Vec::new(),
-            tools: Vec::new(),
-            placements: Vec::new(),
-            frosted: Vec::new(),
-        };
-        let kept = SceneSnapshot::capture_finished(&ctx, Some(&empty)).expect("resolves");
-        assert_eq!(kept.active_planes, own);
-        let plain = SceneSnapshot::capture_finished(&ctx, None).expect("resolves");
-        assert_eq!(plain.active_planes, own);
-    }
-
-    /// The render physics follow the engine the scene is rendered with, not the one the view
-    /// shows: a Path-Traced capture taken while the view is Ray-Traced keeps them, a Ray-Traced
-    /// capture carries none, and the plain capture still follows the view.
-    #[test]
-    fn capture_keys_the_render_effects_to_the_exports_engine() {
-        use pleochroma::renderer::engine::{EngineSpec, RayOptions, RenderEngine};
-        let ray = EngineSpec {
-            engine: RenderEngine::RayTraced,
-            ray: RayOptions {
-                aa_taps: 1,
-                fire: false,
-            },
-        };
-        let path = EngineSpec::default();
-        let effects = SceneEffects {
-            facet_surfaces: vec![1],
-            ..SceneEffects::default()
-        };
-        let context = |view: EngineSpec| {
-            Mutex::new(RenderContext {
-                engine: view,
-                scene_effects: effects.clone(),
-                ..Default::default()
-            })
-        };
-
-        let kept = SceneSnapshot::capture_finished_for_engine(&context(ray), None, path)
-            .expect("resolves");
-        assert_eq!(kept.engine, path);
-        assert_eq!(
-            kept.effects.facet_surfaces,
-            vec![1],
-            "a Ray-Traced view loses nothing"
-        );
-
-        let dropped = SceneSnapshot::capture_finished_for_engine(&context(path), None, ray)
-            .expect("resolves");
-        assert_eq!(dropped.engine, ray);
-        assert!(
-            dropped.effects.is_none(),
-            "a Ray-Traced capture carries none"
-        );
-
-        let followed = SceneSnapshot::capture_finished(&context(ray), None).expect("resolves");
-        assert_eq!(followed.engine, ray);
-        assert!(
-            followed.effects.is_none(),
-            "the plain capture follows the view"
-        );
-        let unchanged = SceneSnapshot::capture_finished(&context(path), None).expect("resolves");
-        assert_eq!(unchanged.effects.facet_surfaces, vec![1]);
-    }
-
-    /// The design's frosted planes reach the export as `Frosted` finishes on exactly those
-    /// planes -- the live viewport's list for the context's own stone, the finished stone's
-    /// own for a substitute -- and a design without frosting still carries none.
-    #[test]
-    fn capture_carries_the_authored_frosting_into_the_exported_scene() {
-        let ctx = Mutex::new(RenderContext {
-            active_frosted: Arc::new(vec![2, 5]),
-            ..Default::default()
-        });
-        let planes = ctx.lock().unwrap().active_planes.to_vec();
-        let scene = SceneSnapshot::capture(&ctx).expect("default resolves");
-        assert_eq!(scene.facet_finishes.len(), planes.len());
-        for (index, finish) in scene.facet_finishes.iter().enumerate() {
-            let expected = if index == 2 || index == 5 {
-                FacetFinish::Frosted
-            } else {
-                FacetFinish::Polished
-            };
-            assert_eq!(*finish, expected, "plane {index}");
-        }
-
-        let finished = StoneGeometryBuf {
-            planes: planes[..8].to_vec(),
-            tools: Vec::new(),
-            placements: Vec::new(),
-            frosted: vec![1],
-        };
-        let swapped = SceneSnapshot::capture_finished(&ctx, Some(&finished)).expect("resolves");
-        assert_eq!(
-            swapped.facet_finishes,
-            facet_finishes_with_frosted(&finished.planes, false, &[1]),
-            "the substitute stone's own frosting wins over the context's"
-        );
-
-        let plain = SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
-            .expect("default resolves");
-        assert_eq!(
-            plain.facet_finishes,
-            [] as [pleochroma::optics::raytracer::FacetFinish; 0]
-        );
-    }
-
-    /// A design's color variant is resolved into the context's `material_override`: the species
-    /// stays and the absorption tensor is the variant's. The export receives the whole per-axis
-    /// tensor and unit from this capture.
-    #[test]
-    fn capture_carries_a_design_color_variant_into_the_exported_scene() {
-        use pleochroma::optics::{
-            absorption::{AbsorptionBand, AbsorptionTensor},
-            materials::AbsorptionUnit,
-        };
-
-        let tensor = AbsorptionTensor::uniaxial(
-            vec![AbsorptionBand::new(550.0, 40.0, 0.35)],
-            vec![AbsorptionBand::new(430.0, 40.0, 0.12)],
-        );
-        let recolored = GemMaterial::sapphire()
-            .with_color_variant_tensor(tensor.clone(), AbsorptionUnit::PerMm);
-        let scene = SceneSnapshot::capture(&Mutex::new(RenderContext {
-            material_name: "Sapphire".to_string(),
-            material_override: Some(recolored),
-            ..Default::default()
-        }))
-        .expect("Sapphire resolves");
-
-        assert_eq!(scene.material.name, "Sapphire");
-        assert_eq!(scene.material.absorption, tensor);
-        assert_ne!(
-            scene.material.absorption,
-            GemMaterial::sapphire().absorption
-        );
-        assert_eq!(scene.material.absorption_unit, AbsorptionUnit::PerMm);
-        assert!(
-            scene.material.absorption.is_pleochroic,
-            "the variant keeps its own per-axis sets"
-        );
-        assert_eq!(
-            scene.material.dispersion,
-            GemMaterial::sapphire().dispersion,
-            "only the absorption changed"
-        );
-    }
-
-    /// The picture toolbar's view-only color must reach the export, and the tilt video and
-    /// remote workers with it. It stays out while the linked open design supplies the color.
-    #[test]
-    fn capture_carries_the_view_only_colour_into_the_exported_scene() {
-        use crate::bridge::render_thread::{PlanesOwner, ViewColor};
-
-        let yellow = [0.2f32, 0.4, 2.8];
-        let capture = |view_body_color, planes_owner, material_linked| {
-            SceneSnapshot::capture(&Mutex::new(RenderContext {
-                material_name: "Sapphire".to_string(),
-                view_body_color,
-                planes_owner,
-                material_linked,
-                ..Default::default()
-            }))
-            .expect("Sapphire resolves")
-        };
-
-        let plain = capture(None, PlanesOwner::Builtin, false);
-        assert_eq!(
-            plain.material.absorption,
-            GemMaterial::sapphire().absorption
-        );
-
-        let tinted = capture(
-            Some(ViewColor::triple_only(yellow)),
-            PlanesOwner::Builtin,
-            false,
-        );
-        assert_eq!(tinted.material.name, "Sapphire");
-        assert_eq!(
-            tinted.material.absorption,
-            GemMaterial::sapphire().with_body_color(yellow).absorption,
-            "the chosen colour must reach the exported scene"
-        );
-        assert_eq!(tinted.material.dispersion, plain.material.dispersion);
-
-        // The L*C*h editor's band rows travel in the same recoloured material (the remote
-        // workers receive it as it is), per millimetre and sized to the stone.
-        let rows = vec![[460.0f32, 45.0, 0.25]];
-        let banded = capture(
-            Some(ViewColor {
-                triple: yellow,
-                bands: Some(rows.clone()),
-                variant: None,
-            }),
-            PlanesOwner::Builtin,
-            false,
-        );
-        assert_eq!(
-            banded.material.absorption,
-            GemMaterial::sapphire()
-                .with_body_color_bands(&rows, 1.0)
-                .absorption,
-            "the band rows must reach the exported scene"
-        );
-        assert_eq!(
-            banded.material.absorption_unit,
-            pleochroma::optics::materials::AbsorptionUnit::PerMm
-        );
-
-        let design_driven = capture(
-            Some(ViewColor::triple_only(yellow)),
-            PlanesOwner::Editor { generation: 1 },
-            true,
-        );
-        assert_eq!(
-            design_driven.material.absorption, plain.material.absorption,
-            "while the linked open design drives the colour, the view setting stays out"
-        );
-    }
-}
+#[cfg(test)]
+mod effects_tests;

@@ -23,7 +23,9 @@
 
 use crate::optics::raytracer::{
     FacetFinish,
-    surface::{EdgeAbrasion, FacetSurface, FacetingMachine, ScratchBasis, SurfaceScene},
+    surface::{
+        EdgeAbrasion, FacetSurface, FacetingMachine, PreparedSurface, ScratchBasis, SurfaceScene,
+    },
 };
 
 use super::{GpuGemMaterial, encode_facet_surfaces};
@@ -49,22 +51,28 @@ impl GpuSurfaceScene {
         }
     }
 
+    /// A borrowed view of the surface settings.
+    #[must_use]
+    pub const fn as_scene(&self) -> SurfaceScene<'_> {
+        SurfaceScene {
+            facet_surfaces: self.facet_surfaces.as_slice(),
+            machine: self.machine,
+            scratch: self.scratch,
+            edge: self.edge,
+        }
+    }
+
     /// `true` when nothing in the scene departs from a perfect polish.
     #[must_use]
     pub fn is_ideal(&self) -> bool {
         !self.edge.active() && self.facet_surfaces.iter().all(|surface| surface.is_ideal())
     }
 
-    /// `true` when the CPU tracer's `SurfaceScene::is_ideal` holds for the scene this was copied
-    /// from: no facet surface is listed at all and no edge is abraded.
-    ///
-    /// Stricter than [`Self::is_ideal`], which also accepts a list of ideal surfaces. The CPU
-    /// tracer runs exit collection exactly when this holds, so the GPU engines ask the same
-    /// question (`GpuTransportParams::with_estimator`) and a hybrid frame never mixes estimators
-    /// over a listed but ideal surface.
+    /// Whether the structured surface alone permits exit collection. A renderer also
+    /// resolves the legacy facet finishes before choosing its estimator.
     #[must_use]
     pub fn is_ideal_for_cpu(&self) -> bool {
-        self.facet_surfaces.is_empty() && !self.edge.active()
+        self.is_ideal()
     }
 
     /// `true` when a ray can take the ground arm even though no facet finish is frosted: a Ground
@@ -90,23 +98,32 @@ impl GpuSurfaceScene {
     /// block; unchanged for an ideal scene. A basis other than [`ScratchBasis::MODEL`] fills the
     /// two scratch rows.
     #[must_use]
-    pub fn apply_to_material(&self, mut material: GpuGemMaterial) -> GpuGemMaterial {
-        if self.is_ideal() {
+    pub fn apply_to_material(&self, material: GpuGemMaterial) -> GpuGemMaterial {
+        let surface = PreparedSurface::new(&[], self.as_scene(), usize::MAX);
+        Self::apply_prepared_to_material(&surface, material)
+    }
+
+    pub(crate) fn apply_prepared_to_material(
+        prepared: &PreparedSurface<'_, '_>,
+        mut material: GpuGemMaterial,
+    ) -> GpuGemMaterial {
+        let surface = prepared.surface();
+        if !prepared.uses_surface_parameters() {
             return material;
         }
-        let (a, b) = machine_sweep(&self.machine);
+        let (a, b) = machine_sweep(&surface.machine);
         let block = &mut material.inclusions;
         block.edge = [
-            self.edge.width,
-            self.edge.alpha,
-            self.edge.halo_rq_nm,
-            self.machine.arm_offset_deg,
+            surface.edge.width,
+            surface.edge.alpha,
+            surface.edge.halo_rq_nm,
+            surface.machine.arm_offset_deg,
         ];
         block.haze[2] = a;
         block.haze[3] = b;
-        if !self.scratch.is_model() {
-            block.scratch_up = scratch_row(self.scratch.up, 1.0);
-            block.scratch_side = scratch_row(self.scratch.side, 0.0);
+        if !surface.scratch.is_model() {
+            block.scratch_up = scratch_row(surface.scratch.up, 1.0);
+            block.scratch_side = scratch_row(surface.scratch.side, 0.0);
         }
         material
     }
@@ -137,25 +154,21 @@ mod tests {
 
     /// The scratch angle the shader computes from `(arm_offset, a, b)` and the draw `u`
     /// (`surf_machine_angle_deg`).
-    #[expect(
-        clippy::many_single_char_names,
-        reason = "a, b, u, x, v are the names of the shader's angle formula"
-    )]
-    fn shader_angle_deg(arm_offset: f32, a: f32, b: f32, u: f32) -> f32 {
-        if a == 0.0 && b == 0.0 {
+    fn shader_angle_deg(arm_offset: f32, bias: f32, gain: f32, draw: f32) -> f32 {
+        if bias == 0.0 && gain == 0.0 {
             return arm_offset;
         }
-        let x = u.mul_add(b, a);
-        let v = if x.abs() <= 1.0 {
-            if x < 0.0 || (x == 0.0 && (a < 0.0 || b < 0.0)) {
+        let lever = draw.mul_add(gain, bias);
+        let ratio = if lever.abs() <= 1.0 {
+            if lever < 0.0 || (lever == 0.0 && (bias < 0.0 || gain < 0.0)) {
                 -1.0
             } else {
                 1.0
             }
         } else {
-            1.0 / x
+            1.0 / lever
         };
-        arm_offset + v.clamp(-1.0, 1.0).asin().to_degrees()
+        arm_offset + ratio.clamp(-1.0, 1.0).asin().to_degrees()
     }
 
     fn zeroed_material() -> GpuGemMaterial {
@@ -188,9 +201,8 @@ mod tests {
         assert!(listed.is_ideal());
     }
 
-    /// A listed but ideal surface is ideal for the kernels, not for the CPU's collection rule.
     #[test]
-    fn a_listed_ideal_surface_is_not_ideal_for_the_cpu_rule() {
+    fn a_listed_ideal_surface_remains_ideal_for_collection() {
         let none = GpuSurfaceScene::default();
         assert!(none.is_ideal());
         assert!(none.is_ideal_for_cpu());
@@ -199,7 +211,7 @@ mod tests {
             ..SurfaceScene::IDEAL
         });
         assert!(listed.is_ideal());
-        assert!(!listed.is_ideal_for_cpu());
+        assert!(listed.is_ideal_for_cpu());
     }
 
     #[test]
@@ -257,6 +269,8 @@ mod tests {
         assert!(!polished.needs_ground_arm() && !polished.is_ideal());
     }
 
+    /// The edge block fills `[width, alpha, halo_rq_nm, arm_offset_deg]` and the haze
+    /// `[2..4]` slots, as the corrected `inclusions.rs` docs state.
     #[test]
     fn the_edge_and_the_machine_land_in_the_spare_slots() {
         let machine = mast_machine(30.0, 40.0, 80.0);
@@ -280,6 +294,11 @@ mod tests {
         // A stone as designed leaves the scratch rows zero: the shader runs the unrotated code.
         assert_eq!(material.inclusions.scratch_up, [0.0; 4]);
         assert_eq!(material.inclusions.scratch_side, [0.0; 4]);
+        // The block's own docs list the order the upload writes.
+        assert!(
+            include_str!("inclusions.rs").contains("`[width, alpha, halo_rq_nm, arm_offset_deg]`"),
+            "inclusions.rs must document the edge slot order"
+        );
     }
 
     #[test]

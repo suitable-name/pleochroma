@@ -23,9 +23,12 @@ component Field inherits VerticalLayout {
         // past the pane.
         min-width: 0px;
         text <=> root.value;
+        accessible-label: root.label;
         placeholder-text: root.placeholder;
         edited => { root.edited(); }
-        changed has-focus => { AppModel.text-focus = self.has-focus; }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+        changed has-focus => { AppModel.report-text-focus(self.has-focus); }
     }
 }
 

@@ -6,10 +6,11 @@ use pleochroma_editor::{
     deep_solve::{
         availability, format_deep_solve_report_for, format_tier_mast_deltas, tier_mast_deltas,
     },
-    printed_proportions::parse_printed_proportions_form,
+    printed_proportions::{PrintedFigure, parse_printed_proportions_form},
 };
 use pleochroma_mobile_core::{
     deep_solve::{self, DeepSolveJob, DeepSolveResult},
+    design_state::set_printed_proportions,
     operations::{OperationIdentity, OperationPhase},
     tasks::BackgroundQueue,
 };
@@ -42,16 +43,14 @@ pub fn wire(window: &AppWindow, state: &Shared) {
     window.global::<DeepSolveModel>().on_show(move || {
         let Some(window) = weak.upgrade() else { return };
         let app = shared.borrow();
-        let targets = app.document.printed_proportions.unwrap_or_default();
-        let text = |value: Option<f64>| {
-            value.map_or_else(slint::SharedString::new, |value| value.to_string().into())
-        };
+        let printed = app.session.printed_proportions();
+        let printed = printed.as_ref();
         let model = window.global::<DeepSolveModel>();
-        model.set_vol(text(targets.vol_w3));
-        model.set_lw(text(targets.lw));
-        model.set_cw(text(targets.cw));
-        model.set_pw(text(targets.pw));
-        model.set_hw(text(targets.hw));
+        model.set_vol(PrintedFigure::VolW3.text(printed).into());
+        model.set_lw(PrintedFigure::Lw.text(printed).into());
+        model.set_cw(PrintedFigure::Cw.text(printed).into());
+        model.set_pw(PrintedFigure::Pw.text(printed).into());
+        model.set_hw(PrintedFigure::Hw.text(printed).into());
         push(&window, &app);
         model.set_open(true);
     });
@@ -98,9 +97,10 @@ fn wire_targets(window: &AppWindow, state: &Shared) {
         match targets {
             Ok(targets) => {
                 let mut app = shared.borrow_mut();
-                app.document.printed_proportions = Some(targets);
-                app.session.mark_unsaved();
-                app.operations.invalidate();
+                if let Err(error) = set_printed_proportions(&mut app, Some(targets)) {
+                    model.set_status(error.to_string().into());
+                    return;
+                }
                 model.set_can_pin(false);
                 model.set_status(
                     "Using externally entered printed proportions. Save the design to keep them."
@@ -140,7 +140,7 @@ fn wire_targets(window: &AppWindow, state: &Shared) {
 pub fn push(window: &AppWindow, app: &pleochroma_mobile_core::app_state::AppState) {
     let (available, hint) = availability(
         &app.session.design,
-        app.document.printed_proportions.as_ref(),
+        app.session.printed_proportions().as_ref(),
     );
     let model = window.global::<DeepSolveModel>();
     model.set_available(available);
@@ -173,7 +173,7 @@ fn start(window: &AppWindow) {
         let model = window.global::<DeepSolveModel>();
         model.set_running(true);
         model.set_can_pin(false);
-        model.set_status("Preparing; waiting for the device compute budget…".into());
+        model.set_status("Preparing; waiting for the device compute budget...".into());
         model.set_tiers(ModelRc::new(VecModel::from(
             Vec::<slint::SharedString>::new(),
         )));
@@ -258,13 +258,14 @@ fn finish(
         model.set_running(false);
         match result {
             Ok(result) => {
-                let deltas = tier_mast_deltas(&result.baseline, &result.solved);
+                let deltas =
+                    tier_mast_deltas(&app.session.design, &result.baseline, &result.solved);
                 model.set_status(
                     (format_deep_solve_report_for(
                         &result.report,
                         false,
                         app.session.design.concave_tiers.len(),
-                    ) + &format_tier_mast_deltas(&deltas))
+                    ) + &format_tier_mast_deltas(&deltas, &app.session.design))
                         .into(),
                 );
                 let tiers = result

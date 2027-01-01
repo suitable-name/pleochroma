@@ -1,17 +1,25 @@
-//! The protocol's round trips and the pinned wire bytes.
+//! The protocol's round trips and the pinned wire bytes. The solve messages (optimize, retarget,
+//! metrics, tilt, body color) and the pinned material and effects records are in the child
+//! module `solve_and_material_wire`; the exhaustive wire-index table is in `variant_index`.
+
+mod figure_wire;
+mod solve_and_material_wire;
+mod unavailable_swing;
+mod variant_index;
 
 use super::*;
 use crate::{
     scene::{CameraSpec, FinishSpec, LightingSpec, MaterialSpec, planes_to_data},
     solve::{
-        AngleChangeData, BlockData, MaterialSelectionData, MetricsParams, MetricsResultData,
-        OptimizeParams, OptimizeResultData, RetargetModeData, RetargetParams, RetargetResultData,
-        RetargetRowData, RiskData, ScoredUnder, SolveOutcome, SolvedTierData, StrategyData,
-        TierWarning, TiltAxisData, TiltParams, TiltResultData,
+        AngleChangeData, BlockData, MaterialSelectionData, MeasurementData, MetricsParams,
+        MetricsResultData, OptimizeParams, OptimizeResultData, RetargetModeData, RetargetParams,
+        RetargetResultData, RetargetRowData, RiskData, ScoredUnder, SolveOutcome, SolvedTierData,
+        StrategyData, TierWarning, TiltAxisData, TiltParams, TiltResultData, TiltToWindowStateData,
     },
 };
 use pleochroma::{
-    geometry::cuts::StandardGemCuts, optics::raytracer::LightingPreset, render_setup::Backdrop,
+    geometry::cuts::StandardGemCuts, observation::ObservationReason,
+    optics::raytracer::LightingPreset, render_setup::Backdrop,
 };
 
 fn round_trip_to(message: &ToWorker) {
@@ -22,6 +30,137 @@ fn round_trip_to(message: &ToWorker) {
 fn round_trip_from(message: &FromWorker) {
     let bytes = encode_from_worker(message).expect("encodes");
     assert_eq!(&decode_from_worker(&bytes).expect("decodes"), message);
+}
+
+/// One wire pixel with every field set to a value that survives the round trip.
+fn wire_pixel() -> OpticalPixelData {
+    OpticalPixelData {
+        hits: 4,
+        classes: [1, 2, 0, 1],
+        fire_sum_deg: 0.25,
+        fire_qualified: 2,
+        fire_rejected: 1,
+        centre: RayDetailData {
+            entry_facet: Some(3),
+            exit_facet: Some(7),
+            bounces: 5,
+            reason: ExtinctionReasonData::BounceBudget,
+        },
+        mixed_facets: true,
+        scint_swing: 0.5,
+        scint_poses: 5,
+        energy_brilliance: 2.0,
+        energy_glare: 0.5,
+    }
+}
+
+/// The wire form of a 2 x 2 image carrying `wire_pixel` in every pixel and as its total.
+fn wire_image() -> OpticalImageData {
+    let pixel = wire_pixel();
+    OpticalImageData {
+        width: 2,
+        height: 2,
+        samples: 4,
+        fire_computed: true,
+        scint_computed: true,
+        energy_computed: true,
+        origin: [0, 12],
+        pixels: vec![pixel; 4],
+        total: pixel,
+    }
+}
+
+fn wire_stack() -> PatternStack {
+    PatternStack {
+        grid: 2,
+        region: vec![1, 2, 0, 3],
+        poses: vec![pleochroma::color::metrics::PatternPose {
+            cells: vec![
+                pleochroma::color::metrics::PatternCell {
+                    state: pleochroma::color::metrics::CellState::Miss,
+                    zone: [0.0; 3],
+                    exit: None,
+                    path: None,
+                },
+                pleochroma::color::metrics::PatternCell {
+                    state: pleochroma::color::metrics::CellState::Lit,
+                    zone: [0.0, 1.0, 0.0],
+                    exit: Some([0.0, 0.5, 0.0]),
+                    path: Some(0),
+                },
+                pleochroma::color::metrics::PatternCell {
+                    state: pleochroma::color::metrics::CellState::Lost,
+                    zone: [0.0; 3],
+                    exit: None,
+                    path: None,
+                },
+                pleochroma::color::metrics::PatternCell {
+                    state: pleochroma::color::metrics::CellState::Miss,
+                    zone: [0.0; 3],
+                    exit: None,
+                    path: None,
+                },
+            ],
+        }],
+    }
+}
+
+/// The optical diagnostics messages cross the page/Worker boundary both ways, including a
+/// 2 x 2 image and a pattern stack with its layer flags and center figures.
+#[test]
+fn optical_messages_round_trip() {
+    round_trip_to(&ToWorker::OpticalTile {
+        serial: 12,
+        camera: [0.6, 0.35, 4.2, 0.1, -0.2, 0.3],
+        projection: [48, 36],
+        tile: [0, 12, 48, 12],
+        samples: 4,
+        want_fire: true,
+        want_scintillation: true,
+    });
+    round_trip_to(&ToWorker::PatternStack { serial: 13 });
+
+    let image = wire_image();
+    let answer = FromWorker::OpticalTile {
+        serial: 12,
+        image: image.clone(),
+    };
+    round_trip_from(&answer);
+    let bytes = encode_from_worker(&answer).expect("encodes");
+    let FromWorker::OpticalTile {
+        serial,
+        image: decoded,
+    } = decode_from_worker(&bytes).expect("decodes")
+    else {
+        panic!("an optical tile answer");
+    };
+    assert_eq!(serial, 12);
+    assert_eq!(decoded, image);
+    assert_eq!(decoded.pixels.len(), 4, "a 2 x 2 image");
+    // The mirror and the native image convert into each other without a change.
+    let native = pleochroma::color::metrics::OpticalImage::from(&image);
+    assert_eq!(native.width, 2);
+    assert_eq!(native.height, 2);
+    assert_eq!(native.pixels[3].classes, [1, 2, 0, 1]);
+    assert_eq!(
+        native.pixels[3].centre.reason,
+        pleochroma::color::metrics::ExtinctionReason::BounceBudget
+    );
+    assert_eq!(native.total.fire_sum_deg.to_bits(), 0.25_f32.to_bits());
+    assert_eq!(OpticalImageData::from(&native), image);
+
+    round_trip_from(&FromWorker::OpticalFailed {
+        serial: 12,
+        error: "cancelled".to_string(),
+    });
+    round_trip_from(&FromWorker::PatternStack {
+        serial: 13,
+        flags: vec![1, 2, 0, 3],
+        stack: wire_stack(),
+        half_extent: 1.5,
+        half_cell_shift: false,
+        center: pleochroma::color::metrics::RegionFigures::default(),
+    });
 }
 
 #[test]
@@ -107,6 +246,16 @@ fn every_page_to_worker_message_round_trips() {
             sample_offset: 17,
             spp: 8,
         },
+        ToWorker::OpticalTile {
+            serial: 12,
+            camera: [0.6, 0.35, 4.2, 0.0, 0.0, 0.0],
+            projection: [48, 36],
+            tile: [0, 12, 48, 12],
+            samples: 4,
+            want_fire: true,
+            want_scintillation: false,
+        },
+        ToWorker::PatternStack { serial: 13 },
     ] {
         round_trip_to(&message);
     }
@@ -114,6 +263,13 @@ fn every_page_to_worker_message_round_trips() {
 
 /// One of each page-bound message that is not a GPU event.
 fn render_and_solve_messages() -> Vec<FromWorker> {
+    let mut messages = render_messages();
+    messages.extend(solve_and_view_messages());
+    messages
+}
+
+/// One of each page-bound message of the render path.
+fn render_messages() -> Vec<FromWorker> {
     vec![
         FromWorker::Loaded {
             protocol_version: PROTOCOL_VERSION,
@@ -130,6 +286,17 @@ fn render_and_solve_messages() -> Vec<FromWorker> {
             spp: 8,
             sums: vec![[0.5, -0.0, f32::MAX]],
             elapsed_ms: 187.25,
+        },
+        FromWorker::ChunkResultIncomplete {
+            scene_id: 9,
+            first_pixel: 1,
+            stride: 4,
+            sample_offset: 17,
+            spp: 8,
+            sums: vec![[0.5, -0.0, f32::MAX]],
+            elapsed_ms: 187.25,
+            pixels_failed: 1,
+            solves_failed: 3,
         },
         FromWorker::ChunkDropped {
             scene_id: 9,
@@ -149,35 +316,6 @@ fn render_and_solve_messages() -> Vec<FromWorker> {
             id: 3,
             message: "bad".to_string(),
         },
-        FromWorker::Progress {
-            job_id: 5,
-            message: "half".to_string(),
-            fraction: Some(0.5),
-        },
-        FromWorker::SolveResult {
-            job_id: 5,
-            response: SolveResponse::Solved(SolveOutcome {
-                solved: Some(vec![SolvedTierData {
-                    mast: 1.25,
-                    strategy: StrategyData::JointGroup,
-                    detail: "vertex".to_string(),
-                }]),
-                error: None,
-                status_text: "Closed".to_string(),
-                status_is_problem: false,
-                warnings: vec![TierWarning {
-                    tier_index: 3,
-                    text: "small".to_string(),
-                }],
-                planes: Vec::new(),
-                too_many_planes: false,
-                tier_count: 1,
-            }),
-            elapsed_ms: 3.5,
-        },
-        FromWorker::Error {
-            message: "oops".to_string(),
-        },
         FromWorker::Picture {
             scene_id: 9,
             sample_count: 64,
@@ -194,6 +332,57 @@ fn render_and_solve_messages() -> Vec<FromWorker> {
             scene_id: 9,
             first_pixel: 1,
             sample_offset: 17,
+        },
+    ]
+}
+
+/// One of each page-bound message of the solve Worker and the diagnostic views.
+fn solve_and_view_messages() -> Vec<FromWorker> {
+    vec![
+        FromWorker::Progress {
+            job_id: 5,
+            message: "half".to_string(),
+            fraction: Some(0.5),
+        },
+        FromWorker::SolveResult {
+            job_id: 5,
+            response: Box::new(SolveResponse::Solved(SolveOutcome {
+                solved: Some(vec![SolvedTierData {
+                    mast: 1.25,
+                    strategy: StrategyData::JointGroup,
+                    detail: "vertex".to_string(),
+                }]),
+                error: None,
+                status_text: "Closed".to_string(),
+                status_is_problem: false,
+                warnings: vec![TierWarning {
+                    tier_index: 3,
+                    text: "small".to_string(),
+                }],
+                planes: Vec::new(),
+                too_many_planes: false,
+                tier_count: 1,
+            })),
+            elapsed_ms: 3.5,
+        },
+        FromWorker::Error {
+            message: "oops".to_string(),
+        },
+        FromWorker::OpticalTile {
+            serial: 12,
+            image: wire_image(),
+        },
+        FromWorker::OpticalFailed {
+            serial: 12,
+            error: "no scene".to_string(),
+        },
+        FromWorker::PatternStack {
+            serial: 13,
+            flags: vec![1, 2, 0, 3],
+            stack: wire_stack(),
+            half_extent: 1.5,
+            half_cell_shift: false,
+            center: pleochroma::color::metrics::RegionFigures::default(),
         },
     ]
 }
@@ -233,6 +422,16 @@ fn gpu_messages() -> Vec<FromWorker> {
             sums: vec![[0.5, -0.0, f32::MAX]],
             elapsed_ms: 25.5,
         },
+        FromWorker::FullPassResultIncomplete {
+            scene_id: 9,
+            pass_id: 3,
+            sample_offset: 17,
+            spp: 8,
+            sums: vec![[0.5, -0.0, f32::MAX]],
+            elapsed_ms: 25.5,
+            pixels_failed: 1,
+            solves_failed: 3,
+        },
         FromWorker::GpuLost {
             reason: "device reset".to_string(),
         },
@@ -268,8 +467,8 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 fn wire_format_is_pinned_to_worker() {
     assert_eq!(
-        PROTOCOL_VERSION, 33,
-        "the bytes below were pinned for version 33"
+        PROTOCOL_VERSION, 35,
+        "the bytes below were pinned for version 35"
     );
 
     // TraceChunk = variant 4; scene id 300 = varint AC 02.
@@ -293,7 +492,7 @@ fn wire_format_is_pinned_to_worker() {
         hex(&encode_to_worker(&watch).expect("encodes")),
         "08 05 06 62 6C 6F 62 3A 78"
     );
-    // Init = variant 0, then version 33 (0x21), role Render = 0, worker index 2.
+    // Init = variant 0, then version 35 (0x23), role Render = 0, worker index 2.
     let init = ToWorker::Init {
         protocol_version: PROTOCOL_VERSION,
         role: WorkerRole::Render,
@@ -301,7 +500,7 @@ fn wire_format_is_pinned_to_worker() {
     };
     assert_eq!(
         hex(&encode_to_worker(&init).expect("encodes")),
-        "00 21 00 02"
+        "00 23 00 02"
     );
     // Init with role Gpu = 2, worker index 0.
     let init_gpu = ToWorker::Init {
@@ -311,7 +510,7 @@ fn wire_format_is_pinned_to_worker() {
     };
     assert_eq!(
         hex(&encode_to_worker(&init_gpu).expect("encodes")),
-        "00 21 02 00"
+        "00 23 02 00"
     );
     // GpuCompile = variant 9.
     let gpu_compile = ToWorker::GpuCompile {
@@ -335,6 +534,48 @@ fn wire_format_is_pinned_to_worker() {
         hex(&encode_to_worker(&trace_full).expect("encodes")),
         "0A 09 02 11 08"
     );
+    // OpticalTile = variant 14; serial 12 (0C); camera [0.5, 0.25, 2.0, 0, 0, 0] as little-endian
+    // f32s; projection [2, 1]; tile [0, 0, 2, 1]; samples 1; neither optional channel.
+    let optical_tile = ToWorker::OpticalTile {
+        serial: 12,
+        camera: [0.5, 0.25, 2.0, 0.0, 0.0, 0.0],
+        projection: [2, 1],
+        tile: [0, 0, 2, 1],
+        samples: 1,
+        want_fire: false,
+        want_scintillation: false,
+    };
+    assert_eq!(
+        hex(&encode_to_worker(&optical_tile).expect("encodes")),
+        "0E 0C 00 00 00 3F 00 00 80 3E 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00 00 \
+         02 01 00 00 02 01 01 00 00"
+    );
+    // PatternStack = variant 15; serial 13 (0D).
+    let pattern_stack = ToWorker::PatternStack { serial: 13 };
+    assert_eq!(
+        hex(&encode_to_worker(&pattern_stack).expect("encodes")),
+        "0F 0D"
+    );
+}
+
+/// The bytes of an incomplete full pass, pinned: the plain result's, then the two counts.
+#[test]
+fn an_incomplete_full_pass_is_pinned() {
+    // FullPassResultIncomplete = variant 23 (17); 1 pixel, 3 solves.
+    let incomplete = FromWorker::FullPassResultIncomplete {
+        scene_id: 9,
+        pass_id: 2,
+        sample_offset: 17,
+        spp: 8,
+        sums: vec![[0.5, 1.0, 2.0]],
+        elapsed_ms: 1.0,
+        pixels_failed: 1,
+        solves_failed: 3,
+    };
+    assert_eq!(
+        hex(&encode_from_worker(&incomplete).expect("encodes")),
+        "17 09 02 11 08 01 00 00 00 3F 00 00 80 3F 00 00 00 40 00 00 00 00 00 00 F0 3F 01 03"
+    );
 }
 
 /// The bytes of one Worker-to-page message of each kind, pinned (see
@@ -342,8 +583,8 @@ fn wire_format_is_pinned_to_worker() {
 #[test]
 fn wire_format_is_pinned_from_worker() {
     assert_eq!(
-        PROTOCOL_VERSION, 33,
-        "the bytes below were pinned for version 33"
+        PROTOCOL_VERSION, 35,
+        "the bytes below were pinned for version 35"
     );
 
     // ChunkResult = variant 2; one [0.5, 1.0, 2.0] sum; 187.25 ms = 0x4067680000000000.
@@ -414,7 +655,7 @@ fn wire_format_is_pinned_from_worker() {
         hex(&encode_from_worker(&gpu_failed).expect("encodes")),
         "10 01 6B 01 04 66 61 69 6C 00 00 00 00 00 00 F0 3F"
     );
-    // FullPassResult = variant 17, the last one before GpuLost.
+    // FullPassResult = variant 17.
     let full_pass_result = FromWorker::FullPassResult {
         scene_id: 9,
         pass_id: 2,
@@ -427,7 +668,7 @@ fn wire_format_is_pinned_from_worker() {
         hex(&encode_from_worker(&full_pass_result).expect("encodes")),
         "11 09 02 11 08 01 00 00 00 3F 00 00 80 3F 00 00 00 40 00 00 00 00 00 00 F0 3F"
     );
-    // GpuLost = variant 18, the last one.
+    // GpuLost = variant 18.
     let gpu_lost = FromWorker::GpuLost {
         reason: "lost".to_string(),
     };
@@ -435,12 +676,21 @@ fn wire_format_is_pinned_from_worker() {
         hex(&encode_from_worker(&gpu_lost).expect("encodes")),
         "12 04 6C 6F 73 74"
     );
-    // Loaded = variant 0, then the version 33 (0x21): the one Worker-to-page message that
+    // OpticalFailed = variant 20; serial 12 (0C); "no" is 2 bytes.
+    let optical_failed = FromWorker::OpticalFailed {
+        serial: 12,
+        error: "no".to_string(),
+    };
+    assert_eq!(
+        hex(&encode_from_worker(&optical_failed).expect("encodes")),
+        "14 0C 02 6E 6F"
+    );
+    // Loaded = variant 0, then the version 35 (0x23): the one Worker-to-page message that
     // carries the version, so a bump changes this byte too.
     let loaded = FromWorker::Loaded {
         protocol_version: PROTOCOL_VERSION,
     };
-    assert_eq!(hex(&encode_from_worker(&loaded).expect("encodes")), "00 21");
+    assert_eq!(hex(&encode_from_worker(&loaded).expect("encodes")), "00 23");
 }
 
 /// `LightingSpec` pinned: preset index and backdrop index as zigzag varints, then the
@@ -516,5 +766,3 @@ fn a_retarget_message_without_the_crown_follow_field_reads_it_as_true() {
     assert!(old.crown_follows_pavilion);
     assert!((old.crown_fraction - 0.25).abs() < 1e-12);
 }
-
-include!("tests_continued.rs");

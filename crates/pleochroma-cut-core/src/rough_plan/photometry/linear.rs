@@ -34,36 +34,49 @@ pub struct CaptureMeta {
     pub orientation: Option<u16>,
 }
 
-/// One camera colour matrix from the file, tagged with the DNG/EXIF illuminant code it belongs
-/// to (1 daylight, 17 standard light A, 21 D65, 23 D50, ...).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ColourMatrix {
-    /// The illuminant code (the EXIF `LightSource` numbering).
-    pub illuminant: u16,
-    /// The DNG `ColorMatrix`, flat and row-major as the file stores it. It maps XYZ to camera RGB
-    /// (three columns, one row per camera channel): a caller that needs camera to XYZ must
-    /// invert it.
-    pub xyz_to_camera: Vec<f32>,
-}
-
-/// What the camera says about its own colour, for the spectral calibration.
+/// What the camera says about its own color, for the spectral calibration.
+///
+/// Only what the calibration reads is kept: the white-balance multipliers are not applied to the
+/// camera-native pixels, so they are not stored. An image has no `CameraColour` when its file
+/// has no usable color matrix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CameraColour {
-    /// The white-balance multipliers the file records, in R, G, B, E order (0 when absent).
-    /// They are NOT applied to the pixels: the pixels are camera-native.
-    pub as_shot_wb: [f32; 4],
-    /// The XYZ-to-camera matrix rawler resolved for this camera (rows R, G, B, E). Direction:
-    /// XYZ to camera.
-    pub xyz_to_cam: [[f32; 3]; 4],
-    /// The inverse direction as rawler computes it (`RawImage::cam_to_xyz`): camera to XYZ,
-    /// three rows (X, Y, Z) of four camera channels (R, G, B, E). Use this with
-    /// `CameraResponse::from_camera_to_xyz`; the white it is normalised to is rawler's
-    /// choice, so treat it as `MatrixXyzWhite::Native`.
+    /// The inverse of the file's color matrix for the illuminant closest to daylight, without
+    /// white adaptation: three rows (X, Y, Z) of four camera channels (R, G, B, E). The fourth
+    /// column is always 0. Use the first three with `CameraResponse::from_camera_to_xyz` and
+    /// `MatrixXyzWhite::Native`.
     pub camera_to_xyz: [[f32; 4]; 3],
-    /// The DNG `ColorMatrix` entries the file carries (direction XYZ to camera), ordered by
-    /// illuminant code. The `ForwardMatrix` entries are not read: rawler 0.8 exposes them only
-    /// as raw tag values.
-    pub color_matrices: Vec<ColourMatrix>,
+}
+
+/// The largest photo that is read, in pixels.
+pub const MAX_PHOTO_PIXELS: usize = 110_000_000;
+
+/// What describes a frame without its pixels: its size and its shooting data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameFacts {
+    /// The width and height in pixels.
+    pub size: [usize; 2],
+    /// The shooting data.
+    pub meta: CaptureMeta,
+}
+
+/// Refuses a photo with more than [`MAX_PHOTO_PIXELS`] pixels. The decoders call it before the
+/// pixels are made.
+///
+/// # Errors
+///
+/// [`PhotometryError::TooLarge`].
+#[cfg(any(test, feature = "photo-decode"))]
+pub(super) const fn check_photo_size(width: usize, height: usize) -> Result<(), PhotometryError> {
+    let pixels = width.saturating_mul(height);
+    if pixels <= MAX_PHOTO_PIXELS {
+        return Ok(());
+    }
+    let whole = pixels / 1_000_000;
+    // Never the limit itself: a photo just above it is not "110 megapixels, at most 110".
+    let above = MAX_PHOTO_PIXELS / 1_000_000 + 1;
+    let megapixels = if whole < above { above } else { whole };
+    Err(PhotometryError::TooLarge { megapixels })
 }
 
 /// What went wrong in the photometry pipeline.
@@ -91,6 +104,11 @@ pub enum PhotometryError {
     InsufficientData(String),
     /// An argument is out of range.
     Invalid(String),
+    /// The photo has more than [`MAX_PHOTO_PIXELS`] pixels.
+    TooLarge {
+        /// Its size in millions of pixels.
+        megapixels: usize,
+    },
 }
 
 impl fmt::Display for PhotometryError {
@@ -108,6 +126,11 @@ impl fmt::Display for PhotometryError {
             Self::MissingExposure => write!(f, "an exposure is neither given nor in the EXIF data"),
             Self::InsufficientData(text) => write!(f, "not enough data: {text}"),
             Self::Invalid(text) => write!(f, "invalid argument: {text}"),
+            Self::TooLarge { megapixels } => write!(
+                f,
+                "the photo has {megapixels} megapixels, at most {} can be read; save a smaller copy",
+                MAX_PHOTO_PIXELS / 1_000_000
+            ),
         }
     }
 }
@@ -138,9 +161,9 @@ pub struct LinearImage {
     pub non_linear_source: bool,
     /// The shooting data.
     pub meta: CaptureMeta,
-    /// The camera's own colour data (RAW only).
+    /// The camera's own color data (RAW only).
     pub colour: Option<CameraColour>,
-    /// True when two of the three colours of every pixel were interpolated from neighbouring
+    /// True when two of the three colors of every pixel were interpolated from neighboring
     /// sensor sites (a demosaiced Bayer RAW): the noise of neighbouring pixels is then
     /// correlated and averaging over an area does not reduce the variance as it does for
     /// independent pixels.
@@ -185,7 +208,7 @@ impl LinearImage {
         })
     }
 
-    /// An image of one colour.
+    /// An image of one color.
     ///
     /// # Errors
     ///
@@ -224,12 +247,28 @@ impl LinearImage {
         [self.width, self.height]
     }
 
+    /// The size and the shooting data, without the pixels.
+    #[must_use]
+    pub fn facts(&self) -> FrameFacts {
+        FrameFacts {
+            size: self.dims(),
+            meta: self.meta.clone(),
+        }
+    }
+
     /// The pixel is at or above the saturation level (`fraction` of `full_scale`) in any
     /// channel.
     #[must_use]
     pub fn is_saturated(&self, x: usize, y: usize, fraction: f32) -> bool {
         let limit = self.full_scale * fraction;
         self.get(x, y).iter().any(|&v| v >= limit)
+    }
+
+    /// A clear mask of this image's size. The image exists, so its size fits and nothing can
+    /// fail.
+    #[must_use]
+    pub fn clear_mask(&self) -> super::PixelMask {
+        super::PixelMask::of_len(self.width, self.height, self.pixels.len())
     }
 
     /// Checks that `other` has the same size.

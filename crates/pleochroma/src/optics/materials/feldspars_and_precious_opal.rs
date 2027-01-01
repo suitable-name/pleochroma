@@ -10,18 +10,12 @@
 use super::{AbsorptionUnit, CrystalSystem, GemMaterial, OpticalCharacter};
 use crate::optics::{
     absorption::{AbsorptionBand, AbsorptionTensor},
-    dispersion::DispersionModel,
+    dispersion::{CAUCHY_B_PER_F_MINUS_C, DispersionModel, LINE_D_UM_SQUARED},
 };
 use glam::Vec3;
 
-/// The F-C interval of a Cauchy curve of `B = 1`: `1/F^2 - 1/C^2` in inverse micrometres squared,
-/// the value for the lines 486.13 and 656.27 nm. The code divides by it, so `B = (F-C) / this`.
-/// (The lines 0.4861 and 0.6563 um as `new_custom` takes them give about 1.9104.)
-const F_MINUS_C_PER_CAUCHY_B: f32 = 1.909_7;
 /// The ratio of the F-C interval to the gemological B-G interval used file-wide.
 const F_MINUS_C_PER_B_MINUS_G: f32 = 0.579;
-/// The square of the sodium D wavelength, micrometres squared (about `0.5893^2` = `0.347_274_49`).
-const D_LINE_SQUARED: f32 = 0.347_274_5;
 
 /// Labradorite's default `n_gamma`: `cos 79 Y + sin 79 Z` (79 degrees is the tilt of
 /// `inclusions::bragg::LABRADORITE_NORMAL`), which with `n_alpha` = X lays the lamellae
@@ -43,9 +37,9 @@ fn labradorite_body() -> Vec<AbsorptionBand> {
 /// The Cauchy curve with index `n_d` at the sodium D line and the gemological dispersion
 /// `b_minus_g` (the conversion of the other Cauchy entries).
 fn cauchy_from_b_minus_g(n_d: f32, b_minus_g: f32) -> DispersionModel {
-    let b = b_minus_g * F_MINUS_C_PER_B_MINUS_G / F_MINUS_C_PER_CAUCHY_B;
+    let b = b_minus_g * F_MINUS_C_PER_B_MINUS_G * CAUCHY_B_PER_F_MINUS_C;
     DispersionModel::Cauchy {
-        a: n_d - b / D_LINE_SQUARED,
+        a: n_d - b / LINE_D_UM_SQUARED,
         b,
         c: 0.0,
     }

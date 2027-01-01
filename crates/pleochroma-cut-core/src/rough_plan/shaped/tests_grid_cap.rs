@@ -4,8 +4,8 @@ use super::{
     ctx::ShapedCtx,
     dp::{ShapedAltParams, plan_shaped_for_order, plan_shaped_single_designs},
     grid::{
-        SHAPED_MESH_PIECE_CAP, SHAPED_PIECE_CAP, choose_shaped_grid_at, choose_shaped_grid_capped,
-        piece_count,
+        SHAPED_MAX_CELLS, SHAPED_MESH_PIECE_CAP, SHAPED_PIECE_CAP, choose_shaped_grid_at,
+        choose_shaped_grid_capped, piece_count,
     },
     tests::corner_cut_model,
     tests_common::TEST_PIECE_CAP,
@@ -86,6 +86,7 @@ fn the_plain_chooser_is_the_capped_one_at_the_plain_cap() {
     }
 }
 
+/// A grid below the asked-for resolution says so (`resolution_capped`).
 #[test]
 fn a_convex_cube_keeps_its_16_cell_grid() {
     // The base grid of 30 cells an axis clamps to 20 (`SHAPED_MAX_CELLS`), which loses one
@@ -93,9 +94,72 @@ fn a_convex_cube_keeps_its_16_cell_grid() {
     // (136^3 = 2,515,456 entries).
     let grid = choose_shaped_grid_at([0.0; 3], [20.0; 3], &settings(10));
     assert_eq!(grid.cells, [16; 3]);
-    assert!(grid.resolution_capped);
+    assert!(grid.resolution_capped());
+    let block = crate::rough_plan::RoughBlock {
+        x_mm: 20.0,
+        y_mm: 20.0,
+        z_mm: 20.0,
+    };
+    let asked = crate::rough_plan::choose_grid(&block, &settings(10)).cells();
+    assert_eq!(
+        grid.asked_cells, asked,
+        "the asked-for cells stay on the grid"
+    );
+    assert!(asked.iter().all(|&g| g > 16));
 }
 
+/// A grid that keeps every asked-for cell is not capped (a rough without usable depth asks
+/// for the 8 cell floor on every axis, which fits both caps).
+#[test]
+fn a_grid_with_every_asked_cell_is_not_reported_as_capped() {
+    let grid = choose_shaped_grid_at([0.0; 3], [10.0, 10.0, 0.0], &settings(10));
+    assert_eq!(grid.cells, [8; 3]);
+    assert_eq!(grid.asked_cells, grid.cells);
+    assert!(!grid.resolution_capped());
+}
+
+/// `resolution_capped` reads the plain `choose_grid` cells as the asked-for
+/// resolution: a rough whose plain grid already has fewer cells than `SHAPED_MAX_CELLS` (and fits
+/// the caps) never reports capped, while one whose plain grid is above the cap does. This is the
+/// intended reading, not a defect.
+#[test]
+fn the_asked_resolution_is_the_plain_grid_so_a_small_plain_grid_is_never_capped() {
+    use crate::rough_plan::choose_grid;
+
+    let mut small_seen = 0;
+    let mut capped_seen = 0;
+    for extents in [
+        [10.0, 10.0, 0.0],
+        [6.0, 5.0, 4.0],
+        [8.0, 8.0, 8.0],
+        [20.0; 3],
+        [60.0, 60.0, 24.0],
+    ] {
+        let settings = settings(10);
+        let block = crate::rough_plan::RoughBlock {
+            x_mm: extents[0],
+            y_mm: extents[1],
+            z_mm: extents[2],
+        };
+        let plain = choose_grid(&block, &settings).cells();
+        let grid = choose_shaped_grid_at([0.0; 3], extents, &settings);
+        assert_eq!(grid.asked_cells, plain, "{extents:?}");
+        assert_eq!(grid.resolution_capped(), grid.cells != plain, "{extents:?}");
+        if plain.iter().all(|&c| c < SHAPED_MAX_CELLS) && piece_count(plain) <= SHAPED_PIECE_CAP {
+            small_seen += 1;
+            assert_eq!(grid.cells, plain, "{extents:?}");
+            assert!(!grid.resolution_capped(), "{extents:?}");
+        } else if plain.iter().any(|&c| c > SHAPED_MAX_CELLS) {
+            capped_seen += 1;
+            assert!(grid.resolution_capped(), "{extents:?}");
+        }
+    }
+    assert!(small_seen > 0, "no fixture has a small plain grid");
+    assert!(capped_seen > 0, "no fixture has a plain grid above the cap");
+}
+
+/// The shrink removes a cell from the axis with the finest cells, so a flat rough keeps
+/// its wide axes fine (the old step took one cell from every axis alike).
 #[test]
 fn a_flat_rough_spends_the_cap_on_the_wide_axes() {
     // A 60 x 60 x 24 mm rough starts at 20 x 20 cells wide and fewer along the thin axis. The
@@ -171,6 +235,7 @@ fn a_rough_with_a_mesh_is_planned_on_the_mesh_grid_and_a_convex_one_on_the_plain
     );
 }
 
+/// With a design cap of one the best designs are also solved alone on a shaped rough.
 #[test]
 fn a_design_cap_of_one_solves_the_best_designs_alone_on_a_shaped_rough() {
     let settings = settings_with(1, 0.3, 0.2, 1.0);

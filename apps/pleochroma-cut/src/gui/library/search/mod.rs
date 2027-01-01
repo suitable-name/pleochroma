@@ -1,118 +1,251 @@
 //! Searching, filtering and sorting the design library.
 //!
 //! Covers reading the panel's own filter state ([`filters`]), fetching/applying a local result
-//! ([`fetch`]), the debounced background dispatch for a slow, performance-filtered
-//! local query ([`dispatch`]), and the remote counterpart of the same search
-//! ([`remote_search`]).
+//! ([`fetch`]), the background query of the local library ([`dispatch`]), and the remote
+//! counterpart of the same search ([`remote_search`]). Every change of the search box or a
+//! filter waits for one pause, for both kinds of library ([`refresh_diagram_list_via_source`]).
 
 mod dispatch;
 mod fetch;
 mod filters;
 mod remote_search;
-#[cfg(test)]
-mod tests;
 
-pub use dispatch::refresh_diagram_list;
-pub(in crate::gui) use dispatch::{bump_search_seq, cancel_pending_searches, is_current_search};
-pub(in crate::gui) use fetch::fetch_list_and_ranges_with_own_connection;
-pub use fetch::{
-    DiagramListRow, DisplaySearchOptions, FetchedDiagramList, apply_diagram_list_to_ui,
-    fetch_diagram_list, fetch_diagram_list_with_options,
+pub(in crate::gui) use dispatch::{cancel_pending_searches, refresh_diagram_list};
+pub(in crate::gui::library) use dispatch::{
+    NOT_REFRESHED, SearchRequest, bump_search_seq, cancel_window_searches, end_options_request,
+    land_list, options_request,
 };
-pub use filters::{
-    FilterSnapshot, current_filtered_entry_ids, read_id_filter, read_local_only, read_range_filter,
-    read_sort_order, read_tag_filter, resolve_filtered_entry_ids,
+#[cfg(feature = "ui-harness")]
+pub(in crate::gui) use dispatch::retire_list_worker;
+pub(in crate::gui) use fetch::FetchedDiagramList;
+#[cfg(test)]
+pub(in crate::gui) use fetch::apply_diagram_list_to_ui;
+pub(in crate::gui::library) use fetch::{fetch_list_and_choices, show_rows, slint_count};
+pub(in crate::gui) use filters::{
+    FilterSnapshot, ignored_performance_filters, library_is_narrowed, read_range_filter,
+    read_sort_order, resolve_filtered_entry_ids,
 };
 pub(in crate::gui) use remote_search::refresh_diagram_list_remote;
 
-use crate::{LibraryModel, MainWindow, bridge::library::source::LibrarySource};
+use crate::{MainWindow, bridge::library::source::LibrarySource};
 use pleochroma_vault::db::sqlite::Database;
-use slint::{ComponentHandle, Model, SharedString};
-use std::sync::{Arc, Mutex};
+use slint::ComponentHandle;
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// Dispatches to [`refresh_diagram_list`] or a background remote search.
+/// Searches the library on screen with what the panel shows, once the input has paused.
+/// Every change of the search box or a filter comes here.
 ///
-/// Every search/filter callback in this crate calls this instead of `refresh_diagram_list`
-/// directly and doesn't itself need to know which source is active.
-pub fn refresh_diagram_list_via_source(
+/// What was asked before the change is retired at once, so an older answer cannot land during
+/// the pause. A further change restarts the pause.
+pub(in crate::gui) fn refresh_diagram_list_via_source(
     ui: &MainWindow,
-    db_mutex: &Arc<Mutex<Database>>,
+    db: &Arc<Mutex<Database>>,
     source: &Arc<Mutex<LibrarySource>>,
-    search: &str,
-    shape_filter: &str,
-    gear_filter: &str,
 ) {
-    let current = source
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    match current {
-        LibrarySource::Local => {
-            refresh_diagram_list(ui, db_mutex, search, shape_filter, gear_filter);
-        }
-        LibrarySource::Remote(worker) => {
-            refresh_diagram_list_remote(ui, worker, search, shape_filter, gear_filter);
-        }
-    }
-}
-
-/// [`refresh_diagram_list_via_source`] for a keystroke in the search box.
-///
-/// The search runs once the typing pauses (see [`dispatch::debounce_text_refresh`]), not
-/// once per character. The shape and gear dropdown texts are the ones showing when the
-/// key was pressed.
-///
-/// The deferred search is dropped, not run, when the box or either dropdown no longer
-/// shows what this call was given: a programmatic reset or a dropdown change in the
-/// meantime has already refreshed with the current values. A refresh that runs sooner
-/// for any other reason supersedes it too (see `refresh_diagram_list`).
-pub fn refresh_diagram_list_via_source_debounced(
-    ui: &MainWindow,
-    db_mutex: &Arc<Mutex<Database>>,
-    source: &Arc<Mutex<LibrarySource>>,
-    search: &str,
-    shape_filter: &str,
-    gear_filter: &str,
-) {
+    cancel_window_searches(ui);
+    let _ = bump_search_seq(ui);
     let ui_weak = ui.as_weak();
-    let db_mutex = Arc::clone(db_mutex);
+    let db = Arc::clone(db);
     let source = Arc::clone(source);
-    let search = search.to_string();
-    let shape_filter = shape_filter.to_string();
-    let gear_filter = gear_filter.to_string();
-    dispatch::debounce_text_refresh(move || {
-        let Some(ui) = ui_weak.upgrade() else {
-            return;
-        };
-        let (shown_shape, shown_gear) = selected_shape_and_gear(&ui);
-        if ui.global::<LibraryModel>().get_search_text().as_str() != search
-            || shown_shape.as_str() != shape_filter
-            || shown_gear.as_str() != gear_filter
-        {
-            return;
-        }
-        refresh_diagram_list_via_source(
-            &ui,
-            &db_mutex,
-            &source,
-            &search,
-            &shape_filter,
-            &gear_filter,
-        );
-    });
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::SingleShot,
+        dispatch::SEARCH_PAUSE,
+        move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let current = source
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            match current {
+                LibrarySource::Local => refresh_diagram_list(&ui, &db),
+                LibrarySource::Remote(worker) => refresh_diagram_list_remote(&ui, worker),
+            }
+        },
+    );
+    dispatch::save_timer(timer);
 }
 
-/// The shape and gear dropdown texts `ui` currently shows selected (empty for an index
-/// outside the option lists).
-fn selected_shape_and_gear(ui: &MainWindow) -> (SharedString, SharedString) {
-    let library = ui.global::<LibraryModel>();
-    let shape = library
-        .get_shape_options()
-        .row_data(usize::try_from(library.get_selected_shape_index()).unwrap_or(usize::MAX))
-        .unwrap_or_default();
-    let gear = library
-        .get_gear_options()
-        .row_data(usize::try_from(library.get_selected_gear_index()).unwrap_or(usize::MAX))
-        .unwrap_or_default();
-    (shape, gear)
+#[cfg(test)]
+mod tests {
+    //! Search replies belong to one window's active source and query.
+
+    use super::{
+        dispatch::{STARTED, bump_search_seq, cancel_window_searches},
+        refresh_diagram_list_via_source,
+    };
+    use crate::{
+        LibraryModel, MainWindow, PerformanceFilterRow,
+        bridge::library::source::LibrarySource,
+        gui::{
+            library::status::{self, ListState},
+            window_local,
+        },
+        harness_support::refuse_next_thread,
+        settings::WorkerSettings,
+    };
+    use pleochroma_cut_ui_units::{on_ui_thread, pump};
+    use pleochroma_vault::db::sqlite::Database;
+    use slint::{ComponentHandle, ModelRc, VecModel};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    fn memory_library() -> Arc<Mutex<Database>> {
+        Arc::new(Mutex::new(
+            Database::new(Some(":memory:")).expect("an in-memory database opens"),
+        ))
+    }
+
+    fn tilt_filter() -> ModelRc<PerformanceFilterRow> {
+        ModelRc::new(VecModel::from(vec![PerformanceFilterRow {
+            metric_index: 2,
+            bound_index: 0,
+            threshold_pct: 100.0,
+            tilt_radius_deg: 20.0,
+            aggregate_index: 0,
+        }]))
+    }
+
+    /// Only the end of the pause starts a search, once, with the texts of that moment.
+    #[test]
+    fn one_pause_starts_one_search() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let db = memory_library();
+            let source = Arc::new(Mutex::new(LibrarySource::Local));
+            let model = ui.global::<LibraryModel>();
+            let started = || {
+                STARTED.with_borrow(|jobs| {
+                    jobs.iter()
+                        .map(|job| job.search.clone())
+                        .collect::<Vec<_>>()
+                })
+            };
+            let type_search = |text: &str| {
+                model.set_search_text(text.into());
+                refresh_diagram_list_via_source(&ui, &db, &source);
+            };
+
+            type_search("A");
+            pump(100);
+            type_search("B");
+            pump(119);
+            assert_eq!(started(), [] as [String; 0]);
+            pump(1);
+            assert_eq!(started(), ["B"]);
+            pump(500);
+            assert_eq!(started(), ["B"]);
+            window_local::release_all();
+        });
+    }
+
+    /// Five changes in a row make one search, one pause after the last one, for a local and
+    /// for a remote library.
+    #[test]
+    fn every_change_waits_for_one_pause() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let db = memory_library();
+            let source = Arc::new(Mutex::new(LibrarySource::Local));
+            let model = ui.global::<LibraryModel>();
+            let change = || refresh_diagram_list_via_source(&ui, &db, &source);
+
+            let fault = refuse_next_thread("library-search");
+            change();
+            pump(100);
+            change();
+            pump(100);
+            change();
+            pump(119);
+            assert!(!fault.reached());
+            pump(2);
+            assert!(fault.reached());
+            assert_eq!(
+                model.get_list_status().as_str(),
+                "Could not search the library: the worker thread could not be created (refused \
+                 by the UI harness)."
+            );
+
+            *source.lock().unwrap_or_else(PoisonError::into_inner) =
+                LibrarySource::Remote(WorkerSettings {
+                    address: "127.0.0.1:1".into(),
+                    ..WorkerSettings::default()
+                });
+            let fault = refuse_next_thread("library-request");
+            let asked = model.get_local_search_request();
+            for _ in 0..5 {
+                change();
+            }
+            pump(119);
+            assert!(!fault.reached());
+            pump(2);
+            assert!(fault.reached());
+            // Five changes and the search itself.
+            assert_eq!(model.get_local_search_request(), asked + 6);
+            pump(200);
+            assert_eq!(model.get_local_search_request(), asked + 6);
+
+            *source.lock().unwrap_or_else(PoisonError::into_inner) = LibrarySource::Local;
+            let answered = ListState::Shown {
+                ignored_filters: 0,
+                marks_lost: false,
+            };
+            status::set_list(&ui, &answered);
+            model.set_performance_filters(tilt_filter());
+            change();
+            pump(121);
+            assert_eq!(model.get_list_status().as_str(), "Searching...");
+            status::set_list(&ui, &answered);
+            model.set_performance_filters(ModelRc::new(VecModel::from(Vec::new())));
+            change();
+            pump(121);
+            assert_eq!(model.get_list_status().as_str(), "");
+
+            // A window that is gone while its pause runs searches nothing.
+            change();
+            let weak = ui.as_weak();
+            drop(ui);
+            pump(200);
+            assert!(weak.upgrade().is_none());
+            window_local::release_all();
+        });
+    }
+
+    /// Nothing that was asked before a change can land during its pause.
+    #[test]
+    fn a_change_makes_every_older_answer_old_at_once() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let db = memory_library();
+            let source = Arc::new(Mutex::new(LibrarySource::Local));
+            let model = ui.global::<LibraryModel>();
+            let old = bump_search_seq(&ui);
+
+            refresh_diagram_list_via_source(&ui, &db, &source);
+            assert!(!old.is_current(&ui));
+
+            cancel_window_searches(&ui);
+            let asked = model.get_local_search_request();
+            pump(500);
+            assert_eq!(model.get_local_search_request(), asked, "no search started");
+            window_local::release_all();
+        });
+    }
+
+    #[test]
+    fn the_two_questions_of_a_request() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let model = ui.global::<LibraryModel>();
+            let request = bump_search_seq(&ui);
+            let asked = || (request.same_source(&ui), request.is_current(&ui));
+
+            assert_eq!(asked(), (true, true));
+            let _ = bump_search_seq(&ui);
+            assert_eq!(asked(), (true, false));
+            model.set_source_epoch(model.get_source_epoch() + 1);
+            assert_eq!(asked(), (false, false));
+        });
+    }
 }

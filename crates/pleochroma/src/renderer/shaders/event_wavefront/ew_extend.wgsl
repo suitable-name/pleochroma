@@ -8,16 +8,16 @@ fn ew_extend(
     if (i >= ew.chunk_rays) {
         return;
     }
-    let core = ray_core[i];
-    if (core.ray_meta.z != TAG_EXTEND) {
+    let core = &ray_core[i];
+    if ((*core).ray_meta.z != TAG_EXTEND) {
         return;
     }
 
     var s = ew_load(i);
     var h = bounce_hit_blank();
-    let rc = transport_hoist_ray_constants(s.lambdas);
-    let seed0 = core.ray_meta.y;
-    let observer = core.observer.xyz;
+    let rc = transport_hoist_ray_constants(0u);
+    let seed0 = (*core).ray_meta.y;
+    let observer = (*core).observer.xyz;
 
     let r = bounce_extend(&s, &h, rc, ew.bounce, seed0, observer);
     ew_store(i, s);

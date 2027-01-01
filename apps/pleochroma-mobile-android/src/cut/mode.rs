@@ -189,6 +189,7 @@ pub fn close(window: &AppWindow, state: &Shared) {
 pub fn shutdown() {
     stop_runtime();
     RUNTIME.with(|cell| cell.borrow_mut().state = Weak::new());
+    super::diagram::shutdown();
 }
 
 /// Keeps the page in step with the design. Call from the Cut page's `push`, which runs on
@@ -263,6 +264,11 @@ fn write_view(window: &AppWindow, state: &AppState) {
             .as_ref()
             .map_or_else(Default::default, |p| p.axis.as_str().into()),
     );
+    cut.set_mode_axis_dots_path(
+        picture
+            .as_ref()
+            .map_or_else(Default::default, |p| p.axis_dots.as_str().into()),
+    );
     cut.set_mode_axis_optic(
         picture
             .as_ref()
@@ -273,6 +279,13 @@ fn write_view(window: &AppWindow, state: &AppState) {
             .as_ref()
             .map_or_else(Default::default, |p| p.description.as_str().into()),
     );
+    cut.set_mode_axis_index_label(
+        picture
+            .as_ref()
+            .map_or_else(Default::default, |p| p.index_label.as_str().into()),
+    );
+    cut.set_mode_axis_index_x(picture.as_ref().map_or(0.0, |p| p.index_label_x));
+    cut.set_mode_axis_index_y(picture.as_ref().map_or(0.0, |p| p.index_label_y));
 }
 
 /// `value` as a Slint `int`.
@@ -339,7 +352,10 @@ fn request_diagram(window: &AppWindow, state: &AppState) {
             if !generation.is_current(token) {
                 return;
             }
-            let pixels = scene.render(tier, panel, DIAGRAM_PIXELS, DIAGRAM_PIXELS);
+            // A size the renderer refuses leaves the picture as it was.
+            let Ok(pixels) = scene.render(tier, panel, DIAGRAM_PIXELS, DIAGRAM_PIXELS) else {
+                return;
+            };
             let Some(buffer) = buffer_of(&pixels) else {
                 return;
             };

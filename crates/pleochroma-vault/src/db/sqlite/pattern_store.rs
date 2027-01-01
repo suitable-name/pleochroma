@@ -3,7 +3,7 @@
 //! Two side tables with the same rules as those in `zoning_store`: created by
 //! `CREATE TABLE IF NOT EXISTS`, no foreign keys (an older build never reads or deletes them,
 //! and this build removes the rows whose material is gone with
-//! [`Database::prune_pattern_orphans`]), and a read-only database of a file this build has not
+//! [`Database::prune_material_orphans`]), and a read-only database of a file this build has not
 //! opened answers "nothing stored".
 //!
 //! | table | key | content |
@@ -17,11 +17,16 @@
 
 use super::{
     CustomMaterialParams, Database,
-    preview_axis::{tolerate_missing_table, u32_col},
+    preview_axis::{collect_skipping_damaged, tolerate_missing_table, u32_col},
 };
 use crate::model::zoning::{ColorPatternPresetRow, MaterialPatternRow, MaterialZoningRow};
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
+
+/// The `WHERE` condition of a row whose custom material no longer exists: the one text
+/// of the orphan test of the pattern prune, for its count and its delete.
+const OWNER_MATERIAL_GONE_SQL: &str =
+    "material_name NOT IN (SELECT name FROM custom_gem_materials)";
 
 /// The `CREATE TABLE IF NOT EXISTS` text of the two pattern side tables (text columns last, no
 /// BLOBs).
@@ -139,7 +144,11 @@ impl Database {
         }
         transaction
             .commit()
-            .context("Failed to commit the material pattern write")
+            .context("Failed to commit the material pattern write")?;
+        // The material and zone writes above moved it before the commit; this covers the
+        // pattern row and a cleared zone row.
+        self.bump_materials_revision();
+        Ok(())
     }
 
     /// Stores (inserts or replaces) the pattern row alone, leaving the material and its zones
@@ -149,7 +158,9 @@ impl Database {
     ///
     /// Returns an error if the upsert fails.
     pub fn save_material_pattern(&self, row: &MaterialPatternRow) -> Result<()> {
-        upsert_material_pattern(&self.conn, row)
+        upsert_material_pattern(&self.conn, row)?;
+        self.bump_materials_revision();
+        Ok(())
     }
 
     /// The pattern of custom material `material_name` (ASCII case-insensitive), or `None`.
@@ -171,6 +182,38 @@ impl Database {
             None,
         )
         .with_context(|| format!("Failed to read the color pattern of '{material_name}'"))
+    }
+
+    /// Every custom material that has a pattern, ordered by name. A row with an invalid stored
+    /// version is left out and logged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails.
+    pub fn all_material_patterns(&self) -> Result<Vec<MaterialPatternRow>> {
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT material_name, version, pattern_json
+                     FROM material_pattern ORDER BY material_name",
+                )
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map([], material_pattern_of)?;
+                    let rows = rows.filter_map(|row| match row {
+                        Err(rusqlite::Error::InvalidColumnType(1, _, kind)) => {
+                            tracing::warn!(
+                                "skipping a row of the material pattern listing whose version has \
+                                 type {kind:?}; the library file may be damaged"
+                            );
+                            None
+                        }
+                        other => Some(other),
+                    });
+                    collect_skipping_damaged(rows, "material pattern listing")
+                }),
+            Vec::new(),
+        )
+        .context("Failed to read the material pattern listing")
     }
 
     /// Removes the pattern AND the zones of `material_name` in one transaction; the material row
@@ -199,7 +242,9 @@ impl Database {
         }
         transaction
             .commit()
-            .context("Failed to commit the pattern and zones delete")
+            .context("Failed to commit the pattern and zones delete")?;
+        self.bump_materials_revision();
+        Ok(())
     }
 
     // ---- color_pattern_presets ----------------------------------------------------------
@@ -244,7 +289,9 @@ impl Database {
         .context("Failed to read the color pattern preset listing")
     }
 
-    /// Removes preset `name` (ASCII case-insensitive). Returns how many rows were removed.
+    /// Removes the preset stored under exactly `name` (case matters: a name differing only in
+    /// case is another spelling, and the column's own `NOCASE` is not used). Returns how many
+    /// rows were removed.
     ///
     /// # Errors
     ///
@@ -252,7 +299,7 @@ impl Database {
     pub fn delete_color_pattern_preset(&self, name: &str) -> Result<usize> {
         tolerate_missing_table(
             self.conn.execute(
-                "DELETE FROM color_pattern_presets WHERE name = ?1 COLLATE NOCASE",
+                "DELETE FROM color_pattern_presets WHERE name = ?1 COLLATE BINARY",
                 params![name],
             ),
             0,
@@ -262,36 +309,39 @@ impl Database {
 
     // ---- housekeeping -------------------------------------------------------------------
 
-    /// Removes the `material_pattern` rows whose custom material no longer exists, through
-    /// `conn` (the transaction of [`Database::prune_zoning_orphans`]). Returns how many rows were
-    /// removed; a missing table, or a table with no orphans, removes nothing and writes nothing
-    /// (so the prune also succeeds on a read-only connection).
+    /// Removes the `material_pattern` and `material_zoning` rows whose custom material no longer
+    /// exists, through `conn` (the transaction of [`Database::prune_zoning_orphans`]). Returns how
+    /// many rows were removed; a missing table, or a table with no orphans, removes nothing and
+    /// writes nothing (so the prune also succeeds on a read-only connection).
     ///
     /// # Errors
     ///
-    /// Returns an error if the orphan count or the `DELETE` fails.
-    pub(in crate::db::sqlite) fn prune_pattern_orphans(
+    /// Returns an error if an orphan count or a `DELETE` fails.
+    pub(in crate::db::sqlite) fn prune_material_orphans(
         conn: &rusqlite::Connection,
     ) -> Result<usize> {
-        if !Self::table_exists(conn, "material_pattern")? {
-            return Ok(0);
+        let mut removed = 0;
+        for table in ["material_pattern", "material_zoning"] {
+            if !Self::table_exists(conn, table)? {
+                continue;
+            }
+            let orphans: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE {OWNER_MATERIAL_GONE_SQL}"),
+                    [],
+                    |row| row.get(0),
+                )
+                .with_context(|| format!("Failed to count the {table} orphans"))?;
+            if orphans == 0 {
+                continue;
+            }
+            removed += conn
+                .execute(
+                    &format!("DELETE FROM {table} WHERE {OWNER_MATERIAL_GONE_SQL}"),
+                    [],
+                )
+                .with_context(|| format!("Failed to prune {table}"))?;
         }
-        let orphans: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM material_pattern
-                 WHERE material_name NOT IN (SELECT name FROM custom_gem_materials)",
-                [],
-                |row| row.get(0),
-            )
-            .context("Failed to count the material_pattern orphans")?;
-        if orphans == 0 {
-            return Ok(0);
-        }
-        conn.execute(
-            "DELETE FROM material_pattern
-             WHERE material_name NOT IN (SELECT name FROM custom_gem_materials)",
-            [],
-        )
-        .context("Failed to prune material_pattern")
+        Ok(removed)
     }
 }

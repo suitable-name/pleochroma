@@ -17,18 +17,18 @@
 //! the plan's rule set to "Set", then the pass over the planner window follows (`run_window`).
 
 use super::{
-    super::{Piece, existing_install},
+    super::{Piece, existing_install, planner_runs::open_ready_planner},
     overlays,
-    windows_reach::run_window,
+    windows_reach::{press_to_show, run_window},
 };
 use crate::support::{
-    HarnessApp, Profile, SecondaryWindow, SettingsSeed,
-    app::{pump, wait_until},
+    HarnessApp, Profile, SecondaryWindow, SettingsSeed, app::pump, reach,
 };
-use pleochroma_cut::{RoughPlanModel, harness_support};
+use pleochroma_cut::{
+    RoughPlanModel, harness_effects::judges::states::first_listed, harness_routes::control::Control,
+};
 use slint::{ComponentHandle, Model};
 use std::time::Duration;
-use uiprobe::backend::wait_until_labeled;
 
 /// The state's name in the report.
 const STATE: &str = "a biaxial crystal axis with its own rule";
@@ -63,30 +63,23 @@ pub fn pieces() -> Vec<Piece> {
     )]
 }
 
-/// Picks the first biaxial material of [`BIAXIAL`] the planner lists; `false` when it lists none.
-fn choose_biaxial(model: &RoughPlanModel<'_>) -> bool {
+/// Picks the first biaxial material of [`BIAXIAL`] the planner lists.
+fn choose_biaxial(model: &RoughPlanModel<'_>) -> Result<(), String> {
     let names: Vec<String> = model
         .get_materials()
         .iter()
-        .map(|name| name.to_string().to_lowercase())
+        .map(|name| name.to_string())
         .collect();
-    let Some(index) = BIAXIAL
-        .iter()
-        .find_map(|wanted| names.iter().position(|name| name.contains(wanted)))
-    else {
-        return false;
-    };
-    model.set_material_index(i32::try_from(index).unwrap_or(0));
-    true
+    let index =
+        first_listed(&names, &BIAXIAL).ok_or("the planner lists no biaxial material")?;
+    model.set_material_index(i32::try_from(index).map_err(|error| error.to_string())?);
+    Ok(())
 }
 
 /// A 40 x 30 x 25 mm block of a biaxial material with its crystal axis fitted to the block's
-/// length (so the axis fields, the Second Axis among them, and the rule editor show). `false` when
-/// the material is missing or the planner offers no axis for it.
-fn biaxial_block_with_axis(model: &RoughPlanModel<'_>) -> bool {
-    if !choose_biaxial(model) {
-        return false;
-    }
+/// length (so the axis fields, the Second Axis among them, and the rule editor show).
+fn biaxial_block_with_axis(model: &RoughPlanModel<'_>) -> Result<(), String> {
+    choose_biaxial(model)?;
     model.invoke_set_base(0);
     model.set_rough_x("40".into());
     model.set_rough_y("30".into());
@@ -95,51 +88,46 @@ fn biaxial_block_with_axis(model: &RoughPlanModel<'_>) -> bool {
     model.set_use_filter(false);
     model.invoke_base_field_committed();
     pump(250);
-    if !wait_until(Duration::from_secs(10), || model.get_axis_available()) {
-        return false;
-    }
+    reach(
+        "the planner offers a crystal axis for the block",
+        Duration::from_secs(10),
+        || model.get_axis_available(),
+    )?;
     model.invoke_axis_fit_length();
-    wait_until(Duration::from_secs(10), || {
-        model.get_axis_set() && model.get_axis_biaxial()
-    })
+    reach(
+        "the axis is fitted and biaxial",
+        Duration::from_secs(10),
+        || model.get_axis_set() && model.get_axis_biaxial(),
+    )
 }
 
 /// The library, then the planner on the biaxial block with its axis and its own rule.
-fn prepare(app: &mut HarnessApp, profile: &Profile) {
+fn prepare(app: &mut HarnessApp, profile: &Profile) -> Result<(), String> {
     let seed = SettingsSeed::ExistingInstall;
-    if let Err(message) = overlays::launch_library(app, profile, &seed) {
-        println!("ui-harness:   planner state: {message}");
-        if !app.is_open() && app.relaunch(profile, &seed).is_err() {
-            return;
-        }
-    }
-    if !overlays::open_planner(app) {
-        return;
-    }
-    let Some(window) = harness_support::rough_planner_window() else {
-        return;
-    };
+    overlays::launch_library(app, profile, &seed)?;
+    let window = open_ready_planner(app)?;
     let model = window.global::<RoughPlanModel>();
-    let _ = wait_until_labeled("planner-open", Duration::from_secs(10), || {
-        model.get_materials().row_count() > 0
-    });
-    if !biaxial_block_with_axis(&model) {
-        return;
-    }
+    biaxial_block_with_axis(&model)?;
     // The rule editor's own "Set" pill: the plan's rule (entry -1), field 0 (the choice), value 2.
     // The axis panel has a "Known" segment too (it was a "Set" pill), so the callback is called as
     // the rule editor's pill calls it.
     model.invoke_rule_edit(-1, 0, "2".into());
-    let _ = wait_until(Duration::from_secs(10), || {
+    reach("the plan's own rule is set", Duration::from_secs(10), || {
         model.get_plan_rule_choice() == 2
-    });
-    let _ = wait_until(Duration::from_secs(10), || {
+    })?;
+    reach("the planner is at rest", Duration::from_secs(10), || {
         !model.get_running() && !model.get_mesh_busy()
-    });
+    })?;
     // The axis panel is the second step of the left column, and its rule editor folds open from
     // the "Change" link of the rule line.
     model.set_open_step(1);
     pump(300);
-    super::windows_more::press_in(SecondaryWindow::RoughPlanner, "Change the Orientation Rule");
+    press_to_show(
+        app,
+        SecondaryWindow::RoughPlanner,
+        Control::named("Change the Orientation Rule"),
+        "Kind of Orientation Rule",
+    )?;
     pump(300);
+    Ok(())
 }

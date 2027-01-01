@@ -3,17 +3,19 @@
 //! prints the aggregate report under a given header.
 
 use crate::{
+    coverage::design_coverage_report,
     print_report::print_report,
     types::{AscRow, DesignResult, TierResult, thread_count},
 };
 
-/// Solves one design; a panic becomes a parse failure (the default result) and `true`, so it does
-/// not cost every other design's result.
-fn solve_guarded(solve_fn: fn(&AscRow) -> DesignResult, row: &AscRow) -> (DesignResult, bool) {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solve_fn(row))).map_or_else(
-        |_| (DesignResult::default(), true),
-        |result| (result, false),
-    )
+/// Preserves a design's panic as a distinct failed outcome, while the other designs run.
+fn solve_guarded(solve_fn: fn(&AscRow) -> DesignResult, row: &AscRow) -> DesignResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solve_fn(row))).unwrap_or_else(|_| {
+        DesignResult {
+            panicked: true,
+            ..DesignResult::default()
+        }
+    })
 }
 
 /// Runs `solve_fn` across every design in `rows` on [`thread_count`] scoped worker threads and
@@ -37,18 +39,16 @@ pub fn run_and_report(
     let total = rows.len();
     let mut slots: Vec<Option<DesignResult>> = Vec::with_capacity(total);
     slots.resize_with(total, || None);
-    let threads = thread_count();
-    let mut panics = 0_usize;
-    let mut first_panic: Option<usize> = None;
+    let threads = thread_count().min(total.max(1));
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)
             .map(|w| {
                 s.spawn(move || {
-                    let mut mine: Vec<(usize, DesignResult, bool)> = Vec::new();
+                    let mut mine = Vec::new();
                     let mut idx = w;
                     while idx < total {
-                        let (result, panicked) = solve_guarded(solve_fn, &rows[idx]);
-                        mine.push((idx, result, panicked));
+                        let result = solve_guarded(solve_fn, &rows[idx]);
+                        mine.push((idx, result));
                         idx += threads;
                     }
                     mine
@@ -56,21 +56,11 @@ pub fn run_and_report(
             })
             .collect();
         for h in handles {
-            for (idx, result, panicked) in h.join().expect("solver worker thread panicked") {
-                if panicked {
-                    panics += 1;
-                    first_panic = Some(first_panic.map_or(idx, |first: usize| first.min(idx)));
-                }
+            for (idx, result) in h.join().expect("solver worker thread panicked") {
                 slots[idx] = Some(result);
             }
         }
     });
-    if let Some(idx) = first_panic {
-        println!(
-            "{panics} designs panicked (counted as parse failures), first detail_id {}",
-            rows[idx].detail_id
-        );
-    }
     let design_results: Vec<DesignResult> = slots
         .into_iter()
         .map(|slot| slot.expect("every design slot filled"))
@@ -82,25 +72,34 @@ pub fn run_and_report(
     );
 
     let parse_ok = design_results.iter().filter(|d| d.parse_ok).count();
-    let parse_err = design_results.len() - parse_ok;
+    let parse_err = design_results
+        .iter()
+        .filter(|d| !d.parse_ok && !d.panicked)
+        .count();
+    print!("{}", design_coverage_report(&design_results));
     let no_scale_reference_at_all = design_results.iter().filter(|d| needed_fallback(d)).count();
     let bucket_counts = (
         design_results
             .iter()
-            .filter(|d| d.parse_ok && d.has_meet_named)
+            .filter(|d| d.parse_ok && d.kinds.meet_named)
             .count(),
         design_results
             .iter()
-            .filter(|d| d.parse_ok && d.has_meet_existing)
+            .filter(|d| d.parse_ok && d.kinds.meet_existing)
             .count(),
         design_results
             .iter()
-            .filter(|d| d.parse_ok && d.has_scale_reference)
+            .filter(|d| d.parse_ok && d.kinds.scale_reference)
             .count(),
     );
-    let design_worst_err: Vec<Option<f64>> = design_results
+    let design_worst_err: Vec<_> = design_results
         .iter()
-        .filter(|d| d.parse_ok)
+        .filter(|d| {
+            use pleochroma::observation::{ObservationReason, ObservationStatus};
+            d.parse_ok
+                && d.worst_err.coverage.status
+                    != ObservationStatus::Unavailable(ObservationReason::NoGeometry)
+        })
         .map(|d| d.worst_err)
         .collect();
     let tier_results: Vec<TierResult> = design_results

@@ -1,22 +1,26 @@
 import { Theme } from "../../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// A word-wrapped note as tall as its wrapped text.
-//
-// Slint has no height-for-width, so a wrapping `Text` in a layout reports the height of one
-// line. Here the text gets this component's explicit width, its preferred height is then the
-// wrapped one, and the component takes that as its own height.
+// A word-wrapped note as tall as its wrapped text, also outside a layout and with a limit of
+// lines.
 export component WrapNote inherits Rectangle {
     in property <string> text;
     in property <length> font_size: 10px;
     in property <int> font_weight: 400;
     in property <brush> ink: Theme.text-muted;
+    // 0: as many lines as the text needs. Above 0: at most that many lines, the last one elided,
+    // and the full text is the tooltip and the accessible text.
+    in property <int> max_lines: 0;
 
-    height: note_text.preferred-height;
+    height: root.max_lines > 0 ? min(note_text.preferred-height, root.max_lines * root.font_size * 1.35) : note_text.preferred-height;
 
+    if root.max_lines > 0 && note_text.preferred-height > root.height + 1px: Tooltip { TooltipText { text: @markdown("\{root.text}"); } }
     note_text := Text {
         x: 0px;
         y: 0px;
         width: root.width;
+        height: root.max_lines > 0 ? root.height : self.preferred-height;
+        overflow: root.max_lines > 0 ? TextOverflow.elide : TextOverflow.clip;
         text: root.text;
         font-size: root.font_size;
         font-weight: root.font_weight;
@@ -27,8 +31,8 @@ export component WrapNote inherits Rectangle {
 }
 
 // `WarningLine` (the warning triangle and a wrapped text) with the same fix as `WrapNote`: the
-// row is as tall as the wrapped warning, so the end of a long warning is reachable by scrolling
-// and never ends under the pinned Save button.
+// row is as tall as the wrapped warning,
+// so the end of a long warning is reachable by scrolling.
 export component WrapWarning inherits Rectangle {
     in property <string> text;
     in property <color> tint: Theme.accent-amber;

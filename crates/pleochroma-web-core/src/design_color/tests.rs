@@ -2,11 +2,18 @@
 //! stone, and the per-axis Custom editor.
 
 use super::*;
-use pleochroma::optics::{
-    absorption::{AbsorptionBand, AbsorptionTensor},
-    materials::body_color::BODY_COLOR_PRESETS,
+use pleochroma::{
+    color::body_color::srgb_to_lab,
+    optics::{
+        absorption::{AbsorptionBand, AbsorptionTensor},
+        materials::body_color::BODY_COLOR_PRESETS,
+    },
 };
-use pleochroma_editor::lch_color::solve_lch;
+use pleochroma_cut_core::material::color::nearest_legacy_rgb;
+use pleochroma_editor::{
+    lch_color::{MATERIAL_CHANGED, OTHER_DESIGN, solve_lch},
+    material::{display_rgb_for_stone, variant_swatch},
+};
 use std::sync::atomic::AtomicBool;
 
 /// A design that names `name` and carries no color.
@@ -70,6 +77,84 @@ fn bits(tensor: &AbsorptionTensor) -> Vec<u32> {
         .flatten()
         .flat_map(|band| [band.center_nm, band.width_nm, band.peak].map(f32::to_bits))
         .collect()
+}
+
+/// The card's swatch is the listed color's, and for a color no tile shows the color at the
+/// design's own width. A swatch taken from the tile list shows black for the Custom row.
+#[test]
+fn a_custom_color_has_a_swatch_of_its_own() {
+    let mut sapphire = design_of("Sapphire");
+    sapphire.girdle_diameter_mm = Some(9.0);
+    let colors_of_design = |design: &Design| DesignColors::for_design(None, design, &[], &[]);
+    let swatch_of = |design: &Design| colors_of_design(design).design_swatch(design);
+
+    let plain = colors_of_design(&sapphire);
+    assert_eq!(swatch_of(&sapphire), plain.items[0].swatch_rgb());
+
+    let ColorEntry::Variant { key } = &plain.items[1].entry else {
+        panic!("sapphire's second row is a variant");
+    };
+    let behind = plain
+        .variants
+        .iter()
+        .find(|variant| variant.key == *key)
+        .expect("the variant behind row 1");
+    let mut listed = sapphire.clone();
+    listed.material.color_variant_override = Some(VariantChoice::from_variant(behind));
+    assert_eq!(swatch_of(&listed), plain.items[1].swatch_rgb());
+
+    let host = host_material(&sapphire, &[]).expect("sapphire is built in");
+    let mut editor = AxisEditor::open(&sapphire.material, Some(host.clone()), 9.0, 5.0);
+    editor.set_active_lch([40.0, 30.0, 200.0]);
+    solve_all(&mut editor);
+    let choice = editor.choice().expect("every row is solved");
+    let mut custom = sapphire;
+    custom.material.color_variant_override = Some(choice.clone());
+    assert_eq!(
+        swatch_of(&custom),
+        Some(variant_swatch(&choice, 9.0, &host))
+    );
+    assert_ne!(swatch_of(&custom), Some([0, 0, 0]));
+    custom.girdle_diameter_mm = None;
+    assert_eq!(
+        swatch_of(&custom),
+        Some(variant_swatch(&choice, 0.0, &host))
+    );
+
+    let mut triple = design_of("Diamond");
+    triple.girdle_diameter_mm = Some(9.0);
+    triple.material.body_color_override = Some([0.31, 0.07, 0.52]);
+    assert_eq!(
+        swatch_of(&triple),
+        Some(display_rgb_for_stone([0.31, 0.07, 0.52], 9.0))
+    );
+
+    let unknown = design_of("Nonesuch");
+    let mut bare = colors_of_design(&unknown);
+    assert_eq!(bare.design_swatch(&unknown), bare.items[0].swatch_rgb());
+    bare.items.clear();
+    assert_eq!(bare.design_swatch(&unknown), None);
+}
+
+/// Rows bound to a stone are refused on another one, and tuning does not unbind them.
+#[test]
+fn the_browsers_rows_belong_to_the_stone_they_were_opened_for() {
+    let design = design_of("Sapphire");
+    let host = host_material(&design, &[]).expect("sapphire is built in");
+    let subject =
+        |epoch, material| ColorSubject::new(epoch, Some(material), None, Some(&host));
+    let editor = AxisEditor::open(&design.material, Some(host.clone()), 7.0, 5.0);
+    assert_eq!(editor.refusal(&subject(1, "Sapphire")), None);
+
+    let mut editor = editor.bound_to(subject(1, "Sapphire"));
+    assert_eq!(editor.refusal(&subject(1, "Sapphire")), None);
+    assert_eq!(editor.refusal(&subject(2, "Sapphire")), Some(OTHER_DESIGN));
+    assert_eq!(
+        editor.refusal(&subject(1, "Diamond")),
+        Some(MATERIAL_CHANGED)
+    );
+    editor.set_active_lch([40.0, 30.0, 200.0]);
+    assert_eq!(editor.refusal(&subject(1, "Sapphire")), None);
 }
 
 // -- records ---------------------------------------------------------------------------
@@ -298,6 +383,38 @@ fn a_legacy_preset_on_sapphire_shows_the_legacy_note_and_diamond_does_not() {
     assert!(!colors.legacy_note);
 }
 
+/// The tiles of a pleochroic host split into their face-up color and the color across the
+/// crystal axis; a one-color host's tiles stay one solid color.
+#[test]
+fn the_tiles_split_a_pleochroic_variant() {
+    let tourmaline = DesignColors::for_design(None, &design_of("Tourmaline"), &[], &[]);
+    assert_eq!(tourmaline.across.len(), tourmaline.items.len());
+    let at = tourmaline
+        .items
+        .iter()
+        .position(|item| item.label == "Rubellite")
+        .expect("Tourmaline lists its Rubellite variant");
+    let across = tourmaline.across[at].expect("a pleochroic variant's tile splits");
+    assert_ne!(
+        Some(across),
+        tourmaline.items[at].swatch_rgb(),
+        "the Rubellite tile's across color differs from its face-up swatch"
+    );
+    assert_eq!(
+        tourmaline.across.last(),
+        Some(&None),
+        "Custom has no swatch"
+    );
+
+    let diamond = DesignColors::for_design(None, &design_of("Diamond"), &[], &[]);
+    assert_eq!(diamond.across.len(), diamond.items.len());
+    assert!(
+        diamond.across.iter().all(Option::is_none),
+        "a one-color host's tiles do not split: {:?}",
+        diamond.across
+    );
+}
+
 // -- the per-axis editor ---------------------------------------------------------------
 
 #[test]
@@ -311,7 +428,7 @@ fn the_editor_has_one_row_per_direction_of_the_host() {
     assert_eq!(sapphire.labels(), ["Along the Axis", "Across the Axis"]);
     assert_eq!(sapphire.rows().len(), 2);
     let tanzanite = open("Tanzanite");
-    assert_eq!(tanzanite.labels(), ["Alpha", "Beta", "Gamma"]);
+    assert_eq!(tanzanite.labels(), ["\u{3b1}", "\u{3b2}", "\u{3b3}"]);
     assert_eq!(tanzanite.hints().len(), 3);
     let diamond = open("Diamond");
     assert_eq!(diamond.labels(), ["Color"]);
@@ -374,7 +491,10 @@ fn a_diamond_custom_color_stays_isotropic_with_the_old_four_swatch_strip() {
     solve_all(&mut editor);
     let preview = editor.preview();
     assert_eq!(preview.swatches.len(), 4);
-    assert_eq!(preview.labels.len(), 4);
+    assert_eq!(
+        preview.labels,
+        ["3 mm", "5 mm", "10 mm", "This stone 7.0 mm"]
+    );
     let applied = editor.applied_to(&design.material).expect("an edit");
     let choice = applied.color_variant_override.expect("a variant");
     assert!(!choice.absorption.is_pleochroic);
@@ -502,141 +622,8 @@ fn convert_on_a_legacy_color_stores_a_per_axis_custom_color_without_a_slider() {
     );
 }
 
-#[test]
-fn an_untouched_apply_on_a_one_color_stone_with_a_preset_changes_nothing() {
-    let mut design = design_of("Diamond");
-    design.material.body_color_override = Some(BODY_COLOR_PRESETS[1].absorption_rgb);
-    let host = host_material(&design, &[]).expect("Diamond resolves");
-    let mut editor = AxisEditor::open(&design.material, Some(host), 7.0, 5.0);
-    solve_all(&mut editor);
-    assert!(
-        editor.applied_to(&design.material).is_none(),
-        "a preset on a one-color stone is not a loss; only a touched editor re-solves it"
-    );
-    assert!(editor.nothing_to_apply().contains("already"));
-}
+mod apply_rules;
 
-#[test]
-fn an_unsolved_editor_says_to_wait_when_apply_changes_nothing() {
-    let design = design_of("Sapphire");
-    let host = host_material(&design, &[]).expect("Sapphire resolves");
-    let editor = AxisEditor::open(&design.material, Some(host), 7.0, 5.0);
-    assert!(editor.applied_to(&design.material).is_none());
-    assert!(editor.nothing_to_apply().contains("Wait"));
-}
-
-#[test]
-fn the_badge_says_matching_until_every_row_is_solved() {
-    let design = design_of("Tanzanite");
-    let host = host_material(&design, &[]).expect("Tanzanite resolves");
-    let mut editor = AxisEditor::open(&design.material, Some(host), 7.0, 5.0);
-    assert_eq!(editor.preview().badge, MATCHING_BADGE);
-    let (row, lch) = editor.pending()[0];
-    let solve = solve_lch(lch, editor.path_mm(), &AtomicBool::new(false)).expect("solves");
-    assert!(editor.store_solve(row, solve));
-    assert!(!editor.is_ready(), "two rows are still open");
-    assert_eq!(
-        editor.preview().badge,
-        MATCHING_BADGE,
-        "the badge does not go empty between the answers"
-    );
-    solve_all(&mut editor);
-    let badge = editor.preview().badge;
-    assert!(!badge.is_empty() && badge != MATCHING_BADGE, "{badge:?}");
-}
-
-#[test]
-fn a_custom_color_and_a_saved_variant_store_the_stone_width_not_the_solver_path() {
-    let design = design_of("Sapphire");
-    let host = host_material(&design, &[]).expect("Sapphire resolves");
-    let mut editor = AxisEditor::open(&design.material, Some(host), 6.5, 9.75);
-    assert_eq!(editor.stone_width_mm().to_bits(), 6.5_f64.to_bits());
-    assert_eq!(editor.path_mm().to_bits(), 9.75_f64.to_bits());
-    editor.set_active_lch([40.0, 30.0, 250.0]);
-    solve_all(&mut editor);
-    let choice = editor.choice().expect("ready");
-    assert_eq!(choice.reference_path_mm.to_bits(), 6.5_f32.to_bits());
-    let variant = editor
-        .variant_to_save("Wide", user_key([9; 16]))
-        .expect("saves");
-    assert_eq!(variant.reference_path_mm.to_bits(), 6.5_f32.to_bits());
-}
-
-#[test]
-fn the_stone_width_of_a_design_is_its_girdle_or_seven_millimetres() {
-    let mut design = design_of("Sapphire");
-    assert_eq!(stone_width_mm(&design).to_bits(), 7.0_f64.to_bits());
-    design.girdle_diameter_mm = Some(6.5);
-    assert_eq!(stone_width_mm(&design).to_bits(), 6.5_f64.to_bits());
-    design.girdle_diameter_mm = Some(0.0);
-    assert_eq!(stone_width_mm(&design).to_bits(), 7.0_f64.to_bits());
-}
-
-#[test]
-fn a_saved_variant_goes_onto_the_design_as_one_edit() {
-    let design = design_of("Sapphire");
-    let saved = saved_uniaxial("Sapphire");
-    let applied = applied_variant(&design.material, &saved).expect("an edit");
-    let choice = applied.color_variant_override.as_ref().expect("a variant");
-    assert_eq!(choice.key, saved.key);
-    assert_eq!(choice.label, saved.label);
-    assert!(choice.absorption.is_pleochroic);
-    assert!(
-        applied_variant(&applied, &saved).is_none(),
-        "the design already uses it: no second undo step"
-    );
-    // The editor that saved it rests on what the design now stores.
-    let host = host_material(&design, &[]).expect("Sapphire resolves");
-    let mut editor = AxisEditor::open(&design.material, Some(host), 7.0, 5.0);
-    solve_all(&mut editor);
-    editor.settle();
-    assert!(editor.applied_to(&applied).is_none());
-    editor.set_active_lch([30.0, 20.0, 40.0]);
-    solve_all(&mut editor);
-    assert!(editor.applied_to(&applied).is_some());
-}
-
-#[test]
-fn a_nameless_design_gets_the_plain_list_and_no_variant() {
-    let mut design = design_of("Sapphire");
-    design.material.name = None;
-    assert!(host_material(&design, &[]).is_none());
-    let colors = DesignColors::for_design(None, &design, &[], &[]);
-    assert!(colors.host.is_none());
-    assert_eq!(
-        variant_rows(&colors),
-        0,
-        "no variant on a design with no material"
-    );
-    assert_eq!(presets(&colors), BODY_COLOR_PRESETS.len());
-    let blank = design_of("  ");
-    assert!(
-        host_material(&blank, &[]).is_none(),
-        "a blank name is no name"
-    );
-}
-
-#[test]
-fn the_cached_list_follows_the_legacy_bands_of_the_design() {
-    let triple = BODY_COLOR_PRESETS[1].absorption_rgb;
-    let mut with_triple = design_of("Sapphire");
-    with_triple.material.body_color_override = Some(triple);
-    let mut with_bands = with_triple.clone();
-    let blue = solve_lch([50.0, 30.0, 265.0], 5.0, &AtomicBool::new(false)).expect("solves");
-    with_bands.material.body_color_bands_override = Some(blue.bands);
-    let shown = DesignColors::for_design(None, &with_bands, &[], &[]);
-    assert!(
-        shown
-            .items
-            .iter()
-            .all(|item| !item.label.starts_with("Legacy:")),
-        "no Legacy row while the old bands are stored"
-    );
-    let next = DesignColors::for_design(Some(&shown), &with_triple, &[], &[]);
-    assert!(
-        next.items
-            .iter()
-            .any(|item| item.label.starts_with("Legacy:")),
-        "the triple alone shows its Legacy row, not the cached list of the banded design"
-    );
-}
+mod host_rule;
+mod material_color_recipe;
+mod zone_colors;

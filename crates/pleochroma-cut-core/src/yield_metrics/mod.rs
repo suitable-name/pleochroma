@@ -1,5 +1,5 @@
 //! binding a dimensionless design to real millimetres via the girdle
-//! diameter, and the yield/weight figures that follow from that binding.
+//! width, and the yield/weight figures that follow from that binding.
 //!
 //! # Why `mast` needed binding at all
 //!
@@ -8,11 +8,12 @@
 //! for the preform, and it is equally true of
 //! every solved tier. Carat yield -- the commercial metric a cutter actually cares
 //! about -- needs a real unit. [`mm_per_unit`] is the one anchor this crate adds:
-//! the girdle diameter is the dimension a lapidary actually measures with calipers on
+//! the girdle width is the dimension a lapidary actually measures with calipers on
 //! a finished stone, so `Design::girdle_diameter_mm` (a real, user-supplied
-//! millimetre figure) divided by the solved design's own measured
-//! [`width_axis`](pleochroma::geometry::stone_metrics::SolidMetrics::width_axis) gives
-//! millimetres per model unit. Every other real-world
+//! millimetre figure) divided by the solved design's own rotating-caliper width
+//! ([`width_caliper`](pleochroma::geometry::stone_metrics::SolidMetrics::width_caliper), the
+//! `anchor_width` of `pleochroma::render_setup`) gives millimetres per model unit. The
+//! caliper width does not change when the design is turned about its vertical axis. Every other real-world
 //! figure in this module (volume in mm^3, carat weight) is downstream of that one
 //! ratio.
 //!
@@ -50,6 +51,8 @@ mod scale;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use fit::fit_checks_run;
 pub use fit::{PreformFit, exceeds_preform};
 pub use pleochroma::geometry::stone_metrics::StoneProportions;
 pub use report::YieldReport;

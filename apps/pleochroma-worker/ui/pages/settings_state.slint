@@ -10,9 +10,11 @@ export struct AccessRowData {
     name: string,
     /// "Full administration" or "Monitor only".
     access: string,
-    /// "Today 09:12"-style text, or "Never".
+    /// "Now" while it is connected, otherwise how long ago it was seen ("5 min ago"), or "Never".
     seen: string,
     online: bool,
+    /// True for full administration: the badge style follows this fact, not the display text.
+    admin: bool,
     /// The certificate fingerprint (64 hex characters), the key of "Remove access".
     fingerprint: string,
 }
@@ -23,16 +25,23 @@ export global SettingsState {
     /// The section shown: 0 General, 1 Network, 2 Security, 3 Performance, 4 Storage, 5 Advanced.
     in-out property <int> section: 0;
     /// The last refused change, in plain words; empty when the last change worked.
-    in-out property <string> error;
-    /// True after a change that only a restart applies (ports, network, storage, certificates).
+    in property <string> error;
+    /// Counts the outcomes of a change (saved or refused). A text field that shows a refused text
+    /// goes back to the stored value when it moves.
+    in property <int> commit-seq: 0;
+    /// True while a saved setting waits for a restart of the coordinator that is shown. Derived at
+    /// every refresh from what the coordinator runs; never a flag that stays.
     in property <bool> restart-needed: false;
+    /// "Takes effect after a restart of <name>: <the settings>."; empty when nothing waits.
+    in property <string> restart-note;
     /// True while the coordinator is not running here (the restart button then reads Start).
     in property <bool> can-restart: true;
 
     // General.
     in property <string> name;
-    /// "Start with Windows (in the tray)" on Windows, "Start at login (in the tray)" elsewhere.
-    in property <string> autostart-label: "Start at login (in the tray)";
+    /// "Start with Windows (in the tray)" on Windows, "Start at login (in the tray where there is
+    /// one)" elsewhere.
+    in property <string> autostart-label: "Start at login (in the tray where there is one)";
     in property <bool> start-at-login;
     in property <bool> keep-awake;
     in property <bool> close-to-tray;
@@ -99,6 +108,10 @@ export global SettingsState {
     in property <bool> remote-admin: false;
     in property <bool> remote-admin-active: false;
     in property <[AccessRowData]> access-rows;
+    /// "Remove access" asks first: the fingerprint and the name of the computer the question is
+    /// about (empty fingerprint: closed). The dialog closes when the coordinator changes.
+    in-out property <string> remove-fp;
+    in-out property <string> remove-name;
     /// The "Create an access code" form: 0 monitor only, 1 full administration.
     in-out property <int> code-level: 0;
     in-out property <string> code-name;
@@ -112,6 +125,9 @@ export global SettingsState {
     in property <string> code-remaining: "3:00";
     in property <bool> code-copied: false;
     in property <bool> code-expired: false;
+    /// The share of the code's lifetime that is left, and the sentence about the clipboard.
+    in property <float> code-fraction: 1;
+    in property <string> code-clipboard-line;
 
     // The settings of a remote coordinator (while `ShellState.remote`): what its status shows
     // and what the signed-in access level may change.
@@ -162,7 +178,7 @@ export global SettingsState {
     callback copy-code();
     /// The code dialog's "Close": the unused code is cancelled.
     callback close-code();
-    /// "Remove access" on a row: the fingerprint.
+    /// "Remove access" was confirmed: the fingerprint.
     callback remove-access(string);
     /// A switch of the remote coordinator's settings: the key (`allow_pairing`, `discovery`).
     callback remote-set-bool(string, bool);

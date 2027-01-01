@@ -17,8 +17,6 @@ pub fn jump_to(state: &mut AppState, position: usize) -> Result<bool, String> {
         Ok(value) => value.change,
         Err(error) => error.change,
     };
-    // The catalogue follows the history even when the replay stopped part-way.
-    let recipes = crate::recipe_steps::sync(state);
     if let Some(change) = change {
         state.selected_tier = state
             .selected_tier
@@ -46,8 +44,6 @@ pub fn jump_to(state: &mut AppState, position: usize) -> Result<bool, String> {
         if outcome.as_ref().is_ok_and(|value| value.finish_only) {
             crate::deep_solve::keep_current(state, held.as_ref());
         }
-    } else if recipes {
-        state.operations.invalidate();
     }
     outcome
         .map(|value| value.change.is_some())

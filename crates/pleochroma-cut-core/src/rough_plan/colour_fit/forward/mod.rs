@@ -33,8 +33,8 @@
 //!
 //! Per view: `pixels * (1 + 2 + 4 * 4 + 16 + 4 * traced_bins)` bytes of per-pixel data plus
 //! `4 * (n_zones + 1)` bytes per record (the lengths of the zones in use and the weight, stored
-//! flat: 8 bytes for a uniform stone, 12 for a bicolour one, 24 for four shaped zones), plus
-//! 3 bytes per record of colour codes when the panel is not grey (see "Light model"; a view with
+//! flat: 8 bytes for a uniform stone, 12 for a bicolor one, 24 for four shaped zones), plus
+//! 3 bytes per record of color codes when the panel is not grey (see "Light model"; a view with
 //! a grey light stores none). The number of records is at most
 //! `pixels * traced_bins * max_records`; polished pixels need 1 to 3
 //! records per bin, frosted ones use the budget. Dispersion is **not** traced by default
@@ -42,8 +42,8 @@
 //! which moves a 10 mm leg by 0.02 mm, far below the compression tolerance, so one bin at the
 //! d-line index is the right default and divides records and trace time by `bins`. For 8 views
 //! of 60 000 pixels, 16 records and a uniform stone, one bin, that is at most 61 MB of records
-//! with a grey light and 84 MB with a coloured one (11 bytes per record);
-//! tracing 8 bins with four zones is the 1.5 GB worst case (1.7 GB coloured). The assembly of a
+//! with a grey light and 84 MB with a colored one (11 bytes per record);
+//! tracing 8 bins with four zones is the 1.5 GB worst case (1.7 GB colored). The assembly of a
 //! view holds the views' chunk outputs and the view's record store at the same time (about twice
 //! the view's records at the peak), views being assembled one after the other. Records are kept
 //! per view, so a caller short of memory traces a subset of views per call and keeps what it
@@ -73,7 +73,7 @@
 //!
 //! # Light model
 //!
-//! The exit-light ratio is kept per colour channel: the white frame stores three levels
+//! The exit-light ratio is kept per color channel: the white frame stores three levels
 //! per cell ([`WhiteFrame::from_corrected`] divides channel by channel), and an exit ray's light
 //! is `level_c(exit point) / level_c(own pixel)` for each channel `c`, as the transmittance images
 //! divide. An edge-lit LED panel is bluer at its edges, which a grey ratio would turn into a
@@ -88,22 +88,24 @@
 //!   within **0.16 percent** of the traced one (`CHROMA_MAX_REL_ERROR`). The quantisation is a
 //!   pure function of the record, so the result is bitwise the same for any thread count.
 //! - A channel outside that range (the exit light more than 1.5 times, or less than 1/1.5 of
-//!   the channel mean, as the own pixel's colour) is clamped to it and the exit is **flagged**
+//!   the channel mean, as the own pixel's color) is clamped to it and the exit is **flagged**
 //!   like light from a place the camera never saw, so such pixels are counted towards
 //!   `flagged_limit` instead of being silently biased. A real panel varies by tens of percent
 //!   at most.
 //! - Compression keeps the weight of every channel: a cluster's factors are the
 //!   weight-averaged factors of its members.
-//! - A view whose codes are all 127 (a grey panel, the uniform surround, a frame whose colour
+//! - A view whose codes are all 127 (a grey panel, the uniform surround, a frame whose color
 //!   varies by less than the quantisation) stores none and evaluates with exactly the arithmetic
-//!   of the grey model, so a grey panel costs nothing extra. A coloured one costs 3 bytes per
+//!   of the grey model, so a grey panel costs nothing extra. A colored one costs 3 bytes per
 //!   record, 8 to 11 bytes for a uniform stone.
 //!
 //! The Monte-Carlo statistics (`mc_mean`, `mc_mean_clear` and their variances) and the
 //! convergence test are about the scalar weight, i.e. the channel mean of the light: for a
-//! coloured panel the clear prediction of channel `c` is `mc_mean_clear` times the record-weighted
-//! mean factor of that channel, which differs from 1 by the panel's colour change (a few percent
-//! at most); the solver uses them only to weight pixels.
+//! colored panel the clear prediction of channel `c` is `mc_mean_clear` times the record-weighted
+//! mean factor of that channel, which differs from 1 by the panel's color change. Every stored
+//! factor lies in the codec range `1 / 1.5 ..= 1.5`, so the mean does too (a hard bound, not a
+//! measured one); a real panel changes it by a few percent. The solver uses them only to weight
+//! pixels.
 //!
 //! # Cost estimate (not measured)
 //!
@@ -120,25 +122,30 @@ mod evaluate;
 mod lighting;
 mod parallel;
 mod records;
-mod rng;
+pub mod rng;
 mod surface;
 mod trace;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_rig;
+#[cfg(test)]
 mod tests_more;
 
 use std::{fmt, path::Path, sync::atomic::AtomicBool};
 
-use pleochroma::optics::{
-    dispersion::DispersionModel,
-    materials::GemMaterial,
-    zoning::{MAX_ZONES, ZoneKernel, ZonedAbsorption, ZoningError},
+use pleochroma::{
+    cast::f64_to_f32,
+    optics::{
+        dispersion::DispersionModel,
+        materials::GemMaterial,
+        zoning::{MAX_ZONES, ZoneKernel, ZonedAbsorption, ZoningError},
+    },
 };
 
 pub use evaluate::{
-    PixelJacobian, SpectralModel, ViewPrediction, evaluate, fold_pixel_jacobian,
+    FoldPlan, PixelJacobian, SpectralModel, ViewPrediction, evaluate, fold_pixel_jacobian,
     for_each_pixel_jacobian, for_each_pixel_jacobian_in_view,
 };
 pub use lighting::{ExitLight, LightModel, PanelGeom, RigLighting, WhiteFrame};
@@ -158,7 +165,7 @@ use crate::rough_plan::{
 };
 use assemble::{ChunkOut, assemble_views, plan_chunks, trace_chunk};
 use parallel::run_indexed;
-use trace::{TraceCtx, Transform, view_frames};
+use trace::{TraceCtx, view_frames};
 
 /// Why a trace could not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,15 +248,12 @@ impl StoneIndex {
 
     /// The index at `lambda_nm`; `rig_n` is the profile's stone index.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the dispersion model takes f32 wavelengths; 380..780 nm is exact enough"
-    )]
     pub fn n_at(&self, rig_n: f64, lambda_nm: f64) -> f64 {
         match self {
             Self::Rig => rig_n,
             Self::Constant(n) => *n,
-            Self::Dispersion(model) => f64::from(model.evaluate(lambda_nm as f32)).max(1.0),
+            // The dispersion model takes f32 wavelengths; 380..780 nm is exact enough.
+            Self::Dispersion(model) => f64::from(model.evaluate(f64_to_f32(lambda_nm))).max(1.0),
         }
     }
 }
@@ -574,12 +578,13 @@ pub fn trace_rig(
     for (i, shell) in input.inclusions.iter().enumerate() {
         inclusions.push(shell.mesh().map_err(|e| ForwardError::BadInclusion(i, e))?);
     }
-    let scene = Scene::new(input.mesh, &input.rig.rig, input.alignment);
+    let scene = Scene::try_new(input.mesh, &input.rig.rig, input.alignment)
+        .map_err(ForwardError::BadRig)?;
     let n_zones = 1 + input.zones.map_or(0, |z| z.zones.len().min(MAX_ZONES));
     let requested: Vec<usize> = input.views.iter().map(|v| v.view).collect();
     let ctx = TraceCtx {
         scene,
-        transform: Transform::new(&input.alignment),
+        transform: input.alignment.frame(),
         frames: view_frames(&input.rig.rig, &input.rig.lighting, &requested),
         lighting: &input.rig.lighting,
         surfaces: input.surfaces,
@@ -587,7 +592,7 @@ pub fn trace_rig(
         kernel: input.zones.map(ZoneKernel::new),
         inclusions,
         opts,
-        eps: 1e-7 * scene.mesh_scale(),
+        eps: scene.mesh().ray_eps(),
         traced_bins,
         n_zones,
     };

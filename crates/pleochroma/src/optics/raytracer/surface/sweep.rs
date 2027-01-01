@@ -111,12 +111,9 @@ impl FacetingMachine {
     /// The scratch angle at the middle of the sweep: what a cutter who holds the stone still
     /// ("No Sweep") polishes with.
     #[must_use]
-    #[expect(
-        clippy::manual_midpoint,
-        reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-    )]
     pub fn nominal_angle_deg(&self) -> f32 {
-        self.angle_at_radius_deg(0.5 * (self.sweep.inner_mm + self.sweep.outer_mm))
+        let span_sum = self.sweep.inner_mm + self.sweep.outer_mm;
+        self.angle_at_radius_deg(0.5 * span_sum)
     }
 
     /// The scratch angle of a sample: `u` in `[0, 1)` picks the contact radius uniformly over the

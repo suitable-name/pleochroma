@@ -1,9 +1,11 @@
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { JobCopyModel } from "../../models/job_copy.slint";
-import { EditorModel } from "../../models/editor.slint";
 import { TipButton } from "../compact_controls.slint";
 import { IconButton } from "../icon_button.slint";
+import { TipBox } from "../tip_box.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // One row of the checklist: a material with a check box. The material of the source job is
 // greyed and marked "this job"; it cannot be ticked.
@@ -11,40 +13,26 @@ component MaterialRow inherits Rectangle {
     in property <string> name;
     in property <bool> ticked;
     in property <bool> is_source;
+    // The copies of the ticked materials are being made: the ticks are the run's frozen set, so
+    // the row shows them but cannot change them.
+    in property <bool> locked: false;
+    property <bool> interactive: !root.is_source && !root.locked;
     callback chosen();
 
     height: 34px;
     border-radius: Theme.radius-sm;
-    border-width: 1px;
-    border-color: root.is_source ? Theme.border-subtle
-        : (root.ticked || row_focus.has-focus ? Theme.accent-cyan : Theme.border-subtle);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover
+        : (root.ticked && !root.is_source ? Theme.accent-cyan : Theme.border-subtle);
     background: root.is_source ? transparent
-        : (row_touch.has-hover ? Theme.surface-raised : Theme.surface-sunken);
+        : (press.has_hover ? Theme.surface-raised : Theme.surface-sunken);
     accessible-role: AccessibleRole.checkbox;
     accessible-label: root.is_source ? root.name + ", this job" : root.name;
+    accessible-description: press.said;
+    accessible-checkable: true;
     accessible-checked: root.ticked;
-    accessible-enabled: !root.is_source;
-    accessible-action-default => { if !root.is_source { root.chosen(); } }
-
-    row_focus := FocusScope {
-        enabled: !root.is_source;
-        key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return {
-                root.chosen();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    row_touch := TouchArea {
-        enabled: !root.is_source;
-        mouse-cursor: root.is_source ? MouseCursor.default : MouseCursor.pointer;
-        clicked => {
-            row_focus.focus();
-            root.chosen();
-        }
-    }
+    accessible-enabled: root.interactive;
+    accessible-action-default => { if root.interactive { root.chosen(); } }
 
     HorizontalLayout {
         padding-left: 8px;
@@ -82,6 +70,7 @@ component MaterialRow inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
             min-width: 0px;
+            accessible-role: AccessibleRole.none;
         }
 
         if root.is_source: Text {
@@ -89,7 +78,16 @@ component MaterialRow inherits Rectangle {
             font-size: 11px;
             color: Theme.text-muted;
             vertical-alignment: center;
+            accessible-role: AccessibleRole.none;
         }
+    }
+
+    press := KitPress {
+        enabled: root.interactive;
+        takes_click: true;
+        hint: "Tick this material to copy the job to it.";
+        reason: root.is_source ? "This job has this material already." : "The copies are being made.";
+        pressed => { root.chosen(); }
     }
 }
 
@@ -97,20 +95,13 @@ component MaterialRow inherits Rectangle {
 // `components/app/global_dialogs.slint` while `JobCopyModel.open`. It names the source job, lists
 // the materials to tick (with a search field), says what each copy resets, and lists the new jobs
 // with their own file names. The header and the footer (Cancel, Copy) stay in place; the body
-// scrolls, and the checklist has a capped height, so the footer shows at 640 x 480. While a tilt
-// video's copies are being made the Copy button reads "Measuring... 2 of 3" and Cancel stops
+// scrolls, and the checklist has a capped height, so the footer shows at the smallest window.
+// While a tilt video's copies are being made the Copy button reads "Measuring... 2 of 3" and Cancel stops
 // before the next copy.
-export component CopyMaterialsDialog inherits Rectangle {
-    background: Theme.overlay-backdrop;
-
-    // A click on the backdrop closes the dialog, except while copies are being made.
-    TouchArea {
-        clicked => {
-            if !JobCopyModel.busy {
-                JobCopyModel.cancel();
-            }
-        }
-    }
+export component CopyMaterialsDialog inherits ModalScope {
+    title: "Copy to Materials";
+    closes_outside: !JobCopyModel.busy;
+    dismissed => { JobCopyModel.cancel(); }
 
     Rectangle {
         width: min(480px, parent.width - 24px);
@@ -123,8 +114,7 @@ export component CopyMaterialsDialog inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        // Swallows clicks so they never reach the backdrop's TouchArea.
-        TouchArea {}
+        Shield {}
 
         VerticalLayout {
             // Fixed header.
@@ -144,7 +134,9 @@ export component CopyMaterialsDialog inherits Rectangle {
                     }
                     IconButton {
                         icon: @image-url("../../icons/close.svg");
-                        hint: "Close this dialog and copy nothing.";
+                        hint: JobCopyModel.busy
+                            ? "Stop after the copy that is being made. The copies already made stay in the queue."
+                            : "Close this dialog and copy nothing.";
                         width: 26px;
                         height: 26px;
                         y: (parent.height - self.height) / 2;
@@ -198,20 +190,22 @@ export component CopyMaterialsDialog inherits Rectangle {
                         color: Theme.text-secondary;
                         accessible-role: AccessibleRole.text;
                     }
-                    LineEdit {
-                        text <=> JobCopyModel.query;
-                        placeholder-text: "Search materials";
-                        accessible-label: "Search Materials";
-                        accessible-description: "Narrows the list of materials below.";
-                        font-size: 12px;
-                        enabled: !JobCopyModel.busy;
-                        edited(text) => { JobCopyModel.query_changed(text); }
-                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
+                    TipBox {
+                        hint: "Narrow the list to the materials whose name contains this text.";
+                        LineEdit {
+                            text <=> JobCopyModel.query;
+                            placeholder-text: "Search materials";
+                            accessible-label: "Search Materials";
+                            accessible-description: "Narrow the list to the materials whose name contains this text.";
+                            font-size: 12px;
+                            enabled: !JobCopyModel.busy;
+                            edited(text) => { JobCopyModel.query_changed(text); }
+                        }
                     }
 
                     // The checklist has a capped height and scrolls by itself.
                     Rectangle {
-                        height: JobCopyModel.choice_names.length == 0
+                        height: JobCopyModel.choices.length == 0
                             ? 36px
                             : min(checklist.preferred-height + 2px, 190px);
                         accessible-role: AccessibleRole.list;
@@ -222,16 +216,17 @@ export component CopyMaterialsDialog inherits Rectangle {
                                 alignment: start;
                                 spacing: 4px;
                                 padding-right: 2px;
-                                for name[index] in JobCopyModel.choice_names: MaterialRow {
-                                    name: name;
-                                    ticked: JobCopyModel.choice_ticked[index];
-                                    is_source: name == JobCopyModel.source_material;
-                                    chosen => { JobCopyModel.toggle(name); }
+                                for choice in JobCopyModel.choices: MaterialRow {
+                                    name: choice.name;
+                                    ticked: choice.ticked;
+                                    is_source: choice.name == JobCopyModel.source_material;
+                                    locked: JobCopyModel.busy;
+                                    chosen => { JobCopyModel.toggle(choice.name); }
                                 }
                             }
                         }
 
-                        if JobCopyModel.choice_names.length == 0: Text {
+                        if JobCopyModel.choices.length == 0: Text {
                             text: JobCopyModel.materials.length == 0
                                 ? "No materials are available."
                                 : "No material matches \"" + JobCopyModel.query + "\".";
@@ -265,11 +260,12 @@ export component CopyMaterialsDialog inherits Rectangle {
                     }
 
                     Text {
-                        text: JobCopyModel.preview.length == 0
+                        // The ticks, not the preview: they are right before the preview lands.
+                        text: JobCopyModel.picked.length == 0
                             ? "Tick a material to copy this job to it."
-                            : (JobCopyModel.preview.length == 1
+                            : (JobCopyModel.picked.length == 1
                                 ? "1 new job, queued after this one"
-                                : JobCopyModel.preview.length + " new jobs, queued after this one");
+                                : JobCopyModel.picked.length + " new jobs, queued after this one");
                         font-size: 12px;
                         font-weight: 700;
                         color: Theme.accent-cyan;

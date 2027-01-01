@@ -73,53 +73,59 @@ pub struct CrystalLengthFit {
     pub elongation: f64,
 }
 
-/// The eigenvalues (descending) and unit eigenvectors of the symmetric matrix `m`, by Jacobi
-/// rotations (fixed sweeps, no randomness: the same input gives the same answer).
-#[expect(
-    clippy::many_single_char_names,
-    reason = "the Jacobi rotation's textbook names and fixed deterministic sweep order"
-)]
-fn eigen_symmetric(m: [[f64; 3]; 3]) -> ([f64; 3], [DVec3; 3]) {
-    let mut a = m;
-    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let scale = (a[0][0].abs() + a[1][1].abs() + a[2][2].abs()).max(f64::MIN_POSITIVE);
+/// The eigenvalues (descending) and unit eigenvectors of the symmetric matrix `source`, by
+/// Jacobi rotations (fixed sweeps, no randomness: the same input gives the same answer).
+fn eigen_symmetric(source: [[f64; 3]; 3]) -> ([f64; 3], [DVec3; 3]) {
+    let mut matrix = source;
+    let mut vectors = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let scale =
+        (matrix[0][0].abs() + matrix[1][1].abs() + matrix[2][2].abs()).max(f64::MIN_POSITIVE);
     for _ in 0..64 {
-        let (mut p, mut q, mut big) = (0, 1, a[0][1].abs());
-        if a[0][2].abs() > big {
-            (p, q, big) = (0, 2, a[0][2].abs());
+        let (mut row_p, mut row_q, mut largest) = (0, 1, matrix[0][1].abs());
+        if matrix[0][2].abs() > largest {
+            (row_p, row_q, largest) = (0, 2, matrix[0][2].abs());
         }
-        if a[1][2].abs() > big {
-            (p, q, big) = (1, 2, a[1][2].abs());
+        if matrix[1][2].abs() > largest {
+            (row_p, row_q, largest) = (1, 2, matrix[1][2].abs());
         }
-        if big <= 1e-15 * scale {
+        if largest <= 1e-15 * scale {
             break;
         }
-        let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-        let t = theta.signum() / (theta.abs() + theta.mul_add(theta, 1.0).sqrt());
-        let c = 1.0 / t.mul_add(t, 1.0).sqrt();
-        let s = t * c;
-        let (app, aqq, apq) = (a[p][p], a[q][q], a[p][q]);
-        a[p][p] = t.mul_add(-apq, app);
-        a[q][q] = t.mul_add(apq, aqq);
-        a[p][q] = 0.0;
-        a[q][p] = 0.0;
-        let r = 3 - p - q;
-        let (arp, arq) = (a[r][p], a[r][q]);
-        a[r][p] = s.mul_add(-arq, c * arp);
-        a[p][r] = a[r][p];
-        a[r][q] = c.mul_add(arq, s * arp);
-        a[q][r] = a[r][q];
-        for row in &mut v {
-            let (vp, vq) = (row[p], row[q]);
-            row[p] = s.mul_add(-vq, c * vp);
-            row[q] = c.mul_add(vq, s * vp);
+        let theta = (matrix[row_q][row_q] - matrix[row_p][row_p]) / (2.0 * matrix[row_p][row_q]);
+        let tangent = theta.signum() / (theta.abs() + theta.mul_add(theta, 1.0).sqrt());
+        let cosine = 1.0 / tangent.mul_add(tangent, 1.0).sqrt();
+        let sine = tangent * cosine;
+        let (app, aqq, apq) = (
+            matrix[row_p][row_p],
+            matrix[row_q][row_q],
+            matrix[row_p][row_q],
+        );
+        matrix[row_p][row_p] = tangent.mul_add(-apq, app);
+        matrix[row_q][row_q] = tangent.mul_add(apq, aqq);
+        matrix[row_p][row_q] = 0.0;
+        matrix[row_q][row_p] = 0.0;
+        let other = 3 - row_p - row_q;
+        let (arp, arq) = (matrix[other][row_p], matrix[other][row_q]);
+        matrix[other][row_p] = sine.mul_add(-arq, cosine * arp);
+        matrix[row_p][other] = matrix[other][row_p];
+        matrix[other][row_q] = cosine.mul_add(arq, sine * arp);
+        matrix[row_q][other] = matrix[other][row_q];
+        for row in &mut vectors {
+            let (vp, vq) = (row[row_p], row[row_q]);
+            row[row_p] = sine.mul_add(-vq, cosine * vp);
+            row[row_q] = cosine.mul_add(vq, sine * vp);
         }
     }
     let mut pairs: Vec<(f64, DVec3)> = (0..3)
-        .map(|i| (a[i][i], DVec3::new(v[0][i], v[1][i], v[2][i])))
+        .map(|index| {
+            (
+                matrix[index][index],
+                DVec3::new(vectors[0][index], vectors[1][index], vectors[2][index]),
+            )
+        })
         .collect();
     // Descending by eigenvalue; equal values keep their order (a stable sort).
-    pairs.sort_by(|x, y| y.0.total_cmp(&x.0));
+    pairs.sort_by(|left, right| right.0.total_cmp(&left.0));
     (
         [pairs[0].0, pairs[1].0, pairs[2].0],
         [pairs[0].1, pairs[1].1, pairs[2].1],

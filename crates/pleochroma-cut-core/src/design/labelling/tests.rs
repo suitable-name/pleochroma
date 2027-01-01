@@ -31,6 +31,32 @@ fn design(tiers: Vec<ConstraintTier>) -> Design {
     )
 }
 
+#[test]
+fn a_tier_in_a_sentence_is_its_number_then_its_shown_name() {
+    let design = design(vec![
+        pinned("Girdle", 90.0),
+        pinned("", -41.0),
+        pinned("3", 35.0),
+    ]);
+    let shown = design.shown_tier_names();
+    assert_eq!(shown, ["Girdle", "P1", "C1"]);
+    for (index, expected) in ["tier 1 (Girdle)", "tier 2 (P1)", "tier 3 (C1)"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(design.shown_tier_name(index), shown[index]);
+        assert_eq!(design.flat_tier_in_sentence(index), expected);
+        assert_eq!(tier_in_sentence(index + 1, &shown[index]), expected);
+    }
+    assert_eq!(design.flat_tier_in_sentence_with(&[], 0), "tier 1 (Girdle)");
+    assert_eq!(design.flat_tier_in_sentence_with(&[], 1), "tier 2");
+    assert_eq!(design.flat_tier_in_sentence(9), "tier 10");
+    assert_eq!(
+        design.flat_tier_in_sentence(usize::MAX),
+        format!("tier {}", usize::MAX)
+    );
+}
+
 fn concave(name: &str, angle_deg: f64) -> ConcaveTier {
     ConcaveTier {
         name: name.to_owned(),

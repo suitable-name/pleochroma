@@ -6,8 +6,8 @@ use super::*;
 use crate::geometry::cuts::StandardGemCuts;
 
 /// Six axis-aligned half-space planes bounding a cube of the given half-extent
-/// centered on the origin. `GpuFacetPlane::new` requires `d < 0`, so `d =
-/// -half_extent`.
+/// centered on the origin. A plane with the origin inside has `d < 0` (the convention
+/// `GpuFacetPlane::try_new` states), so `d = -half_extent`.
 fn cube_planes(half_extent: f32) -> Vec<GpuFacetPlane> {
     vec![
         GpuFacetPlane::new(Vec3::X, -half_extent),
@@ -86,6 +86,26 @@ fn assert_closed_manifold(hull: &GemPolyhedron) {
 }
 
 #[test]
+fn cube_radius_and_silhouette_are_checked_at_exponent_limits() {
+    for half_extent in [f32::from_bits(1), f32::MIN_POSITIVE, 1.0, 1.0e38] {
+        let hull =
+            GemPolyhedron::from_planes(cube_planes(half_extent)).expect("representable cube");
+        let expected = 3.0_f64.sqrt() * f64::from(half_extent);
+        assert_eq!(hull.bounding_radius, f64_to_f32(expected));
+        let corners = hull.girdle_outline();
+        assert_eq!(corners.len(), 4);
+        for corner in corners {
+            assert_eq!(corner.x.abs(), half_extent);
+            assert_eq!(corner.z.abs(), half_extent);
+        }
+    }
+    assert!(matches!(
+        GemPolyhedron::from_planes(cube_planes(2.0e38)),
+        Err(BrepError::NonFiniteBoundingRadius { radius }) if radius > f64::from(f32::MAX)
+    ));
+}
+
+#[test]
 fn from_planes_cube_has_expected_topology() {
     let hull = GemPolyhedron::from_planes(cube_planes(1.0)).expect("unit cube must reconstruct");
     assert_eq!(hull.vertices.len(), 8);
@@ -142,17 +162,22 @@ fn from_planes_round_brilliant_still_reconstructs_with_f64_solve() {
     }
 }
 
-/// Golden [`output_hash`] of `standard_round_brilliant()`. Pinned on x86-64 Windows
-/// only, and compared only there (the constant and the exact-hash assertion are both
-/// gated on that target). The reconstruction itself is IEEE-exact (the SIMD triple
+/// Golden [`output_hash`] of `standard_round_brilliant()`. Pinned on x86-64 Linux with
+/// glibc, and compared only there. The reconstruction itself is IEEE-exact (the SIMD triple
 /// solve is bit-identical to the scalar `glam` sequence, and `atan2` only orders ring
 /// vertices, never enters an output value), but the input planes come from `f32`
 /// `sin`/`cos` in the platform's libm, so other targets may differ by libm rounding.
 /// There `srb_reconstruction_satisfies_its_structural_invariants` checks the
 /// target-independent properties instead. A change here on the pinned platform means
 /// the reconstruction's output bits changed: review the change, then re-pin.
-#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
 const SRB_OUTPUT_HASH: u64 = 0x59e3_e00f_6504_40ce;
+
+/// Whether this build runs on the platform [`SRB_OUTPUT_HASH`] is recorded on.
+const PINNED_PLATFORM: bool = cfg!(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_arch = "x86_64"
+));
 
 #[test]
 fn from_planes_is_bitwise_deterministic() {
@@ -168,12 +193,16 @@ fn from_planes_is_bitwise_deterministic() {
             hashes.iter().all(|&h| h == hashes[0]),
             "{label}: output bits differ between calls: {hashes:x?}"
         );
-        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-        if label == "srb" {
+        if PINNED_PLATFORM && label == "srb" {
             assert_eq!(
-                hashes[0], SRB_OUTPUT_HASH,
-                "SRB output hash moved: got {:#018x}",
-                hashes[0]
+                hashes[0],
+                SRB_OUTPUT_HASH,
+                "SRB output hash moved; record it as\nconst SRB_OUTPUT_HASH: u64 = \
+                 0x{:04x}_{:04x}_{:04x}_{:04x};",
+                hashes[0] >> 48,
+                (hashes[0] >> 32) & 0xffff,
+                (hashes[0] >> 16) & 0xffff,
+                hashes[0] & 0xffff
             );
         }
     }
@@ -350,6 +379,30 @@ fn origin_near_a_facet_still_reconstructs() {
     }
     let hull = GemPolyhedron::from_planes(srb).expect("SRB with a low table must reconstruct");
     assert_closed_manifold(&hull);
+}
+
+/// A mesh count that does not fit the index or Euler integer is a typed resource limit,
+/// not a panic; counts that fit pass through unchanged.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn out_of_range_mesh_counts_are_resource_limits_not_panics() {
+    use super::helpers::{narrow_u32, widen_i64};
+
+    let too_big = u32::MAX as usize + 1;
+    assert_eq!(narrow_u32(7, "vertex indexing"), Ok(7));
+    assert_eq!(
+        narrow_u32(too_big, "vertex indexing"),
+        Err(BrepError::ResourceLimit {
+            phase: "vertex indexing"
+        })
+    );
+    assert_eq!(widen_i64(7, "Euler count"), Ok(7));
+    assert_eq!(
+        widen_i64(usize::MAX, "Euler count"),
+        Err(BrepError::ResourceLimit {
+            phase: "Euler count"
+        })
+    );
 }
 
 #[test]
@@ -559,6 +612,8 @@ fn output_vertices_reports_a_vertex_that_leaves_f32_range() {
     );
 }
 
+/// `from_planes` refuses a list above `MAX_PLANES` with `TooManyPlanes`, before the
+/// quadratic coincidence test and the cubic triple walk.
 #[test]
 fn a_plane_list_above_the_limit_is_refused_before_any_cubic_work() {
     let planes = fibonacci_sphere(MAX_PLANES + 1);

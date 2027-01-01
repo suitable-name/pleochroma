@@ -10,6 +10,7 @@ use super::{
 use crate::gui::library::local::helpers::test_support::{
     VALID_ASC, open_temp_db, temp_db_path_for_test, temp_dir_for_test,
 };
+use pleochroma_formats::asc::hostile_inputs::HOSTILE_ASC;
 use pleochroma_vault::{db::sqlite::Database, local, model::filter::RangeFilter};
 use std::sync::{Arc, Mutex};
 
@@ -43,83 +44,10 @@ fn perf_probe_single_file_parse_and_measure_cost() {
 // `PLEOCHROMA_SCRATCH_DB=C:\path\to\scratch.sqlite cargo test -p pleochroma-cut --lib \
 //  -- --ignored --nocapture manual_import`
 
-/// The 17 adversarial inputs of `pleochroma_formats`' `asc::tests::adversarial`, copied as
-/// importable files. That module is `#[cfg(test)]` in its crate and not reachable from here.
-const ADVERSARIAL_ASC_INPUTS: &[(&str, &str)] = &[
-    (
-        "adversarial_01_bom_crlf.asc",
-        "\u{feff}GemCad 5.0\r\ng 96 0.0\r\ny 8 y\r\nI 1.54\r\na 41 0.5 0 12\r\n",
-    ),
-    (
-        "adversarial_02_nan_inf.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na NaN inf 0 12\n",
-    ),
-    (
-        "adversarial_03_garbage_index.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na 41 0.5 1 2 x3 4\n",
-    ),
-    (
-        "adversarial_04_comma_index.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na 41 0.5 1 2,5 4\n",
-    ),
-    (
-        "adversarial_05_trailing_text.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na 41 0.5 0 12\nDesigned 1999 by X\n",
-    ),
-    (
-        "adversarial_06_symmetry_zero.asc",
-        "GemCad 5.0\ng 96 0.0\ny 0 n\nI 1.54\na 41 0.5 0\n",
-    ),
-    (
-        "adversarial_07_ri_negative.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 n\nI -1\na 41 0.5 0\n",
-    ),
-    (
-        "adversarial_08_index_out_of_range.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na 41 0.5 96 200 -5\n",
-    ),
-    (
-        "adversarial_09_comma_decimal_angle.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na 41,5 0,5 0\n",
-    ),
-    (
-        "adversarial_10_lone_cr.asc",
-        "GemCad 5.0\rg 96 0.0\ry 8 y\rI 1.54\ra 41 0.5 0\r",
-    ),
-    (
-        "adversarial_11_trailing_n.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na 41 0.5 0 n\n",
-    ),
-    (
-        "adversarial_12_empty_notes.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na 41 0.5 G\n",
-    ),
-    (
-        "adversarial_13_empty_tier.asc",
-        "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na\n",
-    ),
-    (
-        "adversarial_14_gear_nan.asc",
-        "GemCad 5.0\ng NaN 0\ny 8 y\nI 1.5\na 1 1\n",
-    ),
-    (
-        "adversarial_15_gear_angle_nan.asc",
-        "GemCad 5.0\ng 96 NaN\ny 8 y\nI 1.5\na 1 1\n",
-    ),
-    (
-        "adversarial_16_ri_nan.asc",
-        "GemCad 5.0\ng 96 0\ny 8 y\nI NaN\na 1 1\n",
-    ),
-    (
-        "adversarial_17_duplicate_gear.asc",
-        "GemCad 5.0\ng 96 0\ng 64 0\ny 8 y\nI 1.5\na 1 1 0\n",
-    ),
-];
-
-/// Writes every `(name, content)` pair in `files` into `dir`.
-fn write_named_files(dir: &std::path::Path, files: &[(&str, &str)]) {
-    for (name, content) in files {
-        std::fs::write(dir.join(name), content)
+/// Writes every hostile input of the reader's tests into `dir`, as `<name>.asc`.
+fn write_hostile_files(dir: &std::path::Path) {
+    for (name, content) in HOSTILE_ASC {
+        std::fs::write(dir.join(format!("{name}.asc")), content)
             .unwrap_or_else(|e| panic!("write manual-probe fixture '{name}': {e}"));
     }
 }
@@ -162,7 +90,7 @@ fn write_catalogue_derived_corpus(db: &Arc<Mutex<Database>>, dir: &std::path::Pa
             continue;
         };
         std::fs::write(dir.join(format!("catalogue_entry_{}.asc", item.id)), text)
-            .unwrap_or_else(|e| panic!("write catalogue-derived corpus file: {e}"));
+            .unwrap_or_else(|e| panic!("write catalog-derived corpus file: {e}"));
         written += 1;
     }
     written
@@ -221,16 +149,16 @@ fn write_design_pairs(dir: &std::path::Path) {
 #[ignore = "manual: needs a real-layout scratch catalog named by PLEOCHROMA_SCRATCH_DB"]
 fn manual_import_stress_against_the_migrated_scratch_catalogue() {
     let Ok(scratch_path) = std::env::var("PLEOCHROMA_SCRATCH_DB") else {
-        eprintln!(
-            "skipping manual_import_stress_against_the_migrated_scratch_catalogue: \
-             PLEOCHROMA_SCRATCH_DB is not set"
+        pleochroma_cut_test_support::skip::report(
+            "manual_import_stress_against_the_migrated_scratch_catalogue",
+            "PLEOCHROMA_SCRATCH_DB is not set",
         );
         return;
     };
     if !std::path::Path::new(&scratch_path).is_file() {
-        eprintln!(
-            "skipping manual_import_stress_against_the_migrated_scratch_catalogue: \
-             '{scratch_path}' does not exist"
+        pleochroma_cut_test_support::skip::report(
+            "manual_import_stress_against_the_migrated_scratch_catalogue",
+            "the scratch catalog does not exist",
         );
         return;
     }
@@ -239,11 +167,11 @@ fn manual_import_stress_against_the_migrated_scratch_catalogue() {
     std::fs::copy(&scratch_path, &db_path)
         .unwrap_or_else(|e| panic!("copy the scratch catalog to a scratch temp file: {e}"));
     // `Database::new` runs every migration against this copy.
-    let db = open_temp_db(&db_path);
+    let db = open_temp_db(db_path);
 
     let corpus_dir = temp_dir_for_test("scratch_corpus");
     let catalogue_written = write_catalogue_derived_corpus(&db, &corpus_dir);
-    write_named_files(&corpus_dir, ADVERSARIAL_ASC_INPUTS);
+    write_hostile_files(&corpus_dir);
     write_design_pairs(&corpus_dir);
     std::fs::write(corpus_dir.join("garbage_design.asc"), VALID_ASC)
         .expect("write garbage_design.asc");
@@ -255,10 +183,10 @@ fn manual_import_stress_against_the_migrated_scratch_catalogue() {
     std::fs::write(corpus_dir.join("zero_byte.asc"), []).expect("write zero_byte.asc");
 
     eprintln!(
-        "manual scratch-catalogue import stress: {catalogue_written} catalogue-derived .asc + \
+        "manual scratch-catalog import stress: {catalogue_written} catalog-derived .asc + \
          {} adversarial inputs + 2 template design pairs + 1 garbage design file + 1 zero-byte file, \
          corpus at {}",
-        ADVERSARIAL_ASC_INPUTS.len(),
+        HOSTILE_ASC.len(),
         corpus_dir.display()
     );
 
@@ -270,12 +198,12 @@ fn manual_import_stress_against_the_migrated_scratch_catalogue() {
     });
     eprintln!(
         "first import: {}\nimported_ids.len()={} had_failures={} had_collision={}",
-        outcome.summary,
-        outcome.imported_ids.len(),
-        outcome.had_failures,
-        outcome.had_collision
+        outcome.report.summary(),
+        outcome.report.imported_ids().len(),
+        outcome.report.has_failures(),
+        outcome.report.had_collision()
     );
-    verify_every_imported_id_reads_back(&db, &outcome.imported_ids);
+    verify_every_imported_id_reads_back(&db, outcome.report.imported_ids());
 
     let (collisions, total) = count_pending_collisions(&db, &corpus_dir, true);
     eprintln!("count_pending_collisions after first import: {collisions}/{total}");
@@ -285,15 +213,13 @@ fn manual_import_stress_against_the_migrated_scratch_catalogue() {
     });
     eprintln!(
         "second import (collision pass): {}\nimported_ids.len()={} had_failures={} had_collision={}",
-        second.summary,
-        second.imported_ids.len(),
-        second.had_failures,
-        second.had_collision
+        second.report.summary(),
+        second.report.imported_ids().len(),
+        second.report.has_failures(),
+        second.report.had_collision()
     );
-    verify_every_imported_id_reads_back(&db, &second.imported_ids);
+    verify_every_imported_id_reads_back(&db, second.report.imported_ids());
 
-    let _ = std::fs::remove_dir_all(&corpus_dir);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 /// Stress probe on a fresh empty database.
@@ -306,10 +232,10 @@ fn manual_import_stress_against_the_migrated_scratch_catalogue() {
 #[ignore = "manual: template-solving + worker-thread stress probe, not for the default run"]
 fn manual_import_stress_against_a_fresh_empty_db() {
     let db_path = temp_db_path_for_test("empty_stress");
-    let db = open_temp_db(&db_path);
+    let db = open_temp_db(db_path);
 
     let corpus_dir = temp_dir_for_test("empty_stress_corpus");
-    write_named_files(&corpus_dir, ADVERSARIAL_ASC_INPUTS);
+    write_hostile_files(&corpus_dir);
     write_design_pairs(&corpus_dir);
     std::fs::write(corpus_dir.join("garbage_design.asc"), VALID_ASC)
         .expect("write garbage_design.asc");
@@ -325,15 +251,13 @@ fn manual_import_stress_against_a_fresh_empty_db() {
     });
     eprintln!(
         "fresh-db import: {}\nimported_ids.len()={} had_failures={} had_collision={}",
-        outcome.summary,
-        outcome.imported_ids.len(),
-        outcome.had_failures,
-        outcome.had_collision
+        outcome.report.summary(),
+        outcome.report.imported_ids().len(),
+        outcome.report.has_failures(),
+        outcome.report.had_collision()
     );
-    verify_every_imported_id_reads_back(&db, &outcome.imported_ids);
+    verify_every_imported_id_reads_back(&db, outcome.report.imported_ids());
 
-    let _ = std::fs::remove_dir_all(&corpus_dir);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 /// Stress probe on a migrated scratch catalogue opened with [`Database::open_read_only`].
@@ -345,16 +269,16 @@ fn manual_import_stress_against_a_fresh_empty_db() {
 #[ignore = "manual: needs a real-layout scratch catalog named by PLEOCHROMA_SCRATCH_DB"]
 fn manual_import_against_a_read_only_scratch_catalogue_surfaces_errors_not_panics() {
     let Ok(scratch_path) = std::env::var("PLEOCHROMA_SCRATCH_DB") else {
-        eprintln!(
-            "skipping manual_import_against_a_read_only_scratch_catalogue_surfaces_errors_not_panics: \
-             PLEOCHROMA_SCRATCH_DB is not set"
+        pleochroma_cut_test_support::skip::report(
+            "manual_import_against_a_read_only_scratch_catalogue_surfaces_errors_not_panics",
+            "PLEOCHROMA_SCRATCH_DB is not set",
         );
         return;
     };
     if !std::path::Path::new(&scratch_path).is_file() {
-        eprintln!(
-            "skipping manual_import_against_a_read_only_scratch_catalogue_surfaces_errors_not_panics: \
-             '{scratch_path}' does not exist"
+        pleochroma_cut_test_support::skip::report(
+            "manual_import_against_a_read_only_scratch_catalogue_surfaces_errors_not_panics",
+            "the scratch catalog does not exist",
         );
         return;
     }
@@ -362,21 +286,14 @@ fn manual_import_against_a_read_only_scratch_catalogue_surfaces_errors_not_panic
     let db_path = temp_db_path_for_test("scratch_readonly");
     std::fs::copy(&scratch_path, &db_path)
         .unwrap_or_else(|e| panic!("copy the scratch catalog to a scratch temp file: {e}"));
-    {
-        // Open read-write once, purely so every migration (including
-        // `migrate_blob_columns_last`) has already run before the read-only
-        // connection below opens the same file.
-        drop(open_temp_db(&db_path));
-    }
+    let db_path_str = db_path.to_str().expect("temp path is valid UTF-8");
+    // Open read-write once to run every migration before opening the same file read-only.
+    drop(Database::new(Some(db_path_str)).expect("migrate the scratch catalog"));
 
     // Opened without SQLITE_OPEN_CREATE, rather than by making the file read-only, which
     // would have to be undone before the temp file could be removed.
-    let db_path_str = db_path
-        .to_str()
-        .expect("temp path is valid UTF-8")
-        .to_string();
     let db = Arc::new(Mutex::new(
-        Database::open_read_only(&db_path_str).unwrap_or_else(|e| {
+        Database::open_read_only(db_path_str).unwrap_or_else(|e| {
             panic!("open_read_only must succeed against a read-only file: {e}")
         }),
     ));
@@ -387,18 +304,16 @@ fn manual_import_against_a_read_only_scratch_catalogue_surfaces_errors_not_panic
     let outcome = run_import_catching_panics(&db, &corpus_dir).unwrap_or_else(|panic_msg| {
         panic!("import_path PANICKED against a read-only database: {panic_msg}")
     });
-    eprintln!("read-only db import: {}", outcome.summary);
+    eprintln!("read-only db import: {}", outcome.report.summary());
     assert!(
-        outcome.had_failures,
+        outcome.report.has_failures(),
         "importing into a read-only database must fail cleanly (a save error), not silently \
          succeed: {}",
-        outcome.summary
+        outcome.report.summary()
     );
     assert!(
-        outcome.imported_ids.is_empty(),
+        outcome.report.imported_ids().is_empty(),
         "a read-only database must not report anything as imported"
     );
 
-    let _ = std::fs::remove_dir_all(&corpus_dir);
-    let _ = std::fs::remove_file(&db_path);
 }

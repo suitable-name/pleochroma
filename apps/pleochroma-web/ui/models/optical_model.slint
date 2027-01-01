@@ -1,0 +1,49 @@
+// The Optical Diagnostics overlay's state, separate from the beauty render: changing a layer,
+// opacity or map mode never restarts that render. Pushed and read by `src/render/optical.rs`,
+// the browser controller of the desktop's `bridge::optical_overlay`.
+// Named in `app.slint`'s export block, which is what makes it a Rust type.
+export global OpticalModel {
+    in-out property <bool> enabled: false;
+    in-out property <bool> panel-open: false;
+    in-out property <bool> windowing: true;
+    in-out property <bool> extinction: false;
+    in-out property <bool> brilliance: false;
+    in-out property <bool> fire: false;
+    in-out property <bool> scintillation: false;
+    in-out property <float> opacity: 0.45;
+    in-out property <bool> map-mode: false;
+    // The export dialog's opt-in: the exported picture carries the diagnostic map and its
+    // companion text file.
+    in-out property <bool> include-still: false;
+    // The two rock layers of Design Paths: drawn from a look at the whole design, taken on
+    // request, and only while the camera is above the girdle.
+    in-out property <bool> static-when-rocked: false;
+    in-out property <bool> viewer-reflection: false;
+    in property <bool> ready: false;
+    in property <image> image;
+    // The beauty frame's width over height: the map is drawn in the picture's letterbox.
+    in property <float> aspect: 1.0;
+    in property <string> status-text: "Off";
+    // What the analytical pass leaves out for this stone, or why it cannot run. Empty while the
+    // diagnostics are off.
+    in property <string> limitations: "";
+    in property <string> summary: "";
+    in property <string> hover-text: "";
+    in property <bool> pattern-sensed: false;
+    in property <bool> pattern-looking: false;
+    in property <bool> pattern-from-above: true;
+    in property <bool> pattern-ready: false;
+    in property <string> pattern-note: "";
+    in property <image> pattern-image;
+    // The switch was turned on: the lesson event `optical_diagnostics_enabled` is raised.
+    callback enabled-on();
+    // A layer, the opacity, the map mode or the switch changed: the controller republishes the
+    // cached map (or hides it) without tracing again.
+    callback changed-style();
+    callback refresh();
+    callback hover(float, float);
+    // The "Look at This Design" button: traces the two rock layers' stack once.
+    callback look-at-design();
+    // Either way the switch moves, the controller must run its tick.
+    changed enabled => { changed-style(); }
+}

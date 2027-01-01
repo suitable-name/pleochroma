@@ -5,12 +5,18 @@
 use rusqlite::Connection;
 
 use crate::{
+    coverage::is_fully_solved,
     print_report::{median, pct},
     types::DesignResult,
 };
 
-/// Reports C and D extras: acceptance rate, search cost, score medians (initial, after anchor
-/// calibration, final), and the quality split between accepted and unaccepted designs.
+fn is_accepted(design: &DesignResult) -> bool {
+    design.verify.is_some_and(|report| {
+        report.accepted && report.scores.final_score.measured_value().is_some()
+    }) && is_fully_solved(design)
+}
+
+/// Reports acceptance, search cost and measured score distributions.
 pub fn print_verified_extras(results: &[DesignResult]) {
     const fn report_of(
         d: &DesignResult,
@@ -21,7 +27,9 @@ pub fn print_verified_extras(results: &[DesignResult]) {
         }
     }
     let with_report: Vec<&DesignResult> = results.iter().filter(|d| d.verify.is_some()).collect();
-    let accepted = with_report.iter().filter(|d| report_of(d).accepted).count();
+    let attempted = results.len();
+    let expected = results.iter().filter(|design| design.parse_ok).count();
+    let accepted = results.iter().filter(|design| is_accepted(design)).count();
     let total_runs: usize = with_report.iter().map(|d| report_of(d).pipeline_runs).sum();
     let total_overrides: usize = with_report
         .iter()
@@ -32,46 +40,93 @@ pub fn print_verified_extras(results: &[DesignResult]) {
         .map(|d| report_of(d).anchor_moves_applied)
         .sum();
     println!("\n=== Verified-search accounting ===");
+    if expected == 0 {
+        println!("  acceptance unavailable");
+    } else {
+        println!(
+            "  accepted with complete measured tier coverage: {accepted}/{attempted} attempted ({:.1}%); {accepted}/{expected} parsed ({:.1}%)",
+            pct(accepted, attempted),
+            pct(accepted, expected),
+        );
+    }
     println!(
-        "  accepted (combined printed-figure deviation <= tol): {accepted}/{} ({:.1}%)",
-        with_report.len(),
-        pct(accepted, with_report.len()),
+        "  verified search reports: {}/{expected}",
+        with_report.len()
     );
-    println!(
-        "  pipeline runs: {total_runs} total, mean {:.1}/design | level overrides committed: \
-         {total_overrides} | anchor moves committed: {total_anchor_moves}",
-        total_runs as f64 / with_report.len().max(1) as f64,
-    );
-    let finite_scores = |f: fn(&pleochroma::geometry::meet_solver::VerifiedSolveReport) -> f64| {
-        with_report
+    let forward_matches = with_report
+        .iter()
+        .filter(|d| {
+            report_of(d)
+                .scores
+                .final_score
+                .proportions
+                .measured_value()
+                .is_some()
+        })
+        .count();
+    let measured_masts = with_report
+        .iter()
+        .filter(|d| report_of(d).scores.final_score.masts.is_measured())
+        .count();
+    println!("  complete forward-proportion comparisons: {forward_matches}/{expected}");
+    println!("  designs with complete mast evidence: {measured_masts}/{expected}");
+    if with_report.is_empty() {
+        println!("  pipeline runs unavailable");
+    } else {
+        println!(
+            "  pipeline runs: {total_runs} total, mean {:.1}/design | level overrides committed: \
+             {total_overrides} | anchor moves committed: {total_anchor_moves}",
+            total_runs as f64 / with_report.len() as f64,
+        );
+    }
+    let stage_median = |stage: fn(
+        pleochroma::geometry::meet_solver::VerificationScores,
+    ) -> pleochroma::geometry::meet_solver::VerificationScore| {
+        let scores: Vec<_> = with_report
             .iter()
-            .map(|d| f(report_of(d)))
-            .filter(|v| v.is_finite())
-            .collect::<Vec<f64>>()
+            .filter_map(|d| stage(report_of(d).scores).measured_value())
+            .collect();
+        format!("{} ({}/{expected} measured)", median(&scores), scores.len())
     };
     println!(
-        "  combined-score medians: initial {:.4} | after anchor calibration {:.4} | final {:.4}",
-        median(&finite_scores(|r| r.initial_score)),
-        median(&finite_scores(|r| r.score_after_calibration)),
-        median(&finite_scores(|r| r.final_score)),
+        "  combined-score medians: initial {} | after anchor calibration {} | final {}",
+        stage_median(|scores| scores.initial),
+        stage_median(|scores| scores.calibrated),
+        stage_median(|scores| scores.final_score),
     );
+    print_acceptance_subsets(results);
+}
+
+/// Prints the pass rate and pooled tier error for the accepted and the unaccepted designs.
+fn print_acceptance_subsets(results: &[DesignResult]) {
     for (label, want) in [("accepted", true), ("unaccepted", false)] {
-        let subset: Vec<&&DesignResult> = with_report
+        let subset: Vec<_> = results
             .iter()
-            .filter(|d| report_of(d).accepted == want && d.worst_err.is_some())
+            .filter(|d| {
+                d.parse_ok && d.worst_err.coverage.expected_samples > 0 && is_accepted(d) == want
+            })
             .collect();
-        let ok = subset
+        if subset.is_empty() {
+            println!("  {label} designs: 0 | pass rate unavailable");
+            continue;
+        }
+        let passing = subset
             .iter()
-            .filter(|d| d.worst_err.is_some_and(|w| w <= 0.10))
+            .filter(|d| d.worst_err.measured_value().is_some_and(|w| w <= 0.10))
             .count();
-        let errs: Vec<f64> = subset
+        let errs: Vec<_> = subset
             .iter()
-            .flat_map(|d| d.tier_results.iter().map(|t| t.rel_err))
+            .flat_map(|d| {
+                d.tier_results
+                    .iter()
+                    .filter_map(|t| t.rel_err.measured_value())
+            })
             .collect();
         println!(
-            "  {label} designs: {} | every meet-derived tier within 10%: {:.1}% | pooled tier median rel err: {:.4}",
+            "  {label} designs: {} | every meet-derived tier within 10%: {passing}/{} ({:.1}%) | pooled measured tier median rel err: {}",
             subset.len(),
-            pct(ok, subset.len()),
+            subset.len(),
+            pct(passing, subset.len()),
             median(&errs),
         );
     }

@@ -1,4 +1,4 @@
-//! Starting the pool's Workers and its silence watchdog: the closures that carry a
+//! Starting the pool's Workers and its silence watchdog: the callbacks that carry a
 //! Worker's `onmessage` / `error` events back into [`Inner`].
 
 use std::{
@@ -7,12 +7,12 @@ use std::{
 };
 
 use super::{
-    handle::WorkerHandle,
     now_ms,
     picture_worker::PictureWorker,
+    port::{Timer, WorkerHandle},
     render_callbacks::{Callbacks, finish},
     render_pool::Inner,
-    watchdog::Watchdog,
+    watchdog::CHECK_INTERVAL_MS,
 };
 use crate::protocol::FromWorker;
 
@@ -21,10 +21,10 @@ use crate::protocol::FromWorker;
 pub(super) fn start_watchdog(
     weak: &Weak<RefCell<Inner>>,
     callbacks: &Rc<Callbacks>,
-) -> Option<Watchdog> {
+) -> Option<Timer> {
     let weak = weak.clone();
     let callbacks = Rc::clone(callbacks);
-    Watchdog::start(move || {
+    Timer::every(CHECK_INTERVAL_MS, move || {
         let Some(inner) = weak.upgrade() else {
             return;
         };

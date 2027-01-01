@@ -5,22 +5,40 @@
 //! `pleochroma`'s physics -- no render passes, no textures, no async scheduling beyond
 //! a single blocking [`wgpu::Device::poll`] per readback.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use wgpu::util::DeviceExt;
+
+use super::pipeline_cache::Shard;
+
+mod pipelined;
+mod submission;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use pipelined::dispatch_with;
+pub(crate) use pipelined::dispatch_with_detached;
+pub use pipelined::{
+    begin_map_read, copy_to_staging, copy_to_staging_detached, dispatch, dispatch_detached,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use pipelined::{
+    finish_map_read, finish_map_read_into, finish_map_read_into_within, finish_map_read_within,
+};
+pub use submission::{submit, submit_detached};
+#[cfg(not(target_arch = "wasm32"))]
+pub use submission::{wait_for_all_submissions, wait_for_submission};
 
 /// Bound on every production-path GPU wait.
 ///
 /// It covers the device poll and the map callback of [`finish_map_read`] and
 /// [`finish_map_read_into`], and the device poll of the frame renderer's own waits. The
 /// self-test helpers `dispatch_and_wait` (this bound) and `readback`
-/// (`SELF_TEST_WAIT_TIMEOUT`) panic when the wait fails, so no production path calls them; they
+/// (`SELF_TEST_WAIT_TIMEOUT`) are for the self-checks, so no production path calls them; they
 /// exist only with the feature `gpu-self-test` and in unit tests.
 ///
 /// Without a bound a hung driver blocks forever. 4 s sits well above the ~50 ms per-chunk target
 /// (`TARGET_CHUNK_MS`) even on a slow integrated GPU, and the production readers surface a
-/// wedged driver as `GpuFrameError::DeviceLost`. Beam fragment chunks wait with the longer
-/// `BEAM_CHUNK_WAIT_TIMEOUT` (`gpu::beam::fragments`) because they exceed that target.
+/// wedged driver as `GpuFrameError::DeviceLost`.
 pub const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The bound on a self-test's one-shot dispatch and readback.
@@ -55,6 +73,12 @@ pub enum ComputeWaitError {
     },
     /// Mapping succeeded, but the mapped range could not be read.
     MapRange(wgpu::MapRangeError),
+    /// The queue returned no submission index: the work did not start, so nothing can be waited
+    /// on and nothing was run.
+    NotSubmitted,
+    /// A read of zero elements was requested: no staging buffer exists for it (a zero-size
+    /// buffer is never created or mapped), so the caller skips an empty read.
+    EmptyRead,
 }
 
 impl std::fmt::Display for ComputeWaitError {
@@ -71,6 +95,8 @@ impl std::fmt::Display for ComputeWaitError {
                 "staging buffer held {copied} elements, fewer than the {expected} expected"
             ),
             Self::MapRange(e) => write!(f, "mapped buffer range could not be read: {e}"),
+            Self::NotSubmitted => write!(f, "the GPU did not accept the submission"),
+            Self::EmptyRead => write!(f, "a read of zero elements was requested"),
         }
     }
 }
@@ -215,7 +241,10 @@ pub fn create_compute_pipeline_cached(
     });
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let ms = started.elapsed().as_millis();
+        let elapsed = started.elapsed();
+        #[cfg(any(test, feature = "gpu-bench-telemetry"))]
+        super::bench_timing::pipeline_created(elapsed);
+        let ms = elapsed.as_millis();
         tracing::info!(label, elapsed_ms = ms, "GPU pipeline compilation finished");
         tracing::info!(
             target: crate::diag::TRACER_TARGET,
@@ -248,15 +277,21 @@ fn constants_class_name(constants: &[(&str, f64)]) -> &'static str {
     constants
         .iter()
         .find(|(name, _)| *name == "MATERIAL_CLASS")
-        .map_or("", |(_, value)| {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the value is clamped to 0..=3 first"
-            )]
-            let kind = value.round().clamp(0.0, 3.0) as u32;
-            class_kind_name(kind)
-        })
+        .map_or("", |(_, value)| class_kind_name(kind_bits_of(*value)))
+}
+
+/// The kind bits (0..=3) a `MATERIAL_CLASS` constant value rounds to, clamped, without a cast:
+/// half-way values round up, anything below 0.5 (also a negative or NaN) is 0.
+const fn kind_bits_of(value: f64) -> u32 {
+    if value >= 2.5 {
+        3
+    } else if value >= 1.5 {
+        2
+    } else if value >= 0.5 {
+        1
+    } else {
+        0
+    }
 }
 
 /// The word for a class value's kind bits (`class & material_class::KIND_MASK`): "isotropic",
@@ -270,6 +305,11 @@ pub(crate) const fn class_kind_name(kind: u32) -> &'static str {
         _ => "",
     }
 }
+
+mod validated_pipeline;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use validated_pipeline::validate_compute_pipeline_in;
+pub(super) use validated_pipeline::{PipelineSource, ValidatedPipeline, validate_compute_pipeline};
 
 /// Compiles a compute pipeline through its own persistent cache shard.
 ///
@@ -289,6 +329,27 @@ pub fn create_persisted_compute_pipeline(
     entry_point: &str,
     constants: &[(&str, f64)],
 ) -> wgpu::ComputePipeline {
+    create_persisted_compute_pipeline_in(
+        super::pipeline_cache::folder(),
+        device,
+        adapter_info,
+        label,
+        wgsl_source,
+        entry_point,
+        constants,
+    )
+}
+
+/// [`create_persisted_compute_pipeline`] with the shard files below `folder`.
+pub(super) fn create_persisted_compute_pipeline_in(
+    folder: Option<&Path>,
+    device: &wgpu::Device,
+    adapter_info: &wgpu::AdapterInfo,
+    label: &str,
+    wgsl_source: &str,
+    entry_point: &str,
+    constants: &[(&str, f64)],
+) -> wgpu::ComputePipeline {
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
         return create_compute_pipeline_with_constants(
             device,
@@ -299,18 +360,18 @@ pub fn create_persisted_compute_pipeline(
         );
     }
     let shard = super::pipeline_cache::shard_key(wgsl_source, entry_point, constants);
-    let (cache, loaded) = create_pipeline_cache_shard(device, adapter_info, &shard);
+    let opened = create_pipeline_cache_shard(folder, device, adapter_info, &shard);
     let pipeline = create_compute_pipeline_cached(
         device,
-        cache.as_ref(),
+        opened.as_ref().map(|(cache, _)| cache),
         label,
         wgsl_source,
         entry_point,
         constants,
     );
-    if let Some(cache) = &cache {
+    if let Some((cache, file)) = &opened {
         let _save = cache_step(crate::diag::StepKind::CacheSave, &shard);
-        super::pipeline_cache::persist(cache, adapter_info, &shard, loaded.as_deref());
+        file.persist(cache);
     }
     pipeline
 }
@@ -340,10 +401,7 @@ const fn shard_cache_wanted(device_offers_cache: bool, folder_set: bool) -> bool
 /// Use [`create_persisted_compute_pipeline`] for persistent, isolated variant shards.
 /// Returns `None` when `PIPELINE_CACHE` is not enabled on the device.
 #[must_use]
-pub fn create_pipeline_cache(
-    device: &wgpu::Device,
-    _adapter_info: &wgpu::AdapterInfo,
-) -> Option<wgpu::PipelineCache> {
+pub fn create_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
         return None;
     }
@@ -358,28 +416,26 @@ pub fn create_pipeline_cache(
 }
 
 /// Creates a cache for one pipeline identity; wgpu checks driver compatibility. Also returns the
-/// blob loaded from disk, so [`super::pipeline_cache::persist`] can skip an unchanged rewrite.
+/// opened shard, which holds the blob loaded from disk and saves the driver's data after the
+/// build. `None` without the device feature or without a `folder`.
 fn create_pipeline_cache_shard(
+    folder: Option<&Path>,
     device: &wgpu::Device,
     adapter_info: &wgpu::AdapterInfo,
     shard: &str,
-) -> (Option<wgpu::PipelineCache>, Option<Vec<u8>>) {
-    let configured = super::pipeline_cache::configured();
+) -> Option<(wgpu::PipelineCache, Shard)> {
     if !shard_cache_wanted(
         device.features().contains(wgpu::Features::PIPELINE_CACHE),
-        configured,
+        folder.is_some(),
     ) {
-        return (None, None);
+        return None;
     }
-    let blob = {
+    // A miss is counted by the open, before the compile starts, so the shader cache card can
+    // come up during it.
+    let opened = {
         let _load = cache_step(crate::diag::StepKind::CacheLoad, shard);
-        super::pipeline_cache::load_blob(adapter_info, shard)
+        Shard::open(folder?, adapter_info, shard)
     };
-    // Count the miss before the compile starts, so the shader cache card can come up during it.
-    #[cfg(not(target_arch = "wasm32"))]
-    if blob.is_none() {
-        super::pipeline_cache::note_missing_blob();
-    }
     // The cache object is made before the kernel's failure check, and a failure to make one
     // never rejects a kernel: wgpu returns the object, and a device error it raises is read by
     // the caller's own check after the build.
@@ -390,11 +446,11 @@ fn create_pipeline_cache_shard(
     let cache = unsafe {
         device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
             label: Some("pleochroma gpu pipeline shard"),
-            data: blob.as_deref(),
+            data: opened.loaded(),
             fallback: true,
         })
     };
-    (Some(cache), blob)
+    Some((cache, opened))
 }
 
 /// Uploads `data` into a new buffer with `usage` via
@@ -413,6 +469,114 @@ pub fn upload<T: bytemuck::Pod>(
     })
 }
 
+/// A buffer created for an upload could not be mapped, or its contents do not fit the GPU's
+/// 32-bit sizes, so the frame cannot be submitted.
+#[derive(Debug)]
+pub(crate) struct UploadError {
+    label: String,
+    source: UploadCause,
+}
+
+/// Why an upload failed.
+#[derive(Debug)]
+enum UploadCause {
+    /// The initial mapping of the new buffer failed (a destroyed device, a memory failure).
+    Map(wgpu::MapRangeError),
+    /// A size does not fit the `u32` the shader reads; the data cannot be uploaded at all.
+    TooLarge(String),
+}
+
+impl std::fmt::Display for UploadCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Map(source) => write!(f, "{source}"),
+            Self::TooLarge(what) => write!(f, "{what} does not fit a 32-bit GPU size"),
+        }
+    }
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.source {
+            UploadCause::Map(source) => {
+                write!(
+                    f,
+                    "initial mapping of {} failed before dispatch: {source}",
+                    self.label
+                )
+            }
+            too_large @ UploadCause::TooLarge(_) => {
+                write!(f, "upload of {}: {too_large}", self.label)
+            }
+        }
+    }
+}
+
+impl std::error::Error for UploadError {}
+
+/// `value` as the `u32` a GPU struct carries, or the typed upload error naming `what`.
+///
+/// # Errors
+///
+/// [`UploadError`] when `value` exceeds `u32::MAX`.
+pub(crate) fn gpu_size(value: usize, label: &str, what: &str) -> Result<u32, UploadError> {
+    u32::try_from(value).map_err(|_| UploadError {
+        label: label.to_owned(),
+        source: UploadCause::TooLarge(what.to_owned()),
+    })
+}
+
+impl UploadError {
+    /// Keep a validation or memory decline recoverable and preserve any earlier device error.
+    /// A destroyed device can fail the map before its deferred loss callback fires.
+    pub(crate) fn classify<E>(
+        &self,
+        ctx: &super::GpuContext,
+        declined: fn(String) -> E,
+        lost: fn(String) -> E,
+    ) -> E {
+        use super::context::GpuFailure;
+
+        if matches!(self.source, UploadCause::TooLarge(_)) {
+            return declined(self.to_string());
+        }
+        let symptom = format!("{}: {self}", ComputeWaitError::NotSubmitted);
+        match ctx.classify_failed_operation(&symptom) {
+            GpuFailure::Declined(detail) => declined(detail),
+            GpuFailure::Lost(detail) => lost(detail),
+        }
+    }
+}
+
+/// Like `create_buffer_init`, but propagate the map error instead of assuming a valid device.
+/// Empty buffers are never mapped and only the unpadded bytes are copied.
+pub(crate) fn try_upload<T: bytemuck::Pod>(
+    device: &wgpu::Device,
+    label: &str,
+    data: &[T],
+    usage: wgpu::BufferUsages,
+) -> Result<wgpu::Buffer, UploadError> {
+    let bytes = bytemuck::cast_slice::<T, u8>(data);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+        usage,
+        mapped_at_creation: !bytes.is_empty(),
+    });
+    if !bytes.is_empty() {
+        buffer
+            .get_mapped_range_mut(..)
+            .map_err(|source| UploadError {
+                label: label.to_owned(),
+                source: UploadCause::Map(source),
+            })?
+            .slice(..bytes.len())
+            .copy_from_slice(bytes);
+        buffer.unmap();
+    }
+    Ok(buffer)
+}
+
 /// Creates a new, zero-initialized buffer sized for `count` `T`s with `usage`.
 ///
 /// Used for self-test output buffers: starting from known zeros makes a byte the
@@ -425,98 +589,75 @@ pub fn zeroed_buffer<T: bytemuck::Pod>(
     count: usize,
     usage: wgpu::BufferUsages,
 ) -> wgpu::Buffer {
-    let zeros = vec![T::zeroed(); count];
-    upload(device, label, &zeros, usage)
+    // A created buffer is zero-filled by the API's own guarantee, so no host vector of zeros is
+    // built and copied (64 MiB twice for a grown chunk output).
+    let bytes = (count * size_of::<T>()) as wgpu::BufferAddress;
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+        usage,
+        mapped_at_creation: false,
+    })
 }
 
-/// Blocking readback of `count` `T`s from a `COPY_SRC` buffer.
+/// Blocking readback of `count` `T`s from a `COPY_SRC` buffer, without the failure check.
+///
+/// Self-test code calls `GpuContext::checked_readback`, which runs this and then fails on a GPU
+/// error the context recorded; only `renderer::gpu::context` calls this function.
 ///
 /// Copies into a fresh `MAP_READ` staging buffer, submits, blocks (bounded by
 /// [`SELF_TEST_WAIT_TIMEOUT`]) on the poll, and returns the mapped bytes reinterpreted as `T`.
-/// Self-test only: it panics (unlike [`finish_map_read`]), but the wait is still bounded.
+/// Self-test only; the wait is bounded, and a failure comes back as an error.
 ///
 /// The poll waits for the copy's own submission, so it also covers every earlier submission on the
-/// queue, such as a beam fragment dispatch queued just before, which can run longer than a
+/// queue, such as a dispatch queued just before, which can run longer than a
 /// production chunk. That is why this uses the self-test bound rather than [`GPU_WAIT_TIMEOUT`].
 /// A submission another thread makes later is not waited for. `count == 0` returns an empty
 /// vector without touching the device.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the device poll times out or errors, or the buffer never finishes mapping.
-#[cfg(any(test, feature = "gpu-self-test"))]
-#[must_use]
-pub fn readback<T: bytemuck::Pod>(
+/// [`ComputeWaitError::NotSubmitted`] if the copy is not submitted, [`ComputeWaitError::Poll`],
+/// [`ComputeWaitError::MapTimeout`], [`ComputeWaitError::Map`] or
+/// [`ComputeWaitError::MapRange`] if the wait or the mapping fails.
+#[cfg(all(any(test, feature = "gpu-self-test"), not(target_arch = "wasm32")))]
+pub(in crate::renderer::gpu) fn readback<T: bytemuck::Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     source: &wgpu::Buffer,
     count: usize,
-) -> Vec<T> {
+) -> Result<Vec<T>, ComputeWaitError> {
     if count == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let byte_len = (count * size_of::<T>()) as wgpu::BufferAddress;
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("pleochroma gpu self-test readback staging buffer"),
-        size: byte_len,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("pleochroma gpu self-test readback encoder"),
-    });
-    encoder.copy_buffer_to_buffer(source, 0, &staging, 0, byte_len);
-    let copy_index = queue.submit(Some(encoder.finish()));
-
-    let slice = staging.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(copy_index),
-            timeout: Some(SELF_TEST_WAIT_TIMEOUT),
-        })
-        .unwrap_or_else(|error| {
-            panic!(
-                "device poll failed or timed out during readback of {count} x {} bytes \
-                 (bound {SELF_TEST_WAIT_TIMEOUT:?}): {error}",
-                size_of::<T>()
-            )
-        });
-    rx.recv_timeout(SELF_TEST_WAIT_TIMEOUT)
-        .expect("map_async callback did not fire within SELF_TEST_WAIT_TIMEOUT")
-        .expect("failed to map readback staging buffer");
-
-    let out = {
-        let data = slice
-            .get_mapped_range()
-            .expect("staging buffer should be mapped at this point");
-        bytemuck::cast_slice::<u8, T>(&data).to_vec()
-    };
-    staging.unmap();
-    out
+    let (staging, copy_index) = copy_to_staging::<T>(
+        device,
+        queue,
+        source,
+        count,
+        "pleochroma gpu self-test readback",
+    )?;
+    let rx = begin_map_read(&staging);
+    finish_map_read_within::<T>(device, &staging, copy_index, &rx, SELF_TEST_WAIT_TIMEOUT)
 }
 
 /// Dispatches `pipeline` once with a single bind group (group 0), then blocks until the
 /// GPU finishes (bounded by [`GPU_WAIT_TIMEOUT`]).
 ///
-/// Self-test only: it panics on a failed wait (unlike [`finish_map_read`]); a production path
-/// uses [`dispatch`] with its own wait that returns an error.
+/// Self-test only: a failed wait comes back as an error, which the self-check carries up to its
+/// report; a production path uses [`dispatch`] with its own wait.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the device poll times out or reports an error.
-#[cfg(any(test, feature = "gpu-self-test"))]
+/// As [`dispatch_and_wait_for`].
+#[cfg(all(any(test, feature = "gpu-self-test"), not(target_arch = "wasm32")))]
 pub fn dispatch_and_wait(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     pipeline: &wgpu::ComputePipeline,
     bind_group: &wgpu::BindGroup,
     workgroups: (u32, u32, u32),
-) {
+) -> Result<(), ComputeWaitError> {
     dispatch_and_wait_for(
         device,
         queue,
@@ -524,16 +665,17 @@ pub fn dispatch_and_wait(
         bind_group,
         workgroups,
         GPU_WAIT_TIMEOUT,
-    );
+    )
 }
 
 /// The blocking one-shot dispatch with its own bound on the wait. Present in the unit tests and
 /// with the `gpu-self-test` feature.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the device poll times out or reports an error.
-#[cfg(any(test, feature = "gpu-self-test"))]
+/// [`ComputeWaitError::NotSubmitted`] if the queue did not start the dispatch,
+/// [`ComputeWaitError::Poll`] if the device poll timed out or failed.
+#[cfg(all(any(test, feature = "gpu-self-test"), not(target_arch = "wasm32")))]
 pub fn dispatch_and_wait_for(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -541,163 +683,9 @@ pub fn dispatch_and_wait_for(
     bind_group: &wgpu::BindGroup,
     workgroups: (u32, u32, u32),
     timeout: Duration,
-) {
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("pleochroma gpu self-test dispatch encoder"),
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("pleochroma gpu self-test compute pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
-    }
-    let submission = queue.submit(Some(encoder.finish()));
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(timeout),
-        })
-        .expect("device poll failed or timed out during dispatch");
-}
-
-/// The non-blocking counterpart to the self-tests' blocking dispatch: submits `pipeline` once
-/// but does not poll or wait.
-///
-/// `GpuFrameRenderer`'s chunked dispatch pairs this with
-/// [`copy_to_staging`]/[`begin_map_read`]/[`finish_map_read`] to queue a chunk's work
-/// without stalling the CPU.
-#[must_use]
-pub fn dispatch(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipeline: &wgpu::ComputePipeline,
-    bind_group: &wgpu::BindGroup,
-    workgroups: (u32, u32, u32),
-) -> wgpu::SubmissionIndex {
-    dispatch_with(device, queue, pipeline, bind_group, workgroups, || {})
-}
-
-/// [`dispatch`], calling `on_encoded` once the command buffer is finished and just before it
-/// is submitted -- the seam `renderer::gpu::timing` splits encode time from submit time
-/// with. The commands recorded are exactly [`dispatch`]'s.
-#[must_use]
-pub(crate) fn dispatch_with(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipeline: &wgpu::ComputePipeline,
-    bind_group: &wgpu::BindGroup,
-    workgroups: (u32, u32, u32),
-    on_encoded: impl FnOnce(),
-) -> wgpu::SubmissionIndex {
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("pleochroma gpu pipelined dispatch encoder"),
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("pleochroma gpu pipelined compute pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
-    }
-    let commands = encoder.finish();
-    on_encoded();
-    queue.submit(Some(commands))
-}
-
-/// Submits a copy of `count` `T`s from `source` (must carry `COPY_SRC`) into a fresh
-/// `MAP_READ` staging buffer, without blocking or mapping.
-///
-/// Pairs with [`begin_map_read`]/[`finish_map_read`] so the eventual blocking wait
-/// overlaps later queued GPU work rather than idling.
-///
-/// A zero `count` makes a zero-size staging buffer. `Buffer::slice(..)` accepts it (wgpu 30's
-/// bounds check allows an empty range), but nothing is gained by mapping it, so callers skip an
-/// empty read.
-#[must_use]
-pub fn copy_to_staging<T: bytemuck::Pod>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    source: &wgpu::Buffer,
-    count: usize,
-    label: &str,
-) -> (wgpu::Buffer, wgpu::SubmissionIndex) {
-    let byte_len = (count * size_of::<T>()) as wgpu::BufferAddress;
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: byte_len,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("pleochroma gpu pipelined readback copy encoder"),
-    });
-    encoder.copy_buffer_to_buffer(source, 0, &staging, 0, byte_len);
-    let index = queue.submit(Some(encoder.finish()));
-    (staging, index)
-}
-
-/// Begins the async map for a staging buffer created by [`copy_to_staging`]. Returns a
-/// receiver that resolves once [`finish_map_read`] drives the device's callbacks.
-///
-/// Splitting "begin" from "block until done" lets a caller queue several chunks before
-/// blocking on any one.
-#[must_use]
-pub fn begin_map_read(
-    staging: &wgpu::Buffer,
-) -> std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    staging
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-    rx
-}
-
-/// Blocks (bounded by [`GPU_WAIT_TIMEOUT`]) until `staging`'s producing submission completes.
-///
-/// Then it reads the buffer back and unmaps it. `copy_index` comes from [`copy_to_staging`] and
-/// `rx` from [`begin_map_read`].
-///
-/// The read-back length is whatever `count` [`copy_to_staging`] sized `staging` for. Waiting on
-/// `copy_index` rather than the latest submission avoids also waiting for later queued chunks.
-/// Every failure returns [`ComputeWaitError`] rather than panicking, so the caller can report
-/// `GpuFrameError::DeviceLost`.
-///
-/// # Errors
-///
-/// [`ComputeWaitError`] if the poll times out or errors, the mapping callback doesn't
-/// resolve in time, the callback reports failure, or the mapped range can't be read.
-pub fn finish_map_read<T: bytemuck::Pod>(
-    device: &wgpu::Device,
-    staging: &wgpu::Buffer,
-    copy_index: wgpu::SubmissionIndex,
-    rx: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
-) -> Result<Vec<T>, ComputeWaitError> {
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(copy_index),
-            timeout: Some(GPU_WAIT_TIMEOUT),
-        })
-        .map_err(ComputeWaitError::Poll)?;
-    rx.recv_timeout(GPU_WAIT_TIMEOUT)
-        .map_err(|_| ComputeWaitError::MapTimeout)?
-        .map_err(ComputeWaitError::Map)?;
-
-    let out = {
-        let data = staging
-            .slice(..)
-            .get_mapped_range()
-            .map_err(ComputeWaitError::MapRange)?;
-        bytemuck::cast_slice::<u8, T>(&data).to_vec()
-    };
-    staging.unmap();
-    Ok(out)
+) -> Result<(), ComputeWaitError> {
+    let submission = dispatch(device, queue, pipeline, bind_group, workgroups)?;
+    wait_for_submission(device, submission, timeout)
 }
 
 /// Builds a single-group bind group from `(binding, buffer)` pairs, using `pipeline`'s
@@ -768,141 +756,5 @@ pub fn bind_buffers_sized(
     })
 }
 
-/// Replaces `out`'s contents with the first `count` elements of `src` (clamped to
-/// `src.len()`) and returns the number of elements copied.
-///
-/// A pure helper (no GPU access) so the "copy only the live prefix of a grown-never-shrunk
-/// staging buffer" rule of [`finish_map_read_into`] is unit-testable. It clamps silently;
-/// the caller decides whether a short source is a bug.
-fn copy_prefix<T: Copy>(src: &[T], count: usize, out: &mut Vec<T>) -> usize {
-    let n = count.min(src.len());
-    out.clear();
-    out.extend_from_slice(&src[..n]);
-    n
-}
-
-/// Like [`finish_map_read`], but copies only the first `count` elements into a
-/// caller-provided `Vec<T>`, reusing its allocation.
-///
-/// `GpuFrameRenderer::drain_pending_chunk` passes one scratch `Vec<f32>` for every chunk.
-/// `count` is the chunk's live element count: staging buffers only grow, so the mapped range
-/// can be far larger than this chunk wrote, and copying all of it would waste bandwidth and
-/// skew the timing measurement. The mapping still covers the whole buffer. After a successful
-/// call `out.len() == count`.
-///
-/// # Errors
-///
-/// Same conditions as [`finish_map_read`]'s, and [`ComputeWaitError::ShortStaging`] when the
-/// staging buffer holds fewer than `count` elements (`out` then holds what it had).
-pub fn finish_map_read_into<T: bytemuck::Pod>(
-    device: &wgpu::Device,
-    staging: &wgpu::Buffer,
-    copy_index: wgpu::SubmissionIndex,
-    rx: &std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
-    out: &mut Vec<T>,
-    count: usize,
-) -> Result<(), ComputeWaitError> {
-    let mut mark = super::timing::Mark::now();
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(copy_index),
-            timeout: Some(GPU_WAIT_TIMEOUT),
-        })
-        .map_err(ComputeWaitError::Poll)?;
-    mark.lap(super::timing::Slot::PollWait);
-    rx.recv_timeout(GPU_WAIT_TIMEOUT)
-        .map_err(|_| ComputeWaitError::MapTimeout)?
-        .map_err(ComputeWaitError::Map)?;
-    mark.lap(super::timing::Slot::MapRecv);
-
-    let copied = {
-        let data = staging
-            .slice(..)
-            .get_mapped_range()
-            .map_err(ComputeWaitError::MapRange)?;
-        let src: &[T] = bytemuck::cast_slice(&data);
-        copy_prefix(src, count, out)
-    };
-    staging.unmap();
-    mark.lap(super::timing::Slot::MapCopy);
-    if copied < count {
-        return Err(ComputeWaitError::ShortStaging {
-            copied,
-            expected: count,
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::{class_kind_name, constants_class_name, copy_prefix, shard_cache_wanted};
-
-    /// A shard gets a cache object only with the device feature and a cache folder.
-    #[test]
-    fn a_shard_cache_needs_the_feature_and_a_folder() {
-        assert!(shard_cache_wanted(true, true));
-        assert!(!shard_cache_wanted(true, false));
-        assert!(!shard_cache_wanted(false, true));
-        assert!(!shard_cache_wanted(false, false));
-    }
-
-    /// Without a cache folder `create_pipeline_cache_shard` creates no cache object and loads no
-    /// blob, whatever the device offers.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn without_a_folder_no_cache_object_is_created() {
-        if crate::renderer::gpu::pipeline_cache::configured() {
-            // Another test of this binary set a folder: the skip cannot be observed.
-            return;
-        }
-        let Some(ctx) = crate::renderer::gpu::test_support::require_gpu() else {
-            return;
-        };
-        let (cache, blob) =
-            super::create_pipeline_cache_shard(&ctx.device, &ctx.adapter.get_info(), "shard");
-        assert!(cache.is_none());
-        assert!(blob.is_none());
-    }
-
-    /// The pass class words follow the kind bits of the pipeline constants.
-    #[test]
-    fn the_class_word_follows_the_material_class_constant() {
-        assert_eq!(class_kind_name(1), "isotropic");
-        assert_eq!(class_kind_name(2), "uniaxial");
-        assert_eq!(class_kind_name(3), "biaxial");
-        assert_eq!(class_kind_name(0), "");
-        assert_eq!(constants_class_name(&[("MATERIAL_CLASS", 2.0)]), "uniaxial");
-        assert_eq!(constants_class_name(&[("SCATTER_NEE", 1.0)]), "");
-        assert_eq!(constants_class_name(&[]), "");
-    }
-
-    #[test]
-    fn copy_prefix_copies_only_the_live_prefix() {
-        let src = [1.0_f32, 2.0, 3.0, 9.0, 9.0, 9.0];
-        let mut out = vec![7.0_f32; 10];
-        let n = copy_prefix(&src, 3, &mut out);
-        assert_eq!(n, 3);
-        assert_eq!(out, [1.0, 2.0, 3.0]);
-        assert_eq!(out.len(), 3);
-    }
-
-    #[test]
-    fn copy_prefix_zero_count_empties_the_output() {
-        let src = [1.0_f32, 2.0, 3.0];
-        let mut out = vec![7.0_f32; 4];
-        assert_eq!(copy_prefix(&src, 0, &mut out), 0);
-        assert_eq!(out, [] as [f32; 0]);
-    }
-
-    /// The helper itself clamps silently (it never asserts), so this holds in debug and
-    /// release alike; the debug assertion lives in `finish_map_read_into`, which needs a
-    /// GPU and is covered by the gpu-feature hardware test instead.
-    #[test]
-    fn copy_prefix_clamps_a_count_beyond_the_source() {
-        let src = [1.0_f32, 2.0, 3.0];
-        let mut out = Vec::new();
-        assert_eq!(copy_prefix(&src, 99, &mut out), 3);
-        assert_eq!(out, [1.0, 2.0, 3.0]);
-    }
-}
+mod tests;

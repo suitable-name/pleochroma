@@ -1,11 +1,14 @@
 //! `cert init` / `cert issue-server` / `cert issue-client`.
 //!
-//! An in-process private CA for `pleochroma-worker`'s mutual TLS, with two client roles (viewer and
-//! joining worker -- see [`role`]).
+//! An in-process private CA for `pleochroma-worker`'s mutual TLS, with four client roles (viewer,
+//! joining worker, and the remote-administration monitor and admin -- see [`role`]).
 //!
-//! Certificate generation only: one-shot CLI operations that write PEM files to disk.
-//! Private-key writing (with Windows ACL restriction) and loading a bundle into `rustls`
-//! configs live in [`pleochroma_net::tls`], which `apps/pleochroma-cut` shares.
+//! Certificate generation: the CLI operations write PEM files to disk, and
+//! [`issue_client_in_memory`] mints a bundle for token enrollment without touching the disk.
+//! Files are written through [`crate::blocks::atomic_write`] (a synced temporary file and a
+//! rename; a private key with owner-only rights). A client bundle is put into its folder as one
+//! set through [`crate::enroll_client::put_bundle`]. Loading a bundle into `rustls` configs lives
+//! in [`pleochroma_net::tls`], which `apps/pleochroma-cut` shares.
 //!
 //! # Why a private CA rather than a public one
 //!
@@ -24,6 +27,9 @@
 //!   allowlist-viewers.txt  trusted VIEWER certificate fingerprints -- see `pleochroma_net::tls`
 //!                          (a pre-role `allowlist.txt` keeps serving until this exists)
 //!   allowlist-workers.txt  trusted WORKER certificate fingerprints (coordinator worker port)
+//!   allowlist-monitors.txt trusted MONITOR certificate fingerprints (remote administration)
+//!   allowlist-admins.txt   trusted ADMIN certificate fingerprints (remote administration)
+//!   issue.secret     the operator secret `cert issue-token` presents (hex, owner-only)
 //!
 //! <bundle-dir>/        (from `issue-client --out`, copied to the viewer/worker machine)
 //!   ca.pem
@@ -31,19 +37,23 @@
 //!   client.key        (sensitive -- ACL-restricted)
 //! ```
 //!
-//! A worker certificate's Common Name is `worker:<name>`; see [`role`] for how roles
-//! are recorded and checked.
+//! A worker certificate's Common Name is `worker:<name>` (`--role worker`; `issue-client`
+//! takes `viewer` or `worker`, the other two roles come from `cert issue-token --role`); see
+//! [`role`] for how roles are recorded and checked.
 //!
-//! `issue-server` and `issue-client` both re-derive the CA's signing identity from the
-//! saved `ca.pem`/`ca.key` in `<pki-dir>` (via [`rcgen::Issuer::from_ca_cert_pem`]),
-//! since each subcommand is its own process invocation with nothing else in memory.
+//! Every command that signs re-derives the CA's signing identity from the saved
+//! `ca.pem`/`ca.key` in `<pki-dir>` (via [`rcgen::Issuer::from_ca_cert_pem`]), because the
+//! key is not kept in memory between commands; the running coordinator only signs through
+//! [`issue_client_in_memory`] and the address watch's reissue.
 //!
 //! # Certificate lifetimes and why they're long
 //!
-//! CA: 10 years. Server/client leaf certs: 5 years. There is no CRL or OCSP --
-//! revocation is the fingerprint [`Allowlist`](pleochroma_net::tls::Allowlist), edited
-//! by hand -- so expiry is a backstop, not the primary revocation path. Long lifetimes
-//! trade a weaker backstop for not re-enrolling every LAN machine every few months.
+//! CA: 10 years. Server/client leaf certs: 5 years, never beyond the CA's own end. There is no
+//! CRL or OCSP -- revocation is the fingerprint [`Allowlist`](pleochroma_net::tls::Allowlist),
+//! edited by hand -- so expiry is a backstop, not the primary revocation path. The address
+//! watch renews the server certificate [`crate::certs::watch::RENEW_BEFORE`] ahead of its end.
+//! Long lifetimes trade a weaker backstop for not re-enrolling every LAN machine every few
+//! months.
 //!
 //! Every `not_before` is backdated by [`NOT_BEFORE_SLACK_DAYS`] from issuance, so a
 //! worker or viewer whose clock is a little behind doesn't reject a freshly issued
@@ -55,21 +65,25 @@
 //! [`Display`](std::fmt::Display) text is the message printed to the user.
 //! `crate::enroll::registry::EnrollIssueError` wraps it.
 
+use crate::blocks::atomic_write::{write_atomic, write_private_key_atomic};
+pub(crate) use files::ca_not_after;
+use files::{ca_params, load_ca_key, write_server_pair};
 use pleochroma_net::{messages::PeerRole, tls};
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
-};
+use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose};
 use std::{
     fmt,
     net::IpAddr,
     path::{Path, PathBuf},
 };
 use time::{Duration, OffsetDateTime};
+use zeroize::Zeroizing;
 
+mod files;
 pub mod role;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_halfway;
 
 pub use role::{
     ADMIN_ALLOWLIST_FILE, ADMIN_CN_PREFIX, LEGACY_ALLOWLIST_FILE, MONITOR_ALLOWLIST_FILE,
@@ -183,8 +197,9 @@ impl fmt::Display for PkiError {
             Self::ReservedRolePrefix { name } => write!(
                 f,
                 "--name {name:?} starts with {WORKER_CN_PREFIX:?}, {MONITOR_CN_PREFIX:?} or {ADMIN_CN_PREFIX:?}, which \
-                 mark WORKER, MONITOR and ADMIN certificates -- pick another name for a viewer, or pass --role worker \
-                 for a worker certificate"
+                 mark WORKER, MONITOR and ADMIN certificates and come only from the role the certificate is issued \
+                 for -- pick another name, or pass --role worker for a worker certificate (monitor and admin \
+                 certificates come from `cert issue-token --role monitor|admin`)"
             ),
             Self::Rcgen { context, source } => write!(f, "{context}: {source}"),
             Self::RcgenAtPath { path, source } => write!(f, "{}: {source}", path.display()),
@@ -241,9 +256,14 @@ fn not_after(lifetime_days: i64) -> OffsetDateTime {
 /// `pleochroma-worker cert init --dir <pki-dir>`: generates a new private CA keypair and
 /// self-signed certificate.
 ///
-/// Refuses to run if `<pki-dir>` already contains a CA, since overwriting one would
-/// invalidate every certificate issued from it. There is no `--force`: removing the old
-/// files is a deliberate step.
+/// Refuses to run if `<pki-dir>` already contains a CA (`ca.pem` and `ca.key`), since
+/// overwriting one would invalidate every certificate issued from it. There is no `--force`:
+/// removing the old files is a deliberate step. Only one of the two files is the leftover of an
+/// `init` that stopped half way and is finished: a lone `ca.key` gets its certificate, a lone
+/// `ca.pem` (which can sign nothing) is replaced together with a new key.
+///
+/// The key is written first and the certificate second, each through a synced temporary file,
+/// and a failure after the key removes the key this call wrote.
 ///
 /// # Errors
 ///
@@ -259,33 +279,35 @@ pub fn init(dir: &Path) -> Result<(), PkiError> {
 
     let ca_cert_path = dir.join(CA_CERT_FILE);
     let ca_key_path = dir.join(CA_KEY_FILE);
-    if ca_cert_path.exists() || ca_key_path.exists() {
+    let (cert_present, key_present) = (ca_cert_path.exists(), ca_key_path.exists());
+    if cert_present && key_present {
         return Err(PkiError::CaAlreadyExists {
             dir: dir.to_path_buf(),
         });
     }
 
-    let key_pair = KeyPair::generate().map_err(|source| PkiError::Rcgen {
-        context: "CA key generation failed",
-        source,
-    })?;
-    let mut params =
-        CertificateParams::new(Vec::<String>::new()).map_err(|source| PkiError::Rcgen {
-            context: "unexpected error building an empty SAN list",
+    // One file of the pair is the leftover of an `init` that stopped half way. A certificate
+    // without its key can sign nothing, so a new CA replaces it; a key without its certificate
+    // is kept and gets the certificate it never received.
+    let key_pair = if key_present {
+        tracing::warn!(
+            "pleochroma-worker cert init: {} has no {CA_CERT_FILE} next to it (an earlier init stopped half way) -- finishing it with the existing key",
+            ca_key_path.display()
+        );
+        load_ca_key(&ca_key_path)?
+    } else {
+        if cert_present {
+            tracing::warn!(
+                "pleochroma-worker cert init: {} has no {CA_KEY_FILE} next to it, so it cannot sign anything -- replacing it with a new CA",
+                ca_cert_path.display()
+            );
+        }
+        KeyPair::generate().map_err(|source| PkiError::Rcgen {
+            context: "CA key generation failed",
             source,
-        })?;
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![
-        KeyUsagePurpose::KeyCertSign,
-        KeyUsagePurpose::CrlSign,
-        KeyUsagePurpose::DigitalSignature,
-    ];
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "pleochroma-worker private CA");
-    params.not_before = not_before_with_skew_slack();
-    params.not_after = not_after(CA_LIFETIME_DAYS);
-
+        })?
+    };
+    let params = ca_params()?;
     let cert = params
         .self_signed(&key_pair)
         .map_err(|source| PkiError::Rcgen {
@@ -293,12 +315,21 @@ pub fn init(dir: &Path) -> Result<(), PkiError> {
             source,
         })?;
 
-    std::fs::write(&ca_cert_path, cert.pem()).map_err(|source| PkiError::Io {
-        verb: "write",
-        path: ca_cert_path.clone(),
-        source,
-    })?;
-    tls::write_private_key_pem(&ca_key_path, &key_pair.serialize_pem())?;
+    // The key first, the certificate second, each through a temporary file that is synced and
+    // renamed. A failure after the key removes the key this call created, so no half pair stays.
+    if !key_present {
+        write_private_key_atomic(&ca_key_path, &Zeroizing::new(key_pair.serialize_pem()))?;
+    }
+    if let Err(source) = write_atomic(&ca_cert_path, cert.pem().as_bytes()) {
+        if !key_present {
+            let _ = std::fs::remove_file(&ca_key_path);
+        }
+        return Err(PkiError::Io {
+            verb: "write",
+            path: ca_cert_path,
+            source,
+        });
+    }
 
     tracing::info!(
         "pleochroma-worker cert init: wrote {} and {} -- CA expires {} (UTC)",
@@ -310,8 +341,9 @@ pub fn init(dir: &Path) -> Result<(), PkiError> {
 }
 
 /// Reloads the CA's signing identity from `<dir>/ca.pem` and `<dir>/ca.key`, as saved
-/// by [`init`]. Each `issue-*` subcommand is a fresh process, so there's nothing else
-/// in memory to sign with.
+/// by [`init`]. Every signing reads the CA afresh: a `cert issue-*` command runs in a
+/// process of its own, and a running coordinator calls this for each enrollment token and
+/// each certificate reissue, so no CA key is kept in memory between two signings.
 ///
 /// # Errors
 ///
@@ -327,12 +359,14 @@ pub(crate) fn load_ca(dir: &Path) -> Result<Issuer<'static, KeyPair>, PkiError> 
             dir: dir.to_path_buf(),
             source,
         })?;
-    let ca_key_pem =
-        std::fs::read_to_string(&ca_key_path).map_err(|source| PkiError::CaFileUnreadable {
+    // The CA key text is wiped when it goes out of scope.
+    let ca_key_pem = Zeroizing::new(std::fs::read_to_string(&ca_key_path).map_err(|source| {
+        PkiError::CaFileUnreadable {
             path: ca_key_path.clone(),
             dir: dir.to_path_buf(),
             source,
-        })?;
+        }
+    })?);
 
     let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(|source| PkiError::RcgenAtPath {
         path: ca_key_path.clone(),
@@ -377,14 +411,13 @@ pub fn issue_server(dir: &Path, hosts: &[String], ips: &[IpAddr]) -> Result<(), 
 /// Signs with the CA in `dir` and writes the certificate to `cert_path` and its key to `key_path`
 /// (a coordinator started with custom `--cert` and `--key` keeps using those files).
 ///
-/// The certificate is written through a temporary file and renamed, and so is the key
-/// ([`tls::write_private_key_pem`]), so a reader never sees a half-written file. The two renames
-/// cannot be one step. The pair rule: the certificate goes first and the key second, so a
-/// failure before the first rename changes nothing, and the key (which no peer ever reads) is
-/// the last file to change. A crash between the two leaves the new certificate beside the old
-/// key; loading that pair fails with a key mismatch (`crate::certs::load_certified_key`), a
-/// running coordinator keeps the certificate it already holds, and the next reissue (a changed
-/// address, or `cert issue-server`) writes both again.
+/// Everything that can fail is done before the first target file changes: the certificate and
+/// the key are each written to a staging file next to their target (synced, the key with its
+/// restricted rights), and only then do two renames follow back to back, the certificate first.
+/// A failure of the second rename puts the old certificate back, so an error leaves the old
+/// pair in place. Only a crash exactly between the two renames can leave the new certificate
+/// beside the old key; the next start (`crate::certs::migrate_server_certificate`) and the
+/// address watch reissue such a pair that does not load.
 ///
 /// # Errors
 ///
@@ -425,7 +458,7 @@ pub fn issue_server_to(
         .distinguished_name
         .push(DnType::CommonName, common_name);
     params.not_before = not_before_with_skew_slack();
-    params.not_after = not_after(LEAF_LIFETIME_DAYS);
+    params.not_after = files::leaf_not_after(dir);
     params.use_authority_key_identifier_extension = true;
     params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
@@ -444,35 +477,12 @@ pub fn issue_server_to(
             source,
         })?;
 
-    // The certificate goes to a temporary file first, the key is moved into place atomically
-    // (`write_private_key_pem` renames), then the certificate follows.
-    let mut temp_name = cert_path.as_os_str().to_owned();
-    temp_name.push(".tmp");
-    let temp_path = PathBuf::from(temp_name);
-    if let Some(parent) = cert_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|source| PkiError::Io {
-            verb: "create",
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    std::fs::write(&temp_path, cert.pem()).map_err(|source| PkiError::Io {
-        verb: "write",
-        path: temp_path.clone(),
-        source,
-    })?;
-    // Certificate first, key second (see the doc comment for why that order).
-    if let Err(source) = std::fs::rename(&temp_path, cert_path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(PkiError::Io {
-            verb: "write",
-            path: cert_path.to_path_buf(),
-            source,
-        });
-    }
-    tls::write_private_key_pem(key_path, &key_pair.serialize_pem())?;
+    write_server_pair(
+        cert_path,
+        key_path,
+        &cert.pem(),
+        &Zeroizing::new(key_pair.serialize_pem()),
+    )?;
 
     tracing::info!(
         "pleochroma-worker cert issue-server: wrote {} and {} (SANs: {}{}{}) -- expires {} (UTC)",
@@ -495,6 +505,7 @@ pub fn issue_server_to(
 /// # Errors
 ///
 /// See [`issue_client_with_role`].
+#[cfg(test)]
 pub fn issue_client(dir: &Path, name: &str, out: &Path) -> Result<(), PkiError> {
     issue_client_with_role(dir, name, out, PeerRole::Viewer)
 }
@@ -525,13 +536,8 @@ pub fn issue_client_with_role(
     role: PeerRole,
 ) -> Result<(), PkiError> {
     let ca_issuer = load_ca(dir)?;
-    let (cert, key_pair, not_after, common_name) = sign_client_leaf(&ca_issuer, name, role)?;
-
-    std::fs::create_dir_all(out).map_err(|source| PkiError::Io {
-        verb: "create",
-        path: out.to_path_buf(),
-        source,
-    })?;
+    let (cert, key_pair, not_after, common_name) =
+        sign_client_leaf(&ca_issuer, name, role, files::leaf_not_after(dir))?;
 
     let ca_source_path = dir.join(CA_CERT_FILE);
     let ca_pem = std::fs::read_to_string(&ca_source_path).map_err(|source| PkiError::Io {
@@ -539,32 +545,33 @@ pub fn issue_client_with_role(
         path: ca_source_path.clone(),
         source,
     })?;
-    let out_ca_path = out.join(CA_CERT_FILE);
-    let out_cert_path = out.join(CLIENT_CERT_FILE);
-    let out_key_path = out.join(CLIENT_KEY_FILE);
-    std::fs::write(&out_ca_path, &ca_pem).map_err(|source| PkiError::Io {
+    let bundle = pleochroma_net::enroll::ClaimedBundle {
+        ca_pem,
+        client_cert_pem: cert.pem(),
+        client_key_pem: Zeroizing::new(key_pair.serialize_pem()),
+    };
+    crate::enroll_client::put_bundle(out, &bundle).map_err(|source| PkiError::Io {
         verb: "write",
-        path: out_ca_path.clone(),
+        path: out.to_path_buf(),
         source,
     })?;
-    std::fs::write(&out_cert_path, cert.pem()).map_err(|source| PkiError::Io {
-        verb: "write",
-        path: out_cert_path.clone(),
-        source,
-    })?;
-    tls::write_private_key_pem(&out_key_path, &key_pair.serialize_pem())?;
 
     let fingerprint = tls::fingerprint(cert.der());
     let fingerprint_hex = tls::fingerprint_to_hex(&fingerprint);
     let allowlist_path = allowlist_in(dir, role);
-    tls::append_to_allowlist(&allowlist_path, &fingerprint, &common_name).map_err(|source| {
-        PkiError::AllowlistUpdate {
-            out_dir: out.to_path_buf(),
-            path: allowlist_path.clone(),
-            fingerprint_hex: fingerprint_hex.clone(),
-            name: common_name.clone(),
-            source: Box::new(source),
-        }
+    // The line records when the certificate ends, so the status can warn before it does.
+    tls::append_to_allowlist_until(
+        &allowlist_path,
+        &fingerprint,
+        &common_name,
+        Some(not_after.unix_timestamp()),
+    )
+    .map_err(|source| PkiError::AllowlistUpdate {
+        out_dir: out.to_path_buf(),
+        path: allowlist_path.clone(),
+        fingerprint_hex: fingerprint_hex.clone(),
+        name: common_name.clone(),
+        source: Box::new(source),
     })?;
 
     tracing::info!(
@@ -590,7 +597,12 @@ fn sign_client_leaf(
     ca_issuer: &Issuer<'static, KeyPair>,
     name: &str,
     role: PeerRole,
+    leaf_end: OffsetDateTime,
 ) -> Result<(rcgen::Certificate, KeyPair, OffsetDateTime, String), PkiError> {
+    // The name rule of every certificate and allowlist label (length limit, no control
+    // characters), applied here so no issue path can leave it out.
+    let name = tls::sanitize_allowlist_label(name);
+    let name = name.as_str();
     let label = [WORKER_CN_PREFIX, MONITOR_CN_PREFIX, ADMIN_CN_PREFIX]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))
@@ -612,7 +624,7 @@ fn sign_client_leaf(
         .distinguished_name
         .push(DnType::CommonName, common_name.as_str());
     params.not_before = not_before_with_skew_slack();
-    params.not_after = not_after(LEAF_LIFETIME_DAYS);
+    params.not_after = leaf_end;
     params.use_authority_key_identifier_extension = true;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -647,13 +659,15 @@ pub struct InMemoryClientBundle {
     /// PEM text of the issued client certificate.
     pub client_cert_pem: String,
     /// PEM text of the issued client certificate's private key.
-    pub client_key_pem: String,
+    pub client_key_pem: Zeroizing<String>,
     /// The issued client certificate's SHA-256 fingerprint, appended to the role's
     /// allowlist only once the enrollment token is actually claimed (never at issue
     /// time -- see `crate::enroll`).
     pub client_fingerprint: tls::Fingerprint,
     /// The Common Name the certificate was issued under (`worker:<name>` for a worker).
     pub common_name: String,
+    /// When the certificate ends: recorded on the allowlist line when the token is claimed.
+    pub not_after: OffsetDateTime,
 }
 
 /// Mints a client certificate for `role` exactly like [`issue_client_with_role`] does,
@@ -674,7 +688,8 @@ pub fn issue_client_in_memory(
     role: PeerRole,
 ) -> Result<InMemoryClientBundle, PkiError> {
     let ca_issuer = load_ca(dir)?;
-    let (cert, key_pair, _not_after, common_name) = sign_client_leaf(&ca_issuer, name, role)?;
+    let (cert, key_pair, not_after, common_name) =
+        sign_client_leaf(&ca_issuer, name, role, files::leaf_not_after(dir))?;
 
     let ca_cert_path = dir.join(CA_CERT_FILE);
     let ca_pem = std::fs::read_to_string(&ca_cert_path).map_err(|source| PkiError::Io {
@@ -693,9 +708,10 @@ pub fn issue_client_in_memory(
         ca_pem,
         ca_fingerprint,
         client_cert_pem: cert.pem(),
-        client_key_pem: key_pair.serialize_pem(),
+        client_key_pem: Zeroizing::new(key_pair.serialize_pem()),
         client_fingerprint,
         common_name,
+        not_after,
     })
 }
 
@@ -713,16 +729,4 @@ pub fn default_viewer_allowlist_path(ca_path: &Path) -> PathBuf {
 #[must_use]
 pub fn default_worker_allowlist_path(ca_path: &Path) -> PathBuf {
     worker_allowlist_in(&role::pki_dir_of(ca_path))
-}
-
-/// The default MONITOR allowlist next to the `--ca` file: `allowlist-monitors.txt`.
-#[must_use]
-pub fn default_monitor_allowlist_path(ca_path: &Path) -> PathBuf {
-    monitor_allowlist_in(&role::pki_dir_of(ca_path))
-}
-
-/// The default ADMIN allowlist next to the `--ca` file: `allowlist-admins.txt`.
-#[must_use]
-pub fn default_admin_allowlist_path(ca_path: &Path) -> PathBuf {
-    admin_allowlist_in(&role::pki_dir_of(ca_path))
 }

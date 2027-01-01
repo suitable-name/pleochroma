@@ -39,10 +39,8 @@ export component TiltChart inherits Rectangle {
         }
         let clamped: float = Math.max(-90.0, Math.min(90.0, tilt-deg));
         let shifted: float = clamped + 90.0;
+        // At +90 the lower sample is still 179, with the whole weight on 180.
         let lower-idx: int = Math.max(0, Math.min(179, Math.floor(shifted)));
-        if lower-idx >= 179 {
-            return values[180];
-        }
         let frac: float = shifted - lower-idx;
         return values[lower-idx] * (1.0 - frac) + values[lower-idx + 1] * frac;
     }
@@ -55,10 +53,10 @@ export component TiltChart inherits Rectangle {
     }
 
     height: 180px;
-    background: #050811;
+    background: Theme.chart-bg;
     border-radius: Theme.radius-md;
     border-width: 1px;
-    border-color: #1e293b;
+    border-color: Theme.chart-border;
     clip: true;
 
     if !root.ready: VerticalLayout {
@@ -76,9 +74,9 @@ export component TiltChart inherits Rectangle {
     // Y-axis reference grid. `plot`'s y/height (10px/140px) are mirrored here as literals:
     // `plot` only exists while `ready`, and an always-present sibling cannot read the
     // geometry of a conditionally instantiated element.
-    Rectangle { y: 10px + 140px * 0.25; width: 100%; height: 1px; background: #1e293b44; }
-    Rectangle { y: 10px + 140px * 0.50; width: 100%; height: 1px; background: #1e293b66; }
-    Rectangle { y: 10px + 140px * 0.75; width: 100%; height: 1px; background: #1e293b44; }
+    Rectangle { y: 10px + 140px * 0.25; width: 100%; height: 1px; background: Theme.chart-grid; }
+    Rectangle { y: 10px + 140px * 0.50; width: 100%; height: 1px; background: Theme.chart-grid-mid; }
+    Rectangle { y: 10px + 140px * 0.75; width: 100%; height: 1px; background: Theme.chart-grid; }
 
     Text { x: 6px; y: 10px - 4px; text: "100%"; font-size: 11px; color: Theme.text-disabled; }
     Text { x: 6px; y: 10px + 140px * 0.25 - 4px; text: "75%"; font-size: 11px; color: Theme.text-disabled; }
@@ -104,7 +102,7 @@ export component TiltChart inherits Rectangle {
                 width: 100%; height: 100%; fit: fill;
                 commands: path;
                 viewbox-width: 100; viewbox-height: 100;
-                stroke: #ef4444;
+                stroke: Theme.chart-extinction;
                 stroke-width: root.selected-axis-index == idx ? 2px : 1.2px;
                 opacity: root.selected-axis-index == idx ? 1.0 : 0.28;
                 fill: transparent;
@@ -135,7 +133,7 @@ export component TiltChart inherits Rectangle {
                 width: 100%; height: 100%; fit: fill;
                 commands: root.active-extinction-path;
                 viewbox-width: 100; viewbox-height: 100;
-                stroke: #ef4444;
+                stroke: Theme.chart-extinction;
                 stroke-width: 2px;
                 fill: transparent;
             }
@@ -161,7 +159,7 @@ export component TiltChart inherits Rectangle {
                 x: plot.width * 0.5 - 0.5px;
                 width: 1px;
                 height: 100%;
-                background: #33415577;
+                background: Theme.chart-guide;
             }
 
             tooltip-area := TouchArea {
@@ -173,7 +171,7 @@ export component TiltChart inherits Rectangle {
                 x: plot.width * ((root.snap-tilt-deg(tooltip-area.mouse-x, plot.width) + 90.0) / 180.0) - 0.5px;
                 width: 1px;
                 height: 100%;
-                background: #94a3b877;
+                background: Theme.chart-crosshair;
             }
         }
 
@@ -193,10 +191,10 @@ export component TiltChart inherits Rectangle {
             y: plot.y + Math.max(0px, Math.min(plot.height - self.card-h, tooltip-area.mouse-y - self.card-h - 8px));
             width: self.card-w;
             height: self.card-h;
-            background: #0f1523ee;
+            background: Theme.surface-graph-popup;
             border-radius: Theme.radius-sm;
             border-width: 1px;
-            border-color: #334155;
+            border-color: Theme.border-dialog;
 
             VerticalLayout {
                 padding: 5px;
@@ -230,7 +228,7 @@ export component TiltChart inherits Rectangle {
                 }
                 if root.show-extinction: HorizontalLayout {
                     spacing: 5px;
-                    Rectangle { width: 7px; height: 7px; border-radius: 3px; background: #ef4444; }
+                    Rectangle { width: 7px; height: 7px; border-radius: 3px; background: Theme.chart-extinction; }
                     Text {
                         text: "Extinction " + Math.round(root.interpolated-value(root.active-extinction-values, tooltip-card.tilt-deg)) + "%";
                         font-size: 11px;
@@ -242,23 +240,20 @@ export component TiltChart inherits Rectangle {
         }
     }
 
-    // X-axis angle labels: -90 to +90 in 30 degree steps, evenly spaced. `x`/`width`
-    // mirror `plot`'s literally (`plot` is conditional, this row is not). "0°" is the
-    // shared table-up point, bolded as the sweep's centre.
-    HorizontalLayout {
-        x: 32px;
+    // X-axis angle labels: -90 to +90 in 30 degree steps. Each label is anchored by its angle,
+    // as on the desktop: the first starts at the plot's left edge (32px, mirrored literally since
+    // `plot` is conditional), the last ends at its right edge and the ones between are centred on
+    // their tick. "0°" is the shared table-up point, bolded as the sweep's centre.
+    for val[idx] in root.axis-tick-labels : Text {
         y: 154px;
-        width: parent.width - 44px;
-        spacing: 2px;
-
-        for val[idx] in root.axis-tick-labels : Text {
-            horizontal-stretch: 1;
-            text: val;
-            font-size: 11px;
-            color: idx == 3 ? Theme.accent-cyan : #64748b;
-            font-weight: idx == 3 ? 700 : 400;
-            horizontal-alignment: center;
-            overflow: elide;
-        }
+        x: 32px + (root.width - 44px) * (idx / 6.0) - self.width * (idx / 6.0);
+        // A narrow chart has no room for the words between the ticks: the angle alone then, and
+        // the whole label for a screen reader.
+        text: root.width < 640px && (idx == 0 || idx == 6) ? (idx == 0 ? "-90°" : "90°")
+            : (root.width < 480px && idx == 3 ? "0°" : val);
+        accessible-label: val;
+        font-size: 11px;
+        color: idx == 3 ? Theme.accent-cyan : Theme.text-muted;
+        font-weight: idx == 3 ? 700 : 400;
     }
 }

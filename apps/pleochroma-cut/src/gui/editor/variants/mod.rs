@@ -9,87 +9,111 @@
 //!
 //! # Where things live
 //!
-//! - [`rows`], [`form`], [`diff`], [`branch`], [`apply`], [`capture`] and [`store`] are plain
-//!   data and logic with no window in them, and their tests run without one. [`store`] works on
-//!   a `&Database`, so its tests use an in-memory library.
-//! - [`actions`] holds what each button does (save, rename, note, delete, open), [`comparing`]
-//!   the two comparisons, and this module the shared state, the list and the glue to
-//!   `ui/models/variants.slint` and `ui/components/editor_inspector/variants_section.slint`.
+//! The list rows, the forms, the text comparison, the branch, the sentences, the save rule and
+//! what an answer does to the page are `pleochroma_editor::variants`, shared with the browser.
+//! The modules here:
+//!
+//! - [`actions`]: what the buttons do.
+//! - [`capture`]: the picture of a design.
+//! - [`comparing`]: the two comparisons.
+//! - [`jobs`]: how an answer finds the window's state.
+//! - [`material`]: what an opened or compared variant brings with it.
+//! - [`pictures`]: the pictures of the list, known and still to be read.
+//! - [`rows_model`]: the list as the view reads it.
+//! - [`store`]: the library calls with plain-English errors.
+//! - [`trial_save`]: saving a design of another view as a variant.
+//!
+//! This module holds the shared state, the list and the glue to `ui/models/variants.slint` and
+//! `ui/components/editor_inspector/variants_section.slint`.
 //!
 //! # Threads
 //!
 //! Nothing here waits on the library or draws a picture on the UI thread. Every action that
-//! needs the library (the list, a save, a rename, opening, comparing) runs on a short worker
-//! thread ([`spawn_job`]) and comes back to the UI thread through the event loop; an answer
-//! that arrives after the design changed or a newer request was made is dropped. While a
-//! save, rename, delete, open or comparison is being worked out, `VariantsModel.busy` switches
-//! the buttons off, so two never overlap.
+//! needs the library runs on `background::run_in_background` or on the vault desk
+//! (`vault_desk`) and comes back to the UI thread through [`jobs::landing`]; an answer that
+//! arrives after the design changed or a newer request was made is dropped, and so is one for
+//! a window that was released meanwhile. While a save, rename, note, delete, open or
+//! comparison is being worked out, `VariantsModel.busy` switches the buttons off, so two never
+//! overlap.
+//!
+//! # What belongs to the window
+//!
+//! The shared state ([`Deps`]: the page, the pictures, the list model) is owned by the
+//! callbacks that [`setup_variants`] puts on `VariantsModel`, so it lives and dies with the
+//! window. Every job holds it weakly. There is no thread-local or static here: the Trials and
+//! Paths views are given a [`VariantsHandle`] (a weak handle on the same state) when they are
+//! wired, keep it in their own per-window state and pass it to [`save_design`].
+//!
+//! # Pictures
+//!
+//! The list is a `ListView` over one [`rows_model::RowsModel`], which tells the list what
+//! changed and builds a row when the list asks for it. A picture is read and decoded when a
+//! card asks for its row; [`pictures::Pictures`] keeps the decoded ones (bounded, keyed by
+//! variant id and revision).
 //!
 //! # Which variants are listed
 //!
 //! Only the open design's, found by its UUID ([`EditorState::design_uuid`]). The list is read
-//! when the view is shown and after every change made here, and a timer looks for a different
-//! design while the view is on screen. A variant belongs to the design and not to a file name:
-//! a copy made with Save As keeps the id and so shows the same variants.
+//! when the view is shown and after every change made here, and `design_moved` ends the page
+//! of another design. A variant belongs to the design and not to a file name: a copy made with
+//! Save As keeps the id and so shows the same variants.
 //!
 //! # Branches
 //!
-//! [`branch::Branch`] remembers the variant the open design was last opened from or saved as.
+//! [`Branch`] (`pleochroma_editor::variants`) remembers the variant the open design was last opened from or saved as.
 //! A new variant is saved with that one as its parent, which is how "from: Variant 2" appears
 //! on a row.
 
 mod actions;
-mod apply;
-mod branch;
 mod capture;
 mod comparing;
-mod diff;
-mod form;
-mod rows;
+mod jobs;
+mod material;
+mod pictures;
+mod rows_model;
 mod store;
 #[cfg(test)]
 mod tests;
 mod trial_save;
 
+pub(in crate::gui) use capture::picture_png;
 pub(in crate::gui::editor) use trial_save::save_design;
 
 use super::state::EditorState;
 use crate::{
-    EditorModel, MainWindow, VariantRowData, VariantsModel,
+    EditorModel, MainWindow, VariantsModel,
     bridge::render_thread::RenderContext,
-    gui::solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
+    gui::{
+        background::{Lost, Question, run_in_background},
+        model_sync::set_options,
+        solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
+        vault_desk,
+    },
+    local_time::WallClock,
 };
-use branch::Branch;
 use capture::Pixels;
-use form::Form;
-use pleochroma_vault::{
-    db::sqlite::Database,
-    model::{design_key::normalize_design_uuid, design_variant::VariantSummary},
+use jobs::landing;
+use pictures::{CAPACITY, PictureKey, Pictures};
+use pleochroma_editor::{
+    guide::HistoryView,
+    variants::{
+        branch::Branch,
+        form::Form,
+        origin::{OpenDesign, Origin, Standing, edit_stamp},
+        rows::{self, Choice, VariantRow},
+    },
 };
-use rows::{Choice, VariantRow};
-use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
+use pleochroma_vault::model::{design_key::normalize_design_uuid, design_variant::VariantSummary};
+use rows_model::{ListedRow, RowsModel};
+use slint::{ComponentHandle, ModelRc, SharedString};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    panic::{AssertUnwindSafe, catch_unwind},
-    rc::Rc,
-    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
-    thread,
+    rc::{Rc, Weak},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tracing::warn;
 
-/// `EditorModel.inspector_tab` of the History tab, which hosts the Variants view.
-const HISTORY_TAB: i32 = 4;
-
-/// `VariantsModel.view` of the Variants view.
-const VARIANTS_VIEW: i32 = 1;
-
-/// How often the timer looks for a different open design while the view is showing.
-const WATCH_INTERVAL: Duration = Duration::from_millis(400);
-
-/// What a worker thread's answer says when the thread itself failed.
-const THREAD_FAILED: &str = "Something went wrong inside the program. Nothing was changed.";
 
 /// What the view remembers between callbacks. UI thread only.
 #[derive(Default)]
@@ -100,30 +124,97 @@ struct Page {
     epoch: u64,
     /// The design's variants as last listed, oldest first.
     list: Vec<VariantSummary>,
-    /// The pictures of `list`, by variant id.
-    pictures: HashMap<i64, Pixels>,
     /// What the compare boxes' entries stand for, in the boxes' order.
     choices: Vec<Choice>,
-    /// Counts listings; an answer for an older one is dropped.
-    request: u64,
     /// The variant the open design was last opened from or saved as.
     branch: Branch,
     /// What the form above the list is for.
     form: Form,
-    /// A save, rename, delete, open or comparison is being worked out.
+    /// A save, rename, note, delete, open or comparison is being worked out.
     busy: bool,
     /// Counts text comparisons and closings; an answer for an older one is dropped.
     compare_token: u64,
+    /// Counts the starts over of the page (another design, the same file opened again). A job
+    /// carries the number it started under; its answer for an older one is dropped whole, so
+    /// it cannot unlock, close or fill a form, move the branch or open a comparison that
+    /// belongs to a later page.
+    operation: u64,
 }
 
-/// Everything the callbacks share.
+impl Page {
+    /// The number a job started now carries.
+    const fn ticket(&self) -> u64 {
+        self.operation
+    }
+
+    /// Whether a job that started under `ticket` still belongs to this page.
+    const fn is_current(&self, ticket: u64) -> bool {
+        self.operation == ticket
+    }
+
+    /// The listed variants as rows, newest first, with the one the open design (at design
+    /// epoch `epoch`) came from marked. `now` is in Unix seconds.
+    fn rows(&self, epoch: u64, now: i64) -> Vec<VariantRow> {
+        let branch = self
+            .uuid
+            .as_deref()
+            .and_then(|uuid| self.branch.get(uuid, epoch));
+        rows::build_rows(&store::entries(&self.list), branch, now, &|seconds| {
+            WallClock::at(seconds).seconds()
+        })
+    }
+
+    /// The rows of [`Self::rows`], each with the key of its picture.
+    fn listed_rows(&self, epoch: u64, now: i64) -> Vec<ListedRow> {
+        let keys: HashMap<i64, PictureKey> = self
+            .list
+            .iter()
+            .map(|summary| (summary.variant_id, store::picture_key(summary)))
+            .collect();
+        self.rows(epoch, now)
+            .into_iter()
+            .filter_map(|row| {
+                keys.get(&row.id)
+                    .map(|&picture| ListedRow { row, picture })
+            })
+            .collect()
+    }
+
+    /// Whether the page is about a different design than `identity`, or about the same file
+    /// before it was opened again (its history, and so any step chosen in the form, is gone).
+    fn is_about_another(&self, identity: &Identity) -> bool {
+        self.uuid != identity.uuid || self.epoch != identity.epoch
+    }
+
+    /// Starts over for the design `uuid` at `epoch`: everything shown for the previous one is
+    /// gone (the busy flag, the form, the list), the branch memory stays, and every job still
+    /// out for the old page is made stale.
+    fn start_over(&mut self, uuid: Option<String>, epoch: u64) {
+        *self = Self {
+            uuid,
+            epoch,
+            branch: std::mem::take(&mut self.branch),
+            compare_token: self.compare_token.wrapping_add(1),
+            operation: self.operation.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+}
+
+/// Everything the callbacks share. Owned by the callbacks of the window it was wired for (see
+/// the module docs), so it goes with the window.
 struct Deps {
     state: Rc<RefCell<EditorState>>,
     render_ctx: Arc<Mutex<RenderContext>>,
     preview_state: Arc<SolidPreviewState>,
     solid_last_solved: SolidLastSolved,
-    db: Arc<Mutex<Database>>,
     page: RefCell<Page>,
+    /// The pictures of the list: cached, asked for and being read.
+    pictures: Rc<Pictures>,
+    /// The model behind `VariantsModel.rows`, one for the window.
+    rows: Rc<RowsModel>,
+    /// Which listing is still wanted.
+    asked: Question,
 }
 
 impl Deps {
@@ -134,44 +225,21 @@ impl Deps {
     }
 }
 
-thread_local! {
-    /// The shared state, for the continuations that come back from a worker thread (an `Rc`
-    /// cannot cross to it). UI-thread-only.
-    static LIVE: RefCell<Option<Rc<Deps>>> = const { RefCell::new(None) };
-
-    /// The timer behind [`WATCH_INTERVAL`]. UI-thread-only.
-    static TICKER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+/// A weak handle on one window's variants state, given to the views that save a design as a
+/// variant (Trials, Paths) when they are wired for that window. It owns
+/// nothing: the callbacks of the window own the state, and the handle goes dead with them, so a
+/// handle kept by a view of a released window saves nothing and a handle of another window never
+/// reaches this one's state.
+#[derive(Clone, Default)]
+pub(in crate::gui::editor) struct VariantsHandle {
+    deps: Weak<Deps>,
 }
 
-/// Forgets what a previous main window left behind: the shared state (with its database) and the
-/// watch timer. See `gui::window_release`.
-pub(super) fn release_window_state() {
-    let deps = LIVE.with(|cell| cell.borrow_mut().take());
-    let ticker = TICKER.with(|cell| cell.borrow_mut().take());
-    drop(deps);
-    drop(ticker);
-}
-
-/// Names this module's holders in `out` while they are still set. See
-/// `gui::window_release::live_holders`.
-#[cfg(feature = "ui-harness")]
-pub(super) fn note_holders(out: &mut Vec<&'static str>) {
-    if LIVE.with(|cell| cell.borrow().is_some()) {
-        out.push("editor::variants LIVE (vault, editor state)");
+impl VariantsHandle {
+    /// The window's shared state, while that window's callbacks are alive.
+    fn upgrade(&self) -> Option<Rc<Deps>> {
+        self.deps.upgrade()
     }
-    if TICKER.with(|cell| cell.borrow().is_some()) {
-        out.push("editor::variants TICKER");
-    }
-}
-
-/// The shared state, once [`setup_variants`] has run.
-fn live_deps() -> Option<Rc<Deps>> {
-    LIVE.with(|cell| cell.borrow().clone())
-}
-
-/// Runs `call` with the library, holding its lock only for the call.
-fn with_db<T>(db: &Mutex<Database>, call: impl FnOnce(&Database) -> T) -> T {
-    call(&db.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// The time in Unix seconds.
@@ -193,12 +261,32 @@ struct Identity {
     epoch: u64,
 }
 
-impl Identity {
-    /// Whether this is still the design with `uuid` as it was opened at `epoch`: the check an
-    /// action makes before it uses something chosen earlier (a step of its history, a variant
-    /// that was loading). Another design, or the same file opened again, is not.
-    fn is_design(&self, uuid: &str, epoch: u64) -> bool {
-        self.uuid.as_deref() == Some(uuid) && self.epoch == epoch
+impl Deps {
+    /// The open design and its history step, while the editor state can be read.
+    fn now(&self) -> Option<OpenDesign> {
+        self.with_state(|state| {
+            let identity = identity_of(state);
+            OpenDesign {
+                uuid: identity.uuid,
+                epoch: identity.epoch,
+                stamp: edit_stamp(&state.session),
+            }
+        })
+    }
+
+    /// The origin of an action clicked now; `None` while the editor state is in use.
+    fn origin(&self) -> Option<Origin> {
+        let design = self.now()?;
+        Some(Origin {
+            ticket: self.page.borrow().ticket(),
+            design,
+        })
+    }
+
+    /// How the window stands to `origin` now.
+    fn standing(&self, origin: &Origin) -> Standing {
+        let now = self.now();
+        origin.standing(self.page.borrow().ticket(), now.as_ref())
     }
 }
 
@@ -208,66 +296,6 @@ fn identity_of(state: &EditorState) -> Identity {
         uuid: normalize_design_uuid(state.design_uuid()).filter(|_| state.has_design),
         epoch: state.design_epoch.load(Ordering::Relaxed),
     }
-}
-
-/// Runs `work` on a new thread and `done` with its answer on the UI thread. A panic in `work`
-/// comes back as an error, so `done` always runs.
-///
-/// # Errors
-///
-/// A plain sentence when the thread cannot be started; `done` does not run then.
-fn spawn_job<T: Send + 'static>(
-    ui: &MainWindow,
-    name: &str,
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-    done: impl FnOnce(&MainWindow, Result<T, String>) + Send + 'static,
-) -> Result<(), String> {
-    let weak = ui.as_weak();
-    thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(move || {
-            let answer =
-                catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(THREAD_FAILED.into()));
-            let _ = weak.upgrade_in_event_loop(move |ui| done(&ui, answer));
-        })
-        .map(|_| ())
-        .map_err(|error| {
-            warn!("could not start the variants thread: {error}");
-            "The program could not start the work. Try again in a moment.".to_owned()
-        })
-}
-
-/// The custom materials the render thread holds, for writing the text of a design.
-fn custom_materials(deps: &Deps) -> Vec<pleochroma::optics::materials::GemMaterial> {
-    RenderContext::lock(&deps.render_ctx)
-        .custom_materials
-        .as_ref()
-        .clone()
-}
-
-fn to_data(row: &VariantRow, picture: Option<&Pixels>) -> VariantRowData {
-    VariantRowData {
-        key: row.id.to_string().into(),
-        name: row.name.as_str().into(),
-        note: row.note.as_str().into(),
-        age: row.age.as_str().into(),
-        exact: row.exact.as_str().into(),
-        parent: row.parent.as_str().into(),
-        opened_from: row.opened_from,
-        picture: picture.map_or_else(Image::default, |pixels| {
-            crate::bridge::pixel_buffer::rgba_image(pixels.clone())
-        }),
-        has_picture: picture.is_some(),
-    }
-}
-
-fn strings_model(strings: Vec<String>) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(
-        strings
-            .into_iter()
-            .map(SharedString::from)
-            .collect::<Vec<_>>(),
-    ))
 }
 
 // --- the list ----------------------------------------------------------------------------
@@ -280,21 +308,17 @@ fn publish(ui: &MainWindow, deps: &Deps) {
     let (rows, labels, selection) = {
         let mut page = deps.page.borrow_mut();
         let epoch = live_epoch.unwrap_or(page.epoch);
-        let branch = page
-            .uuid
-            .as_deref()
-            .and_then(|uuid| page.branch.get(uuid, epoch));
-        let rows: Vec<VariantRowData> = rows::build_rows(&page.list, branch, unix_now())
-            .iter()
-            .map(|row| to_data(row, page.pictures.get(&row.id)))
-            .collect();
-        let (choices, labels) = rows::build_choices(&page.list);
+        let rows = page.listed_rows(epoch, unix_now());
+        let (choices, labels) = rows::build_choices(&store::entries(&page.list), &|seconds| {
+            WallClock::at(seconds).seconds()
+        });
         let selection = rows::reselect(&page.choices, first, second, &choices);
         page.choices = choices;
         (rows, labels, selection)
     };
-    model.set_rows(ModelRc::new(VecModel::from(rows)));
-    model.set_choices(strings_model(labels));
+    deps.rows.update(rows);
+    let labels: Vec<SharedString> = labels.into_iter().map(SharedString::from).collect();
+    set_options(&model.get_choices(), &labels, |new| model.set_choices(new));
     model.set_compare_first(selection.0);
     model.set_compare_second(selection.1);
     model.set_list_error(SharedString::new());
@@ -304,21 +328,12 @@ fn publish(ui: &MainWindow, deps: &Deps) {
 /// Empties everything shown for the previous design and starts over for `uuid` (`None` when
 /// no design is open).
 fn forget_design(ui: &MainWindow, deps: &Deps, uuid: Option<String>, epoch: u64) {
-    {
-        let mut page = deps.page.borrow_mut();
-        let branch = std::mem::take(&mut page.branch);
-        *page = Page {
-            uuid,
-            epoch,
-            branch,
-            request: page.request,
-            compare_token: page.compare_token.wrapping_add(1),
-            ..Page::default()
-        };
-    }
+    deps.page.borrow_mut().start_over(uuid, epoch);
+    // A list of the design before never lands.
+    deps.asked.withdraw();
     let model = ui.global::<VariantsModel>();
-    model.set_rows(ModelRc::default());
-    model.set_choices(ModelRc::default());
+    deps.rows.update(Vec::new());
+    set_options(&model.get_choices(), &[], |new| model.set_choices(new));
     model.set_compare_first(0);
     model.set_compare_second(1);
     model.set_loaded(false);
@@ -330,11 +345,9 @@ fn forget_design(ui: &MainWindow, deps: &Deps, uuid: Option<String>, epoch: u64)
     model.set_diff_busy(false);
 }
 
-/// Whether the page was built for a different design than the open one, or for the same file
-/// before it was opened again (its history, and so any step chosen in the form, is gone).
+/// [`Page::is_about_another`] for the window's page.
 fn page_is_about_another_design(deps: &Deps, identity: &Identity) -> bool {
-    let page = deps.page.borrow();
-    page.uuid != identity.uuid || page.epoch != identity.epoch
+    deps.page.borrow().is_about_another(identity)
 }
 
 /// Starts a fresh page when the open design is not the one the page is about.
@@ -350,8 +363,8 @@ fn adopt_open_design(ui: &MainWindow, deps: &Deps) {
     }
 }
 
-/// Reads the open design's variants again. Does nothing while the editor is busy (the timer
-/// asks again).
+/// Reads the open design's variants again. Does nothing while the editor is busy (the caller
+/// that holds it ends in a refresh of the editor, which calls `design_moved`).
 fn refresh(ui: &MainWindow, deps: &Rc<Deps>) {
     let Some(identity) = deps.with_state(identity_of) else {
         return;
@@ -364,88 +377,183 @@ fn refresh(ui: &MainWindow, deps: &Rc<Deps>) {
     let Some(uuid) = identity.uuid else {
         return;
     };
-    let request = {
-        let mut page = deps.page.borrow_mut();
-        page.epoch = identity.epoch;
-        page.request = page.request.wrapping_add(1);
-        page.request
-    };
-    let db = Arc::clone(&deps.db);
+    deps.page.borrow_mut().epoch = identity.epoch;
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::variants::note_listing();
     let job_uuid = uuid.clone();
-    let started = spawn_job(
+    vault_desk::read(
         ui,
-        "variants-list",
-        // The pictures are decoded after the lock is let go: a design opening on the UI
-        // thread must not wait for the PNG decoding of a long variants list.
-        move || with_db(&db, |db| store::list_with_png(db, &job_uuid)).map(store::decode_pictures),
-        move |ui, answer| {
-            if let Some(deps) = live_deps() {
-                finish_listing(ui, &deps, request, &uuid, answer);
-            }
+        deps.asked.ask(),
+        move |vault| {
+            let rows = vault.read(|db| store::list(db, &job_uuid));
+            #[cfg(feature = "ui-harness")]
+            crate::harness_support::variants::LIST_ANSWERS.wait();
+            rows
         },
+        landing(
+            deps,
+            "The variants could not be read",
+            move |ui: &MainWindow, deps, answer| finish_listing(ui, deps, &uuid, answer),
+        ),
     );
-    if let Err(reason) = started {
-        ui.global::<VariantsModel>().set_list_error(reason.into());
-    }
 }
 
 /// [`refresh`]'s continuation.
 fn finish_listing(
     ui: &MainWindow,
     deps: &Rc<Deps>,
-    request: u64,
     uuid: &str,
-    answer: Result<Vec<(VariantSummary, Option<Pixels>)>, String>,
+    answer: Result<Vec<VariantSummary>, String>,
 ) {
-    {
+    let failed = {
         let mut page = deps.page.borrow_mut();
-        if page.request != request || page.uuid.as_deref() != Some(uuid) {
+        if page.uuid.as_deref() != Some(uuid) {
             return;
         }
-        if let Ok(entries) = &answer {
-            page.pictures = entries
-                .iter()
-                .filter_map(|(summary, picture)| {
-                    picture
-                        .as_ref()
-                        .map(|pixels| (summary.variant_id, pixels.clone()))
-                })
-                .collect();
-            page.list = entries.iter().map(|(summary, _)| summary.clone()).collect();
+        match answer {
+            Ok(list) => {
+                page.list = list;
+                None
+            }
+            Err(reason) => Some(reason),
         }
-    }
-    match answer {
-        Ok(_) => publish(ui, deps),
-        Err(reason) => {
-            let model = ui.global::<VariantsModel>();
-            model.set_list_error(reason.into());
-            model.set_loaded(true);
-        }
+    };
+    if let Some(reason) = failed {
+        let model = ui.global::<VariantsModel>();
+        model.set_list_error(reason.into());
+        model.set_loaded(true);
+    } else {
+        publish(ui, deps);
+        correct_offered_name(ui, deps);
     }
 }
 
-// --- the timer ---------------------------------------------------------------------------
+/// Lets an open save form offer a name that is free in the list just read, unless a save is
+/// being worked out (the name that is being saved is not changed under it) or the cutter has
+/// changed the name.
+fn correct_offered_name(ui: &MainWindow, deps: &Deps) {
+    let model = ui.global::<VariantsModel>();
+    let typed = model.get_form_name();
+    let corrected = {
+        let mut page = deps.page.borrow_mut();
+        if page.busy {
+            return;
+        }
+        let entries = store::entries(&page.list);
+        page.form.corrected_offer(typed.as_str(), &entries)
+    };
+    if let Some(name) = corrected {
+        model.set_form_name(name.into());
+    }
+}
+
+// --- the pictures ------------------------------------------------------------------------
+
+/// Reads the pictures the cards asked for, one job at a time.
+fn read_wanted(ui: &MainWindow, deps: &Rc<Deps>) {
+    let Some(keys) = deps.pictures.take_wanted() else {
+        return;
+    };
+    let done = landing(
+        deps,
+        "The pictures of the variants could not be read",
+        pictures_read,
+    );
+    let Some(vault) = vault_desk::vault() else {
+        return done(ui, Err(Lost::Closed));
+    };
+    run_in_background(
+        "variant-pictures",
+        ui,
+        // Decoded outside the read, so the connection is not held for the PNG decoding.
+        move || {
+            vault
+                .read(|db| store::read_pictures(db, &keys))
+                .map(decode_all)
+        },
+        done,
+    );
+}
+
+/// Every stored picture decoded (`None` for a variant with none or a damaged one).
+fn decode_all(stored: Vec<(PictureKey, Option<Vec<u8>>)>) -> Vec<(PictureKey, Option<Pixels>)> {
+    stored
+        .into_iter()
+        .map(|(key, png)| (key, png.as_deref().and_then(capture::decode_png)))
+        .collect()
+}
+
+/// [`read_wanted`]'s continuation. Pictures of a design that is gone by now go into the cache
+/// and change nothing.
+fn pictures_read(
+    ui: &MainWindow,
+    deps: &Rc<Deps>,
+    answer: Result<Vec<(PictureKey, Option<Pixels>)>, String>,
+) {
+    let keys = deps.pictures.landed(answer);
+    deps.rows.pictures_arrived(&keys);
+    read_wanted(ui, deps);
+}
+
+/// Stored pictures were drawn again: forgets the decoded ones and reads the open list again,
+/// as after a save.
+pub(in crate::gui) fn pictures_changed(ui: &MainWindow) {
+    ui.global::<VariantsModel>().invoke_pictures_changed();
+}
+
+/// [`pictures_changed`] on the window's state. A picture's key (id and time of saving) does not
+/// move when it is drawn again, so the cache has to be emptied and every card asked anew.
+fn forget_pictures(ui: &MainWindow, deps: &Rc<Deps>) {
+    deps.pictures.forget();
+    deps.rows.pictures_forgotten();
+    let listed = deps.page.borrow().uuid.is_some();
+    if listed {
+        refresh(ui, deps);
+    }
+}
+
+// --- another design ----------------------------------------------------------------------
 
 /// Whether the Variants view is on screen: the History tab is selected, not collapsed, and
 /// showing its variants.
 fn variants_showing(ui: &MainWindow) -> bool {
     let editor = ui.global::<EditorModel>();
-    editor.get_inspector_tab() == HISTORY_TAB
+    editor.get_inspector_tab() == pleochroma_editor::guide::InspectorTab::History.index()
         && !editor.get_inspector_collapsed()
-        && ui.global::<VariantsModel>().get_view() == VARIANTS_VIEW
+        && ui.global::<VariantsModel>().get_view() == HistoryView::Variants.index()
 }
 
-/// One look at the open design: while the view is showing, lists again if another design is
-/// open than the one the list is about.
-fn watch(ui: &MainWindow, deps: &Rc<Deps>) {
-    if !variants_showing(ui) {
-        return;
+/// What a changed design asks of the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageStep {
+    /// The page is about the open design.
+    Nothing,
+    /// The page is about another design and is hidden: it starts over and reads nothing (the
+    /// view reads when it is mounted).
+    StartOver,
+    /// The page is about another design and is on screen.
+    ListAgain,
+}
+
+/// What a changed design asks of the page. `stale`: the page is about another design.
+const fn page_step(showing: bool, stale: bool) -> PageStep {
+    match (stale, showing) {
+        (false, _) => PageStep::Nothing,
+        (true, true) => PageStep::ListAgain,
+        (true, false) => PageStep::StartOver,
     }
+}
+
+/// The open design changed. An edit of the same design changes nothing here.
+fn design_moved(ui: &MainWindow, deps: &Rc<Deps>) {
     let Some(identity) = deps.with_state(identity_of) else {
         return;
     };
-    if page_is_about_another_design(deps, &identity) {
-        refresh(ui, deps);
+    let stale = page_is_about_another_design(deps, &identity);
+    match page_step(variants_showing(ui), stale) {
+        PageStep::Nothing => {}
+        PageStep::StartOver => adopt_open_design(ui, deps),
+        PageStep::ListAgain => refresh(ui, deps),
     }
 }
 
@@ -479,28 +587,36 @@ fn key_handler(
     }
 }
 
-/// Wires the Variants view: its callbacks and the timer that keeps its list about the open
-/// design. Called once from `setup_editor_callbacks`.
+/// Wires the Variants view: its callbacks, its one list model and the reading of its pictures.
+/// Called once from `setup_editor_callbacks`. The handle it returns goes to the views that save
+/// a design as a variant.
 pub(in crate::gui::editor) fn setup_variants(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
     preview_state: &Arc<SolidPreviewState>,
     solid_last_solved: &SolidLastSolved,
-    db: &Arc<Mutex<Database>>,
-) {
+) -> VariantsHandle {
+    let pictures = Rc::new(Pictures::new(CAPACITY));
     let deps = Rc::new(Deps {
         state: Rc::clone(state),
         render_ctx: Arc::clone(render_ctx),
         preview_state: Arc::clone(preview_state),
         solid_last_solved: Arc::clone(solid_last_solved),
-        db: Arc::clone(db),
         page: RefCell::new(Page::default()),
+        rows: Rc::new(RowsModel::new(Rc::clone(&pictures))),
+        pictures,
+        asked: Question::default(),
     });
-    LIVE.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&deps)));
+    let handle = VariantsHandle {
+        deps: Rc::downgrade(&deps),
+    };
 
     let model = ui.global::<VariantsModel>();
+    model.set_rows(ModelRc::from(Rc::clone(&deps.rows)));
+    model.on_design_moved(handler(ui, &deps, design_moved));
     model.on_refresh(handler(ui, &deps, refresh));
+    model.on_pictures_changed(handler(ui, &deps, forget_pictures));
     model.on_submit_form(handler(ui, &deps, actions::submit_form));
     model.on_cancel_form(handler(ui, &deps, actions::cancel_form));
     model.on_compare_pictures(handler(ui, &deps, comparing::compare_pictures));
@@ -517,12 +633,17 @@ pub(in crate::gui::editor) fn setup_variants(
         }
     });
 
-    let timer = slint::Timer::default();
-    let weak = ui.as_weak();
-    timer.start(slint::TimerMode::Repeated, WATCH_INTERVAL, move || {
-        if let Some(ui) = weak.upgrade() {
-            watch(&ui, &deps);
-        }
+    // Held weakly: the state holds the pictures, which hold this closure. The read starts in a
+    // later turn, so all cards of one layout pass share a job and nothing starts inside a
+    // binding.
+    let (weak, owner) = (ui.as_weak(), Rc::downgrade(&deps));
+    deps.pictures.set_ask(move || {
+        let (weak, owner) = (weak.clone(), owner.clone());
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let (Some(ui), Some(deps)) = (weak.upgrade(), owner.upgrade()) {
+                read_wanted(&ui, &deps);
+            }
+        });
     });
-    TICKER.with(|cell| *cell.borrow_mut() = Some(timer));
+    handle
 }

@@ -16,11 +16,13 @@ use pleochroma::optics::materials::{GemMaterial, OpticalCharacter};
 
 use super::{
     CrystalAxis, CrystalOrientation,
-    presets::{ColorPresetId, color_preset, principal_angle_to_table_deg},
+    presets::{
+        ColorPreset, ColorPresetId, color_presets, preset_with_id, principal_angle_to_table_deg,
+    },
 };
 
 /// How strongly a rule is held.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RuleStrength {
     /// A preference: the planner charges `weight_per_deg` percent of the score for every degree
     /// beyond the tolerance.
@@ -33,7 +35,7 @@ pub enum RuleStrength {
 }
 
 /// What the rule asks for.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OrientationRuleKind {
     /// The material has no rule.
     None,
@@ -53,7 +55,7 @@ pub enum OrientationRuleKind {
 }
 
 /// A rule: what it asks for, how far a stone may be from it, how strongly it is held.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OrientationRule {
     /// What the rule asks for.
     pub kind: OrientationRuleKind,
@@ -104,6 +106,20 @@ const fn preferred(kind: OrientationRuleKind, tolerance_deg: f64) -> Orientation
 /// only an optic axis has none, and the optic axes lie in the alpha-gamma plane.
 #[must_use]
 pub fn default_rule(material: &GemMaterial) -> Option<OrientationRule> {
+    default_rule_in(material, GemMaterial::built_in())
+}
+
+/// Whether `name` is one of the `built_in` materials' names (compared exactly, ignoring ASCII
+/// case: `by_name` would also match a built-in name inside a longer custom one).
+fn is_built_in_name(name: &str, built_in: &[GemMaterial]) -> bool {
+    built_in
+        .iter()
+        .any(|material| material.name.eq_ignore_ascii_case(name))
+}
+
+/// [`default_rule`] against an explicit built-in table (the static slice `default_rule` passes;
+/// no table is built per call).
+fn default_rule_in(material: &GemMaterial, built_in: &[GemMaterial]) -> Option<OrientationRule> {
     use OrientationRuleKind::{FaceUp, InTablePlane, TableAcross};
     if material.optical_character == OpticalCharacter::Isotropic {
         return None;
@@ -137,10 +153,8 @@ pub fn default_rule(material: &GemMaterial) -> Option<OrientationRule> {
         // face-up colors), so it proposes nothing.
         // (`by_name` would also match a built-in name inside a longer custom one, so compare
         // the names exactly.)
-        name if !GemMaterial::built_in()
-            .iter()
-            .any(|built_in| built_in.name.eq_ignore_ascii_case(name))
-            && material.absorption.is_pleochroic
+        name if !is_built_in_name(name, built_in)
+            && material.absorption.pleochroic()
             && material.biaxial_delta_beta_alpha.is_none() =>
         {
             preferred(TableAcross, DEFAULT_TOLERANCE_DEG)
@@ -180,6 +194,21 @@ impl OrientationRule {
         material: &GemMaterial,
         orientation: &CrystalOrientation,
     ) -> Option<f64> {
+        let presets = match self.kind {
+            OrientationRuleKind::FaceUp(_) => color_presets(material),
+            _ => Vec::new(),
+        };
+        self.deviation_deg_with_presets(orientation, &presets)
+    }
+
+    /// [`Self::deviation_deg`] with the material's color-named presets already worked out
+    /// (only a color-named rule reads them).
+    #[must_use]
+    pub fn deviation_deg_with_presets(
+        &self,
+        orientation: &CrystalOrientation,
+        presets: &[ColorPreset],
+    ) -> Option<f64> {
         let tilt = orientation.axis.tilt_deg();
         match self.kind {
             OrientationRuleKind::None => None,
@@ -203,7 +232,7 @@ impl OrientationRule {
                 Some(along.acos().to_degrees())
             }
             OrientationRuleKind::FaceUp(id) => {
-                let preset = color_preset(material, id)?;
+                let preset = preset_with_id(presets, id)?;
                 Some(principal_angle_to_table_deg(
                     orientation,
                     preset.through_table,
@@ -213,9 +242,11 @@ impl OrientationRule {
     }
 
     /// Whether a stone oriented as `orientation` follows the rule (within its tolerance).
-    /// `None` when the rule says nothing about it.
+    /// `None` when the rule says nothing about it. The verdict compares the deviation it
+    /// prints, so only tests ask this.
+    #[cfg(test)]
     #[must_use]
-    pub fn is_followed(
+    pub(crate) fn is_followed(
         &self,
         material: &GemMaterial,
         orientation: &CrystalOrientation,
@@ -228,6 +259,7 @@ impl OrientationRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crystal_axis::color_preset;
 
     fn material(name: &str) -> GemMaterial {
         GemMaterial::by_name(name).unwrap_or_else(|| panic!("{name} is a built-in material"))
@@ -278,6 +310,8 @@ mod tests {
         }
     }
 
+    /// A custom material (a name outside the built-in slice) is told apart from a built-in
+    /// by name without building the material table; its rule is the color rule.
     #[test]
     fn a_custom_biaxial_pleochroic_material_proposes_no_rule() {
         let mut custom = material("Tanzanite");
@@ -293,6 +327,71 @@ mod tests {
                 DEFAULT_TOLERANCE_DEG
             ))
         );
+    }
+
+    /// The custom-name test reads the table it is handed (`default_rule` passes the static
+    /// built-in slice, never a rebuilt `all_materials`): a name in that table is a built-in, a
+    /// name outside it a custom material, whatever the material's other fields say.
+    #[test]
+    fn the_custom_name_test_reads_the_built_in_table_it_is_given() {
+        let mut uniaxial = material("Sapphire");
+        uniaxial.name = "My Blue Crystal".to_string();
+        uniaxial.absorption.is_pleochroic = true;
+        let across = Some(preferred(
+            OrientationRuleKind::TableAcross,
+            DEFAULT_TOLERANCE_DEG,
+        ));
+        assert_eq!(default_rule_in(&uniaxial, &[]), across);
+        // Once the name is in the table it is a built-in with no rule of its own.
+        assert_eq!(
+            default_rule_in(&uniaxial, std::slice::from_ref(&uniaxial)),
+            None
+        );
+        let mut other_case = uniaxial.clone();
+        other_case.name = "MY BLUE CRYSTAL".to_string();
+        assert_eq!(
+            default_rule_in(&other_case, std::slice::from_ref(&uniaxial)),
+            None
+        );
+        // A longer name that merely contains a built-in name is still custom.
+        assert!(is_built_in_name("Sapphire", GemMaterial::built_in()));
+        assert!(!is_built_in_name("Sapphire Blue", GemMaterial::built_in()));
+        assert_eq!(default_rule(&uniaxial), across);
+    }
+
+    /// What the Peridot paragraph of `default_rule` states, against the code. The rule is
+    /// Table Across at 15 degrees and measures the Crystal Axis (gamma); Peridot is biaxial, so
+    /// the face-up doubling is beta minus alpha, about half the largest birefringence and not
+    /// zero; the uniaxial Zircon and Moissanite have an axis of no doubling at all.
+    #[test]
+    fn the_peridot_rule_doc_matches_the_rule_and_the_material() {
+        let peridot = material("Peridot");
+        let rule = default_rule(&peridot).expect("a rule");
+        assert_eq!(rule.kind, OrientationRuleKind::TableAcross);
+        assert!((rule.tolerance_deg - 15.0).abs() < 1e-12);
+        // The axis the rule names is the Crystal Axis: gamma through the table follows it, alpha
+        // through the table (gamma in the plane) is 90 degrees off.
+        let gamma_up =
+            super::super::orientation_through_table(super::super::PrincipalDirection::Gamma);
+        let alpha_up =
+            super::super::orientation_through_table(super::super::PrincipalDirection::Alpha);
+        assert!(rule.deviation_deg(&peridot, &gamma_up).expect("a figure") < 1e-6);
+        let off = rule.deviation_deg(&peridot, &alpha_up).expect("a figure");
+        assert!((off - 90.0).abs() < 1e-3, "{off}");
+        // Biaxial: the face-up birefringence (beta minus alpha) is about half of gamma minus
+        // alpha, so the rule reduces the doubling and does not remove it.
+        let beta_alpha = peridot
+            .biaxial_delta_beta_alpha
+            .expect("peridot is biaxial");
+        let share = beta_alpha / peridot.birefringence_delta;
+        assert!((0.3..=0.6).contains(&share), "{share}");
+        assert!(beta_alpha > 0.0);
+        for uniaxial in ["Zircon", "Synthetic Moissanite"] {
+            assert!(
+                material(uniaxial).biaxial_delta_beta_alpha.is_none(),
+                "{uniaxial}"
+            );
+        }
     }
 
     #[test]

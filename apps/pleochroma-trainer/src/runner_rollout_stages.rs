@@ -5,9 +5,11 @@ use std::{
     time::Instant,
 };
 
-use pleochroma_ai::env::{StepWork, TeacherLabel, TeacherLabelWork, TierProbe, TierProbeWork};
+use pleochroma_ai::env::{
+    StagedWorkError, StepWork, TeacherLabel, TeacherLabelWork, TierProbe, TierProbeWork,
+};
 
-use super::{PendingStep, Slot, SlotOutcome, pool};
+use super::{PendingStep, RunnerError, Slot, SlotOutcome, pool};
 use crate::runner::progress::{TaskGuard, TrainingProgress};
 
 // A fixed payload bound independent of episode count and CPU width. A probe owns at most two
@@ -42,6 +44,7 @@ struct ProbeWork {
 /// search moves by the sampled action, never by the label), and the environment changes only
 /// when the step commits, after the label is complete and cached for that state.
 struct SlotWork {
+    error: Option<StagedWorkError>,
     /// The teacher search, until its label is complete.
     teacher: Option<TeacherLabelWork>,
     /// The policy search; taken when the step commits.
@@ -83,7 +86,10 @@ fn step_cost(slot: &Slot, labelled: bool) -> u64 {
     free.max(1) * (1 + u64::from(labelled)) * slot.obs.tiers.len() as u64
 }
 
-pub(super) fn step_pass(slots: &mut [Slot], context: PassContext<'_>) -> (Vec<SlotOutcome>, f32) {
+pub(super) fn step_pass(
+    slots: &mut [Slot],
+    context: PassContext<'_>,
+) -> (Vec<Result<SlotOutcome, RunnerError>>, f32) {
     let threads = pool::pool_threads();
     step_pass_with_limits(
         slots,
@@ -100,7 +106,7 @@ pub(super) fn step_pass_with_limits(
     slots: &mut [Slot],
     context: PassContext<'_>,
     limits: pool::StagedLimits,
-) -> (Vec<SlotOutcome>, f32) {
+) -> (Vec<Result<SlotOutcome, RunnerError>>, f32) {
     let plans: Vec<_> = slots
         .iter()
         .zip(context.fresh_labels)
@@ -128,7 +134,10 @@ pub(super) fn step_pass_with_limits(
     };
     let outcomes = pool::run_staged_items_ranked(slots, &plans, limits, &stages);
     (
-        outcomes,
+        outcomes
+            .into_iter()
+            .map(|outcome| outcome.map_err(RunnerError::from))
+            .collect(),
         stages.probe_micros.load(Ordering::Relaxed) as f32 / 1_000_000.0,
     )
 }
@@ -140,7 +149,7 @@ pub(in super::super) fn step_slot(
     progress: &TrainingProgress,
     slot_index: usize,
     limits: pool::StagedLimits,
-) -> (SlotOutcome, f32) {
+) -> Result<(SlotOutcome, f32), RunnerError> {
     let probe_size = cfg.label_h_deg.unwrap_or_else(|| slot.env.max_step_deg());
     let cached_label = pending
         .labelled
@@ -167,14 +176,14 @@ pub(in super::super) fn step_slot(
         },
         limits,
     );
-    (outcomes.remove(0), seconds)
+    Ok((outcomes.remove(0)?, seconds))
 }
 
-impl pool::ItemStages<Slot> for &PassStages<'_> {
+impl pool::ItemStages<Slot> for PassStages<'_> {
     type ProbeWork = ProbeWork;
-    type Probe = TierProbe;
+    type Probe = Result<TierProbe, StagedWorkError>;
     type FinishWork = SlotWork;
-    type Output = SlotOutcome;
+    type Output = Result<SlotOutcome, StagedWorkError>;
 
     fn prepare_probe(&self, w: usize, slot: &Slot, tier: usize, tail: &pool::Tail) -> ProbeWork {
         let slot_index = w + self.context.slot_offset;
@@ -196,7 +205,7 @@ impl pool::ItemStages<Slot> for &PassStages<'_> {
         work.inner.poll()
     }
 
-    fn complete_probe(&self, w: usize, slot: &Slot, tier: usize, work: ProbeWork) -> TierProbe {
+    fn complete_probe(&self, w: usize, slot: &Slot, tier: usize, work: ProbeWork) -> Self::Probe {
         let slot_index = w + self.context.slot_offset;
         work.task.update_detail(format!(
             "probe completion slot {slot_index} entry {} tier {tier}",
@@ -214,7 +223,7 @@ impl pool::ItemStages<Slot> for &PassStages<'_> {
         &self,
         w: usize,
         slot: &mut Slot,
-        probes: Vec<(usize, TierProbe)>,
+        probes: Vec<(usize, Self::Probe)>,
         tail: &pool::Tail,
     ) -> SlotWork {
         let slot_index = w + self.context.slot_offset;
@@ -222,6 +231,24 @@ impl pool::ItemStages<Slot> for &PassStages<'_> {
             "oracle/step slot {slot_index} entry {}",
             slot.entry
         ));
+        let probes: Result<Vec<_>, _> = probes
+            .into_iter()
+            .map(|(tier, probe)| probe.map(|probe| (tier, probe)))
+            .collect();
+        let probes = match probes {
+            Ok(probes) => probes,
+            Err(error) => {
+                return SlotWork {
+                    error: Some(error),
+                    teacher: None,
+                    step: None,
+                    step_done: false,
+                    label: None,
+                    fresh_label: false,
+                    task,
+                };
+            }
+        };
         let fresh = self.context.fresh_labels[w];
         let label = self.context.cached_labels[w].clone();
         if !fresh {
@@ -233,7 +260,7 @@ impl pool::ItemStages<Slot> for &PassStages<'_> {
         let env = &slot.env;
         let action = &self.context.pending[w].action;
         let scales = self.context.scales;
-        let prepare_step = || env.prepare_step_scaled_adaptive(action, scales, &parallel);
+        let prepare_step = || env.prepare_step_scaled(action, scales);
         let (teacher, step) = if fresh {
             task.update_detail(format!(
                 "teacher and policy preparation slot {slot_index} entry {}",
@@ -254,6 +281,7 @@ impl pool::ItemStages<Slot> for &PassStages<'_> {
             (None, prepare_step())
         };
         let work = SlotWork {
+            error: None,
             teacher,
             step: Some(step),
             step_done: false,
@@ -270,6 +298,9 @@ impl pool::ItemStages<Slot> for &PassStages<'_> {
     }
 
     fn poll_finish(&self, work: &mut SlotWork) -> bool {
+        if work.error.is_some() {
+            return true;
+        }
         // Poll both, so each retries its own bounded submission.
         let teacher = work.teacher.as_mut().is_some_and(TeacherLabelWork::poll);
         let step = !work.step_done && work.step.as_mut().is_some_and(StepWork::poll);
@@ -282,7 +313,10 @@ impl pool::ItemStages<Slot> for &PassStages<'_> {
         slot: &mut Slot,
         work: &mut SlotWork,
         tail: &pool::Tail,
-    ) -> Option<SlotOutcome> {
+    ) -> Option<Self::Output> {
+        if let Some(error) = work.error.take() {
+            return Some(Err(error));
+        }
         let slot_index = w + self.context.slot_offset;
         work.task.update_detail(format!(
             "oracle/step advance slot {slot_index} entry {}",
@@ -298,22 +332,31 @@ impl pool::ItemStages<Slot> for &PassStages<'_> {
         let (teacher_done, step_done) = both(
             teacher_ready && step_ready && tail.is_active(),
             || {
-                teacher
-                    .as_mut()
-                    .is_none_or(|teacher| env.advance_teacher_label_adaptive(teacher, &parallel))
+                teacher.as_mut().map_or(Ok(true), |teacher| {
+                    env.advance_teacher_label_adaptive(teacher, &parallel)
+                })
             },
             || {
-                step_was_done
-                    || env.advance_step_adaptive(
-                        step.as_mut().expect("policy search prepared"),
-                        &parallel,
-                    )
+                if step_was_done {
+                    Ok(true)
+                } else {
+                    step.as_mut()
+                        .ok_or(StagedWorkError::NotReady)
+                        .and_then(|step| env.advance_step(step))
+                }
             },
         );
+        let (teacher_done, step_done) = match (teacher_done, step_done) {
+            (Ok(teacher), Ok(step)) => (teacher, step),
+            (Err(error), _) | (_, Err(error)) => return Some(Err(error)),
+        };
         work.step_done = step_done;
         if teacher_done && let Some(teacher) = work.teacher.take() {
             // Cached for the pre-step state, before the step below changes the environment.
-            let label = slot.env.complete_teacher_label(teacher);
+            let label = match slot.env.complete_teacher_label(teacher) {
+                Ok(label) => label,
+                Err(error) => return Some(Err(error)),
+            };
             slot.label_cache.put(
                 slot.env.current_design(),
                 self.context.probe_sizes[w],
@@ -331,12 +374,15 @@ impl pool::ItemStages<Slot> for &PassStages<'_> {
             ));
             return None;
         }
-        Some(SlotOutcome {
-            step: slot
-                .env
-                .complete_step(work.step.take().expect("policy search complete")),
+        let step = work
+            .step
+            .take()
+            .ok_or(StagedWorkError::NotReady)
+            .and_then(|step| slot.env.complete_step(step));
+        Some(step.map(|step| SlotOutcome {
+            step,
             label: work.label.take(),
             fresh_label: work.fresh_label,
-        })
+        }))
     }
 }

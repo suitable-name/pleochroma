@@ -1,50 +1,56 @@
-// The first-run wizard of the coordinator (lane S2-Z). `WizardPage` is the whole-window page: it
-// draws nothing while `WizardState.open` is false. `WizardState` holds the choices; the Rust side
+// The first-run wizard of the coordinator. `WizardPage` is the whole-window page: it draws
+// nothing while `WizardState.open` is false. `WizardState` holds the choices; the Rust side
 // (`src/gui/pages/wizard.rs`) reads them when `finished` fires.
 //
 // Steps: 0 Start (run here / monitor elsewhere), 1 Name, 2 Library (a file, none, or an existing
-// coordinator folder that keeps every paired device), 3 Network (its own page, decision D5),
-// 4 Rendering, 5 Done (start at login, keep awake; decision D10). A computer that only monitors
-// another coordinator skips 1–4: it shows two steps, Start and Done.
+// coordinator folder that keeps every paired device), 3 Network, 4 Rendering, 5 Done (start at
+// login, keep awake). A computer that only monitors another coordinator skips 1–4: it shows two
+// steps, Start and Done.
 import { Theme } from "@pleochroma-kit/theme.slint";
 import { KitIcon, KitIcons, KitButton, KitBadge, KitSwitch } from "@pleochroma-kit/components/kit/kit.slint";
-import { ScrollView } from "std-widgets.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 import { ActivateScope } from "focus.slint";
-
-// 24 x 24 stroke icons the kit does not have.
-global ZIcons {
-    out property <string> server: "M4 4 H20 V10 H4 Z M4 14 H20 V20 H4 Z M7.5 7 H8.5 M7.5 17 H8.5";
-    out property <string> monitor: "M3 4.5 H21 V16 H3 Z M9 20 H15 M12 16 V20";
-    out property <string> wifi: "M3 9 A13 13 0 0 1 21 9 M6 12.5 A8.5 8.5 0 0 1 18 12.5 M9 16 A4 4 0 0 1 15 16 M12 19.5 H12.01";
-    out property <string> folder: "M3 6 H10 L12 8 H21 V19 H3 Z";
-    out property <string> book: "M5 4 H17 A2 2 0 0 1 19 6 V20 H7 A2 2 0 0 1 5 18 Z M5 18 A2 2 0 0 1 7 16 H19";
-    out property <string> power: "M12 3 V12 M7 6.5 A7.5 7.5 0 1 0 17 6.5";
-    out property <string> clock: "M12 3.5 A8.5 8.5 0 1 0 12 20.5 A8.5 8.5 0 1 0 12 3.5 Z M12 7.5 V12 L15 14";
-}
+import { Overlay } from "overlay.slint";
+import { CIcons } from "icons.slint";
 
 // The choices of the wizard. The Rust side fills `name`, `network-address` and `gpu-note`
-// before it opens the page and reads everything back in `finished`.
+// after it opens the page and reads everything back in `finished`.
 export global WizardState {
-    in-out property <bool> open: false;
+    in property <bool> open: false;
     in-out property <int> step: 0;
     // 0 run a coordinator here, 1 monitor or manage one on another computer.
     in-out property <int> mode: 0;
     in-out property <string> name;
     // 0 a library file, 1 rendering only (no library), 2 an existing coordinator folder.
     in-out property <int> library-kind: 0;
-    in-out property <string> library-path;
-    in-out property <string> folder-path;
+    in property <string> library-path;
+    in property <string> folder-path;
     // 0 devices on my network, 1 only this computer.
     in-out property <int> network: 0;
     in property <string> network-address;
     // 0 GPU and CPU, 1 GPU only, 2 CPU only.
     in-out property <int> render-mode: 0;
+    // What the Rendering step says about the graphics card of this build; empty keeps the
+    // default line.
     in property <string> gpu-note;
-    // Stored as a choice only; the autostart itself is switched on by the settings page.
+    // The choice is applied right after the wizard finishes (the login entry is written then).
     in-out property <bool> start-at-login: false;
     in-out property <bool> keep-awake: true;
-    // A plain-words problem with the last picked path.
+    // A plain-words problem with the last picked path (Library step only). It is the Rust side's
+    // to set; `select-library`, Back and Next clear it, because the old problem is moot then.
+    in-out property <string> pick-error;
+    // A plain-words problem of the last "Start the coordinator" (Done step only).
     in property <string> error;
+    /// True while the last step's write runs on a helper thread: the finish button reads
+    /// "Starting…" and does nothing.
+    in property <bool> working: false;
+
+    /// Picks the kind of library (0 a file, 1 none, 2 an existing folder) and forgets the problem
+    /// of the last picked path.
+    public function select-library(kind: int) {
+        WizardState.library-kind = kind;
+        WizardState.pick-error = "";
+    }
 
     callback choose-library();
     callback choose-folder();
@@ -144,7 +150,7 @@ component Choice inherits Rectangle {
                 width: 38px;
                 height: 38px;
                 border-radius: 10px;
-                background: root.selected ? Theme.accent-cyan.with-alpha(0.16) : Theme.bg-elevated;
+                background: root.selected ? Theme.accent-cyan-surface : Theme.bg-elevated;
                 KitIcon { x: 9px; y: 9px; d: root.icon; size: 20px; ink: root.selected ? Theme.accent-cyan : Theme.text-secondary; }
             }
         }
@@ -157,7 +163,7 @@ component Choice inherits Rectangle {
                 Text { text: root.title; font-size: 15px; font-weight: 650; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
                 if root.badge != "": VerticalLayout {
                     alignment: center;
-                    KitBadge { text: root.badge; fill: Theme.accent-cyan.with-alpha(0.18); ink: Theme.accent-cyan; }
+                    KitBadge { text: root.badge; fill: Theme.accent-cyan-surface; ink: Theme.accent-cyan; }
                 }
                 Rectangle { horizontal-stretch: 1; }
             }
@@ -251,6 +257,8 @@ component SummaryRow inherits HorizontalLayout {
 component Note inherits Rectangle {
     in property <string> text;
     min-height: 48px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
     border-radius: 10px;
     background: Theme.surface-info;
     border-width: 1px;
@@ -288,11 +296,17 @@ export component WizardPage inherits Rectangle {
     property <bool> can-next: root.step == 1 ? WizardState.name != "" : (root.step == 2 ? (WizardState.library-kind == 1 || (WizardState.library-kind == 0 && WizardState.library-path != "") || (WizardState.library-kind == 2 && WizardState.folder-path != "")) : true);
 
     if WizardState.open: Rectangle {
-        background: Theme.bg-darkest;
-        TouchArea { }
-        // The wizard takes the keyboard focus when it opens, so Tab starts inside the card.
-        FocusScope {
-            init => { self.focus(); }
+        // The wizard takes the keyboard focus when it opens, so Tab starts inside the card. Each
+        // step is an `if` block that destroys the focused control, so the overlay takes the focus
+        // back whenever the step changes (the Name step puts it into its own field instead).
+        property <int> shown-step: root.step;
+        changed shown-step => {
+            if root.step != 1 {
+                fs.focus();
+            }
+        }
+        fs := Overlay {
+            backdrop: Theme.bg-darkest;
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -363,7 +377,7 @@ export component WizardPage inherits Rectangle {
                             Choice {
                 tight: root.short;
                                 selected: !root.monitor;
-                                icon: ZIcons.server;
+                                icon: CIcons.server;
                                 title: "Run a coordinator on this computer";
                                 badge: "Recommended";
                                 sub: "Phones and render computers connect here.";
@@ -372,7 +386,7 @@ export component WizardPage inherits Rectangle {
                             Choice {
                 tight: root.short;
                                 selected: root.monitor;
-                                icon: ZIcons.monitor;
+                                icon: CIcons.monitor;
                                 title: "Monitor or manage a coordinator on another computer";
                                 sub: "No server runs here. You connect with a code.";
                                 clicked => { WizardState.mode = 1; }
@@ -386,23 +400,18 @@ export component WizardPage inherits Rectangle {
                             Text { text: "Name this coordinator"; font-size: 20px; font-weight: 700; color: Theme.text-primary; height: 28px; vertical-alignment: center; }
                             Text { text: "Phones and other computers show this name. It starts as the name of this computer."; font-size: 13px; color: Theme.text-secondary; wrap: word-wrap; }
                             Rectangle { height: 8px; }
-                            Rectangle {
+                            // The same field the other dialogs use; it clips a long name. Return
+                            // goes on to the next step once there is a name.
+                            LineEdit {
                                 height: 40px;
-                                border-radius: 8px;
-                                background: Theme.bg-input;
-                                border-width: 1px;
-                                border-color: name-input.has-focus ? Theme.accent-cyan : Theme.border-medium;
-                                name-input := TextInput {
-                                    x: 14px;
-                                    width: parent.width - 28px;
-                                    height: parent.height;
-                                    text <=> WizardState.name;
-                                    font-size: 15px;
-                                    color: Theme.text-primary;
-                                    vertical-alignment: center;
-                                    single-line: true;
-                                    accessible-label: "Coordinator name";
-                                    init => { self.focus(); }
+                                text <=> WizardState.name;
+                                font-size: 15px;
+                                accessible-label: "Coordinator name";
+                                init => { self.focus(); }
+                                accepted => {
+                                    if WizardState.name != "" {
+                                        WizardState.step = 2;
+                                    }
                                 }
                             }
                             Text { text: "You can change it later in Settings."; font-size: 11px; color: Theme.text-muted; height: 16px; vertical-alignment: center; }
@@ -417,10 +426,10 @@ export component WizardPage inherits Rectangle {
                             Choice {
                 tight: root.short;
                                 selected: WizardState.library-kind == 0;
-                                icon: ZIcons.book;
+                                icon: CIcons.book;
                                 title: "Choose a library file";
                                 sub: "The facet_diagrams.sqlite file of Pleochroma.";
-                                clicked => { WizardState.library-kind = 0; }
+                                clicked => { WizardState.select-library(0); }
                             }
                             if WizardState.library-kind == 0: PathRow {
                                 path: WizardState.library-path;
@@ -433,22 +442,29 @@ export component WizardPage inherits Rectangle {
                                 icon: KitIcons.cpu;
                                 title: "Rendering only (no library)";
                                 sub: "Phones can render here but cannot browse designs.";
-                                clicked => { WizardState.library-kind = 1; }
+                                clicked => { WizardState.select-library(1); }
                             }
                             Choice {
                 tight: root.short;
                                 selected: WizardState.library-kind == 2;
-                                icon: ZIcons.folder;
+                                icon: CIcons.folder;
                                 title: "Use an existing coordinator folder";
                                 sub: "Takes over a setup that ran headless and keeps every paired device.";
-                                clicked => { WizardState.library-kind = 2; }
+                                clicked => { WizardState.select-library(2); }
                             }
                             if WizardState.library-kind == 2: PathRow {
                                 path: WizardState.folder-path;
                                 placeholder: "No folder chosen";
                                 choose => { WizardState.choose-folder(); }
                             }
-                            if WizardState.error != "": Text { text: WizardState.error; font-size: 12px; color: Theme.danger; wrap: word-wrap; }
+                            if WizardState.pick-error != "": Text {
+                                text: WizardState.pick-error;
+                                font-size: 12px;
+                                color: Theme.danger;
+                                wrap: word-wrap;
+                                accessible-role: AccessibleRole.text;
+                                accessible-label: WizardState.pick-error;
+                            }
                         }
 
                         // 3: Network.
@@ -460,7 +476,7 @@ export component WizardPage inherits Rectangle {
                             Choice {
                 tight: root.short;
                                 selected: WizardState.network == 0;
-                                icon: ZIcons.wifi;
+                                icon: CIcons.wifi;
                                 title: "Devices on my network";
                                 badge: "Recommended";
                                 sub: WizardState.network-address != "" ? WizardState.network-address : "Phones and other computers on the same network";
@@ -469,7 +485,7 @@ export component WizardPage inherits Rectangle {
                             Choice {
                 tight: root.short;
                                 selected: WizardState.network == 1;
-                                icon: ZIcons.monitor;
+                                icon: CIcons.monitor;
                                 title: "Only this computer";
                                 sub: "Phones and other computers cannot connect";
                                 clicked => { WizardState.network = 1; }
@@ -517,8 +533,8 @@ export component WizardPage inherits Rectangle {
                             Text { text: "Two last choices for how the coordinator runs."; font-size: 13px; color: Theme.text-secondary; height: 18px; vertical-alignment: center; }
                             Rectangle { height: 2px; }
                             OptionRow {
-                                title: Platform.os == OperatingSystemType.windows ? "Start with Windows (in the tray)" : "Start at login (in the tray)";
-                                sub: "Runs only while you are logged in.";
+                                title: "Start when I log in";
+                                sub: "Runs only while you are logged in. The window starts minimized, in the tray where there is one.";
                                 on: WizardState.start-at-login;
                                 toggled => { WizardState.start-at-login = !WizardState.start-at-login; }
                             }
@@ -531,9 +547,9 @@ export component WizardPage inherits Rectangle {
                             Rectangle { height: 4px; }
                             SummaryRow { label: "Name"; value: WizardState.name; }
                             SummaryRow { label: "Library"; value: WizardState.library-kind == 1 ? "Rendering only (no library)" : (WizardState.library-kind == 0 ? WizardState.library-path : WizardState.folder-path); }
+                            if WizardState.library-kind == 2: SummaryRow { label: "Taken over"; value: "Its settings, certificates and paired devices"; }
                             SummaryRow { label: "Network"; value: WizardState.network == 0 ? "Devices on my network" : "Only this computer"; }
                             SummaryRow { label: "Rendering"; value: WizardState.render-mode == 0 ? "Graphics card and processor" : (WizardState.render-mode == 1 ? "Graphics card only" : "Processor only"); }
-                            if WizardState.error != "": Text { text: WizardState.error; font-size: 12px; color: Theme.danger; wrap: word-wrap; }
                         }
 
                         // 5: Done, monitor only.
@@ -542,15 +558,25 @@ export component WizardPage inherits Rectangle {
                             Text { text: "Connect to a coordinator"; font-size: 20px; font-weight: 700; color: Theme.text-primary; height: 28px; vertical-alignment: center; }
                             Text { text: "No server runs on this computer. Next you add the coordinator you want to manage."; font-size: 13px; color: Theme.text-secondary; wrap: word-wrap; }
                             Rectangle { height: 2px; }
-                            Note { text: "On the other computer, open Connect a computer to get a pairing link. Paste it here to connect."; }
+                            Note { text: "On the other coordinator: Settings → Security → Remote administration → Create code. Choose monitor or administrator access, then paste the pairing link here."; }
                             OptionRow {
-                                title: Platform.os == OperatingSystemType.windows ? "Start with Windows (in the tray)" : "Start at login (in the tray)";
-                                sub: "Runs only while you are logged in.";
+                                title: "Start when I log in";
+                                sub: "Runs only while you are logged in. The window starts minimized, in the tray where there is one.";
                                 on: WizardState.start-at-login;
                                 toggled => { WizardState.start-at-login = !WizardState.start-at-login; }
                             }
                         }
                     }
+                }
+                // The problem of the last "Start the coordinator" or "Add a coordinator", for both
+                // Done pages: the page stays open, and this says why.
+                if WizardState.error != "" && root.step == 5: Text {
+                    text: WizardState.error;
+                    font-size: 12px;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: WizardState.error;
                 }
                 Rectangle { height: 12px; }
 
@@ -562,6 +588,7 @@ export component WizardPage inherits Rectangle {
                         text: "Back";
                         h: 34px;
                         clicked => {
+                            WizardState.pick-error = "";
                             if root.monitor && root.step == 5 {
                                 WizardState.step = 0;
                             } else {
@@ -572,10 +599,11 @@ export component WizardPage inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; }
                     KitButton {
                         kind: 1;
-                        text: root.step < 5 ? "Next" : (root.monitor ? "Add a coordinator" : "Start the coordinator");
-                        enabled: root.can-next;
+                        text: WizardState.working ? "Starting…" : (root.step < 5 ? "Next" : (root.monitor ? "Add a coordinator" : "Start the coordinator"));
+                        enabled: root.can-next && !WizardState.working;
                         h: 34px;
                         clicked => {
+                            WizardState.pick-error = "";
                             if root.step == 0 && root.monitor {
                                 WizardState.step = 5;
                             } else if root.step < 5 {

@@ -1,30 +1,35 @@
 import { EditorTierItem } from "../../types.slint";
 import { Theme } from "../../theme.slint";
+import { PopupPlace } from "../../models/popup_place.slint";
 import { EditorModel } from "../../models/editor.slint";
+import { PathBuilderModel } from "../../models/path_builder.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { SurfaceModel } from "../../models/surface.slint";
 import { KitIcons } from "../kit/icons.slint";
-import { TierMenuSurface, TierMenuItem, TierMenuCaption, TierMenuSeparator } from "tier_menu_parts.slint";
-import { TierBuilderPanel } from "../tier_builder_popover.slint";
+import { KitMenu, KitMenuItem, KitMenuRule } from "@pleochroma-kit/components/kit/menu.slint";
 
-// The "..." menu of one tier row (it also opens on a right-click of the row): everything a row
-// used to carry as buttons -- Adopt, Pin, Add Anchor, Complete orbit, Detach and Reattach, move,
-// Duplicate, Delete -- plus Add to Selection and the Surface Finish grades. A menu item keeps the
-// accessible name the button had. The component is an invisible overlay of the whole row (it takes
-// no clicks); `TierTableRow` calls `open(x, y)` with a point inside the row.
+// The "..." menu of one tier row (it also opens on a right-click of the row): Adopt, Pin,
+// Add Anchor, Complete orbit, Detach and Reattach, the moves, Duplicate, Add to Selection,
+// Surface Finish, Split Tier, Merge with and Delete. The component is an invisible overlay of the
+// whole row (it takes no clicks); `TierTableRow` calls `open(x, y)` with a point inside the row.
 //
 // The menu acts on `EditorModel.row_menu_item`, which `open()` copies from this row's `item`. The
-// popup reads nothing of the row itself: a `PopupWindow` inside a `for` row could resolve the row
-// to another instance, and Delete on Tier 3 removed Tier 1. Its page and sizes live on the popup.
+// popup reads nothing of the row itself: a popup inside a `for` row may resolve the row to another
+// instance. "Surface Finish" closes the menu and opens a second one, with the grades, in its
+// place.
 //
-// While the worked-example guide locks the tier table (`GuideModel.allows_tier_table()`) every item
-// is disabled and its tooltip explains the lock. The Simple interface leaves out Adopt, Pin,
-// Detach and Complete orbit (their state is untouched).
+// While the guide locks the tier table (`GuideModel.allows_tier_table()`) the items that change the
+// design are off and give the lock as their reason. Add to Selection only chooses rows and stays
+// usable. The Simple interface leaves out Adopt, Pin, Detach and Complete orbit (their state is
+// untouched).
 //
-// "Split Tier..." and "Merge with..." (flat rows) open the windows of the manual Design Paths
-// commands (`tier_builder_popover.slint`). They follow the lock of Add Tier
-// (`GuideModel.allows_tier_form()`), since they add or remove tiers. "Merge with..." is off, with a
-// tooltip, once Rust has found that the row's tier has no partner (`EditorModel.builder_probe_*`).
+// "Split Tier..." and "Merge with..." (flat rows) open the floating panel of the tier commands
+// (`FloatingPanels`). They follow the lock of Add Tier (`GuideModel.allows_tier_form()`), since
+// they add or remove tiers. "Merge with..." is off, with a tooltip, once Rust has found that the
+// row's tier has no partner (`PathBuilderModel.builder_probe_*`).
+// An entry closes its menu first and then acts on the models. An entry inside an `if` or a `for`
+// reaches this component only through its menu, which is gone once it has closed: such an entry
+// writes its choice into `picked`, and `act_on_the_choice` does the rest.
 export component TierRowActions inherits Rectangle {
     in property <EditorTierItem> item;
     // Fired by "Add Anchor" and by Surface Finish > Custom: reports which tier to select.
@@ -43,23 +48,30 @@ export component TierRowActions inherits Rectangle {
         root.pop_x = max(0px, min(px, root.width - 210px));
         root.pop_y = py;
         // Asks Rust whether "Merge with..." has a partner; the answer arrives a moment later.
-        EditorModel.builder_probe(root.item.index);
+        PathBuilderModel.builder_probe(root.item.index);
+        root.picked = "";
         menu.show();
     }
     property <length> pop_x: 0px;
     property <length> pop_y: 0px;
 
-    // A command run from the palette asks for its window on this row (`EditorModel.builder_request_*`).
-    property <int> builder_request: EditorModel.builder_request_count;
-    changed builder_request => {
-        if EditorModel.builder_request_tier == root.item.index && (EditorModel.builder_request_kind == 3 || EditorModel.builder_request_kind == 4) {
-            EditorModel.row_menu_item = root.item;
-            root.pop_x = max(0px, min(root.width - 380px, 40px));
-            root.pop_y = 0px;
-            if EditorModel.builder_request_kind == 3 {
-                split_popup.show();
-            } else {
-                merge_popup.show();
+    // The entry that waits for its menu to close: "anchor", "finish" or "custom"; "" for none.
+    property <string> picked;
+    property <bool> menu_open: menu.is-open || finish_menu.is-open;
+    changed menu_open => { if !root.menu_open { root.act_on_the_choice(); } }
+    function act_on_the_choice() {
+        let choice = root.picked;
+        root.picked = "";
+        if choice == "finish" {
+            finish_menu.show();
+        } else if choice == "custom" {
+            root.tier_selected(EditorModel.row_menu_item.index);
+        } else if choice == "anchor" {
+            EditorModel.suggested_constraint_kind = 2;
+            root.tier_selected(EditorModel.row_menu_item.index);
+            // The Tier form, unfolded; not while a guide step locks it.
+            if GuideModel.allows_tier_form() {
+                EditorModel.show_tier_form();
             }
         }
     }
@@ -78,232 +90,207 @@ export component TierRowActions inherits Rectangle {
         // Split Tier and Merge with follow the lock of Add Tier. Only a pavilion tier can be split; a
         // crown or pavilion tier can merge, once the probe has not found it without a partner.
         property <bool> form_unlocked: GuideModel.allows_tier_form();
-        property <bool> merge_known: EditorModel.builder_probe_tier == self.tier.index;
-        property <bool> merge_possible: self.tier.block != "Girdle" && (!self.merge_known || EditorModel.builder_probe_partners > 0);
-        // 0 the actions, 1 the Surface Finish grades. A fresh popup starts at 0.
-        property <int> page: 0;
-        property <int> n_actions: (self.adopt_shown ? 1 : 0) + (self.pin_shown ? 1 : 0) + (self.anchor_shown ? 1 : 0)
-            + (self.orbit_shown ? 1 : 0) + (self.detach_shown ? 1 : 0);
-        property <length> main_height: 8px + self.n_actions * 28px + (self.n_actions > 0 ? 9px : 0px)
-            + 3 * 28px + (self.flat ? 2 * 28px : 0px) + (self.flat ? 9px + 2 * 28px : 0px) + 9px + 28px;
-        property <length> surface_height: 8px + 28px + 9px + 8 * 28px + 9px + 3 * 28px;
+        property <bool> merge_known: PathBuilderModel.builder_probe_tier == self.tier.index;
+        property <bool> merge_possible: self.tier.block != "Girdle" && (!self.merge_known || PathBuilderModel.builder_probe_partners > 0);
+        // Whether a line parts the entries that depend on the tier from the moves.
+        property <bool> any_action: self.adopt_shown || self.pin_shown || self.anchor_shown
+            || self.orbit_shown || self.detach_shown;
 
         x: root.pop_x;
-        y: root.pop_y;
+        // The point the menu opened at is the anchor: the menu hangs below it, or above it when
+        // the window's bottom edge is in the way.
+        y: root.pop_y + PopupPlace.offset_y(root.absolute-position.y + root.pop_y, 0px, self.height, 0px);
         width: 210px;
-        height: self.page == 0 ? self.main_height : self.surface_height;
+        // As tall as its entries, or as the larger side of the window around the point allows:
+        // the menu scrolls then.
+        height: PopupPlace.fit_height(root.absolute-position.y + root.pop_y, 0px, list.wanted_height, 0px);
         close-policy: close-on-click-outside;
-        TierMenuSurface {
-            width: parent.width;
-            height: parent.height;
-            accessible-role: AccessibleRole.groupbox;
-            accessible-label: "Tier Actions";
-            if menu.page == 0: VerticalLayout {
-                padding: 4px;
-                if menu.adopt_shown: TierMenuItem {
-                    text: "Adopt";
-                    label: "Adopt";
-                    hint: menu.unlocked ? "File says this tier " + menu.tier.imported_meet_text + ".\nClick Adopt to switch to it so the solver and Optimize can move this facet.\nA message then says how far the meet lands from the pinned depth." : GuideModel.locked_hint;
-                    enabled: menu.unlocked;
-                    activated => { EditorModel.adopt_meet(menu.tier.index); menu.close(); }
-                }
-                if menu.pin_shown: TierMenuItem {
-                    text: "Pin";
-                    label: "Pin";
-                    hint: menu.unlocked ? "Pin this tier's current solved mast (" + menu.tier.mast_full + ") as an exact scale-reference anchor. See the glossary." : GuideModel.locked_hint;
-                    enabled: menu.unlocked;
-                    activated => { EditorModel.pin_to_mast(menu.tier.index); menu.close(); }
-                }
-                if menu.anchor_shown: TierMenuItem {
-                    text: "Add Anchor";
-                    label: "Add Anchor";
-                    ink: Theme.accent-amber;
-                    hint: menu.unlocked
-                        ? (menu.tier.strategy_detail != ""
-                            ? menu.tier.strategy_detail
-                            : "Add Anchor: open the Tier tab on this row set to an exact scale value,\nwhich gives its block the anchor it needs. See the glossary.")
-                        : GuideModel.locked_hint;
-                    enabled: menu.unlocked;
-                    activated => {
-                        EditorModel.suggested_constraint_kind = 2;
-                        root.tier_selected(menu.tier.index);
-                        // The Tier form, unfolded; not while a guide step locks it.
-                        if GuideModel.allows_tier_form() {
-                            EditorModel.show_tier_form();
-                        }
-                        menu.close();
-                    }
-                }
-                if menu.orbit_shown: TierMenuItem {
-                    text: "Complete Orbit";
-                    label: "Complete orbit";
-                    ink: Theme.accent-amber;
-                    hint: menu.unlocked ? "Complete this tier's orbit: add the missing symmetric facets. See the glossary." : GuideModel.locked_hint;
-                    enabled: menu.unlocked;
-                    activated => { EditorModel.complete_orbit(menu.tier.index); menu.close(); }
-                }
-                if menu.detach_shown: TierMenuItem {
-                    text: menu.tier.is_detached ? "Reattach" : "Detach";
-                    label: menu.tier.is_detached ? "Reattach" : "Detach";
-                    hint: menu.unlocked
-                        ? (menu.tier.is_detached
-                            ? "Reattach this tier's facets to their symmetric\nfamily, so they follow it again. See the glossary."
-                            : "Detach this tier's facets: mark them as hand-managed -- they stay\nindependent and are not swept along when an orbit\nmember elsewhere is removed. See the glossary.")
-                        : GuideModel.locked_hint;
-                    enabled: menu.unlocked;
-                    activated => { EditorModel.toggle_detach(menu.tier.index); menu.close(); }
-                }
-                if menu.n_actions > 0: TierMenuSeparator { }
-                TierMenuItem {
-                    text: "Move Up";
-                    label: "Move this tier up in cutting order (Alt+Up).";
-                    hint: menu.unlocked ? "Move this tier up in cutting order (Alt+Up)." : GuideModel.locked_hint;
-                    enabled: menu.unlocked;
-                    activated => { EditorModel.move_tier(menu.tier.index, -1); menu.close(); }
-                }
-                TierMenuItem {
-                    text: "Move Down";
-                    label: "Move this tier down in cutting order (Alt+Down).";
-                    hint: menu.unlocked ? "Move this tier down in cutting order (Alt+Down)." : GuideModel.locked_hint;
-                    enabled: menu.unlocked;
-                    activated => { EditorModel.move_tier(menu.tier.index, 1); menu.close(); }
-                }
-                TierMenuItem {
-                    text: "Duplicate";
-                    label: "Duplicate this tier, inserted right after it (Ctrl+D).";
-                    hint: menu.unlocked ? "Duplicate this tier, inserted right after it (Ctrl+D)." : GuideModel.locked_hint;
-                    icon: KitIcons.copy;
-                    enabled: menu.unlocked;
-                    activated => { EditorModel.duplicate_tier(menu.tier.index); menu.close(); }
-                }
-                if menu.flat: TierMenuItem {
-                    text: menu.tier.multi_selected ? "Remove from Selection" : "Add to Selection";
-                    label: "Add Tier " + (menu.tier.index + 1) + " to the selection";
-                    hint: "Tick this tier for a batch change, as Ctrl+click or Space does.";
-                    icon: KitIcons.check;
-                    activated => { EditorModel.toggle_multi_select(menu.tier.index); menu.close(); }
-                }
-                if menu.flat: TierMenuItem {
-                    text: "Surface Finish";
-                    label: "Surface Finish";
-                    hint: menu.unlocked ? "How well this tier is polished, or how coarsely it is ground." : GuideModel.locked_hint;
-                    enabled: menu.unlocked;
-                    submenu: true;
-                    activated => { menu.page = 1; }
-                }
-                if menu.flat: TierMenuSeparator { }
-                if menu.flat: TierMenuItem {
-                    text: "Split Tier\u{2026}";
-                    label: "Split Tier";
-                    hint: !menu.form_unlocked ? GuideModel.locked_hint
-                        : (menu.tier.block == "Pavilion"
-                            ? "Each facet of this tier becomes two, turned apart by a tooth offset;\nboth keep the tier's meet. Opens a window with the offset and the angle,\nand shows the result as a ghost on the stone."
-                            : "Only a pavilion tier can be split.");
-                    enabled: menu.form_unlocked && menu.tier.block == "Pavilion";
-                    activated => {
-                        EditorModel.builder_open(3, menu.tier.index);
-                        menu.close();
-                        split_popup.show();
-                    }
-                }
-                if menu.flat: TierMenuItem {
-                    text: "Merge with\u{2026}";
-                    label: "Merge with";
-                    hint: !menu.form_unlocked ? GuideModel.locked_hint
-                        : (menu.merge_possible
-                            ? "Merge a neighbouring tier of this block into this one: one tier with\nboth index sets and the mean angle. Opens a window with the tiers\nyou can merge with, and shows the result as a ghost on the stone."
-                            : (menu.tier.block == "Girdle" ? "Only a crown or a pavilion tier can be merged." : "No neighbouring tier of this block is within 2.5\u{b0} on interleaving indices."));
-                    enabled: menu.form_unlocked && menu.merge_possible;
-                    submenu: true;
-                    activated => {
-                        EditorModel.builder_open(4, menu.tier.index);
-                        menu.close();
-                        merge_popup.show();
-                    }
-                }
-                TierMenuSeparator { }
-                TierMenuItem {
-                    text: "Delete";
-                    label: "Remove this tier (Delete).";
-                    hint: menu.unlocked ? "Remove this tier (Delete). Undo brings it back." : GuideModel.locked_hint;
-                    icon: KitIcons.close;
-                    ink: Theme.danger;
-                    enabled: menu.unlocked;
-                    activated => { EditorModel.remove_tier(menu.tier.index); menu.close(); }
+        list := KitMenu {
+            title: "Tier Actions";
+            close => { menu.close(); }
+            if menu.adopt_shown: KitMenuItem {
+                text: "Adopt";
+                hint: "File says this tier " + menu.tier.imported_meet_text + ".\nClick Adopt to switch to it so the solver and Optimize can move this facet.\nA message then says how far the meet lands from the pinned depth.";
+                reason: GuideModel.locked_hint;
+                enabled: menu.unlocked;
+                activated => { menu.close(); EditorModel.adopt_meet(EditorModel.row_menu_item.index); }
+            }
+            if menu.pin_shown: KitMenuItem {
+                text: "Pin";
+                hint: "Pin this tier's current solved mast (" + menu.tier.mast_full + ") as an exact scale value, so it anchors its block. See the glossary.";
+                reason: GuideModel.locked_hint;
+                enabled: menu.unlocked;
+                activated => { menu.close(); EditorModel.pin_to_mast(EditorModel.row_menu_item.index); }
+            }
+            if menu.anchor_shown: KitMenuItem {
+                text: "Add Anchor";
+                ink: Theme.accent-amber;
+                hint: menu.tier.strategy_detail != ""
+                    ? menu.tier.strategy_detail
+                    : "Add Anchor: open the Tier tab on this row set to an exact scale value,\nwhich gives its block the anchor it needs. See the glossary.";
+                reason: GuideModel.locked_hint;
+                enabled: menu.unlocked;
+                activated => { root.picked = "anchor"; menu.close(); }
+            }
+            if menu.orbit_shown: KitMenuItem {
+                text: "Complete Orbit";
+                label: "Complete Orbit";
+                ink: Theme.accent-amber;
+                hint: "Complete this tier's orbit: add the missing symmetric facets. See the glossary.";
+                reason: GuideModel.locked_hint;
+                enabled: menu.unlocked;
+                activated => { menu.close(); EditorModel.complete_orbit(EditorModel.row_menu_item.index); }
+            }
+            if menu.detach_shown: KitMenuItem {
+                text: menu.tier.is_detached ? "Reattach" : "Detach";
+                hint: menu.tier.is_detached
+                    ? "Reattach this tier's facets to their symmetric\nfamily, so they follow it again. See the glossary."
+                    : "Detach this tier's facets: mark them as hand-managed -- they stay\nindependent and are not swept along when an orbit\nmember elsewhere is removed. See the glossary.";
+                reason: GuideModel.locked_hint;
+                enabled: menu.unlocked;
+                activated => { menu.close(); EditorModel.toggle_detach(EditorModel.row_menu_item.index); }
+            }
+            if menu.any_action: KitMenuRule { }
+            KitMenuItem {
+                text: "Move Up";
+                label: "Move Up in Cutting Order";
+                hint: "Move this tier up in cutting order (Alt+Up).";
+                reason: GuideModel.locked_hint;
+                enabled: menu.unlocked;
+                activated => { menu.close(); EditorModel.move_tier(EditorModel.row_menu_item.index, -1); }
+            }
+            KitMenuItem {
+                text: "Move Down";
+                label: "Move Down in Cutting Order";
+                hint: "Move this tier down in cutting order (Alt+Down).";
+                reason: GuideModel.locked_hint;
+                enabled: menu.unlocked;
+                activated => { menu.close(); EditorModel.move_tier(EditorModel.row_menu_item.index, 1); }
+            }
+            KitMenuItem {
+                text: "Duplicate";
+                label: "Duplicate this tier, inserted right after it (Ctrl+D).";
+                hint: "Duplicate this tier, inserted right after it (Ctrl+D).";
+                reason: GuideModel.locked_hint;
+                icon: KitIcons.copy;
+                enabled: menu.unlocked;
+                activated => { menu.close(); EditorModel.duplicate_tier(EditorModel.row_menu_item.index); }
+            }
+            if menu.flat: KitMenuItem {
+                text: menu.tier.multi_selected ? "Remove from Selection" : "Add to Selection";
+                hint: menu.tier.multi_selected ? "Take this tier out of the ticked group." : "Tick this tier for a batch change, as Ctrl+click or Space does.";
+                icon: KitIcons.check;
+                activated => {
+                    menu.close();
+                    EditorModel.set_multi_select(EditorModel.row_menu_item.index, !EditorModel.row_menu_item.multi_selected);
                 }
             }
-            if menu.page == 1: VerticalLayout {
-                padding: 4px;
-                TierMenuItem {
-                    text: "Back";
-                    label: "Back to Tier Actions";
-                    activated => { menu.page = 0; }
+            if menu.flat: KitMenuItem {
+                text: "Surface Finish";
+                hint: "How well this tier is polished, or how coarsely it is ground.";
+                reason: GuideModel.locked_hint;
+                enabled: menu.unlocked;
+                submenu: true;
+                activated => { root.picked = "finish"; menu.close(); }
+            }
+            if menu.flat: KitMenuRule { }
+            if menu.flat: KitMenuItem {
+                text: "Split Tier...";
+                label: "Split Tier";
+                hint: "Each facet of this tier becomes two, turned apart by a tooth offset;\nboth keep the tier's meet. Opens a window with the offset and the angle,\nand shows a preview on the stone.";
+                reason: !menu.form_unlocked ? GuideModel.locked_hint : "Only a pavilion tier can be split.";
+                enabled: menu.form_unlocked && menu.tier.block == "Pavilion";
+                activated => {
+                    menu.close();
+                    PathBuilderModel.builder_open(3, EditorModel.row_menu_item.index);
                 }
-                TierMenuSeparator { }
-                for grade[i] in ["Ideal", "Mirror", "Fine", "Commercial", "Prepolish", "Ground (Fine)", "Ground (Coarse)", "Custom..."]: TierMenuItem {
-                    text: grade;
-                    label: grade;
-                    activated => {
-                        SurfaceModel.grade_chosen(menu.tier.index, i);
-                        if i == 7 {
-                            root.tier_selected(menu.tier.index);
-                        }
-                        menu.close();
-                    }
+            }
+            if menu.flat: KitMenuItem {
+                text: "Merge with...";
+                label: "Merge with";
+                hint: "Merge a neighboring tier of this block into this one: one tier with\nboth index sets and the mean angle. Opens a window with the tiers\nyou can merge with, and shows a preview on the stone.";
+                reason: !menu.form_unlocked ? GuideModel.locked_hint
+                    : (menu.tier.block == "Girdle" ? "Only a crown or a pavilion tier can be merged." : "No neighboring tier of this block is within " + PathBuilderModel.builder_merge_reach + " on interleaving indices.");
+                enabled: menu.form_unlocked && menu.merge_possible;
+                submenu: true;
+                activated => {
+                    menu.close();
+                    PathBuilderModel.builder_open(4, EditorModel.row_menu_item.index);
                 }
-                TierMenuSeparator { }
-                TierMenuItem {
-                    text: "No Sweep";
-                    label: "No Sweep";
-                    activated => { SurfaceModel.no_sweep_set(menu.tier.index, true); menu.close(); }
-                }
-                TierMenuItem {
-                    text: "Follow the Sweep";
-                    label: "Follow the Sweep";
-                    activated => { SurfaceModel.no_sweep_set(menu.tier.index, false); menu.close(); }
-                }
-                TierMenuItem {
-                    text: SurfaceModel.show_overlay ? "Hide Surface Finish" : "Show Surface Finish";
-                    label: SurfaceModel.show_overlay ? "Hide Surface Finish" : "Show Surface Finish";
-                    activated => {
-                        SurfaceModel.show_overlay = !SurfaceModel.show_overlay;
-                        SurfaceModel.overlay_changed();
-                        menu.close();
-                    }
-                }
+            }
+            KitMenuRule { }
+            KitMenuItem {
+                text: "Delete";
+                label: "Delete Tier";
+                hint: "Remove this tier (Delete). Undo brings it back.";
+                reason: GuideModel.locked_hint;
+                icon: KitIcons.close;
+                danger: true;
+                enabled: menu.unlocked;
+                activated => { menu.close(); EditorModel.remove_tier(EditorModel.row_menu_item.index); }
             }
         }
     }
 
-    // The windows of Split Tier and Merge with. They stay open when the stone is clicked, because the
-    // ghost of the result shows on it; Cancel, Split, Merge, Escape in the angle field, or opening
-    // another command closes them (`TierBuilderPanel.closed`).
-    split_popup := PopupWindow {
-        x: max(0px, min(root.pop_x, root.width - 360px));
-        y: root.pop_y;
-        width: 360px;
-        height: split_panel.height;
-        close-policy: no-auto-close;
-        split_panel := TierBuilderPanel {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            kind: 3;
-            closed => { split_popup.close(); }
-        }
-    }
-    merge_popup := PopupWindow {
-        x: max(0px, min(root.pop_x, root.width - 360px));
-        y: root.pop_y;
-        width: 360px;
-        height: merge_panel.height;
-        close-policy: no-auto-close;
-        merge_panel := TierBuilderPanel {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            kind: 4;
-            closed => { merge_popup.close(); }
+    // The Surface Finish grades of the same tier, in the place of the first menu.
+    finish_menu := PopupWindow {
+        // One sentence for each entry of the grade list, in its order.
+        property <[string]> grade_hints: [
+            "A perfect polish: no halo.",
+            "A faint, round halo.",
+            "A faint halo, slightly stretched.",
+            "A visible halo, clearly stretched.",
+            "A strong bluish halo, the look of an unfinished facet.",
+            "A frosted facet with a fine grain.",
+            "A frosted facet with a coarse grain.",
+            "Set the finish yourself in the Tier tab of the inspector.",
+        ];
+
+        x: root.pop_x;
+        y: root.pop_y + PopupPlace.offset_y(root.absolute-position.y + root.pop_y, 0px, self.height, 0px);
+        width: 210px;
+        height: PopupPlace.fit_height(root.absolute-position.y + root.pop_y, 0px, finish_list.wanted_height, 0px);
+        close-policy: close-on-click-outside;
+        finish_list := KitMenu {
+            title: "Surface Finish";
+            close => { finish_menu.close(); }
+            KitMenuItem {
+                text: "Back";
+                label: "Back to Tier Actions";
+                hint: "Go back to the actions of this tier.";
+                activated => { finish_menu.close(); menu.show(); }
+            }
+            KitMenuRule { }
+            for grade[i] in ["Ideal", "Mirror", "Fine", "Commercial", "Prepolish", "Ground (Fine)", "Ground (Coarse)", "Custom..."]: KitMenuItem {
+                text: grade;
+                hint: finish_menu.grade_hints[i];
+                activated => {
+                    // Closing destroys the entry, so its index is copied first.
+                    let picked = i;
+                    root.picked = picked == 7 ? "custom" : "";
+                    finish_menu.close();
+                    SurfaceModel.grade_chosen(EditorModel.row_menu_item.index, picked);
+                }
+            }
+            KitMenuRule { }
+            KitMenuItem {
+                text: "No Sweep";
+                hint: "The scratches of this tier take one direction instead of the fan of the lap sweep.";
+                activated => { finish_menu.close(); SurfaceModel.no_sweep_set(EditorModel.row_menu_item.index, true); }
+            }
+            KitMenuItem {
+                text: "Follow the Sweep";
+                hint: "The scratches of this tier fan out with the lap sweep again.";
+                activated => { finish_menu.close(); SurfaceModel.no_sweep_set(EditorModel.row_menu_item.index, false); }
+            }
+            KitMenuItem {
+                text: SurfaceModel.show_overlay ? "Hide Surface Finish" : "Show Surface Finish";
+                hint: "Color the facets on the picture by their finish.";
+                activated => {
+                    finish_menu.close();
+                    SurfaceModel.show_overlay = !SurfaceModel.show_overlay;
+                }
+            }
         }
     }
 }

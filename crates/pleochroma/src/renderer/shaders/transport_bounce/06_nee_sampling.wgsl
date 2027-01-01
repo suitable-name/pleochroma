@@ -92,263 +92,235 @@ fn dist2d_pdf_uv(u: f32, v: f32) -> f32 {
     return pdf_u * pdf_v;
 }
 
-// Matches `renderer::env_map::EnvironmentMap::pdf`. `sin(theta)` is `length(vec2(x, z))`
-// (the CPU's `x.hypot(z)`), not `sin(acos(y))`.
+// Matches `renderer::env_map::EnvironmentMap::pdf`. The ratio of the horizontal
+// length to the total length gives sin(theta), independent of the direction's scale.
 fn dist2d_pdf(dir: vec3<f32>) -> f32 {
     let m = hdr_world_to_map(dir, hdr_rot());
+    let magnitude = abs(m);
+    let scale = max(magnitude.x, max(magnitude.y, magnitude.z));
+    if (!(scale > 0.0 && all(magnitude <= vec3<f32>(3.402823466e38)))) {
+        return 0.0;
+    }
     let uv = hdr_direction_to_uv(m);
     let pdf_uv = dist2d_pdf_uv(uv.x, uv.y);
-    let d = normalize(m);
-    let sin_theta = length(vec2<f32>(d.x, d.z));
+    let d = m / scale;
+    let sin_theta = length(d.xz) / length(d);
     return pdf_uv_to_solid_angle_from_sin(pdf_uv, sin_theta);
 }
 
-// ---- concave-stone shadow probe of the Henyey-Greenstein NEE ----
-// optics::raytracer::scattering::hg_nee::{exit_transmittance, walk_exits}. Only used when
-// `params.num_tools > 0`. A convex stone has one crossing and takes the single-exit path in
-// `nee_contribution_hg_scatter`.
-
-// The most boundaries the probe crosses before it gives the sample up
-// (`HG_NEE_MAX_CROSSINGS`).
+// Matches the CPU shadow_exit path domain. Both densities stay in the initial interior
+// solid angle. The deterministic refractions only change the radiance lookup direction.
 const HG_NEE_MAX_CROSSINGS: u32 = 4u;
 
 struct HgExit {
     ok: bool,
-    normal: vec3<f32>,
+    dir: vec3<f32>,
     t_material: f32,
-    cos_i: f32,
-    cos_t: f32,
     t_unpol: f32,
+    transmission_pdf: f32,
+    crossings: u32,
+    normal_incidence: bool,
 }
 
-// Unpolarised exit Fresnel transmittance and refracted-angle cosine for a ray leaving an
-// interior of index `n_inside` at `cos_i`, as `(t_unpol, cos_t)`; `x < 0` marks total
-// internal reflection (the sample is dropped).
-fn hg_exit_transmittance(n_inside: f32, cos_i: f32) -> vec2<f32> {
-    let sin2_t = min(n_inside * n_inside * fma(-cos_i, cos_i, 1.0), 1.0);
-    if (sin2_t >= 1.0) {
-        return vec2<f32>(-1.0, 0.0);
+var<private> hg_spectral_paths: array<HgExit, NUM_CHANNELS>;
+var<private> hg_prefix_path_pdf: array<f32, NUM_CHANNELS>;
+
+fn hg_crossing_polished(hit: HitInfo, point: vec3<f32>, travel: vec3<f32>) -> bool {
+    if (hit.facet_idx < arrayLength(&facet_finishes)) {
+        let finish = facet_finishes[hit.facet_idx];
+        if (surf_is_ground(finish) || surf_has_roughness(finish)) {
+            return false;
+        }
     }
-    let cos_t = sqrt(max(1.0 - sin2_t, 0.0));
-    let r_s = fma(n_inside, cos_i, -cos_t) / fma(n_inside, cos_i, cos_t);
-    let r_p = fma(n_inside, -cos_t, cos_i) / fma(n_inside, cos_t, cos_i);
-    let r_unpol = clamp(0.5 * fma(r_p, r_p, r_s * r_s), 0.0, 1.0);
-    return vec2<f32>(1.0 - r_unpol, cos_t);
+    let normal = shading_normal_for_hit(point, hit.facet_idx, hit.normal, material.edge_rounding_radius, travel);
+    if (any(normal != hit.normal)) {
+        return false;
+    }
+    let edge = material.inclusions.edge;
+    return params.num_tools > 0u || edge.x <= 0.0 || edge.y <= 0.0
+        || !surface_in_edge_band(point, hit.facet_idx, edge.x);
 }
 
-// Concave-stone probe. Follows the sample direction through up to `HG_NEE_MAX_CROSSINGS`
-// boundaries, multiplying in the Fresnel transmittance at each exit and each cavity re-entry.
-// It also sums the in-material segment lengths for the Beer-Lambert term. Each segment
-// starts `HG_SHADOW_PROBE_OFFSET` inside the material, so that offset is added back. Drops
-// the sample above the crossing cap, on TIR or a frosted exit, and when the walk ends on an
-// entry. Between exits the direction stays the interior one; only the last exit bends it
-// (see the CPU twin).
-fn hg_walk_exits(probe_origin: vec3<f32>, dir: vec3<f32>, first: HitInfo, n_inside: f32) -> HgExit {
-    var out = HgExit(false, vec3<f32>(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, 0.0);
-    var origin = probe_origin;
-    var hit = first;
-    var crossings: u32 = 1u;
-    var chain: f32 = 1.0;
-    var material_len: f32 = 0.0;
-    var have_last = false;
-    var last_normal = vec3<f32>(0.0, 0.0, 0.0);
-    var last_cos_i: f32 = 0.0;
-    var last_cos_t: f32 = 0.0;
-    for (var guard: u32 = 0u; guard <= HG_NEE_MAX_CROSSINGS; guard = guard + 1u) {
-        if (hit.facet_idx < arrayLength(&facet_finishes) && surf_is_ground(facet_finishes[hit.facet_idx])) {
-            return out;
-        }
-        let cos_d = dot(dir, hit.normal);
-        if (cos_d > 0.0) {
-            // The segment ending at an exit is in-material, from an origin offset
-            // `HG_SHADOW_PROBE_OFFSET` inside it (the probe's own origin, or the restart
-            // just past a re-entry).
-            material_len = material_len + (hit.t + HG_SHADOW_PROBE_OFFSET);
-            let cos_in = clamp(cos_d, 0.0, 1.0);
-            let tr = hg_exit_transmittance(n_inside, cos_in);
-            if (tr.x < 0.0) {
-                return out;
-            }
-            chain = chain * tr.x;
-            have_last = true;
-            last_normal = hit.normal;
-            last_cos_i = cos_in;
-            last_cos_t = tr.y;
-        } else {
-            // Re-entry through a far cavity wall: the air-gap segment ending here is not
-            // absorbing, but the interface transmits only `T`.
-            let tr = hg_exit_transmittance(n_inside, clamp(-cos_d, 0.0, 1.0));
-            if (tr.x < 0.0) {
-                return out;
-            }
-            chain = chain * tr.x;
-            have_last = false;
-        }
-        origin = origin + hit.t * dir + dir * HG_SHADOW_PROBE_OFFSET;
-        let next = intersect_ray(origin, dir);
-        if (!next.hit) {
-            break;
-        }
-        crossings = crossings + 1u;
-        if (crossings > HG_NEE_MAX_CROSSINGS) {
-            return out;
-        }
-        hit = next;
+fn hg_shadow_exit(start: vec3<f32>, initial_dir: vec3<f32>, n_inside: f32, budget: u32) -> HgExit {
+    let absent = HgExit(false, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0u, false);
+    var origin = start;
+    var dir = initial_dir;
+    var hit = intersect_ray(origin, dir);
+    if (!hit.hit) {
+        return absent;
     }
-    if (!have_last) {
-        return out;
+    let first_normal = hit.normal;
+    var inside = true;
+    var material_len = 0.0;
+    var t_s = 1.0;
+    var t_p = 1.0;
+    var transmission_pdf = 1.0;
+    var normal_incidence = true;
+    for (var crossing = 0u; crossing < min(HG_NEE_MAX_CROSSINGS, budget); crossing += 1u) {
+        let tilt = cross(first_normal, hit.normal);
+        if (dot(tilt, tilt) > 1e-12
+            || (hit.side != HIT_SIDE_NONE && inside != (hit.side == HIT_SIDE_EXIT))) {
+            return absent;
+        }
+        let point = origin + hit.t * dir;
+        if (!hg_crossing_polished(hit, point, dir)) {
+            return absent;
+        }
+        if (inside) {
+            material_len += hit.t + select(0.0, HG_SHADOW_PROBE_OFFSET, crossing > 0u);
+        }
+        let normal = select(hit.normal, -hit.normal, inside);
+        let eta = select(1.0 / n_inside, n_inside, inside);
+        let incidence = cross(dir, normal);
+        normal_incidence = normal_incidence && dot(incidence, incidence) <= 1e-12;
+        let cos_i = clamp(-dot(dir, normal), 0.0, 1.0);
+        let sin2_t = eta * eta * fma(-cos_i, cos_i, 1.0);
+        if (sin2_t >= 1.0) {
+            return absent;
+        }
+        let cos_t = sqrt(1.0 - sin2_t);
+        let r_s = fma(eta, cos_i, -cos_t) / fma(eta, cos_i, cos_t);
+        let r_p = fma(eta, -cos_t, cos_i) / fma(eta, cos_t, cos_i);
+        let ts = 1.0 - r_s * r_s;
+        let tp = 1.0 - r_p * r_p;
+        transmission_pdf *= clamp(0.5 * (ts + tp), 1e-4, 1.0 - 1e-4);
+        t_s *= ts;
+        t_p *= tp;
+        dir = normalize_or_zero(eta * dir + fma(eta, cos_i, -cos_t) * normal);
+        origin = point + HG_SHADOW_PROBE_OFFSET * dir;
+        inside = !inside;
+        if (params.num_tools == 0u) {
+            return HgExit(true, dir, material_len, 0.5 * (t_s + t_p), transmission_pdf, crossing + 1u, normal_incidence);
+        }
+        hit = intersect_ray(origin, dir);
+        if (!hit.hit) {
+            return HgExit(!inside, dir, material_len, 0.5 * (t_s + t_p), transmission_pdf, crossing + 1u, normal_incidence);
+        }
     }
-    out.ok = true;
-    out.normal = last_normal;
-    out.t_material = material_len;
-    out.cos_i = last_cos_i;
-    out.cos_t = last_cos_t;
-    out.t_unpol = chain;
-    return out;
+    return absent;
+}
+
+// All participating channels must share the normal-incidence multi-interface path,
+// or reach the environment through their own single-interface split directions.
+fn hg_shadow_spectrum(start: vec3<f32>, dir: vec3<f32>, n: f32, budget: u32, spectral: bool) -> bool {
+    let hero = hg_shadow_exit(start, dir, n, budget);
+    if (!hero.ok) {
+        return false;
+    }
+    for (var k = 0u; k < NUM_CHANNELS; k += 1u) {
+        var channel = hero;
+        if (spectral && HOIST_N_O[k] != n) {
+            if (hero.crossings > 1u && !hero.normal_incidence) {
+                return false;
+            }
+            channel = hg_shadow_exit(start, dir, HOIST_N_O[k], budget);
+            if (!channel.ok || channel.crossings != hero.crossings) {
+                return false;
+            }
+            if (directions_match(channel.dir, hero.dir)) {
+                channel.dir = hero.dir;
+            } else if (hero.crossings != 1u) {
+                return false;
+            }
+        }
+        hg_spectral_paths[k] = channel;
+    }
+    return true;
 }
 
 // optics::raytracer::scattering::hg_nee::nee_contribution_hg_scatter: direct light at a
-// scattering point. `alphas` are the segment's per-channel coefficients at the arrival
+// scattering point. `SEG_ALPHAS` holds the segment's per-channel coefficients at the arrival
 // direction. An isotropic material uses them as they are (the CPU's `ShadowAlphas::Fixed`
 // arm). An anisotropic material (`ShadowAlphas::AssignedMode`) re-evaluates them per channel
 // at the shadow direction, which is what the continuation in that direction pays.
 // `sigma_s`, `absorption_path_scale` and `facet_finishes` are read from the global bindings,
-// as the scatter call in `transport_bounce_step` does.
-// The deposit is a self-contained sample. It is combined into XYZ with the `path_pdf` and
-// `compat` as they stand at this event, not the final ones. The inputs are immutable
-// snapshots and the XYZ increment is returned, as in the event-local integration of
+// as the scatter call in `transport_bounce_step` does. `medium` is the oriented medium of the
+// scatter event, built once by the caller (a zero medium for plain haze).
+// The deposit is a self-contained sample. It is combined into XYZ with `RAY_PATH_PDF` and
+// `RAY_COMPAT` as they stand at this event, not the final ones. The XYZ increment is returned,
+// and `RAY_PATH_PDF` is not written, as in the event-local integration of
 // `optics::raytracer::scattering::try_scatter_step`.
 fn nee_contribution_hg_scatter(
-    lambdas: array<f32, 8>,
     n_inside_hero: f32,
     scatter_point: vec3<f32>,
     scatter_dir_in: vec3<f32>,
     g: f32,
     rng_seed: u32,
     bounce: u32,
-    stokes: array<vec4<f32>, 8>,
-    path_pdf: array<f32, 8>,
-    compat: array<u32, 8>,
-    alphas: array<f32, 8>,
     rc: RayConstants,
     is_extraordinary: bool,
+    medium: OrientedMedium,
+    crossing_budget: u32,
+    spectral: bool,
 ) -> vec3<f32> {
-    let u0 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ NEE_ENV_DIR_U_STREAM))) / 4294967295.0;
-    let u1 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ NEE_ENV_DIR_V_STREAM))) / 4294967295.0;
+    let u0 = unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ NEE_ENV_DIR_U_STREAM)));
+    let u1 = unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ NEE_ENV_DIR_V_STREAM)));
     let sample = dist2d_sample(u0, u1);
     if (sample.pdf <= 0.0) {
         return vec3<f32>(0.0, 0.0, 0.0);
     }
 
-    let probe_origin = scatter_point + sample.dir * HG_SHADOW_PROBE_OFFSET;
-    let hit = intersect_ray(probe_origin, sample.dir);
-    if (!hit.hit) {
-        return vec3<f32>(0.0, 0.0, 0.0);
-    }
-
-    // The exit the shadow ray finally leaves through. A convex stone has one crossing (`hit`).
-    // A concave stone can cross into a cavity and back, so the probe walks its boundaries
-    // (`hg_walk_exits`). The in-material length counts from the scattering point. The probe
-    // origin is `HG_SHADOW_PROBE_OFFSET` inside the material, so `hit.t` alone is short by that.
-    var exit_normal = hit.normal;
-    var exit_t = hit.t + HG_SHADOW_PROBE_OFFSET;
-    var cos_i: f32 = 0.0;
-    var cos_t: f32 = 0.0;
-    var t_unpol: f32 = 0.0;
-    if (params.num_tools == 0u) {
-        // A ground (frosted) exit has no specular Fresnel term for this ray.
-        // `nee_contribution_ground` covers that surface point instead.
-        if (hit.facet_idx < arrayLength(&facet_finishes) && surf_is_ground(facet_finishes[hit.facet_idx])) {
-            return vec3<f32>(0.0, 0.0, 0.0);
-        }
-        // An exit inside an abraded edge band is a ground event, so it is dropped like a
-        // frosted exit (the twin of `NeeContext::edge_band`).
-        let nee_edge = material.inclusions.edge;
-        if (nee_edge.x > 0.0 && nee_edge.y > 0.0
-            && surface_in_edge_band(probe_origin + hit.t * sample.dir, hit.facet_idx, nee_edge.x)) {
-            return vec3<f32>(0.0, 0.0, 0.0);
-        }
-
-        cos_i = clamp(dot(sample.dir, hit.normal), 0.0, 1.0);
-        let sin2_t = min(n_inside_hero * n_inside_hero * fma(-cos_i, cos_i, 1.0), 1.0);
-        if (sin2_t >= 1.0) {
-            return vec3<f32>(0.0, 0.0, 0.0);
-        }
-        cos_t = sqrt(max(1.0 - sin2_t, 0.0));
-        let r_s = fma(n_inside_hero, cos_i, -cos_t) / fma(n_inside_hero, cos_i, cos_t);
-        let r_p = fma(n_inside_hero, -cos_t, cos_i) / fma(n_inside_hero, cos_t, cos_i);
-        let r_unpol = clamp(0.5 * fma(r_p, r_p, r_s * r_s), 0.0, 1.0);
-        t_unpol = 1.0 - r_unpol;
-    } else {
-        let walked = hg_walk_exits(probe_origin, sample.dir, hit, n_inside_hero);
-        if (!walked.ok) {
-            return vec3<f32>(0.0, 0.0, 0.0);
-        }
-        exit_normal = walked.normal;
-        exit_t = walked.t_material;
-        cos_i = walked.cos_i;
-        cos_t = walked.cos_t;
-        t_unpol = walked.t_unpol;
+    if (!hg_shadow_spectrum(scatter_point, sample.dir, n_inside_hero, crossing_budget, spectral)) {
+        return vec3<f32>(0.0);
     }
 
     let phase_cos = dot(sample.dir, scatter_dir_in);
     var phase_val = henyey_greenstein_phase(phase_cos, g);
-    // Oriented inclusions give each channel its own mixture phase. `phase_ch` holds every
-    // channel's value and `phase_val` the hero's, the density a phase-sampled continuation
-    // uses. Plain haze gives one Henyey-Greenstein value for all channels.
-    var phase_ch = array<f32, 8>(
-        phase_val, phase_val, phase_val, phase_val, phase_val, phase_val, phase_val, phase_val,
-    );
+    // Oriented inclusions give each channel its own mixture phase. The private table
+    // `ORI_PHASE` holds every channel's value and `phase_val` the hero's, the density a
+    // phase-sampled continuation uses. Plain haze gives one Henyey-Greenstein value for all
+    // channels, written into every slot here.
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        ORI_PHASE[k] = phase_val;
+    }
     let oriented = material_oriented_active();
-    // Only an oriented stone reads the medium; plain haze does not build it.
-    var medium = OrientedMedium();
+    // `medium` is the scatter event's oriented medium; only an oriented stone reads it.
     if (oriented) {
-        medium = oriented_medium();
-        phase_val = ori_channel_phases(medium, lambdas, scatter_dir_in, sample.dir, &phase_ch);
+        phase_val = ori_channel_phases(medium, scatter_dir_in, sample.dir);
     }
     let mis_weight = balance_heuristic(sample.pdf, phase_val);
     if (mis_weight <= 0.0) {
         return vec3<f32>(0.0, 0.0, 0.0);
     }
 
-    // Exterior direction of the light sample: Snell's law at the exit facet, in the vector
-    // form `eta*k_hat + (eta*cos_i - cos_t)*normal`. `sample.pdf` stays in the interior
-    // measure that `dist2d_sample` drew from. Only the radiance lookup uses the refracted
-    // direction.
-    let refracted_dir = normalize_or_zero(n_inside_hero * sample.dir - fma(n_inside_hero, cos_i, -cos_t) * exit_normal);
-    let refracted_uv = hdr_direction_to_uv(hdr_world_to_map(refracted_dir, hdr_rot()));
-    // At the map's exposure, as every HDR lookup (CPU twin: `hdr_rgb_at_exposure` in
-    // `nee_contribution_scatter`).
-    let env_rgb = hdr_rgb_at_exposure(hdr_env_sample_bilinear(refracted_uv.x, refracted_uv.y));
-
-    // Medium transmittance to the same boundary, as a phase-sampled continuation would pay it:
-    // per channel `exp_poly(-(alpha_k + sigma_s) * d * path_scale)`, the same term as the
-    // survive branch of `maybe_scatter_or_extinguish`. `exp_poly` is used, not `exp()` (see
-    // `transport_physics.wgsl`). `alpha_k` is taken at the shadow direction, and `d` is the
-    // full distance from the scattering point.
-    let hit_t_scaled = exit_t * material.absorption_path_scale;
+    let hero_uv = hdr_direction_to_uv(hdr_world_to_map(hg_spectral_paths[0].dir, hdr_rot()));
+    let hero_rgb = hdr_rgb_at_exposure(hdr_env_sample_bilinear(hero_uv.x, hero_uv.y));
     // `scattering_sigma_s` is per model unit; convert to absorption-length units.
     let sigma_s_abs = material.scattering_sigma_s / material.absorption_path_scale;
+    var shadow_absorption = mat2x4<f32>();
+    if (rc.is_anisotropic) {
+        shadow_absorption = segment_alpha_values(sample.dir, is_extraordinary, rc);
+    }
 
-    var nee_deposit: array<f32, 8> = array<f32, 8>();
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        // Shadow-ray extinction. Isotropic: the segment's `alphas[k]`. Anisotropic: the
-        // assigned mode's coefficient at the shadow direction (`scatter_alpha_anisotropic`).
-        var alpha_k: f32 = alphas[k];
-        if (rc.is_anisotropic) {
-            alpha_k = scatter_alpha_anisotropic(rc, k, sample.dir, is_extraordinary);
+        let path = hg_spectral_paths[k];
+        var env_rgb = hero_rgb;
+        if (any(path.dir != hg_spectral_paths[0].dir)) {
+            let uv = hdr_direction_to_uv(hdr_world_to_map(path.dir, hdr_rot()));
+            env_rgb = hdr_rgb_at_exposure(hdr_env_sample_bilinear(uv.x, uv.y));
         }
+        let hit_t_scaled = path.t_material * material.absorption_path_scale;
+        // The anisotropic field is resolved along the shadow ray with its own wave normal.
+        let alpha_k = select(SEG_ALPHAS[k], shadow_absorption[k >> 2u][k & 3u], rc.is_anisotropic);
         // An oriented medium's coefficient depends on the shadow direction and on the channel.
         var sigma_s_abs_k: f32 = sigma_s_abs;
         if (oriented) {
-            sigma_s_abs_k = ori_sigma_s(medium, sample.dir, lambdas[k]) / material.absorption_path_scale;
+            sigma_s_abs_k = ori_sigma_s(medium, sample.dir, RAY_LAMBDAS[k]) / material.absorption_path_scale;
         }
         let transmittance_k = exp_poly(-(alpha_k + sigma_s_abs_k) * hit_t_scaled);
-        let env_k = rgb_to_spectral_radiance(env_rgb.x, env_rgb.y, env_rgb.z, lambdas[k]);
-        let nee_common = t_unpol * phase_ch[k] * mis_weight / sample.pdf;
-        nee_deposit[k] = fma(stokes[k].x * transmittance_k * nee_common * env_k, 1.0, 0.0);
+        let env_k = rgb_to_spectral_radiance(env_rgb.x, env_rgb.y, env_rgb.z, RAY_LAMBDAS[k]);
+        let nee_common = path.t_unpol * ORI_PHASE[k] * mis_weight / sample.pdf;
+        INTEGRATE_IN[k] = fma(RAY_STOKES[k].x * transmittance_k * nee_common * env_k, 1.0, 0.0);
+        hg_prefix_path_pdf[k] = RAY_PATH_PDF[k];
+        if (spectral) {
+            RAY_PATH_PDF[k] *= transmittance_k * path.transmission_pdf;
+        }
     }
-    return integrate_channels_to_xyz_family(nee_deposit, lambdas, path_pdf, compat);
+    let xyz = integrate_channels_to_xyz_family();
+    for (var k = 0u; k < NUM_CHANNELS; k += 1u) {
+        RAY_PATH_PDF[k] = hg_prefix_path_pdf[k];
+    }
+    return xyz;
 }
 
 // optics::raytracer::surface::ground::nee_contribution_ground: next-event estimation for the
@@ -363,23 +335,20 @@ fn nee_contribution_hg_scatter(
 // The ground lobe is evaluated at the light direction (`ground_eval`: throughput `w` and branch
 // density `p`), and the deposit is `intensity * w * p / p_light * MIS`, with the balance
 // heuristic of the light density against `p`. A concave stone casts a shadow probe. It deposits
-// into the shared `radiance`, weighted by the final post-loop `path_pdf` at
+// into the shared `RAY_RADIANCE`, weighted by the final post-loop `RAY_PATH_PDF` at
 // `transport_finalize_ray`, unlike `nee_contribution_hg_scatter` above: no separate `nee_xyz`
 // is needed, because a deposit is made only for a direction that the concave-stone probe did
 // not hit.
 fn nee_contribution_ground(
     ground: GroundCtx,
     is_refl: bool,
-    lambdas: ptr<function, array<f32, 8>>,
     origin: vec3<f32>,
     rng_seed: u32,
     bounce: u32,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    radiance: ptr<function, array<f32, 8>>,
     key_dir: vec3<f32>,
 ) {
-    let u0 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_U_STREAM))) / 4294967295.0;
-    let u1 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_V_STREAM))) / 4294967295.0;
+    let u0 = unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_U_STREAM)));
+    let u1 = unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_V_STREAM)));
     let sun_mode = params.env_mode != 2u;
     var light_dir = vec3<f32>(0.0, 0.0, 0.0);
     var light_pdf: f32 = 0.0;
@@ -408,7 +377,7 @@ fn nee_contribution_ground(
     // of the shadow probe is an occluder. The probe runs after the RNG draws, so the stream use
     // matches the convex case.
     if (params.num_tools != 0u) {
-        if (intersect_ray(origin + light_dir * 1e-4, light_dir).hit) {
+        if (intersect_ray(leaving_origin(origin, light_dir), light_dir).hit) {
             return;
         }
     }
@@ -426,11 +395,11 @@ fn nee_contribution_ground(
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
         var env_k: f32 = 0.0;
         if (sun_mode) {
-            env_k = sun_factor * (studio_spectral_power((*lambdas)[k]) * params.studio_exposure);
+            env_k = sun_factor * (studio_spectral_power(RAY_LAMBDAS[k]) * params.studio_exposure);
         } else {
-            env_k = rgb_to_spectral_radiance(hdr_rgb.x, hdr_rgb.y, hdr_rgb.z, (*lambdas)[k]);
+            env_k = rgb_to_spectral_radiance(hdr_rgb.x, hdr_rgb.y, hdr_rgb.z, RAY_LAMBDAS[k]);
         }
-        (*radiance)[k] = fma(max((*stokes)[k].x, 0.0) * nee_common * env_k, 1.0, (*radiance)[k]);
+        RAY_RADIANCE[k] = fma(max(RAY_STOKES[k].x, 0.0) * nee_common * env_k, 1.0, RAY_RADIANCE[k]);
     }
 }
 
@@ -449,5 +418,22 @@ fn nee_light_pdf(dir: vec3<f32>, key_dir: vec3<f32>) -> f32 {
         return dist2d_pdf(dir);
     }
     return daylight_sun_nee_pdf(normalize(dir), key_dir);
+}
+
+// `effective_light_mis`: the weight a path-sampled escape along `dir` gives its radiance
+// when the light technique has the balance weight `light_weight`. An HDR map is sampled whole, so
+// the whole radiance takes it; the analytic sun is sampled over its disc only, so only the sun's
+// share does (`daylight_sun_effective_mis`) and the sky and ground keep weight 1.
+fn nee_effective_light_mis(light_weight: f32, dir: vec3<f32>, key_dir: vec3<f32>, observer: vec3<f32>) -> f32 {
+    if (light_weight == 1.0 || params.env_mode != 1u || params.studio_model != 5u) {
+        return light_weight;
+    }
+    return daylight_sun_effective_mis(
+        light_weight,
+        normalize(dir),
+        key_dir,
+        observer,
+        vec2<f32>(params.head_shadow_outer_cos, params.head_shadow_inner_cos),
+    );
 }
 

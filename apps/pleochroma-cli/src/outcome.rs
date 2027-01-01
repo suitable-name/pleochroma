@@ -77,6 +77,8 @@ pub struct OutFile {
     pub text: String,
     /// The bytes of a binary file (a PDF), written instead of [`Self::text`] when set.
     pub bytes: Option<Vec<u8>>,
+    /// A line for standard error after this file is successfully written.
+    pub write_note: Option<String>,
 }
 
 impl OutFile {
@@ -128,17 +130,30 @@ impl Outcome {
             path,
             text,
             bytes: None,
+            write_note: None,
         });
         self
     }
 
-    /// Adds a binary file to write (a PDF).
+    /// Adds a binary file to write.
     #[must_use]
-    pub fn with_binary_file(mut self, path: PathBuf, bytes: Vec<u8>) -> Self {
+    pub fn with_binary_file(self, path: PathBuf, bytes: Vec<u8>) -> Self {
+        self.with_binary_file_and_note(path, bytes, None)
+    }
+
+    /// Adds a binary file and an optional note to print after it is written.
+    #[must_use]
+    pub(crate) fn with_binary_file_and_note(
+        mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        write_note: Option<String>,
+    ) -> Self {
         self.files.push(OutFile {
             path,
             text: String::new(),
             bytes: Some(bytes),
+            write_note,
         });
         self
     }

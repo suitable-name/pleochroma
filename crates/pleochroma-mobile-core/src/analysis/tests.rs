@@ -9,11 +9,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use pleochroma::optics::LightingPreset;
 use pleochroma_cut_core::templates::TEMPLATES;
 use pleochroma_editor::EditorSession;
-use pleochroma_web_core::solve::TiltAxisData;
+use pleochroma_web_core::solve::{MeasurementData, ScoredUnder, TiltAxisData};
 
-use super::*;
+use super::{
+    figure_tests::{asked, deliver, full_reading},
+    worker::Outcome,
+    *,
+};
 use crate::{
     design_props::{lighting_view, set_light_values},
     design_state::{Installed, begin_solve, install, run_solve},
@@ -22,7 +27,7 @@ use crate::{
 };
 
 /// A state over template 0 with its solve installed. The mock must outlive the state.
-fn solved_state() -> (AppState, Arc<MockPlatform>) {
+pub(super) fn solved_state() -> (AppState, Arc<MockPlatform>) {
     let mock = Arc::new(MockPlatform::default());
     let platform: Arc<dyn Platform> = mock.clone();
     let mut state = AppState::new(platform);
@@ -44,7 +49,7 @@ fn solved_state() -> (AppState, Arc<MockPlatform>) {
 }
 
 /// Waits until the analysis thread has nothing queued or running.
-fn wait_idle(state: &AppState) {
+pub(super) fn wait_idle(state: &AppState) {
     let deadline = Instant::now() + Duration::from_secs(300);
     while state.analysis.busy() {
         assert!(Instant::now() < deadline, "the analysis never finished");
@@ -59,11 +64,46 @@ fn nudge_light(state: &mut AppState) {
     set_light_values(state, values);
 }
 
+/// A flat Radiance file of 32 x 16 texels, `lit` in the rows from `first_lit_row` down
+/// (row 0 is the zenith) and black above. The pixels avoid the run-length markers.
+pub(super) fn radiance_file(name: &str, first_lit_row: usize) -> crate::platform::PickedFile {
+    let (width, height) = (32_usize, 16_usize);
+    let mut bytes =
+        format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n").into_bytes();
+    for y in 0..height {
+        for x in 0..width {
+            if y < first_lit_row {
+                bytes.extend([0_u8; 4]);
+                continue;
+            }
+            bytes.extend([
+                100 + u8::try_from(x * 3 % 100).expect("below 100"),
+                100 + u8::try_from(y * 5 % 100).expect("below 100"),
+                120,
+                129,
+            ]);
+        }
+    }
+    crate::platform::PickedFile {
+        display_name: name.to_owned(),
+        bytes,
+    }
+}
+
 /// The HDR map's turn is an input of the metrics, not of the tilt sweep (which never uses the
-/// map): turning it, or switching it to follow the camera, stales the metrics only.
+/// map). The reading is that of the camera at yaw 0, so the Turns with the Camera switch
+/// alone moves no figure; without a map the turn moves none either.
 #[test]
 fn the_map_turn_is_part_of_the_metrics_key_only() {
     let (mut state, _mock) = solved_state();
+    let unlit = Key::new(&state, Kind::Metrics).expect("a solve is current");
+    state.update_settings(|settings| settings.lighting.hdr_yaw_deg = 30.0);
+    assert_eq!(
+        Key::new(&state, Kind::Metrics).expect("a solve is current"),
+        unlit,
+        "no map, no turn"
+    );
+    crate::hdr::import(&mut state, &radiance_file("sky.hdr", 0)).expect("the map imports");
     let metrics = Key::new(&state, Kind::Metrics).expect("a solve is current");
     let tilt = Key::new(&state, Kind::Tilt).expect("a solve is current");
 
@@ -76,6 +116,14 @@ fn the_map_turn_is_part_of_the_metrics_key_only() {
     );
 
     state.update_settings(|settings| settings.lighting.hdr_follows_camera = true);
+    assert_eq!(
+        Key::new(&state, Kind::Metrics).expect("a solve is current"),
+        turned
+    );
+
+    // Another map under the same name is another map.
+    crate::hdr::import(&mut state, &radiance_file("sky.hdr", 0)).expect("the map imports");
+    state.update_settings(|settings| settings.lighting.hdr_yaw_deg = 30.0);
     assert_ne!(
         Key::new(&state, Kind::Metrics).expect("a solve is current"),
         turned
@@ -127,6 +175,7 @@ fn synthetic_axis(azimuth_deg: f32, offset: f32) -> TiltAxisData {
         brilliance: curve(0.3),
         extinction: curve(0.2),
         windowing: curve(0.1),
+        extras: None,
     }
 }
 
@@ -164,15 +213,21 @@ fn metrics_for_a_solved_template_are_finite_and_list_contrast() {
     let reading = state.analysis.latest_metrics().expect("a result");
     for value in [
         reading.brilliance_pct,
-        reading.fire_index,
-        reading.scintillation_pct,
         reading.windowing_pct,
         reading.extinction_pct,
     ] {
         assert!(value.is_finite(), "{reading:?}");
     }
+    assert!(
+        reading.fire_index.is_some_and(f32::is_finite),
+        "{reading:?}"
+    );
+    assert!(
+        reading.scintillation_pct.is_some_and(f32::is_finite),
+        "{reading:?}"
+    );
     assert!(reading.contrast.is_some_and(f32::is_finite), "{reading:?}");
-    assert!(!reading.under_hdr);
+    assert!(matches!(reading.scored_under, ScoredUnder::Preset(_)));
     let view = metrics_view(&state);
     assert_eq!(view.status, AnalysisStatus::Current);
     // The five light-return rows and Contrast; the isotropic diamond has no Doubling row.
@@ -205,40 +260,49 @@ fn metrics_for_a_solved_template_are_finite_and_list_contrast() {
 #[test]
 fn metrics_are_scored_under_the_chosen_hdr_map() {
     let (mut state, _mock) = solved_state();
-    // A flat Radiance file whose pixels avoid the run-length markers.
-    let (width, height) = (32_usize, 16_usize);
-    let mut bytes =
-        format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n").into_bytes();
-    for y in 0..height {
-        for x in 0..width {
-            bytes.extend([
-                100 + u8::try_from(x * 3 % 100).expect("below 100"),
-                100 + u8::try_from(y * 5 % 100).expect("below 100"),
-                120,
-                129,
-            ]);
-        }
-    }
-    let file = crate::platform::PickedFile {
-        display_name: "sky.hdr".to_owned(),
-        bytes,
-    };
-    crate::hdr::import(&mut state, &file).expect("the map imports");
+    crate::hdr::import(&mut state, &radiance_file("sky.hdr", 0)).expect("the map imports");
     assert!(state.hdr.is_selected());
 
     request_metrics(&mut state).expect("queued");
     wait_idle(&state);
     let reading = state.analysis.latest_metrics().expect("a result");
-    assert!(reading.under_hdr, "the map lights the measurement");
+    assert!(
+        matches!(reading.scored_under, ScoredUnder::HdrMap(_)),
+        "the map lights the measurement"
+    );
     assert!(reading.brilliance_pct.is_finite());
     let view = metrics_view(&state);
     assert_eq!(view.status, AnalysisStatus::Current);
-    assert_eq!(view.message, "Scored under the HDR map.");
+    assert_eq!(view.message, "Under sky.hdr, no head shadow");
 
     // Choosing a rig again changes what the numbers are scored under: they go stale.
     let name = crate::design_props::lighting_rows()[0].name.clone();
     crate::design_props::set_lighting(&mut state, &name).expect("a real rig");
     assert_eq!(metrics_view(&state).status, AnalysisStatus::Stale);
+}
+
+/// Fails when a map that gives white paper no light leaves the earlier numbers on
+/// screen, or lists the placeholder numbers of the unmeasured view.
+#[test]
+fn a_map_without_light_leaves_no_rows() {
+    let (mut state, _mock) = solved_state();
+    request_metrics(&mut state).expect("queued");
+    wait_idle(&state);
+    assert_eq!(metrics_view(&state).rows.len(), 6, "a measured view first");
+
+    // Lit below the horizon only: the import refuses a wholly black file, and white paper
+    // lying flat gets no light from this one.
+    crate::hdr::import(&mut state, &radiance_file("dark.hdr", 8)).expect("the map imports");
+    request_metrics(&mut state).expect("queued");
+    wait_idle(&state);
+
+    let view = metrics_view(&state);
+    assert_eq!(view.rows, [] as [MetricRow; 0]);
+    assert_eq!(view.status, AnalysisStatus::Failed);
+    assert_eq!(
+        view.message,
+        "The measurement failed: this lighting gives white paper no light"
+    );
 }
 
 #[test]
@@ -353,20 +417,37 @@ fn cancelling_the_sweep_stops_it_being_busy() {
     state.analysis.shutdown();
 }
 
+/// A reading of a rig: no budget, no head, no Contrast and no Doubling.
+pub(super) const fn bare_reading() -> MetricsReading {
+    MetricsReading {
+        brilliance_pct: 60.0,
+        fire_index: Some(3.0),
+        scintillation_pct: Some(40.0),
+        windowing_pct: 5.0,
+        extinction_pct: 12.0,
+        scored_under: ScoredUnder::Preset(0),
+        doubling_arcmin: 0.0,
+        contrast: None,
+        measurement: MeasurementData::Measured,
+        active_energy: None,
+        budget: None,
+        appearance: None,
+        ladder: None,
+        head_deg: None,
+        table_up: true,
+    }
+}
+
 #[test]
 fn metric_rows_read_with_units() {
     let rows = metric_rows(&MetricsReading {
         brilliance_pct: 62.34,
-        fire_index: 3.21,
-        scintillation_pct: 40.0,
+        fire_index: Some(7.31),
         windowing_pct: 5.55,
-        extinction_pct: 12.0,
-        under_hdr: false,
-        doubling_arcmin: 0.0,
-        contrast: None,
+        ..bare_reading()
     });
     assert_eq!(rows[0].value, "62.3 %");
-    assert_eq!(rows[1].value, "3.2");
+    assert_eq!(rows[1].value, "7.3 %");
     assert_eq!(rows[2].value, "40.0 %");
     assert_eq!(rows.len(), 5);
 }
@@ -374,14 +455,8 @@ fn metric_rows_read_with_units() {
 #[test]
 fn doubling_is_listed_only_for_a_birefringent_stone() {
     let reading = |doubling_arcmin: f32| MetricsReading {
-        brilliance_pct: 60.0,
-        fire_index: 3.0,
-        scintillation_pct: 40.0,
-        windowing_pct: 5.0,
-        extinction_pct: 12.0,
-        under_hdr: false,
         doubling_arcmin,
-        contrast: None,
+        ..bare_reading()
     };
     // An isotropic stone measures zero, so only the five light-return rows are listed.
     assert_eq!(metric_rows(&reading(0.0)).len(), 5);
@@ -392,33 +467,168 @@ fn doubling_is_listed_only_for_a_birefringent_stone() {
     assert_ne!(rows[5].meaning, "");
 }
 
+/// Fails when the Extinction row speaks of light that is lost instead of the face.
 #[test]
-fn contrast_row_follows_extinction_and_precedes_doubling() {
+fn the_extinction_row_says_the_face_reads_dark() {
     let rows = metric_rows(&MetricsReading {
-        brilliance_pct: 60.0,
-        fire_index: 3.0,
-        scintillation_pct: 40.0,
-        windowing_pct: 5.0,
-        extinction_pct: 12.0,
-        under_hdr: false,
-        doubling_arcmin: 3.46,
-        contrast: Some(27.31),
+        extinction_pct: 62.0,
+        ..bare_reading()
     });
-    let labels: Vec<_> = rows.iter().map(|row| row.label).collect();
+    let row = rows
+        .iter()
+        .find(|row| row.label == "Extinction")
+        .expect("the Extinction row");
+    assert_eq!(row.value, "62.0 %");
+    assert_eq!(row.meaning, "The part of the face that reads dark.");
+}
+
+/// Fails when a row's meaning differs from its exact words (Brilliance,
+/// Windowing, Extinction, Contrast) or from the cards' sentences (Fire, Scintillation).
+#[test]
+fn the_row_meanings_have_their_exact_wording() {
+    let meanings: Vec<_> = metric_rows(&full_reading())
+        .iter()
+        .map(|row| (row.label, row.meaning))
+        .collect();
     assert_eq!(
-        labels,
+        meanings[..7],
         [
-            "Brilliance",
-            "Fire",
-            "Scintillation",
-            "Windowing",
-            "Extinction",
-            "Contrast",
-            "Doubling"
+            (
+                "Brilliance",
+                "The light that comes back through the stone to your eye."
+            ),
+            (
+                "Fire",
+                "Light that comes back able to show a spectral color under a small lamp."
+            ),
+            (
+                "Scintillation",
+                "How much a spot of the face changes between bright and dark when the stone \
+                 rocks by 3\u{b0}."
+            ),
+            ("Windowing", "The part of the face that is see-through."),
+            ("Extinction", "The part of the face that reads dark."),
+            ("Head shadow", "Light your own head keeps from the stone."),
+            (
+                "Contrast",
+                "How strongly neighboring spots differ in lightness, 0 to 100."
+            ),
         ]
     );
-    assert_eq!(rows[5].value, "27");
-    assert_ne!(rows[5].meaning, "");
+}
+
+/// Fails when Head shadow or Doubling reaches the card on the picture, or the card
+/// without Contrast has not its five rows.
+#[test]
+fn the_picture_card_has_no_head_shadow_row() {
+    for (contrast, count) in [(Some(27.0), 6), (None, 5)] {
+        let rows = metric_rows(&MetricsReading {
+            contrast,
+            ..full_reading()
+        });
+        assert!(rows.iter().any(|row| row.label == "Head shadow"));
+        let card = picture_card_rows(&rows);
+        assert_eq!(card.len(), count);
+        assert!(
+            card.iter()
+                .all(|row| row.label != "Head shadow" && row.label != "Doubling"),
+            "{card:?}"
+        );
+    }
+}
+
+/// Measures the app as it stands and gives the Checks tab's view.
+fn measured_view(state: &mut AppState) -> MetricsView {
+    request_metrics(state).expect("queued");
+    wait_idle(state);
+    metrics_view(state)
+}
+
+/// Fails when the sentence under the rows names another light or head than the
+/// measured reading's, under a preset with a head of 16 degrees and under a map.
+#[test]
+fn the_note_says_what_the_figures_were_scored_under() {
+    let (mut state, _mock) = solved_state();
+    crate::design_props::set_lighting(&mut state, LightingPreset::IsoHemisphere.label())
+        .expect("an offered rig");
+    let mut values = lighting_view(&state).values;
+    values.head_shadow_deg = 16.0;
+    set_light_values(&mut state, values);
+    let view = measured_view(&mut state);
+    assert_eq!(view.message, "Under the grading tray, head shadow 16\u{b0}");
+
+    crate::hdr::import(&mut state, &radiance_file("loft.hdr", 0)).expect("the map imports");
+    let view = measured_view(&mut state);
+    assert_eq!(view.message, "Under loft.hdr, no head shadow");
+    assert_eq!(view.lines.caption, view.message);
+}
+
+/// Fails when the copied text does not start with the line of what it was scored
+/// under, loses the Head shadow row or copies Doubling.
+#[test]
+fn the_copied_text_starts_with_scored_under() {
+    let (state, _mock) = solved_state();
+    let job = asked(&state);
+    deliver(
+        &state,
+        &job,
+        Outcome::Metrics(MetricsReading {
+            head_deg: Some(16.0),
+            scored_under: ScoredUnder::Preset(LightingPreset::IsoHemisphere.index()),
+            ..full_reading()
+        }),
+    );
+    let copied = copy_figures_text(&metrics_view(&state)).expect("current numbers");
+    assert_eq!(
+        copied.lines().next(),
+        Some("Scored under the grading tray, head shadow 16\u{b0}")
+    );
+    assert!(copied.contains("\nHead shadow\t3.4 %\n"), "{copied}");
+    assert!(!copied.contains("Doubling"), "{copied}");
+}
+
+/// Whether `text` keeps the house rules: "color", none of the banned lamp words, no other
+/// product, no telling of a change.
+fn keeps_the_house_rules(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let banned = [
+        "colour",
+        concat!("fluor", "esc"),
+        "ultraviolet",
+        concat!("gem", "ray"),
+        concat!("gem cut ", "studio"),
+        concat!("strick", "land"),
+        "no longer",
+    ];
+    !banned.iter().any(|word| lower.contains(word))
+        && !lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| matches!(word, "uv" | "new" | "now" | "yet"))
+}
+
+/// Fails when a row meaning, the caption or a copied line breaks a house rule.
+#[test]
+fn the_changed_texts_follow_the_house_rules() {
+    let (state, _mock) = solved_state();
+    let job = asked(&state);
+    deliver(&state, &job, Outcome::Metrics(full_reading()));
+    let view = metrics_view(&state);
+    let copied = copy_figures_text(&view).expect("current numbers");
+    let mut texts: Vec<&str> = view.rows.iter().map(|row| row.meaning).collect();
+    texts.extend([view.lines.caption.as_str(), &copied]);
+    assert_eq!(texts.len(), 10, "eight meanings, the caption and the copy");
+    for text in texts {
+        assert!(keeps_the_house_rules(text), "{text}");
+    }
+    for bad in [
+        "a colour",
+        concat!("fluor", "escence"),
+        concat!("a U", "V lamp"),
+        concat!("as Gem", "Ray does"),
+        "now measured",
+    ] {
+        assert!(!keeps_the_house_rules(bad), "{bad}");
+    }
 }
 
 #[test]

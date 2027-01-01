@@ -10,7 +10,7 @@ fn a_payload_from_before_the_map_rotation_loads_it_unturned() {
     let old = SessionPayload::from_json(r#"{"render":{"exposure":1.25,"use_hdr":true}}"#)
         .expect("parses");
     assert_eq!(old.render.hdr_yaw_deg.to_bits(), 0.0_f32.to_bits());
-    assert!(!old.render.hdr_follows_camera);
+    assert!(!old.render.light.hdr_follows_camera);
     let spec = old.render.lighting_spec();
     assert_eq!(spec.hdr_yaw_deg.to_bits(), 0.0_f32.to_bits());
     assert!(!spec.hdr_follows_camera);
@@ -21,10 +21,10 @@ fn a_payload_from_before_the_map_rotation_loads_it_unturned() {
 fn the_map_rotation_round_trips_through_the_payload_and_into_the_scene() {
     let mut payload = SessionPayload::default();
     payload.render.hdr_yaw_deg = 135.0;
-    payload.render.hdr_follows_camera = true;
+    payload.render.light.hdr_follows_camera = true;
     let back = SessionPayload::from_json(&payload.to_json().expect("writes")).expect("parses");
     assert_eq!(back.render.hdr_yaw_deg.to_bits(), 135.0_f32.to_bits());
-    assert!(back.render.hdr_follows_camera);
+    assert!(back.render.light.hdr_follows_camera);
     let spec = back.render.lighting_spec();
     assert_eq!(spec.hdr_yaw_deg.to_bits(), 135.0_f32.to_bits());
     assert!(spec.hdr_follows_camera);
@@ -69,7 +69,7 @@ fn switching_follow_keeps_the_picture() {
         ..RenderSettings::default()
     };
     let following = fixed.clone().with_hdr_follow(true);
-    assert!(following.hdr_follows_camera);
+    assert!(following.light.hdr_follows_camera);
     assert!(same_angle(total(&fixed), total(&following)));
 
     let orbited = RenderSettings {
@@ -79,7 +79,7 @@ fn switching_follow_keeps_the_picture() {
     assert!(same_angle(total(&orbited), total(&fixed) + 0.4));
 
     let back = following.with_hdr_follow(false);
-    assert!(!back.hdr_follows_camera);
+    assert!(!back.light.hdr_follows_camera);
     assert!(same_angle(total(&back), total(&fixed)));
     assert!(
         (back.hdr_yaw_deg - 100.0).abs() < 1e-2,

@@ -1,0 +1,129 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { JobEditModel } from "../../models/job_edit.slint";
+import { ActionButton } from "../chip_toggle.slint";
+import { SegmentPill } from "../pill_button.slint";
+import { TipBox } from "../tip_box.slint";
+import { WrappedNote } from "../export_dialog/wrapped_note.slint";
+
+// A section caption, as in the Export dialog.
+export component EditCaption inherits Text {
+    font-size: 11px;
+    font-weight: 600;
+    color: Theme.text-secondary;
+    accessible-role: AccessibleRole.text;
+}
+
+// A small muted note under a control.
+export component EditNote inherits WrappedNote {
+    font-size: 10px;
+    color: Theme.text-muted;
+    accessible-role: AccessibleRole.text;
+}
+
+// A boxed message: tone 0 info, 1 warning, 2 problem. Children go under the text.
+export component Callout inherits Rectangle {
+    in property <string> heading;
+    in property <string> text;
+    in property <int> tone: 1;
+
+    height: callout_col.preferred-height;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    background: root.tone == 2 ? Theme.danger-surface : (root.tone == 1 ? Theme.notice-surface : Theme.surface-sunken);
+    border-color: root.tone == 2 ? Theme.danger-border : (root.tone == 1 ? Theme.notice-accent : Theme.border-dialog);
+
+    callout_col := VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        if root.heading != "": Text {
+            text: root.heading;
+            font-size: 11px;
+            font-weight: 700;
+            color: root.tone == 2 ? Theme.danger : Theme.notice-text;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        if root.text != "": WrappedNote {
+            text: root.text;
+            font-size: 11px;
+            color: root.tone == 2 ? Theme.danger : (root.tone == 1 ? Theme.notice-text : Theme.text-secondary);
+            accessible-role: AccessibleRole.text;
+        }
+        @children
+    }
+}
+
+// A row of segment pills over a list of labels. Items from `first_disabled` on are greyed.
+export component PillRow inherits HorizontalLayout {
+    in property <[string]> labels;
+    in property <[string]> hints;
+    in property <int> selected: -1;
+    in property <int> first_disabled: 1000;
+    // Why the items from `first_disabled` on are greyed.
+    in property <string> disabled_reason;
+    callback picked(int);
+    spacing: 4px;
+    for label[idx] in root.labels: SegmentPill {
+        text: label;
+        hint: root.hints[idx];
+        selected: root.selected == idx;
+        enabled: idx < root.first_disabled;
+        reason: root.disabled_reason;
+        picked => { root.picked(idx); }
+    }
+}
+
+// A one-line text field in the dialog's field look; the host binds `text` two-way.
+export component EditField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> label;
+    // One plain sentence: what the field is for.
+    in property <string> hint;
+    callback edited();
+    height: 26px;
+    horizontal-stretch: 1;
+    background: Theme.surface-chip;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.border-dialog;
+    TipBox {
+        width: 100%;
+        height: 100%;
+        hint: root.hint;
+        LineEdit {
+            accessible-label: root.label;
+            accessible-description: root.hint;
+            text <=> root.text;
+            edited(t) => { root.edited(); }
+        }
+    }
+}
+
+// A name field with "Rename from Template" beside it.
+export component NameRow inherits VerticalLayout {
+    in property <string> caption;
+    in property <string> field_label;
+    in property <string> hint;
+    in-out property <string> text;
+    spacing: 2px;
+    Text { text: root.caption; font-size: 10px; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+    HorizontalLayout {
+        spacing: 6px;
+        EditField {
+            text <=> root.text;
+            label: root.field_label;
+            hint: root.hint;
+            edited => { JobEditModel.edited(); }
+        }
+        ActionButton {
+            width: max(130px, self.natural_width);
+            height: 26px;
+            text: "Rename from Template";
+            hint: "Build the name again from the current file name template, with this job's own material and size.";
+            font_size: 10px;
+            ink: Theme.text-secondary;
+            clicked => { JobEditModel.rename_from_template(); }
+        }
+    }
+}

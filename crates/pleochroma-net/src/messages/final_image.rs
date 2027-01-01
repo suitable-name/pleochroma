@@ -7,7 +7,7 @@
 //! ```text
 //! -> FinalImageRequest { request_id, scene, first_sample, samples, width, height, color_space, output,
 //!                        viewer_samples }
-//! <- PROGRESS          { request_id, samples_done }                 -- heartbeat, at least every 2 s
+//! <- PROGRESS          { request_id, samples_done, rows_done }      -- heartbeat, at least every 2 s
 //! <- PREVIEW           { .. }                                        -- optional; a coordinator sends a
 //!                                                                       <= 360 px thumbnail about every 1 %
 //! -> CONTRIBUTION (optional) + payload -- the viewer's own share, see below
@@ -147,18 +147,30 @@ impl FinalImageRequest {
         self.viewer_samples <= self.samples / 2
     }
 
-    /// `(first, count)` of the viewer-reserved tail, `None` when [`Self::viewer_samples`]
-    /// is `0`.
+    /// `(first, count)` of the viewer-reserved tail, by the rule of [`reserved_tail`].
     #[must_use]
     pub const fn reserved_range(&self) -> Option<(u32, u32)> {
-        if self.viewer_samples == 0 {
-            None
-        } else {
-            Some((
-                self.first_sample + self.server_samples(),
-                self.viewer_samples,
-            ))
-        }
+        reserved_tail(self.first_sample, self.samples, self.viewer_samples)
+    }
+}
+
+/// `(first, count)` of the last `viewer_samples` of `[first_sample, first_sample + samples)`,
+/// the tail the viewer renders itself.
+///
+/// `None` for no viewer samples, for more viewer samples than `samples`, and when the end of
+/// the range does not fit a `u32`.
+#[must_use]
+pub const fn reserved_tail(
+    first_sample: u32,
+    samples: u32,
+    viewer_samples: u32,
+) -> Option<(u32, u32)> {
+    if viewer_samples == 0 || viewer_samples > samples {
+        return None;
+    }
+    match first_sample.checked_add(samples) {
+        Some(end) => Some((end - viewer_samples, viewer_samples)),
+        None => None,
     }
 }
 
@@ -173,7 +185,7 @@ mod tests {
         crate::messages::test_scene::scene(8, 6)
     }
 
-    /// Variant order is the wire format.
+    /// variant order is the wire format.
     #[test]
     fn color_spaces_and_outputs_keep_their_indices() {
         let index = |value: &WireColorSpace| postcard::to_allocvec(value).unwrap();
@@ -258,5 +270,27 @@ mod tests {
             ..request
         };
         assert!(!over_half.viewer_share_valid());
+    }
+
+    #[test]
+    fn the_reserved_tail_is_checked() {
+        assert_eq!(reserved_tail(100, 10, 4), Some((106, 4)));
+        assert_eq!(reserved_tail(100, 10, 10), Some((100, 10)));
+        assert_eq!(reserved_tail(0, 10, 0), None);
+        assert_eq!(reserved_tail(0, 10, 11), None);
+        assert_eq!(reserved_tail(u32::MAX - 10, 10, 4), Some((u32::MAX - 4, 4)));
+        assert_eq!(reserved_tail(u32::MAX - 1, 10, 4), None);
+        let request = FinalImageRequest {
+            request_id: 3,
+            scene: scene(),
+            first_sample: u32::MAX - 1,
+            samples: 10,
+            width: 8,
+            height: 6,
+            color_space: WireColorSpace::Srgb,
+            output: FinalOutput::PngRgba8,
+            viewer_samples: 4,
+        };
+        assert_eq!(request.reserved_range(), None);
     }
 }

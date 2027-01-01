@@ -1,5 +1,6 @@
 //! In-crate tests of the TLS configs, the PEM loaders and the fixed-name verifier: the
-//! security core of the transport, exercised with certificates from a private test CA.
+//! security core of the transport, exercised with certificates from a private test CA. They
+//! stand in this crate, which is published without `apps/pleochroma-worker`.
 
 use super::{
     TlsError, client_config, fingerprint, load_ca, load_certs, load_private_key, server_config,
@@ -10,7 +11,6 @@ use rustls::{
     ClientConnection, RootCertStore, ServerConnection,
     pki_types::{CertificateDer, ServerName},
 };
-use std::path::PathBuf;
 
 /// Runs a handshake between two in-memory connections.
 fn drive(
@@ -55,20 +55,6 @@ fn roots(ca: &TestCa) -> RootCertStore {
 
 fn name(dialed: &str) -> ServerName<'static> {
     ServerName::try_from(dialed.to_string()).unwrap()
-}
-
-/// A fresh directory for one test, removed by the caller.
-fn test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "pleochroma-net-tls-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 /// One handshake: the server's certificate is signed by `server_ca` (valid for
@@ -119,6 +105,38 @@ fn a_mutual_handshake_succeeds_and_the_server_sees_the_client_certificate() {
         server.protocol_version(),
         Some(rustls::ProtocolVersion::TLSv1_3)
     );
+}
+
+/// The crate's own configs negotiate the post-quantum hybrid key exchange on both sides.
+/// Fails on a ring provider, which has no such group.
+#[test]
+fn a_mutual_handshake_negotiates_the_post_quantum_hybrid_key_exchange() {
+    let ca = TestCa::new("test ca");
+    let server_leaf = ca.leaf(&["worker.lan"], ServerAuth, Validity::Valid);
+    let client_leaf = ca.leaf(&[], ClientAuth, Validity::Valid);
+    let server_cfg = server_config(
+        roots(&ca),
+        vec![server_leaf.der.clone()],
+        server_leaf.key.clone_key(),
+    )
+    .unwrap();
+    let client_cfg = client_config(
+        roots(&ca),
+        vec![client_leaf.der.clone()],
+        client_leaf.key.clone_key(),
+    )
+    .unwrap();
+    let mut client = ClientConnection::new(client_cfg, name("worker.lan")).unwrap();
+    let mut server = ServerConnection::new(server_cfg).unwrap();
+    drive(&mut client, &mut server).unwrap();
+    let client_group = client
+        .negotiated_key_exchange_group()
+        .expect("client group");
+    let server_group = server
+        .negotiated_key_exchange_group()
+        .expect("server group");
+    assert_eq!(client_group.name(), rustls::NamedGroup::X25519MLKEM768);
+    assert_eq!(server_group.name(), rustls::NamedGroup::X25519MLKEM768);
 }
 
 #[test]
@@ -200,7 +218,8 @@ fn a_server_certificate_for_another_name_an_expired_one_and_another_ca_are_refus
 
 #[test]
 fn the_loaders_read_pem_files_and_name_what_is_missing() {
-    let dir = test_dir("loaders");
+    let guard = crate::test_dir::TempDir::new("loaders");
+    let dir = guard.path();
     let ca = TestCa::new("test ca");
     let leaf = ca.leaf(&["worker.lan"], ServerAuth, Validity::Valid);
 
@@ -248,8 +267,6 @@ fn the_loaders_read_pem_files_and_name_what_is_missing() {
     )
     .unwrap();
     assert!(matches!(load_ca(&junk_path), Err(TlsError::Rustls(_))));
-
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[cfg(feature = "pairing")]
@@ -318,6 +335,37 @@ mod fixed_name {
         let ca = TestCa::new("test ca");
         run(&ca, &["worker.lan"], Validity::Valid, "worker.lan", true).unwrap();
         assert!(run(&ca, &["worker.lan"], Validity::Valid, "other.lan", true).is_err());
+    }
+
+    #[test]
+    fn a_certificate_of_another_authority_is_refused_even_with_the_fixed_name() {
+        let (ca, stranger) = (TestCa::new("test ca"), TestCa::new("stranger"));
+        let server_leaf = ca.leaf(&[COORDINATOR_TLS_NAME], ServerAuth, Validity::Valid);
+        let client_leaf = ca.leaf(&[], ClientAuth, Validity::Valid);
+        let server_cfg = server_config(
+            roots(&ca),
+            vec![server_leaf.der.clone()],
+            server_leaf.key.clone_key(),
+        )
+        .unwrap();
+        let client_cfg = client_config_fixed_name(
+            roots(&stranger),
+            vec![client_leaf.der.clone()],
+            client_leaf.key.clone_key(),
+        )
+        .unwrap();
+        let mut client = ClientConnection::new(client_cfg, name("192.168.1.9")).unwrap();
+        let mut server = ServerConnection::new(server_cfg).unwrap();
+        let result = drive(&mut client, &mut server);
+        assert!(
+            matches!(
+                result,
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer
+                ))
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]

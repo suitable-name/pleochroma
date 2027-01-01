@@ -1,38 +1,109 @@
 import { Theme } from "../../theme.slint";
 import { OpticalModel } from "../../models/optical.slint";
+import { PathsModel } from "../../models/paths.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { SettingsModel } from "../../models/settings.slint";
 import { PhysicscolorModel } from "../../models/physics_color.slint";
 import { InfoChip, PoseChip } from "../gem_viewport/view_parts.slint";
+import { RayTracedNote } from "../../models/ray_traced_note.slint";
+import { ScrollKeys } from "../scroll_keys.slint";
 
 // Small notes the design viewport draws over the picture, each mounted by `SolidViewportView`
 // (`components/solid_viewport.slint`) with explicit geometry.
 
 // The legend strip of the optical diagnostics, above the bottom row: what the layers on the
 // Path-Traced picture mean. The host sets `x`, `y` and `width`; it grows with its wrapped text
-// instead of clipping the second line in a narrow window.
+// when there is room. In a short view the closed panel leaves a scrolling legend.
 export component OpticalStrip inherits Rectangle {
-    height: max(64px, optical_strip.preferred-height);
+    in property <length> legend_height_limit: 10000px;
+    // The host measures it while hidden to decide whether it can show.
+    in-out property <length> strip_height: 0px;
+    property <length> pad: 5px;
+    property <length> text_width: max(0px, root.width - 2 * root.pad);
+    property <length> content_height: layers.height + caveat.height + 2 * root.pad;
+    property <length> overflow_room: max(0px, root.content_height - root.height);
+    property <bool> scrollable: root.overflow_room > 0px;
+
+    init => { self.strip_height = self.height; }
+    changed height => { self.strip_height = self.height; }
+    changed overflow_room => {
+        legend_scroll.content-y = clamp(legend_scroll.content-y, -root.overflow_room, 0px);
+    }
+
+    height: min(root.legend_height_limit, max(64px, root.content_height));
     background: Theme.surface-dialog;
-    optical_strip := VerticalLayout {
-        padding: 5px;
-        Text { text: OpticalModel.status + " | " + (OpticalModel.windowing ? "Cyan / Windowing; " : "") + (OpticalModel.extinction ? "magenta X Extinction; " : "") + (OpticalModel.brilliance ? "green dots Brilliance; " : "") + (OpticalModel.fire ? "gold Fire = dispersion potential (0-0.1 weighted degrees); " : "") + (OpticalModel.scintillation ? "white diamonds Scintillation = sparkle across views and neighbors" : ""); color: Theme.text-primary; wrap:word-wrap; }
-        Text { text: "Analytical light paths, ten-bounce estimate; absorption/scattering/advanced material effects are not reproduced."; color: Theme.text-primary; wrap:word-wrap; }
+    accessible-role: groupbox;
+    accessible-label: "Optical Diagnostics Legend";
+
+    legend_keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-click: false;
+        focus-on-tab-navigation: root.scrollable;
+        key-pressed(event) => {
+            if !root.scrollable || !ScrollKeys.moves(event) { return reject; }
+            legend_scroll.content-y = ScrollKeys.target(event, legend_scroll.content-y,
+                legend_scroll.content-height, legend_scroll.height);
+            return accept;
+        }
+
+        legend_scroll := Flickable {
+            width: parent.width;
+            height: parent.height;
+            content-width: root.width;
+            content-height: root.content_height;
+            interactive: root.scrollable;
+            mouse-drag-pan-enabled: root.scrollable;
+
+            // Measure each paragraph at the width at which it actually wraps.
+            layers := Text {
+                x: root.pad;
+                y: root.pad;
+                width: root.text_width;
+                height: self.preferred-height;
+                text: OpticalModel.status + " | " + (OpticalModel.windowing ? "Cyan / Windowing; " : "") + (OpticalModel.extinction ? "magenta X Extinction; " : "") + (OpticalModel.brilliance ? "green dots Brilliance; " : "") + (OpticalModel.fire ? "gold Fire = dispersion potential (0.38 to 1.22 degrees); " : "") + (OpticalModel.scintillation ? "white-violet diamonds Scintillation = change over a rock of 3 degrees" : "");
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+            caveat := Text {
+                x: root.pad;
+                y: layers.y + layers.height;
+                width: root.text_width;
+                height: self.preferred-height;
+                text: "Each light path is followed until less than a thousandth of its light is left. A limit or an unsolved crossing can stop it earlier; that light is Unresolved. Body color, scattering and edge rounding are not reproduced.";
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.scrollable && legend_keys.has-focus: Rectangle {
+            width: parent.width;
+            height: parent.height;
+            border-width: 2px;
+            border-color: Theme.accent-cyan-hover;
+        }
     }
 }
 
-// The chips at the right, under the toolbar rows, each right-aligned: the stone stands in a Stone
-// Pose (one click stands it as designed), the selected custom material's color data is older than
-// this build's, and the Ray-Traced picture is an approximation. None of them in the Diagram, which
-// draws no posed stone. The host sets `x`, `y` and `width`.
+// The chips at the right, under the toolbar rows: the preview from the Design Paths window,
+// the Stone Pose, an older material color recipe, and the Ray-Traced approximation.
+// The host sets `x`, `y` and `width`.
 export component ViewportChips inherits VerticalLayout {
-    // The Ray-Traced disclaimer: in the "Approximate" chip's tooltip.
-    property <string> ray_note: "Ray-Traced is an approximation: one index per color chain and averaged color; no polarization, doubling, haze, zoning, edge rounding or diffuse frost light. Energy past the bounce limit is omitted."
-        + (ViewportModel.render_color_zone_swatches.length > 0 ? " This material's color pattern shows in Path-Traced views. Ray-Traced shows the base color." : "");
-
     spacing: 6px;
     alignment: start;
+
+    if PathsModel.popped_out && PathsModel.preview_label != "": HorizontalLayout {
+        alignment: end;
+        InfoChip {
+            text: PathsModel.preview_label;
+            name: PathsModel.preview_label;
+            hint: "A path from the Design Paths window. End the preview there.";
+            fill: Theme.surface-info;
+            edge: Theme.accent-cyan;
+            width_limit: root.width;
+        }
+    }
 
     // The stone stands in a Stone Pose: one click stands it as designed.
     if SettingsModel.stone_pose_chip != "" && SolidPreviewModel.view_mode != 3: HorizontalLayout {
@@ -64,7 +135,7 @@ export component ViewportChips inherits VerticalLayout {
         InfoChip {
             text: "Approximate";
             name: "Ray-Traced is approximate";
-            hint: root.ray_note;
+            hint: RayTracedNote.full;
             edge: Theme.accent-amber;
         }
     }

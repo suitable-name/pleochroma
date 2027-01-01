@@ -9,15 +9,16 @@
 //! the trials table agree on what "about the same" means:
 //!
 //! - the five table-up figures use their own noise thresholds; fire uses a relative one;
-//! - Contrast (when both sides carry zone figures) uses [`crate::metric_deltas::CONTRAST_NOISE_POINTS`]
-//!   (higher is better);
+//! - Contrast (when both sides carry zone figures) uses
+//!   [`crate::figure_change::CONTRAST_NOISE_POINTS`] (higher is better);
 //! - the yield uses [`YIELD_NOISE_POINTS`] (higher is better);
 //! - the manufacturability count has no threshold: a facet that appears or vanishes is
 //!   always reported (fewer is better);
 //! - the tilt averages use the tilt threshold, and only when both sides carry them.
 
 use crate::{
-    metric_deltas::{DeltaMetric, OpticalFigures, Tone, YIELD_NOISE_POINTS, judge},
+    figure_change::{YIELD_NOISE_POINTS, signed},
+    metric_deltas::{DeltaMetric, OpticalFigures, Tone, judge},
     sweep::RowMetrics,
 };
 
@@ -36,7 +37,7 @@ pub enum DeltaFigure {
     Windowing,
     /// Table-up extinction.
     Extinction,
-    /// The fire index.
+    /// Fire, a percentage of the light that falls on the face.
     Fire,
     /// Scintillation.
     Scintillation,
@@ -91,11 +92,15 @@ impl DeltaFigure {
         }
     }
 
-    /// Whether the figure is a percentage (the fire index, the warning count and Contrast
-    /// are not).
+    /// Whether the figure is a percentage (the warning count and Contrast are not).
     #[must_use]
     pub const fn is_percent(self) -> bool {
-        !matches!(self, Self::Fire | Self::Warnings | Self::Contrast)
+        !matches!(self, Self::Warnings | Self::Contrast)
+    }
+
+    /// The unit written after a value of the figure: `" %"` for a percentage, else nothing.
+    pub(crate) const fn unit(self) -> &'static str {
+        if self.is_percent() { " %" } else { "" }
     }
 
     /// Whether the figure is one of the tilt averages.
@@ -181,21 +186,16 @@ impl DeltaFigure {
     }
 
     /// The decimals the figure and its change are shown with.
-    const fn decimals(self) -> usize {
+    pub(crate) const fn decimals(self) -> usize {
         match self {
             Self::Warnings => 0,
             _ => 1,
         }
     }
 
-    /// `value` as the figure is shown: `21.0 %`, `4.1` for fire, `2` for the count.
+    /// `value` as the figure is shown: `21.0 %`, `25.0` for Contrast, `2` for the count.
     fn value_text(self, value: f64) -> String {
-        let decimals = self.decimals();
-        if self.is_percent() {
-            format!("{value:.decimals$} %")
-        } else {
-            format!("{value:.decimals$}")
-        }
+        format!("{}{}", self.cell_text(value), self.unit())
     }
 }
 
@@ -242,7 +242,8 @@ pub struct FigureDelta {
     pub before: f64,
     /// The current value.
     pub after: f64,
-    /// Current minus Baseline, in the figure's own unit (points, index points or facets).
+    /// Current minus Baseline, in the figure's own unit (percentage points, points of
+    /// Contrast or facets).
     pub change: f64,
     /// Better, worse or about the same.
     pub tone: DeltaTone,
@@ -263,17 +264,12 @@ pub fn figure_deltas(baseline: &RowMetrics, current: &RowMetrics) -> Vec<FigureD
     let (before, after) = (optical(baseline), optical(current));
     let mut rows = Vec::with_capacity(DeltaFigure::ALL.len());
     for metric in DeltaMetric::ALL {
-        let figure = match metric {
-            DeltaMetric::Brilliance => DeltaFigure::Brilliance,
-            DeltaMetric::Windowing => DeltaFigure::Windowing,
-            DeltaMetric::Extinction => DeltaFigure::Extinction,
-            DeltaMetric::Fire => DeltaFigure::Fire,
-            DeltaMetric::Scintillation => DeltaFigure::Scintillation,
-            // Contrast follows the tilt averages, the order of `DeltaFigure::ALL`.
-            DeltaMetric::Contrast => continue,
-        };
+        // Contrast follows the tilt averages, the order of `DeltaFigure::ALL`.
+        if metric == DeltaMetric::Contrast {
+            continue;
+        }
         rows.extend(judged_delta(
-            figure,
+            metric.figure(),
             metric,
             metric.value(&before),
             metric.value(&after),
@@ -415,20 +411,6 @@ fn delta(figure: DeltaFigure, before: f64, after: f64, tone: DeltaTone) -> Figur
         tone,
         text,
         tooltip,
-    }
-}
-
-/// `value` with an explicit sign and `decimals` decimals, a true minus sign (U+2212) for
-/// a negative one; a value that rounds to zero carries no sign.
-#[must_use]
-pub fn signed(value: f64, decimals: usize) -> String {
-    let magnitude = format!("{:.decimals$}", value.abs());
-    if magnitude.chars().all(|c| c == '0' || c == '.') {
-        magnitude
-    } else if value < 0.0 {
-        format!("\u{2212}{magnitude}")
-    } else {
-        format!("+{magnitude}")
     }
 }
 

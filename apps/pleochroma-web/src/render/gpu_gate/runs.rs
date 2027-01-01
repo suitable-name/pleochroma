@@ -28,7 +28,7 @@ use crate::{
 pub(super) fn on_compiled(ctx: &Ctx, kernel: String, class: u32, ms: f64) {
     let (testing, admitting, run) = GATE.with(|gate| {
         let g = gate.borrow();
-        (g.testing, g.admitting, g.run())
+        (g.step.testing, g.step.admitting, g.run())
     });
     if (!testing && !admitting) || class != run {
         return;
@@ -55,7 +55,7 @@ pub(super) fn on_compiled(ctx: &Ctx, kernel: String, class: u32, ms: f64) {
     }
     // A kernel feature is judged by its compile alone: the self-check scenes do not scatter
     // and have no frosted facet, so a render would not run its kernels.
-    if !GATE.with(|gate| gate.borrow().with_self_check) {
+    if !GATE.with(|gate| gate.borrow().flags.with_self_check) {
         on_test_success(ctx);
         return;
     }
@@ -83,7 +83,7 @@ pub(super) fn begin_test(ctx: &Ctx, pool: &WorkerPool, class: u32) {
     };
     let rec = AdmissionRecord {
         state: AdmissionState::Probing,
-        when: iso8601_utc_from_epoch_ms(js_sys::Date::now()),
+        when: iso8601_utc_from_epoch_ms(crate::platform::epoch_ms()),
         ..AdmissionRecord::default()
     };
     // Save the probing state before any compile request is sent.
@@ -92,11 +92,11 @@ pub(super) fn begin_test(ctx: &Ctx, pool: &WorkerPool, class: u32) {
     startup::clear_marker();
     GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.testing = true;
+        g.step.testing = true;
         g.run_class = Some(class);
         g.compiled_kernels.clear();
         g.records.insert(class, rec);
-        g.with_self_check = gpu_admission::unit_feature(class).is_none();
+        g.flags.with_self_check = gpu_admission::unit_feature(class).is_none();
     });
     send_class_compile(ctx, pool, class);
 }
@@ -106,7 +106,7 @@ pub(super) fn on_test_success(ctx: &Ctx) {
     stop_deadline();
     let class = GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.testing = false;
+        g.step.testing = false;
         // The whole kernel list of the class was just compiled in this page's worker.
         let class = g.run();
         g.compiled_classes.insert(class);
@@ -131,12 +131,12 @@ pub(super) fn start_admit_compile(ctx: &Ctx, pool: &WorkerPool, class: u32) {
         rec.max_ms = 0.0;
         rec.total_ms = 0.0;
         rec.reason = None;
-        rec.when = iso8601_utc_from_epoch_ms(js_sys::Date::now());
-        g.admitting = true;
+        rec.when = iso8601_utc_from_epoch_ms(crate::platform::epoch_ms());
+        g.step.admitting = true;
         g.run_class = Some(class);
         g.compiled_kernels.clear();
         g.records.insert(class, rec.clone());
-        g.with_self_check = false;
+        g.flags.with_self_check = false;
         rec
     });
     // The crash marker first, then the request.
@@ -171,7 +171,7 @@ fn finish_admit(ctx: &Ctx) {
     stop_deadline();
     let class = GATE.with(|gate| {
         let mut g = gate.borrow_mut();
-        g.admitting = false;
+        g.step.admitting = false;
         let class = g.run();
         g.compiled_classes.insert(class);
         class

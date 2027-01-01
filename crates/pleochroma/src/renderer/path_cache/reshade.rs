@@ -34,29 +34,30 @@
 //! mean of what was dropped per position is returned in [`Reshaded::mean_residual`] so the
 //! caller can see the size; for an ordinary stone it is a fraction of a percent, so the
 //! re-shaded stone is that much dimmer than the path tracer's mean. Pixels without cached
-//! positions (the background, an ineligible stone) are not covered: [`Reshaded::covered`] says
-//! which, and the caller renders those as it did before.
+//! positions (the background, an ineligible stone) are `None` in [`Reshaded::pixels`], and the
+//! caller renders those as it did before.
 
 use std::{
     fmt,
     sync::atomic::{AtomicBool, Ordering},
-    thread,
 };
 
-use glam::{Mat4, Vec3};
+use glam::Vec3;
 
 use super::{
+    eligibility::{PathCacheOff, check_frame},
     frame::PathCacheFrame,
-    key::CacheKey,
     layout::{TileCache, tile_rect},
     record::COMB_LEN,
     shade::{PositionRef, Shader},
 };
 use crate::{
-    optics::raytracer::{
-        build_plane_soa, pixel_rotations, sample_draws, transport::PreparedMaterial,
+    optics::{
+        raytracer::{pixel_rotations, sample_draws},
+        tables::default_optics_tables,
     },
-    renderer::frame_scene::FrameScene,
+    renderer::frame_scene::{FrameScene, StoneExtras},
+    share_out::share_out,
 };
 
 /// Hero combs of the fixed wavelength set: 6 combs of [`COMB_LEN`] channels, 48 wavelengths.
@@ -80,27 +81,29 @@ pub enum ReshadeError {
     ///
     /// Lighting and exposure are not part of the key, so a relit scene still passes.
     SceneMismatch,
+    /// The current scene uses an effect the cached path records cannot represent.
+    Ineligible(PathCacheOff),
 }
 
 impl fmt::Display for ReshadeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Cancelled => "the re-shade was cancelled",
-            Self::SizeMismatch => "the path cache was built for another frame size",
-            Self::SceneMismatch => "the path cache was built for another scene",
-        })
+        match self {
+            Self::Cancelled => f.write_str("the re-shade was cancelled"),
+            Self::SizeMismatch => f.write_str("the path cache was built for another frame size"),
+            Self::SceneMismatch => f.write_str("the path cache was built for another scene"),
+            Self::Ineligible(reason) => write!(f, "{reason}"),
+        }
     }
 }
 
 impl std::error::Error for ReshadeError {}
 
-/// The re-shaded frame: the mean XYZ of every pixel and which pixels the cache covered.
+/// The re-shaded frame: the mean XYZ of every pixel the cache covers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reshaded {
-    /// Mean XYZ per pixel, row-major, white balanced; zero where [`Self::covered`] is `false`.
-    pub xyz: Vec<Vec3>,
-    /// Whether the pixel has cached positions (and so was shaded here).
-    pub covered: Vec<bool>,
+    /// Mean XYZ per pixel, row-major, white balanced; `None` for a pixel without cached
+    /// positions, which the caller renders as it did before.
+    pub pixels: Vec<Option<Vec3>>,
     /// The mean residual (dropped energy, as a fraction of the light) per cached position.
     pub mean_residual: f64,
 }
@@ -108,8 +111,7 @@ pub struct Reshaded {
 /// One shaded row, kept with its index so the rows can be put back in order.
 struct RowOut {
     y: usize,
-    xyz: Vec<Vec3>,
-    covered: Vec<bool>,
+    pixels: Vec<Option<Vec3>>,
     residual_sum: f64,
     positions: u64,
 }
@@ -179,8 +181,7 @@ fn shade_row(
     let tile_size = frame.settings().tile;
     let mut row = RowOut {
         y: y as usize,
-        xyz: Vec::with_capacity(width),
-        covered: Vec::with_capacity(width),
+        pixels: Vec::with_capacity(width),
         residual_sum: 0.0,
         positions: 0,
     };
@@ -191,15 +192,11 @@ fn shade_row(
             let local = (y - y0) as usize * (x1 - x0) as usize + (x - x0) as usize;
             shade_pixel(shader, scene, tile, local, (x, y))
         });
-        if let Some(pixel) = result {
-            row.xyz.push(pixel.xyz);
-            row.covered.push(true);
+        if let Some(pixel) = &result {
             row.residual_sum += pixel.residual_sum;
             row.positions += pixel.positions;
-        } else {
-            row.xyz.push(Vec3::ZERO);
-            row.covered.push(false);
         }
+        row.pixels.push(result.map(|pixel| pixel.xyz));
     }
     row
 }
@@ -208,8 +205,11 @@ fn shade_row(
 ///
 /// `scene` is the frame's scene with the NEW lighting (its `environment`, which carries the
 /// exposure); its geometry, material, camera and size must be those the cache was built for (the
-/// cache key says so). `threads` workers each take every `threads`-th row; the result does not
-/// depend on the count: every pixel is computed alone and the rows are put back in order. A tile
+/// cache key says so). `extras` are the caller's real tools, fluorescence and surface: they are
+/// checked against the eligibility rules on every call, as the cached CPU passes do, so a stone
+/// the cache cannot serve (tools, frosted or rough facets, fluorescence) is refused, not
+/// re-shaded. `threads` workers each take every `threads`-th row; the result does not depend on
+/// the count: every pixel is computed alone and the rows are put back in order. A tile
 /// the cache does not hold yet is built on first use, deterministically, as in phase B.
 ///
 /// # Errors
@@ -221,65 +221,52 @@ fn shade_row(
 pub fn reshade(
     frame: &PathCacheFrame<'_, '_>,
     scene: &FrameScene<'_>,
+    extras: StoneExtras<'_>,
     threads: usize,
     cancel: &AtomicBool,
 ) -> Result<Reshaded, ReshadeError> {
     if !frame.matches(scene.width, scene.height) {
         return Err(ReshadeError::SizeMismatch);
     }
-    if CacheKey::from_scene(scene, Mat4::IDENTITY, frame.settings()) != frame.fingerprint() {
-        return Err(ReshadeError::SceneMismatch);
-    }
     let (width, height) = (scene.width as usize, scene.height as usize);
     if width == 0 || height == 0 {
         return Ok(Reshaded {
-            xyz: Vec::new(),
-            covered: Vec::new(),
+            pixels: Vec::new(),
             mean_residual: 0.0,
         });
     }
-    let soa = build_plane_soa(scene.planes);
-    let shader = Shader::new(scene, &soa, PreparedMaterial::new(scene.material));
+    check_frame(scene, extras).map_err(ReshadeError::Ineligible)?;
+    let shader = frame
+        .lighting_shader(scene, default_optics_tables())
+        .map_err(|reason| match reason {
+            PathCacheOff::SourceMismatch => ReshadeError::SceneMismatch,
+            other => ReshadeError::Ineligible(other),
+        })?;
     let threads = threads.clamp(1, height);
-    let mut rows: Vec<RowOut> = thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|first| {
-                let shader = &shader;
-                scope.spawn(move || {
-                    let mut done = Vec::new();
-                    for y in (first..height).step_by(threads) {
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        // `y` is below the frame height, which is a `u32`.
-                        let row = u32::try_from(y).unwrap_or(u32::MAX);
-                        done.push(shade_row(frame, shader, scene, row));
-                    }
-                    done
-                })
-            })
-            .collect();
-        // Every worker is spawned above before the first join, so the rows run in parallel.
-        let mut rows = Vec::with_capacity(height);
-        for handle in handles {
-            rows.extend(
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            );
+    // An item is the first row of a fixed partition; every one runs, also without helpers.
+    let mut rows: Vec<RowOut> = share_out((0..threads).collect(), |first: usize| {
+        let mut done = Vec::new();
+        for y in (first..height).step_by(threads) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            // `y` is below the frame height, which is a `u32`.
+            let row = u32::try_from(y).unwrap_or(u32::MAX);
+            done.push(shade_row(frame, &shader, scene, row));
         }
-        rows
-    });
+        done
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     if cancel.load(Ordering::Relaxed) || rows.len() != height {
         return Err(ReshadeError::Cancelled);
     }
     rows.sort_by_key(|row| row.y);
-    let mut xyz = Vec::with_capacity(width * height);
-    let mut covered = Vec::with_capacity(width * height);
+    let mut pixels = Vec::with_capacity(width * height);
     let (mut residual_sum, mut positions) = (0.0_f64, 0_u64);
     for row in rows {
-        xyz.extend(row.xyz);
-        covered.extend(row.covered);
+        pixels.extend(row.pixels);
         residual_sum += row.residual_sum;
         positions += row.positions;
     }
@@ -289,8 +276,7 @@ pub fn reshade(
         residual_sum / positions as f64
     };
     Ok(Reshaded {
-        xyz,
-        covered,
+        pixels,
         mean_residual,
     })
 }

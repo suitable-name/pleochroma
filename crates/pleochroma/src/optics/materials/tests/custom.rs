@@ -58,6 +58,185 @@ fn validate_refuses_hostile_crystal_data() {
     assert_eq!(m.validate(), Err(MaterialProblem::BiaxialOffsets));
 }
 
+#[test]
+fn material_checks_every_principal_axis_and_crossings_between_samples() {
+    let curve = |a| DispersionModel::Cauchy { a, b: 0.0, c: 0.0 };
+    let mut host = GemMaterial::by_name("Andalusite").unwrap();
+    host.dispersion = curve(1.5);
+    host.biaxial_principal_dispersion = None;
+    host.biaxial_delta_beta_alpha = Some(1.5);
+    host.birefringence_delta = 1.5;
+    assert_eq!(host.validate(), Err(MaterialProblem::PrincipalIndices));
+    host.biaxial_delta_beta_alpha = Some(0.5);
+    assert_eq!(
+        host.validate(),
+        Ok(()),
+        "a principal index of exactly one is valid"
+    );
+    host.biaxial_delta_beta_alpha = Some(0.02);
+    host.birefringence_delta = 0.04;
+    let valid = [curve(1.48), curve(1.5), curve(1.52)];
+    for axis in 0..3 {
+        for invalid in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+            let mut vars = valid;
+            vars[axis] = curve(invalid);
+            host.dispersion = vars[1];
+            host.biaxial_principal_dispersion = Some([vars[0], vars[2]]);
+            assert_eq!(
+                host.validate(),
+                Err(MaterialProblem::PrincipalIndices),
+                "{axis} {invalid}"
+            );
+        }
+    }
+    host.dispersion = curve(1.5);
+    // Gamma's index minus beta is a parabola in inverse wavelength squared. Its minimum
+    // occurs at 502.5 nm, below beta by 1e-5, even though both adjacent 5 nm bins are above.
+    let at = (1.0_f32 / 0.5025).powi(2);
+    let narrow = DispersionModel::Cauchy {
+        a: at.mul_add(at, 1.5) - 1e-5,
+        b: -2.0 * at,
+        c: 1.0,
+    };
+    assert!(narrow.evaluate(500.0) > 1.5 && narrow.evaluate(505.0) > 1.5);
+    assert!(narrow.evaluate(502.5) < 1.5);
+    host.biaxial_principal_dispersion = Some([valid[0], narrow]);
+    assert_eq!(host.validate(), Err(MaterialProblem::PrincipalIndices));
+    host.biaxial_principal_dispersion = Some([valid[0], valid[2]]);
+    assert_eq!(host.validate(), Ok(()));
+    host.biaxial_principal_dispersion = None;
+    host.dispersion = DispersionModel::Sellmeier1 { b1: 3e38, c1: 0.1 };
+    assert!(host.dispersion.evaluate(380.0).is_infinite());
+    assert_eq!(host.validate(), Err(MaterialProblem::PrincipalIndices));
+}
+
+/// A `beta_ray` is read only on a biaxial host, so `validate` refuses it on any other and
+/// accepts it on a biaxial one; the swatch then mixes three sets exactly where the tracers do.
+#[test]
+fn validate_refuses_a_third_band_set_on_a_host_that_is_not_biaxial() {
+    use crate::{
+        color::body_color::{Illuminant, body_colors},
+        optics::absorption::{AbsorptionBand, AbsorptionTensor},
+    };
+    let band = || vec![AbsorptionBand::energy(500.0, 2_000.0, 1.0)];
+    let three_sets = || AbsorptionTensor::biaxial(band(), band(), band());
+
+    for mut host in [GemMaterial::sapphire(), GemMaterial::diamond()] {
+        host.absorption = three_sets();
+        assert_eq!(
+            host.validate(),
+            Err(MaterialProblem::BetaRayWithoutBiaxialHost),
+            "{}",
+            host.name
+        );
+    }
+
+    let mut tanzanite = GemMaterial::by_name("Tanzanite").expect("built-in");
+    tanzanite.absorption = three_sets();
+    assert_eq!(tanzanite.validate(), Ok(()));
+    let colors = body_colors(&tanzanite.absorption, 5.0, Illuminant::D65);
+    assert!(colors.beta_ray.is_some());
+
+    let mut sapphire = GemMaterial::sapphire();
+    sapphire.absorption = AbsorptionTensor::uniaxial(band(), band());
+    assert_eq!(sapphire.validate(), Ok(()));
+    let colors = body_colors(&sapphire.absorption, 5.0, Illuminant::D65);
+    assert!(colors.beta_ray.is_none());
+
+    for material in GemMaterial::all_materials() {
+        assert!(
+            material.absorption.beta_ray.is_none() || material.biaxial_delta_beta_alpha.is_some(),
+            "{}",
+            material.name
+        );
+        assert_eq!(material.validate(), Ok(()), "{}", material.name);
+    }
+    assert!(
+        MaterialProblem::BetaRayWithoutBiaxialHost
+            .to_string()
+            .contains("biaxial")
+    );
+}
+
+/// The D65 XYZ (white `y = 1`) of the transmission `t(nm)`: a 1 nm Riemann sum from 380 to
+/// 780 nm over the published observer and illuminant tables, written here so the reference
+/// does not use the body-color integrator.
+fn d65_xyz(t: impl Fn(f64) -> f64) -> [f64; 3] {
+    use crate::color::{body_color::Illuminant, cie1931::cie_1931_cmf};
+    let (mut sum, mut white_y) = ([0.0_f64; 3], 0.0_f64);
+    for nm in 380_u16..=780 {
+        let power = Illuminant::D65.spectral_power(f64::from(nm));
+        let cmf = cie_1931_cmf(f32::from(nm)).map(f64::from);
+        for (total, bar) in sum.iter_mut().zip(cmf) {
+            *total = (t(f64::from(nm)) * power).mul_add(bar, *total);
+        }
+        white_y = power.mul_add(cmf[1], white_y);
+    }
+    sum.map(|total| total / white_y)
+}
+
+/// The three swatches of a biaxial host come each from its own spectrum. With
+/// three identical band sets, a middle swatch taken from the first or the last spectrum passed.
+#[test]
+fn the_beta_swatch_is_the_beta_spectrum_and_no_other() {
+    use crate::{
+        color::body_color::{BodyColor, Illuminant, body_colors},
+        optics::absorption::{AbsorptionBand, AbsorptionTensor},
+    };
+    const PATH_MM: f64 = 5.0;
+    let centres_nm = [450.0_f32, 540.0, 620.0];
+    let bands = centres_nm.map(|c| vec![AbsorptionBand::new(c, 30.0, 1.0)]);
+    let centres = centres_nm.map(f64::from);
+    // Beer-Lambert through the path, for a Gaussian of peak 1 per mm and sigma 30 nm.
+    let transmission = |centre: f64, nm: f64| {
+        let t = (nm - centre) / 30.0;
+        (-(-0.5 * t * t).exp() * PATH_MM).exp()
+    };
+    let [alpha, beta, gamma] = centres.map(|c| d65_xyz(|nm| transmission(c, nm)));
+    let apart = |a: [f64; 3], b: [f64; 3]| (0..3).any(|i| (a[i] - b[i]).abs() > 0.02);
+    assert!(apart(alpha, beta) && apart(beta, gamma) && apart(alpha, gamma));
+    let near = |color: &BodyColor, expected: [f64; 3], what: &str| {
+        for (got, want) in color.xyz.iter().zip(expected) {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "{what}: {:?} vs {expected:?}",
+                color.xyz
+            );
+        }
+    };
+
+    let [o, b, e] = bands;
+    let mut host = GemMaterial::by_name("Tanzanite").expect("built-in");
+    host.absorption = AbsorptionTensor::biaxial(o.clone(), b.clone(), e.clone());
+    assert_eq!(host.validate(), Ok(()));
+    let colors = body_colors(&host.absorption, PATH_MM, Illuminant::D65);
+    near(&colors.o_ray, alpha, "alpha");
+    near(&colors.e_ray, gamma, "gamma");
+    near(
+        &colors.beta_ray.expect("a biaxial host"),
+        beta,
+        "the middle ray",
+    );
+    let mean = d65_xyz(|nm| centres.map(|c| transmission(c, nm)).iter().sum::<f64>() / 3.0);
+    near(&colors.unpolarised, mean, "unpolarised");
+
+    // Uniaxial: no third swatch. A uniaxial host refuses the third set.
+    let two = body_colors(
+        &AbsorptionTensor::uniaxial(o.clone(), e.clone()),
+        PATH_MM,
+        Illuminant::D65,
+    );
+    assert!(two.beta_ray.is_none());
+    near(&two.o_ray, alpha, "uniaxial o");
+    near(&two.e_ray, gamma, "uniaxial e");
+    let mut sapphire = GemMaterial::sapphire();
+    sapphire.absorption = AbsorptionTensor::biaxial(o, b, e);
+    assert_eq!(
+        sapphire.validate(),
+        Err(MaterialProblem::BetaRayWithoutBiaxialHost)
+    );
+}
+
 /// A NaN, infinite or negative absorption triple builds a colorless `new_custom` material.
 #[test]
 fn new_custom_sanitises_the_absorption_triple() {
@@ -163,7 +342,7 @@ fn new_custom_with_dispersion_keeps_the_model_and_its_n_d() {
     assert_eq!(material, expected);
 }
 
-/// The crystal system, optical character and colour come from the same rules as
+/// The crystal system, optical character and color come from the same rules as
 /// `new_custom`; the Cauchy curve `new_custom` builds is reproduced by passing it back in.
 #[test]
 fn new_custom_with_dispersion_derives_the_rest_like_new_custom() {
@@ -185,7 +364,7 @@ fn new_custom_with_dispersion_derives_the_rest_like_new_custom() {
     assert_ne!(
         uniaxial.absorption,
         GemMaterial::new_custom("Probe", 1.7, 0.0, 0.0, [0.0; 3]).absorption,
-        "the colour reaches the absorption"
+        "the color reaches the absorption"
     );
 
     let simple = GemMaterial::new_custom("Same", 1.62, 0.02, 0.0, [0.0; 3]);

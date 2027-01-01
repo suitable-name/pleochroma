@@ -1,57 +1,54 @@
 //! The figures of Design Paths as view data: rows with "same", region bars, the sheet changes.
 //!
-//! Every figure of blueprint 5.1 is shown as the path's value and its change against the base of
-//! the run (5.3): points for percentages, relative percent for yield, counts for facets. A change
-//! inside the noise band of its figure is printed as "same". The bands are named constants with the
-//! start values of the blueprint until the owner's calibration sessions measure them.
+//! Every figure of Design Paths is shown as the path's value and its change against the base of
+//! the run: points for percentages, the yield included, counts for facets. A change
+//! inside the noise band of its figure, or one that prints as zero, is printed as "same" (a
+//! change of at most half a unit of the last printed digit is always "same"). The bands are the
+//! crate's own, in [`crate::figure_change`].
 //!
 //! The tilt profile of a path is read only through `tilt_window_means_within` (and the stored
 //! means), never as raw arrays outside its range; the one exception is [`rocked_pose`], which reads
 //! the entries of 10 degrees of tilt, inside both rating ranges.
 
-use crate::live_deltas::{DeltaTone, signed};
-use pleochroma::color::metrics::{RegionFigures, TiltMeans, TiltWindow, tilt_window_means_within};
-use pleochroma_cut_core::{
-    ConstraintTier, CutSheetRow, CuttingSheet, Design,
-    design::TierRef,
-    explore::{PathFigures, Region, WeaknessKind as Kind},
-    format_sheet_indices,
+mod sheet;
+mod targets;
+
+pub use sheet::{SheetChangeRowView, SheetChangeTag, breakable_indices, sheet_change_rows};
+pub use targets::target_figure;
+pub(super) use targets::{best_gain, brilliance_spec, cost_spec, rated_tilt_spec};
+
+use super::cards::both_measured;
+use crate::{
+    figure_change::{
+        BRILLIANCE_NOISE_POINTS, CONTRAST_NOISE_POINTS, EXTINCTION_NOISE_POINTS,
+        PATTERN_NOISE_POINTS, SAME_TOOLTIP, SCINTILLATION_NOISE_POINTS, SHAPE_NOISE_POINTS,
+        TILT_NOISE_POINTS, WINDOWING_NOISE_POINTS, YIELD_NOISE_POINTS, fire_band, signed,
+    },
+    live_deltas::DeltaTone,
 };
+use pleochroma::color::metrics::{RegionFigures, TiltMeans, TiltWindow, tilt_window_means_within};
+use pleochroma_cut_core::explore::{PathFigures, Region};
 
-/// The noise band of a table-up percentage (brilliance, windowing, extinction), in points.
-///
-/// A start value until the calibration sessions measure it on two shifted grids.
-pub const NOISE_TABLE_UP_POINTS: f64 = 0.2;
-
-/// The noise band of a rated or displayed tilt average, in points. A start value.
-pub const NOISE_TILT_POINTS: f64 = 0.2;
-
-/// The noise band of a pattern figure (a percentage of cells), in points. A start value.
-pub const NOISE_PATTERN_POINTS: f64 = 1.5;
-
-/// The noise band of the fire index. A start value.
-pub const NOISE_FIRE_INDEX: f64 = 0.05;
-
-/// The noise band of scintillation, in points. A start value.
-pub const NOISE_SCINTILLATION_POINTS: f64 = 1.0;
-
-/// The noise band of a proportion (depth, table width, crown height), in points. A start value.
-pub const NOISE_SHAPE_POINTS: f64 = 0.2;
-
-/// The noise band of the yield, in points. A start value.
-pub const NOISE_YIELD_POINTS: f64 = 0.1;
-
-/// The word printed in the change column inside the noise band.
+/// The word printed in the change column inside the noise band or when the change prints as zero.
 pub const SAME_TEXT: &str = "same";
 
-/// The tooltip of a figure that changed inside its noise band.
-pub const SAME_TOOLTIP: &str = "Within the noise band, about the same.";
-
 /// The text of a displayed tilt group whose entries are still being traced.
-pub const MEASURING_TEXT: &str = "Measuring\u{2026}";
+pub const MEASURING_TEXT: &str = "Measuring...";
+
+/// The note of a table-up or tilt group whose stone has no geometry to measure.
+pub const NOT_MEASURED_NOTE: &str = "Not measured: the stone has no geometry.";
 
 /// The tilt of the rocked picture of a card, in degrees.
 pub const ROCKED_TILT_DEG: i32 = 10;
+
+/// The edge of a traced picture, in pixels. A start value, shared by both apps.
+pub const TRACE_EDGE: u32 = 256;
+
+/// The edge of the solid raster stand-in, in pixels. A start value, shared by both apps.
+pub const SOLID_EDGE: u32 = 200;
+
+/// Samples per pixel of a traced picture. A start value, shared by both apps.
+pub const TRACE_SPP: u32 = 24;
 
 /// The index of table-up in the 181-point curves of a tilt profile.
 const TABLE_UP_ENTRY: usize = 90;
@@ -96,7 +93,8 @@ pub struct FigureSpec {
     pub suffix: &'static str,
     /// Which way is better.
     pub direction: Direction,
-    /// The noise band: a change up to this size is "same".
+    /// The noise band: a change up to this size is "same", and so is a change that prints as
+    /// zero at this figure's `decimals`.
     pub band: f64,
 }
 
@@ -143,13 +141,16 @@ impl FigureSpec {
         self.path - self.base
     }
 
-    /// Whether the change is inside the noise band.
+    /// Whether the change is inside the noise band or prints as zero: the effective band is the
+    /// noise band or half a unit of the last printed digit, whichever is larger.
     #[must_use]
     pub fn is_same(&self) -> bool {
-        self.change().abs() <= self.band
+        let printed = 0.5 * 10f64.powi(-i32::try_from(self.decimals).unwrap_or(i32::MAX));
+        self.change().abs() <= self.band.max(printed)
     }
 
-    /// Whether the path's value is better than the base's, past the noise band.
+    /// Whether the path's value is better than the base's, past its effective band
+    /// ([`Self::is_same`]).
     #[must_use]
     pub fn is_better(&self) -> bool {
         matches!(self.tone(), DeltaTone::Better)
@@ -183,7 +184,8 @@ impl FigureSpec {
         format!("{text}{}", self.suffix)
     }
 
-    /// The change as text: "same" inside the noise band, else the signed number.
+    /// The change as text: "same" inside the noise band or when it prints as zero, else the
+    /// signed number.
     #[must_use]
     pub fn change_text(&self) -> String {
         if self.is_same() {
@@ -200,7 +202,7 @@ impl FigureSpec {
             SAME_TOOLTIP.to_owned()
         } else {
             format!(
-                "{}: your design {}, this path {}.",
+                "{}: {} before, {} after.",
                 self.label,
                 self.value_text(self.base),
                 self.value_text(self.path)
@@ -234,7 +236,7 @@ pub struct FigureRowView {
     pub base: String,
     /// The path's value, with its unit.
     pub path: String,
-    /// The signed change ("−0.8"), or "same" inside the noise band.
+    /// The signed change ("−0.8"), or "same" inside the noise band or when it prints as zero.
     pub change: String,
     /// Better, worse or same; neutral figures are always same.
     pub tone: DeltaTone,
@@ -249,7 +251,7 @@ pub struct FigureGroupView {
     pub title: String,
     /// The muted line under the caption, empty when there is none.
     pub note: String,
-    /// Whether the group's values are still being traced; the page reads "Measuring…".
+    /// Whether the group's values are still being traced; the page reads "Measuring...".
     pub measuring: bool,
     /// The rows; empty while `measuring`.
     pub rows: Vec<FigureRowView>,
@@ -297,204 +299,31 @@ fn pattern_spec(label: &str, base: f32, path: f32, direction: Direction) -> Figu
         f64::from(base),
         f64::from(path),
         direction,
-        NOISE_PATTERN_POINTS,
+        PATTERN_NOISE_POINTS,
     )
     .with_decimals(0)
     .with_suffix(PERCENT)
 }
 
-/// The figure a detector is about, for the card's first chip and the sentence's main effect.
-///
-/// `None` when the figures the detector reads are not there (no tilt profile, no zone figures).
-#[must_use]
-pub fn target_figure(
-    kind: Kind,
-    region: Region,
-    base: &PathFigures,
-    path: &PathFigures,
-) -> Option<FigureSpec> {
-    let (a, b) = (&base.pattern, &path.pattern);
-    match kind {
-        Kind::ViewerReflection => Some(
-            pattern_spec(
-                "Center reflection",
-                a.center.observer_pct,
-                b.center.observer_pct,
-                Direction::LowerBetter,
-            )
-            .with_noun("the viewer's reflection in the center"),
-        ),
-        Kind::OneNoteCenter => Some(
-            FigureSpec::new(
-                "Center light mix",
-                f64::from(a.center.zone_evenness * 100.0),
-                f64::from(b.center.zone_evenness * 100.0),
-                Direction::HigherBetter,
-                NOISE_PATTERN_POINTS,
-            )
-            .with_decimals(0)
-            .with_noun("the light mix of the center"),
-        ),
-        Kind::Static if region == Region::Face => Some(
-            pattern_spec(
-                "Static area",
-                a.face.static_pct,
-                b.face.static_pct,
-                Direction::LowerBetter,
-            )
-            .with_noun("the static area of the stone"),
-        ),
-        Kind::Static => Some(
-            pattern_spec(
-                "Center static",
-                a.center.static_pct,
-                b.center.static_pct,
-                Direction::LowerBetter,
-            )
-            .with_noun("the static area of the center"),
-        ),
-        Kind::CoarseCenter => Some(
-            pattern_spec(
-                "Center pattern size",
-                a.center.grain_pct,
-                b.center.grain_pct,
-                Direction::LowerBetter,
-            )
-            .with_noun("the pattern size of the center"),
-        ),
-        other => later_target(other, base, path),
-    }
-}
-
-/// The target figure of the detectors S5 to S12.
-fn later_target(kind: Kind, base: &PathFigures, path: &PathFigures) -> Option<FigureSpec> {
-    let (a, b) = (&base.pattern, &path.pattern);
-    match kind {
-        Kind::SmallTiltWindow => small_window_figure(base, path),
-        Kind::DarkPocket => Some(
-            pattern_spec(
-                "Dark pocket",
-                base.dark_pocket_pct,
-                path.dark_pocket_pct,
-                Direction::LowerBetter,
-            )
-            .with_noun("the dark patch"),
-        ),
-        Kind::LowContrast => {
-            base.table_up
-                .contrast()
-                .zip(path.table_up.contrast())
-                .map(|(was, now)| {
-                    FigureSpec::new(
-                        "Contrast",
-                        f64::from(was),
-                        f64::from(now),
-                        Direction::HigherBetter,
-                        NOISE_PATTERN_POINTS,
-                    )
-                    .with_decimals(0)
-                })
-        }
-        Kind::WeakFire => Some(
-            FigureSpec::new(
-                "Fire",
-                f64::from(base.table_up.fire_index),
-                f64::from(path.table_up.fire_index),
-                Direction::HigherBetter,
-                NOISE_FIRE_INDEX,
-            )
-            .with_decimals(2),
-        ),
-        Kind::WeakSparkle => Some(
-            pattern_spec(
-                "Sparkle",
-                a.face.edge_pct,
-                b.face.edge_pct,
-                Direction::HigherBetter,
-            )
-            .with_noun("the sparkle"),
-        ),
-        Kind::YieldOrDepth => yield_or_depth_figure(base, path),
-        Kind::Cuttability => Some(
-            FigureSpec::new(
-                "Facets",
-                base.shape.facet_count as f64,
-                path.shape.facet_count as f64,
-                Direction::LowerBetter,
-                0.0,
-            )
-            .with_decimals(0)
-            .with_noun("the facet count"),
-        ),
-        Kind::DarkCenter => Some(
-            pattern_spec(
-                "Center bright",
-                a.center.lit_pct,
-                b.center.lit_pct,
-                Direction::HigherBetter,
-            )
-            .with_noun("the brightness of the center"),
-        ),
-        Kind::ViewerReflection | Kind::OneNoteCenter | Kind::Static | Kind::CoarseCenter => None,
-    }
-}
-
-/// The windowing at the small tilt where the base is worst (5, 10 or 15 degrees).
-fn small_window_figure(base: &PathFigures, path: &PathFigures) -> Option<FigureSpec> {
-    let (was, now) = (
-        base.small_tilt_windowing_pct?,
-        path.small_tilt_windowing_pct?,
-    );
-    let tilts = [5_u32, 10, 15];
-    let worst = (0..tilts.len()).fold(
-        0,
-        |best, index| {
-            if was[index] > was[best] { index } else { best }
-        },
-    );
-    let tilt = tilts[worst];
-    Some(
-        pattern_spec(
-            &format!("Window at {tilt}\u{b0}"),
-            was[worst],
-            now[worst],
-            Direction::LowerBetter,
-        )
-        .with_noun(&format!("the window at {tilt}\u{b0}")),
+/// Contrast as a figure: one decimal and the crate's own band for it, in the chip, the row and
+/// the sentence alike.
+fn contrast_spec(was: f32, now: f32) -> FigureSpec {
+    FigureSpec::new(
+        "Contrast",
+        f64::from(was),
+        f64::from(now),
+        Direction::HigherBetter,
+        CONTRAST_NOISE_POINTS,
     )
+    .with_decimals(1)
 }
 
-/// The yield when both sides have one, else the depth.
-fn yield_or_depth_figure(base: &PathFigures, path: &PathFigures) -> Option<FigureSpec> {
-    if let Some((was, now)) = base.shape.volumetric_yield.zip(path.shape.volumetric_yield) {
-        return Some(
-            FigureSpec::new(
-                "Yield",
-                was * 100.0,
-                now * 100.0,
-                Direction::HigherBetter,
-                NOISE_YIELD_POINTS,
-            )
-            .with_suffix(PERCENT)
-            .with_noun("the yield"),
-        );
+/// The figures of the table-up group, each with its band from [`crate::figure_change`]:
+/// brilliance, windowing, extinction, fire, scintillation and contrast.
+pub(super) fn table_up_specs(base: &PathFigures, path: &PathFigures) -> Vec<FigureSpec> {
+    if !both_measured(base, path) {
+        return Vec::new();
     }
-    let (was, now) = base.shape.depth_pct.zip(path.shape.depth_pct)?;
-    Some(
-        FigureSpec::new(
-            "Depth",
-            was,
-            now,
-            Direction::LowerBetter,
-            NOISE_SHAPE_POINTS,
-        )
-        .with_suffix(PERCENT)
-        .with_noun("the depth"),
-    )
-}
-
-/// The rows of the table-up group.
-fn table_up_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
     let (was, now) = (&base.table_up, &path.table_up);
     let mut specs = vec![
         FigureSpec::new(
@@ -502,21 +331,21 @@ fn table_up_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
             f64::from(was.brilliance_pct),
             f64::from(now.brilliance_pct),
             Direction::HigherBetter,
-            NOISE_TABLE_UP_POINTS,
+            BRILLIANCE_NOISE_POINTS,
         ),
         FigureSpec::new(
             "Windowing",
             f64::from(was.windowing_pct),
             f64::from(now.windowing_pct),
             Direction::LowerBetter,
-            NOISE_TABLE_UP_POINTS,
+            WINDOWING_NOISE_POINTS,
         ),
         FigureSpec::new(
             "Extinction",
             f64::from(was.extinction_pct),
             f64::from(now.extinction_pct),
             Direction::LowerBetter,
-            NOISE_TABLE_UP_POINTS,
+            EXTINCTION_NOISE_POINTS,
         ),
     ];
     if was.fire_and_scintillation_measured && now.fire_and_scintillation_measured {
@@ -526,31 +355,30 @@ fn table_up_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
                 f64::from(was.fire_index),
                 f64::from(now.fire_index),
                 Direction::HigherBetter,
-                NOISE_FIRE_INDEX,
+                fire_band(f64::from(was.fire_index)),
             )
-            .with_decimals(2),
+            .with_suffix(PERCENT),
         );
         specs.push(FigureSpec::new(
             "Scintillation",
             f64::from(was.scintillation_pct),
             f64::from(now.scintillation_pct),
             Direction::HigherBetter,
-            NOISE_SCINTILLATION_POINTS,
+            SCINTILLATION_NOISE_POINTS,
         ));
     }
     if let Some((before, after)) = was.contrast().zip(now.contrast()) {
-        specs.push(
-            FigureSpec::new(
-                "Contrast",
-                f64::from(before),
-                f64::from(after),
-                Direction::HigherBetter,
-                NOISE_PATTERN_POINTS,
-            )
-            .with_decimals(0),
-        );
+        specs.push(contrast_spec(before, after));
     }
-    specs.iter().map(FigureSpec::to_row).collect()
+    specs
+}
+
+/// The rows of the table-up group.
+fn table_up_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
+    table_up_specs(base, path)
+        .iter()
+        .map(FigureSpec::to_row)
+        .collect()
 }
 
 /// The rows of the rocked group: the pattern figures of the center and of the face.
@@ -568,7 +396,7 @@ fn rocked_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
             f64::from(a.center.zone_evenness * 100.0),
             f64::from(b.center.zone_evenness * 100.0),
             Direction::HigherBetter,
-            NOISE_PATTERN_POINTS,
+            PATTERN_NOISE_POINTS,
         )
         .with_decimals(0),
         pattern_spec(
@@ -618,11 +446,24 @@ fn rocked_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
             f64::from(a.face.direction_spread_deg),
             f64::from(b.face.direction_spread_deg),
             Direction::Neutral,
-            NOISE_PATTERN_POINTS,
+            PATTERN_NOISE_POINTS,
         )
         .with_suffix("\u{b0}"),
     ];
     specs.iter().map(FigureSpec::to_row).collect()
+}
+
+/// The windowing figure at a fixed small tilt, used by the target chip and detail row.
+fn small_tilt_spec(tilt: u32, before: f32, after: f32) -> FigureSpec {
+    FigureSpec::new(
+        &format!("Window at {tilt}\u{b0}"),
+        f64::from(before),
+        f64::from(after),
+        Direction::LowerBetter,
+        TILT_NOISE_POINTS,
+    )
+    .with_decimals(0)
+    .with_suffix(PERCENT)
 }
 
 /// The windowing at 5, 10, 15 and 20 degrees, when both sides hold it.
@@ -631,18 +472,13 @@ fn small_tilt_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView>
     else {
         return Vec::new();
     };
+    if !both_measured(base, path) {
+        return Vec::new();
+    }
     [5_u32, 10, 15, 20]
         .iter()
         .zip(was.iter().zip(&now))
-        .map(|(tilt, (before, after))| {
-            pattern_spec(
-                &format!("Window at {tilt}\u{b0}"),
-                *before,
-                *after,
-                Direction::LowerBetter,
-            )
-            .to_row()
-        })
+        .map(|(&tilt, (&before, &after))| small_tilt_spec(tilt, before, after).to_row())
         .collect()
 }
 
@@ -654,21 +490,21 @@ fn tilt_rows(was: TiltMeans, now: TiltMeans) -> Vec<FigureRowView> {
             f64::from(was.brilliance),
             f64::from(now.brilliance),
             Direction::HigherBetter,
-            NOISE_TILT_POINTS,
+            TILT_NOISE_POINTS,
         ),
         FigureSpec::new(
             "Windowing",
             f64::from(was.windowing),
             f64::from(now.windowing),
             Direction::LowerBetter,
-            NOISE_TILT_POINTS,
+            TILT_NOISE_POINTS,
         ),
         FigureSpec::new(
             "Extinction",
             f64::from(was.extinction),
             f64::from(now.extinction),
             Direction::LowerBetter,
-            NOISE_TILT_POINTS,
+            TILT_NOISE_POINTS,
         ),
     ];
     specs.iter().map(FigureSpec::to_row).collect()
@@ -701,7 +537,7 @@ fn stone_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
             was.volumetric_yield.map(|value| value * 100.0),
             now.volumetric_yield.map(|value| value * 100.0),
             Direction::HigherBetter,
-            NOISE_YIELD_POINTS,
+            YIELD_NOISE_POINTS,
             PERCENT,
             1,
         ),
@@ -719,7 +555,7 @@ fn stone_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
             was.depth_pct,
             now.depth_pct,
             Direction::Neutral,
-            NOISE_SHAPE_POINTS,
+            SHAPE_NOISE_POINTS,
             PERCENT,
             1,
         ),
@@ -728,7 +564,7 @@ fn stone_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
             was.table_width_pct,
             now.table_width_pct,
             Direction::Neutral,
-            NOISE_SHAPE_POINTS,
+            SHAPE_NOISE_POINTS,
             PERCENT,
             1,
         ),
@@ -737,7 +573,7 @@ fn stone_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
             was.crown_height_pct,
             now.crown_height_pct,
             Direction::Neutral,
-            NOISE_SHAPE_POINTS,
+            SHAPE_NOISE_POINTS,
             PERCENT,
             1,
         ),
@@ -746,7 +582,7 @@ fn stone_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
             was.pavilion_depth_pct,
             now.pavilion_depth_pct,
             Direction::Neutral,
-            NOISE_SHAPE_POINTS,
+            SHAPE_NOISE_POINTS,
             PERCENT,
             1,
         ),
@@ -774,8 +610,8 @@ fn stone_rows(base: &PathFigures, path: &PathFigures) -> Vec<FigureRowView> {
 
 /// The groups of the Figures section of the detail page, in their fixed order.
 ///
-/// Table up, Rocked, Window at small tilts, Rated tilt, Tilt average, Stone (blueprint 6.4). The
-/// two tilt groups are never put under one caption (5.2). The rated group comes first, with its
+/// Table up, Rocked, Window at small tilts, Rated tilt, Tilt average, Stone. The
+/// two tilt groups are never put under one caption. The rated group comes first, with its
 /// line; the displayed group follows with its own, and is left out when the display range is the
 /// run's range (then the rated group's line says so). A displayed group whose entries are not
 /// traced yet has `measuring` set and no rows.
@@ -794,8 +630,10 @@ pub fn figure_groups(inputs: &FigureInputs<'_>) -> Vec<FigureGroupView> {
         measuring: false,
         rows,
     };
+    let measured = both_measured(base, path);
+    let unmeasured_note = if measured { "" } else { NOT_MEASURED_NOTE };
     let mut groups = vec![
-        group("Table up", "", table_up_rows(base, path)),
+        group("Table up", unmeasured_note, table_up_rows(base, path)),
         group("Rocked", ROCKED_NOTE, rocked_rows(base, path)),
     ];
     let small = small_tilt_rows(base, path);
@@ -804,14 +642,20 @@ pub fn figure_groups(inputs: &FigureInputs<'_>) -> Vec<FigureGroupView> {
     }
     groups.push(group(
         &rated_tilt_caption(rated_range),
-        if same_range {
+        if !measured {
+            NOT_MEASURED_NOTE
+        } else if same_range {
             RATED_TILT_LINE_SAME
         } else {
             RATED_TILT_LINE
         },
-        tilt_rows(base.tilt_means, path.tilt_means),
+        if measured {
+            tilt_rows(base.tilt_means, path.tilt_means)
+        } else {
+            Vec::new()
+        },
     ));
-    if !same_range {
+    if !same_range && measured {
         let displayed = displayed_means(base, inputs.base_wide, inputs.display_range_deg).zip(
             displayed_means(path, inputs.path_wide, inputs.display_range_deg),
         );
@@ -902,7 +746,7 @@ fn holds_rocked_poses(window: &TiltWindow) -> bool {
     usize::from(window.max_tilt_deg) >= ROCKED_STEP && window.axes.len() >= PROFILE_AXES
 }
 
-/// The pose where the path differs most from the base (blueprint 6.3).
+/// The pose where the path differs most from the base.
 ///
 /// Of the eight poses at 10 degrees of the tilt profile, the one with the largest sum of the
 /// absolute changes in brilliance and windowing; the first in the profile's order (axis by axis,
@@ -941,155 +785,4 @@ pub fn rocked_pose(base: &PathFigures, path: &PathFigures) -> RockedPose {
         }
     }
     best.0
-}
-
-/// Which kind of change a tier row of the sheet is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SheetChangeTag {
-    /// A tier the path adds.
-    New,
-    /// A tier the path keeps and changes (angle, indices, meet or depth rule).
-    Changed,
-    /// A tier of the base the path takes away.
-    Removed,
-}
-
-impl SheetChangeTag {
-    /// The pill's text: "New", "Changed" or "Removed".
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::New => "New",
-            Self::Changed => "Changed",
-            Self::Removed => "Removed",
-        }
-    }
-}
-
-/// One row of "What changes on the sheet" (screen C, sheet 3): a tier that is new, changed or removed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SheetChangeRowView {
-    /// The pill: new, changed or removed.
-    pub tag: SheetChangeTag,
-    /// The tier's place in the cutting order of its own sheet, from 1.
-    pub order: u32,
-    /// The tier's code on the sheet: "P4".
-    pub code: String,
-    /// The tier's name.
-    pub name: String,
-    /// The tier before: "40.75° 0 16 32", empty for a new tier.
-    pub from: String,
-    /// The tier after, empty for a removed tier.
-    pub to: String,
-    /// The meet text the sheet prints for the tier after: "Meet P1, P2", empty for a removed tier.
-    pub meets: String,
-}
-
-/// A sheet row's angle and index set as one text: "40.75° 0 16 32".
-fn describe_row(row: &CutSheetRow) -> String {
-    format!(
-        "{:.2}\u{b0} {}",
-        row.angle_deg,
-        format_sheet_indices(&row.indices)
-    )
-}
-
-/// The flat tiers of `design` with their sheet rows, in cutting order.
-fn flat_rows<'a>(design: &Design, sheet: &'a CuttingSheet) -> Vec<(usize, &'a CutSheetRow)> {
-    design
-        .cutting_order()
-        .into_iter()
-        .zip(&sheet.rows)
-        .filter_map(|(tier, row)| match tier {
-            TierRef::Flat(index) => Some((index, row)),
-            TierRef::Concave(_) => None,
-        })
-        .collect()
-}
-
-/// Whether a tier that both designs hold differs, in what it cuts or in what the sheet prints.
-fn tier_differs(
-    before: (&ConstraintTier, &CutSheetRow),
-    after: (&ConstraintTier, &CutSheetRow),
-) -> bool {
-    before.0.angle_deg != after.0.angle_deg
-        || before.0.indices != after.0.indices
-        || before.0.constraint != after.0.constraint
-        || before.1.meet_instruction != after.1.meet_instruction
-}
-
-/// The row count as a sheet order.
-fn order_of(row: &CutSheetRow) -> u32 {
-    u32::try_from(row.sequence).unwrap_or(u32::MAX)
-}
-
-/// The tier rows a path changes on the cutting sheet, with the meet text each will print.
-///
-/// Tiers are matched by their `TierId`, so a tier that moved position is still the same tier. New
-/// and changed rows come in the cutting order of the path's sheet, removed rows after them in the
-/// base's cutting order. Empty when either design does not solve or has no sheet. Concave tiers
-/// are not changed by any move and are left out.
-#[must_use]
-pub fn sheet_change_rows(base: &Design, path: &Design) -> Vec<SheetChangeRowView> {
-    let (Ok(base_solved), Ok(path_solved)) = (base.solve(), path.solve()) else {
-        return Vec::new();
-    };
-    let (Ok(base_sheet), Ok(path_sheet)) = (
-        base.try_cutting_sheet(&base_solved),
-        path.try_cutting_sheet(&path_solved),
-    ) else {
-        return Vec::new();
-    };
-    let base_rows = flat_rows(base, &base_sheet);
-    let path_rows = flat_rows(path, &path_sheet);
-    let mut rows = Vec::new();
-    for &(tier, row) in &path_rows {
-        let Some(after) = path.tiers.get(tier) else {
-            continue;
-        };
-        let earlier = path
-            .tier_id_at(tier)
-            .and_then(|id| base.index_of_tier_id(id));
-        let shown = |tag: SheetChangeTag, from: String| SheetChangeRowView {
-            tag,
-            order: order_of(row),
-            code: row.code.clone(),
-            name: row.name.clone(),
-            from,
-            to: describe_row(row),
-            meets: row.meet_instruction.clone(),
-        };
-        let Some(index) = earlier else {
-            rows.push(shown(SheetChangeTag::New, String::new()));
-            continue;
-        };
-        let before = base.tiers.get(index).zip(
-            base_rows
-                .iter()
-                .find(|(position, _)| *position == index)
-                .map(|(_, before_row)| *before_row),
-        );
-        if let Some(before) = before
-            && tier_differs(before, (after, row))
-        {
-            rows.push(shown(SheetChangeTag::Changed, describe_row(before.1)));
-        }
-    }
-    for &(tier, row) in &base_rows {
-        let kept = base
-            .tier_id_at(tier)
-            .is_some_and(|id| path.index_of_tier_id(id).is_some());
-        if !kept {
-            rows.push(SheetChangeRowView {
-                tag: SheetChangeTag::Removed,
-                order: order_of(row),
-                code: row.code.clone(),
-                name: row.name.clone(),
-                from: describe_row(row),
-                to: String::new(),
-                meets: String::new(),
-            });
-        }
-    }
-    rows
 }

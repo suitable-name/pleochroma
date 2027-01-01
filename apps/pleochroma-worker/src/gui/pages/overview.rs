@@ -4,31 +4,31 @@
 //! The page shows whether the coordinator runs and how to reach it (state, address, ports,
 //! uptime), three summary cards (devices, render computers, jobs), the renders running now,
 //! the recent activity and the warnings. The activity feed is built from
-//! [`CoordinatorEvent::summary`] and [`CoordinatorEvent::kind`] of the events that arrive while
+//! `CoordinatorEvent::summary` and `CoordinatorEvent::kind` of the events that arrive while
 //! the window is open; each line carries a relative time ("5 min ago"), so no time zone is
 //! needed. The two Connect buttons call `PairState.open-requested` from the Slint side.
 
 use crate::{
-    control::{
-        backend::{CoordinatorBackend, CoordinatorState, CoordinatorStatus, PeerRole},
-        status::unix_now,
+    control::backend::{
+        CoordinatorBackend, CoordinatorEvent, CoordinatorState, CoordinatorStatus, EventReceiver,
+        PeerRole,
     },
-    gui::app::{ActiveBackend, AppWindow, OvActivityRow, OvLiveRow, OverviewState},
+    gui::{
+        app::{ActiveBackend, AppWindow, OvActivityRow, OvLiveRow, OverviewState},
+        pages,
+        util::{
+            rows::sync_rows,
+            text::{
+                coordinator_now, dimensions_text, elapsed_text, group_digits, percent_text,
+                rate_text,
+            },
+            timer,
+        },
+    },
 };
-use pleochroma_net::admin::status::{
-    ActiveRender, CoordinatorEvent, EventKind, JobState, RenderKind,
-};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    rc::Rc,
-    sync::{Arc, mpsc::Receiver},
-    time::Duration,
-};
-
-/// How often the page re-reads the status and the events.
-const REFRESH: Duration = Duration::from_secs(1);
+use pleochroma_net::admin::status::{ActiveRender, EventKind, JobState, RenderKind};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
 
 /// How many events the feed remembers.
 const FEED_KEPT: usize = 50;
@@ -36,19 +36,15 @@ const FEED_KEPT: usize = 50;
 /// How many events the page shows.
 const FEED_SHOWN: usize = 8;
 
-thread_local! {
-    /// The refresh timer; a `Timer` stops when dropped, so it lives for the UI thread.
-    static REFRESH_TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
-}
-
 /// The events seen since the window opened, newest first, and the stream they come from.
 struct Feed {
     /// The backend the stream belongs to, to notice a switch of coordinator.
     source: Arc<dyn CoordinatorBackend>,
     /// The event stream of `source`.
-    events: Receiver<CoordinatorEvent>,
-    /// When it arrived (unix seconds), its tone and its text.
-    entries: VecDeque<(u64, EventKind, String)>,
+    events: EventReceiver,
+    /// When it arrived (unix seconds on the coordinator's clock, as its snapshot said) and the
+    /// event itself. Nothing is formatted here: only the rows that are shown are.
+    entries: VecDeque<(u64, CoordinatorEvent)>,
 }
 
 impl Feed {
@@ -67,10 +63,12 @@ impl Feed {
             *self = Self::new(Arc::clone(backend));
         }
         while let Ok(event) = self.events.try_recv() {
-            self.entries
-                .push_front((now, event.kind(), event.summary()));
+            self.entries.push_front((now, event));
             self.entries.truncate(FEED_KEPT);
         }
+        // A gap in the stream leaves lines out of the feed; the cards and warnings come from
+        // the status read every refresh, so nothing else is stale.
+        let _ = self.events.take_lagged();
     }
 }
 
@@ -85,24 +83,37 @@ pub fn wire(window: &AppWindow, backend: &ActiveBackend) {
     state.set_activity(ModelRc::from(Rc::clone(&activity)));
     state.set_warnings(ModelRc::from(Rc::clone(&warnings)));
 
-    let models = Models {
+    let models = Rc::new(Models {
         live,
         activity,
         warnings,
         feed: RefCell::new(Feed::new(backend.get())),
-    };
-    refresh(window, backend, &models);
-    let timer = Timer::default();
-    timer.start(TimerMode::Repeated, REFRESH, {
-        let weak = window.as_weak();
-        let backend = backend.clone();
-        move || {
-            if let Some(window) = weak.upgrade() {
-                refresh(&window, &backend, &models);
-            }
-        }
     });
-    REFRESH_TIMER.with(|slot| *slot.borrow_mut() = Some(timer));
+    refresh(window, backend, &backend.get().status(), &models);
+    // The events are taken in on every feed delivery, also while the page is hidden, each
+    // stamped with its snapshot's time; nothing is formatted until the page is shown.
+    let watching = (Rc::clone(&models), backend.clone());
+    timer::register_watcher(
+        pages::OVERVIEW,
+        Rc::new(move |status: &CoordinatorStatus| {
+            let (models, backend) = &watching;
+            models
+                .feed
+                .borrow_mut()
+                .collect(&backend.get(), coordinator_now(status.now));
+        }),
+    );
+    // The one status feed hands the page a snapshot, and only while the page is shown.
+    let weak = window.as_weak();
+    let backend = backend.clone();
+    timer::register_page(
+        pages::OVERVIEW,
+        Rc::new(move |status: &CoordinatorStatus| {
+            if let Some(window) = weak.upgrade() {
+                refresh(&window, &backend, status, &models);
+            }
+        }),
+    );
 }
 
 /// The row models of the page and the event feed behind the activity rows.
@@ -118,33 +129,37 @@ struct Models {
 }
 
 /// Reads the status, permissions and events and updates the page state and rows.
-fn refresh(window: &AppWindow, backend: &ActiveBackend, models: &Models) {
+fn refresh(
+    window: &AppWindow,
+    backend: &ActiveBackend,
+    status: &CoordinatorStatus,
+    models: &Models,
+) {
     let backend = backend.get();
-    let status = backend.status();
     let caps = backend.capabilities();
-    let now = unix_now();
+    let now = coordinator_now(status.now);
 
     let mut feed = models.feed.borrow_mut();
     feed.collect(&backend, now);
 
     let state = window.global::<OverviewState>();
-    let hero = hero(&status, now);
+    let hero = hero(status, now);
     state.set_hero_title(hero.title.into());
     state.set_hero_level(hero.level);
     state.set_hero_sub(hero.ports.into());
     state.set_address(hero.address.into());
     state.set_uptime(hero.uptime.into());
 
-    let (devices_value, devices_sub) = devices_card(&status);
+    let (devices_value, devices_sub) = devices_card(status);
     state.set_devices_value(devices_value.into());
     state.set_devices_sub(devices_sub.into());
-    let (computers_value, computers_sub) = computers_card(&status);
+    let (computers_value, computers_sub) = computers_card(status);
     state.set_computers_value(computers_value.into());
     state.set_computers_sub(computers_sub.into());
     state.set_jobs_value(format!("{} running", status.jobs_running()).into());
     state.set_jobs_sub(format!("{} queued", status.jobs_queued()).into());
 
-    let live_rows = live_rows(&status, now);
+    let live_rows = live_rows(status, now);
     state.set_live_note(
         if live_rows.is_empty() {
             "nothing active".to_string()
@@ -153,30 +168,22 @@ fn refresh(window: &AppWindow, backend: &ActiveBackend, models: &Models) {
         }
         .into(),
     );
-    sync_rows(&models.live, live_rows);
-    sync_rows(&models.activity, activity_rows(&feed, now));
+    sync_rows(&models.live, live_rows, |row| {
+        (row.owner.clone(), row.label.clone(), row.route.clone())
+    });
+    sync_rows(&models.activity, activity_rows(&feed, now), |row| {
+        row.text.clone()
+    });
     sync_rows(
         &models.warnings,
-        warning_texts(&status)
+        warning_texts(status)
             .into_iter()
             .map(SharedString::from)
             .collect(),
+        Clone::clone,
     );
-    state.set_can_pair(status.state.is_running() && caps.issue_tokens);
+    state.set_can_pair(status.state.is_running() && caps.issue_tokens());
     state.set_loaded(true);
-}
-
-/// Brings `model` to `rows` without resetting it when only row contents changed.
-fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
-    if model.row_count() == rows.len() {
-        for (i, row) in rows.into_iter().enumerate() {
-            if model.row_data(i).as_ref() != Some(&row) {
-                model.set_row_data(i, row);
-            }
-        }
-    } else {
-        model.set_vec(rows);
-    }
 }
 
 /// The top card's texts.
@@ -345,7 +352,6 @@ pub(crate) const fn kind_label(kind: RenderKind) -> &'static str {
         RenderKind::FinalImage => "Final picture",
         RenderKind::TiltCurves => "Tilt curves",
         RenderKind::LivePass => "Live pass",
-        RenderKind::BeamTiles => "Beam tiles",
         RenderKind::Batch => "Batch preview",
     }
 }
@@ -361,44 +367,16 @@ pub(crate) fn render_device(render: &ActiveRender) -> &str {
     }
 }
 
-/// True when `render` is traced (also) by this computer's own render lane.
-pub(crate) fn uses_this_computer(render: &ActiveRender) -> bool {
-    render.route.contains("This computer")
-}
+/// True when `render` is traced (also) by this computer's own render lane. Read from the
+/// status's typed route kind, never from the route's display text.
+pub(crate) use crate::control::renders::uses_this_computer;
 
-/// "1,234": `value` with a comma between the thousands.
+/// The shared texts the other pages import from here.
+use crate::gui::util::text::{ago, duration_text as uptime_text};
+
+/// "1,234": a sample count with a comma between the thousands.
 fn grouped(value: u32) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
-
-/// How long a render has run: "12 s", "2 min", "1 h 5 min".
-pub(crate) fn elapsed_text(seconds: u64) -> String {
-    if seconds < 60 {
-        format!("{seconds} s")
-    } else {
-        uptime_text(seconds)
-    }
-}
-
-/// The trace rate in plain words: "4.2 M samples/s", "42 M samples/s", "1.3 G samples/s"; empty
-/// while it is unknown or too small to mean anything.
-pub(crate) fn rate_text(rate_mps: Option<f64>) -> String {
-    match rate_mps {
-        Some(rate) if rate.is_finite() && rate >= 1000.0 => {
-            format!("{:.1} G samples/s", rate / 1000.0)
-        }
-        Some(rate) if rate.is_finite() && rate >= 10.0 => format!("{rate:.0} M samples/s"),
-        Some(rate) if rate.is_finite() && rate >= 0.05 => format!("{rate:.1} M samples/s"),
-        _ => String::new(),
-    }
+    group_digits(u64::from(value))
 }
 
 /// The progress words of a render: "128 of 512 samples" with a target, "Live · 1,234
@@ -436,14 +414,11 @@ fn render_row(render: &ActiveRender, now: u64) -> OvLiveRow {
     OvLiveRow {
         owner: render_device(render).into(),
         label: label.into(),
-        size: if render.width == 0 || render.height == 0 {
-            SharedString::new()
-        } else {
-            format!("{} \u{d7} {}", render.width, render.height).into()
-        },
+        size: dimensions_text(render.width, render.height).into(),
         progress,
+        // A render that is still going never reads a finished-looking 100 %.
         percent: if determinate {
-            format!("{} %", (progress * 100.0).round()).into()
+            percent_text(progress, false).into()
         } else {
             SharedString::new()
         },
@@ -473,9 +448,9 @@ fn live_rows(status: &CoordinatorStatus, now: u64) -> Vec<OvLiveRow> {
                 } else {
                     job.label.as_str().into()
                 },
-                size: format!("{} \u{d7} {}", job.width, job.height).into(),
+                size: dimensions_text(job.width, job.height).into(),
                 progress,
-                percent: format!("{} %", (progress * 100.0).round()).into(),
+                percent: percent_text(progress, false).into(),
                 route: job.route.as_str().into(),
                 samples: SharedString::new(),
                 rate: SharedString::new(),
@@ -492,10 +467,10 @@ fn activity_rows(feed: &Feed, now: u64) -> Vec<OvActivityRow> {
     feed.entries
         .iter()
         .take(FEED_SHOWN)
-        .map(|(when, kind, text)| OvActivityRow {
+        .map(|(when, event)| OvActivityRow {
             when: ago(now.saturating_sub(*when)).into(),
-            text: text.as_str().into(),
-            tone: match kind {
+            text: event.summary().into(),
+            tone: match event.kind() {
                 EventKind::Info => 0,
                 EventKind::Good => 1,
                 EventKind::Notice => 2,
@@ -505,36 +480,8 @@ fn activity_rows(feed: &Feed, now: u64) -> Vec<OvActivityRow> {
         .collect()
 }
 
-/// How long ago, in plain words: "just now", "5 min ago", "3 h ago", "yesterday".
-pub(crate) fn ago(seconds: u64) -> String {
-    match seconds {
-        0..=59 => "just now".to_string(),
-        60..=3599 => format!("{} min ago", seconds / 60),
-        3600..=86_399 => format!("{} h ago", seconds / 3600),
-        86_400..=172_799 => "yesterday".to_string(),
-        _ => format!("{} days ago", seconds / 86_400),
-    }
-}
-
-/// The uptime in plain words: "under a minute", "12 min", "3 h 12 min" or "2 days".
-pub(crate) fn uptime_text(seconds: u64) -> String {
-    let minutes = seconds / 60;
-    if minutes == 0 {
-        "under a minute".to_string()
-    } else if minutes < 60 {
-        format!("{minutes} min")
-    } else if minutes < 24 * 60 {
-        let (hours, rest) = (minutes / 60, minutes % 60);
-        if rest == 0 {
-            format!("{hours} h")
-        } else {
-            format!("{hours} h {rest} min")
-        }
-    } else {
-        let days = minutes / (24 * 60);
-        format!("{days} {}", if days == 1 { "day" } else { "days" })
-    }
-}
+#[cfg(test)]
+mod hidden_tests;
 
 #[cfg(test)]
 mod tests {
@@ -656,6 +603,7 @@ mod tests {
             samples_target: Some(512),
             started_unix: 1_000,
             route: "This computer".to_string(),
+            route_kind: pleochroma_net::admin::status::RouteKind::ThisComputer,
             rate_mps: Some(4.2),
             preparing: None,
         }
@@ -667,7 +615,6 @@ mod tests {
         assert_eq!(kind_label(RenderKind::FinalImage), "Final picture");
         assert_eq!(kind_label(RenderKind::TiltCurves), "Tilt curves");
         assert_eq!(kind_label(RenderKind::LivePass), "Live pass");
-        assert_eq!(kind_label(RenderKind::BeamTiles), "Beam tiles");
         assert_eq!(kind_label(RenderKind::Batch), "Batch preview");
     }
 
@@ -704,17 +651,53 @@ mod tests {
         assert_eq!(row.percent.as_str(), "30 %");
     }
 
+    // The page's texts are the shared ones, so a change there reaches the page
+    // and another page cannot say the same thing differently.
     #[test]
-    fn rate_and_elapsed_are_formatted_for_people() {
-        assert_eq!(rate_text(Some(4.2)), "4.2 M samples/s");
-        assert_eq!(rate_text(Some(42.4)), "42 M samples/s");
-        assert_eq!(rate_text(Some(1_300.0)), "1.3 G samples/s");
-        assert_eq!(rate_text(Some(0.0)), "");
-        assert_eq!(rate_text(Some(f64::NAN)), "");
-        assert_eq!(rate_text(None), "");
-        assert_eq!(elapsed_text(12), "12 s");
-        assert_eq!(elapsed_text(2 * 60 + 5), "2 min");
-        assert_eq!(elapsed_text(3600 + 5 * 60), "1 h 5 min");
+    fn the_page_uses_the_one_source_for_its_texts() {
+        use crate::gui::util::text;
+        for seconds in [0, 59, 60, 3599, 3600, 86_399, 86_400, 172_800, 40 * 86_400] {
+            assert_eq!(ago(seconds), text::ago(seconds));
+            assert_eq!(uptime_text(seconds), text::duration_text(seconds));
+        }
+        assert_eq!(grouped(1_234_567), text::group_digits(1_234_567));
+        assert_eq!(elapsed_text(2 * 60 + 5), "2 min 05 s");
+    }
+
+    // A running job or render never reads a finished-looking 100 %, and an unknown
+    // picture size is empty on the live row as on the Jobs page.
+    #[test]
+    fn a_running_row_never_reads_100_percent_and_an_unknown_size_is_empty() {
+        use pleochroma_net::admin::status::JobStatus;
+        let mut live = render(RenderKind::FinalImage);
+        live.samples_done = 511;
+        live.samples_target = Some(512);
+        live.width = 0;
+        let row = render_row(&live, 1_100);
+        assert_eq!(row.percent.as_str(), "99 %");
+        assert_eq!(row.size.as_str(), "");
+        let mut status = status(CoordinatorState::Running);
+        status.jobs.push(JobStatus {
+            id: JobId([1; 16]),
+            owner: "Laptop".to_string(),
+            owner_fingerprint: String::new(),
+            state: JobState::Running,
+            progress: 0.995,
+            samples_done: 199,
+            samples_total: 200,
+            width: 0,
+            height: 0,
+            label: "Final render".to_string(),
+            design_name: String::new(),
+            route: String::new(),
+            created: 900,
+            finished: None,
+            result_len: None,
+            note: String::new(),
+        });
+        let rows = live_rows(&status, 1_100);
+        assert_eq!(rows[0].percent.as_str(), "99 %");
+        assert_eq!(rows[0].size.as_str(), "");
     }
 
     #[test]
@@ -731,7 +714,7 @@ mod tests {
         assert_eq!(row.samples.as_str(), "205 of 512 samples");
         assert_eq!(row.route.as_str(), "This computer");
         assert_eq!(row.rate.as_str(), "4.2 M samples/s");
-        assert_eq!(row.elapsed.as_str(), "2 min");
+        assert_eq!(row.elapsed.as_str(), "2 min 00 s");
     }
 
     #[test]
@@ -788,7 +771,9 @@ mod tests {
         status.own_render.enabled = true;
         status.renders.push(render(RenderKind::Live));
         assert_eq!(computers_card(&status).1, "Rendering for Phone 1");
-        status.renders[0].route = "2 render computers".to_string();
+        // The typed route kind decides, not the route's display text.
+        status.renders[0].route = "This computer".to_string();
+        status.renders[0].route_kind = pleochroma_net::admin::status::RouteKind::RenderComputers;
         assert_eq!(computers_card(&status).1, "This computer is idle");
         assert!(!uses_this_computer(&status.renders[0]));
     }

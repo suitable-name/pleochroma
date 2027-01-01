@@ -1,0 +1,95 @@
+b16f4675e2609aaf	T2.1-P1	WK-001	headless-attaches-parent-console	required	A headless run of the Windows-subsystem program attaches to the parent console before the Ctrl-C handler
+b16f4675e2609aaf	T2.1-P1	WK-001	ctrl-c-stops-headless-serve	owner	On Windows, Ctrl-C stops headless serve started via the console twin cleanly with exit 0 and visible logs
+b16f4675e2609aaf	T2.1-P1	WK-001	twin-child-dies-with-twin	owner	The twin starts the child in a kill-on-close job object so closing the terminal leaves no child
+b16f4675e2609aaf	T2.1-P1	WK-001	console-module-docs-match	required	The console twin and main module docs describe the real console handling
+18cc4fd913fec842	T2.1-P2	WK-016	out-written-as-explicit-png	required	render always writes PNG through an explicit format
+18cc4fd913fec842	T2.1-P2	WK-016	non-png-out-refused-at-parse	required	An --out name without a .png extension is refused when the command line is parsed
+18cc4fd913fec842	T2.1-P2	WK-016	out-opened-before-trace	required	The output folder and temp file are created before tracing so an unusable path fails at once
+18cc4fd913fec842	T2.1-P2	WK-016	out-never-truncated	required	The PNG is renamed over --out only after a complete write
+10f88edd33423da3	T2.1-P2	WK-017	serve-args-without-lint-attribute	required	ServeArgs carries no lint attribute and the rules test fails on one
+10f88edd33423da3	T2.1-P2	WK-017	serve-switches-behaviour-pinned	required	The serve switches parse to the same effects after remodelling, with invalid combinations unrepresentable
+8c418a62e43320ca	T2.1-P2	WK-018	twin-without-allow-dead-code	required	The console twin gates requests_window by cfg with no allow attribute
+b753c780e81349b8	T2.1-P2	WK-019	twin-refuses-itself-by-file-identity	required	The twin never starts itself, deciding by file identity also when the name differs only in case
+b753c780e81349b8	T2.1-P2	WK-019	nested-twin-stopped-by-env-guard	required	An environment guard makes a second launcher level exit with an error
+eb53a70d8a251ab9	T2.1-P3	WK-131	help-and-errors-answered-before-setup	required	Help, version, licenses and parse errors print before tracing, GPU setup and the update check
+eb53a70d8a251ab9	T2.1-P3	WK-131	gpu-setup-only-for-render-commands	required	The GPU environment step runs only for render, serve, join and the window
+d890e62ed2e6c8a9	T2.1-P3	WK-132	render-help-no-hybrid-claim	required	render help says GPU with CPU fallback and that --only-gpu equals the default
+d890e62ed2e6c8a9	T2.1-P3	WK-132	render-synopsis-names-engine	required	The render synopsis lists --engine
+202a12be0a549be6	T2.1-P3	WK-133	synopses-show-headless	required	Every help synopsis includes --headless
+202a12be0a549be6	T2.1-P3	WK-133	root-help-states-headless-rule	required	The root help says --headless is required in window builds and accepted everywhere
+202a12be0a549be6	T2.1-P3	WK-133	help-names-no-removal-date	required	No version or date is named for when the old form becomes an error
+11f437e0eb73eb7e	T2.1-P3	WK-134	flag-value-never-swallows-flag	required	Every flag refuses a following --flag as its value
+70ec7da694d517c6	T2.1-P3	WK-135	window-start-failure-is-logged	required	A window start-up failure is logged through tracing and reaches the log file
+70ec7da694d517c6	T2.1-P3	WK-135	window-start-failure-shows-dialog	required	A window start-up failure shows a native message box
+70ec7da694d517c6	T2.1-P3	WK-135	headless-failure-stays-on-stderr	required	Headless runs keep reporting start-up errors on stderr
+8dc03e6c9efe5882	T2.1-P3	WK-136	help-and-usage-errors-create-no-log	required	serve or join help and usage errors create no log folder or file
+8dc03e6c9efe5882	T2.1-P3	WK-136	startup-helpers-testable-in-cli	required	The log folder and command word come from the one parser in cli with no duplicate loop
+67b3b5a0ea9c482f	T2.1-P3	WK-137	manifest-has-no-unused-dependency	required	bytemuck is gone from the worker manifest
+67b3b5a0ea9c482f	T2.1-P3	WK-137	postcard-is-dev-dependency	required	postcard is a dev dependency unless a production use exists
+67b3b5a0ea9c482f	T2.1-P3	WK-137	manifest-comments-match-code	required	The manifest dependency comments describe what the code does today
+1c121bcb0b913509	T2.1-P3	WK-138	slint-build-deps-optional	required	slint-build and ui-kit are build dependencies only of the gui feature and build.rs gates the step
+81ca7083b2a12b04	T2.1-P3	WK-139	max-connections-zero-one-check	required	--max-connections 0 is refused by the single check with no unreachable second one
+1d0060ed95ba905b	T2.1-P3	WK-140	engine-choice-is-typed-enum	required	--engine is read once into a two-variant enum matched exhaustively
+137820c788b98146	T2.1-P3	WK-141	empty-radv-variable-is-unset	required	An empty PLEOCHROMA_RADV_WORKAROUND counts as unset
+137820c788b98146	T2.1-P3	WK-141	radv-invalid-only-fails-where-used	required	An invalid RADV variable does not fail commands on builds or platforms that ignore it
+c890ed575c481e7b	T2.1-P3	WK-142	doc-links-resolve-without-worker	required	The docs build without the worker feature with no unresolved intra-doc links
+cc9091e5d2d3cd5b	T2.1-P3	WK-143	png-test-compares-pixels	required	The PNG test compares decoded bytes with the written pixels
+cc9091e5d2d3cd5b	T2.1-P3	WK-143	render-test-shows-stone	required	The end-to-end render test asserts the stone pixels differ from the background
+cc9091e5d2d3cd5b	T2.1-P3	WK-143	render-tests-share-scene-fixture	required	The render tests build scenes from one tiny_scene helper
+19935d86d121e28c	T2.1-P3	WK-144	cert-help-lists-four-roles	required	The cert help names viewer, worker, monitor and admin certificates and their allowlists
+19935d86d121e28c	T2.1-P3	WK-144	host-ip-synopsis-either-required	required	The synopsis shows that at least one of --host or --ip is required, not both
+19935d86d121e28c	T2.1-P3	WK-144	help-has-no-release-notes	required	Help pages describe current behaviour with no release notes
+19935d86d121e28c	T2.1-P3	WK-144	help-columns-aligned	required	Root and serve help rows share one column position
+19935d86d121e28c	T2.1-P3	WK-144	ray-log-line-matches-build	required	The Ray-Traced log line does not claim a GPU kernel in a build without gpu
+19935d86d121e28c	T2.1-P3	WK-144	render-refused-at-parse-without-worker	required	render on a build without worker is refused at parse like join
+19935d86d121e28c	T2.1-P3	WK-144	bare-line-beside-headless-keeps-help	required	The twin does not lose the help output of a bare line beside a build without gui
+8e895982a0cf8bde	T2.1-L	L-ENT-1	one-shot-logs-to-stderr	required	A one-shot command keeps only its result on stdout and logs to stderr
+8e895982a0cf8bde	T2.1-L	L-ENT-1	serve-join-log-to-stdout	required	serve and join keep their log on stdout
+8e895982a0cf8bde	T2.1-L	L-ENT-1	docs-state-log-streams	required	The help text and README say which stream carries what
+563cf2e6fad72453	T2.2-P2	WK-020	platform-without-allow-dead-code	required	The platform modules gate items by cfg with no allow attribute
+563cf2e6fad72453	T2.2-P2	WK-020	platform-parsers-behaviour-pinned	required	The platform parsers and text builders stay tested on every platform
+a420a29d8fb6fb55	T2.2-P2	WK-021	instance-lock-in-data-folder	required	The single instance is held by an exclusive file lock in the owner-only data folder, freed on crash
+a420a29d8fb6fb55	T2.2-P2	WK-021	activation-needs-random-token	required	A second start activates the holder only with the random token and port from the lock file
+5418fafdcdbb6830	T2.2-P2	WK-022	instance-scope-is-canonical-folder	required	Differently spelled or linked paths to one folder yield one instance
+52dbb4b10b6c3218	T2.2-P3	WK-145	first-start-claim-without-port-scan	required	A first start claims the instance without scanning or pinging fixed ports
+3b162d96df86f6d9	T2.2-P3	WK-146	unsupported-gui-target-compile-error	required	A gui build for a target other than Windows, macOS or Linux stops with a plain compile_error
+3b162d96df86f6d9	T2.2-P3	WK-146	docs-name-three-gui-targets	required	The docs name Windows, macOS and Linux as the gui targets
+25e4398c086c00ed	T2.2-P3	WK-147	firewall-port-ranges-count-as-open	required	ufw and firewalld port ranges covering the coordinator ports count as allowed
+25e4398c086c00ed	T2.2-P3	WK-147	ufw-limit-row-counts-as-open	required	A ufw LIMIT row counts as allowed
+25e4398c086c00ed	T2.2-P3	WK-147	windows-port-rule-not-reported-blocked	required	Without a program rule, Windows reads port filters or reports Unknown instead of Blocked
+1f8a02497da03714	T2.2-P3	WK-148	autostart-disable-reports-failure	owner	A failed or timed-out registry access is an error, not an absent login entry
+1f8a02497da03714	T2.2-P3	WK-148	autostart-compares-exact-utf16	owner	Login entries differing only in non-ASCII characters are seen as different
+083f631016d9f2d6	T2.2-P3	WK-149	run-bounded-honors-timeout-on-success	required	run_bounded returns within its timeout even when a grandchild keeps stdout open
+068d4e776effea23	T2.2-P3	WK-150	tray-appears-when-host-arrives-late	unconfirmed	The tray item is always created and shows when the tray watcher appears after start
+068d4e776effea23	T2.2-P3	WK-150	close-behaviour-decided-at-close	unconfirmed	Hide or minimize is decided when the window closes, not once at start
+72e499f6ac8e723c	T2.2-P3	WK-151	program-path-passed-to-powershell-as-data	required	The program path reaches the PowerShell probe as data, so typographic quotes cannot break it
+25c9cdfb980cdc93	T2.2-P3	WK-152	login-entry-rewritten-when-path-differs	required	At each start the login entry is compared with this run's program path and rewritten if different
+25c9cdfb980cdc93	T2.2-P3	WK-152	program-path-resolved-at-start	required	The program path is resolved once at start and never carries the deleted suffix
+25c9cdfb980cdc93	T2.2-P3	WK-152	appimage-uses-appimage-variable	required	For an AppImage the login entry uses the APPIMAGE path
+57b18c4fe0344e2a	T2.2-P3	WK-153	claim-test-asserts-first-claim	required	The claim test runs on a system-chosen port and fails if the first claim does not succeed
+9f2513e687aa8051	T2.2-P3	WK-154	platform-doc-names-five-services	required	The platform module doc names all five services
+103dfdd5c8d62bf9	T2.2-P3	WK-155	docs-state-default-features	required	The docs say the default build has gui, gpu and worker and library-only is no-default-features
+65a19c6b26576e43	T2.2-P3	WK-156	readme-scene-example-compiles	required	The README scene example builds from minimal JSON and survives new fields
+07101cb2523af75a	T2.2-P3	WK-157	readme-describes-update-notice	required	The README describes the real update notice behaviour, its record file and setting
+07101cb2523af75a	T2.2-P3	WK-157	serve-join-log-remembered-notice	required	serve and join log the remembered new-version notice at start without a network request
+68dbcaafa88a8641	T2.2-P3	WK-158	readme-lists-no-library-and-engine	required	The README synopsis and tables include serve --no-library and render --engine
+68dbcaafa88a8641	T2.2-P3	WK-158	readme-documents-job-store-variables	required	The README documents the job folder and both job environment variables
+68dbcaafa88a8641	T2.2-P3	WK-158	service-templates-name-job-variables	required	The service templates name the job variables beside the asset cache ones
+68dbcaafa88a8641	T2.2-P3	WK-158	readme-explains-headless-config	required	The README says what --config does for headless commands
+9438ad49adb7703c	T2.2-P3	WK-159	security-doc-states-lane-memory-charge	required	security.md states the job memory charge including per-lane bytes
+a323f6ca4ab66f30	T2.2-P3	WK-160	readme-quotes-real-rejection-log	required	The README quotes the certificate rejection log line the server writes
+a323f6ca4ab66f30	T2.2-P3	WK-160	readme-anchors-resolve	required	The Cancellation link points at an existing heading
+eaf59b89cfb15d78	T2.2-P3	WK-161	architecture-live-view-routing-correct	required	The architecture doc says a live view takes the own lane and every idle worker by default
+eaf59b89cfb15d78	T2.2-P3	WK-161	viewer-name-prefix-rule-consistent	required	Docs and help refuse viewer names starting with worker, monitor or admin
+eaf59b89cfb15d78	T2.2-P3	WK-161	bare-line-behaviour-documented	required	The README states that a bare line opens the window in gui builds
+eaf59b89cfb15d78	T2.2-P3	WK-161	bind-flags-documented-as-ip-port	required	Bind flags are documented as ip:port
+eaf59b89cfb15d78	T2.2-P3	WK-161	docs-host-ip-either-required	required	The docs show at least one of --host or --ip as required, not both
+eaf59b89cfb15d78	T2.2-P3	WK-161	hybrid-share-text-complete	required	The hybrid split text names its average and the GPU share cutoff correctly
+eaf59b89cfb15d78	T2.2-P3	WK-161	version-mismatch-text-correct	required	The README says refusal is by protocol and crate version and a source hash only warns
+fc151150469d8091	T2.2-P3	WK-162	scene-reference-outside-testing	required	Scene and engine reference sits in the render reference, not under Testing
+fc151150469d8091	T2.2-P3	WK-162	protocol-text-has-no-release-notes	required	Protocol behaviour is described without release-note framing
+c4579939d22e30cf	T2.2-P3	WK-163	systemd-stops-on-permanent-error	required	The systemd units do not restart on exit 2 and have a reachable start limit
+c4579939d22e30cf	T2.2-P3	WK-163	openrc-respawn-is-finite	required	The OpenRC scripts use a finite respawn limit and period
+f8a0e031852d5624	T2.2-P3	WK-164	nvidia-device-node-requirement-documented	required	Templates keep NoNewPrivileges and, with the README, name the NVIDIA device node requirement
+029ee246bb10c473	T2.2-L	L-DOC-1	readme-under-800-lines	required	README.md and the docs split from it are each under 800 lines
+029ee246bb10c473	T2.2-L	L-DOC-1	moved-reference-facts-and-links-resolve	required	Doc fact rows are still found in the new files and every link resolves

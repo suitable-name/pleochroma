@@ -1,83 +1,105 @@
-//! Deciding whether a solve should run synchronously, be auto-solved after a debounce,
-//! or be skipped, plus recording/reading this design's last measured solve time.
+//! Deciding whether an edit is auto-solved after a debounce or skipped, what that solve
+//! takes of the open design, and recording/reading the design's last measured solve time.
 
-use super::{dispatch::dispatch_background_solve, runtime::RUNTIME};
-use crate::{
-    EditorModel, MainWindow, bridge::render_thread::RenderContext, gui::editor::state::EditorState,
+use super::{
+    dispatch::dispatch_background_solve,
+    run,
+    runtime::{self, RUNTIME},
 };
+use crate::{
+    EditorModel, MainWindow, SolverState, bridge::render_thread::RenderContext,
+    gui::editor::state::EditorState,
+};
+use pleochroma_cut_core::Design;
 use pleochroma_editor::solve_policy::AUTO_SOLVE_DEBOUNCE;
 use slint::ComponentHandle;
 use std::{
-    sync::{Arc, Mutex, atomic::Ordering},
+    cell::RefCell,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
-// The pure policy (synchronous-solve cutoffs, auto-solve eligibility and its "off for
-// this design" note) lives in `pleochroma_editor::solve_policy`, shared with the web app.
+// The pure policy (auto-solve eligibility and its "off for this design" note) lives in `pleochroma_editor::solve_policy`, shared with the web app.
 pub(super) use pleochroma_editor::solve_policy::{auto_solve_off_note, should_schedule_auto_solve};
 
-/// Records a just-completed solve's wall time (background or synchronous) as this
-/// design's new estimate for [`should_schedule_auto_solve`]'s next decision.
-pub(in crate::gui::editor) fn record_solve_duration(elapsed: Duration) {
-    RUNTIME.with(|cell| cell.borrow_mut().last_solve = Some(elapsed));
+/// Records a just-completed solve's wall time as this design's new estimate for
+/// [`should_schedule_auto_solve`]'s next decision.
+pub(super) fn record_solve_duration(elapsed: Duration) {
+    RUNTIME.with_mut(|rt| rt.of_design.last_solve = Some(elapsed));
 }
 
-/// The loaded design's last measured solve time, if any. `view::refresh_all` passes it to
-/// the synchronous-solve decision for every caller that keeps the loaded design. Replacing
-/// the design wholesale clears it first, via [`reset_for_new_design`].
+/// The loaded design's last measured solve time, if any. Replacing the design wholesale
+/// clears it, via [`reset_for_new_design`].
 #[must_use]
-pub(in crate::gui::editor) fn last_solve() -> Option<Duration> {
-    RUNTIME.with(|cell| cell.borrow().last_solve)
+pub(super) fn last_solve() -> Option<Duration> {
+    RUNTIME.with(|rt| rt.of_design.last_solve)
 }
 
-/// Test-only view of the measured solve time, for asserting on [`record_solve_duration`]
-/// and [`reset_for_new_design`]. Same value as [`last_solve`].
-#[cfg(test)]
-#[must_use]
-pub(super) fn last_measured_solve_duration() -> Option<Duration> {
-    RUNTIME.with(|cell| cell.borrow().last_solve)
+/// What a dispatch solves: the open design as it was when this was made.
+pub(in crate::gui::editor) struct LiveDesign {
+    /// The one copy of the design; the solve, the caches and the preview share it.
+    pub(in crate::gui::editor) design: Arc<Design>,
+    /// The live generation counter of the editor.
+    pub(in crate::gui::editor) generation: Arc<AtomicU64>,
+    /// The generation `design` was copied at.
+    pub(in crate::gui::editor) started_generation: u64,
+    /// The cutter asked for this solve; `false` for the automatic one after an edit.
+    pub(in crate::gui::editor) asked_for: bool,
 }
 
-/// Resets the scheduling state when `EditorState` is replaced wholesale (New, Load
-/// Selected, Open). Clears the measured solve time, the pending debounce and idle-replan
-/// timers, the stash and any queued dispatch, and sets `frame_pending`.
-///
-/// `current_seq` is bumped, so a background solve still running for the old design is
-/// retired at once. Its completion then fails `is_current` and cannot touch the banner.
-/// `generation` is also passed to the solid preview as a floor, so a frame queued for the
-/// old design is not applied.
-///
-/// `solve_in_flight` is not reset: the old worker is still running and clears it itself
-/// in `free_in_flight_slot`. Resetting it here would allow a second worker to start
-/// while the first is still active.
-pub(in crate::gui::editor) fn reset_for_new_design(generation: u64) {
+impl LiveDesign {
+    /// The design `state` has open now. The one place that copies it for a solve.
+    #[must_use]
+    pub(in crate::gui::editor) fn of(state: &EditorState) -> Self {
+        Self {
+            design: Arc::new(state.design.clone()),
+            generation: Arc::clone(&state.generation),
+            started_generation: state.generation.load(Ordering::Relaxed),
+            asked_for: false,
+        }
+    }
+}
+
+/// The open design and its generation now; `None` while a callback holds the state.
+pub(in crate::gui::editor) fn live_request(state: &RefCell<EditorState>) -> Option<LiveDesign> {
+    state.try_borrow().ok().map(|state| LiveDesign::of(&state))
+}
+
+/// Replaces the solve wiring's state when `EditorState` is replaced wholesale (New, Load
+/// Selected, Open): the solve of the design before is retired in the same turn
+/// ([`run::retire_solve`]), then [`forget_design`] drops what was known of it.
+pub(in crate::gui::editor) fn reset_for_new_design(ui: &MainWindow, generation: u64) {
+    run::retire_solve(ui);
+    forget_design(generation);
+}
+
+/// Forgets everything remembered of the design before ([`runtime::start_design`]).
+/// `generation` is passed to the solid preview as a floor, so a frame queued for the old
+/// design is not applied.
+pub(super) fn forget_design(generation: u64) {
     if let Some(preview_state) = super::runtime::preview_state() {
         preview_state.bump_generation_floor(generation);
     }
-    RUNTIME.with(|cell| {
-        let mut rt = cell.borrow_mut();
-        rt.last_solve = None;
-        rt.current_seq += 1;
-        rt.debounce = None;
-        rt.idle_replan = None;
-        rt.current_design = None;
-        rt.pending_dispatch = None;
-        rt.frame_pending = true;
-    });
+    // Nothing picked on the replaced design's stone may act on the new one.
+    crate::gui::solid_preview::facet_selection::forget_document();
+    RUNTIME.with_mut(runtime::start_design);
 }
 
 /// Whether the design just loaded wholesale still waits to be framed in the picture (set by
-/// [`reset_for_new_design`], cleared by [`clear_frame_pending`]): the BACKGROUND solve's
-/// first result frames it when the cutter has not zoomed.
+/// [`reset_for_new_design`], cleared by [`clear_frame_pending`]): the first result of its
+/// solve frames it when the cutter has not zoomed.
 #[must_use]
 pub(in crate::gui::editor) fn frame_pending() -> bool {
-    RUNTIME.with(|cell| cell.borrow().frame_pending)
+    RUNTIME.with(|rt| rt.of_design.frame_pending)
 }
 
 /// The new design has been framed (or the cutter's own zoom was kept): later results of the
 /// same design leave the camera alone.
-pub(in crate::gui::editor) fn clear_frame_pending() {
-    RUNTIME.with(|cell| cell.borrow_mut().frame_pending = false);
+pub(super) fn clear_frame_pending() {
+    RUNTIME.with_mut(|rt| rt.of_design.frame_pending = false);
 }
 
 /// Whether a solid-preview frame may push the design's solve status (the strip's
@@ -92,9 +114,9 @@ pub(in crate::gui::editor) fn clear_frame_pending() {
 #[must_use]
 pub(in crate::gui::editor) fn preview_frame_may_push_status(
     budget_ms: i32,
-    solve_state: &str,
+    solve_state: SolverState,
 ) -> bool {
-    !(budget_ms <= 0 && solve_state == "stale")
+    !(budget_ms <= 0 && solve_state == SolverState::Stale)
 }
 
 /// [`preview_frame_may_push_status`] for the live `EditorModel`: the gate
@@ -104,8 +126,92 @@ pub(in crate::gui::editor) fn preview_may_push_status(ui: &MainWindow) -> bool {
     let model = ui.global::<EditorModel>();
     preview_frame_may_push_status(
         model.get_auto_solve_budget_ms(),
-        model.get_solve_state().as_str(),
+        model.get_solve_state(),
     )
+}
+
+/// Drops the armed debounce timer of an earlier eligible edit once the policy turned
+/// ineligible, so it cannot launch a solve the policy no longer allows.
+pub(super) fn disarm_debounce() {
+    RUNTIME.with_mut(|rt| rt.of_design.debounce = None);
+}
+
+/// Whether the policy (the live budget in ms and this design's last solve time) still allows an
+/// auto-solve: the one rule `on_edit` and the debounce timer both ask.
+#[must_use]
+fn auto_solve_allowed(budget_ms: i32, last_solve: Option<Duration>) -> bool {
+    // Harness seam: the policy of a design too slow to auto-solve, without timing one.
+    #[cfg(feature = "ui-harness")]
+    if crate::harness_support::auto_solve_held_off() {
+        return false;
+    }
+    let budget = Duration::from_millis(u64::try_from(budget_ms).unwrap_or(0));
+    should_schedule_auto_solve(last_solve, budget)
+}
+
+/// The budget setting changed: when the policy no longer allows an auto-solve, the armed
+/// debounce timer of an earlier edit goes, so no edit has to follow to disarm it. A running
+/// solve stays: the cutter or an edit that was allowed started it, and Cancel is there.
+pub(in crate::gui::editor) fn on_policy_change(budget_ms: i32) {
+    if !auto_solve_allowed(budget_ms, last_solve()) {
+        disarm_debounce();
+    }
+}
+
+/// What a fired debounce leads to.
+pub(super) enum Fired {
+    /// Solve this design.
+    Dispatch(LiveDesign),
+    /// The state is held: fire once more.
+    Again,
+    /// The policy forbids an auto-solve now.
+    Off,
+}
+
+/// What a fired debounce does: nothing when the policy forbids it now, once more when the state
+/// is held (`live` answers `None`), else the solve of the design that is open now.
+pub(super) fn debounce_fired(
+    budget_ms: i32,
+    last_solve: Option<Duration>,
+    live: impl FnOnce() -> Option<LiveDesign>,
+) -> Fired {
+    if !auto_solve_allowed(budget_ms, last_solve) {
+        return Fired::Off;
+    }
+    live().map_or(Fired::Again, Fired::Dispatch)
+}
+
+/// The body of the debounce timer. Without an editor state the window is going.
+fn run_debounced(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
+    let Some(state) = runtime::editor_state() else {
+        disarm_debounce();
+        return;
+    };
+    // The budget is read here: it may have changed since the edit.
+    let budget_ms = ui.global::<EditorModel>().get_auto_solve_budget_ms();
+    match debounce_fired(budget_ms, last_solve(), || live_request(&state)) {
+        Fired::Dispatch(live) => dispatch_background_solve(ui, render_ctx, live),
+        Fired::Again => arm_debounce(ui, render_ctx),
+        Fired::Off => disarm_debounce(),
+    }
+}
+
+/// Starts the debounce timer, replacing an armed one. It holds no design: the one open when
+/// it fires is the one to solve.
+pub(super) fn arm_debounce(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
+    let ui_weak = ui.as_weak();
+    let render_ctx = Arc::clone(render_ctx);
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::SingleShot,
+        AUTO_SOLVE_DEBOUNCE,
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                run_debounced(&ui, &render_ctx);
+            }
+        },
+    );
+    RUNTIME.with_mut(|rt| rt.of_design.debounce = Some(timer));
 }
 
 /// Called at the end of `super::super::view::refresh_editor_panel_stale` -- every edit
@@ -118,12 +224,19 @@ pub(in crate::gui::editor) fn on_edit(
     render_ctx: &Arc<Mutex<RenderContext>>,
     state: &EditorState,
 ) {
+    // A solve of the stone before this edit can never be shown. This holds with Auto-Solve
+    // off too.
+    run::retire_obsolete(ui, state.current_generation());
+
     let budget_ms =
         u64::try_from(ui.global::<EditorModel>().get_auto_solve_budget_ms()).unwrap_or(0);
     let budget = Duration::from_millis(budget_ms);
-    let last_solve = RUNTIME.with(|cell| cell.borrow().last_solve);
+    let last_solve = last_solve();
 
-    if !should_schedule_auto_solve(last_solve, budget) {
+    if !auto_solve_allowed(
+        ui.global::<EditorModel>().get_auto_solve_budget_ms(),
+        last_solve,
+    ) {
         // Only worth a dedicated note when THIS design is the reason (its own last
         // solve exceeded a real, nonzero budget) -- a `0` budget is a deliberate,
         // global "auto-solve off" choice that the ordinary stale banner already
@@ -132,38 +245,14 @@ pub(in crate::gui::editor) fn on_edit(
             && let Some(last) = last_solve
         {
             ui.global::<EditorModel>()
-                .set_status_text(auto_solve_off_note(last).into());
+                .set_status_text(auto_solve_off_note(last, budget).into());
             ui.global::<EditorModel>().set_status_is_problem(true);
         }
-        // A queued `PendingDispatch` names an older design, so it must not replay once
-        // auto-solve is not eligible. The next eligible edit queues a fresh one.
-        RUNTIME.with(|cell| cell.borrow_mut().pending_dispatch = None);
+        // An armed debounce names an older design and must not fire once auto-solve is not
+        // eligible. The next eligible edit arms a fresh one.
+        disarm_debounce();
         return;
     }
 
-    let ui_weak = ui.as_weak();
-    let render_ctx = Arc::clone(render_ctx);
-    let design = state.design.clone();
-    let generation = Arc::clone(&state.generation);
-    // Captured with the `design` snapshot. See `dispatch_background_solve`.
-    let started_generation = generation.load(Ordering::Relaxed);
-    let multi_selected = state.multi_selected.clone();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::SingleShot,
-        AUTO_SOLVE_DEBOUNCE,
-        move || {
-            if let Some(ui) = ui_weak.upgrade() {
-                dispatch_background_solve(
-                    &ui,
-                    &render_ctx,
-                    design.clone(),
-                    &generation,
-                    multi_selected.clone(),
-                    started_generation,
-                );
-            }
-        },
-    );
-    RUNTIME.with(|cell| cell.borrow_mut().debounce = Some(timer));
+    arm_debounce(ui, render_ctx);
 }

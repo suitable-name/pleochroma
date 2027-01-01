@@ -1,0 +1,442 @@
+import { LineEdit } from "std-widgets.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/parts.slint";
+import { ProposalTable } from "../../../ui/components/retarget_dialog/proposal_table.slint";
+import { AttachmentsView } from "../../../ui/components/attachments_view.slint";
+import { CuttingTableView } from "../../../ui/components/cutting_table.slint";
+import { LibraryTiersView } from "../../../ui/components/library_tiers_view.slint";
+import { DiagramListView } from "../../../ui/components/diagram_list.slint";
+import { PopupPlace } from "../../../ui/models/popup_place.slint";
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { TrialsView } from "../../../ui/components/editor_inspector/trials_view.slint";
+import { TuneTab } from "../../../ui/components/editor_inspector/tune_tab.slint";
+import { EditorTierTable } from "../../../ui/components/editor_tier_table.slint";
+import { StoneTab } from "../../../ui/components/parameters_panel/stone_tab.slint";
+import { ResultCard } from "../../../ui/components/rough_planner/result_card.slint";
+import { RoughPlanResult } from "../../../ui/models/rough_plan.slint";
+import { StoneRows } from "../../../ui/components/rough_planner/stone_rows.slint";
+import { HelpReader } from "../../../ui/components/help_reader.slint";
+import { RightColumn } from "../../../ui/components/rough_planner/right_column.slint";
+import { ScrollKeys } from "../../../ui/components/scroll_keys.slint";
+import { HistoryTab } from "../../../ui/components/editor_inspector/history_tab.slint";
+
+import { CubePhotos } from "../../../ui/components/locate/cube_photos.slint";
+import { PhotoSlot } from "../../../ui/components/locate/photo_canvas.slint";
+import { VerdictChip } from "../../../ui/components/proportion_verdicts.slint";
+
+// The Inspector's History tab.
+export component HistoryTabUnit inherits Window {
+    width: 360px;
+    height: 480px;
+    default-font-family: "FixedTestFont";
+
+    tab := HistoryTab {
+        width: 100%;
+        height: 100%;
+    }
+}
+
+// The cube photos of the Calibrate tab.
+export component CubePhotosUnit inherits Window {
+    in property <[PhotoSlot]> slots;
+    in property <bool> busy;
+    callback pick(int);
+    callback load(int);
+
+    width: 420px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    CubePhotos {
+        x: 0px;
+        y: 0px;
+        width: 420px;
+        slots: root.slots;
+        busy: root.busy;
+        pick(i) => { root.pick(i); }
+        load(i) => { root.load(i); }
+    }
+}
+
+// The manual's page with its search results, inside a scope that hands it the scrolling keys.
+export component HelpReaderUnit inherits Window {
+    in property <length> unit_width: 460px;
+    in property <length> unit_height: 380px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    out property <length> page_y: reader.page_y;
+    out property <length> page_height: reader.page_height;
+    out property <length> hits_y: reader.hits_y;
+    public function results_to_top() { reader.results_to_top(); }
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if ScrollKeys.moves(event) {
+                reader.scroll(event);
+                return accept;
+            }
+            return reject;
+        }
+        reader := HelpReader {
+            width: root.width;
+            height: root.height;
+        }
+    }
+}
+
+// The planner's right column, on a base surface that gets a lost keyboard back.
+export component RightColumnUnit inherits Window {
+    width: 352px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        RightColumn { }
+    }
+
+    KeyboardWatch { at_rest: base.has-focus; }
+}
+
+// The stone rows of a selected layout.
+export component StoneRowsUnit inherits Window {
+    in property <length> unit_width: 360px;
+    in property <length> unit_height: 400px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    // As high as its rows, as in the layout's scrolling detail: a layout stretched to the window
+    // would hold the last field at the bottom whatever stands above it.
+    rows := StoneRows { x: 0px; y: 0px; width: root.width; height: self.preferred-height; }
+}
+
+// The Files & Downloads place.
+export component AttachmentsUnit inherits Window {
+    width: 1240px;
+    height: 900px;
+    in property <length> view_w: root.width;
+    in property <length> view_h: root.height;
+    default-font-family: "FixedTestFont";
+    AttachmentsView { x: 0px; y: 0px; width: root.view_w; height: root.view_h; }
+}
+
+// One layout card of the Rough Planner's list.
+export component ResultCardUnit inherits Window {
+    in property <RoughPlanResult> result;
+    in property <int> rank_index;
+    width: 420px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    card := ResultCard { x: 0px; y: 0px; width: root.width; result: root.result; rank_index: root.rank_index; }
+}
+
+export component TrialsViewUnit inherits Window {
+    // Large, because the test font is 1 em per character.
+    width: 1600px;
+    height: 1200px;
+    default-font-family: "FixedTestFont";
+    TrialsView { x: 0px; y: 0px; width: 100%; height: 1100px; }
+    LineEdit {
+        x: 0px;
+        y: 1120px;
+        width: 400px;
+        height: 32px;
+        accessible-label: "Elsewhere";
+    }
+}
+
+export component TuneTabUnit inherits Window {
+    width: 1600px;
+    height: 1200px;
+    default-font-family: "FixedTestFont";
+    in property <bool> unlocked: true;
+    tab := TuneTab { unlocked: root.unlocked; }
+}
+import { VariantsSection } from "../../../ui/components/editor_inspector/variants_section.slint";
+import { PathsGallery } from "../../../ui/components/paths_gallery.slint";
+import { PathDetail } from "../../../ui/components/path_detail.slint";
+import { PatternMapPair } from "../../../ui/components/pattern_map_pair.slint";
+
+// The Material Reference's "Designs that work here" card alone.
+import { DesignsCard } from "../../../ui/components/material_reference/designs_card.slint";
+
+export component DesignsCardUnit inherits Window {
+    // Wide, because the test font is 1 em per character.
+    width: 1000px;
+    height: 500px;
+    default-font-family: "FixedTestFont";
+    DesignsCard { width: 100%; }
+}
+
+// The Material Reference's table page.
+import { ReferencePage } from "../../../ui/components/material_reference/ref_table.slint";
+import { MaterialReferenceModel } from "../../../ui/models/material_reference.slint";
+
+export component ReferencePageUnit inherits Window {
+    in property <length> unit_width: 900px;
+    in property <length> unit_height: 480px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    if MaterialReferenceModel.page == 0: page := ReferencePage { width: 100%; height: 100%; }
+}
+
+// The Material Reference's Color Variants card alone.
+import { VariantsCard } from "../../../ui/components/material_reference/info_cards.slint";
+
+export component VariantsCardUnit inherits Window {
+    width: 500px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+    card := VariantsCard { }
+}
+
+// The Material Reference's Absorption Spectrum card alone, at its own height.
+import { SpectrumCard } from "../../../ui/components/material_reference/spectrum_card.slint";
+
+export component SpectrumCardUnit inherits Window {
+    width: 640px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    SpectrumCard {
+        y: 0px;
+        width: 100%;
+        height: self.preferred-height;
+    }
+}
+
+// The side panel's Stone tab.
+export component StoneTabUnit inherits Window {
+    in property <bool> mounted: true;
+    width: 420px;
+    // Tall enough for the tab with every card open.
+    height: 4000px;
+    default-font-family: "FixedTestFont";
+    if root.mounted: tab := StoneTab { width: 100%; }
+}
+
+// The tier table inside a scope that sees what it rejects.
+export component TierTableUnit inherits Window {
+    // A key the table rejected.
+    callback fell_through(string);
+    width: 900px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            root.fell_through(event.text);
+            return accept;
+        }
+        EditorTierTable {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+        }
+    }
+}
+
+// One row of the Render Jobs window.
+import { JobRowCard } from "../../../ui/components/render_jobs/job_row.slint";
+import { RenderJobRow } from "../../../ui/models/render_jobs.slint";
+
+export component JobRowUnit inherits Window {
+    width: 620px;
+    height: 160px;
+    default-font-family: "FixedTestFont";
+    in property <RenderJobRow> job;
+    JobRowCard { width: 100%; job: root.job; }
+}
+
+export component PathsGalleryUnit inherits Window {
+    in property <length> unit_width: 1000px;
+    in property <length> unit_height: 700px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    in property <bool> window_mode: true;
+    // Room under the gallery for a button to take the keyboard; none unless a test asks.
+    in property <length> below: 0px;
+    // Off and on again: the gallery is built anew, as when it is opened again.
+    in property <bool> mounted: true;
+    // What the gallery says about its layout.
+    out property <int> mode;
+    out property <int> cols;
+
+    if root.mounted: PathsGallery {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: root.height - root.below;
+        window_mode: root.window_mode;
+        init => {
+            root.mode = self.mode;
+            root.cols = self.cols;
+        }
+        changed mode => { root.mode = self.mode; }
+        changed cols => { root.cols = self.cols; }
+    }
+    if root.below > 0px: KitButton {
+        x: 0px;
+        y: root.height - root.below;
+        text: "Beside";
+    }
+}
+
+export component PathDetailUnit inherits Window {
+    in property <length> unit_width: 900px;
+    in property <length> unit_height: 700px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    out property <bool> compact: page.compact;
+
+    page := PathDetail {
+        width: 100%;
+        height: 100%;
+        gallery_w: root.width;
+        gallery_h: root.height;
+    }
+}
+
+export component PatternMapPairUnit inherits Window {
+    width: 700px;
+    height: 360px;
+    default-font-family: "FixedTestFont";
+    in property <int> layer: 0;
+    in property <string> left_label: "Before";
+    in property <string> right_label: "After";
+    callback layer_picked(int);
+
+    PatternMapPair {
+        layer: root.layer;
+        left_label: root.left_label;
+        right_label: root.right_label;
+        layer_picked(n) => { root.layer_picked(n); }
+    }
+}
+
+// One verdict chip alone.
+export component VerdictChipUnit inherits Window {
+    width: 200px;
+    height: 40px;
+    default-font-family: "FixedTestFont";
+    in property <int> level: -1;
+    in property <string> reason;
+
+    VerdictChip {
+        level: root.level;
+        reason: root.reason;
+    }
+}
+
+export component VariantsSectionUnit inherits Window {
+    // A key the view did not use: in the app it goes to the window's shortcuts.
+    callback outer_key(string);
+
+    // Wide, because the test font is 1 em per character.
+    width: 1600px;
+    height: 1200px;
+    default-font-family: "FixedTestFont";
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            root.outer_key(event.text);
+            return reject;
+        }
+
+        VariantsSection {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 1100px;
+        }
+        LineEdit {
+            x: 0px;
+            y: 1120px;
+            width: 400px;
+            height: 32px;
+            accessible-label: "Search";
+        }
+    }
+}
+
+// The library list beside a picture that counts the presses it gets.
+export component DiagramListUnit inherits Window {
+    in property <length> unit_width: 900px;
+    in property <length> unit_height: 900px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    callback picture_clicked();
+    property <length> window_h: root.height;
+    changed window_h => { PopupPlace.window_height = root.height; }
+    init => { PopupPlace.window_height = root.height; }
+
+    base := KeyboardSurface {
+        list := DiagramListView {
+            x: 0px;
+            width: 340px;
+            height: 100%;
+        }
+        picture := TouchArea {
+            x: 340px;
+            width: parent.width - 340px;
+            clicked => { root.picture_clicked(); }
+        }
+    }
+    KeyboardWatch { at_rest: base.has-focus; }
+}
+
+// The read-only step list of a library design, with the line that says why it is held.
+export component LibraryTiersUnit inherits Window {
+    in property <length> unit_width: 640px;
+    in property <length> unit_height: 400px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    callback back_to_design();
+
+    view := LibraryTiersView {
+        width: 100%;
+        height: 100%;
+        back_to_design => { root.back_to_design(); }
+    }
+}
+
+// The proposal table of the Retarget dialog.
+export component ProposalTableUnit inherits Window {
+    width: 520px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+
+    ProposalTable {
+        width: 100%;
+        height: 100%;
+    }
+}
+
+export component CuttingTableUnit inherits Window {
+    in-out property <int> cursor <=> table.cursor;
+    in-out property <int> filter_mode <=> table.filter_mode;
+
+    in property <length> unit_width: 1200px;
+    in property <length> unit_height: 600px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    table := CuttingTableView {
+        width: 100%;
+        height: 100%;
+    }
+}

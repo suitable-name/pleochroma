@@ -15,7 +15,11 @@ use std::{cell::RefCell, collections::BTreeMap};
 use glam::Vec3;
 
 use super::{
-    ChunkRoundContext, count_u32, dispatch_pass, flag_offset, write_ew_params, write_flag_records,
+    count_u32,
+    rounds::{
+        ChunkRoundContext, dispatch_pass, flag_offset, observe_finalization, round_schedule,
+        write_ew_params, write_flag_records,
+    },
 };
 use crate::{
     geometry::cuts::StandardGemCuts,
@@ -27,8 +31,8 @@ use crate::{
         buffers::{EwParams, EwRayCore},
         frame_scene::FrameScene,
         gpu::{
-            GpuContext, compute,
-            event_wavefront::{EventWavefrontRenderer, kernels::EwKernel},
+            compute,
+            event_wavefront::{EventWavefrontRenderer, EwError, kernels::EwKernel},
         },
     },
 };
@@ -40,10 +44,6 @@ const TAG_DONE: u32 = 0;
 /// `00_common.wgsl` (128 bytes) keeps it in `ray_meta.z`, the third word of the record's last
 /// `vec4<u32>`, which is word 30 of the record.
 const TAG_LANE: usize = 2;
-
-/// The index of the flag word in `EwRayCore::ray_meta` of a flag record: `ray_meta.x`, the
-/// workgroup count of the kernel's indirect dispatch.
-const FLAG_LANE: usize = 0;
 
 /// The frame edge of the census test, in pixels.
 const FRAME_SIZE: u32 = 64;
@@ -97,12 +97,14 @@ fn push(row: CensusRow) {
 /// Reads the ray records of the chunk and the flag records behind them back from the ray record
 /// buffer.
 fn read_records(context: &ChunkRoundContext<'_, '_>) -> Vec<EwRayCore> {
-    compute::readback::<EwRayCore>(
-        context.device,
-        context.queue,
-        &context.chunk_buffers.ray_core,
-        context.total_rays + EwKernel::FLAG_RECORDS,
-    )
+    context
+        .ctx
+        .checked_readback::<EwRayCore>(
+            &context.chunk_buffers.ray_core,
+            context.total_rays + EwKernel::FLAG_RECORDS,
+            "event_wavefront::census",
+        )
+        .expect("the census ray records read back")
 }
 
 /// The event tags of the first `rays` records.
@@ -140,7 +142,7 @@ fn record(
                 .filter(|&event| event != TAG_DONE)
                 .count(),
         ),
-        flagged: before[flag_record].ray_meta[FLAG_LANE] != 0,
+        flagged: before[flag_record].dispatch_workgroups != 0,
         rays: count_u32(rays),
     });
     after
@@ -148,9 +150,14 @@ fn record(
 
 /// The same sequence as `dispatch_chunk_rounds`, with each kernel of a bounce round submitted
 /// alone and the tags read back after it; one [`CensusRow`] per such dispatch.
-pub(super) fn dispatch_rounds(context: &ChunkRoundContext<'_, '_>) {
+///
+/// # Errors
+///
+/// [`EwError::DeviceLost`] if the queue did not start a submission.
+pub(super) fn dispatch_rounds(context: &ChunkRoundContext<'_, '_>) -> Result<(), EwError> {
     let ChunkRoundContext {
-        device,
+        ctx: _,
+        device: _,
         queue,
         pipelines,
         scene_buffers,
@@ -161,6 +168,7 @@ pub(super) fn dispatch_rounds(context: &ChunkRoundContext<'_, '_>) {
         total_rays,
         binds,
         live_generate,
+        cancel,
     } = *context;
     let ray_workgroups = count_u32(total_rays).div_ceil(64);
     let has_scatter = scene.material.scatters();
@@ -185,64 +193,118 @@ pub(super) fn dispatch_rounds(context: &ChunkRoundContext<'_, '_>) {
     queue.write_buffer(&scene_buffers.params, 0, bytemuck::bytes_of(params));
     write_ew_params(queue, chunk_buffers, &ew_params(0, 0));
     write_flag_records(queue, chunk_buffers, total_rays);
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("ew_generate encoder"),
-    });
-    let (generate_pipeline, generate_bind) = live_generate.unwrap_or_else(|| {
-        (
-            pipelines.get(EwKernel::Generate, material_class),
+    let (generate_pipeline, generate_bind) = match live_generate {
+        Some(live) => live,
+        None => (
+            pipelines.get(EwKernel::Generate, material_class)?,
             bind_of(EwKernel::Generate),
-        )
-    });
-    dispatch_pass(
-        &mut encoder,
-        "ew_generate pass",
-        generate_pipeline,
-        generate_bind,
+        ),
+    };
+    submit_single_pass(
+        context,
+        ("ew_generate encoder", "ew_generate pass"),
+        (generate_pipeline, generate_bind),
         ray_workgroups,
-    );
-    queue.submit(Some(encoder.finish()));
+    )?;
 
     let mut before = read_records(context);
-    for bounce in 0..scene.max_bounces {
+    let (rounds, finalizer) = round_schedule(params);
+    for bounce in rounds {
+        cancel.before_round(bounce)?;
         write_ew_params(queue, chunk_buffers, &ew_params(bounce, 0));
         for (kernel, bind_group) in binds.iter().skip(1) {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ew census encoder"),
-            });
-            // The flag is cleared as in the ordinary path, but the pass runs over every slot.
-            let tag = kernel
-                .tag()
-                .expect("a bounce kernel takes the rays of a tag");
-            encoder.clear_buffer(
-                &chunk_buffers.ray_core,
-                flag_offset(total_rays, tag),
-                Some(4),
-            );
-            dispatch_pass(
-                &mut encoder,
-                kernel.entry_point(),
-                pipelines.get(*kernel, material_class),
-                bind_group,
-                ray_workgroups,
-            );
-            queue.submit(Some(encoder.finish()));
-            before = record(context, (bounce, *kernel), &before);
+            before = census_kernel(context, (bounce, *kernel), bind_group, &before)?;
         }
+        chunk_buffers
+            .passes
+            .rounds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    write_ew_params(queue, chunk_buffers, &ew_params(scene.max_bounces, 1));
+    cancel.check()?;
+    let survivors = tags(&before, total_rays)
+        .filter(|&tag| tag != TAG_DONE)
+        .count();
+    chunk_buffers
+        .passes
+        .census_survivors
+        .store(count_u32(survivors), std::sync::atomic::Ordering::Relaxed);
+    write_ew_params(queue, chunk_buffers, &ew_params(finalizer, 1));
+    submit_single_pass(
+        context,
+        (
+            "ew finalize survivors encoder",
+            "ew finalize survivors pass",
+        ),
+        (
+            pipelines.get(EwKernel::Finalize, material_class)?,
+            bind_of(EwKernel::Finalize),
+        ),
+        ray_workgroups,
+    )?;
+    observe_finalization(chunk_buffers, finalizer);
+    Ok(())
+}
+
+/// Runs `kernel` of round `bounce` alone over every ray slot, submits it and returns the
+/// records read back after it, which the census compares against `before`.
+///
+/// # Errors
+///
+/// [`EwError::DeviceLost`] if the queue did not start a submission.
+fn census_kernel(
+    context: &ChunkRoundContext<'_, '_>,
+    (bounce, kernel): (u32, EwKernel),
+    bind_group: &wgpu::BindGroup,
+    before: &[EwRayCore],
+) -> Result<Vec<EwRayCore>, EwError> {
+    let ChunkRoundContext {
+        device,
+        queue,
+        pipelines,
+        chunk_buffers,
+        material_class,
+        total_rays,
+        ..
+    } = *context;
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("ew finalize survivors encoder"),
+        label: Some("ew census encoder"),
     });
+    // The flag is cleared as in the ordinary path, but the pass runs over every slot.
+    let tag = kernel
+        .tag()
+        .expect("a bounce kernel takes the rays of a tag");
+    encoder.clear_buffer(
+        &chunk_buffers.ray_core,
+        flag_offset(total_rays, tag),
+        Some(4),
+    );
     dispatch_pass(
         &mut encoder,
-        "ew finalize survivors pass",
-        pipelines.get(EwKernel::Finalize, material_class),
-        bind_of(EwKernel::Finalize),
-        ray_workgroups,
+        kernel.entry_point(),
+        pipelines.get(kernel, material_class)?,
+        bind_group,
+        count_u32(total_rays).div_ceil(64),
     );
-    queue.submit(Some(encoder.finish()));
+    compute::submit_detached(queue, Some(encoder.finish()))?;
+    Ok(record(context, (bounce, kernel), before))
+}
+
+/// Submits one compute pass alone in its own encoder; `labels` are the encoder and pass labels.
+fn submit_single_pass(
+    context: &ChunkRoundContext<'_, '_>,
+    labels: (&str, &str),
+    (pipeline, bind_group): (&wgpu::ComputePipeline, &wgpu::BindGroup),
+    workgroups: u32,
+) -> Result<(), EwError> {
+    let mut encoder = context
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(labels.0),
+        });
+    dispatch_pass(&mut encoder, labels.1, pipeline, bind_group, workgroups);
+    compute::submit_detached(context.queue, Some(encoder.finish()))?;
+    Ok(())
 }
 
 /// The rows of one (round, kernel) pair, summed over the chunks of the frame.
@@ -403,29 +465,19 @@ fn print_summary(tally: &Tally) {
         })
         .collect();
     println!("empty by kernel: {}", per_kernel.join(", "));
-    let skipped = count_u32(
+    let left_out = count_u32(
         tally
             .cells
             .values()
             .filter(|cell| cell.flagged == 0)
             .count(),
     );
-    println!("skipped by the flags {skipped} of {dispatches} dispatches");
+    println!("left out by the flags: {left_out} of {dispatches} dispatches");
 }
 
 /// A renderer on the default adapter, or `None` (after saying so) without one.
 fn renderer_or_skip(test_name: &str) -> Option<EventWavefrontRenderer> {
-    match GpuContext::acquire() {
-        Ok(ctx) => Some(EventWavefrontRenderer::new(ctx)),
-        Err(err) => {
-            assert!(
-                !std::env::var("PLEOCHROMA_REQUIRE_GPU").is_ok_and(|value| value == "1"),
-                "{test_name}: PLEOCHROMA_REQUIRE_GPU=1 was set, but GPU acquisition failed: {err}"
-            );
-            println!("skipping {test_name}: no GPU adapter ({err})");
-            None
-        }
-    }
+    crate::renderer::gpu::test_support::context_or_skip(test_name).map(EventWavefrontRenderer::new)
 }
 
 /// Renders the standard round brilliant of `material` filling a 64x64 frame, one sample per pixel.
@@ -434,28 +486,112 @@ fn render(
     material: &GemMaterial,
     max_bounces: u32,
 ) -> Vec<Vec3> {
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    render_at_size(renderer, material, max_bounces, FRAME_SIZE)
+}
+
+fn render_at_size(
+    renderer: &mut EventWavefrontRenderer,
+    material: &GemMaterial,
+    max_bounces: u32,
+    size: u32,
+) -> Vec<Vec3> {
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let scene = FrameScene {
         camera: &camera,
-        width: FRAME_SIZE,
-        height: FRAME_SIZE,
+        width: size,
+        height: size,
         planes: &planes,
         facet_finishes: &[],
         material,
         max_bounces,
         environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
     };
-    let mut accum = vec![Vec3::ZERO; (FRAME_SIZE * FRAME_SIZE) as usize];
+    let mut accum = vec![Vec3::ZERO; (size * size) as usize];
     pollster::block_on(renderer.accumulate(&scene, 0, 1, &mut accum))
         .expect("the census frame renders");
     accum
+}
+
+#[test]
+fn the_recorded_schedule_is_bounded_and_finalizes_live_rays() {
+    use crate::optics::raytracer::MAX_TRACER_BOUNCES;
+
+    let name = "the_recorded_schedule_is_bounded_and_finalizes_live_rays";
+    let Some(mut renderer) = renderer_or_skip(name) else {
+        return;
+    };
+    let material = GemMaterial::diamond();
+    let control = render_at_size(&mut renderer, &material, MAX_TRACER_BOUNCES, 8);
+
+    for requested in [0, 1, MAX_TRACER_BOUNCES, MAX_TRACER_BOUNCES + 1, u32::MAX] {
+        let expected = requested.min(MAX_TRACER_BOUNCES);
+        let (before, starts, _) = renderer.observed_round_schedule();
+        start();
+        let image = render_at_size(&mut renderer, &material, requested, 8);
+        let rows = take();
+        let (after, finalizers, finalizer) = renderer.observed_round_schedule();
+        assert_eq!(
+            (after - before, finalizers - starts, finalizer),
+            (expected, 1, expected)
+        );
+        assert_eq!(rows.last().map(|row| row.bounce), expected.checked_sub(1));
+        assert!(rows.windows(2).all(|pair| pair[0].bounce <= pair[1].bounce));
+        if expected <= 1 {
+            assert!(
+                renderer.census_survivors() > 0,
+                "the finalizer must receive live rays"
+            );
+        }
+        if requested >= MAX_TRACER_BOUNCES {
+            assert_eq!(image, control, "requested {requested}");
+        }
+    }
+}
+
+#[test]
+fn the_recorded_schedule_observes_cancellation_at_a_round_boundary() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let name = "the_recorded_schedule_observes_cancellation_at_a_round_boundary";
+    let Some(mut renderer) = renderer_or_skip(name) else {
+        return;
+    };
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("camera");
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let scene = FrameScene {
+        camera: &camera,
+        width: 8,
+        height: 8,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 8,
+        environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+    };
+    let cancel = AtomicBool::new(false);
+    renderer.test_cancel_at_round = Some(2);
+    let mut sum = [Vec3::ONE; 64];
+    start();
+    let result =
+        pollster::block_on(renderer.accumulate_cancellable(&scene, &[], (0, 1), &mut sum, &cancel));
+    let recorded = take();
+    assert!(matches!(result, Err(EwError::Cancelled)));
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(recorded.last().map(|row| row.bounce), Some(1));
+    assert_eq!(renderer.observed_round_schedule(), (2, 0, 0));
+    assert_eq!(sum, [Vec3::ONE; 64]);
 }
 
 /// Counts, per stone and bounce cap, how many dispatches of each round process no ray at all and
 /// how full the others are, checks that a kernel's flag is set exactly when it has rays, and that
 /// the counting path (every kernel over every slot) renders the image of the ordinary path (which
 /// skips the kernels whose flag is clear).
+///
+/// Dispatches over dead rays are skipped on the GPU (a clear flag dispatches no
+/// workgroup), so at a cap of 64 the census holds dispatches whose flag is clear and which would
+/// otherwise have run over every ray slot.
 #[test]
 fn the_tag_census_of_a_round_brilliant() {
     let Some(mut renderer) = renderer_or_skip("the_tag_census_of_a_round_brilliant") else {
@@ -489,6 +625,12 @@ fn the_tag_census_of_a_round_brilliant() {
                     row.bounce,
                     row.kernel,
                     row.processed
+                );
+            }
+            if cap == 64 {
+                assert!(
+                    rows.iter().any(|row| !row.flagged),
+                    "{stone} cap {cap}: no dispatch was skipped over dead rays"
                 );
             }
             assert_eq!(plain.len(), counted.len());

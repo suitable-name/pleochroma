@@ -1,19 +1,30 @@
 //! The planner window's 3D view: the rough being modelled, or a selected result.
 //!
+//! The 3D view core — the scenes, picking, composition, the frame renderer, the camera and
+//! click rules and the design meshes — is shared with the browser and lives in
+//! `pleochroma_editor::rough_planner::view`; this module keeps the planner window's threads,
+//! state and window glue.
+//!
 //! # Threads
 //!
 //! The UI thread keeps the camera, the drag and hover state and the current scene, and only
 //! ever sends requests and applies answers:
 //!
-//! - the **render thread** draws frames (latest request wins) and publishes the pick buffer
-//!   of the last raster for hover and click lookups;
-//! - the **scene thread** builds the fit scene of a result (design meshes are read from the
-//!   catalogue there, and cached until the design's library row changes);
-//! - the **thumbnail thread** draws every result once, in rank order, and is never
-//!   latest-wins.
+//! | Thread | Work | Answer taken |
+//! |---|---|---|
+//! | "rough-view" | draws frames | a frame newer than the one on screen |
+//! | "rough-view-scene" | builds the scene of a layout and reads its designs | a scene of the wanted build newer than the one on screen |
+//! | "rough-view-model" | builds the scene of the rough | the newest |
+//! | "rough-view-scan" | builds the report of a scan that came with a saved plan | every one, kept for its scan |
+//! | "rough-view-thumbnails" | draws the small pictures of the layouts | those of the newest batch |
 //!
-//! An answer carries the generation, ticket or batch it belongs to and is dropped when a
-//! newer one was issued in the meantime. A worker that panics on a request reports it, so
+//! A frame brings its own pick buffer, so a click is looked up in the picture on screen.
+//! The design meshes are read by the scene thread, the thumbnail thread and the hand-off to
+//! the editor; the window never asks for a mesh.
+//!
+//! A picture is drawn again only when what it is drawn from changed (`pictures`); a lock or a
+//! Reason draws nothing. While a stone is turned by hand, every scene newer than the one on
+//! screen is shown, so the picture follows. A worker that panics on a request reports it, so
 //! the UI stops waiting for the answer.
 //!
 //! # Drag rule
@@ -27,60 +38,73 @@
 //! [`ViewState`] and the transitions that need no window (which result's scene is shown or
 //! kept, which click is waiting out its double-click) live in `state`.
 
+pub(super) use pleochroma_editor::rough_planner::view::{picking, renderer, scene};
+
 mod axis_gizmo;
 pub(super) mod axis_view;
-mod compose;
 mod design_info;
-mod design_mesh;
+#[cfg(test)]
+mod frame_tests;
+mod frames;
 mod interaction;
-mod picking;
+mod mesh_library;
+mod pictures;
 mod render;
 mod scan;
-mod scene;
+mod scan_overlay;
 mod state;
+#[cfg(test)]
+mod test_planner;
+mod thumbnail_rows;
 mod thumbnails;
+mod tip;
 mod workers;
 mod zoning_view;
+use crate::gui::messages::MessageKind;
+use pleochroma_editor::rough_planner::view::camera::drag_scale;
 
 #[cfg(feature = "ui-harness")]
-pub(super) use self::design_info::note_holders;
-use self::{
-    axis_view::{colour_job_with_poses, drawn_layout},
-    design_mesh::MeshLibrary,
-    render::{Hover, RenderOptions, RenderRequest, SharedPick},
-    scene::{ModelScene, RoughMesh, Scene, SceneKind, StoneDraw},
-    state::{Runtime, SelectStep},
-    thumbnails::{ThumbnailBatch, ThumbnailItem, ThumbnailWorker},
-    workers::BuildRequest,
-};
+pub(super) use self::frames::{frame_report, frame_unsettled};
+#[cfg(feature = "ui-harness")]
 pub(super) use self::{
-    design_info::{DesignInfo, design_info, release_meshes},
+    axis_gizmo::{handle_at, point_at},
+    frames::camera,
+};
+use self::{
+    axis_view::colour_job_for,
+    frames::{frame_failed, frame_ready, request_render},
+    mesh_library::MeshLibrary,
+    pictures::Picture,
+    state::{ModelStep, Runtime, SelectStep},
+    thumbnail_rows::{start_thumbnails, thumbnail_ready, thumbnails_failed},
+    thumbnails::ThumbnailWorker,
+    workers::{BuildRequest, BuiltFit, ModelBuild},
+};
+#[cfg(test)]
+pub(super) use self::design_info::DesignInfo;
+pub(super) use self::{
+    design_info::{DesignSource, design_source, release_meshes},
     scan::{scan_installed, scan_push, scan_read_started, scan_refused, unit_position},
-    scene::rescaled_pose,
     state::ViewState,
     zoning_view::{ColourJob, redraw},
 };
 use super::{
-    axis, format,
-    host::{Host, on_host},
-    run::DesignStatus,
+    axis,
+    host::{Host, answer, on_host},
+    session::Session,
     shape_worker,
 };
-use crate::{
-    RoughPlanModel,
-    gui::{show_toast, tutorial_events::raise_weak},
+use crate::{RoughPlanModel, gui::tutorial_events::raise_weak};
+use pleochroma_cut_core::rough_plan::RoughModel;
+use pleochroma_editor::{
+    guide::viewing_events::{ROUGH_CUT_PLAN_OPENED, ROUGH_DESIGN_SELECTED, ROUGH_RESULT_SELECTED},
+    rough_planner::{
+        results::{design_click, local_design_ids, newly_selected_result, stone_draws},
+        view::scene::{RoughMesh, Scene, SceneKind},
+    },
 };
-use pleochroma_cut_core::rough_plan::{RoughLayout, RoughModel};
-use pleochroma_editor::guide::viewing_events::{
-    ROUGH_CUT_PLAN_OPENED, ROUGH_DESIGN_SELECTED, ROUGH_RESULT_SELECTED,
-};
-use slint::{ComponentHandle, Image, Model};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-    sync::Arc,
-    time::Duration,
-};
+use slint::{ComponentHandle, Image};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 /// How long the wheel must be still before the full-size frame is drawn.
 const WHEEL_QUIET: Duration = Duration::from_millis(120);
@@ -96,11 +120,6 @@ const MAX_FRAME_EDGE: f32 = 1600.0;
 ///
 /// The longer side is at most [`MAX_FRAME_EDGE`]. `(0, 0)` until the area is laid out.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "each edge is rounded and at least 1.0, and at most MAX_FRAME_EDGE times a scale of at most 1"
-)]
 fn frame_size(view_size: (f32, f32), scale_factor: f32, interactive: bool) -> (u32, u32) {
     let (width, height) = view_size;
     if !(width > 0.0 && height > 0.0) {
@@ -111,12 +130,10 @@ fn frame_size(view_size: (f32, f32), scale_factor: f32, interactive: bool) -> (u
     if longest > MAX_FRAME_EDGE {
         scale *= MAX_FRAME_EDGE / longest;
     }
-    if interactive {
-        scale *= 0.5;
-    }
+    scale *= drag_scale(interactive);
     (
-        (width * scale).round().max(1.0) as u32,
-        (height * scale).round().max(1.0) as u32,
+        pleochroma::cast::f32_to_u32((width * scale).round().max(1.0)),
+        pleochroma::cast::f32_to_u32((height * scale).round().max(1.0)),
     )
 }
 
@@ -124,15 +141,16 @@ fn frame_size(view_size: (f32, f32), scale_factor: f32, interactive: bool) -> (u
 /// view's threads.
 pub(super) fn setup_view_callbacks(host: &Rc<Host>) {
     let meshes = Arc::new(MeshLibrary::new(Arc::clone(&host.db)));
-    // The planner's actions on the design of a stone ("Open in Editor", "Use Color") read it.
+    // The hand-off of a stone to the editor reads the design meshes on its own thread
+    // (`design_source`).
     design_info::register_meshes(&meshes);
-    let picks: SharedPick = Arc::default();
     let window = host.window.as_weak();
     let runtime = Runtime {
-        renderer: workers::spawn_render_worker(window.clone(), Arc::clone(&picks)),
+        renderer: workers::spawn_render_worker(window.clone()),
         builder: workers::spawn_build_worker(window.clone(), Arc::clone(&meshes)),
+        models: workers::spawn_model_worker(window.clone()),
+        scans: workers::spawn_scan_worker(window.clone()),
         thumbnails: ThumbnailWorker::spawn(window, meshes),
-        picks,
     };
     host.session.borrow_mut().view.runtime = Some(runtime);
     interaction::register(host);
@@ -141,16 +159,20 @@ pub(super) fn setup_view_callbacks(host: &Rc<Host>) {
     // click reports it, not the results the planner selects for itself.
     model.on_select_result(|index| {
         on_host(|host| {
-            select_result(host, index);
-            if index >= 0 {
+            if !super::settle::settle_or_answer(host) {
+                return;
+            }
+            if select_result(host, index) {
                 raise_weak(&host.main, ROUGH_RESULT_SELECTED);
             }
         });
     });
     model.on_select_group(|result, group| {
         on_host(|host| {
-            select_group(host, result, group);
-            if group >= 0 {
+            if !super::settle::settle_or_answer(host) {
+                return;
+            }
+            if select_group(host, result, group) {
                 raise_weak(&host.main, ROUGH_DESIGN_SELECTED);
             }
         });
@@ -162,23 +184,16 @@ pub(super) fn setup_view_callbacks(host: &Rc<Host>) {
     });
 }
 
-/// Registers the scan card's callbacks (`finding_show`, `rescan_units`). Called once, next to
-/// [`setup_view_callbacks`].
+/// Registers the scan card's callbacks (`finding_show`, `rescan_units`,
+/// `dismiss_scan_refusal`). Called once, next to [`setup_view_callbacks`].
 pub(super) fn wire_scan_and_view(host: &Rc<Host>) {
     scan::wire(host);
 }
 
-/// Outlines the stones of design group `group` of the selected result, or clears the outline
-/// for `None`.
-///
-/// The group is the one the result card's design rows number (the window's legend entry).
-pub(in crate::gui::rough_plan) fn set_legend_highlight(host: &Host, group: Option<usize>) {
-    host.window
-        .global::<RoughPlanModel>()
-        .set_selected_group(group.map_or(-1, format::to_i32));
-    if !host.session.borrow().view.building {
-        request_render(host);
-    }
+/// What a click on the view means changed (a pick or Face from View was switched, a plan
+/// started): the place of the pointer is looked up again, so that no hint or mark of before stays.
+pub(in crate::gui::rough_plan) fn click_meaning_changed(host: &Rc<Host>) {
+    interaction::rehover(host);
 }
 
 /// Adopts the image area's current size (see [`interaction::sync_size`]): called when the
@@ -187,59 +202,17 @@ pub(super) fn sync_view_size(host: &Rc<Host>) {
     interaction::sync_size(host);
 }
 
-/// Sends the current scene to the render thread with the current camera.
-///
-/// The display scale is read again each time, so a window dragged to another display draws at
-/// that display's resolution.
-fn request_render(host: &Host) {
-    let model = host.window.global::<RoughPlanModel>();
-    let armed = model.get_face_from_view_armed();
-    let options = RenderOptions {
-        show_cut_faces: model.get_show_cut_faces(),
-        show_rough: model.get_show_rough(),
-        show_saw: model.get_show_saw(),
-        show_stones: model.get_show_stones(),
-        selected_cut: usize::try_from(model.get_selected_cut()).ok(),
-        highlight_group: usize::try_from(model.get_selected_group()).ok(),
-        hover: Hover::None,
-    };
-    let scale = host.window.window().scale_factor();
-    let mut guard = host.session.borrow_mut();
-    let view = &mut guard.view;
-    view.scale_factor = scale;
-    let size = frame_size(view.view_size, view.scale_factor, view.interactive());
-    let (Some(scene), Some(runtime)) = (view.scene.clone(), view.runtime.as_ref()) else {
-        return;
-    };
-    if size.0 == 0 || size.1 == 0 {
-        return;
-    }
-    if matches!(view.hover, Hover::Facet(_)) && !armed {
-        view.hover = Hover::None;
-    }
-    view.generation += 1;
-    runtime.renderer.submit(RenderRequest {
-        generation: view.generation,
-        scene,
-        pose: view.pose,
-        size,
-        options: RenderOptions {
-            hover: view.hover,
-            ..options
-        },
-    });
-}
-
 /// Makes `scene` the one shown and draws it; without a scene the image is emptied.
 fn show_scene(host: &Rc<Host>, scene: Option<Arc<Scene>>) {
     let empty = scene.is_none();
     {
         let mut session = host.session.borrow_mut();
         let view = &mut session.view;
-        view.scene = scene;
+        view.put_on_screen(scene, None);
         if empty {
             view.generation += 1;
             view.applied = view.generation;
+            view.shown = None;
         }
     }
     if empty {
@@ -251,153 +224,119 @@ fn show_scene(host: &Rc<Host>, scene: Option<Arc<Scene>>) {
     }
 }
 
-/// A finished frame arrives from the render thread: shown unless a newer one already is.
-///
-/// When the picture under the pointer changed since the pointer last moved, what is under the
-/// pointer is looked up again in it.
-fn frame_ready(host: &Rc<Host>, generation: u64, pixels: render::Pixels) {
-    let (newer, rehover) = {
-        let mut session = host.session.borrow_mut();
-        let view = &mut session.view;
-        let newer = generation > view.applied;
-        if newer {
-            view.applied = generation;
-        }
-        let rehover = newer && view.rehover && !view.dragging;
-        if rehover {
-            view.rehover = false;
-        }
-        (newer, rehover)
-    };
-    if newer {
-        // The handles of the wizard's selected zone and the Crystal Axis are drawn into the frame.
-        let pixels = {
-            let mut pixels = pixels;
-            zoning_view::draw_overlay(host, &mut pixels);
-            axis_gizmo::draw_overlay(host, &mut pixels);
-            scan::draw_overlay(host, &mut pixels);
-            pixels
-        };
-        host.window
-            .global::<RoughPlanModel>()
-            .set_view_image(crate::bridge::pixel_buffer::rgba_image(pixels));
-    }
-    if rehover {
-        interaction::rehover(host);
-    }
-}
-
-/// Why the picture in the view is not final yet, or `None` when it is: the newest frame asked
-/// for is on screen, drawn at full size, of a scene that is not still being built. UI harness
-/// only: a screenshot waits for `None`, because frames arrive from the render thread later than
-/// `view_busy` clears.
-#[cfg(feature = "ui-harness")]
-pub(super) fn frame_unsettled(host: &Rc<Host>) -> Option<String> {
-    let session = host.session.borrow();
-    let view = &session.view;
-    if view.scene.is_none() {
-        Some("no scene is shown".to_owned())
-    } else if view.building {
-        Some("the result scene is still being built".to_owned())
-    } else if view.interactive() {
-        Some("the view is being moved or resized".to_owned())
-    } else if !(view.view_size.0 > 0.0 && view.view_size.1 > 0.0) {
-        Some(format!("the image area has no size ({:?})", view.view_size))
-    } else if view.generation == 0 {
-        Some("no frame was asked for".to_owned())
-    } else if view.applied < view.generation {
-        Some(format!(
-            "frame {} is on screen, frame {} is being drawn",
-            view.applied, view.generation
-        ))
-    } else if host
-        .window
-        .global::<RoughPlanModel>()
-        .get_view_image()
-        .size()
-        .width
-        == 0
-    {
-        Some("no picture is set".to_owned())
-    } else {
-        None
-    }
-}
-
-/// The view's state in one line, for the screenshot report: the scene shown, the frame on
-/// screen and the newest asked for, the image area, and the picture's size. UI harness only.
-#[cfg(feature = "ui-harness")]
-pub(super) fn frame_report(host: &Rc<Host>) -> String {
-    let session = host.session.borrow();
-    let view = &session.view;
-    let scene = view.scene.as_deref().map_or_else(
-        || "none".to_owned(),
-        |scene| {
-            let kind = match scene.kind {
-                SceneKind::Model(_) => "model",
-                SceneKind::Fit(_) => "fit",
-            };
-            format!("{kind} #{}", scene.serial)
-        },
-    );
-    let image = host
-        .window
-        .global::<RoughPlanModel>()
-        .get_view_image()
-        .size();
-    format!(
-        "scene {scene}, frame {} of {}, area {:?}, building {}, moving {}, picture {} x {}",
-        view.applied,
-        view.generation,
-        view.view_size,
-        view.building,
-        view.interactive(),
-        image.width,
-        image.height
-    )
-}
-
 /// Mirrors whether a result scene is being built into the window (`view_busy`), which shows
 /// it in the hint strip.
 fn push_busy(host: &Rc<Host>) {
-    let building = host.session.borrow().view.building;
+    let busy = host.session.borrow().view.busy();
     let model = host.window.global::<RoughPlanModel>();
-    if model.get_view_busy() != building {
-        model.set_view_busy(building);
+    if model.get_view_busy() != busy {
+        model.set_view_busy(busy);
     }
 }
 
-/// A finished fit scene arrives from the scene thread: shown unless a newer build was asked
-/// for since.
-fn scene_ready(host: &Rc<Host>, ticket: u64, scene: Arc<Scene>) {
-    let current = host.session.borrow_mut().view.finish_build(ticket, scene);
+/// A finished fit scene of the list `epoch` arrives from the scene thread: shown when the view
+/// still wants it ([`ViewState::finish_build`]). Where its designs sit is taken in either way.
+fn scene_ready(host: &Rc<Host>, ticket: u64, epoch: u64, built: BuiltFit) {
+    let (rows_changed, current) = {
+        let mut session = host.session.borrow_mut();
+        let rows_changed = session.view.take_placements(epoch, built.placements);
+        let current = session
+            .view
+            .finish_build(ticket, built.scene, built.axes);
+        (rows_changed, current)
+    };
     if current {
         push_busy(host);
         // The result view starts with its scene, not while the model is still on screen.
         host.window.global::<RoughPlanModel>().set_view_mode(1);
         request_render(host);
     }
+    if rows_changed {
+        axis::push_stone_rows(host);
+    }
 }
 
-/// The drawing or the building of a result failed (a worker panicked, or is gone).
+/// The build of layout `result` failed: its designs that are not known yet count as unreadable.
+/// Whether a row changed by it.
+fn give_up_rows(session: &mut Session, result: Option<usize>) -> bool {
+    let Some(layout) = result.and_then(|index| session.run.shown.layouts.get(index)) else {
+        return false;
+    };
+    session.view.give_up_placements(layout)
+}
+
+/// A picture of the view that could not be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Undrawn {
+    /// The scene of a layout could not be built.
+    LayoutScene,
+    /// The scene of the rough could not be built.
+    RoughScene,
+    /// A frame of a layout could not be drawn.
+    LayoutFrame,
+    /// A frame of the rough could not be drawn.
+    RoughFrame,
+}
+
+impl Undrawn {
+    /// What the planner says about it, with what the cutter can do.
+    const fn sentence(self) -> &'static str {
+        match self {
+            Self::LayoutScene => "Could not draw this layout. Select it again to try again.",
+            Self::RoughScene => "Could not draw the rough. Change one of its values to try again.",
+            Self::LayoutFrame => "Could not draw this layout. Turn the view to try again.",
+            Self::RoughFrame => "Could not draw the rough. Turn the view to try again.",
+        }
+    }
+
+    /// What a frame of `scene` that could not be drawn was a picture of.
+    pub(super) fn frame_of(scene: Option<&Scene>) -> Self {
+        match scene.map(|scene| &scene.kind) {
+            Some(SceneKind::Fit(_)) => Self::LayoutFrame,
+            _ => Self::RoughFrame,
+        }
+    }
+}
+
+/// Says in the planner that a picture could not be made.
+pub(super) fn tell_undrawn(host: &Host, what: Undrawn) {
+    answer(host, what.sentence(), MessageKind::Error);
+}
+
+/// The drawing or the building of a result failed (a worker is gone).
 ///
 /// The view stops waiting for it, forgets which result it was for, and says so. Selecting the
 /// result again tries again.
 fn draw_failed(host: &Rc<Host>) {
-    host.session.borrow_mut().view.fail_build();
+    let rows_changed = {
+        let mut session = host.session.borrow_mut();
+        let failed = session.view.fit_result;
+        session.view.fail_build();
+        give_up_rows(&mut session, failed)
+    };
     push_busy(host);
-    if let Some(main) = host.main.upgrade() {
-        show_toast(&main, "Could not draw this result", "error");
+    tell_undrawn(host, Undrawn::LayoutScene);
+    if rows_changed {
+        axis::push_stone_rows(host);
     }
 }
 
-/// The thumbnails of batch `generation` could not be drawn: the skeleton rows stop
-/// waiting, unless a newer batch has taken over.
-fn thumbnails_failed(host: &Rc<Host>, generation: u64) {
-    if host.session.borrow().view.thumbnail_generation == generation {
-        host.window
-            .global::<RoughPlanModel>()
-            .set_thumbnails_pending(false);
+/// The scene thread panicked on build `ticket`: fails the wait only when that build is still the
+/// newest one; an older build's panic must not fail a newer build.
+fn scene_failed(host: &Rc<Host>, ticket: u64) {
+    let rows_changed = {
+        let mut session = host.session.borrow_mut();
+        // The failure clears the result it was for.
+        let failed = session.view.fit_result;
+        if !session.view.fail_build_of(ticket) {
+            return;
+        }
+        give_up_rows(&mut session, failed)
+    };
+    push_busy(host);
+    tell_undrawn(host, Undrawn::LayoutScene);
+    if rows_changed {
+        axis::push_stone_rows(host);
     }
 }
 
@@ -414,68 +353,18 @@ const fn group_after_select(previous_result: i32, result: i32, group: i32) -> i3
     if previous_result == result { group } else { -1 }
 }
 
-/// The group selected after a click on group row `clicked`: a second click on the same row
-/// clears the outline.
-#[must_use]
-const fn toggled_group(current: i32, clicked: i32) -> i32 {
-    if current == clicked { -1 } else { clicked }
-}
-
 /// Whether the model differs from the one the results were planned for.
 ///
 /// The Crystal Axis is not part of the shape: setting it leaves the results on screen (a
-/// warning says the stones were planned with the axis they had).
+/// warning says the stones were planned with the axis they had). The inclusions of a block,
+/// cylinder or pebble are part of the shape: adding or removing one leaves the results.
 #[must_use]
 fn edited_since_plan(planned: Option<&RoughModel>, model: &RoughModel) -> bool {
-    planned.is_some_and(|planned| planned.base != model.base || planned.cuts != model.cuts)
-}
-
-/// A thumbnail arrives from its thread: put into the row of its rank, unless it belongs to
-/// an older batch of results.
-fn thumbnail_ready(
-    host: &Rc<Host>,
-    generation: u64,
-    index: usize,
-    pixels: render::Pixels,
-    last: bool,
-) {
-    if host.session.borrow().view.thumbnail_generation != generation {
-        return;
-    }
-    let model = host.window.global::<RoughPlanModel>();
-    let results = model.get_results();
-    if let Some(mut row) = results.row_data(index) {
-        row.thumbnail = crate::bridge::pixel_buffer::rgba_image(pixels);
-        row.has_thumbnail = true;
-        results.set_row_data(index, row);
-    }
-    if last {
-        model.set_thumbnails_pending(false);
-    }
-}
-
-/// How each stone of `layout` is drawn, by the stone's entry id.
-///
-/// Its own design as planned, a changed design or the design it was matched to by title (both
-/// scaled to the recorded width), or a grey box for a deleted design.
-fn mesh_ids_for(
-    layout: &RoughLayout,
-    statuses: &BTreeMap<i64, DesignStatus>,
-) -> BTreeMap<i64, StoneDraw> {
-    let ids: BTreeSet<i64> = layout.stones.iter().map(|stone| stone.entry_id).collect();
-    ids.into_iter()
-        .map(|id| {
-            let draw = match statuses.get(&id) {
-                Some(DesignStatus::Deleted) => StoneDraw::Deleted,
-                Some(DesignStatus::Changed) => StoneDraw::Changed(id),
-                Some(DesignStatus::MatchedByTitle { resolved_entry_id }) => {
-                    StoneDraw::Matched(*resolved_entry_id)
-                }
-                Some(DesignStatus::Unchanged) | None => StoneDraw::Design(id),
-            };
-            (id, draw)
-        })
-        .collect()
+    planned.is_some_and(|planned| {
+        planned.base != model.base
+            || planned.cuts != model.cuts
+            || planned.inclusions != model.inclusions
+    })
 }
 
 /// Shows the model scene. A fit scene still being built is no longer wanted: its ticket is
@@ -493,33 +382,60 @@ fn show_fit(host: &Rc<Host>, index: usize) {
     show_fit_with(host, index, true);
 }
 
+/// The stone of result `index` drawn exactly as its layout holds it: the one being turned by
+/// hand when the scene is built for that turn (`posed` false); `usize::MAX` (no stone) when
+/// none is, and `None` for a normal draw.
+fn turning_stone(
+    axis: &crate::gui::rough_plan::axis::AxisState,
+    index: usize,
+    posed: bool,
+) -> Option<usize> {
+    if posed {
+        return None;
+    }
+    Some(
+        axis.free
+            .as_ref()
+            .filter(|free| free.key.result as usize == index)
+            .map_or(usize::MAX, |free| free.key.stone as usize),
+    )
+}
+
 /// [`show_fit`], with the cutter's box poses applied to the stones or not (a stone being turned
-/// by hand is drawn exactly as the layout holds it).
+/// by hand is drawn exactly as the layout holds it, the others as they are cut).
 fn show_fit_with(host: &Rc<Host>, index: usize, posed: bool) {
     let submitted = {
         let mut guard = host.session.borrow_mut();
         let session = &mut *guard;
-        let (Some(layout), Some(rough)) = (
-            session.run.layouts.get(index),
+        let (Some(picture), Some(layout), Some(rough)) = (
+            Picture::drawn(session, index, turning_stone(&session.axis, index, posed)),
+            session.run.shown.layouts.get(index),
             session.view.rough_mesh.clone(),
         ) else {
             return;
         };
-        let ticket = session.view.begin_build(index);
+        let drawn = picture.layout().clone();
+        // A stone turned by hand asks once for every move, and those builds do not retire each
+        // other.
+        let ticket = if posed {
+            session.view.begin_build(index, picture)
+        } else {
+            session.view.begin_turn_build(index, picture)
+        };
         let request = BuildRequest {
             ticket,
-            epoch: session.view.plan_epoch,
-            layout: drawn_layout(&session.overrides, index, layout, posed),
+            plan: session.view.plan,
+            layout: drawn,
             rough,
-            titles: session.run.titles.clone(),
-            mesh_ids: mesh_ids_for(layout, &session.run.statuses),
-            colour: colour_job_with_poses(&session.overrides, index),
+            titles: session.run.shown.titles.clone(),
+            mesh_ids: stone_draws(layout, &session.run.shown.statuses),
+            colour: colour_job_for(&session.run.shown),
         };
         session
             .view
             .runtime
             .as_ref()
-            .is_some_and(|runtime| runtime.builder.submit(request))
+            .is_some_and(|runtime| runtime.builder.submit(request).is_ok())
     };
     push_busy(host);
     if !submitted {
@@ -530,34 +446,68 @@ fn show_fit_with(host: &Rc<Host>, index: usize, posed: bool) {
 /// A result is selected in the window: its scene is shown (built, or kept from before).
 ///
 /// Its highlight is cleared unless it was the selected one already. A negative index is the
-/// "Rough" side of the view switch: no result is selected and the model is shown.
-fn select_result(host: &Rc<Host>, index: i32) {
+/// "Rough" side of the view switch: no result is selected and the model is shown. Returns
+/// whether a result was newly selected.
+fn select_result(host: &Rc<Host>, index: i32) -> bool {
     if index < 0 {
         deselect_result(host);
-        return;
+        return false;
     }
-    let count = host.session.borrow().run.layouts.len();
+    let count = host.session.borrow().run.shown.layouts.len();
     let Some(result) = result_index(index, count) else {
-        return;
+        return false;
     };
     let model = host.window.global::<RoughPlanModel>();
+    let newly = newly_selected_result(count, model.get_selected_result(), index);
     model.set_selected_group(group_after_select(
         model.get_selected_result(),
         index,
         model.get_selected_group(),
     ));
     model.set_selected_result(index);
-    let step = host.session.borrow_mut().view.select(result);
+    if let Some(step) = select_step(host, result) {
+        take_step(host, result, step);
+    }
+    axis::sync(host);
+    newly
+}
+
+/// What the selection of layout `result`, as it is drawn now, asks of the view; `None` when
+/// there is no such layout.
+fn select_step(host: &Rc<Host>, result: usize) -> Option<SelectStep> {
+    let mut guard = host.session.borrow_mut();
+    let session = &mut *guard;
+    let picture = Picture::of(session, result)?;
+    Some(session.view.select(result, &picture))
+}
+
+/// Does what [`select_step`] asked for.
+fn take_step(host: &Rc<Host>, result: usize, step: SelectStep) {
     match step {
         SelectStep::Idle => {}
         SelectStep::Redraw | SelectStep::ShowKept => {
             push_busy(host);
-            model.set_view_mode(1);
+            host.window.global::<RoughPlanModel>().set_view_mode(1);
             request_render(host);
         }
         SelectStep::Build => show_fit(host, result),
     }
-    axis::sync(host);
+}
+
+/// Draws the selected layout and the thumbnails again where what they are drawn from changed.
+pub(in crate::gui::rough_plan) fn redraw_changed(host: &Rc<Host>) {
+    let count = host.session.borrow().run.shown.layouts.len();
+    let selected = result_index(
+        host.window.global::<RoughPlanModel>().get_selected_result(),
+        count,
+    );
+    if let Some(index) = selected
+        && let Some(step) = select_step(host, index)
+        && step != SelectStep::Redraw
+    {
+        take_step(host, index, step);
+    }
+    start_thumbnails(host);
 }
 
 /// No result is selected any more: the model is shown.
@@ -569,16 +519,33 @@ fn deselect_result(host: &Rc<Host>) {
     axis::sync(host);
 }
 
+/// Whether the view shows result `result` already: it is the `selected` one and the scene the
+/// view holds is its own. After a drawing that failed it holds none.
+fn shows_result(host: &Rc<Host>, selected: i32, result: i32) -> bool {
+    selected == result
+        && usize::try_from(result)
+            .is_ok_and(|result| host.session.borrow().view.fit_result == Some(result))
+}
+
 /// A design row of a result is clicked: its stones are outlined, and a second click on the
-/// same row clears the outline.
-fn select_group(host: &Rc<Host>, result: i32, group: i32) {
-    select_result(host, result);
+/// same row clears the outline. A row the shown results do not have changes nothing. Returns
+/// whether a design row was newly selected.
+fn select_group(host: &Rc<Host>, result: i32, group: i32) -> bool {
     let model = host.window.global::<RoughPlanModel>();
-    model.set_selected_group(toggled_group(model.get_selected_group(), group));
+    let selected = (model.get_selected_result(), model.get_selected_group());
+    let next = design_click(&host.session.borrow().run.shown.layouts, selected, result, group);
+    let Some(next) = next else {
+        return false;
+    };
+    if !shows_result(host, selected.0, result) {
+        select_result(host, result);
+    }
+    model.set_selected_group(next);
     if !host.session.borrow().view.building {
         request_render(host);
     }
     axis::sync(host);
+    next >= 0
 }
 
 /// Leaves the result view for the model view when the model was edited away from the one
@@ -586,7 +553,7 @@ fn select_group(host: &Rc<Host>, result: i32, group: i32) {
 fn leave_result_if_edited(host: &Rc<Host>) {
     let edited = {
         let session = host.session.borrow();
-        edited_since_plan(session.run.plan_model.as_ref(), &session.model)
+        edited_since_plan(session.run.shown.plan_model.as_ref(), &session.history.model)
     };
     if edited {
         let model = host.window.global::<RoughPlanModel>();
@@ -599,7 +566,7 @@ fn leave_result_if_edited(host: &Rc<Host>) {
 
 /// Whether a result of the plan is selected.
 fn showing_result(host: &Rc<Host>) -> bool {
-    let count = host.session.borrow().run.layouts.len();
+    let count = host.session.borrow().run.shown.layouts.len();
     result_index(
         host.window.global::<RoughPlanModel>().get_selected_result(),
         count,
@@ -614,78 +581,104 @@ fn showing_result(host: &Rc<Host>) -> bool {
 /// of the selected cut is a render option, not part of the scene.
 pub(super) fn model_changed(host: &Rc<Host>) {
     scan::sync(host);
-    let (edited, reuse) = {
+    let edited = {
         let mut guard = host.session.borrow_mut();
         let session = &mut *guard;
-        let edited = session.view.last_model.as_ref() != Some(&session.model);
+        let edited = session.view.last_model.as_ref() != Some(&session.history.model);
         if edited {
-            session.view.last_model = Some(session.model.clone());
+            session.view.last_model = Some(session.history.model.clone());
         }
-        let reuse = !edited && session.view.model_scene.is_some() && session.model_mesh.is_some();
-        (edited, reuse)
+        edited
     };
     if edited {
         leave_result_if_edited(host);
     }
-    if !reuse {
-        let scene = {
-            let session = host.session.borrow();
-            session.model_mesh.as_ref().map(|mesh| {
-                Arc::new(Scene::new(SceneKind::Model(
-                    ModelScene::new(mesh, &session.model)
-                        .with_inclusions(&session.model_inclusions, &session.model),
-                )))
-            })
-        };
-        host.session.borrow_mut().view.model_scene = scene;
+    let layout_selected = showing_result(host);
+    let step = {
+        let mut guard = host.session.borrow_mut();
+        let session = &mut *guard;
+        let step = session.view.model_step(
+            &session.history.model,
+            session.model_mesh.is_some(),
+            layout_selected,
+        );
+        if step != ModelStep::Build {
+            session
+                .view
+                .retire_other_model_build(&session.history.model);
+        }
+        step
+    };
+    match step {
+        ModelStep::ShowKept => show_model(host),
+        ModelStep::Stay => {}
+        // The scene is built on the thread "rough-view-model"; until it arrives the previous
+        // one stays on screen, and `model_scene_ready` shows the new one.
+        ModelStep::Build => {
+            if !start_model_build(host) && !showing_result(host) {
+                show_model(host);
+            }
+        }
     }
-    if !showing_result(host) {
+}
+
+/// Asks the thread "rough-view-model" for the model scene of the session's model. Returns whether a build is
+/// under way; without a mesh the model scene is dropped, and a thread that cannot take the
+/// request counts as a failed build.
+fn start_model_build(host: &Rc<Host>) -> bool {
+    let submitted = {
+        let mut guard = host.session.borrow_mut();
+        let session = &mut *guard;
+        let Some(mesh) = session.model_mesh.clone() else {
+            session.view.drop_model_scene();
+            return false;
+        };
+        let Some(ticket) = session.view.begin_model_build(&session.history.model) else {
+            return true;
+        };
+        let request = ModelBuild {
+            ticket,
+            mesh,
+            inclusions: Arc::clone(&session.model_inclusions),
+            model: session.history.model.clone(),
+        };
+        let submitted = session
+            .view
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.models.submit(request).is_ok());
+        if !submitted {
+            session.view.fail_model_build(ticket);
+        }
+        submitted
+    };
+    if !submitted {
+        tell_undrawn(host, Undrawn::RoughScene);
+    }
+    submitted
+}
+
+/// A finished model scene arrives from the thread "rough-view-model": kept, and shown unless a result is.
+fn model_scene_ready(host: &Rc<Host>, ticket: u64, scene: Arc<Scene>) {
+    let current = host
+        .session
+        .borrow_mut()
+        .view
+        .finish_model_build(ticket, scene);
+    if current && !showing_result(host) {
         show_model(host);
     }
 }
 
-/// Starts the thumbnails of the shown results, or stops the running batch when there are
-/// none.
-fn start_thumbnails(host: &Rc<Host>) {
-    let pending = {
-        let mut guard = host.session.borrow_mut();
-        let session = &mut *guard;
-        session.view.thumbnail_generation += 1;
-        let generation = session.view.thumbnail_generation;
-        let run = &session.run;
-        let Some(runtime) = &session.view.runtime else {
-            return;
-        };
-        match &session.view.rough_mesh {
-            Some(rough) if !run.layouts.is_empty() => {
-                // A dead thumbnail thread must not leave the skeleton rows waiting.
-                runtime.thumbnails.start(ThumbnailBatch {
-                    generation,
-                    epoch: session.view.plan_epoch,
-                    rough: Arc::clone(rough),
-                    titles: run.titles.clone(),
-                    // Each layout's index is needed for its colour job.
-                    items: run
-                        .layouts
-                        .iter()
-                        .enumerate()
-                        .map(|(index, layout)| ThumbnailItem {
-                            layout: drawn_layout(&session.overrides, index, layout, true),
-                            mesh_ids: mesh_ids_for(layout, &run.statuses),
-                            colour: colour_job_with_poses(&session.overrides, index),
-                        })
-                        .collect(),
-                })
-            }
-            _ => {
-                runtime.thumbnails.cancel(generation);
-                false
-            }
+/// The thread "rough-view-model" panicked on model build `ticket`: there is no picture of this rough, so
+/// none is shown unless a layout is selected.
+fn model_scene_failed(host: &Rc<Host>, ticket: u64) {
+    if host.session.borrow_mut().view.fail_model_build(ticket) {
+        tell_undrawn(host, Undrawn::RoughScene);
+        if !showing_result(host) {
+            show_model(host);
         }
-    };
-    host.window
-        .global::<RoughPlanModel>()
-        .set_thumbnails_pending(pending);
+    }
 }
 
 /// The results changed: a plan finished, a saved plan was loaded, or the list was cleared.
@@ -694,33 +687,43 @@ fn start_thumbnails(host: &Rc<Host>) {
 /// that all its scenes and thumbnails share (built by the first worker that needs it). The
 /// selection is checked, the view shows it, and the thumbnails restart. The design meshes are
 /// kept: a worker checks them against the library once for the new plan and drops those whose
-/// design was edited.
-pub(super) fn results_changed(host: &Rc<Host>) {
-    // The rough colour of the plan, if it has one, is read before the scenes and thumbnails of
-    // the new results are asked for.
+/// design was edited. `group` is the design row that ends up selected: -1 for a new list.
+pub(super) fn results_changed(host: &Rc<Host>, group: i32) {
+    // Asks for the rough color of the plan the new results belong to; the scenes and
+    // thumbnails are drawn with what the list holds until the answer is in.
     super::zoning_hooks::refresh(host);
     {
         let mut guard = host.session.borrow_mut();
         let session = &mut *guard;
-        session.view.results_replaced();
+        let designs =
+            local_design_ids(&session.run.shown.layouts, &session.run.shown.statuses).len();
+        session.view.results_replaced(designs);
         session.view.rough_mesh = session
             .run
+            .shown
             .plan_model
             .clone()
             .map(|model| Arc::new(RoughMesh::new(model)));
     }
-    let count = host.session.borrow().run.layouts.len();
+    let count = host.session.borrow().run.shown.layouts.len();
     let model = host.window.global::<RoughPlanModel>();
     let selected = result_index(model.get_selected_result(), count);
     if selected.is_none() {
         model.set_selected_result(-1);
     }
-    model.set_selected_group(-1);
+    model.set_selected_group(if selected.is_some() { group } else { -1 });
     match selected {
         Some(index) => show_fit(host, index),
         None => show_model(host),
     }
     start_thumbnails(host);
+    axis::sync(host);
+}
+
+/// The list is the same and its picture may have changed: what differs is drawn again, the
+/// selection stays.
+pub(super) fn redraw_results(host: &Rc<Host>) {
+    redraw_changed(host);
     axis::sync(host);
 }
 
@@ -731,143 +734,7 @@ fn cut_selected(host: &Rc<Host>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma_cut_core::rough_plan::{
-        Axis, CutOrder, CutPlan, PlacedStone, RoughBase, RoughCut, StonePose,
-    };
+mod tests;
 
-    fn layout_of(ids: &[i64]) -> RoughLayout {
-        let stones = ids
-            .iter()
-            .map(|&entry_id| PlacedStone {
-                entry_id,
-                piece_origin_mm: [0.0; 3],
-                piece_size_mm: [1.0; 3],
-                stone_size_mm: [1.0; 3],
-                table_axis: Axis::Y,
-                carat: 0.1,
-                volume_mm3: 1.0,
-                pose: StonePose {
-                    center_mm: [0.5; 3],
-                    axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                    mm_per_unit: 1.0,
-                },
-            })
-            .collect();
-        RoughLayout {
-            cut_order: CutOrder::Xyz,
-            stones,
-            cut_plan: CutPlan { slabs: Vec::new() },
-            total_carat: 0.1,
-            total_volume_mm3: 1.0,
-            yield_fraction: 0.1,
-            exact_fit: false,
-        }
-    }
-
-    #[test]
-    fn frames_follow_the_view_size_the_display_scale_and_the_drag_rule() {
-        assert_eq!(frame_size((800.0, 560.0), 1.0, false), (800, 560));
-        assert_eq!(frame_size((800.0, 560.0), 1.0, true), (400, 280));
-        assert_eq!(frame_size((800.0, 560.0), 1.5, false), (1200, 840));
-        // A large display is capped on its longer side.
-        assert_eq!(frame_size((1000.0, 700.0), 2.0, false), (1600, 1120));
-        assert_eq!(frame_size((1000.0, 700.0), 2.0, true), (800, 560));
-        // Not laid out yet, or a degenerate area.
-        assert_eq!(frame_size((0.0, 0.0), 1.0, false), (0, 0));
-        assert_eq!(frame_size((100.0, -3.0), 1.0, false), (0, 0));
-        assert_eq!(frame_size((f32::NAN, 100.0), 1.0, false), (0, 0));
-    }
-
-    #[test]
-    fn a_stone_is_drawn_by_the_standing_of_its_design() {
-        let layout = layout_of(&[4, 4, 9, 12, 15]);
-        let statuses = BTreeMap::from([
-            (9, DesignStatus::Deleted),
-            (
-                12,
-                DesignStatus::MatchedByTitle {
-                    resolved_entry_id: 77,
-                },
-            ),
-            (4, DesignStatus::Changed),
-            (15, DesignStatus::Unchanged),
-        ]);
-        let ids = mesh_ids_for(&layout, &statuses);
-        assert_eq!(
-            ids,
-            BTreeMap::from([
-                (4, StoneDraw::Changed(4)),
-                (9, StoneDraw::Deleted),
-                (12, StoneDraw::Matched(77)),
-                (15, StoneDraw::Design(15)),
-            ])
-        );
-        assert_eq!(
-            mesh_ids_for(&layout, &BTreeMap::new()),
-            BTreeMap::from([
-                (4, StoneDraw::Design(4)),
-                (9, StoneDraw::Design(9)),
-                (12, StoneDraw::Design(12)),
-                (15, StoneDraw::Design(15)),
-            ])
-        );
-    }
-
-    #[test]
-    fn a_result_index_must_name_one_of_the_results() {
-        assert_eq!(result_index(0, 3), Some(0));
-        assert_eq!(result_index(2, 3), Some(2));
-        assert_eq!(result_index(3, 3), None, "one past the last result");
-        assert_eq!(result_index(-1, 3), None, "nothing selected");
-        assert_eq!(result_index(0, 0), None, "no results at all");
-        assert_eq!(result_index(i32::MAX, 10), None);
-    }
-
-    #[test]
-    fn a_design_outline_belongs_to_the_result_it_was_picked_in() {
-        // Picking the selected result again keeps the outline; another result drops it.
-        assert_eq!(group_after_select(4, 4, 2), 2);
-        assert_eq!(group_after_select(4, 5, 2), -1);
-        assert_eq!(group_after_select(-1, 0, 1), -1, "from no selection");
-        assert_eq!(group_after_select(4, 4, -1), -1, "no outline stays none");
-    }
-
-    #[test]
-    fn a_second_click_on_a_group_row_clears_its_outline() {
-        assert_eq!(toggled_group(-1, 2), 2);
-        assert_eq!(toggled_group(2, 2), -1);
-        assert_eq!(toggled_group(1, 2), 2, "another row moves the outline");
-    }
-
-    #[test]
-    fn only_a_changed_model_leaves_the_planned_results() {
-        let planned = RoughModel::new(
-            RoughBase::Block {
-                x_mm: 10.0,
-                y_mm: 8.0,
-                z_mm: 6.0,
-            },
-            Vec::new(),
-        );
-        let mut edited = planned.clone();
-        edited.cuts.push(RoughCut::Face {
-            normal: [0.0, 1.0, 0.0],
-            depth_mm: 1.0,
-        });
-        assert!(!edited_since_plan(Some(&planned), &planned.clone()));
-        assert!(edited_since_plan(Some(&planned), &edited));
-        assert!(
-            !edited_since_plan(None, &edited),
-            "no plan, nothing to leave"
-        );
-    }
-
-    #[test]
-    fn a_new_view_state_starts_at_the_reset_pose_with_nothing_shown() {
-        let view = ViewState::default();
-        assert_eq!(view.pose, render::reset_pose(1.5));
-        assert!(view.scene.is_none() && view.runtime.is_none());
-    }
-}
+#[cfg(test)]
+mod tests_frames;

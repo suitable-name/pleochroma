@@ -1,4 +1,5 @@
 import { Slider } from "std-widgets.slint";
+import { TipBox } from "tip_box.slint";
 import { Theme } from "../theme.slint";
 import { FacetingMachineModel } from "../models/faceting_machine.slint";
 import { SegmentPill } from "pill_button.slint";
@@ -13,6 +14,7 @@ component MachineSlider inherits VerticalLayout {
     in property <string> accessible;
     in property <float> minimum;
     in property <float> maximum;
+    in property <float> step: 1.0;
     in-out property <float> value;
     callback moved();
 
@@ -22,12 +24,17 @@ component MachineSlider inherits VerticalLayout {
         SettingLabel { text: root.label; hint: root.hint; }
         Text { text: root.value_text; font-size: 10px; font-weight: 700; color: Theme.accent-cyan; }
     }
-    Slider {
-        minimum: root.minimum;
-        maximum: root.maximum;
-        accessible-label: root.accessible;
-        value <=> root.value;
-        changed(val) => { root.moved(); }
+    slider_tip := TipBox {
+        hint: root.hint;
+        Slider {
+            minimum: root.minimum;
+            maximum: root.maximum;
+            step: root.step;
+            accessible-label: root.accessible;
+            accessible-description: slider_tip.said;
+            value <=> root.value;
+            changed(val) => { root.moved(); }
+        }
     }
 }
 
@@ -45,7 +52,14 @@ component MachineSlider inherits VerticalLayout {
 export component FacetingMachineSection inherits VerticalLayout {
     spacing: 6px;
 
-    property <bool> centred: FacetingMachineModel.mast_distance_mm == 0;
+    // The Mast Position slider stays once the mast is to the side, so a keyboard walk through
+    // zero keeps its focus.
+    property <bool> centred: FacetingMachineModel.mast_distance_mm == 0 && !FacetingMachineModel.mast_aside;
+    // The arm's line passes over the lap.
+    property <float> mast_reach: min(150.0, FacetingMachineModel.lap_radius_mm);
+
+    // A new section shows a mast at zero as the centered arm.
+    init => { FacetingMachineModel.mast_aside = false; }
 
     Text {
         text: "Where the polishing scratches point. The scratches run along the lap's turning direction at the spot where the stone touches it, and the stone travels across the lap, so they fan out. The last polishing pass decides them. This is your machine's setting; it is not saved in a design.";
@@ -139,6 +153,7 @@ export component FacetingMachineSection inherits VerticalLayout {
             hint: "The dop arm lines up with the lap center, so the scratches run parallel to the girdle (plus the Arm Offset). The usual choice for a plain machine.";
             selected: root.centred;
             picked => {
+                FacetingMachineModel.mast_aside = false;
                 FacetingMachineModel.mast_distance_mm = 0.0;
                 FacetingMachineModel.value_changed();
             }
@@ -149,6 +164,7 @@ export component FacetingMachineSection inherits VerticalLayout {
             selected: !root.centred;
             picked => {
                 if root.centred {
+                    FacetingMachineModel.mast_aside = true;
                     FacetingMachineModel.mast_distance_mm = FacetingMachineModel.lap_radius_mm * 0.3;
                     FacetingMachineModel.value_changed();
                 }
@@ -163,6 +179,7 @@ export component FacetingMachineSection inherits VerticalLayout {
         accessible: "Arm Offset in Degrees";
         minimum: -45.0;
         maximum: 45.0;
+        step: 0.1;
         value <=> FacetingMachineModel.arm_offset_deg;
         moved => { FacetingMachineModel.value_changed(); }
     }
@@ -181,10 +198,13 @@ export component FacetingMachineSection inherits VerticalLayout {
         hint: "How far the line of the dop arm runs from the lap center, in millimeters. Negative puts the mast on the other side of the center.";
         value_text: Math.round(FacetingMachineModel.mast_distance_mm) + " mm";
         accessible: "Mast Position in Millimeters";
-        minimum: -150.0;
-        maximum: 150.0;
+        minimum: -root.mast_reach;
+        maximum: root.mast_reach;
         value <=> FacetingMachineModel.mast_distance_mm;
-        moved => { FacetingMachineModel.value_changed(); }
+        moved => {
+            FacetingMachineModel.mast_aside = true;
+            FacetingMachineModel.value_changed();
+        }
     }
 
     VerticalLayout {
@@ -231,7 +251,11 @@ export component FacetingMachineSection inherits VerticalLayout {
             minimum: 0.0;
             maximum: FacetingMachineModel.lap_radius_mm;
             value <=> FacetingMachineModel.sweep_inner_mm;
-            moved => { FacetingMachineModel.value_changed(); }
+            // The two radii push each other. Rust reads both, so the other one is written first.
+            moved => {
+                FacetingMachineModel.sweep_outer_mm = max(FacetingMachineModel.sweep_outer_mm, FacetingMachineModel.sweep_inner_mm);
+                FacetingMachineModel.value_changed();
+            }
         }
         MachineSlider {
             label: "Outer Radius";
@@ -241,7 +265,10 @@ export component FacetingMachineSection inherits VerticalLayout {
             minimum: 0.0;
             maximum: FacetingMachineModel.lap_radius_mm;
             value <=> FacetingMachineModel.sweep_outer_mm;
-            moved => { FacetingMachineModel.value_changed(); }
+            moved => {
+                FacetingMachineModel.sweep_inner_mm = min(FacetingMachineModel.sweep_inner_mm, FacetingMachineModel.sweep_outer_mm);
+                FacetingMachineModel.value_changed();
+            }
         }
     }
 

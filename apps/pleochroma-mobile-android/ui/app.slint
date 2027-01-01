@@ -36,6 +36,7 @@ import { NewDesignPage } from "design/new_design_page.slint";
 import { ViewportModel } from "design/viewport/viewport_model.slint";
 import { TiersModel, TierRowData, TierChipData, AnglePresetData } from "design/tiers/tiers_model.slint";
 import { PropsModel, MaterialItem, LightingItem, WarningItem, ProportionItem, CurveItem, TickItem, ColorPairItem, LineItem } from "design/props/props_model.slint";
+import { PleoFigure } from "@pleochroma-kit/shared/figures.slint";
 import { CutModel, CutRowData } from "cut/cut_model.slint";
 import { CuttingModeScreen } from "cut/cutting_mode.slint";
 import { RenderModel } from "design/render/render_model.slint";
@@ -55,6 +56,9 @@ export { Developer, LogRow, ProbeGroupRow }
 export { TiersModel, TierRowData, TierChipData, AnglePresetData }
 export { PropsModel, MaterialItem, LightingItem, WarningItem, ProportionItem, CurveItem, TickItem, ColorPairItem, LineItem }
 export { CutModel, CutRowData }
+// The figures card's row, under the kit's own struct name so the generated Rust type is
+// `PleoFigure`.
+export { PleoFigure }
 
 export component AppWindow inherits Window {
     // Used by the desktop preview only; Android gives the window the screen's size.
@@ -233,6 +237,8 @@ export component AppWindow inherits Window {
         Toast {
             text: Shell.toast-text;
             shown: Shell.toast-visible;
+            can-undo: Shell.toast-can-undo;
+            undo => { Shell.toast-undo(); }
             width: min(pages.width - 2 * Theme.space-lg, 560px);
             x: pages.x + (pages.width - self.width) / 2;
             y: root.compact ? root.height - root.bar-height - self.height - Theme.space-md : root.height - Shell.inset-bottom - self.height - Theme.space-lg;

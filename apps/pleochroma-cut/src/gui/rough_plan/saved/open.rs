@@ -3,36 +3,58 @@
 //! since.
 //!
 //! Reading the plan and checking its designs happen on a worker thread ([`prepare_open`]);
-//! [`apply_opened`] then runs on the UI thread and fills the window in a fixed order:
-//! form fields, the model (one undo step), the results, the banner.
+//! [`apply_opened`] then runs on the UI thread and asks for the plan's rows. When they are
+//! ready, the model (one undo step) and the result list are put into the session in one step
+//! ([`OpenInstall::install`]), and the window follows in a fixed order: the rows, the form
+//! fields, the banner.
 //!
 //! Results on screen that were never saved are not replaced without asking: opening goes
 //! through `guard_unsaved_results`.
 
 use super::{
-    LoadedFingerprints, PendingBanner, RESULTS_TAB_LAYOUTS,
-    dto::{DesignShape, SavedDesignDto},
+    LoadedFingerprints, RESULTS_TAB_LAYOUTS,
+    atomic::PlanRow,
     format::{LoadedPlan, parse_and_validate_plan},
-    naming::format_unix_date,
-    show_error, show_status, show_warning, spawn_task,
-    staleness::{Staleness, rekey_statuses, remap_of, resolve_designs},
+    library_view::DatabaseLibrary,
+    read_library, reason, show_error, show_status, show_warning,
+    source::SourceBinding,
+    spawn_task,
+    staleness::{Staleness, resolve_designs},
     stone_choices::load_stone_choices,
-    store,
 };
 use crate::{
     RoughPlanModel,
-    gui::rough_plan::{
-        editing,
-        format::to_i32,
-        host::Host,
-        mesh_task,
-        run::{ResultsSource, ShownLayouts, guard_unsaved_results, show_layouts},
+    gui::{
+        rough_colour::{
+            preview::PoseOption,
+            store::{PoseChoices, load_pose_choices},
+        },
+        rough_plan::{
+            carat, editing,
+            format::to_i32,
+            host::Host,
+            mesh_task,
+            plan_color::PlanColor,
+            run::{
+                ListKind, PoseSnapshot, ResultsSource, RowsBasis, ShownLayouts, ShownPlan,
+                guard_unsaved_results, show_layouts,
+            },
+            session::Session,
+            settle::settle_or_answer,
+        },
     },
 };
-use pleochroma_cut_core::rough_plan::{RoughLayout, orientation::PlanSettingsOverrides};
+use pleochroma_cut_core::rough_plan::orientation::PlanSettingsOverrides;
+use pleochroma_editor::rough_planner::saved_texts::{
+    PLAN_RUNNING_MESSAGE, gravity_note, recorded_designs,
+};
 use pleochroma_vault::db::sqlite::Database;
 use slint::ComponentHandle;
-use std::{collections::BTreeMap, rc::Rc, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 /// A stored plan that was read, validated and checked against the library.
 pub(super) struct OpenedPlan {
@@ -46,6 +68,14 @@ pub(super) struct OpenedPlan {
     pub(super) plan: LoadedPlan,
     /// The state of its designs in the library.
     pub(super) staleness: Staleness,
+    /// The stored row the plan was read from.
+    pub(super) source_row: PlanRow,
+    pub(super) source_vault: std::sync::Arc<crate::gui::vault_write::VaultIdentity>,
+    /// The pose choices the color wizard stored for the plan: a different origin from
+    /// the planner's own choices in `plan.overrides`.
+    pub(super) wizard_poses: PoseChoices,
+    /// The stored Stone Orientation of the plan.
+    pub(super) wizard_option: PoseOption,
 }
 
 /// Checks the designs of `plan` against the library (worker thread).
@@ -53,7 +83,7 @@ pub(super) fn check_staleness(
     db: &Mutex<Database>,
     plan: &LoadedPlan,
 ) -> Result<Staleness, String> {
-    resolve_designs(db, &plan.designs, plan.library_id)
+    resolve_designs(&DatabaseLibrary(db), &plan.designs, plan.library_id)
 }
 
 /// The warning for a stored plan whose recorded schema version is not the one its text
@@ -68,38 +98,63 @@ fn version_note(recorded: u32, declared: u32) -> Option<String> {
 
 /// Reads stored plan `plan_id` and checks it (worker thread).
 pub(super) fn prepare_open(db: &Mutex<Database>, plan_id: i64) -> Result<OpenedPlan, String> {
-    let stored = store::load_saved(db, plan_id)?;
-    let mut plan = parse_and_validate_plan(&stored.payload)
-        .map_err(|e| format!("The saved plan \"{}\" cannot be opened: {e}", stored.name))?;
-    // The cutter's stone choices (box poses, free poses, locks, Reasons) are in the library beside
-    // the plan, not in its payload.
-    {
+    let source_vault = {
         let database = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        plan.overrides
-            .stones
-            .extend(load_stone_choices(&database, plan_id)?);
-    }
+        let identity = crate::gui::vault_write::VaultIdentity::of(&database)
+            .map_err(|error| reason(&error))?;
+        drop(database);
+        identity
+    };
+    let (stored, choices, wizard_poses, best_color) = read_library(db, |library| {
+        let stored = library
+            .get_saved_rough_plan(plan_id)
+            .map_err(|error| reason(&error))?
+            .map(PlanRow::from)
+            .ok_or("The saved plan was removed")?;
+        let choices = load_stone_choices(library, plan_id)?;
+        let wizard_poses =
+            load_pose_choices(library, plan_id).map_err(|error| reason(&error))?;
+        let best_color = library
+            .plan_best_color(plan_id)
+            .map_err(|error| reason(&error))?;
+        Ok((stored, choices, wizard_poses, best_color))
+    })?;
+    let mut plan = parse_and_validate_plan(&stored.payload).map_err(|e| {
+        format!(
+            "The saved plan \"{}\" cannot be opened: {e}",
+            stored.name
+        )
+    })?;
+    plan.overrides.stones.extend(choices);
+    let (poses, rich) = super::axis::split_stone_choices(&plan.overrides.stones);
+    super::axis::check_stone_choices(&[], &rich, &plan.layouts)?;
+    super::sections::check_poses(&poses, &plan.layouts)?;
     let mut staleness = check_staleness(db, &plan)?;
     staleness
         .warnings
-        .extend(version_note(stored.payload_version, plan.version));
+        .extend(version_note(stored.version, plan.version));
     Ok(OpenedPlan {
         plan_id,
-        name: stored.name,
-        created_at: stored.created_at,
+        name: stored.name.clone(),
+        created_at: stored.created,
         plan,
         staleness,
+        source_row: stored,
+        source_vault,
+        wizard_poses,
+        wizard_option: if best_color {
+            PoseOption::BestColour
+        } else {
+            PoseOption::Keep
+        },
     })
 }
-
-/// Shown when an open or import meets a running plan.
-pub(super) const PLAN_RUNNING_MESSAGE: &str =
-    "Wait for the running plan to finish, or cancel it, first.";
 
 /// Starts an open or import: refuses while a plan runs (the results would be replaced
 /// under it) and returns the sequence number the answer must still match. A mesh that is
 /// still being read or scaled in the background is dropped: the plan brings its own rough.
-pub(super) fn begin_open(host: &Host) -> Option<u64> {
+/// `plan` is the stored plan asked for, `None` for an import.
+pub(super) fn begin_open(host: &Host, plan: Option<i64>) -> Option<u64> {
     if host.window.global::<RoughPlanModel>().get_running() {
         show_error(host, PLAN_RUNNING_MESSAGE);
         return None;
@@ -107,29 +162,34 @@ pub(super) fn begin_open(host: &Host) -> Option<u64> {
     mesh_task::cancel(host);
     let mut session = host.session.borrow_mut();
     session.saved.open_seq += 1;
+    session.saved.opening = plan;
     Some(session.saved.open_seq)
 }
 
 /// `RoughPlanModel.open_saved`: opens the plan, after asking whether to replace results
 /// that were not saved.
 pub(super) fn open_saved(host: &Rc<Host>, plan_id: i64) {
+    if !settle_or_answer(host) {
+        return;
+    }
     guard_unsaved_results(host, move |host| start_open(host, plan_id));
 }
 
 /// Reads plan `plan_id` on a worker thread and shows it when it is ready.
 fn start_open(host: &Rc<Host>, plan_id: i64) {
-    let Some(seq) = begin_open(host) else {
+    let Some(seq) = begin_open(host, Some(plan_id)) else {
         return;
     };
     show_error(host, "");
     spawn_task(
         host,
+        "The saved plan could not be opened",
         move |db| prepare_open(db, plan_id),
         move |host, result| finish_open(host, seq, result),
     );
 }
 
-/// The UI-thread end of an open or import.
+/// The UI-thread end of an open.
 pub(super) fn finish_open(host: &Rc<Host>, seq: u64, result: Result<OpenedPlan, String>) {
     if host.session.borrow().saved.open_seq != seq {
         return;
@@ -141,7 +201,7 @@ pub(super) fn finish_open(host: &Rc<Host>, seq: u64, result: Result<OpenedPlan, 
         return;
     }
     match result {
-        Ok(opened) => apply_opened(host, opened),
+        Ok(opened) => apply_opened(host, seq, opened),
         Err(message) => show_error(host, &message),
     }
 }
@@ -156,15 +216,15 @@ fn fmt_exact(value: f64) -> String {
     }
 }
 
-/// The note for a plan made with another specific gravity than the material list gives its
-/// material: a re-plan weighs the stones with the list's.
-fn gravity_note(material: &str, saved: f64, listed: f64) -> Option<String> {
-    let differs = (saved - listed).abs() > 1e-6 * saved.abs().max(listed.abs());
-    differs.then(|| {
-        format!(
-            "The plan was made with a specific gravity of {saved} for {material}; the material list now gives {listed}, so planning again weighs the stones differently."
-        )
-    })
+/// Puts the weighed carat of a plan being opened into the carat field through `session`
+/// and returns the text written there: the plan's weighed carat in
+/// the shortest exact text, or an empty field when it had none. The window calculated
+/// neither text, so the display mark of the previous model is dropped with the open
+/// ([`carat::mark_field`]): a saved weighing stays a weighing even when it reads the same
+/// as the carat the previous model showed, and an empty field is never taken for one.
+fn open_carat(session: &mut Session, weighed_ct: Option<f64>) -> String {
+    let text = weighed_ct.map_or_else(String::new, fmt_exact);
+    carat::mark_field(session, text, None)
 }
 
 /// Writes the plan's settings (both caps and the losses), weighed carat and candidate source
@@ -179,7 +239,8 @@ fn push_settings(host: &Host, plan: &LoadedPlan) -> Vec<String> {
     model.set_allowance_mm(fmt_exact(settings.allowance_mm).into());
     model.set_skin_mm(fmt_exact(settings.skin_mm).into());
     model.set_min_width_mm(fmt_exact(settings.min_width_mm).into());
-    model.set_weighed_ct(plan.weighed_ct.map_or_else(String::new, fmt_exact).into());
+    let carat_text = open_carat(&mut host.session.borrow_mut(), plan.weighed_ct);
+    carat::write_field(host, &carat_text, None);
     model.set_use_filter(plan.candidate_source.uses_filter());
     let found = host
         .session
@@ -203,193 +264,222 @@ fn push_settings(host: &Host, plan: &LoadedPlan) -> Vec<String> {
     }
 }
 
-/// Moves the stones of designs that were found again under their title to the design
-/// they resolved to.
-fn remap_layouts(mut layouts: Vec<RoughLayout>, remap: &BTreeMap<i64, i64>) -> Vec<RoughLayout> {
-    for layout in &mut layouts {
-        for stone in &mut layout.stones {
-            if let Some(&resolved) = remap.get(&stone.entry_id) {
-                stone.entry_id = resolved;
-            }
+/// The form and saved metadata to install once the opened rows are ready.
+pub(in crate::gui::rough_plan) struct OpenInstall {
+    pub seq: u64,
+    plan_id: i64,
+    name: String,
+    plan: LoadedPlan,
+    notes: Vec<String>,
+    row: Arc<PlanRow>,
+    source_vault: Arc<crate::gui::vault_write::VaultIdentity>,
+}
+
+impl OpenInstall {
+    /// Makes the opened plan the session's plan: its rough and rules and where it came from.
+    /// It takes the session, not the host: nothing may sync the window between these rules and
+    /// the plan's result list, which the caller stores in the same borrow.
+    pub(in crate::gui::rough_plan) fn install(&self, session: &mut Session) {
+        let plan = &self.plan;
+        let (_, shapes) = recorded_designs(&plan.designs);
+        session.history.replace_model_with(
+            plan.model.clone(),
+            plan.overrides.clone(),
+            plan.source_frame,
+        );
+        session.reset_model_view();
+        session.history.reset_stone_choices(&plan.overrides.stones);
+        session.history.adopt_local_design_rules(&plan.overrides);
+        session.after_history();
+        session.saved.source = Some(SourceBinding {
+            row: Arc::clone(&self.row),
+            name: self.name.clone(),
+            vault: Arc::clone(&self.source_vault),
+            choices: plan.overrides.stones.clone(),
+            model: plan.model.clone(),
+        });
+        session.saved.loaded = Some(LoadedFingerprints {
+            plan_id: self.plan_id,
+            library_id: plan.library_id,
+            shapes,
+        });
+        session.saved.banner_due = true;
+    }
+
+    /// Tells the window about the plan [`Self::install`] put into the session: the form
+    /// fields, the cut rows and the status line.
+    pub(in crate::gui::rough_plan) fn show(self, host: &Rc<Host>) {
+        let Self {
+            plan, mut notes, ..
+        } = self;
+        notes.extend(push_settings(host, &plan));
+        let model = host.window.global::<RoughPlanModel>();
+        model.set_selected_cut(-1);
+        model.set_model_error("".into());
+        editing::resync(host, true);
+        show_error(host, "");
+        if notes.is_empty() {
+            show_status(host, "");
+        } else {
+            show_warning(host, &notes.join(" "));
         }
     }
-    layouts
 }
 
-/// The stored titles and shapes of the designs, keyed by the entry id the layouts use
-/// after the remap (the first design wins if two end on one id).
-fn design_records(
-    designs: &[SavedDesignDto],
-    remap: &BTreeMap<i64, i64>,
-) -> (BTreeMap<i64, String>, BTreeMap<i64, DesignShape>) {
-    let mut titles = BTreeMap::new();
-    let mut shapes = BTreeMap::new();
-    for design in designs {
-        let id = remap
-            .get(&design.entry_id)
-            .copied()
-            .unwrap_or(design.entry_id);
-        titles.entry(id).or_insert_with(|| design.title.clone());
-        shapes.entry(id).or_insert_with(|| design.shape());
+/// Asks for the opened plan's rows while the current plan remains active.
+fn apply_opened(host: &Rc<Host>, seq: u64, opened: OpenedPlan) {
+    show_layouts(host, opened_list(seq, opened));
+}
+
+/// The line above the layouts of an opened plan with `count` of them.
+pub(super) fn saved_summary(count: usize) -> String {
+    if count == 1 {
+        "1 saved layout".to_owned()
+    } else {
+        format!("{count} saved layouts")
     }
-    (titles, shapes)
 }
 
-/// The line above a loaded plan's results.
-pub(super) fn banner_text(name: &str, created_at: i64) -> String {
-    format!(
-        "Saved plan \"{name}\" \u{b7} {} \u{b7} Re-Plan uses the current model and settings",
-        format_unix_date(created_at)
-    )
-}
-
-/// Fills the window from an opened plan (UI thread).
-fn apply_opened(host: &Rc<Host>, opened: OpenedPlan) {
+/// The result list of an opened plan, with the installation that belongs to it.
+pub(super) fn opened_list(seq: u64, opened: OpenedPlan) -> ShownLayouts {
     let OpenedPlan {
         plan_id,
         name,
         created_at,
-        plan,
+        mut plan,
         staleness,
+        source_row,
+        source_vault,
+        wizard_poses,
+        wizard_option,
     } = opened;
-    let mut notes = staleness.warnings;
-    notes.extend(push_settings(host, &plan));
-
-    let model = host.window.global::<RoughPlanModel>();
-    host.session
-        .borrow_mut()
-        .replace_model_with(plan.model.clone(), plan.overrides.clone());
-    model.set_selected_cut(-1);
-    model.set_model_error("".into());
-    editing::resync(host, true);
-
-    let remap = remap_of(&staleness.statuses);
-    let (titles, shapes) = design_records(&plan.designs, &remap);
-    let statuses = rekey_statuses(staleness.statuses, &remap);
-    let layouts = remap_layouts(plan.layouts, &remap);
-    {
-        let mut session = host.session.borrow_mut();
-        session.saved.loaded = Some(LoadedFingerprints {
+    let poses = PoseSnapshot {
+        planner: plan.overrides.clone(),
+        wizard: wizard_poses,
+    };
+    let (titles, shapes) = recorded_designs(&plan.designs);
+    let statuses = staleness.statuses;
+    let layouts = std::mem::take(&mut plan.layouts);
+    let shown = ShownPlan {
+        base: layouts.clone(),
+        basis: RowsBasis::opened(&poses),
+        rows: Arc::default(),
+        data: None,
+        skipped: 0,
+        summary: saved_summary(layouts.len()),
+        layouts,
+        plan_model: Some(plan.model.clone()),
+        source_frame: plan.source_frame,
+        plan_settings: Some(plan.settings),
+        material_name: plan.material_name.clone(),
+        weighed_ct: plan.weighed_ct,
+        candidate_source: plan.candidate_source,
+        titles,
+        statuses,
+        shapes,
+        source: ResultsSource::Loaded {
             plan_id,
-            library_id: plan.library_id,
-            shapes: shapes.clone(),
-        });
-        // The banner and the closing of the saved list wait for the rows (the results
-        // are built on a worker), so the old results never sit under the new banner.
-        session.saved.pending_banner = Some(PendingBanner {
-            plan_id,
-            text: banner_text(&name, created_at),
-        });
-    }
-    show_layouts(
-        host,
-        ShownLayouts {
-            layouts,
-            plan_model: Some(plan.model),
-            plan_settings: Some(plan.settings),
-            material_name: plan.material_name,
-            weighed_ct: plan.weighed_ct,
-            candidate_source: plan.candidate_source,
-            titles,
-            statuses,
-            shapes,
-            source: ResultsSource::Loaded {
-                plan_id,
-                name,
-                created_at,
-            },
-            // The rules the plan was saved with are the ones its layouts were planned with,
-            // unless the file records the (different) rules they were planned with.
-            plan_overrides: PlanSettingsOverrides {
-                stones: BTreeMap::new(),
-                ..plan.planned_rules.unwrap_or(plan.overrides)
-            },
-            labels: Vec::new(),
-            refreshed: false,
+            name: name.clone(),
+            created_at,
         },
-        Some(show_loaded_banner),
-    );
-    show_error(host, "");
-    if notes.is_empty() {
-        show_status(host, "");
-    } else {
-        show_warning(host, &notes.join(" "));
+        // The rules the plan was saved with are the ones its layouts were planned with,
+        // unless the file records the (different) rules they were planned with.
+        plan_overrides: PlanSettingsOverrides {
+            stones: BTreeMap::new(),
+            ..plan
+                .planned_rules
+                .clone()
+                .unwrap_or_else(|| plan.overrides.clone())
+        },
+        labels: Vec::new(),
+        stopped_at_limit: None,
+        color: PlanColor::opened_with(poses.wizard.clone(), wizard_option),
+    };
+    ShownLayouts {
+        plan: shown,
+        poses: Some(poses),
+        rows_were: None,
+        kind: ListKind::Opened(Box::new(OpenInstall {
+            seq,
+            plan_id,
+            name,
+            plan,
+            notes: staleness.warnings,
+            row: Arc::new(source_row),
+            source_vault,
+        })),
     }
-    // A tutorial step may wait for a saved plan to be opened.
+}
+
+/// A plan saved into a test library and read back, as the list `show_layouts` gets for it: for
+/// the tests of `run::results`, which cannot build an [`OpenInstall`]. `first_stone_pose` other
+/// than 0 stores that box pose for stone 0 of layout 0. Returns the plan's id and the list.
+#[cfg(test)]
+pub(in crate::gui::rough_plan) fn opened_for_test(
+    seq: u64,
+    first_stone_pose: u8,
+) -> (i64, ShownLayouts) {
+    use super::tests_replace::{library_with_designs, save_fresh, stone_choice};
+    let db = library_with_designs();
+    let id = save_fresh(&db, "Plan B");
+    if first_stone_pose != 0 {
+        db.lock()
+            .expect("lock")
+            .set_stone_choice(id, &stone_choice(0, first_stone_pose, false, ""))
+            .expect("the choice is stored");
+    }
+    (
+        id,
+        opened_list(seq, prepare_open(&db, id).expect("the saved plan opens")),
+    )
+}
+
+/// Runs once the rows of an opened plan are on screen: switches the right column back to
+/// the Layouts tab and shows the banner. Does nothing when other results took the place of
+/// the plan's meanwhile.
+pub(in crate::gui::rough_plan) fn show_loaded_banner(host: &Rc<Host>) {
+    let text = {
+        let mut session = host.session.borrow_mut();
+        let due = std::mem::take(&mut session.saved.banner_due);
+        if !due || !matches!(session.run.shown.source, ResultsSource::Loaded { .. }) {
+            return;
+        }
+        session.run.banner()
+    };
+    let model = host.window.global::<RoughPlanModel>();
+    model.set_results_tab(RESULTS_TAB_LAYOUTS);
+    model.set_loaded_banner(text.into());
     crate::gui::tutorial_events::raise_weak(
         &host.main,
         pleochroma_editor::guide::viewing_events::ROUGH_SAVED_PLAN_OPENED,
     );
 }
 
-/// Runs once the rows of an opened plan are on screen: switches the right column back to
-/// the Layouts tab and shows the banner. Does nothing when other results took the place of
-/// the plan's meanwhile.
-fn show_loaded_banner(host: &Rc<Host>) {
-    let text = {
-        let mut session = host.session.borrow_mut();
-        let shown = match (&session.saved.pending_banner, &session.run.source) {
-            (Some(pending), ResultsSource::Loaded { plan_id, .. }) => pending.plan_id == *plan_id,
-            _ => false,
-        };
-        if !shown {
-            return;
-        }
-        let Some(pending) = session.saved.pending_banner.take() else {
-            return;
-        };
-        pending.text
-    };
-    let model = host.window.global::<RoughPlanModel>();
-    model.set_results_tab(RESULTS_TAB_LAYOUTS);
-    model.set_loaded_banner(text.into());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma_cut_core::rough_plan::{Axis, CutOrder, CutPlan, PlacedStone, fit::StonePose};
-
-    fn stone(entry_id: i64) -> PlacedStone {
-        PlacedStone {
-            entry_id,
-            piece_origin_mm: [0.0; 3],
-            piece_size_mm: [1.0; 3],
-            stone_size_mm: [1.0; 3],
-            table_axis: Axis::Y,
-            carat: 0.1,
-            volume_mm3: 1.0,
-            pose: StonePose {
-                center_mm: [0.5; 3],
-                axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                mm_per_unit: 1.0,
-            },
-        }
-    }
-
     #[test]
-    fn stones_of_title_matched_designs_move_to_the_resolved_design() {
-        let layout = RoughLayout {
-            cut_order: CutOrder::Xyz,
-            stones: vec![stone(1), stone(2), stone(1)],
-            cut_plan: CutPlan { slabs: Vec::new() },
-            total_carat: 0.3,
-            total_volume_mm3: 3.0,
-            yield_fraction: 0.5,
-            exact_fit: false,
+    fn matched_and_missing_designs_with_the_same_local_number_keep_distinct_groups() {
+        use crate::gui::rough_plan::{
+            format::{effective_id, group_order},
+            run::DesignStatus,
         };
-        let remap = BTreeMap::from([(1, 50)]);
-        let out = remap_layouts(vec![layout], &remap);
-        let ids: Vec<i64> = out[0].stones.iter().map(|s| s.entry_id).collect();
-        assert_eq!(ids, vec![50, 2, 50]);
-    }
-
-    #[test]
-    fn the_banner_names_the_plan_and_its_date() {
-        assert_eq!(
-            banner_text("Aqua pebble", 1_790_726_400),
-            "Saved plan \"Aqua pebble\" \u{b7} 2026-09-30 \u{b7} Re-Plan uses the current model and settings"
-        );
+        let mut layout = super::super::fixtures::sample_layout();
+        layout.stones[0].entry_id = 3;
+        layout.stones[1].entry_id = 7;
+        layout.stones[2].entry_id = 3;
+        let statuses = BTreeMap::from([
+            (
+                3,
+                DesignStatus::MatchedByTitle {
+                    resolved_entry_id: 7,
+                },
+            ),
+            (7, DesignStatus::Deleted),
+        ]);
+        assert_eq!(group_order(&layout), vec![(3, 2), (7, 1)]);
+        assert_eq!(effective_id(&statuses, 3), Some(7));
+        assert_eq!(effective_id(&statuses, 7), None);
     }
 
     #[test]
@@ -414,14 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn a_different_specific_gravity_is_noted_and_an_equal_one_is_not() {
-        assert_eq!(gravity_note("Quartz", 2.65, 2.65), None);
-        assert_eq!(gravity_note("Quartz", 2.65, 2.650_000_1), None);
-        let note = gravity_note("Quartz", 2.65, 2.7).expect("2.65 and 2.7 differ");
-        assert!(note.contains("2.65") && note.contains("2.7") && note.contains("Quartz"));
-    }
-
-    #[test]
     fn a_stored_version_that_differs_from_the_text_is_noted() {
         assert_eq!(version_note(1, 1), None);
         let note = version_note(2, 1).expect("the versions differ");
@@ -431,28 +513,105 @@ mod tests {
         );
     }
 
+    /// Opening a saved plan whose weighed carat reads the same as
+    /// the carat the previous model showed keeps the weighing a weighing: the previous
+    /// model's display mark is dropped by the open write itself, so planning, the weight
+    /// check and Fit to weight still see the saved weighing.
     #[test]
-    fn the_stored_titles_and_shapes_follow_the_remap_and_the_first_design_wins() {
-        let design = |entry_id: i64, title: &str, ratio: f64| SavedDesignDto {
-            entry_id,
-            title: title.to_string(),
-            fingerprint: [ratio, 0.5, 0.5],
-            width_caliper: Some(ratio),
-            extents_version: 1,
+    fn a_saved_weighing_that_reads_like_the_previous_display_is_still_a_weighing() {
+        use pleochroma_editor::rough_planner::{carat::typed_of, inputs::parse_weighed};
+        // The session of the previous model, which showed "8.95" as its own carat.
+        let mut session = Session {
+            carat_shown: Some("8.95".to_owned()),
+            ..Session::default()
         };
-        let designs = [
-            design(1, "Old", 1.5),
-            design(50, "New", 2.5),
-            design(2, "Two", 3.5),
-        ];
-        let remap = BTreeMap::from([(1, 50)]);
-        let (titles, shapes) = design_records(&designs, &remap);
-        assert_eq!(titles.len(), 2);
-        assert_eq!(titles.get(&50).map(String::as_str), Some("Old"));
-        assert_eq!(shapes.get(&50).map(|shape| shape.fingerprint[0]), Some(1.5));
+        let text = open_carat(&mut session, Some(8.95));
+        assert_eq!(text, "8.95");
         assert_eq!(
-            shapes.get(&2).and_then(|shape| shape.width_caliper),
-            Some(3.5)
+            session.carat_shown, None,
+            "the previous model's display mark is dropped with the open"
         );
+        assert_eq!(
+            typed_of(session.carat_shown.as_deref(), &text),
+            "8.95",
+            "the opened weighing is a typed weight, not the previous window's display"
+        );
+        assert_eq!(parse_weighed(&text), Ok(Some(8.95)));
+        // An unweighed plan opens an empty field and no display mark either.
+        let mut session = Session {
+            carat_shown: Some("8.95".to_owned()),
+            ..Session::default()
+        };
+        let text = open_carat(&mut session, None);
+        assert_eq!(text, "");
+        assert_eq!(session.carat_shown, None);
+        assert_eq!(typed_of(session.carat_shown.as_deref(), &text), "");
+        assert_eq!(parse_weighed(&text), Ok(None));
+    }
+
+    /// A 0.5 mm quartz cube (0.125 mm³) shows a carat of "0.00".
+    /// That display is not a weighing: planning reads the form with the display mark and
+    /// takes no weighed carat (no weight check, no "of weighed" yield), and reopening the
+    /// saved plan that has no weighed carat keeps the field empty and unweighed.
+    #[test]
+    fn a_tiny_unweighed_rough_plans_and_reopens_without_a_fictitious_weighing() {
+        use pleochroma_editor::rough_planner::{
+            carat::{model_carat_text, typed_of},
+            inputs::{FormFields, built_in_choices, check_skin, current_settings, parse_weighed},
+            results::format_weighed_yield,
+            texts::format_weight_check,
+        };
+        let mut session = Session {
+            choices: built_in_choices(),
+            ..Session::default()
+        };
+        let quartz = session
+            .choices
+            .iter()
+            .position(|choice| choice.name == "Quartz")
+            .expect("Quartz is a built-in material");
+        let gravity = session.choices[quartz].specific_gravity;
+        // What the window writes into the carat field for the 0.5 mm cube, and its mark.
+        let display = model_carat_text(0.125, gravity);
+        assert_eq!(display, "0.00");
+        session.carat_shown = Some(display.clone());
+        // What `FormFields::read` reads off the window: the field holds the display.
+        let fields = FormFields {
+            kerf_mm: "0.05".to_string(),
+            allowance_mm: "0.05".to_string(),
+            skin_mm: "0.00".to_string(),
+            min_width_mm: "0.10".to_string(),
+            weighed_ct: display.clone(),
+            max_designs: 2,
+            max_stones: 0,
+            material_index: i32::try_from(quartz).expect("a small index"),
+        };
+        let (settings, material_name, weighed_ct) =
+            current_settings(fields, session.carat_shown.as_deref(), &session.choices)
+                .expect("the display does not block the plan");
+        assert_eq!(material_name, "Quartz");
+        assert_eq!(weighed_ct, None, "the display is not a weighing");
+        assert!(check_skin(&settings, [0.5, 0.5, 0.5]).is_ok());
+        assert_eq!(
+            format_weight_check(0.125, gravity, weighed_ct),
+            (String::new(), 0),
+            "no weight check against the display"
+        );
+        assert_eq!(
+            format_weighed_yield(0.0017, weighed_ct),
+            "",
+            "no yield 'of weighed' for an unweighed rough"
+        );
+        // The saved plan stores `weighed_ct` (None); reopening it writes the carat field
+        // through `open_carat` (as `push_settings` does) and keeps it unweighed.
+        let mut reopened = Session {
+            carat_shown: Some(display),
+            ..Session::default()
+        };
+        let text = open_carat(&mut reopened, weighed_ct);
+        assert_eq!(text, "");
+        assert_eq!(reopened.carat_shown, None);
+        assert_eq!(typed_of(reopened.carat_shown.as_deref(), &text), "");
+        assert_eq!(parse_weighed(&text), Ok(None));
     }
 }

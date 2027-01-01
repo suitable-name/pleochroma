@@ -92,13 +92,9 @@ fn grid_of(stack: &PatternStack) -> Option<usize> {
 }
 
 /// An 8-bit channel from a `0..1` value: rounded, saturating (NaN is 0).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is clamped to 0..=255 before the cast"
-)]
-const fn to_byte(unit: f32) -> u8 {
-    (unit * 255.0).round().clamp(0.0, 255.0) as u8
+fn to_byte(unit: f32) -> u8 {
+    // The value is clamped to 0..=255 before the conversion.
+    crate::cast::f32_to_u8((unit * 255.0).round().clamp(0.0, 255.0))
 }
 
 /// A pixel coordinate as `u32`, saturating.
@@ -107,7 +103,7 @@ fn to_coord(value: usize) -> u32 {
 }
 
 /// The RGBA bytes of a color at an alpha, scaled in brightness by `shade`.
-const fn rgba(color: [f32; 3], shade: f32, alpha: u8) -> [u8; 4] {
+fn rgba(color: [f32; 3], shade: f32, alpha: u8) -> [u8; 4] {
     [
         to_byte(color[0] * shade),
         to_byte(color[1] * shade),
@@ -191,14 +187,10 @@ pub fn pattern_map_rgba(
 /// The cell index along one axis of a point, or `None` outside `0..grid`.
 ///
 /// `position` is the point's offset from the grid's first edge, in cells.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the position is checked to lie in 0..grid before the cast"
-)]
 fn axis_index(position: f32, grid: usize) -> Option<usize> {
     let floored = position.floor();
-    (floored >= 0.0 && floored < grid as f32).then_some(floored as usize)
+    // The position is checked to lie in 0..grid before the conversion.
+    (floored >= 0.0 && floored < grid as f32).then(|| crate::cast::f32_to_usize(floored))
 }
 
 /// The cell of a stack that contains the stone point `(x, z)` on the girdle plane.
@@ -241,8 +233,8 @@ mod tests {
         PatternCell {
             state,
             zone: [0.0; 3],
-            exit: [0.0; 3],
-            path: 0,
+            exit: None,
+            path: None,
         }
     }
 

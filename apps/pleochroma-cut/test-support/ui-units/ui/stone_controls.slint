@@ -1,0 +1,297 @@
+import { KitButton } from "@pleochroma-kit/components/kit/parts.slint";
+import { StoneChipButton, StoneColorTile, StoneMenuItem } from "../../../ui/components/kit/stone.slint";
+import { RenderOutputTab } from "../../../ui/components/parameters_panel/render_output_tab.slint";
+import { LightingPresetsSection } from "../../../ui/components/settings_dialog/lighting_presets_section.slint";
+import { BouncesPicker } from "../../../ui/components/settings_dialog/bounces_picker.slint";
+import { LiveComputePicker } from "../../../ui/components/settings_dialog/live_compute_picker.slint";
+import { ExportComputeAndBounces } from "../../../ui/components/export_dialog/compute_and_bounces.slint";
+import { TiltVideoQuality } from "../../../ui/components/performance_graph/tilt_video_quality.slint";
+import { TiltVideoExportSection } from "../../../ui/components/performance_graph/tilt_video_export_section.slint";
+import { ScriptExportSection } from "../../../ui/components/render_jobs/script_export_section.slint";
+import { MaterialChip, MaterialLine } from "../../../ui/components/material_chip.slint";
+import { DesignLightingSection } from "../../../ui/components/settings_dialog/design_lighting_section.slint";
+import { LchEditor } from "../../../ui/components/material_editor/lch_editor.slint";
+import { MaterialColorSection } from "../../../ui/components/material_editor/color_section.slint";
+import { ColorEditorHost } from "../../../ui/models/body_color_editor.slint";
+import { MaterialColorVariantsSection } from "../../../ui/components/material_editor/color_variants_section.slint";
+import { ColorPicker } from "../../../ui/components/material_editor/color_picker.slint";
+import { ColorPatternSection } from "../../../ui/components/material_editor/color_pattern_section.slint";
+import { EdgesSection } from "../../../ui/components/parameters_panel/edges_section.slint";
+
+export component ColorVariantsSectionUnit inherits Window {
+    width: 460px;
+    height: 500px;
+    default-font-family: "FixedTestFont";
+    MaterialColorVariantsSection {}
+}
+
+// The Color Pattern section of the Gem Material Editor alone.
+export component ColorPatternSectionUnit inherits Window {
+    width: 420px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    ColorPatternSection {}
+}
+
+// The color picker alone.
+export component ColorPickerUnit inherits Window {
+    width: 320px;
+    height: 480px;
+    default-font-family: "FixedTestFont";
+    in property <color> initial;
+    // The picker reads `initial` once, as it is built: a test sets the color and mounts after.
+    in property <bool> mounted;
+    callback applied(color);
+    callback cancelled();
+
+    VerticalLayout {
+        alignment: start;
+        if root.mounted: ColorPicker {
+            initial: root.initial;
+            apply_label: "Use";
+            applied(picked) => { root.applied(picked); }
+            cancelled => { root.cancelled(); }
+        }
+    }
+}
+
+// The body color editor alone.
+export component LchEditorUnit inherits Window {
+    width: 320px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    callback applied();
+    callback cancelled();
+    in property <ColorEditorHost> host: ColorEditorHost.stone-tab;
+
+    editor := LchEditor {
+        host: root.host;
+        width: 100%;
+        applied => { root.applied(); }
+        cancelled => { root.cancelled(); }
+    }
+}
+
+// The Color area of the Gem Material Editor alone.
+export component ColorSectionUnit inherits Window {
+    width: 420px;
+    height: 1200px;
+    default-font-family: "FixedTestFont";
+    in property <int> optical_character_idx;
+    in-out property <int> selected_color_preset;
+
+    section := MaterialColorSection {
+        width: 100%;
+        optical_character_idx: root.optical_character_idx;
+        selected_color_preset <=> root.selected_color_preset;
+    }
+}
+
+// The material chip twice: as it stands, and with a press of its own.
+export component MaterialChipUnit inherits Window {
+    width: 900px;
+    height: 120px;
+    default-font-family: "FixedTestFont";
+    callback own_pressed();
+
+    plain := MaterialChip { x: 0px; y: 0px; }
+    own := MaterialChip {
+        x: 400px;
+        y: 0px;
+        clicked => { root.own_pressed(); }
+    }
+}
+
+// The two places that name the material, side by side.
+export component MaterialNamesUnit inherits Window {
+    width: 500px;
+    height: 80px;
+    default-font-family: "FixedTestFont";
+    in property <bool> show_ri;
+    chip := MaterialChip { x: 0px; y: 0px; show_ri: root.show_ri; }
+    MaterialLine { x: 0px; y: 40px; width: 500px; height: 30px; }
+}
+
+// The material row alone.
+export component MaterialLineUnit inherits Window {
+    width: 500px;
+    height: 40px;
+    default-font-family: "FixedTestFont";
+    MaterialLine { x: 0px; y: 0px; width: 500px; height: 40px; }
+}
+
+// A chip and a menu entry that may open a section, and an entry that opens nothing.
+export component StoneKitUnit inherits Window {
+    width: 300px;
+    height: 160px;
+    default-font-family: "FixedTestFont";
+    in property <bool> expandable;
+    in property <bool> open;
+    callback clicked();
+
+    chip := StoneChipButton {
+        x: 0px;
+        y: 0px;
+        width: 100px;
+        text: "Chip";
+        expandable: root.expandable;
+        open: root.open;
+    }
+    entry := StoneMenuItem {
+        x: 0px;
+        y: 40px;
+        width: 200px;
+        text: "Entry";
+        expandable: root.expandable;
+        open: root.open;
+        clicked => { root.clicked(); }
+    }
+    plain := StoneMenuItem {
+        x: 0px;
+        y: 80px;
+        width: 200px;
+        text: "Material Reference...";
+    }
+}
+
+// The Ray Bounces row and its notes alone, each as tall as it asks to be.
+export component BouncesPickerUnit inherits Window {
+    width: 420px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        alignment: start;
+        picker := BouncesPicker { width: 100%; }
+    }
+}
+
+// The live compute part of the Compute card alone.
+export component LiveComputePickerUnit inherits Window {
+    width: 700px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+    picker := LiveComputePicker { width: 100%; }
+}
+
+// The export dialog's Compute and Max Ray Bounces block.
+export component ExportComputeAndBouncesUnit inherits Window {
+    width: 600px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+    section := ExportComputeAndBounces { width: 100%; }
+}
+
+// The quality block of the tilt video export, with no remote worker set up.
+export component TiltVideoQualityUnit inherits Window {
+    width: 600px;
+    height: 900px;
+    default-font-family: "FixedTestFont";
+    section := TiltVideoQuality { width: 100%; remote_configured: false; }
+}
+
+// The Export Tilt Video section alone, open, and tall enough that nothing scrolls.
+export component TiltVideoExportSectionUnit inherits Window {
+    width: 900px;
+    height: 2600px;
+    default-font-family: "FixedTestFont";
+    in-out property <bool> expanded <=> section.video_export_expanded;
+    section := TiltVideoExportSection {
+        width: 100%;
+        height: 100%;
+        video_export_expanded: true;
+        selected_axis_index: 0;
+        selected_axis_label: "0° (length)";
+        axis_labels: ["0° (length)", "45°", "90° (width)", "135°"];
+    }
+}
+
+// The Export Script section of the Render Jobs window alone.
+export component ScriptExportSectionUnit inherits Window {
+    width: 480px;
+    height: 520px;
+    default-font-family: "FixedTestFont";
+    section := ScriptExportSection { width: 100%; }
+}
+
+// The saved lightings of the Lighting tab alone, with a button after them.
+export component LightingSectionUnit inherits Window {
+    width: 420px;
+    height: 700px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        alignment: start;
+        section := LightingPresetsSection { }
+        KitButton {
+            text: "Next";
+            hint: "Stands after the section.";
+        }
+    }
+}
+
+// The "This design" block of the Lighting tab alone.
+export component DesignLightingSectionUnit inherits Window {
+    width: 900px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+    VerticalLayout {
+        alignment: start;
+        DesignLightingSection { width: 100%; }
+    }
+}
+
+// One color tile and one menu entry of the Stone tab, both on or both greyed.
+export component StoneControlsUnit inherits Window {
+    width: 300px;
+    height: 120px;
+    default-font-family: "FixedTestFont";
+    in property <bool> on: true;
+    callback picked();
+    callback clicked();
+
+    StoneColorTile {
+        x: 0px;
+        y: 0px;
+        width: 60px;
+        text: "Blue";
+        hint: "Tile hint.";
+        reason: "Tile reason.";
+        enabled: root.on;
+        picked => { root.picked(); }
+    }
+    StoneMenuItem {
+        x: 80px;
+        y: 0px;
+        width: 200px;
+        text: "Entry";
+        hint: "Entry hint.";
+        reason: "Entry reason.";
+        enabled: root.on;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The Stone tab's abraded edges rows alone.
+export component EdgesSectionUnit inherits Window {
+    in property <bool> ray_traced;
+    width: 320px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+    EdgesSection {
+        width: 100%;
+        saved_note: "";
+        ray_traced: root.ray_traced;
+    }
+}
+
+// The Design panel's Render tab alone, tall enough for its cards to unfold.
+export component RenderOutputTabUnit inherits Window {
+    width: 420px;
+    height: 2400px;
+    default-font-family: "FixedTestFont";
+
+    tab := RenderOutputTab {
+        width: 100%;
+    }
+}

@@ -1,0 +1,296 @@
+// The identity card of the Stone tab: the material at a glance, with its menu, its RI override,
+// the preview color and the two material lists.
+
+import { Theme } from "../../../theme.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { ViewportModel } from "../../../models/viewport.slint";
+import { GuideModel } from "../../../models/guide.slint";
+import { DesignSettingsModel } from "../../../models/design_settings.slint";
+import { RiRangeModel } from "../../../models/ri_range.slint";
+import { RiChartModel } from "../../../models/ri_chart.slint";
+import { SettingLabel } from "../../settings_dialog/setting_label.slint";
+import { AdvancedNote } from "../../advanced_note.slint";
+import { RenderColorControl } from "../../gem_viewport/render_color_picker.slint";
+import { KitButton, KitCard, KitIconButton, KitIcons, KitSwatch } from "../../kit/kit.slint";
+import { StoneChip, StoneChipButton, StoneMenuItem } from "../../kit/stone.slint";
+import { FollowCombo } from "../../follow_controls.slint";
+import { RiOverrideRow } from "../ri_override_row.slint";
+import { GemFacts } from "gem_facts.slint";
+
+export component IdentityCard inherits KitCard {
+    in property <bool> unlocked;
+    in property <bool> advanced;
+    // The design's color face up.
+    in property <color> body_swatch;
+    // What is open in the card; the tab holds the flags, so they survive a look at another design.
+    in-out property <bool> menu_open;
+    in-out property <bool> ri_open;
+    in-out property <bool> preview_color_open;
+    // Why a control of the design is greyed out.
+    property <string> lock_reason: root.unlocked ? "" : GuideModel.locked_hint;
+    // The material's name on the card.
+    property <string> material_name: EditorModel.material_title == "" ? "No material" : EditorModel.material_title;
+
+    height: id_card.preferred-height;
+
+    id_card := VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            KitSwatch { a: root.body_swatch; b: root.body_swatch; split: false; size: 52px; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.material_name;
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    overflow: elide;
+                }
+                if EditorModel.material_family_text != "": Text {
+                    text: EditorModel.material_family_text;
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                alignment: start;
+                KitIconButton {
+                    d: KitIcons.more;
+                    size: 28px;
+                    icon_size: 16px;
+                    active: root.menu_open;
+                    label: "Material Menu";
+                    hint: root.advanced
+                        ? "RI Override, New/Edit Material, Material Reference, RI Chart, Queue Material Check Set and, while previewing, the preview color."
+                        : "New/Edit Material, Material Reference, RI Chart, Queue Material Check Set and, while previewing, the preview color.";
+                    clicked => {
+                        root.menu_open = !root.menu_open;
+                    }
+                }
+            }
+        }
+
+        // Refractive index, critical angle and dispersion. The RI chip opens the override.
+        // RI and Critical share a row; Dispersion has its own, so no chip has to elide its value.
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            if root.advanced: StoneChipButton {
+                text: "RI " + (EditorModel.effective_ri_text == "" ? "-" : EditorModel.effective_ri_text);
+                label: "Effective Refractive Index " + (EditorModel.effective_ri_text == "" ? "not known" : EditorModel.effective_ri_text);
+                hint: "Effective refractive index (RI) in use, after any override. Click to type your own RI. See the glossary.";
+                expandable: true;
+                open: root.ri_open || EditorModel.custom_ri;
+                clicked => { root.ri_open = !root.ri_open; }
+            }
+            if !root.advanced: StoneChip {
+                text: "RI " + (EditorModel.effective_ri_text == "" ? "-" : EditorModel.effective_ri_text);
+                label: "Effective Refractive Index " + (EditorModel.effective_ri_text == "" ? "not known" : EditorModel.effective_ri_text);
+                hint: "Effective refractive index (RI) in use, after any override. See the glossary.";
+            }
+            StoneChip {
+                text: "Critical " + (EditorModel.critical_angle_text == "" ? "-" : EditorModel.critical_angle_text);
+                label: "Critical Angle " + (EditorModel.critical_angle_text == "" ? "not known" : EditorModel.critical_angle_text);
+                hint: "Critical angle: below this angle light leaks out of a pavilion\nfacet instead of bouncing back. The mark at the right end of a tier's\nrow shows how far the tier is above it. It follows from the refractive\nindex. See the glossary.";
+            }
+        }
+        if EditorModel.material_dispersion_text != "": HorizontalLayout {
+            alignment: start;
+            StoneChip {
+                text: "Dispersion " + EditorModel.material_dispersion_text;
+                label: "Dispersion " + EditorModel.material_dispersion_text;
+                hint: EditorModel.material_dispersion_tip;
+            }
+        }
+
+        // SG, Mohs, Toughness and the cleavage line.
+        if EditorModel.gem_card_shown: GemFacts { unlocked: root.unlocked; }
+
+        // The RI range row, on its own line: a fourth chip in the RI row is clipped at the
+        // 360 px dock. The geometric hint (muted, read only) shows until the traced range
+        // is computed; then the traced chip replaces it and a click opens the RI chart.
+        if RiRangeModel.chip_state == 1: HorizontalLayout {
+            alignment: start;
+            StoneChip {
+                text: RiRangeModel.chip_text;
+                hint: RiRangeModel.chip_hover;
+                ink: Theme.text-muted;
+            }
+        }
+        if RiRangeModel.chip_state == 2: HorizontalLayout {
+            alignment: start;
+            StoneChipButton {
+                text: RiRangeModel.chip_text;
+                hint: RiRangeModel.chip_hover;
+                clicked => { RiRangeModel.chip_clicked(); }
+            }
+        }
+
+        // The "..." menu, an inline list under the chips.
+        if root.menu_open: Rectangle {
+            height: menu_col.preferred-height + 8px;
+            background: Theme.surface-sunken;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-dialog;
+            menu_col := VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+                if root.advanced: StoneMenuItem {
+                    text: "RI Override";
+                    hint: "Type your own refractive index instead of the material's.";
+                    reason: root.lock_reason;
+                    enabled: root.unlocked;
+                    expandable: true;
+                    open: root.ri_open || EditorModel.custom_ri;
+                    clicked => { root.ri_open = !root.ri_open; }
+                }
+                StoneMenuItem {
+                    text: "New/Edit Material...";
+                    hint: "Open the material editor to make your own material (a name, a refractive\nindex and optionally color and dispersion) or change one you made.";
+                    reason: root.lock_reason;
+                    enabled: root.unlocked;
+                    clicked => {
+                        root.menu_open = false;
+                        ViewportModel.open_material_editor();
+                    }
+                }
+                StoneMenuItem {
+                    text: "Material Reference...";
+                    hint: "Open the Material Reference window on this material: the table of every\nmaterial, with its curves, spectra, colors and gem data.";
+                    clicked => {
+                        root.menu_open = false;
+                        EditorModel.open_material_reference(EditorModel.gem_name != "" ? EditorModel.gem_name : root.material_name);
+                    }
+                }
+                StoneMenuItem {
+                    text: "RI Chart...";
+                    hint: "Open the chart of how this design's windowing, brilliance and extinction hold\nup across refractive indices, with the range it works in.";
+                    clicked => {
+                        root.menu_open = false;
+                        RiChartModel.open_chart();
+                    }
+                }
+                StoneMenuItem {
+                    text: "Queue Material Check Set";
+                    hint: "Queue still pictures of this design in its own material, in Quartz and in\nCubic Zirconia: table up and tilted by 10 degrees, each in two lights.";
+                    enabled: RiChartModel.can_queue_check_set;
+                    clicked => {
+                        root.menu_open = false;
+                        RiChartModel.queue_check_set();
+                    }
+                }
+                if ViewportModel.previewing: StoneMenuItem {
+                    text: "Preview Color";
+                    hint: "Try another color on the preview material. Only this view\nchanges; the design is not touched. Back to Design clears it.";
+                    expandable: true;
+                    open: root.preview_color_open;
+                    clicked => { root.preview_color_open = !root.preview_color_open; }
+                }
+            }
+        }
+
+        // The RI override: Enter applies. Advanced interface, or a custom index in either.
+        if EditorModel.custom_ri || (root.advanced && root.ri_open): RiOverrideRow {
+            dismissed => { material_list.focus(); }
+        }
+        if !root.advanced && !EditorModel.custom_ri && DesignSettingsModel.index_override_in_use(EditorModel.design_ri_override_text): AdvancedNote { }
+
+        // The preview color: only while a preview runs.
+        if root.menu_open && root.preview_color_open && ViewportModel.previewing: VerticalLayout {
+            spacing: 3px;
+            SettingLabel {
+                text: "Preview Color";
+                hint: "Try another color on the preview material. Only this view\nchanges; the design is not touched. Back to Design clears it.";
+            }
+            HorizontalLayout {
+                preview-color-control := RenderColorControl { }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // Change the material, or preview another one (view only).
+        VerticalLayout {
+            spacing: 8px;
+            // Stacked, each at the full card width: side by side each column was about 147 px
+            // and cut names like "Precious Opal (Black)". A ComboBox measures its widest
+            // entry, so each sits in a 32 px Rectangle that clips it to the card instead of
+            // pushing it past the card.
+            VerticalLayout {
+                min-width: 0px;
+                spacing: 3px;
+                SettingLabel {
+                    text: "Material";
+                    hint: "The design's material: \"(none)\", then one alphabetical list of\nthe built-in and your own custom materials, then \"Custom RI...\" for a\nrefractive index you type. It sets the critical angle, the optimizer's targets, the tilt\ncurves and the picture. Changing it is one step you can undo.";
+                }
+                Rectangle {
+                    height: 32px;
+                    material_list := FollowCombo {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        options: EditorModel.material_combo_options;
+                        index: EditorModel.material_combo_index;
+                        label: "Material";
+                        hint: "The design's material. Changing it applies at once and can be undone.";
+                        enabled: root.unlocked;
+                        reason: GuideModel.locked_hint;
+                        picked(i) => { EditorModel.material_picked(i); }
+                    }
+                }
+            }
+            if root.advanced: VerticalLayout {
+                min-width: 0px;
+                spacing: 3px;
+                SettingLabel {
+                    text: "Preview As...";
+                    hint: "Look at this stone in another material without changing\nthe design. While you preview, the picture, exports and\ntilt videos use that material, and a banner stays on until\nyou press Back to Design. It never starts by itself.";
+                }
+                Rectangle {
+                    height: 32px;
+                    FollowCombo {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        options: ViewportModel.material_options;
+                        index: ViewportModel.selected_material_index;
+                        label: "Preview as Another Material";
+                        hint: "View only. The design keeps its own material. Back to Design returns.";
+                        enabled: root.unlocked;
+                        reason: GuideModel.locked_hint;
+                        picked(i) => { ViewportModel.preview_material_chosen(ViewportModel.material_options[i]); }
+                    }
+                }
+            }
+        }
+        if ViewportModel.previewing: Text {
+            text: "Previewing: the design keeps its own material.";
+            font-size: 10px;
+            color: Theme.accent-amber;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+
+        // Care, fracture, sources and the weight live on the details page.
+        if EditorModel.gem_card_shown: HorizontalLayout {
+            alignment: end;
+            KitButton {
+                kind: 2;
+                icon: KitIcons.gem;
+                h: 28px;
+                text: "Material Details...";
+                hint: "Open the Material Reference on " + EditorModel.gem_name + ": its curves, spectra, colors and gem data.";
+                clicked => { EditorModel.open_material_reference(EditorModel.gem_name); }
+            }
+        }
+    }
+}

@@ -5,6 +5,8 @@
 //! struct-of-arrays). See the parent module's doc comment, "Per-frame uploads,
 //! persistent staging" and "Wavefront pipeline" sections.
 
+use std::sync::Arc;
+
 use wgpu::BufferUsages;
 
 use crate::{
@@ -66,7 +68,7 @@ impl TransportOutputs {
     pub(crate) fn new(device: &wgpu::Device, capacity: usize) -> Self {
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
         Self {
-            xyz: compute::zeroed_buffer::<f32>(device, "transport out xyz", capacity * 3, usage),
+            xyz: compute::zeroed_buffer::<f32>(device, "transport out xyz", capacity * 4, usage),
             radiance: compute::zeroed_buffer::<f32>(
                 device,
                 "transport out radiance",
@@ -106,7 +108,7 @@ impl TransportOutputs {
             xyz: zeroed_gpu_buffer::<f32>(
                 device,
                 "transport out xyz (production)",
-                capacity * 3,
+                capacity * 4,
                 usage,
             ),
             radiance: compute::zeroed_buffer::<f32>(
@@ -137,7 +139,8 @@ impl TransportOutputs {
         }
     }
 
-    /// The per-tuple XYZ result buffer (`capacity * 3` floats) the chunk readback copies from.
+    /// The per-tuple result buffer (`capacity * 4` floats: the XYZ triples, then the lost word
+    /// of every tuple) the chunk's reduce reads.
     pub(crate) const fn xyz(&self) -> &wgpu::Buffer {
         &self.xyz
     }
@@ -192,17 +195,19 @@ pub struct FrameSceneBuffers {
     /// Unlike `camera`/`material`/`planes`/`facet_finishes` above, this is REBUILT (never
     /// `queue.write_buffer`d in place) whenever it changes, since a texel buffer's very
     /// SIZE depends on the map's resolution -- there is no fixed-capacity "grow, never
-    /// shrink" policy to apply here, just "rebuild on identity change" (see
-    /// [`Self::update`]).
-    pub(super) hdr_env: HdrEnvGpuData,
-    /// The `EnvironmentMap` [`Self::hdr_env`] was built from, identified by
-    /// [`hdr_env_key`] (its process-unique id plus its dimensions). `None` means "currently
-    /// bound to [`HdrEnvGpuData::dummy`]", distinct from any real map's key, which
-    /// [`Self::update`] uses to detect "no longer HDR" and rebuild back to the dummy.
-    hdr_env_identity: Option<HdrEnvKey>,
-    /// The upload [`Self::hdr_env`] replaced last, with its key: two scenes lit by different maps
-    /// that take turns upload each panorama once.
-    hdr_spare: Option<(HdrEnvKey, HdrEnvGpuData)>,
+    /// shrink" policy to apply here, just "take the new map's upload on identity change" (see
+    /// [`Self::update`]). The upload is the device's shared one
+    /// ([`HdrEnvCache`](crate::renderer::gpu::hdr_env_cache::HdrEnvCache)): the event wavefront
+    /// binds the same buffers, so a map is on the GPU once, and the cache keeps the
+    /// most recently used maps, so scenes taking turns upload each panorama once.
+    pub(super) hdr_env: Arc<HdrEnvGpuData>,
+    /// The identity of [`Self::hdr_env`]: [`hdr_env_key`] of the `EnvironmentMap` it was uploaded
+    /// from (its process-unique id plus its dimensions), or `None` for the placeholder of a studio
+    /// environment. [`Self::update`] compares it with the new environment's identity.
+    hdr_key: Option<HdrEnvKey>,
+    /// The device's CIE tables buffer (`GpuContext::cie_tables`), bound at `CIE_TABLES_BINDING`
+    /// by every pipeline that reaches `cie_1931_cmf` or `d65_relative_spectral_power`.
+    pub(crate) cie_tables: wgpu::Buffer,
 }
 
 /// What identifies an uploaded HDR map: [`EnvironmentMap::id`], width and height.
@@ -213,23 +218,25 @@ pub const fn hdr_env_key(map: &EnvironmentMap) -> HdrEnvKey {
     (map.id(), map.width(), map.height())
 }
 
-/// Builds a fresh [`HdrEnvGpuData`] for `environment`.
+/// Builds a fresh, unshared [`HdrEnvGpuData`] for `environment`, for self-test dispatches that
+/// want an upload of their own. Every renderer takes its upload from the device's
+/// [`HdrEnvCache`](crate::renderer::gpu::hdr_env_cache::HdrEnvCache) instead.
 ///
 /// It is the real upload for `HdrMap`, or
 /// [`HdrEnvGpuData::dummy`] for `Studio` (bindings 10-14 must hold something either way).
-/// Returns the identity [`FrameSceneBuffers::hdr_env_identity`] should record alongside it.
+/// Returns the key the map is identified by (`None` for the dummy).
 ///
 /// Declines an HDR map too large for one storage binding (see
-/// [`HdrEnvGpuData::fits_storage_binding`]) before calling [`HdrEnvGpuData::upload`], which
-/// is infallible and also takes small test maps. Only this function and wasm32's
-/// `accumulate_async`, which repeats the check inline, pass a caller-chosen resolution to
-/// `upload`.
+/// [`HdrEnvGpuData::fits_storage_binding`]) before calling [`HdrEnvGpuData::upload`]. The device
+/// cache (`HdrEnvCache::map`) makes the same check for every production path.
 ///
 /// # Errors
 ///
 /// [`GpuFrameError::UnsupportedEnvironment`] if `map`'s texel buffer would exceed the
-/// device's storage-binding limit. [`HdrEnvGpuData::dummy`]'s `1x1` map always fits, so the
-/// `Studio` arm never fails.
+/// device's storage-binding limit; [`GpuFrameError::Declined`] if the device cannot map a buffer
+/// for the upload (`HdrEnvGpuData::upload` / `dummy` return the typed error instead of
+/// unwinding).
+#[cfg(test)]
 pub fn build_hdr_env(
     device: &wgpu::Device,
     environment: EnvironmentSource<'_>,
@@ -239,10 +246,40 @@ pub fn build_hdr_env(
             if !HdrEnvGpuData::fits_storage_binding(device, map) {
                 return Err(GpuFrameError::UnsupportedEnvironment);
             }
-            Ok((HdrEnvGpuData::upload(device, map), Some(hdr_env_key(map))))
+            let data = HdrEnvGpuData::upload(device, map)
+                .map_err(|error| GpuFrameError::Declined(error.to_string()))?;
+            Ok((data, Some(hdr_env_key(map))))
         }
-        EnvironmentSource::Studio { .. } => Ok((HdrEnvGpuData::dummy(device), None)),
+        EnvironmentSource::Studio { .. } => {
+            let data = HdrEnvGpuData::dummy(device)
+                .map_err(|error| GpuFrameError::Declined(error.to_string()))?;
+            Ok((data, None))
+        }
     }
+}
+
+/// The device's shared upload for `environment` (see
+/// [`HdrEnvCache`](crate::renderer::gpu::hdr_env_cache::HdrEnvCache)) and the identity
+/// [`FrameSceneBuffers::hdr_key`] should record it under.
+///
+/// # Errors
+///
+/// [`GpuFrameError::UnsupportedEnvironment`] if an HDR map does not fit one storage binding of
+/// the device (see [`HdrEnvGpuData::fits_storage_binding`]).
+fn shared_hdr_env(
+    ctx: &GpuContext,
+    environment: EnvironmentSource<'_>,
+) -> Result<(Arc<HdrEnvGpuData>, Option<HdrEnvKey>), GpuFrameError> {
+    ctx.hdr_env_cache
+        .environment(&ctx.device, environment)
+        .map_err(|error| {
+            error.classify(
+                ctx,
+                GpuFrameError::UnsupportedEnvironment,
+                GpuFrameError::Declined,
+                GpuFrameError::DeviceLost,
+            )
+        })
 }
 
 /// Bundles the per-call scene inputs [`FrameSceneBuffers::new`]/[`FrameSceneBuffers::update`]/
@@ -262,7 +299,7 @@ pub struct SceneBufferInputs<'a> {
 impl FrameSceneBuffers {
     /// Creates all four persistent scene buffers plus the HDR environment buffers for the
     /// very first time, sized exactly to the live data. `COPY_DST` is added to every
-    /// scene-buffer usage (unlike the self-test-only `build_bind_group`'s
+    /// scene-buffer usage (unlike the self-test-only `build_bind_group_with_tables`'s
     /// one-shot uploads) since [`Self::update`] writes into these same buffers on every
     /// later call -- `hdr_env` has no such in-place-write path (see its own field doc
     /// comment).
@@ -270,61 +307,73 @@ impl FrameSceneBuffers {
     /// # Errors
     ///
     /// [`GpuFrameError::UnsupportedEnvironment`] if `inputs.environment` is
-    /// an HDR map [`build_hdr_env`] declines -- see that function's own `# Errors`.
-    fn new(device: &wgpu::Device, inputs: &SceneBufferInputs<'_>) -> Result<Self, GpuFrameError> {
-        let (hdr_env, hdr_env_identity) = build_hdr_env(device, inputs.environment)?;
+    /// an HDR map that does not fit one storage binding of the device.
+    fn new(ctx: &GpuContext, inputs: &SceneBufferInputs<'_>) -> Result<Self, GpuFrameError> {
+        let device = &ctx.device;
+        let (hdr_env, hdr_key) = shared_hdr_env(ctx, inputs.environment)?;
         Ok(Self {
-            camera: compute::upload(
+            camera: compute::try_upload(
                 device,
                 "transport camera (persistent)",
                 std::slice::from_ref(inputs.camera_params),
                 BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            ),
-            material: compute::upload(
+            )
+            .map_err(|error| {
+                error.classify(ctx, GpuFrameError::Declined, GpuFrameError::DeviceLost)
+            })?,
+            material: compute::try_upload(
                 device,
                 "transport material (persistent)",
                 std::slice::from_ref(inputs.material),
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            ),
-            planes: compute::upload(
+            )
+            .map_err(|error| {
+                error.classify(ctx, GpuFrameError::Declined, GpuFrameError::DeviceLost)
+            })?,
+            planes: compute::try_upload(
                 device,
                 "transport planes (persistent)",
                 inputs.planes,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            ),
+            )
+            .map_err(|error| {
+                error.classify(ctx, GpuFrameError::Declined, GpuFrameError::DeviceLost)
+            })?,
             planes_capacity: inputs.planes.len(),
-            facet_finishes: compute::upload(
+            facet_finishes: compute::try_upload(
                 device,
                 "transport facet finishes (persistent)",
                 inputs.facet_finishes,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            ),
+            )
+            .map_err(|error| {
+                error.classify(ctx, GpuFrameError::Declined, GpuFrameError::DeviceLost)
+            })?,
             facet_finishes_capacity: inputs.facet_finishes.len(),
             hdr_env,
-            hdr_env_identity,
-            hdr_spare: None,
+            hdr_key,
+            cie_tables: ctx.cie_tables.clone(),
         })
     }
 
     /// Updates all four persistent scene buffers in place for a new `accumulate` call, in
     /// lieu of recreating them -- see this struct's own doc comment. `hdr_env` is instead
-    /// rebuilt from scratch whenever `inputs.environment`'s identity has changed since the
+    /// taken from the device's cache again whenever `inputs.environment`'s identity has changed since the
     /// last call (a different `EnvironmentMap`, or a switch to/from `HdrMap` entirely) --
-    /// see [`build_hdr_env`].
+    /// see [`HdrEnvCache`](crate::renderer::gpu::hdr_env_cache::HdrEnvCache).
     ///
     /// # Errors
     ///
     /// [`GpuFrameError::UnsupportedEnvironment`] if the identity change above
-    /// requires rebuilding `hdr_env` and [`build_hdr_env`] declines -- see that
-    /// function's own `# Errors`. `self.camera`/`self.material`/`self.planes`/
+    /// requires a new upload of `hdr_env` and the map does not fit one storage binding. `self.camera`/`self.material`/`self.planes`/
     /// `self.facet_finishes` are already written by the time this can happen (they come
     /// first, above), so they stay valid regardless of whether this returns `Err`.
     fn update(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        ctx: &GpuContext,
         inputs: &SceneBufferInputs<'_>,
     ) -> Result<(), GpuFrameError> {
+        let (device, queue) = (&ctx.device, &ctx.queue);
         let SceneBufferInputs {
             camera_params,
             material,
@@ -338,24 +387,30 @@ impl FrameSceneBuffers {
         queue.write_buffer(&self.material, 0, bytemuck::bytes_of(material));
 
         if planes.len() > self.planes_capacity {
-            self.planes = compute::upload(
+            self.planes = compute::try_upload(
                 device,
                 "transport planes (persistent, grown)",
                 planes,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            );
+            )
+            .map_err(|error| {
+                error.classify(ctx, GpuFrameError::Declined, GpuFrameError::DeviceLost)
+            })?;
             self.planes_capacity = planes.len();
         } else {
             queue.write_buffer(&self.planes, 0, bytemuck::cast_slice(planes));
         }
 
         if facet_finishes.len() > self.facet_finishes_capacity {
-            self.facet_finishes = compute::upload(
+            self.facet_finishes = compute::try_upload(
                 device,
                 "transport facet finishes (persistent, grown)",
                 facet_finishes,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            );
+            )
+            .map_err(|error| {
+                error.classify(ctx, GpuFrameError::Declined, GpuFrameError::DeviceLost)
+            })?;
             self.facet_finishes_capacity = facet_finishes.len();
         } else {
             queue.write_buffer(
@@ -369,19 +424,12 @@ impl FrameSceneBuffers {
             EnvironmentSource::HdrMap { map, .. } => Some(hdr_env_key(map)),
             EnvironmentSource::Studio { .. } => None,
         };
-        if new_identity != self.hdr_env_identity {
-            // A map the renderer held just before is switched back to without an upload.
-            let (hdr_env, hdr_env_identity) = match self.hdr_spare.take() {
-                Some((key, data)) if Some(key) == new_identity => (data, Some(key)),
-                other => {
-                    self.hdr_spare = other;
-                    build_hdr_env(device, environment)?
-                }
-            };
-            let replaced = std::mem::replace(&mut self.hdr_env, hdr_env);
-            if let Some(key) = std::mem::replace(&mut self.hdr_env_identity, hdr_env_identity) {
-                self.hdr_spare = Some((key, replaced));
-            }
+        if self.hdr_key != new_identity {
+            // The device cache finds a map among the most recently used ones, or one another
+            // renderer still binds, without an upload.
+            let (data, key) = shared_hdr_env(ctx, environment)?;
+            self.hdr_env = data;
+            self.hdr_key = key;
         }
         Ok(())
     }
@@ -399,7 +447,7 @@ impl FrameSceneBuffers {
     ///
     /// [`GpuFrameError::UnsupportedEnvironment`] if `inputs.environment` is
     /// an HDR map whose texel buffer would exceed the device's storage-binding limit --
-    /// see [`build_hdr_env`]'s own `# Errors`. On the `existing.update` branch,
+    /// the same condition as [`Self::update`]. On the `existing.update` branch,
     /// an `Err` here still leaves every OTHER buffer (`camera`/`material`/`planes`/
     /// `facet_finishes`) freshly written -- only the HDR rebuild itself is abandoned, so
     /// `existing` is dropped along with this call rather than partially reused.
@@ -409,9 +457,9 @@ impl FrameSceneBuffers {
         inputs: &SceneBufferInputs<'_>,
     ) -> Result<Self, GpuFrameError> {
         existing.map_or_else(
-            || Self::new(&ctx.device, inputs),
+            || Self::new(ctx, inputs),
             |mut existing| {
-                existing.update(&ctx.device, &ctx.queue, inputs)?;
+                existing.update(ctx, inputs)?;
                 Ok(existing)
             },
         )
@@ -428,6 +476,9 @@ impl FrameSceneBuffers {
 /// sized to `tuples` rays (an 8-channel field to `tuples * 8`); `block_alive_count`/
 /// `block_offset` are sized to `tuples.div_ceil(64)` workgroups. See
 /// `wavefront_transport.wgsl`'s own module doc comment for what each binding holds.
+///
+/// Native only: the web build runs no legacy wavefront.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct WavefrontRayBuffers {
     pub(super) origin: wgpu::Buffer,
     pub(super) dir: wgpu::Buffer,
@@ -462,22 +513,29 @@ pub struct WavefrontRayBuffers {
     pub(super) active_out: wgpu::Buffer,
     /// `compact_local_offset` (binding 31).
     pub(super) local_offset: wgpu::Buffer,
-    /// `compact_block_alive_count` (binding 32) -- read back to the host every round.
+    /// `compact_block_alive_count` (binding 32) -- summed on the device every round.
     pub(super) block_alive_count: wgpu::Buffer,
-    /// `compact_block_offset` (binding 33) -- written by the host every round, from the
-    /// CPU-side exclusive prefix sum of `block_alive_count`'s readback.
+    /// `compact_block_offset` (binding 33) -- written on the device every round, as the
+    /// exclusive prefix sum of `block_alive_count` (`wavefront_compact_offsets`).
     pub(super) block_offset: wgpu::Buffer,
+    /// `wf_indirect` (binding 36): the indirect dispatch arguments of the coming round in words
+    /// 0-2 and the survivor count of the round just compacted in word 3, then one word per round:
+    /// the survivors after it (the survival curve). The host writes the first round's arguments
+    /// once; the round kernels keep it after that.
+    pub(super) indirect: wgpu::Buffer,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WavefrontRayBuffers {
     /// Allocates (zeroed) every per-ray wavefront buffer for `tuples` rays, plus the
-    /// per-workgroup compaction buffers sized to `tuples.div_ceil(WORKGROUP_SIZE)`.
-    pub(crate) fn new(device: &wgpu::Device, tuples: usize) -> Self {
+    /// per-workgroup compaction buffers sized to `tuples.div_ceil(WORKGROUP_SIZE)`, and the
+    /// `indirect` buffer with a survival-curve word for each of `rounds` bounce rounds.
+    pub(crate) fn new(device: &wgpu::Device, tuples: usize, rounds: usize) -> Self {
         use self::zeroed_gpu_buffer as zeroed;
 
         let storage_rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        // `block_alive_count` additionally needs `COPY_SRC`: the host reads it back
-        // every bounce round (see `dispatch_chunk_wavefront`).
+        // `block_alive_count` additionally needs `COPY_SRC`: the host-synced reference path of
+        // the tests reads it back every bounce round (see `dispatch_chunk_wavefront`).
         let storage_rw_src = storage_rw | wgpu::BufferUsages::COPY_SRC;
 
         let workgroups = tuples.div_ceil(super::WORKGROUP_SIZE);
@@ -529,6 +587,12 @@ impl WavefrontRayBuffers {
                 "wf compact_block_offset",
                 workgroups.max(1),
                 storage_rw,
+            ),
+            indirect: zeroed::<u32>(
+                device,
+                "wf indirect",
+                4 + rounds,
+                storage_rw_src | wgpu::BufferUsages::INDIRECT,
             ),
         }
     }

@@ -20,7 +20,7 @@
 //! megakernel class runs staged then, for single requests, the batch stepper and the viewport's
 //! progressive passes alike. A class with the optics tables or the tray variant
 //! (the Stone Shadow, the Tray Reflection or both), the live (adaptive) passes, the path cache,
-//! the beam reference kernels and the legacy wavefront keep the single megakernel, as does a
+//! the legacy wavefront keep the single megakernel, as does a
 //! device that cannot bind the three extra buffers or dispatch indirectly.
 //!
 //! The survivor buffer follows the chunk size: records for half the chunk's tuples at the
@@ -29,54 +29,72 @@
 //! device's limits. A region that fills up leaves the rest of its rays in their own threads,
 //! which is correct but keeps their warps running: the chunk's timing line says when the
 //! regions were scaled down.
+//!
+//! Native only, apart from the stage-end parsing: the browser build runs the single megakernel.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::{collections::HashMap, sync::OnceLock};
 
+#[cfg(not(target_arch = "wasm32"))]
 use wgpu::BufferUsages;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{
     geometry::GpuFacetPlane,
     renderer::gpu::{
-        MEGAKERNEL_STORAGE_BUFFERS, compute,
+        MEGAKERNEL_STORAGE_BUFFERS,
+        cie_tables::CIE_TABLES_BINDING,
+        compute,
         timing::{self, Slot},
     },
 };
 
+use super::renderer::GpuFrameRenderer;
+#[cfg(not(target_arch = "wasm32"))]
 use super::{
     ChunkFrameState, GpuPipelineKind,
     dispatch::{count_u32, workgroups_for},
     failure::GrowingEngine,
     material_class,
-    renderer::GpuFrameRenderer,
     scene_buffers::{FrameSceneBuffers, TransportOutputs},
+    sorted_plan::PoolGrowth,
 };
 
 /// `shaders/spectral_transport_staged.wgsl` behind the megakernel's prelude and bounce text,
 /// concatenated by `build.rs`.
+#[cfg(not(target_arch = "wasm32"))]
 const STAGED_SHADER_SRC: &str = include_str!(concat!(
     env!("OUT_DIR"),
     "/spectral_transport_staged.generated.wgsl"
 ));
 
 /// The one-thread kernel between two stages.
+#[cfg(not(target_arch = "wasm32"))]
 const PREPARE_SHADER_SRC: &str = include_str!("../../shaders/stage_prepare.wgsl");
 
 /// The staged kernel's entry point.
+#[cfg(not(target_arch = "wasm32"))]
 const STAGED_ENTRY: &str = "transport_stage_main";
 
 /// The entry point of [`PREPARE_SHADER_SRC`].
+#[cfg(not(target_arch = "wasm32"))]
 const PREPARE_ENTRY: &str = "transport_stage_prepare";
 
 /// Binding of the stage's `StageParams` uniform.
+#[cfg(not(target_arch = "wasm32"))]
 const STAGE_PARAMS_BINDING: u32 = 150;
 /// Binding of the survivor records.
+#[cfg(not(target_arch = "wasm32"))]
 const STAGE_RAYS_BINDING: u32 = 151;
 /// Binding of the survivor counters, one per stage end.
+#[cfg(not(target_arch = "wasm32"))]
 const STAGE_COUNTERS_BINDING: u32 = 152;
 /// Binding of the indirect dispatch arguments (the prepare kernel only).
+#[cfg(not(target_arch = "wasm32"))]
 const STAGE_INDIRECT_BINDING: u32 = 153;
 
 /// `u32` words per survivor record (`STAGE_WORDS` of the shader).
+#[cfg(not(target_arch = "wasm32"))]
 const STAGE_WORDS: usize = 88;
 
 /// The most stage ends one chunk may have (one more stage than that).
@@ -91,42 +109,47 @@ const DEFAULT_STAGE_ENDS: [u32; 2] = [5, 12];
 
 /// Targets the staged kernel was never measured on: an unset `PLEOCHROMA_STAGED` keeps the single
 /// megakernel there (the browser has no process variable at all).
-const UNMEASURED_TARGET: bool = cfg!(any(
-    target_arch = "wasm32",
-    target_os = "android",
-    target_vendor = "apple"
-));
+#[cfg(not(target_arch = "wasm32"))]
+const UNMEASURED_TARGET: bool = cfg!(any(target_os = "android", target_vendor = "apple"));
 
 /// The end of the last stage: it never parks a ray (`STAGE_NEVER_PARKS` of the shader).
+#[cfg(not(target_arch = "wasm32"))]
 const STAGE_NEVER_PARKS: u32 = u32::MAX;
 
 /// The survivor buffer's size limit, beside the device's own. Regions that do not fit are
 /// scaled down together, so this bounds video memory, never the image.
+#[cfg(not(target_arch = "wasm32"))]
 const STAGE_RAYS_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 /// The fewest records a survivor region holds.
+#[cfg(not(target_arch = "wasm32"))]
 const MIN_REGION_RECORDS: usize = 64;
 
 /// The survivor buffer grows in steps of this many records (22 MiB).
+#[cfg(not(target_arch = "wasm32"))]
 const RAYS_GROWTH_RECORDS: usize = 65_536;
 
 /// Storage buffers the staged kernel binds: the megakernel's, the records and the counters.
+#[cfg(not(target_arch = "wasm32"))]
 const STAGED_STORAGE_BUFFERS: u32 = MEGAKERNEL_STORAGE_BUFFERS + 2;
 
-/// Buffers the staged kernel binds in all: the megakernel's fifteen and its own three.
-const STAGED_TOTAL_BUFFERS: u32 = 15 + 3;
+/// Buffers the staged kernel binds in all: the megakernel's sixteen and its own three.
+#[cfg(not(target_arch = "wasm32"))]
+const STAGED_TOTAL_BUFFERS: u32 = 16 + 3;
 
 /// The extra usage of the survivor counters: the tests read them back.
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 const COUNTERS_READ_USAGE: BufferUsages = BufferUsages::COPY_SRC;
 /// The extra usage of the survivor counters: none outside the tests.
-#[cfg(not(test))]
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
 const COUNTERS_READ_USAGE: BufferUsages = BufferUsages::empty();
 
-/// What a missing staged resource means in [`GpuFrameRenderer::dispatch_staged`].
+/// What a missing staged resource means in `GpuFrameRenderer::dispatch_staged`.
+#[cfg(not(target_arch = "wasm32"))]
 const PREPARED: &str = "staged_plan_for checked the staged resources";
 
 /// `StageParams` of the two stage shaders, one per stage of a chunk.
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct GpuStageParams {
@@ -173,7 +196,8 @@ pub fn stage_ends_requested(value: Option<&str>) -> Vec<u32> {
 }
 
 /// The process's stage ends (`PLEOCHROMA_STAGED`), read once. Unset or empty: the default ends,
-/// except on an [`UNMEASURED_TARGET`] (none, so always none in the browser).
+/// except on an [`UNMEASURED_TARGET`].
+#[cfg(not(target_arch = "wasm32"))]
 fn process_stage_ends() -> &'static [u32] {
     static ENDS: OnceLock<Vec<u32>> = OnceLock::new();
     ENDS.get_or_init(|| {
@@ -200,6 +224,7 @@ fn process_stage_ends() -> &'static [u32] {
 }
 
 /// The stages of one chunk: their parameters in dispatch order and the records they need.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StagePlan {
     /// One entry per stage; stage 0 traces every tuple, the others resume survivors.
@@ -217,6 +242,7 @@ pub(super) struct StagePlan {
 /// together to fit `max_records`. `None` when no end is left or nothing fits: the chunk then
 /// runs the single megakernel.
 #[must_use]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn stage_plan(
     ends: &[u32],
     max_bounces: u32,
@@ -285,11 +311,12 @@ pub(super) fn stage_plan(
 }
 
 /// The staged kernel's pipelines and buffers. Empty (nothing compiled, nothing allocated)
-/// until a chunk runs with stage ends.
+/// until a chunk runs with stage ends. Native only: the browser runs the single megakernel.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(super) struct StagedState {
-    /// Stage ends set by [`GpuFrameRenderer::set_stage_ends`]; `None` follows the process.
-    ends_override: Option<Vec<u32>>,
+    /// Stage ends set by `GpuFrameRenderer::set_stage_ends`; `None` follows the process.
+    pub(super) ends_override: Option<std::sync::Arc<[u32]>>,
     /// The staged pipeline per class value.
     pub(super) pipelines: HashMap<u32, wgpu::ComputePipeline>,
     prepare: Option<wgpu::ComputePipeline>,
@@ -302,26 +329,53 @@ pub(super) struct StagedState {
     params: Vec<wgpu::Buffer>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl StagedState {
+    /// Drops the compiled pipelines; the buffers stay.
+    pub(super) fn forget_pipelines(&mut self) {
+        self.pipelines.clear();
+        self.prepare = None;
+    }
+
+    /// The staged pipelines held (the tests count them).
+    #[cfg(test)]
+    pub(super) fn pipeline_count(&self) -> usize {
+        self.pipelines.len() + usize::from(self.prepare.is_some())
+    }
+}
+
 impl GpuFrameRenderer {
     /// Sets the stage ends of every LATER frame: `Some(vec![])` forces the single megakernel,
     /// `Some(ends)` these ends, `None` follows the process default
     /// (the default ends, or what `PLEOCHROMA_STAGED` asks for; none on an unmeasured target).
     /// A list that is not at most three positive, strictly ascending bounce counts counts as
     /// empty. The chunk timing starts over, because the cost per ray changes.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_stage_ends(&mut self, ends: Option<Vec<u32>>) {
         self.staged.ends_override = ends.map(|ends| {
             if stage_ends_valid(&ends) {
-                ends
+                ends.into()
             } else {
-                Vec::new()
+                std::sync::Arc::from([])
             }
         });
         self.last_scene_key = None;
         self.timing_memory.clear();
     }
 
+    /// Sets the stage ends of every LATER frame. The browser build runs the single megakernel
+    /// whatever the ends say, so only the scene key starts over.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_stage_ends(&mut self, ends: Option<Vec<u32>>) {
+        drop(ends);
+        self.last_scene_key = None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuFrameRenderer {
     /// The stage ends in force.
-    fn ends_in_force(&self) -> &[u32] {
+    pub(super) fn ends_in_force(&self) -> &[u32] {
         if let Some(ends) = &self.staged.ends_override {
             return ends;
         }
@@ -365,6 +419,12 @@ impl GpuFrameRenderer {
                 .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION)
     }
 
+    /// Whether chunks of `class` may run staged on this renderer and device (the tests ask).
+    #[cfg(test)]
+    pub(super) fn can_run_staged(&self, class: u32) -> bool {
+        self.staged_class(class)
+    }
+
     /// Compiles the staged pipeline of `class`.
     fn build_staged_pipeline(&self, class: u32) -> wgpu::ComputePipeline {
         let label = format!(
@@ -376,7 +436,7 @@ impl GpuFrameRenderer {
             &self.ctx.device,
             &self.ctx.adapter.get_info(),
             &label,
-            STAGED_SHADER_SRC,
+            &self.kernel_patch.apply(STAGED_SHADER_SRC),
             STAGED_ENTRY,
             &material_class::pipeline_constants(class),
         )
@@ -387,7 +447,12 @@ impl GpuFrameRenderer {
     /// A no-op when the class does not run staged, and once everything exists and is large
     /// enough. A buffer replaced here stays alive for a chunk still in flight (its bind group
     /// holds it).
-    pub(super) fn ensure_staged(&mut self, state: &ChunkFrameState<'_>, pixels: usize) {
+    pub(super) fn ensure_staged(
+        &mut self,
+        state: &ChunkFrameState<'_>,
+        pixels: usize,
+        growth: PoolGrowth,
+    ) {
         let class = state.pipeline_class;
         if !self.engine_memory.allows(GrowingEngine::Staged) || !self.staged_class(class) {
             return;
@@ -395,7 +460,7 @@ impl GpuFrameRenderer {
         let max_records = self.stage_max_records();
         let Some(plan) = stage_plan(
             self.ends_in_force(),
-            state.scene.max_bounces,
+            crate::renderer::scene_admission::effective_bounces(state.scene.max_bounces),
             pixels * state.spp as usize,
             max_records,
         ) else {
@@ -420,17 +485,28 @@ impl GpuFrameRenderer {
                 &[],
             ));
         }
-        self.ensure_staged_buffers(plan.records, max_records);
+        self.ensure_staged_buffers(plan.records, max_records, growth);
     }
 
-    /// Grows the survivor buffer to at least `records` (at most `max_records`) and creates the
-    /// small fixed buffers on first use.
-    fn ensure_staged_buffers(&mut self, records: usize, max_records: usize) {
+    /// Records the survivor buffer holds (the tests read it).
+    #[cfg(test)]
+    pub(super) const fn survivor_records(&self) -> usize {
+        self.staged.rays_records
+    }
+
+    /// Grows the survivor buffer to at least `records` (at most `max_records`), in steps of
+    /// [`RAYS_GROWTH_RECORDS`] unless `growth` is [`PoolGrowth::Exact`], and creates the small
+    /// fixed buffers on first use.
+    fn ensure_staged_buffers(&mut self, records: usize, max_records: usize, growth: PoolGrowth) {
         let device = &self.ctx.device;
         if self.staged.rays.is_none() || self.staged.rays_records < records {
             self.engine_memory.note_growth(GrowingEngine::Staged);
-            let grown =
-                (records.div_ceil(RAYS_GROWTH_RECORDS) * RAYS_GROWTH_RECORDS).min(max_records);
+            let grown = match growth {
+                PoolGrowth::Stepped => {
+                    (records.div_ceil(RAYS_GROWTH_RECORDS) * RAYS_GROWTH_RECORDS).min(max_records)
+                }
+                PoolGrowth::Exact => records.min(max_records),
+            };
             self.staged.rays = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("staged megakernel survivor records"),
                 size: (grown * STAGE_WORDS * size_of::<u32>()) as wgpu::BufferAddress,
@@ -491,7 +567,7 @@ impl GpuFrameRenderer {
         }
         let plan = stage_plan(
             self.ends_in_force(),
-            state.scene.max_bounces,
+            crate::renderer::scene_admission::effective_bounces(state.scene.max_bounces),
             tuples,
             self.staged.rays_records,
         )?;
@@ -544,6 +620,7 @@ impl GpuFrameRenderer {
                     (12, &frame_buffers.hdr_env.dist_func, None),
                     (13, &frame_buffers.hdr_env.dist_cdf, None),
                     (14, &frame_buffers.hdr_env.dist_dims, None),
+                    (CIE_TABLES_BINDING, &frame_buffers.cie_tables, None),
                     (STAGE_PARAMS_BINDING, stage_buf, None),
                     (STAGE_RAYS_BINDING, rays, None),
                     (STAGE_COUNTERS_BINDING, counters, None),
@@ -574,6 +651,10 @@ impl GpuFrameRenderer {
     /// before the next chunk's begin (queue order), and `write_buffer` and `clear_buffer` are
     /// ordered with them.
     ///
+    /// # Errors
+    ///
+    /// [`super::GpuFrameError::DeviceLost`] if the queue did not start the submission.
+    ///
     /// # Panics
     ///
     /// Panics if `plan` did not come from [`Self::staged_plan_for`] of this renderer.
@@ -585,7 +666,7 @@ impl GpuFrameRenderer {
         outputs: &TransportOutputs,
         tuples: usize,
         plan: &StagePlan,
-    ) {
+    ) -> Result<(), super::GpuFrameError> {
         let mut mark = timing::Mark::now();
         let (stage_groups, prepare_groups) =
             self.stage_bind_groups(state, frame_buffers, params_buf, outputs, plan);
@@ -631,7 +712,8 @@ impl GpuFrameRenderer {
         }
         let commands = encoder.finish();
         mark.lap(Slot::TransportEncode);
-        self.ctx.queue.submit(Some(commands));
+        compute::submit_detached(&self.ctx.queue, Some(commands))
+            .map_err(|e| self.operation_failed(&e))?;
         mark.lap(Slot::TransportSubmit);
         if timing::enabled() {
             tracing::info!(
@@ -643,10 +725,11 @@ impl GpuFrameRenderer {
                 plan.scaled
             );
         }
+        Ok(())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl GpuFrameRenderer {
     /// The survivor counters of the latest staged chunk (one word per stage end, plus one
     /// unused), read back through a staging buffer. Empty before any staged chunk ran.
@@ -667,13 +750,13 @@ impl GpuFrameRenderer {
             counters,
             MAX_STAGE_ENDS + 1,
             "staged survivor counters readback",
-        );
+        )
+        .expect("the survivor counters copy starts");
         let rx = compute::begin_map_read(&staging);
         compute::finish_map_read::<u32>(&self.ctx.device, &staging, copy_index, &rx)
             .expect("the survivor counters read back")
     }
 }
 
-#[cfg(test)]
-#[path = "staged_tests.rs"]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

@@ -1,21 +1,26 @@
-//! Tests of the Material Reference window's state: opening and selecting (T-G1), the remembered
-//! view (T-G2) and the Copy Table text (T-G3). They run on [`Session`] and [`ViewPrefs`], which
+//! Tests of the Material Reference window's state: opening and selecting, the remembered
+//! view and the Copy Table text. They run on [`Session`] and [`ViewPrefs`], which
 //! hold every rule of the window without a Slint window.
 
+mod duplicate;
+mod window;
+
 use super::{
-    actions::{DuplicateCase, built_in_start_name, copy_name, duplicate_case, simple_optics},
     prefs::{COLUMNS, FILTERS, ViewPrefs, column_from_index, column_index, filter_from_index},
     session::{Page, Selection, Session},
 };
 use crate::{
-    gui::optics::crystal_optics::{crystal_system_to_index, optical_character_to_index},
+    harness_effects::judges::reference::{HARDNESS_COLUMN, HardnessRow, hardness_sort_problem},
     settings::model::AppSettings,
 };
-use pleochroma::optics::materials::{GemMaterial, OpticalCharacter};
+use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::MaterialCatalogue;
 use pleochroma_editor::{
     material_lookup::EditorMaterialLookup,
-    material_reference::{Column, DispersionScale, Filter, Origin, ReferenceRow, reference_rows},
+    material_reference::{
+        Column, DispersionScale, Filter, Origin, ReferenceRow, filter_counts, filter_rows,
+        reference_rows, sort_rows,
+    },
 };
 
 /// The rows of the built-in catalogue, as the window builds them with no custom material.
@@ -39,7 +44,7 @@ fn visible_names(session: &Session) -> Vec<String> {
         .collect()
 }
 
-// --- T-G1: opening selects the material ----------------------------------------------------
+// --- Opening selects the material ----------------------------------------------------
 
 /// Opening for a material selects it among the visible rows, whatever the case of the name.
 #[test]
@@ -64,8 +69,9 @@ fn opening_for_a_material_selects_it() {
 fn opening_again_selects_the_new_material_on_the_table() {
     let mut session = session_with(ViewPrefs::default());
     session.select("Diamond");
-    let first = session.open_row(session.selected_index().expect("visible"));
+    let first = session.name_at(session.selected_index().expect("visible"));
     assert_eq!(first.as_deref(), Some("Diamond"));
+    session.show_details();
     assert_eq!(session.page(), Page::Details);
     session.set_variant_key("some-variant");
     session.back();
@@ -112,7 +118,55 @@ fn an_unknown_material_leaves_the_selection_alone() {
     session.select("Diamond");
     assert_eq!(session.select("Not A Material"), Selection::Unknown);
     assert_eq!(session.selected(), Some("Diamond"));
-    assert!(session.open_row(10_000).is_none());
+    assert!(session.name_at(10_000).is_none());
+}
+
+/// A row chosen by its place is remembered by its name: it moves with the material, a place
+/// outside the table changes nothing, and a visible row keeps the search.
+#[test]
+fn a_chosen_row_is_known_to_the_session_by_its_name() {
+    let mut session = session_with(ViewPrefs::default());
+    let place = visible_names(&session)
+        .iter()
+        .position(|name| name == "Topaz")
+        .expect("Topaz is listed");
+    assert!(session.select_row(place));
+    assert_eq!(session.selected(), Some("Topaz"));
+
+    let custom = [GemMaterial::new_custom("Aaa Test", 1.6, 0.01, 0.0, [0.0; 3])];
+    let catalogue = MaterialCatalogue::build(&custom);
+    session.set_rows(reference_rows(
+        &catalogue,
+        &EditorMaterialLookup::new(&custom),
+        &[],
+    ));
+    assert_eq!(session.selected(), Some("Topaz"));
+    assert_eq!(session.selected_index(), Some(place + 1));
+
+    assert!(!session.select_row(10_000));
+    assert_eq!(session.selected(), Some("Topaz"));
+
+    session.set_query("topaz");
+    assert!(session.select_row(0));
+    assert_eq!(session.prefs().query, "topaz");
+}
+
+/// Reading a row's name, selecting it and switching to the details page are three steps: the
+/// page is on screen only once it is asked for.
+#[test]
+fn opening_a_row_selects_it_also_when_it_has_no_page() {
+    let mut session = session_with(ViewPrefs::default());
+    let first = session.name_at(0).expect("a first row");
+    assert_eq!(first, visible_names(&session)[0]);
+    assert_eq!(session.name_at(10_000), None);
+    session.select(&first);
+    assert_eq!(session.page(), Page::Table);
+    session.show_details();
+    assert_eq!(session.page(), Page::Details);
+    assert_eq!(session.selected(), Some(first.as_str()));
+    session.back();
+    assert_eq!(session.page(), Page::Table);
+    assert_eq!(session.selected(), Some(first.as_str()));
 }
 
 /// A header click sorts ascending, a second click on the same column reverses it, and a click on
@@ -126,17 +180,60 @@ fn a_header_click_sorts_and_a_second_click_reverses() {
     let softest = visible_names(&session);
     session.click_sort(Column::Hardness);
     assert!(session.prefs().descending);
-    assert!(
-        session.footer().contains("hardest first"),
-        "{}",
-        session.footer()
-    );
+    let footer = session.footer(session.visible().len());
+    assert!(footer.contains("hardest first"), "{footer}");
     let hardest = visible_names(&session);
     assert_eq!(hardest.first().map(String::as_str), Some("Diamond"));
     assert_ne!(softest, hardest);
     session.click_sort(Column::Ri);
     assert_eq!(session.prefs().column, Column::Ri);
     assert!(!session.prefs().descending);
+}
+
+/// The column number the UI harness expects is the app's own, and the app's order passes its
+/// judge.
+#[test]
+fn the_harness_knows_the_hardness_column() {
+    assert_eq!(column_index(Column::Hardness), HARDNESS_COLUMN);
+    let mut session = session_with(ViewPrefs::default());
+    let built_in = built_in_rows();
+    for descending in [false, true] {
+        session.click_sort(Column::Hardness);
+        let names = visible_names(&session);
+        let rows: Vec<HardnessRow<'_>> = names
+            .iter()
+            .map(|name| {
+                let row = built_in.iter().find(|row| &row.name == name);
+                let (lo, hi) = row
+                    .and_then(|row| row.gem.hardness_range)
+                    .unwrap_or((-1.0, -1.0));
+                HardnessRow { name, lo, hi }
+            })
+            .collect();
+        assert_eq!(
+            hardness_sort_problem(HARDNESS_COLUMN, descending, &rows, descending),
+            None
+        );
+    }
+}
+
+#[test]
+fn the_dispersion_sort_follows_the_displayed_convention() {
+    let mut rows = built_in_rows().into_iter().take(2).collect::<Vec<_>>();
+    rows[0].sort.dispersion_bg = Some(0.01);
+    rows[0].sort.dispersion_fc = Some(0.02);
+    rows[1].sort.dispersion_bg = Some(0.02);
+    rows[1].sort.dispersion_fc = Some(0.01);
+    let first = rows[0].name.clone();
+    let second = rows[1].name.clone();
+    let mut session = Session::new(rows, ViewPrefs::default());
+    session.click_sort(Column::Dispersion);
+    session.set_scale(DispersionScale::BG);
+    assert_eq!(visible_names(&session), [first.clone(), second.clone()]);
+    session.set_scale(DispersionScale::FC);
+    assert_eq!(visible_names(&session), [second.clone(), first.clone()]);
+    session.click_sort(Column::Dispersion);
+    assert_eq!(visible_names(&session), [first, second]);
 }
 
 /// Replacing the rows (a custom material was saved) keeps the view and the selection, and drops a
@@ -158,6 +255,36 @@ fn new_rows_keep_the_view_and_the_selection() {
     assert_eq!(session.selected(), None);
 }
 
+#[test]
+fn replacing_an_edited_material_refreshes_the_selected_table_ri() {
+    let rows = |ri| {
+        let custom = [GemMaterial::new_custom(
+            "Reference Revision Probe",
+            ri,
+            0.02,
+            0.0,
+            [0.0; 3],
+        )];
+        let catalogue = MaterialCatalogue::build(&custom);
+        reference_rows(&catalogue, &EditorMaterialLookup::new(&custom), &[])
+    };
+    let mut session = Session::new(rows(1.63), ViewPrefs::default());
+    session.select("Reference Revision Probe");
+    let original_ri = session.selected_ri().unwrap();
+    let original_text = session.visible()[session.selected_index().unwrap()]
+        .ri_text
+        .clone();
+
+    session.set_rows(rows(1.82));
+
+    let row = session.visible()[session.selected_index().unwrap()];
+    assert_eq!(row.name, "Reference Revision Probe");
+    let updated_ri = session.selected_ri().unwrap();
+    assert!((updated_ri - 1.82).abs() < 1e-5, "{updated_ri}");
+    assert!(original_ri < updated_ri);
+    assert_ne!(original_text, row.ri_text);
+}
+
 /// The subtitle and the footer count what the table holds.
 #[test]
 fn the_subtitle_and_the_footer_count_the_rows() {
@@ -174,16 +301,48 @@ fn the_subtitle_and_the_footer_count_the_rows() {
         "{}",
         session.subtitle()
     );
+    let footer = session.footer(session.visible().len());
     assert!(
-        session
-            .footer()
-            .starts_with(&format!("{} materials, by name.", session.visible().len())),
-        "{}",
-        session.footer()
+        footer.starts_with(&format!("{} materials, by name.", session.visible().len())),
+        "{footer}"
     );
 }
 
-// --- T-G2: the view is remembered -----------------------------------------------------------
+/// The one pass gives what the separate questions give.
+#[test]
+fn the_counts_and_the_rows_come_from_one_pass() {
+    for query in ["", "topaz", "no such text"] {
+        for filter in FILTERS {
+            let mut session = session_with(ViewPrefs::default());
+            session.select("Topaz");
+            session.set_filter(filter);
+            session.set_query(query);
+            let all = built_in_rows();
+            let mut sorted = all.clone();
+            sort_rows(&mut sorted, Column::Name, false, DispersionScale::BG);
+            let view = session.view();
+            assert_eq!(
+                view.rows,
+                filter_rows(&sorted, filter, query),
+                "{query:?} {filter:?}"
+            );
+            assert_eq!(
+                view.counts,
+                filter_counts(filter_rows(&all, Filter::All, query)),
+                "{query:?}"
+            );
+            assert_eq!(view.selected, session.selected_index(), "{query:?} {filter:?}");
+            assert_eq!(session.copy_text().1, view.rows.len());
+            assert!(
+                session
+                    .footer(view.rows.len())
+                    .starts_with(&view.rows.len().to_string())
+            );
+        }
+    }
+}
+
+// --- The view is remembered -----------------------------------------------------------
 
 /// The model indices of the columns and the chips round-trip, and an index outside the table
 /// reads as nothing.
@@ -260,7 +419,7 @@ fn a_very_long_search_is_cut_when_saved() {
     assert_eq!(settings.material_reference_query.chars().count(), 80);
 }
 
-// --- T-G3: Copy Table -----------------------------------------------------------------------
+// --- Copy Table -----------------------------------------------------------------------
 
 /// Copy Table copies the visible rows, tab-separated, under a header that names the dispersion
 /// convention.
@@ -310,126 +469,4 @@ fn copy_table_copies_only_what_the_search_leaves() {
     assert_eq!(text.lines().count(), count + 1);
     assert!(text.contains("Topaz"));
     assert!(!text.contains("Diamond"));
-}
-
-// --- Duplicate as Custom: the three starts ---------------------------------------------------
-
-/// The built-in materials that are not one of the eleven Load Preset Template entries.
-fn non_template_built_ins() -> Vec<&'static GemMaterial> {
-    GemMaterial::built_in()
-        .iter()
-        .filter(|material| {
-            !matches!(
-                duplicate_case(&material.name, false),
-                DuplicateCase::Template(_)
-            )
-        })
-        .collect()
-}
-
-/// A template material takes its template entry, whatever the case or the spaces around the name.
-#[test]
-fn a_template_material_duplicates_through_its_template_entry() {
-    assert_eq!(
-        duplicate_case("Diamond", false),
-        DuplicateCase::Template("Diamond")
-    );
-    assert_eq!(
-        duplicate_case("  quartz ", false),
-        DuplicateCase::Template("Quartz")
-    );
-}
-
-/// Every other built-in starts from its own data, and a custom material or a name that is no
-/// material is told apart from both.
-#[test]
-fn another_built_in_a_custom_material_and_a_stale_name_each_get_their_own_case() {
-    let others = non_template_built_ins();
-    assert!(
-        others.len() >= 2,
-        "the catalogue has more than the templates"
-    );
-    for material in others {
-        assert_eq!(
-            duplicate_case(&material.name, false),
-            DuplicateCase::BuiltIn,
-            "{}",
-            material.name
-        );
-    }
-    assert_eq!(duplicate_case("My Spinel", true), DuplicateCase::Custom);
-    assert_eq!(duplicate_case("No Such Gem", false), DuplicateCase::Unknown);
-}
-
-/// The Simple optics of a built-in that has no template equal what its own dispersion model gives
-/// at the D, F and C lines, and carry its own crystal classification.
-#[test]
-fn simple_optics_of_a_built_in_follow_its_dispersion_model() {
-    let others = non_template_built_ins();
-    assert!(others.len() >= 2, "two built-ins without a template");
-    for material in others {
-        let optics = simple_optics(material);
-        let model = &material.dispersion;
-        let name = &material.name;
-        assert_eq!(optics.ri, model.evaluate(589.3), "{name}: n_D");
-        assert_eq!(
-            optics.dispersion,
-            model.evaluate(486.1) - model.evaluate(656.3),
-            "{name}: F-C"
-        );
-        assert_eq!(
-            optics.crystal_system_idx,
-            crystal_system_to_index(material.crystal_system),
-            "{name}: crystal system"
-        );
-        assert_eq!(
-            optics.optical_character_idx,
-            optical_character_to_index(material.optical_character),
-            "{name}: optical character"
-        );
-        let isotropic = material.optical_character == OpticalCharacter::Isotropic;
-        assert_eq!(
-            optics.birefringence,
-            if isotropic {
-                0.0
-            } else {
-                material.birefringence_delta
-            },
-            "{name}: birefringence"
-        );
-        assert_eq!(
-            optics.biaxial_delta_beta_alpha,
-            material.biaxial_delta_beta_alpha.unwrap_or(0.0),
-            "{name}: n-beta minus n-alpha"
-        );
-    }
-}
-
-/// A two-axis built-in carries its n-beta minus n-alpha into the editor; a one-axis one carries
-/// zero.
-#[test]
-fn simple_optics_carry_the_biaxial_difference_only_for_a_two_axis_crystal() {
-    let biaxial = GemMaterial::built_in()
-        .iter()
-        .find(|material| material.biaxial_delta_beta_alpha.is_some())
-        .expect("the catalogue has a two-axis crystal");
-    let optics = simple_optics(biaxial);
-    assert_eq!(
-        Some(optics.biaxial_delta_beta_alpha),
-        biaxial.biaxial_delta_beta_alpha
-    );
-    let uniaxial = GemMaterial::built_in()
-        .iter()
-        .find(|material| material.biaxial_delta_beta_alpha.is_none())
-        .expect("the catalogue has a one-axis crystal");
-    assert_eq!(simple_optics(uniaxial).biaxial_delta_beta_alpha, 0.0);
-}
-
-/// A copy of a custom material starts under "<Name> Copy", so that Save makes a new material; a
-/// new material that starts from a built-in is "Custom <Name>".
-#[test]
-fn copies_and_built_in_starts_get_their_names() {
-    assert_eq!(copy_name("My Spinel"), "My Spinel Copy");
-    assert_eq!(copy_name("My Spinel Copy"), "My Spinel Copy Copy");
-    assert_eq!(built_in_start_name("Alexandrite"), "Custom Alexandrite");
 }

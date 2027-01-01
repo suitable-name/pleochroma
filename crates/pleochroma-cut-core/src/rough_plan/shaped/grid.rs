@@ -46,14 +46,21 @@ pub struct ShapedGrid {
     pub extents_mm: [f64; 3],
     /// Saw kerf in mm.
     pub kerf_mm: f64,
-    /// `true` when the cell counts are below what the rough's size asks for, because of
-    /// [`SHAPED_MAX_CELLS`] or a cap on the table or the DP. Cut positions of the DP are then
-    /// multiples of the unit, coarser than the plain planner's; only the refinement moves a
-    /// cut off the grid.
-    pub resolution_capped: bool,
+    /// The cell counts the rough's size asks for (what the plain chooser gives for its box),
+    /// before [`SHAPED_MAX_CELLS`] and the caps on the table and the DP took cells away.
+    pub asked_cells: [usize; 3],
 }
 
 impl ShapedGrid {
+    /// Whether the cell counts are below what the rough's size asks for, because of
+    /// [`SHAPED_MAX_CELLS`] or a cap on the table or the DP. Cut positions of the DP are then
+    /// multiples of the unit, coarser than the plain planner's; only the refinement moves a
+    /// cut off the grid.
+    #[must_use]
+    pub fn resolution_capped(&self) -> bool {
+        self.cells != self.asked_cells
+    }
+
     /// The rough block that has this grid's bounding-box extents. Its plain
     /// [`Grid`] with the same cells is the size-only table's frame.
     #[must_use]
@@ -236,6 +243,6 @@ pub fn choose_shaped_grid_capped(
         usable_mm: usable,
         extents_mm: extents,
         kerf_mm: settings.kerf_mm,
-        resolution_capped: cells != base_grid.cells(),
+        asked_cells: base_grid.cells(),
     }
 }

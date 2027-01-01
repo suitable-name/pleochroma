@@ -6,10 +6,14 @@ use std::fmt;
 
 /// Lowercase hex SHA-256 of `bytes`.
 ///
-/// SHA-256 is the workspace's `sha2` choice. Adversarial collisions are not a concern
-/// here: the hash only detects accidental damage.
+/// The hash is SHA-256 because `sha2` is already a dependency of the workspace and a
+/// 256-bit digest makes an accidental match of damaged bytes impossible in practice. A
+/// cheaper non-cryptographic hash would add a dependency for no gain. Collisions made on
+/// purpose are not a concern: the hash only detects accidental damage.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
+    #[cfg(test)]
+    super::observe::record(super::observe::Work::Digest, bytes);
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {

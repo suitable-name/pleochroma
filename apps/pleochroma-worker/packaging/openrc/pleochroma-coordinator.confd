@@ -35,5 +35,12 @@ export XDG_CACHE_HOME="/var/lib/pleochroma/.cache"
 #export PLEOCHROMA_ASSET_CACHE_DIR="/var/lib/pleochroma/asset-cache"
 #export PLEOCHROMA_ASSET_CACHE_MIB=2048
 
+# Where the durable jobs live and how long a finished job is kept (defaults: "jobs" next to
+# --db, 168 hours).
+#export PLEOCHROMA_JOB_DIR="/var/lib/pleochroma/jobs"
+#export PLEOCHROMA_JOB_RETENTION_HOURS=168
+
 # GPU rendering: the service user must be in the groups that own /dev/dri
 # (usermod -aG video,render pleochroma). Group changes need a service restart.
+# NVIDIA proprietary driver: the device nodes (/dev/nvidia0, /dev/nvidiactl, /dev/nvidia-uvm)
+# must exist when the service starts, created at boot by nvidia-persistenced or by udev rules.

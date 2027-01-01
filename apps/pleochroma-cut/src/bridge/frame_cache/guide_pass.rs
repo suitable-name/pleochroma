@@ -5,7 +5,7 @@
 //!
 //! # Where the prepass lives
 //!
-//! The prepass itself ([`generate_guide_buffers_into_geom_with_index`],
+//! The prepass itself ([`generate_guide_buffers_into_geom_threads`],
 //! [`generate_guide_buffers_cancellable_geom_with_index`], [`GuideBuffers`]) lives in
 //! `pleochroma::renderer::guide_pass`, so a coordinator can compute the identical guides for
 //! its denoised `DISPLAY_FRAME`s. It is re-exported here so every GUI call site keeps this
@@ -30,10 +30,9 @@
 //! round trip.
 //! Cancellation is cooperative, through an `Arc<AtomicBool>` checked between rows. If the pose
 //! changes before a background run finishes, `gui::remote` abandons it and starts a new one.
-//! [`GuideCache::ensure_geom_cancellable`] runs synchronously on its caller's thread.
-//! `gui::remote` hands a background result to [`GuideCache::adopt`] only after it checks, with
-//! [`GuideCache::key_for_camera`]/[`GuideCache::matches_key`], that the result matches the pose
-//! on screen. A frame that arrives before its background run finishes gets a plain tonemap; a
+//! [`GuideCache::ensure_geom_cancellable_threads`] runs synchronously on its caller's thread.
+//! `gui::remote` uses a background result only after it checks, with
+//! [`GuideCache::key_for_camera`], that the result matches the pose on screen. A frame that arrives before its background run finishes gets a plain tonemap; a
 //! later redraw denoises it.
 
 use pleochroma::{
@@ -44,12 +43,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use pleochroma::optics::raytracer::DEFAULT_FOV_DEG;
 
-// The pure prepass moved to `pleochroma::renderer::guide_pass` (so a coordinator can
+// The pure prepass lives in `pleochroma::renderer::guide_pass` (so a coordinator can
 // compute the same guides for its denoised display frames); re-exported so every GUI
-// call site keeps its `bridge::frame_cache::guide_pass::...` path.
+// call site has it at `bridge::frame_cache::guide_pass::...`.
 pub use pleochroma::renderer::guide_pass::{
-    GuideBuffers, generate_guide_buffers_cancellable_geom_with_index,
-    generate_guide_buffers_into_geom_with_index,
+    GuideBuffers, GuideRun, generate_guide_buffers_cancellable_geom_with_index,
+    generate_guide_buffers_into_geom_threads,
 };
 // Only the tests build guides synchronously into a fresh allocation.
 #[cfg(test)]
@@ -85,7 +84,7 @@ pub struct GuideKey {
 /// additional radiance samples do not invalidate it.
 ///
 /// `buffers` is a plain (never-`Option`) field, deliberately: `key` starts `None`, so
-/// the first successful [`Self::ensure_geom_cancellable`] call populates `buffers`
+/// the first successful [`Self::ensure_geom_cancellable_threads`] call populates `buffers`
 /// before returning them. A cancelled prepass returns `None` instead of exposing
 /// incomplete guides.
 #[derive(Debug)]
@@ -130,7 +129,7 @@ impl GuideCache {
     /// beyond the key comparison.
     ///
     /// Test-only: live code uses [`Self::key_for_camera`] and
-    /// [`Self::ensure_geom_cancellable`]. Uses `n_d = 0.0`, i.e. no path signature.
+    /// [`Self::ensure_geom_cancellable_threads`]. Uses `n_d = 0.0`, i.e. no path signature.
     #[cfg(test)]
     pub fn ensure(
         &mut self,
@@ -142,8 +141,7 @@ impl GuideCache {
         planes: &[pleochroma::geometry::plane::GpuFacetPlane],
     ) -> &GuideBuffers {
         self.ensure_geom(
-            width,
-            height,
+            (width, height),
             yaw,
             pitch,
             distance,
@@ -160,12 +158,9 @@ impl GuideCache {
     /// material change regenerates the buffers. `n_d <= 1.0` means no signature.
     /// This synchronous, zero-roll wrapper is only used by tests.
     #[cfg(test)]
-    // Pose, geometry and index are one flat key; a bundle struct would only rename them.
-    #[allow(clippy::too_many_arguments)]
     pub fn ensure_geom(
         &mut self,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         yaw: f32,
         pitch: f32,
         distance: f32,
@@ -173,18 +168,21 @@ impl GuideCache {
         n_d: f32,
     ) -> &GuideBuffers {
         let key = Self::key_for_geom(width, height, yaw, pitch, distance, geom, n_d);
-        self.ensure_geom_cancellable(key, geom, &AtomicBool::new(false))
+        self.ensure_geom_cancellable_threads(key, geom, 0, &AtomicBool::new(false))
             .expect("an uncancelled prepass always completes")
     }
 
     /// Regenerates stale guides, publishing their key only after every row completes.
     ///
-    /// Cancellation leaves the reusable storage unkeyed: partially written guides must
-    /// never be served as either the previous camera's image or the cancelled one.
-    pub fn ensure_geom_cancellable(
+    /// The prepass runs on `threads` threads (`0` = the machine's count): the live view's
+    /// prepass passes the share the tracer leaves it. Cancellation leaves the reusable storage
+    /// unkeyed: partially written guides must never be served as either the previous camera's
+    /// image or the cancelled one.
+    pub fn ensure_geom_cancellable_threads(
         &mut self,
         key: GuideKey,
         geom: StoneGeometry<'_>,
+        threads: usize,
         cancel: &AtomicBool,
     ) -> Option<&GuideBuffers> {
         if cancel.load(Ordering::Relaxed) {
@@ -199,13 +197,16 @@ impl GuideCache {
                 up: key.up,
                 fov_tan: key.fov_tan,
             };
-            let completed = generate_guide_buffers_into_geom_with_index(
+            let completed = generate_guide_buffers_into_geom_threads(
                 key.width,
                 key.height,
                 &camera,
                 geom,
-                key.n_d,
-                cancel,
+                GuideRun {
+                    n_d: key.n_d,
+                    threads,
+                    cancel,
+                },
                 &mut self.buffers,
             );
             if !completed || cancel.load(Ordering::Relaxed) {
@@ -255,7 +256,8 @@ impl GuideCache {
         geom: StoneGeometry<'_>,
         n_d: f32,
     ) -> GuideKey {
-        let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG);
+        let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG)
+            .expect("the test pose is a valid camera");
         Self::key_for_camera(width, height, &camera, geom, n_d)
     }
 
@@ -284,24 +286,12 @@ impl GuideCache {
 
     /// Checks whether `key` matches the cache's completed guide buffers.
     ///
-    /// A [`Self::ensure_geom_cancellable`] call with this key would be a cache hit.
+    /// A [`Self::ensure_geom_cancellable_threads`] call with this key would be a cache hit.
     /// This checks readiness without running a synchronous prepass.
+    #[cfg(test)]
     #[must_use]
     pub fn matches_key(&self, key: &GuideKey) -> bool {
         self.key.as_ref() == Some(key)
-    }
-
-    /// Adopts completed guide buffers from a background prepass.
-    ///
-    /// Stores a [`generate_guide_buffers_cancellable_geom_with_index`] result for
-    /// `key` without running the prepass or incrementing the generation counter,
-    /// which tracks only this cache's own prepass runs. The caller is responsible
-    /// for `buffers` actually matching `key` -- `gui::remote`'s async path only calls
-    /// this after confirming the background result's key matches the pose currently on
-    /// screen.
-    pub fn adopt(&mut self, key: GuideKey, buffers: GuideBuffers) {
-        self.key = Some(key);
-        self.buffers = buffers;
     }
 }
 
@@ -314,9 +304,11 @@ mod tests {
     fn rolled_image_planes_have_distinct_guide_keys_without_changing_the_orbit() {
         let planes = StandardGemCuts::standard_round_brilliant();
         let geometry = StoneGeometry::planes_only(&planes);
-        let original = Camera::new(0.6, 0.45, 2.4, DEFAULT_FOV_DEG);
-        let rolled =
-            Camera::new(0.6, 0.45, 2.4, DEFAULT_FOV_DEG).with_roll(std::f32::consts::FRAC_PI_2);
+        let original =
+            Camera::new(0.6, 0.45, 2.4, DEFAULT_FOV_DEG).expect("a fixed pose is a valid camera");
+        let rolled = Camera::new(0.6, 0.45, 2.4, DEFAULT_FOV_DEG)
+            .expect("a fixed pose is a valid camera")
+            .with_roll(std::f32::consts::FRAC_PI_2);
         assert_ne!(
             GuideCache::key_for_camera(32, 24, &original, geometry, 1.5),
             GuideCache::key_for_camera(32, 24, &rolled, geometry, 1.5),
@@ -328,8 +320,11 @@ mod tests {
     fn panned_cameras_have_distinct_guide_keys_with_the_same_view_direction() {
         let planes = StandardGemCuts::standard_round_brilliant();
         let geometry = StoneGeometry::planes_only(&planes);
-        let original = Camera::new(0.6, 0.45, 2.4, DEFAULT_FOV_DEG);
-        let panned = Camera::new(0.6, 0.45, 2.4, DEFAULT_FOV_DEG).with_pan([0.3, -0.2]);
+        let original =
+            Camera::new(0.6, 0.45, 2.4, DEFAULT_FOV_DEG).expect("a fixed pose is a valid camera");
+        let panned = Camera::new(0.6, 0.45, 2.4, DEFAULT_FOV_DEG)
+            .expect("a fixed pose is a valid camera")
+            .with_pan([0.3, -0.2]);
         assert_ne!(
             GuideCache::key_for_camera(32, 24, &original, geometry, 1.5),
             GuideCache::key_for_camera(32, 24, &panned, geometry, 1.5),
@@ -342,18 +337,18 @@ mod tests {
         let planes = StandardGemCuts::standard_round_brilliant();
         let geom = StoneGeometry::planes_only(&planes);
         let mut cache = GuideCache::new();
-        cache.ensure_geom(8, 8, 0.6, 0.45, 2.4, geom, 1.5);
+        cache.ensure_geom((8, 8), 0.6, 0.45, 2.4, geom, 1.5);
         let new_key = GuideCache::key_for_geom(8, 8, 0.9, 0.45, 2.4, geom, 1.5);
         assert!(
             cache
-                .ensure_geom_cancellable(new_key.clone(), geom, &AtomicBool::new(true))
+                .ensure_geom_cancellable_threads(new_key.clone(), geom, 0, &AtomicBool::new(true))
                 .is_none()
         );
         assert!(!cache.matches_key(&new_key));
         assert_eq!(cache.generation(), 1);
         assert!(
             cache
-                .ensure_geom_cancellable(new_key.clone(), geom, &AtomicBool::new(false))
+                .ensure_geom_cancellable_threads(new_key.clone(), geom, 0, &AtomicBool::new(false))
                 .is_some()
         );
         assert!(cache.matches_key(&new_key));
@@ -434,10 +429,10 @@ mod tests {
         let planes = StandardGemCuts::standard_round_brilliant();
         let geom = StoneGeometry::planes_only(&planes);
         let mut cache = GuideCache::new();
-        cache.ensure_geom(8, 8, 0.60, 0.45, 2.4, geom, 2.417);
-        cache.ensure_geom(8, 8, 0.60, 0.45, 2.4, geom, 2.417);
+        cache.ensure_geom((8, 8), 0.60, 0.45, 2.4, geom, 2.417);
+        cache.ensure_geom((8, 8), 0.60, 0.45, 2.4, geom, 2.417);
         assert_eq!(cache.generation(), 1);
-        cache.ensure_geom(8, 8, 0.60, 0.45, 2.4, geom, 1.52);
+        cache.ensure_geom((8, 8), 0.60, 0.45, 2.4, geom, 1.52);
         assert_eq!(
             cache.generation(),
             2,
@@ -458,15 +453,35 @@ mod tests {
         );
     }
 
-    /// Light direction is not part of the key: the primary-ray prepass never samples lighting,
-    /// so a light-only change must not regenerate the guides.
+    /// The key is taken apart field by field, so that a new field, a light for example, does
+    /// not compile until somebody decides about it.
     #[test]
-    fn ensure_signature_has_no_light_parameters() {
+    fn the_guide_key_holds_the_camera_the_stone_and_the_index_only() {
         let planes = StandardGemCuts::standard_round_brilliant();
-        let mut cache = GuideCache::new();
-        cache.ensure(8, 8, 0.60, 0.45, 2.4, &planes);
-        cache.ensure(8, 8, 0.60, 0.45, 2.4, &planes);
-        assert_eq!(cache.generation(), 1);
+        let camera = Camera::new(0.6, 0.45, 2.4, DEFAULT_FOV_DEG)
+            .expect("a fixed pose is a valid camera")
+            .with_roll(0.3)
+            .with_pan([0.3, -0.2]);
+        let geometry = StoneGeometry::planes_only(&planes);
+        let GuideKey {
+            width,
+            height,
+            origin,
+            forward,
+            right,
+            up,
+            fov_tan,
+            planes_hash,
+            n_d,
+        } = GuideCache::key_for_camera(32, 24, &camera, geometry, 1.54);
+        assert_eq!((width, height), (32, 24));
+        assert_eq!(origin, camera.origin);
+        assert_eq!(forward, camera.forward);
+        assert_eq!(right, camera.right);
+        assert_eq!(up, camera.up);
+        assert_eq!(fov_tan, camera.fov_tan);
+        assert_eq!(planes_hash, hash_geometry(geometry));
+        assert_eq!(n_d, 1.54);
     }
 
     #[test]
@@ -485,30 +500,5 @@ mod tests {
             "the key ensure() just populated must equal key_for()'s independently \
              computed key for the identical pose/geometry"
         );
-    }
-
-    #[test]
-    fn guide_cache_adopt_installs_externally_computed_buffers_without_recomputing() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let camera = Camera::new(0.60, 0.45, 2.4, DEFAULT_FOV_DEG);
-        let buffers = generate_guide_buffers(8, 8, &camera, &planes);
-        let key = GuideCache::key_for(8, 8, 0.60, 0.45, 2.4, &planes);
-
-        let mut cache = GuideCache::new();
-        cache.adopt(key.clone(), buffers.clone());
-
-        assert_eq!(
-            cache.generation(),
-            0,
-            "adopt() folds in an externally-computed result -- it must not be counted \
-             as this cache having run its own prepass"
-        );
-        assert!(cache.matches_key(&key));
-
-        // A subsequent ensure() for the identical key must be a pure cache hit: same
-        // generation, same (adopted) buffers, no recompute triggered.
-        let cached = cache.ensure(8, 8, 0.60, 0.45, 2.4, &planes);
-        assert_eq!(cached.depth, buffers.depth);
-        assert_eq!(cache.generation(), 0);
     }
 }

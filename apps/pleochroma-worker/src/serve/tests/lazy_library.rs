@@ -4,11 +4,14 @@
 //! an error reply while the connection keeps serving renders.
 
 use super::fixtures::{
-    DuplexHalf, final_only, read_stream_until_done, test_db_file, tiny_scene, unique_temp_dir,
+    DuplexHalf, final_only, fresh_library_file, read_stream_until_done, tiny_scene,
 };
-use crate::serve::{
-    handle_connection,
-    library::{LIBRARY_ERROR_CODE, LibraryHandle},
+use crate::{
+    serve::{
+        handle_connection,
+        library::{LIBRARY_ERROR_CODE, LibraryHandle},
+    },
+    test_support::TempDir,
 };
 use pleochroma_net::{
     handshake,
@@ -20,9 +23,11 @@ use pleochroma_net::{
 };
 use std::{io::Cursor, path::PathBuf};
 
-/// A path no database exists at.
-fn absent_database() -> PathBuf {
-    unique_temp_dir("lazy-library").join("absent.sqlite")
+/// A folder that holds no database, and the path in it no database exists at.
+fn absent_database() -> (TempDir, PathBuf) {
+    let dir = TempDir::new("lazy-library");
+    let path = dir.join("absent.sqlite");
+    (dir, path)
 }
 
 /// A connection's scripted input: the `HELLO`, then `messages` in order.
@@ -73,7 +78,8 @@ fn assert_rendered(events: &[(StreamEvent, Option<Vec<u8>>)], request_id: u32) {
 
 #[test]
 fn a_connection_that_never_asks_the_library_never_opens_it() {
-    let library = LibraryHandle::lazy(absent_database(), None);
+    let (_dir, absent) = absent_database();
+    let library = LibraryHandle::lazy(absent, None);
     let mut duplex = script(&[ClientMessage::Ping { nonce: 7 }, render_request(1)]);
     handle_connection(&mut duplex, 1, &library).unwrap();
 
@@ -90,7 +96,8 @@ fn a_connection_that_never_asks_the_library_never_opens_it() {
 
 #[test]
 fn a_library_request_over_an_unopenable_database_gets_an_error_and_rendering_goes_on() {
-    let library = LibraryHandle::lazy(absent_database(), None);
+    let (_dir, absent) = absent_database();
+    let library = LibraryHandle::lazy(absent, None);
     let mut duplex = script(&[library_request(), render_request(2)]);
     handle_connection(&mut duplex, 1, &library).unwrap();
 
@@ -107,8 +114,8 @@ fn a_library_request_over_an_unopenable_database_gets_an_error_and_rendering_goe
 
 #[test]
 fn the_first_library_request_opens_the_database_and_later_ones_reuse_it() {
-    let path = test_db_file();
-    let library = LibraryHandle::lazy(path.clone(), None);
+    let (_dir, path) = fresh_library_file();
+    let library = LibraryHandle::lazy(path, None);
     assert!(!library.is_open(), "building the handle opens nothing");
     let mut duplex = script(&[library_request(), library_request()]);
     handle_connection(&mut duplex, 1, &library).unwrap();
@@ -123,7 +130,6 @@ fn the_first_library_request_opens_the_database_and_later_ones_reuse_it() {
         );
     }
     assert!(library.is_open());
-
+    // The handle closes before the folder guard removes the folder.
     drop(library);
-    std::fs::remove_file(&path).ok();
 }

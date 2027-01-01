@@ -6,26 +6,26 @@
 //!
 //! Cases:
 //!
-//! - `lc6_build_diamond`, `lc6_build_ruby`: one whole map build on one thread, at the smallest
+//! - `build_diamond`, `build_ruby`: one whole map build on one thread, at the smallest
 //!   quality the public API has (`TrayShadowQuality::Preview`: 256 texels a side before the
 //!   extent scaling, 256 gather directions per texel, 1.5 million photons). The photon budget
 //!   cannot be set smaller from outside the crate. The build does not run the code of the
 //!   landing evaluation; it is the cost of making the map the landing cases read.
-//! - `lc6_frame_paper_with_map`, `lc6_frame_paper_without_map`: 1 000 samples of a high, wide
+//! - `frame_paper_with_map`, `frame_paper_without_map`: 1 000 samples of a high, wide
 //!   frame in which the stone is small and most pixels should see the paper. With the map every
 //!   paper pixel lands in it; without it the paper takes the plain lookup. The difference is
 //!   the cost of the map landing.
-//! - `lc6_frame_stone_with_map`, `lc6_frame_stone_without_map`: the same on the 400x300 frame of
+//! - `frame_stone_with_map`, `frame_stone_without_map`: the same on the 400x300 frame of
 //!   the `tracer_cpu` bench (stone-dominated), where the landings are the stone's escapes and
 //!   the paper around it.
 //!
-//! The landing evaluation the finding names (`sample_environment_channels_at`, in
-//! `optics/raytracer/environment/rig.rs`) is crate-private, so no case calls it alone. The frame
-//! cases reach it from the tracer: a camera ray that misses the stone reaches
+//! The landing evaluation under measurement (`sample_environment_channels_at_with_bases`, in
+//! `optics/raytracer/environment/rig/channels.rs`) is crate-private, so no case calls it alone.
+//! The frame cases reach it from the tracer: a camera ray that misses the stone reaches
 //! `accumulate_miss_radiance`, which calls it with the map attached to the environment; the
-//! stone's exit leaves reach its single-channel twin. A fix (one lighting evaluation, the tray
-//! term per channel) should shorten the `with_map` frame cases and leave the `without_map` ones
-//! and the build cases unchanged.
+//! stone's exit leaves reach it, or its single-channel twin, from the exit split. It evaluates
+//! the lighting direction once and finishes each channel with its own tray term. The `with_map`
+//! frame cases run it; the `without_map` ones and the build cases run none of it.
 //!
 //! Run: `cargo bench -p pleochroma --bench shadow_build --features stone-shadow`; one case:
 //! `cargo bench -p pleochroma --bench shadow_build --features stone-shadow -- <case name>`.
@@ -131,7 +131,8 @@ fn frame(bencher: divan::Bencher, camera: &Camera, shadow: bool) {
     };
     // One untimed batch at the first pixel and sample index checks the workload's output: a
     // frame that traces nothing would read as a fast one.
-    let first = trace_pixels_interleaved(&scene, &soa, 0, STRIDE, 0, 1);
+    let first =
+        trace_pixels_interleaved(&scene, &soa, 0, STRIDE, 0, 1).expect("the bench frame is valid");
     assert!(
         first.iter().all(|sum| sum.is_finite()) && first.iter().any(|sum| *sum != Vec3::ZERO),
         "the traced batch must be finite and not black in every pixel"
@@ -139,79 +140,81 @@ fn frame(bencher: divan::Bencher, camera: &Camera, shadow: bool) {
     let mut iteration = 0u32;
     bencher.bench_local(|| {
         iteration = iteration.wrapping_add(1);
-        black_box(trace_pixels_interleaved(
-            black_box(&scene),
-            black_box(&soa),
-            black_box(iteration % STRIDE),
-            black_box(STRIDE),
-            black_box(iteration),
-            black_box(1),
-        ))
+        black_box(
+            trace_pixels_interleaved(
+                black_box(&scene),
+                black_box(&soa),
+                black_box(iteration % STRIDE),
+                black_box(STRIDE),
+                black_box(iteration),
+                black_box(1),
+            )
+            .expect("the bench frame is valid"),
+        )
     });
 }
 
 /// The camera of the `tracer_cpu` bench: the stone fills the frame.
 fn stone_camera() -> Camera {
-    Camera::new(0.60, 0.45, 2.4, 42.0)
+    Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera")
 }
 
 /// A high, wide camera: the stone is small and most pixels see the paper.
 fn paper_camera() -> Camera {
-    Camera::new(0.60, 0.90, 3.0, 75.0)
+    Camera::new(0.60, 0.90, 3.0, 75.0).expect("a fixed pose is a valid camera")
 }
 
 /// One whole map build of a Diamond round brilliant.
 ///
-/// Serves the landing-evaluation finding as the cost of the map itself; the build does not
-/// run the code the finding names, so a fix should leave this case unchanged.
+/// Measures the cost of the map itself; the build does not run the code of the landing
+/// evaluation.
 #[divan::bench(sample_count = 3)]
-fn lc6_build_diamond(bencher: divan::Bencher) {
+fn build_diamond(bencher: divan::Bencher) {
     build(bencher, &GemMaterial::diamond());
 }
 
 /// One whole map build of a Ruby round brilliant (colored, uniaxial: absorption and two
 /// indices enter the photon trace).
 ///
-/// Serves the landing-evaluation finding as the cost of the map itself; a fix should leave this
-/// case unchanged.
+/// Measures the cost of the map itself; the build does not run the code of the landing
+/// evaluation.
 #[divan::bench(sample_count = 3)]
-fn lc6_build_ruby(bencher: divan::Bencher) {
+fn build_ruby(bencher: divan::Bencher) {
     build(bencher, &GemMaterial::ruby());
 }
 
 /// Paper-dominated frame with the map attached.
 ///
-/// Serves the landing-evaluation finding: every paper pixel lands in the map and evaluates the
-/// lighting direction once per channel. A fix should shorten this case; the saving is the
-/// difference to [`lc6_frame_paper_without_map`] before and after.
+/// Measures the landing evaluation: every paper pixel lands in the map, which evaluates
+/// the lighting direction once and finishes each channel with its own tray term. The difference
+/// to [`frame_paper_without_map`] is the cost of the landing.
 #[divan::bench(sample_count = 30)]
-fn lc6_frame_paper_with_map(bencher: divan::Bencher) {
+fn frame_paper_with_map(bencher: divan::Bencher) {
     frame(bencher, &paper_camera(), true);
 }
 
 /// Paper-dominated frame with the plain tray and no map.
 ///
-/// The reference of [`lc6_frame_paper_with_map`]: the same pixels without the landing. It should
-/// not change with the fix.
+/// The reference of [`frame_paper_with_map`]: the same pixels without the landing.
 #[divan::bench(sample_count = 30)]
-fn lc6_frame_paper_without_map(bencher: divan::Bencher) {
+fn frame_paper_without_map(bencher: divan::Bencher) {
     frame(bencher, &paper_camera(), false);
 }
 
 /// Stone-dominated frame with the map attached.
 ///
-/// Serves the landing-evaluation finding in the frame the applications run: the escapes of the
-/// stone and the paper around it land in the map. A fix should shorten this case by the share
-/// the landings have in it.
+/// Measures the landing evaluation in the frame the applications run: the escapes of the
+/// stone and the paper around it land in the map. The difference to
+/// [`frame_stone_without_map`] is the share the landings have in the frame.
 #[divan::bench(sample_count = 30)]
-fn lc6_frame_stone_with_map(bencher: divan::Bencher) {
+fn frame_stone_with_map(bencher: divan::Bencher) {
     frame(bencher, &stone_camera(), true);
 }
 
 /// Stone-dominated frame with the plain tray and no map.
 ///
-/// The reference of [`lc6_frame_stone_with_map`]. It should not change with the fix.
+/// The reference of [`frame_stone_with_map`]: the same pixels without the landing.
 #[divan::bench(sample_count = 30)]
-fn lc6_frame_stone_without_map(bencher: divan::Bencher) {
+fn frame_stone_without_map(bencher: divan::Bencher) {
     frame(bencher, &stone_camera(), false);
 }

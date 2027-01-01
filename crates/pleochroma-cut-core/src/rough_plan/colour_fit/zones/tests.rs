@@ -14,6 +14,7 @@ use pleochroma::optics::{
     absorption::{AbsorptionBand, AbsorptionTensor},
     zoning::{
         Zone, ZoneAbsorption, ZoneFrame, ZoneKernel, ZoneShape, ZonedAbsorption, ZoningError,
+        axis_reference,
     },
 };
 
@@ -21,7 +22,7 @@ use super::{
     BoundaryPoints, OverlayOptions, RadialRole, RefineError, RefineOptions, ZoneEdit,
     ZoneEditError, ZoneFitError, ZoneLocks, ZoneParameter, apply, apply_with_locks, fit_cylinder,
     fit_half_space, fit_prism, fit_sector, fit_slab,
-    geometry::{axis_reference, least_squares, polygon_normals, solve_linear, sym_eigen3},
+    geometry::{least_squares, polygon_normals, solve_linear, sym_eigen3},
     overlay::surface_traces,
     parameter_value, project_overlay,
     refine::{Evaluation, detached_zones, refine_with},
@@ -93,8 +94,8 @@ fn the_gauss_newton_driver_fits_a_circle() {
         .map(|_| {
             let t = rng.range(0.0, TAU);
             (
-                2.0 + 3.0 * t.cos() + 0.01 * rng.gauss(),
-                -1.0 + 3.0 * t.sin() + 0.01 * rng.gauss(),
+                0.01f64.mul_add(rng.gauss(), 3.0f64.mul_add(t.cos(), 2.0)),
+                0.01f64.mul_add(rng.gauss(), 3.0f64.mul_add(t.sin(), -1.0)),
             )
         })
         .collect();
@@ -206,12 +207,8 @@ fn a_slab_is_recovered_from_two_polylines() {
     assert!(same.is_err(), "coincident planes must be refused");
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a test fixture with named geometry"
-)]
-fn cylinder_points(
-    rng: &mut Rng,
+/// The geometry of a noisy sample of a cylinder's surface.
+struct CylinderSample {
     point: DVec3,
     axis: DVec3,
     radius: f64,
@@ -219,7 +216,18 @@ fn cylinder_points(
     count: usize,
     arc: (f64, f64),
     sigma: f64,
-) -> Vec<DVec3> {
+}
+
+fn cylinder_points(rng: &mut Rng, sample: &CylinderSample) -> Vec<DVec3> {
+    let CylinderSample {
+        point,
+        axis,
+        radius,
+        half_length,
+        count,
+        arc,
+        sigma,
+    } = *sample;
     let (u, v) = axis_reference(axis);
     (0..count)
         .map(|_| {
@@ -235,7 +243,18 @@ fn a_cylinder_with_a_free_axis_is_recovered() {
     let mut rng = Rng(6);
     let axis = DVec3::new(0.2, 0.9, -0.3).normalize();
     let point = DVec3::new(1.0, -2.0, 0.5);
-    let pts = cylinder_points(&mut rng, point, axis, 3.0, 6.0, 150, (0.0, TAU), 0.01);
+    let pts = cylinder_points(
+        &mut rng,
+        &CylinderSample {
+            point,
+            axis,
+            radius: 3.0,
+            half_length: 6.0,
+            count: 150,
+            arc: (0.0, TAU),
+            sigma: 0.01,
+        },
+    );
     let fit = fit_cylinder(&BoundaryPoints::from_points(pts), None, RadialRole::Core)
         .expect("a cylinder fit");
     match fit.shape {
@@ -260,7 +279,18 @@ fn a_cylinder_with_a_fixed_axis_is_recovered_from_a_half_arc() {
     let mut rng = Rng(7);
     let axis = DVec3::new(0.0, 0.3, 1.0).normalize();
     let point = DVec3::new(-1.0, 0.5, 0.0);
-    let pts = cylinder_points(&mut rng, point, axis, 2.5, 4.0, 80, (0.2, 0.2 + PI), 0.01);
+    let pts = cylinder_points(
+        &mut rng,
+        &CylinderSample {
+            point,
+            axis,
+            radius: 2.5,
+            half_length: 4.0,
+            count: 80,
+            arc: (0.2, 0.2 + PI),
+            sigma: 0.01,
+        },
+    );
     let fit = fit_cylinder(
         &BoundaryPoints::from_points(pts),
         Some(axis),
@@ -286,7 +316,18 @@ fn a_cylinder_with_a_fixed_axis_is_recovered_from_a_half_arc() {
 fn the_role_beyond_gives_a_tube_wall() {
     let mut rng = Rng(8);
     let axis = DVec3::Z;
-    let pts = cylinder_points(&mut rng, DVec3::ZERO, axis, 2.0, 3.0, 60, (0.0, TAU), 0.005);
+    let pts = cylinder_points(
+        &mut rng,
+        &CylinderSample {
+            point: DVec3::ZERO,
+            axis,
+            radius: 2.0,
+            half_length: 3.0,
+            count: 60,
+            arc: (0.0, TAU),
+            sigma: 0.005,
+        },
+    );
     let fit = fit_cylinder(
         &BoundaryPoints::from_points(pts.clone()),
         Some(axis),
@@ -307,12 +348,8 @@ fn the_role_beyond_gives_a_tube_wall() {
     assert!(too_small.is_err());
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a test fixture with named geometry"
-)]
-fn prism_points(
-    rng: &mut Rng,
+/// The geometry of a noisy sample of a prism's side faces.
+struct PrismSample {
     point: DVec3,
     axis: DVec3,
     sides: u32,
@@ -321,18 +358,30 @@ fn prism_points(
     half_length: f64,
     count: usize,
     sigma: f64,
-) -> Vec<DVec3> {
+}
+
+fn prism_points(rng: &mut Rng, sample: &PrismSample) -> Vec<DVec3> {
+    let PrismSample {
+        point,
+        axis,
+        sides,
+        apothem,
+        phase,
+        half_length,
+        count,
+        sigma,
+    } = *sample;
     let (u, v) = axis_reference(axis);
     let half_side = apothem * (PI / f64::from(sides)).tan() * 0.95;
     (0..count)
-        .map(|i| {
-            let k = u32::try_from(i).expect("test point counts fit in u32") % sides;
-            let theta = phase + TAU * f64::from(k) / f64::from(sides);
+        .map(|index| {
+            let side = u32::try_from(index).expect("test point counts fit in u32") % sides;
+            let theta = phase + TAU * f64::from(side) / f64::from(sides);
             let normal = u * theta.cos() + v * theta.sin();
             let tangent = -u * theta.sin() + v * theta.cos();
-            let s = rng.range(-half_side, half_side);
-            let h = rng.range(-half_length, half_length);
-            point + axis * h + normal * apothem + tangent * s + rng.noise(sigma)
+            let across = rng.range(-half_side, half_side);
+            let along = rng.range(-half_length, half_length);
+            point + axis * along + normal * apothem + tangent * across + rng.noise(sigma)
         })
         .collect()
 }
@@ -342,7 +391,19 @@ fn a_hexagonal_prism_with_a_fixed_axis_recovers_apothem_and_phase() {
     let mut rng = Rng(9);
     let axis = DVec3::new(0.0, 0.3, 1.0).normalize();
     let point = DVec3::new(0.5, -0.5, 0.0);
-    let pts = prism_points(&mut rng, point, axis, 6, 3.0, 0.2, 5.0, 180, 0.01);
+    let pts = prism_points(
+        &mut rng,
+        &PrismSample {
+            point,
+            axis,
+            sides: 6,
+            apothem: 3.0,
+            phase: 0.2,
+            half_length: 5.0,
+            count: 180,
+            sigma: 0.01,
+        },
+    );
     let fit = fit_prism(
         &BoundaryPoints::from_points(pts),
         6,
@@ -376,7 +437,19 @@ fn a_trigonal_prism_with_a_free_axis_is_recovered() {
     let mut rng = Rng(10);
     let axis = DVec3::new(0.1, -0.2, 1.0).normalize();
     let point = DVec3::new(0.0, 0.0, 0.0);
-    let pts = prism_points(&mut rng, point, axis, 3, 2.5, 1.0, 7.0, 150, 0.01);
+    let pts = prism_points(
+        &mut rng,
+        &PrismSample {
+            point,
+            axis,
+            sides: 3,
+            apothem: 2.5,
+            phase: 1.0,
+            half_length: 7.0,
+            count: 150,
+            sigma: 0.01,
+        },
+    );
     let fit = fit_prism(&BoundaryPoints::from_points(pts), 3, None, RadialRole::Core)
         .expect("a prism fit");
     match fit.shape {
@@ -533,8 +606,9 @@ fn two_zones() -> ZonedAbsorption {
 fn offset_of(z: &ZonedAbsorption, zone: usize) -> f64 {
     parameter_value(&z.zones[zone - 1].shape, ZoneParameter::Offset).expect("an offset")
 }
+
 // ---------------------------------------------------------------------------------------------
-// Overlay
+// Overlay fixture: a bicolor stone, the one half-space zone the overlay tests start from
 // ---------------------------------------------------------------------------------------------
 
 fn bicolour(offset: f64) -> ZonedAbsorption {

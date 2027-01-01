@@ -58,7 +58,7 @@ use super::{
     frame::{GpuFrameRenderer, GpuFrameScene},
     hybrid::cpu_accumulate,
     z_stats::{
-        NULL_OVER_3_SIGMA_RATE, SIGMA_THRESHOLD, Welford, connected_components,
+        NULL_OVER_3_SIGMA_RATE, SIGMA_THRESHOLD, Welford, connected_components, is_stochastic,
         mean_z_within_bound, passes_z_criteria, z_score,
     },
 };
@@ -70,27 +70,17 @@ const FOLD_ORDER_TOLERANCE: f32 = 1e-5;
 // a missing adapter a failure. It lives in `test_support`; the tests that reach it through this
 // module keep their path.
 pub(super) use super::test_support::context_or_skip;
-use super::test_support::gpu_required;
+use super::test_support::or_skip;
 
 /// Acquires a [`GpuFrameRenderer`] for a test that needs real hardware.
 ///
-/// With no adapter the test skips: a note is printed and `None` returned. With
+/// With no adapter the test skips: the skip is reported and `None` returned. With
 /// `PLEOCHROMA_REQUIRE_GPU=1` the same situation fails the test instead, so a machine
 /// that is meant to exercise the GPU cannot pass by silently skipping. This is the one
 /// place that rule lives for this crate's adapter-dependent unit tests; the hardware tests
 /// in `frame::gpu_hardware_tests` call it too.
-pub(super) fn renderer_or_skip(test_name: &str) -> Option<GpuFrameRenderer> {
-    match GpuFrameRenderer::new() {
-        Ok(renderer) => Some(renderer),
-        Err(error) => {
-            assert!(
-                !gpu_required(),
-                "{test_name}: PLEOCHROMA_REQUIRE_GPU=1 but no usable GPU adapter: {error}"
-            );
-            println!("skipping {test_name}: no GPU adapter");
-            None
-        }
-    }
+pub fn renderer_or_skip(test_name: &str) -> Option<GpuFrameRenderer> {
+    or_skip(test_name, GpuFrameRenderer::new())
 }
 
 /// The representative scene: a Diamond Standard Round Brilliant under the Light tent
@@ -105,7 +95,7 @@ struct DiamondFixture {
 impl DiamondFixture {
     fn new() -> Self {
         Self {
-            camera: Camera::new(0.35, 0.28, 5.0, 18.0),
+            camera: Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera"),
             planes: StandardGemCuts::standard_round_brilliant(),
             material: GemMaterial::by_name("Diamond").expect("Diamond is a built-in material"),
         }
@@ -170,6 +160,8 @@ impl MomentAccumulator {
     }
 
     fn add_one_sample_delta(&mut self, delta: &[Vec3]) {
+        assert_eq!(self.sum.len(), delta.len(), "delta length");
+        assert_finite_merge_xyz(delta, "sample delta");
         let moments = self
             .sum
             .iter_mut()
@@ -186,6 +178,7 @@ impl MomentAccumulator {
 
     /// The production merge rule: Σ buffers, Σ counts. No weighting, no averaging.
     fn merge(&mut self, other: &Self) {
+        assert_eq!(self.sum.len(), other.sum.len(), "merge length");
         for (dst, src) in self.sum.iter_mut().zip(&other.sum) {
             *dst += *src;
         }
@@ -216,6 +209,9 @@ struct MergeComparison {
     max_abs_z: f64,
     max_abs_z_pixel: (u32, u32),
     mean_z: f64,
+    /// Pixels with variance on either side (`z_stats::is_stochastic`): the ones whose z has unit
+    /// variance under the null.
+    stochastic_pixels: usize,
 }
 
 impl MergeComparison {
@@ -226,9 +222,16 @@ impl MergeComparison {
         height: u32,
     ) -> Self {
         let total_pixels = (width * height) as usize;
-        let z_grid: Vec<f64> = (0..total_pixels)
-            .map(|p| z_score(&reference.luminance_stats(p), &candidate.luminance_stats(p)))
+        assert!(reference.count > 1 && candidate.count > 1 && total_pixels > 0);
+        assert_eq!(reference.sum.len(), total_pixels, "reference length");
+        assert_eq!(candidate.sum.len(), total_pixels, "candidate length");
+        assert_finite_merge_xyz(&reference.sum, "reference");
+        assert_finite_merge_xyz(&candidate.sum, "candidate");
+        let stats: Vec<(Welford, Welford)> = (0..total_pixels)
+            .map(|p| (reference.luminance_stats(p), candidate.luminance_stats(p)))
             .collect();
+        let z_grid: Vec<f64> = stats.iter().map(|(a, b)| z_score(a, b)).collect();
+        let stochastic_pixels = stats.iter().filter(|(a, b)| is_stochastic(a, b)).count();
         let (max_idx, max_abs_z) =
             z_grid
                 .iter()
@@ -246,16 +249,19 @@ impl MergeComparison {
             max_abs_z,
             max_abs_z_pixel: (max_idx_u32 % width, max_idx_u32 / width),
             mean_z: z_grid.iter().sum::<f64>() / total_pixels as f64,
+            stochastic_pixels,
         }
     }
 
     fn passed(&self) -> bool {
-        passes_z_criteria(
-            self.over_sigma_count,
-            self.total_pixels,
-            NULL_OVER_3_SIGMA_RATE,
-            &self.cluster_sizes,
-        ) && mean_z_within_bound(self.mean_z, self.total_pixels)
+        self.max_abs_z.is_finite()
+            && passes_z_criteria(
+                self.over_sigma_count,
+                self.total_pixels,
+                NULL_OVER_3_SIGMA_RATE,
+                &self.cluster_sizes,
+            )
+            && mean_z_within_bound(self.mean_z, self.total_pixels, self.stochastic_pixels)
     }
 
     fn summary(&self) -> String {
@@ -274,19 +280,54 @@ impl MergeComparison {
 /// Largest per-pixel difference between two sum buffers, relative to that pixel's
 /// largest component magnitude (so a pixel's small channel is judged against its
 /// brightest one, not blown up by its own tiny size).
-fn max_relative_difference(a: &[Vec3], b: &[Vec3]) -> f32 {
+fn max_relative_difference(a: &[Vec3], b: &[Vec3]) -> f64 {
     assert_eq!(a.len(), b.len(), "buffers must cover the same pixels");
+    assert_finite_merge_xyz(a, "first buffer");
+    assert_finite_merge_xyz(b, "second buffer");
     a.iter()
         .zip(b)
         .map(|(a, b)| {
+            let (a, b) = (a.as_dvec3(), b.as_dvec3());
             let scale = a.abs().max_element().max(b.abs().max_element());
             if scale > 0.0 {
-                (*a - *b).abs().max_element() / scale
+                (a - b).abs().max_element() / scale
             } else {
                 0.0
             }
         })
-        .fold(0.0, f32::max)
+        .fold(0.0, f64::max)
+}
+
+fn assert_finite_merge_xyz(values: &[Vec3], label: &str) {
+    assert!(!values.is_empty(), "{label}: empty buffer");
+    for (pixel, xyz) in values.iter().enumerate() {
+        for (component, value) in xyz.to_array().into_iter().enumerate() {
+            assert!(
+                value.is_finite(),
+                "{label}: pixel {pixel}, component {component} is non-finite"
+            );
+        }
+    }
+}
+
+#[test]
+fn merge_comparisons_reject_nonfinite_channels_in_both_operands() {
+    let a = [Vec3::ONE; 2];
+    assert_eq!(max_relative_difference(&a, &a), 0.0);
+    assert_eq!(
+        max_relative_difference(&[Vec3::splat(f32::MAX)], &[Vec3::splat(-f32::MAX)]),
+        2.0,
+    );
+    for component in 0..3 {
+        let mut b = a;
+        b[1][component] = f32::from_bits(0x7fc0_1357);
+        for (left, right) in [(&a, &b), (&b, &a), (&b, &b)] {
+            let panic =
+                std::panic::catch_unwind(|| max_relative_difference(left, right)).unwrap_err();
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(message.contains(&format!("pixel 1, component {component}")));
+        }
+    }
 }
 
 /// CPU-only: two CPU "backends" over `[0, N)` and `[N, 2N)`, merged by adding their
@@ -319,7 +360,7 @@ fn cpu_accumulate_over_disjoint_ranges_sums_to_the_single_run() {
     );
     let diff = max_relative_difference(&single, &merged);
     assert!(
-        diff <= FOLD_ORDER_TOLERANCE,
+        diff <= f64::from(FOLD_ORDER_TOLERANCE),
         "split CPU render differs from the single run by {diff:e} (relative), above \
          {FOLD_ORDER_TOLERANCE:e}"
     );
@@ -374,7 +415,7 @@ mod gpu_hardware_tests {
             .expect("one-dispatch GPU render of [N, 2N)");
         let shape_diff = max_relative_difference(&one_dispatch, &gpu_half.sum);
         assert!(
-            shape_diff <= FOLD_ORDER_TOLERANCE,
+            shape_diff <= f64::from(FOLD_ORDER_TOLERANCE),
             "GPU [N, 2N) in one dispatch differs from per-sample calls by {shape_diff:e}"
         );
 

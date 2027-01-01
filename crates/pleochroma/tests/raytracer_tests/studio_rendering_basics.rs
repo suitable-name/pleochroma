@@ -8,7 +8,7 @@ use pleochroma::{
     optics::{
         materials::GemMaterial,
         raytracer::{
-            LightingPreset, Ray, hash_u32, intersect_polyhedron, trace_spectral_ray,
+            LightingPreset, Ray, TraceRay, hash_u32, intersect_polyhedron, trace_spectral_ray,
             xyz_to_srgb_gamma,
         },
     },
@@ -31,18 +31,34 @@ fn mean_background_rgba(preset: LightingPreset) -> ([u8; 4], Vec3) {
     let mut sum = Vec3::ZERO;
     for seed in 0u32..64 {
         sum += trace_spectral_ray(
-            ray_miss,
+            TraceRay {
+                initial_ray: ray_miss,
+                max_bounces: 12,
+                environment: preset.studio(1.0, 0.85, 0.95),
+                rng_seed: seed,
+                hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+            },
             &planes,
             &diamond,
-            12,
-            preset.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
             None,
         );
     }
     let xyz = sum / 64.0;
     (xyz_to_srgb_gamma(xyz), xyz)
+}
+
+/// The backdrop of a preset is neutral. Measured spreads between the sRGB channels
+/// are 1 (`RingLights` [239, 240, 240], `Daylight` [239, 240, 239]); 6 leaves room for the
+/// noise of the 64 draws and fails for a tinted backdrop (a 10 percent tint of one channel
+/// moves its sRGB value by about 11).
+fn assert_neutral_backdrop(name: &str, rgba: [u8; 4]) {
+    let lo = rgba[..3].iter().min().copied().unwrap_or(0);
+    let hi = rgba[..3].iter().max().copied().unwrap_or(0);
+    assert!(
+        hi - lo <= 6,
+        "the {name} backdrop must be neutral, channels differ by {} (got {rgba:?})",
+        hi - lo
+    );
 }
 
 #[test]
@@ -59,6 +75,7 @@ fn test_background_studio_color_not_blown_out() {
         "the studio background should be lit but not blown out, every channel in 200..=250 \
          (got {rgba:?})"
     );
+    assert_neutral_backdrop("RingLights", rgba);
 }
 
 #[test]
@@ -75,6 +92,7 @@ fn test_daylight_background_is_lit_and_not_blown_out() {
         "the Daylight background should be lit but not blown out, every channel in 200..=250 \
          (got {rgba:?})"
     );
+    assert_neutral_backdrop("Daylight", rgba);
 }
 
 #[test]
@@ -87,13 +105,15 @@ fn test_spectral_raytrace_diamond() {
     };
 
     let xyz = trace_spectral_ray(
-        ray,
+        TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+            rng_seed: 1337,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(1337)),
+        },
         &planes,
         &diamond,
-        12,
-        LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-        1337,
-        (hash_u32(1337) as f32) / 4_294_967_295.0,
         None,
     );
 
@@ -112,13 +132,15 @@ fn test_spectral_raytrace_colored_gem() {
     };
 
     let xyz = trace_spectral_ray(
-        ray,
+        TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+            rng_seed: 42,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(42)),
+        },
         &planes,
         &ruby,
-        12,
-        LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-        42,
-        (hash_u32(42) as f32) / 4_294_967_295.0,
         None,
     );
 
@@ -129,6 +151,7 @@ fn test_spectral_raytrace_colored_gem() {
     );
 }
 
+/// The refractive index is held to 0.005, not 0.05.
 #[test]
 fn test_custom_gem_material_creation_and_rendering() {
     let custom_opal = GemMaterial::new_custom("Custom Opal", 1.450, 0.010, 0.000, [0.1, 0.1, 0.1]);
@@ -145,13 +168,15 @@ fn test_custom_gem_material_creation_and_rendering() {
         dir: Vec3::new(0.0, -1.0, 0.0),
     };
     let xyz = trace_spectral_ray(
-        ray,
+        TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+            rng_seed: 42,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(42)),
+        },
         &planes,
         &custom_opal,
-        12,
-        LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-        42,
-        (hash_u32(42) as f32) / 4_294_967_295.0,
         None,
     );
     assert!(
@@ -170,23 +195,27 @@ fn test_movable_light_source_changes_scene_radiance() {
     };
 
     let xyz1 = trace_spectral_ray(
-        ray,
+        TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.0, 1.2),
+            rng_seed: 42,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(42)),
+        },
         &planes,
         &diamond,
-        12,
-        LightingPreset::RingLights.studio(1.0, 0.0, 1.2),
-        42,
-        (hash_u32(42) as f32) / 4_294_967_295.0,
         None,
     );
     let xyz2 = trace_spectral_ray(
-        ray,
+        TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, std::f32::consts::PI, 0.3),
+            rng_seed: 42,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(42)),
+        },
         &planes,
         &diamond,
-        12,
-        LightingPreset::RingLights.studio(1.0, std::f32::consts::PI, 0.3),
-        42,
-        (hash_u32(42) as f32) / 4_294_967_295.0,
         None,
     );
 

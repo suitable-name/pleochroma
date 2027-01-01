@@ -20,29 +20,62 @@
 //! `GpuBackend::open_stream` answers `Retired` until the backend's own recovery has succeeded.
 
 use super::{
-    credits_default, credits_per_connection,
-    mux::{Delivery, HubCore, pump},
+    HubWaker, credits_default, credits_per_connection,
+    mux::{Delivery, HubCore, RouterEvent, WakeSubmitters, pump, wait_event},
 };
 use pleochroma::renderer::{
     gpu::frame::PreparedPicture,
     gpu_backend::{
-        GpuBackend, GpuStream, StreamConfig, StreamItem, StreamOutcome, StreamSubmitter,
-        StreamUnavailable,
+        GpuBackend, GpuStream, OutcomeSink, StreamConfig, StreamItem, StreamOutcome,
+        StreamSubmitter, StreamUnavailable, TrySubmitError,
     },
 };
 use std::{
     io,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard,
         atomic::AtomicBool,
-        mpsc::{self, RecvTimeoutError},
+        mpsc::{self, Sender},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-/// How long the router waits for an outcome before it looks at the stream and the clock.
-const ROUTE_WAIT: Duration = Duration::from_millis(100);
+use crate::blocks::thread_start::spawn_named;
+
+/// What the stream posts into the router's inbox: each outcome, and its own end (when the
+/// feeder drops the sink), tagged with the stream's generation.
+struct HubSink {
+    generation: u64,
+    events: Sender<RouterEvent<StreamOutcome>>,
+}
+
+impl OutcomeSink for HubSink {
+    fn post(&self, outcome: StreamOutcome) {
+        // The router may have ended; nobody is left to take it.
+        let _ = self.events.send(RouterEvent::Outcome(outcome));
+    }
+}
+
+impl Drop for HubSink {
+    fn drop(&mut self) {
+        let _ = self.events.send(RouterEvent::StreamEnded(self.generation));
+    }
+}
+
+/// Opens a stream on `gpu` whose outcomes go to the hub's router inbox.
+fn open_for_hub(
+    gpu: &Arc<GpuBackend>,
+    core: &Core,
+    ring: usize,
+    generation: u64,
+) -> Result<GpuStream, StreamUnavailable> {
+    let sink = Arc::new(HubSink {
+        generation,
+        events: core.events(),
+    });
+    gpu.open_stream_with_sink(stream_config(ring), sink)
+}
 
 /// How often the router tries to open a stream again after the device was lost.
 const REOPEN_EVERY: Duration = Duration::from_secs(2);
@@ -80,7 +113,7 @@ pub type HubDelivery = Delivery<HubTag, StreamOutcome>;
 type SubmitSlot = Mutex<Option<StreamSubmitter>>;
 
 fn lock_slot(slot: &SubmitSlot) -> MutexGuard<'_, Option<StreamSubmitter>> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner)
+    crate::blocks::lock::lock(slot)
 }
 
 /// The process-wide stream and its fair multiplexer.
@@ -115,6 +148,15 @@ impl HubSubmit {
     }
 }
 
+impl HubSubmit {
+    /// A handle that can wake this connection's blocked submits from another thread: call
+    /// [`HubWaker::wake`] after raising the cancel flag that `give_up` reads.
+    #[must_use]
+    pub fn waker(&self) -> HubWaker {
+        HubWaker::new(Arc::clone(&self.core) as Arc<dyn WakeSubmitters>)
+    }
+}
+
 impl Drop for HubSubmit {
     fn drop(&mut self) {
         self.core.unregister(self.conn);
@@ -136,7 +178,8 @@ impl StreamHub {
     #[must_use]
     pub fn open(gpu: &Arc<GpuBackend>) -> Option<Self> {
         let ring = usize::from(gpu.stream_ring());
-        let stream = match gpu.open_stream(stream_config(ring)) {
+        let core = Arc::new(Core::new());
+        let stream = match open_for_hub(gpu, &core, ring, 0) {
             Ok(stream) => Some(stream),
             Err(StreamUnavailable::Retired) => None,
             Err(reason) => {
@@ -144,7 +187,6 @@ impl StreamHub {
                 return None;
             }
         };
-        let core = Arc::new(Core::new());
         let slot: Arc<SubmitSlot> = Arc::new(Mutex::new(stream.as_ref().map(GpuStream::submitter)));
         let spawned = Self::spawn_threads(&core, &slot, gpu, stream, ring);
         match spawned {
@@ -170,28 +212,40 @@ impl StreamHub {
     ) -> io::Result<Vec<JoinHandle<()>>> {
         let pump_core = Arc::clone(core);
         let pump_slot = Arc::clone(slot);
-        let pump_thread = thread::Builder::new()
-            .name("stream-hub-pump".to_owned())
-            .spawn(move || {
-                pump(pump_core.as_ref(), |id, item: HubItem| {
-                    let submitter = lock_slot(&pump_slot).clone();
-                    let Some(submitter) = submitter else {
-                        return Err(StreamOutcome::DeviceLost { id });
-                    };
-                    let item = StreamItem::new(id, item.picture, item.first_sample, item.samples)
-                        .with_cancel(item.cancel);
-                    submitter
-                        .submit(item)
-                        .map_err(|_| StreamOutcome::DeviceLost { id })
-                });
-            })?;
+        let pump_thread = spawn_named("stream-hub-pump", move || {
+            pump(pump_core.as_ref(), |id, item: HubItem| {
+                let submitter = lock_slot(&pump_slot).clone();
+                let Some(submitter) = submitter else {
+                    return Err(StreamOutcome::DeviceLost { id });
+                };
+                let item = StreamItem::new(id, item.picture, item.first_sample, item.samples)
+                    .with_cancel(item.cancel);
+                submitter
+                    .submit_blocking(item)
+                    .map_err(|error| match error {
+                        TrySubmitError::Closed(_) => StreamOutcome::DeviceLost { id },
+                        TrySubmitError::TooLarge(_) => StreamOutcome::Declined {
+                            id,
+                            reason: "The picture exceeds the GPU stream accumulation budget",
+                        },
+                        TrySubmitError::Full(_) => StreamOutcome::Declined {
+                            id,
+                            reason: "The GPU stream accumulation budget is full",
+                        },
+                    })
+            });
+        })?;
         let route_core = Arc::clone(core);
         let route_slot = Arc::clone(slot);
         let route_gpu = Arc::clone(gpu);
-        let route_thread = thread::Builder::new()
-            .name("stream-hub-router".to_owned())
-            .spawn(move || route(&route_core, &route_slot, &route_gpu, stream, ring))
-            .inspect_err(|_| core.close())?;
+        let Some(inbox) = core.take_router_inbox() else {
+            core.close();
+            return Err(io::Error::other("the router inbox was taken already"));
+        };
+        let route_thread = spawn_named("stream-hub-router", move || {
+            route(&route_core, &route_slot, &route_gpu, stream, ring, &inbox);
+        })
+        .inspect_err(|_| core.close())?;
         Ok(vec![pump_thread, route_thread])
     }
 
@@ -226,34 +280,47 @@ impl Drop for StreamHub {
 
 /// The router thread: hands every outcome of the stream to its connection, reopens the stream
 /// after a loss and logs the statistics.
+///
+/// While a stream is open the router blocks on ONE wait, the hub's inbox (no timeout): it ends
+/// on an outcome, on the end of the stream or on the close, whichever is posted first. The
+/// statistics line is written when an event arrives and the interval has passed.
 fn route(
     core: &Core,
     slot: &SubmitSlot,
     gpu: &Arc<GpuBackend>,
     mut stream: Option<GpuStream>,
     ring: usize,
+    inbox: &mpsc::Receiver<RouterEvent<StreamOutcome>>,
 ) {
+    let mut generation = 0_u64;
     let mut last_open = Instant::now();
     let mut last_stats = Instant::now();
     while !core.is_closed() {
-        let received = stream
-            .as_ref()
-            .map(|open| open.outcomes().recv_timeout(ROUTE_WAIT));
-        match received {
-            Some(Ok(outcome)) => core.deliver(outcome.id(), outcome),
-            Some(Err(RecvTimeoutError::Timeout)) => {}
-            Some(Err(RecvTimeoutError::Disconnected)) => {
-                tracing::warn!("stream hub: the GPU stream ended; batch items go to the CPU");
-                *lock_slot(slot) = None;
-                stream = None;
-                last_open = Instant::now();
-            }
-            None => {
-                thread::sleep(ROUTE_WAIT);
-                if last_open.elapsed() >= REOPEN_EVERY {
+        if stream.is_some() {
+            match wait_event(inbox) {
+                RouterEvent::Outcome(outcome) => core.deliver(outcome.id(), outcome),
+                RouterEvent::StreamEnded(ended) if ended == generation => {
+                    tracing::warn!("stream hub: the GPU stream ended; batch items go to the CPU");
+                    *lock_slot(slot) = None;
+                    stream = None;
                     last_open = Instant::now();
-                    stream = reopen(gpu, slot, ring);
                 }
+                // An older stream's end, or the close (the loop condition sees it).
+                RouterEvent::StreamEnded(_) | RouterEvent::Closed => {}
+            }
+        } else {
+            // No stream: hand out what the last one still posted, then sleep until the next
+            // reopen is due, ending at once on close.
+            while let Ok(event) = inbox.try_recv() {
+                if let RouterEvent::Outcome(outcome) = event {
+                    core.deliver(outcome.id(), outcome);
+                }
+            }
+            core.wait_closed(REOPEN_EVERY.saturating_sub(last_open.elapsed()));
+            if !core.is_closed() && last_open.elapsed() >= REOPEN_EVERY {
+                last_open = Instant::now();
+                generation += 1;
+                stream = reopen(gpu, core, slot, (ring, generation));
             }
         }
         if last_stats.elapsed() >= STATS_EVERY {
@@ -271,8 +338,13 @@ fn route(
 }
 
 /// Tries to open a new stream after a loss and puts its submit handle in `slot`.
-fn reopen(gpu: &Arc<GpuBackend>, slot: &SubmitSlot, ring: usize) -> Option<GpuStream> {
-    let stream = gpu.open_stream(stream_config(ring)).ok()?;
+fn reopen(
+    gpu: &Arc<GpuBackend>,
+    core: &Core,
+    slot: &SubmitSlot,
+    (ring, generation): (usize, u64),
+) -> Option<GpuStream> {
+    let stream = open_for_hub(gpu, core, ring, generation).ok()?;
     *lock_slot(slot) = Some(stream.submitter());
     tracing::info!("stream hub: the GPU stream is open again");
     Some(stream)

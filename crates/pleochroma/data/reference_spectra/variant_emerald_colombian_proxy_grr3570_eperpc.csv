@@ -6,7 +6,7 @@
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/Beryl/Emerald_3570_a.asc; downloaded 2026-10-27; wavelengths sorted ascending, duplicate wavelengths dropped, rows above 1300 nm dropped, values unchanged
 # caltech_header: Emerald, GRR 3570, Afghanistan | 0.859 mm, E perp c
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech
-# note: raw 1290-row files (350-1124 nm); caltech_emerald_grr3570_5nm.csv is the 5 nm resampling of the same data used for the Emerald built-in refit 2026-10-19; written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md)
+# note: Retained E perpendicular c rows: 1300 full; 1250 in [380, 1300] nm inclusive. Upstream full count unverified. Prior local note quoted 1290 per raw file; the 5 nm derivative remains separately recorded. The caltech_emerald_grr3570_5nm.csv is the 5 nm resampling of the same data used for the Emerald built-in refit 2026-10-19; written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md)
 lambda_nm,A
 350.34,0.4562
 350.95,0.4358

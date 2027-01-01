@@ -1,19 +1,22 @@
-//! Which lighting presets this build offers: the two UV lamps belong to the
-//! `physical-color` feature ([`PHYSICS_COLOR_UI`]), like the fluorescence UI they light.
+//! Which lighting presets this build offers: two of them are offered only with the
+//! `physical-color` feature ([`PHYSICS_COLOR_UI`]).
 //!
-//! The data layer still knows every preset (a scene, a job or a design file may name a UV
-//! lamp), so the gate sits where a preset enters the desktop app from outside the combo box:
+//! The data layer still knows every preset (a scene, a job or a design file may name one of
+//! those two), so the gate sits where a preset enters the desktop app from outside the combo box:
 //! the settings file, a saved lighting preset, a design's own lighting and the combo's index.
-//! A UV lamp reaching a build without the feature falls back to the editor default rig
+//! A render job is not among them: it is rendered under the lighting it stores.
+//! A preset of the feature reaching a build without it falls back to the editor default rig
 //! ([`DEFAULT_LIGHTING_RIG`]), never an error.
 
 use pleochroma::optics::LightingPreset;
 
 use crate::{gui::optics::physics_state::PHYSICS_COLOR_UI, settings::model::DEFAULT_LIGHTING_RIG};
 
-/// `preset` itself, or the editor default rig when it is a UV lamp and `uv_offered` is false.
+/// `preset` itself, or the editor default rig when only the feature offers it and `uv_offered`
+/// is false.
 #[must_use]
 pub fn gate_preset(preset: LightingPreset, uv_offered: bool) -> LightingPreset {
+    // The presets of the feature are the two UV lamps.
     if uv_offered || !preset.is_uv_lamp() {
         preset
     } else {
@@ -39,31 +42,8 @@ pub fn offered_from_index(index: i32) -> LightingPreset {
     offered(LightingPreset::from_index(index))
 }
 
-/// The `KitRigThumb` kind of `preset`: 0-12 are the visible-light rigs in `LightingPreset::ALL`
-/// order, 13 and 14 the two UV lamps. Feeds `ViewportModel.lighting_kinds`.
-#[must_use]
-pub const fn rig_kind(preset: LightingPreset) -> i32 {
-    match preset {
-        LightingPreset::LightTent => 0,
-        LightingPreset::IsoHemisphere => 1,
-        LightingPreset::WhiteTray => 2,
-        LightingPreset::ShopLights => 3,
-        LightingPreset::WindowDaylight => 4,
-        LightingPreset::DaylightDome => 5,
-        LightingPreset::DaylightSun => 6,
-        LightingPreset::Daylight => 7,
-        LightingPreset::Incandescent => 8,
-        LightingPreset::IlluminantA => 9,
-        LightingPreset::RingLights => 10,
-        LightingPreset::DarkSpotlight => 11,
-        LightingPreset::Aset => 12,
-        LightingPreset::UvLamp365 => 13,
-        LightingPreset::UvLamp395 => 14,
-    }
-}
-
 /// The rig menu / gallery group of `preset`: 0 lit model, 1 studio, 2 analysis, 3 UV. Feeds
-/// `ViewportModel.lighting_groups`.
+/// `LightingRigRow.group`.
 #[must_use]
 pub const fn rig_group(preset: LightingPreset) -> i32 {
     match preset {
@@ -84,30 +64,18 @@ pub const fn rig_group(preset: LightingPreset) -> i32 {
     }
 }
 
-/// The short name of `preset` for the chip, the rig card and the gallery tiles. Feeds
-/// `ViewportModel.lighting_short_names`.
+/// The presets this build lists, in `LightingPreset::ALL` order: every one, minus the two of the
+/// `physical-color` feature when `uv_offered` is false.
 #[must_use]
-pub const fn rig_short_name(preset: LightingPreset) -> &'static str {
-    match preset {
-        LightingPreset::LightTent => "Light Tent",
-        LightingPreset::IsoHemisphere => "Grading Tray",
-        LightingPreset::WhiteTray => "White Tray",
-        LightingPreset::ShopLights => "Jewellery Shop",
-        LightingPreset::WindowDaylight => "Window Daylight",
-        LightingPreset::DaylightDome => "Sky, No Sun",
-        LightingPreset::DaylightSun => "Sky + Sun",
-        LightingPreset::Daylight => "D65 Daylight",
-        LightingPreset::Incandescent => "Incandescent",
-        LightingPreset::IlluminantA => "Incandescent A",
-        LightingPreset::RingLights => "Ring Lights",
-        LightingPreset::DarkSpotlight => "Dark Spotlight",
-        LightingPreset::Aset => "Contrast View",
-        LightingPreset::UvLamp365 => "UV 365 nm",
-        LightingPreset::UvLamp395 => "UV 395 nm",
-    }
+pub fn offered_presets(uv_offered: bool) -> Vec<LightingPreset> {
+    LightingPreset::ALL
+        .iter()
+        .copied()
+        .filter(|preset| uv_offered || !preset.is_uv_lamp())
+        .collect()
 }
 
-/// One line about `preset` for the rig card. Feeds `ViewportModel.lighting_blurbs`.
+/// One line about `preset` for the rig card. Feeds `LightingRigRow.blurb`.
 #[must_use]
 pub const fn rig_blurb(preset: LightingPreset) -> &'static str {
     match preset {
@@ -133,13 +101,24 @@ pub const fn rig_blurb(preset: LightingPreset) -> &'static str {
 mod tests {
     use super::*;
 
+    /// The rig list the Lighting tab shows is built from the preset table in
+    /// `LightingPreset::ALL` order, the presets of the `physical-color` feature (last) only when
+    /// offered.
+    #[test]
+    fn the_rig_list_is_one_table_in_all_order_with_the_uv_lamps_last_and_optional() {
+        let all = offered_presets(true);
+        assert_eq!(all, LightingPreset::ALL.to_vec());
+        let visible = offered_presets(false);
+        assert_eq!(visible.len(), LightingPreset::ALL.len() - 2);
+        assert!(visible.iter().all(|preset| !preset.is_uv_lamp()));
+        assert!(
+            visible.iter().zip(&all).all(|(a, b)| a == b),
+            "the two lamps are the tail"
+        );
+    }
+
     #[test]
     fn rig_tables_cover_every_preset_in_all_order() {
-        // Kinds follow the UI order and are distinct.
-        for (i, preset) in LightingPreset::ALL.iter().enumerate() {
-            assert_eq!(rig_kind(*preset), i32::try_from(i).unwrap());
-            assert_eq!(rig_kind(*preset), preset.index());
-        }
         let groups: Vec<i32> = LightingPreset::ALL.iter().map(|p| rig_group(*p)).collect();
         assert_eq!(groups.len(), LightingPreset::ALL.len());
         assert!(groups.iter().all(|g| (0..=3).contains(g)));
@@ -149,26 +128,18 @@ mod tests {
         );
         for preset in LightingPreset::ALL {
             assert_eq!(rig_group(preset) == 3, preset.is_uv_lamp());
-            assert_ne!(rig_short_name(preset), "");
             assert_ne!(rig_blurb(preset), "");
         }
-        let names: std::collections::HashSet<&str> = LightingPreset::ALL
-            .iter()
-            .map(|p| rig_short_name(*p))
-            .collect();
-        assert_eq!(
-            names.len(),
-            LightingPreset::ALL.len(),
-            "short names are distinct"
-        );
     }
 
+    /// The rigs under STUDIO are the ones without a sky, which the Lighting tab says of them.
     #[test]
-    fn studio_rigs_are_group_one() {
+    fn the_studio_group_is_the_rigs_without_a_sky() {
         use pleochroma::optics::raytracer::LightingModel;
         for preset in LightingPreset::ALL {
-            if !preset.is_uv_lamp() && preset.model() == LightingModel::Studio {
-                assert_eq!(rig_group(preset), 1);
+            if rig_group(preset) != 3 {
+                let studio = preset.model() == LightingModel::Studio;
+                assert_eq!(rig_group(preset) == 1, studio, "{preset:?}");
             }
         }
     }

@@ -5,7 +5,7 @@
 //! it, so a job that could not be read again is refused when it is saved, not when it is
 //! rendered.
 
-use crate::job::{JOB_FORMAT_VERSION, RenderJobFile};
+use crate::job::{JOB_FORMAT_VERSION, RenderJobFile, format_for};
 use serde::Deserialize;
 use std::fmt;
 
@@ -50,58 +50,146 @@ impl std::error::Error for JobFileError {}
 ///
 /// # Errors
 ///
-/// [`JobFileError::Invalid`] when the job breaks a rule, and
-/// [`JobFileError::Unencodable`] when a number in it cannot be written (NaN, infinity).
+/// [`JobFileError::Invalid`] when the job breaks a rule or does not say the format its content
+/// needs ([`format_for`]), and [`JobFileError::Unencodable`] when a number in it cannot be
+/// written (NaN, infinity).
+///
+/// A reader accepts any format from the lowest the content needs (a file may be older than the
+/// rung of its content), but a writer stamps exactly the format of the content: a job that
+/// forgot to would write the file an older reader draws without that content.
 pub fn to_text(job: &RenderJobFile) -> Result<String, JobFileError> {
-    job.validate()?;
+    job.validate_stored()?;
+    let stamped = format_for(job);
+    if job.format != stamped {
+        return Err(JobFileError::Invalid(format!(
+            "The job says format {}, but a job with its content is written in format {stamped}.",
+            job.format
+        )));
+    }
     let mut text = serde_json::to_string_pretty(job)
         .map_err(|error| JobFileError::Unencodable(error.to_string()))?;
     text.push('\n');
-    if let Err(error) = serde_json::from_str::<RenderJobFile>(&text) {
-        return Err(JobFileError::Unencodable(format!(
-            "a number in the job is not a finite number ({error})."
-        )));
-    }
+    ensure_reads_back(job, &text)?;
     Ok(text)
 }
 
+/// Reads `text` back and compares it with `value`, the value it was written from.
+///
+/// Parsing alone is not enough: JSON writes a NaN or an infinity as `null`, which an optional
+/// number reads back as `None`, and a field serde skips is lost without a word. Both come back
+/// as a different value (a NaN is not even equal to itself), so any difference means the file
+/// would not hold the job.
+///
+/// The fields the file leaves out, and why none makes a legitimate job differ:
+///
+/// - The material's zones (`GemMaterial::zoning`) are refused by `validate` while set; they
+///   travel in the job's own `zoning`.
+/// - The material's own inclusion set (`GemMaterial::inclusions`) is refused by `validate` while
+///   set; a writer moves it out with `RenderJobFile::move_material_inclusions_to_effects`, and
+///   it travels in `scene.effects.material_inclusions`.
+/// - The job's `engine` key is left out for a Path-Traced job, whose Ray options mean nothing;
+///   they have one canonical value (`RenderJobFile::normalise_engine`), which the reader gives
+///   the key it does not find.
+/// - `effects.scratch` is a worker-only note that is the model basis in every job a writer
+///   makes.
+/// - The pose and lattice fields of a Bragg structure (`lattice_from_world`) are left out of
+///   `effects.material_inclusions.structure`; they are the identity for a structure that is
+///   not posed, which is the only one a writer makes.
+///
+/// A job that does hold one of them differently would not read back as written, and is refused.
+fn ensure_reads_back<T>(value: &T, text: &str) -> Result<(), JobFileError>
+where
+    T: serde::de::DeserializeOwned + PartialEq,
+{
+    match serde_json::from_str::<T>(text) {
+        Ok(back) if back == *value => Ok(()),
+        Ok(_) => Err(JobFileError::Unencodable(
+            "a number in the job is not a finite number, or a field of the job cannot be \
+             written to the file, so the file would not read back as this job."
+                .to_string(),
+        )),
+        Err(error) => Err(JobFileError::Unencodable(format!(
+            "a number in the job is not a finite number ({error})."
+        ))),
+    }
+}
+
+/// What reading a job file switched off in it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadNotes {
+    /// The file held the Stone Shadow under a lighting that does not take it.
+    pub shadow_dropped: bool,
+    /// The file held the Tray Reflection under a lighting that does not take it.
+    pub reflection_dropped: bool,
+}
+
 /// Reads a job from JSON text and validates it.
+///
+/// The job may hold stale tilt curves (see [`RenderJobFile::validate_stored`]).
 ///
 /// # Errors
 ///
 /// [`JobFileError::NotAJobFile`], [`JobFileError::NewerFormat`],
 /// [`JobFileError::Malformed`] or [`JobFileError::Invalid`], in that order of checking.
 pub fn from_text(text: &str) -> Result<RenderJobFile, JobFileError> {
+    from_text_with_notes(text).map(|(job, _)| job)
+}
+
+/// [`from_text`] that also says which options of the file it switched off.
+///
+/// # Errors
+///
+/// As [`from_text`].
+pub fn from_text_with_notes(text: &str) -> Result<(RenderJobFile, ReadNotes), JobFileError> {
     read_supported_format(text, JOB_FORMAT_VERSION)
 }
 
 /// Checks the reader's format ceiling before deserializing the scene.
-fn read_supported_format(text: &str, supported: u32) -> Result<RenderJobFile, JobFileError> {
+fn read_supported_format(
+    text: &str,
+    supported: u32,
+) -> Result<(RenderJobFile, ReadNotes), JobFileError> {
     #[derive(Deserialize)]
     struct Probe {
         format: Option<u32>,
     }
-    let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|_| JobFileError::NotAJobFile)?;
-    if !value.is_object() {
+    // Only an object can be a job file. Serde would also read a JSON array as the probe (a
+    // struct accepts a sequence), so the first character is checked here.
+    if !text.trim_start().starts_with('{') {
         return Err(JobFileError::NotAJobFile);
     }
-    // A `format` that is not a number is not one of ours either.
-    let probe: Probe =
-        serde_json::from_value(value.clone()).map_err(|_| JobFileError::NotAJobFile)?;
+    // The probe reads the text itself and skips every other key; a `format` that is not a
+    // number is not one of ours either.
+    let probe: Probe = serde_json::from_str(text).map_err(|_| JobFileError::NotAJobFile)?;
     let Some(found) = probe.format else {
         return Err(JobFileError::NotAJobFile);
     };
     if found > supported {
         return Err(JobFileError::NewerFormat { found, supported });
     }
-    let mut job: RenderJobFile = serde_json::from_value(value)
-        .map_err(|error| JobFileError::Malformed(error.to_string()))?;
+    let mut job: RenderJobFile =
+        serde_json::from_str(text).map_err(|error| JobFileError::Malformed(error.to_string()))?;
     // A legacy file holds a card level, not the tray radiance: convert it once, under the
     // file's own preset and light pose.
     job.upgrade_backdrop_model();
-    job.validate()?;
-    Ok(job)
+    // A file written before the Ray options of a Path-Traced job had one value holds the
+    // dialog's own, in the scene's copy.
+    job.normalise_engine();
+    // The file as it was written is checked before anything in it is upgraded or removed.
+    job.validate_original()?;
+    job.upgrade_optical_model();
+    job.drop_unused_legacy_curves();
+    let had_shadow = job.scene.stone_shadow;
+    let had_reflection = job.scene.tray_reflection > 0.0;
+    if job.normalise_tray_scope() {
+        job.format = format_for(&job);
+    }
+    let notes = ReadNotes {
+        shadow_dropped: had_shadow && !job.scene.stone_shadow,
+        reflection_dropped: had_reflection && job.scene.tray_reflection <= 0.0,
+    };
+    job.validate_stored()?;
+    Ok((job, notes))
 }
 
 #[cfg(test)]
@@ -221,19 +309,77 @@ mod tests {
 
     #[test]
     fn a_newer_format_is_refused_with_the_exact_sentence() {
-        let error = from_text(r#"{"format": 9}"#).unwrap_err();
+        let newer = JOB_FORMAT_VERSION + 1;
+        let error = from_text(&format!(r#"{{"format": {newer}}}"#)).unwrap_err();
         assert_eq!(
             error,
             JobFileError::NewerFormat {
-                found: 9,
-                supported: 8
+                found: newer,
+                supported: JOB_FORMAT_VERSION
             }
         );
         assert_eq!(
             error.to_string(),
-            "This job file was made by a newer version of Pleochroma (format 9); \
-             this version reads format 8."
+            format!(
+                "This job file was made by a newer version of Pleochroma (format {newer}); \
+                 this version reads format {JOB_FORMAT_VERSION}."
+            )
         );
+    }
+
+    /// a job with content that has a rung of its own above the plain ladder (here frosted
+    /// planes) is written in the picture-content format, and a reader one format older refuses
+    /// it instead of drawing it unfrosted.
+    #[test]
+    fn a_reader_one_format_older_refuses_a_picture_content_file() {
+        let mut job = still_job();
+        job.scene.frosted_planes = vec![3, 4, 30];
+        job.format = crate::job::format_for(&job);
+        // Rung 9 is the picture-content rung, not the newest format (the Ray-Traced zones take
+        // format 10), so the test names the number.
+        assert_eq!(job.format, 9);
+        let text = to_text(&job).expect("encode frosted job");
+        assert_eq!(
+            read_supported_format(&text, 8),
+            Err(JobFileError::NewerFormat {
+                found: 9,
+                supported: 8
+            })
+        );
+        assert_eq!(from_text(&text).expect("read the newest format"), job);
+    }
+
+    /// a field serde skips is lost by the file, and the file would not read back as the
+    /// job. Parsing alone did not see this; the comparison does.
+    #[test]
+    fn a_skipped_field_that_the_file_would_lose_is_unencodable() {
+        let mut job = still_job();
+        job.scene.effects.scratch.up.x = 0.5;
+        assert!(matches!(to_text(&job), Err(JobFileError::Unencodable(_))));
+        job.scene.effects.scratch = pleochroma::optics::raytracer::surface::ScratchBasis::MODEL;
+        assert!(to_text(&job).is_ok());
+    }
+
+    /// JSON writes a NaN as `null`, which an optional number reads back as `None`: the
+    /// text parses, but it is not the value that was written.
+    #[test]
+    fn a_nan_in_an_optional_float_does_not_read_back_as_the_value() {
+        #[derive(Debug, PartialEq, serde::Serialize, Deserialize)]
+        struct Holder {
+            value: Option<f32>,
+        }
+        let nan = Holder {
+            value: Some(f32::NAN),
+        };
+        let text = serde_json::to_string(&nan).unwrap();
+        assert!(serde_json::from_str::<Holder>(&text).is_ok());
+        assert!(matches!(
+            ensure_reads_back(&nan, &text),
+            Err(JobFileError::Unencodable(_))
+        ));
+        let fine = Holder { value: Some(0.25) };
+        let text = serde_json::to_string(&fine).unwrap();
+        assert_eq!(ensure_reads_back(&fine, &text), Ok(()));
     }
 
     /// A posed job survives the text bit for bit, and a format-7 reader refuses the file instead
@@ -285,6 +431,29 @@ mod tests {
         assert_eq!(back, job);
         assert_eq!(back.zoning, job.zoning);
         assert!(back.scene.material.zoning.is_none());
+    }
+
+    /// a Ray-Traced job with color zones is written in format 10 and reads back
+    /// with its zones; a file that says format 9 for that content is refused.
+    #[test]
+    fn a_ray_traced_zoned_job_round_trips() {
+        use crate::job::test_support::ray_zoned_still_job;
+        let job = ray_zoned_still_job();
+        assert_eq!(job.format, 10);
+        let text = to_text(&job).expect("encode Ray-Traced zoned job");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["format"], 10);
+        assert!(value.get("zoning").is_some());
+        let back = from_text(&text).expect("read format 10");
+        assert_eq!(back, job);
+        assert!(back.zoning.is_some());
+        let mut older = value;
+        older["format"] = serde_json::json!(9);
+        let error = from_text(&older.to_string()).unwrap_err();
+        assert!(
+            error.to_string().contains("needs at least format 10"),
+            "{error}"
+        );
     }
 
     /// A job lit by a turned HDR map survives the text bit for bit, and a format-5 reader refuses
@@ -361,8 +530,9 @@ mod tests {
     #[test]
     fn an_unzoned_job_writes_no_zoning_key() {
         let text = to_text(&still_job()).unwrap();
-        assert!(!text.contains("zoning"));
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("zoning").is_none());
+        assert!(value["scene"]["material"].get("zoning").is_none());
         assert_eq!(value["format"], 1);
     }
 
@@ -382,6 +552,49 @@ mod tests {
             })
         );
         assert_eq!(from_text(&text).expect("read format 4"), job);
+    }
+
+    /// the three outcomes of the format probe with exact results: a file at the
+    /// reader's ceiling is read, one above it is refused by number, and a file with a
+    /// readable `format` but no content is malformed.
+    #[test]
+    fn the_format_probe_has_three_exact_outcomes() {
+        let job = still_job();
+        let text = to_text(&job).unwrap();
+        assert_eq!(
+            read_supported_format(&text, job.format),
+            Ok((job, ReadNotes::default()))
+        );
+        assert_eq!(
+            read_supported_format(r#"{"format": 9}"#, 8),
+            Err(JobFileError::NewerFormat {
+                found: 9,
+                supported: 8
+            })
+        );
+        let Err(JobFileError::Malformed(message)) = read_supported_format(r#"{"format": 1}"#, 8)
+        else {
+            panic!("a format without content is malformed");
+        };
+        assert!(message.starts_with("missing field"), "{message}");
+    }
+
+    /// the reader deserializes a small probe and then the job, both straight from the
+    /// text. Parsing into a `serde_json::Value`, cloning it for the version probe and converting
+    /// it into the job would hold the job several times, so the body must hold no `Value` and no
+    /// clone.
+    #[test]
+    fn the_format_reader_does_not_build_a_value_tree() {
+        let source = include_str!("codec.rs");
+        let start = source
+            .find("fn read_supported_format(")
+            .expect("the reader exists");
+        let rest = &source[start..];
+        let end = rest.find("\n}").expect("the reader ends");
+        let body = &rest[..end];
+        assert!(!body.contains("Value"), "{body}");
+        assert!(!body.contains(".clone()"), "{body}");
+        assert_eq!(body.matches("serde_json::from_str").count(), 2, "{body}");
     }
 
     #[test]
@@ -435,16 +648,17 @@ mod tests {
         assert!(matches!(error, JobFileError::Invalid(_)), "{error:?}");
     }
 
+    /// The scene validator refuses a number that is not finite before the text is written, so
+    /// the job is told which field it is; the unencodable path stays for the fields outside the
+    /// scene (see `a_nan_in_a_curve_is_unencodable`).
     #[test]
-    fn a_nan_in_the_scene_is_unencodable() {
+    fn a_nan_in_the_scene_is_refused_by_name() {
         let mut job = still_job();
         job.scene.exposure = f32::NAN;
         let error = to_text(&job).unwrap_err();
-        assert!(matches!(error, JobFileError::Unencodable(_)), "{error:?}");
-        assert!(
-            error
-                .to_string()
-                .starts_with("The job could not be saved: ")
+        assert_eq!(
+            error,
+            JobFileError::Invalid("scene.exposure must be finite (got NaN)".to_string())
         );
     }
 
@@ -459,5 +673,97 @@ mod tests {
             curves.brilliance[10] = f32::INFINITY;
         }
         assert!(matches!(to_text(&job), Err(JobFileError::Unencodable(_))));
+    }
+
+    /// A still under the Grading tray with a lit backdrop, holding the given tray options,
+    /// written as it was when both were valid there: format 3 for the shadow alone, 4 with a
+    /// reflection.
+    fn grading_job(shadow: bool, reflection: f32) -> RenderJobFile {
+        let mut job = still_job();
+        job.scene.lighting_preset = pleochroma::optics::raytracer::LightingPreset::IsoHemisphere;
+        job.scene.backdrop = 0.9;
+        job.scene.stone_shadow = shadow;
+        job.scene.tray_reflection = reflection;
+        job.format = if reflection > 0.0 { 4 } else { 3 };
+        job
+    }
+
+    fn text_of(job: &RenderJobFile) -> String {
+        serde_json::to_string(job).expect("the job is JSON")
+    }
+
+    /// a stored job under the Grading tray is read without exactly its two tray
+    /// options, the notes name each, and it is written in the format of what is left. Fails
+    /// when the reader refuses the file, keeps an option or reports one that was not there.
+    #[test]
+    fn a_stored_job_under_the_grading_tray_loses_its_tray_options() {
+        use pleochroma::optics::raytracer::LightingPreset;
+        for (shadow, reflection) in [(true, 0.0), (false, 0.04), (true, 0.04)] {
+            let old = grading_job(shadow, reflection);
+            assert!(old.validate_stored().is_err(), "refused in memory");
+            let (job, notes) = from_text_with_notes(&text_of(&old)).expect("a stored job");
+            let expected = ReadNotes {
+                shadow_dropped: shadow,
+                reflection_dropped: reflection > 0.0,
+            };
+            assert_eq!(notes, expected);
+            assert!(!job.scene.stone_shadow);
+            assert_eq!(job.scene.tray_reflection.to_bits(), 0.0_f32.to_bits());
+            assert_eq!(job.format, 1, "a Path-Traced still without either");
+            assert_eq!(job.validate(), Ok(()));
+            let again = from_text_with_notes(&to_text(&job).expect("written"));
+            assert_eq!(again, Ok((job, ReadNotes::default())));
+
+            let mut tent = old;
+            tent.scene.lighting_preset = LightingPreset::LightTent;
+            let kept = from_text_with_notes(&text_of(&tent));
+            assert_eq!(kept, Ok((tent, ReadNotes::default())));
+        }
+    }
+
+    /// the exception is only for a file that was valid: a format below its content, a
+    /// value out of range and the other lightings without the options stay refused.
+    #[test]
+    fn a_grading_tray_file_that_was_never_valid_is_refused() {
+        use pleochroma::optics::raytracer::LightingPreset;
+        let refused = |job: &RenderJobFile| from_text(&text_of(job)).unwrap_err().to_string();
+        for (mut job, format) in [(grading_job(true, 0.0), 2), (grading_job(false, 0.04), 3)] {
+            job.format = format;
+            assert!(refused(&job).contains("needs at least format"), "{format}");
+        }
+        assert_eq!(
+            refused(&grading_job(false, 1.5)),
+            "Tray reflection must be between 0 and 100 %."
+        );
+        let sentence = "Stone shadow needs a studio light with a backdrop.";
+        for preset in [LightingPreset::Aset, LightingPreset::UvLamp365] {
+            let mut job = grading_job(true, 0.0);
+            job.scene.lighting_preset = preset;
+            assert_eq!(refused(&job), sentence, "{preset:?}");
+        }
+        let mut as_lit = grading_job(true, 0.0);
+        as_lit.scene.backdrop = 0.0;
+        assert_eq!(refused(&as_lit), sentence);
+        let mut mapped = grading_job(true, 0.0);
+        let (scene, source) = crate::job::test_support::hdr_scene();
+        mapped.scene.environment = scene.environment;
+        mapped.hdr = Some(source);
+        assert_eq!(refused(&mapped), sentence);
+    }
+
+    /// the two options go and stale overlay curves stay with their stamp; a
+    /// future curve model is refused before anything is removed.
+    #[test]
+    fn the_tray_exception_keeps_stale_curves_and_refuses_future_ones() {
+        let mut job = grading_job(true, 0.0);
+        job.kind = video_job().kind;
+        crate::job::test_support::video_mut(&mut job).curves_model = 1;
+        let (read, notes) = from_text_with_notes(&text_of(&job)).expect("a stored job");
+        assert!(notes.shadow_dropped && !notes.reflection_dropped);
+        assert_eq!(read.kind, job.kind);
+        assert!(read.validate().is_err(), "the curves are still stale");
+        crate::job::test_support::video_mut(&mut job).curves_model = 3;
+        let error = from_text(&text_of(&job)).unwrap_err().to_string();
+        assert!(error.contains("figure model 3"), "{error}");
     }
 }

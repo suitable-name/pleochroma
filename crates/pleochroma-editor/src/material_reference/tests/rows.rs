@@ -1,36 +1,23 @@
 //! Tests of the table rows, the sort, the filter, the copy text and the shared wording.
 
-use pleochroma::optics::materials::GemMaterial;
+use pleochroma::optics::materials::{CrystalSystem, GemMaterial};
 use pleochroma_cut_core::material::{
-    BuiltinMaterials, MaterialCatalogue, Toughness, built_in_gem_data,
+    BuiltinMaterials, CleavageQuality, MaterialCatalogue, Toughness, built_in_gem_data,
 };
 
 use crate::{
     material_lookup::EditorMaterialLookup,
     material_reference::{
-        Column, CustomGemData, DispersionScale, Filter, GemFacts, Origin, ReferenceRow,
-        dispersion_chip_text, family_line, filter_counts, filter_rows, reference_rows, sort_rows,
-        table_text,
-        text::{DASH, sg_basis_note},
+        CleavageStrength, Column, CustomGemData, DispersionScale, Filter, GemFacts, Origin,
+        ReferenceRow, dispersion_chip_text, family_line, filter_counts, filter_rows,
+        reference_rows, table_text,
+        text::{DASH, NONE_TEXT, sg_basis_note},
     },
 };
 
 const DASH_TEXT: &str = DASH;
 
-const ALL_COLUMNS: [Column; 10] = [
-    Column::Name,
-    Column::CrystalSystem,
-    Column::OpticCharacter,
-    Column::Ri,
-    Column::Birefringence,
-    Column::Dispersion,
-    Column::SpecificGravity,
-    Column::Hardness,
-    Column::Toughness,
-    Column::Cleavage,
-];
-
-fn built_in_rows() -> Vec<ReferenceRow> {
+pub(super) fn built_in_rows() -> Vec<ReferenceRow> {
     let catalogue = MaterialCatalogue::build(&[]);
     reference_rows(&catalogue, &BuiltinMaterials, &[])
 }
@@ -40,19 +27,26 @@ fn custom_stone() -> GemMaterial {
 }
 
 fn rows_with_custom(custom_gem: &[(String, CustomGemData)]) -> Vec<ReferenceRow> {
-    let customs = [custom_stone()];
+    rows_with_stone(custom_stone(), custom_gem)
+}
+
+fn rows_with_stone(
+    stone: GemMaterial,
+    custom_gem: &[(String, CustomGemData)],
+) -> Vec<ReferenceRow> {
+    let customs = [stone];
     let catalogue = MaterialCatalogue::build(&customs);
     let lookup = EditorMaterialLookup::new(&customs);
     reference_rows(&catalogue, &lookup, custom_gem)
 }
 
-fn row<'a>(rows: &'a [ReferenceRow], name: &str) -> &'a ReferenceRow {
+pub(super) fn row<'a>(rows: &'a [ReferenceRow], name: &str) -> &'a ReferenceRow {
     rows.iter()
         .find(|row| row.name == name)
         .unwrap_or_else(|| panic!("no row named {name}"))
 }
 
-/// T-E1: one row per catalogue material, with the origin and tags right.
+/// One row per catalogue material, with the origin and tags right.
 #[test]
 fn rows_cover_the_catalogue_with_origin_and_tags() {
     let rows = built_in_rows();
@@ -81,13 +75,13 @@ fn rows_cover_the_catalogue_with_origin_and_tags() {
     assert_eq!(row(&rows, "Nanosital").species, "Glass-ceramic");
 }
 
-/// T-E1: the texts of one well-known row.
+/// The texts of one well-known row.
 #[test]
 fn diamond_row_texts() {
     let rows = built_in_rows();
     let diamond = row(&rows, "Diamond");
     assert_eq!(diamond.ri_text, "2.417");
-    assert_eq!(diamond.birefringence_text, DASH_TEXT);
+    assert_eq!(diamond.birefringence_text, NONE_TEXT);
     assert_eq!(diamond.dispersion_bg_text, "0.044");
     assert_eq!(diamond.dispersion_fc_text, "0.026");
     assert_eq!(diamond.sg_text, "3.52");
@@ -101,7 +95,7 @@ fn diamond_row_texts() {
     assert_ne!(sapphire.birefringence_text, DASH_TEXT);
 }
 
-/// T-E1: a custom material gets a Custom row, "Not recorded" facts and its own gem data.
+/// A custom material gets a Custom row, "Not recorded" facts and its own gem data.
 #[test]
 fn custom_rows_read_not_recorded_or_their_own_data() {
     let plain = rows_with_custom(&[]);
@@ -113,10 +107,11 @@ fn custom_rows_read_not_recorded_or_their_own_data() {
     assert!(mine.gem.is_empty());
     assert_eq!(mine.gem.summary(), "Not recorded");
     assert_eq!(mine.sg_text, DASH_TEXT);
-    assert_eq!(mine.birefringence_text, DASH_TEXT);
+    assert_eq!(mine.birefringence_text, NONE_TEXT);
     assert_eq!(mine.species, "");
 
     let data = CustomGemData {
+        crystal_system: None,
         mohs: Some((7.5, 7.0)),
         toughness: Some((Toughness::Good, Toughness::Fair)),
         cleavage: Some("Imperfect basal".to_owned()),
@@ -140,7 +135,44 @@ fn custom_rows_read_not_recorded_or_their_own_data() {
     assert_eq!(mine.sort.hardness_low, Some(7.0));
 }
 
-/// T-E1: the card summaries for graded, ungraded and glass materials.
+#[test]
+fn a_custom_material_without_a_stored_system_reads_not_recorded() {
+    let stone = GemMaterial::new_custom("My Stone", 1.62, 0.010, 0.01, [0.1, 0.0, 0.0]);
+    assert_eq!(stone.crystal_system, CrystalSystem::Trigonal);
+    let absent = rows_with_stone(stone.clone(), &[]);
+    assert_eq!(row(&absent, "My Stone").crystal_system, "Not recorded");
+    assert_eq!(
+        filter_rows(&absent, Filter::Custom, "Trigonal"),
+        [] as [&ReferenceRow; 0]
+    );
+    assert_eq!(
+        row(&rows_with_custom(&[]), "My Stone").crystal_system,
+        "Not recorded"
+    );
+
+    for (crystal_system, expected) in [
+        (None, "Not recorded"),
+        (Some(CrystalSystem::Orthorhombic), "Orthorhombic"),
+    ] {
+        let data = CustomGemData {
+            crystal_system,
+            mohs: Some((7.0, 7.5)),
+            ..CustomGemData::default()
+        };
+        let rows = rows_with_stone(
+            stone.clone(),
+            &[
+                ("my stone".to_owned(), data.clone()),
+                ("Sapphire".to_owned(), data),
+            ],
+        );
+        assert_eq!(row(&rows, "My Stone").crystal_system, expected);
+        assert_eq!(row(&rows, "Sapphire").crystal_system, "Trigonal");
+        assert_eq!(filter_rows(&rows, Filter::Custom, expected).len(), 1);
+    }
+}
+
+/// The card summaries for graded, ungraded and glass materials.
 #[test]
 fn facts_summaries_and_hardness_lines() {
     let topaz = GemFacts::for_material("Topaz", false, None);
@@ -156,7 +188,16 @@ fn facts_summaries_and_hardness_lines() {
             .as_deref()
             .is_some_and(|c| c.starts_with("Perfect"))
     );
-    assert_eq!(topaz.cleavage_rank, Some(7));
+    assert_eq!(
+        topaz.cleavage_strength,
+        Some(CleavageStrength::Quality(CleavageQuality::Perfect))
+    );
+    assert_eq!(
+        topaz
+            .cleavage_strength
+            .and_then(CleavageStrength::quality_rank),
+        Some(7)
+    );
     assert_ne!(topaz.sources, [] as [String; 0]);
 
     let glass = GemFacts::for_material("Glass (N-BK7)", false, None);
@@ -182,7 +223,7 @@ fn facts_summaries_and_hardness_lines() {
     assert_eq!(sg_basis_note("Diamond"), None);
 }
 
-/// U15: the cleavage warning covers Perfect, Good and Distinct on the strongest direction.
+/// The cleavage warning covers Perfect, Good and Distinct on the strongest direction.
 #[test]
 fn cleavage_warns_for_distinct_or_better() {
     use crate::material_reference::facts::cleavage_warns;
@@ -208,7 +249,10 @@ fn cleavage_warns_for_distinct_or_better() {
     for row in built_in_rows() {
         assert_eq!(
             cleavage_warns(&row.gem),
-            row.gem.cleavage_rank.is_some_and(|rank| rank >= 5),
+            row.gem
+                .cleavage_strength
+                .and_then(CleavageStrength::quality_rank)
+                .is_some_and(|rank| rank >= 5),
             "{}",
             row.name
         );
@@ -231,6 +275,63 @@ fn cleavage_warns_for_distinct_or_better() {
     assert!(!cleavage_warns(&custom(Some("None"))));
     assert!(!cleavage_warns(&custom(Some("not perfect"))));
     assert!(!cleavage_warns(&custom(None)));
+}
+
+/// A custom material's free-text cleavage is ranked by its leading word.
+#[test]
+fn a_custom_cleavage_text_is_ranked() {
+    let strength = |text: &str| {
+        GemFacts::from_custom(&CustomGemData {
+            cleavage: Some(text.to_owned()),
+            ..CustomGemData::default()
+        })
+        .cleavage_strength
+    };
+    assert_eq!(
+        strength("Perfect basal {001}"),
+        Some(CleavageStrength::Quality(CleavageQuality::Perfect))
+    );
+    assert_eq!(
+        strength("Good in two directions"),
+        Some(CleavageStrength::Quality(CleavageQuality::Good))
+    );
+    assert_eq!(
+        strength("distinct, rhombohedral"),
+        Some(CleavageStrength::Quality(CleavageQuality::Distinct))
+    );
+    assert_eq!(
+        strength("Moderate"),
+        Some(CleavageStrength::Quality(CleavageQuality::Moderate))
+    );
+    assert_eq!(
+        strength("imperfect"),
+        Some(CleavageStrength::Quality(CleavageQuality::Imperfect))
+    );
+    assert_eq!(
+        strength("Indistinct"),
+        Some(CleavageStrength::Quality(CleavageQuality::Indistinct))
+    );
+    assert_eq!(
+        strength("Poor {001}"),
+        Some(CleavageStrength::Quality(CleavageQuality::Poor))
+    );
+    assert_eq!(
+        strength("very poor"),
+        Some(CleavageStrength::Quality(CleavageQuality::VeryPoor))
+    );
+    assert_eq!(strength("none"), Some(CleavageStrength::NoCleavage));
+    assert_eq!(strength("No cleavage"), Some(CleavageStrength::NoCleavage));
+    assert_eq!(strength("conchoidal"), None);
+    assert_eq!(strength("not perfect"), None);
+    assert_eq!(CleavageStrength::NoCleavage.sort_key(), -1.0);
+    assert_eq!(
+        CleavageStrength::Quality(CleavageQuality::VeryPoor).sort_key(),
+        0.0
+    );
+    assert_eq!(
+        CleavageStrength::Quality(CleavageQuality::Perfect).sort_key(),
+        7.0
+    );
 }
 
 /// The Stone tab chip's toughness text: a grade, a range, a directional range, and no grade.
@@ -270,110 +371,7 @@ fn toughness_chip_text_for_grades_ranges_and_gaps() {
     );
 }
 
-/// The sort key of `row` in `column` as the table prints it, `None` where the row has no value.
-fn printed_key(row: &ReferenceRow, column: Column) -> Option<f64> {
-    let parse = |text: &str| text.parse::<f64>().ok();
-    match column {
-        Column::Ri => parse(&row.ri_text),
-        Column::Birefringence => parse(&row.birefringence_text),
-        Column::Dispersion => parse(&row.dispersion_bg_text),
-        Column::SpecificGravity => parse(&row.sg_text),
-        Column::Hardness => row.gem.hardness_range.map(|(_, high)| f64::from(high)),
-        Column::Toughness => row.gem.toughness_rank.map(f64::from),
-        Column::Cleavage => row.gem.cleavage_rank.map(f64::from),
-        Column::Name | Column::CrystalSystem | Column::OpticCharacter => None,
-    }
-}
-
-fn text_key(row: &ReferenceRow, column: Column) -> String {
-    match column {
-        Column::CrystalSystem => row.crystal_system.to_lowercase(),
-        Column::OpticCharacter => row.optic_character.to_lowercase(),
-        _ => row.name.to_lowercase(),
-    }
-}
-
-/// T-E2: every column, both directions: ordered, rows without a value last, ties by name.
-#[test]
-fn sort_orders_every_column_both_ways_with_missing_last() {
-    let original = built_in_rows();
-    for column in ALL_COLUMNS {
-        for descending in [false, true] {
-            let mut rows = original.clone();
-            sort_rows(&mut rows, column, descending);
-            assert_eq!(rows.len(), original.len());
-            if matches!(
-                column,
-                Column::Name | Column::CrystalSystem | Column::OpticCharacter
-            ) {
-                for pair in rows.windows(2) {
-                    let (a, b) = (text_key(&pair[0], column), text_key(&pair[1], column));
-                    assert!(
-                        if descending { a >= b } else { a <= b },
-                        "{column:?} descending {descending}: {a} then {b}"
-                    );
-                }
-                continue;
-            }
-            let keys: Vec<Option<f64>> = rows.iter().map(|r| printed_key(r, column)).collect();
-            let present = keys.iter().take_while(|key| key.is_some()).count();
-            assert!(
-                keys[present..].iter().all(Option::is_none),
-                "{column:?} descending {descending}: a missing value precedes a present one"
-            );
-            for pair in keys[..present].windows(2) {
-                let (a, b) = (pair[0].unwrap_or(0.0), pair[1].unwrap_or(0.0));
-                assert!(
-                    if descending { a >= b } else { a <= b },
-                    "{column:?} descending {descending}: {a} then {b}"
-                );
-            }
-        }
-    }
-}
-
-/// T-E2: the sort is deterministic whatever order the rows come in, and ties fall to the name.
-#[test]
-fn sort_is_deterministic_and_breaks_ties_by_name() {
-    let mut forward = built_in_rows();
-    let mut backward = built_in_rows();
-    backward.reverse();
-    for column in ALL_COLUMNS {
-        for descending in [false, true] {
-            sort_rows(&mut forward, column, descending);
-            sort_rows(&mut backward, column, descending);
-            assert_eq!(forward, backward, "{column:?} descending {descending}");
-        }
-    }
-    let mut rows = built_in_rows();
-    sort_rows(&mut rows, Column::CrystalSystem, false);
-    for pair in rows.windows(2) {
-        if pair[0].crystal_system == pair[1].crystal_system {
-            assert!(pair[0].name.to_lowercase() <= pair[1].name.to_lowercase());
-        }
-    }
-}
-
-/// T-E2: pinned ends of the hardness and toughness sorts.
-#[test]
-fn hardness_and_toughness_sorts_start_where_expected() {
-    let mut rows = built_in_rows();
-    sort_rows(&mut rows, Column::Hardness, true);
-    assert_eq!(rows[0].name, "Diamond");
-    sort_rows(&mut rows, Column::Hardness, false);
-    let softest = rows
-        .iter()
-        .filter_map(|r| r.gem.hardness_range.map(|(_, high)| high))
-        .fold(f32::INFINITY, f32::min);
-    assert!((rows[0].gem.hardness_range.expect("graded").1 - softest).abs() < f32::EPSILON);
-    sort_rows(&mut rows, Column::Toughness, true);
-    let last = rows.last().expect("rows");
-    assert_eq!(last.gem.toughness_rank, None);
-    // Benitoite, Titanite and Nanosital carry no toughness grade and stay behind every graded row.
-    assert!(row(&rows, "Benitoite").gem.toughness.is_none());
-}
-
-/// T-E3: the filter chips, the search over name, species, system, optic character and cleavage,
+/// The filter chips, the search over name, species, system, optic character and cleavage,
 /// and the counts.
 #[test]
 fn filter_and_search_cover_the_documented_fields() {
@@ -446,7 +444,7 @@ fn filter_and_search_cover_the_documented_fields() {
     );
 }
 
-/// T-E4: the header, one line per row, ten fields per line, and the B-G / F-C switch.
+/// The header, one line per row, ten fields per line, and the B-G / F-C switch.
 #[test]
 fn table_text_has_a_header_and_switches_scale() {
     let rows = built_in_rows();
@@ -469,7 +467,7 @@ fn table_text_has_a_header_and_switches_scale() {
         .split('\t')
         .collect();
     assert_eq!(diamond[3], "2.417");
-    assert_eq!(diamond[4], DASH_TEXT);
+    assert_eq!(diamond[4], NONE_TEXT);
     assert_eq!(diamond[5], "0.044");
     assert_eq!(diamond[6], "3.52");
     assert_eq!(diamond[7], "10");
@@ -497,7 +495,38 @@ fn table_text_has_a_header_and_switches_scale() {
     );
 }
 
-/// T-E10: the chip text is the B-G figure to three decimals.
+/// A tab or line break pasted into a custom material's name or cleavage stays inside its cell.
+#[test]
+fn a_tab_or_line_break_in_a_value_stays_inside_its_cell() {
+    let customs = [GemMaterial::new_custom(
+        "Tab\tStone",
+        1.6,
+        0.012,
+        0.0,
+        [0.9, 0.9, 0.9],
+    )];
+    let catalogue = MaterialCatalogue::build(&customs);
+    let lookup = EditorMaterialLookup::new(&customs);
+    let data = CustomGemData {
+        cleavage: Some("Perfect\r\nbasal".to_owned()),
+        ..CustomGemData::default()
+    };
+    let custom_gem = [("Tab\tStone".to_owned(), data)];
+    let rows = reference_rows(&catalogue, &lookup, &custom_gem);
+    let refs: Vec<&ReferenceRow> = rows.iter().collect();
+    let text = table_text(&refs, DispersionScale::BG);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), rows.len() + 1);
+    let line = lines
+        .iter()
+        .find(|line| line.starts_with("Tab Stone\t"))
+        .unwrap_or_else(|| panic!("no cleaned line for the custom material in {text:?}"));
+    assert_eq!(line.matches('\t').count(), 9, "{line}");
+    assert!(line.contains("Tab Stone"), "{line}");
+    assert!(line.contains("Perfect basal"), "{line}");
+}
+
+/// The chip text is the B-G figure to three decimals.
 #[test]
 fn dispersion_chip_text_is_the_bg_figure() {
     let diamond = GemMaterial::by_name("Diamond").expect("diamond");
@@ -512,7 +541,7 @@ fn dispersion_chip_text_is_the_bg_figure() {
     assert!(tooltip.contains("F\u{2013}C, is 0.026"), "{tooltip}");
 }
 
-/// T-E10: the family line is the one text the desktop and the mobile Stone tab show.
+/// The family line is the one text the desktop and the mobile Stone tab show.
 #[test]
 fn family_line_keeps_the_stone_tab_format() {
     let diamond = GemMaterial::by_name("Diamond").expect("diamond");
@@ -523,7 +552,7 @@ fn family_line_keeps_the_stone_tab_format() {
     let sapphire = GemMaterial::by_name("Sapphire").expect("sapphire");
     assert_eq!(
         family_line(&sapphire, Origin::Natural),
-        "Trigonal \u{b7} uniaxial (-) \u{b7} built-in"
+        "Trigonal \u{b7} uniaxial (\u{2212}) \u{b7} built-in"
     );
     assert!(family_line(&sapphire, Origin::Synthetic).ends_with("built-in"));
     assert!(family_line(&custom_stone(), Origin::Custom).ends_with("custom"));
@@ -543,4 +572,220 @@ fn window_phrases_match_the_string_table() {
         "42 materials, hardest first. Values are typical for each species; a dash means not recorded."
     );
     assert_eq!(copied_text(3), "Copied 3 materials as a table.");
+}
+
+/// A built-in without gem data is Natural, the same in the table and on the details header;
+/// only a material of the user's own is Custom.
+#[test]
+fn origin_of_a_built_in_without_gem_data_is_natural() {
+    assert_eq!(Origin::of(false, None), Origin::Natural);
+    assert_eq!(Origin::of(true, None), Origin::Custom);
+    assert_eq!(
+        Origin::of(false, built_in_gem_data("Cubic Zirconia")),
+        Origin::Synthetic
+    );
+    assert_eq!(
+        Origin::of(true, built_in_gem_data("Cubic Zirconia")),
+        Origin::Custom
+    );
+}
+
+/// One row or table reads in the singular; every other count reads in the plural.
+#[test]
+fn counts_read_in_the_singular_for_one() {
+    use crate::material_reference::text::{copied_text, footer_text};
+    assert!(footer_text(1, Column::Name, false).starts_with("1 material, by name."));
+    assert!(footer_text(0, Column::Name, false).starts_with("0 materials, by name."));
+    assert_eq!(copied_text(1), "Copied 1 material as a table.");
+    assert_eq!(copied_text(2), "Copied 2 materials as a table.");
+}
+
+/// Typing the optic sign with an ASCII hyphen-minus finds the rows that print the minus sign.
+#[test]
+fn a_hyphen_minus_finds_the_optic_sign() {
+    let rows = built_in_rows();
+    let names = |query: &str| -> Vec<String> {
+        filter_rows(&rows, Filter::All, query)
+            .iter()
+            .map(|r| r.name.clone())
+            .collect()
+    };
+    let typed = names("uniaxial (-)");
+    assert!(!typed.is_empty(), "the hyphen-minus query finds rows");
+    assert_eq!(typed, names("uniaxial (\u{2212})"));
+    assert_eq!(filter_rows(&rows, Filter::All, "n-bk7").len(), 1);
+}
+
+/// The search placeholder names every field the search reads, and each field of one row
+/// alone finds that row.
+#[test]
+fn the_search_placeholder_names_every_searched_field() {
+    use crate::material_reference::text::{SEARCH_MATCHES, SEARCH_PLACEHOLDER};
+    assert_eq!(
+        SEARCH_MATCHES,
+        "Matches the name, species, crystal system, optic character and cleavage."
+    );
+    for text in [SEARCH_PLACEHOLDER, SEARCH_MATCHES] {
+        for field in ["name", "species", "system", "optic character", "cleavage"] {
+            assert!(text.contains(field), "{field:?} is missing from {text:?}");
+        }
+    }
+    let rows = built_in_rows();
+    let sapphire = row(&rows, "Sapphire");
+    let fields = [
+        sapphire.name.clone(),
+        sapphire.species.clone(),
+        sapphire.crystal_system.clone(),
+        sapphire.optic_character.clone(),
+        sapphire
+            .gem
+            .cleavage
+            .clone()
+            .expect("Sapphire records its cleavage"),
+    ];
+    for query in &fields {
+        assert!(
+            filter_rows(&rows, Filter::All, query)
+                .iter()
+                .any(|found| found.name == "Sapphire"),
+            "{query:?} finds Sapphire"
+        );
+    }
+}
+
+/// A custom material's summary prints what was recorded and each part's own placeholder for
+/// what was not; only a material with nothing recorded reads "Not recorded".
+#[test]
+fn a_custom_summary_shows_what_was_recorded() {
+    let cleavage_only = GemFacts::from_custom(&CustomGemData {
+        cleavage: Some("Perfect basal".to_owned()),
+        ..CustomGemData::default()
+    });
+    assert_eq!(
+        cleavage_only.summary(),
+        "Hardness not recorded \u{b7} Not recorded \u{b7} Perfect basal"
+    );
+    assert_eq!(GemFacts::custom_empty().summary(), "Not recorded");
+    let hardness_only = GemFacts::from_custom(&CustomGemData {
+        mohs: Some((8.0, 8.0)),
+        ..CustomGemData::default()
+    });
+    assert_eq!(
+        hardness_only.summary(),
+        "Mohs 8 \u{b7} Not recorded \u{b7} Cleavage not recorded"
+    );
+}
+
+/// A specific gravity that is not finite or not positive is not recorded: the table prints a
+/// dash and the sort key is empty.
+///
+/// A positive figure prints to two decimals and sorts by value.
+#[test]
+fn an_unusable_specific_gravity_reads_as_a_dash() {
+    let customs = [custom_stone()];
+    let lookup = EditorMaterialLookup::new(&customs);
+    for sg in [f64::NAN, 0.0, -2.0, f64::INFINITY] {
+        let catalogue = MaterialCatalogue::build_with_sg(&customs, &[("My Stone".to_owned(), sg)]);
+        let rows = reference_rows(&catalogue, &lookup, &[]);
+        let mine = row(&rows, "My Stone");
+        assert_eq!(mine.sg_text, DASH_TEXT, "sg {sg}");
+        assert_eq!(mine.sort.sg, None, "sg {sg}");
+    }
+    let catalogue = MaterialCatalogue::build_with_sg(&customs, &[("My Stone".to_owned(), 3.5)]);
+    let rows = reference_rows(&catalogue, &lookup, &[]);
+    let mine = row(&rows, "My Stone");
+    assert_eq!(mine.sg_text, "3.50");
+    assert_eq!(mine.sort.sg, Some(3.5));
+}
+
+/// A Knoop figure makes the hardness line approximate; without one the line is the Mohs figure.
+#[test]
+fn a_knoop_figure_makes_the_hardness_line_approximate() {
+    let knoop = GemFacts {
+        hardness: Some("6".to_owned()),
+        knoop: Some("HK 610 (Knoop)".to_owned()),
+        ..GemFacts::default()
+    };
+    assert_eq!(
+        knoop.hardness_line().as_deref(),
+        Some("about 6 (Mohs) \u{b7} HK 610 (Knoop)")
+    );
+    let plain = GemFacts {
+        hardness: Some("6".to_owned()),
+        ..GemFacts::default()
+    };
+    assert_eq!(plain.hardness_line().as_deref(), Some("6 (Mohs)"));
+}
+
+/// The row's search key is its five searched fields, folded and joined by U+0000, so a query
+/// matches one field at a time and the key carries the folded spelling of each field.
+#[test]
+fn the_search_key_holds_every_searched_field_once() {
+    use crate::material_reference::rows::search_fold;
+    let rows = built_in_rows();
+    let sapphire = row(&rows, "Sapphire");
+    let expected = [
+        search_fold(&sapphire.name),
+        search_fold(&sapphire.species),
+        search_fold(&sapphire.crystal_system),
+        search_fold(&sapphire.optic_character),
+        search_fold(sapphire.gem.cleavage.as_deref().unwrap_or("")),
+    ]
+    .join("\u{0}");
+    assert_eq!(sapphire.search_key, expected);
+    for row in &rows {
+        assert_eq!(row.search_key.matches('\u{0}').count(), 4, "{}", row.name);
+    }
+    // "Corundum" ends the species field and "Trigonal" starts the crystal system: no row
+    // matches across the field boundary, with or without a space.
+    assert!(
+        filter_rows(&rows, Filter::All, "corundumtrigonal").is_empty(),
+        "no row joins two fields"
+    );
+    assert!(
+        filter_rows(&rows, Filter::All, "rundum t").is_empty(),
+        "a query spanning two fields finds no row"
+    );
+    assert!(sapphire.search_key.contains("ire\0cor"));
+    for query in ["ire\0cor", "rundum\0t", "\0"] {
+        assert!(
+            filter_rows(&rows, Filter::All, query).is_empty(),
+            "{query:?}"
+        );
+    }
+    for query in ["ire", "cor", "rundum", "trigonal"] {
+        assert!(
+            filter_rows(&rows, Filter::All, query).contains(&sapphire),
+            "{query}"
+        );
+    }
+    // The key is folded: lowercase, and an ASCII hyphen read as the minus sign.
+    let glass = row(&rows, "Glass (N-BK7)");
+    assert!(
+        glass.search_key.contains("glass (n\u{2212}bk7)"),
+        "{}",
+        glass.search_key
+    );
+    let topaz = row(&rows, "Topaz");
+    assert!(
+        topaz.search_key.starts_with("topaz\u{0}"),
+        "{}",
+        topaz.search_key
+    );
+}
+
+/// Case-insensitive text order compares the lowercase mapping of each character: two spellings
+/// of one word compare equal and the order does not allocate a lowercase string.
+#[test]
+fn case_insensitive_order_ignores_case() {
+    use crate::material_reference::rows::cmp_ignore_case;
+    use std::cmp::Ordering;
+    assert_eq!(cmp_ignore_case("Sapphire", "sapphire"), Ordering::Equal);
+    assert_eq!(cmp_ignore_case("Alexandrite", "beryl"), Ordering::Less);
+    assert_eq!(cmp_ignore_case("beryl", "ALEXANDRIte"), Ordering::Greater);
+    assert_eq!(cmp_ignore_case("", ""), Ordering::Equal);
+    assert_eq!(cmp_ignore_case("a", ""), Ordering::Greater);
+    assert_eq!(cmp_ignore_case("", "a"), Ordering::Less);
+    // A character whose lowercase is two characters expands in place.
+    assert_eq!(cmp_ignore_case("\u{130}", "i\u{307}"), Ordering::Equal);
 }

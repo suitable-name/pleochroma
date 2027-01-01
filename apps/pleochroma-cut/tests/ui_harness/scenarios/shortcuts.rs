@@ -1,21 +1,28 @@
 //! Scenarios: the main window's keyboard shortcuts (`global_shortcuts` in `ui/app.slint`).
 //!
 //! `shortcut_chords` drives every chord from a state where it applies and checks its effect;
-//! `shortcut_modal_and_text_guards` proves the two things a shortcut must NOT do: act while a
-//! modal overlay is open, and steal plain digits from a text field.
+//! `shortcut_modal_and_text_guards` (in `guards`) proves the two things a shortcut must NOT do:
+//! act while a modal overlay is open, and steal plain digits from a text field.
 //!
 //! GAP: Ctrl+Meta variants (the same arms test `event.modifiers.meta`) are not repeated, and the
 //! cutting-mode key table (`CuttingModeModel.handle_key`) is not covered here.
 
-use super::{Scenario, dialogs, existing_install};
+mod guards;
+mod overlay;
+
+use super::{
+    Scenario, dialogs,
+    editor::{Card, template_design},
+    existing_install,
+};
 use crate::support::{
     Ctx, SecondaryWindow,
     app::{pump, wait_until},
-    coverage,
+    effects::Credit,
 };
 use pleochroma_cut::{
-    CommandPaletteModel, EditorModel, LibraryModel, MainWindow, ParametersModel, PreferencesModel,
-    ShortcutsModel, SolidPreviewModel, TrialsModel, ViewportModel, harness_support,
+    CommandPaletteModel, EditorModel, SolverState, KeyboardModel, LibraryModel, MainWindow, ParametersModel, PreferencesModel,
+    ShortcutsModel, SolidPreviewModel, TrialsModel, VariantsModel, ViewportModel, harness_support,
 };
 use slint::{ComponentHandle, Model};
 use std::{
@@ -23,6 +30,7 @@ use std::{
     hash::{Hash, Hasher},
     time::Duration,
 };
+use uiprobe::AccessibleRole;
 
 /// The scenarios of this file.
 pub fn scenarios() -> Vec<Scenario> {
@@ -35,7 +43,12 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "shortcut_modal_and_text_guards",
             seed: existing_install,
-            run: shortcut_modal_and_text_guards,
+            run: guards::shortcut_modal_and_text_guards,
+        },
+        Scenario {
+            name: "the_shortcut_list_is_announced_as_a_dialog_in_the_app",
+            seed: existing_install,
+            run: overlay::the_shortcut_list_is_announced_as_a_dialog_in_the_app,
         },
     ]
 }
@@ -66,9 +79,9 @@ fn flag(value: bool) -> i64 {
     i64::from(value)
 }
 
-fn design_hash(ui: &MainWindow) -> i64 {
+fn design_hash(_: &MainWindow) -> i64 {
     let mut hasher = DefaultHasher::new();
-    dialogs::design_signature(ui).hash(&mut hasher);
+    harness_support::editor_design_dump().hash(&mut hasher);
     // Wrap-around is fine: only equality of two hashes matters.
     hasher.finish().cast_signed()
 }
@@ -84,7 +97,13 @@ fn place_and_panel(ui: &MainWindow) -> i64 {
     i64::from(ui.get_active_tab()) * 10 + flag(ui.global::<ParametersModel>().get_open())
 }
 
-/// The Cutting Instructions tab with the library list folded to its rail. The tab change is
+/// The place on screen and the side panel's state as one number: the place times a hundred plus
+/// [`parameters_state`].
+fn place_and_parameters(ui: &MainWindow) -> i64 {
+    i64::from(ui.get_active_tab()) * 100 + parameters_state(ui)
+}
+
+/// Cutting Instructions with the library list folded to its rail. The tab change is
 /// pumped first: changing the place may reopen a list that the window's width had folded
 /// (`WindowState.sync_library_auto_collapse`), and the fold below must come after that.
 fn library_folded_on_cutting_tab(ctx: &mut Ctx<'_>) -> bool {
@@ -154,6 +173,21 @@ fn after_edit(ctx: &mut Ctx<'_>) -> bool {
     dialogs::edit_design(ctx)
 }
 
+/// An edit with the Inspector's History tab showing the Trials view: the view's rows model is
+/// built only while the Trials view is shown, so the Ctrl+Shift+K probe can read the new row.
+fn after_edit_in_trials_view(ctx: &mut Ctx<'_>) -> bool {
+    if !after_edit(ctx) {
+        return false;
+    }
+    let ui = ctx.app.ui();
+    let editor = ui.global::<EditorModel>();
+    editor.set_inspector_tab(4);
+    editor.set_inspector_collapsed(false);
+    ui.global::<VariantsModel>().set_view(2);
+    pump(300);
+    true
+}
+
 /// An edit that leaves the design stale: the design's first solve ends first (an edit that
 /// lands while it runs would be solved by it), auto-solve goes off so nothing solves the edit,
 /// and the setup waits until the design reads stale. This turns auto-solve off for the
@@ -182,12 +216,15 @@ fn after_edit_and_undo(ctx: &mut Ctx<'_>) -> bool {
         return false;
     }
     let ui = ctx.app.ui().clone_strong();
-    let edited = dialogs::design_signature(&ui);
+    let edited = harness_support::editor_design_dump();
+    if !ctx.expect(edited.is_some(), "edit-design", "no design is open") {
+        return false;
+    }
     ui.global::<EditorModel>().invoke_undo();
     ctx.wait_for(
         "the setup undo takes effect",
         Duration::from_secs(5),
-        || dialogs::design_signature(&ui) != edited,
+        || harness_support::editor_design_dump() != edited,
     )
 }
 
@@ -216,11 +253,11 @@ fn select_first_tier(ctx: &mut Ctx<'_>) -> bool {
 
 /// How "solved" the design is: stale 0, solving 1, solved 2, failed 3.
 fn solve_rank(ui: &MainWindow) -> i64 {
-    match ui.global::<EditorModel>().get_solve_state().as_str() {
-        "stale" => 0,
-        "solving" => 1,
-        "solved" => 2,
-        _ => 3,
+    match ui.global::<EditorModel>().get_solve_state() {
+        SolverState::Stale => 0,
+        SolverState::Solving => 1,
+        SolverState::Solved => 2,
+        SolverState::Failed => 3,
     }
 }
 
@@ -235,7 +272,7 @@ fn parameters_state(ui: &MainWindow) -> i64 {
 const CASES: &[Case] = &[
     Case {
         chord: "Ctrl+2",
-        effect: "switches to the Cutting Table tab (1)",
+        effect: "goes to Cutting Instructions (1)",
         record: None,
         setup: |ctx| tab_to(ctx, 0),
         probe: |ui| i64::from(ui.get_active_tab()),
@@ -243,7 +280,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+3",
-        effect: "switches to the Attachments tab (2)",
+        effect: "goes to Files & Downloads (2)",
         record: None,
         setup: |ctx| tab_to(ctx, 0),
         probe: |ui| i64::from(ui.get_active_tab()),
@@ -251,7 +288,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+1",
-        effect: "switches back to the Design place (0)",
+        effect: "goes back to the Design place (0)",
         record: None,
         setup: |ctx| tab_to(ctx, 2),
         probe: |ui| i64::from(ui.get_active_tab()),
@@ -277,7 +314,7 @@ const CASES: &[Case] = &[
         chord: "Ctrl+Shift+K",
         effect: "keeps the design as a trial (the Trials list gets a row)",
         record: Some("TrialsModel.keep_trial"),
-        setup: after_edit,
+        setup: after_edit_in_trials_view,
         probe: |ui| {
             i64::try_from(ui.global::<TrialsModel>().get_rows().row_count()).unwrap_or(i64::MAX)
         },
@@ -325,7 +362,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+E",
-        effect: "goes from the Files tab (2) to the Design place (0) and leaves the panel unfolded",
+        effect: "goes from Files & Downloads (2) to the Design place (0) and leaves the panel unfolded",
         record: None,
         setup: |ctx| tab_to(ctx, 2),
         probe: place_and_panel,
@@ -333,7 +370,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+E",
-        effect: "goes from the Cutting Instructions tab (1) to the Design place (0) and leaves the panel unfolded",
+        effect: "goes from Cutting Instructions (1) to the Design place (0) and leaves the panel unfolded",
         record: None,
         setup: |ctx| tab_to(ctx, 1),
         probe: place_and_panel,
@@ -373,6 +410,14 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+Shift+F",
+        effect: "leaves the folded library list alone (it is the tier filter)",
+        record: None,
+        setup: library_folded_on_design_place,
+        probe: |ui| flag(ui.global::<LibraryModel>().get_panel_collapsed()),
+        expect: |before, after| before == 1 && after == 1,
+    },
+    Case {
+        chord: "Ctrl+Shift+F",
         effect: "pulses the tier filter's focus request",
         record: None,
         setup: nothing,
@@ -396,6 +441,30 @@ const CASES: &[Case] = &[
         expect: |before, after| before == 0 && after == 10,
     },
     Case {
+        chord: "Ctrl+Shift+F",
+        effect: "goes from Files & Downloads (2) to the Design place with the Tiers tab shown",
+        record: None,
+        setup: |ctx| panel_on_lighting_tab(ctx) && tab_to(ctx, 2),
+        probe: place_and_parameters,
+        expect: |before, after| before == 212 && after == 10,
+    },
+    Case {
+        chord: "Ctrl+Shift+F",
+        effect: "goes from Cutting Instructions (1) to the Design place with the Tiers tab shown",
+        record: None,
+        setup: |ctx| panel_on_lighting_tab(ctx) && tab_to(ctx, 1),
+        probe: place_and_parameters,
+        expect: |before, after| before == 112 && after == 10,
+    },
+    Case {
+        chord: "Ctrl+Shift+F",
+        effect: "pulses the tier filter's focus request from Files & Downloads",
+        record: None,
+        setup: |ctx| tab_to(ctx, 2),
+        probe: |ui| i64::from(ui.global::<EditorModel>().get_filter_focus_pulse()),
+        expect: |before, after| after > before,
+    },
+    Case {
         chord: "Ctrl+Alt+1",
         effect: "unfolds the side panel on its Stone tab",
         record: None,
@@ -405,7 +474,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+Alt+2",
-        effect: "unfolds the side panel on its Lighting & Environment tab",
+        effect: "unfolds the side panel on its Lighting tab",
         record: None,
         setup: panel_folded,
         probe: parameters_state,
@@ -413,7 +482,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+Alt+3",
-        effect: "unfolds the side panel on its Render & Output tab",
+        effect: "unfolds the side panel on its Render tab",
         record: None,
         setup: panel_folded,
         probe: parameters_state,
@@ -421,7 +490,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+Alt+2",
-        effect: "goes from the Files tab (2) to the Design place with the Lighting tab shown",
+        effect: "goes from Files & Downloads (2) to the Design place with the Lighting tab shown",
         record: None,
         setup: |ctx| tab_to(ctx, 2),
         probe: |ui| i64::from(ui.get_active_tab()) * 100 + parameters_state(ui),
@@ -577,9 +646,11 @@ fn reset(ctx: &Ctx<'_>) {
     ui.global::<ShortcutsModel>().set_open(false);
     let editor = ui.global::<EditorModel>();
     editor.set_new_dialog_open(false);
-    editor.set_text_focus(false);
     editor.set_selected_tier_index(-1);
     editor.set_tier_table_collapsed(false);
+    editor.set_inspector_tab(0);
+    editor.set_inspector_collapsed(false);
+    ui.global::<VariantsModel>().set_view(0);
     ui.global::<LibraryModel>().set_panel_collapsed(false);
     ui.global::<ParametersModel>().invoke_show_panel(0);
     let viewport = ui.global::<ViewportModel>();
@@ -590,8 +661,9 @@ fn reset(ctx: &Ctx<'_>) {
     pleochroma_cut::gui::help::close_help_window();
     harness_support::clear_picker_answers();
     pump(150);
-    // Closing the palette bumps the pulse that hands the keyboard back to the main scope.
     ui.global::<CommandPaletteModel>().invoke_close_palette();
+    // A text field the last case left focused would keep the keys: hand them to the main scope.
+    ui.global::<KeyboardModel>().invoke_call_home();
     pump(150);
 }
 
@@ -615,6 +687,7 @@ fn run_case(ctx: &mut Ctx<'_>, case: &Case) {
     pump(150);
     let ui = ctx.app.ui().clone_strong();
     let before = (case.probe)(&ui);
+    let credit = case.record.map(Credit::callback);
     ctx.press(case.chord);
     let held = wait_until(effect_bound(case), || {
         (case.expect)(before, (case.probe)(&ui))
@@ -628,10 +701,33 @@ fn run_case(ctx: &mut Ctx<'_>, case: &Case) {
             case.chord, case.effect
         ),
     );
-    if held && let Some(key) = case.record {
-        coverage::record_callback(key);
+    if let Some(credit) = credit {
+        credit.judge(held);
     }
     ctx.check_health(&format!("shortcut {}", case.chord));
+}
+
+/// Each place chord opens the place with that name.
+fn places_have_their_names(ctx: &mut Ctx<'_>) {
+    reset(ctx);
+    for (chord, name) in [
+        ("Ctrl+2", "Cutting Instructions"),
+        ("Ctrl+3", "Files & Downloads"),
+        ("Ctrl+1", "Design"),
+    ] {
+        ctx.press(chord);
+        let selected = wait_until(Duration::from_secs(3), || {
+            ctx.app.main_view().by_label(name).iter().any(|element| {
+                element.accessible_role() == Some(AccessibleRole::Tab)
+                    && element.accessible_item_selected() == Some(true)
+            })
+        });
+        ctx.expect(
+            selected,
+            "place-name",
+            format!("{chord} did not select the place named {name:?}"),
+        );
+    }
 }
 
 /// Every chord of `global_shortcuts`, table-driven, from a template design on the Design place:
@@ -643,141 +739,15 @@ fn run_case(ctx: &mut Ctx<'_>, case: &Case) {
 /// the selection; the digits 1-5 set the picture's view on the Design place (4, the Diagram, only
 /// while the editor's design is on the picture).
 fn shortcut_chords(ctx: &mut Ctx<'_>) {
-    if !dialogs::create_template_design(ctx) {
+    if !template_design(ctx, Card::First) {
         return;
     }
     ctx.check_health("template design for the shortcuts");
     for case in CASES {
         run_case(ctx, case);
     }
-    ctrl_o_opens_picker(ctx);
-    reset(ctx);
-}
-
-/// Ctrl+O on the (unsaved) template design: the "discard the unsaved changes?" confirm appears and
-/// the picker is not asked yet; Discard then asks the file picker (answered cancel).
-fn ctrl_o_opens_picker(ctx: &mut Ctx<'_>) {
-    reset(ctx);
-    harness_support::queue_picker_cancel();
-    pump(100);
-    let ui = ctx.app.ui().clone_strong();
-    let editor = ui.global::<EditorModel>();
-    ctx.press("Ctrl+O");
-    let asked = wait_until(Duration::from_secs(3), || editor.get_unsaved_dialog_open());
-    ctx.expect(
-        asked,
-        "shortcut-effect",
-        "Ctrl+O should ask whether to discard the unsaved design before opening a file",
-    );
-    if asked {
-        editor.invoke_unsaved_dialog_discard();
-    }
-    let picked = wait_until(Duration::from_secs(3), || {
-        harness_support::pending_picker_answers() == 0
-    });
-    ctx.expect(
-        picked,
-        "shortcut-effect",
-        "Ctrl+O (after Discard) should ask the file picker (Open)",
-    );
-    if asked && picked {
-        coverage::record_callback("EditorModel.open_native");
-    }
-    harness_support::clear_picker_answers();
-    editor.set_unsaved_dialog_open(false);
-    pump(150);
-    ctx.check_health("shortcut Ctrl+O");
-}
-
-/// What a modal overlay swallows: with `open` showing, the main chords do nothing; Esc closes it.
-fn modal_guard(
-    ctx: &mut Ctx<'_>,
-    name: &str,
-    open: fn(&MainWindow),
-    is_open: fn(&MainWindow) -> bool,
-) {
-    reset(ctx);
-    let ui = ctx.app.ui().clone_strong();
-    open(&ui);
-    pump(250);
-    ctx.expect(is_open(&ui), "modal-opens", format!("{name}: did not open"));
-    ctx.press("Ctrl+2");
-    ctx.press("Ctrl+N");
-    ctx.press("Ctrl+K");
-    ctx.press("3");
-    let leaked = ui.get_active_tab() != 0
-        || ui.global::<EditorModel>().get_new_dialog_open()
-        || ui.global::<CommandPaletteModel>().get_open()
-        || ui.global::<SolidPreviewModel>().get_view_mode() != 0;
-    ctx.expect(
-        !leaked,
-        "modal-swallows-chords",
-        format!(
-            "{name} is open, yet Ctrl+2 / Ctrl+N / Ctrl+K / 3 reached the main window's shortcuts"
-        ),
-    );
-    ctx.press("Escape");
-    pump(150);
-    ctx.expect(
-        !is_open(&ui),
-        "modal-closes",
-        format!("{name}: Esc did not close it"),
-    );
-    ctx.check_health(&format!("{name} swallows main chords"));
-}
-
-/// A text field that has the keyboard keeps plain digits and "?" (they are typed, not
-/// shortcuts).
-fn text_field_guard(ctx: &mut Ctx<'_>) {
-    reset(ctx);
-    let ui = ctx.app.ui().clone_strong();
-    let view = ctx.app.main_view();
-    let Some(field) = view.try_find("Search the Library") else {
-        ctx.expect(false, "text-field", "no library search field to type into");
-        return;
-    };
-    dialogs::click_center(&ui, &field);
-    ctx.press("3");
-    ctx.press("?");
-    pump(200);
-    let typed = field.accessible_value().map_or_default(|v| v.to_string());
-    let mode = ui.global::<SolidPreviewModel>().get_view_mode();
-    let overlay = ui.global::<ShortcutsModel>().get_open();
-    ctx.expect(
-        mode == 0 && !overlay,
-        "text-field-keeps-keys",
-        format!("typing 3 and ? in the library search switched the Solid view to {mode} or opened the shortcuts ({overlay})"),
-    );
-    ctx.expect(
-        typed.contains('3'),
-        "text-field-types",
-        format!("the library search holds {typed:?} after typing 3 and ?"),
-    );
-    field.set_accessible_value("");
-    pump(300);
-    ui.global::<ShortcutsModel>().set_open(false);
-    ctx.check_health("text field keeps digits");
-}
-
-/// Two guards. A modal overlay (Preferences, the shortcuts overlay) swallows the main chords
-/// (Ctrl+2, Ctrl+N, Ctrl+K, a digit) and closes on Esc. A focused text field (the library
-/// search, focused with a pointer click) keeps "3" and "?" as typed text.
-fn shortcut_modal_and_text_guards(ctx: &mut Ctx<'_>) {
-    if !dialogs::create_template_design(ctx) {
-        return;
-    }
-    modal_guard(
-        ctx,
-        "Preferences",
-        |ui| ui.global::<PreferencesModel>().set_dialog_open(true),
-        |ui| ui.global::<PreferencesModel>().get_dialog_open(),
-    );
-    modal_guard(
-        ctx,
-        "Keyboard shortcuts overlay",
-        |ui| ui.global::<ShortcutsModel>().set_open(true),
-        |ui| ui.global::<ShortcutsModel>().get_open(),
-    );
-    text_field_guard(ctx);
+    places_have_their_names(ctx);
+    guards::ctrl_o_opens_picker(ctx);
+    guards::the_filter_key_says_why_in_simple(ctx);
     reset(ctx);
 }

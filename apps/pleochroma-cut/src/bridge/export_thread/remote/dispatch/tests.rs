@@ -1,57 +1,43 @@
-//! Unit tests for the export-side liveness deadlines, the retry backoff, the progress
-//! span a request's rate is measured from, and `scene_state_from_snapshot`'s
-//! pose/bounce-cap handling.
+//! Unit tests for the retry backoff, the progress span a request's rate is measured from,
+//! and `scene_state_from_snapshot`'s pose/bounce-cap handling.
 
 use super::{
     super::rate::remote_request_rate,
     lane::{
         MAX_CONSECUTIVE_REMOTE_FAILURES, REMOTE_RETRY_BACKOFF_INITIAL, REMOTE_RETRY_BACKOFF_MAX,
-        pause_remote_lane, remote_retry_backoff,
+        pause_is_worth_it, pause_remote_lane, remote_retry_backoff,
     },
-    run_batch::{
-        FIRST_EVENT_TIMEOUT, LIVENESS_TIMEOUT, ProgressSpan, liveness_deadline, transfer_allowance,
-    },
+    run_batch::ProgressSpan,
     scene_state::scene_state_from_snapshot,
 };
-use crate::bridge::export_thread::{sample_cursor::SampleCursor, scene_snapshot::SceneSnapshot};
-use pleochroma::{geometry::cuts::StandardGemCuts, optics::materials::GemMaterial};
+use crate::bridge::{
+    export_thread::{
+        batch::LaneStop,
+        sample_cursor::SampleCursor,
+        scene_snapshot::{SceneSnapshot, TrayOptions},
+    },
+    render_thread::RenderContext,
+};
+use pleochroma::{geometry::cuts::StandardGemCuts, optics::raytracer::LightingPreset};
 use std::{
-    sync::atomic::AtomicBool,
+    sync::{Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
+
+/// The snapshot of a default render context.
+fn snapshot() -> SceneSnapshot {
+    SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
+        .expect("the default material resolves")
+}
 
 /// The export's own bounce cap must reach the remote `RenderRequest`, so local and remote
 /// trace with the same cap. The value is deliberately not the viewport default.
 #[test]
 fn scene_state_from_snapshot_carries_the_snapshots_own_bounce_cap_not_a_viewport_default() {
+    // Deliberately NOT `RenderContext::default().max_bounces` (12).
     let snapshot = SceneSnapshot {
-        camera_roll: 0.0,
-        camera_pan: [0.0, 0.0],
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        optical_diagnostics: None,
-        yaw: 0.6,
-        pitch: 0.45,
-        distance: 2.4,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        material: GemMaterial::diamond(),
-        lighting_preset: pleochroma::optics::raytracer::LightingPreset::RingLights,
-        max_bounces: 64, // deliberately NOT `RenderContext::default().max_bounces` (12)
-        exposure: 1.0,
-        backdrop: 0.0,
-        active_planes: StandardGemCuts::standard_round_brilliant(),
-        tools: Vec::new(),
-        fluorescence: std::sync::Arc::default(),
-        facet_finishes: Vec::new(),
-        env_map: None,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
-        surface_glare: 1.0,
-        head_shadow_deg: 16.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        stone_closed: true,
+        max_bounces: 64,
+        ..snapshot()
     };
 
     let state = scene_state_from_snapshot(&snapshot, 1920, 1080, snapshot.yaw, snapshot.pitch);
@@ -66,33 +52,8 @@ fn scene_state_from_snapshot_carries_the_snapshots_own_bounce_cap_not_a_viewport
 #[test]
 fn scene_state_from_snapshot_carries_the_snapshots_surface_glare() {
     let snapshot = SceneSnapshot {
-        camera_roll: 0.0,
-        camera_pan: [0.0, 0.0],
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        optical_diagnostics: None,
-        yaw: 0.6,
-        pitch: 0.45,
-        distance: 2.4,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        material: GemMaterial::diamond(),
-        lighting_preset: pleochroma::optics::raytracer::LightingPreset::RingLights,
-        max_bounces: 12,
-        exposure: 1.0,
-        backdrop: 0.0,
-        active_planes: StandardGemCuts::standard_round_brilliant(),
-        tools: Vec::new(),
-        fluorescence: std::sync::Arc::default(),
-        facet_finishes: Vec::new(),
-        env_map: None,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
         surface_glare: 0.25,
-        head_shadow_deg: 16.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        stone_closed: true,
+        ..snapshot()
     };
 
     let state = scene_state_from_snapshot(&snapshot, 64, 64, snapshot.yaw, snapshot.pitch);
@@ -106,33 +67,9 @@ fn scene_state_from_snapshot_carries_the_snapshots_surface_glare() {
 #[test]
 fn scene_state_from_snapshot_uses_the_explicit_pose_override_not_the_snapshots_own_yaw_pitch() {
     let snapshot = SceneSnapshot {
-        camera_roll: 0.0,
-        camera_pan: [0.0, 0.0],
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        optical_diagnostics: None,
         yaw: 0.6,
         pitch: 0.45,
-        distance: 2.4,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        material: GemMaterial::diamond(),
-        lighting_preset: pleochroma::optics::raytracer::LightingPreset::RingLights,
-        max_bounces: 12,
-        exposure: 1.0,
-        backdrop: 0.0,
-        active_planes: StandardGemCuts::standard_round_brilliant(),
-        tools: Vec::new(),
-        fluorescence: std::sync::Arc::default(),
-        facet_finishes: Vec::new(),
-        env_map: None,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
-        surface_glare: 1.0,
-        head_shadow_deg: 16.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        stone_closed: true,
+        ..snapshot()
     };
 
     let state = scene_state_from_snapshot(&snapshot, 1920, 1080, 1.23, -0.45);
@@ -155,34 +92,13 @@ fn scene_state_from_snapshot_uses_the_explicit_pose_override_not_the_snapshots_o
 /// light and a backdrop, off for an As Lit backdrop even though the toggle is set.
 #[test]
 fn scene_state_from_snapshot_carries_the_effective_stone_shadow() {
+    let planes = StandardGemCuts::standard_round_brilliant();
     let mut snapshot = SceneSnapshot {
-        camera_roll: 0.0,
-        camera_pan: [0.0, 0.0],
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        optical_diagnostics: None,
-        yaw: 0.6,
-        pitch: 0.45,
-        distance: 2.4,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        material: GemMaterial::diamond(),
-        lighting_preset: pleochroma::optics::raytracer::LightingPreset::RingLights,
-        max_bounces: 12,
-        exposure: 1.0,
         backdrop: 1.0,
-        active_planes: StandardGemCuts::standard_round_brilliant(),
-        tools: Vec::new(),
-        fluorescence: std::sync::Arc::default(),
-        facet_finishes: Vec::new(),
-        env_map: None,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
-        surface_glare: 1.0,
-        head_shadow_deg: 16.0,
-        stone_shadow: true,
-        tray_reflection: 0.04,
-        stone_closed: true,
+        lighting_preset: LightingPreset::RingLights,
+        tray: TrayOptions::of(true, 0.04, &planes, &[]),
+        active_planes: planes,
+        ..snapshot()
     };
 
     let on = scene_state_from_snapshot(&snapshot, 64, 64, snapshot.yaw, snapshot.pitch);
@@ -197,47 +113,16 @@ fn scene_state_from_snapshot_carries_the_effective_stone_shadow() {
         0,
         "As Lit cannot carry the tray reflection"
     );
-}
 
-// `liveness_deadline`: the pure deadline choice; see `FIRST_EVENT_TIMEOUT`.
-
-#[test]
-fn liveness_deadline_grants_the_first_event_grace_before_any_update_has_arrived() {
-    assert_eq!(
-        liveness_deadline(false, 0),
-        FIRST_EVENT_TIMEOUT,
-        "the wait for a dispatch's very first RemoteUpdate (even Connected) must \
-         use the longer grace, not the steady-state deadline"
-    );
-}
-
-#[test]
-fn liveness_deadline_switches_to_the_tighter_steady_state_timeout_once_seen() {
-    assert_eq!(
-        liveness_deadline(true, 0),
-        LIVENESS_TIMEOUT,
-        "once a dispatch has produced at least one update, every wait after it must \
-         use the steady-state liveness timeout, not the first-event grace"
-    );
-}
-
-#[test]
-fn first_event_timeout_is_strictly_longer_than_liveness_timeout() {
-    assert!(FIRST_EVENT_TIMEOUT > LIVENESS_TIMEOUT);
-}
-
-/// One 4K FRAME (~100 MB) can take 5-8 s on a wireless link, which reaches the bare
-/// steady-state deadline. The transfer allowance must lift the deadline clear of that and
-/// scale with the frame size.
-#[test]
-fn liveness_deadline_budgets_a_whole_frame_transfer_on_a_slow_link() {
-    let bytes_4k = 3840 * 2160 * pleochroma_net::radiance::BYTES_PER_PIXEL as u64;
-    let bytes_1080p = 1920 * 1080 * pleochroma_net::radiance::BYTES_PER_PIXEL as u64;
-    let at_4k = liveness_deadline(true, bytes_4k);
-    let at_1080p = liveness_deadline(true, bytes_1080p);
-    assert!(at_4k >= LIVENESS_TIMEOUT + Duration::from_secs(20));
-    assert!(at_4k > at_1080p);
-    assert_eq!(transfer_allowance(0), Duration::ZERO);
+    // Under the Grading tray the choice stays in the snapshot and the scene carries
+    // neither option, so the worker accepts it.
+    snapshot.backdrop = 1.0;
+    snapshot.lighting_preset = LightingPreset::IsoHemisphere;
+    let tray = scene_state_from_snapshot(&snapshot, 64, 64, snapshot.yaw, snapshot.pitch);
+    assert!(snapshot.tray.stone_shadow() && snapshot.tray.reflection() > 0.0);
+    assert!(!tray.stone_shadow);
+    assert_eq!(tray.tray_reflection.to_bits(), 0);
+    assert_eq!(tray.validate(), Ok(()));
 }
 
 // `ProgressSpan` + `remote_request_rate`: what `run_remote_batch` reports at `DONE`.
@@ -314,16 +199,45 @@ fn remote_retry_backoff_doubles_from_the_threshold_and_caps() {
     assert_eq!(remote_retry_backoff(50), REMOTE_RETRY_BACKOFF_MAX);
 }
 
+/// Beside a local lane a pause has no point once the pool is dry, so it ends at once. A lane
+/// alone keeps the rest itself and waits it out.
 #[test]
 fn pause_remote_lane_returns_early_once_the_shared_pool_is_dry() {
     let cursor = SampleCursor::new(0, 4);
-    assert_eq!(cursor.claim(4), Some((0, 4)));
-    let cancel = AtomicBool::new(false);
+    assert!(pause_is_worth_it(true, &cursor), "the pool still has work");
+    assert!(cursor.claim(4).is_some());
+    assert!(pause_is_worth_it(false, &cursor), "a lane alone");
+    let (cancel, abandoned) = (AtomicBool::new(false), AtomicBool::new(false));
+    let stop = LaneStop {
+        cancel: &cancel,
+        abandoned: &abandoned,
+    };
     let started = Instant::now();
-    assert!(!pause_remote_lane(
-        &cursor,
-        &cancel,
-        Duration::from_secs(30)
-    ));
+    let waited = pause_remote_lane(
+        || pause_is_worth_it(true, &cursor),
+        stop,
+        Duration::from_secs(30),
+    );
+    assert!(!waited);
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_pause_ends_when_it_has_no_point_or_the_render_stops() {
+    let long = Duration::from_secs(30);
+    for (worth_it, cancelled, abandoned, total, elapsed) in [
+        (false, false, false, long, false),
+        (true, true, false, long, false),
+        (true, false, true, long, false),
+        (true, false, false, Duration::ZERO, true),
+    ] {
+        let (cancel, abandon) = (AtomicBool::new(cancelled), AtomicBool::new(abandoned));
+        let stop = LaneStop {
+            cancel: &cancel,
+            abandoned: &abandon,
+        };
+        let started = Instant::now();
+        assert_eq!(pause_remote_lane(|| worth_it, stop, total), elapsed);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

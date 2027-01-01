@@ -1,5 +1,10 @@
-//! The Optimize tab: a coordinate search over the free tier angles for windowing, extinction
-//! and tilt brilliance, applied as one undoable edit.
+//! The Optimize tab's Search view: a coordinate search over the free tier angles for
+//! windowing, extinction and tilt brilliance, applied as one undoable edit.
+//!
+//! The tab's other views are Tune (`crate::editor::tune`) and Paths, Design Paths
+//! (`crate::editor::paths`). The segment and the guide's Optimize-view stage and recipes
+//! switch views through `OptimizeModel.view-picked` (`view_picked`): 0 Search, 1 Tune,
+//! 2 Paths. Simple reaches Paths by the "Explore Paths..." button under the Optimize button.
 //!
 //! # Flow
 //!
@@ -9,6 +14,9 @@
 //! one `ModifyTier` per changed tier) and only while it is current: an edit since the run
 //! started makes it stale, shown for reference but not appliable.
 //!
+//! Vary Anchored Tiers turns pinned tiers about their girdle edges, as on the desktop; the
+//! tick follows the design until the cutter changes it.
+//!
 //! # What differs from the desktop
 //!
 //! - Cancel is cooperative: the Worker sees the request between tier decisions
@@ -17,14 +25,19 @@
 //!   (30 s), or a second press ("Stop now"), is terminated and keeps no partial result.
 //! - The Worker serves solves too: an edit's auto-solve supersedes a running search (which
 //!   then reports that the design changed), and Run refuses while a solve is running.
-//! - There is no viewport "Preview" of a pending result or "Compare" window.
+//! - There is no viewport preview of a pending result. "Compare..." opens the Optimize
+//!   comparison inline in the main view area (`crate::editor::compare`); its "Apply This
+//!   Candidate" runs this module's [`apply`], the tab's own Apply handler.
 
 mod push;
 
-pub use push::{clear, push};
+pub use push::{availability_inputs, clear, push};
+
+/// The inspector tab index of the Optimize tab (`InspectorModel.tab`).
+pub const OPTIMIZE_TAB: i32 = 2;
 
 use crate::{
-    AppModel, AppWindow, InspectorModel, OptimizeModel,
+    AppWindow, InspectorModel, OptimizeModel, PathsModel, TuneModel,
     app::{
         Ctx,
         push::{MessageKind, show_message},
@@ -33,24 +46,32 @@ use crate::{
     editor::{edit::Dirty, inspector::finish},
     workers,
 };
-use pleochroma_cut_core::{Design, OptimizeOutcome, free_tier_indices};
-use pleochroma_editor::optimize_view::{
-    default_optimize_material_ri, optimize_change_rows, optimize_result_rows,
-    optimize_start_status, optimize_status_text, parse_optimize_weights,
+use pleochroma_cut_core::{Design, OptimizeOptions, OptimizeOutcome};
+use pleochroma_editor::{
+    baseline_view::Origin,
+    guide::{OptimizeView, solving_events::optimize_run_event},
+    material_lookup::design_stone_material,
+    optimize_view::{
+        RunEnding, applied_message, applied_status, optimize_availability, optimize_change_rows,
+        optimize_result_rows, optimize_start_status, optimize_status_text, parse_optimize_weights,
+        prepare_anchor_hinges, run_ending, run_message, run_status, selected_scope,
+    },
+    trials::TrialOrigin,
 };
 use pleochroma_web_core::{
-    solve::{OptimizeParams, SolveRequest, SolveResponse, design_to_toml},
+    guide_judge::optimize_view_of,
+    solve::{OptimizeParams, SolveRequest, SolveResponse, VaryTick, design_to_toml},
     solve_error::SolveError,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeSet};
 
 /// A finished result waiting for Apply.
 struct Pending {
     outcome: OptimizeOutcome,
     /// The design generation the search ran against.
     generation: u64,
-    /// The result table's status line (Apply prefixes it "Applied:").
+    /// The status line of the result, told again when the design moves on.
     status: String,
 }
 
@@ -59,6 +80,8 @@ struct Runtime {
     /// Bumped by every Run and Cancel; a result of an older run is ignored.
     epoch: u64,
     pending: Option<Pending>,
+    /// The Vary Anchored Tiers tick and the design epoch it belongs to.
+    vary: VaryTick,
     /// The design generation the result on screen was computed against (applied or not):
     /// once the design moves on, the result is badged "Stale: design changed".
     shown: Option<u64>,
@@ -66,6 +89,18 @@ struct Runtime {
 
 thread_local! {
     static RUNTIME: RefCell<Runtime> = RefCell::new(Runtime::default());
+}
+
+/// The pending Optimize result and the design generation the search ran against, for the
+/// compare surface's request and guard: `None` when no result is held.
+#[must_use]
+pub fn pending_for_compare() -> Option<(u64, OptimizeOutcome)> {
+    RUNTIME.with(|rt| {
+        rt.borrow()
+            .pending
+            .as_ref()
+            .map(|pending| (pending.generation, pending.outcome.clone()))
+    })
 }
 
 /// The coordinate-stage evaluation budget the fields would run with now: blank, unparseable
@@ -83,15 +118,15 @@ fn configured_budget(model: &OptimizeModel<'_>) -> usize {
 /// The Worker request for the fields, or why they cannot run.
 fn build_params(
     model: &OptimizeModel<'_>,
-    multi_selected: &[usize],
-    lighting_preset_index: i32,
+    multi_selected: &BTreeSet<usize>,
 ) -> Result<OptimizeParams, String> {
     let weights = parse_optimize_weights(
         &model.get_weight_windowing(),
         &model.get_weight_extinction(),
         &model.get_weight_tilt_brilliance(),
         model.get_weight_yield(),
-        0.0, // the web Optimize tab has no tone slider
+        0.0,   // the web Optimize tab has no tone slider
+        false, // no Lively slider
     )?;
     Ok(OptimizeParams {
         windowing: weights.windowing,
@@ -101,47 +136,49 @@ fn build_params(
         seed: model.get_seed_text().trim().parse::<u64>().unwrap_or(0),
         max_evaluations: u32::try_from(configured_budget(model)).unwrap_or(u32::MAX),
         polish: model.get_polish_enabled(),
-        only_tiers: (model.get_only_selected() && !multi_selected.is_empty()).then(|| {
-            multi_selected
+        only_tiers: selected_scope(model.get_only_selected(), multi_selected).map(|scope| {
+            scope
                 .iter()
                 .map(|&i| u32::try_from(i).unwrap_or(u32::MAX))
                 .collect()
         }),
-        lighting_preset_index,
         starts: 1,
         keep_look: model.get_keep_look(),
+        vary_anchored: model.get_vary_anchored(),
     })
 }
 
-/// The Optimize tab's WEIGHTS as Worker settings with everything else at its default -- what
-/// Retarget's Optimize mode searches with.
+/// The Optimize tab's weights, budget, seed and Keep the Design's Look as Worker settings --
+/// what Retarget's Optimize mode searches with.
 ///
 /// Best effort: a malformed weight falls back to the default weights, since this caller has no form
 /// to report it in.
 pub fn params_or_default(ui: &AppWindow) -> OptimizeParams {
     let model = ui.global::<OptimizeModel>();
-    let lighting_preset_index = ui.global::<AppModel>().get_lighting_index();
-    parse_optimize_weights(
+    let weighted = parse_optimize_weights(
         &model.get_weight_windowing(),
         &model.get_weight_extinction(),
         &model.get_weight_tilt_brilliance(),
         model.get_weight_yield(),
-        0.0, // the web Optimize tab has no tone slider
+        0.0,   // the web Optimize tab has no tone slider
+        false, // no Lively slider
     )
     .map_or_else(
-        |_| OptimizeParams {
-            lighting_preset_index,
-            ..OptimizeParams::default()
-        },
+        |_| OptimizeParams::default(),
         |weights| OptimizeParams {
             windowing: weights.windowing,
             extinction: weights.extinction,
             tilt_brilliance: weights.tilt_brilliance,
             yield_weight: weights.yield_weight,
-            lighting_preset_index,
             ..OptimizeParams::default()
         },
-    )
+    );
+    OptimizeParams {
+        seed: model.get_seed_text().trim().parse::<u64>().unwrap_or(0),
+        max_evaluations: u32::try_from(configured_budget(&model)).unwrap_or(u32::MAX),
+        keep_look: model.get_keep_look(),
+        ..weighted
+    }
 }
 
 /// What Run captured from the app.
@@ -150,7 +187,7 @@ struct Start {
     design: Design,
     generation: u64,
     custom: Vec<pleochroma::optics::materials::GemMaterial>,
-    multi_selected: Vec<usize>,
+    multi_selected: BTreeSet<usize>,
 }
 
 fn capture(ctx: &Ctx) -> Result<Start, String> {
@@ -162,13 +199,28 @@ fn capture(ctx: &Ctx) -> Result<Start, String> {
         design,
         generation: design_state.session.current_generation(),
         custom: app.custom_materials.clone(),
-        multi_selected: design_state
-            .session
-            .multi_selected
-            .iter()
-            .copied()
-            .collect(),
+        multi_selected: design_state.session.multi_selected.clone(),
     })
+}
+
+/// Refuses the run with the tab's reason when Optimize cannot start on `start` with the fields
+/// as they are, and says why.
+fn can_run(ctx: &Ctx, model: &OptimizeModel<'_>, start: &Start) -> bool {
+    let mut options = OptimizeOptions {
+        only_tiers: selected_scope(model.get_only_selected(), &start.multi_selected),
+        vary_anchored: model.get_vary_anchored(),
+        ..OptimizeOptions::default()
+    };
+    if let Err(reason) = prepare_anchor_hinges(&start.design, &mut options, None) {
+        show_message(ctx, MessageKind::Error, &reason);
+        return false;
+    }
+    let (available, reason) =
+        optimize_availability(&start.design, configured_budget(model), &options);
+    if !available {
+        show_message(ctx, MessageKind::Error, &reason);
+    }
+    available
 }
 
 /// Run: sends the search to the Worker.
@@ -196,16 +248,10 @@ fn run(ctx: &Ctx) {
             return;
         }
     };
-    if free_tier_indices(&start.design).is_empty() {
-        show_message(
-            ctx,
-            MessageKind::Error,
-            "Optimize has nothing free to move on this design right now.",
-        );
+    if !can_run(ctx, &model, &start) {
         return;
     }
-    let lighting_preset_index = ui.global::<AppModel>().get_lighting_index();
-    let params = match build_params(&model, &start.multi_selected, lighting_preset_index) {
+    let params = match build_params(&model, &start.multi_selected) {
         Ok(params) => params,
         Err(message) => {
             show_message(ctx, MessageKind::Error, &message);
@@ -219,9 +265,21 @@ fn run(ctx: &Ctx) {
             return;
         }
     };
-    // The RI scored against when the design names no material; the status line names it.
-    let mut selection = start.design.material.clone();
-    let defaulted_ri = default_optimize_material_ri(&start.design, &mut selection, &start.custom);
+    // The design's own material, resolved against the catalog before the Worker starts: one
+    // that resolves to nothing stops here with the catalog's sentence, and a guessed or typed
+    // one is named on the status line.
+    let material_note = match design_stone_material(&start.design, &start.custom) {
+        Ok(material) => material.source_note(),
+        Err(problem) => {
+            let status = problem.sentence();
+            model.set_status(status.as_str().into());
+            model.set_status_is_problem(true);
+            show_message(ctx, MessageKind::Error, &status);
+            return;
+        }
+    };
+    // A new run replaces the held result; an inline comparison of the old result closes.
+    crate::editor::compare::invalidate_inline(ctx);
     let epoch = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.epoch += 1;
@@ -231,13 +289,14 @@ fn run(ctx: &Ctx) {
     });
     model.set_result_stale(false);
     model.set_running(true);
-    model.set_status(optimize_start_status(defaulted_ri).into());
+    model.set_status(optimize_start_status(material_note.as_deref()).into());
     model.set_look_note(SharedString::new());
     model.set_status_is_problem(false);
     model.set_progress(-1.0);
     model.set_can_apply(false);
     model.set_result_rows(ModelRc::new(VecModel::default()));
     model.set_change_rows(ModelRc::new(VecModel::default()));
+    model.set_change_note(SharedString::new());
 
     let request = SolveRequest::Optimize {
         params,
@@ -258,7 +317,7 @@ fn run(ctx: &Ctx) {
         });
     let ctx = ctx.clone();
     let (design, generation) = (start.design, start.generation);
-    wasm_bindgen_futures::spawn_local(async move {
+    crate::platform::spawn_local(async move {
         let result = future.await;
         finish_run(&ctx, epoch, &design, generation, result);
     });
@@ -290,17 +349,8 @@ fn finish_run(
             };
             show_outcome(ctx, &model, design, generation, data.to_outcome(), &look);
         }
-        Ok(SolveResponse::AnalysisFailed {
-            message,
-            missing_anchor,
-        }) => {
-            let status = if missing_anchor {
-                format!("Optimize failed: {message} -- give that block an anchor and Solve first.")
-            } else if message.ends_with('.') {
-                message
-            } else {
-                format!("Optimize failed: {message}.")
-            };
+        Ok(SolveResponse::AnalysisFailed { message, .. }) => {
+            let status = format!("Optimize failed: {}.", message.trim_end_matches('.'));
             model.set_status(status.as_str().into());
             model.set_status_is_problem(true);
             model.set_can_apply(false);
@@ -385,6 +435,28 @@ fn outcome_text(outcome: &OptimizeOutcome, look: &LookInfo) -> String {
     format!("{text} It keeps the design's look.")
 }
 
+/// The tiers the result would change, or the sentence that says why they cannot be listed.
+/// A result without a changed angle has nothing to explain.
+fn show_changes(model: &OptimizeModel<'_>, design: &Design, outcome: &OptimizeOutcome) {
+    let (rows, note) = match optimize_change_rows(outcome, design) {
+        Ok(lines) => (lines, String::new()),
+        Err(sentence) if !outcome.changes.is_empty() => (Vec::new(), sentence),
+        Err(_) => (Vec::new(), String::new()),
+    };
+    model.set_change_rows(ModelRc::new(VecModel::from(
+        rows.into_iter()
+            .map(|row| crate::OptimizeChangeRow {
+                tier_number: row.tier_number.into(),
+                name: row.name.into(),
+                from_angle: row.from_angle.into(),
+                to_angle: row.to_angle.into(),
+                follows: row.follows.into(),
+            })
+            .collect::<Vec<_>>(),
+    )));
+    model.set_change_note(note.into());
+}
+
 /// The result table, the change rows and Apply for a finished search.
 fn show_outcome(
     ctx: &Ctx,
@@ -395,19 +467,15 @@ fn show_outcome(
     look: &LookInfo,
 ) {
     let stale = ctx.state.borrow().generation() != Some(generation);
-    let no_net_improvement =
-        !outcome.changes.is_empty() && outcome.after_score >= outcome.before_score;
-    let status = if no_net_improvement {
-        format!(
-            "No net improvement at full tilt fidelity -- not recommended ({})",
-            outcome_text(&outcome, look)
-        )
-    } else {
-        outcome_text(&outcome, look)
-    };
+    let ending = run_ending(
+        outcome.cancelled,
+        !outcome.changes.is_empty(),
+        outcome.after_score < outcome.before_score,
+    );
+    let status = run_status(ending, &outcome_text(&outcome, look));
     model.set_status(status.as_str().into());
     model.set_look_note(look.note.as_str().into());
-    model.set_status_is_problem(no_net_improvement);
+    model.set_status_is_problem(ending == RunEnding::NoGain);
     model.set_result_rows(ModelRc::new(VecModel::from(
         optimize_result_rows(&outcome)
             .into_iter()
@@ -419,17 +487,7 @@ fn show_outcome(
             })
             .collect::<Vec<_>>(),
     )));
-    model.set_change_rows(ModelRc::new(VecModel::from(
-        optimize_change_rows(&outcome, design)
-            .into_iter()
-            .map(|row| crate::OptimizeChangeRow {
-                tier_number: row.tier_number.into(),
-                name: row.name.into(),
-                from_angle: row.from_angle.into(),
-                to_angle: row.to_angle.into(),
-            })
-            .collect::<Vec<_>>(),
-    )));
+    show_changes(model, design, &outcome);
     let can_apply = !outcome.changes.is_empty() && !stale;
     model.set_can_apply(can_apply);
     model.set_result_stale(stale);
@@ -452,17 +510,22 @@ fn show_outcome(
     } else {
         show_message(
             ctx,
-            if no_net_improvement {
-                MessageKind::Info
-            } else {
+            if ending == RunEnding::Found {
                 MessageKind::Success
+            } else {
+                MessageKind::Info
             },
-            &format!("Optimize finished: {status}"),
+            &run_message(ending, &status),
         );
+        // The lesson's next steps read and apply a result, so a run with nothing to apply
+        // does not finish its step.
+        if let Some(event) = optimize_run_event(can_apply) {
+            crate::editor::guide::raise(ctx, event);
+        }
         if can_apply && let Some(ui) = ctx.ui.upgrade() {
             // Bring the tab into view: completion is easy to miss on another tab.
             let inspector = ui.global::<InspectorModel>();
-            inspector.set_tab(2);
+            inspector.set_tab(OPTIMIZE_TAB);
             inspector.set_collapsed(false);
         }
     }
@@ -519,20 +582,34 @@ fn abandon(ctx: &Ctx, model: &OptimizeModel<'_>) {
     crate::app::solve::auto_solve(ctx);
 }
 
-/// Apply: commits the held result as one undoable edit, if it still describes the design.
-fn apply(ctx: &Ctx) {
+/// Apply: commits the held result as one undoable edit, if it still describes the design, and
+/// records the design before it and the candidate applied as trials. Also runs the compare
+/// surface's "Apply This Candidate" (after its stale guard); an open inline comparison closes.
+pub fn apply(ctx: &Ctx) {
     let Some(ui) = ctx.ui.upgrade() else {
         return;
     };
+    crate::editor::compare::invalidate_inline(ctx);
     let model = ui.global::<OptimizeModel>();
     let held = RUNTIME.with(|rt| {
         rt.borrow()
             .pending
             .as_ref()
-            .map(|p| (p.generation, p.outcome.clone(), p.status.clone()))
+            .map(|p| (p.generation, p.outcome.clone()))
     });
-    let Some((generation, outcome, status)) = held else {
+    let Some((generation, outcome)) = held else {
         return;
+    };
+    // The design as it is before the apply, kept as a trial once the apply went through.
+    let current = ctx.state.borrow().generation();
+    let before = if current == Some(generation) {
+        crate::editor::trials::hold(
+            ctx,
+            TrialOrigin::BeforeOptimize,
+            Some("Before Optimize".to_owned()),
+        )
+    } else {
+        None
     };
     let result = {
         let mut app = ctx.state.borrow_mut();
@@ -551,18 +628,27 @@ fn apply(ctx: &Ctx) {
     model.set_can_apply(false);
     match result {
         Ok(applied) => {
+            // The design before, then the candidate now (its figures arrive with the strip's
+            // next score).
+            if let Some(before) = before {
+                let _ = crate::editor::trials::record_held(ctx, before);
+            }
+            crate::editor::trials::record_after_apply(ctx, TrialOrigin::OptimizeCandidate);
             RUNTIME.with(|rt| {
                 let mut rt = rt.borrow_mut();
                 rt.pending = None;
                 rt.shown = None;
             });
             model.set_result_stale(false);
-            model.set_status(format!("Applied: {status}").into());
+            model.set_status(applied_status(None, applied).into());
+            model.set_status_is_problem(false);
+            // The applied design is the new Baseline, so hand-tuning starts from the result.
+            crate::editor::baseline::install(ctx, Origin::Optimize);
             finish(ctx, Dirty::All);
             show_message(
                 ctx,
                 MessageKind::Success,
-                &format!("Applied {applied} tier change(s) from Optimize."),
+                &applied_message(applied),
             );
         }
         Err(None) => show_message(
@@ -574,13 +660,72 @@ fn apply(ctx: &Ctx) {
     }
 }
 
+/// The Vary Anchored Tiers tick: the cutter's choice now outlives design edits, and the button
+/// follows it at once.
+fn vary_toggled(ctx: &Ctx) {
+    let Some(ui) = ctx.ui.upgrade() else {
+        return;
+    };
+    let model = ui.global::<OptimizeModel>();
+    RUNTIME.with(|rt| rt.borrow_mut().vary.touch());
+    model.set_vary_touched(true);
+    if let Some(design_state) = ctx.state.borrow().design.as_ref() {
+        push::show_availability(
+            &model,
+            &design_state.session.design,
+            &design_state.session.multi_selected,
+        );
+    }
+    super::paths::availability_written(ctx);
+}
+
+/// A view at the top of the Optimize tab was picked: 0 Search clears Tune and Paths, 1 Tune
+/// shows Tune and clears Paths, 2 Paths shows Paths and clears Tune. An unknown number is
+/// Search.
+fn view_picked(ui: &AppWindow, index: i32) {
+    let tune = ui.global::<TuneModel>();
+    let paths = ui.global::<PathsModel>();
+    match optimize_view_of(index) {
+        OptimizeView::Search => {
+            tune.set_active(false);
+            paths.set_active(false);
+        }
+        OptimizeView::Tune => {
+            paths.set_active(false);
+            tune.set_active(true);
+        }
+        OptimizeView::Paths => {
+            tune.set_active(false);
+            paths.set_active(true);
+        }
+    }
+}
+
 /// Registers the Optimize tab's callbacks.
 pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<OptimizeModel>();
     let c = ctx.clone();
-    model.on_run(move || run(&c));
+    model.on_run(move || {
+        if crate::editor::settle_typed(&c) {
+            run(&c);
+        }
+    });
     let c = ctx.clone();
     model.on_cancel(move || cancel(&c));
     let c = ctx.clone();
-    model.on_apply(move || apply(&c));
+    model.on_apply(move || {
+        if crate::editor::settle_typed(&c) {
+            apply(&c);
+        }
+    });
+    let c = ctx.clone();
+    model.on_vary_toggled(move || vary_toggled(&c));
+    let c = ctx.clone();
+    let weak = ctx.ui.clone();
+    model.on_view_picked(move |index| {
+        let _ = super::tune::settle_angle(&c);
+        if let Some(ui) = weak.upgrade() {
+            view_picked(&ui, index);
+        }
+    });
 }

@@ -1,79 +1,62 @@
-//! Numeric helpers for `analyze_one`: total arrangement degeneracy at a given mast
-//! vector, Gaussian-elimination rank of a 4-column row set, and least squares via
-//! regularized normal equations.
+//! Numeric helpers for `analyze_one`.
+//!
+//! Total arrangement degeneracy at a given mast vector, Gaussian-elimination rank of a
+//! 4-column row set, and least squares via regularized normal equations.
 
 use glam::DVec3;
 
 use crate::{
-    candidates::enumerate_candidates,
-    types::{BLANK, EPS_INCIDENT, MAX_PLANES, Plane},
+    candidates::{arrangement_planes, enumerate_candidates},
+    types::{EPS_INCIDENT, MAX_PLANES},
 };
 
-/// Total degeneracy of the arrangement at the given masts: enumerate feasible
-/// vertices (violated-set empty), dedup by position, and sum `incident - 3` over
-/// vertices, where `incident` counts planes within EPS_INCIDENT.
+/// Total degeneracy of the arrangement at the given masts.
+///
+/// Enumerates the feasible vertices (violated-set empty), deduplicates them by position, and
+/// sums `incident - 3` over the vertices, where `incident` counts the planes within
+/// `EPS_INCIDENT`.
 pub fn total_degeneracy(normals: &[Vec<DVec3>], masts: &[f64]) -> f64 {
-    let mut planes: Vec<Plane> = [
-        DVec3::X,
-        DVec3::NEG_X,
-        DVec3::Y,
-        DVec3::NEG_Y,
-        DVec3::Z,
-        DVec3::NEG_Z,
-    ]
-    .into_iter()
-    .map(|n| Plane {
-        n,
-        m: BLANK,
-        owner: usize::MAX,
-    })
-    .collect();
-    for (i, ns) in normals.iter().enumerate() {
-        for &n in ns {
-            planes.push(Plane {
-                n,
-                m: masts[i],
-                owner: i,
-            });
-        }
-    }
+    let planes = arrangement_planes(normals, masts);
     if planes.len() > MAX_PLANES {
         return f64::NAN;
     }
     let cands = enumerate_candidates(&planes, 6);
     let mut verts: Vec<DVec3> = Vec::new();
-    for c in &cands {
-        if c.violated.is_some() {
-            continue;
-        }
-        if !verts.iter().any(|v| (*v - c.v).abs().max_element() < 1e-6) {
-            verts.push(c.v);
-        }
-    }
-    let mut d = 0.0;
-    for v in &verts {
-        let mut inc = 0usize;
-        for (t, ns) in normals.iter().enumerate() {
-            for &n in ns {
-                if (n.dot(*v) - masts[t]).abs() < EPS_INCIDENT {
-                    inc += 1;
-                }
-            }
-        }
-        if inc > 3 {
-            d += (inc - 3) as f64;
+    for cand in cands.iter().filter(|cand| cand.violated.is_none()) {
+        if !verts
+            .iter()
+            .any(|vert| (*vert - cand.v).abs().max_element() < 1e-6)
+        {
+            verts.push(cand.v);
         }
     }
-    d
+    let mut total = 0.0;
+    for vert in &verts {
+        let incident: usize = normals
+            .iter()
+            .zip(masts)
+            .map(|(tier_normals, &mast)| {
+                tier_normals
+                    .iter()
+                    .filter(|&&normal| (normal.dot(*vert) - mast).abs() < EPS_INCIDENT)
+                    .count()
+            })
+            .sum();
+        if incident > 3 {
+            total += (incident - 3) as f64;
+        }
+    }
+    total
 }
 
-/// Numeric rank (pivot threshold 1e-9) of a set of 4-column rows, via Gaussian
-/// elimination with partial pivoting. Mutates `rows` in place.
+/// Numeric rank (pivot threshold 1e-9) of a set of 4-column rows.
+///
+/// Gaussian elimination with partial pivoting. Mutates `rows` in place.
 pub fn rank4(rows: &mut [[f64; 4]]) -> usize {
     let mut rank = 0usize;
     for col in 0..4 {
-        let Some(pivot) =
-            (rank..rows.len()).max_by(|&a, &b| rows[a][col].abs().total_cmp(&rows[b][col].abs()))
+        let Some(pivot) = (rank..rows.len())
+            .max_by(|&first, &second| rows[first][col].abs().total_cmp(&rows[second][col].abs()))
         else {
             break;
         };
@@ -82,10 +65,11 @@ pub fn rank4(rows: &mut [[f64; 4]]) -> usize {
         }
         rows.swap(rank, pivot);
         let head = rows[rank];
-        for r in rows.iter_mut().skip(rank + 1) {
-            let f = r[col] / head[col];
-            for c in col..4 {
-                r[c] -= f * head[c];
+        for row in rows.iter_mut().skip(rank + 1) {
+            let factor = row[col] / head[col];
+            for (cell, &head_value) in row.iter_mut().zip(&head).skip(col) {
+                let scaled = factor * head_value;
+                *cell -= scaled;
             }
         }
         rank += 1;
@@ -108,54 +92,68 @@ pub fn solve_normal_equations(rows: &[Vec<f64>], rhs: &[f64], k: usize) -> Optio
     if rows.is_empty() || k == 0 {
         return None;
     }
-    let mut ata = vec![vec![0.0f64; k]; k];
-    let mut atb = vec![0.0f64; k];
-    for (row, &b) in rows.iter().zip(rhs) {
-        for i in 0..k {
-            if row[i] == 0.0 {
+    let mut matrix = vec![vec![0.0f64; k]; k];
+    let mut vector = vec![0.0f64; k];
+    for (row, &target) in rows.iter().zip(rhs) {
+        for (index, matrix_row) in matrix.iter_mut().enumerate() {
+            if row[index] == 0.0 {
                 continue;
             }
-            atb[i] += row[i] * b;
-            for j in 0..k {
-                ata[i][j] += row[i] * row[j];
+            let target_term = row[index] * target;
+            vector[index] += target_term;
+            for (cell, &other) in matrix_row.iter_mut().zip(row) {
+                let product = row[index] * other;
+                *cell += product;
             }
         }
     }
-    let scale = (0..k).map(|i| ata[i][i]).fold(1e-12, f64::max);
+    let scale = matrix
+        .iter()
+        .enumerate()
+        .map(|(index, matrix_row)| matrix_row[index])
+        .fold(1e-12, f64::max);
     let reg = 1e-10 * scale;
-    for (i, row) in ata.iter_mut().enumerate() {
-        row[i] += reg;
+    for (index, matrix_row) in matrix.iter_mut().enumerate() {
+        matrix_row[index] += reg;
     }
     // Gaussian elimination with partial pivoting.
-    let mut a = ata;
-    let mut b = atb;
     for col in 0..k {
-        let pivot = (col..k).max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs()))?;
-        if a[pivot][col].abs() < 1e-14 * scale.max(1.0) {
+        let pivot = (col..k).max_by(|&first, &second| {
+            matrix[first][col]
+                .abs()
+                .total_cmp(&matrix[second][col].abs())
+        })?;
+        if matrix[pivot][col].abs() < 1e-14 * scale.max(1.0) {
             return None;
         }
-        a.swap(col, pivot);
-        b.swap(col, pivot);
-        for r in (col + 1)..k {
-            let f = a[r][col] / a[col][col];
-            if f == 0.0 {
+        matrix.swap(col, pivot);
+        vector.swap(col, pivot);
+        let (done, rest) = matrix.split_at_mut(col + 1);
+        let pivot_row = &done[col];
+        let pivot_target = vector[col];
+        for (offset, row) in rest.iter_mut().enumerate() {
+            let factor = row[col] / pivot_row[col];
+            if factor == 0.0 {
                 continue;
             }
-            for c in col..k {
-                a[r][c] -= f * a[col][c];
+            for (cell, &pivot_value) in row.iter_mut().zip(pivot_row).skip(col) {
+                let scaled = factor * pivot_value;
+                *cell -= scaled;
             }
-            b[r] -= f * b[col];
+            let target_term = factor * pivot_target;
+            vector[col + 1 + offset] -= target_term;
         }
     }
-    let mut x = vec![0.0f64; k];
-    for i in (0..k).rev() {
-        let mut s = b[i];
-        for j in (i + 1)..k {
-            s -= a[i][j] * x[j];
+    let mut solution = vec![0.0f64; k];
+    for row in (0..k).rev() {
+        let mut acc = vector[row];
+        for (&coef, &known) in matrix[row][row + 1..].iter().zip(&solution[row + 1..]) {
+            let product = coef * known;
+            acc -= product;
         }
-        x[i] = s / a[i][i];
+        solution[row] = acc / matrix[row][row];
     }
-    Some(x)
+    Some(solution)
 }
 
 #[cfg(test)]
@@ -191,6 +189,17 @@ mod tests {
         let x = solve_normal_equations(&rows, &[5.0, 10.0], 2).expect("the system is solvable");
         assert!((x[0] - 1.0).abs() < 1e-8, "x = {x:?}");
         assert!((x[1] - 3.0).abs() < 1e-8, "x = {x:?}");
+    }
+
+    /// As the doc says, a rank-deficient system of ordinary scale still solves (the
+    /// regularisation exceeds the pivot bound), to the minimum-norm solution, and is not `None`.
+    #[test]
+    fn a_rank_deficient_system_solves_to_the_minimum_norm_solution() {
+        // x + y = 2 twice: every (x, y) with x + y = 2 fits; the minimum norm is (1, 1).
+        let rows = vec![vec![1.0, 1.0], vec![1.0, 1.0]];
+        let x = solve_normal_equations(&rows, &[2.0, 2.0], 2).expect("regularised, so solvable");
+        assert!((x[0] - 1.0).abs() < 1e-6, "x = {x:?}");
+        assert!((x[1] - 1.0).abs() < 1e-6, "x = {x:?}");
     }
 
     #[test]

@@ -18,16 +18,27 @@
 //!   table) has no depth handle: the projected lever would be shorter than
 //!   [`MIN_FORESHORTENING`] of its true length. The tips are drawn at fixed fractions of
 //!   the panel's wheel radius, the depth tip beyond the angle tip, so the two markers never
-//!   sit on top of each other. The index handle is the tangent of the wheel at the facet;
-//!   dragging it turns the tier about the panel centre ([`IndexRotation`]).
+//!   sit on top of each other; a lever that would reach outside the panel's clip rectangle
+//!   (less a margin for its marker) is shortened, and when even its shortest length leaves
+//!   the panel the angle and depth tips are turned to the inward side, `-dir`, at the same
+//!   lengths. The index handle is the tangent of the wheel at the facet; dragging it turns
+//!   the tier about the panel centre ([`IndexRotation`]). A tier without index-wheel
+//!   positions, a facet on the axis (a table or a culet) and a facet whose centroid lies
+//!   too close to the axis for the turn to have a usable gain offer no index handle.
 //! - **Profile** (the side elevation): only a facet seen edge-on, whose normal has
-//!   `|z| <=` [`EDGE_ON_MAX_NORMAL_Z`], is a line there. Its angle handle runs along that
-//!   line and its depth handle across it. There is no index wheel in the profile.
+//!   `|z| <=` [`EDGE_ON_MAX_NORMAL_Z`], is a line there. Its angle and depth handles are
+//!   the projections of the angle and depth levers; they point at least 90 degrees apart:
+//!   perpendicular at azimuth 0 and 180 degrees, opposite when the facet faces the
+//!   viewer. Each lever is fitted on its own, so with opposite levers the two tips can
+//!   land on the same pixel when an anchor near the panel edge turns one handle inward.
+//!   There is no index wheel in the profile.
 //!
-//! # The index wheel and the reference angle
+//! A handle that fits on neither side of its anchor is not offered.
 //!
-//! The diagram's wheel and `FacetMap` put a facet at the azimuth `2 pi (index + reference) /
-//! teeth`. [`facet_frame`] builds the facet frame with that azimuth (the 3D frame builder
+//! # The index wheel and its index offset
+//!
+//! The diagram's wheel and `FacetMap` put a facet at the azimuth `2 pi (index + offset) /
+//! teeth`, the offset being the design's gear index offset (in teeth). [`facet_frame`] builds the facet frame with that azimuth (the 3D frame builder
 //! takes the plain index), so the handles sit on the facet the panel drew.
 //!
 //! # Frozen mapping
@@ -38,7 +49,7 @@
 
 use super::{
     frame::FacetFrame,
-    handles::{HandleKind, HandleLayout},
+    handles::{HandleAvailability, HandleLayout, MIN_INDEX_RADIUS_FRACTION},
     projection::ScreenPoint,
 };
 use glam::Vec3;
@@ -71,41 +82,15 @@ const MIN_TIP_PX: f32 = 26.0;
 /// On a crown or pavilion panel the depth tip is at least this far beyond the angle tip.
 const MIN_TIP_GAP_PX: f32 = 28.0;
 
+/// Every offered tip stays this many pixels inside the panel's clip rectangle, room for
+/// its marker.
+const TIP_MARGIN_PX: f32 = 10.0;
+
 /// The wheel radius used when a panel reports a degenerate one.
 const MIN_WHEEL_RADIUS_PX: f32 = 40.0;
 
 /// A pointer nearer than this to the panel centre has no usable azimuth.
 const MIN_ROTATION_RADIUS_PX: f32 = 4.0;
-
-/// Which handles a panel offers for a facet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct HandleAvailability {
-    /// The angle handle can be dragged here.
-    pub angle: bool,
-    /// The depth handle can be dragged here.
-    pub depth: bool,
-    /// The index handle can be dragged here (crown and pavilion panels only, and not for a
-    /// tier without index-wheel positions).
-    pub index: bool,
-}
-
-impl HandleAvailability {
-    /// Whether `kind`'s handle is offered.
-    #[must_use]
-    pub const fn offers(self, kind: HandleKind) -> bool {
-        match kind {
-            HandleKind::Angle => self.angle,
-            HandleKind::Depth => self.depth,
-            HandleKind::Index => self.index,
-        }
-    }
-
-    /// Whether any handle is offered.
-    #[must_use]
-    pub const fn any(self) -> bool {
-        self.angle || self.depth || self.index
-    }
-}
 
 /// The handles of one facet on one panel.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -121,23 +106,27 @@ pub struct PanelHandles {
     pub rotation: Option<IndexRotation>,
 }
 
-/// The facet frame of `tier`'s facet at `index_on_gear`, at the azimuth the diagram's wheel
-/// draws it.
+/// The facet frame of `tier`'s facet at `index_on_gear` (`None` for a facet without one),
+/// turned by its `cheater_offset_deg`, at the azimuth the diagram's wheel draws it.
 ///
-/// That azimuth is `2 pi (index + reference) / teeth`, with the reference angle and tooth
-/// count of `layout`. [`FacetFrame::from_tier`] takes the plain index, which would put a
-/// design with a gear reference angle on a different facet than the one drawn.
+/// That azimuth is `2 pi (index + offset) / teeth` plus the cheater offset, with the index
+/// offset (in teeth, see [`DiagramLayout::gear_index_offset`]) and tooth count of `layout`.
+/// [`FacetFrame::from_tier`] takes the plain index, which would put a design with a gear
+/// index offset or a cheatered tier on a different facet than the one drawn; this frame's
+/// normal is the drawn plane's ([`FacetFrame::from_drawn`]).
 #[must_use]
 pub fn facet_frame(
     tier: &ConstraintTier,
-    index_on_gear: f64,
+    index_on_gear: Option<f64>,
+    cheater_offset_deg: f64,
     layout: &DiagramLayout,
     centroid: Vec3,
 ) -> FacetFrame {
-    FacetFrame::from_tier_with_reference(
+    FacetFrame::from_drawn(
         tier,
         index_on_gear,
-        layout.gear_reference_angle,
+        cheater_offset_deg,
+        layout.gear_index_offset,
         layout.gear_teeth,
         centroid,
     )
@@ -175,7 +164,8 @@ fn panel_carries(panel: PanelKind, normal: Vec3) -> bool {
     }
 }
 
-/// The tip `distance` pixels from `anchor` along `dir`, NaN when the handle is not offered.
+/// The tip `distance` pixels from `anchor` along the signed unit direction `dir`, NaN when
+/// the handle is not offered.
 const fn tip_at(anchor: ScreenPoint, dir: (f32, f32), distance: f32, offered: bool) -> ScreenPoint {
     if offered {
         ScreenPoint::new(
@@ -187,11 +177,142 @@ const fn tip_at(anchor: ScreenPoint, dir: (f32, f32), distance: f32, offered: bo
     }
 }
 
+/// A lever fitted inside a panel: the side its tip lies on (`1.0` outward, `-1.0` inward)
+/// and its length in pixels.
+#[derive(Clone, Copy)]
+struct Fitted {
+    /// The side of the anchor the tip lies on: `1.0` outward, `-1.0` inward.
+    sign: f32,
+    /// The distance in pixels from the anchor to the tip.
+    length: f32,
+}
+
+/// The tip at a lever's fitted side and length, NaN when it did not fit.
+const fn fitted_tip(anchor: ScreenPoint, dir: (f32, f32), fit: Option<Fitted>) -> ScreenPoint {
+    match fit {
+        Some(Fitted { sign, length }) => tip_at(anchor, (dir.0 * sign, dir.1 * sign), length, true),
+        None => tip_at(anchor, dir, 0.0, false),
+    }
+}
+
+/// The panel's clip rectangle inset by [`TIP_MARGIN_PX`] on every side, as `(min, max)`
+/// pixels.
+fn clip_rect(panel: &PanelLayout) -> (ScreenPoint, ScreenPoint) {
+    let (left, top, right, bottom) = panel.clip;
+    let min = glam::IVec2::new(left, top).as_vec2();
+    let max = glam::IVec2::new(right, bottom).as_vec2();
+    (
+        ScreenPoint::new(min.x + TIP_MARGIN_PX, min.y + TIP_MARGIN_PX),
+        ScreenPoint::new(max.x - TIP_MARGIN_PX, max.y - TIP_MARGIN_PX),
+    )
+}
+
+/// Whether `p` lies inside `rect` (`(min, max)` pixels); a NaN coordinate lies outside.
+const fn inside(p: ScreenPoint, rect: (ScreenPoint, ScreenPoint)) -> bool {
+    let (min, max) = rect;
+    p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y
+}
+
+/// The longest lever length in `shortest..=wanted` from `anchor` along `sign * dir` whose
+/// tip lies inside `rect`, `None` when no such length exists.
+fn fitted_length(
+    anchor: ScreenPoint,
+    dir: (f32, f32),
+    sign: f32,
+    wanted: f32,
+    shortest: f32,
+    rect: (ScreenPoint, ScreenPoint),
+) -> Option<f32> {
+    let (min, max) = rect;
+    let (dx, dy) = (dir.0 * sign, dir.1 * sign);
+    let mut near = f32::NEG_INFINITY;
+    let mut far = f32::INFINITY;
+    for (a, d, low, high) in [(anchor.x, dx, min.x, max.x), (anchor.y, dy, min.y, max.y)] {
+        if d == 0.0 {
+            if a < low || a > high {
+                return None;
+            }
+        } else {
+            let t0 = (low - a) / d;
+            let t1 = (high - a) / d;
+            near = near.max(t0.min(t1));
+            far = far.min(t0.max(t1));
+        }
+    }
+    let mut length = far.min(wanted);
+    let mut tip = ScreenPoint::new(dx.mul_add(length, anchor.x), dy.mul_add(length, anchor.y));
+    if !inside(tip, rect) {
+        // The rectangle's boundary can round a hair outside in the tip's arithmetic: back
+        // off a few units in the last place.
+        length = f32::mul_add((length.abs() + 1.0) * 8.0, -f32::EPSILON, length);
+        tip = ScreenPoint::new(dx.mul_add(length, anchor.x), dy.mul_add(length, anchor.y));
+    }
+    (length >= near.max(shortest) && inside(tip, rect)).then_some(length)
+}
+
+/// Fits a lever from `anchor` along `dir` inside `rect`: the [`Fitted`] side and the
+/// longest length in `shortest..=wanted` whose tip lies inside, on the outward side (`1.0`)
+/// first, else the same search on the inward side (`-1.0`); `None` when neither side fits.
+/// The tip lies at `anchor` plus `sign * dir * length`.
+fn fit_lever(
+    anchor: ScreenPoint,
+    dir: (f32, f32),
+    wanted: f32,
+    shortest: f32,
+    rect: (ScreenPoint, ScreenPoint),
+) -> Option<Fitted> {
+    [1.0_f32, -1.0].into_iter().find_map(|sign| {
+        fitted_length(anchor, dir, sign, wanted, shortest, rect)
+            .map(|length| Fitted { sign, length })
+    })
+}
+
+/// Fits the angle and depth levers inside `rect`: each lever's [`Fitted`] side and length,
+/// `None` for a lever that does not fit on either side.
+///
+/// On a wheel panel the two levers share the radial ray, so the depth lever's fit picks the
+/// side for the angle lever too: the depth tip never comes nearer than `angle_len` plus
+/// [`MIN_TIP_GAP_PX`]. On the profile the levers point at least 90 degrees apart and each
+/// is fitted on its own, so with opposite levers the two tips can land on the same pixel.
+fn fit_angle_and_depth(
+    anchor: ScreenPoint,
+    offered: HandleAvailability,
+    (angle_dir, depth_dir): ((f32, f32), (f32, f32)),
+    (angle_len, depth_len): (f32, f32),
+    on_wheel: bool,
+    rect: (ScreenPoint, ScreenPoint),
+) -> (Option<Fitted>, Option<Fitted>) {
+    let depth_shortest = if on_wheel {
+        angle_len + MIN_TIP_GAP_PX
+    } else {
+        MIN_TIP_PX
+    };
+    let depth = if offered.depth {
+        fit_lever(anchor, depth_dir, depth_len, depth_shortest, rect)
+    } else {
+        None
+    };
+    let angle = match (offered.angle, on_wheel && offered.depth, depth) {
+        (false, _, _) => None,
+        (true, true, Some(fitted)) => {
+            fitted_length(anchor, angle_dir, fitted.sign, angle_len, MIN_TIP_PX, rect).map(
+                |length| Fitted {
+                    sign: fitted.sign,
+                    length,
+                },
+            )
+        }
+        _ => fit_lever(anchor, angle_dir, angle_len, MIN_TIP_PX, rect),
+    };
+    (angle, depth)
+}
+
 /// The handles of `frame`'s facet on `panel`, `None` when the panel does not carry the
 /// facet at all (it is not drawn there, or not edge-on in the profile).
 ///
 /// The result can still offer no handle ([`HandleAvailability::any`] is `false`): a facet
-/// the panel draws but whose levers all point along the view axis.
+/// the panel draws but whose levers all point along the view axis or do not fit inside the
+/// panel.
 #[must_use]
 pub fn panel_handles(frame: &FacetFrame, panel: &PanelLayout) -> Option<PanelHandles> {
     if !panel_carries(panel.kind, frame.normal) {
@@ -208,11 +329,6 @@ pub fn panel_handles(frame: &FacetFrame, panel: &PanelLayout) -> Option<PanelHan
     let depth_vec = screen_vector(panel, centroid, frame.normal);
     let index_vec = screen_vector(panel, centroid, frame.tangent_phi());
     let on_wheel = matches!(panel.kind, PanelKind::Crown | PanelKind::Pavilion);
-    let available = HandleAvailability {
-        angle: length(angle_vec) / scale >= MIN_FORESHORTENING,
-        depth: length(depth_vec) / scale >= MIN_FORESHORTENING,
-        index: on_wheel && !frame.is_indexless(),
-    };
     let wheel = if panel.wheel_radius_px.is_finite() {
         panel.wheel_radius_px.max(MIN_WHEEL_RADIUS_PX)
     } else {
@@ -220,8 +336,19 @@ pub fn panel_handles(frame: &FacetFrame, panel: &PanelLayout) -> Option<PanelHan
     };
     let angle_len = (ANGLE_TIP_FRACTION * wheel).max(MIN_TIP_PX);
     let index_len = (INDEX_TIP_FRACTION * wheel).max(MIN_TIP_PX);
+    // The wheel panels draw the centroid at its distance from the axis times the scale, so
+    // the anchor's distance from the panel centre is the wheel radius in pixels.
+    let wheel_radius_px = anchor.distance(ScreenPoint::new(panel.center_x, panel.center_y));
+    let offered = HandleAvailability {
+        angle: length(angle_vec) / scale >= MIN_FORESHORTENING,
+        depth: length(depth_vec) / scale >= MIN_FORESHORTENING,
+        index: on_wheel
+            && !frame.turns_nothing()
+            && wheel_radius_px >= MIN_INDEX_RADIUS_FRACTION * index_len,
+    };
     // Crown and pavilion: the angle and depth levers share the radial direction, so the
-    // depth tip goes beyond the angle tip. The profile's two are perpendicular.
+    // depth tip goes beyond the angle tip. The profile's two point at least 90 degrees
+    // apart.
     let depth_len = if on_wheel {
         (DEPTH_TIP_FRACTION * wheel).max(angle_len + MIN_TIP_GAP_PX)
     } else {
@@ -230,19 +357,45 @@ pub fn panel_handles(frame: &FacetFrame, panel: &PanelLayout) -> Option<PanelHan
     let angle_dir = unit(angle_vec, (0.0, -1.0));
     let depth_dir = unit(depth_vec, (1.0, 0.0));
     let index_dir = unit(index_vec, (1.0, 0.0));
-    let radius = centroid.x.hypot(centroid.z).max(1e-3);
+    let rect = clip_rect(panel);
+    let (angle_fit, depth_fit) = fit_angle_and_depth(
+        anchor,
+        offered,
+        (angle_dir, depth_dir),
+        (angle_len, depth_len),
+        on_wheel,
+        rect,
+    );
+    let index_fit = if offered.index {
+        fit_lever(anchor, index_dir, index_len, MIN_TIP_PX, rect)
+    } else {
+        None
+    };
+    let available = HandleAvailability {
+        angle: angle_fit.is_some(),
+        depth: depth_fit.is_some(),
+        index: index_fit.is_some(),
+    };
+    let radius = centroid.x.hypot(centroid.z);
     let tooth_arc = radius * std::f32::consts::TAU / frame.gear_teeth.max(1) as f32;
+    let pixels_per_tooth = if available.index {
+        length(index_vec) * tooth_arc
+    } else {
+        0.0
+    };
     let layout = HandleLayout {
         anchor,
-        angle_tip: tip_at(anchor, angle_dir, angle_len, available.angle),
-        depth_tip: tip_at(anchor, depth_dir, depth_len, available.depth),
-        index_tip: tip_at(anchor, index_dir, index_len, available.index),
+        angle_tip: fitted_tip(anchor, angle_dir, angle_fit),
+        depth_tip: fitted_tip(anchor, depth_dir, depth_fit),
+        index_tip: fitted_tip(anchor, index_dir, index_fit),
         angle_dir,
         depth_dir,
         index_dir,
         pixels_per_degree: length(angle_vec).to_radians(),
         pixels_per_mast_unit: length(depth_vec),
-        pixels_per_tooth: length(index_vec) * tooth_arc,
+        pixels_per_tooth,
+        index_turns: available.index,
+        fitted: true,
     };
     let rotation = on_wheel.then_some(IndexRotation::new(
         ScreenPoint::new(panel.center_x, panel.center_y),
@@ -261,7 +414,7 @@ pub fn panel_handles(frame: &FacetFrame, panel: &PanelLayout) -> Option<PanelHan
 ///
 /// The `preferred` panel (the one under the pointer) is tried first, then crown, pavilion and
 /// profile. `None` when no panel does (the facet is not in the diagram, or every lever is
-/// edge-on).
+/// edge-on or fits nowhere inside its panel).
 #[must_use]
 pub fn place_handles(
     frame: &FacetFrame,
@@ -385,12 +538,7 @@ impl IndexRotation {
             self.last_angle = Some(angle);
         }
         let teeth = f64::from(self.gear_teeth.max(1));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a whole number of gear teeth of a finite drag turn; `as` saturates"
-        )]
-        let steps = (self.turn * teeth / std::f64::consts::TAU).round() as i64;
-        steps
+        pleochroma::cast::f64_to_i64((self.turn * teeth / std::f64::consts::TAU).round())
     }
 }
 

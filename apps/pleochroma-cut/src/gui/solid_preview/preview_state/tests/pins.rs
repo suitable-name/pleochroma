@@ -1,30 +1,30 @@
-//! Identity pins for the solid-preview frame pipeline (`build_planned_frame` -> `render_request`).
+//! The desktop's own frame path produces the frames the crate pins.
 //!
-//! Every hash is FNV-1a over the exact bytes the desktop hands its sink (RGBA image, facet pick
-//! buffer, diagram tooth buffer).
-//!
-//! If one of these fails, the desktop's Solid/Diagram pixels changed. That is acceptable
-//! only as a deliberate rendering change.
-//!
-//! The hashes are Windows bits. The projection and the diagram layout use the platform math
-//! library, and glibc rounds some arguments differently, so on other platforms boundary
-//! pixels move and the hashes differ. The four tests are therefore ignored off Windows;
-//! `--ignored` prints that platform's hashes.
+//! The pins and the pin design live in `pleochroma_solid::preview::test_pins` (those of x86_64
+//! Linux with glibc), where the crate's test checks its two construction paths against them. This one test sends the same job through THIS app's path: its
+//! `build_planned_frame` (the plan worker's entry) and its `render_request` (the render
+//! worker's, which hands the sink Slint pixel buffers), hashing the exact bytes the sink
+//! receives. The untouched Diagram solid slots are checked and expanded at viewport size
+//! by `FramePin::solid_hashes`. It fails when the wrapper changes a byte the crate's path does not, for
+//! example a different pixel format, a dropped buffer or a reordered step; a failure prints
+//! the values it computed.
 
 use super::super::{
-    CameraPose, FacetOverlay, MeshCache, SolidRasterizer, live_update,
-    plan_worker::build_planned_frame,
-    render::render_request,
-    request::{PlanJob, RedrawRequest},
-    state::WorkerMemory,
+    MeshCache, SolidRasterizer, plan_worker::build_planned_frame, render::render_request,
+    request::RedrawRequest, state::WorkerMemory,
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta};
-use std::sync::Arc;
+use pleochroma_solid::{
+    mesh_cache::fnv1a_64,
+    preview::{
+        ViewMode,
+        test_pins::{FRAME_PINS, FramePin, assert_frame_pins, pin_overlay, pin_plan_job},
+    },
+    text::{TextError, Typesetter},
+};
 
 /// FNV-1a over `bytes`.
 fn fnv(bytes: &[u8]) -> u64 {
-    pleochroma_solid::mesh_cache::fnv1a_64(bytes.iter().copied())
+    fnv1a_64(bytes.iter().copied())
 }
 
 /// FNV-1a over a `u32` buffer's little-endian bytes.
@@ -33,95 +33,15 @@ fn fnv_u32(values: &[u32]) -> u64 {
     fnv(&bytes)
 }
 
-fn rbc_tier(name: &str, angle_deg: f64, indices: &[f64], mast: f64) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: indices.to_vec(),
-        constraint: MeetConstraint::ScaleReference(mast),
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
-    }
-}
-
-/// The same pinned round-brilliant fixture `replan.rs`'s `closed_design` uses.
-fn pin_design() -> Design {
-    const GIRDLE: [f64; 16] = [
-        0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0, 78.0, 84.0,
-        90.0,
-    ];
-    const BREAK: [f64; 16] = [
-        95.0, 1.0, 11.0, 13.0, 23.0, 25.0, 35.0, 37.0, 47.0, 49.0, 59.0, 61.0, 71.0, 73.0, 83.0,
-        85.0,
-    ];
-    const MAIN: [f64; 8] = [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0];
-    const STAR: [f64; 8] = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0, 90.0];
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta {
-            gemcad_version: "GemCad 5.0".to_string(),
-            gear_teeth: 96,
-            gear_reference_angle: 0.0,
-            symmetry_order: 8,
-            mirror: true,
-            refractive_index: 1.54,
-            headers: Vec::new(),
-            footnotes: Vec::new(),
-        },
-        vec![
-            rbc_tier("Table", 0.0, &[], 0.32),
-            rbc_tier("Star", 15.0, &STAR, 0.45),
-            rbc_tier("Crown Main", 34.5, &MAIN, 0.59),
-            rbc_tier("Upper Girdle", 41.0, &BREAK, 0.67),
-            rbc_tier("Girdle", 90.0, &GIRDLE, 1.0),
-            rbc_tier("Pavilion Main", -41.0, &MAIN, 0.67),
-            rbc_tier("Lower Girdle", -42.5, &BREAK, 0.68),
-            rbc_tier("Culet", -0.0, &[], 0.88),
-        ],
-    )
-}
-
-const PIN_CAMERA: CameraPose = CameraPose {
-    roll: 0.0,
-    yaw: 0.6,
-    pitch: 0.45,
-    distance: 2.4,
-    pan: [0.0, 0.0],
-};
-
-fn pin_job(view_mode: u8, size: (u32, u32), enlarged_panel: i32) -> PlanJob {
-    let design = pin_design();
-    let n_d = design.effective_refractive_index();
-    PlanJob {
-        design: Arc::new(design),
-        dirty: std::collections::BTreeSet::new(),
-        last_solved: None,
-        camera: PIN_CAMERA,
-        size,
-        selected_tier: Some(2),
-        n_d,
-        view_mode,
-        generation: 3,
-        show_preform: true,
-        enlarged_panel,
-        tier_cutoff: None,
-        cut_steps: None,
-    }
-}
-
-/// `[solid image, solid pick, edges image, diagram image, diagram pick, diagram
-/// tooth]` hashes (`0` where the frame has none) for one planned request followed
-/// by an overlay update (hover facet 20, selected facet 21, multi {30, 31}).
-fn pipeline_hashes(view_mode: u8, size: (u32, u32), enlarged_panel: i32) -> [u64; 6] {
+/// `[solid image, solid pick, edges image, diagram image, diagram pick, diagram tooth]`
+/// hashes (`0` where the frame has none) for one planned request followed by the pins'
+/// overlay update, through the desktop's plan and render entry points.
+fn desktop_frame_hashes(pin: &FramePin) -> [u64; 6] {
     let mut mesh_cache = MeshCache::default();
-    let mut rasterizer = SolidRasterizer::new(1, 1);
-    let mut edges_rasterizer = SolidRasterizer::new(1, 1);
+    let mut rasterizer = SolidRasterizer::one_pixel();
+    let mut edges_rasterizer = SolidRasterizer::one_pixel();
     let mut memory = WorkerMemory::default();
-    let planned = build_planned_frame(
-        pin_job(view_mode, size, enlarged_panel),
-        live_update::DEFAULT_PREVIEW_BUDGET,
-    );
+    let planned = build_planned_frame(pin.job());
     let _first = render_request(
         &mut mesh_cache,
         &mut rasterizer,
@@ -135,103 +55,75 @@ fn pipeline_hashes(view_mode: u8, size: (u32, u32), enlarged_panel: i32) -> [u64
         &mut rasterizer,
         &mut edges_rasterizer,
         &mut memory,
-        RedrawRequest::UpdateFacetOverlay(FacetOverlay {
-            hovered: Some(20),
-            selected_facet: Some(21),
-            multi_selected: vec![30, 31],
-            provisional: Vec::new(),
-            moved: Vec::new(),
-        }),
+        RedrawRequest::UpdateFacetOverlay(pin_overlay()),
     )
     .expect("an overlay after a frame always resolves");
+    // A Diagram frame carries no Solid picture: the pin then looks at the raster, which the
+    // Diagram leaves untouched.
+    let drawn = frame
+        .image
+        .as_ref()
+        .map_or_else(|| rasterizer.color(), |image| image.as_bytes());
+    let [solid, picks] = pin.solid_hashes(drawn, &frame.pick);
     [
-        fnv(frame.image.as_bytes()),
-        fnv_u32(&frame.pick.pick),
+        solid,
+        picks,
         frame.edges_image.as_ref().map_or(0, |i| fnv(i.as_bytes())),
         frame
             .diagram_image
             .as_ref()
             .map_or(0, |i| fnv(i.as_bytes())),
-        frame.diagram_pick.as_ref().map_or(0, |p| fnv_u32(&p.pick)),
-        frame
-            .diagram_tooth_pick
-            .as_ref()
-            .map_or(0, |p| fnv_u32(&p.pick)),
+        frame.diagram.as_ref().map_or(0, |d| fnv_u32(d.pick())),
+        frame.diagram.as_ref().map_or(0, |d| fnv_u32(d.tooth())),
     ]
 }
 
-#[test]
-#[cfg_attr(
-    not(windows),
-    ignore = "pinned to the Windows math library's rounding of the projection and facet angles"
-)]
-fn pin_solid_view_frame() {
-    let hashes = pipeline_hashes(0, (160, 120), -1);
-    println!("pin_solid_view_frame: {hashes:#018x?}");
-    assert_eq!(hashes, PIN_SOLID);
+/// A font source whose fonts never open (a damaged font file).
+fn damaged_fonts() -> Result<Typesetter, TextError> {
+    Err(TextError::Font("the font file is damaged".to_string()))
 }
 
-#[test]
-#[cfg_attr(
-    not(windows),
-    ignore = "pinned to the Windows math library's rounding of the projection and facet angles"
-)]
-fn pin_both_view_edges_frame() {
-    let hashes = pipeline_hashes(2, (160, 120), -1);
-    println!("pin_both_view_edges_frame: {hashes:#018x?}");
-    assert_eq!(hashes, PIN_BOTH);
+/// The status of the Diagram frame the desktop's path draws for the pin design with `memory`.
+fn desktop_diagram_status(memory: &mut WorkerMemory) -> String {
+    let planned = build_planned_frame(pin_plan_job(ViewMode::Diagram, (400, 300), None));
+    render_request(
+        &mut MeshCache::default(),
+        &mut SolidRasterizer::one_pixel(),
+        &mut SolidRasterizer::one_pixel(),
+        memory,
+        RedrawRequest::Planned(Box::new(planned)),
+    )
+    .expect("a Planned request always resolves")
+    .status
 }
 
+/// A desktop Diagram frame whose fonts do not
+/// open carries the text sentence, with the reason, in the status the Solid preview shows; the
+/// built-in fonts leave it out.
+///
+/// Fails when the worker memory's font source is not the one the frame's texts are opened
+/// with, or the desktop's frame drops the status.
 #[test]
-#[cfg_attr(
-    not(windows),
-    ignore = "pinned to the Windows math library's rounding of the diagram layout's angles"
-)]
-fn pin_diagram_view_frame() {
-    let hashes = pipeline_hashes(3, (360, 180), -1);
-    println!("pin_diagram_view_frame: {hashes:#018x?}");
-    assert_eq!(hashes, PIN_DIAGRAM);
+fn a_font_that_does_not_open_shows_its_sentence_in_the_desktop_status() {
+    let mut memory = WorkerMemory::default().with_font_source(damaged_fonts);
+    let status = desktop_diagram_status(&mut memory);
+    assert!(
+        status.contains("The labels cannot be drawn")
+            && status.contains("the font file is damaged"),
+        "{status:?}"
+    );
+    let healthy = desktop_diagram_status(&mut WorkerMemory::default());
+    assert!(!healthy.contains("labels cannot be drawn"), "{healthy:?}");
 }
 
+/// The desktop's frame path produces the pinned frame of every view of the pin design. A
+/// failure names every frame that differs, with the values it computed.
 #[test]
 #[cfg_attr(
-    not(windows),
-    ignore = "pinned to the Windows math library's rounding of the diagram layout's angles"
+    not(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")),
+    ignore = "pinned on x86_64 Linux with glibc: scripts/run_pins.sh"
 )]
-fn pin_single_panel_diagram_frame() {
-    let hashes = pipeline_hashes(3, (240, 240), 1);
-    println!("pin_single_panel_diagram_frame: {hashes:#018x?}");
-    assert_eq!(hashes, PIN_SINGLE_PANEL);
+fn the_desktop_frame_path_produces_the_pinned_frames_of_the_crate() {
+    let computed = FRAME_PINS.each_ref().map(desktop_frame_hashes);
+    assert_frame_pins("desktop frame path", &computed);
 }
-
-// The same values are asserted by `pleochroma_solid::preview`'s own identity test, through
-// the web app's pipeline entry points.
-const PIN_SOLID: [u64; 6] = [0x0f10_7ca8_5f93_74bf, 0x5f3d_a2da_7a33_a030, 0, 0, 0, 0];
-const PIN_BOTH: [u64; 6] = [
-    0x0f10_7ca8_5f93_74bf,
-    0x5f3d_a2da_7a33_a030,
-    0x21d0_25ae_bd67_13d0,
-    0,
-    0,
-    0,
-];
-// Slot 3 (the diagram's colour image) of the diagram pins holds the facet labels in the
-// canonical tier codes (`pleochroma_cut_core::design::labelling`). Slots 0, 1, 2, 4 and 5
-// are the solid image, the pick buffers and the tooth buffers. The same constants live in
-// `pleochroma_solid::preview`'s identity test, which must change with them.
-const PIN_DIAGRAM: [u64; 6] = [
-    0x20dd_549d_dad6_8174,
-    0xa8f1_2ee3_d05d_e3be,
-    0,
-    0x3885_c661_6f2d_25a1,
-    0xd1a3_9e15_eccb_fb54,
-    0xb0c8_4221_f413_1c25,
-];
-const PIN_SINGLE_PANEL: [u64; 6] = [
-    0x61f0_28b7_7429_a350,
-    0x2c7a_1a3e_c524_5679,
-    0,
-    0xcec8_3723_ef1e_4e76,
-    0x4cf4_6279_7dc9_2530,
-    0x0f8f_adba_ccdc_0009,
-];

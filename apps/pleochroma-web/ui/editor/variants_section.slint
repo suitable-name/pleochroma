@@ -1,0 +1,623 @@
+import { ComboBox, ListView } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { VariantsModel, VariantRowData } from "../models/variants_model.slint";
+import { WrapNote } from "paths_controls.slint";
+import { AppModel } from "../models/app_model.slint";
+import { VariantForm, VariantDiffPage } from "variant_pages.slint";
+import { KitSection, KitCard, KitBadge, KitButton, KitIconButton, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+// A text button with a `reader_label` for a screen reader when the text alone is ambiguous
+// (every card holds an "Open").
+component VariantButton inherits KitButton {
+    in property <string> reader_label;
+    accessible-label: root.reader_label != "" ? root.reader_label : root.text;
+}
+
+// A drop-down of the designs that can be compared, with a tooltip. The standard drop-down has
+// none, so it sits in a rectangle of the drop-down's height.
+component CompareChoice inherits Rectangle {
+    in property <string> hint;
+    // What a screen reader says ("First design to compare").
+    in property <string> reader_label;
+    in property <bool> enabled: true;
+    in-out property <int> index;
+
+    // Fixed: sizing it from the drop-down while the drop-down takes its size from here is a loop
+    // that left the two drop-downs of "Compare Two Designs" half their height.
+    height: 32px;
+
+    choice_combo := ComboBox {
+        width: root.width;
+        height: root.height;
+        enabled: root.enabled;
+        model: VariantsModel.choices;
+        current-index <=> root.index;
+        accessible-label: root.reader_label;
+        accessible-description: root.hint;
+    }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// One entry of a variant's menu. It takes Tab-free mouse and the accessibility action; the
+// screen-reader label (`reader_label`, for example "Rename Steeper Pavilion") names the variant,
+// since three cards would otherwise hold three buttons called "Rename".
+component VariantMenuItem inherits Rectangle {
+    in property <string> text;
+    in property <string> reader_label;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    // The entry the arrow keys stand on (the menu is also used with the keyboard).
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: press.held || root.selected ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    opacity: root.enabled ? 1.0 : 0.5;
+    background: ((press.has_hover || root.selected) && root.enabled) ? (root.danger ? Theme.danger-surface-hover : Theme.bg-card-hover) : transparent;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.reader_label != "" ? root.reader_label : root.text;
+    accessible-description: press.said;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    Text {
+        x: 10px;
+        height: parent.height;
+        text: root.text;
+        font-size: 12px;
+        font-weight: 600;
+        color: root.danger ? Theme.danger : Theme.text-primary;
+        vertical-alignment: center;
+    }
+    // No Tab stop of its own: the menu moves its selection with the arrows.
+    press := KitPress {
+        enabled: root.enabled;
+        reachable: false;
+        hint: root.hint;
+        pressed => { root.clicked(); }
+    }
+}
+
+// One saved variant, as a card: its picture, its name (with "Working From" while new variants are
+// made from it), where it came from and when, its note, and Open as the one button. Rename, Note
+// and Delete are in the "..." menu.
+//
+// With the keyboard: Tab reaches the card; Enter opens the variant, F2 renames it, Delete deletes
+// it (after the question) and Space opens the menu, in which the arrow keys move, Enter chooses
+// and Escape closes. The card has one fixed height, so the list can be virtualised.
+component VariantRowView inherits Rectangle {
+    in property <VariantRowData> entry;
+    // Saving, renaming and deleting are allowed (a design is open and nothing is running).
+    in property <bool> can_edit;
+    // Opening is allowed as well (the guide has not switched off undo and redo).
+    in property <bool> can_open;
+    callback open_requested();
+    // Tab brought the keyboard focus to the card: the list and the page scroll to show it.
+    callback keyboard_focused();
+    // A delete of this card was asked for: the list keeps its place for the keyboard.
+    callback delete_requested();
+    // Whether the card holds the keyboard, and the way to give it the keyboard.
+    out property <bool> held: row_keys.has-focus;
+    public function take_focus() {
+        row_keys.focus();
+    }
+
+    // Which entry of the "..." menu the arrow keys stand on: 0 Rename, 1 Note, 2 Delete.
+    property <int> menu_index: 0;
+    // Why a button is switched off, or what it does while it is on.
+    property <string> busy_hint: "Switched off while something is being worked out.";
+
+    height: 88px;
+    background: root.entry.opened-from ? Theme.surface-selected : Theme.surface-raised;
+    border-radius: 10px;
+    border-width: (root.entry.opened-from || row_keys.has-focus) ? 2px : 1px;
+    border-color: row_keys.has-focus ? Theme.accent-cyan-hover : (root.entry.opened-from ? Theme.accent-cyan : Theme.border-subtle);
+    accessible-role: AccessibleRole.list-item;
+    // A screen reader (and the UI harness) learns which card has the keyboard focus.
+    accessible-item-selected: row_keys.has-focus;
+    accessible-label: root.entry.name + (root.entry.opened-from ? ", working from this one" : "") + ", " + root.entry.age;
+    accessible-description: root.entry.note + " Enter opens, F2 renames, Delete deletes, Space opens the menu.";
+
+    row_keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        // Tab and Shift+Tab only: a click must not move the card under the pointer.
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation {
+                root.keyboard_focused();
+            }
+        }
+        key-pressed(event) => {
+            if event.text == Key.Return && root.can_open {
+                root.open_requested();
+                return accept;
+            }
+            if event.text == Key.F2 && root.can_edit {
+                VariantsModel.begin-rename(root.entry.key);
+                return accept;
+            }
+            if event.text == Key.Delete && root.can_edit {
+                root.delete_requested();
+                VariantsModel.begin-delete(root.entry.key);
+                return accept;
+            }
+            if event.text == Key.Space {
+                VariantsModel.menu-entry = root.entry;
+                root.menu_index = 0;
+                menu.show();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    Tooltip { TooltipText { text: @markdown("Saved \{root.entry.exact}"); } }
+
+    HorizontalLayout {
+        padding: 6px;
+        padding-right: 8px;
+        spacing: 12px;
+
+        Rectangle {
+            width: 64px;
+            background: Theme.surface-sunken;
+            border-radius: 8px;
+            clip: true;
+
+            if root.entry.has-picture: Image {
+                source: root.entry.picture;
+                width: 100%;
+                height: 100%;
+                image-fit: contain;
+            }
+            if !root.entry.has-picture: Text {
+                text: "No picture";
+                font-size: 9px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.entry.name;
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                if root.entry.opened-from: VerticalLayout {
+                    alignment: center;
+                    KitBadge {
+                        text: "Working From";
+                        fill: Theme.accent-cyan-surface;
+                        ink: Theme.accent-cyan;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Text {
+                text: root.entry.parent == "" ? root.entry.age : root.entry.parent + " · " + root.entry.age;
+                font-size: 11px;
+                color: Theme.text-muted;
+                overflow: elide;
+            }
+            if root.entry.note != "": Text {
+                text: root.entry.note;
+                font-size: 11px;
+                color: Theme.text-secondary;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            VariantButton {
+                text: "Open";
+                reader_label: "Open " + root.entry.name;
+                h: 28px;
+                hint: root.can_open
+                    ? "Replace the open design with this variant.\nIt is one undo step, so Undo takes it back."
+                    : "Opening is switched off while something is being worked\nout or the lesson has switched off Undo and Redo.";
+                enabled: root.can_open;
+                clicked => { root.open_requested(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            more_button := KitIconButton {
+                d: KitIcons.more;
+                size: 28px;
+                icon_size: 15px;
+                label: "More for " + root.entry.name;
+                hint: "Rename, edit the note of, or delete this variant.";
+                clicked => {
+                    VariantsModel.menu-entry = root.entry;
+                    root.menu_index = 0;
+                    menu.show();
+                }
+            }
+        }
+    }
+
+    // Acts on `VariantsModel.menu-entry`, which the button above copies from this row: the popup
+    // reads no variant of the row itself (see `VariantsModel.menu-entry`). It closes before it
+    // reads the entry, so the popup never reads a torn-down property.
+    menu := PopupWindow {
+        x: root.width - self.width;
+        y: root.height + 6px;
+        width: 180px;
+        height: menu_items.preferred-height + 8px;
+
+        // Chooses the entry `index` of the menu, if it is allowed, and closes the menu.
+        function choose(index: int) {
+            menu.close();
+            if root.can_edit {
+                if index == 0 {
+                    VariantsModel.begin-rename(VariantsModel.menu-entry.key);
+                } else if index == 1 {
+                    VariantsModel.begin-note(VariantsModel.menu-entry.key);
+                } else {
+                    root.delete_requested();
+                    VariantsModel.begin-delete(VariantsModel.menu-entry.key);
+                }
+            }
+        }
+
+        menu_keys := FocusScope {
+            width: 100%;
+            height: 100%;
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.DownArrow {
+                    root.menu_index = Math.min(root.menu_index + 1, 2);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.menu_index = Math.max(root.menu_index - 1, 0);
+                    return accept;
+                }
+                if event.text == Key.Return || event.text == Key.Space {
+                    menu.choose(root.menu_index);
+                    return accept;
+                }
+                if event.text == Key.Escape {
+                    menu.close();
+                    return accept;
+                }
+                reject
+            }
+        }
+
+        Rectangle {
+            background: Theme.surface-raised;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-dialog;
+            height: menu_items.preferred-height + 8px;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Actions for " + VariantsModel.menu-entry.name;
+            menu_items := VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+                VariantMenuItem {
+                    text: "Rename";
+                    reader_label: "Rename " + VariantsModel.menu-entry.name;
+                    hint: root.can_edit ? "Change the name of this variant." : root.busy_hint;
+                    enabled: root.can_edit;
+                    selected: root.menu_index == 0;
+                    clicked => { menu.close(); VariantsModel.begin-rename(VariantsModel.menu-entry.key); }
+                }
+                VariantMenuItem {
+                    text: "Note";
+                    reader_label: "Edit the Note of " + VariantsModel.menu-entry.name;
+                    hint: root.can_edit ? "Write or change the note that goes with this variant." : root.busy_hint;
+                    enabled: root.can_edit;
+                    selected: root.menu_index == 1;
+                    clicked => { menu.close(); VariantsModel.begin-note(VariantsModel.menu-entry.key); }
+                }
+                VariantMenuItem {
+                    text: "Delete";
+                    reader_label: "Delete " + VariantsModel.menu-entry.name;
+                    hint: root.can_edit
+                        ? "Delete this variant from your library. You are asked\nfirst, and a deleted variant cannot be brought back."
+                        : root.busy_hint;
+                    danger: true;
+                    enabled: root.can_edit;
+                    selected: root.menu_index == 2;
+                    clicked => { menu.close(); root.delete_requested(); VariantsModel.begin-delete(VariantsModel.menu-entry.key); }
+                }
+            }
+        }
+    }
+}
+
+// The History tab's "Variants" view. A variant is a named copy of the open design, kept in
+// the browser's library under the design's id (the variants are never in the design file): save one from the
+// design as it is or from any history step, open one to go back to it (one undo step),
+// and compare any two as pictures or as text.
+//
+// Simple and Advanced (`GuideModel.shows-advanced()`): the Variants view is Advanced (the History
+// tab shows no segment in the Simple interface); "Compare Text" is Advanced too. Nothing here
+// holds a setting, so there is no "advanced settings are in use" note.
+export component VariantsSection inherits VerticalLayout {
+    // Saving, renaming and deleting need a real design and nothing running in the background.
+    property <bool> can_edit: VariantsModel.design-open && !VariantsModel.busy;
+    // Opening replaces the design, so it is switched off with undo and redo during a lesson.
+    property <bool> can_open: root.can_edit && GuideModel.allows-history();
+    property <bool> can_compare: root.can_edit
+        && VariantsModel.choices.length >= 2
+        && VariantsModel.compare-first >= 0
+        && VariantsModel.compare-second >= 0
+        && VariantsModel.compare-first != VariantsModel.compare-second;
+    // Whether the Advanced controls show.
+    property <bool> advanced: GuideModel.shows-advanced();
+    // A card took the keyboard focus: the page around this view scrolls to show the
+    // `height` tall strip at the window position `top`.
+    callback reveal_requested(length, length);
+
+    init => {
+        root.last_count = VariantsModel.rows.length;
+        VariantsModel.refresh();
+    };
+
+    // A changed list builds its cards again, and a deleted card takes the keyboard with it: the
+    // card that moved into its place takes the keyboard; with no card left the window takes the
+    // keys back, unless a text field holds them.
+    property <int> return_row: -1;
+    property <int> return_count;
+    property <int> focus_row: -1;
+    // A list that only grows (Save as Variant) leaves the keyboard where it is, unless it
+    // built the card that held it again.
+    property <int> held_row: -1;
+    property <int> last_count;
+    property <bool> shrank;
+    property <int> cards-shown: VariantsModel.rows.length;
+    changed cards-shown => {
+        self.shrank = self.cards-shown < self.last_count;
+        self.last_count = self.cards-shown;
+        if self.return_row >= 0 && self.cards-shown > 0 && self.cards-shown == self.return_count - 1 && !AppModel.text-focus {
+            self.focus_row = Math.min(self.return_row, self.cards-shown - 1);
+            self.return_row = -1;
+            self.held_row = -1;
+            VariantsModel.form-held = false;
+        } else if !AppModel.text-focus && (self.shrank || self.held_row >= 0) {
+            self.focus_row = -1;
+            self.held_row = -1;
+            AppModel.restore-focus-pulse += 1;
+        }
+    }
+    // A form that closes takes its buttons away. After a delete the list takes over.
+    property <int> form-shown: VariantsModel.form-mode;
+    changed form-shown => {
+        if self.form-shown == 0 && VariantsModel.form-held && self.return_row < 0 {
+            VariantsModel.form-held = false;
+            AppModel.restore-focus-pulse += 1;
+        }
+    }
+    // A canceled delete question returns to no card.
+    property <int> cancels-shown: VariantsModel.cancels;
+    changed cancels-shown => {
+        self.return_row = -1;
+        if VariantsModel.form-held {
+            VariantsModel.form-held = false;
+            AppModel.restore-focus-pulse += 1;
+        }
+    }
+
+    if VariantsModel.diff-open: VariantDiffPage {
+        width: 100%;
+        height: 420px;
+    }
+
+    if !VariantsModel.diff-open: VerticalLayout {
+        spacing: 8px;
+        // A small inset above, so the first control is never cut right at the top edge.
+        padding-top: 2px;
+        padding-bottom: 12px;
+        // Packed at the top: a short list would otherwise be stretched to the view's
+        // height, spreading the rows apart and blowing up the Save button.
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 8px;
+            height: 32px;
+            Text {
+                horizontal-stretch: 1;
+                text: "Named copies of this design, kept in your library.";
+                font-size: 11px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if VariantsModel.busy: Text {
+                text: "Working...";
+                font-size: 10px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+            KitButton {
+                text: "Save as Variant...";
+                icon: KitIcons.plus;
+                kind: 1;
+                h: 32px;
+                hint: root.can_edit
+                    ? "Keep a named copy of the design as it is now. Variants are kept\nin your library, not in the design file. See the glossary."
+                    : "Switched off until a design is open and nothing is being worked out.";
+                enabled: root.can_edit;
+                clicked => { VariantsModel.begin-save(-1); }
+            }
+        }
+
+        WrapNote {
+            text: "A variant is a named copy of this design. Variants are kept in your library, not in the design file. Open one to work from it; Undo takes that back in one step.";
+            font_size: 10px;
+        }
+
+        if VariantsModel.form-mode != 0: VariantForm { }
+
+        if !VariantsModel.design-open: Text {
+            text: "Open or create a design to save variants.";
+            font-size: 11px;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+
+        if VariantsModel.list-error != "": Text {
+            text: VariantsModel.list-error;
+            font-size: 10px;
+            color: Theme.danger;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+
+        if VariantsModel.design-open && VariantsModel.loaded && VariantsModel.rows.length == 0 && VariantsModel.list-error == "": WrapNote {
+            text: "No variants yet. Save one to keep this design as it is now, then go on and try something else.";
+            font_size: 11px;
+            ink: Theme.text-secondary;
+        }
+
+        // The saved variants come first: a card with its Open and its menu is what most
+        // steps use. The comparison of two designs is under them.
+        // A ListView: only the cards on screen exist, whatever the length of the list. Every card
+        // is one height (88px and an 8px gap), as a ListView needs. The list is at most 4 cards
+        // tall inside the page, which scrolls for the rest.
+        if VariantsModel.rows.length > 0: variant_list := ListView {
+            height: min(VariantsModel.rows.length * 96px, 384px);
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Variants";
+            for item[i] in VariantsModel.rows: Rectangle {
+                height: 96px;
+                VariantRowView {
+                    y: 0px;
+                    width: parent.width;
+                    entry: item;
+                    can_edit: root.can_edit;
+                    can_open: root.can_open;
+                    open_requested => { VariantsModel.open-variant(item.key); }
+                    property <bool> wanted: root.focus_row == i;
+                    init => {
+                        if root.focus_row == i {
+                            self.take_focus();
+                            // A focus taken during creation runs no change handler.
+                            root.held_row = i;
+                        }
+                    }
+                    changed wanted => { if self.wanted { self.take_focus(); } }
+                    changed held => {
+                        if self.held {
+                            root.held_row = i;
+                        } else {
+                            if root.held_row == i { root.held_row = -1; }
+                            if root.focus_row == i { root.focus_row = -1; }
+                        }
+                    }
+                    delete_requested => {
+                        root.return_row = i;
+                        root.return_count = VariantsModel.rows.length;
+                    }
+                    // Tab only reaches cards that exist, and only the cards near the visible
+                    // ones do: keep one card on each side of the focused one in the list,
+                    // then bring the focused card onto the page.
+                    keyboard_focused => {
+                        let top = self.absolute-position.y - variant_list.absolute-position.y;
+                        let lowest = min(0px, variant_list.visible-height - VariantsModel.rows.length * 96px);
+                        if top < 96px {
+                            variant_list.content-y = min(0px, variant_list.content-y + 96px - top);
+                        } else if top + 192px > variant_list.visible-height {
+                            variant_list.content-y = max(lowest, variant_list.content-y - (top + 192px - variant_list.visible-height));
+                        }
+                        root.reveal_requested(self.absolute-position.y, self.height);
+                    }
+                }
+            }
+        }
+
+        if VariantsModel.design-open && VariantsModel.choices.length >= 1: KitCard {
+            height: compare_column.preferred-height;
+
+            compare_column := VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                KitSection { label: "COMPARE TWO DESIGNS"; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    compare-choice-l579 := CompareChoice {
+                        horizontal-stretch: 1;
+                        enabled: root.can_edit;
+                        hint: "The first design to compare. It is shown on the left in a picture comparison.";
+                        reader_label: "First Design to Compare";
+                        index <=> VariantsModel.compare-first;
+                    }
+                    Text {
+                        text: "and";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    compare-choice-l592 := CompareChoice {
+                        horizontal-stretch: 1;
+                        enabled: root.can_edit;
+                        hint: "The second design to compare. It is shown on the right in a picture comparison.";
+                        reader_label: "Second Design to Compare";
+                        index <=> VariantsModel.compare-second;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    KitButton {
+                        text: "Compare Pictures";
+                        h: 30px;
+                        hint: root.can_compare
+                            ? "Open the compare window with the two designs side\nby side. It only looks: nothing is changed."
+                            : "Choose two different designs above to compare them.";
+                        enabled: root.can_compare;
+                        clicked => { VariantsModel.compare-pictures(); }
+                    }
+                    if root.advanced: KitButton {
+                        text: "Compare Text";
+                        h: 30px;
+                        hint: root.can_compare
+                            ? "Show the cutting instructions of the two designs line\nby line, with the lines only one of them has marked."
+                            : "Choose two different designs above to compare them.";
+                        enabled: root.can_compare;
+                        clicked => { VariantsModel.compare-text(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if VariantsModel.choices.length < 2: Text {
+                    text: "Save a variant first. Then you can compare it with the design as it is now.";
+                    font-size: 10px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+                if VariantsModel.choices.length >= 2 && VariantsModel.compare-first == VariantsModel.compare-second: Text {
+                    text: "Choose two different designs to compare.";
+                    font-size: 10px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

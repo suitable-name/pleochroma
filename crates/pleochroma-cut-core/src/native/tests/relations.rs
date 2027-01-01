@@ -86,7 +86,7 @@ fn a_design_with_relations_is_a_version_3_file_and_round_trips() {
         "the text is stable under reload"
     );
     assert_eq!(
-        design_to_file(&design, None, &DesignExtras::default()).version,
+        design_to_file(&design, None, &DesignExtras::default()).version(),
         DESIGN_VERSION_RELATIONS
     );
 }

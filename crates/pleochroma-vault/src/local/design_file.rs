@@ -14,10 +14,14 @@
 //! The functions here do no panic isolation of their own; callers wrap
 //! [`design_file_to_asc_text`] in the same guard they use around `.asc` parsing.
 
+use super::error::ConvertError;
 use pleochroma_formats::{
     asc::{AscSchedule, decode_asc_bytes, to_asc_string},
-    gcs::{GcsTierFrosting, gcs_frosting, gcs_to_asc_schedule, parse_gcs_bytes},
+    gcs::{
+        GcsTierFrosting, gcs_frosting, gcs_ri_range_choice, gcs_to_asc_schedule, parse_gcs_bytes,
+    },
     gem::{gem_to_asc_schedule, parse_gem},
+    native::design::RiRangeChoice,
 };
 use std::path::Path;
 
@@ -80,7 +84,7 @@ pub fn design_attachment_position<'a>(
 }
 
 /// A design file read as `.asc` cutting instructions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DesignFileText {
     /// The `.asc` file name the design is recorded under: the attachment's own
     /// name for a `.asc`, `<stem>.asc` for a converted `.gem`/`.gcs`.
@@ -98,6 +102,8 @@ pub struct DesignFileText {
     /// Apply it with `Design::apply_imported_frosting` after the design is built from
     /// `asc_text`.
     pub frosting: Vec<(usize, GcsTierFrosting)>,
+    /// The refractive index range a `.gcs` states; `Off` for every other file.
+    pub ri_range: RiRangeChoice,
 }
 
 /// `file_name`'s stem plus `.asc` (`round.gem` -> `round.asc`).
@@ -123,15 +129,16 @@ pub fn converted_asc_file_name(file_name: &str) -> String {
 ///
 /// # Errors
 ///
-/// A message naming the format and the reader's typed error when a `.gem`/`.gcs`
-/// does not parse, describes no facets, or cannot be written as `.asc`. A `.asc`
+/// A [`ConvertError`] (its text names the format; the reader's typed error is the cause) when a
+/// `.gem`/`.gcs` does not parse, describes no facets, or cannot be written as `.asc`. A `.asc`
 /// never errors here; it is parsed by the caller.
 pub fn design_file_to_asc_text(
     file_name: &str,
     kind: DesignFileKind,
     bytes: &[u8],
-) -> Result<DesignFileText, String> {
+) -> Result<DesignFileText, ConvertError> {
     let mut frosting = Vec::new();
+    let mut ri_range = RiRangeChoice::Off;
     let mut schedule = match kind {
         DesignFileKind::Asc => {
             return Ok(DesignFileText {
@@ -139,33 +146,32 @@ pub fn design_file_to_asc_text(
                 asc_text: decode_asc_bytes(bytes).into_owned(),
                 warnings: Vec::new(),
                 frosting: Vec::new(),
+                ri_range: RiRangeChoice::Off,
             });
         }
         DesignFileKind::Gem => parse_gem(bytes)
             .map(|design| gem_to_asc_schedule(&design))
-            .map_err(|e| format!("not a readable .gem file: {e}"))?,
+            .map_err(ConvertError::Gem)?,
         DesignFileKind::Gcs => parse_gcs_bytes(bytes)
             .map(|design| {
                 frosting = gcs_frosting(&design);
+                ri_range = gcs_ri_range_choice(&design);
                 gcs_to_asc_schedule(&design)
             })
-            .map_err(|e| format!("not a readable .gcs file: {e}"))?,
+            .map_err(ConvertError::Gcs)?,
     };
     if schedule.tiers.is_empty() {
-        return Err(format!(
-            "the {} file describes no facets",
-            kind.dotted_extension()
-        ));
+        return Err(ConvertError::NoFacets(kind));
     }
     flatten_line_breaks(&mut schedule);
     let warnings = std::mem::take(&mut schedule.warnings);
-    let asc_text = to_asc_string(&schedule)
-        .map_err(|e| format!("its cutting instructions cannot be written as .asc: {e}"))?;
+    let asc_text = to_asc_string(&schedule).map_err(ConvertError::Write)?;
     Ok(DesignFileText {
         asc_file_name: converted_asc_file_name(file_name),
         asc_text,
         warnings,
         frosting,
+        ri_range,
     })
 }
 
@@ -193,9 +199,59 @@ fn flatten_line_breaks(schedule: &mut AscSchedule) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DesignFileKind, converted_asc_file_name, design_attachment_position,
-        design_file_to_asc_text,
+        ConvertError, DesignFileKind, RiRangeChoice, converted_asc_file_name,
+        design_attachment_position, design_file_to_asc_text,
     };
+    use pleochroma_formats::{asc::parse_asc, gcs::to_gcs_string_with_ri_range};
+
+    #[test]
+    fn a_converted_gcs_hands_back_the_range_it_states() {
+        const CUBE: &str = "GemCad 5.0\ng 96 0.0\ny 4 n\nI 1.54\n\
+            a 90.000000 1.00000000 0 24 48 72\na 0.000000 1.00000000 0\n\
+            a -0.000000 1.00000000 0\n";
+        let schedule = parse_asc(CUBE).expect("the cube parses");
+        let range_of = |name: &str, kind, bytes: &[u8]| {
+            design_file_to_asc_text(name, kind, bytes)
+                .expect("converts")
+                .ri_range
+        };
+        let choices = [
+            RiRangeChoice::Designer {
+                low: 1.7,
+                high: Some(2.15),
+            },
+            RiRangeChoice::Designer {
+                low: 1.63,
+                high: None,
+            },
+            RiRangeChoice::Off,
+        ];
+        for choice in choices {
+            let gcs = to_gcs_string_with_ri_range(&schedule, &[], choice).expect("writes");
+            let read = range_of("a.gcs", DesignFileKind::Gcs, gcs.as_bytes());
+            match (choice, read) {
+                (RiRangeChoice::Off, RiRangeChoice::Off) => {}
+                (
+                    RiRangeChoice::Designer { low, high },
+                    RiRangeChoice::Designer {
+                        low: got_low,
+                        high: got_high,
+                    },
+                ) => {
+                    assert!((got_low - low).abs() < 1e-9, "{read:?}");
+                    assert_eq!(got_high.is_some(), high.is_some(), "{read:?}");
+                    if let (Some(got), Some(want)) = (got_high, high) {
+                        assert!((got - want).abs() < 1e-9, "{read:?}");
+                    }
+                }
+                _ => panic!("wrote {choice:?}, read {read:?}"),
+            }
+        }
+        assert_eq!(
+            range_of("a.asc", DesignFileKind::Asc, CUBE.as_bytes()),
+            RiRangeChoice::Off
+        );
+    }
 
     #[test]
     fn asc_wins_over_gem_and_gem_over_gcs_case_insensitively() {
@@ -232,6 +288,11 @@ mod tests {
 
         let err = design_file_to_asc_text("x.gem", DesignFileKind::Gem, &[1, 2, 3])
             .expect_err("three bytes are no .gem");
-        assert!(err.starts_with("not a readable .gem file: byte 0"), "{err}");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("not a readable .gem file: byte 0"),
+            "{text}"
+        );
+        assert!(matches!(err, ConvertError::Gem(_)));
     }
 }

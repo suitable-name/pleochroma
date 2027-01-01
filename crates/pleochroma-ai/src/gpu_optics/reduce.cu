@@ -39,15 +39,26 @@ extern "C" __global__ void compact_tone_paths(const float* records,const double*
 extern "C" __global__ void reduce_pose_counts(const float* records,const unsigned* descriptors,
  unsigned descriptor_count,float* metrics){
  unsigned pose=blockIdx.x;if(pose>=descriptor_count)return;const unsigned* d=descriptors+12*pose;
- unsigned hit=0,windowed=0,extinct=0,returned=0,invalid=0;
- for(unsigned job=d[0]+threadIdx.x;job<d[1];job+=blockDim.x){int fate=(int)records[12*job];
-  hit+=fate!=0;windowed+=fate==2;extinct+=fate==3;returned+=fate==4;invalid+=fate<0||fate>4;}
+ unsigned hit=0,windowed=0,extinct=0,returned=0,invalid=0,modes=d[11];
+ for(unsigned job=d[0]+threadIdx.x*modes;job<d[1];job+=blockDim.x*modes){
+  bool entered=records[12*job]>0;
+  hit+=entered;
+  for(unsigned mode=0;mode<modes;mode++){
+   float fate=records[12*(job+mode)];
+   bool valid=fate==0||fate==1||fate==2||fate==3||fate==4;
+   invalid+=!valid||((fate>0)!=entered);
+   windowed+=fate==2;extinct+=fate==3;returned+=fate==4;
+  }
+ }
  __shared__ unsigned sums[5][128];unsigned t=threadIdx.x;
  sums[0][t]=hit;sums[1][t]=windowed;sums[2][t]=extinct;sums[3][t]=returned;sums[4][t]=invalid;__syncthreads();
  for(unsigned stride=64;stride>0;stride>>=1){if(t<stride){for(int i=0;i<5;i++)sums[i][t]+=sums[i][t+stride];}__syncthreads();}
- if(t==0){float share=1.0f/(float)d[11],total=(float)(sums[0][0]/d[11]);total=fmaxf(total,1.0f);
-  metrics[4*pose]=clamp(((float)sums[3][0]*share)/total*100.0f,0,100);
-  metrics[4*pose+1]=clamp(((float)sums[2][0]*share)/total*100.0f,0,100);
-  metrics[4*pose+2]=clamp(((float)sums[1][0]*share)/total*100.0f,0,100);
-  metrics[4*pose+3]=(float)sums[4][0];}
+ if(t==0){
+  float share=1.0f/(float)modes,total=(float)sums[0][0];
+  metrics[5*pose]=total?((float)sums[3][0]*share)/total*100.0f:0;
+  metrics[5*pose+1]=total?((float)sums[2][0]*share)/total*100.0f:0;
+  metrics[5*pose+2]=total?((float)sums[1][0]*share)/total*100.0f:0;
+  metrics[5*pose+3]=(float)sums[0][0];
+  metrics[5*pose+4]=(float)sums[4][0];
+ }
 }

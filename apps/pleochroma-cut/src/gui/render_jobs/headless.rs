@@ -12,10 +12,7 @@ use super::{
 };
 /// The sample offset and linear-image sink of a render (see [`HeadlessOptions::taps`]).
 pub use crate::bridge::export_thread::{LinearImage, LinearImageKind, RawTapSink, RenderTaps};
-use crate::{
-    gui::color_pattern::{own_color, solve_pattern_colors, zone_variants},
-    settings::WorkerSettings,
-};
+use crate::{gui::color_pattern::zone_variants, settings::WorkerSettings};
 use pleochroma::{
     geometry::GpuFacetPlane,
     optics::materials::{GemMaterial, variants::host_rank},
@@ -26,7 +23,10 @@ use pleochroma::{
 use pleochroma_cut_core::material::pattern::{
     apply_color_pattern, typical_patterns, wants_axis_through_table,
 };
-use pleochroma_editor::lch_color::{axis_lch_from_tensor, reference_path_mm};
+use pleochroma_editor::{
+    color_pattern::{own_color, solve_pattern_colors},
+    lch_color::{axis_lch_from_tensor, face_up_path_mm},
+};
 use pleochroma_render_jobs::{
     ComputeChoice, JobOutcome, JobSink, LocalEngines, RenderJobFile, TransferChoice,
 };
@@ -62,7 +62,7 @@ pub struct HeadlessOptions {
     pub contribute_local: Option<bool>,
     /// A still: the PNG to write. A video: the frame folder. Replaces the job's own.
     pub output: Option<PathBuf>,
-    /// A tilt video: delete its frames first and start at frame one.
+    /// A tilt video: explicitly start a fresh frame generation.
     pub restart_frames: bool,
     /// The first sample index and the linear-image sink of the benchmark outputs
     /// (`--sample-offset`, `--raw-out`, `--progress-raw`); the default changes nothing.
@@ -117,10 +117,8 @@ pub const fn gpu_compiled_in() -> bool {
 /// Derived from the job's own `token` and the text `changes` that names the change
 /// (`estimator=collect`, `color-variant=thai`, ...).
 ///
-/// A tilt video's frame folder is keyed by the token, so frames rendered without the change are
-/// never reused for it (the folder of the plain run is refused as another job's), and the same
-/// change resumes its own frames. The executor applies it for the estimator; the command line for
-/// its other changes.
+/// The command line gives derived jobs their own token. The executor keeps a video's token
+/// stable across estimator choices and records the effective estimator in its frame revision.
 #[must_use]
 pub fn changed_token(token: &str, changes: &str) -> String {
     // Two FNV-1a passes with different offsets: 128 bits, the length of a job token.
@@ -153,11 +151,11 @@ pub fn typical_pattern_labels(material_name: &str) -> Vec<&'static str> {
 /// A job's stone (`material`, already sized for the stone; `planes`, its facets) in one of its
 /// material's typical color patterns, as the Color Pattern window builds and solves it.
 ///
-/// The pattern is built on the built-in material's own color and its built-in variants at the
-/// stone's width, its colors are solved at the window's light path, and it is applied to the
-/// bare built-in material, which is then sized for the stone as the app sizes a design's
-/// material. A Watermelon or Reverse Watermelon also turns the Crystal Axis through the table, as
-/// the app does when it applies one. `label` names the pattern in any letter case, with or without
+/// The pattern is built on the built-in material's own color and its variants at the stone's
+/// width, its colors are solved at the window's light path, and it is applied to the job's
+/// stone. Only the color changes: the Crystal Axis, the haze and the edge rounding of the job
+/// stay. A Watermelon or Reverse Watermelon is the exception: it turns the Crystal Axis through
+/// the table, as the app does. `label` names the pattern in any letter case, with or without
 /// its spaces (`Hexagonal Banding`, `hexagonal-banding`).
 ///
 /// # Errors
@@ -193,7 +191,6 @@ pub fn material_with_typical_pattern(
     let bare = GemMaterial::built_in()
         .iter()
         .find(|built_in| built_in.name.eq_ignore_ascii_case(name))
-        .cloned()
         .ok_or_else(|| format!("{name} is not a built-in material"))?;
     let model_width = measure_model_width(planes);
     let width = stone_width_for_scale(
@@ -203,27 +200,26 @@ pub fn material_with_typical_pattern(
     )
     .ok_or_else(|| format!("cannot size {name} for the stone: its width cannot be measured"))?;
     let width_mm = f64::from(width);
-    let path_mm = reference_path_mm(Some(width_mm));
-    let variants = zone_variants(&bare, None);
+    let path_mm = face_up_path_mm(Some(width_mm));
+    let variants = zone_variants(bare, &[]);
     let seed = axis_lch_from_tensor(
         &bare.absorption,
         bare.absorption_unit,
-        host_rank(&bare),
+        host_rank(bare),
         width_mm,
-        path_mm,
     )
     .first()
     .copied()
     .unwrap_or([90.0, 0.0, 0.0]);
-    let own = own_color(&bare, None, &variants, seed, width_mm);
+    let own = own_color(bare, None, &variants, seed, width_mm);
     let pattern = solve_pattern_colors(
         entry.for_stone_on(&own, &variants),
         path_mm,
         &AtomicBool::new(false),
     )
     .ok_or_else(|| format!("a color of {name}'s {} could not be solved", entry.label))?;
-    let patterned =
-        apply_color_pattern(bare, &pattern, width_mm).map_err(|error| error.to_string())?;
+    let patterned = apply_color_pattern(material.clone(), &pattern, width_mm)
+        .map_err(|error| error.to_string())?;
     // A watermelon is cut as a slice across c: its rings show face up only with the Crystal Axis
     // through the table, which the app sets when it applies one (see `wants_axis_through_table`).
     let overrides = MaterialOverrides {
@@ -239,10 +235,77 @@ pub fn material_with_typical_pattern(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::{DVec3, Vec3};
     use pleochroma::{
-        geometry::cuts::StandardGemCuts, optics::materials::AbsorptionUnit,
+        geometry::cuts::StandardGemCuts,
+        optics::{materials::AbsorptionUnit, zoning::ZoneFrame},
         render_setup::material_for_stone,
     };
+
+    /// `material` as a job holds it: a turned Crystal Axis, haze, rounded edges and 9 mm.
+    fn job_stone(material: GemMaterial, planes: &[GpuFacetPlane]) -> GemMaterial {
+        let overrides = MaterialOverrides {
+            inclusion_sigma_s: 0.3,
+            c_axis_override: Some(Vec3::X),
+            alpha_axis_override: None,
+            edge_rounding_radius: 0.02,
+            stone_width_mm: 9.0,
+        };
+        apply_material_overrides(material, &overrides, measure_model_width(planes))
+    }
+
+    /// The haze (amount and direction) and the edge rounding, bit for bit.
+    fn finish_bits(material: &GemMaterial) -> [u32; 3] {
+        [
+            material.scattering_sigma_s,
+            material.scattering_g,
+            material.edge_rounding_radius,
+        ]
+        .map(f32::to_bits)
+    }
+
+    #[test]
+    fn a_typical_pattern_changes_the_color_of_the_stone_and_nothing_else() {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let stone = job_stone(GemMaterial::sapphire(), &planes);
+        let mut recolored = false;
+        let mut followed = false;
+        for label in typical_pattern_labels("Sapphire") {
+            let patterned = material_with_typical_pattern(&stone, &planes, label).expect(label);
+            assert_eq!(
+                patterned.c_axis.to_array().map(f32::to_bits),
+                stone.c_axis.to_array().map(f32::to_bits),
+                "{label}"
+            );
+            assert_eq!(finish_bits(&patterned), finish_bits(&stone), "{label}");
+            recolored |= patterned.absorption != stone.absorption;
+            if let Some(zoning) = patterned.zoning.as_ref().filter(|zoning| zoning.follows_axis) {
+                assert_eq!(zoning.frame, ZoneFrame::along_axis(DVec3::X), "{label}");
+                followed = true;
+            }
+        }
+        assert!(recolored, "no pattern changed the absorption");
+        assert!(followed, "no pattern has zones that follow the crystal");
+    }
+
+    #[test]
+    fn a_watermelon_turns_the_axis_and_keeps_the_finish() {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let material = GemMaterial::built_in()
+            .iter()
+            .find(|material| typical_pattern_labels(&material.name).contains(&"Watermelon"))
+            .expect("a material with a Watermelon");
+        let stone = job_stone(material.clone(), &planes);
+        let labels = typical_pattern_labels(&material.name);
+        for label in labels
+            .into_iter()
+            .filter(|label| matches!(*label, "Watermelon" | "Reverse Watermelon"))
+        {
+            let patterned = material_with_typical_pattern(&stone, &planes, label).expect(label);
+            assert_eq!(patterned.c_axis, Vec3::Y, "{label}");
+            assert_eq!(finish_bits(&patterned), finish_bits(&stone), "{label}");
+        }
+    }
 
     #[test]
     fn a_changed_token_is_32_lowercase_hex_digits_and_follows_job_and_change() {
@@ -286,5 +349,18 @@ mod tests {
         let error = material_with_typical_pattern(&diamond, &planes, "Split").expect_err("none");
         assert!(error.contains("no typical color patterns"), "{error}");
         assert_eq!(typical_pattern_labels("Diamond"), [] as [&str; 0]);
+
+        let own = GemMaterial {
+            name: "My stone".into(),
+            ..GemMaterial::sapphire()
+        };
+        let error = material_with_typical_pattern(&own, &planes, "Split").expect_err("none");
+        assert_eq!(error, "My stone has no typical color patterns");
+        let error = material_with_typical_pattern(&banded, &[], "hexagonal-banding")
+            .expect_err("no width");
+        assert_eq!(
+            error,
+            "cannot size Sapphire for the stone: its width cannot be measured"
+        );
     }
 }

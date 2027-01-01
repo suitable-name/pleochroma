@@ -19,7 +19,10 @@
 //! pivot that lies on the plane of an already re-anchored neighbour slides straight up or
 //! down onto that neighbour's new plane before the mast is computed. The two facets keep
 //! meeting along an edge at the same place on the stone's outline, instead of the main
-//! facet swinging through the girdle.
+//! facet swinging through the girdle. A pivot lies on a neighbour's plane when it is within
+//! the stone's corner resolution of it ([`corner_resolution`]), the tolerance the hinge was
+//! read with: the plane noise grows with the stone's size, so a fixed length would miss
+//! pivots on a large stone.
 //!
 //! [`apply_with_anchors`] then turns a proposal plus those masts into one `Edit::Batch`,
 //! so the whole retarget is a single undo step.
@@ -31,17 +34,11 @@ use pleochroma_cut_core::{
     Design, Edit,
     design::{
         RelationError,
+        girdle_band::corner_resolution,
         hinge::{FacetSide, TierHinge, mast_through},
     },
 };
 use std::collections::BTreeMap;
-
-/// The smallest mast a re-anchored tier may get: below this the plane has crossed the
-/// stone's centre and no longer describes a facet.
-const MIN_ANCHORED_MAST: f64 = 1e-6;
-
-/// A pivot this close to another tier's original plane lies on that plane.
-const NEIGHBOUR_TOLERANCE: f64 = 1e-6;
 
 /// A neighbour plane this close to vertical cannot carry a pivot up or down.
 const MIN_VERTICAL_COMPONENT: f64 = 1e-9;
@@ -57,19 +54,27 @@ pub struct AnchorChange {
     pub new_mast: f64,
 }
 
-/// The `ScaleReference` mast of tier `index`, if it has one.
+/// The signed `ScaleReference` mast of tier `index`, if it has one.
 ///
 /// A tier with a `TierTarget` has none: its `ScaleReference(0.0)` is a placeholder and the
 /// target resolves the real mast, so the tier is not anchored or refit here.
 #[must_use]
 pub fn scale_reference_mast(design: &Design, index: usize) -> Option<f64> {
-    if design.tier_target(index).is_some() {
-        return None;
-    }
-    match design.tiers.get(index)?.constraint {
-        MeetConstraint::ScaleReference(mast) => Some(mast),
+    match crate::depth_rule::depth_source(design, index)? {
+        crate::depth_rule::DepthSource::Depth(mast) => Some(mast),
         _ => None,
     }
+}
+
+/// The geometry uses positive plane offsets. Keep the authored sign when storing
+/// a depth, and never reflect an invalid offset across the stone's centre.
+pub(super) fn mast_for_offset(old_mast: f64, offset: f64, resolution: f64) -> Option<f64> {
+    (old_mast.is_finite()
+        && old_mast != 0.0
+        && offset.is_finite()
+        && offset > 0.0
+        && offset >= resolution)
+        .then(|| offset.copysign(old_mast))
 }
 
 /// A tier that has already been re-anchored: what its planes became.
@@ -93,14 +98,18 @@ fn anchor_order(a: &TierHinge, b: &TierHinge) -> std::cmp::Ordering {
 }
 
 /// `hinge.point`, slid vertically onto the new plane of every already re-anchored tier whose
-/// original plane passed through it (the lowest such height for a crown facet, the highest
-/// for a pavilion facet, so the point stays inside every neighbour). Unchanged when no
-/// re-anchored tier touched it.
+/// original plane passed through it. Crown-side neighbours bound the point from above and
+/// pavilion-side neighbours from below, so it stays inside every neighbour; neighbours that
+/// contradict leave it where it is. Unchanged when no re-anchored tier touched it.
+///
+/// A pivot lies on a neighbour's plane when it is within the stone's corner resolution of it
+/// (`corner_resolution`, the tolerance the hinge was read with).
 fn follow_neighbours(
     hinge: &TierHinge,
     own_tier: usize,
     original: &StoneAnalysis,
     moved: &BTreeMap<usize, MovedPlane>,
+    resolution: f64,
 ) -> DVec3 {
     let mut heights = Vec::new();
     for (&tier, plane) in moved {
@@ -122,21 +131,46 @@ fn follow_neighbours(
             let Some(&(normal, offset)) = original.planes.get(index) else {
                 continue;
             };
-            if (normal.dot(hinge.point) - offset).abs() > NEIGHBOUR_TOLERANCE {
+            if (normal.dot(hinge.point) - offset).abs() > resolution {
                 continue;
             }
             let azimuth = normal.z.atan2(normal.x);
             let radial = azimuth
                 .cos()
                 .mul_add(hinge.point.x, azimuth.sin() * hinge.point.z);
-            heights.push(sin_t.mul_add(-radial, plane.mast) / vertical);
+            heights.push((
+                plane.side,
+                sin_t.mul_add(-radial, plane.mast.abs()) / vertical,
+            ));
         }
     }
-    let height = match hinge.side {
-        FacetSide::Crown => heights.into_iter().reduce(f64::min),
-        FacetSide::Pavilion => heights.into_iter().reduce(f64::max),
-    };
-    height.map_or(hinge.point, |y| DVec3::new(hinge.point.x, y, hinge.point.z))
+    followed_height(hinge.side, &heights)
+        .map_or(hinge.point, |y| DVec3::new(hinge.point.x, y, hinge.point.z))
+}
+
+/// The height a pivot slides to among the new planes of its `heights`, each with the side of
+/// the neighbour it belongs to: the lowest crown-side plane is the ceiling, the highest
+/// pavilion-side plane is the floor. A crown hinge takes the ceiling when there is one and the
+/// floor otherwise; a pavilion hinge takes the floor, otherwise the ceiling. `None` when the
+/// floor is above the ceiling: the neighbours contradict each other and the pivot is not slid.
+fn followed_height(side: FacetSide, heights: &[(FacetSide, f64)]) -> Option<f64> {
+    let ceiling = heights
+        .iter()
+        .filter(|&&(neighbour, _)| matches!(neighbour, FacetSide::Crown))
+        .map(|&(_, height)| height)
+        .reduce(f64::min);
+    let floor = heights
+        .iter()
+        .filter(|&&(neighbour, _)| matches!(neighbour, FacetSide::Pavilion))
+        .map(|&(_, height)| height)
+        .reduce(f64::max);
+    match (ceiling, floor) {
+        (Some(top), Some(bottom)) if bottom > top => None,
+        _ => match side {
+            FacetSide::Crown => ceiling.or(floor),
+            FacetSide::Pavilion => floor.or(ceiling),
+        },
+    }
 }
 
 /// Sets every tier of `design` that follows a relation to the angle its relation gives.
@@ -149,7 +183,7 @@ fn follow_neighbours(
 /// The relation engine's error when a relation cannot be satisfied (the result is not a
 /// facet angle, or relations read each other in a loop). `design` is not changed then.
 pub fn fold_relations(design: &mut Design) -> Result<Vec<usize>, RelationError> {
-    let updates = design.evaluate_relations()?;
+    let updates = crate::session::checked_relations(design)?;
     let mut changed = Vec::new();
     for (index, angle) in updates {
         if let Some(tier) = design.tiers.get_mut(index)
@@ -169,8 +203,12 @@ pub fn fold_relations(design: &mut Design) -> Result<Vec<usize>, RelationError> 
 /// gives once the others have moved ([`fold_relations`]), and are re-anchored like any other
 /// moving tier.
 ///
+/// A tier with an unchanged angle keeps its mast unless a moving neighbour on
+/// the turning side takes its pivot along. It need not appear in `moves`.
+///
 /// A moving tier with no pivot (it has no live facet in the original stone) keeps its mast,
-/// and so does any tier whose re-anchored mast would be non-finite or not positive.
+/// and so does any tier whose re-anchored mast would be non-finite or under the stone's
+/// corner resolution ([`corner_resolution`]).
 ///
 /// # Errors
 ///
@@ -187,8 +225,8 @@ pub fn anchored_candidate_for(
 ///
 /// The band is thickened by [`StoneAnalysis::split_at_girdle`], which moves every hinge. So
 /// every tier with a hinge is re-anchored, not only the ones that change angle. The table
-/// and culet masts move by the half-thickness their side was translated by (`flat_shift`,
-/// taken from the unsplit stone's flats).
+/// and culet masts move by `flat_shift`, the half-thickness the caller translated each half
+/// by; the flats are the split stone's. Hinges of tiers `design` does not have are ignored.
 ///
 /// # Errors
 ///
@@ -199,16 +237,20 @@ pub fn anchored_candidate_split(
     split: &StoneAnalysis,
     flat_shift: f64,
 ) -> Result<(Design, Vec<AnchorChange>), RelationError> {
-    let (mut candidate, mut anchors) = anchored_candidate_with(design, moves, split, true)?;
-    // A flat's mast is its distance from the centre: the table rose and the culet fell by the
-    // same half-thickness, so both masts grow by it. The refit that follows finds the exact
-    // height; this only starts it near.
+    let resolution = corner_resolution(&split.planes);
+    let (mut candidate, mut anchors) =
+        anchored_candidate_with(design, moves, split, flat_shift != 0.0)?;
+    // The table rose and the culet fell by the same half-thickness, so both
+    // mast magnitudes grow by it. The refit that follows finds the exact height.
     for flat in &split.flats {
         let Some(old_mast) = scale_reference_mast(design, flat.tier_index) else {
             continue;
         };
-        let new_mast = old_mast + flat_shift;
-        if !new_mast.is_finite() || new_mast < MIN_ANCHORED_MAST {
+        let offset = old_mast.abs() + flat_shift;
+        let Some(new_mast) = mast_for_offset(old_mast, offset, resolution) else {
+            continue;
+        };
+        if new_mast.to_bits() == old_mast.to_bits() {
             continue;
         }
         candidate.tiers[flat.tier_index].constraint = MeetConstraint::ScaleReference(new_mast);
@@ -223,58 +265,66 @@ pub fn anchored_candidate_split(
     Ok((candidate, anchors))
 }
 
+/// Only an independent turn on this side can enlist its unchanged neighbours or
+/// its flats. A cross-girdle relation may still turn the follower itself.
+pub(super) fn turns_side(design: &Design, requested: &Design, side: FacetSide) -> bool {
+    design
+        .tiers
+        .iter()
+        .zip(&requested.tiers)
+        .enumerate()
+        .any(|(index, (before, after))| {
+            before.angle_deg.to_bits() != after.angle_deg.to_bits()
+                && FacetSide::of_angle_deg(before.angle_deg) == side
+                && !design.is_tier_driven(index)
+        })
+}
+
 fn anchored_candidate_with(
     design: &Design,
     moves: &[(usize, f64)],
     original: &StoneAnalysis,
     reanchor_all: bool,
 ) -> Result<(Design, Vec<AnchorChange>), RelationError> {
+    // One scale-relative resolution for the whole re-anchoring pass: the tolerance the hinges
+    // were read with (`corner_resolution`). For a split stone the planes were moved
+    // consistently, so it is the resolution of the stone the hinges come from.
+    let resolution = corner_resolution(&original.planes);
     let mut candidate = design.clone();
     for &(index, angle) in moves {
         if let Some(tier) = candidate.tiers.get_mut(index) {
             tier.angle_deg = angle;
         }
     }
-    let followers = fold_relations(&mut candidate)?;
-    let mut moving: Vec<(usize, f64)> = moves.to_vec();
-    moving.extend(
-        followers
-            .into_iter()
-            .map(|index| (index, candidate.tiers[index].angle_deg)),
-    );
-    if reanchor_all {
-        // BTreeMap keys: ascending tier order, so the result is deterministic.
-        for &index in original.hinges.keys() {
-            if !moving.iter().any(|&(moved, _)| moved == index) {
-                moving.push((index, candidate.tiers[index].angle_deg));
-            }
-        }
-    }
+    fold_relations(&mut candidate)?;
 
-    // Nearest the girdle first, so a facet can follow the new plane of the one it meets.
-    let mut order: Vec<((usize, f64), &TierHinge)> = moving
-        .iter()
-        .filter_map(|&(index, angle)| {
-            original
-                .hinges
-                .get(&index)
-                .map(|hinge| ((index, angle), hinge))
-        })
-        .collect();
+    // Include neighbours omitted from the angle list. Process each hinge once,
+    // nearest the girdle first, using the final angle after folding relations.
+    let mut order: Vec<_> = original.hinges.iter().collect();
     order.sort_by(|a, b| anchor_order(a.1, b.1));
 
     let mut placed = BTreeMap::new();
     let mut anchors = Vec::new();
-    for ((tier_index, new_angle), hinge) in order {
+    for (&tier_index, hinge) in order {
         let Some(old_mast) = scale_reference_mast(design, tier_index) else {
             continue;
         };
-        let pivot = follow_neighbours(hinge, tier_index, original, &placed);
-        let new_mast = mast_through(new_angle, hinge.azimuth_rad, hinge.side, pivot);
-        if !new_mast.is_finite() || new_mast < MIN_ANCHORED_MAST {
+        let new_angle = candidate.tiers[tier_index].angle_deg;
+        let turned = new_angle.to_bits() != design.tiers[tier_index].angle_deg.to_bits();
+        let pivot = follow_neighbours(hinge, tier_index, original, &placed, resolution);
+        // Reconstructing a stationary plane from a mesh corner can change its
+        // stored depth by rounding alone. Only follow a resolvable displacement.
+        if !turned
+            && !reanchor_all
+            && ((pivot.y - hinge.point.y).abs() <= resolution
+                || !turns_side(design, &candidate, hinge.side))
+        {
             continue;
         }
-        candidate.tiers[tier_index].constraint = MeetConstraint::ScaleReference(new_mast);
+        let offset = mast_through(new_angle, hinge.azimuth_rad, hinge.side, pivot);
+        let Some(new_mast) = mast_for_offset(old_mast, offset, resolution) else {
+            continue;
+        };
         placed.insert(
             tier_index,
             MovedPlane {
@@ -283,6 +333,11 @@ fn anchored_candidate_with(
                 mast: new_mast,
             },
         );
+        // A turned plane still carries neighbours even if its own mast stayed put.
+        if new_mast.to_bits() == old_mast.to_bits() {
+            continue;
+        }
+        candidate.tiers[tier_index].constraint = MeetConstraint::ScaleReference(new_mast);
         anchors.push(AnchorChange {
             tier_index,
             old_mast,
@@ -295,48 +350,31 @@ fn anchored_candidate_with(
 
 /// [`anchored_candidate_for`] for a plan's moving rows.
 ///
-/// When the relations cannot be satisfied the candidate carries the plan's angles only (no
-/// followers, no masts); [`anchored_candidate_for`] reports why.
-#[must_use]
+/// # Errors
+///
+/// Returns the relation error before exposing any partial move.
 pub fn anchored_candidate(
     design: &Design,
     plan: &RetargetPlan,
     original: &StoneAnalysis,
-) -> (Design, Vec<AnchorChange>) {
-    let moves = plan.moving_angles();
-    anchored_candidate_for(design, &moves, original).unwrap_or_else(|_| {
-        let mut candidate = design.clone();
-        for &(index, angle) in &moves {
-            if let Some(tier) = candidate.tiers.get_mut(index) {
-                tier.angle_deg = angle;
-            }
-        }
-        (candidate, Vec::new())
-    })
+) -> Result<(Design, Vec<AnchorChange>), RelationError> {
+    anchored_candidate_for(design, &plan.moving_angles(), original)
 }
 
-/// The masts that differ between `before` and `after` (same tiers, same order): every tier
-/// that is a `ScaleReference` in both and whose mast changed.
+/// Changed explicit masts in two designs with the same tiers in the same order.
+/// A target on either side excludes its storage placeholder from the change list.
 #[must_use]
 pub fn mast_differences(before: &Design, after: &Design) -> Vec<AnchorChange> {
-    before
-        .tiers
-        .iter()
-        .zip(&after.tiers)
-        .enumerate()
-        .filter_map(
-            |(tier_index, (was, now))| match (&was.constraint, &now.constraint) {
-                (
-                    MeetConstraint::ScaleReference(old_mast),
-                    MeetConstraint::ScaleReference(new_mast),
-                ) if old_mast.to_bits() != new_mast.to_bits() => Some(AnchorChange {
-                    tier_index,
-                    old_mast: *old_mast,
-                    new_mast: *new_mast,
-                }),
-                _ => None,
-            },
-        )
+    (0..before.tiers.len())
+        .filter_map(|tier_index| {
+            let old_mast = scale_reference_mast(before, tier_index)?;
+            let new_mast = scale_reference_mast(after, tier_index)?;
+            (old_mast.to_bits() != new_mast.to_bits()).then_some(AnchorChange {
+                tier_index,
+                old_mast,
+                new_mast,
+            })
+        })
         .collect()
 }
 
@@ -384,6 +422,12 @@ pub fn apply_with_anchors(
     proposal: &RetargetProposal,
     anchors: &[AnchorChange],
 ) -> Result<Edit, pleochroma_cut_core::meet_preservation::PreservationViolation> {
+    if anchors
+        .iter()
+        .any(|change| scale_reference_mast(design, change.tier_index).is_none())
+    {
+        return Err(pleochroma_cut_core::meet_preservation::PreservationViolation::StaleCandidate);
+    }
     let angles: Vec<_> = proposal
         .rows
         .iter()
@@ -410,7 +454,16 @@ pub fn apply_with_anchors(
         Some(&baseline),
         pleochroma_cut_core::meet_preservation::PreservationPolicy::RETARGET,
     )
-    .map(|(_, edit, _)| edit)
+    .and_then(|(delivered, edit, _)| {
+        crate::session::check_delivered_relations(&delivered).map_err(|error| {
+            pleochroma_cut_core::optimize::MaterializeError::Preservation(
+                pleochroma_cut_core::meet_preservation::PreservationViolation::Relation(
+                    crate::edit_error_text::materialize_error_text(&delivered, &error),
+                ),
+            )
+        })?;
+        Ok(edit)
+    })
     .map_err(|error| match error {
         pleochroma_cut_core::optimize::MaterializeError::Preservation(reason) => reason,
         // A stale or invalid parameter (`MaterializeError::Edit`), and any refusal added later.
@@ -419,344 +472,7 @@ pub fn apply_with_anchors(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::retarget::{
-        CrownShift, PlanRow, build_plan,
-        check::{CheckInputs, RetargetCheck, check_retarget},
-        validity::analyze,
-    };
-    use pleochroma::optics::LightingPreset;
-    use pleochroma_cut_core::{
-        BuiltinMaterials, ConstraintTier, History, MaterialSelection, PreformSpec, ScheduleMeta,
-        meet_preservation::{MeetPreservationBaseline, PreservationPolicy, PreservationViolation},
-    };
+mod tests;
 
-    fn selection(name: &str) -> MaterialSelection {
-        MaterialSelection {
-            name: Some(name.to_string()),
-            specific_gravity_override: None,
-            refractive_index_override: None,
-            body_color_override: None,
-            body_color_bands_override: None,
-            absorption_path_scale_override: None,
-            color_pattern_override: None,
-            color_variant_override: None,
-        }
-    }
-
-    fn brilliant() -> Design {
-        let mut design = Design::new(
-            PreformSpec::block(2.0, 1.0, 4.0),
-            ScheduleMeta::standard_round_brilliant(),
-            ConstraintTier::standard_round_brilliant(),
-        );
-        design.material = selection("Diamond");
-        design
-    }
-
-    fn quartz() -> pleochroma_cut_core::ResolvedMaterial {
-        selection("Quartz").resolve(&BuiltinMaterials)
-    }
-
-    fn tier_named(design: &Design, name: &str) -> usize {
-        design.tiers.iter().position(|t| t.name == name).unwrap()
-    }
-
-    #[test]
-    fn anchored_candidate_moves_angles_and_masts_of_scale_reference_tiers_only() {
-        let design = brilliant();
-        let original = analyze(&design, true).expect("every tier is pinned");
-        let plan = build_plan(&design, &quartz(), CrownShift::default(), &[]);
-        let (candidate, anchors) = anchored_candidate(&design, &plan, &original);
-
-        // Every moving tier carries its planned angle in the candidate.
-        let moving: Vec<&PlanRow> = plan.rows.iter().filter(|r| r.moves).collect();
-        assert_ne!(moving, Vec::<&PlanRow>::new());
-        for row in &moving {
-            assert!(
-                (candidate.tiers[row.tier_index].angle_deg - row.new_angle).abs() < 1e-12,
-                "{}",
-                row.name
-            );
-        }
-        // Table, culet and girdle are untouched.
-        for name in ["Table", "Culet", "Girdle"] {
-            let index = tier_named(&design, name);
-            assert_eq!(candidate.tiers[index], design.tiers[index], "{name}");
-            assert!(anchors.iter().all(|a| a.tier_index != index), "{name}");
-        }
-        // Every anchor is a real change to a ScaleReference mast.
-        for anchor in &anchors {
-            assert_eq!(
-                scale_reference_mast(&candidate, anchor.tier_index),
-                Some(anchor.new_mast)
-            );
-            assert_eq!(
-                scale_reference_mast(&design, anchor.tier_index),
-                Some(anchor.old_mast)
-            );
-        }
-    }
-
-    #[test]
-    fn a_plan_that_changes_nothing_anchors_every_mast_where_it_was() {
-        let design = brilliant();
-        let original = analyze(&design, true).expect("every tier is pinned");
-        // Same material in and out: no angle moves.
-        let same = selection("Diamond").resolve(&BuiltinMaterials);
-        let plan = build_plan(&design, &same, CrownShift::default(), &[]);
-        let (_, anchors) = anchored_candidate(&design, &plan, &original);
-        assert_ne!(anchors, Vec::new());
-        for anchor in anchors {
-            assert!(
-                (anchor.new_mast - anchor.old_mast).abs() < 1e-5,
-                "tier {}: {} -> {}",
-                anchor.tier_index,
-                anchor.old_mast,
-                anchor.new_mast
-            );
-        }
-    }
-
-    #[test]
-    fn a_tier_with_a_target_has_no_scale_reference_mast() {
-        let mut design = brilliant();
-        design.ensure_tier_ids();
-        let index = tier_named(&design, "Lower Girdle");
-        design.tiers[index].constraint = MeetConstraint::ScaleReference(0.0);
-        assert_eq!(scale_reference_mast(&design, index), Some(0.0));
-
-        let id = design.tier_ids[index];
-        design
-            .tier_targets
-            .insert(id, pleochroma_cut_core::TierTarget::DepthMm(1.0));
-        assert_eq!(scale_reference_mast(&design, index), None);
-    }
-
-    #[test]
-    fn a_pavilion_that_gets_steeper_keeps_the_girdle_edge_of_its_break_facet() {
-        let design = brilliant();
-        let original = analyze(&design, true).expect("every tier is pinned");
-        let plan = build_plan(&design, &quartz(), CrownShift::default(), &[]);
-        let (candidate, _) = anchored_candidate(&design, &plan, &original);
-        let lower = tier_named(&design, "Lower Girdle");
-        let hinge = original.hinges[&lower];
-
-        // The pivot of the lower-girdle facet still lies on its new plane.
-        let new_angle = candidate.tiers[lower].angle_deg;
-        assert!(
-            new_angle < design.tiers[lower].angle_deg,
-            "steeper pavilion"
-        );
-        let mast = scale_reference_mast(&candidate, lower).unwrap();
-        let through = mast_through(new_angle, hinge.azimuth_rad, hinge.side, hinge.point);
-        assert!((mast - through).abs() < 1e-9, "{mast} vs {through}");
-    }
-
-    #[test]
-    fn a_main_facet_follows_the_new_plane_of_the_break_facet_it_meets() {
-        let design = brilliant();
-        let original = analyze(&design, true).expect("every tier is pinned");
-        let plan = build_plan(&design, &quartz(), CrownShift::default(), &[]);
-        let (candidate, _) = anchored_candidate(&design, &plan, &original);
-        let main = tier_named(&design, "Pavilion Main");
-        let lower = tier_named(&design, "Lower Girdle");
-        let hinge = original.hinges[&main];
-
-        // The main facet's pivot is on the lower girdle facet's ORIGINAL plane...
-        let on_original = original.ranges[lower].clone().any(|index| {
-            let (normal, offset) = original.planes[index];
-            (normal.dot(hinge.point) - offset).abs() < 1e-6
-        });
-        assert!(on_original, "the pivot should lie on the break facet");
-
-        // ...and the new main plane passes through the point at the same place on the outline
-        // that lies on the break facet's NEW plane.
-        let (normal, _) = original.ranges[lower]
-            .clone()
-            .map(|index| original.planes[index])
-            .find(|(normal, offset)| (normal.dot(hinge.point) - offset).abs() < 1e-6)
-            .expect("the pivot lies on a break facet");
-        let azimuth = normal.z.atan2(normal.x);
-        let (sin_t, cos_t) = candidate.tiers[lower]
-            .angle_deg
-            .abs()
-            .to_radians()
-            .sin_cos();
-        let lower_mast = scale_reference_mast(&candidate, lower).unwrap();
-        let radial = azimuth
-            .cos()
-            .mul_add(hinge.point.x, azimuth.sin() * hinge.point.z);
-        let followed_height = sin_t.mul_add(-radial, lower_mast) / -cos_t;
-        let followed = DVec3::new(hinge.point.x, followed_height, hinge.point.z);
-        let main_mast = scale_reference_mast(&candidate, main).unwrap();
-        let through = mast_through(
-            candidate.tiers[main].angle_deg,
-            hinge.azimuth_rad,
-            hinge.side,
-            followed,
-        );
-        assert!(
-            (main_mast - through).abs() < 1e-9,
-            "main mast {main_mast} vs {through}"
-        );
-    }
-
-    fn index_selection(n_d: f64) -> MaterialSelection {
-        MaterialSelection {
-            name: None,
-            specific_gravity_override: None,
-            refractive_index_override: Some(n_d),
-            body_color_override: None,
-            body_color_bands_override: None,
-            absorption_path_scale_override: None,
-            color_pattern_override: None,
-            color_variant_override: None,
-        }
-    }
-
-    /// The standard brilliant as a 1.72 stone (every tier pinned, like an imported design),
-    /// its plan to 1.7681 with a third of the shift on the crown, and the check of that plan:
-    /// the case the check's own tests pin as valid by Shift alone.
-    fn checked_sapphire_case() -> (Design, RetargetPlan, RetargetCheck) {
-        let mut design = brilliant();
-        design.material = index_selection(1.72);
-        let target = index_selection(1.7681).resolve(&BuiltinMaterials);
-        let crown = CrownShift {
-            fraction: 0.33,
-            scale_by_ratio: false,
-            follow_pavilion: false,
-        };
-        let plan = build_plan(&design, &target, crown, &[]);
-        let check = check_retarget(&CheckInputs {
-            girdle: None,
-            design: &design,
-            plan: &plan,
-            current_gem: None,
-            lighting: LightingPreset::RingLights,
-        });
-        (design, plan, check)
-    }
-
-    /// The edit a front end that transports the check's angles and masts commits.
-    fn transported_edit(
-        design: &Design,
-        plan: &RetargetPlan,
-        check: &RetargetCheck,
-    ) -> Result<Edit, PreservationViolation> {
-        let candidate = check
-            .candidate
-            .as_ref()
-            .expect("a valid check carries its candidate");
-        let proposal = plan
-            .with_angles(design, &angle_differences(design, candidate))
-            .proposal();
-        apply_with_anchors(design, &proposal, &check.anchors)
-    }
-
-    #[test]
-    fn apply_with_anchors_is_one_undo_step_and_undoes_exactly() {
-        let (mut design, plan, check) = checked_sapphire_case();
-        assert!(check.allows_apply(), "{}", check.validity.headline());
-        let original_design = design.clone();
-        let anchors = check.anchors.clone();
-        assert_ne!(anchors, Vec::new());
-
-        let edit = transported_edit(&design, &plan, &check).expect("preserved retarget");
-        assert!(matches!(edit, Edit::Batch(_)));
-
-        let mut history = History::new();
-        history.apply(&mut design, edit).expect("the batch applies");
-        assert_ne!(design, original_design);
-        for anchor in &anchors {
-            assert_eq!(
-                scale_reference_mast(&design, anchor.tier_index),
-                Some(anchor.new_mast)
-            );
-        }
-
-        assert!(history.undo(&mut design).unwrap());
-        assert_eq!(
-            design, original_design,
-            "one undo restores angles and masts"
-        );
-        assert!(!history.can_undo(), "the retarget was one undo step");
-    }
-
-    #[test]
-    fn a_retarget_batch_reads_as_a_retarget_in_the_undo_list() {
-        // The label of an anchored retarget batch comes from `describe_anchored_retarget`
-        // (pleochroma-cut-core, edit/edit_type/retarget_labels.rs). This test is separate so
-        // the undo-step test says only what its name states.
-        let (design, plan, check) = checked_sapphire_case();
-        let edit = transported_edit(&design, &plan, &check).expect("preserved retarget");
-        assert_eq!(edit.describe(&design), "Retarget angles");
-    }
-
-    #[test]
-    fn apply_with_anchors_reproduces_the_checked_candidate_and_keeps_the_original_meets() {
-        let (design, plan, check) = checked_sapphire_case();
-        assert!(check.allows_apply(), "{}", check.validity.headline());
-        assert_ne!(
-            check.anchors,
-            Vec::new(),
-            "a pinned design needs its masts moved"
-        );
-        let candidate = check
-            .candidate
-            .as_ref()
-            .expect("a valid check carries its candidate");
-
-        // The check's own edit.
-        let mut direct = design.clone();
-        let checked = check.validated_edit(&design).expect("preserved retarget");
-        History::new()
-            .apply(&mut direct, checked)
-            .expect("the batch applies");
-
-        // The same state rebuilt from what a front end transports: the candidate's angles
-        // as a proposal, plus the masts.
-        let mut transported = design.clone();
-        let edit = transported_edit(&design, &plan, &check)
-            .expect("the transported angles and masts are preserved");
-        History::new()
-            .apply(&mut transported, edit)
-            .expect("the batch applies");
-
-        assert_eq!(transported, direct, "both routes give one state");
-        assert_eq!(&transported, candidate, "and it is the checked candidate");
-        MeetPreservationBaseline::capture(&design)
-            .expect("the original captures")
-            .validate(&transported, PreservationPolicy::RETARGET)
-            .expect("the original meets survive");
-    }
-
-    #[test]
-    fn an_angle_only_proposal_on_a_pinned_design_is_refused() {
-        // Turning pinned facets and leaving their masts alone splits the meets they take part
-        // in (`the_hinge_keeps_the_girdle_where_the_plain_shift_destroys_it` pins the stone
-        // damage); the edit must not be produced.
-        let design = brilliant();
-        let plan = build_plan(&design, &quartz(), CrownShift::default(), &[]);
-        let result = apply_with_anchors(&design, &plan.proposal(), &[]);
-        assert!(result.is_err(), "{result:?}");
-    }
-
-    #[test]
-    fn an_anchor_for_a_missing_tier_is_stale() {
-        let design = brilliant();
-        let plan = build_plan(&design, &quartz(), CrownShift::default(), &[]);
-        let proposal = plan.proposal();
-        let stale = [AnchorChange {
-            tier_index: 99,
-            old_mast: 1.0,
-            new_mast: 1.1,
-        }];
-        let result = apply_with_anchors(&design, &proposal, &stale);
-        assert!(
-            matches!(result, Err(PreservationViolation::StaleCandidate)),
-            "{result:?}"
-        );
-    }
-}
+#[cfg(test)]
+mod follow_tests;

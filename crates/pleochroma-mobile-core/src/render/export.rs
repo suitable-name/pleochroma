@@ -2,6 +2,7 @@
 //! and encoded as a PNG with an ICC profile for the chosen color space.
 
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,33 +12,139 @@ use std::{
 
 use glam::Vec3;
 use pleochroma::{
+    cast::{f32_to_u32, f64_to_f32},
     color::ColorSpace,
     render_setup::encode_png_with_icc,
     renderer::{
         env_map::EnvironmentMap,
         tonemap::{tonemap_to_rgba_with_threads, tonemap_wide_gamut_with_threads},
     },
+    share_out::share_out,
 };
 use pleochroma_web_core::{
-    render::{Accumulator, ChunkAssignment, ChunkOutcome, ChunkPlanner, ChunkRange},
-    scene::{CustomMaterialSpec, OwnedScene},
+    display::{MAX_EXPORT_EDGE, export_size},
+    render::{
+        Accumulator, ChunkAssignment, ChunkDecline, ChunkOutcome, ChunkPlanner, ChunkRange,
+        ChunkTrace, EXPORT_MAX_SPP, EXPORT_MIN_SPP,
+    },
+    scene::{CustomMaterialSpec, GeometrySceneSpec, OwnedScene},
 };
 
-use super::DesignScene;
+use super::{
+    DesignScene, ExportRequest, PROBE_WAIT_SENTENCE, RenderView, base_workers,
+    choice::{cpu_reason, engine_of},
+    scene,
+};
+use crate::{
+    app_state::AppState,
+    remote::{final_image::with_warning, rendering::RemoteConfig},
+    settings::RenderBackend,
+};
+
+#[cfg(test)]
+mod tests;
 
 /// The message of a cancelled export.
 pub const CANCELLED: &str = "The export was cancelled.";
 
-/// One traced chunk: its assignment, its sums (`None` when it was aborted) and its time in
-/// milliseconds.
-type Traced = (ChunkAssignment, Option<Vec<Vec3>>, f64);
+/// The shortest export edge in pixels.
+const MIN_EXPORT_EDGE: u32 = 16;
+
+/// Snapshots the scene for a picture export.
+///
+/// The size follows the live view's aspect (or the viewport's, or 4:3) with the requested
+/// long edge. The long edge and the samples are capped by `settings.render.export_cap_px`
+/// and `export_cap_spp`.
+///
+/// # Errors
+///
+/// A sentence for the user when there is nothing to render (see [`start`](super::start)).
+pub fn export_job(state: &AppState, request: &ExportRequest) -> Result<ExportJob, String> {
+    // No export is created while the GPU probe runs; the ask is remembered like a render's.
+    if state.render.held_by_probe() {
+        state.render.note_start_asked();
+        return Err(PROBE_WAIT_SENTENCE.to_owned());
+    }
+    let settings = &state.settings.render;
+    let mut engine = settings.engine_spec();
+    if engine.is_ray() {
+        engine.ray.aa_taps = 16;
+    }
+    // The same engine mark and "Use the CPU" choice as the live render.
+    let backend = if cpu_reason(state, engine_of(engine), settings.backend).is_some() {
+        RenderBackend::DeviceCpu
+    } else {
+        settings.backend
+    };
+    let (view_width, view_height) = state.render.view.map_or_else(
+        || {
+            let (width, height) = state.viewport.view_size;
+            if width >= 1.0 && height >= 1.0 {
+                (f32_to_u32(width), f32_to_u32(height))
+            } else {
+                (4, 3)
+            }
+        },
+        |view| (view.width, view.height),
+    );
+    let cap = settings
+        .export_cap_px
+        .clamp(MIN_EXPORT_EDGE, MAX_EXPORT_EDGE);
+    let long_edge = request.long_edge_px.clamp(MIN_EXPORT_EDGE, cap);
+    let (width, height) = export_size(view_width, view_height, long_edge);
+    let path_spp = request
+        .spp
+        .clamp(EXPORT_MIN_SPP, EXPORT_MAX_SPP)
+        .min(settings.export_cap_spp.max(1));
+    let spp = engine.target_samples(path_spp);
+    let prepared = scene::prepare(state, RenderView { width, height })?;
+    let scene = DesignScene::new(
+        GeometrySceneSpec {
+            scene: prepared.key.spec,
+            tools: prepared.key.tools,
+        },
+        prepared.key.effects,
+    );
+    Ok(ExportJob {
+        engine,
+        width: scene.scene.width,
+        height: scene.scene.height,
+        scene,
+        customs: prepared.key.customs,
+        backend,
+        remote: (settings.backend == RenderBackend::Remote).then(|| RemoteConfig {
+            platform: Arc::clone(state.platform()),
+            settings: state.settings.remote.clone(),
+        }),
+        hdr: prepared.hdr,
+        policy: Arc::clone(&state.render.shared.policy),
+        probe: state.render.shared.backend.probe(),
+        spp,
+        color_space: request.color_space.space(),
+        workers: base_workers(state.render.cores),
+        rate_per_thread: state.render.shared.rate_per_thread(),
+    })
+}
+
+/// One traced chunk: its assignment, its sums (`None` when it was aborted), its time in
+/// milliseconds and the field solves that failed in it.
+type Traced = (
+    ChunkAssignment,
+    Result<Option<Vec<Vec3>>, ChunkDecline>,
+    f64,
+    u64,
+);
+
+/// A finished export: the PNG, and what to say about light it lost to failed field solves
+/// (`None`: none failed).
+pub type Exported = (Vec<u8>, Option<String>);
 
 /// A picture export that owns everything it needs: the scene snapshot, the size and the
 /// sample target. Send it to a thread and call [`Self::run`].
 pub struct ExportJob {
     engine: pleochroma::renderer::engine::EngineSpec,
     scene: DesignScene,
-    /// The traced material's physics recipe (it gives the scene its fluorescence).
+    /// Custom material recipes and their optical data for the export scene.
     customs: Vec<CustomMaterialSpec>,
     backend: crate::settings::RenderBackend,
     remote: Option<crate::remote::rendering::RemoteConfig>,
@@ -55,43 +162,6 @@ pub struct ExportJob {
 }
 
 impl ExportJob {
-    /// A job over `scene`, which is built only when the job runs.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the snapshot of one export: scene, its material recipe, lighting map, sample plan, thread plan, compute budget, backend choice, GPU probe and remote endpoint; a bag struct would only rename them"
-    )]
-    pub(super) fn new(
-        scene: DesignScene,
-        customs: Vec<CustomMaterialSpec>,
-        engine: pleochroma::renderer::engine::EngineSpec,
-        hdr: Option<Arc<EnvironmentMap>>,
-        spp: u32,
-        color_space: ColorSpace,
-        workers: usize,
-        rate_per_thread: Option<f64>,
-        policy: Arc<crate::compute_policy::ComputePolicy>,
-        backend: crate::settings::RenderBackend,
-        probe: super::backend::GpuProbe,
-        remote: Option<crate::remote::rendering::RemoteConfig>,
-    ) -> Self {
-        Self {
-            engine,
-            width: scene.scene.width,
-            height: scene.scene.height,
-            scene,
-            customs,
-            hdr,
-            backend,
-            remote,
-            policy,
-            probe,
-            spp,
-            color_space,
-            workers,
-            rate_per_thread,
-        }
-    }
-
     /// The picture's width in pixels.
     #[must_use]
     pub const fn width(&self) -> u32 {
@@ -110,8 +180,8 @@ impl ExportJob {
         self.spp
     }
 
-    /// A guess of how long [`Self::run`] takes, from the live render's measured speed;
-    /// `None` when the live render has not traced anything yet.
+    /// A guess of how long [`Self::run`] takes, from the live render's measured speed.
+    /// A local Path-Traced export needs a positive measured rate to have an estimate.
     #[must_use]
     pub fn estimate_seconds(&self) -> Option<f32> {
         if self.remote.is_some() || self.engine.is_ray() {
@@ -120,12 +190,7 @@ impl ExportJob {
         let rate = self.rate_per_thread.filter(|rate| *rate > 0.0)?;
         let work = f64::from(self.width) * f64::from(self.height) * f64::from(self.spp);
         let millis = work / (rate * self.workers.max(1) as f64);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the estimate is shown as f32 seconds; the value is far inside the f32 range"
-        )]
-        let seconds = (millis / 1000.0) as f32;
-        Some(seconds)
+        Some(f64_to_f32(millis / 1000.0))
     }
 
     /// Whether this export would run on a Remote endpoint (so a server job can be made).
@@ -183,7 +248,7 @@ impl ExportJob {
         remote: &crate::remote::rendering::RemoteConfig,
         progress: &dyn Fn(f32),
         cancel: &AtomicBool,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Exported, String> {
         let cancelled = || cancel.load(Ordering::Acquire);
         // A session ended by the caller's cancel reads as the export's own message.
         let message = |error: crate::remote::rendering::RunError| {
@@ -198,18 +263,21 @@ impl ExportJob {
             // answers with the finished PNG; the phone only attaches the ICC profile.
             progress(0.0);
             return crate::remote::final_image::run(
-                remote.platform.as_ref(),
-                &remote.settings,
-                &self.scene,
-                &self.customs,
-                self.engine,
-                self.hdr.as_ref(),
-                self.spp,
-                self.color_space,
+                &crate::remote::final_image::FinalTarget {
+                    platform: remote.platform.as_ref(),
+                    settings: &remote.settings,
+                    spec: &self.scene,
+                    customs: &self.customs,
+                    engine: self.engine,
+                    hdr: self.hdr.as_ref(),
+                    samples: self.spp,
+                    color_space: self.color_space,
+                },
                 &self.policy,
                 &cancelled,
                 progress,
             )
+            .map(with_warning)
             .map_err(message);
         }
         let output = crate::remote::rendering::run(
@@ -242,6 +310,7 @@ impl ExportJob {
             return Err(CANCELLED.to_owned());
         }
         encode_png_with_icc(&rgba, self.width, self.height, self.color_space)
+            .map(|png| with_warning((png, output.lost_light)))
     }
 
     /// Traces the picture and encodes it as a PNG.
@@ -254,7 +323,7 @@ impl ExportJob {
     ///
     /// [`CANCELLED`] when `cancel` was set; otherwise a sentence about what failed (a
     /// thread panicked, the PNG encoder failed).
-    pub fn run(&self, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    pub fn run(&self, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Exported, String> {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_owned());
         }
@@ -301,9 +370,13 @@ impl ExportJob {
             if round.is_empty() {
                 break;
             }
-            for (assignment, sums, millis) in
+            for (assignment, sums, millis, failed_solves) in
                 self.trace_round(&manager, &backend, &scene, &round, cancel)?
             {
+                acc.add_failed_solves(0, failed_solves);
+                let sums = sums.map_err(|decline| {
+                    format!("The export stopped: the scene was refused ({decline}).")
+                })?;
                 let sums = sums.ok_or_else(|| {
                     if cancel.load(Ordering::Relaxed) {
                         CANCELLED.to_owned()
@@ -340,9 +413,10 @@ impl ExportJob {
             return Err(CANCELLED.to_owned());
         }
         encode_png_with_icc(&rgba, self.width, self.height, self.color_space)
+            .map(|png| (png, acc.solve_warning()))
     }
 
-    /// Traces one chunk per partition of `round` on scoped threads.
+    /// Traces one chunk per partition of `round`, on helper threads and this one; a helper the system refuses only costs time.
     fn trace_round(
         &self,
         manager: &super::backend::BackendManager,
@@ -351,66 +425,86 @@ impl ExportJob {
         round: &[ChunkAssignment],
         cancel: &AtomicBool,
     ) -> Result<Vec<Traced>, String> {
-        std::thread::scope(|scope| {
-            #[expect(
-                clippy::needless_collect,
-                reason = "every thread must be spawned before the first join, or the round runs serially"
-            )]
-            let handles: Vec<_> = round
-                .iter()
-                .map(|&assignment| {
-                    scope.spawn(move || {
-                        let range = ChunkRange {
-                            first_pixel: assignment.first_pixel,
-                            stride: assignment.stride,
-                            sample_offset: assignment.sample_offset,
-                            spp: assignment.spp,
-                        };
-                        let started = Instant::now();
-                        let cancelled = || cancel.load(Ordering::Relaxed);
-                        let mut sums = None;
-                        // Set when the trace was stopped by a pause (not by a cancel): only
-                        // that retries; a trace that fails on its own ends the export.
-                        let paused = AtomicBool::new(false);
-                        while !cancelled() {
-                            let Some(permit) = self.policy.acquire(&cancelled) else {
-                                break;
-                            };
-                            sums = manager.trace(
-                                backend,
-                                scene,
-                                range,
-                                cancel,
-                                &|| {
-                                    if cancelled() {
-                                        return true;
-                                    }
-                                    let pause = self.policy.paused();
-                                    if pause {
-                                        paused.store(true, Ordering::Release);
-                                    }
-                                    pause
-                                },
-                                0,
-                            );
-                            drop(permit);
-                            // A thermal/background pause retries the same uncommitted chunk.
-                            if sums.is_some() || !paused.swap(false, Ordering::AcqRel) {
-                                break;
-                            }
-                        }
-                        (assignment, sums, started.elapsed().as_secs_f64() * 1000.0)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| "The export stopped unexpectedly.".to_owned())
-                })
-                .collect()
+        traced(|| {
+            share_out(round.to_vec(), |assignment| {
+                self.trace_chunk(manager, backend, scene, assignment, cancel)
+            })
         })
     }
+
+    /// Traces one chunk, again after a pause that stopped it.
+    fn trace_chunk(
+        &self,
+        manager: &super::backend::BackendManager,
+        backend: &super::backend::TraceBackend,
+        scene: &OwnedScene,
+        assignment: ChunkAssignment,
+        cancel: &AtomicBool,
+    ) -> Traced {
+        let range = ChunkRange {
+            first_pixel: assignment.first_pixel,
+            stride: assignment.stride,
+            sample_offset: assignment.sample_offset,
+            spp: assignment.spp,
+        };
+        let started = Instant::now();
+        let cancelled = || cancel.load(Ordering::Relaxed);
+        let mut sums = None;
+        let mut refusal = None;
+        let mut failed_solves = 0;
+        // Set when the trace was stopped by a pause (not by a cancel): only that retries; a
+        // trace that fails on its own ends the export.
+        let paused = AtomicBool::new(false);
+        while !cancelled() {
+            let Some(permit) = self.policy.acquire(&cancelled) else {
+                break;
+            };
+            let traced = manager.trace(
+                backend,
+                scene,
+                range,
+                cancel,
+                &|| {
+                    if cancelled() {
+                        return true;
+                    }
+                    let pause = self.policy.paused();
+                    if pause {
+                        paused.store(true, Ordering::Release);
+                    }
+                    pause
+                },
+                0,
+            );
+            drop(permit);
+            // Each attempt replaces the chunk, so only the last one counts.
+            failed_solves = 0;
+            match traced {
+                ChunkTrace::Traced(done) => sums = Some(done),
+                // The export keeps the valid sums.
+                ChunkTrace::Incomplete(done, report) => {
+                    failed_solves = report.solve_count();
+                    sums = Some(done);
+                }
+                ChunkTrace::Aborted => sums = None,
+                // A refused scene ends the export with its reason; no retry.
+                ChunkTrace::Declined(decline) => {
+                    refusal = Some(decline);
+                    break;
+                }
+            }
+            // A thermal/background pause retries the same uncommitted chunk.
+            if sums.is_some() || !paused.swap(false, Ordering::AcqRel) {
+                break;
+            }
+        }
+        let result = refusal.map_or(Ok(sums), Err);
+        let millis = started.elapsed().as_secs_f64() * 1000.0;
+        (assignment, result, millis, failed_solves)
+    }
+}
+
+/// Runs the tracing of one pass and turns a panic in it into the export's sentence.
+pub(super) fn traced(work: impl FnOnce() -> Vec<Traced>) -> Result<Vec<Traced>, String> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|_| "The export stopped unexpectedly.".to_owned())
 }

@@ -1,7 +1,7 @@
 //! Storage for `diagram_solid_extents`.
 //!
-//! See `Database::migrate_diagram_solid_extents_table`'s
-//! doc comment (in `super::migrations`) for why this is a side table keyed by `entry_id`
+//! See `DIAGRAM_SOLID_EXTENTS_TABLE_SQL`
+//! (in `super::migrations::schema`) for why this is a side table keyed by `entry_id`
 //! rather than columns on `diagram_details`, and `crate::model::solid_extents` for the
 //! types this module encodes into it and the measuring rule that fills it.
 
@@ -11,7 +11,7 @@ use crate::model::{
     solid_hull::SolidHull,
 };
 use anyhow::{Context, Result};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 use tracing::warn;
 
@@ -53,6 +53,20 @@ pub(super) fn texts_json<'a>(texts: impl IntoIterator<Item = &'a str>) -> String
     }
     json.push(']');
     json
+}
+
+/// What a measurement was read from, for [`Database::save_solid_extents_and_hull_if_current`].
+///
+/// Holds the connection's invalidation epoch ([`Database::solid_extents_epoch`]) and the
+/// design row's revision stamp ([`Database::entry_updated_at`], `None` for a row that
+/// predates the column), both read together with the geometry the measurement was made
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SolidExtentsRevision {
+    /// The invalidation epoch read with the design's geometry.
+    pub vault_epoch: u64,
+    /// The design's revision stamp read with its geometry.
+    pub updated_at: Option<i64>,
 }
 
 /// Reads one `SELECT entry_id, width_caliper, length_caliper, width_axis, length_axis,
@@ -135,6 +149,33 @@ fn write_extents(
         ],
     )
     .with_context(|| format!("Failed to save solid extents for entry_id: {entry_id}"))?;
+    Ok(())
+}
+
+/// Writes `entry_id`'s extents and its hull on `conn`, which must be inside the transaction
+/// that guards the write: `hull == None` deletes any earlier hull row, so a stale hull cannot
+/// outlive the extents that replaced it.
+fn write_extents_and_hull(
+    conn: &Connection,
+    entry_id: i64,
+    extents: Option<SolidExtents>,
+    source: SolidExtentsSource,
+    hull: Option<&SolidHull>,
+    measured_at_unix: i64,
+) -> Result<()> {
+    write_extents(conn, entry_id, extents, source, measured_at_unix)?;
+    match hull {
+        Some(hull) => write_hull(conn, entry_id, hull, measured_at_unix)?,
+        None => {
+            conn.execute(
+                "DELETE FROM diagram_solid_hull WHERE entry_id = ?1",
+                params![entry_id],
+            )
+            .with_context(|| {
+                format!("Failed to delete the stale solid hull for entry_id: {entry_id}")
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -231,19 +272,7 @@ impl Database {
         let tx = self.conn.unchecked_transaction().with_context(|| {
             format!("Failed to start transaction to save solid extents for entry_id: {entry_id}")
         })?;
-        write_extents(&tx, entry_id, extents, source, measured_at_unix)?;
-        match hull {
-            Some(hull) => write_hull(&tx, entry_id, hull, measured_at_unix)?,
-            None => {
-                tx.execute(
-                    "DELETE FROM diagram_solid_hull WHERE entry_id = ?1",
-                    params![entry_id],
-                )
-                .with_context(|| {
-                    format!("Failed to delete the stale solid hull for entry_id: {entry_id}")
-                })?;
-            }
-        }
+        write_extents_and_hull(&tx, entry_id, extents, source, hull, measured_at_unix)?;
         tx.commit().with_context(|| {
             format!("Failed to commit solid extents and hull for entry_id: {entry_id}")
         })?;
@@ -259,40 +288,69 @@ impl Database {
     /// replaced the geometry meanwhile, so the figures are of the old one).
     ///
     /// The extents are invalidated by deleting their rows, and a deleted row leaves nothing
-    /// in the file that a compare in the `INSERT` could read, so the invalidations are counted
-    /// in memory. The count sees only invalidations made through this connection; a picture
-    /// ([`Self::save_preview_images`]) compares the design's `updated_at` instead, which sees
-    /// a change made through any connection.
+    /// in the file that a compare in the `INSERT` could read, so the invalidations made
+    /// through this connection are counted in memory. The count sees only this connection;
+    /// a picture ([`Self::save_preview_images`]) compares the design's `updated_at`
+    /// instead, which sees a change made through any connection.
+    /// [`Self::save_solid_extents_and_hull_if_current`] checks both: the count and the
+    /// design's stamp re-read inside the write transaction.
     #[must_use]
     pub fn solid_extents_epoch(&self) -> u64 {
         self.extents_epoch.load(Ordering::SeqCst)
     }
 
-    /// [`Self::save_solid_extents_and_hull`], but only while
-    /// [`Self::solid_extents_epoch`] still equals `observed_epoch`.
+    /// [`Self::save_solid_extents_and_hull`], but only while the measurement is still of
+    /// the design that exists: `self.solid_extents_epoch()` still equals
+    /// `observed.vault_epoch` and `entry_id`'s `diagram_entries.updated_at` is still
+    /// `observed.updated_at` (`None` matching a `NULL` stamp). Both come from
+    /// [`SolidExtentsRevision`], read together with the record.
     ///
-    /// The epoch check and the write happen in one call, so with the database behind one
-    /// lock nothing can invalidate in between. Returns `Ok(true)` when the measurement
-    /// was stored and `Ok(false)`, nothing written, when an invalidation happened since
-    /// `observed_epoch` was read: the caller discards the figures and the next scan
-    /// measures the design again.
+    /// Both checks and the write happen inside ONE `BEGIN IMMEDIATE` transaction (the
+    /// connection's default): the stamp is re-read there, so a design replaced, edited or
+    /// deleted through any other connection -- another window or process, whose
+    /// invalidation cannot move this connection's epoch -- is seen and refused. Every
+    /// write that replaces a design advances its stamp, and a deleted design has no row.
+    /// Returns `Ok(true)` when the measurement was stored and `Ok(false)`, nothing
+    /// written, when the design changed or vanished since it was read: the caller discards
+    /// the figures and the next scan measures the design again.
     ///
     /// # Errors
     ///
-    /// Same as [`Self::save_solid_extents_and_hull`].
+    /// Same as [`Self::save_solid_extents_and_hull`], and if the stamp cannot be read.
     pub fn save_solid_extents_and_hull_if_current(
         &self,
         entry_id: i64,
-        observed_epoch: u64,
+        observed: SolidExtentsRevision,
         extents: Option<SolidExtents>,
         source: SolidExtentsSource,
         hull: Option<&SolidHull>,
         measured_at_unix: i64,
     ) -> Result<bool> {
-        if self.solid_extents_epoch() != observed_epoch {
+        let tx = self.conn.unchecked_transaction().with_context(|| {
+            format!("Failed to start transaction to save solid extents for entry_id: {entry_id}")
+        })?;
+        if self.solid_extents_epoch() != observed.vault_epoch {
             return Ok(false);
         }
-        self.save_solid_extents_and_hull(entry_id, extents, source, hull, measured_at_unix)?;
+        let current = tx
+            .query_row(
+                "SELECT updated_at FROM diagram_entries WHERE id = ?1",
+                params![entry_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .with_context(|| {
+                format!(
+                    "Failed to read the revision stamp of entry_id: {entry_id} before saving its solid extents"
+                )
+            })?;
+        if current != Some(observed.updated_at) {
+            return Ok(false);
+        }
+        write_extents_and_hull(&tx, entry_id, extents, source, hull, measured_at_unix)?;
+        tx.commit().with_context(|| {
+            format!("Failed to commit solid extents and hull for entry_id: {entry_id}")
+        })?;
         Ok(true)
     }
 

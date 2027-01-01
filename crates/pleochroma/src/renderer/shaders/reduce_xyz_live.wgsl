@@ -28,7 +28,9 @@ struct GpuReduceLiveParams {
     num_pixels: u32,
     num_samples: u32,
     sample_offset: u32,
-    _pad0: u32,
+    // 1 when the input carries the lost word of every tuple behind its triples and the output
+    // has room for the pixels' tail.
+    lost_tail: u32,
 }
 
 @group(0) @binding(0) var<uniform> reduce_params: GpuReduceLiveParams;
@@ -44,6 +46,29 @@ fn valid_xyz_bits(bits: vec3<u32>) -> bool {
     return all(exp != vec3<u32>(F32_EXPONENT_MASK));
 }
 
+// The lost-light tail, as in `reduce_xyz.wgsl`: one word per tuple behind the triples in, four
+// values per pixel behind the six-float sums out, both only when `lost_tail` says so.
+fn add_field(word: u32, shift: u32, most: u32, value: u32) -> u32 {
+    let held = (word >> shift) & most;
+    return (word & ~(most << shift)) | (min(held + value, most) << shift);
+}
+
+fn add_lost(sum: vec4<u32>, word: u32) -> vec4<u32> {
+    if (word == 0u) {
+        return sum;
+    }
+    var total = sum;
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        total.x = add_field(total.x, 6u * k, 63u, (word >> (2u * k)) & 3u);
+        total.y = add_field(total.y, 6u * k, 63u, (word >> (2u * k + 8u)) & 3u);
+    }
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        total.z = add_field(total.z, 3u * k, 7u, (word >> (16u + k)) & 1u);
+    }
+    total.w = total.w + 1u;
+    return total;
+}
+
 @compute @workgroup_size(64)
 fn reduce_xyz_live_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel = gid.x;
@@ -54,7 +79,13 @@ fn reduce_xyz_live_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum = vec3<f32>(0.0, 0.0, 0.0);
     var odd = vec3<f32>(0.0, 0.0, 0.0);
     let base_tuple = pixel * reduce_params.num_samples;
+    let tuples = reduce_params.num_pixels * reduce_params.num_samples;
+    let counted = reduce_params.lost_tail != 0u;
+    var lost = vec4<u32>(0u);
     for (var s: u32 = 0u; s < reduce_params.num_samples; s = s + 1u) {
+        if (counted) {
+            lost = add_lost(lost, u32(bitcast<f32>(reduce_in_xyz[3u * tuples + base_tuple + s])));
+        }
         let base = (base_tuple + s) * 3u;
         let bits = vec3<u32>(
             reduce_in_xyz[base + 0u],
@@ -81,4 +112,11 @@ fn reduce_xyz_live_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_live_xyz[out_base + 3u] = odd.x;
     out_live_xyz[out_base + 4u] = odd.y;
     out_live_xyz[out_base + 5u] = odd.z;
+    if (counted) {
+        let at = 6u * reduce_params.num_pixels + 4u * pixel;
+        out_live_xyz[at + 0u] = f32(lost.x);
+        out_live_xyz[at + 1u] = f32(lost.y);
+        out_live_xyz[at + 2u] = f32(lost.z);
+        out_live_xyz[at + 3u] = f32(lost.w);
+    }
 }

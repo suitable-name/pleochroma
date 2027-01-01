@@ -1,0 +1,163 @@
+import { OutputRendererPicker } from "../export_dialog/renderer_picker.slint";
+import { AdaptiveSamplingControls } from "../export_dialog/adaptive_sampling.slint";
+import { PathCacheControls } from "../export_dialog/path_cache.slint";
+import { Slider } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { TiltVideoExportModel } from "../../models/tilt.slint";
+import { GuideModel } from "../../models/guide.slint";
+import { SettingsModel } from "../../models/settings.slint";
+import { SegmentPill } from "../pill_button.slint";
+import { TipBox } from "../tip_box.slint";
+import { RemoteWorkerModel, TransferWords } from "../../models/remote_worker.slint";
+
+export component TiltVideoQuality inherits VerticalLayout {
+    in property <bool> remote_configured;
+    in property <bool> enabled: true;
+    // Why the controls are greyed out; empty while they are not.
+    in property <string> reason;
+    property <TransferWords> words: RemoteWorkerModel.transfer_words(
+        TiltVideoExportModel.compute_target_index, SettingsModel.contribute_to_final_picture, true);
+    spacing: 6px;
+    OutputRendererPicker {
+        enabled: root.enabled;
+        reason: root.reason;
+        engine_index <=> TiltVideoExportModel.engine_index;
+        ray_taps <=> TiltVideoExportModel.ray_taps;
+        ray_fire <=> TiltVideoExportModel.ray_fire;
+    }
+    Text { text: "Quality"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
+    HorizontalLayout {
+        alignment: space-between;
+        Text { text: TiltVideoExportModel.engine_index == 1 ? "Anti-Aliasing:" : "Samples per Pixel:"; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; }
+        Text { text: TiltVideoExportModel.engine_index == 1 ? TiltVideoExportModel.ray_taps : Math.round(Math.pow(2.0, Math.round(TiltVideoExportModel.sample_exponent_raw))); font-size: 12px; font-weight: 700; color: Theme.accent-cyan; }
+    }
+    if TiltVideoExportModel.engine_index == 0: samples_tip := TipBox {
+        hint: "How many light paths are traced for each pixel of each frame. Every step to the right doubles them, and with them the time.";
+        reason: root.reason;
+        Slider {
+            minimum: SettingsModel.export_samples_min_exponent;
+            maximum: SettingsModel.export_samples_max_exponent;
+            step: 1;
+            enabled: root.enabled;
+            accessible-label: "Samples per Pixel, as a Power of Two";
+            accessible-description: root.reason != "" ? root.reason : samples_tip.hint;
+            value <=> TiltVideoExportModel.sample_exponent_raw;
+        }
+    }
+
+    if SettingsModel.adaptive_sampling_build : AdaptiveSamplingControls {
+        adaptive <=> TiltVideoExportModel.adaptive_sampling;
+        target_index <=> TiltVideoExportModel.target_noise_index;
+        ray_traced: TiltVideoExportModel.engine_index == 1;
+        enabled: root.enabled;
+        reason: root.reason;
+    }
+
+    // Shown only when the path cache can be used; the saved choices are kept.
+    if TiltVideoExportModel.path_cache_available : PathCacheControls {
+        path_cache <=> TiltVideoExportModel.path_cache;
+        keep_video_cache <=> TiltVideoExportModel.keep_video_cache;
+        show_video_keep: true;
+        ray_traced: TiltVideoExportModel.engine_index == 1;
+        enabled: root.enabled;
+        reason: root.reason;
+    }
+
+    // Advanced: the ray-bounce cap.
+    if GuideModel.shows_advanced(): Text {
+        text: TiltVideoExportModel.selected_bounce_index < 0
+            ? "Max Ray Bounces · Custom (" + TiltVideoExportModel.custom_bounces + ")"
+            : "Max Ray Bounces";
+        font-size: 10px;
+        color: Theme.text-muted;
+    }
+    if GuideModel.shows_advanced(): HorizontalLayout {
+        spacing: 4px;
+        for cap[idx] in SettingsModel.bounce_ladder: SegmentPill {
+            height: 24px;
+            text: "" + cap;
+            hint: "Stop a light path after " + cap + " bounces.";
+            selected: TiltVideoExportModel.selected_bounce_index == idx;
+            enabled: root.enabled;
+            reason: root.reason;
+            picked => { TiltVideoExportModel.selected_bounce_index = idx; }
+        }
+    }
+
+    // Advanced: the color space.
+    if GuideModel.shows_advanced(): Text { text: "Color Space"; font-size: 10px; color: Theme.text-muted; }
+    if GuideModel.shows_advanced(): HorizontalLayout {
+        spacing: 4px;
+        for label[idx] in ["sRGB", "Display P3", "Rec.2020"]: SegmentPill {
+            height: 24px;
+            text: label;
+            hint: idx == 0
+                ? "Standard screen colors. The safe choice."
+                : (idx == 1
+                    ? "Wider colors, for modern screens and phones."
+                    : "Very wide colors, for video work. Only some screens show them.");
+            selected: TiltVideoExportModel.selected_color_space_index == idx;
+            enabled: root.enabled;
+            reason: root.reason;
+            picked => { TiltVideoExportModel.selected_color_space_index = idx; }
+        }
+    }
+
+    // Compute -- only with a remote configured, the same three pills as the
+    // still-image export's. Not gated on Advanced: "Remote only" is how a long
+    // video is sent away without taking this computer's CPU and GPU.
+    if root.remote_configured: Text { text: "Compute"; font-size: 10px; color: Theme.text-muted; }
+    if root.remote_configured: HorizontalLayout {
+        spacing: 4px;
+        for label[idx] in ["Local Only", "Remote Only", "Local + Remote"]: SegmentPill {
+            height: 24px;
+            text: label;
+            hint: idx == 0
+                ? "Draw the picture on this computer only."
+                : (idx == 1
+                    ? "Draw the picture on the coordinator only."
+                    : "Share the work between this computer and the coordinator.");
+            selected: TiltVideoExportModel.compute_target_index == idx;
+            enabled: root.enabled;
+            reason: root.reason;
+            picked => {
+                TiltVideoExportModel.compute_target_index = idx;
+                TiltVideoExportModel.compute_target_picked(idx);
+            }
+        }
+    }
+    if !root.remote_configured: Text {
+        text: "No coordinator is set up. This computer renders the video alone.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    if root.remote_configured && TiltVideoExportModel.compute_target_index == 1: Text {
+        text: "Remote Only keeps this computer free: nothing is traced here, it only receives and saves the frames. If the coordinator stops answering, the video stops with a message instead of continuing here.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+
+    // Transfer -- only with a remote configured and a Compute choice that uses
+    // it (with "Local only" there is nothing to transfer). Advanced.
+    if root.remote_configured && TiltVideoExportModel.compute_target_index != 0 && GuideModel.shows_advanced(): Text { text: "Transfer"; font-size: 10px; color: Theme.text-muted; }
+    if root.remote_configured && TiltVideoExportModel.compute_target_index != 0 && GuideModel.shows_advanced(): HorizontalLayout {
+        spacing: 4px;
+        for label[idx] in ["Full Data", "Final Picture Only"]: SegmentPill {
+            height: 24px;
+            text: label;
+            hint: idx == 0 ? root.words.full_data : root.words.final_picture;
+            selected: TiltVideoExportModel.transfer_index == idx;
+            enabled: root.enabled;
+            reason: root.reason;
+            picked => { TiltVideoExportModel.transfer_index = idx; }
+        }
+    }
+    if root.remote_configured && TiltVideoExportModel.compute_target_index != 0 && GuideModel.shows_advanced(): Text {
+        text: TiltVideoExportModel.transfer_index == 1 ? root.words.final_picture_note : root.words.full_data_note;
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+}

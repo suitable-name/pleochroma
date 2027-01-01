@@ -5,9 +5,11 @@
 //! sequence of decisions and the tests can check each text against the real form parsers.
 
 use super::{rebuilt::blank_equals_zero, same_index_set};
-use crate::loading::parse_index_list;
+use crate::{loading::parse_index_list, tier_save::new_tier_angle};
 use pleochroma::geometry::meet_solver::Block;
-use pleochroma_cut_core::{ConstraintTier, compute_tier_labels, is_legacy_123_abc};
+use pleochroma_cut_core::{
+    ConstraintTier, Design, TierLabelInfo, is_horizontal_angle, is_legacy_123_abc,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a tier is for, inferred from its block, its angle, its name and how many index
@@ -79,12 +81,12 @@ impl Role {
     }
 
     /// The explanation under the step.
+    ///
+    /// Empty for a girdle: its sentence depends on where the tier stands in the lesson
+    /// ([`girdle_why`]).
     pub(super) const fn why(self) -> &'static str {
         match self {
-            Self::Girdle => {
-                "The girdle is cut at exactly 90 degrees and goes first: the pavilion and the \
-                 crown close against it, and its size sets the scale of the whole stone."
-            }
+            Self::Girdle => "",
             Self::PavilionMain => {
                 "The pavilion mains send light back up through the crown, so they matter most for \
                  brilliance. Their steep angle has to stay beyond the material's critical angle, \
@@ -125,6 +127,38 @@ impl Role {
                 "The table has an angle of exactly 0 and is not repeated around the gear, so \
                  Indices stay blank. It is cut last, once the crown facets around it are in."
             }
+        }
+    }
+}
+
+/// Where a girdle tier stands in the lesson's cutting order.
+///
+/// It decides the sentence on why the tier is cut at 90 degrees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GirdlePlace {
+    /// The lesson's first tier.
+    FirstOfLesson,
+    /// Not the lesson's first tier, but the lesson's first girdle tier.
+    FirstGirdleTier,
+    /// A girdle tier after another girdle tier of the lesson.
+    FurtherGirdleTier,
+}
+
+/// The explanation under a girdle tier's step for its `place` in the lesson.
+pub(super) const fn girdle_why(place: GirdlePlace) -> &'static str {
+    match place {
+        GirdlePlace::FirstOfLesson => {
+            "The girdle is cut at exactly 90 degrees and goes first: the pavilion and the \
+             crown close against it, and its size sets the scale of the whole stone."
+        }
+        GirdlePlace::FirstGirdleTier => {
+            "The girdle is cut at exactly 90 degrees. This design cuts it after the tiers \
+             before it in the cutting order; the pavilion and the crown close against it, and \
+             its size sets the scale of the whole stone."
+        }
+        GirdlePlace::FurtherGirdleTier => {
+            "Another girdle tier at exactly 90 degrees: it shapes the outline the first girdle \
+             tier started."
         }
     }
 }
@@ -203,7 +237,7 @@ pub(super) fn infer_roles(
 }
 
 fn crown_role(tier: &ConstraintTier, lower: &str, counts: &BlockCounts) -> Role {
-    if tier.is_table() || lower == "table" {
+    if is_horizontal_angle(tier.angle_deg) && !tier.angle_deg.is_sign_negative() {
         return Role::Table;
     }
     if lower.contains("star") {
@@ -228,7 +262,7 @@ fn crown_role(tier: &ConstraintTier, lower: &str, counts: &BlockCounts) -> Role 
 }
 
 fn pavilion_role(tier: &ConstraintTier, lower: &str, counts: &BlockCounts) -> Role {
-    if tier.angle_deg == 0.0 || lower.contains("culet") {
+    if is_horizontal_angle(tier.angle_deg) {
         return Role::Culet;
     }
     if lower.contains("break") || lower.contains("lower girdle") || lower.contains("lower-girdle") {
@@ -245,72 +279,107 @@ fn pavilion_role(tier: &ConstraintTier, lower: &str, counts: &BlockCounts) -> Ro
     }
 }
 
-/// Whether `name` can be typed into the tier form and named in another tier's "Meets" list:
-/// not blank, and without the two characters the form reads as separators.
-fn usable_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains([',', '/'])
-}
-
-/// Whether the lesson teaches a tier under its own name: one the tier form can take
-/// ([`usable_name`]) that is not an old-style label (`1`, `A`).
-///
-/// The editor shows a tier with an old-style label by its code wherever it lists tiers, so a
-/// learner who typed `1` would find a `P1` row.
-fn teachable_name(name: &str) -> bool {
-    usable_name(name) && !is_legacy_123_abc(name)
+/// A name must survive entry into both Name and Meets. Save must also preserve the
+/// angle's sign, including a table's positive zero, even for an imported pavilion label.
+fn usable_name(tier: &ConstraintTier, name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains([',', '/'])
+        && new_tier_angle(tier.angle_deg, name).to_bits() == tier.angle_deg.to_bits()
 }
 
 /// The prefix of a name made up for a tier whose code is already another tier's name.
-fn generated_prefix(tier: &ConstraintTier, block: Block) -> &'static str {
-    if tier.is_table() {
+fn generated_prefix(tier: &ConstraintTier, block: Block, code: &str) -> &'static str {
+    // A foundation switched to an ordinary P tier would renumber all later P codes,
+    // including the concave steps. Keep the foundation marker without changing side.
+    if code.starts_with("PF") {
+        if usable_name(tier, "PF") {
+            "PF"
+        } else {
+            "Foundation"
+        }
+    } else if tier.is_table() {
         "T"
     } else {
         match block {
             Block::Pavilion if tier.angle_deg == 0.0 => "U",
-            Block::Pavilion => "P",
+            Block::Pavilion if usable_name(tier, "P") => "P",
+            Block::Pavilion => "Facet",
             Block::Crown => "C",
             Block::Girdle => "G",
         }
     }
 }
 
-/// A name for every tier that the tier form accepts, the tier table shows as typed and no other
-/// tier shares (case does not matter).
+/// A name for each flat tier, in stored order, used both in Name and in later Meets lists.
 ///
-/// A tier keeps its own name where that says something: it is usable, not an old-style label
-/// ([`teachable_name`]) and the first of its kind. Every other tier is taught under its code,
-/// the label the cutting sheet and the tier table give it anyway (`P3`, `G1`, `T`), so what
-/// the learner types is what the row reads and what a later tier's "Meets" list names. A code
-/// that another tier already has as its name gives way to a made-up name such as `P9`.
-pub(super) fn teaching_names(tiers: &[ConstraintTier], blocks: &[Block]) -> Vec<String> {
-    let mut taken: BTreeSet<String> = BTreeSet::new();
-    let kept: Vec<Option<String>> = tiers
+/// Reserve each literal concave name (including any slash) and its code in both the
+/// original and the typed design. Comparisons ignore ASCII case. A flat keeps its usable,
+/// unclaimed name unless the table hides it as an old-style label (`1`, `A`). Otherwise
+/// it gets its own code if free and usable. Generated names skip all flat codes too,
+/// because the step titles show those codes even for named tiers.
+pub(super) fn teaching_names(target: &Design, blocks: &[Block]) -> Vec<String> {
+    let labels = target.tier_codes();
+    let mut reserved = BTreeSet::new();
+    for (tier, label) in target.concave_tiers.iter().zip(&labels.concave) {
+        reserved.insert(tier.name.trim().to_ascii_lowercase());
+        reserved.insert(label.code.to_ascii_lowercase());
+    }
+    let names = flat_names(&target.tiers, blocks, &labels.flat, reserved.clone());
+    if target.concave_tiers.is_empty() {
+        return names;
+    }
+
+    // Each concave group follows all flats on its side. A rounded angle near the
+    // girdle can change that side's count, so also protect the codes in the rebuild.
+    let mut typed = target.clone();
+    for (tier, name) in typed.tiers.iter_mut().zip(&names) {
+        tier.name.clone_from(name);
+        tier.angle_deg = lesson_angle(tier.angle_deg).1;
+    }
+    let rebuilt = typed.tier_codes();
+    if rebuilt.concave == labels.concave {
+        return names;
+    }
+    reserved.extend(
+        rebuilt
+            .concave
+            .iter()
+            .map(|label| label.code.to_ascii_lowercase()),
+    );
+    flat_names(&target.tiers, blocks, &labels.flat, reserved)
+}
+
+fn flat_names(
+    tiers: &[ConstraintTier],
+    blocks: &[Block],
+    labels: &[TierLabelInfo],
+    mut taken: BTreeSet<String>,
+) -> Vec<String> {
+    let mut names: Vec<Option<String>> = tiers
         .iter()
         .map(|tier| {
             let name = tier.name.trim();
-            (teachable_name(name) && taken.insert(name.to_ascii_lowercase()))
-                .then(|| name.to_owned())
+            (usable_name(tier, name)
+                && !is_legacy_123_abc(name)
+                && taken.insert(name.to_ascii_lowercase()))
+            .then(|| name.to_owned())
         })
         .collect();
-    // Every free code is handed out before a name is made up, so a made-up name never takes
-    // the code of a tier further down the list.
-    let coded: Vec<Option<String>> = kept
-        .into_iter()
-        .zip(compute_tier_labels(tiers))
-        .map(|(kept, label)| {
-            kept.or_else(|| {
-                (usable_name(&label.code) && taken.insert(label.code.to_ascii_lowercase()))
-                    .then_some(label.code)
-            })
-        })
-        .collect();
+    // Reserve each code even if its owner already has a name.
+    for ((name, tier), label) in names.iter_mut().zip(tiers).zip(labels) {
+        let free = taken.insert(label.code.to_ascii_lowercase());
+        if name.is_none() && free && usable_name(tier, &label.code) {
+            *name = Some(label.code.clone());
+        }
+    }
     let mut next_number: BTreeMap<&'static str, usize> = BTreeMap::new();
-    coded
+    names
         .into_iter()
         .zip(tiers.iter().zip(blocks))
-        .map(|(coded, (tier, &block))| {
-            coded.unwrap_or_else(|| {
-                let prefix = generated_prefix(tier, block);
+        .zip(labels)
+        .map(|((name, (tier, &block)), label)| {
+            name.unwrap_or_else(|| {
+                let prefix = generated_prefix(tier, block, &label.code);
                 let counter = next_number.entry(prefix).or_insert(0);
                 loop {
                     *counter += 1;
@@ -340,34 +409,58 @@ pub(super) fn number_text(value: f64, max_decimals: usize) -> String {
     }
 }
 
-/// `value` as a whole number when it is one, otherwise with at most three decimals (an
-/// index position: `12`, `12.5`).
-pub(super) fn plain_number_text(value: f64) -> String {
-    let fixed = format!("{value:.3}");
-    let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
-    if trimmed == "-0" {
-        "0".to_owned()
-    } else {
-        trimmed.to_owned()
+/// `value` as an index position: the shortest decimal text that the tier form reads back as
+/// that position within the goal's index tolerance.
+///
+/// The decimals grow from none up to the full 17 digits of a fixed-point `f64` until the
+/// form parses the text as one position equal to `value`; a value no fixed text reads back
+/// keeps Rust's shortest round-trip text (which a caller's typed check then refuses). The
+/// position is printed as given, never folded modulo the gear: `95` stays `95`.
+pub(super) fn index_text(value: f64, gear_teeth: u32) -> String {
+    let gear = f64::from(gear_teeth);
+    for decimals in 0..=17 {
+        let fixed = format!("{value:.decimals$}");
+        let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
+        let text = if trimmed == "-0" || trimmed.is_empty() {
+            "0"
+        } else {
+            trimmed
+        };
+        if let Ok(parsed) = parse_index_list(text, gear_teeth)
+            && parsed.len() == 1
+            && same_index_set(&parsed, &[value], gear)
+        {
+            return text.to_owned();
+        }
     }
+    format!("{value}")
 }
 
 /// The text to type into the Angle field: the angle in degrees, with the culet's minus
 /// zero kept.
 pub(super) fn angle_text(angle_deg: f64) -> String {
+    lesson_angle(angle_deg).0
+}
+
+/// The form text and the signed angle it represents, used to predict the rebuilt codes.
+fn lesson_angle(angle_deg: f64) -> (String, f64) {
     if angle_deg == 0.0 {
-        return if angle_deg.is_sign_negative() {
-            "-0".to_owned()
+        let text = if angle_deg.is_sign_negative() {
+            "-0"
         } else {
-            "0.0".to_owned()
+            "0.0"
         };
+        return (text.to_owned(), angle_deg);
     }
     let text = number_text(angle_deg, 4);
-    // An angle too small for four decimals keeps its own digits rather than becoming zero.
-    if text.parse::<f64>().is_ok_and(|rounded| rounded == 0.0) {
-        angle_deg.to_string()
+    let rounded = text
+        .parse::<f64>()
+        .expect("number_text formats an f64 without units or separators");
+    // A nonzero angle too small for four decimals needs the full round-trip text.
+    if rounded == 0.0 {
+        (angle_deg.to_string(), angle_deg)
     } else {
-        text
+        (text, rounded)
     }
 }
 
@@ -397,8 +490,9 @@ fn is_blank(indices: &[f64], gear: f64, angle_deg: f64) -> bool {
 
 /// The orbit shorthand `B xN` for `indices` (the base position and the number of equal
 /// steps around the gear), if it is shorter than the plain list.
-fn orbit_shorthand(indices: &[f64], gear: f64) -> Option<String> {
+fn orbit_shorthand(indices: &[f64], gear_teeth: u32) -> Option<String> {
     let count = indices.len();
+    let gear = f64::from(gear_teeth);
     if count < 4 || gear <= 0.0 {
         return None;
     }
@@ -406,11 +500,11 @@ fn orbit_shorthand(indices: &[f64], gear: f64) -> Option<String> {
         .iter()
         .map(|index| index.rem_euclid(gear))
         .fold(f64::INFINITY, f64::min);
-    Some(format!("{} x{count}", plain_number_text(base)))
+    Some(format!("{} x{count}", index_text(base, gear_teeth)))
 }
 
 /// The arithmetic shorthand `start:step:stop` for `indices`, if they step evenly.
-fn colon_shorthand(indices: &[f64]) -> Option<String> {
+fn colon_shorthand(indices: &[f64], gear_teeth: u32) -> Option<String> {
     let [first, second, .., last] = indices else {
         return None;
     };
@@ -427,9 +521,9 @@ fn colon_shorthand(indices: &[f64]) -> Option<String> {
     }
     Some(format!(
         "{}:{}:{}",
-        plain_number_text(*first),
-        plain_number_text(step),
-        plain_number_text(last + step)
+        index_text(*first, gear_teeth),
+        index_text(step, gear_teeth),
+        index_text(last + step, gear_teeth)
     ))
 }
 
@@ -442,6 +536,9 @@ fn reads_back(text: &str, indices: &[f64], gear_teeth: u32) -> bool {
 /// What to type into the Indices field for a tier at `angle_deg` with these positions: the
 /// shortest of the plain list, the orbit shorthand and the arithmetic shorthand that the
 /// tier form reads back as the same positions.
+///
+/// Each position is written with [`index_text`]. When no text reads back, the plain list is
+/// still returned; the lesson's typed check refuses it with the tier's name.
 pub(super) fn indices_text(indices: &[f64], gear_teeth: u32, angle_deg: f64) -> IndicesText {
     let gear = f64::from(gear_teeth);
     if is_blank(indices, gear, angle_deg) {
@@ -452,18 +549,28 @@ pub(super) fn indices_text(indices: &[f64], gear_teeth: u32, angle_deg: f64) -> 
     }
     let list = indices
         .iter()
-        .map(|&index| plain_number_text(index))
+        .map(|&index| index_text(index, gear_teeth))
         .collect::<Vec<_>>()
         .join(", ");
-    let shortest = [orbit_shorthand(indices, gear), colon_shorthand(indices)]
+    let mut candidates: Vec<String> = Vec::new();
+    if reads_back(&list, indices, gear_teeth) {
+        candidates.push(list.clone());
+    }
+    candidates.extend(
+        [
+            orbit_shorthand(indices, gear_teeth),
+            colon_shorthand(indices, gear_teeth),
+        ]
         .into_iter()
         .flatten()
-        .filter(|candidate| {
-            candidate.len() < list.len() && reads_back(candidate, indices, gear_teeth)
-        })
-        .min_by_key(String::len);
+        .filter(|candidate| reads_back(candidate, indices, gear_teeth)),
+    );
+    let typed = candidates
+        .into_iter()
+        .min_by_key(String::len)
+        .unwrap_or(list);
     IndicesText {
-        typed: shortest.unwrap_or(list),
+        typed,
         blank: false,
     }
 }
@@ -477,7 +584,7 @@ pub(super) fn indices_expansion(typed: &str, indices: &[f64], gear_teeth: u32) -
     let list: Vec<String> = parse_index_list(typed, gear_teeth)
         .ok()?
         .into_iter()
-        .map(plain_number_text)
+        .map(|position| index_text(position, gear_teeth))
         .collect();
     let joined = list.join(", ");
     if joined.len() <= 72 {

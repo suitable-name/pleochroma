@@ -190,6 +190,8 @@ mod tests {
     fn stepping_wraps_and_skips_unusable_designs() {
         let designs = sample();
         assert_eq!(step_design(&designs, 0, true), Some(2));
+        assert_eq!(step_design(&designs, 2, true), Some(3));
+        assert_eq!(step_design(&designs, 3, false), Some(2));
         assert_eq!(step_design(&designs, 3, true), Some(0));
         assert_eq!(step_design(&designs, 0, false), Some(3));
         assert_eq!(step_design(&designs, 2, false), Some(0));

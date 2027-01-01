@@ -1,0 +1,243 @@
+// Fields for one value of the design: what is typed waits in `TypedDrafts` until it is applied,
+// by Enter, by leaving the field, when the field goes away or before an action. Only the main
+// window has the handlers of that store.
+import { LineEdit, TextEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { TipBox } from "tip_box.slint";
+import { TypedDrafts } from "../models/typed_drafts.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+
+// A one-line field. It follows `saved` until something is typed.
+export component TypedField inherits Rectangle {
+    in property <string> draft_id;
+    in property <string> saved;
+    in property <string> label;
+    in property <string> hint;
+    // Why the field is greyed out.
+    in property <string> reason;
+    // Off where the row around the field shows the same sentence.
+    in property <bool> show_hint: true;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    // 0px: the widget's own size.
+    in property <length> font_size;
+    out property <string> text: edit.text;
+    out property <string> problem: TypedDrafts.problem(root.own_id, TypedDrafts.revision);
+    out property <bool> unapplied: TypedDrafts.text(root.own_id, root.saved, TypedDrafts.revision) != root.saved;
+    out property <bool> has_focus: edit.has-focus;
+    // Optional: a host that does nothing with each keystroke leaves the empty body.
+    callback typed(string);
+    typed => { }
+    callback key_pressed(KeyEvent) -> EventResult;
+
+    // The id the text on screen was typed under. It changes after the old text was applied.
+    property <string> own_id;
+    property <int> revision: TypedDrafts.revision;
+    // What a screen reader hears after the label: the refusal, else why it is greyed out, else the hint.
+    property <string> said: root.problem != "" ? root.problem : (!root.enabled && root.reason != "" ? root.reason : root.hint);
+
+    function follow() {
+        let shown = TypedDrafts.text(root.own_id, root.saved, TypedDrafts.revision);
+        if (edit.text != shown) { edit.text = shown; }
+    }
+    // Writes a text as if it had been typed. It does not call `typed`: the caller knows the text.
+    public function set_text(text: string) {
+        edit.text = text;
+        TypedDrafts.stage(root.own_id, text, root.saved);
+    }
+    // `true` when nothing is left to apply.
+    public function commit() -> bool {
+        let done = TypedDrafts.commit(root.own_id, true);
+        root.follow();
+        return done;
+    }
+    public function revert() {
+        TypedDrafts.discard(root.own_id);
+        root.follow();
+    }
+
+    forward-focus: edit;
+    min-width: tip.min-width;
+    min-height: tip.min-height;
+    preferred-width: tip.preferred-width;
+    preferred-height: tip.preferred-height;
+
+    init => {
+        root.own_id = root.draft_id;
+        root.follow();
+    }
+    changed revision => { root.follow(); }
+    // When the id changes in the same pass, the new value is not one of the old id.
+    changed saved => {
+        if (root.own_id == root.draft_id) {
+            TypedDrafts.follow(root.own_id, root.saved);
+            root.follow();
+        }
+    }
+    changed draft_id => {
+        TypedDrafts.commit(root.own_id, false);
+        root.own_id = root.draft_id;
+        root.follow();
+    }
+
+    tip := TipBox {
+        width: 100%;
+        height: 100%;
+        hint: root.show_hint ? root.hint : "";
+        reason: root.show_hint && !root.enabled ? root.reason : "";
+        edit := LineEdit {
+            // The standard field asks for 160px; a narrow row sets the width outside.
+            min-width: 0px;
+            enabled: root.enabled;
+            placeholder-text: root.placeholder;
+            font-size: root.font_size;
+            accessible-label: root.label;
+            accessible-description: root.said;
+            // A greyed field refuses the keyboard, which would go on to the next field.
+            accessible-action-default => { if root.enabled { self.focus(); } }
+            edited(text) => {
+                TypedDrafts.stage(root.own_id, text, root.saved);
+                root.typed(text);
+            }
+            accepted => {
+                KeyboardModel.take_enter();
+                root.commit();
+            }
+            key-pressed(event) => {
+                if (event.text == Key.Escape && root.unapplied) {
+                    root.revert();
+                    return accept;
+                }
+                return root.key_pressed(event);
+            }
+            changed has-focus => {
+                // The field's own Paste menu gives the keyboard back: that is no leaving.
+                if (!self.has-focus && !KeyboardModel.context_menu()) {
+                    TypedDrafts.commit(root.own_id, false);
+                    root.follow();
+                }
+            }
+        }
+    }
+    // Over the field, so the field's own frame does not hide it. It takes no click.
+    if root.problem != "": Rectangle {
+        border-width: 1px;
+        border-color: Theme.danger;
+        border-radius: 4px;
+    }
+}
+
+// The same for several lines: Enter is a new line there, and leaving applies.
+export component TypedText inherits Rectangle {
+    in property <string> draft_id;
+    in property <string> saved;
+    in property <string> label;
+    in property <string> hint;
+    // Why the field is greyed out.
+    in property <string> reason;
+    // Off where the row around the field shows the same sentence.
+    in property <bool> show_hint: true;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    // 0px: the widget's own size.
+    in property <length> font_size;
+    out property <string> text: edit.text;
+    out property <string> problem: TypedDrafts.problem(root.own_id, TypedDrafts.revision);
+    out property <bool> unapplied: TypedDrafts.text(root.own_id, root.saved, TypedDrafts.revision) != root.saved;
+    out property <bool> has_focus: edit.has-focus;
+    // Both optional: without a host's handler a keystroke does nothing more and a key goes on.
+    callback typed(string);
+    typed => { }
+    callback key_pressed(KeyEvent) -> EventResult;
+    key_pressed => { return reject; }
+
+    // The id the text on screen was typed under. It changes after the old text was applied.
+    property <string> own_id;
+    property <int> revision: TypedDrafts.revision;
+    // What a screen reader hears after the label: the refusal, else why it is greyed out, else the hint.
+    property <string> said: root.problem != "" ? root.problem : (!root.enabled && root.reason != "" ? root.reason : root.hint);
+
+    function follow() {
+        let shown = TypedDrafts.text(root.own_id, root.saved, TypedDrafts.revision);
+        if (edit.text != shown) { edit.text = shown; }
+    }
+    // Writes a text as if it had been typed. It does not call `typed`: the caller knows the text.
+    public function set_text(text: string) {
+        edit.text = text;
+        TypedDrafts.stage(root.own_id, text, root.saved);
+    }
+    // `true` when nothing is left to apply.
+    public function commit() -> bool {
+        let done = TypedDrafts.commit(root.own_id, true);
+        root.follow();
+        return done;
+    }
+    public function revert() {
+        TypedDrafts.discard(root.own_id);
+        root.follow();
+    }
+
+    forward-focus: edit;
+    min-width: tip.min-width;
+    min-height: tip.min-height;
+    preferred-width: tip.preferred-width;
+    preferred-height: tip.preferred-height;
+
+    init => {
+        root.own_id = root.draft_id;
+        root.follow();
+    }
+    changed revision => { root.follow(); }
+    // When the id changes in the same pass, the new value is not one of the old id.
+    changed saved => {
+        if (root.own_id == root.draft_id) {
+            TypedDrafts.follow(root.own_id, root.saved);
+            root.follow();
+        }
+    }
+    changed draft_id => {
+        TypedDrafts.commit(root.own_id, false);
+        root.own_id = root.draft_id;
+        root.follow();
+    }
+
+    tip := TipBox {
+        width: 100%;
+        height: 100%;
+        hint: root.show_hint ? root.hint : "";
+        reason: root.show_hint && !root.enabled ? root.reason : "";
+        edit := TextEdit {
+            min-width: 0px;
+            enabled: root.enabled;
+            placeholder-text: root.placeholder;
+            font-size: root.font_size;
+            accessible-label: root.label;
+            accessible-description: root.said;
+            accessible-action-default => { if root.enabled { self.focus(); } }
+            edited(text) => {
+                TypedDrafts.stage(root.own_id, text, root.saved);
+                root.typed(text);
+            }
+            key-pressed(event) => {
+                if (event.text == Key.Escape && root.unapplied) {
+                    root.revert();
+                    return accept;
+                }
+                return root.key_pressed(event);
+            }
+            changed has-focus => {
+                // The field's own Paste menu gives the keyboard back: that is no leaving.
+                if (!self.has-focus && !KeyboardModel.context_menu()) {
+                    TypedDrafts.commit(root.own_id, false);
+                    root.follow();
+                }
+            }
+        }
+    }
+    // Over the field, so the field's own frame does not hide it. It takes no click.
+    if root.problem != "": Rectangle {
+        border-width: 1px;
+        border-color: Theme.danger;
+        border-radius: 4px;
+    }
+}

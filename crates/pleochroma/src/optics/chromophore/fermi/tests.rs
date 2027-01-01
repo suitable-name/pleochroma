@@ -1,6 +1,6 @@
 //! The Fermi model on the corundum data: reference levels, charge states, the crystal check,
 //! the fixed-level reach and the resolver path. The expected numbers come from an independent
-//! Python twin of the same formulas run on the same data (2026-11-27).
+//! Python twin of the same formulas run on the same data.
 
 use std::collections::BTreeMap;
 
@@ -182,12 +182,12 @@ fn the_crystal_check_names_its_reasons() {
         "{:?}",
         mg.check
     );
-    // Molybdenum: estimated levels (C9) and volatility (C5) are risks only.
+    // Molybdenum: estimated levels and volatility are risks only.
     let mo = state(&[("Mo", 20.0)], input(Atmosphere::Neutral), &[]);
     assert_eq!(mo.check.verdict, Verdict::Risk, "{:?}", mo.check);
     assert!(mo.check.reasons.iter().any(|r| r.rule == "C9"));
     assert!(mo.check.reasons.iter().any(|r| r.rule == "C5"));
-    // Palladium is far larger than aluminium (C6).
+    // Palladium is far larger than aluminium.
     let pd = state(&[("Pd", 100.0)], input(Atmosphere::Neutral), &[]);
     assert!(
         pd.check.reasons.iter().any(|r| r.rule == "C6"),
@@ -233,7 +233,7 @@ fn a_fixed_fermi_level_reports_the_co_dopant_that_reaches_it() {
     );
     assert!(st.check.reasons.iter().all(|r| r.rule != "C3"));
 
-    // A level no co-dopant reaches fails the check (C3).
+    // A level no co-dopant reaches fails the check.
     let far = FermiInput {
         mode: FermiMode::Fixed { ef_ev: 0.2 },
         ..input(Atmosphere::Oxidizing)
@@ -404,16 +404,19 @@ fn growth_chemistry_colors_the_stone_through_the_resolver() {
         &["oxidizing_anneal"],
     ));
     assert!(yellow[2] > 20.0, "{yellow:?}");
-    // Ti grown in argon is pink (Ti3+), now reachable.
+    // Ti grown in argon is pink (Ti3+).
     let pink = lab_of(&recipe(
         &[("Ti", 150.0)],
         Some(input(Atmosphere::Neutral)),
         &[],
     ));
     assert!(pink[1] > 0.5, "{pink:?}");
-    // Without growth chemistry a Ti-only stone stays colorless (Ti4+), as before.
-    let legacy = lab_of(&recipe(&[("Ti", 150.0)], None, &[]));
-    assert!(legacy[1].abs() < 0.5 && legacy[2].abs() < 0.5, "{legacy:?}");
+    // Without growth chemistry a Ti-only stone is colorless (Ti4+).
+    let no_chemistry = lab_of(&recipe(&[("Ti", 150.0)], None, &[]));
+    assert!(
+        no_chemistry[1].abs() < 0.5 && no_chemistry[2].abs() < 0.5,
+        "{no_chemistry:?}"
+    );
 }
 
 #[test]
@@ -474,6 +477,44 @@ fn the_load_check_rejects_numbers_the_model_cannot_use() {
         assert!(
             data.validate("corundum").is_err(),
             "{what} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn charge_ladder_checks_agree_with_widened_reference_at_integer_extrema() {
+    let source = corundum().fermi.as_ref().unwrap();
+    for pair in [
+        [i32::MIN, i32::MIN + 1],
+        [i32::MAX - 1, i32::MAX],
+        [i32::MAX, i32::MIN],
+        [i32::MIN, i32::MAX],
+        [0, 0],
+        [1, 0],
+        [-1, 1],
+        [-1, 0],
+    ] {
+        let expected = i64::from(pair[1]) - i64::from(pair[0]) == 1;
+        let mut data = source.clone();
+        data.natives[0].charges = pair.to_vec();
+        data.natives[0].levels_ev = vec![1.0];
+        data.natives[0].anchor_charge = pair[0];
+        assert_eq!(
+            data.validate("corundum").is_ok(),
+            expected,
+            "native {pair:?}"
+        );
+
+        let mut data = source.clone();
+        data.elements[0].charges = pair.to_vec();
+        data.elements[0].levels_ev = vec![1.0];
+        data.elements[0].level_tiers = vec!["estimated".to_owned()];
+        data.elements[0].species = vec!["first".to_owned(), "second".to_owned()];
+        data.elements[0].co_dopant = false;
+        assert_eq!(
+            data.validate("corundum").is_ok(),
+            expected,
+            "dopant {pair:?}"
         );
     }
 }

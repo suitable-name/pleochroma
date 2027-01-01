@@ -38,12 +38,11 @@ fn extraordinary_dispersion_evaluate(model_type: u32, param_a: vec4<f32>, param_
 }
 
 // ---------------------------------------------------------------------------------
-// optics::raytracer::spectral_absorption -- takes the band array/count as explicit
-// arguments (rather than reading `material.o_ray_bands`/`material.e_ray_bands`
-// directly) for the same reason as `dispersion_evaluate` above: one shared body, two
-// different binding shapes at the call sites. The megakernel calls this once per
-// eigenmode (`material.o_ray_bands`/`o_ray_band_count`, then `e_ray_bands`/
-// `e_ray_band_count`), avoiding two near-identical `_o`/`_e` copies of this function.
+// optics::raytracer::spectral_absorption -- the sum of one band set's terms. The per-band term
+// `absorption_band_term` is the shared body; the sum loop (from 0.0, in index order, over
+// `min(band_count, 8u)` bands) lives next to each binding that holds a band set: the
+// `material_absorption_*` functions (`transport_bounce/02_scene_bindings.wgsl`), `zone_band_sums`
+// (`zoning/03_zone_absorption.wgsl`) and the check kernel's case loop.
 // ---------------------------------------------------------------------------------
 
 // `shape` selects the domain this band is Gaussian in (0 = GaussianWavelength, 1 =
@@ -60,25 +59,19 @@ struct AbsorptionBand {
 // optics::raytracer::spectral_absorption / optics::absorption::AbsorptionBand::evaluate.
 // The `shape == 0u` (GaussianWavelength) branch keeps a fixed f32 op order, so existing
 // wavelength-domain materials keep bit-identical GPU results.
-fn spectral_absorption(bands: array<AbsorptionBand, 8>, band_count: u32, lambda_nm: f32) -> f32 {
-    var sum: f32 = 0.0;
-    for (var i: u32 = 0u; i < min(band_count, 8u); i = i + 1u) {
-        let band = bands[i];
-        if (band.shape == 1u) {
-            // Well-conditioned wavenumber-difference form -- see
-            // optics::absorption::AbsorptionBand::evaluate's GaussianEnergy branch (in
-            // absorption.rs) for the full derivation and the f64-verified measurement.
-            // Must stay op-for-op identical to that branch.
-            let delta_nm = band.center_nm - lambda_nm;
-            let nu_diff = 1.0e7 * delta_nm / (lambda_nm * band.center_nm);
-            let t = nu_diff / band.width_nm;
-            sum = sum + band.peak * exp(-0.5 * t * t);
-        } else {
-            let t = (lambda_nm - band.center_nm) / band.width_nm;
-            sum = sum + band.peak * exp(-0.5 * t * t);
-        }
+fn absorption_band_term(band: AbsorptionBand, lambda_nm: f32) -> f32 {
+    if (band.shape == 1u) {
+        // Well-conditioned wavenumber-difference form -- see
+        // optics::absorption::AbsorptionBand::evaluate's GaussianEnergy branch (in
+        // absorption.rs) for the full derivation and the f64-verified measurement.
+        // Must stay op-for-op identical to that branch.
+        let delta_nm = band.center_nm - lambda_nm;
+        let nu_diff = 1.0e7 * delta_nm / (lambda_nm * band.center_nm);
+        let t = nu_diff / band.width_nm;
+        return band.peak * exp(-0.5 * t * t);
     }
-    return sum;
+    let t = (lambda_nm - band.center_nm) / band.width_nm;
+    return band.peak * exp(-0.5 * t * t);
 }
 
 // ---------------------------------------------------------------------------------

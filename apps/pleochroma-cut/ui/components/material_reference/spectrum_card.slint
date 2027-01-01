@@ -1,7 +1,9 @@
 import { Theme } from "../../theme.slint";
 import { KitButton, KitChip, KitSegment, KitSegmentBar } from "../kit/kit.slint";
-import { MaterialReferenceModel } from "../../models/material_reference.slint";
-import { WrapText, RefCard, RefStyle } from "common.slint";
+import { BandRow, MaterialReferenceModel } from "../../models/material_reference.slint";
+import { RefCard, RefStyle } from "common.slint";
+import { WrapText } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A ray toggle: the ray's line color as a dot, its daylight color as a swatch, and its name. An
 // "on" chip is outlined in its line color.
@@ -25,7 +27,6 @@ component RayChip inherits Rectangle {
     accessible-checked: root.on;
     accessible-action-default => { root.toggled(); }
 
-    Tooltip { text: @markdown("Show or hide this ray's curve and bands."); }
     fs := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -65,6 +66,36 @@ component RayChip inherits Rectangle {
     TouchArea {
         mouse-cursor: pointer;
         clicked => { root.toggled(); }
+    }
+    Tooltip { TooltipText { text: @markdown("Show or hide this ray's curve and bands."); } }
+}
+
+// One line of the band table. The line between two rows belongs to the row.
+component BandLine inherits Rectangle {
+    in property <BandRow> band;
+    in property <bool> odd;
+
+    height: 23px;
+    Rectangle {
+        y: 0px;
+        height: 22px;
+        border-radius: Theme.radius-sm;
+        background: root.odd ? Theme.surface-raised : Theme.surface-sunken;
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 8px;
+            HorizontalLayout {
+                horizontal-stretch: 2;
+                min-width: 60px;
+                spacing: 5px;
+                Text { text: root.band.ray; font-size: 11px; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+            }
+            Text { horizontal-stretch: 1; min-width: 50px; text: root.band.center; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
+            Text { horizontal-stretch: 2; min-width: 70px; text: root.band.width; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
+            Text { horizontal-stretch: 1; min-width: 40px; text: root.band.peak; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
+            Text { horizontal-stretch: 1; min-width: 50px; text: root.band.shape; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+        }
     }
 }
 
@@ -135,7 +166,7 @@ export component SpectrumCard inherits RefCard {
         for ray[i] in MaterialReferenceModel.spectrum_series: RayChip {
             text: ray.label;
             ink: RefStyle.ink(ray.ink);
-            swatch: i < MaterialReferenceModel.spectrum_swatches.length ? MaterialReferenceModel.spectrum_swatches[i] : Theme.swatch-empty;
+            swatch: ray.swatch;
             on: root.ray_on(i);
             toggled => { root.toggle_ray(i); }
         }
@@ -208,7 +239,7 @@ export component SpectrumCard inherits RefCard {
     WrapText {
         text: MaterialReferenceModel.spectrum_summary;
         font-size: 11px;
-        ink: Theme.text-secondary;
+        text_color: Theme.text-secondary;
         
     }
     HorizontalLayout {
@@ -217,7 +248,7 @@ export component SpectrumCard inherits RefCard {
             horizontal-stretch: 1;
             text: MaterialReferenceModel.spectrum_provenance;
             font-size: 10px;
-            ink: Theme.text-muted;
+            text_color: Theme.text-muted;
             
         }
         VerticalLayout {
@@ -246,24 +277,12 @@ export component SpectrumCard inherits RefCard {
             Text { horizontal-stretch: 1; min-width: 40px; text: "Peak"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
             Text { horizontal-stretch: 1; min-width: 50px; text: "Shape"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
         }
-        for b[i] in MaterialReferenceModel.spectrum_bands: Rectangle {
-            height: 22px;
-            border-radius: Theme.radius-sm;
-            background: Math.mod(i, 2) == 0 ? Theme.surface-sunken : Theme.surface-raised;
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                spacing: 8px;
-                HorizontalLayout {
-                    horizontal-stretch: 2;
-                    min-width: 60px;
-                    spacing: 5px;
-                    Text { text: b.ray; font-size: 11px; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+        // The bands of the rays that are switched on, ray by ray.
+        VerticalLayout {
+            for ray[r] in MaterialReferenceModel.spectrum_series: VerticalLayout {
+                if root.ray_on(r): VerticalLayout {
+                    for b[i] in ray.bands: BandLine { band: b; odd: Math.mod(i, 2) == 1; }
                 }
-                Text { horizontal-stretch: 1; min-width: 50px; text: b.center; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
-                Text { horizontal-stretch: 2; min-width: 70px; text: b.width; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
-                Text { horizontal-stretch: 1; min-width: 40px; text: b.peak; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
-                Text { horizontal-stretch: 1; min-width: 50px; text: b.shape; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
             }
         }
     }

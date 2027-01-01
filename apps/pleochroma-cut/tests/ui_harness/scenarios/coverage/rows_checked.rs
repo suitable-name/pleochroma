@@ -1,66 +1,53 @@
 //! Hand-written rows of the direct-invoke table: callbacks called with VALID arguments and an
-//! asserted effect, and the cancel callbacks called with nothing running.
+//! asserted effect. The cancel callbacks are in `rows_cancel.rs`.
 //!
-//! A checked row replaces the generated row with the same key (`all_rows` in `coverage.rs`). The
+//! A callback with a checked row has no generated row. The
 //! generated rows pass the empty value of each parameter type, which only reaches a handler's
 //! validation ("... is not a number"); these reach the success path. A check that fails is a
 //! `coverage-effect` finding, the callback still counts as invoked.
-//!
-//! The cancel callbacks have nothing to cancel in a direct-invoke state, so their effect is the
-//! absence of one: the design state (tiers, dirty flag, undo and redo availability, solve flag)
-//! is the same before and after.
 
 use super::{
-    super::dialogs::design_signature,
+    rows_checked_state::{
+        apply_symmetry, commit_preform, facet_remove, gear_offset_degrees, grid_shape_changed,
+        orbit_of, paths_dock, paths_open_gallery, paths_pop_out, raw_text_close, raw_text_open,
+        toggle_ignored, toggle_planner_excluded,
+    },
     table::{Invoke, Row, Setup},
 };
-use crate::support::app::{pump, wait_until};
-use pleochroma_cut::*;
+use crate::{
+    scenarios::editor::tier_count,
+    support::{
+        Ctx,
+        app::{pump, wait_until},
+        reach,
+        waits::WORKER,
+    },
+};
+use pleochroma_cut::{
+    harness_effects::judges::tier_edits::{facet_added, panned_right, ring_distance},
+    harness_support::verdicts,
+    *,
+};
 use slint::{ComponentHandle, Model};
 use std::time::Duration;
+
+mod copy_metrics;
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-/// The text of an error or warning toast that is showing, if one is.
-pub(super) fn toast_error(ui: &MainWindow) -> Option<String> {
-    if !ui.get_toast_visible() {
-        return None;
-    }
-    let kind = ui.get_toast_type().to_string();
-    (kind == "error" || kind == "warning").then(|| ui.get_toast_message().to_string())
-}
-
-/// A toast that says an argument could not be read ("is not a number", "is empty", "must be a
-/// positive whole number"): what a row with valid arguments must never raise.
-fn argument_complaint(ui: &MainWindow) -> Option<String> {
-    toast_error(ui).filter(|message| {
-        let lower = message.to_lowercase();
-        lower.contains("not a number") || lower.contains("is empty") || lower.contains("must be")
-    })
-}
-
-/// Hides the toast, so the row's own toast is the only one left to read.
-pub(super) fn clear_toast(ui: &MainWindow) {
-    ui.set_toast_visible(false);
-    pump(20);
-}
-
-/// `Err` naming `what` when the handler answered with an argument complaint.
-fn no_complaint(ui: &MainWindow, what: &str) -> Result<(), String> {
-    argument_complaint(ui).map_or(Ok(()), |message| {
-        Err(format!("{what} was refused as unreadable: {message}"))
-    })
-}
-
-/// The editor's tier count.
-fn tier_count(ui: &MainWindow) -> usize {
-    ui.global::<EditorModel>().get_tiers().row_count()
+/// The newest error or warning raised after `mark`, if one was.
+pub(super) fn toast_error(mark: usize) -> Option<String> {
+    harness_support::messages_since(mark)
+        .into_iter()
+        .rev()
+        .find(|message| matches!(message.kind.as_str(), "error" | "warning"))
+        .map(|message| message.text)
 }
 
 /// Tier 0 as the table shows it: its angle as a number and its indices joined with commas.
-fn first_tier(ui: &MainWindow) -> Result<(f64, String), String> {
+pub(super) fn first_tier(ui: &MainWindow) -> Result<(f64, String), String> {
     let tier = ui
         .global::<EditorModel>()
         .get_tiers()
@@ -83,36 +70,42 @@ fn first_tier(ui: &MainWindow) -> Result<(f64, String), String> {
     Ok((angle, indices))
 }
 
-/// A one-line fingerprint of the design state a cancel with nothing running must not touch.
-fn design_state(ui: &MainWindow) -> String {
-    let editor = ui.global::<EditorModel>();
-    format!(
-        "{} | dirty={} undo={} redo={} solving={}",
-        design_signature(ui),
-        editor.get_is_dirty(),
-        editor.get_can_undo(),
-        editor.get_can_redo(),
-        editor.get_solve_running()
-    )
+/// The index positions of tier 0.
+fn tier0_positions<T: std::str::FromStr>(ui: &MainWindow) -> Result<Vec<T>, String> {
+    let (_, indices) = first_tier(ui)?;
+    indices
+        .split(',')
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            token
+                .parse::<T>()
+                .map_err(|_| format!("tier 0 position {token:?} does not parse"))
+        })
+        .collect()
 }
 
-/// Runs `act` and expects the design state to be the same afterwards.
-fn leaves_state_alone(ui: &MainWindow, act: impl FnOnce()) -> Result<(), String> {
-    let before = design_state(ui);
-    act();
-    pump(80);
-    let after = design_state(ui);
-    if before == after {
-        Ok(())
+/// The first `count` tiers of the block "Crown" that have index positions.
+fn crown_rows(ui: &MainWindow, count: usize) -> Result<Vec<i32>, String> {
+    let rows: Vec<i32> = ui
+        .global::<EditorModel>()
+        .get_tiers()
+        .iter()
+        .filter(|row| row.block == "Crown" && !row.indices_full.trim().is_empty())
+        .map(|row| row.index)
+        .take(count)
+        .collect();
+    if rows.len() == count {
+        Ok(rows)
     } else {
         Err(format!(
-            "a cancel with nothing running changed the design state: {before} -> {after}"
+            "the design has {} crown tier(s) with positions, {count} are needed",
+            rows.len()
         ))
     }
 }
 
 /// The library entry the Library and Editor groups selected.
-fn selected_entry(ui: &MainWindow) -> i32 {
+pub(super) fn selected_entry(ui: &MainWindow) -> i32 {
     ui.global::<LibraryModel>().get_selected_entry_id()
 }
 
@@ -120,20 +113,23 @@ fn selected_entry(ui: &MainWindow) -> i32 {
 // Startup group
 // ---------------------------------------------------------------------------------------------
 
-/// A 1x1 Radiance picture (`.hdr`) for the environment-map loader.
-const TINY_HDR: &[u8] = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x81";
-
 /// Loads a real (1x1) environment map from the profile's working directory: no error toast.
 fn load_env_map(ui: &MainWindow) -> Result<(), String> {
     let dir = std::env::current_dir().map_err(|e| format!("no working directory: {e}"))?;
     let path = dir.join("harness_environment.hdr");
-    std::fs::write(&path, TINY_HDR).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    clear_toast(ui);
-    let text = path.to_string_lossy().into_owned();
-    ui.global::<SettingsModel>()
-        .invoke_load_env_map(text.as_str().into());
+    let picture = crate::support::one_pixel_hdr([0x80, 0x80, 0x80, 0x81]);
+    std::fs::write(&path, picture).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let mark = harness_support::message_mark();
+    let settings = ui.global::<SettingsModel>();
+    // The row's queued cancels would answer the dialog before the map.
+    harness_support::clear_picker_answers();
+    crate::support::choose_hdr_map(ui, &path);
+    if !wait_until(Duration::from_secs(10), || settings.get_env_map_loaded()) {
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
+        return Err(format!("a valid 1x1 HDR file did not load ({toast})"));
+    }
     pump(200);
-    toast_error(ui).map_or(Ok(()), |message| {
+    toast_error(mark).map_or(Ok(()), |message| {
         Err(format!("loading a valid 1x1 HDR file raised: {message}"))
     })
 }
@@ -224,7 +220,7 @@ fn light_move_turns_the_map(ui: &MainWindow) -> Result<(), String> {
 /// The Empty form's Create with a readable form: the editor holds a design afterwards, and the
 /// window shows the Design place on its Tiers tab for it.
 fn new_design_create(ui: &MainWindow) -> Result<(), String> {
-    clear_toast(ui);
+    let mark = harness_support::message_mark();
     ui.global::<EditorModel>().invoke_new_design_create(
         1,
         "1.5".into(),
@@ -240,7 +236,7 @@ fn new_design_create(ui: &MainWindow) -> Result<(), String> {
     if !wait_until(Duration::from_secs(15), || {
         ui.global::<EditorModel>().get_has_design()
     }) {
-        let toast = toast_error(ui).unwrap_or_else(|| "no toast".to_owned());
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
         return Err(format!(
             "no design was created from a readable form ({toast})"
         ));
@@ -261,41 +257,34 @@ fn new_design_create(ui: &MainWindow) -> Result<(), String> {
     }
 }
 
+/// The check of one field of the Empty form: a calculation is taken, 0 gets its sentence.
+fn new_design_problem(ui: &MainWindow) -> Result<(), String> {
+    let editor = ui.global::<EditorModel>();
+    let answer =
+        |text: &str| editor.invoke_new_design_problem(NewDesignField::HalfWidth, text.into());
+    let (fine, refused) = (answer("3/2"), answer("0"));
+    if fine.is_empty() && refused.as_str() == "Half-width: enter a number above 0." {
+        Ok(())
+    } else {
+        Err(format!("3/2 answered {fine:?}, 0 answered {refused:?}"))
+    }
+}
+
 const STARTUP_CHECKED: &[Row] = checked_rows!(Startup, true;
-    SettingsModel.load_env_map => load_env_map;
+    ViewportModel.env_map_choose => load_env_map;
     ViewportModel.env_map_turn_changed => env_map_turn_changed;
     ViewportModel.env_map_follow_changed => env_map_follow_changed;
     ViewportModel.light_move => light_move_turns_the_map;
     EditorModel.new_design_create => new_design_create;
+    EditorModel.new_design_problem => new_design_problem;
 );
 
 // ---------------------------------------------------------------------------------------------
 // Library group
 // ---------------------------------------------------------------------------------------------
 
-/// Toggles the "ignored" flag of the selected entry. The id is not fixed, since the seeded
-/// library need not hold any particular one. No error toast.
-fn toggle_ignored(ui: &MainWindow) -> Result<(), String> {
-    clear_toast(ui);
-    let id = selected_entry(ui);
-    ui.global::<LibraryModel>().invoke_toggle_ignored(id);
-    pump(300);
-    toast_error(ui).map_or(Ok(()), |message| {
-        Err(format!("toggling entry {id} raised: {message}"))
-    })
-}
-
-/// Excludes the selected entry from the rough planner: no error toast.
-fn toggle_planner_excluded(ui: &MainWindow) -> Result<(), String> {
-    clear_toast(ui);
-    let id = selected_entry(ui);
-    ui.global::<LibraryModel>()
-        .invoke_toggle_planner_excluded(id);
-    pump(300);
-    toast_error(ui).map_or(Ok(()), |message| {
-        Err(format!("excluding entry {id} raised: {message}"))
-    })
-}
+// `toggle_ignored` and `toggle_planner_excluded` read the flag back from
+// the rebuilt library list (`rows_checked_state.rs`).
 
 const LIBRARY_CHECKED: &[Row] = checked_rows!(Library, true;
     LibraryModel.toggle_ignored => toggle_ignored;
@@ -306,195 +295,269 @@ const LIBRARY_CHECKED: &[Row] = checked_rows!(Library, true;
 // Editor group
 // ---------------------------------------------------------------------------------------------
 
-/// The inline angle box with a new angle for tier 0: the design changes.
+/// The inline angle box with a new angle for tier 0: tier 0 shows the angle that was typed.
 fn inline_set_angle(ui: &MainWindow) -> Result<(), String> {
     let (angle, _) = first_tier(ui)?;
-    clear_toast(ui);
-    let before = design_signature(ui);
+    let typed = format!("{:.3}", angle + 0.25);
+    let wanted: f64 = typed
+        .parse()
+        .map_err(|_| format!("{typed:?} does not parse"))?;
+    let mark = harness_support::message_mark();
     ui.global::<EditorModel>()
-        .invoke_inline_set_angle(0, format!("{:.3}", angle + 0.25).into());
-    if wait_until(Duration::from_secs(5), || design_signature(ui) != before) {
+        .invoke_inline_set_angle(0, typed.as_str().into());
+    if wait_until(Duration::from_secs(5), || {
+        first_tier(ui).is_ok_and(|(now, _)| (now - wanted).abs() < 1e-6)
+    }) {
         Ok(())
     } else {
-        let toast = toast_error(ui).unwrap_or_else(|| "no toast".to_owned());
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
         Err(format!(
-            "a new angle for tier 0 left the design unchanged ({toast})"
+            "tier 0 does not show the typed angle {typed} ({:?}, {toast})",
+            first_tier(ui)
         ))
     }
 }
 
-/// Generates three more tiers from tier 0's indices: the tier count grows.
+/// The tier count must reach three new tiers before its wait expires and stay there after settling.
+fn exactly_three_added(
+    before: usize,
+    remaining_wait: Duration,
+    count: impl Fn() -> usize,
+) -> Result<(), String> {
+    if !wait_until(Duration::from_secs(5), || count() > before) {
+        return Err(format!("no tier was added (still {before})"));
+    }
+    if !wait_until(remaining_wait, || count() >= before + 3) {
+        return Err(format!(
+            "the third new tier did not arrive within {remaining_wait:?} (tier count {before} -> {})",
+            count(),
+        ));
+    }
+    pump(200);
+    let after = count();
+    if after == before + 3 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} of 3 tiers were added (tier count {before} -> {after})",
+            after.saturating_sub(before)
+        ))
+    }
+}
+
+pub(super) fn check_missing_third_tier(ctx: &mut Ctx<'_>) {
+    let result = exactly_three_added(10, Duration::from_millis(10), || 12);
+    ctx.expect(
+        result.as_ref().is_err_and(|why| {
+            why.contains("the third new tier did not arrive") && why.contains("10 -> 12")
+        }),
+        "tier-series-timeout",
+        format!("the two-tier series gave {result:?}"),
+    );
+}
+
+/// Generates three more tiers from tier 0's indices: exactly 3 of 3 tiers are added. A failure names the invoked arguments and the before/after tier count.
 fn generate_step_series(ui: &MainWindow) -> Result<(), String> {
     let (angle, indices) = first_tier(ui)?;
-    clear_toast(ui);
+    let mark = harness_support::message_mark();
     let before = tier_count(ui);
     ui.global::<EditorModel>().invoke_generate_step_series(
         "H".into(),
         format!("{:.2}", angle + 3.0).into(),
         "1.5".into(),
-        3,
+        "3".into(),
         indices.as_str().into(),
         "".into(),
     );
-    if wait_until(Duration::from_secs(5), || tier_count(ui) > before) {
-        Ok(())
-    } else {
-        let toast = toast_error(ui).unwrap_or_else(|| "no toast".to_owned());
-        Err(format!(
-            "generating 3 tiers from indices {indices:?} left {before} tier(s) ({toast})"
-        ))
-    }
+    exactly_three_added(before, Duration::from_secs(2), || tier_count(ui)).map_err(|why| {
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
+        format!(
+            "invoke_generate_step_series(\"H\", {:.2}, \"1.5\", 3, {indices:?}): {why} ({toast})",
+            angle + 3.0
+        )
+    })
 }
 
-/// The same with "Keep linked": the tier count grows.
+/// The same with "Keep linked": exactly 3 of 3 tiers are added.
 fn generate_step_series_linked(ui: &MainWindow) -> Result<(), String> {
     let (angle, indices) = first_tier(ui)?;
-    clear_toast(ui);
+    let mark = harness_support::message_mark();
     let before = tier_count(ui);
     ui.global::<RelationModel>()
         .invoke_generate_step_series_linked(
             "L".into(),
             format!("{:.2}", angle + 3.0).into(),
             "1.5".into(),
-            3,
+            "3".into(),
             indices.as_str().into(),
             "".into(),
         );
-    if wait_until(Duration::from_secs(5), || tier_count(ui) > before) {
-        Ok(())
-    } else {
-        let toast = toast_error(ui).unwrap_or_else(|| "no toast".to_owned());
-        Err(format!(
-            "generating 3 linked tiers from indices {indices:?} left {before} tier(s) ({toast})"
-        ))
+    exactly_three_added(before, Duration::from_secs(2), || tier_count(ui)).map_err(|why| {
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
+        format!(
+            "invoke_generate_step_series_linked(\"L\", {:.2}, \"1.5\", 3, {indices:?}): {why} ({toast})",
+            angle + 3.0
+        )
+    })
+}
+
+// `commit_preform`, `apply_symmetry` and `facet_remove` compare the state before and after with a
+// distinct target (`rows_checked_state.rs`).
+
+/// The design-details form with a new title: the design's title follows, and the solved design
+/// stays solved without a new solve.
+fn commit_design_title(ui: &MainWindow) -> Result<(), String> {
+    let editor = ui.global::<EditorModel>();
+    let solved = || editor.get_solve_state() == SolverState::Solved;
+    if !solved() {
+        editor.invoke_solve();
     }
-}
-
-/// The Preform form applied as it stands: no unreadable-argument complaint.
-fn apply_preform(ui: &MainWindow) -> Result<(), String> {
-    let editor = ui.global::<EditorModel>();
-    clear_toast(ui);
-    editor.invoke_apply_preform(
-        editor.get_preform_shape_index(),
-        editor.get_preform_half_width(),
-        editor.get_preform_length_over_width(),
-        editor.get_preform_depth(),
-    );
-    pump(300);
-    no_complaint(ui, "the Preform form as it stands")
-}
-
-/// The Y-offset box with "0.00": no unreadable-argument complaint. Other refusals, such as an
-/// unanchored girdle scale, are other toasts and are not checked here.
-fn apply_preform_y_offset(ui: &MainWindow) -> Result<(), String> {
-    clear_toast(ui);
-    ui.global::<EditorModel>()
-        .invoke_apply_preform_y_offset("0.00".into());
-    pump(300);
-    no_complaint(ui, "a Y-offset of 0.00")
-}
-
-/// The symmetry form as it stands: no unreadable-argument complaint.
-fn apply_symmetry(ui: &MainWindow) -> Result<(), String> {
-    let editor = ui.global::<EditorModel>();
-    let text = editor.get_symmetry_order_text();
-    let text = if text.trim().is_empty() {
-        "8".into()
-    } else {
-        text
-    };
-    clear_toast(ui);
-    editor.invoke_apply_symmetry(text, editor.get_mirror());
-    pump(300);
-    no_complaint(ui, "the symmetry form as it stands")
-}
-
-/// The design-details form with a new title: the design's title follows.
-fn apply_design_meta(ui: &MainWindow) -> Result<(), String> {
-    let editor = ui.global::<EditorModel>();
-    clear_toast(ui);
-    editor.invoke_apply_design_meta(
-        "Harness Title".into(),
-        editor.get_design_extra_headers(),
-        editor.get_design_footnotes(),
-        editor.get_design_gear_reference_angle(),
-    );
-    if wait_until(Duration::from_secs(5), || {
+    if !wait_until(Duration::from_secs(15), solved) {
+        return Err(format!(
+            "the design is {:?}, not solved, before the title edit",
+            editor.get_solve_state()
+        ));
+    }
+    pump(200);
+    let entries = harness_support::solve_entries();
+    let mark = harness_support::message_mark();
+    editor.invoke_commit_design_title("Harness Title".into());
+    if !wait_until(Duration::from_secs(5), || {
         editor.get_design_title().as_str() == "Harness Title"
     }) {
-        Ok(())
-    } else {
-        let toast = toast_error(ui).unwrap_or_else(|| "no toast".to_owned());
-        Err(format!(
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
+        return Err(format!(
             "the design title is {:?} after applying \"Harness Title\" ({toast})",
             editor.get_design_title()
+        ));
+    }
+    // Long enough for a solve the edit had asked for to be launched.
+    pump(1_000);
+    if solved()
+        && harness_support::solved_masts_match_design()
+        && harness_support::solve_entries() == entries
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "a new title touched the solve: state {:?}, masts current {}, solves {entries:?} -> {:?}",
+            editor.get_solve_state(),
+            harness_support::solved_masts_match_design(),
+            harness_support::solve_entries()
         ))
     }
 }
 
-/// The "+ Add" facet box on tier 0: some index position is accepted (the call answers `true`).
+/// The "+ Add" facet box on tier 0 with a position no member of which the tier holds: tier 0
+/// gains exactly the orbit of that position.
 fn add_facet(ui: &MainWindow) -> Result<(), String> {
-    clear_toast(ui);
-    let table = ui.global::<TierTableModel>();
-    for position in 1..=12_u32 {
-        if table.invoke_add_facet(0, position.to_string().into()) {
-            pump(200);
-            return Ok(());
+    let before = tier0_positions::<f64>(ui)?;
+    let teeth = ui.global::<EditorModel>().get_gear_teeth().unsigned_abs();
+    let gear = f64::from(teeth);
+    let mut free = None;
+    for position in 1..teeth {
+        let orbit = orbit_of(ui, f64::from(position))?;
+        let held = orbit.iter().any(|&wanted| {
+            before
+                .iter()
+                .any(|&have| ring_distance(have, wanted, gear) < 1e-4)
+        });
+        if !held {
+            free = Some((position, orbit));
+            break;
         }
     }
-    let toast = toast_error(ui).unwrap_or_else(|| "no toast".to_owned());
-    Err(format!(
-        "no position 1..12 was accepted as a new facet of tier 0 ({toast})"
-    ))
+    let (position, orbit) = free.ok_or("tier 0 holds a member of every orbit")?;
+    let mark = harness_support::message_mark();
+    let accepted = ui
+        .global::<TierTableModel>()
+        .invoke_add_facet(0, position.to_string().into());
+    let after = || tier0_positions::<f64>(ui).unwrap_or_default();
+    if accepted
+        && reach("the facet is added", WORKER, || {
+            facet_added(&before, &orbit, &after(), gear)
+        })
+        .is_ok()
+    {
+        Ok(())
+    } else {
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
+        Err(format!(
+            "adding position {position} (accepted {accepted}): tier 0 held {before:?}, the orbit is {orbit:?}, it now holds {:?} ({toast})",
+            after()
+        ))
+    }
 }
 
-/// The multi-select Offset box with "0.5": the call answers `true`.
+/// The multi-select Offset box with "0.5" on two ticked crown tiers: both move by 0.5 degrees
+/// and no other row changes.
 fn offset_selected(ui: &MainWindow) -> Result<(), String> {
-    clear_toast(ui);
-    if ui
+    let rows = crown_rows(ui, 2)?;
+    let editor = ui.global::<EditorModel>();
+    editor.invoke_clear_multi_select();
+    for row in rows {
+        editor.invoke_toggle_multi_select(row);
+    }
+    reach("two tiers are ticked", WORKER, || {
+        editor.get_multi_selected_count() == 2
+    })?;
+    let before: Vec<(bool, String)> = editor
+        .get_tiers()
+        .iter()
+        .map(|tier| (tier.multi_selected, tier.angle_full.to_string()))
+        .collect();
+    let after = || -> Vec<String> {
+        editor
+            .get_tiers()
+            .iter()
+            .map(|tier| tier.angle_full.to_string())
+            .collect()
+    };
+    let mark = harness_support::message_mark();
+    let accepted = ui
         .global::<TierTableModel>()
-        .invoke_offset_selected(0, "0.5".into())
+        .invoke_offset_selected("0.5".into());
+    let answer = if accepted
+        && reach("the ticked tiers are offset", WORKER, || {
+            verdicts::offset_applied(&before, &after(), 0.5)
+        })
+        .is_ok()
     {
-        pump(200);
         Ok(())
     } else {
-        let toast = toast_error(ui).unwrap_or_else(|| "no toast".to_owned());
-        Err(format!("an offset of 0.5 was refused ({toast})"))
-    }
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
+        Err(format!(
+            "an offset of 0.5 (accepted {accepted}): {before:?} became {:?} ({toast})",
+            after()
+        ))
+    };
+    editor.invoke_clear_multi_select();
+    answer
 }
 
-/// The Rotate button with one tooth: the call answers `true`.
+/// The Rotate button with one tooth: every position of tier 0 stands one tooth further.
 fn rotate_tier(ui: &MainWindow) -> Result<(), String> {
-    clear_toast(ui);
-    if ui
+    let before = tier0_positions::<f32>(ui)?;
+    let gear = ui.global::<EditorModel>().get_gear_teeth().unsigned_abs();
+    let mark = harness_support::message_mark();
+    let accepted = ui
         .global::<TierTableModel>()
-        .invoke_rotate_tier(0, "1".into(), 1)
+        .invoke_rotate_tier(0, "1".into(), 1);
+    let after = || tier0_positions::<f32>(ui).unwrap_or_default();
+    if accepted
+        && reach("tier 0 is rotated", WORKER, || {
+            let now = after();
+            now != before && verdicts::rotation_applied(&before, &now, 1.0, gear)
+        })
+        .is_ok()
     {
-        pump(200);
         Ok(())
     } else {
-        let toast = toast_error(ui).unwrap_or_else(|| "no toast".to_owned());
-        Err(format!("rotating tier 0 by 1 tooth was refused ({toast})"))
-    }
-}
-
-/// Removes the first index-wheel member of tier 0 (a position the tier really has): no
-/// "out of range" refusal.
-fn facet_remove(ui: &MainWindow) -> Result<(), String> {
-    let (_, indices) = first_tier(ui)?;
-    let position: f32 = indices
-        .split(',')
-        .next()
-        .and_then(|first| first.trim().parse().ok())
-        .ok_or_else(|| format!("tier 0 indices {indices:?} hold no position"))?;
-    clear_toast(ui);
-    ui.global::<EditorModel>().invoke_facet_remove(0, position);
-    pump(300);
-    match toast_error(ui) {
-        Some(message) if message.contains("out of range") => Err(format!(
-            "removing position {position} of tier 0 was refused: {message}"
-        )),
-        _ => Ok(()),
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
+        Err(format!(
+            "rotating tier 0 by 1 tooth (accepted {accepted}): {before:?} became {:?} ({toast})",
+            after()
+        ))
     }
 }
 
@@ -509,7 +572,7 @@ fn add_still_jobs(ui: &MainWindow) -> Result<(), String> {
         .map_err(|e| format!("no working directory: {e}"))?
         .join("harness_queue_exports");
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    clear_toast(ui);
+    let mark = harness_support::message_mark();
     harness_support::clear_picker_answers();
     harness_support::queue_picker_path(dir);
     jobs.invoke_add_still_jobs(1920, 1080, 64, 0, 0, 2);
@@ -518,7 +581,7 @@ fn add_still_jobs(ui: &MainWindow) -> Result<(), String> {
     }) {
         Ok(())
     } else {
-        let toast = toast_error(ui).unwrap_or_else(|| "no toast".to_owned());
+        let toast = toast_error(mark).unwrap_or_else(|| "no toast".to_owned());
         Err(format!("the queue still lists {before} job(s) ({toast})"))
     }
 }
@@ -554,13 +617,14 @@ fn tier_name_taken(ui: &MainWindow) -> Result<(), String> {
     Ok(())
 }
 
-/// A pan drag of 40 logical pixels to the right moves the stone right of the centre.
+/// A pan drag of 40 logical pixels to the right moves the picture right of where it was, and
+/// not up or down.
 fn camera_pan_moves_the_stone(ui: &MainWindow) -> Result<(), String> {
     let before = harness_support::camera_pan();
     ui.global::<ViewportModel>().invoke_camera_pan(40.0, 0.0);
     pump(100);
     let after = harness_support::camera_pan();
-    if after[0] > 0.0 {
+    if panned_right(before, after) {
         Ok(())
     } else {
         Err(format!(
@@ -569,61 +633,95 @@ fn camera_pan_moves_the_stone(ui: &MainWindow) -> Result<(), String> {
     }
 }
 
-// The cancel callbacks: nothing is running, so nothing may change.
-
-fn solve_cancel(ui: &MainWindow) -> Result<(), String> {
-    leaves_state_alone(ui, || ui.global::<EditorModel>().invoke_solve_cancel())
+/// "Copy Step" on a list of one row puts that row's text on the clipboard.
+fn copy_row_of_copies_its_row(ui: &MainWindow) -> Result<(), String> {
+    let rows = slint::ModelRc::new(slint::VecModel::from(vec![AngleItem {
+        code: "P1".into(),
+        ..AngleItem::default()
+    }]));
+    let _ = harness_support::take_clipboard_writes();
+    ui.global::<CuttingTableModel>().invoke_copy_row_of(rows, 0);
+    let mut copies = Vec::new();
+    let captured = wait_until(Duration::from_secs(3), || {
+        copies.extend(harness_support::take_clipboard_writes());
+        !copies.is_empty()
+    });
+    if captured && copies.iter().any(|text| text.starts_with("Facet: P1")) {
+        Ok(())
+    } else {
+        Err(format!(
+            "copying row 0 did not copy the row it was given ({} text(s) captured)",
+            copies.len()
+        ))
+    }
 }
 
-fn cancel_export(ui: &MainWindow) -> Result<(), String> {
-    leaves_state_alone(ui, || ui.global::<ExportModel>().invoke_cancel_export())
+/// "Show in Folder" after a save opens the folder of the saved file. The button exists only once
+/// something was saved, so the path is set here, to a file in the working directory.
+fn reveal_last_saved_path(ui: &MainWindow) -> Result<(), String> {
+    let dir = std::env::current_dir().map_err(|e| format!("no working directory: {e}"))?;
+    let saved = dir.join("saved.psdd");
+    let editor = ui.global::<EditorModel>();
+    editor.set_last_saved_path(saved.to_string_lossy().as_ref().into());
+    let _ = harness_support::take_opened();
+    editor.invoke_reveal_last_saved_path();
+    opened_exactly(&dir)
 }
 
-fn drag_cancel(ui: &MainWindow) -> Result<(), String> {
-    leaves_state_alone(ui, || ui.global::<ManipulateModel>().invoke_drag_cancel())
+/// Open Exports Folder with a folder of the working directory opens that folder.
+fn open_exports_folder(ui: &MainWindow) -> Result<(), String> {
+    let dir = std::env::current_dir()
+        .map_err(|e| format!("no working directory: {e}"))?
+        .join("harness_exports");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let _ = harness_support::take_opened();
+    ui.global::<ExportModel>()
+        .invoke_open_exports_folder(dir.to_string_lossy().as_ref().into());
+    opened_exactly(&dir)
 }
 
-fn slice_cancel(ui: &MainWindow) -> Result<(), String> {
-    leaves_state_alone(ui, || ui.global::<ManipulateModel>().invoke_slice_cancel())
-}
-
-fn sweep_cancel(ui: &MainWindow) -> Result<(), String> {
-    leaves_state_alone(ui, || ui.global::<SweepModel>().invoke_cancel())
-}
-
-fn cancel_video_export(ui: &MainWindow) -> Result<(), String> {
-    leaves_state_alone(ui, || {
-        ui.global::<TiltVideoExportModel>()
-            .invoke_cancel_video_export();
-    })
-}
-
-fn cancel_optimize(ui: &MainWindow) -> Result<(), String> {
-    leaves_state_alone(ui, || ui.global::<RetargetModel>().invoke_cancel_optimize())
+/// Waits until a target was opened, which must be `folder` and nothing else.
+fn opened_exactly(folder: &std::path::Path) -> Result<(), String> {
+    let mut opened = Vec::new();
+    let _arrived = wait_until(Duration::from_secs(3), || {
+        opened.extend(harness_support::take_opened());
+        !opened.is_empty()
+    });
+    if opened.len() == 1 && std::path::Path::new(&opened[0]) == folder {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected {} to be opened, got {opened:?}",
+            folder.display()
+        ))
+    }
 }
 
 const EDITOR_CHECKED: &[Row] = checked_rows!(Editor, true;
     EditorModel.inline_set_angle => inline_set_angle;
     EditorModel.generate_step_series => generate_step_series;
     RelationModel.generate_step_series_linked => generate_step_series_linked;
-    EditorModel.apply_preform => apply_preform;
-    EditorModel.apply_preform_y_offset => apply_preform_y_offset;
+    EditorModel.commit_preform => commit_preform;
     EditorModel.apply_symmetry => apply_symmetry;
-    EditorModel.apply_design_meta => apply_design_meta;
+    EditorModel.commit_design_title => commit_design_title;
     RenderJobsModel.add_still_jobs => add_still_jobs;
     EditorModel.tier_name_taken => tier_name_taken;
     TierTableModel.add_facet => add_facet;
     TierTableModel.offset_selected => offset_selected;
     TierTableModel.rotate_tier => rotate_tier;
     EditorModel.facet_remove => facet_remove;
+    CuttingTableModel.copy_row_of => copy_row_of_copies_its_row;
+    EditorModel.reveal_last_saved_path => reveal_last_saved_path;
+    ExportModel.open_exports_folder => open_exports_folder;
+    DesignSettingsModel.gear_offset_degrees => gear_offset_degrees;
+    PathsModel.grid_shape_changed => grid_shape_changed;
+    PathsModel.open_gallery => paths_open_gallery;
+    PathsModel.pop_out => paths_pop_out;
+    PathsModel.dock => paths_dock;
+    RawTextModel.open => raw_text_open;
+    RawTextModel.close => raw_text_close;
     ViewportModel.camera_pan => camera_pan_moves_the_stone;
-    EditorModel.solve_cancel => solve_cancel;
-    ExportModel.cancel_export => cancel_export;
-    ManipulateModel.drag_cancel => drag_cancel;
-    ManipulateModel.slice_cancel => slice_cancel;
-    SweepModel.cancel => sweep_cancel;
-    TiltVideoExportModel.cancel_video_export => cancel_video_export;
-    RetargetModel.cancel_optimize => cancel_optimize;
+    ViewportModel.copy_metrics => copy_metrics::copy_current_metrics;
 );
 
 /// Every checked row, in run order.

@@ -8,50 +8,69 @@
 //! - after Back a step whose goal still holds stays on screen (`revisiting`) instead of moving
 //!   on by itself after the short "Done" moment.
 //!
-//! The Slint tree cannot be run in a test, so this reads the sources as text, like
-//! `guide_highlights.rs` and `theme_tokens.rs`.
+//! The UI harness plays the lessons in the real window. This file holds the wiring that a
+//! harness run cannot tell apart: which function a way into a step calls. It reads the Slint
+//! tree, like `tests/rules/guide_hooks.rs`, so a comment satisfies nothing.
 
-use std::{fs, path::Path};
+use pleochroma_cut_test_support::app_source::{folded_tree, source};
+use pleochroma_rules::{SlintTree, SourceText, flat};
 
-/// The text of `relative` (a path under this crate).
-fn read(relative: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
-    fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+fn tree(path: &str) -> SlintTree {
+    folded_tree(&source(path))
 }
 
-/// The text between the braces that follow the first `header` in `source`.
-fn body_of<'a>(source: &'a str, header: &str) -> &'a str {
-    let start = source
-        .find(header)
-        .unwrap_or_else(|| panic!("no `{header}` in the source"));
-    let open = start
-        + source[start..]
-            .find('{')
-            .unwrap_or_else(|| panic!("`{header}` has no body"));
-    let mut depth = 0_usize;
-    for (offset, ch) in source[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &source[open + 1..open + offset];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("`{header}` is never closed");
+/// The flat text of the only handler called `name` (written with `-`).
+///
+/// # Panics
+///
+/// Panics with the name when there is no such handler or more than one.
+fn handler(tree: &SlintTree, name: &str) -> String {
+    let found: Vec<usize> = tree
+        .blocks()
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| block.handler && block.name == name)
+        .map(|(id, _)| id)
+        .collect();
+    let [id] = found[..] else {
+        panic!("{} handlers called `{name}`, wanted one", found.len());
+    };
+    flat(tree.text(id))
+}
+
+fn component(tree: &SlintTree, name: &str) -> usize {
+    tree.blocks()
+        .iter()
+        .position(|block| block.component.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("no component {name}"))
+}
+
+/// Whether the block `id` has a handler `name` of its own whose text holds `call`.
+fn has_handler(tree: &SlintTree, id: usize, name: &str, call: &str) -> bool {
+    tree.descendants(id).into_iter().any(|child| {
+        let block = &tree.blocks()[child];
+        block.parent == Some(id)
+            && block.handler
+            && block.name == name
+            && tree.text(child).contains(call)
+    })
+}
+
+/// The value of the binding `name` of the block `id`, on one line.
+fn bound(tree: &SlintTree, id: usize, name: &str) -> Option<String> {
+    tree.bindings(id)
+        .into_iter()
+        .find(|binding| binding.name == name)
+        .map(|binding| flat(&binding.value))
 }
 
 #[test]
 fn every_way_into_a_step_fires_step_entered() {
-    let guide = read("ui/models/guide.slint");
-    for header in ["begin => {", "next => {", "back => {"] {
+    let guide = tree("ui/models/guide.slint");
+    for name in ["begin", "next", "back"] {
         assert!(
-            body_of(&guide, header).contains("root.step_entered();"),
-            "`{header}` does not call root.step_entered(): the step it lands on would not \
+            handler(&guide, name).contains("root.step-entered();"),
+            "`{name}` does not call root.step_entered(): the step it lands on would not \
              clear its events, hold the original of a Build lesson or re-check its goal"
         );
     }
@@ -59,79 +78,120 @@ fn every_way_into_a_step_fires_step_entered() {
 
 #[test]
 fn back_marks_the_step_as_revisited_and_going_forward_clears_it() {
-    let guide = read("ui/models/guide.slint");
-    assert!(body_of(&guide, "back => {").contains("root.revisiting = true;"));
-    for header in ["begin => {", "next => {", "close => {"] {
+    let guide = tree("ui/models/guide.slint");
+    assert!(handler(&guide, "back").contains("root.revisiting = true;"));
+    for name in ["begin", "next", "close"] {
         assert!(
-            body_of(&guide, header).contains("root.revisiting = false;"),
-            "`{header}` leaves the guide marked as revisiting"
+            handler(&guide, name).contains("root.revisiting = false;"),
+            "`{name}` leaves the guide marked as revisiting"
         );
     }
 }
 
 #[test]
 fn a_revisited_step_does_not_advance_by_itself_and_offers_next() {
-    let panel = read("ui/components/guide_panel.slint");
-    let overlay = body_of(&panel, "export component GuideOverlayLayer");
-    let advance_timer = body_of(overlay, "Timer {");
-    let running = advance_timer
-        .split(';')
-        .find_map(|statement| statement.trim().strip_prefix("running:"))
+    let panel = tree("ui/components/guide_panel.slint");
+    let overlay = component(&panel, "GuideOverlayLayer");
+    let timers: Vec<usize> = panel
+        .descendants(overlay)
+        .into_iter()
+        .filter(|&id| {
+            panel.blocks()[id].kind == "Timer"
+                && has_handler(&panel, id, "triggered", "GuideModel.complete-advance();")
+        })
+        .collect();
+    assert_eq!(timers.len(), 1, "exactly one advance timer");
+    let running = bound(&panel, timers[0], "running")
         .expect("the advance timer must have a running condition");
     // Extra AND guards (such as the recorder's presentation hold) may join these.
     let guards: Vec<_> = running.split("&&").map(str::trim).collect();
     for required in [
-        "GuideModel.step_done",
+        "GuideModel.step-done",
         "!GuideModel.revisiting",
-        "!GuideModel.presentation_hold",
+        "!GuideModel.presentation-hold",
     ] {
         assert!(
             guards.contains(&required),
             "advance timer is missing {required}"
         );
     }
-    assert!(advance_timer.contains("GuideModel.complete_advance();"));
+    let next = next_button(&panel);
+    let enabled = bound(&panel, next, "enabled").expect("the Next button's enabled");
     assert!(
-        panel.contains("enabled: (!GuideModel.step_done || GuideModel.revisiting)"),
-        "the Next button must stay usable on a revisited step that is done"
+        enabled.contains("(!GuideModel.step-done || GuideModel.revisiting)"),
+        "the Next button must stay usable on a revisited step that is done: {enabled}"
     );
-    assert!(panel.contains("text: GuideModel.offers_next ?"));
+    let guide_panel = component(&panel, "GuidePanel");
+    assert!(
+        panel.descendants(guide_panel).into_iter().any(|id| {
+            bound(&panel, id, "text")
+                .is_some_and(|text| text.starts_with("GuideModel.offers-next ?"))
+        }),
+        "the Next button's text follows offers_next"
+    );
+}
+
+/// The block whose own `clicked` handler presses on to the next step.
+fn next_button(panel: &SlintTree) -> usize {
+    (0..panel.blocks().len())
+        .find(|&id| has_handler(panel, id, "clicked", "GuideModel.go-on();"))
+        .expect("the Next button")
 }
 
 /// Next on an unfinished step performs it where the app can (`perform`), and the button waits
 /// while the recipe runs. Only a step the app cannot perform keeps the plain "Skip step".
 #[test]
 fn next_on_an_unfinished_step_performs_it_and_waits_for_the_result() {
-    let guide = read("ui/models/guide.slint");
-    let press = body_of(&guide, "go_on => {");
-    assert!(press.contains("root.perform(root.step_index);"));
-    assert!(press.contains("root.perform_busy = true;"));
+    let guide = tree("ui/models/guide.slint");
+    let press = handler(&guide, "go-on");
+    assert!(press.contains("root.perform(root.step-index);"));
+    assert!(press.contains("root.perform-busy = true;"));
     assert!(
         press.contains("root.next();"),
         "a step without a recipe still skips"
     );
-    for header in ["begin => {", "next => {", "back => {", "close => {"] {
+    for name in ["begin", "next", "back", "close"] {
         assert!(
-            body_of(&guide, header).contains("root.reset_perform();"),
-            "`{header}` leaves a recipe's progress behind for the next step"
+            handler(&guide, name).contains("root.reset-perform();"),
+            "`{name}` leaves a recipe's progress behind for the next step"
         );
     }
-    let panel = read("ui/components/guide_panel.slint");
-    assert!(panel.contains("clicked => { GuideModel.go_on(); }"));
-    assert!(panel.contains("&& !GuideModel.perform_busy;"));
+    let panel = tree("ui/components/guide_panel.slint");
+    let next = next_button(&panel);
+    let enabled = bound(&panel, next, "enabled").expect("the Next button's enabled");
+    assert!(enabled.contains("!GuideModel.perform-busy"), "{enabled}");
+    let overlay = component(&panel, "GuideOverlayLayer");
     assert!(
-        panel.contains("running: GuideModel.perform_busy;"),
+        panel.descendants(overlay).into_iter().any(|id| {
+            panel.blocks()[id].kind == "Timer"
+                && bound(&panel, id, "running").as_deref() == Some("GuideModel.perform-busy")
+        }),
         "the overlay layer ticks while a recipe waits for its goal"
     );
 }
 
+fn sample(text: &str) -> SlintTree {
+    folded_tree(&SourceText::new("sample.slint", text).unwrap_or_else(|| panic!("read sample")))
+}
+
+/// A call that a line or block comment mentions does not satisfy the navigation checks.
 #[test]
-fn the_body_finder_reads_nested_braces() {
-    let source =
-        "callback a();\n    a => {\n        if x { y(); }\n        z();\n    }\n    b => { w(); }";
-    assert_eq!(
-        body_of(source, "a => {").trim(),
-        "if x { y(); }\n        z();"
+fn a_commented_out_step_entered_call_is_not_a_binding() {
+    let tree = sample(
+        "component G { back => {\n// root.step_entered();\n/* root.step_entered(); */\n\
+         if root.x { root.go_on(); } } }",
     );
-    assert_eq!(body_of(source, "b => {").trim(), "w();");
+    assert_eq!(handler(&tree, "back"), "if root.x { root.go-on(); }");
+}
+
+#[test]
+#[should_panic(expected = "back")]
+fn a_missing_handler_fails_by_name() {
+    let _ = handler(&sample("component G { next => { } }"), "back");
+}
+
+#[test]
+#[should_panic(expected = "back")]
+fn a_handler_that_stands_twice_fails_by_name() {
+    let _ = handler(&sample("component G { back => { } back => { } }"), "back");
 }

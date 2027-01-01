@@ -1,0 +1,29 @@
+// The units of the Color Pattern dialog.
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { PatternSlider } from "../../../ui/editor/color_pattern/parts.slint";
+import { PatternParamRow } from "../../../ui/editor/color_pattern/model.slint";
+import { PatternLayers } from "../../../ui/editor/color_pattern/layers.slint";
+
+export component WebSliderUnit inherits Window {
+    width: 400px; height: 120px; default-font-family: "FixedTestFont";
+    in property <[PatternParamRow]> rows;
+    callback moved(int, float);
+    for row[i] in root.rows: PatternSlider {
+        x: 0px; y: i * 28px; width: 400px;
+        label: row.label; hint: row.hint; enabled: row.enabled;
+        minimum: row.min; maximum: row.max; step: row.step;
+        value: row.value; value_text: row.text;
+        moved(v) => { root.moved(i, v); }
+    }
+}
+
+export component WebLayersUnit inherits Window {
+    width: 400px; height: 720px; default-font-family: "FixedTestFont";
+    callback window_key(string);
+    base := KeyboardSurface {
+        init => { self.focus(); }
+        key-pressed(event) => { root.window_key(event.text); return accept; }
+        KeyboardWatch { at_rest: base.has-focus; }
+        layers := PatternLayers { x: 0px; y: 0px; width: 368px; height: 700px; }
+    }
+}

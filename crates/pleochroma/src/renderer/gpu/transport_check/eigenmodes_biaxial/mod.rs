@@ -1,8 +1,9 @@
 //! `optics::birefringence::BiaxialIndicatrix` GPU port -- the genuinely biaxial
 //! (three-distinct-principal-index) generalization of the uniaxial machinery
 //! `eigenmodes_uniaxial` checks. Every case bank here is compared against the REAL CPU
-//! `BiaxialIndicatrix` methods, built via `BiaxialIndicatrix::from_gamma_axis` (never a
-//! hand-written parallel reimplementation) -- see `shaders/transport_physics.wgsl`'s own
+//! `BiaxialIndicatrix` methods, built via `BiaxialIndicatrix::from_gamma_axis` (the gamma-only
+//! completion) or `BiaxialIndicatrix::from_oriented_frame` (the turned alpha frames), never a
+//! hand-written parallel reimplementation -- see `shaders/transport_physics.wgsl`'s own
 //! biaxial section for the WGSL port these exercise.
 //!
 //! Split into one file per case bank: [`wave_indices`], [`eigen_polarization`],
@@ -11,16 +12,21 @@
 //! band set, through the megakernel's own hoist), and [`curves`] (the per-wavelength principal
 //! indices of a material with per-axis curves). This file keeps only the fixtures every
 //! bank shares: [`biaxial_test_indicatrices`] and the
-//! [`biaxial_test_directions`]/[`biaxial_test_directions_index_stable`] direction sweeps.
+//! [`biaxial_test_directions_in_frame`] direction sweep.
 
 use glam::Vec3;
 
-use crate::optics::{birefringence::BiaxialIndicatrix, materials::GemMaterial};
+use crate::optics::{
+    birefringence::{BiaxialIndicatrix, alpha_axis_from_turn},
+    materials::GemMaterial,
+};
 
 mod assigned_mode_alpha;
 mod curves;
 mod eigen_polarization;
 mod mode_poynting;
+#[cfg(test)]
+mod required_cases;
 mod resolve_entry_mode;
 mod uniaxial_absorption;
 mod wave_indices;
@@ -65,6 +71,8 @@ fn biaxial_test_indicatrices() -> Vec<(&'static str, f32, f32, f32, Vec3)> {
         1.75,
         Vec3::new(0.35, 0.82, -0.45).normalize(),
     ));
+    out.push(("cancelled row cross", 1.5, 1.6, 1.7, Vec3::X));
+    out.push(("repeated alpha and beta", 1.5, 1.5, 1.7, Vec3::Z));
     out
 }
 
@@ -85,60 +93,66 @@ fn biaxial_test_directions_unfiltered(gamma_axis: Vec3) -> Vec<Vec3> {
     ]
 }
 
-/// Like [`biaxial_test_directions_unfiltered`], but drops directions that land essentially
-/// on one of the material's two optic axes, where the slow and fast indices coincide.
-///
-/// The threshold is tiny (relative mode separation 1e-4). A real gem's birefringence is only
-/// a few thousandths of its mean index, so a larger threshold would leave almost no
-/// directions. This drops only directions sitting on a true optic axis.
 fn biaxial_test_directions(n_alpha: f32, n_beta: f32, n_gamma: f32, gamma_axis: Vec3) -> Vec<Vec3> {
-    biaxial_test_directions_filtered(n_alpha, n_beta, n_gamma, gamma_axis, None, 1e-4)
+    biaxial_test_directions_in_frame((n_alpha, n_beta, n_gamma), gamma_axis, None)
 }
 
-/// Stricter filter for `wave_indices`, which loses precision near the two optic axes.
-///
-/// The discriminant cancels there. See [`biaxial_test_directions`] for the looser filter the
-/// other banks use. The threshold is a quarter of the material's own total separation
-/// (`(n_gamma - n_alpha) / n_beta`), at most 2 %: the synthetic indicatrix keeps 2 %, while a
-/// real gem, whose whole separation is below 1 %, keeps the directions that are as far from an
-/// optic axis as the synthetic ones are.
-///
-/// `alpha_axis` is the frame the cases are evaluated in (`None`: the gamma-only
-/// completion). Turning alpha about gamma moves the optic axes, so the filter has to see
-/// the same frame as the comparison.
-fn biaxial_test_directions_index_stable(
-    n_alpha: f32,
-    n_beta: f32,
-    n_gamma: f32,
-    gamma_axis: Vec3,
-    alpha_axis: Option<Vec3>,
-) -> Vec<Vec3> {
-    let min_relative_mode_separation = (0.25 * (n_gamma - n_alpha) / n_beta).min(0.02);
-    biaxial_test_directions_filtered(
+/// The crystal frames every bank evaluates: the gamma-only completion (`None`), then
+/// the alpha direction turned about gamma by 90 and by 37 degrees (the full frame of
+/// `GemMaterial::alpha_axis`), which moves the optic axes and exercises `biaxial_axes` with
+/// its flag set.
+fn biaxial_test_frames(gamma_axis: Vec3) -> [Option<Vec3>; 3] {
+    [
+        None,
+        Some(alpha_axis_from_turn(gamma_axis, 90.0)),
+        Some(alpha_axis_from_turn(gamma_axis, 37.0)),
+    ]
+}
+
+/// The `.xyzw` of the shaders' `a_axis_and_flag` for `alpha_axis`: the direction and `1.0`, or
+/// all zero for the gamma-only completion.
+fn alpha_axis_flag(alpha_axis: Option<Vec3>) -> [f32; 4] {
+    alpha_axis.map_or([0.0; 4], |a| [a.x, a.y, a.z, 1.0])
+}
+
+/// The CPU indicatrix of a case: the framed constructor when `a_axis_and_flag.w` is set, else the
+/// gamma-only completion, as the shaders' `biaxial_axes` does.
+fn case_indicatrix(
+    (n_alpha, n_beta, n_gamma): (f32, f32, f32),
+    gamma_axis: [f32; 3],
+    a_axis_and_flag: [f32; 4],
+) -> BiaxialIndicatrix {
+    let alpha_axis = (a_axis_and_flag[3] > 0.5)
+        .then(|| Vec3::new(a_axis_and_flag[0], a_axis_and_flag[1], a_axis_and_flag[2]));
+    BiaxialIndicatrix::from_oriented_frame(
         n_alpha,
         n_beta,
         n_gamma,
-        gamma_axis,
+        Vec3::from_array(gamma_axis),
         alpha_axis,
-        min_relative_mode_separation,
     )
 }
 
-fn biaxial_test_directions_filtered(
-    n_alpha: f32,
-    n_beta: f32,
-    n_gamma: f32,
+/// Directions in this principal frame, including both optic axes and the
+/// principal-plane ray that cancels a row-cross construction.
+fn biaxial_test_directions_in_frame(
+    (n_alpha, n_beta, n_gamma): (f32, f32, f32),
     gamma_axis: Vec3,
     alpha_axis: Option<Vec3>,
-    min_relative_mode_separation: f32,
 ) -> Vec<Vec3> {
     let ind =
         BiaxialIndicatrix::from_oriented_frame(n_alpha, n_beta, n_gamma, gamma_axis, alpha_axis);
-    biaxial_test_directions_unfiltered(gamma_axis)
-        .into_iter()
-        .filter(|&d| {
-            let (n_slow, n_fast) = ind.wave_indices(d);
-            (n_slow - n_fast) / n_slow >= min_relative_mode_separation
-        })
-        .collect()
+    let mut dirs = biaxial_test_directions_unfiltered(gamma_axis);
+    dirs.push((ind.axes.x_axis - ind.axes.y_axis).normalize());
+    let [a, b, g] = [n_alpha, n_beta, n_gamma].map(|n| f64::from(n).powi(-2));
+    if a > g {
+        let along_alpha = ((a - b) / (a - g)).sqrt();
+        let along_gamma = ((b - g) / (a - g)).sqrt();
+        for sign in [-1.0, 1.0] {
+            let k = ind.axes.x_axis.as_dvec3() * (sign * along_alpha)
+                + ind.axes.z_axis.as_dvec3() * along_gamma;
+            dirs.push(k.as_vec3().normalize());
+        }
+    }
+    dirs
 }

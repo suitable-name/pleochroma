@@ -6,8 +6,10 @@
 //!
 //! # Flow
 //!
-//! [`confirm_discard`] runs its continuation at once when there is nothing to lose,
-//! otherwise it opens the dialog and keeps the continuation until the user chooses:
+//! [`confirm_discard`] applies typed text first; it runs its continuation at once when there
+//! is nothing to lose, neither an unsaved change nor a filled form, otherwise it opens the
+//! dialog and keeps the continuation until the user chooses. A question about a filled form
+//! alone has no Save button.
 //!
 //! - **Discard** runs it.
 //! - **Cancel** (also Escape, the close button and a click on the backdrop) drops it.
@@ -22,13 +24,14 @@
 //! continuation (the older request is cancelled).
 
 use crate::{
-    ConfirmModel,
+    AppWindow, ConfirmModel, DesignSettingsModel, InspectorModel,
     app::{
         Ctx,
         state::{DesignState, WebApp},
     },
     io,
 };
+use pleochroma_web_core::typed_forms::{FormState, Unapplied, unsaved_message};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{cell::RefCell, time::Duration};
 
@@ -64,31 +67,65 @@ fn unsaved_design_name(app: &WebApp) -> Option<String> {
         .map(DesignState::display_name)
 }
 
-/// Runs `on_ok` when there is nothing unsaved to lose, or once the user has chosen to
+/// The forms that are filled in and wait for their own button.
+fn unapplied(ui: &AppWindow) -> Unapplied {
+    let inspector = ui.global::<InspectorModel>();
+    let flat = FormState {
+        loaded: inspector.get_loaded_tier_index(),
+        dirty: inspector.get_form_dirty(),
+    };
+    let concave = FormState {
+        loaded: inspector.get_loaded_concave_index(),
+        dirty: inspector.get_concave_mode() && inspector.get_concave_dirty(),
+    };
+    let settings = ui.global::<DesignSettingsModel>();
+    Unapplied {
+        preform: inspector.get_preform_pending(),
+        // A flat draft survives behind the concave form, so both are asked.
+        new_tier: flat.new_tier_started() || concave.new_tier_started(),
+        schedule: settings.get_gear_pending() || settings.get_symmetry_pending(),
+    }
+}
+
+/// Whether a filled form would be lost with the design.
+#[must_use]
+pub fn form_waits(ctx: &Ctx) -> bool {
+    ctx.ui
+        .upgrade()
+        .is_some_and(|ui| unapplied(&ui).sentence().is_some())
+}
+
+/// Runs `on_ok` when there is nothing to lose, or once the user has chosen to
 /// discard (or save) the unsaved changes -- see the module doc comment. No `RefCell`
 /// borrow is held while it runs.
 pub fn confirm_discard(ctx: &Ctx, on_ok: impl FnOnce() + 'static) {
-    let name = unsaved_design_name(&ctx.state.borrow());
-    let Some(name) = name else {
-        on_ok();
+    // A typed text is a change the question must know of, and its Save writes it.
+    if !crate::editor::settle_typed(ctx) {
+        return;
+    }
+    let Some(ui) = ctx.ui.upgrade() else {
         return;
     };
-    let Some(ui) = ctx.ui.upgrade() else {
+    let name = unsaved_design_name(&ctx.state.borrow());
+    let Some(message) = unsaved_message(name.as_deref(), unapplied(&ui).sentence()) else {
+        on_ok();
         return;
     };
     DIALOG.with(|cell| *cell.borrow_mut() = Some(Box::new(on_ok)));
     let model = ui.global::<ConfirmModel>();
     model.set_heading("Unsaved Changes".into());
-    model.set_message(
-        format!(
-            "\"{name}\" has unsaved changes. Save them (downloads a .psdd file), \
-             discard them, or cancel?"
-        )
-        .into(),
-    );
-    model.set_primary_label("Save".into());
+    model.set_message(message.into());
+    // A form alone leaves nothing to save: an empty label hides the button.
+    model.set_primary_label(if name.is_some() { "Save" } else { "" }.into());
     model.set_secondary_label("Discard".into());
     model.set_open(true);
+}
+
+/// Whether a decision taken in the dialog is still waiting to act: the dialog is on screen,
+/// or its Save is landing and the continuation behind it has not run yet.
+#[must_use]
+pub fn decision_pending() -> bool {
+    DIALOG.with(|cell| cell.borrow().is_some()) || AFTER_SAVE.with(|cell| cell.borrow().is_some())
 }
 
 /// Opens the dialog with only a confirm button (`ok_label`, no Save) and Cancel; `on_ok`

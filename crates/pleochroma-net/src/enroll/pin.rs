@@ -17,7 +17,7 @@ use std::sync::{
 /// This is certificate PINNING, a legitimate pattern `rustls` exposes
 /// `ClientConfig::dangerous()` specifically to support -- distinct from disabling
 /// verification. All cryptographic work (chain construction, signature verification) is
-/// still delegated to `rustls`/`rustls-webpki`/`ring`; this type only selects which
+/// still delegated to `rustls`/`rustls-webpki`/`aws-lc-rs`; this type only selects which
 /// presented certificate counts as "the CA", using the token's fingerprint.
 #[derive(Debug)]
 pub(super) struct PinnedCaVerifier {
@@ -40,7 +40,7 @@ impl PinnedCaVerifier {
     ) -> Self {
         Self {
             expected_ca_fingerprint,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: crate::tls::crypto_provider(),
             ca_mismatch,
         }
     }
@@ -82,15 +82,18 @@ impl ServerCertVerifier for PinnedCaVerifier {
                 "the pinned CA certificate is not usable as a trust anchor: {e}"
             ))
         })?;
-        let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|e| {
-                RustlsError::General(format!("failed to build a verifier for the pinned CA: {e}"))
-            })?;
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&self.provider),
+        )
+        .build()
+        .map_err(|e| {
+            RustlsError::General(format!("failed to build a verifier for the pinned CA: {e}"))
+        })?;
 
-        // The coordinator's fixed name first: a certificate issued since 0.12.0 carries it,
-        // so an address change never breaks pairing. A certificate without it (not migrated
-        // yet) is checked against the dialed name, as before.
+        // The coordinator's fixed name first: a certificate that carries it keeps pairing
+        // across an address change. A certificate without it is checked against the dialed
+        // name.
         let fixed = ServerName::try_from(crate::tls::COORDINATOR_TLS_NAME)
             .map_err(|e| RustlsError::General(format!("invalid coordinator TLS name: {e}")))?
             .to_owned();
@@ -173,6 +176,8 @@ mod tests {
         )
     }
 
+    /// the in-crate tests of `PinnedCaVerifier` (right CA, wrong CA with the mismatch
+    /// flag, a certificate without the fixed name, an expired leaf) start here.
     #[test]
     fn the_pinned_ca_and_the_fixed_name_verify_whatever_address_was_dialed() {
         let ca = TestCa::new("pinned ca");
@@ -182,7 +187,8 @@ mod tests {
         assert!(!flag.load(Ordering::SeqCst));
     }
 
-    /// A certificate from before the fixed name was added is checked against the dialed name.
+    /// a certificate without the fixed name is checked against the dialed
+    /// name.
     #[test]
     fn a_certificate_without_the_fixed_name_falls_back_to_the_dialed_name() {
         let ca = TestCa::new("pinned ca");
@@ -206,6 +212,7 @@ mod tests {
         );
     }
 
+    /// a chain from another CA sets the mismatch flag and is refused.
     #[test]
     fn a_chain_without_the_pinned_ca_sets_the_mismatch_flag_and_is_refused() {
         let pinned = TestCa::new("pinned ca");
@@ -229,6 +236,7 @@ mod tests {
         );
     }
 
+    /// an expired leaf is refused, and that is not a CA mismatch.
     #[test]
     fn an_expired_leaf_is_refused_without_the_mismatch_flag() {
         let ca = TestCa::new("pinned ca");

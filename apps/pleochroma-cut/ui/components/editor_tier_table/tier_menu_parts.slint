@@ -1,47 +1,11 @@
 import { Theme } from "../../theme.slint";
 import { KitIcon } from "../kit/icons.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// Parts of the tier list's popup menus (a row's "..." menu, Add Tier, the list menu). Each item is
-// a button for a screen reader and the lesson routes: `label` is its accessible name (the name the
-// control had before it moved into a menu), `text` what is drawn.
+// The row of the merge partners in the tier builder's window: a button for a screen reader and
+// the lesson routes. `label` is its accessible name, `text` what is drawn.
 
-// The popup's surface.
-export component TierMenuSurface inherits Rectangle {
-    background: Theme.popup-surface;
-    border-radius: Theme.radius-md;
-    border-width: 1px;
-    border-color: Theme.border-dialog;
-}
-
-// A small muted heading inside a menu.
-export component TierMenuCaption inherits Rectangle {
-    in property <string> text;
-    height: 22px;
-    Text {
-        x: 10px;
-        width: parent.width - 20px;
-        height: parent.height;
-        text: root.text;
-        font-size: 10px;
-        font-weight: 700;
-        color: Theme.text-muted;
-        vertical-alignment: center;
-        accessible-role: AccessibleRole.text;
-    }
-}
-
-export component TierMenuSeparator inherits Rectangle {
-    height: 9px;
-    Rectangle {
-        x: 8px;
-        y: 4px;
-        width: parent.width - 16px;
-        height: 1px;
-        background: Theme.border-subtle;
-    }
-}
-
-// One menu item.
+// One row.
 export component TierMenuItem inherits Rectangle {
     in property <string> text;
     // The accessible name; the text when empty.
@@ -73,10 +37,10 @@ export component TierMenuItem inherits Rectangle {
         }
     }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     item_focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.activated();
                 return accept;
@@ -114,4 +78,5 @@ export component TierMenuItem inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.activated(); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }

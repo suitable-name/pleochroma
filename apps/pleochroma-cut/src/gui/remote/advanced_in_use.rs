@@ -1,10 +1,11 @@
 //! The "Some advanced settings are in use" note of the remote coordinator dialog.
 //!
 //! Simple mode leaves the stream tuning out of that dialog: the live-stream mode, the update
-//! cadence, the preview scale, the default export transfer and the number of remote lanes a
-//! batch keeps busy. Name, address, certificate folder, the connection test and the library
-//! switch stay. A hidden control keeps its value and still applies, so while Simple mode is on
-//! the dialog says so when any of them is off its default ("Switch to Advanced to see them"),
+//! cadence, the preview scale, the default export transfer, the number of remote lanes, when
+//! the cutter chose one, and the number of pictures per preview request. Name, address,
+//! certificate folder, the connection test and the library switch stay. A hidden control keeps
+//! its value and still applies, so while Simple mode is on the dialog says so when any of them
+//! is off its default ("Switch to Advanced to see them"),
 //! instead of leaving a remote slower or chattier for a reason nobody can see.
 //!
 //! The decision is [`HiddenRemoteSettings::in_use`], a pure comparison with the defaults a new
@@ -14,7 +15,10 @@
 //! (`WorkerSettings::default()`, `AppSettings::default()`), so a changed default cannot leave the
 //! note wrong.
 
-use crate::{MainWindow, RemoteWorkerModel};
+use crate::{
+    HiddenRemoteValues, MainWindow, RemoteWorkerModel,
+    settings::model::DEFAULT_REMOTE_PREVIEW_BATCH_SIZE,
+};
 use slint::ComponentHandle;
 
 /// The "Custom" preview scale, the only choice that carries a percentage.
@@ -23,7 +27,8 @@ const CUSTOM_PREVIEW_SCALE_INDEX: i32 = 3;
 /// What the controls Simple mode hides hold, as the dialog sends them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HiddenRemoteSettings {
-    /// Live stream: 0 progressive (the default), 1 final only.
+    /// Live transfer: 0 progressive full data (the default), 1 full data when finished, 2 final
+    /// picture (`worker_settings::merged_live_transfer_index`).
     pub transfer_mode_index: i32,
     /// Milliseconds between updated pictures.
     pub cadence_ms: i32,
@@ -33,8 +38,11 @@ pub struct HiddenRemoteSettings {
     pub preview_scale_percent: i32,
     /// Default export transfer: 0 full data (the default), 1 final picture only.
     pub export_transfer_index: i32,
-    /// How many pictures a catalogue batch keeps in flight on the remote.
-    pub batch_lanes: i32,
+    /// Whether the cutter chose how many pictures or designs a library batch keeps on the
+    /// coordinator, whatever the number.
+    pub batch_lanes_chosen: bool,
+    /// How many pictures one preview request carries.
+    pub preview_batch_size: i32,
 }
 
 impl HiddenRemoteSettings {
@@ -45,7 +53,8 @@ impl HiddenRemoteSettings {
         preview_scale_index: 2,
         preview_scale_percent: 50,
         export_transfer_index: 0,
-        batch_lanes: 4,
+        batch_lanes_chosen: false,
+        preview_batch_size: DEFAULT_REMOTE_PREVIEW_BATCH_SIZE.cast_signed(),
     };
 
     /// Whether any hidden setting is off its default. The custom percentage only counts while
@@ -59,30 +68,29 @@ impl HiddenRemoteSettings {
             || self.preview_scale_index != Self::DEFAULT.preview_scale_index
             || custom_percent_differs
             || self.export_transfer_index != Self::DEFAULT.export_transfer_index
-            || self.batch_lanes != Self::DEFAULT.batch_lanes
+            || self.batch_lanes_chosen
+            || self.preview_batch_size != Self::DEFAULT.preview_batch_size
+    }
+}
+
+impl From<HiddenRemoteValues> for HiddenRemoteSettings {
+    fn from(values: HiddenRemoteValues) -> Self {
+        Self {
+            transfer_mode_index: values.transfer_mode_index,
+            cadence_ms: values.cadence_ms,
+            preview_scale_index: values.preview_scale_index,
+            preview_scale_percent: values.preview_scale_percent,
+            export_transfer_index: values.export_transfer_index,
+            batch_lanes_chosen: values.batch_lanes_chosen,
+            preview_batch_size: values.preview_batch_size,
+        }
     }
 }
 
 /// Answers `RemoteWorkerModel.advanced_in_use`, the pure callback behind the dialog's note.
 pub(super) fn setup_advanced_in_use_callback(ui: &MainWindow) {
-    ui.global::<RemoteWorkerModel>().on_advanced_in_use(
-        |transfer_mode_index,
-         cadence_ms,
-         preview_scale_index,
-         preview_scale_percent,
-         export_transfer_index,
-         batch_lanes| {
-            HiddenRemoteSettings {
-                transfer_mode_index,
-                cadence_ms,
-                preview_scale_index,
-                preview_scale_percent,
-                export_transfer_index,
-                batch_lanes,
-            }
-            .in_use()
-        },
-    );
+    ui.global::<RemoteWorkerModel>()
+        .on_advanced_in_use(|values| HiddenRemoteSettings::from(values).in_use());
 }
 
 #[cfg(test)]
@@ -90,7 +98,7 @@ mod tests {
     use super::*;
     use crate::{
         gui::remote::worker_settings::to_worker_item,
-        settings::{RemoteEndpoint, model::AppSettings},
+        settings::{LiveTransfer, RemoteEndpoint, model::AppSettings},
     };
 
     const DEFAULT: HiddenRemoteSettings = HiddenRemoteSettings::DEFAULT;
@@ -125,7 +133,15 @@ mod tests {
                 ..DEFAULT
             },
             HiddenRemoteSettings {
-                batch_lanes: 8,
+                preview_batch_size: 11,
+                ..DEFAULT
+            },
+            HiddenRemoteSettings {
+                preview_batch_size: 1,
+                ..DEFAULT
+            },
+            HiddenRemoteSettings {
+                batch_lanes_chosen: true,
                 ..DEFAULT
             },
         ];
@@ -143,6 +159,22 @@ mod tests {
         assert!(!settings.in_use());
     }
 
+    #[test]
+    fn every_live_transfer_but_the_first_counts_as_in_use() {
+        for (transfer_mode_index, used) in [(0, false), (1, true), (2, true)] {
+            let settings = HiddenRemoteSettings {
+                transfer_mode_index,
+                ..DEFAULT
+            };
+            assert_eq!(settings.in_use(), used, "{transfer_mode_index}");
+        }
+        let item = to_worker_item(&RemoteEndpoint {
+            live_transfer: LiveTransfer::FinalPicture,
+            ..RemoteEndpoint::default()
+        });
+        assert_eq!(item.transfer_mode_index, 2);
+    }
+
     /// The numbers above are the form's and the settings file's, copied: they must be what a
     /// new endpoint holds, or the note would show on every open (or never).
     #[test]
@@ -154,8 +186,14 @@ mod tests {
         assert_eq!(item.preview_scale_percent, DEFAULT.preview_scale_percent);
         assert_eq!(item.export_transfer_index, DEFAULT.export_transfer_index);
         assert_eq!(
-            i64::from(AppSettings::default().remote_batch_lanes),
-            i64::from(DEFAULT.batch_lanes)
+            i64::from(AppSettings::default().remote_preview_batch_size),
+            i64::from(DEFAULT.preview_batch_size)
+        );
+        assert_eq!(
+            AppSettings::default()
+                .remote_flags
+                .remote_batch_lanes_user_set,
+            DEFAULT.batch_lanes_chosen
         );
     }
 }

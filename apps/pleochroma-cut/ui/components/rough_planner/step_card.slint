@@ -1,5 +1,6 @@
 import { Theme } from "../../theme.slint";
 import { KitIcon, KitIcons } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One step of the left column. The header (52 px) holds a number circle that turns into a check
 // when the step is done (or into a red dot when it has an error), the title with "optional", and
@@ -15,6 +16,9 @@ export component StepCard inherits Rectangle {
     in property <bool> open;
     in property <bool> optional: false;
     callback toggled();
+    // The header was clicked with the pointer: the window takes the keyboard, since the field
+    // that held it may fold away with its step and the shortcuts would reach nothing.
+    callback activated();
 
     border-radius: 12px;
     background: root.open ? Theme.bg-card : transparent;
@@ -35,7 +39,6 @@ export component StepCard inherits Rectangle {
             accessible-expanded: root.open;
             accessible-action-default => { root.toggled(); }
 
-            Tooltip { text: @markdown("Open or close this step. One step is open at a time."); }
             fs := FocusScope {
                 key-pressed(event) => {
                     if event.text == Key.Space || event.text == Key.Return {
@@ -133,8 +136,12 @@ export component StepCard inherits Rectangle {
             }
             touch := TouchArea {
                 mouse-cursor: pointer;
-                clicked => { root.toggled(); }
+                clicked => {
+                    root.activated();
+                    root.toggled();
+                }
             }
+            Tooltip { TooltipText { text: @markdown("Open or close this step. One step is open at a time."); } }
         }
         @children
     }

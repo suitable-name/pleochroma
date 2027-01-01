@@ -1,0 +1,42 @@
+import { Theme } from "../../theme.slint";
+import { RoughPill } from "../rough_planner/fields.slint";
+
+// The wizard's last row: what the next step needs, Back and Next.
+export component StepButtons inherits HorizontalLayout {
+    in property <int> step;
+    in property <[bool]> step_ok;
+    in property <string> next_hint;
+    in property <bool> busy;
+    callback back();
+    callback next();
+
+    property <string> busy_reason: "A step is running. Wait for it or press Cancel.";
+
+    height: 26px;
+    spacing: 8px;
+    alignment: end;
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.next_hint;
+        font-size: 10px;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    RoughPill {
+        text: "Back";
+        hint: "The previous step.";
+        reason: root.busy ? root.busy_reason : "This is the first step.";
+        enabled: root.step > 0 && !root.busy;
+        clicked => { root.back(); }
+    }
+    RoughPill {
+        text: "Next";
+        hint: root.next_hint;
+        reason: root.busy ? root.busy_reason : (root.step == 7 ? "This is the last step." : root.next_hint);
+        active: true;
+        enabled: root.step < 7 && root.step_ok[min(root.step + 1, 7)] && !root.busy;
+        clicked => { root.next(); }
+    }
+}

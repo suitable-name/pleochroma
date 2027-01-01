@@ -6,9 +6,10 @@
 //!
 //! The results of a saved plan are indexed `(layout, stone)` as the plan lists them (best rank
 //! first). The window's settings are indexed by the result row on screen, so a save that covers
-//! only some of the rows moves the choices to the new positions ([`remap_to_saved`]).
+//! only some of the rows moves the choices to the new positions
+//! ([`remap_stone_choices`](super::positions::remap_stone_choices)).
 
-use super::axis::{FreePoseDto, free_pose_from_dto, free_pose_to_dto, is_rich};
+use super::axis::{FreePoseDto, free_pose_from_dto, free_pose_to_dto};
 use pleochroma_cut_core::rough_plan::orientation::StoneChoice;
 use pleochroma_vault::{db::sqlite::Database, model::zoning::StoneChoiceRow};
 use std::collections::BTreeMap;
@@ -56,7 +57,7 @@ pub(super) fn choice_of(row: &StoneChoiceRow) -> Result<StoneChoice, String> {
         .map(|text| {
             let dto: FreePoseDto = serde_json::from_str(text).map_err(|e| {
                 format!(
-                    "The free pose of stone {} of result {} cannot be read: {e}",
+                    "The free pose of stone {} of layout {} cannot be read: {e}",
                     row.stone_index + 1,
                     row.layout_index + 1
                 )
@@ -86,87 +87,45 @@ pub(super) fn load_stone_choices(db: &Database, plan_id: i64) -> Result<StoneCho
         .collect()
 }
 
-/// Stores `stones` among the choices of plan `plan_id`: the choices are merged by `(layout,
-/// stone)`, so a choice the color wizard stored for the same plan stays unless the planner has a
-/// choice for that very stone, which wins.
-///
-/// # Errors
-///
-/// A message when a write fails.
-pub(super) fn save_stone_choices(
-    db: &Database,
-    plan_id: i64,
-    stones: &StoneChoices,
-) -> Result<(), String> {
-    for (&(layout, stone), choice) in stones {
-        let row = row_of(layout, stone, choice)?;
-        db.set_stone_choice(plan_id, &row)
-            .map_err(|e| format!("The stone choices could not be stored: {e:#}"))?;
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Clears the stored choices of the first `saved_layouts` layouts of plan `plan_id` that `stones`
-/// does not hold: a stone set back to the default (no pose, lock or Reason) keeps no stored row.
-/// Rows of layouts past `saved_layouts` (the colour wizard's pose rows) stay.
-///
-/// # Errors
-///
-/// A message when the library cannot be read or a write fails.
-pub(super) fn clear_removed_stone_choices(
-    db: &Database,
-    plan_id: i64,
-    stones: &StoneChoices,
-    saved_layouts: usize,
-) -> Result<(), String> {
-    let stored = load_stone_choices(db, plan_id)?;
-    for &(layout, stone) in stored.keys() {
-        let in_saved_layout = usize::try_from(layout).is_ok_and(|layout| layout < saved_layouts);
-        if !in_saved_layout || stones.contains_key(&(layout, stone)) {
-            continue;
-        }
-        let row = row_of(layout, stone, &StoneChoice::default())?;
-        db.set_stone_choice(plan_id, &row)
-            .map_err(|e| format!("The stone choices could not be stored: {e:#}"))?;
-    }
-    Ok(())
-}
-
-/// Stores the choices of `stones` that a version 4 pose table cannot hold (a free pose, a lock or
-/// a Reason), leaving every other row as it is. Used by an import, after the poses.
-///
-/// # Errors
-///
-/// A message when a write fails.
-pub(super) fn save_rich_stone_choices(
-    db: &Database,
-    plan_id: i64,
-    stones: &StoneChoices,
-) -> Result<(), String> {
-    for (&(layout, stone), choice) in stones.iter().filter(|(_, choice)| is_rich(choice)) {
-        let row = row_of(layout, stone, choice)?;
-        db.set_stone_choice(plan_id, &row)
-            .map_err(|e| format!("The stone choices could not be stored: {e:#}"))?;
-    }
-    Ok(())
-}
-
-/// Moves the choices of the result rows to the positions of a saved plan: `ranks` lists, for each
-/// layout the plan stores in order, the 1-based rank (row number) it had on screen. Choices of a
-/// row that is not saved are dropped.
-#[must_use]
-pub(super) fn remap_to_saved(stones: &StoneChoices, ranks: &[usize]) -> StoneChoices {
-    let mut out = StoneChoices::new();
-    for (position, rank) in ranks.iter().enumerate() {
-        let (Ok(row), Ok(position)) = (
-            u32::try_from(rank.saturating_sub(1)),
-            u32::try_from(position),
-        ) else {
-            continue;
+    /// A free pose that is not readable text names the stone and its layout, counted from 1.
+    #[test]
+    fn a_damaged_free_pose_names_its_stone_and_layout() {
+        let mut row = StoneChoiceRow {
+            layout_index: 1,
+            stone_index: 0,
+            free_pose_json: Some("{".into()),
+            pose: 0,
+            locked: false,
+            reason: String::new(),
         };
-        for (&(_, stone), choice) in stones.range((row, 0)..=(row, u32::MAX)) {
-            out.insert((position, stone), choice.clone());
-        }
+        let error = choice_of(&row).expect_err("a damaged free pose is refused");
+        assert!(
+            error.starts_with("The free pose of stone 1 of layout 2 cannot be read: "),
+            "{error}"
+        );
+
+        let pose = free_pose_from_dto(
+            &FreePoseDto {
+                center_mm: [1.0, 2.0, 3.0],
+                axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                mm_per_unit: 2.0,
+            },
+            "free_pose",
+        )
+        .expect("a usable pose");
+        row.free_pose_json =
+            Some(serde_json::to_string(&free_pose_to_dto(&pose)).expect("the pose as text"));
+        assert_eq!(
+            choice_of(&row).expect("a good pose loads").free_pose,
+            Some(pose)
+        );
+
+        row.free_pose_json = None;
+        assert_eq!(choice_of(&row).expect("no pose loads").free_pose, None);
     }
-    out
 }
+

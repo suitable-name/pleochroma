@@ -78,7 +78,11 @@ mod tests;
 #[cfg(test)]
 mod tests_defects;
 #[cfg(test)]
+mod tests_queries;
+#[cfg(test)]
 mod tests_timing_bytes;
+#[cfg(test)]
+mod tests_triangulate;
 mod triangulate;
 mod volume;
 
@@ -87,7 +91,8 @@ use build::{
     weld,
 };
 use geometry::{
-    bounds_of, build_bvh, clip_halfspace, ray_meets_box, ray_meets_triangle, triangle_meets_box,
+    bounds_of, build_bvh, clip_halfspace, ray_meets_box, ray_meets_triangle, saturating_i64,
+    triangle_meets_box,
 };
 use intersect::first_self_intersections_in;
 pub use ray::RayHit;
@@ -108,6 +113,9 @@ const MIN_AREA_FRACTION: f64 = 1e-14;
 const MIN_VOLUME_FRACTION: f64 = 1e-12;
 /// The shrink applied to a query body, as a fraction of the mesh's size.
 const EPS_FRACTION: f64 = 1e-7;
+/// The least distance along a ray that counts as a further hit, as a fraction of the diagonal of
+/// the mesh's bounding box (see [`RoughMesh::ray_eps`]).
+const RAY_EPS_FRACTION: f64 = 1e-7;
 /// How far a cut plane is moved outward before volumes are taken, as a fraction of the
 /// mesh's size. A vertex exactly on a cut then counts as inside, which is the volume of a
 /// plane `1e-10` of the size further out: the volume is continuous in the plane, and the
@@ -117,9 +125,21 @@ const CUT_SHIFT_FRACTION: f64 = 1e-10;
 const INTERSECTION_LIMIT: usize = 16;
 /// Triangles per BVH leaf.
 const LEAF_SIZE: usize = 4;
-/// Capacity of the traversal stack: the tree is balanced, so 128 is far beyond its depth.
-/// (`geometry::walk` is the one traversal.)
+/// Capacity of the in-place traversal stack: the median split halves every node, so a tree
+/// of at most `u32::MAX` triangles is at most `u32::BITS + 1` levels deep, far below 128.
+/// A deeper tree is still walked completely (the traversal spills to the heap), never
+/// silently cut short. (`geometry::walk` is the one traversal.)
 const STACK: usize = 128;
+/// The deepest level a BVH built by `geometry::build_bvh` can reach: a node of `n > LEAF_SIZE`
+/// triangles has children of at most `ceil(n / 2)`, and `n` fits `u32`.
+const MAX_BVH_DEPTH: usize = u32::BITS as usize + 1;
+const _: () = assert!(MAX_BVH_DEPTH < STACK);
+
+#[cfg(test)]
+thread_local! {
+    /// The rays [`RoughMesh::contains_point`] cast on this thread (a test probe).
+    static RAYS_CAST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The fixed ray directions of the inside test. Irrational ratios keep a ray from running
 /// along the edges and through the vertices of a mesh with round coordinates.
@@ -245,9 +265,42 @@ impl BvhNode {
     };
 }
 
+/// The vertices and triangles of a mesh as the wire carries it: points in mm and triangles
+/// as indices into them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MeshParts {
+    /// Mesh vertices `[x, y, z]` in mm, in the rough frame.
+    pub vertices: Vec<[f64; 3]>,
+    /// Triangles as indices into `vertices`.
+    pub triangles: Vec<[u32; 3]>,
+}
+
+impl From<RoughMesh> for MeshParts {
+    fn from(mesh: RoughMesh) -> Self {
+        Self {
+            vertices: mesh.verts.iter().map(DVec3::to_array).collect(),
+            triangles: mesh.tris,
+        }
+    }
+}
+
+impl TryFrom<MeshParts> for RoughMesh {
+    type Error = MeshError;
+
+    fn try_from(parts: MeshParts) -> Result<Self, Self::Error> {
+        let points: Vec<DVec3> = parts
+            .vertices
+            .iter()
+            .map(|&v| DVec3::from_array(v))
+            .collect();
+        Self::new(&points, &parts.triangles)
+    }
+}
+
 /// A closed, consistently wound triangle mesh with outward normals, and the queries the
 /// planner needs. See the module documentation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "MeshParts", try_from = "MeshParts")]
 pub struct RoughMesh {
     verts: Vec<DVec3>,
     tris: Vec<[u32; 3]>,
@@ -270,6 +323,12 @@ pub struct RoughMesh {
     inclusion_volume_mm3: f64,
     /// Every inclusion as a solid of its own, wound outward. Empty without inclusions.
     inclusions: Vec<Self>,
+}
+
+/// The majority of three votes, the third asked for only when the first two disagree (two equal
+/// answers already decide it, and a ray costs a BVH traversal).
+fn majority(first: bool, second: bool, third: impl FnOnce() -> bool) -> bool {
+    if first == second { first } else { third() }
 }
 
 /// The surface of a mesh cut by planes, for display.
@@ -391,11 +450,8 @@ impl RoughMesh {
         if let Some(&(first, _)) = crossings.first() {
             let [a, b, c] = tris[first as usize].map(|v| verts[v as usize]);
             let at = (a + b + c) / 3.0;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "hundredths of a millimetre of a mesh vertex centroid, far inside the i64 range"
-            )]
-            let first_at = at.to_array().map(|x| (x * 100.0).round() as i64);
+            // Hundredths of a millimetre of the centroid, far inside the i64 range.
+            let first_at = at.to_array().map(|x| saturating_i64((x * 100.0).round()));
             return Err(MeshError::SelfIntersecting {
                 count: crossings.len(),
                 first_at,
@@ -578,6 +634,25 @@ impl RoughMesh {
         EPS_FRACTION * (self.hi - self.lo).max_element()
     }
 
+    /// The least distance along a ray from a surface point of this mesh, in mm, that counts as a
+    /// further hit: [`RAY_EPS_FRACTION`] of the diagonal of its bounding box. It is the `t_min` of
+    /// every ray query against a stone or a holder (the trace, the locate and the masks), so a
+    /// ray that leaves the surface it stands on does not hit it again.
+    #[must_use]
+    pub fn ray_eps(&self) -> f64 {
+        RAY_EPS_FRACTION * (self.hi - self.lo).length()
+    }
+
+    /// Whether the mesh stands in the way of the ray `origin + t dir` for `t` below `max_t`:
+    /// its first hit beyond [`ray_eps`](Self::ray_eps) is nearer than `max_t`. This is how a
+    /// holder blocks the camera ray, the legs outside the stone and the exit rays (the
+    /// forward model) and how it hides the stone in a photo (the mask).
+    #[must_use]
+    pub fn blocks_ray(&self, origin: DVec3, dir: DVec3, max_t: f64) -> bool {
+        self.first_hit(origin, dir, self.ray_eps())
+            .is_some_and(|hit| hit.t < max_t)
+    }
+
     /// The corners of triangle `t`.
     fn corners(&self, t: u32) -> [DVec3; 3] {
         self.tris[t as usize].map(|v| self.verts[v as usize])
@@ -598,13 +673,13 @@ impl RoughMesh {
         }
         let odd = |dir: DVec3| self.crossings(p, dir) % 2 == 1;
         let [first, second, third] = RAY_DIRECTIONS;
-        // The third ray votes only when the first two disagree.
-        let (a, b) = (odd(first), odd(second));
-        if a == b { a } else { odd(third) }
+        majority(odd(first), odd(second), || odd(third))
     }
 
     /// The number of triangles the ray `origin + t dir`, `t > 0`, meets.
     fn crossings(&self, origin: DVec3, dir: DVec3) -> usize {
+        #[cfg(test)]
+        RAYS_CAST.with(|rays| rays.set(rays.get() + 1));
         let inv = DVec3::ONE / dir;
         let mut count = 0;
         self.walk(

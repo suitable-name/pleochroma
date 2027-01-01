@@ -18,8 +18,8 @@ use pleochroma_web_core::{
 };
 
 use super::{
-    CachedScene, DEVICE_LOST, GpuWorkerState, RaceResult, device_lost, now_ms, post, timeout_race,
-    trace::Pass,
+    CachedScene, DEVICE_LOST, GpuWorkerState, LocalFuture, RaceResult, device_lost, now_ms, post,
+    timeout_race, trace::Pass,
 };
 
 pub(super) fn set_engine(
@@ -73,98 +73,100 @@ pub(super) fn set_engine(
 }
 
 /// Compilation includes the 16×16, four-tap CPU comparison before it may report success.
-#[expect(
-    clippy::future_not_send,
-    reason = "browser workers are single-threaded"
-)]
-pub(super) async fn compile(
+pub(super) fn compile(
     state_rc: &Rc<RefCell<GpuWorkerState>>,
     class: u32,
     soft_ms: u32,
     hard_ms: u32,
-) -> bool {
-    let start = now_ms();
-    let context = state_rc.borrow().context.clone();
-    let attempt = async {
-        let context = context.ok_or_else(|| "Ray-Traced device is not initialized".to_owned())?;
-        let mut renderer = WhittedGpuRenderer::from_context_async(context)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut scene = OwnedScene::build(&gpu_admission::self_check_scene(), None)
-            .map_err(|e| e.to_string())?;
-        scene
-            .set_engine(EngineSpec {
-                engine: RenderEngine::RayTraced,
-                ray: RayOptions {
-                    aa_taps: 4,
-                    fire: true,
-                },
-            })
-            .map_err(|e| e.to_string())?;
-        let prepared = renderer
-            .prepare(
-                &scene.frame_scene(),
-                scene.tools(),
-                scene.whitted_prep().map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-        let actual = renderer
-            .trace_chunk_async(&prepared, 0, 256, 0, 4)
-            .await
-            .map_err(|e| e.to_string())?;
-        let reference = handle_trace_chunk(&scene, scene.plane_soa(), 0, 1, 0, 4);
-        if actual.len() != reference.len() {
-            return Err("Ray-Traced self-check returned an incomplete frame".to_owned());
-        }
-        let difference = compare_frames(&actual, &reference, 4);
-        if !difference.tol_passed(256) {
-            return Err(format!(
-                "Ray-Traced CPU/GPU self-check failed: {} pixels outside G-D10, max error {}",
-                difference.tol_failing_pixels, difference.max_abs_diff
-            ));
-        }
-        if device_lost() {
-            return Err("Ray-Traced device was lost during qualification".to_owned());
-        }
-        Ok(renderer)
-    };
-    let result = match timeout_race(attempt, f64::from(hard_ms)).await {
-        RaceResult::Completed(result) => result,
-        RaceResult::TimedOut => Err(format!(
-            "Ray-Traced qualification timed out after {hard_ms} ms"
-        )),
-    };
-    let elapsed = now_ms() - start;
-    let result = result.and_then(|renderer| {
-        if elapsed > f64::from(soft_ms) {
-            Err(format!(
-                "Ray-Traced qualification took {elapsed:.1} ms (limit {soft_ms})"
-            ))
-        } else {
+) -> LocalFuture<'_, bool> {
+    Box::pin(async move {
+        let start = now_ms();
+        let context = state_rc.borrow().context.clone();
+        let attempt = async {
+            let context =
+                context.ok_or_else(|| "Ray-Traced device is not initialized".to_owned())?;
+            let mut renderer = WhittedGpuRenderer::from_context_async(context)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut scene = OwnedScene::build(&gpu_admission::self_check_scene(), None)
+                .map_err(|e| e.to_string())?;
+            scene
+                .set_engine(EngineSpec {
+                    engine: RenderEngine::RayTraced,
+                    ray: RayOptions {
+                        aa_taps: 4,
+                        fire: true,
+                    },
+                })
+                .map_err(|e| e.to_string())?;
+            let prepared = renderer
+                .prepare(
+                    &scene.ray_frame_scene(),
+                    scene.tools(),
+                    scene.whitted_prep().map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+            let actual = renderer
+                .trace_chunk_async(&prepared, 0, 256, 0, 4)
+                .await
+                .map_err(|e| e.to_string())?;
+            let reference =
+                handle_trace_chunk(&scene, scene.plane_soa(), 0, 1, 0, 4).map_err(|e| {
+                    format!("Ray-Traced self-check: the CPU reference was refused ({e})")
+                })?;
+            if actual.len() != reference.len() {
+                return Err("Ray-Traced self-check returned an incomplete frame".to_owned());
+            }
+            let difference = compare_frames(&actual, &reference, 4);
+            if !difference.tol_passed(256) {
+                return Err(format!(
+                    "Ray-Traced CPU/GPU self-check failed: {} pixels outside G-D10, max error {}",
+                    difference.tol_failing_pixels, difference.max_abs_diff
+                ));
+            }
+            if device_lost() {
+                return Err("Ray-Traced device was lost during qualification".to_owned());
+            }
             Ok(renderer)
+        };
+        let result = match timeout_race(attempt, f64::from(hard_ms)).await {
+            RaceResult::Completed(result) => result,
+            RaceResult::TimedOut => Err(format!(
+                "Ray-Traced qualification timed out after {hard_ms} ms"
+            )),
+        };
+        let elapsed = now_ms() - start;
+        let result = result.and_then(|renderer| {
+            if elapsed > f64::from(soft_ms) {
+                Err(format!(
+                    "Ray-Traced qualification took {elapsed:.1} ms (limit {soft_ms})"
+                ))
+            } else {
+                Ok(renderer)
+            }
+        });
+        match result {
+            Ok(renderer) => {
+                state_rc.borrow_mut().whitted = Some(renderer);
+                post(&FromWorker::GpuCompiled {
+                    kernel: gpu_admission::WHITTED_KERNEL.to_owned(),
+                    class,
+                    ms: elapsed,
+                });
+                true
+            }
+            Err(reason) => {
+                state_rc.borrow_mut().whitted = None;
+                post(&FromWorker::GpuCompileFailed {
+                    kernel: gpu_admission::WHITTED_KERNEL.to_owned(),
+                    class,
+                    reason,
+                    ms: elapsed,
+                });
+                false
+            }
         }
-    });
-    match result {
-        Ok(renderer) => {
-            state_rc.borrow_mut().whitted = Some(renderer);
-            post(&FromWorker::GpuCompiled {
-                kernel: gpu_admission::WHITTED_KERNEL.to_owned(),
-                class,
-                ms: elapsed,
-            });
-            true
-        }
-        Err(reason) => {
-            state_rc.borrow_mut().whitted = None;
-            post(&FromWorker::GpuCompileFailed {
-                kernel: gpu_admission::WHITTED_KERNEL.to_owned(),
-                class,
-                reason,
-                ms: elapsed,
-            });
-            false
-        }
-    }
+    })
 }
 
 fn dropped(pass: Pass) {
@@ -176,10 +178,6 @@ fn dropped(pass: Pass) {
 }
 
 /// Upload the scene once, then trace every chunk of one pass and gather the sums.
-#[expect(
-    clippy::future_not_send,
-    reason = "browser workers are single-threaded"
-)]
 async fn trace_all_chunks(
     renderer: &mut WhittedGpuRenderer,
     cached: &mut CachedScene,
@@ -188,7 +186,7 @@ async fn trace_all_chunks(
     if cached.ray_gpu.is_none() {
         cached.ray_gpu = Some(
             renderer.prepare(
-                &cached.scene.frame_scene(),
+                &cached.scene.ray_frame_scene(),
                 cached.scene.tools(),
                 cached
                     .scene
@@ -219,87 +217,95 @@ async fn trace_all_chunks(
     Ok(sums)
 }
 
-#[expect(
-    clippy::future_not_send,
-    reason = "browser workers are single-threaded"
-)]
-pub(super) async fn trace_pass(state_rc: &Rc<RefCell<GpuWorkerState>>, pass: Pass) {
-    let inputs = {
-        let mut state = state_rc.borrow_mut();
-        if state.role != Some(WorkerRole::Gpu)
-            || state
-                .cached_scene
-                .as_ref()
-                .is_none_or(|s| s.scene_id != pass.scene_id || s.ineligible.is_some())
-        {
-            drop(state);
+pub(super) fn trace_pass(
+    state_rc: &Rc<RefCell<GpuWorkerState>>,
+    pass: Pass,
+) -> LocalFuture<'_, ()> {
+    Box::pin(async move {
+        let inputs = {
+            let mut state = state_rc.borrow_mut();
+            if state.role != Some(WorkerRole::Gpu)
+                || state
+                    .cached_scene
+                    .as_ref()
+                    .is_none_or(|s| s.scene_id != pass.scene_id || s.ineligible.is_some())
+            {
+                drop(state);
+                dropped(pass);
+                return;
+            }
+            match (state.whitted.take(), state.cached_scene.take()) {
+                (Some(renderer), Some(scene)) => Some((renderer, scene)),
+                (renderer, scene) => {
+                    state.whitted = renderer;
+                    state.cached_scene = scene;
+                    None
+                }
+            }
+        };
+        let Some((mut renderer, mut cached)) = inputs else {
             dropped(pass);
             return;
+        };
+        let started = now_ms();
+        let result = trace_all_chunks(&mut renderer, &mut cached, pass).await;
+        {
+            let mut state = state_rc.borrow_mut();
+            state.whitted = Some(renderer);
+            state.cached_scene = Some(cached);
         }
-        match (state.whitted.take(), state.cached_scene.take()) {
-            (Some(renderer), Some(scene)) => Some((renderer, scene)),
-            (renderer, scene) => {
-                state.whitted = renderer;
-                state.cached_scene = scene;
-                None
+        match result {
+            Ok(sums) => {
+                let sums: Vec<_> = sums.iter().map(Vec3::to_array).collect();
+                if Accumulator::full_pass_sums_valid(&sums) && !device_lost() {
+                    post(&FromWorker::FullPassResult {
+                        scene_id: pass.scene_id,
+                        pass_id: pass.id,
+                        sample_offset: pass.sample_offset,
+                        spp: pass.spp,
+                        sums,
+                        elapsed_ms: now_ms() - started,
+                    });
+                } else {
+                    DEVICE_LOST.with(|lost| lost.set(true));
+                    post(&FromWorker::GpuLost {
+                        reason: "Ray-Traced returned invalid pixels".to_owned(),
+                    });
+                }
             }
-        }
-    };
-    let Some((mut renderer, mut cached)) = inputs else {
-        dropped(pass);
-        return;
-    };
-    let started = now_ms();
-    let result = trace_all_chunks(&mut renderer, &mut cached, pass).await;
-    {
-        let mut state = state_rc.borrow_mut();
-        state.whitted = Some(renderer);
-        state.cached_scene = Some(cached);
-    }
-    match result {
-        Ok(sums) => {
-            let sums: Vec<_> = sums.iter().map(Vec3::to_array).collect();
-            if Accumulator::full_pass_sums_valid(&sums) && !device_lost() {
-                post(&FromWorker::FullPassResult {
-                    scene_id: pass.scene_id,
-                    pass_id: pass.id,
-                    sample_offset: pass.sample_offset,
-                    spp: pass.spp,
-                    sums,
-                    elapsed_ms: now_ms() - started,
-                });
-            } else {
+            Err(WhittedGpuError::DeviceLost(reason)) => {
                 DEVICE_LOST.with(|lost| lost.set(true));
-                post(&FromWorker::GpuLost {
-                    reason: "Ray-Traced returned invalid pixels".to_owned(),
+                post(&FromWorker::GpuLost { reason });
+            }
+            Err(error @ WhittedGpuError::Declined(_)) => {
+                // A decline is a property of the scene, not of the pass: mark it ineligible so
+                // later passes are dropped without a GPU round trip or another Error.
+                if let Some(cached) = state_rc
+                    .borrow_mut()
+                    .cached_scene
+                    .as_mut()
+                    .filter(|s| s.scene_id == pass.scene_id)
+                {
+                    cached.ineligible = Some("Ray-Traced GPU upload declined");
+                }
+                post(&FromWorker::Error {
+                    message: error.pass_message(),
                 });
+                dropped(pass);
+            }
+            Err(error @ WhittedGpuError::NonFinite(_)) => {
+                post(&FromWorker::Error {
+                    message: error.pass_message(),
+                });
+                dropped(pass);
+            }
+            // `WhittedGpuError` is `#[non_exhaustive]`: a cause added later is reported, not lost.
+            Err(other) => {
+                post(&FromWorker::Error {
+                    message: format!("Ray-Traced GPU pass failed: {}", other.pass_message()),
+                });
+                dropped(pass);
             }
         }
-        Err(WhittedGpuError::DeviceLost(reason)) => {
-            DEVICE_LOST.with(|lost| lost.set(true));
-            post(&FromWorker::GpuLost { reason });
-        }
-        Err(WhittedGpuError::Declined(reason)) => {
-            // A decline is a property of the scene, not of the pass: mark it ineligible so
-            // later passes are dropped without a GPU round trip or another Error.
-            if let Some(cached) = state_rc
-                .borrow_mut()
-                .cached_scene
-                .as_mut()
-                .filter(|s| s.scene_id == pass.scene_id)
-            {
-                cached.ineligible = Some("Ray-Traced GPU upload declined");
-            }
-            post(&FromWorker::Error {
-                message: format!("Ray-Traced GPU pass refused: {reason}"),
-            });
-            dropped(pass);
-        }
-        Err(WhittedGpuError::NonFinite(reason)) => {
-            post(&FromWorker::Error {
-                message: format!("Ray-Traced GPU pass returned invalid values: {reason}"),
-            });
-            dropped(pass);
-        }
-    }
+    })
 }

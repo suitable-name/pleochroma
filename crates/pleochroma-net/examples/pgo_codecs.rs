@@ -18,12 +18,6 @@
 //! cargo build --release -p pleochroma-net --example pgo_codecs
 //! ```
 
-#![allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "synthetic frame generator: pixel indices and 24-bit random draws into f32"
-)]
-
 use glam::Vec3;
 use pleochroma_net::{
     messages::PayloadEncoding,
@@ -82,7 +76,7 @@ enum Kind {
     Dense,
 }
 
-/// A smooth full-frame base colour at normalised position `(fx, fy)`.
+/// A smooth full-frame base color at normalised position `(fx, fy)`.
 fn base_color(fx: f32, fy: f32) -> Vec3 {
     Vec3::new(
         0.4f32.mul_add(fx, 0.35),
@@ -193,6 +187,35 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("pgo_codecs: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The synthetic frames are the same on every run and every platform, and the uniform draw
+    /// (24 random bits into an `f32`) stays in `[0, 1)`: the casts of the generator lose nothing.
+    #[test]
+    fn the_frame_generator_is_deterministic_and_its_uniform_stays_below_one() {
+        assert_eq!(frame(Kind::Sparse, 1, 16, 9), frame(Kind::Sparse, 1, 16, 9));
+        let mut rng = Rng(7);
+        for _ in 0..1000 {
+            let draw = rng.uniform();
+            assert!((0.0..1.0).contains(&draw), "{draw}");
+        }
+    }
+
+    /// Every trained encoding round-trips a small frame bit for bit.
+    #[test]
+    fn every_trained_encoding_round_trips_a_small_frame() {
+        let pixels = frame(Kind::Dense, 2, 8, 8);
+        for encoding in ENCODINGS_1080P.into_iter().chain(ENCODINGS_4K) {
+            assert!(
+                round_trip(&pixels, (8, 8), encoding).is_ok(),
+                "{encoding:?}"
+            );
         }
     }
 }

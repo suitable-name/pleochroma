@@ -12,8 +12,9 @@ use bind_groups::{WAVEFRONT_STOKES_BYTES_PER_TUPLE, wavefront_pixel_cap};
 use dispatch::{blend_ns_per_tuple, chunk_pixels_for, environment_params};
 use readback::staging_needs_growth;
 
-/// [`staging_needs_growth`] must say "grow" exactly when the current capacity is too
-/// small, and "keep" both when it matches and when strictly larger (never shrink).
+/// The capacity [`staging_needs_growth`] compares is in pixels, and it must say "grow"
+/// exactly when the current capacity is too small, and "keep" both when it matches and when
+/// strictly larger (never shrink).
 #[test]
 fn staging_needs_growth_only_when_undersized() {
     // Too small: must grow.
@@ -177,15 +178,101 @@ fn hdr_environments_map_onto_the_hdr_map_mode() {
     assert_eq!(backdrop, 0.0);
 }
 
+/// A pixel list that names a pixel twice is found (two threads would race on its sums),
+/// an ascending list and an empty one are clean, and an unordered list without repeats is clean.
+#[test]
+fn a_repeated_pixel_in_a_pixel_list_is_found() {
+    use live::first_repeated_pixel;
+
+    assert_eq!(first_repeated_pixel(&[]), None);
+    assert_eq!(first_repeated_pixel(&[1, 4, 9]), None);
+    assert_eq!(first_repeated_pixel(&[9, 1, 4]), None);
+    assert_eq!(first_repeated_pixel(&[1, 4, 4, 9]), Some(4));
+    assert_eq!(first_repeated_pixel(&[7, 2, 5, 7]), Some(7));
+}
+
+/// A tile-error dispatch of more workgroups than one dimension holds is refused, not
+/// handed to the device; the limit itself is allowed.
+#[test]
+fn a_dispatch_past_the_workgroup_limit_is_refused() {
+    use dispatch::workgroups_within_limit;
+
+    assert_eq!(workgroups_within_limit(0), Some(0));
+    assert_eq!(
+        workgroups_within_limit(MAX_WORKGROUPS_PER_DIMENSION),
+        Some(u32::try_from(MAX_WORKGROUPS_PER_DIMENSION).expect("65535 fits u32"))
+    );
+    assert_eq!(
+        workgroups_within_limit(MAX_WORKGROUPS_PER_DIMENSION + 1),
+        None
+    );
+}
+
+/// The text of `UnsupportedEnvironment` names its only cause, an HDR map too large for
+/// one storage binding; it does not claim that a mode is missing (every environment has one).
+#[test]
+fn the_unsupported_environment_text_names_the_oversized_map() {
+    let text = GpuFrameError::UnsupportedEnvironment.to_string();
+    assert!(text.contains("environment map"), "{text}");
+    assert!(text.contains("storage binding"), "{text}");
+    assert!(!text.contains("env_mode"), "{text}");
+}
+
+/// Every `GpuFrameError` variant (also `Declined` and
+/// `LegacyWavefrontCollect`) has a non-empty text, and no two variants share one.
+#[test]
+fn every_gpu_frame_error_variant_has_its_own_non_empty_text() {
+    let every = [
+        GpuFrameError::Acquire(GpuAcquireError::NoAdapter("none".into())),
+        GpuFrameError::UnsupportedEnvironment,
+        GpuFrameError::TrayVariant,
+        GpuFrameError::DeviceLimits {
+            needed: 9,
+            available: 8,
+        },
+        GpuFrameError::UnsupportedMaterial("Zoned".into()),
+        GpuFrameError::SceneDeclined(crate::renderer::gpu_backend::GpuSceneDecline::EmptyGeometry),
+        GpuFrameError::DeviceLost("poll timed out".into()),
+        GpuFrameError::Declined("validation".into()),
+        GpuFrameError::InvalidRequest("empty plane list".into()),
+        GpuFrameError::LivePassUnavailable("no live kernel".into()),
+        GpuFrameError::LegacyWavefrontCollect,
+    ];
+    // Exhaustive on purpose: a new variant fails to compile here until it gets a row above.
+    for error in &every {
+        match error {
+            GpuFrameError::Acquire(_)
+            | GpuFrameError::UnsupportedEnvironment
+            | GpuFrameError::TrayVariant
+            | GpuFrameError::DeviceLimits { .. }
+            | GpuFrameError::UnsupportedMaterial(_)
+            | GpuFrameError::SceneDeclined(_)
+            | GpuFrameError::DeviceLost(_)
+            | GpuFrameError::Declined(_)
+            | GpuFrameError::InvalidRequest(_)
+            | GpuFrameError::LivePassUnavailable(_)
+            | GpuFrameError::LegacyWavefrontCollect => {}
+        }
+    }
+    let texts: Vec<String> = every.iter().map(ToString::to_string).collect();
+    for (error, text) in every.iter().zip(&texts) {
+        assert!(!text.trim().is_empty(), "{error:?} has an empty text");
+    }
+    let mut distinct = texts.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        texts.len(),
+        "two variants share a text: {texts:?}"
+    );
+}
+
 // No test of `GemMaterial::gpu_supported` here: a test that only calls the predicate does not
 // check that `accumulate` enforces it. A check that a declining material is refused needs a
 // real adapter and belongs in the `examples/gpu_equivalence_harness/` harness.
 
-/// [`wavefront_pixel_cap`] with a fake `max_storage_buffer_binding_size`, so no adapter is
-/// needed (unlike [`GpuFrameRenderer::cap_byte_budget_for_wavefront`], which reads a live
-/// device's limits). A generous limit (128 MiB, the WebGPU baseline) must not cap a small
-/// chunk. One tuple's worth of `stokes` must cap to exactly 1 pixel at `spp == 1`, and stay
-/// at least 1 at large `spp`, since 0 would break a later chunk-sizing division.
+/// A fake binding limit tests the production sizing rule, including refusal when it cannot hold a pixel.
 #[test]
 fn wavefront_pixel_cap_respects_the_binding_limit() {
     let generous = 128 * 1024 * 1024;
@@ -193,14 +280,10 @@ fn wavefront_pixel_cap_respects_the_binding_limit() {
 
     let one_tuple = WAVEFRONT_STOKES_BYTES_PER_TUPLE;
     assert_eq!(wavefront_pixel_cap(one_tuple, 1, 1_000), 1);
-    // At spp=4, one tuple's worth of binding room is not even one whole pixel's 4
-    // samples -- `pixel_cap`'s inner `.max(1)` floors `tuple_cap / spp` at 1 tuple,
-    // and the outer `.max(1)` floors the PIXEL cap at 1 pixel either way.
-    assert_eq!(wavefront_pixel_cap(one_tuple, 4, 1_000), 1);
-
-    // A pathological zero-byte fake limit must still return a usable (degenerate)
-    // cap, never 0.
-    assert_eq!(wavefront_pixel_cap(0, 8, 1_000), 1);
+    // A binding that cannot hold one pixel is declined rather than rounding up.
+    assert_eq!(wavefront_pixel_cap(one_tuple, 4, 1_000), 0);
+    assert_eq!(wavefront_pixel_cap(0, 8, 1_000), 0);
+    assert_eq!(wavefront_pixel_cap(0, 0, 1_000), 1_000);
 
     // The requested `byte_budget_pixels` ceiling still wins when it is SMALLER than
     // what the binding limit would allow.

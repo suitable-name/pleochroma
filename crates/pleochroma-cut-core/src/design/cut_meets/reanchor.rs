@@ -9,7 +9,7 @@
 //! all its facets, but its mast is one number, so the first facet stands for the tier: the
 //! mirrored and rotated facets follow by symmetry.
 
-use super::{CutMeet, CutWalk, SnapMove, Target};
+use super::{CutMeet, CutWalk, SnapMove, StoneWalk, Target};
 use crate::design::Design;
 use glam::DVec3;
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
@@ -55,7 +55,15 @@ impl Design {
     /// `5e-3`) has no entry.
     #[must_use]
     pub fn meet_targets(&self, solved: &[SolvedTier]) -> Option<Vec<MeetTarget>> {
-        let walk = CutWalk::new(self, solved)?;
+        self.stone_walk(solved).map(|walk| walk.meet_targets())
+    }
+}
+
+impl StoneWalk<'_> {
+    /// [`Design::meet_targets`] on this walk.
+    #[must_use]
+    pub fn meet_targets(&self) -> Vec<MeetTarget> {
+        let walk = &self.walk;
         let tolerance = walk.tolerance();
         let mut found = Vec::new();
         for (position, &tier) in walk.order.iter().enumerate() {
@@ -68,10 +76,10 @@ impl Design {
             let Some(target) = nearest_within(first, &targets, tolerance) else {
                 continue;
             };
-            let Some(planes) = independent_triple(&walk, &target.planes) else {
+            let Some(planes) = independent_triple(walk, &target.planes) else {
                 continue;
             };
-            if let Some(point) = point_of(&walk, &planes) {
+            if let Some(point) = point_of(walk, &planes) {
                 let (normal, offset) = first;
                 found.push(MeetTarget {
                     tier,
@@ -80,9 +88,11 @@ impl Design {
                 });
             }
         }
-        Some(found)
+        found
     }
+}
 
+impl Design {
     /// After the angles changed, puts each target's tier back on the point of its three planes
     /// (at its recorded miss), in cutting order.
     ///
@@ -243,5 +253,4 @@ fn tiers_of(planes: &[(usize, usize); 3]) -> Vec<usize> {
 }
 
 #[cfg(test)]
-#[path = "reanchor_tests.rs"]
 mod tests;

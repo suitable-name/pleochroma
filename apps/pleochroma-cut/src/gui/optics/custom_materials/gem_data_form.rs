@@ -8,6 +8,7 @@
 
 use crate::{MainWindow, ViewportModel};
 use pleochroma_cut_core::material::LibraryMaterial;
+use pleochroma_editor::loading::{NumberExprError, eval_number};
 use pleochroma_formats::native::{CustomGemDataTable, GEM_TOUGHNESS_WORDS};
 use slint::ComponentHandle;
 
@@ -33,23 +34,35 @@ pub(super) struct GemDataForm {
     pub(super) care: String,
     /// The source text.
     pub(super) source: String,
-    /// The stored material the fields were filled from; blank when the dialog was filled empty.
-    /// Not an entry: a save under a new name reads the keys a newer build stored for it.
-    pub(super) origin: String,
 }
 
 /// The Mohs figure typed in `text`: `Ok(None)` for a blank field, an error for anything that is
-/// not a number from 1 to 10. Only a decimal point is read, as in the dialog's own field.
+/// not a number from 1 to 10. Read by `eval_number`: a decimal comma and arithmetic are fine.
 fn parse_mohs(text: &str) -> Result<Option<f64>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
-    text.parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite() && (1.0..=10.0).contains(value))
-        .map(Some)
-        .ok_or_else(|| "The Mohs hardness must be a number from 1 to 10.".to_owned())
+    match eval_number(text, None) {
+        Ok(value) if (1.0..=10.0).contains(&value) => Ok(Some(value)),
+        // "6,5 + 0.5": say what to type, as every number field does.
+        Err(error @ NumberExprError::CommaDecimal { .. }) => {
+            Err(error.message("Mohs hardness", text))
+        }
+        _ => Err("The Mohs hardness must be a number from 1 to 10.".to_owned()),
+    }
+}
+
+/// Why a typed Mohs figure cannot be saved, `None` when it can (a blank field can).
+pub(super) fn mohs_problem(text: &str) -> Option<String> {
+    parse_mohs(text).err()
+}
+
+/// Why a typed care note cannot be saved, `None` when it can: it holds at most [`CARE_LIMIT`]
+/// characters, counted without the blanks around it.
+pub(super) fn care_problem(text: &str) -> Option<String> {
+    (trimmed(text)?.chars().count() > CARE_LIMIT)
+        .then(|| format!("The care note can be at most {CARE_LIMIT} characters."))
 }
 
 /// The file's toughness word for a combo index (1 to 6), `None` for "Not recorded".
@@ -58,6 +71,18 @@ fn toughness_word(index: i32) -> Option<String> {
     GEM_TOUGHNESS_WORDS
         .get(position)
         .map(|word| (*word).to_owned())
+}
+
+/// The entries of the two toughness combos, by index: "Not recorded", then the grades of the
+/// file's words, weakest first, as they are printed everywhere.
+pub(super) fn toughness_options() -> Vec<String> {
+    let grades = (0_u8..)
+        .take(GEM_TOUGHNESS_WORDS.len())
+        .filter_map(LibraryMaterial::toughness_from_rank)
+        .map(|grade| grade.label().to_owned());
+    std::iter::once("Not recorded".to_owned())
+        .chain(grades)
+        .collect()
 }
 
 /// `text` trimmed, `None` when nothing is left.
@@ -79,7 +104,6 @@ impl GemDataForm {
             fracture: model.get_gem_data_fracture().to_string(),
             care: model.get_gem_data_care().to_string(),
             source: model.get_gem_data_source().to_string(),
-            origin: model.get_gem_data_origin().to_string(),
         }
     }
 
@@ -94,11 +118,11 @@ impl GemDataForm {
         model.set_gem_data_fracture(self.fracture.as_str().into());
         model.set_gem_data_care(self.care.as_str().into());
         model.set_gem_data_source(self.source.as_str().into());
-        model.set_gem_data_origin(self.origin.as_str().into());
     }
 
-    /// The form of a stored table: a Mohs figure off the scale and an unknown toughness word
-    /// come back blank, as the file's checked views read them. `None` gives the empty form.
+    /// The form of a stored table: a value that is not on its scale (a Mohs figure off the
+    /// scale, an unknown toughness word) comes back blank, as the file's checked views read
+    /// them; a save then keeps it. `None` gives the empty form.
     pub(super) fn from_table(table: Option<&CustomGemDataTable>) -> Self {
         let Some(table) = table else {
             return Self::default();
@@ -118,7 +142,6 @@ impl GemDataForm {
             fracture: table.fracture.clone().unwrap_or_default(),
             care: table.care.clone().unwrap_or_default(),
             source: table.source.clone().unwrap_or_default(),
-            origin: String::new(),
         }
     }
 
@@ -153,15 +176,10 @@ impl GemDataForm {
             (Some(a), None) | (None, Some(a)) => Some([a.clone(), a]),
             (None, None) => None,
         };
-        let care = trimmed(&self.care);
-        if care
-            .as_deref()
-            .is_some_and(|text| text.chars().count() > CARE_LIMIT)
-        {
-            return Err(format!(
-                "The care note can be at most {CARE_LIMIT} characters."
-            ));
+        if let Some(problem) = care_problem(&self.care) {
+            return Err(problem);
         }
+        let care = trimmed(&self.care);
         let table = CustomGemDataTable {
             mohs,
             toughness,
@@ -177,9 +195,10 @@ impl GemDataForm {
     /// The text for `MaterialSaveFields::gem_data_json`: the JSON of [`Self::to_table`], blank
     /// when nothing was entered (which clears the stored data).
     ///
-    /// `stored` is the JSON the material holds now. Its keys this build does not read, and the
-    /// values of fields it could not read, are written back with the entered fields, so an edit
-    /// never drops what a newer build stored. A key whose field was entered is not kept.
+    /// `stored` is the JSON the material holds now. Its keys this build does not read, the
+    /// values of fields it could not read, and a value that is not on its scale are written
+    /// back with the entered fields, so an edit never drops what a newer build stored. A key
+    /// whose field was entered is not kept.
     ///
     /// # Errors
     ///
@@ -192,7 +211,9 @@ impl GemDataForm {
 }
 
 /// `table` with the keys of the `stored` JSON that no form field covers (the table's
-/// `unknown`), except those whose field `table` holds a value for. `None` when nothing is left.
+/// `unknown`), except those whose field `table` holds a value for, and with a stored Mohs range
+/// or toughness that is not on its scale, which the form showed blank. `None` when nothing is
+/// left.
 fn keep_unread_keys(
     table: Option<CustomGemDataTable>,
     stored: Option<&str>,
@@ -201,6 +222,13 @@ fn keep_unread_keys(
         return table;
     };
     let mut table = table.unwrap_or_default();
+    // A stored figure the form showed blank because it is off the scale or an unknown word.
+    if table.mohs.is_none() && stored.mohs_range().is_none() {
+        table.mohs = stored.mohs;
+    }
+    if table.toughness.is_none() && stored.toughness_ranks().is_none() {
+        table.toughness.clone_from(&stored.toughness);
+    }
     for (key, value) in stored.unknown {
         let entered = match key.as_str() {
             "mohs" => table.mohs.is_some(),
@@ -220,7 +248,191 @@ fn keep_unread_keys(
 
 #[cfg(test)]
 mod tests {
-    use super::{CARE_LIMIT, GemDataForm};
+    use super::{
+        CARE_LIMIT, GemDataForm, care_problem, mohs_problem, parse_mohs, toughness_options,
+        toughness_word,
+    };
+    use pleochroma_cut_core::material::LibraryMaterial;
+    use pleochroma_formats::native::gem_toughness_rank;
+
+    #[test]
+    fn every_toughness_choice_is_the_word_of_its_rank() {
+        let options = toughness_options();
+        assert_eq!(
+            options,
+            [
+                "Not recorded",
+                "Very poor",
+                "Poor",
+                "Fair",
+                "Good",
+                "Excellent",
+                "Exceptional",
+            ]
+        );
+        for (index, rank) in (1_i32..=6).zip(0_u8..) {
+            let shown = &options[usize::try_from(index).expect("a small index")];
+            assert_eq!(gem_toughness_rank(shown), Some(rank), "{shown}");
+            let stored = toughness_word(index).expect("a grade");
+            assert_eq!(gem_toughness_rank(&stored), Some(rank), "{stored}");
+        }
+        assert_eq!(toughness_word(0), None);
+        assert_eq!(toughness_word(7), None);
+    }
+
+    fn form_with_care(care: &str) -> GemDataForm {
+        GemDataForm {
+            care: care.into(),
+            ..GemDataForm::default()
+        }
+    }
+
+    #[test]
+    fn figures_the_form_cannot_show_survive_an_edit() {
+        for text in [
+            r#"{"mohs":[0.5,3]}"#,
+            r#"{"toughness":["superb","superb"]}"#,
+            r#"{"toughness":["good","superb"]}"#,
+            r#"{"mohs":[0.5,3],"toughness":["superb","superb"],"future_key":"kept"}"#,
+        ] {
+            let mut form = GemDataForm::from_json(Some(text));
+            assert_eq!(form.mohs_from, "", "{text}");
+            assert_eq!(form.toughness_from, 0, "{text}");
+            form.care = "Dry with a cloth".into();
+            let json = form.to_json(Some(text)).expect("valid");
+            let kept = LibraryMaterial::decode_gem_data(&json).expect("a table");
+            let stored = LibraryMaterial::decode_gem_data(text).expect("a table");
+            assert_eq!(kept.mohs, stored.mohs, "{text}");
+            assert_eq!(kept.toughness, stored.toughness, "{text}");
+            assert_eq!(kept.care.as_deref(), Some("Dry with a cloth"));
+            assert_eq!(kept.unknown, stored.unknown, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_entered_or_cleared_figure_wins() {
+        let decoded = |form: &GemDataForm, stored: &str| {
+            LibraryMaterial::decode_gem_data(&form.to_json(Some(stored)).expect("valid"))
+        };
+        let blank = GemDataForm::default();
+        let seven = GemDataForm {
+            mohs_from: "7".into(),
+            ..GemDataForm::default()
+        };
+        let table = decoded(&seven, r#"{"mohs":[0.5,3]}"#).expect("a table");
+        assert_eq!(table.mohs, Some([7.0, 7.0]));
+        assert_eq!(
+            decoded(&blank, r#"{"mohs":[7,8]}"#).and_then(|t| t.mohs),
+            None
+        );
+        let good = GemDataForm {
+            toughness_from: 4,
+            ..GemDataForm::default()
+        };
+        let table = decoded(&good, r#"{"toughness":["superb","superb"]}"#).expect("a table");
+        assert_eq!(table.toughness, Some(["good".to_owned(), "good".to_owned()]));
+        assert_eq!(
+            decoded(&blank, r#"{"toughness":["good","good"]}"#).and_then(|t| t.toughness),
+            None
+        );
+        let table = decoded(&blank, r#"{"mohs":[0.5,3]}"#).expect("a table");
+        assert_eq!(table.mohs, Some([0.5, 3.0]));
+        assert_eq!(blank.to_json(None), Ok(String::new()));
+        assert_eq!(seven.to_json(Some("not json")), seven.to_json(None));
+    }
+
+    #[test]
+    fn the_field_and_the_save_count_the_same_characters() {
+        let accent_200 = format!("{}e\u{301}", "a".repeat(198));
+        let accent_201 = format!("{}e\u{301}", "a".repeat(199));
+        let padded = format!("  {} ", "a".repeat(198));
+        for (text, fine) in [
+            (String::new(), true),
+            ("a".repeat(200), true),
+            ("a".repeat(201), false),
+            (accent_200, true),
+            (accent_201, false),
+            (padded, true),
+        ] {
+            assert_eq!(care_problem(&text).is_none(), fine, "{text:?}");
+            assert_eq!(form_with_care(&text).to_table().is_ok(), fine, "{text:?}");
+        }
+        for (text, fine) in [
+            ("", true),
+            (" ", true),
+            ("7", true),
+            (" 7 ", true),
+            ("1", true),
+            ("10", true),
+            ("0.99", false),
+            ("10.01", false),
+            ("11", false),
+            ("6,5", true),
+            ("NaN", false),
+            ("inf", false),
+            ("hard", false),
+        ] {
+            let form = GemDataForm {
+                mohs_from: text.into(),
+                ..GemDataForm::default()
+            };
+            assert_eq!(mohs_problem(text).is_none(), fine, "{text:?}");
+            assert_eq!(form.to_table().is_ok(), fine, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_mohs_figure_reads_a_decimal_comma() {
+        let range = || Err("The Mohs hardness must be a number from 1 to 10.".to_owned());
+        let mixed = "Mohs hardness '6,5 + 0.5' uses a comma as the decimal mark: type 6.5 + 0.5.";
+        let rows: [(&str, Result<Option<f64>, String>); 19] = [
+            ("6,5", Ok(Some(6.5))),
+            ("6.5", Ok(Some(6.5))),
+            (" 6,5 ", Ok(Some(6.5))),
+            ("10,0", Ok(Some(10.0))),
+            ("13/2", Ok(Some(6.5))),
+            ("", Ok(None)),
+            ("  ", Ok(None)),
+            ("10,01", range()),
+            ("0,99", range()),
+            ("11", range()),
+            ("NaN", range()),
+            ("inf", range()),
+            ("hard", range()),
+            ("6,", range()),
+            (",5", range()),
+            ("1,2,3", range()),
+            ("6,5-7,5", range()),
+            ("6,5 + 0.5", Err(mixed.to_owned())),
+            ("1", Ok(Some(1.0))),
+        ];
+        for (text, expected) in rows {
+            assert_eq!(parse_mohs(text), expected, "{text:?}");
+            assert_eq!(mohs_problem(text), parse_mohs(text).err(), "{text:?}");
+        }
+        let table = |from: &str, to: &str| {
+            GemDataForm {
+                mohs_from: from.into(),
+                mohs_to: to.into(),
+                ..GemDataForm::default()
+            }
+            .to_table()
+            .map(|table| table.and_then(|table| table.mohs))
+        };
+        assert_eq!(table("6,5", "7,5"), Ok(Some([6.5, 7.5])));
+        assert_eq!(table("6,5", ""), Ok(Some([6.5, 6.5])));
+        assert_eq!(table("", "6,5"), Ok(Some([6.5, 6.5])));
+        assert_eq!(table("6,5", "hard").err(), range().err());
+        let json = GemDataForm {
+            mohs_from: "6,5".into(),
+            mohs_to: "7,5".into(),
+            ..GemDataForm::default()
+        }
+        .to_json(None)
+        .expect("valid");
+        let form = GemDataForm::from_json(Some(&json));
+        assert_eq!((form.mohs_from.as_str(), form.mohs_to.as_str()), ("6.5", "7.5"));
+    }
 
     fn entered() -> GemDataForm {
         GemDataForm {
@@ -232,7 +444,6 @@ mod tests {
             fracture: "Conchoidal".into(),
             care: "Avoid sudden temperature changes while dopping.".into(),
             source: "My notes, 2026".into(),
-            origin: String::new(),
         }
     }
 
@@ -284,8 +495,7 @@ mod tests {
             ..GemDataForm::default()
         };
         let json = form.to_json(Some(stored)).expect("valid");
-        let table = pleochroma_cut_core::material::LibraryMaterial::decode_gem_data(&json)
-            .expect("a table");
+        let table = LibraryMaterial::decode_gem_data(&json).expect("a table");
         assert_eq!(table.mohs, Some([6.0, 6.0]));
         assert_eq!(table.care.as_deref(), Some("Dry with a cloth"));
         assert_eq!(
@@ -321,7 +531,7 @@ mod tests {
     /// save with a sentence.
     #[test]
     fn invalid_entries_are_refused() {
-        for bad in ["0.5", "11", "hard", "NaN", "6,5"] {
+        for bad in ["0.5", "11", "hard", "NaN", "6,5 + 0.5"] {
             let form = GemDataForm {
                 mohs_from: bad.into(),
                 ..GemDataForm::default()

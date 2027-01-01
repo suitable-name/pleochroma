@@ -1,31 +1,22 @@
 //! The CPU worker path honours the scene's render physics record, and an untouched record
 //! changes nothing.
 
-use super::{tests::tiny_scene, *};
+use super::*;
+use crate::test_support::{scene as sized_scene, scene::fine_silk};
 use pleochroma::optics::{
     inclusions::{
         CrystalDir, CrystalFrame, Family, FamilyKind,
         bragg::{StructureKind, StructureSpec},
-        spec::InclusionSpec,
     },
+    materials::GemMaterial,
     raytracer::surface::{FacetSurface, PolishPreset},
 };
 use pleochroma_net::scene::material_inclusions::MaterialInclusions;
 
-fn silk() -> InclusionSpec {
-    InclusionSpec {
-        preset: "Fine Silk".to_owned(),
-        density: 1.0,
-        turn_deg: None,
-        sheen: None,
-        color: None,
-    }
-}
-
 #[test]
 fn ideal_facet_words_trace_bit_identically_to_no_record() {
-    let plain = tiny_scene();
-    let mut ideal_words = tiny_scene();
+    let plain = sized_scene(8, 8);
+    let mut ideal_words = sized_scene(8, 8);
     ideal_words.effects.facet_surfaces = vec![0; ideal_words.planes.len()];
     assert!(ideal_words.effects.has_surface());
     assert_eq!(
@@ -36,21 +27,21 @@ fn ideal_facet_words_trace_bit_identically_to_no_record() {
 
 #[test]
 fn a_scene_with_a_surface_finish_routes_to_the_gpu_like_a_polished_one() {
-    let mut rough = tiny_scene();
+    let mut rough = sized_scene(8, 8);
     rough.effects.facet_surfaces =
         vec![FacetSurface::from_preset(PolishPreset::Prepolish, 0.3).packed(); 3];
     assert!(rough.effects.has_surface());
     let gpu = GpuBackend::disabled();
     assert_eq!(
         scene_uses_gpu(&rough, &gpu),
-        scene_uses_gpu(&tiny_scene(), &gpu)
+        scene_uses_gpu(&sized_scene(8, 8), &gpu)
     );
 }
 
 #[test]
 fn ground_facets_change_the_image() {
-    let plain = tiny_scene();
-    let mut ground = tiny_scene();
+    let plain = sized_scene(8, 8);
+    let mut ground = sized_scene(8, 8);
     ground.effects.facet_surfaces =
         vec![FacetSurface::ground(0.45, 1.0).packed(); ground.planes.len()];
     assert_ne!(
@@ -61,10 +52,10 @@ fn ground_facets_change_the_image() {
 
 #[test]
 fn the_design_silk_reaches_the_traced_material() {
-    let mut plain = tiny_scene();
+    let mut plain = sized_scene(8, 8);
     plain.material = GemMaterial::sapphire();
     let mut silky = plain.clone();
-    silky.effects.inclusions = Some(silk());
+    silky.effects.inclusions = Some(fine_silk(1.0));
     assert!(matches!(
         plain.traced_material(),
         std::borrow::Cow::Borrowed(_)
@@ -100,11 +91,11 @@ fn silky_custom() -> GemMaterial {
 #[test]
 fn a_custom_materials_own_silk_reaches_the_traced_material_and_the_picture() {
     let custom = silky_custom();
-    let mut local = tiny_scene();
+    let mut local = sized_scene(8, 8);
     local.material = custom.clone();
 
     // What the worker receives: the material without its set, the record with it.
-    let mut stripped = tiny_scene();
+    let mut stripped = sized_scene(8, 8);
     stripped.material = custom.clone();
     stripped.material.inclusions = None;
     let mut received = stripped.clone();

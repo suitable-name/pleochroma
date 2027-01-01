@@ -96,20 +96,24 @@
 //!
 //! [`vertex_meet_groups`] is the reverse capability: given an already-solved
 //! [`GemPolyhedron`], it reports which input planes actually touch at each
-//! vertex -- geometric ground truth independent of a file's `G`-field text.
+//! vertex independently of a file's `G`-field text. [`SolvedTierFacts`] records
+//! which references the constructive pass used and which share a final corner.
+//! [`build_reconstructed_schedule`] exports fully solved rows. [`build_estimated_schedule`]
+//! also accepts supported mast estimates and labels each one in the ASC headers.
 //!
 //! # Cost envelope
 //!
 //! [`candidates::enumerate_candidate_vertices_cancellable`] walks every triple of the `P`
 //! planes (`O(P^3)` of them) and checks each well-conditioned one against every plane, so
 //! a call costs `O(P^4)` in the worst case. The enumeration has no pair prune. Phase 1
-//! avoids paying that per tier through `phase1_cache`'s incremental candidate set. Phase 3 re-enumerates the
-//! whole arrangement from scratch on each sweep, up to [`MAX_REFINE_SWEEPS`] times. This
-//! is deliberate: most tiers move on every sweep, so a persistent cache costs more in
-//! bookkeeping than it saves (see the note in `candidates`).
+//! avoids paying that per tier through `phase1_cache`'s incremental candidate set. That
+//! cache is dropped before refinement, which rebuilds the arrangement at most
+//! [`MAX_REFINE_SWEEPS`] times. A configuration with every tier anchored skips both
+//! searches. Requested verification still measures its geometry.
 //!
 //! [`MAX_PLANES`] (400) caps what is solved at all. Above it, [`solve_meet_points`] and
-//! [`solve_meet_points_verified`] return immediately with [`SolveStrategy::Failed`] tiers.
+//! [`solve_meet_points_verified`] return finite given anchors and mark the remaining tiers
+//! [`SolveStrategy::Failed`]. The checked entry points return a size error.
 //! The repair search budgets its pipeline runs per design (see `VERIFY_RUN_BUDGET` in
 //! `verify`), since one run costs roughly `planes^4` once tier count is included. Large
 //! designs therefore get little or no repair search.
@@ -124,7 +128,9 @@
 //! [`solve_meet_points_with`] and [`solve_meet_points_verified_with`] take a
 //! [`SolveControl`]. The plain entry points pass a no-op control, which costs one
 //! `Option::is_some` check per cancel point and changes no output. Cancel points run from
-//! coarse to fine: once per constructive sweep and once per unsettled tier within it, once
+//! input preparation through refinement. The solver checks before allocating a context,
+//! while indexing names and resolving compound references, once per constructive sweep
+//! and once per unsettled tier within it, once
 //! per new plane inside phase 1's incremental cache update, once per refinement sweep and
 //! once per tier within it, and twice inside the candidate enumeration (per outer and per
 //! middle plane). Every point polls both the cancel flag and the stop predicate
@@ -151,24 +157,42 @@
 use pleochroma_formats::asc::AscSchedule;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(test)]
+mod anchor_rule_tests;
 mod anchors;
+#[cfg(test)]
+mod asc_input_tests;
 mod blocks;
 mod candidates;
+#[cfg(test)]
+mod gear_tests;
+#[cfg(test)]
+mod glued_name_tests;
+#[cfg(test)]
+mod invariant_tests;
 mod names;
 mod phase1_cache;
 mod solve;
 mod validation;
 mod verify;
+#[cfg(test)]
+mod work_probe;
 
 pub use anchors::apply_ratio_anchors;
 pub use blocks::{Block, classify_blocks};
-pub use candidates::tier_instance_normals;
-pub use names::{MeetNameResolver, ResolvedNames, TokenResolution};
-pub use solve::{solve_meet_points, solve_meet_points_with, solve_meet_points_with_facts};
-pub use validation::{build_reconstructed_schedule, vertex_meet_groups};
+pub use candidates::try_tier_instance_normals;
+pub use names::{MeetNameResolver, NamePart, NamePartKind, ResolvedNames, TokenResolution};
+pub use solve::{
+    exceeds_plane_cap, plane_instance_count, solve_meet_points, solve_meet_points_with,
+    solve_meet_points_with_facts,
+};
+pub use validation::{
+    ReconstructionError, build_estimated_schedule, build_reconstructed_schedule, vertex_meet_groups,
+};
 pub use verify::{
-    VERIFY_ACCEPT_TOL, VerifiedSolveReport, solve_meet_points_verified,
-    solve_meet_points_verified_with, solve_meet_points_verified_with_facts,
+    VERIFY_ACCEPT_TOL, VerificationScore, VerificationScores, VerifiedSolveReport,
+    solve_meet_points_verified, solve_meet_points_verified_with,
+    solve_meet_points_verified_with_facts,
 };
 
 /// Half-extent of the bounding box standing in for the uncut rough stone. Real
@@ -199,7 +223,7 @@ pub(crate) const MIN_TRIPLE_DET: f64 = 1e-6;
 
 /// Designs with more facet planes than this are not solved (the candidate enumeration
 /// is cubic in the plane count). Real designs stay far below it.
-const MAX_PLANES: usize = 400;
+pub const MAX_PLANES: usize = 400;
 
 /// Maximum constructive sweeps (phase 1). Values snap onto exact vertex levels,
 /// so convergence, when it happens, is exact; the cap guards against cycling. It also
@@ -290,6 +314,13 @@ pub enum SolveError {
         /// Which field on that tier was non-finite.
         field: NonFiniteField,
     },
+    /// Gear or tooth-position data could not produce a resolvable azimuth.
+    InvalidGear {
+        /// The zero-based tier when an index is invalid; absent for the tooth count.
+        tier: Option<usize>,
+        /// Why the azimuth could not be resolved.
+        source: super::cuts::GearAngleError,
+    },
 }
 
 /// Which field of a [`MeetTierInput`] was found non-finite by
@@ -327,6 +358,11 @@ impl std::fmt::Display for SolveError {
                 f,
                 "tier {tier} has a non-finite (NaN or infinite) value in {field}"
             ),
+            Self::InvalidGear {
+                tier: Some(tier),
+                source,
+            } => write!(f, "tier {tier}: {source}"),
+            Self::InvalidGear { tier: None, source } => write!(f, "{source}"),
         }
     }
 }
@@ -364,6 +400,36 @@ pub(super) fn first_non_finite_tier(tiers: &[MeetTierInput]) -> Option<SolveErro
         }
     }
     None
+}
+
+pub(super) fn first_invalid_input(teeth: u32, tiers: &[MeetTierInput]) -> Option<SolveError> {
+    use super::cuts::gear::{validate_gear, validate_index};
+    if let Some(nonfinite) = first_non_finite_tier(tiers) {
+        return Some(nonfinite);
+    }
+    if let Err(source) = validate_gear(teeth) {
+        return Some(SolveError::InvalidGear { tier: None, source });
+    }
+    tiers.iter().enumerate().find_map(|(tier, input)| {
+        let pick_indices = input
+            .pick
+            .iter()
+            .flat_map(|pick| pick.planes.iter())
+            .filter(|plane| {
+                tiers
+                    .get(plane.tier)
+                    .is_some_and(|target| !target.indices.is_empty())
+            })
+            .map(|plane| &plane.index);
+        input.indices.iter().chain(pick_indices).find_map(|&index| {
+            validate_index(index)
+                .err()
+                .map(|source| SolveError::InvalidGear {
+                    tier: Some(tier),
+                    source,
+                })
+        })
+    })
 }
 
 /// Cancellation and progress-reporting hooks for a `_with` solve entry point.
@@ -573,7 +639,7 @@ pub fn meet_tier_inputs_from_asc(schedule: &AscSchedule) -> Vec<MeetTierInput> {
 }
 
 /// Which technique actually produced a tier's solved mast, for reporting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SolveStrategy {
     /// The mast was supplied directly (a [`MeetConstraint::ScaleReference`]).
     ScaleReference,
@@ -592,7 +658,7 @@ pub enum SolveStrategy {
 }
 
 /// One tier's solved result.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SolvedTier {
     /// The solved mast height.
     pub mast: f64,
@@ -607,6 +673,24 @@ pub struct SolvedTier {
     /// report needs as data come from [`solve_meet_points_with_facts`] and
     /// [`solve_meet_points_verified_with_facts`] as [`SolvedTierFacts`].
     pub detail: String,
+}
+
+impl SolvedTier {
+    /// The result of a tier whose mast is supplied outright by a
+    /// [`MeetConstraint::ScaleReference`]: the absolute value `mast` is what the solver
+    /// stores, with [`SolveStrategy::ScaleReference`] and the solver's own detail text.
+    ///
+    /// The one place this entry is built: the solver's reports and a caller that reads
+    /// the masts of an all-pinned design off its tiers without solving
+    /// (`pleochroma_solid::live_update`) both go through it, so the two cannot differ.
+    #[must_use]
+    pub fn given(mast: f64) -> Self {
+        Self {
+            mast,
+            strategy: SolveStrategy::ScaleReference,
+            detail: "given (scale reference)".to_string(),
+        }
+    }
 }
 
 /// Why a tier whose `"Meet <names>"` references resolved nevertheless settled on the
@@ -629,15 +713,57 @@ impl NamedFallback {
     }
 }
 
-/// How one tier's mast was reached, as data (the prose of [`SolvedTier::detail`] carries
-/// the same facts for a person). One entry per tier, in input order, next to the
-/// [`SolvedTier`]s of the same solve.
+/// Rule that fixed a tier in phase one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstructiveCause {
+    /// The tier had not settled when phase one ended.
+    #[default]
+    Unsettled,
+    /// The input or calibration supplied the tier's mast.
+    Anchor,
+    /// A named level used all the references available at the time.
+    NamedLevel,
+    /// The ordinary dependency-order level rule.
+    RankOne,
+    /// A user-picked corner fixed the mast.
+    PickedCorner,
+    /// The verification search forced a phase-one level.
+    RepairOverride,
+}
+
+/// Constraints used at the time of a tier's phase-one decision.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConstructiveConstraints {
+    /// Rule that fixed the mast during this phase.
+    pub cause: ConstructiveCause,
+    /// Whether this tier consumed the one-tier release from dependency waiting.
+    pub released: bool,
+    /// Named tier indices that were settled and available.
+    pub available_named: Vec<usize>,
+    /// Named tier indices used by the named-level rule.
+    pub enforced_named: Vec<usize>,
+    /// Exact picked plane identities `(tier, instance)`, when the pick fixed the mast.
+    pub picked_planes: Option<[(usize, usize); 3]>,
+}
+
+/// How one tier's mast was reached and which references share a final corner.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SolvedTierFacts {
-    /// Phase 1 settled the tier on a level incident to every resolved named reference
-    /// (the named rule, not the rank-1 prior).
+    /// Phase one used every stated tier reference successfully.
     pub used_named: bool,
-    /// Why the tier fell back to the rank-1 prior in phase 1 although it had resolved
-    /// named references; `None` when it did not.
+    /// Why the ordinary rank-one rule or a released subset was used.
     pub named_fallback: Option<NamedFallback>,
+    /// Distinct resolved named tier indices, in input order.
+    pub resolved_named: Vec<usize>,
+    /// Stated components that failed to resolve to another tier or a recognized point.
+    pub unknown_named: Vec<String>,
+    /// Resolved named tiers still waiting when phase one made its decision.
+    pub missing_named: Vec<usize>,
+    /// Historical phase-one decision, independent of subsequent refinement.
+    pub constructive: ConstructiveConstraints,
+    /// Named references incident together at one feasible corner of the final tier.
+    /// The first corner with the largest match wins ties.
+    pub final_incident_named: Vec<usize>,
+    /// Whether a final corner is incident to every stated tier reference.
+    pub final_named_complete: bool,
 }

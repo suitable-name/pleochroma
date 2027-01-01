@@ -7,9 +7,8 @@
 use crate::model::performance::global_extreme_column_name;
 use std::fmt::Write as _;
 
-/// The indexes the library search predicate needs, shared verbatim between
-/// [`crate::db::sqlite::Database::migrate_search_indexes`] and `create_tables_if_not_exist`,
-/// same convention as [`DIAGRAM_PREVIEWS_TABLE_SQL`].
+/// The indexes the library search predicate needs, created in one place,
+/// `create_tables_if_not_exist`, on every open.
 ///
 /// SQLite does not index a `FOREIGN KEY` column by itself, and none of these is the leading
 /// column of a primary key, so without them each lookup below scans its table once per
@@ -80,11 +79,11 @@ macro_rules! diagram_previews_table_sql {
 /// old images outdated instead of leaving them indistinguishable from current ones.
 ///
 /// `preview_girdle_mm` and `preview_material_source` record how `preview_material` was
-/// decided (`crate::model::preview::PreviewMaterialState`): the girdle diameter the
+/// decided (`crate::model::preview::PreviewMaterialState`): the girdle width the
 /// material was sized with (`NULL` = not set) and whether the name came from the design's
-/// own file (`'design'`) or from the refractive-index pick (`'ri'`, and `NULL` on a row
-/// written before the column existed). They sit before the PNG blobs for the same reason
-/// `params_fingerprint` does, since the staleness scans read them for every design.
+/// own file (`'design'`) or from the refractive-index pick (`'ri'` or `NULL`).
+/// With `'unresolved'` the name records a refused material and the fingerprint records the
+/// inputs to that decision. These columns precede the PNG blobs for the staleness scans.
 pub(in crate::db::sqlite) const DIAGRAM_PREVIEWS_TABLE_SQL: &str =
     diagram_previews_table_sql!("IF NOT EXISTS diagram_previews");
 
@@ -97,9 +96,9 @@ pub(in crate::db::sqlite) const DIAGRAM_PREVIEWS_TABLE_SQL: &str =
 pub(in crate::db::sqlite) const DIAGRAM_PREVIEWS_REORDERED_TABLE_SQL: &str =
     diagram_previews_table_sql!("diagram_previews__reordered");
 
-/// `diagram_solid_extents`' full `CREATE TABLE IF NOT EXISTS` text, shared verbatim
-/// between [`crate::db::sqlite::Database::migrate_diagram_solid_extents_table`] and
-/// `create_tables_if_not_exist`, same convention as [`DIAGRAM_PREVIEWS_TABLE_SQL`].
+/// `diagram_solid_extents`' full `CREATE TABLE IF NOT EXISTS` text. Its one place is
+/// `create_tables_if_not_exist`, which runs on every open, so a library that lacks the
+/// table gets it there; there is no migration of its own.
 ///
 /// No BLOB column, so unlike `diagram_previews`/`diagram_tilt_curves` there is no
 /// `__reordered` staging variant and no entry in
@@ -122,9 +121,8 @@ pub(in crate::db::sqlite) const DIAGRAM_SOLID_EXTENTS_TABLE_SQL: &str = "
     );
 ";
 
-/// `diagram_solid_hull`'s full `CREATE TABLE IF NOT EXISTS` text, shared verbatim
-/// between [`crate::db::sqlite::Database::migrate_diagram_solid_hull_table`] and
-/// `create_tables_if_not_exist`, same convention as [`DIAGRAM_PREVIEWS_TABLE_SQL`].
+/// `diagram_solid_hull`'s full `CREATE TABLE IF NOT EXISTS` text. Its one place is
+/// `create_tables_if_not_exist`, which runs on every open; there is no migration of its own.
 ///
 /// `vertices` is a packed BLOB of little-endian `[f32; 3]` triples, declared LAST per
 /// the house convention (see [`crate::db::sqlite::Database::migrate_blob_columns_last`]).
@@ -174,11 +172,12 @@ pub(in crate::db::sqlite) const SAVED_ROUGH_PLANS_SUMMARY_COLUMN: &str = "summar
 /// design.
 ///
 /// `revision` counts the edits of a job: it starts at 0 and every edit raises it by one, so a
-/// writer that read a row can tell that another edit landed in between. It is declared after
-/// `snapshot` because `ALTER TABLE ... ADD COLUMN` puts it there in a table that predates it
-/// ([`crate::db::sqlite::Database::add_render_job_revision`]), and a fresh table must have the
-/// columns of a migrated one, in the same order. A statement that reads it reads past the
-/// snapshot's overflow pages, so it costs more per row than the columns before `snapshot`.
+/// writer that read a row can tell that another edit landed in between. It is declared before
+/// `snapshot_version` and `snapshot`, because a list reads it and a column behind the snapshot
+/// is reached only through the snapshot's overflow pages. A table that predates it gets it
+/// appended by `ALTER TABLE ... ADD COLUMN`
+/// ([`crate::db::sqlite::Database::add_render_job_revision`]) and is then rebuilt into this order
+/// ([`crate::db::sqlite::Database::move_render_job_revision_before_snapshot`]).
 pub(in crate::db::sqlite) const RENDER_JOBS_TABLE_SQL: &str = "
     CREATE TABLE IF NOT EXISTS render_jobs (
         job_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -197,9 +196,9 @@ pub(in crate::db::sqlite) const RENDER_JOBS_TABLE_SQL: &str = "
         updated_at INTEGER NOT NULL,
         started_at INTEGER,
         finished_at INTEGER,
+        revision INTEGER NOT NULL DEFAULT 0,
         snapshot_version INTEGER NOT NULL,
-        snapshot TEXT NOT NULL,
-        revision INTEGER NOT NULL DEFAULT 0
+        snapshot TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_render_jobs_position ON render_jobs (position, job_id);
@@ -228,9 +227,8 @@ pub(in crate::db::sqlite) const RI_RANGES_TABLE_SQL: &str = "
     );
 ";
 
-/// `diagram_planner_exclusions`' full `CREATE TABLE IF NOT EXISTS` text, shared verbatim
-/// between [`crate::db::sqlite::Database::migrate_planner_exclusion_table`] and
-/// `create_tables_if_not_exist`, same convention as [`DIAGRAM_PREVIEWS_TABLE_SQL`].
+/// `diagram_planner_exclusions`' full `CREATE TABLE IF NOT EXISTS` text. Its one place is
+/// `create_tables_if_not_exist`, which runs on every open; there is no migration of its own.
 ///
 /// One row per design the Rough Planner must leave out of its candidate set; the mere
 /// presence of the row is the flag, so the table carries no other column and no BLOB. It
@@ -244,9 +242,8 @@ pub(in crate::db::sqlite) const DIAGRAM_PLANNER_EXCLUSIONS_TABLE_SQL: &str = "
     );
 ";
 
-/// `diagram_frosting`'s full `CREATE TABLE IF NOT EXISTS` text, shared verbatim between
-/// [`crate::db::sqlite::Database::migrate_diagram_frosting_table`] and
-/// `create_tables_if_not_exist`, same convention as [`DIAGRAM_PREVIEWS_TABLE_SQL`].
+/// `diagram_frosting`'s full `CREATE TABLE IF NOT EXISTS` text. Its one place is
+/// `create_tables_if_not_exist`, which runs on every open; there is no migration of its own.
 ///
 /// One row per frosted tier of a library design, keyed by `entry_id` and the tier's position
 /// in the design's schedule. `facet_slots` is the comma-separated, ascending list of the
@@ -265,9 +262,8 @@ pub(in crate::db::sqlite) const DIAGRAM_FROSTING_TABLE_SQL: &str = "
     );
 ";
 
-/// `design_variants`' full `CREATE TABLE`/`CREATE INDEX IF NOT EXISTS` text, shared
-/// verbatim between [`crate::db::sqlite::Database::migrate_design_variants_table`] and
-/// `create_tables_if_not_exist`, same convention as [`DIAGRAM_PREVIEWS_TABLE_SQL`].
+/// `design_variants`' full `CREATE TABLE`/`CREATE INDEX IF NOT EXISTS` text. Its one place is
+/// `create_tables_if_not_exist`, which runs on every open; there is no migration of its own.
 ///
 /// Keyed by the design's UUID (`design_uuid`), NOT by `entry_id`: a design opened from a
 /// file that was never in the catalogue has no entry, and the UUID is the one identity
@@ -294,8 +290,7 @@ pub(in crate::db::sqlite) const DESIGN_VARIANTS_TABLE_SQL: &str = "
         ON design_variants (design_uuid);
 ";
 
-/// `design_cut_progress`' full `CREATE TABLE IF NOT EXISTS` text, shared verbatim between
-/// [`crate::db::sqlite::Database::migrate_design_cut_progress_table`] and
+/// `design_cut_progress`' full `CREATE TABLE IF NOT EXISTS` text; its one place is
 /// `create_tables_if_not_exist`.
 ///
 /// One row per step a cutter marked done, keyed by the design's UUID and the step's key
@@ -312,8 +307,7 @@ pub(in crate::db::sqlite) const DESIGN_CUT_PROGRESS_TABLE_SQL: &str = "
     );
 ";
 
-/// `design_lighting`'s full `CREATE TABLE IF NOT EXISTS` text, shared verbatim between
-/// [`crate::db::sqlite::Database::migrate_design_lighting_table`] and
+/// `design_lighting`'s full `CREATE TABLE IF NOT EXISTS` text; its one place is
 /// `create_tables_if_not_exist`.
 ///
 /// At most one row per design: the lighting preset it was last shown under. The settings
@@ -329,9 +323,8 @@ pub(in crate::db::sqlite) const DESIGN_LIGHTING_TABLE_SQL: &str = "
     );
 ";
 
-/// `tags`/`diagram_tag_links`' full `CREATE TABLE IF NOT EXISTS` text, shared verbatim
-/// between [`crate::db::sqlite::Database::migrate_tag_tables`] and
-/// `create_tables_if_not_exist`, same convention as [`DIAGRAM_PREVIEWS_TABLE_SQL`].
+/// `tags`/`diagram_tag_links`' full `CREATE TABLE IF NOT EXISTS` text; its one place is
+/// `create_tables_if_not_exist`, which runs on every open.
 pub(in crate::db::sqlite) const TAG_TABLES_SQL: &str = "
     CREATE TABLE IF NOT EXISTS tags (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -354,13 +347,15 @@ pub(in crate::db::sqlite) const TAG_TABLES_SQL: &str = "
 /// not a `const` like [`DIAGRAM_PREVIEWS_TABLE_SQL`], since the derived-column tail
 /// needs iterating `all_global_extreme_columns` at runtime.
 ///
-/// `generated_at`/`params_fingerprint`/the 6 `perf_*` columns are declared BEFORE the two
+/// `generated_at`/`params_fingerprint`/`figure_model`/the 6 `perf_*` columns are declared BEFORE the two
 /// BLOB columns (`curves`/`curve_image`). See
 /// [`crate::db::sqlite::Database::migrate_blob_columns_last`].
 ///
 /// `params_fingerprint` is an opaque caller-built string naming what the stored sweep
 /// was computed with (renderer build, lighting pose, material); `NULL` on a row written
 /// before the column existed. See [`DIAGRAM_PREVIEWS_TABLE_SQL`] for how it is used.
+/// `figure_model` is the number of the figure model the curves were computed with; `NULL` is a
+/// row of an older model (see [`TILT_FIGURE_MODEL_TRIGGER_SQL`]).
 /// `curve_image` is never written (nothing renders a stored graph); the column stays so
 /// that an existing database needs no rebuild to drop it.
 pub(in crate::db::sqlite) fn diagram_tilt_curves_table_sql() -> String {
@@ -380,15 +375,16 @@ pub(in crate::db::sqlite) fn diagram_tilt_curves_reordered_table_sql() -> String
 
 /// Shared by [`diagram_tilt_curves_table_sql`]/[`diagram_tilt_curves_reordered_table_sql`]:
 /// builds `CREATE TABLE [IF NOT EXISTS] {table_name} (...)` with `entry_id`,
-/// `generated_at`, `params_fingerprint`, and the 6 derived `perf_*` REAL columns first
-/// and the `curves`/`curve_image` BLOBs last.
+/// `generated_at`, `params_fingerprint`, `figure_model` and the 6 derived `perf_*` REAL columns
+/// first and the `curves`/`curve_image` BLOBs last.
 fn diagram_tilt_curves_table_sql_named(table_name: &str, if_not_exists: bool) -> String {
     let if_not_exists = if if_not_exists { "IF NOT EXISTS " } else { "" };
     let mut sql = format!(
         "CREATE TABLE {if_not_exists}{table_name} (
     entry_id INTEGER PRIMARY KEY,
     generated_at INTEGER,
-    params_fingerprint TEXT,\n"
+    params_fingerprint TEXT,
+    figure_model INTEGER,\n"
     );
     for (metric, extreme) in crate::model::performance::all_global_extreme_columns() {
         let _ = writeln!(
@@ -404,6 +400,23 @@ fn diagram_tilt_curves_table_sql_named(table_name: &str, if_not_exists: bool) ->
     );
     sql
 }
+
+/// The name of the trigger of [`TILT_FIGURE_MODEL_TRIGGER_SQL`].
+pub(in crate::db::sqlite) const TILT_FIGURE_MODEL_TRIGGER: &str = "clear_tilt_figure_model";
+
+/// The trigger that clears a row's `figure_model` whenever its `curves` are written.
+///
+/// A library file can be written by a program that does not know the column: its upsert names
+/// the columns it knows, so the stamp of the curves it replaces would stay. The writer of this
+/// crate sets the stamp again in a second statement of the same transaction
+/// ([`crate::db::sqlite::Database::save_tilt_curves`]). Without `IF NOT EXISTS`, so that the
+/// text SQLite stores is this one: a program that refuses foreign triggers on a table compares
+/// with it.
+pub const TILT_FIGURE_MODEL_TRIGGER_SQL: &str = "CREATE TRIGGER clear_tilt_figure_model
+AFTER UPDATE OF curves ON diagram_tilt_curves
+BEGIN
+    UPDATE diagram_tilt_curves SET figure_model = NULL WHERE entry_id = NEW.entry_id;
+END";
 
 /// The `diagram_tilt_curves` columns that the current table does not have. They are dropped by
 /// [`crate::db::sqlite::Database::migrate_prune_tilt_curve_aggregate_columns`]. A frozen

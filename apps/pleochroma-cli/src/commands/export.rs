@@ -10,7 +10,7 @@
 //! - `psdd` (alias `pleochroma`): the file the design was opened from, with the design
 //!   swapped in (see [`Loaded::design_text`]).
 //! - `gcs`: `pleochroma_formats::gcs::to_gcs_string_with_frosting` on the `asc` schedule,
-//!   with the design's frosted tiers and facets (experimental, as in the editor).
+//!   with the design's frosted tiers and facets.
 //! - `html`: `pleochroma_editor::cut_sheet::cutting_sheet_document_with_default`: the cutting
 //!   instructions in the standard template (the four views as line drawings), then the shaded
 //!   renderings, masts and carat estimate. Headed by the file's own title, designer, shape and
@@ -33,7 +33,7 @@ use crate::{
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::Design;
 use pleochroma_editor::cut_sheet::{
-    cutting_sheet_document_with_default, cutting_sheet_pdf_with_default,
+    SheetMaterials, cutting_sheet_document_with_default, cutting_sheet_pdf_with_default,
 };
 use pleochroma_formats::{
     asc::{AscSchedule, to_asc_string},
@@ -53,11 +53,9 @@ fn export_schedule(
     catalogue: &Catalogue,
     kind: &str,
 ) -> Result<AscSchedule, CliError> {
-    let mut schedule = design
-        .try_to_asc_schedule_from_solved_with(solved, catalogue.custom())
-        .map_err(|error| CliError::design(format!("cannot write the design as {kind}: {error}")))?;
-    design.append_concave_footnotes(&mut schedule);
-    Ok(schedule)
+    design
+        .try_to_asc_schedule_for_export_with(solved, catalogue.custom())
+        .map_err(|error| CliError::design(format!("cannot write the design as {kind}: {error}")))
 }
 
 /// What `export` writes: text for every format but `pdf`, bytes for it.
@@ -65,8 +63,11 @@ fn export_schedule(
 enum Exported {
     /// A text format.
     Text(String),
-    /// A binary format (the PDF sheet).
-    Bytes(Vec<u8>),
+    /// The PDF bytes and any notice about missing glyphs.
+    Bytes {
+        bytes: Vec<u8>,
+        notice: Option<String>,
+    },
 }
 
 /// The contents of `loaded` in `format`. `date_text` is what the html and pdf sheets print
@@ -85,6 +86,8 @@ fn export_contents(
     let design = &loaded.design;
     let analysis = analyze(design);
     let solved = analysis.require_stone(design)?;
+    // The sheets' carat estimate needs the custom materials' recorded gravities.
+    let specific_gravity = catalogue.specific_gravity(loaded.file_snapshot());
     match format {
         ExportFormat::Asc => {
             let schedule = export_schedule(design, solved, catalogue, ".asc")?;
@@ -108,7 +111,10 @@ fn export_contents(
         ExportFormat::Html => cutting_sheet_document_with_default(
             design,
             solved,
-            catalogue.custom(),
+            SheetMaterials {
+                custom: catalogue.custom(),
+                specific_gravity: &specific_gravity,
+            },
             catalogue.stored_default(design),
             &loaded.sheet_details(date_text),
         )
@@ -117,11 +123,20 @@ fn export_contents(
         ExportFormat::Pdf => cutting_sheet_pdf_with_default(
             design,
             solved,
-            catalogue.custom(),
+            SheetMaterials {
+                custom: catalogue.custom(),
+                specific_gravity: &specific_gravity,
+            },
             catalogue.stored_default(design),
             &loaded.sheet_details(date_text),
         )
-        .map(Exported::Bytes)
+        .map(|pdf| {
+            let notice = pdf.notice();
+            Exported::Bytes {
+                bytes: pdf.bytes,
+                notice,
+            }
+        })
         .map_err(|error| CliError::design(format!("cannot write the design as .pdf: {error}"))),
     }
 }
@@ -141,7 +156,9 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &ExportArgs) -> Command
     let outcome = Outcome::default();
     Ok(match exported {
         Exported::Text(text) => outcome.with_file(args.out.clone(), text),
-        Exported::Bytes(bytes) => outcome.with_binary_file(args.out.clone(), bytes),
+        Exported::Bytes { bytes, notice } => {
+            outcome.with_binary_file_and_note(args.out.clone(), bytes, notice)
+        }
     })
 }
 
@@ -153,7 +170,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &ExportArgs) -> Command
 /// writer refuses it.
 pub fn run(args: &ExportArgs) -> CommandResult {
     let (loaded, catalogue) = open(&args.design, args.db.as_deref())?;
-    execute(&loaded, &catalogue, args)
+    loaded.with_all_notes(execute(&loaded, &catalogue, args))
 }
 
 #[cfg(test)]
@@ -161,7 +178,7 @@ mod tests {
     use super::*;
     use crate::{
         load::from_bytes,
-        outcome::{EXIT_DESIGN, EXIT_OK, EXIT_USAGE},
+        outcome::{EXIT_DESIGN, EXIT_IO, EXIT_OK, EXIT_USAGE},
         testing,
     };
     use pleochroma_cut_core::{Design, Edit, PreformSpec, ScheduleMeta, TierFrosting};
@@ -169,6 +186,7 @@ mod tests {
         asc::AscTier,
         gcs::{gcs_to_asc_schedule, parse_gcs, to_gcs_string},
     };
+    use std::path::Path;
 
     fn loaded() -> Loaded {
         Loaded::in_memory(testing::template(), "round.psdd")
@@ -183,7 +201,7 @@ mod tests {
     ) -> Result<String, CliError> {
         match export_contents(loaded, catalogue, format, date_text)? {
             Exported::Text(text) => Ok(text),
-            Exported::Bytes(_) => panic!("{format:?} is a binary format"),
+            Exported::Bytes { .. } => panic!("{format:?} is a binary format"),
         }
     }
 
@@ -195,7 +213,7 @@ mod tests {
         match export_contents(&loaded(), &Catalogue::default(), ExportFormat::Pdf, "")
             .expect("exports")
         {
-            Exported::Bytes(bytes) => bytes,
+            Exported::Bytes { bytes, .. } => bytes,
             Exported::Text(_) => panic!("the PDF is bytes"),
         }
     }
@@ -214,8 +232,8 @@ mod tests {
     #[test]
     fn asc_text_is_what_the_editors_export_writes() {
         let design = testing::template();
-        let mut schedule = design.to_asc_schedule_with(&[]).expect("the design solves");
-        design.append_concave_footnotes(&mut schedule);
+        let solved = design.solve().expect("the design solves");
+        let schedule = design.to_asc_schedule_for_export(&solved);
         let editor = to_asc_string(&schedule).expect("the editor's schedule is writable");
         let text = text_in(ExportFormat::Asc);
         assert_eq!(text, editor);
@@ -326,7 +344,7 @@ mod tests {
             assert!(
                 (back.angle_deg - was.angle_deg).abs() < 1e-6 || girdle,
                 "tier {k} ({}): angle {} came back as {}",
-                was.name,
+                was.name(),
                 was.angle_deg,
                 back.angle_deg
             );
@@ -335,16 +353,16 @@ mod tests {
                     back.angle_deg.is_sign_negative(),
                     was.angle_deg.is_sign_negative(),
                     "tier {k} ({}): a table is +0, a culet -0",
-                    was.name
+                    was.name()
                 );
             }
-            assert_eq!(back.name, was.name, "tier {k}");
+            assert_eq!(back.name(), was.name(), "tier {k}");
             let (after, before) = (positions(back, gear), positions(was, gear));
-            assert_eq!(after.len(), before.len(), "tier {k} ({})", was.name);
+            assert_eq!(after.len(), before.len(), "tier {k} ({})", was.name());
             assert!(
                 after.iter().zip(&before).all(|(a, b)| (a - b).abs() < 1e-4),
                 "tier {k} ({}): index positions {before:?} came back as {after:?}",
-                was.name
+                was.name()
             );
         }
     }
@@ -396,10 +414,117 @@ mod tests {
             export_text(&loaded, catalogue, ExportFormat::Html, "").expect("exports")
         };
 
-        let stored = sheet(&Catalogue::from_rows(&[row(Some(0.0), Some(0.0))], None));
+        let stored =
+            sheet(&Catalogue::from_rows(&[row(Some(0.0), Some(0.0))], None).expect("snapshots"));
         assert!(stored.contains("<h2>Orientation</h2>"), "{stored}");
-        let unset = sheet(&Catalogue::from_rows(&[row(None, None)], None));
+        let unset = sheet(&Catalogue::from_rows(&[row(None, None)], None).expect("snapshots"));
         assert!(!unset.contains("<h2>Orientation</h2>"), "{unset}");
+    }
+
+    /// The library row of "Zorbium" with the recorded specific gravity `specific_gravity`.
+    fn zorbium(
+        specific_gravity: Option<f32>,
+    ) -> pleochroma_vault::model::material::CustomMaterialRow {
+        pleochroma_vault::model::material::CustomMaterialRow {
+            name: "Zorbium".to_string(),
+            refractive_index: 1.76,
+            dispersion: 0.02,
+            birefringence: -0.008,
+            absorption_rgb: [0.0, 0.0, 0.0],
+            crystal_system: Some("Trigonal".to_string()),
+            optical_character: Some("UniaxialNegative".to_string()),
+            biaxial_delta_beta_alpha: None,
+            per_axis_dispersion_json: None,
+            specific_gravity,
+            color_recipe_json: None,
+            dispersion_model_json: None,
+            absorption_bands_json: None,
+            c_axis_tilt_deg: None,
+            c_axis_azimuth_deg: None,
+            c_axis_second_azimuth_deg: None,
+            inclusion_families_json: None,
+            structure_json: None,
+            gem_data_json: None,
+        }
+    }
+
+    /// Writes a box 8 mm wide cut from `material` as the design file `name`, carrying the
+    /// snapshot of `library`'s material of that name. The box is a `2 x 2 x 2` rough with a
+    /// table at mast 0.5: `2 x 2 x 1.5 = 6` units^3, `6 * 4^3 = 384` mm^3, so it weighs
+    /// `384 * SG / 200` carats.
+    fn write_box(name: &str, material: &str, library: &Catalogue) -> String {
+        let mut design = Design::fresh(PreformSpec::block(1.0, 1.0, 2.0), 96, 4, 1.62);
+        design.tiers.push(pleochroma_cut_core::ConstraintTier {
+            angle_deg: 0.0,
+            name: "T".to_string(),
+            indices: Vec::new(),
+            constraint: pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference(0.5),
+            imported_meet: None,
+            original_notes: None,
+            detached: Vec::new(),
+        });
+        design.ensure_tier_ids();
+        design.girdle_diameter_mm = Some(8.0);
+        design.material = crate::materials::named_selection(&design.material, material);
+        let text = Loaded::in_memory(design.clone(), name)
+            .design_text(&design, library)
+            .expect("the box is written");
+        let path = testing::temp_path(name);
+        std::fs::write(&path, text).expect("the fixture folder is writable");
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The html sheet the `export` command writes for the design file at `input`.
+    fn exported_html(input: &str) -> String {
+        let target = format!("{input}.html");
+        let outcome = testing::run(&["export", input, "--out", &target]);
+        assert_eq!(outcome.exit, EXIT_OK, "{}", outcome.stderr);
+        testing::file_text(&outcome, &target)
+            .expect("written")
+            .to_string()
+    }
+
+    /// `384 * 3.9 / 200 = 7.488` carats from the gravity the file or the library records; none
+    /// without one; a built-in control (diamond, 3.52: `6.7584`).
+    ///
+    /// The PDF is the cutting-instructions template alone, which has no place for a carat line
+    /// (`cutting_sheet_pdf_with_default`), so its bytes are the same with and without a gravity.
+    #[test]
+    fn the_sheets_weigh_a_custom_material_by_its_recorded_gravity() {
+        let weighed = Catalogue::from_rows(&[zorbium(Some(3.9))], None).expect("snapshots");
+        let input = write_box("export-sg.psdd", "Zorbium", &weighed);
+        let html = exported_html(&input);
+        assert!(html.contains("7.49 ct at 8.00 mm wide"), "{html}");
+
+        let (loaded, catalogue) = open(Path::new(&input), None).expect("the box opens");
+        // What both sheet writers are handed: with no library, the gravity the file records.
+        let gravity = catalogue.specific_gravity(loaded.file_snapshot());
+        assert!(
+            matches!(
+                gravity.as_slice(),
+                [(name, sg)] if name == "Zorbium" && (sg - 3.9).abs() < 1e-6
+            ),
+            "{gravity:?}"
+        );
+        let written = match export_contents(&loaded, &catalogue, ExportFormat::Pdf, "") {
+            Ok(Exported::Bytes { bytes, .. }) => bytes,
+            other => panic!("a PDF, not {other:?}"),
+        };
+        assert_eq!(written, editor_pdf_bytes(&loaded, &catalogue, &gravity));
+        assert_eq!(written, editor_pdf_bytes(&loaded, &catalogue, &[]));
+
+        // The library's own row, whatever the file carries.
+        let heavier = Catalogue::from_rows(&[zorbium(Some(2.0))], None).expect("snapshots");
+        let html = export_text(&loaded, &heavier, ExportFormat::Html, "").expect("exports");
+        assert!(html.contains("3.84 ct at 8.00 mm wide"), "{html}");
+
+        let unweighed = Catalogue::from_rows(&[zorbium(None)], None).expect("snapshots");
+        let html = exported_html(&write_box("export-no-sg.psdd", "Zorbium", &unweighed));
+        assert!(!html.contains("Carat weight"), "{html}");
+
+        let diamond = write_box("export-sg-diamond.psdd", "Diamond", &Catalogue::default());
+        let html = exported_html(&diamond);
+        assert!(html.contains("6.76 ct at 8.00 mm wide"), "{html}");
     }
 
     /// The date is text the caller gives: none leaves the template's date cell blank (so the
@@ -432,15 +557,48 @@ mod tests {
         assert_eq!(pdf_bytes(), pdf_bytes(), "the PDF has no date and no ID");
     }
 
-    /// `--format pdf` writes the cutting sheet as a PDF: the template with the design's own
-    /// sections, in bytes.
+    /// `--format pdf` writes the cutting sheet as a PDF: exactly the bytes the editor's
+    /// `cutting_sheet_pdf_with_default` produces for the same design, solve and sheet details.
+    ///
+    /// This test changed because the PDF text became glyph ids (Noto Sans subsets, Type0 /
+    /// Identity-H, TJ arrays) so literal strings such as
+    /// `(Pavilion)` do not exist. The text content is
+    /// tested in the editor crate, which reads it back through the `ToUnicode` map.
     #[test]
     fn pdf_bytes_are_the_cutting_sheet() {
         let bytes = pdf_bytes();
         assert!(bytes.starts_with(b"%PDF-"));
         let has = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
-        assert!(has(b"(Pavilion)"));
-        assert!(has(b"(Crown)"));
+        assert!(has(b"NotoSans"), "the font is embedded");
+        assert!(has(b"/FontFile2"), "the font program is embedded");
+
+        let editor = editor_pdf_bytes(&loaded(), &Catalogue::default(), &[]);
+        assert_eq!(bytes, editor, "the CLI writes the editor's cutting sheet");
+    }
+
+    /// The editor's PDF for `loaded`, with the specific gravities the test states.
+    fn editor_pdf_bytes(
+        loaded: &Loaded,
+        catalogue: &Catalogue,
+        specific_gravity: &[(String, f64)],
+    ) -> Vec<u8> {
+        let design = &loaded.design;
+        let analysis = analyze(design);
+        let solved = analysis
+            .require_stone(design)
+            .expect("the template is a stone");
+        cutting_sheet_pdf_with_default(
+            design,
+            solved,
+            SheetMaterials {
+                custom: catalogue.custom(),
+                specific_gravity,
+            },
+            catalogue.stored_default(design),
+            &loaded.sheet_details(""),
+        )
+        .expect("the editor writes the sheet")
+        .bytes
     }
 
     #[test]
@@ -464,19 +622,80 @@ mod tests {
         }
     }
 
-    /// An `--out` file ending in `.pdf` picks the PDF and writes its bytes as they are.
+    const MISSING_LETTERS_NOTE: &str = "The PDF's font has no letters for 翡, so they print as boxes. \
+                                       The HTML sheet shows them.\n";
+
+    fn write_pdf_design(name: &str, title: &str) -> String {
+        let mut design = testing::template();
+        design.meta.headers = vec![title.to_string()];
+        testing::write_design(name, &design)
+    }
+
+    fn run_pdf_export(input: &str, target: &Path) -> Outcome {
+        crate::run(&[
+            "export".to_string(),
+            input.to_string(),
+            "--out".to_string(),
+            target.to_string_lossy().into_owned(),
+        ])
+    }
+
+    /// An `--out` file ending in `.pdf` queues the PDF bytes and any notice for a successful write.
     #[test]
     fn end_to_end_a_pdf_file_is_written_as_bytes() {
-        let input = testing::write_design("export-e2e-pdf.psdd", &testing::template());
+        let input = write_pdf_design("export-e2e-pdf.psdd", "翡 Oval");
         let target = testing::temp_path("export-e2e.pdf")
             .to_string_lossy()
             .into_owned();
         let outcome = testing::run(&["export", &input, "--out", &target]);
         assert_eq!(outcome.exit, EXIT_OK, "{}", outcome.stderr);
+        assert_eq!(outcome.stderr, "");
         assert_eq!(outcome.files.len(), 1);
         let file = &outcome.files[0];
         assert!(file.contents().starts_with(b"%PDF-"));
         assert_eq!(file.text, "", "a binary file has no text");
+        assert_eq!(
+            file.write_note.as_deref(),
+            Some(MISSING_LETTERS_NOTE.trim_end_matches('\n')),
+        );
+    }
+
+    #[test]
+    fn a_pdf_with_missing_letters_prints_a_note() {
+        for (case, title, expected_note) in [
+            ("missing", "翡 Oval", MISSING_LETTERS_NOTE),
+            ("supported", "Oval", ""),
+        ] {
+            let input = write_pdf_design(&format!("export-pdf-{case}.psdd"), title);
+            let target = testing::temp_path(&format!("export-pdf-{case}.pdf"));
+            let outcome = run_pdf_export(&input, &target);
+
+            assert_eq!(outcome.exit, EXIT_OK, "{}", outcome.stderr);
+            assert!(outcome.stdout.is_empty(), "{title}");
+            assert_eq!(
+                outcome.stderr,
+                format!("wrote {}\n{expected_note}", target.display()),
+                "{title}",
+            );
+            let (loaded, catalogue) = open(Path::new(&input), None).expect("fixture opens");
+            let editor = editor_pdf_bytes(&loaded, &catalogue, &[]);
+            let written = std::fs::read(&target).expect("the PDF was written");
+            assert_eq!(written, editor, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_pdf_that_cannot_be_written_prints_only_the_error() {
+        let input = write_pdf_design("export-unwritable-pdf.psdd", "翡 Oval");
+        let target = testing::temp_path("export-unwritable.pdf");
+        std::fs::create_dir_all(&target).expect("the PDF target is a directory");
+        let outcome = run_pdf_export(&input, &target);
+
+        assert_eq!(outcome.exit, EXIT_IO, "{}", outcome.stderr);
+        assert_eq!(outcome.stdout, "");
+        let prefix = format!("error: cannot write {}: ", target.display());
+        assert!(outcome.stderr.starts_with(&prefix), "{}", outcome.stderr);
+        assert_eq!(outcome.stderr.lines().count(), 1, "{}", outcome.stderr);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 ## What You Will Do
 
-A **tutorial** is a short guided lesson inside the program. A small panel walks you
+A *tutorial* is a short guided lesson inside the program. A small panel walks you
 through one tool step by step, outlines the control each step is about, and moves on
 by itself when you have done what the step asks. This chapter covers where the
 tutorials are, how to start one, what the panel does, the welcome tour a new user sees
@@ -13,23 +13,25 @@ other tutorial works the same way.
 
 ## Finding the Tutorials
 
-There are four ways to open the **tutorial browser**, and they all show the same list:
+There are three ways to open the *tutorial browser*, and they all show the same list:
 
-- Choose **Help → Tutorials...** in the menu bar.
-- Press **Ctrl+K** and type `tutorials` (Chapter 19).
+- Choose **Help > Tutorials...** in the menu bar.
+- Press Ctrl+K and type `tutorials` (Chapter 19).
 - Click **Browse All Tutorials...** at the bottom of the empty state, the screen shown
   until a design is created, loaded or opened.
-- Click **Start from a Library Design** in the same empty state if you would rather
-  begin from a design that already exists. It shows the library and puts the cursor in
-  its search box. Click a design there to open it (Chapter 3).
+
+The same empty state has a separate route that does not open the tutorial browser:
+click **Start from a Library Design** if you would rather begin from a design that
+already exists. It shows the library and puts the cursor in its search box. Click a
+design there to open it (Chapter 3).
 
 When a tutorial starts, the window shows what its first step is about: the Design place,
 the side panel and the tab the step points at (Tiers, Stone, Lighting or Render). This
 happens once, at
-the start, also when the tutorial first makes or loads its own design. From the
+the start, also when the tutorial first makes its own design. From the
 second step on the page is left alone, and **Show Me Where** takes you to a step's
-controls when they are not on screen. A step that keeps the places locked is never
-moved to another place.
+controls when they are not on screen. The Design place is never locked: **Show Me Where**
+also brings you back to it from the Cutting Instructions and the Files & Downloads place.
 
 The browser is a small window over the main window. It shows:
 
@@ -40,19 +42,18 @@ The browser is a small window over the main window. It shows:
   "Building a Tutorial from a Library Design" below). A section with no tutorial left after a search is not shown.
 - **A row for each tutorial:** its name, how many steps it has, a one-line summary of
   what it teaches, and a **Start** button.
-- **A Done mark** on every tutorial you have finished. Its button then reads
+- A Done mark on every tutorial you have finished. Its button then reads
   **Restart**, so you can run it again.
-- **A search box** that already has the cursor. Type a few words; a tutorial stays in
+- A search box that already has the cursor. Type a few words; a tutorial stays in
   the list when every word appears in its name, its summary or its section name.
-  Capitals do not matter. Press **Enter** to start the first tutorial in the list.
-- **A line under the list** saying how many tutorials you have finished.
+  Capitals do not matter. Press Enter to start the first tutorial in the list.
+- A line under the list saying how many tutorials you have finished.
 - **Reset Progress**, which removes every Done mark. It does not touch your designs,
   and the welcome dialog does not come back. The same action is in
-  **Edit → Preferences...** (Chapter 17).
+  **Edit > Preferences...** (Chapter 17).
 
-Close the browser with **Close**, the cross at its top right, **Esc**, or a click
-outside it. The list grows as the program does, so this chapter does not name every
-tutorial.
+Close the browser with **Close**, the cross at its top right, Esc, or a click
+outside it.
 
 ## Starting a Tutorial
 
@@ -63,14 +64,10 @@ first step. What happens before that depends on what the tutorial needs:
   tour and the New Design Walkthrough are like this.
 - **It needs a design to be open.** If none is, its **Start** button is dim and the row
   says "Open or create a design first." Open or create one, then start it again.
-- **It starts from a new design.** The program makes the new design for you, with 96
-  teeth, 8-fold symmetry and mirror on. If the design you have open has unsaved
-  changes, the usual question appears first: save, discard or cancel. **Cancel** stops
+- **It starts from a new design.** The program makes the new design for you: an empty
+  one with 96 teeth, 8-fold symmetry and mirror on, or one of the templates. If the
+  design you have open has unsaved changes, the usual question appears first: save, discard or cancel. **Cancel** stops
   the tutorial from starting and leaves your design as it was.
-- **It starts from a library design.** The program opens that library design into the
-  editor, with the same unsaved-changes question first. A design that has to be
-  downloaded from a remote library can take a few seconds. The panel opens once the
-  design is there, and gives up quietly if it never arrives.
 
 Only one tutorial runs at a time. Starting another one replaces the one on screen.
 
@@ -84,16 +81,18 @@ The library design itself is not opened and is never changed: you build in a new
 
 **Starting it.** Select a design in the library, then do one of these:
 
-- Click the **steps button** (a small staircase) in the design header, next to the
-  export buttons.
+- Click **More Actions** in the design header and choose **Build This Design**.
+  Look for the three-dot button in that header. A screen reader calls it More Actions.
 - Right-click the design's card, or click the three dots on it, and choose
   **Build This Design**.
-- Press **Ctrl+K** and choose **Build the Selected Library Design**.
+- Press Ctrl+K and choose **Build the Selected Library Design**.
 
 It works for the local library and for a remote one. A toast says the lesson is being
 prepared; a large design can take a few seconds, because the program has to solve it to
 know every depth. The buttons are dim meanwhile, so a second click does nothing. When the
-lesson is ready the guide panel opens at its first step.
+lesson is ready the guide panel opens at its first step. If you have started or gone on with
+another tutorial meanwhile, that one stays, and a message says that the lesson waits in the
+tutorial browser.
 
 A lesson cannot be made for every design. The toast says why when the design has no tiers,
 when the library entry only has an angle table and no cutting file (every depth would be
@@ -109,7 +108,7 @@ zero), or when the design does not solve.
    first, so your own work is safe. The step finishes when the new design has the
    original's gear, symmetry order and mirror setting. The preform only has to be bigger
    than the finished stone.
-2. **One step for each tier, in cutting order**, which is the order of the cutting sheet:
+2. **One step for each tier, in cutting order.** This is the order of the cutting sheet:
    the girdle and pavilion tiers first, then the crown, the table last. A step is titled
    with the tier's code on the sheet, followed by the tier's own name when it has one
    (for example "Add P1 Pavilion Main"). Each step lists
@@ -118,7 +117,7 @@ zero), or when the design does not solve.
    is shorter, with the plain positions beside it. A short note says what the tier is
    for. The step finishes when a tier with that name, an angle within 0.02 degrees, the
    same index positions and the same kind of Meets is in the design.
-3. **Concave tiers** get a step of their own, placed where the cutting sheet puts them. It
+3. Concave tiers get a step of their own, placed where the cutting sheet puts them. It
    lists the tier's fields and the tool, and finishes when the design has that many concave
    tiers.
 4. **Solve and check.** Solve the design. The step finishes by itself when the result is a
@@ -185,7 +184,7 @@ it again.
 The viewing lessons recognize all six views of the picture: Solid, Path-Traced, Solid + Path-Traced,
 Diagram, Ray-Traced and Solid + Ray-Traced. Keys 1–4 keep their meanings; 5 selects
 Ray-Traced, and Solid + Ray-Traced has no key (keep Solid selected and click Ray-Traced).
-Ray-Traced is an image approximation with fixed AA taps; switching to it changes
+Ray-Traced approximates the image using rays at fixed places in every pixel. Switching to it changes
 neither the solved geometry nor the metrics model. The lesson's highlighted view
 controls remain the way to follow a step that names a particular mode.
 
@@ -208,8 +207,8 @@ their steps wait for an action that leaves no trace in the design, such as a fac
 file written or the glossary opened; the program notices those itself. The solving,
 checking, optimizing and comparing tutorials start from the Standard Round Brilliant or the
 Rich Teaching Design (cards 1 and 5). Several of them use controls that belong to the
-Advanced interface; a step about one of those shows it even while the program is in Simple
-mode.
+Advanced interface; a step about one of those shows it even while the program is in the Simple
+interface.
 
 ### Getting Started
 
@@ -249,7 +248,7 @@ Section **Arranging and Repeating Tiers**:
 - **Multi-Select** ticks several tiers, offsets their angles together and deletes them
   together.
 - **Generate Steps** writes a ladder of tiers with a fixed angle step.
-- **Keep Linked** writes a ladder whose rungs follow the first one, then frees a rung.
+- **Keep Linked** (Advanced) writes a ladder whose rungs follow the first one, then frees a rung.
 - **Mirror to Other Block** copies a tier to the opposite side of the girdle.
 
 Section **Meets, Relations and Concave Tiers**:
@@ -258,6 +257,8 @@ Section **Meets, Relations and Concave Tiers**:
   shows a rename following the tiers that meet the renamed one. It starts from the
   Standard Round Brilliant, whose crown and pavilion each keep other tiers with an exact
   scale value, so the stone still solves when one tier leaves its depth to the solver.
+- **Meets: Pick the Corner** clicks the corner a tier is cut to, when it could meet its
+  facets in more than one.
 - **Meets in Millimeters** states a depth, a table width and a girdle thickness in
   millimeters, after giving the stone a girdle width.
 - **Pin to Mast** freezes the depth the solver found as an exact scale value. It also
@@ -280,7 +281,7 @@ Section **Solving and Checking**:
   result.
 - **Auto-Solve** turns the Auto-solve list off and on and says what the times mean.
 - **Reading the Solver Status** reads the status strip after a good solve and a failed
-  one, fixes a missing anchor and explains Abandon Solve.
+  one, fixes a missing anchor and explains Cancel Solve.
 - **The Overall Verdict** reads the Good, Check or Problem badge, opens its reasons and
   shows how a lower-index material changes it (Chapter 5).
 - **The verdict's Fix buttons** adds a missing table and snaps an index to the gear, each
@@ -292,7 +293,7 @@ Section **Solving and Checking**:
 
 Section **Improving a Design**:
 
-- **Deep Solve** checks a catalog design's solved stone against the proportions printed
+- **Deep Solve** checks a library design's solved stone against the proportions printed
   for it. It needs a design from the library, so its steps mostly read.
 - **Optimize** chooses an objective, opens the angle ranges, runs a short search, picks a
   candidate and applies it.
@@ -307,16 +308,16 @@ Section **Improving a Design**:
 - **Keep Trials** keeps the design as a trial after two changes, reads the Trials table
   against the Baseline and restores a trial (Chapter 18).
 - **Tune by Hand** works through the Tune view of the Optimize tab: picks a tier, nudges
-  its angle, reads the strip, accepts the tier and moves on (Chapter 8).
+  its angle, reads the figures card, accepts the tier and moves on (Chapter 8).
 - **Explore Paths** reads the pattern of the lesson design in the Paths view, runs a Quick
   search, previews a path and reads its card and detail page, then applies it and undoes it
-  (Chapter 31). The browser version does not offer it, like the other Optimize lessons.
+  (Chapter 31).
 
 Section **History, Variants and Comparing**:
 
 - **History Panel and Jumping** reads the list of changes, goes back to a step and comes
   forward again.
-- **Variants** saves two named copies of the design in your library, opens one, undoes the
+- **Variants** (Advanced) saves two named copies of the design in your library, opens one, undoes the
   open and compares two designs. The variants it saves stay in your library until you
   delete them; the last step says how.
 - **Baseline and Compare** sets the Baseline, changes the design, and reads the comparison
@@ -333,16 +334,22 @@ Section **Materials and Color**:
   readout and warnings.
 - **Stone Effects** adds haze, a frosted girdle, rounded edges and a girdle width to the
   picture, and shows each one in the Path-Traced view.
+- **Color Variants** shows a sapphire in one of its color variants, sets the color of each
+  direction by hand and keeps it as a variant of your own.
 - **Make a Watermelon Tourmaline** gives a custom material a Watermelon Color Pattern in
   the Color Pattern Editor (**Start From...**, then Watermelon), picks its colors with
   **From variant** and saves it with **Save to Material** (Chapter 29).
+- **Zone Colors From Variants** gives the rim and the core of a tourmaline the colors of
+  its Verdelite and Rubellite variants in the Color Pattern window.
 - **Look at Ametrine** picks the built-in Ametrine and shows its amethyst and citrine
   halves in the Path-Traced view.
 - **Orient a Sapphire** sets a sapphire's Crystal Axis in the Stone tab with **Set for This
   Stone** and **Through the Table**, shows it with the **Crystal Axis** pill and reads the
   Doubling figure (Chapter 25).
-- **Tourmaline With the Axis in the Table** tries **In the Table Plane** and **Along the
-  Width** on a tourmaline and looks at the color change in the Path-Traced view.
+- **Tourmaline With the Axis in the Table** uses the Emerald Step Cut. Choose **In the
+  Table Plane**, leave **Tilt** at 90 degrees and set **Azimuth** to 90 degrees to turn the
+  axis lengthwise. Choose **Along the Width** to turn it back and compare the two directions
+  in the Path-Traced view.
 - **Best Blue Tanzanite** sets the Second Axis of a tanzanite and chooses **Best Blue
   Face-Up** and **Violet Face-Up**.
 - **Set a Stone's Crystal Axis** drags the axis handle on the stone, cancels a drag with
@@ -366,7 +373,7 @@ Section **Working in the Viewport**:
   pointer and selects its tier by clicking, in the Solid, Path-Traced and Diagram views.
 - **The Diagram View** reads the crown, pavilion and profile panels, picks a facet, drags a
   handle on the flat diagram and enlarges one panel.
-- **The Cut slider** shows the stone as the rough, after a step, and finished.
+- **The Cut To slider** shows the stone as the rough, after a step, and finished.
 - **Drag Handles** changes a tier by dragging the angle, depth and index handles on the
   stone, undoes one drag in one step, and turns the Snap pill off and on.
 - **Slice: Cut a Facet with the Mouse** draws a line across the stone, flips it, cuts it in
@@ -402,10 +409,10 @@ Section **The Library**:
 - **Search the Library** types in the search box, clears it and selects a design.
 - **Filter and Sort the Library** changes the Shape drop-down, a range filter and the sort
   order, then puts everything back.
-- **Load a Design into the Editor** opens a design with a click on its card in the Catalog list,
+- **Load a Design into the Editor** opens a design with a click on its card in the library list,
   which opens it when nothing would be lost. When the design on screen has unsaved changes the
   card is shown view-only, with Back to the open design and Edit This Design on the line above
-  the tier list. The next step says which file of the entry the design is built from, and
+  the tier table. The next step says which file of the entry the design is built from, and
   the last one what loading does not do.
 
 Section **Planning from the Rough**:
@@ -413,16 +420,12 @@ Section **Planning from the Rough**:
 - **The Rough Planner** opens the planner, models a rough and runs a plan.
 - **Model the Rough Shape** chooses a rough shape tile, looks at it from every side, cuts it in
   the 3D view and takes a cut back.
-- **Read the Planner Results** picks a layout, a design and a Cut Plan, reads the numbers on
+- **Read the Planner's Layouts** picks a layout, a design and a Cut Plan, reads the numbers on
   a layout's detail and finds its designs in the library.
 - **Save and Share Plans** stars layouts and saves them as a plan, opens the plan again and exports it as
   a file.
 - **From Plan to Editor** opens a planned stone in the editor with the piece of rough it
   comes from.
-- **The Rough Color Wizard** works out the color of a piece of rough from photos on a
-  backlit rig and reads how sure the result is.
-- **Use the Rough Color in the Planner** shows stones in the color of the rough, chooses the
-  pose that shows the most of the inner zone and takes the color to the editor.
 - **Override a Stone's Orientation** sets the rough's Crystal Axis in the planner (step 2), reads the
   rule line, overrides one stone with a Reason, locks it, plans again and opens a stone in
   the editor with its axis (Chapter 25).
@@ -439,30 +442,30 @@ Section **The App and Preferences**:
 - **Keyboard Shortcuts** switches the view with the number keys, folds and unfolds the side
   panel with Ctrl+E, and opens the list of every key.
 
-Tutorials about a dialog (Preferences, the Material Editor, the Rough Planner, the
-glossary, cutting mode) cannot show their panel while the dialog is open, because the
-dialog covers the window. The step that sends you there lists everything you need to do in
-it; the panel comes back when you close the dialog, and the next step is read then.
+Cutting Mode covers the whole window, so its tutorials cannot show their panel while it is
+open. The step that sends you there lists everything you need to do in it; the panel comes
+back when you close it, and the next step is read then. The Rough Planner opens in a window
+of its own, and the panel stays in the main window.
 
 A step about an advanced control (cutting mode, the Gem Cut Studio export, Preferences, the
-Simple | Advanced switch) shows it even while the program is in Simple mode, so the step
-can point at it. The Simple layout is back as soon as the step is over or the tutorial is
+Simple | Advanced switch) shows it even while the program is in the Simple interface, so the step
+can point at it. The Simple interface is back as soon as the step is over or the tutorial is
 closed.
 
 Dialogs open beside the guide panel rather than over it, so the step text stays in view
 while you work in them; the New Design dialog can also be dragged by its title. If the
-window is too narrow to leave room (under about 420 pixels beside the panel), the dialog
-covers the panel and the step that opens it lists everything you need to do in it. A step that waits for something the design does not show, such as
-a search finishing or a compare window opening, finishes when the program notices it.
+window is narrower than about 1,200 pixels, the dialog covers the panel; the step that
+opens it lists everything you need to do in it. A step that waits for something the design
+does not show, such as a search finishing or a compare window opening, finishes when the program notices it.
 
 ## The Guide Panel
 
 The panel is the same for every tutorial and works as Chapter 7 describes: it sits in
-its own column beside the tier table on a wide Design place with the Tiers tab open and floats near the
+its own column beside the tier table on a wide Design place with the side panel's Tiers tab open and floats near the
 bottom-right corner everywhere else. Each step shows:
 
-- a **title** and one sentence of context;
-- **numbered actions**, one short line each, with the exact values to type;
+- a title and one sentence of context;
+- numbered actions, one short line each, with the exact values to type;
 - a **Look for** line saying what you should see once the step is done;
 - sometimes a small italic note explaining why;
 - a status chip: **Waiting for:** and the thing it needs, then **Done** for a moment
@@ -472,10 +475,10 @@ bottom-right corner everywhere else. Each step shows:
 same entries you would (it types the values the step lists into the Tier form and
 presses Add Tier, picks the material and applies it, presses Solve, opens the tab or the
 view the step names) and then judges the step the usual way: **Done**, then the next
-step. The edit is one Undo step like your own, so **Ctrl+Z** takes it back, and a value
+step. The edit is one Undo step like your own, so Ctrl+Z takes it back, and a value
 the form refuses is refused with the same message under its field. If the step is still
 not done after that, the button changes to **Skip Step**. Steps the program cannot do
-for you, such as ticking rows, a drag in the viewport, or choosing a file, show
+for you, such as ticking rows, a drag in the picture, or choosing a file, show
 **Skip Step** from the start. A step you have already done shows **Done** and moves
 on by itself, and a reading step always waits for **Next**.
 
@@ -489,7 +492,7 @@ the tutorial keeps running.
 A step is judged from the design, not from the buttons you pressed. Whichever way you
 reach the goal counts: the tier form, an inline edit in the table, Undo and Redo, or
 auto-solve finishing first. A step whose result leaves no trace in the design, such as a
-file exported, the glossary opened or the Cut slider moved, is judged from the action
+file exported, the glossary opened or the Cut To slider moved, is judged from the action
 itself: the program notes it once it has happened. A step that only asks you to read, or
 to look at something, waits for **Next** instead.
 
@@ -524,15 +527,15 @@ they are about.
 1. **Welcome to Pleochroma Cut.** What the program is for.
 2. **The library.** The list on the left, its search box and how a click opens a design.
 3. **The command bar.** Undo and Redo, Solve, and the File menu with New Design...,
-   Open, Load Selected, Save and the exports. The Solve button is outlined.
+   Open..., Load Selected, Save and the exports. The Solve button is outlined.
 4. **The tier table.** A design is a list of tiers; each row is one. The table is
    outlined.
-5. **The inspector.** The panel that edits the selected tier. Its Tier tab is outlined.
-6. **The picture.** Turning the stone, the Solid, Path-Traced, Solid + Path-Traced and Diagram
-   buttons, and the 1, 2, 3 and 4 keys.
+5. **The inspector.** The panel that edits the selected tier. The inspector's Tier tab is outlined.
+6. **The picture.** Turning the stone, the Solid, Path-Traced, Ray-Traced and Diagram
+   buttons, the keys 1 to 5, and the four tabs of the side panel beside it.
 7. **Simple and Advanced.** The one switch in the top bar that sets how many controls
    the whole program shows (Chapter 17).
-8. **Help and the command palette.** Help → Tutorials..., Help → User Manual and
+8. **Help and the command palette.** **Help > Tutorials...**, **Help > User Manual** and
    Ctrl+K.
 
 The library, the picture and the Simple/Advanced switch are described in words, not
@@ -542,10 +545,10 @@ outlined. Finishing the tour marks it Done in the browser.
 
 Use either of these:
 
-- **Edit → Preferences...**, under Tutorials, **Show the Welcome Tour Again**. The
+- **Edit > Preferences...**, under Tutorials, **Show the Welcome Tour Again**. The
   dialog opens as soon as you close Preferences. If you quit before answering it, it
   opens again the next time the program starts.
-- **Ctrl+K**, then **Welcome Tour**. The dialog opens at once.
+- Ctrl+K, then **Welcome Tour**. The dialog opens at once.
 
 The welcome tour is also in the browser, under Getting Started, so you can start it
 without the dialog.
@@ -564,9 +567,9 @@ browser) and **Reset Tutorial Progress** (in Preferences) clear the Done marks.
   Preform tabs, the Solve button, the tier table, the picture
   and its view switch, Snap, Slice and Cut controls, the Design place's tab, the side
   panel's four tabs (the walkthrough's material step outlines the Stone tab), the Cut Mode button,
-  the File menu (Export .asc, the other exports, Save and Open), the library's search box, filters and Import button, and the Simple | Advanced
+  the File menu (Export Edited .asc..., the other exports, Save and Open), the library's search box, filters and Import button, and the Simple | Advanced
   switch. The solving lessons also outline the Auto-solve list, the verdict badge, the
-  Deep Solve, Retarget, Set Baseline and Compare buttons, and the Optimize and History tabs.
+  Deep Solve, Retarget, Set as Baseline and Compare buttons, and the Optimize and History tabs.
   A step about anything else, such as a menu or a dialog, names the control in its text
   instead.
 - **One tutorial at a time.** There is no queue and no way to pause one and come back

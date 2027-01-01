@@ -152,6 +152,34 @@ fn biaxial_curves_are_ordered_samples_the_whole_band() {
     assert!(!biaxial_curves_are_ordered(&beta, &gamma, &early));
 }
 
+/// The problem names the two rays and a wavelength; usable curves and curves the optical
+/// character does not read have none.
+#[test]
+fn the_curve_problem_names_the_rays_and_the_wavelength() {
+    let pair = PerAxisDispersion::Biaxial([cauchy(1.71, 0.0105), cauchy(1.74, 0.0105)]);
+    assert_eq!(per_axis_curve_problem(&biaxial_sample(), &pair), None);
+    // `1.69 + 0.016 / l^2` is above the beta curve below 428 nm only.
+    let late = PerAxisDispersion::Biaxial([cauchy(1.69, 0.016), cauchy(1.74, 0.0105)]);
+    assert_eq!(
+        per_axis_curve_problem(&biaxial_sample(), &late).as_deref(),
+        Some("At 380 nm the alpha-ray index is not below the beta-ray index.")
+    );
+    // Gamma `1.70 + 0.0205 / l^2` falls below beta above 707.1 nm.
+    let red = PerAxisDispersion::Biaxial([cauchy(1.71, 0.0105), cauchy(1.70, 0.0205)]);
+    assert_eq!(
+        per_axis_curve_problem(&biaxial_sample(), &red).as_deref(),
+        Some("At 708 nm the beta-ray index is not below the gamma-ray index.")
+    );
+    let positive = GemMaterial::new_custom("Sample", 1.7, 0.02, 0.008, [0.0; 3]);
+    let below = PerAxisDispersion::Uniaxial(cauchy(1.60, 0.008));
+    assert_eq!(
+        per_axis_curve_problem(&positive, &below).as_deref(),
+        Some("At 380 nm the ordinary-ray index is not below the extraordinary-ray index.")
+    );
+    // A uniaxial curve on a biaxial material is not read.
+    assert_eq!(per_axis_curve_problem(&biaxial_sample(), &below), None);
+}
+
 #[test]
 fn unusable_per_axis_text_reads_as_none() {
     for text in [

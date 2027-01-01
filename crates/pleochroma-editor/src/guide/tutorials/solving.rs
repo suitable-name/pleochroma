@@ -1,11 +1,11 @@
 //! The solving, checking, optimizing and comparing tutorials: one guided lesson for each function
 //! that solves a design, judges it, improves it or compares it with another.
 //!
-//! - `solve`: Solve, auto-solve, reading the solver status (and Abandon), the overall verdict
+//! - `solve`: Solve, auto-solve, reading the solver status (and Cancel), the overall verdict
 //!   and its Fix buttons, the Preform tab's proportions, and the yield and carat weight.
 //! - `optimize`: Deep Solve, the Optimize tab, Retarget for a new material (Shift and Optimize)
 //!   and the angle sweep.
-//! - `compare`: the History panel and jumping, variants, Snapshot and Compare, and Edit as Text
+//! - `compare`: the History panel and jumping, variants, Baseline and Compare, and Edit as Text
 //!   with its comparison.
 //! - `tuning`: the two-tier sweep, Keep as Trial and the Trials view, and Tune by hand.
 //! - `paths`: Design Paths, from "Look at This Design" to applying a path.
@@ -13,10 +13,11 @@
 //! Every lesson starts from a design it can rely on (a teaching template with fixed tier names,
 //! or the open design), judges each step from the design as it is now (a tier, the material, the
 //! preform, the girdle size, the inspector tab, the solve verdict), and waits for a UI event only
-//! for what leaves no trace in the design (the Solve button, a result list, a snapshot). A dialog
-//! covers the lesson's panel while it is open, so a step that sends the learner into one says
-//! what the dialog needs and waits for its outcome in the design (a retarget applied, a sweep
-//! angle used, text applied) or for one event; the next step is read once the dialog closes.
+//! for what leaves no trace in the design (the Solve button, a result list, a Baseline set). The
+//! guide panel stays on screen beside an open dialog, and only a window that is too narrow for
+//! both keeps it under the dialog. So a step that sends the learner into one says what the dialog
+//! needs and waits for its outcome in the design (a retarget applied, a sweep angle used, text
+//! applied) or for one event; the next step is read once the dialog closes.
 //!
 //! Template designs start without a material, so a lesson whose figures need one begins with a
 //! "choose the material" step. Lessons that must not be hurried along by auto-solve switch it off
@@ -26,11 +27,6 @@
 //! false before the learner's action and true after it, and the premises a lesson states about
 //! the design (a girdle with no anchor does not solve, a Fix can be planned) are asserted too.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "a tutorial is its step text; splitting it would only scatter the wording"
-)]
-
 mod compare;
 mod optimize;
 mod paths;
@@ -38,7 +34,7 @@ mod solve;
 mod tuning;
 
 use super::solving_events as events;
-use crate::guide::{Goal, GoalContext, Group, Guide};
+use crate::guide::{Goal, GoalContext, Group, Guide, tier_position};
 use pleochroma_cut_core::{ConstraintTier, Design};
 
 /// Template index of the Standard Round Brilliant (card 1 of the New Design dialog): eight
@@ -98,9 +94,30 @@ const SETTINGS: &[Group] = &[Group::DesignSettings, Group::Solve, Group::History
 /// The Preform tab, Solve and Undo.
 const PREFORM: &[Group] = &[Group::PreformTab, Group::Solve, Group::History];
 
-/// The advanced tools (Deep Solve, Optimize, Retarget, Snapshot, Compare, Edit as Text, Angle
+/// [`PREFORM`] with the Advanced controls: the Eff. RI line, SG, Specific Gravity Used and
+/// Girdle offset.
+const PREFORM_ADVANCED: &[Group] = &[
+    Group::PreformTab,
+    Group::Advanced,
+    Group::Solve,
+    Group::History,
+];
+
+/// The advanced tools (Deep Solve, Optimize, Retarget, Baseline, Compare, Edit as Text, Angle
 /// Sweep), Solve and Undo.
 const TOOLS: &[Group] = &[Group::Advanced, Group::Solve, Group::History];
+
+/// Open a design or type its printed proportions, then Adopt a tier: the file commands, the
+/// library, the Design sheet, the tier table's menus and the Advanced controls.
+const DEEP_SOLVE_SETUP: &[Group] = &[
+    Group::FileOps,
+    Group::ViewTabs,
+    Group::DesignSettings,
+    Group::TierTable,
+    Group::Advanced,
+    Group::Solve,
+    Group::History,
+];
 
 /// [`TOOLS`] with the tier form, for a step that changes a tier between two tool uses.
 const TOOLS_EDIT: &[Group] = &[
@@ -113,6 +130,10 @@ const TOOLS_EDIT: &[Group] = &[
 
 /// Only Undo, Redo and the History tab: a step that goes through the history.
 const HISTORY: &[Group] = &[Group::History];
+
+/// [`HISTORY`] with the Advanced controls: the Steps / Trials / Variants buttons of the History
+/// tab.
+const HISTORY_ADVANCED: &[Group] = &[Group::Advanced, Group::History];
 
 /// [`HISTORY`] with the tier form: a step that edits a tier and then looks at the history.
 const HISTORY_EDIT: &[Group] = &[Group::TierForm, Group::TierTable, Group::History];
@@ -146,11 +167,7 @@ const fn check(label: &'static str, test: fn(&GoalContext<'_>) -> bool) -> Goal 
 
 /// The tier called `name` (case and surrounding spaces do not matter).
 fn tier_called<'a>(design: &'a Design, name: &str) -> Option<&'a ConstraintTier> {
-    design.tiers.iter().find(|tier| {
-        tier.names()
-            .iter()
-            .any(|known| known.trim().eq_ignore_ascii_case(name.trim()))
-    })
+    tier_position(design, name).and_then(|at| design.tiers.get(at))
 }
 
 /// Whether the tier called `name` is at `wanted` degrees.

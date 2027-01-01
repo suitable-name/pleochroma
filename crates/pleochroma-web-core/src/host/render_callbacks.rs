@@ -5,12 +5,17 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use pleochroma::color::metrics::{OpticalImage, PatternStack, RegionFigures};
+
+use super::port;
 use crate::{protocol::PictureKind, render::Accumulator};
 
 pub(super) type ProgressCallback = Box<dyn FnMut(&Accumulator)>;
 pub(super) type ErrorCallback = Box<dyn FnMut(&str)>;
 pub(super) type PictureCallback = Box<dyn FnMut(PictureResult)>;
 pub(super) type GpuEventCallback = Box<dyn FnMut(GpuEvent)>;
+pub(super) type OpticalCallback = Box<dyn FnMut(u64, Result<OpticalImage, String>)>;
+pub(super) type PatternCallback = Box<dyn FnMut(u64, Result<PatternResult, String>)>;
 
 /// An event emitted by the GPU render worker.
 #[derive(Debug, Clone)]
@@ -77,12 +82,30 @@ pub struct PictureResult {
     pub elapsed_ms: f64,
 }
 
+/// A finished [`super::RenderPool::request_pattern_stack`]: the rock layers' traced stack.
+#[derive(Debug, Clone)]
+pub struct PatternResult {
+    /// The layer bits of every cell, row-major: bit 0 Static When Rocked, bit 1 Viewer's
+    /// Reflection.
+    pub flags: Vec<u8>,
+    /// The traced stack: its grid, region of each cell and pose of each cell.
+    pub stack: PatternStack,
+    /// The half side of the square grid, in model units.
+    pub half_extent: f32,
+    /// Whether the grid is shifted by half a cell in both directions.
+    pub half_cell_shift: bool,
+    /// The figures of the center third of the face, for the Center card.
+    pub center: RegionFigures,
+}
+
 #[derive(Default)]
 pub(super) struct Callbacks {
     pub(super) progress: RefCell<Option<ProgressCallback>>,
     pub(super) error: RefCell<Option<ErrorCallback>>,
     pub(super) picture: RefCell<Option<PictureCallback>>,
     pub(super) gpu_event: RefCell<Option<GpuEventCallback>>,
+    pub(super) optical: RefCell<Option<OpticalCallback>>,
+    pub(super) pattern: RefCell<Option<PatternCallback>>,
 }
 
 impl Callbacks {
@@ -119,7 +142,7 @@ impl Callbacks {
                 *slot = Some(callback);
             }
         } else {
-            web_sys::console::error_1(&format!("render pool: {message}").into());
+            port::error(&format!("render pool: {message}"));
         }
     }
 
@@ -128,6 +151,28 @@ impl Callbacks {
         if let Some(mut callback) = taken {
             callback(event);
             let mut slot = self.gpu_event.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(callback);
+            }
+        }
+    }
+
+    fn optical(&self, serial: u64, result: Result<OpticalImage, String>) {
+        let taken = self.optical.borrow_mut().take();
+        if let Some(mut callback) = taken {
+            callback(serial, result);
+            let mut slot = self.optical.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(callback);
+            }
+        }
+    }
+
+    fn pattern(&self, serial: u64, result: Result<PatternResult, String>) {
+        let taken = self.pattern.borrow_mut().take();
+        if let Some(mut callback) = taken {
+            callback(serial, result);
+            let mut slot = self.pattern.borrow_mut();
             if slot.is_none() {
                 *slot = Some(callback);
             }
@@ -142,6 +187,8 @@ pub(super) struct Deferred {
     pub(super) errors: Vec<String>,
     pub(super) pictures: Vec<PictureResult>,
     pub(super) gpu_events: Vec<GpuEvent>,
+    pub(super) opticals: Vec<(u64, Result<OpticalImage, String>)>,
+    pub(super) patterns: Vec<(u64, Result<PatternResult, String>)>,
 }
 
 impl Deferred {
@@ -151,6 +198,8 @@ impl Deferred {
         self.errors.extend(other.errors);
         self.pictures.extend(other.pictures);
         self.gpu_events.extend(other.gpu_events);
+        self.opticals.extend(other.opticals);
+        self.patterns.extend(other.patterns);
         if self.progress.is_none() {
             self.progress = other.progress;
         }
@@ -170,5 +219,11 @@ pub(super) fn finish(callbacks: &Callbacks, deferred: Deferred) {
     }
     for event in deferred.gpu_events {
         callbacks.gpu_event(event);
+    }
+    for (serial, result) in deferred.opticals {
+        callbacks.optical(serial, result);
+    }
+    for (serial, result) in deferred.patterns {
+        callbacks.pattern(serial, result);
     }
 }

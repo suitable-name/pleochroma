@@ -1,0 +1,254 @@
+// The form and the text comparison page of the Variants view (`variants_section.slint`).
+import { LineEdit, ListView } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { VariantsModel } from "../models/variants_model.slint";
+import { TipButton, FormRow } from "paths_controls.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/kit.slint";
+import { WebFonts } from "../components/fonts.slint";
+
+// The small form above the list: save a new variant, rename one, change its note, or ask
+// before deleting one. What it shows depends on `VariantsModel.form-mode`.
+export component VariantForm inherits Rectangle {
+    // What the confirm button does in each mode: 1 save, 2 rename, 3 note, 4 delete.
+    property <string> ok_hint: VariantsModel.form-mode == 1
+        ? "Keep a variant with this name and note."
+        : (VariantsModel.form-mode == 2
+            ? "Give the variant this name."
+            : (VariantsModel.form-mode == 3
+                ? "Keep this note on the variant."
+                : "Delete the variant for good. It cannot be brought back."));
+
+    background: Theme.bg-input;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.border-medium;
+    // The form is as tall as what it holds, whatever the layout around it does.
+    min-height: form_column.preferred-height;
+    max-height: form_column.preferred-height;
+
+    // The text fields hand Escape up to this scope (a field itself has no key callback), so
+    // Escape cancels the form from either field.
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                VariantsModel.cancels += 1;
+                VariantsModel.cancel-form();
+                return accept;
+            }
+            reject
+        }
+
+        form_column := VerticalLayout {
+            padding: 8px;
+            spacing: 6px;
+
+            Text {
+                text: VariantsModel.form-title;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+            if VariantsModel.form-hint != "": Text {
+                text: VariantsModel.form-hint;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+            if VariantsModel.form-mode == 1 || VariantsModel.form-mode == 2: FormRow {
+                label: "Name";
+                label_width: 48px;
+                tooltip: "A name you will recognize, up to 80 characters. Two variants may share a name.";
+                LineEdit {
+                    text <=> VariantsModel.form-name;
+                    enabled: !VariantsModel.busy;
+                    accessible-label: "Variant Name";
+                    accepted => { VariantsModel.submit-form(); }
+                    property <int> claim-probe: AppModel.focus-probe;
+                    changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                    changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+                    // A focus taken during creation runs no `changed has-focus`.
+                    init => {
+                        self.focus();
+                        AppModel.report-text-focus(self.has-focus);
+                        // Answered at once: a form submitted before the next probe would leave
+                        // a claim nobody releases.
+                        if self.has-focus { AppModel.answer-text-focus(); }
+                    }
+                }
+            }
+            if VariantsModel.form-mode == 1 || VariantsModel.form-mode == 3: FormRow {
+                label: "Note";
+                label_width: 48px;
+                tooltip: "Optional: why you keep this design, for\nexample steeper crown. Up to 400 characters.";
+                LineEdit {
+                    text <=> VariantsModel.form-note;
+                    enabled: !VariantsModel.busy;
+                    placeholder-text: "Optional, for example: steeper crown";
+                    accessible-label: "Variant Note";
+                    accepted => { VariantsModel.submit-form(); }
+                    property <int> claim-probe: AppModel.focus-probe;
+                    changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                    changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+                    init => {
+                        if VariantsModel.form-mode == 3 {
+                            self.focus();
+                            AppModel.report-text-focus(self.has-focus);
+                            if self.has-focus { AppModel.answer-text-focus(); }
+                        }
+                    }
+                }
+            }
+            if VariantsModel.form-error != "": Text {
+                text: VariantsModel.form-error;
+                font-size: 10px;
+                color: Theme.danger;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                tip-button-form-ok := KitButton {
+                    text: VariantsModel.form-ok;
+                    hint: root.ok_hint;
+                    kind: 1;
+                    h: 30px;
+                    enabled: !VariantsModel.busy;
+                    clicked => { VariantsModel.submit-form(); }
+                    changed held => { VariantsModel.form-held = self.held; }
+                }
+                TipButton {
+                    text: "Cancel";
+                    hint: "Close this form without changing anything. Escape does the same.";
+                    clicked => {
+                        VariantsModel.cancels += 1;
+                        VariantsModel.cancel-form();
+                    }
+                    changed held => { VariantsModel.form-held = self.held; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+}
+
+// The text comparison of two designs: the cutting instructions as lines, with the lines
+// only one of the two has marked. Escape goes back to the list.
+export component VariantDiffPage inherits Rectangle {
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                VariantsModel.close-diff();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                TipButton {
+                    text: "Back to Variants";
+                    hint: "Close the comparison and go back to the list of variants. Escape does the same.";
+                    clicked => { VariantsModel.close-diff(); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: VariantsModel.diff-title;
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: VariantsModel.diff-busy ? "Working out the text..." : VariantsModel.diff-summary;
+                font-size: 10px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 80px;
+                background: Theme.bg-input;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+
+                ListView {
+                    for row in VariantsModel.diff-rows: diff_row := Rectangle {
+                        // A long line wraps (at any character, as a line of the instructions has
+                        // few spaces), so its whole last token can be read without scrolling
+                        // sideways; the row grows with it. The text's width is set from the row's
+                        // (the row less the paddings, two numbers, the bar and the gaps, 119px), not
+                        // from the layout the text sits in, so the height does not depend on a
+                        // width that depends on the height.
+                        height: max(18px, diff_text.preferred-height + 2px);
+                        accessible-role: AccessibleRole.list-item;
+                        accessible-label: (row.kind == 1 ? "Added: " : (row.kind == 2 ? "Removed: " : "")) + row.text;
+
+                        // The tint behind a changed line. Color is never the only cue: an added
+                        // line has only a new line number, a removed line only an old one.
+                        Rectangle {
+                            background: row.kind == 1 ? Theme.compare-added
+                                : (row.kind == 2 ? Theme.compare-removed : transparent);
+                            opacity: 0.18;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            spacing: 8px;
+
+                            Text {
+                                width: 36px;
+                                text: row.old-line;
+                                font-family: WebFonts.mono;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                width: 36px;
+                                text: row.new-line;
+                                font-family: WebFonts.mono;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                width: 3px;
+                                background: row.kind == 1 ? Theme.compare-added
+                                    : (row.kind == 2 ? Theme.compare-removed : transparent);
+                            }
+                            diff_text := Text {
+                                width: max(40px, diff_row.width - 119px);
+                                text: row.text;
+                                wrap: char-wrap;
+                                font-family: WebFonts.mono;
+                                font-size: 12px;
+                                font-italic: row.kind == 3;
+                                color: row.kind == 3 ? Theme.text-muted : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

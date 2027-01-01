@@ -132,7 +132,7 @@ fn plateau_rescue_is_bounded_distinct_and_can_expand_beyond_the_probe_radius() {
     let probes = vec![TierProbe::default(); count];
     let h = env.config().max_step_deg * 0.25;
     let candidates = env.core.rescue_candidates(h, &probes, &[]);
-    assert!(!candidates.is_empty());
+    assert_ne!(candidates, [] as [Winner; 0]);
     assert!(candidates.len() <= RESCUE_ATTEMPTS);
     assert!(candidates.iter().any(|candidate| {
         action_from_direction(&candidate.raw, env.config().max_step_deg)
@@ -176,7 +176,10 @@ fn a_gradient_equal_to_a_coordinate_probe_is_not_scored_again() {
     let mut slopes = vec![None; env.base_design().tiers.len()];
     slopes[env.movable_tier_indices()[0]] = Some(-1.0);
     let h = env.config().max_step_deg;
-    assert!(env.core.gradient_actions(h, &slopes, &[1.0]).is_empty());
+    assert_eq!(
+        env.core.gradient_actions(h, &slopes, &[1.0]),
+        [] as [Winner; 0]
+    );
 }
 
 #[test]

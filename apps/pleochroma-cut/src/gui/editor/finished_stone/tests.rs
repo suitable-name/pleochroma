@@ -1,12 +1,10 @@
-//! Tests for the finished stone: the pure decisions, the single-flight solve gate and the
-//! export scene the stone is swapped into.
+//! Tests for the finished stone: the pure decisions, the job and the export scene the stone is
+//! swapped into.
 
 use super::*;
 use crate::bridge::export_thread::SceneSnapshot;
-use std::{
-    sync::{Barrier, atomic::AtomicUsize},
-    time::Duration,
-};
+
+mod job;
 
 fn round_brilliant() -> Design {
     use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
@@ -42,48 +40,25 @@ fn each_owner_has_its_own_view_owner_code() {
     assert_eq!(view_owner_code(PlanesOwner::Builtin), 0);
     assert_eq!(view_owner_code(PlanesOwner::Editor { generation: 4 }), 1);
     assert_eq!(view_owner_code(PlanesOwner::Catalogue { entry_id: 9 }), 2);
-    assert_eq!(view_owner_code(PlanesOwner::Job { job_id: 9 }), 3);
+    assert_eq!(
+        view_owner_code(PlanesOwner::Job { job_id: 9 }),
+        JOB_OWNS_VIEW
+    );
+    assert_eq!(JOB_OWNS_VIEW, 3);
 }
 
 #[test]
-fn only_the_editors_design_and_the_placeholder_end_a_held_back_click() {
-    assert!(clears_view_only_reason(0), "the placeholder holds nothing");
-    assert!(
-        clears_view_only_reason(1),
-        "the editor's design holds nothing"
-    );
-    assert!(
-        !clears_view_only_reason(2),
-        "a library design keeps the reason its click set"
-    );
-    assert!(
-        !clears_view_only_reason(3),
-        "a job's view keeps its own reason"
-    );
-}
-
-/// A one-tier design that cannot be solved: its only tier meets nothing.
-fn unsolvable() -> Design {
-    use pleochroma::geometry::meet_solver::MeetConstraint;
-    use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::standard_round_brilliant(),
-        vec![ConstraintTier {
-            angle_deg: 30.0,
-            name: "C1".to_string(),
-            indices: vec![0.0],
-            constraint: MeetConstraint::MeetExisting,
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        }],
-    )
+fn only_a_library_design_and_a_jobs_view_are_another_stone() {
+    for (code, expected) in [(0, false), (1, false), (2, true), (3, true), (-1, false)] {
+        assert_eq!(is_another_stone(code), expected, "owner {code}");
+    }
 }
 
 /// The editor's shared solve cache holding `solved` as the masts of `generation`.
 fn cache_holding(generation: u64, solved: Vec<SolvedTier>) -> SolidLastSolved {
-    Arc::new(Mutex::new(Some((generation, solved))))
+    Arc::new(Mutex::new(Some(LastSolved::without_design(
+        generation, solved,
+    ))))
 }
 
 fn empty_cache() -> SolidLastSolved {
@@ -92,17 +67,14 @@ fn empty_cache() -> SolidLastSolved {
 
 /// The generation the cache is stored for, `None` when it is empty.
 fn stored_for(cache: &SolidLastSolved) -> Option<u64> {
-    cache
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|(generation, _)| *generation)
+    cache.lock().unwrap().as_ref().map(|held| held.generation)
 }
 
-/// The stone a job builds from the masts it already holds (the UI thread's path).
+/// The stone a job builds from the cached masts with no solve (the UI thread's path).
 fn held_stone(job: &FinishedStoneJob) -> Option<StoneGeometryBuf> {
-    assert!(job.holds_masts(), "the job holds masts");
-    job.stone_from_held_masts()
+    job.stone_at_once()
+        .expect("the masts are cached")
+        .expect("they draw a stone")
 }
 
 /// The finished stone for `design` cut back to `steps`, with its masts in the cache.
@@ -112,7 +84,7 @@ fn finished_when_cut(
     steps: usize,
 ) -> Option<StoneGeometryBuf> {
     let job = FinishedStoneJob::when_cut(
-        design,
+        Arc::new(design.clone()),
         1,
         Some(steps),
         Some(cache_holding(1, solved.to_vec())),
@@ -125,8 +97,10 @@ fn finished_when_cut(
 fn nothing_is_substituted_while_the_slider_is_at_finished() {
     let design = round_brilliant();
     let solved = design.solve().expect("every tier is pinned");
-    assert!(FinishedStoneJob::when_cut(&design, 1, None, None).is_none());
-    assert!(FinishedStoneJob::when_cut(&design, 1, None, Some(cache_holding(1, solved))).is_none());
+    let shared = Arc::new(design);
+    assert!(FinishedStoneJob::when_cut(Arc::clone(&shared), 1, None, None).is_none());
+    let cache = Some(cache_holding(1, solved));
+    assert!(FinishedStoneJob::when_cut(shared, 1, None, cache).is_none());
 }
 
 #[test]
@@ -150,17 +124,18 @@ fn a_cut_back_stone_is_replaced_by_the_whole_design() {
 /// context's half-cut stone in disguise (`Ok(None)`), nor an empty stone.
 #[test]
 fn a_design_that_does_not_solve_is_refused_not_exported_half_cut() {
-    let job = FinishedStoneJob::when_cut(&unsolvable(), 1, Some(1), Some(empty_cache()))
-        .expect("the slider is cut back");
-    assert!(!job.holds_masts(), "nothing is cached");
+    let job =
+        FinishedStoneJob::when_cut(Arc::new(unsolvable()), 1, Some(1), Some(empty_cache()))
+            .expect("the slider is cut back");
+    assert!(job.cached_masts().is_none(), "nothing is cached");
     let refused = job
-        .resolve()
+        .resolve(&|| false)
         .expect_err("an unsolvable design has no stone");
     assert!(
         matches!(&refused, Withheld::Unsolvable(reason) if !reason.is_empty()),
         "{refused:?}"
     );
-    let sentence = refused.export_message();
+    let sentence = refused.message(Refused::Export);
     assert!(sentence.starts_with("Nothing was exported"), "{sentence}");
     assert!(sentence.contains("does not solve"), "{sentence}");
 }
@@ -171,7 +146,7 @@ fn a_design_that_does_not_solve_is_refused_not_exported_half_cut() {
 fn the_cached_masts_are_used_only_for_the_exact_generation() {
     let design = round_brilliant();
     let solved = design.solve().expect("every tier is pinned");
-    let cached = (5, solved.clone());
+    let cached = LastSolved::without_design(5, solved.clone());
     assert_eq!(
         masts_for_generation(Some(&cached), 5, &design).map(|masts| masts.len()),
         Some(design.tiers.len())
@@ -185,7 +160,7 @@ fn the_cached_masts_are_used_only_for_the_exact_generation() {
         "one edit earlier"
     );
     assert!(masts_for_generation(None, 5, &design).is_none());
-    let shorter = (5, solved[1..].to_vec());
+    let shorter = LastSolved::without_design(5, solved[1..].to_vec());
     assert!(
         masts_for_generation(Some(&shorter), 5, &design).is_none(),
         "a mast list of another length"
@@ -201,10 +176,10 @@ fn a_job_with_current_masts_does_not_solve() {
     let design = unsolvable();
     assert_eq!(design.tiers.len(), 1);
     let cache = cache_holding(9, vec![masts[0].clone()]);
-    let job = FinishedStoneJob::when_cut(&design, 9, Some(1), Some(cache))
+    let job = FinishedStoneJob::when_cut(Arc::new(design), 9, Some(1), Some(cache))
         .expect("the slider is cut back");
-    assert!(job.holds_masts());
-    assert!(job.resolve().is_ok(), "built from the cached masts");
+    assert!(job.cached_masts().is_some());
+    assert!(job.resolve(&|| false).is_ok(), "built from the cached masts");
 }
 
 /// Without current masts the job solves (on its own thread, never the UI's) and leaves
@@ -217,15 +192,27 @@ fn a_job_without_current_masts_solves_once_and_remembers_the_masts() {
 
     // Nothing cached, and a solve for the generation before: both are misses.
     for cache in [empty_cache(), cache_holding(6, solved)] {
-        let job = FinishedStoneJob::when_cut(&design, 7, Some(3), Some(cache.clone()))
-            .expect("the slider is cut back");
-        assert!(!job.holds_masts());
-        assert_eq!(job.resolve(), Ok(whole.clone()));
+        let solve_count = std::cell::Cell::new(0);
+        let counted = |design: &Design, control: &SolveControl<'_>| {
+            solve_count.set(solve_count.get() + 1);
+            design
+                .solve_with(control)
+                .map_err(|error| error.to_string())
+        };
+        let shared = Arc::new(design.clone());
+        let job =
+            FinishedStoneJob::when_cut(Arc::clone(&shared), 7, Some(3), Some(cache.clone()))
+                .expect("the slider is cut back");
+        assert!(job.cached_masts().is_none());
+        assert_eq!(job.resolve_with(&|| false, counted), Ok(whole.clone()));
         assert_eq!(stored_for(&cache), Some(7), "the solve is remembered");
+        assert_eq!(solve_count.get(), 1);
 
-        let next = FinishedStoneJob::when_cut(&design, 7, Some(2), Some(cache))
+        let next = FinishedStoneJob::when_cut(shared, 7, Some(2), Some(cache))
             .expect("the slider is cut back");
-        assert_eq!(held_stone(&next), Some(whole.clone()), "no second solve");
+        assert_eq!(held_stone(&next), Some(whole.clone()));
+        assert_eq!(next.resolve_with(&|| false, counted), Ok(whole.clone()));
+        assert_eq!(solve_count.get(), 1, "no second solve");
     }
 }
 
@@ -234,13 +221,23 @@ fn a_job_without_current_masts_solves_once_and_remembers_the_masts() {
 fn a_remembered_solve_never_replaces_a_newer_one() {
     let design = round_brilliant();
     let solved = design.solve().expect("every tier is pinned");
+    let shared = Arc::new(design);
     let cache = cache_holding(8, solved.clone());
-    remember_masts(&cache, 7, solved.clone());
+    remember_masts(&cache, 7, solved.clone(), &shared);
     assert_eq!(stored_for(&cache), Some(8));
-    remember_masts(&cache, 8, solved.clone());
+    remember_masts(&cache, 8, solved.clone(), &shared);
     assert_eq!(stored_for(&cache), Some(8));
-    remember_masts(&cache, 9, solved);
+    remember_masts(&cache, 9, solved, &shared);
     assert_eq!(stored_for(&cache), Some(9));
+    assert!(
+        cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|held| held.design.as_ref())
+            .is_some_and(|kept| Arc::ptr_eq(kept, &shared)),
+        "the entry names the design the masts were solved for"
+    );
 }
 
 /// The cache can be filled after the job was made (a background solve landing while a
@@ -250,54 +247,12 @@ fn a_job_reads_the_cache_again_before_it_solves() {
     let masts = round_brilliant().solve().expect("every tier is pinned");
     let design = unsolvable();
     let cache = empty_cache();
-    let job = FinishedStoneJob::when_cut(&design, 3, Some(1), Some(cache.clone()))
+    let job = FinishedStoneJob::when_cut(Arc::new(design), 3, Some(1), Some(cache.clone()))
         .expect("the slider is cut back");
-    assert!(!job.holds_masts());
+    assert!(job.cached_masts().is_none());
     // The unsolvable design would be refused if the job solved it itself.
-    *cache.lock().unwrap() = Some((3, vec![masts[0].clone()]));
-    assert!(job.resolve().is_ok());
-}
-
-/// Hovers that find the cache cold at the same moment run ONE solve between them; the others
-/// wait for it and read its masts. Without the gate each would solve the whole design.
-#[test]
-fn concurrent_jobs_for_one_generation_solve_once() {
-    const JOBS: usize = 6;
-    let design = round_brilliant();
-    let solved = design.solve().expect("every tier is pinned");
-    let whole = cut_slider::cut_geometry(&design, Some(&solved), None);
-    let cache = empty_cache();
-    let solve_count = AtomicUsize::new(0);
-    let barrier = Barrier::new(JOBS);
-    let results = Mutex::new(Vec::new());
-
-    std::thread::scope(|scope| {
-        for _ in 0..JOBS {
-            let job = FinishedStoneJob::when_cut(&design, 7, Some(3), Some(cache.clone()))
-                .expect("the slider is cut back");
-            let (solve_count, barrier, results) = (&solve_count, &barrier, &results);
-            scope.spawn(move || {
-                // All of them hold a cold-cache job before any starts to resolve.
-                barrier.wait();
-                let stone = job.resolve_with(|design| {
-                    solve_count.fetch_add(1, Ordering::SeqCst);
-                    // Long enough that every other job is waiting at the gate.
-                    std::thread::sleep(Duration::from_millis(60));
-                    solve_design(design)
-                });
-                results.lock().unwrap().push(stone);
-            });
-        }
-    });
-
-    assert_eq!(solve_count.load(Ordering::SeqCst), 1, "one solve in all");
-    let results = results.into_inner().unwrap();
-    assert_eq!(results.len(), JOBS);
-    assert!(
-        results.iter().all(|stone| stone.as_ref() == Ok(&whole)),
-        "every job gets the finished stone"
-    );
-    assert_eq!(stored_for(&cache), Some(7));
+    *cache.lock().unwrap() = Some(LastSolved::without_design(3, vec![masts[0].clone()]));
+    assert!(job.resolve(&|| false).is_ok());
 }
 
 #[test]
@@ -310,9 +265,9 @@ fn a_job_is_stale_once_the_editor_has_moved_past_its_generation() {
     );
     assert!(!is_stale(7, None), "no live counter to compare with");
 
-    let design = round_brilliant();
+    let design = Arc::new(round_brilliant());
     let live = Arc::new(AtomicU64::new(7));
-    let job = FinishedStoneJob::when_cut(&design, 7, Some(3), None)
+    let job = FinishedStoneJob::when_cut(design, 7, Some(3), None)
         .expect("the slider is cut back")
         .following(Arc::clone(&live));
     assert!(!job.is_stale());
@@ -324,12 +279,12 @@ fn a_job_is_stale_once_the_editor_has_moved_past_its_generation() {
 /// cache for a generation nobody asks for, and its stone would be shown as current.
 #[test]
 fn a_stale_job_does_not_solve_and_is_withheld() {
-    let design = round_brilliant();
+    let design = Arc::new(round_brilliant());
     let live = Arc::new(AtomicU64::new(9));
-    let job = FinishedStoneJob::when_cut(&design, 7, Some(3), Some(empty_cache()))
+    let job = FinishedStoneJob::when_cut(design, 7, Some(3), Some(empty_cache()))
         .expect("the slider is cut back")
         .following(live);
-    let result = job.resolve_with(|_| panic!("a stale job must not solve"));
+    let result = job.resolve_with(&|| false, |_, _| panic!("a stale job must not solve"));
     assert_eq!(result, Err(Withheld::Stale));
 }
 
@@ -343,7 +298,7 @@ fn a_solve_that_lands_after_the_design_changed_is_withheld_but_remembered() {
 
     // Still the same design: delivered.
     let delivered = landed(&design, 7, Some(7), Ok(solved.clone()), |masts| {
-        remember_masts(&cache, 7, masts);
+        remember_masts(&cache, 7, masts, &Arc::new(design.clone()));
     });
     let whole = cut_slider::cut_geometry(&design, Some(&solved), None);
     assert_eq!(delivered, Ok(Some(whole)));
@@ -352,7 +307,7 @@ fn a_solve_that_lands_after_the_design_changed_is_withheld_but_remembered() {
     // One edit later: withheld, whatever the result says.
     let later = empty_cache();
     let withheld = landed(&design, 7, Some(8), Ok(solved), |masts| {
-        remember_masts(&later, 7, masts);
+        remember_masts(&later, 7, masts, &Arc::new(design.clone()));
     });
     assert_eq!(withheld, Err(Withheld::Stale));
     assert_eq!(stored_for(&later), Some(7), "right for generation 7");
@@ -399,6 +354,30 @@ fn a_displaced_solve_is_not_reported_as_the_design_changing() {
         Err(Withheld::Stale),
         "the design did change meanwhile"
     );
+    // A refused thread and a closed window say so, whatever the design did meanwhile.
+    let sentence = "The design could not be solved: the worker thread could not be created \
+                    (denied)."
+        .to_owned();
+    for live in [Some(7), None, Some(8)] {
+        assert_eq!(
+            landed(
+                &design,
+                7,
+                live,
+                Err(SolveFailure::NotStarted(sentence.clone())),
+                |_| panic!("nothing to remember")
+            ),
+            Err(Withheld::NotStarted(sentence.clone())),
+            "{live:?}"
+        );
+        assert_eq!(
+            landed(&design, 7, live, Err(SolveFailure::WindowClosed), |_| {
+                panic!("nothing to remember")
+            }),
+            Err(Withheld::WindowClosed),
+            "{live:?}"
+        );
+    }
 }
 
 /// A stone with no facets is never delivered as "the finished stone".
@@ -414,23 +393,164 @@ fn a_mast_list_that_draws_nothing_is_not_a_stone() {
 }
 
 #[test]
-fn a_refused_export_says_why_in_plain_words() {
-    let unsolvable = Withheld::Unsolvable("tier C1 meets nothing".to_string()).export_message();
+fn each_request_is_refused_in_its_own_words() {
+    use crate::gui::tilt::tilt_profile::{CurveDataCopy, curve_data_copy};
+
+    let cases = [
+        (
+            Withheld::Unsolvable("tier C1 meets nothing".to_string()),
+            "the design does not solve (tier C1 meets nothing)",
+            "Nothing was exported: the design does not solve (tier C1 meets nothing).",
+            "Nothing was added: the design does not solve (tier C1 meets nothing).",
+            "Nothing was copied: the design does not solve (tier C1 meets nothing).",
+        ),
+        (
+            Withheld::Stale,
+            "the design changed while the finished stone was being prepared",
+            "Nothing was exported: the design changed while the finished stone was being \
+             prepared. Start the export again.",
+            "Nothing was added: the design changed while the finished stone was being prepared. \
+             Add to the queue again.",
+            "Nothing was copied: the design changed while the finished stone was being prepared. \
+             Copy the curve data again.",
+        ),
+        (
+            Withheld::Displaced,
+            "preparing the finished stone was interrupted by a newer request",
+            "Nothing was exported: preparing the finished stone was interrupted by a newer \
+             request. Start the export again.",
+            "Nothing was added: preparing the finished stone was interrupted by a newer request. \
+             Add to the queue again.",
+            "Nothing was copied: preparing the finished stone was interrupted by a newer request. \
+             Copy the curve data again.",
+        ),
+        (
+            Withheld::Busy,
+            "the editor was busy",
+            "Nothing was exported: the editor was busy. Start the export again.",
+            "Nothing was added: the editor was busy. Add to the queue again.",
+            "Nothing was copied: the editor was busy. Copy the curve data again.",
+        ),
+        (
+            Withheld::ViewportMoved,
+            "the picture switched to another design while the finished stone was being prepared",
+            "Nothing was exported: the picture switched to another design while the finished \
+             stone was being prepared. Start the export again.",
+            "Nothing was added: the picture switched to another design while the finished stone \
+             was being prepared. Add to the queue again.",
+            "Nothing was copied: the picture switched to another design while the finished stone \
+             was being prepared. Copy the curve data again.",
+        ),
+        (
+            Withheld::WindowClosed,
+            "the window was closed before the finished stone was ready",
+            "Nothing was exported: the window was closed before the finished stone was ready.",
+            "Nothing was added: the window was closed before the finished stone was ready.",
+            "Nothing was copied: the window was closed before the finished stone was ready.",
+        ),
+        (
+            Withheld::NotStarted("The design could not be solved: no thread.".to_owned()),
+            "The design could not be solved: no thread",
+            "The design could not be solved: no thread. Nothing was exported. Start the export \
+             again.",
+            "The design could not be solved: no thread. Nothing was added. Add to the queue \
+             again.",
+            "The design could not be solved: no thread. Nothing was copied. Copy the curve data \
+             again.",
+        ),
+    ];
+    for (withheld, reason, export, queue, copy) in cases {
+        assert_eq!(withheld.reason(), reason);
+        assert_eq!(withheld.message(Refused::Export), export);
+        let added = withheld.message(Refused::AddToQueue);
+        assert_eq!(added, queue);
+        assert!(!added.to_ascii_lowercase().contains("export"), "{added}");
+        assert_eq!(withheld.message(Refused::CopyCurves), copy);
+
+        let closed = matches!(withheld, Withheld::WindowClosed);
+        let action = curve_data_copy(&Err(withheld), |_| {
+            panic!("a withheld stone must never look up curve data")
+        });
+        if closed {
+            assert!(matches!(action, CurveDataCopy::Silent));
+        } else {
+            assert!(matches!(action, CurveDataCopy::Tell(sentence) if sentence == copy));
+        }
+    }
+}
+
+#[test]
+fn a_reference_measurement_needs_a_width_and_a_volume() {
+    let (width, volume) = usable_measurement(5.0, 100.0).expect("both figures are usable");
+    assert_eq!(width.to_bits(), 5.0_f64.to_bits());
+    assert_eq!(volume.to_bits(), 100.0_f64.to_bits());
+    for (width, volume) in [
+        (0.0, 100.0),
+        (-1.0, 100.0),
+        (f64::NAN, 100.0),
+        (f64::INFINITY, 100.0),
+        (5.0, 0.0),
+        (5.0, -0.5),
+        (5.0, f64::NAN),
+        (5.0, f64::INFINITY),
+    ] {
+        assert_eq!(usable_measurement(width, volume), None, "{width} {volume}");
+    }
+    assert!(usable_measurement(f64::MIN_POSITIVE, f64::MIN_POSITIVE).is_some());
+}
+
+/// The cache read is what ties the measured volume to the design as it is now.
+#[test]
+fn the_volume_is_read_only_from_the_depths_of_the_present_design() {
+    let mut design = round_brilliant();
+    design.girdle_diameter_mm = Some(8.0);
+    let cache = cache_holding(3, design.solve().unwrap());
+    let masts = read_cached_masts(&cache, 3, &design).expect("the present solve");
+    assert_eq!(read_cached_masts(&cache, 4, &design), None, "one edit later");
+    assert_eq!(read_cached_masts(&cache, 2, &design), None, "one edit earlier");
+    let mut shorter = design.clone();
+    shorter.tiers.pop();
     assert_eq!(
-        unsolvable,
-        "Nothing was exported: the design does not solve (tier C1 meets nothing)."
+        read_cached_masts(&cache, 3, &shorter),
+        None,
+        "one tier less"
     );
-    let stale = Withheld::Stale.export_message();
-    assert!(stale.starts_with("Nothing was exported"), "{stale}");
-    assert!(stale.ends_with("Start the export again."), "{stale}");
-    // The displaced solve's sentence names the interruption, not a change of design.
-    let displaced = Withheld::Displaced.export_message();
-    assert!(displaced.starts_with("Nothing was exported"), "{displaced}");
-    assert!(displaced.contains("interrupted"), "{displaced}");
-    assert!(!displaced.contains("design changed"), "{displaced}");
-    assert!(
-        displaced.ends_with("Start the export again."),
-        "{displaced}"
+
+    let (width, volume) = reference_measurement(&design, &masts).expect("a scaled stone");
+    assert_eq!(width.to_bits(), 8.0_f64.to_bits());
+    assert!(volume > 0.0, "{volume}");
+    assert_eq!(
+        reference_measurement(&design, &masts[..1]),
+        None,
+        "no closed stone"
+    );
+    design.girdle_diameter_mm = None;
+    assert_eq!(reference_measurement(&design, &masts), None, "no width");
+    assert_eq!(reference_volume_mm3(), None, "no editor state on this thread");
+}
+
+/// The Material Reference measurement runs no rough-fit check and gives the yield report's
+/// finished volume bit for bit.
+#[test]
+fn the_reference_measurement_runs_no_rough_fit_check_and_equals_the_report() {
+    use pleochroma_cut_core::yield_metrics::fit_checks_run;
+    let mut design = round_brilliant();
+    design.girdle_diameter_mm = Some(8.0);
+    let masts = design.solve().expect("the standard round brilliant solves");
+    let before = fit_checks_run();
+    let (width, volume) = reference_measurement(&design, &masts).expect("a scaled stone");
+    assert_eq!(
+        fit_checks_run(),
+        before,
+        "no fit check for the reference volume"
+    );
+    assert_eq!(width.to_bits(), 8.0_f64.to_bits());
+    assert_eq!(
+        Some(volume.to_bits()),
+        design
+            .yield_report(&masts)
+            .finished_volume_mm3
+            .map(f64::to_bits)
     );
 }
 
@@ -489,7 +609,7 @@ fn an_export_classifies_the_girdle_of_the_finished_stone() {
     let solved = design.solve().expect("every tier is pinned");
     let whole = cut_slider::cut_geometry(&design, Some(&solved), None);
     let ctx = context_cut_back(&design, 3);
-    ctx.lock().unwrap().girdle_frosted = true;
+    ctx.lock().unwrap().switches.girdle_frosted = true;
 
     let finished = finished_when_cut(&design, &solved, 3);
     let export = SceneSnapshot::capture_finished(&ctx, finished.as_ref()).expect("resolves");

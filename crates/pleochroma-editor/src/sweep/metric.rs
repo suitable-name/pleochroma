@@ -1,10 +1,11 @@
 //! The figures a sweep scores per angle, and which angle is best in each.
 
 use super::{RowMetrics, SweepRow};
+use crate::{best_marks::best_in_column, live_deltas::DeltaFigure};
 
-/// Two figures closer than this read the same at the table's two decimals, so both count
-/// as the best when they tie.
-const TIE_TOLERANCE: f64 = 0.005;
+/// The decimals the sweep table shows a figure with ([`SweepMetric::cell_text`]); the best
+/// marks compare figures as shown with this many decimals.
+const TABLE_DECIMALS: usize = 2;
 
 /// One figure of a sweep row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -15,7 +16,7 @@ pub enum SweepMetric {
     Windowing,
     /// Table-up extinction (lower is better).
     Extinction,
-    /// The fire index (higher is more fire).
+    /// Fire, percent of the light on the face (higher is more fire).
     Fire,
     /// Scintillation (higher is more sparkle).
     Scintillation,
@@ -70,21 +71,28 @@ impl SweepMetric {
         }
     }
 
-    /// The name of the figure in a sentence.
+    /// The Live Deltas figure of the same name: label, direction and value come from it, so
+    /// the sweep table and the Trials table name and read a figure alike.
+    #[must_use]
+    pub const fn figure(self) -> DeltaFigure {
+        match self {
+            Self::Brilliance => DeltaFigure::Brilliance,
+            Self::Windowing => DeltaFigure::Windowing,
+            Self::Extinction => DeltaFigure::Extinction,
+            Self::Fire => DeltaFigure::Fire,
+            Self::Scintillation => DeltaFigure::Scintillation,
+            Self::Yield => DeltaFigure::Yield,
+            Self::TiltBrilliance => DeltaFigure::TiltBrilliance,
+            Self::TiltWindowing => DeltaFigure::TiltWindowing,
+            Self::TiltExtinction => DeltaFigure::TiltExtinction,
+            Self::Contrast => DeltaFigure::Contrast,
+        }
+    }
+
+    /// The name of the figure in a sentence: the figure's Live Deltas label.
     #[must_use]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Brilliance => "Brilliance",
-            Self::Windowing => "Windowing",
-            Self::Extinction => "Extinction",
-            Self::Fire => "Fire",
-            Self::Scintillation => "Scintillation",
-            Self::Yield => "Yield",
-            Self::TiltBrilliance => "Tilt brilliance",
-            Self::TiltWindowing => "Tilt windowing",
-            Self::TiltExtinction => "Tilt extinction",
-            Self::Contrast => "Contrast",
-        }
+        self.figure().label()
     }
 
     /// The column title in the table.
@@ -94,7 +102,7 @@ impl SweepMetric {
             Self::Brilliance => "Brilliance %",
             Self::Windowing => "Windowing %",
             Self::Extinction => "Extinction %",
-            Self::Fire => "Fire",
+            Self::Fire => "Fire %",
             Self::Scintillation => "Scint. %",
             Self::Yield => "Yield %",
             Self::TiltBrilliance => "Tilt brill. %",
@@ -121,32 +129,24 @@ impl SweepMetric {
         }
     }
 
-    /// The unit written after a value: `" %"`, or nothing for the fire index and Contrast.
+    /// The unit written after a value: the figure's Live Deltas unit, `" %"` for a
+    /// percentage and nothing for Contrast.
     #[must_use]
     pub const fn unit(self) -> &'static str {
-        match self {
-            Self::Fire | Self::Contrast => "",
-            _ => " %",
-        }
+        self.figure().unit()
     }
 
     /// Whether a larger figure is the better one.
     #[must_use]
     pub const fn higher_is_better(self) -> bool {
-        !matches!(
-            self,
-            Self::Windowing | Self::Extinction | Self::TiltWindowing | Self::TiltExtinction
-        )
+        self.figure().higher_is_better()
     }
 
     /// Whether the figure is one of the tilt averages, which only a sweep that asked
     /// for them carries.
     #[must_use]
     pub const fn is_tilt(self) -> bool {
-        matches!(
-            self,
-            Self::TiltBrilliance | Self::TiltWindowing | Self::TiltExtinction
-        )
+        self.figure().is_tilt()
     }
 
     /// The figure of `row`; `None` when the row is not valid or lacks the figure.
@@ -159,19 +159,7 @@ impl SweepMetric {
     /// figure.
     #[must_use]
     pub fn value_of(self, metrics: Option<&RowMetrics>) -> Option<f64> {
-        let metrics = metrics?;
-        Some(match self {
-            Self::Brilliance => f64::from(metrics.brilliance_pct),
-            Self::Windowing => f64::from(metrics.windowing_pct),
-            Self::Extinction => f64::from(metrics.extinction_pct),
-            Self::Fire => f64::from(metrics.fire_index),
-            Self::Scintillation => f64::from(metrics.scintillation_pct),
-            Self::Yield => return metrics.yield_pct,
-            Self::TiltBrilliance => f64::from(metrics.tilt.as_ref()?.brilliance_pct),
-            Self::TiltWindowing => f64::from(metrics.tilt.as_ref()?.windowing_pct),
-            Self::TiltExtinction => f64::from(metrics.tilt.as_ref()?.extinction_pct),
-            Self::Contrast => return metrics.aset.map(|aset| f64::from(aset.contrast)),
-        })
+        self.figure().value(metrics?)
     }
 
     /// The figure of `row` as a table cell: two decimals, or `-` when there is none.
@@ -183,73 +171,35 @@ impl SweepMetric {
 }
 
 /// Which figures of one row are the best of the sweep.
+///
+/// A bit set over [`SweepMetric`]: one bit per result column of a sweep row, at the figure's
+/// [`SweepMetric::index`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "one flag per result column of a sweep row; the flags are independent"
-)]
-pub struct BestFlags {
-    /// The row has the best brilliance.
-    pub brilliance: bool,
-    /// The row has the best (lowest) windowing.
-    pub windowing: bool,
-    /// The row has the best (lowest) extinction.
-    pub extinction: bool,
-    /// The row has the most fire.
-    pub fire: bool,
-    /// The row has the most scintillation.
-    pub scintillation: bool,
-    /// The row has the best yield.
-    pub yield_pct: bool,
-    /// The row has the best tilt-averaged brilliance.
-    pub tilt_brilliance: bool,
-    /// The row has the best (lowest) tilt-averaged windowing.
-    pub tilt_windowing: bool,
-    /// The row has the best (lowest) tilt-averaged extinction.
-    pub tilt_extinction: bool,
-    /// The row has the most contrast.
-    pub contrast: bool,
-}
+pub struct BestFlags(u16);
 
 impl BestFlags {
+    /// The bit of `metric`.
+    const fn bit(metric: SweepMetric) -> u16 {
+        1 << metric.index()
+    }
+
     /// Whether the row is the best in `metric`.
     #[must_use]
     pub const fn get(self, metric: SweepMetric) -> bool {
-        match metric {
-            SweepMetric::Brilliance => self.brilliance,
-            SweepMetric::Windowing => self.windowing,
-            SweepMetric::Extinction => self.extinction,
-            SweepMetric::Fire => self.fire,
-            SweepMetric::Scintillation => self.scintillation,
-            SweepMetric::Yield => self.yield_pct,
-            SweepMetric::TiltBrilliance => self.tilt_brilliance,
-            SweepMetric::TiltWindowing => self.tilt_windowing,
-            SweepMetric::TiltExtinction => self.tilt_extinction,
-            SweepMetric::Contrast => self.contrast,
-        }
+        self.0 & Self::bit(metric) != 0
     }
 
     const fn mark(&mut self, metric: SweepMetric) {
-        match metric {
-            SweepMetric::Brilliance => self.brilliance = true,
-            SweepMetric::Windowing => self.windowing = true,
-            SweepMetric::Extinction => self.extinction = true,
-            SweepMetric::Fire => self.fire = true,
-            SweepMetric::Scintillation => self.scintillation = true,
-            SweepMetric::Yield => self.yield_pct = true,
-            SweepMetric::TiltBrilliance => self.tilt_brilliance = true,
-            SweepMetric::TiltWindowing => self.tilt_windowing = true,
-            SweepMetric::TiltExtinction => self.tilt_extinction = true,
-            SweepMetric::Contrast => self.contrast = true,
-        }
+        self.0 |= Self::bit(metric);
     }
 }
 
 /// For every row, in which figures it is the best of the sweep.
 ///
-/// Only valid rows compete. A row is best when it is within `TIE_TOLERANCE` of the best
-/// figure (so rows that read the same at the table's two decimals are all marked), and a figure
-/// that is the same in every row marks none: nothing stands out in it.
+/// Only valid rows compete. A row is best when its figure reads the same as the best
+/// figure at the table's two decimals ([`SweepMetric::cell_text`]), so rows that show the
+/// same number are all marked; a figure whose shown values are all equal marks none:
+/// nothing stands out in it.
 #[must_use]
 pub fn best_flags(rows: &[SweepRow]) -> Vec<BestFlags> {
     let metrics: Vec<Option<RowMetrics>> = rows.iter().map(|row| row.metrics).collect();
@@ -266,18 +216,9 @@ pub fn best_flags_of(cells: &[Option<RowMetrics>]) -> Vec<BestFlags> {
             .iter()
             .map(|cell| metric.value_of(cell.as_ref()))
             .collect();
-        let (low, high) = values
-            .iter()
-            .flatten()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &value| {
-                (low.min(value), high.max(value))
-            });
-        if high - low <= TIE_TOLERANCE {
-            continue;
-        }
-        let best = if metric.higher_is_better() { high } else { low };
-        for (flag, value) in flags.iter_mut().zip(&values) {
-            if value.is_some_and(|value| (value - best).abs() <= TIE_TOLERANCE) {
+        let best = best_in_column(&values, metric.higher_is_better(), TABLE_DECIMALS);
+        for (flag, best) in flags.iter_mut().zip(best) {
+            if best {
                 flag.mark(metric);
             }
         }

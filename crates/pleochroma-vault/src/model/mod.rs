@@ -3,6 +3,8 @@
 pub mod angle;
 /// Which steps of a design are marked done -- see [`cut_progress::CutProgressMark`].
 pub mod cut_progress;
+/// Stored rows that do not decode -- see [`damaged::DamagedRow`] and the strict/browsing rule.
+pub mod damaged;
 /// The design UUID that keys per-design side data -- see
 /// [`design_key::catalogue_design_uuid`].
 pub mod design_key;
@@ -37,6 +39,8 @@ pub mod material_match;
 /// The hand-correctable subset of a design's metadata -- see
 /// [`metadata_update::MetadataUpdate`].
 pub mod metadata_update;
+/// An edit of single metadata fields -- see [`metadata_patch::MetadataPatch`].
+pub mod metadata_patch;
 /// Pull-mirror sync state for a design synced from a remote library.
 ///
 /// See [`mirror::MirrorState`].
@@ -68,7 +72,7 @@ pub mod tag;
 /// Packed tilt-performance sweep curves -- see
 /// [`tilt_curves::TiltPerformanceCurves`].
 pub mod tilt_curves;
-/// Rough colour and colour zoning side-table rows -- see [`zoning::RoughColourRow`].
+/// Rough color and color zoning side-table rows -- see [`zoning::RoughColourRow`].
 pub mod zoning;
 
 pub use field_set::FieldSet;

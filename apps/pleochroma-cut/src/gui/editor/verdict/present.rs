@@ -40,11 +40,7 @@ pub(super) fn rows_of(verdict: &Verdict) -> Vec<ReasonRow> {
                 .as_ref()
                 .map_or_default(FixAction::label)
                 .to_string(),
-            fix_hint: reason
-                .fix
-                .as_ref()
-                .map_or_default(FixAction::hint)
-                .to_string(),
+            fix_hint: reason.fix.as_ref().map_or_default(FixAction::hint),
         })
         .collect()
 }

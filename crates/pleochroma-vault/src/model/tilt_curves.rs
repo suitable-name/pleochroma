@@ -17,8 +17,8 @@
 //! PROFILE_AZIMUTHS_DEG[k]; indices 0..=90 (tilt -90..0) sweep PROFILE_AZIMUTHS_DEG[k] +
 //! 180. Index 90 (table-up) is shared between the two halves: 90 + 1 + 90 = 181.
 //! Per axis, three curves: brilliance_pct, extinction_pct, windowing_pct -- each
-//! already a 0..100-scale percentage, matching `pleochroma::color::metrics::
-//! evaluate_angular_profile`'s own return convention -- as [f32; 181].
+//! already a 0..100-scale percentage, as `pleochroma::color::metrics::
+//! evaluate_full_axis_profile_at_azimuth` returns them -- as [f32; 181].
 //! ```
 //!
 //! # Table-up at the centre, edge-on at the ends -- not the other way around
@@ -87,6 +87,14 @@ pub const TILT_CURVE_TOTAL_SAMPLES: usize =
 /// Total bytes of [`TiltPerformanceCurves::to_bytes`]'s output (4-byte little-endian `f32` per sample) --
 /// the exact, fixed length [`TiltPerformanceCurves::from_bytes`] requires.
 pub const TILT_CURVE_BLOB_BYTES: usize = TILT_CURVE_TOTAL_SAMPLES * 4;
+
+/// The number of the figure model whose curves the library takes for current, stored per row
+/// in `diagram_tilt_curves.figure_model`.
+///
+/// A row with another number, or none, holds curves of another model. This crate does not
+/// depend on the crate that computes the figures, so the number is stated here too; a test of
+/// the desktop app keeps the two equal.
+pub const TILT_FIGURE_MODEL: u32 = 2;
 
 /// One axis's three tilt sweeps. See this module's doc for the shared index-to-tilt
 /// convention (index 90 = table-up/face-up; indices 0/180 = the edge-on extremes).

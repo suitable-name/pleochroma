@@ -1,4 +1,5 @@
 import { Theme } from "../../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The measurements of a `FormRow`, so anything that has to line up with a row's input (the
 // slider under the Angle field, the facet chips, a note under a field) reads them from one
@@ -55,7 +56,7 @@ export component FormRow inherits VerticalLayout {
         spacing: FormRowMetrics.gap;
         Rectangle {
             width: root.label_width;
-            if root.tooltip != "": Tooltip { text: @markdown("\{root.tooltip}"); }
+            if root.tooltip != "": Tooltip { TooltipText { text: @markdown("\{root.tooltip}"); } }
             VerticalLayout {
                 alignment: center;
                 Text {
@@ -77,7 +78,7 @@ export component FormRow inherits VerticalLayout {
             border-width: root.invalid ? 1px : 0px;
             border-color: Theme.danger;
             border-radius: Theme.radius-sm;
-            if root.tooltip != "": Tooltip { text: @markdown("\{root.tooltip}"); }
+            if root.tooltip != "": Tooltip { TooltipText { text: @markdown("\{root.tooltip}"); } }
             HorizontalLayout {
                 padding: FormRowMetrics.field_inset;
                 spacing: 4px;

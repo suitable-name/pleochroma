@@ -7,6 +7,9 @@
 # Usage (from anywhere inside the repository, on the machine with the GPU):
 #   scripts/wgsl-bisect.sh                  # baseline, every key alone, then all keys together
 #   scripts/wgsl-bisect.sh finish begin     # only these keys (each alone), plus baseline and all
+#   scripts/wgsl-bisect.sh --stock-driver   # the GPU runs use Mesa's stock shader compiler instead
+#                                           # of the RADV scheduler workaround the app applies
+#                                           # (scripts/radv_workaround.sh)
 #
 # Writes target/wgsl-bisect/summary.txt: per variant the build warning that lists the reverted
 # sites, the uniaxial / event-wavefront check lines and the harness verdict. Full logs next to it.
@@ -18,11 +21,23 @@ cd "$repo_root" || exit 1
 # even when the copied files keep older times (scripts/fresh_sources.sh).
 . "$repo_root/scripts/fresh_sources.sh"
 fresh_sources
+RADV=on
+args=()
+for arg in "$@"; do
+  if [ "$arg" = "--stock-driver" ]; then
+    RADV=off
+  else
+    args+=("$arg")
+  fi
+done
+# The GPU runs use the driver workaround the app runs with (scripts/radv_workaround.sh).
+. "$repo_root/scripts/radv_workaround.sh"
+radv_test_workaround "$RADV" "$repo_root"
 out_dir="$repo_root/target/wgsl-bisect"
 mkdir -p "$out_dir"
 summary="$out_dir/summary.txt"
 
-keys=("$@")
+keys=(${args[@]+"${args[@]}"})
 if [ ${#keys[@]} -eq 0 ]; then
   keys=(ori_zoned bragg oriented)
 fi
@@ -32,6 +47,7 @@ variants=("" "${keys[@]}" "all")
   echo "wgsl-bisect summary"
   echo "date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
   echo "host: $(uname -srm)"
+  echo "GPU driver: $RADV_STATUS"
   echo
 } > "$summary"
 

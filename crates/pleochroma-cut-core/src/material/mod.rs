@@ -90,6 +90,7 @@ mod catalogue;
 pub mod color;
 mod custom_build;
 mod custom_physics;
+mod direction_rows;
 mod gem_data;
 mod library_row;
 pub mod pattern;
@@ -110,16 +111,18 @@ mod tests;
 pub(crate) const PER_MM_PATH_SCALE: f32 =
     pleochroma::optics::materials::variants::MATERIAL_DEFAULT_REFERENCE_PATH_MM / 2.0;
 
-pub(crate) use custom_build::{CustomBuild, custom_base};
+pub(crate) use custom_build::{CustomBuild, custom_base, drop_beta_without_host};
 
 pub use catalogue::{MaterialCatalogue, MaterialEntry, MaterialKind};
-pub use color::{ActiveColor, ColorMode, RecipeHistory};
+pub use color::{ActiveColor, ColorMode, ColorModeError, RecipeHistory};
 pub use custom_physics::{
     CustomStructure, PerAxisDispersion, custom_structure_from_json, custom_structure_to_json,
-    inclusion_families_from_json, inclusion_families_to_json, per_axis_dispersion_from_json,
-    per_axis_dispersion_of_material, per_axis_dispersion_of_snapshot, per_axis_dispersion_to_json,
-    structure_spec_from_json, structure_spec_to_json, with_custom_physics, with_custom_structure,
+    inclusion_families_from_json, inclusion_families_to_json, per_axis_curve_problem,
+    per_axis_dispersion_from_json, per_axis_dispersion_of_material,
+    per_axis_dispersion_of_snapshot, per_axis_dispersion_to_json, structure_spec_from_json,
+    structure_spec_to_json, with_custom_physics, with_custom_structure,
 };
+pub use direction_rows::{DirectionRows, rows_for_character};
 pub use gem_data::{
     CareTopic, Cited, Cleavage, CleavageQuality, Confidence, CrystalForm, Fracture, GemBasis,
     GemData, GemField, GemSource, MaterialOrigin, SourceNote, Toughness, ToughnessRange,
@@ -136,7 +139,7 @@ pub use pattern::{
     PatternError, PatternZone, TemplateId, ZoneColor, decode_pattern, encode_pattern,
 };
 pub use selection::{
-    BuiltinMaterials, MaterialLookup, MaterialSelection, ResolvedMaterial,
+    BuiltinMaterials, MaterialLookup, MaterialSelection, ResolvedMaterial, SpecificGravitySource,
     built_in_material_by_exact_name, built_in_refractive_index,
 };
 pub use specific_gravity::{SgBasis, SpecificGravity, built_in_specific_gravity};

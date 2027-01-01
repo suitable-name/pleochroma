@@ -6,11 +6,12 @@
 // pure model behind the texts is `pleochroma_editor::cutting_mode`.
 //
 // Entry points -- the command bar's "Cut Mode" button, Edit > Cutting Mode... and the command
-// palette -- all call `open_cutting_mode()`. The button and the menu item are disabled while
-// `unavailable_reason()` says why; the palette opens the screen anyway and the screen shows
-// that reason, so the command never fails silently.
+// palette -- all call `open_cutting_mode()`. All three are refused while `unavailable_reason()`
+// says why; the command table gives that sentence as the reason (`gui::commands`). The screen
+// itself does not judge the design when it opens: Rust does, and writes the reason.
 
-import { EditorModel } from "editor.slint";
+import { EditorModel, SolverState } from "editor.slint";
+import { HelpModel, HelpTopics } from "help.slint";
 
 // One index chip: the position as the cutting sheet prints it, and whether it is ticked.
 export struct CmChip {
@@ -50,6 +51,9 @@ export struct CmScheduleRow {
     side: int,
 }
 
+// The group of controls the keyboard rests in.
+export enum CmFocusGroup { none, header, strip, chips, footer, question }
+
 export global CuttingModeModel {
     // Whether the screen is showing.
     in-out property <bool> open: false;
@@ -60,8 +64,25 @@ export global CuttingModeModel {
     in-out property <string> error: "";
     // The "Reset progress" question is showing in place of the button.
     in-out property <bool> confirm_reset: false;
-    // Bumped when the screen closes; the main window takes the keyboard back (`app.slint`).
-    in-out property <int> restore_focus_pulse: 0;
+    // Where the keyboard rests: the group of controls and the place in it. `rest_on` is the only
+    // writer of the two.
+    property <CmFocusGroup> focus_group: CmFocusGroup.none;
+    property <int> focus_place: 0;
+    // The control the keyboard rests on, -1 for none; computed from the group and the place in it,
+    // so it stays on its button when the page changes. Tab and Backtab move it round every
+    // control of the screen that is enabled (see `slot_of` for the slots), Enter or Space presses
+    // it. It is the screen's own modal focus cycle: the screen swallows every key, so the
+    // platform's traversal never runs under it.
+    out property <int> focus_index: root.slot_of(root.focus_group, root.focus_place);
+    // The step of the strip and the index chip the keyboard rests on; -1 for none.
+    out property <int> focused_step: root.focus_group == CmFocusGroup.strip && root.schedule.length > 0
+        ? Math.min(root.focus_place, root.schedule.length - 1) : -1;
+    out property <int> focused_chip: root.focus_group == CmFocusGroup.chips && root.chips.length > 0
+        ? Math.min(root.focus_place, root.chips.length - 1) : -1;
+    // Counts the presses of Down, less those of Up; the page scrolls by the difference.
+    out property <int> scroll_steps: 0;
+    // A mark waits for the library for longer than a moment.
+    in property <bool> saving: false;
 
     // The open design's name, as the window title shows it.
     in property <string> design_name: "";
@@ -79,12 +100,17 @@ export global CuttingModeModel {
     in property <[CmChip]> chips: [];
     // The sheet's instruction text: the tier's name, then what the facet closes against.
     in property <string> meet_text: "";
-    // Depth in millimetres and mast; empty for a concave tier.
+    // Depth to cut to, `2.81 mm`; empty without a girdle width and for a concave tier.
     in property <string> depth_text: "";
-    // `Cheater offset +1.50°`; empty without one.
+    // The mast reading, `0.6700`; empty for a concave tier.
+    in property <string> mast_text: "";
+    // `+1.50°`; empty without a cheater offset.
     in property <string> cheater_text: "";
     // The cutter's own note on the tier; empty without one.
     in property <string> notes_text: "";
+    // How the rough must sit for the crystal axis: the program's own instruction, on the first
+    // step only.
+    in property <string> orientation_text: "";
     // A concave tier's tool line; empty for a flat tier.
     in property <string> tool_text: "";
     // 0 not done, 1 done, 2 changed since it was marked.
@@ -93,13 +119,21 @@ export global CuttingModeModel {
     in property <string> state_text: "";
     in property <bool> has_previous: false;
     in property <bool> has_next: false;
-    // How many steps are done, as a line (`4 of 12 steps done`) and as a fraction of the bar.
+    // How many steps are done, as a number and as a line (`4 of 12 steps done`).
     in property <int> done_count: 0;
     in property <string> progress_text: "";
-    in property <float> progress_fraction: 0;
+    // How many marked steps have changed since, as a sentence; empty for none.
+    in property <string> changed_text: "";
     // The caption under the picture of the stone, and under the index wheel.
     in property <string> stone_caption: "";
     in property <string> wheel_caption: "";
+    // The picture of the stone, drawn on a thread of its own for the size the screen reports.
+    // `stone_drawn` says that `stone_image` holds one; `stone_problem` says why there is none.
+    in property <image> stone_image;
+    in property <bool> stone_drawn: false;
+    in property <string> stone_problem: "";
+    // The picture area's size, when it appears or changes and when the theme changes.
+    callback stone_resized(length, length);
     // The index wheel: SVG path commands in a 200 x 200 box for the minor ticks, the major
     // ticks and the lines to the marked indices, then the marks and the scale numbers.
     in property <string> wheel_minor: "";
@@ -115,19 +149,25 @@ export global CuttingModeModel {
     in property <bool> axis_shown: false;
     in property <string> axis_frame: "";
     in property <string> axis_path: "";
+    // The filled dots of that axis; `axis_path` holds its lines.
+    in property <string> axis_dots_path: "";
     in property <string> axis_optic_path: "";
     in property <string> axis_description: "";
+    // The number at the index mark of that picture (the gear's tooth count) and the middle of
+    // it, as fractions of the picture's width and height.
+    in property <string> axis_index_label: "";
+    in property <float> axis_index_x: 0;
+    in property <float> axis_index_y: 0;
 
     // Every step in cutting order, for the schedule list and the step strip.
     in property <[CmScheduleRow]> schedule: [];
 
     // A click on step `i` of the schedule list or the strip: shows that step.
     callback jump_to(int);
-    // Fired once the screen has opened for a design that can be stepped through; Rust builds
-    // the steps, fills the page and clears `busy`.
+    // Fired once the screen has opened; Rust builds the steps, or writes the reason into
+    // `error`, and clears `busy`.
     callback open_requested();
-    // Fired after the screen closed, however it was closed; Rust puts the Cut slider and the
-    // selection back the way they were.
+    // Fired after the screen closed, however it was closed; Rust drops the steps.
     callback closed();
     callback previous();
     callback next();
@@ -140,6 +180,12 @@ export global CuttingModeModel {
     // The answer yes to "Reset progress": every mark of this design is removed.
     callback reset_confirmed();
 
+    // One step for the tooltip and for a screen reader: "42.80°, Pavilion, done."
+    public pure function step_words(row: CmScheduleRow) -> string {
+        return row.angle + ", " + (row.side == 0 ? "Pavilion" : row.side == 1 ? "Girdle" : "Crown") + ", "
+            + (row.state == 1 ? "done" : row.state == 2 ? "changed since you marked it" : "not done yet") + ".";
+    }
+
     // Why cutting mode cannot open right now, or empty when it can.
     public pure function unavailable_reason() -> string {
         if !EditorModel.has_design {
@@ -148,25 +194,24 @@ export global CuttingModeModel {
         if EditorModel.tiers.length == 0 {
             return "This design has no tiers to cut yet.";
         }
-        if EditorModel.solve_state == "failed" {
+        if EditorModel.solve_state == SolverState.failed {
             return "This design does not solve yet. Fix the problem shown in the status bar first.";
         }
         return "";
     }
 
-    // Opens the screen. Called from the command bar, the Edit menu and the palette. With a
-    // reason to refuse, the screen opens showing it; otherwise Rust is asked for the steps.
+    // Opens the screen. Called from the command bar, the Edit menu and the palette. Rust is
+    // asked for the steps; it writes the reason into `error` when there are none.
     public function open_cutting_mode() {
         if root.open {
             return;
         }
         root.confirm_reset = false;
-        root.error = root.unavailable_reason();
-        root.busy = root.error == "";
+        root.rest_on(-1);
+        root.error = "";
+        root.busy = true;
         root.open = true;
-        if root.error == "" {
-            root.open_requested();
-        }
+        root.open_requested();
     }
 
     // Closes the screen.
@@ -175,10 +220,144 @@ export global CuttingModeModel {
             return;
         }
         root.confirm_reset = false;
+        root.rest_on(-1);
         root.busy = false;
         root.open = false;
-        root.restore_focus_pulse += 1;
         root.closed();
+    }
+
+    // The slots of the cycle, in screen order: 0 the "?" button, 1 Close, then one per step of the
+    // strip, one per index chip, and the four footer buttons (Previous, the done button, Next,
+    // Reset Progress). While the reset question shows, the slots are only its two answers.
+    public pure function footer_base() -> int {
+        return 2 + root.schedule.length + root.chips.length;
+    }
+
+    // The slot of control `place` of `group`. A ring on a step or a chip keeps its place, or takes
+    // the last one of a shorter list; a step without chips puts a ring on a chip onto the done
+    // button. -1 for no group, and while the group does not belong to what shows.
+    pure function slot_of(group: CmFocusGroup, place: int) -> int {
+        if group == CmFocusGroup.none || (group == CmFocusGroup.question) != root.confirm_reset {
+            return -1;
+        }
+        if group == CmFocusGroup.header || group == CmFocusGroup.question {
+            return place;
+        }
+        if group == CmFocusGroup.strip {
+            return root.schedule.length == 0 ? -1 : 2 + Math.min(place, root.schedule.length - 1);
+        }
+        if group == CmFocusGroup.chips {
+            return root.chips.length == 0 ? root.footer_base() + 1
+                : 2 + root.schedule.length + Math.min(place, root.chips.length - 1);
+        }
+        return root.footer_base() + place;
+    }
+
+    // Rests the keyboard on `slot` (the inverse of `slot_of`); a negative slot rests nowhere.
+    function rest_on(slot: int) {
+        if slot < 0 {
+            root.focus_group = CmFocusGroup.none;
+            root.focus_place = 0;
+        } else if root.confirm_reset {
+            root.focus_group = CmFocusGroup.question;
+            root.focus_place = slot;
+        } else if slot < 2 {
+            root.focus_group = CmFocusGroup.header;
+            root.focus_place = slot;
+        } else if slot < 2 + root.schedule.length {
+            root.focus_group = CmFocusGroup.strip;
+            root.focus_place = slot - 2;
+        } else if slot < root.footer_base() {
+            root.focus_group = CmFocusGroup.chips;
+            root.focus_place = slot - 2 - root.schedule.length;
+        } else {
+            root.focus_group = CmFocusGroup.footer;
+            root.focus_place = slot - root.footer_base();
+        }
+    }
+
+    // Asks whether every mark is to be removed. Asked with the keyboard, the ring rests on the
+    // safe answer: Enter must not remove the marks by one stray press.
+    public function ask_reset(by_key: bool) {
+        root.confirm_reset = true;
+        root.rest_on(by_key ? 1 : -1);
+    }
+
+    // Closes the question; `yes` removes the marks.
+    public function answer_reset(yes: bool) {
+        root.confirm_reset = false;
+        root.rest_on(-1);
+        if yes {
+            root.reset_confirmed();
+        }
+    }
+
+    // How many slots the cycle visits.
+    pure function slot_count() -> int {
+        return root.confirm_reset ? 2 : root.footer_base() + 4;
+    }
+
+    // Whether the cycle may rest on `slot` (the footer's Previous and Next can be disabled).
+    pure function slot_enabled(slot: int) -> bool {
+        if root.confirm_reset {
+            return true;
+        }
+        if slot == root.footer_base() {
+            return root.has_previous;
+        }
+        if slot == root.footer_base() + 2 {
+            return root.has_next;
+        }
+        return true;
+    }
+
+    pure function step_slot(from: int, step: int) -> int {
+        return Math.mod(from + step + root.slot_count(), root.slot_count());
+    }
+
+    // Moves the keyboard to the next (`step` 1) or previous (-1) enabled footer button, wrapping
+    // round. From no button, forward goes to the first and backward to the last.
+    function cycle_focus(step: int) {
+        let from = root.focus_index < 0 ? (step > 0 ? -1 : 0) : root.focus_index;
+        let first = root.step_slot(from, step);
+        let second = root.step_slot(first, step);
+        let third = root.step_slot(second, step);
+        let fourth = root.step_slot(third, step);
+        root.rest_on(root.slot_enabled(first) ? first
+            : root.slot_enabled(second) ? second
+            : root.slot_enabled(third) ? third
+            : fourth);
+    }
+
+    // Presses the footer button the keyboard rests on, once.
+    function press_focused() {
+        let slot = root.focus_index;
+        if slot < 0 || slot >= root.slot_count() || !root.slot_enabled(slot) {
+            return;
+        }
+        if root.confirm_reset {
+            root.answer_reset(slot == 0);
+        } else if slot == 0 {
+            HelpModel.open_topic(HelpTopics.cutting-mode);
+        } else if slot == 1 {
+            root.close();
+        } else if slot < 2 + root.schedule.length {
+            root.jump_to(slot - 2);
+        } else if slot < root.footer_base() {
+            root.chip_clicked(slot - 2 - root.schedule.length);
+        } else if slot == root.footer_base() {
+            root.previous();
+        } else if slot == root.footer_base() + 1 {
+            if root.step_state == 1 {
+                root.toggle_done();
+            } else {
+                root.mark_done_and_next();
+            }
+        } else if slot == root.footer_base() + 2 {
+            root.next();
+        } else {
+            root.ask_reset(true);
+        }
     }
 
     // What a key does while the screen is open. `command` is true when Ctrl, Alt or Meta is
@@ -190,7 +369,13 @@ export global CuttingModeModel {
         }
         if root.confirm_reset {
             if text == Key.Escape {
-                root.confirm_reset = false;
+                root.answer_reset(false);
+            } else if text == Key.Tab {
+                root.cycle_focus(1);
+            } else if text == Key.Backtab {
+                root.cycle_focus(-1);
+            } else if text == Key.Return || text == " " {
+                root.press_focused();
             }
             return;
         }
@@ -198,11 +383,21 @@ export global CuttingModeModel {
             root.close();
         } else if root.busy || root.error != "" {
             return;
+        } else if text == Key.Tab {
+            root.cycle_focus(1);
+        } else if text == Key.Backtab {
+            root.cycle_focus(-1);
+        } else if (text == Key.Return || text == " ") && root.focus_index >= 0 {
+            root.press_focused();
         } else if text == Key.LeftArrow || text == Key.PageUp {
             root.previous();
         } else if text == Key.RightArrow || text == Key.PageDown {
             root.next();
-        } else if text == " " || text == "d" || text == "D" {
+        } else if text == Key.DownArrow {
+            root.scroll_steps += 1;
+        } else if text == Key.UpArrow {
+            root.scroll_steps -= 1;
+        } else if text == " " || text.to-lowercase() == "d" {
             root.mark_done_and_next();
         }
     }

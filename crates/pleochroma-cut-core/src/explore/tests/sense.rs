@@ -1,18 +1,17 @@
-//! Tests of the sensing: the twelve detectors on hand-made figures, the severity rules, the pattern
-//! goals, and the one measurement on the standard round brilliant.
+//! Tests of the sensing: the twelve detectors on hand-made figures, the severity rules and the
+//! pattern goals. The traced measurement is tested in `sense_measure.rs`.
 //!
 //! The detector tests build a `SenseInputs` of a healthy stone (nothing fires) and change the one
-//! figure under test, so they trace nothing. The last tests trace the brilliant once each.
+//! figure under test, so they trace nothing.
 
-use super::{brilliant, diamond};
 use crate::{
     design::{CutMeet, CutMeets},
     explore::{
         sense::{
-            DARK_POCKET_MIN_POSES, FIRED_SEVERITY_FLOOR, MeasuredFigures, ROCK_STACK_POSES,
-            S1_CENTER_OBSERVER_MIN_PCT, S3_CENTER_MIN_PCT, S3_FACE_MIN_PCT, SensedStone,
-            dark_pocket_min_poses_for, detect, goal_severity, measure_stone, path_figures,
-            reference_fire_index, sense_design, weakness_severity, weakness_severity_second_grid,
+            DARK_POCKET_MIN_POSES, FIRED_SEVERITY_FLOOR, ROCK_STACK_POSES,
+            S1_CENTER_OBSERVER_MIN_PCT, S3_CENTER_MIN_PCT, S3_FACE_MIN_PCT,
+            dark_pocket_min_poses_for, detect, goal_severity, weakness_severity,
+            weakness_severity_second_grid,
         },
         types::{
             MaterialFacts, PathFigures, Region, SenseInputs, ShapeFigures, TableUpFigures,
@@ -24,7 +23,7 @@ use crate::{
 };
 use pleochroma::color::metrics::{
     AsetAreaShares, CellState, PatternCell, PatternFigures, PatternPose, PatternStack,
-    RegionFigures, TiltMeans, TiltWindow, tilt_window_means,
+    RegionFigures, TiltMeans, TiltWindow,
 };
 
 /// A region that is lively on every figure: nothing about it fires.
@@ -75,6 +74,7 @@ fn healthy_inputs() -> SenseInputs {
                     contrast: 20.0,
                 }),
                 fire_and_scintillation_measured: true,
+                measured: true,
             },
             pattern: healthy_pattern(),
             pattern_second_grid: healthy_pattern(),
@@ -185,6 +185,21 @@ fn s1_needs_the_center_to_stand_out_from_the_face() {
     // Below the floor does not fire, whatever the face has.
     inputs.figures.pattern.center.observer_pct = S1_CENTER_OBSERVER_MIN_PCT - 1.0;
     inputs.figures.pattern.face.observer_pct = 1.0;
+    assert!(!fires(&inputs, WeaknessKind::ViewerReflection));
+}
+
+/// The Rich Teaching Design in Quartz: 88 % of the face mirrors the viewer and the center, at
+/// 75 %, does not stand out from it. Fails when S1 judges the center alone.
+#[test]
+fn s1_fires_on_a_face_that_is_mostly_the_viewers_reflection() {
+    let mut inputs = healthy_inputs();
+    inputs.figures.pattern.center.observer_pct = 75.0;
+    inputs.figures.pattern.face.observer_pct = 88.0;
+    let weakness = found(&inputs, WeaknessKind::ViewerReflection).expect("88 % of the face");
+    assert_eq!(weakness.region, Region::Face);
+    // (88 - 50) / 30 is past full severity, which the severity is limited to.
+    assert_eq!(weakness.severity.to_bits(), 1.0_f32.to_bits());
+    inputs.figures.pattern.face.observer_pct = 49.0;
     assert!(!fires(&inputs, WeaknessKind::ViewerReflection));
 }
 
@@ -299,6 +314,46 @@ fn s5_judges_five_ten_and_fifteen_degrees_while_table_up_is_closed() {
     // Without the four readings nothing fires.
     inputs.figures.table_up.windowing_pct = 5.0;
     inputs.figures.small_tilt_windowing_pct = None;
+    assert!(!fires(&inputs, WeaknessKind::SmallTiltWindow));
+}
+
+#[test]
+fn s5_includes_sixteen_at_small_tilt_and_excludes_fifteen_at_table_up() {
+    let mut inputs = healthy_inputs();
+    for (table_up, tilt, wanted) in [
+        (15.0_f32.next_down(), 16.0_f32.next_down(), None),
+        (15.0_f32.next_down(), 16.0, Some(0.05_f32)),
+        (15.0_f32.next_down(), 19.0, Some(0.2_f32)),
+        (15.0, 19.0, None),
+        (15.0_f32.next_up(), 19.0, None),
+    ] {
+        inputs.figures.table_up.windowing_pct = table_up;
+        inputs.figures.small_tilt_windowing_pct = Some([tilt, 0.0, tilt, 40.0]);
+        let found = found(&inputs, WeaknessKind::SmallTiltWindow);
+        assert_eq!(
+            found.as_ref().map(|weakness| weakness.severity.to_bits()),
+            wanted.map(f32::to_bits),
+            "table up {table_up}, small tilt {tilt}"
+        );
+        if let Some(weakness) = found {
+            assert_eq!(value_of(&weakness, WeaknessValue::TiltDegrees), Some(5.0));
+            assert_eq!(
+                value_of(&weakness, WeaknessValue::SmallTiltWindowingPct),
+                Some(tilt)
+            );
+        }
+    }
+}
+
+/// The placeholder table-up figures of a stone with no geometry (windowing 5) raise no
+/// weakness; the same readings of a traced stone do.
+#[test]
+fn placeholder_figures_stay_unmeasured_through_the_small_tilt_check() {
+    let mut inputs = healthy_inputs();
+    inputs.figures.small_tilt_windowing_pct = Some([5.0, 18.0, 12.0, 30.0]);
+    inputs.figures.table_up.measured = true;
+    assert!(fires(&inputs, WeaknessKind::SmallTiltWindow));
+    inputs.figures.table_up.measured = false;
     assert!(!fires(&inputs, WeaknessKind::SmallTiltWindow));
 }
 
@@ -501,8 +556,8 @@ fn stack_of(grid: u16, poses: &[CellState]) -> PatternStack {
     let cell = |state| PatternCell {
         state,
         zone: [0.0; 3],
-        exit: [0.0; 3],
-        path: 0,
+        exit: None,
+        path: None,
     };
     PatternStack {
         grid,
@@ -586,152 +641,14 @@ fn the_goals_read_the_detectors_of_their_name() {
 fn the_small_tilt_goal_reads_the_traced_windowing() {
     let figures = healthy_pattern();
     let stack = stack_of(2, &[CellState::Lit; 5]);
-    let closed = goal_severity(
-        PatternGoal::SmallTiltWindow,
-        &stack,
-        &figures,
-        Some([5.0, 6.0, 8.0, 10.0]),
-    );
-    assert_eq!(closed.to_bits(), 0.0_f32.to_bits());
-    let open = goal_severity(
-        PatternGoal::SmallTiltWindow,
-        &stack,
-        &figures,
-        Some([5.0, 25.0, 12.0, 30.0]),
-    );
-    assert!(open > FIRED_SEVERITY_FLOOR && open <= 1.0, "open {open}");
-}
-
-// ---------------------------------------------------------------------------------------------
-// The measurement, traced once on the standard round brilliant
-// ---------------------------------------------------------------------------------------------
-
-/// The brilliant solved and ready to measure.
-fn brilliant_stone() -> SensedStone {
-    let design = brilliant();
-    let solved = design.solve().expect("the pinned brilliant solves");
-    let planes = design.planes_from_solved(&solved);
-    SensedStone::of(&design, &solved, &planes)
-}
-
-#[test]
-fn measuring_a_stone_gives_every_figure_and_is_repeatable() {
-    let stone = brilliant_stone();
-    let material = diamond();
-    let measure = || measure_stone(stone.finished(), &material, 30, None, &|| false);
-    let measured: MeasuredFigures = measure().expect("not cancelled");
-    assert_eq!(measured.tilt.max_tilt_deg, 30);
-    assert_eq!(measured.tilt.axes.len(), 4);
-    assert!(measured.table_up.brilliance_pct > 0.0);
-    assert!(
-        measured.table_up.fire_and_scintillation_measured,
-        "a full pass"
-    );
-    assert!(measured.pattern.face.lit_pct > 0.0);
-    assert!(measured.pattern_second_grid.face.lit_pct > 0.0);
-    assert!((0.0..=100.0).contains(&measured.dark_pocket_pct));
-    assert_eq!(measure().expect("not cancelled"), measured);
-}
-
-#[test]
-fn a_cancelled_measurement_gives_nothing() {
-    let stone = brilliant_stone();
-    assert!(measure_stone(stone.finished(), &diamond(), 30, None, &|| true).is_none());
-}
-
-#[test]
-fn path_figures_add_the_derived_figures_and_keep_the_rest() {
-    let stone = brilliant_stone();
-    let material = diamond();
-    let measured =
-        measure_stone(stone.finished(), &material, 30, None, &|| false).expect("not cancelled");
-    let shape = healthy_inputs().figures.shape;
-    let figures = path_figures(measured.clone(), shape);
-    assert_eq!(figures.table_up, measured.table_up);
-    assert_eq!(figures.pattern, measured.pattern);
-    assert_eq!(figures.pattern_second_grid, measured.pattern_second_grid);
-    assert_eq!(
-        figures.dark_pocket_pct.to_bits(),
-        measured.dark_pocket_pct.to_bits()
-    );
-    assert_eq!(figures.tilt_rating_range_deg, 30);
-    assert_eq!(figures.tilt_means, tilt_window_means(&measured.tilt));
-    assert!(
-        figures.small_tilt_windowing_pct.is_some(),
-        "a 30 degree window holds 5 to 20"
-    );
-    assert_eq!(figures.shape, shape);
-    assert_eq!(figures.tilt, measured.tilt);
-}
-
-#[test]
-fn sensing_the_brilliant_is_the_measurement_plus_the_detectors() {
-    let design = brilliant();
-    let material = diamond();
-    let sensed =
-        sense_design(&design, &material, 30, None, &|| false).expect("the brilliant senses");
-    assert_eq!(sensed.weaknesses, detect(&sensed.inputs));
-    assert_eq!(sensed.inputs.figures.tilt_rating_range_deg, 30);
-    assert_eq!(sensed.inputs.material.name, material.name);
-    assert!(
-        sensed.inputs.region_lightness.is_none(),
-        "diamond does not absorb"
-    );
-    // The brilliant is its own reference stone, so its fire is never weak.
-    assert_eq!(
-        sensed.inputs.reference_fire_index,
-        Some(sensed.inputs.figures.table_up.fire_index)
-    );
-    assert_eq!(
-        sensed.inputs.reference_fire_index,
-        reference_fire_index(&material)
-    );
-    assert!(
-        !sensed
-            .weaknesses
-            .iter()
-            .any(|weakness| weakness.kind == WeaknessKind::WeakFire)
-    );
-    // The rock stack and the full pass are the same ones `measure_stone` gives.
-    let stone = brilliant_stone();
-    let measured =
-        measure_stone(stone.finished(), &material, 30, None, &|| false).expect("not cancelled");
-    assert_eq!(sensed.inputs.figures.pattern, measured.pattern);
-    assert_eq!(sensed.inputs.figures.table_up, measured.table_up);
-    assert_eq!(sensed.inputs.figures.tilt, measured.tilt);
-}
-
-#[test]
-fn a_cancelled_sensing_gives_nothing() {
-    assert!(sense_design(&brilliant(), &diamond(), 30, None, &|| true).is_none());
-}
-
-#[test]
-fn an_absorbing_stone_is_measured_with_its_region_lightness() {
-    let material = diamond().with_body_color(
-        pleochroma::optics::materials::body_color::BODY_COLOR_PRESETS[1].absorption_rgb,
-    );
-    let stone = brilliant_stone();
-    let measured =
-        measure_stone(stone.finished(), &material, 30, None, &|| false).expect("not cancelled");
-    let [center, mid, rim] = measured
-        .region_lightness
-        .expect("an absorbing stone is traced");
-    assert!(
-        [center, mid, rim]
-            .iter()
-            .all(|value| (0.0..=100.5).contains(value))
-    );
-    assert!(center <= rim + 1.0, "center {center}, rim {rim}");
-    // The sensing carries the same numbers into the detectors' inputs.
-    let sensed = sense_design(&brilliant(), &material, 30, None, &|| false).expect("senses");
-    assert_eq!(sensed.inputs.region_lightness, measured.region_lightness);
-}
-
-#[test]
-fn a_colorless_stone_has_no_region_lightness() {
-    let stone = brilliant_stone();
-    let measured =
-        measure_stone(stone.finished(), &diamond(), 30, None, &|| false).expect("not cancelled");
-    assert!(measured.region_lightness.is_none());
+    for (small, wanted) in [
+        (None, 0.0_f32),
+        (Some([16.0_f32.next_down(), 0.0, 0.0, 40.0]), 0.0),
+        (Some([0.0, 0.0, 16.0, 40.0]), 0.05),
+        (Some([19.0, 19.0, 0.0, 40.0]), 0.2),
+        (Some([0.0, 0.0, 31.0, 40.0]), 1.0),
+    ] {
+        let severity = goal_severity(PatternGoal::SmallTiltWindow, &stack, &figures, small);
+        assert_eq!(severity.to_bits(), wanted.to_bits(), "{small:?}");
+    }
 }

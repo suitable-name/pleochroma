@@ -1,14 +1,11 @@
 //! Which lanes a viewer request gets, decided from
 //! the request and a snapshot of the registry before anything is streamed.
 
-use super::{Coordinator, JobConfig, RateBook};
+use super::{Coordinator, JobConfig, LaneKey, RateBook};
 use crate::coordinator::{LaneNeed, WorkerInfo};
 use pleochroma_dispatch::PoolConfig;
 use pleochroma_net::messages::{Backend, ErrorMsg, RequestIntent, TransferMode, error_codes};
-use std::sync::{
-    PoisonError,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Which joined workers a job takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,9 +30,10 @@ pub struct JobPlan {
     /// Whether the job waits its turn in the viewer's FIFO (one active job per viewer).
     pub fifo: bool,
     /// The whole picture is one lane's work (a single chunk once the lane's rate is
-    /// known): the fastest idle joined worker, or the own lane when none is idle (`own`
-    /// is `false` all the same: it is only that fallback). The job takes one of its
-    /// viewer's whole-image slots, not the FIFO, so several of them run at once.
+    /// known), on the machine expected to finish it first: a joined worker, or the own lane
+    /// (`own` is `false` all the same: the producer's placement decides, see
+    /// `load::decide`). The job takes one of its viewer's whole-image slots, not the FIFO,
+    /// so several of them run at once.
     pub whole_image: bool,
     /// Chunk sizing and failure handling.
     pub pool: PoolConfig,
@@ -91,8 +89,8 @@ impl Ask {
 /// Plans `ask` on `coordinator` (see [`Route`]).
 ///
 /// - A small `Batch` request (see [`is_whole_image`]) is **whole-image**: one picture on
-///   one lane, the fastest eligible joined worker (the own lane only while none is
-///   idle), outside the viewer's FIFO.
+///   one lane, where it is expected to be done first (a joined worker or the own lane),
+///   outside the viewer's FIFO.
 /// - Any other `Batch` request: the own lane (if any) plus every idle worker whose
 ///   `max_pixels` accepts the image (and, for an HDR scene, that advertises `hdr`).
 /// - `Interactive`: the own lane plus at most `--interactive-workers` workers (default
@@ -108,7 +106,7 @@ impl Ask {
 /// viewer falls back from) when the image is larger than every joined worker accepts, or
 /// the scene is HDR-lit and no joined worker renders HDR.
 pub fn plan(coordinator: &Coordinator, ask: Ask) -> Result<Route, ErrorMsg> {
-    let own = coordinator.own.is_some();
+    let own = coordinator.own().is_some();
     let workers = coordinator
         .registry
         .as_ref()
@@ -152,7 +150,7 @@ pub fn plan(coordinator: &Coordinator, ask: Ask) -> Result<Route, ErrorMsg> {
     Ok(Route::Job(JobPlan {
         own,
         workers,
-        fifo: ask.is_throughput(),
+        fifo: queues_by_viewer(ask, workers),
         whole_image: false,
         pool: if ask.is_throughput() {
             config.batch
@@ -162,12 +160,26 @@ pub fn plan(coordinator: &Coordinator, ask: Ask) -> Result<Route, ErrorMsg> {
     }))
 }
 
+/// Whether a job that is not whole-image waits in its viewer's FIFO (one active job per viewer
+/// certificate): the limit follows what the job takes, not its transfer mode. A `Batch` job
+/// that takes joined workers is queued whatever its transfer mode (a progressive batch of
+/// 65 536 samples over every worker is as much work as an export); the own lane alone needs
+/// no queue (it is [`Route::Direct`] unless a reserved viewer share forces a job, which sets
+/// the FIFO itself). An `Interactive` job is not queued: the newest request of a viewer
+/// wins instead (`supersede`).
+const fn queues_by_viewer(ask: Ask, workers: WorkerPick) -> bool {
+    ask.is_throughput()
+        || (matches!(ask.intent, RequestIntent::Batch) && !matches!(workers, WorkerPick::None))
+}
+
 /// Whether a `Batch` request is one picture's work for one lane: it needs at least one
 /// eligible joined worker (`eligible`) and
 ///
-/// - when the rate book has a measured rate for any of them (the largest counts), its
-///   estimated render time `samples * pixels / rate` on the fastest one is below
-///   [`JobConfig::whole_image_secs`];
+/// - when a speed is measured for any of them (the largest counts), its estimated render
+///   time `samples * pixels / rate` on the fastest one is below
+///   [`JobConfig::whole_image_secs`]. A computer's speed is its whole throughput from the
+///   load book, else one connection's rate from the rate book, which is lower while the
+///   computer's connections share its GPU;
 /// - while none has been measured, `pixels * samples` is at most
 ///   [`JobConfig::whole_image_pixel_samples`].
 fn is_whole_image(
@@ -180,13 +192,15 @@ fn is_whole_image(
         return false;
     }
     let fastest = {
-        let book = coordinator
-            .rates()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let book = crate::blocks::lock::lock(coordinator.rates());
+        let load = coordinator.load();
         eligible
             .iter()
-            .filter_map(|w| book.worker(w, ask.pixels))
+            .filter_map(|w| {
+                load.rate(&LaneKey::for_worker(w))
+                    .map(|pixel_rate| pixel_rate / f64::from(ask.pixels.max(1)))
+                    .or_else(|| book.worker(w, ask.pixels))
+            })
             .filter(|rate| rate.is_finite() && *rate > 0.0)
             .max_by(f64::total_cmp)
     };
@@ -207,7 +221,7 @@ fn refusal(workers: &[(WorkerInfo, bool)], need: LaneNeed) -> ErrorMsg {
         return ErrorMsg {
             code: error_codes::UNSUPPORTED_REQUEST,
             request_id: None,
-            message: "the scene is lit by an HDR map, but no joined worker renders HDR environments \
+            message: "the scene is lit by an HDR map, but no joined worker renders HDR maps \
                       (their asset caches are disabled) and this coordinator has no own render lane \
                       (--render)"
                 .to_string(),
@@ -332,13 +346,24 @@ impl InteractivePin {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::producer::checkout_fastest, *};
+    use super::{super::acquire::checkout_ranked, *};
     use crate::coordinator::{LivenessConfig, Registry, WorkerHandle};
     use pleochroma_net::messages::{PayloadEncoding, RenderCapability};
     use std::{
         net::{TcpListener, TcpStream},
         sync::{Arc, Mutex},
     };
+
+    /// Up to `n` idle workers that accept `need`, fastest first, `pin` applied.
+    fn checkout_fastest(
+        registry: &Arc<Registry>,
+        rates: &Mutex<RateBook>,
+        need: LaneNeed,
+        n: u32,
+        pin: Option<&InteractivePin>,
+    ) -> Vec<WorkerHandle> {
+        checkout_ranked(registry, rates, need.pixels, |w| need.accepts(w), n, pin)
+    }
 
     fn info(worker_id: u32, backend: Backend, label: Option<&str>) -> WorkerInfo {
         WorkerInfo {
@@ -351,8 +376,10 @@ mod tests {
             },
             peer: None,
             label: label.map(str::to_string),
+            fingerprint: label.map(crate::coordinator::test_fingerprint),
             payload_encoding: PayloadEncoding::Raw,
             source_differs: false,
+            batch_credits: 0,
         }
     }
 

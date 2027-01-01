@@ -1,4 +1,5 @@
 import { Theme } from "../theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // A square button that shows only an icon (a dialog's close "x", a preset's pencil or trash
 // can). Drawn by hand like the pills in `pill_button.slint`, with the same keyboard reach (Tab,
@@ -12,12 +13,12 @@ export component IconButton inherits Rectangle {
     in property <image> icon;
     // What the button does, in a few plain words ("Close the settings"). Tooltip and label.
     in property <string> hint;
+    // Why the button is greyed out; shown instead of the hint.
+    in property <string> reason;
     in property <color> tint: Theme.text-secondary;
     in property <color> hover_fill: Theme.surface-raised;
     // The "on" look, for a toggle (a panel that is open, a preset that is picked).
     in property <bool> lit: false;
-    in property <color> lit_fill: Theme.accent-cyan;
-    in property <color> lit_hover_fill: Theme.accent-cyan-hover;
     in property <color> lit_tint: Theme.text-on-accent;
     // A toggle: a screen reader says whether it is on.
     in property <bool> checkable: false;
@@ -25,38 +26,29 @@ export component IconButton inherits Rectangle {
     // The icon's size inside the button.
     in property <length> glyph: 12px;
     callback clicked();
+    // Whether the button holds the keyboard, and the way to give it the keyboard.
+    out property <bool> held: press.held;
+    forward-focus: press;
 
     width: 24px;
     height: 24px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
     background: root.lit
-        ? (icon_touch.has-hover && root.enabled ? root.lit_hover_fill : root.lit_fill)
-        : (icon_touch.has-hover && root.enabled ? root.hover_fill : transparent);
-    border-width: icon_focus.has-focus ? 2px : 0px;
+        ? (press.has_hover ? Theme.accent-cyan-hover : Theme.accent-cyan)
+        : (press.has_hover ? root.hover_fill : transparent);
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
 
     accessible-role: AccessibleRole.button;
     accessible-label: root.hint;
+    accessible-description: press.said;
     accessible-checkable: root.checkable;
     accessible-checked: root.lit;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    icon_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -70,9 +62,10 @@ export component IconButton inherits Rectangle {
         image-fit: contain;
     }
 
-    icon_touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.clicked(); }
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }

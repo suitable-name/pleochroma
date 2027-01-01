@@ -29,8 +29,8 @@ use super::{
 use crate::rough_plan::{
     CandidateDesign, CutOrder, LayoutGroup, NEG, PlanProgress, PlanSettings, RoughBlock,
     RoughLayout, Valuer,
-    dp::ALTERNATIVE_ROUNDS,
-    pareto::pareto_front,
+    dp::{ALTERNATIVE_ROUNDS, arg_byte},
+    pareto::{pareto_front, sanitize},
     rank::{
         best_layout_valued, least_contributing_design, most_used_design, pool_without,
         second_least_contributing_design,
@@ -164,17 +164,12 @@ pub(super) fn candidate_of_tree(
     }
 }
 
-/// A stored argmax (a run length) as one byte.
-fn arg_byte(value: usize) -> u8 {
-    u8::try_from(value).expect("a run is at most 20 cells")
-}
-
 /// The best split of a run of `units` cells into runs, given the value of the run between
 /// `start` and `end` (`run_value(start, end)`, `-inf` when unusable): fills
 /// `best[0..=units]` and `arg`. The longest last run is tried first and kept on a tie, so of
 /// two equal splits the one whose last run is longer wins (`[1, 1, 2]` over `[3, 1]`); the
 /// choice is deterministic.
-fn split_runs(
+pub(super) fn split_runs(
     units: usize,
     best: &mut [f64],
     arg: &mut [u8],
@@ -326,21 +321,37 @@ pub fn plan_shaped_for_order(
     }
     let capped = solve_order_capped(grid, table, order, cap, &mut tick)?;
     let capped_layouts = capped.candidates(grid, table, ctx, settings, pool);
-    // A larger tree builds fewer stones than it has pieces when the fitter leaves a piece
-    // without one, and may still be within the cap. It has then lost a stone the table
-    // valued, so a tree of at most `cap` pieces can build more: the better layout wins.
+    // The planner's value of a layout: its volume with each stone counted at the factor of the
+    // orientation rule of its design (the rules of `pool`).
+    Some(better_of_free_and_capped(
+        free_layouts,
+        capped_layouts,
+        cap,
+        &Valuer::of(pool),
+    ))
+}
+
+/// The layouts of the free tree or of the count DP, whichever is worth more.
+///
+/// A larger tree builds fewer stones than it has pieces when the fitter leaves a piece
+/// without one, and may still be within the cap. It has then lost a stone the table
+/// valued, so a tree of at most `cap` pieces can build more: the better layout wins (the
+/// free one on a tie, and only when it holds at most `cap` stones).
+pub(super) fn better_of_free_and_capped(
+    free_layouts: Vec<RoughLayout>,
+    capped_layouts: Vec<RoughLayout>,
+    cap: usize,
+    valuer: &Valuer,
+) -> Vec<RoughLayout> {
     let free_fits = free_layouts
         .first()
         .filter(|layout| layout.stone_count() <= cap);
-    // The planner's value of a layout: its volume with each stone counted at the factor of the
-    // orientation rule of its design (the rules of `pool`).
-    let valuer = Valuer::of(pool);
     let best_value =
         |layouts: &[RoughLayout]| layouts.iter().map(|l| valuer.value(l)).fold(0.0, f64::max);
     if free_fits.is_some() && best_value(&free_layouts) >= best_value(&capped_layouts) {
-        return Some(free_layouts);
+        return free_layouts;
     }
-    Some(capped_layouts)
+    capped_layouts
 }
 
 /// Parameters for running shaped leave-one-out alternative rounds.
@@ -354,11 +365,12 @@ pub struct ShapedAltParams<'a> {
     pub classes: &'a [u8],
     /// The modelled rough's geometry.
     pub ctx: &'a ShapedCtx,
-    /// Full sanitised design catalogue.
+    /// The full design catalogue; every stage sanitises it inside, so any order and any row
+    /// the planner cannot use are fine.
     pub all_designs: &'a [CandidateDesign],
     /// The baseline best layout.
     pub best: &'a RoughLayout,
-    /// Planning settings.
+    /// Planning settings; a stone cap in them binds every round (see [`plan_shaped_for_order`]).
     pub settings: &'a PlanSettings,
     /// Scoped threads each round's size table (per `a0` plane) and clipped table (per
     /// a-range job, see `build_clipped_table_jobs`) are built on (`1` builds on the
@@ -413,6 +425,7 @@ pub fn plan_shaped_alternatives(
     let mut groups = Vec::new();
     let mut removed = Vec::new();
     let mut current_best = params.best.clone();
+    let all_designs = sanitize(params.all_designs);
 
     for round in 0..ALTERNATIVE_ROUNDS {
         let label = PlanProgress::Alternatives {
@@ -430,8 +443,7 @@ pub fn plan_shaped_alternatives(
         }
         removed.push(drop_id);
 
-        let remaining: Vec<CandidateDesign> = params
-            .all_designs
+        let remaining: Vec<CandidateDesign> = all_designs
             .iter()
             .filter(|d| !removed.contains(&d.entry_id))
             .copied()
@@ -514,6 +526,7 @@ fn shaped_design_cap_chain(
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<LayoutGroup>> {
     let max_designs = params.settings.max_designs_usize();
+    let all_designs = sanitize(params.all_designs);
     let total = params.best.design_count().saturating_sub(max_designs);
     let mut current = params.best.clone();
     let mut groups = Vec::new();
@@ -530,7 +543,7 @@ fn shaped_design_cap_chain(
         let Some(drop) = forced.or_else(|| least_contributing_design(&current)) else {
             break;
         };
-        let pool = pool_without(params.all_designs, &current, drop);
+        let pool = pool_without(&all_designs, &current, drop);
         if pool.is_empty() {
             break;
         }
@@ -579,7 +592,7 @@ pub fn plan_shaped_single_designs(
         y_mm: params.ctx.bbox_extents[1],
         z_mm: params.ctx.bbox_extents[2],
     };
-    let front = pareto_front(params.all_designs);
+    let front = pareto_front(&sanitize(params.all_designs));
     let chosen = best_uniform_designs(&block, params.settings, &front, count);
     let total = chosen.len();
     let mut groups = Vec::with_capacity(total);

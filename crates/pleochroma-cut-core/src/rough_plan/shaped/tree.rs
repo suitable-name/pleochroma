@@ -88,8 +88,12 @@ impl<'a> StoneFitter<'a> {
                 planes: self.non_box,
                 violated: &self.violated,
             };
-            self.solver
-                .solve_with(&region, caliper_extents(&norm, leaf.orient), self.mesh)?
+            self.solver.solve_floored(
+                &region,
+                caliper_extents(&norm, leaf.orient),
+                self.mesh,
+                self.settings.min_width_mm,
+            )?
         };
         if scale <= 0.0 || scale < min_width_floor(self.settings.min_width_mm) {
             return None;

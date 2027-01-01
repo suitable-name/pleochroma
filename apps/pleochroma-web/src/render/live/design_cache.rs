@@ -4,7 +4,7 @@
 //! one generation (resolving them measures the finished stone, which `sync` would otherwise
 //! redo on every settings change).
 
-use crate::app::{Ctx, state::SolveState};
+use crate::app::Ctx;
 use pleochroma::geometry::tool::ToolPrimitive;
 use std::cell::RefCell;
 
@@ -28,15 +28,9 @@ pub(super) fn live_frosted(ctx: &Ctx) -> Vec<u32> {
         return Vec::new();
     }
     let current = state.session.current_generation();
-    let SolveState::Solved {
-        generation, tiers, ..
-    } = &app.solve
-    else {
+    let Some(tiers) = app.drawn_solved() else {
         return Vec::new();
     };
-    if *generation != current {
-        return Vec::new();
-    }
     if let Some(frosted) = FROSTED.with(|cache| {
         cache
             .borrow()
@@ -65,15 +59,9 @@ pub(super) fn live_tools(ctx: &Ctx) -> Vec<ToolPrimitive> {
         return Vec::new();
     }
     let current = state.session.current_generation();
-    let SolveState::Solved {
-        generation, tiers, ..
-    } = &app.solve
-    else {
+    let Some(tiers) = app.drawn_solved() else {
         return Vec::new();
     };
-    if *generation != current {
-        return Vec::new();
-    }
     if let Some(tools) = TOOLS.with(|cache| {
         cache
             .borrow()
@@ -84,7 +72,11 @@ pub(super) fn live_tools(ctx: &Ctx) -> Vec<ToolPrimitive> {
         return tools;
     }
     let design = &state.session.design;
-    let tools = design.tools_for_scoring(&design.planes_from_solved(tiers));
+    // Masts that do not fit the design have no flat stone to place tools on: no tools.
+    let Some(masts) = pleochroma_cut_core::AlignedMasts::new(design, tiers) else {
+        return Vec::new();
+    };
+    let tools = design.tools_for_scoring(&design.planes_from_aligned(&masts));
     TOOLS.with(|cache| *cache.borrow_mut() = Some((current, tools.clone())));
     tools
 }

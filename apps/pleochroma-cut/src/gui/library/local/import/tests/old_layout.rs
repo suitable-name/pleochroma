@@ -7,95 +7,14 @@ use super::{
 use crate::gui::library::local::helpers::test_support::{
     VALID_ASC, open_temp_db, temp_db_path_for_test, temp_dir_for_test,
 };
+use pleochroma_vault::db::sqlite::legacy_library::create_old_layout;
 
 // --- Always-on: Import against a catalogue migrated from the OLD column layout ---
 //
 // Unlike the manual probes in `perf`, which need a real catalogue or are `#[ignore]`d,
 // the tests below build their own small pre-migration SQLite file and always run.
 
-/// The pre-migration schema that `Database::new`'s migrations rebuild.
-///
-/// It is copied from the `pleochroma-vault` test fixtures `seed_pre_migration_db` and
-/// `seed_blob_columns_last_fixture`, which are `#[cfg(test)]` there. `Connection` is
-/// re-exported from `pleochroma_vault::db::sqlite`, so no `rusqlite` dependency is needed here.
-///
-/// `diagram_details.diagram_image_data` is column index 4, after `id`, `entry_id`,
-/// `page_url` and `diagram_image_name`.
-const OLD_LAYOUT_SCHEMA_SQL: &str = "
-    CREATE TABLE diagram_entries (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        title TEXT NOT NULL,
-        url TEXT NOT NULL UNIQUE,
-        design_id TEXT
-    );
-    CREATE TABLE diagram_details (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        entry_id INTEGER NOT NULL UNIQUE,
-        page_url TEXT NOT NULL,
-        diagram_image_name TEXT,
-        diagram_image_data BLOB,
-        competition_diagram TEXT,
-        lw_ratio TEXT,
-        refractive_index TEXT,
-        index_gear TEXT,
-        volume TEXT,
-        facets_count TEXT,
-        shape TEXT,
-        designer_info TEXT,
-        FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
-    );
-    CREATE TABLE angle_settings (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        order_idx INTEGER NOT NULL,
-        detail_id INTEGER NOT NULL,
-        facet TEXT NOT NULL,
-        angle TEXT NOT NULL,
-        index_val TEXT NOT NULL,
-        notes TEXT NOT NULL,
-        FOREIGN KEY (detail_id) REFERENCES diagram_details (id) ON DELETE CASCADE
-    );
-    CREATE TABLE attached_files (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        detail_id INTEGER NOT NULL,
-        name TEXT NOT NULL,
-        url TEXT NOT NULL,
-        content BLOB NOT NULL,
-        FOREIGN KEY (detail_id) REFERENCES diagram_details (id) ON DELETE CASCADE
-    );
-    CREATE TABLE custom_gem_materials (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL UNIQUE,
-        refractive_index REAL NOT NULL,
-        dispersion REAL NOT NULL,
-        birefringence REAL NOT NULL,
-        absorption_r REAL NOT NULL,
-        absorption_g REAL NOT NULL,
-        absorption_b REAL NOT NULL
-    );
-    CREATE TABLE diagram_previews (
-        entry_id INTEGER PRIMARY KEY,
-        preview_front BLOB,
-        preview_top BLOB,
-        preview_material TEXT,
-        preview_generated_at INTEGER,
-        FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
-    );
-    CREATE TABLE diagram_tilt_curves (
-        entry_id INTEGER PRIMARY KEY,
-        curves BLOB,
-        curve_image BLOB,
-        generated_at INTEGER,
-        perf_brilliance_global_min REAL,
-        perf_brilliance_global_max REAL,
-        perf_extinction_global_min REAL,
-        perf_extinction_global_max REAL,
-        perf_windowing_global_min REAL,
-        perf_windowing_global_max REAL,
-        FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
-    );
-";
-
-/// Builds `path` as a fresh SQLite file in [`OLD_LAYOUT_SCHEMA_SQL`]'s shape, with three
+/// Builds `path` as a fresh SQLite file in the old layout (`create_old_layout`), with three
 /// `diagram_entries`/`diagram_details` pairs, each with one `angle_settings` row:
 ///
 /// 1. `index_val` holds a dash-separated legacy value (`"96-08-16"`).
@@ -105,10 +24,9 @@ const OLD_LAYOUT_SCHEMA_SQL: &str = "
 ///
 /// Returns the three seeded `diagram_entries.id`s, read back via `last_insert_rowid`.
 fn seed_old_layout_catalogue(path: &std::path::Path) -> [i64; 3] {
+    create_old_layout(path).unwrap_or_else(|e| panic!("create pre-migration schema: {e}"));
     let conn = rusqlite::Connection::open(path)
         .unwrap_or_else(|e| panic!("open raw pre-migration fixture connection: {e}"));
-    conn.execute_batch(OLD_LAYOUT_SCHEMA_SQL)
-        .unwrap_or_else(|e| panic!("create pre-migration schema: {e}"));
 
     // Entry 1: a realistic dash-separated legacy index_val.
     conn.execute_batch(
@@ -225,14 +143,14 @@ fn write_single_design_pair(dir: &std::path::Path) {
         .unwrap_or_else(|e| panic!("write old_layout_design.psdd: {e}"));
 }
 
-/// Proves `import_path` works on a catalogue in the old column layout, migrated in place
-/// by `Database::new`.
+/// Proves that `import_path`, for tests, works on a catalogue in the old column layout,
+/// migrated in place by `Database::new`.
 ///
-/// 1. Seeds [`OLD_LAYOUT_SCHEMA_SQL`] with three entries via [`seed_old_layout_catalogue`],
+/// 1. Seeds the old layout with three entries via [`seed_old_layout_catalogue`],
 ///    then opens it with [`open_temp_db`], which runs every migration.
 /// 2. Imports a directory with one valid `.asc`, one `.asc` + `.psdd` pair and one empty
 ///    (unparsable) `.asc`, through [`super::run_import_catching_panics`].
-/// 3. Asserts no panic and the "2 imported, 1 skipped" summary. Every pre-existing and
+/// 3. Asserts no panic and the summary of two designs and one file not imported. Every pre-existing and
 ///    newly imported row must read back through [`super::verify_every_imported_id_reads_back`],
 ///    and entry 3's preview material must survive the migration.
 /// 4. Re-imports the directory: [`count_pending_collisions`] reports the two real files as
@@ -243,7 +161,7 @@ fn import_into_a_catalogue_created_in_the_old_column_layout_survives_the_migrati
     let db_path = temp_db_path_for_test("old_layout_migrated");
     let [entry_1, entry_2, entry_3] = seed_old_layout_catalogue(&db_path);
     // `Database::new` runs every migration against this pre-migration file.
-    let db = open_temp_db(&db_path);
+    let db = open_temp_db(db_path);
 
     let corpus_dir = temp_dir_for_test("old_layout_migrated_corpus");
     std::fs::write(corpus_dir.join("valid.asc"), VALID_ASC).expect("write valid.asc");
@@ -257,37 +175,37 @@ fn import_into_a_catalogue_created_in_the_old_column_layout_survives_the_migrati
         )
     });
     assert_eq!(
-        outcome.imported_ids.len(),
+        outcome.report.imported_ids().len(),
         2,
         "valid.asc + the design pair's .asc must both import: {}",
-        outcome.summary
+        outcome.report.summary()
     );
     assert!(
-        outcome.had_failures,
+        outcome.report.has_failures(),
         "the empty bad.asc must be reported as a failure/skip: {}",
-        outcome.summary
+        outcome.report.summary()
     );
     assert!(
-        outcome.summary.contains("Imported 2 files"),
+        outcome.report.summary().contains("Imported 2 designs."),
         "expected exactly 2 imported: {}",
-        outcome.summary
+        outcome.report.summary()
     );
     assert!(
-        outcome.summary.contains("1 skipped"),
-        "expected exactly 1 skipped: {}",
-        outcome.summary
+        outcome.report.summary().contains("1 file was not imported"),
+        "expected exactly 1 file not imported: {}",
+        outcome.report.summary()
     );
     assert!(
-        !outcome.had_collision,
+        !outcome.report.had_collision(),
         "the first import must not collide with anything: {}",
-        outcome.summary
+        outcome.report.summary()
     );
 
     // Every pre-existing row survives the migration AND reads back the way the
     // library itself reads every design.
     verify_every_imported_id_reads_back(&db, &[entry_1, entry_2, entry_3]);
     // Every newly-imported row too.
-    verify_every_imported_id_reads_back(&db, &outcome.imported_ids);
+    verify_every_imported_id_reads_back(&db, outcome.report.imported_ids());
 
     // Entry 3's pre-existing preview row must still be there: the blob-column migration
     // rebuilds this table too. The lock is a temporary, released before the assertion.
@@ -316,18 +234,16 @@ fn import_into_a_catalogue_created_in_the_old_column_layout_survives_the_migrati
         panic!("import_path PANICKED on the second (collision) pass: {panic_msg}")
     });
     assert_eq!(
-        second.imported_ids.len(),
+        second.report.unchanged_ids().len(),
         2,
-        "the second pass replaces both real files: {}",
-        second.summary
+        "the second pass finds both real files in the library: {}",
+        second.report.summary()
     );
+    assert!(second.report.imported_ids().is_empty(), "{}", second.report.summary());
     assert!(
-        second.had_collision,
-        "the second pass must report a collision: {}",
-        second.summary
+        !second.report.had_collision(),
+        "an unchanged file replaces nothing: {}",
+        second.report.summary()
     );
-    verify_every_imported_id_reads_back(&db, &second.imported_ids);
-
-    let _ = std::fs::remove_dir_all(&corpus_dir);
-    let _ = std::fs::remove_file(&db_path);
+    verify_every_imported_id_reads_back(&db, &second.report.unchanged_ids());
 }

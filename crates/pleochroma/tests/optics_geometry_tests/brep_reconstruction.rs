@@ -32,13 +32,18 @@ use crate::fixtures::assert_euler_formula;
 /// 8 vertices, 12 edges, 6 faces, volume 8 (side length 2), surface area 24.
 fn axis_aligned_cube_planes() -> Vec<GpuFacetPlane> {
     vec![
-        GpuFacetPlane::new(Vec3::new(1.0, 0.0, 0.0), -1.0),
-        GpuFacetPlane::new(Vec3::new(-1.0, 0.0, 0.0), -1.0),
-        GpuFacetPlane::new(Vec3::new(0.0, 1.0, 0.0), -1.0),
-        GpuFacetPlane::new(Vec3::new(0.0, -1.0, 0.0), -1.0),
-        GpuFacetPlane::new(Vec3::new(0.0, 0.0, 1.0), -1.0),
-        GpuFacetPlane::new(Vec3::new(0.0, 0.0, -1.0), -1.0),
+        plane(Vec3::new(1.0, 0.0, 0.0), -1.0),
+        plane(Vec3::new(-1.0, 0.0, 0.0), -1.0),
+        plane(Vec3::new(0.0, 1.0, 0.0), -1.0),
+        plane(Vec3::new(0.0, -1.0, 0.0), -1.0),
+        plane(Vec3::new(0.0, 0.0, 1.0), -1.0),
+        plane(Vec3::new(0.0, 0.0, -1.0), -1.0),
     ]
+}
+
+/// A fixed test plane through the public typed entry.
+fn plane(normal: Vec3, d: f32) -> GpuFacetPlane {
+    GpuFacetPlane::try_new(normal, d).expect("a valid test plane")
 }
 
 #[test]
@@ -188,9 +193,9 @@ fn brep_emerald_cut_reconstructs_valid_closed_solid_with_all_planes_touched() {
 #[test]
 fn brep_rejects_fewer_than_four_planes() {
     let planes = vec![
-        GpuFacetPlane::new(Vec3::new(1.0, 0.0, 0.0), -1.0),
-        GpuFacetPlane::new(Vec3::new(0.0, 1.0, 0.0), -1.0),
-        GpuFacetPlane::new(Vec3::new(0.0, 0.0, 1.0), -1.0),
+        plane(Vec3::new(1.0, 0.0, 0.0), -1.0),
+        plane(Vec3::new(0.0, 1.0, 0.0), -1.0),
+        plane(Vec3::new(0.0, 0.0, 1.0), -1.0),
     ];
     let err =
         GemPolyhedron::from_planes(planes).expect_err("3 planes cannot bound a finite 3D solid");
@@ -203,7 +208,7 @@ fn brep_rejects_fewer_than_four_planes() {
 #[test]
 fn brep_rejects_nonnegative_offset() {
     let mut planes = axis_aligned_cube_planes();
-    planes[0] = GpuFacetPlane::new(Vec3::new(1.0, 0.0, 0.0), 1.0); // d >= 0
+    planes[0] = plane(Vec3::new(1.0, 0.0, 0.0), 1.0); // d >= 0
     let err = GemPolyhedron::from_planes(planes)
         .expect_err("a plane with d >= 0 does not contain the origin");
     assert!(
@@ -219,7 +224,7 @@ fn brep_rejects_nonnegative_offset() {
 #[test]
 fn brep_rejects_coincident_planes() {
     let mut planes = axis_aligned_cube_planes();
-    planes[1] = GpuFacetPlane::new(Vec3::new(1.0, 0.0, 0.0), -1.0); // duplicate of planes[0]
+    planes[1] = plane(Vec3::new(1.0, 0.0, 0.0), -1.0); // duplicate of planes[0]
     let err =
         GemPolyhedron::from_planes(planes).expect_err("two identical half-spaces must be rejected");
     assert!(
@@ -265,7 +270,7 @@ fn brep_rejects_ill_conditioned_near_parallel_triple() {
     // better-conditioned triple meets there: the vertex cannot be trusted, so the
     // reconstruction must return a descriptive error rather than a malformed mesh.
     let mut planes = axis_aligned_cube_planes();
-    planes.push(GpuFacetPlane::new(Vec3::new(5e-7, 1.0, 0.0), -1.0));
+    planes.push(plane(Vec3::new(5e-7, 1.0, 0.0), -1.0));
     let err = GemPolyhedron::from_planes(planes).expect_err(
         "a near-parallel facet triple must be rejected rather than produce a malformed mesh",
     );
@@ -282,6 +287,8 @@ fn brep_rejects_ill_conditioned_near_parallel_triple() {
     );
 }
 
+/// The sweep asserts the exact plane count (10) per row, so a silent fallback to the
+/// round brilliant fails it.
 #[test]
 fn standard_gem_cut_generators_always_satisfy_from_planes_d_negative_precondition() {
     // `from_planes` requires every plane's d < 0 (so the origin lies strictly inside
@@ -305,12 +312,8 @@ fn standard_gem_cut_generators_always_satisfy_from_planes_d_negative_preconditio
 
     // 5.5, 9.2, 12.9, ... stepping by 3.7 degrees, staying inside the (5, 88) taper
     // range that `from_database_angles` uses its proportional formula for.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the step count is a small positive ceiling (about 23)"
-    )]
-    let steps = ((88.0f32 - 5.5) / 3.7).ceil() as u32;
+    // 23 steps: 5.5 + 22 * 3.7 = 86.9 is the last value below 88.
+    let steps = 23u32;
     let mut sweep: Vec<f32> = (0..steps)
         .map(|step| 3.7f32.mul_add(step as f32, 5.5))
         .collect();
@@ -368,42 +371,76 @@ fn reconstruct_validated_brep_falls_back_to_srb_on_empty_schedule() {
     assert_euler_formula(&hull);
 }
 
+/// One single-facet row per facet of the 8-fold bipyramid: 8 crown, then 8 pavilion, all at
+/// 40 degrees. The same planes as the two 8-facet rows of the well-formed schedule below.
+fn bipyramid_rows() -> Vec<FacetSpec> {
+    ["C1", "P1"]
+        .into_iter()
+        .flat_map(|facet| {
+            (0..8).map(move |i| FacetSpec {
+                facet: facet.into(),
+                angle: "40.00\u{b0}".into(),
+                index: format!("{}", i * 12),
+                notes: String::new(),
+            })
+        })
+        .collect()
+}
+
+/// Rows whose angle does not parse are dropped, and the round
+/// brilliant replaces the design only when their number is over a tenth of all rows. The
+/// sixteen valid rows stay unchanged; 0, 1 (the tenth of 17 rows, rounded down) and 2 (over the
+/// tenth of 18) bad rows are added. Fails when the threshold is off (the run with two bad rows
+/// then keeps the design) or one too low (the run with one then falls back).
 #[test]
-fn reconstruct_validated_brep_falls_back_to_srb_on_mostly_unparseable_schedule() {
-    let srb_hull = GemPolyhedron::from_planes(StandardGemCuts::standard_round_brilliant()).unwrap();
-    // 3 of 8 rows are garbage; the 5 good rows alone would give 10 planes, above the
-    // 4-plane floor, so only the unparseable-fraction rule yields the fallback.
-    let mut angles = vec![
-        FacetSpec {
-            facet: "1".into(),
+fn reconstruct_validated_brep_replaces_the_design_only_over_the_unparseable_threshold() {
+    let srb_planes = GemPolyhedron::from_planes(StandardGemCuts::standard_round_brilliant())
+        .unwrap()
+        .facet_planes;
+    let valid = bipyramid_rows();
+    let reference = StandardGemCuts::reconstruct_validated_brep(&valid, 96);
+    let (vertices, _, facets) = assert_euler_formula(&reference);
+    assert_eq!((vertices, facets), (10, 16), "a closed 8-fold bipyramid");
+    assert_eq!(reference.untouched_planes(), [] as [usize; 0]);
+    assert_ne!(reference.facet_planes, srb_planes);
+
+    for (bad, falls_back) in [(0, false), (1, false), (2, true)] {
+        let mut rows = valid.clone();
+        rows.extend((0..bad).map(|_| FacetSpec {
+            facet: "C9".into(),
             angle: "not-a-number".into(),
-            index: "10".into(),
+            index: "6".into(),
             notes: String::new(),
-        },
-        FacetSpec {
-            facet: "2".into(),
-            angle: "???".into(),
-            index: "20".into(),
-            notes: String::new(),
-        },
-        FacetSpec {
-            facet: "3".into(),
-            angle: String::new(),
-            index: "30".into(),
-            notes: String::new(),
-        },
-    ];
-    angles.extend((4..9).map(|i| FacetSpec {
-        facet: format!("{i}"),
-        angle: "40.00\u{b0}".into(),
-        index: "10-20".into(),
-        notes: String::new(),
-    }));
-    let hull = StandardGemCuts::reconstruct_validated_brep(&angles, 96);
+        }));
+        let hull = StandardGemCuts::reconstruct_validated_brep(&rows, 96);
+        let expected = if falls_back {
+            &srb_planes
+        } else {
+            &reference.facet_planes
+        };
+        assert_eq!(
+            &hull.facet_planes,
+            expected,
+            "{bad} bad rows of {}",
+            rows.len()
+        );
+        assert_euler_formula(&hull);
+    }
+}
+
+/// Rows that all parse but bound no solid (a crown with no pavilion) give the
+/// round brilliant through the geometry gate, not through the unparseable rule.
+#[test]
+fn reconstruct_validated_brep_falls_back_on_a_design_that_bounds_no_solid() {
+    let crown_only = bipyramid_rows()[..8].to_vec();
     assert_eq!(
-        hull.facet_planes, srb_hull.facet_planes,
-        "mostly-garbage schedule should fall back to standard_round_brilliant()"
+        StandardGemCuts::from_database_angles(&crown_only, 96).len(),
+        8,
+        "every row parses"
     );
+    let hull = StandardGemCuts::reconstruct_validated_brep(&crown_only, 96);
+    let srb_hull = GemPolyhedron::from_planes(StandardGemCuts::standard_round_brilliant()).unwrap();
+    assert_eq!(hull.facet_planes, srb_hull.facet_planes);
     assert_euler_formula(&hull);
 }
 

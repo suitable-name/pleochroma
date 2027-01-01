@@ -1,18 +1,28 @@
-//! Tests of the stored plans against an in-memory library: save, list, load, rename, export,
-//! import, and opening a plan made in another library.
+//! Tests of the stored plans against a temporary on-disk library: save, list, load, rename,
+//! export, import, and opening a plan made in another library.
 
 use super::{
+    clock::current_unix_time,
     convert::CandidateSource,
-    dto::SavedDesignDto,
+    dto::{CURRENT_SCHEMA_VERSION, SavedDesignDto},
     fixtures::{plain_block, sample_layout, write},
     format::{
-        RankedLayout, SerializeInput, design_shape, parse_and_validate_plan, payload_with_name,
+        RankedLayout, SerializeInput, design_shape, parse_and_validate_plan, payload_version_of,
         plan_summary, serialize_checked_plan,
     },
-    open::{check_staleness, prepare_open},
+    open::{OpenedPlan, check_staleness, opened_list, prepare_open},
+    save::{prepare_save, snapshot, write_plan},
     store,
+    tests_replace::fresh_session,
+    transfer::{export_text, import_text},
 };
-use crate::gui::rough_plan::run::DesignStatus;
+use crate::{
+    gui::rough_plan::{
+        run::{DesignStatus, install_list},
+        session::Session,
+    },
+    local_time::{WallClock, with_test_offset},
+};
 use pleochroma_cut_core::rough_plan::{
     CandidateDesign, PlanInput, PlanSettings, RoughBase, RoughCut, RoughLayout, RoughModel,
     plan::plan,
@@ -24,11 +34,96 @@ use pleochroma_vault::{
         solid_extents::{SolidExtents, SolidExtentsSource},
     },
 };
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-/// An empty in-memory library.
-pub(super) fn library() -> Mutex<Database> {
-    Mutex::new(Database::new(Some(":memory:")).expect("an in-memory library opens"))
+mod listing;
+mod naming_and_reading;
+
+pub(in crate::gui::rough_plan) struct TestVault {
+    database: Arc<Mutex<Database>>,
+    directory: tempfile::TempDir,
+}
+
+impl std::ops::Deref for TestVault {
+    type Target = Mutex<Database>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.database
+    }
+}
+
+impl TestVault {
+    /// The shared handle of the library, as the planner holds it.
+    pub(in crate::gui::rough_plan) fn handle(&self) -> Arc<Mutex<Database>> {
+        Arc::clone(&self.database)
+    }
+
+    /// The library's file.
+    pub(super) fn path(&self) -> std::path::PathBuf {
+        self.directory.path().join("vault.sqlite")
+    }
+}
+
+/// An isolated vault which exercises the same SQLite transactions as the app.
+pub(in crate::gui::rough_plan) fn library() -> TestVault {
+    let directory = tempfile::tempdir().expect("private vault directory");
+    let path = directory.path().join("vault.sqlite");
+    let db = Database::new(Some(path.to_str().expect("UTF-8 vault path"))).expect("vault opens");
+    TestVault {
+        database: Arc::new(Mutex::new(db)),
+        directory,
+    }
+}
+
+/// Stores `payload` as a new plan called `name`, whatever the text holds, and returns its id.
+pub(in crate::gui::rough_plan) fn store_plan_text(
+    db: &Mutex<Database>,
+    name: &str,
+    payload: &str,
+) -> i64 {
+    let version = payload_version_of(payload).unwrap_or(CURRENT_SCHEMA_VERSION);
+    let summary = plan_summary(payload);
+    db.lock()
+        .expect("lock")
+        .save_rough_plan(name, version, payload, &summary, current_unix_time())
+        .expect("stored")
+}
+
+/// A stored plan with its payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoredPlan {
+    /// The plan's name in the table.
+    pub(super) name: String,
+    /// When it was stored (Unix seconds).
+    pub(super) created_at: i64,
+    /// The schema version recorded when the plan was stored.
+    pub(super) payload_version: u32,
+    /// The TOML text.
+    pub(super) payload: String,
+}
+
+/// The stored plan `id`; an error when the query fails or the plan is gone.
+pub(super) fn load_saved(db: &Mutex<Database>, id: i64) -> Result<StoredPlan, String> {
+    let plan = db
+        .lock()
+        .expect("lock")
+        .get_saved_rough_plan(id)
+        .map_err(|e| format!("Could not load saved rough plan #{id}: {e:#}"))?
+        .ok_or_else(|| store::gone_message(id))?;
+    Ok(StoredPlan {
+        name: plan.meta.name,
+        created_at: plan.meta.created_at,
+        payload_version: plan.payload_version,
+        payload: plan.payload,
+    })
+}
+
+/// The session of the planner after `opened` is on screen, through the code the window runs.
+pub(super) fn opened_session(opened: OpenedPlan) -> Session {
+    let mut session = Session::default();
+    let shown = opened_list(session.saved.open_seq, opened);
+    let _ = install_list(&mut session, shown);
+    session
 }
 
 /// Every float of `layout` as bits, so two layouts compare exactly (`-0.0` and `0.0`
@@ -195,19 +290,36 @@ pub(super) fn checked_plan_text(
 }
 
 #[test]
+fn the_date_of_a_saved_plan_follows_the_local_clock() -> Result<(), String> {
+    let db = library();
+    let text = write(&plain_block(), &[sample_layout()]);
+    let id = store_plan_text(&db, "Plan", &text);
+    let created = load_saved(&db, id)?.created_at;
+
+    let east = with_test_offset(43_200, || store::list_saved(&db))?;
+    let west = with_test_offset(-43_200, || store::list_saved(&db))?;
+    assert_eq!(east.len(), 1);
+    assert_eq!(west.len(), 1);
+    assert_eq!(east[0].date, WallClock::with_offset(created, 43_200).date_text());
+    assert_eq!(west[0].date, WallClock::with_offset(created, -43_200).date_text());
+    assert_ne!(east[0].date, west[0].date);
+    Ok(())
+}
+
+#[test]
 fn planned_layouts_survive_save_list_load_and_parse_bit_for_bit() {
     let (model, settings, candidates, planned) = planned_rough();
     let text = checked_plan_text(&model, &settings, &candidates, &planned);
 
     let db = library();
-    let id = store::save_plan(&db, "Planned", &text).expect("stored");
+    let id = store_plan_text(&db, "Planned", &text);
     let listed = store::list_saved(&db).expect("listed");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, id);
     assert_eq!(listed[0].summary, plan_summary(&text));
     assert!(listed[0].summary.starts_with("Block \u{b7} Quartz \u{b7} "));
 
-    let stored = store::load_saved(&db, id).expect("loaded");
+    let stored = load_saved(&db, id).expect("loaded");
     assert_eq!(stored.payload, text);
     assert_eq!(stored.payload_version, 1);
     let loaded = parse_and_validate_plan(&stored.payload).expect("parsed");
@@ -244,11 +356,11 @@ fn differing_lines<'a>(text: &'a str, other: &'a str) -> Vec<(&'a str, &'a str)>
 fn a_rename_changes_the_table_and_the_name_line_of_the_payload_and_nothing_else() {
     let db = library();
     let text = write(&plain_block(), &[sample_layout()]);
-    let id = store::save_plan(&db, "Test plan", &text).expect("stored");
+    let id = store_plan_text(&db, "Test plan", &text);
     let summary_before = store::list_saved(&db).expect("listed")[0].summary.clone();
 
     store::rename_saved(&db, id, "Better name").expect("renamed");
-    let stored = store::load_saved(&db, id).expect("loaded");
+    let stored = load_saved(&db, id).expect("loaded");
     assert_eq!(stored.name, "Better name");
     let changed = differing_lines(&text, &stored.payload);
     assert_eq!(changed.len(), 1, "{changed:?}");
@@ -270,46 +382,104 @@ fn a_rename_changes_the_table_and_the_name_line_of_the_payload_and_nothing_else(
 }
 
 #[test]
-fn renaming_or_deleting_a_plan_that_is_gone_says_so() {
+fn an_invalid_rename_leaves_the_row_and_payload_intact() {
     let db = library();
-    let id = store::save_plan(&db, "Gone", &write(&plain_block(), &[])).expect("stored");
-    store::delete_saved(&db, id).expect("deleted");
-    let error = store::rename_saved(&db, id, "Again").expect_err("nothing to rename");
-    assert!(error.contains("no longer exists"), "{error}");
-    let error = store::delete_saved(&db, id).expect_err("nothing to delete");
-    assert!(error.contains("no longer exists"), "{error}");
-    let error = store::load_saved(&db, id).expect_err("nothing to load");
-    assert!(error.contains("no longer exists"), "{error}");
+    let payload = write(&plain_block(), &[]);
+    let id = store_plan_text(&db, "Existing", &payload);
+    let before = load_saved(&db, id).expect("read");
+    let refusal = store::rename_saved(&db, id, &"é".repeat(201)).expect_err("name is too long");
+    let error = refusal.sentence();
+    assert!(error.contains("name is longer than 200"), "{error}");
+    assert_eq!(load_saved(&db, id).expect("untouched"), before);
 }
 
 #[test]
-fn a_name_collision_is_an_exact_match_and_a_replace_leaves_one_plan_with_the_name() {
+fn renaming_or_deleting_a_plan_that_is_gone_says_so() {
     let db = library();
-    let text = write(&plain_block(), &[]);
-    let first = store::save_plan(&db, "Pebble", &text).expect("stored");
-    store::save_plan(&db, "pebble", &text).expect("stored");
-    assert_eq!(
-        store::plan_ids_named(&db, "Cobble").unwrap(),
-        Vec::<i64>::new()
+    let id = store_plan_text(&db, "Gone", &write(&plain_block(), &[]));
+    assert_eq!(store::delete_saved(&db, id), Ok(true));
+    assert_eq!(store::delete_saved(&db, id), Ok(false));
+    let refusal = store::rename_saved(&db, id, "Again").expect_err("nothing to rename");
+    let error = refusal.sentence();
+    assert!(error.contains("no longer exists"), "{error}");
+    let error = load_saved(&db, id).expect_err("nothing to load");
+    assert!(error.contains("no longer exists"), "{error}");
+    rusqlite::Connection::open(db.path())
+        .expect("a second connection")
+        .execute_batch("DROP TABLE saved_rough_plans")
+        .expect("the table is dropped");
+    let error = store::delete_saved(&db, id).expect_err("the table is gone");
+    assert!(
+        error.starts_with("Could not delete rough plan #"),
+        "{error}"
     );
-    assert_eq!(store::plan_ids_named(&db, "Pebble").unwrap(), vec![first]);
+}
 
-    let replaced = store::replace_plan(&db, "Pebble", &text).expect("replaced");
-    assert_eq!(
-        replaced, first,
-        "the one plan of that name is replaced in place"
+#[test]
+fn names_that_differ_in_case_are_two_plans() {
+    let db = library();
+    let taken = snapshot(&fresh_session(), false).expect("a snapshot");
+    let first = write_plan(&db, "Pebble", &taken).expect("stored");
+    write_plan(&db, "pebble", &taken).expect("stored");
+
+    let free = prepare_save(&db, "Cobble", &taken).expect("prepared");
+    assert_eq!(free.replacement_message(), None);
+    let replacing = prepare_save(&db, "Pebble", &taken).expect("prepared");
+    assert!(replacing.replacement_message().is_some());
+    let saved = replacing.commit(&db).expect("saved");
+    assert_eq!(saved.revision.plan.id, first, "replaced in place");
+    assert_eq!(store::list_saved(&db).expect("listed").len(), 2);
+}
+
+#[test]
+fn a_refused_save_names_its_reason_and_the_library() {
+    const LOCKED: &str = "The library could not be locked for editing: ";
+    crate::gui::window_thread::mark();
+    let db = library();
+    let text = write(&plain_block(), &[sample_layout()]);
+    let id = store_plan_text(&db, "A", &text);
+    db.lock().expect("lock").library_stamp().expect("a stamp");
+    let taken = snapshot(&fresh_session(), false).expect("a snapshot");
+    let other = rusqlite::Connection::open(db.path()).expect("a second connection");
+    other.execute_batch("BEGIN IMMEDIATE").expect("locks");
+
+    let prepared = prepare_save(&db, "B2", &taken).expect("prepared");
+    let Err(saved) = prepared.commit(&db) else {
+        panic!("another program writes");
+    };
+    let refusal = store::rename_saved(&db, id, "B").expect_err("another program writes");
+    let renamed = refusal.sentence().to_owned();
+    let Err(imported) = import_text(&db, "a.psrd", &text) else {
+        panic!("another program writes");
+    };
+    for error in [&saved, &renamed, &imported] {
+        assert!(error.contains(LOCKED), "{error}");
+        assert!(error.contains("locked"), "{error}");
+    }
+    assert!(
+        renamed.starts_with("Could not rename rough plan #1: "),
+        "{renamed}"
     );
-    assert_eq!(
-        store::plan_ids_named(&db, "Pebble").unwrap(),
-        vec![replaced]
+    assert!(
+        imported.starts_with("a.psrd could not be imported: "),
+        "{imported}"
     );
-    let names: Vec<String> = store::list_saved(&db)
-        .expect("lists")
-        .into_iter()
-        .map(|row| row.name)
-        .collect();
-    assert_eq!(names.iter().filter(|name| *name == "Pebble").count(), 1);
-    assert_eq!(names.len(), 2, "the other plan stays: {names:?}");
+
+    other.execute_batch("ROLLBACK").expect("lets go");
+    other
+        .execute_batch("DROP TABLE stone_pose_choice")
+        .expect("the table is dropped");
+    assert!(prepare_open(&db, id).is_ok(), "a missing side table reads as empty");
+    let Err(unchecked) = prepare_save(&db, "C", &taken) else {
+        panic!("the table is gone");
+    };
+    assert!(
+        unchecked.contains("The library table stone_pose_choice could not be checked"),
+        "{unchecked}"
+    );
+    for error in [saved, renamed, imported, unchecked] {
+        assert!(!error.to_lowercase().contains("vault"), "{error}");
+    }
 }
 
 #[test]
@@ -320,39 +490,33 @@ fn an_exported_plan_imports_into_another_library_unchanged_and_keeps_an_unknown_
         "future_key = \"kept\"\n{}",
         write(&plain_block(), &[sample_layout()])
     );
-    let original = parse_and_validate_plan(&text).expect("the unknown key is ignored");
-    let id = store::save_plan(&first, "Test plan", &text).expect("stored");
+    let id = store_plan_text(&first, "Test plan", &text);
     store::rename_saved(&first, id, "Renamed").expect("renamed");
 
-    // Export writes the stored payload with the stored name.
-    let stored = store::load_saved(&first, id).expect("loaded");
-    let exported = payload_with_name(&stored.payload, &stored.name);
+    let exported = export_text(&first, id).expect("exported");
+    let opened = import_text(&second, "plan.toml", &exported).expect("imported");
 
-    // Import on the other library: parse, store, load, parse again.
-    let imported = parse_and_validate_plan(&exported).expect("the export is a plan");
-    let new_id = store::save_plan(&second, &imported.name, &exported).expect("stored");
-    let again = store::load_saved(&second, new_id).expect("loaded");
-    assert_eq!(
-        parse_and_validate_plan(&again.payload).expect("parsed"),
-        imported
-    );
+    let stored = load_saved(&second, opened.plan_id).expect("loaded");
+    assert_eq!(stored.payload, exported);
     assert!(
-        again.payload.contains("future_key = \"kept\""),
+        stored.payload.starts_with("future_key = \"kept\""),
         "{}",
-        again.payload
+        stored.payload
     );
-    let mut expected = original;
-    expected.name = "Renamed".to_string();
-    assert_eq!(imported, expected, "the same plan, under its new name");
+    assert_eq!(
+        opened.plan,
+        parse_and_validate_plan(&exported).expect("the export is a plan")
+    );
+    assert_eq!(opened.plan.name, "Renamed");
 }
 
 #[test]
 fn the_payload_version_is_recorded_at_save_and_compared_at_open() {
     let db = library();
     let text = write(&plain_block(), &[sample_layout()]);
-    let id = store::save_plan(&db, "Current", &text).expect("stored");
+    let id = store_plan_text(&db, "Current", &text);
     assert_eq!(
-        store::load_saved(&db, id).expect("loaded").payload_version,
+        load_saved(&db, id).expect("loaded").payload_version,
         1
     );
     let opened = prepare_open(&db, id).expect("opens");
@@ -384,59 +548,23 @@ fn the_payload_version_is_recorded_at_save_and_compared_at_open() {
     assert!(note.contains("version 1"), "{note}");
 }
 
+/// The library of these tests is a file in a temporary folder.
 #[test]
-fn a_list_of_forty_plans_reads_no_payload() {
+fn the_test_library_is_a_file() {
     let db = library();
-    let text = write(&plain_block(), &[]);
-    for n in 0..40 {
-        store::save_plan(&db, &format!("Plan {n}"), &text).expect("stored");
-    }
-    let mut reads = 0;
-    let rows = store::list_saved_with(&db, &mut |_| {
-        reads += 1;
-        Ok(None)
-    })
-    .expect("listed");
-    assert_eq!(rows.len(), 40);
-    assert_eq!(reads, 0, "the summaries are stored with the plans");
-    assert_eq!(rows[0].name, "Plan 39", "newest first");
-    assert_eq!(rows[0].summary, "Block \u{b7} Aquamarine \u{b7} 0 results");
-}
-
-#[test]
-fn a_plan_stored_without_a_summary_is_read_once_and_then_listed_from_its_summary() {
-    let db = library();
-    let text = write(&plain_block(), &[sample_layout()]);
-    for n in 0..3 {
-        // An empty summary is what a row from before summaries were stored looks like.
-        db.lock()
-            .expect("lock")
-            .save_rough_plan(&format!("Old {n}"), 1, &text, "", 100 + n)
-            .expect("stored");
-    }
-    let read = |reads: &mut u32, id: i64| {
-        *reads += 1;
-        db.lock()
-            .expect("lock")
-            .get_saved_rough_plan(id)
-            .map_err(|e| e.to_string())
-    };
-
-    let mut first_reads = 0;
-    let first = store::list_saved_with(&db, &mut |id| read(&mut first_reads, id)).expect("listed");
-    assert_eq!(first_reads, 3, "each plan is read once");
-    assert!(first.iter().all(|row| row.summary == plan_summary(&text)));
-
-    let mut second_reads = 0;
-    let second =
-        store::list_saved_with(&db, &mut |id| read(&mut second_reads, id)).expect("listed");
-    assert_eq!(second_reads, 0, "the summaries were written back");
-    assert_eq!(second, first);
+    let path = db
+        .lock()
+        .expect("lock")
+        .path()
+        .map(std::path::PathBuf::from)
+        .expect("the library has a file");
+    assert!(path.ends_with("vault.sqlite"), "{}", path.display());
+    assert!(path.exists(), "{}", path.display());
 }
 
 /// Adds a design titled `title` with the extents of `width` model units (ratios fixed) and
 /// returns its id.
-pub(super) fn add_design(library: &Mutex<Database>, title: &str, width: f64) -> i64 {
+pub(in crate::gui::rough_plan) fn add_design(library: &Mutex<Database>, title: &str, width: f64) -> i64 {
     let db = library.lock().expect("lock");
     let count = db.all_entry_ids().expect("ids").len();
     let id = db

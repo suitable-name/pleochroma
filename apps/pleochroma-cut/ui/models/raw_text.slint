@@ -7,7 +7,7 @@
 // text in the box has (added), 2 for a line only the other text has (removed) and 3 for a
 // run of unchanged lines folded away (its `text` says how many). `old_line` and `new_line`
 // are line numbers, empty where the line is not in that text: an added line has only a new
-// number and a removed line only an old one, so the two can be told apart without colour.
+// number and a removed line only an old one, so the two can be told apart without color.
 export struct RawTextDiffRow {
     kind: int,
     old_line: string,
@@ -17,7 +17,7 @@ export struct RawTextDiffRow {
 
 export global RawTextModel {
     // Whether the dialog is showing.
-    in-out property <bool> is_open: false;
+    in property <bool> is_open: false;
     // The text in the box. Two-way bound to the editor, so Rust can replace it (opening, Revert).
     in-out property <string> text;
     // Waiting for the design's cut depths to be worked out before the text can be written.
@@ -26,7 +26,7 @@ export global RawTextModel {
     in property <string> load_error;
     // One sentence naming what the text cannot carry (notes, targets, relations, ...).
     in property <string> omitted;
-    // The live check of the text: a plain sentence, and how to colour it (0 neutral, 1 ready to
+    // The live check of the text: a plain sentence, and how to color it (0 neutral, 1 ready to
     // apply, 2 a problem with its line number).
     in property <string> status;
     in property <int> status_kind: 0;
@@ -39,9 +39,13 @@ export global RawTextModel {
     in property <bool> can_apply: false;
     // Asking whether to throw away edits that were not applied.
     in-out property <bool> confirm_discard: false;
+    // Asking whether Revert may throw away the edits in the box.
+    in-out property <bool> confirm_revert: false;
+    // The footer asks what to compare the text with.
+    in-out property <bool> choosing_source: false;
 
     // The comparison. `compare_open` swaps the box for the comparison.
-    in-out property <bool> compare_open: false;
+    in property <bool> compare_open: false;
     in property <bool> compare_busy: false;
     in property <string> compare_title;
     in property <string> compare_summary;
@@ -59,16 +63,35 @@ export global RawTextModel {
     callback revert();
     // Compares the text in the box with another text: 0 the saved file on disk, 1 the snapshot.
     callback compare(int);
+    // Back to the text. A comparison that is still being made is dropped.
+    callback leave_compare();
 
-    // The way out for the Escape key and the Close button: closes at once when there is
-    // nothing to lose, otherwise asks first.
+    // The Close button and the cross: closes at once when there is nothing to lose,
+    // otherwise asks first.
     public function request_close() {
-        if (root.confirm_discard) {
+        if (root.confirm_revert) {
+            root.confirm_revert = false;
+        } else if (root.confirm_discard) {
             root.confirm_discard = false;
         } else if (root.text_differs) {
             root.confirm_discard = true;
         } else {
             root.close();
+        }
+    }
+
+    // Escape: leaves the innermost question or view, one at a time.
+    public function step_back() {
+        if (root.confirm_discard) {
+            root.confirm_discard = false;
+        } else if (root.compare_open) {
+            root.leave_compare();
+        } else if (root.confirm_revert) {
+            root.confirm_revert = false;
+        } else if (root.choosing_source) {
+            root.choosing_source = false;
+        } else {
+            root.request_close();
         }
     }
 }

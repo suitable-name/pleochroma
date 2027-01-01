@@ -3,76 +3,69 @@
 //! These are rename, hand-corrected metadata, the design's own `url`, provenance, the
 //! "ignored" flag, and deletion.
 
-use super::{Database, EntryNotFound};
+use super::{Database, DetailRowNotFound, EntryNotFound};
 use crate::model::{
-    facets::parse_facets_count,
     field_set::FieldSet,
+    metadata_patch::{FieldEdit, MetadataPatch},
     metadata_update::{MetadataUpdate, parse_optional_numeric},
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, ToSql, params};
-use std::sync::OnceLock;
 
-/// The `diagram_details` columns of [`MetadataUpdate`], each with the number of the `UPDATE`
-/// parameter that carries its new value, the field it is in a [`FieldSet`], and whether it is
-/// text (a blank text and a missing one are the same value).
-const EDITED_COLUMNS: [(&str, u8, FieldSet, bool); 12] = [
-    ("designer_info", 1, FieldSet::DESIGNER_INFO, true),
-    ("shape", 2, FieldSet::SHAPE, true),
-    ("refractive_index", 3, FieldSet::REFRACTIVE_INDEX, false),
-    ("index_gear", 4, FieldSet::INDEX_GEAR, false),
-    ("facets_count", 5, FieldSet::FACETS_COUNT, true),
-    ("symmetry_order", 8, FieldSet::SYMMETRY_ORDER, false),
-    ("mirror_symmetry", 9, FieldSet::MIRROR_SYMMETRY, false),
-    ("lw_ratio", 10, FieldSet::LW_RATIO, false),
-    ("hw_ratio", 11, FieldSet::HW_RATIO, false),
-    ("cw_ratio", 12, FieldSet::CW_RATIO, false),
-    ("pw_ratio", 13, FieldSet::PW_RATIO, false),
-    ("volume", 14, FieldSet::VOLUME, false),
-];
+/// Which of the twelve detail fields of a [`MetadataUpdate`] differ from the stored values of
+/// `entry_id`, in the order of `new`. A blank text and a missing one are the same value.
+fn differing_fields(conn: &Connection, entry_id: i64, new: &[&dyn ToSql; 12]) -> Result<[bool; 12]> {
+    let mut args: Vec<&dyn ToSql> = new.to_vec();
+    args.push(&entry_id);
+    conn.query_row(
+        "SELECT NULLIF(designer_info, '') IS NOT NULLIF(?1, ''),
+                NULLIF(shape, '') IS NOT NULLIF(?2, ''),
+                refractive_index IS NOT ?3,
+                index_gear IS NOT ?4,
+                NULLIF(facets_count, '') IS NOT NULLIF(?5, ''),
+                symmetry_order IS NOT ?6,
+                mirror_symmetry IS NOT ?7,
+                lw_ratio IS NOT ?8,
+                hw_ratio IS NOT ?9,
+                cw_ratio IS NOT ?10,
+                pw_ratio IS NOT ?11,
+                volume IS NOT ?12
+         FROM diagram_details WHERE entry_id = ?13",
+        args.as_slice(),
+        |row| {
+            let mut differs = [false; 12];
+            for (column, differs) in differs.iter_mut().enumerate() {
+                *differs = row.get(column)?;
+            }
+            Ok(differs)
+        },
+    )
+    .optional()
+    .with_context(|| format!("Failed to compare the metadata of entry_id: {entry_id}"))?
+    .ok_or_else(|| anyhow::Error::new(DetailRowNotFound { entry_id }))
+}
 
-/// The statement that adds to `diagram_entries.hand_edits` the bit of every field the metadata
-/// update would change, taking the parameters of the update itself (`?15` is the entry id).
-///
-/// `designer` and `source_citation` count as changed when the update changes `designer_info`
-/// and they hold a value, because the update clears them then.
-fn hand_edit_marking_sql() -> &'static str {
-    static SQL: OnceLock<String> = OnceLock::new();
-    SQL.get_or_init(|| {
-        // Built once: the bits come from `FieldSet`, so the text cannot drift from them.
-        let mut terms: Vec<String> = EDITED_COLUMNS
-            .iter()
-            .map(|&(column, parameter, field, is_text)| {
-                let changed = if is_text {
-                    format!("NULLIF(dd.{column}, '') IS NOT NULLIF(?{parameter}, '')")
-                } else {
-                    format!("dd.{column} IS NOT ?{parameter}")
-                };
-                format!(
-                    "(CASE WHEN {changed} THEN {} ELSE 0 END)",
-                    field.to_stored()
-                )
-            })
-            .collect();
-        for (column, field) in [
-            ("designer", FieldSet::DESIGNER),
-            ("source_citation", FieldSet::SOURCE_CITATION),
-        ] {
-            terms.push(format!(
-                "(CASE WHEN dd.{column} IS NOT NULL AND dd.designer_info IS NOT ?1 \
-                 THEN {} ELSE 0 END)",
-                field.to_stored()
-            ));
-        }
-        format!(
-            "UPDATE diagram_entries
-             SET hand_edits = hand_edits | COALESCE(
-                 (SELECT {} FROM diagram_details dd WHERE dd.entry_id = ?15), 0)
-             WHERE id = ?15",
-            terms.join(" | ")
-        )
-    })
-    .as_str()
+/// Whether a `diagram_entries` row has the id.
+fn entry_exists(conn: &Connection, entry_id: i64) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM diagram_entries WHERE id = ?1)",
+        params![entry_id],
+        |row| row.get(0),
+    )
+    .with_context(|| format!("Failed to look up diagram entry {entry_id}"))
+}
+
+/// The edit of one field: [`FieldEdit::Keep`] when the new value does not differ.
+fn edit_if<T>(differs: bool, value: Option<T>) -> FieldEdit<T> {
+    if !differs {
+        return FieldEdit::Keep;
+    }
+    value.map_or(FieldEdit::Clear, FieldEdit::Set)
+}
+
+/// A text of a [`MetadataUpdate`]; an empty one is no value.
+fn filled(text: Option<&String>) -> Option<String> {
+    text.filter(|text| !text.is_empty()).cloned()
 }
 
 impl Database {
@@ -83,30 +76,38 @@ impl Database {
     ///
     /// A rename that changes the title also records the title as edited by hand
     /// ([`FieldSet::TITLE`] in `hand_edits`), so a later re-import of the design's file keeps it.
+    /// A rename to the same title changes nothing, the stamp included.
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying `UPDATE` fails, or if `entry_id` does not
-    /// match any row (zero rows affected).
+    /// Returns an error if the title is blank, if the underlying `UPDATE` fails, or if
+    /// `entry_id` does not match any row.
     pub fn rename_diagram_entry(&self, entry_id: i64, new_title: &str) -> Result<()> {
-        Self::rename_diagram_entry_conn(&self.conn, entry_id, new_title)
+        Self::rename_diagram_entry_conn(&self.conn, entry_id, new_title).map(|_| ())
     }
 
-    /// [`Self::rename_diagram_entry`]'s body, taking `conn: &Connection` so
-    /// [`Self::rename_and_update_metadata`] can run it inside its own transaction.
-    fn rename_diagram_entry_conn(conn: &Connection, entry_id: i64, new_title: &str) -> Result<()> {
+    /// [`Self::rename_diagram_entry`] on the transaction `conn` of the caller. Returns whether
+    /// the title was another one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rename_diagram_entry`].
+    pub fn rename_diagram_entry_conn(
+        conn: &Connection,
+        entry_id: i64,
+        new_title: &str,
+    ) -> Result<bool> {
         let trimmed = new_title.trim();
         if trimmed.is_empty() {
             return Err(anyhow::anyhow!("Title cannot be empty."));
         }
-        // A title that changes is a hand edit a re-import keeps (in an `UPDATE`, a column read
-        // on the right-hand side is the stored, old value).
+        // A title that changes is a hand edit a re-import keeps.
         let changed = conn
             .execute(
                 "UPDATE diagram_entries SET title = ?1,
-                    hand_edits = CASE WHEN title IS NOT ?1 THEN hand_edits | ?4 ELSE hand_edits END,
+                    hand_edits = hand_edits | ?4,
                     updated_at = MAX(?2, COALESCE(updated_at, 0) + 1)
-                 WHERE id = ?3",
+                 WHERE id = ?3 AND title IS NOT ?1",
                 params![
                     trimmed,
                     super::unix_now(),
@@ -116,9 +117,55 @@ impl Database {
             )
             .with_context(|| format!("Failed to rename diagram entry {entry_id}"))?;
         if changed == 0 {
-            return Err(anyhow::Error::new(EntryNotFound { entry_id }));
+            if !entry_exists(conn, entry_id)? {
+                return Err(anyhow::Error::new(EntryNotFound { entry_id }));
+            }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Sets the shape label of `entry_id` on the transaction `conn` of the caller (`None` or
+    /// blank: no shape). Returns whether it was another one; only then is the shape recorded as
+    /// edited by hand ([`FieldSet::SHAPE`]) and the revision stamp moved.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DetailRowNotFound`] if `entry_id` has no detail row, or an error if a
+    /// statement fails.
+    pub fn set_diagram_shape_conn(
+        conn: &Connection,
+        entry_id: i64,
+        shape: Option<&str>,
+    ) -> Result<bool> {
+        let shape = shape.map(str::trim).filter(|shape| !shape.is_empty());
+        let changed = conn
+            .execute(
+                "UPDATE diagram_details SET shape = ?1
+                 WHERE entry_id = ?2 AND NULLIF(shape, '') IS NOT NULLIF(?1, '')",
+                params![shape, entry_id],
+            )
+            .with_context(|| format!("Failed to set the shape of diagram entry {entry_id}"))?;
+        if changed == 0 {
+            let has_detail: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM diagram_details WHERE entry_id = ?1)",
+                    params![entry_id],
+                    |row| row.get(0),
+                )
+                .with_context(|| format!("Failed to look up the detail of entry {entry_id}"))?;
+            if !has_detail {
+                return Err(anyhow::Error::new(DetailRowNotFound { entry_id }));
+            }
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE diagram_entries SET hand_edits = hand_edits | ?1 WHERE id = ?2",
+            params![FieldSet::SHAPE.to_stored(), entry_id],
+        )
+        .with_context(|| format!("Failed to mark the shape of diagram entry {entry_id}"))?;
+        super::bump_entry_stamp(conn, entry_id)?;
+        Ok(true)
     }
 
     /// Renames `entry_id` and applies `update` to its detail row in ONE transaction: either
@@ -156,8 +203,9 @@ impl Database {
     /// does not carry every field of [`crate::model::detail::FacetingDiagramDetail`] (the
     /// concave-tier counts, for one). [`Self::save_diagram_detail`] replaces the whole detail
     /// row, so a read-edit-rebuild-save would silently zero the fields the record lacks. This
-    /// method issues one `UPDATE` naming only `MetadataUpdate`'s fields (plus `facets` and
-    /// `girdle_facets`, kept in sync below). Every other column and all child rows survive.
+    /// method writes only those fields of [`MetadataUpdate`] whose stored value differs, through
+    /// [`Self::apply_metadata_patch`] (plus `facets` and `girdle_facets`, kept in sync below).
+    /// Every other column and all child rows survive.
     ///
     /// `facets`/`girdle_facets` are a queryable split of `facets_count` (see
     /// [`parse_facets_count`]; the search range filter reads them directly, never the
@@ -190,7 +238,8 @@ impl Database {
     /// fails to parse (see [`parse_optional_numeric`]; nothing is written in that
     /// case), if the underlying `UPDATE` fails, if the revision stamp cannot be advanced,
     /// or if `entry_id` has no `diagram_details` row (zero rows affected -- e.g. an entry
-    /// whose import never got as far as writing one). The detail edit and the revision
+    /// whose import never got as far as writing one; the error is a [`DetailRowNotFound`]). The
+    /// detail edit and the revision
     /// stamp are one transaction: either both land or neither does.
     pub fn update_diagram_metadata(&self, entry_id: i64, update: &MetadataUpdate) -> Result<()> {
         let tx = self
@@ -211,7 +260,6 @@ impl Database {
         entry_id: i64,
         update: &MetadataUpdate,
     ) -> Result<()> {
-        let (facets, girdle_facets) = parse_facets_count(update.facets_count.as_deref());
         let refractive_index =
             parse_optional_numeric::<f64>("refractive_index", update.refractive_index.as_deref())?;
         let index_gear = parse_optional_numeric::<i64>("index_gear", update.index_gear.as_deref())?;
@@ -223,14 +271,12 @@ impl Database {
         let pw_ratio = parse_optional_numeric::<f64>("pw_ratio", update.pw_ratio.as_deref())?;
         let volume = parse_optional_numeric::<f64>("volume", update.volume.as_deref())?;
 
-        let args: [&dyn ToSql; 15] = [
+        let new: [&dyn ToSql; 12] = [
             &update.designer_info,
             &update.shape,
             &refractive_index,
             &index_gear,
             &update.facets_count,
-            &facets,
-            &girdle_facets,
             &symmetry_order,
             &update.mirror_symmetry,
             &lw_ratio,
@@ -238,50 +284,40 @@ impl Database {
             &cw_ratio,
             &pw_ratio,
             &volume,
-            &entry_id,
         ];
-
-        // The fields this edit changes are the owner's own from now on: a re-import of the
-        // design's file keeps them. It reads the stored values, so it runs before the `UPDATE`.
-        // A row without a detail row marks nothing; the `UPDATE` below then fails the edit.
-        conn.prepare_cached(hand_edit_marking_sql())
-            .and_then(|mut stmt| stmt.execute(args.as_slice()))
-            .with_context(|| format!("Failed to record the hand edits of entry_id: {entry_id}"))?;
-
-        // `designer` and `source_citation` are the machine split of `designer_info`. When
-        // the edit changes `designer_info` they describe the old text, and the search
-        // matches `designer` too, so they are cleared; an edit that resubmits the same
-        // `designer_info` keeps them. In an `UPDATE`, a column read on the right-hand
-        // side is the stored (old) value.
-        let changed = conn
-            .execute(
-                "UPDATE diagram_details SET
-                    designer = CASE WHEN designer_info IS ?1 THEN designer ELSE NULL END,
-                    source_citation = CASE WHEN designer_info IS ?1
-                                           THEN source_citation ELSE NULL END,
-                    designer_info = ?1, shape = ?2, refractive_index = ?3, index_gear = ?4,
-                    facets_count = ?5, facets = ?6, girdle_facets = ?7, symmetry_order = ?8,
-                    mirror_symmetry = ?9, lw_ratio = ?10, hw_ratio = ?11, cw_ratio = ?12,
-                    pw_ratio = ?13, volume = ?14
-                 WHERE entry_id = ?15",
-                args.as_slice(),
-            )
-            .with_context(|| {
-                format!("Failed to update diagram metadata for entry_id: {entry_id}")
-            })?;
-        if changed == 0 {
-            return Err(anyhow::anyhow!(
-                "No diagram detail row for entry_id {entry_id}."
-            ));
+        let [
+            designer_info,
+            shape,
+            ri,
+            gear,
+            facets,
+            symmetry,
+            mirror,
+            lw,
+            hw,
+            cw,
+            pw,
+            size,
+        ] = differing_fields(conn, entry_id, &new)?;
+        let patch = MetadataPatch {
+            title: None,
+            designer_info: edit_if(designer_info, filled(update.designer_info.as_ref())),
+            shape: edit_if(shape, filled(update.shape.as_ref())),
+            facets_count: edit_if(facets, filled(update.facets_count.as_ref())),
+            refractive_index: edit_if(ri, refractive_index),
+            index_gear: edit_if(gear, index_gear),
+            symmetry_order: edit_if(symmetry, symmetry_order),
+            mirror_symmetry: edit_if(mirror, update.mirror_symmetry),
+            lw_ratio: edit_if(lw, lw_ratio),
+            hw_ratio: edit_if(hw, hw_ratio),
+            cw_ratio: edit_if(cw, cw_ratio),
+            pw_ratio: edit_if(pw, pw_ratio),
+            volume: edit_if(size, volume),
+        };
+        if Self::apply_metadata_patch(conn, entry_id, &patch)?.is_empty() {
+            // An update that changes nothing still moves the revision stamp.
+            super::bump_entry_stamp(conn, entry_id)?;
         }
-
-        // Advances `diagram_entries.updated_at`: the revision stamp every cached result is
-        // checked against, and the "recently edited" sort. A failure fails the edit.
-        conn.execute(
-            "UPDATE diagram_entries SET updated_at = MAX(?1, COALESCE(updated_at, 0) + 1) WHERE id = ?2",
-            params![super::unix_now(), entry_id],
-        )
-        .with_context(|| format!("Failed to advance updated_at for entry_id: {entry_id}"))?;
         Ok(())
     }
 
@@ -337,7 +373,8 @@ impl Database {
 
     /// Records that `entry_id` was derived from `derived_from`, e.g. an
     /// export-then-reimport of an existing catalogue design. Pass
-    /// `None` to clear a recorded value. Deliberately takes an explicit,
+    /// `None` to clear a recorded value. The link is recorded as UNVERIFIED (any proof flag
+    /// is cleared); [`Self::set_verified_derived_from_entry_id`] records a proved one. Deliberately takes an explicit,
     /// already-known source id rather than inferring one -- see
     /// `migrate_diagram_entries_provenance`'s doc comment for why this crate never
     /// guesses provenance from titles or other heuristics.
@@ -351,12 +388,19 @@ impl Database {
         entry_id: i64,
         derived_from: Option<i64>,
     ) -> Result<()> {
+        // The proof flag belongs to one link: a new or cleared link starts unproved. A file
+        // this build has not migrated has no flag column and nothing to clear.
+        let clear_flag =
+            Self::column_exists(&self.conn, "diagram_entries", "derived_from_verified")?;
+        let sql = if clear_flag {
+            "UPDATE diagram_entries SET derived_from_entry_id = ?1, derived_from_verified = NULL \
+             WHERE id = ?2"
+        } else {
+            "UPDATE diagram_entries SET derived_from_entry_id = ?1 WHERE id = ?2"
+        };
         let changed = self
             .conn
-            .execute(
-                "UPDATE diagram_entries SET derived_from_entry_id = ?1 WHERE id = ?2",
-                params![derived_from, entry_id],
-            )
+            .execute(sql, params![derived_from, entry_id])
             .with_context(|| {
                 format!("Failed to set derived_from_entry_id for diagram entry {entry_id}")
             })?;
@@ -384,28 +428,35 @@ impl Database {
     /// Returns an error if the underlying `UPDATE` fails, or if `entry_id` does not
     /// match any row (zero rows affected).
     pub fn set_diagram_ignored(&self, entry_id: i64, ignored: bool) -> Result<()> {
-        Self::set_diagram_ignored_conn(&self.conn, entry_id, ignored)
+        Self::set_diagram_ignored_conn(&self.conn, entry_id, ignored).map(|_| ())
     }
 
-    /// [`Self::set_diagram_ignored`]'s body, taking `conn: &Connection` so
-    /// [`Self::save_design_with_extras`] can run it inside its own transaction.
-    pub(super) fn set_diagram_ignored_conn(
+    /// [`Self::set_diagram_ignored`] on the transaction `conn` of the caller. Returns whether
+    /// the flag was another one. `updated_at` stays, because the design itself does not change.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_diagram_ignored`].
+    pub fn set_diagram_ignored_conn(
         conn: &Connection,
         entry_id: i64,
         ignored: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let changed = conn
             .execute(
-                "UPDATE diagram_entries SET ignored = ?1 WHERE id = ?2",
+                "UPDATE diagram_entries SET ignored = ?1 WHERE id = ?2 AND ignored IS NOT ?1",
                 params![ignored, entry_id],
             )
             .with_context(|| {
                 format!("Failed to set ignored={ignored} for diagram entry {entry_id}")
             })?;
         if changed == 0 {
-            return Err(anyhow::Error::new(EntryNotFound { entry_id }));
+            if !entry_exists(conn, entry_id)? {
+                return Err(anyhow::Error::new(EntryNotFound { entry_id }));
+            }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether `entry_id` is marked ignored (see [`Self::set_diagram_ignored`]); `false`
@@ -461,8 +512,20 @@ impl Database {
             .conn
             .unchecked_transaction()
             .with_context(|| format!("Failed to start the delete of diagram entry {entry_id}"))?;
+        Self::delete_diagram_entry_conn(&tx, entry_id)?;
+        tx.commit()
+            .with_context(|| format!("Failed to commit the delete of diagram entry {entry_id}"))
+    }
+
+    /// [`Self::delete_diagram_entry`] on the caller's connection, which should be inside a
+    /// transaction: the mark of the mirror state and the delete of the row belong together.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete_diagram_entry`], without the errors of a transaction.
+    pub fn delete_diagram_entry_conn(conn: &Connection, entry_id: i64) -> Result<()> {
         // Before the DELETE: the url is only known while the row still exists.
-        tx.execute(
+        conn.execute(
             "UPDATE library_mirror_state SET deleted_locally = 1
              WHERE url = (SELECT url FROM diagram_entries WHERE id = ?1)",
             params![entry_id],
@@ -470,7 +533,7 @@ impl Database {
         .with_context(|| {
             format!("Failed to tombstone the mirror state of diagram entry {entry_id}")
         })?;
-        let changed = tx
+        let changed = conn
             .execute(
                 "DELETE FROM diagram_entries WHERE id = ?1",
                 params![entry_id],
@@ -479,7 +542,6 @@ impl Database {
         if changed == 0 {
             return Err(anyhow::Error::new(EntryNotFound { entry_id }));
         }
-        tx.commit()
-            .with_context(|| format!("Failed to commit the delete of diagram entry {entry_id}"))
+        Ok(())
     }
 }

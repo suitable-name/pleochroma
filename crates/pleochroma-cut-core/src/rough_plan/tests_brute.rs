@@ -5,7 +5,7 @@ use super::{
     dp::run_order_dp,
     dp_capped::run_order_dp_capped,
     piece::{ASSIGNMENTS, Norm, best_pick, stone_value},
-    tests::{Lcg, box_design, close, cube, random_designs, settings_with},
+    tests::{Lcg, box_design, close, cube, plan, random_designs, settings_with},
     tree::layout_from_tree,
     *,
 };
@@ -27,13 +27,13 @@ pub(super) fn compositions(total: usize) -> Vec<Vec<usize>> {
 
 /// Explicit enumeration of every staged layout of one cut order: the best total over every
 /// split of the rough into slabs, bars and pieces (the number of pieces is free).
-struct Brute<'a> {
+struct PlainBrute<'a> {
     table: &'a PieceTable,
     order: [usize; 3],
     cells: [usize; 3],
 }
 
-impl Brute<'_> {
+impl PlainBrute<'_> {
     fn piece(&self, g: [usize; 3]) -> f64 {
         let mut cell = [0; 3];
         for (stage, axis) in self.order.iter().enumerate() {
@@ -97,6 +97,8 @@ fn assert_table_picks(grid: &Grid, table: &PieceTable, norms: &[Norm], min_width
     }
 }
 
+/// The stone box is checked against hand-counted kerf and allowance arithmetic, not
+/// against the code's own `stone_value`.
 #[test]
 fn the_stone_box_of_a_run_of_cells_is_the_hand_counted_kerf_and_allowance_arithmetic() {
     // 10 mm, four cells: a unit is (10 + 0.3 kerf) / 4 = 2.575 mm. A run of g cells loses one
@@ -133,7 +135,7 @@ fn the_free_count_dp_equals_brute_force_over_all_staged_layouts() {
         for order in CutOrder::ALL {
             let axes = order.axes();
             let dp = run_order_dp(&grid, &table, axes, &mut || true).expect("dp");
-            let expected = Brute {
+            let expected = PlainBrute {
                 table: &table,
                 order: axes,
                 cells: axes.map(|i| cells[i]),
@@ -226,7 +228,7 @@ pub(super) fn at_most(by_count: &[f64], cap: usize) -> f64 {
         .fold(NEG, f64::max)
 }
 
-impl Brute<'_> {
+impl PlainBrute<'_> {
     /// The bar `(ga, gb)` by exact piece count: every composition of the bar's length, one
     /// piece per run.
     fn bar_counts(&self, ga: usize, gb: usize) -> ByCount {
@@ -302,7 +304,7 @@ fn the_capped_count_dp_equals_brute_force_over_all_staged_layouts() {
             let table = build_piece_table(&grid, &front, &mut |_| true).expect("table");
             for order in CutOrder::ALL {
                 let axes = order.axes();
-                let by_count = Brute {
+                let by_count = PlainBrute {
                     table: &table,
                     order: axes,
                     cells: axes.map(|i| cells[i]),
@@ -358,6 +360,36 @@ fn the_capped_count_dp_equals_brute_force_over_all_staged_layouts() {
         binding > 0,
         "no cap bound: the cases exercise nothing capped"
     );
+}
+
+/// The pose of a sawn stone has the scale of its stone size: the stone's extents divided
+/// by `mm_per_unit` are the design's own width, length and height, whatever the orientation.
+#[test]
+fn the_pose_scale_of_a_sawn_stone_turns_its_size_back_into_the_design() {
+    let designs = random_designs(&mut Lcg(3), 20);
+    let rough = RoughBlock {
+        x_mm: 25.0,
+        y_mm: 14.0,
+        z_mm: 11.0,
+    };
+    let layouts = plan(&rough, &settings_with(12, 0.3, 0.2, 1.0), &designs);
+    assert_ne!(layouts.len(), 0);
+    let mut stones = 0;
+    for stone in layouts.iter().flat_map(|layout| &layout.stones) {
+        let design = designs
+            .iter()
+            .find(|d| d.entry_id == stone.entry_id)
+            .expect("a placed stone is one of the designs");
+        let mut in_design = [design.width, design.length, design.height];
+        let mut back = stone.stone_size_mm.map(|s| s / stone.pose.mm_per_unit);
+        in_design.sort_by(f64::total_cmp);
+        back.sort_by(f64::total_cmp);
+        for (want, got) in in_design.into_iter().zip(back) {
+            assert!(close(want, got, 1e-9), "{in_design:?} vs {back:?}");
+        }
+        stones += 1;
+    }
+    assert!(stones > 0, "no stone checked");
 }
 
 #[test]

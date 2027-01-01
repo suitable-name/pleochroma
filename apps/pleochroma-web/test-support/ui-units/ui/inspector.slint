@@ -1,0 +1,25 @@
+// The units of the inspector's fields.
+import { TierFormTab } from "../../../ui/editor/inspector_tier.slint";
+import { TuneAngleField } from "../../../ui/editor/tune_angle_field.slint";
+
+export component WebTierFormUnit inherits Window {
+    width: 420px; height: 1600px; default-font-family: "FixedTestFont";
+    TierFormTab { width: 100%; }
+}
+
+export component WebTuneAngleUnit inherits Window {
+    width: 300px; height: 100px; default-font-family: "FixedTestFont";
+    in-out property <string> shown;
+    callback typed(string);
+    callback entered();
+    box := TuneAngleField {
+        x: 4px; y: 4px; width: 92px; height: 30px;
+        text <=> root.shown;
+        typed(text) => { root.typed(text); }
+        entered => { root.entered(); }
+    }
+    // Takes the keyboard on a click.
+    elsewhere := FocusScope {
+        x: 4px; y: 50px; width: 200px; height: 30px;
+    }
+}

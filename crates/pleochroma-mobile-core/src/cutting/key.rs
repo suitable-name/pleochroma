@@ -11,15 +11,15 @@
 
 use pleochroma_cut_core::{
     Design,
-    native::{DesignExtras, design_to_file},
+    native::{CompatColorMemo, DesignExtras, design_to_file_remembering},
 };
 use pleochroma_formats::native::design as design_file;
 
 use crate::app_state::AppState;
 
-/// The key a design whose text cannot be written is filed under. Every such design shares
-/// it, so it is never something to delete on behalf of one of them.
-const UNREADABLE_KEY: &str = "sha-unreadable";
+/// A failed text hash. Every unwritable design shares this value, so it cannot identify
+/// a design's progress file.
+pub(super) const UNREADABLE_KEY: &str = "sha-unreadable";
 
 /// The two keys of a design's marks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,21 +43,26 @@ impl ProgressKeys {
 
 /// The keys of `state`'s design. See the module docs.
 pub(super) fn progress_keys(state: &AppState) -> ProgressKeys {
-    keys_of(&state.document.metadata.id, &state.session.design)
+    keys_of(
+        &state.document.metadata.id,
+        &crate::document::native_named_design(state),
+        &state.document.compat_color,
+    )
 }
 
-/// The keys of `design`, whose `[meta]` id is `id` (empty when it has none).
-pub(super) fn keys_of(id: &str, design: &Design) -> ProgressKeys {
+/// The keys of `design`, whose `[meta]` id is `id` (empty when it has none). The text is
+/// written with `compat_color`, the memo of whoever holds the design.
+pub(super) fn keys_of(id: &str, design: &Design, compat_color: &CompatColorMemo) -> ProgressKeys {
     let id = sanitize(id);
     if id.is_empty() {
         ProgressKeys {
-            primary: text_key(design),
+            primary: text_key(design, compat_color),
             legacy: None,
         }
     } else {
         ProgressKeys {
             primary: format!("id-{id}"),
-            legacy: legacy_key(text_key(design)),
+            legacy: legacy_key(text_key(design, compat_color)),
         }
     }
 }
@@ -70,8 +75,9 @@ fn legacy_key(text_key: String) -> Option<String> {
 }
 
 /// The key from the design's native text without metadata.
-fn text_key(design: &Design) -> String {
-    let file = design_to_file(design, None, &DesignExtras::default());
+fn text_key(design: &Design, compat_color: &CompatColorMemo) -> String {
+    let extras = DesignExtras::default();
+    let file = design_to_file_remembering(design, None, &extras, compat_color);
     match design_file::to_string(&file) {
         Ok(text) => format!("sha-{}", sha256_hex(text.as_bytes())),
         Err(error) => {
@@ -105,6 +111,38 @@ pub(super) fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pleochroma::optics::{
+        absorption::{AbsorptionBand, AbsorptionTensor},
+        materials::AbsorptionUnit,
+    };
+    use pleochroma_cut_core::{material::VariantChoice, templates::TEMPLATES};
+    use pleochroma_editor::EditorSession;
+
+    /// Fails when a key solves the variant's compatibility color again for
+    /// the same holder, or when sharing the memo changes a key.
+    #[test]
+    fn two_keys_of_one_design_solve_the_compatibility_color_once() {
+        let template = &TEMPLATES[0];
+        let spec = template.fresh_spec(template.default_material_selection());
+        let mut design = EditorSession::from_template(spec, 1).design;
+        design.material.name = Some("Sapphire".to_owned());
+        design.material = design.material.with_color_variant(Some(VariantChoice {
+            key: "user.keys".to_owned(),
+            label: "Key Test".to_owned(),
+            absorption: AbsorptionTensor::uniaxial(
+                vec![AbsorptionBand::new(580.0, 40.0, 0.4)],
+                vec![AbsorptionBand::new(450.0, 30.0, 0.1)],
+            ),
+            unit: AbsorptionUnit::PerMm,
+            reference_path_mm: 5.5,
+        }));
+        let shared = CompatColorMemo::default();
+
+        let first = keys_of("", &design, &shared);
+        assert_eq!(keys_of("", &design, &shared), first);
+        assert_eq!(shared.solves(), 1);
+        assert_eq!(keys_of("", &design, &CompatColorMemo::default()), first);
+    }
 
     #[test]
     fn sha256_matches_the_published_vectors() {

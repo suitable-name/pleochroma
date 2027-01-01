@@ -1,14 +1,16 @@
 import { Button, ScrollView } from "std-widgets.slint";
+import { TipBox } from "tip_box.slint";
 import { Theme } from "../theme.slint";
 import { EditorModel } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
 import { StaleBadge } from "stale_badge.slint";
-// `LibraryModel.copy_text` copies the details and shows the toast.
-import { LibraryModel } from "../models/library.slint";
 import { TouchButton } from "touch_button.slint";
+import { KitPopover } from "@pleochroma-kit/components/kit/menu.slint";
+import { HelpButton } from "help_button.slint";
+import { HelpTopics } from "../models/help.slint";
 
 // The Details popup of the editor status strip: every message the strip can show, in full.
-// The strip shows one message at a time (`EditorStatusStrip.strip_text` has the priority
+// The strip shows one message at a time (`EditorStatusStrip.message` has the priority
 // order). This popup is a snapshot of the current state, so nothing is unreachable.
 export component EditorLogPopup inherits PopupWindow {
     // Clicking outside the popup closes it, so no backdrop is needed.
@@ -20,63 +22,15 @@ export component EditorLogPopup inherits PopupWindow {
     // `EditorStatusStrip.window_height` sets it from the window height.
     in property <length> window_height: 900px;
 
-    // Grabs keyboard focus every time the popup opens so Escape works immediately.
-    // A monotonic counter (not a flag) so `changed` fires on every open, even
-    // when opened twice in a row. A property, not a function, because PopupWindow
-    // functions aren't reachable from the enclosing component.
-    in property <int> open_pulse: 0;
-    changed open_pulse => {
-        popup_focus.focus();
-    }
+    property <bool> has_deep_solve: EditorModel.deep_solve_running || EditorModel.deep_solve_status != "";
 
-    property <bool> has_deep_solve: EditorModel.deep_solve_running || EditorModel.deep_solve_status != "" || !EditorModel.deep_solve_available || EditorModel.deep_solve_hint != "";
+    // The Optimize status line is shown and counted like the Deep Solve one.
+    property <bool> has_optimize: EditorModel.optimize_running || EditorModel.optimize_status != "";
 
-    // Deep Solve status hoisted into property so section Text and log_text
-    // read the same value without duplicating the logic.
-    property <string> deep_solve_line: EditorModel.deep_solve_running
-        ? EditorModel.deep_solve_status
-        : (EditorModel.deep_solve_status != "" ? EditorModel.deep_solve_status : EditorModel.deep_solve_hint);
-
-    // Everything this popup currently shows, concatenated for the "Copy"
-    // button below -- a cutter can paste a solver failure or a Deep Solve
-    // verdict to ask for help without retyping it by hand. Mirrors
-    // `has_deep_solve`/`deep_solve_line` above section-for-section; the
-    // per-tier Deep Solve table and the manufacturability list are
-    // summarized by count rather than transcribed line-by-line (Slint's
-    // function bodies have no loop construct to walk either array).
-    function log_text() -> string {
-        return "Editor Details\n\n"
-            + (EditorModel.last_saved_path != "" ? ("Last saved to: " + EditorModel.last_saved_path + "\n\n") : "")
-            + (EditorModel.status_text != "" ? (EditorModel.status_text + "\n\n") : "")
-            + (root.has_deep_solve ? (root.deep_solve_line + "\n\n") : "")
-            + (EditorModel.deep_solve_tier_rows.length > 0 ? ("Deep Solve: " + EditorModel.deep_solve_tier_rows.length + (EditorModel.deep_solve_tier_rows.length == 1 ? " tier disagrees" : " tiers disagree") + " with the last solve.\n\n") : "")
-            + (EditorModel.manufacturability_warnings.length > 0 ? ("Manufacturability (" + EditorModel.manufacturability_warnings.length + (EditorModel.manufacturability_warnings.length == 1 ? " warning)" : " warnings)") + "\n\n") : "")
-            + (EditorModel.preform_fit_warning != "" ? ("Rough Fit: " + EditorModel.preform_fit_warning + "\n\n") : "")
-            + (EditorModel.material_suggestion_text != "" ? EditorModel.material_suggestion_text : "");
-    }
-
-    Rectangle {
-        background: Theme.popup-surface;
-        border-radius: Theme.radius-md;
-        border-width: 1px;
-        border-color: Theme.border-dialog;
-        drop-shadow-blur: 24px;
-        drop-shadow-color: Theme.modal-shadow;
-        drop-shadow-offset-y: 6px;
-        clip: true;
-
-        // Escape closes the popup from the keyboard. The popup takes focus
-        // as soon as it opens so Escape works immediately, with no click
-        // into the popup needed first.
-        popup_focus := FocusScope {
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    root.close();
-                    return accept;
-                }
-                reject
-            }
+    // The popover takes the focus as it opens, so Escape works with no click into it first.
+    KitPopover {
+        title: "Editor Details";
+        close => { root.close(); }
 
             outer := VerticalLayout {
                 padding: 16px;
@@ -87,8 +41,8 @@ export component EditorLogPopup inherits PopupWindow {
                     Text { text: "Editor Details"; font-size: 13px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
                     HorizontalLayout {
                         spacing: 6px;
-                        // Copies everything this popup shows (`log_text`) through
-                        // `LibraryModel.copy_text`, which shows its own toast.
+                        // Copies everything this popup shows. The text is built in Rust,
+                        // which also shows the toast.
                         Rectangle {
                             width: copy_label.preferred-width + 16px;
                             height: 24px;
@@ -100,7 +54,7 @@ export component EditorLogPopup inherits PopupWindow {
                             copy_touch := TouchButton {
                                 label: "Copy Details";
                                 hint: "Copy everything this window shows to the clipboard, to paste into a message.";
-                                clicked => { LibraryModel.copy_text(root.log_text()); }
+                                clicked => { EditorModel.copy_details(); }
                             }
                         }
                         Rectangle {
@@ -138,27 +92,34 @@ export component EditorLogPopup inherits PopupWindow {
                             status_row_t := Text { x: 14px; y: 0px; width: parent.width - 14px; text: EditorModel.status_text; font-size: 11px; font-weight: 600; color: EditorModel.status_is_problem ? Theme.accent-ruby : Theme.accent-emerald; wrap: word-wrap; }
                         }
 
-                        // Deep Solve status/hint line.
+                        // The line of a running or finished Deep Solve.
                         if root.has_deep_solve: VerticalLayout {
                             spacing: 4px;
+                            Text { text: "Deep Solve"; font-size: 11px; font-weight: 700; color: Theme.text-primary; }
                             Rectangle {
-                                height: deep_row_t.preferred-height;
+                                height: max(deep_row_t.preferred-height, 20px);
                                 Rectangle {
                                     x: 0px;
                                     y: 3px;
                                     width: 8px;
                                     height: 8px;
                                     border-radius: 4px;
-                                    background: EditorModel.deep_solve_running ? Theme.accent-amber : (EditorModel.deep_solve_status != "" ? (EditorModel.deep_solve_status_is_problem ? Theme.accent-ruby : Theme.accent-emerald) : Theme.text-muted);
+                                    background: EditorModel.deep_solve_running ? Theme.accent-amber : (EditorModel.deep_solve_status_is_problem ? Theme.accent-ruby : Theme.accent-emerald);
                                 }
                                 deep_row_t := Text {
                                     x: 14px;
                                     y: 0px;
-                                    width: parent.width - 14px;
-                                    text: root.deep_solve_line;
+                                    width: parent.width - 14px - 28px;
+                                    text: EditorModel.deep_solve_status;
                                     font-size: 11px;
-                                    color: EditorModel.deep_solve_running ? Theme.accent-amber : (EditorModel.deep_solve_status != "" ? (EditorModel.deep_solve_status_is_problem ? Theme.accent-ruby : Theme.accent-emerald) : Theme.text-muted);
+                                    color: EditorModel.deep_solve_running ? Theme.accent-amber : (EditorModel.deep_solve_status_is_problem ? Theme.accent-ruby : Theme.accent-emerald);
                                     wrap: word-wrap;
+                                }
+                                HelpButton {
+                                    x: parent.width - self.width;
+                                    y: 0px;
+                                    topic: HelpTopics.deep-solve;
+                                    hint: "Open the manual page on Deep Solve";
                                 }
                             }
                             // Marks a Deep Solve verdict computed for an older design. It
@@ -172,8 +133,9 @@ export component EditorLogPopup inherits PopupWindow {
 
                         // Optimize status line, shaped like the Deep Solve one. Its per-tier
                         // tables are in the Optimize tab of the inspector.
-                        if EditorModel.optimize_running || EditorModel.optimize_status != "": VerticalLayout {
+                        if root.has_optimize: VerticalLayout {
                             spacing: 4px;
+                            Text { text: "Optimize"; font-size: 11px; font-weight: 700; color: Theme.text-primary; }
                             Rectangle {
                                 height: opt_row_t.preferred-height;
                                 Rectangle {
@@ -271,11 +233,16 @@ export component EditorLogPopup inherits PopupWindow {
                                     hint: warn_clickable ? "Select the tier this warning is about." : "";
                                     clicked => {
                                         // Act first, close last: closing destroys this row.
-                                        EditorModel.show_tier(warn_tier, GuideModel.allows_tier_form(), GuideModel.allows_tier_table());
+                                        EditorModel.show_tier(warn_tier);
                                         root.close();
                                     }
                                 }
+                                // The button over it carries the same words.
                                 warn_text := Text {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    accessible-role: none;
                                     text: "- " + w;
                                     font-size: 10px;
                                     color: warn_clickable && warn_touch.has-hover ? Theme.accent-cyan : Theme.text-secondary;
@@ -297,8 +264,24 @@ export component EditorLogPopup inherits PopupWindow {
                             Text { text: EditorModel.material_suggestion_text; font-size: 11px; color: Theme.accent-cyan; wrap: word-wrap; }
                             HorizontalLayout {
                                 spacing: 8px;
-                                Button { text: "Set Material"; accessible-description: "Use the suggested material for this design. You can undo it."; enabled: GuideModel.allows_design_settings(); clicked => { EditorModel.material_suggestion_accept(EditorModel.material_suggestion_name); } }
-                                Button { text: "No Thanks"; accessible-description: "Ignore the suggested material."; clicked => { EditorModel.material_suggestion_dismiss(); } }
+                                apply_material_field_hint := TipBox {
+                                    hint: "Use the suggested material for this design. You can undo it.";
+                                    reason: GuideModel.allows_design_settings() ? "" : GuideModel.locked_hint;
+                                    Button {
+                                        text: "Set Material";
+                                        accessible-description: apply_material_field_hint.said;
+                                        enabled: GuideModel.allows_design_settings();
+                                        clicked => { EditorModel.material_suggestion_accept(EditorModel.material_suggestion_name); }
+                                    }
+                                }
+                                dismiss_material_field_hint := TipBox {
+                                    hint: "Ignore the suggested material.";
+                                    Button {
+                                        text: "No Thanks";
+                                        accessible-description: dismiss_material_field_hint.said;
+                                        clicked => { EditorModel.material_suggestion_dismiss(); }
+                                    }
+                                }
                             }
                         }
 
@@ -311,7 +294,7 @@ export component EditorLogPopup inherits PopupWindow {
                             Text { text: EditorModel.last_saved_path; font-size: 10px; color: Theme.text-secondary; wrap: word-wrap; }
                         }
 
-                        if EditorModel.status_text == "" && !root.has_deep_solve && EditorModel.manufacturability_warnings.length == 0 && EditorModel.preform_fit_warning == "" && EditorModel.material_suggestion_text == "": Text {
+                        if EditorModel.status_text == "" && !root.has_deep_solve && !root.has_optimize && EditorModel.manufacturability_warnings.length == 0 && EditorModel.preform_fit_warning == "" && EditorModel.material_suggestion_text == "" && EditorModel.deep_solve_tier_rows.length == 0: nothing_text := Text {
                             text: "Nothing to report.";
                             font-size: 11px;
                             color: Theme.text-muted;
@@ -319,6 +302,5 @@ export component EditorLogPopup inherits PopupWindow {
                     }
                 }
             }
-        }
     }
 }

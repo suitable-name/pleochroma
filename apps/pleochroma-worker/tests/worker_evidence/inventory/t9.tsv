@@ -1,0 +1,38 @@
+23224c0dc5ae61f1	T9	T9.1	peers-share-new-message-shapes	required	Every peer builds and reads the changed message shapes of net and keeps no private copy of a layout
+23224c0dc5ae61f1	T9	T9.1	old-protocol-peer-refused	required	Each peer has an older-protocol peer refused with the version error
+23224c0dc5ae61f1	T9	T9.1	encoding-matrix-covers-changes	required	The net encoding matrix test covers every changed message
+23224c0dc5ae61f1	T9	T9.1	docs-name-protocol-49	superseded	Version texts in docs and READMEs name protocol 49
+3d33f767089385df	T9	T9.2	desktop-pattern-score-sends-zones	required	The desktop remote pattern score of a zoned material equals the local one and differs from the unzoned base
+3d33f767089385df	T9	T9.2	desktop-tilt-sends-zones	required	The desktop remote tilt curves of a zoned material equal the local ones and differ from the unzoned base
+adac0c4303d55992	T9	T9.3	cadence-bound-is-one-constant	required	The cadence dialog and the emitter take the upper bound from one net constant
+adac0c4303d55992	T9	T9.3	largest-offered-cadence-ticks	required	A stream at the largest cadence the dialog offers ticks
+ca9a6ea8e55cb72a	T9	T9.4	scene-bounds-gate-inside-outside	required	Net scene validation bounds every value the worker divides, indexes or allocates by, tested at both sides
+ca9a6ea8e55cb72a	T9	T9.4	pattern-bounds-inside-outside	required	Net pattern message ranges accept a value just inside and refuse one just outside
+7dd12aff7c28d7e8	T9	T9.5	wire-lengths-bounded-before-alloc	required	A frame claiming one over a named length or count limit is refused without allocating that size
+7dd12aff7c28d7e8	T9	T9.5	adaptive-link-read-bounded	unconfirmed	Sizes read by the adaptive link are bounded before use, if reading both ends confirms the doubt
+c3190b6da27cc3ac	T9	T9.6	windows-helpers-run-by-full-path	required	icacls and whoami are started by their full path under the system directory
+c3190b6da27cc3ac	T9	T9.6	key-write-is-atomic	required	A crash before the rename leaves the old key file whole and the directory is synced after it
+c3190b6da27cc3ac	T9	T9.6	label-sanitizer-single-definition	required	One sanitizer removes control characters, path separators and over-long input for every label writer and reader
+2932c5ccc6276027	T9	T9.7	net-files-have-no-lint-attribute	required	The listed net files carry no lint attribute and the rules test fails on one
+2932c5ccc6276027	T9	T9.7	admin-protocol-docs-pinned	required	The doc comments of admin/protocol.rs state current behaviour and are pinned by a net test
+2932c5ccc6276027	T9	T9.7	admin-permissions-docs-pinned	required	The doc comments of admin/permissions.rs state current behaviour and are pinned by a net test
+2932c5ccc6276027	T9	T9.7	stream-types-docs-pinned	required	The doc comments of messages/stream/types.rs state current behaviour and are pinned by a net test
+2932c5ccc6276027	T9	T9.7	scene-docs-pinned	required	The doc comments of scene/mod.rs state current behaviour and are pinned by a net test
+2932c5ccc6276027	T9	T9.7	tilt-docs-pinned	required	The doc comments of messages/tilt.rs state current behaviour and are pinned by a net test
+2932c5ccc6276027	T9	T9.7	admin-validate-docs-pinned	required	The doc comments of admin/validate.rs state current behaviour and are pinned by a net test
+2932c5ccc6276027	T9	T9.7	encoding-matrix-docs-pinned	required	The doc comments of messages/encoding_matrix.rs state current behaviour and are pinned by a net test
+58135dbcc5b5a3c2	T9	T9.8	oversize-batch-refused-by-client	unconfirmed	A batch too large for the control frame is refused by the client with the numbers
+58135dbcc5b5a3c2	T9	T9.8	oversize-frame-error-names-limit	unconfirmed	The server answers an over-size control frame with an error naming the limit from one net constant
+03323223c4360772	T9	T9.9	removed-lane-thread-ends	required	A lane removed from the dispatch pool ends and is joined
+03323223c4360772	T9	T9.9	deferred-chunk-traced-once	required	A deferred chunk returns to the cursor and is traced exactly once
+03323223c4360772	T9	T9.9	wants-lanes-false-when-cursor-empty	required	wants_lanes on the pool handle turns false when the cursor is empty
+a4b0a4e3b1707424	T9	T9.10	frosting-write-rolls-back	required	A failure in the second frosting statement leaves the row unchanged
+a4b0a4e3b1707424	T9	T9.10	frosting-write-moves-updated-at	required	A successful frosting write moves updated_at
+d742d895a67994b6	T9	T9.11	renderer-and-vault-attrs-removed	required	The tonemap and vault search files carry no lint attribute and the rules test fails on one
+d742d895a67994b6	T9	T9.11	renderer-tonemap-behaviour-pinned	required	The tonemap output under the removed lint attribute is pinned by a named test
+d742d895a67994b6	T9	T9.11	vault-search-order-behaviour-pinned	required	The vault search order under the removed lint attribute is pinned by a named test
+d742d895a67994b6	T9	T9.11	ui-kit-theme-spells-color	required	The ui-kit theme comments spell color and the rules test checks the file
+d742d895a67994b6	T9	T9.11	desktop-beam-message-spells-color	superseded	The desktop beam tiles user message spells color
+98180a8532a2e02e	T9	T9.12	gpu-driver-texts-match-worker	required	The gpu_driver texts about the worker match the worker code and are pinned by a test
+98180a8532a2e02e	T9	T9.12	update-crate-text-matches-worker	required	The update crate text about the worker matches the worker code and is pinned by a test
+98180a8532a2e02e	T9	T9.12	manual-window-page-matches-worker	required	The coordinator window manual page matches the worker code and is pinned by a test

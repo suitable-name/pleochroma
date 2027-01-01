@@ -8,6 +8,7 @@ use crate::{
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
 
+/// A preform with a size that is not a finite number above zero is refused.
 #[test]
 fn a_preform_with_an_unusable_size_is_refused_and_leaves_the_design_alone() {
     let mut design = fresh_design();
@@ -21,6 +22,7 @@ fn a_preform_with_an_unusable_size_is_refused_and_leaves_the_design_alone() {
     }
 }
 
+/// `Edit::SetTierTarget` refuses a target value that is not a finite number above zero.
 #[test]
 fn a_tier_target_that_cannot_be_aimed_at_is_refused() {
     let mut design = fresh_design();
@@ -55,6 +57,7 @@ fn a_tier_target_that_cannot_be_aimed_at_is_refused() {
         .expect("a positive finite target applies");
 }
 
+/// Every refusal carries its cause, and each cause reads differently.
 #[test]
 fn a_refusal_says_its_cause() {
     let mut design = fresh_design();
@@ -83,7 +86,13 @@ fn a_refusal_says_its_cause() {
     .collect();
     assert_eq!(
         texts[0],
-        "tier index 2 out of range (schedule has 3 tier(s))"
+        "tier index 2 out of range (the design has 3 tier(s))"
+    );
+    assert_eq!(
+        EditError::at(5, 3)
+            .because(EditRefusal::InconsistentSchedule)
+            .to_string(),
+        "the replacement design does not hold together (refused at position 5)"
     );
     for (i, text) in texts.iter().enumerate() {
         assert!(texts[..i].iter().all(|earlier| earlier != text), "{text}");
@@ -159,6 +168,8 @@ fn concave_and_gear_refusals_name_their_own_cause() {
     assert_eq!(gearless.reason, EditRefusal::InvalidGear);
 }
 
+/// A replaced tier drops the frosting and surface facet positions its new indices no
+/// longer name (the gear position is the position 0), and undo restores them.
 #[test]
 fn replacing_a_tier_drops_the_facets_its_new_indices_no_longer_name() {
     let mut design = fresh_design();

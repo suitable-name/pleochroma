@@ -2,7 +2,7 @@
 // `renderer::path_cache::shade::Shader::complete_residual` and `shade::is_covered`.
 //
 // Not a standalone module. `renderer::gpu::path_cache::source::completion_variant` patches the
-// megakernel unit and appends `shaders/path_cache/phase_b.wgsl`, `shaders/beam/branch_sig.wgsl` and
+// megakernel unit and appends `shaders/path_cache/phase_b.wgsl`, `shaders/path_cache/branch_sig.wgsl` and
 // this file. The patched `transport_main` then traces one fired sample of phase B's list per
 // invocation, with the megakernel's ray generation, bounce loop and finalize:
 //   - the dispatch covers the fired entries of the chunk (`pcc_fired_total`);
@@ -78,24 +78,21 @@ fn pcc_covered(px: PcbPixel, position: u32, lambda_hero: f32, escaped: bool) -> 
 // plus `traced / p`.
 fn pcc_finalize(
     idx: u32,
-    lambdas: array<f32, 8>,
-    radiance: ptr<function, array<f32, 8>>,
-    split_radiance: array<f32, 8>,
-    path_pdf: array<f32, 8>,
-    compat: array<u32, 8>,
     path_escaped: bool,
     nee_xyz: vec3<f32>,
 ) {
     let item = pcb_fired.items[idx];
     let slot = item.w * 3u;
     let kept = vec3<f32>(out_xyz[slot], out_xyz[slot + 1u], out_xyz[slot + 2u]);
-    transport_finalize_ray(item.w, lambdas, radiance, split_radiance, path_pdf, compat, path_escaped, nee_xyz);
+    // Phase B wrote 0 into the tuple's lost word; the traced path writes its own count.
+    CRYSTAL_TAIL_TUPLES = params.num_pixels * camera.num_samples;
+    transport_finalize_ray(item.w, path_escaped, nee_xyz);
     let traced = vec3<f32>(out_xyz[slot], out_xyz[slot + 1u], out_xyz[slot + 2u]);
     let px = pcb_locate(pcb_pixels[item.x]);
     let position = px.first_position + item.z;
     let probability = min(pcb_position_residual(px.residuals, position) * PCB_RESIDUAL_FIRE_GAIN, 1.0);
     var completion = vec3<f32>(0.0, 0.0, 0.0);
-    if (probability > 0.0 && !pcc_covered(px, position, lambdas[0], path_escaped)) {
+    if (probability > 0.0 && !pcc_covered(px, position, RAY_LAMBDAS[0], path_escaped)) {
         completion = traced / probability;
     }
     let total = kept + completion;

@@ -5,7 +5,7 @@ use super::{
     PatternAxis, PatternCodecError, PatternColor, PatternError, PatternInvalid, PatternZone,
     TemplateId, ZoneColor, ZoneProblem, apply_color_pattern, bands_from_rows, decode_pattern,
     encode_pattern, rows_from_bands, template,
-    test_support::{OTHER_ROWS, filled_with},
+    test_support::{MIXED_ROWS as ROWS, OTHER_ROWS, filled_mixed as filled},
 };
 use crate::rough_plan::zoned_plan::{decode_zoned, encode_zoned, resolve_relative};
 use glam::DVec3;
@@ -14,18 +14,6 @@ use pleochroma::optics::{
     materials::{GemMaterial, variants::MAX_VARIANT_BANDS},
     zoning::{MAX_ZONES, ZoneKernel, ZoneShape},
 };
-
-/// Seven-band style rows: two energy bands (width above 500) and one wavelength band.
-const ROWS: [[f32; 3]; 3] = [
-    [480.0, 2100.0, 0.22],
-    [560.0, 1500.0, 0.11],
-    [620.0, 38.0, 0.05],
-];
-
-/// Gives every unsolved color of `pattern` the rows `ROWS`.
-fn filled(pattern: ColorPattern) -> ColorPattern {
-    filled_with(pattern, &ROWS)
-}
 
 fn zone_count(id: TemplateId) -> usize {
     match id {
@@ -333,6 +321,7 @@ fn an_unsolved_second_color_is_refused() {
     ));
 }
 
+/// The way back compares zone names, shape kinds and the axis, not only the zone count.
 #[test]
 fn relative_geometry_scaled_to_a_width_equals_the_millimeter_form() {
     let width = 6.5;
@@ -409,6 +398,8 @@ fn converting_to_millimeters_and_back_gives_the_same_pattern() {
     }
 }
 
+/// Converting between the relative and the millimeter form scales the translation of an
+/// imported frame like the zone geometry.
 #[test]
 fn an_imported_frames_translation_scales_with_the_zones() {
     let mut relative = filled(template(TemplateId::Split, PatternAxis::TABLE_NORMAL));
@@ -433,6 +424,8 @@ fn an_imported_frames_translation_scales_with_the_zones() {
     assert_eq!(fixed.to_zoned().expect("valid"), Some(resolved));
 }
 
+/// The outer layers of a Tricolor are half spaces, so a stone longer than twice its width
+/// shows no band of the middle color at its tips.
 #[test]
 fn the_outer_layers_of_a_tricolor_run_to_the_tips_of_a_long_stone() {
     let width = 6.0;
@@ -452,6 +445,8 @@ fn the_outer_layers_of_a_tricolor_run_to_the_tips_of_a_long_stone() {
     assert_eq!(at(-0.2), 2);
 }
 
+/// A picked color holds at most `MAX_VARIANT_BANDS` rows; the codec and the application
+/// refuse more (the count of rows is the mechanism, not a timing).
 #[test]
 fn a_color_with_too_many_band_rows_is_refused() {
     let mut pattern = filled(template(TemplateId::Split, PatternAxis::TABLE_NORMAL));

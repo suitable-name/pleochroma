@@ -16,10 +16,10 @@ use std::{collections::BTreeSet, fmt};
 
 use glam::{DQuat, DVec3};
 use pleochroma::optics::zoning::{
-    MAX_ZONES, Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption, ZoningError,
+    MAX_ZONES, Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption, ZoningError, axis_reference,
 };
 
-use super::geometry::{angle_in, axis_reference};
+use super::geometry::angle_in;
 
 /// One editable (and lockable) parameter of a zone shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -107,12 +107,23 @@ pub enum ZoneEdit {
         /// The new value (mm, radians, or the side count).
         value: f64,
     },
-    /// Sets the normal / axis direction (normalised on the way in).
+    /// Sets the normal / axis direction (normalised on the way in). A plane keeps its offset,
+    /// so it turns about the origin of the frame; `TurnPlane` turns it about a point.
     SetDirection {
         /// The zone index (1..).
         zone: usize,
         /// The direction; it must be finite and not zero.
         direction: DVec3,
+    },
+    /// Turns the plane of a half space, or both planes of a slab, so that the normal is
+    /// `direction`; `about` keeps its distance to each plane, so a point on a plane stays on it.
+    TurnPlane {
+        /// The zone index (1..).
+        zone: usize,
+        /// The new normal; it must be finite and not zero (normalised on the way in).
+        direction: DVec3,
+        /// The point the plane turns about, mm.
+        about: DVec3,
     },
     /// Sets the axis point.
     SetAxisPoint {
@@ -312,13 +323,7 @@ pub(super) fn set_parameter_value(
             if !(0.0..=1000.0).contains(&rounded) {
                 return false;
             }
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "rounded is checked to lie in 0.0..=1000.0 just above"
-            )]
-            let sides = rounded as u32;
-            *n_sides = sides;
+            *n_sides = pleochroma::cast::f64_to_u32(rounded);
         }
         (ZoneShape::Sector { angle_from, .. }, ZoneParameter::AngleFrom) => *angle_from = value,
         (ZoneShape::Sector { angle_to, .. }, ZoneParameter::AngleTo) => *angle_to = value,
@@ -382,15 +387,19 @@ fn carried_turn(old: DVec3, new: DVec3) -> f64 {
 /// angles and a prism's phase in the new reference, so that the zone is turned with its axis
 /// and does not jump when the reference direction switches seed. A parameter that is locked
 /// (`is_locked`) keeps its number.
+///
+/// `old` and `new` are unit directions (the caller normalised them, a non-finite direction was
+/// refused before). A turn that is nevertheless not a number is refused with
+/// [`ZoneEditError::NotFinite`], never skipped.
 fn carry_angles(
     shape: &mut ZoneShape,
     old: DVec3,
     new: DVec3,
     is_locked: impl Fn(ZoneParameter) -> bool,
-) {
+) -> Result<(), ZoneEditError> {
     let turn = carried_turn(old, new);
     if !turn.is_finite() {
-        return;
+        return Err(ZoneEditError::NotFinite);
     }
     match shape {
         ZoneShape::Sector {
@@ -410,6 +419,7 @@ fn carry_angles(
         }
         _ => {}
     }
+    Ok(())
 }
 
 const fn set_axis_point(shape: &mut ZoneShape, point: DVec3) -> bool {
@@ -422,6 +432,76 @@ const fn set_axis_point(shape: &mut ZoneShape, point: DVec3) -> bool {
         }
         _ => false,
     }
+}
+
+/// The work of [`ZoneEdit::TurnPlane`].
+fn turn_plane(
+    out: &mut ZonedAbsorption,
+    locks: &ZoneLocks,
+    zone: usize,
+    direction: DVec3,
+    about: DVec3,
+) -> Result<(), ZoneEditError> {
+    let Some(unit) = direction.try_normalize().filter(|d| d.is_finite()) else {
+        return Err(ZoneEditError::NotFinite);
+    };
+    if !about.is_finite() {
+        return Err(ZoneEditError::NotFinite);
+    }
+    check_unlocked(locks, zone, ZoneParameter::Direction)?;
+    match &mut zone_mut(out, zone)?.shape {
+        ZoneShape::HalfSpace { normal, offset } => {
+            check_unlocked(locks, zone, ZoneParameter::Offset)?;
+            *offset += about.dot(unit) - about.dot(*normal);
+            *normal = unit;
+        }
+        ZoneShape::Slab {
+            normal,
+            offset_min,
+            offset_max,
+        } => {
+            check_unlocked(locks, zone, ZoneParameter::OffsetMin)?;
+            check_unlocked(locks, zone, ZoneParameter::OffsetMax)?;
+            let shift = about.dot(unit) - about.dot(*normal);
+            *offset_min += shift;
+            *offset_max += shift;
+            *normal = unit;
+        }
+        _ => {
+            return Err(ZoneEditError::NoSuchParameter {
+                zone,
+                parameter: ZoneParameter::Offset,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The work of [`ZoneEdit::SetDirection`].
+fn turn_axis(
+    out: &mut ZonedAbsorption,
+    locks: &ZoneLocks,
+    zone: usize,
+    direction: DVec3,
+) -> Result<(), ZoneEditError> {
+    let Some(unit) = direction.try_normalize().filter(|d| d.is_finite()) else {
+        return Err(ZoneEditError::NotFinite);
+    };
+    check_unlocked(locks, zone, ZoneParameter::Direction)?;
+    let target = zone_mut(out, zone)?;
+    let old = direction_of(&target.shape);
+    if !set_direction(&mut target.shape, unit) {
+        return Err(ZoneEditError::NoSuchParameter {
+            zone,
+            parameter: ZoneParameter::Direction,
+        });
+    }
+    if let Some(old) = old.and_then(DVec3::try_normalize) {
+        carry_angles(&mut target.shape, old, unit, |parameter| {
+            locks.is_locked(zone, parameter)
+        })?;
+    }
+    Ok(())
 }
 
 /// The parameters of a shape that can be locked and refined by hand.
@@ -631,25 +711,12 @@ fn set_value(
                 });
             }
         }
-        ZoneEdit::SetDirection { zone, direction } => {
-            let Some(unit) = direction.try_normalize().filter(|d| d.is_finite()) else {
-                return Err(ZoneEditError::NotFinite);
-            };
-            check_unlocked(locks, *zone, ZoneParameter::Direction)?;
-            let target = zone_mut(out, *zone)?;
-            let old = direction_of(&target.shape);
-            if !set_direction(&mut target.shape, unit) {
-                return Err(ZoneEditError::NoSuchParameter {
-                    zone: *zone,
-                    parameter: ZoneParameter::Direction,
-                });
-            }
-            if let Some(old) = old.and_then(DVec3::try_normalize) {
-                carry_angles(&mut target.shape, old, unit, |parameter| {
-                    locks.is_locked(*zone, parameter)
-                });
-            }
-        }
+        ZoneEdit::SetDirection { zone, direction } => turn_axis(out, locks, *zone, *direction)?,
+        ZoneEdit::TurnPlane {
+            zone,
+            direction,
+            about,
+        } => turn_plane(out, locks, *zone, *direction, *about)?,
         ZoneEdit::SetAxisPoint { zone, point } => {
             if !point.is_finite() {
                 return Err(ZoneEditError::NotFinite);

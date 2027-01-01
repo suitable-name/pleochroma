@@ -22,19 +22,18 @@
 //!
 //! Asking for several candidates ([`OptimizeOptions::keep_candidates`]) adds one `Full`
 //! scoring per extra candidate, once, at the end. The search loop itself pays only for the
-//! bookkeeping of its pool (a clone of every accepted state that beats the start's `Fast`
-//! score). A run whose states fail the `Full` gate scores up to
+//! bookkeeping of its pool (a clone of every accepted state the pool keeps, whatever its
+//! `Fast` score says against the start's). A run whose states fail the `Full` gate scores up to
 //! [`OptimizeOptions::pool_capacity`] states before it reports no change. A run whose states
 //! pass never scores more than it keeps. The girdle guard
 //! ([`OptimizeOptions::min_girdle_fraction`]) adds a `measure_solid` and a walk over the
 //! girdle walls per candidate that closes.
 //!
-//! # Which tiers are free (never moves a pinned facet)
+//! # Which tiers are free by default
 //!
-//! [`free_tier_indices`] returns every tier index whose current constraint is *not*
-//! [`pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference`] -- a
-//! `ScaleReference` tier's mast is never solver-derived, so its plane should never
-//! be an optimizer-derived guess either. Import pins every tier to `ScaleReference`
+//! [`free_tier_indices`] lists independent variable angles with meet-derived depths.
+//! A target or an explicit mast makes the tier anchored. Import pins every tier to
+//! `ScaleReference`
 //! (see [`crate::design::Design::from_asc_schedule`]), so a design fresh off the
 //! catalogue has **zero** free tiers until the user adopts one back to its real meet
 //! constraint via [`crate::edit::Edit::SetConstraint`]; this optimizer cannot
@@ -66,11 +65,13 @@
 //!
 //! With [`OptimizeOptions::vary_anchored`] on, pinned tiers with authorized hinges can
 //! supply angle and depth variables. Horizontal pinned depths and relation-follower
-//! depths can also participate, while follower angles remain relation-owned. Explicit
-//! dimensional targets, unselected tiers and vertical girdle depths remain locked.
+//! depths can also participate, while follower angles remain relation-owned.
+//! Target tiers can turn without a hinge. The target resolves the depth again.
+//! Unselected tiers and vertical girdle depths remain locked.
 //! Hinges seed local proposals; bounded coupled projection preserves the complete
 //! original junction network rather than fixing just one point per moving plane.
-//! A common axial-affine family proposes coordinated motion before coordinate steps.
+//! A common axial-affine family proposes coordinated motion before coordinate steps: each
+//! sweep tries it both ways, by the step and by twice it, and takes the best.
 //! Every accepted state is re-solved and checked against all original supports, live
 //! surfaces, protected edges and cyclic boundary order. Separate hard shape limits
 //! constrain Optimize and the more conservative Retarget policy.
@@ -108,19 +109,21 @@
 //!
 //! # Face-up tone
 //!
-//! The objective has a fifth, optional term: the colour the stone shows face-up
+//! The objective has a fifth, optional term: the color the stone shows face-up
 //! ([`FaceUpTone`]: CIELAB `L*`, chroma, hue and an sRGB swatch of the returned light),
 //! with a goal ([`ToneGoal`]: lighter or deeper) at [`ObjectiveWeights::tone_weight`].
 //! Weight `0` (the default) measures nothing for this term and leaves every score unchanged.
-//! At `Fast` the tone comes from the same trace as the components; at `Full` it costs one
-//! more table-up trace. Every `Full` scoring (the start, the end point, each alternative)
+//! At `Fast` the tone comes from the same trace as the components where the tone lighting is
+//! the standard's preset, and from a second screening trace under another one; at `Full` it
+//! costs one more table-up trace under every preset. Every `Full` scoring (the start, the end point, each alternative)
 //! reports the tone whether it is weighted or not.
 //!
 //! The tone is the table-up pose, under [`OptimizeConfig::lighting`]'s own light and
 //! white point (a UV lamp has no visible white and falls back to D65). The stone size enters
 //! through [`pleochroma::optics::materials::GemMaterial::absorption_path_scale`]; the caller
-//! sizes the material (`sized_material_for_optimize` in `pleochroma-editor`).
-//! [`OptimizeResult::lighting`] records the preset a run scored under.
+//! sizes the material (`prepare_optimize_material` in `pleochroma-editor`).
+//! [`OptimizeResult::lighting`] records the lighting the run toned under. It moves the tone
+//! alone: every rating is under the standard.
 //!
 //! # Where the compute runs, and why not remote
 //!
@@ -179,9 +182,12 @@
 //! than the starting design does. See `candidate::manufacturability_regressed`.
 //!
 //! The concave tool checks (a tool that misses the stone, breaks through, removes a meet,
-//! overlaps another, leaves a sliver) are outside this gate: the candidate path never runs
-//! them. A concave design is held to one thing instead: when the starting design's carved
-//! stone closes, so must every candidate's, or it is rejected.
+//! overlaps another, leaves a sliver, removes a hull vertex or is enclosed) cost many mesh
+//! builds, so the candidate path of the search does not run them. Every state a run can
+//! return passes them once, in the final `Full` gate: it is refused when any of these
+//! warnings outnumbers the starting design's. A concave design is also held to its carve:
+//! when the starting design's carved stone closes, so must every candidate's, or it is
+//! rejected.
 //!
 //! # `History` remains the sole mutator
 //!
@@ -253,9 +259,9 @@
 //!    fallbacks).
 //!
 //! Cost rule: [`effective_starts`] caps the starts at the coordinate budget divided by
-//! `8 * free`, so each start gets at least `8 * free` evaluations: a little under four
-//! sweeps, since a sweep costs `2 * free + 2` evaluations (the two axial tries and one pair
-//! per free tier). A large, slow design therefore degrades to one start on its own, and
+//! `8 * free`, so each start gets at least `8 * free` evaluations: fewer than four
+//! sweeps, since a sweep costs `2 * free + 4` evaluations (the four axial stretches and one
+//! pair per free tier). A large, slow design therefore degrades to one start on its own, and
 //! `starts <= 1` is bit for bit the single-start search.
 //!
 //! Determinism: per-start budgets, seeds and start points are fixed before a wave
@@ -303,7 +309,7 @@ pub mod look;
 mod materialize;
 mod multistart;
 pub use materialize::{MaterializeError, materialize_preserved_changes};
-mod objective;
+pub(crate) mod objective;
 pub(crate) mod options;
 mod pattern_term;
 mod polish;
@@ -313,13 +319,17 @@ mod provenance;
 pub use provenance::{
     OptimizationProvenance, authoring_identity, materialize_candidate, materialize_outcome,
 };
+#[cfg(test)]
+mod aligned_short_tests;
 mod scored_stone;
 mod search;
 mod space;
 #[cfg(test)]
 mod tests;
 
-pub use apply::{apply_optimize_candidate, apply_optimize_outcome, apply_optimize_result};
+pub use apply::{
+    apply_optimize_candidate, apply_optimize_outcome, apply_optimize_result, optimize_label,
+};
 pub use candidate::{
     FinishedScore, MAX_SAFE_CANDIDATE_ANGLE_DEG, ScoringSetup, angle_is_variable,
     free_tier_indices, free_tier_indices_with, score_finished_design,
@@ -331,9 +341,8 @@ pub use look::{
 pub use objective::{
     CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW, CANONICAL_LIGHTING_PRESET, ObjectiveComponents,
     ObjectiveFidelity, ObjectiveWeights, ToneGoal, canonical_environment, display_score,
-    evaluate_objective, evaluate_objective_finished_under,
-    evaluate_objective_finished_under_threaded, evaluate_objective_under,
-    evaluate_objective_with_tone_finished_under_threaded,
+    evaluate_objective, evaluate_objective_finished, evaluate_objective_finished_threaded,
+    evaluate_objective_with_observed_tone_finished_threaded,
 };
 pub use options::{
     MastChange, OptimizeCandidate, OptimizeOptions, OptimizeResult, PatternGoal, PatternTerm,

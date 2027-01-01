@@ -38,18 +38,18 @@ fit_record = "docs/color_variants/fit_records/diamond.md#cape-yellow"
   [variant.absorption]
   pleochroic = false
   o_ray = [
-      { center_nm = 415.2, width_nm = 120, peak = 0.1, shape = "energy" },
-      { center_nm = 385, width_nm = 1000, peak = 0.04, shape = "energy" },
-      { center_nm = 478, width_nm = 150, peak = 0.045, shape = "energy" },
-      { center_nm = 450, width_nm = 1100, peak = 0.0375, shape = "energy" },
-      { center_nm = 330, width_nm = 3500, peak = 0.06, shape = "energy" },
+      { center_nm = 415.2, width_nm = 120.0, peak = 0.1, shape = "energy" },
+      { center_nm = 385.0, width_nm = 1000.0, peak = 0.04, shape = "energy" },
+      { center_nm = 478.0, width_nm = 150.0, peak = 0.045, shape = "energy" },
+      { center_nm = 450.0, width_nm = 1100.0, peak = 0.0375, shape = "energy" },
+      { center_nm = 330.0, width_nm = 3500.0, peak = 0.06, shape = "energy" },
   ]
   e_ray = [
-      { center_nm = 415.2, width_nm = 120, peak = 0.1, shape = "energy" },
-      { center_nm = 385, width_nm = 1000, peak = 0.04, shape = "energy" },
-      { center_nm = 478, width_nm = 150, peak = 0.045, shape = "energy" },
-      { center_nm = 450, width_nm = 1100, peak = 0.0375, shape = "energy" },
-      { center_nm = 330, width_nm = 3500, peak = 0.06, shape = "energy" },
+      { center_nm = 415.2, width_nm = 120.0, peak = 0.1, shape = "energy" },
+      { center_nm = 385.0, width_nm = 1000.0, peak = 0.04, shape = "energy" },
+      { center_nm = 478.0, width_nm = 150.0, peak = 0.045, shape = "energy" },
+      { center_nm = 450.0, width_nm = 1100.0, peak = 0.0375, shape = "energy" },
+      { center_nm = 330.0, width_nm = 3500.0, peak = 0.06, shape = "energy" },
   ]
 
 # Diamond, Canary.
@@ -75,18 +75,18 @@ fit_record = "docs/color_variants/fit_records/diamond.md#canary"
   [variant.absorption]
   pleochroic = false
   o_ray = [
-      { center_nm = 270, width_nm = 2743, peak = 4.276, shape = "energy" },
-      { center_nm = 340, width_nm = 2500, peak = 1.77796, shape = "energy" },
-      { center_nm = 400, width_nm = 1800, peak = 0.400617, shape = "energy" },
-      { center_nm = 460, width_nm = 1500, peak = 0.0882254, shape = "energy" },
-      { center_nm = 530, width_nm = 1200, peak = 0.0328678, shape = "energy" },
+      { center_nm = 270.0, width_nm = 2743.0, peak = 4.276, shape = "energy" },
+      { center_nm = 340.0, width_nm = 2500.0, peak = 1.77796, shape = "energy" },
+      { center_nm = 400.0, width_nm = 1800.0, peak = 0.400617, shape = "energy" },
+      { center_nm = 460.0, width_nm = 1500.0, peak = 0.0882254, shape = "energy" },
+      { center_nm = 530.0, width_nm = 1200.0, peak = 0.0328678, shape = "energy" },
   ]
   e_ray = [
-      { center_nm = 270, width_nm = 2743, peak = 4.276, shape = "energy" },
-      { center_nm = 340, width_nm = 2500, peak = 1.77796, shape = "energy" },
-      { center_nm = 400, width_nm = 1800, peak = 0.400617, shape = "energy" },
-      { center_nm = 460, width_nm = 1500, peak = 0.0882254, shape = "energy" },
-      { center_nm = 530, width_nm = 1200, peak = 0.0328678, shape = "energy" },
+      { center_nm = 270.0, width_nm = 2743.0, peak = 4.276, shape = "energy" },
+      { center_nm = 340.0, width_nm = 2500.0, peak = 1.77796, shape = "energy" },
+      { center_nm = 400.0, width_nm = 1800.0, peak = 0.400617, shape = "energy" },
+      { center_nm = 460.0, width_nm = 1500.0, peak = 0.0882254, shape = "energy" },
+      { center_nm = 530.0, width_nm = 1200.0, peak = 0.0328678, shape = "energy" },
   ]
 
 # Diamond, Brown.
@@ -115,15 +115,15 @@ fit_record = "docs/color_variants/fit_records/diamond.md#brown"
       { center_nm = 284.706, width_nm = 4886.15, peak = 0.317547, shape = "energy" },
       { center_nm = 385.821, width_nm = 4546.68, peak = 0.0645945, shape = "energy" },
       { center_nm = 496.754, width_nm = 5967.27, peak = 0.033799, shape = "energy" },
-      { center_nm = 360, width_nm = 3425, peak = 0.4239, shape = "energy" },
-      { center_nm = 510, width_nm = 3425, peak = 0.1413, shape = "energy" },
+      { center_nm = 360.0, width_nm = 3425.0, peak = 0.4239, shape = "energy" },
+      { center_nm = 510.0, width_nm = 3425.0, peak = 0.1413, shape = "energy" },
   ]
   e_ray = [
       { center_nm = 284.706, width_nm = 4886.15, peak = 0.317547, shape = "energy" },
       { center_nm = 385.821, width_nm = 4546.68, peak = 0.0645945, shape = "energy" },
       { center_nm = 496.754, width_nm = 5967.27, peak = 0.033799, shape = "energy" },
-      { center_nm = 360, width_nm = 3425, peak = 0.4239, shape = "energy" },
-      { center_nm = 510, width_nm = 3425, peak = 0.1413, shape = "energy" },
+      { center_nm = 360.0, width_nm = 3425.0, peak = 0.4239, shape = "energy" },
+      { center_nm = 510.0, width_nm = 3425.0, peak = 0.1413, shape = "energy" },
   ]
 
 # Diamond, Pink.
@@ -149,22 +149,22 @@ fit_record = "docs/color_variants/fit_records/diamond.md#pink"
   [variant.absorption]
   pleochroic = false
   o_ray = [
-      { center_nm = 548, width_nm = 876.74, peak = 0.1246, shape = "energy" },
-      { center_nm = 390, width_nm = 1200, peak = 0.01869, shape = "energy" },
-      { center_nm = 415.2, width_nm = 120, peak = 0.06, shape = "energy" },
-      { center_nm = 385, width_nm = 1000, peak = 0.024, shape = "energy" },
-      { center_nm = 478, width_nm = 150, peak = 0.027, shape = "energy" },
-      { center_nm = 450, width_nm = 1100, peak = 0.0225, shape = "energy" },
-      { center_nm = 330, width_nm = 3500, peak = 0.036, shape = "energy" },
+      { center_nm = 548.0, width_nm = 876.74, peak = 0.1246, shape = "energy" },
+      { center_nm = 390.0, width_nm = 1200.0, peak = 0.01869, shape = "energy" },
+      { center_nm = 415.2, width_nm = 120.0, peak = 0.06, shape = "energy" },
+      { center_nm = 385.0, width_nm = 1000.0, peak = 0.024, shape = "energy" },
+      { center_nm = 478.0, width_nm = 150.0, peak = 0.027, shape = "energy" },
+      { center_nm = 450.0, width_nm = 1100.0, peak = 0.0225, shape = "energy" },
+      { center_nm = 330.0, width_nm = 3500.0, peak = 0.036, shape = "energy" },
   ]
   e_ray = [
-      { center_nm = 548, width_nm = 876.74, peak = 0.1246, shape = "energy" },
-      { center_nm = 390, width_nm = 1200, peak = 0.01869, shape = "energy" },
-      { center_nm = 415.2, width_nm = 120, peak = 0.06, shape = "energy" },
-      { center_nm = 385, width_nm = 1000, peak = 0.024, shape = "energy" },
-      { center_nm = 478, width_nm = 150, peak = 0.027, shape = "energy" },
-      { center_nm = 450, width_nm = 1100, peak = 0.0225, shape = "energy" },
-      { center_nm = 330, width_nm = 3500, peak = 0.036, shape = "energy" },
+      { center_nm = 548.0, width_nm = 876.74, peak = 0.1246, shape = "energy" },
+      { center_nm = 390.0, width_nm = 1200.0, peak = 0.01869, shape = "energy" },
+      { center_nm = 415.2, width_nm = 120.0, peak = 0.06, shape = "energy" },
+      { center_nm = 385.0, width_nm = 1000.0, peak = 0.024, shape = "energy" },
+      { center_nm = 478.0, width_nm = 150.0, peak = 0.027, shape = "energy" },
+      { center_nm = 450.0, width_nm = 1100.0, peak = 0.0225, shape = "energy" },
+      { center_nm = 330.0, width_nm = 3500.0, peak = 0.036, shape = "energy" },
   ]
 
 # Diamond, Purple-Pink.
@@ -189,12 +189,12 @@ fit_record = "docs/color_variants/fit_records/diamond.md#purple-pink"
   [variant.absorption]
   pleochroic = false
   o_ray = [
-      { center_nm = 556, width_nm = 1442.39, peak = 0.1006, shape = "energy" },
-      { center_nm = 390, width_nm = 1200, peak = 0.01509, shape = "energy" },
+      { center_nm = 556.0, width_nm = 1442.39, peak = 0.1006, shape = "energy" },
+      { center_nm = 390.0, width_nm = 1200.0, peak = 0.01509, shape = "energy" },
   ]
   e_ray = [
-      { center_nm = 556, width_nm = 1442.39, peak = 0.1006, shape = "energy" },
-      { center_nm = 390, width_nm = 1200, peak = 0.01509, shape = "energy" },
+      { center_nm = 556.0, width_nm = 1442.39, peak = 0.1006, shape = "energy" },
+      { center_nm = 390.0, width_nm = 1200.0, peak = 0.01509, shape = "energy" },
   ]
 
 # Diamond, Blue.
@@ -219,10 +219,10 @@ fit_record = "docs/color_variants/fit_records/diamond.md#blue"
   [variant.absorption]
   pleochroic = false
   o_ray = [
-      { center_nm = 1000, width_nm = 4000, peak = 0.5096, shape = "energy" },
+      { center_nm = 1000.0, width_nm = 4000.0, peak = 0.5096, shape = "energy" },
   ]
   e_ray = [
-      { center_nm = 1000, width_nm = 4000, peak = 0.5096, shape = "energy" },
+      { center_nm = 1000.0, width_nm = 4000.0, peak = 0.5096, shape = "energy" },
   ]
 
 # Diamond, Green.
@@ -247,20 +247,20 @@ fit_record = "docs/color_variants/fit_records/diamond.md#green"
   [variant.absorption]
   pleochroic = false
   o_ray = [
-      { center_nm = 640, width_nm = 1250, peak = 0.2136, shape = "energy" },
-      { center_nm = 741, width_nm = 60, peak = 0.17088, shape = "energy" },
-      { center_nm = 415.2, width_nm = 120, peak = 0.2, shape = "energy" },
-      { center_nm = 385, width_nm = 1000, peak = 0.08, shape = "energy" },
-      { center_nm = 478, width_nm = 150, peak = 0.09, shape = "energy" },
-      { center_nm = 450, width_nm = 1100, peak = 0.075, shape = "energy" },
-      { center_nm = 330, width_nm = 3500, peak = 0.12, shape = "energy" },
+      { center_nm = 640.0, width_nm = 1250.0, peak = 0.2136, shape = "energy" },
+      { center_nm = 741.0, width_nm = 60.0, peak = 0.17088, shape = "energy" },
+      { center_nm = 415.2, width_nm = 120.0, peak = 0.2, shape = "energy" },
+      { center_nm = 385.0, width_nm = 1000.0, peak = 0.08, shape = "energy" },
+      { center_nm = 478.0, width_nm = 150.0, peak = 0.09, shape = "energy" },
+      { center_nm = 450.0, width_nm = 1100.0, peak = 0.075, shape = "energy" },
+      { center_nm = 330.0, width_nm = 3500.0, peak = 0.12, shape = "energy" },
   ]
   e_ray = [
-      { center_nm = 640, width_nm = 1250, peak = 0.2136, shape = "energy" },
-      { center_nm = 741, width_nm = 60, peak = 0.17088, shape = "energy" },
-      { center_nm = 415.2, width_nm = 120, peak = 0.2, shape = "energy" },
-      { center_nm = 385, width_nm = 1000, peak = 0.08, shape = "energy" },
-      { center_nm = 478, width_nm = 150, peak = 0.09, shape = "energy" },
-      { center_nm = 450, width_nm = 1100, peak = 0.075, shape = "energy" },
-      { center_nm = 330, width_nm = 3500, peak = 0.12, shape = "energy" },
+      { center_nm = 640.0, width_nm = 1250.0, peak = 0.2136, shape = "energy" },
+      { center_nm = 741.0, width_nm = 60.0, peak = 0.17088, shape = "energy" },
+      { center_nm = 415.2, width_nm = 120.0, peak = 0.2, shape = "energy" },
+      { center_nm = 385.0, width_nm = 1000.0, peak = 0.08, shape = "energy" },
+      { center_nm = 478.0, width_nm = 150.0, peak = 0.09, shape = "energy" },
+      { center_nm = 450.0, width_nm = 1100.0, peak = 0.075, shape = "energy" },
+      { center_nm = 330.0, width_nm = 3500.0, peak = 0.12, shape = "energy" },
   ]

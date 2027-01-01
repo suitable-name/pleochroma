@@ -3,15 +3,18 @@
 //! comment ("Scale anchoring") for the missing-anchor failure mode both gate
 //! on via [`missing_anchor_blocks`].
 
-use super::{Design, DesignSolveError, MissingAnchor, SolveMismatch};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{Design, DesignSolveError, MissingAnchor, ScheduleMeta, SolveMismatch};
 use pleochroma::geometry::meet_solver::{
     Block, MeetConstraint, MeetTierInput, SolveControl, SolveError, SolvedTier, classify_blocks,
-    solve_meet_points, solve_meet_points_with,
+    exceeds_plane_cap, solve_meet_points, solve_meet_points_with,
 };
 
-// How many times this thread has called `Design::solve_with`: the test-only witness that a
+// How many times this thread has solved a design (`Design::solve`, `Design::solve_with` and
+// the `resolve_dirty` pair, which run through them): the test-only witness that a
 // certified candidate is not solved again (read through `Design::solve_call_count`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 thread_local! {
     pub(super) static SOLVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -31,7 +34,7 @@ impl Design {
     /// letting the solver's own internal `DEFAULT_PLAUSIBLE_SCALE` fallback
     /// silently stand in for a real dimension -- see the module docs.
     /// [`DesignSolveError::Target`] when [`Self::tier_targets`] is non-empty and
-    /// a target could not be resolved (missing girdle diameter, or a target the
+    /// a target could not be resolved (missing girdle width, or a target the
     /// bisection search in `crate::design::targets` could not bracket); every
     /// existing design has an empty `tier_targets`, so this can only be reached
     /// by a caller that has started authoring [`crate::design::TierTarget`]s.
@@ -49,9 +52,31 @@ impl Design {
     /// [`DesignSolveError::Solve`] holding [`SolveError::TooManyPlanes`] instead, with or
     /// without authored targets.
     pub fn solve(&self) -> Result<Vec<SolvedTier>, DesignSolveError> {
-        let control = SolveControl::default();
+        self.solve_with_cap_fallback(&SolveControl::default())
+    }
+
+    /// The ordinary solve, including the plane-limit fallback, with cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::solve`], or [`SolveError::Cancelled`] when stopped.
+    pub fn solve_while(&self, cancel: &AtomicBool) -> Result<Vec<SolvedTier>, DesignSolveError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(DesignSolveError::Solve(SolveError::Cancelled));
+        }
+        let solved = self.solve_with_cap_fallback(&SolveControl::with_cancel(cancel));
+        if cancel.load(Ordering::Acquire) {
+            return Err(DesignSolveError::Solve(SolveError::Cancelled));
+        }
+        solved
+    }
+
+    fn solve_with_cap_fallback(
+        &self,
+        control: &SolveControl<'_>,
+    ) -> Result<Vec<SolvedTier>, DesignSolveError> {
         let gear_teeth = self.meta.gear_teeth_abs();
-        let inputs = match self.anchored_inputs(&control) {
+        let inputs = match self.anchored_inputs(control) {
             Ok(inputs) => inputs,
             // A trial of a target resolution hit the cap: same answer as a design without
             // targets above the cap.
@@ -60,18 +85,13 @@ impl Design {
             }
             Err(e) => return Err(e),
         };
-        match solve_meet_points_with(gear_teeth, &inputs, &control) {
+        match solve_meet_points_with(gear_teeth, &inputs, control) {
             Ok(solved) => Ok(solved),
             // Above the solver's plane cap, `solve_meet_points` (unlike
             // `solve_meet_points_with`) returns an all-`Failed` result instead of an
             // error. Reproduce that here rather than surface the `_with`-only error.
             Err(SolveError::TooManyPlanes { .. }) => Ok(solve_meet_points(gear_teeth, &inputs)),
-            Err(SolveError::Cancelled) => {
-                unreachable!("SolveControl::default() never sets cancel")
-            }
-            // A non-finite angle/index/mast anywhere in the design -- surfaced
-            // as a real error here too, never silently solved through.
-            Err(e @ SolveError::NonFiniteInput { .. }) => Err(DesignSolveError::Solve(e)),
+            Err(e) => Err(DesignSolveError::Solve(e)),
         }
     }
 
@@ -106,6 +126,16 @@ impl Design {
         )?)
     }
 
+    /// Whether the design holds more facet-plane instances than the solver takes, so that
+    /// [`Self::solve_with`] would answer [`SolveError::TooManyPlanes`] (once its other checks
+    /// pass). Decided from the tiers' indices alone, with no solve: the count the solver
+    /// refuses by (`pleochroma::geometry::meet_solver::exceeds_plane_cap`), on the inputs
+    /// [`Self::meet_tier_inputs`] hands it. A target resolution moves angles, never indices.
+    #[must_use]
+    pub fn exceeds_plane_cap(&self) -> bool {
+        exceeds_plane_cap(&self.meet_tier_inputs())
+    }
+
     /// The tiers as solver inputs with every target resolved
     /// ([`Self::resolved_meet_tier_inputs_with`], which checks `control` between its trial
     /// solves), after the missing-anchor check on the resolved constraints.
@@ -113,9 +143,29 @@ impl Design {
         &self,
         control: &SolveControl<'_>,
     ) -> Result<Vec<MeetTierInput>, DesignSolveError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-fixtures"))]
         SOLVE_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let inputs = self.resolved_meet_tier_inputs_with(control)?;
+        let inputs = match self.resolved_meet_tier_inputs_with(control) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                let error = DesignSolveError::from(error);
+                // The resolution's trial solves hit the plane cap before the anchor check
+                // could run: a design without targets answers MissingAnchor first, so this
+                // one does too.
+                if matches!(
+                    error,
+                    DesignSolveError::Solve(SolveError::TooManyPlanes { .. })
+                ) {
+                    let missing = missing_anchor_blocks(&self.inputs_with_targets_anchored());
+                    if !missing.is_empty() {
+                        return Err(DesignSolveError::MissingAnchor(MissingAnchor {
+                            blocks: missing,
+                        }));
+                    }
+                }
+                return Err(error);
+            }
+        };
         let missing = missing_anchor_blocks(&inputs);
         if missing.is_empty() {
             Ok(inputs)
@@ -124,6 +174,19 @@ impl Design {
                 blocks: missing,
             }))
         }
+    }
+
+    /// The tiers as solver inputs with every tier that carries a target counted as anchored,
+    /// as it is once its target has resolved to a [`MeetConstraint::ScaleReference`]: the
+    /// view the missing-anchor check needs when the resolution itself cannot run.
+    fn inputs_with_targets_anchored(&self) -> Vec<MeetTierInput> {
+        let mut anchored = self.clone();
+        for index in 0..anchored.tiers.len() {
+            if self.tier_target(index).is_some() {
+                anchored.tiers[index].constraint = MeetConstraint::ScaleReference(0.0);
+            }
+        }
+        anchored.meet_tier_inputs()
     }
 
     /// Solves the design after an edit that touched the tiers in `dirty`, given the masts
@@ -183,6 +246,84 @@ impl Design {
     ) -> Result<Vec<SolvedTier>, DesignSolveError> {
         self.check_aligned(previous)?;
         self.solve_with(control)
+    }
+
+    /// Whether `self` and `other` have the same masts: every input of [`Self::solve`] is
+    /// equal.
+    ///
+    /// That is the tiers ([`Self::tiers`], an angle compared with its sign, so a culet is
+    /// not a table) and everything [`Self::solve_inputs_match_outside_tiers`] compares.
+    /// A caller that holds the masts of `other` can reuse them for `self` exactly when
+    /// this is true; the planes, the tools and every other output are rebuilt from the
+    /// masts and the design, so they need no such test.
+    #[must_use]
+    pub fn solves_like(&self, other: &Self) -> bool {
+        self.tiers == other.tiers && self.solve_inputs_match_outside_tiers(other)
+    }
+
+    /// Whether every input of [`Self::solve`] that is not a tier is equal in `self` and
+    /// `other`: the index gear (teeth, index offset, symmetry order, mirror), the
+    /// preform and its offset, the girdle width, the tier targets, the cheater
+    /// offsets, the corner picks and the concave tiers with their frame.
+    ///
+    /// The list is conservative: an input the solver may not read today (the preform,
+    /// the cheater offsets, the concave tiers) is still compared, so a later change of
+    /// the solve cannot silently serve stale masts. Floats compare by their bits, so a
+    /// signed zero or any change of the index offset, however small, counts.
+    ///
+    /// Both designs are destructured without a catch-all, so a new [`Design`] field does
+    /// not compile until it is classified here as a solve input or not.
+    #[must_use]
+    pub fn solve_inputs_match_outside_tiers(&self, other: &Self) -> bool {
+        let Self {
+            preform,
+            meta,
+            tiers: _,
+            girdle_diameter_mm,
+            preform_y_offset,
+            cheater_offsets_deg,
+            tier_notes: _,
+            material: _,
+            tier_ids: _,
+            next_tier_id: _,
+            tier_targets: _,
+            concave_tiers,
+            concave_frame,
+            concave_tier_ids: _,
+            // The angles a relation drives are stored on the tiers, which `solves_like`
+            // compares.
+            tier_relations: _,
+            tier_frosting: _,
+            tier_surfaces: _,
+            tier_meet_picks: _,
+            render_effects: _,
+            crystal_axis_plan: _,
+            ri_range_choice: _,
+            file_extras: _,
+        } = self;
+        let ScheduleMeta {
+            gemcad_version: _,
+            gear_teeth,
+            gear_index_offset,
+            symmetry_order,
+            mirror,
+            refractive_index: _,
+            headers: _,
+            footnotes: _,
+        } = meta;
+        let bits = |value: Option<f64>| value.map(f64::to_bits);
+        *preform == other.preform
+            && *gear_teeth == other.meta.gear_teeth
+            && gear_index_offset.to_bits() == other.meta.gear_index_offset.to_bits()
+            && *symmetry_order == other.meta.symmetry_order
+            && *mirror == other.meta.mirror
+            && bits(*girdle_diameter_mm) == bits(other.girdle_diameter_mm)
+            && preform_y_offset.to_bits() == other.preform_y_offset.to_bits()
+            && *cheater_offsets_deg == other.cheater_offsets_deg
+            && self.tier_targets_by_position() == other.tier_targets_by_position()
+            && self.tier_meet_picks_eq(other)
+            && *concave_tiers == other.concave_tiers
+            && *concave_frame == other.concave_frame
     }
 
     /// `Ok` when `previous` has one entry per tier.

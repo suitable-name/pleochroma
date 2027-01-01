@@ -2,7 +2,6 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-#[path = "history_compare.rs"]
 mod comparison;
 use pleochroma_mobile_core::{
     operations::{InputFingerprint, OperationIdentity, OperationPhase},

@@ -1,7 +1,7 @@
 //! The branch signature: two 32-bit lanes with wrapping `u32` arithmetic, identical in the CPU
-//! beam tracer, the CPU reference tracer and the WGSL reference variant (beam guide §14.3).
+//! reference tracer and the WGSL path-cache units.
 //!
-//! The WGSL twin (`shaders/beam/branch_sig.wgsl`) writes `u32::from(is_ext)` as
+//! The WGSL twin (the branch-signature unit of the path-cache shaders) writes `u32::from(is_ext)` as
 //! `select(0u, 1u, is_ext)` and `rotate_left(5)` as `(x << 5u) | (x >> 27u)`; the constants and
 //! the operations here must not change. The path cache's 64-bit `mix_sig` is a separate hash.
 

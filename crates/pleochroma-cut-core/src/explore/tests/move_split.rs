@@ -15,7 +15,7 @@ use crate::{
                 split_index_sets,
             },
         },
-        types::{GateFailureKind, GateRules, GirdleState, MoveFamily, WeaknessKind},
+        types::{GateFailureKind, GateRules, GirdleState, MoveFamily, Switch, WeaknessKind},
     },
     optics_hints::SAFE_MARGIN_DEG,
     orbit::{OrbitUnit, orbit_units},
@@ -52,7 +52,7 @@ const STRUCTURAL: [GateFailureKind; 7] = [
 fn mirrorless_base() -> BaseAnalysis {
     let mut design = brilliant();
     design.meta.mirror = false;
-    BaseAnalysis::build(&design, &diamond()).expect("the brilliant without a mirror solves")
+    BaseAnalysis::build(&design, &diamond(), None).expect("the brilliant without a mirror solves")
 }
 
 /// A split of `tier` by `teeth` teeth with `angle_offset_deg` more steepness.
@@ -152,7 +152,7 @@ fn it_applies_where_a_pavilion_tier_can_split() {
 fn it_does_not_apply_without_one() {
     let mut design = brilliant();
     design.tiers[PAVILION_MAIN].detached = vec![0.0];
-    let base = BaseAnalysis::build(&design, &diamond()).expect("the design solves");
+    let base = BaseAnalysis::build(&design, &diamond(), None).expect("the design solves");
     assert!(PavilionSplit.applies(&base).is_none());
     assert_eq!(
         PavilionSplit.seeds(&base, &SeedLimits::new(40)),
@@ -309,7 +309,7 @@ fn build_refuses_what_its_row_refuses() {
 
     let mut design = brilliant();
     design.cheater_offsets_deg.insert(PAVILION_MAIN, 0.5);
-    let offset_base = BaseAnalysis::build(&design, &diamond()).expect("the design solves");
+    let offset_base = BaseAnalysis::build(&design, &diamond(), None).expect("the design solves");
     let refusal = build(&offset_base, &params(PAVILION_MAIN, 1, 0.0))
         .expect_err("a cheater offset would stay with one tier only");
     assert_eq!(refusal, BuildRefusal::NotApplicable);
@@ -379,9 +379,9 @@ fn the_options_of_the_run_are_honoured() {
     limits.options.block = Some(Block::Girdle);
     assert_eq!(PavilionSplit.seeds(&base, &limits), [] as [Seed; 0]);
     limits.options.block = None;
-    limits.options.add_facets = false;
+    limits.options.switches = limits.options.switches.with(Switch::AddFacets, false);
     assert_eq!(PavilionSplit.seeds(&base, &limits), [] as [Seed; 0]);
-    limits.options.add_facets = true;
+    limits.options.switches = limits.options.switches.with(Switch::AddFacets, true);
     limits.options.families = Some(BTreeSet::from([MoveFamily::Table]));
     assert_eq!(PavilionSplit.seeds(&base, &limits), [] as [Seed; 0]);
 }
@@ -398,4 +398,61 @@ fn every_seed_is_built_to_pass_the_gate() {
             assert_gate_outcome(&base, seed);
         }
     }
+}
+
+/// A split of the Standard Round Brilliant template, whose pins sit exactly on its meet points:
+/// the tiers cut after the split tier are adopted at corners that name its old facets, and those
+/// facets leave the tier when its index set is split. The builder clears the stale picks,
+/// measures the new corners and solves, and the gate passes the seed.
+#[test]
+fn a_split_of_an_exact_template_repicks_its_adopted_dependants() {
+    use crate::{
+        design::{Design, MeetPickLoss, MeetPickState},
+        templates::TEMPLATES,
+    };
+    let spec = &TEMPLATES[0];
+    let design = Design::new(spec.preform.clone(), spec.schedule_meta(), spec.tiers());
+    let base =
+        BaseAnalysis::build(&design, &diamond(), None).expect("the template solves and closes");
+    let main = design
+        .tiers
+        .iter()
+        .position(|tier| tier.name == "Pavilion Main")
+        .expect("the template has a pavilion main");
+    let seed = build(&base, &params(main, 1, 0.0)).expect("the mains of the template split");
+    let solved = seed.design.solve().expect("the split seed solves");
+    let states = seed.design.meet_pick_states(&solved);
+    assert!(
+        states
+            .iter()
+            .all(|(_, state)| *state != MeetPickState::Lost(MeetPickLoss::FacetRemoved)),
+        "no pick names a facet the split removed: {states:?}"
+    );
+    let index_of = |name: &str| {
+        seed.design
+            .tiers
+            .iter()
+            .position(|tier| tier.name == name)
+            .unwrap_or_else(|| panic!("the template has a {name} tier"))
+    };
+    let main_id = seed.design.tier_id_at(main).expect("the main keeps its id");
+    let pick = seed
+        .design
+        .tier_meet_pick(index_of("Lower Girdle"))
+        .expect("the lower girdle takes a new corner");
+    assert!(
+        pick.facets.iter().any(|facet| facet.tier == main_id),
+        "the lower girdle's corner names the split mains: {pick:?}"
+    );
+    let culet = index_of("Culet");
+    assert_eq!(
+        seed.design.tiers[culet].constraint, base.design.tiers[culet].constraint,
+        "the culet keeps its authored depth: the apex corner would vanish its facet"
+    );
+    assert!(
+        seed.design.tier_meet_pick(culet).is_none(),
+        "the culet takes no corner at the apex"
+    );
+    check_stone(&base, &seed.design, seed.family(), GateRules::default())
+        .expect("the split of a meet-point template passes the gate");
 }

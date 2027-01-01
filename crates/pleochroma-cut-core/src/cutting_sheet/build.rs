@@ -29,8 +29,8 @@ use super::sheet::{ConcaveRowInfo, CutSheetRow, CuttingSheet};
 use crate::{
     crystal_axis::CrystalOrientation,
     design::{
-        ConcaveTier, ConstraintTier, CutMeet, CutMeetAnchor, Design, MeetPlace, SolveMismatch,
-        TierLabelInfo, TierRef, cutting_order::meet_inputs,
+        ConcaveTier, ConstraintTier, CutMeet, CutMeetAnchor, CutMeets, Design, MeetPlace,
+        SolveMismatch, TierLabelInfo, TierRef, cutting_order::meet_inputs,
     },
     edit::EditError,
 };
@@ -129,16 +129,16 @@ pub(super) enum DepthPlacement {
     NoMeetPoint {
         /// The solved mast.
         mast: f64,
-        /// The mast in millimetres, when the design's girdle diameter is set.
+        /// The mast in millimetres, when the design's girdle width is set.
         depth_mm: Option<f64>,
     },
     /// The stone cut so far has no vertex to meet yet (or the stone does not close): its depth.
-    /// `"Cut to depth 2.81 mm."` when the girdle diameter gives millimetres, else
+    /// `"Cut to depth 2.81 mm."` when the girdle width gives millimetres, else
     /// `"Set to mast depth 0.6700"`.
     Depth {
         /// The solved mast.
         mast: f64,
-        /// The mast in millimetres, when the design's girdle diameter is set.
+        /// The mast in millimetres, when the design's girdle width is set.
         depth_mm: Option<f64>,
     },
 }
@@ -294,8 +294,9 @@ fn concave_row(tier: &ConcaveTier, code: &str, sequence: usize) -> CutSheetRow {
             tool_angle_deg: tier.tool_angle_deg,
             motion: tier.motion,
         }),
-        // A concave tier cannot be frosted.
+        // A concave tier cannot be frosted, and the design holds no typed note for it.
         frosting: None,
+        note: None,
     }
 }
 
@@ -340,6 +341,19 @@ impl Design {
         Ok(resolve_meets(tier, &resolver))
     }
 
+    /// [`Self::facet_meets`] of every tier, in tier order, from one resolver: entry `i` is
+    /// `self.facet_meets(i)`. A caller that wants all of them builds the resolver once
+    /// instead of once per tier.
+    #[must_use]
+    pub fn all_facet_meets(&self) -> Vec<Vec<usize>> {
+        let inputs = meet_inputs(&self.tiers);
+        let resolver = MeetNameResolver::new(&inputs);
+        self.tiers
+            .iter()
+            .map(|tier| resolve_meets(tier, &resolver))
+            .collect()
+    }
+
     /// Builds this design's printable cutting sequence from an
     /// already-[`Self::solve`]'d (or [`Self::resolve_dirty`]'d) mast list --
     /// see [`CuttingSheet`] for what it carries and why a cutter needs it.
@@ -364,9 +378,8 @@ impl Design {
     /// index" line reflects a CUSTOM catalogue material's own `n_D` instead of
     /// silently falling back to the legacy schedule RI. Passing `&[]` behaves
     /// exactly like [`Self::try_cutting_sheet`] (that method's own implementation, in
-    /// fact). Every other cutting-sheet entry point in this impl ultimately calls
-    /// through [`Self::try_cutting_sheet_with_default`], so that is the one place
-    /// the sheet is actually built.
+    /// fact). Use [`Self::prepare_cutting_sheet`] for an export that also needs
+    /// drawings and catalogue-aware carat weight.
     ///
     /// # Errors
     ///
@@ -380,7 +393,7 @@ impl Design {
     }
 
     /// The first header lines of the sheet: material, refractive index, index gear and the
-    /// girdle diameter when it is set.
+    /// girdle width when it is set.
     fn sheet_header_lines(&self, custom: &[GemMaterial]) -> Vec<String> {
         let mut header = vec![format!(
             "Material: {}",
@@ -423,19 +436,52 @@ impl Design {
             });
         }
 
+        let (mm_per_unit, carat_weight) =
+            self.scale_and_carat_from_solved(solved, &crate::material::BuiltinMaterials);
+        let meets = if self.sheet_needs_meets() {
+            self.cut_meets(solved)
+        } else {
+            None
+        };
+        Ok(self.sheet_from_figures(
+            solved,
+            custom,
+            stored_default,
+            mm_per_unit,
+            carat_weight,
+            meets.as_ref(),
+        ))
+    }
+
+    /// The sizing tier needs no stone. Walk the partial stones only when another
+    /// explicit-depth tier needs a placement instruction.
+    pub(super) fn sheet_needs_meets(&self) -> bool {
+        let sizing = self.sizing_tier();
+        self.tiers
+            .iter()
+            .enumerate()
+            .any(|(i, tier)| Some(i) != sizing && placed_by_depth(tier))
+    }
+
+    /// Build the header and rows from aligned masts and the caller's figures.
+    /// The same scale applies to both the rows and their printed instructions.
+    pub(super) fn sheet_from_figures(
+        &self,
+        solved: &[SolvedTier],
+        custom: &[GemMaterial],
+        stored_default: Option<CrystalOrientation>,
+        mm_per_unit: Option<f64>,
+        carat_weight: Option<f64>,
+        cut_meets: Option<&CutMeets>,
+    ) -> CuttingSheet {
         let mut header = self.sheet_header_lines(custom);
-        // Carat weight, with its caveat on the same line: the estimate assumes the facets reach
-        // the preform's walls, so a stone left smaller than its rough reads lighter than it
-        // (see `crate::yield_metrics::report`).
-        let yield_report = self.yield_report(solved);
-        if let Some(carat) = yield_report.carat_weight {
+        if let Some(carat) = carat_weight {
             header.push(format!(
                 "Carat weight (estimate): {carat:.3} ct -- assumes the authored facets reach \
                  the preform's own walls; a stone left smaller than its rough reads lighter \
                  than this"
             ));
         }
-        let mm_per_unit = yield_report.mm_per_unit;
         // Where the crystal axis must run in the rough, for a stone whose axis is set; the block
         // is also part of the text header. Nothing for an isotropic or unset stone.
         let orientation = self.sheet_orientation_with_default(custom, stored_default);
@@ -449,19 +495,7 @@ impl Design {
         // Every design -- planar or not -- is printed in `cutting_order`: the pavilion
         // section first, each tool line at the end of its section, the table last.
         let order = self.cutting_order();
-        // The sizing tier (with or without notes, so the sheet and the `.asc` export name the
-        // same tier) needs no stone. The stone cut so far is worked out only when another tier
-        // prints a placement, one solid per tier.
         let sizing_tier = self.sizing_tier();
-        let needs_stone = order.iter().any(|tier_ref| {
-            matches!(tier_ref, TierRef::Flat(i)
-                if Some(*i) != sizing_tier && placed_by_depth(&self.tiers[*i]))
-        });
-        let cut_meets = if needs_stone {
-            self.cut_meets(solved)
-        } else {
-            None
-        };
         let flat_row = |i: usize, sequence: usize| {
             let (tier, solved_tier) = (&self.tiers[i], &solved[i]);
             // The sheet prints the magnitude of the depth, like the angle: the solver and the
@@ -473,10 +507,8 @@ impl Design {
                 DepthPlacement::SetStoneSize
             } else {
                 DepthPlacement::of(
-                    cut_meets.as_ref().and_then(|meets| meets.tiers.get(i)),
-                    cut_meets
-                        .as_ref()
-                        .and_then(|meets| meets.place.get(i).copied()),
+                    cut_meets.and_then(|meets| meets.tiers.get(i)),
+                    cut_meets.and_then(|meets| meets.place.get(i).copied()),
                     mast,
                     depth_mm,
                 )
@@ -500,6 +532,7 @@ impl Design {
                 depth_mm,
                 concave: None,
                 frosting: self.tier_frosting(i).cloned(),
+                note: self.typed_note(i).map(str::to_owned),
             }
         };
         let rows = order
@@ -513,10 +546,10 @@ impl Design {
             })
             .collect();
 
-        Ok(CuttingSheet {
+        CuttingSheet {
             header,
             rows,
             orientation,
-        })
+        }
     }
 }

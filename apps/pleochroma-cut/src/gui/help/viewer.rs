@@ -1,4 +1,5 @@
-//! The help window and the glossary dialog: the Slint half of the in-app help.
+//! The help window: the Slint half of the in-app help. The glossary dialog of the main window
+//! is [`super::glossary_dialog`].
 //!
 //! The window is created on the first request, hidden (never destroyed) when it is closed
 //! so Back and Forward survive, and closed together with the main window. It has its own
@@ -6,31 +7,39 @@
 //! chapter list, the open chapter's blocks, the search results.
 //!
 //! The main window's `HelpModel` only carries the requests that reach here
-//! ([`setup_help_callbacks`]) and the glossary dialog's list.
+//! ([`setup_help_callbacks`]) and the glossary dialog's list. Both windows show the state of
+//! the one build of the manual ([`super::warmup`]).
 
 use super::{
-    figures,
-    glossary::{self, GlossaryEntry},
+    figure_jobs::FigureLoader,
+    figures, glossary_dialog,
     history::Trail,
     manual::{self, NavRow, nav_rows},
-    markdown::{Block, BlockKind, plain_text},
     search::{self, Hit},
     topics::{self, Link},
+    warmup::{self, BuildState},
 };
 use crate::{
-    GlossaryRow, HelpBlock, HelpModel, HelpNavItem, HelpSearchHit, HelpWindow, MainWindow, Theme,
-    gui::{external_links, show_toast, tutorial_events::raise},
+    HelpBlock, HelpModel, HelpNavItem, HelpSearchHit, HelpWindow, MainWindow, ManualState,
+    gui::{
+        background::{Asked, Question},
+        external_links,
+        messages::{self, MessageKind, MessageWindow},
+        model_sync::sync_rows,
+        preferences, show_toast,
+        tutorial_events::raise,
+        window_front,
+    },
 };
-use pleochroma_editor::guide::viewing_events as events;
+use pleochroma_editor::{
+    guide::viewing_events as events,
+    help::markdown::{Block, BlockKind, plain_text},
+};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Image, ModelRc, SharedString, StyledText, Timer,
-    TimerMode, VecModel, Weak, winit_030::WinitWindowAccessor,
+    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, StyledText,
+    VecModel, Weak,
 };
-use std::{cell::RefCell, rc::Rc, time::Duration};
-
-/// How often the open window checks that the main window is still there, and follows
-/// its high-contrast setting.
-const WATCH_INTERVAL: Duration = Duration::from_millis(300);
+use std::{cell::RefCell, rc::Rc};
 
 /// The most search results the window lists.
 const MAX_HITS: usize = 50;
@@ -39,6 +48,8 @@ const TOPIC_MISSING: &str = "That page of the manual was not found. Showing the 
 const SECTION_MISSING: &str =
     "That part of the manual was not found. Showing the top of the chapter.";
 const LINK_UNSUPPORTED: &str = "That link cannot be opened from the help window.";
+const MANUAL_LOADING: &str = "Loading the manual...";
+const MANUAL_UNAVAILABLE: &str = "The manual could not be loaded.";
 const FILES_MISSING: &str = "The manual files are not installed next to the program. \
      This window shows the copy built into the program.";
 
@@ -61,38 +72,34 @@ struct State {
 /// Everything the help window's callbacks reach on the UI thread.
 struct Host {
     window: HelpWindow,
-    main: Weak<MainWindow>,
-    /// While the window is open: ends it when the main window goes, and keeps its colours
-    /// in step with the main window's.
-    watch: Timer,
     state: RefCell<State>,
+    /// Decodes the open chapter's pictures off the UI thread.
+    figures: FigureLoader,
+    /// The topic asked for while the manual was still building; the newest ask wins.
+    pending: RefCell<Option<String>>,
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The one help window of the session, once it was opened.
-    static HELP: RefCell<Option<Rc<Host>>> = const { RefCell::new(None) };
+    static HELP: Option<Rc<Host>>, holds: Option::is_some;
 }
 
 /// Runs `f` with the help host; nothing happens when the window does not exist (never
 /// opened, or closed with the main window). The host is cloned out first, so `f` may call
 /// this again.
 fn on_host(f: impl FnOnce(&Host)) {
-    if let Some(host) = HELP.with(|cell| cell.borrow().clone()) {
+    if let Some(host) = HELP.with(Clone::clone) {
         f(&host);
     }
 }
 
-/// The help window when it exists. UI harness only.
-#[cfg(feature = "ui-harness")]
+/// The help window when it exists. UI harness and tests only.
+#[cfg(any(test, feature = "ui-harness"))]
 pub fn harness_window() -> Option<HelpWindow> {
-    HELP.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|host| host.window.clone_strong())
-    })
+    HELP.with(|cell| cell.as_ref().map(|host| host.window.clone_strong()))
 }
 
-fn to_i32(value: usize) -> i32 {
+pub(super) fn to_i32(value: usize) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }
 
@@ -100,7 +107,7 @@ fn to_i32(value: usize) -> i32 {
 
 /// Inline Markdown as Slint styled text. Text that Slint's Markdown subset refuses (raw
 /// HTML tags, a leading `>`) is shown as plain words instead of being lost.
-fn styled_text(markdown: &str) -> StyledText {
+pub(super) fn styled_text(markdown: &str) -> StyledText {
     StyledText::from_markdown(markdown)
         .unwrap_or_else(|_| StyledText::from_plain_text(&plain_text(markdown)))
 }
@@ -110,10 +117,13 @@ fn slint_block(block: &Block) -> HelpBlock {
         block.kind,
         BlockKind::Paragraph | BlockKind::ListItem | BlockKind::Quote
     );
-    let plain = matches!(
-        block.kind,
-        BlockKind::Heading | BlockKind::Code | BlockKind::Figure
-    );
+    let plain: SharedString = match block.kind {
+        BlockKind::Heading | BlockKind::Code | BlockKind::Figure => block.text.as_str().into(),
+        BlockKind::Paragraph | BlockKind::ListItem | BlockKind::Quote => {
+            plain_text(&block.text).into()
+        }
+        BlockKind::TableRow | BlockKind::Rule => SharedString::new(),
+    };
     HelpBlock {
         kind: block.kind.code(),
         level: i32::from(block.level),
@@ -124,11 +134,7 @@ fn slint_block(block: &Block) -> HelpBlock {
         } else {
             StyledText::default()
         },
-        plain: if plain {
-            block.text.as_str().into()
-        } else {
-            SharedString::new()
-        },
+        plain,
         cells: ModelRc::new(VecModel::from(
             block
                 .cells
@@ -136,10 +142,18 @@ fn slint_block(block: &Block) -> HelpBlock {
                 .map(|cell| styled_text(cell))
                 .collect::<Vec<_>>(),
         )),
+        cell_words: ModelRc::new(VecModel::from(
+            block
+                .cells
+                .iter()
+                .map(|cell| SharedString::from(plain_text(cell)))
+                .collect::<Vec<_>>(),
+        )),
         weights: ModelRc::new(VecModel::from(block.weights.clone())),
         header: block.header,
         image: if block.kind == BlockKind::Figure {
-            figures::image_for(&block.marker).unwrap_or_default()
+            // Never decoded here: the worker fills the picture in ([`land_figure`]).
+            figures::cached(&block.marker).unwrap_or_default()
         } else {
             Image::default()
         },
@@ -153,18 +167,27 @@ fn blocks_model(blocks: &[Block]) -> ModelRc<HelpBlock> {
     ))
 }
 
-fn nav_model(rows: &[NavRow]) -> ModelRc<HelpNavItem> {
-    ModelRc::new(VecModel::from(
-        rows.iter()
-            .map(|row| HelpNavItem {
-                label: row.label.as_str().into(),
-                topic: row.topic.as_str().into(),
-                level: i32::from(row.level),
-                open: row.open,
-                current: row.current,
-            })
-            .collect::<Vec<_>>(),
-    ))
+fn nav_items(rows: &[NavRow]) -> Vec<HelpNavItem> {
+    rows.iter()
+        .map(|row| HelpNavItem {
+            label: row.label.as_str().into(),
+            topic: row.topic.as_str().into(),
+            level: i32::from(row.level),
+            open: row.open,
+            current: row.current,
+        })
+        .collect()
+}
+
+/// Brings the chapter list up to date in place, so the pressed row keeps its element and the
+/// keyboard.
+fn show_nav(model: &HelpModel<'_>, rows: &[NavRow]) {
+    sync_rows(
+        &model.get_nav(),
+        nav_items(rows),
+        |row| (row.level, row.topic.clone(), row.label.clone()),
+        |new| model.set_nav(new),
+    );
 }
 
 fn hits_model(hits: &[Hit]) -> ModelRc<HelpSearchHit> {
@@ -194,19 +217,30 @@ fn hits_model(hits: &[Hit]) -> ModelRc<HelpSearchHit> {
     ModelRc::new(VecModel::from(rows))
 }
 
-fn glossary_row(entry: &GlossaryEntry) -> GlossaryRow {
-    GlossaryRow {
-        term: entry.term.as_str().into(),
-        text: styled_text(&entry.text),
+// --- The state of the build ----------------------------------------------------------
+
+/// The state of the build as the windows show it.
+pub(super) const fn shown_state(state: BuildState) -> ManualState {
+    match state {
+        BuildState::Unread | BuildState::Building => ManualState::Loading,
+        BuildState::Ready => ManualState::Ready,
+        BuildState::Failed => ManualState::Failed,
     }
 }
 
-fn glossary_rows(query: &str) -> ModelRc<GlossaryRow> {
-    let rows: Vec<GlossaryRow> = glossary::filter(glossary::entries(), query)
-        .into_iter()
-        .map(glossary_row)
-        .collect();
-    ModelRc::new(VecModel::from(rows))
+/// Gives one window's `HelpModel` the state of the build.
+pub(super) fn push_state(model: &HelpModel<'_>, state: BuildState) {
+    model.set_manual_state(shown_state(state));
+}
+
+/// The line under the toolbar while a topic waits for the manual. `Ready` reads as loading too:
+/// the build ended a moment ago and its answer is on its way.
+const fn waiting_line(state: BuildState) -> &'static str {
+    if matches!(state, BuildState::Failed) {
+        MANUAL_UNAVAILABLE
+    } else {
+        MANUAL_LOADING
+    }
 }
 
 // --- The window ----------------------------------------------------------------------
@@ -249,8 +283,18 @@ fn show_place(host: &Host, place: Place, record: bool) {
         );
         model.set_blocks(blocks_model(&chapter.parsed.blocks));
         model.set_chapter_title(chapter.label.as_str().into());
+        // The page is up with captions; the pictures follow from the worker.
+        let missing = figures::pending(
+            chapter
+                .parsed
+                .blocks
+                .iter()
+                .filter(|block| block.kind == BlockKind::Figure)
+                .map(|block| block.marker.as_str()),
+        );
+        host.figures.request(place.chapter, missing);
     }
-    model.set_nav(nav_model(&nav_rows(chapters, place.chapter, place.section)));
+    show_nav(&model, &nav_rows(chapters, place.chapter, place.section));
     model.set_scroll_section(to_i32(place.section));
     model.set_scroll_pending(true);
     model.set_can_back(can_back);
@@ -259,9 +303,86 @@ fn show_place(host: &Host, place: Place, record: bool) {
     model.set_status(SharedString::new());
 }
 
+/// Puts a decoded picture into the page rows that show it, unless the window has moved on
+/// to another chapter or a newer request since the picture was asked for.
+fn land_figure(
+    host: &Host,
+    chapter: usize,
+    generation: u64,
+    name: &'static str,
+    pixels: Option<figures::Pixels>,
+) {
+    if !host.figures.is_current(generation) || host.state.borrow().shown_chapter != Some(chapter) {
+        return;
+    }
+    let Some(image) = figures::store(name, pixels) else {
+        return;
+    };
+    let Some(shown) = manual::chapters().get(chapter) else {
+        return;
+    };
+    let blocks = host.window.global::<HelpModel>().get_blocks();
+    for (row, block) in shown.parsed.blocks.iter().enumerate() {
+        if block.kind == BlockKind::Figure
+            && figures::table_name(&block.marker) == name
+            && let Some(mut data) = blocks.row_data(row)
+        {
+            data.image = image.clone();
+            blocks.set_row_data(row, data);
+        }
+    }
+}
+
+/// The manual is not built yet: remembers `id` (the newest ask replaces an older one),
+/// shows the loading line and asks for the build. [`manual_settled`] opens the topic.
+fn wait_for_manual(host: &Host, id: &str) {
+    *host.pending.borrow_mut() = Some(id.to_owned());
+    let state = warmup::request();
+    push_state(&host.window.global::<HelpModel>(), state);
+    set_status(host, waiting_line(state));
+}
+
+/// The topic to show once the manual has arrived.
+fn topic_after_build(pending: Option<String>, shown: bool) -> Option<String> {
+    pending.or_else(|| (!shown).then(|| manual::CONTENTS_STEM.to_owned()))
+}
+
+/// The build ended. Open the topic asked for meanwhile, or the contents when no chapter is
+/// on screen. Search for the current words. After a failure, forget the pending topic and
+/// say the manual is unavailable.
+fn manual_settled(host: &Host, state: BuildState) {
+    let model = host.window.global::<HelpModel>();
+    push_state(&model, state);
+    match state {
+        BuildState::Ready => {
+            let pending = host.pending.borrow_mut().take();
+            let shown = host.state.borrow().shown_chapter.is_some();
+            if let Some(id) = topic_after_build(pending, shown) {
+                go_to_topic(host, &id);
+            } else if matches!(
+                model.get_status().as_str(),
+                MANUAL_UNAVAILABLE | MANUAL_LOADING
+            ) {
+                set_status(host, "");
+            }
+            run_search(host, model.get_search_text().as_str());
+        }
+        BuildState::Failed => {
+            host.pending.borrow_mut().take();
+            set_status(host, MANUAL_UNAVAILABLE);
+        }
+        BuildState::Unread | BuildState::Building => {}
+    }
+}
+
 /// Opens the topic `id`. An id that names no chapter shows the contents, and one that
 /// names no section the top of its chapter, each with a line saying so.
 fn go_to_topic(host: &Host, id: &str) {
+    if !warmup::is_ready() {
+        wait_for_manual(host, id);
+        return;
+    }
+    host.pending.borrow_mut().take();
     let (place, note) = topics::resolve(id).map_or(
         (
             Place {
@@ -317,48 +438,70 @@ fn follow_link(host: &Host, link: &str) {
     }
 }
 
+/// What a search for `query` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchStep {
+    /// Too few characters: no search is shown.
+    End,
+    /// The index is not built yet: the words stay in the box until it is.
+    Wait,
+    /// The hits are listed.
+    Run,
+}
+
+fn search_step(ready: bool, query: &str) -> SearchStep {
+    if query.trim().chars().count() < search::MIN_QUERY_CHARS {
+        SearchStep::End
+    } else if ready {
+        SearchStep::Run
+    } else {
+        SearchStep::Wait
+    }
+}
+
 fn run_search(host: &Host, query: &str) {
     let model = host.window.global::<HelpModel>();
-    if query.trim().chars().count() < search::MIN_QUERY_CHARS {
-        model.set_searching(false);
-        model.set_hits(ModelRc::default());
-        return;
+    match search_step(warmup::is_ready(), query) {
+        SearchStep::End => {
+            model.set_searching(false);
+            model.set_hits(ModelRc::default());
+        }
+        SearchStep::Wait => {
+            model.set_hits(ModelRc::default());
+            model.set_searching(true);
+        }
+        SearchStep::Run => {
+            model.set_hits(hits_model(&search::search(query, MAX_HITS)));
+            model.set_searching(true);
+        }
     }
-    model.set_hits(hits_model(&search::search(query, MAX_HITS)));
-    model.set_searching(true);
 }
 
 /// "Open manual folder": the folder with the plain `.md` files, when the program is
 /// installed next to them.
-fn open_manual_files(host: &Host) {
-    let problem = external_links::locate_manual_folder().map_or_else(
-        || Some(FILES_MISSING.to_owned()),
-        |folder| external_links::open_local_path(&folder).err(),
+fn open_manual_files(host: &Host, asked: Asked) {
+    external_links::open_folder(
+        &host.window,
+        asked,
+        || {
+            external_links::locate_manual_folder().ok_or_else(|| external_links::NotOpened {
+                text: FILES_MISSING.to_owned(),
+                kind: MessageKind::Info,
+            })
+        },
+        |_, answer| {
+            if let Err(problem) = &answer {
+                problem.log();
+            }
+            let text = answer.err().map_or_default(|problem| problem.text);
+            on_host(|host| set_status(host, &text));
+        },
     );
-    set_status(host, problem.as_deref().unwrap_or_default());
 }
 
 fn close_window(host: &Host) {
-    host.watch.stop();
+    crate::gui::keyboard_home::hidden(&host.window);
     let _ = host.window.hide();
-}
-
-/// The window follows the main window's high-contrast setting.
-fn sync_theme(main: &MainWindow, window: &HelpWindow) {
-    let wanted = main.global::<Theme>().get_high_contrast();
-    let theme = window.global::<Theme>();
-    if theme.get_high_contrast() != wanted {
-        theme.set_high_contrast(wanted);
-    }
-}
-
-/// One tick of the watch timer: the help window goes when the main window does (it would
-/// otherwise keep the program running), and takes over its palette.
-fn watch_tick(host: &Host) {
-    match host.main.upgrade() {
-        Some(main) if main.window().is_visible() => sync_theme(&main, &host.window),
-        _ => close_window(host),
-    }
 }
 
 fn register_callbacks(window: &HelpWindow) {
@@ -368,26 +511,40 @@ fn register_callbacks(window: &HelpWindow) {
     model.on_back(|| on_host(|host| step(host, false)));
     model.on_forward(|| on_host(|host| step(host, true)));
     model.on_search(|query| on_host(|host| run_search(host, query.as_str())));
-    model.on_open_manual_files(|| on_host(open_manual_files));
+    let folder_question = Question::default();
+    model.on_open_manual_files(move || {
+        let asked = folder_question.ask();
+        on_host(|host| open_manual_files(host, asked));
+    });
     model.on_close_window(|| on_host(close_window));
     // Closing hides the window; the host and its Back trail stay.
-    window.window().on_close_requested(|| {
-        on_host(|host| host.watch.stop());
+    let weak = window.as_weak();
+    window.window().on_close_requested(move || {
+        if let Some(window) = weak.upgrade() {
+            crate::gui::keyboard_home::hidden(&window);
+        }
         CloseRequestResponse::HideWindow
     });
 }
 
-fn create_host(main: &MainWindow) -> Result<Rc<Host>, String> {
+fn create_host() -> Result<Rc<Host>, String> {
     let window =
         HelpWindow::new().map_err(|error| format!("Could not open the help window: {error}"))?;
+    preferences::bind_window_theme(&window);
+    crate::gui::keyboard_home::watch(&window);
+    crate::gui::messages::install(&window);
     register_callbacks(&window);
     let host = Rc::new(Host {
         window,
-        main: main.as_weak(),
-        watch: Timer::default(),
         state: RefCell::new(State::default()),
+        figures: FigureLoader::spawn(|chapter, generation, name, pixels| {
+            let _ = slint::invoke_from_event_loop(move || {
+                on_host(|host| land_figure(host, chapter, generation, name, pixels));
+            });
+        }),
+        pending: RefCell::new(None),
     });
-    HELP.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&host)));
+    HELP.set(Some(Rc::clone(&host)));
     Ok(host)
 }
 
@@ -398,58 +555,71 @@ fn create_host(main: &MainWindow) -> Result<Rc<Host>, String> {
 ///
 /// A ready-to-toast message when the window cannot be created or shown.
 pub fn open_topic(main: &MainWindow, topic: &str) -> Result<(), String> {
-    let host = if let Some(host) = HELP.with(|cell| cell.borrow().clone()) {
+    let host = if let Some(host) = HELP.with(Clone::clone) {
         host
     } else {
-        create_host(main)?
+        create_host()?
     };
-    go_to_topic(&host, topic);
-    sync_theme(main, &host.window);
-    host.window
-        .show()
+    window_front::show_in_front(&host.window)
         .map_err(|error| format!("Could not show the help window: {error}"))?;
-    host.window.window().set_minimized(false);
-    // The platform window is raised on the first show by itself; this is for a window
-    // that is already open behind the main one.
-    let _ = host
-        .window
-        .window()
-        .with_winit_window(slint::winit_030::winit::window::Window::focus_window);
-    host.watch
-        .start(TimerMode::Repeated, WATCH_INTERVAL, || on_host(watch_tick));
+    // Show the window before loading the topic: Slint does not mount the page's blocks when
+    // their model changes while the window is still hidden, which left the page pane empty on
+    // a first open with the manual already built and on a topic set while reopening.
+    push_state(&host.window.global::<HelpModel>(), warmup::state());
+    go_to_topic(&host, topic);
     // A tutorial step may wait for the manual to open.
     raise(main, events::HELP_OPENED);
     Ok(())
 }
 
-/// Closes the help window for good. Called where the main window hides, so the help
-/// window never outlives it.
+/// Closes the help window for good, so that it never outlives the main window.
+///
+/// Every way that hides the main window calls it: the close of the main window and the release of
+/// its state (both through `window_release::close_secondary_windows`) and, while the library is
+/// not open, the close handler of the waiting screen.
 pub fn close_help_window() {
-    let Some(host) = HELP.with(|cell| cell.borrow_mut().take()) else {
+    let Some(host) = HELP.take() else {
         return;
     };
     close_window(&host);
 }
 
-/// Opens the glossary dialog on the main window, filtered to `term` (every term when it
-/// is empty). A term the glossary knows under another name (`RI`, `tiers`) is replaced by
-/// the glossary's own spelling, so the dialog lists that entry first.
-fn open_glossary(ui: &MainWindow, term: &str) {
-    let query = glossary::glossary_lookup(term)
-        .map_or_else(|| term.trim().to_owned(), |entry| entry.term.clone());
-    let model = ui.global::<HelpModel>();
-    model.set_glossary_rows(glossary_rows(&query));
-    model.set_glossary_query(query.into());
-    model.set_glossary_open(true);
-    // A tutorial step may wait for the glossary to open.
-    raise(ui, events::GLOSSARY_OPENED);
+/// Makes the "?" buttons of a secondary window work: its own `HelpModel` hands the topic to the
+/// main window, which owns the help window. Every place that creates a window calls it once.
+pub(in crate::gui) fn wire_help_buttons<W>(window: &W, main: &Weak<MainWindow>)
+where
+    W: MessageWindow,
+    for<'a> HelpModel<'a>: slint::Global<'a, W>,
+{
+    wire_help_buttons_with(window, main, open_topic);
+}
+
+/// [`wire_help_buttons`] with the opening of a topic handed in. A refusal is told in the window
+/// whose button was pressed.
+fn wire_help_buttons_with<W>(
+    window: &W,
+    main: &Weak<MainWindow>,
+    open: impl Fn(&MainWindow, &str) -> Result<(), String> + 'static,
+) where
+    W: MessageWindow,
+    for<'a> HelpModel<'a>: slint::Global<'a, W>,
+{
+    let own = window.as_weak();
+    let main = main.clone();
+    window.global::<HelpModel>().on_open_topic(move |topic| {
+        let (Some(window), Some(main)) = (own.upgrade(), main.upgrade()) else {
+            return;
+        };
+        if let Err(message) = open(&main, topic.as_str()) {
+            messages::tell_in(&window, &message, MessageKind::Error);
+        }
+    });
 }
 
 /// Wires the main window's `HelpModel`: opening a topic in the help window (from the Help
 /// menu, a "?" button or the planner), and the glossary dialog.
 pub fn setup_help_callbacks(ui: &MainWindow) {
     let model = ui.global::<HelpModel>();
-    model.set_glossary_total(to_i32(glossary::entries().len()));
 
     let weak = ui.as_weak();
     model.on_open_topic(move |topic| {
@@ -457,141 +627,16 @@ pub fn setup_help_callbacks(ui: &MainWindow) {
             return;
         };
         if let Err(message) = open_topic(&ui, topic.as_str()) {
-            show_toast(&ui, &message, "error");
+            show_toast(&ui, &message, MessageKind::Error);
         }
     });
 
-    let weak = ui.as_weak();
-    model.on_open_glossary(move |term| {
-        if let Some(ui) = weak.upgrade() {
-            open_glossary(&ui, term.as_str());
-        }
-    });
-
-    let weak = ui.as_weak();
-    model.on_glossary_search(move |query| {
-        if let Some(ui) = weak.upgrade() {
-            ui.global::<HelpModel>()
-                .set_glossary_rows(glossary_rows(query.as_str()));
-        }
-    });
+    // Nothing is built here: the first open of the window or the dialog asks for it.
+    warmup::subscribe(|state| on_host(|host| manual_settled(host, state)));
+    glossary_dialog::setup(ui);
 
     super::context::setup_context_help(ui);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use slint::Model;
-
-    fn block(kind: BlockKind, text: &str) -> Block {
-        Block {
-            kind,
-            text: text.to_owned(),
-            ..Block::default()
-        }
-    }
-
-    #[test]
-    fn a_paragraph_keeps_its_formatting_as_styled_text() {
-        let item = slint_block(&block(BlockKind::Paragraph, "a **bold** word"));
-        assert_eq!(item.kind, 0);
-        assert_eq!(
-            item.text,
-            StyledText::from_markdown("a **bold** word").expect("valid markdown")
-        );
-        assert_eq!(item.plain, "");
-    }
-
-    #[test]
-    fn a_heading_and_a_code_block_carry_plain_text() {
-        let heading = slint_block(&Block {
-            level: 2,
-            ..block(BlockKind::Heading, "The tier form")
-        });
-        assert_eq!((heading.kind, heading.level), (1, 2));
-        assert_eq!(heading.plain, "The tier form");
-        assert_eq!(heading.text, StyledText::default());
-        let code = slint_block(&block(BlockKind::Code, "a *b*\n  c"));
-        assert_eq!(code.plain, "a *b*\n  c");
-    }
-
-    #[test]
-    fn a_table_row_carries_its_cells_and_column_weights() {
-        let item = slint_block(&Block {
-            cells: vec!["Key".to_owned(), "**Action**".to_owned()],
-            weights: vec![6.0, 40.0],
-            header: true,
-            ..block(BlockKind::TableRow, "")
-        });
-        assert_eq!(item.kind, 5);
-        assert_eq!(item.cells.row_count(), 2);
-        assert_eq!(item.weights.row_data(1), Some(40.0));
-        assert!(item.header);
-    }
-
-    #[test]
-    fn markdown_the_viewer_cannot_render_falls_back_to_plain_words() {
-        // A leading ">" makes a block quote, which Slint's styled text refuses.
-        assert!(StyledText::from_markdown("> quoted").is_err());
-        assert_eq!(
-            styled_text("> quoted **words**"),
-            StyledText::from_plain_text("> quoted words")
-        );
-    }
-
-    #[test]
-    fn nav_rows_convert_one_to_one() {
-        let rows = vec![NavRow {
-            label: "Contents".to_owned(),
-            topic: "README".to_owned(),
-            level: 0,
-            open: true,
-            current: true,
-        }];
-        let model = nav_model(&rows);
-        let item = model.row_data(0).expect("one row");
-        assert_eq!(
-            (item.label.as_str(), item.topic.as_str()),
-            ("Contents", "README")
-        );
-        assert!(item.open && item.current);
-    }
-
-    #[test]
-    fn search_hits_name_their_chapter_and_section() {
-        let hits = search::search("tier form", 5);
-        let model = hits_model(&hits);
-        assert_eq!(model.row_count(), hits.len());
-        let first = model.row_data(0).expect("a hit");
-        assert!(first.topic.contains('#'), "{}", first.topic);
-        assert!(!first.chapter.is_empty() && !first.section.is_empty());
-        // A hit on a chapter's own title opens the chapter without an anchor.
-        let top = hits_model(&[Hit {
-            chapter: 0,
-            section: 0,
-            score: 1,
-            snippet: String::new(),
-        }]);
-        let row = top.row_data(0).expect("a row");
-        assert_eq!((row.topic.as_str(), row.section.as_str()), ("README", ""));
-    }
-
-    #[test]
-    fn glossary_rows_follow_the_filter() {
-        let all = glossary_rows("");
-        assert_eq!(all.row_count(), glossary::entries().len());
-        let tier = glossary_rows("tier");
-        assert_eq!(
-            tier.row_data(0).map(|row| row.term.to_string()),
-            Some("Tier".to_owned())
-        );
-        assert_eq!(glossary_rows("zzzzqqqq").row_count(), 0);
-    }
-
-    #[test]
-    fn the_integer_conversion_never_wraps() {
-        assert_eq!(to_i32(7), 7);
-        assert_eq!(to_i32(usize::MAX), i32::MAX);
-    }
-}
+mod tests;

@@ -373,7 +373,7 @@ fn plane_ranges_are_those_of_the_full_schedule_also_with_a_duplicate_plane() {
     design.tiers.push(copy);
     let solved = design.solve().unwrap();
     let schedule = design.to_asc_schedule_from_solved(&solved);
-    let boundaries = crate::manufacturability::facet_plane_boundaries(&schedule);
+    let boundaries = crate::manufacturability::facet_plane_boundaries(&design, &schedule);
     let preform_len = design.preform.planes().len();
     let mut start = 0;
     let expected: Vec<Range<usize>> = boundaries
@@ -400,7 +400,8 @@ fn every_facet_of_the_brilliant_is_alive_and_the_preform_is_untouched() {
     let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
         panic!("the brilliant must close");
     };
-    let facets = solid_facets_in(&design, &solved, &planes, &mesh);
+    let masts = crate::design::AlignedMasts::new(&design, &solved).expect("aligned");
+    let facets = solid_facets_in(&design, &masts, &planes, &mesh);
     assert_eq!(facets.preform_alive, 0);
     for (tier, counts) in design.tiers.iter().zip(&facets.tiers) {
         assert_eq!(counts.alive, counts.total, "{}", tier.name);

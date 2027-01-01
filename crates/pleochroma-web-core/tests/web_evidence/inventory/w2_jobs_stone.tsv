@@ -1,0 +1,68 @@
+b99d48b9626991c2	W2.jobs	WEB-160	report-gate-throttles	required	A new stage passes the report gate and further reports are throttled
+b99d48b9626991c2	W2.jobs	WEB-160	revoked-url-stops-job	required	A job reports throttled progress and stops when its cancel URL is revoked
+b99d48b9626991c2	W2.jobs	WEB-160	wire-indexes-pinned	required	Every Worker message keeps its wire index
+b99d48b9626991c2	W2.jobs	WEB-160	old-worker-behaviors-kept	required	Solve and the skip of cancelled jobs behave as before on the shared hook
+b99d48b9626991c2	W2.jobs	WEB-160	wire-version-pinned	required	The wire format version is pinned
+b99d48b9626991c2	W2.jobs	WEB-160	tilt-progress-stops-on-revoke	required	A tilt sweep reports progress and stops when its cancel URL is revoked
+b99d48b9626991c2	W2.jobs	WEB-160	cancel-message-stops-sweep	required	A cancel message stops a sweep whose URL probe is unavailable
+b99d48b9626991c2	W2.jobs	WEB-160	counted-job-reports	required	A counted job reports each finished unit through the Worker's hook
+f7ede229283bb0cf	W2.jobs	WEB-161	holding-job-refuses-second-holder	required	A holding job runs before waiting ones and a second holder is refused by name
+f7ede229283bb0cf	W2.jobs	WEB-161	newer-twin-replaces	required	A newer job replaces its waiting twin and drops the answer of its running twin
+f7ede229283bb0cf	W2.jobs	WEB-161	hud-yields	required	The HUD job runs only when nothing else waits and no other job stops it
+f7ede229283bb0cf	W2.jobs	WEB-161	cancel-semantics	required	A cancel drops the waiting job and keeps the partial answer of the running one
+f7ede229283bb0cf	W2.jobs	WEB-161	lane-table	required	Every job key has its lane, share and title
+f7ede229283bb0cf	W2.jobs	WEB-161	refusal-names-holder	required	The refusal names the job that holds the Worker
+603c4b8c9e51b655	W2.jobs	WEB-162	page-reaches-workers-through-lanes	required	The HUD, tilt sweep, color solves and import solids reach their Workers only through the lanes
+603c4b8c9e51b655	W2.jobs	WEB-162	solve-worker-design-jobs-only	required	The solve Worker runs only jobs of the open design
+603c4b8c9e51b655	W2.jobs	WEB-162	hud-waits-behind-sweep	required	The HUD waits behind a sweep and then runs
+603c4b8c9e51b655	W2.jobs	WEB-162	tilt-refused-by-holder-name	required	A tilt sweep behind a holding job is refused by its name and not shown as running
+603c4b8c9e51b655	W2.jobs	WEB-162	color-rows-own-jobs	required	Each color row is its own job on the figures lane, beside a held sweep
+603c4b8c9e51b655	W2.jobs	WEB-162	import-solids-own-jobs	required	Imported solids are measured one after another on the figures lane, beside a held sweep
+603c4b8c9e51b655	W2.jobs	WEB-162	tilt-cancel-own-worker	required	Cancel stops the tilt sweep and leaves the edit's solve alone
+603c4b8c9e51b655	W2.jobs	WEB-162	tilt-progress-reaches-dialog	required	The tilt sweep's progress and curves reach the dialog
+603c4b8c9e51b655	W2.jobs	WEB-162	color-solve-without-worker	required	Without a Worker the color solve runs on the page
+30bd28fc0819dc1e	W2.jobs	WEB-163	one-borrower-others-wait	required	One borrower holds the render pool and the others wait in turn
+30bd28fc0819dc1e	W2.jobs	WEB-163	export-preempts-preview	required	An export takes the pool from a preview, which continues after it
+30bd28fc0819dc1e	W2.jobs	WEB-163	job-and-export-exclude	required	An export is refused while a render job renders
+30bd28fc0819dc1e	W2.jobs	WEB-163	waiter-withdraws	required	A waiting borrower can withdraw
+30bd28fc0819dc1e	W2.jobs	WEB-163	pool-borrowed-only-through-lease	required	No page file sets a render scene without the lease
+30bd28fc0819dc1e	W2.jobs	WEB-163	job-waits-for-export	required	A queued render job waits for an export and starts by itself
+30bd28fc0819dc1e	W2.jobs	WEB-163	failed-export-returns-pool	required	The pool's failure reaches the holder, which gives the pool back
+30bd28fc0819dc1e	W2.jobs	WEB-163	live-view-waits-during-lease	required	The live view sets no scene while the pool is leased and renders after it
+30bd28fc0819dc1e	W2.jobs	WEB-163	worker-jobs-leave-live-view	required	A job on a Worker lane does not pause the live view
+30bd28fc0819dc1e	W2.jobs	WEB-163	denoise-toggle-leaves-lease	required	The denoise toggle leaves a leased pool alone
+30bd28fc0819dc1e	W2.jobs	WEB-163	only-owner-sets-scene	required	Only the pool's current owner may set its scene
+e7616e29eaa27d7d	W2.stone	WEB-170	material-card-reads-design	required	The material card shows the design's material name, family and effective index, and No material without one
+e7616e29eaa27d7d	W2.stone	WEB-170	identity-lines-shared	required	The shared material identity names a built-in and is empty for an unknown name
+e7616e29eaa27d7d	W2.stone	WEB-170	stone-is-inspector-tab	required	A step outlining the Stone tab moves to inspector tab five with its hint
+e7616e29eaa27d7d	W2.stone	WEB-170	stone-pill-layout	required	The Stone tab holds the material menu and card, which left the other panels, and is never locked
+e7616e29eaa27d7d	W2.stone	WEB-170	stone-recipe-tab	required	A lesson's recipe can open the Stone tab and no sixth tab after it
+e7616e29eaa27d7d	W2.stone	WEB-170	material-pick-one-step	required	A Material list pick applies at once as one undo step
+e7616e29eaa27d7d	W2.stone	WEB-170	ri-override-one-step	required	An accepted RI override is one undo step and a refused one none
+e7616e29eaa27d7d	W2.stone	WEB-170	ri-override-parked	required	Simple parks RI Override and says when a design uses one
+e7616e29eaa27d7d	W2.stone	WEB-170	design-settings-opens-stone-tab	required	Edit in Stone Tab closes Design Settings and shows the Stone tab
+e7616e29eaa27d7d	W2.stone	WEB-170	material-menu-opens-reference	required	The Material Menu opens the Material Reference on the design's material
+332f962344f4ff86	W2.stone	WEB-171	width-edit-is-one-edit	required	A typed girdle width is one edit or none, and nonsense is refused with its message
+332f962344f4ff86	W2.stone	WEB-171	width-status-words	required	The width status sentences are the desktop's
+332f962344f4ff86	W2.stone	WEB-171	tiles-split-pleochroic	required	The color tiles split a pleochroic variant into both axis colors
+332f962344f4ff86	W2.stone	WEB-171	zoned-design-disables-color	required	A color-zoned design disables the color tiles
+332f962344f4ff86	W2.stone	WEB-171	tiles-and-width-drawn	required	The Stone tab draws the color tiles and the girdle width field
+332f962344f4ff86	W2.stone	WEB-171	tile-pick-one-step	required	A color tile pick applies at once as one undo step
+332f962344f4ff86	W2.stone	WEB-171	width-commits-enter-focus	required	Enter or leaving the width field applies the typed width once
+332f962344f4ff86	W2.stone	WEB-171	width-status-follows-field	required	The field shares the Preform text and its sentence says whether it is applied
+01c8d7d047ef2c98	W2.stone	WEB-172	look-rules-match-mobile	required	Haze, edge rounding and frosting change the design with the shared limits
+01c8d7d047ef2c98	W2.stone	WEB-172	render-reads-design-effects	required	The render takes frosted girdle, rounding and haze from the design, linked or not
+01c8d7d047ef2c98	W2.stone	WEB-172	reset-this-tab	required	Reset This Tab is one edit that one undo restores, and nothing on a default design
+01c8d7d047ef2c98	W2.stone	WEB-172	effects-left-render-settings	required	Render Settings holds no design effect and the Stone tab holds all of them
+01c8d7d047ef2c98	W2.stone	WEB-172	stone-effects-lesson	required	The stone effects lesson uses the Stone tab in the browser
+01c8d7d047ef2c98	W2.stone	WEB-172	slider-gesture-one-step	required	An effect slider gesture is one undo step with one lesson event
+01c8d7d047ef2c98	W2.stone	WEB-172	stale-gesture-retired	required	A gesture left over from another design edits and reports nothing
+01c8d7d047ef2c98	W2.stone	WEB-172	effect-edit-redraws	required	A switch or slider edit reaches the live picture at once
+01c8d7d047ef2c98	W2.stone	WEB-172	reset-asks-first	required	Reset This Tab asks first and Cancel keeps the effects
+01c8d7d047ef2c98	W2.stone	WEB-172	old-settings-keys-ignored	required	Stored settings with the three old keys load and keep no copy
+01c8d7d047ef2c98	W2.stone	WEB-172	mobile-reads-design-effects	required	The phone's render takes haze, edge rounding and the frosted girdle from the design
+ddfed50abd9095b8	W2.stone	WEB-173	place-words-reach-every-lesson	required	Every web lesson names the Stone tab as the desktop does and no side panel
+ddfed50abd9095b8	W2.stone	WEB-173	phrase-rule-flags-undrawn-only	required	A Stone tab line is flagged only when it names a part that is not drawn
+ddfed50abd9095b8	W2.stone	WEB-173	no-step-removes-advanced	required	No web step takes the advanced controls away
+ddfed50abd9095b8	W2.stone	WEB-173	material-step-wants-stone-tab	required	The walkthrough's material step moves to the Stone tab
+ab4f275d10728318	W2.stone	WEB-174	messages-name-stone-tab	required	No shared message sends the material, color or girdle width to Design Settings

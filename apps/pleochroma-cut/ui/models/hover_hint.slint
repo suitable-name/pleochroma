@@ -1,0 +1,15 @@
+// The line under the command bar: what the button under the pointer does. One owner at a time.
+export global HoverHint {
+    out property <string> owner;
+    out property <string> text;
+    public function show(owner: string, text: string) {
+        root.owner = owner;
+        root.text = text;
+    }
+    public function clear(owner: string) {
+        if (root.owner == owner) {
+            root.owner = "";
+            root.text = "";
+        }
+    }
+}

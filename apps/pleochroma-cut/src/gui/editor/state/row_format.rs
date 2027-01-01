@@ -3,44 +3,9 @@
 //! `EditorTierItem`/`IndexChipItem`. The per-tier formatting itself lives in
 //! `pleochroma_editor::view_model::row_format` (shared with the web app).
 
-use crate::{EditorTierItem, IndexChipItem, MainWindow};
+use crate::{EditorTierItem, IndexChipItem, MainWindow, TierTableEntry, TierTableRowKind};
 use pleochroma_editor::view_model::{IndexChip, TierRow, TierRowKind};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
-
-/// The longest line of a hand-wrapped tooltip, in characters. The built-in Slint
-/// `Tooltip` sizes itself from the unwrapped text but honours `\n`.
-pub(in crate::gui::editor) const TOOLTIP_LINE_CHARS: usize = 70;
-
-/// `text` with a `\n` put at the last space before a line would pass `width` characters,
-/// for the built-in Slint `Tooltip` (it cannot wrap by itself). Existing `\n` stay; a word
-/// longer than `width` keeps its own line. Wrapping already wrapped text changes nothing.
-/// Only for strings that feed a tooltip: a status line or an accessible label must not get
-/// the breaks.
-#[must_use]
-pub(in crate::gui::editor) fn wrap_tooltip_text(text: &str, width: usize) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    for (index, paragraph) in text.split('\n').enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        let mut line_chars = 0;
-        for word in paragraph.split_whitespace() {
-            let word_chars = word.chars().count();
-            if line_chars > 0 {
-                if line_chars + 1 + word_chars > width {
-                    out.push('\n');
-                    line_chars = 0;
-                } else {
-                    out.push(' ');
-                    line_chars += 1;
-                }
-            }
-            out.push_str(word);
-            line_chars += word_chars;
-        }
-    }
-    out
-}
+use slint::ComponentHandle;
 
 /// A girdle or table row's value text split into its number and its unit.
 ///
@@ -62,6 +27,15 @@ pub(in crate::gui::editor) fn split_share(constraint_kind: i32, text: &str) -> (
 pub(in crate::gui::editor) fn tier_item_from_row(row: TierRow) -> EditorTierItem {
     let (number, constraint_share) = split_share(row.constraint_kind, &row.constraint_text);
     let constraint_text = number.to_owned();
+    let search_key = tier_search_key(&row, &constraint_text, constraint_share);
+    let state_text = row.state_text();
+    let needs_look = row.needs_look();
+    // A free tier's Angle field seed is `angle_full`, so only a driven tier carries one.
+    let relation_seed = if row.relation_text.is_empty() {
+        String::new()
+    } else {
+        row.angle_seed
+    };
     EditorTierItem {
         index: row.index,
         angle_deg: row.angle_deg.into(),
@@ -81,21 +55,119 @@ pub(in crate::gui::editor) fn tier_item_from_row(row: TierRow) -> EditorTierItem
         needs_anchor: row.needs_anchor,
         imported_meet_text: row.imported_meet_text.into(),
         orbit_status: row.orbit_status.into(),
-        orbit_incomplete: row.orbit_incomplete,
-        is_detached: row.is_detached,
+        orbit_incomplete: row.orbit.incomplete,
+        is_detached: row.orbit.detached,
         block: row.block.into(),
         code: row.code.into(),
         margin_text: row.margin_text.into(),
         risk_level: row.risk_level,
         meet_partners_text: row.meet_partners_text.into(),
         warning_text: row.warning_text.into(),
+        state_text: state_text.into(),
+        needs_look,
         multi_selected: row.multi_selected,
         proposed_angle: row.proposed_angle.into(),
         kind: i32::from(row.kind == TierRowKind::Concave),
         tool_line: row.tool_line.into(),
         relation_text: row.relation_text.into(),
+        relation_seed: relation_seed.into(),
+        relation_note: row.relation_note.into(),
         frosting_text: row.frosting_text.into(),
+        search_key: search_key.into(),
+        table_row: 0,
     }
+}
+
+/// The heading a block starts the tier table with.
+fn block_heading(block: &str) -> &'static str {
+    match block {
+        "Pavilion" => "PAVILION",
+        "Crown" => "CROWN",
+        _ => "GIRDLE",
+    }
+}
+
+/// The rows of the tier table for `rows`: a heading row where the block changes, then the tier.
+/// Every row of the table has one height, so the table is a virtualized list; each tier learns its
+/// place (`table_row`) here, which the keyboard cursor scrolls to.
+#[must_use]
+pub(in crate::gui::editor) fn table_entries(rows: &mut [EditorTierItem]) -> Vec<TierTableEntry> {
+    let mut entries = Vec::with_capacity(rows.len() + 3);
+    let mut previous_block: Option<String> = None;
+    // The heading row of the block being filled, its first tier and how many tiers it holds.
+    let mut open: Option<(usize, usize)> = None;
+    for (position, row) in rows.iter_mut().enumerate() {
+        if previous_block.as_deref() != Some(row.block.as_str()) {
+            announce_block(
+                &mut entries,
+                open.take(),
+                position,
+                previous_block.as_deref(),
+            );
+            open = Some((entries.len(), position));
+            entries.push(TierTableEntry {
+                kind: TierTableRowKind::Heading,
+                tier: -1,
+                heading: block_heading(row.block.as_str()).into(),
+                announcement: slint::SharedString::default(),
+            });
+            previous_block = Some(row.block.to_string());
+        }
+        row.table_row = i32::try_from(entries.len()).unwrap_or(i32::MAX);
+        entries.push(TierTableEntry {
+            kind: TierTableRowKind::Tier,
+            tier: i32::try_from(position).unwrap_or(i32::MAX),
+            heading: slint::SharedString::default(),
+            announcement: slint::SharedString::default(),
+        });
+    }
+    announce_block(&mut entries, open, rows.len(), previous_block.as_deref());
+    entries
+}
+
+/// Writes what a screen reader says for the heading row of a finished block: the block and the
+/// steps of the tiers under it ("Pavilion block, tiers 1 to 8"), since Slint has no heading role
+/// and the heading must be announced as the heading of the tiers that follow.
+fn announce_block(
+    entries: &mut [TierTableEntry],
+    open: Option<(usize, usize)>,
+    end: usize,
+    block: Option<&str>,
+) {
+    let (Some((at, first)), Some(block)) = (open, block) else {
+        return;
+    };
+    entries[at].announcement = block_announcement(block, first, end).into();
+}
+
+/// "Pavilion block, tiers 1 to 8", or "Crown block, tier 9" for a block of one tier; `first` and
+/// `end` are positions in the table, the steps are one more.
+#[must_use]
+pub(in crate::gui::editor) fn block_announcement(block: &str, first: usize, end: usize) -> String {
+    if end <= first + 1 {
+        format!("{block} block, tier {}", first + 1)
+    } else {
+        format!("{block} block, tiers {} to {end}", first + 1)
+    }
+}
+
+/// The text the filter box of the tier table matches a row against, built once per row: name,
+/// indices, block, strategy, the constraint (with `%` for a share) and the tool line.
+#[must_use]
+pub(in crate::gui::editor) fn tier_search_key(
+    row: &TierRow,
+    constraint_text: &str,
+    constraint_share: bool,
+) -> String {
+    format!(
+        "{} {} {} {} {constraint_text}{} {}",
+        row.name,
+        row.indices,
+        row.block,
+        row.strategy,
+        if constraint_share { "%" } else { "" },
+        row.tool_line,
+    )
 }
 
 /// Maps a whole plain row list with [`tier_item_from_row`].
@@ -183,23 +255,36 @@ pub(in crate::gui::editor) fn push_multi_selected_count(ui: &MainWindow, count: 
         .set_multi_selected_count(i32::try_from(count).unwrap_or(i32::MAX));
 }
 
+/// The row push shared with the other lists (`crate::gui::model_sync::push_rows`): only rows
+/// that changed are written, and a changed count adds or removes rows at the end of the same model.
+/// The cutting rows, manufacturability warnings and selected tier chips in the view use it too.
+pub(in crate::gui::editor) use crate::gui::model_sync::push_rows;
+
+/// How many of `rows` are flat tiers; the concave rows follow them.
+fn flat_rows(rows: &[EditorTierItem]) -> i32 {
+    let count = rows.iter().filter(|row| row.kind == 0).count();
+    i32::try_from(count).unwrap_or(i32::MAX)
+}
+
 /// Pushes `rows` into `EditorModel.tiers`. With an unchanged row count the existing model
 /// is updated row by row ([`slint::Model::set_row_data`]). Slint rebuilds a `for` loop's
 /// row components only when the model itself is replaced, so this keeps keyboard focus
-/// in an open inline angle edit. A changed count replaces the model.
+/// in an open inline angle edit. A changed count keeps the model too.
 ///
-/// Invokes `EditorModel.recompute_dirty` itself: the `changed tiers` watcher in
-/// `editor.slint` fires only when the property is reassigned, not for in-place row
-/// updates.
+/// Invokes `EditorModel.recompute_dirty` itself: nothing in `editor.slint` watches the list.
 pub(in crate::gui::editor) fn push_tiers(ui: &MainWindow, mut rows: Vec<EditorTierItem>) {
-    // Tooltip-only text, and the built-in Slint Tooltip cannot wrap: break it here, after
-    // the row builders, whose output stays plain.
-    for row in &mut rows {
-        if !row.strategy_detail.is_empty() {
-            row.strategy_detail =
-                wrap_tooltip_text(&row.strategy_detail, TOOLTIP_LINE_CHARS).into();
-        }
-    }
+    let entries = table_entries(&mut rows);
+    ui.global::<crate::EditorModel>()
+        .set_flat_tier_count(flat_rows(&rows));
+    ui.global::<crate::EditorModel>()
+        .set_any_tier_detached(rows.iter().any(|row| row.is_detached));
+    push_rows(
+        &ui.global::<crate::EditorModel>().get_table_rows(),
+        entries,
+        |model| {
+            ui.global::<crate::EditorModel>().set_table_rows(model);
+        },
+    );
     push_rows(
         &ui.global::<crate::EditorModel>().get_tiers(),
         rows,
@@ -210,32 +295,10 @@ pub(in crate::gui::editor) fn push_tiers(ui: &MainWindow, mut rows: Vec<EditorTi
     ui.global::<crate::EditorModel>().invoke_recompute_dirty();
 }
 
-/// The generic form of [`push_tiers`]'s update: reuses `current` through
-/// [`slint::Model::set_row_data`] when its row count matches `rows`, and calls `set` with
-/// a new `ModelRc` only when the length changed. `set` is never called on the reuse path,
-/// so the `changed tiers` watcher does not fire for a plain edit.
-///
-/// Callers decide what to push; this decides only how it reaches `EditorModel`. The
-/// cutting rows, manufacturability warnings and selected tier chips in the view use it
-/// too (`push_stale_content`, `push_manufacturability_and_preform_scratch`,
-/// `push_selected_tier_chips`).
-pub(in crate::gui::editor) fn push_rows<T: Clone + 'static>(
-    current: &ModelRc<T>,
-    rows: Vec<T>,
-    set: impl FnOnce(ModelRc<T>),
-) {
-    if current.row_count() == rows.len() {
-        for (index, row) in rows.into_iter().enumerate() {
-            current.set_row_data(index, row);
-        }
-    } else {
-        set(ModelRc::new(VecModel::from(rows)));
-    }
-}
-
 #[cfg(test)]
-mod concave_row_tests {
+mod tests {
     use super::*;
+    use pleochroma_editor::view_model::TierSolveState;
 
     fn row(kind: TierRowKind, index: i32, name: &str) -> TierRow {
         TierRow {
@@ -268,6 +331,24 @@ mod concave_row_tests {
         assert_eq!(items[0].tool_line.as_str(), "");
     }
 
+    /// The state mark gets the sentence and the look of the row's state.
+    #[test]
+    fn a_row_carries_its_sentence_to_the_table() {
+        let mut failed = row(TierRowKind::Flat, 0, "P1");
+        failed.solve_state = TierSolveState::Failed;
+        failed.strategy_detail = "no corner".to_owned();
+        let mut solved = row(TierRowKind::Flat, 1, "C1");
+        solved.solve_state = TierSolveState::Solved;
+        let items = tier_items_from_rows(vec![failed, solved]);
+        assert_eq!(
+            items[0].state_text.as_str(),
+            "The solver could not place this tier: no corner."
+        );
+        assert!(items[0].needs_look);
+        assert_eq!(items[1].state_text.as_str(), "Solved");
+        assert!(!items[1].needs_look);
+    }
+
     /// The table's code column reads `EditorTierItem::code`, for flat and concave rows alike.
     #[test]
     fn a_rows_code_reaches_the_table_item() {
@@ -296,21 +377,87 @@ mod concave_row_tests {
         assert!(item.constraint_share);
     }
 
+    /// The tier table is a list of equal rows: a heading row where the block changes, and each
+    /// tier knows the row it sits in (the keyboard cursor scrolls to it).
     #[test]
-    fn tooltip_text_breaks_at_spaces_and_wrapping_twice_changes_nothing() {
-        let text = "Slow: runs locally off the UI thread and can be cancelled. \
-                    Verification never edits constraints.";
-        let wrapped = wrap_tooltip_text(text, 40);
-        assert!(wrapped.contains('\n'));
-        assert!(wrapped.lines().all(|line| line.chars().count() <= 40));
-        assert_eq!(wrapped.replace('\n', " "), text);
-        assert_eq!(wrap_tooltip_text(&wrapped, 40), wrapped);
-        assert_eq!(wrap_tooltip_text("short", 40), "short");
-        assert_eq!(wrap_tooltip_text("a\nb", 40), "a\nb");
-        assert_eq!(wrap_tooltip_text("", 40), "");
+    fn the_table_has_a_heading_row_per_block_and_every_tier_knows_its_row() {
+        let mut rows = Vec::new();
+        for (index, block) in ["Pavilion", "Pavilion", "Girdle", "Crown", "Crown"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut tier = row(TierRowKind::Flat, i32::try_from(index).unwrap_or(0), "T");
+            tier.block = block.to_owned();
+            rows.push(tier);
+        }
+        let mut items = tier_items_from_rows(rows);
+        let entries = table_entries(&mut items);
+        let kinds: Vec<(bool, i32)> = entries
+            .iter()
+            .map(|entry| (entry.kind == TierTableRowKind::Heading, entry.tier))
+            .collect();
         assert_eq!(
-            wrap_tooltip_text("unbroken-word more", 5),
-            "unbroken-word\nmore"
+            kinds,
+            [
+                (true, -1),
+                (false, 0),
+                (false, 1),
+                (true, -1),
+                (false, 2),
+                (true, -1),
+                (false, 3),
+                (false, 4)
+            ]
+        );
+        let places: Vec<i32> = items.iter().map(|item| item.table_row).collect();
+        assert_eq!(places, [1, 2, 4, 6, 7]);
+        assert_eq!(entries[0].heading.as_str(), "PAVILION");
+        assert_eq!(entries[5].heading.as_str(), "CROWN");
+    }
+
+    /// A block's heading row is announced as the heading of the tiers that follow it (the block
+    /// and their steps), and a tier row announces nothing of its own.
+    #[test]
+    fn a_heading_row_announces_the_tiers_that_follow_it() {
+        let mut rows = Vec::new();
+        for (index, block) in ["Pavilion", "Pavilion", "Girdle", "Crown", "Crown"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut tier = row(TierRowKind::Flat, i32::try_from(index).unwrap_or(0), "T");
+            tier.block = block.to_owned();
+            rows.push(tier);
+        }
+        let mut items = tier_items_from_rows(rows);
+        let entries = table_entries(&mut items);
+        assert_eq!(
+            entries[0].announcement.as_str(),
+            "Pavilion block, tiers 1 to 2"
+        );
+        assert_eq!(entries[3].announcement.as_str(), "Girdle block, tier 3");
+        assert_eq!(
+            entries[5].announcement.as_str(),
+            "Crown block, tiers 4 to 5"
+        );
+        assert_eq!(entries[1].announcement.as_str(), "");
+    }
+
+    /// The row carries its filter text, so a filter matches rows by name, block, constraint
+    /// (with its `%`) and tool line.
+    #[test]
+    fn a_row_carries_its_filter_search_key() {
+        let mut share_row = row(TierRowKind::Flat, 0, "G1");
+        share_row.name = "Girdle".to_owned();
+        share_row.constraint_kind = 4;
+        share_row.constraint_text = "2.5%".to_owned();
+        share_row.tool_line = "tool 3".to_owned();
+        let key = tier_item_from_row(share_row.clone()).search_key.to_string();
+        assert_eq!(
+            key,
+            format!(
+                "{} {} {} {} 2.5% tool 3",
+                share_row.name, share_row.indices, share_row.block, share_row.strategy
+            )
         );
     }
 
@@ -329,6 +476,71 @@ mod concave_row_tests {
     }
 
     #[test]
+    fn the_flat_count_follows_the_table() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let editor = ui.global::<crate::EditorModel>();
+            let two = || {
+                vec![
+                    row(TierRowKind::Flat, 0, "P1"),
+                    row(TierRowKind::Flat, 1, "C1"),
+                ]
+            };
+            let mut three = two();
+            three.push(row(TierRowKind::Concave, 0, "Groove"));
+
+            assert_eq!(flat_rows(&[]), 0);
+            assert_eq!(flat_rows(&tier_items_from_rows(two())), 2);
+            let items = tier_items_from_rows(three);
+            assert_eq!(flat_rows(&items), 2);
+
+            push_tiers(&ui, items);
+            assert_eq!(editor.get_flat_tier_count(), 2);
+            for (selected, flat) in [(1, true), (2, false), (-1, false)] {
+                editor.set_selected_tier_index(selected);
+                let state = crate::gui::commands::capture(&ui);
+                assert_eq!(
+                    state.has(pleochroma_editor::commands::state::Fact::FlatTierSelected),
+                    flat,
+                    "row {selected}"
+                );
+            }
+        });
+    }
+
+    /// The fact the Simple interface's note reads, also when the rows change in place.
+    #[test]
+    fn the_push_says_whether_a_tier_is_detached() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let editor = ui.global::<crate::EditorModel>();
+            let items = |count: i32, detached: Option<i32>| -> Vec<EditorTierItem> {
+                (0..count)
+                    .map(|index| {
+                        let mut item = tier_item_from_row(row(TierRowKind::Flat, index, "P1"));
+                        item.is_detached = detached == Some(index);
+                        item
+                    })
+                    .collect()
+            };
+
+            push_tiers(&ui, items(3, None));
+            assert!(!editor.get_any_tier_detached());
+            let held = editor.get_tiers();
+            push_tiers(&ui, items(3, Some(1)));
+            assert!(editor.get_any_tier_detached());
+            assert_eq!(editor.get_tiers(), held);
+            push_tiers(&ui, items(3, None));
+            assert!(!editor.get_any_tier_detached());
+            assert_eq!(editor.get_tiers(), held);
+            push_tiers(&ui, items(0, None));
+            assert!(!editor.get_any_tier_detached());
+            push_tiers(&ui, items(4, Some(3)));
+            assert!(editor.get_any_tier_detached());
+        });
+    }
+
+    #[test]
     fn a_position_past_the_flat_tiers_names_the_concave_tier_and_nothing_else_does() {
         // Two flat tiers, two concave ones: positions 2 and 3 are the concave tiers.
         assert_eq!(concave_tier_index(2, 2, 2), Some(0));
@@ -341,5 +553,53 @@ mod concave_row_tests {
             None,
             "a planar design has none"
         );
+    }
+}
+
+#[cfg(test)]
+mod push_tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use pleochroma_cut_ui_units::{on_ui_thread, pump};
+    use slint::{ComponentHandle, Model};
+
+    use super::push_tiers;
+    use crate::{EditorModel, EditorTierItem, MainWindow};
+
+    fn tiers(count: i32) -> Vec<EditorTierItem> {
+        (0..count).map(|index| EditorTierItem {
+            index,
+            name: format!("T{index}").into(),
+            ..EditorTierItem::default()
+        }).collect()
+    }
+
+    #[test]
+    fn the_unsaved_mark_is_worked_out_with_every_push_of_the_tiers() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let editor = ui.global::<EditorModel>();
+            pump(0);
+
+            let calls = Rc::new(Cell::new(0_usize));
+            let recorded = Rc::clone(&calls);
+            editor.on_recompute_dirty(move || recorded.set(recorded.get() + 1));
+
+            push_tiers(&ui, tiers(2));
+            pump(0);
+            let held_tiers = editor.get_tiers();
+            let held_table = editor.get_table_rows();
+            assert_eq!(held_tiers.row_count(), 2);
+            assert_eq!(calls.get(), 1);
+
+            for (pushed, expected) in [(2, 2), (3, 3), (0, 0)] {
+                push_tiers(&ui, tiers(pushed));
+                pump(0);
+                assert_eq!(editor.get_tiers(), held_tiers);
+                assert_eq!(editor.get_table_rows(), held_table);
+                assert_eq!(editor.get_tiers().row_count(), expected);
+            }
+            assert_eq!(calls.get(), 4);
+        });
     }
 }

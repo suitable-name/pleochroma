@@ -16,7 +16,7 @@ use super::{DatasetSplit, DesignEntry};
 
 /// Revision of [`DatasetSplit::semantic_identity_fields`]: bump it when a listed field changes
 /// meaning (adding a field with a recorded legacy value does not need a bump).
-pub const CORPUS_IDENTITY_REVISION: u32 = 1;
+pub const CORPUS_IDENTITY_REVISION: u32 = 2;
 
 impl DatasetSplit {
     /// Exact legacy-shaped identity shared by recovery and completed evaluation journals.
@@ -25,13 +25,54 @@ impl DatasetSplit {
         format!("{:?}", CorpusIdentity(self))
     }
 
-    /// Field-level corpus identity for recovery: every sampling-relevant input under a stable
-    /// field name. Skipped records count by position and title only, so a reworded skip reason
-    /// keeps a run valid, while a record that starts or stops loading changes `records`. Designs
-    /// and authored materials are compared by digest; `physical_size_augmented` is reporting
-    /// metadata and is excluded.
+    /// Field-level identity of historical revision-one recovery bundles.
     #[must_use]
     pub fn semantic_identity_fields(&self) -> BTreeMap<String, String> {
+        let mut fields = self.common_identity_fields();
+        for (index, entry) in self.entries.iter().enumerate() {
+            let material = entry
+                .authored_material
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), debug_digest);
+            fields.insert(
+                format!("entries[{index}].design"),
+                debug_digest(&entry.design),
+            );
+            fields.insert(format!("entries[{index}].authored_material"), material);
+        }
+        fields
+    }
+
+    /// Canonical field identities written by current recovery and evaluation.
+    pub(crate) fn canonical_identity_fields(
+        &self,
+    ) -> Result<BTreeMap<String, String>, pleochroma_ai::env::EnvError> {
+        use pleochroma_ai::env::recovery::{authored_design_identity, resolved_material_identity};
+
+        let mut fields = self.common_identity_fields();
+        for (index, entry) in self.entries.iter().enumerate() {
+            let design = authored_design_identity(&entry.design)?;
+            let material = entry
+                .authored_material
+                .as_ref()
+                .map(resolved_material_identity)
+                .transpose()?
+                .unwrap_or_else(|| "none".to_owned());
+            fields.insert(format!("entries[{index}].design"), design);
+            fields.insert(format!("entries[{index}].authored_material"), material);
+        }
+        fields.insert(
+            "family_by_entry".to_owned(),
+            self.family_by_entry()
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        Ok(fields)
+    }
+
+    fn common_identity_fields(&self) -> BTreeMap<String, String> {
         let list = |indices: &[usize]| {
             indices
                 .iter()
@@ -59,23 +100,11 @@ impl DatasetSplit {
             fields.insert(format!("skipped[{index}].title"), skipped.title.clone());
         }
         for (index, entry) in self.entries.iter().enumerate() {
-            let DesignEntry {
-                id,
-                title,
-                filename,
-                design,
-                authored_material,
-                physical_size_augmented: _,
-            } = entry;
-            let material = authored_material
-                .as_ref()
-                .map_or_else(|| "none".to_owned(), debug_digest);
+            let prefix = format!("entries[{index}]");
             fields.extend([
-                (format!("entries[{index}].id"), id.to_string()),
-                (format!("entries[{index}].title"), title.clone()),
-                (format!("entries[{index}].filename"), filename.clone()),
-                (format!("entries[{index}].design"), debug_digest(design)),
-                (format!("entries[{index}].authored_material"), material),
+                (format!("{prefix}.id"), entry.id.to_string()),
+                (format!("{prefix}.title"), entry.title.clone()),
+                (format!("{prefix}.filename"), entry.filename.clone()),
             ]);
         }
         fields
@@ -184,33 +213,42 @@ mod tests {
 
     #[test]
     fn reporting_provenance_does_not_change_identity_but_sampling_inputs_do() {
-        let mut split = DatasetSplit::fixture();
+        let split = DatasetSplit::fixture();
         let identity = split.recovery_identity();
-        split.entries[0].physical_size_augmented = !split.entries[0].physical_size_augmented;
-        assert_eq!(split.recovery_identity(), identity);
-
-        let old_width = split.entries[0].design.girdle_diameter_mm;
-        split.entries[0].design.girdle_diameter_mm = Some(old_width.unwrap_or(7.0) + 1.0);
-        assert_ne!(split.recovery_identity(), identity);
-        split.entries[0].design.girdle_diameter_mm = old_width;
-        split.entries[0].authored_material = Some(pleochroma_ai::env::design_source_material(
-            &split.entries[0].design,
-        ));
-        assert_ne!(split.recovery_identity(), identity);
+        let provenance = split.with_test_changes(|data| {
+            data.entries_mut()[0].physical_size_augmented =
+                !data.entries[0].physical_size_augmented;
+        });
+        assert_eq!(provenance.recovery_identity(), identity);
+        let width = split.with_test_changes(|data| {
+            let design = &mut data.entries_mut()[0].design;
+            design.girdle_diameter_mm = Some(design.girdle_diameter_mm.unwrap_or(7.0) + 1.0);
+        });
+        assert_ne!(width.recovery_identity(), identity);
+        let material = split.with_test_changes(|data| {
+            let entry = &mut data.entries_mut()[0];
+            entry.authored_material =
+                Some(pleochroma_ai::env::design_source_material(&entry.design));
+        });
+        assert_ne!(material.recovery_identity(), identity);
     }
 
     #[test]
     fn semantic_identity_ignores_skip_text_and_provenance_but_names_changed_inputs() {
-        let mut split = DatasetSplit::fixture();
-        split.by_record.push(None);
-        split.skipped.push(crate::dataset::SkippedRecord {
-            title: "Broken attachment".to_owned(),
-            reason: ".asc parse error: line 3".to_owned(),
+        let split = DatasetSplit::fixture().with_test_changes(|data| {
+            data.by_record.push(None);
+            data.skipped.push(crate::dataset::SkippedRecord {
+                title: "Broken attachment".to_owned(),
+                reason: ".asc parse error: line 3".to_owned(),
+            });
         });
         let fields = split.semantic_identity_fields();
         let legacy = split.recovery_identity();
-        split.skipped[0].reason = "unsupported design representation: reworded".to_owned();
-        split.entries[0].physical_size_augmented = !split.entries[0].physical_size_augmented;
+        let split = split.with_test_changes(|data| {
+            data.skipped[0].reason = "unsupported design representation: reworded".to_owned();
+            data.entries_mut()[0].physical_size_augmented =
+                !data.entries[0].physical_size_augmented;
+        });
         assert_eq!(split.semantic_identity_fields(), fields);
         assert_ne!(
             split.recovery_identity(),
@@ -218,9 +256,12 @@ mod tests {
             "the legacy form embeds the reason text"
         );
 
-        split.entries[0].design.girdle_diameter_mm =
-            Some(split.entries[0].design.girdle_diameter_mm.unwrap_or(7.0) + 1.0);
-        let changed = split.semantic_identity_fields();
+        let changed = split
+            .with_test_changes(|data| {
+                let design = &mut data.entries_mut()[0].design;
+                design.girdle_diameter_mm = Some(design.girdle_diameter_mm.unwrap_or(7.0) + 1.0);
+            })
+            .semantic_identity_fields();
         assert_ne!(changed["entries[0].design"], fields["entries[0].design"]);
         assert_eq!(changed["entries[0].title"], fields["entries[0].title"]);
         assert_eq!(changed["entries[0].authored_material"], "none");

@@ -3,8 +3,9 @@ import { Theme } from "../components/theme.slint";
 import { AppModel } from "../models/app_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
 import { InspectorModel, Verdict } from "inspector_model.slint";
-import { DesignSettingsModel } from "design_settings.slint";
+import { StoneModel } from "stone_model.slint";
 import { Divider, FieldLabel, InfoLine, MaterialGuessBadge, SectionTitle, VerdictChip } from "inspector_widgets.slint";
+import { AdvancedNote } from "../components/advanced_note.slint";
 
 // One proportion figure with its verdict chip; the verdict's reason is shown beneath it
 // when the figure is near or outside its window.
@@ -28,11 +29,19 @@ component FigureRow inherits VerticalLayout {
 // The Preform tab: the starting rough, the read-only proportions with their verdicts, and the
 // real-unit yield inputs and results.
 export component PreformTab inherits VerticalLayout {
+    // Whether a control the Simple interface hides holds a value that is not its default.
+    pure function advanced-in-use() -> bool {
+        return InspectorModel.preform-y-offset-mm.to-float() != 0
+            || InspectorModel.specific-gravity-override != "";
+    }
+
     spacing: 8px;
 
     SectionTitle { text: "Preform"; }
+    if !GuideModel.shows-advanced() && root.advanced-in-use(): AdvancedNote {}
     ComboBox {
         model: ["Block", "Cylinder"];
+        accessible-label: "Preform Shape";
         current-index <=> InspectorModel.preform-shape-index;
         selected => { InspectorModel.preform-pending = true; }
     }
@@ -46,28 +55,43 @@ export component PreformTab inherits VerticalLayout {
     FieldLabel { text: "Half-Width (Model Units, Girdle Half-Width = 1)"; }
     LineEdit {
         text <=> InspectorModel.preform-half-width;
+        accessible-label: "Half-Width (Model Units, Girdle Half-Width = 1)";
         edited => { InspectorModel.preform-pending = true; }
-        changed has-focus => { AppModel.text-focus = self.has-focus; }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+        changed has-focus => { AppModel.report-text-focus(self.has-focus); }
     }
     if InspectorModel.readout.half-width-mm != "": Text { text: InspectorModel.readout.half-width-mm; font-size: 9px; color: Theme.text-muted; }
     FieldLabel { text: "Length / Width (Ratio)"; }
     LineEdit {
         text <=> InspectorModel.preform-length-over-width;
+        accessible-label: "Length / Width (Ratio)";
         edited => { InspectorModel.preform-pending = true; }
-        changed has-focus => { AppModel.text-focus = self.has-focus; }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+        changed has-focus => { AppModel.report-text-focus(self.has-focus); }
     }
     FieldLabel { text: "Depth (Model Units, Girdle Half-Width = 1)"; }
     LineEdit {
         text <=> InspectorModel.preform-depth;
+        accessible-label: "Depth (Model Units, Girdle Half-Width = 1)";
         edited => { InspectorModel.preform-pending = true; }
-        changed has-focus => { AppModel.text-focus = self.has-focus; }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+        changed has-focus => { AppModel.report-text-focus(self.has-focus); }
     }
     if InspectorModel.readout.depth-mm != "": Text { text: InspectorModel.readout.depth-mm; font-size: 9px; color: Theme.text-muted; }
-    FieldLabel { text: "Girdle Y-Offset (mm; positive moves the girdle plane toward the crown)"; }
-    LineEdit {
-        text <=> InspectorModel.preform-y-offset-mm;
-        edited => { InspectorModel.preform-pending = true; }
-        changed has-focus => { AppModel.text-focus = self.has-focus; }
+    if GuideModel.shows-advanced(): VerticalLayout {
+        spacing: 8px;
+        FieldLabel { text: "Girdle Y-Offset (mm; positive moves the girdle plane toward the crown)"; }
+        LineEdit {
+            text <=> InspectorModel.preform-y-offset-mm;
+            accessible-label: "Girdle Y-Offset (mm)";
+            edited => { InspectorModel.preform-pending = true; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+        }
     }
     Button {
         text: InspectorModel.preform-pending ? "Apply Preform *" : "Apply Preform";
@@ -88,11 +112,11 @@ export component PreformTab inherits VerticalLayout {
     InfoLine { text: "Crown Height: " + InspectorModel.readout.crown-height; }
     InfoLine { text: "Pavilion Depth: " + InspectorModel.readout.pavilion-depth; }
     FigureRow {
-        text: "Crown Angle (Main Facet): " + (InspectorModel.verdicts.crown-angle.level >= 0 ? "estimated from schedule" : "-");
+        text: "Crown Angle (Main Facet): " + (InspectorModel.verdicts.crown-angle.level >= 0 ? "estimated from the cutting instructions" : "-");
         verdict: InspectorModel.verdicts.crown-angle;
     }
     FigureRow {
-        text: "Pavilion Angle (Main Facet): " + (InspectorModel.verdicts.pavilion-angle.level >= 0 ? "estimated from schedule" : "-");
+        text: "Pavilion Angle (Main Facet): " + (InspectorModel.verdicts.pavilion-angle.level >= 0 ? "estimated from the cutting instructions" : "-");
         verdict: InspectorModel.verdicts.pavilion-angle;
     }
     FigureRow {
@@ -108,23 +132,32 @@ export component PreformTab inherits VerticalLayout {
     Divider {}
 
     SectionTitle { text: "Yield"; }
-    InfoLine {
-        text: "Eff. RI " + (DesignSettingsModel.effective-ri-text == "" ? "-" : DesignSettingsModel.effective-ri-text) + ": " + DesignSettingsModel.ri-source-text;
+    if GuideModel.shows-advanced(): InfoLine {
+        text: "Eff. RI " + (StoneModel.effective-ri-text == "" ? "-" : StoneModel.effective-ri-text) + ": " + StoneModel.ri-source-text;
     }
     MaterialGuessBadge {}
     FieldLabel { text: "Girdle Width (mm)"; }
     LineEdit {
         text <=> InspectorModel.girdle-diameter-mm;
         placeholder-text: "unset";
+        accessible-label: "Girdle Width (mm)";
         edited => { InspectorModel.yield-pending = true; }
-        changed has-focus => { AppModel.text-focus = self.has-focus; }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+        changed has-focus => { AppModel.report-text-focus(self.has-focus); }
     }
-    FieldLabel { text: "Specific Gravity Override (carat estimate only)"; }
-    LineEdit {
-        text <=> InspectorModel.specific-gravity-override;
-        placeholder-text: "use material default";
-        edited => { InspectorModel.yield-pending = true; }
-        changed has-focus => { AppModel.text-focus = self.has-focus; }
+    if GuideModel.shows-advanced(): VerticalLayout {
+        spacing: 8px;
+        FieldLabel { text: "SG (carat estimate only)"; }
+        LineEdit {
+            text <=> InspectorModel.specific-gravity-override;
+            placeholder-text: "use material default";
+            accessible-label: "SG (carat estimate only)";
+            edited => { InspectorModel.yield-pending = true; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+        }
     }
     Button {
         text: InspectorModel.yield-pending ? "Apply Yield Inputs *" : "Apply Yield Inputs";
@@ -134,7 +167,7 @@ export component PreformTab inherits VerticalLayout {
     }
     InfoLine { text: "Volumetric Yield: " + (InspectorModel.readout.volumetric-yield == "" ? "-" : InspectorModel.readout.volumetric-yield); }
     InfoLine { text: "Est. Carat Weight: " + (InspectorModel.readout.carat-weight == "" ? "-" : InspectorModel.readout.carat-weight); }
-    InfoLine { text: "Specific Gravity Used: " + (InspectorModel.readout.specific-gravity-used == "" ? "-" : InspectorModel.readout.specific-gravity-used); }
+    if GuideModel.shows-advanced(): InfoLine { text: "Specific Gravity Used: " + (InspectorModel.readout.specific-gravity-used == "" ? "-" : InspectorModel.readout.specific-gravity-used); }
     if InspectorModel.readout.preform-fit-warning != "": Text {
         text: "\u{26A0} " + InspectorModel.readout.preform-fit-warning;
         font-size: 10px;

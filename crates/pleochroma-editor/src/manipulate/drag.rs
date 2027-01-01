@@ -5,15 +5,17 @@ use super::{
     handles::{HandleKind, HandleLayout},
     projection::ScreenPoint,
 };
-use crate::session::clamp_nudge_to_side;
+use crate::session::clamp_direct_angle;
 use pleochroma::geometry::plane::tier_is_crown_side;
 
-/// A facet is never steeper than a vertical wall.
-const MAX_ANGLE_DEG: f64 = 90.0;
+/// A mouse or pen press must travel this many logical pixels before it moves a handle:
+/// inside the dead zone the drag keeps the exact start value, so a click is never an
+/// edit.
+pub const POINTER_DEAD_ZONE_PX: f32 = 3.0;
 
-/// Below this many pixels per unit a handle is edge-on to the view: dragging it would
-/// divide by (almost) zero, so the value stays where it was.
-const MIN_PIXELS_PER_UNIT: f32 = 1e-6;
+/// A touch press must travel this many logical pixels (dp) before it moves a handle:
+/// inside the dead zone the drag keeps the exact start value, so a tap is never an edit.
+pub const TOUCH_DEAD_ZONE_PX: f32 = 8.0;
 
 /// Tags a drag key so it never equals another key family's value in practice.
 const DRAG_KEY_TAG: u64 = 0xD4A6_0000_0000_0000;
@@ -69,6 +71,24 @@ pub struct DragStart {
     /// The handle layout at pointer-down (kept fixed for the whole gesture, so the
     /// mapping from pixels to units does not shift under the pointer).
     pub layout: HandleLayout,
+    /// Radius of the dead zone around `pointer` in pick pixels: a pointer inside it keeps
+    /// the exact start value. A front end converts [`POINTER_DEAD_ZONE_PX`] for mouse and
+    /// pen or [`TOUCH_DEAD_ZONE_PX`] for touch to pick pixels with the same fit it uses
+    /// for the grab radius.
+    pub dead_zone_px: f32,
+}
+
+impl DragStart {
+    /// The value the handle has before any pointer travel: the start angle, the start
+    /// mast or zero teeth.
+    #[must_use]
+    pub const fn untouched(&self) -> DragValue {
+        match self.kind {
+            HandleKind::Angle => DragValue::AngleDeg(self.start_angle_deg),
+            HandleKind::Depth => DragValue::Mast(self.start_mast),
+            HandleKind::Index => DragValue::IndexTeeth(0),
+        }
+    }
 }
 
 /// The value a drag currently asks for, by handle kind.
@@ -116,14 +136,22 @@ fn round_free_mast(value: f64) -> f64 {
 }
 
 /// Pointer travel from the drag start, projected on the unit screen direction `dir`,
-/// expressed in units at `pixels_per_unit`. Zero when the handle is edge-on.
-fn travel_units(start: &DragStart, pointer: ScreenPoint, dir: (f32, f32), per_unit: f32) -> f64 {
-    if !per_unit.is_finite() || per_unit <= MIN_PIXELS_PER_UNIT {
-        return 0.0;
+/// expressed in units at `per_unit`. A handle that [`HandleLayout::usable`] rejects, or an
+/// invalid or edge-on projection, leaves the start value untouched, even when it is off
+/// the snap grid.
+fn travel_units(
+    start: &DragStart,
+    pointer: ScreenPoint,
+    dir: (f32, f32),
+    per_unit: f32,
+) -> Option<f64> {
+    if !start.layout.usable(start.kind) || !per_unit.is_finite() || per_unit <= 0.0 {
+        return None;
     }
     let (dx, dy) = start.pointer.delta_to(pointer);
     let pixels = dx.mul_add(dir.0, dy * dir.1);
-    f64::from(pixels / per_unit)
+    let travel = pixels / per_unit;
+    travel.is_finite().then_some(f64::from(travel))
 }
 
 fn angle_value(start: &DragStart, pointer: ScreenPoint, snap: SnapMode) -> DragValue {
@@ -135,43 +163,46 @@ fn angle_value(start: &DragStart, pointer: ScreenPoint, snap: SnapMode) -> DragV
     } else {
         -1.0
     };
-    let degrees = travel_units(start, pointer, layout.angle_dir, layout.pixels_per_degree);
+    let Some(degrees) = travel_units(start, pointer, layout.angle_dir, layout.pixels_per_degree)
+    else {
+        return start.untouched();
+    };
     let raw = side.mul_add(degrees, start.start_angle_deg);
     let snapped = snap
         .angle_step_deg()
         .map_or_else(|| round_free_angle(raw), |step| snap_to_step(raw, step));
-    let capped = if snapped.abs() > MAX_ANGLE_DEG {
-        MAX_ANGLE_DEG.copysign(snapped)
-    } else {
-        snapped
-    };
-    DragValue::AngleDeg(clamp_nudge_to_side(start.start_angle_deg, capped))
+    let angle = clamp_direct_angle(start.start_angle_deg, snapped)
+        .map_or(start.start_angle_deg, |(value, _)| value);
+    DragValue::AngleDeg(angle)
 }
 
 fn mast_value(start: &DragStart, pointer: ScreenPoint, snap: SnapMode) -> DragValue {
     let layout = &start.layout;
-    let units = travel_units(
+    let Some(units) = travel_units(
         start,
         pointer,
         layout.depth_dir,
         layout.pixels_per_mast_unit,
-    );
+    ) else {
+        return start.untouched();
+    };
     let raw = (start.start_mast.abs() + units).max(0.0);
     let magnitude = snap
         .mast_step()
-        .map_or_else(|| round_free_mast(raw), |step| snap_to_step(raw, step))
-        .max(0.0);
+        .map_or_else(|| round_free_mast(raw), |step| snap_to_step(raw, step));
+    if !start.start_mast.is_finite() || !magnitude.is_finite() {
+        return start.untouched();
+    }
     DragValue::Mast(magnitude.copysign(start.start_mast))
 }
 
 fn index_value(start: &DragStart, pointer: ScreenPoint) -> DragValue {
     let layout = &start.layout;
-    let teeth = travel_units(start, pointer, layout.index_dir, layout.pixels_per_tooth);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a whole number of gear teeth from a finite pointer travel; `as` saturates"
-    )]
-    let whole_teeth = teeth.round() as i64;
+    let Some(teeth) = travel_units(start, pointer, layout.index_dir, layout.pixels_per_tooth)
+    else {
+        return start.untouched();
+    };
+    let whole_teeth = pleochroma::cast::f64_to_i64(teeth.round());
     DragValue::IndexTeeth(whole_teeth)
 }
 
@@ -179,19 +210,27 @@ fn index_value(start: &DragStart, pointer: ScreenPoint) -> DragValue {
 ///
 /// - **Angle**: `start_angle` plus the pointer travel along `angle_dir` divided by
 ///   `pixels_per_degree`, snapped, then held to the tier's own side of zero by
-///   [`clamp_nudge_to_side`] (so a crown tier stops at `+0.0`, a pavilion tier at
+///   [`crate::session::clamp_nudge_to_side`] (so a crown tier stops at `+0.0`, a pavilion tier at
 ///   `-0.0`) and to at most 90 degrees. The travel counts toward a larger `|angle|`,
 ///   which is a larger angle on the crown and a more negative one on the pavilion --
-///   the way the handle's tip points.
+///   the way the handle's lever points.
 /// - **Mast**: keeps `start_mast`'s sign; the magnitude is `|start|` plus the travel
 ///   along `depth_dir` divided by `pixels_per_mast_unit`, never below 0, then snapped.
 ///   Dragging along `+depth_dir` (the outward normal) grows the magnitude.
 /// - **Index**: the travel along `index_dir` in whole teeth (rounded), whatever `snap`
 ///   says.
 ///
-/// A handle that is edge-on to the view (pixels-per-unit about 0) keeps its start value.
+/// A pointer within `start.dead_zone_px` of the press keeps the exact start value, so a
+/// click or tap is never an edit; snapping applies only once the pointer has left the
+/// dead zone. A pointer that comes back into the zone gets the exact start value again.
+///
+/// A nonfinite pointer, direction or travel, and a handle that [`HandleLayout::usable`]
+/// rejects, keep the exact start value (zero teeth for an index drag).
 #[must_use]
 pub fn drag_value(start: &DragStart, pointer: ScreenPoint, snap: SnapMode) -> DragValue {
+    if start.pointer.distance(pointer) <= start.dead_zone_px {
+        return start.untouched();
+    }
     match start.kind {
         HandleKind::Angle => angle_value(start, pointer, snap),
         HandleKind::Depth => mast_value(start, pointer, snap),

@@ -4,12 +4,19 @@ members = [
     "apps/pleochroma-cli",
     "apps/pleochroma-converter",
     "apps/pleochroma-cut",
+    "apps/pleochroma-cut/test-support",
+    "apps/pleochroma-cut/test-support/ui-units",
     "apps/pleochroma-mobile-android",
     "apps/pleochroma-web",
+    "apps/pleochroma-web/test-support/ui-units",
     "apps/pleochroma-web-compute",
     "apps/pleochroma-web-gpu",
     "apps/pleochroma-worker",
+    "apps/pleochroma-worker-console",
     "crates/pleochroma",
+    "crates/pleochroma/build",
+    "crates/pleochroma-example-support",
+    "crates/pleochroma-figure-golden",
     "crates/pleochroma-cut-core",
     "crates/pleochroma-dispatch",
     "crates/pleochroma-editor",
@@ -18,7 +25,9 @@ members = [
     "crates/pleochroma-mobile-core",
     "crates/pleochroma-net",
     "crates/pleochroma-render-jobs",
+    "crates/pleochroma-rules",
     "crates/pleochroma-solid",
+    "crates/pleochroma-text",
     "crates/pleochroma-ui-kit",
     "crates/pleochroma-update",
     "crates/pleochroma-vault",
@@ -50,9 +59,12 @@ exclude = ["vendor"]
 # its Web Worker entry point. `apps/pleochroma-mobile-android` is the Android phone and
 # tablet app (touch-first Slint UI, JNI platform services, a desktop preview binary) over
 # `crates/pleochroma-mobile-core`, its UI-free core (app state, compute threads, platform trait).
+# `pleochroma-text` carries the font files (Noto Sans, two weights, SIL Open Font License) for
+# text that must look the same on every machine, and shapes, measures and draws text with them
+# (leaf crate: no other workspace crate).
 
 [workspace.package]
-version = "0.12.4"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Suitable-Name"]
@@ -70,7 +82,7 @@ divan = "0.1.21"
 # only 0-32 and a few powers of two, and the Ray-Traced uniform's 40-bin weight array
 # (`GpuWhittedParams::bin_weights`) compiled only where `wgpu` happened to turn the feature on
 # (a `pleochroma` build without `gpu`, e.g. `pleochroma-net`'s tests, failed).
-bytemuck = { version = "1.25", features = ["derive", "min_const_generics"] }
+bytemuck = { version = "1.25.2", features = ["derive", "min_const_generics"] }
 # Pinned exactly: crates/pleochroma's SIMD twins (simd/triple_solve.rs, used by
 # geometry/meet_solver/candidates.rs) follow glam 0.34.1's scalar DMat3 sequence
 # (determinant = x_axis.dot(y_axis.cross(z_axis)); inverse = cofactor columns scaled
@@ -81,22 +93,23 @@ glam = "=0.34.1"
 # and newer Cargo rejects a member that repeats `default-features = false`
 # (older Cargo only warned -- which is why this built on Windows but not Linux).
 # Each member declares the one image format it actually uses.
-image = { version = "0.25", default-features = false }
+image = { version = "0.25.10", default-features = false }
 pollster = { version = "1.0.3" }
 # The cutting sheet's PDF export (`pleochroma-editor`'s `cut_sheet::pdf`): a low-level PDF
-# writer (MIT/Apache-2.0, no font or image stack). The sheet uses the standard 14 fonts
-# (Helvetica, Helvetica-Bold) and vector paths only, so nothing is embedded.
-pdf-writer = "0.15.0"
+# writer (MIT/Apache-2.0, no font or image stack). The sheet's text is the two weights of
+# `pleochroma-text`, embedded as subsets of the glyphs the sheet uses (Type0 fonts, Identity-H,
+# FontFile2, a ToUnicode map); the views are vector paths.
+pdf-writer = "0.16.0"
 # Wire-format serializer for pleochroma-net's `SceneState` (sent once per camera change --
 # a few KB, serialisation cost irrelevant, compactness is what matters). NOT used for
 # the per-sample radiance buffer, which goes over the wire as raw `bytemuck` POD bytes
 # instead -- see crates/pleochroma-net's crate docs.
 postcard = { version = "1.2.0", features = ["alloc"] }
 # CA/leaf certificate generation for `pleochroma-worker`'s `cert init`/`issue-server`/
-# `issue-client` subcommands (see apps/pleochroma-worker's `pki` module). Same `ring`
-# provider pin as `rustls` above -- `rcgen`'s "ring" feature implies its "crypto"
-# feature, no separate flag needed for that.
-rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
+# `issue-client` subcommands (see apps/pleochroma-worker's `pki` module). Same
+# aws-lc-rs backend as `rustls` below, so certificates are generated and signed with
+# the library that also runs the TLS connections.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser", "zeroize"] }
 # Native OS file/folder picker dialogs (import/HDR/cert-dir/export "Browse..."
 # buttons in `apps/pleochroma-cut`). Default features kept
 # on: the only default is `xdg-portal` (Linux/BSD), which talks to the desktop over
@@ -108,28 +121,30 @@ rfd = "0.18.0"
 # "functions" (pure `cfg`, `functions = []` in rusqlite's own Cargo.toml -- no new
 # transitive dependency, no Cargo.lock change) is needed by pleochroma-vault's
 # `fold()` SQL scalar function (case-/typography-insensitive title/designer search,
-# see `crates/pleochroma-vault/src/db/sqlite/search/predicate.rs::register_fold_function`).
-rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
+# see `crates/pleochroma-vault/src/db/sqlite/search/predicate.rs::register_sql_functions`).
+rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 # Mutual-TLS stack for pleochroma-net/pleochroma-worker (see crates/pleochroma-net's `tls` module
-# and apps/pleochroma-worker's `pki` module). `ring` is pinned explicitly as the crypto
-# provider across rustls/rcgen -- it's already resolved in this workspace's dependency
-# graph (via `ureq`), so this adds no new native-toolchain requirement (no cmake/NASM,
-# unlike `aws-lc-rs`). `tls12` is deliberately left out of rustls's feature list: this
-# workspace has no reason to ever negotiate down from TLS 1.3, so the TLS 1.2 code path
-# is excluded at compile time rather than merely unconfigured at runtime.
-rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "logging"] }
+# and apps/pleochroma-worker's `pki` module). TLS and certificate generation use
+# aws-lc-rs, chosen for the post-quantum hybrid key exchange X25519MLKEM768, which
+# rustls 0.23 offers with aws-lc-rs but not with ring; `prefer-post-quantum` makes it
+# the first key share. aws-lc-rs builds a C library (aws-lc-sys). `tls12` is
+# deliberately left out of rustls's feature list: this workspace has no reason to ever
+# negotiate down from TLS 1.3, so the TLS 1.2 code path is excluded at compile time
+# rather than merely unconfigured at runtime.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "logging"] }
 rustls-pemfile = "2.2"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 # `float_roundtrip`: without it serde_json parses a 17-digit `f64` (a computed angle such as
 # `TAU / 3`) with a double rounding that can land one ULP off, so a stored color pattern, design
 # or scene would not read back bit for bit. It costs about 2x on parsing floats, which no path
 # here is bound by.
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 # Version comparison of the new-version check (`pleochroma-update`).
 semver = "1.0.28"
-# The new-version check's one HTTPS GET. `rustls` = rustls on `ring` (the provider pinned
-# above) with the bundled webpki roots: no system TLS library, no cmake/NASM.
-ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+# The new-version check's one HTTPS GET. `rustls` = ureq's own rustls feature, which uses
+# rustls on ring (not the aws-lc-rs provider of the `rustls` entry above), with the
+# bundled webpki roots: no system TLS library.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 sha2 = "0.11.3"
 # `SockRef::set_tcp_keepalive`/`TcpStream::set_nodelay` tuning for `apps/pleochroma-worker`'s
 # accepted connections (see that crate's `serve` module) -- `std::net::TcpStream` has no
@@ -137,7 +152,12 @@ sha2 = "0.11.3"
 # socket rather than requiring one be constructed through `socket2` from the start, so this
 # adds no new socket-creation path, just a way to tune one already opened by `TcpListener`.
 # "all" pulls in the keepalive/nodelay accessors this needs across every supported OS.
-socket2 = { version = "0.6.5", features = ["all"] }
+# The desktop app tunes the keepalive of its connection to the coordinator with it.
+socket2 = { version = "0.6.7", features = ["all"] }
+# Temporary files and folders of the desktop app and the converter.
+tempfile = "3.27.0"
+# Win32 calls of the desktop app, the worker and its console launcher; each names its own features.
+windows-sys = "0.101.0"
 # `default-features = false` lives here for the same reason `image`'s does above --
 # see that comment. Each member re-declares the feature set it actually wants:
 # `apps/pleochroma-cut` names slint's own defaults verbatim (unchanged behaviour),
@@ -146,21 +166,23 @@ slint = { version = "1.19.1", default-features = false }
 slint-build = "1.19.1"
 # The UI harness (formerly slint-harness), crates.io, own repository github.com/suitable-name/uiprobe
 uiprobe = "0.19.1"
+# Slint's unit-test backend is already in the lock file through uiprobe. Update it with slint and uiprobe.
+i-slint-backend-testing = "=1.19.1"
 uiprobe-hooks = "0.1"
 # `rcgen::CertificateParams::not_before`/`not_after` are `time::OffsetDateTime` --
 # needed directly (not re-exported by `rcgen`) to set certificate validity windows,
 # including the clock-skew backdating in `pki::not_before_with_skew_slack`.
-time = { version = "0.3", default-features = false, features = ["std"] }
+time = { version = "0.3.55", default-features = false, features = ["std"] }
 # The native design-file format in `pleochroma_cut_core::native` (TOML on-disk encoding) and
 # `apps/pleochroma-cut`'s settings persistence -- see each crate's own comment on its
 # `toml` dependency for why TOML was chosen there.
 toml = "1.2.3"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 # `default-features = false` lives here for the same reason `image`'s does above -- 
-# see that comment. `crates/pleochroma`'s native target arm re-enables wgpu 30.0.2's
+# see that comment. `crates/pleochroma`'s native target arm re-enables wgpu's
 # own default set verbatim; its wasm32 arm names only the browser backend.
-wgpu = { version = "30.0.2", default-features = false }
+wgpu = { version = "31.0.1", default-features = false }
 # Embeds the Windows .ico resource into each app binary -- see either app's
 # `build.rs`. Build-dependency only; declared unconditionally (the build script
 # gates on the TARGET OS at run time, so Windows binaries cross-built from Linux
@@ -169,33 +191,57 @@ winresource = "0.1.34"
 # The mobile app's Android-only glue (`apps/pleochroma-mobile-android/src/platform_android`):
 # JNI calls into the Kotlin activity, logcat output and panics written to logcat. Built only
 # for `target_os = "android"`.
-jni = "0.22.4"
+jni = "0.22.5"
 android_logger = "0.15.1"
-log = "0.4"
-log-panics = { version = "2", features = ["with-backtrace"] }
+log = "0.4.35"
+log-panics = { version = "2.1.0", features = ["with-backtrace"] }
 # The mobile developer page's log bundle (`pleochroma-mobile-core`'s `diagnostics::bundle`): an
 # in-memory zip with deflate and nothing else. `default-features = false` lives here for the same
 # reason `image`'s does above. Deflate goes through `flate2`'s pure-Rust backend (`miniz_oxide`),
 # so there is no C library, no zopfli, bzip2, zstd or lzma, no AES and no `time`.
-zip = { version = "9.9.0", default-features = false }
-flate2 = { version = "1.1", default-features = false }
+zip = { version = "9.10.1", default-features = false }
+flate2 = { version = "1.1.11", default-features = false }
+# The text of `pleochroma-text`: font parsing and metrics (`read-fonts`, `font-types`, `skrifa`),
+# shaping with kerning and mark positioning (`harfrust`), glyph coverage rasterizing (`zeno`)
+# and the font face written for the HTML sheet (`write-fonts`). The versions belong together:
+# `harfrust`, `skrifa` and `write-fonts` read with this `read-fonts`. The UI toolkit has its own,
+# older copies.
+read-fonts = "0.47.0"
+font-types = "0.12.7"
+skrifa = "0.50.0"
+harfrust = "0.16.2"
+zeno = "0.3.3"
+write-fonts = "0.56.0"
+# The glyph subset of the PDF font. `default-features = false` MUST live here: its default
+# feature `variable-fonts` pulls a second copy of skrifa and write-fonts (and kurbo). Without
+# it the only dependency is `rustc-hash`, which is already in the lock.
+subsetter = { version = "0.2.6", default-features = false }
 
 # Workspace members
-pleochroma-vault = { path = "crates/pleochroma-vault", version = "0.12.4" }
-pleochroma = { path = "crates/pleochroma", version = "0.12.4" }
-pleochroma-net = { path = "crates/pleochroma-net", version = "0.12.4" }
-pleochroma-ui-kit = { path = "crates/pleochroma-ui-kit", version = "0.12.4" }
-pleochroma-dispatch = { path = "crates/pleochroma-dispatch", version = "0.12.4" }
-pleochroma-formats = { path = "crates/pleochroma-formats", version = "0.12.4" }
-pleochroma-library-mirror = { path = "crates/pleochroma-library-mirror", version = "0.12.4" }
-pleochroma-cut-core = { path = "crates/pleochroma-cut-core", version = "0.12.4" }
-pleochroma-solid = { path = "crates/pleochroma-solid", version = "0.12.4" }
-pleochroma-editor = { path = "crates/pleochroma-editor", version = "0.12.4" }
-pleochroma-web-core = { path = "crates/pleochroma-web-core", version = "0.12.4" }
-pleochroma-update = { path = "crates/pleochroma-update", version = "0.12.4" }
-pleochroma-render-jobs = { path = "crates/pleochroma-render-jobs", version = "0.12.4" }
-pleochroma-cut = { path = "apps/pleochroma-cut", version = "0.12.4" }
-pleochroma-mobile-core = { path = "crates/pleochroma-mobile-core", version = "0.12.4" }
+pleochroma-vault = { path = "crates/pleochroma-vault", version = "0.13.0" }
+pleochroma = { path = "crates/pleochroma", version = "0.13.0" }
+pleochroma-net = { path = "crates/pleochroma-net", version = "0.13.0" }
+pleochroma-ui-kit = { path = "crates/pleochroma-ui-kit", version = "0.13.0" }
+pleochroma-dispatch = { path = "crates/pleochroma-dispatch", version = "0.13.0" }
+pleochroma-formats = { path = "crates/pleochroma-formats", version = "0.13.0" }
+pleochroma-library-mirror = { path = "crates/pleochroma-library-mirror", version = "0.13.0" }
+pleochroma-cut-core = { path = "crates/pleochroma-cut-core", version = "0.13.0" }
+pleochroma-solid = { path = "crates/pleochroma-solid", version = "0.13.0" }
+pleochroma-editor = { path = "crates/pleochroma-editor", version = "0.13.0" }
+pleochroma-web-core = { path = "crates/pleochroma-web-core", version = "0.13.0" }
+pleochroma-update = { path = "crates/pleochroma-update", version = "0.13.0" }
+pleochroma-render-jobs = { path = "crates/pleochroma-render-jobs", version = "0.13.0" }
+pleochroma-text = { path = "crates/pleochroma-text", version = "0.13.0" }
+pleochroma-rules = { path = "crates/pleochroma-rules", version = "0.13.0" }
+# The build support of `pleochroma` (its build script and tests). Published, because the build script of
+# the published `pleochroma` needs it.
+pleochroma-build = { path = "crates/pleochroma/build", version = "0.13.0" }
+# Internal, never published, and dev-dependencies only: the parts of `pleochroma`'s examples that its
+# tests run, and the figure golden.
+pleochroma-example-support = { path = "crates/pleochroma-example-support" }
+pleochroma-figure-golden = { path = "crates/pleochroma-figure-golden" }
+pleochroma-cut = { path = "apps/pleochroma-cut", version = "0.13.0" }
+pleochroma-mobile-core = { path = "crates/pleochroma-mobile-core", version = "0.13.0" }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -210,12 +256,6 @@ cast_precision_loss = { level = "allow" }
 # with an explicit epsilon, never with `==`.
 float_cmp = { level = "allow" }
 
-[workspace.lints.rust]
-# `beam_tests`: the retired beam tracer's tests (and every beam-related test elsewhere) compile only
-# with `RUSTFLAGS="--cfg beam_tests"` (scripts/run_beam_tests.sh), never under `cargo test` or
-# `--all-features`: a cargo feature cannot do that. Declared here so `unexpected_cfgs` stays quiet.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(beam_tests)'] }
-
 # Thin LTO over 16 codegen units: the release builds are PGO/BOLT builds, and ThinLTO with a
 # profile imports and inlines the hot functions across both crate and codegen-unit boundaries,
 # so fat LTO with one unit buys little more runtime speed while serializing the link onto one
@@ -229,6 +269,12 @@ lto = "thin"
 opt-level = 3
 strip = "symbols"
 
+# The console launcher of the worker is tiny and starts one program: one codegen unit on top of
+# the release profile's thin LTO, opt level and symbol stripping. It is not the identical code
+# generation of the single-file build it replaced.
+[profile.release.package.pleochroma-worker-console]
+codegen-units = 1
+
 [profile.dev]
 debug-assertions = true
 overflow-checks = true
@@ -241,10 +287,22 @@ debug = 2
 [profile.dev.package.pleochroma-cut]
 debug = "line-tables-only"
 
+[profile.dev.package.pleochroma-cut-ui-units]
+debug = "line-tables-only"
+
+[profile.dev.package.pleochroma-web-ui-units]
+debug = "line-tables-only"
+
 [profile.dev.package.pleochroma-editor]
 debug = "line-tables-only"
 
 [profile.test.package.pleochroma-cut]
+debug = "line-tables-only"
+
+[profile.test.package.pleochroma-cut-ui-units]
+debug = "line-tables-only"
+
+[profile.test.package.pleochroma-web-ui-units]
 debug = "line-tables-only"
 
 # The browser app's dev builds (`trunk serve` / `trunk build`): BOTH the page
@@ -276,7 +334,8 @@ overflow-checks = false
 [profile.pleochroma-web-compute.package.pleochroma-web]
 opt-level = 1
 
-# Applies to future `cargo bench` targets; no crate has a benches/ directory today, so it is unused.
+# Applies to every `cargo bench` target: the crates with a `benches/` directory
+# (pleochroma, pleochroma-ai, pleochroma-cut-core, pleochroma-dispatch, pleochroma-editor).
 [profile.bench]
 debug = true
 lto = false
@@ -361,6 +420,16 @@ codegen-units = 256
 incremental = true
 debug = false
 
+# The coverage round (`scripts/run_coverage.sh`): quick-release's optimisation (opt-level 3,
+# no LTO, 256 codegen units) with what cargo-llvm-cov and the harness findings need: line
+# tables and kept symbols for panic backtraces, and no incremental reuse of instrumented
+# artifacts. Its own output directory (`target/llvm-cov-target/coverage/`).
+[profile.coverage]
+inherits = "quick-release"
+debug = "line-tables-only"
+strip = false
+incremental = false
+
 # The rough planner and the tracer are pure arithmetic, and their tests run them at
 # length: the cancel sweep alone plans some sixty roughs, the desktop driver tests plan
 # once per lane count, and the tilt tests trace whole sweeps. Unoptimised code turns
@@ -376,6 +445,14 @@ debug = false
 opt-level = 3
 
 [profile.test.package.pleochroma-cut-core]
+opt-level = 3
+
+# The rules tests read the whole source tree and split every file into tokens, many times over.
+# Unoptimised that keeps twelve cores busy for more than seven minutes.
+[profile.test.package.pleochroma-rules]
+opt-level = 3
+
+[profile.test.package.pleochroma-cut-test-support]
 opt-level = 3
 
 # Pinned Slint Android Back ownership switch; see package PATCH.md.

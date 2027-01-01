@@ -1,10 +1,16 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { GuideModel } from "../models/guide.slint";
+import { ViewportModel } from "../models/viewport.slint";
+import { EditorModel } from "../models/editor.slint";
+import { LibraryModel } from "../models/library.slint";
+import { ParametersModel } from "../models/parameters.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
 import { IconButton } from "icon_button.slint";
 import { ActionButton } from "chip_toggle.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
 
 // The step panel of whichever guide is running (worked example, welcome tour, tutorial).
 // Two mounts, never both at once: a column of the wide Design layout (`Tab3dContent`'s
@@ -41,6 +47,9 @@ export component GuidePanel inherits Rectangle {
     // body text, the buttons): `GuideOverlayLayer` sizes the floating mount to it (capped), so a
     // short step leaves no empty gap. Kept by the column below; stale while collapsed.
     out property <length> natural_height: 0px;
+    // The keyboard was on the button that folds or unfolds the panel; the button that takes its
+    // place gets it.
+    property <bool> hand_over: false;
 
     width: GuideModel.collapsed ? root.collapsed_width : 260px;
     background: Theme.bg-card;
@@ -48,6 +57,8 @@ export component GuidePanel inherits Rectangle {
     border-width: 1px;
     border-color: Theme.accent-cyan;
     clip: true;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "Guide Panel";
 
     // Swallows clicks on the panel's own background: the floating mount sits over
     // the viewport, which must not receive a click aimed at the panel.
@@ -58,16 +69,26 @@ export component GuidePanel inherits Rectangle {
         // Set once the pointer has actually travelled, so the release that ends
         // a drag does not also expand the pill.
         property <bool> drag_moved: false;
+        init => {
+            if root.hand_over {
+                root.hand_over = false;
+                pill_focus.focus();
+            }
+        }
         background: pill_touch.has-hover ? Theme.bg-card-hover : Theme.bg-card;
         border-width: pill_focus.has-focus ? 2px : 0px;
         border-color: Theme.accent-cyan-hover;
         accessible-role: AccessibleRole.button;
         accessible-label: "Guide, step " + (GuideModel.step_index + 1) + " of " + GuideModel.total_steps + ". Expand the guide.";
-        accessible-action-default => { GuideModel.collapsed = false; }
+        accessible-action-default => {
+            root.hand_over = pill_focus.has-focus;
+            GuideModel.collapsed = false;
+        }
         // Tab reaches the pill; Space and Enter expand it.
         pill_focus := FocusScope {
             key-pressed(event) => {
                 if event.text == Key.Space || event.text == Key.Return {
+                    root.hand_over = pill_focus.has-focus;
                     GuideModel.collapsed = false;
                     return accept;
                 }
@@ -90,6 +111,7 @@ export component GuidePanel inherits Rectangle {
             }
             clicked => {
                 if !parent.drag_moved {
+                    root.hand_over = pill_focus.has-focus;
                     GuideModel.collapsed = false;
                 }
             }
@@ -116,7 +138,7 @@ export component GuidePanel inherits Rectangle {
             y: (parent.height - self.height) / 2;
             image-fit: contain;
         }
-        Tooltip { text: root.draggable ? @markdown("Expand the guide. Drag to move it.") : @markdown("Expand the guide."); }
+        Tooltip { TooltipText { text: root.draggable ? @markdown("Expand the guide. Drag to move it.") : @markdown("Expand the guide."); } }
     }
 
     if !GuideModel.collapsed: content_col := VerticalLayout {
@@ -128,6 +150,11 @@ export component GuidePanel inherits Rectangle {
         // `natural_height` because a conditional element's id cannot be read from outside it.
         init => { root.natural_height = self.preferred-height; }
         changed preferred-height => { root.natural_height = self.preferred-height; }
+
+        // A new step (or another guide) starts at the top of its text: the scroll position of the
+        // step before it must not carry over and hide the new step's first lines.
+        property <string> step_key: GuideModel.guide_title + "/" + GuideModel.step_index + "/" + GuideModel.current.title;
+        changed step_key => { body_scroll.content-y = 0px; }
 
         HorizontalLayout {
             spacing: 6px;
@@ -156,7 +183,13 @@ export component GuidePanel inherits Rectangle {
                 alignment: center;
                 HelpButton { topic: HelpTopics.tutorials; hint: "Open the manual page on the tutorials"; }
             }
-            IconButton {
+            collapse_button := IconButton {
+                init => {
+                    if root.hand_over {
+                        root.hand_over = false;
+                        self.focus();
+                    }
+                }
                 icon: @image-url("../icons/chevron-down.svg");
                 hint: "Collapse the guide to a small pill; click the pill to expand it again. The guide keeps running.";
                 tint: Theme.text-muted;
@@ -164,7 +197,10 @@ export component GuidePanel inherits Rectangle {
                 width: 22px;
                 height: 22px;
                 glyph: 10px;
-                clicked => { GuideModel.collapsed = true; }
+                clicked => {
+                    root.hand_over = self.held;
+                    GuideModel.collapsed = true;
+                }
             }
             // Always enabled: closing the guide lifts every lock it placed.
             IconButton {
@@ -382,7 +418,7 @@ export component GuidePanel inherits Rectangle {
                 }
             }
 
-            Tooltip { text: @markdown("\{GuideModel.stage_hint}"); }
+            Tooltip { TooltipText { text: @markdown("\{GuideModel.stage_hint}"); } }
         }
 
         // Status chip: what the guide is waiting for, then a short "Done" before
@@ -414,7 +450,7 @@ export component GuidePanel inherits Rectangle {
                     ? "Done"
                     : (GuideModel.current_is_manual
                         ? "Read this step, then click " + (GuideModel.has_next ? "Next." : "Finish.")
-                        : "Waiting for: " + GuideModel.current.waiting + "\u{2026}");
+                        : "Waiting for: " + GuideModel.current.waiting + "...");
                 font-size: 10px;
                 font-weight: GuideModel.step_done ? 700 : 400;
                 color: GuideModel.step_done ? Theme.accent-emerald : Theme.text-secondary;
@@ -426,7 +462,7 @@ export component GuidePanel inherits Rectangle {
         HorizontalLayout {
             spacing: 6px;
             ActionButton {
-                width: 60px;
+                width: max(60px, self.natural_width);
                 height: 26px;
                 text: "Back";
                 hint: "Go back to the previous step.";
@@ -445,7 +481,7 @@ export component GuidePanel inherits Rectangle {
             // goal is reached. After Back, a step whose goal still holds shows "Done" and a
             // primary Next instead: it stays until the learner moves on.
             action-button-offers-next := ActionButton {
-                width: 84px;
+                width: max(84px, self.natural_width);
                 height: 26px;
                 text: GuideModel.offers_next ? (GuideModel.has_next ? "Next" : "Finish") : (GuideModel.offers_perform ? "Next" : "Skip Step");
                 hint: GuideModel.offers_next
@@ -474,6 +510,10 @@ export component GuidePanel inherits Rectangle {
 // panel is mounted -- and the floating `GuidePanel` for every place the wide Design
 // layout's own column does not exist. The layer itself has no `TouchArea`, so clicks
 // outside the floating panel reach whatever is underneath.
+//
+// While the card is `parked` above a dialog, F6 moves the keyboard to the scope around it
+// (`aside`), Tab walks its buttons, and F6, Escape or walking off either end gives the
+// keyboard back to the dialog.
 export component GuideOverlayLayer inherits Rectangle {
     // `true` while the wide Design layout mounts its own `GuidePanel` column, which
     // then replaces the floating one.
@@ -485,6 +525,17 @@ export component GuideOverlayLayer inherits Rectangle {
     // dialogs' scrim, so a lesson's step text and Back/Next stay lit and clickable. It cannot
     // be dragged meanwhile.
     in property <bool> parked: false;
+    // The window's place, `MainWindow.active_tab`.
+    in property <int> place;
+
+    // What the window shows, as far as a step can ask for it. Holds every property that `shown`
+    // in `src/gui/editor/guide/stage_nav.rs` reads.
+    property <string> shown: "\{root.place}/\{ViewportModel.view_owner}/\{EditorModel.has_design ? 1 : 0}/\{LibraryModel.panel_collapsed ? 1 : 0}/\{EditorModel.inspector_tab}/\{EditorModel.inspector_collapsed ? 1 : 0}/\{EditorModel.tier_table_collapsed ? 1 : 0}/\{ParametersModel.open ? 1 : 0}/\{ParametersModel.panel_tab}/\{EditorModel.pane_shown}";
+    changed shown => {
+        if GuideModel.open {
+            GuideModel.shown_changed();
+        }
+    }
 
     Timer {
         interval: 700ms;
@@ -509,9 +560,9 @@ export component GuideOverlayLayer inherits Rectangle {
         triggered => { GuideModel.perform_tick(); }
     }
 
-    // A guide waiting for the design it asked for (a new design, a library design, possibly
-    // behind the unsaved-changes question): Rust starts it when the design arrives and gives
-    // up when the question is cancelled.
+    // A guide waiting for the new design it asked for, possibly behind the unsaved-changes
+    // question: Rust starts it when the design arrives and gives up when the question is
+    // cancelled.
     Timer {
         interval: 250ms;
         running: GuideModel.launch_pending;
@@ -524,26 +575,75 @@ export component GuideOverlayLayer inherits Rectangle {
     // longer step scrolls inside the panel with the footer pinned.
     // Once dragged, `GuideModel.float_x`/`float_y` hold the spot, clamped on every read so the
     // panel stays inside the window.
-    // `parked` (a dialog is up): the same panel at the top right, 12px from both edges.
-    if GuideModel.open && (!root.docked || root.parked): GuidePanel {
-        draggable: !root.parked;
-        height: GuideModel.collapsed
-            ? self.collapsed_height
-            : min(max(self.natural_height, 120px), max(180px, root.parked ? root.height - 24px : min(720px, root.height - 140px)));
-        x: root.parked
-            ? max(0px, root.width - self.width - 12px)
-            : (GuideModel.float_placed
-                ? clamp(GuideModel.float_x, 0px, max(0px, root.width - self.width))
-                : max(0px, root.width - self.width - 20px - root.right_reserve));
-        y: root.parked
-            ? 12px
-            : (GuideModel.float_placed
-                ? clamp(GuideModel.float_y, 0px, max(0px, root.height - self.height))
-                : max(0px, root.height - self.height - 50px));
-        dragged(dx, dy) => {
-            GuideModel.float_x = clamp(self.x + dx, 0px, max(0px, root.width - self.width));
-            GuideModel.float_y = clamp(self.y + dy, 0px, max(0px, root.height - self.height));
-            GuideModel.float_placed = true;
+    // `parked` (a dialog is up): the same panel at the top right, 12px from both edges, at most 45% of
+    // the window's height so it never covers the dialog's own buttons; its step text scrolls.
+    // A scope that ignores clicks, so the layer still blocks nothing.
+    if GuideModel.open && (!root.docked || root.parked): aside := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: root.parked;
+
+        property <int> aside_call: KeyboardModel.aside_call;
+        changed aside_call => {
+            if root.parked {
+                self.focus();
+            }
+        }
+        key-pressed(event) => {
+            if !root.parked {
+                return reject;
+            }
+            if event.text == Key.F6 || event.text == Key.Escape {
+                KeyboardModel.call_home();
+                return accept;
+            }
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                // Shift+Tab from the first stop of the card goes back to the dialog.
+                if self.has-focus && (event.text == Key.Backtab || event.modifiers.shift) {
+                    KeyboardModel.call_home();
+                    return accept;
+                }
+                return reject;
+            }
+            return accept;
+        }
+
+        GuidePanel {
+            draggable: !root.parked;
+            height: GuideModel.collapsed
+                ? self.collapsed_height
+                : min(max(self.natural_height, 120px), max(180px, root.parked ? min(root.height - 24px, root.height * 0.45) : min(720px, root.height - 140px)));
+            x: root.parked
+                ? max(0px, root.width - self.width - 12px)
+                : (GuideModel.float_placed
+                    ? clamp(GuideModel.float_x, 0px, max(0px, root.width - self.width))
+                    : max(0px, root.width - self.width - 20px - root.right_reserve));
+            y: root.parked
+                ? 12px
+                : (GuideModel.float_placed
+                    ? clamp(GuideModel.float_y, 0px, max(0px, root.height - self.height))
+                    : max(0px, root.height - self.height - 50px));
+            dragged(dx, dy) => {
+                GuideModel.float_x = clamp(self.x + dx, 0px, max(0px, root.width - self.width));
+                GuideModel.float_y = clamp(self.y + dy, 0px, max(0px, root.height - self.height));
+                GuideModel.float_placed = true;
+            }
+        }
+
+        // Past the card's last control: the keyboard goes back to the dialog.
+        aside_end := FocusScope {
+            x: 0px;
+            y: 0px;
+            width: 0px;
+            height: 0px;
+            focus-on-click: false;
+            focus-on-tab-navigation: root.parked;
+            focus-gained(reason) => {
+                if reason == FocusReason.tab-navigation {
+                    KeyboardModel.call_home();
+                }
+            }
         }
     }
 }

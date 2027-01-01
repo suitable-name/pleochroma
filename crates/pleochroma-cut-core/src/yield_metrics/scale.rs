@@ -10,22 +10,23 @@
 /// magnitude below anything a real design would ever measure.
 pub(super) const MIN_TRUSTED_WIDTH: f64 = 1e-9;
 
-/// Millimetres per model ("mast") unit, anchored on the girdle diameter.
+/// Millimetres per model ("mast") unit, anchored on the girdle width.
 ///
-/// See this module's doc comment. `width_axis` is the FINISHED, solved design's own
-/// measured
-/// [`width_axis`](pleochroma::geometry::stone_metrics::SolidMetrics::width_axis) (not the
-/// preform's) -- the model-unit girdle width `girdle_diameter_mm` is a real-world
-/// measurement of.
+/// See this module's doc comment. `anchor_width` is the FINISHED, solved design's own
+/// rotating-caliper width ([`pleochroma::render_setup::anchor_width`], not the preform's) --
+/// the model-unit girdle width `girdle_diameter_mm` is a real-world measurement of. It does
+/// not change when the design is turned about its vertical axis.
 ///
 /// `None` when there is nothing sane to compute from: a non-finite or non-positive
-/// `girdle_diameter_mm`, or a `width_axis` too small to trust ([`MIN_TRUSTED_WIDTH`] --
+/// `girdle_diameter_mm`, or an `anchor_width` too small to trust ([`MIN_TRUSTED_WIDTH`] --
 /// a collapsing/degenerate solid has no meaningful width to anchor against).
 #[must_use]
-pub fn mm_per_unit(girdle_diameter_mm: f64, width_axis: f64) -> Option<f64> {
-    if girdle_diameter_mm.is_finite() && girdle_diameter_mm > 0.0 && width_axis > MIN_TRUSTED_WIDTH
+pub fn mm_per_unit(girdle_diameter_mm: f64, anchor_width: f64) -> Option<f64> {
+    if girdle_diameter_mm.is_finite()
+        && girdle_diameter_mm > 0.0
+        && anchor_width > MIN_TRUSTED_WIDTH
     {
-        Some(girdle_diameter_mm / width_axis)
+        Some(girdle_diameter_mm / anchor_width)
     } else {
         None
     }

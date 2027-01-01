@@ -8,6 +8,7 @@ use super::{
     rows::{CENSUS_VERSION, COLUMNS, Row, TIMING_COLUMNS, csv_header},
 };
 use crate::format::{Align, fixed, fixed_or_na, json_optional, json_text, table};
+use pleochroma::color::metrics::FIGURE_MODEL_VERSION;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 
@@ -17,8 +18,8 @@ const TABLE_DECIMALS: usize = 6;
 /// The summary as plain lines (no `#`).
 pub(super) fn summary_text(summary: &Summary) -> String {
     let mut text = format!(
-        "Census Summary (census_version {CENSUS_VERSION})\nrows: {}\ndesigns: {}\n",
-        summary.rows, summary.designs
+        "Census Summary (census_version {CENSUS_VERSION})\nfigure model: {}\nrows: {}\ndesigns: {}\n",
+        FIGURE_MODEL_VERSION, summary.rows, summary.designs
     );
     let statuses: Vec<String> = summary
         .statuses
@@ -236,6 +237,7 @@ pub(super) fn json(rows: &[Row], timings: bool, summary: &Summary) -> String {
     let branch = &summary.branch;
     let document = json!({
         "census_version": CENSUS_VERSION,
+        "figure_model": FIGURE_MODEL_VERSION,
         "columns": columns,
         "rows": rows.iter().map(|row| row.json(timings)).collect::<Vec<_>>(),
         "summary": {

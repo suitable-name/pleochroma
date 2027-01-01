@@ -1,0 +1,262 @@
+import { Theme } from "theme.slint";
+import { CrystalAxisModel } from "crystal_axis_model.slint";
+import { ManipulateModel } from "manipulate_model.slint";
+
+// The marker at the end of an axis line: a circle with the axis's letter beside it. The marker
+// the pointer is over or is dragging is drawn larger and brighter. Purely presentational: the
+// handles' pointer events come from the view's own TouchArea (the Rust hit test reads the last
+// placed lines in `src/views/axis_overlay.rs`). Everything scales with
+// `ManipulateModel.handle-scale` (the "Larger Handles" preference), which the Rust hit test
+// multiplies its radius by too.
+component AxisMarker inherits Rectangle {
+    in property <length> tip-x;
+    in property <length> tip-y;
+    in property <color> marker-color;
+    in property <string> letter;
+    in property <bool> active: false;
+
+    property <length> marker-size: (root.active ? 18px : 14px) * ManipulateModel.handle-scale;
+
+    x: root.tip-x - root.marker-size / 2;
+    y: root.tip-y - root.marker-size / 2;
+    width: root.marker-size;
+    height: root.marker-size;
+    background: root.active ? root.marker-color.brighter(0.5) : root.marker-color;
+    border-radius: root.marker-size / 2;
+    border-width: 1.5px * ManipulateModel.handle-scale;
+    border-color: Theme.bg-darkest;
+    // The handle of the axis line: a screen reader reads it by the axis's letter.
+    accessible-role: groupbox;
+    accessible-label: root.letter;
+    accessible-description: "Drag to turn the axis.";
+
+    Text {
+        text: root.letter;
+        x: root.width + 3px;
+        y: -10px * ManipulateModel.handle-scale;
+        font-size: 11px * (1.0 + (ManipulateModel.handle-scale - 1.0) * 0.5);
+        font-weight: 700;
+        color: root.marker-color;
+    }
+}
+
+// The label at the upper end of a read-only line (Y, the optic axes): no handle, as these
+// follow from the two axes that have one.
+component AxisLabel inherits Text {
+    in property <length> tip-x;
+    in property <length> tip-y;
+    in property <color> label-color;
+
+    x: root.tip-x + 4px;
+    y: root.tip-y - 14px * ManipulateModel.handle-scale;
+    font-size: 11px * (1.0 + (ManipulateModel.handle-scale - 1.0) * 0.5);
+    font-weight: 700;
+    color: root.label-color;
+}
+
+// One read-only line through the stone's centre, solid or dashed. Coordinates are already on
+// the screen (the caller applies the Diagram view's zoom and pan).
+component AxisReadonlyLine inherits Rectangle {
+    in property <length> x0;
+    in property <length> y0;
+    in property <length> x1;
+    in property <length> y1;
+    in property <color> line-color;
+    in property <bool> dashed: false;
+
+    // A dashed line is DASHES dashes with gaps of the same length between them.
+    property <int> dashes: 9;
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+
+    if !root.dashed: Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        stroke: root.line-color.transparentize(0.15);
+        stroke-width: 1.5px * ManipulateModel.handle-scale;
+        MoveTo {
+            x: root.x0 / 1px;
+            y: root.y0 / 1px;
+        }
+        LineTo {
+            x: root.x1 / 1px;
+            y: root.y1 / 1px;
+        }
+    }
+    if root.dashed: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        for i in root.dashes: dash := Path {
+            property <float> start: 2 * i / (2 * root.dashes - 1);
+            property <float> end: (2 * i + 1) / (2 * root.dashes - 1);
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: self.width / 1px;
+            viewbox-height: self.height / 1px;
+            stroke: root.line-color.transparentize(0.2);
+            stroke-width: 1.5px * ManipulateModel.handle-scale;
+            MoveTo {
+                x: (root.x0 + (root.x1 - root.x0) * dash.start) / 1px;
+                y: (root.y0 + (root.y1 - root.y0) * dash.start) / 1px;
+            }
+            LineTo {
+                x: (root.x0 + (root.x1 - root.x0) * dash.end) / 1px;
+                y: (root.y0 + (root.y1 - root.y0) * dash.end) / 1px;
+            }
+        }
+    }
+}
+
+// The Crystal Axis (and the Second Axis of a biaxial stone) drawn over the picture: the axis
+// line with its round marker at the upper end, the Second Axis, the thin Y line, the dashed
+// optic axes and the silk directions, with their labels. Positions come from
+// `CrystalAxisModel` in the view's logical coordinates; the Diagram view passes its zoom and
+// pan, which map the unzoomed positions to the screen like `ManipulateOverlay` does. Drawn in
+// the Render, Solid and Diagram views (`ui/views/render.slint`, `solid.slint` and
+// `diagram.slint`). It takes no pointer events: the view's own TouchArea stays the pointer
+// target.
+export component CrystalAxisOverlay inherits Rectangle {
+    // Explicit geometry, like `ManipulateOverlay`: an overlay positioned by default would
+    // propagate its constraints to the view.
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+
+    // The Diagram view's zoom and pan (the Solid and Render views keep the defaults: their
+    // positions are already in logical view coordinates).
+    in property <float> zoom: 1.0;
+    in property <length> pan-x: 0px;
+    in property <length> pan-y: 0px;
+
+    property <color> axis-color: Theme.accent-purple;
+    property <color> second-color: Theme.accent-emerald;
+    property <color> third-color: Theme.accent-cyan;
+    property <color> optic-color: Theme.text-primary;
+    // A biaxial stone shows its Second Axis; its axes are then named X, Y, Z, not "c-axis".
+    property <bool> biaxial: CrystalAxisModel.biaxial;
+
+    // The line of each axis. The viewbox equals the element's size, so path coordinates are
+    // plain logical pixels.
+    Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        stroke: root.axis-color.transparentize(0.15);
+        stroke-width: 2px * ManipulateModel.handle-scale;
+        MoveTo {
+            x: (CrystalAxisModel.axis-line.x0 * root.zoom + root.pan-x) / 1px;
+            y: (CrystalAxisModel.axis-line.y0 * root.zoom + root.pan-y) / 1px;
+        }
+        LineTo {
+            x: (CrystalAxisModel.axis-line.x1 * root.zoom + root.pan-x) / 1px;
+            y: (CrystalAxisModel.axis-line.y1 * root.zoom + root.pan-y) / 1px;
+        }
+    }
+    if CrystalAxisModel.second-visible: Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        stroke: root.second-color.transparentize(0.15);
+        stroke-width: 2px * ManipulateModel.handle-scale;
+        MoveTo {
+            x: (CrystalAxisModel.second-line.x0 * root.zoom + root.pan-x) / 1px;
+            y: (CrystalAxisModel.second-line.y0 * root.zoom + root.pan-y) / 1px;
+        }
+        LineTo {
+            x: (CrystalAxisModel.second-line.x1 * root.zoom + root.pan-x) / 1px;
+            y: (CrystalAxisModel.second-line.y1 * root.zoom + root.pan-y) / 1px;
+        }
+    }
+
+    // The silk directions (Stone tab, Clarity): one thin line per family, no handle.
+    for line in CrystalAxisModel.silk-lines: Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        stroke: Theme.accent-amber.transparentize(0.1);
+        stroke-width: 1.5px * ManipulateModel.handle-scale;
+        MoveTo {
+            x: (line.x0 * root.zoom + root.pan-x) / 1px;
+            y: (line.y0 * root.zoom + root.pan-y) / 1px;
+        }
+        LineTo {
+            x: (line.x1 * root.zoom + root.pan-x) / 1px;
+            y: (line.y1 * root.zoom + root.pan-y) / 1px;
+        }
+    }
+
+    // The read-only lines of a biaxial stone: Y (beta), solid, and the two optic axes, dashed.
+    for line in CrystalAxisModel.third-lines: AxisReadonlyLine {
+        x0: line.x0 * root.zoom + root.pan-x;
+        y0: line.y0 * root.zoom + root.pan-y;
+        x1: line.x1 * root.zoom + root.pan-x;
+        y1: line.y1 * root.zoom + root.pan-y;
+        line-color: root.third-color;
+    }
+    for line in CrystalAxisModel.optic-lines: AxisReadonlyLine {
+        x0: line.x0 * root.zoom + root.pan-x;
+        y0: line.y0 * root.zoom + root.pan-y;
+        x1: line.x1 * root.zoom + root.pan-x;
+        y1: line.y1 * root.zoom + root.pan-y;
+        line-color: root.optic-color;
+        dashed: true;
+    }
+    for line in CrystalAxisModel.third-lines: AxisLabel {
+        tip-x: line.x1 * root.zoom + root.pan-x;
+        tip-y: line.y1 * root.zoom + root.pan-y;
+        label-color: root.third-color;
+        text: "Y (β)";
+    }
+    for line in CrystalAxisModel.optic-lines: AxisLabel {
+        tip-x: line.x1 * root.zoom + root.pan-x;
+        tip-y: line.y1 * root.zoom + root.pan-y;
+        label-color: root.optic-color;
+        text: "Optic axis";
+    }
+
+    AxisMarker {
+        tip-x: CrystalAxisModel.axis-line.x1 * root.zoom + root.pan-x;
+        tip-y: CrystalAxisModel.axis-line.y1 * root.zoom + root.pan-y;
+        marker-color: root.axis-color;
+        letter: root.biaxial ? "Z (γ)" : "c-axis";
+        active: CrystalAxisModel.hovered == 0;
+    }
+    if root.biaxial: AxisMarker {
+        tip-x: CrystalAxisModel.second-line.x1 * root.zoom + root.pan-x;
+        tip-y: CrystalAxisModel.second-line.y1 * root.zoom + root.pan-y;
+        marker-color: root.second-color;
+        letter: "X (α)";
+        active: CrystalAxisModel.hovered == 1;
+    }
+}

@@ -7,7 +7,13 @@ use pleochroma_net::SceneState;
 
 /// Builds the remote `SceneState` for an export's [`SceneSnapshot`] at `width x height`.
 ///
-/// This is a copy of the GUI-side builder, which is private to another module tree.
+/// The one place that turns a snapshot into the scene a remote computer traces; the live view
+/// reaches it through `scene_state_for_job`. Every field is a resolved value, since a worker
+/// cannot look up names or ids (see `pleochroma_net::scene::SceneState`).
+///
+/// Frosting: `SceneState` carries only the girdle bit and the authored frosted plane indices
+/// (`pleochroma::geometry::finishes_wire_form`). The worker re-derives the same finishes from
+/// the `planes` it also receives, so a scene without frosting is unchanged on the wire.
 ///
 /// The camera pose is passed in, not read from the snapshot, so a sweep of frames over one
 /// snapshot (tilt video) can pose each frame. The pose comes from the same source as the local
@@ -81,7 +87,7 @@ pub(in crate::bridge::export_thread) fn scene_state_from_snapshot_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::render_thread::RenderContext;
+    use crate::bridge::render_thread::{PictureSwitches, RenderContext, ViewFollows};
     use pleochroma::geometry::tool::ToolPrimitive;
     use std::sync::{Arc, Mutex};
 
@@ -98,6 +104,30 @@ mod tests {
     fn a_remote_scene_carries_the_designs_concave_tools_so_the_worker_traces_the_same_stone() {
         let tools = vec![ToolPrimitive::ball(glam::Vec3::new(0.0, 0.3, 0.0), 0.1)];
         assert_eq!(state_for(tools.clone()).tools, tools);
+    }
+
+    /// A Ray-Traced scene's ground facets travel as effect words the receiver accepts, not as
+    /// frosted planes.
+    #[test]
+    fn a_remote_ray_traced_scene_carries_the_ground_facets() {
+        let count = RenderContext::default().active_planes.len();
+        let ground =
+            pleochroma::optics::raytracer::surface::FacetSurface::ground(0.3, 1.0).packed();
+        let mut ctx = RenderContext {
+            scene_effects: pleochroma_net::scene::effects::SceneEffects {
+                facet_surfaces: vec![ground; count],
+                ..Default::default()
+            },
+            ..RenderContext::default()
+        };
+        ctx.engine.engine = pleochroma::renderer::engine::RenderEngine::RayTraced;
+        let snapshot =
+            SceneSnapshot::capture(&Mutex::new(ctx)).expect("the default material resolves");
+        let state = scene_state_from_snapshot(&snapshot, 32, 24, snapshot.yaw, snapshot.pitch);
+        assert!(state.engine.is_ray());
+        assert_eq!(state.effects.facet_surfaces, vec![ground; count]);
+        assert_eq!(state.effects.validate(state.planes.len()), Ok(()));
+        assert!(state.frosted_planes.is_empty() && !state.girdle_frosted);
     }
 
     /// Frosted planes travel as indices; a design without frosting sends none.
@@ -123,7 +153,10 @@ mod tests {
 
         let both = Mutex::new(RenderContext {
             active_frosted: Arc::new(vec![3, 9]),
-            girdle_frosted: true,
+            switches: PictureSwitches {
+                girdle_frosted: true,
+                ..PictureSwitches::default()
+            },
             ..RenderContext::default()
         });
         let snapshot = SceneSnapshot::capture(&both).expect("the default material resolves");
@@ -162,7 +195,10 @@ mod tests {
     fn a_remote_scene_of_a_stone_that_is_not_closed_carries_no_shadow_and_no_reflection() {
         let scene_for = |planes: Vec<pleochroma::geometry::plane::GpuFacetPlane>| {
             let ctx = Mutex::new(RenderContext {
-                stone_shadow: true,
+                switches: PictureSwitches {
+                    stone_shadow: true,
+                    ..PictureSwitches::default()
+                },
                 tray_reflection: 0.04,
                 active_planes: Arc::new(planes),
                 ..RenderContext::default()
@@ -189,7 +225,10 @@ mod tests {
             let ctx = Mutex::new(RenderContext {
                 env_map: with_map.then(|| Arc::new(EnvironmentMap::uniform(2, 2, [1.0, 1.0, 1.0]))),
                 hdr_yaw: 1.25,
-                hdr_follows_camera: true,
+                follows: ViewFollows {
+                    hdr_follows_camera: true,
+                    ..ViewFollows::default()
+                },
                 ..RenderContext::default()
             });
             SceneSnapshot::capture(&ctx).expect("the default material resolves")
@@ -264,7 +303,7 @@ mod tests {
     }
 
     /// A custom material's dispersion curve (Sellmeier or Cauchy coefficients) is part of the
-    /// `GemMaterial` the scene carries, so a remote worker traces the colour play the cutter
+    /// `GemMaterial` the scene carries, so a remote worker traces the color play the cutter
     /// set rather than Diamond's. Guards the whole path: the context's material override, the
     /// snapshot, the `SceneState`, and the wire (postcard) the worker reads it from.
     #[test]

@@ -69,8 +69,8 @@ pub fn prism_error_mm(
     // between them at the circumradius `r_out / cos(pi / n)`.
     let corner_radius = r_out / (PI / f64::from(sides)).cos();
     let corners: Vec<DVec2> = (0..sides)
-        .map(|k| {
-            let angle = phase + TAU * (f64::from(k) + 0.5) / f64::from(sides);
+        .map(|side| {
+            let angle = phase + TAU * (f64::from(side) + 0.5) / f64::from(sides);
             DVec2::new(angle.cos(), angle.sin()) * corner_radius
         })
         .collect();
@@ -79,22 +79,53 @@ pub fn prism_error_mm(
         DVec2::new(q.dot(tangent_u), q.dot(tangent_v))
     };
     let mut worst = 0.0_f64;
-    for k in 0..3 {
-        let angle = TAU * f64::from(k) / 3.0;
+    for face in 0..3 {
+        let angle = TAU * f64::from(face) / 3.0;
         let normal = DVec3::X * angle.cos() + DVec3::Y * angle.sin();
         let tangent = DVec3::Z.cross(normal);
-        for i in -2..=2 {
-            for j in -2..=2 {
+        for along in -2..=2 {
+            for height_step in -2..=2 {
                 let point = normal * WATERMELON_APOTHEM_MM
-                    + tangent * (0.5 * f64::from(i))
-                    + DVec3::Z * (extent_z_mm * f64::from(j) / 2.0);
-                let p = in_section(point);
+                    + tangent * (0.5 * f64::from(along))
+                    + DVec3::Z * (extent_z_mm * f64::from(height_step) / 2.0);
+                let section_point = in_section(point);
                 let nearest = (0..corners.len())
-                    .map(|c| segment_distance(p, corners[c], corners[(c + 1) % corners.len()]))
+                    .map(|corner| {
+                        segment_distance(
+                            section_point,
+                            corners[corner],
+                            corners[(corner + 1) % corners.len()],
+                        )
+                    })
                     .fold(f64::INFINITY, f64::min);
                 worst = worst.max(nearest);
             }
         }
     }
     worst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `prism_error_mm` measures the distance to the FINITE sides of the fitted
+    /// prism, so a point near (or past) a corner is measured to the corner, not to the extended
+    /// plane of a side. The true prism has error 0. A fitted triangle turned by 60 degrees with
+    /// its corners at radius 1 mm (apothem 0.5 mm) on the normals of the true faces (apothem
+    /// 2 mm) has each probe point `(2, t)` of a true face nearest to that corner `(1, 0)`: the
+    /// side's own projection of the point falls before the segment's start. The worst of the
+    /// probes (`t = +-1`) is `sqrt(1 + 1)` mm; the extended planes would give
+    /// `0.5 + t cos(30 degrees)` = 1.366 mm.
+    #[test]
+    fn the_prism_error_near_a_corner_is_the_distance_to_the_finite_side() {
+        assert!((WATERMELON_APOTHEM_MM - 2.0).abs() < 1e-12);
+        let exact = prism_error_mm(DVec3::ZERO, DVec3::Z, 3, WATERMELON_APOTHEM_MM, 0.0, 0.0);
+        assert!(exact < 1e-9, "the true prism has no error: {exact}");
+        let turned = prism_error_mm(DVec3::ZERO, DVec3::Z, 3, 0.5, PI / 3.0, 0.0);
+        assert!(
+            (turned - 2.0_f64.sqrt()).abs() < 1e-9,
+            "the corner distance is sqrt(2) mm, not the plane distance: {turned}"
+        );
+    }
 }

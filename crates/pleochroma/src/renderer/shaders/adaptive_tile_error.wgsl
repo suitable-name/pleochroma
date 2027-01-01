@@ -27,6 +27,8 @@
 //
 // Results agree with the CPU within f32 rounding of the whole chain (the test states the
 // tolerance); they are NOT bit-identical (f32 against f64, the powers written as `exp(log(x) * e)`, and trigonometry differ).
+// The kernel calls no `pow` builtin: its precision differs from driver to driver, so a power is
+// `exp(log(x) * e)` or repeated multiplication (`pow7`), as the CPU twin writes it.
 //
 // # No local arrays, every `var` initialised
 //
@@ -47,10 +49,9 @@ struct TileErrorParams {
     metric: u32,
     // 1: `HighlightRule::KeepColor`; 0: `HighlightRule::Whiten`.
     keep_color: u32,
-    // 1: `tile_offset` holds a beam part (binding 5); 0: no beam part, the plain metric.
-    has_offset: u32,
-    // First word of the beam part's floats in `tile_offset` (the length of its per-slot header).
-    offset_base: u32,
+    // Pads the integer block to 48 bytes; always zero.
+    pad0: u32,
+    pad1: u32,
     pad2: u32,
     // Multiplier applied to the means before the tone-map.
     scale: f32,
@@ -75,15 +76,7 @@ struct TileErrorParams {
 @group(0) @binding(3) var<storage, read> resident_half_b: array<f32>;
 // One noise value per entry of `tile_list`.
 @group(0) @binding(4) var<storage, read_write> tile_noise_out: array<f32>;
-// The beam part of a beam batch's residual (beam guide section 12.4), as raw words. Words
-// `0..num_tiles` are, per slot of `tile_list`, the position (in pixels) of that tile's first pixel
-// in the beam part, or `NO_OFFSET` for a tile the beam part does not cover (unmeasurable). From
-// word `offset_base` on come three floats (XYZ bit patterns) per pixel, the batch's tiles in
-// order, each tile row-major. Read only when `params.has_offset == 1u`; otherwise any small
-// buffer is bound and the shipped metric runs unchanged.
-@group(0) @binding(5) var<storage, read> tile_offset: array<u32>;
 
-const NO_OFFSET: u32 = 0xffffffffu;
 const MAX_FINITE: f32 = 3.0e38;
 const EXPONENT_MASK: u32 = 0x7f800000u;
 const DEG: f32 = 57.29577951308232;
@@ -392,17 +385,6 @@ fn adaptive_tile_error_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x1 = min(x0 + params.tile, params.width);
     let y1 = min(y0 + params.tile, params.height);
 
-    // The beam part of this tile: where its first pixel sits in `tile_offset`. A tile the beam
-    // part does not cover is unmeasurable, like the host metric's.
-    var offset_pixel: u32 = 0u;
-    if (params.has_offset == 1u) {
-        offset_pixel = tile_offset[slot];
-        if (offset_pixel == NO_OFFSET) {
-            tile_noise_out[slot] = MAX_FINITE;
-            return;
-        }
-    }
-
     var max_error = 0.0;
     var lightness_sum = 0.0;
     var pixels = 0.0;
@@ -422,20 +404,8 @@ fn adaptive_tile_error_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 resident_half_b[base + 1u],
                 resident_half_b[base + 2u],
             );
-            var mean_a = (total - half_b) / count_a;
-            var mean_b = half_b / count_b;
-            if (params.has_offset == 1u) {
-                // `offset + mean_a` against `offset + mean_b`, as `pixel_error_with_offset`.
-                let local = (y - y0) * (x1 - x0) + (x - x0);
-                let at = params.offset_base + (offset_pixel + local) * 3u;
-                let beam = vec3<f32>(
-                    bitcast<f32>(tile_offset[at + 0u]),
-                    bitcast<f32>(tile_offset[at + 1u]),
-                    bitcast<f32>(tile_offset[at + 2u]),
-                );
-                mean_a = mean_a + beam;
-                mean_b = mean_b + beam;
-            }
+            let mean_a = (total - half_b) / count_a;
+            let mean_b = half_b / count_b;
             let lab_a = srgb_to_lab(tone_map(mean_a));
             let lab_b = srgb_to_lab(tone_map(mean_b));
             let pixel_error = delta_e_2000(lab_a, lab_b) * 0.5;

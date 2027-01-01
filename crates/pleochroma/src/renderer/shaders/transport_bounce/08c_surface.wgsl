@@ -65,6 +65,7 @@ fn surface_begin(
     facet_idx: u32,
     n_out: vec3<f32>,
     k: vec3<f32>,
+    travel: vec3<f32>,
     inside_gem: bool,
     lambda0: f32,
     n0: f32,
@@ -114,8 +115,13 @@ fn surface_begin(
     if (surface_unit_draw(rng_seed, bounce, SURFACE_HALO_STREAM) >= p_hero) {
         return result;
     }
-    let across = surf_across_scratches(w, surface_machine(), material.inclusions.scratch_up, material.inclusions.scratch_side, n_out, rng_seed, bounce);
-    let frame = ground_frame_new(n_side, across, true);
+    // `roughness_event`: a round lobe has no scratch direction to draw.
+    var across = vec3<f32>(0.0, 0.0, 0.0);
+    let has_across = surf_anisotropy(w) > 1.0;
+    if (has_across) {
+        across = surf_across_scratches(w, surface_machine(), material.inclusions.scratch_up, material.inclusions.scratch_side, n_out, rng_seed, bounce);
+    }
+    let frame = ground_frame_new(n_side, across, has_across);
     var wi = ground_to_local(frame, to_eye);
     wi.z = max(wi.z, SURF_MIN_COSINE);
     let m = ggx_sample_visible(
@@ -126,10 +132,13 @@ fn surface_begin(
     );
     // The micro-normal faces the incident side; the dispatch wants it outward like `n_out`.
     let m_world = ground_to_world(frame, m);
+    var micro = -m_world;
     if (dot(n_side, n_out) > 0.0) {
-        result.normal = m_world;
-    } else {
-        result.normal = -m_world;
+        micro = m_world;
+    }
+    // As at a rounded edge: a normal the ray does not face is not used.
+    if (dot(travel, micro) * dot(travel, n_out) > 0.0) {
+        result.normal = micro;
     }
     return result;
 }
@@ -169,7 +178,7 @@ fn surface_ground_params(
 // `finish_facet_surface`: after the arm, corrects the throughput of a polish with roughness for
 // the branch that happened (halo or specular, reflected or transmitted), channel by channel,
 // and kills a halo direction that ends on the wrong side of the macroscopic surface. A
-// transmission's deferred exit split (`split_dir[k].w`, the intensity the split will carry) is
+// transmission's deferred exit split (`HIT_SPLIT_DIR[k].w`, the intensity the split will carry) is
 // scaled the same way. A no-op for every other event.
 fn surface_finish_event(
     s: ptr<function, BounceRay>,
@@ -195,20 +204,25 @@ fn surface_finish_event(
     let reflected = inside_before == (*s).inside_gem;
 
     var n1_hero = 1.0;
-    var n2_hero = rc.n_o_hoisted[0];
+    var n2_hero = HOIST_N_O[0];
     if (inside_before) {
-        n1_hero = rc.n_o_hoisted[0];
+        n1_hero = HOIST_N_O[0];
         n2_hero = 1.0;
     }
-    let tis_hero_r = surf_tis_reflection(rq, n1_hero, cos_i, (*s).lambdas[0]);
-    let tis_hero_t = surf_tis_transmission(rq, n1_hero, n2_hero, cos_i, (*s).lambdas[0]);
+    let tis_hero_r = surf_tis_reflection(rq, n1_hero, cos_i, RAY_LAMBDAS[0]);
+    let tis_hero_t = surf_tis_transmission(rq, n1_hero, n2_hero, cos_i, RAY_LAMBDAS[0]);
     let p_hero = clamp(max(tis_hero_r, tis_hero_t), SURF_PDF_MIN, SURF_PDF_MAX);
     let halo = surface_unit_draw(seed0, bounce, SURFACE_HALO_STREAM) < p_hero;
     // The outgoing masking of a halo direction; 1 for the specular branch.
     var masking: f32 = 1.0;
     if (halo) {
-        let across = surf_across_scratches(word, surface_machine(), material.inclusions.scratch_up, material.inclusions.scratch_side, n_out, seed0, bounce);
-        let frame = ground_frame_new(n_side, across, true);
+        // A round lobe has no scratch direction to draw (`roughness_event`).
+        var across = vec3<f32>(0.0, 0.0, 0.0);
+        let has_across = surf_anisotropy(word) > 1.0;
+        if (has_across) {
+            across = surf_across_scratches(word, surface_machine(), material.inclusions.scratch_up, material.inclusions.scratch_side, n_out, seed0, bounce);
+        }
+        let frame = ground_frame_new(n_side, across, has_across);
         let along = dot(frame.n, (*s).k);
         var right_side = along < 0.0;
         if (reflected) {
@@ -220,14 +234,14 @@ fn surface_finish_event(
         }
     }
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        let n_c = rc.n_o_hoisted[k];
+        let n_c = HOIST_N_O[k];
         var n1 = 1.0;
         var n2 = n_c;
         if (inside_before) {
             n1 = n_c;
             n2 = 1.0;
         }
-        let lambda = (*s).lambdas[k];
+        let lambda = RAY_LAMBDAS[k];
         let tis_r = surf_tis_reflection(rq, n1, cos_i, lambda);
         let tis_t = surf_tis_transmission(rq, n1, n2, cos_i, lambda);
         var tis = tis_t;
@@ -245,10 +259,10 @@ fn surface_finish_event(
             scale = (1.0 - tis) / (1.0 - p_hero);
             technique = clamp(1.0 - p_channel, SURF_PDF_MIN, SURF_PDF_MAX);
         }
-        (*s).stokes[k] = (*s).stokes[k] * scale;
-        (*s).path_pdf[k] = (*s).path_pdf[k] * technique;
+        RAY_STOKES[k] = RAY_STOKES[k] * scale;
+        RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * technique;
         if (!reflected && ((*h).split_mask & (1u << k)) != 0u) {
-            (*h).split_dir[k].w = (*h).split_dir[k].w * scale;
+            HIT_SPLIT_DIR[k].w = HIT_SPLIT_DIR[k].w * scale;
         }
     }
 }
@@ -262,35 +276,10 @@ fn bounce_surface(
     observer: vec3<f32>,
 ) -> u32 {
     let hit = (*h).hit;
-    var local_origin = (*s).origin;
-    let current_origin = &local_origin;
-    var local_dir = (*s).dir;
-    let current_dir = &local_dir;
-    var local_is_extraordinary = (*s).is_extraordinary;
-    let is_extraordinary = &local_is_extraordinary;
-    var local_stokes = (*s).stokes;
-    let stokes = &local_stokes;
-    var local_lambdas = (*s).lambdas;
-    let lambdas = &local_lambdas;
-    let is_anisotropic = rc.is_anisotropic;
-    let is_biaxial = rc.is_biaxial;
-    let c_axis = rc.c_axis;
-    let n_alpha_hero = rc.n_alpha_hero;
-    let n_beta_hero = rc.n_beta_hero;
-    let n_gamma_hero = rc.n_gamma_hero;
-    let biax_ax0 = rc.biax_ax0;
-    let biax_ax1 = rc.biax_ax1;
-    let biax_ax2 = rc.biax_ax2;
-    let n_o_hero_seed = rc.n_o_hero_seed;
-    let n_e_hero_seed = rc.n_e_hero_seed;
-    let alpha_o_hoisted = rc.alpha_o_hoisted;
-    let alpha_e_hoisted = rc.alpha_e_hoisted;
-    let alpha_beta_hoisted = rc.alpha_beta_hoisted;
-
-    let hit_point = (*current_origin) + hit.t * (*current_dir);
+    let hit_point = (*s).origin + hit.t * (*s).dir;
     // `shading_normal_for_hit` (05_intersect_and_edge_rounding.wgsl) returns the edge-rounded
     // normal for a planar stone, and applies the concave-stone rule otherwise.
-    var normal = shading_normal_for_hit(hit_point, hit.facet_idx, hit.normal, material.edge_rounding_radius);
+    var normal = shading_normal_for_hit(hit_point, hit.facet_idx, hit.normal, material.edge_rounding_radius, (*s).dir);
     // Surface finish: the facet word, and the micro-normal of a polish's halo draw in place of
     // the macroscopic normal. Resolved before the plane-of-incidence frame is built, as the
     // CPU's `facet_event` does.
@@ -299,8 +288,8 @@ fn bounce_surface(
         finish = facet_finishes[hit.facet_idx];
     }
     let begun = surface_begin(
-        finish, hit_point, hit.facet_idx, normal, (*s).k, (*s).inside_gem,
-        (*s).lambdas[0], rc.n_o_hoisted[0], seed0, bounce,
+        finish, hit_point, hit.facet_idx, normal, (*s).k, (*s).dir, (*s).inside_gem,
+        RAY_LAMBDAS[0], HOIST_N_O[0], seed0, bounce,
     );
     // `hit.normal` (the unrounded plane normal) is dead after this phase; it carries the
     // macroscopic outward shading normal on to `surface_finish_event`, which needs it after the
@@ -315,18 +304,13 @@ fn bounce_surface(
     let wave_dir_at_bounce = (*s).k;
 
     // Plane-of-incidence frame rotation (signed psi via atan2).
-    let cpn_raw = cross(wave_dir_at_bounce, normal);
-    let cpn_len2 = dot(cpn_raw, cpn_raw);
-    var current_plane_normal = vec3<f32>(0.0, 0.0, 0.0);
-    if (cpn_len2 > 0.0) {
-        current_plane_normal = cpn_raw / sqrt(cpn_len2);
-    }
-    if ((*s).have_prev_plane_normal && cpn_len2 > 1e-6 && dot((*s).prev_plane_normal, (*s).prev_plane_normal) > 1e-6) {
+    let cpn_raw = incidence_cross(wave_dir_at_bounce, normal);
+    let current_plane_normal = incidence_s_axis(normal, cpn_raw, length(cpn_raw));
+    if ((*s).have_prev_plane_normal && dot((*s).prev_plane_normal, (*s).prev_plane_normal) > 1e-6) {
         let psi = signed_frame_rotation_psi((*s).prev_plane_normal, current_plane_normal, wave_dir_at_bounce);
         let rot = mueller_frame_rotation(psi);
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            local_stokes[k] = rot * local_stokes[k];
-            (*s).stokes[k] = local_stokes[k];
+            RAY_STOKES[k] = rot * RAY_STOKES[k];
         }
     }
     (*s).prev_plane_normal = current_plane_normal;
@@ -340,46 +324,20 @@ fn bounce_surface(
         // `GemMaterial::scatters()`) this block is the only absorption, as on the CPU.
         if (!material_scatters()) {
             // Assigned-mode absorption (`optics::raytracer::absorption::
-            // channel_absorption_alphas_assigned`). `(*is_extraordinary)` gives the eigenmode
+            // channel_absorption_alphas_solved`). `(*is_extraordinary)` gives the eigenmode
             // chosen at the most recent air-to-crystal entry. It is computed from the current
             // wave normal each bounce, not from the Stokes state, which can drift in azimuth.
             // The isotropic branch uses the eigenmode midpoint, which does not depend on Stokes.
-            var alphas_interior: array<f32, 8> = array<f32, 8>();
-            if (is_anisotropic) {
-                for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-                    // A biaxial stone takes the biaxial mode field; without a beta band set
-                    // `alpha_beta_hoisted` holds the ordinary coefficient.
-                    if (is_biaxial) {
-                        alphas_interior[k] = assigned_mode_alpha_biaxial(
-                            alpha_o_hoisted[k], alpha_beta_hoisted[k], alpha_e_hoisted[k],
-                            n_alpha_hero, n_beta_hero, n_gamma_hero, biax_ax0, biax_ax1, biax_ax2,
-                            c_axis, wave_dir_at_bounce, (*is_extraordinary),
-                        );
-                    } else {
-                        alphas_interior[k] = assigned_mode_alpha_uniaxial(
-                            alpha_o_hoisted[k], alpha_e_hoisted[k], c_axis, wave_dir_at_bounce, (*is_extraordinary),
-                            n_o_hero_seed, n_e_hero_seed,
-                        );
-                    }
-                }
-            } else {
-                let eigen_a = ordinary_eigen_polarization(wave_dir_at_bounce, c_axis);
-                let eigen_b = extraordinary_eigen_polarization(wave_dir_at_bounce, c_axis);
-                for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-                    alphas_interior[k] = isotropic_channel_alpha(
-                        alpha_o_hoisted[k], alpha_e_hoisted[k], c_axis, eigen_a, eigen_b,
-                    );
-                }
-            }
+            // The same per-frame geometry is used for homogeneous and zone absorption.
+            segment_alphas(wave_dir_at_bounce, (*s).is_extraordinary, rc);
             for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-                // Same `path_len * absorption_path_scale` multiply as `apply_absorption`.
+                // Same `path_len * absorption_path_scale` multiply as `apply_absorption_solved`.
                 let scaled_hit_t = hit.t * material.absorption_path_scale;
                 // `exp_poly`, not `exp()`, to match the CPU's SIMD exponential.
-                let trans_factor = exp_poly(-alphas_interior[k] * scaled_hit_t);
-                local_stokes[k] = local_stokes[k] * trans_factor;
+                let trans_factor = exp_poly(-SEG_ALPHAS[k] * scaled_hit_t);
+                RAY_STOKES[k] = RAY_STOKES[k] * trans_factor;
             }
         }
-        (*s).stokes = local_stokes;
     }
 
     // Captured before the bounce arms run. `dispatch_bounce` computes `was_internal_reflection`
@@ -394,9 +352,14 @@ fn bounce_surface(
     (*h).finish = finish;
     (*h).pre_bounce_inside_gem = pre_bounce_inside_gem;
 
+    if (rc.is_anisotropic && !surf_is_ground(finish)) {
+        (*h).arm = ARM_GENERIC;
+        (*h).idx_valid = false;
+        return PHASE_NEXT;
+    }
     let idx = bounce_index_setup(s, h, rc);
-    // The arm of this bounce starts from this very value (`bounce_arm_index`): nothing it reads
-    // changes between here and there.
+    // The arm of this bounce starts from this very value and the `IDX_` tables just filled
+    // (`bounce_arm_index`): nothing it reads changes between here and there.
     (*h).idx = idx;
     (*h).idx_valid = true;
 

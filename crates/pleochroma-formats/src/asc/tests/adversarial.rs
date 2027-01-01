@@ -1,7 +1,7 @@
 //! Hostile `.asc` inputs, each either parsed leniently with a warning or rejected with a
 //! typed error. Pinned as unit tests so that boundary stays a tested contract.
 
-use super::super::{AscLineEnding, AscParseError, parse_asc};
+use super::super::{AscLineEnding, AscParseError, hostile_inputs::hostile, parse_asc};
 
 const HDR: &str = "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\n";
 
@@ -11,7 +11,7 @@ const HDR: &str = "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\n";
 /// matches and the version survives, and the CRLF terminator is recorded.
 #[test]
 fn adversarial_01_bom_plus_crlf() {
-    let content = "\u{feff}GemCad 5.0\r\ng 96 0.0\r\ny 8 y\r\nI 1.54\r\na 41 0.5 0 12\r\n";
+    let content = hostile("bom_crlf");
     let schedule = parse_asc(content).expect("BOM-prefixed first line must not be fatal");
     assert_eq!(schedule.gemcad_version, "5.0");
     assert_eq!(schedule.gear_teeth, 96);
@@ -25,8 +25,8 @@ fn adversarial_01_bom_plus_crlf() {
 /// Rejected outright: these feed the meet solver and stone measurement directly.
 #[test]
 fn adversarial_02_nan_angle() {
-    let content = format!("{HDR}a NaN inf 0 12\n");
-    let err = parse_asc(&content).expect_err("NaN angle must be rejected");
+    let content = hostile("nan_inf");
+    let err = parse_asc(content).expect_err("NaN angle must be rejected");
     assert!(
         matches!(err, AscParseError::NonFiniteValue { field: "angle", .. }),
         "{err:?}"
@@ -148,8 +148,8 @@ fn adversarial_02g_alternating_name_and_keyword_lines() {
 /// still parse.
 #[test]
 fn adversarial_03_garbage_index_token() {
-    let content = format!("{HDR}a 41 0.5 1 2 x3 4\n");
-    let schedule = parse_asc(&content).expect("a stray garbage token must not be fatal");
+    let content = hostile("garbage_index");
+    let schedule = parse_asc(content).expect("a stray garbage token must not be fatal");
     assert_eq!(schedule.tiers[0].indices, vec![1.0, 2.0, 4.0]);
     assert_eq!(
         schedule.tiers[0].name, "",
@@ -164,8 +164,8 @@ fn adversarial_03_garbage_index_token() {
 /// Warned about and dropped, not misread as two indices or as a name.
 #[test]
 fn adversarial_04_comma_index_token() {
-    let content = format!("{HDR}a 41 0.5 1 2,5 4\n");
-    let schedule = parse_asc(&content).expect("a comma index token must not be fatal");
+    let content = hostile("comma_index");
+    let schedule = parse_asc(content).expect("a comma index token must not be fatal");
     assert_eq!(schedule.tiers[0].indices, vec![1.0, 4.0]);
     assert_eq!(schedule.warnings.len(), 1);
     assert!(schedule.warnings[0].contains("2,5"));
@@ -176,8 +176,8 @@ fn adversarial_04_comma_index_token() {
 /// Warned about, not folded in as a continuation. The tier's own data is unchanged.
 #[test]
 fn adversarial_05_trailing_free_text_annotation() {
-    let content = format!("{HDR}a 41 0.5 0 12\nDesigned 1999 by X\n");
-    let schedule = parse_asc(&content).expect("trailing free text must not be fatal");
+    let content = hostile("trailing_text");
+    let schedule = parse_asc(content).expect("trailing free text must not be fatal");
     assert_eq!(schedule.tiers.len(), 1);
     assert_eq!(schedule.tiers[0].indices, vec![0.0, 12.0]);
     assert_eq!(schedule.tiers[0].name, "");
@@ -191,7 +191,7 @@ fn adversarial_05_trailing_free_text_annotation() {
 /// Rejected: every azimuth computation divides by it.
 #[test]
 fn adversarial_06_symmetry_order_zero() {
-    let content = "GemCad 5.0\ng 96 0.0\ny 0 n\nI 1.54\na 41 0.5 0\n";
+    let content = hostile("symmetry_zero");
     let err = parse_asc(content).expect_err("symmetry order 0 must be rejected");
     assert!(
         matches!(err, AscParseError::SymmetryOrderZero { line: 3 }),
@@ -204,8 +204,10 @@ fn adversarial_06_symmetry_order_zero() {
 /// Rejected: it has no physical meaning for a faceted gemstone.
 #[test]
 fn adversarial_07_refractive_index_zero_or_negative() {
-    for ri in ["-1", "0", "1", "1.0"] {
-        let content = format!("GemCad 5.0\ng 96 0.0\ny 8 n\nI {ri}\na 41 0.5 0\n");
+    let others = ["0", "1", "1.0"]
+        .map(|ri| (ri, format!("GemCad 5.0\ng 96 0.0\ny 8 n\nI {ri}\na 41 0.5 0\n")));
+    let negative = ("-1", hostile("ri_negative").to_owned());
+    for (ri, content) in std::iter::once(negative).chain(others) {
         let err = parse_asc(&content).expect_err("an index of 1 or less must be rejected");
         let expected: f64 = ri.parse().expect("the table holds numbers");
         assert!(
@@ -231,8 +233,8 @@ fn adversarial_07_refractive_index_zero_or_negative() {
 /// rejected.
 #[test]
 fn adversarial_08_index_beyond_gear_or_negative_is_accepted() {
-    let content = format!("{HDR}a 41 0.5 96 200 -5\n");
-    let schedule = parse_asc(&content).expect("out-of-range but finite indices are accepted");
+    let content = hostile("index_out_of_range");
+    let schedule = parse_asc(content).expect("out-of-range but finite indices are accepted");
     assert_eq!(schedule.tiers[0].indices, vec![96.0, 200.0, -5.0]);
     assert_eq!(schedule.warnings, Vec::<String>::new());
 }
@@ -242,8 +244,8 @@ fn adversarial_08_index_beyond_gear_or_negative_is_accepted() {
 /// Rejected as non-numeric, not silently truncated to `41`.
 #[test]
 fn adversarial_09_comma_decimal_angle() {
-    let content = format!("{HDR}a 41,5 0,5 0\n");
-    let err = parse_asc(&content).expect_err("a comma-decimal angle must not parse");
+    let content = hostile("comma_decimal_angle");
+    let err = parse_asc(content).expect_err("a comma-decimal angle must not parse");
     assert!(
         matches!(err, AscParseError::AngleNotNumeric { .. }),
         "{err:?}"
@@ -259,7 +261,7 @@ fn adversarial_09_comma_decimal_angle() {
 /// plain-text entry point on undecoded input.
 #[test]
 fn adversarial_10_lone_cr_line_endings() {
-    let content = "GemCad 5.0\rg 96 0.0\ry 8 y\rI 1.54\ra 41 0.5 0\r";
+    let content = hostile("lone_cr");
     let err = parse_asc(content).expect_err("lone-CR line endings must not silently succeed");
     assert!(matches!(err, AscParseError::MissingGearLine), "{err:?}");
 }
@@ -269,8 +271,8 @@ fn adversarial_10_lone_cr_line_endings() {
 /// Yields no name, but is not an error. The tier's other data is kept.
 #[test]
 fn adversarial_11_trailing_n_marker_with_no_name() {
-    let content = format!("{HDR}a 41 0.5 0 n\n");
-    let schedule = parse_asc(&content).expect("a trailing 'n' with no name must not be fatal");
+    let content = hostile("trailing_n");
+    let schedule = parse_asc(content).expect("a trailing 'n' with no name must not be fatal");
     assert_eq!(schedule.tiers[0].indices, vec![0.0]);
     assert_eq!(schedule.tiers[0].name, "");
 }
@@ -280,8 +282,8 @@ fn adversarial_11_trailing_n_marker_with_no_name() {
 /// Yields empty notes, not an error.
 #[test]
 fn adversarial_12_notes_marker_with_no_text() {
-    let content = format!("{HDR}a 41 0.5 G\n");
-    let schedule = parse_asc(&content).expect("a 'G' marker with no notes must not be fatal");
+    let content = hostile("empty_notes");
+    let schedule = parse_asc(content).expect("a 'G' marker with no notes must not be fatal");
     assert_eq!(schedule.tiers[0].indices, Vec::<f64>::new());
     assert_eq!(schedule.tiers[0].notes, "");
 }
@@ -291,8 +293,8 @@ fn adversarial_12_notes_marker_with_no_text() {
 /// Rejected: it needs at least an angle and a mast.
 #[test]
 fn adversarial_13_tier_record_alone_with_no_fields() {
-    let content = format!("{HDR}a\n");
-    let err = parse_asc(&content).expect_err("an 'a' record with no fields must be rejected");
+    let content = hostile("empty_tier");
+    let err = parse_asc(content).expect_err("an 'a' record with no fields must be rejected");
     assert!(
         matches!(
             err,
@@ -307,7 +309,7 @@ fn adversarial_13_tier_record_alone_with_no_fields() {
 /// Rejected as a non-finite value.
 #[test]
 fn adversarial_14_gear_teeth_nan() {
-    let content = "GemCad 5.0\ng NaN 0\ny 8 y\nI 1.5\na 1 1\n";
+    let content = hostile("gear_nan");
     let err = parse_asc(content).expect_err("NaN gear tooth count must be rejected");
     assert!(
         matches!(
@@ -321,18 +323,18 @@ fn adversarial_14_gear_teeth_nan() {
     );
 }
 
-/// `NaN` in the `g` line's reference-angle field.
+/// `NaN` in the `g` line's index-offset field.
 ///
 /// Rejected.
 #[test]
-fn adversarial_15_gear_reference_angle_nan() {
-    let content = "GemCad 5.0\ng 96 NaN\ny 8 y\nI 1.5\na 1 1\n";
-    let err = parse_asc(content).expect_err("NaN gear reference angle must be rejected");
+fn adversarial_15_gear_index_offset_nan() {
+    let content = hostile("gear_angle_nan");
+    let err = parse_asc(content).expect_err("NaN gear index offset must be rejected");
     assert!(
         matches!(
             err,
             AscParseError::NonFiniteValue {
-                field: "gear reference angle",
+                field: "gear index offset",
                 ..
             }
         ),
@@ -345,7 +347,7 @@ fn adversarial_15_gear_reference_angle_nan() {
 /// Rejected.
 #[test]
 fn adversarial_16_refractive_index_nan() {
-    let content = "GemCad 5.0\ng 96 0\ny 8 y\nI NaN\na 1 1\n";
+    let content = hostile("ri_nan");
     let err = parse_asc(content).expect_err("NaN refractive index must be rejected");
     assert!(
         matches!(
@@ -364,7 +366,7 @@ fn adversarial_16_refractive_index_nan() {
 /// Not an error. The later value wins, and the override is recorded as a warning.
 #[test]
 fn adversarial_17_duplicate_gear_lines_last_wins_with_a_warning() {
-    let content = "GemCad 5.0\ng 96 0\ng 64 0\ny 8 y\nI 1.5\na 1 1 0\n";
+    let content = hostile("duplicate_gear");
     let schedule = parse_asc(content).expect("duplicate 'g' lines must not be fatal");
     assert_eq!(schedule.gear_teeth, 64, "the later 'g' line must win");
     assert_eq!(schedule.warnings.len(), 1);

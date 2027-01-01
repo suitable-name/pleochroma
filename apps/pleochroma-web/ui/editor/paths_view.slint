@@ -1,0 +1,687 @@
+import { LineEdit, SpinBox } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { PathsModel, PathsWeaknessRow, PathsBadge } from "paths_model.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { AdvancedNote } from "../components/advanced_note.slint";
+import { KitSection, KitSegmentBar, KitSegment, KitButton, KitCard, KitIcon, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
+import { FormRow, OptionRow, R3Delta, R3Link, R3Tile, R3Wide, TipButton, WrapNote } from "paths_controls.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A section heading that folds: its label, a one-line summary while it is folded, the chevron.
+component FoldHead inherits Rectangle {
+    in property <string> label;
+    in property <string> summary;
+    in property <bool> open: true;
+    in property <bool> enabled: true;
+    in property <string> hint;
+    // Why the head is greyed out. Shown in place of the hint while it is.
+    in property <string> reason;
+    callback toggled();
+
+    height: 26px;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.label;
+    accessible-description: root.summary + (root.summary != "" && press.said != "" ? ". " : "") + press.said;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    // The keyboard focus ring, as OptionRow draws it.
+    border-radius: 6px;
+    border-width: press.held ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.toggled();
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: root.label; font-size: 11px; font-weight: 700; letter-spacing: 0.8px; color: Theme.text-muted; vertical-alignment: center; }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.open ? "" : root.summary;
+            font-size: 11px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            KitIcon { d: root.open ? KitIcons.chevron-down : KitIcons.chevron-right; size: 13px; ink: Theme.text-muted; }
+        }
+    }
+    press := KitPress { enabled: root.enabled; hint: root.hint; reason: root.reason; takes_click: true; pressed => { root.toggled(); } }
+}
+
+// One weakness row: a dot in the note color, the sentence. A reported-only row has a muted dot and
+// secondary text. The measured values are the tooltip in the Advanced interface.
+component WeaknessRow inherits Rectangle {
+    in property <PathsWeaknessRow> w;
+    in property <bool> advanced: true;
+
+    height: max(22px, sentence.preferred-height + 6px);
+    border-radius: 6px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.w.sentence;
+    accessible-description: root.advanced ? root.w.tooltip : "";
+
+    if root.advanced && root.w.tooltip != "": Tooltip { TooltipText { text: @markdown("\{root.w.tooltip}"); } }
+    Rectangle {
+        x: 4px;
+        y: 7px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.w.reported-only ? Theme.text-muted : Theme.accent-cyan;
+    }
+    sentence := Text {
+        x: 18px;
+        y: 3px;
+        width: parent.width - 22px;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        text: root.w.sentence;
+        font-size: 12px;
+        color: root.w.reported-only ? Theme.text-secondary : Theme.text-primary;
+        wrap: word-wrap;
+    }
+}
+
+// The meet badge of a path as a round mark: earned, a warning, or neutral (the path made nothing
+// worse).
+component MeetMark inherits Rectangle {
+    in property <PathsBadge> badge;
+    property <string> said: root.badge.text + (root.badge.tooltip != "" ? "\n" + root.badge.tooltip : "");
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    background: root.badge.tone == 1 ? Theme.badge-emerald-bg : (root.badge.tone == 2 ? Theme.badge-amber-bg : Theme.tint-neutral);
+    accessible-role: AccessibleRole.image;
+    accessible-label: root.badge.text;
+    accessible-description: root.badge.tooltip;
+    if root.badge.tone == 1: KitIcon { x: 3px; y: 3px; d: KitIcons.check; size: 14px; ink: Theme.accent-emerald; stroke: 2.2px; }
+    if root.badge.tone == 2: KitIcon { x: 3px; y: 3px; d: KitIcons.warn; size: 14px; ink: Theme.accent-amber; stroke: 2.2px; }
+    if root.badge.tone != 1 && root.badge.tone != 2: Rectangle { x: 6px; y: 6px; width: 8px; height: 8px; border-radius: 4px; background: Theme.text-muted; }
+    Tooltip { TooltipText { text: @markdown("\{root.said}"); } }
+}
+
+// One line of the compact result list: a 48 px face-up picture, the short title, the main delta chip
+// and the meet badge as an icon.
+component PathLine inherits Rectangle {
+    in property <int> index;
+    in property <bool> ringed: false;
+    in property <bool> enabled: true;
+
+    property <bool> selected: PathsModel.selected == root.index;
+    property <string> chip_text: PathsModel.cards[root.index].chips.length > 0 ? PathsModel.cards[root.index].chips[0].text : "";
+    property <string> badge_text: PathsModel.cards[root.index].badges.length > 0 ? PathsModel.cards[root.index].badges[0].text : "";
+
+    height: 60px;
+    border-radius: 10px;
+    background: root.selected ? Theme.surface-selected : Theme.surface-raised;
+    border-width: root.selected || root.ringed ? 2px : 1px;
+    border-color: root.ringed ? Theme.accent-cyan-hover : (root.selected ? Theme.accent-cyan : Theme.border-subtle);
+    clip: true;
+    accessible-role: AccessibleRole.list-item;
+    accessible-enabled: root.enabled;
+    accessible-label: PathsModel.cards[root.index].title;
+    accessible-description: root.chip_text + (root.chip_text != "" && root.badge_text != "" ? ". " : "") + root.badge_text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+    callback clicked();
+
+    // First, so that the tooltips of the chip and the mark lie over it.
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 48px;
+                height: 48px;
+                border-radius: 6px;
+                background: Theme.bg-darkest;
+                clip: true;
+                Image { width: 100%; height: 100%; source: PathsModel.card-pictures[root.index].face; image-fit: cover; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 5px;
+            Text { text: PathsModel.cards[root.index].title; font-size: 12px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+            HorizontalLayout {
+                alignment: start;
+                if PathsModel.cards[root.index].chips.length > 0: R3Delta {
+                    text: PathsModel.cards[root.index].chips[0].text;
+                    hint: PathsModel.cards[root.index].chips[0].tooltip;
+                    trend: PathsModel.cards[root.index].chips[0].tone == 1 ? 1 : (PathsModel.cards[root.index].chips[0].tone == 2 ? -1 : 0);
+                    arrow: PathsModel.cards[root.index].chips[0].direction;
+                }
+            }
+        }
+        if PathsModel.cards[root.index].badges.length > 0: VerticalLayout {
+            alignment: center;
+            MeetMark { badge: PathsModel.cards[root.index].badges[0]; }
+        }
+    }
+}
+
+// The Inspector's Paths view: what the app sees, what may change, how far to look, the run
+// controls and, after a run, the compact list of paths. It is mounted in the Optimize tab beside
+// the Search and Tune views and takes no property from its parent: everything is `PathsModel`, the
+// interface level is `GuideModel.shows-advanced()` and the guide lock is
+// `GuideModel.allows-advanced()`.
+//
+// Simple: sections 1, 3 (the tiles only), 4 and 5, with the link "‹ Back to Optimize" at the top and
+// the `AdvancedNote` when a hidden option is not at its default. Advanced adds "What May Change", the
+// row "Rate Tilt Over" and the folded run card.
+//
+// Keyboard: the path list is one Tab stop; Up and Down move the selection.
+export component PathsView inherits VerticalLayout {
+    property <bool> advanced: GuideModel.shows-advanced();
+    // `false` while the worked-example guide locks the group of Optimize. Every control reads it
+    // except Cancel, which must always end a run.
+    property <bool> unlocked: GuideModel.allows-advanced();
+    property <bool> idle: !PathsModel.running && !PathsModel.looking;
+    // While an inline gallery carries the run line the inspector shows one line only.
+    property <bool> one_line: PathsModel.running && PathsModel.inline-run-line;
+    // Sections 2 and 3 fold to their summaries while a run is active.
+    property <bool> changes_shown: PathsModel.changes-open && !PathsModel.running;
+    property <bool> far_shown: !PathsModel.running;
+    property <string> far_summary: PathsModel.run-summary + " · " + PathsModel.size-details[PathsModel.size];
+
+    // A run takes the form away, and its end takes the Cancel button away. The keyboard goes
+    // from Cancel back to Explore Paths; with any other removed control the window takes the keys
+    // back, so that its shortcuts stay alive. Explore Paths and a text field keep the keyboard.
+    property <bool> cancel-held;
+    changed far_shown => {
+        if self.far_shown && self.cancel-held && explore-button.enabled {
+            self.cancel-held = false;
+            explore-button.focus();
+        } else if !AppModel.text-focus && !explore-button.held {
+            AppModel.restore-focus-pulse += 1;
+        }
+    }
+    // The list of paths, the way back to dismissed ones and the breadcrumb go with their
+    // content, and the keyboard with them.
+    property <bool> list-shown: PathsModel.cards.length > 0;
+    property <bool> restore-shown: PathsModel.cards.length == 0 && PathsModel.dismissed-count > 0;
+    property <bool> crumb-shown: PathsModel.breadcrumb != "";
+    changed list-shown => {
+        if !self.list-shown && !AppModel.text-focus { AppModel.restore-focus-pulse += 1; }
+    }
+    changed restore-shown => {
+        if !self.restore-shown && !AppModel.text-focus { AppModel.restore-focus-pulse += 1; }
+    }
+    changed crumb-shown => {
+        if !self.crumb-shown && !AppModel.text-focus { AppModel.restore-focus-pulse += 1; }
+    }
+
+    spacing: 10px;
+    // No padding of its own: the Optimize tab that mounts this view already keeps its content clear
+    // of the scroll bar and below the top edge.
+    // Packed at the top: without it the spare height is shared out between the rows.
+    alignment: start;
+
+    // --- The way back (Simple: the tab has no segment) ---
+    if !root.advanced: HorizontalLayout {
+        height: 24px;
+        R3Link {
+            text: "‹ Back to Optimize";
+            reader-label: "Back to Optimize";
+            hint: "Return to the Optimize view.";
+            enabled: root.unlocked;
+            clicked => {
+                PathsModel.active = false;
+                PathsModel.back-to-optimize();
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    // --- 1. What the app sees ---
+    KitSection { label: "WHAT THE APP SEES"; }
+    if !PathsModel.has-sensing: VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            alignment: start;
+            KitButton {
+                text: PathsModel.looking ? "Looking..." : "Look at This Design";
+                icon: KitIcons.eye;
+                h: 32px;
+                hint: PathsModel.explore-hint != "" ? PathsModel.explore-hint : "Read the pattern of the stone, table up and gently rocked, and say what the app sees.";
+                enabled: root.unlocked && root.idle && PathsModel.can-explore;
+                clicked => { PathsModel.look-at-design(); }
+            }
+        }
+        WrapNote { text: PathsModel.look-note; font_size: 11px; }
+    }
+    if PathsModel.has-sensing && PathsModel.weaknesses.length == 0: WrapNote {
+        text: PathsModel.no-weakness-text;
+        font_size: 12px;
+        ink: Theme.text-secondary;
+    }
+    if PathsModel.has-sensing && PathsModel.weaknesses.length > 0: VerticalLayout {
+        spacing: 4px;
+        for weakness in PathsModel.weaknesses: WeaknessRow {
+            w: weakness;
+            advanced: root.advanced;
+        }
+    }
+
+    // --- 2. What may change (Advanced) ---
+    if root.advanced: FoldHead {
+        label: "WHAT MAY CHANGE";
+        summary: PathsModel.changes-summary;
+        open: root.changes_shown;
+        enabled: root.unlocked && !PathsModel.running;
+        hint: "The kinds of change a path may make. Click to fold or unfold.";
+        reason: PathsModel.running ? "The options cannot be changed while a run is going." : "";
+        toggled => { PathsModel.changes-open = !PathsModel.changes-open; }
+    }
+    if root.advanced && root.changes_shown: VerticalLayout {
+        spacing: 0px;
+        OptionRow {
+            active: root.unlocked;
+            label: "Add Facets";
+            tip: "Let a path add facets: culet facets, break facets, split tiers.";
+            checked <=> PathsModel.add-facets;
+            toggled(on) => { PathsModel.form-edited(); }
+        }
+        OptionRow {
+            active: root.unlocked;
+            label: "Remove or Merge Tiers";
+            tip: "Let a path take a tier away or merge two tiers.";
+            checked <=> PathsModel.remove-or-merge;
+            toggled(on) => { PathsModel.form-edited(); }
+        }
+        OptionRow {
+            active: root.unlocked;
+            label: "Change the Table and Crown";
+            tip: "Let a path change the size of the table and the height of the crown.";
+            checked <=> PathsModel.change-table-and-crown;
+            toggled(on) => { PathsModel.form-edited(); }
+        }
+        OptionRow {
+            active: root.unlocked;
+            label: "Keep the Outline";
+            tip: "Keep the girdle outline as it is. Off lets a path change it.";
+            checked <=> PathsModel.keep-outline;
+            toggled(on) => { PathsModel.form-edited(); }
+        }
+        OptionRow {
+            active: root.unlocked;
+            label: "Keep Meet Points";
+            tip: "Keep only paths in which every tier has a meet point. Off admits paths with a floating tier; they carry a warning badge.";
+            checked <=> PathsModel.keep-meet-points;
+            toggled(on) => { PathsModel.form-edited(); }
+        }
+        OptionRow {
+            active: root.unlocked;
+            controlled: true;
+            label: "Only the Pavilion";
+            tip: "Change the pavilion only.";
+            checked: PathsModel.block == 1;
+            toggled(on) => {
+                PathsModel.block = on ? 1 : 0;
+                PathsModel.form-edited();
+            }
+        }
+        OptionRow {
+            active: root.unlocked;
+            controlled: true;
+            label: "Only the Crown";
+            tip: "Change the crown only.";
+            checked: PathsModel.block == 2;
+            toggled(on) => {
+                PathsModel.block = on ? 2 : 0;
+                PathsModel.form-edited();
+            }
+        }
+    }
+
+    // --- 3. How far to look ---
+    if !root.far_shown: FoldHead {
+        label: "HOW FAR TO LOOK";
+        summary: root.far_summary;
+        open: false;
+        enabled: false;
+        hint: "How many designs the run tries.";
+        reason: "The size cannot be changed while a run is going.";
+    }
+    if root.far_shown: KitSection { label: "HOW FAR TO LOOK"; }
+    if root.far_shown: HorizontalLayout {
+        spacing: 6px;
+        accessible-role: AccessibleRole.groupbox;
+        accessible-label: "Paths Run Size";
+        for label[i] in ["Quick", "Standard", "Thorough"]: R3Tile {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: label;
+            detail: PathsModel.size-details[i];
+            hint: PathsModel.size-hints[i];
+            h: 46px;
+            on: PathsModel.size == i;
+            enabled: root.unlocked;
+            picked => {
+                PathsModel.size = i;
+                PathsModel.size-picked(i);
+            }
+        }
+    }
+    // "Rate Tilt Over" (Advanced): ±30° (the default) or ±90°.
+    if root.far_shown && root.advanced: FormRow {
+        label: "Rate Tilt Over";
+        tooltip: PathsModel.tilt-rating-hint;
+        KitSegmentBar {
+            width: tilt_row.preferred-width + 4px;
+            accessible-role: AccessibleRole.groupbox;
+            accessible-label: "Rate Tilt Over";
+            tilt_row := HorizontalLayout {
+                x: 2px;
+                padding: 2px;
+                spacing: 2px;
+                KitSegment {
+                    text: "±30°";
+                    label: "Rate Tilt Over ±30°";
+                    hint: "Rate the paths over tilts of up to 30 degrees to each side.";
+                    on: PathsModel.tilt-rating == 0;
+                    enabled: root.unlocked;
+                    picked => {
+                        PathsModel.tilt-rating = 0;
+                        PathsModel.form-edited();
+                    }
+                }
+                KitSegment {
+                    text: "±90° (all tilts)";
+                    label: "Rate Tilt Over ±90°, all tilts";
+                    hint: "Rate the paths over every tilt, up to 90 degrees to each side.";
+                    on: PathsModel.tilt-rating == 1;
+                    enabled: root.unlocked;
+                    picked => {
+                        PathsModel.tilt-rating = 1;
+                        PathsModel.form-edited();
+                    }
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if root.far_shown && PathsModel.estimate-text != "": WrapNote {
+        text: PathsModel.estimate-text;
+        font_size: 10px;
+    }
+    // The folded run card (Advanced): paths to show, seeds per move, refine steps, seed.
+    if root.far_shown && root.advanced: KitCard {
+        height: run_column.preferred-height;
+        run_column := VerticalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: PathsModel.run-card-open ? 10px : 0px;
+            spacing: 6px;
+            FoldHead {
+                height: 40px;
+                label: "Run";
+                summary: PathsModel.run-card-summary;
+                open: PathsModel.run-card-open;
+                enabled: root.unlocked;
+                hint: "How many paths to show, how many starting designs and steps to try, and the seed. Rarely changed.";
+                toggled => { PathsModel.run-card-open = !PathsModel.run-card-open; }
+            }
+            if PathsModel.run-card-open: FormRow {
+                label: "Paths to Show";
+                tooltip: "How many paths the result may show, " + PathsModel.max-paths-min + " to " + PathsModel.max-paths-max + ". It is an upper limit, not a target: a run that finds fewer shows fewer.";
+                SpinBox {
+                    enabled: root.unlocked;
+                    minimum: PathsModel.max-paths-min;
+                    maximum: PathsModel.max-paths-max;
+                    value <=> PathsModel.max-paths;
+                    accessible-label: "Paths to Show";
+                    edited(picked) => { PathsModel.form-edited(); }
+                }
+            }
+            if PathsModel.run-card-open: FormRow {
+                label: "Seeds per Move";
+                tooltip: "How many starting designs each move type tries.";
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> PathsModel.seeds-text;
+                    placeholder-text: PathsModel.own-seeds;
+                    accessible-label: "Seeds per Move";
+                    edited(typed) => { PathsModel.form-edited(); }
+                    property <int> claim-probe: AppModel.focus-probe;
+                    changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                    changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+                }
+            }
+            if PathsModel.run-card-open: FormRow {
+                label: "Refine Steps";
+                tooltip: "How many evaluations each kept design may spend on refining its angles.";
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> PathsModel.refine-text;
+                    placeholder-text: PathsModel.own-refine;
+                    accessible-label: "Refine Steps";
+                    edited(typed) => { PathsModel.form-edited(); }
+                    property <int> claim-probe: AppModel.focus-probe;
+                    changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                    changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+                }
+            }
+            if PathsModel.run-card-open: FormRow {
+                label: "Steps";
+                tooltip: "How many moves a path may chain, 1 to 5. Each step builds on the one before.";
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> PathsModel.steps-text;
+                    placeholder-text: PathsModel.own-steps;
+                    accessible-label: "Steps";
+                    edited(typed) => { PathsModel.form-edited(); }
+                    property <int> claim-probe: AppModel.focus-probe;
+                    changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                    changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+                }
+            }
+            if PathsModel.run-card-open: FormRow {
+                label: "Seed";
+                tooltip: "The same seed on the same design gives the same result.";
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> PathsModel.seed-text;
+                    placeholder-text: "0";
+                    accessible-label: "Paths Seed";
+                    edited(typed) => { PathsModel.form-edited(); }
+                    property <int> claim-probe: AppModel.focus-probe;
+                    changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                    changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+                }
+            }
+        }
+    }
+    if PathsModel.hidden-in-use && !root.advanced: AdvancedNote { }
+
+    // --- 4. Run controls ---
+    VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            explore-button := R3Wide {
+                horizontal-stretch: 1;
+                text: "Explore Paths";
+                icon: KitIcons.play;
+                hint: PathsModel.explore-hint != "" ? PathsModel.explore-hint : "Look for ways forward on this design, with the options above.";
+                h: 42px;
+                enabled: root.unlocked && PathsModel.can-explore && root.idle;
+                clicked => { PathsModel.explore(); }
+                // The guide's Explore Paths lesson outlines this button.
+                if GuideModel.highlight-target == "paths_explore_button": Rectangle {
+                    border-width: 2px;
+                    border-color: Theme.accent-cyan;
+                    border-radius: 10px;
+                }
+            }
+            if PathsModel.running && !root.one_line: TipButton {
+                text: PathsModel.cancelling ? "Cancelling..." : "Cancel";
+                hint: "Stop the run. Every path that is finished is kept.";
+                enabled: PathsModel.can-stop && !PathsModel.cancelling;
+                clicked => { PathsModel.stop(); }
+                changed held => { root.cancel-held = self.held; }
+            }
+        }
+        if root.one_line: WrapNote {
+            text: PathsModel.inspector-running-text;
+            font_size: 11px;
+            ink: Theme.text-secondary;
+        }
+        if PathsModel.running && !root.one_line: Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.bg-input;
+            accessible-role: AccessibleRole.progress-indicator;
+            accessible-label: "Paths Progress";
+            accessible-value: Math.round(PathsModel.progress * 100) + " percent";
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                height: parent.height;
+                width: parent.width * PathsModel.progress;
+                border-radius: 2px;
+                background: Theme.accent-amber;
+            }
+        }
+    }
+    if PathsModel.running && !root.one_line && PathsModel.stage-text != "": WrapNote {
+        text: PathsModel.stage-text;
+        font_size: 10px;
+        ink: Theme.accent-amber;
+    }
+    if PathsModel.status != "" && !root.one_line && (PathsModel.status-tone == 2 || PathsModel.running): Rectangle {
+        background: Theme.bg-input;
+        border-radius: Theme.radius-sm;
+        border-width: 1px;
+        border-color: PathsModel.status-tone == 0 ? Theme.accent-amber : (PathsModel.status-tone == 2 ? Theme.accent-ruby : Theme.accent-emerald);
+        height: status_note.height + 12px;
+        status_note := WrapNote {
+            x: 6px;
+            y: 6px;
+            width: parent.width - 12px;
+            text: PathsModel.status;
+            font_size: 10px;
+            ink: PathsModel.status-tone == 0 ? Theme.accent-amber : (PathsModel.status-tone == 2 ? Theme.accent-ruby : Theme.accent-emerald);
+        }
+    }
+
+    // --- 5. After a run: the compact list ---
+    if PathsModel.has-result && PathsModel.cards.length > 0: KitSection {
+        label: "PATHS";
+        Rectangle { horizontal-stretch: 1; }
+        if !PathsModel.gallery-open: VerticalLayout {
+            alignment: center;
+            R3Link {
+                text: "Gallery";
+                hint: "Open the gallery of paths over the picture.";
+                enabled: root.unlocked;
+                clicked => {
+                    PathsModel.gallery-open = true;
+                    PathsModel.open-gallery();
+                }
+            }
+        }
+    }
+    if PathsModel.has-result && PathsModel.cards.length == 0 && PathsModel.notice != "": WrapNote {
+        text: PathsModel.notice;
+        font_size: 12px;
+        ink: Theme.text-primary;
+    }
+    // With every card dismissed the gallery section is gone, so the way back is offered here.
+    if PathsModel.has-result && PathsModel.cards.length == 0 && PathsModel.dismissed-count > 0: HorizontalLayout {
+        R3Link {
+            text: "Show dismissed (" + PathsModel.dismissed-count + ")";
+            hint: "Bring back the paths you dismissed from this result.";
+            enabled: root.unlocked;
+            clicked => { PathsModel.show-dismissed(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if PathsModel.breadcrumb != "": HorizontalLayout {
+        spacing: 4px;
+        R3Link {
+            text: "Start";
+            reader-label: "Back to Start";
+            hint: "Back to the first result, before you explored further.";
+            enabled: root.unlocked;
+            clicked => { PathsModel.breadcrumb-start(); }
+        }
+        VerticalLayout { alignment: center; KitIcon { d: KitIcons.chevron-right; size: 11px; ink: Theme.text-muted; } }
+        Text { text: PathsModel.breadcrumb; font-size: 11px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    // The list is one Tab stop; Up and Down move the selection.
+    if PathsModel.cards.length > 0: path_focus := FocusScope {
+        enabled: root.unlocked;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Paths";
+        accessible-description: "Up and Down move through the paths. The gallery follows.";
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if !root.unlocked {
+                return reject;
+            }
+            if event.text == Key.DownArrow {
+                if PathsModel.selected < PathsModel.cards.length - 1 {
+                    PathsModel.selected = PathsModel.selected + 1;
+                    PathsModel.select(PathsModel.selected);
+                }
+                return accept;
+            } else if event.text == Key.UpArrow {
+                if PathsModel.selected > 0 {
+                    PathsModel.selected = PathsModel.selected - 1;
+                    PathsModel.select(PathsModel.selected);
+                }
+                return accept;
+            }
+            return reject;
+        }
+        path_rows := VerticalLayout {
+            spacing: 6px;
+            for card[i] in PathsModel.cards: PathLine {
+                index: i;
+                enabled: root.unlocked;
+                ringed: path_focus.has-focus && PathsModel.selected == i;
+                clicked => {
+                    path_focus.focus();
+                    PathsModel.selected = i;
+                    PathsModel.select(i);
+                }
+            }
+        }
+    }
+    if PathsModel.has-result && root.idle: HorizontalLayout {
+        spacing: 8px;
+        KitButton {
+            text: "Explore Again";
+            icon: KitIcons.reset;
+            h: 30px;
+            hint: PathsModel.explore-hint != "" ? PathsModel.explore-hint : "Run again on the same design with the options above.";
+            enabled: root.unlocked && PathsModel.can-explore;
+            clicked => { PathsModel.explore-again(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}

@@ -117,6 +117,89 @@ fn variants_list_oldest_first_and_only_for_their_own_design() {
     );
 }
 
+/// The previews of a long list come back from batched queries, only for the variants asked
+/// for, and a variant with none (or one that does not exist) is left out.
+#[test]
+fn the_previews_of_many_variants_are_read_in_batches_and_only_the_asked_ones() {
+    let db = in_memory_db();
+    let count = crate::db::sqlite::variants::THUMBNAIL_BATCH + 7;
+    let mut ids = Vec::new();
+    for number in 0..count {
+        let png = [0x89, b'P', b'N', b'G', u8::try_from(number % 251).unwrap()];
+        let id = db
+            .save_variant(
+                DESIGN_A,
+                &NewVariant {
+                    thumbnail_png: (number % 5 != 0).then_some(&png[..]),
+                    ..plain("Variant", "text", 1_000)
+                },
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    let all = db.variant_thumbnails(&ids).unwrap();
+    // Every fifth variant has no preview; the others come back with their own bytes.
+    assert_eq!(all.len(), count - count.div_ceil(5));
+    for (id, bytes) in &all {
+        let number = ids.iter().position(|other| other == id).unwrap();
+        assert_ne!(number % 5, 0);
+        assert_eq!(bytes.last().copied(), u8::try_from(number % 251).ok());
+        assert_eq!(db.variant_thumbnail(*id).unwrap().as_ref(), Some(bytes));
+    }
+    // Only the asked ones, and an id that does not exist is no error.
+    let some = db.variant_thumbnails(&[ids[1], ids[2], i64::MAX]).unwrap();
+    assert_eq!(
+        some.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [ids[1], ids[2]]
+    );
+    assert_eq!(db.variant_thumbnails(&[]).unwrap().len(), 0);
+}
+
+#[test]
+fn the_variants_store_names_no_board() {
+    // A run of 16 or more lowercase hex characters with a digit in it.
+    let has_id = |text: &str| {
+        text.split(|c: char| !matches!(c, '0'..='9' | 'a'..='f'))
+            .any(|part| part.len() >= 16 && part.bytes().any(|b| b.is_ascii_digit()))
+    };
+    let sample = concat!("/// one query per batch (", "2f3e3030", "f064437a", ").");
+    assert!(has_id(sample), "the search finds an id");
+
+    let text = include_str!("../variants.rs");
+    assert!(!has_id(text), "a comment carries an id");
+    assert!(!text.contains(concat!("test ", "loop")));
+}
+
+#[test]
+fn a_stored_picture_without_its_grooves_is_drawn_again_once() {
+    let db = in_memory_db();
+    let first = db
+        .save_variant(DESIGN_A, &plain("First", "[[concave_tiers]]", 1))
+        .unwrap();
+    let second = db
+        .save_variant(DESIGN_B, &plain("Second", "[[concave_tiers]]", 2))
+        .unwrap();
+    db.save_variant(DESIGN_A, &plain("Flat", "flat", 3))
+        .unwrap();
+    assert!(!db.variant_pictures_checked().unwrap());
+    let waiting = db.variants_to_redraw().unwrap();
+    assert_eq!(
+        waiting.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [first, second]
+    );
+
+    db.delete_variant(second).unwrap();
+    db.store_redrawn_variants(&[(first, Some(vec![1])), (second, None)])
+        .unwrap();
+    assert_eq!(db.variant_thumbnail(first).unwrap(), Some(vec![1]));
+    assert_eq!(db.variants_to_redraw().unwrap(), [] as [(i64, String); 0]);
+    assert!(db.variant_pictures_checked().unwrap());
+
+    let empty = in_memory_db();
+    empty.store_redrawn_variants(&[]).unwrap();
+    assert!(empty.variant_pictures_checked().unwrap());
+}
+
 #[test]
 fn the_uuid_may_be_written_in_either_case() {
     let db = in_memory_db();
@@ -558,13 +641,10 @@ fn the_readers_work_on_a_read_only_connection_and_the_writers_refuse() {
 
     drop(ro);
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }
 
-/// Every reader of the side stores answers "nothing stored" for a file that lacks its table
-/// (a read-only open of a file an older build wrote), the same for each store.
+/// Every reader of the side stores answers "nothing stored" for a file that lacks its
+/// table (a read-only open of a file an older build wrote), the same for each store.
 #[test]
 fn every_reader_answers_nothing_when_its_table_is_missing() {
     let db = in_memory_db();
@@ -598,7 +678,6 @@ fn every_reader_answers_nothing_when_its_table_is_missing() {
         db.render_job_output_paths().unwrap().is_empty(),
         "no render job output path is listed"
     );
-    assert_eq!(db.interrupt_running_render_jobs("closed", 1).unwrap(), 0);
     assert!(db.ri_range(1).unwrap().is_none());
     assert!(
         db.list_saved_rough_plans().unwrap().is_empty(),

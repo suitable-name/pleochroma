@@ -42,7 +42,7 @@ use super::Row;
 /// misses its point by more than a retarget can hold. The girdle line is about 2.75 % of the
 /// width thick at every girdle corner, crown and pavilion alike: 2.75 % where the angles are exact
 /// and 2.74 % where a crown main sits at its rounded angle (Crown Main 2 at 40.28 degrees crosses
-/// Girdle 1 at 2.743 %).
+/// Girdle 1 at 2.744 %).
 pub(super) const OVAL_ROWS: &[Row] = &[
     // Set stone size.
     ("Girdle 1", 90.0, &[0.0, 48.0], 1.0),

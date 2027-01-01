@@ -29,6 +29,10 @@ and falls through to the CPU tracer whenever it declines:
 | The GPU device was lost mid-run | Logged at `warn`; the backend declines until a fresh device is acquired, retried 30 s after the loss and at most 6 times an hour |
 | The environment is an HDR map too large for the device | Its texel buffer would exceed the adapter's storage-buffer limit. Ordinary HDR maps render on the GPU — the megakernel has its own environment mode for them |
 
+The first picture that needs another kernel (another class of material, the tray effects,
+another bounce limit) is traced on the processor while the kernel compiles; with Local
+Compute on GPU it waits for the kernel.
+
 The `BiaxialIndicatrix` machinery is ported to WGSL and verified at the same Tier 2 /
 Tier 3 bar as every other material. A zoned material declines the GPU, and renders on
 the CPU, when it has a mesh-shell zone, a scattering haze, invalid zoning, or more

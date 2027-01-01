@@ -1,0 +1,82 @@
+import { Theme } from "../../theme.slint";
+import { SettingsRecoveryModel } from "../../models/settings_recovery.slint";
+import { TipButton } from "../compact_controls.slint";
+import { KitIconButton, KitIcons } from "../kit/kit.slint";
+
+// Stays below the header while the original settings file needs attention.
+export component SettingsRecoveryBanner inherits Rectangle {
+    background: Theme.surface-dialog;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.accent-amber;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            VerticalLayout {
+                spacing: 6px;
+                horizontal-stretch: 1;
+
+                if SettingsRecoveryModel.notice_visible: Text {
+                    text: SettingsRecoveryModel.message;
+                    color: Theme.text-primary;
+                    font-size: 13px;
+                    wrap: TextWrap.word-wrap;
+                    min-width: 0px;
+                    accessible-role: AccessibleRole.text;
+                }
+                if SettingsRecoveryModel.corrections != "": Text {
+                    text: SettingsRecoveryModel.corrections;
+                    color: Theme.accent-amber;
+                    font-size: 13px;
+                    wrap: TextWrap.word-wrap;
+                    min-width: 0px;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+            if SettingsRecoveryModel.can_dismiss: VerticalLayout {
+                alignment: LayoutAlignment.start;
+
+                KitIconButton {
+                    d: KitIcons.close;
+                    label: "Close This Note";
+                    hint: SettingsRecoveryModel.corrections != ""
+                        ? "Close this note. Adjusted values are then stored; a value that could not be read stays in the file as it is."
+                        : "Close this note.";
+                    size: 28px;
+                    icon_size: 14px;
+                    clicked => { SettingsRecoveryModel.dismiss(); }
+                }
+            }
+        }
+        if SettingsRecoveryModel.action_error != "": Text {
+            text: SettingsRecoveryModel.action_error;
+            color: Theme.accent-amber;
+            font-size: 13px;
+            wrap: TextWrap.word-wrap;
+            min-width: 0px;
+            accessible-role: AccessibleRole.text;
+        }
+        if SettingsRecoveryModel.actions_available: HorizontalLayout {
+            alignment: LayoutAlignment.start;
+            spacing: 8px;
+
+            TipButton {
+                text: "Retry Reading";
+                hint: "Check whether the original settings file can be used again.";
+                enabled: !SettingsRecoveryModel.busy;
+                clicked => { SettingsRecoveryModel.retry(); }
+            }
+            TipButton {
+                text: SettingsRecoveryModel.backup_verified ? "Enable Saving" : "Back Up and Enable Saving...";
+                hint: "Verify a copy of the original file and allow this session's settings to replace it.";
+                enabled: !SettingsRecoveryModel.busy;
+                clicked => { SettingsRecoveryModel.backup_and_enable(); }
+            }
+        }
+    }
+}

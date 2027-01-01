@@ -5,11 +5,11 @@
 //! wins", identity and staleness, pagination, attachments, cancellation) live in the shared
 //! `pleochroma_library_mirror` crate, which the Android app uses too. This module is Cut's
 //! adapter: [`options`] re-exports the shared types and implements the transport trait for
-//! Cut's connection types, and [`sync`] holds [`spawn_mirror_sync`], the worker-thread wrapper
+//! Cut's held connection, and [`sync`] holds [`spawn_mirror_sync`], the worker-thread wrapper
 //! the UI calls.
 
 pub mod options;
 pub mod sync;
 
-pub use options::{MirrorHandle, MirrorOptions, MirrorOutcome, MirrorProgress};
+pub use options::{MirrorEnd, MirrorHandle, MirrorOptions, MirrorOutcome, MirrorProgress};
 pub use sync::spawn_mirror_sync;

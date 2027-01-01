@@ -3,14 +3,8 @@
 //! reproducibly, and the cache key follows the finishes.
 
 use super::{
-    FinishedStone, GemOpticalMetrics, MetricsCacheKey, compute_or_reuse_metrics_finished,
-    compute_or_reuse_metrics_finished_cancellable, compute_or_reuse_metrics_geom,
-    compute_or_reuse_pose_metrics_finished, compute_or_reuse_pose_metrics_geom,
-    evaluate::placeholder_metrics, evaluate_angular_profile_at_azimuth_finished,
-    evaluate_angular_profile_at_azimuth_finished_stepped, evaluate_angular_profile_at_azimuth_geom,
-    evaluate_angular_profile_at_azimuth_geom_stepped, evaluate_angular_profile_finished,
-    evaluate_angular_profile_finished_stepped, evaluate_angular_profile_geom,
-    evaluate_angular_profile_geom_stepped,
+    FinishedStone, GemOpticalMetrics, MetricsCacheKey, compute_or_reuse_pose_metrics_finished,
+    compute_or_reuse_pose_metrics_geom, evaluate::placeholder_metrics,
     evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded,
     evaluate_full_axis_profile_at_azimuth_stepped_geom_threaded,
     evaluate_gem_optical_metrics_finished, evaluate_gem_optical_metrics_finished_core,
@@ -33,7 +27,6 @@ use crate::{
 use glam::Vec3;
 use std::f32::consts::FRAC_PI_2;
 
-type Profile19 = ([f32; 19], [f32; 19], [f32; 19]);
 type Profile181 = ([f32; 181], [f32; 181], [f32; 181]);
 
 /// The light pose these tests run under.
@@ -50,14 +43,6 @@ fn metric_bits(m: GemOpticalMetrics) -> [u32; 6] {
         m.extinction_pct.to_bits(),
         m.doubling_arcmin.to_bits(),
     ]
-}
-
-fn profile_bits(p: &Profile19) -> Vec<u32> {
-    p.0.iter()
-        .chain(&p.1)
-        .chain(&p.2)
-        .map(|v| v.to_bits())
-        .collect()
 }
 
 fn long_profile_bits(p: &Profile181) -> Vec<u32> {
@@ -148,8 +133,8 @@ fn an_unfrosted_list_is_the_plain_pose_entry_point_bit_for_bit() {
     }
 }
 
-/// The 19-point and 181-point profile twins, stepped and not, are the plain entry points with
-/// no frosted facet.
+/// The stepped full-axis profile of finished geometry is the plain entry point with no frosted
+/// facet.
 #[test]
 fn an_unfrosted_list_is_the_plain_profile_entry_point_bit_for_bit() {
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -157,62 +142,26 @@ fn an_unfrosted_list_is_the_plain_profile_entry_point_bit_for_bit() {
     let geom = StoneGeometry::planes_only(&planes);
     let all_polished = vec![FacetFinish::Polished; planes.len()];
     let empty: &[FacetFinish] = &[];
-    let plain19 = evaluate_angular_profile_at_azimuth_geom(geom, &material, 0.7, studio());
-    let plain19_stepped = evaluate_angular_profile_at_azimuth_geom_stepped(
-        geom,
-        &material,
-        0.7,
-        studio(),
-        &mut || true,
-    )
-    .expect("an agreeing hook completes");
-    let plain_zero = evaluate_angular_profile_geom(geom, &material, studio());
-    let plain_zero_stepped =
-        evaluate_angular_profile_geom_stepped(geom, &material, studio(), &mut || true)
-            .expect("an agreeing hook completes");
     let plain181 = evaluate_full_axis_profile_at_azimuth_stepped_geom_threaded(
         geom,
         &material,
         45.0,
-        studio(),
         Some(2),
         &mut || true,
     )
+    .expect("the workers start")
     .expect("an agreeing hook completes");
 
     for finishes in [empty, all_polished.as_slice()] {
         let stone = FinishedStone::new(geom, finishes);
-        let at = evaluate_angular_profile_at_azimuth_finished(stone, &material, 0.7, studio());
-        assert_eq!(profile_bits(&at), profile_bits(&plain19));
-        let at_stepped = evaluate_angular_profile_at_azimuth_finished_stepped(
-            stone,
-            &material,
-            0.7,
-            studio(),
-            &mut || true,
-        )
-        .expect("an agreeing hook completes");
-        assert_eq!(profile_bits(&at_stepped), profile_bits(&plain19_stepped));
-        assert_eq!(profile_bits(&at_stepped), profile_bits(&plain19));
-
-        let zero = evaluate_angular_profile_finished(stone, &material, studio());
-        assert_eq!(profile_bits(&zero), profile_bits(&plain_zero));
-        let zero_stepped =
-            evaluate_angular_profile_finished_stepped(stone, &material, studio(), &mut || true)
-                .expect("an agreeing hook completes");
-        assert_eq!(
-            profile_bits(&zero_stepped),
-            profile_bits(&plain_zero_stepped)
-        );
-
         let long = evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded(
             stone,
             &material,
             45.0,
-            studio(),
             Some(2),
             &mut || true,
         )
+        .expect("the workers start")
         .expect("an agreeing hook completes");
         assert_eq!(long_profile_bits(&long), long_profile_bits(&plain181));
     }
@@ -277,23 +226,19 @@ fn a_frosted_stone_changes_the_pose_figures_and_is_deterministic_across_threads(
     );
 
     let runs: Vec<[u32; 6]> = std::thread::scope(|scope| {
-        #[expect(
-            clippy::needless_collect,
-            reason = "collect spawns every thread before the first join"
-        )]
-        let workers: Vec<_> = (0..3)
-            .map(|_| {
-                scope.spawn(|| {
-                    metric_bits(evaluate_gem_optical_metrics_finished(
-                        stone,
-                        &material,
-                        yaw,
-                        pitch,
-                        studio(),
-                    ))
-                })
-            })
-            .collect();
+        // Every thread is spawned before the first join.
+        let mut workers = Vec::with_capacity(3);
+        for _ in 0..3 {
+            workers.push(scope.spawn(|| {
+                metric_bits(evaluate_gem_optical_metrics_finished(
+                    stone,
+                    &material,
+                    yaw,
+                    pitch,
+                    studio(),
+                ))
+            }));
+        }
         workers
             .into_iter()
             .map(|worker| worker.join().expect("a metrics worker finishes"))
@@ -304,45 +249,6 @@ fn a_frosted_stone_changes_the_pose_figures_and_is_deterministic_across_threads(
     }
 }
 
-/// The 19-point profile of a frosted stone differs from the polished one, is reproducible, and
-/// the stepped twins keep the hook contract.
-#[test]
-fn a_frosted_stones_angular_profile_differs_and_the_hook_still_stops_it() {
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let material = GemMaterial::diamond();
-    let geom = StoneGeometry::planes_only(&planes);
-    let finishes = girdle_facet_finishes(&planes);
-    assert!(finishes.contains(&FacetFinish::Frosted));
-    let stone = FinishedStone::new(geom, &finishes);
-
-    let polished = evaluate_angular_profile_at_azimuth_geom(geom, &material, 0.0, studio());
-    let frosted = evaluate_angular_profile_at_azimuth_finished(stone, &material, 0.0, studio());
-    assert_ne!(profile_bits(&frosted), profile_bits(&polished));
-    let again = evaluate_angular_profile_at_azimuth_finished(stone, &material, 0.0, studio());
-    assert_eq!(profile_bits(&frosted), profile_bits(&again));
-    let at_zero = evaluate_angular_profile_finished(stone, &material, studio());
-    assert_eq!(profile_bits(&at_zero), profile_bits(&frosted));
-
-    let mut asked = 0;
-    let stepped =
-        evaluate_angular_profile_finished_stepped(stone, &material, studio(), &mut || {
-            asked += 1;
-            true
-        })
-        .expect("an agreeing hook completes");
-    assert_eq!(asked, 19);
-    assert_eq!(profile_bits(&stepped), profile_bits(&frosted));
-
-    let mut asked = 0;
-    let cut_short =
-        evaluate_angular_profile_finished_stepped(stone, &material, studio(), &mut || {
-            asked += 1;
-            asked < 5
-        });
-    assert!(cut_short.is_none());
-    assert_eq!(asked, 5);
-}
-
 /// The long full-axis stepped twin on a frosted stone is reproducible and differs from the
 /// polished sweep.
 #[test]
@@ -351,15 +257,16 @@ fn a_frosted_full_axis_sweep_through_the_stepped_twin_differs_from_the_polished_
     let material = GemMaterial::diamond();
     let geom = StoneGeometry::planes_only(&planes);
     let finishes = girdle_facet_finishes(&planes);
+    assert!(finishes.contains(&FacetFinish::Frosted));
     let run = |stone: FinishedStone<'_>, threads: usize| {
         evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded(
             stone,
             &material,
             0.0,
-            studio(),
             Some(threads),
             &mut || true,
         )
+        .expect("the workers start")
         .expect("an agreeing hook completes")
     };
     let polished = run(FinishedStone::polished(geom), 1);
@@ -430,20 +337,12 @@ fn the_polished_cache_functions_are_the_finished_ones_with_no_frosting() {
     let pose_finished =
         compute_or_reuse_pose_metrics_finished(&mut b, stone, &material, 0.6, 0.4, studio());
     assert_eq!(metric_bits(pose_plain), metric_bits(pose_finished));
-
-    let (mut c, mut d) = (None, None);
-    let (m0, b0, e0, w0) =
-        compute_or_reuse_metrics_geom(&mut c, geom, &material, 0.6, 0.4, studio());
-    let (m1, b1, e1, w1) =
-        compute_or_reuse_metrics_finished(&mut d, stone, &material, 0.6, 0.4, studio());
-    assert_eq!(metric_bits(m0), metric_bits(m1));
-    assert_eq!(profile_bits(&(b0, e0, w0)), profile_bits(&(b1, e1, w1)));
 }
 
-/// Frosting a facet, or unfrosting it, recomputes the pose metrics AND the profile; whatever
-/// the cache serves equals the direct call for the same finishes.
+/// Frosting a facet, or unfrosting it, recomputes the pose metrics; whatever the cache serves
+/// equals the direct call for the same finishes.
 #[test]
-fn a_frosting_edit_invalidates_the_pose_and_the_profile() {
+fn a_frosting_edit_invalidates_the_cached_pose() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let geom = StoneGeometry::planes_only(&planes);
@@ -453,140 +352,22 @@ fn a_frosting_edit_invalidates_the_pose_and_the_profile() {
     let (yaw, pitch) = (0.6, 0.45);
 
     let mut cache = None;
-    let first =
-        compute_or_reuse_metrics_finished(&mut cache, polished, &material, yaw, pitch, studio());
-    let second =
-        compute_or_reuse_metrics_finished(&mut cache, frosted, &material, yaw, pitch, studio());
-    let back =
-        compute_or_reuse_metrics_finished(&mut cache, polished, &material, yaw, pitch, studio());
+    let mut cached = |stone| {
+        compute_or_reuse_pose_metrics_finished(&mut cache, stone, &material, yaw, pitch, studio())
+    };
+    let first = cached(polished);
+    let second = cached(frosted);
+    let back = cached(polished);
 
     let direct_polished =
         evaluate_gem_optical_metrics_finished(polished, &material, yaw, pitch, studio());
     let direct_frosted =
         evaluate_gem_optical_metrics_finished(frosted, &material, yaw, pitch, studio());
-    let profile_polished = evaluate_angular_profile_finished(polished, &material, studio());
-    let profile_frosted = evaluate_angular_profile_finished(frosted, &material, studio());
 
     assert_ne!(metric_bits(direct_polished), metric_bits(direct_frosted));
-    assert_ne!(
-        profile_bits(&profile_polished),
-        profile_bits(&profile_frosted)
-    );
-    assert_eq!(metric_bits(first.0), metric_bits(direct_polished));
-    assert_eq!(
-        profile_bits(&(first.1, first.2, first.3)),
-        profile_bits(&profile_polished)
-    );
-    assert_eq!(metric_bits(second.0), metric_bits(direct_frosted));
-    assert_eq!(
-        profile_bits(&(second.1, second.2, second.3)),
-        profile_bits(&profile_frosted)
-    );
-    assert_eq!(metric_bits(back.0), metric_bits(direct_polished));
-    assert_eq!(
-        profile_bits(&(back.1, back.2, back.3)),
-        profile_bits(&profile_polished)
-    );
-
-    // The pose-only entry follows the finishes too.
-    let mut pose_cache = None;
-    let pose_polished = compute_or_reuse_pose_metrics_finished(
-        &mut pose_cache,
-        polished,
-        &material,
-        yaw,
-        pitch,
-        studio(),
-    );
-    let pose_frosted = compute_or_reuse_pose_metrics_finished(
-        &mut pose_cache,
-        frosted,
-        &material,
-        yaw,
-        pitch,
-        studio(),
-    );
-    assert_eq!(metric_bits(pose_polished), metric_bits(direct_polished));
-    assert_eq!(metric_bits(pose_frosted), metric_bits(direct_frosted));
-}
-
-/// Orbiting under equal finishes reuses the profile (the hook is never asked); a frosting
-/// change recomputes it (the hook is asked once per pose). A finish list that only differs by
-/// trailing polished entries is the same stone and keeps the entry.
-#[test]
-fn the_profile_is_reused_across_the_orbit_while_the_finishes_are_equal() {
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let material = GemMaterial::diamond();
-    let geom = StoneGeometry::planes_only(&planes);
-    let everything = vec![FacetFinish::Frosted; planes.len()];
-    let mut padded = everything.clone();
-    padded.extend([FacetFinish::Polished; 4]);
-    let frosted = FinishedStone::new(geom, &everything);
-    let frosted_padded = FinishedStone::new(geom, &padded);
-
-    let mut cache = None;
-    let mut asked = 0;
-    let first = compute_or_reuse_metrics_finished_cancellable(
-        &mut cache,
-        frosted,
-        &material,
-        0.60,
-        0.45,
-        studio(),
-        &mut || {
-            asked += 1;
-            true
-        },
-    )
-    .expect("an agreeing hook completes");
-    assert_eq!(asked, 19);
-
-    let mut asked = 0;
-    let moved = compute_or_reuse_metrics_finished_cancellable(
-        &mut cache,
-        frosted_padded,
-        &material,
-        0.75,
-        0.30,
-        studio(),
-        &mut || {
-            asked += 1;
-            true
-        },
-    )
-    .expect("a cached profile is served");
-    assert_eq!(
-        asked, 0,
-        "equal finishes reuse the profile across the orbit"
-    );
-    assert_eq!(
-        profile_bits(&(first.1, first.2, first.3)),
-        profile_bits(&(moved.1, moved.2, moved.3))
-    );
-    let direct = evaluate_gem_optical_metrics_finished(frosted, &material, 0.75, 0.30, studio());
-    assert_eq!(metric_bits(moved.0), metric_bits(direct));
-
-    let mut asked = 0;
-    let polished = compute_or_reuse_metrics_finished_cancellable(
-        &mut cache,
-        FinishedStone::polished(geom),
-        &material,
-        0.75,
-        0.30,
-        studio(),
-        &mut || {
-            asked += 1;
-            true
-        },
-    )
-    .expect("an agreeing hook completes");
-    assert_eq!(asked, 19, "a frosting change recomputes the profile");
-    let direct_profile =
-        evaluate_angular_profile_finished(FinishedStone::polished(geom), &material, studio());
-    assert_eq!(
-        profile_bits(&(polished.1, polished.2, polished.3)),
-        profile_bits(&direct_profile)
-    );
+    assert_eq!(metric_bits(first), metric_bits(direct_polished));
+    assert_eq!(metric_bits(second), metric_bits(direct_frosted));
+    assert_eq!(metric_bits(back), metric_bits(direct_polished));
 }
 
 /// A stone with a groove: the zone shares are finite and differ from the flat stone's; an empty

@@ -6,6 +6,7 @@ use super::{
     super::codec::{read_message, write_message},
     *,
 };
+use crate::messages::encoding::PayloadEncoding;
 
 #[test]
 fn error_round_trips() {
@@ -19,6 +20,28 @@ fn error_round_trips() {
     let mut cursor = std::io::Cursor::new(buf);
     let decoded: ErrorMsg = read_message(&mut cursor).unwrap();
     assert_eq!(err, decoded);
+}
+
+/// The narrowing helper behind every header length keeps what fits and refuses what does not
+/// (it replaced a cast under a lint exception).
+#[test]
+fn a_payload_length_over_u32_max_is_refused_and_one_that_fits_is_kept() {
+    assert_eq!(payload_len_u32(0), 0);
+    assert_eq!(payload_len_u32(12), 12);
+    let largest = usize::try_from(u32::MAX).unwrap();
+    assert_eq!(payload_len_u32(largest), u32::MAX);
+    if let Ok(over) = usize::try_from(u64::from(u32::MAX) + 1) {
+        assert!(std::panic::catch_unwind(|| payload_len_u32(over)).is_err());
+    }
+}
+
+/// the header lengths are narrowed without a cast and the RI-range request
+/// keeps the index its doc comment names. Fails when either changes.
+#[cfg(feature = "render")]
+#[test]
+fn the_stream_type_docs_state_the_length_rule_and_the_ri_range_index() {
+    a_payload_length_over_u32_max_is_refused_and_one_that_fits_is_kept();
+    ri_range_request_is_appended_last_at_discriminant_12();
 }
 
 #[test]
@@ -37,7 +60,29 @@ fn frame_message_round_trips_and_validates_payload_len() {
     assert_eq!(decoded_bytes, Some(xyz_bytes));
 }
 
-/// A header that declares a small payload followed by a frame that is far larger is refused
+/// the frame header constructors take the picture size, so no caller can leave it
+/// at a placeholder: both constructors carry exactly the `width`/`height` they are given, and
+/// derive `payload_len`/`raw_len` from the payload.
+#[test]
+fn frame_header_constructors_carry_the_picture_size_given() {
+    let raw = [0u8; 12 * 6];
+    let raw_header = FrameHeader::for_payload_sized(3, 8, 2, (3, 2), &raw);
+    assert_eq!((raw_header.width, raw_header.height), (3, 2));
+    assert_eq!((raw_header.payload_len, raw_header.raw_len), (72, 72));
+    assert_eq!(raw_header.encoding, PayloadEncoding::Raw);
+
+    let encoded = crate::radiance::payload::EncodedPayload {
+        encoding: PayloadEncoding::Raw,
+        raw_len: 72,
+        bytes: &raw,
+    };
+    let encoded_header = FrameHeader::for_encoded_sized(3, 8, 2, (2, 3), &encoded);
+    assert_eq!((encoded_header.width, encoded_header.height), (2, 3));
+    assert_eq!(encoded_header.payload_len, 72);
+    assert_eq!(encoded_header.raw_len, 72);
+}
+
+/// a header that declares a small payload followed by a frame that is far larger is refused
 /// from the frame's length prefix: the reader never buffers the large frame.
 #[test]
 fn a_frame_longer_than_its_header_is_refused_before_it_is_read() {
@@ -61,7 +106,7 @@ fn a_frame_longer_than_its_header_is_refused_before_it_is_read() {
     );
 }
 
-/// A header over its variant's own bound is refused before the frame is read.
+/// a header over its variant's own bound is refused before the frame is read.
 #[test]
 fn a_header_over_its_variants_bound_is_refused_before_reading() {
     let event = StreamEvent::LivePass(LivePassHeader {
@@ -70,6 +115,7 @@ fn a_header_over_its_variants_bound_is_refused_before_reading() {
         samples: 1,
         live_pixels: 1,
         payload_len: super::types::MAX_LIVE_PASS_PAYLOAD_LEN + 1,
+        lost: crate::messages::LostLight::NONE,
     });
     let mut wire = Vec::new();
     write_message(&mut wire, &event).unwrap();
@@ -85,7 +131,115 @@ fn a_header_over_its_variants_bound_is_refused_before_reading() {
     );
 }
 
-/// The writer refuses a payload that is not the length its header declares.
+/// Every payload-carrying variant, with a header that declares `len` bytes.
+fn payload_events(len: u32) -> Vec<StreamEvent> {
+    use crate::messages::encoding::DisplayEncoding;
+    vec![
+        StreamEvent::Frame(FrameHeader {
+            request_id: 1,
+            first_sample: 0,
+            samples: 1,
+            payload_len: len,
+            encoding: PayloadEncoding::Raw,
+            raw_len: len,
+            width: 1,
+            height: 1,
+            lost: crate::messages::LostLight::NONE,
+        }),
+        StreamEvent::Preview(PreviewHeader {
+            request_id: 1,
+            width: 1,
+            height: 1,
+            samples_done: 1,
+            payload_len: len,
+            encoding: PayloadEncoding::Raw,
+            raw_len: len,
+            lost: crate::messages::LostLight::NONE,
+        }),
+        StreamEvent::DisplayFrame(DisplayFrameHeader {
+            request_id: 1,
+            samples_done: 1,
+            width: 1,
+            height: 1,
+            encoding: DisplayEncoding::Rgba8,
+            payload_len: len,
+            lost: crate::messages::LostLight::NONE,
+        }),
+        StreamEvent::FinalImage(FinalImageHeader {
+            request_id: 1,
+            width: 1,
+            height: 1,
+            samples_done: 1,
+            encoding: DisplayEncoding::Png,
+            payload_len: len,
+            lost: crate::messages::LostLight::NONE,
+        }),
+        StreamEvent::BatchItemDone(BatchItemDoneHeader {
+            request_id: 1,
+            item_id: 0,
+            samples_done: 1,
+            payload_len: len,
+            lost: crate::messages::LostLight::NONE,
+        }),
+        StreamEvent::LivePass(LivePassHeader {
+            request_id: 1,
+            first_sample: 0,
+            samples: 1,
+            live_pixels: 1,
+            payload_len: len,
+            lost: crate::messages::LostLight::NONE,
+        }),
+    ]
+}
+
+/// each payload kind has its own named limit. A header that claims one byte more than
+/// its kind's limit is refused from the control frame alone: the wire holds nothing after the
+/// header, so a reader that went on to read or allocate the claimed payload would fail with a
+/// truncated frame instead of `FrameTooLarge`. A header at the limit passes the check and the
+/// reader then goes for the payload (and finds none).
+#[test]
+fn every_payload_kind_refuses_a_header_one_over_its_limit_without_reading() {
+    let limits = [
+        MAX_FRAME_PAYLOAD_LEN,
+        MAX_PREVIEW_PAYLOAD_LEN,
+        MAX_DISPLAY_PAYLOAD_LEN,
+        MAX_FINAL_IMAGE_PAYLOAD_LEN,
+        MAX_BATCH_PICTURE_LEN,
+        MAX_LIVE_PASS_PAYLOAD_LEN,
+    ];
+    for (index, limit) in limits.into_iter().enumerate() {
+        let over = &payload_events(limit + 1)[index];
+        assert_eq!(over.max_payload_len(), Some(limit), "kind {index}");
+        let mut wire = Vec::new();
+        write_message(&mut wire, over).unwrap();
+        let result = read_stream_event(&mut std::io::Cursor::new(wire));
+        assert!(
+            matches!(
+                result,
+                Err(super::super::codec::NetError::Framing(
+                    crate::framing::FramingError::FrameTooLarge { len, max }
+                )) if len == u64::from(limit) + 1 && max == limit
+            ),
+            "kind {index}: {result:?}"
+        );
+
+        let at = &payload_events(limit)[index];
+        let mut wire = Vec::new();
+        write_message(&mut wire, at).unwrap();
+        let result = read_stream_event(&mut std::io::Cursor::new(wire));
+        assert!(
+            !matches!(
+                result,
+                Err(super::super::codec::NetError::Framing(
+                    crate::framing::FramingError::FrameTooLarge { .. }
+                ))
+            ),
+            "kind {index} at its limit must pass the bound: {result:?}"
+        );
+    }
+}
+
+/// the writer refuses a payload that is not the length its header declares.
 #[test]
 fn write_stream_event_refuses_a_payload_of_the_wrong_length() {
     let header = FrameHeader::for_payload_sized(1, 0, 1, (1, 1), &[0u8; 12]);
@@ -120,12 +274,43 @@ fn progress_round_trips() {
     let progress = Progress {
         request_id: 42,
         samples_done: 128,
+        rows_done: 0,
     };
     let mut buf = Vec::new();
     write_message(&mut buf, &progress).unwrap();
     let mut cursor = std::io::Cursor::new(buf);
     let decoded: Progress = read_message(&mut cursor).unwrap();
     assert_eq!(progress, decoded);
+}
+
+/// The rows the CPU tracer finished inside a sub-batch survive the wire, as a bare `Progress` and
+/// as the `PROGRESS` stream event (the heartbeat carries real progress), and
+/// are told apart from the sample count.
+#[test]
+fn progress_carries_the_rows_done_inside_a_sub_batch() {
+    let progress = Progress {
+        request_id: 42,
+        samples_done: 128,
+        rows_done: 1_000_000_007,
+    };
+    let mut buf = Vec::new();
+    write_message(&mut buf, &progress).unwrap();
+    let decoded: Progress = read_message(&mut std::io::Cursor::new(buf)).unwrap();
+    assert_eq!(decoded, progress);
+
+    let event = StreamEvent::Progress(progress);
+    let mut buf = Vec::new();
+    write_stream_event(&mut buf, &event, None).unwrap();
+    let (decoded_event, payload) = read_stream_event(&mut std::io::Cursor::new(buf)).unwrap();
+    assert_eq!(decoded_event, event);
+    assert_eq!(payload, None);
+    assert_ne!(
+        event,
+        StreamEvent::Progress(Progress {
+            rows_done: 0,
+            ..progress
+        })
+    );
 }
 
 #[test]
@@ -199,6 +384,7 @@ fn client_message_tilt_curves_request_round_trips() {
     let msg = ClientMessage::TiltCurvesRequest(Box::new(super::super::tilt::TiltCurvesRequest {
         request_id: 11,
         scene,
+        model_version: pleochroma::color::metrics::FIGURE_MODEL_VERSION,
     }));
     let mut buf = Vec::new();
     write_message(&mut buf, &msg).unwrap();
@@ -253,6 +439,7 @@ fn render_gated_variants_are_appended_in_order_after_cancel_and_library() {
         ClientMessage::TiltCurvesRequest(Box::new(super::super::tilt::TiltCurvesRequest {
             request_id: 1,
             scene,
+            model_version: pleochroma::color::metrics::FIGURE_MODEL_VERSION,
         }));
     let tilt_bytes = postcard::to_allocvec(&tilt_request).unwrap();
     assert_eq!(
@@ -261,12 +448,13 @@ fn render_gated_variants_are_appended_in_order_after_cancel_and_library() {
     );
 }
 
-/// Pins [`ClientMessage::RiRangeRequest`] at `postcard` variant index 13, appended after
-/// `BeamTileRequest` (index 12) -- the order the `ClientMessage` docs require -- and checks that
-/// it round-trips inside the tagged envelope.
+/// Pins [`ClientMessage::RiRangeRequest`] at `postcard` variant index 12, appended after
+/// `LivePassRequest` (index 11) -- the order the `ClientMessage` docs require -- and checks that
+/// it round-trips inside the tagged envelope. Protocol 51 removed a request below it, so it moved
+/// here from 13.
 #[cfg(feature = "render")]
 #[test]
-fn ri_range_request_is_appended_last_at_discriminant_13() {
+fn ri_range_request_is_appended_last_at_discriminant_12() {
     let scene = crate::messages::test_scene::scene(1, 1);
     let msg = ClientMessage::RiRangeRequest(Box::new(super::super::ri_range::RiRangeRequest {
         request_id: 3,
@@ -275,8 +463,8 @@ fn ri_range_request_is_appended_last_at_discriminant_13() {
     }));
     let bytes = postcard::to_allocvec(&msg).unwrap();
     assert_eq!(
-        bytes[0], 13,
-        "RiRangeRequest must be discriminant 13 -- appended after BeamTileRequest"
+        bytes[0], 12,
+        "RiRangeRequest must be discriminant 12 -- appended after LivePassRequest"
     );
     let mut buf = Vec::new();
     write_message(&mut buf, &msg).unwrap();
@@ -284,12 +472,12 @@ fn ri_range_request_is_appended_last_at_discriminant_13() {
     assert_eq!(decoded, msg);
 }
 
-/// Pins [`ClientMessage::PatternScore`] at `postcard` variant index 14, appended after
-/// `RiRangeRequest` (index 13) -- the order the `ClientMessage` docs require -- and checks that
-/// it round-trips inside the tagged envelope.
+/// Pins [`ClientMessage::PatternScore`] at `postcard` variant index 13, appended after
+/// `RiRangeRequest` (index 12) -- the order the `ClientMessage` docs require -- and checks that
+/// it round-trips inside the tagged envelope. Protocol 51 moved it here from 14.
 #[cfg(feature = "render")]
 #[test]
-fn pattern_score_is_appended_last_at_discriminant_14() {
+fn pattern_score_is_appended_last_at_discriminant_13() {
     use pleochroma::color::metrics::{PATTERN_MODEL_VERSION, PatternRequest};
 
     let scene = crate::messages::test_scene::scene(1, 1);
@@ -297,6 +485,7 @@ fn pattern_score_is_appended_last_at_discriminant_14() {
         request_id: 3,
         scene,
         model_version: PATTERN_MODEL_VERSION,
+        figure_model_version: pleochroma::color::metrics::FIGURE_MODEL_VERSION,
         tilt_rating_range_deg: 30,
         rock: PatternRequest::rock(),
         second: PatternRequest::second_grid(),
@@ -304,8 +493,8 @@ fn pattern_score_is_appended_last_at_discriminant_14() {
     }));
     let bytes = postcard::to_allocvec(&msg).unwrap();
     assert_eq!(
-        bytes[0], 14,
-        "PatternScore must be discriminant 14 -- appended after RiRangeRequest"
+        bytes[0], 13,
+        "PatternScore must be discriminant 13 -- appended after RiRangeRequest"
     );
     let mut buf = Vec::new();
     write_message(&mut buf, &msg).unwrap();
@@ -341,6 +530,7 @@ fn stream_event_progress_done_and_error_round_trip_with_no_payload() {
         StreamEvent::Progress(Progress {
             request_id: 7,
             samples_done: 64,
+            rows_done: 3,
         }),
         StreamEvent::Done(Done {
             request_id: 7,
@@ -390,6 +580,7 @@ fn stream_event_a_sequence_reads_back_in_order() {
         &StreamEvent::Progress(Progress {
             request_id: 1,
             samples_done: 8,
+            rows_done: 0,
         }),
         None,
     )
@@ -427,5 +618,4 @@ fn stream_event_a_sequence_reads_back_in_order() {
     assert!(matches!(events[3], StreamEvent::Done(_)));
 }
 
-#[path = "stream_extension_tests.rs"]
 mod extension;

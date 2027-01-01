@@ -42,7 +42,8 @@ impl Prng {
 
     /// Uniform `f32` in `[-1, 1)`.
     pub const fn next_signed_f32(&mut self) -> f32 {
-        self.next_f32() * 2.0 - 1.0
+        let scaled = self.next_f32() * 2.0;
+        scaled - 1.0
     }
 
     /// Standard normal sample (Box-Muller, one value per call).

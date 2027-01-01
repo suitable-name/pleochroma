@@ -3,13 +3,19 @@
 //!
 //! The parent module's "Labels" section states the rules; [`place_leader_labels`] applies them.
 //! Every search walks rays from a point inside the facet in a fixed order of turns and steps, and
-//! every list is kept in facet order, so the result is the same from run to run.
+//! every list is kept in a fixed order, so the result is the same from run to run.
 
 use super::{
-    LABEL_EM_PER_CHAR, LABEL_SHRINK, LABEL_SIZE, LONG_TICK_OUTER, LabelSpot, LineWeight, Piece,
-    TICK_INNER, VectorLabel, VectorLine, VectorView, text_half,
+    LONG_TICK_OUTER, LineWeight, TICK_INNER, VectorLabel, VectorLine, VectorView,
+    grid::BoxGrid,
+    pieces::{LabelSpot, Piece, TierKey},
+    shapes::{Hull, TickRing, distance_to_segment},
+    sizes::TextSizes,
 };
-use crate::diagram2d::PanelLayout;
+use crate::diagram2d::{
+    PanelLayout,
+    geometry::{TextBox, segments_cross},
+};
 use std::collections::BTreeSet;
 
 /// The gap a leader label keeps to the stone's silhouette and to the index wheel's ticks, in ems
@@ -37,15 +43,14 @@ const AROUND_TURN_DEG: f32 = 10.0;
 const AROUND_NEAR_TURNS: u16 = 9;
 /// How many turns to each side are tried around the stone in all: the whole circle.
 const AROUND_TURNS: u16 = 18;
-/// The caption's estimated width per character, in ems: its capitals are wider than a tier code's
-/// letter and digit.
-pub(super) const CAPTION_EM_PER_CHAR: f32 = 0.8;
 
 /// A label placed outside its facet, joined to it by a leader line.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct LeaderLabel {
     /// The facet the label names.
     pub(super) facet_id: usize,
+    /// The facet's tier.
+    pub(super) tier: TierKey,
     /// The label, at the smaller label size.
     pub(super) label: VectorLabel,
     /// The leader, from a point inside the facet to just short of the label's box; `None` when
@@ -54,165 +59,98 @@ pub(super) struct LeaderLabel {
 }
 
 /// How tidy a leader label's spot must be, from the tidiest to any spot at all.
+///
+/// Each level relaxes one more rule than the one before. The rules that no level relaxes (the
+/// label lies inside the view and overlaps no other text) hold at every level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Strictness {
-    /// Inside the view, clear of the stone, the ticks and every text; the leader crosses no
-    /// text and no other leader.
+pub(super) enum Strictness {
+    /// Clear of the stone and the ticks; the leader crosses no text and no other leader, runs
+    /// through no label and passes no other leader's start.
     Clear,
     /// As [`Self::Clear`], but the leader may cross other leaders.
     CrossLeaders,
-    /// Inside the view and clear of every text only: the label may sit on the stone or the ticks.
+    /// As [`Self::CrossLeaders`], but the label may sit on the index wheel's ticks.
+    OverTicks,
+    /// As [`Self::OverTicks`], but the label may sit on the stone.
     OverStone,
-    /// Anywhere: the last resort that gives a tier its only label in a view with no room left.
-    Forced,
+    /// As [`Self::OverStone`], but the leader may pass within the clearance of another leader's
+    /// start.
+    PastStarts,
+    /// As [`Self::PastStarts`], but an earlier leader may run through the label.
+    OverLeaders,
+    /// As [`Self::OverLeaders`], but the leader may cross other text: the last level, where only
+    /// the rules that no level relaxes remain.
+    Anywhere,
+}
+
+/// The rules about where a label's box may lie that a [`Strictness`] keeps: two levels with the
+/// same rules look at the same boxes, whatever they ask of the leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoxRules {
+    /// Whether the box keeps clear of the stone.
+    off_stone: bool,
+    /// Whether the box keeps clear of the wheel's ticks.
+    off_ticks: bool,
+}
+
+/// Why a search for a leader label found none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Miss {
+    /// No box of the search kept the level's box rules: a level with the same box rules finds
+    /// none either, however much it relaxes the leader's path.
+    NoBox,
+    /// Some box was free, but no leader to it kept the level's path rules.
+    Path,
 }
 
 impl Strictness {
     /// Every level, tidiest first.
-    const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Clear,
         Self::CrossLeaders,
+        Self::OverTicks,
         Self::OverStone,
-        Self::Forced,
+        Self::PastStarts,
+        Self::OverLeaders,
+        Self::Anywhere,
     ];
-}
 
-/// An axis-aligned box of text, in drawing units.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct TextBox {
-    /// The box's centre.
-    centre: (f32, f32),
-    /// Half its width and half its height.
-    half: (f32, f32),
-}
-
-impl TextBox {
-    /// The box of `label`, `em_per_char` ems wide per character.
-    pub(super) fn of_label(label: &VectorLabel, em_per_char: f32) -> Self {
-        Self {
-            centre: (label.x, label.y),
-            half: text_half(&label.text, label.size, em_per_char),
-        }
+    /// Whether the label must keep clear of the index wheel's ticks.
+    const fn keeps_off_ticks(self) -> bool {
+        matches!(self, Self::Clear | Self::CrossLeaders)
     }
 
-    /// The box grown by `by` on every side.
-    const fn grown(self, by: f32) -> Self {
-        Self {
-            centre: self.centre,
-            half: (self.half.0 + by, self.half.1 + by),
-        }
+    /// Whether the label must keep clear of the stone.
+    const fn keeps_off_stone(self) -> bool {
+        matches!(self, Self::Clear | Self::CrossLeaders | Self::OverTicks)
     }
 
-    /// Whether the two boxes share some area (touching is not overlapping).
-    pub(super) const fn overlaps(self, other: Self) -> bool {
-        (self.centre.0 - other.centre.0).abs() < self.half.0 + other.half.0
-            && (self.centre.1 - other.centre.1).abs() < self.half.1 + other.half.1
+    /// Whether the leader may not cross another leader.
+    const fn forbids_crossing_leaders(self) -> bool {
+        matches!(self, Self::Clear)
     }
 
-    /// Whether the box lies inside a drawing `width` x `height` units.
-    pub(super) const fn inside(self, width: f32, height: f32) -> bool {
-        self.centre.0 - self.half.0 >= 0.0
-            && self.centre.1 - self.half.1 >= 0.0
-            && self.centre.0 + self.half.0 <= width
-            && self.centre.1 + self.half.1 <= height
+    /// Whether the leader may not pass within the clearance of another leader's start.
+    const fn keeps_off_leader_starts(self) -> bool {
+        !matches!(self, Self::PastStarts | Self::OverLeaders | Self::Anywhere)
     }
 
-    /// The distance from `point` to the box (`0` inside it).
-    pub(super) fn nearest_distance(self, point: (f32, f32)) -> f32 {
-        let dx = ((point.0 - self.centre.0).abs() - self.half.0).max(0.0);
-        let dy = ((point.1 - self.centre.1).abs() - self.half.1).max(0.0);
-        dx.hypot(dy)
+    /// Whether no earlier leader may run through the label.
+    const fn keeps_leaders_off_label(self) -> bool {
+        !matches!(self, Self::OverLeaders | Self::Anywhere)
     }
 
-    /// The distance from `point` to the box's farthest corner.
-    pub(super) fn farthest_distance(self, point: (f32, f32)) -> f32 {
-        ((point.0 - self.centre.0).abs() + self.half.0)
-            .hypot((point.1 - self.centre.1).abs() + self.half.1)
+    /// Whether the leader may not cross text.
+    const fn keeps_leader_off_text(self) -> bool {
+        !matches!(self, Self::Anywhere)
     }
-
-    /// Whether the segment `from`-`to` runs through the box (Liang-Barsky clipping).
-    fn crossed_by(self, from: (f32, f32), to: (f32, f32)) -> bool {
-        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-        let (left, top) = (self.centre.0 - self.half.0, self.centre.1 - self.half.1);
-        let (right, bottom) = (self.centre.0 + self.half.0, self.centre.1 + self.half.1);
-        let mut enter = 0.0f32;
-        let mut leave = 1.0f32;
-        for (step, room) in [
-            (-dx, from.0 - left),
-            (dx, right - from.0),
-            (-dy, from.1 - top),
-            (dy, bottom - from.1),
-        ] {
-            if step == 0.0 {
-                if room < 0.0 {
-                    return false;
-                }
-                continue;
-            }
-            let at = room / step;
-            if step < 0.0 {
-                enter = enter.max(at);
-            } else {
-                leave = leave.min(at);
-            }
-            if enter >= leave {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-/// `a . b`.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "runs per label in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
-)]
-const fn dot(a: (f32, f32), b: (f32, f32)) -> f32 {
-    a.0 * b.0 + a.1 * b.1
-}
-
-/// Twice the signed area of the triangle `origin`, `a`, `b`: positive when `b` lies to the left
-/// of `origin -> a` in the drawing's own axes.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "runs per label in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
-)]
-const fn orientation(origin: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    (a.0 - origin.0) * (b.1 - origin.1) - (a.1 - origin.1) * (b.0 - origin.0)
 }
 
 /// The point `distance` along the unit `direction` from `origin`.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "runs per label in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
-)]
 const fn along_ray(origin: (f32, f32), direction: (f32, f32), distance: f32) -> (f32, f32) {
     (
-        origin.0 + direction.0 * distance,
-        origin.1 + direction.1 * distance,
-    )
-}
-
-/// Whether two orientations lie strictly on opposite sides of zero.
-const fn opposite(first: f32, second: f32) -> bool {
-    (first > 0.0 && second < 0.0) || (first < 0.0 && second > 0.0)
-}
-
-/// Whether the segments `first_from`-`first_to` and `second_from`-`second_to` cross at a point
-/// inside both.
-pub(super) const fn segments_cross(
-    first_from: (f32, f32),
-    first_to: (f32, f32),
-    second_from: (f32, f32),
-    second_to: (f32, f32),
-) -> bool {
-    opposite(
-        orientation(second_from, second_to, first_from),
-        orientation(second_from, second_to, first_to),
-    ) && opposite(
-        orientation(first_from, first_to, second_from),
-        orientation(first_from, first_to, second_to),
+        direction.0.mul_add(distance, origin.0),
+        direction.1.mul_add(distance, origin.1),
     )
 }
 
@@ -250,11 +188,7 @@ const fn reach_fraction(reach: f32, along: f32) -> f32 {
 
 /// The leader from `anchor` to a label centred on `centre` (`half` its box's half size), stopping
 /// `gap` short of the box. `None` when `anchor` lies within that.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "runs per label in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
-)]
-const fn leader_ends(
+fn leader_ends(
     anchor: (f32, f32),
     centre: (f32, f32),
     half: (f32, f32),
@@ -269,221 +203,83 @@ const fn leader_ends(
     Some((
         anchor,
         (
-            centre.0 + fraction * toward.0,
-            centre.1 + fraction * toward.1,
+            fraction.mul_add(toward.0, centre.0),
+            fraction.mul_add(toward.1, centre.1),
         ),
     ))
 }
 
-/// The convex hull of `points` (sorted by `x`, then `y`, without repeats), counter-clockwise in
-/// the drawing's own axes (Andrew's monotone chain); fewer than three corners when the points
-/// are collinear.
-fn convex_ring(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
-    if points.len() < 3 {
-        return points.to_vec();
-    }
-    let mut lower: Vec<(f32, f32)> = Vec::with_capacity(points.len());
-    for &point in points {
-        while lower.len() >= 2
-            && orientation(lower[lower.len() - 2], lower[lower.len() - 1], point) <= 0.0
-        {
-            lower.pop();
-        }
-        lower.push(point);
-    }
-    let mut upper: Vec<(f32, f32)> = Vec::with_capacity(points.len());
-    for &point in points.iter().rev() {
-        while upper.len() >= 2
-            && orientation(upper[upper.len() - 2], upper[upper.len() - 1], point) <= 0.0
-        {
-            upper.pop();
-        }
-        upper.push(point);
-    }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
-}
-
-/// One edge of a [`Hull`].
-struct HullEdge {
-    /// The edge's outward unit normal.
-    normal: (f32, f32),
-    /// The hull's largest projection onto `normal`: the edge's own line.
-    high: f32,
-    /// The hull's smallest projection onto `normal`.
-    low: f32,
-}
-
-/// The convex hull of a view's drawn pieces: the stone's silhouette (a hull around it, for a
-/// concave stone), which a leader label keeps clear of.
-struct Hull {
-    /// Every edge, counter-clockwise; none when the corners are collinear.
-    edges: Vec<HullEdge>,
-    /// The lowest and the highest corner coordinate on each axis; `None` without any corner.
-    bounds: Option<((f32, f32), (f32, f32))>,
-}
-
-impl Hull {
-    /// The hull of every corner of `pieces`.
-    fn of(pieces: &[Piece]) -> Self {
-        let mut points: Vec<(f32, f32)> = pieces
-            .iter()
-            .flat_map(|piece| piece.points.iter().copied())
-            .filter(|point| point.0.is_finite() && point.1.is_finite())
-            .collect();
-        points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        points.dedup();
-        let bounds = points.first().map(|&first| {
-            points.iter().fold((first, first), |(low, high), &point| {
-                (
-                    (low.0.min(point.0), low.1.min(point.1)),
-                    (high.0.max(point.0), high.1.max(point.1)),
-                )
-            })
-        });
-        let ring = convex_ring(&points);
-        let mut edges = Vec::with_capacity(ring.len());
-        if ring.len() >= 3 {
-            for (index, &from) in ring.iter().enumerate() {
-                let to = ring[(index + 1) % ring.len()];
-                let length = (to.0 - from.0).hypot(to.1 - from.1);
-                if length <= 0.0 {
-                    continue;
-                }
-                let normal = ((to.1 - from.1) / length, (from.0 - to.0) / length);
-                let low = ring
-                    .iter()
-                    .map(|&point| dot(normal, point))
-                    .fold(f32::INFINITY, f32::min);
-                edges.push(HullEdge {
-                    normal,
-                    high: dot(normal, from),
-                    low,
-                });
-            }
-        }
-        Self { edges, bounds }
-    }
-
-    /// Whether `area` keeps at least `gap` from the hull: some axis separates them, either axis
-    /// of the box or an edge's normal.
-    fn clear_of(&self, area: TextBox, gap: f32) -> bool {
-        let Some((low, high)) = self.bounds else {
-            return true;
-        };
-        let (left, top) = (area.centre.0 - area.half.0, area.centre.1 - area.half.1);
-        let (right, bottom) = (area.centre.0 + area.half.0, area.centre.1 + area.half.1);
-        if left >= high.0 + gap
-            || right <= low.0 - gap
-            || top >= high.1 + gap
-            || bottom <= low.1 - gap
-        {
-            return true;
-        }
-        self.edges.iter().any(|edge| {
-            let middle = dot(edge.normal, area.centre);
-            let reach = area
-                .half
-                .0
-                .mul_add(edge.normal.0.abs(), area.half.1 * edge.normal.1.abs());
-            middle - reach >= edge.high + gap || middle + reach <= edge.low - gap
-        })
-    }
-
-    /// How far a ray from `from` along the unit `direction` runs before it leaves the hull; `0`
-    /// from outside it or without edges.
-    fn exit_distance(&self, from: (f32, f32), direction: (f32, f32)) -> f32 {
-        let mut exit = f32::INFINITY;
-        for edge in &self.edges {
-            let along = dot(edge.normal, direction);
-            if along > 1e-6 {
-                exit = exit.min((edge.high - dot(edge.normal, from)) / along);
-            }
-        }
-        if exit.is_finite() { exit.max(0.0) } else { 0.0 }
-    }
-}
-
-/// The index wheel's ticks: a ring around the view's centre.
-#[derive(Debug, Clone, Copy)]
-struct TickRing {
-    /// Where the ticks start, in drawing units from the centre.
-    inner: f32,
-    /// Where the long ticks end.
-    outer: f32,
-}
-
-impl TickRing {
-    /// Whether `area` keeps `gap` from the ticks around `centre`: wholly inside the ring or
-    /// wholly outside it.
-    fn clear_of(self, area: TextBox, centre: (f32, f32), gap: f32) -> bool {
-        area.farthest_distance(centre) <= self.inner - gap
-            || area.nearest_distance(centre) >= self.outer + gap
-    }
-}
-
 /// What a new leader label and its leader must keep clear of.
-struct Taken {
+pub(super) struct Taken {
     /// The box of every text so far: the labels inside their facets, the tooth numbers, the
     /// caption and the leader labels placed before.
-    boxes: Vec<TextBox>,
-    /// The ends of every leader line placed before.
-    leaders: Vec<((f32, f32), (f32, f32))>,
+    pub(super) grid: BoxGrid,
+    /// The ends of every leader line placed before, the start first.
+    pub(super) leaders: Vec<((f32, f32), (f32, f32))>,
+    /// How many searches for a leader label ran against these boxes (what the tests count).
+    #[cfg(test)]
+    pub(super) searches: usize,
 }
 
 impl Taken {
+    /// Nothing taken yet in a `width` x `height` view.
+    pub(super) fn new(width: f32, height: f32) -> Self {
+        Self {
+            grid: BoxGrid::new(width, height),
+            leaders: Vec::new(),
+            #[cfg(test)]
+            searches: 0,
+        }
+    }
+
+    /// Adds the box of a text.
+    pub(super) fn add_box(&mut self, area: TextBox) {
+        self.grid.insert(area);
+    }
+
     /// The boxes of the labels of `view` so far and of its caption.
     fn of(view: &VectorView) -> Self {
-        let mut boxes: Vec<TextBox> = view
-            .labels
-            .iter()
-            .map(|label| TextBox::of_label(label, LABEL_EM_PER_CHAR))
-            .collect();
-        boxes.push(TextBox::of_label(
-            &view.caption_label(),
-            CAPTION_EM_PER_CHAR,
-        ));
-        Self {
-            boxes,
-            leaders: Vec::new(),
+        let mut taken = Self::new(view.width, view.height);
+        for label in &view.labels {
+            taken.add_box(TextBox::of_label(label));
         }
+        taken.add_box(TextBox::of_label(&view.caption_label));
+        taken
     }
 }
 
 /// One leader label being placed.
 #[derive(Debug, Clone, Copy)]
-struct Seek {
+pub(super) struct Seek {
     /// Where its leader starts, inside the facet.
-    anchor: (f32, f32),
+    pub(super) anchor: (f32, f32),
     /// The unit direction its spot is first looked for in.
-    outward: (f32, f32),
+    pub(super) outward: (f32, f32),
     /// Half its box's width and height.
-    half: (f32, f32),
+    pub(super) half: (f32, f32),
     /// How tidy the spot must be.
-    strictness: Strictness,
+    pub(super) strictness: Strictness,
 }
 
 /// Where the leader labels of one view may go: the drawing, the stone's hull, the wheel's ticks.
-struct LeaderSpace {
+pub(super) struct LeaderSpace {
     /// The drawing's width, in drawing units.
-    width: f32,
+    pub(super) width: f32,
     /// The drawing's height.
-    height: f32,
+    pub(super) height: f32,
     /// The view's centre: the stone's axis, or the middle of its girdle on a side view.
-    centre: (f32, f32),
+    pub(super) centre: (f32, f32),
     /// The stone's hull.
-    hull: Hull,
+    pub(super) hull: Hull,
     /// The index wheel's ticks, on the crown and pavilion views only.
-    ticks: Option<TickRing>,
+    pub(super) ticks: Option<TickRing>,
     /// The leader labels' font size: the smaller label size.
-    size: f32,
+    pub(super) size: f32,
 }
 
 impl LeaderSpace {
     /// The space of `view`, its other labels and its wheel already drawn, around `pieces`.
-    fn new(view: &VectorView, layout: &PanelLayout, pieces: &[Piece]) -> Self {
+    fn new(view: &VectorView, layout: &PanelLayout, pieces: &[Piece], sizes: TextSizes) -> Self {
         let ticks = if layout.kind.has_index_wheel() {
             Some(TickRing {
                 inner: layout.wheel_radius_px * TICK_INNER,
@@ -498,12 +294,12 @@ impl LeaderSpace {
             centre: (layout.center_x, layout.center_y),
             hull: Hull::of(pieces),
             ticks,
-            size: view.width.min(view.height) * LABEL_SIZE * LABEL_SHRINK,
+            size: sizes.shrunk,
         }
     }
 
     /// The gap a leader label keeps to the stone and the ticks.
-    const fn clearance(&self) -> f32 {
+    pub(super) const fn clearance(&self) -> f32 {
         self.size * LEADER_CLEARANCE_EMS
     }
 
@@ -515,6 +311,11 @@ impl LeaderSpace {
     /// How far short of its label's box a leader stops.
     const fn end_gap(&self) -> f32 {
         self.size * LEADER_END_GAP_EMS
+    }
+
+    /// How far `point` is from the view's centre.
+    fn distance_from_centre(&self, point: (f32, f32)) -> f32 {
+        (point.0 - self.centre.0).hypot(point.1 - self.centre.1)
     }
 
     /// Whether a label centred on `centre` has left the drawing entirely.
@@ -546,39 +347,51 @@ impl LeaderSpace {
     }
 
     /// The leader label of `spot` at `strictness`, its box and its leader added to `taken`;
-    /// `None` when no spot that tidy is free (never at [`Strictness::Forced`]).
-    fn place(
+    /// `None` when no spot that tidy is free.
+    pub(super) fn place(
         &self,
         taken: &mut Taken,
         spot: &LabelSpot<'_>,
         strictness: Strictness,
     ) -> Option<LeaderLabel> {
+        self.try_place(taken, spot, strictness).ok()
+    }
+
+    /// [`Self::place`], saying why it found none: no box kept the level's box rules, or no leader
+    /// to a free box kept its path rules.
+    pub(super) fn try_place(
+        &self,
+        taken: &mut Taken,
+        spot: &LabelSpot<'_>,
+        strictness: Strictness,
+    ) -> Result<LeaderLabel, Miss> {
+        #[cfg(test)]
+        {
+            taken.searches += 1;
+        }
         let seek = Seek {
-            anchor: spot.anchor,
-            outward: self.outward(spot.anchor),
-            half: text_half(spot.text, self.size, LABEL_EM_PER_CHAR),
+            anchor: spot.centre,
+            outward: self.outward(spot.centre),
+            half: spot.shrunk.half,
             strictness,
         };
-        let centre = if strictness == Strictness::Forced {
-            self.forced_spot(seek)
-        } else {
-            self.band_spot(taken, seek)
-                .or_else(|| self.around_spot(taken, seek))?
+        let mut boxed = false;
+        let found = self
+            .band_spot(taken, seek, &mut boxed)
+            .or_else(|| self.around_spot(taken, seek, &mut boxed));
+        let Some(centre) = found else {
+            return Err(if boxed { Miss::Path } else { Miss::NoBox });
         };
         let line = leader_ends(seek.anchor, centre, seek.half, self.end_gap());
-        taken.boxes.push(TextBox {
+        taken.add_box(TextBox {
             centre,
             half: seek.half,
         });
         taken.leaders.extend(line);
-        Some(LeaderLabel {
+        Ok(LeaderLabel {
             facet_id: spot.facet_id,
-            label: VectorLabel {
-                text: spot.text.to_string(),
-                x: centre.0,
-                y: centre.1,
-                size: self.size,
-            },
+            tier: spot.tier.clone(),
+            label: spot.shrunk.label(spot.text, centre),
             line: line.map(|(from, to)| VectorLine {
                 from,
                 to,
@@ -587,12 +400,21 @@ impl LeaderSpace {
         })
     }
 
+    /// The box rules `strictness` keeps in this space: a wheel's ticks count only where there is
+    /// a wheel.
+    const fn box_rules(&self, strictness: Strictness) -> BoxRules {
+        BoxRules {
+            off_stone: strictness.keeps_off_stone(),
+            off_ticks: strictness.keeps_off_ticks() && self.ticks.is_some(),
+        }
+    }
+
     /// The first free spot of the band between the stone and the wheel's ticks, along the
     /// outward direction or a few turns from it; `None` on a side view and for a label that may
-    /// sit on the stone.
-    fn band_spot(&self, taken: &Taken, seek: Seek) -> Option<(f32, f32)> {
+    /// sit on the ticks. `boxed` is set when some box kept the level's box rules.
+    fn band_spot(&self, taken: &Taken, seek: Seek, boxed: &mut bool) -> Option<(f32, f32)> {
         let ticks = self.ticks?;
-        if seek.strictness > Strictness::CrossLeaders {
+        if !seek.strictness.keeps_off_ticks() {
             return None;
         }
         let limit = ticks.inner - self.clearance();
@@ -613,7 +435,7 @@ impl LeaderSpace {
                 if area.farthest_distance(self.centre) > limit {
                     break;
                 }
-                if self.is_free(taken, seek, centre) {
+                if self.is_free_noting(taken, seek, centre, boxed) {
                     return Some(centre);
                 }
             }
@@ -622,22 +444,29 @@ impl LeaderSpace {
     }
 
     /// The free spot nearest the facet around the stone: along the directions within a quarter
-    /// turn of the outward one first, then round the rest of the circle.
-    fn around_spot(&self, taken: &Taken, seek: Seek) -> Option<(f32, f32)> {
+    /// turn of the outward one first, then round the rest of the circle. `boxed` is set when some
+    /// box kept the level's box rules.
+    fn around_spot(&self, taken: &Taken, seek: Seek, boxed: &mut bool) -> Option<(f32, f32)> {
         let near = turn_angles(AROUND_TURN_DEG, AROUND_NEAR_TURNS);
         let all = turn_angles(AROUND_TURN_DEG, AROUND_TURNS);
-        self.nearest_spot(taken, seek, &near)
-            .or_else(|| self.nearest_spot(taken, seek, &all[near.len()..]))
+        self.nearest_spot(taken, seek, &near, boxed)
+            .or_else(|| self.nearest_spot(taken, seek, &all[near.len()..], boxed))
     }
 
     /// The free spot nearest the facet along the turns `angles` from the outward direction: the
     /// first free step of each ray, the nearest of those.
-    fn nearest_spot(&self, taken: &Taken, seek: Seek, angles: &[f32]) -> Option<(f32, f32)> {
+    fn nearest_spot(
+        &self,
+        taken: &Taken,
+        seek: Seek,
+        angles: &[f32],
+        boxed: &mut bool,
+    ) -> Option<(f32, f32)> {
         let step = self.size * AROUND_STEP_EMS;
         let mut best: Option<(f32, (f32, f32))> = None;
         for &angle in angles {
             let direction = rotated(seek.outward, angle);
-            let start = if seek.strictness <= Strictness::CrossLeaders {
+            let start = if seek.strictness.keeps_off_stone() {
                 self.hull.exit_distance(seek.anchor, direction)
             } else {
                 0.0
@@ -651,7 +480,7 @@ impl LeaderSpace {
                 if self.left_view(centre, seek.half) {
                     break;
                 }
-                if self.is_free(taken, seek, centre) {
+                if self.is_free_noting(taken, seek, centre, boxed) {
                     best = Some((distance, centre));
                     break;
                 }
@@ -660,50 +489,60 @@ impl LeaderSpace {
         best.map(|(_, centre)| centre)
     }
 
-    /// The last-resort spot: just outside the stone along the outward direction, moved into the
-    /// drawing.
-    fn forced_spot(&self, seek: Seek) -> (f32, f32) {
-        let distance = self.hull.exit_distance(seek.anchor, seek.outward)
-            + seek.half.0.hypot(seek.half.1)
-            + self.clearance();
-        let centre = along_ray(seek.anchor, seek.outward, distance);
-        (
-            centre.0.min(self.width - seek.half.0).max(seek.half.0),
-            centre.1.min(self.height - seek.half.1).max(seek.half.1),
-        )
+    /// Whether a label centred on `centre` is free at `seek.strictness`.
+    #[cfg(test)]
+    pub(super) fn is_free(&self, taken: &Taken, seek: Seek, centre: (f32, f32)) -> bool {
+        self.is_free_noting(taken, seek, centre, &mut false)
     }
 
-    /// Whether a label centred on `centre` is free at `seek.strictness`.
-    fn is_free(&self, taken: &Taken, seek: Seek, centre: (f32, f32)) -> bool {
+    /// [`Self::is_free`], setting `boxed` when the label's box kept the level's box rules (the
+    /// leader's path may still fail).
+    fn is_free_noting(
+        &self,
+        taken: &Taken,
+        seek: Seek,
+        centre: (f32, f32),
+        boxed: &mut bool,
+    ) -> bool {
+        let Some(padded) = self.free_box(taken, seek, centre) else {
+            return false;
+        };
+        *boxed = true;
+        self.leader_is_clear(taken, seek, centre, padded)
+    }
+
+    /// The box of a label centred on `centre` grown by the text gap, when the box rules of
+    /// `seek.strictness` hold for it; `None` otherwise.
+    ///
+    /// At every level the label lies inside the view and overlaps no other text. The rest follow
+    /// [`Strictness`]: the stone, then the ticks.
+    fn free_box(&self, taken: &Taken, seek: Seek, centre: (f32, f32)) -> Option<TextBox> {
         let area = TextBox {
             centre,
             half: seek.half,
         };
         if !area.inside(self.width, self.height) {
-            return false;
+            return None;
         }
-        let keeps_off_stone = seek.strictness <= Strictness::CrossLeaders;
-        if keeps_off_stone && !self.clear_of_stone(area) {
-            return false;
-        }
-        let padded = area.grown(self.text_gap());
-        if taken.boxes.iter().any(|&other| padded.overlaps(other)) {
-            return false;
-        }
-        !keeps_off_stone || self.leader_is_clear(taken, seek, centre, padded)
-    }
-
-    /// Whether `area` keeps clear of the stone's hull and the wheel's ticks.
-    fn clear_of_stone(&self, area: TextBox) -> bool {
         let gap = self.clearance();
-        self.hull.clear_of(area, gap)
-            && self
+        if seek.strictness.keeps_off_stone() && !self.hull.clear_of(area, gap) {
+            return None;
+        }
+        if seek.strictness.keeps_off_ticks()
+            && !self
                 .ticks
                 .is_none_or(|ticks| ticks.clear_of(area, self.centre, gap))
+        {
+            return None;
+        }
+        let padded = area.grown(self.text_gap());
+        (!taken.grid.any_overlap(padded)).then_some(padded)
     }
 
-    /// Whether no earlier leader runs through the label (`padded`, its box grown) and its own
-    /// leader crosses no text (nor, at [`Strictness::Clear`], another leader).
+    /// Whether the leader's path keeps the rules of `seek.strictness`, one per level: no earlier
+    /// leader runs through the label (`padded`, its box grown), the leader crosses no text,
+    /// passes within the clearance of no other leader's start (so two stacked facets never share
+    /// a stem) and, at [`Strictness::Clear`], crosses no other leader.
     fn leader_is_clear(
         &self,
         taken: &Taken,
@@ -711,42 +550,66 @@ impl LeaderSpace {
         centre: (f32, f32),
         padded: TextBox,
     ) -> bool {
-        if taken
-            .leaders
-            .iter()
-            .any(|&(from, to)| padded.crossed_by(from, to))
+        if seek.strictness.keeps_leaders_off_label()
+            && taken
+                .leaders
+                .iter()
+                .any(|&(from, to)| padded.crossed_by(from, to))
         {
             return false;
         }
         let Some((from, to)) = leader_ends(seek.anchor, centre, seek.half, self.end_gap()) else {
             return true;
         };
-        if taken.boxes.iter().any(|other| other.crossed_by(from, to)) {
+        if seek.strictness.keeps_leader_off_text() && taken.grid.any_crossed_by(from, to) {
             return false;
         }
-        seek.strictness != Strictness::Clear
+        let clearance = self.clearance();
+        if seek.strictness.keeps_off_leader_starts()
+            && taken
+                .leaders
+                .iter()
+                .any(|&(start, _)| distance_to_segment(start, from, to) < clearance)
+        {
+            return false;
+        }
+        !seek.strictness.forbids_crossing_leaders()
             || !taken
                 .leaders
                 .iter()
                 .any(|&(start, end)| segments_cross(from, to, start, end))
     }
 
-    /// One leader label for the tier `text`: at the tidiest [`Strictness`] any of its facets in
-    /// `waiting` allows, the earlier facet first, with that facet's index in `waiting`. `None`
-    /// only when no facet of the tier is waiting.
-    fn place_tier(
+    /// One leader label for `tier`: at the tidiest [`Strictness`] any of its facets in `waiting`
+    /// allows, the earlier facet first, with that facet's index in `waiting`. `None` when no
+    /// facet of the tier is waiting or none finds a place at any level.
+    ///
+    /// A facet whose search finds no box at all under some box rules is not searched again at a
+    /// level with the same box rules (the levels after it only relax the leader's path), so a
+    /// tier with no room costs one search per facet and set of box rules, not one per level.
+    pub(super) fn place_tier(
         &self,
         taken: &mut Taken,
         waiting: &[&LabelSpot<'_>],
-        text: &str,
+        tier: &TierKey,
     ) -> Option<(usize, LeaderLabel)> {
+        let own: Vec<usize> = waiting
+            .iter()
+            .enumerate()
+            .filter(|(_, spot)| spot.tier == *tier)
+            .map(|(index, _)| index)
+            .collect();
+        let mut without_box: Vec<Option<BoxRules>> = vec![None; own.len()];
         for strictness in Strictness::ALL {
-            for (index, spot) in waiting.iter().enumerate() {
-                if spot.text != text {
+            let rules = self.box_rules(strictness);
+            for (slot, &index) in own.iter().enumerate() {
+                if without_box[slot] == Some(rules) {
                     continue;
                 }
-                if let Some(leader) = self.place(taken, spot, strictness) {
-                    return Some((index, leader));
+                match self.try_place(taken, waiting[index], strictness) {
+                    Ok(leader) => return Some((index, leader)),
+                    Err(Miss::NoBox) => without_box[slot] = Some(rules),
+                    Err(Miss::Path) => {}
                 }
             }
         }
@@ -754,56 +617,129 @@ impl LeaderSpace {
     }
 }
 
-/// The leader labels of every spot whose label did not fit inside its facet (`fitted` false),
-/// in facet order.
-///
-/// First every tier (the facets sharing one label text) without a label inside a facet gets one,
-/// tier by tier in the order of their first facet, at the tidiest [`Strictness`] that has room.
-/// Then each remaining facet gets one where a [`Strictness::Clear`] spot is still free, so a view
-/// that runs out of room drops the extra labels of tiers that are labelled already, never a
-/// tier's only label.
-pub(super) fn place_leader_labels(
-    view: &VectorView,
-    layout: &PanelLayout,
-    pieces: &[Piece],
-    spots: &[LabelSpot<'_>],
-    fitted: &[bool],
-) -> Vec<LeaderLabel> {
-    let waiting: Vec<&LabelSpot<'_>> = spots
-        .iter()
-        .zip(fitted)
-        .filter(|&(_, &fits)| !fits)
-        .map(|(spot, _)| spot)
-        .collect();
-    if waiting.is_empty() {
-        return Vec::new();
-    }
-    let labelled: BTreeSet<&str> = spots
+/// The spots of a view's tiers, each tier named by its key, that have no label inside any of
+/// their facets (`fitted` is true for a spot whose label went in), in the order of their first
+/// spot in `spots`.
+pub(super) fn tiers_without_label(spots: &[LabelSpot<'_>], fitted: &[bool]) -> Vec<TierKey> {
+    let labelled: BTreeSet<&TierKey> = spots
         .iter()
         .zip(fitted)
         .filter(|&(_, &fits)| fits)
-        .map(|(spot, _)| spot.text)
+        .map(|(spot, _)| &spot.tier)
         .collect();
-    let space = LeaderSpace::new(view, layout, pieces);
-    let mut taken = Taken::of(view);
-    let mut placed: Vec<LeaderLabel> = Vec::new();
-    let mut done = vec![false; waiting.len()];
-    let mut tiers_seen: BTreeSet<&str> = BTreeSet::new();
-    for spot in &waiting {
-        if labelled.contains(spot.text) || !tiers_seen.insert(spot.text) {
-            continue;
-        }
-        if let Some((index, leader)) = space.place_tier(&mut taken, &waiting, spot.text) {
-            done[index] = true;
-            placed.push(leader);
+    let mut seen: BTreeSet<&TierKey> = BTreeSet::new();
+    let mut tiers = Vec::new();
+    for spot in spots {
+        if !labelled.contains(&spot.tier) && seen.insert(&spot.tier) {
+            tiers.push(spot.tier.clone());
         }
     }
-    for (spot, &already) in waiting.iter().zip(&done) {
-        if already {
+    tiers
+}
+
+/// Everything [`place_leader_labels`] reads.
+pub(super) struct Request<'a, 'b> {
+    /// The view, its labels inside facets and its wheel already drawn.
+    pub(super) view: &'a VectorView,
+    /// The view's layout.
+    pub(super) layout: &'a PanelLayout,
+    /// The pieces the view draws.
+    pub(super) pieces: &'a [Piece],
+    /// The label spots, in facet order.
+    pub(super) spots: &'a [LabelSpot<'b>],
+    /// Per spot, whether its label already went inside its facet.
+    pub(super) fitted: &'a [bool],
+    /// The view's text sizes.
+    pub(super) sizes: TextSizes,
+}
+
+/// The leader labels of every spot whose label did not fit inside its facet (`fitted` false),
+/// in facet order.
+///
+/// The facets are served outermost first (farthest from the view's centre), so a facet nearer the
+/// centre never lays its leader over the start of one behind it. First every tier without a label
+/// inside a facet gets one, tier by tier in the order of its outermost waiting facet, at the
+/// tidiest [`Strictness`] that has room. Then each remaining facet gets one where a
+/// [`Strictness::Clear`] spot is still free; a facet that finds none ends the extra labels of its
+/// tier only, and the other tiers go on. So a view that runs out of room drops the extra labels
+/// of tiers that are labelled already, never a tier's only label. A tier that finds no place at
+/// any level gets none: the caller finds it among the tiers of the view that are labelled
+/// nowhere.
+pub(super) fn place_leader_labels(request: &Request<'_, '_>) -> Vec<LeaderLabel> {
+    let mut taken = Taken::of(request.view);
+    place_with(request, &mut taken)
+}
+
+/// [`place_leader_labels`] with every free-spot test answered by a scan of all boxes, the
+/// reference the grid must agree with.
+#[cfg(test)]
+pub(super) fn place_leader_labels_linear(request: &Request<'_, '_>) -> Vec<LeaderLabel> {
+    let mut taken = Taken::of(request.view);
+    taken.grid.use_linear_scan();
+    place_with(request, &mut taken)
+}
+
+/// Use the actual search geometry with the original exhaustive collision scan.
+#[cfg(test)]
+pub(super) fn linear_scene(request: &Request<'_, '_>) -> (LeaderSpace, Taken) {
+    let mut taken = Taken::of(request.view);
+    taken.grid.use_linear_scan();
+    (
+        LeaderSpace::new(request.view, request.layout, request.pieces, request.sizes),
+        taken,
+    )
+}
+
+/// [`place_leader_labels`] against the text already `taken`.
+fn place_with(request: &Request<'_, '_>, taken: &mut Taken) -> Vec<LeaderLabel> {
+    let mut waiting: Vec<&LabelSpot<'_>> = request
+        .spots
+        .iter()
+        .zip(request.fitted)
+        .filter(|&(_, &fits)| !fits)
+        .map(|(spot, _)| spot)
+        .collect();
+    let mut placed: Vec<LeaderLabel> = Vec::new();
+    // The tiers that get no more labels: none found a place, or an extra facet found none.
+    let mut exhausted: BTreeSet<TierKey> = BTreeSet::new();
+    if waiting.is_empty() {
+        return placed;
+    }
+    let space = LeaderSpace::new(request.view, request.layout, request.pieces, request.sizes);
+    waiting.sort_by(|a, b| {
+        space
+            .distance_from_centre(b.centre)
+            .total_cmp(&space.distance_from_centre(a.centre))
+            .then(a.facet_id.cmp(&b.facet_id))
+    });
+    let without_label: BTreeSet<TierKey> = tiers_without_label(request.spots, request.fitted)
+        .into_iter()
+        .collect();
+    let mut done = vec![false; waiting.len()];
+    let mut tiers_seen: BTreeSet<&TierKey> = BTreeSet::new();
+    for &spot in &waiting {
+        if !without_label.contains(&spot.tier) || !tiers_seen.insert(&spot.tier) {
             continue;
         }
-        if let Some(leader) = space.place(&mut taken, spot, Strictness::Clear) {
-            placed.push(leader);
+        match space.place_tier(taken, &waiting, &spot.tier) {
+            Some((index, leader)) => {
+                done[index] = true;
+                placed.push(leader);
+            }
+            None => {
+                exhausted.insert(spot.tier.clone());
+            }
+        }
+    }
+    for (&spot, &already) in waiting.iter().zip(&done) {
+        if already || exhausted.contains(&spot.tier) {
+            continue;
+        }
+        match space.place(taken, spot, Strictness::Clear) {
+            Some(leader) => placed.push(leader),
+            None => {
+                exhausted.insert(spot.tier.clone());
+            }
         }
     }
     placed.sort_by_key(|leader| leader.facet_id);

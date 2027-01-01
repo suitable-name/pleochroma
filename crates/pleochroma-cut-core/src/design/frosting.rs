@@ -32,24 +32,15 @@
 use super::{Design, TierId};
 use glam::DVec3;
 use pleochroma::{
-    geometry::{
-        GpuFacetPlane, cuts::StandardGemCuts, facet_finishes_with_frosted, meet_solver::SolvedTier,
-    },
+    geometry::{GpuFacetPlane, facet_finishes_with_frosted, meet_solver::SolvedTier},
     optics::raytracer::FacetFinish,
 };
 use pleochroma_formats::{asc::AscSchedule, gcs::GcsTierFrosting};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Two index-wheel positions this close are the same facet.
-pub(super) const SAME_INDEX_EPSILON: f64 = 1e-6;
-
-/// Whether two index-wheel positions are the same: they differ by less than
-/// [`SAME_INDEX_EPSILON`] after both are reduced modulo `gear` (a position at the gear is the
-/// position `0`). `gear` is the tooth count, at least one.
-pub(super) fn same_wheel_position(a: f64, b: f64, gear: f64) -> bool {
-    let diff = (a - b).rem_euclid(gear.max(1.0));
-    diff.min(gear.max(1.0) - diff) < SAME_INDEX_EPSILON
-}
+// The one wheel comparison of the workspace lives in `pleochroma-formats`, so the vault maps
+// a file's positions to slots with exactly the editor's rule.
+pub(super) use pleochroma_formats::native::{SAME_INDEX_EPSILON, same_wheel_position};
 
 /// A plane as the bits of its normal and offset: two planes are the same arrangement entry
 /// exactly when their keys are equal.
@@ -74,6 +65,20 @@ pub enum TierFrosting {
 
 /// Every frosted tier of a design, keyed by the tier's [`TierId`].
 pub type TierFrostingMap = BTreeMap<TierId, TierFrosting>;
+
+/// The sentence a `.asc` export shows for `tiers` frosted tiers; `None` for 0.
+///
+/// `.asc` has no notation for frosting, so the file is written polished.
+#[must_use]
+pub fn asc_frosting_sentence(tiers: usize) -> Option<String> {
+    (tiers > 0).then(|| {
+        format!(
+            "The .asc format has no notation for frosting, so the {tiers} frosted {} will be \
+             written polished. A Gem Cut Studio (.gcs) export or the design file keeps it.",
+            if tiers == 1 { "tier" } else { "tiers" }
+        )
+    })
+}
 
 impl TierFrosting {
     /// The frosting of the facets at `positions`, `None` when no position is left.
@@ -235,12 +240,11 @@ impl Design {
     /// [`PartialEq`]'s check for the frosting: equal by tier position, so two designs that
     /// frost the same tiers compare equal whatever their id numbers.
     pub(super) fn tier_frosting_eq(&self, other: &Self) -> bool {
-        if self.tier_frosting.is_empty() && other.tier_frosting.is_empty() {
-            return true;
-        }
-        self.tiers.len() == other.tiers.len()
-            && (0..self.tiers.len())
-                .all(|index| self.tier_frosting(index) == other.tier_frosting(index))
+        self.positions_eq(
+            other,
+            self.tier_frosting.is_empty() && other.tier_frosting.is_empty(),
+            |design, index| design.tier_frosting(index),
+        )
     }
 
     /// The frosted facet planes of this design, as indices into
@@ -255,7 +259,7 @@ impl Design {
         if self.tier_frosting.is_empty() {
             return Vec::new();
         }
-        let Ok(schedule) = self.try_to_asc_schedule_from_solved(solved) else {
+        let Ok(schedule) = self.try_geometry_schedule_from_solved(solved) else {
             return Vec::new();
         };
         self.frosted_planes_of_schedule(&schedule)
@@ -263,7 +267,7 @@ impl Design {
 
     /// [`Self::frosted_planes_from_solved`] from the schedule of the solve.
     fn frosted_planes_of_schedule(&self, schedule: &AscSchedule) -> Vec<u32> {
-        let provenance = StandardGemCuts::asc_plane_provenance(schedule);
+        let provenance = self.turned_asc_planes(schedule).provenance;
         let preform_len = self.preform.plane_count();
         let gear = self.index_wheel_gear();
         let mut frosted = BTreeSet::new();
@@ -326,7 +330,7 @@ impl Design {
         if self.tier_frosting.is_empty() {
             return Vec::new();
         }
-        let Ok(schedule) = self.try_to_asc_schedule_from_solved(solved) else {
+        let Ok(schedule) = self.try_geometry_schedule_from_solved(solved) else {
             return Vec::new();
         };
         let whole_frosted = self.frosted_planes_of_schedule(&schedule);
@@ -354,14 +358,7 @@ impl Design {
         let count = (0..self.tiers.len())
             .filter(|&index| self.tier_has_frosting(index))
             .count();
-        if count == 0 {
-            return None;
-        }
-        Some(format!(
-            "The .asc format has no notation for frosting, so the {count} frosted {} will be \
-             written polished. A Gem Cut Studio (.gcs) export or the design file keeps it.",
-            if count == 1 { "tier" } else { "tiers" }
-        ))
+        asc_frosting_sentence(count)
     }
 
     /// Applies the frosting a `.gcs` file states to this design, replacing any it had.
@@ -385,6 +382,9 @@ impl Design {
                         .iter()
                         .filter_map(|&slot| tier.indices.get(slot).copied()),
                 ),
+                // A kind of frosting a newer format crate adds: the design cannot hold it,
+                // so it is not applied rather than guessed as a whole-tier frosting.
+                _ => None,
             };
             // Every facet frosted one by one is the whole tier, the one value a toggle gives
             // for that state.

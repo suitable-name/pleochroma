@@ -1,15 +1,15 @@
-//! Group 1: resolves a design's write-time solve from a matching cached solve, else a
+//! Resolves a design's write-time solve from a matching cached solve, else a
 //! background solve on this module's own [`SolveService`] worker -- never inline on
-//! the UI thread. [`resolve_solve_at`] is `save`'s generation-safe entry point with a
-//! typed [`SolveFailure`]; [`resolve_solved_then`] is the plain one, still used by
-//! `retarget_actions::setup_snapshot_callbacks`.
+//! the UI thread. [`resolve_solve_at`] is the entry point of the write paths,
+//! [`resolve_solved_then`] that of Edit as Text, and [`solve_proposal_then`] solves a design
+//! that is not the open one.
 
-use crate::MainWindow;
+use crate::{MainWindow, gui::thread_start::refusal_sentence};
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::Design;
 use slint::ComponentHandle;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::{HashMap, VecDeque},
     fmt,
     sync::Arc,
@@ -17,60 +17,58 @@ use std::{
 
 use crate::gui::editor::solve_service::{SolveKind, SolveOutcome, SolveRequest, SolveService};
 
-// =============================================================================
-// The write, export, autosave and open paths share three entry points: solves that are
-// never inline (Group 1, below), in-window confirmations (Group 2) and file pickers off the
-// UI thread (Group 3).
-// =============================================================================
-
-// --- Group 1: a matching cached solve, else a background solve, never inline ---
+// --- A matching cached solve, else a background solve, never inline ----------
 
 /// Why a write-time solve produced no masts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gui::editor) enum SolveFailure {
-    /// The worker's result described a request that a later one displaced, and the
-    /// re-issue allowance ran out. Says nothing about the design's geometry, so a
-    /// caller must not word it as "not a closed solid" nor stamp it into a file.
+    /// The worker's result described a request that a later one displaced. Says nothing about
+    /// the design's geometry, so a caller must not word it as "not a closed solid" nor stamp it
+    /// into a file.
     Superseded,
     /// The design itself does not solve; carries the solver's message.
     Failed(String),
+    /// The window that waited was closed first. Says nothing about the design, so a caller
+    /// writes nothing and asks nothing.
+    WindowClosed,
+    /// The solve worker's thread could not be started; carries the sentence for the user, who
+    /// has not been told yet. Says nothing about the design.
+    NotStarted(String),
 }
 
 impl fmt::Display for SolveFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Superseded => f.write_str("the solve was displaced by a newer request"),
-            Self::Failed(message) => f.write_str(message),
+            Self::Failed(message) | Self::NotStarted(message) => f.write_str(message),
+            Self::WindowClosed => f.write_str(WINDOW_CLOSED_MESSAGE),
         }
     }
 }
 
-/// Maps a delivered worker result onto the typed outcome a caller acts on. A result
-/// the worker flagged `superseded` is never trusted, whatever `outcome` holds: it
-/// describes a request that is no longer the newest.
+/// Maps a delivered worker answer onto the typed outcome a caller acts on.
 ///
 /// This module only ever submits [`SolveKind::Full`], so a `Verified` result is a
 /// bookkeeping error reported as [`SolveFailure::Failed`].
 pub(super) fn classify_solve_result(
-    superseded: bool,
     outcome: SolveOutcome,
 ) -> Result<Vec<SolvedTier>, SolveFailure> {
-    if superseded {
-        return Err(SolveFailure::Superseded);
-    }
     match outcome {
+        SolveOutcome::Displaced => Err(SolveFailure::Superseded),
         SolveOutcome::Solved(result) => result.map_err(|e| SolveFailure::Failed(e.to_string())),
         SolveOutcome::Verified(_) => Err(SolveFailure::Failed(
             "unexpected solve result kind".to_string(),
         )),
+        SolveOutcome::Panicked(message) => Err(SolveFailure::Failed(format!(
+            "the solver stopped unexpectedly: {message}"
+        ))),
     }
 }
 
 /// The FIFO of submitted solve keys plus the single key currently on the worker.
 ///
-/// [`SolveService`]'s mailbox holds one request and overwrites anything not yet picked up,
-/// so two requests in flight would displace each other. The lane therefore starts a key only
-/// after the previous one has finished.
+/// [`SolveService`] keeps only the newest request, so two requests in flight would displace
+/// each other. The lane therefore starts a key only after the previous one has finished.
 #[derive(Debug, Default)]
 pub(super) struct SolveLane {
     /// Keys waiting for the worker, oldest first.
@@ -83,12 +81,6 @@ impl SolveLane {
     /// Queues `key` behind everything already waiting.
     pub(super) fn enqueue(&mut self, key: u64) {
         self.queued.push_back(key);
-    }
-
-    /// Queues `key` ahead of everything waiting -- a request that must run again
-    /// keeps its place in line.
-    pub(super) fn requeue_front(&mut self, key: u64) {
-        self.queued.push_front(key);
     }
 
     /// The next key to hand to the worker: `None` while one is still running or
@@ -114,58 +106,79 @@ impl SolveLane {
     }
 }
 
-/// Pure decision half of the cached-solve reuse this group's write paths use in
-/// place of a fresh `Design::solve()` on the UI thread: `Some` iff `cached` has one
-/// entry per `design.tiers` -- the same alignment contract
+/// Pure decision half of the cached-solve reuse the write paths use in
+/// place of a fresh `Design::solve()` on the UI thread: `Some` iff `cached` was solved for a
+/// design that `Design::solves_like` `design` (every solve input equal, tier identity and
+/// angles included) and has one entry per `design.tiers` -- the same alignment contract
 /// [`Design::to_asc_schedule_from_solved_with`]/[`Design::planes_from_solved`]
 /// document on their own `solved` parameter. Split out from
 /// [`cached_solve_matching`] purely so a test can drive it with a plain fixture,
 /// with no `auto_solve` runtime involved.
 ///
-/// This is only a proxy for "describes the design as it is now": an edit that changes a
-/// tier's angle but not the tier count still matches. A stale match survives only until the
-/// next background solve of the same tier count completes.
+/// A cache whose design is unknown (`solved_for` is `None`) proves nothing and never
+/// matches; a tier count alone is not a proof (a depth edit at a
+/// constant row count kept the old masts).
 #[must_use]
 pub(super) fn solve_matches_design(
     cached: Option<&[SolvedTier]>,
+    solved_for: Option<&Design>,
     design: &Design,
 ) -> Option<Vec<SolvedTier>> {
     let cached = cached?;
-    (cached.len() == design.tiers.len()).then(|| cached.to_vec())
+    (cached.len() == design.tiers.len() && solved_for?.solves_like(design)).then(|| cached.to_vec())
 }
 
 /// Reads the shared last-completed background solve and returns it only when
 /// [`solve_matches_design`] accepts it against `design`.
 ///
-/// The shared cache (`auto_solve::solid_last_solved`) is tagged with the generation it was
-/// solved for, but this reader drops the tag: its callers pass no generation. A save right
-/// after an edit can therefore reuse masts of an earlier design. The write paths use
-/// [`resolve_solve_at`], which reads only the generation-tagged [`LOCAL_SOLVE_CACHE`].
+/// The shared cache (`auto_solve::solid_last_solved`) is the picture's: the last solve the
+/// picture asked for, which can lag behind while Auto-Solve is off. The cache states the design
+/// it was solved for, and [`solve_matches_design`] compares all solve inputs, so masts of an
+/// earlier design are never returned. The write paths use [`resolve_solve_at`], which reads only
+/// [`LOCAL_SOLVE_CACHE`].
 fn cached_solve_matching(design: &Design) -> Option<Vec<SolvedTier>> {
-    let cache = crate::gui::editor::auto_solve::solid_last_solved()?;
+    shared_cache_matching(
+        &crate::gui::editor::auto_solve::solid_last_solved()?,
+        design,
+    )
+}
+
+/// [`cached_solve_matching`] for one given cache, so a test can hand it a cache directly.
+pub(super) fn shared_cache_matching(
+    cache: &crate::gui::editor::view::SolidLastSolved,
+    design: &Design,
+) -> Option<Vec<SolvedTier>> {
     let guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    solve_matches_design(guard.as_ref().map(|(_, solved)| solved.as_slice()), design)
+    solve_matches_design(
+        guard.as_ref().map(|held| held.masts.as_slice()),
+        guard.as_ref().and_then(|held| held.design.as_deref()),
+        design,
+    )
 }
 
-thread_local! {
-    /// [`resolve_solve_at`]'s generation-tagged cache, which avoids the shared cache's
-    /// tier-count proxy (see [`cached_solve_matching`]). Written only when a background solve
-    /// completes, tagged with the generation it was submitted for, and read by
-    /// [`local_cache_matching`] with an exact generation match.
-    static LOCAL_SOLVE_CACHE: RefCell<Option<(u64, Vec<SolvedTier>)>> = const { RefCell::new(None) };
+/// What [`LOCAL_SOLVE_CACHE`] holds: the generation, the design it was solved for, its masts.
+type LocalSolve = (u64, Arc<Design>, Vec<SolvedTier>);
+
+crate::gui::window_local::window_local! {
+    /// The last solve a write path asked for itself. It is separate from the cache of the
+    /// picture, which a Save must not fill: the picture would take the masts for its own.
+    /// Without this cache every repeated Save would solve again. Written when such a solve
+    /// completes, tagged with the generation it was submitted for, and read with an exact
+    /// generation match and the same comparison of the design ([`local_cache_matching`]).
+    static LOCAL_SOLVE_CACHE: Option<LocalSolve>, holds: |_| false;
 }
 
 /// [`LOCAL_SOLVE_CACHE`]'s read half: `Some` only when the cache holds a solve for exactly
-/// `generation`, and its tier count still matches `design` (a generation reused for a
-/// different design is then rejected).
+/// `generation` and the design it was solved for solves like `design` (a generation reused
+/// for a different design is then rejected).
 fn local_cache_matching(design: &Design, generation: u64) -> Option<Vec<SolvedTier>> {
-    LOCAL_SOLVE_CACHE.with(|cell| {
-        let cached = cell.borrow();
-        let (cached_generation, solved) = cached.as_ref()?;
-        (*cached_generation == generation)
-            .then(|| solve_matches_design(Some(solved.as_slice()), design))?
+    LOCAL_SOLVE_CACHE.with(|cached| {
+        let (cached_generation, solved_for, solved) = cached.as_ref()?;
+        (*cached_generation == generation).then(|| {
+            solve_matches_design(Some(solved.as_slice()), Some(solved_for.as_ref()), design)
+        })?
     })
 }
 
@@ -173,90 +186,153 @@ fn local_cache_matching(design: &Design, generation: u64) -> Option<Vec<SolvedTi
 /// under clippy's `type_complexity` lint.
 type SolveContinuation = Box<dyn FnOnce(&MainWindow, Result<Vec<SolvedTier>, SolveFailure>)>;
 
-/// How many times a displaced request is re-issued before its caller is told
-/// [`SolveFailure::Superseded`]. The [`SolveLane`] keeps the worker to one request at
-/// a time, so a displacement should not occur at all; this bounds the recovery if it
-/// ever does.
-const SUPERSEDED_REISSUES: u8 = 2;
-
 /// One submitted solve awaiting its result.
 struct PendingSolve {
-    /// The design to (re-)submit.
+    /// The design to submit.
     design: Arc<Design>,
     /// Runs exactly once with the final outcome.
     on_done: SolveContinuation,
-    /// Re-issues left if the worker reports this request displaced.
-    reissues_left: u8,
+    /// Builds the request's kind when the lane hands it to the worker. A plain function, so the
+    /// kind (and with it a test-only fault) travels with the request
+    /// and no flag is kept anywhere.
+    make_kind: fn() -> SolveKind,
+}
+
+/// The kind every write-time solve uses.
+const fn full_solve_kind() -> SolveKind {
+    SolveKind::Full
+}
+
+crate::gui::window_local::window_local! {
+    /// This module's [`SolveService`] worker, created on first use ([`ensure_solve_service`])
+    /// and kept for the life of the window.
+    static SOLVE_SERVICE: Option<SolveService>, holds: |_| false;
+    /// Submitted solves, keyed by the `generation` that `SolveRequest` and its result echo
+    /// back. The key is opaque here: it is only a continuation key.
+    static PENDING_SOLVES: HashMap<u64, PendingSolve>, holds: |list| !list.is_empty();
+    /// Which pending keys wait for the worker and which one is on it.
+    static SOLVE_LANE: SolveLane, holds: |_| false;
+    /// The window [`SOLVE_SERVICE`] reports to (see [`ensure_solve_service`]).
+    static SOLVE_OWNER: Option<slint::Weak<MainWindow>>, holds: |_| false;
 }
 
 thread_local! {
-    /// This module's [`SolveService`] worker, created on first use ([`ensure_solve_service`])
-    /// and kept for the life of the window.
-    static SOLVE_SERVICE: RefCell<Option<SolveService>> = const { RefCell::new(None) };
-    /// Submitted solves, keyed by the `generation` that `SolveRequest` and its result echo
-    /// back. The key is opaque here: it is only a continuation key.
-    static PENDING_SOLVES: RefCell<HashMap<u64, PendingSolve>> = RefCell::new(HashMap::new());
-    /// Which pending keys wait for the worker and which one is on it.
-    static SOLVE_LANE: RefCell<SolveLane> = RefCell::new(SolveLane::default());
     static NEXT_SOLVE_KEY: Cell<u64> = const { Cell::new(0) };
-    /// The window [`SOLVE_SERVICE`] reports to (see [`ensure_solve_service`]).
-    static SOLVE_OWNER: RefCell<Option<slint::Weak<MainWindow>>> = const { RefCell::new(None) };
 }
 
 /// Lets go of the solve worker, the waiting continuations (each may close over a save's
 /// context, which holds the design library handle), the lane and the solve cache a previous
 /// main window left behind. See `gui::window_release`.
 pub(super) fn release_window_state() {
-    let service = SOLVE_SERVICE.with(|cell| cell.borrow_mut().take());
-    let pending = PENDING_SOLVES.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    SOLVE_LANE.with(|lane| *lane.borrow_mut() = SolveLane::default());
-    SOLVE_OWNER.with(|owner| *owner.borrow_mut() = None);
-    LOCAL_SOLVE_CACHE.with(|cell| *cell.borrow_mut() = None);
-    // Dropped with every cell released: a continuation's drop may touch other thread-locals.
-    drop(pending);
+    let service = SOLVE_SERVICE.take();
+    let pending = PENDING_SOLVES.take();
+    drop(SOLVE_LANE.take());
+    let owner = SOLVE_OWNER.take();
+    drop(LOCAL_SOLVE_CACHE.take());
     drop(service);
-}
-
-/// Names this module's holder in `out` while it is still set. See
-/// `gui::window_release::live_holders`.
-#[cfg(feature = "ui-harness")]
-pub(super) fn note_holders(out: &mut Vec<&'static str>) {
-    if PENDING_SOLVES.with(|cell| !cell.borrow().is_empty()) {
-        out.push("editor::native_io::solve PENDING_SOLVES (continuations)");
+    // Clear the solve state before calling continuations, which may touch window holders.
+    let ui = owner.and_then(|owner| owner.upgrade());
+    for (_, on_done, outcome) in closing_notices(pending) {
+        if let Some(ui) = ui.as_ref() {
+            #[cfg(feature = "ui-harness")]
+            crate::harness_support::note_closing_notice();
+            on_done(ui, outcome);
+        }
     }
 }
 
-/// Hands the worker the next queued request, if it is idle.
-fn dispatch_next_solve() {
+/// One waiting continuation with its key and the failure it is told when the window closes.
+type ClosingNotice = (
+    u64,
+    SolveContinuation,
+    Result<Vec<SolvedTier>, SolveFailure>,
+);
+
+/// The window-free half of [`release_window_state`]: every waiting
+/// continuation paired with the failure it is told, oldest key first, so the order is the same
+/// on every run.
+fn closing_notices(pending: HashMap<u64, PendingSolve>) -> Vec<ClosingNotice> {
+    let mut notices: Vec<_> = pending
+        .into_iter()
+        .map(|(key, waiting)| (key, waiting.on_done, Err(SolveFailure::WindowClosed)))
+        .collect();
+    notices.sort_by_key(|(key, _, _)| *key);
+    notices
+}
+
+/// Submits a request that panics on the worker, then reports what the waiting caller was told
+/// (the UI harness's "after a solver panic a subsequent save and export succeed"). The fault
+/// travels in the request's own kind; the worker, the lane and the cache are the production
+/// ones, so a later save or export shows whether they survived.
+///
+/// Returns `false` when the editor has no live design to solve.
+#[cfg(feature = "ui-harness")]
+pub(in crate::gui::editor) fn harness_submit_panicking_solve(
+    ui: &MainWindow,
+    done: impl FnOnce(String) + 'static,
+) -> bool {
+    let Some(design) = super::LIVE_EDITOR_STATE.with(|cell| {
+        let state = cell.as_ref()?.try_borrow().ok()?;
+        Some(Arc::new(state.design.clone()))
+    }) else {
+        return false;
+    };
+    submit_solve(
+        ui,
+        design,
+        || SolveKind::PanicForTest,
+        move |_ui, result| {
+            done(match result {
+                Ok(_) => "solved".to_string(),
+                Err(failure) => failure.to_string(),
+            });
+        },
+    );
+    true
+}
+
+/// What a continuation still waiting for a solve is told when its window is released.
+pub(super) const WINDOW_CLOSED_MESSAGE: &str = "The window was closed before the solve finished.";
+
+/// Hands the worker the next queued request, if it is idle. A request whose worker cannot be
+/// started is ended, and the next one is tried.
+fn dispatch_next_solve(ui: &MainWindow) {
     loop {
-        let Some(key) = SOLVE_LANE.with(|lane| lane.borrow_mut().start_next()) else {
+        let Some(key) = SOLVE_LANE.with_mut(SolveLane::start_next) else {
             return;
         };
-        let design = PENDING_SOLVES.with(|pending| {
+        let request = PENDING_SOLVES.with(|pending| {
             pending
-                .borrow()
                 .get(&key)
-                .map(|entry| Arc::clone(&entry.design))
+                .map(|entry| (Arc::clone(&entry.design), entry.make_kind))
         });
-        if let Some(design) = design {
-            SOLVE_SERVICE.with(|cell| {
-                if let Some(service) = cell.borrow().as_ref() {
-                    service.submit(SolveRequest {
-                        design,
-                        generation: key,
-                        kind: SolveKind::Full,
-                    });
-                }
+        if let Some((design, make_kind)) = request {
+            // The borrow of the service ends before the refusal is told.
+            let refused = SOLVE_SERVICE.with(|service| {
+                service.as_ref().and_then(|service| {
+                    service
+                        .submit(SolveRequest {
+                            design,
+                            generation: key,
+                            kind: make_kind(),
+                        })
+                        .err()
+                })
             });
-            return;
+            let Some(error) = refused else {
+                return;
+            };
+            SOLVE_LANE.with_mut(|lane| lane.finish(key));
+            refuse_solve(ui, key, &error);
+            continue;
         }
         // The continuation is gone (already delivered): free the worker's slot and
         // look at the next key.
-        SOLVE_LANE.with(|lane| lane.borrow_mut().finish(key));
+        SOLVE_LANE.with_mut(|lane| lane.finish(key));
     }
 }
 
-/// Creates [`SOLVE_SERVICE`]'s worker the first time this module ever needs one.
+/// Keeps the lazy solve service for the current window.
 ///
 /// The worker reports back through a weak handle to the window it was created for. When that
 /// window is gone (a second main window in the same thread, as the UI harness builds one per
@@ -264,53 +340,52 @@ fn dispatch_next_solve() {
 /// swallow every later result, so they are dropped and the worker is created again.
 fn ensure_solve_service(ui: &MainWindow) {
     let owner_alive = SOLVE_OWNER.with(|owner| {
-        owner
-            .borrow()
-            .as_ref()
+        owner.as_ref()
             .is_some_and(|weak| weak.upgrade().is_some())
     });
     if !owner_alive {
-        SOLVE_SERVICE.with(|cell| *cell.borrow_mut() = None);
-        PENDING_SOLVES.with(|pending| pending.borrow_mut().clear());
-        SOLVE_LANE.with(|lane| *lane.borrow_mut() = SolveLane::default());
-        SOLVE_OWNER.with(|owner| *owner.borrow_mut() = Some(ui.as_weak()));
+        SOLVE_SERVICE.set(None);
+        drop(PENDING_SOLVES.take());
+        SOLVE_LANE.set(SolveLane::default());
+        SOLVE_OWNER.set(Some(ui.as_weak()));
     }
-    SOLVE_SERVICE.with(|cell| {
-        if cell.borrow().is_some() {
+    SOLVE_SERVICE.with_mut(|service| {
+        service.get_or_insert_with(|| {
+            SolveService::new(
+                ui.as_weak(),
+                // These paths show no progress.
+                |_ui, _progress| {},
+                |ui, result| {
+                    #[cfg(feature = "ui-harness")]
+                    crate::harness_support::note_write_solve_answer();
+                    let key = result.generation;
+                    SOLVE_LANE.with_mut(|lane| lane.finish(key));
+                    let Some(pending) = PENDING_SOLVES.with_mut(|pending| pending.remove(&key))
+                    else {
+                        // Already delivered, or this module never submitted it.
+                        dispatch_next_solve(ui);
+                        return;
+                    };
+                    let outcome = classify_solve_result(result.outcome);
+                    // The worker is idle again: start the next queued request before the
+                    // continuation runs, which may itself submit more.
+                    dispatch_next_solve(ui);
+                    (pending.on_done)(ui, outcome);
+                },
+            )
+        });
+    });
+}
+
+/// Ends the waiting request `key` because no solve worker could be started. Never inline, and
+/// the caller words the message.
+fn refuse_solve(ui: &MainWindow, key: u64, error: &std::io::Error) {
+    let sentence = refusal_sentence("The design could not be solved", error);
+    let _ = ui.as_weak().upgrade_in_event_loop(move |ui| {
+        let Some(waiting) = PENDING_SOLVES.with_mut(|pending| pending.remove(&key)) else {
             return;
-        }
-        let service = SolveService::new(
-            ui.as_weak(),
-            // These paths show no progress.
-            |_ui, _progress| {},
-            |ui, result| {
-                let key = result.generation;
-                SOLVE_LANE.with(|lane| lane.borrow_mut().finish(key));
-                let Some(mut pending) = PENDING_SOLVES.with(|c| c.borrow_mut().remove(&key)) else {
-                    // Already delivered, or this module never submitted it.
-                    dispatch_next_solve();
-                    return;
-                };
-                // A displaced request is still delivered (see
-                // `solve_service::SolveResult::superseded`) so this `remove` always
-                // runs and the continuation is never stranded. Its `outcome` describes
-                // a request that is no longer the newest, so it is never trusted;
-                // the request is re-issued instead of surfaced as a geometry problem.
-                let outcome = classify_solve_result(result.superseded, result.outcome);
-                if matches!(outcome, Err(SolveFailure::Superseded)) && pending.reissues_left > 0 {
-                    pending.reissues_left -= 1;
-                    PENDING_SOLVES.with(|c| c.borrow_mut().insert(key, pending));
-                    SOLVE_LANE.with(|lane| lane.borrow_mut().requeue_front(key));
-                    dispatch_next_solve();
-                    return;
-                }
-                // The worker is idle again: start the next queued request before the
-                // continuation runs, which may itself submit more.
-                dispatch_next_solve();
-                (pending.on_done)(ui, outcome);
-            },
-        );
-        *cell.borrow_mut() = Some(service);
+        };
+        (waiting.on_done)(&ui, Err(SolveFailure::NotStarted(sentence)));
     });
 }
 
@@ -323,31 +398,54 @@ fn submit_full_solve(
     design: Arc<Design>,
     on_done: impl FnOnce(&MainWindow, Result<Vec<SolvedTier>, SolveFailure>) + 'static,
 ) {
+    submit_solve(ui, design, full_solve_kind, on_done);
+}
+
+/// [`submit_full_solve`] with the request's kind chosen by the caller.
+fn submit_solve(
+    ui: &MainWindow,
+    design: Arc<Design>,
+    make_kind: fn() -> SolveKind,
+    on_done: impl FnOnce(&MainWindow, Result<Vec<SolvedTier>, SolveFailure>) + 'static,
+) {
     ensure_solve_service(ui);
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::note_solve_entry(crate::harness_support::SolveEntry::WriteTime);
     let key = NEXT_SOLVE_KEY.with(|c| {
         let key = c.get();
         c.set(key + 1);
         key
     });
-    PENDING_SOLVES.with(|cell| {
-        cell.borrow_mut().insert(
+    PENDING_SOLVES.with_mut(|pending| {
+        pending.insert(
             key,
             PendingSolve {
                 design,
                 on_done: Box::new(on_done),
-                reissues_left: SUPERSEDED_REISSUES,
+                make_kind,
             },
         );
     });
-    SOLVE_LANE.with(|lane| lane.borrow_mut().enqueue(key));
-    dispatch_next_solve();
+    SOLVE_LANE.with_mut(|lane| lane.enqueue(key));
+    dispatch_next_solve(ui);
+}
+
+/// Solves an uncommitted proposal without using or publishing live design caches.
+pub(in crate::gui::editor) fn solve_proposal_then(
+    ui: &MainWindow,
+    design: Arc<Design>,
+    then: impl FnOnce(&MainWindow, Arc<Design>, Result<Vec<SolvedTier>, SolveFailure>) + 'static,
+) {
+    submit_full_solve(ui, Arc::clone(&design), move |ui, result| {
+        then(ui, design, result);
+    });
 }
 
 /// Resolves a design's solve from the shared cache when it matches, else from a background
 /// solve. `then` runs exactly once, on the UI thread, with `design` handed back alongside the
 /// result. It never runs inline with a background solve.
 ///
-/// Used by `callbacks::retarget_actions::setup_snapshot_callbacks`.
+/// Used by Edit as Text (`gui::editor::raw_text`).
 pub(in crate::gui::editor) fn resolve_solved_then(
     ui: &MainWindow,
     design: Arc<Design>,
@@ -383,8 +481,11 @@ pub(in crate::gui::editor) fn resolve_solve_at(
     let for_submit = Arc::clone(&design);
     submit_full_solve(ui, for_submit, move |ui, result| {
         if let Ok(solved) = &result {
-            LOCAL_SOLVE_CACHE.with(|cell| *cell.borrow_mut() = Some((generation, solved.clone())));
+            LOCAL_SOLVE_CACHE.set(Some((generation, Arc::clone(&design), solved.clone())));
         }
         then(ui, design, result);
     });
 }
+
+#[cfg(test)]
+mod tests;

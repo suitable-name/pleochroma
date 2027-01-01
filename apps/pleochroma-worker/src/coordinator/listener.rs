@@ -6,29 +6,36 @@
 //! `RenderCapability`, the full build-compatibility gate, then `WELCOME.registration =
 //! Some(worker_id)` and the connection moves into the [`Registry`].
 
-use super::registry::{Registry, WorkerInfo};
+use super::registry::{MAX_REPORTED_BATCH_CREDITS, Registry, WorkerInfo};
 use crate::{
+    blocks::{
+        accept_loop::{self, AcceptEnv, AcceptTiming, Acceptor, start_connection_thread},
+        thread_start::{SystemThreads, ThreadStarter},
+    },
     control::{
         shutdown::{ConnectionSet, Latch, ListenerStop},
-        table::ConnectionTable,
+        table::{ConnectionTable, TrackedConnection},
     },
-    serve::{self, Auth, ConnectionLimiter, ConnectionSlot, HelloCheck, TlsStream, accept_tls},
+    serve::{
+        self, Auth, ConnectionLimiter, ConnectionSlot, HelloCheck, SlotClass, SlotRefusal,
+        TlsStream, accept_tls,
+    },
 };
 use pleochroma_net::{
     handshake,
-    messages::{NetError, PeerRole, Welcome, WorkerRegistration, negotiate},
+    messages::{
+        Backend, ErrorMsg, NetError, PeerRole, RenderCapability, Welcome, WorkerRegistration,
+        error_codes, negotiate,
+    },
 };
 use std::{
-    net::{SocketAddr, TcpListener},
+    net::{SocketAddr, TcpStream},
     sync::Arc,
-    thread,
-    time::Duration,
 };
 
-/// How often a joined computer's table entry checks that the computer is still registered.
-const TABLE_GUARD_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Everything the worker port needs, gathered by `crate::serve::start`.
+/// Everything the worker port needs, gathered by `crate::serve::start`. Cloneable, so the port
+/// can be closed and opened again while the coordinator runs.
+#[derive(Clone)]
 pub struct WorkerListenerConfig {
     /// Where to listen (default: the viewer host, port 7880).
     pub bind_addr: SocketAddr,
@@ -38,6 +45,9 @@ pub struct WorkerListenerConfig {
     pub auth: Auth,
     /// The worker port's own `--max-connections` cap (separate from the viewers').
     pub limiter: ConnectionLimiter,
+    /// The admission of connections that have not authenticated yet (per source, then in
+    /// flight altogether), held from accept until the worker's certificate is checked.
+    pub pre_auth: serve::PreAuthGate,
     /// `--max-connections`, for the refusal message.
     pub max_connections: usize,
     /// Where joined workers are registered.
@@ -72,7 +82,20 @@ pub struct WorkerListener {
 ///
 /// A human-readable message if the bind fails.
 pub fn spawn_worker_listener(config: WorkerListenerConfig) -> Result<WorkerListener, String> {
-    let listener = TcpListener::bind(config.bind_addr)
+    spawn_worker_listener_with(&SystemThreads, config)
+}
+
+/// [`spawn_worker_listener`] with the step that starts the accept thread given. A refused start
+/// closes the bound port again before the error is returned.
+///
+/// # Errors
+///
+/// As [`spawn_worker_listener`], and a message when `starter` refuses the thread.
+pub fn spawn_worker_listener_with(
+    starter: &impl ThreadStarter,
+    config: WorkerListenerConfig,
+) -> Result<WorkerListener, String> {
+    let listener = serve::bind_listener(config.bind_addr)
         .map_err(|e| format!("failed to bind the worker port {}: {e}", config.bind_addr))?;
     let bound = listener
         .local_addr()
@@ -81,50 +104,68 @@ pub fn spawn_worker_listener(config: WorkerListenerConfig) -> Result<WorkerListe
         "pleochroma-worker serve: worker port on {bound} (`pleochroma-worker join {bound}`; worker certificates only)"
     );
     let config = Arc::new(config);
-    // Caps unauthenticated connections: the slot is taken at accept and held until
-    // `accept_worker` returns, independent of the post-TLS `config.limiter`.
-    let handshake_limiter = ConnectionLimiter::new(
-        config
-            .max_connections
-            .saturating_mul(serve::PRE_AUTH_HANDSHAKE_MULTIPLIER),
-    );
-    let stop = ListenerStop::new(bound);
+    let stop = ListenerStop::new();
     let loop_stop = stop.clone();
     let exited = Latch::new();
     let exit_guard = exited.exit_guard();
     let connections = ConnectionSet::new();
     let loop_connections = connections.clone();
-    thread::spawn(move || {
-        let _exit = exit_guard;
-        for incoming in listener.incoming() {
-            // Right after the accept, before the stream is looked at: the wake-up
-            // connection of `ListenerStop::stop` is dropped here.
-            if loop_stop.is_stopped() {
-                return;
-            }
-            match incoming {
-                Ok(stream) => {
+    starter
+        .start("worker-accept", move || {
+            let _exit = exit_guard;
+            // The stop is read between two polls of the listener and right after every accept,
+            // before the stream is looked at.
+            run_worker_loop(
+                &listener,
+                &|| loop_stop.is_stopped(),
+                &AcceptTiming::default(),
+                &AcceptEnv::system(),
+                |stream| {
                     let peer = stream.peer_addr().ok();
                     serve::tune_accepted_socket(&stream, peer);
                     serve::apply_handshake_timeout(&stream, peer);
-                    let Ok(handshake_slot) = handshake_limiter.try_acquire() else {
-                        tracing::warn!(
-                            "worker connection {peer:?}: refusing -- too many unauthenticated connections"
-                        );
-                        continue;
+                    // Caps connections that have not authenticated: the slots are taken at accept
+                    // and held until the certificate is checked, independent of the post-TLS
+                    // `config.limiter`.
+                    let handshake_slot = match config.pre_auth.admit(peer) {
+                        Ok(slots) => slots,
+                        Err(refusal) => {
+                            serve::pre_auth_refusals().note(
+                                peer,
+                                "worker port refusing",
+                                &refusal.to_string(),
+                            );
+                            return;
+                        }
                     };
-                    let tracked = loop_connections.register(&stream);
+                    let label = peer.map_or_else(|| "unknown".to_owned(), |peer| peer.to_string());
+                    // A connection shutdown could not close is not served (no handle to track it,
+                    // or the port is already shutting down): the step all ports share.
+                    let Some(tracked) = accept_loop::track_connection(
+                        &loop_connections,
+                        &stream,
+                        ("worker port", &label),
+                    ) else {
+                        return;
+                    };
                     let config = Arc::clone(&config);
-                    thread::spawn(move || {
-                        let _handshake_slot = handshake_slot;
-                        let _tracked = tracked;
-                        accept_worker(stream, peer, &config);
-                    });
-                }
-                Err(e) => tracing::warn!("worker port accept error: {e}"),
-            }
-        }
-    });
+                    start_connection_thread(
+                        &SystemThreads,
+                        "worker-connection",
+                        &label,
+                        move || {
+                            let _handshake_slot = handshake_slot;
+                            let _tracked = tracked;
+                            accept_worker(stream, peer, &config);
+                        },
+                    );
+                },
+            );
+            // Closed here, before `_exit` raises the latch: whoever waits for the loop's end
+            // (shutdown) may reuse or probe the port at once.
+            drop(listener);
+        })
+        .map_err(|e| format!("could not start the worker port thread: {e}"))?;
     Ok(WorkerListener {
         addr: bound,
         stop,
@@ -133,27 +174,99 @@ pub fn spawn_worker_listener(config: WorkerListenerConfig) -> Result<WorkerListe
     })
 }
 
+/// The worker port's accept loop with its stop signal, timing, environment and serve step as
+/// parameters (the program passes the system environment; a test passes a failing accept source,
+/// a clock and a sleeper of its own).
+fn run_worker_loop<A: Acceptor<Conn = TcpStream>>(
+    listener: &A,
+    stop: &dyn Fn() -> bool,
+    timing: &AcceptTiming,
+    env: &AcceptEnv<'_>,
+    serve: impl FnMut(TcpStream),
+) {
+    accept_loop::run_accept_loop("worker port", listener, stop, timing, env, serve);
+}
+
 /// TLS (role + allowlist), the connection cap, then [`register_worker`].
 fn accept_worker(
     stream: std::net::TcpStream,
     peer: Option<SocketAddr>,
     config: &WorkerListenerConfig,
 ) {
-    // A second handle to the socket: the table's kill switch for this connection.
-    let kill_switch = stream.try_clone().ok();
+    accept_worker_with(stream, peer, config, &|| {});
+}
+
+/// [`accept_worker`] with a step run right before the allowlist is read again, after the
+/// connection is in the table: a test revokes the certificate there, as a revocation that arrives
+/// between the TLS accept and the join does.
+fn accept_worker_with(
+    stream: std::net::TcpStream,
+    peer: Option<SocketAddr>,
+    config: &WorkerListenerConfig,
+    before_recheck: &dyn Fn(),
+) {
     let Some((mut tls, cert_role)) = accept_tls(stream, &config.tls_config, &config.auth, peer)
     else {
         return; // accept_tls already logged why
     };
+    // A certificate of another role (on its own list: `accept_tls` dropped the others) is
+    // refused now, before it takes a worker slot and before its `HELLO` is read.
+    if cert_role != PeerRole::Worker {
+        serve::refuse_wrong_certificate_role(
+            &mut tls,
+            &crate::serve::ConnectionTimeouts::default().standing_replies(),
+            peer,
+            cert_role,
+            PeerRole::Worker,
+        );
+        return;
+    }
+    // A second handle to the socket: the table's kill switch for this connection. Made only
+    // now, so a connection that has not authenticated holds no extra descriptor.
+    let kill_switch = tls.sock.try_clone().ok();
     let certificate = tls
         .conn
         .peer_certificates()
         .and_then(<[_]>::first)
         .map(|c| c.clone().into_owned());
-    let slot = match config.limiter.try_acquire() {
+    // In the table (pending: closable, not listed) from here on, before the allowlist is
+    // read again and before the handshake: a revocation that sweeps the table at any moment
+    // after this line finds the connection and closes it.
+    let tracked = certificate.as_ref().map(|certificate| {
+        track_before_join(&config.table, certificate, cert_role, peer, kill_switch)
+    });
+    before_recheck();
+    // The "accept any certificate" switch may have been turned off since `accept_tls` read it.
+    // The connection is in the table by now, so a change after this check finds it (the
+    // switch's sweep ends it); a change before it is seen here.
+    if let Some(certificate) = &certificate
+        && let Err(reason) = config
+            .auth
+            .admit(&pleochroma_net::tls::fingerprint(certificate))
+    {
+        tracing::warn!("worker connection {peer:?}: {reason}");
+        return;
+    }
+    let slot = match acquire_worker_slot(&config.limiter, certificate.as_ref()) {
         Ok(slot) => slot,
-        Err(active) => {
-            serve::refuse_for_capacity(&mut tls, peer, active, config.max_connections);
+        Err(SlotRefusal::AtCapacity(active)) => {
+            serve::refuse_for_capacity(
+                &mut tls,
+                &crate::serve::ConnectionTimeouts::default().standing_replies(),
+                peer,
+                active,
+                config.max_connections,
+            );
+            return;
+        }
+        Err(SlotRefusal::CertificateCap { held, cap }) => {
+            serve::refuse_for_certificate_cap(
+                &mut tls,
+                &crate::serve::ConnectionTimeouts::default().standing_replies(),
+                peer,
+                held,
+                cap,
+            );
             return;
         }
     };
@@ -167,13 +280,11 @@ fn accept_worker(
                 capacity.threads,
                 capacity.gpus
             );
-            // Listed in the table once it has joined (a refused connection never shows).
-            if let Some(certificate) = certificate {
-                let tracked =
-                    config
-                        .table
-                        .register_certificate(&certificate, cert_role, peer, kill_switch);
-                keep_listed_while_joined(tracked, Arc::clone(&config.registry), worker_id);
+            // Listed in the table once it has joined (a refused connection never shows); the
+            // registry's entry owns the listing: it goes when the entry does.
+            if let Some(tracked) = tracked {
+                tracked.list_now();
+                config.registry.attach_listing(worker_id, tracked);
             }
         }
         Ok(None) => {} // refused; already logged
@@ -181,32 +292,46 @@ fn accept_worker(
     }
 }
 
-/// Keeps `tracked` (the worker's entry in the connection table) alive for as long as
-/// `worker_id` is registered, then drops it, which removes the entry and reports the device as
-/// disconnected. The registry owns the connection, not this listener, so a small thread
-/// watches for the registry entry to go (a dropped worker, a disconnect or the shutdown).
-fn keep_listed_while_joined(
-    tracked: crate::control::table::TrackedConnection,
-    registry: Arc<Registry>,
-    worker_id: u32,
-) {
-    let spawned = thread::Builder::new()
-        .name("worker-table-guard".to_owned())
-        .spawn(move || {
-            let _tracked = tracked;
-            while registry
-                .workers()
-                .iter()
-                .any(|(info, _)| info.worker_id == worker_id)
-            {
-                thread::sleep(TABLE_GUARD_INTERVAL);
-            }
-        });
-    if let Err(error) = spawned {
-        // The closure (and with it the entry) is dropped: the worker still works, it is only
-        // not listed.
-        tracing::warn!("worker port: the connection list could not follow a worker ({error})");
-    }
+/// The worker port's connection slot, counted under the worker's certificate so that one
+/// certificate cannot take every slot (the same per-certificate cap as the viewer port). The
+/// worker port keeps no slots back for administration.
+fn acquire_worker_slot(
+    limiter: &ConnectionLimiter,
+    certificate: Option<&rustls::pki_types::CertificateDer<'static>>,
+) -> Result<ConnectionSlot, SlotRefusal> {
+    let Some(certificate) = certificate else {
+        return limiter.try_acquire().map_err(SlotRefusal::AtCapacity);
+    };
+    limiter.try_acquire_for(
+        &pleochroma_net::tls::fingerprint(certificate),
+        SlotClass::Worker,
+    )
+}
+
+/// Puts a connection that finished TLS into `table` as a pending entry: it can be killed (a
+/// revocation closes it through `kill_switch`) but is neither listed nor announced until
+/// [`TrackedConnection::list_now`] runs once the worker has joined.
+fn track_before_join(
+    table: &ConnectionTable,
+    certificate: &rustls::pki_types::CertificateDer<'_>,
+    cert_role: PeerRole,
+    peer: Option<SocketAddr>,
+    kill_switch: Option<std::net::TcpStream>,
+) -> TrackedConnection {
+    table.register_certificate_pending(certificate, cert_role, peer, kill_switch)
+}
+
+/// The refusal of a `HELLO` whose capability is a coordinator's own backend: a worker port serves
+/// render workers, and a peer that reports `Backend::Coordinator` would set the counts every
+/// viewer is told. `None` for every other backend.
+fn refuse_coordinator_backend(capability: &RenderCapability) -> Option<ErrorMsg> {
+    matches!(capability.backend, Backend::Coordinator { .. }).then(|| ErrorMsg {
+        code: error_codes::ROLE_REFUSED,
+        message: "refusing to pair: the worker port takes render workers, and a coordinator's \
+                  backend is not one"
+            .to_owned(),
+        request_id: None,
+    })
 }
 
 /// The worker port's `HELLO`/`WELCOME`: role gate (worker `HELLO` and worker
@@ -224,22 +349,33 @@ fn register_worker(
     connection_slot: ConnectionSlot,
     registry: &Registry,
 ) -> Result<Option<u32>, NetError> {
+    let replies = serve::ConnectionTimeouts::default().standing_replies();
     let hello = match serve::read_and_check_hello(&mut tls, PeerRole::Worker, Some(cert_role))? {
         HelloCheck::Accepted(hello) => hello,
         HelloCheck::Refused(refusal) => {
-            serve::send_refusal(&mut tls, &refusal);
+            serve::send_refusal_to(&mut tls, &replies, peer, &refusal);
             return Ok(None);
         }
     };
     let local_hello = handshake::local_hello();
     if let Err(incompatible) = handshake::verify_compatible(&local_hello, &hello) {
-        serve::refuse_incompatible_handshake(&mut tls, &local_hello, &hello, incompatible);
+        serve::refuse_incompatible_handshake(
+            &mut tls,
+            &replies,
+            &local_hello,
+            &hello,
+            incompatible,
+        );
         return Ok(None);
     }
     let Some(capability) = hello.capability.clone() else {
         // Unreachable: the role gate only accepts a worker HELLO carrying one.
         return Ok(None);
     };
+    if let Some(refusal) = refuse_coordinator_backend(&capability) {
+        serve::send_refusal_to(&mut tls, &replies, peer, &refusal);
+        return Ok(None);
+    }
 
     // The WORKER encodes FRAMEs on this link and the coordinator decodes them; one build
     // runs on both ends, so every encoding the worker can decode it can also encode.
@@ -251,6 +387,12 @@ fn register_worker(
         .peer_certificates()
         .and_then(<[_]>::first)
         .and_then(|der| crate::pki::worker_label_of_certificate(der.as_ref()));
+    // The certificate's fingerprint: the identity of the computer (two can share a label).
+    let fingerprint = tls
+        .conn
+        .peer_certificates()
+        .and_then(<[_]>::first)
+        .map(pleochroma_net::tls::fingerprint);
     let worker_id = registry.allocate_id();
     // A worker connection is not a viewer: nothing to advertise to it (`Welcome::new` sets
     // the zoning bit false). The coordinator still sends zones ahead of a zoned chunk: the
@@ -264,7 +406,7 @@ fn register_worker(
         Some(WorkerRegistration { worker_id }),
         payload_encoding,
     );
-    pleochroma_net::messages::write_message(&mut tls, &welcome)?;
+    replies.message(&mut tls, "worker WELCOME", &welcome)?;
     // The registry (liveness, request execution) sets its own deadlines from here on.
     let _ = tls.sock.set_read_timeout(None);
     let _ = tls.sock.set_write_timeout(None);
@@ -275,11 +417,103 @@ fn register_worker(
             capability,
             peer,
             label,
+            fingerprint,
             payload_encoding,
             source_differs: handshake::source_hashes_differ(&local_hello, &hello),
+            batch_credits: hello.batch_credits.min(MAX_REPORTED_BATCH_CREDITS),
         },
         Box::new(tls),
         Some(connection_slot),
     );
     Ok(Some(worker_id))
+}
+
+#[cfg(test)]
+mod worker_port_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capability(backend: Backend) -> RenderCapability {
+        RenderCapability {
+            backend,
+            max_pixels: 1_000,
+            min_cadence_ms: 100,
+            hdr: false,
+        }
+    }
+
+    /// A connection is in the table, closable, as soon as it is tracked after TLS, before
+    /// any handshake: a revocation sweep that runs then (between the TLS accept and the join)
+    /// closes its socket, while it stays unlisted until `list_now`. Fails if the worker port
+    /// registers the connection only after the join (the sweep would find nothing).
+    #[test]
+    fn a_revocation_between_tls_and_join_closes_the_tracked_connection() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let table = ConnectionTable::silent();
+        let der = rustls::pki_types::CertificateDer::from(vec![7_u8; 8]);
+        let fingerprint = pleochroma_net::tls::fingerprint(&der);
+
+        let tracked = track_before_join(
+            &table,
+            &der,
+            PeerRole::Worker,
+            None,
+            server.try_clone().ok(),
+        );
+        assert!(table.list().is_empty(), "not listed before the join");
+
+        // The revocation: it reaches the pending entry and closes the socket at once.
+        assert_eq!(
+            table.kill(&fingerprint),
+            1,
+            "the sweep finds the connection"
+        );
+        let mut byte = [0_u8; 1];
+        let outcome = server.read(&mut byte);
+        assert!(matches!(outcome, Ok(0) | Err(_)), "{outcome:?}");
+
+        tracked.list_now();
+        assert_eq!(table.list().len(), 1, "listed once it has joined");
+    }
+
+    /// An accept error on the worker port backs off, is logged once per kind (led by the port's
+    /// name) and does not end the loop: the next good connection is served. Fails when the loop
+    /// is a bare `incoming()` again.
+    #[test]
+    fn the_worker_loop_backs_off_logs_once_per_kind_and_keeps_serving() {
+        let stop = ListenerStop::new();
+        crate::blocks::accept_loop::test_double::assert_loop_backs_off_logs_once_per_kind_and_keeps_serving(
+            "worker port",
+            &|| stop.stop(),
+            |source, timing, env, serve| {
+                run_worker_loop(source, &|| stop.is_stopped(), timing, env, serve);
+            },
+        );
+    }
+
+    /// A peer on the worker port may not report a coordinator's backend; a CPU or GPU
+    /// worker is not refused.
+    #[test]
+    fn a_worker_may_not_report_a_coordinator_backend() {
+        let nested = capability(Backend::Coordinator {
+            workers: 1,
+            threads: u32::MAX,
+            gpus: u32::MAX,
+        });
+        let refusal =
+            refuse_coordinator_backend(&nested).expect("a coordinator backend is refused");
+        assert_eq!(refusal.code, error_codes::ROLE_REFUSED);
+        assert!(refuse_coordinator_backend(&capability(Backend::Cpu { threads: 4 })).is_none());
+        assert!(
+            refuse_coordinator_backend(&capability(Backend::Gpu {
+                adapter: "test".to_string()
+            }))
+            .is_none()
+        );
+    }
 }

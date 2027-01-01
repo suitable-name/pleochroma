@@ -15,7 +15,10 @@ fn spec_with(mode: Option<&ColorMode>, rgb: [f32; 3]) -> CustomMaterialSpec {
         dispersion_delta: 0.018,
         birefringence_delta: -0.008,
         absorption_rgb: Some(rgb.map(f64::from)),
-        color_recipe: mode.and_then(try_color_recipe_dto),
+        color_recipe: mode.map(|mode| {
+            try_color_recipe_dto(mode)
+                .unwrap_or_else(|error| panic!("the fixture color mode is not finite: {error}"))
+        }),
         absorption_bands: Vec::new(),
         crystal_system: String::new(),
         optical_character: String::new(),
@@ -49,7 +52,7 @@ fn the_flag_follows_the_recipe_presence() {
 }
 
 /// A zero-band physics recipe is per-millimetre and still gets the 7 mm default width; a
-/// fantasy-colour custom (per model unit) gets the face-up calibration scale `1 / K` while no
+/// fantasy-color custom (per model unit) gets the face-up calibration scale `1 / K` while no
 /// size is set.
 #[test]
 fn a_pure_host_physics_material_takes_the_default_stone_width() {
@@ -152,6 +155,7 @@ fn a_physics_recipe_fills_the_scenes_fluorescence() {
     )
     .expect("builds");
     assert!(diamond.fluorescence().is_empty());
-    let chunk = crate::render::handle_trace_chunk(&glowing, glowing.plane_soa(), 0, 1, 0, 1);
+    let chunk = crate::render::handle_trace_chunk(&glowing, glowing.plane_soa(), 0, 1, 0, 1)
+        .expect("a valid frame");
     assert_eq!(chunk.len(), 16);
 }

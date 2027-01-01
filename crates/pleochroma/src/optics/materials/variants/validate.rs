@@ -1,12 +1,12 @@
 //! Rank and sanity checks of a color variant against the material it is applied to.
 
-use std::fmt;
+use std::{fmt, sync::OnceLock};
 
 use super::{ColorVariant, VariantProvenance};
 use crate::{
     optics::{
         absorption::{AbsorptionBand, AbsorptionTensor, BandShape},
-        materials::{GemMaterial, OpticalCharacter},
+        materials::{GemMaterial, MaterialProblem, OpticalCharacter},
     },
     renderer::buffers::MAX_ABSORPTION_BANDS,
 };
@@ -63,6 +63,8 @@ pub enum VariantProblem {
     /// One band set is empty while another is not: a half-defined tensor. A tensor whose sets are
     /// all empty is a valid colorless variant.
     Empty,
+    /// The variant applied to the host fails material validation.
+    Material(MaterialProblem),
 }
 
 impl fmt::Display for VariantProblem {
@@ -70,26 +72,39 @@ impl fmt::Display for VariantProblem {
         match self {
             Self::NonFinite => f.write_str("a band value is not a finite number"),
             Self::Negative => {
-                f.write_str("a peak is negative, or a centre, width or path is not above zero")
+                f.write_str("a peak is negative, or a center, width or path is not above zero")
             }
             Self::CentreOutOfRange => write!(
                 f,
-                "a band centre lies outside {MIN_BAND_CENTRE_NM} to {MAX_BAND_CENTRE_NM} nm"
+                "a band center lies outside {MIN_BAND_CENTRE_NM} to {MAX_BAND_CENTRE_NM} nm"
             ),
-            Self::WidthTooLarge => f.write_str("a band is wider than the energy of its own centre"),
-            Self::TooManyBands { ray, count } => write!(
+            Self::WidthTooLarge => f.write_str("a band is wider than its own center allows"),
+            Self::TooManyBands { count, .. } => write!(
                 f,
-                "the {ray} has {count} bands, at most {MAX_VARIANT_BANDS} are allowed"
+                "one direction has {count} bands, at most {MAX_VARIANT_BANDS} are allowed"
             ),
-            Self::RankMismatch { host, variant } => {
-                write!(f, "a {variant:?} variant does not fit a {host:?} material")
-            }
-            Self::Empty => f.write_str("one band set is empty while another is not"),
+            Self::RankMismatch { host, variant } => write!(
+                f,
+                "it has {}, and the material needs {}",
+                colors(*variant),
+                colors(*host)
+            ),
+            Self::Empty => f.write_str("one direction has no color while another has one"),
+            Self::Material(problem) => fmt::Display::fmt(problem, f),
         }
     }
 }
 
 impl std::error::Error for VariantProblem {}
+
+/// The colors a tensor of `rank` has, in the words of the Material Reference.
+const fn colors(rank: TensorRank) -> &'static str {
+    match rank {
+        TensorRank::Isotropic => "one color for every direction",
+        TensorRank::Uniaxial => "two colors, along and across the axis",
+        TensorRank::Biaxial => "three colors, one for each axis",
+    }
+}
 
 /// The host's absorption rank: [`TensorRank::Isotropic`] for [`OpticalCharacter::Isotropic`],
 /// [`TensorRank::Uniaxial`] for the uniaxial characters, [`TensorRank::Biaxial`] for the biaxial
@@ -110,8 +125,8 @@ pub const fn host_rank(host: &GemMaterial) -> TensorRank {
 /// The rank of a tensor: isotropic when it is not pleochroic, biaxial when it has a `beta_ray`,
 /// uniaxial otherwise.
 #[must_use]
-pub const fn tensor_rank(tensor: &AbsorptionTensor) -> TensorRank {
-    if !tensor.is_pleochroic {
+pub fn tensor_rank(tensor: &AbsorptionTensor) -> TensorRank {
+    if !tensor.pleochroic() {
         TensorRank::Isotropic
     } else if tensor.beta_ray.is_some() {
         TensorRank::Biaxial
@@ -174,6 +189,64 @@ pub(super) fn check_band_bounds(band: &AbsorptionBand) -> Result<(), VariantProb
     Ok(())
 }
 
+/// Whether two bands have the same centre, width and shape, bit for bit. The peak may differ: a
+/// copy of a per-model-unit color is converted to per millimetre, which scales the peaks only.
+fn same_band(a: &AbsorptionBand, b: &AbsorptionBand) -> bool {
+    a.center_nm.to_bits() == b.center_nm.to_bits()
+        && a.width_nm.to_bits() == b.width_nm.to_bits()
+        && a.shape == b.shape
+}
+
+/// The bands of `tensors` that break the limits of [`check_band_bounds`], each once
+/// ([`same_band`]), in the order found.
+pub(super) fn bands_outside_bounds<'a>(
+    tensors: impl Iterator<Item = &'a AbsorptionTensor>,
+) -> Vec<AbsorptionBand> {
+    let mut found: Vec<AbsorptionBand> = Vec::new();
+    for tensor in tensors {
+        let outside = named_sets(tensor)
+            .into_iter()
+            .flat_map(|(_, bands)| bands.iter())
+            .filter(|band| check_band_bounds(band).is_err());
+        for band in outside {
+            if !found.iter().any(|kept| same_band(kept, band)) {
+                found.push(*band);
+            }
+        }
+    }
+    found
+}
+
+/// The shipped bands outside the limits: of the built-in materials' own tensors and of the data
+/// files' entries (the rows marked `stand_in` that break a limit). Built at the first call.
+pub(super) fn shipped_outside_bounds() -> &'static [AbsorptionBand] {
+    static BANDS: OnceLock<Vec<AbsorptionBand>> = OnceLock::new();
+    BANDS.get_or_init(|| {
+        let own = GemMaterial::built_in()
+            .iter()
+            .map(|material| &material.absorption);
+        let entries = super::data::file_entries()
+            .iter()
+            .map(|entry| &entry.absorption);
+        bands_outside_bounds(own.chain(entries))
+    })
+}
+
+/// The limits for a band of a `User` variant: [`check_band_bounds`], but a band that ships with
+/// the program outside those limits is accepted wherever it is found.
+pub(super) fn check_user_band(band: &AbsorptionBand) -> Result<(), VariantProblem> {
+    match check_band_bounds(band) {
+        Err(_)
+            if shipped_outside_bounds()
+                .iter()
+                .any(|kept| same_band(kept, band)) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// Checks the numbers and the band counts of a tensor (everything but the rank).
 fn validate_tensor(tensor: &AbsorptionTensor) -> Result<(), VariantProblem> {
     let sets = named_sets(tensor);
@@ -194,7 +267,7 @@ fn validate_tensor(tensor: &AbsorptionTensor) -> Result<(), VariantProblem> {
     }
     let any_empty = sets.iter().any(|(_, bands)| bands.is_empty());
     let any_filled = sets.iter().any(|(_, bands)| !bands.is_empty());
-    if any_empty && any_filled {
+    if tensor.beta_ray.is_none() && any_empty && any_filled {
         return Err(VariantProblem::Empty);
     }
     Ok(())
@@ -212,21 +285,23 @@ impl ColorVariant {
     /// Default exception of the rank rule applies only to the Material Default OF `host`
     /// (`material` equal to the host's name, ASCII case ignored).
     ///
+    /// The band bounds (centre within [`MIN_BAND_CENTRE_NM`] to [`MAX_BAND_CENTRE_NM`], sigma
+    /// below the energy of the centre) apply to a [`VariantProvenance::User`] variant. A built-in
+    /// entry is held to them when its data file is parsed, where a band marked `stand_in` is
+    /// exempt; the Material Default is the material's own tensor. A band that ships with the
+    /// program outside the bounds is accepted in a `User` variant too (same centre, width and
+    /// shape, bit for bit; the peak is free): a copy or a snapshot of a shipped color carries it.
+    ///
     /// # Errors
     ///
     /// The first [`VariantProblem`] found: the tensor checks (`NonFinite`, `Negative`,
     /// `TooManyBands`, `Empty`), then for a `User` variant the band bounds (`CentreOutOfRange`,
     /// `WidthTooLarge`), then the reference path (`NonFinite`, `Negative`), then `RankMismatch`.
-    ///
-    /// The band bounds (centre within [`MIN_BAND_CENTRE_NM`] to [`MAX_BAND_CENTRE_NM`], sigma
-    /// below the energy of the centre) apply to a [`VariantProvenance::User`] variant. A built-in
-    /// entry is held to them when its data file is parsed, where a band marked `stand_in` is
-    /// exempt; the Material Default is the material's own tensor.
     pub fn validate_for(&self, host: &GemMaterial) -> Result<(), VariantProblem> {
         validate_tensor(&self.absorption)?;
         if matches!(self.provenance, VariantProvenance::User) {
             for (_, bands) in named_sets(&self.absorption) {
-                bands.iter().try_for_each(check_band_bounds)?;
+                bands.iter().try_for_each(check_user_band)?;
             }
         }
         if !self.reference_path_mm.is_finite() {
@@ -242,7 +317,10 @@ impl ColorVariant {
         let material_default = matches!(self.provenance, VariantProvenance::MaterialDefault)
             && self.material.eq_ignore_ascii_case(&host.name);
         if colorless || rank_accepted(host, variant, material_default) {
-            Ok(())
+            host.clone()
+                .with_color_variant(self)
+                .validate()
+                .map_err(VariantProblem::Material)
         } else {
             Err(VariantProblem::RankMismatch {
                 host: host_rank(host),

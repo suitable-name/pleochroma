@@ -3,11 +3,11 @@ import { Theme } from "../../theme.slint";
 import { ExportModel } from "../../models/export.slint";
 import { SettingsModel } from "../../models/settings.slint";
 import { GuideModel } from "../../models/guide.slint";
-import { TipBox } from "../tip_box.slint";
+import { FieldCaption, TipBox } from "../tip_box.slint";
 import { WrappedNote } from "wrapped_note.slint";
 import { AdaptiveSamplingControls } from "adaptive_sampling.slint";
-import { BeamTracingControls } from "beam_tracing.slint";
 import { PathCacheControls } from "path_cache.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One row of the preset list: a check box drawn by hand, built as a real check box for the
 // keyboard (Tab, then Space or Enter) and for a screen reader.
@@ -17,6 +17,9 @@ component PresetRow inherits Rectangle {
     in property <bool> has_env_map;
     in property <bool> enabled: true;
     callback toggled();
+    property <string> export_hint: root.enabled
+        ? "Also render the stone with the " + root.name + " saved lighting. It makes one more file next to the current view."
+        : "Export settings are locked. This lighting keeps its selection.";
 
     height: 26px;
     border-radius: Theme.radius-sm;
@@ -27,21 +30,20 @@ component PresetRow inherits Rectangle {
 
     accessible-role: AccessibleRole.checkbox;
     accessible-label: root.has_env_map ? root.name + ", uses an HDR map" : root.name;
+    accessible-checkable: true;
     accessible-checked: root.checked;
     accessible-enabled: root.enabled;
+    accessible-description: root.export_hint;
     accessible-action-default => {
         if root.enabled {
             root.toggled();
         }
     }
 
-    Tooltip {
-        text: @markdown("Also render the stone with the \{root.name} saved lighting. It makes one more file next to the current view.");
-    }
-
     row_focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.toggled();
                 return accept;
@@ -55,6 +57,7 @@ component PresetRow inherits Rectangle {
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.toggled(); }
     }
+    Tooltip { TooltipText { text: @markdown("\{root.export_hint}"); } }
 
     HorizontalLayout {
         padding-left: 8px;
@@ -122,16 +125,11 @@ export component ExportSamplesAndPresets inherits VerticalLayout {
     // "higher = slower" caption alone understates.
     if ExportModel.engine_index == 0: VerticalLayout {
         spacing: 6px;
-        Rectangle {
-            height: samples_caption.preferred-height;
-            Tooltip { text: @markdown("How many light rays are traced for every pixel of the picture. More rays give a smoother picture and take longer."); }
-            samples_caption := Text {
-                text: "Sample Count (Higher = Slower, Smoother)";
-                font-size: 11px;
-                font-weight: 600;
-                color: Theme.text-secondary;
-                accessible-role: AccessibleRole.text;
-            }
+        FieldCaption {
+            weight: 600;
+            ink: Theme.text-secondary;
+            text: "Sample Count (Higher = Slower, Smoother)";
+            hint: "How many light rays are traced for every pixel of the picture. More rays give a smoother picture and take longer.";
         }
 
         HorizontalLayout {
@@ -147,7 +145,7 @@ export component ExportSamplesAndPresets inherits VerticalLayout {
                 maximum: SettingsModel.export_samples_max_exponent;
                 step: 1;
                 value <=> ExportModel.sample_exponent_raw;
-                enabled: !ExportModel.is_exporting;
+                enabled: !ExportModel.settings_locked;
                 accessible-label: "Samples per Pixel (Each Step Doubles It)";
             }
         }
@@ -168,7 +166,7 @@ export component ExportSamplesAndPresets inherits VerticalLayout {
         adaptive <=> ExportModel.adaptive_sampling;
         target_index <=> ExportModel.target_noise_index;
         ray_traced: ExportModel.engine_index == 1;
-        enabled: !ExportModel.is_exporting;
+        enabled: !ExportModel.settings_locked;
     }
 
     // 3a'. Path Cache -- reuses the stone's light paths; greyed out with Ray-Traced, with the
@@ -179,40 +177,21 @@ export component ExportSamplesAndPresets inherits VerticalLayout {
         path_cache <=> ExportModel.path_cache;
         keep_cache <=> ExportModel.keep_path_cache;
         ray_traced: ExportModel.engine_index == 1;
-        enabled: !ExportModel.is_exporting;
-    }
-
-    // 3a''. Beam Tracing (Faceted Stones): greyed out with Ray-Traced, with the reason. Notes
-    // about a stone that cannot use beams arrive as progress notes (`ExportModel.progress_note`).
-    // Shown only in a build with the beam feature (`SettingsModel.beam_build`) and only when
-    // beams can be used (`ExportModel.beam_available`).
-    if SettingsModel.beam_build && ExportModel.beam_available : BeamTracingControls {
-        beam <=> ExportModel.beam;
-        keep_beams <=> ExportModel.keep_beams;
-        available: ExportModel.beam_available;
-        show_keep: true;
-        keep_available: ExportModel.beam_keep_available;
-        ray_traced: ExportModel.engine_index == 1;
-        enabled: !ExportModel.is_exporting;
+        enabled: !ExportModel.settings_locked;
     }
 
     // 3b. Preset fan-out. Shown only when a saved lighting is marked usable for export (in the
-    // Lighting & Environment tab). Advanced mode only.
+    // Lighting tab). Advanced mode only.
     if GuideModel.shows_advanced() && ExportModel.fanout_presets.length > 0: VerticalLayout {
         spacing: 6px;
-        Rectangle {
-            height: presets_caption.preferred-height;
-            Tooltip { text: @markdown("Render the stone again with other saved lighting. Each ticked lighting makes one more file next to the current view."); }
-            presets_caption := Text {
-                text: "Also Render With Saved Lighting";
-                font-size: 11px;
-                font-weight: 600;
-                color: Theme.text-secondary;
-                accessible-role: AccessibleRole.text;
-            }
+        FieldCaption {
+            weight: 600;
+            ink: Theme.text-secondary;
+            text: "Also Render With Saved Lighting";
+            hint: "Render the stone again with other saved lighting. Each ticked lighting makes one more file next to the current view.";
         }
         WrappedNote {
-            text: "Each checked lighting produces an ADDITIONAL file alongside the current view -- export time multiplies linearly with how many are selected.";
+            text: "Each ticked lighting makes one more picture beside the current view, so the export takes longer with every tick.";
             font-size: 11px;
             color: Theme.text-muted;
             wrap: word-wrap;
@@ -223,7 +202,7 @@ export component ExportSamplesAndPresets inherits VerticalLayout {
             name: preset.name;
             checked: preset.selected;
             has_env_map: preset.has_env_map;
-            enabled: !ExportModel.is_exporting;
+            enabled: !ExportModel.settings_locked;
             toggled => { ExportModel.toggle_preset_selected(idx); }
         }
     }

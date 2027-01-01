@@ -1,65 +1,169 @@
-//! One coordinator window per user and folder.
+//! One coordinator window per data folder.
 //!
-//! The first start binds a loopback port that only this user and folder map to; holding the
-//! port is the lock, and the operating system frees it when the process ends, so a crash leaves
-//! no stale lock behind. A second start finds the first by asking that port, tells it to bring
-//! its window forward (the activate ping), and exits with status 0.
+//! The first start locks the file `instance.lock` in the coordinator's data folder (an exclusive
+//! `File::try_lock`). Holding the lock is being the instance, and the operating system drops it
+//! when the process ends, so a crash leaves no stale lock behind. The lock belongs to the folder,
+//! not to a name: the folder is made absolute and resolved (`canonicalize`) first, so
+//! `--config coordinator.toml` from the folder, the same file by its full path, with a trailing
+//! separator or through a link all lock the same file and are one instance.
 //!
-//! # Naming
+//! # Finding the holder
 //!
-//! The port comes from a hash of the user name and the data folder: [`CANDIDATES`] ports in
-//! the dynamic range, tried in order, so one port taken by an unrelated program does not
-//! disable the check. A start asks every candidate first and binds only when none answers with
-//! its own key, so the second start never takes a port the first one moved to.
+//! The holder binds a loopback port the system picks (`127.0.0.1:0`) and writes the port and a
+//! random token (32 hex digits from the system's random source) to `instance.port` in the same
+//! folder, with the restricted access rights of a private key file, so only the folder's owner
+//! can read it. A second start that does not get the lock reads that file and talks to that
+//! port. No user name is hashed and no port is scanned: another local account can neither
+//! take the place of the holder nor ask it to do anything, because it cannot read the token.
 //!
 //! # The talk
 //!
 //! One line each way, over `127.0.0.1` only, with short timeouts:
-//! `PLEOCHROMA-ACTIVATE <key>` (bring the window forward) or `PLEOCHROMA-PRESENT <key>` (only
-//! ask), answered by `PLEOCHROMA-OK <key>`. The key is the hash, so another user's coordinator
-//! that happens to sit on the same port never answers as this user's.
+//! `PLEOCHROMA-ACTIVATE <token>` (bring the window forward) or `PLEOCHROMA-PRESENT <token>`
+//! (only ask), answered by `PLEOCHROMA-OK <token> <pid>`, the holder's process id. A request
+//! with another token is not answered, and an answer with another token is not believed.
+//!
+//! # Raising a covered window
+//!
+//! Windows refuses a request for the focus from a process that did not get the last input, and
+//! the holder did not: the second start did. So an activation has two more lines. The second
+//! start lets the holder's process take the foreground (`AllowSetForegroundWindow`, Windows
+//! only) and says `PLEOCHROMA-GO <token>`; only then the holder brings its window forward and
+//! answers `PLEOCHROMA-DONE <token>`. A start that never says go is not waited for longer than
+//! one timeout.
+//!
+//! # A holder that is closing
+//!
+//! A holder that quits still has settings to write. It says so first
+//! ([`InstanceHandle::announce_closing`]), then answers either request with
+//! `PLEOCHROMA-CLOSING <token>` and brings nothing forward. It lets go of the lock after its
+//! last write ([`InstanceHandle::release`]). A second start that gets this answer waits for
+//! the lock, within a bound ([`Claim::after_closing`]), and reads the settings only as the
+//! instance, so it never reads them before that write. A holder that dies frees the lock with
+//! its process.
 
 use std::{
+    cell::Cell,
+    fmt::Write as _,
+    fs::{self, File, OpenOptions, TryLockError},
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
     time::Duration,
 };
 
-/// The first port of the range the instance ports come from (the start of the dynamic range).
-const PORT_BASE: u16 = 49_152;
+use crate::blocks::{
+    accept_loop::{AcceptEnv, AcceptTiming, Acceptor, run_accept_loop, start_connection_thread},
+    atomic_write::write_private_key_atomic,
+    clock::{Clock, SystemClock},
+    thread_start::{SystemThreads, ThreadStarter},
+    wait_until::wait_until_free,
+};
 
-/// How many ports the range holds.
-const PORT_SPAN: u64 = 16_384;
+/// The file whose exclusive lock is the instance.
+pub const LOCK_FILE: &str = "instance.lock";
 
-/// How many ports a user and folder may use.
-pub const CANDIDATES: u64 = 8;
+/// The file that tells a second start where the holder listens and which token to speak.
+pub const INFO_FILE: &str = "instance.port";
 
 /// How long any one step of the talk may take.
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How long a start waits for the holder of a port it could not bind to answer.
+/// How long a start waits for the holder of the lock to publish its port and answer (the holder
+/// writes the file right after it locks, but answers only once its window is opening).
 const RACE_WAIT: Duration = Duration::from_secs(2);
+
+/// How often a waiting start reads the file again.
+const POLL: Duration = Duration::from_millis(50);
 
 /// The longest request line read.
 const MAX_LINE: u64 = 256;
+
+/// Random bytes in a token.
+const TOKEN_BYTES: usize = 16;
 
 /// What [`claim`] found.
 #[derive(Debug)]
 pub enum Claim {
     /// Nothing runs yet: this process is the instance and holds the guard.
     First(InstanceGuard),
-    /// Another process of this user already runs, and has been told (or only asked).
+    /// Another process already runs on this folder, and has been told (or only asked).
     Existing,
-    /// No port could be bound and none answered: the check is skipped.
+    /// The process on this folder is quitting and still holds the lock: wait for it with
+    /// [`Claim::after_closing`].
+    Closing(ClosingHolder),
+    /// The process on this folder was quitting and still held the lock after the wait.
+    StillClosing,
+    /// The lock could not be used (the folder cannot be written, the file system refuses file
+    /// locks) or the holder never answered: the check is skipped.
     Unavailable,
 }
 
-/// The lock of the running instance. Dropping it frees the port.
+/// The lock of the running instance. Dropping it frees the lock.
 #[derive(Debug)]
 pub struct InstanceGuard {
     listener: TcpListener,
-    key: String,
+    token: String,
+    lock: File,
+}
+
+/// A holder that said it is closing, and the lock it still holds.
+#[derive(Debug)]
+pub struct ClosingHolder {
+    lock: File,
+    dir: PathBuf,
+    request: Request,
+}
+
+impl ClosingHolder {
+    /// Waits up to `limit` for the lock. Another start that got it first is the instance then
+    /// and has been told (or only asked).
+    fn take_over(self, limit: Duration) -> Claim {
+        let Self { lock, dir, request } = self;
+        let another = Cell::new(false);
+        let over = wait_until_free(&SystemClock, &std::thread::sleep, limit, &|| {
+            if lock.try_lock().is_ok() {
+                return true;
+            }
+            let runs = ask_once(&dir.join(INFO_FILE), request, IO_TIMEOUT) == Some(Holder::Running);
+            another.set(runs);
+            runs
+        });
+        if another.get() {
+            Claim::Existing
+        } else if over {
+            become_instance(&dir, lock)
+        } else {
+            Claim::StillClosing
+        }
+    }
+}
+
+impl Claim {
+    /// Waits out a holder that is closing, for at most `limit`: [`Claim::First`] once it has
+    /// let go (or died), [`Claim::StillClosing`] when it has not. Every other claim is
+    /// returned as it is.
+    #[must_use]
+    pub fn after_closing(self, limit: Duration) -> Self {
+        match self {
+            Self::Closing(holder) => holder.take_over(limit),
+            other => other,
+        }
+    }
+}
+
+/// What a holder said about itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    /// It runs.
+    Running,
+    /// It is quitting.
+    Closing,
 }
 
 /// What a second start asked for.
@@ -71,158 +175,421 @@ enum Request {
     Present,
 }
 
-/// The user name the hash uses.
-fn user_name() -> String {
-    ["USERNAME", "USER", "LOGNAME"]
-        .iter()
-        .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "user".to_owned())
-}
-
-/// FNV-1a over `bytes`: a stable hash, so every start of the program agrees on the ports.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-/// The hash of a user and a data folder. On Windows the folder compares without case.
-#[must_use]
-pub fn instance_hash(user: &str, scope: &Path) -> u64 {
-    let mut text = format!("pleochroma-coordinator|{user}|{}", scope.display());
-    if cfg!(windows) {
-        text = text.to_lowercase();
-    }
-    fnv1a(text.as_bytes())
-}
-
-/// The key the two sides compare: the hash in 16 hex digits.
-#[must_use]
-pub fn instance_key(hash: u64) -> String {
-    format!("{hash:016x}")
-}
-
-/// The ports this hash may use, in the order they are tried.
-#[must_use]
-pub fn candidate_ports(hash: u64) -> Vec<u16> {
-    (0..CANDIDATES)
-        .map(|i| {
-            let offset = hash.wrapping_add(i) % PORT_SPAN;
-            PORT_BASE + u16::try_from(offset).unwrap_or(0)
-        })
-        .collect()
-}
-
 /// The line a second start sends.
-fn request_line(request: Request, key: &str) -> String {
+fn request_line(request: Request, token: &str) -> String {
     let word = match request {
         Request::Activate => "ACTIVATE",
         Request::Present => "PRESENT",
     };
-    format!("PLEOCHROMA-{word} {key}\n")
+    format!("PLEOCHROMA-{word} {token}\n")
 }
 
-/// What a request line asks for, or `None` when it is not one for this key.
-fn parse_request(line: &str, key: &str) -> Option<Request> {
+/// What a request line asks for, or `None` when it is not one for this token.
+fn parse_request(line: &str, token: &str) -> Option<Request> {
     let mut words = line.split_whitespace();
     let request = match words.next()? {
         "PLEOCHROMA-ACTIVATE" => Request::Activate,
         "PLEOCHROMA-PRESENT" => Request::Present,
         _ => return None,
     };
-    (words.next() == Some(key) && words.next().is_none()).then_some(request)
+    (words.next() == Some(token) && words.next().is_none()).then_some(request)
 }
 
-/// The answer to a request for this key.
-fn reply_line(key: &str) -> String {
-    format!("PLEOCHROMA-OK {key}\n")
+/// The answer to a request with this token, from the holder with the process id `pid`.
+fn reply_line(token: &str, pid: u32) -> String {
+    format!("PLEOCHROMA-OK {token} {pid}\n")
 }
 
-/// Asks the instance on `port`. True when it answered with `key`.
-fn ping(port: u16, key: &str, request: Request) -> bool {
-    ping_within(port, key, request, IO_TIMEOUT)
+/// The answer of a holder with this token that is quitting.
+fn closing_line(token: &str) -> String {
+    format!("PLEOCHROMA-CLOSING {token}\n")
 }
 
-/// [`ping`] with `wait` as the limit of each step of the talk.
-fn ping_within(port: u16, key: &str, request: Request, wait: Duration) -> bool {
+/// The holder's process id in an answer for `token`, or `None` when the line is not one.
+fn parse_reply(line: &str, token: &str) -> Option<u32> {
+    let mut words = line.split_whitespace();
+    if words.next()? != "PLEOCHROMA-OK" || words.next()? != token {
+        return None;
+    }
+    let pid = words.next()?.parse().ok()?;
+    words.next().is_none().then_some(pid)
+}
+
+/// The line with which a second start says it has allowed the holder to take the foreground.
+fn go_line(token: &str) -> String {
+    format!("PLEOCHROMA-GO {token}\n")
+}
+
+/// The line with which the holder says its window was brought forward.
+fn done_line(token: &str) -> String {
+    format!("PLEOCHROMA-DONE {token}\n")
+}
+
+/// The process a second start lets take the foreground: the holder's, for an activation only.
+fn foreground_grant(request: Request, holder_pid: u32) -> Option<u32> {
+    (request == Request::Activate && holder_pid != 0).then_some(holder_pid)
+}
+
+/// Lets the process `pid` take the foreground. Only a process that got the last input may, and
+/// a second start has: the user just started it.
+#[cfg(windows)]
+fn allow_foreground(pid: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+    // SAFETY: a plain process id in, a flag out; no pointers.
+    if unsafe { AllowSetForegroundWindow(pid) } == 0 {
+        // The holder may still bring its window forward; it only may not take the foreground.
+        tracing::debug!(
+            "the running instance (process {pid}) was not allowed to take the foreground: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Other systems raise a window without a grant from the process that was started last.
+#[cfg(not(windows))]
+const fn allow_foreground(_pid: u32) {}
+
+/// The text of the info file: the port, then the token, one per line.
+fn info_text(port: u16, token: &str) -> String {
+    format!("{port}\n{token}\n")
+}
+
+/// The port and token of an info file, or `None` for anything else (a half-written or foreign
+/// file).
+fn parse_info(text: &str) -> Option<(u16, String)> {
+    let mut lines = text.lines();
+    let port = lines
+        .next()?
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)?;
+    let token = lines.next()?.trim();
+    let well_formed =
+        token.len() == TOKEN_BYTES * 2 && token.bytes().all(|b| b.is_ascii_hexdigit());
+    (well_formed && lines.next().is_none()).then(|| (port, token.to_owned()))
+}
+
+/// A fresh token from the system's random source, or `None` when it fails.
+fn new_token() -> Option<String> {
+    let mut bytes = [0_u8; TOKEN_BYTES];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
+    Some(bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    }))
+}
+
+/// Asks the instance on `port`. `None` unless it answered with `token`.
+///
+/// For an activation the holder's process is allowed to take the foreground (`allow`, given its
+/// process id) before the holder is told to go on and bring its window forward.
+fn ping_within(
+    port: u16,
+    token: &str,
+    request: Request,
+    wait: Duration,
+    allow: &dyn Fn(u32),
+) -> Option<Holder> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, wait) else {
-        return false;
-    };
+    let mut stream = TcpStream::connect_timeout(&addr, wait).ok()?;
     let _ = stream.set_read_timeout(Some(wait));
     let _ = stream.set_write_timeout(Some(wait));
     if stream
-        .write_all(request_line(request, key).as_bytes())
+        .write_all(request_line(request, token).as_bytes())
         .is_err()
     {
-        return false;
+        return None;
     }
     let mut answer = String::new();
-    BufReader::new(stream.take(MAX_LINE))
+    BufReader::new((&stream).take(MAX_LINE))
         .read_line(&mut answer)
-        .is_ok()
-        && answer == reply_line(key)
+        .ok()?;
+    if answer == closing_line(token) {
+        return Some(Holder::Closing);
+    }
+    let pid = parse_reply(&answer, token)?;
+    if request == Request::Activate {
+        if let Some(holder) = foreground_grant(request, pid) {
+            allow(holder);
+        }
+        // The holder brings its window forward after this line, and says so.
+        if stream.write_all(go_line(token).as_bytes()).is_ok() {
+            let mut done = String::new();
+            let _ = BufReader::new((&stream).take(MAX_LINE)).read_line(&mut done);
+        }
+    }
+    Some(Holder::Running)
 }
 
-/// Finds a running instance of this user and folder, or becomes it.
+/// Creates the data folder if needed and opens (creating it) the lock file inside the resolved
+/// folder. Returns the file and the resolved folder.
+fn open_lock(scope: &Path) -> std::io::Result<(File, PathBuf)> {
+    fs::create_dir_all(scope)?;
+    let dir = fs::canonicalize(scope)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(dir.join(LOCK_FILE))?;
+    Ok((file, dir))
+}
+
+/// Finds a running instance on this data folder, or becomes it.
 ///
 /// `scope` is the coordinator's data folder. With `activate` a running instance is told to
 /// bring its window forward; without it (an auto-start) it is only asked, so a login never
 /// pops a window up.
 #[must_use]
 pub fn claim(scope: &Path, activate: bool) -> Claim {
-    let hash = instance_hash(&user_name(), scope);
-    let key = instance_key(hash);
-    let ports = candidate_ports(hash);
     let request = if activate {
         Request::Activate
     } else {
         Request::Present
     };
-    if ports.iter().any(|&port| ping(port, &key, request)) {
-        return Claim::Existing;
-    }
-    for port in ports {
-        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-            return Claim::First(InstanceGuard { listener, key });
+    claim_within(scope, request, RACE_WAIT)
+}
+
+/// [`claim`] with the time a start waits for the holder as a parameter.
+fn claim_within(scope: &Path, request: Request, wait: Duration) -> Claim {
+    let (lock, dir) = match open_lock(scope) {
+        Ok(opened) => opened,
+        Err(e) => {
+            tracing::warn!(
+                "single-instance check skipped, the lock file in {} cannot be opened: {e}",
+                scope.display()
+            );
+            return Claim::Unavailable;
         }
-        // The port is taken. Another start of the program that began at the same moment may
-        // hold it and not answer yet (its window is still opening): wait for it, so the two
-        // do not both become the instance on neighboring ports.
-        if ping_within(port, &key, request, RACE_WAIT) {
-            return Claim::Existing;
+    };
+    match lock.try_lock() {
+        Ok(()) => become_instance(&dir, lock),
+        Err(TryLockError::WouldBlock) => match ask_holder(&dir.join(INFO_FILE), request, wait) {
+            Some(Holder::Running) => Claim::Existing,
+            Some(Holder::Closing) => Claim::Closing(ClosingHolder { lock, dir, request }),
+            // The holder never answered: it may have been quitting and has let go meanwhile.
+            None if lock.try_lock().is_ok() => become_instance(&dir, lock),
+            None => Claim::Unavailable,
+        },
+        Err(TryLockError::Error(e)) => {
+            tracing::warn!("single-instance check skipped, the lock cannot be taken: {e}");
+            Claim::Unavailable
         }
     }
-    Claim::Unavailable
+}
+
+/// Publishes the port and token of the process that just got the lock.
+fn become_instance(dir: &Path, lock: File) -> Claim {
+    let info = dir.join(INFO_FILE);
+    let published = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| format!("no loopback port: {e}"))
+        .and_then(|listener| {
+            let port = listener
+                .local_addr()
+                .map_err(|e| format!("no loopback port: {e}"))?
+                .port();
+            let token = new_token().ok_or("no random token")?;
+            // A file of an earlier holder that crashed must not be read as this one's.
+            let _ = fs::remove_file(&info);
+            write_private_key_atomic(&info, &info_text(port, &token))?;
+            Ok((listener, token))
+        });
+    match published {
+        Ok((listener, token)) => Claim::First(InstanceGuard {
+            listener,
+            token,
+            lock,
+        }),
+        Err(e) => {
+            tracing::warn!("single-instance check skipped: {e}");
+            Claim::Unavailable
+        }
+    }
+}
+
+/// The port and token the holder published in `info`.
+fn read_info(info: &Path) -> Option<(u16, String)> {
+    fs::read_to_string(info)
+        .ok()
+        .and_then(|text| parse_info(&text))
+}
+
+/// One question to the holder that `info` names.
+fn ask_once(info: &Path, request: Request, wait: Duration) -> Option<Holder> {
+    let (port, token) = read_info(info)?;
+    ping_within(port, &token, request, wait, &allow_foreground)
+}
+
+/// Talks to the holder of the lock, reading its info file until `wait` has passed.
+fn ask_holder(info: &Path, request: Request, wait: Duration) -> Option<Holder> {
+    wait_for_holder(
+        &SystemClock,
+        &std::thread::sleep,
+        wait,
+        &|| read_info(info),
+        &|port, token| ping_within(port, token, request, wait, &allow_foreground),
+    )
+}
+
+/// The wait of [`ask_holder`] with its outside world as parameters: the `clock`, the `sleep`
+/// between two reads, the `read` of the info file and the `ping` of the published port.
+fn wait_for_holder(
+    clock: &dyn Clock,
+    sleep: &dyn Fn(Duration),
+    wait: Duration,
+    read: &dyn Fn() -> Option<(u16, String)>,
+    ping: &dyn Fn(u16, &str) -> Option<Holder>,
+) -> Option<Holder> {
+    let deadline = clock.now() + wait;
+    loop {
+        if let Some((port, token)) = read()
+            && let Some(holder) = ping(port, &token)
+        {
+            return Some(holder);
+        }
+        if clock.now() >= deadline {
+            return None;
+        }
+        sleep(POLL);
+    }
+}
+
+/// The running listener of the instance. The program calls [`Self::release`] when it quits.
+#[derive(Debug)]
+pub struct InstanceHandle {
+    /// Raised by [`Self::release`]; the accept loop reads it after every accept.
+    stop: Arc<AtomicBool>,
+    /// Raised by [`Self::announce_closing`]; every answer after it says so.
+    closing: Arc<AtomicBool>,
+    /// Where the listener waits, so [`Self::release`] can wake it.
+    addr: Option<SocketAddr>,
+    /// The listener's thread, which holds the lock.
+    thread: Option<JoinHandle<()>>,
+}
+
+impl InstanceHandle {
+    /// Says from now on that this instance is closing. Call it as soon as the program starts to
+    /// quit: a second start then waits for the lock instead of leaving, because this window is
+    /// going away.
+    pub fn announce_closing(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+
+    /// Stops answering second starts and frees the lock, and returns when that has happened.
+    ///
+    /// Call it once the last settings write of the quit is done, before the (long) shutdown of
+    /// the coordinator: a start that waited for it becomes the instance and reads those
+    /// settings.
+    pub fn release(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(addr) = self.addr {
+            // The accept loop is blocked in `accept`: a connection wakes it, and it sees the flag.
+            let _ = TcpStream::connect_timeout(&addr, IO_TIMEOUT);
+        }
+        if let Some(thread) = self.thread
+            && thread.join().is_err()
+        {
+            tracing::warn!("the single-instance listener ended with a panic");
+        }
+    }
 }
 
 impl InstanceGuard {
     /// Starts answering second starts on a thread of its own.
     ///
-    /// `on_activate` runs (on that thread) for every request to bring the window forward, before
-    /// the answer is sent; it must hand the work to the window's thread. The thread, and with it
-    /// the lock, lasts as long as the process.
-    pub fn listen(self, on_activate: impl Fn() + Send + 'static) {
-        let Self { listener, key } = self;
-        let spawned = std::thread::Builder::new()
-            .name("instance-listener".to_owned())
-            .spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else { continue };
-                    answer(&stream, &key, &on_activate);
-                }
-            });
-        if let Err(e) = spawned {
-            tracing::warn!("could not start the single-instance listener: {e}");
+    /// `on_activate` runs (on a connection thread) for every request to bring the window
+    /// forward, after the second start has allowed this process to take the foreground and
+    /// before the last answer is sent; it must hand the work to the window's thread. The
+    /// thread, and with it the lock, lasts as long as the process, or until
+    /// [`InstanceHandle::release`].
+    pub fn listen(self, on_activate: impl Fn() + Send + 'static) -> InstanceHandle {
+        self.listen_with(&SystemThreads, on_activate)
+    }
+
+    /// [`Self::listen`] with the step that starts the listener thread given. A refused start
+    /// frees the lock at once (the thread that would hold it never ran), so the next start
+    /// becomes the instance instead of finding a lock nobody answers for.
+    pub fn listen_with(
+        self,
+        starter: &impl ThreadStarter,
+        on_activate: impl Fn() + Send + 'static,
+    ) -> InstanceHandle {
+        let Self {
+            listener,
+            token,
+            lock,
+        } = self;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let closing = Arc::new(AtomicBool::new(false));
+        let announced = Arc::clone(&closing);
+        let addr = listener.local_addr().ok();
+        let on_activate = Mutex::new(on_activate);
+        let handler: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            (*crate::blocks::lock::lock(&on_activate))();
+        });
+        let token: Arc<str> = Arc::from(token);
+        let spawned = starter.start("instance-listener", move || {
+            let _lock = lock;
+            run_instance_loop(
+                &listener,
+                &|| stopped.load(Ordering::SeqCst),
+                &AcceptTiming::default(),
+                &AcceptEnv::system(),
+                |stream| {
+                    let token = Arc::clone(&token);
+                    let handler = Arc::clone(&handler);
+                    let closing = Arc::clone(&announced);
+                    start_connection_thread(
+                        &SystemThreads,
+                        "instance-connection",
+                        &"a local start",
+                        move || answer(&stream, &token, &closing, handler.as_ref()),
+                    );
+                },
+            );
+        });
+        let thread = match spawned {
+            Ok(thread) => Some(thread),
+            Err(e) => {
+                tracing::warn!("could not start the single-instance listener: {e}");
+                None
+            }
+        };
+        InstanceHandle {
+            stop,
+            closing,
+            addr,
+            thread,
         }
     }
 }
 
+/// The single-instance listener's accept loop with its stop signal, timing, environment and
+/// serve step as parameters (the program passes the system environment; a test passes a failing
+/// accept source, a clock and a sleeper of its own).
+fn run_instance_loop<A: Acceptor<Conn = TcpStream>>(
+    listener: &A,
+    stop: &dyn Fn() -> bool,
+    timing: &AcceptTiming,
+    env: &AcceptEnv<'_>,
+    serve: impl FnMut(TcpStream),
+) {
+    run_accept_loop(
+        "single-instance listener",
+        listener,
+        stop,
+        timing,
+        env,
+        serve,
+    );
+}
+
 /// Reads one request from `stream` and answers it.
-fn answer(stream: &TcpStream, key: &str, on_activate: &impl Fn()) {
+fn answer(stream: &TcpStream, token: &str, closing: &AtomicBool, on_activate: &dyn Fn()) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut line = String::new();
@@ -232,99 +599,24 @@ fn answer(stream: &TcpStream, key: &str, on_activate: &impl Fn()) {
     {
         return;
     }
-    let Some(request) = parse_request(&line, key) else {
+    let Some(request) = parse_request(&line, token) else {
         return;
     };
-    if request == Request::Activate {
-        on_activate();
-    }
     let mut writer = stream;
-    let _ = writer.write_all(reply_line(key).as_bytes());
+    if closing.load(Ordering::SeqCst) {
+        let _ = writer.write_all(closing_line(token).as_bytes());
+        return;
+    }
+    let _ = writer.write_all(reply_line(token, std::process::id()).as_bytes());
+    if request == Request::Activate {
+        // The second start allows this process to take the foreground, then says go. One that
+        // never does is not waited for longer than the read timeout.
+        let mut go = String::new();
+        let _ = BufReader::new(stream.take(MAX_LINE)).read_line(&mut go);
+        on_activate();
+        let _ = writer.write_all(done_line(token).as_bytes());
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        path::PathBuf,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-    };
-
-    #[test]
-    fn ports_are_stable_distinct_and_in_the_dynamic_range() {
-        let hash = instance_hash("anna", Path::new("/home/anna/.local/share/pleochroma"));
-        let ports = candidate_ports(hash);
-        assert_eq!(ports, candidate_ports(hash));
-        assert_eq!(ports.len(), 8);
-        let mut sorted = ports.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), 8);
-        assert!(ports.iter().all(|&p| p >= 49_152));
-    }
-
-    #[test]
-    fn ports_stay_in_range_at_the_top_of_the_hash() {
-        let ports = candidate_ports(u64::MAX);
-        assert!(ports.iter().all(|&p| p >= 49_152));
-    }
-
-    #[test]
-    fn users_and_folders_get_their_own_keys() {
-        let folder = Path::new("/data/a");
-        let anna = instance_hash("anna", folder);
-        assert_ne!(anna, instance_hash("ben", folder));
-        assert_ne!(anna, instance_hash("anna", Path::new("/data/b")));
-        assert_eq!(anna, instance_hash("anna", folder));
-        assert_eq!(instance_key(0xab), "00000000000000ab");
-    }
-
-    #[test]
-    fn requests_parse_only_for_their_own_key() {
-        let key = "00000000000000ab";
-        assert_eq!(
-            parse_request(&request_line(Request::Activate, key), key),
-            Some(Request::Activate)
-        );
-        assert_eq!(
-            parse_request(&request_line(Request::Present, key), key),
-            Some(Request::Present)
-        );
-        assert_eq!(
-            parse_request("PLEOCHROMA-ACTIVATE 0000000000000001\n", key),
-            None
-        );
-        assert_eq!(parse_request("GET / HTTP/1.1\n", key), None);
-        assert_eq!(parse_request("PLEOCHROMA-ACTIVATE\n", key), None);
-        assert_eq!(
-            parse_request("PLEOCHROMA-ACTIVATE 00000000000000ab x\n", key),
-            None
-        );
-        assert_eq!(parse_request("", key), None);
-    }
-
-    #[test]
-    fn a_second_claim_finds_the_first_and_activates_it() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let scope = PathBuf::from(format!("/pleochroma-test/{}/{nanos}", std::process::id()));
-        let Claim::First(guard) = claim(&scope, true) else {
-            // Every candidate port is taken by something else on this machine.
-            return;
-        };
-        let count = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&count);
-        guard.listen(move || {
-            seen.fetch_add(1, Ordering::SeqCst);
-        });
-        assert!(matches!(claim(&scope, true), Claim::Existing));
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        // An auto-start only asks: the window is not brought forward.
-        assert!(matches!(claim(&scope, false), Claim::Existing));
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-    }
-}
+mod tests;

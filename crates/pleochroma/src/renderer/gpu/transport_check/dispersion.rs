@@ -2,7 +2,7 @@
 
 use crate::{optics::dispersion::DispersionModel, renderer::gpu::compute};
 
-use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult};
+use super::{InCheck, SHADER_SRC, SelfCheck, UlpAccumulator, UlpCheckResult};
 
 /// One input case for the dispersion check.
 #[repr(C)]
@@ -86,11 +86,17 @@ fn build_dispersion_cases() -> Vec<(DispersionCase, DispersionModel)> {
 
 /// Runs the dispersion check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_dispersion(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<DispersionCase> {
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
+pub fn run_dispersion(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<DispersionCase>> {
     let with_models = build_dispersion_cases();
     let cases: Vec<DispersionCase> = with_models.iter().map(|(c, _)| *c).collect();
     let total = cases.len();
@@ -127,8 +133,9 @@ pub fn run_dispersion(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("dispersion::run")?;
+    let gpu_out: Vec<f32> = ctx.checked_readback(&out_buf, total, "dispersion::run")?;
 
     let mut acc = UlpAccumulator::new(
         "DispersionModel::evaluate",
@@ -139,5 +146,5 @@ pub fn run_dispersion(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
         let cpu = model.evaluate(case.lambda_nm);
         acc.record(case, "n", cpu, gpu_out[idx]);
     }
-    acc.finish()
+    Ok(acc.finish())
 }

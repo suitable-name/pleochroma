@@ -15,13 +15,14 @@ pub struct OpticalWork {
     pub(super) request: Option<super::worker::Candidate>,
     receive: Receiver<Result<ScoredOptics, OpticalError>>,
     cancel: Arc<AtomicBool>,
+    scope: Option<Arc<AtomicBool>>,
     failure: Arc<Mutex<Option<String>>>,
     result: Option<Result<ScoredOptics, OpticalError>>,
 }
 
 impl OpticalWork {
     #[cfg(any(feature = "cuda", test))]
-    pub(super) fn new(
+    pub(super) const fn new(
         receive: Receiver<Result<ScoredOptics, OpticalError>>,
         cancel: Arc<AtomicBool>,
         failure: Arc<Mutex<Option<String>>>,
@@ -31,8 +32,18 @@ impl OpticalWork {
             request: None,
             receive,
             cancel,
+            scope: None,
             failure,
             result: None,
+        }
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    pub(super) fn set_scope(&mut self, scope: &Arc<AtomicBool>) {
+        self.scope = Some(Arc::clone(scope));
+        #[cfg(feature = "cuda")]
+        if let Some(request) = &mut self.request {
+            request.scope = Some(Arc::clone(scope));
         }
     }
 
@@ -41,11 +52,15 @@ impl OpticalWork {
         if self.result.is_some() {
             return true;
         }
-        if self.cancel.load(Ordering::Relaxed) {
-            self.result = Some(Err(OpticalError::Cancelled));
-            return true;
-        }
+        let cancelled = self.cancel.load(Ordering::Relaxed)
+            || self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.load(Ordering::Relaxed));
         match self.receive.try_recv() {
+            Ok(Ok(_)) | Err(TryRecvError::Empty) if cancelled => {
+                self.result = Some(Err(OpticalError::Cancelled));
+            }
             Ok(result) => self.result = Some(result),
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {

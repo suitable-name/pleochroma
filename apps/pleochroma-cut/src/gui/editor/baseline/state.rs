@@ -1,174 +1,149 @@
-//! What the Baseline strip remembers between ticks, and what it decides at each one.
+//! The desktop's side of the Baseline strip: the window, the clock, the scoring thread and the
+//! library's facts. What the strip holds, scores next, dims and says is the shared
+//! `pleochroma_editor::baseline_view::BaselineBook`.
 //!
-//! One [`Hub`] per window, in a `thread_local!` like the other holders of the editor (the
+//! One [`Hub`] per window, in a window holder (the
 //! callbacks that feed it have no handle to anything else). A timer on the UI thread calls
-//! [`Hub::tick`] every [`TICK`]:
+//! [`Hub::tick`] every [`TICK_MS`]. A tick compares what a look depends on and files the
+//! running job's figures when it is over. Only when something changed, or a moment has come at
+//! which time alone changes something, it looks:
 //!
-//! 1. it notices a Baseline that was replaced behind its back (the guide's reference design);
-//! 2. it looks at the running job and files its figures, when they still describe what is shown;
-//! 3. it starts the next job when the design now has masts the figures were not scored from,
-//!    300 ms after the last solve (so a drag scores at its end), and neither Optimize nor an
-//!    Angle Sweep holds the cores;
-//! 4. it works out the strip and pushes it when it changed.
-//!
-//! "Measure Tilt" keeps the four 181-point profiles of each design; the cells average them over
-//! the Tilt Average Range in force each time the strip is worked out, so a new range shows at
-//! once and never measures again (the figures the scoring tools read stay the all-tilts mean).
+//! 1. it tells the book the Baseline store's marker (a Baseline replaced behind its back, the
+//!    guide's reference design, is noticed here);
+//! 2. it resolves the material again if it can have changed;
+//! 3. it asks the book for the next job, unless another job holds the cores, and starts it on
+//!    the worker with a job ticket;
+//! 4. it pushes the book's view when it changed.
 //!
 //! The strip never solves. The masts come from the solves the editor already runs
-//! (`baseline::on_solved`). When a design is not solved (auto-solve off or over its
-//! budget), the strip keeps its last figures, dimmed, with "Out of Date: Press Solve".
+//! (`baseline::on_solved`).
+//!
+//! Figures belong to the resolved material the worker traces, not to the selection's name: the
+//! hub resolves it before it asks for a job, files one or hands figures out.
 
+#[cfg(test)]
+mod hub_tests;
+#[cfg(test)]
+mod identity_tests;
+#[cfg(test)]
+mod optics_tests;
+
+use crate::gui::messages::MessageKind;
 use super::{
-    present::{self, CellView, View},
-    worker::{self, Job, Part, Poll, RunHandle, Scored},
+    keys::{optics_of, side_key},
+    present,
+    worker::{self, Job, Part, Scored},
 };
 use crate::{
-    EditorModel, MainWindow, PathsModel, SweepModel, TuneModel,
+    EditorModel, MainWindow,
     bridge::render_thread::RenderContext,
     gui::{
+        background::{JobPoll, PolledJob},
+        thread_start::refusal_sentence,
         editor::{
             callbacks::{baseline_clone, baseline_marker, fill_baseline_masts, install_baseline},
+            material_lookup::design_stone_material,
             state::EditorState,
+            trials::Catalogue,
             view::design_label,
         },
+        long_jobs::{self, JobSpec, JobTicket},
         preferences::{display_tilt_window_deg, register_tilt_range_sink},
+        show_toast,
     },
 };
-use pleochroma::{color::metrics::AxisProfile, geometry::meet_solver::SolvedTier};
-use pleochroma_cut_core::{Design, MaterialSelection};
+use pleochroma::{geometry::meet_solver::SolvedTier, optics::materials::GemMaterial};
+use pleochroma_cut_core::Design;
+pub(in crate::gui::editor) use pleochroma_editor::baseline_view::Origin;
 use pleochroma_editor::{
-    live_deltas::figure_deltas, metric_deltas::average_axis_profiles_within,
-    optimize_view::default_optimize_material_ri, snapshot::DesignSnapshot, sweep::RowMetrics,
+    baseline_view::{BaselineBook, ScoreJob, ScoredPart, Side, View, book::TICK_MS},
+    long_jobs::LongJob,
+    snapshot::{DesignSnapshot, SnapshotOrigin},
+    sweep::RowMetrics,
 };
+use pleochroma_vault::db::sqlite::MaterialsRevision;
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, TryLockError},
     time::{Duration, Instant},
 };
 
-/// How often the UI thread looks at the strip's worker.
-const TICK: Duration = Duration::from_millis(100);
-
-/// How long after the last solve the design is scored: a drag or a burst of edits scores once,
-/// at its end.
-const DEBOUNCE: Duration = Duration::from_millis(300);
-
-/// How long the design may be ahead of its last solve before the figures are called out of date:
-/// the auto-solve normally catches up within this.
-const STALE_GRACE: Duration = Duration::from_secs(1);
-
-/// How long a one-off sentence ("Solve the design first ...") stays under the figures.
-const NOTE_HOLD: Duration = Duration::from_secs(6);
-
-thread_local! {
-    /// The strip's state; see the module doc comment for why it is a `thread_local!`.
-    static HUB: RefCell<Hub> = RefCell::new(Hub::new());
+crate::gui::window_local::window_local! {
+    /// The strip's state for the current window.
+    static HUB: Hub, holds: |hub| hub.editor.is_some();
 }
 
-/// How the Baseline came to be, for the strip's label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::gui::editor) enum Origin {
-    /// A design was opened (New, Open, Load Selected).
-    Opened,
-    /// An Optimize result was applied.
-    Optimize,
-    /// A Retarget was applied.
-    Retarget,
-    /// Set Baseline: the cutter chose it.
-    Set,
+/// How long after a refused thread the strip asks for one again.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// Whether a job may be started at `now`, given when a thread was refused last.
+fn may_start(refused_at: Option<Instant>, now: Instant) -> bool {
+    refused_at.is_none_or(|at| now.saturating_duration_since(at) >= RETRY_AFTER)
 }
 
-impl Origin {
-    /// The word the label uses: `opened`, `after Optimize`, `after Retarget`, `set`.
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Opened => "opened",
-            Self::Optimize => "after Optimize",
-            Self::Retarget => "after Retarget",
-            Self::Set => "set",
-        }
+/// What the book files for a run that finished: nothing for one that was stopped.
+fn scored_part(key: String, scored: Scored) -> Option<ScoredPart> {
+    match scored.part {
+        Part::Scored(metrics) => Some(ScoredPart {
+            key,
+            metrics: metrics.map(|figures| *figures),
+            tilt_profiles: scored.profiles,
+        }),
+        Part::Cancelled => None,
     }
 }
 
-/// The masts of the design now, as the last solve produced them.
-struct Fed {
-    design: Design,
-    solved: Vec<SolvedTier>,
-    /// The design generation the masts belong to.
-    generation: u64,
-    /// Counts the feeds, so figures scored from an older feed are told from these.
-    serial: u64,
-    /// When the feed arrived (the debounce counts from it).
-    at: Instant,
-}
-
-/// The figures of the design now.
-struct DesignFigures {
-    /// The feed they were scored from.
-    serial: u64,
-    /// The design generation they describe.
-    generation: u64,
-    /// The material they were scored under.
-    key: MaterialSelection,
-    /// `None`: the design gives no stone.
-    metrics: Option<RowMetrics>,
-    /// The tilt profiles behind `metrics.tilt`, when "Measure Tilt" ran for this design.
-    tilt_profiles: Option<Vec<AxisProfile>>,
-}
-
-/// The Baseline's own state: which one it is, and its figures once scored.
-struct BaselineFigures {
-    /// The held Baseline's epoch (`callbacks::baseline_marker`); another epoch is another
-    /// Baseline, whose figures are not these.
-    epoch: u64,
-    /// Whether a Baseline is held at all.
-    present: bool,
-    origin: Origin,
-    since: Instant,
-    /// The design generation the Baseline was taken at, while it still lacks masts: the solve
-    /// of that generation fills them in.
-    awaiting_generation: Option<u64>,
-    /// The material the figures were scored under, and the figures (`None`: no stone).
-    scored: Option<(MaterialSelection, Option<RowMetrics>)>,
-    /// The tilt profiles behind the Baseline's `tilt` average, when they were measured.
-    scored_profiles: Option<Vec<AxisProfile>>,
-    /// The material the Baseline was last re-scored for, once the material changed.
-    rescored_for: Option<String>,
-}
-
-impl BaselineFigures {
-    const fn new(
-        epoch: u64,
-        origin: Origin,
-        since: Instant,
-        awaiting_generation: Option<u64>,
-    ) -> Self {
-        Self {
-            epoch,
-            present: true,
-            origin,
-            since,
-            awaiting_generation,
-            scored: None,
-            scored_profiles: None,
-            rescored_for: None,
-        }
-    }
-}
-
-/// A job in flight, with what its figures will be filed under.
+/// A job in flight, with the key its figures are filed under.
 struct Run {
-    handle: RunHandle,
-    tilt: bool,
-    /// Whether the job scores the Baseline.
-    scores_baseline: bool,
-    serial: u64,
-    generation: u64,
+    job: ScoreJob,
+    handle: PolledJob<Scored>,
+    key: String,
+    /// Says that the run is under way, until it is dropped with the run; `None` in a test,
+    /// which has no window.
+    ticket: Option<JobTicket>,
+}
+
+/// What the material told to the book last was resolved from.
+struct OpticsSeen {
+    /// The book's feed ([`BaselineBook::fed_serial`]).
+    fed: u64,
+    /// The window's custom materials; held, so that no later list takes its place in memory.
+    custom: Arc<Vec<GemMaterial>>,
+    /// The library's rows as the catalogue last read them.
+    library: Option<MaterialsRevision>,
+}
+
+/// Everything outside the hub that a look depends on.
+#[derive(Clone, PartialEq)]
+struct Outside {
+    /// The Baseline store's marker.
     epoch: u64,
-    key: MaterialSelection,
+    present: bool,
+    /// The design's generation.
+    generation: u64,
+    solving: bool,
+    /// Another job holds the cores.
+    held_up: bool,
+    /// The Tilt Average Range.
+    window_deg: u8,
+    /// The address of the window's custom materials; `None` while the context is busy.
+    custom: Option<usize>,
+    /// The library's rows as the catalogue last read them.
+    library: Option<MaterialsRevision>,
+}
+
+/// The window's custom materials, never waited for: a caller of the figures may hold the
+/// context. `None` while it is busy.
+fn custom_list(ctx: &Mutex<RenderContext>) -> Option<Arc<Vec<GemMaterial>>> {
+    match ctx.try_lock() {
+        Ok(context) => Some(Arc::clone(&context.custom_materials)),
+        Err(TryLockError::Poisoned(poisoned)) => {
+            Some(Arc::clone(&poisoned.into_inner().custom_materials))
+        }
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// What the window's strip knows.
@@ -176,443 +151,408 @@ pub(super) struct Hub {
     ui: Option<Weak<MainWindow>>,
     editor: Option<Rc<RefCell<EditorState>>>,
     render_ctx: Option<Arc<Mutex<RenderContext>>>,
-    /// Calls [`tick`]; stopped (dropped) with the window.
+    /// Calls [`tick_now`]; stopped (dropped) with the window.
     timer: Timer,
-    fed: Option<Fed>,
-    /// The design generation a design was opened at: a solve of an older generation belongs to
-    /// the design before it and is dropped.
-    floor_generation: u64,
-    next_serial: u64,
-    design: Option<DesignFigures>,
-    baseline: BaselineFigures,
+    /// The instant the book's millisecond clock counts from.
+    started: Instant,
+    book: BaselineBook,
     run: Option<Run>,
-    /// "Measure Tilt" was pressed and no job has taken it up yet.
-    tilt_requested: bool,
-    /// Since when the design has been ahead of its last solve.
-    stale_since: Option<Instant>,
-    /// A one-off sentence and when it was said.
-    flash: Option<(String, Instant)>,
+    /// When the system last refused the scoring thread; `None` after a start.
+    refused_at: Option<Instant>,
     last_view: Option<View>,
+    /// The library's custom materials as this window's keys see them.
+    catalogue: Catalogue,
+    /// What the material told last was resolved from; `None` before the first time.
+    optics_seen: Option<OpticsSeen>,
+    /// The render context was busy when the material was to be resolved.
+    optics_pending: bool,
+    /// The hub was told something since its last look.
+    changed: bool,
+    /// What the last look saw outside; `None` before the first one.
+    outside: Option<Outside>,
+    /// The moment, on the book's clock, at which time alone changes something.
+    due: Option<u64>,
+    /// How many ticks looked.
+    #[cfg(test)]
+    looks: u32,
+    /// How many ticks reached the hub, whether or not they looked.
+    #[cfg(test)]
+    ticks: u32,
+    /// How many times the material was resolved.
+    #[cfg(test)]
+    materials_resolved: u32,
 }
 
-impl Hub {
-    fn new() -> Self {
-        let now = Instant::now();
+impl Default for Hub {
+    fn default() -> Self {
         Self {
             ui: None,
             editor: None,
             render_ctx: None,
             timer: Timer::default(),
-            fed: None,
-            floor_generation: 0,
-            next_serial: 0,
-            design: None,
-            baseline: BaselineFigures {
-                present: false,
-                ..BaselineFigures::new(0, Origin::Set, now, None)
-            },
+            started: Instant::now(),
+            book: BaselineBook::new(),
             run: None,
-            tilt_requested: false,
-            stale_since: None,
-            flash: None,
+            refused_at: None,
             last_view: None,
+            catalogue: Catalogue::default(),
+            optics_seen: None,
+            optics_pending: false,
+            changed: false,
+            outside: None,
+            due: None,
+            #[cfg(test)]
+            looks: 0,
+            #[cfg(test)]
+            ticks: 0,
+            #[cfg(test)]
+            materials_resolved: 0,
+        }
+    }
+}
+
+impl Hub {
+    /// `at` on the book's clock.
+    fn ms(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.started).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Tells the book what the design fed last is traced with now: what the library knows of
+    /// its material and the resolved material itself, either of which may have been edited
+    /// since the feed. A run under another material is stopped.
+    ///
+    /// Nothing is worked out while the feed, the window's list of custom materials and the
+    /// library's rows are those of the last time. While the context is busy, the material
+    /// told last stands and the next tick tries again.
+    fn refresh_optics(&mut self) {
+        let fed = self.book.fed_serial();
+        if fed == 0 {
+            return;
+        }
+        let custom = match self.render_ctx.as_deref() {
+            Some(ctx) => {
+                let Some(list) = custom_list(ctx) else {
+                    self.optics_pending = true;
+                    return;
+                };
+                Some(list)
+            }
+            None => None,
+        };
+        self.optics_pending = false;
+        let revision = self.catalogue.held_revision();
+        if let (Some(seen), Some(custom)) = (&self.optics_seen, &custom)
+            && seen.fed == fed
+            && Arc::ptr_eq(&seen.custom, custom)
+            && seen.library == revision
+        {
+            return;
+        }
+        let Some(design) = self.book.fed_design() else {
+            return;
+        };
+        let optics = optics_of(&self.catalogue, design);
+        let material = custom
+            .as_ref()
+            .map(|custom| design_stone_material(design, custom));
+        #[cfg(test)]
+        {
+            self.materials_resolved += u32::from(material.is_some());
+        }
+        // Read again: working out the optics may have read the library's rows.
+        self.optics_seen = custom.map(|custom| OpticsSeen {
+            fed,
+            custom,
+            library: self.catalogue.held_revision(),
+        });
+        self.book.set_library_optics(optics);
+        if let Some(material) = material
+            && self.book.set_material(material)
+        {
+            // Dropping the handle stops the job.
+            self.run = None;
         }
     }
 
-    /// A new Baseline was installed (`epoch`): its figures are not the old ones. A design that
-    /// was just opened also drops everything about the design before it.
+    /// A new Baseline was installed (`epoch`).
     fn baseline_installed(
         &mut self,
         epoch: u64,
         origin: Origin,
         awaiting: Option<u64>,
         design: &Design,
+        now: Instant,
     ) {
-        let now = Instant::now();
-        self.baseline = BaselineFigures::new(epoch, origin, now, awaiting);
-        // Set Baseline on the design that is open and already scored: the Baseline's figures are
-        // the design's own, so the card shows them (no change) at once and not dashes while the
-        // Baseline is scored again.
-        if origin == Origin::Set
-            && let (Some(fed), Some(figures)) = (&self.fed, &self.design)
-            && figures.serial == fed.serial
-            && figures.key == fed.design.material
-            && format!("{design:?}") == format!("{:?}", fed.design)
+        // Set as Baseline takes the open design's figures over only while they are of the
+        // material it has now.
+        self.changed = true;
+        self.refresh_optics();
+        let now_ms = self.ms(now);
+        if self
+            .book
+            .baseline_installed(epoch, origin, awaiting, design, now_ms)
         {
-            self.baseline.scored = Some((figures.key.clone(), figures.metrics));
-            self.baseline.scored_profiles = figures.tilt_profiles.clone();
-        }
-        if origin == Origin::Opened {
-            self.floor_generation = awaiting.unwrap_or(0);
-            self.fed = None;
-            self.design = None;
+            // Dropping the handle stops the job.
             self.run = None;
-            self.tilt_requested = false;
-            self.stale_since = None;
-            self.flash = None;
+        }
+    }
+
+    /// Follows the Baseline store: a Baseline replaced by a path that did not come through
+    /// [`install_parts`] is installed here; one released with its window is dropped.
+    fn sync_baseline(&mut self, epoch: u64, present: bool, now: Instant) {
+        if epoch != self.book.baseline_epoch()
+            && let Some((held, snapshot)) = baseline_clone()
+            && held == epoch
+        {
+            self.baseline_installed(epoch, Origin::Set, None, &snapshot.design, now);
+        }
+        let now_ms = self.ms(now);
+        if self.book.sync_baseline(epoch, present, now_ms) {
+            self.run = None;
         }
     }
 
     /// The masts of a solve of `design` at `generation`.
-    fn feed(&mut self, design: &Design, solved: &[SolvedTier], generation: u64, now: Instant) {
-        if self.ui.is_none() || solved.len() != design.tiers.len() {
-            return;
+    fn feed(&mut self, design: &Arc<Design>, solved: &[SolvedTier], generation: u64, now: Instant) {
+        self.changed = true;
+        let now_ms = self.ms(now);
+        let outcome = self.book.feed(design, solved, generation, now_ms);
+        if outcome.fill_baseline_masts {
+            fill_baseline_masts(self.book.baseline_epoch(), solved.to_vec());
         }
-        if feed_is_outdated(
-            self.fed.as_ref().map(|fed| fed.generation),
-            self.floor_generation,
-            generation,
-        ) {
-            return;
-        }
-        if let Some(awaiting) = self.baseline.awaiting_generation
-            && self.baseline.present
-        {
-            // The generation can move on between the open and its first solve without the design
-            // changing (the open's own refresh); the masts of that very design still fit.
-            let same_design = generation > awaiting
-                && baseline_clone().is_some_and(|(epoch, snapshot)| {
-                    epoch == self.baseline.epoch
-                        && snapshot.solved.is_none()
-                        && format!("{:?}", snapshot.design) == format!("{design:?}")
-                });
-            if generation == awaiting || same_design {
-                fill_baseline_masts(self.baseline.epoch, solved.to_vec());
-            }
-            if generation >= awaiting {
-                self.baseline.awaiting_generation = None;
-            }
-        }
-        self.next_serial += 1;
-        self.fed = Some(Fed {
-            design: design.clone(),
-            solved: solved.to_vec(),
-            generation,
-            serial: self.next_serial,
-            at: now,
-        });
-        // A tilt measurement of an older design says nothing about this one.
-        if let Some(run) = &self.run
-            && run.tilt
-            && run.generation != generation
-        {
-            run.handle.cancel();
+        if outcome.cancel_tilt {
+            // Dropping the handle stops the job.
+            self.run = None;
         }
     }
 
     /// "Measure Tilt": asks for a tilt measurement, or stops the one that runs.
     fn toggle_tilt(&mut self) {
-        match &self.run {
-            Some(run) if run.tilt => {
-                run.handle.cancel();
-                self.tilt_requested = false;
-            }
-            _ => self.tilt_requested = !self.tilt_requested,
+        self.changed = true;
+        let running = self.run.as_ref().is_some_and(|run| run.job.tilt);
+        if self.book.toggle_tilt(running) {
+            self.run = None;
         }
+    }
+
+    /// The book's time rules at `now`, for the design at `generation`; why a tilt
+    /// measurement was refused just now.
+    fn advance(&mut self, now: Instant, generation: u64, solving: bool) -> Option<String> {
+        self.refresh_optics();
+        let now_ms = self.ms(now);
+        self.book.tick(now_ms, generation, solving)
+    }
+
+    /// What the strip shows at `now`.
+    fn view(&mut self, now: Instant, present: bool) -> View {
+        let now_ms = self.ms(now);
+        let origin = self.book.origin().label();
+        self.book
+            .view(now_ms, present, origin, display_tilt_window_deg())
     }
 
     /// One look at everything; see the module doc comment.
     fn tick(&mut self, now: Instant) {
+        #[cfg(test)]
+        {
+            self.ticks += 1;
+        }
         let Some(ui) = self.ui.as_ref().and_then(Weak::upgrade) else {
             return;
         };
         let Some(editor) = self.editor.clone() else {
             return;
         };
-        // A Baseline replaced by a path that did not come through `install` (the guide's
-        // reference design) or released with its window: its figures are not the old ones.
-        let (epoch, present) = baseline_marker();
-        if epoch != self.baseline.epoch {
-            self.baseline = BaselineFigures::new(epoch, Origin::Set, now, None);
-        }
-        self.baseline.present = present;
-        let editor_model = ui.global::<EditorModel>();
-        // "Compare" in the command bar waits for it.
-        editor_model.set_has_snapshot(present);
-        let Ok(editor_state) = editor.try_borrow() else {
+        let Some(outside) = self.outside_of(&ui, &editor) else {
             return;
         };
-        let generation = editor_state.current_generation();
-        drop(editor_state);
-        // The Tune mini sweep (sweep_state 1 = drawing) holds cores too.
-        let busy_elsewhere = editor_model.get_optimize_running()
-            || editor_model.get_deep_solve_running()
-            || ui.global::<SweepModel>().get_running()
-            || ui.global::<PathsModel>().get_running()
-            || ui.global::<TuneModel>().get_sweep_state() == 1;
-        let solving = editor_model.get_solve_running();
-
-        self.poll_run();
-        if self.run.is_none() && !busy_elsewhere {
-            self.start_next(now, generation);
+        self.poll_run(now);
+        if !self.needs_look(self.ms(now), &outside) {
+            return;
         }
-
-        let behind = self
-            .fed
-            .as_ref()
-            .is_none_or(|fed| fed.generation != generation);
-        if !behind {
-            self.stale_since = None;
-        } else if self.stale_since.is_none() {
-            self.stale_since = Some(now);
-        }
-        // Figures that were not scored from the masts now (an Undo, an edit, a new material) are
-        // dimmed while the new ones are worked out, and not shown as current.
-        let rescoring = self.fed.as_ref().is_some_and(|fed| {
-            self.design.as_ref().is_some_and(|figures| {
-                figures.serial != fed.serial || figures.key != fed.design.material
-            })
+        self.look(&ui, &outside, now);
+        // Read again: the look may have read the library's rows.
+        self.outside = Some(Outside {
+            library: self.catalogue.held_revision(),
+            ..outside
         });
-        let stale = !solving
-            && self
-                .stale_since
-                .is_some_and(|since| now.duration_since(since) >= STALE_GRACE);
-        if stale && self.tilt_requested && self.run.is_none() {
-            self.tilt_requested = false;
-            self.flash = Some((
-                "Solve the design first, then measure the tilt.".to_owned(),
-                now,
-            ));
-        }
-        if self
-            .flash
-            .as_ref()
-            .is_some_and(|(_, at)| now.duration_since(*at) >= NOTE_HOLD)
+        self.changed = false;
+        self.due = self.next_due(self.ms(now));
+    }
+
+    /// What a look would depend on outside the hub; `None` while the editor state is borrowed.
+    fn outside_of(&self, ui: &MainWindow, editor: &RefCell<EditorState>) -> Option<Outside> {
+        let generation = editor.try_borrow().ok()?.current_generation();
+        let (epoch, present) = baseline_marker();
+        Some(Outside {
+            epoch,
+            present,
+            generation,
+            solving: ui.global::<EditorModel>().get_solve_running(),
+            held_up: long_jobs::refusal(LongJob::BaselineFigures).is_some(),
+            window_deg: display_tilt_window_deg(),
+            custom: self
+                .render_ctx
+                .as_deref()
+                .and_then(custom_list)
+                .map(|list| Arc::as_ptr(&list).addr()),
+            library: self.catalogue.held_revision(),
+        })
+    }
+
+    /// Whether the tick at `now_ms` has anything to do beyond the running job.
+    fn needs_look(&self, now_ms: u64, outside: &Outside) -> bool {
+        self.changed
+            || self.optics_pending
+            || self.outside.as_ref() != Some(outside)
+            || self.due.is_some_and(|due| now_ms >= due)
+    }
+
+    /// The next moment after `now_ms` at which the passing of time alone calls for a look.
+    fn next_due(&self, now_ms: u64) -> Option<u64> {
+        // One millisecond on, so that the clock's rounding does not fall short of the wait.
+        let retry = self
+            .refused_at
+            .map(|at| self.ms(at + RETRY_AFTER).saturating_add(1))
+            .filter(|&at| at > now_ms);
+        [self.book.next_due_ms(now_ms), retry]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The work of a tick in which something happened.
+    fn look(&mut self, ui: &MainWindow, outside: &Outside, now: Instant) {
+        #[cfg(test)]
         {
-            self.flash = None;
+            self.looks += 1;
+        }
+        self.sync_baseline(outside.epoch, outside.present, now);
+        // "Compare" in the command bar waits for it.
+        ui.global::<EditorModel>()
+            .set_has_snapshot(outside.present);
+        let refused = self.advance(now, outside.generation, outside.solving);
+        // The card may be out of sight (Diagram view, folded, another tab).
+        if let Some(why) = refused {
+            show_toast(ui, &why, MessageKind::Info);
+        }
+        // The strip's figures start by themselves, so they wait for whatever holds the cores.
+        if self.run.is_none() && long_jobs::refusal(LongJob::BaselineFigures).is_none() {
+            self.start_next(now);
+            if let Some(run) = &mut self.run {
+                run.ticket = long_jobs::begin(ui, JobSpec::plain(LongJob::BaselineFigures)).ok();
+            }
         }
 
-        // Dimmed as soon as the figures describe another design than the one on screen (right
-        // after an Undo or an edit), not only after the grace period.
-        let view = self.view(now, stale || rescoring || (behind && self.design.is_some()));
+        let view = self.view(now, outside.present);
         if self.last_view.as_ref() != Some(&view) {
-            present::push(&ui, &view);
+            present::push(ui, &view);
             self.last_view = Some(view);
         }
     }
 
-    /// Files the running job's figures when it is over.
-    fn poll_run(&mut self) {
+    /// Files the running job's figures when it is over, or its failure.
+    fn poll_run(&mut self, now: Instant) {
         let Some(mut run) = self.run.take() else {
             return;
         };
-        match run.handle.poll() {
-            Poll::Running => self.run = Some(run),
-            Poll::Finished(scored) => self.land(&run, *scored),
-            Poll::Died => {
-                self.tilt_requested = false;
+        let end = match run.handle.poll() {
+            JobPoll::Running { .. } => {
+                self.run = Some(run);
+                return;
             }
-        }
-    }
-
-    /// Files `scored`, the figures of `run`.
-    fn land(&mut self, run: &Run, scored: Scored) {
-        if run.tilt {
-            self.tilt_requested = false;
-        }
-        if scored.baseline == Part::Cancelled || scored.design == Part::Cancelled {
-            return;
-        }
-        if run.scores_baseline
-            && run.epoch == self.baseline.epoch
-            && let Part::Scored(metrics) = scored.baseline
+            JobPoll::Finished(scored) => Ok(scored),
+            JobPoll::Died(reason) => Err(reason),
+        };
+        // The run is over: its ticket ends before the figures are filed.
+        if let Some(ticket) = run.ticket.take()
+            && let Some(ui) = self.ui.as_ref().and_then(Weak::upgrade)
         {
-            self.baseline.scored_profiles = scored.baseline_profiles;
-            let moved_material = self
-                .baseline
-                .scored
-                .as_ref()
-                .is_some_and(|(key, _)| *key != run.key);
-            if moved_material {
-                self.baseline.rescored_for = Some(present::material_label(&run.key));
-            }
-            self.baseline.scored = Some((run.key.clone(), metrics));
+            ticket.finish(&ui);
         }
-        if let Part::Scored(metrics) = scored.design {
-            self.design = Some(DesignFigures {
-                serial: run.serial,
-                generation: run.generation,
-                key: run.key.clone(),
-                metrics,
-                tilt_profiles: scored.design_profiles,
-            });
+        self.changed = true;
+        match end {
+            Ok(scored) => {
+                let part = scored_part(run.key, scored);
+                // The book compares with the material of this moment: an answer of a
+                // material that is gone is dropped.
+                self.refresh_optics();
+                self.book.file_parts(run.job, part);
+            }
+            Err(reason) => {
+                tracing::warn!(%reason, "The figures could not be scored");
+                let now_ms = self.ms(now);
+                self.book.fail_job(run.job, now_ms);
+            }
         }
     }
 
-    /// Starts a job when the design now (or the Baseline, or a tilt measurement) needs one.
-    fn start_next(&mut self, now: Instant, generation: u64) {
-        let Some(fed) = self.fed.as_ref() else {
+    /// Starts the job the book asks for at `now`. Both sides are scored under the material of
+    /// the design now; the Baseline keeps its own effects and axis.
+    fn start_next(&mut self, now: Instant) {
+        if !may_start(self.refused_at, now) {
+            return;
+        }
+        let now_ms = self.ms(now);
+        let Some(job) = self.book.next_job(now_ms) else {
             return;
         };
-        // The masts are those of an earlier design: wait for the solve of this one.
-        if fed.generation != generation {
-            return;
-        }
-        let tilt = self.tilt_requested;
-        if !tilt && now.duration_since(fed.at) < DEBOUNCE {
-            return;
-        }
-        let key = fed.design.material.clone();
-        let design_done = self
-            .design
-            .as_ref()
-            .is_some_and(|figures| figures.serial == fed.serial && figures.key == key);
-        let baseline_done = !self.baseline.present
-            || self
-                .baseline
-                .scored
-                .as_ref()
-                .is_some_and(|(scored_key, _)| *scored_key == key);
-        if design_done && baseline_done && !tilt {
-            return;
-        }
-        let baseline_part = (self.baseline.present && (!baseline_done || tilt))
-            .then(baseline_clone)
-            .flatten()
-            .filter(|(epoch, _)| *epoch == self.baseline.epoch)
-            .map(|(_, snapshot): (u64, DesignSnapshot)| (snapshot.design, snapshot.solved));
-        let design_part = (!design_done || tilt).then(|| (fed.design.clone(), fed.solved.clone()));
-        if baseline_part.is_none() && design_part.is_none() {
-            return;
-        }
-        let Some(render_ctx) = self.render_ctx.as_ref() else {
+        let Some(current) = self.book.fed_design().cloned() else {
+            self.book.abandon_job(job);
             return;
         };
-        let custom_materials = render_ctx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .custom_materials
-            .as_ref()
-            .clone();
-        // A design that names no material is scored at its own refractive index, not as
-        // diamond: the same defaulting Optimize and the sweep do.
-        let mut material = key.clone();
-        let _ = default_optimize_material_ri(&fed.design, &mut material, &custom_materials);
-        let (serial, fed_generation) = (fed.serial, fed.generation);
-        let scores_baseline = baseline_part.is_some();
-        let job = Job {
-            design: design_part,
-            baseline: baseline_part,
+        let subject = match job.side {
+            Side::Design => Some((Arc::clone(&current), self.book.solved_masts(job.generation))),
+            Side::Baseline => baseline_clone()
+                .filter(|(epoch, _)| *epoch == self.book.baseline_epoch())
+                .map(|(_, snapshot): (u64, DesignSnapshot)| {
+                    (Arc::new(snapshot.design), snapshot.solved)
+                }),
+        };
+        let Some((design, solved)) = subject else {
+            self.book.abandon_job(job);
+            return;
+        };
+        // The very value the figures are filed under. A design that names no material is
+        // scored at its own refractive index, not as diamond; one that cannot be resolved is
+        // not scored, and the book's view says why.
+        let Some(Ok(material)) = self.book.material() else {
+            self.book.abandon_job(job);
+            return;
+        };
+        let material = material.clone();
+        let key = side_key(&self.catalogue, &current, &design);
+        let scoring = Job {
+            design,
+            solved,
             material,
-            custom_materials,
-            tilt,
+            tilt: job.tilt,
         };
-        // A refused thread leaves the strip as it is; the next tick tries again.
-        if let Ok(handle) = worker::start(job) {
-            self.run = Some(Run {
-                handle,
-                tilt,
-                scores_baseline,
-                serial,
-                generation: fed_generation,
-                epoch: self.baseline.epoch,
-                key,
-            });
-        }
-    }
-
-    /// What the strip shows now.
-    fn view(&self, now: Instant, stale: bool) -> View {
-        let (cells, note) = self.cells_and_note();
-        let note = match &self.flash {
-            Some((text, _)) => text.clone(),
-            None => note,
-        };
-        let label = if self.baseline.present {
-            present::label_text(
-                self.baseline.origin.label(),
-                now.duration_since(self.baseline.since).as_secs(),
-            )
-        } else {
-            String::new()
-        };
-        View {
-            has_baseline: self.baseline.present,
-            label,
-            cells,
-            stale,
-            busy: self.run.is_some() || self.tilt_requested,
-            measuring_tilt: self.tilt_requested || self.run.as_ref().is_some_and(|run| run.tilt),
-            note,
-        }
-    }
-
-    /// The figure cells, and the sentence under them: a re-scored Baseline, or why there are none.
-    fn cells_and_note(&self) -> (Vec<CellView>, String) {
-        let Some(design) = &self.design else {
-            return (Vec::new(), String::new());
-        };
-        let Some((baseline_key, baseline_metrics)) = &self.baseline.scored else {
-            let note = if self.baseline.present {
-                "Scoring the Baseline...".to_owned()
-            } else {
-                String::new()
-            };
-            return (Vec::new(), note);
-        };
-        if *baseline_key != design.key {
-            let note = format!(
-                "Scoring the Baseline for {}...",
-                present::material_label(&design.key)
-            );
-            return (Vec::new(), note);
-        }
-        match (baseline_metrics, &design.metrics) {
-            (Some(was), Some(now)) => {
-                let note = self
-                    .baseline
-                    .rescored_for
-                    .as_ref()
-                    .map_or_default(|material| format!("Baseline re-scored for {material}."));
-                let window_deg = display_tilt_window_deg();
-                let was =
-                    displayed_figures(was, self.baseline.scored_profiles.as_deref(), window_deg);
-                let now = displayed_figures(now, design.tilt_profiles.as_deref(), window_deg);
-                (present::cells_of(&figure_deltas(&was, &now)), note)
+        // A refused thread leaves the strip as it is; a later tick tries again.
+        match worker::start(scoring) {
+            // The tick, which has the window, gives the run its ticket.
+            Ok(handle) => {
+                self.refused_at = None;
+                self.run = Some(Run {
+                    job,
+                    handle,
+                    key,
+                    ticket: None,
+                });
             }
-            (None, _) => (
-                Vec::new(),
-                "The Baseline gives no stone, so there is nothing to compare with.".to_owned(),
-            ),
-            (_, None) => (
-                Vec::new(),
-                "This design gives no stone, so there are no figures.".to_owned(),
-            ),
+            Err(error) => {
+                self.book.abandon_job(job);
+                // Said once for a row of refusals.
+                if self.refused_at.is_none() {
+                    tracing::warn!(
+                        "{}",
+                        refusal_sentence("The figures could not be scored", &error)
+                    );
+                }
+                self.refused_at = Some(now);
+            }
         }
     }
-}
-
-/// Whether a solve of `generation` is older than what the strip already holds: the last masts fed
-/// (`fed_generation`) or the generation the open design started at (`floor`). A late solve of a
-/// design that was edited, undone or replaced while it ran must not replace the newer masts: the
-/// figures would be scored for a design that is gone and shown as the current ones.
-pub(super) const fn feed_is_outdated(
-    fed_generation: Option<u64>,
-    floor: u64,
-    generation: u64,
-) -> bool {
-    if generation < floor {
-        return true;
-    }
-    matches!(fed_generation, Some(fed) if fed > generation)
-}
-
-/// `metrics` as the strip shows it: its tilt average is the mean of `profiles` over the tilts up
-/// to `window_deg` each way. Without profiles (or without a tilt average) it is `metrics` itself.
-/// At 90 degrees the mean is the all-tilts one, bit for bit.
-pub(super) fn displayed_figures(
-    metrics: &RowMetrics,
-    profiles: Option<&[AxisProfile]>,
-    window_deg: u8,
-) -> RowMetrics {
-    let mut shown = *metrics;
-    if let (Some(profiles), Some(_)) = (profiles, shown.tilt) {
-        shown.tilt = Some(average_axis_profiles_within(
-            profiles,
-            f32::from(window_deg),
-        ));
-    }
-    shown
 }
 
 /// Connects the window: the handles the tick reads, and the timer that calls it.
@@ -621,18 +561,21 @@ pub(super) fn attach(
     editor: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
 ) {
-    HUB.with(|cell| {
-        let mut hub = cell.borrow_mut();
+    HUB.with_mut(|hub| {
         hub.ui = Some(ui.as_weak());
         hub.editor = Some(Rc::clone(editor));
         hub.render_ctx = Some(Arc::clone(render_ctx));
         // The first tick pushes a Baseline installed before the window was wired (the design a
         // startup restore opens).
-        hub.timer.start(TimerMode::Repeated, TICK, tick_now);
+        hub.timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(TICK_MS),
+            tick_now,
+        );
     });
     // A new Tilt Average Range shows the figures again at once (the tick would catch it within
-    // 100 ms). The sink is first called while it registers, with the hub still borrowed, which
-    // `tick_now` skips.
+    // 100 ms). The sink is called once while it registers; the borrow above has ended, so that
+    // call is a full look and does not wait for the timer.
     let weak = ui.as_weak();
     register_tilt_range_sink(move |_| {
         if weak.upgrade().is_none() {
@@ -643,82 +586,84 @@ pub(super) fn attach(
     });
 }
 
-/// The timer's callback.
-fn tick_now() {
-    HUB.with(|cell| {
-        // A tick that lands while the hub is borrowed (it is not, on one thread, unless a
-        // callback of ours pumped the event loop) is skipped; the next one catches up.
-        if let Ok(mut hub) = cell.try_borrow_mut() {
-            hub.tick(Instant::now());
-        }
-    });
+/// Stops the timer and abandons pending and running scoring on accepted close.
+pub(in crate::gui::editor) fn stop_for_close() {
+    let hub = HUB.take();
+    hub.timer.stop();
 }
 
-/// Lets go of the window and everything scored for it. See `gui::window_release`.
-pub(super) fn release() {
-    HUB.with(|cell| {
-        if let Ok(mut hub) = cell.try_borrow_mut() {
-            *hub = Hub::new();
-        }
-    });
+/// The timer's callback.
+fn tick_now() {
+    // A tick that lands while the hub is borrowed (it is not, on one thread, unless a
+    // callback of ours pumped the event loop) is skipped; the next one catches up.
+    let _ = HUB.try_with_mut(|hub| hub.tick(Instant::now()));
 }
 
 /// Feeds the masts of a solve of `design` at `generation`: the strip scores them. A no-op until
 /// the window is wired.
-pub(super) fn feed_solved(design: &Design, solved: &[SolvedTier], generation: u64) {
-    HUB.with(|cell| {
-        if let Ok(mut hub) = cell.try_borrow_mut() {
+pub(super) fn feed_solved(design: &Arc<Design>, solved: &[SolvedTier], generation: u64) {
+    let _ = HUB.try_with_mut(|hub| {
+        if hub.ui.is_some() {
             hub.feed(design, solved, generation, Instant::now());
         }
     });
 }
 
-/// The Baseline's figures and the material they were scored under; the figures are `None` for a
-/// Baseline that gives no stone. `None` while the Baseline is not scored yet.
-#[must_use]
-pub(in crate::gui::editor) fn baseline_figures() -> Option<(MaterialSelection, Option<RowMetrics>)>
-{
-    HUB.with(|cell| {
-        cell.try_borrow()
-            .ok()
-            .and_then(|hub| hub.baseline.scored.clone())
-    })
+/// Whether no figures are being worked out, as the strip was last told.
+#[cfg(any(test, feature = "ui-harness"))]
+pub(in crate::gui::editor) fn at_rest() -> bool {
+    HUB.try_with_mut(|hub| hub.last_view.as_ref().is_none_or(|view| !view.status.busy))
+        .unwrap_or(false)
 }
 
-/// The figures of the design as it is at `generation` and the material they were scored under;
-/// `None` when the strip has not scored that generation (yet).
+/// The Baseline's figures and the whole comparison key they were scored under (material,
+/// optics, the Baseline's effects); the figures are `None` for a Baseline that gives no stone.
+/// `None` while the Baseline is not scored under the material of the design now.
+#[must_use]
+pub(in crate::gui::editor) fn baseline_figures() -> Option<(String, Option<RowMetrics>)> {
+    HUB.try_with_mut(|hub| {
+        hub.refresh_optics();
+        hub.book.baseline_figures()
+    })
+    .flatten()
+}
+
+/// Gives the strip the window's catalogue of the library's custom materials, which its
+/// comparison keys are made with.
+pub(in crate::gui::editor) fn set_catalogue(catalogue: Catalogue) {
+    let _ = HUB.try_with_mut(|hub| {
+        hub.catalogue = catalogue;
+        hub.optics_seen = None;
+        hub.changed = true;
+    });
+}
+
+/// The figures of the design as it is at `generation` and the whole comparison key they were
+/// scored under (the trial key of the design); `None` when the strip has not scored that
+/// generation (yet) under the material it has now.
 #[must_use]
 pub(in crate::gui::editor) fn design_figures(
     generation: u64,
-) -> Option<(MaterialSelection, Option<RowMetrics>)> {
-    HUB.with(|cell| {
-        let hub = cell.try_borrow().ok()?;
-        hub.design
-            .as_ref()
-            .filter(|figures| figures.generation == generation)
-            .map(|figures| (figures.key.clone(), figures.metrics))
+) -> Option<(String, Option<RowMetrics>)> {
+    HUB.try_with_mut(|hub| {
+        hub.refresh_optics();
+        hub.book.design_figures(generation)
     })
+    .flatten()
 }
 
 /// The masts the last solve produced for the design at `generation`; `None` for another
 /// generation.
 #[must_use]
 pub(in crate::gui::editor) fn solved_masts(generation: u64) -> Option<Vec<SolvedTier>> {
-    HUB.with(|cell| {
-        let hub = cell.try_borrow().ok()?;
-        hub.fed
-            .as_ref()
-            .filter(|fed| fed.generation == generation)
-            .map(|fed| fed.solved.clone())
-    })
+    HUB.try_with_mut(|hub| hub.book.solved_masts(generation))
+        .flatten()
 }
 
-/// "Measure Tilt" (or "Stop").
+/// "Measure Tilt" (or "Stop Measuring").
 pub(super) fn toggle_tilt() {
-    HUB.with(|cell| {
-        if let Ok(mut hub) = cell.try_borrow_mut() {
-            hub.toggle_tilt();
-        }
+    let _ = HUB.try_with_mut(|hub| {
+        hub.toggle_tilt();
     });
 }
 
@@ -738,12 +683,10 @@ pub(in crate::gui::editor) fn install_parts(
         design,
         solved,
         label: label.to_string(),
-        from_retarget_apply: false,
+        origin: SnapshotOrigin::Taken,
     });
-    HUB.with(|cell| {
-        if let Ok(mut hub) = cell.try_borrow_mut() {
-            hub.baseline_installed(epoch, origin, awaiting, &held);
-        }
+    let _ = HUB.try_with_mut(|hub| {
+        hub.baseline_installed(epoch, origin, awaiting, &held, Instant::now());
     });
 }
 

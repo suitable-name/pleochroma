@@ -1,52 +1,28 @@
-//! Stage alignment detection and execution for guided tutorial steps.
+//! Stage alignment of a guided tutorial step.
 //!
-//! Evaluates whether the user's current view, panel visibility, inspector tab, and
-//! accordion sections match the requirements derived by [`pleochroma_editor::guide::stage_for`].
-//! When mismatched, informs [`GuideModel`] so the "Show Me Where" button can appear with
-//! a contextual hint. When clicked, [`apply_stage`] navigates the application to the
-//! expected stage.
+//! The window is read in one place (`shown`) and compared with the stage that
+//! [`pleochroma_editor::guide::stage_for`] derives for the step, giving one list of moves
+//! ([`moves`]). The hint of "Show Me Where" is made from that list, a click carries the list out
+//! and compares again. The comparison runs on three occasions: a step is entered, the button is
+//! clicked, and what the window shows has changed.
 
+mod moves;
+
+use self::moves::{Move, Picture, Shown};
 use super::runtime;
 use crate::{
-    EditorModel, GuideModel, LibraryModel, MainWindow, ParametersModel, ViewportModel,
+    EditorModel, GuideModel, LibraryModel, MainWindow, OptimizeModel, ParametersModel,
+    ViewportModel,
     gui::{
         commands,
+        editor::finished_stone::is_another_stone,
         parameters_dock::{PanelTab, show_panel},
     },
 };
-use pleochroma_editor::guide::{LibraryPanel, StageView, stage_for};
+use pleochroma_editor::guide::{
+    InspectorTab, Stage, StageView, TargetPlace, stage_for, target_place,
+};
 use slint::ComponentHandle;
-
-/// Human-readable label for inspector tab `tab`.
-const fn inspector_tab_name(tab: i32) -> &'static str {
-    match tab {
-        0 => "Tier inspector",
-        1 => "Preform inspector",
-        2 => "Optimize inspector",
-        3 => "Schedule inspector",
-        4 => "History inspector",
-        _ => "inspector",
-    }
-}
-
-/// Human-readable label for parameters tab `tab` of the side panel.
-fn parameters_tab_name(tab: &str) -> &'static str {
-    match tab {
-        "stone" => "Stone parameters",
-        "lighting" => "Lighting parameters",
-        "render_output" => "Render parameters",
-        _ => "parameters",
-    }
-}
-
-/// The side panel tab (`ParametersModel.panel_tab`) of the parameters tab named `tab`.
-fn look_tab_index(tab: &str) -> i32 {
-    match tab {
-        "lighting" => PanelTab::Lighting as i32,
-        "render_output" => PanelTab::Render as i32,
-        _ => PanelTab::Stone as i32,
-    }
-}
 
 /// The side panel tab `index` (`ParametersModel.panel_tab`) as the panel's own type.
 const fn panel_tab_of(index: i32) -> PanelTab {
@@ -58,395 +34,368 @@ const fn panel_tab_of(index: i32) -> PanelTab {
     }
 }
 
-/// What a stage needs of the side panel.
-#[derive(Debug, PartialEq, Eq)]
-enum PanelNeed {
-    /// The stage does not care which tab is open.
-    Nothing,
-    /// This tab (`ParametersModel.panel_tab`), unfolded.
-    Exactly(i32),
-    /// Any of the three look tabs (Stone, Lighting, Render), unfolded.
-    AnyLookTab,
-}
-
-/// The side panel tab a stage needs. A stage that names a parameters tab wants it; otherwise a
-/// stage that asks for the Tiers view or has its controls in the tier editor wants the Tiers tab,
-/// and one that asks for the Look view wants a look tab.
-fn panel_need(
-    tiers_stage: bool,
-    look_stage: bool,
-    parameters_tab: Option<&str>,
-    tier_editor_stage: bool,
-) -> PanelNeed {
-    let fallback = if tiers_stage || tier_editor_stage {
-        PanelNeed::Exactly(PanelTab::Tiers as i32)
-    } else if look_stage {
-        PanelNeed::AnyLookTab
-    } else {
-        PanelNeed::Nothing
-    };
-    parameters_tab.map_or(fallback, |tab| PanelNeed::Exactly(look_tab_index(tab)))
-}
-
-/// Capitalizes the first character of string `s`.
-fn capitalize(s: &str) -> String {
-    let mut chars = s.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().collect::<String>() + chars.as_str()
+/// The stage of the step the open guide is on, whether that step waits for an inspector tab,
+/// and where its outlined control is. `None`: no guide is open, or the model names no guide of
+/// the catalogue.
+fn current_stage(ui: &MainWindow) -> Option<(Stage, bool, TargetPlace)> {
+    let model = ui.global::<GuideModel>();
+    if !model.get_open() {
+        return None;
+    }
+    let index = usize::try_from(model.get_step_index()).ok()?;
+    runtime::with_guide(model.get_guide_id().as_str(), |guide| {
+        let step = guide.steps.get(index);
+        let any_tab = step.is_some_and(|step| step.goal.reads_inspector_tab());
+        let place = step
+            .and_then(|step| target_place(&step.highlight_target))
+            .unwrap_or(TargetPlace::Elsewhere);
+        (stage_for(guide, index), any_tab, place)
     })
 }
 
-/// Joins the required staging actions into one hint sentence.
-fn format_hint(actions: &[String]) -> String {
-    match actions.len() {
-        0 => String::new(),
-        1 => capitalize(&actions[0]),
-        2 => format!("{} & {}", capitalize(&actions[0]), actions[1]),
-        _ => {
-            let (last, head) = actions.split_last().unwrap();
-            let mut formatted = Vec::with_capacity(head.len());
-            for (i, action) in head.iter().enumerate() {
-                if i == 0 {
-                    formatted.push(capitalize(action));
-                } else {
-                    formatted.push(action.clone());
-                }
-            }
-            format!("{} & {last}", formatted.join(", "))
-        }
-    }
-}
-
-/// Checks whether current application state matches the stage required for the current guide step.
-///
-/// If mismatched, sets `GuideModel.stage_mismatched` to `true` and a descriptive `stage_hint`.
-/// If aligned, resets `GuideModel.stage_mismatched` to `false`.
-pub(super) fn check_stage_alignment(ui: &MainWindow) {
-    let guide_model = ui.global::<GuideModel>();
-    if !guide_model.get_open() {
-        return;
-    }
-
-    let guide_id = guide_model.get_guide_id();
-    let step_index = guide_model.get_step_index();
-    let Ok(step_index) = usize::try_from(step_index) else {
-        return;
-    };
-
-    let Some(guide) = runtime::guide(guide_id.as_str()) else {
-        return;
-    };
-    let wanted = stage_for(&guide, step_index);
-
-    let active_tab = ui.get_active_tab();
-    let is_edit = active_tab == 0 && ui.global::<ViewportModel>().get_view_owner() == 1;
-    let in_design_place = active_tab == 0;
-    let library_collapsed = ui.global::<LibraryModel>().get_panel_collapsed();
-
+/// What the window shows now, as far as a stage can ask for it. The mirror `shown` of
+/// `GuideOverlayLayer` (`ui/components/guide_panel.slint`) holds every property read here.
+fn shown(ui: &MainWindow) -> Shown {
     let editor = ui.global::<EditorModel>();
-    let inspector_tab = editor.get_inspector_tab();
-    let inspector_collapsed = editor.get_inspector_collapsed();
-    let tier_table_collapsed = editor.get_tier_table_collapsed();
-    let settings_collapsed = editor.get_settings_collapsed();
-
-    let params = ui.global::<ParametersModel>();
-    let params_open = params.get_open();
-    let params_tab = params.get_panel_tab();
-
-    let mut actions = Vec::new();
-
-    // 1. View alignment
-    match wanted.view {
-        StageView::Tiers => {
-            if !is_edit {
-                actions.push("show your own design".to_string());
-            }
-        }
-        StageView::Look => {
-            if !in_design_place {
-                actions.push("go to the Design place".to_string());
-            }
-        }
-        StageView::Either => {}
-    }
-
-    // 2. Library panel alignment
-    match wanted.library {
-        LibraryPanel::Hidden => {
-            if !library_collapsed {
-                actions.push("hide Library panel".to_string());
-            }
-        }
-        LibraryPanel::Shown => {
-            if library_collapsed {
-                actions.push("open Library panel".to_string());
-            }
-        }
-        LibraryPanel::Keep => {}
-    }
-
-    // 3. Inspector tab and collapsed state
-    if let Some(t) = wanted.inspector_tab
-        && (!is_edit || inspector_collapsed || inspector_tab != t)
-    {
-        actions.push(format!("open {}", inspector_tab_name(t)));
-    }
-
-    // 4. Accordion sections
-    if wanted.expand_tier_table && tier_table_collapsed {
-        actions.push("expand Tier Table".to_string());
-    }
-
-    if wanted.expand_settings && settings_collapsed {
-        actions.push("open Design Settings".to_string());
-    }
-
-    // 5. Side panel
-    let tier_editor_stage =
-        wanted.inspector_tab.is_some() || wanted.expand_tier_table || wanted.expand_settings;
-    match panel_need(
-        matches!(wanted.view, StageView::Tiers),
-        matches!(wanted.view, StageView::Look),
-        wanted.parameters_tab,
-        tier_editor_stage,
-    ) {
-        PanelNeed::Exactly(index) => {
-            if !params_open || params_tab != index {
-                actions.push(wanted.parameters_tab.map_or_else(
-                    || "open the Tiers tab".to_string(),
-                    |tab| format!("open {}", parameters_tab_name(tab)),
-                ));
-            }
-        }
-        PanelNeed::AnyLookTab => {
-            if !params_open || params_tab == PanelTab::Tiers as i32 {
-                actions.push(format!("open {}", parameters_tab_name("stone")));
-            }
-        }
-        PanelNeed::Nothing => {}
-    }
-
-    if actions.is_empty() {
-        guide_model.set_stage_mismatched(false);
-    } else {
-        let hint = format_hint(&actions);
-        guide_model.set_stage_mismatched(true);
-        guide_model.set_stage_hint(hint.into());
+    let parameters = ui.global::<ParametersModel>();
+    let design_place = ui.get_active_tab() == commands::TAB_3D;
+    Shown {
+        design_place,
+        pane: Some(editor.get_pane_shown())
+            .filter(|pane| design_place && (0..=1).contains(pane)),
+        picture: Picture::of(
+            is_another_stone(ui.global::<ViewportModel>().get_view_owner()),
+            editor.get_has_design(),
+        ),
+        library_open: !ui.global::<LibraryModel>().get_panel_collapsed(),
+        inspector: (!editor.get_inspector_collapsed())
+            .then(|| InspectorTab::from_index(editor.get_inspector_tab()))
+            .flatten(),
+        tier_table_open: !editor.get_tier_table_collapsed(),
+        panel: parameters
+            .get_open()
+            .then(|| panel_tab_of(parameters.get_panel_tab())),
     }
 }
 
-/// Whether a stage that pins no view still needs the Design place on screen: its controls are in
-/// the tier editor (inspector, tier table, design settings) or in the side panel, and both live
-/// on the Design place only.
-const fn needs_3d_tab(tier_editor_stage: bool, parameters_stage: bool) -> bool {
-    tier_editor_stage || parameters_stage
+/// Sets `GuideModel.stage_mismatched`, and `stage_hint` when the window does not show what the
+/// current step asks for. Does nothing while no guide is open.
+pub(super) fn check_stage_alignment(ui: &MainWindow) {
+    let Some((stage, any_inspector_tab, place)) = current_stage(ui) else {
+        return;
+    };
+    let model = ui.global::<GuideModel>();
+    let pane = moves::pane_of(place, ui.global::<EditorModel>().get_has_design());
+    let list = moves::moves(&stage, any_inspector_tab, pane, &shown(ui));
+    let hint = moves::verdict(model.get_step_done(), model.get_revisiting(), &list);
+    let mismatched = hint.is_some();
+    if let Some(text) = hint {
+        model.set_stage_hint(text.into());
+    }
+    model.set_stage_mismatched(mismatched);
 }
 
-/// Navigates the application UI to align with the current step's required stage.
-///
-/// Switches view tabs, toggles library panel visibility, selects inspector tabs,
-/// expands required accordions, opens parameters tabs, asks for the pane of the short
-/// one-pane layout, and reframes the camera. Nothing is fired for a part that is already
-/// as the stage wants it.
-pub(super) fn apply_stage(ui: &MainWindow) {
-    let guide_model = ui.global::<GuideModel>();
-    if !guide_model.get_open() {
-        return;
+/// Sets the switches the entered step's stage names (Keep the Design's Look). A step that names
+/// none leaves them as they are.
+pub(super) fn apply_stage_switches(ui: &MainWindow) {
+    if let Some(keep) = current_stage(ui).and_then(|(stage, ..)| stage.keep_look) {
+        ui.global::<OptimizeModel>().set_keep_look(keep);
     }
+}
 
-    let guide_id = guide_model.get_guide_id();
-    let step_index = guide_model.get_step_index();
-    let Ok(step_index) = usize::try_from(step_index) else {
-        return;
-    };
-
-    let Some(guide) = runtime::guide(guide_id.as_str()) else {
-        return;
-    };
-    let wanted = stage_for(&guide, step_index);
-
-    // 1. View transition, through the helpers the palette and the buttons use: they fire the
-    // tab callback only when something changes (a second "Show Me Where" must not re-raise
-    // the "design picture opened" event), and showing the Tiers view gives the picture back to the design. A
-    // stage that names no view but has its controls in the inspector or the side panel still
-    // needs the Design place, where both live; that tab is never locked by a guide.
-    let tier_editor_stage =
-        wanted.inspector_tab.is_some() || wanted.expand_tier_table || wanted.expand_settings;
-    match wanted.view {
-        StageView::Tiers => commands::show_edit_view(ui),
-        StageView::Look => {
-            if guide_model.invoke_allows_view_tabs() && !commands::edit_view_showing(ui) {
+/// Carries out one move of the list. The place of a Look stage is shown with the event the
+/// viewing lessons wait for.
+fn carry_out(ui: &MainWindow, stage: &Stage, step: Move) {
+    match step {
+        Move::ShowDesignPlace => {
+            if stage.view == StageView::Look {
                 commands::show_design_picture(ui);
-            }
-        }
-        StageView::Either => {
-            if needs_3d_tab(tier_editor_stage, wanted.parameters_tab.is_some()) {
+            } else {
                 commands::show_tab(ui, commands::TAB_3D);
             }
         }
+        Move::GiveBackPicture => commands::show_edit_view(ui),
+        Move::FoldLibrary => set_library_collapsed(ui, true),
+        Move::OpenLibrary => set_library_collapsed(ui, false),
+        Move::OpenInspector(tab) => {
+            let editor = ui.global::<EditorModel>();
+            editor.set_inspector_tab(tab.index());
+            editor.set_inspector_collapsed(false);
+        }
+        Move::UnfoldInspector => ui.global::<EditorModel>().set_inspector_collapsed(false),
+        Move::UnfoldTierTable => ui.global::<EditorModel>().set_tier_table_collapsed(false),
+        Move::OpenPanel(tab) => show_panel(ui, tab),
+        Move::ShowPane(pane) => commands::request_pane(ui, pane),
     }
+}
 
-    // 2. Library panel
+/// Folds or opens the library list and tells the listeners.
+fn set_library_collapsed(ui: &MainWindow, collapsed: bool) {
     let library = ui.global::<LibraryModel>();
-    match wanted.library {
-        LibraryPanel::Hidden => {
-            if !library.get_panel_collapsed() {
-                library.set_panel_collapsed(true);
-                library.invoke_panel_collapsed_changed(true);
-            }
-        }
-        LibraryPanel::Shown => {
-            if library.get_panel_collapsed() {
-                library.set_panel_collapsed(false);
-                library.invoke_panel_collapsed_changed(false);
-            }
-        }
-        LibraryPanel::Keep => {}
+    library.set_panel_collapsed(collapsed);
+    library.invoke_panel_collapsed_changed(collapsed);
+}
+
+/// "Show Me Where": carries out the moves of the current step, asks for the pane of the short
+/// one-pane layout, reframes the camera, and compares the window with the stage again. Nothing
+/// is done for a part that is already as the stage wants it.
+pub(super) fn apply_stage(ui: &MainWindow) {
+    let Some((stage, any_inspector_tab, place)) = current_stage(ui) else {
+        return;
+    };
+    let pane = moves::pane_of(place, ui.global::<EditorModel>().get_has_design());
+    for step in moves::moves(&stage, any_inspector_tab, pane, &shown(ui)) {
+        carry_out(ui, &stage, step);
     }
 
-    // 3. Inspector
-    let editor = ui.global::<EditorModel>();
-    editor.set_inspector_collapsed(false);
-    if let Some(t) = wanted.inspector_tab {
-        editor.set_inspector_tab(t);
-    }
-    if wanted.expand_tier_table {
-        editor.set_tier_table_collapsed(false);
-    }
-    if wanted.expand_settings {
-        editor.set_settings_collapsed(false);
-    }
     // The short one-pane layout shows the 3D view or the tier editor, not both. The pane of
     // the step's outlined control wins (`Tab3dContent` reads the guide's target when a pane
     // request arrives); a step without one gets the tier editor when its stage names a part
     // of it, and otherwise keeps the pane (-1).
     commands::request_pane(
         ui,
-        if tier_editor_stage {
+        if moves::tier_parts(&stage) {
             commands::PANE_TIER_EDITOR
         } else {
             -1
         },
     );
 
-    // 4. Side panel, through the one helper that opens its tabs
-    let parameters = ui.global::<ParametersModel>();
-    let (panel_open, panel_tab) = (parameters.get_open(), parameters.get_panel_tab());
-    match panel_need(
-        matches!(wanted.view, StageView::Tiers),
-        matches!(wanted.view, StageView::Look),
-        wanted.parameters_tab,
-        tier_editor_stage,
-    ) {
-        PanelNeed::Exactly(index) => {
-            if !panel_open || panel_tab != index {
-                show_panel(ui, panel_tab_of(index));
-            }
-        }
-        PanelNeed::AnyLookTab => {
-            if !panel_open || panel_tab == PanelTab::Tiers as i32 {
-                show_panel(ui, PanelTab::Stone);
-            }
-        }
-        PanelNeed::Nothing => {}
-    }
-
-    // 5. Camera reframe
-    if let Some((yaw, pitch)) = wanted.focus.pose() {
+    if let Some((yaw, pitch)) = stage.focus.pose() {
         let _ = crate::gui::render::camera_handles::set_camera_pose(yaw, pitch, None);
     }
 
-    // 6. Mark aligned
-    guide_model.set_stage_mismatched(false);
+    check_stage_alignment(ui);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::editor::guide::launch;
+    use pleochroma_cut_ui_units::{Calls, on_ui_thread, pump};
+    use pleochroma_editor::guide::{GuideCatalog, viewing_events};
+    use slint::{ModelRc, SharedString, VecModel};
 
-    #[test]
-    fn a_stage_without_a_view_needs_the_3d_tab_for_tier_editor_and_parameters_targets() {
-        assert!(needs_3d_tab(true, false));
-        assert!(needs_3d_tab(false, true));
-        assert!(needs_3d_tab(true, true));
-        // A dialog or preference step: wherever the learner is.
-        assert!(!needs_3d_tab(false, false));
+    /// Opens step `index` of guide `id` in the model, as the panel would.
+    fn at_step(ui: &MainWindow, id: &str, index: i32) {
+        let guide = ui.global::<GuideModel>();
+        guide.set_open(true);
+        guide.set_guide_id(id.into());
+        guide.set_step_index(index);
     }
 
-    #[test]
-    fn capitalize_handles_empty_and_casing() {
-        assert_eq!(capitalize(""), "");
-        assert_eq!(capitalize("open Tier inspector"), "Open Tier inspector");
-        assert_eq!(capitalize("Show your own design"), "Show your own design");
+    /// What the check and the click may change: the place, the folds and the tabs.
+    fn window_state(ui: &MainWindow) -> (i32, bool, bool, bool, i32, bool, i32) {
+        let editor = ui.global::<EditorModel>();
+        let panel = ui.global::<ParametersModel>();
+        (
+            ui.get_active_tab(),
+            ui.global::<LibraryModel>().get_panel_collapsed(),
+            editor.get_tier_table_collapsed(),
+            editor.get_inspector_collapsed(),
+            editor.get_inspector_tab(),
+            panel.get_open(),
+            panel.get_panel_tab(),
+        )
     }
 
-    #[test]
-    fn format_hint_single_action() {
-        let actions = vec!["open Preform inspector".to_string()];
-        assert_eq!(format_hint(&actions), "Open Preform inspector");
+    /// The tour's tier table step on a window with parts missing, then a library step.
+    fn check_folded_parts(ui: &MainWindow) {
+        let guide = ui.global::<GuideModel>();
+        let editor = ui.global::<EditorModel>();
+        let library = ui.global::<LibraryModel>();
+        let panel = ui.global::<ParametersModel>();
 
-        let actions = vec!["expand Tier Table".to_string()];
-        assert_eq!(format_hint(&actions), "Expand Tier Table");
-
-        let actions = vec!["go to the Design place".to_string()];
-        assert_eq!(format_hint(&actions), "Go to the Design place");
-    }
-
-    #[test]
-    fn format_hint_two_actions() {
-        let actions = vec![
-            "show your own design".to_string(),
-            "open Tier inspector".to_string(),
-        ];
+        at_step(ui, "welcome-tour", 3);
+        editor.set_tier_table_collapsed(true);
+        editor.set_inspector_collapsed(true);
+        library.set_panel_collapsed(false);
+        panel.invoke_show_panel(2);
+        ui.set_active_tab(1);
+        check_stage_alignment(ui);
+        assert!(guide.get_stage_mismatched());
         assert_eq!(
-            format_hint(&actions),
-            "Show your own design & open Tier inspector"
+            guide.get_stage_hint().as_str(),
+            "Go to the Design place, fold the library list, unfold the tier table and open \
+             the side panel's Tiers tab"
         );
+        apply_stage(ui);
+        // The one-pane layout takes the pane request in a change handler; the window's mirror
+        // of what is shown then compares again.
+        pump(0);
+        check_stage_alignment(ui);
+        assert_eq!(ui.get_active_tab(), 0);
+        assert!(library.get_panel_collapsed());
+        assert!(!editor.get_tier_table_collapsed());
+        assert_eq!(panel.get_panel_tab(), 0);
+        assert!(panel.get_open());
+        assert!(editor.get_inspector_collapsed(), "the stage names no tab");
+        assert!(!guide.get_stage_mismatched());
+
+        at_step(ui, "library-search", 0);
+        library.set_panel_collapsed(true);
+        check_stage_alignment(ui);
+        assert_eq!(guide.get_stage_hint().as_str(), "Open the library list");
+        apply_stage(ui);
+        assert!(!library.get_panel_collapsed());
+        assert!(!guide.get_stage_mismatched());
+    }
+
+    /// The inspector step while a library design holds the picture of an open design.
+    fn check_lent_picture(ui: &MainWindow) {
+        let guide = ui.global::<GuideModel>();
+        let editor = ui.global::<EditorModel>();
+        let viewport = ui.global::<ViewportModel>();
+
+        at_step(ui, "welcome-tour", 4);
+        ui.global::<LibraryModel>().set_panel_collapsed(true);
+        editor.set_inspector_tab(4);
+        editor.set_has_design(true);
+        viewport.set_view_owner(2);
+        check_stage_alignment(ui);
+        assert_eq!(
+            guide.get_stage_hint().as_str(),
+            "Show your own design and open the inspector's Tier tab"
+        );
+        apply_stage(ui);
+        assert_eq!(editor.get_inspector_tab(), 0);
+        assert!(!editor.get_inspector_collapsed());
+        assert!(guide.get_stage_mismatched(), "the owner has not changed yet");
+        assert_eq!(guide.get_stage_hint().as_str(), "Show your own design");
+        viewport.set_view_owner(1);
+        check_stage_alignment(ui);
+        assert!(!guide.get_stage_mismatched());
+    }
+
+    /// A step past the end has an empty stage; a negative index, an unknown guide and a closed
+    /// guide have none.
+    fn check_no_stage(ui: &MainWindow) {
+        let guide = ui.global::<GuideModel>();
+        for case in 0..4 {
+            guide.set_stage_mismatched(true);
+            match case {
+                0 => guide.set_step_index(99),
+                1 => guide.set_step_index(-1),
+                2 => {
+                    guide.set_step_index(4);
+                    guide.set_guide_id("nobody".into());
+                }
+                _ => {
+                    guide.set_guide_id("welcome-tour".into());
+                    guide.set_open(false);
+                }
+            }
+            let before = window_state(ui);
+            check_stage_alignment(ui);
+            apply_stage(ui);
+            assert_eq!(window_state(ui), before, "case {case}");
+            assert_eq!(guide.get_stage_mismatched(), case != 0, "case {case}");
+        }
+    }
+
+    /// A step that waits for a tab only asks for the inspector to be unfolded.
+    fn check_folded_inspector(ui: &MainWindow) {
+        let guide = ui.global::<GuideModel>();
+        let editor = ui.global::<EditorModel>();
+        at_step(ui, "solving-preform", 0);
+        editor.set_has_design(false);
+        ui.global::<ViewportModel>().set_view_owner(0);
+        ui.set_active_tab(0);
+        ui.global::<LibraryModel>().set_panel_collapsed(true);
+        ui.global::<ParametersModel>().invoke_show_panel(0);
+        editor.set_inspector_collapsed(true);
+        let tab = editor.get_inspector_tab();
+        check_stage_alignment(ui);
+        assert_eq!(guide.get_stage_hint().as_str(), "Unfold the inspector");
+        apply_stage(ui);
+        assert!(!editor.get_inspector_collapsed());
+        assert_eq!(editor.get_inspector_tab(), tab);
+        assert!(!guide.get_stage_mismatched());
     }
 
     #[test]
-    fn format_hint_three_actions() {
-        let actions = vec![
-            "show your own design".to_string(),
-            "hide Library panel".to_string(),
-            "open Tier inspector".to_string(),
-        ];
-        assert_eq!(
-            format_hint(&actions),
-            "Show your own design, hide Library panel & open Tier inspector"
-        );
+    fn the_check_and_the_click_read_the_same_window() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            check_folded_parts(&ui);
+            check_lent_picture(&ui);
+            check_no_stage(&ui);
+            check_folded_inspector(&ui);
+        });
     }
 
     #[test]
-    fn a_stage_names_the_side_panel_tab_it_needs() {
-        // A named parameters tab wins over the view.
-        assert_eq!(
-            panel_need(true, false, Some("lighting"), true),
-            PanelNeed::Exactly(2)
-        );
-        assert_eq!(
-            panel_need(false, true, Some("render_output"), false),
-            PanelNeed::Exactly(3)
-        );
-        // The Tiers view and the tier editor's parts live on the Tiers tab.
-        assert_eq!(panel_need(true, false, None, false), PanelNeed::Exactly(0));
-        assert_eq!(panel_need(false, false, None, true), PanelNeed::Exactly(0));
-        // The Look view wants a look tab; a stage without a view wants nothing.
-        assert_eq!(panel_need(false, true, None, false), PanelNeed::AnyLookTab);
-        assert_eq!(panel_need(false, false, None, false), PanelNeed::Nothing);
-        assert_eq!(look_tab_index("stone"), 1);
+    fn a_locked_look_step_still_brings_the_design_place_back() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let catalog = GuideCatalog::new();
+            let lesson = catalog.get("viewing-live-render").expect("the lesson exists");
+            let guide = ui.global::<GuideModel>();
+            let events = Calls::<SharedString>::default();
+            guide.on_event(events.sink());
+            at_step(&ui, "viewing-live-render", 0);
+            guide.set_steps(ModelRc::new(VecModel::from(vec![launch::step_data(
+                0,
+                &lesson.steps[0],
+            )])));
+            assert!(!guide.invoke_allows_view_tabs(), "the step locks the places");
+
+            for place in [1, 2] {
+                ui.set_active_tab(place);
+                check_stage_alignment(&ui);
+                let hint = guide.get_stage_hint();
+                assert!(hint.starts_with("Go to the Design place"), "{hint}");
+                apply_stage(&ui);
+                assert_eq!(ui.get_active_tab(), 0, "from place {place}");
+                assert!(!guide.get_stage_mismatched());
+                assert_eq!(
+                    events.take(),
+                    [SharedString::from(viewing_events::LIVE_RENDER_OPENED)]
+                );
+                apply_stage(&ui);
+                assert!(events.take().is_empty(), "the place did not change");
+            }
+        });
     }
 
     #[test]
-    fn inspector_and_parameter_tab_names() {
-        assert_eq!(inspector_tab_name(0), "Tier inspector");
-        assert_eq!(inspector_tab_name(1), "Preform inspector");
-        assert_eq!(inspector_tab_name(2), "Optimize inspector");
-        assert_eq!(inspector_tab_name(3), "Schedule inspector");
-        assert_eq!(inspector_tab_name(4), "History inspector");
+    fn the_look_switch_follows_the_stage() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let catalog = GuideCatalog::new();
+            let lesson = catalog
+                .get("optimizing-optimize")
+                .expect("the lesson exists");
+            let at = (0..lesson.steps.len())
+                .find(|&index| stage_for(lesson, index).keep_look.is_some())
+                .expect("a step names the switch");
+            let wanted = stage_for(lesson, at).keep_look == Some(true);
+            let at = i32::try_from(at).expect("a short lesson");
+            let optimize = ui.global::<OptimizeModel>();
+            for start in [false, true] {
+                optimize.set_keep_look(start);
+                at_step(&ui, "optimizing-optimize", at);
+                apply_stage_switches(&ui);
+                assert_eq!(optimize.get_keep_look(), wanted, "from {start}");
 
-        assert_eq!(parameters_tab_name("stone"), "Stone parameters");
-        assert_eq!(parameters_tab_name("lighting"), "Lighting parameters");
-        assert_eq!(parameters_tab_name("render_output"), "Render parameters");
+                // "Show Me Where" does not undo what the learner switched during the step.
+                optimize.set_keep_look(start);
+                apply_stage(&ui);
+                assert_eq!(optimize.get_keep_look(), start, "after the click");
+
+                at_step(&ui, "optimizing-optimize", at - 1);
+                apply_stage_switches(&ui);
+                assert_eq!(optimize.get_keep_look(), start, "the step before");
+
+                at_step(&ui, "welcome-tour", 0);
+                apply_stage_switches(&ui);
+                assert_eq!(optimize.get_keep_look(), start, "another guide");
+
+                at_step(&ui, "optimizing-optimize", at);
+                ui.global::<GuideModel>().set_open(false);
+                apply_stage_switches(&ui);
+                assert_eq!(optimize.get_keep_look(), start, "no guide");
+            }
+        });
     }
 }

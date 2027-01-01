@@ -11,26 +11,28 @@ use super::{protocol::AdminRequest, status::SettingsPatch};
 /// Most characters of a name (a device, the display name, a pinned render computer).
 pub const MAX_NAME_CHARS: usize = 64;
 
-/// Job memory in MiB: the settings model's `max_job_memory_mib` range.
+/// Job memory in MiB: the inclusive range of `max_job_memory_mib`. The limits of this block
+/// are pinned by `range_bounds_are_inclusive_and_one_past_fails`.
 pub const JOB_MEMORY_MIB: (u32, u32) = (64, 1_048_576);
 
-/// Seconds a whole-image render may take: the model's `whole_image_seconds` range.
+/// Seconds a whole-image render may take: the inclusive range of `whole_image_seconds`.
 pub const WHOLE_IMAGE_SECONDS: (u32, u32) = (1, 3600);
 
-/// Pixels of a whole-image render: the model's `whole_image_pixels` range, the upper end
-/// being its `MAX_WHOLE_IMAGE_PIXELS` (1 << 40).
+/// Pixels of a whole-image render: the inclusive range of `whole_image_pixels`, the upper end
+/// being 1 << 40. The settings model and the window's size field read this constant.
 pub const WHOLE_IMAGE_PIXELS: (u64, u64) = (1, 1 << 40);
 
-/// Jobs one device may have at once: the model's `jobs_per_device` range.
+/// Jobs one device may have at once: the inclusive range of `jobs_per_device`.
 pub const JOBS_PER_DEVICE: (u32, u32) = (1, 256);
 
-/// CPU threads (0 = automatic), for `cpu_threads` and `render_threads`: the model's range.
+/// CPU threads (0 = automatic), for `cpu_threads` and `render_threads`: the inclusive range of
+/// both.
 pub const CPU_THREADS: (u32, u32) = (0, 1024);
 
-/// Days a finished job is kept: the model's `job_retention_days` range.
+/// Days a finished job is kept: the inclusive range of `job_retention_days`.
 pub const JOB_RETENTION_DAYS: (u32, u32) = (1, 3650);
 
-/// The asset cache size in MiB: the model's `cache_size_mib` range.
+/// The asset cache size in MiB: the inclusive range of `cache_size_mib`.
 pub const CACHE_SIZE_MIB: (u32, u32) = (64, 4_194_304);
 
 /// `Ok` when `lo <= value <= hi`, otherwise a sentence naming `what` and the range.
@@ -45,8 +47,11 @@ fn range<T: PartialOrd + Copy + std::fmt::Display>(
     }
 }
 
-/// A short single-line text: at most [`MAX_NAME_CHARS`] characters as given (not trimmed
-/// first), no control characters, and not blank unless `may_be_empty`.
+/// Checks a short single-line text.
+///
+/// At most [`MAX_NAME_CHARS`] characters as given (not trimmed
+/// first), no control characters, and not blank unless `may_be_empty` (pinned by
+/// `the_text_rule_does_not_trim_before_it_counts_or_looks_for_control_characters`).
 ///
 /// # Errors
 ///
@@ -75,8 +80,12 @@ pub fn name(value: &str) -> Result<(), String> {
     text("The name", value, false)
 }
 
-/// Checks every set field of a settings patch against the allowed ranges. Unset fields are
-/// not checked. An empty patch passes.
+/// Checks every set field of a settings patch against the allowed ranges.
+///
+/// Unset fields are not checked. An empty patch passes. A blank display name passes too: it means the computer's
+/// own name, and a blank pinned render computer clears the pin (pinned by
+/// `a_blank_display_name_means_the_computers_name_and_an_odd_one_is_refused` and
+/// `the_pinned_computer_may_be_empty_to_clear_the_pin`).
 ///
 /// # Errors
 ///
@@ -110,12 +119,14 @@ pub fn patch(patch: &SettingsPatch) -> Result<(), String> {
         text("The pinned render computer", pinned, true)?;
     }
     if let Some(display) = &patch.display_name {
-        text("The name", display, false)?;
+        // Blank means "use the computer's own name" (the coordinator resolves it).
+        text("The name", display, true)?;
     }
     Ok(())
 }
 
-/// Checks a certificate fingerprint (for `Revoke` and `Rename`): exactly 64 hex digits.
+/// Checks a certificate fingerprint (for `Revoke`, `Rename` and `DisconnectWorker`): exactly
+/// 64 hex digits.
 ///
 /// # Errors
 ///
@@ -145,6 +156,9 @@ pub fn request(req: &AdminRequest) -> Result<(), String> {
         }
         AdminRequest::Revoke {
             fingerprint: fp, ..
+        }
+        | AdminRequest::DisconnectWorker {
+            fingerprint: fp, ..
         } => fingerprint(fp),
         AdminRequest::ApplySettings { patch: p, .. } => patch(p),
         AdminRequest::Subscribe { .. }
@@ -152,7 +166,6 @@ pub fn request(req: &AdminRequest) -> Result<(), String> {
         | AdminRequest::CancelToken { .. }
         | AdminRequest::CancelJob { .. }
         | AdminRequest::DeleteJob { .. }
-        | AdminRequest::DisconnectWorker { .. }
         | AdminRequest::Restart { .. }
         | AdminRequest::FetchResult { .. } => Ok(()),
     }
@@ -224,10 +237,12 @@ mod tests {
     }
 
     #[test]
-    fn the_display_name_cannot_be_empty_or_odd() {
+    fn a_blank_display_name_means_the_computers_name_and_an_odd_one_is_refused() {
+        // Blank is how a name goes back to the computer's own; refusing it would leave a
+        // remote administrator no way to undo a rename.
         assert!(patch(&with(|p| p.display_name = Some("Studio PC".to_string()))).is_ok());
-        assert!(patch(&with(|p| p.display_name = Some(String::new()))).is_err());
-        assert!(patch(&with(|p| p.display_name = Some("   ".to_string()))).is_err());
+        assert!(patch(&with(|p| p.display_name = Some(String::new()))).is_ok());
+        assert!(patch(&with(|p| p.display_name = Some("   ".to_string()))).is_ok());
         assert!(patch(&with(|p| p.display_name = Some("a".repeat(64)))).is_ok());
         assert!(patch(&with(|p| p.display_name = Some("a".repeat(65)))).is_err());
         assert!(patch(&with(|p| p.display_name = Some("two\nlines".to_string()))).is_err());
@@ -243,7 +258,7 @@ mod tests {
         assert!(patch(&with(|p| p.pinned_worker = Some("a\tb".to_string()))).is_err());
     }
 
-    /// The text rule counts the value as given: the settings model counts it that way too,
+    /// the text rule counts the value as given: the settings model counts it that way too,
     /// so a value this check passes is never refused by the model afterwards.
     #[test]
     fn the_text_rule_does_not_trim_before_it_counts_or_looks_for_control_characters() {
@@ -254,6 +269,7 @@ mod tests {
         assert!(text("The pin", "  ", true).is_ok());
     }
 
+    /// Revoke and Rename fingerprints are checked here too, with the one rule of this module.
     #[test]
     fn revoke_and_rename_need_a_real_fingerprint() {
         let revoke = |fp: String| AdminRequest::Revoke {
@@ -271,6 +287,19 @@ mod tests {
             name: "Phone".to_string(),
         };
         assert!(request(&rename).is_err());
+    }
+
+    /// A render computer is addressed by a real certificate fingerprint, like any device.
+    #[test]
+    fn disconnect_worker_needs_a_real_fingerprint() {
+        let disconnect = |fp: String| AdminRequest::DisconnectWorker {
+            req_id: 1,
+            fingerprint: fp,
+        };
+        assert!(request(&disconnect("ab".repeat(32))).is_ok());
+        assert!(request(&disconnect("+a".repeat(32))).is_err());
+        assert!(request(&disconnect("ab".repeat(31))).is_err());
+        assert!(request(&disconnect(String::new())).is_err());
     }
 
     #[test]

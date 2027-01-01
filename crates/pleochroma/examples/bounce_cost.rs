@@ -6,8 +6,8 @@
 //! absorbing one behave very differently):
 //!
 //! 1. **Termination histogram.** Every traced path is instrumented (via
-//!    [`trace_spectral_ray_with_finish_instrumented`]) with how many bounces it took and
-//!    why it stopped -- see [`PathTermination`]. Traced at [`HIST_CAP`] (1024, higher
+//!    [`trace_spectral_ray_prepared_instrumented`]) with how many bounces it took and
+//!    why it stopped -- see [`pleochroma::optics::raytracer::PathTermination`]. Traced at [`HIST_CAP`] (1024, higher
 //!    than the 256 a truncation-free distribution nominally needs) so the histogram is
 //!    the path population's genuine, untruncated shape. From that one histogram we read
 //!    off what fraction of paths would hit any smaller cap (a path whose natural,
@@ -19,9 +19,10 @@
 //!    [`trace_spectral_ray_prepared`] entry point with one plane arena and one
 //!    [`PreparedMaterial`] per frame, as the render loop uses it. The curve is run once per
 //!    estimator: `Branching` (the library default) and `ExitCollection` (what the
-//!    applications run for this studio scene). The termination histogram below is
-//!    `Branching`: the instrumented entry point has no collecting variant, so its path
-//!    lengths describe the branching estimator only.
+//!    applications run for this studio scene). The termination histogram is traced the same
+//!    way, once per estimator ([`trace_spectral_ray_prepared_instrumented`]), so the two
+//!    path-length distributions can be compared; the convergence reference stays the
+//!    `Branching` image.
 //! 3. **Convergence / truncation bias.** Every capped render is compared against the
 //!    [`HIST_CAP`]-bounce image: mean pixel luminance (energy-conservation view --
 //!    truncating paths early always loses energy, never gains it, so this only climbs
@@ -43,21 +44,26 @@
 
 use glam::Vec3;
 use pleochroma::{
-    geometry::{GpuFacetPlane, cuts::StandardGemCuts, tool::StoneGeometry},
+    geometry::{
+        GpuFacetPlane,
+        cuts::StandardGemCuts,
+        tool::{PreparedTools, StoneGeometry},
+    },
     optics::{
-        fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            Camera, Estimator, FacetFinish, HERO_WAVELENGTH_ROTATION_STREAM, LightingPreset,
-            PIXEL_JITTER_X_ROTATION_STREAM, PIXEL_JITTER_Y_ROTATION_STREAM, PathTermination,
-            build_plane_soa, cranley_patterson_rotate, hash_u32, low_discrepancy_base2,
-            radical_inverse_base,
+            Camera, Estimator, FacetFinish, LightingPreset, build_plane_soa,
             surface::SurfaceScene,
-            trace_spectral_ray_with_finish_instrumented,
-            transport::{PreparedMaterial, trace_spectral_ray_prepared},
+            transport::{
+                PreparedMaterial, PreparedMaterialError, TraceRay, TraceRequest,
+                trace_spectral_ray_prepared, trace_spectral_ray_prepared_instrumented,
+            },
             xyz_to_srgb_gamma,
         },
     },
+};
+use pleochroma_example_support::bounce_histogram::{
+    TerminationStats, histogram_report, instrumented_row, walk_row,
 };
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -87,9 +93,6 @@ const GPU_CAP_LIST: [u32; 11] = [4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256];
 /// is read off a population that is genuinely untruncated even at N=256.
 const HIST_CAP: u32 = 1024;
 
-/// Cap values the termination histogram's survival fractions are reported at.
-const HIST_THRESHOLDS: [u32; 7] = [8, 12, 16, 24, 32, 64, 128];
-
 /// One fixed scene: standard round brilliant, a single camera pose, ring-light studio
 /// environment. Held constant across every material/cap combination so only
 /// `max_bounces` and the material itself ever change.
@@ -101,7 +104,7 @@ struct Scene {
 impl Scene {
     fn standard() -> Self {
         Self {
-            camera: Camera::new(0.6, 0.45, 2.4, 42.0),
+            camera: Camera::new(0.6, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera"),
             planes: StandardGemCuts::standard_round_brilliant(),
         }
     }
@@ -137,172 +140,22 @@ impl TraceJob<'_> {
     }
 }
 
-/// Per-bounce-count and per-reason tallies. Indexed `0..=HIST_CAP`; bucket `i` holds the
-/// count of paths whose termination bounce (see [`PathTermination`]'s doc comment for
-/// exactly what that counts) was `i`. Bucket `HIST_CAP` therefore holds every path that
-/// never terminated before the cap -- [`PathTermination::HitCap`] at this cap.
-#[derive(Clone)]
-struct TerminationStats {
-    bounce_counts: Vec<u64>,
-    reason_counts: [u64; 4],
-    /// Paths that escaped without a single bounce: the rays that miss the gem on their first
-    /// test (counted when recorded, not inferred from bucket 0).
-    first_test_misses: u64,
-}
-
-impl TerminationStats {
-    fn new(cap: u32) -> Self {
-        Self {
-            bounce_counts: vec![0u64; cap as usize + 1],
-            reason_counts: [0; 4],
-            first_test_misses: 0,
-        }
-    }
-
-    fn record(&mut self, bounces: u32, reason: PathTermination) {
-        let idx = (bounces as usize).min(self.bounce_counts.len() - 1);
-        self.bounce_counts[idx] += 1;
-        self.reason_counts[reason_index(reason)] += 1;
-        if bounces == 0 && matches!(reason, PathTermination::Escaped) {
-            self.first_test_misses += 1;
-        }
-    }
-
-    fn merge(&mut self, other: &Self) {
-        for (a, b) in self.bounce_counts.iter_mut().zip(&other.bounce_counts) {
-            *a += b;
-        }
-        for (a, b) in self.reason_counts.iter_mut().zip(&other.reason_counts) {
-            *a += b;
-        }
-        self.first_test_misses += other.first_test_misses;
-    }
-
-    fn total(&self) -> u64 {
-        self.reason_counts.iter().sum()
-    }
-
-    /// Fraction of paths whose untruncated termination bounce is `>= cap` -- exactly
-    /// the population a real `max_bounces = cap` render would have cut off.
-    fn fraction_hitting_cap(&self, cap: u32) -> f64 {
-        let cap = (cap as usize).min(self.bounce_counts.len() - 1);
-        let hit: u64 = self.bounce_counts[cap..].iter().sum();
-        hit as f64 / self.total() as f64
-    }
-
-    /// (mean, median, p95, max) bounce count.
-    fn summary(&self) -> (f64, u32, u32, u32) {
-        let total = self.total();
-        let mean = self
-            .bounce_counts
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| i as f64 * c as f64)
-            .sum::<f64>()
-            / total as f64;
-        let median = self.percentile(total, 0.5);
-        let p95 = self.percentile(total, 0.95);
-        let max = u32::try_from(self.bounce_counts.iter().rposition(|&c| c > 0).unwrap_or(0))
-            .expect("bounce count fits u32");
-        (mean, median, p95, max)
-    }
-
-    fn percentile(&self, total: u64, p: f64) -> u32 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "p is a fraction in 0..=1, so the ceil is within 0..=total"
-        )]
-        let target = ((p * total as f64).ceil() as u64).max(1);
-        let mut cumulative = 0u64;
-        for (i, &c) in self.bounce_counts.iter().enumerate() {
-            cumulative += c;
-            if cumulative >= target {
-                return u32::try_from(i).expect("bounce count fits u32");
-            }
-        }
-        u32::try_from(self.bounce_counts.len() - 1).expect("bounce count fits u32")
-    }
-
-    /// These stats without the paths that miss the gem on their first test (background or
-    /// margin pixels), counted when each path was recorded: a path that escaped at bounce 0.
-    /// A `max_bounces` change cannot affect those misses, so keeping them would dilute every
-    /// fraction below.
-    fn interior_only(&self) -> Self {
-        let mut out = self.clone();
-        let misses = out.first_test_misses;
-        out.bounce_counts[0] = out.bounce_counts[0].saturating_sub(misses);
-        let escaped = reason_index(PathTermination::Escaped);
-        out.reason_counts[escaped] = out.reason_counts[escaped].saturating_sub(misses);
-        out.first_test_misses = 0;
-        out
-    }
-}
-
-const fn reason_index(reason: PathTermination) -> usize {
-    match reason {
-        PathTermination::Escaped => 0,
-        PathTermination::ScatterAbsorbed => 1,
-        PathTermination::RussianRoulette => 2,
-        PathTermination::HitCap => 3,
-    }
-}
-
-const REASON_LABELS: [&str; 4] = [
-    "escaped to environment",
-    "scatter-absorbed",
-    "killed by Russian roulette",
-    "hit the bounce cap",
-];
-
-/// Every seed and jitter draw a pixel needs, computed once per pixel and reused across its
-/// `spp` samples, as in the real viewer and exporter.
-#[expect(
-    clippy::struct_field_names,
-    reason = "the three fields share a _rotation suffix on purpose: jitter-x, jitter-y \
-              and hero-wavelength are three independent Cranley-Patterson rotations of \
-              their own low-discrepancy sequence, and unrelated names would read as \
-              less clear, not more"
-)]
-struct PixelRng {
-    jx_rotation: f32,
-    jy_rotation: f32,
-    hero_rotation: f32,
-}
-
-fn pixel_rng(pixel: u32) -> PixelRng {
-    PixelRng {
-        jx_rotation: low_discrepancy_base2(hash_u32(pixel ^ PIXEL_JITTER_X_ROTATION_STREAM)),
-        jy_rotation: low_discrepancy_base2(hash_u32(pixel ^ PIXEL_JITTER_Y_ROTATION_STREAM)),
-        hero_rotation: low_discrepancy_base2(hash_u32(pixel ^ HERO_WAVELENGTH_ROTATION_STREAM)),
-    }
-}
-
-/// One sample's seed, jitter and hero draw, stratified exactly like the real render
-/// loop.
-struct SampleDraw {
-    seed: u32,
-    jx: f32,
-    jy: f32,
-    hero: f32,
-}
-
-fn sample_draw(pixel: u32, sample: u32, rng: &PixelRng) -> SampleDraw {
-    SampleDraw {
-        seed: hash_u32(pixel.wrapping_mul(0x9e37_79b9) ^ sample.wrapping_mul(0x85eb_ca6b)),
-        jx: cranley_patterson_rotate(low_discrepancy_base2(sample), rng.jx_rotation) - 0.5,
-        jy: cranley_patterson_rotate(radical_inverse_base(sample, 3), rng.jy_rotation) - 0.5,
-        hero: cranley_patterson_rotate(radical_inverse_base(sample, 5), rng.hero_rotation),
-    }
-}
-
 /// Traces a full frame through the production (uninstrumented) entry point,
 /// `trace_spectral_ray_prepared`, with one plane arena and one prepared material for the whole
 /// frame under `estimator` -- what the render loop does, so these are the real wall-time numbers.
-fn trace_frame_plain(job: &TraceJob<'_>, estimator: Estimator) -> Vec<Vec3> {
+///
+/// # Errors
+///
+/// [`PreparedMaterialError`] when the material cannot be prepared; nothing is traced.
+fn trace_frame_plain(
+    job: &TraceJob<'_>,
+    estimator: Estimator,
+) -> Result<Vec<Vec3>, PreparedMaterialError> {
     let environment = studio_environment();
+    let lights = environment.studio_lights();
+    let lights = &lights;
     let plane_soa = build_plane_soa(job.planes);
-    let prepared = PreparedMaterial::new(job.material).with_estimator(estimator);
+    let prepared = PreparedMaterial::try_new(job.material)?.with_estimator(estimator);
     let (plane_soa, prepared) = (&plane_soa, &prepared);
     let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
     let next_row = AtomicUsize::new(0);
@@ -317,33 +170,32 @@ fn trace_frame_plain(job: &TraceJob<'_>, estimator: Estimator) -> Vec<Vec3> {
                         if y >= job.height as usize {
                             break;
                         }
-                        let mut row = vec![Vec3::ZERO; job.width as usize];
                         let row_index = u32::try_from(y).expect("row index is below job.height");
-                        for x in 0..job.width {
-                            let pixel = row_index * job.width + x;
-                            let rng = pixel_rng(pixel);
-                            for sample in 0..job.spp {
-                                let draw = sample_draw(pixel, sample, &rng);
-                                let ray = job.ray_for(x, row_index, draw.jx, draw.jy);
-                                row[x as usize] += trace_spectral_ray_prepared(
-                                    ray,
+                        let row = walk_row(job.width, row_index, job.spp, |path| {
+                            let ray = job.ray_for(path.x, path.y, path.draw.jx, path.draw.jy);
+                            trace_spectral_ray_prepared(
+                                TraceRequest::new(
+                                    TraceRay {
+                                        initial_ray: ray,
+                                        max_bounces: job.max_bounces,
+                                        environment,
+                                        rng_seed: path.draw.seed,
+                                        hero_rand: path.draw.hero,
+                                    },
                                     StoneGeometry {
                                         planes: job.planes,
                                         tools: &[],
                                     },
                                     plane_soa,
+                                    PreparedTools::none(),
                                     &[] as &[FacetFinish],
-                                    prepared,
-                                    Fluorescence::none(),
-                                    job.max_bounces,
-                                    environment,
-                                    draw.seed,
-                                    draw.hero,
-                                    None,
-                                    SurfaceScene::IDEAL,
-                                );
-                            }
-                        }
+                                )
+                                .with_studio_lights(lights.as_ref()),
+                                prepared,
+                                None,
+                                SurfaceScene::IDEAL,
+                            )
+                        });
                         out.push((y, row));
                     }
                     out
@@ -355,13 +207,22 @@ fn trace_frame_plain(job: &TraceJob<'_>, estimator: Estimator) -> Vec<Vec3> {
             .flat_map(|h| h.join().expect("trace thread panicked"))
             .collect()
     });
-    assemble_rows(rows, job.width, job.height)
+    Ok(assemble_rows(rows, job.width, job.height))
 }
 
-/// Traces a full frame through [`trace_spectral_ray_with_finish_instrumented`],
-/// returning both the averaged image and the merged per-path termination statistics.
-fn trace_frame_instrumented(job: &TraceJob<'_>) -> (Vec<Vec3>, TerminationStats) {
+/// Traces a full frame through [`trace_spectral_ray_prepared_instrumented`] with one plane arena
+/// and one prepared material for the whole frame under `estimator`, returning both the averaged
+/// image and the merged per-path termination statistics.
+fn trace_frame_instrumented(
+    job: &TraceJob<'_>,
+    estimator: Estimator,
+) -> Result<(Vec<Vec3>, TerminationStats), PreparedMaterialError> {
     let environment = studio_environment();
+    let lights = environment.studio_lights();
+    let lights = &lights;
+    let plane_soa = build_plane_soa(job.planes);
+    let prepared = PreparedMaterial::try_new(job.material)?.with_estimator(estimator);
+    let (plane_soa, prepared) = (&plane_soa, &prepared);
     let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
     let next_row = AtomicUsize::new(0);
     let results: Vec<(usize, Vec<Vec3>, TerminationStats)> = std::thread::scope(|s| {
@@ -375,30 +236,23 @@ fn trace_frame_instrumented(job: &TraceJob<'_>) -> (Vec<Vec3>, TerminationStats)
                         if y >= job.height as usize {
                             break;
                         }
-                        let mut row = vec![Vec3::ZERO; job.width as usize];
                         let mut stats = TerminationStats::new(job.max_bounces);
                         let row_index = u32::try_from(y).expect("row index is below job.height");
-                        for x in 0..job.width {
-                            let pixel = row_index * job.width + x;
-                            let rng = pixel_rng(pixel);
-                            for sample in 0..job.spp {
-                                let draw = sample_draw(pixel, sample, &rng);
-                                let ray = job.ray_for(x, row_index, draw.jx, draw.jy);
-                                let (radiance, bounces, reason) =
-                                    trace_spectral_ray_with_finish_instrumented(
-                                        ray,
-                                        job.planes,
-                                        &[] as &[FacetFinish],
-                                        job.material,
-                                        job.max_bounces,
-                                        environment,
-                                        draw.seed,
-                                        draw.hero,
-                                    );
-                                row[x as usize] += radiance;
-                                stats.record(bounces, reason);
-                            }
-                        }
+                        let row =
+                            instrumented_row(job.width, row_index, job.spp, &mut stats, |path| {
+                                trace_spectral_ray_prepared_instrumented(
+                                    job.ray_for(path.x, path.y, path.draw.jx, path.draw.jy),
+                                    StoneGeometry {
+                                        planes: job.planes,
+                                        tools: &[],
+                                    },
+                                    (plane_soa, PreparedTools::none()),
+                                    prepared,
+                                    job.max_bounces,
+                                    (environment, lights.as_ref()),
+                                    (path.draw.seed, path.draw.hero),
+                                )
+                            });
                         out.push((y, row, stats));
                     }
                     out
@@ -416,7 +270,7 @@ fn trace_frame_instrumented(job: &TraceJob<'_>) -> (Vec<Vec3>, TerminationStats)
         stats.merge(&row_stats);
         rows.push((y, row));
     }
-    (assemble_rows(rows, job.width, job.height), stats)
+    Ok((assemble_rows(rows, job.width, job.height), stats))
 }
 
 fn assemble_rows(rows: Vec<(usize, Vec<Vec3>)>, width: u32, height: u32) -> Vec<Vec3> {
@@ -485,44 +339,27 @@ fn run_material(name: &str, material: &GemMaterial, scene: &Scene) {
         spp: SPP,
         max_bounces: HIST_CAP,
     };
-    println!(
-        "\n[1] termination histogram -- {} paths traced at max_bounces={HIST_CAP} (untruncated \
-         reference population)",
-        u64::from(WIDTH) * u64::from(HEIGHT) * u64::from(SPP)
-    );
-    let hist_t0 = Instant::now();
-    let (reference_image, stats) = trace_frame_instrumented(&hist_job);
-    println!("    (traced in {})", fmt_duration(hist_t0.elapsed()));
-    let reference_avg = average(&reference_image, SPP);
-
-    let total = stats.total();
-    let background = stats.first_test_misses;
-    println!(
-        "    {background} of {total} traced samples ({:.2}%) never hit the gem at all \
-         (background/margin around the stone) -- excluded from everything below, since a \
-         bounce cap has nothing to say about a ray that misses on its very first test.",
-        100.0 * background as f64 / total as f64
-    );
-    let interior = stats.interior_only();
-    let interior_total = interior.total();
-    println!("    of the {interior_total} paths that DID enter the gem, termination reasons:");
-    for (label, &count) in REASON_LABELS.iter().zip(&interior.reason_counts) {
-        let pct = 100.0 * count as f64 / interior_total as f64;
-        println!("      {label:<28} {count:>10} paths  ({pct:>6.2}%)");
-    }
-    let (mean_b, median_b, p95_b, max_b) = interior.summary();
-    println!("    bounce count: mean={mean_b:.2}  median={median_b}  p95={p95_b}  max={max_b}");
-    println!("    fraction of interior paths that would hit a cap of:");
-    for cap in HIST_THRESHOLDS {
+    let mut reference_avg = Vec::new();
+    for estimator in [Estimator::Branching, Estimator::ExitCollection] {
         println!(
-            "      {cap:>4}: {:>6.2}%",
-            100.0 * interior.fraction_hitting_cap(cap)
+            "\n[1] termination histogram ({estimator:?}) -- {} paths traced at \
+             max_bounces={HIST_CAP} (untruncated reference population)",
+            u64::from(WIDTH) * u64::from(HEIGHT) * u64::from(SPP)
         );
+        let hist_t0 = Instant::now();
+        let (image, stats) = match trace_frame_instrumented(&hist_job, estimator) {
+            Ok(traced) => traced,
+            Err(error) => {
+                println!("    the material cannot be prepared ({error}) -- skipping {name}.");
+                return;
+            }
+        };
+        println!("    (traced in {})", fmt_duration(hist_t0.elapsed()));
+        print!("{}", histogram_report(&stats, HIST_CAP));
+        if estimator == Estimator::Branching {
+            reference_avg = average(&image, SPP);
+        }
     }
-    println!(
-        "      {HIST_CAP:>4}: {:>6.2}%  (== the 'hit the bounce cap' row above, by construction)",
-        100.0 * interior.fraction_hitting_cap(HIST_CAP)
-    );
 
     let reference_luminance = f64::from(mean_luminance(&reference_avg));
     for estimator in [Estimator::Branching, Estimator::ExitCollection] {
@@ -575,7 +412,13 @@ fn run_cpu_curve(
             max_bounces: cap,
         };
         let t0 = Instant::now();
-        let image = trace_frame_plain(&job, estimator);
+        let image = match trace_frame_plain(&job, estimator) {
+            Ok(image) => image,
+            Err(error) => {
+                println!("    the material cannot be prepared ({error}) -- no curve.");
+                return;
+            }
+        };
         let elapsed = t0.elapsed();
         let avg = average(&image, SPP);
         let luminance = f64::from(mean_luminance(&avg));
@@ -673,7 +516,7 @@ fn main() {
     );
     let scene = Scene::standard();
 
-    // The app's size rule (`material_for_stone` with no stone size set), so that a coloured
+    // The app's size rule (`material_for_stone` with no stone size set), so that a colored
     // built-in costs what the app traces.
     let sized = |m: GemMaterial| pleochroma::render_setup::material_for_stone(m, 0.0, &[]);
 

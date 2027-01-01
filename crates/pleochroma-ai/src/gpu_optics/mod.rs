@@ -19,11 +19,17 @@ use std::{fmt, sync::atomic::AtomicBool};
 #[cfg(feature = "cuda")]
 mod buffers;
 mod capacity;
+#[cfg(any(test, feature = "cuda"))]
+mod collection;
 mod diagnostics;
+#[cfg(any(test, feature = "cuda"))]
+mod measurement;
 mod submission;
 pub use submission::OpticalWork;
 #[cfg(feature = "cuda")]
 mod fan;
+#[cfg(all(test, feature = "cuda"))]
+mod geometry_tests;
 #[cfg(feature = "cuda")]
 mod lighting;
 #[cfg(feature = "cuda")]
@@ -50,7 +56,7 @@ pub use capacity::OpticalCapacity;
 pub use diagnostics::OpticalDiagnostics;
 
 /// Scoring arithmetic identity, kept separate from the exact CPU reference.
-pub const CUDA_OPTICAL_PROVENANCE: &str = "native-cuda-analytical-v2-unverified";
+pub const CUDA_OPTICAL_PROVENANCE: &str = "native-cuda-analytical-v3-unverified";
 
 /// The two lengths the optical fan scales to, in model units, measured on the quantized
 /// `GpuFacetPlane` planes widened to f64 with their `d` offsets negated (see
@@ -99,6 +105,7 @@ impl From<FanExtent> for fan::StoneExtent {
 
 /// An optical service failure. Only `Unsupported` permits explicit CPU fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OpticalError {
     /// The compiled feature, CUDA device or initialization resources are unavailable.
     Unavailable(String),
@@ -111,6 +118,12 @@ pub enum OpticalError {
     /// Worker, kernel, transfer or numerical execution failed; CPU retry is not permitted.
     Runtime(String),
 }
+impl OpticalError {
+    pub(crate) const fn is_service_failure(&self) -> bool {
+        matches!(self, Self::Runtime(_) | Self::Unavailable(_))
+    }
+}
+
 impl fmt::Display for OpticalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -124,15 +137,55 @@ impl fmt::Display for OpticalError {
 }
 impl std::error::Error for OpticalError {}
 
+/// Geometry availability and required pose coverage for a completed request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpticalMeasurement {
+    /// Every required pose measured stone hits.
+    Complete,
+    /// The input had no planes or no measurable fan extent.
+    NoGeometry,
+    /// At least one required pose had no stone hits.
+    MissingRequiredPoses,
+}
+
 /// One completed candidate's optical objective and face-up tone.
 pub struct ScoredOptics {
     /// Optical percentages at face-up for Fast fidelity, or averaged over the Full tilt sweep.
     pub components: ObjectiveComponents,
     /// Face-up spectral tone for either fidelity; absent when no tone can be measured.
     pub tone: FaceUpTone,
-    /// Evaluated poses, including face-up tone: zero for empty geometry, one for Fast.
+    /// Poses with measured geometry hits, including face-up.
     pub poses: usize,
+    /// Whether the requested optical objective is available.
+    pub measurement: OpticalMeasurement,
 }
+
+impl ScoredOptics {
+    /// The result for a stone with nothing to trace (FX45, seen): no pose was evaluated and every
+    /// component is NaN, so no consumer can read a made-up score as a measurement.
+    #[must_use]
+    pub const fn no_geometry() -> Self {
+        Self {
+            components: ObjectiveComponents {
+                windowing_pct: f32::NAN,
+                extinction_pct: f32::NAN,
+                tilt_brilliance_pct: f32::NAN,
+            },
+            tone: FaceUpTone::NONE,
+            poses: 0,
+            measurement: OpticalMeasurement::NoGeometry,
+        }
+    }
+
+    /// Whether any pose measured geometry hits. Check `measurement` for complete coverage.
+    #[must_use]
+    pub const fn has_poses(&self) -> bool {
+        self.poses > 0
+    }
+}
+
+#[cfg(test)]
+mod score_tests;
 
 /// Per-run service that batches concurrent Fast candidates through a bounded worker queue.
 ///
@@ -226,15 +279,32 @@ impl CudaOpticalScorer {
         extent: FanExtent,
     ) -> Result<OpticalWork, OpticalError> {
         self.supports(stone, material)?;
+        self.prepare_validated_with_width(stone, material, fidelity, preset, extent, None)
+    }
+
+    pub(crate) fn prepare_validated_with_width(
+        &self,
+        stone: FinishedStone<'_>,
+        material: &GemMaterial,
+        fidelity: ObjectiveFidelity,
+        preset: LightingPreset,
+        extent: FanExtent,
+        scope: Option<&std::sync::Arc<AtomicBool>>,
+    ) -> Result<OpticalWork, OpticalError> {
         extent.validate()?;
         #[cfg(feature = "cuda")]
         {
-            self.inner
-                .prepare(stone, material, fidelity, preset, Some(extent.into()))
+            let mut work =
+                self.inner
+                    .prepare(stone, material, fidelity, preset, Some(extent.into()))?;
+            if let Some(scope) = scope {
+                work.set_scope(scope);
+            }
+            Ok(work)
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (fidelity, preset);
+            let _ = (self, stone, material, fidelity, preset, scope);
             Err(OpticalError::Unavailable("CUDA feature is disabled".into()))
         }
     }
@@ -258,6 +328,9 @@ impl CudaOpticalScorer {
     }
 
     /// Scores one candidate using the persistent native CUDA worker.
+    ///
+    /// A stone with no planes is not an error: the result has `poses == 0` and its components
+    /// are NaN ([`ScoredOptics::no_geometry`]); it is never a score.
     ///
     /// # Errors
     /// Returns capability/input errors before queuing, `Cancelled` when requested, and
@@ -285,7 +358,8 @@ impl CudaOpticalScorer {
         }
     }
     /// Scores with the exact fan extent of the quantized `GpuFacetPlane` geometry, see
-    /// [`FanExtent`]. This CUDA route never measures the fan on the CPU.
+    /// [`FanExtent`]. This CUDA route never measures the fan on the CPU. A stone with no planes
+    /// gives the NaN, no-pose result of [`Self::evaluate`].
     ///
     /// # Errors
     /// Returns [`Self::evaluate`]'s errors, plus `InvalidInput` for an extent that

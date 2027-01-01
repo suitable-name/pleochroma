@@ -3,14 +3,17 @@
 //! A design that cannot solve, or has no tiers, still yields a placeholder `.asc`, and its
 //! design file keeps every tier. A tier without geometry is refused, not invented.
 
-use super::fixtures::{design_text, reopen, simple_design, unsolved_design};
+use super::fixtures::{
+    design_text, fully_anchored_design, reopen, simple_design, unsolved_design,
+};
 use crate::{
+    design::{MissingAnchor, TierTarget},
     native::{
         DesignExtras, DesignLoadError, DraftReason, catalogue_asc, design_from_file, design_to_file,
     },
     preform::PreformSpec,
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma::geometry::meet_solver::{Block, MAX_PLANES, MeetConstraint};
 
 /// `imported_meet`/`original_notes` must be read back from the file when present, not
 /// left at whatever `.asc` import alone produced.
@@ -83,6 +86,90 @@ fn catalogue_asc_falls_back_to_a_draft_when_the_design_does_not_solve() {
     );
     assert_eq!(tier.original_notes, Some("Meet B".to_string()));
     assert_eq!(tier.detached, vec![24.0]);
+}
+
+/// A line break in the draft reason (a tier name read from a file can hold one) does not
+/// make the draft save fail: the header takes the reason on one line, while a raw break is
+/// refused by the writer.
+#[test]
+fn a_line_break_in_the_draft_reason_does_not_fail_the_draft_save() {
+    let reason = "unsolved: tier \"A\nB\" has no anchor";
+    let write = |note: &str| {
+        let mut schedule =
+            pleochroma_formats::asc::parse_asc(super::fixtures::SIMPLE_ASC).expect("parses");
+        pleochroma_formats::asc::mark_reconstructed(&mut schedule, note);
+        pleochroma_formats::asc::to_asc_string(&schedule)
+    };
+    assert!(
+        write(reason).is_err(),
+        "the writer refuses a raw line break"
+    );
+    let note = crate::native::save::header_note(reason);
+    assert!(!note.contains('\n') && !note.contains('\r'));
+    assert!(write(&note).is_ok());
+}
+
+/// Each cause of a draft tells the person who saved what it is and what to do.
+#[test]
+fn each_draft_reason_gives_its_own_advice() {
+    let mut pavilion = unsolved_design();
+    pavilion.tiers[0].angle_deg = -30.0;
+    let unanchored =
+        DraftReason::Unsolved(pavilion.solve().expect_err("no anchor")).advice();
+    let mut target = fully_anchored_design();
+    target.girdle_diameter_mm = None;
+    let id = target.tier_id_at(1).expect("tier");
+    target.tier_targets.insert(id, TierTarget::DepthMm(2.8));
+    let millimeter =
+        DraftReason::Unsolved(target.solve().expect_err("no girdle width")).advice();
+    let none = DraftReason::NoTiers.advice();
+    let many = DraftReason::TooManyPlanes.advice();
+
+    assert_eq!(
+        unanchored,
+        "Pavilion has no anchor: set one of its tiers to Center Point, or give one a depth \
+         or a girdle thickness."
+    );
+    assert_eq!(unanchored, MissingAnchor::block_sentence(Block::Pavilion));
+    assert_eq!(
+        millimeter,
+        "A millimeter target needs a girdle width -- set Girdle Width (mm) on the Preform tab."
+    );
+    assert_eq!(none, "It has no tiers yet. Add the first one to go on.");
+    assert_eq!(
+        many,
+        format!(
+            "It has more than {MAX_PLANES} facet planes, which the solver cannot check. \
+             Remove facets or split the design."
+        )
+    );
+    for advice in [&unanchored, &millimeter, &none, &many] {
+        assert!(advice.ends_with('.') && !advice.ends_with(".."), "{advice}");
+        assert!(advice.starts_with(char::is_uppercase), "{advice}");
+    }
+    for advice in [&millimeter, &none, &many] {
+        assert!(
+            !advice.contains("anchor") && !advice.contains("scale-reference"),
+            "{advice}"
+        );
+    }
+}
+
+/// The header of a tier-less draft says what its one facet is.
+#[test]
+fn a_draft_without_tiers_says_what_its_facet_is() {
+    let design = crate::design::Design::fresh(PreformSpec::block(2.0, 1.0, 2.0), 96, 4, 1.62);
+    let saved = catalogue_asc(&design, None, None).expect("a tier-less design must write");
+    let headers = pleochroma_formats::asc::parse_asc(&saved.asc_text)
+        .expect("parses")
+        .headers;
+    let note = "no tiers yet -- the one facet below is a placeholder, not a real cutting \
+                instruction";
+    assert!(headers.iter().any(|header| header.contains(note)), "{headers:?}");
+    assert!(
+        headers.iter().all(|header| !header.contains("reopened")),
+        "{headers:?}"
+    );
 }
 
 /// A design that solves yields an ordinary (non-draft) catalogue `.asc`.

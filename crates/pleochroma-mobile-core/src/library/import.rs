@@ -28,15 +28,13 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use pleochroma_editor::files::InputFileKind;
+use pleochroma_editor::{files::InputFileKind, words::upper_first};
 use pleochroma_formats::native::sha256_hex;
 use pleochroma_vault::{
-    db::sqlite::Database,
-    local::{self, ImportFailure, ImportKind, ImportStage, ImportTarget, ImportedAsc},
+    db::sqlite::{Database, ImportEffect, ImportWrite, ProvenanceOutcome},
+    local::{self, ImportKind, ImportTarget, ImportedAsc, ImportedBytes},
 };
 use pleochroma_web_core::input::MAX_DESIGN_FILE_BYTES;
-use tracing::warn;
-
 use super::{
     ImportReport, LibraryHandle,
     handle::db_error,
@@ -69,6 +67,9 @@ impl LibraryHandle {
         let mut report = ImportReport::default();
         let jobs = plan(files, &mut report.failed);
         let mut seen: HashSet<String> = HashSet::new();
+        // The entries this call has written or found unchanged: only a design file with the
+        // entry's own id replaces one of them.
+        let mut settled: Vec<i64> = Vec::new();
         for mut job in jobs {
             let name = job.file.display_name.clone();
             if !seen.insert(sha256_hex(&job.file.bytes)) {
@@ -84,28 +85,46 @@ impl LibraryHandle {
                     continue;
                 }
             }
-            let parsed = match catch_unwind(AssertUnwindSafe(|| parse_job(&job))) {
-                Ok(Ok(parsed)) => parsed,
-                Ok(Err(message)) => {
-                    report.failed.push((name, message));
-                    continue;
+            let ImportedBytes { parsed, warnings } =
+                match catch_unwind(AssertUnwindSafe(|| parse_job(&job))) {
+                    Ok(Ok(imported)) => imported,
+                    Ok(Err(message)) => {
+                        report.failed.push((name, message));
+                        continue;
+                    }
+                    Err(payload) => {
+                        let message = format!(
+                            "This file could not be processed ({}).",
+                            panic_text(payload.as_ref())
+                        );
+                        report.failed.push((name, message));
+                        continue;
+                    }
+                };
+            let stored = self.store_imported(parsed, &settled);
+            if let Ok((_, _, id)) = &stored {
+                settled.push(*id);
+            }
+            if matches!(stored, Ok((Stored::Added | Stored::AddedUnderNewName, _, _))) {
+                report
+                    .warnings
+                    .extend(warnings.into_iter().map(|warning| (name.clone(), warning)));
+            }
+            match stored {
+                Ok((Stored::Added, note, _)) => {
+                    report.added += 1;
+                    report
+                        .warnings
+                        .extend(note.map(|note| (name.clone(), note)));
                 }
-                Err(payload) => {
-                    let message = format!(
-                        "This file could not be processed ({}).",
-                        panic_text(payload.as_ref())
-                    );
-                    report.failed.push((name, message));
-                    continue;
-                }
-            };
-            match self.store_imported(parsed) {
-                Ok(Stored::Added) => report.added += 1,
-                Ok(Stored::AddedUnderNewName) => {
+                Ok((Stored::AddedUnderNewName, note, _)) => {
                     report.added += 1;
                     report.renamed += 1;
+                    report
+                        .warnings
+                        .extend(note.map(|note| (name.clone(), note)));
                 }
-                Ok(Stored::Duplicate) => report.duplicates += 1,
+                Ok((Stored::Duplicate, _, _)) => report.duplicates += 1,
                 Err(message) => report.failed.push((name, message)),
             }
         }
@@ -136,17 +155,29 @@ impl LibraryHandle {
     /// nothing), or, for another design under a taken name, a new row under the next free
     /// numbered name.
     ///
-    /// The row is found with `local_entry_id_for_file_name` and the file settled against it with
-    /// [`local::reconcile_import`]. The fields the file supplies are taken before the merge
-    /// ([`local::supplied_fields`]) and stored with the design in one transaction
-    /// (`save_design_with_extras`), so a failure in the tags or marks fails the whole import
-    /// instead of leaving a half-written row.
-    fn store_imported(&self, parsed: ImportedAsc) -> Result<Stored, String> {
+    /// The rows are found with `local_family_for_file_name` (the name and its numbered siblings,
+    /// in all four design kinds) and the file settled against them with
+    /// [`local::reconcile_import_among`]; a numbered row that is the design is replaced under
+    /// its own name. The fields the file supplies are taken before the merge
+    /// ([`local::supplied_fields`]) and stored with the design by `Database::store_import`, in
+    /// one transaction with the deletion of the caches of a replaced design and the link of a
+    /// new one, so a failure anywhere fails the whole import and leaves the old design whole.
+    ///
+    /// A provenance stamp the file carries is checked against this library in that transaction;
+    /// the sentence about a refused or unverified link ([`provenance_sentence`]) comes back
+    /// with the result, and so is the id of the entry written or found. The entries in
+    /// `settled` take only a design file with their own `[meta].id`.
+    fn store_imported(
+        &self,
+        parsed: ImportedAsc,
+        settled: &[i64],
+    ) -> Result<(Stored, Option<String>, i64), String> {
         let ImportedAsc {
             mut entry,
             mut detail,
-            derived_from_entry_id,
+            source_stamp,
             extras,
+            ..
         } = parsed;
         let supplied = local::supplied_fields(&entry, &detail);
         let database = self.lock();
@@ -155,68 +186,121 @@ impl LibraryHandle {
             .strip_prefix("local://")
             .unwrap_or(&entry.url)
             .to_owned();
-        let existing = existing_record(&database, &file_name)?;
-        let (entry, detail, replaced, renamed) =
-            match local::reconcile_import(&mut entry, &mut detail, existing.as_ref(), true) {
-                ImportTarget::Identical => return Ok(Stored::Duplicate),
-                ImportTarget::Absent => (entry, detail, false, false),
-                ImportTarget::Replaced => {
-                    // The row found may spell the name in another letter case or Unicode form:
-                    // it is that row that is written.
-                    if let Some(row) = &existing {
-                        entry.url.clone_from(&row.url);
-                    }
-                    (entry, detail, true, false)
+        let family = family_records(&database, &file_name)?;
+        let rules = local::SettleRules {
+            skip_identical: true,
+            by_id_only: settled,
+        };
+        let (target, existing) =
+            local::reconcile_import_among(&mut entry, &mut detail, &family, &rules);
+        let (entry, detail, replaced, renamed) = match target {
+            ImportTarget::Identical => {
+                return existing
+                    .map(|row| (Stored::Duplicate, None, row.entry_id))
+                    .ok_or_else(|| "The stored design could not be read.".to_owned());
+            }
+            ImportTarget::Absent => (entry, detail, false, false),
+            ImportTarget::Replaced => {
+                // The row found may spell the name in another letter case or Unicode form,
+                // or be a numbered row of the family (`round (2).asc`): it is that row that
+                // is written, under its own name.
+                let mut moved = ImportedAsc {
+                    entry,
+                    detail,
+                    derived_from_entry_id: None,
+                    source_stamp: None,
+                    extras: local::ImportedExtras::default(),
+                };
+                if let Some(row_name) = existing.and_then(|row| row.url.strip_prefix("local://")) {
+                    moved = moved.renamed(row_name);
                 }
-                ImportTarget::OtherDesign => {
-                    // Another design under a taken name stays beside the first. Nothing was
-                    // changed in `entry` and `detail`; the file goes in under a free name, where
-                    // no row exists to settle it against.
-                    let free = free_name(&database, &file_name)?;
-                    let moved = ImportedAsc {
-                        entry,
-                        detail,
-                        derived_from_entry_id,
-                        extras: local::ImportedExtras::default(),
-                    }
-                    .renamed(&free);
-                    (moved.entry, moved.detail, false, true)
+                (moved.entry, moved.detail, true, false)
+            }
+            ImportTarget::OtherDesign => {
+                // Another design under a taken name stays beside the first. Nothing was
+                // changed in `entry` and `detail`; the file goes in under a free name, where
+                // no row exists to settle it against.
+                let free = free_name(&database, &file_name)?;
+                // A name that only an entry of another kind shares is still free.
+                let renamed = free != file_name;
+                let moved = ImportedAsc {
+                    entry,
+                    detail,
+                    derived_from_entry_id: None,
+                    source_stamp: None,
+                    extras: local::ImportedExtras::default(),
                 }
-            };
-        let id = database
-            .save_design_with_extras(&entry, &detail, &extras, supplied, local::LOCAL_SOURCE_ID)
-            .map_err(db_error("The design could not be stored"))?;
-        if replaced {
-            invalidate_caches(&database, id);
-        } else if let Some(source) = derived_from_entry_id {
-            record_provenance(&database, id, source);
-        }
+                .renamed(&free);
+                (moved.entry, moved.detail, false, renamed)
+            }
+        };
+        let effect = if replaced {
+            ImportEffect::NewDesign
+        } else {
+            ImportEffect::New {
+                stamp: source_stamp.as_ref(),
+            }
+        };
+        // Without a guard the write is never refused.
+        let stored_row = database
+            .store_import(
+                None,
+                &ImportWrite {
+                    entry: &entry,
+                    detail: &detail,
+                    extras: &extras,
+                    file_fields: supplied,
+                    source_id: local::LOCAL_SOURCE_ID,
+                    effect,
+                },
+            )
+            .map_err(db_error("The design could not be stored"))?
+            .ok_or_else(|| "The design could not be stored.".to_owned())?;
+        let title = if matches!(stored_row.provenance, Some(ProvenanceOutcome::LinkedUnverified)) {
+            match database.get_derived_from_title(stored_row.id) {
+                Ok(source) => source.map(|(_, title)| title),
+                Err(error) => {
+                    tracing::warn!(id = stored_row.id, %error, "Could not read the imported design's source title");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         drop(database);
+        let note = stored_row
+            .provenance
+            .and_then(|outcome| provenance_sentence(outcome, title.as_deref()));
         if replaced {
-            self.remove_thumbs(id);
+            self.remove_thumbs(stored_row.id);
         }
-        Ok(if renamed {
+        let stored = if renamed {
             Stored::AddedUnderNewName
         } else {
             Stored::Added
-        })
+        };
+        Ok((stored, note, stored_row.id))
     }
 }
 
-/// The stored record of the design file `file_name`, if the library holds one.
-fn existing_record(
+/// The stored records of the name family of `file_name` (`round.asc`, `round (2).asc`, ... in
+/// all four design kinds), in family order.
+fn family_records(
     database: &Database,
     file_name: &str,
-) -> Result<Option<pleochroma_vault::model::entry::FullDiagramRecord>, String> {
-    let Some(id) = database
-        .local_entry_id_for_file_name(file_name)
-        .map_err(db_error("The library could not be checked for the file"))?
-    else {
-        return Ok(None);
-    };
-    database
-        .get_diagram_full(id)
-        .map_err(db_error("The stored design could not be read"))
+) -> Result<Vec<pleochroma_vault::model::entry::FullDiagramRecord>, String> {
+    let ids = database
+        .local_family_for_file_name(file_name)
+        .map_err(db_error("The library could not be checked for the file"))?;
+    let mut records = Vec::with_capacity(ids.len());
+    for id in ids {
+        records.extend(
+            database
+                .get_diagram_with_design_files(id)
+                .map_err(db_error("The stored design could not be read"))?,
+        );
+    }
+    Ok(records)
 }
 
 /// The first of `file_name`, `name (2)`, `name (3)` and so on that no entry of the library has.
@@ -259,7 +343,7 @@ fn plan(files: Vec<PickedFile>, failed: &mut Vec<(String, String)>) -> Vec<Job> 
         }
         match InputFileKind::classify(&name, &file.bytes) {
             Some(InputFileKind::Hdr) => {
-                failed.push((name, "This is an environment map, not a design.".to_owned()));
+                failed.push((name, "This is an HDR map, not a design.".to_owned()));
             }
             Some(kind) => designs.push((kind, file)),
             None => failed.push((
@@ -277,8 +361,9 @@ fn plan(files: Vec<PickedFile>, failed: &mut Vec<(String, String)>) -> Vec<Job> 
 /// Parses and measures one job with the vault's bytes-in importer.
 ///
 /// The measuring and the designer line run once the attachments are as they will be stored
-/// (a converted `.gem`/`.gcs` is measured from its generated `.asc`).
-fn parse_job(job: &Job) -> Result<ImportedAsc, String> {
+/// (a converted `.gem`/`.gcs` is measured from its generated `.asc`). The reader's warnings
+/// about the file (a skipped line, an index that is not a number) travel with the design.
+fn parse_job(job: &Job) -> Result<ImportedBytes, String> {
     let kind = match job.kind {
         InputFileKind::Design => ImportKind::Design,
         InputFileKind::Gem => ImportKind::Gem,
@@ -296,48 +381,26 @@ fn parse_job(job: &Job) -> Result<ImportedAsc, String> {
             fill_designer_info(detail);
         },
     )
-    .map(|imported| imported.parsed)
-    .map_err(failure_text)
+    // The phone shows the sentence on a line of its own.
+    .map_err(|failure| upper_first(&failure.sentence()))
 }
 
-/// How a failed read reads to the person who picked the file.
-fn failure_text(failure: ImportFailure) -> String {
-    let ImportFailure { stage, message } = failure;
-    match stage {
-        ImportStage::Design => format!("This design file cannot be read: {message}"),
-        ImportStage::Asc => format!("This .asc file cannot be read: {message}"),
-        ImportStage::Convert => format!("This file cannot be converted: {message}"),
-        ImportStage::ConvertedSchedule => {
-            format!("The converted schedule cannot be read: {message}")
-        }
-    }
-}
-
-/// Deletes the cached previews, tilt curves, solid extents and solid hull of `id` in one
-/// transaction: they describe the geometry a replacement just overwrote. Logged, not
-/// propagated: the import itself succeeded.
-pub(super) fn invalidate_caches(database: &Database, id: i64) {
-    if let Err(error) = database.invalidate_design_caches(id) {
-        warn!("Library: could not drop the stale caches of entry #{id}: {error}");
-    }
-}
-
-/// Records `id` as derived from `source`, the entry a footnote inside the imported file
-/// names, once that entry is confirmed to still exist.
-fn record_provenance(database: &Database, id: i64, source: i64) {
-    match database.get_diagram_full(source) {
-        Ok(Some(_)) => {
-            if let Err(error) = database.set_derived_from_entry_id(id, Some(source)) {
-                warn!(
-                    "Library import: could not record entry #{id} as derived from #{source}: {error}"
-                );
-            }
-        }
-        // The source is gone: leave the provenance unset.
-        Ok(None) => {}
-        Err(error) => {
-            warn!("Library import: could not check source entry #{source}: {error}");
-        }
+/// The sentence about the link to the design the provenance stamp names.
+fn provenance_sentence(outcome: ProvenanceOutcome, title: Option<&str>) -> Option<String> {
+    match outcome {
+        ProvenanceOutcome::Linked | ProvenanceOutcome::SourceGone => None,
+        ProvenanceOutcome::Refused => Some(
+            "Not linked to a source, because the design it names belongs to another library or is another design now."
+                .to_owned(),
+        ),
+        ProvenanceOutcome::LinkedUnverified => Some(title.map_or_else(
+            || "Linked without proof, because the file names its source only by number.".to_owned(),
+            |title| {
+                format!(
+                    "Linked to \"{title}\" without proof, because the file names its source only by number."
+                )
+            },
+        )),
     }
 }
 
@@ -348,4 +411,44 @@ pub(super) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .map(|text| (*text).to_owned())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown error".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use pleochroma_vault::db::sqlite::ProvenanceOutcome;
+
+    use super::provenance_sentence;
+
+    /// Every outcome of a provenance stamp has its words, or none.
+    #[test]
+    fn the_link_of_a_stamp_has_its_own_sentences() {
+        use ProvenanceOutcome::{Linked, LinkedUnverified, Refused, SourceGone};
+
+        let refused = "Not linked to a source, because the design it names belongs to another library or is another design now.";
+        let cases = [
+            (Linked, Some("Round"), None),
+            (Linked, None, None),
+            (SourceGone, Some("Round"), None),
+            (SourceGone, None, None),
+            (Refused, Some("Round"), Some(refused)),
+            (Refused, None, Some(refused)),
+            (
+                LinkedUnverified,
+                Some("Round"),
+                Some("Linked to \"Round\" without proof, because the file names its source only by number."),
+            ),
+            (
+                LinkedUnverified,
+                None,
+                Some("Linked without proof, because the file names its source only by number."),
+            ),
+        ];
+        for (outcome, title, expected) in cases {
+            let sentence = provenance_sentence(outcome, title);
+            assert_eq!(sentence.as_deref(), expected, "{outcome:?}, {title:?}");
+            if let Some(sentence) = sentence {
+                assert!(!sentence.contains('#') && !sentence.contains("entry"));
+            }
+        }
+    }
 }

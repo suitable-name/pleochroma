@@ -1,17 +1,18 @@
 //! Tests for the three-phase pipeline: phase-1 rank-1/named-meet selection,
-//! determinism, cancellation/error contracts, and progress reporting.
+//! determinism, and progress reporting. The cancellation and refusal contracts
+//! live in `tests_refusal`.
 
-use std::{collections::BTreeMap, sync::atomic::AtomicBool};
+use std::collections::BTreeMap;
 
-use glam::{DMat3, DVec3};
+use glam::DVec3;
 
 use super::{
     super::{
-        MAX_PLANES, MeetConstraint, MeetPick, MeetPickPlane, MeetTierInput, NonFiniteField,
-        SolveControl, SolveError, SolvePhase, SolveProgress, SolveStrategy, SolvedTierFacts,
-        solve_meet_points_verified, tier_instance_normals,
+        MeetConstraint, MeetTierInput, SolveControl, SolvePhase, SolveProgress, SolveStrategy,
+        SolvedTierFacts, solve_meet_points_verified,
     },
     context::SolveContext,
+    exceeds_plane_cap,
     pipeline::block_estimate,
     solve_meet_points, solve_meet_points_with, solve_meet_points_with_facts,
 };
@@ -170,21 +171,22 @@ fn the_detail_names_the_refinement_sweep_count_and_its_outcome() {
 }
 
 /// Two non-collinear members recover the exact `a*cos + b*sin` fit; identical members fall
-/// back to the `b`-only fit; a lone shallow member falls back to the given value.
+/// back to the `b`-only fit; a lone shallow member cannot support an estimate.
 #[test]
 fn block_estimate_fits_then_falls_back() {
     let (a, b) = (0.4_f64, 0.9_f64);
     let member = |c: f64, s: f64| (c, s, a.mul_add(c, b * s));
     let (cos_t, sin_t) = (0.5_f64, 0.75_f64.sqrt());
-    let fitted = block_estimate(&[member(0.8, 0.6), member(0.6, 0.8)], cos_t, sin_t, 7.0);
+    let fitted = block_estimate(&[member(0.8, 0.6), member(0.6, 0.8)], cos_t, sin_t)
+        .expect("independent members");
     let want = a.mul_add(cos_t, b * sin_t);
     assert!((fitted - want).abs() < 1e-12, "{fitted} vs {want}");
 
     let same = (0.6_f64, 0.8_f64, 1.0_f64);
-    let b_only = block_estimate(&[same, same], 0.8, 0.6, 7.0);
+    let b_only = block_estimate(&[same, same], 0.8, 0.6).expect("sine-only fit");
     assert!(1.25_f64.mul_add(-0.6, b_only).abs() < 1e-12, "{b_only}");
 
-    assert_eq!(block_estimate(&[(1.0, 0.05, 1.0)], 0.5, 0.5, 7.0), 7.0);
+    assert_eq!(block_estimate(&[(1.0, 0.05, 1.0)], 0.5, 0.5), None);
 }
 
 /// A stated `"Meet <names>"` reference must override the rank-1 prior: the tier
@@ -238,7 +240,11 @@ fn a_stated_named_meet_overrides_the_rank1_prior() {
         },
     ];
 
-    let solved = solve_meet_points(gear, &tiers);
+    // The report text names the named tiers as a suffix after its prose ("constructive named
+    // vertex incidence"); the use of the named references is the
+    // structured fact `used_named`, which is what this asserts.
+    let (solved, facts) = solve_meet_points_with_facts(gear, &tiers, &SolveControl::default())
+        .expect("under MAX_PLANES");
     assert_eq!(solved.len(), 5);
     let x = &solved[3];
     assert_eq!(
@@ -249,9 +255,9 @@ fn a_stated_named_meet_overrides_the_rank1_prior() {
         x.detail
     );
     assert!(
-        x.detail.contains("named reference"),
-        "X should have used its stated named references, detail: {}",
-        x.detail
+        facts[3].used_named,
+        "X should have used its stated named references, facts: {:?}, detail: {}",
+        facts[3], x.detail
     );
 
     // Verify the incidence directly: X's plane must pass through a point that
@@ -327,9 +333,10 @@ fn the_facts_say_which_tier_used_its_named_references() {
         assert_eq!(a.detail, b.detail);
     }
     for (i, (s, f)) in solved.iter().zip(&facts).enumerate() {
+        // The prose names the named-vertex rule exactly where the fact says it was used.
         assert_eq!(
             f.used_named,
-            s.detail.contains("named reference"),
+            s.detail.contains("constructive named vertex incidence"),
             "tier {i}: {}",
             s.detail
         );
@@ -342,7 +349,16 @@ fn the_facts_say_which_tier_used_its_named_references() {
     }
     assert!(facts[3].used_named, "X used its named references");
     assert!(!facts[4].used_named && facts[4].named_fallback.is_none());
-    assert_eq!(facts[0], SolvedTierFacts::default());
+    assert_eq!(
+        facts[0],
+        SolvedTierFacts {
+            constructive: crate::geometry::meet_solver::ConstructiveConstraints {
+                cause: crate::geometry::meet_solver::ConstructiveCause::Anchor,
+                ..Default::default()
+            },
+            ..SolvedTierFacts::default()
+        },
+    );
 }
 
 /// A refused solve names its reason: a NaN angle on a 6-plane-sized design is not the
@@ -392,39 +408,51 @@ fn a_refused_solve_names_the_reason_not_always_the_plane_cap() {
         "{}",
         capped[0].detail
     );
+    // Callers ask the input, not the prose.
+    assert!(exceeds_plane_cap(&over));
+    assert!(!exceeds_plane_cap(&tiers));
 }
 
-/// A control built with `with_stop` stops a whole solve, in phase 1's cache update and in
-/// the refinement sweeps, not only a control carrying a cancel flag.
-#[test]
-fn a_stop_predicate_cancels_a_whole_solve() {
-    let tiers = pick_fixture(1.0, -40.0, &P3_ALL, None);
-    let polls = std::cell::Cell::new(0usize);
-    let stop_after = 3usize;
-    let stop = || {
-        polls.set(polls.get() + 1);
-        polls.get() > stop_after
+/// A square column of half width 1 with a four-sided roof on each end, and a shallow
+/// four-sided facet set on the crown that the solve has to place itself.
+const GENERATED_DESIGN: &str = "GemCad 5.0\n\
+    g 4 0.0\n\
+    y 1 n\n\
+    I 1.54\n\
+    a 90.0 1.0 1 2 3 4\n\
+    a -45.0 1.0606601717798212 1 2 3 4\n\
+    a 45.0 1.0606601717798212 1 2 3 4\n\
+    a 20.0 1.0 1 2 3 4\n";
+
+/// Runs `check` on [`GENERATED_DESIGN`], then on `RoundTrichecker12` when the library holds
+/// it, each with its first three tiers as anchors (one per block).
+fn on_generated_and_library(caller: &str, check: fn(u32, &[MeetTierInput])) {
+    let run = |text: &str| {
+        let schedule = pleochroma_formats::asc::parse_asc(text).expect("must parse");
+        let mut tiers = super::super::meet_tier_inputs_from_asc(&schedule);
+        for (tier, input) in schedule.tiers.iter().zip(&mut tiers).take(3) {
+            input.constraint = MeetConstraint::ScaleReference(tier.mast);
+        }
+        assert!(tiers.len() > 3, "a tier is left to solve");
+        check(schedule.gear_teeth_abs(), &tiers);
     };
-    let result = solve_meet_points_with(PICK_GEAR, &tiers, &SolveControl::with_stop(&stop));
-    assert!(matches!(result, Err(SolveError::Cancelled)), "{result:?}");
-    assert!(polls.get() > stop_after);
+    run(GENERATED_DESIGN);
+    let Some(text) = test_designs::asc(TestDesign::RoundTrichecker12) else {
+        test_designs::report_skip(&format!("{caller}: not run on the library design"));
+        return;
+    };
+    run(&text);
 }
 
 /// Two identical calls produce byte-identical results.
 #[test]
 fn solving_is_deterministic() {
-    let Some(text) = test_designs::asc(TestDesign::RoundTrichecker12) else {
-        return;
-    };
-    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("must parse");
-    let mut tiers = super::super::meet_tier_inputs_from_asc(&schedule);
-    // No stated scale references: anchor one tier per block (pavilion 0, girdle 1, crown 2).
-    tiers[0].constraint = MeetConstraint::ScaleReference(schedule.tiers[0].mast);
-    tiers[1].constraint = MeetConstraint::ScaleReference(schedule.tiers[1].mast);
-    tiers[2].constraint = MeetConstraint::ScaleReference(schedule.tiers[2].mast);
+    on_generated_and_library("solving_is_deterministic", check_determinism);
+}
 
-    let a = solve_meet_points(schedule.gear_teeth_abs(), &tiers);
-    let b = solve_meet_points(schedule.gear_teeth_abs(), &tiers);
+fn check_determinism(gear: u32, tiers: &[MeetTierInput]) {
+    let a = solve_meet_points(gear, tiers);
+    let b = solve_meet_points(gear, tiers);
     assert_eq!(a.len(), b.len());
     for (x, y) in a.iter().zip(&b) {
         assert!(
@@ -436,205 +464,6 @@ fn solving_is_deterministic() {
     }
 }
 
-/// The named-meet fixture above, run through [`solve_meet_points_with`]
-/// with a plain [`SolveControl::default`], must reproduce
-/// [`solve_meet_points`] bit for bit -- an unused control must change
-/// nothing about the result.
-#[test]
-fn solve_meet_points_with_a_default_control_matches_solve_meet_points_bitwise() {
-    let gear = 4;
-    let tiers = vec![
-        MeetTierInput {
-            angle_deg: 90.0,
-            indices: vec![0.0, 1.0, 2.0, 3.0],
-            constraint: MeetConstraint::ScaleReference(1.0),
-            names: vec![],
-            pick: None,
-        },
-        MeetTierInput {
-            angle_deg: 0.0,
-            indices: vec![],
-            constraint: MeetConstraint::ScaleReference(0.6),
-            names: vec![],
-            pick: None,
-        },
-        MeetTierInput {
-            angle_deg: -0.0,
-            indices: vec![],
-            constraint: MeetConstraint::ScaleReference(0.6),
-            names: vec![],
-            pick: None,
-        },
-        MeetTierInput {
-            angle_deg: 45.0,
-            indices: vec![0.5],
-            constraint: MeetConstraint::MeetExisting,
-            names: vec![],
-            pick: None,
-        },
-    ];
-    let plain = solve_meet_points(gear, &tiers);
-    let via_with = solve_meet_points_with(gear, &tiers, &SolveControl::default())
-        .expect("a default control never cancels and this fixture is under MAX_PLANES");
-    assert_eq!(plain.len(), via_with.len());
-    for (a, b) in plain.iter().zip(&via_with) {
-        assert_eq!(a.mast.to_bits(), b.mast.to_bits());
-        assert_eq!(a.strategy, b.strategy);
-        assert_eq!(a.detail, b.detail);
-    }
-}
-
-/// A control whose cancel flag is already set must return [`SolveError::Cancelled`]
-/// immediately, without a slow fixture or a background thread. Mid-solve latency is
-/// tested in `pleochroma-cut-core` (`design::tests::cancel_stops_a_large_real_solve_quickly`).
-#[test]
-fn solve_meet_points_with_a_precancelled_control_returns_cancelled() {
-    let gear = 4;
-    let tiers = vec![
-        MeetTierInput {
-            angle_deg: 90.0,
-            indices: vec![0.0, 1.0, 2.0, 3.0],
-            constraint: MeetConstraint::ScaleReference(1.0),
-            names: vec![],
-            pick: None,
-        },
-        MeetTierInput {
-            angle_deg: 45.0,
-            indices: vec![0.5],
-            constraint: MeetConstraint::MeetExisting,
-            names: vec![],
-            pick: None,
-        },
-    ];
-    let cancel = std::sync::atomic::AtomicBool::new(true);
-    let control = SolveControl::with_cancel(&cancel);
-    let result = solve_meet_points_with(gear, &tiers, &control);
-    assert!(matches!(result, Err(SolveError::Cancelled)), "{result:?}");
-}
-
-/// Above [`MAX_PLANES`], `solve_meet_points_with` must return a distinct
-/// [`SolveError::TooManyPlanes`] naming the actual plane count and the
-/// cap, while `solve_meet_points` silently keeps its
-/// behavior (every tier `SolveStrategy::Failed`, except the anchor,
-/// which keeps its given mast) -- the two must never diverge on what
-/// counts as "too many planes".
-#[test]
-fn solve_meet_points_with_reports_too_many_planes_above_the_cap() {
-    let gear = 400;
-    // One tier with 401 index instances -- one plane instance over
-    // MAX_PLANES all by itself (`total_planes = 6 blank + 401`).
-    let indices: Vec<f64> = (0..401).map(f64::from).collect();
-    let tiers = vec![MeetTierInput {
-        angle_deg: 90.0,
-        indices,
-        constraint: MeetConstraint::ScaleReference(1.0),
-        names: vec![],
-        pick: None,
-    }];
-
-    let via_with = solve_meet_points_with(gear, &tiers, &SolveControl::default());
-    match via_with {
-        Err(SolveError::TooManyPlanes { planes, max }) => {
-            assert_eq!(max, MAX_PLANES);
-            assert!(planes > MAX_PLANES, "planes: {planes}");
-        }
-        other => panic!("expected SolveError::TooManyPlanes, got {other:?}"),
-    }
-
-    let legacy = solve_meet_points(gear, &tiers);
-    assert_eq!(legacy.len(), 1);
-    assert_eq!(legacy[0].strategy, SolveStrategy::ScaleReference);
-    assert!((legacy[0].mast - 1.0).abs() < 1e-12);
-}
-
-/// A NaN `ScaleReference` mast must be rejected up front, never
-/// silently folded away by the scale-prior/domination-limit computation and
-/// never reach candidate-vertex geometry as a NaN plane offset.
-#[test]
-fn solve_meet_points_with_rejects_a_nan_mast() {
-    let gear = 96;
-    let tiers = vec![
-        MeetTierInput {
-            angle_deg: 90.0,
-            indices: vec![0.0, 24.0, 48.0, 72.0],
-            constraint: MeetConstraint::ScaleReference(f64::NAN),
-            names: vec![],
-            pick: None,
-        },
-        MeetTierInput {
-            angle_deg: 41.0,
-            indices: vec![12.0, 36.0, 60.0, 84.0],
-            constraint: MeetConstraint::MeetExisting,
-            names: vec![],
-            pick: None,
-        },
-    ];
-    let result = solve_meet_points_with(gear, &tiers, &SolveControl::default());
-    match result {
-        Err(SolveError::NonFiniteInput { tier, field }) => {
-            assert_eq!(tier, 0);
-            assert_eq!(field, NonFiniteField::Mast);
-        }
-        other => panic!(
-            "expected Err(SolveError::NonFiniteInput), got {other:?} (never a solved/Closed result)"
-        ),
-    }
-}
-
-/// An infinite index must be rejected the same way a NaN mast is --
-/// checked before `SolveContext::new` derives anything from it.
-#[test]
-fn solve_meet_points_with_rejects_an_infinite_index() {
-    let gear = 96;
-    let tiers = vec![
-        MeetTierInput {
-            angle_deg: 90.0,
-            indices: vec![0.0, 24.0, 48.0, f64::INFINITY],
-            constraint: MeetConstraint::ScaleReference(1.0),
-            names: vec![],
-            pick: None,
-        },
-        MeetTierInput {
-            angle_deg: 41.0,
-            indices: vec![12.0, 36.0, 60.0, 84.0],
-            constraint: MeetConstraint::MeetExisting,
-            names: vec![],
-            pick: None,
-        },
-    ];
-    let result = solve_meet_points_with(gear, &tiers, &SolveControl::default());
-    match result {
-        Err(SolveError::NonFiniteInput { tier, field }) => {
-            assert_eq!(tier, 0);
-            assert_eq!(field, NonFiniteField::Index);
-        }
-        other => panic!(
-            "expected Err(SolveError::NonFiniteInput), got {other:?} (never a solved/Closed result)"
-        ),
-    }
-}
-
-/// A non-finite `angle_deg` is rejected the same way.
-#[test]
-fn solve_meet_points_with_rejects_a_nan_angle() {
-    let gear = 96;
-    let tiers = vec![MeetTierInput {
-        angle_deg: f64::NAN,
-        indices: vec![0.0],
-        constraint: MeetConstraint::ScaleReference(1.0),
-        names: vec![],
-        pick: None,
-    }];
-    let result = solve_meet_points_with(gear, &tiers, &SolveControl::default());
-    match result {
-        Err(SolveError::NonFiniteInput { tier, field }) => {
-            assert_eq!(tier, 0);
-            assert_eq!(field, NonFiniteField::AngleDeg);
-        }
-        other => panic!("expected Err(SolveError::NonFiniteInput), got {other:?}"),
-    }
-}
-
 /// The progress callback must report [`SolvePhase::Constructive`] before
 /// [`SolvePhase::LeastSquares`] before [`SolvePhase::Refine`] (the fixed
 /// phase order the module docs describe), `sweep` must never decrease
@@ -643,19 +472,17 @@ fn solve_meet_points_with_rejects_a_nan_angle() {
 /// reports `0` of the total once and is not asserted to reach it.
 #[test]
 fn solve_meet_points_with_reports_monotonic_progress_reaching_every_phases_total() {
-    let Some(text) = test_designs::asc(TestDesign::RoundTrichecker12) else {
-        return;
-    };
-    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("must parse");
-    let mut tiers = super::super::meet_tier_inputs_from_asc(&schedule);
-    tiers[0].constraint = MeetConstraint::ScaleReference(schedule.tiers[0].mast);
-    tiers[1].constraint = MeetConstraint::ScaleReference(schedule.tiers[1].mast);
-    tiers[2].constraint = MeetConstraint::ScaleReference(schedule.tiers[2].mast);
+    on_generated_and_library(
+        "solve_meet_points_with_reports_monotonic_progress_reaching_every_phases_total",
+        check_progress,
+    );
+}
 
+fn check_progress(gear: u32, tiers: &[MeetTierInput]) {
     let reports: std::cell::RefCell<Vec<SolveProgress>> = std::cell::RefCell::new(Vec::new());
     let record = |p: SolveProgress| reports.borrow_mut().push(p);
     let control = SolveControl::default().reporting(&record);
-    let _ = solve_meet_points_with(schedule.gear_teeth_abs(), &tiers, &control)
+    let _ = solve_meet_points_with(gear, tiers, &control)
         .expect("under MAX_PLANES, never cancelled");
 
     let reports = reports.into_inner();
@@ -765,382 +592,5 @@ fn solve_meet_points_scales_masts_proportionally_with_scale_reference() {
                 b.mast
             );
         }
-    }
-}
-
-// ---- Picked corners (`MeetTierInput::pick`). ----
-
-const PICK_GEAR: u32 = 8;
-const PICK_G1: usize = 0;
-const PICK_P1: usize = 1;
-const PICK_P2: usize = 2;
-const PICK_P3: usize = 3;
-
-/// A girdle `G1` (8 indices, scale `scale`), two pavilion tiers `P1` (even indices) and `P2`
-/// (odd indices) anchored at `0.8 * scale`, and a pavilion tier `P3` that meets both.
-fn pick_fixture(
-    scale: f64,
-    p2_angle: f64,
-    p3_indices: &[f64],
-    pick: Option<MeetPick>,
-) -> Vec<MeetTierInput> {
-    let tier =
-        |angle_deg: f64, indices: &[f64], constraint: MeetConstraint, name: &str| MeetTierInput {
-            angle_deg,
-            indices: indices.to_vec(),
-            constraint,
-            names: vec![name.to_string()],
-            pick: None,
-        };
-    vec![
-        tier(
-            90.0,
-            &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
-            MeetConstraint::ScaleReference(scale),
-            "G1",
-        ),
-        tier(
-            -40.0,
-            &[0.0, 2.0, 4.0, 6.0],
-            MeetConstraint::ScaleReference(0.8 * scale),
-            "P1",
-        ),
-        tier(
-            p2_angle,
-            &[1.0, 3.0, 5.0, 7.0],
-            MeetConstraint::ScaleReference(0.8 * scale),
-            "P2",
-        ),
-        MeetTierInput {
-            pick,
-            ..tier(
-                -60.0,
-                p3_indices,
-                MeetConstraint::MeetNamed(vec!["P1".to_string(), "P2".to_string()]),
-                "P3",
-            )
-        },
-    ]
-}
-
-/// A pick of three `(tier position, index)` planes.
-fn pick_of(planes: [(usize, f64); 3]) -> MeetPick {
-    MeetPick {
-        planes: planes.map(|(tier, index)| MeetPickPlane { tier, index }),
-    }
-}
-
-/// The corner where the three anchored planes `planes` meet, solved with a matrix inverse
-/// independent of the solver's own formula.
-fn pick_corner(tiers: &[MeetTierInput], planes: [(usize, f64); 3]) -> DVec3 {
-    let normals = tier_instance_normals(PICK_GEAR, tiers);
-    let rows = planes.map(|(t, index)| {
-        let instance = tiers[t]
-            .indices
-            .iter()
-            .position(|&i| (i - index).abs() < 1e-9)
-            .expect("the plane's index exists");
-        let MeetConstraint::ScaleReference(mast) = tiers[t].constraint else {
-            panic!("a corner plane of the fixture is anchored");
-        };
-        (normals[t][instance], mast)
-    });
-    let matrix = DMat3::from_cols(rows[0].0, rows[1].0, rows[2].0).transpose();
-    matrix.inverse() * DVec3::new(rows[0].1, rows[1].1, rows[2].1)
-}
-
-/// The mast of `P3` through `corner`: the deepest of its instances.
-fn pick_mast_through(tiers: &[MeetTierInput], corner: DVec3) -> f64 {
-    tier_instance_normals(PICK_GEAR, tiers)[PICK_P3]
-        .iter()
-        .map(|n| n.dot(corner))
-        .fold(f64::NEG_INFINITY, f64::max)
-}
-
-const P3_ALL: [f64; 4] = [0.0, 2.0, 4.0, 6.0];
-const GIRDLE_CORNER: [(usize, f64); 3] = [(PICK_P1, 0.0), (PICK_P2, 1.0), (PICK_G1, 0.0)];
-const CULET_CORNER: [(usize, f64); 3] = [(PICK_P1, 0.0), (PICK_P2, 1.0), (PICK_P1, 2.0)];
-
-/// Without a pick the tier takes the shallowest vertex its named facets share (the girdle
-/// corner here). A pick at the girdle gives that same mast, a pick at the culet gives a
-/// different one, and each is the mast at which the tier's plane passes through the corner.
-#[test]
-fn a_picked_corner_sets_the_mast_where_the_shallowest_rule_would_not() {
-    let plain = solve_meet_points(PICK_GEAR, &pick_fixture(1.0, -40.0, &P3_ALL, None));
-    let reference = pick_fixture(1.0, -40.0, &P3_ALL, None);
-
-    let girdle_corner = pick_corner(&reference, GIRDLE_CORNER);
-    let culet_corner = pick_corner(&reference, CULET_CORNER);
-    let girdle_mast = pick_mast_through(&reference, girdle_corner);
-    let culet_mast = pick_mast_through(&reference, culet_corner);
-    assert!(
-        (girdle_mast - culet_mast).abs() > 0.1,
-        "the two corners must give different masts ({girdle_mast} vs {culet_mast})"
-    );
-    assert!(
-        (plain[PICK_P3].mast - girdle_mast).abs() < 1e-6,
-        "without a pick the shallowest level is the girdle corner: {} vs {girdle_mast} ({})",
-        plain[PICK_P3].mast,
-        plain[PICK_P3].detail
-    );
-
-    for (planes, expected, label) in [
-        (GIRDLE_CORNER, girdle_mast, "(P1@0, P2@1, G1@0)"),
-        (CULET_CORNER, culet_mast, "(P1@0, P2@1, P1@2)"),
-    ] {
-        let tiers = pick_fixture(1.0, -40.0, &P3_ALL, Some(pick_of(planes)));
-        let solved = solve_meet_points(PICK_GEAR, &tiers);
-        let p3 = &solved[PICK_P3];
-        assert_eq!(p3.strategy, SolveStrategy::DependencyOrder, "{}", p3.detail);
-        assert!(
-            (p3.mast - expected).abs() < 1e-9,
-            "picked {label}: mast {} vs expected {expected}",
-            p3.mast
-        );
-        assert_eq!(p3.detail, format!("picked corner {label}"));
-    }
-}
-
-/// A pick whose indices are shifted by a whole turn of the gear names the same facets: the
-/// solve is bit-identical to the unshifted pick.
-#[test]
-fn a_pick_shifted_by_a_whole_gear_turn_solves_identically() {
-    let plain = solve_meet_points(
-        PICK_GEAR,
-        &pick_fixture(1.0, -40.0, &P3_ALL, Some(pick_of(GIRDLE_CORNER))),
-    );
-    let turn = f64::from(PICK_GEAR);
-    for shift in [turn, -turn] {
-        let shifted = GIRDLE_CORNER.map(|(tier, index)| (tier, index + shift));
-        let solved = solve_meet_points(
-            PICK_GEAR,
-            &pick_fixture(1.0, -40.0, &P3_ALL, Some(pick_of(shifted))),
-        );
-        for (i, (a, b)) in plain.iter().zip(&solved).enumerate() {
-            assert_eq!(
-                a.mast.to_bits(),
-                b.mast.to_bits(),
-                "shift {shift}, tier {i}"
-            );
-            assert_eq!(a.strategy, b.strategy, "shift {shift}, tier {i}");
-        }
-    }
-}
-
-/// A picked corner follows its planes: after an angle of a picked facet's tier changes, the
-/// tier's plane still passes through the recomputed corner.
-#[test]
-fn a_picked_corner_follows_its_planes_when_an_angle_changes() {
-    for p2_angle in [-40.0, -37.0, -35.0] {
-        let tiers = pick_fixture(1.0, p2_angle, &P3_ALL, Some(pick_of(GIRDLE_CORNER)));
-        let corner = pick_corner(&tiers, GIRDLE_CORNER);
-        let solved = solve_meet_points(PICK_GEAR, &tiers);
-        let mast = solved[PICK_P3].mast;
-        let on_plane = tier_instance_normals(PICK_GEAR, &tiers)[PICK_P3]
-            .iter()
-            .any(|n| (n.dot(corner) - mast).abs() < 1e-9);
-        assert!(
-            on_plane,
-            "P2 at {p2_angle}: no P3 instance passes through the corner (mast {mast}, {})",
-            solved[PICK_P3].detail
-        );
-        assert!((mast - pick_mast_through(&tiers, corner)).abs() < 1e-9);
-    }
-}
-
-/// A pick that cannot be used solves exactly like the same input without a pick, and the
-/// tier's `detail` names the cause.
-#[test]
-fn an_unusable_pick_solves_as_if_there_were_none() {
-    /// A case name, the tier angles, the three picked facets and the expected refusal.
-    type Case<'a> = (&'a str, Vec<f64>, [(usize, f64); 3], &'a str);
-    let missing = "a picked facet does not exist";
-    let parallel = "the picked facets do not meet in one point";
-    let range = "the picked point is out of range";
-    let cases: Vec<Case> = vec![
-        (
-            "tier out of range",
-            P3_ALL.to_vec(),
-            [(9, 0.0), (PICK_P2, 1.0), (PICK_G1, 0.0)],
-            missing,
-        ),
-        (
-            "self reference",
-            P3_ALL.to_vec(),
-            [(PICK_P3, 0.0), (PICK_P2, 1.0), (PICK_G1, 0.0)],
-            missing,
-        ),
-        (
-            "missing index",
-            P3_ALL.to_vec(),
-            [(PICK_P1, 3.0), (PICK_P2, 1.0), (PICK_G1, 0.0)],
-            missing,
-        ),
-        (
-            "parallel planes",
-            P3_ALL.to_vec(),
-            [(PICK_P1, 0.0), (PICK_P1, 0.0), (PICK_P2, 1.0)],
-            parallel,
-        ),
-        (
-            "non-positive target",
-            vec![0.0],
-            [(PICK_P1, 4.0), (PICK_P2, 5.0), (PICK_G1, 4.0)],
-            range,
-        ),
-    ];
-    for (label, p3_indices, planes, cause) in cases {
-        let plain = solve_meet_points(PICK_GEAR, &pick_fixture(1.0, -40.0, &p3_indices, None));
-        let picked = solve_meet_points(
-            PICK_GEAR,
-            &pick_fixture(1.0, -40.0, &p3_indices, Some(pick_of(planes))),
-        );
-        for (i, (a, b)) in plain.iter().zip(&picked).enumerate() {
-            assert_eq!(a.mast.to_bits(), b.mast.to_bits(), "{label}: tier {i} mast");
-            assert_eq!(a.strategy, b.strategy, "{label}: tier {i} strategy");
-        }
-        assert!(
-            picked[PICK_P3].detail.starts_with(&plain[PICK_P3].detail),
-            "{label}: {}",
-            picked[PICK_P3].detail
-        );
-        assert!(
-            picked[PICK_P3]
-                .detail
-                .ends_with(&format!(" (picked corner not usable: {cause})")),
-            "{label}: {}",
-            picked[PICK_P3].detail
-        );
-    }
-}
-
-/// A picked tier that comes before one of its corner's tiers in file order waits for it and
-/// then settles on the pick.
-#[test]
-fn a_picked_tier_waits_for_later_tiers_of_its_corner() {
-    let tier =
-        |angle_deg: f64, indices: &[f64], constraint: MeetConstraint, name: &str| MeetTierInput {
-            angle_deg,
-            indices: indices.to_vec(),
-            constraint,
-            names: vec![name.to_string()],
-            pick: None,
-        };
-    let tiers = vec![
-        tier(
-            90.0,
-            &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
-            MeetConstraint::ScaleReference(1.0),
-            "G1",
-        ),
-        tier(
-            -40.0,
-            &[0.0, 2.0, 4.0, 6.0],
-            MeetConstraint::ScaleReference(0.8),
-            "P1",
-        ),
-        MeetTierInput {
-            pick: Some(pick_of([(1, 0.0), (3, 1.0), (0, 0.0)])),
-            ..tier(
-                -60.0,
-                &P3_ALL,
-                MeetConstraint::MeetNamed(vec!["P1".to_string(), "P2".to_string()]),
-                "P3",
-            )
-        },
-        tier(
-            -40.0,
-            &[1.0, 3.0, 5.0, 7.0],
-            MeetConstraint::MeetExisting,
-            "P2",
-        ),
-    ];
-    let solved = solve_meet_points(PICK_GEAR, &tiers);
-    assert_eq!(solved[2].strategy, SolveStrategy::DependencyOrder);
-    assert_eq!(solved[2].detail, "picked corner (P1@0, P2@1, G1@0)");
-    assert!(solved[2].mast.is_finite() && solved[2].mast > 0.0);
-}
-
-/// The repair search never overrides a picked tier: its phase-1 pick is not a vertex level.
-#[test]
-fn the_repair_search_leaves_a_picked_tier_alone() {
-    let tiers = pick_fixture(1.0, -40.0, &P3_ALL, Some(pick_of(GIRDLE_CORNER)));
-    let ctx = SolveContext::new(PICK_GEAR, &tiers);
-    let result = ctx
-        .run_pipeline(&BTreeMap::new(), &BTreeMap::new(), &SolveControl::default())
-        .expect("an unused control never cancels");
-    assert!(
-        result.last_pick[PICK_P3].is_none(),
-        "a picked tier carries no vertex-level pick"
-    );
-
-    // A closed stone (a flat table on top) and a printed figure the plain solve misses, so
-    // the score is finite, not accepted, and the search really runs: its only
-    // meet-derived tier is the picked one, which carries no level to move.
-    let mut closed = tiers;
-    closed.push(MeetTierInput {
-        angle_deg: 0.0,
-        indices: vec![],
-        constraint: MeetConstraint::ScaleReference(0.4),
-        names: vec!["T".to_string()],
-        pick: None,
-    });
-    let targets = ExternalProportions {
-        hw: Some(5.0),
-        ..Default::default()
-    };
-    let (solved, report) = solve_meet_points_verified(PICK_GEAR, &closed, &targets, &[]);
-    assert!(
-        report.initial_score.is_finite() && !report.accepted,
-        "the search must have something to repair: {report:?}"
-    );
-    assert_eq!(report.overrides_applied, 0, "{report:?}");
-    let plain = solve_meet_points(PICK_GEAR, &closed);
-    assert_eq!(
-        solved[PICK_P3].mast.to_bits(),
-        plain[PICK_P3].mast.to_bits()
-    );
-}
-
-/// Scaling every anchor by 8 scales the picked tier's mast by 8.
-#[test]
-fn a_picked_mast_scales_with_the_anchors() {
-    let base = solve_meet_points(
-        PICK_GEAR,
-        &pick_fixture(1.0, -40.0, &P3_ALL, Some(pick_of(GIRDLE_CORNER))),
-    );
-    let scaled = solve_meet_points(
-        PICK_GEAR,
-        &pick_fixture(8.0, -40.0, &P3_ALL, Some(pick_of(GIRDLE_CORNER))),
-    );
-    for (i, (a, b)) in base.iter().zip(&scaled).enumerate() {
-        assert!(
-            a.mast.mul_add(8.0, -b.mast).abs() < 1e-9 * b.mast.abs().max(1.0),
-            "tier {i}: {} * 8 vs {}",
-            a.mast,
-            b.mast
-        );
-    }
-}
-
-/// A cancel flag that is already set stops a solve that carries picks.
-#[test]
-fn a_cancelled_solve_with_picks_returns_cancelled() {
-    let tiers = pick_fixture(1.0, -40.0, &P3_ALL, Some(pick_of(GIRDLE_CORNER)));
-    let cancel = AtomicBool::new(true);
-    let result = solve_meet_points_with(PICK_GEAR, &tiers, &SolveControl::with_cancel(&cancel));
-    assert!(matches!(result, Err(SolveError::Cancelled)), "{result:?}");
-}
-
-/// Two runs over the same picked input are bit-identical.
-#[test]
-fn two_picked_solves_are_bit_identical() {
-    let tiers = pick_fixture(1.0, -37.0, &P3_ALL, Some(pick_of(GIRDLE_CORNER)));
-    let first = solve_meet_points(PICK_GEAR, &tiers);
-    let second = solve_meet_points(PICK_GEAR, &tiers);
-    for (a, b) in first.iter().zip(&second) {
-        assert_eq!(a.mast.to_bits(), b.mast.to_bits());
-        assert_eq!(a.strategy, b.strategy);
-        assert_eq!(a.detail, b.detail);
     }
 }

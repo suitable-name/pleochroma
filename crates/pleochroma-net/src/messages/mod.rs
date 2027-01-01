@@ -2,7 +2,8 @@
 //! [`crate::framing`] stream.
 //!
 //! ```text
-//! -> HELLO    { protocol_version, build_hash, source_hash, role, capability, accept_encodings }
+//! -> HELLO    { protocol_version, build_hash, source_hash, role, capability, accept_encodings,
+//!               batch_credits }
 //! <- WELCOME  { protocol_version, build_hash, source_hash, render: Option<RenderCapability>,
 //!               library, tilt_curves, registration: Option<WorkerRegistration>,
 //!               payload_encoding }
@@ -12,9 +13,10 @@
 //!                     | Contribution + payload                        (post-handshake, tagged)
 //!                     | BatchRenderRequest (`render` feature only, see `batch`)
 //!                     | Job (`render` feature only, see `job`; replied to by JobResponse)
-//!                     | ZoningPayload (`render` feature only; no protocol bump, see `zoning`)
+//!                     | ZoningPayload (`render` feature only; no protocol bump, see `zoning`;
+//!                       sent ahead of a render, a batch, or a tilt, RI range or pattern
+//!                       score request of a zoned material)
 //!                     | LivePassRequest (`render` feature only, see `live_pass`)
-//!                     | BeamTileRequest (`render` feature only, see `beam_tiles`)
 //!                     | RiRangeRequest (`render` feature only, see `ri_range`)
 //!                     | PatternScore (`render` feature only, see `pattern`)
 //! <- <StreamEvent>    Frame | Preview | Progress | Preparing | Done | Error
@@ -23,7 +25,6 @@
 //!                     | BatchItemProgress | BatchItemDone | BatchItemFailed | BatchDone
 //!                       (the replies to a BatchRenderRequest)
 //!                     | LivePass (the reply to a LivePassRequest)
-//!                     | BeamTiles (the reply to a BeamTileRequest)
 //! <- <JobResponse>         (the reply to a ClientMessage::Job, not a stream)
 //! <- <TiltCurvesResponse>  Curves | Cancelled | Error
 //!                          (TILT_CURVES's single reply, not a stream)
@@ -51,11 +52,6 @@
 //! - `live_pass`: `-> LIVE_PASS_REQUEST`, one chunk of an adaptive-sampling pass for a set of
 //!   live tiles (`render` feature only). A server built without the apps' optional
 //!   `adaptive-sampling` feature refuses it with `UNSUPPORTED_REQUEST`.
-//! - `beam_tiles`: `-> BEAM_TILE_REQUEST`, whole beam-traced tiles (beams and residual) for a set
-//!   of tiles (`render` feature only). `BEAM_TILE_REQUEST` and `BEAM_TILES` are part of every
-//!   `render` build so that indices and decoding agree between builds; only builds with the apps'
-//!   retired `beam` features send or serve them; a worker or coordinator built without the
-//!   feature answers `UNSUPPORTED_REQUEST` (code 5) and keeps the connection.
 //! - [`tilt`]: `TILT_CURVES`'s request/response shapes (`render` feature only).
 //! - [`ri_range`]: `RI_RANGE`'s request/response shapes (`render` feature only).
 //! - [`pattern`]: `PATTERN_SCORE`'s request/response shapes (`render` feature only).
@@ -72,9 +68,6 @@ pub mod asset;
 /// Batched finished-picture requests -- see this module's own doc comment.
 #[cfg(feature = "render")]
 pub mod batch;
-/// Beam-traced tiles -- see this module's own doc comment.
-#[cfg(feature = "render")]
-pub mod beam_tiles;
 mod codec;
 #[cfg(feature = "render")]
 mod contribution;
@@ -103,9 +96,11 @@ mod render;
 /// RI ranges on a worker -- see this module's own doc comment.
 #[cfg(feature = "render")]
 pub mod ri_range;
+/// The family tag of a single reply -- see this module's own doc comment.
+pub mod single_reply;
 mod stream;
 #[cfg(all(test, feature = "render"))]
-mod test_scene;
+pub(crate) mod test_scene;
 #[cfg(feature = "render")]
 mod tilt;
 /// The zoning wire extension (`render` feature only; no protocol bump).
@@ -122,17 +117,18 @@ pub use asset::{
 #[cfg(feature = "render")]
 pub use asset::{write_asset_message, write_asset_message_with_hash};
 #[cfg(feature = "render")]
-pub use batch::{BatchItem, BatchRenderRequest, BatchReply, MAX_BATCH_ITEMS, admits_items};
-#[cfg(feature = "render")]
-pub use beam_tiles::{
-    BEAM_TILE_PIXEL_BYTES, BeamTileError, BeamTilePixel, BeamTileRequest,
-    MAX_BEAM_TILE_MEMORY_BYTES, MAX_BEAM_TILE_PIXELS, beam_tiles_reply, decode_beam_tile_pixels,
-    encode_beam_tile_pixels,
+pub use batch::{
+    BATCH_ITEMS_BUDGET, BatchItem, BatchRenderRequest, BatchReply, MAX_BATCH_ENVELOPE_BYTES,
+    MAX_BATCH_ITEMS, MAX_BATCH_REQUEST_BYTES, admits_items, check_batch_fits, items_fitting,
+    lone_item_refusal,
 };
 pub use codec::{
-    NetError, decode_control_frame, read_control_message, read_message, read_message_bounded,
-    write_control_message, write_message,
+    NetError, STREAM_CHUNK, control_frame_refusal, decode_control_frame, read_control_message,
+    read_message, read_message_bounded, read_message_bounded_zeroizing, write_control_frame,
+    write_control_message, write_message, write_message_streamed, write_message_zeroizing,
 };
+#[cfg(test)]
+pub(crate) use codec::{control_seam, wipe_seam};
 #[cfg(feature = "render")]
 pub use contribution::{
     ContributionError, ContributionHeader, ExpectedContribution, discard_contribution_payload,
@@ -143,7 +139,7 @@ pub use encoding::{
     negotiate,
 };
 #[cfg(feature = "render")]
-pub use final_image::{FinalImageRequest, FinalOutput, WireColorSpace};
+pub use final_image::{FinalImageRequest, FinalOutput, WireColorSpace, reserved_tail};
 pub use hello::{Backend, Hello, PeerRole, RenderCapability, Welcome, WorkerRegistration};
 #[cfg(feature = "render")]
 pub use job::{
@@ -165,15 +161,23 @@ pub use pattern::{
     PatternScoreResult, TableUpAset, TableUpMetrics, TiltWindowEntries,
 };
 #[cfg(feature = "render")]
-pub use render::{PreviewConfig, RenderRequest, RequestIntent, StreamConfig, TransferMode};
+pub use render::{
+    MAX_STREAM_CADENCE_MS, PreviewConfig, RenderRequest, RequestIntent, StreamConfig, TransferMode,
+};
 #[cfg(feature = "render")]
 pub use ri_range::{RiRangeRequest, RiRangeResponse, RiRangeResult};
+pub use single_reply::{
+    ReplyFrame, ReplyTag, SingleReply, decode_single_reply, read_single_reply_frame,
+    stray_stream_event, write_single_reply,
+};
 pub use stream::{
-    BatchDone, BatchItemDoneHeader, BatchItemFailed, BatchItemProgress, BeamTileStats,
-    BeamTilesHeader, Cancel, ClientMessage, DisplayFrameHeader, Done, ErrorMsg, FinalImageHeader,
-    FrameHeader, LivePassHeader, MAX_BATCH_PICTURE_LEN, MAX_BEAM_TILES_PAYLOAD_LEN,
-    MAX_LIVE_PASS_PAYLOAD_LEN, Preparing, PreviewHeader, Progress, Stats, StreamEvent,
-    read_stream_event, write_stream_event,
+    BatchDone, BatchItemDoneHeader, BatchItemFailed, BatchItemProgress, Cancel, ClientMessage,
+    DisplayFrameHeader, Done, ErrorMsg, EventPoll, FinalImageHeader, FrameHeader, Inbound,
+    LivePassHeader, LostLight, MAX_BATCH_PICTURE_LEN, MAX_DISPLAY_PAYLOAD_LEN,
+    MAX_FINAL_IMAGE_PAYLOAD_LEN, MAX_FRAME_PAYLOAD_LEN, MAX_LIVE_PASS_PAYLOAD_LEN,
+    MAX_PREVIEW_PAYLOAD_LEN, Preparing, PreviewHeader, Progress, ReadLimits, ReplyFamily,
+    RequestKind, Stats, StreamEvent, StreamEventReader, read_stream_event, read_stream_event_with,
+    read_stream_event_within, write_stream_event,
 };
 #[cfg(feature = "render")]
 pub use tilt::{
@@ -254,7 +258,7 @@ pub use zoning::{
 /// 19: concave facets. `SceneState::tools`, `library::DesignSummary::concave_tiers`,
 ///     `library::AngleSettingWire::tool_line` and the native-design request and reply variants
 ///     were appended. `DesignSummary::version` also hashes `concave_tiers`.
-/// 20: fluorescence and UV lamps. `LightingPreset::{UvLamp365, UvLamp395}` and
+/// 20: fluorescence and its lamps. `LightingPreset::{UvLamp365, UvLamp395}` and
 ///     `SceneState::fluorescence` were appended. A scene with either is traced on the CPU only.
 /// 21: `SceneState::head_shadow_deg` appended.
 /// 22: `LightingPreset` variants 9 to 14 and `LightingModel::{Aset, DaylightSun}` added.
@@ -292,8 +296,9 @@ pub use zoning::{
 ///     whose final pictures use the keep-color highlight rule by default, from earlier builds.
 /// 37: adaptive live passes: `ClientMessage::LivePassRequest` and `StreamEvent::LivePass`
 ///     appended. The messages stay in every build; see `messages::live_pass`.
-/// 38: beam tiles: `ClientMessage::BeamTileRequest` and `StreamEvent::BeamTiles` appended.
-///     The bump is global, so the worker fleet is updated together.
+/// 38: two messages were appended: a request at `ClientMessage` index 12 and an event at
+///     `StreamEvent` index 15 (both removed again in 51). The bump is global, so the worker fleet
+///     is updated together.
 /// 39: an HDR-lit scene is lit at `SceneState::exposure`. A worker on 38 would ignore it.
 /// 40: `SceneState::stone_shadow` appended after `camera_roll`.
 /// 41: `SceneState::tray_reflection` appended after `stone_shadow`.
@@ -305,14 +310,14 @@ pub use zoning::{
 ///     and its workers must be replaced together.
 /// 45: `PeerRole::Monitor` and `PeerRole::Admin` appended (remote administration) and the error
 ///     code `PERMISSION_DENIED`. Viewer and worker Hello bytes are unchanged apart from the version.
-///     `StreamEvent::Preparing` (index 16, appended last) is part of 45 too, since 45 is not
-///     released yet: the server's shader-cache warm-up reports `done` of `total` steps while a
+///     `StreamEvent::Preparing` (index 16, appended last) is part of 45 too (45 had not been
+///     released when it was added): the server's shader-cache warm-up reports `done` of `total` steps while a
 ///     request has no samples, and a viewer counts it as liveness like `Progress`.
 ///     RI ranges on a worker are part of 45 too: `ClientMessage::RiRangeRequest` appended
 ///     (index 13, `render` feature only) and its single reply `RiRangeResponse`; see
 ///     `messages::ri_range`. A worker on 44 is refused at the handshake, so the RI range batch
 ///     computes its designs locally.
-///     The wire changes of the 2026-11 review are part of 45 too: `FrameHeader::width` and
+///     These wire changes are part of 45 too: `FrameHeader::width` and
 ///     `FrameHeader::height` appended (the receiver refuses a frame whose size differs from its
 ///     accumulator's), the library fields `AngleSettingWire::tool`, `DesignRecord::concave_tiers`,
 ///     `DesignRecord::concave_facets` and `SearchPage::tag_filter` appended, and the error code
@@ -326,13 +331,70 @@ pub use zoning::{
 ///     accepts that many outstanding items across the connection's batches; `0` from a server
 ///     that takes no batches) and a worker sends `BatchItemDone` as each item finishes; see
 ///     `messages::batch`.
-pub const PROTOCOL_VERSION: u16 = 47;
+/// 48: `Hello::batch_credits` appended (a joined worker reports the batch credits its session
+///     admits). A coordinator serves preview batches through its joined workers and its own lane,
+///     and its `Welcome::batch_credits` covers all of them. A peer on 47 is refused at the
+///     handshake, so a viewer never batches against an older coordinator.
+/// 49: the wire changes of the worker, all in one bump. 48, 49 and
+///     50 first ship in the same release; the release before them speaks 47:
+///     - `CoordinatorEvent::TokenClaimed` carries `id: Option<TokenId>` (the pairing code that
+///       was used; `None` for a code not issued through the control API).
+///     - `IssuedToken` carries `name` (the name stored with the code) and `expires_in_secs`
+///       (the remaining lifetime when the reply is written) instead of `expires_at`.
+///     - `AdminRequest::DisconnectWorker` names the render computer by certificate
+///       `fingerprint` (64 hex characters) instead of the registry id; renaming a render
+///       computer and removing its access are `AdminRequest::Rename` and `Revoke` by
+///       fingerprint, with the permission level of the device commands.
+///     - The error codes `REQUEST_IN_FLIGHT` (17) and `JOB_STORE_FAILED` (18).
+///     - `LogLine` starts with `run` and `seq` (the id of the coordinator's run and a sequence
+///       number); `AdminRequest::Subscribe` carries `after: Option<LogCursor>` and the
+///       backlog holds only lines after it.
+///     - `CoordinatorStatus` ends with `now` (the coordinator's clock),
+///       `client_certificates: ClientCertificates`, `saved_settings: Option<SettingsPatch>`
+///       and `settings_differ: Vec<SettingField>`; `ActiveRender::route_kind: RouteKind`
+///       follows `route`; `JobsSummary` carries `retention_secs` and
+///       `max_active_per_owner`; `LibraryStatus::problem` is the reason a library did not
+///       open; `RenderComputerStatus::rate` is an `f64`.
+///     - A tilt-curves, RI-range or pattern-score request of a zoned material is preceded by
+///       its `ZoningPayload`, like a render (the worker measured the base material before).
+///     - A Ray-Traced request of a zoned material is preceded by its `ZoningPayload` too; the
+///       Ray-Traced engine renders zones (from `WHITTED_VERSION` 5 on).
+///     - `Progress` ends with `rows_done: u64` (the image rows the CPU tracer finished inside
+///       a sub-batch or batch item), and the coordinator's stall rule counts it, and received
+///       `FRAME` bytes, as progress.
+/// 50: single replies (tilt curves, RI range, pattern score, job) carry a family tag byte, so a stream event can no longer be read as a reply
+/// 51: the two messages appended in 38 are removed: `ClientMessage` index 12 and `StreamEvent`
+///     index 15, with their types, and the `admin::status::RenderKind` variant at index 4. The
+///     variants after the removed ones shifted down: `ClientMessage::RiRangeRequest` 13 to 12,
+///     `ClientMessage::PatternScore` 14 to 13, `StreamEvent::Preparing` 16 to 15 and
+///     `RenderKind::Batch` 5 to 4.
+///     `LibraryResponse::IncompleteDesign` (index 11) and `IncompleteFilterOptions` (index 12)
+///     are part of 51 too (51 had not been released when they were added): the library replies
+///     of a design or of filter ranges with stored rows that do not decode.
+///     `lost: LostLight` (failed crystal boundary solves and pixels touched) is appended to
+///     `FrameHeader`, `PreviewHeader`, `DisplayFrameHeader`, `FinalImageHeader`,
+///     `BatchItemDoneHeader` and `LivePassHeader`, so a viewer is told that a picture another
+///     computer traced lost light. A peer on 50 is refused at the handshake.
+/// 52: the figure model travels with the analysis requests. `TiltCurvesRequest` ends with
+///     `model_version` and `PatternScoreRequest` carries `figure_model_version` after
+///     `model_version`; a build of another figure model refuses them. The table-up metrics of a
+///     `PatternScoreResult` end with the active energy, the light budget, the area classes and the
+///     head ladder. A peer on 51 is refused at the handshake.
+/// 53: `LibraryResponse::SearchResults` ends with `matched_count`, the number of designs that
+///     match a library search. A peer on 52 is refused at the handshake.
+pub const PROTOCOL_VERSION: u16 = 53;
 
 #[cfg(test)]
 mod tests {
     #[test]
-    /// Pins the constant so a bump is always a deliberate, reviewed edit.
+    /// Pins the constant so a bump is always a deliberate, reviewed edit, and
+    /// the changelog above holds the line of 53.
     fn protocol_version_matches_constant() {
-        assert_eq!(super::PROTOCOL_VERSION, 47);
+        assert_eq!(super::PROTOCOL_VERSION, 53);
+        let source = include_str!("mod.rs");
+        assert!(source.contains(
+            "/// 53: `LibraryResponse::SearchResults` ends with `matched_count`, the number of designs that"
+        ));
+        assert!(source.contains("at the handshake.\npub const PROTOCOL_VERSION"));
     }
 }

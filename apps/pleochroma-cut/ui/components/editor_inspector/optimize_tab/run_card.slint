@@ -1,0 +1,134 @@
+import { LineEdit, SpinBox } from "std-widgets.slint";
+import { TipBox } from "../../tip_box.slint";
+import { Theme } from "../../../theme.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { OptimizeModel } from "../../../models/optimize.slint";
+import { FormRow } from "../form_row.slint";
+import { OptionRow } from "../option_row.slint";
+import { KitCard, KitIcon, KitIcons } from "../../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The Run line: budget, starts, seed, candidates and polish, folded to one line.
+export component OptimizeRunCard inherits KitCard {
+    // `false` while the worked-example guide locks the tab.
+    in property <bool> unlocked;
+    // The line is open, its fields show. The tab keeps it, as the card goes away with another view.
+    in-out property <bool> run_open;
+
+    // The one-sentence summary of the values behind the line.
+    property <string> run_summary: (EditorModel.optimize_budget_text == "" ? "800" : EditorModel.optimize_budget_text) + " evaluations · "
+        + (OptimizeModel.starts_text == "" ? "8" : OptimizeModel.starts_text) + " starts · "
+        + OptimizeModel.candidates + (OptimizeModel.candidates == 1 ? " candidate" : " candidates")
+        + (EditorModel.optimize_polish_enabled ? " · polish" : "")
+        + " · seed " + (EditorModel.optimize_seed_text == "" ? "0" : EditorModel.optimize_seed_text);
+
+    height: run_column.preferred-height;
+    run_column := VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-bottom: root.run_open ? 10px : 0px;
+        spacing: 6px;
+        Rectangle {
+            height: 40px;
+            border-radius: 8px;
+            border-width: run_focus.has-focus ? 2px : 0px;
+            border-color: Theme.accent-cyan-hover;
+            accessible-role: AccessibleRole.button;
+            accessible-label: "Run Settings";
+            accessible-description: root.run_summary;
+            accessible-expandable: true;
+            accessible-expanded: root.run_open;
+            accessible-action-default => { root.run_open = !root.run_open; }
+            run_focus := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Space || event.text == Key.Return {
+                        root.run_open = !root.run_open;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                Text { text: "Run"; font-size: 12px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: root.run_summary; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                VerticalLayout {
+                    alignment: center;
+                    KitIcon { d: root.run_open ? KitIcons.chevron-down : KitIcons.chevron-right; size: 13px; ink: Theme.text-muted; }
+                }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.run_open = !root.run_open; }
+            }
+            Tooltip { TooltipText { text: @markdown("How many designs the search tries, from how many starts, how many candidates it keeps, and its seed. Rarely changed."); } }
+        }
+        if root.run_open: budget_row := FormRow {
+            label: "Budget";
+            tooltip: "How many designs the search may try. More tries take longer\nand may find more. A calculation such as `100 * 4` works.";
+            budget_field_hint := TipBox {
+                hint: budget_row.tooltip;
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> EditorModel.optimize_budget_text;
+                    placeholder-text: "800";
+                    accessible-label: "Search Budget";
+                    accessible-description: budget_field_hint.said;
+                    edited(typed) => { OptimizeModel.settings_edited(); }
+                }
+            }
+        }
+        if root.run_open: starts_row := FormRow {
+            label: "Starts";
+            tooltip: "How many different starting arrangements the search tries.\nMore starts explore more of the design space and take longer.";
+            starts_field_hint := TipBox {
+                hint: starts_row.tooltip;
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> OptimizeModel.starts_text;
+                    placeholder-text: "8";
+                    accessible-label: "Number of Starting Arrangements, 1 to 32";
+                    accessible-description: starts_field_hint.said;
+                    edited(typed) => { OptimizeModel.settings_edited(); }
+                }
+            }
+        }
+        if root.run_open: seed_row := FormRow {
+            label: "Seed";
+            tooltip: "The same seed on the same design gives the same result.";
+            seed_field_hint := TipBox {
+                hint: seed_row.tooltip;
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> EditorModel.optimize_seed_text;
+                    placeholder-text: "0";
+                    accessible-label: "Search Seed";
+                    accessible-description: seed_field_hint.said;
+                }
+            }
+        }
+        if root.run_open: candidates_row := FormRow {
+            label: "Candidates";
+            tooltip: "How many different good designs to keep, 1\nto 5. Each one costs a little more time.";
+            candidates_field_hint := TipBox {
+                hint: candidates_row.tooltip;
+                SpinBox {
+                    enabled: root.unlocked;
+                    minimum: 1;
+                    maximum: 5;
+                    value <=> OptimizeModel.candidates;
+                    accessible-label: "Number of Candidates to Keep";
+                    accessible-description: candidates_field_hint.said;
+                    edited(picked) => { OptimizeModel.settings_edited(); }
+                }
+            }
+        }
+        if root.run_open: OptionRow {
+            active: root.unlocked;
+            label: "Polish";
+            tip: "After the coordinate search, a second search refines the best result.";
+            checked <=> EditorModel.optimize_polish_enabled;
+            toggled(on) => { OptimizeModel.settings_edited(); }
+        }
+    }
+}

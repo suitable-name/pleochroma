@@ -2,12 +2,14 @@
 use super::{GpuAccumulate, GpuWorkLimits};
 use crate::{
     geometry::tool::ToolPrimitive,
-    renderer::{frame_scene::FrameScene, whitted::WhittedPrep},
+    renderer::{
+        frame_scene::{FrameScene, SampleRange},
+        whitted::WhittedPrep,
+    },
 };
 use glam::Vec3;
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-#[path = "whitted_native.rs"]
 mod native;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub use native::WhittedGpuBackend;
@@ -20,6 +22,9 @@ pub use native::WhittedGpuBackend;
 pub struct WhittedGpuPrepared {
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     inner: crate::renderer::gpu::whitted::WhittedGpuScene,
+    /// The frame size the scene was prepared for, for the accumulator length contract.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    size: (u32, u32),
 }
 
 /// Stand-in with the native facade's signatures, for builds without GPU support and for
@@ -79,9 +84,11 @@ impl WhittedGpuBackend {
         Err(if cancel() {
             GpuAccumulate::Cancelled
         } else {
-            GpuAccumulate::Declined
+            GpuAccumulate::Declined(super::stub::DECLINE_NO_GPU_BUILD)
         })
     }
+    /// The wrong-length refusal (`SceneError::Buffer`) of the native entry exists only in the
+    /// `gpu` build: the stand-in declines first and never looks at `accum`.
     pub fn try_accumulate_prepared_cancellable(
         &self,
         _prepared: &WhittedGpuPrepared,
@@ -93,27 +100,37 @@ impl WhittedGpuBackend {
         if cancel() {
             GpuAccumulate::Cancelled
         } else {
-            GpuAccumulate::Declined
+            GpuAccumulate::Declined(super::stub::DECLINE_NO_GPU_BUILD)
         }
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "stub twin of the native one-shot facade; signatures must match"
-    )]
+    /// A declined pass leaves the sum untouched and never invokes the filter.
+    pub fn try_accumulate_prepared_filtered(
+        &self,
+        prepared: &WhittedGpuPrepared,
+        offset: u32,
+        spp: u32,
+        accum: &mut [Vec3],
+        cancel: &dyn Fn() -> bool,
+        _filter: impl FnOnce(&mut [Vec3]),
+    ) -> GpuAccumulate {
+        self.try_accumulate_prepared_cancellable(prepared, offset, spp, accum, cancel)
+    }
+
+    /// The wrong-length refusal (`SceneError::Buffer`) of the native entry exists only in the
+    /// `gpu` build: the stand-in declines first and never looks at `accum`.
     pub fn try_accumulate_cancellable(
         &self,
         _scene: &FrameScene<'_>,
         _tools: &[ToolPrimitive],
         _prep: &WhittedPrep<'_>,
-        _offset: u32,
-        _spp: u32,
+        _samples: SampleRange,
         _accum: &mut [Vec3],
         cancel: &dyn Fn() -> bool,
     ) -> GpuAccumulate {
         if cancel() {
             GpuAccumulate::Cancelled
         } else {
-            GpuAccumulate::Declined
+            GpuAccumulate::Declined(super::stub::DECLINE_NO_GPU_BUILD)
         }
     }
 }
@@ -128,7 +145,13 @@ impl WhittedGpuBackend {
         spp: u32,
         accum: &mut [Vec3],
     ) -> bool {
-        self.try_accumulate_cancellable(scene, tools, prep, offset, spp, accum, &|| false)
-            == GpuAccumulate::Done
+        self.try_accumulate_cancellable(
+            scene,
+            tools,
+            prep,
+            SampleRange::new(offset, spp),
+            accum,
+            &|| false,
+        ) == GpuAccumulate::Done
     }
 }

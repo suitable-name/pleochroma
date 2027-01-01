@@ -5,11 +5,49 @@
 use glam::{DVec3, Vec3};
 use pleochroma_formats::asc::AscSchedule;
 
-use super::{CutError, StandardGemCuts};
-use crate::geometry::{
-    brep::GemPolyhedron,
-    plane::{GpuFacetPlane, tier_is_crown_side},
+use super::{CutError, GearAngleError, StandardGemCuts, gear};
+use crate::{
+    cast::f64_to_f32,
+    geometry::{
+        brep::GemPolyhedron,
+        plane::{GpuFacetPlane, tier_is_crown_side},
+    },
 };
+
+type RawAscPlanes = (Vec<GpuFacetPlane>, Vec<usize>);
+
+/// Why a cutting schedule's planes could not be represented.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AscPlaneError {
+    /// Invalid gear data for the schedule.
+    Gear(GearAngleError),
+    /// A finite plane could not be formed from this tier.
+    Coefficients {
+        /// Zero-based tier in the cutting schedule.
+        tier: usize,
+    },
+}
+
+impl std::fmt::Display for AscPlaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gear(error) => write!(f, "{error}"),
+            Self::Coefficients { tier } => write!(
+                f,
+                "tier {} has unrepresentable plane coefficients",
+                tier + 1
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AscPlaneError {}
+
+impl From<GearAngleError> for AscPlaneError {
+    fn from(error: GearAngleError) -> Self {
+        Self::Gear(error)
+    }
+}
 
 impl StandardGemCuts {
     /// Generates facet planes directly from a parsed `GemCAD` `.asc` file's cutting instructions.
@@ -35,12 +73,12 @@ impl StandardGemCuts {
     ///   a mast is only negative on a nonzero-angle tier the manual does not
     ///   describe (no real catalogue file has one; the parser warns), and the
     ///   magnitude is still the physical depth.
-    /// - **Azimuth**: `phi = 2*pi*(index + gear_reference_angle)/gear_teeth_abs()`
+    /// - **Azimuth**: `phi = 2*pi*(index + gear_index_offset)/gear_teeth_abs()`
     ///   via [`Self::index_to_azimuth`] -- see that function's doc for the
-    ///   reference-angle convention (tooth-denominated and additive; it never flips
+    ///   index-offset convention (tooth-denominated and additive; it never flips
     ///   the handedness of index growth). A tier with no listed index (rare -- a bare
     ///   `angle mast` with only a name) still produces one plane, with normal
-    ///   `(0, +-cos(theta), sin(theta))` (the reference angle is not applied to an
+    ///   `(0, +-cos(theta), sin(theta))` (the index offset is not applied to an
     ///   absent index). That normal points at +Z, i.e. azimuth `phi = 90` degrees,
     ///   not at index 0 (+X, `phi = 0`); for a table or culet (`theta = 0`) the
     ///   horizontal component vanishes, so the azimuth is immaterial there.
@@ -53,8 +91,21 @@ impl StandardGemCuts {
     ///   editing, never to rewrite a tier's `indices`.
     #[must_use]
     pub fn from_asc_schedule(schedule: &AscSchedule) -> Vec<GpuFacetPlane> {
-        let (planes, _) = Self::raw_asc_planes(schedule, schedule.gear_reference_angle);
+        let (planes, _) = Self::raw_asc_planes(schedule, schedule.gear_index_offset);
         dedup_planes(planes)
+    }
+
+    /// Constructs schedule planes with an explicit error for invalid gear data.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an out-of-domain gear, non-finite indices or an offset too
+    /// large to preserve the input's sub-tooth resolution.
+    pub fn try_from_asc_schedule(
+        schedule: &AscSchedule,
+    ) -> Result<Vec<GpuFacetPlane>, AscPlaneError> {
+        let (planes, _) = Self::raw_asc_planes_checked(schedule, schedule.gear_index_offset)?;
+        Ok(dedup_planes(planes))
     }
 
     /// For every authored tier/index instance, the plane retained by production dedup.
@@ -64,7 +115,7 @@ impl StandardGemCuts {
     /// rather than transforming each alias independently.
     #[must_use]
     pub fn asc_plane_provenance(schedule: &AscSchedule) -> Vec<Vec<usize>> {
-        let (planes, ends) = Self::raw_asc_planes(schedule, schedule.gear_reference_angle);
+        let (planes, ends) = Self::raw_asc_planes(schedule, schedule.gear_index_offset);
         let representatives = dedup_representatives(&planes);
         let mut output_indices = vec![0; planes.len()];
         let mut count = 0;
@@ -86,9 +137,86 @@ impl StandardGemCuts {
             .collect()
     }
 
+    /// [`Self::from_asc_schedule`]'s planes together with where each one came from, in one
+    /// pass: the planes, [`Self::asc_plane_provenance`]'s table, and for every retained
+    /// plane the authored `(tier, slot)` instance that produced it (the first one: dedup
+    /// keeps the first occurrence). `slot` indexes the tier's `indices`; a tier without
+    /// indices has the one slot `0`.
+    ///
+    /// The planes are exactly [`Self::from_asc_schedule`]'s, in the same order and bit for
+    /// bit (they come from the same raw planes and the same dedup).
+    #[must_use]
+    pub fn asc_planes_with_provenance(schedule: &AscSchedule) -> AscPlanes {
+        Self::asc_planes_with_provenance_turned(schedule, |_, normal| normal)
+    }
+
+    /// [`Self::asc_planes_with_provenance`] where a plane is a duplicate of an earlier one
+    /// when the planes are, after `turn(tier, normal)` has turned every plane's normal as the
+    /// caller will draw it (a cheater offset rotates a whole tier about the vertical axis).
+    /// The planes returned are the unturned ones, in the same order and bit for bit as the
+    /// plain version for the same retained set; only the decision which plane repeats which
+    /// is made on the turned normals.
+    ///
+    /// Without it two tiers with the same angle, mast and index but different turns would
+    /// look like one plane and the second would be dropped, although the stone has both. The
+    /// identity `turn` gives [`Self::asc_planes_with_provenance`].
+    #[must_use]
+    pub fn asc_planes_with_provenance_turned(
+        schedule: &AscSchedule,
+        turn: impl Fn(usize, DVec3) -> DVec3,
+    ) -> AscPlanes {
+        let (raw, ends) = Self::raw_asc_planes(schedule, schedule.gear_index_offset);
+        let mut normals = Vec::with_capacity(raw.len());
+        let mut run_start = 0usize;
+        for (tier, &end) in ends.iter().enumerate() {
+            normals.extend(
+                raw[run_start..end]
+                    .iter()
+                    .map(|plane| turn(tier, plane_normal_f64(plane))),
+            );
+            run_start = end;
+        }
+        let representatives = dedup_representatives_of(&raw, &normals);
+        let mut output_indices = vec![0; raw.len()];
+        let mut planes = Vec::with_capacity(raw.len());
+        let mut owners = Vec::with_capacity(raw.len());
+        let mut tier = 0usize;
+        let mut tier_start = 0usize;
+        for (index, &representative) in representatives.iter().enumerate() {
+            while tier < ends.len() && index >= ends[tier] {
+                tier_start = ends[tier];
+                tier += 1;
+            }
+            if index == representative {
+                output_indices[index] = planes.len();
+                planes.push(raw[index]);
+                owners.push(PlaneOwner {
+                    tier,
+                    slot: index - tier_start,
+                });
+            } else {
+                output_indices[index] = output_indices[representative];
+            }
+        }
+        let mut start = 0;
+        let provenance = ends
+            .into_iter()
+            .map(|end| {
+                let row = output_indices[start..end].to_vec();
+                start = end;
+                row
+            })
+            .collect();
+        AscPlanes {
+            planes,
+            provenance,
+            owners,
+        }
+    }
+
     /// Cumulative facet-plane count of `schedule.tiers[0..=i]` for every `i`: entry `i` is
     /// exactly `from_asc_schedule` of the schedule cut down to its first `i + 1` tiers,
-    /// length only, with `gear_reference_angle` standing in for the schedule's own.
+    /// length only, with `gear_index_offset` standing in for the schedule's own.
     ///
     /// One pass instead of `n` prefix schedules. Equal by construction, not by
     /// measurement: each tier's raw planes depend on that tier alone, and
@@ -97,11 +225,8 @@ impl StandardGemCuts {
     /// or not later tiers follow. The count is how many survive among the raw planes of
     /// those tiers.
     #[must_use]
-    pub fn asc_tier_plane_boundaries(
-        schedule: &AscSchedule,
-        gear_reference_angle: f64,
-    ) -> Vec<usize> {
-        let (planes, raw_ends) = Self::raw_asc_planes(schedule, gear_reference_angle);
+    pub fn asc_tier_plane_boundaries(schedule: &AscSchedule, gear_index_offset: f64) -> Vec<usize> {
+        let (planes, raw_ends) = Self::raw_asc_planes(schedule, gear_index_offset);
         let keep = dedup_keep_mask(&planes);
         let mut kept_before = Vec::with_capacity(keep.len() + 1);
         kept_before.push(0usize);
@@ -112,27 +237,40 @@ impl StandardGemCuts {
     }
 
     /// Every tier's planes in tier order, before deduplication, and the end position in
-    /// that list of each tier's run. The azimuth uses `gear_reference_angle`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the schedule's f64 angles, masts and indices become the f32 GPU plane data; all are small normal-range values"
-    )]
+    /// that list of each tier's run. The azimuth uses `gear_index_offset`.
+    ///
+    /// The schedule's f64 angles, masts and indices become the f32 GPU plane data; all are
+    /// small normal-range values.
     fn raw_asc_planes(
         schedule: &AscSchedule,
-        gear_reference_angle: f64,
+        gear_index_offset: f64,
     ) -> (Vec<GpuFacetPlane>, Vec<usize>) {
-        let gear_teeth = (schedule.gear_teeth_abs().max(1)) as f32;
-        let gear_reference_angle = gear_reference_angle as f32;
+        Self::raw_asc_planes_checked(schedule, gear_index_offset).unwrap_or_else(|error| {
+            tracing::warn!(%error, "invalid gear data in the cutting instructions");
+            (Vec::new(), vec![0; schedule.tiers.len()])
+        })
+    }
+
+    fn raw_asc_planes_checked(
+        schedule: &AscSchedule,
+        gear_index_offset: f64,
+    ) -> Result<RawAscPlanes, AscPlaneError> {
+        let gear_teeth = schedule.gear_teeth_abs();
+        gear::validate_gear(gear_teeth)?;
+        gear::validate_index(gear_index_offset)?;
         let mut planes = Vec::with_capacity(schedule.facet_plane_count());
         let mut ends = Vec::with_capacity(schedule.tiers.len());
 
-        for tier in &schedule.tiers {
+        for (index, tier) in schedule.tiers.iter().enumerate() {
             let is_crown = tier_is_crown_side(tier.angle_deg);
 
-            let theta = (tier.angle_deg.abs() as f32).to_radians();
+            let theta = f64_to_f32(tier.angle_deg.abs()).to_radians();
+            let d = -f64_to_f32(tier.mast.abs());
+            if !theta.is_finite() || !d.is_finite() || (tier.mast != 0.0 && d == 0.0) {
+                return Err(AscPlaneError::Coefficients { tier: index });
+            }
             let sin_theta = theta.sin();
             let cos_theta = theta.cos();
-            let d = -(tier.mast.abs() as f32);
 
             if tier.indices.is_empty() {
                 let n = if is_crown {
@@ -140,25 +278,31 @@ impl StandardGemCuts {
                 } else {
                     Vec3::new(0.0, -cos_theta, sin_theta)
                 };
-                planes.push(GpuFacetPlane::new(n, d));
+                planes.push(
+                    GpuFacetPlane::try_new(n, d)
+                        .map_err(|_| AscPlaneError::Coefficients { tier: index })?,
+                );
                 ends.push(planes.len());
                 continue;
             }
 
             for &idx in &tier.indices {
-                let phi = Self::index_to_azimuth(idx as f32, gear_teeth, gear_reference_angle);
+                let phi = Self::schedule_index_to_azimuth(idx, gear_teeth, gear_index_offset)?;
                 let (sin_phi, cos_phi) = (phi.sin(), phi.cos());
                 let n = if is_crown {
                     Vec3::new(sin_theta * cos_phi, cos_theta, sin_theta * sin_phi)
                 } else {
                     Vec3::new(sin_theta * cos_phi, -cos_theta, sin_theta * sin_phi)
                 };
-                planes.push(GpuFacetPlane::new(n, d));
+                planes.push(
+                    GpuFacetPlane::try_new(n, d)
+                        .map_err(|_| AscPlaneError::Coefficients { tier: index })?,
+                );
             }
             ends.push(planes.len());
         }
 
-        (planes, ends)
+        Ok((planes, ends))
     }
 
     /// Builds a validated B-Rep solid directly from a parsed `.asc` schedule.
@@ -204,6 +348,27 @@ impl StandardGemCuts {
     }
 }
 
+/// The authored instance a retained facet plane came from: tier `tier` of the schedule,
+/// entry `slot` of that tier's `indices` (slot `0` for a tier without indices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaneOwner {
+    /// Index into `AscSchedule::tiers`.
+    pub tier: usize,
+    /// Index into that tier's `indices`.
+    pub slot: usize,
+}
+
+/// What [`StandardGemCuts::asc_planes_with_provenance`] returns.
+#[derive(Debug, Clone)]
+pub struct AscPlanes {
+    /// [`StandardGemCuts::from_asc_schedule`]'s planes.
+    pub planes: Vec<GpuFacetPlane>,
+    /// [`StandardGemCuts::asc_plane_provenance`]'s table.
+    pub provenance: Vec<Vec<usize>>,
+    /// One entry per plane of `planes`: the authored instance that produced it.
+    pub owners: Vec<PlaneOwner>,
+}
+
 /// Drops planes that are near-duplicates of an earlier one in the list (same normal
 /// and offset within a coarse tolerance), keeping the first occurrence.
 ///
@@ -242,6 +407,13 @@ fn dedup_keep_mask(planes: &[GpuFacetPlane]) -> Vec<bool> {
 
 /// Raw index of the first retained plane representing each raw input plane.
 fn dedup_representatives(planes: &[GpuFacetPlane]) -> Vec<usize> {
+    let normals: Vec<DVec3> = planes.iter().map(plane_normal_f64).collect();
+    dedup_representatives_of(planes, &normals)
+}
+
+/// [`dedup_representatives`] comparing `normals[i]` for plane `i` instead of the stored
+/// normal (the offsets are the planes' own).
+fn dedup_representatives_of(planes: &[GpuFacetPlane], normals: &[DVec3]) -> Vec<usize> {
     // Relative to the larger of the two offsets, floored at `1.0`: a schedule at a larger scale
     // has proportionally larger masts, so an absolute quantum would either miss genuine
     // duplicates or merge distinct facets. Below the floor this is an absolute quantum of
@@ -251,11 +423,11 @@ fn dedup_representatives(planes: &[GpuFacetPlane]) -> Vec<usize> {
     let mut kept: Vec<usize> = Vec::with_capacity(planes.len());
     let mut representatives = Vec::with_capacity(planes.len());
     for (index, plane) in planes.iter().enumerate() {
-        let pn = plane_normal_f64(plane);
+        let pn = normals[index];
         let representative = kept.iter().copied().find(|&i| {
             let k = &planes[i];
             let offset_scale = k.d.abs().max(plane.d.abs()).max(1.0);
-            normals_coincide(plane_normal_f64(k), pn)
+            normals_coincide(normals[i], pn)
                 && (k.d - plane.d).abs() <= OFFSET_REL_EPSILON * offset_scale
         });
         let representative = representative.unwrap_or_else(|| {

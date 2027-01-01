@@ -2,17 +2,16 @@
 //!
 //! `.asc` has no notation for frosting, so a design imported from a `.gcs` file (or saved
 //! from the editor) keeps it here, keyed by `entry_id` and the tier's position in the design's
-//! schedule. See [`Database::migrate_diagram_frosting_table`] for the schema, and
-//! `crate::model::frosting` for the model.
+//! schedule. The schema is `DIAGRAM_FROSTING_TABLE_SQL` in `migrations::schema`, and
+//! `crate::model::frosting` is the model.
 //!
 //! Like `diagram_planner_exclusions` this is a side table cascading off `diagram_entries`:
-//! writing it never touches the entry row or its `updated_at`, and a `diagram_details`
-//! re-sync leaves it alone. A caller that replaces a design's geometry replaces its frosting
-//! with [`Database::set_diagram_frosting`] in the same step.
+//! a `diagram_details` re-sync leaves it alone. Unlike the planner exclusions it is part of
+//! what a design record carries, so a write that changes it moves the entry's `updated_at`
+//! in the same transaction. A caller that replaces a design's geometry writes its frosting in
+//! the same transaction ([`Database::save_design_with_frosting`]).
 
-use super::{
-    Database, migrations::DIAGRAM_FROSTING_TABLE_SQL, preview_axis::tolerate_missing_table,
-};
+use super::{Database, entries::bump_entry_stamp, preview_axis::tolerate_missing_table};
 use crate::model::frosting::{StoredTierFrosting, normalised};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
@@ -90,31 +89,20 @@ pub(super) fn write_diagram_frosting(
 }
 
 impl Database {
-    /// Creates `diagram_frosting` for a database created before a library design could keep
-    /// the frosting its `.gcs` file (or its design file) states.
-    ///
-    /// Keyed by `entry_id`, cascading off `diagram_entries`, for the reasons given on
-    /// [`Self::migrate_planner_exclusion_table`]. Adds nothing to any existing table, so
-    /// every design that predates it reads as unfrosted, which is the only sound reading
-    /// (`.asc` never stated any). Naturally idempotent via `CREATE TABLE IF NOT EXISTS`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if creating the table fails.
-    pub(in crate::db::sqlite) fn migrate_diagram_frosting_table(&self) -> Result<()> {
-        self.conn
-            .execute_batch(DIAGRAM_FROSTING_TABLE_SQL)
-            .context("Failed to create diagram_frosting table")?;
-        Ok(())
-    }
-
     /// Replaces the frosting of design `entry_id` with `frosting`; an empty list makes the
     /// design unfrosted. `frosting` is normalised first (one row per tier, ascending), so
     /// the order and repeats of the list do not matter.
     ///
-    /// Deliberately does NOT bump `diagram_entries.updated_at`, for the reason given on
-    /// [`Self::set_planner_excluded`]: a caller that replaces the design writes this right
-    /// after [`Self::save_design`], which already moved the stamp.
+    /// A write that CHANGES the stored frosting moves `diagram_entries.updated_at` in the same
+    /// transaction: the frosting is part of what a `DesignRecord` carries and of what a tilt or
+    /// preview render is made from, so a revision token taken before the write must not validate
+    /// after it, and a cache result computed under the old frosting and written with the old
+    /// stamp is refused by the compare-and-swap of the cache writes. A write of the frosting the
+    /// design already has changes nothing and leaves the stamp alone, so a caller that re-states
+    /// the frosting on every pass (a mirror sync) does not make every client refetch.
+    ///
+    /// A caller that replaces the whole design writes the frosting with it in one transaction
+    /// ([`Self::save_design_with_frosting`] or [`Self::save_design_with_extras`]).
     ///
     /// # Errors
     ///
@@ -130,7 +118,11 @@ impl Database {
             .conn
             .unchecked_transaction()
             .context("Failed to start the frosting transaction")?;
+        if self.diagram_frosting(entry_id)? == normalised(frosting.to_vec()) {
+            return Ok(());
+        }
         write_diagram_frosting(&tx, entry_id, frosting)?;
+        bump_entry_stamp(&tx, entry_id)?;
         tx.commit()
             .with_context(|| format!("Failed to store the frosting of diagram entry {entry_id}"))
     }

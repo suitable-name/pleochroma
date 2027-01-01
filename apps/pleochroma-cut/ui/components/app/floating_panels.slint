@@ -1,0 +1,26 @@
+// The one home of the main window's floating panels (`FloatPanel`): the panels that stay while
+// the cutter works on the stone. It covers the window, takes no input of its own, and lies
+// below the dialogs.
+import { FloatPanel } from "@pleochroma-kit/components/kit/modal.slint";
+import { PathBuilderModel } from "../../models/path_builder.slint";
+import { TierBuilderPanel } from "../tier_builder_popover.slint";
+
+export component FloatingPanels inherits Rectangle {
+    // Whether the Design place is on screen: the panels stand beside its picture only.
+    in property <bool> design_place;
+    // Whether the side panel stands beside the picture, and how wide it is.
+    in property <bool> beside;
+    in property <length> panel_width;
+
+    // The window of the open Design Paths command. Over the left part of the side panel, so it
+    // never covers the stone; at the lower right when the picture is stacked above the editor.
+    if root.design_place && PathBuilderModel.builder_kind != 0: FloatPanel {
+        title: PathBuilderModel.builder_title;
+        width: 360px;
+        height: panel.height;
+        x: max(12px, min(root.beside ? root.width - root.panel_width : root.width, root.width - self.width - 12px));
+        y: max(12px, min(root.beside ? 176px : root.height, root.height - self.height - 50px));
+        closed => { PathBuilderModel.builder_cancel(); }
+        panel := TierBuilderPanel { width: 360px; }
+    }
+}

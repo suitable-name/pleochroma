@@ -1,4 +1,4 @@
-//! CPU software rasterizer for a design's [`SolidMesh`].
+//! CPU software rasterizer for a design's [`pleochroma::geometry::stone_metrics::SolidMesh`].
 //!
 //! Pure Rust with no GUI toolkit types. The only `slint::SharedPixelBuffer` conversion
 //! lives in the desktop app (`gui::solid_preview::to_pixel_buffer`), so [`SolidRasterizer`]
@@ -10,7 +10,7 @@
 //! [`pleochroma::optics::raytracer::Camera`] directly, built as
 //! `Camera::new(yaw, pitch, distance, 42.0)`, rather than a lookalike.
 //!
-//! [`render::project`] is the exact algebraic inverse of `Camera::generate_ray`'s pixel ->
+//! `geometry::project` is the exact algebraic inverse of `Camera::generate_ray`'s pixel ->
 //! ray mapping. `generate_ray` builds, for pixel `(screen_x, screen_y)` in image
 //! `(width, height)`:
 //!
@@ -31,13 +31,29 @@
 //!
 //! `P` lies on the ray through `(screen_x, screen_y)` exactly when `b / a = u` and
 //! `c / a = v` (for `a > 0`; `a <= 0` means `P` is behind the camera, no pixel).
-//! Solving for `screen_x`/`screen_y` gives [`render::project`]'s formula.
+//! Solving for `screen_x`/`screen_y` gives `geometry::project`'s formula.
 //!
 //! `a` doubles as the depth-test value: monotonic along the view axis, and,
 //! because `u = b / a`, `1 / a` is affine in screen space for a perspective
 //! projection -- the quantity real pipelines interpolate for correct hyperbolic
 //! depth. [`SolidRasterizer::fill_convex_polygon`] evaluates `1 / a` as an affine
 //! function of screen position then inverts, exact for this pinhole model.
+//!
+//! # Pixel convention
+//!
+//! One convention for the whole crate, the path tracer's (`Camera::generate_ray` is called
+//! with integer pixel coordinates): pixel `p` is centred on the integer coordinate `p`, so the
+//! picture spans `-0.5 ..= width - 0.5`. The fill and the pick buffer sample at `p`, edges,
+//! label anchors, the marker and text snap with `round()` to the same grid, and the outline
+//! lies on the fill it outlines.
+//!
+//! # Near plane
+//!
+//! A facet is clipped against the near plane ([`NEAR_CLIP`]) in view space before it is
+//! projected (Sutherland-Hodgman). The clipped polygon stays convex and `1 / a` stays affine
+//! in screen space, so the depth plane fit is unchanged. A corner behind the camera therefore
+//! cuts the facet instead of dropping it, and an edge the clip creates is not a facet edge
+//! and is never stroked.
 //!
 //! # Why facet polygons, not fan triangles
 //!
@@ -49,42 +65,132 @@
 //! per covered pixel whatever the ring size.
 
 use super::{diagram2d, mesh_cache::CachedMesh};
-use glam::{DVec3, Vec3};
+use edge::EdgeRange;
+use glam::Vec3;
+use render::FrameScratch;
+pub use text_slot::{FontSource, TextStatus};
 
+mod edge;
+mod geometry;
 mod overlays;
 mod render;
+mod ring;
 mod shading;
 #[cfg(test)]
+mod test_shims;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_classify;
+#[cfg(test)]
+mod tests_clip;
+#[cfg(test)]
+mod tests_concave;
+#[cfg(test)]
+mod tests_exact;
+#[cfg(test)]
+mod tests_fixes;
+#[cfg(test)]
+mod tests_marker;
+#[cfg(test)]
+mod tests_review;
+#[cfg(test)]
+mod tests_rules;
+#[cfg(test)]
+mod tests_stepping;
+#[cfg(test)]
+mod tests_text;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_timing;
+#[cfg(test)]
+mod tests_values;
+pub(crate) mod text_slot;
 
-pub use render::project_point;
-pub(crate) use render::{largest_piece_label_spots, screen_centroid};
+pub(crate) use geometry::{
+    facet_normal_table, fit_affine_plane, largest_piece_label_spots_into, ring_normal, row_span,
+    screen_bounds, screen_centroid,
+};
+pub use geometry::{project, project_point};
+pub(crate) use ring::simplify_ring_scratch;
+pub use ring::{simplified_edge_flags, simplify_ring};
+pub(crate) use shading::{blend_toward, to_byte};
 
-/// A world point projects to no pixel when its view-space depth (`a`) is at
-/// or below this: at exactly zero the inverse projection divides by zero,
-/// and a small positive slack keeps near-edge-on points from ever being
-/// rasterized to a wild screen position.
-const NEAR_EPS: f32 = 1e-4;
+/// The view-space depth at or below which a world point projects to no pixel.
+///
+/// A world point projects to no pixel ([`project_point`]) when its view-space depth (`a`) is at
+/// or below this: at exactly zero the inverse projection divides by zero. The value only guards
+/// that division. A point just in front of the camera still projects to a far away screen
+/// position, so the rasterizer never projects a facet that reaches the camera plane: it clips
+/// it at [`NEAR_CLIP`] first, and clips every stroked line to the image.
+pub const NEAR_EPS: f32 = 1e-4;
+
+/// The near plane, in view-space depth, a facet is clipped against before it is projected.
+/// Larger than [`NEAR_EPS`], so a clipped corner projects to a finite, well-conditioned
+/// position.
+const NEAR_CLIP: f32 = 1e-3;
 
 /// Screen-space period, in pixels, of the diagonal hatch stripes drawn over a
 /// [`SolidStyle::flagged`] facet.
-const HATCH_PERIOD: i32 = 6;
+pub const HATCH_PERIOD: u32 = 6;
+
+/// The largest frame, in pixels, a [`SolidRasterizer`] accepts: 16384 x 16384. A bigger
+/// request is refused ([`SolidRasterizer::try_new`]) instead of allocating gigabytes.
+pub const MAX_FRAME_PIXELS: usize = 1 << 28;
+
+/// A frame size [`SolidRasterizer`] refuses: more than [`MAX_FRAME_PIXELS`] pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSizeError {
+    /// The requested width in pixels.
+    pub width: u32,
+    /// The requested height in pixels.
+    pub height: u32,
+}
+
+impl std::fmt::Display for FrameSizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a {} x {} frame has more than {MAX_FRAME_PIXELS} pixels",
+            self.width, self.height
+        )
+    }
+}
+
+impl std::error::Error for FrameSizeError {}
+
+/// The pixel count of a `width x height` frame.
+///
+/// # Errors
+///
+/// [`FrameSizeError`] when the count exceeds [`MAX_FRAME_PIXELS`].
+pub fn frame_pixel_count(width: u32, height: u32) -> Result<usize, FrameSizeError> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&count| count <= MAX_FRAME_PIXELS)
+        .ok_or(FrameSizeError { width, height })
+}
 
 /// Minimum on-screen span (either axis), in pixels, for a facet to get its label. A
 /// smaller facet's text would not be legible.
 const MIN_LABEL_SPAN: f32 = 26.0;
 
-/// Depth slack (view-space units, same as [`render::project`]'s `a`) an edge pixel may be
-/// behind the fill depth buffer and still draw. Needed because an edge point lies
-/// exactly ON its own facet's surface, so without slack, rounding between the
-/// fill and edge passes' depth would randomly fail an edge's own depth-test.
-const EDGE_DEPTH_BIAS: f32 = 5e-2;
+/// How many pixels of depth change an edge pixel may sit behind the fill depth buffer and
+/// still draw. An edge pixel is tested against the plane of the facet the edge belongs to,
+/// and the pixel centre lies up to a pixel away from the facet's own filled pixels, so the
+/// slack is a multiple of the facet's depth step across one pixel. That scales with the
+/// facet and the raster, which an absolute world distance cannot.
+pub(crate) const EDGE_SLACK_PIXELS: f32 = 1.5;
 
-/// How [`SolidRasterizer::render`] writes a triangle's fill color.
+/// Relative depth slack added to [`EDGE_SLACK_PIXELS`]'s, covering the rounding between the
+/// fill pass's and the edge pass's evaluation of the same plane.
+pub(crate) const EDGE_SLACK_RELATIVE: f32 = 1e-4;
+
+/// How [`SolidRasterizer::try_render`] writes a facet ring's fill color.
 ///
-/// `Opaque` for the ordinary Solid view, `Transparent` for the "Both" view (solid
-/// edges over the path-traced image), where the fill must let the traced
-/// frame underneath show through while the edge pass stays fully opaque.
+/// `Opaque` for the ordinary Solid view, `Transparent` for the layer laid over the
+/// path-traced image in the combined views: a pixel of that layer is opaque exactly when it
+/// is an edge pixel or a hatch stripe pixel of a [`SolidStyle::flagged`] facet, and every
+/// other pixel is `[0, 0, 0, 0]`, so the traced picture shows through between the lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FillMode {
     #[default]
@@ -92,9 +198,9 @@ pub enum FillMode {
     Transparent,
 }
 
-/// Everything [`SolidRasterizer::render`] needs beyond the mesh and camera.
+/// Everything [`SolidRasterizer::try_render`] needs beyond the mesh and camera.
 ///
-/// `flagged`/`pending`/`selected` are indexed by `facet_id`; a facet past the end
+/// `flagged`/`selected` are indexed by `facet_id`; a facet past the end
 /// of a vector is treated as unset, so a caller may pass a shorter (or empty) one.
 #[derive(Debug, Clone)]
 pub struct SolidStyle {
@@ -113,15 +219,11 @@ pub struct SolidStyle {
     pub key_light_dir: Vec3,
     /// 1px facet-boundary edge color (drawn over the fill).
     pub edge_color: [u8; 3],
-    /// Edge color for a facet whose id is set in `pending` (re-solve missed budget).
-    /// Matches `ui/theme.slint`'s `accent-amber` (`#f59e0b`), so it agrees with the
-    /// app's other "not yet resolved" amber.
-    pub pending_color: [u8; 3],
     /// Hatch stripe color for a facet whose id is set in `flagged`
     /// (critical-angle-risk overlay).
     pub hatch_color: [u8; 3],
     /// Edge color for a facet whose id is set in `selected`
-    /// (`facet_map::OverlayFlags::selected`); lower precedence than `pending_color`.
+    /// (`facet_map::OverlayFlags::selected`).
     /// Matches `ui/theme.slint`'s `primary` (`#3b82f6`).
     pub selected_color: [u8; 3],
     /// Outline color for the single facet named in `hovered`: a light neutral, distinct
@@ -140,8 +242,7 @@ pub struct SolidStyle {
     /// drawn last so it wins every shared edge.
     pub provisional_color: [u8; 3],
     /// Outline color for every facet id listed in `moved` (a tier whose mast moved
-    /// because of the drag in progress) -- an orange distinct from `pending_color`'s
-    /// amber, so "this tier follows" and "this re-solve is late" never read alike.
+    /// because of the drag in progress) -- an orange distinct from every other overlay.
     pub moved_color: [u8; 3],
     /// Buffer-clear color (RGBA8) before each `render` call.
     pub background: [u8; 4],
@@ -149,8 +250,6 @@ pub struct SolidStyle {
     pub fill_mode: FillMode,
     /// Per-facet flag, indexed by facet id: facet is flagged by the critical-angle overlay.
     pub flagged: Vec<bool>,
-    /// Per-facet flag, indexed by facet id: facet awaits a re-solve.
-    pub pending: Vec<bool>,
     /// Per-facet flag, indexed by facet id: facet belongs to a selected tier.
     pub selected: Vec<bool>,
     /// The one facet under the cursor, or `None`. Set by overlay updates only: a fresh
@@ -190,19 +289,38 @@ pub struct SolidStyle {
     /// scale, so `Some(0)` keeps just that default. The viewports lay a toolbar over the
     /// raster's top edge, which hid or clipped the top-left caption.
     pub orientation_caption_bottom_inset: Option<u32>,
-    /// Facet ids below this are the rough's own bounding (preform) planes, in
-    /// `Design::planes_from_solved`'s order (`facet_map::FacetMap::preform_plane_count`).
-    /// `0` (the default) means no preform to distinguish.
-    pub preform_plane_count: usize,
-    /// When `false`, a preform-plane facet is skipped entirely (culled,
-    /// as if back-face-culled) instead of rendered, so a cutter can see through
-    /// the rough's own bounding box to the actual cut. `true` (the default)
-    /// keeps every preform facet visible, tinted by [`Self::preform_tint_color`]
-    /// rather than drawn as an ordinary cut facet.
-    pub show_preform: bool,
+    /// Facet id -> whether the face is one of the rough's own (preform) faces, from the
+    /// provenance of the planes (`facet_map::FacetMap::is_preform_facet`). A facet id past the
+    /// end is not a preform face; empty (the default) means no preform to distinguish.
+    ///
+    /// The mesh the facet ids come from files a face that a cut plane shares with a preform
+    /// wall under the cut plane's id (`build_solid_mesh_owned`), so a cut facet in a wall is
+    /// never reported, tinted or picked as the wall.
+    pub preform_facets: Vec<bool>,
+    /// The index gear's tooth count, which the orientation marker's reference tick is labelled
+    /// with (tooth 0 is written as the tooth count, `diagram2d::tooth_number`). `0` (the
+    /// default) means unknown: the tick reads "0".
+    pub gear_teeth: u32,
+    /// Whether the rough's own faces are tinted. The picture is always the closed solid: at
+    /// every stage from the rough to the finished stone the remaining rough faces are part of
+    /// its surface, so no face is ever left out. `true` (the default) blends the faces flagged
+    /// in [`Self::preform_facets`] toward [`Self::preform_tint_color`], so the rough's own
+    /// faces read as distinct from cut facets; `false` draws them like any other surface
+    /// (base color, no tint).
+    pub tint_preform: bool,
     /// Tint blended into a preform facet's shaded color, so the rough's bounding planes
     /// read as distinct from cut facets.
     pub preform_tint_color: [u8; 3],
+    /// Color of the orientation marker ([`Self::show_orientation_marker`]): the tick toward
+    /// `+X`, its `0` and the CROWN / PAVILION caption. The high-contrast style sets its own.
+    pub marker_color: [u8; 3],
+    /// The display scale factor of the picture: the facet labels and the orientation marker are
+    /// drawn at their size in the table ([`crate::text::TextRole::logical_size`]) times this
+    /// factor, never with capitals under [`crate::text::MIN_CAP_HEIGHT_PX`] pixels high. The
+    /// label-room threshold, the marker's margins and the caption's lift grow with it. `1.0`
+    /// (the default) is a display with one device pixel per logical pixel; a value that is not a
+    /// positive number counts as `1.0`.
+    pub display_scale: f32,
 }
 
 impl Default for SolidStyle {
@@ -215,7 +333,6 @@ impl Default for SolidStyle {
             rim_strength: 0.18,
             key_light_dir: Vec3::new(0.4, 0.8, 0.5).normalize(),
             edge_color: [30, 32, 38],
-            pending_color: [245, 158, 11],
             hatch_color: [90, 40, 40],
             selected_color: [59, 130, 246],
             hover_color: [226, 232, 240],
@@ -226,7 +343,6 @@ impl Default for SolidStyle {
             background: [0, 0, 0, 0],
             fill_mode: FillMode::Opaque,
             flagged: Vec::new(),
-            pending: Vec::new(),
             selected: Vec::new(),
             hovered: None,
             selected_facet: None,
@@ -236,14 +352,27 @@ impl Default for SolidStyle {
             facet_labels: Vec::new(),
             show_orientation_marker: true,
             orientation_caption_bottom_inset: None,
-            preform_plane_count: 0,
-            show_preform: true,
+            preform_facets: Vec::new(),
+            gear_teeth: 0,
+            tint_preform: true,
             preform_tint_color: [80, 90, 140],
+            marker_color: [240, 240, 245],
+            display_scale: 1.0,
         }
     }
 }
 
 impl SolidStyle {
+    /// The [`Self::preform_facets`] of a stone whose leading `count` planes are the rough's
+    /// own and whose mesh was built with that same `count`
+    /// (`stone_metrics::build_solid_mesh_owned`): those `count` ids are preform faces, every
+    /// id past them is a cut. For a caller without a `FacetMap`; one with a map reads
+    /// `FacetMap::preform_facet_flags` instead.
+    #[must_use]
+    pub fn leading_preform_flags(count: usize) -> Vec<bool> {
+        vec![true; count]
+    }
+
     /// The default style for a raster shown in a viewport or comparison pane (a toolbar
     /// overlays its top edge): the orientation caption sits at the bottom-right corner.
     #[must_use]
@@ -274,185 +403,222 @@ impl SolidStyle {
             multi_selected_color: [0, 229, 255],
             provisional_color: [0, 255, 100],
             moved_color: [255, 120, 0],
+            marker_color: [255, 214, 0],
             ..Self::viewport()
         }
     }
 }
 
-/// A flat-shaded, edge-outlined software render of a [`SolidMesh`], plus a
+/// A flat-shaded, edge-outlined software render of a
+/// [`pleochroma::geometry::stone_metrics::SolidMesh`], plus a
 /// per-pixel facet-picking buffer. See the module doc comment for the camera model.
 #[derive(Debug, Clone)]
 pub struct SolidRasterizer {
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
+    width: u32,
+    height: u32,
     /// View-space depth (`a`) of the closest surface written to each pixel so far
     /// this frame; `f32::INFINITY` where unpainted. Row-major, `width * height`.
-    pub depth: Vec<f32>,
+    depth: Vec<f32>,
     /// RGBA8 color buffer, row-major, four `u8`s per pixel.
-    pub color: Vec<u8>,
+    color: Vec<u8>,
     /// `facet_id + 1` per pixel, `0` meaning background/unpainted. See [`Self::pick_at`].
-    pub pick: Vec<u32>,
-    /// Scratch buffers reused per facet/frame so the hot loop never allocates.
-    ring_scratch: Vec<DVec3>,
-    dedup_scratch: Vec<DVec3>,
+    pick: Vec<u32>,
     /// Every visible facet's projected ring, concatenated, kept from the fill
-    /// pass for the edge pass (see [`Self::render`]).
+    /// pass for the edge pass (see [`Self::render_prepared`]).
     edge_points: Vec<(f32, f32, f32)>,
-    /// `(facet_id, first index into edge_points, point count)` per visible facet.
-    edge_ranges: Vec<(usize, usize, usize)>,
-    /// Parallel to `edge_points` on the concave path: `true` where the segment
-    /// leaving that point is a seam inside one facet and is not drawn. Empty on
-    /// the planar path, where every ring edge is a facet boundary.
+    /// One range of `edge_points` per visible facet, with that facet's depth plane.
+    edge_ranges: Vec<EdgeRange>,
+    /// Parallel to `edge_points`: `true` where the segment leaving that point is not a
+    /// facet boundary (a seam inside one facet, or an edge the near-plane clip created)
+    /// and is not drawn.
     edge_hidden: Vec<bool>,
+    /// The per-frame working buffers (ring, label and facet-classification scratch), kept
+    /// between frames so a frame allocates nothing once they have grown to its size.
+    scratch: FrameScratch,
 }
 
 impl SolidRasterizer {
-    /// Allocates a rasterizer for a `width x height` frame. [`Self::render`] clears
+    /// Allocates a rasterizer for a `width x height` frame. [`Self::try_render`] clears
     /// every buffer at the start of every call, so it can be reused frame to frame.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameSizeError`] when the frame would hold more than [`MAX_FRAME_PIXELS`] pixels.
+    pub fn try_new(width: u32, height: u32) -> Result<Self, FrameSizeError> {
+        let n = frame_pixel_count(width, height)?;
+        Ok(Self::allocated(width, height, n))
+    }
+
+    /// A `1 x 1` rasterizer: the placeholder a worker holds until its first frame is sized
+    /// ([`Self::resize`]). The size is a constant inside [`MAX_FRAME_PIXELS`], checked at compile
+    /// time, so there is no refusal to report.
     #[must_use]
-    pub fn new(width: u32, height: u32) -> Self {
-        let n = (width as usize) * (height as usize);
+    pub fn one_pixel() -> Self {
+        const { assert!(1 <= MAX_FRAME_PIXELS) };
+        Self::allocated(1, 1, 1)
+    }
+
+    /// The rasterizer of `width x height` whose `n` pixels were checked by the caller.
+    fn allocated(width: u32, height: u32, n: usize) -> Self {
         Self {
             width,
             height,
             depth: vec![f32::INFINITY; n],
             color: vec![0u8; n * 4],
             pick: vec![0u32; n],
-            ring_scratch: Vec::new(),
-            dedup_scratch: Vec::new(),
             edge_points: Vec::new(),
             edge_ranges: Vec::new(),
             edge_hidden: Vec::new(),
+            scratch: FrameScratch::default(),
+        }
+    }
+
+    /// The `0 x 0` rasterizer.
+    fn empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            depth: Vec::new(),
+            color: Vec::new(),
+            pick: Vec::new(),
+            edge_points: Vec::new(),
+            edge_ranges: Vec::new(),
+            edge_hidden: Vec::new(),
+            scratch: FrameScratch::default(),
         }
     }
 
     /// Re-allocates every buffer for a new `width x height`, discarding the previous
     /// frame's contents. A no-op when the size is unchanged.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    ///
+    /// # Errors
+    ///
+    /// [`FrameSizeError`] when the frame would hold more than [`MAX_FRAME_PIXELS`] pixels. The
+    /// rasterizer is then an empty `0 x 0` one, which renders nothing.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), FrameSizeError> {
         if width == self.width && height == self.height {
-            return;
+            return Ok(());
         }
-        *self = Self::new(width, height);
+        // The shaper and its caches do not depend on the size: they outlive the buffers.
+        let text = self.scratch.take_text();
+        let outcome = match Self::try_new(width, height) {
+            Ok(fresh) => {
+                *self = fresh;
+                Ok(())
+            }
+            Err(error) => {
+                *self = Self::empty();
+                Err(error)
+            }
+        };
+        self.scratch.restore_text(text);
+        outcome
+    }
+
+    /// How much shaping and rasterizing the frame's texts have cost so far. A frame that draws
+    /// the same texts as the last one leaves both counters where they were.
+    #[must_use]
+    pub fn text_stats(&self) -> pleochroma_text::CacheStats {
+        self.scratch.text.stats()
+    }
+
+    /// Sets where the fonts of the frames drawn from now on come from (see [`FontSource`]).
+    pub const fn set_font_source(&mut self, source: FontSource) {
+        self.scratch.text.set_source(source);
+    }
+
+    /// What the texts of the last frame (the one [`Self::try_render`] or [`Self::render_prepared`]
+    /// drew last) came to: whether the fonts opened, and how many glyphs were left out for being
+    /// too large. The frame itself is drawn without the texts it could not draw.
+    #[must_use]
+    pub fn text_status(&self) -> TextStatus {
+        self.scratch.text.status()
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The RGBA8 color buffer, row-major, four bytes per pixel (`width * height * 4` long).
+    #[must_use]
+    pub fn color(&self) -> &[u8] {
+        &self.color
+    }
+
+    /// The pick buffer, row-major (`width * height` long): `facet_id + 1` per pixel, `0` for
+    /// background. See [`Self::pick_at`].
+    #[must_use]
+    pub fn pick(&self) -> &[u32] {
+        &self.pick
+    }
+
+    /// The depth buffer, row-major (`width * height` long): the view-space depth of the
+    /// closest surface at each pixel, `f32::INFINITY` where unpainted.
+    #[must_use]
+    pub fn depth(&self) -> &[f32] {
+        &self.depth
+    }
+
+    /// Consumes the rasterizer into its RGBA8 color buffer.
+    #[must_use]
+    pub fn into_color(self) -> Vec<u8> {
+        self.color
+    }
+
+    /// Consumes the rasterizer into its pick buffer.
+    #[must_use]
+    pub fn into_pick(self) -> Vec<u32> {
+        self.pick
     }
 
     /// Returns the `facet_id` painted at pixel `(x, y)`, or `None` for
     /// background/out-of-bounds.
     #[must_use]
     pub fn pick_at(&self, x: u32, y: u32) -> Option<u32> {
-        if x >= self.width || y >= self.height {
-            return None;
+        let index = crate::stroke::pixel_index(self.width, self.height, x, y)?;
+        self.pick.get(index)?.checked_sub(1)
+    }
+
+    /// Moves the pick buffer out (`width * height` entries, as [`Self::pick`]) without
+    /// copying it; the rasterizer holds none until its next render, which allocates a
+    /// cleared one. [`Self::pick`] and [`Self::pick_at`] see no facet in between.
+    #[must_use]
+    pub fn take_pick(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pick)
+    }
+
+    /// Takes back a pick buffer a caller finished with ([`Self::take_pick`] moved it out), so
+    /// the next render clears it in place instead of allocating a new one.
+    ///
+    /// Adopted only while the rasterizer holds none; otherwise `pick` comes back unchanged.
+    #[must_use]
+    pub fn restore_pick(&mut self, pick: Vec<u32>) -> Vec<u32> {
+        if self.pick.is_empty() && pick.capacity() > 0 {
+            self.pick = pick;
+            return Vec::new();
         }
-        let v = self.pick[(y * self.width + x) as usize];
-        (v != 0).then(|| v - 1)
+        pick
     }
 
     /// Resets every buffer to background/unpainted.
     fn clear(&mut self, background: [u8; 4]) {
         self.depth.fill(f32::INFINITY);
-        self.pick.fill(0);
+        // After `take_pick` the buffer is empty: this sizes it again.
+        self.pick.clear();
+        self.pick.resize(self.depth.len(), 0);
         let (pixels, _remainder) = self.color.as_chunks_mut::<4>();
         for pixel in pixels {
             pixel.copy_from_slice(&background);
         }
     }
-}
-
-/// Collapses one facet ring to its true corners: consecutive points closer than
-/// `1e-7` of the ring's extent are merged, then every point collinear (within a
-/// `1e-6` sine tolerance) with its kept predecessor and successor is dropped. One
-/// pass suffices since `SolidMesh` rings are ordered around the facet boundary;
-/// result lands in `out` (`dedup` is the intermediate buffer, both reused across
-/// facets). A convex facet polygon stays convex under this.
-pub(super) fn simplify_ring(ring: &[DVec3], dedup: &mut Vec<DVec3>, out: &mut Vec<DVec3>) {
-    const SIN_TOL: f64 = 1e-6;
-    dedup.clear();
-    out.clear();
-    let Some(&first) = ring.first() else {
-        return;
-    };
-    let (mut lo, mut hi) = (first, first);
-    for &p in ring {
-        lo = lo.min(p);
-        hi = hi.max(p);
-    }
-    let merge_eps = (hi - lo).length().max(1e-12) * 1e-7;
-
-    for &p in ring {
-        if dedup
-            .last()
-            .is_some_and(|&last| (p - last).length() <= merge_eps)
-        {
-            continue;
-        }
-        dedup.push(p);
-    }
-    while dedup.len() > 1 && (dedup[0] - dedup[dedup.len() - 1]).length() <= merge_eps {
-        dedup.pop();
-    }
-    if dedup.len() < 3 {
-        out.extend_from_slice(dedup);
-        return;
-    }
-
-    let n = dedup.len();
-    let mut prev = dedup[n - 1];
-    for i in 0..n {
-        let cur = dedup[i];
-        let next = dedup[(i + 1) % n];
-        let e1 = cur - prev;
-        let e2 = next - cur;
-        let collinear = e1.cross(e2).length() <= SIN_TOL * e1.length() * e2.length();
-        if !collinear {
-            out.push(cur);
-            prev = cur;
-        }
-    }
-}
-
-/// Maps [`SolidMesh::edge_visible`] flags of an unsimplified `ring` onto the corners
-/// [`simplify_ring`] kept: simplified edge `i -> i + 1` is drawn when *any* original
-/// segment it spans is.
-///
-/// `simplify_ring` only ever drops points (it copies the survivors), so each kept
-/// corner is found again by exact equality scanning forward through `ring`; a facet
-/// boundary therefore stays drawn even when collinear seam points were removed from
-/// its middle. If a corner cannot be found (not reachable with `simplify_ring`'s own
-/// output) every edge is reported visible rather than dropping a boundary.
-/// `visible[s]` is the flag of original segment `s -> s + 1` (cyclic); a missing
-/// flag counts as visible.
-pub(crate) fn simplified_edge_flags(
-    ring: &[DVec3],
-    simplified: &[DVec3],
-    visible: &[bool],
-) -> Vec<bool> {
-    let all_visible = || vec![true; simplified.len()];
-    let mut source = Vec::with_capacity(simplified.len());
-    let mut cursor = 0;
-    for corner in simplified {
-        let Some(offset) = ring[cursor..].iter().position(|p| p == corner) else {
-            return all_visible();
-        };
-        source.push(cursor + offset);
-        cursor += offset + 1;
-    }
-    let n = ring.len();
-    (0..source.len())
-        .map(|i| {
-            let (from, to) = (source[i], source[(i + 1) % source.len()]);
-            let mut segment = from;
-            loop {
-                if visible.get(segment).copied().unwrap_or(true) {
-                    return true;
-                }
-                segment = (segment + 1) % n;
-                if segment == to {
-                    return false;
-                }
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -468,7 +634,6 @@ mod high_contrast_tests {
         assert!((style.diffuse - 0.75).abs() < f32::EPSILON);
         assert!((style.rim_strength - 0.18).abs() < f32::EPSILON);
         assert_eq!(style.edge_color, [30, 32, 38]);
-        assert_eq!(style.pending_color, [245, 158, 11]);
         assert_eq!(style.hatch_color, [90, 40, 40]);
         assert_eq!(style.selected_color, [59, 130, 246]);
         assert_eq!(style.hover_color, [226, 232, 240]);
@@ -477,6 +642,8 @@ mod high_contrast_tests {
         assert_eq!(style.provisional_color, [74, 222, 128]);
         assert_eq!(style.moved_color, [251, 146, 60]);
         assert_eq!(style.preform_tint_color, [80, 90, 140]);
+        assert_eq!(style.marker_color, [240, 240, 245]);
+        assert!(style.tint_preform);
         assert_eq!(style.orientation_caption_bottom_inset, None);
         assert_eq!(
             SolidStyle::viewport().orientation_caption_bottom_inset,
@@ -495,7 +662,6 @@ mod high_contrast_tests {
         assert_ne!(high.selected_color, default.selected_color);
         assert_eq!(high.orientation_caption_bottom_inset, Some(0));
         let others = [
-            high.pending_color,
             high.hover_color,
             high.selected_facet_color,
             high.multi_selected_color,

@@ -4,6 +4,13 @@
 //! belong to the same parameters on restore. The pure inference checkpoint alone
 //! cannot provide that guarantee. A caller publishes the enclosing snapshot
 //! directory only after every file has been written successfully.
+//!
+//! Version 2 restores the configured coupled decay and records the fresh shuffle seed and schedule
+//! offset separately. A version 1 nonzero-decay history may include steps taken after decay was
+//! lost during an earlier restore. Its moments are retained, and that ambiguity is recorded in
+//! subsequent saves. The historical trajectory requires an earlier sound snapshot. Version 1
+//! could use a historical estimate as the optimizer counter. Its recorded position is retained as
+//! a schedule offset and the exact counter records new steps taken after migration.
 
 use std::{
     fs::File,
@@ -22,11 +29,12 @@ use burn::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BurnTrainer, ModelShape, PpoConfig, TrainError, burn_recovery_optimizer::optimizer_for_restore,
+    BurnSetAttention, BurnTrainer, ModelShape, PpoConfig, TrainError,
+    burn_recovery_optimizer::{adam_config, optimizer_for_restore},
 };
-use crate::model::Prng;
+use crate::model::{GemstoneSetAttentionNetwork, Prng};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const META: &str = "trainer.json";
 const MODEL: &str = "trainer-model.bpk";
 const OPTIMIZER: &str = "trainer-optimizer.bpk";
@@ -39,6 +47,16 @@ struct TrainerState {
     config: PpoConfig,
     updates: u64,
     shuffle: Prng,
+    #[serde(default)]
+    shuffle_seed: Option<u64>,
+    #[serde(default)]
+    schedule_offset: u64,
+    #[serde(default)]
+    schedule_source_iteration: Option<u64>,
+    #[serde(default)]
+    ambiguous_decay_history: bool,
+    #[serde(default)]
+    inherited_adam_state: bool,
     parameter_ids: Vec<u64>,
     optimizer_tensors: usize,
     pre_attn_eps: Vec<f32>,
@@ -66,7 +84,116 @@ fn recovery_error(context: &str, error: impl std::fmt::Display) -> TrainError {
 }
 
 impl BurnTrainer {
-    fn recovery_shape(&self) -> ModelShape {
+    /// Start a new optimizer trajectory from the supplied weights.
+    ///
+    /// The configured seed restarts shuffling and the learning-rate schedule starts from zero.
+    /// Full continuation uses [`Self::restore_training_state`]. Inference-only code can use
+    /// [`BurnSetAttention::from_set_attention`] or [`Self::rollout_model`].
+    ///
+    /// # Errors
+    ///
+    /// [`TrainError::ShapeMismatch`] when the network's dimensions differ from this trainer's
+    /// model or its arrays are inconsistent; the current model is left untouched.
+    pub fn load_weights(&mut self, net: &GemstoneSetAttentionNetwork) -> Result<(), TrainError> {
+        if net.d_tier != self.model.d_tier
+            || net.d_global != self.model.d_global
+            || net.d_model != self.model.d_model
+            || net.num_heads != self.model.num_heads
+            || net.attn_layers.len() != self.model.num_layers
+        {
+            return Err(TrainError::ShapeMismatch(format!(
+                "network (d_tier {}, d_global {}, d_model {}, heads {}, layers {}) does not match the trainer model \
+                 (d_tier {}, d_global {}, d_model {}, heads {}, layers {})",
+                net.d_tier,
+                net.d_global,
+                net.d_model,
+                net.num_heads,
+                net.attn_layers.len(),
+                self.model.d_tier,
+                self.model.d_global,
+                self.model.d_model,
+                self.model.num_heads,
+                self.model.num_layers
+            )));
+        }
+        let candidate = BurnSetAttention::from_set_attention(net, &self.device)?;
+        let optimizer = adam_config(self.config.weight_decay).init();
+        self.model = candidate;
+        self.optimizer = optimizer;
+        self.updates = 0;
+        self.schedule_offset = 0;
+        self.schedule_source_iteration = None;
+        self.ambiguous_decay_history = false;
+        self.inherited_adam_state = false;
+        self.shuffle = Prng::new(self.shuffle_seed);
+        Ok(())
+    }
+
+    /// The current PPO configuration.
+    #[must_use]
+    pub const fn config(&self) -> &PpoConfig {
+        &self.config
+    }
+
+    /// Change PPO hyperparameters while preserving the optimizer transformation and moments.
+    ///
+    /// # Errors
+    ///
+    /// [`TrainError::InvalidConfig`] for invalid settings or a change to Adam's coupled decay.
+    pub fn set_config(&mut self, config: PpoConfig) -> Result<(), TrainError> {
+        config.validate()?;
+        if config.weight_decay != self.config.weight_decay {
+            return Err(TrainError::InvalidConfig(
+                "changing Adam weight decay requires a new trainer".into(),
+            ));
+        }
+        self.config = config;
+        Ok(())
+    }
+
+    /// Count of tracked Adam steps. For a legacy snapshot this counts steps since its migration.
+    #[must_use]
+    pub const fn update_count(&self) -> u64 {
+        self.updates
+    }
+
+    /// Set an explicitly requested historical learning-rate offset on a fresh optimizer.
+    ///
+    /// # Errors
+    ///
+    /// [`TrainError::InvalidConfig`] if this optimizer has already stepped.
+    pub fn set_schedule_offset(
+        &mut self,
+        updates: u64,
+        source_iteration: u64,
+    ) -> Result<(), TrainError> {
+        if self.updates != 0
+            || self.inherited_adam_state
+            || self.schedule_source_iteration.is_some()
+            || updates == u64::MAX
+        {
+            return Err(TrainError::InvalidConfig(
+                "a schedule offset may be selected once on a fresh optimizer and must leave room for a step".into(),
+            ));
+        }
+        self.schedule_offset = updates;
+        self.schedule_source_iteration = Some(source_iteration);
+        Ok(())
+    }
+
+    /// Index of the next optimizer step in its learning-rate schedule.
+    #[must_use]
+    pub const fn schedule_position(&self) -> u64 {
+        self.schedule_offset.saturating_add(self.updates)
+    }
+
+    /// Whether an older snapshot may contain steps taken with missing Adam decay.
+    #[must_use]
+    pub const fn has_ambiguous_decay_history(&self) -> bool {
+        self.ambiguous_decay_history
+    }
+
+    const fn recovery_shape(&self) -> ModelShape {
         ModelShape {
             d_tier: self.model.d_tier,
             d_global: self.model.d_global,
@@ -99,6 +226,11 @@ impl BurnTrainer {
             config: self.config.clone(),
             updates: self.updates,
             shuffle: self.shuffle.clone(),
+            shuffle_seed: Some(self.shuffle_seed),
+            schedule_offset: self.schedule_offset,
+            schedule_source_iteration: self.schedule_source_iteration,
+            ambiguous_decay_history: self.ambiguous_decay_history,
+            inherited_adam_state: self.inherited_adam_state,
             parameter_ids: parameter_ids(&self.model),
             optimizer_tensors: optimizer.len(),
             pre_attn_eps: self.model.pre_attn_eps.clone(),
@@ -183,7 +315,7 @@ impl BurnTrainer {
             ));
         }
         let optimizer = catch_unwind(AssertUnwindSafe(|| {
-            optimizer_for_restore(&self.device).load_record(optimizer)
+            optimizer_for_restore(&self.device, state.config.weight_decay).load_record(optimizer)
         }))
         .map_err(|_| {
             recovery_error(
@@ -199,20 +331,71 @@ impl BurnTrainer {
         }
         self.model = model;
         self.optimizer = optimizer;
+        self.ambiguous_decay_history = state.ambiguous_decay_history
+            || (state.version == 1 && state.updates > 0 && state.config.weight_decay > 0.0);
         self.config = state.config;
-        self.updates = state.updates;
+        self.shuffle_seed = state.shuffle_seed.unwrap_or(self.shuffle_seed);
+        if state.version == 1 {
+            self.schedule_offset = state.updates;
+            self.schedule_source_iteration = None;
+            self.updates = 0;
+            self.inherited_adam_state = state.updates > 0;
+        } else {
+            self.schedule_offset = state.schedule_offset;
+            self.schedule_source_iteration = state.schedule_source_iteration;
+            self.updates = state.updates;
+            self.inherited_adam_state = state.inherited_adam_state;
+        }
         self.shuffle = state.shuffle;
         Ok(())
     }
 
+    pub(super) fn next_update_count(&self) -> Result<u64, TrainError> {
+        self.schedule_position()
+            .checked_add(1)
+            .map(|_| self.updates + 1)
+            .ok_or_else(|| TrainError::InvalidConfig("optimizer schedule cursor exhausted".into()))
+    }
+
     fn validate_recovery(&self, state: &TrainerState) -> Result<(), TrainError> {
-        if state.version != VERSION || state.shape != self.recovery_shape() {
+        if !matches!(state.version, 1 | VERSION) || state.shape != self.recovery_shape() {
             return Err(recovery_error(
                 META,
                 "trainer schema or model shape mismatch",
             ));
         }
         state.config.validate()?;
+        if (state.version == VERSION && state.shuffle_seed.is_none())
+            || (state.schedule_offset > 0
+                && state.schedule_source_iteration.is_none()
+                && !state.inherited_adam_state)
+            || (state.inherited_adam_state
+                && (state.schedule_offset == 0 || state.schedule_source_iteration.is_some()))
+        {
+            return Err(recovery_error(
+                META,
+                "missing schedule or shuffle provenance",
+            ));
+        }
+        if (state.updates > 0 || state.inherited_adam_state) && state.optimizer_tensors == 0 {
+            return Err(recovery_error(
+                META,
+                "optimizer step history has no Adam moments; \
+                 use an intentional fresh weight import to restart from the saved model",
+            ));
+        }
+        if state.updates == 0 && !state.inherited_adam_state && state.optimizer_tensors > 0 {
+            return Err(recovery_error(
+                META,
+                "Adam moments require optimizer step provenance",
+            ));
+        }
+        if state.schedule_offset.checked_add(state.updates).is_none() {
+            return Err(recovery_error(
+                META,
+                "optimizer schedule position overflows",
+            ));
+        }
         if state.pre_attn_eps.len() != state.shape.num_layers
             || state.post_attn_eps.len() != state.shape.num_layers
             || state
@@ -221,12 +404,8 @@ impl BurnTrainer {
                 .chain(&state.post_attn_eps)
                 .chain([&state.final_eps])
                 .any(|epsilon| !epsilon.is_finite() || *epsilon <= 0.0)
-            || (state.updates > 0 && state.optimizer_tensors == 0)
         {
-            return Err(recovery_error(
-                META,
-                "missing optimizer state or invalid normalization epsilon",
-            ));
+            return Err(recovery_error(META, "invalid normalization epsilon"));
         }
         Ok(())
     }

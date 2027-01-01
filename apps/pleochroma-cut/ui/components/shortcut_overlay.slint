@@ -1,3 +1,4 @@
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { ShortcutsModel } from "../models/shortcuts.slint";
@@ -11,12 +12,11 @@ import { CompactButton } from "compact_controls.slint";
 // It renders `ShortcutsModel.shortcuts`, the `gui::editor::shortcuts::SHORTCUTS` table that
 // also generates the blocks of `docs/manual/appendix-b-keyboard-shortcuts.md`. Rows of one
 // group are adjacent, and a heading is drawn wherever the group changes.
-export component ShortcutOverlay inherits Rectangle {
-    background: Theme.overlay-backdrop;
-
-    TouchArea {
-        clicked => { ShortcutsModel.close(); }
-    }
+export component ShortcutOverlay inherits ModalScope {
+    title: "Keyboard Shortcuts";
+    // A list that is closing must not take the keyboard the close calls home.
+    takes_home: ShortcutsModel.open;
+    dismissed => { ShortcutsModel.close(); }
 
     Rectangle {
         // Sized from, and centred in, the overlay's own area (the whole window, or the window
@@ -33,7 +33,7 @@ export component ShortcutOverlay inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        TouchArea {} // Isolates clicks inside the dialog from the backdrop above.
+        Shield {}
 
         VerticalLayout {
             padding: 16px;

@@ -1,7 +1,9 @@
 import { Slider } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { GuideModel } from "../../models/guide.slint";
+import { MaterialRulesModel } from "../../models/material_rules.slint";
 import { TipBox } from "../tip_box.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One labelled slider: caption with its tooltip on the left, value on the right, slider below.
 // `step` is the arrow-key increment, so keyboard users can set an exact value.
@@ -21,7 +23,7 @@ component OpticsSlider inherits VerticalLayout {
         alignment: space-between;
         Rectangle {
             height: caption.preferred-height;
-            Tooltip { text: @markdown("\{root.hint}"); }
+            Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
             caption := Text { text: root.label; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
         }
         Text { text: root.value_text; font-size: 11px; font-weight: 700; color: root.value_color; }
@@ -54,6 +56,9 @@ export component MaterialOpticsSliders inherits VerticalLayout {
     // Cauchy coefficients (`material_editor/dispersion_coefficients.slint`): that curve fixes
     // n_d and n_F - n_C, so the two sliders would only mislead. The values themselves stay.
     in property <bool> show_dispersion_sliders: true;
+    // The dialog's optical character combo (0 = Isotropic, 1/2 = Uniaxial, 3/4 = Biaxial): it
+    // names the two indices the birefringence lies between.
+    in property <int> character_idx: 0;
 
     // Refractive index slider.
     if root.show_dispersion_sliders : OpticsSlider {
@@ -71,7 +76,7 @@ export component MaterialOpticsSliders inherits VerticalLayout {
     if root.show_dispersion_sliders : OpticsSlider {
         label: "Dispersion (Fire ΔnF-C):";
         hint: "Dispersion: how much the stone spreads white light into colors, which is its fire. Typically 0.005 to 0.03 (diamond 0.0256, moissanite 0.0635; rutile reaches 0.207). See the glossary.";
-        value_text: "" + Math.round(root.disp_val * 1000.0) / 1000.0;
+        value_text: "" + Math.round(root.disp_val * 10000.0) / 10000.0;
         value_color: Theme.accent-purple;
         minimum: 0.000;
         maximum: 0.210;
@@ -79,12 +84,10 @@ export component MaterialOpticsSliders inherits VerticalLayout {
         value <=> root.disp_val;
     }
 
-    // Specific gravity moved to the Gem Data section (a number field, blank = not recorded).
-
     // Birefringence (double refraction) slider. Advanced mode only.
     if GuideModel.shows_advanced() : OpticsSlider {
-        label: "Birefringence (Δn = ne - no):";
-        hint: "Double refraction: the difference between the two refractive indices of a stone that splits light in two. 0 for isotropic gems, typically up to 0.05 for most species (higher for zircon or calcite). See the glossary.";
+        label: MaterialRulesModel.birefringence_label(root.character_idx);
+        hint: MaterialRulesModel.birefringence_hint(root.character_idx);
         value_text: "" + Math.round(root.biref_val * 1000.0) / 1000.0;
         value_color: Theme.accent-emerald;
         minimum: -0.050;

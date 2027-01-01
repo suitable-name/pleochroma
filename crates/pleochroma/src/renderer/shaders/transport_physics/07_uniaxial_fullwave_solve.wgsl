@@ -102,14 +102,6 @@ fn entry_solve_pair_with_incidence(
     return result;
 }
 
-// optics::raytracer::uniaxial_fresnel::entry_solve_pair. A single-call wrapper for the Tier 2
-// check, bit-identical to `entry_incidence_frame` plus `entry_solve_pair_with_incidence`. The
-// production call sites use those two directly and share one frame across the 8 channels.
-fn entry_solve_pair(n1: f32, n_o: f32, n_e: f32, c_axis: vec3<f32>, frame: UniaxialFrameW) -> EntryPairResultW {
-    let inc = entry_incidence_frame(n1, frame);
-    return entry_solve_pair_with_incidence(inc, n1, n_o, n_e, c_axis, frame);
-}
-
 // optics::raytracer::uniaxial_fresnel::InternalPolarizationSolution / internal_solve
 struct InternalSolW {
     r_o: Cplx,

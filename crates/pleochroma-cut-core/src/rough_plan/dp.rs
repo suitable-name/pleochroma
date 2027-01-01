@@ -419,6 +419,10 @@ pub fn plan_single_designs(
 }
 
 /// Build a piece table, re-labelling its per-plane progress as `label`.
+///
+/// A lane thread the operating system refused is no per-plane event: it is forwarded as
+/// [`PlanProgress::LaneSpawnFailed`] unchanged, so the caller's hooks still know the plan ended
+/// for a spawn failure and not a cancel.
 pub(super) fn build_piece_table_quiet(
     grid: &Grid,
     pool: &[CandidateDesign],
@@ -426,7 +430,10 @@ pub(super) fn build_piece_table_quiet(
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
     label: PlanProgress,
 ) -> Option<PieceTable> {
-    super::piece::build_piece_table_lanes(grid, pool, lanes, &mut |_| on_progress(label))
+    super::piece::build_piece_table_lanes(grid, pool, lanes, &mut |event| match event {
+        PlanProgress::LaneSpawnFailed => on_progress(event),
+        _ => on_progress(label),
+    })
 }
 
 /// The design-cap chain of the block planner: layouts of `best`'s cut quality with at most
@@ -544,3 +551,6 @@ fn design_cap_chain(
     }
     Some(groups)
 }
+
+#[cfg(test)]
+mod tests;

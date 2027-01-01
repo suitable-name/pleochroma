@@ -39,15 +39,16 @@
 //! basin (two orientations closer than about 15 degrees are one basin), so the polish
 //! starts in several different optima instead of polishing one of them three times.
 
+mod objective;
 mod orient;
 mod polish;
 mod ruled;
 mod support;
 
 pub use ruled::{
-    FitInput, fit_shortlisted_in_cone, fit_single_stones_by_rule, fit_single_stones_ruled,
-    merge_fits_scored, merge_pass_fits, merge_rule_passes, rescale_pose, rule_passes,
-    screen_designs_in_cone,
+    FitInput, FitPass, fit_shortlisted_for_pass, fit_single_stones_by_rule,
+    fit_single_stones_ruled, merge_fits_scored, merge_pass_fits, merge_rule_passes, rescale_pose,
+    rule_passes, screen_designs_for_pass,
 };
 
 #[cfg(test)]
@@ -57,10 +58,13 @@ mod tests_edge;
 #[cfg(test)]
 mod tests_mesh;
 #[cfg(test)]
+mod tests_scored;
+#[cfg(test)]
 mod tests_search;
 
 use glam::DVec3;
 
+use objective::{Objective, OrientCandidate, insert_candidate, would_enter};
 use orient::{EXACT_LEVEL, EXACT_SPINS, Quat, generate_orientations, screening_orientations};
 #[cfg(test)]
 use orient::{EXACT_ORIENTATIONS, SCREEN_LEVEL, SCREEN_ORIENTATIONS, SCREEN_SPINS};
@@ -72,7 +76,6 @@ use support::{StoneGuard, SupportWorkspace, compute_proxy_vertices, opposite_pai
 
 use crate::{
     rough_plan::{
-        orientation::ResolvedRule,
         shape::RoughMesh,
         types::{PlanProgress, PlanSettings},
     },
@@ -80,7 +83,7 @@ use crate::{
 };
 
 /// Smallest number of designs that get an exact search.
-const SHORTLIST_MIN: usize = 48;
+pub(crate) const SHORTLIST_MIN: usize = 48;
 /// Orientation basins kept per design by the exact stage.
 const TOP_KEEP: usize = 4;
 /// Orientation basins of the screening stage that are re-scored with the full outline.
@@ -94,8 +97,15 @@ const POLL_EVERY: usize = 256;
 /// feasibility tolerance and the tolerance on "opposite" normals.
 const PRUNE_SLACK: f64 = 1e-6;
 
-type OrientCandidate = (f64, Quat, [f64; 3]);
 type ExactCandidate = (usize, Vec<OrientCandidate>);
+
+/// The region of the exact search and the opposite plane pairs of it (the pruning bound; no
+/// pairs turn the pruning off).
+#[derive(Clone, Copy)]
+struct OrientRegion<'a> {
+    region: &'a [(DVec3, f64)],
+    pairs: &'a [(usize, usize)],
+}
 
 /// A non-convex rough solid and the clearance a stone keeps from its surface.
 ///
@@ -146,7 +156,7 @@ impl<'a> Check<'a> {
 ///
 /// Outline vertices in the caliper frame, centred on the bounding box, with the design's volume
 /// and caliper width, all in model units.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DesignHull {
     /// The design's library entry ID.
     pub entry_id: i64,
@@ -159,7 +169,7 @@ pub struct DesignHull {
 }
 
 /// Where one stone sits. `axes[1]` is the table normal.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StonePose {
     /// Caliper-frame origin in the rough frame in mm.
     pub center_mm: [f64; 3],
@@ -171,7 +181,7 @@ pub struct StonePose {
 }
 
 /// One design's best single-stone fit.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SingleFit {
     /// The design's library entry ID.
     pub entry_id: i64,
@@ -257,7 +267,7 @@ pub fn fit_single_stones_with(
         keep,
         mesh,
     };
-    let fits = fit_pass(&input, None, on_progress)?;
+    let fits = fit_pass(&input, &ruled::FitPass::Plain, on_progress)?;
     Some(merge_fits(fits, keep))
 }
 
@@ -303,17 +313,20 @@ pub fn screen_designs_in_mesh(
         hulls,
         mesh,
         &screening_orientations(),
+        Objective::Volume,
         on_progress,
     )
 }
 
 /// [`screen_designs_in_mesh`] over the orientation table `screen_orients` (the rule-restricted fit
-/// passes its own, see `ruled`).
+/// passes its own, see `ruled`), ranking poses by `objective`: the score is then the volume, or
+/// for a scored pass the volume times the rule's factor.
 fn screen_designs_over(
     coarse_region: &[(DVec3, f64)],
     hulls: &[DesignHull],
     mesh: Option<FitMesh<'_>>,
     screen_orients: &[orient::Orientation],
+    objective: Objective<'_>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<(i64, f64)>> {
     let total_hulls = hulls.len();
@@ -328,7 +341,13 @@ fn screen_designs_over(
     let mut workspace = SupportWorkspace::new(coarse_region.len());
     let mut scores = Vec::with_capacity(total_hulls);
     for (hull_idx, hull) in hulls.iter().enumerate() {
-        let score = screening_score(hull, screen_orients, coarse_region, &mut workspace, mesh);
+        let score = screening_score(
+            hull,
+            screen_orients,
+            coarse_region,
+            &mut workspace,
+            (mesh, objective),
+        );
         scores.push((hull.entry_id, score));
 
         if !on_progress(PlanProgress::Fit {
@@ -348,7 +367,7 @@ fn screening_score(
     orients: &[orient::Orientation],
     coarse_region: &[(DVec3, f64)],
     workspace: &mut SupportWorkspace,
-    mesh: Option<FitMesh<'_>>,
+    (mesh, objective): (Option<FitMesh<'_>>, Objective<'_>),
 ) -> f64 {
     if !usable_hull(hull) {
         return 0.0;
@@ -361,32 +380,39 @@ fn screening_score(
 
     let mut basins: Vec<OrientCandidate> = Vec::with_capacity(SCREEN_REFINE + 1);
     for orient in orients {
+        let weight = objective.scored_weight(&orient.axes);
+        if weight == Some(0.0) {
+            continue;
+        }
         if let Some((k, center)) = workspace.evaluate(&orient.axes, coarse_region, &proxy_verts)
             && k > 0.0
         {
-            insert_candidate(&mut basins, (k, orient.quat, center), SCREEN_REFINE);
+            let candidate = OrientCandidate::new(k, weight, orient.quat, center);
+            insert_candidate(&mut basins, candidate, SCREEN_REFINE);
         }
     }
 
-    let mut best_k = 0.0_f64;
-    for (_, quat, _) in &basins {
-        let axes = quat.columns();
+    let mut best_key = 0.0_f64;
+    for basin in &basins {
+        let axes = basin.quat.columns();
         let fit = match check.guard() {
             Some(guard) => workspace.evaluate_in_mesh(&axes, coarse_region, &hull.vertices, guard),
             None => workspace.evaluate(&axes, coarse_region, &hull.vertices),
         };
-        if let Some((k, _)) = fit
-            && k > best_k
-        {
-            best_k = k;
+        if let Some((k, _)) = fit {
+            let key = objective.key(k, &axes);
+            if key > best_key {
+                best_key = key;
+            }
         }
     }
-    best_k * best_k * best_k * hull.volume
+    best_key * best_key * best_key * hull.volume
 }
 
 /// Picks the designs that get an exact search from the scores of ALL designs.
 ///
-/// `scores` are `(entry_id, volume)` pairs. The best `max(48, 4 * keep)` by volume
+/// `scores` are `(entry_id, volume)` pairs: the pass's screening values, the volume, or the
+/// volume times the factor of a Preferred rule's scored pass. The best `max(48, 4 * keep)` by volume
 /// are chosen (descending, ties by ascending `entry_id`), or all of them when there
 /// are fewer. Returned best first.
 ///
@@ -438,26 +464,30 @@ pub fn fit_shortlisted_with(
     mesh: Option<FitMesh<'_>>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
+    let limits = FitLimits {
+        mesh,
+        cone: None,
+        objective: Objective::Volume,
+    };
     fit_shortlisted_over(
         region,
         hulls,
         settings,
-        mesh,
         &generate_orientations(EXACT_LEVEL, EXACT_SPINS),
-        None,
+        limits,
         on_progress,
     )
 }
 
-/// [`fit_shortlisted_with`] over the orientation table `exact_orients`, with the polish kept
-/// inside the cone of `cone` when there is one (the rule-restricted fit, see `ruled`).
+/// [`fit_shortlisted_with`] over the orientation table `exact_orients`, under `limits`: the
+/// polish is kept inside the cone when there is one (a Required rule's fit, see `ruled`), and
+/// poses are ranked by the objective of the limits.
 fn fit_shortlisted_over(
     region: &[(DVec3, f64)],
     hulls: &[DesignHull],
     settings: &PlanSettings,
-    mesh: Option<FitMesh<'_>>,
     exact_orients: &[orient::Orientation],
-    cone: Option<&ResolvedRule>,
+    limits: FitLimits<'_>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
     let pairs = opposite_pairs(region);
@@ -466,10 +496,12 @@ fn fit_shortlisted_over(
     let exact_candidates = exact_search(
         hulls,
         exact_orients,
-        region,
-        &pairs,
+        OrientRegion {
+            region,
+            pairs: &pairs,
+        },
         &mut workspace,
-        mesh,
+        limits,
         on_progress,
     )?;
     polish_exact_candidates(
@@ -478,7 +510,7 @@ fn fit_shortlisted_over(
         region,
         settings,
         &mut workspace,
-        FitLimits { mesh, cone },
+        limits,
         on_progress,
     )
 }
@@ -500,12 +532,12 @@ pub fn merge_fits(mut fits: Vec<SingleFit>, keep: usize) -> Vec<SingleFit> {
 fn exact_search(
     hulls: &[DesignHull],
     exact_orients: &[orient::Orientation],
-    region: &[(DVec3, f64)],
-    pairs: &[(usize, usize)],
+    space: OrientRegion<'_>,
     workspace: &mut SupportWorkspace,
-    mesh: Option<FitMesh<'_>>,
+    limits: FitLimits<'_>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<ExactCandidate>> {
+    let mesh = limits.mesh;
     let exact_total = hulls.len();
     if !on_progress(PlanProgress::Fit {
         stage: FitStage::Exact,
@@ -529,10 +561,10 @@ fn exact_search(
             let (basins, _solves) = search_orientations(
                 hull,
                 exact_orients,
-                region,
-                pairs,
+                space,
                 workspace,
                 check.guard(),
+                limits.objective,
                 &mut poll,
             )?;
             basins
@@ -555,32 +587,42 @@ fn exact_search(
 
 /// The best orientation of each of the best [`TOP_KEEP`] basins of `hull` over `orients`,
 /// best first, and the number of LPs solved. `None` when `poll` (asked every
-/// [`POLL_EVERY`] orientations) says to stop.
+/// [`POLL_EVERY`] orientations) says to stop. Orientations are ranked by their key under
+/// `objective` (the scale for the volume objective, the scale times the weight of a scored
+/// one); a scored pass skips an orientation of weight zero before its LP is prepared.
 ///
-/// Once [`TOP_KEEP`] basins are held, an orientation whose scale bound (see
-/// [`SupportWorkspace::scale_bound`], with [`PRUNE_SLACK`]) does not exceed the scale of the
-/// worst held basin is skipped without solving its LP. The result is bit-identical to
-/// solving every LP: such an orientation's scale is at most its bound, and
-/// [`insert_candidate`] ignores a candidate that does not beat the worst held basin, whether
-/// or not it lies in a held basin. Passing no `pairs` turns the pruning off.
+/// Once [`TOP_KEEP`] basins are held, an orientation whose key bound (the scale bound, see
+/// [`SupportWorkspace::scale_bound`], times the weight for a scored pass, with
+/// [`PRUNE_SLACK`]) does not exceed the key of the worst held basin is skipped without solving
+/// its LP. The result is bit-identical to solving every LP: such an orientation's key is at
+/// most its bound (the scale is at most the scale bound, and the weight is not negative), and
+/// [`insert_candidate`] ignores a candidate that does not beat the worst held key, whether
+/// or not it lies in a held basin. For the volume objective the key is the scale and the bound
+/// is not multiplied. Passing no `pairs` turns the pruning off.
 ///
 /// With a `guard` (a rough with a mesh) the pruning stays valid: a verified scale is at most
 /// the LP's. The mesh check is spent only on a result that would enter the held basins
-/// (see [`would_enter`]); it is replaced by the verified pose, or skipped when none exists.
+/// (see [`would_enter`]); it is replaced by the verified pose (its key recomputed from the
+/// verified scale), or skipped when none exists.
 fn search_orientations(
     hull: &DesignHull,
     orients: &[orient::Orientation],
-    region: &[(DVec3, f64)],
-    pairs: &[(usize, usize)],
+    space: OrientRegion<'_>,
     workspace: &mut SupportWorkspace,
     guard: Option<&StoneGuard<'_>>,
+    objective: Objective<'_>,
     poll: &mut dyn FnMut() -> bool,
 ) -> Option<(Vec<OrientCandidate>, usize)> {
+    let OrientRegion { region, pairs } = space;
     let mut basins: Vec<OrientCandidate> = Vec::with_capacity(TOP_KEEP + 1);
     let mut solves = 0_usize;
     for (index, orient) in orients.iter().enumerate() {
         if index > 0 && index % POLL_EVERY == 0 && !poll() {
             return None;
+        }
+        let weight = objective.scored_weight(&orient.axes);
+        if weight == Some(0.0) {
+            continue;
         }
         if !workspace.prepare(&orient.axes, region, &hull.vertices) {
             continue;
@@ -588,8 +630,11 @@ fn search_orientations(
         if basins.len() >= TOP_KEEP
             && let Some(worst) = basins.last()
         {
-            let bound = workspace.scale_bound(pairs);
-            if bound.mul_add(PRUNE_SLACK, bound) <= worst.0 {
+            let mut bound = workspace.scale_bound(pairs);
+            if let Some(weight) = weight {
+                bound *= weight;
+            }
+            if bound.mul_add(PRUNE_SLACK, bound) <= worst.key {
                 continue;
             }
         }
@@ -598,7 +643,8 @@ fn search_orientations(
             && k > 0.0
         {
             if let Some(guard) = guard {
-                if !would_enter(&basins, (k, orient.quat, center), TOP_KEEP) {
+                let candidate = OrientCandidate::new(k, weight, orient.quat, center);
+                if !would_enter(&basins, candidate, TOP_KEEP) {
                     continue;
                 }
                 let Some(verified) =
@@ -608,7 +654,8 @@ fn search_orientations(
                 };
                 (k, center) = verified;
             }
-            insert_candidate(&mut basins, (k, orient.quat, center), TOP_KEEP);
+            let candidate = OrientCandidate::new(k, weight, orient.quat, center);
+            insert_candidate(&mut basins, candidate, TOP_KEEP);
         }
     }
     Some((basins, solves))
@@ -624,7 +671,6 @@ fn polish_exact_candidates(
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
     let mesh = limits.mesh;
-    let cone = limits.cone;
     let polish_total = exact_candidates.len();
     if !on_progress(PlanProgress::Fit {
         stage: FitStage::Polish,
@@ -638,27 +684,28 @@ fn polish_exact_candidates(
     for (p_idx, (hull_idx, basins)) in exact_candidates.into_iter().enumerate() {
         let hull = &hulls[hull_idx];
         let check = Check::of(mesh, hull);
-        let mut best_fit: Option<(f64, [f64; 3], Quat)> = None;
+        let mut best_fit: Option<(f64, [f64; 3], Quat, f64)> = None;
 
-        for (k_init, q_init, t_init) in basins {
-            let (k_pol, t_pol, q_pol) = polish_orientation(
-                q_init,
-                k_init,
-                t_init,
+        for basin in basins {
+            let (k_pol, t_pol, q_pol, key_pol) = polish_orientation(
+                basin.quat,
+                basin.k,
+                basin.center,
                 &hull.vertices,
                 region,
                 workspace,
                 PoseLimits {
                     guard: check.guard(),
-                    cone,
+                    cone: limits.cone,
+                    objective: limits.objective,
                 },
             );
-            if best_fit.as_ref().is_none_or(|(bk, _, _)| k_pol > *bk) {
-                best_fit = Some((k_pol, t_pol, q_pol));
+            if best_fit.as_ref().is_none_or(|(_, _, _, bk)| key_pol > *bk) {
+                best_fit = Some((k_pol, t_pol, q_pol, key_pol));
             }
         }
 
-        if let Some((k, center_mm, best_q)) = best_fit {
+        if let Some((k, center_mm, best_q, _)) = best_fit {
             let stone_width = k * hull.width;
             if stone_width >= settings.min_width_mm {
                 let volume_mm3 = k * k * k * hull.volume;
@@ -686,48 +733,4 @@ fn polish_exact_candidates(
         }
     }
     Some(fits)
-}
-
-/// Whether two orientations lie in one basin (closer than about 15 degrees).
-fn same_basin(first: Quat, second: Quat) -> bool {
-    first.alignment(second) >= BASIN_ALIGNMENT
-}
-
-/// Whether [`insert_candidate`] would change `kept` for `candidate`: the tests it applies
-/// before it modifies anything. A candidate with a smaller scale never enters when this
-/// one does not, so the mesh check is only worth running for a candidate that passes.
-fn would_enter(kept: &[OrientCandidate], candidate: OrientCandidate, cap: usize) -> bool {
-    if kept.len() >= cap && kept.last().is_some_and(|worst| candidate.0 <= worst.0) {
-        return false;
-    }
-    !kept
-        .iter()
-        .any(|held| held.0 >= candidate.0 && same_basin(held.1, candidate.1))
-}
-
-/// Adds `candidate` to `kept`, the best orientation of each basin sorted by scale
-/// descending, holding at most `cap` basins.
-///
-/// A candidate in the basin of a held orientation that is at least as good is dropped; one
-/// that is better replaces every held orientation of its basin (a candidate between two
-/// held basins can be in both). Otherwise it takes a free slot or, when `kept` is full,
-/// the place of the worst held basin if it beats that one. The held orientations are
-/// therefore always pairwise in different basins. A candidate that does not beat the worst
-/// scale of a full `kept` never changes it.
-fn insert_candidate(kept: &mut Vec<OrientCandidate>, candidate: OrientCandidate, cap: usize) {
-    if kept.len() >= cap && kept.last().is_some_and(|worst| candidate.0 <= worst.0) {
-        return;
-    }
-    if kept
-        .iter()
-        .any(|held| held.0 >= candidate.0 && same_basin(held.1, candidate.1))
-    {
-        return;
-    }
-    kept.retain(|held| !same_basin(held.1, candidate.1));
-    if kept.len() >= cap {
-        kept.pop();
-    }
-    kept.push(candidate);
-    kept.sort_by(|item_a, item_b| item_b.0.total_cmp(&item_a.0));
 }

@@ -97,6 +97,14 @@ impl PayloadEncoder {
         }
     }
 
+    /// The length of the wire scratch buffer: the high-water mark of the payloads encoded so
+    /// far (the probe of the no-re-zeroing rule). Only the compressed encodings fill the
+    /// scratch, so the probe exists where its test does: in a test build with compression.
+    #[cfg(all(test, feature = "compression"))]
+    pub(super) const fn scratch_len(&self) -> usize {
+        self.wire.len()
+    }
+
     /// The encoding this encoder was built for (individual payloads may still go `Raw`).
     #[must_use]
     pub const fn encoding(&self) -> PayloadEncoding {

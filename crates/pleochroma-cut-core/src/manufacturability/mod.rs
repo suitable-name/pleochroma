@@ -46,6 +46,8 @@
 
 mod authored_checks;
 mod concave_checks;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod corpus_probe;
 mod mesh_checks;
 #[cfg(test)]
 mod tests;
@@ -56,6 +58,8 @@ use crate::design::Design;
 use pleochroma::geometry::meet_solver::SolvedTier;
 
 pub use authored_checks::{check_cut_order, check_gear_quantization, check_meet_name_asc_safety};
+#[cfg(test)]
+pub(crate) use concave_checks::concave_check_requests;
 pub use concave_checks::{check_concave_tools, concave_tool_warnings};
 pub use mesh_checks::{
     DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability,
@@ -72,7 +76,7 @@ pub(crate) use mesh_checks::polygon_area;
 /// only: [`crate::design::Design::tier_for_plane_index`] is the public way to
 /// use this (turning a combined-arrangement plane index into a tier index),
 /// so the raw boundaries never need to leave this crate.
-pub(crate) use mesh_checks::facet_plane_boundaries;
+pub(crate) use mesh_checks::{check_manufacturability_flat_with_schedule, facet_plane_boundaries};
 
 /// Runs every check this crate can given whatever solve state is actually
 /// available, rather than requiring a full solve up front the way
@@ -92,13 +96,25 @@ pub fn check_manufacturability_available(
     solved: Option<&[SolvedTier]>,
     min_facet_area_fraction_of_w2: f64,
 ) -> Vec<ManufacturabilityWarning> {
-    solved.map_or_else(
-        || {
-            let mut warnings = check_gear_quantization(design);
-            warnings.extend(check_cut_order(design));
-            warnings.extend(check_meet_name_asc_safety(design));
-            warnings
-        },
-        |solved| check_manufacturability(design, solved, min_facet_area_fraction_of_w2),
-    )
+    // A check that nothing stops always has an answer.
+    check_manufacturability_until(design, solved, min_facet_area_fraction_of_w2, &|| false)
+        .unwrap_or_default()
+}
+
+/// [`check_manufacturability_available`] for a worker whose answer may stop being wanted:
+/// `stopped` is asked before each solid. `None` when it said yes.
+#[must_use]
+pub fn check_manufacturability_until(
+    design: &Design,
+    solved: Option<&[SolvedTier]>,
+    min_facet_area_fraction_of_w2: f64,
+    stopped: &dyn Fn() -> bool,
+) -> Option<Vec<ManufacturabilityWarning>> {
+    let Some(solved) = solved else {
+        let mut warnings = check_gear_quantization(design);
+        warnings.extend(check_cut_order(design));
+        warnings.extend(check_meet_name_asc_safety(design));
+        return Some(warnings);
+    };
+    mesh_checks::check_until(design, solved, min_facet_area_fraction_of_w2, stopped)
 }

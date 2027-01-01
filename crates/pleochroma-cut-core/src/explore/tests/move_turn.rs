@@ -145,7 +145,7 @@ fn it_applies_where_a_tier_has_a_mirrored_pair() {
 fn it_does_not_apply_without_a_mirror() {
     let mut design = brilliant();
     design.meta.mirror = false;
-    let base = BaseAnalysis::build(&design, &diamond()).expect("the design solves");
+    let base = BaseAnalysis::build(&design, &diamond(), None).expect("the design solves");
     assert!(IndexTurn.applies(&base).is_none());
     assert_eq!(
         IndexTurn.seeds(&base, &SeedLimits::new(40)),
@@ -236,7 +236,7 @@ fn build_refuses_what_its_row_refuses() {
     }
     let mut design = brilliant();
     design.tiers[LOWER_GIRDLE].detached = vec![1.0];
-    let detached = BaseAnalysis::build(&design, &diamond()).expect("the design solves");
+    let detached = BaseAnalysis::build(&design, &diamond(), None).expect("the design solves");
     let refusal = build(&detached, &params(LOWER_GIRDLE, 1)).expect_err("detached facets");
     assert_eq!(refusal, BuildRefusal::NotApplicable);
 }

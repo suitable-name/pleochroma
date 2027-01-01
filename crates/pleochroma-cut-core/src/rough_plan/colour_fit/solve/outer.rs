@@ -37,6 +37,8 @@ use super::{
     output::{AlignmentReport, ColourFit, ModelKind, RoughnessReport},
     problem::{Normal, Problem},
 };
+use pleochroma::cast::f64_to_f32;
+
 use crate::rough_plan::{
     colour_fit::forward::{ForwardInput, ForwardRecords, SurfaceMap, trace_rig},
     locate::Rigid,
@@ -81,7 +83,7 @@ fn trace(
 /// `ln sigma` of every residual (the normalisation of the likelihood), per residual. Records
 /// that drop other pixels or carry other Monte-Carlo variances give other residual counts and
 /// other weights, and the plain total would favor the trace with fewer or noisier pixels.
-fn comparable_objective(problem: &Problem<'_>, normal: &Normal) -> f64 {
+pub(super) fn comparable_objective(problem: &Problem<'_>, normal: &Normal) -> f64 {
     (normal.cost + problem.log_sigma_sum()) / normal.n_data.max(1) as f64
 }
 
@@ -117,11 +119,7 @@ fn golden_roughness(
             stage: FitStage::Roughness,
             fraction: evaluations.len() as f32 / total as f32,
         });
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "surface roughness alpha is in 0..1; surfaces take f32"
-        )]
-        let alpha = roughness as f32;
+        let alpha = f64_to_f32(roughness);
         let surfaces = surfaces_for(alpha);
         let done = evaluations.len() as f32;
         let records = trace(
@@ -132,7 +130,10 @@ fn golden_roughness(
             &mut |share| {
                 progress(FitProgress {
                     stage: FitStage::Roughness,
-                    fraction: (done + 0.5 * share) / total as f32,
+                    fraction: {
+                        let half = 0.5 * share;
+                        (done + half) / total as f32
+                    },
                 });
             },
         )?;
@@ -157,8 +158,9 @@ fn golden_roughness(
 
     let phi = 0.618_033_988_749_894_9_f64;
     let (mut a, mut b) = (f64::from(search.min), f64::from(search.max));
-    let mut c = b - phi * (b - a);
-    let mut d = a + phi * (b - a);
+    let first_span = phi * (b - a);
+    let mut c = b - first_span;
+    let mut d = a + first_span;
     let mut fc = evaluate(c, None)?;
     let mut fd = evaluate(d, Some(fc.x.clone()))?;
     for _ in 2..total {
@@ -166,13 +168,15 @@ fn golden_roughness(
             b = d;
             d = c;
             fd = fc;
-            c = b - phi * (b - a);
+            let span = phi * (b - a);
+            c = b - span;
             fc = evaluate(c, Some(fd.x.clone()))?;
         } else {
             a = c;
             c = d;
             fc = fd;
-            d = a + phi * (b - a);
+            let span = phi * (b - a);
+            d = a + span;
             fd = evaluate(d, Some(fc.x.clone()))?;
         }
     }
@@ -209,18 +213,114 @@ struct AlignmentOutcome {
     report: AlignmentReport,
 }
 
+/// The whitened residuals of every view and pixel (`None` where a pixel is not valid).
+type Whitened = Vec<Vec<Option<[f64; 3]>>>;
+
+/// What the alignment refinement works on: the inputs, the surfaces, and the model at its
+/// parameters `x`.
+struct RefineTarget<'a> {
+    inputs: &'a FitInputs<'a>,
+    refine: &'a AlignmentRefine,
+    surfaces: &'a SurfaceMap,
+    model: &'a dyn FitModel,
+    x: &'a [f64],
+    cancel: &'a AtomicBool,
+}
+
+impl RefineTarget<'_> {
+    /// The whitened residuals of `records` at the model.
+    fn whitened(&self, records: &ForwardRecords) -> Result<Whitened, FitError> {
+        let problem = Problem::new(records, self.inputs.observed, self.inputs.config)?;
+        problem.whitened_all(self.model, self.x, self.cancel)
+    }
+
+    /// The rig traced at `rigid`.
+    fn traced(&self, rigid: Rigid) -> Result<ForwardRecords, FitError> {
+        trace(
+            &self.inputs.forward,
+            self.surfaces,
+            rigid,
+            self.cancel,
+            &mut |_| {},
+        )
+    }
+}
+
+/// The residual of a pixel, zero where it is not valid.
+fn pixel_value(map: &[Vec<Option<[f64; 3]>>], slot: usize, pixel: usize) -> [f64; 3] {
+    map[slot][pixel].unwrap_or([0.0; 3])
+}
+
+/// The pixels (view slot, index) that are valid in the base trace and in every shifted one.
+fn common_pixels(base: &Whitened, shifted: &[Whitened]) -> Vec<(usize, usize)> {
+    let mut common = Vec::new();
+    for (slot, view) in base.iter().enumerate() {
+        for (pixel, residual) in view.iter().enumerate() {
+            if residual.is_some() && shifted.iter().all(|map| map[slot][pixel].is_some()) {
+                common.push((slot, pixel));
+            }
+        }
+    }
+    common
+}
+
+/// `J^T J` (row-major 6 x 6) and `J^T r` of the forward differences `shifted` against `base` on
+/// the `common` pixels.
+fn normal_system(
+    base: &Whitened,
+    shifted: &[Whitened],
+    common: &[(usize, usize)],
+    steps: &[f64; 6],
+) -> ([f64; 36], [f64; 6]) {
+    let mut jtj = [0.0_f64; 36];
+    let mut jtr = [0.0_f64; 6];
+    for &(slot, pixel) in common {
+        let base_residual = pixel_value(base, slot, pixel);
+        for (channel, &r0) in base_residual.iter().enumerate() {
+            let mut column = [0.0_f64; 6];
+            for (k, entry) in column.iter_mut().enumerate() {
+                *entry = (pixel_value(&shifted[k], slot, pixel)[channel] - r0) / steps[k];
+            }
+            for i in 0..6 {
+                let residual_term = column[i] * r0;
+                jtr[i] += residual_term;
+                for j in 0..6 {
+                    let normal_term = column[i] * column[j];
+                    jtj[i * 6 + j] += normal_term;
+                }
+            }
+        }
+    }
+    (jtj, jtr)
+}
+
+/// The summed squared residual of the `common` pixels in `base` and in `after` (pixels that
+/// `after` lost are skipped).
+fn squared_sums(base: &Whitened, after: &Whitened, common: &[(usize, usize)]) -> (f64, f64) {
+    let (mut old, mut new) = (0.0, 0.0);
+    for &(slot, pixel) in common {
+        if after[slot][pixel].is_none() {
+            continue;
+        }
+        let before_residual = pixel_value(base, slot, pixel);
+        let after_residual = pixel_value(after, slot, pixel);
+        for (before_value, after_value) in before_residual.iter().zip(&after_residual) {
+            let old_square = before_value * before_value;
+            old += old_square;
+            let new_square = after_value * after_value;
+            new += new_square;
+        }
+    }
+    (old, new)
+}
+
 fn refine_alignment(
-    inputs: &FitInputs<'_>,
-    refine: &AlignmentRefine,
-    surfaces: &SurfaceMap,
-    model: &dyn FitModel,
+    target: &RefineTarget<'_>,
     mut records: ForwardRecords,
-    x: &[f64],
-    cancel: &AtomicBool,
     progress: &mut dyn FnMut(FitProgress),
 ) -> Result<AlignmentOutcome, FitError> {
-    let config = inputs.config;
-    let initial = inputs.forward.alignment;
+    let refine = target.refine;
+    let initial = target.inputs.forward.alignment;
     let mut alignment = initial;
     let steps = [
         refine.rotation_step_rad,
@@ -236,83 +336,40 @@ fn refine_alignment(
             stage: FitStage::Alignment,
             fraction: step as f32 / refine.steps.max(1) as f32,
         });
-        let base = {
-            let problem = Problem::new(&records, inputs.observed, config)?;
-            problem.whitened_all(model, x)?
-        };
+        let base = target.whitened(&records)?;
         let mut shifted = Vec::with_capacity(6);
-        for k in 0..6 {
-            let rigid = displaced(alignment, k, steps[k]);
-            let moved = trace(&inputs.forward, surfaces, rigid, cancel, &mut |_| {})?;
-            let problem = Problem::new(&moved, inputs.observed, config)?;
-            shifted.push(problem.whitened_all(model, x)?);
+        for (k, &amount) in steps.iter().enumerate() {
+            let moved = target.traced(displaced(alignment, k, amount))?;
+            shifted.push(target.whitened(&moved)?);
             // The base trace and the candidates take the rest of the step: 8 traces in all.
             progress(FitProgress {
                 stage: FitStage::Alignment,
                 fraction: (step as f32 + (k + 1) as f32 / 8.0) / refine.steps.max(1) as f32,
             });
         }
-        let mut common: Vec<(usize, usize)> = Vec::new();
-        for (slot, view) in base.iter().enumerate() {
-            for (p, u) in view.iter().enumerate() {
-                if u.is_some() && shifted.iter().all(|s| s[slot][p].is_some()) {
-                    common.push((slot, p));
-                }
-            }
-        }
+        let common = common_pixels(&base, &shifted);
         if common.is_empty() {
             break;
         }
-        let value =
-            |map: &[Vec<Option<[f64; 3]>>], slot: usize, p: usize| map[slot][p].unwrap_or([0.0; 3]);
-        let mut jtj = [0.0_f64; 36];
-        let mut jtr = [0.0_f64; 6];
-        for &(slot, p) in &common {
-            let r0 = value(&base, slot, p);
-            for c in 0..3 {
-                let mut col = [0.0_f64; 6];
-                for k in 0..6 {
-                    col[k] = (value(&shifted[k], slot, p)[c] - r0[c]) / steps[k];
-                }
-                for i in 0..6 {
-                    jtr[i] += col[i] * r0[c];
-                    for j in 0..6 {
-                        jtj[i * 6 + j] += col[i] * col[j];
-                    }
-                }
-            }
-        }
+        let (jtj, jtr) = normal_system(&base, &shifted, &common, &steps);
         let mut accepted = false;
         for mu in [1e-2, 1.0] {
-            let mut a = jtj;
+            let mut damped = jtj;
             for i in 0..6 {
-                a[i * 6 + i] += mu * jtj[i * 6 + i].max(1e-12) + 1e-12;
+                let damping = mu * jtj[i * 6 + i].max(1e-12);
+                damped[i * 6 + i] += damping + 1e-12;
             }
             let rhs: Vec<f64> = jtr.iter().map(|v| -v).collect();
-            let Some(delta) = solve_spd(&a, 6, &rhs) else {
+            let Some(delta) = solve_spd(&damped, 6, &rhs) else {
                 continue;
             };
             let mut candidate = alignment;
-            for k in 0..6 {
-                candidate = displaced(candidate, k, delta[k]);
+            for (k, &shift) in delta.iter().enumerate() {
+                candidate = displaced(candidate, k, shift);
             }
-            let moved = trace(&inputs.forward, surfaces, candidate, cancel, &mut |_| {})?;
-            let after = {
-                let problem = Problem::new(&moved, inputs.observed, config)?;
-                problem.whitened_all(model, x)?
-            };
-            let (mut old, mut new) = (0.0, 0.0);
-            for &(slot, p) in &common {
-                if after[slot][p].is_none() {
-                    continue;
-                }
-                for c in 0..3 {
-                    let u0 = value(&base, slot, p)[c];
-                    let u1 = value(&after, slot, p)[c];
-                    old += u0 * u0;
-                    new += u1 * u1;
-                }
-            }
+            let moved = target.traced(candidate)?;
+            let after = target.whitened(&moved)?;
+            let (old, new) = squared_sums(&base, &after, &common);
             if chi_before.is_none() {
                 chi_before = Some(old);
             }
@@ -415,9 +472,15 @@ pub fn fit_colour(
             let problem = Problem::new(&records, inputs.observed, config)?;
             fit_model(&problem, &*model, config, cancel, None)?.x
         };
-        let outcome = refine_alignment(
-            inputs, refine, &surfaces, &*model, records, &x0, cancel, progress,
-        )?;
+        let target = RefineTarget {
+            inputs,
+            refine,
+            surfaces: &surfaces,
+            model: &*model,
+            x: &x0,
+            cancel,
+        };
+        let outcome = refine_alignment(&target, records, progress)?;
         records = outcome.records;
         let starts = FitStarts {
             entries: vec![(model.kind(), x0)],

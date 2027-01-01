@@ -8,7 +8,9 @@
 use pleochroma_cut_core::{
     CutSheetRow, Design, Edit, History, PreformSpec, RemapRounding, ScheduleState, TierFrosting,
     native::design_from_str,
+    test_support::{fixture, native_text, version_lines},
 };
+use pleochroma_cut_core::design::asc_frosting_sentence;
 use pleochroma_formats::{
     asc::AscSchedule,
     gcs::{
@@ -16,10 +18,6 @@ use pleochroma_formats::{
         to_gcs_string_with_frosting,
     },
 };
-
-mod common;
-
-use common::{fixture, native_text, version_lines};
 
 fn set(design: &mut Design, index: usize, frosting: Option<TierFrosting>) -> Edit {
     design
@@ -346,6 +344,8 @@ fn a_scene_marks_exactly_the_planes_of_the_frosted_tier() {
     assert!(tier1.contains(&one[0]));
 }
 
+/// A partial arrangement is tested beyond the whole stone: the whole, its reverse and a
+/// polished design (the cut-through and tail arrangements are the next test).
 #[test]
 fn a_partial_arrangement_marks_the_same_planes_by_value() {
     let mut design = fixture();
@@ -369,6 +369,8 @@ fn a_partial_arrangement_marks_the_same_planes_by_value() {
     assert_eq!(polished.frosted_planes_in(&solved, &planes).len(), 0);
 }
 
+/// A real partial arrangement (the stone cut through a tier, and the planes without the
+/// preform and the first tier) marks only the frosted planes it holds, at their shifted places.
 #[test]
 fn a_partial_arrangement_marks_only_the_frosted_planes_it_holds() {
     let mut design = fixture();
@@ -398,8 +400,14 @@ fn a_partial_arrangement_marks_only_the_frosted_planes_it_holds() {
     assert_eq!(design.frosted_planes_in(&solved, &tail), expected);
 }
 
+/// `TierFrosting::covers_on_gear` compares modulo the gear, so the position at the
+/// gear (96) and 0 are the same facet, while neighbours stay distinct.
 #[test]
 fn the_gear_position_and_zero_are_one_facet_for_frosting() {
+    let at_zero = TierFrosting::Facets(vec![0.0]);
+    assert!(at_zero.covers_on_gear(96.0, 96.0));
+    assert!(TierFrosting::Facets(vec![96.0]).covers_on_gear(0.0, 96.0));
+    assert!(!at_zero.covers_on_gear(1.0, 96.0));
     // The fixture's gear has 16 teeth, so 16 is the position 0 (tier 1 has a facet there).
     let mut design = fixture();
     let solved = design.solve().expect("solves");
@@ -444,6 +452,27 @@ fn a_gcs_that_frosts_every_facet_singly_is_the_whole_tier() {
         design.tier_frosting(1),
         Some(&TierFrosting::Facets(vec![0.0, 8.0]))
     );
+}
+
+#[test]
+fn one_and_two_frosted_tiers_are_worded_by_one_function() {
+    let sentence = |tiers: &str| {
+        format!(
+            "The .asc format has no notation for frosting, so the {tiers} will be written \
+             polished. A Gem Cut Studio (.gcs) export or the design file keeps it."
+        )
+    };
+    assert_eq!(asc_frosting_sentence(0), None);
+    assert_eq!(asc_frosting_sentence(1), Some(sentence("1 frosted tier")));
+    assert_eq!(asc_frosting_sentence(2), Some(sentence("2 frosted tiers")));
+
+    let mut design = fixture();
+    for (count, tier) in [(0, None), (1, Some(1)), (2, Some(3))] {
+        if let Some(tier) = tier {
+            set(&mut design, tier, Some(TierFrosting::Tier));
+        }
+        assert_eq!(design.asc_frosting_note(), asc_frosting_sentence(count));
+    }
 }
 
 // ---- the cutting sheet ----

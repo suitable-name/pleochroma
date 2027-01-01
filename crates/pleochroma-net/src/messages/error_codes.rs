@@ -33,7 +33,7 @@ pub const CONNECTION_LIMIT_REACHED: u32 = 4;
 /// form it came.
 ///
 /// A `FinalImageRequest`, or a `RenderRequest` with `TransferMode::DisplayOnly`, on a plain
-/// worker; a live pass or beam tiles on a build without the feature; an RI range for another
+/// worker; a live pass on a build without the feature; an RI range for another
 /// threshold version; a job on a server without an asset cache; and the refusal of a
 /// Ray-Traced request that fails validation on a coordinator. The connection stays usable.
 pub const UNSUPPORTED_REQUEST: u32 = 5;
@@ -104,11 +104,27 @@ pub const PERMISSION_DENIED: u32 = 15;
 /// A request reached a server that has no render capacity at this moment, and the refusal is
 /// over as soon as capacity returns.
 ///
-/// A coordinator with no idle joined worker (a worker may join or finish any moment), and a
-/// library-only build or a connection paired as library-only for a render or tilt request.
+/// A coordinator with no idle joined worker (a worker may join or finish any moment), a worker
+/// whose system refuses the thread the request needs, and a library-only build or a connection
+/// paired as library-only for a render or tilt request.
 /// A viewer treats it as "try again later" and falls back to its own lane meanwhile; it is
 /// not [`VALIDATION_FAILED`], which repeats for the same request.
 pub const NO_RENDER_CAPACITY: u32 = 16;
+
+/// A request was refused because another request owns the connection right now.
+///
+/// A connection serves one request at a time; a second one that arrives before the first
+/// is answered gets this reply (it is never dropped silently). Nothing is wrong with the
+/// request itself: the client may send it again once the first one has finished, so unlike
+/// [`VALIDATION_FAILED`] it is worth retrying. The first request is not affected.
+pub const REQUEST_IN_FLIGHT: u32 = 17;
+
+/// The server could not read or write its job store.
+///
+/// For example a full disk or a damaged database under the durable jobs. It is a fault of
+/// the server, not a state conflict of the job ([`JOB_STATE`]) and not a request the client
+/// got wrong; the message is generic and the cause is only logged on the server.
+pub const JOB_STORE_FAILED: u32 = 18;
 
 #[cfg(test)]
 mod tests {
@@ -128,10 +144,17 @@ mod tests {
             .collect()
     }
 
-    /// Every code in the module has its own value.
+    /// every code in the module has its own value, and the scan misses no constant
+    /// (a `pub const` the reader cannot parse as a `u32` code fails the test, so a new
+    /// constant can not slip past the uniqueness check).
     #[test]
     fn every_code_is_unique() {
         let codes = declared_codes();
+        let declared = include_str!("error_codes.rs")
+            .lines()
+            .filter(|line| line.starts_with("pub const "))
+            .count();
+        assert_eq!(codes.len(), declared, "a `pub const` is not read as a code");
         assert!(codes.len() >= 16, "found only {} constants", codes.len());
         for (i, (name_a, a)) in codes.iter().enumerate() {
             for (name_b, b) in &codes[i + 1..] {
@@ -140,8 +163,75 @@ mod tests {
         }
     }
 
-    /// The two refusals a viewer must tell apart keep different values, and the old value
-    /// keeps meaning validation failure.
+    /// The two codes of protocol 49 keep their values and travel in every reply family that
+    /// can carry an error: the stream, the library, the admin responses and (with the
+    /// `render` feature) the job and tilt-curve replies.
+    #[test]
+    fn the_protocol_49_codes_round_trip_in_every_reply_family() {
+        use crate::{
+            admin::protocol::{AdminError, AdminPush},
+            library::LibraryResponse,
+            messages::{ErrorMsg, StreamEvent},
+        };
+
+        assert_eq!(REQUEST_IN_FLIGHT, 17);
+        assert_eq!(JOB_STORE_FAILED, 18);
+        for code in [REQUEST_IN_FLIGHT, JOB_STORE_FAILED] {
+            let error = || ErrorMsg {
+                code,
+                message: "try again".to_owned(),
+                request_id: Some(3),
+            };
+            let event = StreamEvent::Error(error());
+            let bytes = postcard::to_allocvec(&event).unwrap();
+            assert_eq!(postcard::from_bytes::<StreamEvent>(&bytes).unwrap(), event);
+
+            let library = LibraryResponse::Error(error());
+            let bytes = postcard::to_allocvec(&library).unwrap();
+            assert_eq!(
+                postcard::from_bytes::<LibraryResponse>(&bytes).unwrap(),
+                library
+            );
+
+            let admin = AdminPush::err(9, AdminError::new(code, "try again"));
+            let bytes = postcard::to_allocvec(&admin).unwrap();
+            assert_eq!(postcard::from_bytes::<AdminPush>(&bytes).unwrap(), admin);
+
+            #[cfg(feature = "render")]
+            {
+                use crate::messages::{
+                    JobResponse, PatternScoreResponse, RiRangeResponse, TiltCurvesResponse,
+                };
+                let range = RiRangeResponse::Error(error());
+                let bytes = postcard::to_allocvec(&range).unwrap();
+                assert_eq!(
+                    postcard::from_bytes::<RiRangeResponse>(&bytes).unwrap(),
+                    range
+                );
+
+                let pattern = PatternScoreResponse::Error(error());
+                let bytes = postcard::to_allocvec(&pattern).unwrap();
+                assert_eq!(
+                    postcard::from_bytes::<PatternScoreResponse>(&bytes).unwrap(),
+                    pattern
+                );
+
+                let job = JobResponse::Error(error());
+                let bytes = postcard::to_allocvec(&job).unwrap();
+                assert_eq!(postcard::from_bytes::<JobResponse>(&bytes).unwrap(), job);
+
+                let tilt = TiltCurvesResponse::Error(error());
+                let bytes = postcard::to_allocvec(&tilt).unwrap();
+                assert_eq!(
+                    postcard::from_bytes::<TiltCurvesResponse>(&bytes).unwrap(),
+                    tilt
+                );
+            }
+        }
+    }
+
+    /// the two refusals a viewer must tell apart keep different values, and code 2
+    /// means validation failure.
     #[test]
     fn no_render_capacity_is_not_a_validation_failure() {
         assert_eq!(VALIDATION_FAILED, 2);

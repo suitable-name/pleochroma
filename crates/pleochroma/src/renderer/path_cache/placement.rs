@@ -22,9 +22,32 @@ pub struct MemoryBudget {
     pub vram_reserved: u64,
     /// Available physical RAM, or `None` when it could not be read.
     pub ram_available: Option<u64>,
+    /// Whether the GPU takes its video memory from system RAM (an integrated GPU or a software
+    /// adapter): both copies of a video-memory cache then come out of one pool.
+    pub shared_memory: bool,
 }
 
 impl MemoryBudget {
+    /// The most bytes a cache placed at `placement` may hold, or `None` for a placement without a
+    /// cache.
+    ///
+    /// Video memory is limited by the smaller of the two copies' pools; on shared memory both copies
+    /// come out of the RAM, so each gets half of the usable RAM figure. System RAM is limited by
+    /// the usable RAM.
+    #[must_use]
+    pub fn usable_for(&self, placement: &Placement) -> Option<u64> {
+        match placement {
+            Placement::Vram => {
+                let vram = self.vram_usable()?;
+                let ram = self.ram_usable()?;
+                let host = if self.shared_memory { ram / 2 } else { ram };
+                Some(vram.min(host))
+            }
+            Placement::SystemRam => self.ram_usable(),
+            Placement::Off(_) => None,
+        }
+    }
+
     /// Video memory the cache may use, with the render's own buffers taken off.
     #[must_use]
     pub fn vram_usable(&self) -> Option<u64> {
@@ -86,8 +109,12 @@ pub fn sample_cost(estimate: &SizeEstimate) -> f64 {
 /// stone is traced instead.
 ///
 /// A cache pays its build only when it is kept and the same view is rendered again. The line
-/// names the dialog's keep box and the command line's flag.
-pub const ONE_SHOT_NOTE: &str = "Path cache: not used, it only pays when the cache is kept and the view is rendered again (tick the keep box under Path Cache, or pass --persist-cache)";
+/// names no control, because the desktop app and the command line both show it.
+pub const ONE_SHOT_NOTE: &str = "Path cache: not used, because it is not kept. A cache only pays when the same view is rendered again";
+
+/// Why the path cache is off under exit collection, the default estimator.
+pub const EXIT_COLLECTION_NOTE: &str =
+    "Path cache off: exit collection, the default estimator, does not use it.";
 
 /// Where the cache goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,10 +143,18 @@ pub const fn with_margin(bytes: u64) -> u64 {
 
 /// Chooses the first tier the cache fits in, with the safety margin: video memory, then system RAM.
 ///
-/// Phase A builds every tile in system RAM and the video-memory tier uploads a second copy, so a
-/// cache is placed in video memory only if its host copy also fits the usable RAM (when the RAM is
-/// known). A cache that needs exactly the usable bytes fits. An estimate of 0 bytes means there is
-/// no stone and gives [`OffReason::NothingToCache`]. Never fails.
+/// Phase A builds every tile in system RAM and the video-memory tier uploads a second copy. The
+/// rules:
+///
+/// - Video memory needs the video figure to fit and the host copy to fit the usable RAM. Unknown
+///   RAM never gives the video tier: the host copy cannot be judged, so the result is
+///   [`OffReason::MemoryUnknown`].
+/// - On shared memory (an integrated GPU) both copies come out of the one RAM pool, so the video
+///   tier needs twice the bytes there; with room for one copy only the cache goes to system RAM.
+/// - System RAM needs the usable RAM to hold one copy.
+///
+/// A cache that needs exactly the usable bytes fits. An estimate of 0 bytes means there is no stone
+/// and gives [`OffReason::NothingToCache`]. Never fails.
 #[must_use]
 pub fn choose_placement(estimate_bytes: u64, budget: &MemoryBudget) -> Placement {
     if estimate_bytes == 0 {
@@ -129,11 +164,19 @@ pub fn choose_placement(estimate_bytes: u64, budget: &MemoryBudget) -> Placement
     let (vram, ram) = (budget.vram_usable(), budget.ram_usable());
     let video_fits = vram.is_some_and(|usable| required <= usable);
     let system_fits = ram.is_some_and(|usable| required <= usable);
-    if video_fits && (system_fits || ram.is_none()) {
+    let host_copies_fit = if budget.shared_memory {
+        ram.is_some_and(|usable| required.saturating_mul(2) <= usable)
+    } else {
+        system_fits
+    };
+    if video_fits && host_copies_fit {
         return Placement::Vram;
     }
     if system_fits {
         return Placement::SystemRam;
+    }
+    if video_fits && ram.is_none() {
+        return Placement::Off(OffReason::MemoryUnknown);
     }
     // A cache that fits video memory but not the RAM that builds it is limited by the RAM.
     let best = if video_fits { ram } else { vram.max(ram) };
@@ -214,24 +257,14 @@ pub fn plan(estimate: &SizeEstimate, budget: &MemoryBudget) -> (Placement, Strin
 }
 
 /// A count, rounded to a whole number and clamped to the `u32` range.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is clamped to the u32 range first"
-)]
 fn records_rounded(records: f64) -> u32 {
     if records.is_nan() {
         return 0;
     }
-    records.round().clamp(0.0, f64::from(u32::MAX)) as u32
+    crate::cast::f64_to_u32(records.round().clamp(0.0, f64::from(u32::MAX)))
 }
 
 /// A share as thousandths, rounded and clamped at zero.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the share is in [0, 1] (clamped), so the thousandths fit easily"
-)]
 fn to_milli(share: f64) -> u64 {
-    (share.clamp(0.0, 1.0) * 1000.0).round() as u64
+    crate::cast::f64_to_u64((share.clamp(0.0, 1.0) * 1000.0).round())
 }

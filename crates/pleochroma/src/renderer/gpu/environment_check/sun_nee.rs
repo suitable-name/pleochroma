@@ -16,9 +16,13 @@ use glam::Vec3;
 
 use crate::{
     optics::raytracer::{
-        sun_nee_reference_factor, sun_nee_reference_pdf, sun_nee_reference_sample,
+        sun_nee_reference_effective_mis, sun_nee_reference_factor, sun_nee_reference_pdf,
+        sun_nee_reference_sample,
     },
-    renderer::gpu::compute,
+    renderer::gpu::{
+        compute,
+        self_check_error::{InCheck, SelfCheck},
+    },
 };
 
 use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult};
@@ -48,12 +52,25 @@ pub const SUN_NEE_ULP_BUDGET: u32 = 256;
 /// a few `1e-8` that is not a ULP-meaningful disagreement.
 pub const SUN_NEE_ABS_FLOOR: f32 = 1e-6;
 
-/// Builds the sun NEE cases: four poses, a spread of draws (the radial coordinate stays
+/// Builds the sun NEE cases: seven poses, a spread of draws (the radial coordinate stays
 /// at or below 0.9 so a draw never sits on the disc edge) and probes inside and outside the
 /// disc.
+///
+/// The last three poses put the key on the horizon fade of `sun_radiance_factor`: the key
+/// height `sin(pitch)` is exactly 0 (the disc is off), below 0 (off), and 0.025 inside the ramp
+/// `(0, 0.05)` (a partial factor), so a WGSL factor with a hard step at the horizon differs
+/// from the CPU there.
 #[must_use]
 pub fn build_sun_nee_cases() -> Vec<SunNeeCase> {
-    let poses = [(0.3f32, 0.6f32), (0.85, 0.95), (-0.5, 1.2), (0.0, 1.5)];
+    let poses = [
+        (0.3f32, 0.6f32),
+        (0.85, 0.95),
+        (-0.5, 1.2),
+        (0.0, 1.5),
+        (0.3, 0.0),
+        (0.3, -0.3),
+        (0.3, 0.025),
+    ];
     let u0s = [0.0f32, 0.05, 0.25, 0.5, 0.75, 0.9];
     let u1s = [0.0f32, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9];
     let probe_degrees = [0.0f32, 0.1, 0.2, 0.35, 0.6, 3.0, 90.0, 180.0];
@@ -83,12 +100,18 @@ pub fn build_sun_nee_cases() -> Vec<SunNeeCase> {
 
 /// Runs the sun NEE ULP-budget self-test against a live GPU.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc
-/// comment for the same rationale).
-#[must_use]
-pub fn run_sun_nee(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<SunNeeCase> {
+/// On `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc comment for the
+/// same rationale).
+pub fn run_sun_nee(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<SunNeeCase>> {
     let cases = build_sun_nee_cases();
     let total = cases.len();
 
@@ -121,15 +144,19 @@ pub fn run_sun_nee(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Sun
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 8);
+    )
+    .in_check("environment_check::sun_nee")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total * 8, "environment_check::sun_nee")?;
 
     let mut acc = UlpAccumulator::new("daylight_sun_nee", SUN_NEE_ULP_BUDGET, SUN_NEE_ABS_FLOOR);
     for (idx, case) in cases.iter().enumerate() {
-        let key_dir =
-            crate::optics::studio_rig::StudioRig::new(case.key_yaw, case.key_pitch).key_dir;
+        let rig = crate::optics::studio_rig::StudioRig::new(case.key_yaw, case.key_pitch);
+        let key_dir = rig.key_dir;
         let (dir, pdf) = sun_nee_reference_sample(key_dir, case.u0, case.u1);
-        let probe_pdf = sun_nee_reference_pdf(key_dir, Vec3::from_array(case.probe));
+        let probe = Vec3::from_array(case.probe).normalize();
+        let probe_pdf = sun_nee_reference_pdf(key_dir, probe);
+        let effective_mis = sun_nee_reference_effective_mis(&rig, probe, 0.25);
         let factor = sun_nee_reference_factor(key_dir);
         let gpu = &gpu_out[idx * 8..idx * 8 + 8];
         acc.record(case, "dir.x", dir.x, gpu[0]);
@@ -138,6 +165,12 @@ pub fn run_sun_nee(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Sun
         acc.record(case, "pdf at the draw", pdf, gpu[3]);
         acc.record(case, "pdf at the probe", probe_pdf, gpu[4]);
         acc.record(case, "sun factor", factor, gpu[5]);
+        acc.record(
+            case,
+            "effective MIS weight at the probe",
+            effective_mis,
+            gpu[6],
+        );
     }
-    acc.finish()
+    Ok(acc.finish())
 }

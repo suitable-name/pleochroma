@@ -16,9 +16,9 @@
 //!
 //! The pose is applied after validation, wherever a request owns its scene and is about to trace
 //! it: the stream tracer jobs (a plain worker's request and a coordinator's own lane), batch
-//! items, live passes, beam tiles, queued jobs and the `render` command. A coordinator forwards
+//! items, live passes, queued jobs and the `render` command. A coordinator forwards
 //! the scene as received (a joined worker poses it itself, and the inclusions would not survive a
-//! second trip over the wire), and tilt requests ignore the pose ([`clear_pose`]).
+//! second trip over the wire), and tilt requests never read it (the curves are a property of the stone as designed).
 
 use pleochroma::{
     optics::raytracer::{FacetFinish, surface::ScratchBasis},
@@ -80,23 +80,5 @@ pub fn posed_scene(scene: &SceneState) -> Cow<'_, SceneState> {
     Cow::Owned(posed)
 }
 
-/// Clears the pose of `scene`: the stone is the one as designed. Tilt requests (the tilt curves
-/// are a property of the design) call it next to the other view-only features they drop.
-pub const fn clear_pose(scene: &mut SceneState) {
-    scene.stone_pose = [0.0, 0.0, 0.0];
-}
-
-/// `scene` with its pose cleared: borrowed when it carries none.
-#[must_use]
-pub fn without_pose(scene: &SceneState) -> Cow<'_, SceneState> {
-    if scene.stone_pose == [0.0, 0.0, 0.0] {
-        return Cow::Borrowed(scene);
-    }
-    let mut cleared = scene.clone();
-    clear_pose(&mut cleared);
-    Cow::Owned(cleared)
-}
-
 #[cfg(test)]
-#[path = "pose_tests.rs"]
 mod tests;

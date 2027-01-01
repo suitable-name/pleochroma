@@ -65,7 +65,10 @@ export global ViewportModel {
     in property <float> depth-deg: 0.0;
     in property <length> index-len: 0px;
     in property <float> index-deg: 0.0;
-    // A tier with no index positions has no index handle.
+    // Only the handles that can be dragged in this view are drawn: a facet seen head on has
+    // no depth handle, a tier with no index positions no index handle.
+    in property <bool> angle-visible: true;
+    in property <bool> depth-visible: true;
     in property <bool> index-visible: true;
     // The handle being dragged: -1 none, 0 angle, 1 depth, 2 index.
     in property <int> active-handle: -1;

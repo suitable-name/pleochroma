@@ -10,7 +10,9 @@
 //!
 //! A piece the table values `-inf` (outside the rough, or too small for a stone) is unusable,
 //! as in the free DP. Reconstruction builds the tree with the same leaves; the layout is then
-//! built by `layout_from_tree_shaped`, whose compaction can only lower the stone count.
+//! built by `layout_from_tree_shaped`. Its compaction merges a piece without a stone into a
+//! neighbour, and two leading empty pieces merge into one that can hold a stone, so the built
+//! stone count can differ from the piece count and even pass the cap.
 //!
 //! The budget counts the pieces of a tree, not the stones built from it. They differ only when
 //! the fitter leaves a piece without a stone that the table valued (a mesh rough's solver is a

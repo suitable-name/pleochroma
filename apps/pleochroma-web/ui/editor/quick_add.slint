@@ -75,16 +75,19 @@ export component QuickAdd inherits Rectangle {
             angle-field := MiniField {
                 width: 56px;
                 placeholder-text: "angle\u{b0}";
+                accessible-label: "Quick Add Angle";
                 accepted => { root.submit(); }
             }
             name-field := MiniField {
                 horizontal-stretch: 1;
                 placeholder-text: "Name (blank: auto)";
+                accessible-label: "Quick Add Name";
                 accepted => { root.submit(); }
             }
             indices-field := MiniField {
                 horizontal-stretch: 1;
                 placeholder-text: "Indices, e.g. 6 x8 or 0:12:96";
+                accessible-label: "Quick Add Indices";
                 accepted => { root.submit(); }
             }
         }
@@ -95,11 +98,13 @@ export component QuickAdd inherits Rectangle {
                 width: 120px;
                 height: 24px;
                 model: root.meets-options;
+                accessible-label: "Quick Add Meet";
                 current-index: 0;
             }
             meets-field := MiniField {
                 horizontal-stretch: 1;
                 enabled: kind-combo.current-index != 0;
+                accessible-label: "Quick Add Meet Value";
                 placeholder-text: kind-combo.current-index == 1 ? "facet names, e.g. C1/C2" : (kind-combo.current-index == 2 ? "scale value, e.g. 0.32" : "(the solver decides)");
                 accepted => { root.submit(); }
             }

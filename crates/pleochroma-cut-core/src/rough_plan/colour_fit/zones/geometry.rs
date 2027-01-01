@@ -1,7 +1,7 @@
 //! Small deterministic numerics shared by the zone modules.
 //!
 //! A Jacobi eigen solver for symmetric 3 x 3 matrices, a dense linear solver, a damped
-//! Gauss-Newton driver with finite differences, and the axis reference frame of the zone shapes.
+//! Gauss-Newton driver with finite differences.
 //!
 //! Everything is a fixed sequence of arithmetic on `f64`: no randomness, no hashed collections,
 //! fixed sweep and iteration caps.
@@ -15,67 +15,85 @@ use glam::DVec3;
 /// Returns the eigenvalues in ascending order and the matching unit eigenvectors, each with its
 /// largest component made positive (a deterministic sign). Converges quadratically; the cap of
 /// 32 sweeps is never reached for a finite matrix.
-pub(super) fn sym_eigen3(m: [[f64; 3]; 3]) -> ([f64; 3], [DVec3; 3]) {
-    let mut a = m;
-    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let scale = (a[0][0].abs() + a[1][1].abs() + a[2][2].abs()).max(1e-300);
+pub(super) fn sym_eigen3(matrix: [[f64; 3]; 3]) -> ([f64; 3], [DVec3; 3]) {
+    let mut work = matrix;
+    let mut rotations = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let scale = (work[0][0].abs() + work[1][1].abs() + work[2][2].abs()).max(1e-300);
     for _sweep in 0..32 {
-        let off = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
+        // Each square is a named product: the sums stay plain adds, as they always were.
+        let (sq01, sq02, sq12) = (
+            work[0][1] * work[0][1],
+            work[0][2] * work[0][2],
+            work[1][2] * work[1][2],
+        );
+        let off = sq01 + sq02 + sq12;
         if off <= 1e-30 * scale * scale {
             break;
         }
         for (p, q) in [(0_usize, 1_usize), (0, 2), (1, 2)] {
-            if a[p][q] == 0.0 {
+            if work[p][q] == 0.0 {
                 continue;
             }
-            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let theta = (work[q][q] - work[p][p]) / (2.0 * work[p][q]);
             let sign = if theta >= 0.0 { 1.0 } else { -1.0 };
-            let t = sign / (theta.abs() + theta.mul_add(theta, 1.0).sqrt());
-            let c = 1.0 / t.mul_add(t, 1.0).sqrt();
-            let s = t * c;
-            let app = a[p][p];
-            let aqq = a[q][q];
-            let apq = a[p][q];
-            a[p][p] = app - t * apq;
-            a[q][q] = aqq + t * apq;
-            a[p][q] = 0.0;
-            a[q][p] = 0.0;
-            for k in 0..3 {
-                if k != p && k != q {
-                    let akp = a[k][p];
-                    let akq = a[k][q];
-                    a[k][p] = c * akp - s * akq;
-                    a[p][k] = a[k][p];
-                    a[k][q] = s * akp + c * akq;
-                    a[q][k] = a[k][q];
+            let tangent = sign / (theta.abs() + theta.mul_add(theta, 1.0).sqrt());
+            let cosine = 1.0 / tangent.mul_add(tangent, 1.0).sqrt();
+            let sine = tangent * cosine;
+            let app = work[p][p];
+            let aqq = work[q][q];
+            let apq = work[p][q];
+            let shift = tangent * apq;
+            work[p][p] = app - shift;
+            work[q][q] = aqq + shift;
+            work[p][q] = 0.0;
+            work[q][p] = 0.0;
+            for other in 0..3 {
+                if other != p && other != q {
+                    let entry_p = work[other][p];
+                    let entry_q = work[other][q];
+                    let (cos_p, sin_q) = (cosine * entry_p, sine * entry_q);
+                    let (sin_p, cos_q) = (sine * entry_p, cosine * entry_q);
+                    work[other][p] = cos_p - sin_q;
+                    work[p][other] = work[other][p];
+                    work[other][q] = sin_p + cos_q;
+                    work[q][other] = work[other][q];
                 }
             }
-            for row in &mut v {
-                let vp = row[p];
-                let vq = row[q];
-                row[p] = c * vp - s * vq;
-                row[q] = s * vp + c * vq;
+            for row in &mut rotations {
+                let row_p = row[p];
+                let row_q = row[q];
+                let (cos_p, sin_q) = (cosine * row_p, sine * row_q);
+                let (sin_p, cos_q) = (sine * row_p, cosine * row_q);
+                row[p] = cos_p - sin_q;
+                row[q] = sin_p + cos_q;
             }
         }
     }
-    let values = [a[0][0], a[1][1], a[2][2]];
+    let values = [work[0][0], work[1][1], work[2][2]];
     let mut order = [0_usize, 1, 2];
     order.sort_by(|&i, &j| values[i].total_cmp(&values[j]).then(i.cmp(&j)));
-    let vectors = order.map(|i| canonical_dir(DVec3::new(v[0][i], v[1][i], v[2][i])));
+    let vectors = order.map(|i| {
+        canonical_dir(DVec3::new(
+            rotations[0][i],
+            rotations[1][i],
+            rotations[2][i],
+        ))
+    });
     (order.map(|i| values[i]), vectors)
 }
 
-/// `v` or `-v`, whichever has its largest-magnitude component positive (ties: the first axis).
-pub(super) fn canonical_dir(v: DVec3) -> DVec3 {
-    let a = v.abs();
-    let k = if a.x >= a.y && a.x >= a.z {
+/// `dir` or `-dir`, whichever has its largest-magnitude component positive (ties: the first
+/// axis).
+pub(super) fn canonical_dir(dir: DVec3) -> DVec3 {
+    let magnitude = dir.abs();
+    let largest = if magnitude.x >= magnitude.y && magnitude.x >= magnitude.z {
         0
-    } else if a.y >= a.z {
+    } else if magnitude.y >= magnitude.z {
         1
     } else {
         2
     };
-    if v[k] < 0.0 { -v } else { v }
+    if dir[largest] < 0.0 { -dir } else { dir }
 }
 
 /// The mean of the points (in order).
@@ -94,7 +112,8 @@ pub(super) fn scatter(points: &[DVec3], c: DVec3) -> [[f64; 3]; 3] {
         let d = (*p - c).to_array();
         for i in 0..3 {
             for j in 0..3 {
-                m[i][j] += d[i] * d[j];
+                let product = d[i] * d[j];
+                m[i][j] += product;
             }
         }
     }
@@ -173,15 +192,18 @@ pub(super) fn solve_linear(n: usize, a: &mut [f64], b: &mut [f64]) -> bool {
                 continue;
             }
             for k in col..n {
-                a[row * n + k] -= f * a[col * n + k];
+                let scaled = f * a[col * n + k];
+                a[row * n + k] -= scaled;
             }
-            b[row] -= f * b[col];
+            let scaled_rhs = f * b[col];
+            b[row] -= scaled_rhs;
         }
     }
     for col in (0..n).rev() {
         let mut s = b[col];
         for k in (col + 1)..n {
-            s -= a[col * n + k] * b[k];
+            let term = a[col * n + k] * b[k];
+            s -= term;
         }
         b[col] = s / a[col * n + col];
     }
@@ -189,17 +211,9 @@ pub(super) fn solve_linear(n: usize, a: &mut [f64], b: &mut [f64]) -> bool {
 }
 
 /// The result of [`least_squares`].
-#[allow(
-    dead_code,
-    reason = "`cost` and `iterations` are diagnostic fields that no caller reads; `x` and `converged` are read"
-)]
 pub(super) struct Lsq {
     /// The final parameters.
     pub x: Vec<f64>,
-    /// The final sum of squared residuals.
-    pub cost: f64,
-    /// Iterations used.
-    pub iterations: usize,
     /// Whether the iteration stopped on its tolerance (as opposed to the iteration cap).
     pub converged: bool,
 }
@@ -252,9 +266,11 @@ pub(super) fn least_squares(
         for i in 0..n_res {
             let row = &jac[i * n..(i + 1) * n];
             for a in 0..n {
-                jtr[a] += row[a] * r[i];
+                let gradient_term = row[a] * r[i];
+                jtr[a] += gradient_term;
                 for b in 0..n {
-                    jtj[a * n + b] += row[a] * row[b];
+                    let product = row[a] * row[b];
+                    jtj[a * n + b] += product;
                 }
             }
         }
@@ -262,7 +278,8 @@ pub(super) fn least_squares(
         for _ in 0..12 {
             let mut m = jtj.clone();
             for a in 0..n {
-                m[a * n + a] += lambda * jtj[a * n + a].max(1e-12);
+                let damping = lambda * jtj[a * n + a].max(1e-12);
+                m[a * n + a] += damping;
             }
             let mut delta: Vec<f64> = jtr.iter().map(|v| -v).collect();
             if !solve_linear(n, &mut m, &mut delta) {
@@ -295,25 +312,7 @@ pub(super) fn least_squares(
             break;
         }
     }
-    Lsq {
-        x,
-        cost,
-        iterations,
-        converged,
-    }
-}
-
-/// The reference directions `(u, v)` of an axis, exactly the rule of the zone kernels: the world
-/// X axis (Y when `|axis.x| > 0.9`) minus its component along the axis, normalised, then
-/// `v = axis x u`. Angles and prism phases are measured from `u` towards `v`.
-pub(super) fn axis_reference(axis_dir: DVec3) -> (DVec3, DVec3) {
-    let seed = if axis_dir.x.abs() > 0.9 {
-        DVec3::Y
-    } else {
-        DVec3::X
-    };
-    let u = (seed - axis_dir * seed.dot(axis_dir)).normalize();
-    (u, axis_dir.cross(u))
+    Lsq { x, converged }
 }
 
 /// The side normals of a regular polygon: `cos(a_k) e1 + sin(a_k) e2` with

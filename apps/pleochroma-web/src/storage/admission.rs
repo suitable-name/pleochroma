@@ -15,6 +15,7 @@ use pleochroma_web_core::gpu_admission::probing_keys;
 pub use pleochroma_web_core::gpu_admission::{AdmissionRecord, AdmissionState};
 
 use super::{keys, small_get, small_remove, small_set};
+use crate::platform::{Area, small};
 
 /// Normalizes `adapter_or_key` into a full storage key. A value that already has the
 /// admission key prefix is kept; anything else is treated as an adapter name.
@@ -71,31 +72,21 @@ pub fn forget(adapter_or_key: &str) {
 #[must_use]
 pub fn all_probing() -> Vec<String> {
     let mut found = Vec::new();
-    if let Some(window) = web_sys::window() {
-        if let Ok(Some(storage)) = window.local_storage() {
-            found.extend(scan_storage_for_probing(&storage));
-        }
-        if let Ok(Some(storage)) = window.session_storage() {
-            found.extend(scan_storage_for_probing(&storage));
-        }
-    }
+    found.extend(scan_storage_for_probing(Area::Local));
+    found.extend(scan_storage_for_probing(Area::Session));
     found.sort();
     found.dedup();
     found
 }
 
-/// The probing admission keys of one `web_sys::Storage`.
-fn scan_storage_for_probing(storage: &web_sys::Storage) -> Vec<String> {
-    let Ok(len) = storage.length() else {
-        return Vec::new();
-    };
-    let mut entries: Vec<(String, String)> = Vec::new();
-    for i in 0..len {
-        if let Ok(Some(key)) = storage.key(i)
-            && let Ok(Some(value)) = storage.get_item(&key)
-        {
-            entries.push((key, value));
-        }
-    }
+/// The probing admission keys of one small store.
+fn scan_storage_for_probing(area: Area) -> Vec<String> {
+    let entries: Vec<(String, String)> = small::keys(area)
+        .into_iter()
+        .filter_map(|key| {
+            let value = small::get(area, &key)?;
+            Some((key, value))
+        })
+        .collect();
     probing_keys(entries.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }

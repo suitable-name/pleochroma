@@ -13,13 +13,23 @@ keywords = ["gemstone", "rendering", "queue", "cli"]
 categories = ["rendering"]
 publish = { workspace = true }
 
+[features]
+default = ["files"]
+# The job file: its types, codec, edits and the script writer. Without it the crate has no
+# dependency and holds only the state, order, run, name and row rules, which the browser app
+# uses.
+files = ["dep:pleochroma", "dep:pleochroma-net", "dep:serde", "dep:serde_json"]
+
 [dependencies]
 # `SceneState`: the fully resolved scene a job freezes (material, planes, lighting, camera).
-pleochroma-net = { workspace = true, features = ["render"] }
-pleochroma = { workspace = true, features = ["serde"] }
-serde = { workspace = true }
-serde_json = { workspace = true }
+pleochroma-net = { workspace = true, features = ["render"], optional = true }
+pleochroma = { workspace = true, features = ["serde"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
+[dev-dependencies]
+# The source-tree rules that `tests/rules.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
 
 [lints]
 workspace = true

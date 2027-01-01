@@ -12,10 +12,16 @@
 //! this crate does not own, so callers wrap the call in the same guard they use elsewhere.
 
 use super::{
-    DesignFileKind, ImportedAsc, build_import, design_file_to_asc_text, import_asc_bytes_noted,
-    import_native_design, is_native_design_name, native_design::apply_beside_design_file,
+    ConvertError, DesignFileKind, ImportError, ImportedAsc, build_import, design_file_to_asc_text,
+    import_asc_bytes_noted, import_native_design, is_native_design_name,
+    native_design::apply_beside_design_file,
 };
 use crate::model::{detail::FacetingDiagramDetail, file::AttachedFile};
+use pleochroma_formats::native::design::MAX_DESIGN_TEXT_BYTES;
+
+/// The largest `.asc`, `.gem` or `.gcs` file that is read: 16 MiB. A schedule is a few
+/// kilobytes; the limit only stops a wrong file from being read into memory.
+pub const MAX_SCHEDULE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// What kind of design file a picked file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +51,15 @@ impl ImportKind {
         }
     }
 
+    /// The longest file of this kind that is read, in bytes.
+    #[must_use]
+    pub const fn size_limit(self) -> u64 {
+        match self {
+            Self::Design => MAX_DESIGN_TEXT_BYTES,
+            Self::Asc | Self::Gem | Self::Gcs => MAX_SCHEDULE_FILE_BYTES,
+        }
+    }
+
     /// The conversion this kind needs to become `.asc`; `None` for a kind read directly.
     const fn foreign(self) -> Option<DesignFileKind> {
         match self {
@@ -68,13 +83,65 @@ pub enum ImportStage {
     ConvertedSchedule,
 }
 
+/// The typed error a failed [`import_bytes`] step ended in, so a caller can match on it
+/// instead of on the message text.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ImportCause {
+    /// A design file or an `.asc` text did not read (stages `Design`, `Asc` and
+    /// `ConvertedSchedule`).
+    Import(ImportError),
+    /// A `.gem` or `.gcs` did not convert to `.asc` (stage `Convert`).
+    Convert(ConvertError),
+}
+
+impl From<ImportError> for ImportCause {
+    fn from(error: ImportError) -> Self {
+        Self::Import(error)
+    }
+}
+
+impl From<ConvertError> for ImportCause {
+    fn from(error: ConvertError) -> Self {
+        Self::Convert(error)
+    }
+}
+
 /// A file [`import_bytes`] could not read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// It reads as the reader's own message ([`Display`](std::fmt::Display)); the typed error is
+/// its [`cause`](Self::cause) and its [`source`](std::error::Error::source).
+#[derive(Debug)]
 pub struct ImportFailure {
     /// The step that failed.
     pub stage: ImportStage,
     /// The reader's own message, without the file name.
     pub message: String,
+    cause: ImportCause,
+}
+
+impl ImportFailure {
+    /// The typed error of the step that failed.
+    #[must_use]
+    pub const fn cause(&self) -> &ImportCause {
+        &self.cause
+    }
+
+    /// The failure as a sentence for the person who picked the file.
+    ///
+    /// It starts in lower case, to follow a file name.
+    #[must_use]
+    pub fn sentence(&self) -> String {
+        let message = &self.message;
+        match self.stage {
+            ImportStage::Design => format!("this design file cannot be read: {message}"),
+            ImportStage::Asc => format!("this .asc file cannot be read: {message}"),
+            ImportStage::Convert => format!("this file cannot be converted: {message}"),
+            ImportStage::ConvertedSchedule => {
+                format!("the converted design cannot be read: {message}")
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for ImportFailure {
@@ -83,7 +150,47 @@ impl std::fmt::Display for ImportFailure {
     }
 }
 
-impl std::error::Error for ImportFailure {}
+impl std::error::Error for ImportFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.cause {
+            ImportCause::Import(error) => Some(error),
+            ImportCause::Convert(error) => Some(error),
+        }
+    }
+}
+
+/// The [`ImportFailure`] of a reader's `error` at `stage`: its message is the error's text.
+fn failure<E: std::fmt::Display + Into<ImportCause>>(
+    stage: ImportStage,
+) -> impl FnOnce(E) -> ImportFailure {
+    move |error| ImportFailure {
+        stage,
+        message: error.to_string(),
+        cause: error.into(),
+    }
+}
+
+/// What a measure hook of [`import_bytes`] hands back.
+///
+/// That is nothing (`()`, a hook that cannot fail) or a `Result<(), String>` whose `Err`
+/// sentence becomes a warning of the file, so a parse failure inside a measuring step reaches
+/// the caller's import summary instead of only a log.
+pub trait MeasureReport {
+    /// The warning this outcome stands for, if any.
+    fn into_warning(self) -> Option<String>;
+}
+
+impl MeasureReport for () {
+    fn into_warning(self) -> Option<String> {
+        None
+    }
+}
+
+impl MeasureReport for Result<(), String> {
+    fn into_warning(self) -> Option<String> {
+        self.err()
+    }
+}
 
 /// One file read: the parsed design and what the converter noted about it.
 pub struct ImportedBytes {
@@ -122,50 +229,55 @@ pub struct ImportedBytes {
 /// design file beside it already attached and read; for a `.gem` or `.gcs`, before any
 /// attachment is added or renamed); `after_attach` runs last, when the attachments are as they
 /// will be stored. A caller measures in the one that matches where its geometry reads from (the
-/// angle table: either; the stored design file: `after_attach`).
+/// angle table: either; the stored design file: `after_attach`). A hook returns `()` or a
+/// `Result<(), String>` ([`MeasureReport`]); an `Err` is added to [`ImportedBytes::warnings`].
 ///
 /// # Errors
 ///
 /// An [`ImportFailure`] naming the step that failed and the reader's own message.
-pub fn import_bytes(
+pub fn import_bytes<A, B>(
     file_name: &str,
     kind: ImportKind,
     bytes: &[u8],
     design_file: Option<(&str, &[u8])>,
-    after_parse: impl FnOnce(&mut FacetingDiagramDetail),
-    after_attach: impl FnOnce(&mut FacetingDiagramDetail),
-) -> Result<ImportedBytes, ImportFailure> {
-    let fail = |stage: ImportStage| move |message: String| ImportFailure { stage, message };
+    after_parse: impl FnOnce(&mut FacetingDiagramDetail) -> A,
+    after_attach: impl FnOnce(&mut FacetingDiagramDetail) -> B,
+) -> Result<ImportedBytes, ImportFailure>
+where
+    A: MeasureReport,
+    B: MeasureReport,
+{
     let Some(foreign) = kind.foreign() else {
         let (mut parsed, warnings) = if kind == ImportKind::Design {
             let parsed =
-                import_native_design(file_name, bytes).map_err(fail(ImportStage::Design))?;
+                import_native_design(file_name, bytes).map_err(failure(ImportStage::Design))?;
             (parsed, Vec::new())
         } else {
             let (mut parsed, warnings) = import_asc_bytes_noted(file_name, bytes, design_file)
-                .map_err(fail(ImportStage::Asc))?;
+                .map_err(failure(ImportStage::Asc))?;
             // The design file is already attached; a readable one also states the row's meta
             // and extras, an unreadable one sets nothing.
-            if let Some((_, design_bytes)) = design_file {
-                apply_beside_design_file(&mut parsed, design_bytes);
+            if let Some((design_name, design_bytes)) = design_file {
+                apply_beside_design_file(&mut parsed, design_name, design_bytes);
             }
             (parsed, warnings)
         };
-        after_parse(&mut parsed.detail);
-        after_attach(&mut parsed.detail);
+        let mut warnings = warnings;
+        warnings.extend(after_parse(&mut parsed.detail).into_warning());
+        warnings.extend(after_attach(&mut parsed.detail).into_warning());
         return Ok(ImportedBytes { parsed, warnings });
     };
 
-    let converted =
-        design_file_to_asc_text(file_name, foreign, bytes).map_err(fail(ImportStage::Convert))?;
+    let converted = design_file_to_asc_text(file_name, foreign, bytes)
+        .map_err(failure(ImportStage::Convert))?;
     let (mut parsed, schedule_warnings) = build_import(
         file_name,
         &converted.asc_text,
         converted.asc_text.as_bytes(),
         None,
     )
-    .map_err(fail(ImportStage::ConvertedSchedule))?;
-    after_parse(&mut parsed.detail);
+    .map_err(failure(ImportStage::ConvertedSchedule))?;
+    let parse_warning = after_parse(&mut parsed.detail).into_warning();
     // `.asc` has no notation for frosting, so what a `.gcs` states is stored with the row. A
     // `.gem` states none, and leaves the row's own alone.
     let mut parsed = if kind == ImportKind::Gcs {
@@ -190,7 +302,7 @@ pub fn import_bytes(
             url: String::new(),
             content: content.to_vec(),
         });
-        apply_beside_design_file(&mut parsed, content);
+        apply_beside_design_file(&mut parsed, name, content);
     }
     if kind == ImportKind::Gem {
         parsed.detail.gem_file = Some(file_name.to_owned());
@@ -200,9 +312,11 @@ pub fn import_bytes(
             .trim_end_matches(".asc")
             .clone_into(&mut parsed.entry.title);
     }
-    after_attach(&mut parsed.detail);
+    let attach_warning = after_attach(&mut parsed.detail).into_warning();
     let mut warnings = converted.warnings;
     warnings.extend(schedule_warnings);
+    warnings.extend(parse_warning);
+    warnings.extend(attach_warning);
     Ok(ImportedBytes { parsed, warnings })
 }
 
@@ -222,6 +336,38 @@ mod tests {
         assert_eq!(ImportKind::from_file_name("noextension"), ImportKind::Asc);
     }
 
+    #[test]
+    fn every_design_file_the_app_can_write_can_be_read() {
+        assert_eq!(ImportKind::Design.size_limit(), MAX_DESIGN_TEXT_BYTES);
+        for kind in [ImportKind::Asc, ImportKind::Gem, ImportKind::Gcs] {
+            assert_eq!(kind.size_limit(), 16 * 1024 * 1024, "{kind:?}");
+        }
+    }
+
+    /// Pins the sentence of each stage of a failed import.
+    #[test]
+    fn each_stage_of_a_failed_import_has_its_sentence() {
+        let mut failed = import_bytes("bad.asc", ImportKind::Asc, b"nope", None, |_| {}, |_| {})
+            .err()
+            .expect("no design");
+        "x".clone_into(&mut failed.message);
+        for (stage, said) in [
+            (ImportStage::Design, "this design file cannot be read: x"),
+            (ImportStage::Asc, "this .asc file cannot be read: x"),
+            (ImportStage::Convert, "this file cannot be converted: x"),
+            (
+                ImportStage::ConvertedSchedule,
+                "the converted design cannot be read: x",
+            ),
+        ] {
+            failed.stage = stage;
+            assert_eq!(failed.sentence(), said, "{stage:?}");
+            assert_eq!(failed.to_string(), "x");
+        }
+    }
+
+    /// For an `.asc` the beside design file is already attached when `after_parse` runs
+    /// (`parse:2`), as the `import_bytes` doc states.
     #[test]
     fn an_asc_imports_with_its_bytes_a_beside_design_file_and_both_hooks_in_order() {
         let order = RefCell::new(Vec::new());
@@ -308,6 +454,48 @@ mod tests {
         assert!(design.message.contains("UTF-8"), "{}", design.message);
     }
 
+    /// A caller matches the typed cause of a failed import instead of its text, and the
+    /// message stays the reader's own.
+    #[test]
+    fn a_failed_import_carries_the_typed_cause_of_its_stage() {
+        use std::error::Error;
+
+        let asc = import_bytes("bad.asc", ImportKind::Asc, b"nope", None, |_| {}, |_| {})
+            .err()
+            .expect("not an .asc");
+        assert!(
+            matches!(asc.cause(), ImportCause::Import(ImportError::Asc(_))),
+            "{:?}",
+            asc.cause()
+        );
+        assert!(asc.source().expect("cause").is::<ImportError>());
+        assert_eq!(asc.to_string(), asc.message);
+
+        let design = import_bytes(
+            "bad.psdd",
+            ImportKind::Design,
+            b"\xFF\xFE",
+            None,
+            |_| {},
+            |_| {},
+        )
+        .err()
+        .expect("not UTF-8");
+        assert!(matches!(
+            design.cause(),
+            ImportCause::Import(ImportError::DesignNotUtf8(_))
+        ));
+
+        let gem = import_bytes("x.gem", ImportKind::Gem, &[1, 2, 3], None, |_| {}, |_| {})
+            .err()
+            .expect("three bytes are no design");
+        assert!(matches!(
+            gem.cause(),
+            ImportCause::Convert(ConvertError::Gem(_))
+        ));
+        assert!(gem.source().expect("cause").is::<ConvertError>());
+    }
+
     #[test]
     fn a_design_file_imports_without_converting_and_ignores_a_beside_file() {
         let text = super::super::oriented_design_text(true);
@@ -354,5 +542,41 @@ mod tests {
             );
             assert!(!*ran.borrow());
         }
+    }
+
+    /// A measure hook that fails hands its sentence back through the
+    /// hook's `Result`, and it becomes a warning of the imported file (both hooks, any kind);
+    /// a hook that cannot fail adds none.
+    #[test]
+    fn a_failing_measure_hook_becomes_a_warning_of_the_file() {
+        let imported = import_bytes(
+            "x.asc",
+            ImportKind::Asc,
+            SAMPLE_ASC.as_bytes(),
+            None,
+            |_| -> Result<(), String> { Err("first measure failed".to_owned()) },
+            |_| -> Result<(), String> { Err("second measure failed".to_owned()) },
+        )
+        .expect("the file itself reads");
+        assert!(
+            imported
+                .warnings
+                .contains(&"first measure failed".to_owned())
+        );
+        assert!(
+            imported
+                .warnings
+                .contains(&"second measure failed".to_owned())
+        );
+        let quiet = import_bytes(
+            "x.asc",
+            ImportKind::Asc,
+            SAMPLE_ASC.as_bytes(),
+            None,
+            |_| {},
+            |_| {},
+        )
+        .expect("reads");
+        assert_eq!(quiet.warnings, [] as [String; 0]);
     }
 }

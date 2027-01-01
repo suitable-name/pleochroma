@@ -10,13 +10,18 @@
 //! thin wrapper: it converts the [`pleochroma_net::enroll::ClaimError`] into this CLI's
 //! `--token`/`--addr`-flavored message and writes the returned bundle to `--out`.
 
+mod bundle;
 mod link;
+
+#[cfg(feature = "worker")]
+pub(crate) use bundle::BundleAccess;
+pub use bundle::{check_bundle_folder, put_bundle, recover_bundle, write_bundle};
 
 use crate::{
     cli::{CertClaimArgs, CertIssueTokenArgs},
     pki,
 };
-use pleochroma_net::enroll::{ClaimError, EnrollRequest, EnrollResponse};
+use pleochroma_net::enroll::{ClaimError, ClaimedBundle, EnrollRequest, EnrollResponse};
 use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     net::{TcpStream, ToSocketAddrs},
@@ -69,12 +74,21 @@ fn claim_error_to_string(err: ClaimError, addr: &str) -> String {
         ClaimError::Refused => {
             "claim failed: the enrollment token was invalid, expired, or already used".to_string()
         }
+        ClaimError::Rejected { reason } => {
+            format!("the enrollment listener at {addr} refused the claim: {reason}")
+        }
         ClaimError::UnexpectedResponse => {
             format!("unexpected response from the enrollment listener at {addr}")
         }
         // `ClaimError` is `#[non_exhaustive]`: a reason this build does not know by name.
         other => format!("claim at {addr} failed: {other}"),
     }
+}
+
+/// What the commands say when the bundle cannot be written after its token was redeemed.
+pub(crate) fn token_spent(mut problem: String) -> String {
+    problem.push_str(". The token is used up; make a new one on the coordinator.");
+    problem
 }
 
 /// `pleochroma-worker cert claim --token <token> --addr <host:port> --out <bundle-dir>`.
@@ -87,14 +101,24 @@ fn claim_error_to_string(err: ClaimError, addr: &str) -> String {
 ///
 /// # Errors
 ///
-/// A human-readable message if the token doesn't decode, `args.addr` isn't `host:port`,
+/// A human-readable message if `args.out` cannot hold a certificate (asked first, so the token
+/// is not used), the token doesn't decode, `args.addr` isn't `host:port`,
 /// the connection or TLS handshake fails (including the pinned-CA verification failing),
 /// the wire exchange fails, the server reports the claim failed (wrong/expired/
 /// already-used token), or the bundle can't be written to `args.out`.
 pub fn claim(args: &CertClaimArgs) -> Result<(), String> {
-    let bundle = pleochroma_net::enroll::claim(&args.token, &args.addr)
-        .map_err(|e| claim_error_to_string(e, &args.addr))?;
-    write_bundle(&args.out, &bundle)?;
+    claim_with(args, pleochroma_net::enroll::claim)
+}
+
+fn claim_with(
+    args: &CertClaimArgs,
+    redeem: impl FnOnce(&str, &str) -> Result<ClaimedBundle, ClaimError>,
+) -> Result<(), String> {
+    check_bundle_folder(&args.out)
+        .map_err(|e| format!("--out {}: {e}. The token is not used.", args.out.display()))?;
+    let bundle =
+        redeem(&args.token, &args.addr).map_err(|e| claim_error_to_string(e, &args.addr))?;
+    write_bundle(&args.out, &bundle).map_err(token_spent)?;
     // `bundle.client_key_pem` is `Zeroizing<String>`, overwritten in place on drop.
 
     tracing::info!(
@@ -105,29 +129,6 @@ pub fn claim(args: &CertClaimArgs) -> Result<(), String> {
         pki::CLIENT_KEY_FILE,
     );
     Ok(())
-}
-
-/// Writes a claimed bundle to `out` as `ca.pem`, `client.pem` and `client.key`.
-///
-/// The key is ACL-restricted via [`pleochroma_net::tls::write_private_key_pem`]; the
-/// layout is what `cert issue-client` writes, shared by `cert claim` and `join --token`.
-///
-/// # Errors
-///
-/// A human-readable message if `out` or a file in it can't be written.
-pub fn write_bundle(
-    out: &Path,
-    bundle: &pleochroma_net::enroll::ClaimedBundle,
-) -> Result<(), String> {
-    std::fs::create_dir_all(out).map_err(|e| format!("could not create {}: {e}", out.display()))?;
-    let out_ca_path = out.join(pki::CA_CERT_FILE);
-    let out_cert_path = out.join(pki::CLIENT_CERT_FILE);
-    let out_key_path = out.join(pki::CLIENT_KEY_FILE);
-    std::fs::write(&out_ca_path, &bundle.ca_pem)
-        .map_err(|e| format!("could not write {}: {e}", out_ca_path.display()))?;
-    std::fs::write(&out_cert_path, &bundle.client_cert_pem)
-        .map_err(|e| format!("could not write {}: {e}", out_cert_path.display()))?;
-    pleochroma_net::tls::write_private_key_pem(&out_key_path, &bundle.client_key_pem)
 }
 
 /// `pleochroma-worker cert issue-token --ca <ca.pem> --admin-addr <host:port> --name <label>`.
@@ -150,7 +151,7 @@ pub fn write_bundle(
 /// A human-readable message if `args.ca` or the `issue.secret` beside it can't be loaded,
 /// `args.admin_addr` isn't `host:port`, the connection or TLS handshake fails, the wire
 /// exchange fails, or the server refuses to issue a token (not a loopback connection, or too
-/// many enrollments already pending; see `crate::enroll::EnrollRegistry::issue`).
+/// many enrollments already pending; see `crate::enroll::EnrollRegistry::issue_for_role`).
 pub fn run_issue_token(args: &CertIssueTokenArgs) -> Result<(), String> {
     // Everything the link needs is worked out before a code is minted, so a missing LAN
     // address never leaves a spent code behind.
@@ -220,7 +221,9 @@ pub(crate) fn issue_token_over_tls(
     let ca = pleochroma_net::tls::load_ca(ca_path)
         .map_err(|e| format!("--ca {}: {e}", ca_path.display()))?;
     let secret = pleochroma_net::enroll::read_operator_secret(&pki::role::pki_dir_of(ca_path))?;
-    let client_config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let client_config = ClientConfig::builder_with_provider(pleochroma_net::tls::crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("failed to build the TLS config: {e}"))?
         .with_root_certificates(ca)
         .with_no_client_auth();
 
@@ -376,6 +379,21 @@ mod tests {
         assert_eq!(host_of("[::1]:7879", "--addr").unwrap(), "::1");
     }
 
+    /// A listener's refusal of a claim is shown with the listener's reason, not as an unexpected
+    /// reply. Fails when the `Rejected` arm of `claim_error_to_string` is dropped.
+    #[test]
+    fn a_listener_refusal_of_a_claim_is_shown_with_its_reason() {
+        let text = claim_error_to_string(
+            ClaimError::Rejected {
+                reason: "the request is 5000 bytes, over the 4096-byte limit".to_string(),
+            },
+            "worker.lan:7879",
+        );
+        assert!(text.contains("refused the claim"), "{text}");
+        assert!(text.contains("over the 4096-byte limit"), "{text}");
+        assert!(!text.contains("unexpected"), "{text}");
+    }
+
     #[test]
     fn host_of_rejects_a_missing_port() {
         let err = host_of("worker.lan", "--addr").unwrap_err();
@@ -385,42 +403,35 @@ mod tests {
     // ---- Real end-to-end round trips over a real loopback TLS connection ----------
     //
     // Unlike `crate::enroll`'s tests (in-memory duplex, never exercises TLS), these spin
-    // up a real `crate::enroll::spawn_enroll_listener` on an ephemeral port and drive
+    // up a real `crate::enroll::bind_enroll_listener` on an ephemeral port and drive
     // `issue_token_over_tls`/`claim` against it, to prove the `PinnedCaVerifier`
     // handshake actually works, not just that it type-checks.
 
-    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pleochroma-worker-enroll-client-test-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_support::TempDir;
 
     /// Sets up a real CA + server certificate and a real (ephemeral-port) enrollment
-    /// listener. Returns the pki dir, the listener's bound address, and the allowlist
-    /// path it was configured with.
-    fn start_real_enroll_listener() -> (std::path::PathBuf, std::net::SocketAddr, std::path::PathBuf)
-    {
-        let dir = unique_temp_dir("listener");
+    /// listener. Returns the pki dir (removed when dropped), the listener's bound address, and
+    /// the allowlist path it was configured with.
+    fn start_real_enroll_listener() -> (TempDir, std::net::SocketAddr, std::path::PathBuf) {
+        let temp = TempDir::new("enroll-client-listener");
+        let dir = temp.path().to_path_buf();
         crate::pki::init(&dir).unwrap();
         crate::pki::issue_server(&dir, &[], &["127.0.0.1".parse().unwrap()]).unwrap();
 
         let ca_path = dir.join(crate::pki::CA_CERT_FILE);
-        let cert_path = dir.join(crate::pki::SERVER_CERT_FILE);
-        let key_path = dir.join(crate::pki::SERVER_KEY_FILE);
+        let certificate = Arc::new(crate::certs::SwappableCert::new(
+            crate::certs::load_certified_key(
+                &dir.join(crate::pki::SERVER_CERT_FILE),
+                &dir.join(crate::pki::SERVER_KEY_FILE),
+            )
+            .unwrap(),
+        ));
         let allowlist_path = dir.join(crate::pki::VIEWER_ALLOWLIST_FILE);
 
         let config = crate::enroll::EnrollConfig::build(
             "127.0.0.1:0".parse().unwrap(), // ephemeral port
             &ca_path,
-            &cert_path,
-            &key_path,
+            certificate,
             Some(allowlist_path.clone()),
             pleochroma_net::messages::PeerRole::Viewer,
         )
@@ -429,20 +440,52 @@ mod tests {
         // These tests never stop the listener: the flag stays clear.
         let bound = crate::enroll::bind_enroll_listener(config).unwrap();
         let addr = bound.local_addr();
-        bound.spawn(crate::control::shutdown::ListenerStop {
-            flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            wake_addr: addr,
-        });
+        bound.spawn(crate::control::shutdown::ListenerStop::new());
 
-        (dir, addr, allowlist_path)
+        (temp, addr, allowlist_path)
     }
 
-    /// A loopback address nothing listens on.
-    fn dead_addr() -> std::net::SocketAddr {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
+    /// A loopback address that is held for the whole test and never speaks: it accepts each
+    /// connection and drops it at once, so a handshake there fails at once. (A port that was
+    /// bound and freed again could be taken by another test before this one connects.)
+    struct DeadEnd {
+        addr: std::net::SocketAddr,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DeadEnd {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = Arc::clone(&stop);
+            let thread = crate::blocks::thread_start::spawn_named("dead-end", move || {
+                for connection in listener.incoming() {
+                    if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    drop(connection);
+                }
+            })
+            .unwrap();
+            Self {
+                addr,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for DeadEnd {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // One last connection wakes the accept loop so it sees the flag.
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 
     /// Issues one viewer token over the real connection.
@@ -456,17 +499,142 @@ mod tests {
         token
     }
 
+    /// Fails when a connect test goes back to a wall-clock bound or to a port that was
+    /// bound and freed. (The words are put together so this test does not find itself.)
+    #[test]
+    fn connect_tests_measure_no_time_and_reuse_no_freed_port() {
+        let source = include_str!("mod.rs");
+        let tests = &source[source.find("mod tests {").expect("the tests")..];
+        assert!(!tests.contains(concat!("elap", "sed()")));
+        assert!(!tests.contains(concat!("Instant::", "now()")));
+        assert!(!tests.contains(concat!("fn dead_", "addr")));
+        assert!(tests.contains("struct DeadEnd"));
+    }
+
+    // Fails when `claim` looks at the token before it looks at the folder.
+    #[test]
+    fn the_commands_test_the_folder_before_the_token() {
+        let dir = TempDir::new("claim-folder-first");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "a file").expect("blocker");
+        let args = |out| CertClaimArgs {
+            token: "not-a-token".to_owned(),
+            addr: "127.0.0.1:1".to_owned(),
+            out,
+        };
+        let refusal = claim(&args(blocker.join("certs"))).expect_err("a file is in the way");
+        assert!(refusal.starts_with("--out "), "{refusal}");
+        assert!(refusal.ends_with("The token is not used."), "{refusal}");
+        let open = claim(&args(dir.join("certs"))).expect_err("no token");
+        assert!(open.starts_with("--token: "), "{open}");
+        assert!(!dir.join("certs").exists());
+    }
+
+    #[test]
+    fn an_occupied_key_path_leaves_the_same_token_usable() {
+        let (dir, addr, allowlist_path) = start_real_enroll_listener();
+        let out_dir = TempDir::new("claim-blocked-before-redemption");
+        let out = out_dir.join("certs");
+        let blocked = out.join(pki::CLIENT_KEY_FILE);
+        std::fs::create_dir_all(&blocked).expect("a directory occupies the key path");
+        let args = CertClaimArgs {
+            token: issue_real_token(dir.path(), addr),
+            addr: addr.to_string(),
+            out,
+        };
+
+        let error = claim(&args).expect_err("the destination is refused before redemption");
+        assert!(error.starts_with("--out "), "{error}");
+        assert!(error.contains(pki::CLIENT_KEY_FILE), "{error}");
+        assert!(error.ends_with("The token is not used."), "{error}");
+        assert!(blocked.is_dir());
+        assert!(!args.out.join(pki::CA_CERT_FILE).exists());
+        assert!(!args.out.join(pki::CLIENT_CERT_FILE).exists());
+        assert!(!allowlist_path.exists());
+
+        std::fs::remove_dir(&blocked).expect("clear the obstruction");
+        claim(&args).expect("the same token still works after clearing the destination");
+        assert!(blocked.is_file());
+        assert!(args.out.join(pki::CA_CERT_FILE).is_file());
+        assert!(args.out.join(pki::CLIENT_CERT_FILE).is_file());
+        assert_eq!(
+            pleochroma_net::tls::Allowlist::load(&allowlist_path)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // Fails when a write that fails after the claim does not say that the token is used up.
+    #[test]
+    fn a_spent_token_is_named_when_the_bundle_cannot_be_written() {
+        assert_eq!(
+            token_spent("could not write the bundle to certs: disk full".to_owned()),
+            "could not write the bundle to certs: disk full. The token is used up; make a new \
+             one on the coordinator."
+        );
+
+        let (dir, addr, _) = start_real_enroll_listener();
+        let token = issue_real_token(dir.path(), addr);
+        let out_dir = TempDir::new("claim-write-fails");
+        let out = out_dir.join("certs");
+        let blocked = out.join(pki::CLIENT_KEY_FILE);
+        let args = CertClaimArgs {
+            token,
+            addr: addr.to_string(),
+            out,
+        };
+        let error = claim_with(&args, |token, addr| {
+            let bundle = pleochroma_net::enroll::claim(token, addr)?;
+            std::fs::create_dir_all(&blocked).expect("the key path is occupied after redemption");
+            Ok(bundle)
+        })
+        .expect_err("the set is refused");
+        assert!(
+            error.starts_with("could not write the bundle to "),
+            "{error}"
+        );
+        assert!(error.contains(pki::CLIENT_KEY_FILE), "{error}");
+        assert!(
+            error.ends_with("The token is used up; make a new one on the coordinator."),
+            "{error}"
+        );
+        assert!(!args.out.join(pki::CA_CERT_FILE).exists());
+        assert!(!args.out.join(pki::CLIENT_CERT_FILE).exists());
+
+        std::fs::remove_dir(&blocked).expect("clear the late obstruction");
+        let replay = claim(&args).expect_err("the listener must refuse the redeemed token");
+        assert!(replay.contains("already used"), "{replay}");
+
+        let join = include_str!("../join/mod.rs");
+        let shipped: String = join
+            .split("\nmod tests {")
+            .next()
+            .unwrap_or(join)
+            .split_whitespace()
+            .collect();
+        assert!(
+            shipped
+                .contains("session::prepare_targets(&args.cert_dir,&addresses,claimed.as_ref())?")
+        );
+        let session: String = include_str!("../join/session.rs")
+            .split_whitespace()
+            .collect();
+        assert!(
+            session.contains("access.publish(bundle).map_err(crate::enroll_client::token_spent)?")
+        );
+    }
+
     #[test]
     fn claim_any_skips_a_dead_address_and_claims_on_the_live_one() {
         let (dir, live, allowlist_path) = start_real_enroll_listener();
-        let token = issue_real_token(&dir, live);
+        let token = issue_real_token(dir.path(), live);
+        let (dead_a, dead_b) = (DeadEnd::start(), DeadEnd::start());
 
-        let started = std::time::Instant::now();
         let outcome =
-            pleochroma_net::enroll::claim_any(&token, &[dead_addr(), live, dead_addr()]).unwrap();
+            pleochroma_net::enroll::claim_any(&token, &[dead_a.addr, live, dead_b.addr]).unwrap();
         assert_eq!(outcome.addr, live);
         assert!(outcome.bundle.client_cert_pem.contains("BEGIN CERTIFICATE"));
-        assert!(started.elapsed() < Duration::from_secs(4));
         let allowlist = pleochroma_net::tls::Allowlist::load(&allowlist_path).unwrap();
         assert_eq!(allowlist.len(), 1);
 
@@ -477,43 +645,42 @@ mod tests {
             pleochroma_net::enroll::ClaimAnyError::CodeExpiredOrUsed
         );
         assert!(err.to_string().contains("already used"), "{err}");
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn claim_any_with_two_addresses_of_the_same_coordinator_spends_the_code_once() {
         let (dir, live, _allowlist) = start_real_enroll_listener();
-        let token = issue_real_token(&dir, live);
+        let token = issue_real_token(dir.path(), live);
 
         let outcome = pleochroma_net::enroll::claim_any(&token, &[live, live]).unwrap();
         assert_eq!(outcome.addr, live);
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn claim_any_with_only_dead_addresses_fails_in_plain_words_under_four_seconds() {
+    fn claim_any_with_only_dead_addresses_fails_in_plain_words() {
         let (dir, live, _allowlist) = start_real_enroll_listener();
-        let token = issue_real_token(&dir, live);
+        let token = issue_real_token(dir.path(), live);
+        let (dead_a, dead_b) = (DeadEnd::start(), DeadEnd::start());
 
-        let started = std::time::Instant::now();
+        // Both addresses accept and hang up, so the handshake fails there (a closed port would
+        // say "refused"; that wording is covered by the net crate's own tests).
         let err =
-            pleochroma_net::enroll::claim_any(&token, &[dead_addr(), dead_addr()]).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(4));
-        assert_eq!(err, pleochroma_net::enroll::ClaimAnyError::Refused);
-        assert!(err.to_string().contains("refused"), "{err}");
+            pleochroma_net::enroll::claim_any(&token, &[dead_a.addr, dead_b.addr]).unwrap_err();
+        assert!(
+            matches!(err, pleochroma_net::enroll::ClaimAnyError::Failed(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().starts_with("Pairing failed"), "{err}");
 
         // The code was not spent by the failed attempt.
         assert!(pleochroma_net::enroll::claim_any(&token, &[live]).is_ok());
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn claim_any_against_the_wrong_coordinator_says_so_and_keeps_the_code() {
         let (dir, live, _allowlist) = start_real_enroll_listener();
-        let token = issue_real_token(&dir, live);
+        let token = issue_real_token(dir.path(), live);
+        let dead = DeadEnd::start();
         let real = pleochroma_net::token::decode(&token).unwrap();
         let wrong_fingerprint: pleochroma_net::tls::Fingerprint = std::array::from_fn(|i| {
             u8::try_from(i)
@@ -522,11 +689,9 @@ mod tests {
         });
         let bad_token = pleochroma_net::token::encode(&real.secret, &wrong_fingerprint);
 
-        let err = pleochroma_net::enroll::claim_any(&bad_token, &[dead_addr(), live]).unwrap_err();
+        let err = pleochroma_net::enroll::claim_any(&bad_token, &[dead.addr, live]).unwrap_err();
         assert_eq!(err, pleochroma_net::enroll::ClaimAnyError::WrongCoordinator);
         assert!(pleochroma_net::enroll::claim_any(&token, &[live]).is_ok());
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -547,7 +712,8 @@ mod tests {
             panic!("expected Issued, got {response:?}");
         };
 
-        let out = unique_temp_dir("bundle");
+        let out_dir = TempDir::new("enroll-client-bundle");
+        let out = out_dir.path().to_path_buf();
         let claim_args = CertClaimArgs {
             token: token_str,
             addr: addr.to_string(),
@@ -569,9 +735,6 @@ mod tests {
         // Single-use, over the real connection too.
         let err = claim(&claim_args).unwrap_err();
         assert!(err.contains("invalid"), "{err}");
-
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::remove_dir_all(&out).ok();
     }
 
     #[test]
@@ -598,7 +761,8 @@ mod tests {
         assert_ne!(wrong_fingerprint, real.ca_fingerprint);
         let bad_token = pleochroma_net::token::encode(&real.secret, &wrong_fingerprint);
 
-        let out = unique_temp_dir("bundle-wrong-ca");
+        let out_dir = TempDir::new("enroll-client-bundle-wrong-ca");
+        let out = out_dir.path().to_path_buf();
         let claim_args = CertClaimArgs {
             token: bad_token,
             addr: addr.to_string(),
@@ -614,13 +778,10 @@ mod tests {
         let claim_args_real = CertClaimArgs {
             token: token_str,
             addr: addr.to_string(),
-            out: out.clone(),
+            out,
         };
         claim(&claim_args_real).unwrap();
         let allowlist = pleochroma_net::tls::Allowlist::load(&allowlist_path).unwrap();
         assert_eq!(allowlist.len(), 1);
-
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::remove_dir_all(&out).ok();
     }
 }

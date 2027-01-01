@@ -2,10 +2,12 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { RetargetModel } from "../../models/retarget.slint";
 import { StaleBadge } from "../stale_badge.slint";
-import { ColumnHeading } from "parts.slint";
+import { ColumnHeading, RetargetInk } from "parts.slint";
+import { RetargetRisk } from "../../types.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// 7. The proposal table -- one row per pavilion/crown tier. The dialog mounts it only while the
-// proposal has no solve error and no anchored-tier error.
+// 7. The proposal table -- one row per pavilion/crown tier. The dialog mounts it with every
+// proposal; without one it shows no rows.
 //
 // Column budget: the number columns are as narrow as their longest value ("+12.54\u{B0} est.",
 // "Not changed") so Tier, the only stretch column, keeps the rest and Risk is never pushed off the
@@ -50,7 +52,7 @@ export component ProposalTable inherits VerticalLayout {
         ColumnHeading {
             width: root.w_risk;
             text: "Risk";
-            hint: "Risk: Safe is a margin of 2 degrees or more, Marginal is 0 to 2 degrees, Windows is a negative margin. Not changed marks a facet the retarget leaves alone. Follows marks a facet whose angle follows a relation, so it moves with the facets it reads and is never changed on its own. A dash means there is nothing to measure it against.";
+            hint: "Risk: Safe is a margin of 2 degrees or more, Marginal is 0 to 2 degrees, Windows is a negative margin. Not changed marks a facet the retarget leaves alone. A facet whose angle follows a relation shows the relation beside its margin; it moves with the facets it reads. A dash means there is nothing to measure it against.";
         }
     }
 
@@ -66,12 +68,8 @@ export component ProposalTable inherits VerticalLayout {
             spacing: 2px;
             for row in RetargetModel.rows: row_box := Rectangle {
                 // A tier the retarget lists but leaves alone (the table, the
-                // culet) arrives with the risk label "Not changed" and is
-                // greyed; a row with nothing to measure arrives with a dash.
-                property <bool> unchanged: row.risk_label == "Not changed";
-                // "Follows": the angle follows a relation, so the cell reads the
-                // relation and no risk.
-                property <bool> no_risk: row.risk_label == "Not changed" || row.risk_label == "\u{2014}" || row.risk_label == "Follows";
+                // culet) arrives as `RetargetRisk.not-changed` and is greyed.
+                property <bool> unchanged: row.risk == RetargetRisk.not-changed;
                 height: 24px;
                 border-radius: Theme.radius-sm;
                 background: Theme.surface-sunken;
@@ -80,7 +78,7 @@ export component ProposalTable inherits VerticalLayout {
                 accessible-role: AccessibleRole.list-item;
                 accessible-label: row.name + " (" + row.block + "): " + row.old_angle + " now, " + row.new_angle + " after, margin " + row.margin + ", " + row.risk_label;
 
-                Tooltip { text: @markdown("Tier #\{row.tier_index} \"\{row.name}\" (\{row.block})"); }
+                Tooltip { TooltipText { text: @markdown("\{row.place} \"\{row.name}\" (\{row.block})"); } }
 
                 HorizontalLayout {
                     padding-left: 6px;
@@ -91,7 +89,7 @@ export component ProposalTable inherits VerticalLayout {
                     Text { text: row.old_angle; font-size: 11px; color: Theme.text-secondary; width: root.w_angle; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
                     Text { text: row.new_angle; font-size: 11px; font-weight: 700; color: row_box.unchanged ? Theme.text-secondary : Theme.accent-cyan; width: root.w_angle; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
                     Text { text: row.margin; font-size: 11px; color: Theme.text-secondary; width: root.w_margin; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
-                    Text { text: row.risk_label; font-size: 11px; font-weight: 700; color: row_box.no_risk ? Theme.text-muted : row.risk_color; width: root.w_risk; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                    Text { text: row.risk_label; font-size: 11px; font-weight: 700; color: RetargetInk.risk(row.risk); width: root.w_risk; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
                 }
             }
         }

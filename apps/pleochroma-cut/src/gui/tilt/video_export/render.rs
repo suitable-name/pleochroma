@@ -15,14 +15,14 @@
 //!
 //! With "Transfer: Final picture only" each frame is one `FinalImageRequest`: the remote
 //! renders and tone-maps the frame, and the viewer decodes the PNG to RGBA8 and overlays
-//! it like a local frame. A remote that answers `UNSUPPORTED_REQUEST` is remembered for
-//! the rest of the sweep (through the shared `AccumulationCarry`), and later frames use
-//! full data.
+//! it like a local frame. A coordinator that answers `UNSUPPORTED_REQUEST` is not asked
+//! again in the sweep (through the shared `AccumulationCarry`), nor is one that failed
+//! twice; those frames use full data.
 
 use crate::{
     bridge::export_thread::{
-        AccumulationCarry, ExportParams, ExportProgress, RemoteSelection, RenderedImage,
-        SceneSnapshot, render_image_rgba,
+        AccumulationCarry, ExportParams, ExportProgress, RemoteSelection, RenderSetup,
+        RenderedImage, SceneSnapshot, render_image_rgba,
     },
     settings::LocalComputeTarget,
 };
@@ -39,6 +39,23 @@ pub(super) struct VideoComputeConfig {
     pub(super) local_compute: LocalComputeTarget,
 }
 
+/// What one frame of the video is: the scene, the picture's size and samples, the camera pose
+/// `(yaw, pitch)` and the color space it is tone-mapped into.
+pub(super) struct FrameRequest<'a> {
+    /// The scene every frame starts from; only the pose changes per frame.
+    pub(super) scene: &'a SceneSnapshot,
+    /// The picture's width in pixels.
+    pub(super) width: u32,
+    /// The picture's height in pixels.
+    pub(super) height: u32,
+    /// Samples per pixel (at least one is traced).
+    pub(super) samples_per_pixel: u32,
+    /// The camera's `(yaw, pitch)` in radians.
+    pub(super) pose: (f32, f32),
+    /// The color space of the tone-mapped picture.
+    pub(super) color_space: ColorSpace,
+}
+
 /// One frame's outcome from [`render_frame_rgba`].
 ///
 /// `Rendered` is tone-mapped RGBA8 whichever side did the tone-mapping: a video frame has
@@ -48,8 +65,7 @@ pub(super) enum FrameOutcome {
     Rendered(Vec<u8>),
     /// `cancel` was observed before this frame finished.
     Cancelled,
-    /// The render failed outright. Only reachable under `ComputeTarget::RemoteOnly`,
-    /// which has no local fallback (see `AccumulationOutcome::Failed`).
+    /// The frame could not be rendered; the text says why (`RenderedImage::Failed`).
     Failed(String),
 }
 
@@ -58,48 +74,35 @@ pub(super) enum FrameOutcome {
 /// This is the per-image entry point the still-image export uses. Only the camera pose
 /// changes per frame: material, geometry, light, exposure and bounce cap come from `scene`.
 ///
-/// `gpu` and `carry` belong to the whole video (owned by `frames::render_frames`), not to
-/// one frame, so the accumulation carry is reused across frames. `config` is fixed for the
+/// `gpu` and `carry` belong to the whole video (owned by `frames::render_frames_tapped`), not
+/// to one frame, so the accumulation carry is reused across frames. `config` is fixed for the
 /// sweep.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "every argument is a distinct piece of one frame's own render request \
-              (scene/pose, dimensions/samples, color space, the whole-video compute \
-              config/GPU backend/calibration carry, cancellation, and progress \
-              reporting) -- bundling them into a struct would just move the same \
-              count into field access, not reduce it, matching \
-              `bridge::export_thread::render_image_rgba`'s own identical shape"
-)]
 pub(super) fn render_frame_rgba(
-    scene: &SceneSnapshot,
-    width: u32,
-    height: u32,
-    samples_per_pixel: u32,
-    cam_yaw: f32,
-    cam_pitch: f32,
-    color_space: ColorSpace,
+    frame: &FrameRequest<'_>,
     config: &VideoComputeConfig,
     gpu: &GpuBackend,
     carry: &mut AccumulationCarry,
     cancel: &AtomicBool,
     report_progress: impl FnMut(ExportProgress),
 ) -> FrameOutcome {
+    let scene = frame.scene;
     let params = ExportParams {
         engine: scene.engine,
-        width,
-        height,
-        samples_per_pixel: samples_per_pixel.max(1),
+        width: frame.width,
+        height: frame.height,
+        samples_per_pixel: frame.samples_per_pixel.max(1),
         max_bounces: scene.max_bounces,
     };
     match render_image_rgba(
-        scene,
-        cam_yaw,
-        cam_pitch,
-        params,
-        color_space,
+        RenderSetup {
+            scene,
+            pose: frame.pose,
+            params,
+            gpu,
+            local_compute: config.local_compute,
+        },
+        frame.color_space,
         &config.remote,
-        gpu,
-        config.local_compute,
         carry,
         cancel,
         report_progress,
@@ -132,13 +135,14 @@ mod tests {
         let mut carry = AccumulationCarry::default();
         let cancel = AtomicBool::new(false);
         let outcome = render_frame_rgba(
-            &scene,
-            8,
-            8,
-            1,
-            0.6,
-            0.5,
-            ColorSpace::Srgb,
+            &FrameRequest {
+                scene: &scene,
+                width: 8,
+                height: 8,
+                samples_per_pixel: 1,
+                pose: (0.6, 0.5),
+                color_space: ColorSpace::Srgb,
+            },
             &config,
             &gpu,
             &mut carry,
@@ -167,13 +171,14 @@ mod tests {
         let mut carry = AccumulationCarry::default();
         let cancel = AtomicBool::new(false);
         let outcome = render_frame_rgba(
-            &scene,
-            4,
-            4,
-            1,
-            0.0,
-            1.4,
-            ColorSpace::DisplayP3,
+            &FrameRequest {
+                scene: &scene,
+                width: 4,
+                height: 4,
+                samples_per_pixel: 1,
+                pose: (0.0, 1.4),
+                color_space: ColorSpace::DisplayP3,
+            },
             &config,
             &gpu,
             &mut carry,
@@ -210,22 +215,19 @@ mod tests {
         for (cam_yaw, cam_pitch) in [(0.1f32, 0.1f32), (0.2f32, 0.2f32), (0.3f32, 0.3f32)] {
             let notes = &mut notes;
             let outcome = render_frame_rgba(
-                &scene,
-                4,
-                4,
-                1,
-                cam_yaw,
-                cam_pitch,
-                ColorSpace::Srgb,
+                &FrameRequest {
+                    scene: &scene,
+                    width: 4,
+                    height: 4,
+                    samples_per_pixel: 1,
+                    pose: (cam_yaw, cam_pitch),
+                    color_space: ColorSpace::Srgb,
+                },
                 &config,
                 &gpu,
                 &mut carry,
                 &cancel,
-                |progress| {
-                    if let Some(note) = progress.note {
-                        notes.push(note);
-                    }
-                },
+                |progress| notes.extend(progress.into_note()),
             );
             assert!(matches!(outcome, FrameOutcome::Rendered(_)));
         }
@@ -237,12 +239,62 @@ mod tests {
         );
     }
 
+    /// A sentence every frame produces is said once per sweep, and again by a new carry.
+    #[test]
+    fn a_note_is_said_once_in_a_sweep() {
+        use pleochroma::optics::raytracer::environment::tray_shadow::TrayShadowOff;
+        let mut scene = SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
+            .expect("Diamond resolves");
+        scene.set_tray_options(true, 0.0);
+        scene.backdrop = 0.0;
+        assert!(!scene.stone_shadow_enabled());
+        let config = VideoComputeConfig {
+            remote: RemoteSelection::local_only(),
+            local_compute: LocalComputeTarget::Cpu,
+        };
+        let gpu = GpuBackend::disabled();
+        let cancel = AtomicBool::new(false);
+        let render = |carry: &mut AccumulationCarry, at: f32, notes: &mut Vec<String>| {
+            let outcome = render_frame_rgba(
+                &FrameRequest {
+                    scene: &scene,
+                    width: 4,
+                    height: 4,
+                    samples_per_pixel: 1,
+                    pose: (at, at),
+                    color_space: ColorSpace::Srgb,
+                },
+                &config,
+                &gpu,
+                carry,
+                &cancel,
+                |progress| notes.extend(progress.into_note()),
+            );
+            assert!(matches!(outcome, FrameOutcome::Rendered(_)));
+        };
+
+        let mut carry = AccumulationCarry::default();
+        let mut notes = Vec::new();
+        for at in [0.1_f32, 0.2, 0.3] {
+            render(&mut carry, at, &mut notes);
+        }
+        let expected = [TrayShadowOff::AsLit.message()];
+        assert_eq!(
+            expected,
+            ["Stone shadow needs a studio light with a backdrop."]
+        );
+        assert_eq!(notes, expected);
+        let mut second = Vec::new();
+        render(&mut AccumulationCarry::default(), 0.1, &mut second);
+        assert_eq!(second, expected);
+    }
+
     /// A "Final picture only" remote that cannot deliver falls back to full data under `Both`.
     ///
     /// The remote here has no certificate bundle, so it fails before any network call. Every
-    /// frame still renders, and the fallback is not retried: each note appears once.
+    /// frame still renders, the second one asks once more, and each note appears once.
     #[test]
-    fn a_failing_final_picture_falls_back_to_full_data_once_per_sweep() {
+    fn a_failing_final_picture_is_tried_twice_in_a_sweep() {
         let scene = SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
             .expect("Diamond resolves");
         let config = VideoComputeConfig {
@@ -268,22 +320,23 @@ mod tests {
         for cam_yaw in [0.1_f32, 0.2, 0.3] {
             let notes = &mut notes;
             let outcome = render_frame_rgba(
-                &scene,
-                4,
-                4,
-                1,
-                cam_yaw,
-                0.2,
-                ColorSpace::Srgb,
+                &FrameRequest {
+                    scene: &scene,
+                    width: 4,
+                    height: 4,
+                    samples_per_pixel: 1,
+                    pose: (cam_yaw, 0.2),
+                    color_space: ColorSpace::Srgb,
+                },
                 &config,
                 &gpu,
                 &mut carry,
                 &cancel,
-                |progress| notes.extend(progress.note),
+                |progress| notes.extend(progress.into_note()),
             );
             assert!(matches!(outcome, FrameOutcome::Rendered(ref rgba) if rgba.len() == 64));
         }
         assert_eq!(notes.len(), 2, "{notes:?}");
-        assert!(notes[0].contains("final-picture"), "{notes:?}");
+        assert!(notes[0].contains("final picture failed"), "{notes:?}");
     }
 }

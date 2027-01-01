@@ -1,301 +1,100 @@
-use super::{
-    BTreeMap, CataloguePlanesSource, GpuFacetPlane, SolidExtents, SolidExtentsSource, SolidHull,
-    StoredSolidExtents, ids_needing_scan, measure_planes,
-};
-use glam::Vec3;
-use pleochroma::geometry::tool::ToolPrimitive;
+use super::{BTreeMap, SolidExtentsSource, SolidHull, StoredSolidExtents, ids_needing_scan};
+use pleochroma_vault::model::solid_extents::SolidExtents;
 
-/// The six planes of an axis-aligned box centred on the origin with the given half sizes.
-fn box_planes(half: [f32; 3]) -> Vec<GpuFacetPlane> {
-    [
-        Vec3::X,
-        Vec3::NEG_X,
-        Vec3::Y,
-        Vec3::NEG_Y,
-        Vec3::Z,
-        Vec3::NEG_Z,
-    ]
-    .into_iter()
-    .map(|normal| {
-        let along = normal.abs().dot(Vec3::from(half));
-        GpuFacetPlane::new(normal, -along)
-    })
-    .collect()
-}
-
-/// The bounding box `(min, max)` of a hull's vertices.
-fn hull_bounds(hull: &SolidHull) -> ([f32; 3], [f32; 3]) {
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for v in &hull.vertices {
-        for axis in 0..3 {
-            min[axis] = min[axis].min(v[axis]);
-            max[axis] = max[axis].max(v[axis]);
-        }
-    }
-    (min, max)
-}
-
+/// The desktop's catalogue planes and its scan of a library record measure a cube of side 2
+/// by the shared rule. Fails when either stops using the rule and the preform is measured
+/// with the facets.
 #[test]
-fn a_design_file_is_measured_from_its_facet_planes_without_the_preform() {
-    // A preform box that is tighter than the facets along z: measuring every plane
-    // would give a 1 mm long stone instead of the facets' 3 mm.
-    let mut planes = box_planes([0.5, 0.5, 0.5]);
-    let preform_plane_count = planes.len();
-    planes.extend(box_planes([0.5, 0.25, 1.5]));
+fn a_scanned_record_is_measured_by_the_shared_rule() {
+    use super::{Measurement, measure_record};
+    use crate::gui::{
+        batch::test_records::record_with,
+        editor::{GeometryFidelity, resolve_catalogue_planes},
+    };
 
-    let (extents, source, hull) = measure_planes(
-        CataloguePlanesSource::DesignFile,
-        preform_plane_count,
-        &planes,
-        &[],
-    );
-    assert_eq!(source, SolidExtentsSource::DesignFile);
-    let extents = extents.expect("the facet planes close");
-    for (got, want) in [
-        (extents.width_caliper, 1.0),
-        (extents.length_caliper, 3.0),
-        (extents.height, 0.5),
-        (extents.volume, 1.5),
-    ] {
-        assert!((got - want).abs() < 1e-6, "{got} vs {want}");
-    }
+    const ASC: &str = "GemCad 5.0\n\
+         g 96 0.0\n\
+         y 4 n\n\
+         I 1.54\n\
+         a 90.000000 1.00000000 0 24 48 72 G Set girdle thickness\n\
+         a 0.000000 1.00000000 0 G Set stone size\n\
+         a -0.000000 1.00000000 0 G Set stone size\n";
+    let record = record_with("cube.asc", ASC.as_bytes().to_vec());
 
-    let hull = hull.expect("a design file keeps its hull");
-    assert_eq!(hull.vertices.len(), 8);
-    let (min, max) = hull_bounds(&hull);
-    for (axis, half) in [0.5_f32, 0.25, 1.5].into_iter().enumerate() {
-        assert!(
-            (max[axis] - half).abs() < 1e-6,
-            "axis {axis} max {}",
-            max[axis]
-        );
-        assert!(
-            (min[axis] + half).abs() < 1e-6,
-            "axis {axis} min {}",
-            min[axis]
-        );
-    }
-}
-
-#[test]
-fn hull_vertices_are_the_solids_vertices_narrowed_to_f32() {
-    let half = 0.1_f32;
-    let planes = box_planes([half; 3]);
-    let (_, _, hull) = measure_planes(CataloguePlanesSource::DesignFile, 0, &planes, &[]);
-    let hull = hull.expect("a hull");
-    assert_eq!(hull.vertices.len(), 8);
-    for v in &hull.vertices {
-        for c in v {
-            assert_eq!(
-                c.abs(),
-                half,
-                "each coordinate is the plane offset, as an f32"
-            );
-        }
-    }
-}
-
-#[test]
-fn facet_planes_that_do_not_close_leave_the_design_unbounded_even_with_a_closed_preform() {
-    let mut planes = box_planes([0.5, 0.5, 0.5]);
-    let preform_plane_count = planes.len();
-    // Only the x and y faces: open along z.
-    planes.extend(box_planes([0.5, 0.25, 1.5]).into_iter().take(4));
-
-    let (extents, source, hull) = measure_planes(
-        CataloguePlanesSource::DesignFile,
-        preform_plane_count,
-        &planes,
-        &[],
-    );
-    assert_eq!(source, SolidExtentsSource::Unbounded);
-    assert!(extents.is_none() && hull.is_none());
-}
-
-#[test]
-fn a_preform_count_past_the_end_measures_nothing_instead_of_panicking() {
-    let planes = box_planes([0.5, 0.5, 0.5]);
-    let (extents, source, hull) =
-        measure_planes(CataloguePlanesSource::DesignFile, 100, &planes, &[]);
-    assert_eq!(source, SolidExtentsSource::Unbounded);
-    assert!(extents.is_none() && hull.is_none());
-}
-
-#[test]
-fn angle_table_planes_are_measured_whole_and_never_get_a_hull() {
-    // The preform count means nothing for the angle table's synthetic planes.
-    let planes = box_planes([0.5, 0.25, 1.5]);
-    let (extents, source, hull) =
-        measure_planes(CataloguePlanesSource::AngleTable, 3, &planes, &[]);
-    assert_eq!(source, SolidExtentsSource::AngleTable);
-    assert!(hull.is_none());
-    let extents = extents.expect("the box closes");
-    assert!((extents.volume - 1.5).abs() < 1e-6);
-}
-
-/// A ball tool of `radius` centred at `centre`.
-fn ball(centre: [f32; 3], radius: f32) -> ToolPrimitive {
-    ToolPrimitive {
-        kind: 0,
-        sweep_kind: 0,
-        _pad: [0; 2],
-        origin: [centre[0], centre[1], centre[2], radius],
-        axis: [0.0, 1.0, 0.0, 0.0],
-        profile: [0.0; 4],
-        sweep_dir: [0.0; 4],
-    }
-}
-
-#[test]
-fn a_concave_tool_inside_the_outline_lowers_the_volume_and_nothing_else() {
-    // A 1 x 0.5 x 3 box with a ball dimple (radius 0.2) centred on its top face: the
-    // lower half of the ball is carved out of the stone.
-    let planes = box_planes([0.5, 0.25, 1.5]);
-    let tool = ball([0.0, 0.25, 0.0], 0.2);
-    let (flat, _, flat_hull) = measure_planes(CataloguePlanesSource::DesignFile, 0, &planes, &[]);
-    let (carved, source, carved_hull) =
-        measure_planes(CataloguePlanesSource::DesignFile, 0, &planes, &[tool]);
-    assert_eq!(source, SolidExtentsSource::DesignFile);
-    let (flat, carved) = (flat.expect("closes"), carved.expect("still closes"));
-
-    let removed = flat.volume - carved.volume;
-    let hemisphere = 2.0 / 3.0 * std::f64::consts::PI * 0.2_f64.powi(3);
-    assert!(
-        (removed - hemisphere).abs() < 0.1 * hemisphere,
-        "removed {removed} vs a hemisphere's {hemisphere}"
-    );
-    // The dimple sits inside the outline, so width, length and height stay the flat
-    // stone's, to rounding noise (the carved hull comes from the carved mesh).
-    for (got, want) in [
-        (carved.width_caliper, flat.width_caliper),
-        (carved.length_caliper, flat.length_caliper),
-        (carved.width_axis, flat.width_axis),
-        (carved.length_axis, flat.length_axis),
-        (carved.height, flat.height),
-    ] {
-        // The carved mesh's corners carry the clipping's rounding (a few 1e-9 mm).
-        assert!((got - want).abs() < 1e-8, "{got} vs {want}");
-    }
-    let (carved_hull, flat_hull) = (carved_hull.expect("hull"), flat_hull.expect("hull"));
-    assert_eq!(carved_hull.vertices.len(), flat_hull.vertices.len());
+    let planes = resolve_catalogue_planes(&record);
+    assert_eq!(planes.fidelity(), GeometryFidelity::Measured);
     assert_eq!(
-        carved_hull.vertices.len(),
-        8,
-        "the fit outline is still the box"
+        planes.planes.len() - planes.preform_plane_count,
+        6,
+        "the cube's facets after the preform's planes"
     );
-    let (carved_min, carved_max) = hull_bounds(&carved_hull);
-    let (flat_min, flat_max) = hull_bounds(&flat_hull);
-    for axis in 0..3 {
-        assert!((carved_min[axis] - flat_min[axis]).abs() < 1e-6);
-        assert!((carved_max[axis] - flat_max[axis]).abs() < 1e-6);
-    }
+
+    let Measurement::Done(measured) = measure_record(&record) else {
+        panic!("the cube is measured");
+    };
+    assert_eq!(measured.stored.source, SolidExtentsSource::DesignFile);
+    let extents = measured.stored.extents.expect("the facet planes close");
+    assert!((extents.volume - 8.0).abs() < 1e-4, "{}", extents.volume);
 }
 
+/// A record whose file gives no stone is unresolved, not a read error.
 #[test]
-fn a_concave_tool_that_removes_a_hull_vertex_gives_the_carved_hull() {
-    // A ball centred on one top corner of the box removes that vertex, so the stored hull
-    // is no longer the flat box's eight corners, and it stays inside the flat box.
-    let planes = box_planes([0.5, 0.25, 1.5]);
-    let tool = ball([0.5, 0.25, 1.5], 0.3);
-    let (flat, _, flat_hull) = measure_planes(CataloguePlanesSource::DesignFile, 0, &planes, &[]);
-    let (carved, _, carved_hull) =
-        measure_planes(CataloguePlanesSource::DesignFile, 0, &planes, &[tool]);
-    let (flat, carved) = (flat.expect("closes"), carved.expect("still closes"));
-    let (carved_hull, flat_hull) = (carved_hull.expect("hull"), flat_hull.expect("hull"));
-    assert_ne!(carved_hull.vertices.len(), flat_hull.vertices.len());
-    let (flat_min, flat_max) = hull_bounds(&flat_hull);
-    let (carved_min, carved_max) = hull_bounds(&carved_hull);
-    for axis in 0..3 {
-        assert!(carved_min[axis] >= flat_min[axis] - 1e-6);
-        assert!(carved_max[axis] <= flat_max[axis] + 1e-6);
-    }
-    // Within the carved mesh's rounding (a few 1e-9 mm), as in the dimple test.
-    for (got, flat) in [
-        (carved.width_caliper, flat.width_caliper),
-        (carved.length_caliper, flat.length_caliper),
-        (carved.height, flat.height),
-    ] {
-        assert!(got <= flat + 1e-8, "{got} vs {flat}");
-    }
-    assert!(carved.volume < flat.volume);
+fn a_record_whose_file_does_not_solve_is_unresolved_and_not_unreadable() {
+    use super::{Loaded, MeasurementRevision, measured_entry};
+    use crate::gui::batch::test_records::angle_table_record;
+
+    let epoch = MeasurementRevision {
+        vault_epoch: 0,
+        entry_revision: None,
+    };
+    let mut missing = angle_table_record();
+    missing.angle_settings.clear();
+    assert!(matches!(
+        measured_entry(7, &missing, epoch),
+        Loaded::Unresolved
+    ));
+    assert!(matches!(
+        measured_entry(7, &angle_table_record(), epoch),
+        Loaded::Ready { .. }
+    ));
 }
 
+/// Each geometry fidelity maps to its own scan outcome. Measured and
+/// schedule geometry are measured; an unresolved concave design and any other approximate
+/// stand-in (a missing schedule, a recovered file) are never measured, each with its own variant
+/// and its reason.
 #[test]
-fn a_design_without_tools_keeps_its_exact_flat_vertices_and_extents() {
-    use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
-    let planes = box_planes([0.3, 0.17, 1.1]);
-    let halfspaces: Vec<_> = planes
-        .iter()
-        .copied()
-        .map(GpuFacetPlane::to_halfspace_f64)
-        .collect();
-    let (plain, verts) = measure_solid_with_vertices(&halfspaces).expect("closes");
-    let (extents, _, hull) = measure_planes(CataloguePlanesSource::DesignFile, 0, &planes, &[]);
-    let extents = extents.expect("closes");
-    assert_eq!(
-        extents.width_caliper.to_bits(),
-        plain.width_caliper.to_bits()
-    );
-    assert_eq!(
-        extents.length_caliper.to_bits(),
-        plain.length_caliper.to_bits()
-    );
-    assert_eq!(extents.height.to_bits(), plain.total_height.to_bits());
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the hull storage precision; the test mirrors the production narrowing"
-    )]
-    let expected: Vec<[f32; 3]> = verts
-        .iter()
-        .map(|v| [v.x as f32, v.y as f32, v.z as f32])
-        .collect();
-    assert_eq!(hull.expect("hull").vertices, expected);
-}
+fn each_geometry_fidelity_maps_to_its_own_measurement() {
+    use super::{Measurement, unresolved_measurement};
+    use crate::gui::{
+        batch::test_records::{angle_table_record, design_file_text, record_with},
+        editor::{GeometryFidelity, resolve_catalogue_planes},
+    };
+    use pleochroma_cut_core::material::MaterialSelection;
 
-#[test]
-fn tools_are_measured_against_the_facets_not_the_preform() {
-    // The leading preform box is tighter than the facets; the carve must still
-    // use the facet stone (a tool in the facet stone's top face).
-    let mut planes = box_planes([0.5, 0.1, 0.5]);
-    let preform_plane_count = planes.len();
-    planes.extend(box_planes([0.5, 0.25, 1.5]));
-    let tool = ball([0.0, 0.25, 0.0], 0.2);
-    let (extents, _, _) = measure_planes(
-        CataloguePlanesSource::DesignFile,
-        preform_plane_count,
-        &planes,
-        &[tool],
-    );
-    let volume = extents.expect("closes").volume;
-    assert!(volume < 1.5 && volume > 1.45, "{volume}");
-}
+    let schedule = resolve_catalogue_planes(&angle_table_record());
+    assert_eq!(schedule.fidelity(), GeometryFidelity::Schedule);
+    assert!(unresolved_measurement(&schedule).is_none());
 
-#[test]
-fn tools_that_remove_the_whole_stone_make_it_unmeasurable() {
-    let planes = box_planes([0.5, 0.25, 1.5]);
-    let everything = ball([0.0, 0.0, 0.0], 10.0);
-    let (extents, source, hull) =
-        measure_planes(CataloguePlanesSource::DesignFile, 0, &planes, &[everything]);
-    assert_eq!(source, SolidExtentsSource::Unbounded);
-    assert!(extents.is_none() && hull.is_none());
-}
+    let text = design_file_text(MaterialSelection::none(), None, None);
+    let measured = resolve_catalogue_planes(&record_with("flat.psdd", text.into_bytes()));
+    assert_eq!(measured.fidelity(), GeometryFidelity::Measured);
+    assert!(unresolved_measurement(&measured).is_none());
 
-#[test]
-fn a_planar_design_keeps_the_volume_of_the_plain_measure_bit_for_bit() {
-    use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
-    let planes = box_planes([0.3, 0.17, 1.1]);
-    let halfspaces: Vec<_> = planes
-        .iter()
-        .copied()
-        .map(GpuFacetPlane::to_halfspace_f64)
-        .collect();
-    let (plain, _) = measure_solid_with_vertices(&halfspaces).expect("closes");
-    let (extents, _, _) = measure_planes(CataloguePlanesSource::DesignFile, 0, &planes, &[]);
-    assert_eq!(
-        extents.expect("closes").volume.to_bits(),
-        plain.volume.to_bits()
-    );
+    let mut missing = angle_table_record();
+    missing.angle_settings.clear();
+    let placeholder = resolve_catalogue_planes(&missing);
+    assert!(matches!(
+        unresolved_measurement(&placeholder),
+        Some(Measurement::RecoveryUnresolved(reason)) if reason.contains("no usable cutting instructions")
+    ));
+
+    let mut concave = schedule;
+    concave.concave_error = Some("tier C1 meets nothing".to_owned());
+    assert!(matches!(
+        unresolved_measurement(&concave),
+        Some(Measurement::ConcaveUnresolved(reason)) if reason == "tier C1 meets nothing"
+    ));
 }
 
 fn extents() -> SolidExtents {

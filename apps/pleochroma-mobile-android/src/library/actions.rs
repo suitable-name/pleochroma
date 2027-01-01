@@ -119,13 +119,18 @@ fn import_done(window: &AppWindow, report: &ImportReport) {
         list::sync(rt, window);
     });
     let summary = format::import_message(report);
-    if report.failed.is_empty() {
+    if report.failed.is_empty() && report.warnings.is_empty() {
         toast::show(window, &summary);
     } else {
-        let body = format!("{summary}\n\n{}", format::failure_details(report, 5));
+        let body = format!("{summary}\n\n{}", format::import_details(report, 5));
+        let title = if report.failed.is_empty() {
+            "Imported With Notes"
+        } else {
+            "Some Files Were Not Imported"
+        };
         window.global::<Shell>().invoke_show_dialog(
             DIALOG_IMPORT_FAILED,
-            "Some Files Were Not Imported".into(),
+            title.into(),
             body.into(),
             "OK".into(),
             "".into(),

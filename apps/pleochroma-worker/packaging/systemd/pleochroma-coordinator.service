@@ -17,6 +17,10 @@ Description=Pleochroma coordinator
 Documentation=https://pleochroma.com
 Wants=network-online.target
 After=network-online.target
+# A permanent error (a mistyped flag, a missing certificate) must end in a failed unit, not in
+# a restart every five seconds for ever: ten starts within 120 seconds stop the unit.
+StartLimitIntervalSec=120
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -52,6 +56,8 @@ KillSignal=SIGTERM
 TimeoutStopSec=20
 Restart=on-failure
 RestartSec=5
+# Exit status 2 is a usage error (the whole usage page was printed): a restart cannot fix it.
+RestartPreventExitStatus=2
 
 # The GPU shader caches (the app's pipeline cache and Mesa's) live under the cache folder.
 # It must be writable, or every start compiles the shaders again: keep it below
@@ -73,10 +79,19 @@ Environment=XDG_CACHE_HOME=/var/lib/pleochroma/.cache
 #Environment=PLEOCHROMA_ASSET_CACHE_DIR=/var/lib/pleochroma/asset-cache
 #Environment=PLEOCHROMA_ASSET_CACHE_MIB=2048
 
+# Where the durable jobs live and how long a finished job is kept (defaults: "jobs" next to
+# --db, 168 hours).
+#Environment=PLEOCHROMA_JOB_DIR=/var/lib/pleochroma/jobs
+#Environment=PLEOCHROMA_JOB_RETENTION_HOURS=168
+
 # GPU rendering: the service user needs the device nodes in /dev/dri. Uncomment, and
 # check the group names with "ls -l /dev/dri" (some systems have only "video").
 # Do not add PrivateDevices=true: it hides /dev/dri.
 #SupplementaryGroups=video render
+# NVIDIA proprietary driver: the device nodes (/dev/nvidia0, /dev/nvidiactl, /dev/nvidia-uvm)
+# must already exist when the service starts, created at boot by nvidia-persistenced or by
+# udev rules. With NoNewPrivileges=true the setuid helper nvidia-modprobe cannot create them
+# on demand, and without them the GPU is not found and the service renders on the CPU.
 
 # Hardening. The service user can write only below /var/lib/pleochroma.
 NoNewPrivileges=true

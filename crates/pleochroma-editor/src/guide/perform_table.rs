@@ -12,10 +12,13 @@
 
 mod tiers;
 
+#[cfg(test)]
+pub(super) use tiers::groove;
+
 use super::{Perform, TierEntry, WORKED_EXAMPLE_ID, lesson_start_spec};
 
 /// The eight main ring positions on a 96-tooth, 8-fold gear, as the Indices field shows them.
-pub(super) const MAIN_RING: &str = "0, 12, 24, 36, 48, 60, 72, 84";
+pub const MAIN_RING: &str = "0, 12, 24, 36, 48, 60, 72, 84";
 
 /// What a listed step does.
 #[derive(Clone, Debug)]
@@ -82,6 +85,13 @@ fn solving() -> Vec<TableEntry> {
             Perform::delete("Table"),
         ),
         recipe(
+            "solving-yield-carat",
+            "Give the stone a size",
+            Perform::Yield {
+                girdle_diameter_mm: 8.0,
+            },
+        ),
+        recipe(
             "solving-history",
             "Change the pavilion",
             Perform::Tier(TierEntry::of("Pavilion Main").angle("41")),
@@ -94,6 +104,8 @@ fn solving() -> Vec<TableEntry> {
             Perform::undo(),
         ),
         recipe("solving-raw-text", "Undo the text edit", Perform::undo()),
+        // The recipe the event implies sets the design on screen, not the trial.
+        skip("solving-trials", "Make a trial the Baseline"),
         recipe(
             "optimizing-retarget-shift",
             "Undo the retarget",
@@ -141,7 +153,7 @@ fn worked_example() -> Vec<TableEntry> {
         recipe(
             id,
             "Add the pavilion main facets",
-            Perform::add_tier("-40.0", 2, "0.56", "P1", MAIN_RING),
+            Perform::add_tier("40.0", 2, "0.56", "P1", MAIN_RING),
         ),
         recipe(
             id,
@@ -153,7 +165,7 @@ fn worked_example() -> Vec<TableEntry> {
             "Add the table",
             Perform::add_tier("0.0", 2, "0.46", "T", ""),
         ),
-        // Optional, and its girdle diameter is the learner's own stone: no number to invent.
-        skip(id, "Yield and rendering (optional)"),
+        // The learner chooses the girdle width for their own stone.
+        skip(id, "Yield and carat weight (optional)"),
     ]
 }

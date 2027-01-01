@@ -3,45 +3,88 @@
 //!
 //! [`evaluate_all_axes_profiles_stepped`] is the same sweep with a progress and cancel hook
 //! between the evaluations, for callers that report progress or cancel.
+//!
+//! Both sweeps of all axes also fill the extras of every axis ([`AxisExtras`]); a tilt window
+//! and a sweep of one axis do not. [`tilt_to_window`] reads one number from a whole sweep.
+//!
+//! A sweep is rated under the standard, so it takes no lighting.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     finished::FinishedStone,
-    pose_batch::{AxesSweep, resolve_threads, run_poses, sweep_axes, sweep_axes_gated},
-    prepared::PreparedEval,
-    profile::{EVALUATIONS_PER_AXIS, PROFILE_AZIMUTHS_DEG, TILT_ANGLES_DEG},
-    small_tilt::{SMALL_TILT_POSE_COUNT, small_tilt_camera, small_tilt_mean, small_tilt_poses},
+    pose_batch::{
+        AxesSweep, AxisReadings, RATING_POSE, RatedPose, WorkerSpawnError, display_curves,
+        sweep_axes_gated, sweep_axes_gated_with_extras, sweep_axes_with_extras, sweep_jobs,
+    },
+    profile::{PROFILE_AZIMUTHS_DEG, TILT_ANGLES_DEG},
+    small_tilt::{
+        SMALL_TILT_POSE_COUNT, observe_small_tilt_mean, small_tilt_camera, small_tilt_poses,
+    },
 };
+#[cfg(test)]
+use super::{pose_batch::UNSAMPLED, prepared::PreparedEval, profile::EVALUATIONS_PER_AXIS};
 use crate::{
     geometry::{plane::GpuFacetPlane, tool::StoneGeometry},
-    optics::{materials::GemMaterial, raytracer::EnvironmentSource},
+    observation::{
+        Observation, ObservationCoverage, ObservationReason, ObservationStatus, ObservationValue,
+    },
+    optics::materials::GemMaterial,
 };
 
 /// One axis's three curves, each `TILT_ANGLES_DEG`-indexed (181 points, -90 to +90 degrees).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AxisProfile {
     /// Brilliance %.
+    #[serde(with = "curve_181")]
     pub brilliance: [f32; 181],
     /// Extinction %.
+    #[serde(with = "curve_181")]
     pub extinction: [f32; 181],
     /// Windowing %.
+    #[serde(with = "curve_181")]
     pub windowing: [f32; 181],
-    /// `false` when the stone had no planes and the curves are the neutral placeholders
-    /// (a constant 85 / 5 / 5), not measurements. A filter that tests a curve against a limit
-    /// must skip a profile with this `false`.
+    /// Whether every requested pose has complete measured coverage. When false, display values
+    /// may include neutral placeholders. Filters must require complete measurement.
     pub measured: bool,
+    /// The further curves of a sweep of all axes; `None` for a tilt window, a converted
+    /// triple and a profile written without them.
+    #[serde(default)]
+    pub extras: Option<Box<AxisExtras>>,
 }
 
 impl From<([f32; 181], [f32; 181], [f32; 181])> for AxisProfile {
-    /// A profile built from three curves counts as measured.
+    /// A legacy profile built from three finite curves counts as measured.
     fn from((brilliance, extinction, windowing): ([f32; 181], [f32; 181], [f32; 181])) -> Self {
         Self {
             brilliance,
             extinction,
             windowing,
-            measured: true,
+            measured: brilliance
+                .iter()
+                .chain(&extinction)
+                .chain(&windowing)
+                .copied()
+                .all(f32::is_finite),
+            extras: None,
         }
+    }
+}
+
+/// Serde for the 181-point curves of [`AxisProfile`]: serde derives arrays only up to 32
+/// elements, so a curve crosses as a sequence of its values.
+mod curve_181 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+    pub fn serialize<S: Serializer>(curve: &[f32; 181], serializer: S) -> Result<S::Ok, S::Error> {
+        curve.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f32; 181], D::Error> {
+        let values = Vec::<f32>::deserialize(deserializer)?;
+        values
+            .try_into()
+            .map_err(|_| D::Error::custom("a tilt curve must hold 181 values"))
     }
 }
 
@@ -50,33 +93,52 @@ impl From<([f32; 181], [f32; 181], [f32; 181])> for AxisProfile {
 pub struct SweepProgress {
     /// The axis being swept, an index into [`PROFILE_AZIMUTHS_DEG`].
     pub axis: usize,
-    /// Evaluations finished so far, over all axes.
+    /// Evaluations admitted so far. Parallel workers may still be tracing some of them.
     pub done: usize,
-    /// Evaluations the whole sweep takes ([`total_evaluations`]).
+    /// Evaluations planned for this sweep, including the shared pole once.
     pub total: usize,
 }
 
 impl AxisProfile {
-    /// The profiles of a finished sweep, each carrying the sweep's `measured` flag.
-    fn from_sweep(sweep: AxesSweep) -> Vec<Self> {
-        let measured = sweep.measured;
-        sweep
-            .axes
-            .into_iter()
-            .map(|[brilliance, extinction, windowing]| Self {
-                brilliance,
-                extinction,
-                windowing,
-                measured,
+    fn from_readings(readings: &AxisReadings, max_tilt_deg: u16) -> Self {
+        let [mut brilliance, mut extinction, mut windowing] = display_curves(readings);
+        let mut measured = true;
+        for (slot, &tilt) in TILT_ANGLES_DEG.iter().enumerate() {
+            if tilt.abs() <= f32::from(max_tilt_deg) {
+                measured &= readings[slot].coverage.is_measured();
+            } else {
+                brilliance[slot] = 0.0;
+                extinction[slot] = 0.0;
+                windowing[slot] = 0.0;
+            }
+        }
+        Self {
+            brilliance,
+            extinction,
+            windowing,
+            measured,
+            extras: None,
+        }
+    }
+
+    /// The profiles of a sweep of all axes, with their extras.
+    fn from_rated(axes: &[[RatedPose; 181]]) -> Vec<Self> {
+        axes.iter()
+            .map(|axis| {
+                let readings: AxisReadings = axis.map(|pose| pose.reading);
+                let mut profile = Self::from_readings(&readings, FULL_TILT_DEG);
+                profile.extras = Some(Box::new(AxisExtras::from_poses(axis)));
+                profile
             })
             .collect()
     }
 }
 
-/// Raytrace evaluations the whole sweep takes: 181 per axis, four axes (724).
+/// Raytrace evaluations the whole sweep takes: the pole once, then the 180 other poses of each
+/// of the four axes (721).
 #[must_use]
 pub const fn total_evaluations() -> usize {
-    PROFILE_AZIMUTHS_DEG.len() * EVALUATIONS_PER_AXIS
+    sweep_jobs(PROFILE_AZIMUTHS_DEG.len())
 }
 
 /// Sweeps every [`PROFILE_AZIMUTHS_DEG`] axis, each a full 181-point +-90 degree profile,
@@ -84,15 +146,14 @@ pub const fn total_evaluations() -> usize {
 ///
 /// Axis 0 is swept too, rather than reusing the live render's own value: that one covers
 /// only the positive half and cannot supply the negative half a full-axis sweep needs.
-/// About 724 raytrace evaluations; ~1.4 s on one core, spread over the machine's cores
-/// (at most 16).
+/// This takes 721 raytrace evaluations. Native builds use up to 16 threads, and `wasm32`
+/// runs on the calling thread.
 #[must_use]
 pub fn evaluate_all_axes_profiles(
     planes: &[GpuFacetPlane],
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
 ) -> Vec<AxisProfile> {
-    evaluate_all_axes_profiles_geom(StoneGeometry::planes_only(planes), material, environment)
+    evaluate_all_axes_profiles_geom(StoneGeometry::planes_only(planes), material)
 }
 
 /// [`evaluate_all_axes_profiles`] for a stone with tools; bit-identical to it when
@@ -101,30 +162,27 @@ pub fn evaluate_all_axes_profiles(
 pub fn evaluate_all_axes_profiles_geom(
     geom: StoneGeometry<'_>,
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
 ) -> Vec<AxisProfile> {
-    evaluate_all_axes_profiles_geom_threaded(geom, material, environment, None)
+    evaluate_all_axes_profiles_geom_threaded(geom, material, None)
 }
 
 /// [`evaluate_all_axes_profiles_geom`] with an explicit worker cap.
 ///
-/// All 724 poses share one prepared stone and run as one parallel batch. `max_threads` of
-/// `None` uses the machine's parallelism (at most 16); a caller that already parallelises
-/// across designs (the batch tilt curves) passes its share, `Some(1)` being the serial
-/// sweep on the calling thread. Each pose writes the curve slot it owns, so the curves are
+/// All 721 poses share one prepared stone. On native builds, `None` uses the machine's
+/// parallelism (at most 16 threads). A caller that already parallelises across designs can
+/// pass its share, with `Some(1)` running on the calling thread. On `wasm32` the sweep runs
+/// inline. Each pose writes the curve slot it owns, so the curves are
 /// bit-identical for any thread count, and the callers' serial f64 means over them are
 /// untouched.
 #[must_use]
 pub fn evaluate_all_axes_profiles_geom_threaded(
     geom: StoneGeometry<'_>,
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
 ) -> Vec<AxisProfile> {
     evaluate_all_axes_profiles_finished_threaded(
         FinishedStone::polished(geom),
         material,
-        environment,
         max_threads,
     )
 }
@@ -140,13 +198,11 @@ pub fn evaluate_all_axes_profiles_geom_threaded(
 pub fn evaluate_all_axes_profiles_finished_threaded(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
 ) -> Vec<AxisProfile> {
-    AxisProfile::from_sweep(sweep_axes(
+    AxisProfile::from_rated(&sweep_axes_with_extras(
         stone,
         material,
-        environment,
         &PROFILE_AZIMUTHS_DEG,
         max_threads,
     ))
@@ -157,31 +213,30 @@ pub fn evaluate_all_axes_profiles_finished_threaded(
 /// `step` is called with the sweep's [`SweepProgress`] and can stop the sweep by
 /// answering `false`, which returns `None`. When it never does, the curves are
 /// bit-identical to [`evaluate_all_axes_profiles`]'s.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`WorkerSpawnError`] when a worker thread cannot be spawned.
 pub fn evaluate_all_axes_profiles_stepped(
     planes: &[GpuFacetPlane],
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
     step: &mut dyn FnMut(SweepProgress) -> bool,
-) -> Option<Vec<AxisProfile>> {
-    evaluate_all_axes_profiles_stepped_geom(
-        StoneGeometry::planes_only(planes),
-        material,
-        environment,
-        step,
-    )
+) -> Result<Option<Vec<AxisProfile>>, WorkerSpawnError> {
+    evaluate_all_axes_profiles_stepped_geom(StoneGeometry::planes_only(planes), material, step)
 }
 
 /// [`evaluate_all_axes_profiles_stepped`] for a stone with tools; bit-identical to it
 /// when `geom.tools` is empty.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`WorkerSpawnError`] when a worker thread cannot be spawned.
 pub fn evaluate_all_axes_profiles_stepped_geom(
     geom: StoneGeometry<'_>,
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
     step: &mut dyn FnMut(SweepProgress) -> bool,
-) -> Option<Vec<AxisProfile>> {
-    evaluate_all_axes_profiles_stepped_geom_threaded(geom, material, environment, None, step)
+) -> Result<Option<Vec<AxisProfile>>, WorkerSpawnError> {
+    evaluate_all_axes_profiles_stepped_geom_threaded(geom, material, None, step)
 }
 
 /// [`evaluate_all_axes_profiles_stepped_geom`] with an explicit worker cap (see
@@ -189,21 +244,22 @@ pub fn evaluate_all_axes_profiles_stepped_geom(
 ///
 /// `step` runs on the calling thread only, never concurrently, in evaluation order. On a
 /// parallel run it is asked a few evaluations per worker ahead of the work, so a reported
-/// `done` leads the finished poses by a few milliseconds; the first `false` stops the
+/// `done` includes poses whose evaluation is still pending. The first `false` stops the
 /// sweep before the next batch starts. Serial runs (`Some(1)`, `wasm32`) interleave ask and
 /// evaluate exactly as the pre-parallel sweep did.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`WorkerSpawnError`] when a worker thread cannot be spawned.
 pub fn evaluate_all_axes_profiles_stepped_geom_threaded(
     geom: StoneGeometry<'_>,
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
     step: &mut dyn FnMut(SweepProgress) -> bool,
-) -> Option<Vec<AxisProfile>> {
+) -> Result<Option<Vec<AxisProfile>>, WorkerSpawnError> {
     evaluate_all_axes_profiles_stepped_finished_threaded(
         FinishedStone::polished(geom),
         material,
-        environment,
         max_threads,
         step,
     )
@@ -213,29 +269,62 @@ pub fn evaluate_all_axes_profiles_stepped_geom_threaded(
 ///
 /// See [`evaluate_all_axes_profiles_finished_threaded`]. Without a frosted facet in
 /// `stone.finishes` this is the polished stepped sweep, bit for bit.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`WorkerSpawnError`] when a worker thread cannot be spawned.
 pub fn evaluate_all_axes_profiles_stepped_finished_threaded(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
     step: &mut dyn FnMut(SweepProgress) -> bool,
-) -> Option<Vec<AxisProfile>> {
-    let total = total_evaluations();
-    let mut done = 0usize;
-    let sweep = sweep_axes_gated(
+) -> Result<Option<Vec<AxisProfile>>, WorkerSpawnError> {
+    evaluate_azimuths_profiles_stepped(stone, material, &PROFILE_AZIMUTHS_DEG, max_threads, step)
+}
+
+fn evaluate_azimuths_profiles_stepped(
+    stone: FinishedStone<'_>,
+    material: &GemMaterial,
+    azimuths: &[f32],
+    max_threads: Option<usize>,
+    step: &mut dyn FnMut(SweepProgress) -> bool,
+) -> Result<Option<Vec<AxisProfile>>, WorkerSpawnError> {
+    let swept = sweep_axes_gated_with_extras(
         stone,
         material,
-        environment,
+        azimuths,
+        max_threads,
+        &mut progress_gate(sweep_jobs(azimuths.len()), step),
+    )?;
+    Ok(swept.map(|axes| AxisProfile::from_rated(&axes)))
+}
+
+/// Calls `step` with the progress before each evaluation.
+fn progress_gate(
+    total: usize,
+    step: &mut dyn FnMut(SweepProgress) -> bool,
+) -> impl FnMut(usize) -> bool {
+    let mut done = 0;
+    move |axis| {
+        let go = step(SweepProgress { axis, done, total });
+        done += 1;
+        go
+    }
+}
+
+fn observed_axes_stepped(
+    stone: FinishedStone<'_>,
+    material: &GemMaterial,
+    max_threads: Option<usize>,
+    step: &mut dyn FnMut(SweepProgress) -> bool,
+) -> Result<Option<AxesSweep>, WorkerSpawnError> {
+    sweep_axes_gated(
+        stone,
+        material,
         &PROFILE_AZIMUTHS_DEG,
         max_threads,
-        &mut |axis| {
-            let go = step(SweepProgress { axis, done, total });
-            done += 1;
-            go
-        },
-    )?;
-    Some(AxisProfile::from_sweep(sweep))
+        &mut progress_gate(total_evaluations(), step),
+    )
 }
 
 /// The rating range of a Design Paths run, in degrees from table-up, when the run sets none.
@@ -252,9 +341,6 @@ const FULL_TILT_DEG: u16 = 90;
 /// The tilts, in degrees, at which [`small_tilt_windowing`] reads the windowing.
 const SMALL_TILT_READ_DEG: [f32; 4] = [5.0, 10.0, 15.0, 20.0];
 
-/// Window poses asked ahead of one cancel check, per worker thread.
-const WINDOW_CHUNK_PER_THREAD: usize = 4;
-
 /// The tilt profile cut to the tilts within a range, on the four profile axes.
 ///
 /// `axes` holds one [`AxisProfile`] per entry of [`PROFILE_AZIMUTHS_DEG`], each with its
@@ -262,7 +348,7 @@ const WINDOW_CHUNK_PER_THREAD: usize = 4;
 /// `|tilt| <= max_tilt_deg` are measured; the others are `0.0` and are never read by the
 /// functions of this module. The table-up entry (index 90) is traced once and is the same value
 /// on all four axes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TiltWindow {
     /// The range in degrees from table-up, at most 90.
     pub max_tilt_deg: u16,
@@ -271,7 +357,7 @@ pub struct TiltWindow {
 }
 
 /// The mean brilliance, windowing and extinction over a tilt range, in percent.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TiltMeans {
     /// Mean brilliance %.
     pub brilliance: f32,
@@ -281,20 +367,26 @@ pub struct TiltMeans {
     pub extinction: f32,
 }
 
+impl ObservationValue for TiltMeans {
+    fn is_finite(&self) -> bool {
+        [self.brilliance, self.windowing, self.extinction].is_finite()
+    }
+}
+
 /// The poses of a window and the `(axis, entry)` slot of each pose but the first.
 type WindowPoses = (Vec<(f32, f32)>, Vec<(usize, usize)>);
 
 /// The distinct poses of a window of `max_tilt_deg` (below 90) and where each lands.
 ///
-/// The first pose is the shared table-up pole. Then, per axis in order, the tilts `-1` to
-/// `-max` and `1` to `max` (a pair per degree). Every camera comes from
-/// [`small_tilt_camera`], the tilt-to-pose formula of the whole profile. The slots are
+/// The first pose is the shared table-up pole, the rating's own pose. Then, per axis in order,
+/// the tilts `-1` to `-max` and `1` to `max` (a pair per degree). Every other camera comes
+/// from [`small_tilt_camera`], the tilt-to-pose formula of the whole profile. The slots are
 /// `(axis, entry)` for every pose but the first.
 fn window_poses(max_tilt_deg: u16) -> WindowPoses {
     let reach = usize::from(max_tilt_deg);
     let mut poses = Vec::with_capacity(1 + 2 * reach * PROFILE_AZIMUTHS_DEG.len());
     let mut slots = Vec::with_capacity(2 * reach * PROFILE_AZIMUTHS_DEG.len());
-    poses.push(small_tilt_camera(PROFILE_AZIMUTHS_DEG[0], 0.0));
+    poses.push(RATING_POSE);
     for (axis, &azimuth) in PROFILE_AZIMUTHS_DEG.iter().enumerate() {
         for degrees in 1..=reach {
             let tilt = degrees as f32;
@@ -311,411 +403,282 @@ fn window_poses(max_tilt_deg: u16) -> WindowPoses {
 ///
 /// Every entry is the very pose of entry `90 +- tilt` of
 /// [`evaluate_all_axes_profiles_finished_threaded`], so a value is the same number whichever
-/// function traced it, except entry 90 (table-up) of every axis but the first: table-up is
-/// traced once and written to all four axes, so those take axis 0's pole and differ from the
-/// whole profile's by grid quantisation (`TILT_ANGLES_DEG`, see `profile.rs`). At 30 degrees that
-/// is 244 entries from 241 poses. From 90 degrees up it is the whole profile. `max_threads` is
-/// as in the whole-profile function. `cancel` is read between small batches of poses (and
-/// before each batch of the whole profile); `None` is returned only when it was set.
+/// function traced it, entry 90 (table-up) of every axis included: both trace the rating's own
+/// pose once and write it to all four axes. At 30 degrees that is 244 entries from 241 poses.
+/// From 90 degrees up it is the whole profile. `max_threads` is as in the whole-profile
+/// function. `cancel` is read between small batches of poses (and before each batch of the
+/// whole profile); `None` is returned only when it was set.
 #[must_use]
 pub fn evaluate_tilt_window_finished_threaded(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
     max_tilt_deg: u16,
     cancel: &AtomicBool,
 ) -> Option<TiltWindow> {
-    if max_tilt_deg >= FULL_TILT_DEG {
-        let axes = evaluate_all_axes_profiles_stepped_finished_threaded(
-            stone,
-            material,
-            environment,
-            max_threads,
-            &mut |_| !cancel.load(Ordering::Relaxed),
-        )?;
-        return Some(TiltWindow {
-            max_tilt_deg: FULL_TILT_DEG,
-            axes,
-        });
-    }
-    let prepared = PreparedEval::new_finished(stone.geom, stone.finishes, material, environment);
-    let threads = resolve_threads(max_threads);
-    let (poses, slots) = window_poses(max_tilt_deg);
-    let chunk = (threads * WINDOW_CHUNK_PER_THREAD).max(1);
-    let mut triples: Vec<[f32; 3]> = Vec::with_capacity(poses.len());
-    for batch in poses.chunks(chunk) {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        triples.extend(run_poses(prepared.as_ref(), batch, threads));
-    }
-    let mut axes = vec![
-        AxisProfile {
-            brilliance: [0.0; EVALUATIONS_PER_AXIS],
-            extinction: [0.0; EVALUATIONS_PER_AXIS],
-            windowing: [0.0; EVALUATIONS_PER_AXIS],
-            measured: prepared.is_some(),
-        };
-        PROFILE_AZIMUTHS_DEG.len()
-    ];
-    let (pole, others) = triples.split_first()?;
-    for axis in &mut axes {
-        axis.brilliance[FULL_TILT_DEG_INDEX] = pole[0];
-        axis.extinction[FULL_TILT_DEG_INDEX] = pole[1];
-        axis.windowing[FULL_TILT_DEG_INDEX] = pole[2];
-    }
-    for (&(axis, entry), triple) in slots.iter().zip(others) {
-        axes[axis].brilliance[entry] = triple[0];
-        axes[axis].extinction[entry] = triple[1];
-        axes[axis].windowing[entry] = triple[2];
-    }
-    Some(TiltWindow { max_tilt_deg, axes })
+    evaluate_tilt_window_observed(stone, material, max_threads, max_tilt_deg, cancel)
+        .ok()
+        .map(ObservedTiltWindow::into_display)
 }
 
-/// The mean over the entries of `axes` with `|tilt| <= max_tilt_deg`, in the order and with the
-/// arithmetic of the editor crate's `average_axis_profiles_within`.
-fn mean_within(axes: &[AxisProfile], max_tilt_deg: f32) -> TiltMeans {
-    let mut brilliance = 0.0_f64;
-    let mut windowing = 0.0_f64;
-    let mut extinction = 0.0_f64;
-    let mut samples = 0_u32;
-    for axis in axes {
-        for (index, tilt) in TILT_ANGLES_DEG.iter().enumerate() {
-            if tilt.abs() <= max_tilt_deg {
-                brilliance += f64::from(axis.brilliance[index]);
-                windowing += f64::from(axis.windowing[index]);
-                extinction += f64::from(axis.extinction[index]);
-                samples += 1;
+/// A tilt window with one observation and ray denominator per pose.
+pub struct ObservedTiltWindow {
+    max_tilt_deg: u16,
+    axes: Vec<AxisReadings>,
+}
+
+impl ObservedTiltWindow {
+    /// Returns one pose's brilliance, extinction and windowing in that order.
+    /// Slots outside the requested window are marked unavailable.
+    #[must_use]
+    pub fn pose(&self, axis: usize, slot: usize) -> Option<Observation<[f32; 3]>> {
+        self.axes.get(axis)?.get(slot).copied()
+    }
+
+    /// Reduces the measured entries inside the requested tilt range.
+    /// Returns an estimate for partial coverage and an unavailable empty aggregate.
+    #[must_use]
+    pub fn means_within(&self, max_tilt_deg: u16) -> Observation<TiltMeans> {
+        if max_tilt_deg > self.max_tilt_deg {
+            return Observation::unavailable(ObservationReason::NotRequested, 0);
+        }
+        reduce_tilt(self.axes.len(), f32::from(max_tilt_deg), |axis, slot| {
+            self.axes[axis][slot]
+        })
+    }
+
+    /// Windowing observations at 5, 10, 15 and 20 degrees, with eight poses per angle.
+    #[must_use]
+    pub fn small_tilt_windowing(&self) -> [Observation<f32>; 4] {
+        SMALL_TILT_READ_DEG.map(|tilt| {
+            if tilt > f32::from(self.max_tilt_deg) {
+                return Observation::unavailable(
+                    ObservationReason::NotRequested,
+                    SMALL_TILT_POSE_COUNT,
+                );
+            }
+            observe_small_tilt_mean(&small_tilt_readings(tilt, |axis, slot| {
+                self.pose(axis, slot).map_or_else(
+                    || Observation::unavailable(ObservationReason::NoSamples, 1),
+                    |reading| {
+                        Observation::new(reading.value.map(|values| values[2]), reading.coverage)
+                    },
+                )
+            }))
+        })
+    }
+
+    /// Converts the observed window into legacy display curves. Each axis is marked measured
+    /// only when every requested pose on it has complete coverage.
+    #[must_use]
+    pub fn into_display(self) -> TiltWindow {
+        let axes = self
+            .axes
+            .iter()
+            .map(|axis| AxisProfile::from_readings(axis, self.max_tilt_deg))
+            .collect();
+        TiltWindow {
+            max_tilt_deg: self.max_tilt_deg,
+            axes,
+        }
+    }
+}
+
+/// Traces the requested tilt window with the status of each pose preserved.
+///
+/// # Errors
+///
+/// Returns cancelled coverage if the caller set `cancel`. Cancelled windows publish no poses.
+pub fn evaluate_tilt_window_observed(
+    stone: FinishedStone<'_>,
+    material: &GemMaterial,
+    max_threads: Option<usize>,
+    max_tilt_deg: u16,
+    cancel: &AtomicBool,
+) -> Result<ObservedTiltWindow, ObservationCoverage> {
+    evaluate_tilt_window_observed_while(stone, material, max_threads, max_tilt_deg, &|| {
+        cancel.load(Ordering::Relaxed)
+    })
+}
+
+/// Traces the same tilt window while checking the caller's cancellation predicate.
+///
+/// # Errors
+///
+/// Returns cancelled coverage with no poses when stopped, or failed coverage when
+/// the sweep could not start.
+pub fn evaluate_tilt_window_observed_while(
+    stone: FinishedStone<'_>,
+    material: &GemMaterial,
+    max_threads: Option<usize>,
+    max_tilt_deg: u16,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ObservedTiltWindow, ObservationCoverage> {
+    families::tilt_window(stone, material, max_threads, max_tilt_deg, cancelled)
+}
+
+fn reduce_tilt(
+    axes: usize,
+    max_tilt_deg: f32,
+    reading: impl Fn(usize, usize) -> Observation<[f32; 3]>,
+) -> Observation<TiltMeans> {
+    let mut sums = [0.0_f64; 3];
+    let mut valid = 0_u32;
+    let mut expected = 0_u32;
+    let mut reason = ObservationReason::NoSamples;
+    for axis in 0..axes {
+        for (slot, tilt) in TILT_ANGLES_DEG.iter().enumerate() {
+            if tilt.abs() > max_tilt_deg {
+                continue;
+            }
+            expected += 1;
+            let reading = reading(axis, slot);
+            if let ObservationStatus::Failed(failure) = reading.coverage.status {
+                reason = failure;
+            }
+            if let Some(values) = reading.measured_value() {
+                if !values.into_iter().all(f32::is_finite) {
+                    reason = ObservationReason::NonFinite;
+                    continue;
+                }
+                valid += 1;
+                for (sum, value) in sums.iter_mut().zip(values) {
+                    *sum += f64::from(value);
+                }
             }
         }
     }
-    let samples = f64::from(samples.max(1));
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the UI/storage precision; the means are percentages in 0..=100"
-    )]
-    let [brilliance, windowing, extinction] = [
-        brilliance / samples,
-        windowing / samples,
-        extinction / samples,
-    ]
-    .map(|mean| mean as f32);
-    TiltMeans {
-        brilliance,
-        windowing,
-        extinction,
+    if valid == 0 {
+        return Observation::unavailable(reason, expected as usize);
     }
+    let [brilliance, extinction, windowing] =
+        sums.map(|sum| crate::cast::f64_to_f32(sum / f64::from(valid)));
+    let status = if valid == expected {
+        ObservationStatus::Measured
+    } else {
+        ObservationStatus::Estimated(ObservationReason::PartialCoverage)
+    };
+    Observation::new(
+        Some(TiltMeans {
+            brilliance,
+            windowing,
+            extinction,
+        }),
+        ObservationCoverage::new(status, valid as usize, expected as usize),
+    )
+}
+
+/// Reduces legacy axes that are marked measured, with exact finite-sample and expected counts.
+#[must_use]
+pub fn observe_tilt_window_means(window: &TiltWindow, max_tilt_deg: u16) -> Observation<TiltMeans> {
+    let axes = &window.axes;
+    let axis_count = PROFILE_AZIMUTHS_DEG.len();
+    let expected = axis_count * (2 * usize::from(max_tilt_deg.min(FULL_TILT_DEG)) + 1);
+    if window.max_tilt_deg > FULL_TILT_DEG || axes.len() > axis_count {
+        return Observation::new(
+            None,
+            ObservationCoverage::new(
+                ObservationStatus::Failed(ObservationReason::InvalidInput),
+                0,
+                expected,
+            ),
+        );
+    }
+    if max_tilt_deg > window.max_tilt_deg {
+        return Observation::unavailable(ObservationReason::NotRequested, expected);
+    }
+    reduce_tilt(axis_count, f32::from(max_tilt_deg), |axis_index, slot| {
+        let Some(measured) = axes.get(axis_index).filter(|axis| axis.measured) else {
+            return Observation::unavailable(ObservationReason::NoSamples, 1);
+        };
+        Observation::new(
+            Some([
+                measured.brilliance[slot],
+                measured.extinction[slot],
+                measured.windowing[slot],
+            ]),
+            ObservationCoverage::new(ObservationStatus::Measured, 1, 1),
+        )
+    })
 }
 
 /// The mean brilliance, windowing and extinction over the whole window.
 ///
-/// Over a window of 90 degrees this equals the editor crate's `average_axis_profiles`; over a
-/// narrower one, its `average_axis_profiles_within` with the same range.
+/// The numeric compatibility API uses NaN for incomplete coverage. Use
+/// [`observe_tilt_window_means`] to read the status and the sample counts.
 #[must_use]
 pub fn tilt_window_means(window: &TiltWindow) -> TiltMeans {
-    mean_within(&window.axes, f32::from(window.max_tilt_deg))
+    tilt_window_means_within(window, window.max_tilt_deg).unwrap_or(TiltMeans {
+        brilliance: f32::NAN,
+        windowing: f32::NAN,
+        extinction: f32::NAN,
+    })
 }
 
-/// The mean over the tilts up to `max_tilt_deg`, or `None` when the window is narrower than that.
-///
-/// It equals the editor crate's `average_axis_profiles_within` over the same entries.
+/// The mean over the requested range when the full set of observations is available.
 #[must_use]
 pub fn tilt_window_means_within(window: &TiltWindow, max_tilt_deg: u16) -> Option<TiltMeans> {
-    (max_tilt_deg <= window.max_tilt_deg)
-        .then(|| mean_within(&window.axes, f32::from(max_tilt_deg)))
+    let observed = observe_tilt_window_means(window, max_tilt_deg);
+    observed.measured_value()
 }
 
 /// The windowing at 5, 10, 15 and 20 degrees of tilt, read from the window.
 ///
 /// Each value is [`small_tilt_mean`] of the eight [`small_tilt_poses`] of that tilt, taken from
-/// the entries that hold those poses. `None` when the window is narrower than 20 degrees or
-/// does not hold the four axes.
+/// the entries that hold those poses. `None` when the window does not provide complete
+/// measured coverage for all four tilts.
 #[must_use]
 pub fn small_tilt_windowing(window: &TiltWindow) -> Option<[f32; 4]> {
-    if window.max_tilt_deg < 20 || window.axes.len() < PROFILE_AZIMUTHS_DEG.len() {
+    if !(20..=FULL_TILT_DEG).contains(&window.max_tilt_deg)
+        || window.axes.len() != PROFILE_AZIMUTHS_DEG.len()
+    {
         return None;
     }
-    let mut readings = [0.0_f32; 4];
-    for (reading, &tilt) in readings.iter_mut().zip(&SMALL_TILT_READ_DEG) {
-        let mut values = [0.0_f32; SMALL_TILT_POSE_COUNT];
-        for (pose, (value, &(_, signed))) in
-            values.iter_mut().zip(&small_tilt_poses(tilt)).enumerate()
-        {
-            let entry = TILT_ANGLES_DEG.iter().position(|&angle| angle == signed)?;
-            *value = window.axes[pose / 2].windowing[entry];
-        }
-        *reading = small_tilt_mean(&values);
+    let mut means = [0.0; 4];
+    for (mean, &tilt) in means.iter_mut().zip(&SMALL_TILT_READ_DEG) {
+        let readings = small_tilt_readings(tilt, |axis, slot| {
+            let axis = &window.axes[axis];
+            if !axis.measured {
+                return Observation::unavailable(ObservationReason::NoSamples, 1);
+            }
+            Observation::new(
+                Some(axis.windowing[slot]),
+                ObservationCoverage::new(ObservationStatus::Measured, 1, 1),
+            )
+        });
+        *mean = observe_small_tilt_mean(&readings).measured_value()?;
     }
-    Some(readings)
+    Some(means)
 }
+
+fn small_tilt_readings(
+    tilt: f32,
+    reading: impl Fn(usize, usize) -> Observation<f32>,
+) -> [Observation<f32>; SMALL_TILT_POSE_COUNT] {
+    let poses = small_tilt_poses(tilt);
+    std::array::from_fn(|pose| {
+        TILT_ANGLES_DEG
+            .iter()
+            .position(|&slot| slot == poses[pose].1)
+            .map_or_else(
+                || Observation::unavailable(ObservationReason::NotRequested, 1),
+                |slot| reading(pose / 2, slot),
+            )
+    })
+}
+
+mod extras;
+mod families;
+mod subset;
+mod window_onset;
+
+pub use extras::{AxisExtras, NO_EXTRA_READING};
+pub(in crate::color::metrics) use families::{axis_readings, axis_readings_stepped};
+pub use subset::{TiltAxisSelectionError, evaluate_selected_axes_profiles_stepped_finished_threaded};
+pub use window_onset::{TiltToWindow, WINDOW_ONSET_PCT, tilt_to_window};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        color::metrics::{
-            TILT_ANGLES_DEG, evaluate_full_axis_profile_at_azimuth,
-            evaluate_full_axis_profile_at_azimuth_stepped, evaluate_gem_optical_metrics,
-        },
-        geometry::cuts::StandardGemCuts,
-        optics::raytracer::LightingPreset,
-    };
+mod status_tests;
 
-    /// The light pose the sweep tests run under.
-    const fn studio() -> EnvironmentSource<'static> {
-        LightingPreset::RingLights.studio(1.0, 0.85, 0.95)
-    }
-
-    fn bits(curves: &([f32; 181], [f32; 181], [f32; 181])) -> Vec<u32> {
-        curves
-            .0
-            .iter()
-            .chain(&curves.1)
-            .chain(&curves.2)
-            .map(|v| v.to_bits())
-            .collect()
-    }
-
-    /// The full-axis function, re-derived from the metric it is built on (tilt `t` looks
-    /// from pitch `90 - |t|`, at the axis azimuth for `t >= 0` and its opposite for
-    /// `t < 0`), and the stepped variant: bit-identical, one gate call per evaluation.
-    #[test]
-    fn a_full_axis_profile_is_the_metric_at_each_tilt_pose_and_the_stepped_one_matches() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let plain = evaluate_full_axis_profile_at_azimuth(&planes, &material, 45.0, studio());
-        for &index in &[0usize, 37, 90, 101, 180] {
-            let tilt = TILT_ANGLES_DEG[index];
-            let azimuth = if tilt >= 0.0 { 45.0f32 } else { 225.0 };
-            let m = evaluate_gem_optical_metrics(
-                &planes,
-                &material,
-                azimuth.to_radians(),
-                (90.0 - tilt.abs()).to_radians(),
-                studio(),
-            );
-            assert_eq!(plain.0[index].to_bits(), m.brilliance_pct.to_bits());
-            assert_eq!(plain.1[index].to_bits(), m.extinction_pct.to_bits());
-            assert_eq!(plain.2[index].to_bits(), m.windowing_pct.to_bits());
-        }
-        let mut gate_calls = 0usize;
-        let stepped = evaluate_full_axis_profile_at_azimuth_stepped(
-            &planes,
-            &material,
-            45.0,
-            studio(),
-            &mut || {
-                gate_calls += 1;
-                true
-            },
-        )
-        .expect("never stopped");
-        assert_eq!(bits(&stepped), bits(&plain));
-        assert_eq!(gate_calls, EVALUATIONS_PER_AXIS);
-    }
-
-    /// An empty plane set sweeps to constant placeholder curves that a "windowing below X"
-    /// filter would pass; every profile of it is marked not measured, the tuple functions'
-    /// stone check says the same, and a stepped sweep carries the flag too.
-    #[test]
-    fn an_empty_plane_set_is_not_a_measured_profile() {
-        let material = GemMaterial::diamond();
-        let profiles = evaluate_all_axes_profiles(&[], &material, studio());
-        assert_eq!(profiles.len(), PROFILE_AZIMUTHS_DEG.len());
-        for profile in &profiles {
-            assert!(profile.windowing.iter().all(|&w| w < 20.0));
-            assert!(!profile.measured);
-        }
-        let passing = profiles
-            .iter()
-            .filter(|profile| profile.measured && profile.windowing.iter().all(|&w| w < 20.0))
-            .count();
-        assert_eq!(
-            passing, 0,
-            "a filter that skips unmeasured results passes none"
-        );
-        let stepped = evaluate_all_axes_profiles_stepped(&[], &material, studio(), &mut |_| true)
-            .expect("never stopped");
-        assert!(stepped.iter().all(|profile| !profile.measured));
-        assert!(!crate::color::metrics::profile_is_measured(
-            StoneGeometry::planes_only(&[])
-        ));
-        let planes = StandardGemCuts::standard_round_brilliant();
-        assert!(crate::color::metrics::profile_is_measured(
-            StoneGeometry::planes_only(&planes)
-        ));
-    }
-
-    #[test]
-    fn the_stepped_sweep_reports_every_evaluation_and_stops_when_told() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let mut seen = Vec::new();
-        let stopped = evaluate_all_axes_profiles_stepped(&planes, &material, studio(), &mut |p| {
-            seen.push(p);
-            seen.len() < 190
-        });
-        assert!(stopped.is_none());
-        assert_eq!(seen.len(), 190, "nothing is asked for after the refusal");
-        let first = SweepProgress {
-            axis: 0,
-            done: 0,
-            total: 724,
-        };
-        assert_eq!(seen[0], first);
-        assert_eq!(seen[180].axis, 0);
-        assert_eq!(
-            seen[181].axis, 1,
-            "the second axis starts after 181 evaluations"
-        );
-        assert_eq!(seen[181].done, 181);
-        assert_eq!(total_evaluations(), 724);
-    }
-
-    fn window_of(max_tilt_deg: u16) -> TiltWindow {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        evaluate_tilt_window_finished_threaded(
-            FinishedStone::polished(StoneGeometry::planes_only(&planes)),
-            &material,
-            studio(),
-            None,
-            max_tilt_deg,
-            &AtomicBool::new(false),
-        )
-        .expect("not cancelled")
-    }
-
-    /// A window of 30 degrees is 244 entries from 241 poses.
-    #[test]
-    fn a_window_of_thirty_degrees_traces_241_poses_for_244_entries() {
-        let (poses, slots) = window_poses(30);
-        assert_eq!(poses.len(), 241);
-        assert_eq!(slots.len(), 240);
-        let mut entries: Vec<(usize, usize)> = slots;
-        entries.extend((0..4).map(|axis| (axis, 90)));
-        entries.sort_unstable();
-        entries.dedup();
-        assert_eq!(entries.len(), 244);
-    }
-
-    /// Each entry of a window is bit-equal to the entry of the whole profile; at 90 it is the
-    /// whole profile; the means of a whole profile are the means of its window of 90.
-    #[test]
-    fn a_window_holds_the_entries_of_the_whole_profile() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let whole = evaluate_all_axes_profiles_finished_threaded(
-            FinishedStone::polished(StoneGeometry::planes_only(&planes)),
-            &material,
-            studio(),
-            None,
-        );
-        let window = window_of(30);
-        assert_eq!(window.max_tilt_deg, 30);
-        assert_eq!(window.axes.len(), 4);
-        for (axis, (cut, full)) in window.axes.iter().zip(&whole).enumerate() {
-            for (index, tilt) in TILT_ANGLES_DEG.iter().enumerate() {
-                if tilt.abs() > 30.0 || (index == 90 && axis > 0) {
-                    continue;
-                }
-                assert_eq!(
-                    cut.brilliance[index].to_bits(),
-                    full.brilliance[index].to_bits()
-                );
-                assert_eq!(
-                    cut.extinction[index].to_bits(),
-                    full.extinction[index].to_bits()
-                );
-                assert_eq!(
-                    cut.windowing[index].to_bits(),
-                    full.windowing[index].to_bits()
-                );
-            }
-            assert_eq!(
-                cut.windowing[90].to_bits(),
-                window.axes[0].windowing[90].to_bits()
-            );
-            assert!(cut.measured);
-        }
-        let full_window = window_of(90);
-        assert_eq!(full_window.axes, whole);
-        let means = tilt_window_means(&full_window);
-        let within = tilt_window_means_within(&full_window, 90).expect("inside the window");
-        assert_eq!(means, within);
-        let inner = tilt_window_means_within(&full_window, 30).expect("inside the window");
-        let own = tilt_window_means(&window);
-        assert!((inner.windowing - own.windowing).abs() < 1e-3);
-        assert!(tilt_window_means_within(&window, 45).is_none());
-    }
-
-    /// The small-tilt windowing is the mean of the eight entries of each tilt, and a window
-    /// narrower than 20 degrees has none.
-    #[test]
-    fn the_small_tilt_windowing_reads_the_eight_entries() {
-        let window = window_of(20);
-        let readings = small_tilt_windowing(&window).expect("20 degrees are inside");
-        for (reading, &tilt) in readings.iter().zip(&SMALL_TILT_READ_DEG) {
-            let mut values = [0.0_f32; SMALL_TILT_POSE_COUNT];
-            for (pose, value) in values.iter_mut().enumerate() {
-                let signed = if pose % 2 == 0 { -tilt } else { tilt };
-                let entry = TILT_ANGLES_DEG
-                    .iter()
-                    .position(|&a| a == signed)
-                    .expect("entry");
-                *value = window.axes[pose / 2].windowing[entry];
-            }
-            assert_eq!(reading.to_bits(), small_tilt_mean(&values).to_bits());
-        }
-        assert!(small_tilt_windowing(&window_of(15)).is_none());
-    }
-
-    /// A set flag stops the trace before any pose and gives `None`, in a window and at 90.
-    #[test]
-    fn a_cancelled_trace_gives_none() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let cancelled = AtomicBool::new(true);
-        for range in [30u16, 90] {
-            assert!(
-                evaluate_tilt_window_finished_threaded(
-                    FinishedStone::polished(StoneGeometry::planes_only(&planes)),
-                    &material,
-                    studio(),
-                    Some(1),
-                    range,
-                    &cancelled,
-                )
-                .is_none()
-            );
-        }
-    }
-
-    /// A flag set while the trace runs (a few milliseconds in, long before any of these traces
-    /// could finish) stops it too: the flag is read between batches in a window and at every
-    /// evaluation of a whole profile.
-    #[test]
-    fn a_flag_set_mid_trace_gives_none() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        for range in [30u16, 90] {
-            let cancelled = AtomicBool::new(false);
-            let window = std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    cancelled.store(true, Ordering::Relaxed);
-                });
-                evaluate_tilt_window_finished_threaded(
-                    FinishedStone::polished(StoneGeometry::planes_only(&planes)),
-                    &material,
-                    studio(),
-                    Some(1),
-                    range,
-                    &cancelled,
-                )
-            });
-            assert!(window.is_none(), "range {range}");
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

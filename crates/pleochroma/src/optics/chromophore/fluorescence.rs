@@ -225,12 +225,8 @@ pub fn uv_glow(
 }
 
 /// A catalogue value (`f64` in the data files) as the `f32` the band types hold.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bands, yields and hues are stored as f32; the values are wavelengths, fractions and angles in the normal float range"
-)]
-const fn f32_of(value: f64) -> f32 {
-    value as f32
+fn f32_of(value: f64) -> f32 {
+    crate::cast::f64_to_f32(value)
 }
 
 /// CIELAB hue angle (degrees) of `xyz` scaled to a relative luminance of [`HUE_REFERENCE_Y`]
@@ -256,16 +252,13 @@ fn swatch_srgb(xyz: Vec3, photon_yield: f32) -> [f32; 3] {
     if peak <= 0.0 {
         return [0.0; 3];
     }
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "kept unfused: `mul_add` rounds once and would move the swatch brightness by a last bit against the existing readouts"
-    )]
-    let gain = 0.1 + 0.9 * (photon_yield / STRONG_YIELD).min(1.0);
-    let lit = linear / peak * gain;
+    let lift = 0.9 * (photon_yield / STRONG_YIELD).min(1.0);
+    let gain = 0.1 + lift;
+    let lit_rgb = linear / peak * gain;
     [
-        TransferFunction::Srgb.encode(lit.x),
-        TransferFunction::Srgb.encode(lit.y),
-        TransferFunction::Srgb.encode(lit.z),
+        TransferFunction::Srgb.encode(lit_rgb.x),
+        TransferFunction::Srgb.encode(lit_rgb.y),
+        TransferFunction::Srgb.encode(lit_rgb.z),
     ]
 }
 
@@ -312,7 +305,7 @@ fn report_impl(
     let strength = recipe.strength.clamp(0.0, MAX_STRENGTH);
 
     let mut warnings = Vec::new();
-    let amounts = clamped_amounts(catalogue, host, recipe, &mut warnings);
+    let amounts = clamped_amounts(host, recipe, &mut warnings)?;
     if !host.end_members.is_empty() {
         let sum: f64 = host
             .end_members
@@ -657,8 +650,19 @@ mod tests {
         assert_eq!(h3.emitters().len(), 2, "N3 and H3");
         let mut r = recipe("diamond", &[("N", 500.0)]);
         r.treatments = vec!["irradiation_anneal_nv".to_string()];
+        let forbidden = resolve_fluorescence(cat(), &r);
+        assert_eq!(
+            forbidden.emitters().len(),
+            1,
+            "aggregated nitrogen only supplies N3"
+        );
+        r.treatments.push("isolated_nitrogen_type_ib".to_owned());
         let nv = fluorescence_report(cat(), &r);
-        assert_eq!(nv.fluorescence.emitters().len(), 2, "N3 and NV");
+        assert_eq!(
+            nv.fluorescence.emitters().len(),
+            1,
+            "isolated nitrogen supplies NV"
+        );
         assert!(nv.fluorescence.emitters().iter().any(|e| {
             e.emission
                 .iter()

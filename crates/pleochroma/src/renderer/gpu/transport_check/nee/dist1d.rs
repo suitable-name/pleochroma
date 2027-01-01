@@ -1,12 +1,13 @@
 //! Tier 2 check for `Distribution1D::find_bucket`'s binary search
-//! (`dist1d_find_bucket`).
+//! (the shipped `dist1d_find_bucket`, called through `shaders/nee_probe.wgsl`).
 
 use crate::renderer::{
     env_map::{Distribution1D, Distribution2D},
     env_map_gpu::HdrEnvGpuData,
     gpu::{
         compute,
-        transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
+        self_check_error::{InCheck, SelfCheck},
+        transport_check::{UlpAccumulator, UlpCheckResult},
     },
 };
 
@@ -111,18 +112,22 @@ fn black_run_map() -> crate::renderer::env_map::EnvironmentMap {
 ///
 /// Covers the smooth synthetic map and a map with black texel runs (zero-width buckets).
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when a dispatch or a readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_dist1d_find_bucket(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<Dist1dFindBucketCase> {
+) -> SelfCheck<UlpCheckResult<Dist1dFindBucketCase>> {
     let mut acc = UlpAccumulator::new("dist1d_find_bucket", 0, 0.0);
     for map in [synthetic_test_map(), black_run_map()] {
-        record_map(ctx, &map, &mut acc);
+        record_map(ctx, &map, &mut acc)?;
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 /// Dispatches the bucket search for one map and records every comparison into `acc`.
@@ -130,8 +135,8 @@ fn record_map(
     ctx: &crate::renderer::gpu::GpuContext,
     map: &crate::renderer::env_map::EnvironmentMap,
     acc: &mut UlpAccumulator<Dist1dFindBucketCase>,
-) {
-    let gpu_data = HdrEnvGpuData::upload(&ctx.device, map);
+) -> SelfCheck<()> {
+    let gpu_data = HdrEnvGpuData::upload(&ctx.device, map)?;
     let (cases, cpu_expected) = build_dist1d_find_bucket_cases(map);
     let total = cases.len();
 
@@ -150,14 +155,15 @@ fn record_map(
     let pipeline = compute::create_compute_pipeline(
         &ctx.device,
         "dist1d_find_bucket_main",
-        SHADER_SRC,
+        &super::probe_source(),
         "dist1d_find_bucket_main",
     );
+    // The shipped `dist1d_find_bucket` reads `dist_cdf` (binding 13).
     let bind_group = compute::bind_buffers(
         &ctx.device,
         "dist1d find bucket bind group",
         &pipeline,
-        &[(63, &gpu_data.dist_cdf), (67, &in_buf), (68, &out_buf)],
+        &[(13, &gpu_data.dist_cdf), (67, &in_buf), (68, &out_buf)],
     );
     let workgroups = u32::try_from(total)
         .expect("the case count fits u32")
@@ -168,8 +174,9 @@ fn record_map(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<u32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("nee::dist1d")?;
+    let gpu_out: Vec<u32> = ctx.checked_readback(&out_buf, total, "nee::dist1d")?;
 
     for (idx, case) in cases.iter().enumerate() {
         acc.record(
@@ -179,4 +186,5 @@ fn record_map(
             gpu_out[idx] as f32,
         );
     }
+    Ok(())
 }

@@ -5,16 +5,19 @@
 //! [`super::optimize_run`].
 
 use super::{
-    RETARGET_ASYNC, apply_ghost_preview_or_revert,
+    RETARGET_ASYNC,
+    advanced_in_use::HiddenRetargetSettings,
     check_run::{begin_check, reset_check},
-    material::{
-        initial_target_index, resolve_target_selection, resolved_material_from_selection_for_design,
-    },
+    checked_target::CheckedTarget,
+    material::{TargetForm, initial_target, resolve_target},
     optimize_run::{
         cancel_optimize_run, prepare_for_plan, push_options, refresh_estimate, reset_search_ui,
         select_candidate, start_search,
     },
-    proposal_view::{plan_view, push_retarget_view, push_target_error, push_target_readout},
+    proposal_view::{
+        RetargetView, plan_view, push_retarget_view, push_target_error, push_target_readout,
+        shown_target_options,
+    },
     sync_embedded_comparison,
 };
 use crate::{
@@ -27,20 +30,18 @@ use crate::{
             stale::{self, ResultKind},
             stall_guard::stall_guard,
             state::{EditorState, design_material_options},
-            view,
         },
         render::render_visibility::recompute_tab_visible,
-        solid_preview::preview_state::SolidPreviewState,
     },
 };
 use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::Design;
+use pleochroma_editor::{HistoryDesignId, ResultBasis};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
     rc::Rc,
-    sync::{Arc, Mutex, atomic::Ordering as AtomicOrdering},
+    sync::{Arc, Mutex},
 };
 
 /// Shown in place of the table when no tier has a slope the retarget could change.
@@ -49,54 +50,55 @@ const NOTHING_TO_RETARGET: &str =
 
 /// The first note of Optimize mode before a search has run: the table lists the Shift angles
 /// the search would start from, not a result.
-const SEED_NOTE: &str = "These are the Shift angles the search starts from. Press Search to look for better ones; the options it finds are listed below.";
+const SEED_NOTE: &str = "These are the Shift angles the search starts from. Press Search to look for better ones; the candidates it finds are listed under Results.";
 
-/// Reads `render_ctx`'s current custom materials, resolves the target against them plus
+/// Takes `render_ctx`'s shared material list, resolves the target against it plus
 /// `RetargetModel`'s own target picker fields, then builds the Shift plan. Shows the target
 /// readout, or the error and `None` when the picker text cannot be used. The common first
 /// half of the Shift and Optimize rebuilds below.
-fn resolve_plan(
+pub(super) fn resolve_plan(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     design: &Design,
     crown: CrownShift,
-) -> Option<(RetargetPlan, Vec<GemMaterial>)> {
+) -> Option<(RetargetPlan, Arc<Vec<GemMaterial>>, CheckedTarget)> {
     super::shift_seed::clear();
     let combo_index = ui.global::<RetargetModel>().get_target_material_index();
     let ri_text = ui.global::<RetargetModel>().get_target_ri_override_text();
-    // Cloned under the same lock as the resolution: `retarget_view` needs the catalogue the
-    // target was resolved against, and a second lock could see a material saved in between.
-    let (selection, target, custom_materials) = {
-        let ctx = render_ctx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The Result-returning resolver is used, so an unparseable override is reported
-        // rather than silently resolved against `design.material` (see `push_target_error`).
-        match resolve_target_selection(design, &ctx.custom_materials, combo_index, &ri_text) {
-            Ok(selection) => {
-                // The new material is scored in the orientation the design already has.
-                let target = resolved_material_from_selection_for_design(
-                    &selection,
-                    &ctx.custom_materials,
-                    &design.render_effects,
-                );
-                let custom_materials = ctx.custom_materials.as_ref().clone();
-                (selection, target, custom_materials)
-            }
-            Err(message) => {
-                drop(ctx);
-                push_target_error(ui, &message);
-                return None;
-            }
+    // The list as the cutter sees it: the index is resolved against it, so a catalogue that
+    // changed since is refused (`resolve_target`), never read as another material.
+    let shown = shown_target_options(ui);
+    // One list for the resolution and the plan: a material saved in between is not seen.
+    let custom_materials = RenderContext::custom_catalog(render_ctx);
+    // The Result-returning resolver is used, so an unparseable override is reported
+    // rather than silently resolved against `design.material` (see `push_target_error`).
+    let form = TargetForm {
+        options: &shown,
+        combo_index,
+        ri_override_text: &ri_text,
+    };
+    let (selection, target) = match resolve_target(design, &custom_materials, form) {
+        Ok(resolved) => resolved,
+        Err(message) => {
+            push_target_error(ui, &message);
+            return None;
         }
     };
     push_target_readout(ui, &selection, &target);
-    let plan = build_shift_plan(design, &target, crown, &custom_materials);
-    Some((plan, custom_materials))
+    let plan = match build_shift_plan(design, &target, crown, &custom_materials) {
+        Ok(plan) => plan,
+        Err(problem) => {
+            push_target_error(ui, &problem.sentence());
+            return None;
+        }
+    };
+    // The check is made for exactly this target; Apply refuses a different one.
+    let checked = CheckedTarget::of(&selection, &custom_materials);
+    Some((plan, custom_materials, checked))
 }
 
 /// Shift mode: builds the plan, pushes its rows and notes and starts the off-thread validity
-/// check ([`begin_check`], `generation` is the design generation the plan is built against).
+/// check for the design the plan describes.
 /// The common body [`setup_retarget_open_callback`] and Shift mode's branch of
 /// [`setup_retarget_proposal_changed_callback`] both need.
 ///
@@ -106,13 +108,15 @@ fn resolve_plan(
 pub(super) fn rebuild_and_push(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    design: &Design,
-    generation: u64,
+    design: &Arc<Design>,
+    at: HistoryDesignId,
     crown: CrownShift,
 ) -> Option<RetargetProposal> {
-    let (plan, custom_materials) = resolve_plan(ui, render_ctx, design, crown)?;
+    let (plan, custom_materials, checked) = resolve_plan(ui, render_ctx, design, crown)?;
+    let plan = Arc::new(plan);
     let mut view = plan_view(&plan).with_tier_names(design);
     if plan.is_empty() {
+        super::optimize_run::clear_probe(ui);
         view.rows.clear();
         view.notes.push(NOTHING_TO_RETARGET.to_string());
         push_retarget_view(ui, view);
@@ -121,8 +125,32 @@ pub(super) fn rebuild_and_push(
     }
     push_retarget_view(ui, view);
     let proposal = plan.proposal();
-    begin_check(ui, design, plan, &custom_materials, generation);
+    begin_check(ui, design, &plan, &custom_materials, at, checked);
     Some(proposal)
+}
+
+/// The table Optimize mode shows before a search: the Shift angles it starts from.
+pub(super) fn seed_view(plan: &RetargetPlan, design: &Design) -> RetargetView {
+    let mut view = plan_view(plan).with_tier_names(design);
+    view.notes.insert(0, SEED_NOTE.to_string());
+    view
+}
+
+/// Lists the Shift angles of `plan`, made for the design at `at`, and stamps them in the same
+/// call.
+pub(super) fn show_seed(
+    ui: &MainWindow,
+    plan: &RetargetPlan,
+    design: &Design,
+    at: &HistoryDesignId,
+) {
+    push_retarget_view(ui, seed_view(plan, design));
+    stale::stamp(
+        ui,
+        ResultKind::Retarget,
+        ResultBasis::at(at.clone()),
+        at,
+    );
 }
 
 /// Optimize mode validates its Shift reference independently of the selected candidate.
@@ -130,32 +158,37 @@ pub(super) fn rebuild_and_push(
 fn rebuild_seed(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    design: &Design,
+    design: &Arc<Design>,
+    at: HistoryDesignId,
     generation: u64,
     crown: CrownShift,
 ) {
-    let Some((plan, custom)) = resolve_plan(ui, render_ctx, design, crown) else {
+    stale::clear(ui, ResultKind::Retarget);
+    let Some((plan, custom, checked)) = resolve_plan(ui, render_ctx, design, crown) else {
         return;
     };
+    let plan = Arc::new(plan);
     reset_check(ui);
-    let mut view = plan_view(&plan).with_tier_names(design);
     if plan.is_empty() {
+        super::optimize_run::clear_probe(ui);
+        let mut view = plan_view(&plan).with_tier_names(design);
         view.rows.clear();
         view.notes.push(NOTHING_TO_RETARGET.to_string());
         push_retarget_view(ui, view);
         return;
     }
-    view.notes.insert(0, SEED_NOTE.to_string());
-    push_retarget_view(ui, view);
+    show_seed(ui, &plan, design, &at);
     prepare_for_plan(ui, design, &plan, generation);
-    begin_check(ui, design, plan, &custom, generation);
+    begin_check(ui, design, &plan, &custom, at, checked);
 }
 
 /// "Retarget for material...": opens the dialog and builds the first proposal in Shift mode
 /// with default crown settings. The dialog's `in-out` properties can carry over from an earlier
 /// session, so every default is set here. Also seeds the target picker from `design`'s own
 /// material (see "Where the target material comes from" in `mod.rs`), fills the Optimize tab's
-/// option lists, and drops any search result left in [`super::RETARGET_ASYNC`].
+/// option lists, and drops any search result left in [`super::RETARGET_ASYNC`]. Queued edits
+/// and typed text are applied first, so the proposal, its check and the comparison are made
+/// for one design.
 pub(in crate::gui::editor) fn setup_retarget_open_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -169,41 +202,28 @@ pub(in crate::gui::editor) fn setup_retarget_open_callback(
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        RETARGET_ASYNC.with(|cell| cell.borrow_mut().cancel_and_supersede());
-        stale::clear(ResultKind::Retarget);
+        if !crate::gui::editor::drain_pending_edits(&ui) {
+            return;
+        }
+        super::supersede_run(&ui);
+        // A crown rebuild queued by the previous session must not run in this one.
+        RETARGET_ASYNC.with_mut(|run| run.tokens.dialog_changed());
+        stale::clear(&ui, ResultKind::Retarget);
 
         let mut st = state.borrow_mut();
         ui.global::<RetargetModel>().set_mode_index(0);
-        ui.global::<RetargetModel>().set_crown_fraction(0.0);
-        ui.global::<RetargetModel>().set_scale_crown_by_ratio(false);
-        ui.global::<RetargetModel>()
-            .set_crown_follows_pavilion(true);
-        ui.global::<RetargetModel>().set_keep_look(true);
-        ui.global::<RetargetModel>().set_girdle_allowance(true);
         reset_search_ui(&ui);
-        ui.global::<RetargetModel>().set_free_tier_count(0);
+        super::optimize_run::clear_probe(&ui);
+        // The lists come first: a combo box clamps its index to its list.
         push_options(&ui);
-        // The viewport ghost preview is never used while the dialog is open (the
-        // viewport is paused behind the modal and the embedded comparison pane shows
-        // the proposal), so it is forced off: a previous session's value must not
-        // put a stale ghost into the shared viewport.
-        ui.global::<RetargetModel>().set_preview_enabled(false);
-
-        let options = {
-            let ctx = render_ctx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            design_material_options(&ctx.custom_materials)
-        };
+        HiddenRetargetSettings::defaults().put_in(&ui);
+        refresh_estimate(&ui);
+        let options = design_material_options(&RenderContext::custom_catalog(&render_ctx));
+        let initial = initial_target(&st.design.material, &options);
         ui.global::<RetargetModel>()
-            .set_target_material_index(initial_target_index(&st.design.material, &options));
-        ui.global::<RetargetModel>().set_target_ri_override_text(
-            st.design
-                .material
-                .refractive_index_override
-                .map_or_default(|v| format!("{v}"))
-                .into(),
-        );
+            .set_target_material_index(initial.combo_index);
+        ui.global::<RetargetModel>()
+            .set_target_ri_override_text(initial.ri_text.into());
         ui.global::<RetargetModel>()
             .set_material_options(ModelRc::new(VecModel::from(
                 options
@@ -212,18 +232,24 @@ pub(in crate::gui::editor) fn setup_retarget_open_callback(
                     .collect::<Vec<_>>(),
             )));
 
-        let generation = st.generation.load(AtomicOrdering::Relaxed);
-        let proposal = rebuild_and_push(
-            &ui,
-            &render_ctx,
-            &st.design,
-            generation,
-            CrownShift::default(),
-        );
+        let at = st.current_design_id();
+        let proposal = match initial.error {
+            None => rebuild_and_push(
+                &ui,
+                &render_ctx,
+                &Arc::new(st.design.clone()),
+                at.clone(),
+                CrownShift::default(),
+            ),
+            Some(message) => {
+                push_target_error(&ui, &message);
+                None
+            }
+        };
         let solved = proposal.is_some();
         if let Some(proposal) = proposal {
-            stale::stamp(ResultKind::Retarget, generation);
-            st.pending_retarget = Some((proposal, generation));
+            stale::stamp(&ui, ResultKind::Retarget, ResultBasis::at(at.clone()), &at);
+            st.pending_retarget = Some((proposal, ResultBasis::at(at)));
         } else {
             st.pending_retarget = None;
         }
@@ -248,8 +274,8 @@ pub(in crate::gui::editor) fn setup_retarget_open_callback(
 /// `settings_changed`). They are all wired here so the async run tracking stays in this file and
 /// [`super::optimize_run`].
 ///
-/// Every Shift rebuild also shows or reverts the live ghost preview
-/// ([`apply_ghost_preview_or_revert`]) to match `RetargetModel.preview_enabled`.
+/// A rebuild leaves the main picture alone: the dialog hides it and shows both stones in its
+/// comparison pane.
 ///
 /// The crown slider fires `changed` on every pixel of a drag (`crown_section.slint`). A
 /// synchronous rebuild per tick would redo the whole proposal per pixel, so both modes post an
@@ -259,21 +285,18 @@ pub(in crate::gui::editor) fn setup_retarget_proposal_changed_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    preview_state: &Arc<SolidPreviewState>,
-    solid_last_solved: &view::SolidLastSolved,
 ) {
+    super::crown_percent::setup_crown_percent_callback(ui);
     {
         let intent_queue = {
             let state = Rc::clone(state);
             let render_ctx = Arc::clone(render_ctx);
-            let preview_state = Arc::clone(preview_state);
-            let solid_last_solved = Arc::clone(solid_last_solved);
             let ui_weak = ui.as_weak();
             EditIntentQueue::new(move |_intent| {
                 let Some(ui) = ui_weak.upgrade() else {
                     return;
                 };
-                apply_retarget_intent(&ui, &state, &render_ctx, &preview_state, &solid_last_solved);
+                apply_retarget_intent(&ui, &state, &render_ctx);
             })
         };
         let ui_weak = ui.as_weak();
@@ -284,7 +307,7 @@ pub(in crate::gui::editor) fn setup_retarget_proposal_changed_callback(
                 };
                 // A new request always supersedes whatever search was in flight, and the
                 // options a finished one offered were computed from the old inputs.
-                RETARGET_ASYNC.with(|cell| cell.borrow_mut().cancel_and_supersede());
+                super::supersede_run(&ui);
                 reset_search_ui(&ui);
                 reset_check(&ui);
                 super::shift_seed::clear();
@@ -293,6 +316,7 @@ pub(in crate::gui::editor) fn setup_retarget_proposal_changed_callback(
                 // camera. The posted intent re-syncs the pane in place right after
                 // (`apply_retarget_intent` re-opens it on the new proposal, or drops it
                 // when none exists), and the refresh path keeps the pane's pose.
+                RETARGET_ASYNC.with_mut(|run| run.tokens.post_crown());
                 intent_queue.post(EditIntent::RetargetCrown);
             });
         });
@@ -352,59 +376,48 @@ pub(in crate::gui::editor) fn setup_retarget_proposal_changed_callback(
 /// [`EditIntent::RetargetCrown`]. It reads the crown controls when it runs, so a coalesced
 /// burst rebuilds against the latest slider position.
 ///
-/// Never solves: the ghost candidate is queued on the ghost preview's background worker
-/// ([`view::submit_design_ghost_preview`]), so a drag stays responsive however slow a solve is.
+/// Never solves and never plans the main picture: the check runs on its own worker, so a drag
+/// stays responsive however slow a solve is.
 fn apply_retarget_intent(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    preview_state: &Arc<SolidPreviewState>,
-    solid_last_solved: &view::SolidLastSolved,
 ) {
+    // A dialog closed or reopened since the post voids the queued rebuild.
+    if !RETARGET_ASYNC.with_mut(|run| run.tokens.take_crown()) {
+        return;
+    }
     let mut st = state.borrow_mut();
     let crown = CrownShift {
         fraction: f64::from(ui.global::<RetargetModel>().get_crown_fraction()),
         scale_by_ratio: ui.global::<RetargetModel>().get_scale_crown_by_ratio(),
         follow_pavilion: ui.global::<RetargetModel>().get_crown_follows_pavilion(),
     };
-    ui.global::<RetargetModel>().set_is_busy(false);
-    let generation = st.generation.load(AtomicOrdering::Relaxed);
+    // Busy belongs to the search that owns it; a Search started since the post keeps it.
+    let busy = RETARGET_ASYNC.with(|run| run.tokens.is_busy());
+    ui.global::<RetargetModel>().set_is_busy(busy);
+    let at = st.current_design_id();
+    // The one copy of the design a rebuild makes; the check and the probe share it.
+    let design = Arc::new(st.design.clone());
     if ui.global::<RetargetModel>().get_mode_index() == 1 {
         // Optimize mode holds no Shift proposal: Apply can only ever take an option the
         // search found, from `RETARGET_ASYNC::pending`. A stale Shift proposal left from
         // before the cutter switched modes must not be applied instead.
         st.pending_retarget = None;
-        stale::clear(ResultKind::Retarget);
-        rebuild_seed(ui, render_ctx, &st.design, generation, crown);
+        rebuild_seed(ui, render_ctx, &design, at, st.current_generation(), crown);
         // Released first: the embedded comparison's handler reads the editor state.
         drop(st);
         sync_embedded_comparison(ui, true);
         return;
     }
-    let proposal = rebuild_and_push(ui, render_ctx, &st.design, generation, crown);
-    // `true`: the ghost is queued and draws when its solve lands (a later tick
-    // supersedes it), so the real design is not replanned over it. `false`: no ghost
-    // is wanted, and the replan puts the real design back, which also drops a ghost
-    // still being solved.
-    if !apply_ghost_preview_or_revert(ui, render_ctx, preview_state, &st.design, proposal.as_ref())
-    {
-        view::submit_preview_replan(
-            ui,
-            render_ctx,
-            preview_state,
-            solid_last_solved,
-            &st,
-            BTreeSet::new(),
-            false,
-        );
-    }
+    let proposal = rebuild_and_push(ui, render_ctx, &design, at.clone(), crown);
     // See `stale::ResultKind::Retarget`'s own doc comment.
     let solved = proposal.is_some();
     if let Some(proposal) = proposal {
-        stale::stamp(ResultKind::Retarget, generation);
-        st.pending_retarget = Some((proposal, generation));
+        stale::stamp(ui, ResultKind::Retarget, ResultBasis::at(at.clone()), &at);
+        st.pending_retarget = Some((proposal, ResultBasis::at(at)));
     } else {
-        stale::clear(ResultKind::Retarget);
+        stale::clear(ui, ResultKind::Retarget);
         st.pending_retarget = None;
     }
     // Released first: the embedded comparison's handler reads the editor state.

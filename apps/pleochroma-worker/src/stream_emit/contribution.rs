@@ -14,7 +14,13 @@
 //! one-shot channel would not.
 
 use super::TimeoutCache;
-use crate::stream_emit::TimeoutRead;
+use crate::{
+    blocks::{
+        clock::{Clock, SystemClock},
+        deadline_stream::{DeadlineStream, SocketTimeouts},
+    },
+    stream_emit::TimeoutRead,
+};
 use glam::Vec3;
 use pleochroma_dispatch::SampleRange;
 use pleochroma_net::messages::{
@@ -22,7 +28,7 @@ use pleochroma_net::messages::{
 };
 use std::{
     io::Read,
-    sync::{Condvar, Mutex, PoisonError},
+    sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -33,6 +39,45 @@ pub const DEFAULT_CONTRIBUTION_WAIT: Duration = Duration::from_secs(30);
 /// Per-read timeout while a `CONTRIBUTION` payload streams in -- mirrors
 /// `crate::assets::fetch`'s own asset-payload read timeout.
 pub const CONTRIBUTION_PAYLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The total time a `CONTRIBUTION` payload of `payload_len` bytes (on the wire, as declared in
+/// its header) may take to arrive: [`pleochroma_net::framing::PAYLOAD_TIME_BASE`] plus the time
+/// at [`pleochroma_net::framing::PAYLOAD_MIN_RATE`] (bytes per second, 2 Mbit/s). The per-read timeout restarts with every read, so a peer that
+/// sends one byte per interval would otherwise hold the job (its memory reservation and its
+/// merger) for ever; past this budget the connection is dropped and the producer reclaims the
+/// range.
+#[must_use]
+pub fn contribution_upload_budget(payload_len: u32) -> Duration {
+    pleochroma_net::framing::payload_time_budget(payload_len)
+}
+
+/// The socket of one `CONTRIBUTION` upload as a [`DeadlineStream`] wants it: a read timeout to set
+/// (through the request's [`TimeoutCache`], and never above [`CONTRIBUTION_PAYLOAD_READ_TIMEOUT`],
+/// so a silent peer is dropped after that long even when the total budget is larger) and no
+/// write timeout, since nothing is written while the payload arrives.
+struct UploadSocket<'a, S> {
+    stream: &'a mut S,
+    timeouts: &'a mut TimeoutCache,
+}
+
+impl<S: Read> Read for UploadSocket<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl<S: TimeoutRead> SocketTimeouts for UploadSocket<'_, S> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.timeouts.apply(
+            &mut *self.stream,
+            timeout.map(|left| left.min(CONTRIBUTION_PAYLOAD_READ_TIMEOUT)),
+        )
+    }
+
+    fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// What [`ContributionSlot::await_until`] returned.
 pub enum Awaited {
@@ -123,6 +168,10 @@ impl ContributionSlot {
     /// [`NetError`] only for [`ContributionError::TooLarge`]/[`ContributionError::Framing`]
     /// (the connection is out of sync and must be dropped); every other outcome
     /// (including an invalid contribution) is `Ok(())`.
+    ///
+    /// The whole upload is bounded by [`contribution_upload_budget`]: a peer that trickles
+    /// bytes past it gets a `TimedOut` error (the connection is dropped) and the slot turns
+    /// `Invalid`, so the producer reclaims the range instead of waiting on it.
     pub(crate) fn receive<S: Read + TimeoutRead>(
         &self,
         stream: &mut S,
@@ -130,26 +179,40 @@ impl ContributionSlot {
         request_id: u32,
         timeouts: &mut TimeoutCache,
     ) -> Result<(), NetError> {
-        // A slot the producer thread has already moved past (Reclaimed/Taken) stays
-        // exactly there -- overwriting it with `Receiving` would erase the very fact
-        // `finish_receive` needs to recognise this arrival as late.
-        if !self.already_spent() {
-            self.set_state(SlotState::Receiving);
-        }
-        timeouts
-            .apply(stream, Some(CONTRIBUTION_PAYLOAD_READ_TIMEOUT))
-            .map_err(|e| NetError::Framing(pleochroma_net::framing::FramingError::Io(e)))?;
+        self.receive_with_clock(stream, header, request_id, timeouts, &SystemClock)
+    }
+
+    /// [`Self::receive`] with the clock the upload budget is read from.
+    pub(crate) fn receive_with_clock<S: Read + TimeoutRead, C: Clock>(
+        &self,
+        stream: &mut S,
+        header: &ContributionHeader,
+        request_id: u32,
+        timeouts: &mut TimeoutCache,
+        clock: &C,
+    ) -> Result<(), NetError> {
+        // A slot that has already answered (Reclaimed/Taken, or an earlier upload's
+        // Arrived/Invalid) stays exactly there -- overwriting it with `Receiving` would erase
+        // the very fact `finish_receive` needs to recognise this arrival as late or repeated.
+        self.set_unless_spent(SlotState::Receiving);
+        // One deadline for the whole upload: every read is bounded by the time left of it.
+        let mut upload = DeadlineStream::with_clock(
+            UploadSocket { stream, timeouts },
+            clock.now() + contribution_upload_budget(header.payload_len),
+            clock,
+        )
+        .labelled("CONTRIBUTION upload");
 
         let expect = ExpectedContribution {
             request_id,
-            first_sample: self.reserved.first_sample,
-            samples: self.reserved.samples,
+            first_sample: self.reserved.first_sample(),
+            samples: self.reserved.samples(),
             width: self.width,
             height: self.height,
         };
         let mut decoder = pleochroma_net::radiance::PayloadDecoder::new();
         let outcome = pleochroma_net::messages::read_contribution_payload(
-            stream,
+            &mut upload,
             header,
             expect,
             &mut decoder,
@@ -157,10 +220,24 @@ impl ContributionSlot {
         self.finish_receive(request_id, outcome)
     }
 
-    /// Sets `state` and wakes [`Self::await_until`].
-    fn set_state(&self, state: SlotState) {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    /// Sets `state` and wakes [`Self::await_until`], unless the slot has already answered: the
+    /// producer moved past it (`Reclaimed`/`Taken`), or an earlier upload ended it (`Arrived`
+    /// holds the viewer's one sum, `Invalid` the reason to reclaim). The check and the change are
+    /// one lock hold, so the producer cannot reclaim between them and have its decision
+    /// overwritten, and a second `CONTRIBUTION` never replaces the first. Returns whether the
+    /// state was set.
+    fn set_unless_spent(&self, state: SlotState) -> bool {
+        let mut guard = crate::blocks::lock::lock(&self.state);
+        if matches!(
+            *guard,
+            SlotState::Reclaimed | SlotState::Taken | SlotState::Arrived(_) | SlotState::Invalid(_)
+        ) {
+            return false;
+        }
+        *guard = state;
+        drop(guard);
         self.changed.notify_all();
+        true
     }
 
     /// The second half of [`Self::receive`]: turns the decode outcome into the slot's
@@ -172,13 +249,12 @@ impl ContributionSlot {
     ) -> Result<(), NetError> {
         match outcome {
             Ok(sum) => {
-                if self.already_spent() {
+                if !self.set_unless_spent(SlotState::Arrived(sum)) {
                     tracing::info!(
                         request_id,
-                        "a CONTRIBUTION arrived after its range was already reclaimed or taken; dropping it"
+                        "a CONTRIBUTION arrived after its slot was already answered (reclaimed, \
+                         taken, or filled by an earlier upload); dropping it"
                     );
-                } else {
-                    self.set_state(SlotState::Arrived(sum));
                 }
                 Ok(())
             }
@@ -187,33 +263,38 @@ impl ContributionSlot {
                 raw_len,
             }) => Err(NetError::Framing(
                 pleochroma_net::framing::FramingError::FrameTooLarge {
-                    len: payload_len,
+                    len: u64::from(payload_len),
                     max: raw_len,
                 },
             )),
-            Err(ContributionError::Framing(e)) => Err(NetError::Framing(e)),
+            Err(ContributionError::Framing(e)) => {
+                // The payload did not arrive (a read failed or ran past the upload budget):
+                // the connection is dropped, and the producer must not keep waiting on a
+                // slot nobody is filling.
+                self.set_unless_spent(SlotState::Invalid(format!("the upload failed: {e}")));
+                Err(NetError::Framing(e))
+            }
             Err(e @ (ContributionError::Mismatch(_) | ContributionError::Radiance(_))) => {
                 let reason = e.to_string();
-                if self.already_spent() {
+                if !self.set_unless_spent(SlotState::Invalid(reason.clone())) {
                     tracing::info!(
                         request_id,
-                        "an invalid CONTRIBUTION arrived after its range was already reclaimed or \
-                         taken; dropping it: {reason}"
+                        "an invalid CONTRIBUTION arrived after its slot was already answered \
+                         (reclaimed, taken, or filled by an earlier upload); dropping it: {reason}"
                     );
-                } else {
-                    self.set_state(SlotState::Invalid(reason));
                 }
                 Ok(())
             }
+            // A failure this build does not know: the stream may be out of step, so the
+            // producer stops waiting and the connection ends with the error's own words.
+            Err(e) => {
+                let reason = e.to_string();
+                self.set_unless_spent(SlotState::Invalid(format!("the upload failed: {reason}")));
+                Err(NetError::Framing(
+                    pleochroma_net::framing::FramingError::Io(std::io::Error::other(reason)),
+                ))
+            }
         }
-    }
-
-    /// Whether [`Self::await_until`] has already moved past this slot (`Reclaimed`/`Taken`).
-    fn already_spent(&self) -> bool {
-        matches!(
-            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
-            SlotState::Reclaimed | SlotState::Taken
-        )
     }
 
     /// The producer thread's side: waits for the contribution to arrive.
@@ -227,7 +308,7 @@ impl ContributionSlot {
     /// `Reclaimed`); [`Awaited::Cancelled`] as soon as `cancelled()` says so.
     pub fn await_until(&self, wait: Duration, cancelled: impl Fn() -> bool) -> Awaited {
         let mut deadline = Instant::now() + wait;
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = crate::blocks::lock::lock(&self.state);
         loop {
             match &*guard {
                 SlotState::Arrived(_) => {
@@ -256,11 +337,9 @@ impl ContributionSlot {
                     reason: format!("no contribution within {wait:?}"),
                 };
             }
-            guard = self
-                .changed
-                .wait_timeout(guard, Duration::from_millis(50))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            guard =
+                crate::blocks::lock::wait_timeout(&self.changed, guard, Duration::from_millis(50))
+                    .0;
         }
     }
 }
@@ -270,9 +349,9 @@ mod tests {
     use super::*;
     use pleochroma_net::{messages::PayloadEncoding, radiance::PayloadEncoder};
     use std::{
+        cell::Cell,
         io::Cursor,
         sync::{Arc, mpsc},
-        thread,
     };
 
     /// A `Read + TimeoutRead` double over an in-memory buffer -- timeouts are a no-op,
@@ -304,7 +383,7 @@ mod tests {
         pleochroma_net::messages::write_contribution_message(
             &mut buf,
             request_id,
-            (range.first_sample, range.samples),
+            (range.first_sample(), range.samples()),
             width,
             height,
             &sum,
@@ -327,19 +406,21 @@ mod tests {
     /// An arrival already sitting in the slot is returned immediately, without waiting.
     #[test]
     fn an_arrival_before_the_wait_is_returned_immediately() {
-        let range = SampleRange::new(10, 4);
+        let range = SampleRange::new(10, 4).unwrap();
         let slot = ContributionSlot::new(range, 2, 2);
         let wire = contribution_wire(7, range, 2, 2, 3.0);
         let (header, mut stream) = header_and_stream(wire);
         slot.receive(&mut stream, &header, 7, &mut TimeoutCache::new())
             .unwrap();
 
-        let start = Instant::now();
-        let Awaited::Arrived(sum) = slot.await_until(Duration::from_secs(30), || false) else {
+        // `cancelled` is only consulted when the wait goes round again, so an immediate return
+        // never calls it.
+        let Awaited::Arrived(sum) = slot.await_until(Duration::from_secs(30), || {
+            panic!("an arrival already in the slot must not wait")
+        }) else {
             panic!("expected Arrived");
         };
         assert_eq!(sum, vec![Vec3::splat(3.0); 4]);
-        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     /// Nothing ever arrives: the wait elapses and the slot reclaims. A contribution
@@ -347,9 +428,10 @@ mod tests {
     /// returning `Ok(())` and not panicking on an already-Reclaimed slot).
     #[test]
     fn a_timeout_reclaims_and_a_late_arrival_is_dropped() {
-        let range = SampleRange::new(0, 2);
+        let range = SampleRange::new(0, 2).unwrap();
         let slot = ContributionSlot::new(range, 1, 1);
-        let outcome = slot.await_until(Duration::from_millis(80), || false);
+        // A wait of nothing has elapsed at the first look.
+        let outcome = slot.await_until(Duration::ZERO, || false);
         assert!(matches!(outcome, Awaited::Reclaim { .. }));
 
         let wire = contribution_wire(1, range, 1, 1, 9.0);
@@ -363,18 +445,82 @@ mod tests {
     /// A contribution with the wrong range reclaims immediately, no wait needed.
     #[test]
     fn an_invalid_contribution_reclaims_without_waiting() {
-        let range = SampleRange::new(0, 2);
+        let range = SampleRange::new(0, 2).unwrap();
         let slot = ContributionSlot::new(range, 1, 1);
         // Built for a different range than the slot expects.
-        let wire = contribution_wire(1, SampleRange::new(5, 2), 1, 1, 1.0);
+        let wire = contribution_wire(1, SampleRange::new(5, 2).unwrap(), 1, 1, 1.0);
         let (header, mut stream) = header_and_stream(wire);
         slot.receive(&mut stream, &header, 1, &mut TimeoutCache::new())
             .unwrap();
 
-        let start = Instant::now();
-        let outcome = slot.await_until(Duration::from_secs(30), || false);
+        let outcome = slot.await_until(Duration::from_secs(30), || {
+            panic!("an invalid arrival reclaims without waiting")
+        });
         assert!(matches!(outcome, Awaited::Reclaim { .. }));
-        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Once the producer has reclaimed (or taken) the slot, a late arrival neither
+    /// changes the state nor reports that it did; the check and the change are one step.
+    #[test]
+    fn a_spent_slot_is_never_overwritten() {
+        let range = SampleRange::new(0, 2).unwrap();
+        for spent in [SlotState::Reclaimed, SlotState::Taken] {
+            let slot = ContributionSlot::new(range, 1, 1);
+            *slot.state.lock().unwrap() = spent;
+            assert!(!slot.set_unless_spent(SlotState::Receiving));
+            assert!(!slot.set_unless_spent(SlotState::Arrived(vec![Vec3::ONE])));
+            assert!(!slot.set_unless_spent(SlotState::Invalid("late".to_owned())));
+            assert!(matches!(
+                *slot.state.lock().unwrap(),
+                SlotState::Reclaimed | SlotState::Taken
+            ));
+        }
+        let live = ContributionSlot::new(range, 1, 1);
+        assert!(live.set_unless_spent(SlotState::Receiving));
+        assert!(matches!(*live.state.lock().unwrap(), SlotState::Receiving));
+    }
+
+    /// A slot an upload already answered (`Arrived` or `Invalid`) is spent too: a
+    /// second upload neither replaces the sum nor turns the verdict, whatever it carries.
+    #[test]
+    fn an_answered_slot_is_not_overwritten_by_a_second_upload() {
+        let range = SampleRange::new(0, 2).unwrap();
+        let first = Vec3::splat(1.0);
+        let slot = ContributionSlot::new(range, 1, 1);
+        *slot.state.lock().unwrap() = SlotState::Arrived(vec![first]);
+        assert!(!slot.set_unless_spent(SlotState::Receiving));
+        assert!(!slot.set_unless_spent(SlotState::Arrived(vec![Vec3::splat(2.0)])));
+        assert!(!slot.set_unless_spent(SlotState::Invalid("second".to_owned())));
+        let Awaited::Arrived(sum) = slot.await_until(Duration::from_secs(30), || false) else {
+            panic!("expected the first sum");
+        };
+        assert_eq!(sum, vec![first]);
+
+        let invalid = ContributionSlot::new(range, 1, 1);
+        *invalid.state.lock().unwrap() = SlotState::Invalid("first".to_owned());
+        assert!(!invalid.set_unless_spent(SlotState::Arrived(vec![Vec3::ONE])));
+        let Awaited::Reclaim { reason } = invalid.await_until(Duration::from_secs(30), || false)
+        else {
+            panic!("expected the first verdict");
+        };
+        assert_eq!(reason, "first");
+    }
+
+    /// Two `CONTRIBUTION`s for one slot, the second carrying a
+    /// different value; the producer takes the first.
+    #[test]
+    fn a_second_contribution_never_replaces_the_first_arrival() {
+        let range = SampleRange::new(10, 4).unwrap();
+        let slot = ContributionSlot::new(range, 2, 2);
+        for value in [3.0, 7.0] {
+            let (header, mut stream) = header_and_stream(contribution_wire(7, range, 2, 2, value));
+            slot.receive(&mut stream, &header, 7, &mut TimeoutCache::new())
+                .unwrap();
+        }
+        let Awaited::Arrived(sum) = slot.await_until(Duration::from_secs(30), || false) else {
+            panic!("expected Arrived");
+        };
+        assert_eq!(sum, vec![Vec3::splat(3.0); 4]);
     }
 
     /// While a receive is genuinely in flight, the wait must not expire out from under
@@ -389,21 +535,22 @@ mod tests {
     fn a_receiving_upload_extends_the_deadline() {
         /// Wait passes that must be seen: at 50 ms per pass, far beyond the 60 ms wait.
         const PASSES: usize = 6;
-        let range = SampleRange::new(0, 2);
+        let range = SampleRange::new(0, 2).unwrap();
         let slot = Arc::new(ContributionSlot::new(range, 1, 1));
         // Mark `Receiving` up front, exactly like `receive` does before it blocks on
         // I/O, and hold it there past the short wait below.
-        slot.set_state(SlotState::Receiving);
+        slot.set_unless_spent(SlotState::Receiving);
 
         let (pass_tx, pass_rx) = mpsc::channel();
         let waiter = {
             let slot = Arc::clone(&slot);
-            thread::spawn(move || {
+            crate::blocks::thread_start::spawn_named("test-contribution-waiter", move || {
                 slot.await_until(Duration::from_millis(60), || {
                     let _ = pass_tx.send(());
                     false
                 })
             })
+            .expect("the waiter thread starts")
         };
         for pass in 1..=PASSES {
             pass_rx
@@ -416,19 +563,163 @@ mod tests {
                     )
                 });
         }
-        slot.set_state(SlotState::Arrived(vec![Vec3::ONE]));
+        slot.set_unless_spent(SlotState::Arrived(vec![Vec3::ONE]));
         let outcome = waiter.join().unwrap();
         assert!(matches!(outcome, Awaited::Arrived(_)));
+    }
+
+    /// A hand-driven clock: the upload tests move time without any waiting.
+    struct ManualClock(Cell<Instant>);
+
+    impl Clock for ManualClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+    }
+
+    /// A peer that sends one byte per read and lets `step` of clock time pass with each.
+    struct Trickle<'a> {
+        wire: Cursor<Vec<u8>>,
+        clock: &'a ManualClock,
+        step: Duration,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.clock.0.set(self.clock.0.get() + self.step);
+            let one = buf.len().min(1);
+            self.wire.read(&mut buf[..one])
+        }
+    }
+
+    impl TimeoutRead for Trickle<'_> {
+        fn set_read_timeout(&mut self, _duration: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The trickle fixture: a 1x1 contribution whose payload header was already read.
+    fn trickle_of(
+        clock: &ManualClock,
+        step: Duration,
+    ) -> (ContributionSlot, ContributionHeader, Trickle<'_>) {
+        let range = SampleRange::new(0, 2).unwrap();
+        let slot = ContributionSlot::new(range, 1, 1);
+        let (header, stream) = header_and_stream(contribution_wire(1, range, 1, 1, 5.0));
+        let trickle = Trickle {
+            wire: stream.0,
+            clock,
+            step,
+        };
+        (slot, header, trickle)
+    }
+
+    /// A peer that sends one byte per read, each well inside the per-read timeout, ends
+    /// at the total budget of the upload: the read fails with `TimedOut` and the slot turns
+    /// `Invalid`, so the producer reclaims the range instead of waiting on it.
+    #[test]
+    fn a_trickled_upload_ends_at_its_total_time_budget() {
+        let clock = ManualClock(Cell::new(Instant::now()));
+        // 10 s a byte against a budget of 31 s: the fifth read is past it.
+        let (slot, header, mut stream) = trickle_of(&clock, Duration::from_secs(10));
+        assert_eq!(
+            contribution_upload_budget(header.payload_len),
+            Duration::from_secs(31)
+        );
+
+        let error = slot
+            .receive_with_clock(&mut stream, &header, 1, &mut TimeoutCache::new(), &clock)
+            .expect_err("the upload must not complete");
+        let NetError::Framing(pleochroma_net::framing::FramingError::Io(io)) = error else {
+            panic!("expected a framing I/O error, got {error:?}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::TimedOut);
+        assert!(matches!(*slot.state.lock().unwrap(), SlotState::Invalid(_)));
+        assert!(matches!(
+            slot.await_until(Duration::from_secs(30), || false),
+            Awaited::Reclaim { .. }
+        ));
+    }
+
+    /// Records the read timeouts set on it.
+    struct Recording(Vec<Option<Duration>>);
+
+    impl Read for Recording {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl TimeoutRead for Recording {
+        fn set_read_timeout(&mut self, duration: Option<Duration>) -> std::io::Result<()> {
+            self.0.push(duration);
+            Ok(())
+        }
+    }
+
+    /// However much of the budget is left, one read of the upload never waits longer than the
+    /// per-read cap; a shorter time left is applied as it is.
+    #[test]
+    fn the_read_timeout_of_an_upload_is_capped_per_read() {
+        let mut stream = Recording(Vec::new());
+        let mut timeouts = TimeoutCache::new();
+        let mut socket = UploadSocket {
+            stream: &mut stream,
+            timeouts: &mut timeouts,
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3600)))
+            .unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(
+            stream.0,
+            vec![
+                Some(CONTRIBUTION_PAYLOAD_READ_TIMEOUT),
+                Some(Duration::from_secs(2))
+            ]
+        );
+    }
+
+    /// The same trickle that stays inside its budget arrives intact.
+    #[test]
+    fn a_slow_upload_inside_its_budget_arrives() {
+        let clock = ManualClock(Cell::new(Instant::now()));
+        let (slot, header, mut stream) = trickle_of(&clock, Duration::from_millis(100));
+        slot.receive_with_clock(&mut stream, &header, 1, &mut TimeoutCache::new(), &clock)
+            .unwrap();
+        let Awaited::Arrived(sum) = slot.await_until(Duration::from_secs(30), || false) else {
+            panic!("expected Arrived");
+        };
+        assert_eq!(sum, vec![Vec3::splat(5.0)]);
+    }
+
+    /// The budget is the base plus the time at the minimum rate, rounded up to whole seconds.
+    #[test]
+    fn the_upload_budget_grows_with_the_declared_size() {
+        use pleochroma_net::framing::{PAYLOAD_MIN_RATE, PAYLOAD_TIME_BASE};
+
+        let rate = u32::try_from(PAYLOAD_MIN_RATE).unwrap();
+        assert_eq!(contribution_upload_budget(0), PAYLOAD_TIME_BASE);
+        assert_eq!(
+            contribution_upload_budget(rate),
+            PAYLOAD_TIME_BASE + Duration::from_secs(1)
+        );
+        assert_eq!(
+            contribution_upload_budget(10 * rate + 1),
+            PAYLOAD_TIME_BASE + Duration::from_secs(11)
+        );
     }
 
     /// `cancelled()` ends the wait right away, even with time left.
     #[test]
     fn cancel_ends_the_wait() {
-        let range = SampleRange::new(0, 2);
+        let range = SampleRange::new(0, 2).unwrap();
         let slot = ContributionSlot::new(range, 1, 1);
-        let start = Instant::now();
+        // The outcome is the assertion: a wait that ignored `cancelled()` would run its whole
+        // 30 s and end as `Reclaim`, not `Cancelled`, so no clock is read here.
         let outcome = slot.await_until(Duration::from_secs(30), || true);
         assert!(matches!(outcome, Awaited::Cancelled));
-        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

@@ -5,39 +5,39 @@
 //! context builders).
 
 use super::{
-    PathTermination,
+    PathTermination, TraceRequest,
     path_events::PathEvents,
     reference::{KeptFn, ReferenceSample},
 };
 
 use super::super::{
-    NUM_CHANNELS,
-    absorption::apply_segment_absorption,
+    FieldSolveFailures, NUM_CHANNELS,
+    absorption::apply_segment_absorption_solved,
     camera::{FacetFinish, HitRecord, Ray},
-    environment::{EnvironmentSource, environment_supports_nee},
+    environment::{EnvironmentSource, StudioLights, environment_supports_nee},
     estimator::Estimator,
-    intersect::shading_normal_near_edge,
+    intersect::{restart_before_crossed_facet, shading_normal_near_edge},
     refraction::{
-        DirectionMatch, RayMaterialContext, RayWavelengthCache, build_ray_wavelength_cache,
-        build_ray_wavelength_cache_prepared, build_ray_wavelength_cache_tabled,
+        DirectionMatch, RayMaterialContext, RayWavelengthCache, SolvedHeroMode,
+        build_ray_wavelength_cache, build_ray_wavelength_cache_prepared,
+        build_ray_wavelength_cache_tabled,
     },
-    surface::{SurfaceScene, merged_facet_finishes},
-    zoned::PreparedZoneKernels,
+    surface::{PreparedSurface, SurfaceScene},
+    zoned::PreparedZoneSource,
 };
 use crate::{
-    geometry::{
-        plane::GpuFacetPlane,
-        tool::{StoneGeometry, ToolPrimitive},
-    },
+    geometry::{plane::GpuFacetPlane, tool::PreparedTools},
     optics::{
         fluorescence::Fluorescence, materials::GemMaterial, polarization::StokesVector,
-        studio_rig::StudioRig, tables::OpticsTableSet,
+        tables::OpticsTableSet,
     },
 };
 use glam::Vec3;
 use std::sync::Arc;
 
 mod bounce_body;
+#[cfg(all(feature = "gpu", test))]
+pub use bounce_body::nearest_facing_plane_exit;
 use bounce_body::{trace_spectral_ray_core, trace_spectral_ray_core_reference};
 
 /// Records the primary ray's first hit for the denoiser's guide buffers. Only bounce 0 writes:
@@ -72,49 +72,52 @@ fn facet_finish_for(facet_finishes: &[FacetFinish], facet_idx: usize) -> FacetFi
 /// *plane* normal, the wrong neighbour there. The tool-proximity test probes four in-plane
 /// points one radius away. That is exact when a tool crosses the facet, and cheap since tools
 /// are few.
-fn shading_normal_for_hit(
-    geom: StoneGeometry<'_>,
+pub(in super::super) fn shading_normal_for_hit(
+    (planes, tools): (&[GpuFacetPlane], &PreparedTools),
     hit_point: Vec3,
     hit_facet_idx: usize,
     hit_normal: Vec3,
     rounding_radius: f32,
+    travel: Vec3,
 ) -> Vec3 {
-    if geom.is_convex() || rounding_radius.is_nan() || rounding_radius <= 0.0 {
+    if tools.is_empty() || rounding_radius.is_nan() || rounding_radius <= 0.0 {
         return shading_normal_near_edge(
-            geom.planes,
+            planes,
             hit_point,
             hit_facet_idx,
             hit_normal,
             rounding_radius,
+            travel,
         );
     }
-    if hit_facet_idx >= geom.planes.len() {
+    if hit_facet_idx >= planes.len() {
         return hit_normal;
     }
     let (u, v) = crate::optics::raytracer::scattering::frosted_orthonormal_basis(hit_normal);
     let near_tool = [u, -u, v, -v].into_iter().any(|dir| {
         let probe = hit_point + dir * rounding_radius;
-        geom.tools.iter().any(|tool| tool.contains(probe))
+        tools.as_slice().iter().any(|tool| tool.contains(probe))
     });
     if near_tool {
         return hit_normal;
     }
     shading_normal_near_edge(
-        geom.planes,
+        planes,
         hit_point,
         hit_facet_idx,
         hit_normal,
         rounding_radius,
+        travel,
     )
 }
 
 /// `true` when `p` is in the stone's material: inside every plane and outside every tool.
 #[cfg(debug_assertions)]
-fn point_in_material(geom: StoneGeometry<'_>, p: Vec3) -> bool {
-    geom.planes
+fn point_in_material(planes: &[GpuFacetPlane], tools: &PreparedTools, p: Vec3) -> bool {
+    planes
         .iter()
         .all(|pl| Vec3::from_array(pl.normal).dot(p) + pl.d <= 0.0)
-        && !geom.tools.iter().any(|tool| tool.contains(p))
+        && !tools.as_slice().iter().any(|tool| tool.contains(p))
 }
 
 /// Debug check of the `inside_gem` state against the geometry (concave stones only).
@@ -130,16 +133,16 @@ fn point_in_material(geom: StoneGeometry<'_>, p: Vec3) -> bool {
 /// and the toggle would then name the wrong medium for the rest of the stretch.
 #[cfg(debug_assertions)]
 fn debug_assert_inside_gem_matches_geometry(
-    geom: StoneGeometry<'_>,
+    (planes, tools): (&[GpuFacetPlane], &PreparedTools),
     ray: Ray,
     t: f32,
     inside_gem: bool,
 ) {
-    if geom.is_convex() || t < 1e-3 {
+    if tools.is_empty() || t < 1e-3 {
         return;
     }
-    let a = point_in_material(geom, ray.origin + ray.dir * (t - 1e-4));
-    let b = point_in_material(geom, ray.origin + ray.dir * (t - 2e-4));
+    let a = point_in_material(planes, tools, ray.origin + ray.dir * (t - 1e-4));
+    let b = point_in_material(planes, tools, ray.origin + ray.dir * (t - 2e-4));
     debug_assert!(
         a != b || a == inside_gem,
         "inside_gem = {inside_gem} disagrees with the point classification {a} at t = {t}"
@@ -161,14 +164,16 @@ fn debug_assert_inside_gem_matches_geometry(
 ///
 /// `segment` is the ray the path travelled (origin and direction, model units) and its length
 /// `hit_t`. Only a zoned material reads the ray, since its absorption depends on where the
-/// segment lies (`absorption::apply_segment_absorption`).
+/// segment lies (`absorption::apply_segment_absorption_solved`).
 ///
 /// `is_extraordinary` is the eigenmode assigned at the path's latest air->crystal entry (see
-/// `absorption::channel_absorption_alphas_assigned`).
+/// `absorption::channel_absorption_alphas_solved`).
+///
+/// `mode` carries `k_hat`, `is_extraordinary` and the hero mode the path already solved for
+/// them (`PathState::hero_mode`), which the absorption reads instead of solving it again.
 fn apply_interior_segment(
     ray_ctx: (&RayMaterialContext, &RayWavelengthCache),
-    k_hat: Vec3,
-    is_extraordinary: bool,
+    mode: (Vec3, bool, Option<&SolvedHeroMode>),
     segment: (Ray, f32),
     inside_gem: bool,
     normal: &mut Vec3,
@@ -180,7 +185,7 @@ fn apply_interior_segment(
     }
     *normal = -*normal;
     if !ctx.material.scatters() {
-        apply_segment_absorption(ctx, cache, k_hat, is_extraordinary, segment, stokes);
+        apply_segment_absorption_solved(ctx, cache, mode, segment, stokes);
     }
 }
 
@@ -213,7 +218,7 @@ pub(super) fn build_ray_context<'m>(
     lambdas: [f32; NUM_CHANNELS],
     hero_idx: usize,
     enable_internal_mode_coupling: bool,
-    zone_kernels: Option<&Arc<PreparedZoneKernels>>,
+    zone_kernels: Option<&PreparedZoneSource<'_>>,
     tables: Option<&Arc<OpticsTableSet>>,
 ) -> (RayMaterialContext<'m>, RayWavelengthCache) {
     let mat_ctx =
@@ -238,431 +243,253 @@ fn record_termination(
     }
 }
 
-/// The shared body of [`trace_spectral_ray`](super::trace_spectral_ray) and
-/// [`trace_spectral_ray_with_finish`](super::trace_spectral_ray_with_finish). See those for the
-/// parameters.
+/// The optional primary-hit and termination outputs of a trace.
+pub(super) type PlainOutputs<'a, 'b> = (
+    Option<&'a mut Option<HitRecord>>,
+    Option<&'b mut (u32, PathTermination)>,
+);
+
+/// All optional outputs of a trace: primary hit, termination and the attribution recorder.
+pub(in crate::optics::raytracer) type TraceOutputs<'a, 'b, 'c> = (
+    Option<&'a mut Option<HitRecord>>,
+    Option<&'b mut (u32, PathTermination)>,
+    Option<&'c mut PathEvents>,
+);
+
+/// The surface scene and the prepared material's tables of one trace: what
+/// [`trace_spectral_ray_inner_geom_events_surface_prepared`] reads beside the request.
 ///
-/// `enable_internal_mode_coupling = false` fixes the eigenmode at entry for the whole interior
-/// traversal. Only this module's tests pass `false`.
+/// `surface` is the finish of the facets and edges, `zone_kernels` the prepared material's shared
+/// zone kernels (`None` builds them for this one trace, or the material has no zones) and
+/// `tables` the render's optics lookup tables (`None` keeps every site on its closed form).
+#[derive(Clone, Copy)]
+pub(in crate::optics::raytracer) struct TraceExtras<'a> {
+    /// The surface finish; [`SurfaceScene::IDEAL`] leaves the trace as it was without it.
+    pub(in crate::optics::raytracer) surface: SurfaceScene<'a>,
+    /// The frame's shared zone kernels.
+    pub(in crate::optics::raytracer) zone_kernels: Option<&'a PreparedZoneSource<'a>>,
+    /// The render's optics lookup tables.
+    pub(in crate::optics::raytracer) tables: Option<&'a Arc<OpticsTableSet>>,
+}
+
+impl TraceExtras<'static> {
+    /// An ideal surface, no shared zone kernels and no tables.
+    pub(in crate::optics::raytracer) const IDEAL: Self = Self {
+        surface: SurfaceScene::IDEAL,
+        zone_kernels: None,
+        tables: None,
+    };
+}
+
+/// The shared body of the plane-only entry points, of the unprepared stone entry points and of
+/// the A/B sweeps of `transport::tests`. See [`super::trace_spectral_ray`] for the parameters.
 ///
-/// `plane_soa` is the [`crate::simd::PlanesSoA32`] arena that `intersect_polyhedron_soa` scans,
-/// built once by the caller. `planes` is still needed, since `shading_normal_near_edge` reads the
-/// per-facet plane records.
+/// `request.plane_soa` is the [`crate::simd::PlanesSoA32`] arena that `intersect_polyhedron_soa`
+/// scans, built once by the caller from `request.geom.planes`, which is still needed since
+/// `shading_normal_near_edge` reads the per-facet plane records.
+///
+/// `switches` come from [`TraceSwitches::branching`]: the public entry points fix them (internal
+/// mode coupling and exit splitting on, next-event estimation when the environment supports it),
+/// and only the tests vary them. `outputs` is the primary-hit slot and the termination slot.
 ///
 /// `pub(super)`: called by every public entry point in `transport::mod`, and by the A/B sweeps of
-/// `transport::tests` over `enable_internal_mode_coupling`, `enable_exit_splitting` and
-/// `enable_nee`. The public entry points fix those switches, so the tests need this.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the shared bounce loop every public entry point delegates to -- see \
-              trace_spectral_ray's own reason, plus the debug/instrumentation output \
-              hooks (primary_hit_out, termination_out) and the caller-supplied \
-              plane_soa arena alongside the planes slice it was built from"
-)]
+/// `transport::tests`.
+#[inline]
 pub(super) fn trace_spectral_ray_inner(
-    initial_ray: Ray,
-    planes: &[GpuFacetPlane],
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
+    request: TraceRequest<'_>,
     material: &GemMaterial,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
-    primary_hit_out: Option<&mut Option<HitRecord>>,
-    enable_internal_mode_coupling: bool,
-    enable_exit_splitting: bool,
-    // `true` at the public entry points when `environment` is an HDR map (the studio rig has no
-    // importance distribution for NEE samples, see `NeeContext::enabled`), or when a test forces
-    // it for an on/off comparison.
-    enable_nee: bool,
-    termination_out: Option<&mut (u32, PathTermination)>,
+    switches: TraceSwitches,
+    outputs: PlainOutputs<'_, '_>,
 ) -> Vec3 {
-    trace_spectral_ray_inner_geom(
-        initial_ray,
-        planes,
-        &[],
-        plane_soa,
-        facet_finishes,
+    trace_spectral_ray_inner_counted(request, material, switches, outputs).0
+}
+
+/// [`trace_spectral_ray_inner`] that also returns the path's failed field solves.
+#[inline]
+pub(super) fn trace_spectral_ray_inner_counted(
+    request: TraceRequest<'_>,
+    material: &GemMaterial,
+    switches: TraceSwitches,
+    outputs: PlainOutputs<'_, '_>,
+) -> (Vec3, FieldSolveFailures) {
+    let (primary_hit_out, termination_out) = outputs;
+    let outputs = (primary_hit_out, termination_out, None);
+    if switches.estimator == Estimator::ExitCollection {
+        let surface = prepare_trace_surface(request, TraceExtras::IDEAL.surface);
+        return trace_counted_with_resolved_finishes(
+            request,
+            material,
+            switches,
+            TraceExtras::IDEAL,
+            &surface,
+            outputs,
+        );
+    }
+    // With no structured surface and branching selected, only the struck facet's
+    // legacy entry is needed. There is no scene-wide eligibility decision to make.
+    let scene = trace_scene(
+        request,
         material,
-        Fluorescence::none(),
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
-        primary_hit_out,
-        enable_internal_mode_coupling,
-        enable_exit_splitting,
-        enable_nee,
-        termination_out,
+        TraceExtras::IDEAL,
+        request.facet_finishes,
+        false,
+    );
+    let ray = request.ray;
+    trace_spectral_ray_core(
+        &scene,
+        ray.initial_ray,
+        ray.rng_seed,
+        ray.hero_rand,
+        switches,
+        outputs,
     )
 }
 
-/// [`trace_spectral_ray_inner`] for a stone with tools: `tools` are subtracted from the
-/// polyhedron `planes` define, and `plane_soa` is still the arena built from `planes` alone.
-/// With `tools` empty this is `trace_spectral_ray_inner`, bit for bit.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the shared bounce loop every public entry point delegates to -- see \
-              trace_spectral_ray's own reason, plus the debug/instrumentation output \
-              hooks (primary_hit_out, termination_out) and the caller-supplied \
-              plane_soa arena alongside the planes slice it was built from"
-)]
-pub(super) fn trace_spectral_ray_inner_geom(
-    initial_ray: Ray,
-    planes: &[GpuFacetPlane],
-    tools: &[ToolPrimitive],
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
-    material: &GemMaterial,
-    fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
-    primary_hit_out: Option<&mut Option<HitRecord>>,
-    enable_internal_mode_coupling: bool,
-    enable_exit_splitting: bool,
-    // `true` at the public entry points when `environment` is an HDR map (the studio rig has no
-    // importance distribution for NEE samples, see `NeeContext::enabled`), or when a test forces
-    // it for an on/off comparison.
-    enable_nee: bool,
-    termination_out: Option<&mut (u32, PathTermination)>,
-) -> Vec3 {
-    trace_spectral_ray_inner_geom_events(
-        initial_ray,
-        planes,
-        tools,
-        plane_soa,
-        facet_finishes,
-        material,
-        fluorescence,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
-        primary_hit_out,
-        enable_internal_mode_coupling,
-        enable_exit_splitting,
-        enable_nee,
-        (termination_out, None),
-    )
-}
-
-/// [`trace_spectral_ray_inner_geom`] with an optional [`PathEvents`] recorder beside the
-/// termination slot (`outputs.1`). With `None` for the recorder it is the function above, bit
-/// for bit; the recorder is only ever written by the bounce loop's hooks, never read.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray_inner_geom's own reason, plus the attribution recorder"
-)]
-pub(super) fn trace_spectral_ray_inner_geom_events(
-    initial_ray: Ray,
-    planes: &[GpuFacetPlane],
-    tools: &[ToolPrimitive],
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
-    material: &GemMaterial,
-    fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
-    primary_hit_out: Option<&mut Option<HitRecord>>,
-    enable_internal_mode_coupling: bool,
-    enable_exit_splitting: bool,
-    enable_nee: bool,
-    outputs: (Option<&mut (u32, PathTermination)>, Option<&mut PathEvents>),
-) -> Vec3 {
-    trace_spectral_ray_inner_geom_events_surface(
-        initial_ray,
-        planes,
-        tools,
-        plane_soa,
-        facet_finishes,
-        material,
-        fluorescence,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
-        primary_hit_out,
-        enable_internal_mode_coupling,
-        enable_exit_splitting,
-        enable_nee,
-        (outputs, SurfaceScene::IDEAL),
-    )
-}
-
-/// The optional termination and path-event outputs of a trace.
-type TraceOutputs<'a, 'b> = (
-    Option<&'a mut (u32, PathTermination)>,
-    Option<&'b mut PathEvents>,
-);
-
-/// [`trace_spectral_ray_inner_geom_events`] with the surface finish of the facets and edges
-/// (`surface`, see [`crate::optics::raytracer::surface`]). With [`SurfaceScene::IDEAL`] the
-/// result equals the function above; a frosted facet takes the ground lobe in both.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray_inner_geom_events, plus the surface scene"
-)]
-pub(in crate::optics::raytracer) fn trace_spectral_ray_inner_geom_events_surface(
-    initial_ray: Ray,
-    planes: &[GpuFacetPlane],
-    tools: &[ToolPrimitive],
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
-    material: &GemMaterial,
-    fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
-    primary_hit_out: Option<&mut Option<HitRecord>>,
-    enable_internal_mode_coupling: bool,
-    enable_exit_splitting: bool,
-    enable_nee: bool,
-    (outputs, surface): (TraceOutputs<'_, '_>, SurfaceScene<'_>),
-) -> Vec3 {
-    trace_spectral_ray_inner_geom_events_surface_prepared(
-        initial_ray,
-        planes,
-        tools,
-        plane_soa,
-        facet_finishes,
-        material,
-        fluorescence,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
-        primary_hit_out,
-        enable_internal_mode_coupling,
-        enable_exit_splitting,
-        enable_nee,
-        (outputs, surface, None, None, false),
-    )
-}
-
-/// The extras of [`trace_spectral_ray_inner_geom_events_surface_prepared`]: the trace outputs, the
-/// surface scene, the prepared material's zone kernels, the render's optics tables and whether
-/// the exit-collection estimator is asked for.
-type PreparedExtras<'a, 'b, 'c> = (
-    TraceOutputs<'a, 'b>,
-    SurfaceScene<'c>,
-    Option<&'c Arc<PreparedZoneKernels>>,
-    Option<&'c Arc<OpticsTableSet>>,
-    bool,
-);
-
-/// [`trace_spectral_ray_inner_geom_events_surface`] with the frame's shared zone kernels as the
-/// third element of the last parameter (from `PreparedMaterial`, see `transport::prepared`). With
-/// `None` the kernels of a zoned material are built for this one trace. With `Some` they must
-/// come from `material`'s own zoning. The radiance is bit-identical either way.
+/// [`trace_spectral_ray_inner`] with the surface finish, the prepared material's shared zone
+/// kernels and the render's optics tables in `extras`, and the attribution recorder in
+/// `outputs.2`. With [`TraceExtras::IDEAL`] and no recorder it is the function above, bit for
+/// bit; the recorder is only ever written by the bounce loop's hooks, never read.
 ///
-/// The fourth element is the render's optics lookup tables (`optics::tables`). With `None` no
-/// table is read.
+/// With `extras.zone_kernels` `None` the kernels of a zoned material are built for this one
+/// trace. With `Some` they must come from `material`'s own zoning. The radiance is bit-identical
+/// either way. With `extras.tables` `None` no table is read.
 ///
-/// The fifth element requests the exit-collection estimator ([`Estimator::ExitCollection`](
-/// crate::optics::raytracer::Estimator)); `false` is the branching estimator. The request is
-/// honoured only without next-event estimation and fluorescence, over an ideal surface, without
-/// a Tray Reflection (`environment.tray_mirror()` is `None`) and for a stone without tools. The
-/// GPU declines the same scenes, so a hybrid frame never mixes estimators.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray_inner_geom_events_surface, plus the shared zone kernels"
-)]
+/// `switches.estimator` requests the exit-collection estimator
+/// ([`Estimator::ExitCollection`](crate::optics::raytracer::Estimator)); the default is the
+/// branching estimator. The request is honoured only without next-event estimation and
+/// fluorescence, over an ideal surface, without a Tray Reflection (`environment.tray_mirror()`
+/// is `None`) and for a stone without tools. The GPU declines the same scenes, so a hybrid frame
+/// never mixes estimators.
+#[inline]
 pub(in crate::optics::raytracer) fn trace_spectral_ray_inner_geom_events_surface_prepared(
-    initial_ray: Ray,
-    planes: &[GpuFacetPlane],
-    tools: &[ToolPrimitive],
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
+    request: TraceRequest<'_>,
     material: &GemMaterial,
-    fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
-    primary_hit_out: Option<&mut Option<HitRecord>>,
-    enable_internal_mode_coupling: bool,
-    enable_exit_splitting: bool,
-    enable_nee: bool,
-    (outputs, surface, zone_kernels, tables, exit_collection): PreparedExtras<'_, '_, '_>,
+    switches: TraceSwitches,
+    extras: TraceExtras<'_>,
+    outputs: TraceOutputs<'_, '_, '_>,
 ) -> Vec3 {
-    let (termination_out, events) = outputs;
-    // A ground facet of the surface list is a frosted facet in the finish list too, so every
-    // reader of the list (the shadow probes, the glare rule) sees one answer. Borrowed, and free,
-    // unless a ground word is missing from the list.
-    let merged_finishes = merged_facet_finishes(facet_finishes, surface.facet_surfaces);
-    let facet_finishes = &*merged_finishes;
-    let scene = TraceScene {
-        planes,
-        tools,
-        plane_soa,
-        facet_finishes,
+    let surface = prepare_trace_surface(request, extras.surface);
+    trace_with_resolved_finishes(request, material, switches, extras, &surface, outputs)
+}
+
+pub(super) fn prepare_trace_surface<'a, 's>(
+    request: TraceRequest<'a>,
+    surface: SurfaceScene<'s>,
+) -> PreparedSurface<'a, 's> {
+    let count = request
+        .geom
+        .planes
+        .len()
+        .saturating_add(request.geom.tools.len());
+    PreparedSurface::new(request.facet_finishes, surface, count)
+}
+
+/// Traces with the frame's canonical finishes, without merging them per ray.
+#[inline]
+pub(super) fn trace_with_resolved_finishes(
+    request: TraceRequest<'_>,
+    material: &GemMaterial,
+    switches: TraceSwitches,
+    extras: TraceExtras<'_>,
+    surface: &PreparedSurface<'_, '_>,
+    outputs: TraceOutputs<'_, '_, '_>,
+) -> Vec3 {
+    trace_counted_with_resolved_finishes(request, material, switches, extras, surface, outputs).0
+}
+
+/// [`trace_with_resolved_finishes`] that also returns the path's failed field solves.
+#[inline]
+pub(super) fn trace_counted_with_resolved_finishes(
+    request: TraceRequest<'_>,
+    material: &GemMaterial,
+    switches: TraceSwitches,
+    extras: TraceExtras<'_>,
+    surface: &PreparedSurface<'_, '_>,
+    outputs: TraceOutputs<'_, '_, '_>,
+) -> (Vec3, FieldSolveFailures) {
+    let ray = request.ray;
+    let scene = trace_scene(
+        request,
         material,
-        fluorescence,
-        max_bounces,
-        environment,
-        surface_glare: environment.surface_glare(),
-        surface,
-        zone_kernels,
-        tables,
-    };
-    let switches = TraceSwitches {
-        internal_mode_coupling: enable_internal_mode_coupling,
-        exit_splitting: enable_exit_splitting,
-        nee: enable_nee,
-        direction_match: DirectionMatch::default(),
-        estimator: if exit_collection {
-            Estimator::ExitCollection
-        } else {
-            Estimator::Branching
+        TraceExtras {
+            surface: surface.surface(),
+            ..extras
         },
-    };
+        surface.finishes(),
+        surface.is_ideal(),
+    );
     trace_spectral_ray_core(
         &scene,
-        initial_ray,
-        rng_seed,
-        hero_rand,
+        ray.initial_ray,
+        ray.rng_seed,
+        ray.hero_rand,
         switches,
-        (primary_hit_out, termination_out, events),
+        outputs,
     )
 }
-
-/// The production prepared entry with the direction-match rule `direction_match`, for tests.
-///
-/// The scene and the switches are the production ones (internal mode coupling, exit splitting,
-/// next-event estimation where the environment supports it, the branching estimator), with no
-/// outputs. `ids` is `(rng_seed, hero_rand)` and `extras` holds the surface scene, the prepared
-/// material's zone kernels and the render's optics tables. For measurements of the
-/// direction-match bound only.
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray_inner_geom_events_surface_prepared, plus the direction match"
-)]
-pub(in crate::optics::raytracer) fn trace_spectral_ray_inner_direction_match_prepared(
-    initial_ray: Ray,
-    geom: StoneGeometry<'_>,
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
-    material: &GemMaterial,
-    fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    ids: (u32, f32),
-    extras: (
-        SurfaceScene<'_>,
-        Option<&Arc<PreparedZoneKernels>>,
-        Option<&Arc<OpticsTableSet>>,
-    ),
-    direction_match: DirectionMatch,
-) -> Vec3 {
-    let (rng_seed, hero_rand) = ids;
-    let (surface, zone_kernels, tables) = extras;
-    let merged_finishes = merged_facet_finishes(facet_finishes, surface.facet_surfaces);
-    let facet_finishes = &*merged_finishes;
-    let scene = TraceScene {
-        planes: geom.planes,
-        tools: geom.tools,
-        plane_soa,
-        facet_finishes,
-        material,
-        fluorescence,
-        max_bounces,
-        environment,
-        surface_glare: environment.surface_glare(),
-        surface,
-        zone_kernels,
-        tables,
-    };
-    let switches = TraceSwitches {
-        internal_mode_coupling: true,
-        exit_splitting: true,
-        nee: environment_supports_nee(environment),
-        direction_match,
-        estimator: Estimator::Branching,
-    };
-    trace_spectral_ray_core(
-        &scene,
-        initial_ray,
-        rng_seed,
-        hero_rand,
-        switches,
-        (None, None, None),
-    )
-}
-
-/// The reference tracer's extras: the surface scene, the zone kernels, the optics tables and the
-/// `kept` callback.
-type ReferenceExtras<'a> = (
-    SurfaceScene<'a>,
-    Option<&'a Arc<PreparedZoneKernels>>,
-    Option<&'a Arc<OpticsTableSet>>,
-    Option<&'a KeptFn<'a>>,
-);
 
 /// The reference tracer's shared body: the production switches, except `direction_match = Exact`
-/// and `exit_splitting = false`, with the signature accumulator and the `kept` zeroing on. `ids`
-/// is `(rng_seed, hero_rand)`, and `extras` holds the surface scene, the render's optics tables
-/// and the `kept` callback. See
-/// See [`super::reference::trace_spectral_ray_reference_prepared`].
+/// and `exit_splitting = false`, with the signature accumulator and the `kept` zeroing on.
+/// `extras` holds the surface scene, the prepared material's zone kernels and the render's optics
+/// tables, and `outputs` is the primary-hit slot and the `kept` callback. See
+/// [`super::reference::trace_spectral_ray_reference_prepared`].
 ///
 /// The zone kernels are the prepared material's, as in the production prepared entry. No
 /// production entry point reaches this function.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray_inner_geom_events_surface_prepared, plus the kept callback"
-)]
+#[inline]
 pub(super) fn trace_spectral_ray_reference_inner(
-    initial_ray: Ray,
-    geom: StoneGeometry<'_>,
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
+    request: TraceRequest<'_>,
     material: &GemMaterial,
-    fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    ids: (u32, f32),
-    primary_hit_out: Option<&mut Option<HitRecord>>,
-    extras: ReferenceExtras<'_>,
+    extras: TraceExtras<'_>,
+    surface: &PreparedSurface<'_, '_>,
+    outputs: (Option<&mut Option<HitRecord>>, Option<&KeptFn<'_>>),
 ) -> ReferenceSample {
-    let (rng_seed, hero_rand) = ids;
-    let (surface, zone_kernels, tables, kept) = extras;
-    let merged_finishes = merged_facet_finishes(facet_finishes, surface.facet_surfaces);
-    let facet_finishes = &*merged_finishes;
-    let scene = TraceScene {
-        planes: geom.planes,
-        tools: geom.tools,
-        plane_soa,
-        facet_finishes,
+    let ray = request.ray;
+    let scene = trace_scene(
+        request,
         material,
-        fluorescence,
-        max_bounces,
-        environment,
-        surface_glare: environment.surface_glare(),
-        surface,
-        zone_kernels,
-        tables,
-    };
-    let switches = TraceSwitches {
-        internal_mode_coupling: true,
-        exit_splitting: false,
-        nee: environment_supports_nee(environment),
-        direction_match: DirectionMatch::Exact,
-        estimator: Estimator::Branching,
-    };
+        TraceExtras {
+            surface: surface.surface(),
+            ..extras
+        },
+        surface.finishes(),
+        surface.is_ideal(),
+    );
+    let switches = TraceSwitches::branching(true, false, environment_supports_nee(ray.environment))
+        .with_direction_match(DirectionMatch::Exact);
     trace_spectral_ray_core_reference(
         &scene,
-        initial_ray,
-        rng_seed,
-        hero_rand,
+        ray.initial_ray,
+        ray.rng_seed,
+        ray.hero_rand,
         switches,
-        (primary_hit_out, kept),
+        outputs,
     )
+}
+
+const fn trace_scene<'a>(
+    request: TraceRequest<'a>,
+    material: &'a GemMaterial,
+    extras: TraceExtras<'a>,
+    facet_finishes: &'a [FacetFinish],
+    ideal_surface: bool,
+) -> TraceScene<'a> {
+    TraceScene {
+        planes: request.geom.planes,
+        tools: request.prepared_tools,
+        plane_soa: request.plane_soa,
+        facet_finishes,
+        material,
+        fluorescence: request.fluorescence,
+        max_bounces: request.ray.max_bounces,
+        environment: request.ray.environment,
+        surface_glare: request.ray.environment.surface_glare(),
+        surface: extras.surface,
+        ideal_surface,
+        zone_kernels: extras.zone_kernels,
+        tables: extras.tables,
+        studio_lights: request.studio_lights,
+    }
 }
 
 /// The per-trace inputs of one traced ray, bundled to keep the loop's argument count down.
@@ -670,8 +497,9 @@ pub(super) fn trace_spectral_ray_reference_inner(
 #[derive(Clone, Copy)]
 struct TraceScene<'a> {
     planes: &'a [GpuFacetPlane],
-    /// Convex volumes subtracted from the polyhedron; empty for a planar stone.
-    tools: &'a [ToolPrimitive],
+    /// Convex volumes subtracted from the polyhedron, prepared once per frame; empty for a
+    /// planar stone.
+    tools: &'a PreparedTools,
     plane_soa: &'a crate::simd::PlanesSoA32,
     facet_finishes: &'a [FacetFinish],
     material: &'a GemMaterial,
@@ -684,52 +512,74 @@ struct TraceScene<'a> {
     /// The surface finish of the facets and edges; [`SurfaceScene::IDEAL`] (the usual case)
     /// leaves the whole trace exactly as it was without the field.
     surface: SurfaceScene<'a>,
+    ideal_surface: bool,
     /// The frame's shared zone kernels, built once by `PreparedMaterial`; `None` builds them
     /// per trace (unprepared callers) or means the material has no zones.
-    zone_kernels: Option<&'a Arc<PreparedZoneKernels>>,
+    zone_kernels: Option<&'a PreparedZoneSource<'a>>,
     /// The render's optics lookup tables (`optics::tables`); `None` (the usual case) leaves the
     /// whole trace exactly as it was without the field.
     tables: Option<&'a Arc<OpticsTableSet>>,
-}
-
-thread_local! {
-    /// The last [`StudioRig`] this thread built, keyed by the exact bits of its
-    /// `(light_yaw, light_pitch)`. A render batch traces many samples under one light pose, so
-    /// the rig is built once per thread and copied per sample.
-    static STUDIO_RIG_CACHE: std::cell::Cell<Option<(u32, u32, StudioRig)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// The [`StudioRig`] for a light pose, from this thread's one-entry cache.
-///
-/// Value-identical to `StudioRig::new(light_yaw, light_pitch)`: the cache returns a copy of
-/// that function's own output for the same input bits, so nothing downstream can tell the
-/// difference. NaN poses key on their bits too and rebuild to the same NaN rig.
-fn cached_studio_rig(light_yaw: f32, light_pitch: f32) -> StudioRig {
-    let key = (light_yaw.to_bits(), light_pitch.to_bits());
-    if let Some((yaw_bits, pitch_bits, rig)) = STUDIO_RIG_CACHE.get()
-        && (yaw_bits, pitch_bits) == key
-    {
-        return rig;
-    }
-    let rig = StudioRig::new(light_yaw, light_pitch);
-    STUDIO_RIG_CACHE.set(Some((key.0, key.1, rig)));
-    rig
+    /// The frame's studio lights (rig and head-shadow pair); `None` builds them per trace. Used
+    /// only when they are for `environment` (`StudioLights::is_for`).
+    studio_lights: Option<&'a StudioLights>,
 }
 
 /// The A/B switches of the bounce loop. The public entry points hardcode every one
 /// (`nee` follows the environment kind); only this module's tests vary them.
 #[derive(Clone, Copy)]
-struct TraceSwitches {
+pub(in crate::optics::raytracer) struct TraceSwitches {
     internal_mode_coupling: bool,
     exit_splitting: bool,
     nee: bool,
     /// The dispersive-event match rule; the default (the cosine test) everywhere except the
-    /// beam tracer's reference tracer, which sets `Exact` (beam guide §5.5).
+    /// reference tracer, which sets `Exact`.
     direction_match: DirectionMatch,
     /// The estimator asked for. The bounce loop honours [`Estimator::ExitCollection`] only
     /// without next-event estimation and fluorescence, over an ideal surface, with exit
     /// splitting on, without a Tray Reflection and for a stone without tools;
     /// [`Estimator::Branching`] everywhere but the prepared production entry.
     estimator: Estimator,
+}
+
+impl TraceSwitches {
+    /// The switches of a branching-estimator trace with the default direction-match rule.
+    ///
+    /// `internal_mode_coupling = false` fixes the eigenmode at entry for the whole interior
+    /// traversal. `nee` is `true` at the public entry points when the environment is an HDR map
+    /// (the studio rig has no importance distribution for NEE samples, see
+    /// `NeeContext::enabled`), or when a test forces it for an on/off comparison.
+    #[must_use]
+    pub(in crate::optics::raytracer) fn branching(
+        internal_mode_coupling: bool,
+        exit_splitting: bool,
+        nee: bool,
+    ) -> Self {
+        Self {
+            internal_mode_coupling,
+            exit_splitting,
+            nee,
+            direction_match: DirectionMatch::default(),
+            estimator: Estimator::Branching,
+        }
+    }
+
+    /// These switches with the estimator `estimator`.
+    #[must_use]
+    pub(in crate::optics::raytracer) const fn with_estimator(
+        mut self,
+        estimator: Estimator,
+    ) -> Self {
+        self.estimator = estimator;
+        self
+    }
+
+    /// These switches with the direction-match rule `direction_match`.
+    #[must_use]
+    pub(in crate::optics::raytracer) const fn with_direction_match(
+        mut self,
+        direction_match: DirectionMatch,
+    ) -> Self {
+        self.direction_match = direction_match;
+        self
+    }
 }

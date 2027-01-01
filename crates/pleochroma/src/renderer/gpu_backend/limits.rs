@@ -3,8 +3,6 @@
 //! Also the one scene-level rule every GPU request obeys whatever the limits: a play-of-color
 //! (Bragg) structure whose tentative-collision cap could exceed what the GPU follows is declined
 //! ([`bragg_density_decline`]).
-use std::cell::Cell;
-
 use glam::DVec3;
 
 use super::{GpuBackend, GpuSceneRef};
@@ -17,7 +15,6 @@ use crate::{
             MAX_TENTATIVE_COLLISIONS, tentative_collision_cap,
         },
     },
-    render_setup::hash_planes,
 };
 
 /// Decline reason: the Bragg structure needs more tentative collisions per segment than the GPU
@@ -33,38 +30,79 @@ pub fn bragg_exceeds_gpu_cap(structure: &BraggStructure, longest_segment: f32) -
     tentative_collision_cap(structure.majorant(), longest_segment) > MAX_TENTATIVE_COLLISIONS
 }
 
-thread_local! {
-    /// The last stone measured by [`longest_interior_segment`] on this thread, as
-    /// `(hash_planes, plane count, longest segment)`. The arrangement enumerates every plane
-    /// triple, while a live view asks again on every pass for the same stone; the length is a pure
-    /// function of the planes, so reusing it changes no result. The plane count corroborates the
-    /// 64-bit hash, so a hash collision between stones of different plane counts cannot reuse a
-    /// length.
-    static LAST_EXTENT: Cell<Option<(u64, usize, Option<f32>)>> = const { Cell::new(None) };
+/// The length no interior segment of a stone exceeds, in the planes' own (model) units: the
+/// diameter of a sphere about the middle of the vertices' bounding box that holds every vertex.
+///
+/// The measurement enumerates every plane triple, so the owner of a scene that renders the same
+/// stone pass after pass measures once and carries the value in
+/// [`GpuSceneRef::interior_extent`](super::GpuSceneRef::interior_extent).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InteriorExtent {
+    plane_bits: std::sync::Arc<[[u32; 4]]>,
+    length: Option<f32>,
 }
 
-/// The length no interior segment of the stone bounded by `planes` exceeds, in the planes' own
-/// (model) units: the diameter of a sphere about the middle of the vertices' bounding box that
-/// holds every vertex. `None` when the planes bound no measurable solid.
-fn longest_interior_segment(planes: &[GpuFacetPlane]) -> Option<f32> {
-    let key = hash_planes(planes);
-    let count = planes.len();
-    if let Some((_, _, length)) = LAST_EXTENT
-        .with(Cell::get)
-        .filter(|&(hash, planes_seen, _)| hash == key && planes_seen == count)
-    {
-        return length;
+impl InteriorExtent {
+    /// Measures the stone bounded by `planes`. The length is `None` when the planes bound no
+    /// measurable solid.
+    #[must_use]
+    pub fn measure(planes: &[GpuFacetPlane]) -> Self {
+        #[cfg(test)]
+        measure_count::bump();
+        Self {
+            plane_bits: planes.iter().map(plane_bits).collect(),
+            length: measure_longest_interior_segment(planes),
+        }
     }
-    let length = measure_longest_interior_segment(planes);
-    LAST_EXTENT.with(|last| last.set(Some((key, count, length))));
-    length
+
+    /// The longest interior segment, `None` when the planes bound no measurable solid.
+    #[must_use]
+    pub const fn length(&self) -> Option<f32> {
+        self.length
+    }
+
+    /// Whether this extent was measured from these exact plane inputs.
+    #[must_use]
+    pub fn matches(&self, planes: &[GpuFacetPlane]) -> bool {
+        self.plane_bits.len() == planes.len()
+            && self
+                .plane_bits
+                .iter()
+                .copied()
+                .eq(planes.iter().map(plane_bits))
+    }
+
+    pub(crate) fn for_planes(planes: &[GpuFacetPlane], carried: Option<&Self>) -> Self {
+        carried
+            .filter(|extent| extent.matches(planes))
+            .cloned()
+            .unwrap_or_else(|| Self::measure(planes))
+    }
 }
 
-/// [`longest_interior_segment`] without the cache.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a stone's extent in model units is far inside the f32 range"
-)]
+fn plane_bits(plane: &GpuFacetPlane) -> [u32; 4] {
+    [plane.normal[0], plane.normal[1], plane.normal[2], plane.d].map(f32::to_bits)
+}
+
+/// Counts the measurements of the current test thread.
+#[cfg(test)]
+mod measure_count {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static MEASURED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn bump() {
+        MEASURED.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn get() -> usize {
+        MEASURED.with(Cell::get)
+    }
+}
+
+/// The length of the longest interior segment of the stone bounded by `planes`.
 fn measure_longest_interior_segment(planes: &[GpuFacetPlane]) -> Option<f32> {
     let converted: Vec<(DVec3, f64)> = planes
         .iter()
@@ -90,7 +128,8 @@ fn measure_longest_interior_segment(planes: &[GpuFacetPlane]) -> Option<f32> {
         .map(|&v| (v - middle).length())
         .fold(0.0_f64, f64::max);
     // Rounded up, so the f32 length is never below the f64 one.
-    let length = (2.0 * radius) as f32;
+    // A stone's extent in model units is far inside the f32 range.
+    let length = crate::cast::f64_to_f32(2.0 * radius);
     let length = if f64::from(length) < 2.0 * radius {
         length.next_up()
     } else {
@@ -107,13 +146,18 @@ fn measure_longest_interior_segment(planes: &[GpuFacetPlane]) -> Option<f32> {
 /// longest interior segment `L` (the diameter of the stone's bounding sphere, model units) could
 /// need more is left to the CPU, so both follow the same rule. A stone the planes do not bound is
 /// not declined here: the GPU's own request checks decide it.
+///
+/// `extent` is the scene's [`InteriorExtent`] of `planes` when its owner measured it; `None`
+/// measures for this call. A material without a structure measures nothing.
 #[must_use]
 pub fn bragg_density_decline(
     material: &GemMaterial,
     planes: &[GpuFacetPlane],
+    extent: Option<&InteriorExtent>,
 ) -> Option<&'static str> {
     let structure = *material.oriented_inclusions()?.structure()?;
-    let longest = longest_interior_segment(planes)?;
+    let extent = InteriorExtent::for_planes(planes, extent);
+    let longest = extent.length()?;
     bragg_exceeds_gpu_cap(&structure, longest).then_some(DECLINE_BRAGG_TOO_DENSE)
 }
 
@@ -159,7 +203,7 @@ impl GpuWorkLimits {
     }
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 impl GpuBackend {
     /// Acquires an adapter and compiles the megakernel.
     ///
@@ -209,26 +253,26 @@ impl GpuBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether the configured work limits (none by default) and the scene's play-of-color
-    /// structure ([`bragg_density_decline`], which applies with or without limits) admit this
-    /// request. A refusal is logged at `debug` with its reason and recorded for
-    /// [`Self::last_decline_reason`]; an admitted request clears the record.
-    pub(super) fn work_admits(&self, scene: &GpuSceneRef<'_>, samples: u32) -> bool {
+    /// Why a pass exceeds either its configured work budget or the dispatch limit.
+    pub(super) fn work_decline(
+        &self,
+        scene: &GpuSceneRef<'_>,
+        samples: u32,
+    ) -> Option<&'static str> {
         let reason = self
             .configured_limits()
             .and_then(|limits| limits.decline_reason(scene, samples))
-            .or_else(|| bragg_density_decline(scene.material, scene.planes));
-        let Some(reason) = reason else {
-            self.clear_decline();
-            return true;
-        };
+            .or_else(|| {
+                crate::renderer::gpu::frame::check_sample_count(samples)
+                    .err()
+                    .map(|error| crate::renderer::gpu::frame::error_reason(&error))
+            })?;
         tracing::debug!("GPU declined: {reason}");
-        self.record_decline(reason);
-        false
+        Some(reason)
     }
 }
 
-#[cfg(not(feature = "gpu"))]
+#[cfg(any(not(feature = "gpu"), target_arch = "wasm32"))]
 impl GpuBackend {
     #[must_use]
     pub fn acquire_with_diagnostics() -> (Self, Option<String>) {
@@ -240,25 +284,54 @@ impl GpuBackend {
     pub const fn set_work_limits(&self, _limits: GpuWorkLimits) {}
 }
 
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod bragg_route_tests;
+
+#[cfg(test)]
+fn structure(cell_size: f32, peak_reflectance: f32, lambda_high: f32) -> BraggStructure {
+    BraggStructure::new(crate::optics::inclusions::bragg::BraggParams {
+        seed: 1,
+        cell_size,
+        lambda_range_nm: (450.0, lambda_high),
+        purity: 0.05,
+        coverage: 0.8,
+        peak_reflectance,
+        mosaic: 0.03,
+        normal: glam::Vec3::ZERO,
+    })
+}
+
+/// Find adjacent representable cell sizes on the CPU's collision-cap transition.
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+fn adjacent_bragg_structures(length: f32) -> (BraggStructure, BraggStructure) {
+    let cap = |bits| {
+        let fixture = structure(f32::from_bits(bits), 0.95, 900.0);
+        tentative_collision_cap(fixture.majorant(), length)
+    };
+    let mut dense = 0.002_f32.to_bits();
+    let mut sparse = 0.2_f32.to_bits();
+    assert!(cap(dense) > 1024);
+    assert_eq!(cap(sparse), 1024);
+    while sparse - dense > 1 {
+        let mid = dense + (sparse - dense) / 2;
+        if cap(mid) > 1024 {
+            dense = mid;
+        } else {
+            sparse = mid;
+        }
+    }
+    let admissible = structure(f32::from_bits(sparse), 0.95, 900.0);
+    let refused = structure(f32::from_bits(dense), 0.95, 900.0);
+    assert_eq!(cap(sparse), 1024);
+    assert_eq!(cap(dense), 1025);
+    assert_eq!(dense + 1, sparse);
+    (admissible, refused)
+}
+
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
-
     use super::*;
     use crate::geometry::cuts::StandardGemCuts;
-
-    fn structure(cell_size: f32, peak_reflectance: f32, lambda_high: f32) -> BraggStructure {
-        BraggStructure::new(
-            1,
-            cell_size,
-            (450.0, lambda_high),
-            0.05,
-            0.8,
-            peak_reflectance,
-            0.03,
-            Vec3::ZERO,
-        )
-    }
 
     /// The decline follows the CPU cap's boundary: a segment whose expected collision count keeps
     /// `2 * sigma_bar * L + 64` under 1024 is not declined, one clearly over it is.
@@ -277,23 +350,188 @@ mod tests {
         assert!(!bragg_exceeds_gpu_cap(&s, f32::NAN));
     }
 
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    #[test]
+    fn bragg_gpu_entries_agree_at_adjacent_collision_caps() {
+        use crate::{
+            optics::raytracer::{Camera, Estimator, LightingPreset, surface::SurfaceScene},
+            renderer::{
+                adaptive::LiveTiles,
+                frame_scene::FrameScene,
+                gpu::{
+                    event_wavefront::{EventWavefrontRenderer, EwError, LivePassRequest},
+                    frame::{GpuFrameError, GpuFrameRenderer, SortedSwitch},
+                    test_support::context_or_skip,
+                },
+                gpu_backend::{GpuSceneDecline, admission},
+            },
+        };
+        use glam::Vec3;
+
+        let name = "bragg_gpu_entries_agree_at_adjacent_collision_caps";
+        let Some(ctx) = context_or_skip(name) else {
+            return;
+        };
+        let mut mega = GpuFrameRenderer::with_context(ctx.clone()).expect("regular renderer");
+        let mut event = EventWavefrontRenderer::new(ctx);
+        mega.set_estimator(Some(Estimator::Branching));
+        mega.set_sorted(SortedSwitch::Off);
+        mega.set_stage_ends(Some(Vec::new()));
+        event.set_estimator(Some(Estimator::Branching));
+        let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("camera");
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let extent = InteriorExtent::measure(&planes);
+        let (good, dense) = adjacent_bragg_structures(extent.length().expect("bounded solid"));
+        let live = LiveTiles::all(8, 8, 8);
+        let light = LightingPreset::Daylight.studio(1.0, 0.4, 0.35);
+        let sentinel = Vec3::splat(1.0);
+
+        for (structure, expected) in [(good, None), (dense, Some(GpuSceneDecline::BraggDensity))] {
+            let material = GemMaterial::diamond().with_structure(structure);
+            let scene = FrameScene {
+                camera: &camera,
+                width: 8,
+                height: 8,
+                planes: &planes,
+                facet_finishes: &[],
+                material: &material,
+                max_bounces: 6,
+                environment: light,
+            };
+            for carried in [None, Some(&extent)] {
+                assert_eq!(
+                    admission::admit(&scene, &[], SurfaceScene::IDEAL, carried).err(),
+                    expected
+                );
+            }
+            let mut reference = [sentinel; 64];
+            let mut sum = [sentinel; 64];
+            let mut live_sum = [sentinel; 64];
+            let mut live_odd = [sentinel; 64];
+            let a = mega.accumulate(&scene, 1, 2, &mut reference);
+            let b = pollster::block_on(event.accumulate(&scene, 1, 2, &mut sum));
+            let request = LivePassRequest {
+                scene: &scene,
+                tools: &[],
+                live: &live,
+                sample_offset: 1,
+                spp: 2,
+            };
+            let c = pollster::block_on(event.accumulate_live_with_tools(
+                request,
+                &mut live_sum,
+                &mut live_odd,
+            ));
+
+            if let Some(reason) = expected {
+                assert!(matches!(a, Err(GpuFrameError::SceneDeclined(got)) if got == reason));
+                assert!(matches!(b, Err(EwError::SceneDeclined(got)) if got == reason));
+                assert!(matches!(c, Err(EwError::SceneDeclined(got)) if got == reason));
+                assert_eq!(
+                    (reference, sum, live_sum, live_odd),
+                    (
+                        [sentinel; 64],
+                        [sentinel; 64],
+                        [sentinel; 64],
+                        [sentinel; 64]
+                    )
+                );
+            } else {
+                a.expect("regular renderer admits the largest safe density");
+                b.expect("event renderer admits the largest safe density");
+                c.expect("live event renderer admits the largest safe density");
+                assert_twin_frames(&reference, &sum, &live_sum, sentinel);
+            }
+        }
+
+        let bounded = GemMaterial::diamond().with_structure(good);
+        assert_bragg_declines_oversized_solids(&bounded, &camera, &extent, light);
+    }
+
+    /// The regular frame `reference`, the event frame `sum` and the live event frame `live_sum`
+    /// (all offset by `sentinel`) agree within the twin and tolerance gates.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    fn assert_twin_frames(
+        reference: &[glam::Vec3; 64],
+        sum: &[glam::Vec3; 64],
+        live_sum: &[glam::Vec3; 64],
+        sentinel: glam::Vec3,
+    ) {
+        use crate::renderer::gpu::event_wavefront::compare::compare_frames;
+
+        let reference = reference.map(|pixel| pixel - sentinel);
+        let sum = sum.map(|pixel| pixel - sentinel);
+        assert!(reference.iter().any(|pixel| pixel.y > 0.0));
+        assert!(reference.iter().chain(&sum).all(|pixel| pixel.is_finite()));
+        let difference = compare_frames(&reference, &sum, 2);
+        assert!(difference.twin_passed(64), "{difference:?}");
+        let live_xyz = live_sum.map(|pixel| pixel - sentinel);
+        let live_difference = compare_frames(&sum, &live_xyz, 2);
+        assert!(live_difference.tol_passed(64), "{live_difference:?}");
+    }
+
+    /// A bounded Bragg `material` is declined, with and without a carried `extent`, on an
+    /// enlarged solid (density) and on an unbounded one (extent).
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    fn assert_bragg_declines_oversized_solids(
+        bounded: &GemMaterial,
+        camera: &crate::optics::raytracer::Camera,
+        extent: &InteriorExtent,
+        light: crate::optics::raytracer::EnvironmentSource<'_>,
+    ) {
+        use crate::{
+            optics::raytracer::surface::SurfaceScene,
+            renderer::{
+                frame_scene::FrameScene,
+                gpu_backend::{GpuSceneDecline, admission},
+            },
+        };
+
+        let enlarged = scaled_brilliant(2.0);
+        let unbounded = [GpuFacetPlane {
+            normal: [1.0, 0.0, 0.0],
+            d: 0.0,
+        }];
+        for (planes, reason) in [
+            (&enlarged[..], GpuSceneDecline::BraggDensity),
+            (&unbounded[..], GpuSceneDecline::BraggExtent),
+        ] {
+            let scene = FrameScene {
+                camera,
+                width: 8,
+                height: 8,
+                planes,
+                facet_finishes: &[],
+                material: bounded,
+                max_bounces: 6,
+                environment: light,
+            };
+            for carried in [None, Some(extent)] {
+                assert_eq!(
+                    admission::admit(&scene, &[], SurfaceScene::IDEAL, carried).err(),
+                    Some(reason)
+                );
+            }
+        }
+    }
+
     /// A stone with a dense structure is declined with the fixed reason; the same stone with the
     /// default opal structure, or with none, is not.
     #[test]
     fn a_dense_structure_declines_and_the_default_opal_does_not() {
         let planes = StandardGemCuts::standard_round_brilliant();
         let plain = GemMaterial::diamond();
-        assert_eq!(bragg_density_decline(&plain, &planes), None);
+        assert_eq!(bragg_density_decline(&plain, &planes, None), None);
 
         let opal = plain.with_structure(structure(0.2, 0.6, 680.0));
-        assert_eq!(bragg_density_decline(&opal, &planes), None);
+        assert_eq!(bragg_density_decline(&opal, &planes, None), None);
 
         // cell 0.01, R0 0.95, reaching the second order: sigma_bar is about 300 per model unit,
         // so any interior segment longer than 1.6 model units (the standard brilliant's girdle
         // radius is 1.0) passes the cap of 1024.
         let dense = GemMaterial::diamond().with_structure(structure(0.01, 0.95, 900.0));
         assert_eq!(
-            bragg_density_decline(&dense, &planes),
+            bragg_density_decline(&dense, &planes, None),
             Some(DECLINE_BRAGG_TOO_DENSE)
         );
         assert_eq!(
@@ -307,6 +545,151 @@ mod tests {
     #[test]
     fn an_unbounded_stone_is_not_declined_for_its_structure() {
         let dense = GemMaterial::diamond().with_structure(structure(0.01, 0.95, 900.0));
-        assert_eq!(bragg_density_decline(&dense, &[]), None);
+        assert_eq!(bragg_density_decline(&dense, &[], None), None);
+    }
+
+    /// The standard brilliant with every plane offset scaled by `factor`.
+    fn scaled_brilliant(factor: f32) -> Vec<GpuFacetPlane> {
+        StandardGemCuts::standard_round_brilliant()
+            .into_iter()
+            .map(|plane| GpuFacetPlane {
+                normal: plane.normal,
+                d: plane.d * factor,
+            })
+            .collect()
+    }
+
+    fn dense_material() -> GemMaterial {
+        GemMaterial::diamond().with_structure(structure(0.01, 0.95, 900.0))
+    }
+
+    /// The two stones of the extent tests: `small` stays under the cap of the dense structure,
+    /// `large` exceeds it.
+    fn small_and_large() -> (Vec<GpuFacetPlane>, Vec<GpuFacetPlane>) {
+        let (small, large) = (scaled_brilliant(0.5), scaled_brilliant(1.0));
+        let dense = dense_material();
+        let structure = *dense
+            .oriented_inclusions()
+            .and_then(|inclusions| inclusions.structure())
+            .expect("the dense material has a structure");
+        let measured = |planes: &[GpuFacetPlane]| {
+            InteriorExtent::measure(planes)
+                .length()
+                .expect("the brilliant bounds a solid")
+        };
+        assert!(!bragg_exceeds_gpu_cap(&structure, measured(&small)));
+        assert!(bragg_exceeds_gpu_cap(&structure, measured(&large)));
+        (small, large)
+    }
+
+    /// No memo of the interior extent. The decline of a stone does not
+    /// depend on which stone the thread asked about before.
+    #[test]
+    fn the_play_of_color_decline_keeps_no_memory_between_calls() {
+        let (small, large) = small_and_large();
+        let dense = dense_material();
+        let declined = Some(DECLINE_BRAGG_TOO_DENSE);
+        assert_eq!(bragg_density_decline(&dense, &large, None), declined);
+        assert_eq!(bragg_density_decline(&dense, &small, None), None);
+        assert_eq!(bragg_density_decline(&dense, &large, None), declined);
+    }
+
+    /// No memo of the interior extent. A measured extent that fits the
+    /// planes decides the same as no extent.
+    #[test]
+    fn the_play_of_color_decline_uses_the_extent_of_the_scene() {
+        let (small, large) = small_and_large();
+        let dense = dense_material();
+        let carried = Some(InteriorExtent::measure(&large));
+        assert_eq!(
+            bragg_density_decline(&dense, &large, carried.as_ref()),
+            Some(DECLINE_BRAGG_TOO_DENSE)
+        );
+        let carried = Some(InteriorExtent::measure(&small));
+        assert_eq!(
+            bragg_density_decline(&dense, &small, carried.as_ref()),
+            None
+        );
+        let before = measure_count::get();
+        assert_eq!(
+            bragg_density_decline(&dense, &small, carried.as_ref()),
+            None
+        );
+        assert_eq!(measure_count::get(), before);
+        assert_eq!(
+            bragg_density_decline(&dense, &large, carried.as_ref()),
+            Some(DECLINE_BRAGG_TOO_DENSE)
+        );
+        assert_eq!(measure_count::get(), before + 1);
+    }
+
+    /// The admission of a scene with a structure measures the
+    /// stone once per geometry. Carrying the extent it handed out (as the turns of one request do)
+    /// costs no further measurement, however often the scene is admitted again.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_carried_extent_is_measured_once_per_geometry_over_repeated_admissions() {
+        use crate::{
+            optics::raytracer::{Camera, LightingPreset, surface::SurfaceScene},
+            renderer::{frame_scene::FrameScene, gpu_backend::admission},
+        };
+
+        let (small, _) = small_and_large();
+        let dense = dense_material();
+        let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("camera");
+        let scene = FrameScene {
+            camera: &camera,
+            width: 8,
+            height: 8,
+            planes: &small,
+            facet_finishes: &[],
+            material: &dense,
+            max_bounces: 6,
+            environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+        };
+        let before = measure_count::get();
+        let first = admission::admit(&scene, &[], SurfaceScene::IDEAL, None)
+            .unwrap_or_else(|_| panic!("the small stone is admitted"));
+        assert_eq!(
+            measure_count::get() - before,
+            1,
+            "the first admission measures once"
+        );
+        let carried = first.extent;
+        assert!(carried.is_some(), "a structure hands its extent out");
+        for _ in 0..3 {
+            let again = admission::admit(&scene, &[], SurfaceScene::IDEAL, carried.as_ref())
+                .unwrap_or_else(|_| panic!("the small stone is admitted again"));
+            assert_eq!(again.extent, carried);
+        }
+        assert_eq!(
+            measure_count::get() - before,
+            1,
+            "admitting the same geometry again measured it again"
+        );
+    }
+
+    /// No memo of the interior extent. A material without a structure
+    /// measures nothing, and each call without a carried extent measures once.
+    #[test]
+    fn the_extent_is_measured_per_call_and_only_for_a_structure() {
+        let (_, large) = small_and_large();
+        let plain = GemMaterial::diamond();
+        let before = measure_count::get();
+        assert_eq!(bragg_density_decline(&plain, &large, None), None);
+        assert_eq!(measure_count::get(), before);
+        let carried = Some(InteriorExtent::measure(&large));
+        let before = measure_count::get();
+        assert_eq!(
+            bragg_density_decline(&plain, &large, carried.as_ref()),
+            None
+        );
+        assert_eq!(measure_count::get(), before);
+
+        let dense = dense_material();
+        let before = measure_count::get();
+        let _ = bragg_density_decline(&dense, &large, None);
+        let _ = bragg_density_decline(&dense, &large, None);
+        assert_eq!(measure_count::get() - before, 2);
     }
 }

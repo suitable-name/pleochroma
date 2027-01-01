@@ -1,72 +1,37 @@
-//! Letting go of what a previous main window left in this thread's thread-locals.
+//! Releases the state a main window leaves on the UI thread after the window is gone.
 //!
-//! The application has one main window, so the thread-locals that remember the vault, the render
-//! context, the settings writer or the editor state for their module's callbacks are written once
-//! and live as long as the process. The UI harness builds one main window per scenario on the same
-//! thread: a thread-local that still holds the previous window's `Arc<Mutex<Database>>` keeps that
-//! window's database file open (the profile cannot be deleted, a fresh run opens the old
-//! catalogue), and a kept secondary window answers with the previous window's callbacks.
+//! Window-local holders register themselves. The calls by name close windows, stop
+//! searches, advance counters, notify waiting callers, or release a holder that still
+//! needs its own cleanup. The app releases this state after its event loop ends, and
+//! each main window starts with the previous window's state released.
 //!
-//! [`release_window_state`] clears every such holder. [`build_main_window`] calls it first
-//! (nothing is set yet in the one-window application, so it does nothing there); the harness calls
-//! it again after it dropped a window, so the last window's handles go too.
-//!
-//! [`live_holders`] names the holders that are still set afterwards, so a database handle that
-//! survives a shutdown can be traced.
-//!
-//! [`build_main_window`]: super::build_main_window
+//! The UI harness also reports the holders still set after shutdown.
 
-use super::{batch, editor, help, library::search, pickers, render, render_jobs, rough_plan};
+use super::{editor, help, library::search, render, render_jobs, rough_plan};
 
-/// Clears the module-level handles (database, render context, settings writer, editor state) and
-/// the kept secondary windows that a previous main window left behind, and cancels the library
-/// search timers it left pending. Safe to call at any time on the UI thread; calling it with no
-/// previous window does nothing.
-pub fn release_window_state() {
-    // The windows that belong to the main window go first, so nothing is looking at the handles.
+/// Hides the secondary windows kept in thread-local state.
+pub(super) fn close_secondary_windows() {
+    editor::close_compare_window();
+    editor::explore::close_popout_for_app();
     rough_plan::close_planner_window();
+    super::material_reference::close_window();
     help::close_help_window();
-    super::material_reference::release_window_state();
-    search::cancel_pending_searches();
-    pickers::release_window_state();
-    editor::release_window_state();
-    batch::tilt::release_window_state();
-    batch::preview::release_window_state();
-    batch::preview_cache::release_window_state();
-    render::design_lighting::release_window_state();
-    render_jobs::view::session::release_window_state();
-    render_jobs::view::update::release_window_state();
-    render::camera_handles::release_camera();
-    render_jobs::controller::release_window_state();
-    render_jobs::edit::save::release_window_state();
-    {
-        super::rough_colour::material_zones::release_window_state();
-        super::rough_colour::adopt_link::release_window_state();
-        super::color_pattern::release_window_state();
-    }
 }
 
-/// The holders of the design library handle, the editor state or a kept window that are still
-/// set, by `module NAME (what it holds)`. Empty after a complete [`release_window_state`]; the UI
-/// harness prints it when a database handle survives a shutdown (the survivor is then either one
-/// of these, or a background thread or a queued event-loop closure, which are not listed).
-/// UI thread only.
+/// Releases the window state left on the current UI thread.
+pub fn release_window_state() {
+    close_secondary_windows();
+    search::cancel_pending_searches();
+    editor::release_window_state();
+    render::design_lighting::release_window_state();
+    render_jobs::view::session::release_window_state();
+    super::window_local::release_all();
+}
+
+/// Names holders that still retain window state after [`release_window_state`].
+/// The UI harness uses this to trace handles surviving a shutdown. UI thread only.
 #[cfg(feature = "ui-harness")]
 #[must_use]
 pub fn live_holders() -> Vec<&'static str> {
-    let mut held = Vec::new();
-    pickers::note_holders(&mut held);
-    editor::note_holders(&mut held);
-    batch::tilt::note_holders(&mut held);
-    batch::preview::note_holders(&mut held);
-    batch::preview_cache::note_holders(&mut held);
-    render::design_lighting::note_holders(&mut held);
-    render_jobs::controller::note_holders(&mut held);
-    render_jobs::edit::save::note_holders(&mut held);
-    render_jobs::view::update::note_holders(&mut held);
-    rough_plan::note_holders(&mut held);
-    if super::material_reference::holds_state() {
-        held.push("material_reference (window, main-window handles)");
-    }
-    held
+    super::window_local::held()
 }

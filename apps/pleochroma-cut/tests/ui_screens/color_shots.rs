@@ -1,4 +1,4 @@
-//! The shots of the color variants: the Stone tab's Body Color combo on a sapphire (its color
+//! The shots of the color variants: the Stone tab's Body Color tiles on a sapphire (its color
 //! variants, no generic colors) and on a diamond (the nine generic colors), the per-direction
 //! Custom color editor on a uniaxial (sapphire) and a biaxial (tanzanite) stone, a design that
 //! keeps an old single color on a sapphire (the legacy note with "Convert..." and "Nearest
@@ -11,107 +11,46 @@
 //! unsaved changes in the open design.
 
 use crate::{
-    dialog_shots::{open_material_editor, popup_in, scroll_to_label},
-    kit::{Rect, Sc, card_rect, click_first, find_inherits, panel_rect},
+    dialog_shots::open_material_editor,
+    frame::{Pane, ScreenRect, card_rect, heading, panel_rect},
+    kit::{Sc, click_first, size_window},
     nav::{FVS, STUDIO},
-    support::{SecondaryWindow, app::pump},
+    support::{SecondaryWindow, app::pump, reach},
 };
 use pleochroma_cut::{
     BodyColorEditorModel, ColorPatternModel, ColorVariantsModel, EditorModel, ViewportModel,
     Zoning, harness_support,
 };
+use pleochroma_cut_test_support::{
+    screen_rect::Rect,
+    screens_gate::exact_name,
+    shot_rules::{holds_row, pattern_drawn, section_crop},
+};
 use slint::{ComponentHandle, Model};
-use uiprobe::screenshot::Shot;
-
-/// How far one wheel step scrolls a panel, in logical pixels.
-const WHEEL_STEP: f32 = 300.0;
-/// Room kept above the Body Color combo when it is scrolled to the top of the Stone tab: its
-/// heading and the one-line hint, in logical pixels.
-const HEADING_ROOM: f32 = 70.0;
-
-/// The place and name of the option called `wanted` (letter case ignored), else the first option
-/// that contains it.
-fn option_named(options: &[String], wanted: &str) -> Option<(usize, String)> {
-    let low = wanted.to_lowercase();
-    let place = options
-        .iter()
-        .position(|option| option.to_lowercase() == low)
-        .or_else(|| {
-            options
-                .iter()
-                .position(|option| option.to_lowercase().contains(&low))
-        })?;
-    Some((place, options.get(place)?.clone()))
-}
-
-/// Gives the open design the built-in material called `wanted` (the Stone tab's Material
-/// pick) and waits for the solve it starts.
-fn design_on(sc: &Sc<'_, '_>, wanted: &str) -> Result<(), String> {
-    let ui = sc.ui();
-    let names: Vec<String> = ui
-        .global::<ViewportModel>()
-        .get_material_options()
-        .iter()
-        .map(String::from)
-        .collect();
-    let (_, name) = option_named(&names, wanted)
-        .ok_or_else(|| format!("no material called {wanted:?} among {names:?}"))?;
-    let editor = ui.global::<EditorModel>();
-    let code = editor.invoke_apply_named_material(name.as_str().into(), 0.0);
-    if code != 0 {
-        return Err(format!("the design did not take {name} (answer {code})"));
-    }
-    let _ = Sc::wait(30, || !editor.get_solve_running());
-    pump(800);
-    sc.ctx.app.clear_notice();
-    Ok(())
-}
+use std::time::Duration;
+use uiprobe::{AccessibleRole, screenshot::Shot};
 
 /// The design of the editor shots in `material`, in the Design place with the side panel on its
 /// Stone tab.
 fn stone_tab_of(sc: &Sc<'_, '_>, material: &str) -> Result<(), String> {
     sc.open_in_editor(FVS)?;
-    design_on(sc, material)?;
+    sc.choose_material(material)?;
     sc.show_panel(1);
     pump(1500);
     Ok(())
 }
 
-/// Scrolls the Stone tab until the Body Color combo is near the top of the Parameters panel and
-/// returns the side panel's rectangle.
-fn body_color_into_view(sc: &Sc<'_, '_>) -> Result<Rect, String> {
-    let view = sc.view();
-    let panel = find_inherits(&view, "ParametersPanel")
-        .ok_or_else(|| "the Parameters panel is not on screen".to_owned())?;
-    let area = panel
-        .query_descendants()
-        .match_inherits("ScrollView")
-        .find_all()
-        .into_iter()
-        .max_by(|a, b| {
-            let (sa, sb) = (a.size(), b.size());
-            (sa.width * sa.height).total_cmp(&(sb.width * sb.height))
-        })
-        .ok_or_else(|| "the Stone tab has no scroll area".to_owned())?;
-    let mut combo = None;
-    for _ in 0..40 {
-        combo = sc.view().try_find("Body Color");
-        if combo.is_some() {
-            break;
-        }
-        area.scroll(0.0, -WHEEL_STEP);
-        pump(150);
-    }
-    let combo = combo.ok_or_else(|| "the Body Color combo never came into view".to_owned())?;
-    let above = Rect::of(&combo).y - Rect::of(&panel).y - HEADING_ROOM;
-    if above > 0.0 {
-        area.scroll(0.0, -above);
-        pump(300);
-    }
-    panel_rect(&sc.view())
+/// Scrolls the Stone tab until the caption above the Body Color tiles is at the top of the side
+/// panel, and returns the panel's rectangle and the caption's.
+fn body_color_into_view(sc: &Sc<'_, '_>) -> Result<(Rect, Rect), String> {
+    let ui = sc.ui();
+    let pane = Pane::largest_in(&ui, "MainWindow", "ParametersPanel")?;
+    let title = pane.bring_to_top("the COLOR heading", heading("COLOR"))?;
+    pump(300);
+    Ok((panel_rect(&sc.view())?, title))
 }
 
-/// The labels of the Body Color combo.
+/// The labels of the Body Color tiles.
 fn body_color_options(sc: &Sc<'_, '_>) -> Vec<String> {
     sc.ui()
         .global::<EditorModel>()
@@ -123,20 +62,21 @@ fn body_color_options(sc: &Sc<'_, '_>) -> Vec<String> {
 
 /// The Stone tab of a design in `material` with the Body Color tiles in view. The tiles are always
 /// drawn (one per entry, five to a row), so there is nothing to open.
-fn combo_open(sc: &mut Sc<'_, '_>, material: &str) -> Result<Shot, String> {
+fn tiles_shot(sc: &Sc<'_, '_>, material: &str) -> Result<Shot, String> {
     stone_tab_of(sc, material)?;
-    let dock = body_color_into_view(sc)?;
+    let (dock, title) = body_color_into_view(sc)?;
+    holds_row("the heading \"COLOR\"", dock, Some(title))?;
     let options = body_color_options(sc);
     // Each entry is a tile labelled with its option name.
     let listed = options
         .get(1)
         .is_some_and(|second| !sc.view().by_label(second).is_empty());
     if !listed {
-        sc.note(format!(
+        return Err(format!(
             "the Body Color tiles ({options:?}) did not show their entries"
         ));
     }
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(dock.crop(&shot))
 }
 
@@ -145,9 +85,9 @@ fn combo_open(sc: &mut Sc<'_, '_>, material: &str) -> Result<Shot, String> {
 ///
 /// # Errors
 ///
-/// The design or the material is missing, or the combo is not on screen.
+/// The design or the material is missing, or the tiles are not on screen.
 pub fn stone_sapphire(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    combo_open(sc, "sapphire")
+    tiles_shot(sc, "Sapphire")
 }
 
 /// `color_variants_stone_diamond.png`: the Stone tab's Body Color list of a diamond: its own
@@ -157,11 +97,11 @@ pub fn stone_sapphire(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 ///
 /// As [`stone_sapphire`].
 pub fn stone_diamond(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    combo_open(sc, "diamond")
+    tiles_shot(sc, "Diamond")
 }
 
-/// The Stone tab of a design in `material` with the Custom color editor open (the combo on its
-/// last row and "Choose Color..." pressed), once it solved its `rows` direction rows.
+/// The Stone tab of a design in `material` with the Custom color editor open (its last tile,
+/// Custom, pressed), once it solved its `rows` direction rows.
 fn custom_editor(sc: &Sc<'_, '_>, material: &str, rows: usize) -> Result<Shot, String> {
     stone_tab_of(sc, material)?;
     let ui = sc.ui();
@@ -186,8 +126,9 @@ fn custom_editor(sc: &Sc<'_, '_>, material: &str, rows: usize) -> Result<Shot, S
             "the editor of {material} shows {shown} direction row(s), not {rows}"
         ));
     }
-    let dock = body_color_into_view(sc)?;
-    let shot = sc.snap_main()?;
+    let (dock, title) = body_color_into_view(sc)?;
+    holds_row("the heading \"COLOR\"", dock, Some(title))?;
+    let shot = sc.snap_aside()?;
     Ok(dock.crop(&shot))
 }
 
@@ -198,30 +139,30 @@ fn custom_editor(sc: &Sc<'_, '_>, material: &str, rows: usize) -> Result<Shot, S
 ///
 /// As [`stone_sapphire`], or the editor does not solve.
 pub fn custom_sapphire(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    custom_editor(sc, "sapphire", 2)
+    custom_editor(sc, "Sapphire", 2)
 }
 
 /// `color_variants_custom_tanzanite.png`: the Custom color editor of a tanzanite (a biaxial
-/// crystal): a row each for Alpha, Beta and Gamma.
+/// crystal): a row each for the three principal rays (Alpha, the middle ray and Gamma).
 ///
 /// # Errors
 ///
 /// As [`custom_sapphire`].
 pub fn custom_tanzanite(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    custom_editor(sc, "tanzanite", 3)
+    custom_editor(sc, "Tanzanite", 3)
 }
 
 /// `color_variants_legacy.png`: a sapphire that keeps a single saved color: the Stone tab says so
 /// and offers "Convert..." and "Nearest Variant".
 ///
 /// The color is a generic preset picked on a diamond and carried to the sapphire by one Apply, as
-/// the combos do.
+/// the app's own controls do.
 ///
 /// # Errors
 ///
 /// As [`stone_sapphire`], or the preset or the note does not show.
 pub fn legacy_color(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    stone_tab_of(sc, "diamond")?;
+    stone_tab_of(sc, "Diamond")?;
     let ui = sc.ui();
     let editor = ui.global::<EditorModel>();
     // [Material Default, the nine generic colors, Custom]: the third color is the one to find.
@@ -234,27 +175,28 @@ pub fn legacy_color(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
         .iter()
         .position(|option| option == wanted)
         .ok_or_else(|| format!("a diamond's Body Color list {options:?} has no {wanted:?}"))?;
-    let combo: Vec<String> = editor
+    let listed: Vec<String> = editor
         .get_material_combo_options()
         .iter()
         .map(String::from)
         .collect();
-    let (sapphire, _) = option_named(&combo, "sapphire")
-        .ok_or_else(|| format!("the Material list {combo:?} has no sapphire"))?;
-    editor.invoke_apply_design_material(
-        i32::try_from(sapphire).unwrap_or(0),
-        "".into(),
-        i32::try_from(row).unwrap_or(0),
-    );
+    let sapphire = exact_name("material", &listed, "Sapphire")?;
+    let row = i32::try_from(row).unwrap_or(0);
+    editor.invoke_body_color_picked(row);
+    if !Sc::wait(15, || editor.get_body_color_index() == row) {
+        return Err(format!("a diamond did not take {wanted:?}"));
+    }
+    editor.invoke_material_picked(i32::try_from(sapphire).unwrap_or(0));
     if !Sc::wait(15, || editor.get_body_color_legacy_note()) {
         return Err(format!(
             "{wanted:?} on a sapphire did not show the legacy color note"
         ));
     }
-    let _ = Sc::wait(30, || !editor.get_solve_running());
+    sc.solved("the material change")?;
     pump(1500);
-    let dock = body_color_into_view(sc)?;
-    let shot = sc.snap_main()?;
+    let (dock, title) = body_color_into_view(sc)?;
+    holds_row("the heading \"COLOR\"", dock, Some(title))?;
+    let shot = sc.snap_aside()?;
     Ok(dock.crop(&shot))
 }
 
@@ -268,40 +210,41 @@ pub fn legacy_color(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// The design or the material is missing, or the dialog does not appear.
 pub fn variants_section(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     open_material_editor(sc, "Sapphire")?;
-    scroll_to_label(sc, "MaterialEditorDialog", "Color Variants")?;
     let ui = sc.ui();
     let colors = ui.global::<ColorVariantsModel>();
-    let _ = Sc::wait(10, || colors.get_rows().row_count() > 1);
+    reach("the color variants", Duration::from_secs(10), || {
+        !colors.get_reading() && colors.get_rows().row_count() > 1
+    })?;
     // Row 0 is the material's own color, row 1 the first variant of the data file.
-    colors.invoke_duplicate_requested(i32::from(colors.get_rows().row_count() > 1));
-    pump(800);
-    // The section is the last of the dialog: scroll to the end and photograph from its heading
-    // (when it is still in view) to the bottom of the scrolled area.
+    let key = colors
+        .get_rows()
+        .row_data(1)
+        .map(|row| row.key)
+        .ok_or_else(|| "the material has no color variant".to_owned())?;
+    colors.invoke_duplicate_requested(key);
+    reach("the saved copy", Duration::from_secs(10), || {
+        !colors.get_saving() && !colors.get_reading()
+    })?;
+    pump(300);
+    let pane = Pane::largest_in(&ui, "MainWindow", "MaterialEditorDialog")?;
+    let title = pane.bring_to_top("the Color Variants heading", heading("Color Variants"))?;
+    let shot = sc.snap_aside()?;
     let view = sc.view();
-    let root = find_inherits(&view, "MaterialEditorDialog")
-        .ok_or_else(|| "the dialog MaterialEditorDialog is not on screen".to_owned())?;
-    let area = root
-        .query_descendants()
-        .match_inherits("ScrollView")
-        .find_first();
-    area.as_ref().unwrap_or(&root).scroll(0.0, -4000.0);
-    pump(500);
-    let view = sc.view();
+    let next = heading("Gem Data")(&view).map(|element| Rect::of(&element));
     let card = card_rect(&view, "MaterialEditorDialog")?;
-    let scrolled = area.as_ref().map_or(card, Rect::of);
-    let top = view
-        .try_find("Color Variants")
-        .map_or(scrolled.y, |heading| {
-            (Rect::of(&heading).y - 12.0).max(scrolled.y)
-        });
-    let shot = sc.snap_main()?;
-    Ok(Rect {
-        x: card.x,
-        y: top,
-        w: card.w,
-        h: scrolled.bottom() - top,
-    }
-    .crop(&shot))
+    let crop = section_crop(pane.rect(), card, title, next);
+    let copy = view
+        .elements()
+        .into_iter()
+        .find(|element| {
+            element.accessible_role() == Some(AccessibleRole::Text)
+                && element
+                    .accessible_label()
+                    .is_some_and(|label| label.ends_with(" Copy"))
+        })
+        .map(|element| Rect::of(&element));
+    holds_row("the saved copy", crop, copy)?;
+    Ok(crop.crop(&shot))
 }
 
 /// `color_pattern_variant.png`: the Color Pattern window of a sapphire stone with the selected
@@ -313,7 +256,7 @@ pub fn variants_section(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// The design or the material is missing, or the window does not open.
 pub fn pattern_variant(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    design_on(sc, "sapphire")?;
+    sc.choose_material("Sapphire")?;
     let ui = sc.ui();
     ui.global::<Zoning>().invoke_edit_stone_pattern();
     if !Sc::wait(30, || {
@@ -323,6 +266,8 @@ pub fn pattern_variant(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     }
     let window = harness_support::color_pattern_window()
         .ok_or_else(|| "the Color Pattern window is gone".to_owned())?;
+    // The window opens at its own size and scale 1; the picture is taken at `SCALE`.
+    size_window(&window, (1120, 780));
     pump(1500);
     let model = window.global::<ColorPatternModel>();
     // The typical zoning of the species gives layers to look at (the gallery picks it and
@@ -331,7 +276,7 @@ pub fn pattern_variant(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
         model.invoke_typical_picked(0);
         pump(1000);
     }
-    model.invoke_select_row(0);
+    model.invoke_select_layer(model.get_zone_rows().row_data(0).map_or(-1, |row| row.id));
     pump(300);
     if model.get_variant_labels().row_count() > 1 {
         model.invoke_variant_picked(1);
@@ -340,7 +285,27 @@ pub fn pattern_variant(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     if model.get_variant_index() != 1 {
         return Err("the From variant dropdown did not give the layer a color variant".to_owned());
     }
-    pump(1000);
+    let mut picture = model.get_preview_image();
+    let mut changes = 0_u32;
+    sc.until_done("the Color Pattern pictures", || {
+        let now = model.get_preview_image();
+        if now != picture {
+            picture = now;
+            changes += 1;
+        }
+        let widths = [
+            model.get_preview_image().size().width,
+            model.get_inset_image().size().width,
+        ];
+        (
+            pattern_drawn(model.get_render_state(), widths),
+            format!("state {}, {changes} pictures", model.get_render_state()),
+        )
+    })?;
+    let notice = model.get_render_notice();
+    if !notice.is_empty() {
+        return Err(format!("the Color Pattern pictures: {notice}"));
+    }
     sc.snap_window("ColorPatternWindow", &window)
 }
 
@@ -355,7 +320,7 @@ pub fn pattern_variant(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// open.
 pub fn live_render_popup(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.show_view_only(FVS, STUDIO)?;
-    sc.choose_material("sapphire")?;
+    sc.choose_material("Sapphire")?;
     let ui = sc.ui();
     // The Color pill of a library design is the Stone tab's color control, under its Material.
     sc.show_panel(1);
@@ -364,13 +329,12 @@ pub fn live_render_popup(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     viewport.invoke_render_color_refresh();
     pump(600);
     let label = format!("Color: {}", viewport.get_render_color_summary());
-    // The popup's rows report places inside the popup, not the window: it is found by the pixels
-    // it changes (the Solid view behind it is a still picture).
-    let before = sc.snap_main()?;
     if !click_first(&sc.view(), &label) {
         return Err(format!("the Stone tab shows no {label:?} button"));
     }
+    reach("the color popup", Duration::from_secs(5), || {
+        harness_support::open_popup(ui.window()).is_some()
+    })?;
     pump(800);
-    let after = sc.snap_main()?;
-    popup_in(&before, &after)
+    sc.snap_popup()
 }

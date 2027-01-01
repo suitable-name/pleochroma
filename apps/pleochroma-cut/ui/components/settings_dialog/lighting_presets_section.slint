@@ -1,26 +1,34 @@
 import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { ViewportModel } from "../../models/viewport.slint";
-import { EditorModel } from "../../models/editor.slint";
 import { LightingPresetItem } from "../../types.slint";
 import { IconButton } from "../icon_button.slint";
 import { KitIcon, KitIcons, KitIconButton, KitRigThumb, KitSection, KitSwitchRow } from "../kit/kit.slint";
 import { TextLink } from "../parameters_panel/parts.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { LiveText } from "../live_text.slint";
+import { InlineEdit } from "@pleochroma-kit/components/kit/inline_edit.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { ActionButton, ChipToggle } from "../chip_toggle.slint";
 
 // The one-line "name it and keep it" row of the Lighting tab: a text field that already holds a
 // suggested name (selected, so typing replaces it) and a check button. Used by the saved-lighting
 // section below, for a lighting alone and for a lighting with the camera pose. The caller fills
 // `name` with `ViewportModel.suggest_lighting_name()` before the row appears, and clears it
-// afterwards. Enter confirms, like the button.
+// afterwards. Enter confirms, like the button; Escape reports `cancelled`. Leaving the field
+// saves nothing.
 export component SaveNameRow inherits HorizontalLayout {
     in-out property <string> name;
     in property <string> placeholder: "Name this lighting...";
     // The accessible name of the text field.
     in property <string> field_label: "Name for the Saved Lighting";
     in property <string> confirm_hint: "Save under this name";
+    property <string> name_hint: root.confirm_hint + ". Enter saves it, and Escape closes the name field.";
     callback accepted(string);
+    callback cancelled();
 
     spacing: 6px;
+    forward-focus: name_edit;
     init => {
         name_edit.focus();
         name_edit.select-all();
@@ -40,14 +48,23 @@ export component SaveNameRow inherits HorizontalLayout {
             text <=> root.name;
             placeholder-text: root.placeholder;
             accessible-label: root.field_label;
+            accessible-description: root.name_hint;
             // While typing here, the window's single-key shortcuts (`?`, Ctrl+Z) stay out.
-            changed has-focus => { EditorModel.text_focus = self.has-focus; }
             accepted => {
+                KeyboardModel.take_enter();
                 if root.name != "" {
                     root.accepted(root.name);
                 }
             }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.cancelled();
+                    return accept;
+                }
+                return reject;
+            }
         }
+        Tooltip { TooltipText { text: @markdown("\{root.name_hint}"); } }
     }
 
     IconButton {
@@ -68,70 +85,27 @@ export component SaveNameRow inherits HorizontalLayout {
     }
 }
 
-// One button of a chip's options strip. `text` is what shows; `label` is the accessible name (the
-// old, longer name of the control when the text is shorter).
-component StripAction inherits Rectangle {
-    in property <string> text;
-    in property <string> label;
-    in property <string> hint;
-    in property <bool> danger: false;
-    in property <bool> checkable: false;
-    in property <bool> on: false;
-    callback clicked();
-
-    height: 26px;
-    width: strip_text.preferred-width + 20px;
-    border-radius: 6px;
-    background: root.on ? Theme.accent-cyan-surface : (strip_touch.has-hover ? (root.danger ? Theme.danger-surface-hover : Theme.bg-card-hover) : (root.danger ? Theme.danger-surface : Theme.bg-card));
-    border-width: strip_focus.has-focus ? 2px : 1px;
-    border-color: strip_focus.has-focus ? Theme.accent-cyan-hover : (root.danger ? Theme.danger-border : Theme.border-medium);
-
-    accessible-role: AccessibleRole.button;
-    accessible-label: root.label;
-    accessible-description: root.hint;
-    accessible-checkable: root.checkable;
-    accessible-checked: root.on;
-    accessible-action-default => { root.clicked(); }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    strip_focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    strip_text := Text {
-        x: 10px;
-        height: parent.height;
-        text: root.text;
-        font-size: 11px;
-        font-weight: 600;
-        color: root.danger ? Theme.danger : (root.on ? Theme.accent-cyan : Theme.text-secondary);
-        vertical-alignment: center;
-    }
-
-    strip_touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
 // A saved lighting as a chip: the rig's picture (a plain bulb while the rig is unknown, `kind` < 0),
 // a star when it is the design's own, the name and a "..." button for its options. Clicking the
 // name uses the lighting.
 component PresetChip inherits Rectangle {
     in property <LightingPresetItem> item;
-    in property <int> index;
     in property <int> kind: -1;
     in property <bool> design: false;
     in property <bool> menu_open: false;
+    // When `focus_call` goes up, the chip of the lighting `focus_id` gives its "..." button
+    // the keyboard.
+    in property <string> focus_id;
+    in property <int> focus_call;
     callback apply();
     callback options();
+
+    property <int> call: root.focus_call;
+    changed call => {
+        if root.focus_id == root.item.id {
+            more.focus();
+        }
+    }
 
     horizontal-stretch: 1;
     height: 30px;
@@ -150,8 +124,6 @@ component PresetChip inherits Rectangle {
             accessible-role: AccessibleRole.button;
             accessible-label: "Use Saved Lighting " + root.item.name;
             accessible-action-default => { root.apply(); }
-
-            Tooltip { text: @markdown("Use this lighting: the rig, light, exposure, glare, backdrop, head shadow, environment map and camera distance it saved."); }
 
             use_focus := FocusScope {
                 key-pressed(event) => {
@@ -189,11 +161,12 @@ component PresetChip inherits Rectangle {
                 mouse-cursor: pointer;
                 clicked => { root.apply(); }
             }
+            Tooltip { TooltipText { text: @markdown("Use this lighting: the rig, light, exposure, glare, backdrop, head shadow, stone shadow, tray reflection and HDR map it saved. A view saved with the camera pose brings the camera back too."); } }
         }
 
         VerticalLayout {
             alignment: center;
-            KitIconButton {
+            more := KitIconButton {
                 d: KitIcons.more;
                 size: 24px;
                 icon_size: 14px;
@@ -208,9 +181,9 @@ component PresetChip inherits Rectangle {
 
 // Saved lighting: the named looks you can bring back with one click, as chips two to a row. A saved
 // lighting is a complete look -- the lighting rig, the light direction, exposure, surface glare,
-// backdrop, head shadow and the HDR map, plus the camera distance -- and applying one never spins
-// the gem out from under you. "Save Current..." opens the name row; its switch adds the camera pose
-// (the way you are turned around the stone and where it sits in the picture), so using that one
+// backdrop, head shadow and the HDR map -- and applying one never spins the gem out from under
+// you. "Save Current..." opens the name row; its switch adds the camera pose (the way you are
+// turned around the stone, its distance and where it sits in the picture), so using that one
 // brings back the exact shot. A chip's "..." opens its options under the row: Rename and Delete
 // (your own only; the built-in ones refuse both) and "Usable for Export" (every one). The one the
 // open design remembers carries a star; the Lighting tab mounts the "This design" block
@@ -219,28 +192,92 @@ export component LightingPresetsSection inherits VerticalLayout {
     property <bool> adding_preset: false;
     property <bool> with_pose: false;
     property <string> new_preset_name: "";
-    property <int> renaming_index: -1;
-    property <string> rename_text: "";
-    property <int> menu_index: -1;
-    property <LightingPresetItem> menu_item: ViewportModel.lighting_presets[root.menu_index];
+    // Open state names a lighting by its id; empty when none is.
+    property <string> menu_id;
+    property <string> renaming_id;
+    // What was typed since the rename prompt opened, and the name it opened with.
+    property <string> rename_text;
+    property <string> rename_from;
+    // The id whose Delete is waiting for its answer.
+    property <string> confirming_delete;
+    // The chip that is to take the keyboard, and the counters that hand it over.
+    property <string> focus_id;
+    property <int> focus_call;
+    property <int> name_call;
+    // Set while a new question of a save has yet to take the keyboard.
+    property <bool> question_fresh;
+    // The question of a save over a taken name, and the name it was asked about.
+    property <string> replace_question;
+    property <string> asked_name;
+    // The question belongs to the name it was asked about.
+    property <bool> asking: root.replace_question != "" && root.new_preset_name == root.asked_name;
+
+    function close_save_row() {
+        root.adding_preset = false;
+        root.with_pose = false;
+        root.new_preset_name = "";
+        root.replace_question = "";
+        root.asked_name = "";
+        save_link.focus();
+    }
+
+    function back_to_chip(id: string) {
+        root.focus_id = id;
+        root.focus_call += 1;
+    }
+
+    // Ends an open rename the way leaving the field does. `false`: the name was refused and
+    // stays.
+    function settle_rename() -> bool {
+        if (root.renaming_id != "" && root.rename_text != "" && root.rename_text != root.rename_from
+            && !ViewportModel.rename_lighting_preset(root.renaming_id, root.rename_text)) {
+            return false;
+        }
+        root.renaming_id = "";
+        return true;
+    }
+
+    function open_options(id: string) {
+        if (!root.settle_rename()) {
+            return;
+        }
+        root.confirming_delete = "";
+        root.menu_id = root.menu_id == id ? "" : id;
+    }
+
+    function save(name: string, replace: bool) {
+        let answer = ViewportModel.save_lighting(name, root.with_pose, replace);
+        if (answer.saved) {
+            root.close_save_row();
+        } else {
+            root.question_fresh = !root.asking;
+            root.asked_name = name;
+            root.replace_question = answer.question;
+        }
+    }
 
     spacing: 6px;
 
     KitSection {
         label: "SAVED LIGHTINGS";
         Rectangle { horizontal-stretch: 1; }
-        TextLink {
-            text: root.adding_preset ? "Cancel" : "Save Current…";
+        save_link := TextLink {
+            text: root.adding_preset ? "Cancel" : "Save Current...";
             size: 11px;
             ink: Theme.accent-cyan;
             hint: root.adding_preset
                 ? "Cancel saving the lighting"
-                : "Save the lighting you see now (rig, light, exposure, glare, backdrop, head shadow and environment map) under a name. Switch on the camera pose to keep the way you are turned around the stone too.";
+                : "Save the lighting you see now (rig, light, exposure, glare, backdrop, head shadow, stone shadow, tray reflection and HDR map) under a name. Switch on the camera pose to keep the way you are turned around the stone too.";
             clicked => {
-                EditorModel.text_focus = false;
-                root.adding_preset = !root.adding_preset;
-                root.new_preset_name = root.adding_preset ? ViewportModel.suggest_lighting_name() : "";
-                root.with_pose = false;
+                if (root.adding_preset) {
+                    root.close_save_row();
+                } else {
+                    root.adding_preset = true;
+                    root.new_preset_name = ViewportModel.suggest_lighting_name();
+                    root.with_pose = false;
+                    root.replace_question = "";
+                    root.asked_name = "";
+                }
             }
         }
     }
@@ -248,27 +285,71 @@ export component LightingPresetsSection inherits VerticalLayout {
     if root.adding_preset: VerticalLayout {
         spacing: 2px;
         SaveNameRow {
+            property <int> call: root.name_call;
+            changed call => { self.focus(); }
+            cancelled => { root.close_save_row(); }
             name <=> root.new_preset_name;
             placeholder: root.with_pose ? "Name this view..." : "Name this lighting...";
             field_label: root.with_pose ? "Name for the Saved View" : "Name for the Saved Lighting";
             confirm_hint: root.with_pose ? "Save the lighting and the camera pose under this name" : "Save the lighting under this name";
-            accepted(name) => {
-                if root.with_pose {
-                    ViewportModel.save_view_preset(name);
-                } else {
-                    ViewportModel.save_lighting_preset(name);
-                }
-                // The field leaves the window while focused, which drops its own focus handler.
-                EditorModel.text_focus = false;
-                root.adding_preset = false;
-                root.with_pose = false;
-                root.new_preset_name = "";
-            }
+            // The row stays, with the typed name, when the save is refused or asks first.
+            accepted(name) => { root.save(name, false); }
         }
         KitSwitchRow {
             label: "Include the camera pose";
             on: root.with_pose;
-            toggled => { root.with_pose = !root.with_pose; }
+            // The question says what happens to the pose, so it is asked again.
+            toggled => {
+                // The question's buttons go, and one of them may hold the keyboard.
+                if (root.asking) {
+                    root.name_call += 1;
+                }
+                root.with_pose = !root.with_pose;
+                root.replace_question = "";
+            }
+        }
+        if root.asking: VerticalLayout {
+            spacing: 6px;
+            LiveText {
+                urgent: true;
+                text: root.replace_question;
+                font-size: 11px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                replace_action := ActionButton {
+                    height: 26px;
+                    width: self.natural_width;
+                    text: "Replace";
+                    reader_label: "Replace the saved lighting " + root.asked_name;
+                    hint: "Replace the old look for good.";
+                    fill: Theme.danger-surface;
+                    hover_fill: Theme.danger-surface-hover;
+                    ink: Theme.danger;
+                    edge: Theme.danger-border;
+                    clicked => { root.save(root.asked_name, true); }
+                }
+                keep_action := ActionButton {
+                    height: 26px;
+                    width: self.natural_width;
+                    text: "Keep";
+                    reader_label: "Keep the old look of the saved lighting " + root.asked_name;
+                    hint: "Do not replace it. You can type another name.";
+                    init => {
+                        if (root.question_fresh) {
+                            root.question_fresh = false;
+                            self.focus();
+                        }
+                    }
+                    clicked => {
+                        root.replace_question = "";
+                        root.name_call += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -282,7 +363,13 @@ export component LightingPresetsSection inherits VerticalLayout {
     // no height, in its own turn).
     VerticalLayout {
         spacing: 0px;
-        for preset[idx] in ViewportModel.lighting_presets: VerticalLayout {
+        for preset[idx] in ViewportModel.lighting_presets: row := VerticalLayout {
+            // Whether the open options belong to the second chip of this row, and the lighting
+            // they are for.
+            property <bool> second_open: idx + 1 < ViewportModel.lighting_presets.length
+                && ViewportModel.lighting_presets[idx + 1].id == root.menu_id;
+            property <LightingPresetItem> item: self.second_open ? ViewportModel.lighting_presets[idx + 1] : preset;
+
             spacing: 4px;
             padding-bottom: Math.mod(idx, 2) == 0 ? 6px : 0px;
 
@@ -290,35 +377,29 @@ export component LightingPresetsSection inherits VerticalLayout {
                 spacing: 6px;
                 PresetChip {
                     item: preset;
-                    index: idx;
                     kind: ViewportModel.lighting_preset_kinds[idx];
                     design: idx == ViewportModel.design_lighting_preset;
-                    menu_open: root.menu_index == idx;
-                    apply => { ViewportModel.apply_lighting_preset(idx); }
-                    options => {
-                        root.renaming_index = -1;
-                        EditorModel.text_focus = false;
-                        root.menu_index = root.menu_index == idx ? -1 : idx;
-                    }
+                    menu_open: root.menu_id == preset.id;
+                    focus_id: root.focus_id;
+                    focus_call: root.focus_call;
+                    apply => { ViewportModel.apply_lighting_preset(preset.id); }
+                    options => { root.open_options(preset.id); }
                 }
                 if idx + 1 < ViewportModel.lighting_presets.length: PresetChip {
                     item: ViewportModel.lighting_presets[idx + 1];
-                    index: idx + 1;
                     kind: ViewportModel.lighting_preset_kinds[idx + 1];
                     design: idx + 1 == ViewportModel.design_lighting_preset;
-                    menu_open: root.menu_index == idx + 1;
-                    apply => { ViewportModel.apply_lighting_preset(idx + 1); }
-                    options => {
-                        root.renaming_index = -1;
-                        EditorModel.text_focus = false;
-                        root.menu_index = root.menu_index == idx + 1 ? -1 : idx + 1;
-                    }
+                    menu_open: root.menu_id == ViewportModel.lighting_presets[idx + 1].id;
+                    focus_id: root.focus_id;
+                    focus_call: root.focus_call;
+                    apply => { ViewportModel.apply_lighting_preset(ViewportModel.lighting_presets[idx + 1].id); }
+                    options => { root.open_options(ViewportModel.lighting_presets[idx + 1].id); }
                 }
                 if idx + 1 >= ViewportModel.lighting_presets.length: Rectangle { horizontal-stretch: 1; }
             }
 
             // The options of the chip whose "..." is open, under its row.
-            if Math.mod(idx, 2) == 0 && (root.menu_index == idx || root.menu_index == idx + 1): Rectangle {
+            if Math.mod(idx, 2) == 0 && root.menu_id != "" && (root.menu_id == preset.id || row.second_open): Rectangle {
                 background: Theme.surface-sunken;
                 border-radius: 8px;
                 border-width: 1px;
@@ -328,85 +409,116 @@ export component LightingPresetsSection inherits VerticalLayout {
                     padding: 6px;
                     spacing: 6px;
                     Text {
-                        text: root.menu_item.name;
+                        text: row.item.name;
                         font-size: 11px;
                         color: Theme.text-muted;
                         overflow: elide;
                     }
-                    if root.renaming_index != root.menu_index: HorizontalLayout {
+                    if root.confirming_delete != "" && root.confirming_delete == row.item.id: VerticalLayout {
                         spacing: 6px;
-                        alignment: start;
-                        if !root.menu_item.built_in: StripAction {
-                            text: "Rename";
-                            label: "Rename this saved lighting";
-                            hint: "Give this saved lighting another name.";
-                            clicked => {
-                                root.renaming_index = root.menu_index;
-                                root.rename_text = root.menu_item.name;
+                        Text {
+                            text: "Delete this saved lighting for good?";
+                            font-size: 11px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            ActionButton {
+                                height: 26px;
+                                width: self.natural_width;
+                                text: "Delete";
+                                reader_label: "Confirm deleting the saved lighting " + row.item.name;
+                                hint: "Delete this saved lighting for good.";
+                                fill: Theme.danger-surface;
+                                hover_fill: Theme.danger-surface-hover;
+                                ink: Theme.danger;
+                                edge: Theme.danger-border;
+                                clicked => {
+                                    ViewportModel.delete_lighting_preset(root.confirming_delete);
+                                    root.confirming_delete = "";
+                                    root.menu_id = "";
+                                    root.renaming_id = "";
+                                }
                             }
-                        }
-                        StripAction {
-                            text: "Usable for Export";
-                            label: root.menu_item.export_usable
-                                ? "In the export dialog's list of lightings. Click to take it out."
-                                : "Add this lighting to the export dialog's list of lightings.";
-                            hint: root.menu_item.export_usable
-                                ? "In the export dialog's list of lightings. Click to take it out."
-                                : "Add this lighting to the export dialog's list of lightings.";
-                            checkable: true;
-                            on: root.menu_item.export_usable;
-                            clicked => { ViewportModel.toggle_preset_export_usable(root.menu_index, !root.menu_item.export_usable); }
-                        }
-                        if !root.menu_item.built_in: StripAction {
-                            text: "Delete";
-                            label: "Delete this saved lighting";
-                            hint: "Delete this saved lighting";
-                            danger: true;
-                            clicked => {
-                                ViewportModel.delete_lighting_preset(root.menu_index);
-                                root.menu_index = -1;
-                                root.renaming_index = -1;
+                            keep_delete := ActionButton {
+                                height: 26px;
+                                width: self.natural_width;
+                                text: "Keep";
+                                reader_label: "Keep the saved lighting " + row.item.name;
+                                hint: "Do not delete it.";
+                                init => { self.focus(); }
+                                clicked => {
+                                    root.confirming_delete = "";
+                                    root.back_to_chip(row.item.id);
+                                }
                             }
                         }
                     }
-                    if root.renaming_index == root.menu_index: HorizontalLayout {
+                    if root.renaming_id != row.item.id && root.confirming_delete == "": HorizontalLayout {
                         spacing: 6px;
-                        Rectangle {
-                            horizontal-stretch: 1;
+                        alignment: start;
+                        if !row.item.built_in: ActionButton {
                             height: 26px;
-                            background: Theme.surface-sunken;
-                            border-radius: 3px;
-                            border-width: 1px;
-                            border-color: Theme.accent-cyan;
-
-                            line-edit-name := LineEdit {
-                                width: 100%;
-                                height: 100%;
-                                text <=> root.rename_text;
-                                accessible-label: "New Name for Saved Lighting " + root.menu_item.name;
-                                changed has-focus => { EditorModel.text_focus = self.has-focus; }
-                                accepted => {
-                                    if root.rename_text != "" {
-                                        ViewportModel.rename_lighting_preset(root.menu_index, root.rename_text);
-                                    }
-                                    EditorModel.text_focus = false;
-                                    root.renaming_index = -1;
-                                }
+                            width: self.natural_width;
+                            text: "Rename";
+                            reader_label: "Rename this saved lighting";
+                            hint: "Give this saved lighting another name.";
+                            clicked => {
+                                root.rename_from = row.item.name;
+                                root.rename_text = "";
+                                root.renaming_id = row.item.id;
                             }
                         }
-                        IconButton {
-                            width: 26px;
+                        export_action := ChipToggle {
                             height: 26px;
-                            icon: @image-url("../../icons/check.svg");
-                            hint: "Keep the new name";
-                            tint: Theme.accent-emerald;
-                            hover_fill: Theme.border-dialog;
-                            clicked => {
-                                if root.rename_text != "" {
-                                    ViewportModel.rename_lighting_preset(root.menu_index, root.rename_text);
+                            font_size: 11px;
+                            text: "Usable for Export";
+                            hint: row.item.export_usable
+                                ? "In the export dialog's list of lightings. Click to take it out."
+                                : "Add this lighting to the export dialog's list of lightings.";
+                            active: row.item.export_usable;
+                            toggled => { ViewportModel.toggle_preset_export_usable(row.item.id, !row.item.export_usable); }
+                        }
+                        if !row.item.built_in: ActionButton {
+                            height: 26px;
+                            width: self.natural_width;
+                            text: "Delete";
+                            reader_label: "Delete this saved lighting";
+                            hint: "Delete this saved lighting";
+                            fill: Theme.danger-surface;
+                            hover_fill: Theme.danger-surface-hover;
+                            ink: Theme.danger;
+                            edge: Theme.danger-border;
+                            clicked => { root.confirming_delete = row.item.id; }
+                        }
+                    }
+                    if root.renaming_id == row.item.id: HorizontalLayout {
+                        edit := InlineEdit {
+                            horizontal-stretch: 1;
+                            height: 26px;
+                            initial: row.item.name;
+                            label: "New Name for Saved Lighting " + row.item.name;
+                            hint: "Enter keeps the new name, Escape the old one.";
+                            edited(text) => { root.rename_text = text; }
+                            // The keyboard goes to the chip only when it was still in the field.
+                            // A refused name stays in the field.
+                            committed(text) => {
+                                if (ViewportModel.rename_lighting_preset(row.item.id, text)) {
+                                    root.renaming_id = "";
+                                    if (self.has_focus) {
+                                        root.back_to_chip(row.item.id);
+                                    }
+                                } else {
+                                    edit.reopen();
                                 }
-                                EditorModel.text_focus = false;
-                                root.renaming_index = -1;
+                            }
+                            cancelled => {
+                                root.renaming_id = "";
+                                if (self.has_focus) {
+                                    root.back_to_chip(row.item.id);
+                                }
                             }
                         }
                     }

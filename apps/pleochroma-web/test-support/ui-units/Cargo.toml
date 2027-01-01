@@ -1,0 +1,22 @@
+[package]
+name = "pleochroma-web-ui-units"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+description = "Internal: small windows that show one component of the browser app each, for its unit tests. Not published."
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+publish = false
+
+[dependencies]
+slint = { workspace = true, features = ["std", "compat-1-2"] }
+pleochroma-cut-ui-units = { path = "../../../pleochroma-cut/test-support/ui-units" }
+
+[build-dependencies]
+slint-build = { workspace = true }
+pleochroma-ui-kit = { workspace = true }
+
+[lints]
+workspace = true

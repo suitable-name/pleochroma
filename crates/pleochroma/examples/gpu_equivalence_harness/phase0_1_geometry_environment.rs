@@ -5,17 +5,15 @@
 
 use pleochroma::renderer::{
     buffers::GpuGemMaterial,
-    gpu::{
-        GpuContext, camera_check, determinism_check, environment_check, estimator_check,
-        furnace_check, layout_check, polyhedron_check, rng_check, tool_check,
-    },
+    gpu::{environment_check, furnace_check, layout_check, rng_check, self_check_error::SelfCheck},
 };
 
-#[cfg(not(feature = "stone-shadow"))]
-use crate::summary::{NO_STONE_SHADOW, record_skipped};
 use crate::{
-    common::{LayoutCheckFn, report_image_comparison_material},
-    summary::{UlpComparison, UlpTier, record_check, record_ulp},
+    checks::{GeometryChecks, Layout},
+    common::report_image_comparison_material,
+    summary::{
+        Recorder, UlpComparison, UlpTier, record_check, record_ulp, run_or_skip_stone_shadow,
+    },
 };
 
 // ~10^6 (pixel, sample, bounce) tuples: 4096 pixels * 64 samples * 4 bounces = 1,048,576.
@@ -26,20 +24,21 @@ const DET_PIXELS: u32 = 65_536;
 const DET_SAMPLES: u32 = 256;
 
 /// Tier 1: the struct-layout GPU echo test for `GpuGemMaterial`. Returns whether it passed.
-fn report_layout_check(ctx: &GpuContext) -> bool {
+fn report_layout_check(rec: &mut Recorder, gpu: &dyn GeometryChecks) -> SelfCheck<bool> {
     print!(
         "[Tier 1] struct-layout echo test (GpuGemMaterial, {} bytes) ... ",
         std::mem::size_of::<GpuGemMaterial>()
     );
-    let result = layout_check::run(ctx);
+    let result = gpu.layout_material()?;
     let recorded = record_check(
+        rec,
         "layout echo: GpuGemMaterial",
         result.output_bytes.len(),
         result.passed(),
     );
     if recorded {
         println!("PASS");
-        return true;
+        return Ok(true);
     }
     println!(
         "FAIL ({} byte(s) mismatched, showing up to 32)",
@@ -54,27 +53,26 @@ fn report_layout_check(ctx: &GpuContext) -> bool {
             m.actual
         );
     }
-    false
+    Ok(false)
 }
 
 /// Tier 1a: the struct-layout GPU echo tests for `GpuFacetPlane`, `GpuCameraParams`,
-/// `GpuRay`, `GpuHitRecord`. Returns whether ALL FOUR passed.
-fn report_phase1_layout_checks(ctx: &GpuContext) -> bool {
-    let checks: [(&str, LayoutCheckFn); 5] = [
-        ("GpuFacetPlane, 16 bytes", layout_check::run_facet_plane),
-        ("GpuCameraParams, 64 bytes", layout_check::run_camera_params),
-        ("GpuRay, 32 bytes", layout_check::run_ray),
-        ("GpuHitRecord, 32 bytes", layout_check::run_hit_record),
-        (
-            "facet_finish array<u32>, girdle finish",
-            layout_check::run_facet_finish,
-        ),
+/// `GpuRay` and the girdle finish array. Returns whether ALL passed.
+fn report_phase1_layout_checks(rec: &mut Recorder, gpu: &dyn GeometryChecks) -> SelfCheck<bool> {
+    let checks: [(&str, &dyn Fn() -> SelfCheck<Layout>); 4] = [
+        ("GpuFacetPlane, 16 bytes", &|| gpu.layout_facet_plane()),
+        ("GpuCameraParams, 64 bytes", &|| gpu.layout_camera_params()),
+        ("GpuRay, 32 bytes", &|| gpu.layout_ray()),
+        ("facet_finish array<u32>, girdle finish", &|| {
+            gpu.layout_facet_finish()
+        }),
     ];
     let mut all_passed = true;
     for (label, check_fn) in checks {
         print!("[Tier 1] Phase 1 struct-layout echo test ({label}) ... ");
-        let result = check_fn(ctx);
+        let result = check_fn()?;
         let recorded = record_check(
+            rec,
             &format!("layout echo: {label}"),
             result.output_bytes.len(),
             result.passed(),
@@ -95,14 +93,14 @@ fn report_phase1_layout_checks(ctx: &GpuContext) -> bool {
             }
         }
     }
-    all_passed
+    Ok(all_passed)
 }
 
 /// Tier 1b (integer bit-exactness) and Tier 2 (`jx`/`jy`/`hero_rand`/`lambdas` ULP
 /// budget), both from the same `rng_check::run` dispatch -- see [`rng_check`]'s module
 /// doc comment for why those float fields are excluded from Tier 1. Returns whether
 /// BOTH passed.
-fn report_rng_check(ctx: &GpuContext) -> bool {
+fn report_rng_check(rec: &mut Recorder, gpu: &dyn GeometryChecks) -> SelfCheck<bool> {
     let total_tuples =
         u64::from(NUM_PIXELS) * u64::from(NUM_SAMPLES) * u64::from(rng_check::NUM_BOUNCES);
     print!(
@@ -110,8 +108,9 @@ fn report_rng_check(ctx: &GpuContext) -> bool {
         NUM_PIXELS * NUM_SAMPLES,
         rng_check::NUM_BOUNCES,
     );
-    let result = rng_check::run(ctx, NUM_PIXELS, NUM_SAMPLES);
+    let result = gpu.rng(NUM_PIXELS, NUM_SAMPLES)?;
     let tier1_passed = record_check(
+        rec,
         "RNG Tier 1 bit-exactness",
         result.total_records,
         result.tier1_passed(),
@@ -138,16 +137,25 @@ fn report_rng_check(ctx: &GpuContext) -> bool {
         float.total_values_compared, float.budget
     );
     let tier2_passed = float.passed();
-    record_ulp(&UlpComparison {
-        tier: UlpTier::Tier2,
-        label: "jx/jy/hero_rand/lambdas",
-        comparisons: float.total_values_compared,
-        max_genuine_ulp: float.max_ulp,
-        max_raw_ulp: float.max_raw_ulp,
-        exempted: float.exempted_count,
-        budget: Some(float.budget),
-        passed: tier2_passed,
-    });
+    println!(
+        "worst absolute difference: draws (tolerance {:e}) = {:e}, wavelengths = {:e}",
+        rng_check::DRAW_ABS_TOLERANCE,
+        float.max_abs_draw,
+        float.max_abs_wavelength
+    );
+    record_ulp(
+        rec,
+        &UlpComparison {
+            tier: UlpTier::Tier2,
+            label: "jx/jy/hero_rand/lambdas",
+            comparisons: float.total_values_compared,
+            max_genuine_ulp: float.max_ulp,
+            max_raw_ulp: float.max_raw_ulp,
+            exempted: float.exempted_count,
+            budget: Some(float.budget),
+            passed: tier2_passed,
+        },
+    );
     if tier2_passed {
         println!(
             "PASS (max genuine ULP = {}, max raw ULP = {}, {} exempted near-zero)",
@@ -174,23 +182,24 @@ fn report_rng_check(ctx: &GpuContext) -> bool {
         }
     }
 
-    tier1_passed && tier2_passed
+    Ok(tier1_passed && tier2_passed)
 }
 
 /// Tier 0: GPU self-determinism (two runs of the same dispatch, byte-for-byte).
-fn report_determinism_check(ctx: &GpuContext) -> bool {
+fn report_determinism_check(rec: &mut Recorder, gpu: &dyn GeometryChecks) -> SelfCheck<bool> {
     print!(
         "[Tier 0] GPU self-determinism ({DET_PIXELS} pixels x {DET_SAMPLES} samples, two runs) ... "
     );
-    let result = determinism_check::run(ctx, DET_PIXELS, DET_SAMPLES);
+    let result = gpu.determinism(DET_PIXELS, DET_SAMPLES)?;
     let recorded = record_check(
+        rec,
         "GPU self-determinism, two runs",
         result.num_pixels as usize,
         result.passed(),
     );
     if recorded {
         println!("PASS (two runs byte-identical across {DET_PIXELS} pixels)");
-        return true;
+        return Ok(true);
     }
     println!(
         "FAIL ({} pixel(s) differed between runs, showing up to 64)",
@@ -208,24 +217,34 @@ fn report_determinism_check(ctx: &GpuContext) -> bool {
             ulp
         );
     }
-    false
+    Ok(false)
 }
 
 /// Tier 2: camera ray generation (`Camera::new` + `Camera::generate_ray`, including
 /// RNG-derived jitter).
-fn report_camera_check(ctx: &GpuContext) -> bool {
+fn report_camera_check(rec: &mut Recorder, gpu: &dyn GeometryChecks) -> SelfCheck<bool> {
     print!("[Tier 2] Phase 1 camera ray generation (dense + adversarial case grid) ... ");
-    let result = camera_check::run(ctx);
-    record_ulp(&UlpComparison {
-        tier: UlpTier::Tier2,
-        label: "camera ray generation",
-        comparisons: result.total_cases * 6,
-        max_genuine_ulp: result.max_ulp,
-        max_raw_ulp: result.max_raw_ulp,
-        exempted: result.exempted_count,
-        budget: Some(result.budget),
-        passed: result.passed(),
-    });
+    let result = gpu.camera()?;
+    record_ulp(
+        rec,
+        &UlpComparison {
+            tier: UlpTier::Tier2,
+            label: "camera ray generation",
+            comparisons: result.total_cases * 6,
+            max_genuine_ulp: result.max_ulp,
+            max_raw_ulp: result.max_raw_ulp,
+            exempted: result.exempted_count,
+            budget: Some(result.budget),
+            passed: result.passed(),
+        },
+    );
+    println!(
+        "worst absolute difference: dir (scale 1) = {:e}, origin = {:e} (scale {}), worst ratio to tolerance = {:.3}",
+        result.max_abs_dir,
+        result.max_abs_origin,
+        result.max_abs_origin_scale,
+        result.max_tolerance_ratio
+    );
     if result.passed() {
         println!(
             "PASS ({} cases, {} components compared, max genuine ULP = {}, max raw ULP = {}, {} exempted near-zero)",
@@ -235,7 +254,7 @@ fn report_camera_check(ctx: &GpuContext) -> bool {
             result.max_raw_ulp,
             result.exempted_count
         );
-        return true;
+        return Ok(true);
     }
     println!(
         "FAIL (max ULP = {} exceeds budget of {}; {} component(s) over budget, {} exempted)",
@@ -254,30 +273,34 @@ fn report_camera_check(ctx: &GpuContext) -> bool {
             a.ulp
         );
     }
-    false
+    Ok(false)
 }
 
 /// `intersect_polyhedron` case-bank check (entry AND exit branches, plus adversarial
 /// denom/tie cases). Not a bare ULP sweep -- see [`polyhedron_check`]'s module doc
 /// comment.
-fn report_polyhedron_check(ctx: &GpuContext) -> bool {
+fn report_polyhedron_check(rec: &mut Recorder, gpu: &dyn GeometryChecks) -> SelfCheck<bool> {
     print!("[Tier 2] Phase 1 intersect_polyhedron case bank (57-facet round brilliant) ... ");
-    let result = polyhedron_check::run(ctx);
+    let result = gpu.polyhedron()?;
     let recorded = record_check(
+        rec,
         "intersect_polyhedron case bank",
         result.total_cases,
         result.passed(),
     );
     if recorded {
         println!(
-            "PASS ({} cases, {} whitelisted grazing ties)",
-            result.total_cases, result.whitelisted_ties
+            "PASS ({} cases, {} whitelisted grazing ties, {} tie-capable cases)",
+            result.total_cases, result.whitelisted_ties, result.tie_capable_cases
         );
-        return true;
+        return Ok(true);
     }
     println!(
-        "FAIL ({} mismatch(es) out of {} cases, {} whitelisted ties, showing up to 64)",
-        result.total_mismatches, result.total_cases, result.whitelisted_ties
+        "FAIL ({} mismatch(es) out of {} cases, {} whitelisted ties, {} tie-capable cases, showing up to 64)",
+        result.total_mismatches,
+        result.total_cases,
+        result.whitelisted_ties,
+        result.tie_capable_cases
     );
     for m in &result.mismatches {
         println!(
@@ -285,16 +308,17 @@ fn report_polyhedron_check(ctx: &GpuContext) -> bool {
             m.case_index, m.case.label, m.outcome, m.detail
         );
     }
-    false
+    Ok(false)
 }
 
 /// Concave-tool check: the megakernel's tool carve, containment and shading-normal rule
 /// against the CPU, for every tool primitive (cylinder, cone, ball, disc) as a plunge and
 /// with both reciprocating sweeps -- see [`tool_check`]'s module doc comment.
-fn report_tool_check(ctx: &GpuContext) -> bool {
+fn report_tool_check(rec: &mut Recorder, gpu: &dyn GeometryChecks) -> SelfCheck<bool> {
     print!("[Tier 2] Concave tools: intersect / contains / shading normal vs CPU ... ");
-    let result = tool_check::run(ctx);
+    let result = gpu.tool()?;
     let recorded = record_check(
+        rec,
         "concave tools: intersect / contains / shading normal",
         result.compared,
         result.passed(),
@@ -304,7 +328,7 @@ fn report_tool_check(ctx: &GpuContext) -> bool {
             "PASS ({} comparisons, {} on tool surfaces, {} knife-edge excluded)",
             result.compared, result.tool_hits, result.excluded_knife_edge
         );
-        return true;
+        return Ok(true);
     }
     println!(
         "FAIL ({} mismatch(es) out of {} comparisons, showing up to {})",
@@ -315,28 +339,32 @@ fn report_tool_check(ctx: &GpuContext) -> bool {
     for line in &result.mismatches {
         println!("  {line}");
     }
-    false
+    Ok(false)
 }
 
 /// Generic ULP-budget check reporter, shared by the four [`environment_check`]
 /// instances.
 fn report_ulp_check<Case: Clone + std::fmt::Debug>(
+    rec: &mut Recorder,
     label: &str,
     result: &environment_check::UlpCheckResult<Case>,
 ) -> bool {
     print!("[Tier 2] {label} ... ");
     // A check that compared nothing (an empty readback) proves nothing.
-    let passed = result.passed() && result.total_comparisons > 0;
-    record_ulp(&UlpComparison {
-        tier: UlpTier::Tier2,
-        label,
-        comparisons: result.total_comparisons,
-        max_genuine_ulp: result.max_ulp,
-        max_raw_ulp: result.max_raw_ulp,
-        exempted: result.exempted_count,
-        budget: Some(result.budget),
-        passed,
-    });
+    let passed = crate::summary::check_verdict(result.total_comparisons, result.passed());
+    record_ulp(
+        rec,
+        &UlpComparison {
+            tier: UlpTier::Tier2,
+            label,
+            comparisons: result.total_comparisons,
+            max_genuine_ulp: result.max_ulp,
+            max_raw_ulp: result.max_raw_ulp,
+            exempted: result.exempted_count,
+            budget: Some(result.budget),
+            passed,
+        },
+    );
     if result.total_comparisons == 0 {
         println!("FAIL (0 comparisons)");
         return false;
@@ -368,27 +396,31 @@ fn report_ulp_check<Case: Clone + std::fmt::Debug>(
 }
 
 /// The furnace anchor -- see [`furnace_check`]'s module doc comment.
-fn report_furnace_check(ctx: &GpuContext) -> bool {
+fn report_furnace_check(rec: &mut Recorder, gpu: &dyn GeometryChecks) -> SelfCheck<bool> {
     print!(
         "[Furnace] Phase 1 furnace anchor ({} tuples) ... ",
         NUM_PIXELS as usize * (NUM_SAMPLES as usize)
     );
-    let result = furnace_check::run(ctx);
+    let result = gpu.furnace()?;
     let passed = record_check(
+        rec,
         "furnace anchor (Phase 1)",
         result.total_tuples,
         result.passed(),
     );
-    record_ulp(&UlpComparison {
-        tier: UlpTier::Furnace,
-        label: "furnace anchor per-tuple CPU vs GPU",
-        comparisons: result.total_tuples,
-        max_genuine_ulp: result.per_tuple_max_ulp,
-        max_raw_ulp: result.per_tuple_max_ulp,
-        exempted: 0,
-        budget: Some(result.per_tuple_ulp_budget),
-        passed: result.per_tuple_over_budget_count == 0,
-    });
+    record_ulp(
+        rec,
+        &UlpComparison {
+            tier: UlpTier::Furnace,
+            label: "furnace anchor per-tuple CPU vs GPU",
+            comparisons: result.per_tuple_comparisons,
+            max_genuine_ulp: result.per_tuple_max_genuine_ulp,
+            max_raw_ulp: result.per_tuple_max_raw_ulp,
+            exempted: result.per_tuple_exempted_count,
+            budget: Some(result.per_tuple_ulp_budget),
+            passed: result.per_tuple_over_budget_count == 0,
+        },
+    );
     if passed {
         println!("PASS");
     } else {
@@ -428,64 +460,68 @@ fn report_furnace_check(ctx: &GpuContext) -> bool {
         "  determinism: {}/{} pixel-sum values differed between two runs",
         result.determinism_mismatches, result.determinism_value_count
     );
-    passed
+    Ok(passed)
 }
 
 /// RNG, struct-layout, self-determinism and geometry/environment checks. Returns whether
 /// every one passed.
-pub fn run_phase0_and_phase1_checks(ctx: &GpuContext) -> bool {
+pub fn run_phase0_and_phase1_checks(
+    rec: &mut Recorder,
+    gpu: &dyn GeometryChecks,
+) -> SelfCheck<bool> {
     println!();
     println!("== Phase 0: RNG / struct-layout / self-determinism ==");
-    let layout_passed = report_layout_check(ctx);
-    let rng_passed = report_rng_check(ctx);
-    let determinism_passed = report_determinism_check(ctx);
+    let layout_passed = report_layout_check(rec, gpu)?;
+    let rng_passed = report_rng_check(rec, gpu)?;
+    let determinism_passed = report_determinism_check(rec, gpu)?;
 
     println!();
     println!("== Phase 1: geometry / environment ==");
-    let phase1_layout_passed = report_phase1_layout_checks(ctx);
-    let camera_passed = report_camera_check(ctx);
-    let polyhedron_passed = report_polyhedron_check(ctx);
-    // Both operands run, so a failing tool check still prints and records the image comparison.
-    let tool_check_passed = report_tool_check(ctx);
+    let phase1_layout_passed = report_phase1_layout_checks(rec, gpu)?;
+    let camera_passed = report_camera_check(rec, gpu)?;
+    let polyhedron_passed = report_polyhedron_check(rec, gpu)?;
+    let tool_check_passed = report_tool_check(rec, gpu)?;
     let concave_passed = report_image_comparison_material(
+        rec,
         "Diamond, concave (table dimple + crown groove)",
-        &estimator_check::run_image_comparison_concave(ctx),
+        &gpu.concave_image()?,
     );
     let tool_passed = tool_check_passed && concave_passed;
-    let cmf_result = environment_check::run_cmf(ctx);
-    let cmf_passed = report_ulp_check("cie_1931_cmf", &cmf_result);
-    let blackbody_result = environment_check::run_blackbody(ctx);
-    let blackbody_passed = report_ulp_check("blackbody_spectrum", &blackbody_result);
-    let studio_env_result = environment_check::run_studio_env(ctx);
-    let studio_env_passed = report_ulp_check("sample_studio_environment", &studio_env_result);
-    let sun_nee_result = environment_check::run_sun_nee(ctx);
-    let sun_nee_passed = report_ulp_check("daylight_sun_nee", &sun_nee_result);
-    let hdr_env_result = environment_check::run_hdr_env_radiance(ctx);
-    let hdr_env_passed = report_ulp_check("hdr_env_radiance_at", &hdr_env_result);
-    #[cfg(feature = "stone-shadow")]
-    let shadow_lookup_passed = report_ulp_check(
-        "tray shadow lookup",
-        &environment_check::run_tray_shadow_lookup(
-            ctx,
-            &environment_check::build_tray_shadow_check_map(),
-        ),
+    let cmf_passed = report_ulp_check(rec, "cie_1931_cmf", &gpu.cmf()?);
+    let d65_passed = report_ulp_check(rec, "d65_relative_spectral_power", &gpu.d65()?);
+    let blackbody_passed = report_ulp_check(rec, "blackbody_spectrum", &gpu.blackbody()?);
+    let studio_env_passed = report_ulp_check(rec, "sample_studio_environment", &gpu.studio_env()?);
+    let sun_nee_passed = report_ulp_check(rec, "daylight_sun_nee", &gpu.sun_nee()?);
+    let hdr_env_result = gpu.hdr_env()?;
+    let hdr_env_passed = report_ulp_check(rec, "hdr_env_radiance_at", &hdr_env_result);
+    let hdr_zero_width_passed = report_ulp_check(
+        rec,
+        "hdr_env_radiance_at (width 0)",
+        &gpu.hdr_env_zero_width()?,
     );
-    #[cfg(not(feature = "stone-shadow"))]
-    let shadow_lookup_passed = {
-        record_skipped("tray shadow lookup", NO_STONE_SHADOW);
-        true
-    };
+    let shadow_lookup_passed = run_or_skip_stone_shadow(
+        rec,
+        "tray shadow lookup",
+        gpu.stone_shadow(),
+        |rec, shadow| {
+            Ok(report_ulp_check(
+                rec,
+                "tray shadow lookup",
+                &shadow.lookup()?,
+            ))
+        },
+    )?;
     let mirror_floor_passed = report_ulp_check(
+        rec,
         "tray mirror floor",
-        &environment_check::run_tray_mirror_floor(
-            ctx,
+        &gpu.mirror_floor(
             pleochroma::optics::raytracer::environment::TrayMirror::new(0.3, 0.04)
                 .expect("a finite plane and a positive reflectance"),
-        ),
+        )?,
     );
-    let furnace_passed = report_furnace_check(ctx);
+    let furnace_passed = report_furnace_check(rec, gpu)?;
 
-    layout_passed
+    Ok(layout_passed
         && rng_passed
         && determinism_passed
         && phase1_layout_passed
@@ -493,11 +529,13 @@ pub fn run_phase0_and_phase1_checks(ctx: &GpuContext) -> bool {
         && polyhedron_passed
         && tool_passed
         && cmf_passed
+        && d65_passed
         && blackbody_passed
         && studio_env_passed
         && sun_nee_passed
         && hdr_env_passed
+        && hdr_zero_width_passed
         && shadow_lookup_passed
         && mirror_floor_passed
-        && furnace_passed
+        && furnace_passed)
 }

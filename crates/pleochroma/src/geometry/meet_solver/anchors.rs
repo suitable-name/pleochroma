@@ -47,7 +47,7 @@ fn girdle_radius_for_anchor(tiers: &[MeetTierInput], blocks: &[Block]) -> f64 {
 /// block's height or depth, since a horizontal plane's mast is its height. With
 /// `W = 2 * girdle_r` (see [`girdle_radius_for_anchor`]), that is `ratio * 2.0 * girdle_r`.
 ///
-/// **`is_flat = false`** (the block's first tier, with no flat table or culet): the pure
+/// **`is_flat = false`** (the block's first sloped tier, with no flat table or culet): the pure
 /// girdle-rim relation `sin(theta) * girdle_r`, ignoring the ratio. A height term would
 /// overshoot, because the first-listed tier is usually girdle-adjacent and does not reach
 /// the block's full height or depth.
@@ -91,8 +91,9 @@ pub(super) fn explicit_table_or_culet(
 ///   gets [`GIRDLE_REFERENCE_MAST`]. A design has one real scale degree of freedom, so
 ///   this is only the unit the crown and pavilion anchors are expressed in.
 /// - **Crown**: if `cw_ratio` is `Some`, an explicit flat table tier
-///   ([`explicit_table_or_culet`]) when present, else the block's first tier, anchored
-///   via [`geometric_ratio_anchor`].
+///   ([`explicit_table_or_culet`]) when present, else the block's first sloped tier,
+///   anchored via [`geometric_ratio_anchor`]. A flat row with several index instances is
+///   neither, so a block holding only such rows stays unanchored.
 /// - **Pavilion**: the same, via `pw_ratio` and an explicit flat culet tier when
 ///   present (most pavilions are pointed).
 ///
@@ -130,7 +131,12 @@ pub fn apply_ratio_anchors(
             return false;
         }
         let explicit = explicit_table_or_culet(tiers, &blocks, block);
-        let target = explicit.unwrap_or(idxs[0]);
+        // A flat row that is not the explicit end has no rim relation: `sin(0)` would pin
+        // the block at mast 0.
+        let sloped = || idxs.iter().copied().find(|&i| tiers[i].angle_deg != 0.0);
+        let Some(target) = explicit.or_else(sloped) else {
+            return false;
+        };
         let theta_deg = tiers[target].angle_deg;
         let mast = geometric_ratio_anchor(theta_deg, ratio, girdle_r, explicit.is_some());
         tiers[target].constraint = MeetConstraint::ScaleReference(mast);
@@ -218,7 +224,7 @@ mod tests {
     }
 
     /// With no explicit table/culet tier, `apply_ratio_anchors` falls back to the
-    /// block's first tier in file order, using [`geometric_ratio_anchor`] with that
+    /// block's first sloped tier in file order, using [`geometric_ratio_anchor`] with that
     /// tier's own (nonzero) angle.
     #[test]
     fn apply_ratio_anchors_falls_back_to_the_first_tier_of_the_block() {
@@ -393,5 +399,29 @@ mod tests {
         assert!(
             matches!(tiers[1].constraint, MeetConstraint::ScaleReference(v) if (v - 0.709).abs() < 1e-12)
         );
+    }
+
+    /// The girdle radius is the smallest stated one under the total order of
+    /// `f64::total_cmp`, whatever order the girdle rows come in: a NaN radius sorts last,
+    /// so it never stands in for the narrower real one (with `partial_cmp(..)
+    /// .unwrap_or(Equal)` the first row of `[NaN, 0.75]` won).
+    #[test]
+    fn the_girdle_radius_is_the_smallest_stated_one_in_any_row_order() {
+        let girdle = |mast: f64| MeetTierInput {
+            angle_deg: -90.0,
+            indices: vec![0.0],
+            constraint: MeetConstraint::ScaleReference(mast),
+            names: vec![],
+            pick: None,
+        };
+        for masts in [[f64::NAN, 0.75], [0.75, f64::NAN]] {
+            let tiers: Vec<MeetTierInput> = masts.into_iter().map(girdle).collect();
+            let blocks = classify_blocks(&tiers);
+            assert_eq!(
+                girdle_radius_for_anchor(&tiers, &blocks).to_bits(),
+                0.75_f64.to_bits(),
+                "masts {masts:?}"
+            );
+        }
     }
 }

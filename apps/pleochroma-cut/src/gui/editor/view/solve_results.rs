@@ -1,13 +1,16 @@
 //! Deep Solve and Optimize view adapters for the editor.
 //!
-//! They map the availability hints, the Deep Solve status text and per-tier rows, and the
+//! They map the availability hint of Deep Solve, the Deep Solve status text and per-tier rows, and the
 //! Optimize change rows to Slint structs. The formatting lives in `pleochroma_editor` (shared
 //! with the web app). The Optimize result summary table is in [`super::optimize_apply`].
 
 use super::state::EditorState;
-use crate::{DeepSolveTierRow, OptimizeChangeRow, gui::editor::deep_solve::TierMastDelta};
+use crate::{DeepSolveTierRow, OptimizeChangeRow};
 use pleochroma_cut_core::{Design, OptimizeOutcome};
-use pleochroma_editor::deep_solve::deep_solve_row_texts;
+use pleochroma_editor::{
+    deep_solve::{TierMastDelta, deep_solve_row_texts},
+    optimize_view::OptimizeChangeLine,
+};
 
 pub(in crate::gui::editor) use pleochroma_editor::optimize_view::facet_count_from_solved;
 
@@ -22,7 +25,10 @@ pub(in crate::gui::editor) use pleochroma_editor::optimize_view::facet_count_fro
 ///
 /// `pub(super)`: `panel_stale.rs` calls this from its availability push.
 pub(super) fn deep_solve_hint(state: &EditorState) -> (bool, String) {
-    pleochroma_editor::deep_solve::availability(&state.design, state.printed_proportions.as_ref())
+    pleochroma_editor::deep_solve::availability(
+        &state.design,
+        state.session.printed_proportions().as_ref(),
+    )
 }
 
 /// Renders a completed Deep Solve's report as the status banner text.
@@ -49,10 +55,10 @@ pub(in crate::gui::editor) fn format_deep_solve_report(
 /// Builds one [`DeepSolveTierRow`] per [`TierMastDelta`]: the per-tier table behind
 /// Deep Solve's aggregate verdict. It complements the status line of
 /// [`format_deep_solve_report`] and the one-line suffix of
-/// `super::super::deep_solve::format_tier_mast_deltas`.
+/// `pleochroma_editor::deep_solve::format_tier_mast_deltas`.
 ///
 /// `deltas` must already be filtered to the tiers whose mast moved
-/// (`super::super::deep_solve::tier_mast_deltas`).
+/// (`pleochroma_editor::deep_solve::tier_mast_deltas`).
 ///
 /// Number formatting and tier names come from
 /// [`pleochroma_editor::deep_solve::deep_solve_row_texts`] (shared with the web page);
@@ -86,35 +92,33 @@ pub(in crate::gui::editor) fn deep_solve_tier_rows(
 /// `callbacks::solve_actions::handle_optimize_outcome` calls this alongside
 /// [`super::optimize_apply::optimize_result_rows`] and pushes the result to
 /// `EditorModel.optimize_change_rows`.
-#[must_use]
+///
+/// # Errors
+///
+/// The sentence that says why `outcome` no longer fits `design` (or has no certificate).
 pub(in crate::gui::editor) fn optimize_change_rows(
     outcome: &OptimizeOutcome,
     design: &Design,
-) -> Vec<OptimizeChangeRow> {
+) -> Result<Vec<OptimizeChangeRow>, String> {
     pleochroma_editor::optimize_view::optimize_change_rows(outcome, design)
-        .into_iter()
-        .map(|line| OptimizeChangeRow {
-            tier_number: line.tier_number.into(),
-            name: line.name.into(),
-            from_angle: line.from_angle.into(),
-            to_angle: line.to_angle.into(),
-            delta: line.delta.into(),
-        })
-        .collect()
+        .map(|lines| lines.into_iter().map(change_row).collect())
 }
 
-/// Whether Optimize is available for `state`'s current design, and the hint shown
-/// next to its button either way. See [`pleochroma_editor::optimize_view::optimize_hint`].
-/// `max_evaluations` is the configured budget
-/// (`super::panel_stale::configured_optimize_max_evaluations`).
-///
-/// `pub(super)`: `panel_stale.rs` calls this from its availability push.
-pub(super) fn optimize_hint(state: &EditorState, max_evaluations: usize) -> (bool, String) {
-    pleochroma_editor::optimize_view::optimize_hint(&state.design, max_evaluations)
+/// One changed tier as the Slint row.
+fn change_row(line: OptimizeChangeLine) -> OptimizeChangeRow {
+    OptimizeChangeRow {
+        tier_number: line.tier_number.into(),
+        name: line.name.into(),
+        from_angle: line.from_angle.into(),
+        to_angle: line.to_angle.into(),
+        delta: line.delta.into(),
+        follows: line.follows.into(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_designs::design_with_named_tiers;
     use super::*;
     use pleochroma::geometry::meet_solver::MeetConstraint;
     use pleochroma_cut_core::{ConstraintTier, design::ConcaveTier};
@@ -156,7 +160,7 @@ mod tests {
         // Every tier pinned to a `ScaleReference`: a run cannot change the verdict, so
         // the button is disabled, with a hint that says why.
         let mut state = EditorState::fresh();
-        state.printed_proportions = Some(some_proportions());
+        state.seed_printed_proportions(Some(some_proportions()));
         state.design.tiers.push(scale_reference_tier(0.5));
         state.design.tiers.push(scale_reference_tier(0.8));
 
@@ -171,7 +175,7 @@ mod tests {
         // A meet-derived tier gives Deep Solve something to search: the hint is the
         // cost and cancellability caveat.
         let mut state = EditorState::fresh();
-        state.printed_proportions = Some(some_proportions());
+        state.seed_printed_proportions(Some(some_proportions()));
         state.design.tiers.push(scale_reference_tier(0.5));
         state.design.tiers.push(ConstraintTier {
             angle_deg: -40.0,
@@ -192,7 +196,7 @@ mod tests {
     /// The concave fixture with its first pavilion tier following a meet.
     fn concave_state_with_a_meet_tier() -> EditorState {
         let mut state = EditorState::fresh();
-        state.printed_proportions = Some(some_proportions());
+        state.seed_printed_proportions(Some(some_proportions()));
         state.design = Design::concave_fixture();
         state.design.tiers[1].constraint = MeetConstraint::MeetExisting;
         state
@@ -223,7 +227,21 @@ mod tests {
 
     #[test]
     fn the_status_text_counts_the_snapshots_concave_tiers() {
+        use pleochroma::{
+            geometry::meet_solver::{VerificationScore, VerificationScores},
+            observation::{Observation, ObservationCoverage, ObservationStatus},
+        };
+        let measured = ObservationCoverage::new(ObservationStatus::Measured, 1, 1);
+        let score = |value: f64| VerificationScore {
+            proportions: Observation::new(Some(value), measured),
+            masts: measured,
+        };
         let report = pleochroma::geometry::meet_solver::VerifiedSolveReport {
+            scores: VerificationScores {
+                initial: score(0.2),
+                calibrated: score(0.1),
+                final_score: score(0.01),
+            },
             initial_score: 0.2,
             score_after_calibration: 0.1,
             final_score: 0.01,
@@ -246,20 +264,43 @@ mod tests {
         );
     }
 
-    fn design_with_named_tiers(names: &[&str]) -> Design {
-        let mut state = EditorState::fresh();
-        for &name in names {
-            state.design.tiers.push(ConstraintTier {
-                angle_deg: -40.0,
-                name: name.to_string(),
-                indices: vec![0.0],
-                constraint: MeetConstraint::MeetExisting,
-                imported_meet: None,
-                original_notes: None,
-                detached: Vec::new(),
-            });
+    #[test]
+    fn a_tier_that_follows_a_relation_says_so_in_the_list() {
+        let line = |follows: &str| OptimizeChangeLine {
+            tier_number: "#2".into(),
+            name: "C1".into(),
+            from_angle: "34.50\u{b0}".into(),
+            to_angle: "35.00\u{b0}".into(),
+            delta: "+0.50\u{b0}".into(),
+            follows: follows.into(),
+        };
+        for follows in ["follows C0", ""] {
+            let row = change_row(line(follows));
+            assert_eq!(row.tier_number.as_str(), "#2");
+            assert_eq!(row.name.as_str(), "C1");
+            assert_eq!(row.from_angle.as_str(), "34.50\u{b0}");
+            assert_eq!(row.to_angle.as_str(), "35.00\u{b0}");
+            assert_eq!(row.delta.as_str(), "+0.50\u{b0}");
+            assert_eq!(row.follows.as_str(), follows);
         }
-        state.session.design
+    }
+
+    #[test]
+    fn a_refused_outcome_is_an_error_and_not_an_empty_list() {
+        use crate::gui::editor::optimize_panel::tests::{fixture, outcome_of};
+        let (session, _, candidate) = fixture();
+
+        let mut uncertified = outcome_of(&candidate);
+        uncertified.provenance = None;
+        let design = EditorState::fresh().design.clone();
+        let sentence =
+            pleochroma_editor::optimize_view::optimize_change_rows(&uncertified, &design)
+                .unwrap_err();
+        assert_eq!(optimize_change_rows(&uncertified, &design), Err(sentence));
+
+        let rows = optimize_change_rows(&outcome_of(&candidate), &session.design)
+            .expect("a certified outcome lists its tiers");
+        assert_eq!(rows.len(), 2);
     }
 
     // --- deep_solve_tier_rows ---
@@ -270,11 +311,13 @@ mod tests {
         let deltas = [
             TierMastDelta {
                 tier_index: 1,
+                tier_id: pleochroma_cut_core::TierId(1),
                 before_mast: 1.0,
                 after_mast: 1.25,
             },
             TierMastDelta {
                 tier_index: 2,
+                tier_id: pleochroma_cut_core::TierId(2),
                 before_mast: 2.0,
                 after_mast: 1.9,
             },
@@ -303,6 +346,7 @@ mod tests {
         let design = design_with_named_tiers(&["G1"]);
         let deltas = [TierMastDelta {
             tier_index: 5,
+            tier_id: pleochroma_cut_core::TierId(5),
             before_mast: 1.0,
             after_mast: 1.1,
         }];

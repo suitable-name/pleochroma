@@ -1,11 +1,12 @@
 import { Theme } from "../../theme.slint";
 import { ScrollView } from "std-widgets.slint";
+import { LiveText } from "../live_text.slint";
 
 // Shared by the "Locate inclusion from photos" window and the "Edit rig" window: a photo
 // scaled to fit, with markers and paths drawn over it, zoomable, and clickable.
 
 // A marker on the photo. `fx`/`fy` are fractions of the picture's width and height (0 to 1), so
-// the canvas never needs the photo's own size. `kind`: 0 mark, 1 predicted ghost image (hollow),
+// the canvas never needs the photo's own size. `kind`: 0 mark, 1 predicted reflected copy (hollow),
 // 2 re-projected solution (hollow), 3 vertex, 4 the cube's corner dot, 5 outline vertex.
 export struct CanvasMarker {
     fx: float,
@@ -14,11 +15,23 @@ export struct CanvasMarker {
     label: string,
 }
 
-// A path over the photo, as SVG commands in the photo's own pixels. `kind`: 0 the stone's
-// outline, 1 a marked line or polygon, 2 an edge of the cube, 3 the solution re-projected.
+// A path over the photo, as SVG commands in pixels of the camera's image size. `kind`: 0 the stone's
+// outline, 1 a marked line or polygon, 2 an edge of the cube, 3 the solution re-projected, 4 the
+// rough's crystal axis.
 export struct CanvasPath {
     commands: string,
     kind: int,
+}
+
+// The color of each kind of path over a photo (the `PATH_` constants of `locate_io::overlay`).
+export global CanvasInk {
+    pure public function path(kind: int) -> color {
+        if kind == 0 { return Theme.text-primary; }
+        if kind == 1 { return Theme.accent-cyan; }
+        if kind == 2 { return Theme.accent-emerald; }
+        if kind == 4 { return Theme.accent-purple; }
+        return Theme.success;
+    }
 }
 
 // One photo slot of a window's list: the view's name, the photo's file name, what is marked in
@@ -29,6 +42,8 @@ export struct PhotoSlot {
     status: string,
     active: bool,
     loaded: bool,
+    // Why the photo cannot be used, empty when it can.
+    problem: string,
 }
 
 // One line of a report; `warn` shows it in amber.
@@ -37,9 +52,202 @@ export struct ReportRow {
     warn: bool,
 }
 
-export component PhotoCanvas inherits Rectangle {
+// The photo of `PhotoCanvas` with its paths and markers, and the cross that the keyboard moves.
+component PhotoView inherits Rectangle {
     in property <image> photo;
-    // The photo's own size in pixels (the shape of the picture; the marks use its pixels).
+    in property <int> image_w: 1;
+    in property <int> image_h: 1;
+    in property <[CanvasMarker]> markers;
+    in property <[CanvasPath]> paths;
+    in property <int> zoom: 1;
+    in property <bool> enabled: true;
+    callback clicked(float, float);
+
+    // Screen pixels per photo pixel when the whole photo fits the area.
+    property <float> fit: min(root.width / 1px / max(root.image_w, 1), root.height / 1px / max(root.image_h, 1));
+    property <length> shown_w: root.image_w * root.fit * root.zoom * 1px;
+    property <length> shown_h: root.image_h * root.fit * root.zoom * 1px;
+    // The cross, as fractions of the picture's width and height, like `clicked`.
+    property <float> cross_x: 0.5;
+    property <float> cross_y: 0.5;
+
+    function move_cross(dx: length, dy: length) {
+        root.cross_x = clamp(root.cross_x + dx / root.shown_w, 0, 1);
+        root.cross_y = clamp(root.cross_y + dy / root.shown_h, 0, 1);
+        root.follow_cross();
+    }
+    // Scrolls so that the cross stands at least 28 px inside the frame (half the cross and the
+    // scroll bar), as far as the picture goes.
+    function follow_cross() {
+        view.content-x = clamp(clamp(view.content-x, 28px - root.cross_x * root.shown_w, view.visible-width - 28px - root.cross_x * root.shown_w),
+            -max(0px, view.content-width - view.visible-width), 0px);
+        view.content-y = clamp(clamp(view.content-y, 28px - root.cross_y * root.shown_h, view.visible-height - 28px - root.cross_y * root.shown_h),
+            -max(0px, view.content-height - view.visible-height), 0px);
+    }
+
+    keys := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            // A scope that is switched off while it has the keyboard still gets the keys.
+            if !root.enabled {
+                return reject;
+            }
+            let step = event.modifiers.shift ? 1px : 10px;
+            if event.text == Key.LeftArrow {
+                root.move_cross(-step, 0px);
+                return accept;
+            }
+            if event.text == Key.RightArrow {
+                root.move_cross(step, 0px);
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                root.move_cross(0px, -step);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.move_cross(0px, step);
+                return accept;
+            }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked(root.cross_x, root.cross_y);
+                return accept;
+            }
+            return reject;
+        }
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation {
+                root.follow_cross();
+            }
+        }
+
+        view := ScrollView {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            content-width: root.shown_w;
+            content-height: root.shown_h;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: root.shown_w;
+                height: root.shown_h;
+
+                picture := Image {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.photo;
+                    image-fit: fill;
+                    accessible-role: AccessibleRole.none;
+                }
+
+                for line in root.paths: Path {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: root.image_w;
+                    viewbox-height: root.image_h;
+                    commands: line.commands;
+                    stroke: CanvasInk.path(line.kind);
+                    stroke-width: 1.5px;
+                }
+
+                TouchArea {
+                    enabled: root.enabled;
+                    mouse-cursor: root.enabled ? crosshair : default;
+                    clicked => {
+                        root.cross_x = self.mouse-x / parent.width;
+                        root.cross_y = self.mouse-y / parent.height;
+                        keys.focus();
+                        root.clicked(root.cross_x, root.cross_y);
+                    }
+                }
+
+                for marker in root.markers: Rectangle {
+                    x: marker.fx * root.shown_w - 6px;
+                    y: marker.fy * root.shown_h - 6px;
+                    width: 12px;
+                    height: 12px;
+                    border-radius: 6px;
+                    border-width: 2px;
+                    border-color: marker.kind == 1 ? Theme.accent-amber
+                        : (marker.kind == 2 ? Theme.success
+                        : (marker.kind == 4 ? Theme.danger
+                        : (marker.kind == 5 ? Theme.text-primary : Theme.accent-cyan)));
+                    background: (marker.kind == 1 || marker.kind == 2) ? transparent
+                        : (marker.kind == 5 ? Theme.text-primary.with-alpha(0.35) : Theme.accent-cyan.with-alpha(0.35));
+
+                    Text {
+                        x: 14px;
+                        y: -3px;
+                        text: marker.label;
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: marker.kind == 1 ? Theme.accent-amber
+                            : (marker.kind == 2 ? Theme.success : Theme.text-primary);
+                    }
+                }
+
+                // The cross: four lines that leave the point itself free.
+                if keys.has-focus: Rectangle {
+                    x: root.cross_x * root.shown_w - 12px;
+                    y: root.cross_y * root.shown_h - 12px;
+                    width: 24px;
+                    height: 24px;
+                    Rectangle { x: 0px; y: 11.5px; width: 8px; height: 1px; background: Theme.accent-cyan; }
+                    Rectangle { x: 16px; y: 11.5px; width: 8px; height: 1px; background: Theme.accent-cyan; }
+                    Rectangle { x: 11.5px; y: 0px; width: 1px; height: 8px; background: Theme.accent-cyan; }
+                    Rectangle { x: 11.5px; y: 16px; width: 1px; height: 8px; background: Theme.accent-cyan; }
+                }
+            }
+        }
+    }
+
+    // The focus ring, and where the cross stands: a screen reader sees no cross.
+    if keys.has-focus: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        border-width: 2px;
+        border-color: Theme.accent-cyan-hover;
+        border-radius: Theme.radius-md;
+    }
+    if keys.has-focus: Rectangle {
+        x: 8px;
+        y: parent.height - self.height - 20px;
+        width: place.preferred-width + 12px;
+        height: place.preferred-height + 6px;
+        background: Theme.glass-bg;
+        border-radius: Theme.radius-sm;
+        place := LiveText {
+            x: 6px;
+            y: 3px;
+            text: Math.round(root.cross_x * 100) + " % across, " + Math.round(root.cross_y * 100) + " % down";
+            font-size: 11px;
+            color: Theme.text-primary;
+        }
+    }
+}
+
+export component PhotoCanvas inherits Rectangle {
+    // What a screen reader calls the photo.
+    in property <string> label;
+    in property <image> photo;
+    // The pixel grid of the paths, in pixels of the camera's image size (the shape of the
+    // picture).
     in property <int> image_w: 1;
     in property <int> image_h: 1;
     in property <bool> has_photo: false;
@@ -47,13 +255,14 @@ export component PhotoCanvas inherits Rectangle {
     in property <[CanvasPath]> paths;
     in property <string> empty_text: "No photo loaded for this view.";
     in property <int> zoom: 1;
+    // Off: neither a click nor a key marks anything. Scrolling still works.
+    in property <bool> enabled: true;
     // A click: the fractions of the picture's width and height (0 to 1).
     callback clicked(float, float);
 
-    // Screen pixels per photo pixel when the whole photo fits the area.
-    property <float> fit: min(root.width / 1px / max(root.image_w, 1), root.height / 1px / max(root.image_h, 1));
-    property <length> shown_w: root.image_w * root.fit * root.zoom * 1px;
-    property <length> shown_h: root.image_h * root.fit * root.zoom * 1px;
+    accessible-role: AccessibleRole.image;
+    accessible-label: root.label;
+    accessible-description: root.has_photo ? "Arrow keys move the cross, with Shift in small steps. Enter uses the chosen tool at the cross." : "";
 
     background: Theme.bg-input;
     border-radius: Theme.radius-md;
@@ -73,75 +282,18 @@ export component PhotoCanvas inherits Rectangle {
         vertical-alignment: center;
     }
 
-    if root.has_photo: ScrollView {
+    if root.has_photo: PhotoView {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
-        content-width: root.shown_w;
-        content-height: root.shown_h;
-
-        Rectangle {
-            x: 0px;
-            y: 0px;
-            width: root.shown_w;
-            height: root.shown_h;
-
-            Image {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
-                source: root.photo;
-                image-fit: fill;
-            }
-
-            for line in root.paths: Path {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
-                viewbox-x: 0;
-                viewbox-y: 0;
-                viewbox-width: root.image_w;
-                viewbox-height: root.image_h;
-                commands: line.commands;
-                stroke: line.kind == 0 ? Theme.text-primary
-                    : (line.kind == 1 ? Theme.accent-cyan
-                    : (line.kind == 2 ? Theme.accent-emerald : Theme.success));
-                stroke-width: 1.5px;
-            }
-
-            TouchArea {
-                clicked => {
-                    root.clicked(self.mouse-x / parent.width, self.mouse-y / parent.height);
-                }
-            }
-
-            for marker in root.markers: Rectangle {
-                x: marker.fx * root.shown_w - 6px;
-                y: marker.fy * root.shown_h - 6px;
-                width: 12px;
-                height: 12px;
-                border-radius: 6px;
-                border-width: 2px;
-                border-color: marker.kind == 1 ? Theme.accent-amber
-                    : (marker.kind == 2 ? Theme.success
-                    : (marker.kind == 4 ? Theme.danger
-                    : (marker.kind == 5 ? Theme.text-primary : Theme.accent-cyan)));
-                background: (marker.kind == 1 || marker.kind == 2) ? transparent
-                    : (marker.kind == 5 ? Theme.text-primary.with-alpha(0.35) : Theme.accent-cyan.with-alpha(0.35));
-
-                Text {
-                    x: 14px;
-                    y: -3px;
-                    text: marker.label;
-                    font-size: 11px;
-                    font-weight: 700;
-                    color: marker.kind == 1 ? Theme.accent-amber
-                        : (marker.kind == 2 ? Theme.success : Theme.text-primary);
-                }
-            }
-        }
+        photo: root.photo;
+        image_w: root.image_w;
+        image_h: root.image_h;
+        zoom: root.zoom;
+        markers: root.markers;
+        paths: root.paths;
+        enabled: root.enabled;
+        clicked(fx, fy) => { root.clicked(fx, fy); }
     }
 }

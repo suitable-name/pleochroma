@@ -1,14 +1,21 @@
 // The Angle Sweep dialog's table: a row per angle, a column per figure. The best figure of
 // each column is bold and green. A click selects a row (the chart and "Use this angle"
 // follow). The columns are the same as the chart's figures; Rust fills them from `SweepModel`.
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { SweepModel, SweepRowItem } from "../../models/sweep.slint";
 import { SweepStyle } from "sweep_style.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The height of one table row; the table scrolls a selected row into view with it.
 global SweepTableMetrics {
     out property <length> row_height: 25px;
+    // The narrowest a figure's column and the notes column are drawn; a table with more columns
+    // than the dialog holds at these widths scrolls sideways instead of squeezing or clipping them.
+    out property <length> figure_min_width: 48px;
+    out property <length> notes_min_width: 120px;
+    // What the list's scroll bar covers at the right of the header and the rows.
+    out property <length> scrollbar_width: 14px;
 }
 
 component SweepTableRow inherits Rectangle {
@@ -17,6 +24,9 @@ component SweepTableRow inherits Rectangle {
     in property <bool> selected;
     // The table has the keyboard focus and this is its chosen row: draw the focus ring.
     in property <bool> ringed;
+    // The table works these out once, for the header and every row.
+    in property <length> figure_width;
+    in property <length> notes_width;
     callback clicked();
 
     height: SweepTableMetrics.row_height;
@@ -28,8 +38,6 @@ component SweepTableRow inherits Rectangle {
     accessible-item-selectable: true;
     accessible-item-selected: root.selected;
     accessible-action-default => { root.clicked(); }
-
-    Tooltip { text: @markdown("Select this angle. The chart, the readout and the Use This Angle button follow."); }
 
     Rectangle {
         height: SweepTableMetrics.row_height - 1px;
@@ -46,6 +54,7 @@ component SweepTableRow inherits Rectangle {
         }
 
         HorizontalLayout {
+            alignment: start;
             padding-left: 8px;
             padding-right: 12px;
             spacing: 6px;
@@ -67,8 +76,8 @@ component SweepTableRow inherits Rectangle {
                 vertical-alignment: center;
             }
             for cell in root.item.cells: Text {
-                horizontal-stretch: 1;
-                min-width: 48px;
+                width: root.figure_width;
+                overflow: elide;
                 text: cell.text;
                 font-size: 11px;
                 font-weight: cell.best ? 700 : 400;
@@ -80,7 +89,7 @@ component SweepTableRow inherits Rectangle {
             // start at the left, so the two read as one label without it (header too).
             Rectangle { width: 10px; }
             Text {
-                horizontal-stretch: 2;
+                width: root.notes_width;
                 text: root.item.notes;
                 font-size: 10px;
                 color: Theme.text-muted;
@@ -89,10 +98,39 @@ component SweepTableRow inherits Rectangle {
             }
         }
     }
+    Tooltip { TooltipText { text: @markdown("Select this angle. The chart, the readout and the Use This Angle button follow."); } }
 }
 
 export component SweepTable inherits VerticalLayout {
     spacing: 4px;
+
+    // How wide the table is. Wider than the component: it scrolls sideways.
+    out property <length> table_width: scroller.content-width;
+
+    property <int> figures: SweepModel.columns.length;
+    // What every row spends besides the figures and the notes: the paddings, the Angle and
+    // Status columns, the gap before the notes and the gaps between.
+    property <length> fixed_width: 20px + 64px + 92px + 10px + (root.figures + 3) * 6px;
+
+    // The width the header and the rows need to show every column at its narrowest.
+    property <length> content_min_width: root.fixed_width
+        + root.figures * SweepTableMetrics.figure_min_width
+        + SweepTableMetrics.notes_min_width + SweepTableMetrics.scrollbar_width;
+
+    // One width for a figure column and one for the notes column, for the header and every row,
+    // whatever their texts: a figure takes one share of the room and the notes two, neither
+    // below its minimum.
+    property <length> shared_width: scroller.content-width - SweepTableMetrics.scrollbar_width
+        - root.fixed_width;
+    property <length> figure_width: max(
+        SweepTableMetrics.figure_min_width,
+        min(root.shared_width / (root.figures + 2),
+            (root.shared_width - SweepTableMetrics.notes_min_width) / max(root.figures, 1))
+    );
+    property <length> notes_width: max(
+        SweepTableMetrics.notes_min_width,
+        root.shared_width - root.figures * root.figure_width
+    );
 
     // Keeps the selected row inside the visible part of the list, for a row picked on the
     // chart.
@@ -111,8 +149,26 @@ export component SweepTable inherits VerticalLayout {
     }
     changed selected => { root.reveal_selected(); }
 
-    // The column titles, in the colour of their line on the chart.
+    // The header and the rows share one sideways scroll: a short or narrow dialog keeps every
+    // column reachable. The list inside scrolls up and down on its own.
+    scroller := ScrollView {
+        vertical-stretch: 1;
+        content-width: max(root.content_min_width, self.width);
+        content-height: self.height - 14px;
+
+        VerticalLayout {
+            width: scroller.content-width;
+            height: scroller.content-height;
+            spacing: 4px;
+
+    // The column titles, in the color of their line on the chart. They stand at a fixed place in
+    // a box: that way the box takes no width from them, and they can take theirs from the scroll
+    // area around it.
+    Rectangle {
+    height: 14px;
     HorizontalLayout {
+        x: 0px;
+        alignment: start;
         padding-left: 8px;
         padding-right: 12px;
         spacing: 6px;
@@ -126,8 +182,7 @@ export component SweepTable inherits VerticalLayout {
         }
         Text { width: 92px; text: "Status"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
         for column in SweepModel.columns: Text {
-            horizontal-stretch: 1;
-            min-width: 48px;
+            width: root.figure_width;
             text: column.title;
             font-size: 10px;
             font-weight: 700;
@@ -136,7 +191,8 @@ export component SweepTable inherits VerticalLayout {
             overflow: elide;
         }
         Rectangle { width: 10px; }
-        Text { horizontal-stretch: 2; text: "Notes"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+        Text { width: root.notes_width; text: "Notes"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+    }
     }
 
     // The table is one Tab stop; Up and Down choose the previous or next angle, Home and End the
@@ -148,26 +204,16 @@ export component SweepTable inherits VerticalLayout {
         accessible-description: "Up and Down choose the previous or next angle. The chart and the readout follow.";
         key-pressed(event) => {
             if event.text == Key.DownArrow {
-                if SweepModel.selected_row < SweepModel.rows.length - 1 {
-                    SweepModel.select_row(SweepModel.selected_row + 1);
-                }
+                SweepModel.step_row(1);
                 return accept;
             } else if event.text == Key.UpArrow {
-                if SweepModel.selected_row > 0 {
-                    SweepModel.select_row(SweepModel.selected_row - 1);
-                } else if SweepModel.selected_row < 0 && SweepModel.rows.length > 0 {
-                    SweepModel.select_row(0);
-                }
+                SweepModel.step_row(0);
                 return accept;
             } else if event.text == Key.Home {
-                if SweepModel.rows.length > 0 {
-                    SweepModel.select_row(0);
-                }
+                SweepModel.step_row(2);
                 return accept;
             } else if event.text == Key.End {
-                if SweepModel.rows.length > 0 {
-                    SweepModel.select_row(SweepModel.rows.length - 1);
-                }
+                SweepModel.step_row(3);
                 return accept;
             }
             return reject;
@@ -178,6 +224,8 @@ export component SweepTable inherits VerticalLayout {
             height: 100%;
             for entry[i] in SweepModel.rows: SweepTableRow {
                 item: entry;
+                figure_width: root.figure_width;
+                notes_width: root.notes_width;
                 selected: SweepModel.selected_row == i;
                 ringed: table_focus.has-focus && SweepModel.selected_row == i;
                 clicked => {
@@ -185,6 +233,8 @@ export component SweepTable inherits VerticalLayout {
                     SweepModel.select_row(i);
                 }
             }
+        }
+    }
         }
     }
 }

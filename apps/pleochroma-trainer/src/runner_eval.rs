@@ -19,40 +19,50 @@
 //! evaluation uses the pure network; GPU floating point values may vary across backends and
 //! batch shapes.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+#[path = "runner_eval_classical.rs"]
+mod classical;
+#[cfg(test)]
+use classical::classical_inputs;
+#[path = "runner_eval_identity.rs"]
+mod identity;
+pub(super) use identity::{OracleCache, OracleKey};
 
 #[path = "runner_eval_dispatch.rs"]
 mod dispatch;
 #[path = "runner_eval_inference.rs"]
 mod policy_inference;
-pub(super) use dispatch::evaluate_designs;
+pub(super) use dispatch::{evaluate_designs, evaluate_designs_with_legacy};
+#[path = "runner_eval_matched.rs"]
+mod matched;
 #[cfg(test)]
 use dispatch::reduce;
+pub(super) use matched::matched_diagnostics;
 
 #[path = "runner_eval_episode.rs"]
 mod episode;
 #[path = "runner_eval_recovery.rs"]
 mod recovery;
+#[path = "runner_eval_references.rs"]
+mod references;
 #[path = "runner_eval_work.rs"]
 mod work;
 
-use pleochroma::{geometry::stone_metrics::measure_solid, optics::materials::GemMaterial};
 use pleochroma_ai::{
     env::{
-        ContinuousTierAction, EnvExecution, GemstoneObservation, action_from_direction,
-        material_features::material_for_design,
+        ContinuousTierAction, EnvError, EnvExecution, GemstoneObservation, action_from_direction,
     },
-    inference::{InferenceConfig, score_design_at_fidelity},
+    inference::InferenceConfig,
     model::{GaussianPolicy, GemstoneSetAttentionNetwork, InferenceScratch, Prng, TrainingMode},
 };
-use pleochroma_cut_core::{
-    Design, ObjectiveWeights, ResolvedMaterial, ShapeTarget,
-    design::tier_hinges,
-    meet_preservation::PreservationPolicy,
-    optimize::{
-        ObjectiveFidelity, OptimizeConfig, OptimizeOptions, SearchHooks, optimize_design_with,
-    },
-};
+use pleochroma_cut_core::{ObjectiveWeights, ResolvedMaterial, optimize::ObjectiveFidelity};
 
 use super::{
     Algorithm, EvalCase, EvalFidelity, EvalPasses, EvalReport, ObjectiveSampling, Optics,
@@ -60,7 +70,7 @@ use super::{
     envs::{EnvKind, Target, sampled_context, sampled_source_material},
     imitation::explore_raw,
     pick_target, pool,
-    progress::{TaskGuard, TrainingProgress},
+    progress::{TaskGuard, TrainingProgress, ValidationPassProgress},
 };
 use crate::dataset::{DatasetSplit, DesignEntry};
 
@@ -76,6 +86,7 @@ pub(super) struct EvalJob<'a> {
     pub(super) inference: Option<&'a policy_inference::Client>,
     /// Optional accelerated environment, shared by the model and reference passes.
     pub(super) execution: Option<&'a Arc<EnvExecution>>,
+    pub(super) cancellation: &'a AtomicBool,
     /// The data set the entry indices refer to.
     pub(super) split: &'a DatasetSplit,
     /// Task, target selection, objective sampling, line search and step-limit override.
@@ -88,81 +99,6 @@ pub(super) struct EvalJob<'a> {
     pub(super) passes: EvalPasses,
     /// Diagnostic progress only; never part of policy or scoring decisions.
     pub(super) progress: &'a TrainingProgress,
-}
-
-/// What the cached oracle drop depends on: the validation designs, the seed that draws their
-/// targets and weights, and every setting of the run that shapes the oracle episode. The oracle
-/// does not depend on the model, so while the key is unchanged the drop is too.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) struct OracleKey {
-    entries: Vec<usize>,
-    seed: u64,
-    max_step_deg: f64,
-    mode: TrainingMode,
-    universal_spectrum: bool,
-    fixed_target: String,
-    line_search: Vec<f64>,
-    label_h_deg: Option<f64>,
-    objectives: ObjectiveSampling,
-    same_material_frac: f32,
-    #[serde(with = "super::recovery::fidelity")]
-    train_fidelity: ObjectiveFidelity,
-    validation_fidelity: EvalFidelity,
-    objective_sweep: bool,
-    #[serde(default = "cpu_environment_math")]
-    environment_math: String,
-    #[serde(default)]
-    evaluation_revision: u32,
-    #[serde(default)]
-    noise_std: Option<f32>,
-}
-
-fn cpu_environment_math() -> String {
-    "cpu-env-v1".to_owned()
-}
-
-impl OracleKey {
-    /// The key of an oracle pass over `entries` with `seed`, under the step limit `max_step_deg`
-    /// that is in effect.
-    pub(super) fn new(cfg: &RunConfig, entries: &[usize], seed: u64, max_step_deg: f64) -> Self {
-        Self {
-            entries: entries.to_vec(),
-            seed,
-            max_step_deg,
-            mode: cfg.mode,
-            universal_spectrum: cfg.universal_spectrum,
-            fixed_target: cfg.fixed_target.clone(),
-            line_search: cfg.line_search.clone(),
-            label_h_deg: cfg.label_h_deg,
-            objectives: cfg.objectives,
-            same_material_frac: cfg.same_material_frac,
-            train_fidelity: cfg.train_fidelity,
-            validation_fidelity: cfg.validation_fidelity,
-            objective_sweep: cfg.objective_sweep,
-            environment_math: cpu_environment_math(),
-            evaluation_revision: EvalReport::REVISION,
-            noise_std: (cfg.algo == Algorithm::Imitation).then_some(cfg.explore_std),
-        }
-    }
-
-    pub(super) fn with_environment(mut self, accelerated: bool) -> Self {
-        if accelerated {
-            self.environment_math = pleochroma_ai::env::CUDA_ENVIRONMENT_MATH.to_owned();
-        }
-        self
-    }
-}
-
-/// The oracle's mean score drop on the validation designs, kept for as long as its [`OracleKey`]
-/// matches.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct OracleCache {
-    pub(super) key: OracleKey,
-    pub(super) drop: Option<f32>,
-    #[serde(default)]
-    pub(super) noise_drop: Option<f32>,
-    #[serde(default)]
-    pub(super) cases: Vec<EvalCase>,
 }
 
 /// Figures of one evaluated design.
@@ -211,14 +147,21 @@ enum Pilot {
     Noise { rng: Prng, std: f32 },
     /// The finite-difference oracle.
     Oracle,
+    /// Training-style sampling for the independent, non-selection diagnostic cohort.
+    DiagnosticSample {
+        rng: Prng,
+        explore_std: Option<f32>,
+        stall_limit: usize,
+    },
 }
 
 impl Pilot {
-    fn name(&self) -> &'static str {
+    const fn name(&self) -> &'static str {
         match self {
             Self::Model => "model",
             Self::Deployment => "deployed model",
             Self::Sampled { .. } => "sampled",
+            Self::DiagnosticSample { .. } => "matched sampled",
             Self::Noise { .. } => "zero-mean noise",
             Self::Oracle => "oracle",
         }
@@ -233,6 +176,34 @@ struct CaseProgress<'a> {
 }
 
 impl CaseProgress<'_> {
+    fn begin_pass(&self, pilot: &Pilot) {
+        let key = pilot.key();
+        self.task.update_validation(|case| {
+            case.current_pass = Some(key);
+            case.passes.remove(key);
+        });
+    }
+
+    fn update_pass(&self, pilot: &Pilot, update: impl FnOnce(&mut ValidationPassProgress)) {
+        let key = pilot.key();
+        self.task.update_validation(|case| {
+            case.current_pass = Some(key);
+            update(case.passes.entry(key).or_default());
+        });
+    }
+
+    fn result_completed(&self) {
+        self.task
+            .update_validation(|case| case.result_completed = true);
+    }
+
+    fn result_published(&self) {
+        self.task.update_validation(|case| {
+            case.result_completed = true;
+            case.result_durable = true;
+        });
+    }
+
     fn stage(&self, detail: &str) {
         self.task
             .update_detail(format!("case {} entry {}: {detail}", self.case, self.entry));
@@ -247,6 +218,9 @@ struct Played {
     steps: usize,
     /// Candidates the steps and any teacher search scored (not reset/endpoint scoring).
     evaluations: usize,
+    evaluations_exact: Option<bool>,
+    attempted_scales: Option<usize>,
+    speculative_evaluations: Option<usize>,
     accepted: usize,
     rejections: std::collections::BTreeMap<String, usize>,
     action_rms_sum: f64,
@@ -258,6 +232,9 @@ struct Played {
 struct ReplayScore {
     score: f32,
     evaluations: usize,
+    evaluations_exact: Option<bool>,
+    attempted_scales: Option<usize>,
+    speculative_evaluations: Option<usize>,
     steps: usize,
     seconds: f64,
     restored_complete: bool,
@@ -269,6 +246,12 @@ struct DeploymentEndpoint {
     score: f32,
     steps: usize,
     evaluations: usize,
+    #[serde(default)]
+    evaluations_exact: Option<bool>,
+    #[serde(default)]
+    attempted_scales: Option<usize>,
+    #[serde(default)]
+    speculative_evaluations: Option<usize>,
 }
 
 fn deployment_endpoint(
@@ -291,6 +274,9 @@ fn deployment_endpoint(
         score,
         steps: played.steps,
         evaluations: played.evaluations,
+        evaluations_exact: played.evaluations_exact,
+        attempted_scales: played.attempted_scales,
+        speculative_evaluations: played.speculative_evaluations,
     })
 }
 
@@ -321,13 +307,26 @@ impl EvalJob<'_> {
             || self.inference.is_some()
             || objective_fidelity(self.fidelity) != defaults.rollout_fidelity
             || horizon != defaults.steps
-            || env.max_step_deg() != defaults.max_step_deg
+            || env.max_step_deg().partial_cmp(&defaults.max_step_deg)
+                != Some(std::cmp::Ordering::Equal)
             || self.cfg.line_search != defaults.line_search
     }
 
     fn check_execution(&self) -> Result<(), RunnerError> {
+        self.check_backend()?;
+        self.check_cancellation()
+    }
+
+    fn check_backend(&self) -> Result<(), RunnerError> {
         if let Some(execution) = self.execution {
             execution.check().map_err(RunnerError::Data)?;
+        }
+        Ok(())
+    }
+
+    fn check_cancellation(&self) -> Result<(), RunnerError> {
+        if self.cancellation.load(Ordering::Relaxed) {
+            return Err(RunnerError::Env(EnvError::Cancelled));
         }
         Ok(())
     }
@@ -370,7 +369,10 @@ impl EvalJob<'_> {
                 let free = obs.free_tier_mask();
                 explore_raw(&vec![0.0; free.len()], &free, *std, rng)
             }
-            Pilot::Sampled { rng, explore_std } => {
+            Pilot::Sampled { rng, explore_std }
+            | Pilot::DiagnosticSample {
+                rng, explore_std, ..
+            } => {
                 let free = obs.free_tier_mask();
                 match *explore_std {
                     Some(std) => explore_raw(&self.policy_mean(obs, scratch)?, &free, std, rng),
@@ -390,11 +392,9 @@ impl EvalJob<'_> {
         if let Some(inference) = self.inference {
             inference.mean(obs)
         } else if self.backend == super::CPU_LABEL {
-            Ok(self.net.forward_mean_with_scratch(
-                &obs.tier_tokens(),
-                &obs.global_token(),
-                scratch,
-            )?)
+            Ok(self
+                .net
+                .forward_observation_mean_with_scratch(obs, scratch)?)
         } else {
             Err(self.missing_inference_worker())
         }
@@ -408,10 +408,7 @@ impl EvalJob<'_> {
         if let Some(inference) = self.inference {
             inference.policy(obs)
         } else if self.backend == super::CPU_LABEL {
-            Ok(self
-                .net
-                .forward_with_scratch(&obs.tier_tokens(), &obs.global_token(), scratch)?
-                .0)
+            Ok(self.net.forward_observation_with_scratch(obs, scratch)?.0)
         } else {
             Err(self.missing_inference_worker())
         }
@@ -439,6 +436,9 @@ impl EvalJob<'_> {
         Ok(ReplayScore {
             score: env.current_score(),
             evaluations: played.evaluations,
+            evaluations_exact: played.evaluations_exact,
+            attempted_scales: played.attempted_scales,
+            speculative_evaluations: played.speculative_evaluations,
             steps: played.steps,
             seconds: played.seconds,
             restored_complete: played.restored_complete,
@@ -449,15 +449,6 @@ impl EvalJob<'_> {
     ///
     /// An environment that cannot be built produces a [`DesignResult::Failed`]; a material
     /// lookup or network failure stops the evaluation instead.
-    fn evaluate_design(
-        &self,
-        entry: usize,
-        objective_override: Option<ObjectiveWeights>,
-        progress: &CaseProgress<'_>,
-    ) -> DesignOutcome {
-        self.evaluate_design_with_recovery(entry, objective_override, progress, None, None)
-    }
-
     fn evaluate_design_with_recovery(
         &self,
         entry: usize,
@@ -479,68 +470,16 @@ impl EvalJob<'_> {
             objective_override.unwrap_or_else(|| draw_weights(self.cfg.objectives, salted));
         let mut case = new_case(item, target.as_ref(), weights, salted)?;
         let references = references.or(journal);
-        let baseline: Option<pleochroma_ai::env::recovery::EpisodeSnapshot> = journal
-            .map(|journal| journal.load("baseline"))
-            .transpose()?
-            .flatten();
-        let baseline = match baseline {
-            Some(saved) => Some(saved),
-            None => references
-                .map(|journal| journal.load("baseline"))
-                .transpose()?
-                .flatten(),
+        let Some(mut env) = self.validation_env(
+            item,
+            (target.as_ref(), weights, salted),
+            &mut case,
+            progress,
+            (journal, references),
+        )?
+        else {
+            return Ok(DesignResult::Failed(case));
         };
-        progress.stage(if baseline.is_some() {
-            "restore validation baseline without optical rescoring"
-        } else {
-            "build environment and score baseline on selected physics backend"
-        });
-        let result = if let Some(saved) = &baseline {
-            super::envs::build_eval_env_from_episode(
-                self.cfg,
-                &item.design,
-                target.as_ref(),
-                weights,
-                salted,
-                item.authored_material.as_ref(),
-                saved,
-                (objective_fidelity(self.fidelity), self.execution),
-            )
-        } else {
-            build_env(
-                self.cfg,
-                &item.design,
-                target.as_ref(),
-                weights,
-                (Some(objective_fidelity(self.fidelity)), self.execution),
-                salted,
-                item.authored_material.as_ref(),
-            )
-        };
-        self.check_execution()?;
-        let mut env = match result {
-            Ok(env) => env,
-            Err(e) => {
-                if baseline.is_some() {
-                    // A stale/corrupt recovery record is an error, not a failed design that
-                    // could quietly poison an otherwise valid validation cohort.
-                    return Err(e.into());
-                }
-                case.failure = Some(format!("'{}': {e}", item.title));
-                return Ok(DesignResult::Failed(case));
-            }
-        };
-        let baseline = if let Some(saved) = baseline {
-            saved
-        } else {
-            env.snapshot_episode()?
-        };
-        if let Some(journal) = journal {
-            journal.save("baseline", &baseline)?;
-        }
-        if let Some(references) = references {
-            references.save("baseline", &baseline)?;
-        }
         let ctx = DesignContext {
             target,
             source: env.source_material().clone(),
@@ -551,63 +490,23 @@ impl EvalJob<'_> {
 
         let model = self.play(&mut env, Pilot::Model, &mut scratch, progress, journal)?;
         let started = Instant::now();
-        let endpoint = if let Some(saved) = journal
-            .map(|j| j.load("deployment-endpoint"))
-            .transpose()?
-            .flatten()
-        {
-            saved
-        } else {
-            let config = self.deployment_config();
-            let result = if self.needs_deployment_rollout(&env, &config) {
-                let mut cfg = self.cfg.clone();
-                cfg.line_search.clone_from(&config.line_search);
-                let mut deployed = match host_deployment_env(&env, &config) {
-                    Ok(env) => env,
-                    Err(error) => {
-                        case.failure =
-                            Some(format!("'{}': deployment baseline: {error}", item.title));
-                        return Ok(DesignResult::Failed(case));
-                    }
-                };
-                let job = EvalJob {
-                    cfg: &cfg,
-                    backend: super::CPU_LABEL,
-                    execution: None,
-                    inference: None,
-                    fidelity: EvalFidelity::Fast,
-                    ..*self
-                };
-                let played = job.play(
-                    &mut deployed,
-                    Pilot::Deployment,
-                    &mut scratch,
-                    progress,
-                    journal,
-                )?;
-                progress.stage("score Full endpoints and certify the deployed design");
-                deployment_endpoint(&deployed, &played, config.report_fidelity)
-            } else {
-                progress.stage("score Full endpoints and certify the deployed design");
-                deployment_endpoint(&env, &model, config.report_fidelity)
-            };
-            match result {
-                Ok(endpoint) => {
-                    if let Some(journal) = journal {
-                        journal.save("deployment-endpoint", &endpoint)?;
-                    }
-                    endpoint
-                }
-                Err(error) => {
-                    case.failure = Some(format!("'{}': deployment endpoint: {error}", item.title));
-                    return Ok(DesignResult::Failed(case));
-                }
-            }
+        let Some(endpoint) = self.case_deployment_endpoint(
+            &env,
+            (&model, &mut case),
+            &mut scratch,
+            progress,
+            journal,
+        )?
+        else {
+            return Ok(DesignResult::Failed(case));
         };
         case.deployment_base_score = Some(endpoint.base);
         case.deployed_score = Some(endpoint.score);
         case.deployment_steps = Some(endpoint.steps);
         case.deployment_evaluations = Some(endpoint.evaluations);
+        case.deployment_evaluations_exact = endpoint.evaluations_exact;
+        case.deployment_attempted_scales = endpoint.attempted_scales;
+        case.deployment_speculative_evaluations = endpoint.speculative_evaluations;
         let endpoint_seconds = started.elapsed().as_secs_f64();
         let final_optics = Optics::from_global(&model.obs.global);
         let (base_score, final_score, base, fin) = (
@@ -617,7 +516,7 @@ impl EvalJob<'_> {
             final_optics,
         );
         let mut figures = DesignFigures {
-            case: case.clone(),
+            case,
             base_score,
             final_score,
             base,
@@ -627,11 +526,14 @@ impl EvalJob<'_> {
             model_evaluations: model.evaluations,
             model_steps: model.steps,
         };
-        figures.case.model_seconds = Some(model.seconds as f32);
+        figures.case.model_seconds = Some(pleochroma::cast::f64_to_f32(model.seconds));
+        figures.case.evaluations_exact = model.evaluations_exact;
+        figures.case.attempted_scales = model.attempted_scales;
+        figures.case.speculative_evaluations = model.speculative_evaluations;
         figures.case.accepted_steps = model.accepted;
         figures.case.rejections = model.rejections;
         figures.case.mean_action_rms_deg =
-            (model.steps > 0).then(|| model.action_rms_sum / model.steps as f64);
+            (model.steps > 0).then_some(model.action_rms_sum / model.steps as f64);
 
         let reference_seconds = self.reference_passes(
             &mut env,
@@ -648,221 +550,19 @@ impl EvalJob<'_> {
         figures.case.evaluations = figures.model_evaluations;
         figures.case.steps = figures.model_steps;
         // Keep model throughput separate from the optional comparator's CPU time.
-        figures.case.elapsed_seconds =
-            Some((model.seconds + endpoint_seconds + reference_seconds) as f32);
+        figures.case.elapsed_seconds = Some(pleochroma::cast::f64_to_f32(
+            model.seconds + endpoint_seconds + reference_seconds,
+        ));
         if let Some(budget) = self.cfg.classical_budget {
             progress.stage("classical optimizer comparison on CPU");
             self.classical_comparison(item, &ctx, budget, &mut figures.case);
         }
         Ok(DesignResult::Figures(figures))
     }
-
-    /// Every reference starts from the model pass's identical stone, material and objective.
-    fn reference_passes(
-        &self,
-        env: &mut EnvKind,
-        salted: u64,
-        scratch: &mut InferenceScratch,
-        progress: &CaseProgress<'_>,
-        figures: &mut DesignFigures,
-        journals: (
-            Option<&recovery::CaseJournal>,
-            Option<&recovery::CaseJournal>,
-        ),
-    ) -> Result<f64, RunnerError> {
-        let mut seconds = 0.0;
-        if self.passes.sampled {
-            let pilot = Pilot::Sampled {
-                rng: Prng::new(salted),
-                explore_std: self.explore_std(),
-            };
-            let replay = self.replay(env, pilot, scratch, progress, journals.0)?;
-            seconds += replay.seconds;
-            figures.sampled_final_score = Some(replay.score);
-            figures.case.sampled_final_score = Some(replay.score);
-        }
-        if self.passes.noise {
-            let pilot = Pilot::Noise {
-                rng: Prng::new(salted),
-                std: self.cfg.explore_std,
-            };
-            let replay = self.replay(env, pilot, scratch, progress, journals.1)?;
-            seconds += replay.seconds;
-            figures.case.noise_final_score = Some(replay.score);
-            figures.case.noise_reference_cached = replay.restored_complete;
-        }
-        if self.passes.oracle {
-            let replay = self.replay(env, Pilot::Oracle, scratch, progress, journals.1)?;
-            seconds += replay.seconds;
-            figures.oracle_final_score = Some(replay.score);
-            figures.case.oracle_final_score = Some(replay.score);
-            figures.case.oracle_evaluations = Some(replay.evaluations);
-            figures.case.oracle_steps = Some(replay.steps);
-            figures.case.oracle_seconds = Some(replay.seconds as f32);
-            figures.case.oracle_reference_cached = replay.restored_complete;
-        }
-        figures.case.references_cached =
-            figures.case.noise_reference_cached || figures.case.oracle_reference_cached;
-        Ok(seconds)
-    }
-
-    /// Runs the core optimizer in the episode's material, weights, lighting and shape context.
-    ///
-    /// The core search keeps a baseline-sized material and chooses its own scoring stages.
-    /// Endpoint scores below use the AI scorer with each candidate's actual size instead.
-    fn classical_comparison(
-        &self,
-        item: &DesignEntry,
-        ctx: &DesignContext,
-        budget: usize,
-        case: &mut EvalCase,
-    ) {
-        let salted = ctx.context_seed;
-        let weights = ctx.weights;
-        let (shape_target, lighting) = sampled_context(salted);
-        let started = Instant::now();
-        case.classical_context = Some(
-            "Core Fast search with a Full final gate; material orientation and absorption scale \
-             are prepared at the baseline width. Reported endpoints use the AI scorer at the \
-             requested evaluation fidelity with each endpoint's own width."
-                .to_owned(),
-        );
-        let material = if let Some(target) = &ctx.target {
-            target.material.clone()
-        } else {
-            ctx.source.clone()
-        };
-        let (prepared, options) =
-            match classical_inputs(&item.design, &material.gem, shape_target, self.cfg.mode) {
-                Ok(inputs) => inputs,
-                Err(error) => {
-                    case.classical_failure = Some(error);
-                    case.classical_seconds = Some(started.elapsed().as_secs_f32());
-                    return;
-                }
-            };
-        let optimizer_config = OptimizeConfig {
-            weights,
-            seed: salted,
-            max_evaluations: budget,
-            polish_start_step_deg: None,
-            lighting,
-            ..OptimizeConfig::default()
-        };
-        match optimize_design_with(
-            &item.design,
-            &prepared,
-            &optimizer_config,
-            &options,
-            &SearchHooks::default(),
-        ) {
-            Ok(result) => {
-                let report_fidelity = objective_fidelity(self.fidelity);
-                let baseline = score_design_at_fidelity(
-                    &item.design,
-                    &material.gem,
-                    &weights,
-                    report_fidelity,
-                    lighting,
-                    shape_target,
-                )
-                .map_err(|error| error.to_string());
-                let candidate =
-                    if result.outcome.changes.is_empty() && result.mast_changes.is_empty() {
-                        Ok(item.design.clone())
-                    } else {
-                        pleochroma_cut_core::optimize::materialize_outcome(
-                            &item.design,
-                            &result.outcome,
-                        )
-                        .map(|(design, _, _)| design)
-                        .map_err(|error| error.to_string())
-                    };
-                match (baseline, candidate) {
-                    (Ok(baseline), Ok(design)) => match score_design_at_fidelity(
-                        &design,
-                        &material.gem,
-                        &weights,
-                        report_fidelity,
-                        lighting,
-                        shape_target,
-                    ) {
-                        Ok(final_score) => {
-                            case.classical_base_score = Some(baseline.score);
-                            case.classical_final_score = Some(final_score.score);
-                        }
-                        Err(error) => case.classical_failure = Some(error.to_string()),
-                    },
-                    (Err(error), _) | (_, Err(error)) => case.classical_failure = Some(error),
-                }
-                case.classical_evaluations = result.outcome.evaluations;
-            }
-            Err(error) => case.classical_failure = Some(error.to_string()),
-        }
-        case.classical_seconds = Some(started.elapsed().as_secs_f32());
-    }
 }
 
-/// Keep the exact case (including its measured probe scale) while rebuilding the base stone
-/// under the same host geometry, optics and horizon used by checkpoint inference.
-fn host_deployment_env(
-    source: &EnvKind,
-    defaults: &InferenceConfig,
-) -> Result<EnvKind, RunnerError> {
-    use pleochroma_ai::env::{OptimizerEnv, OptimizerEnvConfig, RetargetEnv, RetargetEnvConfig};
-    Ok(match source {
-        EnvKind::Optimizer(env) => EnvKind::Optimizer(Box::new(OptimizerEnv::new(
-            env.base_design().clone(),
-            OptimizerEnvConfig {
-                max_steps: defaults.steps,
-                max_step_deg: defaults.max_step_deg,
-                fidelity: defaults.rollout_fidelity,
-                ..env.config().clone()
-            },
-        )?)),
-        EnvKind::Retarget(env) => EnvKind::Retarget(Box::new(RetargetEnv::new(
-            env.base_design().clone(),
-            RetargetEnvConfig {
-                max_steps: defaults.steps,
-                max_step_deg: defaults.max_step_deg,
-                fidelity: defaults.rollout_fidelity,
-                ..env.config().clone()
-            },
-        )?)),
-    })
-}
-
-/// The core optimizer accepts a resolved material, not design orientation or size overrides.
-///
-/// Its API keeps this material constant during search. Preserve the raw material separately
-/// for `score_design_at_fidelity`, which applies each endpoint's own measured width.
-fn classical_inputs(
-    design: &Design,
-    material: &GemMaterial,
-    shape_target: Option<ShapeTarget>,
-    mode: TrainingMode,
-) -> Result<(GemMaterial, OptimizeOptions), String> {
-    let solved = design.solve().map_err(|error| error.to_string())?;
-    let planes = design.planes_from_solved(&solved);
-    let width = measure_solid(&planes).map(|metrics| metrics.width_axis);
-    let options = OptimizeOptions {
-        vary_anchored: true,
-        anchor_hinges: tier_hinges(design, &solved)
-            .into_iter()
-            .map(|(index, hinge)| (index, hinge.point))
-            .collect(),
-        shape_target,
-        preservation_policy: if mode == TrainingMode::Retarget {
-            PreservationPolicy::RETARGET
-        } else {
-            PreservationPolicy::OPTIMIZE
-        },
-        min_girdle_fraction: Some(0.5),
-        min_girdle_thinnest_fraction: Some(0.5),
-        ..OptimizeOptions::default()
-    };
-    Ok((material_for_design(design, material, width), options))
-}
+#[path = "runner_eval_baseline.rs"]
+mod baseline;
 
 /// The report row of `item` before it is played: which material, objective and context it
 /// draws.
@@ -884,7 +584,7 @@ fn new_case(
         seed: salted,
         material_augmentation: augmentation,
         physical_size_mm: item.design.girdle_diameter_mm,
-        physical_size_augmented: item.physical_size_augmented,
+        physical_size_augmented: item.physical_size_augmented.into(),
         target_augmentation: target
             .map_or_else(|| "none".to_owned(), |target| target.augmentation.clone()),
         lighting: format!("{lighting:?}"),

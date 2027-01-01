@@ -7,9 +7,11 @@
 //! `pmset -g assertions`. The firewall state comes from `socketfilterfw`, read-only. macOS has
 //! no public/private network profile, so that answer is always unknown.
 
-use super::common::{
-    COMMAND_TIMEOUT, ChildGuard, FirewallState, NetworkProfile, macos_block_all,
-    parse_macos_app_blocked, parse_macos_global_state, run_bounded, spawn_resident,
+use super::{
+    common::{
+        COMMAND_TIMEOUT, ChildGuard, FirewallState, NetworkProfile, run_bounded, spawn_resident,
+    },
+    firewall_text::{macos_block_all, parse_macos_app_blocked, parse_macos_global_state},
 };
 
 const SOCKETFILTERFW: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";

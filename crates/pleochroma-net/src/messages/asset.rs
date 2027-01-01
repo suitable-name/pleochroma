@@ -53,6 +53,7 @@ pub struct AssetHeader {
 
 /// Why an asset payload could not be read.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AssetError {
     /// The header declared more than [`MAX_ASSET_LEN`] bytes (refused before reading).
     TooLarge {
@@ -188,14 +189,7 @@ pub fn write_asset_message_with_hash<W: std::io::Write>(
     bytes: &[u8],
     hash: &ContentHash,
 ) -> Result<(), super::NetError> {
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-    if len > MAX_ASSET_LEN {
-        return Err(framing::FramingError::FrameTooLarge {
-            len,
-            max: MAX_ASSET_LEN,
-        }
-        .into());
-    }
+    let len = framing::checked_frame_len(bytes.len(), MAX_ASSET_LEN)?;
     let header = AssetHeader {
         content_hash: *hash,
         len,
@@ -208,6 +202,17 @@ pub fn write_asset_message_with_hash<W: std::io::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// an asset error exposes its cause, and the hash spelling is the shared hex fold.
+    #[test]
+    fn an_asset_error_names_its_cause_and_the_hash_hex_is_the_shared_fold() {
+        use std::error::Error;
+        let cause = AssetError::Framing(framing::FramingError::TruncatedFrame);
+        assert!(cause.source().is_some());
+        assert!(AssetError::HashMismatch.source().is_none());
+        let hash = content_hash(b"abc");
+        assert_eq!(hash_hex(&hash), crate::hex::encode(&hash));
+    }
 
     #[test]
     fn content_hash_is_sha256_and_hex_is_64_lowercase_chars() {
@@ -298,5 +303,23 @@ mod tests {
         };
         assert_eq!(header.content_hash, content_hash(&bytes));
         assert_eq!(read_asset_payload(&mut cursor, &header).unwrap(), bytes);
+    }
+
+    /// the writer for a known hash puts that hash on the wire as given; a marker hash
+    /// that differs from `content_hash(bytes)` shows the bytes were not hashed again.
+    #[cfg(feature = "render")]
+    #[test]
+    fn the_known_hash_writer_carries_the_given_hash_without_rehashing() {
+        let bytes = b"hdr bytes".to_vec();
+        let marker = [0xA5u8; 32];
+        assert_ne!(marker, content_hash(&bytes));
+        let mut wire = Vec::new();
+        write_asset_message_with_hash(&mut wire, &bytes, &marker).unwrap();
+        let msg: super::super::ClientMessage =
+            super::super::read_message(&mut std::io::Cursor::new(wire)).unwrap();
+        let super::super::ClientMessage::Asset(header) = msg else {
+            panic!("expected ClientMessage::Asset, got {msg:?}");
+        };
+        assert_eq!(header.content_hash, marker);
     }
 }

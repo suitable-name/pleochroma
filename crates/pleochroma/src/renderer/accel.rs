@@ -2,7 +2,7 @@
 //!
 //! The default is everything off, so the render matches one without them.
 
-use super::{accel_beam::BeamSettings, adaptive::AdaptiveSettings};
+use super::adaptive::AdaptiveSettings;
 
 /// Optional render accelerations; the default is everything off.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -16,15 +16,13 @@ pub struct RenderAccel {
     pub adaptive: Option<AdaptiveSettings>,
     /// Path cache; `None` traces every stone sample in full.
     pub path_cache: Option<PathCacheSettings>,
-    /// Beam tracing of faceted stones; `None` renders as before (beam guide §14.2).
-    pub beam: Option<BeamSettings>,
 }
 
 impl RenderAccel {
     /// `true` when no acceleration is on, so the render is exactly the render without them.
     #[must_use]
     pub const fn is_off(&self) -> bool {
-        self.adaptive.is_none() && self.path_cache.is_none() && self.beam.is_none()
+        self.adaptive.is_none() && self.path_cache.is_none()
     }
 }
 

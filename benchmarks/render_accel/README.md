@@ -1,13 +1,8 @@
 # Render-acceleration benchmark
 
 This folder holds the benchmark that decides how far the render accelerations may go: adaptive
-sampling, the path cache and beam tracing. The owner runs it; nothing here is run by the build or
+sampling and the path cache. The owner runs it; nothing here is run by the build or
 by the tests.
-
-Beam tracing is retired and is an optional build feature (`beam`). The beam and engine-matrix
-rows need a CLI built with it: `cargo build -p pleochroma-cli --features beam`. The command
-`bash scripts/bench_render_accel.sh --with-beam` builds one into `target/beam`. `run.sh` and
-`run.ps1` stop with a message when the CLI they are given has no beam tracer.
 
 Adaptive sampling is an optional build feature too (`adaptive-sampling`). The adaptive rows
 (`-Adaptive` / `--adaptive`) need a CLI built with it: `cargo build -p pleochroma-cli --features
@@ -65,10 +60,7 @@ PowerShell:
 .\run.ps1 -Cli C:\tools\pleochroma-cli.exe -OutDir D:\bench
 .\run.ps1 -RenderArgs '--local','gpu'        # extra flags for every render
 .\run.ps1 -Adaptive                          # also step 2, the adaptive runs (needs a CLI built with adaptive-sampling)
-.\run.ps1 -Beam                              # also the beam step (needs a CLI built with the beam feature)
-.\run.ps1 -EngineMatrix                      # the beam step on CPU, GPU and hybrid (implies -Beam)
-.\run.ps1 -Beam -BeamArgs '--beam-residual-min-spp','64'   # extra flags for the beam runs only
-.\run.ps1 -EngineMatrix -DryRun              # print the render commands, run nothing
+.\run.ps1 -Adaptive -DryRun                 # print the render commands, run nothing
 ```
 
 bash (needs bash 4 or newer and `jq`):
@@ -80,19 +72,14 @@ bash (needs bash 4 or newer and `jq`):
 ./run.sh --render-arg --local --render-arg gpu
 ./run.sh --adaptive
 ./run.sh --adaptive --path-cache
-./run.sh --beam
-./run.sh --engine-matrix
-./run.sh --beam --beam-arg --beam-residual-min-spp --beam-arg 64
-./run.sh --engine-matrix --dry-run
+./run.sh --adaptive --dry-run
 ```
 
 The CLI is `pleochroma-cli` on the PATH unless you pass it. The output folder is `out/` next to the
 script unless you pass one. The scripts start no build, and they delete and recreate the folder of
 each scene they run (`out/<scene id>/`). For `-Adaptive` / `--adaptive` the CLI must come from a
 build with the `adaptive-sampling` feature, and the scripts stop with a message before any render
-when it has none. For `-Beam` / `--beam` and `-EngineMatrix` /
-`--engine-matrix` the CLI must come from a build with the `beam` feature; without a beam tracer
-the scripts stop with a message before any render.
+when it has none.
 
 Run it on a quiet machine. The reference renders at 16k samples (32k for `s1_glints`, whose glints
 need the extra samples for a usable reference; 32768 is the most a render allows) are hours of work, and the 8K scene is
@@ -102,9 +89,8 @@ busy are provisional.
 ## What the scripts do
 
 Every render runs the CLI's own estimator, exit collection, the estimator of the apps. The
-yardsticks (REF, REF2 and the baselines) are exit-collection renders. The path-cache and beam rows
-render branching through their own flags (`--path-cache`, `--persist-cache` and the `--beam*` flags
-need it).
+yardsticks (REF, REF2 and the baselines) are exit-collection renders. The path-cache rows
+render branching through their own flags (`--path-cache` and `--persist-cache` need it).
 
 Per scene (stills; a tilt scene does the same for each frame and reports the worst frame):
 
@@ -133,7 +119,7 @@ Per scene (stills; a tilt scene does the same for each frame and reports the wor
    feature (it has the adaptive flags; the scripts stop with a message when it has none). Check
    that `render --help` takes `--target-noise` as
    a fraction (0.01 = 1 percent) before relying on the relative results. The adaptive runs come
-   right after the baseline, before the path-cache and beam runs, which may each take up to ten
+   right after the baseline, before the path-cache runs, which may each take up to ten
    times as long.
 5. **Path-cache runs (bash only, with `--path-cache`).** The scene at the adaptive cap with
    `--path-cache`, and with `--adaptive` too one adaptive run per metric (relative 0.01, absolute
@@ -147,64 +133,17 @@ Per scene (stills; a tilt scene does the same for each frame and reports the wor
    path again, for example `Path cache: about 1.2 GB, 31.0 % of samples traced again, in video
    memory`. A run whose cache was off is a plain render, and `results.json` marks it with `stats.used: false`. The cache
    plans its memory with the free video memory in `PLEOCHROMA_CACHE_VRAM_GB` (gigabytes); without
-   it the cache can only use system RAM. Like a beam run, a path-cache run is stopped after
+   it the cache can only use system RAM. A path-cache run is stopped after
    10 x the baseline's seconds + 120 s and recorded as `timed_out`. Path-cache runs also run with
    `--verbose` and a `RUST_LOG` that enables the cache's debug lines (lower-case `path cache: ...`);
    the status parsed into `stats` is still only the `note: Path cache` line.
-
-6. **Beam runs (only with `-Beam` / `--beam`).** The scene at the adaptive cap with `--beam` (beam
-   tracing plus the adaptive residual, whose defaults the benchmark leaves alone: residual minimum
-   64 spp, region mode end-intersection, batch of 256 tiles), after the same fixed-spp baseline as
-   step 4, compared with REF2 and judged by the same rule. It needs a CLI built with the `beam`
-   feature (without it `--beam` is an unknown flag, and the script stops with a message); the
-   build then has `--beam` on `render` / `tilt-video`. `-BeamArgs` / `--beam-arg` adds flags to
-   the beam runs only, for example `--beam-residual-min-spp 64`, `--beam-batch-tiles 64`,
-   `--beam-region-mode end-intersection|per-node` or `--beam-nodes N` (a multiple of 8 from 8 to 256; see `render
-   --help`). Beams replace the path cache: where beams apply the cache is not used, and the
-   cache still serves a stone the beams cannot. `--keep-beams` (store the beams for re-renders)
-   is not part of the benchmark: it changes a re-render, not the first picture.
-   Every render's CLI output is kept as `<scene>/<run>.log`; the `note:` lines of a beam run
-   (the `Beams: N leaves, X % residual` line, and the notes that say why beams were refused, or
-   that a stone fell back to the path tracer) are copied into `results.json` as `stats`. The
-   other beam counters (beams, fragments, drops by reason, depth) are debug lines of the
-   renderer, one per batch: they reach the log only with `--verbose` (put it in `-RenderArgs` /
-   `--render-arg`; the default filter is `warn,pleochroma::beam=debug`, and `RUST_LOG` changes
-   it). Without `--verbose` the log holds the progress and `note:` lines only.
-   `run.sh` adds `--verbose` to every beam run and stops a beam run after 10 x the baseline's
-   seconds + 120 s (recorded as `timed_out`, the scene goes on). A row whose notes include `Beam
-   tracing off` is recorded with `declined: true` and the beam tables have a `declined` column: its
-   picture is a plain render and its seconds over the baseline's are the price of asking, so
-   `scripts/bench_render_accel.sh` prints "beams declined" for it instead of a beam speed-up.
-7. **Engine matrix (only with `-EngineMatrix` / `--engine-matrix`, implies `-Beam`).** The beam
-   render again with `--compute local` and `--local cpu`, `--local gpu` and `--local cpu+gpu`
-   (the hybrid), each next to a fixed-spp render of the same cap on the same engines, so the
-   speed-up is beam seconds against baseline seconds on the same hardware. Do not put `--local` or
-   `--compute` in `-RenderArgs` / `--render-arg` with it. The GPU rows need a build with the `gpu`
-   feature and a usable adapter; without one the CLI says so and renders on the processor, and
-   the row is then a second CPU row. A table of the rows is printed at the end. The matrix also
-   needs the CLI with the `beam` feature (add `gpu` for the GPU rows).
-8. **Dry run (`-DryRun` / `--dry-run`).** Prints the render commands of every scene, in the order a
+   Every render's CLI output is kept as `<scene>/<run>.log`.
+6. **Dry run (`-DryRun` / `--dry-run`).** Prints the render commands of every scene, in the order a
    real run issues them, and renders, writes and deletes nothing; it does not need the CLI.
 
-**Reading the beam rows.** The beam rows exist only for a CLI built with the `beam` feature;
-`bash scripts/bench_render_accel.sh --with-beam` builds one into `target/beam`. A beam row is
-judged exactly like the adaptive rows: its `figures` (against REF2) must satisfy the selection
-rule below with the scene's `baseline` as the yardstick, so `passes: true` says the beam picture is as close to the references as the fixed-spp render at
-the same cap. The speed is in `seconds`: for the default row compare it with the baseline's
-`seconds`; for a matrix row (`cpu`, `gpu`, `hybrid`) compare it with that row's own
-`engine_baseline` (speed-up = baseline seconds / beam seconds on the same engines). `stats`
-says what the beams did: `leaves` (the pieces of the stone drawn from beams) and `residual_pct`
-(the share of samples left to ordinary tracing) come from the `Beams: N leaves, X % residual`
-note, and a `notes` entry such as `Beam tracing off: the material rounds its edges` means the
-row did not use beams at all, so its time is a baseline time and must not be read as a beam
-result. A `Beam tracing renders on this computer` note on a row that was meant to use a remote
-worker means no worker took part. The `s5_opal` scene (a scattering material) is expected to
-carry the `Beam tracing off: the material scatters light` note; it is the fallback check.
-
 **The s6 8K scene.** Its adaptive cap equals its reference count (32768), so the baseline is a
-third 32k render and every beam row is another one: with `-EngineMatrix` that is eight 8K renders
-at 32k samples on top of the two references (and `--beam` keeps the leaf cache of an 8K picture in
-memory, up to the cache bound). Run `s6_8k` on its own (`--scene s6_8k`), on a quiet
+third 32k render and every adaptive or path-cache row is another 8K render at up to 32k samples,
+on top of the two references. Run `s6_8k` on its own (`--scene s6_8k`), on a quiet
 machine, and treat its rows as the end-to-end case rather than a quick check. The other scenes
 are small enough to run together.
 
@@ -225,12 +164,7 @@ are small enough to run together.
       "adaptive": [ { "metric": "relative", "target": 0.01, "passes": true, "figures": {...} }, ... ],
       "path_cache": [ { "mode": "fixed", "passes": true, "timed_out": false, "figures": {..., "seconds": 240},
                         "stats": { "cache_line": "Path cache: about 6.7 GB, in video memory", "used": true } },
-                      { "mode": "adaptive_relative_0.01", ... }, { "mode": "adaptive_absolute_1", ... } ],
-      "beam": [ { "mode": "fixed", "engine": "default", "passes": true, "figures": {..., "seconds": 812},
-                  "engine_baseline": null,
-                  "stats": { "beams_line": "note: Beams: 142000 leaves, 0.8 % residual", "leaves": 142000,
-                             "residual_pct": 0.8, "notes": ["note: ..."] } },
-                { "mode": "gpu", "engine": "gpu", ..., "engine_baseline": { ...figures, "seconds": ... } } ]
+                      { "mode": "adaptive_relative_0.01", ... }, { "mode": "adaptive_absolute_1", ... } ]
     }
   ],
   "selection": { "relative": { "loosest_target": 0.01, "samples_saving": { "s1_glints": 0.62, ... } }, "absolute": {...} }

@@ -1,228 +1,48 @@
-import { DiagramItem, AngleItem, FileItem, DiagramDetailData, OpticalMetricsData, LightingPresetItem, WorkerItem, PreviewThumbnails, PerformanceFilterRow, EditorTierItem, OptimizeResultRow, OptimizeToneSwatches, GearRemapRow } from "types.slint";
+import { CloseQuestion } from "types.slint";
 import { Theme } from "theme.slint";
 import { HeaderToolbar } from "components/header.slint";
-import { DiagramListView, CollapsedLibraryRail } from "components/diagram_list.slint";
-import { DetailHeaderView } from "components/detail_header.slint";
-import { CuttingTableView } from "components/cutting_table.slint";
-import { AttachmentsView } from "components/attachments_view.slint";
-import { Toast } from "components/toast.slint";
-import { CompareWindow } from "compare_window.slint";
-import { CompareModel, CompareMetricRow } from "models/compare.slint";
-import { PathsWindow } from "paths_window.slint";
-import { PathsModel, PathsBadge, PathsChip, PathsWeaknessRow, PathsCard, PathsBaseTile, PathsPictures, PathsTriedRow, PathsFigureRow, PathsFigureGroup, PathsRegionSplit, PathsRegionBar, PathsSheetRow, PathsStepRow } from "models/paths.slint";
-import { MaterialReferenceWindow, MaterialReferenceModel, RefRow, RefChip, RefHeader, RefTick, RefGuide, RefHover, CurveSeries, BandRow, ColorRow, VariantRow, DataRow } from "material_reference_window.slint";
-import { RoughPlannerWindow } from "rough_planner_window.slint";
-import { LocateWindow } from "locate_window.slint";
-import { RigWindow, RigViewRow } from "rig_window.slint";
-import { RoughColourWindow, ImportSlot, ViewRow, ZoneListRow, ParamEditRow, ChipItem, LegendRow } from "rough_colour_window.slint";
-import { CanvasMarker, CanvasPath, PhotoSlot, ReportRow } from "components/locate/photo_canvas.slint";
-// Every import below that no code here uses is re-exported in the `export { ... }` block.
-import { RetargetRowItem } from "components/retarget_dialog.slint";
+import { MessageStack } from "components/message_stack.slint";
+import { MessageModel } from "models/messages.slint";
+import { KeyboardSurface } from "@pleochroma-kit/components/kit/keyboard.slint";
 import { UndoRedoLabels } from "components/editor_command_bar.slint";
 import { GuideOverlayLayer } from "components/guide_panel.slint";
 import { GlobalDialogsOverlay } from "components/app/global_dialogs.slint";
+import { FloatingPanels } from "components/app/floating_panels.slint";
 import { WindowQuestionDialogs } from "components/app/window_dialogs.slint";
 import { WindowState } from "components/app/window_state.slint";
 import { ShortcutScope } from "components/app/shortcut_scope.slint";
-import { Tab3dContent } from "components/app/tab_3d_content.slint";
+import { WorkspacePane } from "components/app/workspace_pane.slint";
 
-import { SolidPreviewModel } from "models/solid_preview.slint";
-import { ManipulateModel } from "models/manipulate.slint";
-import { ActivityModel, ActivityItem } from "models/activity.slint";
-import { OpticalModel } from "models/optical.slint";
-import { ViewportModel } from "models/viewport.slint";
-import { PhysicscolorModel, PhysicsRow, PhysicsAddOption, PhysicsTreatment, PhysicsFermiColumn, PhysicsFermiLevel, PhysicsCheckReason, PhysicsFound } from "models/physics_color.slint";
-import { DispersionEditorModel, DispersionView } from "models/dispersion_editor.slint";
-import { CrystalAxisEditorModel } from "components/material_editor/crystal_axis_row.slint";
-import { AxisCurvesModel } from "components/material_editor/axis_curves.slint";
-import { InclusionFamiliesModel, FamilyRow } from "components/material_editor/inclusion_families.slint";
-import { StructureParamsModel } from "components/material_editor/structure_params.slint";
-import { CrystalAxisModel } from "models/crystal_axis.slint";
-import { RenderEffectsModel, SilkLine } from "models/render_effects.slint";
-import { RetargetModel, RetargetCandidateItem } from "models/retarget.slint";
-import { ExportModel } from "models/export.slint";
-import { SettingsModel } from "models/settings.slint";
+import { CommandModel } from "models/commands.slint";
+import { MenuText } from "models/menu_text.slint";
 import { ParametersModel } from "models/parameters.slint";
-import { RemoteWorkerModel, RemoteAvailabilityItem } from "models/remote_worker.slint";
-import { BatchModel } from "models/batch.slint";
-import { TiltModel, TiltVideoExportModel, TiltPosePreview } from "models/tilt.slint";
+import { PopupPlace } from "models/popup_place.slint";
+import { ExportModel } from "models/export.slint";
+import { TiltModel, TiltVideoExportModel } from "models/tilt.slint";
 import { LibraryModel } from "models/library.slint";
 import { EditorModel } from "models/editor.slint";
-import { GuideModel, GuideStepData, GuideAllow } from "models/guide.slint";
-import { TutorialsModel, TutorialRowData } from "models/tutorials.slint";
-import { BuildDesignModel } from "models/build_design.slint";
-import { ShortcutsModel, ShortcutItem } from "models/shortcuts.slint";
-import { PreferencesModel } from "models/preferences.slint";
-import { CommandPaletteModel, PaletteRow } from "models/command_palette.slint";
-import { VerdictModel, VerdictReasonData } from "models/verdict.slint";
-import { TemplateGalleryModel, TemplateCardData } from "models/templates.slint";
-import { DesignLightingModel } from "models/design_lighting.slint";
-import { HistoryModel, HistoryRowData, HistoryThumb } from "models/history.slint";
-import { VariantsModel, VariantRowData, VariantDiffRow } from "models/variants.slint";
-import { RelationModel } from "models/relation.slint";
-import { OptimizeModel, OptimizeRangeRow, OptimizeCandidateRow } from "models/optimize.slint";
-import { SliderModel, SliderSpec, SliderPreset } from "models/sliders.slint";
-import { TierTableModel } from "models/tier_table.slint";
-import { DesignSettingsModel } from "models/design_settings.slint";
-import { BodyColorEditorModel } from "models/body_color_editor.slint";
-import { ColorVariantsModel, ColorVariantRow } from "models/color_variants.slint";
-import { CuttingTableModel } from "models/cutting_table.slint";
-import { RawTextModel, RawTextDiffRow } from "models/raw_text.slint";
-import { HelpModel, HelpNavItem, HelpBlock, HelpSearchHit, GlossaryRow } from "models/help.slint";
-import { HelpWindow } from "components/help_window.slint";
-import { RoughPlanModel, RoughPlanResult, RoughPlanStoneGroup, RoughMetric, RoughCutRow, SavedRoughPlanRow, RoughStoneRow, RoughFinding } from "models/rough_plan.slint";
-import { SweepModel, SweepCellItem, SweepRowItem, SweepColumnItem, SweepPathItem, SweepLegendItem } from "models/sweep.slint";
-import { BaselineModel, BaselineCell } from "models/baseline.slint";
-import { TrialsModel, TrialRow, TrialCellItem, TrialFigureGroup, TrialFigureRow } from "models/trials.slint";
-import { TuneModel, TuneTierRow, TuneBand, TuneMetricRow } from "models/tune.slint";
-import { CuttingModeModel, CmChip, CmWheelMark, CmWheelScale, CmScheduleRow } from "models/cutting_mode.slint";
+import { GuideModel } from "models/guide.slint";
+import { TutorialsModel } from "models/tutorials.slint";
+import { CommandPaletteModel } from "models/command_palette.slint";
+import { CuttingModeModel } from "models/cutting_mode.slint";
 import { CuttingModeScreen } from "components/cutting_mode/cutting_mode_screen.slint";
-import { RenderJobsModel, RenderJobRow } from "models/render_jobs.slint";
-import { JobEditModel } from "models/job_edit.slint";
-import { JobCopyModel, JobCopyPreview } from "models/job_copy.slint";
-import { RiRangeModel } from "models/ri_range.slint";
-import { RiFieldModel } from "models/ri_field.slint";
-import { RiChartModel, RiChartLine, RiChartTick, RiChartChip, RiChartChipRow } from "models/ri_chart.slint";
-import { TiltWindows } from "shared/tilt_windows.slint";
-import { RiBatchModel } from "models/ri_batch.slint";
-import { ExportRunModel } from "models/export_run.slint";
-import { Zoning, MaterialZoneRow } from "models/zoning.slint";
-import { ColorPatternWindow } from "color_pattern_window.slint";
-import { ColorPatternModel, PatternZoneRow, PatternParamRow, PatternHandle, PatternColorTile, PatternVariantChip, PatternTile } from "models/color_pattern.slint";
 import { UpdateModel } from "models/update.slint";
-import { RadvWorkaroundModel } from "models/radv_workaround.slint";
 import { UpdateBanner } from "components/update_banner.slint";
+import { SettingsRecoveryModel } from "models/settings_recovery.slint";
+import { SettingsRecoveryBanner } from "components/app/settings_recovery_banner.slint";
+import { LibrarySessionModel } from "models/library_session.slint";
+import { LibrarySessionBanner } from "components/app/library_session_banner.slint";
 import { ShaderCacheModel } from "models/shader_cache.slint";
 import { ShaderCacheCard } from "components/shader_cache_card.slint";
-import { SurfaceModel, SurfaceTick } from "models/surface.slint";
-import { FacetingMachineModel } from "models/faceting_machine.slint";
 
-export {
-    DiagramItem, AngleItem, FileItem, DiagramDetailData, OpticalMetricsData,
-    LightingPresetItem, WorkerItem, PerformanceFilterRow, EditorTierItem,
-    OptimizeResultRow, OptimizeToneSwatches, GearRemapRow, RetargetRowItem,
-    PhysicscolorModel, PhysicsRow, PhysicsAddOption, PhysicsTreatment,
-    PhysicsFermiColumn, PhysicsFermiLevel, PhysicsCheckReason, PhysicsFound,
-    DispersionEditorModel, DispersionView,
-    CrystalAxisEditorModel,
-    AxisCurvesModel, InclusionFamiliesModel, FamilyRow, StructureParamsModel,
-    CrystalAxisModel,
-    RenderEffectsModel, SilkLine,
-    SolidPreviewModel, ManipulateModel, OpticalModel, ViewportModel, RetargetModel, RetargetCandidateItem, ExportModel, SettingsModel,
-    // The side panel's open/tab state -- see ui/models/parameters.slint.
-    ParametersModel,
-    // The one remote-availability value (configured / reachable and render-capable).
-    RemoteAvailabilityItem,
-    RemoteWorkerModel, BatchModel, TiltModel, TiltVideoExportModel, TiltPosePreview, LibraryModel, EditorModel, UndoRedoLabels,
-    // ActivityModel: the app's background-activity/status model -- see ui/models/activity.slint.
-    ActivityModel, ActivityItem,
-    // Guidance globals: guide, keyboard shortcuts overlay, template gallery -- see each global's doc comment.
-    GuideModel, GuideStepData, GuideAllow, ShortcutsModel, ShortcutItem, TemplateGalleryModel, TemplateCardData,
-    // The tutorial browser's global and its row struct -- see ui/models/tutorials.slint.
-    TutorialsModel, TutorialRowData,
-    // Starts the "Build this design" lesson for a library design -- see ui/models/build_design.slint.
-    BuildDesignModel,
-    // A design's own remembered lighting -- see ui/models/design_lighting.slint.
-    DesignLightingModel,
-    // The History tab's global and its row structs -- see ui/models/history.slint.
-    HistoryModel, HistoryRowData, HistoryThumb,
-    // The Variants view's global and its row structs -- see ui/models/variants.slint.
-    VariantsModel, VariantRowData, VariantDiffRow,
-    // Tier relations: remove, explain, linked step series -- see ui/models/relation.slint.
-    RelationModel,
-    // The Optimize tab's global and its row structs -- see ui/models/optimize.slint.
-    OptimizeModel, OptimizeRangeRow, OptimizeCandidateRow,
-    // The sliders beside the Angle and Preform fields -- see ui/models/sliders.slint.
-    SliderModel, SliderSpec, SliderPreset,
-    // The tier table's and Tier form's number boxes -- see ui/models/tier_table.slint.
-    TierTableModel,
-    // The Design settings panel's note question -- see ui/models/design_settings.slint.
-    DesignSettingsModel,
-    // The L*C*h body-colour editor's state -- see ui/models/body_color_editor.slint.
-    BodyColorEditorModel,
-    // The material editor's Color Variants list and its row struct -- see ui/models/color_variants.slint.
-    ColorVariantsModel, ColorVariantRow,
-    // The library cutting table's keyboard cursor question -- see ui/models/cutting_table.slint.
-    CuttingTableModel,
-    // The Edit as Text dialog's global and its row struct -- see ui/models/raw_text.slint.
-    RawTextModel, RawTextDiffRow,
-    // The visual compare window and its model -- see ui/models/compare.slint.
-    CompareWindow, CompareModel, CompareMetricRow,
-    // The Design Paths window, its global and its row structs -- see ui/paths_window.slint and
-    // ui/models/paths.slint.
-    PathsWindow, PathsModel, PathsBadge, PathsChip, PathsWeaknessRow, PathsCard, PathsBaseTile,
-    PathsPictures, PathsTriedRow, PathsFigureRow, PathsFigureGroup, PathsRegionSplit,
-    PathsRegionBar, PathsSheetRow, PathsStepRow,
-    // The Material Reference window, global and row structs -- see ui/material_reference_window.slint.
-    MaterialReferenceWindow, MaterialReferenceModel, RefRow, RefChip, RefHeader, RefTick, RefGuide,
-    RefHover, CurveSeries, BandRow, ColorRow, VariantRow, DataRow,
-    // The Rough Planner window, global and its row structs -- see ui/rough_planner_window.slint.
-    RoughPlannerWindow, RoughPlanModel, RoughPlanResult, RoughPlanStoneGroup, RoughMetric, RoughCutRow, SavedRoughPlanRow, RoughStoneRow, RoughFinding,
-    // The photo-locating windows and their row structs -- see ui/locate_window.slint, ui/rig_window.slint.
-    LocateWindow, RigWindow, RigViewRow, CanvasMarker, CanvasPath, PhotoSlot, ReportRow,
-    // The Rough colour wizard window and its row structs -- see ui/rough_colour_window.slint.
-    RoughColourWindow, ImportSlot, ViewRow, ZoneListRow, ParamEditRow, ChipItem, LegendRow,
-    // The Angle Sweep dialog's global and its row structs -- see ui/models/sweep.slint.
-    SweepModel, SweepCellItem, SweepRowItem, SweepColumnItem, SweepPathItem, SweepLegendItem,
-    // The Baseline strip's global and its cell struct -- see ui/models/baseline.slint.
-    BaselineModel, BaselineCell,
-    // The Trials view's global and its row and cell structs -- see ui/models/trials.slint.
-    TrialsModel, TrialRow, TrialCellItem, TrialFigureGroup, TrialFigureRow,
-    // The Optimize tab's Tune view: its global and its row and band structs -- see ui/models/tune.slint.
-    TuneModel, TuneTierRow, TuneBand, TuneMetricRow,
-    // Cutting mode's global and its chip and wheel structs -- see ui/models/cutting_mode.slint.
-    CuttingModeModel, CmChip, CmWheelMark, CmWheelScale, CmScheduleRow,
-    // The help window and its global, with the row structs -- see ui/models/help.slint.
-    HelpWindow, HelpModel, HelpNavItem, HelpBlock, HelpSearchHit, GlossaryRow,
-    // Preferences (ui/models/preferences.slint) and the colour tokens (ui/theme.slint, the
-    // high-contrast flag is set per window from `gui::preferences`).
-    PreferencesModel, Theme,
-    // The command palette's global and its row struct -- see ui/models/command_palette.slint.
-    CommandPaletteModel, PaletteRow,
-    // The overall verdict's global and its reason row -- see ui/models/verdict.slint.
-    VerdictModel, VerdictReasonData,
-    // The render queue's global and its row struct -- see ui/models/render_jobs.slint.
-    RenderJobsModel, RenderJobRow,
-    // The Edit Job dialog and the Copy to Materials dialog -- see ui/models/job_edit.slint and
-    // ui/models/job_copy.slint.
-    JobEditModel, JobCopyModel, JobCopyPreview,
-    // The RI range chip, the Design Settings field, the RI chart and the library batch -- see
-    // ui/models/ri_range.slint, ri_field.slint, ri_chart.slint and ri_batch.slint.
-    RiRangeModel, RiFieldModel, RiChartModel, RiBatchModel,
-    RiChartLine, RiChartTick, RiChartChip, RiChartChipRow, TiltWindows,
-    // The running-export flag and the header indicator's text -- see ui/models/export_run.slint.
-    ExportRunModel,
-    // The rough color and color zoning state and the material dialog's zone row -- see ui/models/zoning.slint.
-    Zoning, MaterialZoneRow,
-    // The Color Pattern Editor window, its global and its row structs -- see ui/color_pattern_window.slint.
-    ColorPatternWindow, ColorPatternModel, PatternZoneRow, PatternParamRow, PatternHandle,
-    PatternColorTile, PatternVariantChip, PatternTile,
-    // The new-version check's state and callbacks -- see ui/models/update.slint.
-    UpdateModel,
-    // The RADV shader workaround's question, switch and restart -- see ui/models/radv_workaround.slint.
-    RadvWorkaroundModel,
-    // The startup build of the GPU shader cache -- see ui/models/shader_cache.slint.
-    ShaderCacheModel,
-    // Surface finish authoring (menu, inspector section, overlay) and the Faceting Machine preference
-    // -- see ui/models/surface.slint, ui/models/faceting_machine.slint.
-    SurfaceModel, SurfaceTick, FacetingMachineModel
-}
+export * from "exports.slint";
 
-// --- Sizing notes -----------------------------------------------------------
-// 1. No layout constraint computed in this file (or anything it pulls in) may reach
-//    `MainWindow` itself: the OS window's minimum AND maximum size derive from its content
-//    tree's constraints. A plain `Rectangle` over fixed-size children inherits their layout's
-//    maximum, which can pin the window's height. The window's whole content is therefore
-//    wrapped in a `Rectangle` with explicit `x`/`y` (see `global_shortcuts` below): an
-//    explicitly positioned child is excluded from its parent's constraint computation, and
-//    content that would overflow clips. Inside that wrapper, an overlay of fixed-size rows must
-//    not be a plain child of a viewport (`solid_viewport.slint` positions
-//    theirs with `x`/`y`), and a stack of fixed-size children uses `alignment: start`.
-// 2. Resizable sections (the Design place's viewport|panel split and its tier-table|inspector
-//    split) are sized by `SplitHandle` drags whose clamping lives in plain Slint expressions
-//    (`components/app/tab_3d_content.slint`, `editor_view.slint`); the result lands in
-//    `EditorModel.dock_width`/`inspector_height`.
-// -----------------------------------------------------------------------------
+// Sizing notes: the explicitly positioned, clipped content wrapper keeps the
+// layout constraints out of MainWindow's OS size limits. Position overlays with x/y
+// and use `alignment: start` for layouts of fixed-size rows inside the wrapper.
+// SplitHandle holds the Design splits of tab_3d_content.slint and editor_view.slint inside their
+// limits; those hosts store the chosen sizes in EditorModel.dock_width and inspector_height.
+// The inspector height that is drawn is worked out in editor_view.slint.
 export component MainWindow inherits Window {
     /// Currently loaded design's display name (bare .asc file name or catalogue title).
     /// Empty for brand-new, never-saved design. Set from native_io's Save/Open paths
@@ -246,7 +66,8 @@ export component MainWindow inherits Window {
     default-font-family: "Segoe UI";
 
     in-out property <int> active_tab: 0; // 0: Design, 1: Cutting Instructions, 2: Files & Downloads
-    callback active_tab_changed(int);
+    // `active_tab` was changed by the cutter; the property holds the place.
+    callback active_tab_changed();
     // "Hand the picture back to the editor's design": fired by "Back to <name>" in the side
     // panel (a library design or a render job's view is on the picture) and by the commands that
     // show the Design place for the editor's own design.
@@ -260,288 +81,249 @@ export component MainWindow inherits Window {
     in property <[string]> recent_native_files: [];
     callback open_recent_native_file(string);
 
-    // The window-close unsaved-changes guard: `gui::main_window`'s `on_close_requested` sets this
-    // instead of closing when `EditorModel.is_dirty` is true; `close_confirm_save` and
-    // `close_confirm_discard` then close. Cancel only resets this property
-    // (`WindowQuestionDialogs`).
-    // A close that would only lose Rough Planner work sets `close_confirm_message` to say so and
-    // `close_confirm_can_save` to false, which hides the Save button.
+    // The close question. Rust decides about closing (`gui::window_close`).
     in-out property <bool> close_confirm_open: false;
-    in-out property <string> close_confirm_message: "Closing the window will discard the current design's unsaved changes.";
-    in-out property <bool> close_confirm_can_save: true;
+    in property <CloseQuestion> close_question;
     callback close_confirm_save();
     callback close_confirm_discard();
 
-    in property <string> toast_message: "";
-    in-out property <bool> toast_visible: false;
-    in property <string> toast_type: "info";
-    in-out property <int> toast_generation: 0;
+    in-out property <string> toast_message <=> MessageModel.text;
+    in-out property <bool> toast_visible <=> MessageModel.visible;
+    in-out property <string> toast_type <=> MessageModel.kind;
 
-    // Brings the Design place forward and shows tab `tab` of the side panel (0 Tiers, 1 Stone,
-    // 2 Lighting, 3 Render): the View menu and the keyboard shortcuts (the palette does the same in
-    // Rust, `gui::commands::run`).
-    function show_parameters(tab: int) {
-        if root.params_reachable {
-            if root.active_tab != 0 {
-                root.active_tab = 0;
-                root.active_tab_changed(0);
-            }
-            ParametersModel.show_panel(tab);
-        }
-    }
-    // Whether the panel can be brought up: it lives in the Design place, and while the
-    // worked-example guide locks the view tabs it is only reachable when that place is already
-    // showing.
-    property <bool> params_reachable: root.active_tab == 0 || GuideModel.allows_view_tabs();
+    // The name of the dialog that is open, "" for none (`WindowState.open_dialog`). The command
+    // table reads it, so it must never read `CommandModel`.
+    out property <string> open_dialog: win_state.open_dialog;
+    out property <bool> question_open: win_state.question_open; // a question waits; the commands read it
 
-    // Window-derived state (layout metrics, the library's width-driven auto-collapse, which
-    // dialogs are up and the keyboard hand-back) is `win_state`, mounted below -- see
-    // `components/app/window_state.slint`.
+    // Window-derived state (layout metrics, the library's width-driven auto-collapse, which dialogs are
+    // up and the keyboard hand-back) is `win_state`, mounted below -- see `components/app/window_state.slint`.
 
     // The empty state's "Start from a library design" card bumps `library_search_pulse`
     // (after opening the library panel): the cursor goes into the library's search box.
     property <int> library_search_pulse: TutorialsModel.library_search_pulse;
     changed library_search_pulse => { header_toolbar.focus_search(); }
 
-    // Focus moves to this persistent ancestor before the outgoing tab of the side panel is
-    // removed. Slint clears focus on removal only for the removed item itself, so the old child
-    // could leave no focus behind. Done synchronously, so a timer never takes focus the user has
-    // moved.
-    property <int> panel_tab_shown: ParametersModel.panel_tab;
-    changed panel_tab_shown => {
-        if !win_state.other_overlay_open && !CommandPaletteModel.open && !EditorModel.write_confirm_open {
-            global_shortcuts.focus();
-        }
-    }
+    // For the popup menus: one that does not fit under its button opens above it.
+    property <length> win_height: root.height;
+    changed win_height => { PopupPlace.window_height = root.win_height; }
+    init => { PopupPlace.window_height = root.height; }
 
-    // The library search box took the keyboard focus (a click, Tab or Ctrl+F): what is typed
-    // filters the library list, so the list is unfolded. Only for now, like
-    // `TutorialsModel.show_library`: the saved choice is left alone, and `WindowState`'s width
-    // rule does not fold a list opened inside its band (it acts only when the rule starts or stops
-    // applying).
+    // The library search box took the keyboard: what is typed filters the library list, so the
+    // list is unfolded. The saved choice is left alone, and `WindowState`'s width rule folds the
+    // list again only when the rule starts to apply.
     function unfold_library() {
         LibraryModel.panel_collapsed = false;
     }
 
-    // --- MENU BAR ---
-    // NOTE: `MenuBar` must be a direct child of a `Window`-inheriting component, so it cannot be
-    // split out like the other blocks.
+    // The menu bar must be a direct child of a component that inherits `Window`.
     MenuBar {
         Menu {
             title: "File";
-            // Accelerator texts are labels only; the key handling is `global_shortcuts` below, kept in
-            // lock-step by hand (a `MenuItem` has no accelerator property).
+            // The key texts are labels only; `global_shortcuts` below handles the keys.
             MenuItem {
-                // Matches the command bar's File menu entry of the same label -- both
-                // start a brand-new design (discarding the current one).
                 title: "New Design... (Ctrl+N)";
-                enabled: EditorModel.enabled && GuideModel.allows_new_design();
-                activated => { EditorModel.new_dialog_open = true; }
+                enabled: CommandModel.can("file.new");
+                activated => { CommandModel.run("file.new"); }
             }
             MenuItem {
                 title: "Open... (Ctrl+O)";
-                enabled: EditorModel.enabled && GuideModel.allows_file_ops();
-                activated => { EditorModel.open_native(); }
+                enabled: CommandModel.can("file.open");
+                activated => { CommandModel.run("file.open"); }
             }
             Menu {
                 title: "Open Recent";
-                enabled: EditorModel.enabled && root.recent_native_files.length > 0 && GuideModel.allows_file_ops();
+                enabled: EditorModel.enabled && root.recent_native_files.length > 0 && GuideModel.allows_file_ops() && !win_state.question_open;
                 for path in root.recent_native_files: MenuItem {
-                    title: path;
+                    title: MenuText.title(path);
                     activated => { root.open_recent_native_file(path); }
                 }
             }
             MenuItem {
                 title: "Save (Ctrl+S)";
-                enabled: EditorModel.enabled && GuideModel.allows_file_ops();
-                activated => { EditorModel.save_native(); }
+                enabled: CommandModel.can("file.save");
+                activated => { CommandModel.run("file.save"); }
             }
             MenuItem {
                 title: "Save As... (Ctrl+Shift+S)";
-                enabled: EditorModel.enabled && GuideModel.allows_file_ops();
-                activated => { EditorModel.save_native_as(); }
+                enabled: CommandModel.can("file.save_as");
+                activated => { CommandModel.run("file.save_as"); }
             }
             MenuItem {
-                title: "Export Edited .asc";
-                enabled: EditorModel.enabled && GuideModel.allows_file_ops();
-                activated => { EditorModel.export_asc(); }
+                title: "Export Edited .asc...";
+                enabled: CommandModel.can("file.export_asc");
+                activated => { CommandModel.run("file.export_asc"); }
             }
             MenuItem {
-                title: "Copy Cutting Schedule";
-                enabled: EditorModel.enabled && EditorModel.has_design && EditorModel.cutting_rows.length > 0;
-                activated => { CuttingTableModel.copy_rows(EditorModel.cutting_rows); }
+                title: "Copy Cutting Instructions";
+                enabled: CommandModel.can("file.copy_instructions");
+                activated => { CommandModel.run("file.copy_instructions"); }
             }
-            // Experimental: the `.gcs` writer follows the published Gem Cut Studio 1.1 file description
-            // (the command bar's entry carries the tooltip). Advanced: Simple leaves it out.
+            // The `.gcs` writer follows the published Gem Cut Studio 1.1 file description.
+            // Advanced: the Simple interface leaves the item out.
             if GuideModel.shows_advanced(): MenuItem {
-                title: "Export as Gem Cut Studio (.gcs)... (Experimental)";
-                enabled: EditorModel.enabled && GuideModel.allows_file_ops();
-                activated => { EditorModel.export_gcs(); }
+                title: "Export as Gem Cut Studio (.gcs)...";
+                enabled: CommandModel.can("file.export_gcs");
+                activated => { CommandModel.run("file.export_gcs"); }
             }
             // The render queue's Jobs window (also opened by the header's Jobs chip).
             MenuItem {
                 title: "Render Jobs...";
-                activated => { RenderJobsModel.panel_open = true; }
+                enabled: CommandModel.can("jobs.open");
+                activated => { CommandModel.run("jobs.open"); }
             }
             // The Remote Coordinator dialog: set up a remote machine and switch to its library.
             MenuItem {
                 title: "Remote Rendering...";
-                activated => { RemoteWorkerModel.open_dialog(); }
+                enabled: CommandModel.can("tools.remote_rendering");
+                activated => { CommandModel.run("tools.remote_rendering"); }
             }
-            // "Export Cutting Sheet (HTML)..."/"Export Cutting Sheet (PDF)..."/"Export Diagram (PNG)..."
-            // live on the command bar's own File menu (`editor_command_bar/file_menu.slint`).
+            // The other exports are in the command bar's File menu (`editor_command_bar/file_menu.slint`).
         }
         Menu {
             title: "Edit";
-            // `UndoRedoLabels`: a cutter-facing summary of what Ctrl+Z/Ctrl+Y will do (e.g. "Undo: Set P1
-            // angle to -41.0 degrees"), pushed by `gui::editor::view::panel` after every edit.
+            // `UndoRedoLabels` says what Undo and Redo will do ("Undo: Set P1 angle to -41.0 degrees").
             MenuItem {
-                title: (EditorModel.can_undo && UndoRedoLabels.undo_label != "" ? "Undo: " + UndoRedoLabels.undo_label : "Undo") + " (Ctrl+Z)";
-                enabled: EditorModel.enabled && EditorModel.can_undo && GuideModel.allows_history();
-                activated => { EditorModel.undo(); }
+                title: MenuText.title((EditorModel.can_undo && UndoRedoLabels.undo_label != "" ? "Undo: " + UndoRedoLabels.undo_label : "Undo") + " (Ctrl+Z)");
+                enabled: CommandModel.can("edit.undo");
+                activated => { CommandModel.run("edit.undo"); }
             }
             MenuItem {
-                title: (EditorModel.can_redo && UndoRedoLabels.redo_label != "" ? "Redo: " + UndoRedoLabels.redo_label : "Redo") + " (Ctrl+Y)";
-                enabled: EditorModel.enabled && EditorModel.can_redo && GuideModel.allows_history();
-                activated => { EditorModel.redo(); }
+                title: MenuText.title((EditorModel.can_redo && UndoRedoLabels.redo_label != "" ? "Redo: " + UndoRedoLabels.redo_label : "Redo") + " (Ctrl+Y)");
+                enabled: CommandModel.can("edit.redo");
+                activated => { CommandModel.run("edit.redo"); }
             }
             // The cutting instructions as editable `.asc` text (`gui::editor::raw_text`). Edit as Text and
             // Angle Sweep are advanced: the Simple interface leaves them out (the palette still lists them).
             if GuideModel.shows_advanced(): MenuItem {
                 title: "Edit as Text...";
-                enabled: EditorModel.enabled && EditorModel.has_design && GuideModel.allows_advanced()
-                    && !RawTextModel.is_open && !EditorModel.unsaved_dialog_open
-                    && !EditorModel.write_confirm_open
-                    && !root.close_confirm_open;
-                activated => { RawTextModel.open(); }
+                enabled: CommandModel.can("edit.edit_as_text");
+                activated => { CommandModel.run("edit.edit_as_text"); }
             }
             // One tier's angle over a range, as a table, a chart and CSV (`gui::editor::sweep`).
             if GuideModel.shows_advanced(): MenuItem {
                 title: "Angle Sweep...";
-                enabled: EditorModel.enabled && EditorModel.has_design && GuideModel.allows_advanced()
-                    && !SweepModel.dialog_open && !EditorModel.unsaved_dialog_open
-                    && !EditorModel.write_confirm_open
-                    && !root.close_confirm_open;
-                activated => { SweepModel.open_dialog(); }
+                enabled: CommandModel.can("tools.angle_sweep");
+                activated => { CommandModel.run("tools.angle_sweep"); }
             }
             // The cutting steps one page at a time (`gui::editor::cutting_mode`). Dim while there is
             // nothing to cut; the command bar's Cut Mode button shows the reason.
             MenuItem {
                 title: "Cutting Mode...";
-                enabled: EditorModel.enabled && CuttingModeModel.unavailable_reason() == ""
-                    && GuideModel.allows_advanced() && !CuttingModeModel.open
-                    && !EditorModel.unsaved_dialog_open && !EditorModel.write_confirm_open
-                    && !root.close_confirm_open;
-                activated => { CuttingModeModel.open_cutting_mode(); }
+                enabled: CommandModel.can("tools.cutting_mode");
+                activated => { CommandModel.run("tools.cutting_mode"); }
             }
             // App-wide preferences: Simple/Advanced, UI scale, high contrast, larger handles, tutorials.
             MenuItem {
                 title: "Preferences... (Ctrl+,)";
-                enabled: GuideModel.allows_advanced();
-                activated => { PreferencesModel.dialog_open = true; }
+                enabled: CommandModel.can("edit.preferences");
+                activated => { CommandModel.run("edit.preferences"); }
             }
             // A search box over every command (`gui::commands`); not offered while a confirm dialog waits.
             MenuItem {
                 title: "Command Palette... (Ctrl+K)";
-                enabled: !EditorModel.unsaved_dialog_open && !EditorModel.write_confirm_open
-                    && !root.close_confirm_open
-                    && EditorModel.startup_restore_path == "";
+                enabled: !win_state.question_open;
                 activated => { CommandPaletteModel.open_palette(); }
             }
         }
-        // The side panel's look tabs; each item brings the Design place forward first, like the
-        // palette's entries. Key combinations are labels only; the handler is `global_shortcuts`
-        // below.
+        // The side panel's look tabs; each item brings the Design place forward first.
         Menu {
             title: "View";
             MenuItem {
                 title: "Stone Properties... (Ctrl+Alt+1)";
-                enabled: root.params_reachable;
-                activated => { root.show_parameters(1); }
+                enabled: CommandModel.can("tools.stone_properties");
+                activated => { CommandModel.run("tools.stone_properties"); }
             }
             MenuItem {
-                title: "Lighting & Environment... (Ctrl+Alt+2)";
-                enabled: root.params_reachable;
-                activated => { root.show_parameters(2); }
+                title: MenuText.title("Lighting & Environment... (Ctrl+Alt+2)");
+                enabled: CommandModel.can("tools.lighting_environment");
+                activated => { CommandModel.run("tools.lighting_environment"); }
             }
             MenuItem {
-                title: "Render & Output... (Ctrl+Alt+3)";
-                enabled: root.params_reachable;
-                activated => { root.show_parameters(3); }
+                title: MenuText.title("Render & Output... (Ctrl+Alt+3)");
+                enabled: CommandModel.can("tools.render_output");
+                activated => { CommandModel.run("tools.render_output"); }
             }
             MenuItem {
                 title: ParametersModel.open ? "Fold the Side Panel Away" : "Show the Side Panel";
-                enabled: root.params_reachable;
-                activated => {
-                    if ParametersModel.open {
-                        ParametersModel.collapse();
-                    } else {
-                        root.show_parameters(ParametersModel.panel_tab);
-                    }
-                }
+                enabled: CommandModel.can("view.fold_panel");
+                activated => { CommandModel.run("view.fold_panel"); }
             }
         }
-        // Whole-catalogue batches (`gui::batch::regenerate_all`): each item opens the same confirm
-        // step the other triggers use. Disabled only while that batch RUNS; a showing confirm step
-        // does not block the menu (`offer_batch_confirmation` rewrites the whole offer).
+        // Whole-library batches (`gui::batch::regenerate_all`): each item asks before it starts.
         Menu {
             title: "Library";
-            // The three whole-library batches are advanced: the Simple interface leaves them out.
+            // The whole-library batches are advanced: the Simple interface leaves them out.
             if GuideModel.shows_advanced(): MenuItem {
                 title: "Regenerate Preview Images...";
-                enabled: !BatchModel.preview_batch_running;
-                activated => { LibraryModel.regenerate_all_previews(); }
+                enabled: CommandModel.can("tools.regenerate_previews");
+                activated => { CommandModel.run("tools.regenerate_previews"); }
             }
             if GuideModel.shows_advanced(): MenuItem {
                 title: "Regenerate Tilt Curves...";
-                enabled: !BatchModel.tilt_batch_running;
-                activated => { LibraryModel.regenerate_all_tilt_curves(); }
+                enabled: CommandModel.can("tools.regenerate_tilt");
+                activated => { CommandModel.run("tools.regenerate_tilt"); }
             }
             // The traced RI range of every design in the library (`gui::batch::ri_range`).
             if GuideModel.shows_advanced(): MenuItem {
                 title: "Compute RI Ranges...";
-                enabled: !BatchModel.tilt_batch_running;
-                activated => { RiBatchModel.open_batch(); }
+                enabled: CommandModel.can("library.compute_ri_ranges");
+                activated => { CommandModel.run("library.compute_ri_ranges"); }
             }
             if GuideModel.shows_advanced(): MenuItem {
                 title: "Regenerate Both...";
-                enabled: !BatchModel.preview_batch_running && !BatchModel.tilt_batch_running;
-                activated => { LibraryModel.regenerate_all_previews_and_tilt_curves(); }
+                enabled: CommandModel.can("tools.regenerate_both");
+                activated => { CommandModel.run("tools.regenerate_both"); }
             }
             MenuItem {
                 title: "Plan Rough...";
-                activated => { RoughPlanModel.open(); }
+                enabled: CommandModel.can("tools.plan_rough");
+                activated => { CommandModel.run("tools.plan_rough"); }
+            }
+            MenuItem {
+                title: "Reload Library";
+                enabled: CommandModel.can("library.reload");
+                activated => { CommandModel.run("library.reload"); }
             }
             // The right-click menu's actions for the selected design, reachable from the keyboard.
             Menu {
                 title: "Selected Design";
-                enabled: LibraryModel.selected_entry_id >= 0;
+                enabled: LibraryModel.selected_entry_id >= 0 && !win_state.question_open;
                 MenuItem {
                     title: "Generate Previews";
-                    activated => { LibraryModel.generate_previews_for_entry(LibraryModel.selected_entry_id); }
+                    enabled: CommandModel.can("library.generate_previews");
+                    activated => { CommandModel.run("library.generate_previews"); }
                 }
                 MenuItem {
                     title: "Compute Tilt Curves";
-                    activated => { LibraryModel.compute_tilt_curves_for_entry(LibraryModel.selected_entry_id); }
+                    enabled: CommandModel.can("library.compute_tilt_curves");
+                    activated => { CommandModel.run("library.compute_tilt_curves"); }
                 }
                 MenuItem {
                     title: "Ignore or Un-Ignore";
-                    activated => { LibraryModel.toggle_ignored(LibraryModel.selected_entry_id); }
+                    enabled: CommandModel.can("library.toggle_ignored");
+                    activated => { CommandModel.run("library.toggle_ignored"); }
                 }
                 MenuItem {
                     title: "Exclude from or Include in Planner";
-                    activated => { LibraryModel.toggle_planner_excluded(LibraryModel.selected_entry_id); }
+                    enabled: CommandModel.can("library.toggle_planner");
+                    activated => { CommandModel.run("library.toggle_planner"); }
                 }
                 MenuItem {
                     title: "Build This Design";
-                    enabled: !BuildDesignModel.busy;
-                    activated => { BuildDesignModel.start(LibraryModel.selected_entry_id); }
+                    enabled: CommandModel.can("help.build_library_design");
+                    activated => { CommandModel.run("help.build_library_design"); }
                 }
                 MenuItem {
                     title: "Delete...";
-                    enabled: !RemoteWorkerModel.library_is_remote;
-                    activated => { LibraryModel.delete_entry(LibraryModel.selected_entry_id, LibraryModel.current_detail.title); }
+                    enabled: CommandModel.can("library.delete_selected");
+                    activated => { CommandModel.run("library.delete_selected"); }
                 }
+            }
+            MenuItem {
+                title: "Show the Running Library Batch";
+                enabled: CommandModel.can("library.show_batch");
+                activated => { CommandModel.run("library.show_batch"); }
             }
         }
         Menu {
@@ -549,37 +331,42 @@ export component MainWindow inherits Window {
             // Opens the in-app help window (`gui::help`); the glossary is a dialog over this window.
             MenuItem {
                 title: "User Manual";
-                activated => { root.open_user_manual(); }
+                enabled: CommandModel.can("help.manual");
+                activated => { CommandModel.run("help.manual"); }
             }
             // The manual page for what is on screen (F1); Rust picks it (`gui::help::context`).
             MenuItem {
                 title: "Help for This Screen (F1)";
-                activated => { HelpModel.open_context_help(); }
+                enabled: CommandModel.can("help.context");
+                activated => { CommandModel.run("help.context"); }
             }
             MenuItem {
                 title: "Glossary";
-                activated => { HelpModel.open_glossary(""); }
+                enabled: CommandModel.can("help.glossary");
+                activated => { CommandModel.run("help.glossary"); }
             }
             // Every material in one table, with a details page each (`gui::material_reference`).
             MenuItem {
                 title: "Material Reference...";
-                activated => { EditorModel.open_material_reference(""); }
+                enabled: CommandModel.can("help.material_reference");
+                activated => { CommandModel.run("help.material_reference"); }
             }
             // The keyboard-shortcuts overlay and the worked-example walkthrough.
             MenuItem {
                 title: "Keyboard Shortcuts";
-                activated => { ShortcutsModel.open = true; }
+                enabled: CommandModel.can("help.shortcuts");
+                activated => { CommandModel.run("help.shortcuts"); }
             }
             MenuItem {
                 title: "Guide: New Design Walkthrough";
-                enabled: EditorModel.enabled;
-                activated => { GuideModel.start(); }
+                enabled: CommandModel.can("help.guide");
+                activated => { CommandModel.run("help.guide"); }
             }
             // The tutorial browser (`ui/models/tutorials.slint`).
             MenuItem {
                 title: "Tutorials...";
-                enabled: EditorModel.enabled;
-                activated => { TutorialsModel.open_browser(); }
+                enabled: CommandModel.can("help.tutorials");
+                activated => { CommandModel.run("help.tutorials"); }
             }
         }
     }
@@ -591,11 +378,8 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
         active_tab <=> root.active_tab;
-        active_tab_changed(v) => { root.active_tab_changed(v); }
-        toast_visible <=> root.toast_visible;
-        show_parameters(tab) => { root.show_parameters(tab); }
-        // Ctrl+F: what is typed filters the library list, so the list is unfolded first
-        // (`unfold_library`).
+        blocked: win_state.overlay_open;
+        active_tab_changed => { root.active_tab_changed(); }
         focus_search() => {
             root.unfold_library();
             header_toolbar.focus_search();
@@ -610,14 +394,11 @@ export component MainWindow inherits Window {
             window_width: root.width;
             active_tab: root.active_tab;
             close_confirm_open: root.close_confirm_open;
-            focus_main => { global_shortcuts.focus(); }
+            main_at_rest: global_shortcuts.has-focus;
         }
 
-        // Wraps the whole window body (see "Sizing notes", rule 1). The explicit `x`/`y` are
-        // load-bearing: the Slint compiler folds a child's layout constraints (minimum AND
-        // maximum) into its parent only when the child has no `x`/`y` binding
-        // (`passes/default_geometry.rs`). Nothing below can therefore reach `MainWindow`, which
-        // keeps its own `min-*`/`preferred-*`. `clip: true` makes that safe: overflow clips.
+        // Explicit positioning keeps the body’s layout limits from propagating to MainWindow.
+        // Clipping contains overflow at the window’s own limits.
         Rectangle {
             x: 0px;
             y: 0px;
@@ -627,16 +408,12 @@ export component MainWindow inherits Window {
 
         VerticalLayout {
             padding: 12px;
-            // Tightens the gap above/below the app bar (this spacing) and around
-            // the design header (below) -- part of the <=150px "app bar top to
-            // viewport top" budget.
+            // Part of the 150px header-to-viewport height budget.
             spacing: 6px;
 
             // 1. TOP BAR
-            // The Simple | Advanced pill widens the logo cluster by ~130px, and the one-row
-            // header needs about 1140px, hence the 1160px `compact` threshold.
             header_toolbar := HeaderToolbar {
-                compact: root.width < 1160px;
+                visible: !LibrarySessionModel.blocked;
                 window_height: root.height;
                 // The search box took the keyboard focus: the library list unfolds, so what is
                 // typed shows its matches.
@@ -646,75 +423,29 @@ export component MainWindow inherits Window {
                 // (the same as every other way to open them).
                 show_export_progress => {
                     if TiltVideoExportModel.is_exporting {
-                        if !TiltModel.dialog_open {
-                            TiltModel.toggle_dialog();
-                        }
-                    } else if ExportModel.is_exporting {
+                        TiltModel.open_dialog();
+                    } else if ExportModel.still_active {
                         ExportModel.is_open = true;
                     }
                 }
             }
 
-            // 1b. NEW-VERSION NOTICE (non-modal; only while a newer release is announced)
+            if LibrarySessionModel.visible: LibrarySessionBanner {}
+            if (SettingsRecoveryModel.notice_visible || SettingsRecoveryModel.corrections != "") && !LibrarySessionModel.blocked: SettingsRecoveryBanner {
+            }
             if UpdateModel.notice_visible: UpdateBanner {}
 
-            // 2. MAIN SPLIT WORKSPACE
-            HorizontalLayout {
-                spacing: 12px;
-
-                if !LibraryModel.panel_collapsed: DiagramListView {}
-                if LibraryModel.panel_collapsed: CollapsedLibraryRail {}
-
-                // Right: Detail Area (Header + Tab/View-Pill Row + Tab Content). The clipping
-                // Rectangle with `min-width: 0px` stops a tab whose content is wider than the room
-                // beside the library from widening the column past the window edge.
-                Rectangle {
-                horizontal-stretch: 1;
-                min-width: 0px;
-                clip: true;
-                VerticalLayout {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: parent.height;
-                    spacing: 6px;
-
-                    DetailHeaderView {
-                        // The one-line form while the editor's own design is on the picture; a
-                        // library design or a render job's view shows its title and chips.
-                        compact: ViewportModel.shows_editor_design && EditorModel.enabled;
-                        // `user_collapsed`'s own default-collapse-under-900px-window
-                        // fallback (see that property's doc comment) reads this.
-                        window_height: root.height;
-                        // `narrow`'s own chip-wrap threshold (see that property's doc
-                        // comment for why it reads the WINDOW's width, not this
-                        // column's).
-                        window_width: root.width;
-                        // The places segment (Design, Cutting Instructions, Files & Downloads) is
-                        // at the header's right end; see `PlacesSegment`
-                        // (`components/app/tab_pill_row.slint`).
-                        active_tab <=> root.active_tab;
-                        active_tab_changed(v) => { root.active_tab_changed(v); }
-                    }
-
-                    // Tab 0: the Design place -- see `Tab3dContent` (`components/app/tab_3d_content.slint`).
-                    if root.active_tab == 0: Tab3dContent {
-                        edit_wide: win_state.edit_wide;
-                        guide_parked: win_state.guide_lifted;
-                        window_height: root.height;
-                        window_width: root.width;
-                        recent_native_files: root.recent_native_files;
-                        open_recent_native_file(path) => { root.open_recent_native_file(path); }
-                        edit_view_entered => { root.edit_view_entered(); }
-                    }
-
-                    // Tab 1: Cutting Instructions Table
-                    if root.active_tab == 1: CuttingTableView {}
-
-                    // Tab 2: Attached Files & GemCAD downloads
-                    if root.active_tab == 2: AttachmentsView {}
-                }
-                }
+            WorkspacePane {
+                visible: !LibrarySessionModel.blocked;
+                edit_wide: win_state.edit_wide;
+                guide_parked: win_state.guide_lifted;
+                window_height: root.height;
+                window_width: root.width;
+                tiers_width: win_state.tiers_width; tiers_width_max: win_state.tiers_width_max;
+                active_tab <=> root.active_tab;
+                active_tab_changed => { root.active_tab_changed(); }
+                open_recent_native_file(path) => { root.open_recent_native_file(path); }
+                edit_view_entered => { root.edit_view_entered(); }
             }
         }
 
@@ -733,6 +464,17 @@ export component MainWindow inherits Window {
             docked: win_state.guide_docked;
             parked: win_state.guide_lifted;
             right_reserve: win_state.guide_float_reserve;
+            place: root.active_tab;
+        }
+
+        // The panels that stay while the stone is worked on (`FloatPanel`). Before the
+        // dialogs, so those cover them.
+        FloatingPanels {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            design_place: root.active_tab == 0; beside: win_state.edit_wide; panel_width: win_state.panel_width;
         }
 
         // Cutting mode (Edit > Cutting Mode..., the command bar, the palette) covers the whole
@@ -741,7 +483,8 @@ export component MainWindow inherits Window {
         // swallows every key, Tab included, so no shortcut reaches the design underneath;
         // `CuttingModeModel.handle_key` decides what keys mean (Esc leaves). A key with Ctrl,
         // Alt or Meta held does nothing there.
-        if CuttingModeModel.open: FocusScope {
+        if CuttingModeModel.open: KeyboardSurface {
+            layer: 100;
             x: 0px;
             y: 0px;
             width: 100%;
@@ -787,23 +530,20 @@ export component MainWindow inherits Window {
             y: 0px;
             width: win_state.dialog_area_width;
             height: 100%;
+            welcome_open: win_state.welcome_open;
         }
 
-        // The glossary, Edit as Text, Angle Sweep, the tutorial browser, the welcome dialog, the
-        // new-version question and the window-close guard -- see `WindowQuestionDialogs`
-        // (`components/app/window_dialogs.slint`). Above the toast, like each of them was on its own.
+        // Every question the cutter must answer first. Above the dialogs, below the messages (z 700).
         WindowQuestionDialogs {
             x: win_state.dialog_area_x;
             y: 0px;
             width: win_state.dialog_area_width;
             height: 100%;
             z: 500;
-            welcome_open: win_state.welcome_open;
             update_consent_open: win_state.update_consent_open;
             radv_prompt_open: win_state.radv_prompt_open;
             close_confirm_open <=> root.close_confirm_open;
-            close_confirm_message: root.close_confirm_message;
-            close_confirm_can_save: root.close_confirm_can_save;
+            close_question: root.close_question;
             close_confirm_save => { root.close_confirm_save(); }
             close_confirm_discard => { root.close_confirm_discard(); }
         }
@@ -816,25 +556,15 @@ export component MainWindow inherits Window {
             y: parent.height - self.height - win_state.toast_bottom;
         }
 
-        Toast {
-            // Centred over the viewport area (`WindowState.toast_area_x`/`toast_area_width`:
-            // clear of the library, the docks and any guide card), or at the TOP of the dialogs'
-            // area while a dialog is up; at most 460px wide, as narrow as its text. z 700: above
-            // the scrim, the confirm questions (500) and the lifted guide (600), never dimmed.
+        MessageStack {
+            // Centered over the viewport or at the top of an open dialog, above the scrim.
             z: 700;
             cap_width: min(460px, win_state.toast_area_width - 32px);
             x: win_state.toast_area_x + (win_state.toast_area_width - self.width) / 2;
             // `WindowState.toast_bottom` from the bottom edge (above the picture's info chip and
             // HUD line, Cutting Mode's navigation row), else 12px from the top (`toast_at_top`).
             y: win_state.toast_at_top ? 12px : parent.height - self.height - win_state.toast_bottom;
-            text: root.toast_message;
-            is_visible: root.toast_visible;
-            toast_type: root.toast_type;
-
-            dismiss => {
-                root.toast_visible = false;
-            }
         }
-        } // Rectangle (min-width/min-height: 0px, clip -- see "Sizing notes")
+        } // the clipped content rectangle, see "Sizing notes"
     } // global_shortcuts
 }

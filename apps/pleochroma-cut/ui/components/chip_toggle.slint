@@ -1,15 +1,16 @@
 import { Theme } from "../theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // Two hand-drawn buttons for the tilt graph dialog and its video-export section, built once so
 // every one has the same hover, the same tooltip, the same keyboard reach (Tab, then Space or
 // Enter) and the same screen-reader wording. Like the pills in `pill_button.slint`, each wants a
 // `hint`: one plain sentence saying what it does, shown as the tooltip and read after the label.
 //
-//   * `ChipToggle`   -- a small on/off chip that carries a series colour (Brilliance in cyan,
+//   * `ChipToggle`   -- a small on/off chip that carries a series color (Brilliance in cyan,
 //                       Windowing in amber, a tilt axis in purple). `active` fills it with
 //                       `fill` and draws its label and border in `accent`.
 //   * `ActionButton` -- a plain text button (Copy, Close, Start, Cancel, Re-render). The caller
-//                       picks the colours.
+//                       picks the colors.
 //
 // Neither is sized here beyond a height: a layout stretches them, or the caller sets `width`.
 
@@ -17,8 +18,12 @@ import { Theme } from "../theme.slint";
 export component ChipToggle inherits Rectangle {
     in property <string> text;
     in property <string> hint;
+    // Why the chip is greyed out; shown instead of the hint.
+    in property <string> reason;
+    // What a screen reader says when the text alone is ambiguous; empty: the text.
+    in property <string> reader_label;
     in property <bool> active: false;
-    // The label and border colour while active, and the fill behind them.
+    // The label and border color while active, and the fill behind them.
     in property <color> accent: Theme.accent-cyan;
     in property <color> fill: Theme.tint-cyan;
     // A small round swatch in `accent` before the label, so a chip can be matched to its line.
@@ -32,32 +37,19 @@ export component ChipToggle inherits Rectangle {
     preferred-width: chip_row.preferred-width;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: root.active ? root.fill : (chip_touch.has-hover && root.enabled ? Theme.surface-raised : Theme.surface-sunken);
-    border-width: chip_focus.has-focus ? 2px : 1px;
-    border-color: chip_focus.has-focus ? Theme.accent-cyan-hover : (root.active ? root.accent : Theme.border-dialog);
+    background: root.active ? root.fill : (press.has_hover ? Theme.surface-raised : Theme.surface-sunken);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.active ? root.accent : Theme.border-dialog);
 
     accessible-role: AccessibleRole.button;
-    accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-label: root.reader_label != "" ? root.reader_label : root.text;
+    accessible-description: press.said;
     accessible-checkable: true;
     accessible-checked: root.active;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.toggled();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    chip_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.toggled();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -81,17 +73,24 @@ export component ChipToggle inherits Rectangle {
         }
     }
 
-    chip_touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.toggled(); }
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.toggled(); }
     }
 }
 
-// A plain text button with colours the caller chooses.
+// A plain text button with colors the caller chooses.
 export component ActionButton inherits Rectangle {
     in property <string> text;
     in property <string> hint;
+    // Why the button is greyed out; shown instead of the hint.
+    in property <string> reason;
+    // What a screen reader says when the text alone is ambiguous; empty: the text.
+    in property <string> reader_label;
+    // The main action of a dialog: filled with the accent color.
+    in property <bool> primary: false;
     in property <image> icon;
     in property <color> fill: Theme.surface-sunken;
     in property <color> hover_fill: Theme.surface-raised;
@@ -103,6 +102,9 @@ export component ActionButton inherits Rectangle {
     // The open tutorial step is about this button: it gets a cyan outline.
     in property <bool> highlighted: false;
     callback clicked();
+    // Whether the button holds the keyboard, and the way to give it the keyboard.
+    out property <bool> held: press.held;
+    forward-focus: press;
 
     // The width the label needs: its text, the two 10 px paddings and, with an icon, the icon and
     // its gap. A button with a fixed width takes `max(its width, natural_width)`.
@@ -111,30 +113,36 @@ export component ActionButton inherits Rectangle {
     height: 30px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: action_touch.has-hover && root.enabled ? root.hover_fill : root.fill;
-    border-width: action_focus.has-focus ? 2px : 1px;
-    border-color: action_focus.has-focus ? Theme.accent-cyan-hover : root.edge;
+
+    property <color> label_ink: root.primary ? Theme.text-on-accent : root.ink;
+    // The accent ring cannot be seen on the accent fill: while a primary button holds the
+    // keyboard the fill is drawn smaller, so the ground shows between ring and fill.
+    property <length> inset: root.primary && press.held ? 3px : 0px;
+
+    surface := Rectangle {
+        x: root.inset;
+        y: root.inset;
+        width: root.width - 2 * root.inset;
+        height: root.height - 2 * root.inset;
+        border-radius: Theme.radius-sm;
+        background: root.primary
+            ? (press.has_hover ? Theme.accent-cyan-hover : Theme.accent-cyan)
+            : (press.has_hover ? root.hover_fill : root.fill);
+    }
+    // A child of its own: an element's own border is drawn under its children.
+    frame := Rectangle {
+        border-radius: Theme.radius-sm;
+        border-width: press.held ? 2px : (root.primary ? 0px : 1px);
+        border-color: press.held ? Theme.accent-cyan-hover : root.edge;
+    }
 
     accessible-role: AccessibleRole.button;
-    accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-label: root.reader_label != "" ? root.reader_label : root.text;
+    accessible-description: press.said;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    action_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -148,7 +156,7 @@ export component ActionButton inherits Rectangle {
             alignment: center;
             Image {
                 source: root.icon;
-                colorize: root.ink;
+                colorize: root.label_ink;
                 width: 12px;
                 height: 12px;
             }
@@ -157,21 +165,22 @@ export component ActionButton inherits Rectangle {
             text: root.text;
             font-size: root.font_size;
             font-weight: root.weight;
-            color: root.ink;
+            color: root.label_ink;
             vertical-alignment: center;
             overflow: elide;
         }
-    }
-
-    action_touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.clicked(); }
     }
 
     if root.highlighted: Rectangle {
         border-width: 2px;
         border-color: Theme.accent-cyan;
         border-radius: Theme.radius-sm;
+    }
+
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }

@@ -34,8 +34,16 @@ pub struct OpticalDiagnostics {
     /// Sum of processed request wait times from admission to service, including batch collection.
     /// Requests cancelled before service are excluded.
     pub queue_wait_micros: u64,
-    /// Worker wall time spent collecting already queued Fast requests.
+    /// Cumulative Fast collection wall time, including queue inspection and timed receives.
     pub batch_collection_micros: u64,
+    /// Configured Fast collection wait window in microseconds. Zero disables waiting.
+    pub batch_coalesce_window_micros: u64,
+    /// Cumulative wall time in timed Fast collection receives, including wake-up delays.
+    pub batch_coalesce_wait_micros: u64,
+    /// Cumulative time timed receives ran past their remaining wait budgets.
+    ///
+    /// Includes delay from host scheduling and channel wake-up. Nonblocking inspection is excluded.
+    pub batch_coalesce_overshoot_micros: u64,
     /// Cumulative worker service time in microseconds, excluding queue wait and batch collection.
     ///
     /// Includes host processing and CUDA waits; this is not measured GPU kernel time.
@@ -60,6 +68,9 @@ pub(super) struct Counters {
     pub service_micros: AtomicU64,
     pub queue_micros: AtomicU64,
     pub collection_micros: AtomicU64,
+    pub coalesce_window_micros: u64,
+    pub coalesce_wait_micros: AtomicU64,
+    pub coalesce_overshoot_micros: AtomicU64,
     pub(super) error: Arc<Mutex<Option<String>>>,
 }
 #[cfg(feature = "cuda")]
@@ -102,6 +113,9 @@ impl Counters {
             active_requests: self.active.load(Ordering::Relaxed),
             queue_wait_micros: self.queue_micros.load(Ordering::Relaxed),
             batch_collection_micros: self.collection_micros.load(Ordering::Relaxed),
+            batch_coalesce_window_micros: self.coalesce_window_micros,
+            batch_coalesce_wait_micros: self.coalesce_wait_micros.load(Ordering::Relaxed),
+            batch_coalesce_overshoot_micros: self.coalesce_overshoot_micros.load(Ordering::Relaxed),
             service_wall_micros: self.service_micros.load(Ordering::Relaxed),
             first_error: self.error(),
         }

@@ -1,0 +1,146 @@
+// The row menu's "Edit..." page: the export dialog's choices for one stored job, with its
+// material and file name. Filled and driven by `src/render/jobs/edit.rs`.
+import { SpinBox, ComboBox, CheckBox, Button, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Pills } from "render_settings_panel.slint";
+
+export global StillEditModel {
+    // Which choices the JOB's engine has: a Ray-Traced job has taps, a Path-Traced one
+    // samples and denoise.
+    in property <bool> ray;
+    in-out property <int> width;
+    in-out property <int> height;
+    in-out property <int> samples;
+    in-out property <int> ray-taps;
+    in-out property <int> color-space;
+    in-out property <bool> denoise;
+    // The job's material first when the browser's list no longer holds it as it is.
+    in property <[string]> materials;
+    in-out property <int> material-index;
+    in-out property <string> file-name;
+    // The largest picture that is denoised, in pixels.
+    in property <int> denoise-limit;
+    // Why the last Save was refused; "" otherwise.
+    in property <string> error;
+
+    callback apply();
+}
+
+component Caption inherits Text {
+    width: 90px;
+    font-size: 11px;
+    color: Theme.text-secondary;
+    vertical-alignment: center;
+}
+
+export component JobEditPage inherits VerticalLayout {
+    in property <string> job-number;
+    callback back();
+    spacing: 6px;
+
+    HorizontalLayout {
+        spacing: 6px;
+        Caption { text: "Width"; }
+        SpinBox {
+            horizontal-stretch: 1;
+            accessible-label: "Job Width";
+            minimum: 1;
+            maximum: 4096;
+            value <=> StillEditModel.width;
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Caption { text: "Height"; }
+        SpinBox {
+            horizontal-stretch: 1;
+            accessible-label: "Job Height";
+            minimum: 1;
+            maximum: 4096;
+            value <=> StillEditModel.height;
+        }
+    }
+    if !StillEditModel.ray: HorizontalLayout {
+        spacing: 6px;
+        Caption { text: "Samples per Pixel"; }
+        SpinBox {
+            horizontal-stretch: 1;
+            accessible-label: "Job Samples per Pixel";
+            minimum: 16;
+            maximum: 4096;
+            step-size: 16;
+            value <=> StillEditModel.samples;
+        }
+    }
+    if StillEditModel.ray: VerticalLayout {
+        spacing: 4px;
+        Text { text: "Ray-Traced \u{b7} Anti-Aliasing"; color: Theme.text-secondary; font-size: 11px; }
+        Pills {
+            labels: ["Off", "4\u{d7}", "8\u{d7}", "16\u{d7}"];
+            selected: StillEditModel.ray-taps == 1 ? 0 : StillEditModel.ray-taps == 4 ? 1 : StillEditModel.ray-taps == 8 ? 2 : 3;
+            chosen(index) => {
+                StillEditModel.ray-taps = index == 0 ? 1 : index == 1 ? 4 : index == 2 ? 8 : 16;
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Caption { text: "Color Space"; }
+        ComboBox {
+            horizontal-stretch: 1;
+            accessible-label: "Job Color Space";
+            model: ["sRGB", "Display P3", "Rec.2020"];
+            current-index <=> StillEditModel.color-space;
+        }
+    }
+    if !StillEditModel.ray: CheckBox {
+        text: "Denoise (the live view's filter)";
+        checked <=> StillEditModel.denoise;
+    }
+    if !StillEditModel.ray && StillEditModel.denoise && StillEditModel.width * StillEditModel.height > StillEditModel.denoise-limit: Text {
+        text: "Too large to denoise (up to 2048 x 2048).";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Caption { text: "Material"; }
+        ComboBox {
+            horizontal-stretch: 1;
+            accessible-label: "Job Material";
+            model: StillEditModel.materials;
+            current-index <=> StillEditModel.material-index;
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Caption { text: "File Name"; }
+        LineEdit {
+            horizontal-stretch: 1;
+            accessible-label: "Job File Name";
+            text <=> StillEditModel.file-name;
+        }
+    }
+    if StillEditModel.error != "": Text {
+        text: StillEditModel.error;
+        accessible-label: StillEditModel.error;
+        font-size: 11px;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: end;
+        Button {
+            text: "Back";
+            clicked => { root.back(); }
+        }
+        Button {
+            text: "Save";
+            accessible-label: "Save job " + root.job-number;
+            primary: true;
+            clicked => { StillEditModel.apply(); }
+        }
+    }
+}

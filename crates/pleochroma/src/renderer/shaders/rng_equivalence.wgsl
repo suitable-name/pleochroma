@@ -80,8 +80,14 @@ fn hash_u32(x_in: u32) -> u32 {
 // `low_discrepancy_base2`, `radical_inverse_base` and `cranley_patterson_rotate` of
 // `optics::raytracer`. jx, jy and hero_rand use bases 2, 3 and 5: one shared base gave higher
 // variance on the noisiest pixels.
+const LARGEST_BELOW_ONE: f32 = 0.99999994;
+
+fn below_one(x: f32) -> f32 {
+    return select(LARGEST_BELOW_ONE, x, x < LARGEST_BELOW_ONE);
+}
+
 fn low_discrepancy_base2(n: u32) -> f32 {
-    return f32(reverseBits(n)) / 4294967296.0;
+    return below_one(f32(reverseBits(n)) / 4294967296.0);
 }
 
 fn radical_inverse_base(n_in: u32, base: u32) -> f32 {
@@ -97,7 +103,7 @@ fn radical_inverse_base(n_in: u32, base: u32) -> f32 {
         inv_base = inv_base / f32(base);
         n = n / base;
     }
-    return val;
+    return below_one(val);
 }
 
 fn cranley_patterson_rotate(x: f32, offset: f32) -> f32 {
@@ -123,12 +129,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rot_hero_hash = hash_u32(pixel ^ HERO_WAVELENGTH_ROTATION_STREAM);
     let sample_reversed = reverseBits(sample);
 
-    var rec: RngRecord = RngRecord();
-    rec.seed = seed;
-    rec.rot_jx_hash = rot_jx_hash;
-    rec.rot_jy_hash = rot_jy_hash;
-    rec.rot_hero_hash = rot_hero_hash;
-    rec.sample_reversed = sample_reversed;
+    // The record is written field by field into the output binding; every slot of every member
+    // is written (the per-bounce slots past `num_bounces` with zero).
+    out_records[idx].seed = seed;
+    out_records[idx].rot_jx_hash = rot_jx_hash;
+    out_records[idx].rot_jy_hash = rot_jy_hash;
+    out_records[idx].rot_hero_hash = rot_hero_hash;
+    out_records[idx].sample_reversed = sample_reversed;
 
     let rot_jx = low_discrepancy_base2(rot_jx_hash);
     let rot_jy = low_discrepancy_base2(rot_jy_hash);
@@ -136,9 +143,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let jx = cranley_patterson_rotate(low_discrepancy_base2(sample), rot_jx) - 0.5;
     let jy = cranley_patterson_rotate(radical_inverse_base(sample, 3u), rot_jy) - 0.5;
     let hero_rand = cranley_patterson_rotate(radical_inverse_base(sample, 5u), rot_hero);
-    rec.jx = jx;
-    rec.jy = jy;
-    rec.hero_rand = hero_rand;
+    out_records[idx].jx = jx;
+    out_records[idx].jy = jy;
+    out_records[idx].hero_rand = hero_rand;
 
     let channel_width = SPECTRUM_SPAN / f32(NUM_CHANNELS);
     let lambda_hero = fma(hero_rand, SPECTRUM_SPAN, SPECTRUM_MIN);
@@ -146,17 +153,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let offset = fma(f32(k), channel_width, lambda_hero - SPECTRUM_MIN);
         // `offset` is always >= 0.0 here, so plain `%` agrees with the CPU's `rem_euclid`.
         let wrapped = offset % SPECTRUM_SPAN;
-        rec.lambdas[k] = SPECTRUM_MIN + wrapped;
+        out_records[idx].lambdas[k] = SPECTRUM_MIN + wrapped;
     }
 
-    for (var b: u32 = 0u; b < params.num_bounces; b = b + 1u) {
-        rec.fresnel_draws[b] = hash_u32(seed ^ hash_u32(b ^ FRESNEL_BRANCH_STREAM));
-        rec.rr_draws[b] = hash_u32(seed ^ hash_u32(b ^ RUSSIAN_ROULETTE_STREAM));
-        rec.biref_draws[b] = hash_u32(seed ^ hash_u32(b ^ BIREFRINGENT_SPLIT_STREAM));
-        rec.mode_coupling_draws[b] = hash_u32(seed ^ hash_u32(b ^ MODE_COUPLING_STREAM));
-        rec.frosted_dir_u_draws[b] = hash_u32(seed ^ hash_u32(b ^ FROSTED_DIR_U_STREAM));
-        rec.frosted_dir_v_draws[b] = hash_u32(seed ^ hash_u32(b ^ FROSTED_DIR_V_STREAM));
+    for (var b: u32 = 0u; b < 4u; b = b + 1u) {
+        let live = b < params.num_bounces;
+        out_records[idx].fresnel_draws[b] =
+            select(0u, hash_u32(seed ^ hash_u32(b ^ FRESNEL_BRANCH_STREAM)), live);
+        out_records[idx].rr_draws[b] =
+            select(0u, hash_u32(seed ^ hash_u32(b ^ RUSSIAN_ROULETTE_STREAM)), live);
+        out_records[idx].biref_draws[b] =
+            select(0u, hash_u32(seed ^ hash_u32(b ^ BIREFRINGENT_SPLIT_STREAM)), live);
+        out_records[idx].mode_coupling_draws[b] =
+            select(0u, hash_u32(seed ^ hash_u32(b ^ MODE_COUPLING_STREAM)), live);
+        out_records[idx].frosted_dir_u_draws[b] =
+            select(0u, hash_u32(seed ^ hash_u32(b ^ FROSTED_DIR_U_STREAM)), live);
+        out_records[idx].frosted_dir_v_draws[b] =
+            select(0u, hash_u32(seed ^ hash_u32(b ^ FROSTED_DIR_V_STREAM)), live);
     }
-
-    out_records[idx] = rec;
 }

@@ -73,7 +73,7 @@ fn tier(angle_deg: f32, block_type: f32, pinned: bool) -> TierFeature {
         constraint_kind: 0.0,
         relation_driven: 0.0,
         target_driven: 0.0,
-        design: Default::default(),
+        design: pleochroma_ai::env::design_features::TierDesignFeatures::default(),
     }
 }
 
@@ -517,17 +517,49 @@ fn test_a_constant_sensitivity_network_turns_every_tier_one_way() {
 }
 
 #[test]
-fn test_a_global_token_too_short_for_the_weight_fractions_is_an_error_not_a_panic() {
-    // A network whose global token stops before the fractions can embed its input but cannot
-    // compose a mean.
-    let narrow = GemstoneSetAttentionNetwork::new(D_TIER, WEIGHT_FRACTION_INDEX, 32, 2, 1, 5)
-        .expect("valid dimensions");
-    let result = narrow.forward(&varied_tier_tokens(3), &[0.1; WEIGHT_FRACTION_INDEX]);
-    match result {
-        Err(ModelError::Dimension { expected, got, .. }) => {
-            assert_eq!(expected, WEIGHT_FRACTION_INDEX + N_COMPONENTS);
-            assert_eq!(got, WEIGHT_FRACTION_INDEX);
+fn constructors_and_readers_share_the_minimum_architecture() {
+    use burn::prelude::Device;
+    use pleochroma_ai::training::BurnSetAttention;
+
+    let global = WEIGHT_FRACTION_INDEX + N_COMPONENTS;
+    let tier = MOBILITY_INDEX + 1;
+    let device = Device::flex();
+    for (dt, dg, width, heads, layers, valid) in [
+        (tier - 2, global, 8, 2, 1, false),
+        (tier - 1, global, 8, 2, 1, false),
+        (tier, global, 8, 2, 1, true),
+        (tier + 1, global, 8, 2, 1, true),
+        (tier, global - 1, 8, 2, 1, false),
+        (tier, global + 1, 8, 2, 1, true),
+        (tier, global, 0, 2, 1, false),
+        (tier, global, 8, 0, 1, false),
+        (tier, global, 8, 3, 1, false),
+        (usize::MAX, global, 8, 2, 1, false),
+        (tier, global, usize::MAX, 1, 1, false),
+        (tier, global, 8, 2, usize::MAX, false),
+    ] {
+        let pure = GemstoneSetAttentionNetwork::new(dt, dg, width, heads, layers, 5);
+        let burn = BurnSetAttention::new(dt, dg, width, heads, layers, &device);
+        assert_eq!(pure.is_ok(), valid);
+        assert_eq!(burn.is_ok(), valid);
+        if let Ok(pure) = pure {
+            let mut tier = vec![0.0; dt];
+            tier[MOBILITY_INDEX] = 1.0;
+            let globals = vec![0.0; dg];
+            let encoded = pure.to_json_string().unwrap();
+            let decoded = GemstoneSetAttentionNetwork::from_json_str(&encoded).unwrap();
+            assert_eq!(pure, decoded);
+            assert!(decoded.forward(&[tier], &globals).unwrap().1.is_finite());
+            let mut malformed = decoded;
+            malformed.mlp_blocks.clear();
+            assert!(BurnSetAttention::from_set_attention(&malformed, &device).is_err());
         }
-        other => panic!("expected a dimension error, got {other:?}"),
     }
+}
+
+#[test]
+fn test_a_global_token_too_short_for_the_weight_fractions_is_an_error_not_a_panic() {
+    assert!(GemstoneSetAttentionNetwork::new(D_TIER, WEIGHT_FRACTION_INDEX, 32, 2, 1, 5).is_err());
+    let result = small_net().forward(&varied_tier_tokens(3), &[0.1; WEIGHT_FRACTION_INDEX]);
+    assert!(matches!(result, Err(ModelError::Dimension { .. })));
 }

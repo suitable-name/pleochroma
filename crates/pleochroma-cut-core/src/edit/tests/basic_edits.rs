@@ -1,6 +1,6 @@
 //! Basic per-field edit/undo round-trips: `AddTier`, `RemoveTier`,
 //! `ModifyTier`, `SetConstraint`, `SetPreform`, `SetGirdleDiameterMm`,
-//! `SetMaterial`, `SetMeta`.
+//! `SetMaterial`, `SetDesignText`, `SetGearIndexOffset`.
 
 use super::fixtures::{fresh_design, tier};
 use crate::{
@@ -180,7 +180,7 @@ fn set_girdle_diameter_mm_then_undo_restores_the_old_value() {
                 girdle_diameter_mm: Some(8.2),
             },
         )
-        .expect("set girdle diameter must apply");
+        .expect("set girdle width must apply");
     assert_eq!(design.girdle_diameter_mm, Some(8.2));
 
     assert!(history.undo(&mut design).unwrap());
@@ -214,40 +214,45 @@ fn set_material_then_undo_restores_the_old_selection() {
     assert_eq!(design, before);
 }
 
-/// `SetMeta` then undo must restore the previous headers/footnotes/gear
-/// reference angle wholesale, and applying it must not force a re-solve --
-/// none of those three fields feed `solve_meet_points`.
+/// Each of the two detail edits applies, names itself and undoes to the old values, and none
+/// of the fields feeds `solve_meet_points`, so the masts stay.
 #[test]
-fn set_meta_then_undo_restores_the_old_value() {
-    let mut design = fresh_design();
-    assert_eq!(design.meta.headers, Vec::<String>::new());
-    assert_eq!(design.meta.footnotes, Vec::<String>::new());
-    assert_eq!(design.meta.gear_reference_angle, 0.0);
-    let before = design.clone();
-    let before_solved = design.solve().expect("fresh design must solve");
-    let mut history = History::new();
+fn the_two_edits_swap_their_values_and_name_themselves() {
+    let fresh = fresh_design();
+    assert_eq!(fresh.meta.headers, Vec::<String>::new());
+    assert_eq!(fresh.meta.footnotes, Vec::<String>::new());
+    assert_eq!(fresh.meta.gear_index_offset, 0.0);
+    let masts = |design: &crate::design::Design| -> Vec<u64> {
+        let solved = design.solve().expect("the design must solve");
+        solved.iter().map(|tier| tier.mast.to_bits()).collect()
+    };
+    let text = Edit::SetDesignText {
+        headers: vec!["My Design".to_string()],
+        footnotes: vec!["Cut for a client".to_string()],
+    };
+    let offset = Edit::SetGearIndexOffset { teeth: 1.5 };
+    let mut with_text = fresh.meta.clone();
+    with_text.headers = vec!["My Design".to_string()];
+    with_text.footnotes = vec!["Cut for a client".to_string()];
+    let mut with_offset = fresh.meta.clone();
+    with_offset.gear_index_offset = 1.5;
 
-    history
-        .apply(
-            &mut design,
-            Edit::SetMeta {
-                headers: vec!["My Design".to_string()],
-                footnotes: vec!["Cut for a client".to_string()],
-                gear_reference_angle: 1.5,
-            },
-        )
-        .expect("set meta must apply");
-    assert_eq!(design.meta.headers, vec!["My Design".to_string()]);
-    assert_eq!(design.meta.footnotes, vec!["Cut for a client".to_string()]);
-    assert_eq!(design.meta.gear_reference_angle, 1.5);
-    // Purely metadata: the solved masts are untouched by the edit.
-    let after_solved = design.solve().expect("design must still solve");
-    let before_masts: Vec<f64> = before_solved.iter().map(|t| t.mast).collect();
-    let after_masts: Vec<f64> = after_solved.iter().map(|t| t.mast).collect();
-    assert_eq!(before_masts, after_masts);
+    for (edit, label, applied) in [
+        (text, "Change design details", with_text),
+        (offset, "Set index offset to 1.5", with_offset),
+    ] {
+        let mut design = fresh.clone();
+        let mut history = History::new();
+        assert_eq!(edit.describe(&design), label);
+        history
+            .apply(&mut design, edit.clone())
+            .expect("the edit applies");
+        assert_eq!(design.meta, applied, "{edit:?}");
+        assert_eq!(masts(&design), masts(&fresh), "{edit:?}");
 
-    assert!(history.undo(&mut design).unwrap());
-    assert_eq!(design, before);
+        assert!(history.undo(&mut design).unwrap());
+        assert_eq!(design, fresh);
+    }
 }
 
 /// `SetRiRangeChoice` then undo and redo moves the choice both ways, and applying it never

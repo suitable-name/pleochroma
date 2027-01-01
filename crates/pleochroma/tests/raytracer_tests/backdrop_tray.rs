@@ -14,11 +14,13 @@
 
 use glam::Vec3;
 use pleochroma::{
+    cast::f64_to_f32,
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::{
         materials::GemMaterial,
         raytracer::{
-            EnvironmentSource, LightingPreset, Ray, intersect_polyhedron, trace_spectral_ray,
+            EnvironmentSource, LightingPreset, Ray, TraceRay, intersect_polyhedron,
+            trace_spectral_ray,
         },
     },
     render_setup::Backdrop,
@@ -65,13 +67,15 @@ fn trace_y(
 ) -> f32 {
     let (seed, hero) = draws(i);
     trace_spectral_ray(
-        ray,
+        TraceRay {
+            initial_ray: ray,
+            max_bounces: MAX_BOUNCES,
+            environment,
+            rng_seed: seed,
+            hero_rand: hero,
+        },
         planes,
         material,
-        MAX_BOUNCES,
-        environment,
-        seed,
-        hero,
         None,
     )
     .y
@@ -93,21 +97,23 @@ const fn looking_up(x: f32) -> Ray {
     }
 }
 
-/// A thin colourless plate: a 1.6 x 1.6 x 0.1 box (two large facets, four sides).
+/// A thin colorless plate: a 1.6 x 1.6 x 0.1 box (two large facets, four sides).
 fn plate() -> Vec<GpuFacetPlane> {
     const HALF_WIDTH: f32 = 0.8;
     const HALF_THICKNESS: f32 = 0.05;
+    let face =
+        |normal: Vec3, d: f32| GpuFacetPlane::try_new(normal, d).expect("a valid plate face");
     vec![
-        GpuFacetPlane::new(Vec3::Y, -HALF_THICKNESS),
-        GpuFacetPlane::new(-Vec3::Y, -HALF_THICKNESS),
-        GpuFacetPlane::new(Vec3::X, -HALF_WIDTH),
-        GpuFacetPlane::new(-Vec3::X, -HALF_WIDTH),
-        GpuFacetPlane::new(Vec3::Z, -HALF_WIDTH),
-        GpuFacetPlane::new(-Vec3::Z, -HALF_WIDTH),
+        face(Vec3::Y, -HALF_THICKNESS),
+        face(-Vec3::Y, -HALF_THICKNESS),
+        face(Vec3::X, -HALF_WIDTH),
+        face(-Vec3::X, -HALF_WIDTH),
+        face(Vec3::Z, -HALF_WIDTH),
+        face(-Vec3::Z, -HALF_WIDTH),
     ]
 }
 
-/// The colourless, non-dispersive, isotropic plate material.
+/// The colorless, non-dispersive, isotropic plate material.
 fn clear_glass() -> GemMaterial {
     GemMaterial::new_custom("tray test glass", PLATE_INDEX, 0.0, 0.0, [0.0, 0.0, 0.0])
 }
@@ -191,10 +197,8 @@ fn a_primary_miss_equals_the_environment_in_that_direction() {
 /// What one vertical ray sees through the plate, as a fraction of the two directions it can
 /// reach. Returns `(mean through the plate, mean up, mean down)` over `PLATE_SAMPLES` samples
 /// of luminance, the up and down means being the misses beside the plate with the same draws.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the means are compared at f32 precision against the f32 tracer output"
-)]
+///
+/// The means are compared at f32 precision against the f32 tracer output.
 fn plate_means(preset: LightingPreset, tray: f32) -> (f32, f32, f32) {
     let planes = plate();
     let material = clear_glass();
@@ -206,7 +210,11 @@ fn plate_means(preset: LightingPreset, tray: f32) -> (f32, f32, f32) {
         down += f64::from(trace_y(&planes, &material, looking_down(2.0), env, i));
     }
     let n = f64::from(PLATE_SAMPLES);
-    ((through / n) as f32, (up / n) as f32, (down / n) as f32)
+    (
+        f64_to_f32(through / n),
+        f64_to_f32(up / n),
+        f64_to_f32(down / n),
+    )
 }
 
 /// Through a thin face-up plate the mean radiance is `R_slab * up + T_slab * down`.
@@ -247,7 +255,7 @@ fn what_you_see_around_the_stone_equals_what_a_leaked_ray_sees() {
 ///
 /// A vertical ray through the plate returns the tray radiance times the slab transmittance
 /// (the Fresnel transmission of both surfaces with the internal bounces;
-/// the glass is colourless, so no body absorption) when the backdrop is White, and nothing from
+/// the glass is colorless, so no body absorption) when the backdrop is White, and nothing from
 /// below when it is As Lit.
 ///
 /// - White: the mean is at least 0.5 times the tray radiance (a lower bound; the true value
@@ -260,10 +268,6 @@ fn what_you_see_around_the_stone_equals_what_a_leaked_ray_sees() {
 ///   standard error is 0.45 %); and every sample is at least as bright under the tray as
 ///   without it.
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the means are compared at f32 precision against the f32 tracer output"
-)]
 fn a_window_shows_the_backdrop() {
     let preset = LightingPreset::IsoHemisphere;
     let tray = Backdrop::White.resolve(preset, YAW, PITCH);
@@ -285,10 +289,11 @@ fn a_window_shows_the_backdrop() {
         surround += f64::from(trace_y(&planes, &material, looking_down(2.0), lit, i));
     }
     let n = f64::from(PLATE_SAMPLES);
+    // The means are compared at f32 precision against the f32 tracer output.
     let (white, black, surround) = (
-        (white / n) as f32,
-        (black / n) as f32,
-        (surround / n) as f32,
+        f64_to_f32(white / n),
+        f64_to_f32(black / n),
+        f64_to_f32(surround / n),
     );
     assert!(surround > 0.0, "the tray beside the plate must be seen");
     assert!(

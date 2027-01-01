@@ -1,0 +1,96 @@
+import { DiagramListView, CollapsedLibraryRail } from "../diagram_list.slint";
+import { DetailHeaderView } from "../detail_header.slint";
+import { CuttingTableView } from "../cutting_table.slint";
+import { AttachmentsView } from "../attachments_view.slint";
+import { LibraryModel } from "../../models/library.slint";
+import { EditorModel } from "../../models/editor.slint";
+import { ViewportModel } from "../../models/viewport.slint";
+import { Tab3dContent } from "tab_3d_content.slint";
+import { PreviewCover } from "preview_cover.slint";
+
+export component WorkspacePane inherits HorizontalLayout {
+    in property <bool> edit_wide;
+    in property <bool> guide_parked;
+    in property <length> window_height;
+    in property <length> window_width;
+    // The Tiers tab's drawn width and the widest it may be (`WindowState`).
+    in property <length> tiers_width: 640px;
+    in property <length> tiers_width_max: 1000px;
+    in-out property <int> active_tab;
+    callback active_tab_changed();
+    callback open_recent_native_file(string);
+    callback edit_view_entered();
+
+    // The placeholder covers the Design place only while a library entry is actually requested
+    // and its geometry has not arrived yet. A picture left on screen after its detail was
+    // cleared (`requested_entry_id` -1) is still valid: `clear_current_detail_display` leaves
+    // the viewport alone, so `view_owner == 2` alone must not hide it.
+    property <bool> preview_pending: ViewportModel.view_owner != 3
+        && !ViewportModel.shows_editor_design
+        && LibraryModel.requested_entry_id >= 0
+        && !LibraryModel.detail_geometry_ready;
+
+    spacing: 12px;
+
+    if !LibraryModel.panel_collapsed: DiagramListView {}
+    if LibraryModel.panel_collapsed: CollapsedLibraryRail {}
+
+    // Right: Detail Area (Header + Tab/View-Pill Row + Tab Content). The clipping
+    // Rectangle with `min-width: 0px` stops a tab whose content is wider than the room
+    // beside the library from widening the column past the window edge.
+    Rectangle {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        clip: true;
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            spacing: 6px;
+
+            DetailHeaderView {
+                // The one-line form while the editor's own design is on the picture; a
+                // library design or a render job's view shows its title and chips.
+                compact: ViewportModel.shows_editor_design && EditorModel.enabled;
+                // `user_collapsed`'s own default-collapse-under-900px-window
+                // fallback (see that property's doc comment) reads this.
+                window_height: root.window_height;
+                // `narrow`'s own chip-wrap threshold (see that property's doc
+                // comment for why it reads the WINDOW's width, not this
+                // column's).
+                window_width: root.window_width;
+                // The places segment (Design, Cutting Instructions, Files & Downloads) is
+                // at the header's right end; see `PlacesSegment`
+                // (`components/app/tab_pill_row.slint`).
+                active_tab <=> root.active_tab;
+                active_tab_changed => { root.active_tab_changed(); }
+            }
+
+            // Tab 0: the Design place -- see `Tab3dContent` (`components/app/tab_3d_content.slint`).
+            // It stays mounted while a library design is on its way; the placeholder covers it.
+            if root.active_tab == 0: PreviewCover {
+                vertical-stretch: 1;
+                pending: root.preview_pending;
+                message: LibraryModel.detail_placeholder;
+
+                Tab3dContent {
+                    edit_wide: root.edit_wide;
+                    guide_parked: root.guide_parked;
+                    window_height: root.window_height;
+                    window_width: root.window_width;
+                    tiers_width: root.tiers_width;
+                    tiers_width_max: root.tiers_width_max;
+                    open_recent_native_file(path) => { root.open_recent_native_file(path); }
+                    edit_view_entered => { root.edit_view_entered(); }
+                }
+            }
+
+            // Tab 1: Cutting Instructions Table
+            if root.active_tab == 1: CuttingTableView {}
+
+            // Tab 2: Attached Files & GemCAD downloads
+            if root.active_tab == 2: AttachmentsView {}
+        }
+    }
+}

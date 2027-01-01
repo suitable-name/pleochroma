@@ -9,18 +9,20 @@
 //! message is a postcard-encoded `ToWorker` in a transferred `ArrayBuffer`; it is
 //! processed asynchronously in order, and replies are posted back as `FromWorker`.
 //!
-//! Like `apps/pleochroma-web-compute`, everything but [`self_check`] is
-//! `#[cfg(target_arch = "wasm32")]`, so a native build of the workspace compiles this crate
-//! to that one pure module, which exists to be tested natively.
+//! The worker entry point is built for `wasm32`. The workspace tests the self-check
+//! and startup's device request order and failure messages natively.
 
 pub mod self_check;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod startup_acquire;
 
 #[cfg(target_arch = "wasm32")]
 mod entry {
     use std::{
         cell::{Cell, RefCell},
         collections::VecDeque,
-        pin::pin,
+        pin::{Pin, pin},
         rc::Rc,
         sync::Arc,
     };
@@ -54,6 +56,10 @@ mod entry {
     mod init;
     mod ray;
     mod trace;
+
+    /// A boxed future of this single-threaded Worker: it holds `Rc` state and JS values, so
+    /// it is not `Send`.
+    type LocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
     fn scope() -> DedicatedWorkerGlobalScope {
         js_sys::global().unchecked_into()
@@ -98,11 +104,8 @@ mod entry {
         let closure = Closure::once(move || {
             let _ = timeout_tx.send(());
         });
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "timeouts are a few seconds; an f64 `as i32` cast saturates"
-        )]
-        let timeout = timeout_ms.max(1.0) as i32;
+        // Timeouts are a few seconds; the helper is the saturating `as` cast.
+        let timeout = pleochroma::cast::f64_to_i32(timeout_ms.max(1.0));
         let timer_id = scope()
             .set_timeout_with_callback_and_timeout_and_arguments_0(
                 closure.as_ref().unchecked_ref(),
@@ -271,88 +274,92 @@ mod entry {
         }
     }
 
-    #[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-    async fn handle_message(state_rc: &Rc<RefCell<GpuWorkerState>>, message: ToWorker) {
-        // After a device loss everything but a new `Init` is ignored.
-        if device_lost() && !matches!(message, ToWorker::Init { .. }) {
-            if matches!(
-                message,
-                ToWorker::GpuCompile { .. } | ToWorker::TraceFullPass { .. }
-            ) {
-                post(&FromWorker::GpuLost {
-                    reason: "device is lost".to_string(),
-                });
+    fn handle_message(
+        state_rc: &Rc<RefCell<GpuWorkerState>>,
+        message: ToWorker,
+    ) -> LocalFuture<'_, ()> {
+        Box::pin(async move {
+            // After a device loss everything but a new `Init` is ignored.
+            if device_lost() && !matches!(message, ToWorker::Init { .. }) {
+                if matches!(
+                    message,
+                    ToWorker::GpuCompile { .. } | ToWorker::TraceFullPass { .. }
+                ) {
+                    post(&FromWorker::GpuLost {
+                        reason: "device is lost".to_string(),
+                    });
+                }
+                return;
             }
-            return;
-        }
-        match message {
-            ToWorker::Init {
-                protocol_version,
-                role,
-                worker_index: _,
-            } => init::handle_init(state_rc, protocol_version, role).await,
+            match message {
+                ToWorker::Init {
+                    protocol_version,
+                    role,
+                    worker_index: _,
+                } => init::handle_init(state_rc, protocol_version, role).await,
 
-            ToWorker::GpuCompile {
-                class,
-                kernels,
-                soft_ms,
-                hard_ms,
-            } => compile::handle_compile(state_rc, class, &kernels, soft_ms, hard_ms).await,
+                ToWorker::GpuCompile {
+                    class,
+                    kernels,
+                    soft_ms,
+                    hard_ms,
+                } => compile::handle_compile(state_rc, class, &kernels, soft_ms, hard_ms).await,
 
-            ToWorker::SetScene { scene_id, spec } => {
-                set_scene(state_rc, scene_id, spec, Vec::new());
-            }
+                ToWorker::SetScene { scene_id, spec } => {
+                    set_scene(state_rc, scene_id, spec, Vec::new());
+                }
 
-            ToWorker::SetGeometryScene {
-                scene_id,
-                spec,
-                tools,
-            } => {
-                set_scene(state_rc, scene_id, spec, tools);
-            }
-
-            ToWorker::SetEngine { scene_id, engine } => {
-                ray::set_engine(state_rc, scene_id, engine);
-            }
-
-            ToWorker::HdrMap { id, bytes } => load_hdr(state_rc, id, &bytes),
-
-            ToWorker::ClearHdr => {
-                let mut state = state_rc.borrow_mut();
-                state.cached_hdr = None;
-                drop_scene_using_hdr(&mut state);
-            }
-
-            ToWorker::TraceFullPass {
-                scene_id,
-                pass_id,
-                sample_offset,
-                spp,
-            } => {
-                let pass = trace::Pass {
+                ToWorker::SetGeometryScene {
                     scene_id,
-                    id: pass_id,
+                    spec,
+                    tools,
+                } => {
+                    set_scene(state_rc, scene_id, spec, tools);
+                }
+
+                ToWorker::SetEngine { scene_id, engine } => {
+                    ray::set_engine(state_rc, scene_id, engine);
+                }
+
+                ToWorker::HdrMap { id, bytes } => load_hdr(state_rc, id, &bytes),
+
+                ToWorker::ClearHdr => {
+                    let mut state = state_rc.borrow_mut();
+                    state.cached_hdr = None;
+                    drop_scene_using_hdr(&mut state);
+                }
+
+                ToWorker::TraceFullPass {
+                    scene_id,
+                    pass_id,
                     sample_offset,
                     spp,
-                };
-                let is_ray = state_rc
-                    .borrow()
-                    .cached_scene
-                    .as_ref()
-                    .is_some_and(|cached| cached.scene.engine().is_ray());
-                if is_ray {
-                    ray::trace_pass(state_rc, pass).await;
-                } else {
-                    trace::handle_full_pass(state_rc, pass).await;
+                } => {
+                    let pass = trace::Pass {
+                        scene_id,
+                        id: pass_id,
+                        sample_offset,
+                        spp,
+                    };
+                    let is_ray = state_rc
+                        .borrow()
+                        .cached_scene
+                        .as_ref()
+                        .is_some_and(|cached| cached.scene.engine().is_ray());
+                    if is_ray {
+                        ray::trace_pass(state_rc, pass).await;
+                    } else {
+                        trace::handle_full_pass(state_rc, pass).await;
+                    }
+                }
+
+                _ => {
+                    post(&FromWorker::Error {
+                        message: "unsupported message sent to GPU worker".to_string(),
+                    });
                 }
             }
-
-            _ => {
-                post(&FromWorker::Error {
-                    message: "unsupported message sent to GPU worker".to_string(),
-                });
-            }
-        }
+        })
     }
 
     fn drain_queue() {
@@ -368,6 +375,7 @@ mod entry {
                     break;
                 };
                 let state_rc = STATE.with(Rc::clone);
+                // The message future is boxed, so the drain loop keeps only a pointer.
                 handle_message(&state_rc, msg).await;
             }
         });

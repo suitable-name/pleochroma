@@ -4,7 +4,7 @@
 # units: lambda_nm; A = decadic absorbance, Caltech file values resampled to a 5 nm grid (derived digest, selfcheck/caltech_grid5nm.json); T = 10^-A; Napierian alpha = 2.303 A / path_cm; reflection loss and baseline offset NOT removed
 # path_cm: 0.0859
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/Beryl/Emerald_3570_a.asc and Emerald_3570_c.asc; delivered in docs/chromophores/primary-2026-10/selfcheck/caltech_grid5nm.json; research-2026-10-primary-data.md; wavelengths sorted ascending, values unchanged
-# note: shape only. The raw files (1290 rows each, 350-1124 nm) were not saved verbatim; this is the 5 nm resampling used for the color self-check. Baseline A ~0.19 (E_perp_c) / 0.28 (E_par_c) at 740-780 nm. Computed D65 L*a*b* 73.1/-38.1/16.6 (E_perp_c), 72.3/-41.0/2.5 (E_par_c); no measured color exists
+# note: shape only. This is the 5 nm resampling used for the color self-check. The prior local note quoted 1290 upstream rows per axis; upstream full counts are unverified. The separately retained axis records each have 1300 rows. Baseline A ~0.19 (E_perp_c) / 0.28 (E_par_c) at 740-780 nm. Computed D65 L*a*b* 73.1/-38.1/16.6 (E_perp_c), 72.3/-41.0/2.5 (E_par_c); no measured color exists
 lambda_nm,A_E_perp_c,A_E_par_c
 380,0.30147,0.30086
 385,0.32029,0.32697

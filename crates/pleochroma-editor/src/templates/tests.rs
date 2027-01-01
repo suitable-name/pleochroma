@@ -3,16 +3,13 @@
 use super::*;
 use pleochroma_cut_core::{ConstraintTier, templates::ShapeFamily};
 
+mod creation;
+mod refusals;
+
 fn selection(name: &str) -> MaterialSelection {
     MaterialSelection {
         name: Some(name.to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: None,
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
+        ..MaterialSelection::none()
     }
 }
 
@@ -22,7 +19,7 @@ fn choice(template_index: i32, gear_teeth: i32, material: MaterialSelection) -> 
         gear_teeth,
         material,
         girdle_diameter_mm: None,
-        custom_materials: Vec::new(),
+        custom_materials: Arc::new(Vec::new()),
     }
 }
 
@@ -36,18 +33,77 @@ fn index_of(family: ShapeFamily) -> i32 {
 }
 
 #[test]
+fn the_new_girdle_width_is_read_like_every_number() {
+    for (text, want) in [
+        ("", None),
+        ("  ", None),
+        ("6.5", Some(6.5)),
+        ("6,5", Some(6.5)),
+        (" 12 ", Some(12.0)),
+        ("13/2", Some(6.5)),
+        ("200", Some(200.0)),
+        ("0.001", Some(0.001)),
+    ] {
+        assert_eq!(parse_new_girdle_width(text), Ok(want), "{text:?}");
+    }
+    let range = format!(
+        "The girdle width must be a number above 0 and at most {MAX_NEW_GIRDLE_WIDTH_MM} mm."
+    );
+    for text in ["0", "-3", "200.01", "201", "inf", "NaN", "1e400"] {
+        assert_eq!(parse_new_girdle_width(text), Err(range.clone()), "{text:?}");
+    }
+    assert_eq!(
+        parse_new_girdle_width("abc"),
+        Err("Girdle Width 'abc' is not a number.".to_string())
+    );
+    let broken = parse_new_girdle_width("1/0").unwrap_err();
+    assert!(
+        broken.starts_with("Girdle Width '1/0' cannot be calculated: "),
+        "{broken}"
+    );
+    assert_eq!(
+        parse_new_girdle_width("6,5 + 0.5"),
+        Err(
+            "Girdle Width '6,5 + 0.5' uses a comma as the decimal mark: type 6.5 + 0.5."
+                .to_string()
+        )
+    );
+}
+
+#[test]
+fn the_card_count_is_the_gallerys_length() {
+    assert_eq!(template_card_count(), template_cards().len());
+}
+
+#[test]
 fn every_template_gets_a_card_after_empty() {
     let cards = template_cards();
-    assert_eq!(
-        cards.len(),
-        pleochroma_cut_core::templates::TEMPLATES.len() + 1
-    );
+    assert_eq!(cards.len(), TEMPLATES.len() + 1);
     assert_eq!(cards[0].name, "Empty");
-    assert!(cards.iter().all(|card| card.ready));
+    for (card, spec) in cards[1..].iter().zip(TEMPLATES.iter()) {
+        assert_eq!(card.name, spec.name);
+        assert_eq!(card.shape, spec.shape);
+        assert_eq!(card.description, spec.description);
+    }
+}
+
+#[test]
+fn the_empty_card_reads_the_same_in_both_lists() {
+    let cards = template_cards();
+    let empty = &cards[0];
+    let blank = gallery_cards()
+        .into_iter()
+        .find(|card| card.template_index == 0)
+        .expect("blank card");
+    assert_eq!(empty.name, "Empty");
+    assert_eq!(empty.shape, "Blank design");
     assert_eq!(
-        cards[1].name,
-        pleochroma_cut_core::templates::TEMPLATES[0].name
+        empty.description,
+        "No starting tiers: you build them yourself."
     );
+    assert_eq!(blank.name, empty.name);
+    assert_eq!(blank.shape, empty.shape);
+    assert_eq!(blank.description, empty.description);
 }
 
 /// The flat list keeps the numbering the web app and the guide use: indices 1 to 5 name
@@ -119,6 +175,8 @@ fn grouped_cards_keep_their_session_indices() {
     for card in cards.iter().filter(|card| card.template_index >= 1) {
         let spec = template_spec(card.template_index).expect("a template");
         assert_eq!(card.name, spec.name);
+        assert_eq!(card.shape, spec.shape);
+        assert_eq!(card.description, spec.description);
         assert_eq!(card.design_ri, Some(spec.design_ri));
         assert_eq!(
             card.default_material.as_deref(),
@@ -130,6 +188,10 @@ fn grouped_cards_keep_their_session_indices() {
     assert!(template_spec(0).is_none());
     assert!(template_spec(-1).is_none());
     assert!(template_spec(i32::try_from(TEMPLATES.len()).unwrap() + 1).is_none());
+    // The extremes: `i32::MIN - 1` would overflow, so the lookup never subtracts unchecked.
+    assert!(template_spec(i32::MIN).is_none());
+    assert!(template_spec(i32::MIN + 1).is_none());
+    assert!(template_spec(i32::MAX).is_none());
 }
 
 /// The gear combo of each card lists the template's allowed gears, 96 first.
@@ -151,7 +213,8 @@ fn card_gears_are_the_allowed_gears() {
 #[test]
 fn every_gallery_design_solves_and_closes() {
     for card in gallery_cards() {
-        let design = gallery_design(card.template_index);
+        let design = gallery_design(card.template_index)
+            .unwrap_or_else(|e| panic!("{}: no design: {e}", card.name));
         design
             .solve()
             .unwrap_or_else(|e| panic!("{}: failed to solve: {e:?}", card.name));
@@ -162,6 +225,37 @@ fn every_gallery_design_solves_and_closes() {
             "{}",
             card.name
         );
+    }
+}
+
+/// The gallery thumbnail is a `Result`, never a hidden panic: every template index builds a
+/// design, and an index with no template falls back to the bare legacy preform.
+#[test]
+fn gallery_design_builds_for_every_index_and_falls_back_for_unknown_ones() {
+    let count = i32::try_from(TEMPLATES.len()).expect("a few templates");
+    for index in 0..=count {
+        let design = gallery_design(index).unwrap_or_else(|e| panic!("index {index}: {e}"));
+        assert!(design.meta.gear_teeth > 0, "index {index}");
+    }
+    for index in [-1, count + 1, i32::MAX, i32::MIN] {
+        let design = gallery_design(index).unwrap_or_else(|e| panic!("index {index}: {e}"));
+        assert_eq!(design.tiers.len(), 0, "index {index}");
+        assert_eq!(design.meta.gear_teeth, 96, "index {index}");
+    }
+}
+
+/// A choice with no gear teeth is refused with a sentence that names the template, and no
+/// session is built.
+#[test]
+fn create_from_template_refuses_a_gearless_choice_naming_the_template() {
+    let count = i32::try_from(TEMPLATES.len()).expect("a few templates");
+    for index in 1..=count {
+        let spec = template_spec(index).expect("a template");
+        let request = choice(index, 0, spec.default_material_selection());
+        let error = create_from_template(&request)
+            .err()
+            .unwrap_or_else(|| panic!("{}: a gearless choice was accepted", spec.name));
+        assert!(error.contains(spec.name), "{error}");
     }
 }
 
@@ -215,7 +309,7 @@ fn a_refused_gate_keeps_the_template_angles_and_says_why() {
 
 #[test]
 fn the_material_note_says_whether_angles_will_change() {
-    let oval = &TEMPLATES[5];
+    let oval = template_spec(index_of(ShapeFamily::Oval)).expect("the oval template");
     assert!(material_note(oval, "Sapphire", 1.768).contains("used as authored"));
     let adapted = material_note(oval, "Quartz", 1.544);
     assert!(adapted.contains("adapted"), "{adapted}");
@@ -341,18 +435,149 @@ fn a_missing_or_bad_stone_width_leaves_the_width_unset() {
     assert_eq!(created.session.design.girdle_diameter_mm, Some(8.25));
 }
 
+/// Independent optical control for the plain, unoriented Quartz fixtures.
+fn quartz_for(design: &Design) -> GemMaterial {
+    use pleochroma::{cast::f64_to_f32, render_setup::material_for_stone_oriented};
+    use pleochroma_cut_core::material::{BuiltinMaterials, MaterialLookup};
+
+    let solved = design.solve().expect("the fixture solves");
+    let stone = crate::rating::PreparedStone::new(design, &solved).expect("a closed fixture");
+    material_for_stone_oriented(
+        BuiltinMaterials.lookup("Quartz").expect("built-in Quartz"),
+        f64_to_f32(design.girdle_diameter_mm.unwrap_or_default()),
+        stone.finished().geometry().planes,
+        None,
+    )
+}
+
+/// Compare the exact geometry-only path used by adaptation with a measured check.
+fn compare_template_checks(design: &Design, n_from: f64) -> RetargetCheck {
+    use crate::retarget::metrics::{
+        RetargetMetrics,
+        reference::{canonical_column, count_columns},
+    };
+
+    let target = resolved_material_from_selection_for_design(&selection("Quartz"), &[], design)
+        .expect("built-in Quartz");
+    let plan = crate::retarget::plan::build_shift_plan_from(
+        design,
+        n_from,
+        &target,
+        CrownShift::default(),
+    )
+    .expect("valid source index");
+    assert!(!plan.is_empty());
+    let (skipped, skipped_count) = count_columns(|| template_check(design, &plan));
+    assert_eq!(skipped_count, 0);
+    assert_eq!(skipped.metrics, RetargetMetrics::default());
+
+    let (measured, measured_count) = count_columns(|| {
+        check_retarget(&CheckInputs {
+            girdle: None,
+            design,
+            plan: &plan,
+            current_gem: None,
+            metrics: MetricsRequest::Measure,
+        })
+    });
+    assert_eq!(skipped.validity, measured.validity);
+    assert_eq!(skipped.candidate, measured.candidate);
+    assert_eq!(skipped.anchors, measured.anchors);
+    for check in [&skipped, &measured] {
+        let baseline = check.baseline.as_ref().expect("the original meet network");
+        assert_eq!(baseline.original(), design);
+        assert!(baseline.original().tier_ids_eq(design));
+    }
+    assert_eq!(skipped.allows_apply(), measured.allows_apply());
+    assert_eq!(measured.metrics.current_in_current, None);
+    assert_eq!(
+        measured.metrics.current_in_target,
+        Some(canonical_column(design, &quartz_for(design)))
+    );
+    // A failed projection can still return a proposed design without a solved candidate.
+    if measured.metrics.retargeted_in_target.is_some() {
+        let candidate = measured.candidate.as_ref().expect("a measured candidate");
+        assert_eq!(measured_count, 2);
+        assert_eq!(
+            measured.metrics.retargeted_in_target,
+            Some(canonical_column(candidate, &quartz_for(candidate)))
+        );
+    } else {
+        assert!(!measured.allows_apply());
+        assert_eq!(measured_count, 1);
+    }
+    skipped
+}
+
+#[test]
+fn the_template_check_measures_no_columns() {
+    use pleochroma_vault::test_designs::{self, TestDesign};
+
+    let Some(text) = test_designs::asc(TestDesign::Rbc445) else {
+        return;
+    };
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("the fixture parses");
+    let mut design =
+        Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
+    design.material = selection("Diamond");
+    let skipped = compare_template_checks(&design, design.effective_refractive_index());
+    assert!(skipped.candidate.is_some());
+}
+
+fn named_template(name: &str) -> i32 {
+    let position = TEMPLATES
+        .iter()
+        .position(|spec| spec.name == name)
+        .expect("named template");
+    session_index(position)
+}
+
+#[test]
+fn the_builtin_brilliant_adapts_to_quartz_without_tracing_columns() {
+    use crate::retarget::metrics::reference::count_columns;
+
+    let index = named_template("Standard Round Brilliant");
+    let spec = template_spec(index).expect("the brilliant");
+    let request = choice(index, spec.gear_teeth, selection("Quartz"));
+    let design = EditorSession::try_from_template(spec.fresh_spec(request.material.clone()), index)
+        .expect("the brilliant builds")
+        .design;
+    let skipped = compare_template_checks(&design, spec.design_ri);
+    let candidate = skipped.candidate.as_ref().expect("the adapted brilliant");
+    assert_ne!(candidate.tiers, design.tiers);
+    assert!(
+        skipped.validated_edit(&design).is_ok(),
+        "{:?}",
+        skipped.validity
+    );
+
+    let (created, count) = count_columns(|| create_from_template(&request));
+    let created = created.expect("the adapted template builds");
+    assert_eq!(count, 0);
+    assert!(created.adaptation.adapted(), "{:?}", created.adaptation);
+    assert_eq!(created.session.design.tiers, candidate.tiers);
+}
+
 /// A material of a different index either adapts the angles (the gate passed, so
 /// the stone is closed and some angle moved) or keeps the template's angles
 /// exactly (the gate refused). It never leaves angles half-changed, and the chosen
 /// material is the design's either way.
 #[test]
 fn another_material_adapts_or_keeps_the_angles_never_half_way() {
-    for spec_index in [1, 6, 7, 8, 9] {
+    let brilliant = named_template("Standard Round Brilliant");
+    for spec_index in [
+        brilliant,
+        index_of(ShapeFamily::Oval),
+        index_of(ShapeFamily::Cushion),
+        named_template("Emerald Step Cut"),
+        index_of(ShapeFamily::Princess),
+    ] {
         let spec = template_spec(spec_index).expect("a template");
         let authored = spec.tiers();
         for material in ["Diamond", "Quartz", "Sapphire"] {
             let created =
-                create_from_template(&choice(spec_index, 96, selection(material))).expect("builds");
+                create_from_template(&choice(spec_index, spec.gear_teeth, selection(material)))
+                    .expect("builds");
             let design = &created.session.design;
             assert_eq!(design.material.name.as_deref(), Some(material));
             let angles_moved = design
@@ -361,6 +586,17 @@ fn another_material_adapts_or_keeps_the_angles_never_half_way() {
                 .zip(&authored)
                 .any(|(made, wanted)| made.angle_deg.to_bits() != wanted.angle_deg.to_bits());
             let label = format!("{} in {material}", spec.name);
+            assert_eq!(design.tiers.len(), authored.len(), "{label}");
+            if spec_index == brilliant && material == "Quartz" {
+                assert!(
+                    matches!(&created.adaptation, AngleAdaptation::Adapted { .. }),
+                    "{label}: expected adaptation, got {:?}",
+                    created.adaptation
+                );
+                design
+                    .solve()
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+            }
             match &created.adaptation {
                 AngleAdaptation::NotNeeded => {
                     assert_eq!(material, spec.default_material, "{label}");
@@ -373,7 +609,12 @@ fn another_material_adapts_or_keeps_the_angles_never_half_way() {
                         "{label}: safe as authored, but an angle changed"
                     );
                     // The Shift's rule asks for no part of the change of this design.
-                    let part = crate::retarget::plan::shift_part(design, spec.design_ri, *n_to);
+                    let part = crate::retarget::plan::shift_part(
+                        design,
+                        spec.design_ri,
+                        *n_to,
+                        CrownShift::default(),
+                    );
                     assert!(part <= 0.0, "{label}: part {part}");
                 }
                 AngleAdaptation::Adapted {
@@ -408,7 +649,7 @@ fn another_material_adapts_or_keeps_the_angles_never_half_way() {
 /// corner mains run level along the rounding and corner faces), the emerald and the princess.
 /// The oval's crown keeps its girdle line level by angle relations (the side and end crown
 /// mains' angles against their girdle distances), which a retarget's common crown scaling
-/// need not keep, so for the oval the spread is printed (run with `--nocapture`), not asserted.
+/// need not keep. Its spread must still be finite.
 #[test]
 fn a_template_made_in_another_material_keeps_its_meet_points() {
     for (position, spec) in TEMPLATES.iter().enumerate() {
@@ -440,10 +681,9 @@ fn a_template_made_in_another_material_keeps_its_meet_points() {
                 .unwrap_or_else(|| panic!("{label}: no girdle line"));
             let spread = 100.0 * (level.top.1 - level.top.0).max(level.bottom.1 - level.bottom.0)
                 / level.width;
-            eprintln!(
-                "{label}: adapted {}, girdle line spread {spread:.3} % of the width, cut in by {:?}",
-                created.adaptation.adapted(),
-                level.cut_in
+            assert!(
+                spread.is_finite(),
+                "{label}: invalid girdle line spread {spread}"
             );
             if spec.family != ShapeFamily::Oval {
                 assert!(
@@ -460,9 +700,17 @@ fn a_template_made_in_another_material_keeps_its_meet_points() {
 /// template cut from no material is left alone.
 #[test]
 fn no_material_counts_as_the_legacy_index() {
-    let created = create_from_template(&choice(4, 96, MaterialSelection::none())).expect("builds");
+    let index = named_template("Simple Teaching Design");
+    let created =
+        create_from_template(&choice(index, 96, MaterialSelection::none())).expect("builds");
     assert_eq!(created.adaptation, AngleAdaptation::NotNeeded);
-    assert_eq!(created.session.design.material.name, None);
+    let design = &created.session.design;
+    assert_eq!(design.material, MaterialSelection::none());
+    assert_eq!(
+        design.effective_refractive_index(),
+        design.meta.refractive_index
+    );
+    assert_eq!(design.meta.refractive_index, 1.54);
 }
 
 /// A typed index counts like a material of that index.
@@ -470,27 +718,51 @@ fn no_material_counts_as_the_legacy_index() {
 fn a_typed_refractive_index_is_compared_too() {
     let oval = index_of(ShapeFamily::Oval);
     let same = MaterialSelection {
-        name: None,
-        specific_gravity_override: None,
         refractive_index_override: Some(1.77),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
+        ..MaterialSelection::none()
     };
-    let created = create_from_template(&choice(oval, 96, same)).expect("builds");
+    let request = choice(oval, 96, same);
+    let created = create_from_template(&request).expect("builds");
+    assert_eq!(created.session.design.material, request.material);
+    assert_eq!(created.session.design.effective_refractive_index(), 1.77);
     assert_eq!(created.adaptation, AngleAdaptation::NotNeeded);
     let other = MaterialSelection {
-        name: None,
-        specific_gravity_override: None,
         refractive_index_override: Some(1.45),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
+        ..MaterialSelection::none()
     };
-    let created = create_from_template(&choice(oval, 96, other)).expect("builds");
+    let request = choice(oval, 96, other);
+    let created = create_from_template(&request).expect("builds");
+    assert_eq!(created.session.design.material, request.material);
+    assert_eq!(created.session.design.effective_refractive_index(), 1.45);
     assert_ne!(created.adaptation, AngleAdaptation::NotNeeded);
+}
+
+#[test]
+fn an_unnamed_template_uses_only_the_schedule_for_its_shift() {
+    use crate::retarget::metrics::reference::count_columns;
+
+    let request = choice(index_of(ShapeFamily::Oval), 96, MaterialSelection::none());
+    let (created, count) = count_columns(|| create_from_template(&request));
+    assert_eq!(count, 0);
+    let created = created.expect("legacy geometry");
+    let mut design = created.session.design;
+    assert_eq!(design.material, request.material);
+    let n_to = match created.adaptation {
+        AngleAdaptation::Adapted { n_to, .. }
+        | AngleAdaptation::KeptTemplateAngles { n_to, .. }
+        | AngleAdaptation::SafeAsAuthored { n_to, .. } => n_to,
+        AngleAdaptation::NotNeeded => panic!("the oval needs a different index"),
+    };
+    assert_eq!(n_to, design.meta.refractive_index);
+    for index in [1.54, 1.91] {
+        design.meta.refractive_index = index;
+        let target = target_material_or_own_index(&design, &[]).expect("geometry alone");
+        assert_eq!(target.n_d(), index);
+        assert!(target.material().is_none());
+    }
+    design.meta.refractive_index = 0.0;
+    assert_eq!(
+        target_material_or_own_index(&design, &[]),
+        Err(MaterialProblem::InvalidRefractiveIndex(0.0).sentence())
+    );
 }

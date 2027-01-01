@@ -2,102 +2,56 @@
 //!
 //! Benchmarks use the public API only:
 //!
-//! - `probe_*`: the body of the original `refit::area_at` reproduced step for step
-//!   (`Design::planes_from_solved` with one mast changed, `build_solid_mesh`, the ring-area
-//!   sum for the flat's plane). One bisection step of the full-mesh refit is one such probe.
+//! - `probe_*`: one full-mesh probe (`refit::flat_area_at` with `AreaMethod::FullMesh`): the
+//!   plane rebuild with one mast changed, `build_solid_mesh`, the flat's ring area.
 //! - `refit_full_mesh` / `refit_clipped`: `retarget::refit::refit_flats_by` over a candidate
 //!   whose pinned flats are all 0.7 x lower (bigger) than the design's, with
 //!   `AreaMethod::FullMesh` (a mesh at every probe) and `AreaMethod::Clipped` (one mesh per
-//!   flat, other probes clip the flat's facet out of its own plane). `main` also prints the
-//!   largest mast difference between the two.
-//! - `check_*`: the whole Retarget check (`retarget::check::check_retarget`) with a fixed
-//!   crown, so the flats change size and the refit runs.
+//!   flat, other probes clip the flat's facet out of its own plane).
+//! - `check_fixed_crown`: `check::check_retarget` with the plan and materials built beforehand
+//!   and the crown fixed, so the flats change size and the refit runs; the three metric
+//!   columns are measured as the dialog measures them (`MetricsRequest::Measure`).
 //!
-//! Probes per refitted flat: 2 bracket probes plus 35 bisection steps (the bracket is
-//! `[1e-4, 3.0] * scale` and stops at a width of `1e-10 * scale`), so 37. A flat whose bracket
-//! does not enclose the target stops after 2 probes.
+//! A bisection makes two bracket probes plus the halvings to one `f32` step of the plane
+//! offset (about 27 for a table at scale 1): the bracket is `[1e-4, 3.0] * scale` and it ends
+//! when its two ends round to the same or to neighbouring `f32` plane offsets. A flat whose
+//! bracket does not enclose the target stops after 2 probes.
 //!
-//! Estimated refit cost = 37 x `probe_authored` x (number of refitted flats). `main` prints,
-//! per fixture, the plane count, the flat tiers and the number of refitted masts (`anchors`).
+//! A full-mesh refit costs one probe per step; a clipped refit builds about one mesh per flat.
 //!
 //! Run: `cargo bench -p pleochroma-editor --bench retarget_refit`.
 
 use divan::black_box;
-use pleochroma::{
-    geometry::{
-        meet_solver::MeetConstraint,
-        stone_metrics::{SolidStatus, build_solid_mesh},
-    },
-    optics::{LightingPreset, materials::GemMaterial},
-};
-use pleochroma_cut_core::{BuiltinMaterials, Design, MaterialSelection, templates::TEMPLATES};
+use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma_cut_core::{Design, MaterialSelection};
 use pleochroma_editor::{
+    material_lookup::{StoneMaterial, design_stone_material},
     retarget::{
-        CrownShift,
+        CrownShift, RetargetPlan,
         anchors::scale_reference_mast,
         build_plan,
-        check::{CheckInputs, check_retarget},
-        refit::{AreaMethod, refit_flats_by},
-        validity::{StoneAnalysis, analyze, polygon_area},
+        check::{CheckInputs, MetricsRequest, check_retarget},
+        refit::{AreaMethod, flat_area_at, refit_flats_by},
+        test_fixtures::template_fixture,
+        validity::{StoneAnalysis, analyze},
+        view::resolved_material_from_selection_for_design,
     },
-    templates::gallery_design,
 };
 
-/// Probes in one fully bisected refit of one flat (2 bracket probes plus 35 steps).
-const PROBES_PER_FLAT: u32 = 37;
-
-// Fixture template names; `main` prints the real plane counts.
+// Fixture template names.
 const OVAL: &str = "Oval Brilliant";
 const CUSHION: &str = "Cushion Brilliant";
 const EMERALD: &str = "Emerald Step Cut";
 const ROUND: &str = "Standard Round Brilliant";
 
 fn main() {
-    for name in [ROUND, OVAL, CUSHION, EMERALD] {
-        let (design, analysis) = fixture(name);
-        let flats: Vec<&str> = analysis
-            .flats
-            .iter()
-            .map(|flat| design.tiers[flat.tier_index].name.as_str())
-            .collect();
-        let (plan_target, check) = run_check(&design);
-        eprintln!(
-            "[retarget_refit] {name}: {} planes, flats {flats:?}, target {plan_target}, \
-             refitted masts (anchors) {}, probes per refitted flat {PROBES_PER_FLAT}",
-            analysis.planes.len(),
-            check.anchors.len(),
-        );
-        let (candidate_design, candidate, original) = refit_inputs(name);
-        let run = |method| {
-            refit_flats_by(
-                method,
-                &candidate_design,
-                &candidate.solved,
-                &candidate.flats,
-                &original,
-                &|| false,
-            )
-        };
-        let (by_mesh, by_clip) = (run(AreaMethod::FullMesh), run(AreaMethod::Clipped));
-        let largest_difference = by_mesh
-            .iter()
-            .zip(&by_clip)
-            .map(|(mesh, clip)| (mesh.new_mast - clip.new_mast).abs())
-            .fold(0.0_f64, f64::max);
-        eprintln!(
-            "[retarget_refit] {name}: refit_flats refits {} flats by mesh and {} by clip, \
-             largest mast difference {largest_difference:e}",
-            by_mesh.len(),
-            by_clip.len(),
-        );
-    }
     divan::main();
 }
 
 /// A candidate whose pinned flats are all lower (bigger) than the design's, that candidate's
 /// analysis, and the design's own analysis: the inputs of `refit_flats_by`.
 fn refit_inputs(name: &str) -> (Design, StoneAnalysis, StoneAnalysis) {
-    let (design, original) = fixture(name);
+    let (design, original) = template_fixture(name);
     let mut candidate_design = design.clone();
     for flat in &original.flats {
         if let Some(mast) = scale_reference_mast(&design, flat.tier_index) {
@@ -117,24 +71,11 @@ fn refit(bencher: divan::Bencher, name: &str, method: AreaMethod) {
         black_box(refit_flats_by(
             method,
             black_box(&design),
-            &candidate.solved,
-            &candidate.flats,
+            &candidate,
             black_box(&original),
             &|| false,
         ))
     });
-}
-
-/// The template's design and its solved analysis (no meet baseline needed).
-fn fixture(name: &str) -> (Design, StoneAnalysis) {
-    let position = TEMPLATES
-        .iter()
-        .position(|template| template.name == name)
-        .unwrap_or_else(|| panic!("template {name:?} is not in TEMPLATES"));
-    let index = i32::try_from(position + 1).expect("template index fits i32");
-    let design = gallery_design(index);
-    let analysis = analyze(&design, false).expect("the template must solve and close");
-    (design, analysis)
 }
 
 /// A target material other than the template's own, so the angles move.
@@ -157,21 +98,17 @@ fn target_selection(design: &Design) -> MaterialSelection {
     }
 }
 
-/// One whole check with the crown fixed, so the flats change size.
-fn run_check(design: &Design) -> (String, pleochroma_editor::retarget::check::RetargetCheck) {
+/// The plan and the current gem a check needs, built once per bench: the plan targets a
+/// material other than the template's own, and the current gem is the design's own material
+/// as the editor resolves it (none when the design names none).
+fn check_inputs(design: &Design) -> (RetargetPlan, Option<StoneMaterial>) {
     let selection = target_selection(design);
-    let label = selection.name.clone().unwrap_or_default();
-    let target = selection.resolve(&BuiltinMaterials);
-    let plan = build_plan(design, &target, CrownShift::fixed(), &[]);
-    let current = GemMaterial::diamond();
-    let inputs = CheckInputs {
-        girdle: None,
-        design,
-        plan: &plan,
-        current_gem: Some(&current),
-        lighting: LightingPreset::RingLights,
-    };
-    (label, check_retarget(&inputs))
+    let target = resolved_material_from_selection_for_design(&selection, &[], design)
+        .expect("the target material is in the catalog");
+    let plan = build_plan(design, &target, CrownShift::fixed(), &[])
+        .expect("the template has a valid source index");
+    let current = design_stone_material(design, &[]).ok();
+    (plan, current)
 }
 
 /// Which mast one probe evaluates.
@@ -185,32 +122,8 @@ enum Mast {
     BracketHigh,
 }
 
-/// `refit::area_at`, reproduced: the area of the facet of tier `tier_index` at mast `mast`.
-fn probe_once(
-    design: &Design,
-    analysis: &StoneAnalysis,
-    work: &mut [pleochroma::geometry::meet_solver::SolvedTier],
-    tier_index: usize,
-    mast: f64,
-) -> f64 {
-    let plane_index = analysis.ranges[tier_index].start;
-    let previous = work[tier_index].mast;
-    work[tier_index].mast = mast;
-    let planes = design.planes_from_solved(work);
-    work[tier_index].mast = previous;
-    match build_solid_mesh(&planes) {
-        SolidStatus::Closed(mesh) => mesh
-            .rings
-            .iter()
-            .filter(|(plane, ring)| *plane == plane_index && ring.len() >= 3)
-            .map(|(_, ring)| polygon_area(ring))
-            .sum(),
-        _ => 0.0,
-    }
-}
-
 fn probe(bencher: divan::Bencher, name: &str, which: Mast) {
-    let (design, analysis) = fixture(name);
+    let (design, analysis) = template_fixture(name);
     let flat = analysis
         .flats
         .first()
@@ -226,12 +139,11 @@ fn probe(bencher: divan::Bencher, name: &str, which: Mast) {
         Mast::BracketLow => 1e-4 * scale,
         Mast::BracketHigh => 3.0 * scale,
     };
-    let mut work = analysis.solved.clone();
     bencher.bench_local(|| {
-        black_box(probe_once(
+        black_box(flat_area_at(
+            AreaMethod::FullMesh,
             black_box(&design),
             black_box(&analysis),
-            &mut work,
             flat.tier_index,
             black_box(mast),
         ))
@@ -239,8 +151,16 @@ fn probe(bencher: divan::Bencher, name: &str, which: Mast) {
 }
 
 fn check(bencher: divan::Bencher, name: &str) {
-    let (design, _) = fixture(name);
-    bencher.bench_local(|| black_box(run_check(black_box(&design))));
+    let (design, _) = template_fixture(name);
+    let (plan, current) = check_inputs(&design);
+    let inputs = CheckInputs {
+        girdle: None,
+        design: &design,
+        plan: &plan,
+        current_gem: current.as_ref(),
+        metrics: MetricsRequest::Measure,
+    };
+    bencher.bench_local(|| black_box(check_retarget(&inputs)));
 }
 
 macro_rules! fixture_benches {
@@ -278,7 +198,7 @@ macro_rules! fixture_benches {
                 refit(bencher, $name, AreaMethod::Clipped);
             }
 
-            /// The whole Retarget check (includes metrics and any refit).
+            /// `check_retarget` with the plan and materials built beforehand and the crown fixed.
             #[divan::bench(sample_count = 5, sample_size = 1)]
             fn check_fixed_crown(bencher: divan::Bencher) {
                 check(bencher, $name);

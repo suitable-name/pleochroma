@@ -19,11 +19,12 @@ use crate::{
     },
     renderer::gpu::{
         compute,
+        self_check_error::{InCheck, SelfCheck},
         transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
     },
 };
 
-use super::{biaxial_test_directions_filtered, biaxial_test_indicatrices};
+use super::{biaxial_test_directions_in_frame, biaxial_test_indicatrices};
 
 /// One input case for the assigned mode alpha biaxial check.
 #[repr(C)]
@@ -74,7 +75,7 @@ fn build_assigned_mode_alpha_biaxial_cases()
     for (_, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
         // The gamma-only completion, then alpha turned about gamma (the framed constructor
         // `BiaxialIndicatrix::from_oriented_frame`, as `GemMaterial::alpha_axis` sets it). The
-        // directions are filtered in the frame they are evaluated in.
+        // fixture includes the optic axes themselves in each frame.
         let frames = [
             None,
             Some(alpha_axis_from_turn(gamma_axis, 37.0)),
@@ -84,9 +85,9 @@ fn build_assigned_mode_alpha_biaxial_cases()
             let ind = BiaxialIndicatrix::from_oriented_frame(
                 n_alpha, n_beta, n_gamma, gamma_axis, alpha_axis,
             );
-            for k in biaxial_test_directions_filtered(
-                n_alpha, n_beta, n_gamma, gamma_axis, alpha_axis, 1e-4,
-            ) {
+            for k in
+                biaxial_test_directions_in_frame((n_alpha, n_beta, n_gamma), gamma_axis, alpha_axis)
+            {
                 for &(alpha_o, alpha_beta, alpha_e) in &alpha_triples {
                     for is_extraordinary in [false, true] {
                         cases.push(AssignedModeAlphaBiaxialCase {
@@ -120,13 +121,17 @@ fn build_assigned_mode_alpha_biaxial_cases()
 
 /// Runs the assigned mode alpha biaxial check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_assigned_mode_alpha_biaxial(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<AssignedModeAlphaBiaxialCase> {
+) -> SelfCheck<UlpCheckResult<AssignedModeAlphaBiaxialCase>> {
     let (cases, frame_axes) = build_assigned_mode_alpha_biaxial_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -162,8 +167,10 @@ pub fn run_assigned_mode_alpha_biaxial(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("eigenmodes_biaxial::assigned_mode_alpha")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total, "eigenmodes_biaxial::assigned_mode_alpha")?;
 
     let mut acc = UlpAccumulator::new(
         "assigned_mode_alpha_biaxial",
@@ -193,5 +200,5 @@ pub fn run_assigned_mode_alpha_biaxial(
         let cpu = assigned_mode_alpha(&tensor, e_hat);
         acc.record(case, "alpha", cpu, gpu_out[idx]);
     }
-    acc.finish()
+    Ok(acc.finish())
 }

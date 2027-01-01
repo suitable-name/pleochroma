@@ -12,7 +12,17 @@ pub(in super::super) fn evaluate_designs(
     entries: &[usize],
     directory: Option<&Path>,
 ) -> Result<EvalReport, RunnerError> {
+    evaluate_designs_with_legacy(job, entries, directory, None)
+}
+
+pub(in super::super) fn evaluate_designs_with_legacy(
+    job: EvalJob<'_>,
+    entries: &[usize],
+    directory: Option<&Path>,
+    original_inputs: Option<(&str, &str)>,
+) -> Result<EvalReport, RunnerError> {
     job.check_execution()?;
+    job.progress.clear_validation_cases();
     let tasks: Vec<_> = if job.cfg.objective_sweep {
         entries
             .iter()
@@ -28,7 +38,9 @@ pub(in super::super) fn evaluate_designs(
     job.progress
         .phase("validation recovery journal", tasks.len());
     let journal = directory
-        .map(|directory| recovery::Journal::open(directory, job, entries, &tasks))
+        .map(|directory| {
+            recovery::Journal::open_with_legacy(directory, job, entries, &tasks, original_inputs)
+        })
         .transpose()?;
     // Restore before touching the GPU. A fully completed journal needs no device calls.
     let tasks = tasks
@@ -78,50 +90,68 @@ pub(in super::super) fn evaluate_designs(
         inference: service.as_ref().map(policy_inference::Service::client),
         ..job
     };
-    let phase = match job.backend {
-        super::super::CUDA_LABEL if job.execution.is_some() => {
-            "validation: CUDA policy/physics; host search control"
-        }
-        super::super::CUDA_LABEL => "validation: CUDA policy; CPU physics/search",
-        super::super::GPU_LABEL => "validation: WGPU policy; CPU physics/search",
-        _ => "validation: CPU policy/physics/search",
-    };
+    let phase = validation_phase(&job);
     job.progress.phase(phase, tasks.len());
     let results = run_pending_cases(
         tasks,
         job.progress,
         |entry| job.split.entries[entry].design.tiers.len() as u64,
         |index, entry, weights, progress| {
-            progress.stage("initialize material on CPU");
-            let parts = journal
-                .as_ref()
-                .map(|journal| journal.case(index, entry, weights));
-            let references = journal
-                .as_ref()
-                .map(|journal| journal.reference_case(job, entry, weights))
-                .transpose()?;
-            let result = job.evaluate_design_with_recovery(
-                entry,
-                weights,
-                progress,
-                parts.as_ref(),
-                references.as_ref(),
-            )?;
-            if let Some(journal) = &journal {
-                progress.stage("commit completed validation case");
-                journal.save(index, entry, weights, &result)?;
-            }
-            Ok(result)
+            evaluate_pending_case(&job, journal.as_ref(), index, entry, weights, progress)
         },
     );
-    job.check_execution()?;
     let mut report = reduce(job.fidelity, job.passes, results)?;
+    job.check_execution()?;
     report.distinct_entries = entries
         .iter()
         .collect::<std::collections::BTreeSet<_>>()
         .len();
     report.distinct_families = job.split.distinct_families(entries);
     Ok(report)
+}
+
+/// The progress phase label of a validation job.
+fn validation_phase(job: &EvalJob<'_>) -> &'static str {
+    match job.backend {
+        super::super::CUDA_LABEL if job.execution.is_some() => {
+            "validation: CUDA policy/physics; host search control"
+        }
+        super::super::CUDA_LABEL => "validation: CUDA policy; CPU physics/search",
+        super::super::GPU_LABEL => "validation: WGPU policy; CPU physics/search",
+        _ => "validation: CPU policy/physics/search",
+    }
+}
+
+/// Evaluates one pending validation case, restoring its journal records and committing the result.
+fn evaluate_pending_case(
+    job: &EvalJob<'_>,
+    journal: Option<&recovery::Journal>,
+    index: usize,
+    entry: usize,
+    weights: Option<ObjectiveWeights>,
+    progress: &CaseProgress<'_>,
+) -> DesignOutcome {
+    progress.stage("initialize material on CPU");
+    let parts = journal.map(|journal| journal.case(index, entry, weights));
+    let references = journal
+        .map(|journal| journal.reference_case(*job, entry, weights))
+        .transpose()?;
+    let result = job.evaluate_design_with_recovery(
+        entry,
+        weights,
+        progress,
+        parts.as_ref(),
+        references.as_ref(),
+    )?;
+    job.check_backend()?;
+    progress.result_completed();
+    job.check_cancellation()?;
+    if let Some(journal) = journal {
+        progress.stage("commit completed validation case");
+        journal.save(index, entry, weights, &result)?;
+        progress.result_published();
+    }
+    Ok(result)
 }
 
 /// Completed cases occupy their original result slots, but never count as unfinished pool work.
@@ -145,10 +175,18 @@ fn run_pending_cases(
                     figures.case.oracle_reference_cached || figures.case.noise_reference_cached;
             }
             results.push(Some(Ok(result)));
-            drop(progress.task(format!(
-                "case {} entry {entry}: restored completed validation case (no policy call)",
+            let task = progress.validation_task(
+                format!(
+                    "case {} entry {entry}: restored completed validation case",
+                    index + 1
+                ),
                 index + 1,
-            )));
+                entry,
+            );
+            task.update_validation(|case| {
+                case.result_completed = true;
+                case.result_durable = true;
+            });
         } else {
             results.push(None);
             pending.push((index, entry, weights));
@@ -159,15 +197,20 @@ fn run_pending_cases(
     let completed = pool::run_items_ranked(&mut pending, &costs, threads, |_, task, tail| {
         let (index, entry, weights) = task;
         let progress = CaseProgress {
-            task: progress.task(format!(
-                "case {} entry {entry}: initialize material",
+            task: progress.validation_task(
+                format!("case {} entry {entry}: initialize material", *index + 1),
                 *index + 1,
-            )),
+                *entry,
+            ),
             case: *index + 1,
             entry: *entry,
             tail,
         };
-        evaluate(*index, *entry, *weights, &progress)
+        let result = evaluate(*index, *entry, *weights, &progress);
+        if result.is_ok() {
+            progress.result_completed();
+        }
+        result
     });
     for ((index, _, _), result) in pending.into_iter().zip(completed) {
         results[index] = Some(result);
@@ -208,10 +251,12 @@ pub(super) fn reduce(
         full_fidelity: fidelity == EvalFidelity::Full,
         ..EvalReport::default()
     };
-    let (mut base_score, mut final_score) = (0.0f32, 0.0f32);
-    let (mut sampled_drop, mut oracle_drop) = (0.0f32, 0.0f32);
-    let (mut noise_drop, mut noise_count) = (0.0f32, 0usize);
-    let (mut oracle_count, mut cached_oracles, mut cached_noise) = (0usize, 0usize, 0usize);
+    let (mut base_score, mut final_score) = (0.0f64, 0.0f64);
+    let mut model = PairMean::default();
+    let mut sampled = PairMean::default();
+    let mut oracle = PairMean::default();
+    let mut noise = PairMean::default();
+    let (mut cached_oracles, mut cached_noise) = (0usize, 0usize);
     let (mut model_evaluations, mut model_steps) = (0usize, 0usize);
     let (mut base, mut fin) = (Optics::default(), Optics::default());
     for result in results {
@@ -225,21 +270,25 @@ pub(super) fn reduce(
             }
             DesignResult::Figures(f) => {
                 report.designs += 1;
-                base_score += f.base_score;
-                final_score += f.final_score;
-                sampled_drop += f.sampled_final_score.map_or(0.0, |s| f.base_score - s);
-                if let Some(score) = f.oracle_final_score.filter(|score| score.is_finite()) {
-                    oracle_drop += f.base_score - score;
-                    oracle_count += 1;
+                if model.add(f.base_score, Some(f.final_score)) {
+                    base_score += f64::from(f.base_score);
+                    final_score += f64::from(f.final_score);
+                }
+                sampled.add(f.base_score, f.sampled_final_score);
+                if oracle.add(f.base_score, f.oracle_final_score) {
                     cached_oracles += usize::from(f.case.oracle_reference_cached);
                 }
-                if let Some(score) = f.case.noise_final_score.filter(|score| score.is_finite()) {
-                    noise_drop += f.base_score - score;
-                    noise_count += 1;
+                if noise.add(f.base_score, f.case.noise_final_score) {
                     cached_noise += usize::from(f.case.noise_reference_cached);
                 }
-                model_evaluations += f.model_evaluations;
-                model_steps += f.model_steps;
+                model_evaluations = model_evaluations
+                    .checked_add(f.model_evaluations)
+                    .ok_or_else(|| {
+                        RunnerError::Data("validation evaluation count overflow".into())
+                    })?;
+                model_steps = model_steps
+                    .checked_add(f.model_steps)
+                    .ok_or_else(|| RunnerError::Data("validation step count overflow".into()))?;
                 add_optics(&mut base, f.base);
                 add_optics(&mut fin, f.fin);
                 report.cases.push(f.case);
@@ -258,16 +307,20 @@ pub(super) fn reduce(
                     (before.is_finite() && after.is_finite() && after <= before)
                         .then(|| sum + f64::from(after))
                 })
-                .map(|sum| (sum / report.designs as f64) as f32);
+                .map(|sum| pleochroma::cast::f64_to_f32(sum / report.designs as f64));
         }
-        report.mean_base_score = base_score / n;
-        report.mean_final_score = final_score / n;
-        report.mean_improvement = report.mean_base_score - report.mean_final_score;
-        report.mean_improvement_sampled = passes.sampled.then_some(sampled_drop / n);
-        report.mean_improvement_oracle =
-            (passes.oracle && oracle_count == report.designs).then_some(oracle_drop / n);
-        report.mean_improvement_noise =
-            (passes.noise && noise_count == report.designs).then_some(noise_drop / n);
+        report.mean_base_score =
+            pleochroma::cast::f64_to_f32(base_score / model.count.max(1) as f64);
+        report.mean_final_score =
+            pleochroma::cast::f64_to_f32(final_score / model.count.max(1) as f64);
+        report.mean_improvement = model.mean().unwrap_or_default();
+        report.mean_improvement_sampled = sampled.mean().filter(|_| passes.sampled);
+        report.mean_improvement_oracle = oracle
+            .mean()
+            .filter(|_| passes.oracle && oracle.count == report.designs);
+        report.mean_improvement_noise = noise
+            .mean()
+            .filter(|_| passes.noise && noise.count == report.designs);
         report.oracle_cached =
             report.mean_improvement_oracle.is_some() && cached_oracles == report.designs;
         report.noise_cached =
@@ -280,7 +333,44 @@ pub(super) fn reduce(
         report.base_optics = mean_optics(base, n);
         report.final_optics = mean_optics(fin, n);
     }
+    report.mean_counts = Some(super::super::EvaluationMeanCounts {
+        model: model.count,
+        sampled: sampled.count,
+        oracle: oracle.count,
+        noise: noise.count,
+    });
     Ok(report)
+}
+
+#[derive(Default)]
+struct PairMean {
+    sum: f64,
+    correction: f64,
+    count: usize,
+}
+
+impl PairMean {
+    fn add(&mut self, before: f32, after: Option<f32>) -> bool {
+        let Some(after) = after.filter(|score| before.is_finite() && score.is_finite()) else {
+            return false;
+        };
+        let delta = f64::from(before) - f64::from(after);
+        let sum = self.sum + delta;
+        self.correction += if self.sum.abs() >= delta.abs() {
+            (self.sum - sum) + delta
+        } else {
+            (delta - sum) + self.sum
+        };
+        self.sum = sum;
+        self.count += 1;
+        true
+    }
+
+    fn mean(&self) -> Option<f32> {
+        (self.count > 0).then_some(pleochroma::cast::f64_to_f32(
+            (self.sum + self.correction) / self.count as f64,
+        ))
+    }
 }
 
 #[cfg(test)]

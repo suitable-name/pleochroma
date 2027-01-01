@@ -1,111 +1,104 @@
-//! The durable job store: one directory of files, one set of three per job.
+//! The durable job store: one directory of files, one set per job.
 //!
 //! ```text
 //! <id>.job.json     the frozen job (`pleochroma_render_jobs::RenderJobFile`), written once
 //! <id>.state.json   owner, state, progress, timestamps, note -- rewritten on every change
+//! <id>.removing.json  the state file of a job being deleted, renamed (see `cleanup`)
+//! <id>.hdr          the HDR map of a job lit by one, kept until the job ends
 //! <id>.png          the result, once the job is done
+//! <id>.acc          the checkpoint of a job that was rendering, until it ends
+//! quarantine/       the files of a job that did not read at start-up
 //! ```
 //!
 //! `<id>` is the 32-hex job id. The job file is the desktop render queue's still-picture job,
 //! so the same validation (`RenderJobFile::validate`) and the same states
 //! (`pleochroma_render_jobs::JobState`) apply. The owner and progress live in the state file,
 //! the commit point of a submission: a job file without one (a crash between the two writes)
-//! is removed at start-up.
+//! is removed at start-up. It is also the commit point of an ending (see `commit`): a job is
+//! reported as ended only once its state file says so. A file that cannot be removed stays
+//! counted until it is (see `cleanup`).
+//!
+//! # The job owns its HDR map
+//!
+//! A job lit by an HDR map keeps its own name for the map's file (a hard link of the asset
+//! cache's file, a copy where linking is impossible) from the submission until the job ends.
+//! The asset cache may evict its copy meanwhile; the job still renders. The map's bytes count
+//! against the store's byte budget, not the cache's.
 //!
 //! # Recovery
 //!
-//! `open` reads every state file. A job that was `Running` or `Paused` when the server stopped
-//! goes back to `Queued` from sample 0 with an explanatory note (a render is deterministic, so
-//! the picture is the same). `Done` jobs whose PNG is missing become `Failed`. Terminal states are
-//! left as they are. A job whose files do not parse is deleted with a warning, not served.
+//! See [`recovery`]. A job that was `Running` or `Paused` when the server stopped goes back to
+//! `Queued` with an explanatory note: from the samples its checkpoint (`<id>.acc`, saved by the
+//! executor every few slices and when it is told to stop) holds, or from sample 0 without one
+//! (a render is deterministic, so the picture is the same). A checkpoint is gone on from only
+//! under the render it was saved by (see [`checkpoint`]). `Done` jobs whose PNG is missing
+//! or does not match the recorded length become `Failed`, a picture that does not match being
+//! moved to the quarantine folder. Other terminal states are left as they are. A store written
+//! by a NEWER build is refused, not read; a job whose files do not read is moved to the
+//! quarantine folder, never deleted.
 //!
 //! # Retention and limits
 //!
-//! A terminal job is deleted [`Limits::retention_secs`] after it ended. Submissions are
-//! refused past [`Limits::max_active_per_owner`] unfinished jobs for one owner,
-//! [`Limits::max_jobs`] stored in total, or [`Limits::max_stored_bytes`] of results.
+//! A terminal job is deleted [`Limits::retention_secs`] after it ended. Limits are counted per
+//! owner and in total (see [`quota`]): unfinished jobs ([`Limits::max_active_per_owner`]),
+//! stored jobs ([`Limits::max_jobs_per_owner`], [`Limits::max_jobs`]) and stored bytes
+//! ([`Limits::max_stored_bytes_per_owner`], [`Limits::max_stored_bytes`]). A submission that
+//! reaches a limit first makes room by deleting the SAME owner's oldest finished jobs; it is
+//! refused only when the owner has none to give up. The executor serves the owners in turn.
 
+mod checkpoint;
+mod cleanup;
+mod commit;
+mod disk;
+mod executor;
+mod job_file;
+mod job_files_io;
+mod losses;
+mod quota;
+mod recovery;
+mod state_file;
+mod submission;
+mod types;
+
+pub(super) use checkpoint::is_later_format;
+pub use checkpoint::{Checkpoint, RenderIdentity};
+pub use commit::Ending;
+pub(super) use submission::Start;
+pub use types::{
+    ADMIN_CANCELLED_NOTE, CANCELLED_NOTE, CancelledBy, DISCARDED_NOTE, JobError, LATER_FORMAT_NOTE,
+    Limits, MAX_JOB_PIXELS, RESTART_NOTE, RESUME_NOTE, SAVE_FAILED_NOTE, UNREADABLE_NOTE,
+};
+
+use super::render::Interruption;
+use cleanup::Orphan;
+use commit::Pending;
+use disk::Disk;
+use job_file::job_file;
+use job_files_io::store_files;
 use pleochroma_net::messages::{
-    JobId, JobInfo, JobPhase, JobSubmit, MAX_JOB_LIST, MAX_JOB_RESULT_LEN, WireColorSpace,
-    derive_job_id, hash_hex, job_id_hex, parse_job_id_hex,
+    JobId, JobInfo, JobPhase, JobSubmit, MAX_JOB_LIST, derive_job_id, job_id_hex,
 };
 use pleochroma_render_jobs::{
-    ComputeChoice, JobColorSpace, JobKind, JobState, RenderJobFile, StillJob, TransferChoice,
-    from_text,
-    job::{DesignInfo, HdrSource, JOB_FILE_SUFFIX, JobCompute},
+    JobState, RenderJobFile,
+    codec::{ReadNotes, from_text_with_notes},
     to_text,
 };
-use serde_json::Value;
+use quota::Admission;
+use recovery::Recovered;
+use state_file::{Record, asset_file_name, checkpoint_file_name, job_file_name, result_file_name};
+#[cfg(test)]
+use std::time::Duration;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
-    io::Write as _,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
-
-/// The suffix of a job's state file.
-const STATE_SUFFIX: &str = ".state.json";
-/// The suffix of a job's result.
-const RESULT_SUFFIX: &str = ".png";
-/// The state file format this build writes. Format 2 marks the lit-tray backdrop, so older
-/// builds refuse the store rather than replay it with the wrong backdrop.
-const STATE_FORMAT: u64 = 2;
-/// The oldest state format still read. Its job file has no `scene_backdrop_model` marker, so
-/// reading it (`from_text`) converts the card backdrop level to the tray.
-const OLDEST_STATE_FORMAT: u64 = 1;
-
-/// The note left on a job a restart put back in the queue.
-pub const RESTART_NOTE: &str =
-    "The server restarted while this job was rendering, so it renders again from the start.";
-/// The note left on a job the owner cancelled.
-pub const CANCELLED_NOTE: &str = "Cancelled by its owner.";
-
-/// The most pixels a durable job may have (4096 x 4096): bounds the result's size.
-pub const MAX_JOB_PIXELS: u64 = 4096 * 4096;
-
-/// How many jobs, how much, and for how long.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    /// Seconds a finished job is kept after it ended.
-    pub retention_secs: i64,
-    /// Unfinished jobs one owner may hold.
-    pub max_active_per_owner: usize,
-    /// Jobs stored in total.
-    pub max_jobs: usize,
-    /// Bytes of results stored in total.
-    pub max_stored_bytes: u64,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            retention_secs: 7 * 24 * 3600,
-            max_active_per_owner: 8,
-            max_jobs: 256,
-            max_stored_bytes: 8 * 1024 * 1024 * 1024,
-        }
-    }
-}
-
-/// Why a store call did not succeed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JobError {
-    /// No such job for this owner (missing, expired or someone else's).
-    Unknown,
-    /// The job is in a state that does not allow the request.
-    State(String),
-    /// The submission itself is invalid.
-    Invalid(String),
-    /// The store is full.
-    Limit(String),
-    /// A file could not be read or written.
-    Io(String),
-}
+use types::{LEFTOVER_NOTE, REMOVING_NOTE, SAVE_PENDING_NOTE, STILL_DELETING};
 
 /// A job handed to the executor.
 #[derive(Debug, Clone)]
@@ -116,33 +109,56 @@ pub struct Claim {
     pub cancel: Arc<AtomicBool>,
 }
 
-#[derive(Debug, Clone)]
-struct Record {
-    owner: String,
-    state: JobState,
-    samples_done: u32,
-    samples_total: u32,
-    width: u32,
-    height: u32,
-    label: String,
-    created_unix: i64,
-    finished_unix: Option<i64>,
-    result_len: Option<u32>,
-    note: String,
+/// What [`Inner::poll`] found.
+enum Poll {
+    /// The executor was asked to stop.
+    Stop,
+    /// A job was marked running.
+    Claimed(Claim),
+    /// Nothing waits.
+    Empty,
 }
 
 struct Inner {
     records: BTreeMap<JobId, Record>,
     queue: VecDeque<JobId>,
     running: Option<(JobId, Arc<AtomicBool>)>,
+    /// Bytes reserved by the executor until its picture is published or rolled back.
+    writing: Option<(JobId, u32)>,
+    /// Tokens undergoing validation or publication. Only duplicate requests wait on them.
+    tokens: BTreeSet<JobId>,
+    /// Submissions whose files are being written outside the store lock.
+    submitting: BTreeMap<JobId, quota::Submission>,
+    /// Who cancelled the running job, once someone did: the note it ends with.
+    cancelled_by: CancelledBy,
+    /// Set by [`JobStore::request_stop`] under the lock, so a waiting executor cannot miss it.
+    stopped: bool,
+    /// Counts claims; the turn number of an owner's last claim is in `served`.
+    turn: u64,
+    served: HashMap<String, u64>,
+    /// Endings that are not in their state files yet (see `commit`).
+    pending: BTreeMap<JobId, Pending>,
+    /// The job folder, for the file work of an ending and of a discarded picture.
+    disk: Disk,
+    /// Jobs (and ids of stray files) whose files a removal or a retry pass is working on
+    /// outside the lock.
+    cleaning: BTreeSet<JobId>,
+    /// The last job a retry pass tried, so one that stays stuck does not starve the others.
+    cleanup_cursor: Option<JobId>,
+    /// Files that belong to no job and would not go.
+    orphans: Vec<Orphan>,
 }
 
 /// The durable job store (see the module docs).
 pub struct JobStore {
     dir: PathBuf,
+    disk: Disk,
     limits: Limits,
     inner: Mutex<Inner>,
     wake: Condvar,
+    submission_done: Condvar,
+    /// Told when a removal carried out without the lock is over.
+    removal_done: Condvar,
 }
 
 const fn terminal(state: JobState) -> bool {
@@ -172,154 +188,170 @@ pub fn unix_now() -> i64 {
         })
 }
 
-fn state_to_text(record: &Record) -> String {
-    serde_json::json!({
-        "format": STATE_FORMAT,
-        "owner": record.owner,
-        "state": record.state.as_str(),
-        "samples_done": record.samples_done,
-        "samples_total": record.samples_total,
-        "width": record.width,
-        "height": record.height,
-        "label": record.label,
-        "created_unix": record.created_unix,
-        "finished_unix": record.finished_unix,
-        "result_len": record.result_len,
-        "note": record.note,
-    })
-    .to_string()
-}
-
-fn state_from_text(text: &str) -> Option<Record> {
-    let value: Value = serde_json::from_str(text).ok()?;
-    if !(OLDEST_STATE_FORMAT..=STATE_FORMAT).contains(&value.get("format")?.as_u64()?) {
-        return None;
+impl Inner {
+    /// The next step of the executor: stop, claim a job, or find nothing.
+    ///
+    /// Nothing is claimed while a job still renders (the store has one running slot) or while
+    /// `lane_on` says the render lane is off. `lane_on` is asked here, under the store lock, so
+    /// no job can be claimed after the lane was switched off.
+    ///
+    /// A job whose start cannot be written to its state file is not claimed: its end could
+    /// not be written either. It stays queued for a later poll while the others get their
+    /// turn; each poll tries a job at most once.
+    fn poll(&mut self, stop: &AtomicBool, lane_on: &dyn Fn() -> bool) -> Poll {
+        if self.stopped || stop.load(Ordering::Acquire) {
+            return Poll::Stop;
+        }
+        if self.running.is_some() || !lane_on() {
+            return Poll::Empty;
+        }
+        let mut unsaved = Vec::new();
+        let mut found = Poll::Empty;
+        while let Some(index) = quota::pick_next(&self.queue, &self.records, &self.served) {
+            let Some(id) = self.queue.remove(index) else {
+                break;
+            };
+            let Some(record) = self.records.get_mut(&id) else {
+                continue;
+            };
+            if record.state != JobState::Queued {
+                continue;
+            }
+            let mut started = record.clone();
+            started.state = JobState::Running;
+            if let Err(error) = self.disk.persist(&id, &started) {
+                tracing::warn!(
+                    "jobs: job {} waits: that it runs cannot be saved: {error}",
+                    job_id_hex(&id)
+                );
+                unsaved.push(id);
+                continue;
+            }
+            record.state = JobState::Running;
+            self.note_served(&started.owner);
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.running = Some((id, Arc::clone(&cancel)));
+            self.cancelled_by = CancelledBy::Owner;
+            found = Poll::Claimed(Claim { id, cancel });
+            break;
+        }
+        self.queue.extend(unsaved);
+        found
     }
-    let number = |key: &str| u32::try_from(value.get(key)?.as_u64()?).ok();
-    Some(Record {
-        owner: value.get("owner")?.as_str()?.to_owned(),
-        state: JobState::parse(value.get("state")?.as_str()?)?,
-        samples_done: number("samples_done")?,
-        samples_total: number("samples_total")?,
-        width: number("width")?,
-        height: number("height")?,
-        label: value.get("label")?.as_str()?.to_owned(),
-        created_unix: value.get("created_unix")?.as_i64()?,
-        finished_unix: value.get("finished_unix").and_then(Value::as_i64),
-        result_len: value
-            .get("result_len")
-            .and_then(Value::as_u64)
-            .and_then(|length| u32::try_from(length).ok()),
-        note: value
-            .get("note")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-    })
-}
 
-/// Writes `bytes` to `path` through a temporary file and a rename, so a crash never leaves a
-/// half-written file under the real name.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    let result = (|| {
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    /// Remembers that `owner` was served now, and forgets owners that hold no job any more.
+    fn note_served(&mut self, owner: &str) {
+        self.turn += 1;
+        self.served.insert(owner.to_owned(), self.turn);
+        let held: HashSet<&str> = self
+            .records
+            .values()
+            .map(|record| record.owner.as_str())
+            .collect();
+        self.served.retain(|name, _| held.contains(name.as_str()));
     }
-    result
+
+    /// Takes the running job `id` back into the queue. Its `samples_done` becomes what a later
+    /// run can go on from, which `how` names; a render that never traced keeps what the job
+    /// had. Its state file keeps saying `Running`, which is what recovery turns into a resume
+    /// from the checkpoint should the process end before the job runs again.
+    ///
+    /// The job goes to the front of the queue, except one whose checkpoint could not be read or
+    /// is in a later format: it goes to the back, so it does not hold up the others.
+    fn interrupt(&mut self, id: &JobId, how: Interruption) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|(running, _)| running == id)
+        {
+            self.running = None;
+        }
+        if let Some(record) = self.records.get_mut(id)
+            && record.state == JobState::Running
+        {
+            record.state = JobState::Queued;
+            match how {
+                Interruption::NotStarted => {}
+                Interruption::Saved { saved } => {
+                    record.samples_done = saved.min(record.samples_total);
+                    if [SAVE_FAILED_NOTE, UNREADABLE_NOTE, LATER_FORMAT_NOTE]
+                        .contains(&record.note.as_str())
+                    {
+                        record.note.clear();
+                    }
+                }
+                Interruption::SaveFailed { saved } => {
+                    record.samples_done = saved.min(record.samples_total);
+                    SAVE_FAILED_NOTE.clone_into(&mut record.note);
+                }
+                Interruption::Unreadable => UNREADABLE_NOTE.clone_into(&mut record.note),
+                Interruption::LaterFormat => {
+                    record.samples_done = 0;
+                    LATER_FORMAT_NOTE.clone_into(&mut record.note);
+                }
+            }
+            if matches!(how, Interruption::Unreadable | Interruption::LaterFormat) {
+                self.queue.push_back(*id);
+            } else {
+                self.queue.push_front(*id);
+            }
+        }
+    }
 }
 
 impl JobStore {
-    /// Opens (creating it if needed) the store at `dir` and recovers what a previous run left.
+    /// The limits this store runs under (the retention, the job counts and the byte budget in
+    /// force, whatever the settings or the environment say now).
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Opens (creating it if needed) the store at `dir` and recovers what a previous run left
+    /// (see [`recovery`]).
     ///
     /// # Errors
     ///
-    /// The I/O error if `dir` cannot be created or listed.
+    /// The I/O error if `dir` cannot be created or listed or a job's files cannot be set
+    /// aside; [`std::io::ErrorKind::InvalidData`] when a state file or job file was written by
+    /// a newer build (the store is then left exactly as it is).
     pub fn open(dir: &Path, limits: Limits, now: i64) -> std::io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let mut records = BTreeMap::new();
-        let mut waiting: Vec<(i64, JobId)> = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(id) = name.strip_suffix(STATE_SUFFIX).and_then(parse_job_id_hex) else {
-                continue;
-            };
-            let Some(mut record) = fs::read_to_string(entry.path())
-                .ok()
-                .and_then(|text| state_from_text(&text))
-            else {
-                tracing::warn!("jobs: removing the unreadable state file {name}");
-                remove_job_files(dir, &id);
-                continue;
-            };
-            let job_reads = fs::read_to_string(dir.join(job_file_name(&id)))
-                .is_ok_and(|text| from_text(&text).is_ok());
-            if !job_reads {
-                tracing::warn!(
-                    "jobs: removing job {}: its job file does not read",
-                    job_id_hex(&id)
-                );
-                remove_job_files(dir, &id);
-                continue;
-            }
-            let interrupted = matches!(record.state, JobState::Running | JobState::Paused);
-            if interrupted {
-                record.state = JobState::Queued;
-                record.samples_done = 0;
-                RESTART_NOTE.clone_into(&mut record.note);
-            }
-            let result_lost =
-                record.state == JobState::Done && !dir.join(result_file_name(&id)).is_file();
-            if result_lost {
-                record.state = JobState::Failed;
-                record.result_len = None;
-                "The finished picture is missing from the server.".clone_into(&mut record.note);
-                record.finished_unix.get_or_insert(now);
-            }
-            if interrupted || result_lost {
-                let _ = write_atomic(
-                    &dir.join(state_file_name(&id)),
-                    state_to_text(&record).as_bytes(),
-                );
-            }
-            if record.state == JobState::Queued {
-                waiting.push((record.created_unix, id));
-            }
-            records.insert(id, record);
-        }
-        // Job files whose state file never landed belong to a submission that did not finish.
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let orphan = name
-                .strip_suffix(JOB_FILE_SUFFIX)
-                .and_then(parse_job_id_hex)
-                .is_some_and(|id| !records.contains_key(&id));
-            let temporary = Path::new(&name)
-                .extension()
-                .is_some_and(|extension| extension == "tmp");
-            if orphan || temporary {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+        Self::open_on(Disk::new(dir), limits, now)
+    }
+
+    /// [`Self::open`] on a folder that exists, through `disk`.
+    fn open_on(disk: Disk, limits: Limits, now: i64) -> std::io::Result<Self> {
+        let Recovered {
+            records,
+            mut waiting,
+            orphans,
+        } = recovery::recover(&disk, now)?;
         waiting.sort_unstable();
         let store = Self {
-            dir: dir.to_path_buf(),
+            dir: disk.dir().to_path_buf(),
+            disk: disk.clone(),
             limits,
             inner: Mutex::new(Inner {
                 records,
                 queue: waiting.into_iter().map(|(_, id)| id).collect(),
                 running: None,
+                writing: None,
+                tokens: BTreeSet::new(),
+                submitting: BTreeMap::new(),
+                cancelled_by: CancelledBy::Owner,
+                stopped: false,
+                turn: 0,
+                served: HashMap::new(),
+                pending: BTreeMap::new(),
+                disk,
+                cleaning: BTreeSet::new(),
+                cleanup_cursor: None,
+                orphans,
             }),
             wake: Condvar::new(),
+            submission_done: Condvar::new(),
+            removal_done: Condvar::new(),
         };
         store.purge_expired(now);
         Ok(store)
@@ -331,21 +363,16 @@ impl JobStore {
         &self.dir
     }
 
-    /// Wakes a waiting executor (after its stop flag was raised).
-    pub fn wake_all(&self) {
+    /// Tells the executor to stop: a waiting [`Self::claim_next`] returns `None` now and every
+    /// later one at once. The flag is set under the store lock, which a claim holds from its
+    /// check to its wait, so the request cannot fall between the two.
+    pub fn request_stop(&self) {
+        self.lock().stopped = true;
         self.wake.notify_all();
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn persist(&self, id: &JobId, record: &Record) -> Result<(), JobError> {
-        write_atomic(
-            &self.dir.join(state_file_name(id)),
-            state_to_text(record).as_bytes(),
-        )
-        .map_err(|error| JobError::Io(format!("could not save the job state: {error}")))
+        crate::blocks::lock::lock(&self.inner)
     }
 
     fn info(&self, id: &JobId, record: &Record) -> JobInfo {
@@ -363,7 +390,7 @@ impl JobStore {
                 .finished_unix
                 .map(|finished| finished.saturating_add(self.limits.retention_secs)),
             result_len: record.result_len,
-            note: record.note.clone(),
+            note: shown_note(record),
         }
     }
 
@@ -372,73 +399,28 @@ impl JobStore {
     /// # Errors
     ///
     /// [`JobError::Invalid`] for a submission the job file rules refuse, [`JobError::Limit`]
-    /// when the store is full, [`JobError::Io`] when the files cannot be written.
+    /// when the owner or the store is full, [`JobError::Io`] when the files cannot be written.
     pub fn submit(&self, owner: &str, request: &JobSubmit, now: i64) -> Result<JobInfo, JobError> {
-        let id = derive_job_id(owner, &request.client_token);
-        let mut inner = self.lock();
-        if let Some(existing) = inner.records.get(&id) {
-            return if existing.owner == owner {
-                Ok(self.info(&id, existing))
-            } else {
-                Err(JobError::Invalid("that job token is not usable".to_owned()))
-            };
-        }
-        let active = inner
-            .records
-            .values()
-            .filter(|record| record.owner == owner && !terminal(record.state))
-            .count();
-        if active >= self.limits.max_active_per_owner {
-            return Err(JobError::Limit(format!(
-                "this owner already has {active} unfinished jobs (the limit is {}); wait for one or cancel it",
-                self.limits.max_active_per_owner
-            )));
-        }
-        if inner.records.len() >= self.limits.max_jobs {
-            return Err(JobError::Limit(format!(
-                "the server stores at most {} jobs; delete a finished one first",
-                self.limits.max_jobs
-            )));
-        }
-        let stored: u64 = inner
-            .records
-            .values()
-            .filter_map(|record| record.result_len)
-            .map(u64::from)
-            .sum();
-        if stored >= self.limits.max_stored_bytes {
-            return Err(JobError::Limit(
-                "the server's job result storage is full; delete a finished job first".to_owned(),
-            ));
-        }
-        let job = job_file(&id, request, now)?;
-        let text = to_text(&job).map_err(|error| JobError::Invalid(error.to_string()))?;
-        // The job file first, the state file second: the state file is the commit point.
-        write_atomic(&self.dir.join(job_file_name(&id)), text.as_bytes())
-            .map_err(|error| JobError::Io(format!("could not save the job: {error}")))?;
-        let record = Record {
-            owner: owner.to_owned(),
-            state: JobState::Queued,
-            samples_done: 0,
-            samples_total: request.samples,
-            width: request.scene.width,
-            height: request.scene.height,
-            label: request.label.clone(),
-            created_unix: now,
-            finished_unix: None,
-            result_len: None,
-            note: String::new(),
-        };
-        if let Err(error) = self.persist(&id, &record) {
-            remove_job_files(&self.dir, &id);
-            return Err(error);
-        }
-        let info = self.info(&id, &record);
-        inner.records.insert(id, record);
-        inner.queue.push_back(id);
+        self.submit_with_asset(owner, request, None, now)
+    }
+
+    /// Whether `owner` may store one more job now: the limits of [`Self::submit`] checked on
+    /// their own, so a submission that the store would refuse is refused before the client
+    /// uploads anything for it. Expired jobs are purged first; the owner's own oldest finished
+    /// jobs count as room, as they do at the submission.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::Limit`] with the sentence the submission would give.
+    pub fn check_room(&self, owner: &str, now: i64) -> Result<(), JobError> {
+        self.purge_expired(now);
+        let inner = self.lock();
+        let admission = quota::admit(&inner, &self.limits, owner, 0, None);
         drop(inner);
-        self.wake.notify_one();
-        Ok(info)
+        match admission {
+            Admission::Admit(_) => Ok(()),
+            Admission::Refuse(message) => Err(JobError::Limit(message)),
+        }
     }
 
     /// How `owner`'s job stands.
@@ -465,6 +447,26 @@ impl JobStore {
         Some(described)
     }
 
+    /// Every stored job of every owner with its owner key, newest first, all taken under the
+    /// store's one lock. For the coordinator's administrator view; a viewer never sees another
+    /// owner's job.
+    #[must_use]
+    pub fn list_all(&self) -> Vec<(String, JobInfo)> {
+        let inner = self.lock();
+        let mut jobs: Vec<(String, JobInfo)> = inner
+            .records
+            .iter()
+            .map(|(id, record)| (record.owner.clone(), self.info(id, record)))
+            .collect();
+        drop(inner);
+        jobs.sort_by(|(_, a), (_, b)| {
+            b.created_unix
+                .cmp(&a.created_unix)
+                .then_with(|| a.job_id.cmp(&b.job_id))
+        });
+        jobs
+    }
+
     /// `owner`'s jobs, newest first, at most [`MAX_JOB_LIST`].
     #[must_use]
     pub fn list(&self, owner: &str) -> Vec<JobInfo> {
@@ -485,30 +487,61 @@ impl JobStore {
         jobs
     }
 
+    /// The job the executor renders now. A job whose ending is not saved yet still reads as
+    /// running, but nothing renders it.
+    #[must_use]
+    pub fn rendering(&self) -> Option<JobId> {
+        self.lock().running.as_ref().map(|(id, _)| *id)
+    }
+
     /// Stops `owner`'s queued or running job.
     ///
     /// # Errors
     ///
     /// [`JobError::Unknown`], or [`JobError::State`] when the job already ended.
     pub fn cancel(&self, owner: &str, id: &JobId, now: i64) -> Result<JobInfo, JobError> {
+        self.cancel_by(owner, id, CancelledBy::Owner, now)
+    }
+
+    /// Stops `owner`'s queued or running job on behalf of `by`: the job's note says who.
+    ///
+    /// # Errors
+    ///
+    /// As [`JobStore::cancel`].
+    pub fn cancel_by(
+        &self,
+        owner: &str,
+        id: &JobId,
+        by: CancelledBy,
+        now: i64,
+    ) -> Result<JobInfo, JobError> {
         let mut inner = self.lock();
         let state = owned(&inner, owner, id)?.state;
+        if inner.pending.contains_key(id) {
+            return Err(JobError::State(
+                "the job has already ended; the server is still saving that".to_owned(),
+            ));
+        }
         match state {
             JobState::Running => {
                 if let Some((running, flag)) = &inner.running
                     && running == id
                 {
                     flag.store(true, Ordering::Release);
+                    inner.cancelled_by = by;
                 }
             }
             JobState::Queued | JobState::Paused => {
-                inner.queue.retain(|queued| queued != id);
-                let record = inner.records.get_mut(id).ok_or(JobError::Unknown)?;
+                // The new state is written first: when that fails nothing changed, in memory
+                // or on disk, and the cancel can be asked again.
+                let mut record = owned(&inner, owner, id)?.clone();
                 record.state = JobState::Cancelled;
                 record.finished_unix = Some(now);
-                CANCELLED_NOTE.clone_into(&mut record.note);
-                let record = record.clone();
-                self.persist(id, &record)?;
+                by.note().clone_into(&mut record.note);
+                self.disk.persist(id, &record)?;
+                self.disk.release(id, &mut record);
+                inner.queue.retain(|queued| queued != id);
+                inner.records.insert(*id, record);
             }
             JobState::Done | JobState::Failed | JobState::Cancelled => {
                 return Err(JobError::State(
@@ -522,28 +555,6 @@ impl JobStore {
         Ok(info)
     }
 
-    /// Deletes `owner`'s job and its result.
-    ///
-    /// # Errors
-    ///
-    /// [`JobError::Unknown`], or [`JobError::State`] while the job is running.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the files go while the lock is held, so a resubmission of the same token cannot interleave"
-    )]
-    pub fn delete(&self, owner: &str, id: &JobId) -> Result<(), JobError> {
-        let mut inner = self.lock();
-        if owned(&inner, owner, id)?.state == JobState::Running {
-            return Err(JobError::State(
-                "a running job cannot be deleted; cancel it first".to_owned(),
-            ));
-        }
-        inner.queue.retain(|queued| queued != id);
-        inner.records.remove(id);
-        remove_job_files(&self.dir, id);
-        Ok(())
-    }
-
     /// `owner`'s finished picture.
     ///
     /// # Errors
@@ -551,7 +562,9 @@ impl JobStore {
     /// [`JobError::Unknown`], [`JobError::State`] when the job is not `Done`, or
     /// [`JobError::Io`] when the file cannot be read.
     pub fn result(&self, owner: &str, id: &JobId) -> Result<(JobInfo, Vec<u8>), JobError> {
-        let info = {
+        // The file is opened under the lock that reads the record. A delete and a resubmission
+        // of the token replace the name, never the bytes behind this handle.
+        let (info, file) = {
             let inner = self.lock();
             let record = owned(&inner, owner, id)?;
             if record.state != JobState::Done {
@@ -561,10 +574,14 @@ impl JobStore {
                 )));
             }
             let info = self.info(id, record);
+            let file = fs::File::open(self.dir.join(result_file_name(id)));
             drop(inner);
-            info
+            (info, file)
         };
-        let bytes = fs::read(self.dir.join(result_file_name(id)))
+        #[cfg(test)]
+        self.disk.faults.pass(disk::faults::Point::Read);
+        let mut bytes = Vec::new();
+        file.and_then(|mut file| file.read_to_end(&mut bytes))
             .map_err(|error| JobError::Io(format!("could not read the picture: {error}")))?;
         if info.result_len.map(|length| length as usize) != Some(bytes.len()) {
             return Err(JobError::Io(
@@ -574,157 +591,48 @@ impl JobStore {
         Ok((info, bytes))
     }
 
-    /// The frozen job file of `id` (the executor's input).
+    /// The frozen job file of `id` (the executor's input), and what reading it switched off: a
+    /// job stored under the Grading tray with a tray option is rendered without it. The stored
+    /// file is not rewritten.
     ///
     /// # Errors
     ///
     /// A sentence if the file cannot be read or no longer validates.
-    pub fn load_job(&self, id: &JobId) -> Result<RenderJobFile, String> {
+    pub fn load_job(&self, id: &JobId) -> Result<(RenderJobFile, ReadNotes), String> {
         let text = fs::read_to_string(self.dir.join(job_file_name(id)))
             .map_err(|error| format!("the job file could not be read: {error}"))?;
-        from_text(&text).map_err(|error| error.to_string())
+        from_text_with_notes(&text).map_err(|error| error.to_string())
     }
 
-    /// Waits up to `wait` for a queued job and marks it running. `None` on timeout (the
-    /// caller does its housekeeping and asks again) or when `stop` is raised.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the guard is handed to the condition variable and back on every wait, and the state file is written while it is held"
-    )]
-    pub fn claim_next(&self, stop: &AtomicBool, wait: Duration) -> Option<Claim> {
-        let mut inner = self.lock();
-        loop {
-            if stop.load(Ordering::Acquire) {
-                return None;
-            }
-            if let Some(id) = inner.queue.pop_front() {
-                let Some(record) = inner.records.get_mut(&id) else {
-                    continue;
-                };
-                if record.state != JobState::Queued {
-                    continue;
-                }
-                record.state = JobState::Running;
-                let record = record.clone();
-                if let Err(error) = self.persist(&id, &record) {
-                    tracing::warn!("jobs: {error:?}");
-                }
-                let cancel = Arc::new(AtomicBool::new(false));
-                inner.running = Some((id, Arc::clone(&cancel)));
-                drop(inner);
-                return Some(Claim { id, cancel });
-            }
-            let (guard, timeout) = self
-                .wake
-                .wait_timeout(inner, wait)
-                .unwrap_or_else(PoisonError::into_inner);
-            inner = guard;
-            if timeout.timed_out() {
-                return None;
-            }
-        }
+    /// The bytes of the HDR map the job `id` owns (see the module docs), or `None` for a job
+    /// without one (a job stored before jobs kept their maps, or not lit by one). The caller
+    /// checks the bytes against the hash the scene names.
+    #[must_use]
+    pub fn load_asset(&self, id: &JobId) -> Option<Vec<u8>> {
+        fs::read(self.dir.join(asset_file_name(id))).ok()
     }
 
-    /// Records how many samples per pixel the running job has traced (memory only).
-    pub fn set_progress(&self, id: &JobId, samples_done: u32) {
-        if let Some(record) = self.lock().records.get_mut(id) {
-            record.samples_done = samples_done.min(record.samples_total);
-        }
+    /// The bytes the stored jobs hold (pictures and the HDR maps jobs own). The quota checks
+    /// also include pending writes. Checkpoints and files in quarantine do not count.
+    #[must_use]
+    pub fn stored_bytes(&self) -> u64 {
+        let inner = self.lock();
+        let all = quota::bytes_held(&inner.records, "").1 + inner.orphan_bytes();
+        drop(inner);
+        all
     }
+}
 
-    /// Ends the running job `id` as done, with its picture.
-    ///
-    /// # Errors
-    ///
-    /// [`JobError::Limit`] when the picture exceeds [`MAX_JOB_RESULT_LEN`], else
-    /// [`JobError::Io`] when it cannot be written (the caller then fails the job).
-    pub fn finish_done(&self, id: &JobId, png: &[u8], now: i64) -> Result<(), JobError> {
-        let length = u32::try_from(png.len())
-            .ok()
-            .filter(|length| *length <= MAX_JOB_RESULT_LEN)
-            .ok_or_else(|| {
-                JobError::Limit(format!(
-                    "the finished picture is {} MiB, over the {} MiB result limit",
-                    png.len() / (1024 * 1024),
-                    MAX_JOB_RESULT_LEN / (1024 * 1024)
-                ))
-            })?;
-        write_atomic(&self.dir.join(result_file_name(id)), png)
-            .map_err(|error| JobError::Io(format!("could not save the picture: {error}")))?;
-        self.finish(id, JobState::Done, String::new(), Some(length), now);
-        Ok(())
-    }
-
-    /// Ends the running job `id` as failed, with a sentence.
-    pub fn finish_failed(&self, id: &JobId, note: &str, now: i64) {
-        self.finish(id, JobState::Failed, note.to_owned(), None, now);
-    }
-
-    /// Ends the running job `id` as cancelled.
-    pub fn finish_cancelled(&self, id: &JobId, now: i64) {
-        self.finish(
-            id,
-            JobState::Cancelled,
-            CANCELLED_NOTE.to_owned(),
-            None,
-            now,
-        );
-    }
-
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the state file is written while the lock is held, so two writers of one record cannot reorder"
-    )]
-    fn finish(&self, id: &JobId, state: JobState, note: String, length: Option<u32>, now: i64) {
-        let mut inner = self.lock();
-        if inner
-            .running
-            .as_ref()
-            .is_some_and(|(running, _)| running == id)
-        {
-            inner.running = None;
-        }
-        let Some(record) = inner.records.get_mut(id) else {
-            // Only reachable if the job was deleted while it ran; never panic here.
-            let _ = fs::remove_file(self.dir.join(result_file_name(id)));
-            return;
-        };
-        record.state = state;
-        record.note = note;
-        record.finished_unix = Some(now);
-        record.result_len = length;
-        if state == JobState::Done {
-            record.samples_done = record.samples_total;
-        }
-        let record = record.clone();
-        if let Err(error) = self.persist(id, &record) {
-            tracing::warn!("jobs: {error:?}");
-        }
-    }
-
-    /// Deletes every terminal job whose retention ended at or before `now`. Returns how many.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the files go while the lock is held, so a resubmission of the same token cannot interleave"
-    )]
-    pub fn purge_expired(&self, now: i64) -> usize {
-        let mut inner = self.lock();
-        let expired: Vec<JobId> = inner
-            .records
-            .iter()
-            .filter(|(_, record)| {
-                terminal(record.state)
-                    && record.finished_unix.is_some_and(|finished| {
-                        finished.saturating_add(self.limits.retention_secs) <= now
-                    })
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &expired {
-            inner.records.remove(id);
-            remove_job_files(&self.dir, id);
-        }
-        expired.len()
+/// The note of `record` as its owner reads it: a file that would not go is said.
+fn shown_note(record: &Record) -> String {
+    if record.removing {
+        REMOVING_NOTE.to_owned()
+    } else if !record.leftover {
+        record.note.clone()
+    } else if record.note.is_empty() {
+        LEFTOVER_NOTE.to_owned()
+    } else {
+        format!("{} {LEFTOVER_NOTE}", record.note)
     }
 }
 
@@ -736,78 +644,32 @@ fn owned<'a>(inner: &'a Inner, owner: &str, id: &JobId) -> Result<&'a Record, Jo
         .ok_or(JobError::Unknown)
 }
 
-fn job_file_name(id: &JobId) -> String {
-    format!("{}{JOB_FILE_SUFFIX}", job_id_hex(id))
-}
-
-fn state_file_name(id: &JobId) -> String {
-    format!("{}{STATE_SUFFIX}", job_id_hex(id))
-}
-
-fn result_file_name(id: &JobId) -> String {
-    format!("{}{RESULT_SUFFIX}", job_id_hex(id))
-}
-
-fn remove_job_files(dir: &Path, id: &JobId) {
-    for name in [job_file_name(id), state_file_name(id), result_file_name(id)] {
-        let _ = fs::remove_file(dir.join(name));
-    }
-}
-
-/// The frozen job a submission stands for: the desktop render queue's still-picture job.
-fn job_file(id: &JobId, request: &JobSubmit, now: i64) -> Result<RenderJobFile, JobError> {
-    let color_space = match request.color_space {
-        WireColorSpace::Srgb => JobColorSpace::Srgb,
-        WireColorSpace::DisplayP3 => JobColorSpace::DisplayP3,
-        WireColorSpace::Rec2020 => JobColorSpace::Rec2020,
-        WireColorSpace::AcesCg => {
-            return Err(JobError::Invalid(
-                "durable jobs write sRGB, Display P3 or Rec. 2020 pictures, not ACEScg".to_owned(),
-            ));
-        }
-    };
-    let pixels = u64::from(request.scene.width) * u64::from(request.scene.height);
-    if pixels > MAX_JOB_PIXELS {
-        return Err(JobError::Invalid(format!(
-            "a durable job is at most {MAX_JOB_PIXELS} pixels (got {pixels})"
-        )));
-    }
-    let hdr = request.scene.hdr().map(|environment| HdrSource {
-        path: format!("{}.hdr", hash_hex(&environment.content_hash)),
-        sha256_hex: hash_hex(&environment.content_hash),
-    });
-    let mut job = RenderJobFile {
-        engine: request.scene.engine,
-        format: 0,
-        token: job_id_hex(id),
-        label: request.label.clone(),
-        created_at: now,
-        design: DesignInfo {
-            title: request.label.clone(),
-            ..DesignInfo::default()
-        },
-        scene: request.scene.clone(),
-        scene_backdrop_model: pleochroma_render_jobs::job::BACKDROP_MODEL_TRAY,
-        hdr,
-        compute: JobCompute {
-            target: ComputeChoice::Local,
-            transfer: TransferChoice::FinalPicture,
-            contribute_local: false,
-        },
-        output: result_file_name(id),
-        kind: JobKind::Still(StillJob {
-            samples_per_pixel: request.samples,
-            color_space,
-            preset_label: String::new(),
-            accel: pleochroma::renderer::accel::RenderAccel::default(),
-        }),
-        optical_diagnostics: None,
-        zoning: None,
-    };
-    job.format = pleochroma_render_jobs::format_for(&job);
-    Ok(job)
-}
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
-#[path = "store_tests.rs"]
-mod tests;
+mod recovery_tests;
+
+#[cfg(test)]
+mod quota_tests;
+
+#[cfg(test)]
+mod checkpoint_tests;
+
+#[cfg(test)]
+mod lifecycle_tests;
+
+#[cfg(test)]
+mod publication_tests;
+
+#[cfg(test)]
+mod cleanup_tests;
+
+#[cfg(test)]
+mod deletion_tests;
+
+#[cfg(test)]
+mod sizes_tests;
+
+#[cfg(test)]
+mod fetch_tests;

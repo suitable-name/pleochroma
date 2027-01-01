@@ -1,13 +1,13 @@
-import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { ParametersModel } from "../../models/parameters.slint";
-import { EditorModel } from "../../models/editor.slint";
+import { TypedDrafts } from "../../models/typed_drafts.slint";
 import { KitIcons } from "../kit/kit.slint";
 import { FadedScroll, FooterButton, QuietLink } from "parts.slint";
 import { StoneTab } from "stone_tab.slint";
 import { LightingTab } from "lighting_tab.slint";
 import { RigGallery } from "rig_gallery.slint";
+import { KitPopover } from "@pleochroma-kit/components/kit/menu.slint";
 import { RenderOutputTab } from "render_output_tab.slint";
 
 // The body of the side panel's three look tabs (Stone, Lighting & Environment, Render & Output),
@@ -24,31 +24,26 @@ import { RenderOutputTab } from "render_output_tab.slint";
 // to its defaults and re-pushes its controls. No default is written in this file.
 export component ParametersPanel inherits Rectangle {
     property <bool> confirming_reset: false;
-    // The Lighting tab's rig gallery, drawn over the tab's area so it does not scroll with it.
-    property <bool> rig_gallery_open: false;
+    // Set once the question was answered from the keyboard: the link that comes back takes it.
+    property <bool> question_answered: false;
     // The look tab on screen: 0 Stone, 1 Lighting, 2 Render, -1 while the Tiers tab shows.
     property <int> tab: ParametersModel.panel_tab - 1;
-    // The tab shown before the latest switch. A plain property seeded once in `init` (a binding to
-    // `tab` would always read the NEW tab until its first assignment).
-    property <int> last_tab;
-    init => { root.last_tab = root.tab; }
-    // Leaving a tab unmounts its fields, and a destroyed field never runs its `changed has-focus`:
-    // clear the shared text-focus flag here, and keep a Girdle width typed but not applied. The
-    // hand-over only runs when the typed text differs from the design's width as a number too, so
-    // an unchanged "7" against "7.0000" makes no Rust call. The panel stays mounted while the
-    // Tiers tab shows, so leaving the Stone tab for it hands the width over as well.
+    // Leaving a tab unmounts its fields: what is typed in them is applied here, not when the
+    // keyboard is found again.
     changed tab => {
+        TypedDrafts.settle_removed();
         root.confirming_reset = false;
-        root.rig_gallery_open = false;
-        if root.last_tab == 0
-            && EditorModel.girdle_diameter_mm != EditorModel.design_girdle_diameter_text
-            && (EditorModel.girdle_diameter_mm == ""
-                || EditorModel.design_girdle_diameter_text == ""
-                || EditorModel.girdle_diameter_mm.to-float() != EditorModel.design_girdle_diameter_text.to-float()) {
-            EditorModel.apply_stone_width(EditorModel.girdle_diameter_mm);
-        }
-        EditorModel.text_focus = false;
-        root.last_tab = root.tab;
+        root.question_answered = false;
+        rig_popup.close();
+    }
+
+    function open_rig_gallery() {
+        rig_popup.show();
+    }
+
+    function end_question() {
+        root.question_answered = true;
+        root.confirming_reset = false;
     }
 
     // The one reset path: Rust owns the defaults of all three tabs (Stone: the per-design render
@@ -85,10 +80,8 @@ export component ParametersPanel inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 tint: Theme.bg-card;
-                // Extra bottom room so the last row scrolls clear of the edge. Slint sizes a
-                // word-wrapped note by its first line only, so the scrolled height falls short by
-                // about a line per wrapped note; 120 px leaves room for the notes in this tab.
-                StoneTab { padding-right: 10px; padding-bottom: 120px; }
+                // Room so that the last row clears the fade at the edge.
+                StoneTab { padding-right: 10px; padding-bottom: 12px; }
             }
             if root.tab == 1: FadedScroll {
                 width: 100%;
@@ -96,23 +89,15 @@ export component ParametersPanel inherits Rectangle {
                 tint: Theme.bg-card;
                 LightingTab {
                     padding-right: 10px;
-                    padding-bottom: 20px;
-                    gallery_open <=> root.rig_gallery_open;
+                    padding-bottom: 12px;
+                    gallery_requested => { root.open_rig_gallery(); }
                 }
             }
             if root.tab == 2: FadedScroll {
                 width: 100%;
                 height: 100%;
                 tint: Theme.bg-card;
-                RenderOutputTab { padding-right: 10px; padding-bottom: 20px; }
-            }
-            // The rig gallery: a popover over the Lighting tab's area, scrolling on its own.
-            if root.tab == 1 && root.rig_gallery_open: RigGallery {
-                x: 0px;
-                y: 0px;
-                width: parent.width - 10px;
-                height: parent.height;
-                closed => { root.rig_gallery_open = false; }
+                RenderOutputTab { padding-right: 10px; padding-bottom: 12px; }
             }
         }
 
@@ -122,42 +107,82 @@ export component ParametersPanel inherits Rectangle {
         }
 
         // Footer: a two-step reset of the open tab. The first press only opens the question;
-        // nothing is reset until "Confirm".
-        HorizontalLayout {
-            spacing: 8px;
+        // nothing is reset until "Confirm". Escape answers the question with no.
+        question_keys := FocusScope {
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
             height: 30px;
+            key-pressed(event) => {
+                if event.text == Key.Escape && root.confirming_reset {
+                    root.end_question();
+                    return accept;
+                }
+                return reject;
+            }
 
-            if !root.confirming_reset: QuietLink {
-                icon: KitIcons.reset;
-                text: "Reset This Tab";
-                hint: "Put every setting on this tab back to its default. Stone\neffects can be undone; the other two tabs cannot.";
-                clicked => { root.confirming_reset = true; }
+            HorizontalLayout {
+                spacing: 8px;
+                height: 30px;
+
+                if !root.confirming_reset: QuietLink {
+                    icon: KitIcons.reset;
+                    text: "Reset This Tab";
+                    hint: "Put every setting on this tab back to its default. Stone\neffects can be undone; the other two tabs cannot.";
+                    grab: root.question_answered;
+                    clicked => {
+                        root.question_answered = false;
+                        root.confirming_reset = true;
+                    }
+                }
+                if root.confirming_reset: Text {
+                    text: "Reset " + ParametersModel.tab_title(root.tab) + "?";
+                    font-size: 11px;
+                    color: Theme.accent-amber;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.confirming_reset: FooterButton {
+                    width: 64px;
+                    kind: 2;
+                    text: "Confirm";
+                    hint: "Yes, put every setting on this tab back to its default.";
+                    clicked => {
+                        root.end_question();
+                        root.reset_active();
+                    }
+                }
+                if root.confirming_reset: FooterButton {
+                    width: 60px;
+                    text: "Cancel";
+                    hint: "Keep the settings as they are.";
+                    grab: true;
+                    clicked => { root.end_question(); }
+                }
+                if !root.confirming_reset: Rectangle { horizontal-stretch: 1; }
             }
-            if root.confirming_reset: Text {
-                text: "Reset " + ParametersModel.tab_title(root.tab) + "?";
-                font-size: 11px;
-                color: Theme.accent-amber;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
-            }
-            if root.confirming_reset: FooterButton {
-                width: 64px;
-                kind: 2;
-                text: "Confirm";
-                hint: "Yes, put every setting on this tab back to its default.";
-                clicked => {
-                    root.confirming_reset = false;
-                    root.reset_active();
+        }
+    }
+
+    // The Lighting tab's rig gallery: a popover over the tab's area (the footer stays free), so it
+    // scrolls on its own and keeps Tab inside.
+    rig_popup := PopupWindow {
+        x: 12px;
+        y: 6px;
+        width: root.width - 24px;
+        height: root.height - 69px;
+        close-policy: close-on-click-outside;
+        KitPopover {
+            title: "Lighting Rig";
+            close => { rig_popup.close(); }
+            RigGallery {
+                closed => { rig_popup.close(); }
+                picked(i) => {
+                    rig_popup.close();
+                    ViewportModel.selected_lighting_index = i;
+                    ViewportModel.lighting_changed(i);
                 }
             }
-            if root.confirming_reset: FooterButton {
-                width: 60px;
-                text: "Cancel";
-                hint: "Keep the settings as they are.";
-                clicked => { root.confirming_reset = false; }
-            }
-            if !root.confirming_reset: Rectangle { horizontal-stretch: 1; }
         }
     }
 }

@@ -16,7 +16,7 @@ rustls-pemfile = { workspace = true }
 zeroize = "1.9.2"
 # The CPU spectral tracer, materials, lighting presets and the `.hdr` decoder.
 # Zoning (the color-zoned built-ins such as Ametrine, and their CPU zone kernel) is always
-# on in `pleochroma` (owner decision M-D10).
+# on in `pleochroma`.
 pleochroma = { workspace = true, features = ["hdr", "serde"] }
 # `Design`, `History`, the native codec, templates, optimize.
 pleochroma-cut-core = { workspace = true }
@@ -53,12 +53,29 @@ default = []
 # Path tracing on the device GPU through the event-wavefront kernels (the desktop megakernel
 # is rejected by mobile drivers); Ray-Traced uses its own kernel from `pleochroma/gpu` too.
 device-gpu = ["pleochroma/gpu", "dep:pollster", "dep:wgpu"]
+# `analysis::fixtures`, for the tests here and in the Android app.
+test-fixtures = ["pleochroma-web-core/test-fixtures"]
 
 [dev-dependencies]
+# The seam that refuses helper threads (`pleochroma::share_out::refuse_helpers`); only the
+# tests see it.
+pleochroma = { workspace = true, features = ["refuse-helpers"] }
 # The scripted library transport for the sync and browse tests.
 pleochroma-library-mirror = { workspace = true, features = ["test-support"] }
 # `Design::concave_fixture`, behind the `test-fixtures` feature.
 pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
+# `EditorSession::from_template` for the tests' fixed designs.
+pleochroma-editor = { workspace = true, features = ["test-fixtures"] }
+# The hand-written answers of the shared host sequence.
+pleochroma-web-core = { workspace = true, features = ["test-fixtures"] }
+# The source-tree rules that `tests/rules.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
+# The figure golden that `tests/figure_golden.rs` runs on the device.
+pleochroma-figure-golden = { workspace = true }
+# A trigger that makes a write of the library fail, for the tests of the import.
+rusqlite = { workspace = true }
+# `test_designs::report_skip`: a skipped test tells the summary of a round.
+pleochroma-vault = { workspace = true, features = ["test-designs"] }
 
 [lints]
 workspace = true

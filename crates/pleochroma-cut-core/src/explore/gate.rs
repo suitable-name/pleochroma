@@ -1,4 +1,4 @@
-//! The gate H3 (blueprint 3.3): every candidate, at every stage, passes all ten steps or is dropped.
+//! The gate: every candidate, at every stage, passes all ten steps or is dropped.
 //!
 //! [`check`] takes the [`BaseAnalysis`] of the run, a candidate design and the family of the move
 //! that made it. The steps, in order:
@@ -35,8 +35,8 @@ use super::{
 };
 use crate::{
     design::{
-        CutMeet, CutMeetAnchor, CutMeets, DEFAULT_SNAP_MAX_MOVE_FRACTION, Design, SnapMove,
-        girdle_band_in, girdle_level::GirdleLevel, tier_plane_ranges,
+        AlignedMasts, CutMeet, CutMeetAnchor, CutMeets, DEFAULT_SNAP_MAX_MOVE_FRACTION, Design,
+        SnapMove, girdle_band_in, girdle_level::GirdleLevel, tier_plane_ranges_aligned,
     },
     manufacturability::{
         DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, ManufacturabilityWarning,
@@ -95,7 +95,11 @@ fn work_from_solved(design: Design, solved: Vec<SolvedTier>) -> Result<Work, Gat
     let Some(reading) = read_stone(&design, &solved) else {
         return Err(GateFailure::whole(GateFailureKind::NotClosed));
     };
-    let ranges = tier_plane_ranges(&design, &solved);
+    let Some(masts) = AlignedMasts::new(&design, &solved) else {
+        return Err(GateFailure::whole(GateFailureKind::NotClosed));
+    };
+    let ranges = tier_plane_ranges_aligned(&design, &masts);
+    drop(masts);
     Ok(Work {
         design,
         solved,
@@ -477,7 +481,7 @@ pub(super) fn root_guard(
 }
 
 /// [`check`] with the switches of a run: `rules.keep_meet_points` off lets a candidate float more
-/// tiers than the base (the badge of blueprint 5.6 then names them).
+/// tiers than the base (the badge then names them).
 ///
 /// # Errors
 ///
@@ -491,7 +495,7 @@ pub fn check_with(
     check_stone(base, candidate, family, rules).map(|stone| stone.gated)
 }
 
-/// The gate H3 (blueprint 3.3): all ten steps, with the meet points kept.
+/// The gate: all ten steps, with the meet points kept.
 ///
 /// `family` is the family of the move that made `candidate`; only the girdle family may change the
 /// outline. The candidate is not changed: where the gate's snap would move a depth, the facts are

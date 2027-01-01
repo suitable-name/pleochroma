@@ -9,8 +9,9 @@
 //!
 //! Iteration `i` of an imitation run is: rollout `i`, then the wait point, then the start of
 //! update `i`. Update `i` trains on a **snapshot** of the aggregate taken at the end of rollout
-//! `i` ([`OwnedImitationBatch`]), so rollout `i + 1` can keep pushing labels into the live
-//! aggregate while the update trains.
+//! `i` ([`OwnedImitationBatch`]). Rollout `i + 1` computes with its existing model while the
+//! update owns a read lease. Before committing labels, it waits for the lease to be released and
+//! parks the result for the original installation boundary.
 //!
 //! - **Wait point.** At the end of rollout `i` the runner waits for update `i - 1` (which had the
 //!   whole rollout to finish), installs its twin as `net`, refreshes the rollout copy of the
@@ -38,172 +39,23 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use pleochroma_ai::{
-    env::N_COMPONENTS,
     model::{GemstoneSetAttentionNetwork, ModelTier},
     training::{
-        BurnTrainer, ImitationBatch, ImitationConfig, ImitationMetrics, PpoConfig, TrainBatch,
-        TrainError, TrainingMetrics,
+        BurnTrainer, ImitationConfig, ImitationMetrics, PpoConfig, TrainError, TrainingMetrics,
     },
 };
 
-use super::{Algorithm, DeviceChoice, RunnerError, TrainingRunner, build_trainer};
+#[cfg(test)]
+use super::imitation::LabelledStates;
+use super::{DeviceChoice, RunnerError, TrainingRunner, build_trainer};
 
-/// Row cap for a fixed-update replay snapshot.
-///
-/// The budget is the smaller of this, the update's possible minibatch draws, and the byte cap
-/// below. Explicit full-epoch mode (`updates_per_round == 0`) retains all rows instead.
-const MAX_REPLAY_SNAPSHOT_ROWS: usize = 65_536;
-const MAX_REPLAY_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
-
-/// An owned copy of an [`ImitationBatch`]: the aggregate as it stood at the end of a rollout.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct OwnedImitationBatch {
-    states: Vec<Vec<f32>>,
-    n_tiers: Vec<usize>,
-    free_tiers: Vec<Vec<bool>>,
-    sensitivities: Vec<Vec<[f32; N_COMPONENTS]>>,
-    score_slopes: Vec<Vec<f32>>,
-    action_targets: Vec<Vec<f32>>,
-    oracle_gain: Vec<f32>,
-    rejected_actions: Vec<bool>,
-}
-
-impl OwnedImitationBatch {
-    /// Copies a deterministic, uniformly ranked subset of `batch` within the update's work and
-    /// memory budgets. The subsequent trainer sampling remains stochastic over these rows.
-    pub(super) fn snapshot(
-        batch: &ImitationBatch<'_>,
-        seed: u64,
-        row_budget: Option<usize>,
-    ) -> Self {
-        let selected = row_budget.map_or_else(
-            || (0..batch.len()).collect(),
-            |budget| {
-                let max_row_bytes = (0..batch.len())
-                    .map(|index| replay_row_bytes(batch, index))
-                    .max()
-                    .unwrap_or(0);
-                let byte_rows = MAX_REPLAY_SNAPSHOT_BYTES
-                    .checked_div(max_row_bytes)
-                    .unwrap_or(MAX_REPLAY_SNAPSHOT_ROWS);
-                let count = budget
-                    .min(batch.len())
-                    .min(MAX_REPLAY_SNAPSHOT_ROWS)
-                    .min(byte_rows);
-                let mut rng = pleochroma_ai::model::Prng::from_stream(seed, 0x534e_4150_5348_4f54);
-                let mut reservoir: Vec<usize> = (0..count).collect();
-                for index in count..batch.len() {
-                    let slot = rng.next_index(index + 1);
-                    if slot < count {
-                        reservoir[slot] = index;
-                    }
-                }
-                reservoir
-            },
-        );
-        let mut selected = selected;
-        selected.sort_unstable();
-        Self {
-            states: selected.iter().map(|&i| batch.states[i].clone()).collect(),
-            n_tiers: selected.iter().map(|&i| batch.n_tiers[i]).collect(),
-            free_tiers: selected
-                .iter()
-                .map(|&i| batch.free_tiers[i].clone())
-                .collect(),
-            sensitivities: selected
-                .iter()
-                .map(|&i| batch.sensitivities[i].clone())
-                .collect(),
-            score_slopes: selected
-                .iter()
-                .map(|&i| batch.score_slopes[i].clone())
-                .collect(),
-            rejected_actions: selected
-                .iter()
-                .map(|&i| batch.is_rejected_action(i))
-                .collect(),
-            oracle_gain: selected.iter().map(|&i| batch.oracle_gain[i]).collect(),
-            action_targets: selected
-                .iter()
-                .map(|&i| batch.action_targets[i].clone())
-                .collect(),
-        }
-    }
-
-    /// The borrowed view the trainer takes.
-    pub(super) fn as_batch(&self) -> ImitationBatch<'_> {
-        ImitationBatch {
-            states: &self.states,
-            n_tiers: &self.n_tiers,
-            free_tiers: &self.free_tiers,
-            sensitivities: &self.sensitivities,
-            score_slopes: &self.score_slopes,
-            action_targets: &self.action_targets,
-            oracle_gain: &self.oracle_gain,
-            rejected_actions: &self.rejected_actions,
-        }
-    }
-}
-
-const fn replay_row_bytes(batch: &ImitationBatch<'_>, index: usize) -> usize {
-    // Payload plus the per-row Vec headers retained by the owned representation.
-    batch.states[index]
-        .len()
-        .saturating_mul(std::mem::size_of::<f32>())
-        .saturating_add(
-            batch.free_tiers[index]
-                .len()
-                .saturating_mul(std::mem::size_of::<bool>()),
-        )
-        .saturating_add(
-            batch.sensitivities[index]
-                .len()
-                .saturating_mul(std::mem::size_of::<[f32; N_COMPONENTS]>()),
-        )
-        .saturating_add(
-            batch.score_slopes[index]
-                .len()
-                .saturating_mul(std::mem::size_of::<f32>()),
-        )
-        .saturating_add(
-            batch.action_targets[index]
-                .len()
-                .saturating_mul(std::mem::size_of::<f32>()),
-        )
-        .saturating_add(6 * std::mem::size_of::<Vec<u8>>())
-        .saturating_add(2 * std::mem::size_of::<usize>())
-        .saturating_add(std::mem::size_of::<f32>() + std::mem::size_of::<bool>())
-}
-
-/// An owned PPO batch (the borrowed [`TrainBatch`] cannot cross to the update thread).
-#[derive(Debug)]
-pub(super) struct OwnedPpoBatch {
-    pub(super) states: Vec<Vec<f32>>,
-    pub(super) actions: Vec<Vec<f32>>,
-    pub(super) old_log_probs: Vec<f32>,
-    pub(super) advantages: Vec<f32>,
-    pub(super) returns: Vec<f32>,
-    pub(super) n_tiers: Vec<usize>,
-    pub(super) free_tiers: Vec<Vec<bool>>,
-}
-
-impl OwnedPpoBatch {
-    pub(super) fn as_batch(&self) -> TrainBatch<'_> {
-        TrainBatch {
-            states: &self.states,
-            actions: &self.actions,
-            old_log_probs: &self.old_log_probs,
-            advantages: &self.advantages,
-            returns: &self.returns,
-            n_tiers: &self.n_tiers,
-            free_tiers: &self.free_tiers,
-        }
-    }
-}
+#[path = "runner_update_snapshot.rs"]
+mod snapshot;
+pub(super) use snapshot::{OwnedImitationBatch, OwnedPpoBatch};
 
 /// One update to run.
 pub(super) enum UpdateJob {
@@ -221,6 +73,8 @@ pub(super) enum UpdateJob {
 pub(super) struct UpdateDone {
     /// The iteration whose rollout the update trained on.
     pub(super) iteration: usize,
+    pub(super) adam_before: u64,
+    pub(super) adam_after: u64,
     /// Wall-clock seconds of the update on the update thread (training and export).
     pub(super) secs: f32,
     /// Host time exporting the updated weights to the inference twin.
@@ -269,22 +123,25 @@ enum Request {
         iteration: usize,
         job: UpdateJob,
     },
+    #[cfg(any(feature = "gui", test))]
     LoadWeights(Box<GemstoneSetAttentionNetwork>),
+    #[cfg(any(feature = "gui", test))]
     SetPpoConfig(Box<PpoConfig>),
-    SetUpdateCount(u64),
     SaveTrainingState(PathBuf),
     RestoreTrainingState(PathBuf),
     /// Builds a replacement trainer and holds it until [`Request::Commit`] or
     /// [`Request::Discard`]; the current trainer keeps serving meanwhile.
+    #[cfg(any(feature = "gui", test))]
     Stage(Box<BuildArgs>),
+    #[cfg(any(feature = "gui", test))]
     Commit,
+    #[cfg(any(feature = "gui", test))]
     Discard,
     /// The trainer's optimizer-step counter (tests compare resumed runs with it).
     #[cfg(test)]
     UpdateCount,
-    /// The trainer's current weights (tests check re-synchronisation with it).
-    #[cfg(test)]
     ExportWeights,
+    RecoveryConfig,
 }
 
 enum Reply {
@@ -293,20 +150,16 @@ enum Reply {
     Ack(Result<(), TrainError>),
     #[cfg(test)]
     Count(u64),
-    #[cfg(test)]
     Weights(Box<Result<GemstoneSetAttentionNetwork, TrainError>>),
+    RecoveryConfig(PpoConfig, bool),
 }
 
-fn stopped() -> RunnerError {
-    RunnerError::Train(TrainError::Tensor(
-        "the update thread stopped unexpectedly".into(),
-    ))
+const fn stopped() -> RunnerError {
+    RunnerError::UpdaterUnavailable("the update thread stopped unexpectedly")
 }
 
-fn out_of_step() -> RunnerError {
-    RunnerError::Train(TrainError::Tensor(
-        "the update thread answered out of order".into(),
-    ))
+const fn out_of_step() -> RunnerError {
+    RunnerError::UpdaterUnavailable("the update thread answered out of order")
 }
 
 /// `build_trainer` reports only `TrainError`s; anything else is folded into one.
@@ -333,20 +186,27 @@ fn run_update(
     job: UpdateJob,
 ) -> Result<UpdateDone, TrainError> {
     let started = Instant::now();
-    let (train, imitation, stepped) = match job {
-        UpdateJob::Imitation { batch, config } => {
-            let metrics = trainer.train_imitation_epochs(&batch.as_batch(), &config)?;
-            (
-                TrainingMetrics::default(),
-                Some(metrics),
-                metrics.updates > 0,
-            )
-        }
-        UpdateJob::Ppo(batch) => {
-            let metrics = trainer.train_rollout_epochs(&batch.as_batch())?;
-            (metrics, None, true)
-        }
+    let adam_before = trainer.update_count();
+    let (train, imitation) = match job {
+        UpdateJob::Imitation { batch, config } => (
+            TrainingMetrics::default(),
+            Some(trainer.train_imitation_replay(
+                &batch.rows,
+                batch.selection.as_deref(),
+                &config,
+            )?),
+        ),
+        UpdateJob::Ppo(batch) => (trainer.train_rollout_epochs(&batch.as_batch())?, None),
     };
+    let adam_after = trainer.update_count();
+    let applied = imitation.map_or(train.applied_minibatches, |metrics| metrics.updates);
+    let delta = adam_after.checked_sub(adam_before);
+    if delta != u64::try_from(applied).ok() {
+        return Err(TrainError::InvalidConfig(
+            "reported update does not match the Adam counter".into(),
+        ));
+    }
+    let stepped = applied > 0;
     let export_started = Instant::now();
     let net = if stepped {
         Some(trainer.model.export_to_set_attention()?)
@@ -360,6 +220,8 @@ fn run_update(
     };
     Ok(UpdateDone {
         iteration,
+        adam_before,
+        adam_after,
         secs: started.elapsed().as_secs_f32(),
         export_secs,
         train,
@@ -383,6 +245,7 @@ fn serve(requests: &Receiver<Request>, replies: &Sender<Reply>, first: &BuildArg
             return;
         }
     };
+    #[cfg(any(feature = "gui", test))]
     let mut staged: Option<BurnTrainer> = None;
     while let Ok(request) = requests.recv() {
         let reply = match request {
@@ -391,41 +254,47 @@ fn serve(requests: &Receiver<Request>, replies: &Sender<Reply>, first: &BuildArg
                 iteration,
                 job,
             )))),
+            #[cfg(any(feature = "gui", test))]
             Request::LoadWeights(net) => Some(Reply::Ack(trainer.load_weights(&net))),
-            Request::SetPpoConfig(config) => {
-                trainer.config = *config;
-                None
-            }
-            Request::SetUpdateCount(updates) => {
-                trainer.set_update_count(updates);
-                None
-            }
+            #[cfg(any(feature = "gui", test))]
+            Request::SetPpoConfig(config) => Some(Reply::Ack(trainer.set_config(*config))),
             Request::SaveTrainingState(directory) => {
                 Some(Reply::Ack(trainer.save_training_state(&directory)))
             }
             Request::RestoreTrainingState(directory) => {
                 Some(Reply::Ack(trainer.restore_training_state(&directory)))
             }
+            #[cfg(any(feature = "gui", test))]
             Request::Stage(args) => Some(Reply::Built(build(&args).map(|(next, built)| {
                 staged = Some(next);
                 built
             }))),
-            Request::Commit => {
-                if let Some(next) = staged.take() {
+            #[cfg(any(feature = "gui", test))]
+            Request::Commit => Some(Reply::Ack(staged.take().map_or_else(
+                || {
+                    Err(TrainError::InvalidConfig(
+                        "no staged trainer to install".into(),
+                    ))
+                },
+                |next| {
                     trainer = next;
-                }
-                None
-            }
+                    Ok(())
+                },
+            ))),
+            #[cfg(any(feature = "gui", test))]
             Request::Discard => {
                 staged = None;
-                None
+                Some(Reply::Ack(Ok(())))
             }
             #[cfg(test)]
             Request::UpdateCount => Some(Reply::Count(trainer.update_count())),
-            #[cfg(test)]
             Request::ExportWeights => Some(Reply::Weights(Box::new(
                 trainer.model.export_to_set_attention(),
             ))),
+            Request::RecoveryConfig => Some(Reply::RecoveryConfig(
+                trainer.config().clone(),
+                trainer.has_ambiguous_decay_history(),
+            )),
         };
         if let Some(reply) = reply
             && replies.send(reply).is_err()
@@ -442,6 +311,8 @@ pub(super) struct Updater {
     handle: Option<JoinHandle<()>>,
     /// The iteration of the update in flight.
     in_flight: Option<usize>,
+    parked: Option<Result<UpdateDone, RunnerError>>,
+    replay_wait: Duration,
 }
 
 impl Updater {
@@ -467,9 +338,15 @@ impl Updater {
             replies: reply_rx,
             handle: Some(handle),
             in_flight: None,
+            parked: None,
+            replay_wait: Duration::ZERO,
         };
         let built = updater.recv_built()?;
         Ok((updater, built))
+    }
+
+    pub(super) const fn replay_wait(&self) -> Duration {
+        self.replay_wait
     }
 
     /// The iteration of the update in flight, if any.
@@ -532,10 +409,27 @@ impl Updater {
         if self.in_flight.take().is_none() {
             return Ok(None);
         }
+        self.replay_wait = Duration::ZERO;
+        self.parked
+            .take()
+            .unwrap_or_else(|| self.recv_update_done())
+            .map(Some)
+    }
+
+    fn recv_update_done(&self) -> Result<UpdateDone, RunnerError> {
         match self.replies.recv() {
-            Ok(Reply::Done(done)) => (*done).map(Some).map_err(RunnerError::Train),
+            Ok(Reply::Done(done)) => (*done).map_err(RunnerError::Train),
             Ok(_) => Err(out_of_step()),
             Err(_) => Err(stopped()),
+        }
+    }
+
+    /// The worker drops the read lease before its reply, including error and unwind paths.
+    /// Keep publication and errors at the normal iteration or drain boundary.
+    fn finish_replay_read(&mut self, started: Instant) {
+        if self.in_flight.is_some() && self.parked.is_none() {
+            self.parked = Some(self.recv_update_done());
+            self.replay_wait = started.elapsed();
         }
     }
 
@@ -544,6 +438,7 @@ impl Updater {
     /// # Errors
     ///
     /// [`RunnerError::Train`] when the network does not fit the model; nothing changes then.
+    #[cfg(any(feature = "gui", test))]
     pub(super) fn load_weights(&self, net: GemstoneSetAttentionNetwork) -> Result<(), RunnerError> {
         self.idle()?;
         self.send(Request::LoadWeights(Box::new(net)))?;
@@ -560,30 +455,29 @@ impl Updater {
     /// # Errors
     ///
     /// [`RunnerError::Train`] when the trainer cannot be built.
+    #[cfg(any(feature = "gui", test))]
     pub(super) fn stage(&self, args: BuildArgs) -> Result<Built, RunnerError> {
         self.idle()?;
         self.send(Request::Stage(Box::new(args)))?;
         self.recv_built()
     }
 
-    /// Installs the staged trainer.
-    pub(super) fn commit(&self) {
-        let _ = self.send(Request::Commit);
+    /// Installs the staged trainer and waits for acknowledgement.
+    #[cfg(any(feature = "gui", test))]
+    pub(super) fn commit(&self) -> Result<(), RunnerError> {
+        self.state_request(Request::Commit)
     }
 
     /// Drops the staged trainer.
-    pub(super) fn discard(&self) {
-        let _ = self.send(Request::Discard);
+    #[cfg(any(feature = "gui", test))]
+    pub(super) fn discard(&self) -> Result<(), RunnerError> {
+        self.state_request(Request::Discard)
     }
 
-    /// Hands the trainer a new PPO configuration (it applies after the update in flight).
-    pub(super) fn set_ppo_config(&self, config: PpoConfig) {
-        let _ = self.send(Request::SetPpoConfig(Box::new(config)));
-    }
-
-    /// Restores the optimizer-step count of a resumed run.
-    pub(super) fn set_update_count(&self, updates: u64) {
-        let _ = self.send(Request::SetUpdateCount(updates));
+    /// Hands an idle trainer a new PPO configuration and waits for its decision.
+    #[cfg(any(feature = "gui", test))]
+    pub(super) fn set_ppo_config(&self, config: PpoConfig) -> Result<(), RunnerError> {
+        self.state_request(Request::SetPpoConfig(Box::new(config)))
     }
 
     /// Writes the update trainer after the caller has synchronized its last update.
@@ -609,12 +503,22 @@ impl Updater {
     }
 
     /// The trainer's current weights as the pure-Rust twin.
-    #[cfg(test)]
     pub(super) fn export_weights(&self) -> Result<GemstoneSetAttentionNetwork, RunnerError> {
         self.idle()?;
         self.send(Request::ExportWeights)?;
         match self.replies.recv() {
             Ok(Reply::Weights(weights)) => (*weights).map_err(RunnerError::Train),
+            Ok(_) => Err(out_of_step()),
+            Err(_) => Err(stopped()),
+        }
+    }
+
+    /// Configuration and optimizer provenance after exact recovery.
+    pub(super) fn recovery_config(&self) -> Result<(PpoConfig, bool), RunnerError> {
+        self.idle()?;
+        self.send(Request::RecoveryConfig)?;
+        match self.replies.recv() {
+            Ok(Reply::RecoveryConfig(config, ambiguous)) => Ok((config, ambiguous)),
             Ok(_) => Err(out_of_step()),
             Err(_) => Err(stopped()),
         }
@@ -642,179 +546,11 @@ impl Drop for Updater {
     }
 }
 
-impl TrainingRunner {
-    /// Waits for the update in flight and installs its weights into the network that validation
-    /// and the checkpoints read. A no-op when none is in flight. It does **not** change what the
-    /// rollouts act with (see the module docs), so calling it at any time leaves a run
-    /// reproducible. The figures of the installed update go into the next
-    /// [`super::IterationReport`]. An imitation update that skipped non-finite mini-batches is
-    /// installed normally and raises a warning naming how many it skipped.
-    ///
-    /// # Errors
-    ///
-    /// The update's own [`RunnerError`] (an update whose every labelled mini-batch diverged
-    /// included). `net` then keeps the weights before that update, but the update thread's
-    /// trainer may hold steps the failed update applied first (see `Updater::wait`), so the run is
-    /// marked failed ([`Self::needs_resync`]) until [`Self::restore_recovery`],
-    /// [`Self::resync_after_failure`], a reset or a weight load reloads that trainer from `net`.
-    pub fn sync_update(&mut self) -> Result<(), RunnerError> {
-        let _wait = self.updater.in_flight.map(|iteration| {
-            self.progress.phase("wait for previous update", 1);
-            self.progress
-                .task(format!("optimizer update for iteration {}", iteration + 1))
-        });
-        let done = match self.updater.wait() {
-            Ok(done) => done,
-            Err(error) => {
-                self.recovery_safe = false;
-                return Err(error);
-            }
-        };
-        let Some(done) = done else {
-            return Ok(());
-        };
-        if let Some(metrics) = done.imitation
-            && metrics.skipped_minibatches > 0
-        {
-            self.warnings.push(format!(
-                "the imitation update of iteration #{} skipped {} of {} labelled mini-batches \
-                 whose loss or gradient norm was not finite (no optimizer step for those)",
-                done.iteration,
-                metrics.skipped_minibatches,
-                metrics.skipped_minibatches + metrics.updates,
-            ));
-        }
-        if let Some(net) = done.net {
-            self.net = net;
-        }
-        // A drain is itself an install boundary. Keep final/checkpoint statistics current even
-        // when no subsequent rollout consumes `installed_update` for its lagged report.
-        self.stats.last_train = done.train.clone();
-        if done.imitation.is_some() {
-            self.stats.last_imitation = done.imitation;
-        }
-        self.stats.update_secs = done.secs;
-        self.stats.weight_export_secs = done.export_secs;
-        self.stats.update_of_iteration = Some(done.iteration);
-        self.installed_update = Some(InstalledUpdate {
-            iteration: done.iteration,
-            secs: done.secs,
-            export_secs: done.export_secs,
-            train: done.train,
-            imitation: done.imitation,
-        });
-        Ok(())
-    }
+#[path = "runner_update_commit.rs"]
+mod commit;
 
-    /// The wait point: installs the update in flight, then points the rollout copy of the model
-    /// at the installed weights. Returns the seconds spent waiting.
-    fn install_pending(&mut self) -> Result<f32, RunnerError> {
-        let started = Instant::now();
-        self.sync_update()?;
-        let waited = started.elapsed().as_secs_f32();
-        self.refresh_rollout_model()?;
-        Ok(waited)
-    }
-
-    /// Ends an iteration's update step for the configured algorithm and returns the seconds the
-    /// runner waited for the update thread. Imitation: snapshot, wait point, start (the update
-    /// then trains during the next rollout). PPO: wait point, start, wait point at once.
-    pub(super) fn update_step(&mut self, iteration: usize) -> Result<f32, RunnerError> {
-        match self.cfg.algo {
-            Algorithm::Imitation => {
-                self.progress.phase("replay snapshot", 0);
-                let row_budget = (self.cfg.imitation.updates_per_round > 0).then(|| {
-                    self.cfg
-                        .imitation
-                        .updates_per_round
-                        .saturating_mul(self.cfg.imitation.mini_batch_size)
-                });
-                let selection_seed =
-                    self.cfg.seed ^ (iteration as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let batch = OwnedImitationBatch::snapshot(
-                    &self.aggregate.batch(),
-                    selection_seed,
-                    row_budget,
-                );
-                let job = UpdateJob::Imitation {
-                    batch,
-                    config: self.cfg.imitation.clone(),
-                };
-                let waited = self.install_pending()?;
-                self.progress.phase("queue update", 0);
-                self.updater.start(iteration, job)?;
-                Ok(waited)
-            }
-            Algorithm::Ppo => {
-                let first = self.install_pending()?;
-                let job = self.ppo_job()?;
-                self.progress.phase("queue update", 0);
-                self.updater.start(iteration, job)?;
-                Ok(first + self.install_pending()?)
-            }
-        }
-    }
-
-    /// The PPO update's batch: GAE over the rollout buffer, then the owned samples.
-    pub(super) fn ppo_job(&mut self) -> Result<UpdateJob, RunnerError> {
-        // Only the slots that produced a step have a rollout-tail value to bootstrap from.
-        let used = self
-            .buffer
-            .worker_ids
-            .iter()
-            .copied()
-            .max()
-            .map_or(0, |last| last + 1);
-        let mut continues = vec![false; used];
-        for (&worker, end) in self.buffer.worker_ids.iter().zip(&self.buffer.ends) {
-            continues[worker] = matches!(end, pleochroma_ai::training::EpisodeEnd::Continue);
-        }
-        let live: Vec<_> = (0..used).filter(|&worker| continues[worker]).collect();
-        let observations: Vec<_> = live.iter().map(|&worker| &self.slots[worker].obs).collect();
-        let mut last_values = vec![0.0; used];
-        for (worker, value) in live.into_iter().zip(self.bootstrap_values(&observations)?) {
-            last_values[worker] = value;
-        }
-        // The rewards enter GAE divided by the running std of the discounted return (the stored
-        // steps keep the raw reward), so the critic regresses on O(1) targets.
-        let reward_scale = self.normalizer.scale();
-        self.buffer.compute_gae_per_worker(
-            &last_values,
-            self.cfg.ppo.gamma,
-            self.cfg.ppo.gae_lambda,
-            reward_scale,
-        )?;
-        self.stats.reward_scale = reward_scale;
-        self.stats.explained_variance = self.buffer.explained_variance();
-
-        let states: Vec<Vec<f32>> = self
-            .buffer
-            .steps
-            .iter()
-            .map(|s| s.observation.clone())
-            .collect();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "actions are stored as f64 and fed to the f32 network; values are in the normal float range"
-        )]
-        let actions: Vec<Vec<f32>> = self
-            .buffer
-            .steps
-            .iter()
-            .map(|s| s.action.iter().map(|&a| a as f32).collect())
-            .collect();
-        let old_log_probs: Vec<f32> = self.buffer.steps.iter().map(|s| s.log_prob).collect();
-        Ok(UpdateJob::Ppo(OwnedPpoBatch {
-            states,
-            actions,
-            old_log_probs,
-            advantages: self.buffer.advantages.clone(),
-            returns: self.buffer.returns.clone(),
-            n_tiers: std::mem::take(&mut self.n_tiers),
-            free_tiers: std::mem::take(&mut self.free_masks),
-        }))
-    }
-}
+#[path = "runner_update_admission.rs"]
+mod admission;
 
 #[cfg(test)]
 #[path = "runner_update_snapshot_tests.rs"]

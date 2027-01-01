@@ -31,6 +31,25 @@ pub const MIN_PLAUSIBLE_RI: f32 = 1.0;
 /// negative or far off is caught before it reaches the tracer.
 pub const MAX_PLAUSIBLE_RI: f32 = 6.0;
 
+/// The shortest facet-plane normal accepted; a shorter one is degenerate.
+pub const MIN_PLANE_NORMAL_LENGTH: f32 = 1e-6;
+
+/// The longest facet-plane normal accepted. A cut's normals are unit length; the bound keeps
+/// every product and square the worker forms with one finite.
+pub const MAX_PLANE_NORMAL_LENGTH: f32 = 1e6;
+
+/// The largest facet-plane offset `d`, in either sign.
+pub const MAX_PLANE_OFFSET: f32 = 1e6;
+
+/// The largest camera orbit distance a scene may name.
+pub const MAX_DISTANCE: f32 = 1e6;
+
+/// The largest tone-mapping exposure multiplier a scene may name; `0.0` is the floor.
+pub const MAX_EXPOSURE: f32 = 1e6;
+
+/// The widest head-shadow radius, in degrees, a scene may name (the documented `0.0..=30.0`).
+pub const MAX_HEAD_SHADOW_DEG: f32 = 30.0;
+
 /// The longest material name a scene may carry, in bytes.
 pub const MAX_MATERIAL_NAME_LEN: usize = 256;
 
@@ -121,10 +140,34 @@ impl SceneState {
                 self.backdrop
             ));
         }
-        if !self.distance.is_finite() || self.distance <= 0.0 {
+        if !self.distance.is_finite() || self.distance <= 0.0 || self.distance > MAX_DISTANCE {
             return Err(format!(
-                "scene.distance must be finite and positive (got {})",
+                "scene.distance must be positive and at most {MAX_DISTANCE} (got {})",
                 self.distance
+            ));
+        }
+        self.check_lighting_ranges()
+    }
+
+    /// The exposure, the surface glare and the head shadow, each within the range the scene's
+    /// field documents.
+    fn check_lighting_ranges(&self) -> Result<(), String> {
+        if !(0.0..=MAX_EXPOSURE).contains(&self.exposure) {
+            return Err(format!(
+                "scene.exposure must be between 0 and {MAX_EXPOSURE} (got {})",
+                self.exposure
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.surface_glare) {
+            return Err(format!(
+                "scene.surface_glare must be between 0 and 1 (got {})",
+                self.surface_glare
+            ));
+        }
+        if !(0.0..=MAX_HEAD_SHADOW_DEG).contains(&self.head_shadow_deg) {
+            return Err(format!(
+                "scene.head_shadow_deg must be between 0 and {MAX_HEAD_SHADOW_DEG} (got {})",
+                self.head_shadow_deg
             ));
         }
         Ok(())
@@ -149,14 +192,27 @@ impl SceneState {
                     plane.normal
                 ));
             }
-            if normal.length() <= 1e-6 {
+            // `length()` squares the components: a component past about 1e19 overflows to
+            // infinity, which the lower bound alone would let through (the worker then
+            // normalises by it and gets zeros).
+            let length = normal.length();
+            if length <= MIN_PLANE_NORMAL_LENGTH {
                 return Err(format!(
                     "scene.planes[{i}].normal is degenerate (near-zero length): {:?}",
                     plane.normal
                 ));
             }
-            if !plane.d.is_finite() {
-                return Err(format!("scene.planes[{i}].d is non-finite: {}", plane.d));
+            if !length.is_finite() || length > MAX_PLANE_NORMAL_LENGTH {
+                return Err(format!(
+                    "scene.planes[{i}].normal is longer than {MAX_PLANE_NORMAL_LENGTH}: {:?}",
+                    plane.normal
+                ));
+            }
+            if !plane.d.is_finite() || plane.d.abs() > MAX_PLANE_OFFSET {
+                return Err(format!(
+                    "scene.planes[{i}].d must be finite and within +/-{MAX_PLANE_OFFSET}: {}",
+                    plane.d
+                ));
             }
         }
 
@@ -246,23 +302,13 @@ impl SceneState {
                 material.edge_rounding_radius
             ));
         }
+        // the curves come first. `GemMaterial::validate` refuses a non-finite
+        // curve too (as one principal-index problem), and the field name is the better answer.
+        check_curves(material)?;
         material
             .validate()
             .map_err(|e| format!("scene.material is invalid: {e}"))?;
-        self.check_absorption()?;
-        check_curve("scene.material.dispersion", &material.dispersion)?;
-        if let Some(curve) = &material.uniaxial_extraordinary_dispersion {
-            check_curve("scene.material.uniaxial_extraordinary_dispersion", curve)?;
-        }
-        if let Some(curves) = &material.biaxial_principal_dispersion {
-            for (i, curve) in curves.iter().enumerate() {
-                check_curve(
-                    &format!("scene.material.biaxial_principal_dispersion[{i}]"),
-                    curve,
-                )?;
-            }
-        }
-        Ok(())
+        self.check_absorption()
     }
 
     /// The absorption band lists: each within the GPU encoding's fixed-size array
@@ -344,6 +390,23 @@ fn band_is_usable(band: &AbsorptionBand) -> bool {
 
 /// A dispersion curve must pass [`DispersionModel::validate`] and give a plausible index at
 /// the three check wavelengths. `name` names the curve in the message.
+/// Every dispersion curve of `material`, each named by its field in the refusal.
+fn check_curves(material: &pleochroma::optics::materials::GemMaterial) -> Result<(), String> {
+    check_curve("scene.material.dispersion", &material.dispersion)?;
+    if let Some(curve) = &material.uniaxial_extraordinary_dispersion {
+        check_curve("scene.material.uniaxial_extraordinary_dispersion", curve)?;
+    }
+    if let Some(curves) = &material.biaxial_principal_dispersion {
+        for (i, curve) in curves.iter().enumerate() {
+            check_curve(
+                &format!("scene.material.biaxial_principal_dispersion[{i}]"),
+                curve,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn check_curve(name: &str, curve: &DispersionModel) -> Result<(), String> {
     curve
         .validate()
@@ -361,5 +424,4 @@ fn check_curve(name: &str, curve: &DispersionModel) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[path = "validate_tests.rs"]
 mod tests;

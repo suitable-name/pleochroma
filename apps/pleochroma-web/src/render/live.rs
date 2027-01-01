@@ -5,14 +5,19 @@
 //!
 //! - **Scene.** [`sync`] builds a `SceneSpec` from `WebApp` with
 //!   `pleochroma_web_core::settings::scene_spec_with_frosting` (the solved design's planes, the
-//!   settings' finishes/material/lighting/bounces, the view's camera and size, the HDR
-//!   id) and compares it with the one being rendered. A design with concave tiers also
+//!   design's finishes, the settings' material/lighting/bounces, the view's camera and size,
+//!   the HDR id) and compares it with the one being rendered. A design with concave tiers also
 //!   gets its resolved tools (`live_tools`, the same `Design::tools_for_scoring` the
 //!   desktop's scoring uses), which ride with the scene to every Worker (CPU and GPU alike)
 //!   and take part in the comparison. Any difference is a new scene:
 //!   `set_scene_with_effects` + `start(target)`, a new epoch whose stale chunks the pool drops. A
 //!   changed target alone just moves the goal. Leaving the Render tab pauses the pool
 //!   (`cancel`); coming back resumes the same accumulation.
+//! - **Render lease.** The live render pauses while another page action holds the render
+//!   pool under its lease (`pleochroma_web_core::render_lease`): the pool's progress,
+//!   pictures and failures go to the holder (`super::lease`), and the live view syncs
+//!   again when the last holder gives the pool back. Jobs on the analysis, figures and
+//!   planner Workers never pause the live render.
 //! - **HDR map.** `hdr::sync_hdr` uploads the loaded `.hdr` to the render Workers
 //!   and the analysis Worker (so the metrics HUD is scored under it) and returns the id
 //!   the scene names; it drops the map again when the setting is turned off.
@@ -30,41 +35,46 @@
 //!   runs in a Worker. It is a Worker of its own, not one of the tracing Workers, so an
 //!   orbit right after a settle finds every partition free. A denoise that fails is asked
 //!   for once more, then left as traced (the pill says so).
+//! - **Picture identity.** The page records the camera, size and design of the picture it
+//!   shows ([`displayed_frame`]); what is drawn over the picture (surface marks, the Crystal
+//!   Axis, the diagnostics) is placed by that record, not by what was asked for last.
 //! - **Status.** The progress pill reads `samples/target spp · spp/s · N workers`;
 //!   the status strip's backend slot reads `CPU · N workers`. A Worker that crashes or
 //!   goes silent is replaced by the pool; one that keeps failing shows "Restart Render
 //!   Workers".
 
 mod design_cache;
-pub(super) mod effects;
+pub mod effects;
+mod geometry;
 mod hdr;
-mod header_material;
+pub mod header_material;
+mod model;
+mod status;
 
-use self::{
-    design_cache::{live_frosted, live_tools},
-    hdr::{HdrState, sync_hdr},
-};
-use super::{export, live_ray, now_ms, panel, rgba_image};
+use self::hdr::HdrState;
+use super::{lease, live_ray, now_ms, panel};
 use crate::{
-    AppModel, RenderModel,
+    RenderModel,
     app::{
         Ctx,
         push::{MessageKind, show_message},
-        solve::{gave_up, is_solving, with_solved},
-        state::SolveState,
+        state::WebApp,
     },
 };
-use pleochroma::geometry::{GpuFacetPlane, tool::ToolPrimitive};
-use pleochroma_editor::solve_policy::design_to_gpu_planes_from_solved;
+pub use geometry::{live_geometry, optics_geometry};
+pub(super) use hdr::{announce_nothing as quiet_next_map, borrow as borrow_map};
+use model::{clear_frame, set_backend, set_frame, set_overlay};
+use pleochroma::geometry::tool::ToolPrimitive;
 use pleochroma_web_core::{
-    display::{format_rate, live_rgba, samples_per_second},
+    display::live_rgba,
     host::{PictureResult, WorkerPool},
     protocol::PictureKind,
     render::Accumulator,
-    scene::SceneSpec,
-    settings::{SceneInputs, render_material, scene_spec_with_frosting},
+    render_lease::SceneWriter,
+    scene::{CameraSpec, SceneSpec},
 };
 use slint::{ComponentHandle, Timer, TimerMode};
+use status::{restart_workers, show_progress_text};
 use std::{cell::RefCell, time::Duration};
 
 /// The shortest gap between two displayed frames (about ten per second).
@@ -93,6 +103,42 @@ struct Shown {
     denoise_failed: Option<(u64, u32)>,
 }
 
+/// What the picture on screen was traced for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayedFrame {
+    /// The camera the picture was traced from.
+    pub camera: CameraSpec,
+    /// The picture's width in pixels.
+    pub width: u32,
+    /// The picture's height in pixels.
+    pub height: u32,
+    /// `WebApp::design_epoch` and the session generation the picture describes.
+    pub design: (u64, u64),
+    /// The pool scene the picture belongs to.
+    scene_id: u64,
+}
+
+/// The picture on screen, or `None` when there is none.
+#[must_use]
+pub fn displayed_frame() -> Option<DisplayedFrame> {
+    LIVE.with(|live| live.borrow().on_screen)
+}
+
+/// The camera and raster size a Render overlay is projected with: the shown picture's, and
+/// while there is none, the ones the next picture is asked for.
+#[must_use]
+pub fn picture_pose(app: &WebApp) -> (CameraSpec, (u32, u32)) {
+    displayed_frame().map_or_else(
+        || {
+            (
+                app.settings.camera_spec(),
+                (app.view.render_width, app.view.render_height),
+            )
+        },
+        |frame| (frame.camera, (frame.width, frame.height)),
+    )
+}
+
 #[derive(Default)]
 struct Live {
     installed: bool,
@@ -108,6 +154,10 @@ struct Live {
     current_effects: pleochroma_web_core::scene::EffectsSpec,
     target_spp: u32,
     hdr: HdrState,
+    /// The design (`design_epoch`, generation) the newest sync found `current` to describe.
+    design: (u64, u64),
+    /// What the picture on screen was traced for.
+    on_screen: Option<DisplayedFrame>,
     shown: Shown,
     /// The last error reported for the current scene: every Worker reports a scene
     /// that cannot be built, and one message is enough.
@@ -118,8 +168,8 @@ thread_local! {
     static LIVE: RefCell<Live> = RefCell::new(Live::default());
 }
 
-/// Records that the pool must get the live scene again (after an export or a Worker
-/// restart replaced it).
+/// Records that the pool must get the live scene again (after a holder of the render
+/// lease, or a Worker restart, replaced it).
 pub(super) fn forget_scene() {
     LIVE.with(|live| live.borrow_mut().current = None);
 }
@@ -135,7 +185,8 @@ pub(super) fn install(ctx: &Ctx) {
 }
 
 /// Schedules a [`sync`] on the next event-loop turn (restarting the same zero-delay
-/// timer, so a burst of requests is one sync).
+/// timer, so a burst of requests is one sync), and ticks the Optical Diagnostics controller:
+/// the state change may move the live scene generation.
 pub(super) fn request_sync(ctx: &Ctx) {
     let c = ctx.clone();
     LIVE.with(|live| {
@@ -143,10 +194,23 @@ pub(super) fn request_sync(ctx: &Ctx) {
             .sync_timer
             .start(TimerMode::SingleShot, Duration::ZERO, move || sync(&c));
     });
+    super::optical::scene_changed(ctx);
+}
+
+/// The live scene being rendered, or `None` when the pool must get it again. The Optical
+/// Diagnostics controller compares it with the scene its pass was requested for.
+pub(super) fn current_scene() -> Option<SceneSpec> {
+    LIVE.with(|live| live.borrow().current.clone())
+}
+
+/// The concave tools cut out of the live scene's planes (empty for a flat stone), as the
+/// Optical Diagnostics controller compares them with the pass it requested.
+pub(super) fn current_tools() -> Vec<ToolPrimitive> {
+    LIVE.with(|live| live.borrow().current_tools.clone())
 }
 
 /// The pool, created on first use, with this module's callbacks installed once.
-pub(super) fn ensure_pool(ctx: &Ctx) -> Result<WorkerPool, String> {
+pub fn ensure_pool(ctx: &Ctx) -> Result<WorkerPool, String> {
     let pool = crate::workers::pool()?;
     let first = LIVE.with(|live| !std::mem::replace(&mut live.borrow_mut().installed, true));
     if first {
@@ -157,6 +221,12 @@ pub(super) fn ensure_pool(ctx: &Ctx) -> Result<WorkerPool, String> {
         render.on_error(move |message| on_error(&c, message));
         let c = ctx.clone();
         render.on_picture(move |result| on_picture(&c, result));
+        let c = ctx.clone();
+        render.on_optical(move |serial, result| super::optical::on_optical(&c, serial, result));
+        let c = ctx.clone();
+        render.on_pattern_stack(move |serial, result| {
+            super::optical::on_pattern(&c, serial, result);
+        });
         let c = ctx.clone();
         render.on_gpu_event(move |event| super::gpu_gate::on_gpu_event(&c, event));
         // Only when the GPU may start by itself: not without WebGPU or after a blocked start.
@@ -179,117 +249,6 @@ enum Desired {
     Scene(Box<SceneSpec>, Vec<ToolPrimitive>),
 }
 
-/// The solved design's planes, or why there are none yet.
-fn live_planes(ctx: &Ctx) -> Result<Vec<GpuFacetPlane>, String> {
-    let needs_solve = {
-        let app = ctx.state.borrow();
-        let Some(design) = &app.design else {
-            return Err(String::new());
-        };
-        let current = design.session.current_generation();
-        if design.session.design.tiers.is_empty() {
-            return Ok(design_to_gpu_planes_from_solved(
-                &design.session.design,
-                &[],
-            ));
-        }
-        match &app.solve {
-            SolveState::Solved {
-                generation, planes, ..
-            } if *generation == current => return Ok(planes.clone()),
-            SolveState::Failed {
-                generation,
-                message,
-            } if *generation == current => {
-                return Err(format!(
-                    "The design does not solve, so there is nothing to render: {message}"
-                ));
-            }
-            _ => true,
-        }
-    };
-    if needs_solve && !is_solving(ctx) {
-        if let Some(message) = gave_up(ctx) {
-            // The solve Worker failed repeatedly: nothing will start another attempt until
-            // the design changes or Solve is pressed.
-            return Err(format!(
-                "The design could not be solved, so there is nothing to render: {message}. \
-                 Edit the design or press Solve to try again."
-            ));
-        }
-        // `app::solve` calls `crate::render::solve_finished` when it lands.
-        with_solved(ctx, |_, _| {});
-    }
-    Err("Solving the design...".to_string())
-}
-
-/// The live scene for the current state (ignoring the view tab) with the concave tools cut
-/// out of its planes -- what the Workers trace -- or why there is none. Also used by the
-/// export, which renders the same pair at its own size.
-pub(super) fn live_geometry(
-    ctx: &Ctx,
-    pool: &WorkerPool,
-) -> Result<(SceneSpec, Vec<ToolPrimitive>), String> {
-    let planes = live_planes(ctx)?;
-    if planes.is_empty() {
-        return Err("Nothing to render: the design has no facets yet.".to_string());
-    }
-    let hdr_id = sync_hdr(ctx, pool);
-    let tools = live_tools(ctx);
-    let frosted = live_frosted(ctx);
-    let app = ctx.state.borrow();
-    let design = app.design.as_ref().map(|d| &d.session.design);
-    let material = render_material(&app.settings, design, &app.custom_materials)?;
-    let spec = scene_spec_with_frosting(
-        &app.settings,
-        &SceneInputs {
-            planes: &planes,
-            material: &material,
-            custom_materials: &app.custom_materials,
-            width: app.view.render_width,
-            height: app.view.render_height,
-            hdr_id,
-        },
-        &frosted,
-    );
-    drop(app);
-    live_ray::validate(ctx, &spec)?;
-    Ok((spec, tools))
-}
-
-/// The stone, material and light of the live view, without a frame size or an HDR map, and
-/// the concave tools cut out of the stone: what the Tilt dialog's sweep measures
-/// (`crate::metrics::tilt`), which the desktop scores under the lighting preset whatever
-/// lights the viewport. (The metrics HUD takes the live scene itself, whose `hdr_id` names
-/// the map it is scored under.) The planes are the solved design's, so this starts a solve
-/// when there is none for the current design and answers "Solving..." until it lands.
-pub fn optics_geometry(ctx: &Ctx) -> Result<(SceneSpec, Vec<ToolPrimitive>), String> {
-    let planes = live_planes(ctx)?;
-    if planes.is_empty() {
-        return Err("Nothing to measure: the design has no facets yet.".to_string());
-    }
-    let tools = live_tools(ctx);
-    // The design's frosting travels in the spec's finishes: the tilt sweep scores the frosted
-    // stone the viewport draws (a frosted facet scatters light), and its params name them.
-    let frosted = live_frosted(ctx);
-    let app = ctx.state.borrow();
-    let design = app.design.as_ref().map(|d| &d.session.design);
-    let material = render_material(&app.settings, design, &app.custom_materials)?;
-    let spec = scene_spec_with_frosting(
-        &app.settings,
-        &SceneInputs {
-            planes: &planes,
-            material: &material,
-            custom_materials: &app.custom_materials,
-            width: app.view.render_width,
-            height: app.view.render_height,
-            hdr_id: None,
-        },
-        &frosted,
-    );
-    Ok((spec, tools))
-}
-
 fn desired(ctx: &Ctx) -> Result<(Desired, Option<WorkerPool>), String> {
     let (has_design, tab) = {
         let app = ctx.state.borrow();
@@ -305,7 +264,7 @@ fn desired(ctx: &Ctx) -> Result<(Desired, Option<WorkerPool>), String> {
         return Ok((Desired::Hidden, existing));
     }
     let pool = ensure_pool(ctx)?;
-    let desired = match live_geometry(ctx, &pool) {
+    let desired = match live_ray::drawable(ctx, live_geometry(ctx, &pool)) {
         Ok((spec, tools)) => Desired::Scene(Box::new(spec), tools),
         Err(reason) => Desired::Blocked(reason),
     };
@@ -314,11 +273,12 @@ fn desired(ctx: &Ctx) -> Result<(Desired, Option<WorkerPool>), String> {
 
 /// Brings the pool in line with the state -- see the module doc comment.
 fn sync(ctx: &Ctx) {
-    if export::is_running() {
+    if let Some(ui) = ctx.ui.upgrade() {
+        header_material::push(&ui, &ctx.state.borrow());
+    }
+    if lease::holder().is_some() {
         return;
     }
-    header_material::follow(ctx);
-    header_material::show_linked(ctx);
     if let Some(pool) = crate::workers::existing() {
         super::gpu_gate::admit_if_ready(ctx, &pool);
     }
@@ -344,6 +304,8 @@ fn sync(ctx: &Ctx) {
             pool.render().cancel();
             forget_scene();
             clear_frame(ctx);
+            LIVE.with(|live| live.borrow_mut().on_screen = None);
+            frame_changed(ctx);
             crate::metrics::scene_gone(ctx);
         }
         Desired::Hidden => pool.render().cancel(),
@@ -366,11 +328,18 @@ fn render_scene(ctx: &Ctx, pool: &WorkerPool, spec: SceneSpec, tools: Vec<ToolPr
     let target = ctx.state.borrow().settings.live_target();
     let engine = live_ray::engine(ctx);
     let effects = effects::live_effects(ctx);
+    let design = {
+        let app = ctx.state.borrow();
+        (app.design_epoch, app.generation().unwrap_or_default())
+    };
+    let shown_scene = pool.render().scene_id();
+    let mut redescribed = false;
     let changed = LIVE.with(|live| {
         let mut live = live.borrow_mut();
+        live.design = design;
         let changed = live.current.as_ref() != Some(&spec)
             || live.current_tools != tools
-            || live.current_effects != effects
+            || !live.current_effects.same_trace(&effects)
             || live.current_engine != engine;
         if changed {
             live.current = Some(spec.clone());
@@ -380,11 +349,27 @@ fn render_scene(ctx: &Ctx, pool: &WorkerPool, spec: SceneSpec, tools: Vec<ToolPr
             live.last_error = None;
         }
         live.target_spp = target;
+        // An edit that changes nothing traced leaves the picture describing the design.
+        if !changed
+            && let Some(shown) = live.on_screen.as_mut()
+            && shown.scene_id == shown_scene
+            && shown.design != design
+        {
+            shown.design = design;
+            redescribed = true;
+        }
         changed
     });
+    if redescribed {
+        frame_changed(ctx);
+        super::optical::scene_changed(ctx);
+    }
     let render = pool.render();
     if changed {
-        render.set_scene_with_effects(spec, tools, engine, effects);
+        let writer = SceneWriter::LiveView;
+        if !live_ray::deliver(ctx, render, spec, tools, engine, effects, writer) {
+            return;
+        }
         let scene_id = render.scene_id();
         LIVE.with(|live| {
             live.borrow_mut().shown = Shown {
@@ -402,10 +387,9 @@ fn render_scene(ctx: &Ctx, pool: &WorkerPool, spec: SceneSpec, tools: Vec<ToolPr
     }
 }
 
-/// A pass merged. Hands export scenes to the export; displays live ones (throttled).
+/// A pass merged. Hands leased scenes to the pool's holder; displays live ones (throttled).
 fn on_progress(ctx: &Ctx, acc: &Accumulator) {
-    if export::is_running() {
-        export::on_progress(ctx, acc);
+    if lease::route_progress(ctx, acc) {
         return;
     }
     let Some(pool) = crate::workers::existing() else {
@@ -453,7 +437,7 @@ fn on_progress(ctx: &Ctx, acc: &Accumulator) {
 
 /// Shows the current running sum (unless its denoised picture is already up).
 fn display(ctx: &Ctx, pool: &WorkerPool) {
-    if export::is_running() {
+    if lease::holder().is_some() {
         return;
     }
     let render = pool.render();
@@ -471,6 +455,7 @@ fn display(ctx: &Ctx, pool: &WorkerPool) {
     drop(acc);
     let elapsed = now_ms() - start;
     set_frame(ctx, width, height, &rgba);
+    frame_shown(ctx, scene_id, width, height);
     super::gpu_gate::admit_if_ready(ctx, pool);
     LIVE.with(|live| {
         let mut live = live.borrow_mut();
@@ -489,9 +474,35 @@ fn display(ctx: &Ctx, pool: &WorkerPool) {
     }
 }
 
+/// A picture of pool scene `scene_id` went on screen: records what it was traced for, then
+/// places what lies over it.
+fn frame_shown(ctx: &Ctx, scene_id: u64, width: u32, height: u32) {
+    LIVE.with(|live| {
+        let mut live = live.borrow_mut();
+        let design = live.design;
+        live.on_screen = live.current.as_ref().map(|spec| DisplayedFrame {
+            camera: spec.camera,
+            width,
+            height,
+            design,
+            scene_id,
+        });
+    });
+    super::optical::displayed(ctx, scene_id, width, height);
+    frame_changed(ctx);
+}
+
+/// The picture on screen changed: the surface marks and the Crystal Axis follow it.
+fn frame_changed(ctx: &Ctx) {
+    if let Some(ui) = ctx.ui.upgrade() {
+        crate::views::surface_overlay::refresh(&ui, ctx);
+        crate::views::axis_overlay::refresh(ctx);
+    }
+}
+
 /// No pass for [`SETTLE_MS`]: denoise what there is.
 fn settle(ctx: &Ctx, pool: &WorkerPool) {
-    if !export::is_running() {
+    if lease::holder().is_none() {
         maybe_denoise(ctx, pool);
     }
 }
@@ -526,10 +537,13 @@ fn maybe_denoise(ctx: &Ctx, pool: &WorkerPool) {
     }
 }
 
-/// A Worker finished a picture: export PNGs go to the export, denoised frames here.
+/// A Worker finished a picture: a leased scene's go to the pool's holder, denoised frames
+/// here, and a PNG that reached nobody (the export let go of the pool meanwhile) is dropped.
 fn on_picture(ctx: &Ctx, result: PictureResult) {
+    if lease::route_picture(ctx, &result) {
+        return;
+    }
     if matches!(result.kind, PictureKind::Png { .. }) {
-        export::on_picture(ctx, result);
         return;
     }
     if let Err(error) = &result.bytes {
@@ -557,7 +571,7 @@ fn on_picture(ctx: &Ctx, result: PictureResult) {
         )
     };
     let wanted = ctx.state.borrow().settings.denoise && live_ray::engine(ctx).denoises();
-    if export::is_running() || !wanted || result.scene_id != scene_id {
+    if lease::holder().is_some() || !wanted || result.scene_id != scene_id {
         return;
     }
     let Ok(rgba) = result.bytes else {
@@ -571,6 +585,7 @@ fn on_picture(ctx: &Ctx, result: PictureResult) {
         return;
     }
     set_frame(ctx, width, height, &rgba);
+    frame_shown(ctx, scene_id, width, height);
     LIVE.with(|live| {
         let mut live = live.borrow_mut();
         live.shown.denoised = Some((scene_id, samples));
@@ -610,7 +625,9 @@ fn denoise_failed(ctx: &Ctx, scene_id: u64, error: &str) {
     }
 }
 
-/// A Worker, scene or HDR failure.
+/// A Worker, scene or HDR failure: shows the message, flags failed Workers for "Restart
+/// Render Workers", and hands a Worker failure or a stopped scene to the render lease's holder,
+/// so its job ends and it gives the pool back.
 fn on_error(ctx: &Ctx, message: &str) {
     let repeated = LIVE.with(|live| {
         let mut live = live.borrow_mut();
@@ -621,129 +638,38 @@ fn on_error(ctx: &Ctx, message: &str) {
     if !repeated {
         show_message(ctx, MessageKind::Error, &format!("Render: {message}"));
     }
-    let failed = crate::workers::existing().is_some_and(|p| p.render().failed_worker_count() > 0);
+    let (workers_failed, scene_failed) =
+        crate::workers::existing().map_or((false, false), |pool| {
+            let render = pool.render();
+            (render.failed_worker_count() > 0, render.scene_failed())
+        });
     if let Some(ui) = ctx.ui.upgrade() {
-        ui.global::<RenderModel>().set_workers_failed(failed);
+        ui.global::<RenderModel>()
+            .set_workers_failed(workers_failed);
     }
-    if failed {
-        export::on_worker_failure(ctx);
-    }
-}
-
-/// "Restart Render Workers".
-fn restart_workers(ctx: &Ctx) {
-    let Some(pool) = crate::workers::existing() else {
-        return;
-    };
-    match pool.render().restart_workers() {
-        Ok(()) => {
-            if let Some(ui) = ctx.ui.upgrade() {
-                ui.global::<RenderModel>().set_workers_failed(false);
-            }
-            show_message(ctx, MessageKind::Info, "Render workers restarted.");
-            forget_scene();
-            request_sync(ctx);
-        }
-        Err(error) => show_message(
-            ctx,
-            MessageKind::Error,
-            &format!("Could not restart the render workers: {error}"),
-        ),
+    if workers_failed || scene_failed {
+        lease::route_failure(ctx);
     }
 }
 
-/// `samples/target spp · spp/s · N workers`, plus the settle state.
-fn show_progress_text(ctx: &Ctx, pool: &WorkerPool) {
-    let render = pool.render();
-    let samples = render.accumulator().borrow().sample_count();
-    let now = now_ms();
-    let (target, started, anchor, key, denoise) = LIVE.with(|live| {
-        let mut live = live.borrow_mut();
-        let target = live.target_spp;
-        let s = &mut live.shown;
-        // The first report with samples starts the rate window, so the Workers' start-up
-        // does not count against the throughput.
-        if s.rate_anchor.is_none() && samples > 0 {
-            s.rate_anchor = Some((now, samples));
-        }
-        (
-            target,
-            s.started_ms,
-            s.rate_anchor,
-            (s.scene_id, samples),
-            (
-                s.denoise_requested,
-                s.denoised,
-                s.denoise_failed,
-                s.denoise_ms,
-            ),
-        )
-    });
-    let (requested, denoised, failed, denoise_ms) = denoise;
-    let rate = samples_per_second(samples, started, anchor, now);
-    let mut text = if live_ray::engine(ctx).is_ray() {
-        live_ray::progress(samples, target)
-    } else {
-        format!(
-            "{samples}/{target} spp \u{b7} {} spp/s \u{b7} {} workers",
-            format_rate(rate),
-            render.worker_count()
-        )
-    };
-    if denoised == Some(key) {
-        text.push_str(&denoise_ms.map_or_else(
-            || " \u{b7} denoised".to_string(),
-            |ms| format!(" \u{b7} denoised ({:.1} s)", ms / 1000.0),
-        ));
-    } else if requested == Some(key) {
-        text.push_str(" \u{b7} denoising...");
-    } else if failed == Some(key) {
-        text.push_str(" \u{b7} denoise failed");
-    }
-    if let Some(ui) = ctx.ui.upgrade() {
-        ui.global::<RenderModel>().set_progress_text(text.into());
-    }
-}
-
-/// Shows the denoise setting's effect at once: the raw frame when it was turned off.
+/// Shows the denoise setting's effect at once: the raw frame when it was turned off, or a
+/// denoise of the current sum when it was turned on. While a borrower holds the render
+/// lease the live view is paused and leaves the pool alone; the setting takes effect when
+/// the pool comes back.
 pub(super) fn denoise_setting_changed(ctx: &Ctx) {
     let enabled = ctx.state.borrow().settings.denoise;
+    if !enabled {
+        LIVE.with(|live| live.borrow_mut().shown.denoised = None);
+    }
+    if lease::holder().is_some() {
+        return;
+    }
     let Some(pool) = crate::workers::existing() else {
         return;
     };
     if enabled {
         maybe_denoise(ctx, &pool);
     } else {
-        LIVE.with(|live| live.borrow_mut().shown.denoised = None);
         display(ctx, &pool);
-    }
-}
-
-fn set_frame(ctx: &Ctx, width: u32, height: u32, rgba: &[u8]) {
-    if let Some(ui) = ctx.ui.upgrade() {
-        let model = ui.global::<RenderModel>();
-        model.set_frame(rgba_image(width, height, rgba));
-        model.set_has_frame(true);
-    }
-}
-
-fn clear_frame(ctx: &Ctx) {
-    if let Some(ui) = ctx.ui.upgrade() {
-        let model = ui.global::<RenderModel>();
-        model.set_frame(slint::Image::default());
-        model.set_has_frame(false);
-        model.set_progress_text(slint::SharedString::new());
-    }
-}
-
-fn set_overlay(ctx: &Ctx, text: &str) {
-    if let Some(ui) = ctx.ui.upgrade() {
-        ui.global::<RenderModel>().set_overlay_text(text.into());
-    }
-}
-
-fn set_backend(ctx: &Ctx, text: &str) {
-    if let Some(ui) = ctx.ui.upgrade() {
-        ui.global::<AppModel>().set_backend_text(text.into());
     }
 }

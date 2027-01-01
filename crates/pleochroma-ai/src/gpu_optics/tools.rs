@@ -1,6 +1,7 @@
 //! CUDA tool-piece packing, mirroring `pleochroma/src/geometry/tool.rs::pieces`.
 //!
 //! Shape and sweep decomposition preserve source order (normal ties use first piece).
+use super::OpticalError;
 use glam::Vec3;
 use pleochroma::geometry::tool::ToolPrimitive;
 
@@ -20,6 +21,28 @@ pub(super) fn pack(tools: &[ToolPrimitive]) -> Vec<f32> {
         out.push(0.0);
     }
     out
+}
+
+pub(super) fn validate_packed(tools: &[ToolPrimitive]) -> Result<(), OpticalError> {
+    let limit = f32::MAX.sqrt() / 8.0;
+    for (index, tool) in tools.iter().enumerate() {
+        for piece in pieces(tool) {
+            let slope_is_valid = piece[0] == 0.0 || {
+                let slope = (piece[9] - piece[8]) / (2.0 * piece[7]);
+                (slope * slope).is_finite()
+            };
+            if !slope_is_valid
+                || piece
+                    .iter()
+                    .any(|value| !value.is_finite() || value.abs() >= limit)
+            {
+                return Err(OpticalError::InvalidInput(format!(
+                    "tool {index} has an unrepresentable packed center or profile"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn piece(kind: f32, c: Vec3, a: Vec3, profile: [f32; 4], d: Vec3) -> [f32; 14] {

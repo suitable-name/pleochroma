@@ -1,108 +1,77 @@
 import { CommandPaletteModel } from "../../models/command_palette.slint";
-import { CuttingModeModel } from "../../models/cutting_mode.slint";
-import { EditorModel } from "../../models/editor.slint";
-import { GuideModel } from "../../models/guide.slint";
-import { HelpModel } from "../../models/help.slint";
-import { ParametersModel } from "../../models/parameters.slint";
-import { PreferencesModel } from "../../models/preferences.slint";
-import { ShortcutsModel } from "../../models/shortcuts.slint";
-import { SolidPreviewModel } from "../../models/solid_preview.slint";
-import { TrialsModel } from "../../models/trials.slint";
-import { ViewportModel } from "../../models/viewport.slint";
+import { CommandModel } from "../../models/commands.slint";
+import { KeyboardModel, KeyboardSurface } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { LibrarySessionModel } from "../../models/library_session.slint";
+import { MessageModel } from "../../models/messages.slint";
+import { EscapeLadder } from "../../models/escape_ladder.slint";
 
 // The main window's global keyboard shortcuts -- split out of `app.slint` to keep that file
 // under its line budget. `MainWindow` mounts it as `global_shortcuts`, the full-window
 // `FocusScope` that holds the rest of the window: a key no focused control used bubbles up to
 // this handler. The window's own `active_tab` (and the `active_tab_changed` callback Rust hooks
-// on `MainWindow`), the toast flag and the two window actions the keys need are two-way bound or
-// forwarded from `app.slint`, so every shortcut keeps its meaning.
-export component ShortcutScope inherits FocusScope {
+// on `MainWindow`) and the library search's focus are bound or forwarded from `app.slint`. A key
+// that is a command runs it through `CommandModel.run`, which says why when it cannot run; only
+// the conditions that belong to the key, not to the command, are tested here.
+export component ShortcutScope inherits KeyboardSurface {
+    layer: 0;
+    in property <bool> blocked;
+    takes_home: !root.blocked;
     in-out property <int> active_tab: 0;
-    callback active_tab_changed(int);
-    in-out property <bool> toast_visible: false;
-    // Brings the Design place forward and shows a tab of the side panel (`MainWindow`): 0 Tiers,
-    // 1 Stone, 2 Lighting, 3 Render.
-    callback show_parameters(int);
+    callback active_tab_changed();
     // Puts the cursor into the library's search box (`MainWindow`'s header).
     callback focus_search();
 
     init => { self.focus(); }
     key-pressed(event) => {
-        // Slint reports a shifted letter in upper case, hence "S" here and "s" below.
-        // Every action arm checks the same `GuideModel.allows_*()` helper as its button,
-        // so a control the worked-example guide locks stays locked from the keyboard too
-        // (the key is still swallowed).
-        // Cutting mode covers the window and takes every key; its own screen handles them
-        // first, this is the fallback when the keyboard focus is somewhere else.
-        if CuttingModeModel.open {
-            CuttingModeModel.handle_key(event.text, event.modifiers.control || event.modifiers.meta || event.modifiers.alt);
+        if !self.enabled { return reject; }
+        if root.blocked {
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            KeyboardModel.call_home();
             return accept;
         }
-        if (event.modifiers.control || event.modifiers.meta) && event.modifiers.shift && event.text == "S" {
-            if EditorModel.enabled && GuideModel.allows_file_ops() {
-                EditorModel.save_native_as();
+        // Letters are read with `KeyboardModel.chord`, which is right with Caps Lock on.
+        if KeyboardModel.chord(event, "s", true) {
+            CommandModel.run("file.save_as");
+            return accept;
+        } else if KeyboardModel.chord(event, "s", false) {
+            CommandModel.run("file.save");
+            return accept;
+        } else if KeyboardModel.chord(event, "z", false) {
+            // A text field mid-correction (a facet name, a typed angle) keeps Ctrl+Z
+            // for itself, so the design's last edit is not undone behind the caret.
+            if !KeyboardModel.typing() {
+                CommandModel.run("edit.undo");
             }
             return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "s" {
-            if EditorModel.enabled && GuideModel.allows_file_ops() {
-                EditorModel.save_native();
-            }
-            return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "z" {
-            // A text field mid-correction (a facet name, a
-            // typed angle) must keep Ctrl+Z for itself -- without this guard
-            // the design's last edit was undone instead, with no on-screen
-            // explanation, while the caret sat unmoved in the field. See
-            // `EditorModel.text_focus`'s own doc comment for what sets this
-            // and which files still need to.
-            if EditorModel.enabled && !EditorModel.text_focus && GuideModel.allows_history() {
-                EditorModel.undo();
-            }
-            return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && (event.text == "y" || (event.modifiers.shift && event.text == "Z")) {
+        } else if KeyboardModel.chord(event, "y", false) || KeyboardModel.chord(event, "z", true) {
             // Same guard as Ctrl+Z above.
-            if EditorModel.enabled && !EditorModel.text_focus && GuideModel.allows_history() {
-                EditorModel.redo();
+            if !KeyboardModel.typing() {
+                CommandModel.run("edit.redo");
             }
             return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && event.text == "f" {
+        } else if KeyboardModel.chord(event, "f", false) {
             // The library search, everywhere (the tier filter is Ctrl+Shift+F). The library list
-            // is unfolded first (`MainWindow.focus_search`).
-            root.focus_search();
-            return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && event.modifiers.shift && event.text == "F" {
-            // The tier filter box, in the Tiers tab of the Design place: the tab is shown, the
-            // tier table unfolded and, in the short one-pane layout, the side panel's pane
-            // brought up.
-            if root.active_tab == 0 && EditorModel.enabled {
-                ParametersModel.show_panel(0);
-                EditorModel.focus_tier_filter();
+            // is unfolded first (`MainWindow.focus_search`). Without a library the search box
+            // is hidden.
+            if !LibrarySessionModel.blocked {
+                root.focus_search();
             }
             return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "n" {
-            if EditorModel.enabled && GuideModel.allows_new_design() {
-                EditorModel.new_dialog_open = true;
-            }
+        } else if KeyboardModel.chord(event, "f", true) {
+            // The tier filter box: the command goes to the Design place, shows the Tiers tab
+            // and unfolds the tier table.
+            CommandModel.run("tiers.filter");
             return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "o" {
-            if EditorModel.enabled && GuideModel.allows_file_ops() {
-                EditorModel.open_native();
-            }
+        } else if KeyboardModel.chord(event, "n", false) {
+            CommandModel.run("file.new");
             return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "e" {
-            // Folds the Design place's side panel to its rail and unfolds it again: the picture
-            // large, or the tabs back. From the Cutting Instructions or Files tab the panel is not
-            // on screen, so the key goes to the Design place first (never locked by a guide).
-            if EditorModel.enabled {
-                if root.active_tab != 0 {
-                    root.active_tab = 0;
-                    root.active_tab_changed(0);
-                } else if ParametersModel.open {
-                    ParametersModel.collapse();
-                } else {
-                    ParametersModel.show_panel(ParametersModel.panel_tab);
-                }
-            }
+        } else if KeyboardModel.chord(event, "o", false) {
+            CommandModel.run("file.open");
+            return accept;
+        } else if KeyboardModel.chord(event, "e", false) {
+            // Folds the Design place's side panel to its rail and unfolds it again; from the
+            // other tabs it goes to the Design place first.
+            CommandModel.run("view.fold_panel");
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && event.modifiers.alt && !event.modifiers.shift
                 && (event.text == "1" || event.text == "2" || event.text == "3" || event.text == "¹" || event.text == "²" || event.text == "³") {
@@ -111,102 +80,80 @@ export component ShortcutScope inherits FocusScope {
             // Ctrl+1/2/3 already switch the top-level tabs, so these carry Alt as well, and
             // this arm sits before theirs (which does not look at Alt). "¹ ² ³" are what
             // AltGr + 1/2/3 types on some European layouts, where Ctrl+Alt is AltGr.
-            root.show_parameters((event.text == "1" || event.text == "¹") ? 1 : ((event.text == "2" || event.text == "²") ? 2 : 3));
+            CommandModel.run((event.text == "1" || event.text == "¹") ? "tools.stone_properties"
+                : ((event.text == "2" || event.text == "²") ? "tools.lighting_environment" : "tools.render_output"));
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && event.text == "1" {
-            root.active_tab = 0;
-            root.active_tab_changed(0);
+            CommandModel.run("view.tab_3d");
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && event.text == "2" {
-            if GuideModel.allows_view_tabs() {
-                root.active_tab = 1;
-                root.active_tab_changed(1);
-            }
+            CommandModel.run("view.tab_cutting");
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && event.text == "3" {
-            if GuideModel.allows_view_tabs() {
-                root.active_tab = 2;
-                root.active_tab_changed(2);
-            }
+            CommandModel.run("view.tab_files");
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "," {
             // Opens the Preferences dialog. A text field that is being typed into
-            // keeps its own keys, like `?` below; the guide's lock follows the menu item.
-            if !EditorModel.text_focus && GuideModel.allows_advanced() {
-                PreferencesModel.dialog_open = true;
+            // keeps its own keys, like `?` below.
+            if !KeyboardModel.typing() {
+                CommandModel.run("edit.preferences");
             }
             return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "k" {
+        } else if KeyboardModel.chord(event, "k", false) {
             // Opens the command palette from anywhere, also while a text field has
             // focus: neither Ctrl+K nor Ctrl+Shift+P types a character, so no field
             // needs them. The palette's own search field keeps focus once it is open.
             CommandPaletteModel.open_palette();
             return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && event.modifiers.shift && event.text == "P" {
+        } else if KeyboardModel.chord(event, "p", true) {
             CommandPaletteModel.open_palette();
             return accept;
-        } else if (event.modifiers.control || event.modifiers.meta) && event.modifiers.shift && event.text == "K" {
+        } else if KeyboardModel.chord(event, "k", true) {
             // Keeps the design as it is now as a trial (History tab, Trials view). Types no
-            // character, so it also works in a text field, like Ctrl+K; gated like the
-            // History tab's other buttons.
-            if EditorModel.enabled && GuideModel.allows_history() {
-                TrialsModel.keep_trial();
-            }
+            // character, so it also works in a text field, like Ctrl+K.
+            CommandModel.run("history.keep_trial");
             return accept;
         } else if event.text == Key.F5 {
-            // Documented (appendix-b-keyboard-shortcuts.md, 05-solving.md); gated the
-            // same way the command bar's own Solve button is (`editor_command_bar.slint`)
-            // so F5 cannot start a second solve on top of one already running.
-            if EditorModel.enabled && !EditorModel.solve_running && GuideModel.allows_solve() {
-                EditorModel.solve();
-            }
+            // Documented (appendix-b-keyboard-shortcuts.md, 05-solving.md).
+            CommandModel.run("solve.run");
             return accept;
         } else if event.text == Key.F1 {
-            // Help for this screen: the manual page for what is on screen (Rust picks it,
-            // `gui::help::context`). Types no character, so it also works in a text field.
-            HelpModel.open_context_help();
+            // Help for this screen: the manual page for what is on screen. Types no
+            // character, so it also works in a text field.
+            CommandModel.run("help.context");
             return accept;
         } else if !event.modifiers.control && !event.modifiers.meta && !event.modifiers.alt
                 && (event.text == "1" || event.text == "2" || event.text == "3" || event.text == "4" || event.text == "5")
                 && root.active_tab == 0 {
-            // The picture's view-mode shortcuts
-            // (`SolidPreviewModel.view_mode` 0-4). Only bound while the Design place is
-            // on screen, so a plain digit
-            // typed anywhere else (the Cutting Instructions or Files tab, or a text field that
-            // already consumed it before this handler ever saw it -- `TextInput`
-            // swallows unmodified printable keys while focused) is left alone.
-            // In the short one-pane layout the place may be showing the side panel: the
-            // key then brings the 3D view up, so the mode it sets is seen.
-            EditorModel.request_pane(0);
-            if event.text == "1" {
-                SolidPreviewModel.view_mode = 0;
-            } else if event.text == "2" {
-                SolidPreviewModel.view_mode = 1;
-            } else if event.text == "3" {
-                SolidPreviewModel.view_mode = 2;
-            } else if event.text == "4" {
-                // The Diagram is drawn from the editor's own design: not offered for a library
-                // design or a render job's view.
-                if ViewportModel.view_owner == 1 {
-                    SolidPreviewModel.view_mode = 3;
-                }
-            } else {
-                SolidPreviewModel.view_mode = 4;
-            }
+            // The picture's view-mode shortcuts. Only bound while the Design place is on
+            // screen, so a plain digit typed anywhere else (the Cutting Instructions or Files
+            // tab, or a text field that already consumed it before this handler ever saw it --
+            // `TextInput` swallows unmodified printable keys while focused) is left alone.
+            CommandModel.run(event.text == "1" ? "view.solid"
+                : event.text == "2" ? "view.path_traced"
+                : event.text == "3" ? "view.both"
+                : event.text == "4" ? "view.diagram"
+                : "view.ray_traced");
             return accept;
         } else if event.text == Key.Escape {
-            // Global fallback: clears the tier selection and dismisses whatever toast
-            // is showing. Only fires when nothing more specific (a dialog, the inline
-            // angle editor) already consumed the key first.
-            EditorModel.selected_tier_index = -1;
-            root.toast_visible = false;
+            // Global fallback: on the Design place what lies over the picture is closed first;
+            // else the tier selection is cleared and the newest message dismissed, elsewhere
+            // only the message (the picture and the table are not on screen). The order is
+            // `EscapeLadder`'s. Only fires when nothing more specific (a dialog, the
+            // viewport's own FocusScope, the inline angle editor) already consumed the key.
+            if root.active_tab == 0 && EscapeLadder.close_overlay() {
+                return accept;
+            }
+            if root.active_tab == 0 {
+                EscapeLadder.clear_selection();
+            }
+            MessageModel.dismiss_newest();
             return accept;
-        } else if event.text == "?" && !EditorModel.text_focus {
-            // Opens the Keyboard Shortcuts overlay -- same `!EditorModel.text_focus`
-            // guard the Ctrl+Z/Ctrl+Y arms above already use, so typing a
-            // literal "?" into a text field (a search box, a facet name)
-            // is left alone.
-            ShortcutsModel.open = true;
+        } else if event.text == "?" && !KeyboardModel.typing() {
+            // Opens the Keyboard Shortcuts overlay -- the same guard as the Ctrl+Z and
+            // Ctrl+Y arms above, so typing a literal "?" into a text field (a search
+            // box, a facet name) is left alone.
+            CommandModel.run("help.shortcuts");
             return accept;
         }
         return reject;

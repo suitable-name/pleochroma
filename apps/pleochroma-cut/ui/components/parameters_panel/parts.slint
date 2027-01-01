@@ -1,7 +1,10 @@
 import { ScrollView, Slider } from "std-widgets.slint";
+import { TipBox } from "../tip_box.slint";
 import { Theme } from "../../theme.slint";
 import { SettingLabel } from "../settings_dialog/setting_label.slint";
 import { KitIcon } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // A tab's scroll area with a soft fade at each edge that has more content beyond it, so a control
 // cut by the edge reads as scrolled rather than broken. The fades draw over the content and take
@@ -34,69 +37,46 @@ export component FadedScroll inherits Rectangle {
 // Building blocks of the Design panel's look tabs and footer.
 
 // One button of the panel's footer: Reset this tab, its Confirm and Cancel. `kind` 0 is a plain
-// button, 1 the main action (the cyan one), 2 a destructive one. Tab reaches it, Space or Enter
-// presses it, a tooltip says what it does.
+// button, 2 a destructive one. Tab reaches it, Space or Enter presses it, a tooltip says what it
+// does.
 export component FooterButton inherits Rectangle {
     in property <string> text;
     in property <string> hint;
-    in property <image> icon;
     in property <int> kind: 0;
+    // Takes the keyboard when it is created: the answer that stands where the pressed link was.
+    in property <bool> grab: false;
     callback clicked();
 
     height: 30px;
     border-radius: Theme.radius-sm;
-    background: root.kind == 1
-        ? (footer_touch.has-hover ? Theme.accent-cyan-hover : Theme.accent-cyan)
-        : (root.kind == 2
-            ? (footer_touch.has-hover ? Theme.accent-ruby.darker(0.25) : Theme.accent-ruby)
-            : (footer_touch.has-hover ? Theme.surface-raised : Theme.surface-sunken));
-    border-width: footer_focus.has-focus ? 2px : (root.kind == 0 ? 1px : 0px);
-    border-color: footer_focus.has-focus ? Theme.accent-cyan-hover : Theme.border-dialog;
+    background: root.kind == 2
+        ? (press.has_hover ? Theme.accent-ruby.darker(0.25) : Theme.accent-ruby)
+        : (press.has_hover ? Theme.surface-raised : Theme.surface-sunken);
+    border-width: press.held ? 2px : (root.kind == 0 ? 1px : 0px);
+    border-color: press.held ? Theme.accent-cyan-hover : Theme.border-dialog;
 
     accessible-role: AccessibleRole.button;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-action-default => { root.clicked(); }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    footer_focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
 
     HorizontalLayout {
         alignment: center;
         spacing: 5px;
-        // Centred by a layout of its own: a fixed-size Image in the row sits at the top of
-        // its cell (`vertical-alignment` only places the picture inside the Image).
-        if root.icon.width > 0: VerticalLayout {
-            alignment: center;
-            Image {
-                source: root.icon;
-                colorize: Theme.text-secondary;
-                width: 11px;
-                height: 11px;
-            }
-        }
         Text {
             text: root.text;
-            font-size: root.kind == 1 ? 12px : 11px;
+            font-size: 11px;
             font-weight: root.kind == 0 ? 600 : 700;
-            color: root.kind == 1 ? Theme.text-on-accent : (root.kind == 2 ? Theme.text-on-primary : Theme.text-secondary);
+            color: root.kind == 2 ? Theme.text-on-primary : Theme.text-secondary;
             vertical-alignment: center;
             overflow: elide;
         }
     }
 
-    footer_touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+    press := KitPress {
+        hint: root.hint;
+        grab: root.grab;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -107,28 +87,27 @@ export component TextLink inherits Rectangle {
     in property <string> hint;
     in property <length> size: 10px;
     in property <color> ink: Theme.text-muted;
+    in property <bool> enabled: true;
+    // Why the link is greyed out.
+    in property <string> reason;
+    // The accessible name; the text when empty.
+    in property <string> label;
     callback clicked();
+    forward-focus: press;
 
     width: link_text.preferred-width + 4px;
     height: link_text.preferred-height + 4px;
     border-radius: 2px;
-    border-width: link_focus.has-focus ? 1px : 0px;
+    border-width: press.held ? 1px : 0px;
     border-color: Theme.accent-cyan-hover;
 
     accessible-role: AccessibleRole.button;
-    accessible-label: root.text;
-    accessible-description: root.hint;
-    accessible-action-default => { root.clicked(); }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    link_focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
+    accessible-label: root.label != "" ? root.label : root.text;
+    accessible-description: press.said;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
         }
     }
 
@@ -137,13 +116,16 @@ export component TextLink inherits Rectangle {
         y: 2px;
         text: root.text;
         font-size: root.size;
-        color: link_touch.has-hover ? Theme.accent-cyan : root.ink;
+        color: !root.enabled ? Theme.text-disabled : (press.has_hover ? Theme.accent-cyan : root.ink);
         vertical-alignment: center;
+        accessible-role: none;
     }
 
-    link_touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -153,31 +135,21 @@ export component QuietLink inherits Rectangle {
     in property <string> text;
     in property <string> hint;
     in property <string> icon;
+    // Takes the keyboard when it is created: the link that comes back after its question.
+    in property <bool> grab: false;
     callback clicked();
 
     width: quiet_row.preferred-width;
     height: 24px;
     border-radius: 6px;
-    background: quiet_touch.has-hover ? Theme.bg-card-hover : transparent;
-    border-width: quiet_focus.has-focus ? 1px : 0px;
+    background: press.has_hover ? Theme.bg-card-hover : transparent;
+    border-width: press.held ? 1px : 0px;
     border-color: Theme.accent-cyan-hover;
 
     accessible-role: AccessibleRole.button;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-action-default => { root.clicked(); }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    quiet_focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
 
     quiet_row := HorizontalLayout {
         padding-left: 6px;
@@ -190,14 +162,15 @@ export component QuietLink inherits Rectangle {
         Text {
             text: root.text;
             font-size: 11px;
-            color: quiet_touch.has-hover ? Theme.text-primary : Theme.text-muted;
+            color: press.has_hover ? Theme.text-primary : Theme.text-muted;
             vertical-alignment: center;
         }
     }
 
-    quiet_touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+    press := KitPress {
+        hint: root.hint;
+        grab: root.grab;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -205,7 +178,7 @@ export component QuietLink inherits Rectangle {
 export component TabHint inherits Rectangle {
     in property <string> hint;
     horizontal-stretch: 1;
-    Tooltip { text: @markdown("\{root.hint}"); }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // The cyan outline a tutorial step puts round a tab of the segment bar.
@@ -219,39 +192,11 @@ export component TabRing inherits Rectangle {
     }
 }
 
-// The heading of a group of settings inside a tab ("Quality", "Observer"): small, bold, with a
-// hairline after it. A heading is for sighted users and for the reading order of a screen
-// reader; the controls under it keep their own labels.
-export component GroupHeader inherits HorizontalLayout {
-    in property <string> text;
-    spacing: 8px;
-
-    Text {
-        text: root.text;
-        font-size: 10px;
-        font-weight: 700;
-        color: Theme.text-muted;
-        vertical-alignment: center;
-        accessible-role: AccessibleRole.text;
-    }
-    Rectangle {
-        horizontal-stretch: 1;
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                height: 1px;
-                background: Theme.border-subtle;
-            }
-        }
-    }
-}
-
 // A labelled slider row: the name (with its tooltip) and the current value on one line, the
 // slider below. The value is two-way bound by the caller and `edited` fires on an actual drag or
 // keyboard nudge, never when Rust moves the handle (the std `Slider`'s `changed` semantics).
-// `link_text` is an optional small link beside the
-// value ("Reset to 100 %"); `step` is only the keyboard nudge (a drag is continuous), and a
-// `step` of 0 nudges by one hundredth of the range.
+// `step` is only the keyboard nudge (a drag is continuous), and a `step` of 0 nudges by one
+// hundredth of the range.
 //
 //     SliderRow {
 //         text: "Studio Exposure";
@@ -274,12 +219,8 @@ export component SliderRow inherits VerticalLayout {
     in property <bool> enabled: true;
     // The accessible name of the slider itself; the label's text when empty.
     in property <string> slider_label;
-    // A small link after the value, shown while `link_text` is not empty.
-    in property <string> link_text;
-    in property <string> link_hint;
     in-out property <float> value;
     callback edited(float);
-    callback link_clicked();
 
     spacing: 4px;
 
@@ -292,29 +233,25 @@ export component SliderRow inherits VerticalLayout {
             hint: root.hint;
             icon: root.icon;
         }
-        HorizontalLayout {
-            spacing: 6px;
-            if root.link_text != "": text-link-link-text := TextLink {
-                text: root.link_text;
-                hint: root.link_hint;
-                clicked => { root.link_clicked(); }
-            }
-            Text {
-                text: root.value_text;
-                font-size: 11px;
-                font-weight: 700;
-                color: Theme.accent-cyan;
-                vertical-alignment: center;
-            }
+        Text {
+            text: root.value_text;
+            font-size: 11px;
+            font-weight: 700;
+            color: Theme.accent-cyan;
+            vertical-alignment: center;
         }
     }
-    Slider {
-        minimum: root.minimum;
-        maximum: root.maximum;
-        step: root.step > 0.0 ? root.step : (root.maximum - root.minimum) / 100.0;
-        enabled: root.enabled;
-        accessible-label: root.slider_label != "" ? root.slider_label : root.text;
-        value <=> root.value;
-        changed(val) => { root.edited(val); }
+    slider_tip := TipBox {
+        hint: root.hint;
+        Slider {
+            minimum: root.minimum;
+            maximum: root.maximum;
+            step: root.step > 0.0 ? root.step : (root.maximum - root.minimum) / 100.0;
+            enabled: root.enabled;
+            accessible-label: root.slider_label != "" ? root.slider_label : root.text;
+            accessible-description: slider_tip.said;
+            value <=> root.value;
+            changed(val) => { root.edited(val); }
+        }
     }
 }

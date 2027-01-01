@@ -44,6 +44,7 @@ use pleochroma::{
         tonemap::{tonemap_accumulation, tonemap_to_rgba, tonemap_to_rgba_with_threads},
     },
 };
+use pleochroma_formats::native::design::{MAX_FILE_STEM_CHARS, portable_file_stem};
 use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
@@ -66,17 +67,6 @@ pub const EXPORT_COLOR_SPACES: [ColorSpace; 3] =
 /// The largest valid dialog index into [`EXPORT_COLOR_SPACES`] (a test pins it to the
 /// array's length).
 pub const MAX_EXPORT_COLOR_SPACE_INDEX: i32 = 2;
-
-/// The dialog's label for an export color space (the desktop's `{colorspace}` text).
-#[must_use]
-pub const fn color_space_label(color_space: ColorSpace) -> &'static str {
-    match color_space {
-        ColorSpace::Srgb => "sRGB",
-        ColorSpace::DisplayP3 => "Display P3",
-        ColorSpace::Rec2020 => "Rec.2020",
-        ColorSpace::AcesCg => "ACEScg",
-    }
-}
 
 /// The export color space for a dialog index (out of range = sRGB).
 #[must_use]
@@ -371,9 +361,9 @@ pub fn export_png(
 /// The desktop's default export file name for these values.
 ///
 /// The template is `gem_export_{material}_{width}x{height}_{spp}spp_{timestamp}`
-/// (`bridge::export_thread::DEFAULT_TEMPLATE`), with its
-/// sanitising (forbidden characters to `_`, trailing dots and spaces trimmed) and
-/// `.png` appended. `unix_seconds` is the desktop's `{timestamp}`.
+/// (`bridge::export_thread::DEFAULT_TEMPLATE`), with the
+/// same stem rule ([`portable_file_stem`] at 120 characters) and `.png` appended.
+/// `unix_seconds` is the desktop's `{timestamp}`.
 #[must_use]
 pub fn export_file_name(
     material: &str,
@@ -383,22 +373,25 @@ pub fn export_file_name(
     unix_seconds: u64,
 ) -> String {
     let raw = format!("gem_export_{material}_{width}x{height}_{spp}spp_{unix_seconds}");
-    let mut cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                || (c as u32) < 0x20
-            {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    while matches!(cleaned.chars().last(), Some('.' | ' ')) {
-        cleaned.pop();
-    }
-    format!("{cleaned}.png")
+    format!("{}.png", portable_file_stem(&raw, MAX_FILE_STEM_CHARS))
+}
+
+/// A file name a person typed for a picture, cleaned as Export PNG's own name is; `None` when
+/// nothing is left of it.
+///
+/// The stem goes through [`portable_file_stem`] at 120 characters and `.png` is appended, so a
+/// typed `.png` (in any case) is not doubled.
+#[must_use]
+pub fn typed_export_file_name(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    let stem = typed
+        .len()
+        .checked_sub(4)
+        .and_then(|at| typed.split_at_checked(at))
+        .filter(|(_, extension)| extension.eq_ignore_ascii_case(".png"))
+        .map_or(typed, |(stem, _)| stem);
+    let stem = portable_file_stem(stem, MAX_FILE_STEM_CHARS);
+    (!stem.is_empty()).then(|| format!("{stem}.png"))
 }
 
 /// The export frame size: the view's aspect (`view_width : view_height`) with its long
@@ -408,12 +401,8 @@ pub fn export_size(view_width: u32, view_height: u32, long_edge: u32) -> (u32, u
     let long_edge = long_edge.clamp(1, MAX_EXPORT_EDGE);
     let (w, h) = (f64::from(view_width.max(1)), f64::from(view_height.max(1)));
     let scale = f64::from(long_edge) / w.max(h);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the edge is positive and at most the long edge (<= 4096); the result is clamped right after"
-    )]
-    let fit = |edge: f64| ((edge * scale).round() as u32).clamp(1, MAX_EXPORT_EDGE);
+    let fit =
+        |edge: f64| pleochroma::cast::f64_to_u32((edge * scale).round()).clamp(1, MAX_EXPORT_EDGE);
     (fit(w), fit(h))
 }
 
@@ -453,6 +442,10 @@ pub fn format_rate(per_second: f64) -> String {
 
 /// The export's long-edge cap, in pixels.
 pub const MAX_EXPORT_EDGE: u32 = 4096;
+
+/// The largest picture, in pixels, that is denoised (2048 x 2048): denoising needs about 100
+/// bytes per pixel in the Worker.
+pub const MAX_DENOISE_PIXELS: u64 = 2048 * 2048;
 
 /// The export dialog's default long edge.
 pub const DEFAULT_EXPORT_EDGE: u32 = 1600;

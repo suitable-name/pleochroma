@@ -1,13 +1,18 @@
-# Sourced by scripts/run_all_checks.sh and scripts/run_tests_on_request.sh (never run on its own):
-# their shared setup, step runner and summary.
+# Sourced by scripts/run_all_checks.sh, scripts/run_tests_on_request.sh and scripts/run_pins.sh
+# (never run on its own): their shared setup, step runner and summary. The log folder holds
+# summary.md, failed.txt (the failing tests by name) and skipped.txt (the tests that reported a
+# skip).
 #
 #   . "$REPO/scripts/lib_checks.sh"
 #   checks_setup NAME          # after the options: cd, fresh sources, GPU workaround, log folder,
-#                              # MAIN_FEATURES (the shared test build's features)
+#                              # MAIN_FEATURES (the shared test build's features) and BUILD_ARGS
+#                              # (its cargo selection, without the target flags)
 #   step NAME COMMAND...       # runs one step: a summary row with its exit code and minutes
 #   clippy_step NAME COMMAND...  # a step whose row also counts the warnings (clippy exits 0 on them)
 #   test_step NAME COMMAND...  # a step whose row also counts passed / failed / ignored tests
 #   skip_step NAME REASON      # a step that cannot run on this machine (listed, not red)
+#   check_runner PLAN          # RUNNER_ENV, the `env` assignment that makes cargo start every
+#                              # test binary through scripts/check_tool.py (PLAN `-`: list)
 #   checks_finish              # prints the summary and exits 1 when a row is red
 #
 # The caller sets REPO, RADV (on/off), TIMEOUT (hard stop per step, `timeout` syntax) and STALL
@@ -28,6 +33,11 @@ checks_setup() {
         echo "scripts/check_tool.py features failed (needs python3 and cargo metadata)" >&2
         exit 2
     }
+    # A test may skip for want of a program only where it is not installed: python3 has just run.
+    export PLEOCHROMA_REQUIRE_PYTHON=1
+    if pwsh -NoProfile -Command 'exit 0' > /dev/null 2>&1; then export PLEOCHROMA_REQUIRE_PWSH=1; fi
+    # The cargo selection of run_tests_on_request.sh and run_pins.sh, so they share one build.
+    BUILD_ARGS=(--workspace --features "$MAIN_FEATURES" --profile quick-release)
     OUT_DIR="$REPO/owner-run-logs/$name-$(date +%Y-%m-%d_%H%M%S)"
     mkdir -p "$OUT_DIR"
     SUMMARY="$OUT_DIR/summary.md"
@@ -146,10 +156,30 @@ test_step() {
         RED=1
     fi
     [ "$count" -eq 0 ] || RED=1
+    # The tests that reported a skip; they do not make the round red.
+    local skipped
+    skipped=$(python3 "$REPO/scripts/check_tool.py" skips "$log")
+    if [ -n "$skipped" ]; then
+        printf '%s\n' "$skipped" | sed "s|^|$name: |" >> "$OUT_DIR/skipped.txt"
+        result="$result, $(printf '%s\n' "$skipped" | wc -l) skipped"
+    fi
     row "$name" "$result"
     # The failing tests by name, for a quick look without opening the log.
     grep -E '^test .* \.\.\. FAILED$' "$log" | sed 's/^test \(.*\) \.\.\. FAILED$/    FAILED: \1/' \
         >> "$OUT_DIR/failed.txt"
+}
+
+# The runner path and the plan must hold from every package folder, and cargo splits the value at
+# white space.
+check_runner() {
+    local plan="$1" script="$PWD/scripts/check_tool.py" host
+    [[ "$plan" == - || "$plan" == /* ]] || plan="$PWD/$plan"
+    if [[ "$script$plan" =~ [[:space:]] ]]; then
+        echo "the repository path must hold no white space: $PWD" >&2
+        exit 2
+    fi
+    host=$(rustc -vV | sed -n 's/^host: //p' | tr 'a-z-' 'A-Z_')
+    RUNNER_ENV="CARGO_TARGET_${host}_RUNNER=python3 $script runner $plan"
 }
 
 skip_step() {
@@ -165,6 +195,11 @@ checks_finish() {
         echo
         echo "Failed tests:"
         cat "$OUT_DIR/failed.txt"
+    fi
+    if [ -s "$OUT_DIR/skipped.txt" ]; then
+        echo
+        echo "Skipped tests:"
+        cat "$OUT_DIR/skipped.txt"
     fi
     echo
     echo "Logs: $OUT_DIR"

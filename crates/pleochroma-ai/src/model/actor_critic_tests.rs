@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::{
-    env::{GLOBAL_DIM, MAX_SAFE_CANDIDATE_ANGLE_DEG, MEAN_BOUND, MIN_SAFE_CANDIDATE_ANGLE_DEG},
+    env::{
+        GLOBAL_DIM, MAX_SAFE_CANDIDATE_ANGLE_DEG, MEAN_BOUND, MIN_SAFE_CANDIDATE_ANGLE_DEG,
+        design_features::TierDesignFeatures,
+    },
     model::compose_mean,
 };
 
@@ -57,7 +60,7 @@ fn tier(angle_deg: f32, block_type: f32) -> TierFeature {
         constraint_kind: 0.0,
         relation_driven: 0.0,
         target_driven: 0.0,
-        design: Default::default(),
+        design: TierDesignFeatures::default(),
     }
 }
 
@@ -206,6 +209,52 @@ fn tokens(n: usize) -> Vec<Vec<f32>> {
 
 /// A global token of `GLOBAL_DIM` entries whose weight fractions, from `WEIGHT_FRACTION_INDEX`
 /// on, are `fractions`.
+#[test]
+fn packed_observation_forward_reuses_storage_and_matches_owned_tokens() {
+    use crate::{
+        env::{OptimizerEnv, OptimizerEnvConfig},
+        model::ModelTier,
+    };
+    use pleochroma_cut_core::Design;
+
+    let observation = OptimizerEnv::new(Design::concave_fixture(), OptimizerEnvConfig::default())
+        .unwrap()
+        .build_observation();
+    let model = ModelTier::Small.init_network(71);
+    let mut scratch = InferenceScratch::default();
+    let mut pointer = None;
+    for count in [observation.tiers.len(), 1, 0, observation.tiers.len()] {
+        let mut current = observation.clone();
+        current.tiers.truncate(count);
+        let (expected, expected_value) = model
+            .forward(&current.tier_tokens(), &current.global_token())
+            .unwrap();
+        let (policy, value) = model
+            .forward_observation_with_scratch(&current, &mut scratch)
+            .unwrap();
+        let means = model
+            .forward_observation_mean_with_scratch(&current, &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.observation.len(), crate::env::flat_len(count));
+        assert_eq!(
+            *pointer.get_or_insert(scratch.observation.as_ptr()),
+            scratch.observation.as_ptr()
+        );
+        let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&policy.mean), bits(&expected.mean));
+        assert_eq!(bits(&means), bits(&expected.mean));
+        assert_eq!(bits(&policy.log_std), bits(&expected.log_std));
+        assert_eq!(value.to_bits(), expected_value.to_bits());
+    }
+    let narrow = GemstoneSetAttentionNetwork::new(TIER_DIM - 1, GLOBAL_DIM, 16, 2, 1, 7).unwrap();
+    assert!(
+        narrow
+            .forward_observation_mean_with_scratch(&observation, &mut scratch)
+            .is_err()
+    );
+    assert_eq!(Some(scratch.observation.as_ptr()), pointer);
+}
+
 fn global_token(fractions: [f32; N_COMPONENTS]) -> Vec<f32> {
     let mut token = vec![0.1; GLOBAL_DIM];
     token[WEIGHT_FRACTION_INDEX..WEIGHT_FRACTION_INDEX + N_COMPONENTS].copy_from_slice(&fractions);
@@ -398,7 +447,8 @@ fn a_hand_set_head_with_a_per_tier_difference_puts_the_steepest_tier_at_the_boun
         .position(|v| v.abs() == z_max)
         .expect("a steepest tier");
     let want_sign = -z[steepest].signum();
-    assert!((out.policy.mean[steepest] - want_sign * MEAN_BOUND).abs() < 1e-3);
+    let bound = want_sign * MEAN_BOUND;
+    assert!((out.policy.mean[steepest] - bound).abs() < 1e-3);
 
     // Extinction alone reads the doubled slope of the same tiers: the same direction, since the
     // composition is scale-free.
@@ -470,33 +520,26 @@ fn zero_tiers_give_an_empty_policy_and_a_finite_value_and_gain() {
     let net = small_network(10);
     let out = net.forward_full(&[], &global_token(BALANCED)).unwrap();
     assert!(out.policy.mean.is_empty() && out.policy.log_std.is_empty());
-    assert!(out.sensitivities.is_empty());
+    assert_eq!(out.sensitivities.len(), 0);
     assert!(out.value.is_finite() && out.gain.is_finite());
 }
 
+/// P2-15: a narrow global width is refused by the checked architecture contract instead of
+/// building a network that cannot read the objective weight fractions; a global token that
+/// disagrees with a valid network's declared width stays a forward dimension error.
 #[test]
-fn a_global_token_too_short_for_the_weight_fractions_is_a_dimension_error() {
-    // A network whose global width stops before the fractions: it cannot compose a mean.
-    let net = GemstoneSetAttentionNetwork::new(
-        TierFeature::FEATURE_DIM,
-        WEIGHT_FRACTION_INDEX,
-        16,
-        4,
-        1,
-        3,
-    )
-    .unwrap();
-    let err = net
-        .forward(&tokens(2), &[0.1; WEIGHT_FRACTION_INDEX])
-        .unwrap_err();
-    assert_eq!(
-        err,
-        ModelError::Dimension {
-            what: "global token weight fractions",
-            expected: WEIGHT_FRACTION_INDEX + N_COMPONENTS,
-            got: WEIGHT_FRACTION_INDEX,
-        }
-    );
+fn a_global_token_too_short_for_the_weight_fractions_is_refused() {
+    assert!(matches!(
+        GemstoneSetAttentionNetwork::new(
+            TierFeature::FEATURE_DIM,
+            WEIGHT_FRACTION_INDEX,
+            16,
+            4,
+            1,
+            3,
+        ),
+        Err(WeightError::Invalid(_))
+    ));
     // A token that disagrees with the declared global width is refused by the projection first.
     let net = small_network(3);
     assert!(matches!(
@@ -586,10 +629,10 @@ fn the_heads_start_at_full_xavier_scale_with_their_documented_seeds() {
     assert_eq!(a.action_head.biases, [0.0]);
     assert_eq!(
         a.sens_head,
-        Linear::init_xavier(d, N_COMPONENTS, 11 ^ 0xAAAA_BBBB)
+        Linear::init_xavier(d, N_COMPONENTS, 0xB ^ 0xAAAA_BBBB)
     );
-    assert_eq!(a.gain_head, Linear::init_xavier(d, 1, 11 ^ 0x6A1A_6A1A));
-    assert_eq!(a.critic_head, Linear::init_xavier(d, 1, 11 ^ 0xCCCC_DDDD));
+    assert_eq!(a.gain_head, Linear::init_xavier(d, 1, 0xB ^ 0x6A1A_6A1A));
+    assert_eq!(a.critic_head, Linear::init_xavier(d, 1, 0xB ^ 0xCCCC_DDDD));
     assert!(a.sens_head.biases.iter().all(|&v| v == 0.0));
     assert!(a.gain_head.biases.iter().all(|&v| v == 0.0));
 

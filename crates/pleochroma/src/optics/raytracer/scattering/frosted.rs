@@ -8,14 +8,15 @@
 //! energy compensation
 //! ([`surface::apply_ground_bounce`](crate::optics::raytracer::surface::apply_ground_bounce),
 //! [`surface::ground`](crate::optics::raytracer::surface::ground)). These functions remain as
-//! the reference for the WGSL translation (`apply_frosted_bounce` in the shaders) and its
-//! Tier 2 check (`renderer::gpu::transport_check`).
+//! the reference for the WGSL translation (`apply_frosted_bounce` in the shaders); only the
+//! tests call them, so the module is compiled for tests only.
 
 use super::{
     super::{
         NUM_CHANNELS,
         camera::Ray,
         environment::sample_environment_for_nee,
+        intersect::leaving_origin,
         intersect_stone::intersect_stone_soa,
         refraction::{
             BounceRefractionGeometry, R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN, RayMaterialContext,
@@ -23,7 +24,7 @@ use super::{
         sampling::{
             BIREFRINGENT_SPLIT_STREAM, FRESNEL_BRANCH_STREAM, FROSTED_DIR_U_STREAM,
             FROSTED_DIR_V_STREAM, FROSTED_NEE_ENV_DIR_U_STREAM, FROSTED_NEE_ENV_DIR_V_STREAM,
-            hash_u32,
+            unit_draw,
         },
     },
     NeeContext, balance_heuristic, frosted_orthonormal_basis,
@@ -39,20 +40,43 @@ use glam::Vec3;
 /// `pub(crate)`: `renderer::gpu::transport_check`'s Tier 2 ULP check compares this real
 /// function against `shaders/transport_physics/03_dispersion_absorption_frosted.wgsl`'s
 /// translation. Visibility only.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the CPU tracer's ground events go through `surface::ground`; only the tests \
-                  call this reference of the frosted GPU twin"
-    )
-)]
 pub(crate) fn cosine_weighted_hemisphere(u1: f32, u2: f32, n: Vec3) -> Vec3 {
     let r = u1.sqrt();
     let theta = 2.0 * std::f32::consts::PI * u2;
     let (sin_t, cos_t) = theta.sin_cos();
     let (t, b) = frosted_orthonormal_basis(n);
     (t * (r * cos_t) + b * (r * sin_t) + n * (1.0 - u1).max(0.0).sqrt()).normalize_or_zero()
+}
+
+/// The surface point and light-sample state of [`nee_contribution_frosted_exterior`]: the
+/// per-trace [`NeeContext`], the bounce point (`origin`, the concave shadow probe's start), the
+/// wavelengths, the true outward normal of the facet and the RNG stream identity.
+#[derive(Clone, Copy)]
+pub(crate) struct FrostedNeePoint<'a> {
+    pub(crate) nee: NeeContext<'a>,
+    pub(crate) origin: Vec3,
+    pub(crate) lambdas: &'a [f32; NUM_CHANNELS],
+    pub(crate) ext_normal: Vec3,
+    pub(crate) rng_seed: u32,
+    pub(crate) bounce: u32,
+}
+
+/// The inputs of one [`apply_frosted_bounce`]: the material and refraction contexts, the facet
+/// normal and hit point, which medium and eigenmode the ray is in, the RNG stream identity, and
+/// the NEE context with the ray's wavelengths. The per-channel state (`stokes`, `path_pdf`,
+/// `radiance`) stays separate.
+#[derive(Clone, Copy)]
+pub(crate) struct FrostedBounce<'a> {
+    pub(crate) ctx: &'a RayMaterialContext<'a>,
+    pub(crate) geo: &'a BounceRefractionGeometry,
+    pub(crate) normal: Vec3,
+    pub(crate) hit_point: Vec3,
+    pub(crate) inside_gem: bool,
+    pub(crate) is_extraordinary: bool,
+    pub(crate) rng_seed: u32,
+    pub(crate) bounce: u32,
+    pub(crate) nee: NeeContext<'a>,
+    pub(crate) lambdas: &'a [f32; NUM_CHANNELS],
 }
 
 /// Next-event estimation for the two [`apply_frosted_bounce`] outcomes whose
@@ -64,7 +88,7 @@ pub(crate) fn cosine_weighted_hemisphere(u1: f32, u2: f32, n: Vec3) -> Vec3 {
 ///
 /// (A concave stone does: see "Concave stones" below.)
 ///
-/// [`nee_contribution_hg_scatter`](super::nee_contribution_hg_scatter)'s scattering
+/// [`nee_contribution_hg_scatter`](super::hg_nee::nee_contribution_hg_scatter)'s scattering
 /// point sits somewhere in the INTERIOR of the (necessarily convex) polyhedron, so it
 /// must trace a shadow ray to find which exit facet the light-sampled direction would
 /// leave through, and pay that facet's own Fresnel transmittance. This function's
@@ -103,40 +127,27 @@ pub(crate) fn cosine_weighted_hemisphere(u1: f32, u2: f32, n: Vec3) -> Vec3 {
 ///
 /// `stokes` must already carry this branch's own throughput (post `/r_unpol` or
 /// `/t_unpol` rescale, exactly like
-/// [`nee_contribution_hg_scatter`](super::nee_contribution_hg_scatter)'s identical
+/// [`nee_contribution_hg_scatter`](super::hg_nee::nee_contribution_hg_scatter)'s identical
 /// precondition on its own `stokes` argument).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the CPU tracer's ground events go through `surface::ground`; only the tests \
-                  call this reference of the frosted GPU twin"
-    )
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the surface point joined the existing NEE inputs (context, light-sample \
-              RNG state, the branch's own throughput and the output radiance) so the \
-              concave shadow probe has an origin; bundling them would only move the count"
-)]
 pub(crate) fn nee_contribution_frosted_exterior(
-    nee: NeeContext<'_>,
-    origin: Vec3,
-    lambdas: &[f32; NUM_CHANNELS],
-    ext_normal: Vec3,
-    rng_seed: u32,
-    bounce: u32,
+    point: &FrostedNeePoint<'_>,
     stokes: &[StokesVector; NUM_CHANNELS],
     radiance: &mut [f32; NUM_CHANNELS],
 ) {
+    let FrostedNeePoint {
+        nee,
+        origin,
+        lambdas,
+        ext_normal,
+        rng_seed,
+        bounce,
+    } = *point;
     if !nee.enabled {
         return;
     }
-    let u0 = (hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_U_STREAM)) as f32)
-        / 4_294_967_295.0;
-    let u1 = (hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_V_STREAM)) as f32)
-        / 4_294_967_295.0;
-    let Some(sample) = sample_environment_for_nee(nee.environment, u0, u1) else {
+    let u0 = unit_draw(rng_seed, bounce, FROSTED_NEE_ENV_DIR_U_STREAM);
+    let u1 = unit_draw(rng_seed, bounce, FROSTED_NEE_ENV_DIR_V_STREAM);
+    let Some(sample) = sample_environment_for_nee(nee.environment, nee.sun_key_dir, u0, u1) else {
         return;
     };
 
@@ -153,7 +164,7 @@ pub(crate) fn nee_contribution_frosted_exterior(
     // Concave stone: the sampled direction may run into the far side of a cavity.
     if !nee.tools.is_empty() {
         let probe = Ray {
-            origin: origin + sample.dir * 1e-4,
+            origin: leaving_origin(origin, sample.dir, nee.plane_soa),
             dir: sample.dir,
         };
         if intersect_stone_soa(probe, nee.plane_soa, nee.plane_soa.len(), nee.tools).is_some() {
@@ -175,7 +186,7 @@ pub(crate) fn nee_contribution_frosted_exterior(
     let common = brdf_pdf * mis_weight / sample.pdf;
     for k in 0..NUM_CHANNELS {
         // HDR texel lifted to a spectrum, or the analytic sun's `factor * (spd * exposure)`.
-        let env_k = sample.radiance(lambdas[k]);
+        let env_k = sample.radiance(lambdas[k], &nee.spectral_bases[k]);
         let contribution = stokes[k].intensity() * common * env_k;
         radiance[k] += contribution;
     }
@@ -291,47 +302,31 @@ pub(crate) fn nee_contribution_frosted_exterior(
 /// Henyey-Greenstein path: `Some(cos(theta_new) / pi)` -- the cosine-weighted-hemisphere
 /// BSDF's own density at the just-sampled continuation direction `new_dir` -- whenever
 /// `nee.enabled` and this outcome is NEE-eligible (see above), `None` otherwise
-/// (including every trace with NEE disabled). The caller stashes this exactly like the
-/// HG path's own carry: consumed only by the VERY NEXT bounce-loop iteration's escape
-/// check, and only if that iteration's ray escapes directly.
+/// (including every trace with NEE disabled). This surface carry competes only on a
+/// direct escape from the ground event.
 // `pub(crate)`: `renderer::gpu::transport_check`'s Tier 2 ULP check compares this real
 // function against `shaders/transport_physics/03_dispersion_absorption_frosted.wgsl`'s
 // translation. Visibility only.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the CPU tracer's ground events go through `surface::ground`; only the tests \
-                  call this reference of the frosted GPU twin"
-    )
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bundles ctx/geo, the same contexts apply_partial_fresnel_bounce and \
-              apply_refract_bounce use in refraction.rs; nee/lambdas/radiance are \
-              the HDR-map NEE inputs/output, mirroring try_scatter_step's identical \
-              addition for the Henyey-Greenstein path; the rest matches \
-              transport_physics.wgsl's own apply_frosted_bounce parameter-for-parameter"
-)]
 pub(crate) fn apply_frosted_bounce(
-    ctx: &RayMaterialContext,
-    geo: &BounceRefractionGeometry,
-    normal: Vec3,
-    hit_point: Vec3,
-    inside_gem: bool,
-    is_extraordinary: bool,
-    rng_seed: u32,
-    bounce: u32,
+    params: &FrostedBounce<'_>,
     stokes: &mut [StokesVector; NUM_CHANNELS],
     path_pdf: &mut [f32; NUM_CHANNELS],
-    nee: NeeContext<'_>,
-    lambdas: &[f32; NUM_CHANNELS],
     radiance: &mut [f32; NUM_CHANNELS],
 ) -> (Vec3, bool, Option<bool>, Option<f32>) {
-    let u1 =
-        (hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_DIR_U_STREAM)) as f32) / 4_294_967_295.0;
-    let u2 =
-        (hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_DIR_V_STREAM)) as f32) / 4_294_967_295.0;
+    let FrostedBounce {
+        ctx,
+        geo,
+        normal,
+        hit_point,
+        inside_gem,
+        is_extraordinary,
+        rng_seed,
+        bounce,
+        nee,
+        lambdas,
+    } = *params;
+    let u1 = unit_draw(rng_seed, bounce, FROSTED_DIR_U_STREAM);
+    let u2 = unit_draw(rng_seed, bounce, FROSTED_DIR_V_STREAM);
 
     if geo.sin2_t > 1.0 {
         // Forced reflect (TIR), probability 1 -- no draw, no pdf division, mirroring
@@ -350,8 +345,7 @@ pub(crate) fn apply_frosted_bounce(
     let r_p = f32::mul_add(geo.n1, -cos_t, geo.n2 * geo.cos_i)
         / f32::mul_add(geo.n1, cos_t, geo.n2 * geo.cos_i);
     let r_unpol = (0.5 * r_p.mul_add(r_p, r_s * r_s)).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
-    let rng_bounce =
-        (hash_u32(rng_seed ^ hash_u32(bounce ^ FRESNEL_BRANCH_STREAM)) as f32) / 4_294_967_295.0;
+    let rng_bounce = unit_draw(rng_seed, bounce, FRESNEL_BRANCH_STREAM);
 
     if rng_bounce < r_unpol {
         let new_dir = cosine_weighted_hemisphere(u1, u2, normal);
@@ -363,7 +357,16 @@ pub(crate) fn apply_frosted_bounce(
         // outside the gem -- see "Sign convention for NEE eligibility" above.
         let phase_pdf_for_mis = if nee.enabled && !inside_gem {
             nee_contribution_frosted_exterior(
-                nee, hit_point, lambdas, normal, rng_seed, bounce, stokes, radiance,
+                &FrostedNeePoint {
+                    nee,
+                    origin: hit_point,
+                    lambdas,
+                    ext_normal: normal,
+                    rng_seed,
+                    bounce,
+                },
+                stokes,
+                radiance,
             );
             Some(new_dir.dot(normal) / std::f32::consts::PI)
         } else {
@@ -377,9 +380,7 @@ pub(crate) fn apply_frosted_bounce(
         // accompanies it (a `split_pdf` divisor would estimate energy no interface can
         // deliver; see `apply_refract_bounce` in `refraction.rs`).
         let use_extraordinary = if entering_anisotropic {
-            let split_rand = (hash_u32(rng_seed ^ hash_u32(bounce ^ BIREFRINGENT_SPLIT_STREAM))
-                as f32)
-                / 4_294_967_295.0;
+            let split_rand = unit_draw(rng_seed, bounce, BIREFRINGENT_SPLIT_STREAM);
             split_rand < 0.5
         } else {
             is_extraordinary
@@ -401,7 +402,16 @@ pub(crate) fn apply_frosted_bounce(
         // eligibility" above.
         let phase_pdf_for_mis = if nee.enabled && inside_gem {
             nee_contribution_frosted_exterior(
-                nee, hit_point, lambdas, ext_normal, rng_seed, bounce, stokes, radiance,
+                &FrostedNeePoint {
+                    nee,
+                    origin: hit_point,
+                    lambdas,
+                    ext_normal,
+                    rng_seed,
+                    bounce,
+                },
+                stokes,
+                radiance,
             );
             Some(new_dir.dot(ext_normal) / std::f32::consts::PI)
         } else {

@@ -3,11 +3,13 @@
 //! handle turns the tier about the panel centre.
 
 use super::*;
-use glam::Vec3;
-use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::ConstraintTier;
+use glam::{DVec3, Vec3};
+use pleochroma::{cast::f64_to_f32, geometry::meet_solver::MeetConstraint};
+use pleochroma_cut_core::{ConstraintTier, ScheduleMeta};
 use pleochroma_solid::diagram2d::{DiagramLayout, PanelKind, PanelLayout};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
+
+mod profile;
 
 const TEETH: u32 = 96;
 const SCALE: f32 = 100.0;
@@ -34,10 +36,11 @@ fn panel(kind: PanelKind, index: i32) -> PanelLayout {
         scale: SCALE,
         wheel_radius_px: WHEEL_PX,
         clip: (240 * index, 0, 240 * (index + 1) - 1, 379),
+        caption: (240 * index, 0, 240 * (index + 1) - 1, 0),
     }
 }
 
-fn layout_with_reference(reference: f32) -> DiagramLayout {
+fn layout_with_offset(offset: f64) -> DiagramLayout {
     DiagramLayout {
         panels: vec![
             panel(PanelKind::Crown, 0),
@@ -46,30 +49,37 @@ fn layout_with_reference(reference: f32) -> DiagramLayout {
         ],
         enlarged: false,
         gear_teeth: TEETH,
-        gear_reference_angle: reference,
+        gear_index_offset: offset,
     }
 }
 
 fn layout() -> DiagramLayout {
-    layout_with_reference(0.0)
+    layout_with_offset(0.0)
 }
 
 fn close(a: f32, b: f32, eps: f32) {
     assert!((a - b).abs() < eps, "{a} is not within {eps} of {b}");
 }
 
-/// A facet centroid on the wheel at `index` (plus the layout's reference), `radius` from
+/// A facet centroid on the wheel at `index` (plus the layout's index offset), `radius` from
 /// the axis and `y` up it.
 fn centroid_at(layout: &DiagramLayout, index: f32, radius: f32, y: f32) -> Vec3 {
-    let phi = TAU * (index + layout.gear_reference_angle) / layout.gear_teeth as f32;
-    Vec3::new(radius * phi.cos(), y, radius * phi.sin())
+    let phi = std::f64::consts::TAU * (f64::from(index) + layout.gear_index_offset)
+        / f64::from(layout.gear_teeth);
+    DVec3::new(
+        f64::from(radius) * phi.cos(),
+        f64::from(y),
+        f64::from(radius) * phi.sin(),
+    )
+    .as_vec3()
 }
 
 /// The frame of `tier`'s facet at `index` on `layout`'s wheel, with its centroid there.
 fn frame_at(layout: &DiagramLayout, tier: &ConstraintTier, index: f32, y: f32) -> FacetFrame {
     facet_frame(
         tier,
-        f64::from(index),
+        Some(f64::from(index)),
+        0.0,
         layout,
         centroid_at(layout, index, 0.5, y),
     )
@@ -104,6 +114,7 @@ fn start(
         start_mast: mast,
         pointer,
         layout: handles.layout,
+        dead_zone_px: 0.0,
     }
 }
 
@@ -111,13 +122,13 @@ fn moved(from: ScreenPoint, dir: (f32, f32), pixels: f32) -> ScreenPoint {
     ScreenPoint::new(dir.0.mul_add(pixels, from.x), dir.1.mul_add(pixels, from.y))
 }
 
-// --- the facet frame and the wheel's reference angle ---
+// --- the facet frame and the wheel's index offset ---
 
 #[test]
-fn the_frame_points_where_the_wheel_draws_the_facet_whatever_the_reference_angle() {
+fn the_frame_points_where_the_wheel_draws_the_facet_whatever_the_index_offset() {
     let azimuth = |v: Vec3| v.z.atan2(v.x);
-    for reference in [0.0_f32, 1.5, 7.0] {
-        let layout = layout_with_reference(reference);
+    for reference in [0.0_f64, 1.5, 7.0] {
+        let layout = layout_with_offset(reference);
         let crown = tier(34.5, &[0.0, 3.0]);
         for index in [0.0_f32, 3.0] {
             let frame = frame_at(&layout, &crown, index, 0.3);
@@ -127,18 +138,66 @@ fn the_frame_points_where_the_wheel_draws_the_facet_whatever_the_reference_angle
 }
 
 #[test]
-fn the_plain_frame_builder_would_miss_by_the_reference_angle() {
-    // `FacetFrame::from_tier` ignores the wheel's reference angle; `facet_frame` is the
-    // builder that adds it, so the two differ exactly by the reference.
-    let layout = layout_with_reference(2.0);
+fn the_plain_frame_builder_would_miss_by_the_index_offset() {
+    // `FacetFrame::from_tier` ignores the wheel's index offset; `facet_frame` is the
+    // builder that adds it, so the two differ exactly by the offset.
+    let layout = layout_with_offset(2.0);
     let crown = tier(34.5, &[0.0]);
     let centroid = centroid_at(&layout, 0.0, 0.5, 0.3);
-    let shifted = facet_frame(&crown, 0.0, &layout, centroid);
+    let shifted = facet_frame(&crown, Some(0.0), 0.0, &layout, centroid);
     let plain = FacetFrame::from_tier(&crown, 0.0, TEETH, centroid);
     assert_ne!(shifted.normal, plain.normal);
     let by_hand = FacetFrame::from_tier(&crown, 2.0, TEETH, centroid);
     assert_eq!(shifted.normal, by_hand.normal);
     assert_eq!(shifted.gear_teeth, TEETH);
+}
+
+/// In the Diagram view too the frame of a cheatered facet is the drawn plane's: its
+/// normal is the facet map's `facet_normal` and both tangents are orthogonal to it.
+#[test]
+fn the_diagram_frame_of_a_cheatered_facet_is_the_drawn_plane() {
+    use pleochroma_cut_core::{AlignedMasts, Design, PreformSpec, ScheduleMeta};
+    use pleochroma_solid::facet_map::FacetMap;
+
+    let crown = tier(34.5, &[0.0, 12.0, 24.0]);
+    let mut meta = ScheduleMeta::standard_round_brilliant();
+    meta.gear_teeth = i32::try_from(TEETH).expect("a small gear");
+    meta.gear_index_offset = 0.0;
+    let mut design = Design::new(PreformSpec::block(2.0, 1.0, 2.0), meta, vec![crown.clone()]);
+    design.cheater_offsets_deg.insert(0, 1.0);
+    let solved = design.solve().expect("the tier is pinned");
+    let masts = AlignedMasts::new(&design, &solved).expect("aligned");
+    let map = FacetMap::from_design(&design, &masts);
+    let layout = layout();
+    assert_eq!(map.facets_of_tier(0).len(), 3);
+    for &id in map.facets_of_tier(0) {
+        let id = id as usize;
+        let drawn = map.facet_normal(id).expect("a cut facet").as_vec3();
+        let frame = facet_frame(
+            &crown,
+            map.index_on_gear(id),
+            map.cheater_offset_deg(id),
+            &layout,
+            Vec3::new(0.3, 0.3, 0.3),
+        );
+        assert!(
+            (frame.normal - drawn).length() < 1e-4,
+            "facet {id}: the frame is off the drawn plane"
+        );
+        assert!(frame.tangent_theta().dot(frame.normal).abs() < 1e-5);
+        assert!(frame.tangent_phi().dot(frame.normal).abs() < 1e-5);
+        let plain = facet_frame(
+            &crown,
+            map.index_on_gear(id),
+            0.0,
+            &layout,
+            Vec3::new(0.3, 0.3, 0.3),
+        );
+        assert!(
+            (plain.normal - drawn).length() > 5e-3,
+            "facet {id}: the frame without the offset would not have been off"
+        );
+    }
 }
 
 // --- the crown and pavilion panels ---
@@ -218,9 +277,30 @@ fn a_facet_is_only_on_the_panels_that_draw_it() {
 
 #[test]
 fn the_table_has_no_depth_handle_from_above_and_no_index_handle_at_all() {
+    use pleochroma_cut_core::{AlignedMasts, Design, PreformSpec, ScheduleMeta};
+    use pleochroma_solid::facet_map::FacetMap;
+
     let layout = layout();
-    let table = tier(0.0, &[]);
-    let frame = frame_at(&layout, &table, 0.0, 0.4);
+    let design = Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        ScheduleMeta::standard_round_brilliant(),
+        ConstraintTier::standard_round_brilliant(),
+    );
+    let solved = design.solve().expect("the brilliant solves");
+    let masts = AlignedMasts::new(&design, &solved).expect("one mast per tier");
+    let map = FacetMap::from_design(&design, &masts);
+    let table = (0..map.facet_count())
+        .find(|&id| map.tier_of(id) == Some(0))
+        .expect("the table");
+    assert_eq!(map.index_on_gear(table), None);
+    let frame = facet_frame(
+        &design.tiers[0],
+        map.index_on_gear(table),
+        map.cheater_offset_deg(table),
+        &layout,
+        Vec3::new(0.0, 0.32, 0.0),
+    );
+    assert!(frame.is_indexless());
     let handles = handles_on(&layout, PanelKind::Crown, &frame);
     assert!(handles.available.angle);
     assert!(!handles.available.depth, "its normal points at the viewer");
@@ -277,7 +357,7 @@ fn only_an_edge_on_facet_has_handles_in_the_profile() {
     let handles = panel_handles(&edge_on, profile).expect("edge-on");
     assert!(handles.available.angle && handles.available.depth);
     assert!(!handles.available.index && handles.rotation.is_none());
-    // The anchor is where the profile draws the centroid; the two levers are
+    // The anchor is where the profile draws the centroid; at azimuth 0 the two levers are
     // perpendicular and equally long.
     close(handles.layout.anchor.x, 600.0 + 50.0, 1e-3);
     close(handles.layout.anchor.y, 190.0 - 30.0, 1e-3);
@@ -507,8 +587,8 @@ fn begin_forgets_an_earlier_turn() {
 
 #[test]
 fn dragging_from_one_facet_to_the_next_turns_by_the_index_gap_on_both_panels() {
-    for reference in [0.0_f32, 1.5] {
-        let layout = layout_with_reference(reference);
+    for reference in [0.0_f64, 1.5] {
+        let layout = layout_with_offset(reference);
         let crown = tier(34.5, &[0.0, 3.0]);
         let pavilion = tier(-41.0, &[0.0, 3.0]);
         for (kind, facet_tier, y) in [
@@ -526,4 +606,173 @@ fn dragging_from_one_facet_to_the_next_turns_by_the_index_gap_on_both_panels() {
             );
         }
     }
+}
+
+// --- fitting the tips inside the panel ---
+
+/// The panel's clip rectangle inset by the marker margin (10 px), written out here
+/// independently of the layout code.
+fn tip_bounds(panel: &PanelLayout) -> (f32, f32, f32, f32) {
+    let (left, top, right, bottom) = panel.clip;
+    (
+        left as f32 + 10.0,
+        top as f32 + 10.0,
+        right as f32 - 10.0,
+        bottom as f32 - 10.0,
+    )
+}
+
+/// A 180 x 95 frame: three 60 px columns and a 24 px wheel, small enough for the 26 px and
+/// 28 px tip floors to matter.
+fn small_layout() -> DiagramLayout {
+    let panel = |kind, column: i32| PanelLayout {
+        kind,
+        center_x: 60.0_f32.mul_add(column as f32, 30.0),
+        center_y: 47.5,
+        scale: SCALE,
+        wheel_radius_px: 24.0,
+        clip: (60 * column, 0, 60 * (column + 1) - 1, 94),
+        caption: (60 * column, 0, 60 * (column + 1) - 1, 0),
+    };
+    DiagramLayout {
+        panels: vec![
+            panel(PanelKind::Crown, 0),
+            panel(PanelKind::Pavilion, 1),
+            panel(PanelKind::Profile, 2),
+        ],
+        enlarged: false,
+        gear_teeth: TEETH,
+        gear_index_offset: 0.0,
+    }
+}
+
+/// The frame of `tier`'s facet at `index` (`None` for a tier without index-wheel
+/// positions) with its centroid `radius` from the axis and `y` up it.
+fn frame_at_radius(
+    layout: &DiagramLayout,
+    tier: &ConstraintTier,
+    index: Option<f32>,
+    radius: f32,
+    y: f32,
+) -> FacetFrame {
+    facet_frame(
+        tier,
+        index.map(f64::from),
+        0.0,
+        layout,
+        centroid_at(layout, index.unwrap_or(0.0), radius, y),
+    )
+}
+
+/// The world radius of the part of the stone a panel draws: the body fills 0.62 of the half
+/// width on the wheel panels and 0.85 in the profile.
+fn body_radius(panel: &PanelLayout) -> f32 {
+    let fraction: f32 = if panel.kind == PanelKind::Profile {
+        0.85
+    } else {
+        0.62
+    };
+    fraction * (panel.clip.2 - panel.clip.0 + 1) as f32 / 2.0 / panel.scale
+}
+
+#[test]
+fn every_offered_tip_lies_inside_its_panel() {
+    let meta = ScheduleMeta::standard_round_brilliant();
+    let layouts = [layout_with_offset(meta.gear_index_offset), small_layout()];
+    let mut offered = 0_usize;
+    for layout in &layouts {
+        assert_eq!(layout.gear_teeth, meta.gear_teeth_abs());
+        for facet_tier in ConstraintTier::standard_round_brilliant() {
+            let positions: Vec<Option<f32>> = if facet_tier.indices.is_empty() {
+                vec![None]
+            } else {
+                facet_tier
+                    .indices
+                    .iter()
+                    .map(|&i| Some(f64_to_f32(i)))
+                    .collect()
+            };
+            for index in &positions {
+                for kind in [PanelKind::Crown, PanelKind::Pavilion, PanelKind::Profile] {
+                    let panel = layout.panel(kind).expect("the layout has the panel");
+                    let radius = 0.9 * body_radius(panel);
+                    let y = if facet_tier.angle_deg >= 0.0 {
+                        0.3 * radius
+                    } else {
+                        -0.3 * radius
+                    };
+                    let frame = frame_at_radius(layout, &facet_tier, *index, radius, y);
+                    let Some(handles) = panel_handles(&frame, panel) else {
+                        continue;
+                    };
+                    let (left, top, right, bottom) = tip_bounds(panel);
+                    for handle in [HandleKind::Angle, HandleKind::Depth, HandleKind::Index] {
+                        if !handles.available.offers(handle) {
+                            continue;
+                        }
+                        let tip = handles.layout.tip(handle);
+                        assert!(
+                            tip.x >= left && tip.x <= right && tip.y >= top && tip.y <= bottom,
+                            "{kind:?} panel, {} at {index:?}: {handle:?} tip ({}, {}) leaves [{left}, {right}] x [{top}, {bottom}]",
+                            facet_tier.name,
+                            tip.x,
+                            tip.y
+                        );
+                        offered += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        offered > 0,
+        "some handle must be offered for the check to mean anything"
+    );
+}
+
+#[test]
+fn a_tip_turned_inward_keeps_the_drag_mapping() {
+    let layout = layout();
+    let crown = tier(34.5, &[0.0, 24.0]);
+    // Index 0 has room up the panel; index 24, a quarter turn on, sits at the panel's right
+    // edge, where the outward depth tip would leave it.
+    let outward = handles_on(
+        &layout,
+        PanelKind::Crown,
+        &frame_at(&layout, &crown, 0.0, 0.3),
+    );
+    let inward = handles_on(
+        &layout,
+        PanelKind::Crown,
+        &frame_at(&layout, &crown, 24.0, 0.3),
+    );
+    let along = |handles: &PanelHandles| {
+        let l = handles.layout;
+        let (dx, dy) = l.anchor.delta_to(l.depth_tip);
+        dx.mul_add(l.depth_dir.0, dy * l.depth_dir.1)
+    };
+    assert!(
+        along(&outward) > 0.0,
+        "the centred facet's depth tip points outward"
+    );
+    assert!(
+        along(&inward) < 0.0,
+        "the edge facet's depth tip is turned inward"
+    );
+    let mast_after = |handles: &PanelHandles| {
+        let l = handles.layout;
+        let drag = start(HandleKind::Depth, 34.5, 0.59, handles, l.depth_tip);
+        let pointer = moved(l.depth_tip, l.depth_dir, 20.0);
+        let DragValue::Mast(mast) = drag_value(&drag, pointer, SnapMode::Off) else {
+            panic!("a depth drag yields a mast");
+        };
+        mast
+    };
+    let outward_mast = mast_after(&outward);
+    let inward_mast = mast_after(&inward);
+    assert!(outward_mast > 0.59, "{outward_mast}");
+    assert!(
+        (inward_mast - outward_mast).abs() <= 2e-4,
+        "inward tip gives {inward_mast}, outward tip {outward_mast}"
+    );
 }

@@ -1,6 +1,6 @@
 //! The view data of `pleochroma_editor::explore_view` as the Slint structs of `PathsModel`.
 //!
-//! Each function maps one view type field by field. No sentence is built here: the strings arrive
+//! Each function maps the fields the window shows of one view type. No sentence is built here: the strings arrive
 //! finished. The only thing computed is `PathsChip::direction`, which Slint cannot read off the
 //! text of the change.
 
@@ -8,13 +8,9 @@ use crate::{
     PathsBadge, PathsBaseTile, PathsCard, PathsChip, PathsFigureGroup, PathsFigureRow,
     PathsRegionBar, PathsRegionSplit, PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow,
 };
-use pleochroma_cut_core::explore::{
-    BaseSummary, EXPLORE_MODEL_VERSION, ExploreResult, GirdleState, ScoredOn, SenseResult,
-    TriedSummary,
-};
 use pleochroma_editor::explore_view::{
     BadgeView, BaseTileView, CardView, ChipView, FigureGroupView, FigureRowView, RegionBarView,
-    RegionSplit, SheetChangeRowView, StepRowView, TriedRowView, WeaknessRowView,
+    RegionSplit, SheetChangeRowView, StepRowView, TriedRowView, WeaknessRowView, breakable_indices,
 };
 use slint::{ModelRc, SharedString, VecModel};
 
@@ -43,9 +39,6 @@ fn count(value: u32) -> i32 {
 #[must_use]
 pub(super) fn chip(view: &ChipView) -> PathsChip {
     PathsChip {
-        label: SharedString::from(view.label.as_str()),
-        value: SharedString::from(view.value.as_str()),
-        change: SharedString::from(view.change.as_str()),
         text: SharedString::from(view.text.as_str()),
         tone: view.tone.code(),
         direction: direction_of(&view.change),
@@ -76,7 +69,6 @@ pub(super) fn card(view: &CardView) -> PathsCard {
         chips: model(view.chips.iter().map(chip).collect()),
         angles_only: view.angles_only,
         has_warning: view.has_warning,
-        rocked_axis: count(view.rocked_axis),
         rocked_tilt_deg: view.rocked_tilt_deg,
         steps: count(view.steps),
     }
@@ -99,7 +91,6 @@ pub(super) fn base_tile(view: &BaseTileView) -> PathsBaseTile {
     PathsBaseTile {
         title: SharedString::from(view.title.as_str()),
         chips: model(view.chips.iter().map(chip).collect()),
-        rocked_axis: count(view.rocked_axis),
         rocked_tilt_deg: view.rocked_tilt_deg,
     }
 }
@@ -108,10 +99,8 @@ pub(super) fn base_tile(view: &BaseTileView) -> PathsBaseTile {
 #[must_use]
 pub(super) fn weakness_row(view: &WeaknessRowView) -> PathsWeaknessRow {
     PathsWeaknessRow {
-        code: SharedString::from(view.code.as_str()),
         sentence: SharedString::from(view.sentence.as_str()),
         tooltip: SharedString::from(view.tooltip.as_str()),
-        severity: view.severity,
         reported_only: view.reported_only,
         link: SharedString::from(view.link.as_str()),
         layer: view.layer.code(),
@@ -180,37 +169,9 @@ pub(super) fn sheet_row(view: &SheetChangeRowView) -> PathsSheetRow {
         order: count(view.order),
         code: SharedString::from(view.code.as_str()),
         name: SharedString::from(view.name.as_str()),
-        from: SharedString::from(view.from.as_str()),
-        to: SharedString::from(view.to.as_str()),
+        from: SharedString::from(breakable_indices(&view.from)),
+        to: SharedString::from(breakable_indices(&view.to)),
         meets: SharedString::from(view.meets.as_str()),
     }
 }
 
-/// A model of mapped items, for the properties that take `[T]`.
-#[must_use]
-pub(super) fn model_of<S, T: Clone + 'static>(items: &[S], map: fn(&S) -> T) -> ModelRc<T> {
-    model(items.iter().map(map).collect())
-}
-
-/// A result with the base and no path, made from a sensing alone: what the "Your design now" tile
-/// and the weakness rows need at the end of stage 1, before any path exists.
-#[must_use]
-pub(super) fn base_only_result(sense: &SenseResult, tilt_rating_range_deg: u16) -> ExploreResult {
-    let shape = sense.inputs.figures.shape;
-    ExploreResult {
-        base: BaseSummary {
-            figures: sense.inputs.figures.clone(),
-            floating: Vec::new(),
-            girdle: GirdleState::None,
-            tier_count: shape.tier_count,
-            facet_count: shape.facet_count,
-        },
-        weaknesses: sense.weaknesses.clone(),
-        paths: Vec::new(),
-        tried: TriedSummary::default(),
-        stopped_early: false,
-        model_version: EXPLORE_MODEL_VERSION,
-        tilt_rating_range_deg,
-        scored_on: ScoredOn::ThisComputer,
-    }
-}

@@ -1,7 +1,9 @@
 //! Canonically ordered teacher candidates separated by nonblocking optical waits.
 
 use super::{EnvCore, TeacherLabel, TierProbe, Winner, finish_label, offer, on_pool_worker};
-use crate::env::{stepping::CandidateWork, teacher::action_from_direction};
+use crate::env::{
+    StagedWorkError, common::WorkOrigin, stepping::CandidateWork, teacher::action_from_direction,
+};
 use rayon::prelude::*;
 
 /// A teacher finalizer tied to the unchanged state that produced its probes.
@@ -9,6 +11,7 @@ use rayon::prelude::*;
 /// The coordinator polls readiness; workers advance geometry and score assembly.
 /// No environment state changes while this work is in flight.
 pub struct TeacherLabelWork {
+    origin: WorkOrigin,
     label: TeacherLabel,
     best: Option<Winner>,
     gradient: Vec<Winner>,
@@ -31,13 +34,16 @@ impl TeacherLabelWork {
             .fold(true, |ready, work| work.poll() & ready)
     }
 
-    pub(in crate::env) fn complete(self) -> TeacherLabel {
-        assert!(self.done, "teacher work must finish before completion");
-        if self.search_enabled {
+    pub(in crate::env) fn complete(self, core: &EnvCore) -> Result<TeacherLabel, StagedWorkError> {
+        core.validate_work_origin(&self.origin)?;
+        if !self.done {
+            return Err(StagedWorkError::NotReady);
+        }
+        Ok(if self.search_enabled {
             finish_label(self.label, self.best)
         } else {
             self.label
-        }
+        })
     }
 }
 
@@ -52,6 +58,7 @@ impl EnvCore {
         let (label, best, gradient, execution_scale) =
             self.teacher_search_seed(h_deg, probes, scales);
         let mut work = TeacherLabelWork {
+            origin: self.work_origin(),
             label,
             best,
             actions: gradient.clone(),
@@ -77,10 +84,11 @@ impl EnvCore {
         &self,
         work: &mut TeacherLabelWork,
         parallel: &(dyn Fn() -> bool + Sync),
-    ) -> bool {
+    ) -> Result<bool, StagedWorkError> {
+        self.validate_work_origin(&work.origin)?;
         while !work.done {
             if !work.poll() {
-                return false;
+                return Ok(false);
             }
             for pending in std::mem::take(&mut work.pending) {
                 let outcome = self.complete_candidate(pending);
@@ -101,7 +109,7 @@ impl EnvCore {
             }
             self.prepare_teacher_phase(work, parallel);
         }
-        true
+        Ok(true)
     }
 
     /// Prepare every remaining candidate of the current phase at once.
@@ -168,13 +176,17 @@ mod tests {
                     .core
                     .prepare_teacher_label(0.25, &probes, scales, &|| false);
                 assert_eq!(work.pending.len(), work.actions.len() - work.index);
-                while !env.core.advance_teacher_label(&mut work, &|| false) {
+                while !env
+                    .core
+                    .advance_teacher_label(&mut work, &|| false)
+                    .expect("current work")
+                {
                     assert!(
                         work.poll(),
                         "CPU fixture has no asynchronous optical request"
                     );
                 }
-                work.complete()
+                work.complete(&env.core).expect("ready work")
             });
             assert_eq!(
                 serde_json::to_value(actual).expect("staged label"),

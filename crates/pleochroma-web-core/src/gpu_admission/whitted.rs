@@ -4,7 +4,7 @@ use pleochroma::geometry::tool::GPU_MAX_TOOL_PRIMITIVES;
 
 use super::{
     AdapterFacts, REASON_FLUORESCENT, REASON_HDR_TOO_BIG, REASON_TOO_MANY_TOOLS, REASON_UNRESOLVED,
-    REASON_UV_LAMP, adapter_key,
+    REASON_UV_LAMP, REASON_ZONED, adapter_key,
 };
 use crate::scene::{SceneSpec, resolve_scene_material};
 
@@ -36,7 +36,8 @@ pub fn engine_ineligibility_reason(
     )
 }
 
-/// Every optical material class is admitted; only the scene-level refusals below apply.
+/// Every optical material class is admitted; a color-zoned stone and the scene-level refusals
+/// below go to the CPU.
 #[must_use]
 pub fn whitted_ineligibility_reason(
     spec: &SceneSpec,
@@ -46,14 +47,18 @@ pub fn whitted_ineligibility_reason(
     fluorescent: bool,
 ) -> Option<&'static str> {
     let planes: Vec<_> = spec.planes.iter().copied().map(Into::into).collect();
-    if resolve_scene_material(&spec.material, &planes).is_err() {
+    let Ok(material) = resolve_scene_material(&spec.material, &planes) else {
         return Some(REASON_UNRESOLVED);
-    }
-    if fluorescent {
+    };
+    if fluorescent || !spec.material.physics_color.is_empty() {
         return Some(REASON_FLUORESCENT);
     }
     if spec.hdr_id.is_none() && spec.lighting.preset().is_uv_lamp() {
         return Some(REASON_UV_LAMP);
+    }
+    // The GPU Ray-Traced kernel has no zone tables; the CPU chain renders the zones.
+    if pleochroma::renderer::whitted::renders_zones(&material) {
+        return Some(REASON_ZONED);
     }
     if spec.hdr_id.is_some()
         && hdr_texels.is_some_and(|texels| {
@@ -77,17 +82,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_builtin_material_is_eligible_including_biaxial_and_zoned() {
+    fn a_zoned_stone_goes_to_the_cpu_and_every_other_builtin_is_eligible() {
+        // The GPU Ray-Traced kernel has no zone tables.
         let mut spec = super::super::self_check_scene();
         for material in pleochroma::optics::materials::GemMaterial::built_in() {
             spec.material.name.clone_from(&material.name);
+            let planes: Vec<_> = spec.planes.iter().copied().map(Into::into).collect();
+            let resolved =
+                resolve_scene_material(&spec.material, &planes).expect("built-in resolves");
+            let expected =
+                pleochroma::renderer::whitted::renders_zones(&resolved).then_some(REASON_ZONED);
             assert_eq!(
                 whitted_ineligibility_reason(&spec, 0, 0, None, false),
-                None,
+                expected,
                 "{}",
                 material.name
             );
         }
+        spec.material = crate::scene::MaterialSpec::catalogue("Ametrine");
+        assert_eq!(
+            whitted_ineligibility_reason(&spec, 0, 0, None, false),
+            Some(REASON_ZONED)
+        );
+        spec.material = crate::scene::MaterialSpec::catalogue("Diamond");
+        assert_eq!(whitted_ineligibility_reason(&spec, 0, 0, None, false), None);
         assert_eq!(
             whitted_ineligibility_reason(&spec, GPU_MAX_TOOL_PRIMITIVES + 1, 0, None, false),
             Some(REASON_TOO_MANY_TOOLS)
@@ -115,11 +133,19 @@ mod tests {
         for name in ["Sapphire", "Peridot", "Ametrine"] {
             spec.material = crate::scene::MaterialSpec::catalogue(name);
             assert!(engine_ineligibility_reason(path, &spec, 0, 0, None, false).is_some());
+            let expected = (name == "Ametrine").then_some(REASON_ZONED);
             assert_eq!(
                 engine_ineligibility_reason(ray, &spec, 0, 0, None, false),
-                None
+                expected,
+                "{name}"
             );
         }
+        spec.material = crate::scene::MaterialSpec::catalogue("Ametrine");
+        assert_eq!(
+            engine_ineligibility_reason(ray, &spec, 0, 0, None, false),
+            Some(REASON_ZONED)
+        );
+        spec.material = crate::scene::MaterialSpec::catalogue("Sapphire");
         spec.hdr_id = Some(1);
         assert_eq!(
             engine_ineligibility_reason(ray, &spec, 0, 16, Some(2), false),

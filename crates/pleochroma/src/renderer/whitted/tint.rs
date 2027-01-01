@@ -213,16 +213,13 @@ pub fn bin_weights(environment: EnvironmentSource<'_>) -> [Vec3; ABSORPTION_BINS
     })
 }
 
-/// The optical depth per model unit of each bin for one mode's `bands`: the depth that
-/// transmits, through the face-up reference path, what the bin's 5 nm steps transmit
-/// together, weighted by how much each step is seen (illuminant times the summed CMFs).
-/// Matching the bin at that path rather than averaging its coefficient keeps a narrow band
-/// from darkening the whole bin.
-fn bin_depths(
+/// Per bin, how much its 5 nm steps are seen (illuminant times the summed CMFs) and how much
+/// of that the face-up reference path transmits for `bands`.
+pub(super) fn bin_sums(
     bands: &[AbsorptionBand],
     path_scale: f32,
     environment: EnvironmentSource<'_>,
-) -> [f32; ABSORPTION_BINS] {
+) -> ([f64; ABSORPTION_BINS], [f64; ABSORPTION_BINS]) {
     let mut seen = [0.0_f64; ABSORPTION_BINS];
     let mut transmitted = [0.0_f64; ABSORPTION_BINS];
     for step in 0_u16..=80 {
@@ -235,6 +232,20 @@ fn bin_depths(
         seen[bin] += weight;
         transmitted[bin] = weight.mul_add((-depth).exp(), transmitted[bin]);
     }
+    (seen, transmitted)
+}
+
+/// The optical depth per model unit of each bin for one mode's `bands`: the depth that
+/// transmits, through the face-up reference path, what the bin's 5 nm steps transmit
+/// together, weighted by how much each step is seen.
+/// Matching the bin at that path rather than averaging its coefficient keeps a narrow band
+/// from darkening the whole bin.
+fn bin_depths(
+    bands: &[AbsorptionBand],
+    path_scale: f32,
+    environment: EnvironmentSource<'_>,
+) -> [f32; ABSORPTION_BINS] {
+    let (seen, transmitted) = bin_sums(bands, path_scale, environment);
     std::array::from_fn(|bin| {
         if seen[bin] <= 0.0 {
             return 0.0;
@@ -243,14 +254,23 @@ fn bin_depths(
             // Opaque at the reference path already: opaque at every path.
             return OPAQUE_DEPTH;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "an f64 sum rounded to the f32 depth the tracer uses, once per scene"
-        )]
-        let depth =
-            (-(transmitted[bin] / seen[bin]).ln() / f64::from(MODEL_UNIT_FACE_UP_PATH)) as f32;
+        // An f64 sum rounded to the f32 depth the tracer uses, once per scene.
+        let depth = crate::cast::f64_to_f32(
+            -(transmitted[bin] / seen[bin]).ln() / f64::from(MODEL_UNIT_FACE_UP_PATH),
+        );
         depth.max(0.0)
     })
+}
+
+/// The unit optic axis the binned absorption measures `axial` along: the material's c axis, or
+/// `+Y` when that has no direction.
+pub fn optic_axis(material: &GemMaterial) -> Vec3 {
+    let normalized = material.c_axis.normalize_or_zero();
+    if normalized == Vec3::ZERO {
+        Vec3::Y
+    } else {
+        normalized
+    }
 }
 
 /// Resolves the material absorption shared by Ray-Traced paths and shadow photons.
@@ -259,7 +279,13 @@ pub fn binned_absorption_for(
     environment: EnvironmentSource<'_>,
 ) -> BinnedAbsorption {
     let bands = &material.absorption;
-    match &bands.beta_ray {
+    // The spectral tracers read `beta_ray` only on a biaxial host (`biaxial_delta_beta_alpha`);
+    // a stray third set on any other host is ignored here as well, so the tint and the stone agree.
+    let beta_ray = bands
+        .beta_ray
+        .as_ref()
+        .filter(|_| material.biaxial_delta_beta_alpha.is_some());
+    match beta_ray {
         // The three principal waves, each isotropic: the biaxial direction dependence is
         // left to the spectral renderer.
         Some(beta) => BinnedAbsorption::new(
@@ -268,20 +294,12 @@ pub fn binned_absorption_for(
             material.absorption_path_scale,
             environment,
         ),
-        None if bands.is_pleochroic => {
-            let normalized = material.c_axis.normalize_or_zero();
-            let axis = if normalized == Vec3::ZERO {
-                Vec3::Y
-            } else {
-                normalized
-            };
-            BinnedAbsorption::new(
-                &[&bands.o_ray, &bands.e_ray],
-                Some(axis),
-                material.absorption_path_scale,
-                environment,
-            )
-        }
+        None if bands.pleochroic() => BinnedAbsorption::new(
+            &[&bands.o_ray, &bands.e_ray],
+            Some(optic_axis(material)),
+            material.absorption_path_scale,
+            environment,
+        ),
         None => BinnedAbsorption::new(
             &[&bands.o_ray],
             None,
@@ -290,3 +308,6 @@ pub fn binned_absorption_for(
         ),
     }
 }
+
+#[cfg(test)]
+mod tests;

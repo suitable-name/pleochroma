@@ -22,7 +22,8 @@
 //! # A solve Worker that keeps failing
 //!
 //! A timeout, a crash or a missing Worker is not the design's answer, so it is not cached,
-//! and the Render tab starts a solve whenever the design has none. To keep that from
+//! and the Render tab asks for one whenever the design has none (with Auto-solve Off for its
+//! own drawing, see `view_solve`). To keep that from
 //! repeating forever, such failures are counted per design generation: the renderer is told
 //! to retry after a growing pause ([`RETRY_DELAYS`]), and after [`MAX_SOLVE_ATTEMPTS`]
 //! failures the failure becomes the generation's answer ([`gave_up`]) until the design
@@ -35,6 +36,7 @@ use super::{
 };
 use crate::AppModel;
 use pleochroma::geometry::{GpuFacetPlane, meet_solver::SolvedTier};
+use pleochroma_cut_core::Design;
 use pleochroma_editor::solve_policy::{
     AUTO_SOLVE_DEBOUNCE, SOLVING_TICK_INTERVAL, SolveCostEstimate, auto_solve_off_note,
     should_schedule_auto_solve, should_solve_synchronously_for, solving_banner,
@@ -67,6 +69,8 @@ struct InFlight {
     generation: u64,
     started: Duration,
     tier_count: usize,
+    /// The design the solve was dispatched for: its tier ids tag the stale rows' readings.
+    design: Option<Design>,
     waiters: Vec<Waiter>,
 }
 
@@ -157,7 +161,7 @@ pub fn forget_failures() {
 
 /// Counts a solve that failed for want of a working Worker; the pause before the renderer
 /// may try again, or `None` when it has now failed [`MAX_SOLVE_ATTEMPTS`] times.
-fn count_failure(generation: u64, message: &str) -> Option<Duration> {
+pub(super) fn count_failure(generation: u64, message: &str) -> Option<Duration> {
     RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         let attempts = match rt.failures {
@@ -294,10 +298,18 @@ fn dispatch(ctx: &Ctx, waiter: Option<Waiter>) {
         }
         let mut waiters = rt.in_flight.take().map_or_default(|old| old.waiters);
         waiters.extend(waiter);
+        let design = ctx
+            .state
+            .borrow()
+            .design
+            .as_ref()
+            .filter(|design| design.session.current_generation() == snap.generation)
+            .map(|design| design.session.design.clone());
         rt.in_flight = Some(InFlight {
             generation: snap.generation,
             started: coalesce_now(),
             tier_count: snap.tier_count,
+            design,
             waiters,
         });
         false
@@ -365,7 +377,7 @@ fn solve_in_worker(ctx: &Ctx, generation: u64) {
     let future = pool.solve().solve(toml, SolveRequest::Solve);
     start_ticker(ctx);
     let ctx = ctx.clone();
-    wasm_bindgen_futures::spawn_local(async move {
+    crate::platform::spawn_local(async move {
         let result = future.await;
         let started = RUNTIME.with(|rt| {
             rt.borrow()
@@ -409,7 +421,7 @@ fn start_ticker(ctx: &Ctx) {
 /// The job for `generation` ended because the design changed first: its waiters move
 /// to a solve of the current generation.
 fn redispatch_stale(ctx: &Ctx, generation: u64) {
-    let waiters = take_in_flight(generation);
+    let (waiters, _design) = take_in_flight(generation);
     if waiters.is_empty() {
         push_status(ctx);
         return;
@@ -419,8 +431,9 @@ fn redispatch_stale(ctx: &Ctx, generation: u64) {
     }
 }
 
-/// Removes the in-flight job for `generation`, returning its waiters.
-fn take_in_flight(generation: u64) -> Vec<Waiter> {
+/// Removes the in-flight job for `generation`, returning its waiters and the design it was
+/// dispatched for.
+fn take_in_flight(generation: u64) -> (Vec<Waiter>, Option<Design>) {
     RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         if rt
@@ -429,9 +442,11 @@ fn take_in_flight(generation: u64) -> Vec<Waiter> {
             .is_some_and(|f| f.generation == generation)
         {
             rt.ticker.stop();
-            rt.in_flight.take().map_or_default(|f| f.waiters)
+            rt.in_flight
+                .take()
+                .map_or_else(|| (Vec::new(), None), |f| (f.waiters, f.design))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         }
     })
 }
@@ -442,9 +457,42 @@ fn push_status(ctx: &Ctx) {
     }
 }
 
+/// Hands a solve's readings on: the tier table keeps them for its stale rows (tagged with
+/// the solved design's tier ids) and the Baseline's figures are scored from them when the
+/// design is still the one solved.
+fn after_solve(
+    ctx: &Ctx,
+    generation: u64,
+    answer: &Result<Vec<SolvedTier>, String>,
+    solve_design: Option<&Design>,
+) {
+    let current_design = match answer {
+        Ok(_) => ctx
+            .state
+            .borrow()
+            .design
+            .as_ref()
+            .filter(|design| design.session.current_generation() == generation)
+            .map(|design| design.session.design.clone()),
+        Err(_) => None,
+    };
+    let Ok(tiers) = answer else {
+        return;
+    };
+    solve_design.or(current_design.as_ref()).map_or_else(
+        crate::editor::table::forget_solve,
+        |design| {
+            crate::editor::table::record_solve(design, tiers);
+        },
+    );
+    if let Some(design) = current_design {
+        crate::editor::baseline::figures::solved(&design, tiers, generation);
+    }
+}
+
 /// A job ended: install its outcome, tell the waiters and the renderer.
 fn finish(ctx: &Ctx, generation: u64, result: Result<SolveResponse, SolveError>, took: Duration) {
-    let waiters = take_in_flight(generation);
+    let (waiters, solve_design) = take_in_flight(generation);
     if result.is_ok() {
         RUNTIME.with(|rt| rt.borrow_mut().failures = None);
     }
@@ -462,8 +510,10 @@ fn finish(ctx: &Ctx, generation: u64, result: Result<SolveResponse, SolveError>,
             Err(message)
         }
         Ok(SolveResponse::Cancelled) => Err("The solve was cancelled.".to_string()),
-        // Answers to requests that are not sent from here (Optimize, Retarget, Deep Solve;
-        // the metrics and tilt jobs go to the analysis Worker).
+        // Answers to requests that are not sent from here (Optimize, Retarget, Deep Solve,
+        // the angle sweeps, the figures jobs and the Rough Planner jobs; the metrics and tilt
+        // jobs go to the analysis Worker, the figures jobs to the figures Worker, the planner
+        // jobs to the planner Worker).
         Ok(
             SolveResponse::Optimized(_)
             | SolveResponse::AnalysisFailed { .. }
@@ -471,7 +521,16 @@ fn finish(ctx: &Ctx, generation: u64, result: Result<SolveResponse, SolveError>,
             | SolveResponse::Metrics(_)
             | SolveResponse::TiltCurves(_)
             | SolveResponse::BodyColor(_)
-            | SolveResponse::DeepSolved(_),
+            | SolveResponse::DeepSolved(_)
+            | SolveResponse::AngleSwept(_)
+            | SolveResponse::TwoTierSwept(_)
+            | SolveResponse::DesignScored(_)
+            | SolveResponse::TableUpMeasured(_)
+            | SolveResponse::PatternMeasured(_)
+            | SolveResponse::PatternColors(_)
+            | SolveResponse::ExploreSensed(_)
+            | SolveResponse::ExploredPaths(_)
+            | SolveResponse::RoughPlanner(_),
         ) => Err("The solve worker answered a different request.".to_string()),
         // Replaced by a newer request, or cancelled with the Worker that ran it: not a
         // failure, and whoever cancelled it starts what they want next.
@@ -494,6 +553,7 @@ fn finish(ctx: &Ctx, generation: u64, result: Result<SolveResponse, SolveError>,
             Err(message)
         }
     };
+    after_solve(ctx, generation, &answer, solve_design.as_ref());
     push_status(ctx);
     notify_listener(ctx);
     let current = ctx.state.borrow().generation() == Some(generation);
@@ -523,6 +583,39 @@ fn finish(ctx: &Ctx, generation: u64, result: Result<SolveResponse, SolveError>,
     crate::editor::guide::check_progress(ctx);
 }
 
+/// Whether the design as it is now is small enough to solve on the page.
+pub(super) fn solves_on_page(ctx: &Ctx) -> bool {
+    snapshot(ctx).is_some_and(|snapshot| snapshot.sync)
+}
+
+/// The [`SolveState`] a finished solve of `generation` leaves behind.
+pub(super) fn state_of(generation: u64, outcome: SolveOutcome, took: Duration) -> SolveState {
+    let SolveOutcome {
+        solved,
+        error,
+        status_text,
+        status_is_problem,
+        planes,
+        warnings,
+        ..
+    } = outcome;
+    match solved {
+        Some(solved) => SolveState::Solved {
+            generation,
+            tiers: to_solved_tiers(&solved),
+            status: status_text,
+            problem: status_is_problem,
+            took,
+            planes: planes.into_iter().map(GpuFacetPlane::from).collect(),
+            warnings,
+        },
+        None => SolveState::Failed {
+            generation,
+            message: error.unwrap_or(status_text),
+        },
+    }
+}
+
 /// Stores a finished solve in [`SolveState`], stamped with `generation`.
 fn install(
     ctx: &Ctx,
@@ -530,39 +623,14 @@ fn install(
     outcome: SolveOutcome,
     took: Duration,
 ) -> Result<Vec<SolvedTier>, String> {
-    let SolveOutcome {
-        solved,
-        error,
-        status_text,
-        status_is_problem,
-        planes,
-        too_many_planes,
-        warnings,
-        ..
-    } = outcome;
-    let answer = {
-        let mut app = ctx.state.borrow_mut();
-        if let Some(solved) = solved {
-            let tiers = to_solved_tiers(&solved);
-            app.solve = SolveState::Solved {
-                generation,
-                tiers: tiers.clone(),
-                status: status_text,
-                problem: status_is_problem,
-                took,
-                planes: planes.into_iter().map(GpuFacetPlane::from).collect(),
-                warnings,
-            };
-            Ok(tiers)
-        } else {
-            let message = error.unwrap_or(status_text);
-            app.solve = SolveState::Failed {
-                generation,
-                message: message.clone(),
-            };
-            Err(message)
-        }
+    let too_many_planes = outcome.too_many_planes;
+    let state = state_of(generation, outcome, took);
+    let answer = match &state {
+        SolveState::Solved { tiers, .. } => Ok(tiers.clone()),
+        SolveState::Failed { message, .. } => Err(message.clone()),
+        SolveState::NotSolved => Err("The design is not solved.".to_string()),
     };
+    ctx.state.borrow_mut().solve = state;
     if too_many_planes {
         // The Worker already confirmed the cap (`too_many_planes_message` is `Some`);
         // this re-check fails at the plane count, before any solving.
@@ -584,16 +652,19 @@ fn install(
 /// page is always small enough. Otherwise the status strip says auto-solve is off for this
 /// design.
 ///
-/// A budget of zero (the dock's "Auto-solve: Off") turns all of it off: an edited design
-/// then stays "stale" until Solve is pressed.
+/// A budget of zero (the dock's "Auto-solve: Off") turns it off for edits: an edited design
+/// then stays "stale" until Solve is pressed. A design just opened (New, Open, a template, a
+/// library entry, a restore) is still solved once, as on the desktop.
 pub fn auto_solve(ctx: &Ctx) {
-    let (needs, budget_ms) = {
-        let app = ctx.state.borrow();
+    let (needs, opened, budget_ms) = {
+        let mut app = ctx.state.borrow_mut();
+        let opened = app.design.is_some() && std::mem::take(&mut app.open_solve_due);
         (
             app.design
                 .as_ref()
                 .is_some_and(|d| !d.session.design.tiers.is_empty())
                 && app.current_solved().is_none(),
+            opened,
             app.auto_solve_budget_ms,
         )
     };
@@ -604,6 +675,10 @@ pub fn auto_solve(ctx: &Ctx) {
     }
     if !enabled {
         RUNTIME.with(|rt| rt.borrow().debounce.stop());
+        if opened {
+            dispatch(ctx, None);
+            return;
+        }
         push_status(ctx);
         if let Some(ui) = ctx.ui.upgrade() {
             ui.global::<AppModel>()
@@ -612,12 +687,13 @@ pub fn auto_solve(ctx: &Ctx) {
         return;
     }
     let last = last_solve_time(ctx);
+    let budget = Duration::from_millis(u64::from(budget_ms));
     let sync = snapshot(ctx).is_some_and(|s| s.sync);
-    if !sync && !should_schedule_auto_solve(last, Duration::from_millis(u64::from(budget_ms))) {
+    if !sync && !should_schedule_auto_solve(last, budget) {
         push_status(ctx);
         if let (Some(ui), Some(last)) = (ctx.ui.upgrade(), last) {
             ui.global::<AppModel>()
-                .set_solve_status(auto_solve_off_note(last).into());
+                .set_solve_status(auto_solve_off_note(last, budget).into());
         }
         return;
     }

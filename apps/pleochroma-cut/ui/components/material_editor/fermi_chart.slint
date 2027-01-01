@@ -107,42 +107,6 @@ export component FermiChart inherits Rectangle {
         width: root.col_w;
         height: root.plot_h + root.caption_h;
 
-        // Slint has no `for ... : if ...`: every level is placed, only this column's shown.
-        for lv in root.levels : Rectangle {
-            visible: lv.column == i;
-            y: root.y_of(lv.ev) - 7px;
-            height: 14px;
-            Text {
-                y: 0px;
-                width: parent.width;
-                height: 8px;
-                text: lv.label;
-                font-size: 8px;
-                color: lv.estimated ? Theme.text-muted : Theme.text-secondary;
-                horizontal-alignment: center;
-                vertical-alignment: bottom;
-                overflow: elide;
-            }
-            if !lv.estimated : Rectangle {
-                x: (parent.width - 36px) / 2;
-                y: 9px;
-                width: 36px;
-                height: 2px;
-                background: Theme.text-primary;
-            }
-            if lv.estimated : HorizontalLayout {
-                x: (parent.width - 36px) / 2;
-                y: 9px;
-                width: 36px;
-                height: 2px;
-                spacing: 4px;
-                for dash in 3 : Rectangle {
-                    background: Theme.text-muted;
-                    opacity: 0.7;
-                }
-            }
-        }
-
         Text {
             y: root.plot_h + 2px;
             width: parent.width;
@@ -164,6 +128,43 @@ export component FermiChart inherits Rectangle {
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
+        }
+    }
+
+    // Every level once, placed in the column it names.
+    for lv in root.levels : Rectangle {
+        x: root.axis_w + root.col_w * lv.column;
+        y: root.y_of(lv.ev) - 7px;
+        width: root.col_w;
+        height: 14px;
+        Text {
+            y: 0px;
+            width: parent.width;
+            height: 8px;
+            text: lv.label;
+            font-size: 8px;
+            color: lv.estimated ? Theme.text-muted : Theme.text-secondary;
+            horizontal-alignment: center;
+            vertical-alignment: bottom;
+            overflow: elide;
+        }
+        if !lv.estimated : solid := Rectangle {
+            x: (parent.width - 36px) / 2;
+            y: 9px;
+            width: 36px;
+            height: 2px;
+            background: Theme.text-primary;
+        }
+        if lv.estimated : HorizontalLayout {
+            x: (parent.width - 36px) / 2;
+            y: 9px;
+            width: 36px;
+            height: 2px;
+            spacing: 4px;
+            for dash in 3 : piece := Rectangle {
+                background: Theme.text-muted;
+                opacity: 0.7;
+            }
         }
     }
 

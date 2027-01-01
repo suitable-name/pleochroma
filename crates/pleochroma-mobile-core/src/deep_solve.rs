@@ -44,7 +44,7 @@ pub struct DeepSolveResult {
 pub fn fingerprint(state: &AppState) -> Result<InputFingerprint, String> {
     let text = design_to_string(
         &state.session.design,
-        state.document.printed_proportions.as_ref(),
+        state.session.printed_proportions().as_ref(),
         &DesignExtras::default(),
     )
     .map_err(|error| error.to_string())?;
@@ -67,6 +67,10 @@ pub fn hold_result(state: &AppState) -> Option<OperationToken> {
 /// Re-stamps the held Deep Solve result to the design as it is now (new generation and
 /// fingerprint), so it stays current and can still be pinned. Returns whether it did.
 pub fn keep_current(state: &mut AppState, held: Option<&OperationToken>) -> bool {
+    // The verdict compares with the printed proportions, so it is not carried over their change.
+    if state.session.printed_proportions_just_changed() {
+        return false;
+    }
     let (Some(held), Ok(inputs)) = (held, fingerprint(state)) else {
         return false;
     };
@@ -84,7 +88,7 @@ impl DeepSolveJob {
     pub fn capture(state: &mut AppState) -> Result<Self, String> {
         let (available, hint) = pleochroma_editor::deep_solve::availability(
             &state.session.design,
-            state.document.printed_proportions.as_ref(),
+            state.session.printed_proportions().as_ref(),
         );
         if !available {
             return Err(hint);
@@ -100,8 +104,8 @@ impl DeepSolveJob {
             token,
             design: state.session.design.clone(),
             targets: state
-                .document
-                .printed_proportions
+                .session
+                .printed_proportions()
                 .ok_or_else(|| "Missing printed targets".to_owned())?,
             policy: state.render.compute_policy(),
         })
@@ -207,7 +211,10 @@ pub fn pin(
 mod tests {
     use super::*;
     use crate::{operations::OperationPhase, platform_mock::MockPlatform};
-    use pleochroma::geometry::meet_solver::MeetConstraint;
+    use pleochroma::{
+        geometry::meet_solver::{MeetConstraint, VerificationScore, VerificationScores},
+        observation::{Observation, ObservationCoverage, ObservationStatus},
+    };
     use pleochroma_cut_core::{design::ConcaveTier, templates::TEMPLATES};
     use pleochroma_editor::EditorSession;
 
@@ -227,7 +234,7 @@ mod tests {
             template.fresh_spec(template.default_material_selection()),
             1,
         );
-        state.document.printed_proportions = targets;
+        state.session.seed_printed_proportions(targets);
         state
     }
 
@@ -238,6 +245,15 @@ mod tests {
         let mut state = state_with(Some(printed()));
         state.session.design.tiers[0].constraint = MeetConstraint::MeetExisting;
         state
+    }
+
+    /// A fully measured score: one proportion sample and one mast, both complete.
+    fn measured_score(value: f64) -> VerificationScore {
+        let measured = ObservationCoverage::new(ObservationStatus::Measured, 1, 1);
+        VerificationScore {
+            proportions: Observation::new(Some(value), measured),
+            masts: measured,
+        }
     }
 
     /// A completed operation of the current inputs, as the worker's answer would leave it.
@@ -257,6 +273,11 @@ mod tests {
             solved: Vec::new(),
             baseline: Vec::new(),
             report: VerifiedSolveReport {
+                scores: VerificationScores {
+                    initial: measured_score(0.2),
+                    calibrated: measured_score(0.1),
+                    final_score: measured_score(0.01),
+                },
                 initial_score: 0.2,
                 score_after_calibration: 0.1,
                 final_score: 0.01,
@@ -336,14 +357,14 @@ mod tests {
         let first = fingerprint(&state).expect("encodes");
         assert_eq!(first, fingerprint(&state).expect("encodes"));
 
-        state.document.printed_proportions = Some(ExternalProportions {
+        state.session.seed_printed_proportions(Some(ExternalProportions {
             vol_w3: Some(0.7),
             ..printed()
-        });
+        }));
         let other_targets = fingerprint(&state).expect("encodes");
         assert_ne!(first, other_targets);
 
-        state.document.printed_proportions = Some(printed());
+        state.session.seed_printed_proportions(Some(printed()));
         state.session.design.tiers[0].angle_deg += 1.0;
         assert_ne!(first, fingerprint(&state).expect("encodes"));
     }
@@ -510,6 +531,35 @@ mod tests {
         state.operations.invalidate_after_edit(generation);
         assert!(!applicable(&state, &result));
         assert!(pin(&mut state, &result, 0, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn an_undo_over_the_figures_does_not_renew_a_verdict_on_the_phone() {
+        let mut state = adopted_state();
+        deep_result(&mut state);
+        let held = hold_result(&state);
+        assert!(held.is_some());
+        state
+            .session
+            .set_printed_proportions(Some(ExternalProportions {
+                lw: Some(1.2),
+                ..printed()
+            }))
+            .expect("applies")
+            .expect("a step");
+        assert!(!keep_current(&mut state, held.as_ref()));
+
+        let mut state = adopted_state();
+        deep_result(&mut state);
+        let held = hold_result(&state);
+        let mut effects = state.session.design.render_effects;
+        effects.inclusion_sigma_s = 0.4;
+        state
+            .session
+            .apply(pleochroma_cut_core::Edit::SetRenderEffects { effects })
+            .expect("applies");
+        assert!(keep_current(&mut state, held.as_ref()));
+        assert!(!keep_current(&mut state, None));
     }
 
     #[test]

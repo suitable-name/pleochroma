@@ -1,16 +1,16 @@
 // GPU struct-layout self-test kernels, driven by `renderer::gpu::layout_check`'s
-// `run_facet_plane`, `run_camera_params`, `run_ray` and `run_hit_record`. Not physics kernels.
+// `run_facet_plane`, `run_camera_params`, `run_ray` and `run_facet_finish`. Not physics kernels.
 //
 // Same mechanism as `layout_echo.wgsl`: every named field is echoed to an output buffer, and
 // `layout_check` compares the raw bytes (padding included) with the `#[repr(C)]` offsets in
 // `renderer::buffers`.
 //
-// The four structs have their own bind-group slots and entry points in one module. Each entry
+// The structs have their own bind-group slots and entry points in one module. Each entry
 // point touches only its own pair of globals.
 //
 // `build.rs` prepends the declarations: `FacetPlane` and `GpuCameraParams` from
-// `transport_bounce/02_scene_bindings.wgsl`, `GpuRay` and `GpuHitRecord` from
-// `intersect_polyhedron.wgsl`.
+// `transport_bounce/02_scene_bindings.wgsl`, `GpuRay` as the megakernel's `RayGen` of
+// `transport_bounce/07_camera_and_mode_selection.wgsl`.
 
 @group(0) @binding(0) var<storage, read> in_plane: FacetPlane;
 @group(0) @binding(1) var<storage, read_write> out_plane: FacetPlane;
@@ -20,9 +20,6 @@
 
 @group(0) @binding(4) var<storage, read> in_ray: GpuRay;
 @group(0) @binding(5) var<storage, read_write> out_ray: GpuRay;
-
-@group(0) @binding(6) var<storage, read> in_hit: GpuHitRecord;
-@group(0) @binding(7) var<storage, read_write> out_hit: GpuHitRecord;
 
 @compute @workgroup_size(1)
 fn echo_plane() {
@@ -46,14 +43,6 @@ fn echo_camera() {
 fn echo_ray() {
     out_ray.origin = in_ray.origin;
     out_ray.dir = in_ray.dir;
-}
-
-@compute @workgroup_size(1)
-fn echo_hit() {
-    out_hit.t = in_hit.t;
-    out_hit.facet_idx = in_hit.facet_idx;
-    out_hit.hit = in_hit.hit;
-    out_hit.normal = in_hit.normal;
 }
 
 // Frosted girdle finish: the `array<u32>` upload of `renderer::buffers::facet_finish`. It is

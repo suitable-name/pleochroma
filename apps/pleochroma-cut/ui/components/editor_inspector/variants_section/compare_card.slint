@@ -1,0 +1,120 @@
+import { ComboBox } from "std-widgets.slint";
+import { Theme } from "../../../theme.slint";
+import { VariantsModel } from "../../../models/variants.slint";
+import { KitSection, KitCard, KitButton } from "../../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A drop-down of the designs that can be compared, with a tooltip. The standard drop-down has
+// none, so it sits in a rectangle of the drop-down's height.
+component CompareChoice inherits Rectangle {
+    in property <string> hint;
+    // What a screen reader says ("First design to compare").
+    in property <string> reader_label;
+    in property <bool> enabled: true;
+    in-out property <int> index;
+
+    // Fixed: sizing it from the drop-down while the drop-down takes its size from here is a loop
+    // that left the two drop-downs of "Compare Two Designs" half their height.
+    height: 32px;
+
+    choice_combo := ComboBox {
+        width: root.width;
+        height: root.height;
+        enabled: root.enabled;
+        model: VariantsModel.choices;
+        current-index <=> root.index;
+        accessible-label: root.reader_label;
+        accessible-description: root.hint;
+    }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// The card that compares two designs as pictures or as text.
+export component VariantsCompareCard inherits KitCard {
+    // The view allows saving, renaming and deleting.
+    in property <bool> can_edit;
+    // The Advanced controls show.
+    in property <bool> advanced;
+    // The text comparison held the keyboard when it went: "Compare Text" takes it back.
+    in-out property <bool> text_held;
+
+    property <bool> can_compare: root.can_edit
+        && VariantsModel.choices.length >= 2
+        && VariantsModel.compare_first >= 0
+        && VariantsModel.compare_second >= 0
+        && VariantsModel.compare_first != VariantsModel.compare_second;
+
+    height: compare_column.preferred-height;
+
+    compare_column := VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        KitSection { label: "COMPARE TWO DESIGNS"; }
+        HorizontalLayout {
+            spacing: 6px;
+            compare-choice-l579 := CompareChoice {
+                horizontal-stretch: 1;
+                enabled: root.can_edit;
+                hint: "The first design to compare. It is shown on the left in a picture comparison.";
+                reader_label: "First Design to Compare";
+                index <=> VariantsModel.compare_first;
+            }
+            Text {
+                text: "and";
+                font-size: 11px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+            compare-choice-l592 := CompareChoice {
+                horizontal-stretch: 1;
+                enabled: root.can_edit;
+                hint: "The second design to compare. It is shown on the right in a picture comparison.";
+                reader_label: "Second Design to Compare";
+                index <=> VariantsModel.compare_second;
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            KitButton {
+                text: "Compare Pictures";
+                h: 30px;
+                hint: root.can_compare
+                    ? "Open the compare window with the two designs side\nby side. It only looks: nothing is changed."
+                    : "Choose two different designs above to compare them.";
+                enabled: root.can_compare;
+                clicked => { VariantsModel.compare_pictures(); }
+            }
+            if root.advanced: compare_text_button := KitButton {
+                // Back from the comparison with the keyboard: an open form's
+                // field takes it itself.
+                init => {
+                    if root.text_held {
+                        root.text_held = false;
+                        if root.can_compare && VariantsModel.form_mode == 0 { self.focus(); }
+                    }
+                }
+                text: "Compare Text";
+                h: 30px;
+                hint: root.can_compare
+                    ? "Show the cutting instructions of the two designs line\nby line, with the lines only one of them has marked."
+                    : "Choose two different designs above to compare them.";
+                enabled: root.can_compare;
+                clicked => { VariantsModel.compare_text(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if VariantsModel.choices.length < 2: Text {
+            text: "Save a variant first. Then you can compare it with the design as it is now.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+        if VariantsModel.choices.length >= 2 && VariantsModel.compare_first == VariantsModel.compare_second: Text {
+            text: "Choose two different designs to compare.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+}

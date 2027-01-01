@@ -1,0 +1,166 @@
+import { CheckBox, ComboBox, Slider } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { InspectorModel } from "inspector_model.slint";
+import { FieldLabel } from "inspector_widgets.slint";
+import { SurfaceModel } from "surface_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The Tier tab's Surface Finish: how well the loaded tier is polished, or how coarsely it is
+// ground, and the same for one facet of it. Shown only for a saved tier, in Advanced
+// (`TierFormTab` instantiates it). Everything applies at once as one undo step (the sliders
+// apply when let go). The grades come from `pleochroma_editor::surface_finish::grade_labels`;
+// Custom opens the values below the combo.
+//
+// The scratch direction is not set here: it comes from the Faceting Machine preference. Custom
+// Angle fixes one direction for this tier; No Sweep gives the stone no motion across the lap.
+export component SurfaceFinishSection inherits VerticalLayout {
+    // `false` while the worked-example guide locks the Tier tab.
+    in property <bool> unlocked: true;
+
+    property <bool> editable: root.unlocked;
+
+    spacing: 4px;
+
+    Rectangle {
+        height: finish_lbl.preferred-height;
+        Tooltip { TooltipText { text: @markdown("How well this tier is polished, or how coarsely it is ground. A polish\nscatters a little light as a soft halo, stretched across the scratches\nthe lap leaves. A ground finish scatters light like frost. The renders\nshow it, and it is saved in the design file. The direction of the\nscratches comes from the Faceting Machine in the Preferences."); } }
+        finish_lbl := FieldLabel { x: 0px; text: "Surface Finish"; }
+    }
+    ComboBox {
+        enabled: root.editable;
+        model: SurfaceModel.grade-names;
+        current-index <=> SurfaceModel.tier-grade;
+        accessible-label: "Surface Finish Grade of This Tier";
+        selected(val) => { SurfaceModel.grade-chosen(InspectorModel.loaded-tier-index, SurfaceModel.tier-grade); }
+    }
+    if SurfaceModel.summary != "": Text {
+        text: SurfaceModel.summary;
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+
+    // Custom: the roughness and the anisotropy of the polish.
+    if SurfaceModel.is-custom: VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            alignment: space-between;
+            Rectangle {
+                height: rq_lbl.preferred-height;
+                Tooltip { TooltipText { text: @markdown("The roughness of the polish in nanometers (the RMS height of\nthe surface). 1 is a mirror polish, 25 a rough pre-polish."); } }
+                rq_lbl := FieldLabel { x: 0px; text: "Roughness (nm)"; }
+            }
+            Text { text: Math.round(SurfaceModel.custom-rq * 10) / 10 + " nm"; font-size: 10px; font-weight: 700; color: Theme.accent-cyan; }
+        }
+        Slider {
+            enabled: root.editable;
+            minimum: 0.0;
+            maximum: 100.0;
+            accessible-label: "Custom Roughness in Nanometers";
+            value <=> SurfaceModel.custom-rq;
+            released(val) => { SurfaceModel.controls-changed(InspectorModel.loaded-tier-index); }
+        }
+        HorizontalLayout {
+            alignment: space-between;
+            Rectangle {
+                height: an_lbl.preferred-height;
+                Tooltip { TooltipText { text: @markdown("How much rougher the surface is across the scratches\nthan along them. 1 is round, with no preferred\ndirection; 4 is a pre-polish with clear scratches."); } }
+                an_lbl := FieldLabel { x: 0px; text: "Anisotropy"; }
+            }
+            Text { text: "" + Math.round(SurfaceModel.custom-aniso * 10) / 10; font-size: 10px; font-weight: 700; color: Theme.accent-cyan; }
+        }
+        Slider {
+            enabled: root.editable;
+            minimum: 1.0;
+            maximum: 15.0;
+            accessible-label: "Custom Anisotropy";
+            value <=> SurfaceModel.custom-aniso;
+            released(val) => { SurfaceModel.controls-changed(InspectorModel.loaded-tier-index); }
+        }
+    }
+
+    // The scratch direction of this tier (a polish or a Custom finish; a ground finish is round).
+    if SurfaceModel.directional: VerticalLayout {
+        spacing: 2px;
+        CheckBox {
+            enabled: root.editable;
+            text: "Custom Angle";
+            checked <=> SurfaceModel.use-angle;
+            accessible-label: "Custom Scratch Angle";
+            accessible-description: "Fix the direction of the scratches on this tier instead of taking it from the Faceting Machine.";
+            toggled => { SurfaceModel.controls-changed(InspectorModel.loaded-tier-index); }
+        }
+        if SurfaceModel.use-angle: VerticalLayout {
+            spacing: 2px;
+            HorizontalLayout {
+                alignment: space-between;
+                Rectangle {
+                    height: ang_lbl.preferred-height;
+                    Tooltip { TooltipText { text: @markdown("The direction of the scratches in degrees from the line\nparallel to the girdle, measured around the facet's normal."); } }
+                    ang_lbl := FieldLabel { x: 0px; text: "Angle"; }
+                }
+                Text { text: Math.round(SurfaceModel.angle-deg) + "°"; font-size: 10px; font-weight: 700; color: Theme.accent-cyan; }
+            }
+            Slider {
+                enabled: root.editable;
+                minimum: 0.0;
+                maximum: 179.0;
+                accessible-label: "Scratch Angle in Degrees";
+                value <=> SurfaceModel.angle-deg;
+                released(val) => { SurfaceModel.controls-changed(InspectorModel.loaded-tier-index); }
+            }
+        }
+        CheckBox {
+            enabled: root.editable;
+            text: "No Sweep";
+            checked <=> SurfaceModel.no-sweep;
+            accessible-label: "No Sweep";
+            accessible-description: "Give the scratches one direction, as if the stone was held still on the lap, instead of the fan the sweep across the lap gives.";
+            toggled => { SurfaceModel.controls-changed(InspectorModel.loaded-tier-index); }
+        }
+    }
+
+    // One facet of the tier with a finish of its own.
+    if SurfaceModel.facet-labels.length > 0: VerticalLayout {
+        spacing: 2px;
+        Rectangle {
+            height: facet_lbl.preferred-height;
+            Tooltip { TooltipText { text: @markdown("Give a single facet of this tier a finish of its\nown. Follow Tier takes the tier's finish again."); } }
+            facet_lbl := FieldLabel { x: 0px; text: "Finish of One Facet"; }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            ComboBox {
+                enabled: root.editable;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                model: SurfaceModel.facet-labels;
+                current-index <=> SurfaceModel.facet-pick;
+                accessible-label: "Facet to Finish";
+                selected(val) => { SurfaceModel.facet-picked(InspectorModel.loaded-tier-index, SurfaceModel.facet-pick); }
+            }
+            ComboBox {
+                enabled: root.editable;
+                horizontal-stretch: 2;
+                min-width: 0px;
+                model: SurfaceModel.facet-option-names;
+                current-index <=> SurfaceModel.facet-option;
+                accessible-label: "Finish of the Chosen Facet";
+                selected(val) => {
+                    SurfaceModel.facet-option-chosen(InspectorModel.loaded-tier-index, SurfaceModel.facet-positions[SurfaceModel.facet-pick], SurfaceModel.facet-option);
+                }
+            }
+        }
+    }
+
+    // The view aid: a dot on each finished facet, tinted by its grade, and a scratch tick on
+    // polished facets. Not saved with the design.
+    CheckBox {
+        text: "Show Surface Finish";
+        checked <=> SurfaceModel.show-overlay;
+        accessible-label: "Show Surface Finish";
+        accessible-description: "Tint each facet by its grade and draw the direction of its scratches over the stone.";
+        toggled => { SurfaceModel.overlay-changed(); }
+    }
+}

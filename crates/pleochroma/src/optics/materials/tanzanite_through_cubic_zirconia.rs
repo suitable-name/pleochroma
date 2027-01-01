@@ -132,7 +132,7 @@ impl GemMaterial {
                 // does not reach the stone. Only G. R. Rossman can close it; see
                 // `docs/chromophores/primary-2026-10/data/tanzanite/NOTES.md`.
                 // Calibration record: docs/chromophores/calibration-records.md#tanzanite-grr-2292-normalisation
-                // Concentration: the crystal's own (about 0.6 wt% V2O3, a top-colour blue) over
+                // Concentration: the crystal's own (about 0.6 wt% V2O3, a top-color blue) over
                 // the face-up path of a 7 mm stone. V3+ bands at ~540 and ~600 nm in all rays,
                 // an NIR band at 740-770 nm (beta, gamma), UV edges. Alpha is the darkest and
                 // most purplish ray, gamma the lightest.

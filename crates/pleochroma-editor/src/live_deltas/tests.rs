@@ -1,9 +1,8 @@
 use super::*;
 use crate::{
-    metric_deltas::{BRILLIANCE_NOISE_POINTS, TILT_NOISE_POINTS},
-    sweep::TiltAverages,
+    figure_change::signed,
+    metric_deltas::test_support::{standard_shares, tilt},
 };
-use pleochroma::color::metrics::AsetAreaShares;
 
 fn metrics() -> RowMetrics {
     RowMetrics {
@@ -15,16 +14,15 @@ fn metrics() -> RowMetrics {
         yield_pct: Some(40.0),
         warning_count: 0,
         has_girdle: true,
+        active_energy: None,
+        budget: None,
+        appearance: None,
+        ladder: None,
+        fire_unpaired_pct: None,
+        fire_spread_deg: None,
+        rock_difference: None,
         tilt: None,
         aset: None,
-    }
-}
-
-fn tilt(brilliance: f32) -> TiltAverages {
-    TiltAverages {
-        brilliance_pct: brilliance,
-        windowing_pct: 50.0,
-        extinction_pct: 20.0,
     }
 }
 
@@ -47,11 +45,11 @@ fn identical_metrics_are_all_the_same() {
 #[test]
 fn a_change_under_each_threshold_is_the_same() {
     let mut now = metrics();
-    now.brilliance_pct += BRILLIANCE_NOISE_POINTS - 0.5;
-    now.windowing_pct -= 1.5;
-    now.extinction_pct += 1.5;
-    now.scintillation_pct += 2.5;
-    now.fire_index += 0.4;
+    now.brilliance_pct += 5.5;
+    now.windowing_pct -= 5.5;
+    now.extinction_pct += 6.9;
+    now.scintillation_pct += 5.0;
+    now.fire_index += 4.4;
     now.yield_pct = Some(YIELD_NOISE_POINTS.mul_add(0.5, 40.0));
     let rows = figure_deltas(&metrics(), &now);
     for figure in [
@@ -71,14 +69,38 @@ fn a_change_under_each_threshold_is_the_same() {
     );
 }
 
+/// The yield band of 0.1 points just below, on and just above it (it is compared in
+/// double precision). Fails when the band moves or turns exclusive.
+#[test]
+fn the_yield_band_is_a_tenth_of_a_point_inclusive() {
+    let yields = |value: f64| RowMetrics {
+        yield_pct: Some(value),
+        ..metrics()
+    };
+    for (after, expected) in [
+        (0.1_f64.next_down(), DeltaTone::Same),
+        (0.1, DeltaTone::Same),
+        (0.1_f64.next_up(), DeltaTone::Better),
+    ] {
+        let rows = figure_deltas(&yields(0.0), &yields(after));
+        assert_eq!(tone(&rows, DeltaFigure::Yield), expected, "{after}");
+        let rows = figure_deltas(&yields(after), &yields(0.0));
+        let fallen = match expected {
+            DeltaTone::Better => DeltaTone::Worse,
+            same => same,
+        };
+        assert_eq!(tone(&rows, DeltaFigure::Yield), fallen, "{after} falling");
+    }
+}
+
 #[test]
 fn a_change_over_the_threshold_goes_the_right_way_per_figure() {
     let mut now = metrics();
-    now.brilliance_pct += 3.0; // higher is better
-    now.windowing_pct += 3.0; // lower is better
-    now.extinction_pct -= 3.0; // lower is better
-    now.fire_index += 2.0; // higher is better
-    now.scintillation_pct -= 4.0; // higher is better
+    now.brilliance_pct += 7.0; // higher is better
+    now.windowing_pct += 7.0; // lower is better
+    now.extinction_pct -= 8.0; // lower is better
+    now.fire_index += 5.0; // higher is better
+    now.scintillation_pct -= 6.0; // higher is better
     now.yield_pct = Some(41.0); // higher is better
     let rows = figure_deltas(&metrics(), &now);
     assert_eq!(tone(&rows, DeltaFigure::Brilliance), DeltaTone::Better);
@@ -119,23 +141,25 @@ fn the_warning_count_is_always_reported_and_any_change_counts() {
 #[test]
 fn tilt_rows_need_both_sides_and_use_the_tilt_threshold() {
     let mut with_tilt = metrics();
-    with_tilt.tilt = Some(tilt(30.0));
+    with_tilt.tilt = Some(tilt(0.0, 50.0, 20.0));
     // One side only: no tilt rows.
     let rows = figure_deltas(&metrics(), &with_tilt);
     assert!(rows.iter().all(|row| !row.figure.is_tilt()));
     let rows = figure_deltas(&with_tilt, &metrics());
     assert!(rows.iter().all(|row| !row.figure.is_tilt()));
 
-    // Under the tilt threshold: the same; over it: better.
-    let mut under = metrics();
-    under.tilt = Some(tilt(30.0 + TILT_NOISE_POINTS - 0.5));
-    let rows = figure_deltas(&with_tilt, &under);
-    assert_eq!(rows.len(), 10);
-    assert_eq!(tone(&rows, DeltaFigure::TiltBrilliance), DeltaTone::Same);
-    let mut over = metrics();
-    over.tilt = Some(tilt(30.0 + TILT_NOISE_POINTS + 0.5));
-    let rows = figure_deltas(&with_tilt, &over);
-    assert_eq!(tone(&rows, DeltaFigure::TiltBrilliance), DeltaTone::Better);
+    for (after, rise, fall) in [
+        (2.6_f32.next_down(), DeltaTone::Same, DeltaTone::Same),
+        (2.6, DeltaTone::Same, DeltaTone::Same),
+        (2.6_f32.next_up(), DeltaTone::Better, DeltaTone::Worse),
+    ] {
+        let current = RowMetrics { tilt: Some(tilt(after, 50.0, 20.0)), ..metrics() };
+        let rows = figure_deltas(&with_tilt, &current);
+        assert_eq!(rows.len(), 10);
+        assert_eq!(tone(&rows, DeltaFigure::TiltBrilliance), rise);
+        let reversed = figure_deltas(&current, &with_tilt);
+        assert_eq!(tone(&reversed, DeltaFigure::TiltBrilliance), fall);
+    }
 }
 
 #[test]
@@ -166,10 +190,21 @@ fn the_text_carries_the_value_and_the_signed_change() {
     );
     assert_eq!(
         row(&rows, DeltaFigure::Fire).expect("row").text,
-        "10.2 +0.2"
+        "10.2 % +0.2"
     );
     let windowing = row(&rows, DeltaFigure::Windowing).expect("row");
-    assert_eq!(windowing.tooltip, "Windowing: Baseline 60.0 %, now 57.0 %.");
+    assert_eq!(windowing.tone, DeltaTone::Same);
+    assert_eq!(
+        windowing.tooltip,
+        "Within the noise threshold, about the same."
+    );
+
+    now.windowing_pct = 53.0;
+    let rows = figure_deltas(&metrics(), &now);
+    let windowing = row(&rows, DeltaFigure::Windowing).expect("row");
+    assert_eq!(windowing.text, "53.0 % \u{2212}7.0");
+    assert_eq!(windowing.tone, DeltaTone::Better);
+    assert_eq!(windowing.tooltip, "Windowing: Baseline 60.0 %, now 53.0 %.");
 }
 
 #[test]
@@ -182,14 +217,7 @@ fn a_zero_change_carries_no_sign() {
 
 fn with_contrast(contrast: f32) -> RowMetrics {
     RowMetrics {
-        aset: Some(AsetAreaShares {
-            red_pct: 40.0,
-            green_pct: 20.0,
-            blue_pct: 20.0,
-            leak_pct: 10.0,
-            lost_pct: 10.0,
-            contrast,
-        }),
+        aset: Some(standard_shares(contrast)),
         ..metrics()
     }
 }
@@ -219,29 +247,34 @@ fn contrast_has_its_names_is_no_percentage_and_higher_is_better() {
 }
 
 #[test]
-fn the_contrast_row_needs_both_sides_and_uses_the_four_point_threshold() {
+fn the_contrast_row_needs_both_sides_and_uses_the_five_point_threshold() {
     let rows = figure_deltas(&metrics(), &with_contrast(20.0));
     assert!(row(&rows, DeltaFigure::Contrast).is_none());
     let rows = figure_deltas(&with_contrast(20.0), &metrics());
     assert!(row(&rows, DeltaFigure::Contrast).is_none());
 
-    let rows = figure_deltas(&with_contrast(20.0), &with_contrast(24.0));
-    assert_eq!(tone(&rows, DeltaFigure::Contrast), DeltaTone::Same);
-    let rows = figure_deltas(&with_contrast(20.0), &with_contrast(25.0));
-    assert_eq!(tone(&rows, DeltaFigure::Contrast), DeltaTone::Better);
+    let baseline = with_contrast(20.0);
+    for (after, rise, fall) in [
+        (25.0_f32.next_down(), DeltaTone::Same, DeltaTone::Same),
+        (25.0, DeltaTone::Same, DeltaTone::Same),
+        (25.0_f32.next_up(), DeltaTone::Better, DeltaTone::Worse),
+    ] {
+        let current = with_contrast(after);
+        assert_eq!(tone(&figure_deltas(&baseline, &current), DeltaFigure::Contrast), rise);
+        assert_eq!(tone(&figure_deltas(&current, &baseline), DeltaFigure::Contrast), fall);
+    }
+    let rows = figure_deltas(&baseline, &with_contrast(26.0));
     let contrast = row(&rows, DeltaFigure::Contrast).expect("row");
-    assert_eq!(contrast.text, "25.0 +5.0");
-    assert_eq!(contrast.tooltip, "Contrast: Baseline 20.0, now 25.0.");
-    let rows = figure_deltas(&with_contrast(25.0), &with_contrast(20.0));
-    assert_eq!(tone(&rows, DeltaFigure::Contrast), DeltaTone::Worse);
+    assert_eq!(contrast.text, "26.0 +6.0");
+    assert_eq!(contrast.tooltip, "Contrast: Baseline 20.0, now 26.0.");
 }
 
 #[test]
 fn the_contrast_row_follows_the_tilt_rows() {
     let mut before = with_contrast(20.0);
     let mut after = with_contrast(30.0);
-    before.tilt = Some(tilt(30.0));
-    after.tilt = Some(tilt(30.0));
+    before.tilt = Some(tilt(30.0, 50.0, 20.0));
+    after.tilt = Some(tilt(30.0, 50.0, 20.0));
     let rows = figure_deltas(&before, &after);
     let order: Vec<usize> = rows.iter().map(|row| row.figure.index()).collect();
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");

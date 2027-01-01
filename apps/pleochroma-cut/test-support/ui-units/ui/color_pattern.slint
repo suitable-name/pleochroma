@@ -1,0 +1,173 @@
+// Units of the Color Pattern window.
+
+import { PatternSlider } from "../../../ui/components/color_pattern/parts.slint";
+import { PatternSessionNote, PatternTargetLostBar } from "../../../ui/components/color_pattern/session_bars.slint";
+import { PatternStage } from "../../../ui/components/color_pattern/preview_panel.slint";
+import { PatternPicker } from "../../../ui/components/color_pattern/color_picker.slint";
+import { ColorPatternModel } from "../../../ui/models/color_pattern.slint";
+import { PatternGallery } from "../../../ui/components/color_pattern/gallery.slint";
+import { PatternLayers } from "../../../ui/components/color_pattern/zone_list.slint";
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { PopupPlace } from "../../../ui/models/popup_place.slint";
+import { Theme } from "../../../ui/theme.slint";
+
+// The "Start From" gallery over a surface that hears what gets past it.
+export component PatternGalleryUnit inherits Window {
+    in property <length> anchor: 200px;
+    callback behind_pressed();
+    callback behind_wheeled();
+    callback behind_key(string);
+    in property <length> unit_width: 1120px;
+    in property <length> unit_height: 780px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            // Tab passes on, as through the window's own surface.
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            root.behind_key(event.text);
+            return accept;
+        }
+        TouchArea {
+            clicked => { root.behind_pressed(); }
+            scroll-event(event) => { root.behind_wheeled(); return accept; }
+        }
+        KeyboardWatch { at_rest: base.has-focus; }
+        if ColorPatternModel.gallery_open: gallery := PatternGallery {
+            width: 100%;
+            height: 100%;
+            z: 100;
+            anchor_x: root.anchor;
+        }
+    }
+}
+
+// The layer list on a surface that hears the keys its cards let through.
+export component PatternLayersUnit inherits Window {
+    callback window_key(string);
+    width: 400px;
+    height: 720px;
+    default-font-family: "FixedTestFont";
+    property <length> popup_win_height: root.height;
+    changed popup_win_height => { PopupPlace.window_height = root.popup_win_height; }
+    init => { PopupPlace.window_height = root.height; }
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            // Tab passes on, as through the window's own surface.
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            // A modifier alone is no key of its own: every chord sends one first.
+            if event.text != Key.Shift && event.text != Key.Control && event.text != Key.Alt
+                && event.text != Key.Meta {
+                root.window_key(event.text);
+            }
+            return accept;
+        }
+        KeyboardWatch { at_rest: base.has-focus; }
+        layers := PatternLayers {
+            x: 0px;
+            y: 0px;
+            width: 368px;
+            height: 700px;
+        }
+    }
+}
+
+export component PatternStageUnit inherits Window {
+    in property <length> unit_width: 760px;
+    in property <length> unit_height: 620px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+
+    stage := PatternStage {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+    }
+}
+
+// The color picker over an area that hears what gets past it.
+export component PatternPickerUnit inherits Window {
+    // What an empty swatch shows, and the switch of the high-contrast palette.
+    out property <color> empty: Theme.swatch-empty;
+    in-out property <bool> contrast <=> Theme.high-contrast;
+    callback behind_event(string);
+    callback window_key(string);
+    width: 760px;
+    height: 620px;
+    default-font-family: "FixedTestFont";
+
+    behind := TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.behind_event("down");
+            } else if e.kind == PointerEventKind.up {
+                root.behind_event("up");
+            } else if e.kind == PointerEventKind.move {
+                root.behind_event("move");
+            }
+        }
+        clicked => { root.behind_event("click"); }
+        scroll-event(event) => { root.behind_event("wheel"); return accept; }
+    }
+    // Hears the keys the picker lets through. It takes no pointer event and is no Tab stop, and
+    // Tab itself passes on.
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            root.window_key(event.text);
+            return accept;
+        }
+        picker := PatternPicker {
+            x: 100px;
+            y: 40px;
+        }
+    }
+}
+
+export component PatternBarsUnit inherits Window {
+    width: 900px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        alignment: start;
+        if ColorPatternModel.session_note != "": note := PatternSessionNote { }
+        if ColorPatternModel.target_lost != "" && !ColorPatternModel.confirm_discard: PatternTargetLostBar { }
+    }
+}
+
+export component PatternSliderUnit inherits Window {
+    width: 400px;
+    height: 40px;
+    default-font-family: "FixedTestFont";
+
+    in property <float> model_value: 2;
+    in property <bool> on: true;
+    callback moved(float);
+
+    PatternSlider {
+        x: 0px;
+        y: 0px;
+        width: 400px;
+        label: "Rotation";
+        hint: "Turns the layer.";
+        minimum: 0;
+        maximum: 10;
+        step: 1;
+        enabled: root.on;
+        value: root.model_value;
+        value_text: root.model_value;
+        moved(v) => { root.moved(v); }
+    }
+}

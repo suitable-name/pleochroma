@@ -6,7 +6,7 @@
 
 use super::{
     super::Database,
-    predicate::{build_search_predicate, build_search_predicate_for},
+    predicate::{build_count_predicate, build_search_predicate, build_search_predicate_for},
     query::DamagedRow,
     types::{DisplayFilters, DisplayPage, SEARCH_RESULT_CAP, SortOrder},
 };
@@ -38,7 +38,7 @@ struct CandidateWalkOptions {
 
 impl Database {
     /// [`Self::search_diagrams`], plus a count of how many otherwise-matching designs
-    /// were excluded because they have no stored tilt curves to test an active
+    /// were excluded because they have no current tilt curves to test an active
     /// `range.performance` predicate against -- see [`PerformanceSearchResult`] for
     /// exactly what that count includes. When `range.performance` is empty this is
     /// exactly [`Self::search_diagrams`] with the count fixed at `0`, and the second
@@ -250,8 +250,9 @@ impl Database {
         // One statement, streamed: every candidate is read from the same snapshot, so a
         // write between two rows cannot make the walk skip or repeat a design, and a
         // walk over N candidates costs N row evaluations.
+        let stamp = Some(self.curve_stamp()?);
         let (mut sql, params) =
-            build_search_predicate(query, shape_filter, gear_filter, range, true, filters);
+            build_search_predicate(query, shape_filter, gear_filter, range, stamp, filters);
         sql.push_str(options.order.order_by_sql());
 
         let mut matched = Vec::new();
@@ -269,7 +270,8 @@ impl Database {
     }
 
     /// How many otherwise-matching designs (every `range` filter except performance)
-    /// have no stored tilt curves at all, so an active `range.performance` predicate
+    /// have no current tilt curves (none stored, or only those of another figure model, see
+    /// [`super::super::tilt_curves::CurveStamp`]), so an active `range.performance` predicate
     /// can never be satisfied by them -- see [`PerformanceSearchResult`]. Shared by
     /// [`Self::search_diagrams_with_performance_exclusions`] and
     /// [`Self::search_diagrams_display`] so the two can never compute this differently.
@@ -285,13 +287,15 @@ impl Database {
         range: &RangeFilter,
         filters: DisplayFilters<'_>,
     ) -> Result<usize> {
-        // Every filter except performance, narrowed to rows with no tilt curves
-        // generated (`tc.generated_at IS NULL`) -- candidates that could never satisfy
-        // the filter.
+        // Every filter except performance, narrowed to the designs without current curves --
+        // candidates that could never satisfy the filter. The narrowing itself runs in the
+        // `WHERE` over the `LEFT JOIN`, so a design without a row is counted too.
+        let current = self.curve_stamp()?.is_current();
         let (predicate_sql, params) =
-            build_search_predicate(query, shape_filter, gear_filter, range, false, filters);
+            build_count_predicate(query, shape_filter, gear_filter, range, None, filters);
         let count_sql = format!(
-            "SELECT COUNT(*) FROM ({predicate_sql} AND tc.generated_at IS NULL) AS missing_curves"
+            "SELECT COUNT(*) FROM ({predicate_sql} \
+             AND (tc.generated_at IS NULL OR NOT ({current}))) AS missing_curves"
         );
         let mut stmt = self.conn.prepare(&count_sql)?;
         let bound: Vec<&dyn rusqlite::ToSql> =
@@ -330,8 +334,9 @@ impl Database {
         filters: DisplayFilters<'_>,
     ) -> Result<usize> {
         if range.performance.is_empty() {
+            let stamp = Some(self.curve_stamp()?);
             let (predicate_sql, params) =
-                build_search_predicate(query, shape_filter, gear_filter, range, true, filters);
+                build_count_predicate(query, shape_filter, gear_filter, range, stamp, filters);
             let count_sql = format!("SELECT COUNT(*) FROM ({predicate_sql}) AS matching");
             let mut stmt = self.conn.prepare(&count_sql)?;
             let bound: Vec<&dyn rusqlite::ToSql> =
@@ -391,7 +396,7 @@ impl Database {
             shape_filter,
             gear_filter,
             range,
-            true,
+            Some(self.curve_stamp()?),
             filters,
         );
         sql.push_str(SortOrder::CatalogueOrder.order_by_sql());

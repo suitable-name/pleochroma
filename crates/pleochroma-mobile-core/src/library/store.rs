@@ -7,7 +7,7 @@ use pleochroma_cut_core::native::{DesignExtras, design_to_string};
 use pleochroma_editor::files::sanitize_file_name;
 use pleochroma_formats::native::design::DESIGN_EXTENSION_DOTTED;
 use pleochroma_vault::{
-    db::sqlite::Database,
+    db::sqlite::{Database, ImportEffect, ImportWrite},
     local::{self, ImportedAsc},
     model::entry::FullDiagramRecord,
 };
@@ -16,7 +16,7 @@ use super::{
     EntryId, LibraryDesign, LibraryHandle,
     design_source::{design_of_with_frosting, primary_attachment, progress_stems},
     handle::db_error,
-    import::{invalidate_caches, panic_text},
+    import::panic_text,
     measure::{apply_measured_metadata, fill_designer_info},
 };
 use crate::{
@@ -104,45 +104,59 @@ impl LibraryHandle {
             extras,
             ..
         } = parsed;
+        // Taken from the fresh parse BEFORE it is merged with the stored row, as an import does.
+        let supplied = local::supplied_fields(&entry, &detail);
         let database = self.lock();
         let overwritten = match target {
             Some(id) => database
-                .get_diagram_full(id)
+                .get_diagram_with_design_files(id)
                 .map_err(db_error("The stored design could not be read"))?
                 .map(|existing| (id, existing)),
             None => None,
         };
-        let saved_id = if let Some((id, existing)) = overwritten {
+        let replaced = overwritten.is_some();
+        if let Some((_, existing)) = &overwritten {
             // `skip_identical` is off: saving the same bytes again still refreshes the row. A
             // file that is not this entry's design leaves the row alone.
-            if local::reconcile_import(&mut entry, &mut detail, Some(&existing), false)
+            if local::reconcile_import(&mut entry, &mut detail, Some(existing), false)
                 == local::ImportTarget::OtherDesign
             {
                 return Err(
                     "This entry holds a different design, so it was left as it is.".to_owned(),
                 );
             }
-            database
-                .save_diagram_detail(&detail, id)
-                .map_err(db_error("The design could not be stored"))?;
-            let title = entry.title.trim();
-            if !title.is_empty() && title != existing.title {
-                database
-                    .rename_diagram_entry(id, title)
-                    .map_err(db_error("The design could not be renamed"))?;
+            // The row found is the one written (`reconcile_import` settled the title against
+            // it: a hand-edited title stays, otherwise the file's wins).
+            entry.url.clone_from(&existing.url);
+            if entry.title.trim().is_empty() {
+                entry.title.clone_from(&existing.title);
             }
-            invalidate_caches(&database, id);
-            id
-        } else {
-            database
-                .save_design(&entry, &detail, local::LOCAL_SOURCE_ID)
-                .map_err(db_error("The design could not be stored"))?
-        };
-        if let Err(error) = local::apply_imported_extras(&database, saved_id, &extras) {
-            tracing::warn!(
-                "Library save: could not restore the tags of entry #{saved_id}: {error}"
-            );
         }
+        // The entry, the design, its frosting, axis, tags and marks are written in ONE
+        // transaction with the deletion of the caches of an overwritten design: a reader never
+        // sees the new stamp beside the old rows, and a failure fails the save instead of
+        // leaving a half-written row.
+        let effect = if replaced {
+            ImportEffect::NewDesign
+        } else {
+            ImportEffect::New { stamp: None }
+        };
+        // Without a guard the write is never refused.
+        let saved_id = database
+            .store_import(
+                None,
+                &ImportWrite {
+                    entry: &entry,
+                    detail: &detail,
+                    extras: &extras,
+                    file_fields: supplied,
+                    source_id: local::LOCAL_SOURCE_ID,
+                    effect,
+                },
+            )
+            .map_err(db_error("The design could not be stored"))?
+            .ok_or_else(|| "The design could not be stored.".to_owned())?
+            .id;
         drop(database);
         self.remove_thumbs(saved_id);
         self.bump();

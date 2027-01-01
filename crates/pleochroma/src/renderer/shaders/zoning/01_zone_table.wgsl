@@ -8,8 +8,8 @@
 // `GpuZoneHeader`/`GpuZoneShape`/`GpuZoneAbsorption`/`GpuZoneTable`. The table is a
 // trailing field (`zones`) of `GpuGemMaterial`, appended at byte offset 592, so every
 // earlier material field keeps its offset. Sizes: header 80, shape 112 (x4), absorption
-// 400 (x4), table 2128. `renderer::gpu::layout_check::run_zone_table` proves the layout
-// byte for byte against the Rust structs on a device.
+// 400 (x4), side normals 24 x 16 = 384, Gauss pairs 8 x 8 = 64, table 2576. `renderer::gpu::layout_check::run_zone_table`
+// proves the layout byte for byte against the Rust structs on a device.
 //
 // `AbsorptionBand` is declared in `transport_physics/03_dispersion_absorption_frosted.wgsl`.
 // ---------------------------------------------------------------------------------
@@ -29,6 +29,14 @@ const ZONE_FLAG_FULL: u32 = 2u;
 
 // Number of shaped zones the table holds (`optics::zoning::MAX_ZONES`).
 const ZONE_MAX: u32 = 4u;
+
+// Per-zone slots of the length tables: the base zone plus `ZONE_MAX` shaped zones
+// (`optics::zoning::MAX_ZONES + 1`; a unit test compares them).
+const ZONE_SLOTS: u32 = 5u;
+
+// Points of the Gauss-Legendre rule of the soft bands (`ZONE_GAUSS_POINTS` of
+// `renderer::buffers::zoning`; a unit test compares them).
+const ZONE_GL_POINTS: u32 = 8u;
 
 struct GpuZoneHeader {
     // Shaped zones in use; 0 means the material is unzoned for the shader.
@@ -80,4 +88,11 @@ struct GpuZoneTable {
     header: GpuZoneHeader,
     shapes: array<GpuZoneShape, 4>,
     absorption: array<GpuZoneAbsorption, 4>,
+    // The prism side normals, two (cos, sin) pairs per entry: entry j * 6 + k / 2 holds side k
+    // of zone j (.xy for even k, .zw for odd k). Computed on the host with the f32 expressions
+    // of `ZoneKernelF32`, so the kernel calls no sin or cos. Unused entries are zero.
+    sides: array<vec4<f32>, 24>,
+    // (.x node, .y weight) of the 8-point Gauss-Legendre rule, the host's
+    // `ZoneKernelF32::GAUSS_NODES/GAUSS_WEIGHTS`.
+    gauss: array<vec2<f32>, ZONE_GL_POINTS>,
 }

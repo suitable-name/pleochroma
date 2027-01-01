@@ -12,7 +12,7 @@ use crate::{
             Camera, DEFAULT_HEAD_SHADOW_COSINES, EnvironmentSource, LightingPreset,
             build_plane_soa,
             environment::{
-                TrayShadowKey, TrayShadowMap,
+                ShadowTray, TrayShadowKey, TrayShadowMap,
                 sample_studio_environment_with_rig_spec_power_shadow_tray,
             },
         },
@@ -41,8 +41,9 @@ pub(super) fn map(ratios: [f32; 3]) -> TrayShadowMap {
     )
 }
 
+/// The lit studio of these checks: a lighting the tray options apply under.
 pub(super) fn lit(backdrop: f32) -> EnvironmentSource<'static> {
-    LightingPreset::IsoHemisphere
+    LightingPreset::LightTent
         .studio(EXPOSURE, YAW, PITCH)
         .with_backdrop(backdrop)
 }
@@ -65,13 +66,16 @@ fn below_the_horizon_each_channel_reads_its_own_tray() {
         * Vec3::from_array(RATIOS.map(|ratio| {
             sample_studio_environment_with_rig_spec_power_shadow_tray(
                 dir,
-                LightingPreset::IsoHemisphere,
+                LightingPreset::LightTent,
                 EXPOSURE,
                 &rig,
                 observer,
                 1.0,
-                DEFAULT_HEAD_SHADOW_COSINES,
-                (TRAY * ratio).max(f32::MIN_POSITIVE),
+                ShadowTray {
+                    shadow: DEFAULT_HEAD_SHADOW_COSINES,
+                    tray: (TRAY * ratio).max(f32::MIN_POSITIVE),
+                    sky_axis: glam::Vec3::Y,
+                },
             )
         }));
     assert_eq!(bits(actual), bits(expected));
@@ -117,7 +121,8 @@ fn leaf_at_is_the_leaf_wherever_no_shadow_applies() {
 #[test]
 fn a_ray_traced_frame_shows_the_shadow_on_the_tray() {
     let shadow = map([0.05; 3]);
-    let camera = Camera::new(0.6, std::f32::consts::FRAC_PI_2 - 0.01, 3.0, 42.0);
+    let camera = Camera::new(0.6, std::f32::consts::FRAC_PI_2 - 0.01, 3.0, 42.0)
+        .expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let soa = build_plane_soa(&[]);
     let total_y = |environment: EnvironmentSource<'_>| {
@@ -141,7 +146,18 @@ fn a_ray_traced_frame_shows_the_shadow_on_the_tray() {
         )
         .expect("prep");
         (0..16)
-            .map(|pixel| super::whitted_tap_xyz(&scene, &[], &soa, &prep, pixel, 0, None).y)
+            .map(|pixel| {
+                crate::renderer::whitted::whitted_tap_xyz(
+                    &scene,
+                    crate::geometry::tool::PreparedTools::none(),
+                    &soa,
+                    &prep,
+                    pixel,
+                    0,
+                    None,
+                )
+                .y
+            })
             .sum::<f32>()
     };
     let open = total_y(lit(TRAY));

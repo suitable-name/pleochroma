@@ -1,21 +1,45 @@
-//! Small standalone callbacks (tier filter, angle live-preview, anchor-explainer
-//! dismiss) and the selection-index bookkeeping helpers shared across this module
-//! group.
+//! Small standalone callbacks (tier filter, anchor-explainer dismiss) and the
+//! selection-index bookkeeping helpers shared across this module group.
 
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
-use pleochroma_editor::view_model::live_margin::angle_live_margin;
-use slint::{ComponentHandle, Model, ModelRc, SharedString};
+use slint::{ComponentHandle, ModelRc, SharedString};
 
 use crate::{
     EditorModel, EditorTierItem, MainWindow,
     bridge::render_thread::RenderContext,
-    gui::editor::state::{EditorState, tier_matches_filter},
+    gui::{
+        editor::{
+            state::{EditorState, tier_matches_filter},
+            view::{SolidLastSolved, refresh_editor_panel_stale, submit_preview_replan},
+        },
+        model_sync::tracked_rows,
+        solid_preview::preview_state::SolidPreviewState,
+    },
 };
+
+/// The refresh after an edit of the stone's size (girdle width, preform): the rows whose masts
+/// it can move lose their readings ([`pleochroma_cut_core::Design::tiers_moved_by_size`]), and
+/// the picture is planned again.
+pub(super) fn refresh_after_size_edit(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    preview_state: &Arc<SolidPreviewState>,
+    solid_last_solved: &SolidLastSolved,
+    st: &EditorState,
+) {
+    let moved = st.design.tiers_moved_by_size();
+    refresh_editor_panel_stale(ui, render_ctx, st, &moved);
+    submit_preview_replan(
+        ui,
+        render_ctx,
+        preview_state,
+        solid_last_solved,
+        st,
+        moved,
+        false,
+    );
+}
 
 /// The tier list's filter box asks Rust whether one row matches, because Slint's
 /// `string` type has no substring test. A `pure` callback, so the table can call it
@@ -25,13 +49,15 @@ pub(in crate::gui::editor) fn setup_tier_filter_callback(ui: &MainWindow) {
         |haystack: SharedString, filter: SharedString| tier_matches_filter(&haystack, &filter),
     );
     ui.global::<EditorModel>().on_tier_name_taken(
-        |tiers: ModelRc<EditorTierItem>, name: SharedString| tier_name_taken(&tiers, &name),
+        |tiers: ModelRc<EditorTierItem>, name: SharedString| {
+            tier_name_taken(&tracked_rows(&tiers), &name)
+        },
     );
 }
 
 /// Whether one of `tiers` is already named `name` (any ASCII case; a `/`-joined tier name holds
 /// several names, each one counts) -- the rule `parse_tier_form` refuses a save by.
-fn tier_name_taken(tiers: &ModelRc<EditorTierItem>, name: &str) -> bool {
+fn tier_name_taken(tiers: &[EditorTierItem], name: &str) -> bool {
     let name = name.trim();
     !name.is_empty()
         && tiers.iter().any(|tier| {
@@ -40,54 +66,6 @@ fn tier_name_taken(tiers: &ModelRc<EditorTierItem>, name: &str) -> bool {
                 .map(str::trim)
                 .any(|existing| existing.eq_ignore_ascii_case(name))
         })
-}
-
-/// Live critical-angle guidance in the Tier form's Angle field, behind
-/// `EditorModel.angle_live_preview` (`ui/models/editor.slint`).
-///
-/// The bar itself is [`angle_live_margin`], shared with the web inspector: the same
-/// functions a saved row's MARGIN cell uses, so a value typed but not yet saved reads the
-/// identical bar. `text` may be a number, arithmetic (`41.5+0.3`) or a relation
-/// (`=P1-2`, read as the angle it would give). It uses the same custom-material-aware
-/// [`pleochroma_cut_core::Design::effective_refractive_index_with`] as the tier rows' margin
-/// cells, so a saved row and the bar never differ by the index. Text that is not an angle, a
-/// zero angle, or a crown angle with no pavilion tier in the design to estimate against,
-/// clears the bar (`level = -1`).
-pub(in crate::gui::editor) fn setup_angle_live_preview_callback(
-    ui: &MainWindow,
-    state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-) {
-    let state = Rc::clone(state);
-    let render_ctx = Arc::clone(render_ctx);
-    let ui_weak = ui.as_weak();
-    ui.global::<EditorModel>()
-        .on_angle_live_preview(move |text: SharedString| {
-            let Some(ui) = ui_weak.upgrade() else {
-                return;
-            };
-            let model = ui.global::<EditorModel>();
-            let margin = {
-                let st = state.borrow();
-                // The index the tier rows' margin cells use (`refresh_design_settings`: a custom
-                // material is looked up by name), so a saved row and the bar read the same.
-                let n_d = {
-                    let ctx = RenderContext::lock(&render_ctx);
-                    st.design
-                        .effective_refractive_index_with(&ctx.custom_materials)
-                };
-                angle_live_margin(&st.design, n_d, &text)
-            };
-            if let Some(bar) = margin {
-                model.set_angle_live_margin_text(bar.text.into());
-                model.set_angle_live_margin_level(bar.level);
-                model.set_angle_live_margin_is_estimate(bar.is_estimate);
-            } else {
-                model.set_angle_live_margin_text(SharedString::new());
-                model.set_angle_live_margin_level(-1);
-                model.set_angle_live_margin_is_estimate(false);
-            }
-        });
 }
 
 /// The anchor explainer card's "Got it" and "Don't show again" buttons. "Don't show again" also
@@ -110,7 +88,8 @@ pub(in crate::gui::editor) fn setup_anchor_explainer_dismiss_callback(ui: &MainW
 
 /// Bumps `EditorModel.form_reset_pulse`. A plain increment, not a flag, makes `EditorView`'s
 /// watcher fire even when `selected_tier_index` is already `-1` and setting it again would raise
-/// no `changed` (see `ui/models/editor.slint`).
+/// no `changed` (see `ui/models/editor.slint`). For the tier form only; another design is
+/// announced by `design_moved`.
 pub(super) fn bump_form_reset_pulse(ui: &MainWindow) {
     let pulse = ui.global::<EditorModel>().get_form_reset_pulse();
     ui.global::<EditorModel>()
@@ -146,5 +125,61 @@ pub(super) fn clamp_selection_to_tier_count(ui: &MainWindow, tier_count: usize) 
     if out_of_range {
         ui.global::<EditorModel>().set_selected_tier_index(-1);
         bump_form_reset_pulse(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pleochroma_cut_ui_units::on_ui_thread;
+    use slint::{Model, VecModel, private_unstable_api::re_exports::PropertyTracker};
+    use std::rc::Rc;
+
+    /// The tracker stands in for a binding: a rename in the same list marks it dirty.
+    #[test]
+    fn a_binding_that_asks_for_a_tier_name_hears_of_a_rename() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            setup_tier_filter_callback(&ui);
+            let named = |name: &str| EditorTierItem {
+                name: name.into(),
+                ..EditorTierItem::default()
+            };
+            let rows = Rc::new(VecModel::from(vec![named("P1"), named("C1")]));
+            let list = || ModelRc::from(Rc::clone(&rows));
+            let tracker = Box::pin(<PropertyTracker>::default());
+            let model = ui.global::<EditorModel>();
+            let taken = || {
+                tracker
+                    .as_ref()
+                    .evaluate(|| model.invoke_tier_name_taken(list(), "G1".into()))
+            };
+
+            assert!(!taken());
+            rows.set_row_data(1, named("G1"));
+            assert!(tracker.is_dirty());
+            assert!(taken());
+        });
+    }
+
+    #[test]
+    fn a_tier_name_is_taken_in_any_case_and_inside_a_joined_name() {
+        let rows = ["P1", "Table", "A / B"].map(|name| EditorTierItem {
+            name: name.into(),
+            ..EditorTierItem::default()
+        });
+        let cases = [
+            ("table", true),
+            (" Table ", true),
+            ("B", true),
+            ("a", true),
+            ("C", false),
+            ("", false),
+            ("  ", false),
+        ];
+        for (name, taken) in cases {
+            assert_eq!(tier_name_taken(&rows, name), taken, "{name:?}");
+        }
+        assert!(!tier_name_taken(&[], "Table"));
     }
 }

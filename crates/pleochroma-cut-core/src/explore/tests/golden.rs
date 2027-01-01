@@ -21,13 +21,39 @@
 //! left out for the same reason (it is exact to the bit), and so are the tilt profile entries (the
 //! rated means summarize them).
 //!
-//! The golden files do not exist until the owner writes them: run
+//! Line 13 (`base.figure.table_up.fire_index`) of every golden depends on the fire figure.
+//! The fire figure takes the angular separation of its rays through `atan2`, so it
+//! moved by 0.011 to 0.197 points (floating tier 28.874 to 29.071, Pentalume 30.266 to 30.357,
+//! round brilliant 24.962 to 24.973, emerald 6.550 to 6.604, sapphire 8.361 to 8.387). Only that
+//! line of each file was changed; the other lines are the owner's record.
+//!
+//! Round 6 re-pins, the printed lines only: `base.figure.pattern.center` (or `.mid` for the
+//! sapphire) `spread_deg` moved by K02 (`pattern_figures.rs` takes it from `separation_deg`):
+//! floating tier and its steps 5.910 to 5.908, Pentalume 9.129 to 9.127, emerald 2.041 to 2.036,
+//! sapphire 2.745 to 2.740. Round brilliant `table_up.scintillation_pct` 25.058 to 25.059 by K03
+//! (centred f64 moments). Not yet printed, and likely to move the same way: the other
+//! `spread_deg` fields (`pattern.mid/rim/face`, `pattern_second_grid.*`, the path figures) and
+//! the `scintillation_pct` lines of the other goldens.
+//!
+//! The golden files are those of x86_64 Linux with glibc: the figures come from the platform
+//! math library, so the tests `golden_*` (`readers`) read them there only and are ignored
+//! elsewhere. To write them again run `bash scripts/run_pins.sh --write-explore-goldens` (or
 //! `PLEOCHROMA_WRITE_EXPLORE_GOLDENS=1 cargo test -p pleochroma-cut-core --lib -- --ignored
-//! write_explore_goldens` once, read the files and keep them. The tests `golden_*` read them.
+//! write_explore_goldens`) on Linux, read the files and keep them.
+
+mod compare;
+mod detector_review;
+mod move_review;
+mod path_review;
+mod pattern_review;
+mod pose_review;
+mod readers;
+mod review;
+mod shape_review;
 
 use super::{brilliant, diamond};
 use crate::{
-    design::{CutMeet, Design},
+    design::{CutMeet, Design, tests::fixtures::PENTALUME_FREED},
     explore::{
         EXPLORE_MODEL_VERSION, ExploreConfig, ExploreHooks, ExploreOptions, ExploreResult, Gated,
         MoveParams, PathFigures, ScoredOn, Weakness, explore_design_with,
@@ -54,26 +80,6 @@ const GOLDEN_SEED: u64 = 20_261_202;
 
 /// The published Pentalume Sapphire, copied byte for byte from the info site's download.
 const PENTALUME_PSDD: &str = include_str!("fixtures/Pentalume_Sapphire.psdd");
-
-/// An earlier Pentalume Sapphire design, whose depths an optimizer set freely, so a cutter finds
-/// some of its tiers float. The same text the cut-meets tests hold (they keep it private).
-const PENTALUME_FREED: &str = "\
-GemCad 5.0
-g 80 0
-y 5 y
-I 1.7680773735046387
-H Pentalume Sapphire
-H Designed by Niklas Gussek
-a -43 0.7130808923813132 0 n P1_Five_broad_mains 16 32 48 64
-a -40.5 0.7661935481511087 8 n P2_Five_corner_guards 24 40 56 72
-a -44 0.7955073176906 76 n P3_Ten_shoulder_splits 4 12 20 28 36 44 52 60 68
-a 90 1 0 n G1_Five_long_sides 16 32 48 64 G Set stone size.
-a 90 1.13 8 n G2_Five_clipping_flats 24 40 56 72
-a 34 0.5944270003043362 0 n C1_Five_broad_bezels 16 32 48 64
-a 30 0.6018060796608384 8 n C2_Five_corner_bezels 24 40 56 72
-a 33 0.6346315320439263 76 n C3_Ten_shoulder_facets 4 12 20 28 36 44 52 60 68
-a 0 0.35 n Table
-";
 
 /// The six golden runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +122,7 @@ impl Fixture {
     }
 
     /// The request of the fixture's run.
-    const fn config(self) -> ExploreConfig {
+    fn config(self) -> ExploreConfig {
         match self {
             Self::FloatingTierSteps => steps_config(),
             Self::Pentalume
@@ -193,7 +199,7 @@ const fn golden_config() -> ExploreConfig {
 }
 
 /// The request of the multi-step fixture: Quick taken to three steps, carrying 3 then 2 designs.
-const fn steps_config() -> ExploreConfig {
+fn steps_config() -> ExploreConfig {
     let mut config = golden_config();
     config.budget = config.budget.with_steps(3);
     config.budget.carry = [3, 2, 0, 0];
@@ -205,6 +211,7 @@ fn run(fixture: Fixture) -> ExploreResult {
     explore_design_with(
         &fixture.design(),
         &fixture.material(),
+        fixture.design().material.effective_specific_gravity(),
         &fixture.config(),
         &ExploreOptions::default(),
         &[],
@@ -316,6 +323,10 @@ fn table_up_facts(out: &mut Golden, prefix: &str, figures: &PathFigures) {
     out.fact(
         &format!("{prefix}table_up.fire_and_scintillation_measured"),
         &table.fire_and_scintillation_measured.to_string(),
+    );
+    out.fact(
+        &format!("{prefix}table_up.measured"),
+        &table.measured.to_string(),
     );
 }
 
@@ -629,23 +640,6 @@ fn fixtures_dir() -> PathBuf {
         .join("fixtures")
 }
 
-/// The first line where `expected` and `actual` differ, in words.
-fn first_difference(expected: &str, actual: &str) -> String {
-    for (number, (stored, fresh)) in expected.lines().zip(actual.lines()).enumerate() {
-        if stored != fresh {
-            return format!(
-                "line {} differs:\n  golden: {stored}\n  fresh:  {fresh}",
-                number + 1
-            );
-        }
-    }
-    format!(
-        "the golden has {} lines and the fresh run {}",
-        expected.lines().count(),
-        actual.lines().count()
-    )
-}
-
 /// Compares a fresh text of `fixture` with its golden file.
 fn check_golden(fixture: Fixture) {
     let path = fixtures_dir().join(fixture.golden_file());
@@ -656,16 +650,16 @@ fn check_golden(fixture: Fixture) {
             fixture.golden_file()
         );
     };
-    let stored = stored.replace("\r\n", "\n");
     let fresh = golden_text(fixture, first_run(fixture));
-    assert!(
-        stored == fresh,
-        "The run on {} no longer matches {}: {}. If the change is meant, write the files again \
-         with `{WRITER_COMMAND}`.",
-        fixture.name(),
-        fixture.golden_file(),
-        first_difference(&stored, &fresh)
-    );
+    if let Err(problem) = compare::exact(&stored, &fresh) {
+        // The whole text, so that a changed run can be read and compared without writing files.
+        println!("--- fresh {} ---\n{fresh}--- end ---", fixture.golden_file());
+        panic!(
+            "The run on {} no longer matches {}: {problem}. Review the measurements before replacing a reference.",
+            fixture.name(),
+            fixture.golden_file(),
+        );
+    }
 }
 
 #[test]
@@ -681,36 +675,6 @@ fn write_explore_goldens() {
         let text = golden_text(fixture, &run(fixture));
         fs::write(dir.join(fixture.golden_file()), text).expect("the golden file can be written");
     }
-}
-
-#[test]
-fn golden_pentalume() {
-    check_golden(Fixture::Pentalume);
-}
-
-#[test]
-fn golden_round_brilliant() {
-    check_golden(Fixture::RoundBrilliant);
-}
-
-#[test]
-fn golden_step_cut_emerald() {
-    check_golden(Fixture::StepEmerald);
-}
-
-#[test]
-fn golden_step_cut_sapphire() {
-    check_golden(Fixture::StepSapphire);
-}
-
-#[test]
-fn golden_floating_tier() {
-    check_golden(Fixture::FloatingTier);
-}
-
-#[test]
-fn golden_floating_tier_steps() {
-    check_golden(Fixture::FloatingTierSteps);
 }
 
 #[test]

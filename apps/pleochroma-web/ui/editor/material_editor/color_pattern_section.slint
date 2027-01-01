@@ -1,0 +1,226 @@
+import { CheckBox } from "std-widgets.slint";
+import { Theme } from "../../components/theme.slint";
+import { GuideModel } from "../../models/guide_model.slint";
+import { ColorPatternModel } from "../color_pattern/model.slint";
+import { PatternSwatch } from "../color_pattern/parts.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The Color Pattern section of the Gem Material Editor's state, pushed from Rust
+// (`src/editor/material_editor/pattern.rs`, from `pleochroma_editor::color_pattern::section`).
+// `state` picks what shows:
+//
+//   0  no pattern: "Add Pattern..."
+//   1  a stored pattern: the strip, the summary, "Edit Pattern..." and "Remove Pattern"
+//   2  a built-in pattern: the strip and a note, no buttons
+//   3  the material's color is not band rows yet: "Pick a color for this material first."
+//   4  not offered: the dialog does not mount the section
+//
+// The buttons are enabled while the Color Pattern window is closed and the guide allows design
+// settings. The relative checkbox is offered for stored zones without a stored pattern (a
+// stored pattern keeps its own size setting in the Color Pattern window); Rust reads it when
+// the material is saved.
+export global ColorPatternSectionModel {
+    in property <int> state: 4;
+    // The buttons offered, decided together with `state`.
+    in property <bool> can-add: false;
+    in property <bool> can-edit: false;
+    in property <bool> can-remove: false;
+    // The name field names another material than the saved one the section shows: its
+    // buttons wait until the material is saved or the name restored.
+    in property <bool> renamed: false;
+    // "Watermelon · 2 zones · scales with stone size".
+    in property <string> summary: "";
+    // The zone colors for the strip, base zone first.
+    in property <[color]> swatches: [];
+    // "Zone Geometry Relative to Stone Size" is offered.
+    in property <bool> show-relative: false;
+    // The checkbox: the zones scale with the girdle width rather than staying fixed
+    // in millimeters.
+    in-out property <bool> relative-to-stone: false;
+
+    // "Add Pattern...", "Edit Pattern..." and "Remove Pattern" were clicked.
+    callback add-pattern();
+    callback edit-pattern();
+    callback remove-pattern();
+}
+
+// A plain text button of the section, with the desktop ActionButton's colors, tooltip and
+// keyboard reach (Tab, then Space or Enter).
+component SectionActionButton inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 26px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: action_touch.has-hover && root.enabled ? Theme.surface-control-hover : Theme.surface-raised;
+    border-width: action_focus.has-focus ? 2px : 1px;
+    border-color: action_focus.has-focus ? Theme.accent-cyan-hover : Theme.border-dialog;
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-description: root.hint;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    action_focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Text {
+        text: root.text;
+        font-size: 10px;
+        font-weight: 600;
+        color: Theme.text-primary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    action_touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// The Color Pattern section of the Gem Material Editor: the strip of zone colors, a one-line
+// summary and the buttons that open the Color Pattern window. The desktop's
+// `components/material_editor/color_pattern_section.slint` in the browser's own components,
+// with the same labels and rules. It shows in every interface mode while `state` is not 4.
+export component ColorPatternSection inherits VerticalLayout {
+    spacing: 6px;
+
+    Text {
+        text: "Color Pattern";
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.text-secondary;
+        accessible-role: AccessibleRole.text;
+    }
+
+    if ColorPatternSectionModel.state == 1 || ColorPatternSectionModel.state == 2: HorizontalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 3px;
+            alignment: start;
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 3px;
+                    for swatch in ColorPatternSectionModel.swatches: PatternSwatch { color_a: swatch; }
+                }
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: ColorPatternSectionModel.summary;
+            font-size: 11px;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if ColorPatternSectionModel.state == 2: Text {
+        text: "Built-in pattern. Save the material under a new name to change it.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+
+    if ColorPatternSectionModel.state == 3: Text {
+        text: "Pick a color for this material first.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+
+    if ColorPatternSectionModel.can-add || ColorPatternSectionModel.can-edit || ColorPatternSectionModel.can-remove: HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        if ColorPatternSectionModel.can-add: Rectangle {
+            width: 120px;
+            height: 26px;
+            SectionActionButton {
+                width: parent.width;
+                height: parent.height;
+                text: "Add Pattern...";
+                hint: "Open the Color Pattern editor to give this material zones of\ndifferent colors, such as a watermelon tourmaline.";
+                enabled: !ColorPatternModel.open && !ColorPatternSectionModel.renamed && GuideModel.allows-design-settings();
+                clicked => { ColorPatternSectionModel.add-pattern(); }
+            }
+            // The guide's Watermelon Tourmaline lesson outlines this button.
+            if GuideModel.highlight-target == "pattern_add_button": Rectangle {
+                border-width: 2px;
+                border-color: Theme.accent-cyan;
+                border-radius: Theme.radius-sm;
+            }
+        }
+        if ColorPatternSectionModel.can-edit: SectionActionButton {
+            width: 120px;
+            text: "Edit Pattern...";
+            hint: "Open the Color Pattern editor for this material.";
+            enabled: !ColorPatternModel.open && !ColorPatternSectionModel.renamed && GuideModel.allows-design-settings();
+            clicked => { ColorPatternSectionModel.edit-pattern(); }
+        }
+        if ColorPatternSectionModel.can-remove: SectionActionButton {
+            width: 120px;
+            text: "Remove Pattern";
+            hint: "Take the zones away. The material keeps its base color.";
+            enabled: !ColorPatternModel.open && !ColorPatternSectionModel.renamed && GuideModel.allows-design-settings();
+            clicked => { ColorPatternSectionModel.remove-pattern(); }
+        }
+    }
+
+    if ColorPatternSectionModel.renamed && (ColorPatternSectionModel.can-add || ColorPatternSectionModel.can-edit): Text {
+        text: "The name was changed. Save the material, or restore its name, to change its pattern.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+
+    if ColorPatternModel.open: Text {
+        text: "The Color Pattern window is open. Close it to go on with this material.";
+        font-size: 10px;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+    }
+
+    if ColorPatternSectionModel.show-relative: VerticalLayout {
+        spacing: 4px;
+        CheckBox {
+            text: "Zone Geometry Relative to Stone Size";
+            checked <=> ColorPatternSectionModel.relative-to-stone;
+        }
+        Text {
+            text: "Ticked, the zones grow and shrink with the girdle width. Unticked, they keep their size in millimeters.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    if ColorPatternSectionModel.state != 3: Text {
+        text: "Patterns show in the Path-Traced and Ray-Traced views.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+}

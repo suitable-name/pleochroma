@@ -1,11 +1,16 @@
+import { PleoFigureText } from "@pleochroma-kit/shared/figures.slint";
 import { Theme } from "theme.slint";
 import { MetricsModel } from "metrics_model.slint";
 
-// One "Label: value" pair of the HUD.
+// One "Label: value" pair of the HUD. An empty `value` is a figure that was not measured.
 component Stat inherits HorizontalLayout {
     in property <string> label;
     in property <string> value;
     in property <color> tint;
+    // What the value says to a screen reader. A figure with a flag names itself here.
+    in property <string> spoken: root.value == "" ? root.label + " not measured" : root.value;
+    // Whether the value is outside the usual range; the tint shows it, the description says it.
+    in property <bool> flagged: false;
     spacing: 4px;
     Text {
         text: root.label;
@@ -15,11 +20,14 @@ component Stat inherits HorizontalLayout {
         vertical-alignment: center;
     }
     Text {
-        text: root.value;
+        text: root.value == "" ? PleoFigureText.missing : root.value;
         font-size: 11px;
         font-weight: 700;
         color: root.tint;
         vertical-alignment: center;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.spoken;
+        accessible-description: root.flagged ? "outside the usual range" : "";
     }
 }
 
@@ -40,15 +48,17 @@ component ZonesBar inherits Rectangle {
 
 // Real-time five-point gemological metrics HUD over the Render tab, with the desktop's labels,
 // units and thresholds (`gem_viewport.slint`): Brilliance, Fire, Scintillation, Windowing
-// (ruby above 10 %) and Extinction (amber above 12 %), then Contrast and, on the wide layout, a
-// line with the Zones (ASET-style) shares (also on the phone, wrapping). `compact` shows the stats in rows.
+// (ruby while flagged) and Extinction (amber while flagged), then Contrast. An anisotropic stone
+// adds Axis (the angle of its crystal axis to the table normal) and Doubling (in arc-minutes).
+// On the wide layout a line with the Zones (ASET-style) shares follows (also on the phone,
+// wrapping). `compact` shows the stats in rows, Axis and Doubling on a fourth row.
 export component MetricsHud inherits Rectangle {
     in property <bool> compact: false;
     // The widest the HUD may be (the view's width less its margins); a long zones line wraps.
     in property <length> room: 10000px;
 
     opacity: MetricsModel.pending ? 0.55 : 1.0;
-    background: #0f172aee;
+    background: Theme.hud-surface;
     border-radius: Theme.radius-sm;
     border-width: 1px;
     border-color: Theme.border-medium;
@@ -65,37 +75,51 @@ export component MetricsHud inherits Rectangle {
         if MetricsModel.has-metrics: HorizontalLayout {
             spacing: 12px;
             Stat { label: "Brilliance:"; value: Math.round(MetricsModel.brilliance-pct) + "%"; tint: Theme.accent-emerald; }
-            Stat { label: "Fire:"; value: "" + Math.round(MetricsModel.fire-index * 100.0) / 100.0; tint: Theme.accent-cyan; }
-            if !root.compact: Stat { label: "Scintillation:"; value: Math.round(MetricsModel.scintillation-pct) + "%"; tint: Theme.accent-purple; }
+            Stat { label: "Fire:"; value: MetricsModel.fire-measured ? MetricsModel.fire-index.to-fixed(1) + "%" : ""; tint: Theme.accent-cyan; }
+            if !root.compact: Stat { label: "Scintillation:"; value: MetricsModel.scintillation-measured ? Math.round(MetricsModel.scintillation-pct) + "%" : ""; tint: Theme.accent-purple; }
             if !root.compact: Stat {
                 label: "Windowing:";
                 value: Math.round(MetricsModel.windowing-pct) + "%";
-                tint: MetricsModel.windowing-pct > 10.0 ? Theme.accent-ruby : Theme.text-secondary;
+                tint: MetricsModel.windowing-flagged ? Theme.accent-ruby : Theme.text-secondary;
+                spoken: self.label + " " + self.value;
+                flagged: MetricsModel.windowing-flagged;
             }
             if !root.compact: Stat {
                 label: "Extinction:";
                 value: Math.round(MetricsModel.extinction-pct) + "%";
-                tint: MetricsModel.extinction-pct > 12.0 ? Theme.accent-amber : Theme.text-secondary;
+                tint: MetricsModel.extinction-flagged ? Theme.accent-amber : Theme.text-secondary;
+                spoken: self.label + " " + self.value;
+                flagged: MetricsModel.extinction-flagged;
+            }
+            // The angle of the stone's shown crystal axis to the table normal; an isotropic
+            // material has none.
+            if !root.compact && MetricsModel.axis-text != "": Stat {
+                label: "Axis:";
+                value: MetricsModel.axis-text;
+                tint: Theme.accent-purple;
             }
             if !root.compact && MetricsModel.has-aset: Stat {
                 label: "Contrast:";
                 value: "" + Math.round(MetricsModel.contrast);
                 tint: Theme.text-secondary;
             }
-            if !root.compact && MetricsModel.doubling-arcmin > 0.0: Stat {
+            if !root.compact && MetricsModel.doubling-shown: Stat {
                 label: "Doubling:";
                 value: Math.round(MetricsModel.doubling-arcmin * 10.0) / 10.0 + " arcmin";
                 tint: Theme.text-secondary;
             }
         }
-        // Compact: three rows (two, two, one). Five stats in two rows overflowed a 390px window.
+        // Compact: three rows (two, two, one) plus a fourth with Axis and Doubling for an
+        // anisotropic stone. Five stats in two rows overflowed a 390px window.
         if MetricsModel.has-metrics && root.compact: HorizontalLayout {
             spacing: 12px;
-            Stat { label: "Scintillation:"; value: Math.round(MetricsModel.scintillation-pct) + "%"; tint: Theme.accent-purple; }
+            Stat { label: "Scintillation:"; value: MetricsModel.scintillation-measured ? Math.round(MetricsModel.scintillation-pct) + "%" : ""; tint: Theme.accent-purple; }
             Stat {
                 label: "Windowing:";
                 value: Math.round(MetricsModel.windowing-pct) + "%";
-                tint: MetricsModel.windowing-pct > 10.0 ? Theme.accent-ruby : Theme.text-secondary;
+                tint: MetricsModel.windowing-flagged ? Theme.accent-ruby : Theme.text-secondary;
+                spoken: self.label + " " + self.value;
+                flagged: MetricsModel.windowing-flagged;
             }
         }
         if MetricsModel.has-metrics && root.compact: HorizontalLayout {
@@ -103,31 +127,44 @@ export component MetricsHud inherits Rectangle {
             Stat {
                 label: "Extinction:";
                 value: Math.round(MetricsModel.extinction-pct) + "%";
-                tint: MetricsModel.extinction-pct > 12.0 ? Theme.accent-amber : Theme.text-secondary;
+                tint: MetricsModel.extinction-flagged ? Theme.accent-amber : Theme.text-secondary;
+                spoken: self.label + " " + self.value;
+                flagged: MetricsModel.extinction-flagged;
             }
             if MetricsModel.has-aset: Stat {
                 label: "Contrast:";
                 value: "" + Math.round(MetricsModel.contrast);
                 tint: Theme.text-secondary;
             }
-            if MetricsModel.doubling-arcmin > 0.0: Stat {
+            // Keeps the last stat at its own width instead of stretching label and value apart.
+            Rectangle { horizontal-stretch: 1; }
+        }
+        // The fourth compact row: the traced material's Crystal Axis angle to the table normal
+        // and its Doubling figure, for an anisotropic stone.
+        if MetricsModel.has-metrics && root.compact && (MetricsModel.axis-text != "" || MetricsModel.doubling-shown): HorizontalLayout {
+            spacing: 12px;
+            if MetricsModel.axis-text != "": Stat {
+                label: "Axis:";
+                value: MetricsModel.axis-text;
+                tint: Theme.accent-purple;
+            }
+            if MetricsModel.doubling-shown: Stat {
                 label: "Doubling:";
                 value: Math.round(MetricsModel.doubling-arcmin * 10.0) / 10.0 + " arcmin";
                 tint: Theme.text-secondary;
             }
-            // Keeps the last stat at its own width instead of stretching label and value apart.
+            // Keeps the stats at their own width instead of stretching label and value apart.
             Rectangle { horizontal-stretch: 1; }
         }
-                // The Zones (ASET-style) line: label, a 60 px stacked bar, the shares, and what the
-        // numbers were scored under after a " · ". It is the last row on every layout (the
-        // phone wraps it); the label and the bar then stay on a row of their own.
+        // The Zones (ASET-style) line: label, a 60 px stacked bar and the shares. The phone
+        // wraps it; the label and the bar then stay on a row of their own.
         if MetricsModel.has-metrics && MetricsModel.has-aset && !root.compact: HorizontalLayout {
             spacing: 8px;
             Text { text: "Zones (ASET-style)"; font-size: 11px; font-weight: 600; color: Theme.text-muted; vertical-alignment: center; }
             VerticalLayout { alignment: center; ZonesBar {} }
             Text {
                 horizontal-stretch: 1;
-                text: MetricsModel.zones-text + (MetricsModel.scored-under-text != "" ? " · " + MetricsModel.scored-under-text : "");
+                text: MetricsModel.zones-text;
                 font-size: 11px;
                 color: Theme.text-secondary;
                 vertical-alignment: center;
@@ -143,20 +180,35 @@ export component MetricsHud inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
             }
             Text {
-                text: MetricsModel.zones-text + (MetricsModel.scored-under-text != "" ? " · " + MetricsModel.scored-under-text : "");
+                text: MetricsModel.zones-text;
                 font-size: 11px;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
-                // Two lines when the scored-under note joins the shares.
-                min-height: MetricsModel.scored-under-text != "" ? 30px : 15px;
             }
         }
-        // No zones measured: the scored-under note keeps its own line.
-        if MetricsModel.has-metrics && !MetricsModel.has-aset && MetricsModel.scored-under-text != "": Text {
+        // What the numbers were scored under, the last lines on every layout. A long map name
+        // never widens the HUD: the wide one elides it, the narrow one wraps it.
+        if MetricsModel.has-metrics && MetricsModel.scored-under-text != "" && !root.compact: Text {
             text: MetricsModel.scored-under-text;
             font-size: 11px;
             color: Theme.text-muted;
+            preferred-width: 0px;
             overflow: elide;
+        }
+        if MetricsModel.has-metrics && MetricsModel.scored-under-text != "" && root.compact: Text {
+            text: MetricsModel.scored-under-text;
+            font-size: 11px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            height: self.preferred-height;
+        }
+        if MetricsModel.has-metrics && MetricsModel.glow-note-text != "": Text {
+            text: MetricsModel.glow-note-text;
+            font-size: 11px;
+            color: Theme.text-muted;
+            preferred-width: 0px;
+            wrap: word-wrap;
+            height: self.preferred-height;
         }
         if !MetricsModel.has-metrics: Text {
             text: MetricsModel.status-text;

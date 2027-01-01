@@ -526,6 +526,48 @@ mod tests {
         );
     }
 
+    /// The text shown to the user claims no grade it does not carry. No reason quotes
+    /// the "Excellent" grade, every High-band reason says the band is "index 1.8 and above"
+    /// (spessartine, zircon and CZ read it too, not only diamond), and the one source that
+    /// quotes a grading range gives its figures, which are the row's own.
+    #[test]
+    fn window_texts_name_their_band_and_claim_no_grade_the_row_does_not_hold() {
+        let high: Vec<&Entry> = WINDOWS
+            .iter()
+            .filter(|entry| entry.material == MaterialClass::High)
+            .collect();
+        assert_eq!(high.len(), 5, "one High row per metric");
+        for entry in WINDOWS {
+            assert!(
+                !entry.window.reason.contains("Excellent"),
+                "{:?}: {}",
+                entry.metric,
+                entry.window.reason
+            );
+            assert_ne!(entry.window.source, "");
+        }
+        for entry in &high {
+            assert!(
+                entry.window.reason.contains("index 1.8 and above"),
+                "{:?}: {}",
+                entry.metric,
+                entry.window.reason
+            );
+        }
+        let pavilion = high
+            .iter()
+            .find(|entry| entry.metric == Metric::PavilionAngle)
+            .expect("a High pavilion row");
+        assert!(
+            pavilion.window.source.contains(&format!(
+                "{:.1} to {:.1}",
+                pavilion.window.min, pavilion.window.max
+            )),
+            "{}",
+            pavilion.window.source
+        );
+    }
+
     /// Every non-Round shape falls back to the generic Round/Mid lapidary
     /// window for every metric -- never silently `None`.
     #[test]

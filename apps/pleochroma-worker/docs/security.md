@@ -1,4 +1,4 @@
-# pleochroma-worker — trust model (protocol 47)
+# pleochroma-worker — trust model (protocol 53)
 
 What `serve` actually protects, what it doesn't, and what each security-relevant flag
 costs you. For the commands themselves see [the README](../README.md); for how the
@@ -9,7 +9,7 @@ makes two questions load-bearing: *who may connect*, and *what may they make thi
 machine do*. They are answered by different mechanisms and it is worth keeping them
 apart.
 
-This page describes wire protocol **47** (Pleochroma 0.12.4). Every app, the coordinator
+This page describes wire protocol **53**. Every app, the coordinator
 and every worker must run the same version; a peer on another protocol is refused at
 the handshake. The window (the default) and `--headless` use the same code paths, so
 everything below holds for both.
@@ -51,8 +51,8 @@ flowchart LR
 `serve` accepts viewers on the viewer port (7878) and `pleochroma-worker join` render
 workers on a separate worker port (7880). A client certificate records its role in its
 Common Name: `worker:<name>` for a worker, anything else for a viewer (a viewer
-`--name` may not start with `worker:`, so the prefix only ever comes from an explicit
-`--role worker`). Each listener checks the certificate against its own allowlist, but
+`--name` may not start with `worker:`, `monitor:` or `admin:`, so a prefix only ever
+comes from an explicit role). Each listener checks the certificate against its own allowlist, but
 only for a certificate of *its* role; the role itself is enforced at `HELLO`. A
 certificate of the other role is not looked up in any allowlist at the TLS stage: it
 completes the handshake, takes a connection slot and a database handle, and is then
@@ -92,6 +92,10 @@ counted) rather than summed. It does not check whether the numbers are *right*: 
 malicious or broken worker that passed both gates can spoil the images it contributes
 to with plausible-looking values.
 
+Joined workers also receive preview batch scenes, as they receive chunk scenes. The
+coordinator relays the finished PNGs to the viewer unchanged. There is no new port, role
+or key: a batch lane runs over the worker's existing connection, under the same two gates.
+
 The build check at pairing time compares what the worker *reports about itself* — a
 hash of its crate version and a hash of its physics source tree. A modified worker can
 report anything, so this catches mismatched installs, not a hostile peer; and an unknown
@@ -103,7 +107,8 @@ its line from `allowlist-workers.txt`.
 
 Scenes lit by an HDR map carry only the map's SHA-256. A node that lacks the bytes asks
 its peer (the viewer, or the coordinator) and stores them in its bounded asset cache
-(`PLEOCHROMA_ASSET_CACHE_DIR`, see the README). A cached file is named by its hash
+(`PLEOCHROMA_ASSET_CACHE_DIR`, then the settings file, then the default; see the README,
+which also says that a value that does not parse is ignored with a warning). A cached file is named by its hash
 alone — a peer never supplies a path or file name — and its bytes are verified against
 that hash when written and re-verified when read. The cache is capped
 (`PLEOCHROMA_ASSET_CACHE_MIB`, least recently used files evicted first), and a single
@@ -206,8 +211,11 @@ that client's key.
 
 ### Other properties worth knowing
 
-- **`serve` needs `ca.key` when enrollment is enabled** — minting a certificate
-  requires signing. `--no-enroll` avoids this entirely.
+- **`serve` reads `ca.key` at run time, on three paths** — minting an enrolled certificate
+  (token enrollment), the start's server-certificate migration and the address watch's
+  reissue of the server certificate each need to sign. `--no-enroll` ends the first path
+  only; the other two still read `ca.key` whenever the server certificate has to be
+  reissued, so keep the key readable to the account that runs `serve`.
 - **A `serve` restart drops every pending enrollment.** Fail-closed, and intended:
   pending bundles live only in memory.
 - **`cert issue-token` needs loopback and the operator secret.** The peer must be on
@@ -221,8 +229,17 @@ that client's key.
   must run as a user who can read that directory. A local user who can read the PKI
   directory is trusted: they could equally read `ca.key` and mint certificates
   directly.
-- Key material is held in `Zeroizing` wrappers so ordinary `Drop` overwrites it. Nothing
-  protects against an abrupt process kill.
+- Key material is held in wiping buffers so ordinary `Drop` overwrites it: the CA key text
+  and the `rcgen` key pair read from it (`rcgen`'s `zeroize` feature is on), every freshly
+  serialized private key, the pending client key, the request frame that carries a claim
+  or operator secret (read with the zeroizing frame reader), and the one fixed-size buffer
+  the claimed reply is encoded into (written from the key's wrapper, never through a plain
+  `String`, and wiped as soon as the frame is written). The claiming side wipes its own
+  frames the same way. The issued pairing code and link in an `Issued` reply are wiped when the
+  reply (`IssuedToken`) is dropped; the copies a window makes to show or copy them are
+  wiped by the window (the clipboard text it reads back is held the same way), except the
+  QR picture, whose pixels the toolkit frees without zeroing. Nothing protects against an
+  abrupt process kill.
 
 ## Pairing links and codes
 
@@ -251,14 +268,16 @@ adds addresses and a role, not trust.
 ### The code lifecycle
 
 - **180 seconds, one TTL.** Every code, whatever its role, lives 180 seconds from issue.
-- **Single use.** A successful claim consumes it; the allowlist entry appears only then.
+- **Single use.** A successful claim consumes it; the allowlist entry appears only then. A
+  claim that fails on this side (the reply cannot be written, or the allowlist cannot be
+  updated) puts the code back with its original expiry, so the device can try again.
 - **Expired and used look the same.** A claim with a wrong, expired or already used code
   gets the one answer "invalid, expired, or already used" (on screen: "This code has
   expired or was already used."). The difference is deliberate: telling them apart would
   let a guesser learn which codes once existed.
 - **At most 64 pending codes** at a time per listener; a restart drops all of them.
 - **The window cancels its own codes.** Closing the pairing dialog, switching tabs,
-  refreshing and pairing all cancel the code that was live, so no old code stays valid.
+  refreshing and pairing all cancel the code that was live, so no earlier code stays valid.
   Refreshing stops after five automatic renewals ("Code paused") and waits for a click.
 - **Paired from an address.** A claim carries only the code, never a name, so the window
   shows the address that claimed it and keeps "Not my device — remove access" one click
@@ -268,7 +287,7 @@ adds addresses and a role, not trust.
 
 Phones and desktops dial an address that changes (Wi-Fi to Ethernet, a new network). A
 certificate that lists only IP addresses would stop matching. Every coordinator server
-certificate issued since 0.12.0 therefore also carries the DNS name
+certificate therefore also carries the DNS name
 `coordinator.pleochroma.invalid`, and a pairing client verifies the server against that
 name whatever address it dialed. The `.invalid` domain is reserved (RFC 2606) and never
 resolves; the name is only compared against the certificate, never looked up.
@@ -279,19 +298,30 @@ comes only from the CA the token pins. Only the name that is matched differs. A
 certificate without the fixed name (a coordinator that has not migrated) is checked
 against the dialed name, exactly as before.
 
-The first 0.12.0 start reissues a `server.pem` that lacks the fixed name, with the same
-CA, so every paired device keeps working. Reissued certificates list `localhost`,
+A start reissues a `server.pem` that lacks the fixed name (read from the certificate's
+Subject Alternative Names, not its Common Name) or whose key does not match it, with the
+same CA, so every paired device keeps working. Reissued certificates list `localhost`,
 `127.0.0.1`, the LAN IPv4 addresses of the physical adapters (virtual adapters such as
 Hyper-V, WSL, Docker and VPN tunnels are left out unless nothing else exists) and any
-extra names the owner added.
+extra names the owner added. A certificate is built from the settings' extra names and the
+addresses the computer has now, and from nothing else: a name removed in the settings is
+gone from the next certificate (the first start after the change reissues it), and the
+addresses of networks the computer has left do not pile up. The names an older certificate
+lists (`--host`, `--ip`, a VPN address) are taken into the settings once, at the first start
+that builds the certificate from them; `cert issue-server --config` keeps its names there. A
+coordinator without a settings file keeps the names its certificate lists.
 
 ### Hot certificate swap
 
-A running coordinator reads its LAN addresses every 10 seconds. When the set changes it
-mints a new server certificate with the same CA and swaps it into the listeners without a
-restart. Established connections are not touched. A machine with no usable address keeps
-its current certificate. Nothing about trust changes: the CA stays the same, so no device
-has to pair again.
+A running coordinator reads its LAN addresses every 10 seconds. When the served
+certificate lacks one of them, lists a name the settings no longer hold (or lacks one they
+hold), or ends within 90 days, it mints a new server certificate
+with the same CA and swaps it into the listeners without a restart. An address that only
+leaves, or returns to one the certificate already lists, reissues nothing. A reissue that
+fails is reported once and retried after 1, 2, 4 ... up to 32 watch intervals. Established
+connections are not touched. A machine with no usable address keeps its current
+certificate. A certificate never ends after the CA that signed it. Nothing about trust
+changes: the CA stays the same, so no device has to pair again.
 
 ### Addresses in a claim
 
@@ -306,7 +336,7 @@ receives it.
 A coordinator can announce itself as `_pleochroma._tcp` so an app can list it. The TXT
 record has two public values and no secret:
 
-- `v`: the protocol version (47);
+- `v`: the protocol version (`PROTOCOL_VERSION`);
 - `ca`: 16 hex characters, the first 8 bytes of SHA-256 over the CA fingerprint.
 
 The tag lets an app skip coordinators of other owners without revealing the CA
@@ -415,7 +445,7 @@ panic message, a window title or the clipboard history. What enforces that:
 | `--insecure-no-tls` | Everything: no TLS, no authentication, no client identity. Refused on a non-loopback bind, and every accepted connection logs a warning. Local debugging only. |
 | `--no-enroll` | The token path, for viewers and workers alike. The manual `cert issue-client` workflow still works; this just opens no extra port. |
 | `--no-workers` | Nothing — it *removes* exposure: no worker port and no worker enrollment listener are opened. |
-| `--max-job-memory-mib` | Raising it lets allowlisted viewers make the coordinator hold more memory for in-flight jobs spread over workers. Each job is charged `width × height × 48` bytes, but that is only its base cost: every joined-worker lane also holds several full-frame buffers of its own, so the real memory of a job spread over many workers is a multiple of the charge. |
+| `--max-job-memory-mib` | Raising it lets allowlisted viewers make the coordinator hold more memory for in-flight jobs spread over workers. Each job is charged `width × height × 48` bytes plus `width × height × 48` bytes for every lane (each joined worker and the coordinator's own lane), plus `width × height × 12` bytes for every lane and one more for chunks parked ahead of the merge, plus its HDR map and any viewer contribution; a job whose lanes do not all fit runs on as many as do. |
 
 ## What this does *not* protect against
 

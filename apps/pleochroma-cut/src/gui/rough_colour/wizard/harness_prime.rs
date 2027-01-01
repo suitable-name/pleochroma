@@ -1,13 +1,12 @@
 //! UI harness only (feature `ui-harness`): puts the open wizard in the state a cutter has after a
-//! capture session, so the Rough Color tutorial video can walk every page of the strip.
+//! capture session, so tutorial recordings and UI scenarios can drive the real step controls.
 //!
 //! The wizard opens from a saved plan with the plan's stored color: two cached working-resolution
 //! photos, the zones and the fit report (see `harness_seed_rough_color_plan`). That opens only
 //! Compare and Accept, because the other steps stand on facts that a camera rig and a capture
 //! session produce (`steps::StepFacts`): a picked rig, the mesh aligned to it in the Locate
-//! window, a stone photo and a white frame for two views, and an applied calibration. Those cannot
-//! be filmed, and loading a photo through the window would throw the restored fit away. So this
-//! fills those facts directly:
+//! window, a stone photo and a white frame for two views, and an applied calibration. The
+//! tutorial and UI scenarios supply those facts while preserving the restored fit:
 //!
 //! * a stored rig: the default eight-camera layout, named [`RIG_NAME`];
 //! * the alignment: the rough's mesh centred on the rig's origin;
@@ -21,10 +20,14 @@
 use super::{
     context::AlignmentSnapshot,
     host::{Host, with_host},
+    steps::MIN_VIEWS,
     view_model::push_all,
     work::{self, BacklightChoice, CameraChoice},
 };
-use pleochroma_cut_core::rough_plan::locate::{Projection, RigProfile, Rigid};
+use pleochroma_cut_core::rough_plan::{
+    locate::{Projection, RigProfile, Rigid},
+    shape::hull,
+};
 use std::{path::PathBuf, rc::Rc};
 
 /// The name of the seeded rig, as the Checklist step's rig list shows it.
@@ -38,22 +41,24 @@ const RIG_ELEVATION_DEG: f64 = 20.0;
 
 /// The focal length of every camera, in pixels: the 20 mm rough fills about two thirds of the
 /// image height at [`RIG_DISTANCE_MM`].
-const RIG_FOCAL_PX: f64 = 30_000.0;
+const RIG_FOCAL_PX: f64 = 750.0;
 
 /// The size of every camera image, pixels.
-const RIG_IMAGE_SIZE: [u32; 2] = [3_200, 2_400];
+///
+/// The camera keeps the framing of a 3200 x 2400 rig (the focal length scales with the image
+/// size), while the stone region stays below the working resolution: the synthetic trace and the
+/// color fit then run on the same code paths on a grid small enough for an unoptimized or
+/// instrumented build (about the working size of the fit's timing fixtures).
+const RIG_IMAGE_SIZE: [u32; 2] = [80, 60];
 
 /// The refractive index the rig assumes for the stone (quartz).
 const RIG_STONE_N: f64 = 1.55;
 
-/// The mean white frame colour the calibration is built from, linear RGB.
+/// The mean white frame color the calibration is built from, linear RGB.
 const WHITE_RGB: [f64; 3] = [0.9, 0.9, 0.9];
 
 /// Half the edge of the seeded rough (a notched 20 mm cube), mm: the translation that centres it.
 const ROUGH_HALF_EDGE_MM: f64 = 10.0;
-
-/// The fewest views the wizard needs photos for before it opens the Calibration step.
-const MIN_VIEWS: usize = 2;
 
 /// Fills the open wizard's rig, alignment, photo files and calibration (see the module docs).
 /// `photos` holds one `(stone photo, white frame)` pair per view, starting with the first view.
@@ -65,6 +70,26 @@ const MIN_VIEWS: usize = 2;
 pub fn prime(photos: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     with_host(|host| prime_host(host, photos))
         .unwrap_or_else(|| Err("The rough color wizard is not open.".to_owned()))
+}
+
+/// Adds a copy of the picked rig under `name` to the rig list of the open wizard. Nothing is
+/// stored.
+///
+/// # Errors
+///
+/// The wizard is not open or has no rig picked; the sentence says which.
+pub fn add_rig(name: &str) -> Result<(), String> {
+    with_host(|host| {
+        {
+            let mut state = host.state.borrow_mut();
+            let mut rig = state.rig().cloned().ok_or("The wizard has no rig picked.")?;
+            name.clone_into(&mut rig.name);
+            state.rigs.push(rig);
+        }
+        push_all(host);
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("The rough color wizard is not open.".to_owned()))
 }
 
 fn prime_host(host: &Rc<Host>, photos: &[(PathBuf, PathBuf)]) -> Result<(), String> {
@@ -97,7 +122,7 @@ fn prime_host(host: &Rc<Host>, photos: &[(PathBuf, PathBuf)]) -> Result<(), Stri
                 rotation: [0.0; 3],
                 translation: [-ROUGH_HALF_EDGE_MM; 3],
             },
-            mesh_id,
+            scan: hull::scan_of(mesh_id),
             photos: photos
                 .iter()
                 .map(|(stone, _)| Some(stone.clone()))

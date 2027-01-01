@@ -13,23 +13,34 @@
 //! unchanged around whatever design a command produced, so `solve --out` and `retarget --out`
 //! never drop what the file held. Nothing is minted: no new id and no timestamp, which is what
 //! keeps the output deterministic.
+//!
+//! What the `.psdd` loader set aside or repaired (`LoadedDesign::load_notes`) goes to standard
+//! error, one `note: FILE: ...` line each ([`Loaded::with_load_notes`]), so a report on standard
+//! output does not change with it.
 
-use crate::{materials::Catalogue, outcome::CliError};
+use crate::{
+    materials::Catalogue,
+    outcome::{CliError, CommandResult, Outcome},
+};
 use pleochroma::{geometry::stone_metrics::ExternalProportions, optics::materials::GemMaterial};
 use pleochroma_cut_core::{
     Design,
     native::{
         AttachmentBlob, CustomMaterialSnapshot, DesignExtras, DesignMetadata, design_from_str,
-        design_to_string, try_gem_material_from_custom_snapshot,
+        design_to_string, try_gem_material_from_custom_snapshot, unused_snapshot_curves_sentence,
     },
 };
 use pleochroma_editor::{
     cut_sheet::SheetDetails,
-    files::{InputFileKind, convert_foreign_design},
+    files::{InputFileKind, convert_foreign_design, converted_refusal},
     loading::design_from_asc_text,
 };
 use pleochroma_formats::{asc::decode_asc_bytes, native::design::DESIGN_EXTENSION_DOTTED};
-use std::path::Path;
+use std::{fmt::Write as _, path::Path};
+
+/// How the load note on unused per-axis curves begins. The rest of that sentence is also what
+/// the scoring note says of a library material, which is not repeated.
+const UNUSED_CURVES_LEAD: &str = "The custom material's per-axis curves are not used. ";
 
 /// What a `.psdd` file holds besides the design itself.
 #[derive(Debug, Default)]
@@ -57,6 +68,8 @@ pub struct Loaded {
     /// The most decimals a facet record of the schedule writes its mast with ([`mast_decimals`]);
     /// `None` for a `.psdd` file, which stores no schedule text.
     pub mast_decimals: Option<usize>,
+    /// What the loader set aside or repaired in a `.psdd` file, for standard error.
+    load_notes: Vec<String>,
     kept: Kept,
 }
 
@@ -82,15 +95,15 @@ pub fn mast_decimals(asc_text: &str) -> Option<usize> {
         .max()
 }
 
-/// The design's display name: its first non-blank header line, else `file_name` without its
-/// extension.
+/// The design's display name: its first non-blank header line that is no marker, else
+/// `file_name` without its extension.
 fn display_name(design: &Design, file_name: &str) -> String {
     design
         .meta
         .headers
         .iter()
         .map(|header| header.trim())
-        .find(|header| !header.is_empty())
+        .find(|header| !header.is_empty() && !pleochroma_formats::asc::is_marker_header(header))
         .map_or_else(
             || {
                 Path::new(file_name).file_stem().map_or_else(
@@ -117,8 +130,62 @@ impl Loaded {
             source,
             notes,
             mast_decimals: None,
+            load_notes: Vec::new(),
             kept,
         }
+    }
+
+    /// One `note: FILE: ...` line for each thing the loader set aside or repaired that none
+    /// of the texts in `shown` already states.
+    #[must_use]
+    pub fn load_note_lines(&self, shown: &[&str]) -> String {
+        let mut lines = String::new();
+        for note in &self.load_notes {
+            let said = note.strip_prefix(UNUSED_CURVES_LEAD).unwrap_or(note);
+            if !shown.iter().any(|text| text.contains(said)) {
+                let _ = writeln!(lines, "note: {}: {note}", self.file_name);
+            }
+        }
+        lines
+    }
+
+    /// [`Self::load_note_lines`] after one line for each of [`Self::notes`], for a command
+    /// whose output carries no report: nothing else says them.
+    #[must_use]
+    pub fn all_note_lines(&self) -> String {
+        let mut lines = String::new();
+        for note in &self.notes {
+            let _ = writeln!(lines, "note: {}: {note}", self.file_name);
+        }
+        let loader = self.load_note_lines(&[&lines]);
+        lines.push_str(&loader);
+        lines
+    }
+
+    /// [`Self::with_load_notes`] for a command without a report: [`Self::all_note_lines`] at
+    /// the head of standard error.
+    ///
+    /// # Errors
+    ///
+    /// The error of `result`, for a file with no note.
+    pub fn with_all_notes(&self, result: CommandResult) -> CommandResult {
+        headed(&self.all_note_lines(), result)
+    }
+
+    /// `result`, the result of a command on this file, with [`Self::load_note_lines`] at the
+    /// head of its standard error. A failed command keeps them ahead of its error line. A file
+    /// with no load note leaves `result` as it is.
+    ///
+    /// # Errors
+    ///
+    /// The error of `result`, for a file with no load note.
+    pub fn with_load_notes(&self, result: CommandResult) -> CommandResult {
+        if self.load_notes.is_empty() {
+            return result;
+        }
+        let outcome = result.unwrap_or_else(|error| Outcome::failure(&error));
+        let lines = self.load_note_lines(&[&outcome.stdout, &outcome.stderr]);
+        headed(&lines, Ok(outcome))
     }
 
     /// A design that did not come from a file, for the tests.
@@ -133,6 +200,16 @@ impl Loaded {
         )
     }
 
+    /// The custom material snapshot the file carried, under the design's own material name;
+    /// `None` when the file carried none.
+    #[must_use]
+    pub fn file_snapshot(&self) -> Option<(&str, &CustomMaterialSnapshot)> {
+        Some((
+            self.design.material.name.as_deref()?,
+            self.kept.custom_material.as_ref()?,
+        ))
+    }
+
     /// The custom material the file carried, as a `GemMaterial` under the design's own
     /// material name; `None` when the file carried none.
     ///
@@ -141,10 +218,7 @@ impl Loaded {
     /// [`CliError::design`] when the file's snapshot holds a number a material cannot be built
     /// from.
     pub fn file_material(&self) -> Result<Option<GemMaterial>, CliError> {
-        let (Some(name), Some(snapshot)) = (
-            self.design.material.name.as_deref(),
-            self.kept.custom_material.as_ref(),
-        ) else {
+        let Some((name, snapshot)) = self.file_snapshot() else {
             return Ok(None);
         };
         try_gem_material_from_custom_snapshot(name, snapshot)
@@ -215,6 +289,17 @@ impl Loaded {
     }
 }
 
+/// `result` with `lines` at the head of its standard error, a failure's error line after
+/// them; without lines, `result` as it is.
+fn headed(lines: &str, result: CommandResult) -> CommandResult {
+    if lines.is_empty() {
+        return result;
+    }
+    let mut outcome = result.unwrap_or_else(|error| Outcome::failure(&error));
+    outcome.stderr.insert_str(0, lines);
+    Ok(outcome)
+}
+
 /// Reads and opens the design file at `path`.
 ///
 /// # Errors
@@ -249,7 +334,7 @@ pub fn from_bytes(file_name: &str, bytes: &[u8]) -> Result<Loaded, CliError> {
         InputFileKind::Design => from_native(file_name, bytes),
         InputFileKind::Gem | InputFileKind::Gcs => from_foreign(file_name, kind, bytes),
         InputFileKind::Hdr => Err(CliError::design(format!(
-            "{file_name}: a Radiance .hdr file is an environment map, not a design"
+            "{file_name}: a Radiance .hdr file is an HDR map, not a design"
         ))),
     }
 }
@@ -258,7 +343,7 @@ fn from_asc(file_name: &str, bytes: &[u8]) -> Result<Loaded, CliError> {
     let text = decode_asc_bytes(bytes);
     let loaded = design_from_asc_text(file_name, &text, None).map_err(|error| {
         CliError::design(format!(
-            "{file_name}: not a readable .asc cutting schedule: {error}"
+            "{file_name}: not readable .asc cutting instructions: {error}"
         ))
     })?;
     let mut opened = Loaded::new(
@@ -277,9 +362,7 @@ fn from_foreign(file_name: &str, kind: InputFileKind, bytes: &[u8]) -> Result<Lo
         .map_err(|error| CliError::design(format!("{file_name}: {error}")))?;
     let mut loaded = design_from_asc_text(&converted.asc_file_name, &converted.asc_text, None)
         .map_err(|error| {
-            CliError::design(format!(
-                "{file_name}: the converted schedule does not parse: {error}"
-            ))
+            CliError::design(format!("{file_name}: {}", converted_refusal(&error)))
         })?;
     loaded.design.apply_imported_frosting(&converted.frosting);
     let notes = converted
@@ -313,6 +396,12 @@ fn from_native(file_name: &str, bytes: &[u8]) -> Result<Loaded, CliError> {
                 .to_string(),
         );
     }
+    notes.extend(
+        loaded
+            .restorable_custom_material
+            .as_ref()
+            .and_then(unused_snapshot_curves_sentence),
+    );
     let kept = Kept {
         printed_proportions: loaded.printed_proportions,
         custom_material: loaded.restorable_custom_material,
@@ -320,13 +409,15 @@ fn from_native(file_name: &str, bytes: &[u8]) -> Result<Loaded, CliError> {
         metadata: loaded.metadata,
         attachments: loaded.attachments,
     };
-    Ok(Loaded::new(
+    let mut opened = Loaded::new(
         loaded.design,
         file_name,
         DESIGN_EXTENSION_DOTTED,
         notes,
         kept,
-    ))
+    );
+    opened.load_notes = loaded.load_notes;
+    Ok(opened)
 }
 
 #[cfg(test)]
@@ -360,10 +451,34 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_shown_under_its_title_and_not_under_a_marker() {
+        let mut design = testing::template();
+        design.meta.headers = vec![
+            "RECONSTRUCTED -- x".to_string(),
+            "  My Stone ".to_string(),
+        ];
+        assert_eq!(display_name(&design, "stones/x.asc"), "My Stone");
+        design.meta.headers.truncate(1);
+        assert_eq!(display_name(&design, "stones/x.asc"), "x");
+    }
+
+    #[test]
     fn a_bad_asc_names_the_file() {
         let error = from_bytes("junk.asc", b"this is not a schedule").expect_err("not a schedule");
         assert_eq!(error.code, EXIT_DESIGN);
         assert!(error.message.starts_with("junk.asc:"), "{}", error.message);
+    }
+
+    #[test]
+    fn an_unreadable_asc_file_is_called_by_its_name() {
+        let error = from_bytes("stone.asc", b"this is not a schedule").expect_err("not readable");
+        assert!(
+            error
+                .message
+                .starts_with("stone.asc: not readable .asc cutting instructions: "),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -409,8 +524,8 @@ mod tests {
             "{}",
             unknown.message
         );
-        let hdr = from_bytes("sky.hdr", b"#?RADIANCE").expect_err("environment map");
-        assert!(hdr.message.contains("environment map"), "{}", hdr.message);
+        let hdr = from_bytes("sky.hdr", b"#?RADIANCE").expect_err("an HDR map");
+        assert!(hdr.message.contains("is an HDR map"), "{}", hdr.message);
         for error in [unknown, hdr] {
             assert_eq!(error.code, EXIT_DESIGN);
         }
@@ -431,6 +546,181 @@ mod tests {
         assert_eq!(loaded.design.tiers.len(), 1);
         assert_eq!(loaded.file_name, "on-disk.asc");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A file whose per-axis curves lie in the wrong order opens, and a note says that the
+    /// curves are not used.
+    #[test]
+    fn a_files_unused_per_axis_curves_are_noted() {
+        let mut snapshot =
+            CustomMaterialSnapshot::new(1.76, 0.02, -0.008, None, "Trigonal", "UniaxialNegative");
+        snapshot.dispersion_model_e =
+            Some(pleochroma_formats::native::DispersionModelDto::Cauchy {
+                a: 1.8,
+                b: 0.0105,
+                c: 0.0,
+            });
+        let mut design = testing::template();
+        design.material.name = Some("Crossed".to_string());
+        let extras = DesignExtras {
+            custom_material: Some(&snapshot),
+            ..DesignExtras::default()
+        };
+        let text = design_to_string(&design, None, &extras).expect("writes");
+        let loaded = from_bytes("crossed.psdd", text.as_bytes()).expect("opens");
+        assert!(
+            loaded.notes.iter().any(|note| note
+                .starts_with("The custom material's per-axis curves are not used. At 380 nm")),
+            "{:?}",
+            loaded.notes
+        );
+        assert!(
+            loaded
+                .file_material()
+                .is_ok_and(|material| material.is_some())
+        );
+    }
+
+    /// Every command that opens a design says what the loader set aside, once, on standard
+    /// error under the file's name; a whole file gets no line, and standard output is the
+    /// same with the damaged value as without it.
+    #[test]
+    fn load_notes_go_to_standard_error_and_leave_standard_output_alone() {
+        let path = testing::write_design("load-notes.psdd", &testing::template());
+        let target = testing::temp_path("load-notes-out.asc")
+            .to_string_lossy()
+            .into_owned();
+        let commands: [&[&str]; 6] = [
+            &["info", &path],
+            &["info", &path, "--json"],
+            &["solve", &path],
+            &["validate", &path],
+            &["metrics", &path, "--ri", "1.76", "--csv"],
+            &["export", &path, "--out", &target],
+        ];
+        let clean: Vec<_> = commands.iter().map(|words| testing::run(words)).collect();
+        let mut text = std::fs::read_to_string(&path).expect("the fixture");
+        text.push_str("\n[render_effects.inclusions]\npreset = \"Future Silk\"\ndensity = 0.5\n");
+        std::fs::write(&path, text).expect("the fixture folder is writable");
+        for (words, clean) in commands.iter().zip(clean) {
+            let damaged = testing::run(words);
+            assert!(!clean.stderr.contains("note: load-notes.psdd"), "{words:?}");
+            assert_eq!(damaged.stdout, clean.stdout, "{words:?}");
+            assert_eq!(damaged.exit, clean.exit, "{words:?}");
+            assert!(
+                damaged
+                    .stderr
+                    .starts_with("note: load-notes.psdd: The inclusion preset \"Future Silk\""),
+                "{words:?}: {}",
+                damaged.stderr
+            );
+            assert_eq!(
+                damaged.stderr.matches("Future Silk").count(),
+                1,
+                "{words:?}"
+            );
+        }
+    }
+
+    /// The sentence on unused per-axis curves stands in a report's own notes, or goes to
+    /// standard error, never both.
+    #[test]
+    fn the_unused_curves_sentence_is_said_once() {
+        let mut snapshot =
+            CustomMaterialSnapshot::new(1.76, 0.02, -0.008, None, "Trigonal", "UniaxialNegative");
+        snapshot.dispersion_model_e =
+            Some(pleochroma_formats::native::DispersionModelDto::Cauchy {
+                a: 1.8,
+                b: 0.0105,
+                c: 0.0,
+            });
+        let mut design = testing::template();
+        design.material.name = Some("Crossed".to_string());
+        let extras = DesignExtras {
+            custom_material: Some(&snapshot),
+            ..DesignExtras::default()
+        };
+        let path = testing::temp_path("load-notes-curves.psdd");
+        let text = design_to_string(&design, None, &extras).expect("writes");
+        std::fs::write(&path, text).expect("the fixture folder is writable");
+        let path = path.to_string_lossy().into_owned();
+        let target = testing::temp_path("load-notes-curves.asc")
+            .to_string_lossy()
+            .into_owned();
+        // `info` lists the sentence in its report; `export` has no report.
+        for words in [vec!["info", &path], vec!["export", &path, "--out", &target]] {
+            let outcome = testing::run(&words);
+            let said = format!("{}{}", outcome.stdout, outcome.stderr);
+            assert_eq!(
+                said.matches("per-axis curves are not used").count(),
+                1,
+                "{words:?}: {said}"
+            );
+        }
+    }
+
+    /// `export` and `census` print no report, so a draft flag goes to standard error; the
+    /// written file is the one of a finished design.
+    #[test]
+    fn a_draft_is_noted_by_the_commands_without_a_report() {
+        let path = testing::temp_path("draft-notes.psdd");
+        let target = testing::temp_path("draft-notes-out.asc")
+            .to_string_lossy()
+            .into_owned();
+        let design = testing::template();
+        let write = |draft| {
+            let text = pleochroma_cut_core::native::design_to_string_with_draft(
+                &design,
+                None,
+                &DesignExtras::default(),
+                draft,
+            )
+            .expect("writes");
+            std::fs::write(&path, text).expect("the fixture folder is writable");
+        };
+        let input = path.to_string_lossy().into_owned();
+        let line = "note: draft-notes.psdd: the file was saved as a draft because the design did \
+                    not solve at the time\n";
+
+        write(false);
+        let clean = testing::run(&["export", &input, "--out", &target]);
+        assert_eq!(clean.stderr, "");
+        write(true);
+        let draft = testing::run(&["export", &input, "--out", &target]);
+        assert_eq!(draft.stderr, line);
+        assert_eq!(draft.stdout, clean.stdout);
+        assert_eq!(draft.files, clean.files);
+        let census = testing::run(&["census", &input, "--targets", "1.8", "--modes", "shift"]);
+        assert_eq!(census.stderr.matches(line).count(), 1, "{}", census.stderr);
+    }
+
+    /// What the `.gcs` converter says is printed once each by `export`, which has no report.
+    #[test]
+    fn converter_warnings_are_noted_by_export() {
+        let whole = testing::write_design("converter-notes.psdd", &testing::template());
+        let gcs = testing::temp_path("converter-notes.gcs")
+            .to_string_lossy()
+            .into_owned();
+        let exported = testing::run(&["export", &whole, "--out", &gcs]);
+        let text = testing::file_text(&exported, &gcs).expect("a .gcs file");
+        // An element the reader does not know, ahead of the first one it does.
+        let text = text.replacen("<index", "<unhandled/>\n<index", 1);
+        std::fs::write(&gcs, &text).expect("the fixture folder is writable");
+        let expected = from_bytes("converter-notes.gcs", text.as_bytes())
+            .expect("opens")
+            .notes
+            .iter()
+            .map(|note| format!("note: converter-notes.gcs: {note}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        assert!(expected.contains("unhandled"), "{expected}");
+
+        let target = testing::temp_path("converter-notes-out.asc")
+            .to_string_lossy()
+            .into_owned();
+        let outcome = testing::run(&["export", &gcs, "--out", &target]);
+        assert_eq!(outcome.stderr, expected);
+        assert_eq!(outcome.stdout, "");
     }
 
     #[test]

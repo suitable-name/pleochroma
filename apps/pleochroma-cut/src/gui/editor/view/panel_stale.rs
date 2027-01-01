@@ -1,34 +1,32 @@
 //! The editor panel refresh without a solve.
 //!
 //! [`refresh_editor_panel_stale`] runs after every edit that is not the explicit "Solve". It is
-//! the counterpart of [`super::panel::refresh_editor_panel_from_solve`]. The Deep Solve and
+//! the counterpart of [`super::panel::refresh_editor_panel`]. The Deep Solve and
 //! Optimize availability pushes are shared by both paths.
 
 use super::{
     design_label::design_label,
-    panel::{push_tier_list_and_undo_redo, push_yield_material_scratch},
-    solve_results::{deep_solve_hint, optimize_hint},
+    panel::{push_design_yield_texts, push_tier_list_and_undo_redo},
+    solve_results::deep_solve_hint,
     state::{
-        EditorState, ScratchDelta, TOOLTIP_LINE_CHARS, preform_y_offset_mm_text, result_is_stale,
-        tier_items_stale_with_last_solved, wrap_tooltip_text,
+        EditorState, ScratchGroup, ScratchGroups, tier_items_stale_with_last_solved,
     },
 };
 use crate::{
-    AngleItem, EditorModel,
+    AngleItem, EditorModel, SolverState, UndoRedoLabels,
     bridge::render_thread::RenderContext,
     gui::{
-        editor::{auto_solve, stale},
+        editor::{auto_solve, optimize_panel::Hinges, stale},
         solid_preview::preview_state::SolidLastSolved,
     },
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
-use pleochroma_cut_core::PreformShape;
 use pleochroma_editor::{
-    loading::preform_source_note, view_model::rows::manufacturability_warnings_counted,
+    HistoryDesignId, ResultBasis,
+    view_model::rows::{LastSolve, manufacturability_warnings_counted},
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
-    cell::Cell,
     collections::BTreeSet,
     sync::{Arc, Mutex, PoisonError, atomic::Ordering as AtomicOrdering},
 };
@@ -44,11 +42,11 @@ struct FormSyncMark {
     tier_count: usize,
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The [`FormSyncMark`] the last refresh recorded (`None` before the first). UI
     /// thread only: every caller is a Slint callback, and keeping the mark here leaves
     /// `EditorState` untouched by a purely presentational bookkeeping value.
-    static LAST_FORM_SYNC: Cell<Option<FormSyncMark>> = const { Cell::new(None) };
+    static LAST_FORM_SYNC: Option<FormSyncMark>, holds: |_| false;
 }
 
 /// Whether the Tier form owes a re-seed after a refresh, and if so whether the tier
@@ -88,21 +86,51 @@ fn push_form_reseed_pulse(ui: &crate::MainWindow, tier_count_changed: bool) {
     model.set_form_reseed_pulse(pulse.wrapping_add(1));
 }
 
+/// The note and the cheater offset of each row of the identities list (the flat tiers, then the
+/// concave ones), notes first: "" for none and for a concave row.
+fn annotation_texts(state: &EditorState) -> (Vec<SharedString>, Vec<SharedString>) {
+    let flat = state.design.tiers.len();
+    (0..flat + state.design.concave_tiers.len())
+        .map(|row| {
+            let tier = (row < flat).then_some(row);
+            let note = tier
+                .and_then(|row| state.design.tier_note(row))
+                .map_or_else(SharedString::new, SharedString::from);
+            let offset = tier
+                .and_then(|row| state.design.cheater_offset_deg(row))
+                .map_or_else(SharedString::new, |deg| deg.to_string().into());
+            (note, offset)
+        })
+        .unzip()
+}
+
 /// Re-seeds the Tier inspector form when an edit landed since the previous refresh and the
 /// selected tier is still there.
 ///
 /// The form is a snapshot that only a selection change loads. Without this, an edit that keeps
-/// the selection would leave pre-edit values in the form, and Save Tier would write them back.
+/// the selection would leave pre-edit values in the form, and its next commit would write them back.
 /// `EditorInspector.reseed_after_external_change` decides what the pulse does per form: a clean
 /// form follows the design, a dirty one keeps the draft.
 pub(super) fn sync_tier_form_with_design(ui: &crate::MainWindow, state: &EditorState) {
+    let model = ui.global::<EditorModel>();
+    if model.get_tier_form_revision().as_str() != state.current_generation().to_string() {
+        let identities: Vec<SharedString> = (0..state.design.tiers.len()
+            + state.design.concave_tiers.len())
+            .map(|row| state.tier_form_identity(row).into())
+            .collect();
+        model.set_tier_form_identities(ModelRc::new(VecModel::from(identities)));
+        let (notes, offsets) = annotation_texts(state);
+        model.set_tier_note_texts(ModelRc::new(VecModel::from(notes)));
+        model.set_tier_cheater_texts(ModelRc::new(VecModel::from(offsets)));
+        model.set_tier_form_revision(state.current_generation().to_string().into());
+    }
     let now = FormSyncMark {
         generation: state.generation.load(AtomicOrdering::Relaxed),
         // Concave tiers count too: a concave row is a selectable table row, and adding or
         // removing one is as structural as it is for a flat tier.
         tier_count: state.design.tiers.len() + state.design.concave_tiers.len(),
     };
-    let previous = LAST_FORM_SYNC.with(|cell| cell.replace(Some(now)));
+    let previous = LAST_FORM_SYNC.with_mut(|last| last.replace(now));
     let selected = ui.global::<EditorModel>().get_selected_tier_index();
     let selection_survives = usize::try_from(selected).is_ok_and(|index| index < now.tier_count);
     if let Some(tier_count_changed) = form_reseed_request(previous, now, selection_survives) {
@@ -116,46 +144,20 @@ pub(super) fn refresh_deep_solve_availability(ui: &crate::MainWindow, state: &Ed
     let (available, hint) = deep_solve_hint(state);
     ui.global::<EditorModel>()
         .set_deep_solve_available(available);
-    ui.global::<EditorModel>()
-        .set_deep_solve_tooltip(wrap_tooltip_text(&hint, TOOLTIP_LINE_CHARS).into());
     ui.global::<EditorModel>().set_deep_solve_hint(hint.into());
 }
 
-/// Pushes Optimize's `available` and `hint` properties (see [`optimize_hint`]). Both refresh
-/// paths call it.
-///
-/// It also re-derives `optimize_can_apply` against the current generation, so Apply is greyed
-/// out as soon as an edit makes the pending result stale. The Optimize run callbacks set the
-/// property to false when a run starts, and when it ends without a result that can be applied.
-pub(super) fn refresh_optimize_availability(ui: &crate::MainWindow, state: &EditorState) {
-    let (available, hint) = optimize_hint(state, configured_optimize_max_evaluations(ui));
-    ui.global::<EditorModel>().set_optimize_available(available);
-    // Tooltip-only text: hand-wrapped (see `refresh_deep_solve_availability`).
-    ui.global::<EditorModel>()
-        .set_optimize_hint(wrap_tooltip_text(&hint, TOOLTIP_LINE_CHARS).into());
-
-    let current_generation = state.generation.load(AtomicOrdering::Relaxed);
-    let can_apply = state
-        .pending_optimize
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|(_, started_generation)| *started_generation == current_generation);
-    ui.global::<EditorModel>().set_optimize_can_apply(can_apply);
-    // The Optimize tab's own state. It restates the availability above, with the anchored-tier
-    // choice taken into account.
-    crate::gui::editor::optimize_panel::refresh(ui, state);
-}
-
-/// The evaluation budget a fresh Optimize run would use, read from
-/// `EditorModel.optimize_budget_text` with `pleochroma_editor::optimize_view::parse_budget`.
-/// An empty, unreadable or zero value falls back to the default budget. A run reads the same
-/// property through the same parser, so the quoted number matches the one a click uses.
-fn configured_optimize_max_evaluations(ui: &crate::MainWindow) -> usize {
-    pleochroma_editor::optimize_view::parse_budget(
-        &ui.global::<EditorModel>().get_optimize_budget_text(),
-    )
-    .unwrap_or(pleochroma_editor::optimize_view::DEFAULT_BUDGET)
+/// Brings the Optimize tab up to date (`optimize_panel::refresh`, which owns the button's state
+/// and its hint) and re-derives whether the waiting result can be applied. Both refresh paths
+/// call it; `solved` is the design's current solve when the caller holds one, which the
+/// Optimize tab needs to measure the hinges of a pinned design's anchored tiers.
+pub(super) fn refresh_optimize_availability(
+    ui: &crate::MainWindow,
+    state: &EditorState,
+    solved: Option<&[SolvedTier]>,
+) {
+    let hinges = solved.map_or(Hinges::Unknown, Hinges::Solve);
+    crate::gui::editor::optimize_panel::refresh(ui, state, hinges);
 }
 
 /// The no-solve counterpart of [`super::panel::refresh_editor_panel`], run after every edit
@@ -165,8 +167,8 @@ fn configured_optimize_max_evaluations(ui: &crate::MainWindow) -> usize {
 ///
 /// It re-seeds the Tier form (see [`sync_tier_form_with_design`]), then calls
 /// [`auto_solve::on_edit`], which schedules the debounced background solve.
-/// [`push_stale_content`] is the part without that call, for `refresh_all`'s large-design
-/// path, which dispatches its own background solve.
+/// [`push_stale_content`] is the part without that call, for `refresh_all`, which dispatches
+/// its own background solve.
 ///
 /// `dirty` holds the tier indices the edit touched, as `tier_items_stale_with_last_solved`
 /// reads them. Pass every index when the edit's reach is not tracked, as Undo, Redo, a gear
@@ -219,15 +221,16 @@ fn restamp_cache(
     tier_count: usize,
 ) -> Option<Vec<SolvedTier>> {
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let (cached_generation, masts) = guard.as_ref()?;
+    let held = guard.as_ref()?;
     let keeps = finish_keeps_solve(
-        *cached_generation,
-        masts.len(),
+        held.generation,
+        held.masts.len(),
         current_generation,
         tier_count,
     );
-    let masts = keeps.then(|| masts.clone())?;
-    *guard = Some((current_generation, masts.clone()));
+    let masts = keeps.then(|| held.masts.clone())?;
+    // A finish-only edit moves no mast: the entry keeps its design as well.
+    *guard = guard.take().map(|held| held.restamped(current_generation));
     drop(guard);
     Some(masts)
 }
@@ -241,13 +244,16 @@ fn restamp_cache(
 ///
 /// The rest acts only when the last-solved cache holds the masts of the generation just before
 /// this edit (so exactly one edit, this one, has landed since; see [`finish_keeps_solve`]). Then
-/// it re-stamps that cache and the render context's planes to the new generation, drops the
-/// queued re-solve (a pending dispatch and the debounce timer would only repeat the kept masts,
-/// and could leave the strip on "Solving..."), and pushes the panel from the kept masts (a
-/// material edit changes the RI chips and the weight). The manufacturability findings are the
-/// worker's, kept for the solve (`kept_findings`), so the UI thread does not run the whole pass.
-/// The Baseline strip is re-scored (its figures read the haze). In every other state it is
-/// [`refresh_editor_panel_stale`].
+/// it re-stamps that cache and the render context's planes to the new generation, retires the
+/// running or waiting solve (it would only repeat the kept masts, and could leave the strip on
+/// "Solving..."). With the worker's manufacturability findings of those masts at hand
+/// (`kept_findings`) it pushes the panel here (a material edit changes the RI chips and the
+/// weight) and re-scores the Baseline strip (its figures read the haze). Without them the solve
+/// worker builds the panel from the kept masts, so the window thread never runs the pass (see
+/// [`look_refresh`]). In every other state it is [`refresh_editor_panel_stale`].
+///
+/// While a background solve of these masts runs, it goes on; its result is brought to the look
+/// of the moment it lands.
 ///
 /// Call it only after an edit for which `Edit::keeps_masts` holds.
 pub(in crate::gui::editor) fn refresh_editor_panel_finish_only(
@@ -256,87 +262,193 @@ pub(in crate::gui::editor) fn refresh_editor_panel_finish_only(
     state: &mut EditorState,
 ) {
     let current_generation = state.generation.load(AtomicOrdering::Relaxed);
-    state.keep_deep_solve_current(current_generation.saturating_sub(1));
-    let Some(masts) = keep_cached_masts(state, current_generation) else {
-        refresh_editor_panel_stale(ui, render_ctx, state, &BTreeSet::new());
-        return;
-    };
-    // The kept masts need no new solve: whatever was queued for the design before this edit
-    // would only repeat them.
-    auto_solve::clear_queued_solve();
-    // The picture's planes are this design's planes: carry their claim to the new generation so
-    // the trace is not reported as one edit behind.
-    RenderContext::lock(render_ctx).restamp_editor_generation(current_generation);
-    super::viewport::push_trace_staleness(ui, render_ctx, state);
-    push_stale_generation_badges(ui, state, current_generation);
-    let findings = super::kept_findings::carry_forward(
-        current_generation.saturating_sub(1),
-        current_generation,
-    );
-    super::panel::refresh_editor_panel_from_solve_with(
-        ui,
-        render_ctx,
-        state,
-        Ok(masts.clone()),
-        super::panel::FindingsPass::Worker(findings.as_deref()),
-    );
-    // The Baseline strip scores the masts it is fed; the figures depend on the haze.
-    crate::gui::editor::baseline::on_solved(&state.design, &masts, current_generation);
+    if let Some(before) = state.design_before_last_change().cloned() {
+        state.keep_deep_solve_current(&before);
+    }
+    auto_solve::carry_masts(current_generation.saturating_sub(1), current_generation);
+    let kept = keep_cached_masts(state, current_generation);
+    if kept.is_some() {
+        // The kept masts need no new solve: one that waits or runs for the design before this
+        // edit would only repeat them.
+        auto_solve::retire_solve(ui);
+        // The picture's planes are this design's planes: carry their claim to the new
+        // generation so the trace is not reported as one edit behind.
+        restamp_previous_render(render_ctx, current_generation);
+        super::viewport::push_trace_staleness(ui, render_ctx, state);
+        push_stale_generation_badges(ui, state);
+    }
+    let findings = kept.as_ref().and_then(|_| {
+        super::kept_findings::carry_forward(
+            current_generation.saturating_sub(1),
+            current_generation,
+        )
+    });
+    match (look_refresh(kept.is_some(), findings.is_some()), kept) {
+        (LookRefresh::OnTheWorker, Some(masts)) => {
+            push_design_beside_the_panel(ui, render_ctx, state);
+            auto_solve::rebuild_for_the_look(
+                ui,
+                render_ctx,
+                Some(auto_solve::LiveDesign::of(state)),
+                Some(masts),
+            );
+        }
+        (LookRefresh::Here, Some(masts)) => {
+            super::panel::refresh_editor_panel_from_solve_with(
+                ui,
+                render_ctx,
+                state,
+                Ok(masts.clone()),
+                findings.as_deref(),
+            );
+            // The Baseline strip scores the masts it is fed; the figures depend on the haze.
+            let fed = Arc::new(state.design.clone());
+            crate::gui::editor::baseline::on_solved(&fed, &masts, current_generation);
+        }
+        _ => {
+            if !auto_solve::solves_the_masts_of(current_generation) {
+                refresh_editor_panel_stale(ui, render_ctx, state, &BTreeSet::new());
+                return;
+            }
+            // The solve under way finds this design's masts: only what the panel shows of
+            // the look changes.
+            push_unsolved_content(ui, render_ctx, state, &BTreeSet::new());
+        }
+    }
     crate::gui::editor::guide::check_progress(ui, state);
 }
 
-/// Keeps the last solve current after an RI range apply, which changes no mast, no plane and no
-/// finish. The edit bumped the generation, so without this the last-solved cache and the planes'
-/// owner would stay one generation behind, and the next finish-only edit (a haze change, say)
-/// would find the cache two behind and drop the design to "Not solved".
-///
-/// It re-stamps like [`refresh_editor_panel_finish_only`] does when the cache is exactly one
-/// generation behind (same gate, [`finish_keeps_solve`]), but pushes nothing else: the panel
-/// already shows the solve. Returns whether the solve was kept; `false` leaves everything alone.
-pub(in crate::gui::editor) fn keep_solve_after_range_apply(
+/// How the panel is brought to a changed look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookRefresh {
+    /// No masts are kept: the panel shows no solve of the design.
+    Stale,
+    /// The masts are kept and their findings are not: the solve worker builds the panel.
+    OnTheWorker,
+    /// The masts and their findings are at hand: the panel is built here.
+    Here,
+}
+
+/// `masts`: the last solve's masts are kept. `findings`: the worker's findings of them are.
+const fn look_refresh(masts: bool, findings: bool) -> LookRefresh {
+    match (masts, findings) {
+        (false, _) => LookRefresh::Stale,
+        (true, false) => LookRefresh::OnTheWorker,
+        (true, true) => LookRefresh::Here,
+    }
+}
+
+/// What the window shows of the design beside the figures of its solve: the settings, the
+/// preform fields, the form texts, the history state and the label. The panel the solve worker
+/// builds brings none of them.
+fn push_design_beside_the_panel(
     ui: &crate::MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     state: &EditorState,
-) -> bool {
-    let current_generation = state.generation.load(AtomicOrdering::Relaxed);
-    if keep_cached_masts(state, current_generation).is_none() {
-        return false;
+) {
+    let delta = state.record_scratch_push();
+    super::inspector::refresh_design_settings(ui, render_ctx, state, delta);
+    super::preform_push::sync_preform_edit_epoch(ui, state);
+    if delta.changed(ScratchGroup::Preform) {
+        super::preform_push::push_preform_shape(ui, &state.design.preform);
     }
-    RenderContext::lock(render_ctx).restamp_editor_generation(current_generation);
-    let _ = super::kept_findings::carry_forward(
-        current_generation.saturating_sub(1),
-        current_generation,
-    );
+    push_design_yield_texts(ui, state);
+    sync_tier_form_with_design(ui, state);
+    push_history_state(ui, state);
+    ui.global::<EditorModel>()
+        .set_design_label(design_label(state).into());
+    refresh_deep_solve_availability(ui, state);
+    crate::gui::editor::design_moved::note(ui, state);
+}
+
+fn restamp_previous_render(render_ctx: &Arc<Mutex<RenderContext>>, current_generation: u64) {
+    use crate::bridge::render_thread::PlanesOwner;
+    let mut ctx = RenderContext::lock(render_ctx);
+    if matches!(ctx.planes_owner, PlanesOwner::Editor { generation }
+        if generation.checked_add(1) == Some(current_generation))
+    {
+        ctx.restamp_editor_generation(current_generation);
+    }
+}
+
+/// The refresh after the RI range choice changed: by a pick, a typed end, Undo or Redo.
+/// `generation_before` is the generation the change started from.
+///
+/// The choice moves no facet, so the stone is the same one: a solve or a frame in flight is
+/// carried to the new generation (`auto_solve::carry_over`), and so are the kept masts, the
+/// planes' owner, the findings and the Baseline's masts. No solve status is written: a solved
+/// design stays solved, a running solve keeps its banner, an unsolved design stays unsolved.
+pub(in crate::gui::editor) fn refresh_after_range_change(
+    ui: &crate::MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    state: &EditorState,
+    generation_before: u64,
+) {
+    let now = state.current_generation();
+    auto_solve::carry_over(generation_before, now);
+    let masts = keep_cached_masts(state, now);
+    restamp_previous_render(render_ctx, now);
+    let _ = super::kept_findings::carry_forward(generation_before, now);
+    if let Some(masts) = &masts {
+        crate::gui::editor::baseline::on_solved(&Arc::new(state.design.clone()), masts, now);
+    }
     super::viewport::push_trace_staleness(ui, render_ctx, state);
-    push_stale_generation_badges(ui, state, current_generation);
-    true
+    push_stale_generation_badges(ui, state);
+    sync_tier_form_with_design(ui, state);
+    push_history_state(ui, state);
+    crate::gui::editor::design_moved::note(ui, state);
+    crate::gui::editor::guide::check_progress(ui, state);
+}
+
+/// Writes the unsaved mark and the Undo and Redo state of `state` into the window: the Edit
+/// menu and the hover hints read them.
+fn push_history_state(ui: &crate::MainWindow, state: &EditorState) {
+    let editor = ui.global::<EditorModel>();
+    editor.set_is_dirty(state.is_dirty());
+    editor.set_can_undo(state.history().can_undo());
+    editor.set_can_redo(state.history().can_redo());
+    let labels = ui.global::<UndoRedoLabels>();
+    labels.set_undo_label(state.undo_hint().into());
+    labels.set_redo_label(state.redo_hint().into());
 }
 
 /// The stale flags of the analysis results, part of [`push_stale_content`]. They are recomputed
 /// on every edit, so the "Stale" badge appears as soon as a result is outdated.
-fn push_stale_generation_badges(
-    ui: &crate::MainWindow,
-    state: &EditorState,
-    current_generation: u64,
-) {
-    ui.global::<EditorModel>()
-        .set_deep_solve_stale(result_is_stale(
-            state.deep_solve_result_generation,
-            current_generation,
-        ));
-    let optimize_result_generation = state
-        .pending_optimize
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .map(|(_, generation)| *generation);
-    ui.global::<EditorModel>()
-        .set_optimize_stale(result_is_stale(
-            optimize_result_generation,
-            current_generation,
-        ));
-    // The Retarget proposal has no generation field in `EditorState`, so `stale` tracks it.
-    stale::refresh_badges(ui, current_generation);
+fn push_stale_generation_badges(ui: &crate::MainWindow, state: &EditorState) {
+    push_deep_solve_badge(ui, state);
+    crate::gui::editor::optimize_panel::push_result_state(ui, state);
+    stale::refresh_badges(ui, &state.current_design_id());
+}
+
+/// Whether the end of the last Deep Solve, told for `end`, belongs to the design `now`: no
+/// run goes, one has ended, and the design has not changed since.
+#[must_use]
+pub(super) fn end_is_current(
+    running: bool,
+    end: Option<&ResultBasis>,
+    now: &HistoryDesignId,
+) -> bool {
+    !running && end.is_some_and(|basis| basis.describes(now))
+}
+
+/// The "Stale" badge of the Deep Solve result, and whether the end of the last run is current.
+/// The badge is off while a run goes, because no result is on screen then. Rows without a
+/// basis are out of date.
+pub(in crate::gui::editor) fn push_deep_solve_badge(ui: &crate::MainWindow, state: &EditorState) {
+    let model = ui.global::<EditorModel>();
+    let now = state.current_design_id();
+    let basis = state.deep_solve_result_basis.as_ref();
+    let rows = model.get_deep_solve_tier_rows().row_count();
+    model.set_deep_solve_stale(
+        !model.get_deep_solve_running()
+            && (rows > 0 && !basis.is_some_and(|basis| basis.describes(&now))
+                || pleochroma_editor::basis_is_stale(basis, &now)),
+    );
+    model.set_deep_solve_end_is_current(end_is_current(
+        model.get_deep_solve_running(),
+        state.deep_solve_end.as_ref(),
+        &now,
+    ));
 }
 
 /// Pushes the two counts the status strip reads, "N manufacturability warnings (M facets)":
@@ -388,39 +500,22 @@ fn push_stale_warnings(ui: &crate::MainWindow, state: &EditorState) {
 }
 
 /// The preform and yield part of [`push_stale_content`]. The preform scratch fields reseed only
-/// when the design's preform changed (`delta.preform`). The mm readouts and the yield figures
+/// when the design's preform changed (`ScratchGroup::Preform`). The mm readouts and the yield figures
 /// need a solve, so they are cleared on every stale push.
-fn push_stale_preform_and_yield(ui: &crate::MainWindow, state: &EditorState, delta: &ScratchDelta) {
-    if delta.preform {
-        let preform = &state.design.preform;
-        // A planned piece shows its bounding box in the Block form; the note under the shape
-        // says where it came from (empty for a block or cylinder).
-        ui.global::<EditorModel>()
-            .set_preform_shape_index(match preform.shape {
-                PreformShape::Block | PreformShape::Planes(_) => 0,
-                PreformShape::Cylinder { .. } => 1,
-            });
-        ui.global::<EditorModel>()
-            .set_preform_source_note(preform_source_note(preform).into());
-        ui.global::<EditorModel>()
-            .set_preform_half_width(format!("{:.4}", preform.half_width).into());
-        ui.global::<EditorModel>()
-            .set_preform_length_over_width(format!("{:.4}", preform.length_over_width).into());
-        ui.global::<EditorModel>()
-            .set_preform_depth(format!("{:.4}", preform.depth).into());
+fn push_stale_preform_and_yield(ui: &crate::MainWindow, state: &EditorState, delta: ScratchGroups) {
+    super::preform_push::sync_preform_edit_epoch(ui, state);
+    if delta.changed(ScratchGroup::Preform) {
+        super::preform_push::push_preform_shape(ui, &state.design.preform);
     }
     ui.global::<EditorModel>()
         .set_preform_half_width_mm_text("".into());
     ui.global::<EditorModel>()
         .set_preform_depth_mm_text("".into());
-    // `mm_per_unit: None` always resolves to `""`.
-    ui.global::<EditorModel>().set_preform_y_offset_mm(
-        preform_y_offset_mm_text(state.design.preform_y_offset, None).into(),
-    );
+    super::preform_push::push_preform_y_offset(ui, state.design.preform_y_offset, None);
 
-    // The form fields are seeded when their value changed (`delta`). The read-only figures
-    // are cleared, since they need a solve.
-    push_yield_material_scratch(ui, state, delta);
+    // The design's own yield values are pushed again. The read-only figures are cleared,
+    // since they need a solve.
+    push_design_yield_texts(ui, state);
     ui.global::<EditorModel>()
         .set_volumetric_yield_text("".into());
     ui.global::<EditorModel>().set_carat_weight_text("".into());
@@ -479,6 +574,28 @@ fn push_stale_proportions_reset(ui: &crate::MainWindow) {
         .set_proportion_verdict_girdle_reason("".into());
 }
 
+/// The last solve's tier-tagged readings and the rows they no longer describe: `dirty` plus
+/// every row an earlier edit named since that solve
+/// ([`crate::gui::solid_preview::preview_state::LastSolved`]'s `dirty_since`). With no cached solve, or one recorded without the design it was solved
+/// for, `None` and `dirty` alone.
+fn stale_masts_and_dirty(dirty: &BTreeSet<usize>) -> (Option<LastSolve>, BTreeSet<usize>) {
+    let Some(cache) = auto_solve::solid_last_solved() else {
+        return (None, dirty.clone());
+    };
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.as_mut().map_or_else(
+        || (None, dirty.clone()),
+        |held| {
+            let all_dirty = held.accumulate_dirty(dirty);
+            let last = held
+                .design
+                .as_deref()
+                .and_then(|design| LastSolve::new(design, held.masts.clone()));
+            (last, all_dirty)
+        },
+    )
+}
+
 /// The no-solve content push, without the auto-solve hook. See [`refresh_editor_panel_stale`].
 /// Each part pushes its own group of `EditorModel` properties.
 pub(super) fn push_stale_content(
@@ -487,36 +604,44 @@ pub(super) fn push_stale_content(
     state: &EditorState,
     dirty: &BTreeSet<usize>,
 ) {
-    super::viewport::push_trace_staleness(ui, render_ctx, state);
-    let current_generation = state.generation.load(AtomicOrdering::Relaxed);
-    push_stale_generation_badges(ui, state, current_generation);
+    push_unsolved_content(ui, render_ctx, state, dirty);
+    push_not_solved(ui);
+}
 
-    let delta = state.record_scratch_push();
-    let n_d = super::inspector::refresh_design_settings(ui, render_ctx, state, &delta);
-    // The last solve from before this edit still describes the rows `dirty` does not name. It
-    // is read from the shared handle, and its generation is not checked: `dirty` already says
-    // which rows changed.
-    let last_solved = auto_solve::solid_last_solved().and_then(|cache| {
-        cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .map(|(_, solved)| solved)
-    });
-    let tiers =
-        tier_items_stale_with_last_solved(&state.design, n_d, last_solved.as_deref(), dirty);
-    push_tier_list_and_undo_redo(ui, state, tiers);
-    // After the tier rows: the form re-seeds from `EditorModel.tiers`.
-    sync_tier_form_with_design(ui, state);
-
+/// The strip's "Not solved".
+pub(in crate::gui::editor) fn push_not_solved(ui: &crate::MainWindow) {
     ui.global::<EditorModel>().set_status_text(
         "Not solved -- click Solve to compute masts and validate this design.".into(),
     );
     ui.global::<EditorModel>().set_status_is_problem(true);
-    ui.global::<EditorModel>().set_solve_state("stale".into());
+    ui.global::<EditorModel>().set_solve_state(SolverState::Stale);
+}
+
+/// Everything of [`push_stale_content`] but the strip: the panel of a design whose rows show no
+/// solve of it.
+fn push_unsolved_content(
+    ui: &crate::MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    state: &EditorState,
+    dirty: &BTreeSet<usize>,
+) {
+    auto_solve::forget_panel();
+    super::viewport::push_trace_staleness(ui, render_ctx, state);
+    push_stale_generation_badges(ui, state);
+
+    let delta = state.record_scratch_push();
+    let n_d = super::inspector::refresh_design_settings(ui, render_ctx, state, delta);
+    // The last solve from before this edit still describes the rows `dirty` does not name. It
+    // is read from the shared handle, and its generation is not checked: `dirty` already says
+    // which rows changed.
+    let (last_solved, dirty) = stale_masts_and_dirty(dirty);
+    let tiers = tier_items_stale_with_last_solved(&state.design, n_d, last_solved.as_ref(), &dirty);
+    push_tier_list_and_undo_redo(ui, state, tiers);
+    // After the tier rows: the form re-seeds from `EditorModel.tiers`.
+    sync_tier_form_with_design(ui, state);
 
     push_stale_warnings(ui, state);
-    push_stale_preform_and_yield(ui, state, &delta);
+    push_stale_preform_and_yield(ui, state, delta);
     push_stale_proportions_reset(ui);
     // The overall verdict on screen no longer describes this design: dim it and hold its
     // Fix buttons until the next solve brings a new one (`gui::editor::verdict`).
@@ -527,102 +652,8 @@ pub(super) fn push_stale_content(
         .set_design_label(design_label(state).into());
 
     refresh_deep_solve_availability(ui, state);
-    refresh_optimize_availability(ui, state);
+    refresh_optimize_availability(ui, state, None);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{FormSyncMark, finish_keeps_solve, form_reseed_request, restamp_cache};
-    use crate::gui::solid_preview::preview_state::SolidLastSolved;
-    use std::sync::{Arc, Mutex};
-
-    const fn mark(generation: u64, tier_count: usize) -> FormSyncMark {
-        FormSyncMark {
-            generation,
-            tier_count,
-        }
-    }
-
-    #[test]
-    fn a_new_generation_with_a_surviving_selection_requests_a_reseed() {
-        assert_eq!(
-            form_reseed_request(Some(mark(4, 6)), mark(5, 6), true),
-            Some(false),
-            "an in-place edit re-seeds without claiming the tier count moved"
-        );
-    }
-
-    #[test]
-    fn a_tier_count_change_is_reported_in_the_request() {
-        assert_eq!(
-            form_reseed_request(Some(mark(4, 6)), mark(5, 7), true),
-            Some(true)
-        );
-        assert_eq!(
-            form_reseed_request(Some(mark(4, 6)), mark(5, 5), true),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn an_unchanged_design_never_requests_a_reseed() {
-        assert_eq!(
-            form_reseed_request(Some(mark(4, 6)), mark(4, 6), true),
-            None,
-            "a refresh with no edit must not disturb a form being typed into"
-        );
-    }
-
-    #[test]
-    fn a_vanished_selection_leaves_the_form_to_the_reset_pulse() {
-        assert_eq!(
-            form_reseed_request(Some(mark(4, 6)), mark(5, 5), false),
-            None
-        );
-        assert_eq!(form_reseed_request(None, mark(1, 0), false), None);
-    }
-
-    #[test]
-    fn the_first_refresh_reseeds_once() {
-        assert_eq!(form_reseed_request(None, mark(1, 3), true), Some(false));
-    }
-
-    #[test]
-    fn a_finish_only_edit_keeps_a_solved_design_solved() {
-        // Solved at generation 7, one edit (the haze) later: still solved. The decision reads
-        // the cache alone, so a solved design that shows a problem ("failed" on the strip: a
-        // vanished facet, say) is kept as well as a clean one.
-        assert!(finish_keeps_solve(7, 12, 8, 12));
-    }
-
-    /// A kept solve is re-stamped one generation at a time: a finish edit then an RI-range apply
-    /// then another finish edit all keep it, and a gap (an edit that did not re-stamp) does not.
-    #[test]
-    fn the_cache_follows_consecutive_finish_edits_but_not_a_gap() {
-        let cache: SolidLastSolved = Arc::new(Mutex::new(Some((7, Vec::new()))));
-        let stamp = || cache.lock().expect("locks").as_ref().map(|(g, _)| *g);
-        assert!(restamp_cache(&cache, 8, 0).is_some(), "the haze edit");
-        assert_eq!(stamp(), Some(8));
-        assert!(restamp_cache(&cache, 9, 0).is_some(), "the RI range apply");
-        assert_eq!(stamp(), Some(9));
-        assert!(restamp_cache(&cache, 10, 0).is_some(), "the next haze edit");
-        // Generation 11 was a geometry edit that re-stamped nothing, so 12 is two behind.
-        assert!(restamp_cache(&cache, 12, 0).is_none());
-        assert_eq!(stamp(), Some(10), "a refused edit leaves the cache alone");
-        // A different tier count never keeps it.
-        assert!(restamp_cache(&cache, 11, 1).is_none());
-    }
-
-    #[test]
-    fn a_cache_from_older_edits_or_another_tier_count_is_not_kept() {
-        // Two edits since the cache was filled: an earlier one may have moved a mast.
-        assert!(!finish_keeps_solve(6, 12, 8, 12));
-        // The cache is not behind at all (nothing to carry) or ahead of the design.
-        assert!(!finish_keeps_solve(8, 12, 8, 12));
-        assert!(!finish_keeps_solve(9, 12, 8, 12));
-        // The tier count moved since the masts were solved.
-        assert!(!finish_keeps_solve(7, 11, 8, 12));
-        // A cache stamped with the largest generation has no next one.
-        assert!(!finish_keeps_solve(u64::MAX, 12, 0, 12));
-    }
-}
+mod tests;

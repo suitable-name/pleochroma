@@ -1,0 +1,103 @@
+e033e3f67fd51d3a	T1.1	T1.1.1	token-claimed-roundtrips-token-id	required	TokenClaimed carries an optional token id through a wire round trip
+e033e3f67fd51d3a	T1.1	T1.1.1	pump-publishes-claimed-token-id	required	The worker pump publishes the id of the claimed code from the retained record
+e033e3f67fd51d3a	T1.1	T1.1.1	unissued-code-claim-has-no-id	required	A claim of a code not issued through the control API carries no token id
+666f98e8b79d9608	T1.1	T1.1.2	issued-token-carries-remaining-lifetime	required	The IssuedToken reply carries the seconds left at the moment the reply is written
+666f98e8b79d9608	T1.1	T1.1.2	issued-token-carries-stored-name	required	The IssuedToken reply carries the name the coordinator stored with the code
+666f98e8b79d9608	T1.1	T1.1.2	absurd-lifetime-clamped	required	An absurd token lifetime is clamped where the reply enters the process and never panics
+666f98e8b79d9608	T1.1	T1.1.2	issued-token-wipes-secrets-on-drop	required	IssuedToken wipes its token and link when dropped
+a3e62a368b2d40a0	T1.1	T1.1.3	status-new-fields-roundtrip	required	A status with every new typed field set survives a wire round trip
+a3e62a368b2d40a0	T1.1	T1.1.3	status-reports-coordinator-clock	required	The status reports the coordinator's own time in Unix seconds
+a3e62a368b2d40a0	T1.1	T1.1.3	status-reports-library-problem-and-count	required	The status says why the library did not open and gives a real design count, recounted after library changes
+a3e62a368b2d40a0	T1.1	T1.1.3	status-reports-accept-any-and-route-kind	required	The status carries accept-any-certificate and the render route kind as typed values
+a3e62a368b2d40a0	T1.1	T1.1.3	status-reports-job-limits-and-retention	required	The status reports the job store limits in force and the retention in seconds
+a3e62a368b2d40a0	T1.1	T1.1.3	status-reports-saved-and-pending-settings	required	The status carries saved settings and the list of those differing from the running value
+a3e62a368b2d40a0	T1.1	T1.1.3	status-rows-carry-fingerprint	required	Each render computer row carries its certificate fingerprint
+a3e62a368b2d40a0	T1.1	T1.1.3	status-rate-is-f64	required	The render rate is carried as f64 without a narrowing cast
+8645763d924c15ee	T1.1	T1.1.4	commands-address-computer-by-fingerprint	required	A disconnect, rename or remove command reaches only the computer with that fingerprint among same-named ones
+8645763d924c15ee	T1.1	T1.1.4	rename-and-remove-access-commands	required	Rename and remove-access commands for allowed render computers exist at the device-command permission level
+be9bfd96ef7eba2c	T1.1	T1.1.5	log-lines-have-growing-sequence	required	Each log line carries a growing sequence number and a process run id, and round-trips
+be9bfd96ef7eba2c	T1.1	T1.1.5	resubscribe-gets-no-line-twice	required	A subscription or logs request after sequence n returns no line twice
+be9bfd96ef7eba2c	T1.1	T1.1.5	client-restarts-on-new-run-id	required	The client appends only new lines and starts over when the run id changes
+4f6f0027b65f7143	T1.1	T1.1.6	analysis-request-sends-zoning-payload	required	Tilt, RI range and pattern score requests of a zoned material send the zoning payload first, under the render capability
+4f6f0027b65f7143	T1.1	T1.1.6	analysis-handlers-attach-zones	required	The three analysis handlers attach the zones before validation so the score matches local and differs from the base
+4f6f0027b65f7143	T1.1	T1.1.6	bad-zoning-payload-refused	required	A bad zoning payload on an analysis request is refused
+4f6f0027b65f7143	T1.1	T1.1.6	unclaimed-zoning-payload-discarded	required	A zoning payload for a request id that never claims it is discarded when the request ends
+85cac4270717ba95	T1.1	T1.1.7	heartbeat-carries-samples-traced	required	The worker heartbeat carries samples traced in the current chunk or batch item and round-trips
+85cac4270717ba95	T1.1	T1.1.7	growing-progress-is-not-stalled	required	A worker sending growing progress longer than the stall window is not failed
+85cac4270717ba95	T1.1	T1.1.7	no-progress-is-stalled	required	A worker that sends neither progress nor frame bytes is failed by the stall rule
+85cac4270717ba95	T1.1	T1.1.7	cpu-rows-count-as-progress	required	For a CPU sub-batch, finished rows count as progress
+fd2c4f8f7cae9f8b	T1.1	T1.1.8	new-error-codes-roundtrip	required	REQUEST_IN_FLIGHT and JOB_STORE_FAILED round-trip in every reply family that can carry them
+fd2c4f8f7cae9f8b	T1.1	T1.1.8	in-flight-request-is-answered	required	A request arriving while another owns the connection is refused with REQUEST_IN_FLIGHT, not dropped
+fd2c4f8f7cae9f8b	T1.1	T1.1.8	job-io-failure-is-job-store-failed	required	A job store read or write failure answers JOB_STORE_FAILED, not JOB_STATE
+a88dca5ef914c16a	T1.2	T1.2.1	no-bare-thread-spawn	required	The rules test fails on any bare thread spawn in the worker sources
+a88dca5ef914c16a	T1.2	T1.2.1	named-spawn-sets-name	required	A thread started by the helper carries the given name
+a88dca5ef914c16a	T1.2	T1.2.1	refused-spawn-returns-error	required	A refused thread start comes back as an error without a panic
+a88dca5ef914c16a	T1.2	T1.2.1	accept-loop-refused-spawn-drops-one	required	A refused thread start in an accept loop refuses that one connection and the loop goes on
+a88dca5ef914c16a	T1.2	T1.2.1	pairing-dialog-refused-spawn-shows-error	required	The pairing dialog shows an error when its thread cannot start
+a88dca5ef914c16a	T1.2	T1.2.1	hdr-decode-refused-spawn-handled	required	A refused HDR decode thread start is handled as an error
+a88dca5ef914c16a	T1.2	T1.2.1	remote-admin-refused-spawn-handled	required	A refused thread start on the remote admin page is handled as an error
+a88dca5ef914c16a	T1.2	T1.2.1	control-events-refused-spawn-handled	required	A refused control events thread start is handled as an error
+9f29fbd1ef2057bb	T1.2	T1.2.2	accept-error-backs-off	required	Repeated accept errors back off with growing, capped sleeps and then serve the next good connection
+9f29fbd1ef2057bb	T1.2	T1.2.2	accept-error-logs-once-per-interval	required	An accept error is logged once per kind and interval, not per failure
+9f29fbd1ef2057bb	T1.2	T1.2.2	accept-loop-ends-only-on-stop	required	The accept loop ends only on the stop signal
+9f29fbd1ef2057bb	T1.2	T1.2.2	all-listeners-use-shared-accept-loop	required	Viewer, worker, enrollment and single-instance listeners all use the shared accept loop
+fd5cae6db4cd5999	T1.2	T1.2.3	atomic-write-never-half-written	required	The atomic write never leaves the target half-written
+fd5cae6db4cd5999	T1.2	T1.2.3	atomic-write-failure-keeps-old	required	A failed or interrupted atomic write leaves the old file
+fd5cae6db4cd5999	T1.2	T1.2.3	atomic-write-syncs-file-and-directory	required	The atomic write syncs the temp file before rename and on Unix the directory after it
+fd5cae6db4cd5999	T1.2	T1.2.3	private-key-write-restricted	required	The private key variant writes with the restricted access rights
+fd5cae6db4cd5999	T1.2	T1.2.3	file-set-write-all-or-nothing	required	A set of files is staged and swapped all or nothing
+13ddbcf15afb1074	T1.2	T1.2.4	deadline-ends-trickling-exchange	required	A peer sending one byte per interval is cut off at the absolute exchange deadline
+13ddbcf15afb1074	T1.2	T1.2.4	pre-hello-tls-uses-exchange-deadline	required	The phase before HELLO on a TLS stream uses the deadline of the whole exchange
+13ddbcf15afb1074	T1.2	T1.2.4	ping-pong-uses-exchange-deadline	required	The PONG that answers a PING uses the deadline of the whole reply
+13ddbcf15afb1074	T1.2	T1.2.4	payload-discard-uses-exchange-deadline	required	The discard of a payload uses one deadline for the whole discard
+13ddbcf15afb1074	T1.2	T1.2.4	reply-writes-use-exchange-deadline	required	A reply written outside streaming uses the deadline of the whole reply
+13ddbcf15afb1074	T1.2	T1.2.4	live-relay-uses-exchange-deadline	required	The relay to a viewer uses the write deadline of the whole request
+13ddbcf15afb1074	T1.2	T1.2.4	job-result-write-uses-exchange-deadline	required	The job result write uses the deadline of the whole answer
+13ddbcf15afb1074	T1.2	T1.2.4	connection-timeouts-are-parameters	required	Connection timeouts are parameters of the connection context so tests can shorten them
+cdf1305704fdc957	T1.2	T1.2.5	temp-guard-removes-on-drop	required	The temp folder guard removes its folder on drop, also when the test body panics
+cdf1305704fdc957	T1.2	T1.2.5	temp-guard-names-unique	required	Two temp folder guards made at the same instant get different names
+cdf1305704fdc957	T1.2	T1.2.5	unique-hdr-never-repeats	required	unique_hdr never produces the same map twice
+cdf1305704fdc957	T1.2	T1.2.5	dropped-serve-handle-releases-port	required	A dropped ServeHandle has released its port
+cdf1305704fdc957	T1.2	T1.2.5	fixtures-pin-asset-cache	required	Server and coordinator fixtures keep the asset cache folder inside the temp guard
+cdf1305704fdc957	T1.2	T1.2.5	window-test-helpers-read-state	required	Window tests have a fake backend and helpers to read a page property, text and state
+cdf1305704fdc957	T1.2	T1.2.5	rules-forbid-copied-test-helpers	required	The rules test fails on temp_dir use or a redefined shared helper outside the support module
+c6abef681c452eec	T1.2	T1.2.6	running-job-never-shows-100-percent	required	One text module states the rounding rule and a running job never shows 100 percent
+c6abef681c452eec	T1.2	T1.2.6	time-and-number-texts-edge-values	required	Time, duration, digit, byte and percent texts are right at the edge values the findings name
+c6abef681c452eec	T1.2	T1.2.6	one-row-sync-by-key	required	One generic row sync by key serves all pages
+c6abef681c452eec	T1.2	T1.2.6	action-answer-names-target	required	The shared action runner's answer names its target and backend
+c6abef681c452eec	T1.2	T1.2.6	one-clipboard-holder	required	All pages use one clipboard holder
+c6abef681c452eec	T1.2	T1.2.6	one-page-timer-feed	required	Pages are fed by one timer feed
+670cdfccb7b6ed8a	T1.2	T1.2.7	modal-takes-whole-window-input	required	An open Modal blocks every control of the window behind it
+670cdfccb7b6ed8a	T1.2	T1.2.7	coordinator-change-closes-modal	required	The shell closes an open Modal when the coordinator changes
+670cdfccb7b6ed8a	T1.2	T1.2.7	stepper-keeps-bounds	required	The shared stepper stays within its bounds
+670cdfccb7b6ed8a	T1.2	T1.2.7	shared-parts-show-given-text	required	Each shared Slint part shows the text it is given
+670cdfccb7b6ed8a	T1.2	T1.2.7	shared-components-defined-once	required	No shared component name of ui/parts.slint is defined in a second .slint file
+670cdfccb7b6ed8a	T1.2	T1.2.7	no-hardcoded-color-or-font	required	No worker .slint file holds a color literal or font family outside the kit theme
+670cdfccb7b6ed8a	T1.2	T1.2.7	page-files-pass-slint-viewer	required	The slint-viewer check passes for every page file
+49c4d74f458e8488	T1.2	T1.2.8	crate-passes-shared-rules	required	The shared rules scan of the whole worker crate is clean with an empty or accepted allow list
+49c4d74f458e8488	T1.2	T1.2.8	rules-scan-reads-each-file-kind	required	The rules scan is non-empty and includes a known .rs, .slint, docs, packaging and README file
+49c4d74f458e8488	T1.2	T1.2.8	no-temp-dir-outside-support	required	Worker rule with samples: no test outside support uses temp_dir or redefines a shared helper
+49c4d74f458e8488	T1.2	T1.2.8	slint-parts-and-theme-rule	required	Worker rule with samples: parts defined once and no color literal or font family outside the theme
+49c4d74f458e8488	T1.2	T1.2.8	slint-strings-have-no-forbidden-words	required	Worker rule with samples: no .slint string holds a forbidden word, comments exempt
+49c4d74f458e8488	T1.2	T1.2.8	cleaned-foreign-files-checked	required	The cleaned single files in net, renderer, vault and ui-kit crates are checked by path
+3be060c8854f6626	T1.2	T1.2.9	doc-flags-exist-in-cli	required	Every flag and subcommand named in a doc exists in the real command line definition
+3be060c8854f6626	T1.2	T1.2.9	cli-flags-all-in-readme	required	Every flag of the command line definition is named in the README reference
+3be060c8854f6626	T1.2	T1.2.9	doc-command-examples-parse	required	Every fenced command example starting with the program name parses with the real parser
+3be060c8854f6626	T1.2	T1.2.9	doc-values-equal-code-constants	required	Every stated default, port, limit, path, variable, feature and file name equals the code constant
+3be060c8854f6626	T1.2	T1.2.9	fact-row-without-match-fails	required	A doc fact row whose pattern finds nothing fails
+3be060c8854f6626	T1.2	T1.2.9	doc-links-and-paths-exist	required	Every relative link and file path named in a doc exists in the tree
+3be060c8854f6626	T1.2	T1.2.9	packaging-flags-and-paths-exist	required	Every flag and path passed by service units, launch files and scripts exists
+885039cf6beb9b11	T1.3	T1.3.1	restart-setting-listed-until-restart	required	A changed restart-only setting is listed as pending and the list is empty after a restart
+885039cf6beb9b11	T1.3	T1.3.1	pending-list-computed-each-status	required	Saved values and the pending list are computed at each status from live state, without a latch
+a0f64b346680adc8	T1.3	T1.3.2	own-lane-off-while-idle	required	Switching the own lane off while idle leaves the next job without an own lane
+a0f64b346680adc8	T1.3	T1.3.2	own-lane-off-keeps-running-job	required	A running job keeps its lanes when the own lane is switched off and finishes
+a0f64b346680adc8	T1.3	T1.3.2	thread-count-applies-to-next-trace	required	A render thread count change is seen by the next trace and resizes the permit pool
+a0f64b346680adc8	T1.3	T1.3.2	job-config-update-is-locked	required	The read-modify-write of the job configuration is serialized by a lock
+1242fbc217378857	T1.3	T1.3.3	pairing-switch-applies-live	required	Allow pairing off closes enrollment listeners and cancels live codes; on reopens them
+1242fbc217378857	T1.3	T1.3.3	announce-switch-applies-live	required	The announce switch starts and stops the announcer while running
+1242fbc217378857	T1.3	T1.3.3	worker-accept-switch-applies-live	required	Accept render computers off closes the worker port and ends joined connections; on reopens it
+1242fbc217378857	T1.3	T1.3.3	any-certificate-switch-applies-live	required	Accept any certificate off swaps the verifier and ends connections the new rule refuses
+1242fbc217378857	T1.3	T1.3.3	access-switch-changes-audited	required	Each access switch change is written to the audit log
+253d66a79b3a8c2f	T1.3	T1.3.4	control-keeps-saved-value	required	Each control shows the saved value and keeps the chosen value across refreshes
+253d66a79b3a8c2f	T1.3	T1.3.4	restart-note-follows-pending-list	required	The restart note shows by the control and Restart button, local and remote, only while the setting is pending
+253d66a79b3a8c2f	T1.3	T1.3.4	stopped-coordinator-shows-saved	required	With the coordinator stopped the controls show the saved settings, not defaults

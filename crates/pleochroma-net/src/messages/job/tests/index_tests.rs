@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Variant order is the wire format: the indices of the phase, request and response
+/// variant order is the wire format: the indices of the phase, request and response
 /// enums do not move.
 #[test]
 fn job_enums_keep_their_variant_indices() {

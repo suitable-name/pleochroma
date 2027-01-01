@@ -13,6 +13,7 @@ fn job(runner: &TrainingRunner) -> EvalJob<'_> {
         seed: 7,
         passes: EvalPasses::default(),
         progress: &runner.progress,
+        cancellation: &runner.cancellation,
     }
 }
 
@@ -63,8 +64,9 @@ fn reference_identity_ignores_model_and_training_batch_but_binds_episode_inputs(
         )
         .unwrap()
     );
-    let mut split = runner.split.clone();
-    split.entries[0].design.girdle_diameter_mm = Some(12.75);
+    let split = runner.split.with_test_changes(|data| {
+        data.entries_mut()[0].design.girdle_diameter_mm = Some(12.75);
+    });
     assert_ne!(
         original,
         identity(
@@ -125,7 +127,7 @@ fn reference_namespaces_compare_the_full_corpus_identity() {
     let root = tempfile::tempdir().unwrap();
     let iteration = root.path().join("iteration-5");
     let corpus = "full corpus identity";
-    let directory = open_corpus(&iteration, corpus).unwrap();
+    let directory = open_corpus(&iteration, corpus.as_bytes()).unwrap();
     std::fs::write(directory.join("identity.mpk"), b"changed corpus").unwrap();
-    assert!(open_corpus(&iteration, corpus).is_err());
+    assert!(open_corpus(&iteration, corpus.as_bytes()).is_err());
 }

@@ -29,16 +29,25 @@ fn in_flight(step: PrepareStep) -> PrepareProgress {
     }
 }
 
+/// The status with no GPU step in flight. [`Shared::status`] also reads the process-wide
+/// snapshot, which another test's GPU start turns into `Preparing`.
+fn status_at_rest(shared: &Shared) -> RenderStatus {
+    shared.status_with(&in_flight(PrepareStep::Idle), false)
+}
+
 #[test]
 fn the_next_epoch_replaces_a_failed_one() {
     let shared = Shared::new(1);
     shared.begin_epoch(1, 8, false);
     shared.fail(1, RUN_FAILED);
-    assert_eq!(shared.status(), RenderStatus::Failed(RUN_FAILED.to_owned()));
+    assert_eq!(
+        status_at_rest(&shared),
+        RenderStatus::Failed(RUN_FAILED.to_owned())
+    );
 
     shared.begin_epoch(2, 8, false);
     assert_eq!(
-        shared.status(),
+        status_at_rest(&shared),
         RenderStatus::Tracing {
             samples: 0,
             target: 8
@@ -52,7 +61,10 @@ fn a_failure_of_a_superseded_epoch_is_ignored() {
     shared.begin_epoch(1, 8, false);
     shared.begin_epoch(2, 8, false);
     shared.fail(1, RUN_FAILED);
-    assert!(matches!(shared.status(), RenderStatus::Tracing { .. }));
+    assert!(matches!(
+        status_at_rest(&shared),
+        RenderStatus::Tracing { .. }
+    ));
 }
 
 #[test]

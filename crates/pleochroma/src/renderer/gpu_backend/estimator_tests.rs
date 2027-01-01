@@ -1,7 +1,7 @@
 //! The estimator a frame asks for (`GpuSceneRef::estimator`): how it resolves, that `None` is the
 //! path a build without the field took, and where exit collection is honoured or ignored.
 //!
-//! The precedence tests need no adapter. The frame tests skip with a printed note when there is
+//! The precedence tests need no adapter. The frame tests skip with a reported skip when there is
 //! none, unless `PLEOCHROMA_REQUIRE_GPU=1` (see `tests::acquire_or_skip`). They rely on the
 //! library's process default staying [`Estimator::Branching`] (nothing in this crate's tests
 //! changes it): the applications choose exit collection at start-up, the library does not.
@@ -26,6 +26,7 @@ use crate::{
                 ChunkCursor, ChunkTurnOutcome, TurnRequest, classify_material, collect_applies,
                 resolve_estimator,
             },
+            test_support,
         },
     },
 };
@@ -46,7 +47,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         Self {
-            camera: Camera::new(0.35, 0.28, 5.0, 18.0),
+            camera: Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera"),
             planes: StandardGemCuts::standard_round_brilliant(),
             material: GemMaterial::diamond(),
         }
@@ -58,6 +59,7 @@ impl Fixture {
         estimator: Option<Estimator>,
     ) -> GpuSceneRef<'a> {
         GpuSceneRef {
+            interior_extent: None,
             camera: &self.camera,
             width: SIZE,
             height: SIZE,
@@ -206,7 +208,13 @@ fn with_estimator_agrees_with_the_frame_layers_collect_gate() {
             for ideal in [false, true] {
                 for (tools, tool_count) in [(0_u32, 0_usize), (1, 1)] {
                     let params = GpuTransportParams::new(
-                        1, 1, 0, env_mode, 1.0, 5000.0, 1.0, 1.0, 0.0, 0.0, [1.0; 3],
+                        1,
+                        1,
+                        0,
+                        env_mode,
+                        1.0,
+                        crate::renderer::buffers::StudioLight::new(5000.0, 1.0, 1.0, 0.0, 0.0),
+                        [1.0; 3],
                     )
                     .with_studio_model(model)
                     .with_tool_count(tools)
@@ -294,8 +302,11 @@ fn exit_collection_is_ignored_with_a_tray_reflection() {
     let Some(backend) = acquire_or_skip("exit_collection_is_ignored_with_a_tray_reflection") else {
         return;
     };
-    if !backend.supports_tray_mirror() {
-        println!("skipping exit_collection_is_ignored_with_a_tray_reflection: no tray variant");
+    if !test_support::able_or_skip(
+        "exit_collection_is_ignored_with_a_tray_reflection",
+        backend.supports_tray_mirror(),
+        "has no tray variant of the megakernel",
+    ) {
         return;
     }
     let mirror = TrayMirror::new(-0.9, 0.5).expect("a finite plane and a positive reflectance");
@@ -312,21 +323,15 @@ fn exit_collection_is_ignored_with_a_tray_reflection() {
 #[test]
 fn the_legacy_wavefront_declines_a_frame_asked_to_collect() {
     let test = "the_legacy_wavefront_declines_a_frame_asked_to_collect";
-    let renderer = GpuFrameRenderer::new();
-    let mut renderer = match renderer {
-        Ok(renderer) => renderer,
-        Err(error) => {
-            assert!(
-                !super::tests::gpu_required(),
-                "{test}: PLEOCHROMA_REQUIRE_GPU=1 but no usable GPU adapter: {error}"
-            );
-            println!("skipping {test}: no GPU adapter");
-            return;
-        }
+    let Some(mut renderer) = test_support::or_skip(test, GpuFrameRenderer::new()) else {
+        return;
     };
     renderer.set_pipeline_kind(GpuPipelineKind::Wavefront);
-    if renderer.pipeline_kind() != GpuPipelineKind::Wavefront {
-        println!("skipping {test}: this device stays on the megakernel");
+    if !test_support::able_or_skip(
+        test,
+        renderer.pipeline_kind() == GpuPipelineKind::Wavefront,
+        "stays on the megakernel",
+    ) {
         return;
     }
     let fixture = Fixture::new();
@@ -343,6 +348,7 @@ fn the_legacy_wavefront_declines_a_frame_asked_to_collect() {
             environment,
         };
         let request = TurnRequest {
+            interior_extent: None,
             scene: &scene,
             tools: &[],
             pipeline_class: classify_material(&fixture.material),

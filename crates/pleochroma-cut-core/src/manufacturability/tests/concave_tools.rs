@@ -78,6 +78,106 @@ fn unit_cube_planes() -> Vec<(glam::DVec3, f64)> {
     ]
 }
 
+/// A tangent ball cannot overlap either of two genuine nearby dimples in the stone.
+/// Scaling a plane does not change the result, and tool ids retain their input positions.
+#[test]
+fn tangent_balls_do_not_create_false_overlaps() {
+    use pleochroma::geometry::tool::ToolPrimitive;
+    let mut planes = unit_cube_planes();
+    planes[0] = (2.0 * glam::DVec3::X, 2.0);
+    let ball = |x| ToolPrimitive::ball(glam::Vec3::new(x, 0.0, 0.0), 0.5);
+    assert_eq!(
+        concave_tool_warnings(
+            &planes,
+            0,
+            &[ball(1.5), ball(1.45), ball(1.45)],
+            &[(7, 3), (7, 4), (7, 5)],
+            DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+        ),
+        vec![
+            ManufacturabilityWarning::ToolMissesStone {
+                tier: 7,
+                placement: 3
+            },
+            ManufacturabilityWarning::ToolsOverlap { a: 1, b: 2 },
+        ]
+    );
+}
+
+/// Dyadic Pythagorean triples give exact tangencies to an edge (3,4,5)
+/// and a corner (1,2,2,3). The corner is closest midway through the stroke.
+#[test]
+fn edge_and_corner_grazes_are_misses_but_nearby_cuts_are_not() {
+    use glam::Vec3;
+    use pleochroma::geometry::tool::{ToolPrimitive, ToolSweep};
+
+    let edge = |radius| ToolPrimitive::ball(Vec3::new(1.375, 1.5, 0.0), radius);
+    let corner = |radius| {
+        ToolPrimitive::ball(Vec3::new(1.125, 1.25, 1.25), radius).with_sweep(
+            ToolSweep::AcrossAxis,
+            0.125,
+            Vec3::new(2.0, -1.0, 0.0).normalize(),
+        )
+    };
+    let end = |radius| {
+        ToolPrimitive::ball(Vec3::new(1.375, 0.0, 1.75), radius).with_sweep(
+            ToolSweep::AlongAxis,
+            0.25,
+            Vec3::ZERO,
+        )
+    };
+    for (tangent, cutting) in [
+        (edge(0.625), edge(0.675)),
+        (corner(0.375), corner(0.425)),
+        (end(0.625), end(0.675)),
+    ] {
+        for tool in [&tangent, &cutting] {
+            tool.validate().expect("a valid ball and stroke");
+        }
+        let warnings = |tool| {
+            concave_tool_warnings(
+                &unit_cube_planes(),
+                0,
+                &[tool],
+                &[(2, 1)],
+                DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+            )
+        };
+        let planes = unit_cube_planes();
+        assert!(super::super::tool_cull::ball_misses(&tangent, &planes));
+        assert!(!super::super::tool_cull::ball_misses(&cutting, &planes));
+        let miss = ManufacturabilityWarning::ToolMissesStone {
+            tier: 2,
+            placement: 1,
+        };
+        assert_eq!(warnings(tangent), std::slice::from_ref(&miss));
+        assert!(!warnings(cutting).contains(&miss));
+    }
+}
+
+/// A tool that only grazes the stone removes nothing: it is reported as missing, and the
+/// text says it lies outside the stone or only grazes it.
+#[test]
+fn a_tool_that_only_grazes_the_stone_warns_tool_misses_stone() {
+    use pleochroma::geometry::tool::ToolPrimitive;
+    let tools = [ToolPrimitive::ball(glam::Vec3::new(1.5, 0.0, 0.0), 0.5)];
+    let warnings = concave_tool_warnings(
+        &unit_cube_planes(),
+        0,
+        &tools,
+        &[(0, 0)],
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    );
+    assert_eq!(
+        warnings,
+        vec![ManufacturabilityWarning::ToolMissesStone {
+            tier: 0,
+            placement: 0
+        }]
+    );
+    assert!(warnings[0].to_string().contains("only grazes it"));
+}
+
 #[test]
 fn a_tool_entirely_outside_the_stone_warns_tool_misses_stone() {
     use pleochroma::geometry::tool::ToolPrimitive;
@@ -271,6 +371,68 @@ fn the_flat_entry_point_leaves_out_exactly_the_concave_warnings() {
     let concave = check_concave_tools(&design, &solved, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2);
     assert_eq!(full.split_off(full.len() - concave.len()), concave);
     assert_eq!(full, flat);
+}
+
+/// Three dimples on the concave fixture's stone: two at one place, which cut into each other,
+/// and one on the far side.
+fn three_dimples_two_touching() -> Design {
+    let mut design = Design::concave_fixture();
+    let dimple = design.concave_tiers[1].clone();
+    let placed = |name: &str, index: f64, diameter_ratio: f64| {
+        let mut tier = dimple.clone();
+        name.clone_into(&mut tier.name);
+        tier.indices = vec![index];
+        tier.diameter_ratio = diameter_ratio;
+        tier
+    };
+    design.concave_tiers = vec![
+        placed("A", 0.0, 0.1),
+        placed("B", 0.0, 0.12),
+        placed("C", 8.0, 0.1),
+    ];
+    design.ensure_concave_tier_ids();
+    design
+}
+
+/// Every question of a stoppable check ends it, and a check that nobody stops answers like the
+/// plain one.
+#[test]
+fn the_tool_check_asks_before_every_solid() {
+    let design = three_dimples_two_touching();
+    let masts = solved(&design);
+    let asked = std::cell::Cell::new(0_usize);
+    // Each key is new to the shared cache: the threshold moves by one bit, the warnings do not.
+    let fraction = |n: u64| f64::from_bits(DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2.to_bits() + n);
+    let run = |design: &Design, solved: Option<&[SolvedTier]>, n: u64, stop_at: usize| {
+        asked.set(0);
+        check_manufacturability_until(design, solved, fraction(n), &|| {
+            asked.set(asked.get() + 1);
+            asked.get() == stop_at
+        })
+    };
+
+    let full = run(&design, Some(&masts), 1, 0).expect("nothing stops it");
+    // The flat checks, the carved stone, one pair and three tools.
+    assert_eq!(asked.get(), 6);
+    assert_eq!(
+        full,
+        check_manufacturability_available(&design, Some(&masts), fraction(1))
+    );
+    for stop_at in 1..=6 {
+        let key = 1 + stop_at as u64;
+        assert_eq!(run(&design, Some(&masts), key, stop_at), None, "{stop_at}");
+        // The stopped check left nothing in the cache: the same key is worked out in full.
+        assert_eq!(run(&design, Some(&masts), key, 0), Some(full.clone()));
+        assert_eq!(asked.get(), 6, "{stop_at}");
+    }
+
+    let mut planar = design.clone();
+    planar.concave_tiers.clear();
+    let planar_masts = solved(&planar);
+    assert!(run(&planar, Some(&planar_masts), 20, 0).is_some());
+    assert_eq!(asked.get(), 1);
+    assert!(run(&design, None, 21, 0).is_some());
+    assert_eq!(asked.get(), 0);
 }
 
 /// `check_manufacturability` arranges the flat stone once and hands it to the concave check: its

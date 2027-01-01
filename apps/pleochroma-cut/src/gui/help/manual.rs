@@ -7,8 +7,8 @@
 //! reading order. A test fails while a `.md` file of the manual folder is missing from the
 //! list.
 
-use super::markdown::{Chapter, parse_chapter};
-use std::sync::OnceLock;
+use super::build_once::BuildOnce;
+use pleochroma_editor::help::markdown::{Chapter, parse_chapter};
 
 /// One chapter file, as compiled in.
 #[derive(Debug, Clone, Copy)]
@@ -62,7 +62,7 @@ pub const CHAPTERS: &[EmbeddedChapter] = &[
     chapter!("21-angle-sweeps"),
     chapter!("22-tutorials"),
     chapter!("23-render-jobs"),
-    chapter!("24-rough-colour-and-zoning"),
+    chapter!("24-planning-results"),
     chapter!("25-crystal-axis"),
     chapter!("26-surface-finish"),
     chapter!("27-inclusions-and-silk"),
@@ -70,6 +70,12 @@ pub const CHAPTERS: &[EmbeddedChapter] = &[
     chapter!("29-custom-materials-and-color-patterns"),
     chapter!("30-the-coordinator-window"),
     chapter!("31-design-paths"),
+    chapter!("32-how-the-figures-are-measured"),
+    chapter!("33-the-side-panel"),
+    chapter!("34-girdle-size-targets-and-relations"),
+    chapter!("35-retargeting-a-design"),
+    chapter!("36-the-cutting-sheet"),
+    chapter!("37-saved-rough-plans"),
     chapter!("appendix-a-glossary"),
     chapter!("appendix-b-keyboard-shortcuts"),
     chapter!("appendix-c-render-materials"),
@@ -82,6 +88,11 @@ pub struct SectionText {
     pub plain: String,
     /// `plain` in lower case.
     pub lower: String,
+    /// The section's heading in lower case.
+    pub title: String,
+    /// Whether `lower` has as many characters as `plain`, so that a place in one is the same
+    /// place in the other.
+    pub aligned: bool,
 }
 
 /// A chapter, parsed.
@@ -110,11 +121,17 @@ impl ManualChapter {
         } else {
             parsed.title.clone()
         };
-        let texts = (0..parsed.sections.len())
-            .map(|index| {
+        let texts = parsed
+            .sections
+            .iter()
+            .enumerate()
+            .map(|(index, section)| {
                 let plain = parsed.section_plain_text(index);
+                let lower = plain.to_lowercase();
                 SectionText {
-                    lower: plain.to_lowercase(),
+                    title: section.title.to_lowercase(),
+                    aligned: plain.chars().count() == lower.chars().count(),
+                    lower,
                     plain,
                 }
             })
@@ -128,16 +145,28 @@ impl ManualChapter {
     }
 }
 
-/// The parsed manual, in reading order. Parsed on first use and kept.
+/// The parsed manual of the embedded chapters.
+fn build_manual() -> Vec<ManualChapter> {
+    CHAPTERS
+        .iter()
+        .map(|chapter| ManualChapter::from_source(chapter.stem, chapter.source))
+        .collect()
+}
+
+static MANUAL: BuildOnce<Vec<ManualChapter>> = BuildOnce::new();
+
+/// The parsed manual, in reading order. Parsed on first use and kept. The UI never makes
+/// that first use: the help window asks [`super::warmup`] to build it on a worker and waits
+/// for [`is_built`].
 #[must_use]
 pub fn chapters() -> &'static [ManualChapter] {
-    static MANUAL: OnceLock<Vec<ManualChapter>> = OnceLock::new();
-    MANUAL.get_or_init(|| {
-        CHAPTERS
-            .iter()
-            .map(|chapter| ManualChapter::from_source(chapter.stem, chapter.source))
-            .collect()
-    })
+    MANUAL.get_or_build(build_manual)
+}
+
+/// Whether the manual is parsed already, so that [`chapters`] returns at once.
+#[must_use]
+pub fn is_built() -> bool {
+    MANUAL.get().is_some()
 }
 
 /// One row of the viewer's chapter list.
@@ -191,7 +220,7 @@ pub fn nav_rows(chapters: &[ManualChapter], chapter: usize, section: usize) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::help::markdown::BlockKind;
+    use pleochroma_editor::help::markdown::BlockKind;
 
     #[test]
     fn every_chapter_file_of_the_manual_folder_is_embedded() {
@@ -255,6 +284,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Whether `text` holds a number that opens a bold name, as an item of a list does.
+    fn swallows_an_item(text: &str) -> bool {
+        text.match_indices(". **").any(|(at, _)| {
+            let before = &text[..at];
+            let head = before.trim_end_matches(|c: char| c.is_ascii_digit());
+            head.len() < before.len() && head.ends_with(' ')
+        })
+    }
+
+    #[test]
+    fn no_chapter_swallows_a_list_item_into_a_paragraph() {
+        assert!(swallows_an_item("More about it. 3. **Third**: x"));
+        assert!(!swallows_an_item("Room for 7. people"));
+
+        let swallowed: Vec<(&str, String)> = chapters()
+            .iter()
+            .flat_map(|chapter| {
+                chapter
+                    .parsed
+                    .blocks
+                    .iter()
+                    .filter(|block| {
+                        block.kind == BlockKind::Paragraph
+                            && block.indent > 0
+                            && swallows_an_item(&block.text)
+                    })
+                    .map(move |block| (chapter.stem, block.text.chars().take(60).collect()))
+            })
+            .collect();
+        assert_eq!(swallowed, [] as [(&str, String); 0]);
+
+        let paths = chapters()
+            .iter()
+            .find(|chapter| chapter.stem == "31-design-paths")
+            .expect("the chapter on Design Paths is embedded");
+        let section = paths
+            .parsed
+            .section_by_slug("the-detail-page")
+            .expect("the section on the detail page");
+        let markers: Vec<&str> = paths
+            .parsed
+            .section_body(section)
+            .iter()
+            .filter(|block| block.kind == BlockKind::ListItem && block.indent == 0)
+            .map(|block| block.marker.as_str())
+            .collect();
+        assert_eq!(markers, ["1.", "2.", "3.", "4.", "5."]);
+    }
+
+    #[test]
+    fn a_section_knows_whether_its_places_line_up() {
+        let chapter = ManualChapter::from_source(
+            "x",
+            "# The Tier FORM\n\nplain\n\n## \u{130}\n\n\u{130}x\n",
+        );
+        let titles: Vec<&str> = chapter
+            .texts
+            .iter()
+            .map(|text| text.title.as_str())
+            .collect();
+        assert_eq!(titles, ["the tier form", "i\u{307}"]);
+        let aligned: Vec<bool> = chapter.texts.iter().map(|text| text.aligned).collect();
+        assert_eq!(aligned, [true, false]);
+        assert_eq!(chapter.texts.len(), chapter.parsed.sections.len());
     }
 
     #[test]

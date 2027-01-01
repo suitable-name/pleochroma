@@ -126,7 +126,7 @@ impl std::fmt::Display for EditError {
         match self.reason {
             EditRefusal::OutOfRange => write!(
                 f,
-                "tier index {index} out of range (schedule has {count} tier(s))"
+                "tier index {index} out of range (the design has {count} tier(s))"
             ),
             EditRefusal::InvalidValue => {
                 write!(f, "the value given for tier {index} cannot be used")
@@ -192,9 +192,14 @@ impl std::fmt::Display for EditError {
             ),
             EditRefusal::InconsistentSchedule => write!(
                 f,
-                "the replacement schedule does not hold together (refused at position {index})"
+                "the replacement design does not hold together (refused at position {index})"
             ),
             EditRefusal::WholeDesign => {
+                // A refusal that carries its own sentence (the identity
+                // capacity check) shows that sentence, as the relation refusals do.
+                if let Some(detail) = &self.detail {
+                    return f.write_str(detail);
+                }
                 write!(
                     f,
                     "the edit cannot be applied to this design ({count} tier(s))"

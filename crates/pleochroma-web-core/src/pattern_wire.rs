@@ -4,6 +4,14 @@ use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::material::pattern::{ColorPattern, apply_color_pattern};
 use serde::{Deserialize, Deserializer, de::Error};
 
+/// Checks `pattern` with `apply_color_pattern` on a diamond at the 7 mm default width: the
+/// rule both (de)serializers apply, so a Worker never uses a pattern the renderer would refuse.
+fn check(pattern: &ColorPattern) -> Result<(), String> {
+    apply_color_pattern(GemMaterial::diamond(), pattern, 7.0)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Reads the optional pattern tag, including `None`, then checks the stored data.
 pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<ColorPattern>, D::Error>
 where
@@ -11,15 +19,36 @@ where
 {
     let pattern = Option::<ColorPattern>::deserialize(deserializer)?;
     if let Some(pattern) = &pattern {
-        apply_color_pattern(GemMaterial::diamond(), pattern, 7.0).map_err(D::Error::custom)?;
+        check(pattern).map_err(D::Error::custom)?;
     }
+    Ok(pattern)
+}
+
+/// Band rows that stand in for a color still to be solved while the rest is checked.
+const STAND_IN_BANDS: [[f32; 3]; 1] = [[520.0, 40.0, 0.25]];
+
+/// Reads the pattern of a color solve. Its picked colors may have no band rows yet, which is
+/// what the job is for; everything else is checked as [`deserialize`] checks it.
+pub fn deserialize_unsolved<'de, D>(deserializer: D) -> Result<ColorPattern, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let pattern = ColorPattern::deserialize(deserializer)?;
+    let mut filled = pattern.clone();
+    for at in pattern.unsolved_colors() {
+        filled.set_color_bands(at, STAND_IN_BANDS.to_vec());
+    }
+    check(&filled).map_err(D::Error::custom)?;
     Ok(pattern)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{scene::DesignMaterialOverrides, solve::MaterialSelectionData};
+    use crate::{
+        scene::DesignMaterialOverrides,
+        solve::{MaterialSelectionData, SolveRequest},
+    };
     use pleochroma::optics::{
         absorption::{AbsorptionBand, AbsorptionTensor},
         materials::variants::built_in_variants,
@@ -66,6 +95,33 @@ mod tests {
         }
     }
 
+    /// The color solve is asked for the colors that have no band rows yet, so a pattern as the
+    /// editor holds it before the solve reaches the Worker unchanged. A fault in the rest of
+    /// it is still refused.
+    #[test]
+    fn a_color_solve_carries_the_colors_that_are_still_to_be_solved() {
+        let request = |pattern: ColorPattern| SolveRequest::PatternColors {
+            pattern,
+            path_mm: 9.905,
+        };
+        let mut unsolved = 0;
+        for id in TemplateId::ALL {
+            let pattern = template(id, PatternAxis::TABLE_NORMAL);
+            unsolved += pattern.unsolved_colors().len();
+            let bytes = postcard::to_allocvec(&request(pattern.clone())).expect("encode");
+            assert_eq!(
+                postcard::from_bytes::<SolveRequest>(&bytes).expect("decode"),
+                request(pattern)
+            );
+        }
+        assert!(unsolved > 0, "the templates have colors to solve");
+
+        let mut broken = template(TemplateId::Watermelon, PatternAxis::TABLE_NORMAL);
+        broken.version = PATTERN_FORMAT_VERSION + 1;
+        let bytes = postcard::to_allocvec(&request(broken)).expect("encode");
+        assert!(postcard::from_bytes::<SolveRequest>(&bytes).is_err());
+    }
+
     /// A biaxial rows set: three distinct band sets, so the beta set is present.
     fn trichroic_rows() -> PatternTensorRows {
         PatternTensorRows::from_tensor(&AbsorptionTensor::biaxial(
@@ -96,7 +152,7 @@ mod tests {
         let mut with_beta = solved(TemplateId::Bicolor);
         with_beta.zones[0].color = PatternColor::Variant {
             key: "user.beta".to_owned(),
-            label: "Beta Test".to_owned(),
+            label: "Middle Ray Test".to_owned(),
             absorption: trichroic_rows(),
         };
         let with_beta = with_beta.with_required_version();

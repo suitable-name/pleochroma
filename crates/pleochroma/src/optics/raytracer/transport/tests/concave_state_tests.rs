@@ -19,7 +19,10 @@ use crate::{
             intersect_stone::intersect_stone_soa_side,
         },
     },
-    renderer::{cpu_frame::trace_pixels_interleaved_geom, frame_scene::FrameScene},
+    renderer::{
+        cpu_frame::trace_pixels_interleaved_geom,
+        frame_scene::{FrameScene, PixelPartition, SampleRange},
+    },
 };
 use glam::Vec3;
 
@@ -48,19 +51,182 @@ fn in_material(planes: &[GpuFacetPlane], tools: &[ToolPrimitive], p: Vec3) -> bo
         && !tools.iter().any(|tool| tool.contains(p))
 }
 
+/// One hit: the point, whether the stretch just before it is in the material at two probe
+/// distances, and the side the intersection reports.
+#[derive(Clone, Copy)]
+struct Probe {
+    point: Vec3,
+    near: bool,
+    far: bool,
+    entering: bool,
+}
+
+/// What the probes say about the reported sides. Only a probe whose two classifications agree
+/// decides anything.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Tally {
+    entries: u32,
+    exits: u32,
+    ambiguous: u32,
+    contradicted: u32,
+}
+
+impl Tally {
+    const fn record(&mut self, probe: &Probe) {
+        if probe.near != probe.far {
+            self.ambiguous += 1;
+        } else if probe.near == probe.entering {
+            self.contradicted += 1;
+        } else if probe.entering {
+            self.entries += 1;
+        } else {
+            self.exits += 1;
+        }
+    }
+
+    fn of(probes: &[Probe]) -> Self {
+        let mut tally = Self::default();
+        for probe in probes {
+            tally.record(probe);
+        }
+        tally
+    }
+
+    /// Passes when no side is wrong and at least `floor` entries and `floor` exits were
+    /// decided.
+    const fn passes(&self, floor: u32) -> bool {
+        self.contradicted == 0 && self.entries >= floor && self.exits >= floor
+    }
+}
+
+/// The hits of `ray` through the stone, each restarted `1e-4` past the surface it crossed as
+/// the bounce loop does.
+fn walk(planes: &[GpuFacetPlane], tools: &[ToolPrimitive], mut ray: Ray) -> Vec<Probe> {
+    let soa = build_plane_soa(planes);
+    let prepared = crate::geometry::tool::PreparedTools::new(tools);
+    let mut probes = Vec::new();
+    for _ in 0..8 {
+        let Some((hit, entering)) = intersect_stone_soa_side(ray, &soa, planes.len(), &prepared)
+        else {
+            break;
+        };
+        let entering = entering.expect("a stone with tools reports the side it walked to");
+        if hit.t >= 1e-3 {
+            probes.push(Probe {
+                point: ray.origin + ray.dir * hit.t,
+                near: in_material(planes, tools, ray.origin + ray.dir * (hit.t - 1e-4)),
+                far: in_material(planes, tools, ray.origin + ray.dir * (hit.t - 2e-4)),
+                entering,
+            });
+        }
+        ray.origin += ray.dir * (hit.t + 1e-4);
+    }
+    probes
+}
+
+/// The height of a hit where it is known by hand, and whether the hit enters the material.
+type Known = (Option<f32>, bool);
+
+/// Segments through each tool shape whose sides are known by hand, and a
+/// probe bank that is all ambiguous or has one wrong side. Counting disagreeing probes, or
+/// accepting a flipped decided side, fails here.
+#[test]
+fn only_decided_probes_count_and_a_flipped_side_fails() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let [ball, cylinder] = dimple_and_tunnel();
+    // Vertical rays: the table is at y = 0.32, the dimple floor at 0.32 - 0.22 and the
+    // tunnel, on its own axis point, between 0.2 - 0.08 and 0.2 + 0.08.
+    let cases: [(ToolPrimitive, f32, f32, f32, &[Known]); 4] = [
+        (ball, 0.25, 0.1, -1.0, &[(Some(0.10), true), (None, false)]),
+        (ball, 0.25, 0.1, 1.0, &[(None, true), (Some(0.10), false)]),
+        (
+            cylinder,
+            -0.3,
+            -0.2,
+            -1.0,
+            &[
+                (Some(0.32), true),
+                (Some(0.28), false),
+                (Some(0.12), true),
+                (None, false),
+            ],
+        ),
+        (
+            cylinder,
+            -0.3,
+            -0.2,
+            1.0,
+            &[
+                (None, true),
+                (Some(0.12), false),
+                (Some(0.28), true),
+                (Some(0.32), false),
+            ],
+        ),
+    ];
+    let mut bank = Vec::new();
+    for (tool, x, z, up, known) in cases {
+        let ray = Ray {
+            origin: Vec3::new(x, -3.0 * up, z),
+            dir: Vec3::new(0.0, up, 0.0),
+        };
+        let probes = walk(&planes, &[tool], ray);
+        assert_eq!(probes.len(), known.len(), "x {x} z {z} up {up}");
+        for (probe, &(height, entering)) in probes.iter().zip(known) {
+            assert_eq!(probe.entering, entering, "at {:?}", probe.point);
+            assert_eq!(probe.near, !entering, "at {:?}", probe.point);
+            assert_eq!(probe.far, !entering, "at {:?}", probe.point);
+            if let Some(height) = height {
+                assert!((probe.point.y - height).abs() < 1e-3, "{:?}", probe.point);
+            }
+        }
+        bank.extend(probes);
+    }
+    let decided = Tally {
+        entries: 6,
+        exits: 6,
+        ambiguous: 0,
+        contradicted: 0,
+    };
+    assert_eq!(Tally::of(&bank), decided);
+    assert!(Tally::of(&bank).passes(6));
+
+    // Disagreeing probes decide nothing, whatever side is reported.
+    let ambiguous: Vec<Probe> = bank
+        .iter()
+        .map(|probe| Probe {
+            far: !probe.near,
+            ..*probe
+        })
+        .collect();
+    let tally = Tally::of(&ambiguous);
+    assert_eq!((tally.entries, tally.exits, tally.ambiguous), (0, 0, 12));
+    assert!(!tally.passes(1), "an all-ambiguous bank proves nothing");
+
+    // One wrong side among the decided probes fails, on either side.
+    for flipped in [0, 1] {
+        let mut wrong = bank.clone();
+        wrong[flipped].entering = !wrong[flipped].entering;
+        let tally = Tally::of(&wrong);
+        assert_eq!(tally.contradicted, 1);
+        assert!(!tally.passes(1), "probe {flipped}");
+    }
+}
+
 /// The side the intersection reports against a point classification, in every build: straight
 /// rays through the dimple and tunnel stone, each restarted `1e-4` past the surface it crossed as
 /// the bounce loop does, and at every hit the stretch just before it is in the material exactly
 /// when the intersection says the hit is an exit. A probe within a few `1e-4` of another surface
 /// can classify either way, so the check applies only where two probes agree (the rule of the
 /// loop's own debug check).
+///
+/// This is the loop's classification rule (two agreeing probes) run in every build.
 #[test]
 fn the_reported_side_matches_the_point_classification_on_a_concave_stone() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let soa = build_plane_soa(&planes);
     let tools = dimple_and_tunnel();
     let dir = Vec3::new(0.15, -1.0, 0.05).normalize();
-    let mut checked = 0u32;
+    let mut tally = Tally::default();
     for ix in 0..48u16 {
         for iz in 0..48u16 {
             let origin = Vec3::new(
@@ -68,32 +234,20 @@ fn the_reported_side_matches_the_point_classification_on_a_concave_stone() {
                 3.0,
                 (2.4 / 47.0f32).mul_add(f32::from(iz), -1.2),
             );
-            let mut ray = Ray { origin, dir };
-            for _ in 0..8 {
-                let Some((hit, entering)) =
-                    intersect_stone_soa_side(ray, &soa, planes.len(), &tools)
-                else {
-                    break;
-                };
-                let entering = entering.expect("a stone with tools reports the side it walked to");
-                if hit.t >= 1e-3 {
-                    let a = in_material(&planes, &tools, ray.origin + ray.dir * (hit.t - 1e-4));
-                    let b = in_material(&planes, &tools, ray.origin + ray.dir * (hit.t - 2e-4));
-                    assert!(
-                        a != b || a != entering,
-                        "ray {ix},{iz}: the hit at t = {} reports entering = {entering}, but the \
-                         stretch before it is in the material = {a}",
-                        hit.t
-                    );
-                    checked += 1;
-                }
-                ray.origin += ray.dir * (hit.t + 1e-4);
+            for probe in walk(&planes, &tools, Ray { origin, dir }) {
+                tally.record(&probe);
+                assert_eq!(
+                    tally.contradicted, 0,
+                    "ray {ix},{iz}: the hit at {:?} reports entering = {}, but the stretch \
+                     before it is in the material = {}",
+                    probe.point, probe.entering, probe.near
+                );
             }
         }
     }
     assert!(
-        checked > 100,
-        "test premise: the rays must meet the stone ({checked})"
+        tally.passes(101),
+        "test premise: decided entries and exits are needed ({tally:?})"
     );
 }
 
@@ -107,7 +261,7 @@ fn a_dimple_and_tunnel_trace_without_losing_track_of_the_medium() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let soa = build_plane_soa(&planes);
     let material = GemMaterial::by_name("Diamond").expect("Diamond is a built-in material");
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let scene = FrameScene {
         camera: &camera,
         width: SIZE,
@@ -121,9 +275,32 @@ fn a_dimple_and_tunnel_trace_without_losing_track_of_the_medium() {
             .with_backdrop(BACKDROP_GREY),
     };
     let tools = dimple_and_tunnel();
-    let cut =
-        trace_pixels_interleaved_geom(&scene, &tools, Fluorescence::none(), &soa, 0, 1, 0, SPP);
-    let flat = trace_pixels_interleaved_geom(&scene, &[], Fluorescence::none(), &soa, 0, 1, 0, SPP);
+    let whole_frame = PixelPartition {
+        first_pixel: 0,
+        stride: 1,
+    };
+    let samples = SampleRange {
+        offset: 0,
+        count: SPP,
+    };
+    let cut = trace_pixels_interleaved_geom(
+        &scene,
+        &tools,
+        Fluorescence::none(),
+        &soa,
+        whole_frame,
+        samples,
+    )
+    .expect("a valid frame");
+    let flat = trace_pixels_interleaved_geom(
+        &scene,
+        &[],
+        Fluorescence::none(),
+        &soa,
+        whole_frame,
+        samples,
+    )
+    .expect("a valid frame");
 
     assert_eq!(cut.len(), (SIZE * SIZE) as usize);
     assert!(cut.iter().all(|p| p.is_finite()), "a non-finite pixel");

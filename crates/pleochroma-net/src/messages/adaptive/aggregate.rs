@@ -121,6 +121,7 @@ mod tests {
         assert_eq!(agg.pending_bytes(), 10);
     }
 
+    /// `aggregated` is true exactly for a release of several small writes.
     #[test]
     fn a_single_write_at_the_threshold_is_not_marked_aggregated() {
         let mut agg = WriteAggregator::new();

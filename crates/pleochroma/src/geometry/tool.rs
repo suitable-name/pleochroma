@@ -13,29 +13,36 @@
 //! `u32`/`f32`, so it is [`bytemuck::Pod`] and mirrors the WGSL struct of the
 //! same name byte for byte.
 
-#![expect(
-    clippy::many_single_char_names,
-    reason = "ray and frame algebra (o, p, q, a, c, d, r, s, t, z) mirrors the derivation in the plan; longer names would hide the formulas"
-)]
-#![expect(
-    clippy::pub_underscore_fields,
-    clippy::used_underscore_binding,
-    reason = "`_pad` is part of the specified 80-byte GPU layout and is read only to check it is zero"
-)]
-
-use crate::{geometry::plane::GpuFacetPlane, optics::raytracer::camera::Ray};
+use crate::{cast::f64_to_f32, geometry::plane::GpuFacetPlane, optics::raytracer::camera::Ray};
 use glam::Vec3;
 
 mod interval;
 mod pack;
+mod piece;
+mod prepared;
+mod profile;
 
-#[cfg(test)]
-pub(crate) use interval::{PARALLEL_EPS, TANGENT_EPS};
-use interval::{ball_interval, frustum_interval, wedge_interval};
 pub use pack::{
     GPU_MAX_TOOL_PRIMITIVES, TOOL_RECORD_VECS, pack_planes_and_tools, pack_tool_record,
     packed_entry_count,
 };
+use piece::{Piece, Pieces};
+#[cfg(test)]
+use prepared::reach;
+pub use prepared::{PreparedTool, PreparedTools};
+use profile::AxialProfile;
+
+#[cfg(test)]
+thread_local! {
+    /// Test probe: how many times a tool decomposed into pieces on this thread.
+    static PIECE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test probe: the number of piece decompositions this thread has built so far.
+#[cfg(test)]
+pub(crate) fn piece_builds() -> usize {
+    PIECE_BUILDS.with(std::cell::Cell::get)
+}
 
 /// Upper bound on tool primitives in one stone.
 ///
@@ -116,8 +123,10 @@ pub struct ToolPrimitive {
     pub kind: u32,
     /// `ToolSweep as u32`: 0 none, 1 along `axis`, 2 across `axis`.
     pub sweep_kind: u32,
-    /// Must be zero (keeps the GPU layout and the cache hash canonical).
-    pub _pad: [u32; 2],
+    /// Must be zero (keeps the GPU layout and the cache hash canonical). Stored under the key
+    /// `_pad`, the name files written before the field was renamed carry.
+    #[cfg_attr(feature = "serde", serde(rename = "_pad"))]
+    pub pad: [u32; 2],
     /// Centre `xyz`; `w` = radius at the centre (ball, cylinder, bicone rim).
     pub origin: [f32; 4],
     /// Unit axis `xyz`; `w` = half-length along the axis (0 for a ball).
@@ -151,6 +160,8 @@ pub enum ToolPrimitiveError {
     /// differs from the radius it stands for, or a bicone's rim is smaller than
     /// the mean of its end radii (a non-convex shape).
     InconsistentRadii,
+    /// The swept bounds cannot be represented in the GPU and CPU cutter geometry.
+    UnrepresentableExtent,
 }
 
 impl std::fmt::Display for ToolPrimitiveError {
@@ -166,6 +177,9 @@ impl std::fmt::Display for ToolPrimitiveError {
             Self::PaddingNotZero => f.write_str("tool primitive padding is not zero"),
             Self::InconsistentRadii => {
                 f.write_str("tool primitive radius lanes are inconsistent for its kind")
+            }
+            Self::UnrepresentableExtent => {
+                f.write_str("tool primitive extent exceeds the supported coordinates")
             }
         }
     }
@@ -204,177 +218,6 @@ impl<'a> StoneGeometry<'a> {
     }
 }
 
-/// One convex piece of a (possibly swept) tool.
-///
-/// Every tool decomposes into at most [`MAX_PIECES`] of these whose union is
-/// the tool, which is how sweeps stay closed-form.
-#[derive(Debug, Clone, Copy)]
-enum Piece {
-    Ball {
-        c: Vec3,
-        r: f32,
-    },
-    /// Frustum about `a` through `c`, radius `r0` at `-hl` and `r1` at `+hl`.
-    Frustum {
-        c: Vec3,
-        a: Vec3,
-        hl: f32,
-        r0: f32,
-        r1: f32,
-    },
-    /// The straight part of a stadium-section sweep: `|axial| <= hl`,
-    /// `|along d| <= s`, `|across| <= r(axial)`.
-    Wedge {
-        c: Vec3,
-        a: Vec3,
-        d: Vec3,
-        hl: f32,
-        s: f32,
-        r0: f32,
-        r1: f32,
-    },
-}
-
-/// Most pieces any tool needs (a bicone swept across: two frusta, twice, plus
-/// two wedges).
-const MAX_PIECES: usize = 6;
-
-/// Fixed-capacity piece list, so decomposing a tool never allocates.
-struct Pieces {
-    items: [Piece; MAX_PIECES],
-    len: usize,
-}
-
-impl Pieces {
-    const fn new() -> Self {
-        Self {
-            items: [Piece::Ball {
-                c: Vec3::ZERO,
-                r: 0.0,
-            }; MAX_PIECES],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, p: Piece) {
-        assert!(
-            self.len < MAX_PIECES,
-            "tool decomposes into too many pieces"
-        );
-        self.items[self.len] = p;
-        self.len += 1;
-    }
-
-    fn as_slice(&self) -> &[Piece] {
-        &self.items[..self.len]
-    }
-}
-
-/// A straight run of the axial radius profile: `z` in `[z_lo, z_hi]`, radius
-/// `r_lo -> r_hi`.
-#[derive(Clone, Copy)]
-struct Segment {
-    z_lo: f32,
-    z_hi: f32,
-    r_lo: f32,
-    r_hi: f32,
-}
-
-impl Piece {
-    /// Entry/exit parameters of `ray` inside the piece.
-    fn interval(&self, ray: Ray) -> Option<(f32, f32)> {
-        match *self {
-            Self::Ball { c, r } => ball_interval(ray, c, r),
-            Self::Frustum { c, a, hl, r0, r1 } => frustum_interval(ray, c, a, hl, r0, r1),
-            Self::Wedge {
-                c,
-                a,
-                d,
-                hl,
-                s,
-                r0,
-                r1,
-            } => wedge_interval(ray, c, a, d, hl, s, r0, r1),
-        }
-    }
-
-    /// A signed distance estimate (negative inside, zero on the surface; never
-    /// larger in magnitude than the true distance for a point inside, and the
-    /// correct sign everywhere) and the outward unit normal of the face that
-    /// attains it.
-    #[expect(
-        clippy::manual_midpoint,
-        reason = "pinned reference arithmetic: plain f32 `0.5 * (a + b)` (`f32::midpoint` widens through f64)"
-    )]
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "pinned reference arithmetic: unfused products (`mul_add` rounds once and moves the last bit)"
-    )]
-    fn sd_normal(&self, p: Vec3) -> (f32, Vec3) {
-        match *self {
-            Self::Ball { c, r } => {
-                let q = p - c;
-                let len = q.length();
-                (len - r, if len > 1e-12 { q / len } else { Vec3::Z })
-            }
-            Self::Frustum { c, a, hl, r0, r1 } => {
-                let q = p - c;
-                let z = q.dot(a);
-                let perp = q - a * z;
-                let rho = perp.length();
-                let rho_hat = if rho > 1e-12 {
-                    perp / rho
-                } else {
-                    a.any_orthonormal_vector()
-                };
-                let (cap_sd, cap_n) = if z >= 0.0 { (z - hl, a) } else { (-z - hl, -a) };
-                let dr = r1 - r0;
-                let len = (4.0 * hl).mul_add(hl, dr * dr).sqrt();
-                let rm = 0.5 * (r0 + r1);
-                let side_sd = z.mul_add(-dr, (rho - rm) * 2.0 * hl) / len;
-                let side_n = rho_hat * (2.0 * hl / len) - a * (dr / len);
-                if side_sd > cap_sd {
-                    (side_sd, side_n)
-                } else {
-                    (cap_sd, cap_n)
-                }
-            }
-            Self::Wedge {
-                c,
-                a,
-                d,
-                hl,
-                s,
-                r0,
-                r1,
-            } => {
-                let q = p - c;
-                let w = a.cross(d);
-                let z = q.dot(a);
-                let x = q.dot(d);
-                let y = q.dot(w);
-                let k = (r1 - r0) / (2.0 * hl);
-                let rm = 0.5 * (r0 + r1);
-                let kappa = 1.0 / k.mul_add(k, 1.0).sqrt();
-                let mut best = if z >= 0.0 { (z - hl, a) } else { (-z - hl, -a) };
-                let along = if x >= 0.0 { (x - s, d) } else { (-x - s, -d) };
-                if along.0 > best.0 {
-                    best = along;
-                }
-                let slant_pos = ((y - rm - k * z) * kappa, (w - a * k) * kappa);
-                if slant_pos.0 > best.0 {
-                    best = slant_pos;
-                }
-                let slant_neg = ((-y - rm - k * z) * kappa, (-w - a * k) * kappa);
-                if slant_neg.0 > best.0 {
-                    best = slant_neg;
-                }
-                best
-            }
-        }
-    }
-}
-
 impl ToolPrimitive {
     const fn base(
         kind: ToolKind,
@@ -387,7 +230,7 @@ impl ToolPrimitive {
         Self {
             kind: kind as u32,
             sweep_kind: ToolSweep::None as u32,
-            _pad: [0; 2],
+            pad: [0; 2],
             origin: [centre.x, centre.y, centre.z, rim],
             axis: [axis.x, axis.y, axis.z, half_length],
             profile: [r[0], r[1], 0.0, 0.0],
@@ -424,16 +267,14 @@ impl ToolPrimitive {
     /// A cone frustum with radius `r_neg` at `-half_length` and `r_pos` at
     /// `+half_length`.
     #[must_use]
-    #[expect(
-        clippy::manual_midpoint,
-        reason = "pinned reference arithmetic: plain f32 `0.5 * (r_neg + r_pos)`; `f32::midpoint` widens through f64"
-    )]
     pub fn frustum(centre: Vec3, axis: Vec3, r_neg: f32, r_pos: f32, half_length: f32) -> Self {
+        // Plain f32 `0.5 * (r_neg + r_pos)`: `f32::midpoint` widens through f64.
+        let radius_sum = r_neg + r_pos;
         Self::base(
             ToolKind::Frustum,
             centre,
             axis,
-            0.5 * (r_neg + r_pos),
+            0.5 * radius_sum,
             half_length,
             [r_neg, r_pos],
         )
@@ -509,7 +350,10 @@ impl ToolPrimitive {
         let kind = ToolKind::try_from(self.kind).map_err(ToolPrimitiveError::UnknownKind)?;
         let sweep =
             ToolSweep::try_from(self.sweep_kind).map_err(ToolPrimitiveError::UnknownSweep)?;
-        if self._pad != [0; 2] || self.profile[3] != 0.0 || self.sweep_dir[3] != 0.0 {
+        // The two padding words are words 2 and 3 of the 80-byte layout; read through the
+        // bytes so the underscore field is not named here.
+        let words: &[u32; 20] = bytemuck::cast_ref(self);
+        if words[2] != 0 || words[3] != 0 || self.profile[3] != 0.0 || self.sweep_dir[3] != 0.0 {
             return Err(ToolPrimitiveError::PaddingNotZero);
         }
         let radii = [self.origin[3], self.profile[0], self.profile[1]];
@@ -533,7 +377,10 @@ impl ToolPrimitive {
             ToolKind::Frustum => agrees(2.0 * self.origin[3], self.profile[0] + self.profile[1]),
             // The pieces of a bicone are a convex union only when the rim reaches the
             // mean of the end radii.
-            ToolKind::Bicone => self.profile[0] + self.profile[1] <= 2.0 * self.origin[3],
+            ToolKind::Bicone => {
+                let (rn, rp) = (f64::from(self.profile[0]), f64::from(self.profile[1]));
+                rn.min(rp) <= 2.0_f64.mul_add(f64::from(self.origin[3]), -rn.max(rp))
+            }
         };
         if !radii_consistent {
             return Err(ToolPrimitiveError::InconsistentRadii);
@@ -548,7 +395,31 @@ impl ToolPrimitive {
                 return Err(ToolPrimitiveError::AxisNotUnit);
             }
         }
+        if !self.has_representable_bounds(kind, sweep) {
+            return Err(ToolPrimitiveError::UnrepresentableExtent);
+        }
         Ok(())
+    }
+
+    fn has_representable_bounds(&self, kind: ToolKind, sweep: ToolSweep) -> bool {
+        let centre = self.centre().as_dvec3().abs();
+        let axis = self.axis_vec().as_dvec3().normalize();
+        let radius = f64::from(self.origin[3].max(self.profile[0]).max(self.profile[1]));
+        let stroke = f64::from(self.profile[2]);
+        let guide = match sweep {
+            ToolSweep::None => glam::DVec3::ZERO,
+            ToolSweep::AlongAxis => axis,
+            ToolSweep::AcrossAxis => self.across_dir(axis),
+        };
+        let reach = if kind == ToolKind::Ball {
+            glam::DVec3::splat(radius)
+        } else {
+            let radial = (glam::DVec3::ONE - axis * axis).max(glam::DVec3::ZERO);
+            let radial = glam::DVec3::new(radial.x.sqrt(), radial.y.sqrt(), radial.z.sqrt());
+            axis.abs() * f64::from(self.axis[3]) + radial * radius
+        };
+        let extent = centre + reach + guide.abs() * stroke;
+        extent.max_element() <= f64::from(f32::MAX)
     }
 
     const fn centre(&self) -> Vec3 {
@@ -563,39 +434,6 @@ impl ToolPrimitive {
         Vec3::new(self.sweep_dir[0], self.sweep_dir[1], self.sweep_dir[2])
     }
 
-    /// The profile as straight segments in axial coordinate, plus the index of
-    /// the peak vertex (the plateau of an along-axis sweep sits there).
-    fn segments(&self, kind: ToolKind) -> ([Segment; 2], usize, f32, f32) {
-        let hl = self.axis[3];
-        let rim = self.origin[3];
-        let (rn, rp) = (self.profile[0], self.profile[1]);
-        let seg = |z_lo, z_hi, r_lo, r_hi| Segment {
-            z_lo,
-            z_hi,
-            r_lo,
-            r_hi,
-        };
-        match kind {
-            // Ball never reaches here: `pieces()` handles it before calling `segments()`.
-            ToolKind::Ball | ToolKind::Cylinder => (
-                [seg(-hl, hl, rim, rim), seg(0.0, 0.0, 0.0, 0.0)],
-                1,
-                hl,
-                rim,
-            ),
-            ToolKind::Frustum => {
-                let peak = if rp >= rn { (hl, rp) } else { (-hl, rn) };
-                (
-                    [seg(-hl, hl, rn, rp), seg(0.0, 0.0, 0.0, 0.0)],
-                    1,
-                    peak.0,
-                    peak.1,
-                )
-            }
-            ToolKind::Bicone => ([seg(-hl, 0.0, rn, rim), seg(0.0, hl, rim, rp)], 2, 0.0, rim),
-        }
-    }
-
     /// Decomposes the (swept) tool into convex pieces whose union it is.
     ///
     /// Along-axis: the radius profile of a Minkowski sum with an axial segment
@@ -604,87 +442,78 @@ impl ToolPrimitive {
     /// half-length `stroke` on the peak. Across-axis: every cross-section
     /// circle becomes a stadium, i.e. two shifted copies plus the wedge between
     /// them.
-    #[expect(
-        clippy::manual_midpoint,
-        reason = "pinned reference arithmetic: plain f32 `0.5 * (z_lo + z_hi)`; `f32::midpoint` widens through f64"
-    )]
+    #[cfg(test)]
     fn pieces(&self) -> Option<Pieces> {
+        self.pieces_for_profile(&self.cutting_profile())
+    }
+
+    fn pieces_for_profile(&self, profile: &AxialProfile) -> Option<Pieces> {
+        #[cfg(test)]
+        PIECE_BUILDS.with(|n| n.set(n.get() + 1));
         let kind = self.kind()?;
         let sweep = self.sweep()?;
-        let c = self.centre();
-        let a = self.axis_vec();
-        let stroke = self.profile[2];
+        let axis = self.axis_vec().as_dvec3().normalize();
+        let stroke = f64::from(self.profile[2]);
         let mut out = Pieces::new();
         let swept = sweep != ToolSweep::None && stroke > 0.0;
+        let guide = if swept && sweep == ToolSweep::AcrossAxis {
+            self.across_dir(axis)
+        } else {
+            axis
+        };
         if kind == ToolKind::Ball {
             let r = self.origin[3];
             if swept {
-                let dir = if sweep == ToolSweep::AlongAxis {
-                    a
-                } else {
-                    self.sweep_dir_vec()
-                };
                 out.push(Piece::Ball {
-                    c: c - dir * stroke,
+                    c: -guide * stroke,
                     r,
                 });
                 out.push(Piece::Ball {
-                    c: c + dir * stroke,
+                    c: guide * stroke,
                     r,
                 });
                 out.push(Piece::Frustum {
-                    c,
-                    a: dir,
+                    c: glam::DVec3::ZERO,
+                    a: guide,
                     hl: stroke,
                     r0: r,
                     r1: r,
                 });
             } else {
-                out.push(Piece::Ball { c, r });
+                out.push(Piece::Ball {
+                    c: glam::DVec3::ZERO,
+                    r,
+                });
             }
             return Some(out);
         }
-        let (segs, n, peak_z, peak_r) = self.segments(kind);
-        let seg_piece = |s: &Segment, shift: Vec3| Piece::Frustum {
-            c: c + a * (0.5 * (s.z_lo + s.z_hi)) + shift,
-            a,
-            hl: 0.5 * (s.z_hi - s.z_lo),
-            r0: s.r_lo,
-            r1: s.r_hi,
-        };
-        for s in &segs[..n] {
-            if !swept {
-                out.push(seg_piece(s, Vec3::ZERO));
-            } else if sweep == ToolSweep::AlongAxis {
-                let shift = if s.r_hi >= s.r_lo {
-                    -a * stroke
-                } else {
-                    a * stroke
-                };
-                out.push(seg_piece(s, shift));
-            } else {
-                let dir = self.sweep_dir_vec();
-                out.push(seg_piece(s, -dir * stroke));
-                out.push(seg_piece(s, dir * stroke));
+        for pair in profile.as_ref().windows(2) {
+            let [(lo, r0), (hi, r1)] = [pair[0], pair[1]];
+            let c = axis * f64::midpoint(lo, hi);
+            let hl = (hi - lo) * 0.5;
+            let (r0, r1) = (f64_to_f32(r0), f64_to_f32(r1));
+            let frustum = |c| Piece::Frustum {
+                c,
+                a: axis,
+                hl,
+                r0,
+                r1,
+            };
+            if swept && sweep == ToolSweep::AcrossAxis {
+                out.push(frustum(c - guide * stroke));
+                out.push(frustum(c + guide * stroke));
                 out.push(Piece::Wedge {
-                    c: c + a * (0.5 * (s.z_lo + s.z_hi)),
-                    a,
-                    d: dir,
-                    hl: 0.5 * (s.z_hi - s.z_lo),
+                    c,
+                    a: axis,
+                    d: guide,
+                    hl,
                     s: stroke,
-                    r0: s.r_lo,
-                    r1: s.r_hi,
+                    r0,
+                    r1,
                 });
+            } else {
+                out.push(frustum(c));
             }
-        }
-        if swept && sweep == ToolSweep::AlongAxis {
-            out.push(Piece::Frustum {
-                c: c + a * peak_z,
-                a,
-                hl: stroke,
-                r0: peak_r,
-                r1: peak_r,
-            });
         }
         Some(out)
     }
@@ -695,10 +524,11 @@ impl ToolPrimitive {
     ///
     /// Assumes [`Self::validate`] is `Ok`. An unknown kind or sweep gives `false`; other
     /// invalid lanes give unspecified, possibly NaN, results.
+    ///
+    /// Decomposes the tool on every call; per-ray code uses [`PreparedTools`].
     #[must_use]
     pub fn contains(&self, p: Vec3) -> bool {
-        self.pieces()
-            .is_some_and(|ps| ps.as_slice().iter().any(|pc| pc.sd_normal(p).0 <= 0.0))
+        PreparedTool::new(*self).contains(p)
     }
 
     /// Smallest `|signed distance estimate|` over the pieces: never larger than
@@ -706,10 +536,11 @@ impl ToolPrimitive {
     /// safely away from every boundary. Test support.
     #[cfg(test)]
     fn boundary_gap(&self, p: Vec3) -> f32 {
+        let local = p.as_dvec3() - self.centre().as_dvec3();
         self.pieces().map_or(0.0, |ps| {
             ps.as_slice()
                 .iter()
-                .map(|pc| pc.sd_normal(p).0.abs())
+                .map(|pc| pc.sd_normal(local).0.abs())
                 .fold(f32::INFINITY, f32::min)
         })
     }
@@ -718,27 +549,18 @@ impl ToolPrimitive {
     /// stone: the tool's outward normal points into the stone material, the
     /// stone's outward normal into the cavity).
     ///
-    /// For a union the owner of the surface point is the piece whose surface it
-    /// is closest to; at a seam between pieces that is a tie and the first
-    /// piece wins, deterministically. An unknown kind or sweep gives `Vec3::Z`.
+    /// The physical end caps and the sides of the tool's continuous profile
+    /// contribute surface normals. An unknown kind or sweep gives `Vec3::Z`.
     ///
     /// # Preconditions
     ///
     /// Assumes [`Self::validate`] is `Ok`; other invalid lanes give unspecified, possibly
     /// NaN, results.
+    ///
+    /// Decomposes the tool on every call; per-ray code uses [`PreparedTools`].
     #[must_use]
     pub fn outward_normal(&self, p: Vec3) -> Vec3 {
-        let Some(ps) = self.pieces() else {
-            return Vec3::Z;
-        };
-        let mut best = (f32::INFINITY, Vec3::Z);
-        for pc in ps.as_slice() {
-            let (sd, n) = pc.sd_normal(p);
-            if sd.abs() < best.0 {
-                best = (sd.abs(), n);
-            }
-        }
-        best.1
+        PreparedTool::new(*self).outward_normal(p)
     }
 
     /// Entry/exit parameters of the ray inside the tool, or `None`.
@@ -750,20 +572,22 @@ impl ToolPrimitive {
     ///
     /// Assumes [`Self::validate`] is `Ok`. An unknown kind or sweep gives `None`; other
     /// invalid lanes give unspecified, possibly NaN, results.
+    ///
+    /// Decomposes the tool on every call; per-ray code uses [`PreparedTools`]. This one has no
+    /// bounding reject: a ray that passes far from the tool gets the same answer, `None`.
     #[must_use]
     pub fn ray_interval(&self, ray: Ray) -> Option<(f32, f32)> {
-        let ps = self.pieces()?;
-        let mut hull: Option<(f32, f32)> = None;
-        for pc in ps.as_slice() {
-            if let Some((c, d)) = pc.interval(ray) {
-                hull = Some(hull.map_or((c, d), |(lo, hi)| (lo.min(c), hi.max(d))));
-            }
-        }
-        hull
+        PreparedTool::new(*self).ray_interval_unrejected(ray)
     }
 }
 
 #[cfg(test)]
+pub(crate) mod cutter_regressions;
+#[cfg(test)]
 mod gpu_twin_tests;
+#[cfg(test)]
+mod prepared_tests;
+#[cfg(test)]
+mod signed_distance_tests;
 #[cfg(test)]
 mod tests;

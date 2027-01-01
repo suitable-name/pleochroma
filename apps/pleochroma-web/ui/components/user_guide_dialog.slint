@@ -1,5 +1,6 @@
 import { Button, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
 
 // One section of the user guide.
 export struct GuideSectionText {
@@ -9,17 +10,32 @@ export struct GuideSectionText {
 
 // Whether the user guide (Help > User Guide) is open, and its text: a reference card for the
 // browser build. The guided walkthrough (Help > Guided Walkthrough) is the hands-on intro.
+// Opening raises the lesson event help_opened.
 export global UserGuideModel {
     in-out property <bool> open: false;
+    // Whichever way the dialog opens (the Help menu, a lesson's Next), a step may wait for it.
+    changed open => {
+        if root.open {
+            GuideModel.event("help_opened");
+        }
+    }
 
     out property <[GuideSectionText]> sections: [
         {
             heading: "Start a Design",
-            body: "File > New Design starts from Empty or one of nine built-in templates. File > Open (or dropping files on the page) reads .psdd design files (self-contained; File > Save design writes one), .asc files, and GemCAD .gem / .gcs files. Help > Guided walkthrough builds a stone step by step.",
+            body: "File > New Design starts from Empty or one of nine built-in templates. File > Open (or dropping files on the page) reads .psdd design files (self-contained; File > Save Design (.psdd) writes one), .asc files, and GemCAD .gem / .gcs files. Help > Guided Walkthrough builds a stone step by step.",
         },
         {
-            heading: "Edit in the Design Dock",
-            body: "The tier table lists every tier: double-click an angle to edit it (Enter applies), Ctrl+wheel nudges it, and the buttons above the table add, delete, mirror and complete tiers. The inspector below it has four tabs: Tier (the selected tier's form and facets), Preform (the starting rough, proportions and yield), Optimize (a coordinate search for the best angles) and Schedule (the cutting instructions). Design > Design settings changes the material, index gear, symmetry and printed proportions. Ctrl+Z / Ctrl+Y undo and redo.",
+            heading: "Simple and Advanced",
+            body: "Simple shows the controls most designs need. Advanced shows every control. Switching hides or shows controls and nothing else. Simple hides Edit as Text..., Angle Sweep..., Export .gcs, the Baseline menu, the History tab's Trials and Variants views, Tilt Chart, Evaluation Budget / Seed, Polish, Only Selected Tiers, Vary Anchored Tiers, Deep Solve, Complete Orbit, Rotate < and Rotate >, Cheater Offset (deg), the Strategy, Orbit and File says lines, Girdle Y-Offset, Eff. RI, SG (carat estimate only), Specific Gravity Used, the tier filter box and Adopt All, Steps / Mirror, Adopt Sel., Adopt, Pin, Detach and Reattach, RI Override, Symmetry order, Mirror, Apply Symmetry, Extra Header Lines, Footnotes, Index offset (teeth), Printed Proportions, the Retarget Mode row (Crown Follows the Pavilion and Scale Crown by Ratio), the Material Editor's Coefficients and Per-Axis Curves choices, and the render settings Head Shadow, Surface Glare, Anti-Aliasing, Fire, Bounces, GPU Rendering, Test GPU and Forget GPU Test Result.",
+        },
+        {
+            heading: "Menus and the Command Palette",
+            body: "Edit > Command Palette... (Ctrl+K) opens a searchable list of the page's actions: type part of a name, then press Enter to run it, and Esc closes it. In the Advanced interface, Edit > Edit as Text... opens the open design's cutting instructions as .asc text in a box you can edit: the text is checked as you type, Apply changes the design in one step that Undo takes back, and Compare With... lays the text against the saved file or the Baseline, line by line.",
+        },
+        {
+            heading: "Edit in the Side Panel",
+            body: "The tier table lists every tier: double-click an angle to edit it (Enter applies), Ctrl+wheel nudges it, and the buttons above the table add, delete, mirror and complete tiers. The inspector below it has six tabs: Tier (the selected tier's form and facets), Preform (the starting rough, proportions and yield), Stone (the material, its color, the stone size and the material effects), Optimize (a coordinate search for the best angles), Cutting Instructions (every step in cutting order) and History (every edit, to step back to). In the Advanced interface the History tab also has a Trials view and a Variants view: a trial is the design as it was at a moment you chose to remember, with its figures (Brilliance, Windowing, Extinction, Fire, Yield and the number of warnings, scored the way the Baseline strip scores them). Keep as Trial at the top of the view, the flag on the current Steps row or Ctrl+Shift+K keeps the design as it is now; applying an Optimize candidate or a Retarget and Use This Angle or Use These Angles in the Angle Sweep also add trials, and Record Every Change adds a trial for every change you make, at most one per second (Undo, Redo and going to a step never add one). The top row is the Baseline; each trial shows its number, an automatic label of what changed, its origin, your note and the figures, colored against the Baseline. Click a trial to see it on the stone; click it again to put the design back. Restore brings that trial's design back as one step you can undo; Compare to Current shows the trial and the design now in the compare dialog; Set as Baseline makes the trial the Baseline; Save as Variant... keeps the trial's design in your library as a variant, not the design now; Delete removes the trial from the list; Re-score Trials scores trials that were scored under another material, optics or crystal axis under the design's current ones, and Measure the Pattern traces a trial's pattern under the grading tray on request. Trials are kept for the session only: they are gone when another design opens or the tab reloads. A variant is a named copy of the design kept in this browser's library under the design's id, not in the design file. Save as Variant... keeps the design as it is now, and the small save button on a Steps row keeps the design as it was at that step; each variant shows a picture, its name, what it was made from and its note, and can be opened (one undo step), renamed, given a note or deleted. Compare Two Designs shows any two of the current design and the saved variants as pictures in the compare dialog, or as cutting instructions line by line (Compare Text, Advanced). Design > Design Settings... changes the index gear, symmetry, details and printed proportions. Ctrl+Z / Ctrl+Y undo and redo. Preferences... (Ctrl+,) in the Edit menu holds the choices for the whole page; they are kept in this browser. Preferences > Faceting Machine sets how your machine turns the scratches; it is kept in this browser. Preferences > Interface Scale makes the whole page larger or smaller and takes effect at once; Automatic follows your browser's zoom and your system's display scaling. Preferences > High Contrast draws the page with near-black surfaces, white text and bright accents and takes effect at once. The Tier tab's Surface Finish section (Advanced) sets a polish or ground finish for each tier and for single facets. Surface Finish above the picture shows each finished facet and its scratch direction.",
         },
         {
             heading: "Solve",
@@ -27,23 +43,35 @@ export global UserGuideModel {
         },
         {
             heading: "Render, Solid and Diagram",
-            body: "Render Settings offers Path-Traced, the spectral view that accumulates samples and can denoise, and Ray-Traced, a deterministic RGB approximation finished after 1, 4, 8 or 16 anti-aliasing taps. Fire uses three refractive indices. Ray-Traced approximates tint and frost and omits polarization, birefringent doubling, scattering, zoning and edge rounding. Drag to orbit; the panel sets exposure, light, backdrop, bounces and an optional .hdr map. Metrics and Tilt Curve keep their own analytic tracer. Solid shows flat-shaded facets; Diagram shows cutting drawings. Click a facet to select its tier; double-click a diagram panel to enlarge it.",
+            body: "Render Settings offers Path-Traced, the spectral view that accumulates samples and can denoise, and Ray-Traced, a deterministic RGB approximation using 1, 4, 8 or 16 rays at fixed places in every pixel. Fire uses three refractive indices. Ray-Traced approximates tint and frost and omits polarization, birefringent doubling, scattering and edge rounding. Drag to orbit; the panel sets exposure, light, backdrop, bounces and an optional .hdr map. Render Settings > Lighting This Design Opens With remembers the lighting for the open design in this browser. Diagnostics above the Render picture draws Optical Diagnostics over the Path-Traced picture. The read-out at the bottom left of the Render picture gives the figures of the view on screen and says which lighting or HDR map and which head shadow they were scored under; Tilt Chart scores under the Grading tray whatever lights the picture. Both keep their own analytic tracer. Solid shows flat-shaded facets; the figures card over the picture shows the design's face-up figures under the grading tray, as the line under its title says, with their change since the Baseline (titled VS BASELINE, or FIGURES while there is nothing to compare with, and FACE-UP with the figures alone and no Keep as Trial in Simple). In Advanced it has Keep as Trial in its header and ends with Where the light goes. Click the card to copy the figures, the chevron in its header folds it to one line, and the ? button opens How the Figures Are Measured, which shows Where the light goes in both interfaces. Diagram shows cutting drawings. Click a facet to select its tier; double-click a diagram panel to enlarge it.",
+        },
+        {
+            heading: "Compare Two Designs",
+            body: "Compare Visually... at the bottom of the Compare to Baseline table opens the compare dialog with the Baseline on the left and the design now on the right. Compare... on a Design Paths card opens your design and that path. Both comparisons only look: the dialog offers Close. Side by Side shows the two stones next to each other, Split Slider shows one stone with a draggable divider between the before and after designs, and Overlay draws the difference over the after stone (red where material was removed, green where it was added). Dragging turns both stones together, the wheel zooms both, a double-click resets them, and the arrow keys turn and + and - zoom. Solid updates at once; Path-Traced traces at a fixed modest quality after you stop turning; Ray-Traced traces eight rays at fixed places in every pixel with Fire. The strip under the stones gives brilliance, windowing, extinction, fire and scintillation for both sides with the change and the words better, worse or same, plus the zones and Contrast; a side that does not solve or whose material cannot be used shows a hatched placeholder and the status line says why. The tilt average over four axes starts by itself (Cancel Tilt Average stops it; Tilt Average starts it again) and the pattern rating starts by itself too, adding its rows and a pair of maps whose Static When Rocked and Viewer's Reflection layers you can switch.",
         },
         {
             heading: "Change the Stone with the Mouse",
-            body: "In the Solid tab, select a facet: three handles appear. Drag A to tilt the tier, D to move it in or out, I to turn it around the index wheel. Shift snaps finely, Esc cancels, and one drag is one undo step. The Slice button (or S) cuts a new facet along a line you draw; Enter keeps it, Esc drops it, F cuts the other side.",
+            body: "In the Solid tab, select a facet: three handles appear. Drag A to tilt the tier, D to move it in or out, I to turn it around the index wheel. A handle that would be too short to drag, such as D on a facet you look straight at, is hidden until you turn the stone. With Larger Handles on (Preferences), the handles are bigger and the line under the toolbar says what each one does. Shift snaps finely, Esc cancels, and one drag is one undo step. The Slice button (or S) cuts a new facet along a line you draw; Enter keeps it, Esc drops it, F cuts the other side.",
         },
         {
             heading: "Save and Export",
-            body: "Nothing is uploaded. Save design (.psdd) and Save .asc download files through your browser; Ctrl+S saves the design. File > Export PNG renders the selected engine at a chosen size (up to 4096 px) and color space: samples and optional denoise for Path-Traced, fixed anti-aliasing taps for Ray-Traced. The cutting sheet downloads as an HTML page (the standard template plus renderings and details) or as a PDF (the standard template alone), and the diagram as a picture. Save the design to keep history and a custom material.",
+            body: "Nothing is uploaded. Save design (.psdd) and Save .asc download files through your browser; Ctrl+S saves the design. File > Export PNG renders the selected engine at a chosen size (up to 4096 px) and color space: samples and optional denoise for Path-Traced, rays at fixed places in every pixel for Ray-Traced. The cutting sheet downloads as an HTML page (the standard template plus renderings and details) or as a PDF (the standard template alone), and the diagram as a picture. Save the design to keep history and a custom material.",
         },
         {
             heading: "What the Browser Remembers",
             body: "Your settings, the current design and the walkthrough's place are kept in this tab's session storage, so a reload brings them back. Closing the tab forgets them; download the design first. Private windows may block storage, in which case the app simply starts empty.",
         },
         {
+            heading: "Help",
+            body: "Help > Glossary explains the words of cutting and optics.",
+        },
+        {
+            heading: "Rough Planner",
+            body: "Library > Plan Rough... opens the Rough Planner screen over the editor. Its left column has the rough, its crystal axis, the shape cuts, the Plan Settings (the design and stone limits, the candidate designs with the designs excluded from planning, and the saw losses) and the Plan button, which runs the plan on a background worker and shows its progress. Layouts and saved plans are on the right, and the Help button opens this guide. Close hides the screen; its model and layouts stay until the tab reloads, and opening another design hides it.",
+        },
+        {
             heading: "Limits",
-            body: "Rendering runs on your CPU cores. In Chrome and Edge the GPU supports every material class in Ray-Traced and isotropic materials in Path-Traced. Each kernel set has a separate qualification record; Ray-Traced is checked against its CPU twin before admission. A failure or scene limit falls back to the CPU, with the reason in the Render panel. GPU Rendering turns it off. Environment maps are limited to 64 MiB and 8192 x 4096 texels. Not in the browser build: the design library, remote rendering and Deep Solve. Use a current Chrome, Edge, Firefox or Safari.",
+            body: "Rendering runs on your CPU cores. In Chrome and Edge the GPU supports every material class in Ray-Traced and isotropic materials in Path-Traced. Each kernel set has a separate qualification record; Ray-Traced is checked against its CPU twin before admission. A failure or scene limit falls back to the CPU, with the reason in the Render panel. GPU Rendering turns it off. HDR maps are limited to 64 MiB and 8192 x 4096 texels. Not in the browser build: remote rendering. Use a current Chrome, Edge, Firefox or Safari.",
         },
     ];
 
@@ -63,6 +91,8 @@ export component UserGuideDialog inherits Rectangle {
     }
 
     FocusScope {
+        // Lies over the backdrop: a press must reach its TouchArea at the first click.
+        focus-on-click: false;
         init => { self.focus(); }
         key-pressed(event) => {
             if event.text == Key.Escape {

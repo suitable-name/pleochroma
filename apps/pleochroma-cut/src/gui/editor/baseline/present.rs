@@ -1,143 +1,147 @@
-//! What the Baseline strip shows: the label, the figure cells and the sentences, and the push
-//! into `BaselineModel`. Everything but [`push`] is Slint-free.
+//! The push of the shared Baseline view (`pleochroma_editor::baseline_view`) into
+//! `BaselineModel`. What the strip says, its cells and its figures card are decided in the
+//! editor crate.
 
-use crate::{BaselineCell, BaselineModel, MainWindow};
-use pleochroma_cut_core::MaterialSelection;
-use pleochroma_editor::live_deltas::{DeltaFigure, FigureDelta};
+use crate::{
+    BaselineModel, MainWindow, PleoFigure,
+    gui::light_rows::{changed_light, changed_notes},
+};
+use pleochroma_editor::{
+    baseline_view::{
+        CellView, View,
+        present::{CardRow, card_of},
+    },
+    rating::FigureReadout,
+};
 use slint::{ComponentHandle, ModelRc, VecModel};
-
-/// One figure of the strip, as `BaselineModel.cells` takes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CellView {
-    pub short_label: String,
-    pub text: String,
-    /// 0 about the same, 1 better, 2 worse.
-    pub tone: i32,
-    pub tooltip: String,
-    /// The figure's full name ("Brilliance").
-    pub name: String,
-    /// The current value alone ("21.0 %").
-    pub value: String,
-    /// The signed change alone ("+1.8").
-    pub delta: String,
-    /// The value is outside the usual range (windowing above 10 %, extinction above 12 %).
-    pub flag: bool,
-}
-
-/// Everything the strip shows at one moment; pushed only when it differs from the last push.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "a view model: one flag per piece of the strip the window shows"
-)]
-pub(super) struct View {
-    pub has_baseline: bool,
-    pub label: String,
-    pub cells: Vec<CellView>,
-    pub stale: bool,
-    pub busy: bool,
-    pub measuring_tilt: bool,
-    pub note: String,
-}
-
-/// How long ago, in words: `just now`, `4 min ago`, `2 h ago`.
-#[must_use]
-pub(super) fn age_text(seconds: u64) -> String {
-    match seconds {
-        0..=59 => "just now".to_owned(),
-        60..=3599 => format!("{} min ago", seconds / 60),
-        _ => format!("{} h ago", seconds / 3600),
-    }
-}
-
-/// The strip's label: `Baseline: opened 4 min ago`.
-#[must_use]
-pub(super) fn label_text(origin: &str, seconds: u64) -> String {
-    format!("Baseline: {origin} {}", age_text(seconds))
-}
-
-/// The place of a figure in the cells: the face-up figures' order (brilliance, fire, scintillation,
-/// windowing, extinction), then Contrast, then the rest as `DeltaFigure::ALL` has them. The
-/// remaining figures rank from 10 up (index 5 and above, plus 5), so Contrast's 5 sits between.
-const fn display_rank(figure: DeltaFigure) -> usize {
-    match figure {
-        DeltaFigure::Brilliance => 0,
-        DeltaFigure::Fire => 1,
-        DeltaFigure::Scintillation => 2,
-        DeltaFigure::Windowing => 3,
-        DeltaFigure::Extinction => 4,
-        DeltaFigure::Contrast => 5,
-        other => 5 + other.index(),
-    }
-}
-
-/// The value and the signed change of a strip text such as `21.0 % +1.8`.
-fn split_text(text: &str) -> (String, String) {
-    text.rsplit_once(' ').map_or_else(
-        || (text.to_owned(), String::new()),
-        |(value, change)| (value.to_owned(), change.to_owned()),
-    )
-}
-
-/// The cells of `deltas`, one per figure, in the face-up figures' order.
-#[must_use]
-pub(super) fn cells_of(deltas: &[FigureDelta]) -> Vec<CellView> {
-    let mut ordered: Vec<&FigureDelta> = deltas.iter().collect();
-    ordered.sort_by_key(|delta| display_rank(delta.figure));
-    ordered
-        .into_iter()
-        .map(|delta| {
-            let (value, change) = split_text(&delta.text);
-            CellView {
-                short_label: delta.figure.short_label().to_owned(),
-                text: delta.text.clone(),
-                tone: delta.tone.code(),
-                tooltip: delta.tooltip.clone(),
-                name: delta.figure.label().to_owned(),
-                value,
-                delta: change,
-                flag: match delta.figure {
-                    DeltaFigure::Windowing => delta.after > 10.0,
-                    DeltaFigure::Extinction => delta.after > 12.0,
-                    _ => false,
-                },
-            }
-        })
-        .collect()
-}
-
-/// A material as a sentence names it: the picked name, `Custom RI`, or the design's own index.
-#[must_use]
-pub(super) fn material_label(selection: &MaterialSelection) -> String {
-    match (&selection.name, selection.refractive_index_override) {
-        (Some(name), _) => name.clone(),
-        (None, Some(_)) => "Custom RI".to_owned(),
-        (None, None) => "the design's refractive index".to_owned(),
-    }
-}
 
 /// Puts `view` into `BaselineModel`.
 pub(super) fn push(ui: &MainWindow, view: &View) {
     let model = ui.global::<BaselineModel>();
     model.set_has_baseline(view.has_baseline);
     model.set_label(view.label.as_str().into());
-    let cells: Vec<BaselineCell> = view
-        .cells
+    set_card(&model, &view.cells, &view.readout.copy_light_line);
+    model.set_stale(view.status.stale);
+    model.set_measuring_tilt(view.status.measuring_tilt);
+    model.set_note(view.note.as_str().into());
+    model.set_note_names_baseline(view.note_names_baseline);
+    set_readout(&model, &view.readout);
+}
+
+/// Puts what the figures card says beside its rows into `model`.
+fn set_readout(model: &BaselineModel<'_>, readout: &FigureReadout) {
+    model.set_card_extinction_note(readout.extinction_note.as_str().into());
+    if let Some(light) = changed_light(&model.get_card_light(), &readout.light) {
+        model.set_card_light(light);
+    }
+    if let Some(notes) = changed_notes(&model.get_card_comparison(), &readout.comparison) {
+        model.set_card_comparison(notes);
+    }
+}
+
+/// Puts the figures card built from `cells` into `model`; `light_line` is the last line of the
+/// card's copied text, empty where the figures carry no light.
+fn set_card(model: &BaselineModel<'_>, cells: &[CellView], light_line: &str) {
+    let card = card_of(cells, light_line);
+    model.set_card_subtitle(card.subtitle.as_str().into());
+    model.set_card_open(kit_rows(&card.open));
+    model.set_card_folded(kit_rows(&card.folded));
+    model.set_card_divider_a(card.divider_a);
+    model.set_card_divider_b(card.divider_b);
+    model.set_card_has_tilt(card.has_tilt);
+    model.set_card_compared(card.compared);
+    model.set_card_copy(card.copy_text.as_str().into());
+}
+
+/// The rows of the figures card as the kit's figure struct. `ink` only colors the bars, which
+/// the Edit card never shows, so it stays at its default.
+fn kit_rows(rows: &[CardRow]) -> ModelRc<PleoFigure> {
+    let rows: Vec<PleoFigure> = rows
         .iter()
-        .map(|cell| BaselineCell {
-            short_label: cell.short_label.as_str().into(),
-            text: cell.text.as_str().into(),
-            tone: cell.tone,
-            tooltip: cell.tooltip.as_str().into(),
-            name: cell.name.as_str().into(),
-            value: cell.value.as_str().into(),
-            delta: cell.delta.as_str().into(),
-            flag: cell.flag,
+        .map(|row| PleoFigure {
+            name: row.name.as_str().into(),
+            value: row.value.as_str().into(),
+            delta: row.delta.as_str().into(),
+            trend: row.trend,
+            flag: row.flag,
+            ..PleoFigure::default()
         })
         .collect();
-    model.set_cells(ModelRc::new(VecModel::from(cells)));
-    model.set_stale(view.stale);
-    model.set_busy(view.busy);
-    model.set_measuring_tilt(view.measuring_tilt);
-    model.set_note(view.note.as_str().into());
+    ModelRc::new(VecModel::from(rows))
+}
+
+/// Builds the card from the cells a harness scenario sets, with the production [`set_card`].
+/// Not part of the app.
+#[cfg(feature = "ui-harness")]
+pub(in crate::gui::editor) fn show_harness_cells(ui: &MainWindow, cells: &[CellView]) {
+    set_card(&ui.global::<BaselineModel>(), cells, "");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BaselineModel, CellView, MainWindow, set_card};
+    use pleochroma_cut_ui_units::on_ui_thread;
+    use pleochroma_editor::live_deltas::DeltaFigure;
+    use slint::{ComponentHandle, Model};
+
+    fn cell(figure: DeltaFigure, value: &str, delta: &str, tone: i32, flag: bool) -> CellView {
+        CellView {
+            figure,
+            short_label: figure.short_label().to_owned(),
+            text: String::new(),
+            tone,
+            tooltip: String::new(),
+            name: figure.label().to_owned(),
+            value: value.to_owned(),
+            delta: delta.to_owned(),
+            flag,
+        }
+    }
+
+    #[test]
+    fn the_figures_card_is_built_from_the_cells() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window builds");
+            let model = ui.global::<BaselineModel>();
+            let cells = [
+                cell(DeltaFigure::Brilliance, "77.1 %", "+1.8", 1, false),
+                cell(DeltaFigure::Extinction, "20.0 %", "+3.0", 2, true),
+                cell(DeltaFigure::TiltBrilliance, "70.0 %", "", 0, false),
+            ];
+            set_card(&model, &cells, "Light: 100 %");
+            let open: Vec<_> = model.get_card_open().iter().collect();
+            assert_eq!(open.len(), 3);
+            for ((row, cell), trend) in open.iter().zip(&cells).zip([1, -1, 0]) {
+                assert_eq!(row.name.as_str(), cell.name);
+                assert_eq!(row.value.as_str(), cell.value);
+                assert_eq!(row.delta.as_str(), cell.delta);
+                assert_eq!(row.flag, cell.flag);
+                assert_eq!(row.trend, trend);
+            }
+            let folded: Vec<_> = model
+                .get_card_folded()
+                .iter()
+                .map(|row| row.name.to_string())
+                .collect();
+            assert_eq!(folded, ["Bril", "Ext"]);
+            assert_eq!(model.get_card_divider_a(), 1);
+            assert_eq!(model.get_card_divider_b(), 1);
+            assert!(model.get_card_has_tilt());
+            assert!(model.get_card_compared());
+            let copy = model.get_card_copy();
+            assert!(copy.contains("Brilliance 77.1 %"), "{copy}");
+            assert!(copy.ends_with("Light: 100 %"), "{copy}");
+
+            set_card(&model, &[], "");
+            for rows in [model.get_card_open(), model.get_card_folded()] {
+                assert_eq!(rows.row_count(), 5);
+                assert!(rows.iter().all(|row| row.value.is_empty()));
+            }
+            assert_eq!(model.get_card_divider_a(), -1);
+            assert_eq!(model.get_card_divider_b(), -1);
+            assert_eq!(model.get_card_copy().as_str(), "");
+            assert!(!model.get_card_compared());
+            assert!(!model.get_card_has_tilt());
+        });
+    }
 }

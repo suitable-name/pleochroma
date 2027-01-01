@@ -9,6 +9,7 @@ use crate::{
     optics::{
         fluorescence::Fluorescence,
         raytracer::{
+            color::{integrate_channels_to_xyz, integrate_channels_to_xyz_families},
             environment::{LightingPreset, TrayMirror},
             intersect::{build_plane_soa, intersect_polyhedron_soa},
             refraction::DirectionMatch,
@@ -28,9 +29,10 @@ fn check_flush(exit_splitting: bool) {
         .with_backdrop(0.23);
     let scene = TraceScene {
         planes: &planes,
-        tools: &[],
+        tools: crate::geometry::tool::PreparedTools::none(),
         plane_soa: &plane_soa,
         facet_finishes: &[],
+        ideal_surface: true,
         material: &diamond,
         fluorescence: Fluorescence::none(),
         max_bounces: 4,
@@ -39,6 +41,7 @@ fn check_flush(exit_splitting: bool) {
         surface: crate::optics::raytracer::surface::SurfaceScene::IDEAL,
         zone_kernels: None,
         tables: None,
+        studio_lights: None,
     };
     let switches = TraceSwitches {
         internal_mode_coupling: false,
@@ -148,9 +151,10 @@ fn scene_over<'a>(
 ) -> TraceScene<'a> {
     TraceScene {
         planes,
-        tools: &[],
+        tools: crate::geometry::tool::PreparedTools::none(),
         plane_soa,
         facet_finishes: &[],
+        ideal_surface: true,
         material,
         fluorescence: Fluorescence::none(),
         max_bounces,
@@ -159,6 +163,7 @@ fn scene_over<'a>(
         surface: crate::optics::raytracer::surface::SurfaceScene::IDEAL,
         zone_kernels: None,
         tables: None,
+        studio_lights: None,
     }
 }
 
@@ -201,6 +206,37 @@ fn an_interior_miss_ends_the_path_without_radiance() {
     assert_eq!(nee_xyz, Vec3::ZERO);
 }
 
+/// The recorded reason of an interior miss is `NoExit` (nothing deposited, no escape),
+/// that of an exterior miss `Escaped`; the slot is real, so the reason is seen.
+#[test]
+fn an_interior_miss_is_recorded_as_no_exit_and_an_exterior_miss_as_escaped() {
+    let planes = cube_planes(0.5);
+    let plane_soa = build_plane_soa(&planes);
+    let diamond = GemMaterial::diamond();
+    let ray = Ray {
+        origin: Vec3::new(0.0, 2.5, 0.0),
+        dir: Vec3::Y,
+    };
+    let miss = |inside_gem: bool| {
+        let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
+        let scene = scene_over(&planes, &plane_soa, &diamond, environment, 4);
+        let mut split_radiance = [0.0f32; NUM_CHANNELS];
+        let mut path = PathState::new(scene, ray, 11, 0.37, plain_switches(), &mut split_radiance);
+        path.inside_gem = inside_gem;
+        let mut slot = (u32::MAX, PathTermination::HitCap);
+        let mut termination = Some(&mut slot);
+        path.handle_miss(3, None, &mut termination);
+        (slot, path.path_escaped, path.radiance)
+    };
+    let (slot, escaped, radiance) = miss(true);
+    assert_eq!(slot, (3, PathTermination::NoExit));
+    assert!(!escaped);
+    assert_eq!(radiance, [0.0f32; NUM_CHANNELS]);
+    let (slot, escaped, _) = miss(false);
+    assert_eq!(slot, (3, PathTermination::Escaped));
+    assert!(escaped);
+}
+
 /// A ray inside the stone whose exit facet lies within the restart offset is missed by the
 /// polyhedron intersection and leaves through that facet; one already just outside the facet
 /// it faces leaves at once; nothing is resolved outside the stone.
@@ -238,6 +274,84 @@ fn an_interior_ray_near_its_exit_facet_leaves_through_it() {
     assert_eq!((hit.facet_idx, hit.t), (0, 0.0));
     // Outside the stone nothing is resolved.
     assert!(exit(0.49995, false).1.is_none());
+}
+
+/// [`scene_over`] with the prepared `tools` of a concave stone.
+fn scene_over_tools<'a>(
+    planes: &'a [GpuFacetPlane],
+    plane_soa: &'a crate::simd::PlanesSoA32,
+    tools: &'a crate::geometry::tool::PreparedTools,
+    material: &'a GemMaterial,
+    environment: EnvironmentSource<'a>,
+) -> TraceScene<'a> {
+    TraceScene {
+        tools,
+        ..scene_over(planes, plane_soa, material, environment, 4)
+    }
+}
+
+/// On a stone with tools an interior ray the intersection loses leaves through the
+/// surface its stretch of material ends at, whether that is the far facet or a tool's surface;
+/// a ray that is not in the material at all (a stale `inside_gem`) is an escape, not a dead
+/// path. Stone: the unit cube with a ball dimple in its +Y face.
+#[test]
+fn an_interior_ray_of_a_concave_stone_near_its_exit_leaves_through_that_surface() {
+    use crate::{
+        geometry::tool::{PreparedTools, ToolPrimitive},
+        optics::raytracer::intersect_stone::intersect_stone_soa_side,
+    };
+    let planes = cube_planes(0.5);
+    let plane_soa = build_plane_soa(&planes);
+    let tools = PreparedTools::new(&[ToolPrimitive::ball(Vec3::new(0.0, 0.5, 0.0), 0.2)]);
+    let diamond = GemMaterial::diamond();
+    let run = |origin: Vec3, dir: Vec3| {
+        let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
+        let ray = Ray { origin, dir };
+        let lost = intersect_stone_soa_side(ray, &plane_soa, planes.len(), &tools).is_none();
+        let scene = scene_over_tools(&planes, &plane_soa, &tools, &diamond, environment);
+        let mut split_radiance = [0.0f32; NUM_CHANNELS];
+        let mut path = PathState::new(scene, ray, 11, 0.37, plain_switches(), &mut split_radiance);
+        path.inside_gem = true;
+        let hit = path.interior_exit_hit();
+        let flow = hit.is_none().then(|| {
+            let mut termination: Option<&mut (u32, PathTermination)> = None;
+            let flow = path.handle_miss(1, None, &mut termination);
+            (matches!(flow, Flow::Stop), path.path_escaped, path.radiance)
+        });
+        (lost, hit, path.inside_gem, flow)
+    };
+
+    // a. 5e-5 short of the +X facet, far from the tool.
+    let (lost, hit, inside_gem, _) = run(Vec3::new(0.49995, 0.1, -0.2), Vec3::X);
+    assert!(lost, "the fixture ray must be lost by the intersection");
+    let hit = hit.expect("the facet ahead is the exit");
+    assert_eq!(hit.facet_idx, 0);
+    assert_eq!(hit.normal, Vec3::X);
+    assert!((hit.t - 5e-5).abs() < 1e-6, "t = {}", hit.t);
+    assert!(
+        inside_gem,
+        "the exit is a hit, the ray is still in the material"
+    );
+
+    // b. 5e-5 below the bottom of the dimple: the tool surface is the exit.
+    let (lost, hit, inside_gem, _) = run(Vec3::new(0.0, 0.3 - 5e-5, 0.0), Vec3::Y);
+    assert!(lost, "the fixture ray must be lost by the intersection");
+    let hit = hit.expect("the dimple's bottom is the exit");
+    assert_eq!(hit.facet_idx, planes.len(), "the tool's facet id");
+    assert!((hit.normal - Vec3::Y).length() < 1e-4, "{:?}", hit.normal);
+    assert!((hit.t - 5e-5).abs() < 1e-6, "t = {}", hit.t);
+    assert!(inside_gem);
+
+    // c. Inside the cavity with a stale flag: not in the material, so an escape.
+    let (_, hit, inside_gem, flow) = run(Vec3::new(0.0, 0.35, 0.0), Vec3::Y);
+    assert!(hit.is_none());
+    assert!(!inside_gem, "a ray outside the material clears the flag");
+    let (stopped, escaped, radiance) = flow.expect("the miss was handled");
+    assert!(stopped && escaped, "the path escapes");
+    assert!(
+        radiance.iter().any(|&r| r > 0.0),
+        "the escape sees the environment"
+    );
 }
 
 /// A ray inside the stone, shot along `dir` from `origin` over `planes`: what `interior_exit_hit`
@@ -337,6 +451,7 @@ fn an_unbounded_bounce_budget_is_clamped() {
     let mut split_radiance = [0.0f32; NUM_CHANNELS];
     let path = PathState::new(scene, ray, 11, 0.37, plain_switches(), &mut split_radiance);
     assert_eq!(path.bounce_limit(), MAX_TRACER_BOUNCES);
-    let xyz = trace_spectral_ray_core(&scene, ray, 11, 0.37, plain_switches(), (None, None, None));
+    let (xyz, _) =
+        trace_spectral_ray_core(&scene, ray, 11, 0.37, plain_switches(), (None, None, None));
     assert!(xyz.is_finite(), "{xyz}");
 }

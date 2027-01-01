@@ -1,0 +1,29 @@
+// The test build counts the real repeater instances. Each instance holds its own model lease.
+export global TierDelegateProbe {
+    in property <bool> observing: false;
+    in property <length> viewport_extension: 0px;
+    callback mount(string) -> [int];
+    callback rebind(int, string);
+}
+
+export component TierDelegate inherits Rectangle {
+    in property <string> probe_identity;
+    property <[int]> lease;
+    property <bool> observing: TierDelegateProbe.observing;
+
+    function attach_probe() {
+        if root.observing && root.lease.length == 0 {
+            root.lease = TierDelegateProbe.mount(root.probe_identity);
+        }
+    }
+
+    init => { root.attach_probe(); }
+    changed observing => { root.attach_probe(); }
+    changed probe_identity => {
+        if root.lease.length > 0 {
+            TierDelegateProbe.rebind(root.lease[0], root.probe_identity);
+        }
+    }
+
+    @children
+}

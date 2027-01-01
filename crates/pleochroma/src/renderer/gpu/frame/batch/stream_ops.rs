@@ -7,21 +7,44 @@
 //! Bits are the batch's: a chunk's slot, size and order change only wall-clock behaviour.
 
 use glam::Vec3;
+use std::sync::Arc;
+
+use crate::optics::raytracer::{Estimator, FrameSolveReport};
 
 use super::super::{
-    ChunkCursor, ChunkFrameState, GpuFrameError, GpuFrameScene, PendingChunk, PreparedPicture,
+    ChunkCursor, ChunkFrameState, GpuFrameError, GpuPipelineKind, PendingChunk, PreparedPicture,
     TurnRequest, TurnSetup, accumulate::check_dispatch_bounds, renderer::GpuFrameRenderer,
 };
 
 /// One picture bound to the renderer, ready to have its chunks queued one by one.
 ///
-/// Valid until another picture is bound or another request takes the renderer's turn; the stream
-/// binds the picture again after giving its turn up.
+/// The binding is valid for one renderer configuration and scene upload. A later turn binds
+/// the prepared picture again before dispatch.
 pub struct StreamBound<'a> {
+    requested_estimator: Option<Estimator>,
+    resolved_estimator: Estimator,
+    ring: usize,
+    chunk_budget_bytes: usize,
+    source: Arc<()>,
+    pipeline: GpuPipelineKind,
+    pipeline_revision: Option<u64>,
+    uses_tables: bool,
     state: ChunkFrameState<'a>,
     byte_budget_pixels: usize,
     num_pixels: usize,
     spp: u32,
+}
+
+impl StreamBound<'_> {
+    /// A backend picture retains the generation used to prepare and dispatch this binding.
+    pub(crate) const fn retain_generation(&mut self) {
+        self.pipeline_revision = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn effective_pipeline(&self) -> GpuPipelineKind {
+        self.pipeline
+    }
 }
 
 impl GpuFrameRenderer {
@@ -65,7 +88,7 @@ impl GpuFrameRenderer {
     }
 
     /// Binds `prepared` for the sample range `first_sample..first_sample + spp`: uploads its scene
-    /// and sizes the buffers (see `bind_prepared`). `scene` must be `prepared.scene()`.
+    /// and sizes the buffers (see `bind_prepared`).
     ///
     /// Chunks of earlier pictures may still be queued: the ring must already hold this picture
     /// (see [`Self::ring_holds`]), so no slot buffer is replaced.
@@ -80,13 +103,13 @@ impl GpuFrameRenderer {
     pub(crate) fn stream_bind<'a>(
         &mut self,
         prepared: &'a PreparedPicture,
-        scene: &'a GpuFrameScene<'a>,
         first_sample: u32,
         spp: u32,
     ) -> Result<StreamBound<'a>, GpuFrameError> {
         self.stream_guard(|renderer| {
+            let scene = prepared.scene();
             let request = TurnRequest {
-                scene,
+                scene: &scene,
                 tools: prepared.tools(),
                 pipeline_class: prepared.pipeline_class(),
                 sample_offset: first_sample,
@@ -95,15 +118,26 @@ impl GpuFrameRenderer {
                 max_chunks: usize::MAX,
                 surface: None,
                 estimator: prepared.estimator(),
+                interior_extent: prepared.interior_extent(),
             };
             check_dispatch_bounds(&request)?;
             let TurnSetup {
                 state,
                 frame_buffers,
                 byte_budget_pixels,
-            } = renderer.bind_prepared(prepared, scene, first_sample, spp)?;
+            } = renderer.bind_prepared(prepared, first_sample, spp)?;
             renderer.scene_buffers = Some(frame_buffers);
+            let source = Arc::new(());
+            renderer.stream_source = Some(Arc::clone(&source));
             Ok(StreamBound {
+                requested_estimator: prepared.estimator(),
+                resolved_estimator: renderer.frame_estimator_for(prepared.estimator()),
+                ring: renderer.ring(),
+                chunk_budget_bytes: renderer.chunk_budget_bytes,
+                source,
+                pipeline: renderer.pipeline_kind(),
+                pipeline_revision: Some(renderer.stream_pipeline_revision),
+                uses_tables: renderer.optics_tables_in_use(),
                 state,
                 byte_budget_pixels,
                 num_pixels: prepared.num_pixels(),
@@ -120,13 +154,32 @@ impl GpuFrameRenderer {
     ///
     /// # Errors
     ///
-    /// As [`Self::stream_bind`] for the device errors.
+    /// As [`Self::stream_bind`] for device errors. A stale binding returns
+    /// [`GpuFrameError::InvalidRequest`] before advancing the cursor or using a ring slot.
     pub(crate) fn stream_dispatch(
         &mut self,
         bound: &StreamBound<'_>,
         cursor: &mut ChunkCursor,
         global_chunk: usize,
     ) -> Result<(PendingChunk, bool), GpuFrameError> {
+        if self.pipeline_kind() != bound.pipeline
+            || bound
+                .pipeline_revision
+                .is_some_and(|revision| revision != self.stream_pipeline_revision)
+            || self.ring() != bound.ring
+            || self.chunk_budget_bytes != bound.chunk_budget_bytes
+            || self.optics_tables_in_use() != bound.uses_tables
+            || self.frame_estimator_for(bound.requested_estimator) != bound.resolved_estimator
+            || self
+                .stream_source
+                .as_ref()
+                .is_none_or(|source| !Arc::ptr_eq(source, &bound.source))
+        {
+            return Err(GpuFrameError::InvalidRequest(
+                "the stream picture binding belongs to an earlier renderer configuration"
+                    .to_owned(),
+            ));
+        }
         self.stream_guard(|renderer| {
             let first_pixel = cursor.first_pixel;
             let chunk_pixels = Self::next_chunk_pixels(
@@ -135,7 +188,8 @@ impl GpuFrameRenderer {
                 bound.spp,
                 bound.num_pixels,
             );
-            let pixels_this_chunk = chunk_pixels.min(bound.num_pixels.saturating_sub(first_pixel));
+            let pixels_this_chunk =
+                super::super::dispatch::chunk_len(chunk_pixels, first_pixel, bound.num_pixels);
             renderer.ensure_chunk_engine(&bound.state, pixels_this_chunk);
             let Some(frame_buffers) = renderer.scene_buffers.as_ref() else {
                 return Err(GpuFrameError::InvalidRequest(
@@ -163,7 +217,8 @@ impl GpuFrameRenderer {
     }
 
     /// Waits for `chunk` and reads it back, adding its pixels into `accum` when that is `Some`
-    /// (`None` waits and discards: the cancelled picture's chunk).
+    /// (`None` waits and discards: the cancelled picture's chunk). Returns what the chunk lost to
+    /// crystal boundary solves.
     ///
     /// # Errors
     ///
@@ -174,10 +229,11 @@ impl GpuFrameRenderer {
         chunk: &PendingChunk,
         spp: u32,
         accum: Option<&mut [Vec3]>,
-    ) -> Result<(), GpuFrameError> {
+    ) -> Result<FrameSolveReport, GpuFrameError> {
         self.stream_guard(|renderer| {
-            renderer.drain_pending_chunk(chunk, spp, accum)?;
-            renderer.check_uncaptured_error()
+            let lost = renderer.drain_chunk_reported(chunk, spp, accum)?;
+            renderer.check_uncaptured_error()?;
+            Ok(lost)
         })
     }
 }

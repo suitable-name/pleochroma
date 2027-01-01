@@ -2,14 +2,16 @@
 //!
 //! [`Progress`] holds what the library remembers for one design: for each mark a key and the
 //! fingerprint of the step's cutting values at the moment it was set. A mark counts only while
-//! that fingerprint still equals the step's current one; otherwise the step reads
-//! [`StepState::Changed`] ("Changed since you marked it") and is not done.
+//! that fingerprint matches the current step, including the older v2 hash if the same wheel
+//! position used to give two chips. Both comparisons use the original mast and depth tolerances.
+//! Otherwise the step reads [`StepState::Changed`] ("Changed since you marked it") and is not
+//! done.
 //!
 //! Every action (mark, undo, tick) is a pure function of the progress and the step that returns
 //! the [`MarkChange`]s to store; the caller stores them and hands the same list to
 //! [`Progress::apply`], so the screen and the library cannot disagree.
 
-use super::CuttingStep;
+use super::{CuttingStep, StepIndex, fingerprint::signatures_match};
 use std::collections::BTreeMap;
 
 /// Whether a step is done.
@@ -17,7 +19,7 @@ use std::collections::BTreeMap;
 pub enum StepState {
     /// Not marked.
     NotDone,
-    /// Marked, and its cutting values are what they were then.
+    /// A valid whole-step mark or tick coverage of every position after merging chips.
     Done,
     /// Marked once, but its cutting values changed since. It does not count as done.
     Changed,
@@ -35,6 +37,15 @@ impl StepState {
     }
 }
 
+/// How many steps are done, and how many changed since they were marked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepCounts {
+    /// The steps that are done.
+    pub done: usize,
+    /// The steps that were marked once but have changed since.
+    pub changed: usize,
+}
+
 /// One change to the stored marks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkChange {
@@ -42,7 +53,7 @@ pub enum MarkChange {
     Mark {
         /// The step key, or a step's index key.
         key: String,
-        /// The step's fingerprint now.
+        /// The step's fingerprint, retaining the original mast and depth on a v2 upgrade.
         signature: String,
     },
     /// Removes the mark of `key`.
@@ -70,13 +81,34 @@ impl Progress {
         }
     }
 
+    fn has_mark(&self, step: &CuttingStep, key: &str) -> bool {
+        self.marks.get(key).is_some_and(|stored| {
+            signatures_match(stored, &step.signature) || matches_previous(step, stored)
+        })
+    }
+
+    fn has_tick(&self, step: &CuttingStep, index: &StepIndex) -> bool {
+        tick_keys(index).any(|key| self.has_mark(step, key))
+    }
+
     /// Whether `step` is done, not done, or changed since it was marked.
     #[must_use]
     pub fn state(&self, step: &CuttingStep) -> StepState {
-        match self.marks.get(&step.key) {
-            None => StepState::NotDone,
-            Some(signature) if *signature == step.signature => StepState::Done,
-            Some(_) => StepState::Changed,
+        if self.has_mark(step, &step.key) {
+            return StepState::Done;
+        }
+        if self.marks.contains_key(&step.key) {
+            return StepState::Changed;
+        }
+        // The last unticked chip may have been a second spelling of an already ticked
+        // position. Count that completion without inventing a stored whole-step mark.
+        if step.previous_signature.is_some()
+            && !step.indices.is_empty()
+            && step.indices.iter().all(|index| self.has_tick(step, index))
+        {
+            StepState::Done
+        } else {
+            StepState::NotDone
         }
     }
 
@@ -84,30 +116,36 @@ impl Progress {
     /// index has a tick made while the step still had its present cutting values.
     #[must_use]
     pub fn chip_ticked(&self, step: &CuttingStep, chip: usize) -> bool {
-        if self.state(step) == StepState::Done {
-            return true;
+        let Some(index) = step.indices.get(chip) else {
+            return false;
+        };
+        self.has_mark(step, &step.key) || self.has_tick(step, index)
+    }
+
+    /// How many of `steps` are done and how many changed, in one pass over them.
+    #[must_use]
+    pub fn counts(&self, steps: &[CuttingStep]) -> StepCounts {
+        let mut counts = StepCounts::default();
+        for step in steps {
+            match self.state(step) {
+                StepState::Done => counts.done += 1,
+                StepState::Changed => counts.changed += 1,
+                StepState::NotDone => {}
+            }
         }
-        step.indices
-            .get(chip)
-            .is_some_and(|index| self.marks.get(&index.key) == Some(&step.signature))
+        counts
     }
 
     /// How many of `steps` are done. A step marked before its values changed does not count.
     #[must_use]
     pub fn done_count(&self, steps: &[CuttingStep]) -> usize {
-        steps
-            .iter()
-            .filter(|step| self.state(step) == StepState::Done)
-            .count()
+        self.counts(steps).done
     }
 
     /// How many of `steps` were marked once but have changed since.
     #[must_use]
     pub fn changed_count(&self, steps: &[CuttingStep]) -> usize {
-        steps
-            .iter()
-            .filter(|step| self.state(step) == StepState::Changed)
-            .count()
+        self.counts(steps).changed
     }
 
     /// The first step that is not done (a changed step is not done), if there is one.
@@ -126,23 +164,20 @@ impl Progress {
             .unwrap_or_else(|| steps.len().saturating_sub(1))
     }
 
+    fn unmark_if_stored(&self, key: &str) -> Option<MarkChange> {
+        self.marks.contains_key(key).then(|| MarkChange::Unmark {
+            key: key.to_owned(),
+        })
+    }
+
     /// The changes for the "Mark step done" button: marks a step that is not done, and takes
     /// the mark of one that is done back, together with all its index ticks.
     #[must_use]
     pub fn toggle_done(&self, step: &CuttingStep) -> Vec<MarkChange> {
         if self.state(step) == StepState::Done {
-            let mut changes = vec![MarkChange::Unmark {
-                key: step.key.clone(),
-            }];
-            changes.extend(
-                step.indices
-                    .iter()
-                    .filter(|index| self.marks.contains_key(&index.key))
-                    .map(|index| MarkChange::Unmark {
-                        key: index.key.clone(),
-                    }),
-            );
-            changes
+            step_keys(step)
+                .filter_map(|key| self.unmark_if_stored(key))
+                .collect()
         } else {
             vec![mark(&step.key, step)]
         }
@@ -172,33 +207,54 @@ impl Progress {
         let Some(index) = step.indices.get(chip) else {
             return Vec::new();
         };
-        if !self.chip_ticked(step, chip) {
+        let marked = self.has_mark(step, &step.key);
+        if !marked && !self.has_tick(step, index) {
             let mut changes = vec![mark(&index.key, step)];
-            let others_ticked =
-                (0..step.indices.len()).all(|other| other == chip || self.chip_ticked(step, other));
+            let others_ticked = step
+                .indices
+                .iter()
+                .enumerate()
+                .all(|(other, position)| other == chip || self.has_tick(step, position));
             if others_ticked {
                 changes.push(mark(&step.key, step));
             }
             return changes;
         }
-        if self.state(step) == StepState::Done {
-            let mut changes = vec![MarkChange::Unmark {
+        let mut changes = Vec::new();
+        if marked {
+            changes.push(MarkChange::Unmark {
                 key: step.key.clone(),
-            }];
-            for (other, other_index) in step.indices.iter().enumerate() {
-                if other == chip {
-                    changes.push(MarkChange::Unmark {
-                        key: other_index.key.clone(),
-                    });
-                } else if self.marks.get(&other_index.key) != Some(&step.signature) {
-                    changes.push(mark(&other_index.key, step));
+            });
+            for (other, position) in step.indices.iter().enumerate() {
+                if other != chip && !self.has_tick(step, position) {
+                    changes.push(mark(&position.key, step));
                 }
             }
-            return changes;
         }
-        vec![MarkChange::Unmark {
-            key: index.key.clone(),
-        }]
+        // Both keys may have been ticked independently before the chips were merged.
+        changes.extend(tick_keys(index).filter_map(|key| self.unmark_if_stored(key)));
+        changes
+    }
+
+    /// Returns replacements for legacy step marks and index ticks that match their current step.
+    /// Keep each original key so the store can retain its timestamp. Store the changes
+    /// before passing them to [`Self::apply`].
+    #[must_use]
+    pub fn upgrade(&self, steps: &[CuttingStep]) -> Vec<MarkChange> {
+        let mut changes = Vec::new();
+        for step in steps {
+            for key in step_keys(step) {
+                if let Some(stored) = self.marks.get(key)
+                    && let Some(signature) = upgraded_signature(step, stored)
+                {
+                    changes.push(MarkChange::Mark {
+                        key: key.to_owned(),
+                        signature,
+                    });
+                }
+            }
+        }
+        changes
     }
 
     /// Applies `changes` to the marks held here, the same way storing them changes the library.
@@ -219,6 +275,39 @@ impl Progress {
     pub fn clear(&mut self) {
         self.marks.clear();
     }
+}
+
+fn tick_keys(index: &StepIndex) -> impl Iterator<Item = &str> {
+    std::iter::once(index.key.as_str()).chain(index.alternate_key.as_deref())
+}
+
+fn step_keys(step: &CuttingStep) -> impl Iterator<Item = &str> {
+    std::iter::once(step.key.as_str()).chain(step.indices.iter().flat_map(tick_keys))
+}
+
+fn matches_previous(step: &CuttingStep, stored: &str) -> bool {
+    step.previous_signature
+        .as_deref()
+        .is_some_and(|previous| signatures_match(stored, previous))
+}
+
+fn upgraded_signature(step: &CuttingStep, stored: &str) -> Option<String> {
+    if stored == step.legacy_signature
+        && stored.len() == 16
+        && stored
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Some(step.signature.clone());
+    }
+    if !matches_previous(step, stored) || signatures_match(stored, &step.signature) {
+        return None;
+    }
+    // Only the hash changed. Keep the numbers from when the mark was made so that a
+    // series of small changes cannot move the tolerance window on each upgrade.
+    let hash = step.signature.split(':').nth(1)?;
+    let (_, values) = stored.strip_prefix("2:")?.split_once(':')?;
+    Some(format!("2:{hash}:{values}"))
 }
 
 fn mark(key: &str, step: &CuttingStep) -> MarkChange {

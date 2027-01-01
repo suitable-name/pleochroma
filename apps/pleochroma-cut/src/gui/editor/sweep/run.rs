@@ -1,174 +1,79 @@
-//! The sweep's worker thread: starting it, and looking at it from the UI thread.
+//! The sweep's job: starting it on its thread.
 //!
 //! The sweep itself ([`pleochroma_editor::sweep::sweep_tier_angle`]) runs on one thread of
 //! its own, which fans out over scoped worker threads. The UI thread never waits for it:
-//! a timer polls the [`RunHandle`] every so often for the progress and, at the end, the
+//! a timer polls the [`PolledJob`] every so often for the progress and, at the end, the
 //! outcome. (Polling rather than `upgrade_in_event_loop`, because the callbacks that use
 //! the outcome hold `Rc`s, which cannot be sent to the worker.)
 
-use crate::gui::editor::material_lookup::{EditorMaterialLookup, resolved_gem_material_for_design};
-use pleochroma::optics::{LightingPreset, materials::GemMaterial};
-use pleochroma_cut_core::{
-    Design, MaterialSelection,
-    optimize::{CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW},
+use crate::gui::{background::PolledJob, thread_start::refusal_sentence};
+use pleochroma::optics::materials::GemMaterial;
+use pleochroma_cut_core::Design;
+use pleochroma_editor::{
+    material_lookup::{StoneMaterial, design_stone_material},
+    sweep::{SweepOptions, SweepOutcome, SweepPlan, sweep_tier_angle},
 };
-use pleochroma_editor::sweep::{
-    SweepOptions, SweepOutcome, SweepPlan, SweepScene, sweep_tier_angle,
-};
-use std::{
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread::{self, JoinHandle},
-};
+use std::sync::Arc;
 
 /// Everything a sweep reads, owned so it can move to the worker thread.
 pub(super) struct Job {
     /// The design as it is now; every angle is solved on a clone of it.
     pub design: Design,
     pub plan: SweepPlan,
-    /// The design's material (with its refractive index filled in when it names none).
-    pub material: MaterialSelection,
-    /// The custom catalogue materials the selection may name.
-    pub custom_materials: Vec<GemMaterial>,
-    /// The lighting the figures are scored under (the viewport's choice).
-    pub lighting: LightingPreset,
+    /// The custom catalogue materials the design's material selection may name.
+    pub custom_materials: Arc<Vec<GemMaterial>>,
     pub options: SweepOptions,
 }
 
-/// What a look at a running sweep finds.
-#[derive(Debug)]
-pub(super) enum Poll {
-    /// Still going: how many angles are done.
-    Running { done: usize },
-    /// Over, finished or stopped.
-    Finished(SweepOutcome),
-    /// The worker thread ended without an outcome (it panicked).
-    Died,
-}
-
-/// A running sweep, seen from the UI thread. Dropping it stops the sweep.
-pub(super) struct RunHandle {
-    cancel: Arc<AtomicBool>,
-    done: Arc<AtomicUsize>,
-    total: usize,
-    result: Arc<Mutex<Option<SweepOutcome>>>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl RunHandle {
-    /// How many angles the sweep tries.
-    pub(super) const fn total(&self) -> usize {
-        self.total
-    }
-
-    /// Asks the sweep to stop; the rows finished so far still come back from [`Self::poll`].
-    pub(super) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-
-    /// Looks at the sweep: still running, over, or dead.
-    pub(super) fn poll(&mut self) -> Poll {
-        // Whether the thread has ended is read before the outcome: the thread stores the
-        // outcome before it ends, so an ended thread with no outcome really died.
-        let ended = self.worker.as_ref().is_some_and(JoinHandle::is_finished);
-        let outcome = self
-            .result
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        match (outcome, ended) {
-            (Some(outcome), _) => {
-                self.reap();
-                Poll::Finished(outcome)
-            }
-            (None, true) => {
-                self.reap();
-                Poll::Died
-            }
-            (None, false) => Poll::Running {
-                done: self.done.load(Ordering::Relaxed),
-            },
-        }
-    }
-
-    /// Joins the ended worker thread.
-    fn reap(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-impl Drop for RunHandle {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
+/// The material a sweep rates in: the design's own selection resolved against the catalogue.
+/// The sweep sizes it for every row's own solved stone and scores under the grading tray, so a
+/// sweep row and an Optimize candidate compare directly.
+///
+/// # Errors
+///
+/// The sentence of the [`pleochroma_editor::material_lookup::MaterialProblem`] for a material
+/// that cannot be used; nothing is rated in another material instead.
+pub(super) fn sweep_material(
+    design: &Design,
+    custom: &[GemMaterial],
+) -> Result<StoneMaterial, String> {
+    design_stone_material(design, custom).map_err(|problem| problem.sentence())
 }
 
 /// Starts `job` on a worker thread.
 ///
 /// # Errors
 ///
-/// A sentence for the dialog when the operating system refuses the thread.
-pub(super) fn start(job: Job) -> Result<RunHandle, String> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let done = Arc::new(AtomicUsize::new(0));
-    let result = Arc::new(Mutex::new(None));
+/// A sentence for the dialog when the material cannot be rated or the operating system refuses the
+/// thread.
+pub(super) fn start(job: Job) -> Result<PolledJob<SweepOutcome>, String> {
+    let material = sweep_material(&job.design, &job.custom_materials)?;
     let total = job.plan.angles.len();
-    let worker = {
-        let cancel = Arc::clone(&cancel);
-        let done = Arc::clone(&done);
-        let result = Arc::clone(&result);
-        thread::Builder::new()
-            .name("angle-sweep".to_owned())
-            .spawn(move || {
-                let lookup = EditorMaterialLookup::new(&job.custom_materials);
-                // The stone is scored in the orientation the design gives it.
-                let material = resolved_gem_material_for_design(
-                    &job.material,
-                    &lookup,
-                    &job.design.render_effects,
-                );
-                let scene = SweepScene {
-                    material: &material,
-                    environment: job.lighting.studio(
-                        1.0,
-                        CANONICAL_LIGHT_YAW,
-                        CANONICAL_LIGHT_PITCH,
-                    ),
-                };
-                let progress = |finished: usize, _total: usize| {
-                    done.store(finished, Ordering::Relaxed);
-                };
-                let outcome = sweep_tier_angle(
-                    &job.design,
-                    &job.plan,
-                    &scene,
-                    &job.options,
-                    &cancel,
-                    &progress,
-                );
-                *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
-            })
-            .map_err(|error| format!("The sweep could not start: {error}."))?
-    };
-    Ok(RunHandle {
-        cancel,
-        done,
-        total,
-        result,
-        worker: Some(worker),
+    PolledJob::start("angle-sweep", total, move |control| {
+        #[cfg(feature = "ui-harness")]
+        crate::harness_support::ANGLE_SWEEPS.wait();
+        sweep_tier_angle(
+            &job.design,
+            &job.plan,
+            &material,
+            &job.options,
+            control.flag(),
+            &|finished, _total| control.set_done(finished),
+        )
     })
+    .map_err(|error| refusal_sentence("The sweep could not start", &error))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::background::JobPoll;
     use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
-    use pleochroma_editor::sweep::{SweepRange, plan_sweep};
-    use std::time::{Duration, Instant};
+    use pleochroma_editor::{
+        material_lookup::MaterialProblem,
+        sweep::{SweepRange, plan_sweep},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn job(workers: usize) -> Job {
         let mut design = Design::new(
@@ -190,9 +95,7 @@ mod tests {
         Job {
             design,
             plan,
-            material: MaterialSelection::none(),
-            custom_materials: Vec::new(),
-            lighting: LightingPreset::default(),
+            custom_materials: Arc::new(Vec::new()),
             options: SweepOptions {
                 tilt_average: false,
                 workers,
@@ -200,23 +103,25 @@ mod tests {
         }
     }
 
-    fn wait_for(handle: &mut RunHandle) -> Poll {
-        let give_up = Instant::now() + Duration::from_secs(120);
-        loop {
-            match handle.poll() {
-                Poll::Running { .. } if Instant::now() < give_up => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                other => return other,
-            }
-        }
+    #[test]
+    fn a_refused_sweep_thread_is_told_and_the_next_run_works() {
+        let fault = crate::harness_support::refuse_next_thread("angle-sweep");
+        let refused = start(job(2)).err().expect("refused");
+        assert!(
+            refused
+                .starts_with("The sweep could not start: the worker thread could not be created ("),
+            "{refused}"
+        );
+        assert!(fault.reached());
+        assert!(start(job(2)).is_ok());
     }
 
     #[test]
     fn a_started_sweep_is_polled_to_its_outcome() {
-        let mut handle = start(job(2)).expect("the thread starts");
-        assert_eq!(handle.total(), 3);
-        let Poll::Finished(outcome) = wait_for(&mut handle) else {
+        let mut run = start(job(2)).expect("the thread starts");
+        assert_eq!(run.total(), 3);
+        run.wait();
+        let JobPoll::Finished(outcome) = run.poll() else {
             panic!("the sweep should finish");
         };
         assert!(!outcome.cancelled);
@@ -225,14 +130,41 @@ mod tests {
         assert_eq!(outcome.rows.iter().filter(|row| row.is_current).count(), 1);
     }
 
+    // The sweep is called directly, so that the flag rises at a known moment. That the
+    // running job's `cancel()` raises the engine's flag is covered by the tests of
+    // `PolledJob` and of the dialog's Cancel.
     #[test]
-    fn a_cancelled_sweep_still_hands_back_what_it_finished() {
-        let mut handle = start(job(1)).expect("the thread starts");
-        handle.cancel();
-        let Poll::Finished(outcome) = wait_for(&mut handle) else {
-            panic!("a cancelled sweep still ends with an outcome");
-        };
-        assert!(outcome.rows.len() <= 3);
-        assert_eq!(outcome.cancelled, outcome.rows.len() < 3);
+    fn a_cancelled_sweep_hands_back_what_it_finished() {
+        let job = job(1);
+        let material = sweep_material(&job.design, &[]).expect("a rated material");
+        let cancel = AtomicBool::new(false);
+        let outcome = sweep_tier_angle(
+            &job.design,
+            &job.plan,
+            &material,
+            &job.options,
+            &cancel,
+            &|done, _| {
+                if done >= 1 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.requested, 3);
+        assert!(!outcome.rows.is_empty() && outcome.rows.len() < outcome.requested);
+    }
+
+    #[test]
+    fn a_material_that_cannot_be_rated_refuses_both_sweeps() {
+        let mut job = job(2);
+        job.design.material.name = Some("Nobody".into());
+        let fault = crate::harness_support::refuse_next_thread("angle-sweep");
+        assert_eq!(
+            start(job).err(),
+            Some(MaterialProblem::NotInCatalog("Nobody".into()).sentence())
+        );
+        assert!(!fault.reached(), "no thread was asked for");
+        drop(fault);
     }
 }

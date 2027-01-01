@@ -1,7 +1,7 @@
-//! The cached working-resolution photos of a rough colour.
+//! The cached working-resolution photos of a rough color.
 //!
 //! Packs the per-view [`ResampledImage`] the fit works on into a few byte blobs the vault
-//! stores, and unpacks them, so a saved plan reopens its colour fit without the original RAW or
+//! stores, and unpacks them, so a saved plan reopens its color fit without the original RAW or
 //! JPEG files.
 //!
 //! # Layout
@@ -103,6 +103,35 @@ pub struct PhotoBlob {
     pub data: Vec<u8>,
 }
 
+impl PhotoBlob {
+    /// The blob with its texts and bytes borrowed.
+    #[must_use]
+    pub fn borrowed(&self) -> PhotoBlobRef<'_> {
+        PhotoBlobRef {
+            kind: &self.kind,
+            width: self.width,
+            height: self.height,
+            encoding: self.encoding,
+            data: &self.data,
+        }
+    }
+}
+
+/// A stored blob of a view whose bytes stay where they are; what [`resampled_from_blobs`] reads.
+#[derive(Clone, Copy, Debug)]
+pub struct PhotoBlobRef<'a> {
+    /// What it is, one of [`kind`].
+    pub kind: &'a str,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// How `data` is laid out.
+    pub encoding: PhotoEncoding,
+    /// The bytes.
+    pub data: &'a [u8],
+}
+
 /// Why a view's blobs could not be packed or read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhotoCodecError {
@@ -170,9 +199,9 @@ pub(crate) const MAX_CACHED_PIXELS: usize = 4096 * 4096;
 /// The IEEE binary16 bits of `value`, rounded to nearest even. Overflow gives infinity, and
 /// infinities and `NaN`s survive.
 #[must_use]
-pub(crate) const fn f32_to_f16_bits(value: f32) -> u16 {
+pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
+    let sign = u16::try_from((bits >> 16) & 0x8000).unwrap_or(0x8000);
     let exponent = ((bits >> 23) & 0xff).cast_signed();
     let mantissa = bits & 0x007f_ffff;
     if exponent == 0xff {
@@ -188,11 +217,8 @@ pub(crate) const fn f32_to_f16_bits(value: f32) -> u16 {
         if round > 0x1000 || (round == 0x1000 && half & 1 == 1) {
             half += 1;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a normal half is at most 0x7c00 (rounding up from the largest finite value), below u16::MAX"
-        )]
-        let half_bits = half as u16;
+        // A normal half is at most 0x7c00 (rounding up from the largest finite value).
+        let half_bits = u16::try_from(half).unwrap_or(0x7c00);
         return sign | half_bits;
     }
     if unbiased >= -25 {
@@ -204,11 +230,8 @@ pub(crate) const fn f32_to_f16_bits(value: f32) -> u16 {
         if remainder > halfway || (remainder == halfway && half & 1 == 1) {
             half += 1;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a subnormal half is at most 0x400, far below u16::MAX"
-        )]
-        let half_bits = half as u16;
+        // A subnormal half is at most 0x400.
+        let half_bits = u16::try_from(half).unwrap_or(0x0400);
         return sign | half_bits;
     }
     sign
@@ -233,13 +256,8 @@ pub(crate) fn f16_bits_to_f32(half: u16) -> f32 {
 }
 
 /// `value` rounded and clamped to `0..=255` (`NaN` gives 0).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is rounded and clamped to 0..=255 first"
-)]
-const fn clamped_byte(value: f32) -> u8 {
-    value.round().clamp(0.0, 255.0) as u8
+fn clamped_byte(value: f32) -> u8 {
+    pleochroma::cast::f32_to_u8(value.round().clamp(0.0, 255.0))
 }
 
 /// `samples` as bytes in `encoding`. `U8` rounds and clamps to `0..=255`.
@@ -431,7 +449,9 @@ pub fn blobs_from_resampled(image: &ResampledImage) -> Result<Vec<PhotoBlob>, Ph
 ///
 /// A missing blob, a wrong encoding or size, a blob whose stored size differs from the grid's,
 /// or an unusable grid.
-pub fn resampled_from_blobs(blobs: &[PhotoBlob]) -> Result<ResampledImage, PhotoCodecError> {
+pub fn resampled_from_blobs(
+    blobs: &[PhotoBlobRef<'_>],
+) -> Result<ResampledImage, PhotoCodecError> {
     let find = |kind: &'static str| {
         blobs
             .iter()
@@ -442,7 +462,7 @@ pub fn resampled_from_blobs(blobs: &[PhotoBlob]) -> Result<ResampledImage, Photo
     if grid_blob.encoding != PhotoEncoding::Json {
         return Err(PhotoCodecError::Encoding(kind::GRID));
     }
-    let grid = grid_from_text(&grid_blob.data)?;
+    let grid = grid_from_text(grid_blob.data)?;
     let pixels = grid
         .width
         .checked_mul(grid.height)
@@ -472,7 +492,7 @@ pub fn resampled_from_blobs(blobs: &[PhotoBlob]) -> Result<ResampledImage, Photo
         if !allowed.contains(&blob.encoding) {
             return Err(PhotoCodecError::Encoding(kind));
         }
-        decode_samples(&blob.data, blob.encoding, pixels * channels, kind)
+        decode_samples(blob.data, blob.encoding, pixels * channels, kind)
     };
     let rgb = |flat: Vec<f32>| -> Vec<[f32; 3]> {
         flat.as_chunks::<3>()
@@ -500,7 +520,8 @@ pub fn resampled_from_blobs(blobs: &[PhotoBlob]) -> Result<ResampledImage, Photo
             found: mask_blob.data.len(),
         });
     }
-    let mut mask = PixelMask::new(grid.width, grid.height);
+    let mut mask =
+        PixelMask::new(grid.width, grid.height).map_err(|_| PhotoCodecError::TooLarge)?;
     for (index, &flags) in mask_blob.data.iter().enumerate() {
         if flags > 0 {
             mask.set(index % grid.width, index / grid.width, flags);

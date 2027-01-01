@@ -2,7 +2,7 @@
 //! Pin may use. Pure functions over the Worker answer; no window, no state.
 
 use crate::solve::{DeepSolveResultData, to_solved_tiers};
-use pleochroma_cut_core::Design;
+use pleochroma_cut_core::{Design, TierId};
 use pleochroma_editor::deep_solve::{
     DeepSolveRowText, deep_solve_row_texts, format_deep_solve_report_for, tier_mast_deltas,
 };
@@ -12,6 +12,9 @@ use pleochroma_editor::deep_solve::{
 pub struct RowEntry {
     /// The tier's 0-based position in `Design::tiers`.
     pub tier_index: usize,
+    /// The stable id of that tier in the design the run solved: Pin
+    /// refuses when the tier at `tier_index` is no longer this one.
+    pub tier_id: TierId,
     /// The row as display text.
     pub text: DeepSolveRowText,
     /// Deep Solve's verified mast for this tier.
@@ -35,13 +38,14 @@ pub struct Summary {
 pub fn summarize(data: &DeepSolveResultData, design: &Design, stale: bool) -> Summary {
     let baseline = to_solved_tiers(&data.baseline);
     let solved = to_solved_tiers(&data.solved);
-    let deltas = tier_mast_deltas(&baseline, &solved);
+    let deltas = tier_mast_deltas(design, &baseline, &solved);
     let texts = deep_solve_row_texts(&deltas, design);
     let rows = deltas
         .iter()
         .zip(texts)
         .map(|(delta, text)| RowEntry {
             tier_index: delta.tier_index,
+            tier_id: delta.tier_id,
             text,
             verified_mast: delta.after_mast,
         })
@@ -60,17 +64,14 @@ pub fn summarize(data: &DeepSolveResultData, design: &Design, stale: bool) -> Su
 
 /// The status line for a Deep Solve the Worker declined or could not finish.
 ///
-/// `message` is the availability hint or the solver's text; `missing_anchor` says the plain
-/// solve found a tier it could not place.
+/// `message` is the availability hint, shown as it is, or the solver's text; `missing_anchor`
+/// marks a solver's text that is a sentence of its own.
 #[must_use]
 pub fn failure_status(message: &str, missing_anchor: bool) -> String {
-    if missing_anchor {
-        format!("Deep Solve failed: {message} -- give that block an anchor and Solve first.")
-    } else if message.ends_with('.') {
-        message.to_owned()
-    } else {
-        format!("Deep Solve failed: {message}.")
+    if message.ends_with('.') && !missing_anchor {
+        return message.to_owned();
     }
+    format!("Deep Solve failed: {}.", message.trim_end_matches('.'))
 }
 
 /// Whether a Pin may go ahead, and with which mast.
@@ -87,41 +88,74 @@ pub enum PinCheck {
 /// Decides a Pin of `tier`.
 ///
 /// The result must still describe the design (`shown` is the generation it was computed for
-/// or last pinned at, `current` the design's now) and name the tier. The verdict is not
-/// consulted, as on the desktop: a Pin is the cutter's own opt-in.
+/// or last pinned at, `current` the design's now), name the tier with a finite mast, and the
+/// tier at that index must still carry the id the run solved (`live_id`, the id of the tier at
+/// `tier` in the design the Pin lands on, the same identity check as
+/// the desktop's `pinnable_mast`). The verdict is not consulted, as on the desktop: a Pin is
+/// the cutter's own opt-in.
 #[must_use]
 pub fn pin_check(
     shown: Option<u64>,
     current: Option<u64>,
-    masts: &[(usize, f64)],
+    masts: &[(usize, TierId, f64)],
     tier: usize,
+    live_id: Option<TierId>,
 ) -> PinCheck {
-    let Some(mast) = masts
-        .iter()
-        .find(|(index, _)| *index == tier)
-        .map(|(_, mast)| *mast)
-    else {
+    let Some(&(_, solved_id, mast)) = masts.iter().find(|(index, ..)| *index == tier) else {
         return PinCheck::Missing;
     };
+    if !mast.is_finite() {
+        return PinCheck::Missing;
+    }
     match (shown, current) {
-        (Some(shown), Some(current)) if shown == current => PinCheck::Ready(mast),
+        (Some(shown), Some(current)) if shown == current && live_id == Some(solved_id) => {
+            PinCheck::Ready(mast)
+        }
         _ => PinCheck::Stale,
     }
+}
+
+/// The generation a shown result carries after a finish-only edit moved the design from `before`
+/// to `now`: `now` when the result was current at `before`, else unchanged (it was already stale).
+#[must_use]
+pub const fn restamped_generation(shown: u64, before: u64, now: u64) -> u64 {
+    if shown == before { now } else { shown }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solve::{SolvedTierData, StrategyData, VerifiedReportData};
-    use pleochroma_editor::{
-        loading::{parse_new_design_form, parse_preform_form},
-        session::EditorSession,
+    use crate::solve::{SolvedTierData, StrategyData, VerificationScoresData, VerifiedReportData};
+    use pleochroma::{
+        geometry::meet_solver::{Block, MeetConstraint, VerificationScore, classify_blocks},
+        observation::{Observation, ObservationCoverage, ObservationStatus},
     };
 
-    fn empty_design() -> Design {
-        let preform = parse_preform_form(1, "1.50", "1.00", "1.50", 96).expect("preform");
-        let spec = parse_new_design_form(96, preform, "8", true, 0).expect("spec");
-        EditorSession::from_template(spec, 0).design
+    /// A verdict that was current when a finish-only edit landed follows it; a stale one stays so.
+    #[test]
+    fn a_finish_edit_moves_only_a_current_verdict() {
+        assert_eq!(restamped_generation(4, 4, 5), 5);
+        assert_eq!(restamped_generation(3, 4, 5), 3, "already stale");
+        assert_eq!(restamped_generation(6, 4, 5), 6, "ahead of the edit");
+    }
+    use pleochroma_cut_core::DesignSolveError;
+    use pleochroma_editor::session::EditorSession;
+
+    /// A design with tiers: a row needs the id of its tier in the solved design
+    /// (`tier_mast_deltas` leaves a tier without one out, because Pin could never verify it),
+    /// so the fixture is the round brilliant template, not a design without tiers.
+    fn tiered_design() -> Design {
+        let template = &pleochroma_cut_core::templates::TEMPLATES[0];
+        let design = EditorSession::from_template(
+            template.fresh_spec(template.default_material_selection()),
+            1,
+        )
+        .design;
+        assert!(
+            design.tier_id_at(2).is_some(),
+            "the fixture has three tiers"
+        );
+        design
     }
 
     fn tier(mast: f64) -> SolvedTierData {
@@ -132,8 +166,21 @@ mod tests {
         }
     }
 
+    fn measured_score(value: f64) -> VerificationScore {
+        let measured = ObservationCoverage::new(ObservationStatus::Measured, 1, 1);
+        VerificationScore {
+            proportions: Observation::new(Some(value), measured),
+            masts: measured,
+        }
+    }
+
     fn report(accepted: bool, initial: f64) -> VerifiedReportData {
         VerifiedReportData {
+            scores: VerificationScoresData {
+                initial: measured_score(initial),
+                calibrated: measured_score(0.5),
+                final_score: measured_score(0.1),
+            },
             initial_score: initial,
             score_after_calibration: 0.5,
             final_score: 0.1,
@@ -156,7 +203,7 @@ mod tests {
     fn only_tiers_whose_mast_moved_get_a_row() {
         let summary = summarize(
             &data(&[1.0, 2.0, 3.0], &[1.0, 2.5, 3.0], true),
-            &empty_design(),
+            &tiered_design(),
             false,
         );
         assert_eq!(summary.rows.len(), 1);
@@ -171,16 +218,16 @@ mod tests {
 
     #[test]
     fn a_pure_move_down_has_a_signed_delta() {
-        let summary = summarize(&data(&[2.0], &[1.5], true), &empty_design(), false);
+        let summary = summarize(&data(&[2.0], &[1.5], true), &tiered_design(), false);
         assert_eq!(summary.rows[0].text.delta, "-0.5000");
     }
 
     #[test]
     fn an_accepted_verdict_is_not_a_problem_and_a_rejected_one_is() {
-        let accepted = summarize(&data(&[1.0], &[1.5], true), &empty_design(), false);
+        let accepted = summarize(&data(&[1.0], &[1.5], true), &tiered_design(), false);
         assert!(!accepted.problem);
         assert!(accepted.status.contains("ACCEPTED"));
-        let rejected = summarize(&data(&[1.0], &[1.5], false), &empty_design(), false);
+        let rejected = summarize(&data(&[1.0], &[1.5], false), &tiered_design(), false);
         assert!(rejected.problem);
         assert!(rejected.status.contains("not accepted"));
     }
@@ -189,7 +236,7 @@ mod tests {
     fn a_run_that_moved_nothing_says_so() {
         let summary = summarize(
             &data(&[1.0, 2.0], &[1.0, 2.0], true),
-            &empty_design(),
+            &tiered_design(),
             false,
         );
         assert_eq!(summary.rows, [] as [RowEntry; 0]);
@@ -202,8 +249,8 @@ mod tests {
 
     #[test]
     fn a_stale_run_carries_the_shared_note() {
-        let fresh = summarize(&data(&[1.0], &[1.5], true), &empty_design(), false);
-        let stale = summarize(&data(&[1.0], &[1.5], true), &empty_design(), true);
+        let fresh = summarize(&data(&[1.0], &[1.5], true), &tiered_design(), false);
+        let stale = summarize(&data(&[1.0], &[1.5], true), &tiered_design(), true);
         assert!(!fresh.status.contains("the design changed"));
         assert!(stale.status.contains("the design changed while this ran"));
     }
@@ -212,7 +259,7 @@ mod tests {
     fn nothing_measurable_reads_as_unverifiable() {
         let mut result = data(&[1.0], &[1.5], false);
         result.report = report(false, f64::INFINITY);
-        let summary = summarize(&result, &empty_design(), false);
+        let summary = summarize(&result, &tiered_design(), false);
         assert!(summary.status.contains("unverifiable"));
     }
 
@@ -220,7 +267,7 @@ mod tests {
     fn the_lists_are_paired_up_to_the_shorter_one() {
         // A design edited between the plain solve and the verified one can change the tier
         // count; the shared pairing stops at the shorter list instead of panicking.
-        let summary = summarize(&data(&[1.0, 2.0], &[1.5], true), &empty_design(), false);
+        let summary = summarize(&data(&[1.0, 2.0], &[1.5], true), &tiered_design(), false);
         assert_eq!(summary.rows.len(), 1);
     }
 
@@ -238,31 +285,115 @@ mod tests {
         );
     }
 
+    /// The message of a design whose crown has no scale anchor, as the solver words it.
+    fn crown_refusal() -> String {
+        let mut design = tiered_design();
+        let blocks = classify_blocks(&design.meet_tier_inputs());
+        for (tier, block) in design.tiers.iter_mut().zip(blocks) {
+            if block == Block::Crown {
+                tier.constraint = MeetConstraint::MeetExisting;
+            }
+        }
+        design.tier_targets.clear();
+        let error = design.solve().expect_err("the crown has no anchor");
+        assert!(
+            matches!(error, DesignSolveError::MissingAnchor(_)),
+            "{error}"
+        );
+        error.to_string()
+    }
+
     #[test]
-    fn a_missing_anchor_names_the_fix() {
-        let text = failure_status("tier 3 has no anchor", true);
-        assert!(text.starts_with("Deep Solve failed: tier 3 has no anchor"));
-        assert!(text.ends_with("give that block an anchor and Solve first."));
+    fn a_missing_anchor_is_told_with_its_own_remedy() {
+        const CROWN: &str = "Crown has no anchor: set one of its tiers to Center Point, or give one a depth or a girdle thickness.";
+        let real = crown_refusal();
+        assert!(real.contains("has no anchor"), "{real}");
+        let hint = "Deep Solve needs this design's printed proportions. Enter the figures.";
+        for (message, missing_anchor, expected) in [
+            (CROWN, true, format!("Deep Solve failed: {CROWN}")),
+            (
+                "tier 3 has no anchor",
+                true,
+                "Deep Solve failed: tier 3 has no anchor.".to_owned(),
+            ),
+            (hint, false, hint.to_owned()),
+            (
+                "too many planes",
+                false,
+                "Deep Solve failed: too many planes.".to_owned(),
+            ),
+            (real.as_str(), true, format!("Deep Solve failed: {real}")),
+        ] {
+            let text = failure_status(message, missing_anchor);
+            assert_eq!(text, expected, "{message}");
+            for banned in [" -- ", "Solve first", ".."] {
+                assert!(!text.contains(banned), "{banned}: {text}");
+            }
+        }
     }
 
     #[test]
     fn a_pin_needs_the_tier_in_the_result() {
-        let masts = [(1, 2.5), (4, 3.5)];
-        assert_eq!(pin_check(Some(7), Some(7), &masts, 4), PinCheck::Ready(3.5));
-        assert_eq!(pin_check(Some(7), Some(7), &masts, 2), PinCheck::Missing);
+        let masts = [(1, TierId(11), 2.5), (4, TierId(14), 3.5)];
+        let live = Some(TierId(14));
+        assert_eq!(
+            pin_check(Some(7), Some(7), &masts, 4, live),
+            PinCheck::Ready(3.5)
+        );
+        assert_eq!(
+            pin_check(Some(7), Some(7), &masts, 2, live),
+            PinCheck::Missing
+        );
+    }
+
+    /// The web Pin verifies by tier identity. A tier whose id at the row's
+    /// index differs from the solved one (or is gone) is refused even at an equal generation,
+    /// and a non-finite mast is never offered.
+    #[test]
+    fn a_pin_refuses_a_tier_whose_id_differs_from_the_solved_one() {
+        let masts = [(3, TierId(13), 2.5), (1, TierId(11), f64::NAN)];
+        assert_eq!(
+            pin_check(Some(7), Some(7), &masts, 3, Some(TierId(13))),
+            PinCheck::Ready(2.5)
+        );
+        assert_eq!(
+            pin_check(Some(7), Some(7), &masts, 3, Some(TierId(99))),
+            PinCheck::Stale
+        );
+        assert_eq!(
+            pin_check(Some(7), Some(7), &masts, 3, None),
+            PinCheck::Stale
+        );
+        assert_eq!(
+            pin_check(Some(7), Some(7), &masts, 1, Some(TierId(11))),
+            PinCheck::Missing
+        );
+    }
+
+    /// Each summary row carries the id of the tier in the solved design.
+    #[test]
+    fn each_row_carries_the_solved_designs_tier_id() {
+        let design = tiered_design();
+        let summary = summarize(&data(&[1.0, 2.0], &[1.0, 2.5], true), &design, false);
+        assert_eq!(summary.rows.len(), 1);
+        assert_eq!(Some(summary.rows[0].tier_id), design.tier_id_at(1));
     }
 
     #[test]
     fn a_pin_after_an_unrelated_edit_is_stale() {
-        let masts = [(1, 2.5)];
-        assert_eq!(pin_check(Some(7), Some(8), &masts, 1), PinCheck::Stale);
-        assert_eq!(pin_check(Some(7), None, &masts, 1), PinCheck::Stale);
-        assert_eq!(pin_check(None, Some(7), &masts, 1), PinCheck::Stale);
+        let masts = [(1, TierId(1), 2.5)];
+        let live = Some(TierId(1));
+        assert_eq!(
+            pin_check(Some(7), Some(8), &masts, 1, live),
+            PinCheck::Stale
+        );
+        assert_eq!(pin_check(Some(7), None, &masts, 1, live), PinCheck::Stale);
+        assert_eq!(pin_check(None, Some(7), &masts, 1, live), PinCheck::Stale);
     }
 
     #[test]
     fn a_missing_tier_wins_over_a_stale_result() {
         // Nothing to pin is the more useful answer than "stale".
-        assert_eq!(pin_check(Some(7), Some(8), &[], 0), PinCheck::Missing);
+        assert_eq!(pin_check(Some(7), Some(8), &[], 0, None), PinCheck::Missing);
     }
 }

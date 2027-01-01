@@ -1,6 +1,6 @@
 //! Stream tests that need an adapter.
 //!
-//! They skip with a printed note on a machine with no adapter, and fail instead when
+//! They skip with a reported skip on a machine with no adapter, and fail instead when
 //! `PLEOCHROMA_REQUIRE_GPU=1` (see the parent module's `acquire_or_skip`). Every result is
 //! compared bit for bit with the same picture traced alone through
 //! [`GpuBackend::try_accumulate_cancellable`].
@@ -18,6 +18,8 @@ use bytemuck::Zeroable;
 use glam::Vec3;
 
 use super::{GpuStream, StreamConfig, StreamItem, StreamOutcome};
+
+mod generation;
 use crate::{
     geometry::{
         GpuFacetPlane,
@@ -31,10 +33,10 @@ use crate::{
     renderer::{
         gpu::{
             environment_check::build_tray_shadow_check_map,
-            frame::{DECLINE_INVALID, DECLINE_TOO_MANY_TOOLS, DeclineReason, PreparedPicture},
+            frame::{DECLINE_TOO_MANY_TOOLS, DeclineReason, PreparedPicture},
         },
         gpu_backend::{
-            GpuAccumulate, GpuBackend, GpuSceneRef,
+            GpuAccumulate, GpuBackend, GpuSceneDecline, GpuSceneRef,
             tests::{acquire_or_skip, bits},
         },
     },
@@ -61,7 +63,7 @@ impl Spec {
         samples: u32,
     ) -> Self {
         Self {
-            camera: Camera::new(yaw, 0.28, 5.0, 18.0),
+            camera: Camera::new(yaw, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera"),
             material,
             width,
             height,
@@ -88,6 +90,7 @@ impl Spec {
             },
         );
         GpuSceneRef {
+            interior_extent: None,
             camera: &self.camera,
             width: self.width,
             height: self.height,
@@ -150,10 +153,15 @@ fn id_of(index: usize) -> u64 {
 
 /// Asserts that `outcome` is `Done` for picture `index` with exactly `expected` as its sum.
 fn assert_done_equals(outcome: &StreamOutcome, index: usize, expected: &[Vec3]) {
-    let StreamOutcome::Done { id, accum } = outcome else {
+    let StreamOutcome::Done { id, accum, .. } = outcome else {
         panic!("picture {index} was not traced: {outcome:?}");
     };
     assert_eq!(*id, id_of(index), "outcomes keep the submission order");
+    assert_eq!(
+        accum.capacity(),
+        accum.len(),
+        "the stream does not retain oversized scratch"
+    );
     assert_eq!(
         bits(accum),
         bits(expected),
@@ -264,7 +272,7 @@ fn stream_mixed_classes_and_declines() {
                 matches!(
                     outcome,
                     StreamOutcome::Declined { id, reason }
-                        if *id == id_of(index) && *reason == DECLINE_INVALID
+                        if *id == id_of(index) && *reason == GpuSceneDecline::SampleCount.message()
                 ),
                 "the over-deep picture must be declined in place, got {outcome:?}"
             ),
@@ -422,4 +430,189 @@ fn stream_growing_picture_mid_stream() {
         stats.ring_barriers <= 1,
         "only the 320 x 320 picture can make the ring grow with chunks queued"
     );
+}
+
+/// With a one-byte chunk budget a half-dispatched `picture` is refused after a kernel change,
+/// its queued slot still drains, and `cursor` is reset for the next dispatch.
+fn assert_kernel_change_refuses_the_bound_slot(
+    renderer: &mut crate::renderer::gpu::frame::GpuFrameRenderer,
+    picture: &PreparedPicture,
+    cursor: &mut crate::renderer::gpu::frame::ChunkCursor,
+) {
+    use crate::renderer::gpu::frame::{ChunkCursor, GpuFrameError, GpuPipelineKind};
+
+    renderer.set_chunk_budget_bytes(1);
+    let rebound_a = renderer.stream_bind(picture, 0, 1).expect("rebind A");
+    let (queued, last) = renderer
+        .stream_dispatch(&rebound_a, cursor, 0)
+        .expect("queue the first chunk of A");
+    assert!(!last, "the small chunk budget leaves pixels pending");
+    let partial = (cursor.first_pixel, cursor.chunk_index);
+    assert!(partial.0 > 0);
+    renderer.set_pipeline_kind(GpuPipelineKind::Wavefront);
+    let changed = renderer.pipeline_kind() == GpuPipelineKind::Wavefront;
+    if changed {
+        assert!(matches!(
+            renderer.stream_dispatch(&rebound_a, cursor, 1),
+            Err(GpuFrameError::InvalidRequest(_))
+        ));
+        assert_eq!((cursor.first_pixel, cursor.chunk_index), partial);
+    }
+    renderer
+        .stream_drain(&queued, 1, None)
+        .expect("the old slot can still drain");
+    renderer.set_pipeline_kind(GpuPipelineKind::Megakernel);
+    if changed {
+        assert!(matches!(
+            renderer.stream_dispatch(&rebound_a, cursor, 1),
+            Err(GpuFrameError::InvalidRequest(_))
+        ));
+    }
+    *cursor = ChunkCursor::default();
+}
+
+/// Renderer bindings expire on another upload, a kernel change, or device replacement.
+#[test]
+fn stale_stream_bindings_are_refused_and_prepared_pictures_rebind_after_recovery() {
+    use crate::renderer::{
+        gpu::frame::{ChunkCursor, GpuFrameError, GpuPipelineKind},
+        gpu_backend::recovery::COOL_DOWN,
+    };
+
+    let name = "stale_stream_bindings_are_refused_and_prepared_pictures_rebind_after_recovery";
+    let Some(backend) = acquire_or_skip(name) else {
+        return;
+    };
+    backend.set_pipeline_kind(GpuPipelineKind::Megakernel);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let a = Spec::new(GemMaterial::diamond(), 0.35, (8, 8), 0, 1);
+    let b = Spec::new(a.material.clone(), 1.1, (8, 8), 0, 1);
+    let expected_a = alone(&backend, &a, &planes);
+    let expected_b = alone(&backend, &b, &planes);
+    assert_ne!(
+        bits(&expected_a),
+        bits(&expected_b),
+        "the replacement camera changes the image"
+    );
+    let picture_a = stream_item(0, &a, &planes).picture;
+    let picture_b = stream_item(1, &b, &planes).picture;
+    let mutex = backend.renderer.as_ref().expect("a renderer");
+    let mut cursor = ChunkCursor::default();
+    let origin = {
+        let mut renderer = backend.lock_renderer(mutex).expect("a healthy renderer");
+        let stale_a = renderer.stream_bind(&picture_a, 0, 1).expect("bind A");
+        let bound_b = renderer.stream_bind(&picture_b, 0, 1).expect("bind B");
+        assert!(matches!(
+            renderer.stream_dispatch(&stale_a, &mut cursor, 0),
+            Err(GpuFrameError::InvalidRequest(_))
+        ));
+        assert_eq!((cursor.first_pixel, cursor.chunk_index), (0, 0));
+        let (chunk, last) = renderer
+            .stream_dispatch(&bound_b, &mut cursor, 0)
+            .expect("dispatch B");
+        assert!(last, "this small picture fits in one chunk");
+        let mut b_pixels = vec![Vec3::ZERO; b.pixels()];
+        renderer
+            .stream_drain(&chunk, 1, Some(&mut b_pixels))
+            .expect("drain B");
+        assert_eq!(bits(&b_pixels), bits(&expected_b));
+
+        assert_kernel_change_refuses_the_bound_slot(&mut renderer, &picture_a, &mut cursor);
+        renderer
+            .stream_bind(&picture_a, 0, 1)
+            .expect("bind on the original renderer")
+    };
+
+    backend.mark_lost_for_test();
+    backend.clock.advance(COOL_DOWN * 2);
+    assert!(backend.try_recover());
+    let mut renderer = backend.lock_renderer(mutex).expect("replacement renderer");
+    assert!(matches!(
+        renderer.stream_dispatch(&origin, &mut cursor, 0),
+        Err(GpuFrameError::InvalidRequest(_))
+    ));
+    assert_eq!((cursor.first_pixel, cursor.chunk_index), (0, 0));
+    let recovered = renderer
+        .stream_bind(&picture_a, 0, 1)
+        .expect("rebind on the replacement");
+    let (chunk, last) = renderer
+        .stream_dispatch(&recovered, &mut cursor, 0)
+        .expect("dispatch A");
+    assert!(last);
+    let mut a_pixels = vec![Vec3::ZERO; a.pixels()];
+    renderer
+        .stream_drain(&chunk, 1, Some(&mut a_pixels))
+        .expect("drain A");
+    assert_eq!(bits(&a_pixels), bits(&expected_a));
+    drop(renderer);
+    let cold_recovered = alone(&backend, &a, &planes);
+    assert_eq!(bits(&a_pixels), bits(&cold_recovered));
+}
+
+fn prepared_pixels(
+    renderer: &mut crate::renderer::gpu::frame::GpuFrameRenderer,
+    picture: &PreparedPicture,
+) -> Vec<Vec3> {
+    use crate::renderer::gpu::frame::ChunkCursor;
+
+    let bound = renderer
+        .stream_bind(picture, 0, 1)
+        .expect("bind the owned picture");
+    let mut pixels = vec![Vec3::ZERO; picture.num_pixels()];
+    let mut cursor = ChunkCursor::default();
+    for index in 0.. {
+        let (chunk, last) = renderer
+            .stream_dispatch(&bound, &mut cursor, index)
+            .expect("dispatch");
+        renderer
+            .stream_drain(&chunk, 1, Some(&mut pixels))
+            .expect("drain");
+        if last {
+            break;
+        }
+    }
+    pixels
+}
+
+#[test]
+fn pipeline_swaps_rebind_prepared_pictures_and_match_independent_renderers() {
+    use crate::renderer::gpu::frame::GpuPipelineKind;
+
+    let name = "pipeline_swaps_rebind_prepared_pictures_and_match_independent_renderers";
+    let Some(warm) = acquire_or_skip(name) else {
+        return;
+    };
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let a = Spec::new(GemMaterial::diamond(), 0.35, (8, 8), 0, 1);
+    let picture = stream_item(0, &a, &planes).picture;
+    let mutex = warm.renderer.as_ref().expect("a renderer");
+    let mut images = Vec::new();
+    for kind in [
+        GpuPipelineKind::Megakernel,
+        GpuPipelineKind::Wavefront,
+        GpuPipelineKind::Megakernel,
+    ] {
+        let Some(cold) = acquire_or_skip(name) else {
+            return;
+        };
+        warm.set_pipeline_kind(kind);
+        cold.set_pipeline_kind(kind);
+        let fresh = alone(&cold, &a, &planes);
+        let mut renderer = warm.lock_renderer(mutex).expect("a live renderer");
+        if kind == GpuPipelineKind::Wavefront && renderer.pipeline_kind() != kind {
+            crate::renderer::gpu::test_support::skip_note(
+                name,
+                "the adapter cannot bind the wavefront pipeline",
+            );
+        }
+        let pixels = prepared_pixels(&mut renderer, &picture);
+        drop(renderer);
+        assert_eq!(
+            bits(&pixels),
+            bits(&fresh),
+            "the prepared image matches the unprepared control"
+        );
+        images.push(bits(&pixels));
+    }
+    assert_eq!(images[0], images[2], "A returns unchanged after B");
 }

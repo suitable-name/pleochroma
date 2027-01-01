@@ -1,44 +1,95 @@
-//! "Export .asc" / "Export Cutting Sheet" / "Export Diagram": writes the edited
-//! schedule (or a rendering of it) to a user-chosen path, file only -- the
-//! catalogue stays read-only on every path in this module. See this group's own
-//! `mod.rs` doc comment for why this is a distinct path from "Save".
+//! "Export Edited .asc" / "Export Cutting Sheet" / "Export Diagram": writes the edited
+//! schedule (or a rendering of it) to a user-chosen path.
+//!
+//! An export writes a file and nothing else: it changes neither the library nor the design's
+//! save location. Save does both.
 
+mod loss;
+mod schedule_text;
+pub(in crate::gui) use loss::{confirm_loss_then, loss_notice};
+#[cfg(test)]
+pub(super) use schedule_text::schedule_file_text_with_frosting;
+pub(super) use schedule_text::{ScheduleFormat, file_name_for_format, write_schedule_file};
+
+use crate::gui::messages::MessageKind;
 use super::{
-    confirm::{StatusDecision, ask_write_confirm, confirm_keys, decide_write_status},
+    catalogue::design_row,
+    confirm::{
+        PickedDestination, StatusDecision, approve_final_path, ask_write_confirm, confirm_keys,
+        decide_write_status,
+    },
     picker::{PickKind, pick_file, suggested_file_name},
-    save_finish::record_last_saved_path,
+    design_paths::ensure_extension,
     save_helpers::{
-        degenerate_marker_header, snapshot_custom_materials, stamp_source_entry_footnote,
+        snapshot_custom_specific_gravity, source_stamp_then,
+        stamp_source_entry_footnote,
     },
     solve::{SolveFailure, resolve_solve_at},
 };
 use crate::{
-    EditorModel, MainWindow,
+    EditorModel, ExportModel, MainWindow,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
-            cut_sheet::{SheetFormat, current_date_text, write_cutting_sheet_with},
-            ri_range::details_then,
-            state::EditorState,
+            cut_sheet::{
+                SheetFormat, current_date_text, write_cutting_sheet_with, write_diagram_png_to,
+            },
+            ri_range::{SheetTrace, details_then},
+            state::{EditorState, EmbeddedMaterial},
         },
         optics::crystal_optics::stored_default_orientation_of,
+        pickers::save_dialog_asks,
         show_toast,
+        thread_start::start_thread,
         tutorial_events::raise,
     },
+    publish::FinalTarget,
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::{Design, native::RiRangeChoice};
 use pleochroma_editor::{
-    files::{cutting_sheet_file_name, cutting_sheet_pdf_file_name},
+    embedded_material::normalize_export_material,
+    files::{cutting_sheet_file_name, cutting_sheet_pdf_file_name, diagram_file_name},
     guide::viewing_events as events,
 };
 use pleochroma_vault::db::sqlite::Database;
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, atomic::Ordering},
 };
+
+/// Asks for the destination of an export. The disk is looked at on a worker
+/// ([`approve_final_path`]), never on the window thread.
+fn pick_export_target(
+    ui: &MainWindow,
+    kind: PickKind,
+    resolve: impl FnOnce(PathBuf) -> PathBuf + 'static,
+    accepted: impl FnOnce(&MainWindow, FinalTarget) + 'static,
+) {
+    pick_file(ui, kind, move |ui, picked| {
+        if let Some(picked) = picked {
+            let destination = PickedDestination {
+                path: resolve(picked.clone()),
+                picked,
+                native_backup: false,
+                library: None,
+                dialog_asked: save_dialog_asks(),
+            };
+            approve_final_path(ui, destination, accepted);
+        }
+    });
+}
+
+/// Remembers the file an export wrote, for Open Exports Folder. It says nothing about the
+/// open design. A path that is not text is left out, because the field holds text.
+fn record_last_export(ui: &MainWindow, path: &Path) {
+    if let Some(path) = path.to_str() {
+        ui.global::<ExportModel>().set_last_export_path(path.into());
+    }
+}
 
 /// Flattens a write-time solve result for the export paths: a genuine solve
 /// failure becomes its message, but a solve displaced by a newer request says
@@ -51,12 +102,28 @@ fn flatten_export_solve(
     match result {
         Ok(solved) => Some(Ok(solved)),
         Err(SolveFailure::Failed(message)) => Some(Err(message)),
+        Err(SolveFailure::NotStarted(sentence)) => {
+            show_toast(
+                ui,
+                &format!("{sentence} Nothing was exported; export again."),
+                MessageKind::Error,
+            );
+            None
+        }
+        Err(SolveFailure::WindowClosed) => {
+            show_toast(
+                ui,
+                "Export was not finished because the window was closed. Nothing was written.",
+                MessageKind::Error,
+            );
+            None
+        }
         Err(SolveFailure::Superseded) => {
             show_toast(
                 ui,
                 "Export was interrupted by a newer save or export. Nothing was written; \
                  export again.",
-                "error",
+                MessageKind::Error,
             );
             None
         }
@@ -117,19 +184,26 @@ fn export_cutting_sheet(
         SheetFormat::Pdf => "export_cutting_sheet_pdf",
     };
     crate::gui::editor::stall_guard::stall_guard(label, || {
+        if !super::design_is_open(ui, state) || !crate::gui::editor::drain_pending_edits(ui) {
+            return;
+        }
         // The open design's own file details (title, designer, shape, notes) head the
         // printed sheet; read here so no `EditorState` borrow outlives this block.
-        let (design, base_name, generation, file_metadata) = {
+        let (design, base_name, generation, design_key, file_metadata, embedded) = {
             let st = state.borrow();
             (
                 st.design.clone(),
                 suggested_file_name(&st),
                 st.generation.load(Ordering::Relaxed),
+                // The design the sheet is written for: its RI range is the range of THIS design.
+                crate::gui::editor::ri_range::DesignKey::of(&st),
                 // The `[meta]` with the design's own RI range choice, which Undo moves.
-                st.file_extras_for_write().metadata,
+                st.file_metadata_for_write(),
+                st.file_extras.embedded_material_for(&st.design).cloned(),
             )
         };
-        let render_ctx = Arc::clone(render_ctx);
+        let custom_materials = RenderContext::custom_catalog(render_ctx);
+        let custom_sg = snapshot_custom_specific_gravity(render_ctx);
         let db = Arc::clone(db);
         resolve_solve_at(
             ui,
@@ -146,17 +220,12 @@ fn export_cutting_sheet(
                             show_toast(
                                 ui,
                                 &format!("Cannot build a cutting sheet: {missing}."),
-                                "error",
+                                MessageKind::Error,
                             );
                             return;
                         }
                     };
-                    // Custom-catalogue-aware: the printed "Refractive index" row
-                    // must match a CUSTOM material's own `n_D`.
-                    let custom_materials = snapshot_custom_materials(&render_ctx);
-                    // The material's stored default axis, from its library row: the
-                    // baked axes cannot show a default of tilt 0.
-                    let stored_default = stored_default_orientation_of(&db, &design);
+
                     let kind = match format {
                         SheetFormat::Html => PickKind::SaveCuttingSheet {
                             default_name: cutting_sheet_file_name(&base_name),
@@ -168,52 +237,162 @@ fn export_cutting_sheet(
                     // Empty file fields fall back to the design's `.asc` header lines; the date
                     // is the export month and year. The RI range row is settled first: a design
                     // on the Pleochroma estimate waits for the traced range (or Cancel).
-                    let details_design = Arc::clone(&design);
                     details_then(
                         ui,
-                        &details_design,
+                        SheetTrace::new(&design, &solved, &custom_materials, design_key),
                         &file_metadata,
                         &current_date_text(),
-                        move |ui, details| {
-                            pick_file(ui, kind, move |ui, dest_path| {
-                                // A dismissed dialog is the cutter's own cancel -- no toast.
-                                let Some(dest_path) = dest_path else {
-                                    return;
-                                };
-                                let dest_path = format.path_for(dest_path);
-                                let ui_weak = ui.as_weak();
-                                std::thread::spawn(move || {
-                                    let result = write_cutting_sheet_with(
-                                        &design,
-                                        &solved,
-                                        &dest_path,
-                                        &custom_materials,
-                                        stored_default,
-                                        &details,
+                        move |ui, mut details| {
+                            add_recovery_to_sheet(&design, &mut details);
+                            pick_export_target(
+                                ui,
+                                kind,
+                                move |path| format.path_for(path),
+                                move |ui, target| {
+                                    run_sheet_write(
+                                        ui,
+                                        target,
+                                        SheetOutput {
+                                            design,
+                                            solved,
+                                            custom_materials,
+                                            custom_sg,
+                                            embedded,
+                                            db,
+                                            details,
+                                        },
                                     );
-                                    let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
-                                        Ok(()) => {
-                                            show_toast(
-                                                &ui,
-                                                &format!(
-                                                    "Wrote cutting sheet to {}",
-                                                    dest_path.display()
-                                                ),
-                                                "success",
-                                            );
-                                            // A tutorial step may wait for the sheet.
-                                            raise(&ui, events::SHEET_EXPORTED);
-                                        }
-                                        Err(message) => show_toast(&ui, &message, "error"),
-                                    });
-                                });
-                            });
+                                },
+                            );
                         },
                     );
                 });
             },
         );
     });
+}
+
+struct SheetOutput {
+    design: Arc<Design>,
+    solved: Vec<SolvedTier>,
+    custom_materials: Arc<Vec<pleochroma::optics::materials::GemMaterial>>,
+    custom_sg: Arc<Vec<(String, f64)>>,
+    embedded: Option<EmbeddedMaterial>,
+    db: Arc<Mutex<Database>>,
+    details: pleochroma_editor::cut_sheet::SheetDetails,
+}
+
+/// An export whose thread the system refused: nothing was written.
+fn report_refused_export(ui: &MainWindow, error: &std::io::Error) {
+    show_toast(
+        ui,
+        &format!("Could not start the export ({error}). Nothing was written."),
+        MessageKind::Error,
+    );
+}
+
+/// The default crystal orientation the sheet names: that of the design file's own material,
+/// else the one the library stores. `Err` is the sentence for a library that cannot be read.
+fn sheet_default_orientation(
+    db: &Mutex<Database>,
+    design: &Design,
+    embedded: Option<&EmbeddedMaterial>,
+) -> Result<Option<pleochroma_cut_core::CrystalOrientation>, String> {
+    let Some(embedded) = embedded else {
+        return stored_default_orientation_of(db, design)
+            .map_err(|error| format!("The cutting sheet was not written. {error:#}."));
+    };
+    let (tilt, azimuth, second) = embedded.snapshot.default_orientation();
+    Ok(tilt.zip(azimuth).map(|(tilt, azimuth)| {
+        pleochroma_cut_core::CrystalOrientation::from_angles(
+            f64::from(tilt),
+            f64::from(azimuth),
+            second.map(f64::from),
+        )
+    }))
+}
+
+fn run_sheet_write(ui: &MainWindow, target: FinalTarget, output: SheetOutput) {
+    let ui_weak = ui.as_weak();
+    let started = start_thread("export-sheet", move || {
+        let SheetOutput {
+            design,
+            solved,
+            mut custom_materials,
+            custom_sg,
+            embedded,
+            db,
+            details,
+        } = output;
+        let mut design = Arc::unwrap_or_clone(design);
+        let result = sheet_default_orientation(&db, &design, embedded.as_ref()).and_then(
+            |stored_default| {
+                normalize_export_material(&mut design, &mut custom_materials, embedded.as_ref())?;
+                write_cutting_sheet_with(
+                    &design,
+                    &solved,
+                    &target,
+                    pleochroma_editor::cut_sheet::SheetMaterials {
+                        custom: &custom_materials,
+                        specific_gravity: &custom_sg,
+                    },
+                    stored_default,
+                    &details,
+                )
+            },
+        );
+        let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+            Ok(pdf_notice) => {
+                record_last_export(&ui, target.path());
+                let (message, kind) = sheet_write_toast(&design, &target, pdf_notice.as_deref());
+                show_toast(&ui, &message, kind);
+                raise(&ui, events::SHEET_EXPORTED);
+            }
+            Err(message) => show_toast(&ui, &message, MessageKind::Error),
+        });
+    });
+    if let Err(error) = started {
+        report_refused_export(ui, &error);
+    }
+}
+
+fn sheet_write_toast(
+    design: &Design,
+    target: &FinalTarget,
+    pdf_notice: Option<&str>,
+) -> (String, MessageKind) {
+    let mut message = format!("Wrote cutting sheet to {}.", target.path().display());
+    let recovery = crate::gui::editor::loading::recovery_notice(design);
+    if let Some(notice) = recovery {
+        message.push(' ');
+        message.push_str(&notice.sentence());
+    }
+    if let Some(notice) = pdf_notice {
+        message.push(' ');
+        message.push_str(notice);
+    }
+    let kind = if recovery.is_some() || pdf_notice.is_some() {
+        MessageKind::Warning
+    } else {
+        MessageKind::Success
+    };
+    (message, kind)
+}
+
+fn add_recovery_to_sheet(
+    design: &Design,
+    details: &mut pleochroma_editor::cut_sheet::SheetDetails,
+) {
+    if let Some(notice) = crate::gui::editor::loading::recovery_notice(design) {
+        details.comments.insert(0, notice.sentence());
+    }
+}
+
+/// The dialog of the diagram export, proposing the design's name.
+fn diagram_pick(base_name: &str) -> PickKind {
+    PickKind::SaveDiagram {
+        default_name: diagram_file_name(base_name),
+    }
 }
 
 /// "Export Diagram": the 2D crown/pavilion/profile drawing as a PNG -- the same
@@ -233,6 +412,11 @@ pub(in crate::gui::editor) fn setup_export_diagram_callback(
             return;
         };
         crate::gui::editor::stall_guard::stall_guard("export_diagram", || {
+            if !super::design_is_open(&ui, &state)
+                || !crate::gui::editor::drain_pending_edits(&ui)
+            {
+                return;
+            }
             let (design, base_name, generation) = {
                 let st = state.borrow();
                 (
@@ -256,42 +440,40 @@ pub(in crate::gui::editor) fn setup_export_diagram_callback(
                                 show_toast(
                                     ui,
                                     &format!("Cannot draw this design: {missing}."),
-                                    "error",
+                                    MessageKind::Error,
                                 );
                                 return;
                             }
                         };
-                        let base = base_name.trim_end_matches(".asc").to_string();
-                        pick_file(
+                        pick_export_target(
                             ui,
-                            PickKind::SaveDiagram {
-                                default_name: format!("{base}_diagram.png"),
-                            },
-                            move |ui, dest_path| {
-                                let Some(dest_path) = dest_path else {
-                                    return;
-                                };
+                            diagram_pick(&base_name),
+                            |path| ensure_extension(path, "png"),
+                            move |ui, target| {
+                                let dest_path = target.path().to_path_buf();
                                 let ui_weak = ui.as_weak();
-                                std::thread::spawn(move || {
-                                    let result = crate::gui::editor::cut_sheet::write_diagram_png(
-                                        &design, &solved, &dest_path,
-                                    );
+                                let started = start_thread("export-diagram", move || {
+                                    let result = write_diagram_png_to(&design, &solved, &target);
                                     let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
                                         Ok(()) => {
+                                            record_last_export(&ui, &dest_path);
                                             show_toast(
                                                 &ui,
                                                 &format!(
                                                     "Wrote diagram to {}",
                                                     dest_path.display()
                                                 ),
-                                                "success",
+                                                MessageKind::Success,
                                             );
                                             // A tutorial step may wait for the image.
                                             raise(&ui, events::DIAGRAM_EXPORTED);
                                         }
-                                        Err(message) => show_toast(&ui, &message, "error"),
+                                        Err(message) => show_toast(&ui, &message, MessageKind::Error),
                                     });
                                 });
+                                if let Err(error) = started {
+                                    report_refused_export(ui, &error);
+                                }
                             },
                         );
                     });
@@ -299,65 +481,6 @@ pub(in crate::gui::editor) fn setup_export_diagram_callback(
             );
         });
     });
-}
-
-/// Which file format "Export Edited .asc" / "Export as Gem Cut Studio (.gcs)..."
-/// writes the edited schedule in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScheduleFormat {
-    /// `.asc` cutting instructions (`pleochroma_formats::asc::to_asc_string`).
-    Asc,
-    /// Experimental Gem Cut Studio `.gcs` (`pleochroma_formats::gcs::to_gcs_string`),
-    /// written from the published Gem Cut Studio 1.1 file description.
-    Gcs,
-}
-
-impl ScheduleFormat {
-    /// The format's file extension, without the dot.
-    const fn extension(self) -> &'static str {
-        match self {
-            Self::Asc => "asc",
-            Self::Gcs => "gcs",
-        }
-    }
-}
-
-/// The file text `schedule` is written as in `format`.
-///
-/// `frosting` is the design's frosted tiers and facets (`Design::gcs_frosting_spec`): a `.gcs`
-/// keeps them, a `.asc` has no notation for them and ignores the list. An empty list writes
-/// the text a design without frosting always got.
-///
-/// `ri_range` is the design's RI range choice: a `.gcs` states a designer's range in its
-/// `<info>` element, and writes nothing for Off or the Pleochroma estimate (an estimate is never
-/// put into a file). A `.asc` has no place for a range and ignores it.
-///
-/// # Errors
-///
-/// A toast-ready message naming the format and the writer's error.
-pub(super) fn schedule_file_text_with_frosting(
-    schedule: &pleochroma_formats::asc::AscSchedule,
-    format: ScheduleFormat,
-    frosting: &[(usize, pleochroma_formats::gcs::GcsTierFrosting)],
-    ri_range: RiRangeChoice,
-) -> Result<String, String> {
-    match format {
-        ScheduleFormat::Asc => pleochroma_formats::asc::to_asc_string(schedule)
-            .map_err(|e| format!("Cannot write this schedule as .asc: {e}")),
-        ScheduleFormat::Gcs => {
-            pleochroma_formats::gcs::to_gcs_string_with_ri_range(schedule, frosting, ri_range)
-                .map_err(|e| format!("Cannot write this schedule as .gcs: {e}"))
-        }
-    }
-}
-
-/// `file_name` with its extension replaced by `format`'s (`round.asc` ->
-/// `round.gcs`), or appended when it has none.
-pub(super) fn file_name_for_format(file_name: &str, format: ScheduleFormat) -> String {
-    std::path::Path::new(file_name)
-        .with_extension(format.extension())
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// "Export Edited .asc" and "Export as Gem Cut Studio (.gcs)...": write the edited schedule
@@ -368,14 +491,16 @@ pub(in crate::gui::editor) fn setup_export_asc_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
+    db: &Arc<Mutex<Database>>,
 ) {
     for format in [ScheduleFormat::Asc, ScheduleFormat::Gcs] {
         let state = Rc::clone(state);
         let render_ctx = Arc::clone(render_ctx);
+        let db = Arc::clone(db);
         let ui_weak = ui.as_weak();
         let handler = move || {
             if let Some(ui) = ui_weak.upgrade() {
-                export_edited_schedule(&ui, &state, &render_ctx, format);
+                export_edited_schedule(&ui, &state, &render_ctx, &db, format);
             }
         };
         match format {
@@ -385,148 +510,109 @@ pub(in crate::gui::editor) fn setup_export_asc_callback(
     }
 }
 
-/// The shared body of both export callbacks.
-///
-/// The "not a closed solid" confirmation uses [`ask_write_confirm`] (in-window, never
-/// blocking), the save-as picker uses [`pick_file`] and the write runs on a background
-/// thread. Building `schedule` (`to_asc_schedule_with`, which solves internally) stays
-/// on the UI thread: the other write paths resolve their solve off-thread via
-/// [`resolve_solve_at`], but doing that here needs a `SolveService` request kind that
-/// also builds an `AscSchedule`.
+/// Resolves the captured design once, then builds the schedule from that result and checks it.
 fn export_edited_schedule(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
+    db: &Arc<Mutex<Database>>,
     format: ScheduleFormat,
 ) {
-    let label = match format {
-        ScheduleFormat::Asc => "export_asc",
-        ScheduleFormat::Gcs => "export_gcs",
+    if !super::design_is_open(ui, state) || !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
+    let mut custom_materials = RenderContext::custom_catalog(render_ctx);
+    let (design, generation, default_name, row, used_placeholder, embedded) = {
+        let st = state.borrow();
+        (
+            Arc::new(st.design.clone()),
+            st.current_generation(),
+            file_name_for_format(&suggested_file_name(&st), format),
+            design_row(&st),
+            st.used_placeholder,
+            st.file_extras.embedded_material_for(&st.design).cloned(),
+        )
     };
-    crate::gui::editor::stall_guard::stall_guard(label, || {
-        // Custom-catalogue-aware: a design on a CUSTOM catalogue material must
-        // export that material's own `n_D`, not the legacy schedule RI
-        // `to_asc_schedule` alone would fall back to.
-        let custom_materials = snapshot_custom_materials(render_ctx);
-        // The RI range a `.gcs` states; a `.asc` has no place for it.
-        let ri_range = state.borrow().design.ri_range_choice;
-        // `to_asc_schedule_with` solves every tier's mast and can fail. A `MissingAnchor`
-        // is the "add a Scale Reference tier" problem the validation banner already shows,
-        // so it becomes a toast rather than a schedule with fabricated masts.
-        let (
-            mut schedule,
-            default_file_name,
-            design,
-            used_placeholder,
-            generation,
-            omitted,
-            frosting,
-        ) = {
-            let st = state.borrow();
-            let mut schedule = match st.design.to_asc_schedule_with(&custom_materials) {
-                Ok(schedule) => schedule,
-                Err(missing) => {
-                    show_toast(ui, &format!("Cannot export: {missing}."), "error");
+    let started = source_stamp_then(ui, db, row, move |ui, stamp| {
+        resolve_solve_at(ui, design, generation, move |ui, design, result| {
+            let Some(result) = flatten_export_solve(ui, result) else {
+                return;
+            };
+            let solved = match result {
+                Ok(solved) => solved,
+                Err(error) => {
+                    show_toast(ui, &format!("Cannot export ({error})."), MessageKind::Error);
                     return;
                 }
             };
-            // `.asc`/`.gcs` have no concave record, so the concave tiers are carried as
-            // footnotes. This keeps the catalogue-aware `to_asc_schedule_with` and appends
-            // the same footnotes as `Design::to_asc_schedule_for_export`; a no-op for a
-            // planar design.
-            st.design.append_concave_footnotes(&mut schedule);
-            // Lets a later re-import of this file match its source row instead of creating
-            // a duplicate (see `stamp_source_entry_footnote`).
-            stamp_source_entry_footnote(&mut schedule.footnotes, st.source_entry_id);
-            (
-                schedule,
-                file_name_for_format(&suggested_file_name(&st), format),
-                st.design.clone(),
-                st.used_placeholder,
-                st.generation.load(Ordering::Relaxed),
-                export_notice(&st.design, format),
-                st.design.gcs_frosting_spec(),
-            )
-        };
-        // What the written file keeps differently from the design (the relations as plain
-        // angles), as the sentences the success toast ends with.
-        let export_notes = export_notes_text(&design);
-        // The same marker Save writes: a schedule whose masts came from the angle-table
-        // reconstruction says so in the file itself.
-        if used_placeholder {
-            pleochroma_formats::asc::mark_reconstructed(
-                &mut schedule,
-                "angle-table reconstruction, no attached .asc",
+            let mut design = Arc::unwrap_or_clone(design);
+            if let Err(message) =
+                normalize_export_material(&mut design, &mut custom_materials, embedded.as_ref())
+            {
+                show_toast(ui, &message, MessageKind::Error);
+                return;
+            }
+            let mut schedule = schedule_from_export_solve(
+                &design,
+                &solved,
+                &custom_materials,
+                stamp.as_ref(),
+                used_placeholder,
             );
-        }
-        // `to_asc_schedule_with` only means every tier solved some mast, not that the
-        // masts close a solid (see `decide_write_status`). This path writes only the
-        // `.asc`/`.gcs` text of `schedule`, never a design file.
-        resolve_solve_at(
-            ui,
-            Arc::new(design),
-            generation,
-            move |ui, design, solved_result| {
-                crate::gui::editor::stall_guard::stall_guard("export_status_resolved", || {
-                    let Some(solved_result) = flatten_export_solve(ui, solved_result) else {
-                        return;
-                    };
-                    match decide_write_status(
-                        &design,
-                        solved_result.as_deref().map_err(String::as_str),
-                    ) {
-                        StatusDecision::Fine => finish_export_after_notice(
-                            ui,
-                            schedule,
-                            default_file_name,
-                            format,
-                            omitted,
-                            (frosting, ri_range, export_notes),
-                        ),
-                        StatusDecision::NeedsConfirm(message) => {
-                            // One dialog for both questions, so the cutter is never asked twice.
-                            let heading_message = export_confirm_text(&message, omitted);
-                            ask_write_confirm(
-                                ui,
-                                "This Design Is Not a Closed Solid",
-                                heading_message,
-                                "Export Anyway",
-                                Some(confirm_keys::NOT_CLOSED_SOLID),
-                                move |ui| {
-                                    let mut schedule = schedule;
-                                    if let Some(header) =
-                                        degenerate_marker_header(&schedule.headers, &message)
-                                    {
-                                        schedule.headers.insert(0, header);
-                                    }
-                                    finish_export_schedule(
-                                        ui,
-                                        &schedule,
-                                        default_file_name,
-                                        format,
-                                        (frosting.as_slice(), ri_range, export_notes),
-                                    );
-                                },
-                            );
-                        }
-                    }
-                });
-            },
-        );
+            let omitted = export_notice(&design, format);
+            let notes = export_notes_text(&design);
+            let details = (design.gcs_frosting_spec(), design.ri_range_choice, notes);
+            let StatusDecision::NeedsConfirm(message) = decide_write_status(&design, Ok(&solved))
+            else {
+                schedule.headers =
+                    pleochroma_editor::files::headers_with_closure_marker(&schedule.headers, None);
+                finish_export_after_notice(ui, schedule, default_name, format, omitted, details);
+                return;
+            };
+            ask_write_confirm(
+                ui,
+                "This Design Is Not a Closed Solid",
+                format!("{message}\n\nExport anyway? The file will record the geometric issue."),
+                "Export Anyway",
+                Some(confirm_keys::NOT_CLOSED_SOLID),
+                move |ui| {
+                    schedule.headers = pleochroma_editor::files::headers_with_closure_marker(
+                        &schedule.headers,
+                        Some(&message),
+                    );
+                    finish_export_after_notice(
+                        ui,
+                        schedule,
+                        default_name,
+                        format,
+                        omitted,
+                        details,
+                    );
+                },
+            );
+        });
     });
+    if let Err(error) = started {
+        report_refused_export(ui, &error);
+    }
 }
 
-/// The text of the "not a closed solid" dialog of an export: `message`, then the notice of what
-/// the format omits (one dialog for both questions), then the question itself.
-fn export_confirm_text(message: &str, omitted: Option<(&'static str, String)>) -> String {
-    let shown = omitted.map_or_else(
-        || message.to_string(),
-        |(_, notice)| format!("{message}\n\n{notice}"),
-    );
-    format!(
-        "{shown}\n\nExport anyway? The written file will note this in \
-         its own header."
-    )
+fn schedule_from_export_solve(
+    design: &Design,
+    solved: &[SolvedTier],
+    custom: &[pleochroma::optics::materials::GemMaterial],
+    stamp: Option<&pleochroma_vault::local::SourceStamp>,
+    used_placeholder: bool,
+) -> pleochroma_formats::asc::AscSchedule {
+    let mut schedule = design.to_asc_schedule_for_export_with(solved, custom);
+    stamp_source_entry_footnote(&mut schedule.footnotes, stamp);
+    if used_placeholder && !crate::gui::editor::loading::is_reconstructed(design) {
+        pleochroma_formats::asc::mark_reconstructed(
+            &mut schedule,
+            pleochroma_formats::asc::ANGLE_TABLE_NOTE,
+        );
+    }
+    schedule
 }
 
 /// What a file export of `design` loses, as one dialog paragraph; `None` for a planar
@@ -551,15 +637,7 @@ fn export_notice(design: &Design, format: ScheduleFormat) -> Option<(&'static st
     let frosting = (format == ScheduleFormat::Asc)
         .then(|| design.asc_frosting_note())
         .flatten();
-    match (concave, frosting) {
-        (None, None) => None,
-        (Some(concave), None) => Some(("Concave Tiers Are Not Part of This Format", concave)),
-        (None, Some(frosting)) => Some(("Frosting Is Not Part of This Format", frosting)),
-        (Some(concave), Some(frosting)) => Some((
-            "Some Content Is Not Part of This Format",
-            format!("{concave}\n{frosting}"),
-        )),
-    }
+    loss_notice(concave, frosting)
 }
 
 /// [`export_edited_schedule`]'s tail for a design that raised no write-status question:
@@ -577,96 +655,58 @@ fn finish_export_after_notice(
         String,
     ),
 ) {
-    match omitted {
-        // Nothing is lost, so no question is asked.
-        None => finish_export_schedule(
+    confirm_loss_then(ui, omitted, move |ui| {
+        finish_export_schedule(
             ui,
-            &schedule,
+            schedule,
             default_file_name,
             format,
-            (frosting.as_slice(), ri_range, export_notes),
-        ),
-        Some((title, notice)) => ask_write_confirm(
-            ui,
-            title,
-            format!("{notice}\n\nExport anyway?"),
-            "Export Anyway",
-            None,
-            move |ui| {
-                finish_export_schedule(
-                    ui,
-                    &schedule,
-                    default_file_name,
-                    format,
-                    (frosting.as_slice(), ri_range, export_notes),
-                );
-            },
-        ),
-    }
+            (frosting, ri_range, export_notes),
+        );
+    });
 }
 
-/// The sentences [`Design::export_notes`] gives for the exported file, joined and led by a
-/// space to follow the sentence before them; empty when the file loses nothing of that kind.
+/// The sentences [`Design::export_notes`] gives for the exported file, then the recovery
+/// sentence of a design that is not the designer's own file. Led by a space to follow the
+/// sentence before them; empty when there is neither.
 fn export_notes_text(design: &Design) -> String {
     let notes = design.export_notes();
-    if notes.is_empty() {
+    let mut text = if notes.is_empty() {
         String::new()
     } else {
         format!(" {}", notes.join(" "))
+    };
+    if let Some(notice) = crate::gui::editor::loading::recovery_notice(design) {
+        text.push(' ');
+        text.push_str(&notice.sentence());
     }
+    text
 }
 
-/// The toast sentence on how exactly the written file keeps the schedule's meets: the file
-/// text is read back with the format's own reader and compared with `schedule`. Starts with a
-/// space, to follow the sentence before it. Solves two stones, so call it off the UI thread.
-fn precision_note(
-    schedule: &pleochroma_formats::asc::AscSchedule,
-    text: &str,
-    format: ScheduleFormat,
-) -> String {
-    let reopened = match format {
-        ScheduleFormat::Asc => pleochroma_formats::asc::parse_asc(text).map_err(|e| e.to_string()),
-        ScheduleFormat::Gcs => pleochroma_formats::gcs::parse_gcs(text)
-            .map(|gcs| pleochroma_formats::gcs::gcs_to_asc_schedule(&gcs))
-            .map_err(|e| e.to_string()),
-    };
-    match reopened.and_then(|reopened| {
-        pleochroma_cut_core::meet_preservation::check_schedule_precision(schedule, &reopened)
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(facts) => format!(" {}", facts.summary()),
-        Err(reason) => format!(
-            " Meet precision is not certified: {}. Keep the native design for exact authoring.",
-            reason.trim_end_matches('.')
-        ),
-    }
+/// What the cutter reads after an export of the edited design: the file, then what it does
+/// not keep.
+fn exported_text(path: &Path, precision: &str, export_notes: &str) -> String {
+    format!(
+        "Exported the edited design to {}.{precision}{export_notes}",
+        path.display()
+    )
 }
 
 /// [`export_edited_schedule`]'s tail once the status question is settled
 /// (clean, or confirmed with `schedule.headers` already stamped): builds the file
-/// text ([`schedule_file_text_with_frosting`]), picks a destination ([`pick_file`], background
-/// thread) and writes it (background thread).
+/// text and writes it ([`write_schedule_file`], background thread) to the destination picked
+/// with [`pick_file`] (background thread).
 fn finish_export_schedule(
     ui: &MainWindow,
-    schedule: &pleochroma_formats::asc::AscSchedule,
+    schedule: pleochroma_formats::asc::AscSchedule,
     default_file_name: String,
     format: ScheduleFormat,
     (frosting, ri_range, export_notes): (
-        &[(usize, pleochroma_formats::gcs::GcsTierFrosting)],
+        Vec<(usize, pleochroma_formats::gcs::GcsTierFrosting)>,
         RiRangeChoice,
         String,
     ),
 ) {
-    let text = match schedule_file_text_with_frosting(schedule, format, frosting, ri_range) {
-        Ok(text) => text,
-        Err(message) => {
-            show_toast(ui, &message, "error");
-            return;
-        }
-    };
-    // The precision check reparses the text and solves two stones: it runs on the write
-    // thread, after the file dialog, so neither the dialog nor the UI waits for it.
-    let schedule = schedule.clone();
     let kind = match format {
         ScheduleFormat::Asc => PickKind::SaveAsc {
             default_name: default_file_name,
@@ -675,53 +715,41 @@ fn finish_export_schedule(
             default_name: default_file_name,
         },
     };
-    pick_file(ui, kind, move |ui, dest_path| {
-        // A dismissed file dialog is the cutter's own cancel. No toast: it could replace
-        // an error toast still waiting to be read.
-        let Some(dest_path) = dest_path else {
-            return;
-        };
-        let ui_weak = ui.as_weak();
-        std::thread::spawn(move || {
-            if let Some(parent) = dest_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let result = std::fs::write(&dest_path, &text)
-                .map_err(|e| format!("Failed to write {}: {e}", dest_path.display()));
-            let precision = if result.is_ok() {
-                precision_note(&schedule, &text, format)
-            } else {
-                String::new()
-            };
-            let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
-                Ok(()) => {
-                    record_last_saved_path(&ui, &dest_path);
-                    let note = match format {
-                        ScheduleFormat::Asc => "",
-                        ScheduleFormat::Gcs => {
-                            " (experimental Gem Cut Studio file -- check it in Gem Cut Studio \
-                             before cutting from it)"
-                        }
-                    };
-                    show_toast(
-                        &ui,
-                        &format!(
-                            "Exported edited schedule to {}{note}.{precision}{export_notes}",
-                            dest_path.display()
-                        ),
-                        "success",
-                    );
-                    // A tutorial step may wait for the file to be written.
-                    raise(
-                        &ui,
-                        match format {
-                            ScheduleFormat::Asc => events::ASC_EXPORTED,
-                            ScheduleFormat::Gcs => events::GCS_EXPORTED,
-                        },
-                    );
-                }
-                Err(message) => show_toast(&ui, &message, "error"),
+    pick_export_target(
+        ui,
+        kind,
+        move |path| ensure_extension(path, format.extension()),
+        move |ui, target| {
+            let dest_path = target.path().to_path_buf();
+            let ui_weak = ui.as_weak();
+            let started = start_thread("export-schedule", move || {
+                let result = write_schedule_file(&schedule, format, &frosting, ri_range, &target);
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+                    Ok(precision) => {
+                        record_last_export(&ui, &dest_path);
+                        show_toast(
+                            &ui,
+                            &exported_text(&dest_path, &precision, &export_notes),
+                            MessageKind::Success,
+                        );
+                        // A tutorial step may wait for the file to be written.
+                        raise(
+                            &ui,
+                            match format {
+                                ScheduleFormat::Asc => events::ASC_EXPORTED,
+                                ScheduleFormat::Gcs => events::GCS_EXPORTED,
+                            },
+                        );
+                    }
+                    Err(message) => show_toast(&ui, &message, MessageKind::Error),
+                });
             });
-        });
-    });
+            if let Err(error) = started {
+                report_refused_export(ui, &error);
+            }
+        },
+    );
 }
+
+#[cfg(test)]
+mod tests;

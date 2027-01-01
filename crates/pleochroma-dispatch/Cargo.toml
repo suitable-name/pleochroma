@@ -15,21 +15,30 @@ publish = { workspace = true }
 
 [dependencies]
 # `SceneState` is the scene every lane of one epoch renders (the `render` feature
-# gates it). Nothing else from the protocol crate is needed: this crate never opens a
-# socket; concrete remote lanes live with whoever owns the connections.
+# gates it), and `radiance::shuffle::is_valid_sample` is the validity test the merge
+# applies to every chunk. Nothing else from the protocol crate is needed: this crate
+# never opens a socket; concrete remote lanes live with whoever owns the connections.
 pleochroma-net = { workspace = true, features = ["render"] }
 # `Vec3`: the per-pixel summed CIE XYZ element type of every radiance buffer.
 glam = { workspace = true }
+
+[features]
+# The scenario of `benches/merge_fold.rs` as a public module (`bench_support`), which the
+# unit tests compile too; the benchmark needs it, nothing else does.
+bench-support = []
 
 [dev-dependencies]
 # Only to build a real `SceneState` (material + facet planes) in the tests.
 pleochroma = { workspace = true }
 # Benchmark harness for `benches/merge_fold.rs`.
 divan = { workspace = true }
+# The source-tree rules that `tests/rules.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
 
 [[bench]]
 name = "merge_fold"
 harness = false
+required-features = ["bench-support"]
 
 [lints]
 workspace = true

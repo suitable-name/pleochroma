@@ -10,13 +10,19 @@
 //! unchanged. Hashes are 64-bit FNV-1a over a stable byte form (the raw bytes, or a
 //! `Debug` dump), so they do not depend on `std`'s hasher.
 //!
-//! Two of the pins hold Windows bits: `solid_status_is_pinned` dumps the facet planes,
-//! whose normals come from the facet angles through `sin` and `cos`, and
-//! `retarget_output_is_pinned` dumps proposals whose angles, masts and Optimize scores
-//! run through the same calls. Those go through the platform math library, which rounds
-//! a few arguments differently from the Windows runtime, so the dumps differ on Linux in
-//! their last digits. Both tests are ignored off Windows; `--ignored` run there prints
-//! that platform's hashes.
+//! The pins of the scripted edit sequence, the cutting sheet and diagram bytes, the Retarget
+//! proposals and the Optimize views live in the child module `edit_sheet_retarget_optimize`.
+//!
+//! Some pins hold the bits of the platform math library: `solid_status_is_pinned` dumps the
+//! facet planes, whose normals come from the facet angles through `sin` and `cos`,
+//! `retarget_output_is_pinned` dumps proposals whose angles, masts and Optimize scores run
+//! through the same calls, and the sheet and diagram bytes follow the diagram layout. Other
+//! libraries round a few arguments differently from glibc, so those values are recorded and
+//! compared on x86_64 Linux with glibc only (`scripts/run_pins.sh`). On another platform
+//! `solid_status_is_pinned` is ignored. `retarget_output_is_pinned` still runs there with all its
+//! other checks and leaves out only the recorded values. The sheet pin runs on request. On
+//! another platform it compares the text, the fonts and the number of drawn elements exactly,
+//! and the drawings and pictures by their length.
 
 use super::{
     cut_sheet::{write_cutting_sheet_html, write_diagram_png},
@@ -26,29 +32,30 @@ use super::{
         parse_tier_form, parse_tier_target, ri_override_to_preserve,
     },
     material_lookup::{
-        EditorMaterialLookup, material_for_refractive_index, material_guess_candidates,
-        nearest_built_in_material, resolved_gem_material,
+        material_for_refractive_index, material_guess_candidates, nearest_built_in_material,
     },
     retarget::{self, CrownShift, RetargetMode},
     state::{
         EditorState, angle_nudge_coalesce_key, builtin_preset_names, cutting_instructions_rows,
         design_label_text, design_material_index_from_name, design_material_options,
         design_to_gpu_planes, first_unresolved_meet_name, gear_choice_to_teeth,
-        gear_index_from_teeth, gear_remap_preview, girdle_and_ratio_texts, index_chip_items,
+        gear_remap_preview, girdle_and_ratio_texts, index_chip_items,
         manufacturability_warnings_tagged, material_name_from_index, parse_design_material_form,
         parse_yield_form, preform_mm_texts, preform_y_offset_mm_text, proportion_verdicts,
-        proportions_texts, representative_crown_and_pavilion_angles_deg, result_is_stale,
+        proportions_texts, representative_crown_and_pavilion_angles_deg,
         ri_source_text, status_text_and_is_problem, status_text_and_is_problem_from_solved,
         tier_items, tier_items_from_solved, tier_items_stale_with_last_solved, tier_matches_filter,
         tiers_incomplete_under_proposed_symmetry, yield_report_texts,
         yield_report_texts_from_solved,
     },
     view::{
-        build_optimize_preview_design, facet_count_from_solved, girdle_and_ratio_texts_from_solved,
-        optimize_change_rows, optimize_result_rows, optimize_status_text, parse_optimize_weights,
+        facet_count_from_solved, girdle_and_ratio_texts_from_solved, optimize_change_rows,
+        optimize_result_rows, optimize_status_text, parse_optimize_weights,
         preform_mm_texts_from_solved, proportions_texts_from_solved,
+        try_build_optimize_preview_design,
     },
 };
+use pleochroma_editor::material::gear_index_from_teeth;
 use pleochroma::{
     geometry::meet_solver::{MeetConstraint, SolvedTier},
     optics::{dispersion::DispersionModel, materials::GemMaterial},
@@ -59,6 +66,7 @@ use pleochroma_cut_core::{
     native::{DesignExtras, design_to_string},
     templates::TEMPLATES,
 };
+use pleochroma_editor::{cut_sheet::SheetMaterials, view_model::rows::LastSolve};
 use std::{collections::BTreeSet, fmt::Write as _};
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -103,7 +111,7 @@ fn tier(name: &str, angle_deg: f64, indices: &[f64], constraint: MeetConstraint)
 
 /// Five fixed designs: three templates, a design with no anchor, and the empty startup design.
 ///
-/// The second template has a girdle diameter and a custom material, the third an RI override.
+/// The second template has a girdle width and a custom material, the third an RI override.
 fn fixtures() -> Vec<Design> {
     let d0 = template_design(0);
     let mut d1 = template_design(1);
@@ -142,8 +150,8 @@ fn solved(design: &Design) -> Option<Vec<SolvedTier>> {
 /// their flat default.
 ///
 /// The fields are `EditorTierItem::kind`/`tool_line`, `AngleItem::second_line`,
-/// `EditorTierItem::relation_text`, `EditorTierItem::frosting_text` and
-/// `EditorTierItem::constraint_share` (the flag of a target given as a share of the width). A flat
+/// `EditorTierItem::relation_text` (with its `relation_seed` and `relation_note`),
+/// `EditorTierItem::frosting_text` and `EditorTierItem::constraint_share` (the flag of a target given as a share of the width). A flat
 /// row that carries a concave value, a relation, frosting or a share keeps the field in the dump
 /// and fails the pin.
 /// (The leading space keeps `constraint_kind` out of it.)
@@ -151,20 +159,70 @@ fn without_flat_defaults(dump: &str) -> String {
     dump.replace(" kind: 0, ", " ")
         .replace("tool_line: \"\", ", "")
         .replace("relation_text: \"\", ", "")
+        .replace("relation_seed: \"\", ", "")
+        .replace("relation_note: \"\", ", "")
         // The frosting text of a polished tier, wherever the dump puts it.
         .replace("frosting_text: \"\", ", "")
         .replace(", frosting_text: \"\"", "")
         .replace("second_line: \"\", ", "")
+        .replace("index_list: \"\", ", "")
         .replace("constraint_share: false, ", "")
 }
 
-/// Prints every dump whose hash is not the pinned one, so a failing pin shows the text it covers.
-fn print_moved_dumps(dumps: &[String], pinned: &[u64]) {
-    for (index, (dump, pinned)) in dumps.iter().zip(pinned).enumerate() {
-        if fnv1a(dump.as_bytes()) != *pinned {
-            println!("PIN fixture {index} no longer has its pinned hash; it reads:\n{dump}");
-        }
+/// Compares the hash of each dump with its pin; prints every dump that moved, then fails.
+///
+/// # Panics
+///
+/// When a dump has another hash than its pin, or the two lists differ in length.
+fn assert_pinned(what: &str, dumps: &[String], pins: &[u64]) {
+    let hashes: Vec<u64> = dumps.iter().map(|dump| fnv1a(dump.as_bytes())).collect();
+    let moved: Vec<usize> = (0..hashes.len())
+        .filter(|&at| pins.get(at) != Some(&hashes[at]))
+        .collect();
+    for &at in &moved {
+        println!("PIN {what}: fixture {at} reads:\n{}", dumps[at]);
     }
+    assert!(
+        moved.is_empty() && pins.len() == dumps.len(),
+        "{what}: fixtures {moved:?} moved; the hashes are now {hashes:?}"
+    );
+}
+
+/// The text of the panic that `run` has to end in.
+fn panic_text(run: impl FnOnce()) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .expect_err("the check panics");
+    payload.downcast_ref::<String>().cloned().unwrap_or_default()
+}
+
+#[test]
+fn a_moved_pin_is_named_and_the_others_are_not() {
+    let dumps = ["a", "b", "c"].map(String::from);
+    let pins = dumps.each_ref().map(|dump| fnv1a(dump.as_bytes()));
+    assert_pinned("rows", &dumps, &pins);
+    assert_pinned("rows", &[], &[]);
+
+    let mut wrong = pins;
+    wrong[1] = wrong[1].wrapping_add(1);
+    let text = panic_text(|| assert_pinned("rows", &dumps, &wrong));
+    assert!(
+        text.starts_with("rows: fixtures [1] moved; the hashes are now ")
+            && text.contains(&pins[1].to_string()),
+        "{text}"
+    );
+    let text = panic_text(|| assert_pinned("rows", &dumps, &pins[..2]));
+    assert_eq!(
+        text,
+        format!("rows: fixtures [2] moved; the hashes are now {pins:?}")
+    );
+    let text = panic_text(|| assert_pinned("rows", &dumps[..2], &pins));
+    assert_eq!(
+        text,
+        format!(
+            "rows: fixtures [] moved; the hashes are now {:?}",
+            &pins[..2]
+        )
+    );
 }
 
 fn row_dump(design: &Design, customs: &[GemMaterial]) -> String {
@@ -179,12 +237,25 @@ fn row_dump(design: &Design, customs: &[GemMaterial]) -> String {
     let _ = writeln!(out, "{:?}", manufacturability_warnings_tagged(design, None));
     if let Some(s) = solved(design) {
         let _ = writeln!(out, "{:?}", tier_items_from_solved(design, &s, n_d));
+        let last = LastSolve::new(design, s.clone());
         let _ = writeln!(
             out,
             "{:?}",
-            tier_items_stale_with_last_solved(design, n_d, Some(&s), &BTreeSet::from([0]))
+            tier_items_stale_with_last_solved(design, n_d, last.as_ref(), &BTreeSet::from([0]))
         );
-        let _ = writeln!(out, "{:?}", cutting_instructions_rows(design, &s));
+        // The list of indices is a second form of `index_val`, and the tier a row names is
+        // checked where the rows are built: both stay out of the dump.
+        let cutting_rows: Vec<_> = cutting_instructions_rows(design, &s)
+            .into_iter()
+            .map(|mut row| {
+                row.index_list = slint::SharedString::default();
+                row.table_row = 0;
+                row
+            })
+            .collect();
+        // Only the cutting rows: the tier rows have a field of this name too.
+        let dumped = format!("{cutting_rows:?}").replace(", table_row: 0", "");
+        let _ = writeln!(out, "{dumped}");
         let _ = writeln!(
             out,
             "{:?}",
@@ -213,6 +284,7 @@ fn row_dump(design: &Design, customs: &[GemMaterial]) -> String {
             out,
             "{:?}",
             gear_remap_preview(design, design.meta.gear_teeth, 80, rounding)
+                .expect("the gear remap previews")
         );
     }
     without_flat_defaults(&out)
@@ -222,14 +294,22 @@ fn row_dump(design: &Design, customs: &[GemMaterial]) -> String {
 fn tier_rows_and_formats_are_pinned() {
     let customs = custom_materials();
     let dumps: Vec<String> = fixtures().iter().map(|d| row_dump(d, &customs)).collect();
-    let got: Vec<u64> = dumps.iter().map(|dump| fnv1a(dump.as_bytes())).collect();
-    print_moved_dumps(
+    // Each fixture's hash covers its tier rows, cutting instructions, warnings and gear remap.
+    // Every dump of a tier row carries the whole `EditorTierItem` of `ui/types.slint`, the
+    // sentence of its state (`state_text`) and `needs_look` included. The three template
+    // fixtures store their tiers in cutting order (pavilion first, table last), and their
+    // solved rows carry the culet's small-facet warning, which reads "is only the size of a
+    // square ... of the stone's width across". The fourth fixture has no anchor, so its rows
+    // carry the missing-anchor sentence, which names Center Point. The last fixture has no
+    // tier.
+    assert_pinned(
+        "tier rows",
         &dumps,
         &[
-            761_389_637_856_618_493,
-            3_122_411_685_594_035_671,
-            267_159_621_429_231_893,
-            270_766_022_055_732_859,
+            3_319_659_177_551_510_502,
+            15_232_967_380_032_660_404,
+            6_998_137_913_437_653_715,
+            17_392_486_380_099_605_386,
             17_206_618_785_430_422_565,
         ],
     );
@@ -240,37 +320,30 @@ fn tier_rows_and_formats_are_pinned() {
     )
     .replace("frosted: false, ", "")
     .replace(", frosted: false", "");
-    // Each fixture's hash covers its tier rows, cutting instructions, warnings and gear remap.
-    // The three template fixtures store their tiers in cutting order (pavilion first, table
-    // last), and their solved rows carry the culet's small-facet warning, which reads "is only
-    // the size of a square ... of the stone's width across". The chips hash covers
-    // `index_chip_items`. The fourth fixture has no anchor, so its rows carry the missing-anchor
-    // sentence, which names Center Point since 2026-12-02.
-    assert_eq!(
-        (got, fnv1a(chips.as_bytes())),
-        (
-            vec![
-                761_389_637_856_618_493,
-                3_122_411_685_594_035_671,
-                267_159_621_429_231_893,
-                270_766_022_055_732_859,
-                17_206_618_785_430_422_565,
-            ],
-            8_329_660_661_060_172_670
-        )
-    );
+    // The chips hash covers `index_chip_items`, whose labels follow `format_index_value`: a
+    // position within 1e-9 of a whole tooth prints as the integer tooth, a fractional one as
+    // two decimals.
+    assert_eq!(fnv1a(chips.as_bytes()), 6_127_268_990_372_989_396);
 }
 
 fn yield_dump(design: &Design, customs: &[GemMaterial]) -> String {
     let sg = custom_sg();
+    let materials = SheetMaterials {
+        custom: customs,
+        specific_gravity: &sg,
+    };
     let n_d = design.effective_refractive_index_with(customs);
     let mut out = String::new();
-    let _ = writeln!(out, "{:?}", yield_report_texts(design, &sg));
+    let _ = writeln!(out, "{:?}", yield_report_texts(design, materials));
     let _ = writeln!(out, "{:?}", proportions_texts(design));
     let _ = writeln!(out, "{:?}", girdle_and_ratio_texts(design));
     let _ = writeln!(out, "{:?}", preform_mm_texts(design));
     if let Some(s) = solved(design) {
-        let _ = writeln!(out, "{:?}", yield_report_texts_from_solved(design, &s, &sg));
+        let _ = writeln!(
+            out,
+            "{:?}",
+            yield_report_texts_from_solved(design, &s, materials)
+        );
         let _ = writeln!(out, "{:?}", proportions_texts_from_solved(design, &s));
         let _ = writeln!(out, "{:?}", girdle_and_ratio_texts_from_solved(design, &s));
         let _ = writeln!(out, "{:?}", preform_mm_texts_from_solved(design, &s));
@@ -294,15 +367,20 @@ fn yield_dump(design: &Design, customs: &[GemMaterial]) -> String {
 fn yield_and_proportion_texts_are_pinned() {
     let customs = custom_materials();
     let dumps: Vec<String> = fixtures().iter().map(|d| yield_dump(d, &customs)).collect();
-    let got: Vec<u64> = dumps.iter().map(|dump| fnv1a(dump.as_bytes())).collect();
-    print_moved_dumps(
+    // The templates' meet-point masts, and the girdle figures read at the girdle line
+    // (`GirdleReading`), whose thickness is read corner by corner. Fixture 4 (the empty
+    // startup design) has the proportion verdicts table 2 / crown -1 / pavilion -1 / total
+    // depth 1 / girdle 2: the girdle chip judges the girdle line, and total depth is crown
+    // plus pavilion plus girdle.
+    assert_pinned(
+        "yield and proportion texts",
         &dumps,
         &[
             16_897_768_568_272_466_331,
-            13_603_431_834_376_684_309,
+            11_476_544_941_586_582_461,
             4_253_141_147_723_768_253,
             6_638_080_532_459_035_504,
-            4_860_840_979_635_099_632,
+            15_260_471_493_764_451_430,
         ],
     );
     let misc = format!(
@@ -313,21 +391,7 @@ fn yield_and_proportion_texts_are_pinned() {
         design_label_text(Some("stone.asc")),
         design_label_text(None)
     );
-    assert_eq!(
-        (got, misc.as_str()),
-        (
-            // The templates' meet-point masts, and the girdle figures read at the girdle line
-            // (`GirdleReading`), whose thickness is read corner by corner.
-            vec![
-                16_897_768_568_272_466_331,
-                13_603_431_834_376_684_309,
-                4_253_141_147_723_768_253,
-                6_638_080_532_459_035_504,
-                4_860_840_979_635_099_632,
-            ],
-            "1.20 -0.41  stone.asc Untitled design"
-        )
-    );
+    assert_eq!(misc, "1.2 -0.4125  stone.asc Untitled design");
 }
 
 fn status_dump(design: &Design) -> String {
@@ -345,16 +409,50 @@ fn status_dump(design: &Design) -> String {
     out
 }
 
+/// The hashes of [`status_dump`] per fixture, of x86_64 Linux with glibc.
+///
+/// The plane dump (`design_to_gpu_planes`) has one plane per tier in stored order; the
+/// template fixtures store their tiers in cutting order, pavilion first and table last.
+const SOLID_STATUS_PINS: [u64; 5] = [
+    0xef69_19e4_b2b9_d040,
+    0x4cfd_7d86_0c96_c610,
+    0xdcc7_3c0b_7c25_05da,
+    0x2b6f_3e96_7dd0_35c1,
+    0xb53d_667f_1bd8_745d,
+];
+
 #[test]
 #[cfg_attr(
-    not(windows),
-    ignore = "pinned to the Windows math library's rounding of the facet angles in the plane dump"
+    not(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")),
+    ignore = "pinned on x86_64 Linux with glibc: scripts/run_pins.sh"
 )]
 fn solid_status_is_pinned() {
     let got: Vec<u64> = fixtures()
         .iter()
         .map(|d| fnv1a(status_dump(d).as_bytes()))
         .collect();
+    let record: Vec<String> = got
+        .iter()
+        .map(|hash| {
+            format!(
+                "0x{:04x}_{:04x}_{:04x}_{:04x}",
+                hash >> 48,
+                (hash >> 32) & 0xffff,
+                (hash >> 16) & 0xffff,
+                hash & 0xffff
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        SOLID_STATUS_PINS,
+        "record as\nconst SOLID_STATUS_PINS: [u64; 5] = [{}];",
+        record.join(", ")
+    );
+}
+
+#[test]
+fn the_tier_filter_matches_case_insensitive_text() {
     let filters: Vec<bool> = [
         ("Crown Main", ""),
         ("Crown Main", "  main "),
@@ -363,27 +461,8 @@ fn solid_status_is_pinned() {
     ]
     .iter()
     .map(|(h, f)| tier_matches_filter(h, f))
-    .chain([
-        result_is_stale(None, 3),
-        result_is_stale(Some(3), 3),
-        result_is_stale(Some(2), 3),
-    ])
     .collect();
-    // The plane dump (`design_to_gpu_planes`) has one plane per tier in stored order; the
-    // template fixtures store their tiers in cutting order, pavilion first and table last.
-    assert_eq!(
-        (got, filters),
-        (
-            vec![
-                2_713_555_182_876_173_624,
-                2_566_573_997_938_902_860,
-                15_782_699_034_220_665_730,
-                3_129_789_082_122_597_825,
-                13_059_707_190_558_356_573,
-            ],
-            vec![true, true, true, false, false, false, true]
-        )
-    );
+    assert_eq!(filters, [true, true, true, false]);
 }
 
 fn tier_form_dump() -> String {
@@ -467,11 +546,21 @@ fn preform_and_material_dump() -> String {
         color_variant_override: None,
     };
     for (girdle, sg) in [("6.5", ""), ("", "3.2"), ("-1", ""), ("x", ""), ("", "0")] {
-        let _ = writeln!(out, "{:?}", parse_yield_form(girdle, 3, sg, &current));
+        let _ = writeln!(out, "{:?}", parse_yield_form(girdle, sg, &current));
     }
     let customs = custom_materials();
     let options = design_material_options(&customs);
-    let _ = writeln!(out, "{options:?} {:?}", builtin_preset_names());
+    let (custom_ri, materials) = options.split_last().expect("the Custom RI option");
+    let historical_label = format!("Custom RI{}", '\u{2026}');
+    assert_eq!(custom_ri, "Custom RI...");
+    assert!(!materials.iter().any(|name| name == custom_ri || name == &historical_label));
+    // Keep the historical spelling in the dump alone. The parser sees the live options below.
+    let pinned_options: Vec<_> = materials
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(historical_label.as_str()))
+        .collect();
+    let _ = writeln!(out, "{pinned_options:?} {:?}", builtin_preset_names());
     for (index, ri) in [(0, ""), (1, "1.9"), (5, "x"), (40, "0.9"), (-1, "")] {
         let _ = writeln!(
             out,
@@ -500,7 +589,10 @@ fn preform_and_material_dump() -> String {
         );
     }
     let _ = writeln!(out, "{}", ri_source_text(&current, &customs));
-    for index in -1..40 {
+    // One index before the list to one past its end: every built-in and both out-of-range
+    // sides, however long the catalogue grows.
+    let past_end = i32::try_from(builtin_preset_names().len()).expect("the preset list fits i32");
+    for index in -1..=past_end {
         let _ = write!(out, "{:?},", material_name_from_index(index));
     }
     for (preset, custom) in [(0, ""), (5, ""), (6, "50"), (6, "-3"), (9, "x"), (-2, "72")] {
@@ -525,7 +617,7 @@ fn material_search_dump() -> String {
             material_selection_for_accepted_suggestion("Sapphire", n_d, &MaterialSelection::none())
         );
     }
-    let asc = "GemCad 5.0\ng 96 0.0\ny 4 y\nI 1.54\na -41.000000 0.64991234 92 n 1 84\n";
+    let asc = crate::gui::batch::test_records::ASC_TEXT;
     match design_from_asc_text("pin.asc", asc, Some("1.25")) {
         Ok(loaded) => {
             let _ = writeln!(
@@ -545,4 +637,29 @@ fn material_search_dump() -> String {
     out
 }
 
-include!("identity_pins_continued.rs");
+/// The tier, preform, material and search form parsers keep their pinned output. A moved
+/// hash prints the dump it covers, with the prefix `PIN form parsing:`.
+#[test]
+fn form_parsing_is_pinned() {
+    let dumps = [
+        tier_form_dump(),
+        preform_and_material_dump(),
+        material_search_dump(),
+    ];
+    // The material dump lists every built-in by name and index, including the zoned Ametrine.
+    // The lists are sorted by name (`builtin_preset_names`, `design_material_options`), so
+    // every index names one material: a new built-in shifts the indices after it and moves the
+    // second hash. The search ranks the nearest material first. The tier form's `Err` rows
+    // print `FormError { field, message }`.
+    assert_pinned(
+        "form parsing",
+        &dumps,
+        &[
+            12_918_455_007_743_966_003,
+            5_782_335_196_571_693_413,
+            11_266_665_049_657_843_066,
+        ],
+    );
+}
+
+mod edit_sheet_retarget_optimize;

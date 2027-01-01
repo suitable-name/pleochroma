@@ -5,52 +5,46 @@
 //! [`WorkerHandler::handle`] with a `performance.now()` clock, and posts the reply, so
 //! the whole Worker behaviour is tested natively here.
 
-use std::{
-    cell::Cell,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use glam::Vec3;
 use pleochroma::{
-    color::metrics::{MetricsCache, SweepProgress},
-    geometry::{meet_solver::SolveProgress, tool::ToolPrimitive},
+    color::metrics::MetricsCache,
+    geometry::tool::ToolPrimitive,
     renderer::env_map::{EnvironmentMap, environment_from_hdr_bytes},
 };
-use pleochroma_cut_core::optimize::SearchStage;
-use pleochroma_editor::optimize_view::optimize_progress_status;
 
 use crate::{
     display::{DenoiseFrame, Denoiser, export_color_space, export_png},
     hdr::web_hdr_limits,
     protocol::{FromWorker, PROTOCOL_VERSION, PictureKind, ToWorker, WorkerRole},
-    render::{ChunkRange, trace_chunk_abortable},
+    render::{ChunkRange, ChunkTrace, trace_chunk_abortable},
     scene::{GeometrySceneSpec, OwnedScene, SceneSpec},
-    solve::{
-        DeepSolveParams, ProgressReport, SolveHooks, SolveRequest, SolveResponse,
-        deep_progress_status, design_from_toml, handle_solve_with, run_deep_solve,
-        run_metrics_with_geometry, run_metrics_with_map, sweep_fraction, sweep_status,
-    },
+    solve::{SolveRequest, SolveResponse, run_metrics_with_geometry, run_metrics_with_map},
 };
+
+use jobs::{CancelWatch, JobEnv, take_watch};
 
 mod effects;
 mod engine;
 #[cfg(test)]
 mod hdr_tests;
 #[cfg(test)]
+mod job_tests;
+mod jobs;
+mod optical;
+#[cfg(test)]
+mod optical_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tool_tests;
 
-/// How often a running search's progress reaches the page at most (a stage change is
-/// always reported): a search reports after every tier decision, far more often than a
-/// status line can be read.
-const PROGRESS_INTERVAL_MS: f64 = 200.0;
-
-/// How often a running search asks its cancel URL whether the page gave up: a probe is
-/// a synchronous request, far dearer than a tier decision.
+/// How often a running job asks its cancel URL whether the page gave up: a probe is a
+/// synchronous request, far dearer than a tier decision.
 pub const CANCEL_POLL_INTERVAL_MS: f64 = 100.0;
 
 /// What asking a job's cancel URL told the Worker (the answer of the browser's probe).
@@ -93,6 +87,10 @@ pub struct WorkerHandler {
     cancel_watch: Option<(u64, String)>,
     /// The current-view metrics cache: a pose it already holds is answered without evaluating.
     metrics_cache: Option<MetricsCache>,
+    /// The newest optical diagnostics serial requested or cancelled: an optical job runs
+    /// while this still equals its serial. A [`ToWorker::Cancel`] for `job_id` stores
+    /// `job_id + 1`, so it stops every optical job with a serial at or below `job_id`.
+    optical_serial: Arc<AtomicU64>,
 }
 
 impl WorkerHandler {
@@ -131,7 +129,8 @@ impl WorkerHandler {
 
     /// [`Self::handle`], with `emit` called for every intermediate message a long job
     /// posts before its reply: the [`FromWorker::Progress`] reports of an Optimize or
-    /// Retarget search, at most one per [`PROGRESS_INTERVAL_MS`]. The Worker entry point
+    /// Retarget search, a tilt sweep or another counted job, at most one per
+    /// [`jobs::PROGRESS_INTERVAL_MS`] and always on a stage change. The Worker entry point
     /// posts each one as it is emitted, so the page sees progress while the job runs.
     pub fn handle_streaming(
         &mut self,
@@ -145,11 +144,12 @@ impl WorkerHandler {
     /// [`Self::handle_streaming`], with `probe` answering, for the URL a
     /// [`ToWorker::WatchCancel`] named, whether the page has cancelled the job.
     ///
-    /// A running search polls it between tier decisions, and a chunk between its row
-    /// groups (at most once per [`CANCEL_POLL_INTERVAL_MS`]); [`CancelProbe::Revoked`]
-    /// stops the job, which then answers with its best result so far (a chunk:
-    /// [`FromWorker::ChunkAborted`]). The Worker entry point supplies the browser's probe
-    /// (a synchronous request to the `blob:` URL, which fails once the page revokes it).
+    /// A running job polls it from its progress hook (a search between tier decisions, a
+    /// sweep before an evaluation) and a chunk between its row groups (at most once per
+    /// [`CANCEL_POLL_INTERVAL_MS`]); [`CancelProbe::Revoked`] stops the job, which then
+    /// answers with its best result so far (a chunk: [`FromWorker::ChunkAborted`]). The
+    /// Worker entry point supplies the browser's probe (a synchronous request to the
+    /// `blob:` URL, which fails once the page revokes it).
     /// [`CancelProbe::Unavailable`] is not a cancel: the URL is given up on for the rest
     /// of the job, and only a [`ToWorker::Cancel`] can stop it.
     pub fn handle_probed(
@@ -172,6 +172,9 @@ impl WorkerHandler {
                 .or_else(|| self.set_scene(scene_id, &spec)),
             ToWorker::SetEngine { scene_id, engine } => self.set_engine(scene_id, engine),
             ToWorker::SetEffects { scene_id, effects } => self.set_effects(scene_id, effects),
+            message @ (ToWorker::OpticalTile { .. } | ToWorker::PatternStack { .. }) => {
+                self.optical_message(&message)
+            }
             ToWorker::SetGeometryScene {
                 scene_id,
                 spec,
@@ -181,16 +184,9 @@ impl WorkerHandler {
                 .err()
                 .map(|reply| *reply)
                 .or_else(|| self.set_geometry_scene(scene_id, spec, tools)),
-            ToWorker::HdrMap { id, bytes } => Some(
-                self.require_one_of(&[WorkerRole::Render, WorkerRole::Solve], "HdrMap")
-                    .err()
-                    .map_or_else(|| self.load_hdr(id, &bytes), |reply| *reply),
-            ),
+            ToWorker::HdrMap { id, bytes } => Some(self.hdr_reply(id, &bytes)),
             ToWorker::ClearHdr => {
-                self.hdr = None;
-                if self.scene.as_ref().is_some_and(|s| s.uses_hdr) {
-                    self.scene = None;
-                }
+                self.clear_hdr();
                 None
             }
             ToWorker::TraceChunk {
@@ -234,8 +230,7 @@ impl WorkerHandler {
                 |reply| *reply,
             )),
             ToWorker::Cancel { job_id } => {
-                self.cancel_mark
-                    .fetch_max(job_id.saturating_add(1), Ordering::Relaxed);
+                self.cancel(job_id);
                 None
             }
             ToWorker::WatchCancel { job_id, url } => {
@@ -258,6 +253,49 @@ impl WorkerHandler {
             ToWorker::GpuCompile { .. } => Some(self.gpu_only_reply("GpuCompile")),
             ToWorker::TraceFullPass { .. } => Some(self.gpu_only_reply("TraceFullPass")),
         }
+    }
+
+    /// The reply to a [`ToWorker::HdrMap`]: the role error when this Worker does not light
+    /// with the map (render or solve), else the load's reply.
+    fn hdr_reply(&mut self, id: u64, bytes: &[u8]) -> FromWorker {
+        self.require_one_of(&[WorkerRole::Render, WorkerRole::Solve], "HdrMap")
+            .err()
+            .map_or_else(|| self.load_hdr(id, bytes), |reply| *reply)
+    }
+
+    /// Drops the HDR map and a cached scene that was lit by it.
+    fn clear_hdr(&mut self) {
+        self.hdr = None;
+        if self.scene.as_ref().is_some_and(|s| s.uses_hdr) {
+            self.scene = None;
+        }
+    }
+
+    /// Whether solve job `job_id` would run as it stands: this is a solve Worker, no
+    /// [`ToWorker::Cancel`] has named the job, and a cancel URL watched for it answers
+    /// (`live`). The native Worker double asks this before it answers a job from its memory.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "native-host")))]
+    pub(crate) fn solve_job_runs_plainly(&self, job_id: u64, live: &dyn Fn(&str) -> bool) -> bool {
+        self.role == Some(WorkerRole::Solve)
+            && job_id >= self.cancel_mark.load(Ordering::Relaxed)
+            && self
+                .cancel_watch
+                .as_ref()
+                .is_none_or(|(watched, url)| *watched != job_id || live(url))
+    }
+
+    /// Takes the pending cancel URL, as a solve job that runs does.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "native-host")))]
+    pub(crate) fn drop_cancel_watch(&mut self) {
+        self.cancel_watch = None;
+    }
+
+    /// Raises the solve and optical cancel marks so jobs `job_id` and below stop.
+    fn cancel(&self, job_id: u64) {
+        self.cancel_mark
+            .fetch_max(job_id.saturating_add(1), Ordering::Relaxed);
+        self.optical_serial
+            .fetch_max(job_id.saturating_add(1), Ordering::Relaxed);
     }
 
     /// The reply to a GPU-only message (`what`) sent to this CPU Worker: the role error if
@@ -310,7 +348,7 @@ impl WorkerHandler {
         if job_id < self.cancel_mark.load(Ordering::Relaxed) {
             return FromWorker::SolveResult {
                 job_id,
-                response: SolveResponse::Cancelled,
+                response: Box::new(SolveResponse::Cancelled),
                 elapsed_ms: 0.0,
             };
         }
@@ -336,13 +374,20 @@ impl WorkerHandler {
             ),
             // Its own progress text and no fraction (see `deep_progress_status`).
             SolveRequest::DeepSolve { params } => {
-                run_deep_job(job_id, design_toml, params, start, &env)
+                jobs::run_deep_job(job_id, design_toml, params, start, &env)
             }
-            _ => run_solve_job(job_id, design_toml, request, start, &env),
+            // The figures jobs report no progress: the handler scores or traces on one
+            // worker under the hook's cancel flag.
+            SolveRequest::ScoreDesign { .. }
+            | SolveRequest::MeasureTableUp { .. }
+            | SolveRequest::MeasurePattern { .. } => {
+                jobs::run_solve_job(job_id, design_toml, request, start, &env)
+            }
+            _ => jobs::run_solve_job(job_id, design_toml, request, start, &env),
         };
         FromWorker::SolveResult {
             job_id,
-            response,
+            response: Box::new(response),
             elapsed_ms: (env.now_ms)() - start,
         }
     }
@@ -539,260 +584,50 @@ impl WorkerHandler {
         let start = now_ms();
         // The first look is one poll interval into the chunk: a short chunk never asks.
         let watch = CancelWatch::new(watch_url.as_deref(), probe, None).starting_at(start);
-        let Some(sums) =
-            trace_chunk_abortable(&cached.scene, range, &|| watch.cancelled_reading(now_ms))
-        else {
-            return FromWorker::ChunkAborted {
-                scene_id,
-                first_pixel: range.first_pixel,
-                sample_offset: range.sample_offset,
-            };
+        let (sums, lost) = match trace_chunk_abortable(&cached.scene, range, &|| {
+            watch.cancelled_reading(now_ms)
+        }) {
+            ChunkTrace::Traced(sums) => (sums, None),
+            ChunkTrace::Incomplete(sums, report) => (sums, Some(report)),
+            ChunkTrace::Aborted => {
+                return FromWorker::ChunkAborted {
+                    scene_id,
+                    first_pixel: range.first_pixel,
+                    sample_offset: range.sample_offset,
+                };
+            }
+            // The page shows the reason through its scene-error path; chunks of this scene
+            // are dropped from now on, never answered with an empty result.
+            ChunkTrace::Declined(decline) => {
+                return FromWorker::SceneError {
+                    scene_id,
+                    message: decline.to_string(),
+                };
+            }
         };
         let elapsed_ms = now_ms() - start;
-        FromWorker::ChunkResult {
-            scene_id,
-            first_pixel: range.first_pixel,
-            stride: range.stride,
-            sample_offset: range.sample_offset,
-            spp: range.spp,
-            sums: sums.into_iter().map(<[f32; 3]>::from).collect(),
-            elapsed_ms,
+        let sums: Vec<[f32; 3]> = sums.into_iter().map(<[f32; 3]>::from).collect();
+        match lost {
+            None => FromWorker::ChunkResult {
+                scene_id,
+                first_pixel: range.first_pixel,
+                stride: range.stride,
+                sample_offset: range.sample_offset,
+                spp: range.spp,
+                sums,
+                elapsed_ms,
+            },
+            Some(report) => FromWorker::ChunkResultIncomplete {
+                scene_id,
+                first_pixel: range.first_pixel,
+                stride: range.stride,
+                sample_offset: range.sample_offset,
+                spp: range.spp,
+                sums,
+                elapsed_ms,
+                pixels_failed: u32::try_from(report.pixel_count()).unwrap_or(u32::MAX),
+                solves_failed: report.solve_count(),
+            },
         }
     }
-}
-
-/// What a running job may call besides its own computation.
-struct JobEnv<'a> {
-    now_ms: &'a dyn Fn() -> f64,
-    emit: &'a dyn Fn(FromWorker),
-    /// The cancel URL the page named for this job, if any.
-    watch: Option<&'a str>,
-    /// Asks what the URL says.
-    probe: &'a dyn Fn(&str) -> CancelProbe,
-    /// The Worker's [`WorkerHandler::cancel_mark`].
-    mark: &'a AtomicU64,
-}
-
-/// The URL a [`ToWorker::WatchCancel`] named for `job_id`, consuming the pending one (a
-/// watch never outlives the next job, whichever job that is).
-fn take_watch(pending: &mut Option<(u64, String)>, job_id: u64) -> Option<String> {
-    pending
-        .take()
-        .and_then(|(watched, url)| (watched == job_id).then_some(url))
-}
-
-/// Throttled polling of a job's cancel URL, with the Worker's message-cancel mark as a
-/// second, cheaper source.
-///
-/// A small state machine: the URL is asked at most once per [`CANCEL_POLL_INTERVAL_MS`];
-/// [`CancelProbe::Live`] changes nothing, [`CancelProbe::Revoked`] is a cancel, and
-/// [`CancelProbe::Unavailable`] retires the URL for the rest of the job (the probe
-/// cannot run here, so asking again would only cost time) -- the watch then answers from
-/// the message mark alone.
-struct CancelWatch<'a> {
-    url: Option<&'a str>,
-    probe: &'a dyn Fn(&str) -> CancelProbe,
-    /// `(mark, job_id)`: the job is cancelled once `job_id < mark`.
-    message: Option<(&'a AtomicU64, u64)>,
-    last_ms: Cell<f64>,
-    /// `false` once the probe reported [`CancelProbe::Unavailable`].
-    probe_works: Cell<bool>,
-}
-
-impl<'a> CancelWatch<'a> {
-    fn new(
-        url: Option<&'a str>,
-        probe: &'a dyn Fn(&str) -> CancelProbe,
-        message: Option<(&'a AtomicU64, u64)>,
-    ) -> Self {
-        Self {
-            url,
-            probe,
-            message,
-            last_ms: Cell::new(f64::NEG_INFINITY),
-            probe_works: Cell::new(true),
-        }
-    }
-
-    /// Delays the first look at the URL to one poll interval after `start_ms`.
-    fn starting_at(self, start_ms: f64) -> Self {
-        self.last_ms.set(start_ms);
-        self
-    }
-
-    /// Whether a [`ToWorker::Cancel`] named the job.
-    fn cancelled_by_message(&self) -> bool {
-        self.message
-            .is_some_and(|(mark, job_id)| job_id < mark.load(Ordering::Relaxed))
-    }
-
-    /// Whether the job is cancelled, at time `now_ms`. Asks the URL at most once per
-    /// [`CANCEL_POLL_INTERVAL_MS`]; in between it answers `false` for the URL.
-    fn cancelled(&self, now_ms: f64) -> bool {
-        if self.cancelled_by_message() {
-            return true;
-        }
-        let Some(url) = self.url.filter(|_| self.probe_works.get()) else {
-            return false;
-        };
-        if now_ms - self.last_ms.get() < CANCEL_POLL_INTERVAL_MS {
-            return false;
-        }
-        self.last_ms.set(now_ms);
-        match (self.probe)(url) {
-            CancelProbe::Live => false,
-            CancelProbe::Revoked => true,
-            CancelProbe::Unavailable => {
-                self.probe_works.set(false);
-                false
-            }
-        }
-    }
-
-    /// [`Self::cancelled`] for a caller with no clock reading of its own: the clock is
-    /// read only when the URL could still be asked.
-    fn cancelled_reading(&self, clock: &dyn Fn() -> f64) -> bool {
-        if self.url.is_none() || !self.probe_works.get() {
-            return self.cancelled_by_message();
-        }
-        self.cancelled(clock())
-    }
-}
-
-/// Runs one Deep Solve job: the verified search with a progress hook that shows the phase
-/// and the elapsed time (throttled to [`PROGRESS_INTERVAL_MS`], no fraction). The hook also
-/// polls the job's cancel URL.
-fn run_deep_job(
-    job_id: u64,
-    design_toml: &str,
-    params: &DeepSolveParams,
-    start_ms: f64,
-    env: &JobEnv<'_>,
-) -> SolveResponse {
-    let JobEnv {
-        now_ms,
-        emit,
-        watch,
-        probe,
-        mark,
-    } = *env;
-    let design = match design_from_toml(design_toml) {
-        Ok(design) => design,
-        Err(message) => return SolveResponse::InvalidDesign { message },
-    };
-    let cancel = AtomicBool::new(false);
-    let watch = CancelWatch::new(watch, probe, Some((mark, job_id)));
-    let last_ms = Cell::new(f64::NEG_INFINITY);
-    let on_progress = |progress: SolveProgress| {
-        let now = now_ms();
-        if watch.cancelled(now) {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        if now - last_ms.get() < PROGRESS_INTERVAL_MS {
-            return;
-        }
-        last_ms.set(now);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "progress display value; f32 is plenty for seconds of elapsed time"
-        )]
-        let elapsed_secs = ((now - start_ms) / 1000.0) as f32;
-        emit(FromWorker::Progress {
-            job_id,
-            message: deep_progress_status(progress, elapsed_secs),
-            fraction: None,
-        });
-    };
-    run_deep_solve(&design, params, &cancel, &on_progress)
-}
-
-/// Runs one solve job, turning its search progress into throttled
-/// [`FromWorker::Progress`] messages through `env.emit`, and stopping the search when
-/// the job's cancel URL says the page gave up.
-fn run_solve_job(
-    job_id: u64,
-    design_toml: &str,
-    request: &SolveRequest,
-    start_ms: f64,
-    env: &JobEnv<'_>,
-) -> SolveResponse {
-    let JobEnv {
-        now_ms,
-        emit,
-        watch,
-        probe,
-        mark,
-    } = *env;
-    let last_ms = Cell::new(f64::NEG_INFINITY);
-    let last_stage = Cell::new(None::<SearchStage>);
-    // Set by the progress hooks below, which the search calls between tier decisions.
-    let cancel = AtomicBool::new(false);
-    let watch = CancelWatch::new(watch, probe, Some((mark, job_id)));
-    let on_progress = |report: ProgressReport| {
-        let now = now_ms();
-        if watch.cancelled(now) {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        let stage_changed = last_stage.get() != Some(report.stage);
-        if !stage_changed && now - last_ms.get() < PROGRESS_INTERVAL_MS {
-            return;
-        }
-        last_ms.set(now);
-        last_stage.set(Some(report.stage));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "progress display value; f32 is plenty for seconds of elapsed time"
-        )]
-        let elapsed_secs = ((now - start_ms) / 1000.0) as f32;
-        let counting = matches!(
-            report.stage,
-            SearchStage::Screening
-                | SearchStage::Rows
-                | SearchStage::Coordinate
-                | SearchStage::Polish
-        );
-        let fraction = (counting && report.max_evaluations > 0)
-            .then(|| (report.evaluations as f32 / report.max_evaluations as f32).clamp(0.0, 1.0));
-        emit(FromWorker::Progress {
-            job_id,
-            message: optimize_progress_status(
-                report.stage,
-                report.evaluations,
-                report.max_evaluations,
-                // The web runs one start (no `on_start` report to show).
-                None,
-                elapsed_secs,
-            ),
-            fraction,
-        });
-    };
-    // A tilt sweep reports before every evaluation, so it uses the same throttle and cancel
-    // poll as a search's progress hook.
-    let last_axis = Cell::new(None::<usize>);
-    let on_sweep = |progress: SweepProgress| {
-        let now = now_ms();
-        if watch.cancelled(now) {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        let axis_changed = last_axis.get() != Some(progress.axis);
-        if !axis_changed && now - last_ms.get() < PROGRESS_INTERVAL_MS {
-            return;
-        }
-        last_ms.set(now);
-        last_axis.set(Some(progress.axis));
-        emit(FromWorker::Progress {
-            job_id,
-            message: sweep_status(progress),
-            fraction: Some(sweep_fraction(progress)),
-        });
-    };
-    handle_solve_with(
-        design_toml,
-        request,
-        &SolveHooks {
-            cancel: &cancel,
-            on_progress: &on_progress,
-            on_sweep: &on_sweep,
-        },
-    )
 }

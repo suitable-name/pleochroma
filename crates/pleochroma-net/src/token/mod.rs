@@ -148,10 +148,7 @@ pub fn decode(s: &str) -> Result<EnrollToken, TokenError> {
 
     // Every transient copy of the secret (the cleaned symbols, the decoded payload) is
     // zeroized on drop, like the returned `EnrollToken::secret`.
-    // The capacity is reserved up front so the string never reallocates, which would leave
-    // earlier copies of the symbols in freed memory.
-    let mut symbols: Zeroizing<String> = Zeroizing::new(String::with_capacity(rest.len()));
-    symbols.extend(rest.chars().filter(|c| *c != '-' && !c.is_whitespace()));
+    let symbols = clean_symbols(rest);
     let payload = base32_decode(&symbols)?;
 
     let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
@@ -163,6 +160,15 @@ pub fn decode(s: &str) -> Result<EnrollToken, TokenError> {
         secret,
         ca_fingerprint,
     })
+}
+
+/// The symbols of `rest` without hyphens and whitespace, in a string that wipes on drop. The
+/// capacity is reserved up front so the string never reallocates, which would leave earlier
+/// copies of the symbols in freed memory.
+fn clean_symbols(rest: &str) -> Zeroizing<String> {
+    let mut symbols = Zeroizing::new(String::with_capacity(rest.len()));
+    symbols.extend(rest.chars().filter(|c| *c != '-' && !c.is_whitespace()));
+    symbols
 }
 
 /// Encodes `data` as Crockford Base32 symbols, 5 bits per symbol, most-significant-bit
@@ -352,6 +358,31 @@ mod tests {
         assert_ne!(
             *decoded.secret, secret,
             "flipping a payload character must change the decoded bytes"
+        );
+    }
+
+    /// the cleaned symbols of a token are built in one allocation sized for the whole
+    /// input, so no earlier copy of the token symbols is left unwiped in freed memory. A
+    /// string grown from empty would end with a different capacity.
+    #[test]
+    fn the_cleaned_token_symbols_never_reallocate() {
+        let encoded = encode(&sample_secret(), &sample_fingerprint());
+        let rest = &encoded[TOKEN_PREFIX.len() + 1..];
+        assert!(rest.contains('-'), "the input must lose characters");
+        let symbols = clean_symbols(rest);
+        assert!(!symbols.contains('-'));
+        assert_eq!(symbols.capacity(), rest.len());
+        assert_eq!(decode(&encoded).unwrap().secret.len(), SECRET_LEN);
+    }
+
+    /// a bad character is reported without a payload, so the error value holds no
+    /// character of the secret.
+    #[test]
+    fn an_invalid_character_error_holds_no_part_of_the_token() {
+        assert_eq!(
+            std::mem::size_of::<TokenError>(),
+            1,
+            "a fieldless error is one byte; a payload would make it larger"
         );
     }
 }

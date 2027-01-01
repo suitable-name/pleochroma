@@ -1,7 +1,7 @@
 import { Theme } from "../../theme.slint";
-import { EditorModel } from "../../models/editor.slint";
+import { EditorModel, SolverState } from "../../models/editor.slint";
 import { VerdictModel } from "../../models/verdict.slint";
-import { KitButton, KitGlass, KitIcon, KitIconButton, KitIcons } from "../kit/kit.slint";
+import { DesignBanner } from "design_banner.slint";
 
 // The one banner of the viewport for a Problem of the design ("the solid is open", "67 % of the
 // light is lost"), top centre under the toolbar. It says in words what is wrong and holds its
@@ -10,96 +10,39 @@ import { KitButton, KitGlass, KitIcon, KitIconButton, KitIcons } from "../kit/ki
 // whose banner was hidden.
 //
 // The words come from the first Problem reason of `VerdictModel` (`reasons` are worst first), else
-// from the solve's own message (`EditorModel.status_text`). The toolbar never changes shape for it:
-// the banner floats and the host moves the rows below it down by `banner_height`.
+// from the solve's own message (`EditorModel.status_text`). The toolbar never changes shape for it.
+// The banner stands in the column of `DesignBanners`, which tells the host how much room it takes
+// (`room`).
 export global ProblemBannerState {
     // Shown while the solve failed (the solid cannot be built) or the verdict has a Problem. A
     // verdict marked out of date (an Undo or an edit since it was worked out) no longer describes
     // the design, so it does not hold the banner up; the next verdict brings it back if it still
     // applies. The cross hides it for the problem it shows (`VerdictModel.problem_banner_hidden`):
     // a cutter who knows about a dark stone works on without the banner over the picture.
-    out property <bool> shown: EditorModel.enabled && !EditorModel.solve_running && !VerdictModel.problem_banner_hidden && (EditorModel.solve_state == "failed" || (VerdictModel.level == 2 && !VerdictModel.stale));
+    out property <bool> shown: EditorModel.enabled && !EditorModel.solve_running && !VerdictModel.problem_banner_hidden && (EditorModel.solve_state == SolverState.failed || (VerdictModel.level == 2 && !VerdictModel.stale));
+    // Whether the words and the tier come from the verdict's first Problem. Not from one the design
+    // has outgrown, nor over a fresh solve failure: an old reason (and its tier row) would then
+    // describe a design that is no longer on screen.
+    out property <bool> from_verdict: VerdictModel.reasons.length > 0 && VerdictModel.reasons[0].level >= 2
+        && !VerdictModel.stale && EditorModel.solve_state != SolverState.failed;
     // The tier row the first Problem reason is about, or -1.
-    out property <int> tier: VerdictModel.reasons.length > 0 && VerdictModel.reasons[0].level >= 2 ? VerdictModel.reasons[0].tier : -1;
-    out property <string> words: VerdictModel.reasons.length > 0 && VerdictModel.reasons[0].level >= 2 ? VerdictModel.reasons[0].text : EditorModel.status_text;
-    out property <length> banner_height: 52px;
+    out property <int> tier: from_verdict ? VerdictModel.reasons[0].tier : -1;
+    out property <string> words: from_verdict ? VerdictModel.reasons[0].text : EditorModel.status_text;
 }
 
-// One line while the message and the buttons fit side by side in `room` (measured: a hidden `Text`
-// with the message's font gives its one-line width, the buttons' own layout gives theirs); otherwise
-// the message takes the full width and wraps, and the buttons sit under it at the right. The banner
-// states its own width and height, so the column that holds it grows with it.
-export component EditProblemBanner inherits KitGlass {
-    // The room the banner has (the viewport's width less its margins).
-    in property <length> room: 760px;
-
-    property <int> tier: ProblemBannerState.tier;
-    property <string> tier_name: root.tier >= 0 && root.tier < EditorModel.tiers.length && EditorModel.tiers[root.tier].name != "" ? EditorModel.tiers[root.tier].name : "Tier";
-    // The message on one line, and the buttons' row.
-    property <length> msg_w: measure.preferred-width;
-    property <length> acts_w: acts.preferred-width;
-    // Icon column 12 + 16 + 10, the message, 10, the buttons, 6 at the right.
-    property <length> inline_w: 12px + 16px + 10px + root.msg_w + 10px + root.acts_w + 6px;
-    property <bool> inline: root.inline_w <= root.room;
-
-    width: root.inline ? root.inline_w : root.room;
-    height: root.inline ? 44px : 8px + msg.preferred-height + 8px + 28px + 6px;
+// The banner itself: the words and the tier of the first Problem.
+export component EditProblemBanner inherits DesignBanner {
     background: Theme.danger-surface;
     border-color: Theme.danger-border;
-    accessible-role: AccessibleRole.groupbox;
-    accessible-label: "Problem with the solid";
-    accessible-description: ProblemBannerState.words;
-
-    measure := Text {
-        visible: false;
-        accessible-role: none;
-        text: ProblemBannerState.words;
-        font-size: 12px;
-    }
-    KitIcon {
-        x: 12px;
-        y: root.inline ? 14px : 10px;
-        d: KitIcons.warn;
-        size: 16px;
-        ink: Theme.danger;
-    }
-    msg := Text {
-        x: 38px;
-        y: root.inline ? 0px : 8px;
-        width: root.inline ? root.msg_w : root.width - 38px - 12px;
-        height: root.inline ? 44px : self.preferred-height;
-        text: ProblemBannerState.words;
-        font-size: 12px;
-        color: Theme.text-primary;
-        vertical-alignment: root.inline ? center : top;
-        wrap: root.inline ? TextWrap.no-wrap : TextWrap.word-wrap;
-    }
-    acts := HorizontalLayout {
-        x: max(6px, root.width - 6px - root.acts_w);
-        y: root.inline ? 8px : root.height - 34px;
-        height: 28px;
-        spacing: 10px;
-        if root.tier >= 0: KitButton {
-            text: "Select " + root.tier_name;
-            h: 28px;
-            hint: "Select the tier this problem is about, in the tier list.";
-            clicked => { EditorModel.selected_tier_index = root.tier; }
-        }
-        KitButton {
-            text: "Undo Last Change";
-            kind: 1;
-            h: 28px;
-            enabled: EditorModel.can_undo;
-            hint: "Take back the last edit, which may be the one that caused this. Ctrl+Z does the same.";
-            clicked => { EditorModel.undo(); }
-        }
-        KitIconButton {
-            d: KitIcons.close;
-            label: "Hide This Message";
-            hint: "Hide this message. The verdict in the status strip keeps showing the problem, and the message comes back for a different problem.";
-            size: 28px;
-            icon_size: 14px;
-            clicked => { VerdictModel.problem_banner_dismiss(); }
-        }
-    }
+    name: "Problem with the solid";
+    words: ProblemBannerState.words;
+    ink: Theme.danger;
+    tier: ProblemBannerState.tier;
+    tier_name: root.tier >= 0 && root.tier < EditorModel.tiers.length && EditorModel.tiers[root.tier].name != "" ? EditorModel.tiers[root.tier].name : "Tier";
+    select_hint: "Select the tier this problem is about, in the tier table.";
+    undo_text: "Undo Last Change";
+    undo_hint: "Take back the last edit, which may be the one that caused this. Ctrl+Z does the same.";
+    close_label: "Hide This Message";
+    close_hint: "Hide this message. The verdict in the status strip keeps showing the problem, and the message comes back for a different problem.";
+    closed => { VerdictModel.problem_banner_dismiss(); }
 }

@@ -43,20 +43,18 @@
 use crate::{
     geometry::{
         plane::GpuFacetPlane,
-        tool::{StoneGeometry, ToolPrimitive},
+        tool::{PreparedTools, StoneGeometry},
     },
-    optics::raytracer::{
-        Camera, HitRecord, Ray, build_plane_soa, intersect_stone::intersect_stone_soa,
-    },
+    optics::raytracer::{Camera, build_plane_soa, intersect_stone::intersect_stone_soa},
+    renderer::frame_scene::frame_pixel_count,
+    share_out::share_out,
     simd::PlanesSoA32,
 };
+use cancel::CancelSource;
 use glam::Vec3;
-use std::{
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread,
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// One pixel-per-camera-ray depth/normal/facet-id capture.
@@ -82,7 +80,7 @@ impl GuideBuffers {
     #[must_use]
     pub fn miss(width: u32, height: u32) -> Self {
         // An overflowing pixel count (only possible where `usize` is 32 bits) is empty.
-        let pixel_count = (width as usize).checked_mul(height as usize).unwrap_or(0);
+        let pixel_count = frame_pixel_count(width, height);
         Self {
             depth: vec![1.0e6; pixel_count],
             normal: vec![Vec3::ZERO; pixel_count],
@@ -223,13 +221,14 @@ pub fn generate_guide_buffers_cancellable_geom_single_thread(
     n_d: f32,
     cancel: &AtomicBool,
 ) -> Option<GuideBuffers> {
+    let tools = PreparedTools::new(geom.tools);
     generate_with_threads(
         GuideJob {
             width,
             height,
             camera,
             planes: geom.planes,
-            tools: geom.tools,
+            tools: &tools,
             n_d,
             cancel,
         },
@@ -305,16 +304,17 @@ pub fn generate_guide_buffers_cancellable_geom_with_index(
     n_d: f32,
     cancel: &AtomicBool,
 ) -> Option<GuideBuffers> {
+    let tools = PreparedTools::new(geom.tools);
     let job = GuideJob {
         width,
         height,
         camera,
         planes: geom.planes,
-        tools: geom.tools,
+        tools: &tools,
         n_d,
         cancel,
     };
-    generate_with_threads(job, auto_thread_count())
+    generate_with_threads(job, auto_thread_count(0))
 }
 
 /// [`generate_guide_buffers_cancellable`] writing into caller-owned buffers.
@@ -387,29 +387,72 @@ pub fn generate_guide_buffers_into_geom_with_index(
     cancel: &AtomicBool,
     out: &mut GuideBuffers,
 ) -> bool {
+    generate_guide_buffers_into_geom_threads(
+        width,
+        height,
+        camera,
+        geom,
+        GuideRun {
+            n_d,
+            threads: 0,
+            cancel,
+        },
+        out,
+    )
+}
+
+/// What one guide prepass is told besides the picture and the stone: the path-signature index,
+/// the thread count and the cancel flag.
+#[derive(Clone, Copy)]
+pub struct GuideRun<'a> {
+    /// The index of the path signature (`0.0` for none), as in
+    /// [`generate_guide_buffers_with_index`].
+    pub n_d: f32,
+    /// Threads the rows are split across; `0` means the machine's count, as
+    /// [`effective_thread_count`](crate::renderer::tonemap::effective_thread_count) resolves it.
+    pub threads: usize,
+    /// Stops the prepass between rows.
+    pub cancel: &'a AtomicBool,
+}
+
+/// [`generate_guide_buffers_into_geom_with_index`] with the thread count in `run`.
+///
+/// A live view that shares the machine with the tracer passes its share here. The buffers are
+/// bit-identical for every count: each row is a pure function of its own rays.
+#[must_use]
+pub fn generate_guide_buffers_into_geom_threads(
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    geom: StoneGeometry<'_>,
+    run: GuideRun<'_>,
+    out: &mut GuideBuffers,
+) -> bool {
+    let tools = PreparedTools::new(geom.tools);
     let job = GuideJob {
         width,
         height,
         camera,
         planes: geom.planes,
-        tools: geom.tools,
-        n_d,
-        cancel,
+        tools: &tools,
+        n_d: run.n_d,
+        cancel: run.cancel,
     };
-    fill_with_threads(job, auto_thread_count(), out)
+    fill_with_threads(job, auto_thread_count(run.threads), out)
 }
 
-/// The thread count [`generate_guide_buffers_cancellable`] splits its rows across.
+/// The thread count the prepass splits its rows across for a request of `requested` threads
+/// (`0` = the machine's count).
 // wasm32 cannot spawn threads (`std::thread::Scope::spawn` panics), so this is pinned to 1.
 // That makes `generate_with_threads` take its inline path and never reach `thread::scope`.
 #[cfg(target_arch = "wasm32")]
-const fn auto_thread_count() -> usize {
+const fn auto_thread_count(_requested: usize) -> usize {
     1
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn auto_thread_count() -> usize {
-    crate::renderer::tonemap::effective_thread_count(0)
+fn auto_thread_count(requested: usize) -> usize {
+    crate::renderer::tonemap::effective_thread_count(requested)
 }
 
 /// The per-call inputs every row of the prepass shares, bundled so the row worker
@@ -420,11 +463,12 @@ struct GuideJob<'a> {
     height: u32,
     camera: &'a Camera,
     planes: &'a [GpuFacetPlane],
-    /// Tools subtracted from the polyhedron `planes` define; empty for a planar stone.
-    tools: &'a [ToolPrimitive],
+    /// Tools subtracted from the polyhedron `planes` define, prepared once per call; empty
+    /// for a planar stone.
+    tools: &'a PreparedTools,
     /// Reference refractive index of the path signature; `<= 1.0` disables it.
     n_d: f32,
-    cancel: &'a AtomicBool,
+    cancel: &'a dyn CancelSource,
 }
 
 /// [`generate_guide_buffers_cancellable`] with an explicit thread count (`0` is treated
@@ -455,7 +499,7 @@ fn fill_with_threads(job: GuideJob<'_>, num_threads: usize, out: &mut GuideBuffe
         ..
     } = job;
     // An overflowing pixel count (only possible where `usize` is 32 bits) is an empty image.
-    let pixel_count = (width as usize).checked_mul(height as usize).unwrap_or(0);
+    let pixel_count = frame_pixel_count(width, height);
     if pixel_count == 0 {
         out.depth.clear();
         out.normal.clear();
@@ -463,7 +507,7 @@ fn fill_with_threads(job: GuideJob<'_>, num_threads: usize, out: &mut GuideBuffe
         out.path_sig.clear();
         return true;
     }
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return false;
     }
 
@@ -478,10 +522,7 @@ fn fill_with_threads(job: GuideJob<'_>, num_threads: usize, out: &mut GuideBuffe
     let soa = &soa;
     // A thread is worth spawning only for a few thousand pixels; the output does not depend
     // on the count, so a small image runs inline.
-    let threads = num_threads
-        .max(1)
-        .min(height as usize)
-        .min((pixel_count / MIN_PIXELS_PER_THREAD).max(1));
+    let threads = scoped_thread_count(num_threads, height as usize, pixel_count);
 
     if threads <= 1 {
         fill_rows(
@@ -497,16 +538,25 @@ fn fill_with_threads(job: GuideJob<'_>, num_threads: usize, out: &mut GuideBuffe
         fill_rows_dynamic(job, soa, threads, out);
     }
 
-    !cancel.load(Ordering::Relaxed)
+    !cancel.is_cancelled()
 }
 
 /// Fewest pixels a scoped thread of the prepass is given.
 const MIN_PIXELS_PER_THREAD: usize = 4096;
 
+/// How many threads the prepass uses, the calling one among them: at most `requested`, one per row, and one per
+/// [`MIN_PIXELS_PER_THREAD`] pixels. `1` means inline, nothing spawned.
+fn scoped_thread_count(requested: usize, rows: usize, pixel_count: usize) -> usize {
+    requested
+        .max(1)
+        .min(rows)
+        .min((pixel_count / MIN_PIXELS_PER_THREAD).max(1))
+}
+
 /// One image row's four output slices, as handed to a worker by [`fill_rows_dynamic`].
 type GuideRowSlices<'a> = (&'a mut [f32], &'a mut [Vec3], &'a mut [i32], &'a mut [u32]);
 
-/// Fills every row of `out` on `threads` scoped threads. Each thread claims rows one at a
+/// Fills every row of `out` on `threads` threads, the calling one among them. Each claims rows one at a
 /// time from an atomic counter. Rows cost very different amounts (a miss is one failed
 /// intersection, a gem row with the signature up to four), so fixed bands would leave the
 /// thread holding the stone's centre running long. Every row lands in its own slice, so
@@ -524,138 +574,35 @@ fn fill_rows_dynamic(job: GuideJob<'_>, soa: &PlanesSoA32, threads: usize, out: 
     let row_count = rows.len();
     let rows = Mutex::new(rows);
     let next_row = AtomicUsize::new(0);
-    thread::scope(|s| {
-        for _ in 0..threads {
-            let (rows, next_row) = (&rows, &next_row);
-            s.spawn(move || {
-                loop {
-                    let y = next_row.fetch_add(1, Ordering::Relaxed);
-                    if y >= row_count || job.cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    // The lock is held only to take the row's slices out, never while
-                    // tracing it.
-                    let claimed = rows
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)[y]
-                        .take();
-                    // `fetch_add` hands each index out once, so `None` cannot happen.
-                    let Some((depth, normal, facet, sig)) = claimed else {
-                        break;
-                    };
-                    fill_rows(job, soa, y, depth, normal, facet, sig);
-                }
-            });
+    #[cfg(test)]
+    let audit = super::thread_audit::WorkAudit::active(super::thread_audit::Stage::Guide);
+    // An item is the number of a worker: one that starts late finds nothing left and ends.
+    share_out((0..threads).collect(), |_: usize| {
+        // The calling thread may hold the audit already.
+        #[cfg(test)]
+        let _audit = audit
+            .as_ref()
+            .filter(|_| {
+                super::thread_audit::WorkAudit::active(super::thread_audit::Stage::Guide).is_none()
+            })
+            .map(super::thread_audit::WorkAudit::install);
+        loop {
+            let y = next_row.fetch_add(1, Ordering::Relaxed);
+            if y >= row_count || job.cancel.is_cancelled() {
+                break;
+            }
+            // The lock is held only to take the row's slices out, never while tracing it.
+            let claimed = rows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)[y]
+                .take();
+            // `fetch_add` hands each index out once, so `None` cannot happen.
+            let Some((depth, normal, facet, sig)) = claimed else {
+                break;
+            };
+            fill_rows(job, soa, y, depth, normal, facet, sig);
         }
     });
-}
-
-/// Interior hits the path signature follows after the entry refraction.
-pub const SIGNATURE_BOUNCES: usize = 3;
-/// Set on the facet word of the interior hit the ray leaves the stone through.
-///
-/// Facet ids must stay below 0x7FFF: `0x7FFF | SIG_EXIT_BIT` would equal [`SIG_ESCAPE`].
-const SIG_EXIT_BIT: u32 = 0x8000;
-/// Facet word of a ray that leaves the stone without meeting another facet.
-const SIG_ESCAPE: u32 = 0xFFFF;
-/// Offset along the new direction before the next interior intersection: the tracer's own
-/// self-hit epsilon (`transport::bounce`).
-const SIG_SELF_HIT_EPS: f32 = 1.0e-4;
-
-/// One FNV-1a round over the four little-endian bytes of `word`.
-#[inline]
-const fn fnv_mix(mut hash: u32, word: u32) -> u32 {
-    let mut shift = 0;
-    while shift < 32 {
-        hash ^= (word >> shift) & 0xFF;
-        hash = hash.wrapping_mul(0x0100_0193);
-        shift += 8;
-    }
-    hash
-}
-
-/// Plain `x*x + y*y + z*z` dot product (no fused multiply-add).
-#[inline]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "a fused multiply-add rounds once where wasm32 rounds twice, so x86 and wasm \
-              would hash different signatures for the same pixel"
-)]
-fn dot3(a: Vec3, b: Vec3) -> f32 {
-    a.x * b.x + a.y * b.y + a.z * b.z
-}
-
-/// Normalises `v` with plain operations, or returns it unchanged when it has no length.
-#[inline]
-fn unit(v: Vec3) -> Vec3 {
-    let len = dot3(v, v).sqrt();
-    if len > 0.0 { v / len } else { v }
-}
-
-/// The path signature of the centre ray whose first hit is `first`, or `0` when `n_d <= 1`.
-///
-/// Refracts into the stone at index `n_d` (Snell, ordinary ray), then follows up to
-/// [`SIGNATURE_BOUNCES`] interior hits: total internal reflection continues the walk, the
-/// first hit that transmits ends it with [`SIG_EXIT_BIT`] set, a ray that finds no further
-/// facet ends it with [`SIG_ESCAPE`]. The facet words are folded with FNV-1a, so two pixels
-/// share a signature exactly when their rays met the same facets in the same order. Plain
-/// `f32` operations only (see the module docs).
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the Snell and reflection arithmetic must stay unfused: an FMA would change \
-              the refracted direction in the last bit and so the facet hash on x86 vs wasm32"
-)]
-fn path_signature(
-    ray: Ray,
-    first: &HitRecord,
-    soa: &PlanesSoA32,
-    tools: &[ToolPrimitive],
-    n_d: f32,
-) -> u32 {
-    if n_d.is_nan() || n_d <= 1.0 {
-        return 0;
-    }
-    let mut hash = fnv_mix(
-        0x811c_9dc5,
-        u32::try_from(first.facet_idx).expect("the facet index fits u32"),
-    );
-
-    // Entry refraction, air -> stone.
-    let incident = unit(ray.dir);
-    let cos_i = (-dot3(incident, first.normal)).max(0.0);
-    let eta = 1.0 / n_d;
-    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
-    if k <= 0.0 {
-        return fnv_mix(hash, SIG_ESCAPE).max(1);
-    }
-    let mut dir = unit(incident * eta + first.normal * (eta * cos_i - k.sqrt()));
-    let mut origin = ray.origin + ray.dir * first.t;
-
-    for _ in 0..SIGNATURE_BOUNCES {
-        let probe = Ray {
-            origin: origin + dir * SIG_SELF_HIT_EPS,
-            dir,
-        };
-        let Some(hit) = intersect_stone_soa(probe, soa, soa.len(), tools) else {
-            hash = fnv_mix(hash, SIG_ESCAPE);
-            break;
-        };
-        origin = probe.origin + dir * hit.t;
-        debug_assert!(hit.facet_idx < 0x7FFF, "facet word is 15 bits");
-        let facet = u32::try_from(hit.facet_idx & 0x7FFF).expect("masked to 15 bits");
-        let cos_t = dot3(dir, hit.normal);
-        let sin_sq = n_d * n_d * (1.0 - cos_t * cos_t);
-        if sin_sq > 1.0 {
-            // Total internal reflection: the walk continues along the mirrored direction.
-            hash = fnv_mix(hash, facet);
-            dir = unit(dir - hit.normal * (2.0 * cos_t));
-        } else {
-            hash = fnv_mix(hash, facet | SIG_EXIT_BIT);
-            break;
-        }
-    }
-    // `0` is reserved for "no signature".
-    hash.max(1)
 }
 
 /// Fills the whole rows `depth`/`normal`/`facet_id`/`path_sig` hold (each a multiple of
@@ -676,8 +623,10 @@ fn fill_rows(
         .zip(normal.chunks_mut(width))
         .zip(facet_id.chunks_mut(width))
         .zip(path_sig.chunks_mut(width));
+    #[cfg(test)]
+    let audit = super::thread_audit::WorkAudit::active(super::thread_audit::Stage::Guide);
     for (local_y, (((depth_row, normal_row), facet_row), sig_row)) in rows.enumerate() {
-        if job.cancel.load(Ordering::Relaxed) {
+        if job.cancel.is_cancelled() {
             return;
         }
         let y = start_y + local_y;
@@ -712,55 +661,24 @@ fn fill_rows(
             });
             *sig_out = hit.map_or(0, |h| path_signature(ray, &h, soa, job.tools, job.n_d));
         }
+        #[cfg(test)]
+        if let Some(audit) = &audit {
+            audit.completed(0, y..y + 1);
+        }
     }
 }
 
+mod cancel;
+mod signature;
+
+pub use signature::SIGNATURE_BOUNCES;
+use signature::path_signature;
+#[cfg(test)]
+use signature::{SIG_EXIT_BIT, fnv_mix};
+
+#[cfg(test)]
+mod cancel_tests;
+#[cfg(test)]
+mod single_thread_cancel_tests;
 #[cfg(test)]
 mod tests;
-
-/// Tests of the cancellable single-thread prepass.
-#[cfg(test)]
-mod single_thread_cancel_tests {
-    use super::*;
-    use crate::geometry::cuts::StandardGemCuts;
-
-    /// Uncancelled, the cancellable single-thread prepass is the plain single-thread one,
-    /// bit for bit (path signature included).
-    #[test]
-    fn cancellable_single_thread_matches_plain_single_thread() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
-        let geom = StoneGeometry::planes_only(&planes);
-        let plain = generate_guide_buffers_geom_single_thread(16, 12, &camera, geom, 2.42);
-        let cancellable = generate_guide_buffers_cancellable_geom_single_thread(
-            16,
-            12,
-            &camera,
-            geom,
-            2.42,
-            &AtomicBool::new(false),
-        )
-        .expect("an unset flag never cancels");
-        assert_eq!(plain.depth, cancellable.depth);
-        assert_eq!(plain.normal, cancellable.normal);
-        assert_eq!(plain.facet_id, cancellable.facet_id);
-        assert_eq!(plain.path_sig, cancellable.path_sig);
-        assert!(plain.path_sig.iter().any(|&sig| sig != 0));
-    }
-
-    /// A flag raised before the call yields `None`.
-    #[test]
-    fn a_raised_flag_cancels_single_thread_generation() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
-        let cancelled = generate_guide_buffers_cancellable_geom_single_thread(
-            16,
-            12,
-            &camera,
-            StoneGeometry::planes_only(&planes),
-            2.42,
-            &AtomicBool::new(true),
-        );
-        assert!(cancelled.is_none());
-    }
-}

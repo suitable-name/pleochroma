@@ -1,13 +1,15 @@
 import { Theme } from "../../theme.slint";
 import { RoughPlanModel, RoughFinding } from "../../models/rough_plan.slint";
 import { KitIcon, KitIcons, KitIconButton, KitButton, KitCombo, KitCaption } from "../kit/kit.slint";
-import { RoughUi } from "state.slint";
+import { KitMenu, KitMenuItem } from "@pleochroma-kit/components/kit/menu.slint";
+import { PopupPlace } from "../../models/popup_place.slint";
 import { LinkText, FillBar } from "parts.slint";
-import { WrapText } from "fields.slint";
+import { WrapText } from "../kit/kit.slint";
 
 // The scan card of step 1: the file, what the import counted, a "..." menu, the bounding box and
 // the file units. The units can be changed after the import: Rust reads the same file again in
-// the new unit (`rescan_units`). While the file is read the card shows the progress instead.
+// the new unit (`rescan_units`) while it has the file. While the file is read the card shows the
+// progress instead.
 export component ScanCard inherits Rectangle {
     property <bool> editable: !RoughPlanModel.running && !RoughPlanModel.mesh_busy;
     property <bool> has_scan: RoughPlanModel.scan_verdict >= 0;
@@ -49,9 +51,9 @@ export component ScanCard inherits Rectangle {
                         x: 0px;
                         width: parent.width;
                         height: parent.height;
-                        text: root.has_scan && RoughPlanModel.scan_file != "" ? RoughPlanModel.scan_file
-                            : (RoughPlanModel.mesh_busy ? "Reading the scan\u{2026}"
-                                : (root.has_scan ? "Scan saved with the plan" : "No scan chosen yet"));
+                        text: RoughPlanModel.scan_file != "" ? RoughPlanModel.scan_file
+                            : (RoughPlanModel.scan_reading ? "Reading the scan..."
+                                : (RoughPlanModel.base_kind == 3 ? "Scan saved with the plan" : "No scan chosen yet"));
                         font-size: 13px;
                         font-weight: 600;
                         color: Theme.text-primary;
@@ -66,7 +68,7 @@ export component ScanCard inherits Rectangle {
                         width: parent.width;
                         height: parent.height;
                         text: RoughPlanModel.mesh_busy ? RoughPlanModel.mesh_busy_text
-                            : (root.has_scan ? RoughPlanModel.scan_stats : "Choose an OBJ, STL or PLY file.");
+                            : (RoughPlanModel.base_kind == 3 ? RoughPlanModel.scan_stats : "Choose an OBJ, STL or PLY file.");
                         font-size: 11px;
                         color: Theme.text-secondary;
                         vertical-alignment: center;
@@ -76,20 +78,48 @@ export component ScanCard inherits Rectangle {
             }
             if root.has_scan: VerticalLayout {
                 alignment: center;
-                KitIconButton {
-                    d: KitIcons.more;
-                    size: 28px;
-                    stroke: 2.6px;
-                    label: "Scan Menu";
-                    hint: "Replace the scan with another file, or read this file again.";
-                    enabled: root.editable;
-                    clicked => {
-                        RoughUi.menu_kind = 2;
-                        RoughUi.menu_row = -1;
-                        RoughUi.menu_group = -1;
-                        RoughUi.menu_right = true;
-                        RoughUi.menu_x = self.absolute-position.x + self.width;
-                        RoughUi.menu_y = self.absolute-position.y + self.height + 4px;
+                Rectangle {
+                    width: more.width;
+                    height: more.height;
+                    more := KitIconButton {
+                        d: KitIcons.more;
+                        size: 28px;
+                        stroke: 2.6px;
+                        label: "Scan Menu";
+                        hint: "Replace the scan with another file, or read this file again.";
+                        enabled: root.editable;
+                        clicked => { menu.show(); }
+                    }
+                    menu := PopupWindow {
+                        x: more.width - self.width;
+                        y: PopupPlace.offset_y(more.absolute-position.y, more.height, self.height, 4px);
+                        width: 210px;
+                        height: PopupPlace.fit_height(more.absolute-position.y, more.height, entries.wanted_height, 4px);
+                        close-policy: close-on-click-outside;
+
+                        entries := KitMenu {
+                            title: "Scan Menu";
+                            close => { menu.close(); }
+
+                            KitMenuItem {
+                                text: "Replace Scan...";
+                                hint: "Pick another OBJ, STL or PLY file to replace this scan.";
+                                activated => {
+                                    menu.close();
+                                    RoughPlanModel.import_obj();
+                                }
+                            }
+                            KitMenuItem {
+                                text: "Re-read";
+                                hint: "Read the same file again, in the unit chosen in the card.";
+                                enabled: RoughPlanModel.scan_can_reread;
+                                reason: "The file of this scan is not kept. Choose Replace Scan to read one.";
+                                activated => {
+                                    menu.close();
+                                    RoughPlanModel.rescan_units(RoughPlanModel.mesh_unit_index);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -133,9 +163,11 @@ export component ScanCard inherits Rectangle {
                     current_index <=> RoughPlanModel.mesh_unit_index;
                     enabled: root.editable;
                     label: "Unit of the Numbers in a Mesh File";
-                    hint: "The unit the numbers in the file are in. The planner scales them to millimeters. Changing it reads the same file again.";
+                    hint: RoughPlanModel.scan_can_reread || RoughPlanModel.base_kind != 3
+                        ? "The unit the numbers in the file are in. The planner scales them to millimeters. Changing it reads the same file again."
+                        : "The unit of the numbers in an inclusion's mesh file. The file of this scan is not kept, so the scan itself is not read again.";
                     selected(i) => {
-                        if root.has_scan {
+                        if RoughPlanModel.scan_can_reread {
                             RoughPlanModel.rescan_units(i);
                         }
                     }
@@ -143,10 +175,10 @@ export component ScanCard inherits Rectangle {
             }
         }
 
-        if !RoughPlanModel.mesh_busy && !root.has_scan: HorizontalLayout {
+        if !RoughPlanModel.mesh_busy && RoughPlanModel.base_kind != 3: HorizontalLayout {
             alignment: start;
             KitButton {
-                text: "Choose File\u{2026}";
+                text: "Choose File...";
                 icon: KitIcons.scan;
                 hint: "Pick an OBJ, STL or PLY file of the rough. Files up to 64 MB are read.";
                 enabled: root.editable;
@@ -211,13 +243,74 @@ component ReportItem inherits HorizontalLayout {
     }
 }
 
-// The import report of a scan: which shape the planner works on (the scan itself, its convex
-// outline, or nothing when the scan was refused) and one line per finding.
+// A file the planner did not take, told beside the report of the scan that is still the rough.
+export component ScanRefusal inherits Rectangle {
+    border-radius: 10px;
+    background: Theme.bg-input;
+    border-width: 1px;
+    border-color: Theme.danger-border;
+    min-height: ref_lay.preferred-height;
+
+    ref_lay := VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: RoughPlanModel.scan_refusal_file;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+            Rectangle {
+                height: 20px;
+                width: badge_text.preferred-width + 14px;
+                border-radius: 10px;
+                background: Theme.danger-surface-hover;
+                badge_text := Text {
+                    x: 7px;
+                    height: parent.height;
+                    text: "refused";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.danger;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        WrapText {
+            text: RoughPlanModel.scan_refusal_text;
+            font_size: 12px;
+            text_color: Theme.danger;
+        }
+        WrapText {
+            text: "This file was not used. The rough stays as it was.";
+            font_size: 11px;
+            text_color: Theme.text-secondary;
+        }
+        HorizontalLayout {
+            alignment: start;
+            KitButton {
+                text: "Dismiss";
+                hint: "Take this message away. The rough and its report stay.";
+                clicked => { RoughPlanModel.dismiss_scan_refusal(); }
+            }
+        }
+    }
+}
+
+// The import report of a scan: which shape the planner works on (the scan itself or its convex
+// outline) and one line per finding.
 export component ScanReport inherits Rectangle {
     border-radius: 10px;
     background: Theme.bg-input;
     border-width: 1px;
-    border-color: RoughPlanModel.scan_verdict == 2 ? Theme.danger-border : Theme.border-subtle;
+    border-color: Theme.border-subtle;
     min-height: rep_lay.preferred-height;
 
     rep_lay := VerticalLayout {
@@ -227,7 +320,7 @@ export component ScanReport inherits Rectangle {
         HorizontalLayout {
             spacing: 6px;
             Text {
-                text: RoughPlanModel.scan_verdict == 2 ? "Scan" : "Planned on";
+                text: "Planned on";
                 font-size: 11px;
                 color: Theme.text-secondary;
                 vertical-alignment: center;
@@ -237,32 +330,19 @@ export component ScanReport inherits Rectangle {
                 height: 20px;
                 width: verdict_text.preferred-width + 14px;
                 border-radius: 10px;
-                background: RoughPlanModel.scan_verdict == 0 ? Theme.badge-emerald-bg
-                    : (RoughPlanModel.scan_verdict == 1 ? Theme.badge-amber-bg : Theme.danger-surface-hover);
+                background: RoughPlanModel.scan_verdict == 0 ? Theme.badge-emerald-bg : Theme.badge-amber-bg;
                 verdict_text := Text {
                     x: 7px;
                     height: parent.height;
-                    text: RoughPlanModel.scan_verdict == 2 ? "refused"
-                        : (RoughPlanModel.scan_verdict_text != "" ? RoughPlanModel.scan_verdict_text
-                        : (RoughPlanModel.scan_verdict == 0 ? "the scan itself" : "its convex outline"));
+                    text: RoughPlanModel.scan_verdict_text != "" ? RoughPlanModel.scan_verdict_text
+                        : (RoughPlanModel.scan_verdict == 0 ? "the scan itself" : "its convex outline");
                     font-size: 11px;
                     font-weight: 600;
-                    color: RoughPlanModel.scan_verdict == 0 ? Theme.success
-                        : (RoughPlanModel.scan_verdict == 1 ? Theme.badge-amber-text : Theme.danger);
+                    color: RoughPlanModel.scan_verdict == 0 ? Theme.success : Theme.badge-amber-text;
                     vertical-alignment: center;
                 }
             }
             Rectangle { horizontal-stretch: 1; }
-        }
-        if RoughPlanModel.scan_verdict == 2: WrapText {
-            text: RoughPlanModel.scan_verdict_text;
-            font_size: 12px;
-            text_color: Theme.danger;
-        }
-        if RoughPlanModel.scan_verdict == 2: WrapText {
-            text: "This file was not used. The rough stays as it was: a scan loaded before is still the one the planner works on.";
-            font_size: 11px;
-            text_color: Theme.text-secondary;
         }
         for finding[i] in RoughPlanModel.scan_findings: ReportItem {
             finding: finding;

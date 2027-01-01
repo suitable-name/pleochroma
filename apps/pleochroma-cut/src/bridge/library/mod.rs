@@ -6,8 +6,5 @@
 
 pub mod client;
 pub mod mirror;
+mod reply_reader;
 pub mod source;
-
-/// The shared mirror crate's conversion of a design's wire frosting into the stored form, at the
-/// path Cut's library UI has always used.
-pub use pleochroma_library_mirror::frosting_from_wire;

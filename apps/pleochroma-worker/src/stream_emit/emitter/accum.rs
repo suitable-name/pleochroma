@@ -4,16 +4,30 @@
 //! taken delta into.
 
 use super::{
-    super::tracer::SharedState,
+    super::{Output, StreamSpec, tracer::SharedState},
     display::{DisplayDenoiser, DisplayUpdate},
 };
 use glam::Vec3;
+use pleochroma::optics::raytracer::FrameSolveReport;
 use pleochroma_net::{
     SceneState,
-    messages::{NetError, adaptive::PeerLink},
+    messages::{LostLight, NetError, TransferMode, adaptive::PeerLink},
     radiance::{self, EncodedPayload},
 };
 use std::sync::{Arc, Mutex};
+
+/// Checks that every pixel of `contribution` is finite in debug builds and unit tests.
+/// The tracer clears non-finite pixels before folding each sub-batch
+/// (`Reporter::fold_and_notify`), and the coordinator's merger clears them in every chunk
+/// it accepts. A NaN that reaches the sum affects every picture made from it.
+fn debug_assert_finite(contribution: &[Vec3]) {
+    if cfg!(any(debug_assertions, test)) {
+        assert!(
+            contribution.iter().all(|pixel| pixel.is_finite()),
+            "a contribution with a non-finite pixel reached the pending delta"
+        );
+    }
+}
 
 /// A full-resolution radiance delta accumulated (coalesced) since it was last taken --
 /// the shared buffer `run_tracer`'s sub-batches fold into and `run_stream`'s emitter
@@ -27,6 +41,8 @@ pub(in crate::stream_emit) struct PendingDelta {
     /// `(first_sample, samples)` of the buffer's contents so far, or `None` if nothing
     /// has been folded in since the last `take`.
     range: Option<(u32, u32)>,
+    /// What the buffer's samples lost to failed field solves; it goes out with them.
+    lost: FrameSolveReport,
 }
 
 impl PendingDelta {
@@ -34,7 +50,42 @@ impl PendingDelta {
         Self {
             buffer: vec![Vec3::ZERO; pixel_count],
             range: None,
+            lost: FrameSolveReport::default(),
         }
+    }
+
+    /// Adds what samples folded into this delta lost to failed field solves.
+    pub(in crate::stream_emit) fn add_lost(&mut self, lost: FrameSolveReport) {
+        self.lost.merge(lost);
+    }
+
+    /// Takes what the pending samples lost, to send it with them.
+    pub(in crate::stream_emit) fn take_lost(&mut self) -> FrameSolveReport {
+        std::mem::take(&mut self.lost)
+    }
+
+    /// Adopt the first completed hybrid frame or calibration probe without copying it.
+    pub(in crate::stream_emit) fn adopt(&mut self, first: u32, count: u32, sum: Vec<Vec3>) {
+        debug_assert!(self.range.is_none() && self.buffer.is_empty());
+        self.buffer = sum;
+        self.range = Some((first, count));
+    }
+
+    /// A synchronous pass has exclusive access to the sum. Only a successful pass
+    /// advances the range. Once a prefix exists, the dispatch must preserve it on failure.
+    pub(in crate::stream_emit) fn extend(
+        &mut self,
+        first: u32,
+        samples: u32,
+        trace: impl FnOnce(&mut Vec<Vec3>, bool) -> bool,
+    ) -> bool {
+        let (start, count) = self.range.unwrap_or((first, 0));
+        debug_assert_eq!(start + count, first);
+        if !trace(&mut self.buffer, self.range.is_some()) {
+            return false;
+        }
+        self.range = Some((start, count + samples));
+        true
     }
 
     /// Folds `contribution` (the sum for sample sub-range `[first_sample, first_sample +
@@ -48,6 +99,7 @@ impl PendingDelta {
         contribution: &[Vec3],
     ) {
         debug_assert_eq!(contribution.len(), self.buffer.len());
+        debug_assert_finite(contribution);
         match self.range {
             None => {
                 self.buffer.copy_from_slice(contribution);
@@ -67,6 +119,26 @@ impl PendingDelta {
         }
     }
 
+    /// [`Self::add`] for a caller that owns its finished frame: with nothing pending the delta
+    /// takes `contribution`'s buffer by an O(1) swap (the vector then holds the delta's
+    /// stale buffer of the same length, which the caller overwrites before its next pass),
+    /// otherwise the two are summed as in [`Self::add`].
+    pub(in crate::stream_emit) fn add_owned(
+        &mut self,
+        first_sample: u32,
+        samples: u32,
+        contribution: &mut Vec<Vec3>,
+    ) {
+        if self.range.is_some() {
+            self.add(first_sample, samples, contribution);
+            return;
+        }
+        debug_assert_eq!(contribution.len(), self.buffer.len());
+        debug_assert_finite(contribution);
+        std::mem::swap(&mut self.buffer, contribution);
+        self.range = Some((first_sample, samples));
+    }
+
     /// Folds `contribution`, the sum of `samples` samples that need NOT be contiguous
     /// with what is already pending -- a coordinator's chunk from any lane. The pending
     /// range then reads `(anchor, total)`: a SET of `total` samples inside the request
@@ -79,6 +151,7 @@ impl PendingDelta {
         contribution: &[Vec3],
     ) {
         debug_assert_eq!(contribution.len(), self.buffer.len());
+        debug_assert_finite(contribution);
         match self.range {
             None => {
                 self.buffer.copy_from_slice(contribution);
@@ -93,6 +166,20 @@ impl PendingDelta {
         }
     }
 
+    /// Test-only: where this delta's buffer lives, to tell that a caller got that very buffer
+    /// and not a copy of it.
+    #[cfg(test)]
+    pub(in crate::stream_emit) const fn buffer_ptr(&self) -> *const Vec3 {
+        self.buffer.as_ptr()
+    }
+
+    /// Takes the whole delta out: its buffer (all zeros when nothing was added) and the range
+    /// of what it holds. For a caller that owns the delta outright (a synchronous trace) and
+    /// would otherwise swap it into a second buffer it allocated for the purpose.
+    pub(in crate::stream_emit) fn into_parts(self) -> (Vec<Vec3>, Option<(u32, u32)>) {
+        (self.buffer, self.range)
+    }
+
     /// Exchanges this delta's buffer with `spare` via `mem::swap` -- O(1), no allocation
     /// or per-pixel copy -- resetting this delta to empty and leaving what was pending
     /// in `spare` for the caller. Returns the previous range (`None` if nothing had been
@@ -102,8 +189,8 @@ impl PendingDelta {
     /// contents on the way in are never inspected, since [`Self::add`]'s first call
     /// after this always overwrites the whole buffer via `copy_from_slice`.
     ///
-    /// The only caller is [`EmitterAccum::swap_and_fold`]. The swap keeps the shared
-    /// `Mutex` held for O(1) work, not a copy.
+    /// Called by [`EmitterAccum::swap_and_fold`] (the emitter's tick and final emission) and
+    /// by the tests. The swap keeps the shared `Mutex` held for O(1) work, not a copy.
     pub(in crate::stream_emit) fn swap_with(
         &mut self,
         spare: &mut Vec<Vec3>,
@@ -130,8 +217,8 @@ impl PendingDelta {
 /// end. Whether the swapped-out delta is ALSO written to the wire as a `FRAME` is a
 /// separate decision `emit_tick`/`emit_final` make afterward.
 pub(in crate::stream_emit) struct EmitterAccum {
-    /// The full-resolution cumulative sum of every delta folded in so far. Read (never
-    /// written) by [`super::emit::write_preview`] and by `emit_final`'s
+    /// The full-resolution cumulative sum of every delta folded in so far (empty when nothing
+    /// reads it, see [`Self::folds_total`]). Read (never written) by [`super::emit::write_preview`] and by `emit_final`'s
     /// `TransferMode::FinalOnly` branch.
     running_total: Vec<Vec3>,
     /// Exchanged with [`SharedState::pending_delta`]'s buffer via
@@ -148,6 +235,29 @@ pub(in crate::stream_emit) struct EmitterAccum {
     /// `samples_done` as of the most recent `PREVIEW` this emitter actually wrote --
     /// `None` before the first one. See [`Self::preview_due`].
     last_preview_samples_done: Option<u32>,
+    /// Whether [`Self::swap_and_fold`] folds each delta into `running_total`. Off for a request
+    /// nothing reads the total of (see [`reads_running_total`]): the total is then not even
+    /// allocated, and the fold would be a full-frame pass per tick.
+    folds_total: bool,
+    /// What the delta most recently swapped out lost to failed field solves.
+    delta_lost: FrameSolveReport,
+    /// What every delta so far lost, the losses of [`Self::running_total`]'s samples.
+    lost: FrameSolveReport,
+}
+
+/// Whether anything of this request reads [`EmitterAccum::running_total`]: a `PREVIEW`, every
+/// `DisplayOnly` tick, and the `FinalOnly` and `FINAL_IMAGE` pictures unless the producer
+/// supplies the whole sum itself ([`StreamSpec::final_total_supplied`]). A `LiveProgressive`
+/// request without a preview, whose output is the radiance stream itself, sends only deltas.
+pub(in crate::stream_emit) fn reads_running_total(spec: &StreamSpec<'_>) -> bool {
+    let stream = &spec.request.stream;
+    if stream.preview.is_some() || stream.transfer_mode == TransferMode::DisplayOnly {
+        return true;
+    }
+    if spec.final_total_supplied {
+        return false;
+    }
+    stream.transfer_mode == TransferMode::FinalOnly || matches!(spec.output, Output::FinalImage(_))
 }
 
 impl EmitterAccum {
@@ -159,17 +269,43 @@ impl EmitterAccum {
             Arc::new(PeerLink::fixed(
                 pleochroma_net::messages::PayloadEncoding::Raw,
             )),
+            true,
         )
     }
 
-    /// An accumulator whose payloads are encoded and sent through `link`.
-    pub(in crate::stream_emit) fn with_link(pixel_count: usize, link: Arc<PeerLink>) -> Self {
+    /// The accumulator of `spec`'s request, its payloads encoded and sent through `link`: the
+    /// running total exists only when something of the request reads it (see
+    /// [`reads_running_total`]).
+    pub(in crate::stream_emit) fn for_spec(spec: &StreamSpec<'_>, link: Arc<PeerLink>) -> Self {
+        let scene = &spec.request.scene;
+        Self::with_link(
+            scene.width as usize * scene.height as usize,
+            link,
+            reads_running_total(spec),
+        )
+    }
+
+    /// An accumulator whose payloads are encoded and sent through `link`. With `keeps_total`
+    /// false there is no running total at all: no frame of memory is held for it and no delta
+    /// is folded into it; deltas are still swapped out and sent.
+    pub(in crate::stream_emit) fn with_link(
+        pixel_count: usize,
+        link: Arc<PeerLink>,
+        keeps_total: bool,
+    ) -> Self {
         Self {
-            running_total: vec![Vec3::ZERO; pixel_count],
+            running_total: if keeps_total {
+                vec![Vec3::ZERO; pixel_count]
+            } else {
+                Vec::new()
+            },
             spare: vec![Vec3::ZERO; pixel_count],
             link,
             display: None,
             last_preview_samples_done: None,
+            folds_total: keeps_total,
+            delta_lost: FrameSolveReport::default(),
+            lost: FrameSolveReport::default(),
         }
     }
 
@@ -187,6 +323,9 @@ impl EmitterAccum {
             )),
             display: None,
             last_preview_samples_done: None,
+            folds_total: true,
+            delta_lost: FrameSolveReport::default(),
+            lost: FrameSolveReport::default(),
         }
     }
 
@@ -200,21 +339,15 @@ impl EmitterAccum {
         write: impl FnOnce(&EncodedPayload<'_>) -> Result<(), NetError>,
     ) -> Result<(), NetError> {
         self.link
-            .send_payload(radiance::as_bytes(&self.spare), write)
+            .send_payload(radiance::as_bytes(self.delta()), write)
     }
 
-    /// [`Self::running_total`], sent like [`Self::send_delta`] -- the `FinalOnly` final
-    /// `FRAME`.
-    pub(in crate::stream_emit) fn send_running_total(
-        &self,
-        write: impl FnOnce(&EncodedPayload<'_>) -> Result<(), NetError>,
-    ) -> Result<(), NetError> {
-        self.link
-            .send_payload(radiance::as_bytes(&self.running_total), write)
+    /// The delta for a nonempty range returned by the last swap.
+    pub(super) fn delta(&self) -> &[Vec3] {
+        &self.spare
     }
 
-    /// Any other radiance buffer (a downsampled `PREVIEW`, a job's merged total), sent
-    /// like [`Self::send_delta`].
+    /// Sends a downsampled preview using the same encoder as the delta.
     pub(in crate::stream_emit) fn send_other(
         &self,
         buffer: &[Vec3],
@@ -243,19 +376,34 @@ impl EmitterAccum {
         &mut self,
         state: &Mutex<SharedState>,
     ) -> (Option<(u32, u32)>, u32) {
-        let (range, samples_done) = {
-            let mut guard = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (range, samples_done, lost) = {
+            let mut guard = crate::blocks::lock::lock(state);
+            let lost = guard.pending_delta.take_lost();
             let range = guard.pending_delta.swap_with(&mut self.spare);
-            (range, guard.samples_done)
+            (range, guard.samples_done, lost)
         };
-        if range.is_some() {
+        self.lost.merge(lost.clone());
+        self.delta_lost = lost;
+        if range.is_some() && self.folds_total {
             for (total, c) in self.running_total.iter_mut().zip(self.spare.iter()) {
                 *total += *c;
             }
         }
         (range, samples_done)
+    }
+
+    /// What the delta of the last swap lost, for its `FRAME` header.
+    pub(in crate::stream_emit) fn delta_lost(&self) -> LostLight {
+        LostLight::of_report(&self.delta_lost, self.pixels())
+    }
+
+    /// What every sample swapped out so far lost, for a header of a cumulative picture.
+    pub(in crate::stream_emit) fn total_lost(&self) -> LostLight {
+        LostLight::of_report(&self.lost, self.pixels())
+    }
+
+    fn pixels(&self) -> u64 {
+        u64::try_from(self.spare.len()).unwrap_or(u64::MAX)
     }
 
     /// The full-resolution cumulative sum of every delta folded in so far -- this
@@ -285,6 +433,14 @@ impl EmitterAccum {
             let threshold = (sample_budget / 100).max(1);
             samples_done.saturating_sub(last) >= threshold
         })
+    }
+
+    /// Whether the last `PREVIEW` written does not yet show `samples_done` (or none was
+    /// written): the final preview needs only this, not [`Self::preview_due`]'s 1% step,
+    /// so a client never ends on a picture older than the finished one.
+    #[must_use]
+    pub(in crate::stream_emit) fn preview_stale(&self, samples_done: u32) -> bool {
+        self.last_preview_samples_done != Some(samples_done)
     }
 
     /// Records that a `PREVIEW` reflecting `samples_done` was just written -- see

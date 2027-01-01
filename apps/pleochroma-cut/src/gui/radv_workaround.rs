@@ -20,9 +20,9 @@
 //! - a restart is a request ([`request_restart`]) that goes through the window-close guard
 //!   (unsaved changes, running plans and exports) and is carried out when the event loop has
 //!   ended ([`take_pending_restart`] then [`restart_process`]): the child is started with the
-//!   same arguments plus `--restarted-from=<pid>`, waits at its own start until that process
-//!   is gone (so the two never hold the library database or the settings file together) and
-//!   applies the stored answer through the same start-up step.
+//!   same flags, and the design file that is open now, plus `--restarted-from=<pid>`, waits at
+//!   its own start until that process is gone (so the two never hold the library database or
+//!   the settings file together) and applies the stored answer through the same start-up step.
 
 use crate::{
     MainWindow, RadvWorkaroundModel,
@@ -35,16 +35,15 @@ use crate::{
 use pleochroma::renderer::gpu_driver::{self, WorkaroundStatus};
 use slint::{ComponentHandle, Timer, TimerMode, platform::WindowEvent};
 use std::{
-    cell::RefCell,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
-use tracing::{info, warn};
+use tracing::info;
 
 /// This app's folder inside the platform cache folder (`<cache>/pleochroma-cut`); Mesa's
 /// shader cache of a run with the workaround lives under it.
@@ -64,26 +63,34 @@ const RESTART_POLL: Duration = Duration::from_millis(50);
 /// adapter before it gives up for this run.
 const ADAPTER_WATCH_TICKS: u32 = 600;
 
+/// Whether this build can use the workaround.
+///
+/// It can when it draws on the GPU and Mesa's RADV driver exists on its system. A build that
+/// cannot use it leaves the stored answer alone: the same settings file may be read by a build
+/// that can.
+pub const USABLE: bool = usable(cfg!(feature = "gpu"), cfg!(target_os = "linux"));
+
+const fn usable(gpu_build: bool, linux: bool) -> bool {
+    gpu_build && linux
+}
+
 // --- Start-up ------------------------------------------------------------------------------
 
-/// The start-up step.
+/// Waits for the replaced instance if needed, reads the stored RADV choice and applies it.
+/// A user-set `ACO_DEBUG` value is preserved. Log the outcome with [`log_startup_status`].
 ///
-/// Call it FIRST in `main`, before the tracing subscriber, the panic hook, any thread or any GPU
-/// call: it may wait for the instance this one replaces, and it changes the process environment,
-/// which is only sound while the process is single-threaded.
+/// # Safety
 ///
-/// Reads the stored answer from the settings file (`store::peek_radv_choice`: no model, never
-/// fails) and, when it is `on`, sets `ACO_DEBUG` and the Mesa shader-cache folder. An `ACO_DEBUG`
-/// the user set themselves keeps its value; when it names the workaround the Mesa shader-cache
-/// folder moves just the same, otherwise nothing else changes. Returns what happened, for
-/// [`log_startup_status`] once a subscriber exists.
+/// Call during single-threaded startup before initializing Slint, Vulkan or wgpu. Ensure no
+/// other thread or native code can concurrently read or write the process environment.
 #[must_use]
-pub fn apply_at_startup() -> WorkaroundStatus {
-    wait_for_replaced_instance(std::env::args_os().skip(1));
-    // A build without the `gpu` feature never creates a Vulkan device: nothing to work around.
-    let requested = cfg!(feature = "gpu") && peek_radv_choice() == Some(RadvWorkaroundChoice::On);
+pub unsafe fn apply_at_startup(args: &[OsString]) -> WorkaroundStatus {
+    wait_for_replaced_instance(args);
+    let requested = USABLE && peek_radv_choice() == Some(RadvWorkaroundChoice::On);
     let cache_root = gpu_driver::platform_cache_dir().map(|dir| dir.join(CACHE_APP_DIR));
-    gpu_driver::apply(requested, cache_root.as_deref())
+    // SAFETY: waiting and reading the startup settings are synchronous and the caller
+    // guarantees exclusive environment access before GPU initialization.
+    unsafe { gpu_driver::apply(requested, cache_root.as_deref()) }
 }
 
 /// Logs the outcome of [`apply_at_startup`] (info when something was set or left alone).
@@ -102,24 +109,43 @@ pub fn log_startup_status(status: &WorkaroundStatus) {
 
 /// The pid in a `--restarted-from=<pid>` argument among `args` (the last one wins).
 fn restarted_from_pid(args: &[OsString]) -> Option<u32> {
-    args.iter().rev().find_map(|arg| {
-        arg.to_str()?
-            .strip_prefix(RESTARTED_FROM_FLAG)?
-            .strip_prefix('=')?
-            .parse()
-            .ok()
-    })
+    args[..super::startup_file::option_end(args)]
+        .iter()
+        .rev()
+        .find_map(|arg| {
+            arg.to_str()?
+                .strip_prefix(RESTARTED_FROM_FLAG)?
+                .strip_prefix('=')?
+                .parse()
+                .ok()
+        })
 }
 
-/// The arguments the restarted instance gets: `args` (without the program name) with any
-/// earlier `--restarted-from=...` removed, and `--restarted-from=<own_pid>` added.
-fn restart_arguments(args: impl IntoIterator<Item = OsString>, own_pid: u32) -> Vec<OsString> {
+/// The arguments the restarted instance gets: the flags of `args` (without the program name),
+/// any earlier restart option removed, then the new one, then `design` behind `--`. Files of
+/// the old command line are dropped.
+fn restart_arguments(
+    args: impl IntoIterator<Item = OsString>,
+    own_pid: u32,
+    design: Option<&Path>,
+) -> Vec<OsString> {
     let prefix = format!("{RESTARTED_FROM_FLAG}=");
-    let mut kept: Vec<OsString> = args
-        .into_iter()
-        .filter(|arg| !arg.to_string_lossy().starts_with(&prefix))
+    let args: Vec<_> = args.into_iter().collect();
+    let boundary = super::startup_file::option_end(&args);
+    let mut kept: Vec<_> = args[..boundary]
+        .iter()
+        .filter(|arg| {
+            let bytes = arg.as_encoded_bytes();
+            bytes.starts_with(b"-") && !bytes.starts_with(prefix.as_bytes())
+        })
+        .cloned()
         .collect();
     kept.push(OsString::from(format!("{prefix}{own_pid}")));
+    if let Some(design) = design {
+        // `--` protects a file name that starts with a dash.
+        kept.push(OsString::from("--"));
+        kept.push(design.as_os_str().to_owned());
+    }
     kept
 }
 
@@ -141,8 +167,9 @@ fn stat_means_running(stat: &str) -> bool {
         .is_some_and(|state| state != 'Z' && state != 'X')
 }
 
-/// Whether process `pid` is still running. Linux only (`/proc`); elsewhere nothing is waited
-/// for (the restart is offered on Linux only).
+/// Whether process `pid` is still running. Linux only (`/proc`). Elsewhere nothing is waited
+/// for: the old instance has closed its window, its library and its settings before it starts
+/// the new one.
 fn process_is_running(pid: u32) -> bool {
     if !cfg!(target_os = "linux") {
         return false;
@@ -170,9 +197,8 @@ fn wait_for_exit(
 /// When this instance was started by a restart (`--restarted-from=<pid>` in `args`), waits
 /// (at most [`RESTART_WAIT`]) until that instance is gone, so the two never hold the design
 /// library database or the settings file at once. Runs before any thread starts.
-fn wait_for_replaced_instance(args: impl IntoIterator<Item = OsString>) {
-    let args: Vec<OsString> = args.into_iter().collect();
-    let Some(pid) = restarted_from_pid(&args).filter(|pid| *pid != std::process::id()) else {
+fn wait_for_replaced_instance(args: &[OsString]) {
+    let Some(pid) = restarted_from_pid(args).filter(|pid| *pid != std::process::id()) else {
         return;
     };
     let polls = u32::try_from(RESTART_WAIT.as_millis() / RESTART_POLL.as_millis()).unwrap_or(300);
@@ -190,8 +216,19 @@ fn wait_for_replaced_instance(args: impl IntoIterator<Item = OsString>) {
 
 // --- Restarting ----------------------------------------------------------------------------
 
-/// A restart was asked for and has not been carried out or withdrawn.
-static RESTART_PENDING: AtomicBool = AtomicBool::new(false);
+/// A restart that was asked for.
+#[derive(Debug, Default)]
+pub struct Restart {
+    /// The design file the new instance opens.
+    design: Option<PathBuf>,
+}
+
+/// The restart that was asked for and has not been carried out or withdrawn.
+static RESTART: Mutex<Option<Restart>> = Mutex::new(None);
+
+fn restart_slot() -> MutexGuard<'static, Option<Restart>> {
+    RESTART.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// True while [`request_restart`] is itself delivering the close request to the window, so
 /// the close handler can tell it from the user's own click on the window's close button.
@@ -206,7 +243,7 @@ static DISPATCHING: AtomicBool = AtomicBool::new(false);
 /// The UI harness build only records the request: it never closes the window under test and
 /// never starts a process (`harness_support::take_radv_restart_request` reads it).
 pub(super) fn request_restart(ui: &MainWindow) {
-    RESTART_PENDING.store(true, Ordering::SeqCst);
+    *restart_slot() = Some(Restart::default());
     if crate::harness_seams_active() {
         return;
     }
@@ -220,16 +257,35 @@ pub(super) fn request_restart(ui: &MainWindow) {
 /// pending restart is withdrawn.
 pub(super) fn note_close_request() {
     if !DISPATCHING.load(Ordering::SeqCst) {
-        RESTART_PENDING.store(false, Ordering::SeqCst);
+        *restart_slot() = None;
     }
 }
 
-/// Takes the pending restart request, if any. `run_gui` asks after the event loop ended.
-pub fn take_pending_restart() -> bool {
-    RESTART_PENDING.swap(false, Ordering::SeqCst)
+/// Records the file of the design that is open when the window is allowed to close. Does
+/// nothing while no restart is pending.
+pub(super) fn note_open_design(design: Option<PathBuf>) {
+    let mut slot = restart_slot();
+    if let Some(restart) = slot.as_mut() {
+        restart.design = design;
+    }
 }
 
-/// Starts this program again, detached, with the same arguments.
+/// Takes the pending restart request, if any. `run_gui_with_args` asks after the event loop
+/// ended.
+#[must_use]
+pub fn take_pending_restart() -> Option<Restart> {
+    restart_slot().take()
+}
+
+/// The file a restart would open now, for the UI harness.
+#[cfg(feature = "ui-harness")]
+#[must_use]
+pub(crate) fn harness_open_design_file() -> Option<PathBuf> {
+    super::editor::native_io::open_design_file()
+}
+
+/// Starts this program again, detached, with the same flags, and the design file that is open
+/// now.
 ///
 /// It adds `--restarted-from=<this pid>` (the new instance waits for this one to be gone). Call
 /// it after the event loop ended, as the last thing before the process exits.
@@ -240,12 +296,17 @@ pub fn take_pending_restart() -> bool {
 ///
 /// # Errors
 ///
-/// A message when the program path is unknown or the process could not be started.
-pub fn restart_process() -> Result<(), String> {
+/// A message when the program path is unknown or the process could not be started. The
+/// window is gone by then; the caller shows the message.
+pub fn restart_process(args: &[OsString], restart: &Restart) -> Result<(), String> {
     let appimage = std::env::var_os("APPIMAGE").filter(|path| Path::new(path).is_file());
     let program = restart_program(appimage.as_deref(), std::env::current_exe().ok())
         .ok_or_else(|| "the path of the running program is unknown".to_owned())?;
-    let args = restart_arguments(std::env::args_os().skip(1), std::process::id());
+    let args = restart_arguments(
+        args.iter().cloned(),
+        std::process::id(),
+        restart.design.as_deref(),
+    );
     let mut command = std::process::Command::new(&program);
     command.args(&args).stdin(std::process::Stdio::null());
     for (key, value) in gpu_driver::restart_env_edits() {
@@ -269,9 +330,9 @@ pub fn restart_process() -> Result<(), String> {
 
 // --- The question and the Preferences switch -----------------------------------------------
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The timer that waits for the GPU adapter (UI thread only, like every Slint handle).
-    static ADAPTER_WATCH: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    static ADAPTER_WATCH: Option<Timer>, holds: Option::is_some;
 }
 
 /// Stores `choice` through the persister and brings the model in step with it.
@@ -293,7 +354,7 @@ fn restart_for_answer(ui: &MainWindow, store: &SettingsPersister) {
 /// the GPU adapter. Called once from `build_main_window`, after the settings are loaded.
 pub(super) fn setup_radv_workaround(ui: &MainWindow, settings_store: &Arc<SettingsPersister>) {
     let model = ui.global::<RadvWorkaroundModel>();
-    model.set_available(cfg!(target_os = "linux"));
+    model.set_available(USABLE);
     let stored = settings_store.snapshot().settings.radv_scheduler_workaround;
     model.set_enabled(stored == Some(RadvWorkaroundChoice::On));
 
@@ -347,9 +408,9 @@ pub(super) fn setup_radv_workaround(ui: &MainWindow, settings_store: &Arc<Settin
 /// Watches (once a second, on the UI thread) for the GPU adapter the render thread acquires;
 /// when it is RADV, the answer is still open and the workaround is not in force anyway, the
 /// question is raised. Never in the UI harness (its profile and GPU are not the user's) and
-/// never in a build without the `gpu` feature (no adapter is ever acquired).
+/// never where the workaround cannot be used.
 fn start_adapter_watch(ui: &MainWindow, settings_store: &Arc<SettingsPersister>) {
-    if !cfg!(feature = "gpu") || crate::harness_seams_active() || !cfg!(target_os = "linux") {
+    if !USABLE || crate::harness_seams_active() {
         return;
     }
     let ui_weak = ui.as_weak();
@@ -365,7 +426,7 @@ fn start_adapter_watch(ui: &MainWindow, settings_store: &Arc<SettingsPersister>)
                     store.snapshot().settings.radv_scheduler_workaround,
                     identity.is_radv(),
                     gpu_driver::workaround_active(),
-                    cfg!(target_os = "linux"),
+                    USABLE,
                 );
                 if ask && let Some(ui) = ui_weak.upgrade() {
                     info!(driver = %identity.describe(), "asking about the RADV scheduler workaround");
@@ -377,43 +438,110 @@ fn start_adapter_watch(ui: &MainWindow, settings_store: &Arc<SettingsPersister>)
             },
         );
         if finished {
-            ADAPTER_WATCH.with_borrow(|slot| {
+            ADAPTER_WATCH.with(|slot| {
                 if let Some(timer) = slot {
                     timer.stop();
                 }
             });
         }
     });
-    ADAPTER_WATCH.with_borrow_mut(|slot| *slot = Some(timer));
-}
-
-/// Reports a failed relaunch (the window is gone by then, so the log is the only place).
-pub fn report_restart_failure(message: &str) {
-    warn!("the restart did not start a new instance: {message}");
-    eprintln!("pleochroma-cut: the restart did not start a new instance: {message}");
+    ADAPTER_WATCH.with_mut(|slot| *slot = Some(timer));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::SettingsFile;
+    use pleochroma_cut_ui_units::on_ui_thread;
 
     fn os(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
     }
 
     #[test]
+    fn the_workaround_is_usable_only_in_a_gpu_build_on_linux() {
+        for (gpu_build, linux, expected) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            assert_eq!(usable(gpu_build, linux), expected, "{gpu_build} {linux}");
+        }
+        assert_eq!(USABLE, cfg!(all(feature = "gpu", target_os = "linux")));
+    }
+
+    #[test]
+    fn the_section_is_offered_only_where_the_workaround_works() {
+        on_ui_thread(|| {
+            let folder = tempfile::tempdir().expect("a folder");
+            let ui = MainWindow::new().expect("the window is built");
+            let store = Arc::new(SettingsPersister::spawn(
+                folder.path().join("settings.toml"),
+                SettingsFile::default(),
+            ));
+            store.update(|s| {
+                s.settings.radv_scheduler_workaround = Some(RadvWorkaroundChoice::On);
+            });
+            setup_radv_workaround(&ui, &store);
+            let model = ui.global::<RadvWorkaroundModel>();
+            assert_eq!(model.get_available(), USABLE);
+            assert!(model.get_enabled());
+            assert_eq!(
+                store.snapshot().settings.radv_scheduler_workaround,
+                Some(RadvWorkaroundChoice::On)
+            );
+        });
+    }
+
+    #[test]
+    fn a_restart_opens_the_design_that_was_open() {
+        for (args, design, expected) in [
+            (&["round.psdd"][..], Some("/d/oval.psdd"), Some("/d/oval.psdd")),
+            (&["round.psdd"], None, None),
+            (&[], Some("/d/oval.psdd"), Some("/d/oval.psdd")),
+            (&["--log", "--", "-old.psdd"], Some("-odd.psdd"), Some("-odd.psdd")),
+            (&["--log", "--", "-old.psdd"], None, None),
+        ] {
+            let new = restart_arguments(os(args), 4242, design.map(Path::new));
+            assert_eq!(
+                crate::gui::startup_file::path_from_args(new),
+                expected.map(PathBuf::from),
+                "{args:?} {design:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_restart_flag_carries_the_old_pid_and_replaces_an_earlier_one() {
-        let args = restart_arguments(os(&["--log", "design.psdd"]), 4242);
-        assert_eq!(args, os(&["--log", "design.psdd", "--restarted-from=4242"]));
+        let open = Some(Path::new("oval.psdd"));
+        let args = restart_arguments(os(&["--log", "design.psdd"]), 4242, open);
+        assert_eq!(
+            args,
+            os(&["--log", "--restarted-from=4242", "--", "oval.psdd"])
+        );
         // A restart of a restart: the old flag goes, the new pid stays.
-        let again = restart_arguments(args, 77);
-        assert_eq!(again, os(&["--log", "design.psdd", "--restarted-from=77"]));
-        assert_eq!(restart_arguments(os(&[]), 5), os(&["--restarted-from=5"]));
+        let again = restart_arguments(args, 77, open);
+        assert_eq!(
+            again,
+            os(&["--log", "--restarted-from=77", "--", "oval.psdd"])
+        );
+        assert_eq!(
+            restart_arguments(os(&[]), 5, None),
+            os(&["--restarted-from=5"])
+        );
+        let with_literal = os(&["--restarted-from=5", "--", "--restarted-from=7"]);
+        assert_eq!(restarted_from_pid(&with_literal), Some(5));
+        assert_eq!(
+            restart_arguments(with_literal, 42, None),
+            os(&["--restarted-from=42"])
+        );
+        assert_eq!(restarted_from_pid(&os(&["--", "--restarted-from=7"])), None);
     }
 
     #[test]
     fn the_flag_is_read_back_and_never_taken_for_a_file() {
-        let args = restart_arguments(os(&["--log"]), 4242);
+        let args = restart_arguments(os(&["--log"]), 4242, None);
         assert_eq!(restarted_from_pid(&args), Some(4242));
         assert_eq!(restarted_from_pid(&os(&["--log"])), None);
         assert_eq!(restarted_from_pid(&os(&["--restarted-from=abc"])), None);
@@ -496,27 +624,38 @@ mod tests {
 
     #[test]
     fn a_restart_request_is_withdrawn_by_a_close_the_user_did_themselves() {
-        // The only test touching the two flags.
-        RESTART_PENDING.store(false, Ordering::SeqCst);
-        assert!(!take_pending_restart());
+        // The only test touching `RESTART` and `DISPATCHING`.
+        let request = || {
+            *restart_slot() = Some(Restart::default());
+        };
+        *restart_slot() = None;
+        assert!(take_pending_restart().is_none());
 
-        RESTART_PENDING.store(true, Ordering::SeqCst);
+        request();
         DISPATCHING.store(true, Ordering::SeqCst);
         note_close_request();
         DISPATCHING.store(false, Ordering::SeqCst);
         assert!(
-            RESTART_PENDING.load(Ordering::SeqCst),
+            restart_slot().is_some(),
             "the close request the restart itself sent keeps it pending"
         );
 
         note_close_request();
         assert!(
-            !take_pending_restart(),
+            take_pending_restart().is_none(),
             "the user closing the window later is a plain quit"
         );
 
-        RESTART_PENDING.store(true, Ordering::SeqCst);
-        assert!(take_pending_restart());
-        assert!(!take_pending_restart(), "taken exactly once");
+        request();
+        assert!(take_pending_restart().is_some());
+        assert!(take_pending_restart().is_none(), "taken exactly once");
+
+        note_open_design(Some("/d/a.psdd".into()));
+        assert!(take_pending_restart().is_none(), "nothing was pending");
+        request();
+        note_open_design(Some("/d/a.psdd".into()));
+        let taken = take_pending_restart().map(|restart| restart.design);
+        assert_eq!(taken, Some(Some(PathBuf::from("/d/a.psdd"))));
+        assert!(take_pending_restart().is_none());
     }
 }

@@ -14,7 +14,7 @@ use glam::DVec3;
 use crate::rough_plan::{
     fit::FitMesh,
     lp::{LpScratch, ScaleRow, max_scale_dual_with_scratch, max_scale_with_scratch},
-    piece::{ASSIGNMENTS, Norm},
+    piece::{ASSIGNMENTS, Norm, min_width_floor},
 };
 
 /// Most times [`PartialSolver::solve_in_mesh`] adds the planes of the triangles that block
@@ -32,7 +32,7 @@ pub const MESH_ROUNDS: usize = 12;
 /// `j` maps to `a`. (For the three assignments that are not their own inverse
 /// this differs from indexing the dimensions by the assignment.)
 #[must_use]
-pub fn caliper_extents(norm: &Norm, orient: usize) -> [f64; 3] {
+pub(super) fn caliper_extents(norm: &Norm, orient: usize) -> [f64; 3] {
     let dims = norm.dims();
     let mut extents = [0.0; 3];
     for (dim, &axis) in dims.iter().zip(&ASSIGNMENTS[orient]) {
@@ -148,6 +148,22 @@ impl PartialSolver {
         }
     }
 
+    /// [`solve_with`](Self::solve_with), kept only when the stone has a positive scale that
+    /// reaches the minimum-width floor of `min_width` (see [`min_width_floor`]).
+    ///
+    /// The one place the layout builder, the refinement and the uniform pass decide whether a
+    /// clipped piece holds a stone, so they cannot disagree about a stone at the floor.
+    pub fn solve_floored(
+        &mut self,
+        region: &ClipRegion<'_>,
+        extents: [f64; 3],
+        mesh: Option<FitMesh<'_>>,
+        min_width: f64,
+    ) -> Option<(f64, [f64; 3])> {
+        self.solve_with(region, extents, mesh)
+            .filter(|&(k, _)| k > 0.0 && k >= min_width_floor(min_width))
+    }
+
     /// [`solve`](Self::solve) for a stone that must also stay in the material of `mesh`,
     /// `mesh.inset_mm` clear of its surface; `None` when no such stone is found.
     ///
@@ -167,9 +183,21 @@ impl PartialSolver {
         extents: [f64; 3],
         mesh: FitMesh<'_>,
     ) -> Option<(f64, [f64; 3])> {
+        self.solve_in_mesh_rounds(region, extents, mesh, MESH_ROUNDS)
+    }
+
+    /// [`solve_in_mesh`](Self::solve_in_mesh) with `rounds` cutting-plane rounds as the safety
+    /// cap: a solve whose stone still meets blocking triangles after the last round gives `None`.
+    fn solve_in_mesh_rounds(
+        &mut self,
+        region: &ClipRegion<'_>,
+        extents: [f64; 3],
+        mesh: FitMesh<'_>,
+        rounds: usize,
+    ) -> Option<(f64, [f64; 3])> {
         let mut solution = self.solve(region, extents)?;
         self.known.clear();
-        for round in 0..=MESH_ROUNDS {
+        for round in 0..=rounds {
             let (k, t) = solution;
             if k <= 0.0 {
                 return None;
@@ -189,7 +217,7 @@ impl PartialSolver {
             if self.blockers.is_empty() {
                 return mesh.mesh.contains_point(DVec3::from(t)).then_some(solution);
             }
-            if round == MESH_ROUNDS {
+            if round == rounds {
                 break;
             }
             mesh.mesh.blocker_rows_scored(
@@ -236,5 +264,118 @@ impl PartialSolver {
         }));
         let (k, t) = max_scale_with_scratch(&self.shifted, &mut self.scratch)?;
         Some((k, [t[0] + c[0], t[1] + c[1], t[2] + c[2]]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::ctx::ShapedCtx, *};
+    use crate::rough_plan::{
+        RoughModel,
+        shape::mesh_fixture::{C_SHAPE_OBJ, import_obj},
+        tests::{Lcg, random_designs, settings_with},
+    };
+
+    /// The start of every buffer of `solver`, in a fixed order.
+    fn buffer_starts(solver: &PartialSolver) -> [usize; 6] {
+        [
+            solver.rows.as_ptr() as usize,
+            solver.shifted.as_ptr() as usize,
+            solver.blockers.as_ptr() as usize,
+            solver.violations.as_ptr() as usize,
+            solver.known.as_ptr() as usize,
+            solver.added.as_ptr() as usize,
+        ]
+    }
+
+    /// The `None` after the round loop of `solve_in_mesh` is reachable (the last round
+    /// `break`s into it when blockers remain) and is the safety cap's refusal: on the C shape the
+    /// whole-cube stone meets the notch, so with no round to cut it a solve gives no stone; with
+    /// `MESH_ROUNDS` it gives the stone of `solve_in_mesh`, and that stone is verified (no
+    /// triangle meets its box and its centre is in the material).
+    #[test]
+    fn a_mesh_solve_returns_only_a_verified_stone_or_none() {
+        let settings = settings_with(3, 0.3, 0.2, 1.0);
+        let model = RoughModel::new(import_obj(C_SHAPE_OBJ), Vec::new());
+        let ctx = ShapedCtx::new(&model, &settings).expect("the rough has a context");
+        let mesh = ctx.fit_mesh().expect("the C shape has a mesh");
+        let designs = random_designs(&mut Lcg(5), 1);
+        let extents = caliper_extents(&Norm::of(&designs[0]), 0);
+        let max = [0, 1, 2].map(|i| ctx.bbox_min[i] + ctx.bbox_extents[i]);
+        let region = ClipRegion {
+            min: ctx.bbox_min,
+            max,
+            planes: &ctx.non_box,
+            violated: &[],
+        };
+        let mut solver = PartialSolver::new();
+        assert_eq!(
+            solver.solve_in_mesh_rounds(&region, extents, mesh, 0),
+            None,
+            "no round left to cut the notch away: the safety cap refuses"
+        );
+        let mut solver = PartialSolver::new();
+        let found = solver.solve_in_mesh_rounds(&region, extents, mesh, MESH_ROUNDS);
+        assert_eq!(
+            found,
+            PartialSolver::new().solve_in_mesh(&region, extents, mesh),
+            "solve_in_mesh is the solve with MESH_ROUNDS rounds"
+        );
+        let (k, t) = found.expect("the C shape holds a stone within the rounds");
+        assert!(k > 0.0, "a returned stone has a positive scale");
+        let half = extents.map(|e| 0.5 * k * e);
+        let min = [0, 1, 2].map(|i| t[i] - half[i]);
+        let max = [0, 1, 2].map(|i| t[i] + half[i]);
+        mesh.mesh
+            .box_blockers(min, max, mesh.inset_mm, &mut solver.blockers);
+        assert!(solver.blockers.is_empty(), "a triangle meets the stone");
+        assert!(mesh.mesh.contains_point(DVec3::from(t)));
+    }
+
+    /// A mesh solve keeps its row, blocker, violation and wall buffers in the solver. A
+    /// second identical solve allocates none of them again: every buffer that holds memory after
+    /// the first solve is at the same address after the second.
+    #[test]
+    fn a_second_mesh_solve_reuses_every_buffer_of_the_solver() {
+        let settings = settings_with(3, 0.3, 0.2, 1.0);
+        let model = RoughModel::new(import_obj(C_SHAPE_OBJ), Vec::new());
+        let ctx = ShapedCtx::new(&model, &settings).expect("the rough has a context");
+        let mesh = ctx.fit_mesh().expect("the C shape has a mesh");
+        let designs = random_designs(&mut Lcg(5), 1);
+        let extents = caliper_extents(&Norm::of(&designs[0]), 0);
+        let max = [0, 1, 2].map(|i| ctx.bbox_min[i] + ctx.bbox_extents[i]);
+        let region = ClipRegion {
+            min: ctx.bbox_min,
+            max,
+            planes: &ctx.non_box,
+            violated: &[],
+        };
+
+        let mut solver = PartialSolver::new();
+        let first = solver.solve_in_mesh(&region, extents, mesh);
+        assert!(
+            solver.blockers.capacity() > 0,
+            "the whole-cube stone meets the notch, so the first solve must have listed blockers"
+        );
+        let starts = buffer_starts(&solver);
+        let held = [
+            solver.rows.capacity(),
+            solver.shifted.capacity(),
+            solver.blockers.capacity(),
+            solver.violations.capacity(),
+            solver.known.capacity(),
+            solver.added.capacity(),
+        ];
+        let second = solver.solve_in_mesh(&region, extents, mesh);
+        assert_eq!(first, second, "the same solve gives the same answer");
+        let after = buffer_starts(&solver);
+        for (index, capacity) in held.iter().enumerate() {
+            if *capacity > 0 {
+                assert_eq!(
+                    starts[index], after[index],
+                    "buffer {index} was reallocated"
+                );
+            }
+        }
     }
 }

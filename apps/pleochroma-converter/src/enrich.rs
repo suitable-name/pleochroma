@@ -5,7 +5,7 @@ use pleochroma::geometry::{
     stone_metrics::{SolidStatus, build_solid_mesh},
 };
 use pleochroma_cut_core::{
-    Design,
+    AlignedMasts, Design,
     meet_preservation::{MeetPreservationBaseline, PreservationPolicy},
 };
 use pleochroma_formats::asc::{AscTier, MeetInstruction};
@@ -79,10 +79,7 @@ fn candidates(design: &Design, notes: &mut Vec<String>) -> Vec<usize> {
         {
             continue;
         }
-        let source = AscTier {
-            notes: tier.original_notes.clone().unwrap_or_default(),
-            ..AscTier::default()
-        };
+        let source = AscTier::default().with_notes(tier.original_notes.clone().unwrap_or_default());
         let instruction = source.meet_instruction();
         if matches!(
             instruction,
@@ -289,7 +286,7 @@ struct OriginalGeometry {
 impl OriginalGeometry {
     fn capture(design: &Design) -> Result<Self, String> {
         let solved = solve_checked(design)?;
-        let planes = design.planes_from_solved(&solved);
+        let planes = design.planes_from_aligned(&aligned(design, &solved)?);
         let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
             return Err("the original design does not form a closed planar solid".to_owned());
         };
@@ -305,7 +302,8 @@ impl OriginalGeometry {
             return Err("the original solid has an invalid extent".to_owned());
         }
         let pinned = pinned_witness(design, &solved);
-        if pinned.planes_from_solved(&solve_checked(&pinned)?) != planes {
+        let pinned_solved = solve_checked(&pinned)?;
+        if pinned.planes_from_aligned(&aligned(&pinned, &pinned_solved)?) != planes {
             return Err("the pinned witness does not reproduce the original planes".to_owned());
         }
         let baseline = MeetPreservationBaseline::capture(&pinned)
@@ -338,8 +336,9 @@ impl OriginalGeometry {
         // the immutable baseline still checks every original meet and boundary.
         // This is not a recapture of the candidate, nor a relaxed meet policy.
         let witness = pinned_witness(&self.pinned, &solved);
-        if witness.planes_from_solved(&solve_checked(&witness)?)
-            != candidate.planes_from_solved(&solved)
+        let witness_solved = solve_checked(&witness)?;
+        if witness.planes_from_aligned(&aligned(&witness, &witness_solved)?)
+            != candidate.planes_from_aligned(&aligned(candidate, &solved)?)
         {
             return Err("the adopted geometry differs from its pinned witness".to_owned());
         }
@@ -359,6 +358,11 @@ fn pinned_witness(design: &Design, solved: &[SolvedTier]) -> Design {
         tier.constraint = MeetConstraint::ScaleReference(solved.mast);
     }
     pinned
+}
+
+/// `solved` as aligned with `design`, or the mismatch as the sentence the converter reports.
+fn aligned<'a>(design: &Design, solved: &'a [SolvedTier]) -> Result<AlignedMasts<'a>, String> {
+    AlignedMasts::try_new(design, solved).map_err(|mismatch| mismatch.to_string())
 }
 
 fn solve_checked(design: &Design) -> Result<Vec<SolvedTier>, String> {
@@ -451,10 +455,7 @@ mod tests {
             "Meet C0/C2",
         ] {
             let mut design = with_stated_meet();
-            let source = AscTier {
-                notes: notes.into(),
-                ..AscTier::default()
-            };
+            let source = AscTier::default().with_notes(notes);
             // Reproduce the lenient importer's classification. Its recognition
             // alone must not be enough to authorize constraint adoption.
             design.tiers[1].imported_meet = Some(match source.meet_instruction() {

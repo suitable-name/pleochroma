@@ -3,7 +3,14 @@ import { Theme } from "../components/theme.slint";
 import { AppModel } from "../models/app_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
 import { InspectorModel } from "inspector_model.slint";
-import { CriticalAngleBar, FieldLabel, InfoLine, Divider } from "inspector_widgets.slint";
+import { TierTableModel } from "tier_table_model.slint";
+import { FieldLabel, InfoLine, Divider, MeetChip } from "inspector_widgets.slint";
+import { CriticalAngleBar } from "@pleochroma-kit/components/kit/critical_angle_bar.slint";
+import { SurfaceFinishSection } from "inspector_surface.slint";
+import { AdvancedNote } from "../components/advanced_note.slint";
+import { ManipulateModel } from "../components/manipulate_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // A red border around a field when the last save's error names it.
 component FieldFrame inherits Rectangle {
@@ -16,17 +23,19 @@ component FieldFrame inherits Rectangle {
 
 // The Tier tab's per-tier add / edit form. The scratch fields and the dirty tracking live in
 // `InspectorModel`; nothing commits until Save Tier / Add Tier. The button row is pinned
-// outside the scroll view by `Inspector`.
+// outside the scroll view by `Inspector`. The Meet Point row stands for the stored tier the
+// selection names; it is hidden for a draft, for the concave form and while Meets is not
+// Vertex or Facets.
 export component TierFormTab inherits VerticalLayout {
     // Up / Down step the angle text by 0.1 (Shift 1, Ctrl 0.01), purely as local text:
     // this form is a staging area.
+    // The step is the desktop's (`TierTableModel.stepped-angle-text`); text that is no plain
+    // number stays as typed.
     function stepped-angle-text(current: string, shift: bool, ctrl: bool, sign: float) -> string {
-        if shift {
-            return (current.to-float() + sign * 1.0).to-fixed(2);
-        } else if ctrl {
-            return (current.to-float() + sign * 0.01).to-fixed(2);
+        if TierTableModel.stepped-angle-text(current, sign * (shift ? 1.0 : (ctrl ? 0.01 : 0.1))) == "" {
+            return current;
         }
-        return (current.to-float() + sign * 0.1).to-fixed(2);
+        return TierTableModel.stepped-angle-text(current, sign * (shift ? 1.0 : (ctrl ? 0.01 : 0.1)));
     }
     // Retyping a field clears its stale error marker.
     function clear-field-error(field: string) {
@@ -46,6 +55,14 @@ export component TierFormTab inherits VerticalLayout {
     // value field answers the same request from its own `init` / `changed` (it only exists
     // while Meets is not "Unspecified vertex").
     property <int> focus-tick: InspectorModel.focus-serial;
+    // The Meet Point row shows for the stored tier the selection names while the form has
+    // that tier loaded and Meets is Vertex or Facets.
+    property <bool> meet-pick-shown: root.has-loaded && InspectorModel.loaded-tier-index == InspectorModel.meet-pick-tier && InspectorModel.loaded-constraint-kind <= 1;
+    // Pick mode is on for the tier this form shows.
+    property <bool> picking: ManipulateModel.pick-mode && InspectorModel.loaded-tier-index == InspectorModel.meet-pick-tier;
+    // The pick does not hold: its corner is cut away (3) or lost (4). Not while the row
+    // waits for a solve (5), which says nothing about the corner yet.
+    property <bool> pick-failed: InspectorModel.meet-pick-state == 3 || InspectorModel.meet-pick-state == 4;
 
     changed focus-tick => {
         if InspectorModel.focus-pending && InspectorModel.focus-target == "angle" {
@@ -57,6 +74,8 @@ export component TierFormTab inherits VerticalLayout {
         if InspectorModel.focus-pending && InspectorModel.focus-target == "angle" {
             InspectorModel.focus-pending = false;
             angle-edit.focus();
+            // A focus taken during creation runs no `changed has-focus`.
+            AppModel.report-text-focus(angle-edit.has-focus);
         }
     }
 
@@ -71,6 +90,7 @@ export component TierFormTab inherits VerticalLayout {
         color: Theme.text-primary;
         wrap: word-wrap;
     }
+    if !GuideModel.shows-advanced() && InspectorModel.hides-values: AdvancedNote {}
 
     if InspectorModel.anchor-hint: Rectangle {
         background: Theme.bg-input;
@@ -125,37 +145,75 @@ export component TierFormTab inherits VerticalLayout {
             ? "  -- pavilion"
             : (InspectorModel.tier-angle.to-float() > 0 ? "  -- crown" : ""));
     }
-    FieldFrame {
+    angle-frame := FieldFrame {
         invalid: root.angle-invalid;
         angle-edit := LineEdit {
+            accessible-label: "Angle (deg)";
             enabled: root.unlocked;
             text <=> InspectorModel.tier-angle;
             accepted => { InspectorModel.save-tier(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             edited => {
                 InspectorModel.angle-edited();
                 root.clear-field-error("angle");
             }
             key-pressed(event) => {
                 if event.text == Key.UpArrow {
-                    InspectorModel.tier-angle = root.stepped-angle-text(InspectorModel.tier-angle, event.modifiers.shift, event.modifiers.control, 1.0);
-                    InspectorModel.angle-edited();
-                    root.clear-field-error("angle");
+                    if InspectorModel.tier-angle.is-float() {
+                        InspectorModel.tier-angle = root.stepped-angle-text(InspectorModel.tier-angle, event.modifiers.shift, event.modifiers.control, 1.0);
+                        InspectorModel.angle-edited();
+                        root.clear-field-error("angle");
+                    }
                     return accept;
                 } else if event.text == Key.DownArrow {
-                    InspectorModel.tier-angle = root.stepped-angle-text(InspectorModel.tier-angle, event.modifiers.shift, event.modifiers.control, -1.0);
-                    InspectorModel.angle-edited();
-                    root.clear-field-error("angle");
+                    if InspectorModel.tier-angle.is-float() {
+                        InspectorModel.tier-angle = root.stepped-angle-text(InspectorModel.tier-angle, event.modifiers.shift, event.modifiers.control, -1.0);
+                        InspectorModel.angle-edited();
+                        root.clear-field-error("angle");
+                    }
                     return accept;
                 }
                 reject
             }
         }
     }
-    CriticalAngleBar {
+    if InspectorModel.angle-margin-level >= 0: critical-angle := CriticalAngleBar {
         margin-text: InspectorModel.angle-margin-text;
         level: InspectorModel.angle-margin-level;
         is-estimate: InspectorModel.angle-margin-is-estimate;
+    }
+    // The loaded tier's angle follows a relation: say what it gives now and offer to stop
+    // following it. Removing keeps the angle as it is.
+    if root.has-loaded && InspectorModel.loaded-relation-note != "": Rectangle {
+        background: Theme.bg-input;
+        border-radius: Theme.radius-sm;
+        border-width: 1px;
+        border-color: Theme.accent-cyan;
+        HorizontalLayout {
+            padding: 6px;
+            spacing: 6px;
+            Text {
+                text: "=";
+                color: Theme.accent-cyan;
+                font-weight: 700;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            InfoLine {
+                text: InspectorModel.loaded-relation-note;
+                horizontal-stretch: 1;
+            }
+            Rectangle {
+                Button {
+                    text: "Remove Relation";
+                    enabled: root.unlocked;
+                    clicked => { InspectorModel.remove-relation(InspectorModel.loaded-tier-index); }
+                }
+                Tooltip { TooltipText { text: @markdown("The tier keeps its current angle and stops following the tiers it reads."); } }
+            }
+        }
     }
     if InspectorModel.tier-angle.to-float() > 90 || InspectorModel.tier-angle.to-float() < -90: Text {
         text: "Exceeds 90\u{b0} -- angles are measured from the girdle plane.";
@@ -164,7 +222,7 @@ export component TierFormTab inherits VerticalLayout {
         wrap: word-wrap;
     }
     // A girdle facet is a 90 degree tier pinned at the model's half-width of 1.
-    Button {
+    girdle-preset := Button {
         text: "Girdle Facet Preset (90\u{b0}, Scale = 1)";
         enabled: root.unlocked;
         clicked => {
@@ -177,7 +235,7 @@ export component TierFormTab inherits VerticalLayout {
         }
     }
 
-    FieldLabel { text: "Meets"; }
+    meets-label := FieldLabel { text: "Meets"; }
     ComboBox {
         model: [
             "Unspecified Vertex",
@@ -188,6 +246,7 @@ export component TierFormTab inherits VerticalLayout {
             "Table Width (mm or %)",
             "Center Point",
         ];
+        accessible-label: "Meets";
         enabled: root.unlocked;
         current-index <=> InspectorModel.tier-constraint-kind;
         selected => { root.clear-field-error("constraint"); }
@@ -213,10 +272,17 @@ export component TierFormTab inherits VerticalLayout {
         HorizontalLayout {
             spacing: 4px;
             LineEdit {
+                accessible-label: InspectorModel.tier-constraint-kind == 1 ? "Facet Names"
+                    : InspectorModel.tier-constraint-kind == 2 ? "Scale Value"
+                    : InspectorModel.tier-constraint-kind == 3 ? "Depth"
+                    : InspectorModel.tier-constraint-kind == 4 ? "Girdle Thickness"
+                    : "Table Width";
                 enabled: root.unlocked;
                 text <=> InspectorModel.tier-constraint-text;
                 accepted => { InspectorModel.save-tier(); }
-                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                property <int> claim-probe: AppModel.focus-probe;
+                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                 edited => { root.clear-field-error("constraint"); }
                 // "Add Anchor" asks for the cursor here; this field exists only while Meets
                 // is not "Unspecified vertex", so it answers on its way in as well as when
@@ -232,6 +298,7 @@ export component TierFormTab inherits VerticalLayout {
                     if InspectorModel.focus-pending && InspectorModel.focus-target == "constraint" {
                         InspectorModel.focus-pending = false;
                         self.focus();
+                        AppModel.report-text-focus(self.has-focus);
                     }
                 }
             }
@@ -244,15 +311,80 @@ export component TierFormTab inherits VerticalLayout {
         }
     }
 
+    // The Meet Point row stands for the stored tier: which corner of the stone this facet is
+    // cut to. Saved tiers only, while Meets is Vertex or Facets (a picked corner replaces the
+    // shallowest-of-the-names rule). The chip, the state and the note are pushed for the
+    // selected tier (`InspectorModel.meet-pick-*`); the buttons arm pick mode in the Solid
+    // view or forget the pick.
+    if root.meet-pick-shown: VerticalLayout {
+        spacing: 4px;
+        Rectangle {
+            height: meet-pick-label.preferred-height;
+            meet-pick-label := FieldLabel { x: 0px; text: "Meet Point"; }
+            Tooltip { TooltipText { text: @markdown("Which corner this facet is cut to. Pick it in the view when the named facets meet in more than one corner."); } }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            MeetChip {
+                text: root.picking ? "Picking in the view..." : InspectorModel.meet-pick-chip;
+                tone: root.picking ? 1 : (InspectorModel.meet-pick-state == 1 ? 2 : (root.pick-failed ? 3 : (InspectorModel.meet-pick-state == 2 ? 4 : 0)));
+            }
+            if root.picking: Rectangle {
+                Button {
+                    text: "Cancel Pick";
+                    enabled: root.unlocked;
+                    primary: true;
+                    clicked => {
+                        ManipulateModel.pick-mode = false;
+                        ManipulateModel.pick-toggled();
+                    }
+                }
+                Tooltip { TooltipText { text: @markdown("Leave pick mode. Nothing changes. Shortcut: Escape."); } }
+            }
+            if !root.picking: Rectangle {
+                Button {
+                    text: InspectorModel.meet-pick-state == 0 ? "Pick in View" : (root.pick-failed ? "Pick Again" : "Pick...");
+                    accessible-label: InspectorModel.meet-pick-state == 0 ? "Pick Meet Point in View" : (root.pick-failed ? "Pick Meet Point Again" : "Pick Meet Point");
+                    enabled: root.unlocked && ManipulateModel.pick-available;
+                    primary: root.pick-failed;
+                    clicked => {
+                        ManipulateModel.pick-mode = true;
+                        ManipulateModel.pick-toggled();
+                    }
+                }
+                Tooltip { TooltipText { text: ManipulateModel.pick-available ? @markdown("\{InspectorModel.meet-pick-button-hint}") : @markdown("\{ManipulateModel.pick-blocked-reason}"); } }
+            }
+            if !root.picking && InspectorModel.meet-pick-state != 0: Rectangle {
+                Button {
+                    text: "Clear";
+                    accessible-label: "Clear Picked Meet Point";
+                    enabled: root.unlocked;
+                    clicked => { InspectorModel.meet-pick-clear(InspectorModel.loaded-tier-index); }
+                }
+                Tooltip { TooltipText { text: @markdown("\{InspectorModel.meet-pick-clear-hint}"); } }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if InspectorModel.meet-pick-note != "": Text {
+            text: InspectorModel.meet-pick-note;
+            font-size: 10px;
+            wrap: word-wrap;
+            color: root.pick-failed ? Theme.accent-amber : Theme.text-muted;
+        }
+    }
+
     FieldLabel { text: "Name"; }
     FieldFrame {
         invalid: InspectorModel.form-error-field == "name";
         LineEdit {
             enabled: root.unlocked;
             text <=> InspectorModel.tier-name;
+            accessible-label: "Name";
             accepted => { InspectorModel.save-tier(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
-            edited => { root.clear-field-error("name"); }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+            edited => { root.clear-field-error("name"); InspectorModel.angle-edited(); }
         }
     }
 
@@ -262,8 +394,11 @@ export component TierFormTab inherits VerticalLayout {
         LineEdit {
             enabled: root.unlocked;
             text <=> InspectorModel.tier-indices;
+            accessible-label: "Index Positions";
             accepted => { InspectorModel.save-tier(); }
-            changed has-focus => { AppModel.text-focus = self.has-focus; }
+            property <int> claim-probe: AppModel.focus-probe;
+            changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+            changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             edited => { root.clear-field-error("indices"); }
         }
     }
@@ -298,31 +433,61 @@ export component TierFormTab inherits VerticalLayout {
                             spacing: 2px;
                             Rectangle {
                                 height: 16px;
+                                border-width: detach-press.held ? 2px : 0px;
+                                border-color: Theme.accent-cyan-hover;
+                                accessible-role: button;
+                                accessible-label: (chip.detached ? "Rejoin the facet " : "Detach the facet ") + chip.label;
+                                accessible-enabled: root.unlocked;
+                                accessible-description: detach-press.said;
+                                accessible-action-default => {
+                                    if root.unlocked {
+                                        InspectorModel.facet-toggle-detach(chip.position);
+                                    }
+                                }
                                 Text {
                                     // (The web build's font has no scissors, cross or curl glyphs.)
                                     text: chip.detached ? "\u{21A9}" : "\u{2192}";
                                     font-size: 9px;
-                                    color: detach-touch.has-hover ? Theme.accent-cyan : Theme.text-secondary;
+                                    color: detach-press.has_hover ? Theme.accent-cyan : Theme.text-secondary;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }
-                                detach-touch := TouchArea {
+                                detach-press := KitPress {
                                     enabled: root.unlocked;
-                                    clicked => { InspectorModel.facet-toggle-detach(chip.position); }
+                                    hint: chip.detached ? "Put the facet back into its orbit." : "Take the facet out of its orbit.";
+                                    reason: GuideModel.locked-hint;
+                                    pressed => { InspectorModel.facet-toggle-detach(chip.position); }
                                 }
                             }
                             Rectangle {
                                 height: 16px;
+                                border-width: remove-press.held ? 2px : 0px;
+                                border-color: Theme.accent-cyan-hover;
+                                accessible-role: button;
+                                accessible-label: "Remove the facet " + chip.label;
+                                accessible-enabled: root.unlocked;
+                                accessible-description: remove-press.said;
+                                accessible-action-default => {
+                                    if root.unlocked {
+                                        InspectorModel.facet-remove(chip.position);
+                                    }
+                                }
                                 Text {
                                     text: "\u{00D7}";
                                     font-size: 11px;
-                                    color: remove-touch.has-hover ? Theme.danger : Theme.text-secondary;
+                                    color: remove-press.has_hover ? Theme.danger : Theme.text-secondary;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }
-                                remove-touch := TouchArea {
+                                remove-press := KitPress {
                                     enabled: root.unlocked;
-                                    clicked => { InspectorModel.facet-remove(chip.position); }
+                                    hint: "Remove the facet; a complete orbit unit goes with it.";
+                                    reason: GuideModel.locked-hint;
+                                    pressed => {
+                                        // The chip goes with its facet; the window keeps its keys.
+                                        if remove-press.held { AppModel.restore-focus-pulse += 1; }
+                                        InspectorModel.facet-remove(chip.position);
+                                    }
                                 }
                             }
                         }
@@ -336,9 +501,12 @@ export component TierFormTab inherits VerticalLayout {
             LineEdit {
                 enabled: root.unlocked;
                 text <=> InspectorModel.new-facet-position;
+                accessible-label: "Position of the Facet to Add";
                 placeholder-text: "position";
                 width: 70px;
-                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                property <int> claim-probe: AppModel.focus-probe;
+                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
                 accepted => { InspectorModel.facet-add(); }
             }
             Button {
@@ -348,13 +516,16 @@ export component TierFormTab inherits VerticalLayout {
             }
             Rectangle { horizontal-stretch: 1; }
         }
-        HorizontalLayout {
+        if GuideModel.shows-advanced(): HorizontalLayout {
             spacing: 4px;
             LineEdit {
                 enabled: root.unlocked;
                 text <=> InspectorModel.rotate-by-text;
+                accessible-label: "Number of Teeth to Rotate By";
                 width: 44px;
-                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                property <int> claim-probe: AppModel.focus-probe;
+                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                changed has-focus => { AppModel.report-text-focus(self.has-focus); }
             }
             Button {
                 text: "Rotate <";
@@ -366,6 +537,11 @@ export component TierFormTab inherits VerticalLayout {
                 enabled: root.unlocked;
                 clicked => { InspectorModel.rotate(-1); }
             }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        // Mirror stays in Simple: the desktop keeps it in Simple too.
+        HorizontalLayout {
+            spacing: 4px;
             Button {
                 text: "Mirror";
                 enabled: root.unlocked;
@@ -374,34 +550,55 @@ export component TierFormTab inherits VerticalLayout {
             Rectangle { horizontal-stretch: 1; }
         }
 
-        FieldLabel { text: "Cheater Offset (deg) -- blank clears it"; }
-        HorizontalLayout {
+        if GuideModel.shows-advanced(): VerticalLayout {
             spacing: 4px;
-            LineEdit {
-                enabled: root.unlocked;
-                text <=> InspectorModel.cheater-text;
-                width: 80px;
-                placeholder-text: "none";
-                accepted => { InspectorModel.apply-cheater(); }
-                changed has-focus => { AppModel.text-focus = self.has-focus; }
+            FieldLabel { text: "Cheater Offset (deg) -- blank clears it"; }
+            HorizontalLayout {
+                spacing: 4px;
+                cheater-edit := LineEdit {
+                    enabled: root.unlocked;
+                    text <=> InspectorModel.cheater-text;
+                    accessible-label: "Cheater Offset in Degrees";
+                    width: 80px;
+                    placeholder-text: "none";
+                    edited(text) => { InspectorModel.cheater-typed(text); }
+                    accepted => { InspectorModel.apply-cheater(); }
+                    property <int> claim-probe: AppModel.focus-probe;
+                    changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                    changed has-focus => {
+                        AppModel.report-text-focus(self.has-focus);
+                        if !self.has-focus {
+                            InspectorModel.annotation-left();
+                        }
+                    }
+                }
+                Button {
+                    text: "Set";
+                    enabled: root.unlocked;
+                    clicked => { InspectorModel.apply-cheater(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
-            Button {
-                text: "Set";
-                enabled: root.unlocked;
-                clicked => { InspectorModel.apply-cheater(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
         }
 
         FieldLabel { text: "Note for This Tier -- blank clears it"; }
         HorizontalLayout {
             spacing: 4px;
-            LineEdit {
+            note-edit := LineEdit {
                 enabled: root.unlocked;
                 text <=> InspectorModel.note-text;
+                accessible-label: "Note for This Tier";
                 placeholder-text: "none";
+                edited(text) => { InspectorModel.note-typed(text); }
                 accepted => { InspectorModel.apply-note(); }
-                changed has-focus => { AppModel.text-focus = self.has-focus; }
+                property <int> claim-probe: AppModel.focus-probe;
+                changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                changed has-focus => {
+                    AppModel.report-text-focus(self.has-focus);
+                    if !self.has-focus {
+                        InspectorModel.annotation-left();
+                    }
+                }
             }
             Button {
                 text: "Set";
@@ -409,6 +606,12 @@ export component TierFormTab inherits VerticalLayout {
                 clicked => { InspectorModel.apply-note(); }
             }
         }
+    }
+
+    // How well the loaded tier is polished, or how coarsely it is ground (Advanced). A saved
+    // tier only; the controls dim while the worked-example guide locks the Tier tab.
+    if root.has-loaded && GuideModel.shows-advanced(): SurfaceFinishSection {
+        unlocked: root.unlocked;
     }
 
     if InspectorModel.form-error != "": Text {
@@ -429,18 +632,21 @@ export component TierFormTab inherits VerticalLayout {
             InfoLine { text: "Mast: " + InspectorModel.solved.mast; }
             InfoLine { text: "Block: " + InspectorModel.solved.block; }
         }
-        Text {
-            text: "Strategy: " + InspectorModel.solved.strategy;
-            font-size: 10px;
-            font-weight: InspectorModel.solved.strategy-uncertain ? 700 : 400;
-            color: InspectorModel.solved.strategy-uncertain ? Theme.accent-amber : Theme.text-secondary;
-            wrap: word-wrap;
-        }
-        if InspectorModel.solved.strategy-detail != "": Text {
-            text: InspectorModel.solved.strategy-detail;
-            font-size: 9px;
-            color: Theme.text-muted;
-            wrap: word-wrap;
+        if GuideModel.shows-advanced(): VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "Strategy: " + InspectorModel.solved.strategy;
+                font-size: 10px;
+                font-weight: InspectorModel.solved.strategy-uncertain ? 700 : 400;
+                color: InspectorModel.solved.strategy-uncertain ? Theme.accent-amber : Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            if InspectorModel.solved.strategy-detail != "": Text {
+                text: InspectorModel.solved.strategy-detail;
+                font-size: 9px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
         }
         if InspectorModel.solved.margin-text != "": Text {
             text: "Margin over Critical Angle: " + InspectorModel.solved.margin-text;
@@ -449,14 +655,14 @@ export component TierFormTab inherits VerticalLayout {
             color: InspectorModel.solved.risk-level == 2 ? Theme.danger : (InspectorModel.solved.risk-level == 1 ? Theme.accent-amber : Theme.accent-emerald);
             wrap: word-wrap;
         }
-        if InspectorModel.solved.orbit-status != "": Text {
+        if GuideModel.shows-advanced(): Text {
             text: "Orbit: " + InspectorModel.solved.orbit-status;
             font-size: 10px;
             color: InspectorModel.solved.orbit-incomplete ? Theme.accent-amber : Theme.accent-emerald;
             wrap: word-wrap;
         }
         if InspectorModel.solved.meet-partners != "": InfoLine { text: InspectorModel.solved.meet-partners; }
-        if InspectorModel.solved.imported-meet != "": Text {
+        if GuideModel.shows-advanced(): Text {
             text: "File says this tier " + InspectorModel.solved.imported-meet + " -- use Adopt in the table to switch to it.";
             font-size: 10px;
             color: Theme.accent-cyan;

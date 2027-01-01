@@ -18,7 +18,7 @@
 //!    do everything except make monitor and administrator codes;
 //! 2. the limits (`validate::request`);
 //! 3. the action, through the same control API the coordinator window uses
-//!    ([`ServeCore`]'s methods and `settings::apply_patch`);
+//!    ([`ServeCore`]'s methods, `ServeCore::apply_settings` for a settings change);
 //! 4. for a command, the audit trail: a `CoordinatorEvent::AdminAction` for every subscriber
 //!    (the coordinator's own window included) and one `info` log line,
 //!    `admin action: <name> (<fingerprint>) <action> <target>`.
@@ -44,7 +44,12 @@ use super::{
     restart, results,
 };
 use crate::{
-    control::{status, table::device_name_of_common_name},
+    control::{
+        audit::{AdminActionKind, clean},
+        events::EventReceiver,
+        status,
+        table::device_name_of_common_name,
+    },
     pki::role::{allowlist_in, role_name, subject_common_name},
     serve::{
         ServeCore,
@@ -60,16 +65,16 @@ use pleochroma_net::{
             MIN_STATUS_INTERVAL_MS, idle_close_applies,
         },
         status::{
-            AccessRole, CoordinatorEvent, CoordinatorStatus, JobId, LogLevel, LogLine,
+            AccessRole, CoordinatorEvent, CoordinatorStatus, JobId, LogCursor, LogLevel, LogLine,
             SettingsPatch, fingerprint_short,
         },
         validate,
     },
-    framing::IDLE_READ_TIMEOUT,
+    framing::{FramingError, IDLE_READ_TIMEOUT},
     handshake::UNKNOWN_BUILD_HASH,
     messages::{
-        NetError, PayloadEncoding, PeerRole, Welcome, error_codes, write_control_message,
-        write_message,
+        NetError, PayloadEncoding, PeerRole, Welcome, control_frame_refusal, error_codes,
+        write_control_message,
     },
     tls::{Allowlist, Fingerprint, fingerprint, fingerprint_from_hex, fingerprint_to_hex},
 };
@@ -116,8 +121,8 @@ fn certificate_name(
         .ok()
         .flatten()
         .map(|cn| device_name_of_common_name(&cn).to_owned())
-        .map(|name| name.chars().filter(|c| !c.is_control()).collect::<String>())
-        .filter(|name| !name.trim().is_empty())
+        .map(|name| pleochroma_net::tls::sanitize_allowlist_label(&name))
+        .filter(|name| !name.is_empty())
         .unwrap_or_else(|| fingerprint_short(&fingerprint_to_hex(fingerprint)))
 }
 
@@ -126,17 +131,20 @@ fn certificate_name(
 /// `certificate` is the peer's client certificate (always present over TLS). Anything the gate
 /// refuses gets a plain `ErrorMsg` in place of `WELCOME`, and the connection ends. `admitted`
 /// is called once the `WELCOME` is sent, which is when the connection counts as connected.
+/// `timeouts.handshake` is the total time the `HELLO` may take
+/// (`ConnectionTimeouts::handshake` of the listener the connection came in on).
 ///
 /// # Errors
 ///
 /// [`NetError`] for a transport failure while reading the `HELLO` or inside the session.
-pub fn serve_connection<S: SessionIo>(
+pub fn serve_connection<S: SessionIo + crate::blocks::deadline_stream::TimeoutWrite>(
     mut stream: S,
     role: PeerRole,
     certificate: Option<&rustls::pki_types::CertificateDer<'static>>,
     peer: Option<SocketAddr>,
     host: &Arc<ServeCore>,
     admitted: &dyn Fn(),
+    timeouts: &crate::serve::ConnectionTimeouts,
 ) -> Result<(), NetError> {
     let Some(certificate) = certificate else {
         // Cannot happen over TLS (the server demands a client certificate).
@@ -148,10 +156,11 @@ pub fn serve_connection<S: SessionIo>(
         enabled: host.info.remote_admin && host.control.remote_admin(),
         listed: is_listed(host, role, &fingerprint),
     };
-    let check = handshake::read_and_check_hello_admin(&mut stream, Some(role), policy)?;
+    let check =
+        handshake::read_and_check_hello_admin(&mut stream, Some(role), policy, timeouts.handshake)?;
     match check {
         HelloCheck::Refused(refusal) => {
-            handshake::send_refusal(&mut stream, &refusal);
+            handshake::send_refusal_to(&mut stream, &timeouts.standing_replies(), peer, &refusal);
             Ok(())
         }
         HelloCheck::Accepted(hello) if hello.role == role => {
@@ -166,7 +175,9 @@ pub fn serve_connection<S: SessionIo>(
                 None,
                 PayloadEncoding::Raw,
             );
-            write_message(&mut stream, &welcome)?;
+            timeouts
+                .standing_replies()
+                .message(&mut stream, "admin WELCOME", &welcome)?;
             // Admitted: listed as connected from here on.
             admitted();
             tracing::info!(
@@ -224,6 +235,47 @@ pub fn run<S: SessionIo>(
     .serve()
 }
 
+/// Sends `push` through a session built around `stream`, the way the loop would (tests only).
+#[cfg(test)]
+pub(super) fn send_through<S: SessionIo>(
+    stream: &mut S,
+    host: &Arc<ServeCore>,
+    push: &AdminPush,
+) -> Result<(), NetError> {
+    Session {
+        stream,
+        timeouts: ReadTimeout::default(),
+        access: AccessRole::Admin,
+        who: "Test (ab12cd34)".to_owned(),
+        fingerprint: [0; 32],
+        host,
+        push: None,
+        last_request: Instant::now(),
+    }
+    .send(push)
+}
+
+/// Runs a session on `stream` as if its last request came at `last_request`, so a test decides
+/// how long the session has been quiet without waiting for it (tests only).
+#[cfg(test)]
+pub(super) fn serve_quiet_since<S: SessionIo>(
+    stream: &mut S,
+    host: &Arc<ServeCore>,
+    last_request: Instant,
+) -> Result<(), NetError> {
+    Session {
+        stream,
+        timeouts: ReadTimeout::default(),
+        access: AccessRole::Admin,
+        who: "Test (ab12cd34)".to_owned(),
+        fingerprint: [0; 32],
+        host,
+        push: None,
+        last_request,
+    }
+    .serve()
+}
+
 /// What `Subscribe` switches on.
 struct Push {
     /// The least time between two status pushes.
@@ -237,11 +289,26 @@ struct Push {
     /// Log lines from before the subscription, sent first.
     backlog: VecDeque<LogLine>,
     /// Coordinator events from the subscription on.
-    events: Receiver<CoordinatorEvent>,
+    events: EventReceiver,
     /// Log lines from the subscription on.
     logs: Option<Receiver<LogLine>>,
     /// When the next heartbeat is due.
     next_heartbeat: Instant,
+}
+
+impl Push {
+    /// Called after the events were drained: when the hub reported that this session missed
+    /// some, the full status is due at once and goes out even if it looks unchanged, so the
+    /// administrator's view is rebuilt from the coordinator. The gap itself is never sent on
+    /// (it is no wire event). Returns whether events were missed.
+    fn after_gap(&mut self, now: Instant) -> bool {
+        if self.events.take_lagged().is_none() {
+            return false;
+        }
+        self.next_status = now;
+        self.sent = None;
+        true
+    }
 }
 
 struct Session<'a, S> {
@@ -260,10 +327,41 @@ struct Session<'a, S> {
 /// of the snapshot while it is online), so an idle coordinator pushes nothing.
 fn stable_view(status: &CoordinatorStatus) -> CoordinatorStatus {
     let mut view = status.clone();
+    view.now = 0;
     for device in &mut view.devices {
         device.last_seen = None;
     }
     view
+}
+
+/// What an answer that does not fit one frame becomes.
+const TOO_LARGE_ANSWER: &str = "The answer is too large to send in one message.";
+
+/// The warning a status with cut lists carries.
+const CUT_WARNING: &str = "This list is cut: there are too many entries to send at once.";
+
+/// Cuts every list of `status` to half its length (adding [`CUT_WARNING`] the first time).
+/// False when there is nothing left to cut.
+fn shrink_status(status: &mut CoordinatorStatus) -> bool {
+    fn halve<T>(list: &mut Vec<T>) -> bool {
+        if list.is_empty() {
+            return false;
+        }
+        list.truncate(list.len() / 2);
+        true
+    }
+    let cut = [
+        halve(&mut status.devices),
+        halve(&mut status.jobs),
+        halve(&mut status.render_computers),
+        halve(&mut status.pending_tokens),
+        halve(&mut status.renders),
+    ]
+    .contains(&true);
+    if cut && !status.warnings.iter().any(|w| w == CUT_WARNING) {
+        status.warnings.push(CUT_WARNING.to_owned());
+    }
+    cut
 }
 
 /// An operation that could not be done, as a reply (the sentence is plain words).
@@ -271,21 +369,18 @@ fn failed(message: String) -> AdminError {
     AdminError::new(error_codes::UNSUPPORTED_REQUEST, message)
 }
 
-/// Whether the control API itself publishes the audit event for `request` (the job and
-/// render-computer calls know the label the event shows).
-const fn publishes_its_own_audit(request: &AdminRequest) -> bool {
-    matches!(
-        request,
-        AdminRequest::CancelJob { .. }
-            | AdminRequest::DeleteJob { .. }
-            | AdminRequest::DisconnectWorker { .. }
-    )
-}
-
 impl<S: SessionIo> Session<'_, S> {
     fn serve(&mut self) -> Result<(), NetError> {
         loop {
-            match poll_message::<S, AdminRequest>(self.stream, POLL, &mut self.timeouts)? {
+            let polled =
+                match poll_message::<S, AdminRequest>(self.stream, POLL, &mut self.timeouts) {
+                    Ok(polled) => polled,
+                    Err(error) => {
+                        self.refuse_oversized_frame(&error);
+                        return Err(error);
+                    }
+                };
+            match polled {
                 Poll::Closed => return Ok(()),
                 Poll::Message(request) => {
                     self.last_request = Instant::now();
@@ -309,21 +404,88 @@ impl<S: SessionIo> Session<'_, S> {
         }
     }
 
-    /// Writes one push, refusing one longer than the control bound (a status with a very long
-    /// list) before anything is written: the administrator's reader would close on it.
+    /// Tells the administrator why its connection ends when `error` is a request frame over the
+    /// control limit: an error answer (request 0, no request was read) naming the size it claimed
+    /// and the limit, written before the caller closes the connection. Any other error writes
+    /// nothing. The frame's bytes were never read, so the session cannot go on after this. A
+    /// failed write is only logged: the connection is closing either way.
+    fn refuse_oversized_frame(&mut self, error: &NetError) {
+        let NetError::Framing(framing_error) = error else {
+            return;
+        };
+        let Some(refusal) = control_frame_refusal(framing_error) else {
+            return;
+        };
+        let reply = AdminPush::err(0, AdminError::invalid(refusal.message));
+        if let Err(write_error) = write_control_message(&mut *self.stream, &reply) {
+            tracing::debug!(
+                "admin session: could not tell {} its request was too large: {write_error}",
+                self.who
+            );
+        }
+    }
+
+    /// Writes one push. One longer than the control bound (nothing is written then; the
+    /// administrator's reader would close on it) never costs the connection: a status is sent
+    /// with its lists cut and a warning, an answer becomes an error answer, and a log line or an
+    /// event that is too large is left out.
     fn send(&mut self, push: &AdminPush) -> Result<(), NetError> {
-        write_control_message(&mut *self.stream, push)
+        match write_control_message(&mut *self.stream, push) {
+            Err(NetError::Framing(FramingError::FrameTooLarge { .. })) => self.send_reduced(push),
+            other => other,
+        }
+    }
+
+    /// The fallback of [`Self::send`] for a push that does not fit one frame.
+    fn send_reduced(&mut self, push: &AdminPush) -> Result<(), NetError> {
+        let (req_id, mut status) = match push {
+            AdminPush::Status(status) => (None, status.clone()),
+            AdminPush::Response {
+                req_id,
+                result: Ok(AdminReply::Status(status)),
+            } => (Some(*req_id), status.clone()),
+            AdminPush::Response { req_id, .. } => {
+                tracing::warn!(
+                    "admin session: an answer for {} was too large to send",
+                    self.who
+                );
+                return self.send(&AdminPush::err(
+                    *req_id,
+                    failed(TOO_LARGE_ANSWER.to_owned()),
+                ));
+            }
+            AdminPush::Log(_) | AdminPush::Event(_) | AdminPush::Heartbeat => {
+                tracing::warn!(
+                    "admin session: a push for {} was too large to send",
+                    self.who
+                );
+                return Ok(());
+            }
+        };
+        tracing::warn!(
+            "admin session: the status for {} was too large and is cut",
+            self.who
+        );
+        while shrink_status(&mut status) {
+            let reduced = req_id.map_or_else(
+                || AdminPush::Status(status.clone()),
+                |req_id| AdminPush::ok(req_id, AdminReply::Status(status.clone())),
+            );
+            match write_control_message(&mut *self.stream, &reduced) {
+                Err(NetError::Framing(FramingError::FrameTooLarge { .. })) => {}
+                other => return other,
+            }
+        }
+        req_id.map_or(Ok(()), |req_id| {
+            self.send(&AdminPush::err(req_id, failed(TOO_LARGE_ANSWER.to_owned())))
+        })
     }
 
     /// Answers one request.
     fn handle(&mut self, request: &AdminRequest) -> Result<(), NetError> {
         let req_id = request.req_id();
         if let Err(denied) = permissions::allowed(self.access, request) {
-            tracing::warn!(
-                "admin request refused: {} may not {}",
-                self.who,
-                request.action()
-            );
+            self.host.audit_denied(&self.who, request.action());
             return self.send(&AdminPush::err(req_id, denied));
         }
         if let Err(reason) = validate::request(request) {
@@ -331,14 +493,17 @@ impl<S: SessionIo> Session<'_, S> {
         }
         match request {
             AdminRequest::Subscribe {
-                status_ms, level, ..
+                status_ms,
+                level,
+                after,
+                ..
             } => {
-                self.subscribe(*status_ms, *level);
+                self.subscribe(*status_ms, *level, *after);
                 self.send(&AdminPush::ok(req_id, AdminReply::Done))
             }
             AdminRequest::Status { .. } => {
                 let status = presented(self.access, status::status(self.host));
-                self.send(&AdminPush::ok(req_id, AdminReply::Status(status)))
+                self.send(&AdminPush::ok(req_id, AdminReply::Status(Box::new(status))))
             }
             AdminRequest::FetchResult { job, .. } => self.fetch(req_id, *job),
             _ => {
@@ -351,54 +516,74 @@ impl<S: SessionIo> Session<'_, S> {
         }
     }
 
-    /// Does one command and, when it worked, records it.
+    /// Does one command. The control API audits it under this session's name (see
+    /// [`crate::control::audit`]); a refusal made here, before the API is reached, is audited
+    /// through the same helper.
     fn command(&self, request: &AdminRequest) -> Result<AdminReply, AdminError> {
-        // Looked up first: a removed device's name is gone once the access is.
-        let target = self.target_of(request);
-        let reply = self.act(request)?;
-        self.audit(request, &target);
-        Ok(reply)
+        self.act(request)
+    }
+
+    /// Audits a command this session refused itself.
+    fn refused(&self, kind: AdminActionKind, target: &str, error: AdminError) -> AdminError {
+        let outcome = Err::<(), _>(error.message.clone());
+        self.host.audit(&self.who, kind, target, &outcome);
+        error
     }
 
     /// The action itself, through the control API.
     fn act(&self, request: &AdminRequest) -> Result<AdminReply, AdminError> {
         let host = self.host;
+        let who = self.who.as_str();
         let done = |result: Result<(), String>| result.map(|()| AdminReply::Done).map_err(failed);
         match request {
             AdminRequest::IssueToken { role, name, .. } => {
                 // Refused by the permission table already; refused again here, because a code
                 // for a monitor or an administrator must never be made over the network.
                 if matches!(role, PeerRole::Monitor | PeerRole::Admin) {
-                    return Err(never_remote_denial(NeverRemote::PrivilegedToken));
+                    let target = format!("{} code for {}", role_name(*role), clean(name));
+                    return Err(self.refused(
+                        AdminActionKind::MakeCode,
+                        &target,
+                        never_remote_denial(NeverRemote::PrivilegedToken),
+                    ));
                 }
-                host.issue_token(*role, name)
+                host.issue_token_as(who, *role, name)
                     .map(AdminReply::Token)
                     .map_err(failed)
             }
             AdminRequest::CancelToken { id, .. } => {
-                host.cancel_token(*id);
+                host.cancel_token_as(who, *id);
                 Ok(AdminReply::Done)
             }
             AdminRequest::Revoke { fingerprint, .. } => {
                 let fp = parse_fingerprint(fingerprint)?;
                 if fp == self.fingerprint {
-                    return Err(AdminError::invalid(NOT_YOURSELF));
+                    return Err(self.refused(
+                        AdminActionKind::RemoveAccess,
+                        "this session's own device",
+                        AdminError::invalid(NOT_YOURSELF),
+                    ));
                 }
-                done(host.revoke(&fp))
+                done(host.revoke_as(who, &fp))
             }
             AdminRequest::Rename {
                 fingerprint, name, ..
             } => {
                 let fp = parse_fingerprint(fingerprint)?;
-                done(host.rename(&fp, name))
+                done(host.rename_as(who, &fp, name))
             }
-            AdminRequest::CancelJob { id, .. } => done(host.cancel_job_as(*id, &self.who)),
-            AdminRequest::DeleteJob { id, .. } => done(host.delete_job_as(*id, &self.who)),
-            AdminRequest::DisconnectWorker { id, .. } => {
-                done(host.disconnect_worker_as(*id, &self.who))
+            AdminRequest::CancelJob { id, .. } => done(host.cancel_job_as(*id, who)),
+            AdminRequest::DeleteJob { id, .. } => done(host.delete_job_as(*id, who)),
+            AdminRequest::DisconnectWorker { fingerprint, .. } => {
+                let fp = parse_fingerprint(fingerprint)?;
+                done(host.disconnect_worker_as(&fp, who))
             }
-            AdminRequest::ApplySettings { patch, .. } => done(apply_settings(host, patch)),
-            AdminRequest::Restart { .. } => done(restart::schedule()),
+            AdminRequest::ApplySettings { patch, .. } => done(apply_settings(host, who, patch)),
+            AdminRequest::Restart { .. } => {
+                let outcome = restart::schedule();
+                host.audit(who, AdminActionKind::Restart, "the coordinator", &outcome);
+                done(outcome)
+            }
             AdminRequest::Subscribe { .. }
             | AdminRequest::Status { .. }
             | AdminRequest::FetchResult { .. } => Err(AdminError::invalid(
@@ -407,66 +592,20 @@ impl<S: SessionIo> Session<'_, S> {
         }
     }
 
-    /// What the audit line names as the target of `request`, in plain words.
-    fn target_of(&self, request: &AdminRequest) -> String {
-        match request {
-            AdminRequest::IssueToken { role, name, .. } => {
-                format!("{} code for {}", role_name(*role), clean(name))
-            }
-            AdminRequest::CancelToken { id, .. } => format!("pairing code {}", id.0),
-            AdminRequest::Revoke { fingerprint, .. } => self.device_label(fingerprint),
-            AdminRequest::Rename {
-                fingerprint, name, ..
-            } => format!("{} to {}", self.device_label(fingerprint), clean(name)),
-            AdminRequest::CancelJob { id, .. } | AdminRequest::DeleteJob { id, .. } => {
-                format!("job {}", fingerprint_short(&id.to_hex()))
-            }
-            AdminRequest::DisconnectWorker { id, .. } => format!("render computer {}", id.0),
-            AdminRequest::ApplySettings { .. } => "settings".to_owned(),
-            AdminRequest::Restart { .. } => "the coordinator".to_owned(),
-            AdminRequest::Subscribe { .. }
-            | AdminRequest::Status { .. }
-            | AdminRequest::FetchResult { .. } => String::new(),
-        }
-    }
-
-    /// A device as the audit line shows it: its name, or its short fingerprint.
-    fn device_label(&self, fingerprint_hex: &str) -> String {
-        let hex = fingerprint_hex.trim().to_ascii_lowercase();
-        self.host
-            .control
-            .device_names()
-            .get(&hex)
-            .map_or_else(|| fingerprint_short(&hex), |name| clean(name))
-    }
-
-    /// Records a command that worked: the log line and, for every subscriber, the event.
-    fn audit(&self, request: &AdminRequest, target: &str) {
-        let action = request.action();
-        tracing::info!("admin action: {} {action} {target}", self.who);
-        if !publishes_its_own_audit(request) {
-            self.host
-                .control
-                .hub()
-                .publish(&CoordinatorEvent::AdminAction {
-                    who: self.who.clone(),
-                    action: action.to_owned(),
-                    target: target.to_owned(),
-                });
-        }
-    }
-
     /// Switches the push stream on (or replaces it).
     ///
     /// A monitor gets no log lines at all, whatever level it asks for: a log line can hold a
     /// local folder path or a device name, and a monitor sees the status without such paths
     /// (`CoordinatorStatus::for_monitor`). An administrator gets the log as asked.
-    fn subscribe(&mut self, status_ms: u32, level: Option<LogLevel>) {
+    ///
+    /// `after` is the last log line the administrator already holds: the backlog is only what
+    /// came after it (the whole backlog when it is from another run of this process).
+    fn subscribe(&mut self, status_ms: u32, level: Option<LogLevel>, after: Option<LogCursor>) {
         let now = Instant::now();
         let level = level.filter(|_| self.access != AccessRole::Monitor);
         let (backlog, logs) = level.map_or((Vec::new(), None), |level| {
             let (backlog, receiver) =
-                settings::log::subscribe_with_backlog(level.into(), LOG_BACKLOG);
+                settings::log::subscribe_with_backlog(level.into(), LOG_BACKLOG, after);
             (backlog, Some(receiver))
         });
         self.push = Some(Push {
@@ -500,6 +639,7 @@ impl<S: SessionIo> Session<'_, S> {
                 };
                 out.push(AdminPush::Event(event));
             }
+            push.after_gap(Instant::now());
             if let Some(logs) = &push.logs {
                 for _ in 0..PUSH_BURST {
                     let Ok(line) = logs.try_recv() else {
@@ -513,11 +653,11 @@ impl<S: SessionIo> Session<'_, S> {
             let now = Instant::now();
             if now >= push.next_status {
                 push.next_status = now + push.every;
-                let status = presented(access, status::status(host));
+                let status = presented(access, status::latest(host));
                 let view = stable_view(&status);
                 if push.sent.as_ref() != Some(&view) {
                     push.sent = Some(view);
-                    out.push(AdminPush::Status(status));
+                    out.push(AdminPush::Status(Box::new(status)));
                 }
             }
             if now >= push.next_heartbeat {
@@ -551,36 +691,44 @@ impl<S: SessionIo> Session<'_, S> {
 
 /// Applies a settings change from a remote administrator.
 ///
-/// With a settings file loaded it is validated and saved like the window does; the whole-image
-/// knobs and the jobs per device take effect at once, the rest at the next restart. A headless
-/// coordinator (no settings file) has nothing to save to: a patch that sets only the knobs a
+/// What happens depends on the coordinator's own settings sink
+/// ([`ServeCore::settings_sink`]), not on the process. With the saved sink it is validated and
+/// saved like the window does; the whole-image knobs and the jobs per device take effect at
+/// once, the rest at the next restart. A live-only coordinator (headless) has nothing to save
+/// to: a patch that sets only the knobs a
 /// running coordinator can take is applied live (and answers Ok whether or not a value
 /// changed), and a patch that sets anything else is refused whole, in plain words, so nothing
 /// is half applied.
 ///
-/// A saved or live change is announced as a `SettingsChanged` event. The window's backend
-/// announces saved changes itself through the settings hook (and owns the restart hook), so
-/// this announces only when no window is there.
-fn apply_settings(host: &ServeCore, patch: &SettingsPatch) -> Result<(), String> {
-    if settings::settings_file().is_none() {
-        if patch.sets_restart_fields() {
-            return Err(NO_SETTINGS_FILE.to_owned());
-        }
-        if host.apply_live_checked(patch)? {
-            announce_settings_changed(host, "performance".to_owned());
-        }
-        return Ok(());
+/// A live change is announced here as a `SettingsChanged` event; a saved change is announced by
+/// the settings store's change hook, which the window's backend registers (it also owns the
+/// restart hook).
+fn apply_settings(host: &ServeCore, who: &str, patch: &SettingsPatch) -> Result<(), String> {
+    // The coordinator this session serves says where its settings go, not the process.
+    if host.settings_sink() == crate::serve::SettingsSink::LiveOnly {
+        let outcome = apply_live_only(host, patch);
+        host.audit(who, AdminActionKind::ApplySettings, "settings", &outcome);
+        return outcome;
     }
-    settings::apply_patch(patch)?;
-    let _ = host.apply_live(patch);
-    if !patch.is_empty() && !restart::available() {
-        announce_settings_changed(host, settings::last_change_summary());
+    // A saved change is announced by the settings store's change hook (the window registers it),
+    // with the summary of that change; nothing here announces it a second time. The call
+    // audits it under `who`.
+    host.apply_settings_as(who, patch)
+}
+
+/// The settings of a coordinator that has no file to save to.
+fn apply_live_only(host: &ServeCore, patch: &SettingsPatch) -> Result<(), String> {
+    if patch.sets_restart_fields() {
+        return Err(NO_SETTINGS_FILE.to_owned());
+    }
+    if host.apply_live_checked(patch)? {
+        announce_settings_changed(host, "performance".to_owned());
     }
     Ok(())
 }
 
 /// What a coordinator without a settings file answers to a patch it cannot apply live.
-const NO_SETTINGS_FILE: &str = "This coordinator runs without a settings file, so only the whole-picture limits and the jobs per device can be changed from here. Restart it with new options for the rest.";
+pub(super) const NO_SETTINGS_FILE: &str = "This coordinator runs without a settings file, so only the whole-picture limits, the jobs per device and the render settings of this computer can be changed from here. Restart it with new options for the rest.";
 
 /// Tells every subscriber that the settings changed.
 fn announce_settings_changed(host: &ServeCore, summary: String) {
@@ -604,68 +752,5 @@ fn parse_fingerprint(hex: &str) -> Result<Fingerprint, AdminError> {
         .ok_or_else(|| AdminError::invalid("A device fingerprint is 64 hexadecimal characters."))
 }
 
-/// `text` without control characters, for the audit line.
-fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma_net::admin::status::{CoordinatorState, DeviceStatus};
-
-    #[test]
-    fn the_stable_view_ignores_the_clock_and_nothing_else() {
-        let mut status =
-            CoordinatorStatus::minimal("Studio", "0.12.0", 45, CoordinatorState::Running);
-        let mut device = DeviceStatus::new("Laptop", "ab".repeat(32), PeerRole::Admin);
-        device.online = true;
-        device.last_seen = Some(100);
-        status.devices.push(device);
-
-        let first = stable_view(&status);
-        status.devices[0].last_seen = Some(101);
-        assert_eq!(
-            stable_view(&status),
-            first,
-            "a later last-seen is no change"
-        );
-        status.devices[0].online = false;
-        assert_ne!(stable_view(&status), first, "a device going offline is");
-        status.warnings.push("Encryption is off".to_owned());
-        assert_ne!(stable_view(&status), first);
-    }
-
-    #[test]
-    fn the_job_calls_publish_their_own_audit_event_and_the_rest_do_not() {
-        let job = JobId([1; 16]);
-        assert!(publishes_its_own_audit(&AdminRequest::CancelJob {
-            req_id: 1,
-            id: job
-        }));
-        assert!(publishes_its_own_audit(&AdminRequest::DeleteJob {
-            req_id: 1,
-            id: job
-        }));
-        assert!(!publishes_its_own_audit(&AdminRequest::Restart {
-            req_id: 1
-        }));
-        assert!(!publishes_its_own_audit(&AdminRequest::Revoke {
-            req_id: 1,
-            fingerprint: "ab".repeat(32)
-        }));
-    }
-
-    #[test]
-    fn a_fingerprint_must_be_sixty_four_hex_characters() {
-        assert!(parse_fingerprint(&"ab".repeat(32)).is_ok());
-        assert!(parse_fingerprint("abc").is_err());
-        let error = parse_fingerprint(&"zz".repeat(32)).unwrap_err();
-        assert_eq!(error.code, error_codes::VALIDATION_FAILED);
-    }
-
-    #[test]
-    fn names_in_the_audit_line_lose_control_characters() {
-        assert_eq!(clean("Wall\r\nPC"), "WallPC");
-    }
-}
+mod tests;

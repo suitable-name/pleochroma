@@ -95,7 +95,7 @@ pub(super) fn real_tiles(tile: u32) -> Vec<TileCache> {
         tile,
         ..BuildSettings::default()
     };
-    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings);
+    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings).expect("traceable");
     (0..builder.tile_count())
         .map(|index| builder.build_tile(index))
         .collect()
@@ -366,12 +366,25 @@ mod chunks {
     }
 
     #[test]
+    fn a_path_tile_with_legacy_crystal_records_is_rejected() {
+        let mut chunk = encode_tile(&synthetic_tile(), CacheCompression::None).expect("encodes");
+        assert!(decode_tile(&chunk).is_ok());
+        chunk[8..12].copy_from_slice(&5_u32.to_le_bytes());
+        assert_eq!(
+            decode_tile(&chunk),
+            Err(ChunkError::VersionMismatch { found: 5 })
+        );
+    }
+
+    #[test]
     fn an_absurd_length_is_rejected_before_it_allocates() {
         let mut chunk = encode_tile(&synthetic_tile(), CacheCompression::Zstd).expect("encodes");
         chunk[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(decode_tile(&chunk), Err(ChunkError::BadLength));
     }
 
+    /// A chunk header's claimed size is bounded by what the payload can hold, before any
+    /// codec allocates it.
     #[test]
     fn a_claim_the_payload_cannot_hold_does_not_fit() {
         // Stored: the payload's own length. lz4: 512 bytes a payload byte. zstd: 65536.

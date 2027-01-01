@@ -4,15 +4,15 @@
 // Page contract: every page file `ui/pages/<page>.slint` exports one `<Page>Page` component
 // and one `<Page>State` global. This file imports every page, places it by
 // `ShellState.page`, and re-exports every global below (a global is a Rust type only if this
-// file exports it). A page lane replaces its own file; it never edits this one.
+// file exports it).
 import { Theme, ShellState, Shell } from "frame.slint";
 import { OverviewPage, OverviewState, OvLiveRow, OvActivityRow } from "pages/overview.slint";
 import { DevicesPage, DevicesState, DeviceRowData } from "pages/devices.slint";
 import { RenderPage, RenderState, RcConnectedRow, RcAllowedRow } from "pages/render.slint";
 import { JobsPage, JobsState, JobRowData } from "pages/jobs.slint";
 import { LibraryPage, LibraryState } from "pages/library.slint";
-import { LogPage, LogState } from "pages/log.slint";
-import { SettingsPage, SettingsState, AccessRowData } from "pages/settings.slint";
+import { LogPage, LogState, LogRow } from "pages/log.slint";
+import { SettingsPage, SettingsState, AccessRowData, StepperTiming } from "pages/settings.slint";
 import { WorkerModePage, WorkerModeState } from "pages/worker_mode.slint";
 import { ToolsPage, ToolsState } from "pages/tools.slint";
 import { ShaderCardState } from "shader_card.slint";
@@ -20,6 +20,8 @@ import { WizardPage, WizardState } from "wizard.slint";
 import { PairDialog, PairState } from "pair_dialog.slint";
 import { SwitcherState, SwitcherRow, ForgetDialog } from "switcher.slint";
 import { AddCoordinatorDialog, AddState } from "add_coordinator.slint";
+import { RunHereDialog, RunHereState } from "run_here.slint";
+import { OverlayProbe } from "overlay.slint";
 
 export {
     Theme,
@@ -37,8 +39,10 @@ export {
     JobRowData,
     LibraryState,
     LogState,
+    LogRow,
     SettingsState,
     AccessRowData,
+    StepperTiming,
     WorkerModeState,
     ToolsState,
     WizardState,
@@ -46,6 +50,8 @@ export {
     SwitcherState,
     SwitcherRow,
     AddState,
+    RunHereState,
+    OverlayProbe,
 }
 
 export component AppWindow inherits Window {
@@ -58,11 +64,22 @@ export component AppWindow inherits Window {
     background: Theme.bg-darkest;
     default-font-size: 13px;
 
+    // Leaving "Help another coordinator" (page 7) forgets the pairing link pasted there.
+    property <int> shown-page: ShellState.page;
+    changed shown-page => {
+        if root.shown-page != 7 {
+            WorkerModeState.page-left();
+        }
+    }
+
     Shell {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
+        // While any whole-window overlay is open the shell's own controls are disabled, so the
+        // keyboard cannot leave the overlay into the sidebar or the top bar.
+        modal-open: PairState.open || WizardState.open || AddState.open || SwitcherState.forget-open || RunHereState.open;
         if ShellState.page == 0: OverviewPage { }
         if ShellState.page == 1: DevicesPage { }
         if ShellState.page == 2: RenderPage { }
@@ -94,6 +111,13 @@ export component AppWindow inherits Window {
     }
 
     ForgetDialog {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    RunHereDialog {
         x: 0px;
         y: 0px;
         width: parent.width;

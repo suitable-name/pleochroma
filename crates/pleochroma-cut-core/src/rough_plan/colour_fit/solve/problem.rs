@@ -14,7 +14,7 @@
 //! reference absorption of optical depth 1 (`mc_mean`, `mc_variance`); per channel it is
 //! interpolated linearly in the optical depth `tau_c = -ln(obs_c / mc_mean_clear)` clamped to
 //! `0..=1` (the channel-mean clear estimate; the error this puts into the interpolated weight is
-//! `ln` of the panel's colour factor, a few percent of a term that is itself about 1e-4
+//! `ln` of the panel's color factor, a few percent of a term that is itself about 1e-4
 //! relative), so pale and saturated stones are weighted by the error they really have. The
 //! Monte-Carlo term is scaled by the observation, not the prediction, so the weights do not move
 //! during the iteration and the objective stays comparable between steps.
@@ -29,23 +29,25 @@
 
 use std::sync::atomic::AtomicBool;
 
-use pleochroma::color::body_color::{delta_e_2000, xyz_to_lab};
+use pleochroma::cast::f64_to_f32;
 
 use super::{
     FitConfig, FitError, GAIN_FIXED_SIGMA,
-    diagnostics::whitened_f32,
     models::{FitModel, PriorContext, PriorRow, PriorTag},
-    output::ResidualMap,
 };
 use crate::rough_plan::{
     colour_fit::forward::{
-        ForwardRecords, PixelJacobian, SpectralModel, fold_pixel_jacobian, for_each_pixel_jacobian,
+        FoldPlan, ForwardRecords, PixelJacobian, fold_pixel_jacobian, for_each_pixel_jacobian,
         for_each_pixel_jacobian_in_view,
     },
     photometry::ResampledImage,
 };
 
+mod lab;
 mod pass;
+mod residuals;
+
+pub(super) use lab::rgb_delta_e;
 
 use pass::{Frozen, NORMAL_CHUNK_PIXELS};
 pub(super) use pass::{NormalPart, PixelPass};
@@ -170,6 +172,15 @@ pub(super) struct ViewStats {
     pub s_pp: f64,
 }
 
+/// Where [`Problem::add_gain_prior`] adds the gain prior: the Hessian and the gradient of the
+/// unknowns (`None` for a caller that only wants the objective, which then allocates neither)
+/// and the objective.
+struct GainPriorSink<'a> {
+    hessian: Option<&'a mut [f64]>,
+    gradient: Option<&'a mut [f64]>,
+    cost: &'a mut f64,
+}
+
 /// The observed photos prepared against a set of records.
 pub(super) struct Problem<'a> {
     pub records: &'a ForwardRecords,
@@ -233,12 +244,10 @@ impl<'a> Problem<'a> {
                     };
                     let rel2 = (rel2_ref - rel2_clear).mul_add(depth, rel2_clear)
                         * config.mc_variance_scale;
-                    let variance = (photo + value * value * rel2).max(config.variance_floor);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "inverse sigma is a weight stored as f32 in the per-pixel table"
-                    )]
-                    let weight = (1.0 / variance.sqrt()) as f32;
+                    let monte_carlo = value * value * rel2;
+                    let variance = (photo + monte_carlo).max(config.variance_floor);
+                    // The weight is stored as f32 in the per-pixel table.
+                    let weight = f64_to_f32(1.0 / variance.sqrt());
                     inv_sigma[p][c] = weight;
                     any = true;
                 }
@@ -324,9 +333,11 @@ impl<'a> Problem<'a> {
             self.records,
             &x[..np],
             model.as_spectral(),
-            chunk_pixels,
-            threads,
-            cancel,
+            &FoldPlan {
+                chunk_pixels,
+                threads,
+                cancel,
+            },
             &|| NormalPart::new(np, n),
             &|part: &mut NormalPart, px: PixelJacobian<'_>| pass.add(part, &px),
         )?;
@@ -349,42 +360,48 @@ impl<'a> Problem<'a> {
         threads: usize,
         cancel: &AtomicBool,
     ) -> Result<f64, FitError> {
+        #[cfg(test)]
+        super::seam::count_cost();
         let np = model.n_params();
-        let n = x.len();
         let params = &x[..np];
         let frozen = Frozen {
             inner: model.as_spectral(),
             params,
         };
-        let gains: Vec<f64> = x[np..].iter().map(|g| g.exp()).collect();
+        let gains: Vec<f64> = x[np..].iter().map(|gain| gain.exp()).collect();
         let views = &self.views;
-        let k = self.config.huber_k;
+        let huber_k = self.config.huber_k;
         let parts = fold_pixel_jacobian(
             self.records,
             &[],
             &frozen,
-            NORMAL_CHUNK_PIXELS,
-            threads,
-            cancel,
+            &FoldPlan {
+                chunk_pixels: NORMAL_CHUNK_PIXELS,
+                threads,
+                cancel,
+            },
             &|| 0.0_f64,
             &|sum: &mut f64, px: PixelJacobian<'_>| {
                 let slot = px.view_slot;
                 if !active[slot] {
                     return;
                 }
-                let s = views[slot].inv_sigma[px.pixel];
-                let o = views[slot].obs[px.pixel];
-                for c in 0..3 {
-                    let sc = f64::from(s[c]);
-                    if sc == 0.0 {
+                let inv_sigma = views[slot].inv_sigma[px.pixel];
+                let observed = views[slot].obs[px.pixel];
+                for channel in 0..3 {
+                    let sigma_weight = f64::from(inv_sigma[channel]);
+                    if sigma_weight == 0.0 {
                         continue;
                     }
-                    let u = sc * (f64::from(o[c]) - gains[slot] * px.rgb[c]);
-                    let a = u.abs();
-                    *sum += if a <= k {
-                        0.5 * u * u
+                    let predicted = gains[slot] * px.rgb[channel];
+                    let whitened = sigma_weight * (f64::from(observed[channel]) - predicted);
+                    let magnitude = whitened.abs();
+                    *sum += if magnitude <= huber_k {
+                        0.5 * whitened * whitened
                     } else {
-                        k * a - 0.5 * k * k
+                        let linear = huber_k * magnitude;
+                        let offset = 0.5 * huber_k * huber_k;
+                        linear - offset
                     };
                 }
             },
@@ -394,21 +411,21 @@ impl<'a> Problem<'a> {
             data_cost += part;
         }
         let mut prior = PriorTerms::default();
-        let mut h = vec![0.0; n * n];
-        let mut g = vec![0.0; n];
         self.add_gain_prior(
             x,
             np,
             active,
             ctx.pin_common_gain,
-            &mut h,
-            &mut g,
-            &mut prior.gain,
+            GainPriorSink {
+                hessian: None,
+                gradient: None,
+                cost: &mut prior.gain,
+            },
         );
         let mut rows: Vec<PriorRow> = Vec::new();
         model.prior_rows(params, ctx, &mut rows)?;
-        for r in &rows {
-            prior.add(r.tag, 0.5 * r.value * r.value);
+        for row in &rows {
+            prior.add(row.tag, 0.5 * row.value * row.value);
         }
         Ok(data_cost + prior.total())
     }
@@ -424,12 +441,14 @@ impl<'a> Problem<'a> {
         threads: usize,
         cancel: &AtomicBool,
     ) -> Result<Normal, FitError> {
+        #[cfg(test)]
+        super::seam::count_normal();
         let np = model.n_params();
-        let n = x.len();
+        let unknowns = x.len();
         let params = &x[..np];
         let NormalPart {
-            mut h,
-            mut g,
+            h: mut hessian,
+            g: mut gradient,
             data_cost,
             chi2,
             chi2_robust,
@@ -437,40 +456,44 @@ impl<'a> Problem<'a> {
             ..
         } = self.data_pass(model, x, active, threads, cancel)?;
         // Mirror the upper triangle.
-        for j in 0..n {
-            for l in (j + 1)..n {
-                h[l * n + j] = h[j * n + l];
+        for j in 0..unknowns {
+            for second in (j + 1)..unknowns {
+                hessian[second * unknowns + j] = hessian[j * unknowns + second];
             }
         }
-        let mut h_prior = vec![0.0; n * n];
+        let mut h_prior = vec![0.0; unknowns * unknowns];
         let mut prior = PriorTerms::default();
         self.add_gain_prior(
             x,
             np,
             active,
             ctx.pin_common_gain,
-            &mut h_prior,
-            &mut g,
-            &mut prior.gain,
+            GainPriorSink {
+                hessian: Some(&mut h_prior),
+                gradient: Some(&mut gradient),
+                cost: &mut prior.gain,
+            },
         );
         let mut rows: Vec<PriorRow> = Vec::new();
         model.prior_rows(params, ctx, &mut rows)?;
-        for r in &rows {
-            prior.add(r.tag, 0.5 * r.value * r.value);
-            for &(i, vi) in &r.entries {
-                g[i] += r.value * vi;
-                for &(j, vj) in &r.entries {
-                    h_prior[i * n + j] += vi * vj;
+        for row in &rows {
+            prior.add(row.tag, 0.5 * row.value * row.value);
+            for &(i, value_i) in &row.entries {
+                let gradient_term = row.value * value_i;
+                gradient[i] += gradient_term;
+                for &(j, value_j) in &row.entries {
+                    let hessian_term = value_i * value_j;
+                    h_prior[i * unknowns + j] += hessian_term;
                 }
             }
         }
-        for i in 0..n * n {
-            h[i] += h_prior[i];
+        for (total, extra) in hessian.iter_mut().zip(&h_prior) {
+            *total += extra;
         }
         Ok(Normal {
-            h,
+            h: hessian,
             h_prior,
-            g,
+            g: gradient,
             cost: data_cost + prior.total(),
             data_cost,
             prior,
@@ -480,7 +503,7 @@ impl<'a> Problem<'a> {
         })
     }
 
-    /// The constraint function of the colour search at `x`: the plain data
+    /// The constraint function of the color search at `x`: the plain data
     /// chi-square plus twice the cost of the gain prior (all views active, the common mode pinned
     /// by `config.fix_common_gain`), i.e. `-2 ln` of the likelihood with the calibration
     /// knowledge about the gains but without the priors of the spectral model.
@@ -488,15 +511,23 @@ impl<'a> Problem<'a> {
         &self,
         model: &dyn FitModel,
         x: &[f64],
+        cancel: &AtomicBool,
     ) -> Result<f64, FitError> {
         let np = model.n_params();
-        let chi2 = self.data_chi2(model, x)?;
-        let n = x.len();
+        let chi2 = self.data_chi2(model, x, cancel)?;
         let active = vec![true; self.view_count()];
-        let mut h = vec![0.0; n * n];
-        let mut g = vec![0.0; n];
         let mut cost = 0.0;
-        self.add_gain_prior(x, np, &active, false, &mut h, &mut g, &mut cost);
+        self.add_gain_prior(
+            x,
+            np,
+            &active,
+            false,
+            GainPriorSink {
+                hessian: None,
+                gradient: None,
+                cost: &mut cost,
+            },
+        );
         Ok(2.0f64.mul_add(cost, chi2))
     }
 
@@ -514,53 +545,66 @@ impl<'a> Problem<'a> {
         ctx: &PriorContext<'_>,
     ) -> Result<PriorTerms, FitError> {
         let np = params.len();
-        let n = np + log_gains.len();
         let mut x = params.to_vec();
         x.extend_from_slice(log_gains);
         let mut terms = PriorTerms::default();
         let active = vec![true; self.view_count()];
-        let mut h = vec![0.0; n * n];
-        let mut g = vec![0.0; n];
         self.add_gain_prior(
             &x,
             np,
             &active,
             ctx.pin_common_gain,
-            &mut h,
-            &mut g,
-            &mut terms.gain,
+            GainPriorSink {
+                hessian: None,
+                gradient: None,
+                cost: &mut terms.gain,
+            },
         );
         let mut rows: Vec<PriorRow> = Vec::new();
         model.prior_rows(params, ctx, &mut rows)?;
-        for r in &rows {
-            terms.add(r.tag, 0.5 * r.value * r.value);
+        for row in &rows {
+            terms.add(row.tag, 0.5 * row.value * row.value);
         }
         Ok(terms)
     }
 
     /// The plain chi-square of the data term, `sum u^2`, at `x` over all views: the evaluation of
-    /// a candidate without any derivative (the metamer verification).
-    pub(super) fn data_chi2(&self, model: &dyn FitModel, x: &[f64]) -> Result<f64, FitError> {
+    /// a candidate without any derivative (the metamer verification). A raised `cancel` ends the
+    /// sweep within one pixel with [`FitError::Cancelled`].
+    pub(super) fn data_chi2(
+        &self,
+        model: &dyn FitModel,
+        x: &[f64],
+        cancel: &AtomicBool,
+    ) -> Result<f64, FitError> {
         let np = model.n_params();
         let frozen = Frozen {
             inner: model.as_spectral(),
             params: &x[..np],
         };
-        let gains: Vec<f64> = x[np..].iter().map(|g| g.exp()).collect();
+        let gains: Vec<f64> = x[np..].iter().map(|gain| gain.exp()).collect();
         let mut chi2 = 0.0;
-        for_each_pixel_jacobian(self.records, &[], &frozen, &mut |px: PixelJacobian<'_>| {
-            let view = &self.views[px.view_slot];
-            let s = view.inv_sigma[px.pixel];
-            let o = view.obs[px.pixel];
-            let gain = gains[px.view_slot];
-            for c in 0..3 {
-                let sc = f64::from(s[c]);
-                if sc != 0.0 {
-                    let u = sc * (f64::from(o[c]) - gain * px.rgb[c]);
-                    chi2 += u * u;
+        for_each_pixel_jacobian(
+            self.records,
+            &[],
+            &frozen,
+            cancel,
+            &mut |px: PixelJacobian<'_>| {
+                let view = &self.views[px.view_slot];
+                let inv_sigma = view.inv_sigma[px.pixel];
+                let observed = view.obs[px.pixel];
+                let gain = gains[px.view_slot];
+                for channel in 0..3 {
+                    let sigma_weight = f64::from(inv_sigma[channel]);
+                    if sigma_weight != 0.0 {
+                        let predicted = gain * px.rgb[channel];
+                        let whitened = sigma_weight * (f64::from(observed[channel]) - predicted);
+                        let square = whitened * whitened;
+                        chi2 += square;
+                    }
                 }
-            }
-        })?;
+            },
+        )?;
         Ok(chi2)
     }
 
@@ -591,39 +635,72 @@ impl<'a> Problem<'a> {
         np: usize,
         active: &[bool],
         pin_common: bool,
-        h: &mut [f64],
-        g: &mut [f64],
-        cost: &mut f64,
+        sink: GainPriorSink<'_>,
     ) {
-        let n = x.len();
-        let sd2 = 1.0 / (self.config.gain_sigma * self.config.gain_sigma);
-        let sm = self.common_gain_sigma(pin_common);
-        let sm2 = 1.0 / (sm * sm);
-        let slots: Vec<usize> = (0..self.view_count()).filter(|&s| active[s]).collect();
-        for slot in 0..self.view_count() {
-            if !active[slot] {
-                let q = np + slot;
-                h[q * n + q] += sd2;
-                g[q] += x[q] * sd2;
-                *cost += 0.5 * x[q] * x[q] * sd2;
+        let GainPriorSink {
+            mut hessian,
+            mut gradient,
+            cost,
+        } = sink;
+        #[cfg(test)]
+        {
+            if hessian.is_some() {
+                super::seam::count_gain_prior_matrix();
             }
+        }
+        let unknowns = x.len();
+        let deviation_precision = 1.0 / (self.config.gain_sigma * self.config.gain_sigma);
+        let common_sigma = self.common_gain_sigma(pin_common);
+        let common_precision = 1.0 / (common_sigma * common_sigma);
+        let slots: Vec<usize> = (0..self.view_count())
+            .filter(|&slot| active[slot])
+            .collect();
+        let inactive = active
+            .iter()
+            .enumerate()
+            .take(self.view_count())
+            .filter(|(_, on)| !**on);
+        for (slot, _) in inactive {
+            let index = np + slot;
+            if let Some(hessian) = hessian.as_deref_mut() {
+                hessian[index * unknowns + index] += deviation_precision;
+            }
+            if let Some(gradient) = gradient.as_deref_mut() {
+                let gradient_term = x[index] * deviation_precision;
+                gradient[index] += gradient_term;
+            }
+            let cost_term = 0.5 * x[index] * x[index] * deviation_precision;
+            *cost += cost_term;
         }
         if slots.is_empty() {
             return;
         }
         let count = slots.len() as f64;
-        let mean = slots.iter().map(|&s| x[np + s]).sum::<f64>() / count;
-        *cost += 0.5 * mean * mean * sm2;
-        for &s in &slots {
-            let dev = x[np + s] - mean;
-            *cost += 0.5 * dev * dev * sd2;
-            g[np + s] += dev * sd2 + mean * sm2 / count;
+        let mean = slots.iter().map(|&slot| x[np + slot]).sum::<f64>() / count;
+        let mean_cost = 0.5 * mean * mean * common_precision;
+        *cost += mean_cost;
+        for &slot in &slots {
+            let deviation = x[np + slot] - mean;
+            let deviation_cost = 0.5 * deviation * deviation * deviation_precision;
+            *cost += deviation_cost;
+            if let Some(gradient) = gradient.as_deref_mut() {
+                let own_pull = deviation * deviation_precision;
+                let common_pull = mean * common_precision / count;
+                gradient[np + slot] += own_pull + common_pull;
+            }
         }
-        let common = sm2 / (count * count) - sd2 / count;
-        for &s in &slots {
-            for &t in &slots {
-                let diagonal = if s == t { sd2 } else { 0.0 };
-                h[(np + s) * n + np + t] += diagonal + common;
+        let Some(hessian) = hessian else {
+            return;
+        };
+        let common = common_precision / (count * count) - deviation_precision / count;
+        for &first in &slots {
+            for &second in &slots {
+                let diagonal = if first == second {
+                    deviation_precision
+                } else {
+                    0.0
+                };
+                hessian[(np + first) * unknowns + np + second] += diagonal + common;
             }
         }
     }
@@ -632,21 +709,33 @@ impl<'a> Problem<'a> {
     /// calibration knowledge about the gains that the metamer spread keeps (the model priors it
     /// leaves out).
     pub(super) fn gain_prior_hessian(&self, np: usize) -> Vec<f64> {
-        let n = np + self.view_count();
-        let mut h = vec![0.0; n * n];
-        let mut g = vec![0.0; n];
+        let unknowns = np + self.view_count();
+        let mut hessian = vec![0.0; unknowns * unknowns];
+        let mut gradient = vec![0.0; unknowns];
         let mut cost = 0.0;
         let active = vec![true; self.view_count()];
-        self.add_gain_prior(&vec![0.0; n], np, &active, false, &mut h, &mut g, &mut cost);
-        h
+        self.add_gain_prior(
+            &vec![0.0; unknowns],
+            np,
+            &active,
+            false,
+            GainPriorSink {
+                hessian: Some(&mut hessian),
+                gradient: Some(&mut gradient),
+                cost: &mut cost,
+            },
+        );
+        hessian
     }
 
-    /// The held-out statistics of the view in `slot` for the model parameters `params`.
+    /// The held-out statistics of the view in `slot` for the model parameters `params`. A raised
+    /// `cancel` ends the sweep within one pixel with [`FitError::Cancelled`].
     pub(super) fn view_stats(
         &self,
         model: &dyn FitModel,
         params: &[f64],
         slot: usize,
+        cancel: &AtomicBool,
     ) -> Result<ViewStats, FitError> {
         let frozen = Frozen {
             inner: model.as_spectral(),
@@ -667,19 +756,24 @@ impl<'a> Problem<'a> {
             &[],
             &frozen,
             slot,
+            cancel,
             &mut |px: PixelJacobian<'_>| {
-                let s = view.inv_sigma[px.pixel];
-                if s.contains(&0.0) {
+                #[cfg(test)]
+                super::seam::count_view_stats_pixel();
+                let inv_sigma = view.inv_sigma[px.pixel];
+                if inv_sigma.contains(&0.0) {
                     return;
                 }
-                let o = view.obs[px.pixel];
+                let observed = view.obs[px.pixel];
                 stats.pixels += 1;
-                for c in 0..3 {
-                    let sc2 = f64::from(s[c]) * f64::from(s[c]);
-                    stats.mean_obs[c] += f64::from(o[c]);
-                    stats.mean_pred[c] += px.rgb[c];
-                    stats.s_po += sc2 * px.rgb[c] * f64::from(o[c]);
-                    stats.s_pp += sc2 * px.rgb[c] * px.rgb[c];
+                for channel in 0..3 {
+                    let weight = f64::from(inv_sigma[channel]) * f64::from(inv_sigma[channel]);
+                    stats.mean_obs[channel] += f64::from(observed[channel]);
+                    stats.mean_pred[channel] += px.rgb[channel];
+                    let cross = weight * px.rgb[channel] * f64::from(observed[channel]);
+                    stats.s_po += cross;
+                    let square = weight * px.rgb[channel] * px.rgb[channel];
+                    stats.s_pp += square;
                 }
             },
         )?;
@@ -691,91 +785,4 @@ impl<'a> Problem<'a> {
         }
         Ok(stats)
     }
-
-    /// The whitened residual of every pixel, `None` where the pixel is not used.
-    pub(super) fn whitened_all(
-        &self,
-        model: &dyn FitModel,
-        x: &[f64],
-    ) -> Result<Vec<Vec<Option<[f64; 3]>>>, FitError> {
-        let np = model.n_params();
-        let frozen = Frozen {
-            inner: model.as_spectral(),
-            params: &x[..np],
-        };
-        self.whitened_with(&frozen, &x[np..])
-    }
-
-    /// The whitened residual of every pixel for a spectral model without free parameters and the
-    /// log-gains `log_gains` (one per view, in the order of the records).
-    pub(super) fn whitened_with(
-        &self,
-        spectral: &dyn SpectralModel,
-        log_gains: &[f64],
-    ) -> Result<Vec<Vec<Option<[f64; 3]>>>, FitError> {
-        let gains: Vec<f64> = log_gains.iter().map(|g| g.exp()).collect();
-        let mut out: Vec<Vec<Option<[f64; 3]>>> = self
-            .views
-            .iter()
-            .map(|v| vec![None; v.width * v.height])
-            .collect();
-        for_each_pixel_jacobian(self.records, &[], spectral, &mut |px: PixelJacobian<'_>| {
-            let view = &self.views[px.view_slot];
-            let s = view.inv_sigma[px.pixel];
-            if s.iter().all(|v| *v == 0.0) {
-                return;
-            }
-            let o = view.obs[px.pixel];
-            let gain = gains[px.view_slot];
-            let mut u = [0.0; 3];
-            for c in 0..3 {
-                u[c] = f64::from(s[c]) * (f64::from(o[c]) - gain * px.rgb[c]);
-            }
-            out[px.view_slot][px.pixel] = Some(u);
-        })?;
-        Ok(out)
-    }
-
-    /// The residual maps at `x` (without the structure scores, see `diagnostics`).
-    pub(super) fn residual_maps(
-        &self,
-        model: &dyn FitModel,
-        x: &[f64],
-    ) -> Result<Vec<ResidualMap>, FitError> {
-        let all = self.whitened_all(model, x)?;
-        Ok(self
-            .views
-            .iter()
-            .zip(all)
-            .map(|(view, pixels)| ResidualMap {
-                view: view.view,
-                width: view.width,
-                height: view.height,
-                whitened: pixels
-                    .iter()
-                    .map(|p| p.map_or([0.0; 3], whitened_f32))
-                    .collect(),
-                valid: pixels.iter().map(Option::is_some).collect(),
-                moran: 0.0,
-                rms: 0.0,
-            })
-            .collect())
-    }
-}
-
-/// CIELAB of a linear camera RGB read as linear sRGB, relative to the white `(1, 1, 1)`: the
-/// colour of a transmittance image, for the cross-validation and its reports.
-pub(super) fn rgb_to_lab(rgb: [f64; 3]) -> [f64; 3] {
-    let [r, g, b] = rgb.map(|v| v.max(0.0));
-    let xyz = [
-        0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b,
-        0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b,
-        0.019_333_9 * r + 0.119_192_0 * g + 0.950_304_1 * b,
-    ];
-    xyz_to_lab(xyz, [0.950_47, 1.0, 1.088_83])
-}
-
-/// CIEDE2000 between two linear camera RGB colours read as linear sRGB.
-pub(super) fn rgb_delta_e(a: [f64; 3], b: [f64; 3]) -> f64 {
-    delta_e_2000(rgb_to_lab(a), rgb_to_lab(b))
 }

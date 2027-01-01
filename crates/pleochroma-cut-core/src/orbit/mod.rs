@@ -51,3 +51,4 @@ mod tests;
 pub use model::{
     INDEX_TOLERANCE, OrbitUnit, expected_orbit, mirror_indices, orbit_units, rotate_indices,
 };
+pub(crate) use model::{SAME_POSITION_EPSILON, ring_distance};

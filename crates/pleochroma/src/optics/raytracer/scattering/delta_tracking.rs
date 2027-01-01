@@ -24,10 +24,10 @@
 //! The homogeneous part of the medium (the absorption, the Henyey-Greenstein haze and the silk of
 //! [`super::oriented`]) keeps its own estimator. The two are independent Poisson processes, so
 //! they superpose: the homogeneous free flight `t_h` is drawn first (the same draw
-//! [`maybe_scatter_oriented`] makes), tracking runs over `[0, min(t_h, hit_t))`, and whichever
+//! [`super::oriented::maybe_scatter_oriented`] makes), tracking runs over `[0, min(t_h, hit_t))`, and whichever
 //! event comes first wins. A reflection at `t < min(t_h, hit_t)` weighs each channel by
 //! `exp(-(c_k - c_hero) t)` for the homogeneous extinction `c_k` times its tracking ratio. When
-//! tracking finds nothing, [`maybe_scatter_oriented`] decides the homogeneous event as before and
+//! tracking finds nothing, [`super::oriented::maybe_scatter_oriented`] decides the homogeneous event on its own and
 //! the product of the null-collision ratios multiplies the result.
 //!
 //! In a zoned host the homogeneous part is the zoned estimator
@@ -38,6 +38,10 @@
 //!
 //! A reflection is a specular event with a mosaic lobe: it takes no scattering-point next-event
 //! estimate and no phase-function MIS partner. It depolarizes, like every scattering event here.
+//! The same holds for every other scatter in such a stone: its scattering-point next-event
+//! estimate is off (`oriented::try_scatter_step_oriented`), because the shadow ray's
+//! transmittance has no reflection term, so a light sample would add light the structure took
+//! away.
 //!
 //! # Randoms
 //!
@@ -45,15 +49,17 @@
 //! [`BRAGG_ACCEPT_STREAM`] at index `i`; the mosaic perturbation uses [`BRAGG_MOSAIC_U_STREAM`]
 //! and [`BRAGG_MOSAIC_V_STREAM`]. At most [`MAX_TENTATIVE_COLLISIONS`] collisions are followed,
 //! or twice the expected count `sigma_bar * L` plus a margin where that is more; a segment that
-//! would need more still is treated as passed.
+//! would need more still is treated as passed. The GPU never follows more than
+//! [`MAX_TENTATIVE_COLLISIONS`] (`BRAGG_GPU_COLLISION_LIMIT` in `12_bragg_domains.wgsl`), so the
+//! GPU backend declines a structure whose cap exceeds it (`gpu_backend::bragg_exceeds_gpu_cap`)
+//! and the CPU renders the scene.
 
 use super::{
     super::{
         NUM_CHANNELS,
-        camera::Ray,
-        sampling::{DISTANCE_SAMPLE_STREAM, hash_u32},
+        sampling::{DISTANCE_SAMPLE_STREAM, hash_u32, unit_draw},
     },
-    oriented::{OrientedMedium, OrientedScatter, maybe_scatter_oriented},
+    oriented::{OrientedScatter, OrientedSegment, SegmentFrame, maybe_scatter_oriented_in},
 };
 use crate::optics::{
     inclusions::{
@@ -84,14 +90,12 @@ pub(crate) fn tentative_collision_cap(sigma_bar: f32, t_max_model: f32) -> u32 {
     let expected = sigma_bar * t_max_model;
     if expected.is_finite() && expected > 0.0 {
         let wanted = 2.0f32.mul_add(expected, 64.0).min(1_048_576.0);
-        // `wanted` is in 64 ..= 2^20 here, so the conversion is exact in range.
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "in range"
-        )]
-        let wanted = wanted as u32;
-        MAX_TENTATIVE_COLLISIONS.max(wanted)
+        // `wanted` is in 64 ..= 2^20 here: a positive normal float whose integer part is the
+        // mantissa with its implicit bit, shifted by the exponent (no float-to-int cast).
+        let bits = wanted.to_bits();
+        let exponent = (bits >> 23).saturating_sub(127).min(23);
+        let mantissa = (bits & 0x007F_FFFF) | 0x0080_0000;
+        MAX_TENTATIVE_COLLISIONS.max(mantissa >> (23 - exponent))
     } else {
         MAX_TENTATIVE_COLLISIONS
     }
@@ -101,7 +105,7 @@ pub(crate) fn tentative_collision_cap(sigma_bar: f32, t_max_model: f32) -> u32 {
 /// limited to `[0, 1)`.
 pub(crate) fn draw(rng_seed: u32, bounce: u32, stream: u32, index: u32) -> f32 {
     let salt = hash_u32(index.wrapping_mul(0x9E37_79B9).wrapping_add(stream));
-    let u = (hash_u32(rng_seed ^ hash_u32(bounce ^ salt)) as f32) / 4_294_967_295.0;
+    let u = unit_draw(rng_seed, bounce, salt);
     u.min(1.0 - 1e-6)
 }
 
@@ -230,49 +234,44 @@ pub(crate) fn bragg_reflect_weights(
 
 /// What [`maybe_scatter_oriented_bragg`] found.
 pub(crate) struct BraggScatter {
-    /// The scattering event, in the same shape as [`maybe_scatter_oriented`]'s.
+    /// The scattering event, in the same shape as [`super::oriented::maybe_scatter_oriented`]'s.
     pub(crate) scatter: OrientedScatter,
     /// Whether the event is a Bragg reflection (no scattering-point NEE, no phase MIS) rather
     /// than a homogeneous scatter.
-    #[cfg_attr(
-        not(any(test, feature = "gpu-self-test")),
-        expect(
-            dead_code,
-            reason = "read by the tests and the GPU transport checks only"
-        )
-    )]
+    ///
+    /// Read by the tests and the GPU transport checks only, so it exists only in their builds.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub(crate) bragg: bool,
 }
 
-/// [`maybe_scatter_oriented`] for a medium that also holds a Bragg domain structure.
+/// [`super::oriented::maybe_scatter_oriented`] for a medium that also holds a Bragg domain structure.
 ///
 /// `Some` if an event fired strictly before `hit_t`; `None` if the path survived to the facet
 /// (`stokes` and `path_pdf` then carry the survival weight, null collisions included). `ray` is
 /// the segment's start and direction, which tracking needs and the homogeneous estimator does
 /// not. See the module documentation for the composition.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "maybe_scatter_oriented's own per-ray inputs plus the structure and the ray origin"
-)]
 pub(crate) fn maybe_scatter_oriented_bragg(
-    medium: &OrientedMedium<'_>,
+    segment: OrientedSegment<'_>,
     structure: &BraggStructure,
     alphas: &[f32; NUM_CHANNELS],
-    ray: Ray,
-    hit_t: f32,
-    rng_seed: u32,
-    bounce: u32,
     stokes: &mut [StokesVector; NUM_CHANNELS],
     path_pdf: &mut [f32; NUM_CHANNELS],
 ) -> Option<BraggScatter> {
+    let OrientedSegment {
+        medium,
+        ray,
+        hit_t,
+        rng_seed,
+        bounce,
+    } = segment;
     let hero = medium.hero_idx;
     let path_scale = medium.path_scale;
     // The homogeneous extinction per channel, per absorption-length unit, and the hero's free
     // flight with the very draw `maybe_scatter_oriented` makes.
-    let sigma_s: [f32; NUM_CHANNELS] = medium.sigma_s_channels(ray.dir).map(|s| s / path_scale);
+    let frame = medium.frame(ray.dir);
+    let sigma_s: [f32; NUM_CHANNELS] = frame.sigma_s_channels().map(|s| s / path_scale);
     let sigma_t_hero = (alphas[hero] + sigma_s[hero]).max(1e-12);
-    let dist_rand =
-        (hash_u32(rng_seed ^ hash_u32(bounce ^ DISTANCE_SAMPLE_STREAM)) as f32) / 4_294_967_295.0;
+    let dist_rand = unit_draw(rng_seed, bounce, DISTANCE_SAMPLE_STREAM);
     let t_homogeneous_model = -((1.0 - dist_rand).max(1e-7).ln()) / sigma_t_hero / path_scale;
 
     let track = track_bragg(
@@ -314,13 +313,21 @@ pub(crate) fn maybe_scatter_oriented_bragg(
                     new_dir,
                     phase_ratio: [1.0; NUM_CHANNELS],
                     hero_phase: 0.0,
+                    frame,
                 },
+                #[cfg(any(test, feature = "gpu-self-test"))]
                 bragg: true,
             })
         }
         BraggEvent::Pass => {
-            let event = maybe_scatter_oriented(
-                medium, alphas, ray.dir, hit_t, rng_seed, bounce, stokes, path_pdf,
+            let event = maybe_scatter_oriented_in(
+                medium,
+                SegmentFrame { frame, sigma_s },
+                alphas,
+                hit_t,
+                (rng_seed, bounce),
+                stokes,
+                path_pdf,
             );
             for k in 0..NUM_CHANNELS {
                 stokes[k] = stokes[k].scale(track.null_weight[k]);
@@ -328,6 +335,7 @@ pub(crate) fn maybe_scatter_oriented_bragg(
             }
             event.map(|scatter| BraggScatter {
                 scatter,
+                #[cfg(any(test, feature = "gpu-self-test"))]
                 bragg: false,
             })
         }

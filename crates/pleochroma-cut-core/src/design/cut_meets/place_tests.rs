@@ -6,24 +6,8 @@ use crate::{design::Design, preform::PreformSpec};
 use glam::DVec3;
 
 /// The published Pentalume Sapphire (`designs/Pentalume_Sapphire/Pentalume_Sapphire.asc`),
-/// whose depths are the meet-point re-issue's. Inlined verbatim, line endings aside.
-const PENTALUME_REISSUE: &str = "\
-GemCad 5.0
-g 80 0
-y 5 y
-I 1.7680773735046387
-H Pentalume Sapphire
-H Designed by Niklas Gussek
-a -44.6 0.7320997926 0 n P1_Five_broad_mains 16 32 48 64
-a 90 1 0 n G1_Five_long_sides 16 32 48 64 G Set stone size.
-a -41.9 0.7652954996 3 n P2_Ten_culet_splits 13 19 29 35 45 51 61 67 77
-a 90 1.1280169178 8 n G2_Five_clipping_flats 24 40 56 72
-a -44.4 0.8192817262 8 n P3_Five_corner_guards 24 40 56 72
-a 37.9 0.6474728844 0 n C1_Five_broad_bezels 16 32 48 64
-a 32 0.6334255166 8 n C2_Five_corner_bezels 24 40 56 72
-a 29.9 0.5941508544 4 n C3_Ten_stars 12 20 28 36 44 52 60 68 76
-a 0 0.3662153277 n Table
-";
+/// whose depths are the meet-point re-issue's. The text lives once, in `design::tests::fixtures`
+const PENTALUME_REISSUE: &str = crate::design::tests::fixtures::PENTALUME_REISSUE;
 
 /// Pentalume's tiers, in the order the file stores them.
 const P2: usize = 2;

@@ -4,6 +4,7 @@ use super::{
         max_scale_with_scratch, solve,
     },
     piece::{ASSIGNMENTS, Norm, stone_scale},
+    tests::Lcg,
 };
 
 /// [`max_scale_dual_with_scratch`] with a fresh workspace.
@@ -584,10 +585,10 @@ fn test_lp_one_hundred_fifty_rows_with_inset_matches_the_box() {
 
 /// The next value in `[0, 1)` of a fixed-seed linear congruential generator.
 fn lcg_unit(state: &mut u64) -> f64 {
-    *state = state
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    (*state >> 11) as f64 / (1u64 << 53) as f64
+    let mut rng = Lcg(*state);
+    let value = rng.unit();
+    *state = rng.0;
+    value
 }
 
 /// A random unit vector.
@@ -670,6 +671,8 @@ pub(super) fn random_problem(state: &mut u64, plane_count: usize, pebble: bool) 
     rows
 }
 
+/// The dual and the tableau scales agree on both arms: above 1e-6 they match, at or below
+/// 1e-6 the dual scale is also at most 1e-6.
 #[test]
 fn test_lp_dual_agrees_with_the_tableau_solver() {
     let mut state: u64 = 0x2468_ACE0_1357_9BDF;

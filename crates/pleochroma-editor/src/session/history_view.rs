@@ -4,25 +4,55 @@
 //! ones), lets the cutter jump to any of them, and draws a small picture of the design at
 //! each. This module is the plain-data half of that:
 //!
-//! - [`EditorSession::history_entries`] and [`EditorSession::history_position`] read the
-//!   list;
+//! - [`EditorSession::history_entries`], [`EditorSession::history_entries_ref`] and
+//!   [`EditorSession::history_revisions`] read the list;
+//! - [`EditorSession::undo_hint`] and [`EditorSession::redo_hint`] name the step the next
+//!   undo takes back or the next redo brings back, in the same forward words the list shows;
 //! - [`EditorSession::jump_to`] moves the design to a position in one call. It is only
 //!   walking along the history (the same undos and redos), so it is not itself a step: the
 //!   steps it walks over stay where they are and a jump back is another jump. Making an
 //!   edit after a jump back drops the undone steps, exactly as after an ordinary undo;
-//! - [`EditorSession::design_at`] and [`HistorySnapshot`] work out a copy of the design at
-//!   another position without touching the session, so a worker thread can draw it.
+//! - [`EditorSession::design_at`], [`EditorSession::designs_along`] and [`HistorySnapshot`]
+//!   work out a copy of the design at another position without touching the session, so a
+//!   worker thread can draw it;
+//! - [`EditorSession::history_identities`], [`EditorSession::history_identity_at`] and
+//!   [`EditorSession::history_position_of`] turn between positions and the stable
+//!   [`HistoryDesignId`] of the design at each position, and [`HistorySnapshot`] answers
+//!   the same for the history it was taken with.
+//!
+//! # Shared steps
+//!
+//! The session and every [`HistorySnapshot`] share one list of immutable step records (the
+//! words, the revision and the replay edits of each step). Taking a snapshot shares that
+//! list instead of copying the history, its words or its edits. The first change after a
+//! snapshot takes a new list of the same shared records for the session alone, so the
+//! snapshot keeps answering for the moment it was taken. A merge into the newest step (a
+//! coalesced nudge or drag) builds one new record for that step and leaves every earlier
+//! record shared.
 //!
 //! # Generation
 //!
-//! A jump bumps the generation ONCE at the end, however many steps it walked, so a
-//! background job sees one change, and the saved mark compares the same way it would after
-//! one edit. The selections are renumbered after every single step, as repeated undos
-//! would, so they keep following their tiers.
+//! A jump that moves at least one step advances generation once and expires the
+//! previous notice, even if a later step fails. The final history revision
+//! determines whether the design is saved. Selections follow tiers from the
+//! starting position to the last position reached, including tiers temporarily
+//! absent at intermediate steps.
 
-use super::{EditChange, EditorSession, TierIndexMap};
-use pleochroma_cut_core::{Design, EditError, History, HistoryEntry, JumpError};
-use std::{fmt, sync::atomic::Ordering};
+use super::{EditChange, EditorSession, TierIndexMap, TierRows, saved::Point};
+use pleochroma_cut_core::{Design, EditError, HistoryEntry, JumpError};
+use std::{fmt, sync::Arc};
+
+mod identity;
+mod steps;
+pub use identity::HistoryDesignId;
+pub(super) use identity::design_now;
+pub use steps::SharedSteps;
+#[cfg(test)]
+mod identity_tests;
+#[cfg(test)]
+mod label_tests;
+#[cfg(test)]
+mod sharing_tests;
 
 /// What [`EditorSession::jump_to`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +67,9 @@ pub struct JumpOutcome {
     /// jump is still the design's solve. `true` when nothing moved. A failed replay carries
     /// no such flag: treat it as stale.
     pub finish_only: bool,
+    /// Whether every step the jump walked changes neither geometry nor look
+    /// ([`pleochroma_cut_core::Edit::changes_no_look`]). `true` when nothing moved.
+    pub no_look: bool,
 }
 
 /// Why [`EditorSession::jump_to`] did not reach the position.
@@ -63,79 +96,147 @@ impl std::error::Error for JumpFailure {
 
 /// A detached copy of a design and its history, from which the design at any step can be
 /// worked out on another thread while the session goes on being edited.
+///
+/// The snapshot shares the session's immutable step records: taking it copies the design
+/// and shares the history's words, revisions and edits, never copying them. The design is
+/// its own copy, standing at [`Self::position`]. It keeps the document's identity and the
+/// history's base at the moment it was taken, so its position identities stay the ones of
+/// the history it holds after the session moves on.
 #[derive(Debug, Clone)]
 pub struct HistorySnapshot {
     design: Design,
-    history: History,
+    steps: Arc<SharedSteps>,
+    position: usize,
+    document: Arc<()>,
+    base: Point,
 }
 
 impl HistorySnapshot {
-    /// The steps the snapshot's history holds, oldest first -- see [`History::entries`].
+    /// The steps the snapshot's history holds, oldest first -- see
+    /// [`pleochroma_cut_core::History::entries`].
     #[must_use]
     pub fn entries(&self) -> Vec<HistoryEntry> {
-        self.history.entries()
+        self.steps.entries()
+    }
+
+    /// [`Self::entries`] with each step's words borrowed from the shared record, so no
+    /// label is copied out.
+    #[must_use]
+    pub fn entries_ref(&self) -> Vec<HistoryEntryRef<'_>> {
+        self.steps.entry_refs()
+    }
+
+    /// The revision of every step, oldest first, without copying any words.
+    #[must_use]
+    pub fn revisions(&self) -> Vec<u64> {
+        self.steps.revisions()
     }
 
     /// The step the snapshot's design stands at.
     #[must_use]
     pub const fn position(&self) -> usize {
-        self.history.len_undo()
+        self.position
     }
 
     /// A copy of the design at `position` -- see [`EditorSession::design_at`].
     ///
     /// # Errors
     ///
-    /// [`History::design_at`]'s error.
+    /// [`JumpError::OutOfRange`] when `position` is past the last step;
+    /// [`JumpError::Replay`] when a step cannot be replayed.
     pub fn design_at(&self, position: usize) -> Result<Design, JumpError> {
-        self.history.design_at(&self.design, position)
+        let mut designs = self.designs_along(&[position])?;
+        Ok(designs.remove(0))
     }
+
+    /// A copy of the design at each position in `positions`, replayed from the snapshot's
+    /// design without changing it -- see [`EditorSession::designs_along`].
+    ///
+    /// # Errors
+    ///
+    /// [`JumpError::OutOfRange`] when a position is past the last step;
+    /// [`JumpError::Replay`] when a step between the snapshot's design and a requested
+    /// position cannot be replayed.
+    pub fn designs_along(&self, positions: &[usize]) -> Result<Vec<Design>, JumpError> {
+        steps::designs_along(&self.design, &self.steps, positions)
+    }
+}
+
+/// One step of the history as a borrowed view: its words are not copied out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryEntryRef<'a> {
+    /// What the step did, worded forwards -- see [`HistoryEntry::label`].
+    pub label: &'a str,
+    /// See [`HistoryEntry::position`].
+    pub position: usize,
+    /// See [`HistoryEntry::revision`].
+    pub revision: u64,
+    /// See [`HistoryEntry::undone`].
+    pub undone: bool,
+}
+
+/// What [`EditorSession::coalescing_probe`] read from the description log before a coalescing
+/// call: the log's length and the address of its first entry's text.
+#[derive(Clone, Copy)]
+pub struct CoalescingProbe {
+    len: usize,
+    first: Option<*const u8>,
 }
 
 impl EditorSession {
     /// Every step of the history, oldest first, the undone ones last -- see
-    /// [`History::entries`]. Entry `i` is at position `i + 1`.
+    /// [`pleochroma_cut_core::History::entries`]. Entry `i` is at position `i + 1`.
     #[must_use]
     pub fn history_entries(&self) -> Vec<HistoryEntry> {
-        self.history.entries()
+        self.steps.entries()
     }
 
-    /// The words for the Undo hint: what the next undo takes back. A step that was given its
-    /// own words ([`History::apply_labeled`], like opening a saved variant) keeps them;
-    /// otherwise the words are those of the edit the undo replays
-    /// ([`pleochroma_cut_core::Edit::describe`]). Empty when there is nothing to undo.
+    /// [`Self::history_entries`] with each step's words borrowed from the shared record, so
+    /// no label is copied out.
+    #[must_use]
+    pub fn history_entries_ref(&self) -> Vec<HistoryEntryRef<'_>> {
+        self.steps.entry_refs()
+    }
+
+    /// The revision of every step, oldest first, without copying any words.
+    #[must_use]
+    pub fn history_revisions(&self) -> Vec<u64> {
+        self.steps.revisions()
+    }
+
+    /// The words for the Undo hint: the step the next undo takes back, worded as the
+    /// History list words it -- what the step did. An ordinary edit's sentence comes from
+    /// [`pleochroma_cut_core::Edit::describe`]; a step given its own words (for instance
+    /// opening a saved variant through [`Self::try_apply_mapped`]) keeps them. Empty when
+    /// there is nothing to undo.
     #[must_use]
     pub fn undo_hint(&self) -> String {
-        self.history.undo_label().map_or_else(
-            || {
-                self.history
-                    .peek_undo()
-                    .map_or_else(String::new, |edit| edit.describe(&self.design))
-            },
-            str::to_owned,
-        )
+        self.steps
+            .done
+            .last()
+            .map_or_else(String::new, |step| step.label.to_string())
     }
 
-    /// [`Self::undo_hint`] for the next redo.
+    /// [`Self::undo_hint`] for the step the next redo brings back. Empty when there is
+    /// nothing to redo.
     #[must_use]
     pub fn redo_hint(&self) -> String {
-        self.history.redo_label().map_or_else(
-            || {
-                self.history
-                    .peek_redo()
-                    .map_or_else(String::new, |edit| edit.describe(&self.design))
-            },
-            str::to_owned,
-        )
+        self.steps
+            .undone
+            .last()
+            .map_or_else(String::new, |step| step.label.to_string())
     }
 
-    /// The step the design stands at: 0 before any step, up to the number of steps.
+    /// The current position, from the oldest reachable design (0) to the last step.
+    /// Eviction shifts these positions: for work keyed to a design rather than a position
+    /// number use [`Self::history_identity_at`] and [`Self::history_position_of`], and
+    /// [`Self::save_point`] to identify a save.
     #[must_use]
     pub const fn history_position(&self) -> usize {
         self.history.len_undo()
     }
 
-    /// A copy of the design as it stands at `position` (0 is the design before any step),
+    /// A copy of the design at `position` (0 is the oldest reachable design),
     /// worked out by replaying the steps between here and there on the copy. The session is
     /// not touched: this is what a "save this step as a variant" or a thumbnail uses.
     ///
@@ -147,13 +248,97 @@ impl EditorSession {
         self.history.design_at(&self.design, position)
     }
 
-    /// A detached copy of the design and its history -- see [`HistorySnapshot`].
+    /// A copy of the design at each position in `positions`, replayed from the design now.
+    /// The session is not touched.
+    ///
+    /// The walk replays each step between the current position and the furthest requested
+    /// position once: backwards through the done steps down to the lowest requested position
+    /// at or below the current one, and forwards through the undone (redo) steps up to the
+    /// highest requested position above it. A design is kept at every requested position the
+    /// walk passes. The results come in the order `positions` gives them.
+    ///
+    /// # Errors
+    ///
+    /// [`JumpError::OutOfRange`] when a position is past the last step;
+    /// [`JumpError::Replay`] when a step on the way cannot be replayed.
+    pub fn designs_along(&self, positions: &[usize]) -> Result<Vec<Design>, JumpError> {
+        steps::designs_along(&self.design, &self.steps, positions)
+    }
+
+    /// A detached copy of the design and its history -- see [`HistorySnapshot`]. The
+    /// snapshot shares the immutable step records with this session; only the design is
+    /// copied.
     #[must_use]
     pub fn history_snapshot(&self) -> HistorySnapshot {
         HistorySnapshot {
             design: self.design.clone(),
-            history: self.history.clone(),
+            steps: Arc::clone(&self.steps),
+            position: self.history_position(),
+            document: Arc::clone(self.saved.document()),
+            base: self.saved.base(),
         }
+    }
+
+    /// Records a newly pushed step after `History::apply`, `apply_labeled` or a coalescing
+    /// push accepted its edit: the edit's forward words, its revision and its inverse.
+    pub(crate) fn record_pushed_step(&mut self, label: String) {
+        let history = &self.history;
+        Arc::make_mut(&mut self.steps).push_step(label, history);
+    }
+
+    /// What a coalescing call can show about the description log before it runs: the log's
+    /// length and the address of its first entry's text. [`Self::record_coalesced_step`]
+    /// compares them after the call to tell a pushed step from a merge into the newest step.
+    pub(crate) fn coalescing_probe(&self) -> CoalescingProbe {
+        let log = self.history.description_log();
+        CoalescingProbe {
+            len: log.len(),
+            first: log.first().map(|text| text.as_ptr()),
+        }
+    }
+
+    /// Records the step a coalescing call pushed or merged into, after `History` accepted its
+    /// edit. A push appends to the description log (shifting its oldest entry out once the
+    /// log is full); a merge only rewrites the log's last entry. At the cap a push therefore
+    /// moves another entry's text into first place, while a merge leaves the first entry's
+    /// text where it was.
+    pub(crate) fn record_coalesced_step(&mut self, label: String, probe: CoalescingProbe) {
+        let pushed = {
+            let log = self.history.description_log();
+            let first_moved = match (probe.first, log.first()) {
+                (Some(before), Some(after)) => !std::ptr::eq(before, after.as_ptr()),
+                (None, None) => false,
+                _ => true,
+            };
+            log.len() > probe.len || (probe.len > 1 && first_moved)
+        };
+        let history = &self.history;
+        let record = Arc::make_mut(&mut self.steps);
+        if pushed {
+            record.push_step(label, history);
+        } else {
+            record.merge_step(label);
+        }
+    }
+
+    /// [`pleochroma_cut_core::History::undo`], moving the shared step record with it.
+    pub(crate) fn undo_recorded(&mut self) -> Result<bool, EditError> {
+        let moved = self.history.undo(&mut self.design)?;
+        if moved {
+            let history = &self.history;
+            Arc::make_mut(&mut self.steps).moved_undo(history);
+        }
+        Ok(moved)
+    }
+
+    /// [`pleochroma_cut_core::History::redo`], moving the shared step record with it.
+    pub(crate) fn redo_recorded(&mut self) -> Result<bool, EditError> {
+        let moved = self.history.redo(&mut self.design)?;
+        if moved {
+            let history = &self.history;
+            Arc::make_mut(&mut self.steps).moved_redo(history);
+        }
+        Ok(moved)
     }
 
     /// Moves the design to `position` -- as many undos or redos as it takes -- and bumps the
@@ -171,27 +356,26 @@ impl EditorSession {
     }
 
     /// [`Self::jump_to`], also returning how the steps it replayed renumbered the tier
-    /// rows (all of them composed into one map, also when the jump stopped on a failed
-    /// step), for a caller that keeps a row selection of its own and must make it follow
+    /// rows from the initial position to the last successful step, for a caller
+    /// that keeps a row selection of its own and must make it follow
     /// its tier the way [`Self::multi_selected`] does. See [`TierIndexMap::map_table_row`]
     /// and, for the counts it needs, [`JumpOutcome::change`].
     pub fn jump_to_mapped(
         &mut self,
         position: usize,
     ) -> (Result<JumpOutcome, JumpFailure>, TierIndexMap) {
-        let mut composed = TierIndexMap::default();
         let steps = self.history.len_total();
         if position > steps {
             let failure = JumpFailure {
                 error: JumpError::OutOfRange { position, steps },
                 change: None,
             };
-            return (Err(failure), composed);
+            return (Err(failure), TierIndexMap::default());
         }
-        self.expire_relation_notice();
-        let before = self.tier_counts();
-        let mut moved = false;
+        let start = self.history_position();
+        let before = (start != position).then(|| TierRows::capture(&self.design, None));
         let mut finish_only = true;
+        let mut no_look = true;
         let failure = loop {
             let current = self.history.len_undo();
             if current == position {
@@ -205,21 +389,34 @@ impl EditorSession {
             } else {
                 self.history.peek_undo()
             };
-            finish_only &= next.is_some_and(|edit| edit.keeps_masts(&self.design));
-            match self.step_history(forward, &mut composed) {
-                Ok(true) => moved = true,
+            finish_only &= next.is_some_and(pleochroma_cut_core::Edit::keeps_masts);
+            no_look &= next.is_some_and(pleochroma_cut_core::Edit::changes_no_look);
+            let step = if forward {
+                self.redo_recorded()
+            } else {
+                self.undo_recorded()
+            };
+            match step {
+                Ok(true) => {}
                 // Nothing left to replay in that direction, which the range check above
                 // rules out; stop rather than loop.
                 Ok(false) => break None,
                 Err(error) => break Some(error),
             }
         };
-        let change = moved.then(|| self.finish_jump(before));
+        let (change, map) = match before {
+            Some(rows) if self.history_position() != start => {
+                let (change, map) = self.record_replay(&rows);
+                (Some(change), map)
+            }
+            _ => (None, TierIndexMap::default()),
+        };
         let result = match failure {
             None => Ok(JumpOutcome {
                 change,
                 position: self.history.len_undo(),
                 finish_only,
+                no_look,
             }),
             Some(error) => Err(JumpFailure {
                 error: JumpError::Replay {
@@ -229,69 +426,19 @@ impl EditorSession {
                 change,
             }),
         };
-        (result, composed)
-    }
-
-    /// One undo (`forward == false`) or redo (`forward == true`) with the selections
-    /// renumbered after it and the generation left alone. The step's row renumbering is
-    /// appended to `composed`.
-    fn step_history(
-        &mut self,
-        forward: bool,
-        composed: &mut TierIndexMap,
-    ) -> Result<bool, EditError> {
-        let next = if forward {
-            self.history.peek_redo()
-        } else {
-            self.history.peek_undo()
-        };
-        let renumbering = next.map(TierIndexMap::of);
-        let moved = if forward {
-            self.history.redo(&mut self.design)?
-        } else {
-            self.history.undo(&mut self.design)?
-        };
-        if moved {
-            self.renumber_selection(renumbering.as_ref());
-            if let Some(step) = &renumbering {
-                composed.extend(step);
-            }
-        }
-        Ok(moved)
-    }
-
-    /// The single generation bump of a jump, and the description of what it changed.
-    fn finish_jump(&self, (tier_count_before, concave_count_before): (usize, usize)) -> EditChange {
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tier_count_after, concave_count_after) = self.tier_counts();
-        EditChange {
-            generation,
-            tier_count_before,
-            tier_count_after,
-            concave_count_before,
-            concave_count_after,
-        }
+        (result, map)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        session::tests::saved::seed_pending_notice, test_support::tier_with_indices as tier,
+    };
     use pleochroma::geometry::meet_solver::MeetConstraint;
-    use pleochroma_cut_core::{ConstraintTier, Edit};
+    use pleochroma_cut_core::Edit;
     use std::time::Duration;
-
-    fn tier(name: &str, angle_deg: f64) -> ConstraintTier {
-        ConstraintTier {
-            angle_deg,
-            name: name.to_string(),
-            indices: Vec::new(),
-            constraint: MeetConstraint::ScaleReference(0.5),
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        }
-    }
 
     /// A session with three tiers added (steps 1 to 3) and the design after each step
     /// (`snapshots[0]` is the design before any).
@@ -305,7 +452,7 @@ mod tests {
             session
                 .apply(Edit::AddTier {
                     index,
-                    tier: tier(name, angle),
+                    tier: tier(name, angle, &[], MeetConstraint::ScaleReference(0.5)),
                 })
                 .expect("add must apply");
             snapshots.push(session.design.clone());
@@ -348,7 +495,7 @@ mod tests {
         session
             .apply(Edit::AddTier {
                 index: 0,
-                tier: tier("P1", -40.0),
+                tier: tier("P1", -40.0, &[], MeetConstraint::ScaleReference(0.5)),
             })
             .unwrap();
         session
@@ -388,6 +535,39 @@ mod tests {
         );
         let (mut session, _) = three_adds();
         assert!(!session.jump_to(1).unwrap().finish_only);
+    }
+
+    #[test]
+    fn a_jump_reports_whether_it_crossed_a_look() {
+        let mut session = add_then_two_finishes();
+        for value in [1.1, 1.2] {
+            session
+                .set_printed_proportions(Some(
+                    pleochroma::geometry::stone_metrics::ExternalProportions {
+                        lw: Some(value),
+                        ..Default::default()
+                    },
+                ))
+                .expect("the step applies")
+                .expect("the figures differ");
+        }
+        let seen: Vec<_> = [3, 5, 2, 2, 0]
+            .into_iter()
+            .map(|position| {
+                let outcome = session.jump_to(position).expect("jumps");
+                (outcome.no_look, outcome.finish_only)
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (true, true),
+                (true, true),
+                (false, true),
+                (true, true),
+                (false, false),
+            ]
+        );
     }
 
     #[test]
@@ -442,12 +622,16 @@ mod tests {
         // Behind the history's back the design loses its newest tier, so undoing step 3
         // (which removes tier 2) cannot work.
         session.design.tiers.truncate(2);
+        session.mark_saved();
+        seed_pending_notice(&mut session);
         let generation = session.current_generation();
         let failure = session.jump_to(0).unwrap_err();
         assert!(matches!(failure.error, JumpError::Replay { at: 3, .. }));
         assert_eq!(failure.change, None, "nothing moved before the failure");
         assert_eq!(session.history_position(), 3);
         assert_eq!(session.current_generation(), generation);
+        assert!(!session.is_dirty());
+        assert!(session.take_relation_notice().is_some());
     }
 
     #[test]
@@ -457,19 +641,24 @@ mod tests {
             session
                 .apply(Edit::AddTier {
                     index,
-                    tier: tier(name, angle),
+                    tier: tier(name, angle, &[], MeetConstraint::ScaleReference(0.5)),
                 })
                 .unwrap();
         }
-        // Step 3 re-angles tier 0; its undo only needs tier 0. Step 2 added tier 1; its undo
-        // needs tier 1, which the corruption below removes.
+        // Simulate an imported history missing tier 1. Its add cannot be undone,
+        // but the newer angle change still replays back to this saved design.
+        session.design.tiers.truncate(1);
+        session.design.tier_ids.truncate(1);
+        let saved = session.design.clone();
+        session.mark_saved();
         session
             .apply(Edit::ModifyTier {
                 index: 0,
-                tier: tier("P1", -41.0),
+                tier: tier("P1", -41.0, &[], MeetConstraint::ScaleReference(0.5)),
             })
             .unwrap();
-        session.design.tiers.truncate(1);
+        assert!(session.is_dirty());
+        seed_pending_notice(&mut session);
         let generation = session.current_generation();
         let failure = session.jump_to(0).unwrap_err();
         assert!(matches!(failure.error, JumpError::Replay { at: 2, .. }));
@@ -478,6 +667,9 @@ mod tests {
         assert_eq!(session.current_generation(), generation + 1);
         assert_eq!(session.history_position(), 2);
         assert!((session.design.tiers[0].angle_deg + 40.0).abs() < 1e-9);
+        assert_eq!(session.design, saved);
+        assert!(!session.is_dirty());
+        assert!(session.take_relation_notice().is_none());
     }
 
     #[test]
@@ -525,7 +717,7 @@ mod tests {
         session
             .apply(Edit::AddTier {
                 index: 0,
-                tier: tier("X", -20.0),
+                tier: tier("X", -20.0, &[], MeetConstraint::ScaleReference(0.5)),
             })
             .unwrap();
         assert_eq!(snapshot.position(), 3);
@@ -541,7 +733,7 @@ mod tests {
         session
             .apply(Edit::AddTier {
                 index: 0,
-                tier: tier("P1", -40.0),
+                tier: tier("P1", -40.0, &[], MeetConstraint::ScaleReference(0.5)),
             })
             .unwrap();
         let mut seen = Vec::new();

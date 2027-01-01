@@ -184,6 +184,42 @@ fn combined_matches_separate_on_near_tolerance_slivers() {
     }
 }
 
+/// Two parallel planes whose offsets differ by more than the exact-repeat threshold
+/// of `dedup_planes` and by less than the face tolerance both collected the same ring, so
+/// the measured volume counted the face twice (5.6 for the 4.8 box) and the mesh carried
+/// two coincident +X faces. They are one plane now, the smaller offset binding.
+#[test]
+fn parallel_planes_closer_than_the_face_tolerance_own_one_face() {
+    use super::mesh_volume;
+    let want = 4.8;
+    for outer in [1.0 + 5e-9, 1.0 + 5e-6, 1.0 + 1.5e-5] {
+        for first in [true, false] {
+            let mut planes = unit_box(0.6);
+            if first {
+                planes.insert(0, (DVec3::X, outer));
+            } else {
+                planes.push((DVec3::X, outer));
+            }
+            let label = format!("outer +X at {outer}, first {first}");
+            let metrics = measure_solid(&planes).unwrap_or_else(|| panic!("{label}: no metrics"));
+            assert!(
+                ((metrics.volume - want) / want).abs() < 1e-6,
+                "{label}: measured volume {}",
+                metrics.volume
+            );
+            let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+                panic!("{label}: the mesh is not closed");
+            };
+            assert_eq!(mesh.rings.len(), 6, "{label}: one face per box side");
+            assert!(
+                ((mesh_volume(&mesh) - want) / want).abs() < 1e-6,
+                "{label}: mesh volume {}",
+                mesh_volume(&mesh)
+            );
+        }
+    }
+}
+
 fn counted<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     FEASIBLE_VERTEX_CALLS.with(|c| c.set(0));
     FACE_RING_CALLS.with(|c| c.set(0));
@@ -208,6 +244,137 @@ fn combined_builds_one_arrangement_and_one_ring_per_plane() {
 }
 
 #[test]
+fn owned_combined_keeps_the_coincident_table_and_measures_one_arrangement() {
+    let mut planes = scaled(&unit_box(0.75), 8.0);
+    planes.push(planes[2]); // Plane 6 is the table cut, coincident with preform wall 2.
+    let expected_mesh = super::build_solid_mesh_owned(&planes, 6);
+    let (expected_metrics, expected_vertices) =
+        measure_solid_with_vertices(&planes).expect("a closed box");
+
+    let ((status, measured), enumerations, rings) =
+        counted(|| super::build_solid_mesh_and_measure_with_vertices_owned(&planes, 6));
+    assert_eq!(enumerations, 1);
+    assert_eq!(rings, 6);
+    assert_status_bits(&status, &expected_mesh, "coincident table");
+    let SolidStatus::Closed(mesh) = status else {
+        panic!("missing box mesh");
+    };
+    let (owner, _) = mesh
+        .rings
+        .iter()
+        .find(|(_, ring)| ring.iter().all(|v| v.y == 6.0))
+        .expect("top face");
+    assert_eq!(*owner, 6);
+    assert!(mesh.facet_id.contains(&6));
+    assert!(!mesh.facet_id.contains(&2));
+    let (metrics, vertices) = measured.expect("a measurable box");
+    assert_metrics_bits(&metrics, &expected_metrics, "coincident table");
+    assert_eq!(
+        vertices.into_iter().map(bits).collect::<Vec<_>>(),
+        expected_vertices.into_iter().map(bits).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn owned_combined_reports_incomplete_without_measures_above_the_plane_limit() {
+    let mut planes = unit_box(1.0);
+    planes.resize(crate::geometry::brep::MAX_PLANES + 1, planes[2]);
+    assert!(matches!(
+        super::build_solid_mesh_and_measure_with_vertices_owned(&planes, 6),
+        (
+            SolidStatus::Incomplete {
+                reason: super::SolidIncompleteReason::ResourceLimit
+            },
+            None
+        )
+    ));
+}
+
+#[test]
+fn solid_build_probe_counts_repeated_work_only_for_the_selected_planes() {
+    use crate::geometry::tool::ToolPrimitive;
+    use glam::Vec3;
+
+    let planes = unit_box(1.0);
+    let tools = [ToolPrimitive::cylinder(Vec3::Y, Vec3::Z, 0.5, 1.5)];
+    let ((), counts) = super::count_solid_builds(&planes, || {
+        // Equal plane count and normals, different offsets.
+        let (other, measured) = build_solid_mesh_and_measure(&unit_box(0.75));
+        assert!(matches!(other, SolidStatus::Closed(_)));
+        assert!(measured.is_some());
+
+        let (status, metrics) = build_solid_mesh_and_measure(&planes);
+        let SolidStatus::Closed(flat) = status else {
+            panic!("missing flat box");
+        };
+        assert_eq!(measure_solid(&planes), metrics);
+        let first = super::build_solid_mesh_geom_from_flat(&planes, &tools, &flat);
+        let second = super::build_solid_mesh_geom(&planes, &tools);
+        let (SolidStatus::Closed(a), SolidStatus::Closed(b)) = (first, second) else {
+            panic!("missing carved box");
+        };
+        assert_eq!(a, b);
+        // A separate weight calculation would measure a third time.
+        assert!(super::mesh_volume(&a) > 0.0);
+    });
+    assert_eq!(
+        counts,
+        super::SolidBuildCounts {
+            arrangements: 3,
+            meshes: 2,
+            measurements: 2,
+            carves: 2,
+            volumes: 3,
+        }
+    );
+}
+
+#[test]
+fn from_flat_reuses_the_carved_volume_and_only_reports_closed_volumes() {
+    use crate::geometry::tool::ToolPrimitive;
+    use glam::Vec3;
+
+    let planes = unit_box(1.0);
+    let SolidStatus::Closed(flat) = build_solid_mesh(&planes) else {
+        panic!("missing flat box");
+    };
+    let tools = [ToolPrimitive::cylinder(Vec3::Y, Vec3::Z, 0.5, 1.5)];
+    let ((status, volume), counts) = super::count_solid_builds(&planes, || {
+        super::build_solid_mesh_geom_from_flat_with_volume(&planes, &tools, &flat)
+    });
+    let SolidStatus::Closed(carved) = status else {
+        panic!("missing carved box");
+    };
+    assert_eq!(
+        counts,
+        super::SolidBuildCounts {
+            carves: 1,
+            volumes: 1,
+            ..super::SolidBuildCounts::default()
+        }
+    );
+    let SolidStatus::Closed(reference) =
+        super::build_solid_mesh_geom_from_flat(&planes, &tools, &flat)
+    else {
+        panic!("missing reference carve");
+    };
+    assert_eq!(carved, reference);
+    assert_eq!(
+        volume.map(f64::to_bits),
+        Some(super::mesh_volume(&reference).to_bits())
+    );
+
+    let (unchanged, volume) =
+        super::build_solid_mesh_geom_from_flat_with_volume(&planes, &[], &flat);
+    assert_eq!(volume, Some(8.0));
+    assert!(matches!(unchanged, SolidStatus::Closed(mesh) if mesh == flat));
+
+    let full_cut = [ToolPrimitive::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 4.0)];
+    let removed = super::build_solid_mesh_geom_from_flat_with_volume(&planes, &full_cut, &flat);
+    assert!(matches!(removed, (SolidStatus::Degenerate { .. }, None)));
+}
+
+#[test]
 fn the_mesh_alone_builds_one_ring_per_plane() {
     let planes = brilliant();
     let deduped = dedup_planes(&planes).len();
@@ -218,6 +385,93 @@ fn the_mesh_alone_builds_one_ring_per_plane() {
         rings, deduped,
         "the volume and the triangulation share each ring"
     );
+}
+
+/// A roof whose ridge `(0.5, 0.75)` lies in the table: the walls `+-x` and `+-z`, the floor,
+/// the table `y <= 0.75`, a 45 degree facet (`x + y = 1.25`) and a 30 degree facet of mast
+/// `left` that meets it at the ridge when `left` is [`RIDGE_MAST`].
+fn ridge_in_the_table(left: f64) -> Vec<(DVec3, f64)> {
+    let tiny = 6.123_233_995_736_766e-17;
+    vec![
+        (DVec3::new(1.0, tiny, -2.449_293_598_294_706_4e-16), 1.0),
+        (DVec3::new(-1.0, tiny, 1.224_646_799_147_353_2e-16), 1.0),
+        (DVec3::new(tiny, tiny, 1.0), 0.75),
+        (DVec3::new(-1.836_970_198_721_029_7e-16, tiny, -1.0), 0.75),
+        (DVec3::new(0.0, -1.0, 0.0), 0.625),
+        (DVec3::new(0.0, 1.0, 0.0), 0.75),
+        (
+            DVec3::new(
+                std::f64::consts::FRAC_1_SQRT_2.next_down(),
+                std::f64::consts::FRAC_1_SQRT_2,
+                -1.731_912_112_470_986_3e-16,
+            ),
+            0.883_883_476_483_184_4,
+        ),
+        (
+            DVec3::new(
+                -0.499_999_999_999_999_94,
+                0.866_025_403_784_438_7,
+                6.123_233_995_736_765e-17,
+            ),
+            left,
+        ),
+    ]
+}
+
+const RIDGE_MAST: f64 = 0.399_519_052_838_328_95;
+const RIDGE_VOLUME: f64 = 2.963_221_420_742_506_5;
+
+fn assert_ridge_volume(planes: &[(DVec3, f64)], label: &str) {
+    let volume = measure_solid(planes).expect(label).volume;
+    assert!(
+        (volume - RIDGE_VOLUME).abs() <= 1e-12 * RIDGE_VOLUME,
+        "{label}: volume {volume}"
+    );
+    assert!(
+        matches!(build_solid_mesh(planes), SolidStatus::Closed(_)),
+        "{label}: closed mesh"
+    );
+    assert_combined_matches_separate(planes, label);
+}
+
+/// A table that touches the roof only along its ridge, within a few ulp of the mast, leaves
+/// the stone closed. Fails when the table's ulp-wide sliver at one end of the ridge keeps the
+/// faces beside it from pairing.
+#[test]
+fn a_plane_touching_only_the_ridge_leaves_the_stone_closed() {
+    for ulps in -8_i64..=8 {
+        let bits = RIDGE_MAST
+            .to_bits()
+            .checked_add_signed(ulps)
+            .expect("a positive mast");
+        let planes = ridge_in_the_table(f64::from_bits(bits));
+        assert_ridge_volume(&planes, &format!("{ulps} ulp"));
+    }
+}
+
+/// The same planes without the `-z` wall stay unbounded.
+#[test]
+fn a_ridge_stone_without_a_wall_is_still_unbounded() {
+    let mut planes = ridge_in_the_table(RIDGE_MAST.next_up());
+    planes.remove(3);
+    assert!(measure_solid(&planes).is_none());
+    assert!(matches!(
+        build_solid_mesh(&planes),
+        SolidStatus::Unbounded { .. }
+    ));
+    assert_combined_matches_separate(&planes, "missing wall");
+}
+
+/// A table 1e-9 below the ridge owns a narrow face, and keeps it.
+#[test]
+fn a_narrow_table_below_the_ridge_keeps_its_face() {
+    let mut planes = ridge_in_the_table(RIDGE_MAST);
+    planes[5].1 -= 1e-9;
+    assert_ridge_volume(&planes, "narrow table");
+    let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+        panic!("narrow table: closed mesh");
+    };
+    assert!(mesh.rings.iter().any(|(id, _)| *id == 5), "the table face");
 }
 
 #[test]

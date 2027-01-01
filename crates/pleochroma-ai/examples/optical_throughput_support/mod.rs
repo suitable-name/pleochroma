@@ -266,6 +266,11 @@ pub fn diagnostics_delta(before: &OpticalDiagnostics, after: &OpticalDiagnostics
         "launches": after.launches - before.launches, "rays": after.rays - before.rays,
         "spectral_exponentials": after.spectral_exponentials - before.spectral_exponentials,
         "service_wall_micros": after.service_wall_micros - before.service_wall_micros,
+        "batch_coalesce_window_micros": after.batch_coalesce_window_micros,
+        "batch_collection_micros": after.batch_collection_micros - before.batch_collection_micros,
+        "batch_coalesce_wait_micros": after.batch_coalesce_wait_micros - before.batch_coalesce_wait_micros,
+        "batch_coalesce_overshoot_micros": after.batch_coalesce_overshoot_micros
+            - before.batch_coalesce_overshoot_micros,
         "queued_requests_end": after.queued_requests, "active_requests_end": after.active_requests,
         "first_error": after.first_error
     })
@@ -302,17 +307,29 @@ mod tests {
         let before = OpticalDiagnostics {
             completed_requests: 12,
             fast_batches: 3,
+            batch_coalesce_window_micros: 400,
+            batch_collection_micros: 200,
+            batch_coalesce_wait_micros: 100,
+            batch_coalesce_overshoot_micros: 12,
             max_fast_batch_candidates: 8,
             ..OpticalDiagnostics::default()
         };
         let after = OpticalDiagnostics {
             completed_requests: 20,
             fast_batches: 7,
+            batch_coalesce_window_micros: 400,
+            batch_collection_micros: 290,
+            batch_coalesce_wait_micros: 160,
+            batch_coalesce_overshoot_micros: 15,
             max_fast_batch_candidates: 8,
             ..OpticalDiagnostics::default()
         };
         let result = diagnostics_delta(&before, &after);
         assert_eq!(result["mean_fast_batch_candidates"], 2.0);
         assert_eq!(result["max_fast_batch_candidates_lifetime"], 8);
+        assert_eq!(result["batch_coalesce_window_micros"], 400);
+        assert_eq!(result["batch_collection_micros"], 90);
+        assert_eq!(result["batch_coalesce_wait_micros"], 60);
+        assert_eq!(result["batch_coalesce_overshoot_micros"], 3);
     }
 }

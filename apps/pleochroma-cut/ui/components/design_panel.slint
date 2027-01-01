@@ -1,5 +1,4 @@
 import { Theme } from "../theme.slint";
-import { EditorModel } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
 import { HelpTopics } from "../models/help.slint";
 import { ParametersModel } from "../models/parameters.slint";
@@ -41,6 +40,7 @@ component PanelRail inherits Rectangle {
                 hint: "Show the tiers";
                 hover_fill: Theme.bg-elevated;
                 lit: ParametersModel.panel_tab == 0;
+                checkable: true;
                 clicked => { ParametersModel.show_panel(0); }
             }
         }
@@ -54,6 +54,7 @@ component PanelRail inherits Rectangle {
                 hint: "Show the stone properties";
                 hover_fill: Theme.bg-elevated;
                 lit: ParametersModel.panel_tab == 1;
+                checkable: true;
                 clicked => { ParametersModel.show_panel(1); }
             }
         }
@@ -67,6 +68,7 @@ component PanelRail inherits Rectangle {
                 hint: "Show the lighting and environment";
                 hover_fill: Theme.bg-elevated;
                 lit: ParametersModel.panel_tab == 2;
+                checkable: true;
                 clicked => { ParametersModel.show_panel(2); }
             }
         }
@@ -80,6 +82,7 @@ component PanelRail inherits Rectangle {
                 hint: "Show the render and output settings";
                 hover_fill: Theme.bg-elevated;
                 lit: ParametersModel.panel_tab == 3;
+                checkable: true;
                 clicked => { ParametersModel.show_panel(3); }
             }
         }
@@ -98,6 +101,7 @@ component PanelRail inherits Rectangle {
                 hint: "Show the tiers";
                 hover_fill: Theme.bg-elevated;
                 lit: ParametersModel.panel_tab == 0;
+                checkable: true;
                 clicked => { ParametersModel.show_panel(0); }
             }
         }
@@ -111,6 +115,7 @@ component PanelRail inherits Rectangle {
                 hint: "Show the stone properties";
                 hover_fill: Theme.bg-elevated;
                 lit: ParametersModel.panel_tab == 1;
+                checkable: true;
                 clicked => { ParametersModel.show_panel(1); }
             }
         }
@@ -124,6 +129,7 @@ component PanelRail inherits Rectangle {
                 hint: "Show the lighting and environment";
                 hover_fill: Theme.bg-elevated;
                 lit: ParametersModel.panel_tab == 2;
+                checkable: true;
                 clicked => { ParametersModel.show_panel(2); }
             }
         }
@@ -137,6 +143,7 @@ component PanelRail inherits Rectangle {
                 hint: "Show the render and output settings";
                 hover_fill: Theme.bg-elevated;
                 lit: ParametersModel.panel_tab == 3;
+                checkable: true;
                 clicked => { ParametersModel.show_panel(3); }
             }
         }
@@ -146,8 +153,8 @@ component PanelRail inherits Rectangle {
 // The Design place's one side panel: Tiers (the editor's dock), Stone, Lighting and Render (the
 // three look tabs). The open tab is `ParametersModel.panel_tab`.
 //
-// Width: the Tiers tab keeps the dock's own dragged width (`EditorModel.dock_width`, 600 to
-// 1000 px); the three look tabs take `ParametersDockMetrics.open_width`, so the picture stays large
+// Width: the Tiers tab is drawn `WindowState.tiers_width` wide (the cutter's dragged width, 600 to
+// 1000 px, as far as it fits); the three look tabs take `ParametersDockMetrics.open_width`, so the picture stays large
 // while the stone is looked at; folded it is the 40 px rail. In the narrow stack (`stacked`) the
 // host (`Tab3dContent`) gives it the full width under the picture, and folded it is a 40 px strip.
 //
@@ -162,6 +169,8 @@ export component DesignPanel inherits Rectangle {
     // Whether the panel may fold. False in the short one-pane layout, where the pane switch
     // decides what shows.
     in property <bool> foldable: true;
+    // The drawn width of the Tiers tab in the side-by-side row.
+    in property <length> tiers_width: 640px;
     // "Back to <name>": hand the picture back to the editor's design (`MainWindow.edit_view_entered`).
     callback back_to_design();
 
@@ -177,7 +186,7 @@ export component DesignPanel inherits Rectangle {
     horizontal-stretch: 0;
     width: root.folded
         ? ParametersDockMetrics.rail_width
-        : (root.tab == 0 ? EditorModel.dock_width : ParametersDockMetrics.open_width);
+        : (root.tab == 0 ? root.tiers_width : ParametersDockMetrics.open_width);
 
     if root.folded: PanelRail {
         x: 0px;
@@ -213,10 +222,10 @@ export component DesignPanel inherits Rectangle {
                 HorizontalLayout {
                     padding: 2px;
                     spacing: 2px;
-                    TabHint { horizontal-stretch: 11; hint: "Tiers: the tier list, the design settings and the inspector."; }
+                    TabHint { horizontal-stretch: 11; hint: "Tiers: the tier table, the design settings and the inspector."; }
                     TabHint { horizontal-stretch: 11; hint: "Stone: its material and color, its width and the material effects."; }
                     TabHint { horizontal-stretch: 14; hint: "Lighting and environment: the light, the exposure,\nthe backdrop, the HDR map and the saved lightings."; }
-                    TabHint { horizontal-stretch: 12; hint: "Render and output: picture quality, resolution,\ncompute, ray bounces and thumbnails."; }
+                    TabHint { horizontal-stretch: 12; hint: "Render and output: picture quality, resolution,\ncompute, ray bounces and preview images."; }
                 }
                 KitFillSegments {
                     labels: ["Tiers", "Stone", "Lighting", "Render"];
@@ -236,7 +245,7 @@ export component DesignPanel inherits Rectangle {
                 alignment: center;
                 HelpButton {
                     topic: root.tab == 1 ? HelpTopics.stone-tab : (root.tab == 2 ? HelpTopics.lighting-tab : HelpTopics.render-output-tab);
-                    hint: "Open the manual page on this tab of the Design panel";
+                    hint: "Open the manual page on this tab of the side panel";
                 }
             }
             if root.foldable: VerticalLayout {
@@ -266,8 +275,7 @@ export component DesignPanel inherits Rectangle {
             height: parent.height - self.y;
             back_to_design => { root.back_to_design(); }
         }
-        // The look tabs. Mounted on the Tiers tab too, where it draws nothing: leaving the Stone
-        // tab by any way then hands a typed width over (see `ParametersPanel`).
+        // The look tabs. On the Tiers tab it draws nothing.
         ParametersPanel {
             x: 0px;
             y: root.header_bottom;

@@ -1,28 +1,22 @@
-//! File > Export PNG: the dialog (`ui/components/export_dialog.slint`), rendering at
-//! the export's own size and samples through the render Workers, and the download.
+//! File > Export PNG: the dialog (`ui/components/export_dialog.slint`) and its choices.
 //!
-//! # Pipeline
-//!
-//! 1. The live scene (`live::live_geometry`, the same `SceneSpec` and concave tools the view
-//!    renders) at the export size: the view's aspect with the chosen long edge
-//!    (`display::export_size`, at most 4096 px).
-//! 2. The live render pauses: the pool gets the export scene (`set_scene`, so stale
-//!    live chunks are dropped) and traces it to the chosen samples; the dialog shows
-//!    the progress and offers Cancel.
-//! 3. The finished sum goes to the pool's picture Worker (`request_picture(Png)`), which runs
-//!    the desktop's still export -- `tonemap_accumulation` for the color space, then
-//!    `encode_png_with_icc` (`display::export_png`), after the live view's denoise
-//!    when chosen -- off the page's thread. `pleochroma-web-core`'s
-//!    `display::tests::web_export_bytes_equal_the_desktop_export_for_a_fixed_sum`
-//!    pins the bytes to the desktop's calls.
-//! 4. The PNG downloads (`io::download`) under the desktop's default export name
-//!    (`display::export_file_name`), and the live render resumes.
-//!
-//! Denoising an export needs about 100 bytes per pixel in the Worker (the sum, the
-//! guides and the denoiser's buffers), so it is offered up to
-//! [`MAX_DENOISE_PIXELS`] (2048 x 2048); larger exports render without it.
+//! "Export" freezes the live scene at the export's size -- the view's aspect with the chosen
+//! long edge (`display::export_size`, at most 4096 px) -- and renders it at once
+//! ([`super::still_run`], `Borrower::Export`: the live render pauses, the dialog shows the
+//! progress and offers Cancel, and while a render job renders it says to pause the queue
+//! first). The finished picture and, with "Include Optical Diagnostics", its companion text
+//! file are downloaded under the desktop's default export name and the dialog closes. "Add to
+//! Queue" freezes the same choices into a job instead ([`super::jobs`]).
 
-use super::{live, now_ms};
+mod optical_still;
+mod pending;
+
+pub(super) use pending::Ticket;
+
+use super::{
+    lease, live,
+    still_run::{self, CaptureOptions, RunError, RunEvent, RunMap, StillOutput},
+};
 use crate::{
     AppWindow, RenderModel,
     app::{
@@ -31,43 +25,17 @@ use crate::{
         push::{MessageKind, show_message},
         solve::with_solved,
     },
-    io::download::{MIME_PNG, download_bytes},
+    editor::guide,
 };
+use optical_still::{chosen_style, optical_export_refusal};
+use pleochroma_editor::guide::viewing_events::RENDER_EXPORT_OPENED;
 use pleochroma_web_core::{
-    display::{color_space_label, export_color_space, export_file_name, export_size},
-    host::PictureResult,
-    protocol::PictureKind,
-    render::{Accumulator, clamp_export_spp},
+    display::{MAX_DENOISE_PIXELS, export_color_space, export_size},
+    render_lease::Borrower,
     settings::ExportSettings,
 };
 use slint::ComponentHandle;
-use std::cell::RefCell;
-
-/// The largest export the denoise option is offered for.
-pub const MAX_DENOISE_PIXELS: u64 = 2048 * 2048;
-
-/// A running export.
-struct ExportJob {
-    ray: bool,
-    scene_id: u64,
-    spp: u32,
-    width: u32,
-    height: u32,
-    color_space: i32,
-    denoise: bool,
-    file_name: String,
-    started_ms: f64,
-    encoding: bool,
-}
-
-thread_local! {
-    static JOB: RefCell<Option<ExportJob>> = const { RefCell::new(None) };
-}
-
-/// Whether an export owns the render pool.
-pub(super) fn is_running() -> bool {
-    JOB.with(|job| job.borrow().is_some())
-}
+use std::rc::Rc;
 
 /// The dialog's current choices, sanitised.
 fn read_dialog(ui: &AppWindow) -> ExportSettings {
@@ -100,13 +68,18 @@ fn planned_size(ctx: &Ctx, export: &ExportSettings) -> (u32, u32) {
     )
 }
 
+/// Whether the chosen denoise does not fit the chosen size.
+fn too_large_to_denoise(ctx: &Ctx, export: &ExportSettings) -> bool {
+    let (width, height) = planned_size(ctx, export);
+    export.denoise
+        && ctx.state.borrow().settings.engine_spec().denoises()
+        && u64::from(width) * u64::from(height) > MAX_DENOISE_PIXELS
+}
+
 fn push_size_text(ctx: &Ctx, ui: &AppWindow, export: &ExportSettings) {
     let (width, height) = planned_size(ctx, export);
     let mut text = format!("{width} x {height} px, the view's aspect");
-    if export.denoise
-        && ctx.state.borrow().settings.engine_spec().denoises()
-        && u64::from(width) * u64::from(height) > MAX_DENOISE_PIXELS
-    {
+    if too_large_to_denoise(ctx, export) {
         text.push_str(" -- too large to denoise (up to 2048 x 2048)");
     }
     ui.global::<RenderModel>().set_export_size_text(text.into());
@@ -126,6 +99,48 @@ fn store_dialog(ctx: &Ctx, ui: &AppWindow) -> ExportSettings {
     export
 }
 
+/// The dialog's choices, ready to be rendered; `None` with the reason in the dialog.
+///
+/// The optical diagnostics refusal comes before any render, as on the desktop: the pass does
+/// not depend on the beauty render, and the dialog says why it cannot run. `verb` starts the
+/// sentence ("export", "add to queue").
+pub(super) fn checked_dialog(ctx: &Ctx, verb: &str) -> Option<ExportSettings> {
+    let ui = ctx.ui.upgrade()?;
+    let export = store_dialog(ctx, &ui);
+    schedule_save(ctx);
+    if too_large_to_denoise(ctx, &export) {
+        set_status(
+            ctx,
+            "Denoise is available up to 2048 x 2048 pixels: lower the long edge or turn denoise off.",
+            0.0,
+        );
+        return None;
+    }
+    if let Some(style) = chosen_style(&ui)
+        && !ctx.state.borrow().settings.export_engine_spec().is_ray()
+        && let Some(reason) = optical_export_refusal(ctx, style)
+    {
+        set_status(ctx, &format!("Cannot {verb}: {reason}"), 0.0);
+        return None;
+    }
+    Some(export)
+}
+
+/// What the dialog's choices ask a still to be, for the current view.
+pub(super) fn dialog_options(ctx: &Ctx, export: &ExportSettings) -> Option<CaptureOptions> {
+    let ui = ctx.ui.upgrade()?;
+    let (width, height) = planned_size(ctx, export);
+    Some(CaptureOptions {
+        width,
+        height,
+        samples: export.spp,
+        engine: ctx.state.borrow().settings.export_engine_spec(),
+        color_space: export.color_space,
+        denoise: export.denoise,
+        optical: chosen_style(&ui),
+    })
+}
+
 /// File > Export PNG.
 pub fn open_export_dialog(ctx: &Ctx) {
     let Some(ui) = ctx.ui.upgrade() else {
@@ -143,14 +158,19 @@ pub fn open_export_dialog(ctx: &Ctx) {
     push_dialog(&ui, &export);
     push_size_text(ctx, &ui, &export);
     let model = ui.global::<RenderModel>();
-    if !is_running() {
+    if !still_run::running(Borrower::Export) {
         model.set_export_status(slint::SharedString::new());
         model.set_export_progress(0.0);
     }
+    if !model.get_export_open() {
+        pending::dialog_opened();
+    }
     model.set_export_open(true);
+    guide::raise(ctx, RENDER_EXPORT_OPENED);
 }
 
-fn set_status(ctx: &Ctx, text: &str, progress: f32) {
+/// The dialog's status line and progress bar.
+pub(super) fn set_status(ctx: &Ctx, text: &str, progress: f32) {
     if let Some(ui) = ctx.ui.upgrade() {
         let model = ui.global::<RenderModel>();
         model.set_export_status(text.into());
@@ -164,37 +184,46 @@ fn set_running(ctx: &Ctx, running: bool) {
     }
 }
 
-/// "Export": solves first when needed, then starts.
+/// "Export": solves first when needed, then starts, for the view as it was when asked.
 fn start(ctx: &Ctx) {
-    let Some(ui) = ctx.ui.upgrade() else {
+    if still_run::running(Borrower::Export) {
+        return;
+    }
+    // A rendering job keeps the pool and its HDR map; freezing the view would touch the map.
+    if lease::holder() == Some(Borrower::RenderJob) {
+        set_status(ctx, BUSY, 0.0);
+        return;
+    }
+    let Some(export) = checked_dialog(ctx, "export") else {
         return;
     };
-    if is_running() {
+    let Some(options) = dialog_options(ctx, &export) else {
         return;
-    }
-    let export = store_dialog(ctx, &ui);
-    schedule_save(ctx);
-    let (width, height) = planned_size(ctx, &export);
-    if export.denoise
-        && ctx.state.borrow().settings.engine_spec().denoises()
-        && u64::from(width) * u64::from(height) > MAX_DENOISE_PIXELS
-    {
-        set_status(
-            ctx,
-            "Denoise is available up to 2048 x 2048 pixels: lower the long edge or turn denoise off.",
-            0.0,
-        );
-        return;
-    }
+    };
+    let ticket = Ticket::take(ctx);
     set_status(ctx, "Preparing...", 0.0);
-    with_solved(ctx, move |ctx, solved| match solved {
-        Ok(_) => begin(ctx, &export),
-        Err(message) => set_status(ctx, &format!("Cannot export: {message}"), 0.0),
+    with_solved(ctx, move |ctx, solved| {
+        // A closed dialog is a cancel; so is one that was closed and opened again.
+        if !ticket.owns_dialog(ctx) {
+            ticket.refuse(ctx, "The export was cancelled: its dialog was closed.");
+            return;
+        }
+        if let Some(reason) = ticket.changed(ctx) {
+            ticket.refuse(ctx, &format!("Cannot export: {reason}. Export again."));
+            return;
+        }
+        match solved {
+            Ok(_) => begin(ctx, &options),
+            Err(message) => ticket.refuse(ctx, &format!("Cannot export: {message}")),
+        }
     });
 }
 
-/// Starts rendering the export scene.
-fn begin(ctx: &Ctx, export: &ExportSettings) {
+/// The refusal while a render job renders.
+const BUSY: &str = "A render job is rendering; pause the queue first.";
+
+/// Freezes the view and renders it.
+fn begin(ctx: &Ctx, options: &CaptureOptions) {
     let pool = match live::ensure_pool(ctx) {
         Ok(pool) => pool,
         Err(error) => {
@@ -202,201 +231,71 @@ fn begin(ctx: &Ctx, export: &ExportSettings) {
             return;
         }
     };
-    let (live_spec, tools) = match live::live_geometry(ctx, &pool) {
-        Ok(geometry) => geometry,
+    let captured = match still_run::capture(ctx, &pool, options) {
+        Ok(captured) => captured,
         Err(reason) => {
             set_status(ctx, &format!("Cannot export: {reason}"), 0.0);
             return;
         }
     };
-    let (width, height) = planned_size(ctx, export);
-    let engine = ctx.state.borrow().settings.export_engine_spec();
-    let spp = engine.target_samples(clamp_export_spp(export.spp));
-    // A clock reading, floored at zero (`from_secs_f64` takes a non-negative, finite value).
-    let unix_seconds =
-        std::time::Duration::from_secs_f64((js_sys::Date::now() / 1000.0).max(0.0)).as_secs();
-    let file_name = export_file_name(&live_spec.material.name, width, height, spp, unix_seconds);
-    let spec = pleochroma_web_core::scene::SceneSpec {
-        width,
-        height,
-        ..live_spec
-    };
-    // The job exists before `set_scene`, so its progress is routed here.
-    JOB.with(|job| {
-        *job.borrow_mut() = Some(ExportJob {
-            ray: engine.is_ray(),
-            scene_id: u64::MAX,
-            spp,
-            width,
-            height,
-            color_space: export.color_space,
-            denoise: export.denoise && engine.denoises(),
-            file_name,
-            started_ms: now_ms(),
-            encoding: false,
-        });
-    });
-    live::forget_scene();
-    let render = pool.render();
-    render.set_scene_with_effects(spec, tools, engine, live::effects::live_effects(ctx));
-    let scene_id = render.scene_id();
-    JOB.with(|job| {
-        if let Some(job) = job.borrow_mut().as_mut() {
-            job.scene_id = scene_id;
-        }
-    });
-    super::gpu_gate::admit_if_ready(ctx, &pool);
-    render.start(spp);
-    set_running(ctx, true);
-    set_status(
-        ctx,
-        &if engine.is_ray() {
-            super::live_ray::progress(0, spp)
-        } else {
-            format!("Rendering 0/{spp} spp...")
-        },
-        0.0,
+    let file_name = captured.file_name;
+    let scene = &captured.scene;
+    let summary = format!(
+        "{file_name} ({} x {}, {} spp, {})",
+        scene.spec.width,
+        scene.spec.height,
+        scene.samples,
+        export_color_space(scene.color_space).label()
     );
-}
-
-/// A pass of the export merged.
-pub(super) fn on_progress(ctx: &Ctx, acc: &Accumulator) {
-    let Some((spp, started, encoding, ray)) = JOB.with(|job| {
-        job.borrow()
-            .as_ref()
-            .map(|j| (j.spp, j.started_ms, j.encoding, j.ray))
-    }) else {
-        return;
-    };
-    if encoding {
-        return;
-    }
-    // The pool traces nothing but the export's scene while the export runs (the pool only
-    // reports its current scene's passes), but it restarts that scene under a new id when
-    // it replaces a crashed Worker: follow the id, so the restarted render still finishes.
-    JOB.with(|job| {
-        if let Some(job) = job.borrow_mut().as_mut() {
-            job.scene_id = acc.scene_id();
+    let events = Rc::new(move |ctx: &Ctx, event: RunEvent| match event {
+        RunEvent::Progress { text, fraction } => {
+            set_running(ctx, true);
+            set_status(ctx, &text, fraction);
+        }
+        RunEvent::Finished(result) => {
+            set_running(ctx, false);
+            finished(ctx, &file_name, &summary, result);
         }
     });
-    let samples = acc.sample_count();
-    let seconds = (now_ms() - started) / 1000.0;
-    set_status(
-        ctx,
-        &if ray {
-            super::live_ray::progress(samples, spp)
-        } else {
-            format!("Rendering {samples}/{spp} spp \u{b7} {seconds:.0} s")
-        },
-        samples as f32 / spp.max(1) as f32,
-    );
-    let done = crate::workers::existing().is_some_and(|p| p.render().is_done());
-    if done {
-        encode(ctx);
+    // An export is never preempted; the only refusal is a render job that renders.
+    if still_run::start(ctx, Borrower::Export, captured.scene, RunMap::Live, events).is_err() {
+        set_status(ctx, BUSY, 0.0);
     }
 }
 
-/// The export's samples are all in: tone map, (denoise,) encode in a Worker.
-fn encode(ctx: &Ctx) {
-    let Some(pool) = crate::workers::existing() else {
-        return;
-    };
-    let Some((color_space, denoise)) = JOB.with(|job| {
-        let mut job = job.borrow_mut();
-        let job = job.as_mut()?;
-        job.encoding = true;
-        Some((job.color_space, job.denoise))
-    }) else {
-        return;
-    };
-    let kind = PictureKind::Png {
-        color_space,
-        denoise,
-    };
-    match pool.render().request_picture(kind) {
-        Ok(_) => set_status(
-            ctx,
-            if denoise {
-                "Denoising and encoding the PNG..."
-            } else {
-                "Encoding the PNG..."
-            },
-            1.0,
-        ),
-        Err(error) => fail(ctx, &error),
-    }
-}
-
-/// The Worker's PNG.
-pub(super) fn on_picture(ctx: &Ctx, result: PictureResult) {
-    let job = JOB.with(|job| {
-        let mut slot = job.borrow_mut();
-        if slot.as_ref().is_some_and(|j| j.scene_id == result.scene_id) {
-            slot.take()
-        } else {
-            None
-        }
-    });
-    let Some(job) = job else {
-        return;
-    };
-    let bytes = match result.bytes {
-        Ok(bytes) => bytes,
+/// Downloads the picture, says so and closes the dialog, or says why there is none.
+fn finished(ctx: &Ctx, file_name: &str, summary: &str, result: Result<StillOutput, RunError>) {
+    let output = match result {
+        Ok(output) => output,
         Err(error) => {
-            fail(ctx, &error);
+            let error = match error {
+                RunError::WorkerStopped => {
+                    "a render worker stopped; restart the workers and export again".to_owned()
+                }
+                RunError::Failed(error) => error,
+            };
+            set_status(ctx, &format!("Export failed: {error}"), 0.0);
             return;
         }
     };
-    let seconds = (now_ms() - job.started_ms) / 1000.0;
-    finish_export(ctx);
-    match download_bytes(&job.file_name, MIME_PNG, &bytes) {
-        Ok(()) => {
-            show_message(
-                ctx,
-                MessageKind::Success,
-                &format!(
-                    "Exported {} ({} x {}, {} spp, {}) in {seconds:.0} s.",
-                    job.file_name,
-                    job.width,
-                    job.height,
-                    job.spp,
-                    color_space_label(export_color_space(job.color_space))
-                ),
-            );
-            if let Some(ui) = ctx.ui.upgrade() {
-                ui.global::<RenderModel>().set_export_open(false);
-            }
-        }
-        Err(error) => set_status(ctx, &format!("The download failed: {error}"), 1.0),
+    if let Err(error) = still_run::deliver_files(file_name, &output) {
+        set_status(ctx, &error.to_string(), 1.0);
+        return;
     }
-}
-
-/// Ends the export (done, failed or cancelled) and resumes the live render.
-fn finish_export(ctx: &Ctx) {
-    JOB.with(|job| *job.borrow_mut() = None);
-    set_running(ctx, false);
-    live::forget_scene();
-    live::request_sync(ctx);
-}
-
-fn fail(ctx: &Ctx, error: &str) {
-    finish_export(ctx);
-    set_status(ctx, &format!("Export failed: {error}"), 0.0);
-}
-
-/// A render Worker crashed: an export in progress cannot finish.
-pub(super) fn on_worker_failure(ctx: &Ctx) {
-    if is_running() {
-        fail(
-            ctx,
-            "a render worker stopped; restart the workers and export again",
-        );
+    let exported = format!("Exported {summary} in {:.0} s.", output.seconds);
+    match &output.solve_warning {
+        None => show_message(ctx, MessageKind::Success, &exported),
+        Some(warning) => show_message(ctx, MessageKind::Warning, &format!("{exported} {warning}.")),
+    }
+    if let Some(ui) = ctx.ui.upgrade() {
+        ui.global::<RenderModel>().set_export_open(false);
     }
 }
 
 fn cancel(ctx: &Ctx) {
-    if is_running() {
-        finish_export(ctx);
+    if still_run::running(Borrower::Export) {
+        still_run::cancel(ctx, Borrower::Export);
+        set_running(ctx, false);
         set_status(ctx, "Cancelled.", 0.0);
     }
 }

@@ -9,7 +9,9 @@ use super::{
     StoneChoice, tests::sapphire,
 };
 use crate::{
-    crystal_axis::{CrystalOrientation, OrientationRule, OrientationRuleKind, RuleStrength},
+    crystal_axis::{
+        CrystalOrientation, OrientationRule, OrientationRuleKind, RuleStrength, preset_computes,
+    },
     rough_plan::{CandidateDesign, pareto::pareto_front},
 };
 
@@ -68,6 +70,7 @@ fn the_rule_line_names_the_material_default_or_the_cutters_setting() {
     settings.set_plan(RuleSetting {
         choice: RuleChoice::Set(own_rule()),
         reason: "cut for color".to_string(),
+        remembered_weight: None,
     });
     let line = settings
         .rule_line(Some(&up()), &material)
@@ -79,6 +82,7 @@ fn the_rule_line_names_the_material_default_or_the_cutters_setting() {
     settings.set_plan(RuleSetting {
         choice: RuleChoice::Ignore,
         reason: String::new(),
+        remembered_weight: None,
     });
     assert!(settings.rule_line(Some(&up()), &material).is_none());
     assert!(settings.plan_reason().is_none());
@@ -96,6 +100,7 @@ fn a_design_rule_wins_over_the_plan_rule() {
         RuleSetting {
             choice: RuleChoice::Set(own_rule()),
             reason: "this one lies flat".to_string(),
+            remembered_weight: None,
         },
     );
     settings.set_design(
@@ -103,6 +108,7 @@ fn a_design_rule_wins_over_the_plan_rule() {
         RuleSetting {
             choice: RuleChoice::Ignore,
             reason: String::new(),
+            remembered_weight: None,
         },
     );
     assert_eq!(settings.design_rule(7, plan), Some(own_rule()));
@@ -126,6 +132,7 @@ fn resolving_gives_each_design_its_rule_and_nothing_without_an_orientation() {
         RuleSetting {
             choice: RuleChoice::Ignore,
             reason: String::new(),
+            remembered_weight: None,
         },
     );
     let mut designs = vec![design(1), design(2)];
@@ -164,6 +171,25 @@ fn resolving_gives_each_design_its_rule_and_nothing_without_an_orientation() {
     // Resolving again after the orientation went away clears the rules again.
     settings.resolve_designs(&mut designs, &unknown);
     assert!(designs.iter().all(|d| d.orientation.is_none()));
+}
+
+/// Fails when resolving a color-named rule for several designs works the
+/// material's presets out once per design.
+#[test]
+fn resolving_a_color_named_rule_works_the_presets_out_once() {
+    let tanzanite = GemMaterial::by_name("Tanzanite").expect("a built-in material");
+    let placements = BTreeMap::new();
+    let settings = PlanSettingsOverrides::default();
+    let mut designs = vec![design(1), design(2), design(3)];
+    let known = ResolveContext {
+        rough: Some(up()),
+        material: &tanzanite,
+        placements: &placements,
+    };
+    let before = preset_computes();
+    settings.resolve_designs(&mut designs, &known);
+    assert_eq!(preset_computes() - before, 1);
+    assert!(designs.iter().all(|d| d.orientation.is_some()));
 }
 
 #[test]

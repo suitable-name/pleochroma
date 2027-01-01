@@ -4,6 +4,12 @@
 export global SolidPreviewModel {
     in property <image> image;
     in property <bool> has_solid: false;
+    // `image` shows the stone of the last frame. `false` after a Diagram frame, which draws no
+    // Solid picture.
+    in property <bool> image_current: false;
+    // The picture shows an older stone, because the one asked for could not be drawn. Written by
+    // `gui::solid_sink`.
+    in property <bool> picture_outdated: false;
     in property <string> status: "";
     // The one view mode of the picture: 0 Solid, 1 Path-Traced, 2 Solid + Path-Traced,
     // 3 Diagram, 4 Ray-Traced, 5 Solid + Ray-Traced. The Diagram is offered only while the editor
@@ -13,6 +19,11 @@ export global SolidPreviewModel {
     out property <bool> solid_selected: view_mode == 0 || combined;
     out property <bool> path_selected: view_mode == 1 || view_mode == 2;
     out property <bool> ray_selected: view_mode == 4 || view_mode == 5;
+    // The picture draws the design's facets: it has the Solid layer or is the Diagram. The drag
+    // handles are drawn, grabbed and explained only then (`gui::editor::manipulate::handles`).
+    out property <bool> shows_facets: solid_selected || view_mode == 3;
+    // A traced picture is on screen, by either renderer, alone or with the Solid layer.
+    out property <bool> traced: path_selected || ray_selected;
 
     // At least one picture stays selected. Diagram is an exclusive picture;
     // choosing a tracer from it starts with that tracer alone.
@@ -25,10 +36,8 @@ export global SolidPreviewModel {
     public function toggle_ray() {
         view_mode = ray_selected ? (combined ? 0 : 4) : (solid_selected ? 5 : 4);
     }
-    // Sized by `gui::editor::view::refresh_viewport` to the rasterizer's actual
-    // logical viewport size (not the render resolution); `SolidViewportView` pushes
-    // these on every layout change since Slint has no built-in way to report a
-    // widget's rendered size back to Rust.
+    // `SolidViewportView` pushes its logical size here on every layout change.
+    // Rust reads it to size the raster.
     in-out property <length> viewport_width: 800px;
     in-out property <length> viewport_height: 600px;
     // How much of the design viewport's top and bottom the overlays cover: the toolbar rows, the
@@ -38,27 +47,26 @@ export global SolidPreviewModel {
     // between them (`gui::render::fit_view`). Other viewports leave them 0.
     in-out property <length> frame_top_cover: 0px;
     in-out property <length> frame_bottom_cover: 0px;
-    // Fired (debounced ~50 ms, see `solid_viewport.slint`'s `resize_pulse`) once
+    // The view marks a layout revision on each change and submits it once the debounce fires.
+    // The harness observes when the deferred Rust resize handler has processed that revision.
+    in-out property <int> viewport_layout_revision: 0;
+    in-out property <int> viewport_layout_submitted: 0;
+    in property <int> viewport_layout_applied: 0;
+    // Fired after the debounce in `solid_viewport.slint`, once
     // `viewport_width`/`viewport_height` (or the covers above) settle. Until then the image stays rescaled and the
-    // pick buffer misaligned. Handled in `gui::mod`'s `build_main_window`, which calls
-    // `render::camera_lighting::resubmit_at_current_pose` one event-loop turn later so it
-    // reads the post-layout size.
+    // pick buffer misaligned. Handled in `gui::main_window::callbacks`, which redraws one
+    // event-loop turn later, so that it reads the size after the layout pass.
     callback viewport_resized();
-    // `true` while the shown solid is the last SOLVED one, not the current
-    // (edited-past-budget) design (`solid_preview::live_update::Freshness::Stale`).
-    in property <bool> stale: false;
     // The combined views' transparent-fill/opaque-edges layer.
     in property <image> edges_image;
     in property <bool> has_solid_edges: false;
-    // Whether `edges_image` was built from the SAME plane arrangement as
-    // `ViewportModel.render_image` -- `solid_viewport.slint` only composites the
-    // edges layer over the render when this holds, otherwise it dims the render
-    // and explains why. Defaults to `true` so combined views composite normally
-    // until a real plane-generation comparison sets it otherwise. Set from `gui::mod`'s
-    // `SlintSolidSink::apply` (a finished solid-preview frame) and from the path
-    // tracer's own frame-push closure (also in `gui::mod::build_main_window`) --
-    // see `planes_generations_match`'s doc comment for how the two sides agree.
+    // Whether `edges_image` was built from the same arrangement of planes as
+    // `ViewportModel.render_image`: only then `solid_viewport.slint` lays the edges over the
+    // render, otherwise it dims the render and says why. `gui::solid_sink` writes it when a
+    // solid frame is drawn and when a traced frame is shown. `true` until the first of them.
     in property <bool> trace_matches_solid: true;
+    // The solid picture holds a facet that is not kept yet.
+    in property <bool> shows_provisional: false;
     // View mode 3 ("Diagram"): the GemCAD-style crown/pavilion/profile 2D facet
     // diagram (`gui::solid_preview::diagram2d`), plus its own hover text and picking
     // callbacks -- a separate pick buffer from the Solid rasterizer's, since the
@@ -66,21 +74,22 @@ export global SolidPreviewModel {
     // doc comment). Wired by `gui::solid_preview::diagram_wiring`.
     in property <image> diagram_image;
     in property <bool> has_diagram: false;
+    // Raised by Rust for every frame that reaches the screen, with or without a new image.
+    in property <int> frame_serial: 0;
     in property <string> diagram_hover_text: "";
     callback diagram_facet_hover(length, length);
     callback diagram_facet_click(length, length);
     // The index wheel's tooth pick buffer, from the diagram frame (see `diagram_wiring`).
     // `diagram_facet_hover` and `diagram_facet_click` also check it when a point misses every
-    // facet. `-1` means nothing, as for `EditorModel.selected_tier_index`. A hovered tooth's
-    // index is already in `diagram_hover_text`, so there is no separate property for it.
-    in property <int> diagram_clicked_tooth: -1;
+    // facet. A clicked tooth calls `EditorModel.highlight_tooth`.
     // Hover tooltip text and the picking callbacks driving it (`solid_viewport.slint`'s
     // `facet_hover`/`facet_click`/`hover_text`).
     in property <string> hover_text: "";
     callback facet_hover(length, length);
     callback facet_click(length, length);
-    // Persists `view_mode` through the debounced settings writer
-    // (`settings/persist.rs`'s `SettingsPersister::update`).
+    // The view changed. Rust stores the choice, decides again whether the traced picture is
+    // worked on, and draws the new view (`gui::main_window::callbacks`). The program always
+    // starts in Solid; the stored value is not applied.
     callback view_mode_changed(int);
     changed view_mode => {
         view_mode_changed(view_mode);
@@ -91,15 +100,16 @@ export global SolidPreviewModel {
         if (view_mode == 3 && tier_cutoff != -1) {
             tier_cutoff = -1;
             cut_position = cut_step_count;
-            tier_cutoff_changed();
+            tier_cutoff_moved();
         }
     }
 
-    // Whether the Solid view draws the rough's own bounding (preform) planes, toggled by the
-    // "Preform" pill in `solid_viewport.slint`. `true` keeps them visible but tinted; `false`
-    // hides them so the actual cut can be seen. Read by the shared solid raster
-    // (`SolidStyle::show_preform`).
-    in-out property <bool> show_preform_planes: true;
+    // The "Tint preform faces" switch of the Show menu (`show_menu.slint`): whether the Solid
+    // view tints the faces of the rough that are still on the stone. `true` blends them toward
+    // the preform tint; `false` draws them like any other face. The stone is always drawn
+    // closed, so the switch never hides a face. Read by the shared solid raster
+    // (`SolidStyle::tint_preform`).
+    in-out property <bool> tint_preform_planes: true;
 
     // Which Diagram panel fills the whole image: `-1` for all three side by side, `0`/`1`/`2`
     // for Crown/Pavilion/Profile (the order of `PanelKind`). The shared solid preview draws
@@ -129,23 +139,27 @@ export global SolidPreviewModel {
     // The number of cutting steps (flat and concave tiers) of the loaded design: the
     // slider's last position is "Finished", this many steps in. Written by Rust
     // (`cut_slider::sync_model`) on every replan.
-    in-out property <int> cut_step_count: 0;
+    in property <int> cut_step_count: 0;
     // The slider handle, 0 (Rough) to `cut_step_count` (Finished). Two-way bound to the
     // slider in `toolbar.slint` so Rust can move the handle (New/Open/Load put it back to
     // Finished), which a plain `value:` binding stops doing after the first drag.
     in-out property <float> cut_position: 0;
     // The slider's label for the current position: "Rough", "After <tier> (k of N)" or
     // "Finished". Written by Rust together with `tier_cutoff`, so label and view agree.
-    in-out property <string> cut_label: "Finished";
-    // --- R3A --- The code of each cutting step in the design's cutting order ("P1", "G1", "C3",
+    in property <string> cut_label: "Finished";
+    // The code of each cutting step in the design's cutting order ("P1", "G1", "C3",
     // "T"), one per step: `cut_step_names[k - 1]` names slider position `k`. Written by Rust
-    // (`cut_slider::publish`) with `cut_step_count`; the Cut To scrubber labels its ticks with it.
-    in-out property <[string]> cut_step_names: [];
-    // Setting `tier_cutoff` alone changes nothing on screen: the preview only
-    // redraws when something requests a replan, and a property write is not a
-    // request. The slider fires this straight after writing the value, and
-    // `gui::editor` turns it into one.
+    // (`cut_slider::publish_step_names`) with `cut_step_count`; the Cut To scrubber labels its
+    // ticks with it.
+    in property <[string]> cut_step_names: [];
+    // The cutter moved the slider. Setting `tier_cutoff` alone changes nothing on screen:
+    // the preview only redraws when something requests a replan, and a property write is not
+    // a request. The slider fires this straight after writing the value, and `gui::editor`
+    // turns it into one, and tells the lessons.
     callback tier_cutoff_changed();
+    // The program moved the slider (Pick Meet, Cutting Mode, the Diagram): the picture is
+    // planned again, but no lesson takes it for a move by the cutter.
+    callback tier_cutoff_moved();
 
     // Puts the Cut slider back on the finished design and asks for the replan, exactly as
     // dragging it to the far right does. The cut badge's "Show finished" button calls this; it

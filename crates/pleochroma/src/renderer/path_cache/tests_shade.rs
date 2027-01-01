@@ -16,18 +16,19 @@ use crate::{
     geometry::tool::StoneGeometry,
     optics::{
         absorption::{AbsorptionBand, AbsorptionTensor},
-        fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
             BACKDROP_GREY, EnvironmentSource, LightingPreset,
             surface::SurfaceScene,
-            transport::{PreparedMaterial, trace_spectral_ray_prepared},
+            transport::{PreparedMaterial, TraceRay, TraceRequest, trace_spectral_ray_prepared},
         },
         zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
     },
     renderer::{
-        frame_scene::FrameScene,
-        test_stats::{Stats, assert_z_stats, draw, smooth_environment},
+        frame_scene::{FrameScene, StoneExtras},
+        test_stats::{
+            Stats, ZScores, assert_z_stats, component_zs, draw, smooth_environment, z_stats_hold,
+        },
         whitted::CUTOFF,
     },
 };
@@ -45,7 +46,7 @@ pub(super) fn equivalence_zs(
     rig: &Rig,
     environment: EnvironmentSource<'_>,
     counts: (u32, u32),
-) -> (Vec<f64>, usize) {
+) -> (ZScores, usize) {
     run_equivalence(rig, environment, counts, None)
 }
 
@@ -58,15 +59,12 @@ pub(super) fn staged_equivalence_zs(
     environment: EnvironmentSource<'_>,
     counts: (u32, u32),
     label: &str,
-) -> (Vec<f64>, usize) {
+) -> (ZScores, usize) {
     run_equivalence(rig, environment, counts, Some(label))
 }
 
-/// The z scores of the components of `cached` against `traced` that have one.
-fn component_zs(cached: &Stats, traced: &Stats) -> Vec<f64> {
-    (0..3)
-        .filter_map(|component| cached.z_against(traced, component))
-        .collect()
+fn checked_component_zs(cached: &Stats, traced: &Stats, label: &str) -> ZScores {
+    component_zs(cached, traced, label).unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// Runs a screened position stage by stage and returns the scores it counts with.
@@ -78,8 +76,8 @@ fn rerun_screened(
     stats_of: &impl Fn((u32, u32), (u32, u32)) -> (Stats, Stats),
     (cached_samples, traced_samples): (u32, u32),
     (label, pixel): (&str, (u32, u32)),
-    mut scores: Vec<f64>,
-) -> Vec<f64> {
+    mut scores: ZScores,
+) -> ZScores {
     let (mut cached_from, mut traced_from) = (cached_samples, traced_samples);
     for factor in STAGE_FACTORS {
         let counts = (
@@ -87,7 +85,7 @@ fn rerun_screened(
             traced_samples.saturating_mul(factor),
         );
         let (cached, traced) = stats_of((cached_from, traced_from), counts);
-        scores = component_zs(&cached, &traced);
+        scores = checked_component_zs(&cached, &traced, &format!("{label}: pixel {pixel:?}"));
         println!(
             "{label}: pixel {pixel:?}, stage of {} cached and {} traced samples, z {scores:.2?}, mean cached {:.6?}, traced {:.6?}",
             counts.0,
@@ -97,7 +95,7 @@ fn rerun_screened(
         );
         cached_from = cached_from.saturating_add(counts.0);
         traced_from = traced_from.saturating_add(counts.1);
-        if scores.iter().all(|z| z.abs() < SCREEN_Z) {
+        if z_stats_hold(&scores, SCREEN_Z) {
             break;
         }
     }
@@ -110,7 +108,7 @@ fn run_equivalence(
     environment: EnvironmentSource<'_>,
     (cached_samples, traced_samples): (u32, u32),
     label: Option<&str>,
-) -> (Vec<f64>, usize) {
+) -> (ZScores, usize) {
     let scene = FrameScene {
         environment,
         ..rig.scene(SIZE, MAX_BOUNCES)
@@ -123,9 +121,11 @@ fn run_equivalence(
         &prepared,
         (MAX_BOUNCES, CUTOFF),
         DISPERSION_GATE_BG,
-    );
+    )
+    .expect("the rig's material is one the cache traces");
+    let lights = environment.studio_lights();
     let geom = StoneGeometry::planes_only(&rig.planes);
-    let mut zs = Vec::new();
+    let mut zs = ZScores::default();
     let mut positions = 0;
     for pixel in STONE_PIXELS {
         let ray = centre_ray(rig, pixel);
@@ -152,16 +152,21 @@ fn run_equivalence(
             for i in traced_from..traced_from.saturating_add(traced_count) {
                 let (seed, hero) = draw(i, 0xF00D);
                 traced.add(trace_spectral_ray_prepared(
-                    ray,
-                    geom,
-                    &rig.soa,
-                    &[],
+                    TraceRequest::new(
+                        TraceRay {
+                            initial_ray: ray,
+                            max_bounces: MAX_BOUNCES,
+                            environment,
+                            rng_seed: seed,
+                            hero_rand: hero,
+                        },
+                        geom,
+                        &rig.soa,
+                        crate::geometry::tool::PreparedTools::none(),
+                        &[],
+                    )
+                    .with_studio_lights(lights.as_ref()),
                     &prepared,
-                    Fluorescence::none(),
-                    MAX_BOUNCES,
-                    environment,
-                    seed,
-                    hero,
                     None,
                     SurfaceScene::IDEAL,
                 ));
@@ -169,9 +174,9 @@ fn run_equivalence(
             (cached, traced)
         };
         let (cached, traced) = stats_of((0, 0), (cached_samples, traced_samples));
-        let mut scores = component_zs(&cached, &traced);
+        let mut scores = checked_component_zs(&cached, &traced, &format!("pixel {pixel:?}"));
         if let Some(label) = label
-            && scores.iter().any(|z| z.abs() >= SCREEN_Z)
+            && !z_stats_hold(&scores, SCREEN_Z)
         {
             scores = rerun_screened(
                 &stats_of,
@@ -180,7 +185,7 @@ fn run_equivalence(
                 scores,
             );
         }
-        zs.extend(scores);
+        zs.extend(&scores);
     }
     (zs, positions)
 }
@@ -192,6 +197,51 @@ fn assert_equivalent(rig: &Rig, label: &str) {
         "{label}: only {positions} positions on the stone"
     );
     assert_z_stats(&zs, 4.0, label);
+}
+
+/// The path cache: the records of every pixel's centre ray, shaded with the same draws,
+/// give the turned stone table up under both viewer lightings (`renderer::tilt_fixture`).
+/// Fails if a record's sky lookup or the residual keeps `+Y`.
+#[test]
+fn a_tilted_frame_is_the_turned_stone_table_up() {
+    const SHADES: u32 = 16;
+    crate::renderer::tilt_fixture::assert_a_tilted_frame_is_the_turned_stone(|scene| {
+        let soa = crate::optics::raytracer::build_plane_soa(scene.planes);
+        let prepared = PreparedMaterial::new(scene.material);
+        let shader = Shader::new(scene, &soa, prepared.clone());
+        let kit = TraceKit::new(
+            scene.planes,
+            &soa,
+            &prepared,
+            (scene.max_bounces, CUTOFF),
+            DISPERSION_GATE_BG,
+        )
+        .expect("the fixture's material is one the cache traces");
+        (0..scene.width * scene.height)
+            .map(|pixel| {
+                let ray = scene.camera.generate_ray(
+                    (pixel % scene.width) as f32,
+                    (pixel / scene.width) as f32,
+                    scene.width as f32,
+                    scene.height as f32,
+                    0.0,
+                    0.0,
+                );
+                let output = kit.position(ray);
+                let reference = PositionRef {
+                    records: &output.records,
+                    residual: output.residual,
+                };
+                let mut sum = glam::Vec3::ZERO;
+                for i in 0..SHADES {
+                    sum += shader
+                        .shade_position(reference, ray, draw(i, 0xCAFE))
+                        .total();
+                }
+                sum / SHADES as f32
+            })
+            .collect()
+    });
 }
 
 #[test]
@@ -241,13 +291,13 @@ fn a_zoned_stone_is_not_cached() {
     let refused = super::PathCacheFrame::new(
         &scene,
         &rig.soa,
-        (&[], Fluorescence::none(), SurfaceScene::IDEAL),
+        StoneExtras::plain(),
         super::CacheOptions::default(),
     );
     assert_eq!(refused.err(), Some(super::PathCacheOff::ZonedColor));
     assert_eq!(
         super::PathCacheOff::ZonedColor.message(),
-        "Path cache off: the material has color zones"
+        "Path cache off: the stone has color zones"
     );
 }
 
@@ -294,7 +344,8 @@ fn colored_records_carry_depth_and_absorption_free_weights() {
         &prepared,
         (MAX_BOUNCES, CUTOFF),
         DISPERSION_GATE_BG,
-    );
+    )
+    .expect("the rig's material is one the cache traces");
     let output = kit.position(centre_ray(&rig, (8, 8)));
     for record in &output.records {
         if record.flags & super::record::FLAG_GLARE != 0 || record.is_direct() {
@@ -336,7 +387,8 @@ fn a_colorless_stone_has_no_depth() {
         &prepared,
         (MAX_BOUNCES, CUTOFF),
         DISPERSION_GATE_BG,
-    );
+    )
+    .expect("the rig's material is one the cache traces");
     let output = kit.position(centre_ray(&rig, (8, 8)));
     assert!(output.records.len() > 1, "the stone has interior branches");
     assert!(output.records.iter().all(|record| !record.has_depth()));
@@ -367,7 +419,8 @@ fn shading_is_deterministic() {
         &prepared,
         (MAX_BOUNCES, CUTOFF),
         DISPERSION_GATE_BG,
-    );
+    )
+    .expect("the rig's material is one the cache traces");
     let ray = centre_ray(&rig, (8, 8));
     let output = kit.position(ray);
     let reference = PositionRef {

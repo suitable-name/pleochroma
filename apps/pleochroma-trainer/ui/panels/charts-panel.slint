@@ -19,6 +19,7 @@ export component ChartsPanel inherits ScrollView {
                 row: Math.floor(i / root.cols);
                 col: Math.mod(i, root.cols);
                 data: c;
+                series: i + 1;
                 min-height: 200px;
                 line: i == 3 ? TrainerTheme.sev-validation : i == 1 ? TrainerTheme.accent-purple : i == 4 ? TrainerTheme.accent-primary : i == 5 ? TrainerTheme.accent-amber : TrainerTheme.accent-cyan;
             }

@@ -18,31 +18,41 @@
 //!
 //! [`trace_spectral_ray_prepared`] is the entry point every frame/pass/job loop uses: the caller
 //! builds one [`PreparedMaterial`] (the zoned kernels, once) next to its `PlanesSoA32` arena and
-//! traces every sample through it. [`trace_spectral_ray_with_finish_soa_geom_surface`] is the same
-//! trace with a material prepared per call, for tests and one-off callers.
+//! traces every sample through it. A material that fails [`PreparedMaterial::try_new`] is
+//! refused with its typed error by the caller; no public entry point prepares one by panicking.
 //!
 //! The prepared entry is also the only one that can run the exit-collection estimator
 //! ([`Estimator::ExitCollection`](super::Estimator), set per material with
 //! [`PreparedMaterial::with_estimator`] or per process with
-//! [`set_default_estimator`](super::set_default_estimator)): at each partial Fresnel event it
-//! collects the transmitted leaf and follows the reflection, instead of drawing a branch. Every
-//! other entry point, and the prepared one with [`Estimator::Branching`](super::Estimator) (the
-//! default), is the branching estimator, bit for bit.
+//! [`set_default_estimator`](super::set_default_estimator)). At a polished boundary it
+//! deposits the air channel and follows a crystal channel, with a proposal draw when two
+//! crystal channels remain. Every other entry point, and the prepared one with
+//! [`Estimator::Branching`](super::Estimator) (the default), uses the branching estimator.
 //!
 //! [`bounce`] holds the per-bounce facet dispatch and the Russian-roulette and mode-coupling
-//! machinery, and [`inner`] the shared bounce loop. This file holds the public entry points.
+//! machinery, and [`inner`] the shared bounce loop. This file holds the public entry points and
+//! their parameter structs, [`TraceRay`] (the per-ray inputs every entry takes) and
+//! [`TraceRequest`] (the ray plus the stone of the stone-aware entries).
 
+#[cfg(test)]
+use super::surface::SurfaceScene;
 use super::{
     camera::{FacetFinish, HitRecord, Ray},
-    environment::{EnvironmentSource, environment_supports_nee},
+    environment::{EnvironmentSource, StudioLights, environment_supports_nee},
     intersect::build_plane_soa,
-    surface::SurfaceScene,
 };
 use crate::{
-    geometry::{plane::GpuFacetPlane, tool::StoneGeometry},
+    geometry::{
+        plane::GpuFacetPlane,
+        tool::{PreparedTools, StoneGeometry},
+    },
     optics::{fluorescence::Fluorescence, materials::GemMaterial},
 };
 use glam::Vec3;
+#[cfg(all(feature = "gpu", test))]
+pub(crate) use inner::nearest_facing_plane_exit;
+pub(super) use inner::shading_normal_for_hit;
+use inner::{PlainOutputs, TraceSwitches};
 
 mod attributed;
 mod bounce;
@@ -53,34 +63,137 @@ mod prepared;
 pub mod reference;
 #[cfg(test)]
 mod tests;
-// The reference tracer's tests; they need the `beam` feature and `--cfg beam_tests`.
+// The reference tracer's tests.
 #[cfg(test)]
-#[cfg(all(feature = "beam", beam_tests))]
-#[path = "tests/reference_tests.rs"]
 mod reference_tests;
 // Siblings of `tests`, declared here so the shared test index stays unchanged.
 #[cfg(test)]
-#[path = "tests/optics_tables_tests.rs"]
 mod optics_tables_tests;
 #[cfg(test)]
-#[path = "tests/support.rs"]
 mod test_support;
 #[cfg(test)]
-#[path = "tests/zoned_prepared_tests.rs"]
 mod zoned_prepared_tests;
 
 pub use attributed::{
     trace_spectral_ray_attributed_soa_geom, trace_spectral_ray_attributed_soa_geom_surface,
 };
-pub use path_events::{ExitEvent, PathEvents};
+pub use path_events::{ExitEvent, PathEvents, StoneStay};
 #[cfg(test)]
 pub use prepared::trace_spectral_ray_prepared_with_direction_match;
 pub use prepared::{
-    PreparedMaterial, trace_spectral_ray_attributed_prepared, trace_spectral_ray_prepared,
+    PreparedMaterial, PreparedMaterialError, PreparedTrace, PreparedTraceError,
+    trace_spectral_ray_attributed_prepared, trace_spectral_ray_prepared,
+    trace_spectral_ray_prepared_instrumented, trace_spectral_ray_prepared_reported,
+};
+pub(crate) use prepared::{
+    trace_spectral_ray_attributed_frame_counted, trace_spectral_ray_frame_counted,
 };
 
 // Re-exported for `scattering::try_scatter_step`, which runs its own trailing roulette draw.
 pub(super) use bounce::apply_russian_roulette;
+#[cfg(test)]
+pub(super) use bounce::apply_russian_roulette_draw;
+
+/// The per-ray inputs of a trace: the camera ray, the bounce limit, the light and the sample's
+/// two random draws.
+///
+/// The parameter struct of every entry point of this module, the one the plane-only entries
+/// take directly and the one [`TraceRequest`] carries for the stone-aware ones.
+///
+/// `hero_rand` is an explicit `[0, 1)` value rather than derived internally from `rng_seed`, so
+/// callers that want it STRATIFIED across a pixel's sample sequence (every production call site)
+/// compute it via `low_discrepancy_base2` + `cranley_patterson_rotate` from the sample and pixel
+/// index separately -- information a single opaque `rng_seed` cannot carry. Callers that don't
+/// care about stratification can pass `(hash_u32(rng_seed) >> 8) as f32 / 16_777_216.0`: a hash
+/// divided by `u32::MAX` rounds the top 128 values to exactly `1.0`, outside `[0, 1)`.
+/// `rng_seed` seeds every other per-bounce draw (Fresnel branch, Russian roulette, birefringent
+/// split).
+#[derive(Clone, Copy)]
+pub struct TraceRay<'a> {
+    /// The ray the trace starts from.
+    pub initial_ray: Ray,
+    /// The bounce limit; the loop stops at it, and never past `MAX_TRACER_BOUNCES`.
+    pub max_bounces: u32,
+    /// The light the escaping paths see.
+    pub environment: EnvironmentSource<'a>,
+    /// Seeds every per-bounce draw.
+    pub rng_seed: u32,
+    /// The hero-wavelength draw in `[0, 1)`.
+    pub hero_rand: f32,
+}
+
+/// The inputs of one trace through a stone: the [`TraceRay`] and the stone it traverses.
+///
+/// The parameter struct of the stone-aware entry points
+/// ([`trace_spectral_ray_with_finish_soa_geom`], [`trace_spectral_ray_prepared`], the attributed
+/// and reference twins).
+///
+/// `plane_soa` is the [`crate::simd::PlanesSoA32`] arena built from `geom.planes` alone, since
+/// the kernel scans tools directly; `geom.planes` must be the exact slice it was built from, and
+/// this is not verified. A tool facet `k` has finish index `planes.len() + k`, which
+/// `facet_finishes` leaves polished unless it says otherwise. An empty `fluorescence` (see
+/// [`Fluorescence::none`]) leaves the trace unchanged, with no extra RNG draw. A non-empty one
+/// traces single-wavelength paths with the in-medium fluorescence vertex (see
+/// `optics::fluorescence`).
+#[derive(Clone, Copy)]
+pub struct TraceRequest<'a> {
+    /// The per-ray inputs.
+    pub ray: TraceRay<'a>,
+    /// The planes and tools that bound the stone.
+    pub geom: StoneGeometry<'a>,
+    /// The intersection arena built from `geom.planes`.
+    pub plane_soa: &'a crate::simd::PlanesSoA32,
+    /// The tools of `geom.tools`, prepared once per frame beside `plane_soa`.
+    pub prepared_tools: &'a PreparedTools,
+    /// The per-facet finish; an index with no entry is `FacetFinish::Polished`.
+    pub facet_finishes: &'a [FacetFinish],
+    /// The fluorescent emitters beside the material.
+    pub fluorescence: &'a Fluorescence,
+    /// The studio lights of the frame, built once with
+    /// [`EnvironmentSource::studio_lights`]. `None` builds them once for this trace; lights that
+    /// are not for `ray.environment` are ignored (the trace builds its own, so the radiance
+    /// never depends on them).
+    pub studio_lights: Option<&'a StudioLights>,
+}
+
+impl<'a> TraceRequest<'a> {
+    /// The request with the frame's studio lights attached.
+    #[must_use]
+    pub const fn with_studio_lights(mut self, lights: Option<&'a StudioLights>) -> Self {
+        self.studio_lights = lights;
+        self
+    }
+
+    /// A request without fluorescence ([`Fluorescence::none`]) and without carried studio
+    /// lights.
+    ///
+    /// `prepared_tools` is [`PreparedTools::new`] of `geom.tools`, built once per frame, or
+    /// [`PreparedTools::none`] for a stone without tools; it is not verified against
+    /// `geom.tools`.
+    #[must_use]
+    pub fn new(
+        ray: TraceRay<'a>,
+        geom: StoneGeometry<'a>,
+        plane_soa: &'a crate::simd::PlanesSoA32,
+        prepared_tools: &'a PreparedTools,
+        facet_finishes: &'a [FacetFinish],
+    ) -> Self {
+        debug_assert_eq!(
+            geom.tools.len(),
+            prepared_tools.len(),
+            "the prepared tools are those of the geometry"
+        );
+        Self {
+            ray,
+            geom,
+            plane_soa,
+            prepared_tools,
+            facet_finishes,
+            fluorescence: Fluorescence::none(),
+            studio_lights: None,
+        }
+    }
+}
 
 /// Builds the `N`-member wrapped hero-wavelength comb from a single `hero_rand`.
 ///
@@ -108,8 +221,9 @@ pub fn wrapped_hero_wavelengths<const N: usize>(hero_rand: f32) -> [f32; N] {
 /// [`trace_spectral_ray_inner`](inner::trace_spectral_ray_inner)'s break/fall-through
 /// sites:
 /// - [`Self::Escaped`]: the ray missed every facet (or exited the polyhedron) and the
-///   environment was sampled. Also recorded when a ray inside the stone finds no exit facet
-///   (degenerate geometry); nothing is sampled then.
+///   environment was sampled.
+/// - [`Self::NoExit`]: a ray inside the stone found no surface to leave through (degenerate
+///   geometry); nothing is sampled.
 /// - [`Self::ScatterAbsorbed`]: `try_scatter_step` returned
 ///   `ScatterStepOutcome::ScatteredAndTerminated` -- only reachable for a material
 ///   with nonzero `scattering_sigma_s`; plain Beer-Lambert absorption never terminates
@@ -121,10 +235,10 @@ pub fn wrapped_hero_wavelengths<const N: usize>(hero_rand: f32) -> [f32; N] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathTermination {
     /// The ray missed the gemstone (or exited it) and the environment was sampled.
-    ///
-    /// Also recorded when a ray inside the stone finds no exit facet (degenerate geometry);
-    /// nothing is sampled then.
     Escaped,
+    /// A ray inside the stone found no surface to leave through (degenerate geometry). No
+    /// radiance is deposited and the path did not escape.
+    NoExit,
     /// A Henyey-Greenstein scattering event extinguished the path (absorbed).
     ScatterAbsorbed,
     /// Russian roulette's stochastic kill fired.
@@ -133,64 +247,50 @@ pub enum PathTermination {
     HitCap,
 }
 
+/// The public entry point uses branching, enables exit splitting and enables next-event
+/// estimation where the environment supports it. The legacy rough-facet relabel switch is on.
+fn production_switches(environment: EnvironmentSource<'_>) -> TraceSwitches {
+    TraceSwitches::branching(true, true, environment_supports_nee(environment))
+}
+
 /// Traces a single spectral ray through the 3D gemstone polyhedron with:
 /// 1. 8-Channel Stratified Hero Wavelength Spectral Sampling (HWSS)
 /// 2. Full 4D Stokes-Mueller polarized wave tracking (TIR phase shift, Brewster extinction)
 /// 3. Birefringent Extraordinary Ray Walk-Off & Optical Doubling
 /// 4. Directional Pleochroic Beer-Lambert Absorption Tensors
 ///
-/// # `hero_rand`
+/// The ray, bounce limit, light and random draws are the [`TraceRay`]; see its doc comment for
+/// `hero_rand` and `rng_seed`.
 ///
-/// An explicit `[0, 1)` parameter rather than derived internally from `rng_seed`, so
-/// callers that want it STRATIFIED across a pixel's sample sequence (every production
-/// call site) compute it via `low_discrepancy_base2` + `cranley_patterson_rotate` from
-/// the sample and pixel index separately -- information a single opaque `rng_seed`
-/// cannot carry. Callers that don't care about stratification can pass
-/// `(hash_u32(rng_seed) >> 8) as f32 / 16_777_216.0`: a hash divided by `u32::MAX` rounds the
-/// top 128 values to exactly `1.0`, outside `[0, 1)`. `rng_seed` seeds every other per-bounce
-/// draw (Fresnel branch, Russian roulette, birefringent split).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the crate's public raytracing entry point: each parameter is one \
-              independent input a caller supplies once per traced ray; wrapping it in \
-              a context struct would only make every caller build a struct instead of \
-              calling a function"
-)]
+/// The unprepared trace entry points require a material accepted by
+/// [`PreparedMaterial::validate_for_transport`]. For user-supplied materials,
+/// [`PreparedMaterial::try_new`] validates and prepares once before tracing via
+/// [`trace_spectral_ray_prepared`].
 #[must_use]
 pub fn trace_spectral_ray(
-    initial_ray: Ray,
+    ray: TraceRay<'_>,
     planes: &[GpuFacetPlane],
     material: &GemMaterial,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
     primary_hit_out: Option<&mut Option<HitRecord>>,
 ) -> Vec3 {
-    // Internal o<->e mode re-coupling is always on for the public entry point; the
-    // bool parameter exists only so this module's `#[cfg(test)]` tests can A/B it (see
-    // `tests::mode_coupling_tests::internal_mode_coupling_changes_zircon_render`).
-    // `&[]` for `facet_finishes` gives every facet the default finish, `Polished`.
+    // `&[]` for `facet_finishes` makes every facet polished. The boundary
+    // solve supplies the outgoing mode directly, including internal conversion.
     //
     // A single traced ray is not a hot per-sample batch loop, so the `PlanesSoA32`
     // arena is built fresh here -- see [`trace_spectral_ray_with_finish_soa`] for the
     // entry point a caller tracing many samples against the same `planes` should use.
     let plane_soa = build_plane_soa(planes);
     inner::trace_spectral_ray_inner(
-        initial_ray,
-        planes,
-        &plane_soa,
-        &[],
+        TraceRequest::new(
+            ray,
+            StoneGeometry::planes_only(planes),
+            &plane_soa,
+            PreparedTools::none(),
+            &[],
+        ),
         material,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
-        primary_hit_out,
-        true,
-        true,
-        environment_supports_nee(environment),
-        None,
+        production_switches(ray.environment),
+        (primary_hit_out, None),
     )
 }
 
@@ -204,33 +304,21 @@ pub fn trace_spectral_ray(
 /// A thin wrapper that builds the `PlanesSoA32` arena fresh and delegates to
 /// [`trace_spectral_ray_with_finish_soa`] -- see that function's doc comment for the
 /// entry point a caller tracing many samples against the same `planes` should use.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray's own reason, plus the per-facet finish slice"
-)]
 #[must_use]
 pub fn trace_spectral_ray_with_finish(
-    initial_ray: Ray,
+    ray: TraceRay<'_>,
     planes: &[GpuFacetPlane],
     facet_finishes: &[FacetFinish],
     material: &GemMaterial,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
     primary_hit_out: Option<&mut Option<HitRecord>>,
 ) -> Vec3 {
     let plane_soa = build_plane_soa(planes);
     trace_spectral_ray_with_finish_soa(
-        initial_ray,
+        ray,
         planes,
         &plane_soa,
         facet_finishes,
         material,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
         primary_hit_out,
     )
 }
@@ -242,40 +330,26 @@ pub fn trace_spectral_ray_with_finish(
 /// with [`build_plane_soa`] outside the sample loop: rebuilding it per call is a measurable share
 /// of the cost. `planes` must be the exact slice `plane_soa` was built from; this function does
 /// not verify that. Results are bit-identical to [`trace_spectral_ray_with_finish`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray's own reason, plus the per-facet finish slice and \
-              the caller-supplied plane_soa arena alongside the planes slice it was \
-              built from"
-)]
 #[must_use]
 pub fn trace_spectral_ray_with_finish_soa(
-    initial_ray: Ray,
+    ray: TraceRay<'_>,
     planes: &[GpuFacetPlane],
     plane_soa: &crate::simd::PlanesSoA32,
     facet_finishes: &[FacetFinish],
     material: &GemMaterial,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
     primary_hit_out: Option<&mut Option<HitRecord>>,
 ) -> Vec3 {
     inner::trace_spectral_ray_inner(
-        initial_ray,
-        planes,
-        plane_soa,
-        facet_finishes,
+        TraceRequest::new(
+            ray,
+            StoneGeometry::planes_only(planes),
+            plane_soa,
+            PreparedTools::none(),
+            facet_finishes,
+        ),
         material,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
-        primary_hit_out,
-        true,
-        true,
-        environment_supports_nee(environment),
-        None,
+        production_switches(ray.environment),
+        (primary_hit_out, None),
     )
 }
 
@@ -285,84 +359,65 @@ pub fn trace_spectral_ray_with_finish_soa(
 /// and an empty `fluorescence` it is [`trace_spectral_ray`], bit for bit; the plane-only
 /// entry points stay as they are so no caller has to change.
 ///
-/// Builds the `PlanesSoA32` arena fresh, like [`trace_spectral_ray`]; a batch caller
-/// should use [`trace_spectral_ray_with_finish_soa_geom`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray's own reason"
-)]
+/// Builds the `PlanesSoA32` arena and the [`PreparedTools`] fresh, like [`trace_spectral_ray`];
+/// a batch caller should use [`trace_spectral_ray_with_finish_soa_geom`].
 #[must_use]
 pub fn trace_spectral_ray_geom(
-    initial_ray: Ray,
+    ray: TraceRay<'_>,
     geom: StoneGeometry<'_>,
     material: &GemMaterial,
     fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
     primary_hit_out: Option<&mut Option<HitRecord>>,
 ) -> Vec3 {
     let plane_soa = build_plane_soa(geom.planes);
+    let prepared_tools = PreparedTools::new(geom.tools);
     trace_spectral_ray_with_finish_soa_geom(
-        initial_ray,
-        geom,
-        &plane_soa,
-        &[],
+        TraceRequest {
+            fluorescence,
+            ..TraceRequest::new(ray, geom, &plane_soa, &prepared_tools, &[])
+        },
         material,
-        fluorescence,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
         primary_hit_out,
     )
 }
 
 /// [`trace_spectral_ray_with_finish_soa`] for a stone with tools.
 ///
-/// `plane_soa` is built from `geom.planes` alone, since the kernel scans tools directly. A tool
-/// facet `k` has finish index `planes.len() + k`, which `facet_finishes` leaves polished unless
-/// it says otherwise.
+/// `request.plane_soa` is built from `request.geom.planes` alone, since the kernel scans tools
+/// directly. A tool facet `k` has finish index `planes.len() + k`, which
+/// `request.facet_finishes` leaves polished unless it says otherwise.
 ///
-/// An empty `fluorescence` (see [`Fluorescence::none`]) leaves the trace unchanged, with no
-/// extra RNG draw. A non-empty one traces single-wavelength paths with the in-medium
+/// An empty `request.fluorescence` (see [`Fluorescence::none`]) leaves the trace unchanged, with
+/// no extra RNG draw. A non-empty one traces single-wavelength paths with the in-medium
 /// fluorescence vertex (see `optics::fluorescence`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray_with_finish_soa's own reason"
-)]
 #[must_use]
 pub fn trace_spectral_ray_with_finish_soa_geom(
-    initial_ray: Ray,
-    geom: StoneGeometry<'_>,
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
+    request: TraceRequest<'_>,
     material: &GemMaterial,
-    fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
     primary_hit_out: Option<&mut Option<HitRecord>>,
 ) -> Vec3 {
-    inner::trace_spectral_ray_inner_geom(
-        initial_ray,
-        geom.planes,
-        geom.tools,
-        plane_soa,
-        facet_finishes,
+    inner::trace_spectral_ray_inner(
+        request,
         material,
-        fluorescence,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
-        primary_hit_out,
-        true,
-        true,
-        environment_supports_nee(environment),
-        None,
+        production_switches(request.ray.environment),
+        (primary_hit_out, None),
+    )
+}
+
+/// [`trace_spectral_ray_with_finish_soa_geom`] that also returns the path's failed field solves.
+///
+/// The radiance is that function's bit for bit.
+#[must_use]
+pub fn trace_spectral_ray_with_finish_soa_geom_reported(
+    request: TraceRequest<'_>,
+    material: &GemMaterial,
+    primary_hit_out: Option<&mut Option<HitRecord>>,
+) -> (Vec3, super::FieldSolveFailures) {
+    inner::trace_spectral_ray_inner_counted(
+        request,
+        material,
+        production_switches(request.ray.environment),
+        (primary_hit_out, None),
     )
 }
 
@@ -371,41 +426,29 @@ pub fn trace_spectral_ray_with_finish_soa_geom(
 /// `surface` carries the per-facet [`FacetSurface`](super::surface::FacetSurface) words (parallel
 /// to the planes, tool facets after them), the faceting machine and the abraded-edge setting.
 /// With [`SurfaceScene::IDEAL`] this is [`trace_spectral_ray_with_finish_soa_geom`], bit for bit.
-/// A ground word is also reported as a frosted facet to the readers of `facet_finishes`
-/// (see [`merged_facet_finishes`](super::surface::merged_facet_finishes)); a batch caller merges
-/// the list once with that function so no trace has to allocate.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray_with_finish_soa_geom's own reason, plus the surface scene"
-)]
+/// The scalar call resolves legacy finishes and structured words together. A ground word is
+/// reported as frosted to coarse consumers.
+///
+/// Test builds only: production callers prepare the material once with
+/// [`PreparedMaterial::try_new`] and call [`trace_spectral_ray_prepared`], reporting a refused
+/// material to their own caller.
+///
+/// # Panics
+///
+/// Panics if the material fails [`PreparedMaterial::validate_for_transport`].
+#[cfg(test)]
 #[must_use]
-pub fn trace_spectral_ray_with_finish_soa_geom_surface(
-    initial_ray: Ray,
-    geom: StoneGeometry<'_>,
-    plane_soa: &crate::simd::PlanesSoA32,
-    facet_finishes: &[FacetFinish],
+pub(crate) fn trace_spectral_ray_with_finish_soa_geom_surface(
+    request: TraceRequest<'_>,
     material: &GemMaterial,
-    fluorescence: &Fluorescence,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
     primary_hit_out: Option<&mut Option<HitRecord>>,
     surface: SurfaceScene<'_>,
 ) -> Vec3 {
     // Prepares the material for this one call (a zoned material builds its kernels here); a frame
     // that traces many samples prepares once and calls [`trace_spectral_ray_prepared`] instead.
     trace_spectral_ray_prepared(
-        initial_ray,
-        geom,
-        plane_soa,
-        facet_finishes,
-        &PreparedMaterial::new(material),
-        fluorescence,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
+        request,
+        &PreparedMaterial::try_new(material).expect("the test material must prepare"),
         primary_hit_out,
         surface,
     )
@@ -416,42 +459,30 @@ pub fn trace_spectral_ray_with_finish_soa_geom_surface(
 ///
 /// Identical computation, plus how many bounces the path took and why it stopped --
 /// see [`PathTermination`]'s doc comment.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "see trace_spectral_ray's own reason, plus the per-facet finish slice and \
-              the bounce_cost harness's own instrumentation"
-)]
 #[must_use]
 pub fn trace_spectral_ray_with_finish_instrumented(
-    initial_ray: Ray,
+    ray: TraceRay<'_>,
     planes: &[GpuFacetPlane],
     facet_finishes: &[FacetFinish],
     material: &GemMaterial,
-    max_bounces: u32,
-    environment: EnvironmentSource<'_>,
-    rng_seed: u32,
-    hero_rand: f32,
 ) -> (Vec3, u32, PathTermination) {
     let plane_soa = build_plane_soa(planes);
     let mut termination = (
-        max_bounces.min(super::MAX_TRACER_BOUNCES),
+        ray.max_bounces.min(super::MAX_TRACER_BOUNCES),
         PathTermination::HitCap,
     );
+    let outputs: PlainOutputs<'_, '_> = (None, Some(&mut termination));
     let radiance = inner::trace_spectral_ray_inner(
-        initial_ray,
-        planes,
-        &plane_soa,
-        facet_finishes,
+        TraceRequest::new(
+            ray,
+            StoneGeometry::planes_only(planes),
+            &plane_soa,
+            PreparedTools::none(),
+            facet_finishes,
+        ),
         material,
-        max_bounces,
-        environment,
-        rng_seed,
-        hero_rand,
-        None,
-        true,
-        true,
-        environment_supports_nee(environment),
-        Some(&mut termination),
+        production_switches(ray.environment),
+        outputs,
     );
     (radiance, termination.0, termination.1)
 }

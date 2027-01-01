@@ -14,16 +14,7 @@ fn measured_with(design: &Design, tilt: bool) -> Measured {
         .expect("scoring");
     let analysis = analyze(design);
     let solved = analysis.require_stone(design).expect("a usable stone");
-    measure(
-        design,
-        &analysis,
-        solved,
-        &scoring,
-        CANONICAL_LIGHTING_PRESET,
-        tilt,
-        false,
-    )
-    .expect("measures")
+    measure(design, &analysis, solved, &scoring, tilt, false).expect("measures")
 }
 
 /// [`measured_with`] for the table-up figures only.
@@ -87,7 +78,7 @@ fn a_frosted_design_is_measured_on_the_frosted_stone() {
         FinishedStone::new(StoneGeometry::planes_only(&planes), &finishes),
         &gem,
         0.0,
-        TABLE_UP_PITCH,
+        FACE_UP_PITCH,
         environment,
     );
     assert_eq!(table_bits(&frosted.table_up), table_bits(&direct));

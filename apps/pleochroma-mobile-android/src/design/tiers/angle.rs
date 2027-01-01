@@ -7,7 +7,9 @@
 
 use std::rc::Rc;
 
-use pleochroma_editor::slider_ranges::{ANGLE_STEP_DEG, angle_presets_for, angle_spec_data};
+use pleochroma_editor::slider_ranges::{
+    ANGLE_STEP_DEG, SliderSpecData, TierKind, angle_presets, angle_spec_data,
+};
 use pleochroma_mobile_core::{
     app_state::AppState,
     design_state::{
@@ -67,7 +69,7 @@ pub(super) fn wire(window: &AppWindow, state: &Shared) {
     });
     model.on_angle_slider_released({
         let state = Rc::clone(state);
-        move || state.borrow_mut().session.history.end_coalesce_run()
+        move || state.borrow_mut().session.end_coalesce_run()
     });
     model.on_angle_preset({
         let (weak, state) = (window.as_weak(), Rc::clone(state));
@@ -117,7 +119,7 @@ fn open(window: &AppWindow, state: &Shared, row: i32) {
 /// The sheet was closed: the list is rebuilt, and the drag's coalescing run ends.
 fn dismissed(window: &AppWindow, state: &Shared) {
     ui::with(|ui| ui.angle = None);
-    state.borrow_mut().session.history.end_coalesce_run();
+    state.borrow_mut().session.end_coalesce_run();
     rows::invalidate();
     crate::design::refresh(window, state);
 }
@@ -246,7 +248,6 @@ pub(super) fn push(window: &AppWindow, state: &AppState) {
     let negative = current.angle_deg.is_sign_negative();
     let angle_text = format!("{magnitude:.2}");
     let n_d = state.session.design.effective_refractive_index();
-    let ri_text = format!("{n_d:.4}");
 
     let (title, block, kind) = ui::with(|ui| {
         let row = ui::flat_row(ui, tier);
@@ -270,9 +271,13 @@ pub(super) fn push(window: &AppWindow, state: &AppState) {
         (title, block, kind)
     });
 
-    let spec = angle_spec_data(kind, &angle_text, &current.name, &ri_text);
+    let spec = TierKind::from_ui_name(kind).map_or_else(SliderSpecData::default, |kind| {
+        angle_spec_data(kind, &angle_text, &current.name, n_d)
+    });
     let material = state.session.design.material.name.as_deref().unwrap_or("");
-    let presets = angle_presets_for(&spec.side, &ri_text, material);
+    let presets = spec
+        .side
+        .map_or_else(Vec::new, |side| angle_presets(side, n_d, material));
     let (readout, typing, error) = ui::with(|ui| {
         let typing = !ui.angle_keypad.is_pristine();
         let readout = if typing {

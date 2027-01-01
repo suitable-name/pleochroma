@@ -142,7 +142,7 @@ fn saved_plan_bytes_unchanged_for_convex() {
     let text = write(&hull_model, &[]);
     assert!(text.contains("version = 1\n"), "{text}");
     assert!(text.contains("base = \"hull\"\n"), "{text}");
-    assert!(text.contains("hull = [\n"), "{text}");
+    assert!(text.contains("hull = [["), "{text}");
     assert!(!text.contains("mesh"), "{text}");
     // A closed mesh whose solid is convex imports as the same hull, so its plan is the
     // hull's plan, byte for byte.
@@ -181,6 +181,54 @@ fn with_inclusions(base: RoughBase, spans: &[(f64, f64)]) -> RoughModel {
         base = add_inclusion_points(&base, &points, &triangles, 0.3).expect("the inclusion fits");
     }
     RoughModel::new(base, Vec::new())
+}
+
+#[test]
+fn the_first_inclusion_of_a_reopened_translated_and_scaled_hull_uses_its_scan_frame() {
+    use pleochroma_cut_core::rough_plan::{
+        mesh_io::inclusion_with_source_frame,
+        shape::hull::{self, source_frame},
+    };
+
+    let (mut scan, triangles) = parse_obj_mesh(CUBE_OBJ).expect("fixture");
+    let offset = DVec3::new(110.0, -250.0, 370.0);
+    for point in &mut scan {
+        *point += offset;
+    }
+    let (base, _) = import_mesh(&scan, &triangles).expect("translated scan");
+    let model = RoughModel::new(base, Vec::new());
+    let scaled = model.try_scaled(2.0).expect("scaled rough");
+    let RoughBase::Hull { id, .. } = scaled.base else {
+        panic!("hull")
+    };
+    let frame = source_frame(id).expect("source frame");
+    let opened = parse_and_validate_plan(&write(&scaled, &[])).expect("reopens");
+    assert_eq!(opened.source_frame, Some(frame));
+    let (mut points, triangles) = inner_cube(4.0, 6.0);
+    for point in &mut points {
+        *point = (*point - frame.offset) / frame.scale;
+    }
+    let inclusion = inclusion_with_source_frame(
+        &opened.model.base,
+        &points,
+        &triangles,
+        [None; 3],
+        opened.source_frame,
+    )
+    .expect("first inclusion");
+    let added =
+        pleochroma_cut_core::rough_plan::mesh_io::add_inclusion(&opened.model, &inclusion, 0.0)
+            .expect("it stays inside");
+    let RoughBase::Hull { id, .. } = added.base else {
+        panic!("hull")
+    };
+    assert_eq!(hull::mesh(id).expect("mesh").inclusion_count(), 1);
+    assert!(
+        inclusion
+            .vertices()
+            .iter()
+            .all(|point| { (*point - DVec3::splat(5.0)).abs().max_element() <= 1.0 + 1e-10 })
+    );
 }
 
 #[test]
@@ -226,7 +274,7 @@ fn inclusions_need_version_3_and_a_mesh_and_must_fit() {
     assert!(error.contains("rough.inclusions"), "{error}");
 
     let mut doc: SavedPlanDto = toml::from_str(&text).expect("parses");
-    // Moved out of the rough: not in the material any more.
+    // Outside the rough: not in the material.
     let mut outside = doc.rough.inclusions[0].clone();
     for v in &mut outside.vertices {
         v[0] += 100.0;

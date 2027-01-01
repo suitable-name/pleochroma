@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! -> LivePassRequest { request_id, scene, first_sample, samples, live: LiveTileSet }
-//! <- PROGRESS        { request_id, samples_done }                       -- heartbeat, ~every 2 s
+//! <- PROGRESS        { request_id, samples_done, rows_done }            -- heartbeat, ~every 2 s
 //! <- LIVE_PASS       { request_id, first_sample, samples, live_pixels, payload_len } + payload
 //!    or ERROR        { code, message, request_id }
 //!    or DONE         { request_id, cancelled: true, .. }                -- after a CANCEL
@@ -74,6 +74,7 @@ pub const fn request_id_with_path_cache(id: u32, path_cache: bool) -> u32 {
 
 /// Why a [`LivePassRequest`] or its reply cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LivePassError {
     /// The tile edge is not a power of two from `MIN_TILE` to `MAX_TILE`.
     Tile(u32),
@@ -514,6 +515,10 @@ mod tests {
             samples: 16,
             live_pixels: 64,
             payload_len: 64 * 24,
+            lost: super::super::LostLight {
+                solves: 130,
+                pixels: 64,
+            },
         });
         let tagged = postcard::to_allocvec(&event).unwrap();
         assert_eq!(tagged[0], 14, "appended after BatchDone (13)");

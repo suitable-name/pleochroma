@@ -53,7 +53,8 @@ impl GeometrySceneSpec {
     /// traced material's physics recipe fills the scene's fluorescence exactly as
     /// [`OwnedScene::build_with_customs`] does (the desktop's `active_fluorescence`). With no
     /// `customs`, or a traced material that is not among them, the scene is the one
-    /// [`Self::build`] makes; the browser, which sends no recipes, is unchanged.
+    /// [`Self::build`] makes; the browser sends the data in the spec
+    /// (`MaterialSpec::physics_color`).
     ///
     /// # Errors
     ///

@@ -1,7 +1,7 @@
 golden: Design Paths; floats have three decimals
 fixture: round_brilliant
-explore_model_version: 2
-pattern_model_version: 1
+explore_model_version: 4
+pattern_model_version: 2
 tilt_rating_range_deg: 30
 scored_on: this computer
 stopped_early: false
@@ -9,25 +9,26 @@ base.tier_count: 8
 base.facet_count: 74
 base.girdle: Level
 base.floating: [6, 7, 1, 2, 3, 0]
-base.figure.table_up.brilliance_pct: 70.335
-base.figure.table_up.fire_index: 24.961
-base.figure.table_up.scintillation_pct: 25.058
-base.figure.table_up.windowing_pct: 1.914
-base.figure.table_up.extinction_pct: 27.751
+base.figure.table_up.brilliance_pct: 56.917
+base.figure.table_up.fire_index: 43.828
+base.figure.table_up.scintillation_pct: 17.768
+base.figure.table_up.windowing_pct: 1.774
+base.figure.table_up.extinction_pct: 13.525
 base.figure.table_up.doubling_arcmin: 0.000
-base.figure.table_up.contrast: 13.106
+base.figure.table_up.contrast: 6.241
 base.figure.table_up.fire_and_scintillation_measured: true
-base.figure.pattern.center: lit=46.067 observer=53.933 dark=0.000 zone=[78.455, 0.000, 21.545] evenness=0.498 static=29.213 flip=37.079 grain=0.445 edge=5.251 spread_deg=9.577 virtual_facets=25 overhead_contrast=3.349
-base.figure.pattern.mid: lit=51.527 observer=43.893 dark=4.580 zone=[70.155, 5.600, 24.245] evenness=0.733 static=29.008 flip=27.990 grain=0.300 edge=8.912 spread_deg=10.281 virtual_facets=104 overhead_contrast=10.488
-base.figure.pattern.rim: lit=80.624 observer=19.376 dark=0.000 zone=[45.625, 36.971, 17.404] evenness=0.756 static=73.664 flip=4.348 grain=0.540 edge=6.263 spread_deg=17.650 virtual_facets=104 overhead_contrast=5.102
-base.figure.pattern.face: lit=67.250 observer=31.250 dark=1.500 zone=[57.115, 22.843, 20.042] evenness=0.810 static=54.094 flip=15.732 grain=0.556 edge=7.005 spread_deg=14.601 virtual_facets=177 overhead_contrast=6.626
-base.figure.pattern_second_grid.center: lit=48.138 observer=51.576 dark=0.287 zone=[79.338, 0.000, 20.662] evenness=0.512 static=25.215 flip=36.581 grain=0.332 edge=5.066 spread_deg=9.531 virtual_facets=33 overhead_contrast=4.141
-base.figure.pattern_second_grid.mid: lit=50.000 observer=45.420 dark=4.580 zone=[69.943, 5.600, 24.457] evenness=0.733 static=26.336 flip=29.358 grain=0.303 edge=8.396 spread_deg=10.110 virtual_facets=104 overhead_contrast=9.642
-base.figure.pattern_second_grid.rim: lit=80.631 observer=19.369 dark=0.000 zone=[44.764, 37.838, 17.398] evenness=0.757 static=75.000 flip=4.092 grain=0.583 edge=6.421 spread_deg=17.291 virtual_facets=96 overhead_contrast=5.486
-base.figure.pattern_second_grid.face: lit=66.940 observer=31.516 dark=1.544 zone=[56.675, 23.303, 20.021] evenness=0.813 static=53.451 flip=16.010 grain=0.532 edge=6.886 spread_deg=14.403 virtual_facets=185 overhead_contrast=6.549
+base.figure.table_up.measured: true
+base.figure.pattern.center: lit=100.000 observer=0.000 dark=0.000 zone=[78.455, 0.000, 21.545] evenness=0.376 static=32.584 flip=14.045 grain=0.309 edge=3.132 spread_deg=9.403 virtual_facets=36 overhead_contrast=3.349
+base.figure.pattern.mid: lit=85.496 observer=9.924 dark=4.580 zone=[70.155, 5.600, 24.245] evenness=0.659 static=31.298 flip=11.196 grain=0.244 edge=7.411 spread_deg=9.503 virtual_facets=128 overhead_contrast=10.488
+base.figure.pattern.rim: lit=80.624 observer=19.376 dark=0.000 zone=[45.625, 36.971, 17.404] evenness=0.756 static=66.815 flip=5.457 grain=0.360 edge=5.371 spread_deg=17.602 virtual_facets=156 overhead_contrast=5.102
+base.figure.pattern.face: lit=84.375 observer=14.125 dark=1.500 zone=[57.115, 22.843, 20.042] evenness=0.762 static=51.375 flip=8.292 grain=0.373 edge=5.789 spread_deg=14.062 virtual_facets=264 overhead_contrast=6.626
+base.figure.pattern_second_grid.center: lit=99.713 observer=0.000 dark=0.287 zone=[79.338, 0.000, 20.662] evenness=0.381 static=29.799 flip=13.849 grain=0.274 edge=2.861 spread_deg=9.306 virtual_facets=40 overhead_contrast=4.141
+base.figure.pattern_second_grid.mid: lit=85.878 observer=9.542 dark=4.580 zone=[69.943, 5.600, 24.457] evenness=0.660 static=30.534 flip=11.355 grain=0.246 edge=6.629 spread_deg=9.346 virtual_facets=128 overhead_contrast=9.642
+base.figure.pattern_second_grid.rim: lit=80.631 observer=19.369 dark=0.000 zone=[44.764, 37.838, 17.398] evenness=0.757 static=67.117 flip=5.030 grain=0.363 edge=5.334 spread_deg=17.420 virtual_facets=154 overhead_contrast=5.486
+base.figure.pattern_second_grid.face: lit=84.463 observer=13.993 dark=1.544 zone=[56.675, 23.303, 20.021] evenness=0.766 static=50.930 flip=8.089 grain=0.359 edge=5.491 spread_deg=13.965 virtual_facets=274 overhead_contrast=6.549
 base.figure.dark_pocket_pct: 0.000
-base.figure.small_tilt_windowing_pct: [2.392, 2.398, 3.855, 4.177]
-base.figure.tilt_means: brilliance=81.086 windowing=4.589 extinction=14.325
+base.figure.small_tilt_windowing_pct: [2.886, 3.499, 5.587, 9.316]
+base.figure.tilt_means: brilliance=63.672 windowing=6.488 extinction=8.216
 base.figure.tilt_rating_range_deg: 30
 base.figure.shape.volumetric_yield: 0.026
 base.figure.shape.carat_weight: none
@@ -49,10 +50,64 @@ weakness.1: YieldOrDepth region=Face severity=0.894
 weakness.1.YieldPct: 2.641
 weakness.1.DepthPct: 60.000
 weakness.2: OneNoteCenter region=Center severity=0.282
-weakness.2.CenterZoneEvenness: 0.498
+weakness.2.CenterZoneEvenness: 0.376
 weakness.2.LargestZonePct: 78.455
 weakness.2.CenterDarkPct: 0.000
-path_count: 0
+path_count: 1
+path.0.head: id=0 parent=None family=Remove addresses=Cuttability utility=0.375
+path.0.params: family=Remove ordinal=0 tiers=[7] codes=["Culet"] index_set=[] angle_deg=0.000 angle_offset_deg=none amount=none teeth=None corner_tiers=[] count_change=Some(-1) extra=[facets=-1.000]
+path.0.chain.0: family=Remove ordinal=0 tiers=[7] codes=["Culet"] index_set=[] angle_deg=0.000 angle_offset_deg=none amount=none teeth=None corner_tiers=[] count_change=Some(-1) extra=[facets=-1.000]
+path.0.gate.meet.0: floats nearest=[1, 2] miss=0.005
+path.0.gate.meet.1: floats nearest=[4, 6] miss=0.187
+path.0.gate.meet.2: floats nearest=[4, 1] miss=0.010
+path.0.gate.meet.3: floats nearest=[4, 2] miss=0.002
+path.0.gate.meet.4: anchor SetStoneSize
+path.0.gate.meet.5: anchor CutToCenterpoint
+path.0.gate.meet.6: floats nearest=[4, 5] miss=0.001
+path.0.gate.size: 2.000
+path.0.gate.floating: [6, 1, 2, 3, 0]
+path.0.gate.girdle: Level
+path.0.gate.table_set_by_size: false
+path.0.gate.outline_changed: false
+path.0.design.tier.0: Table angle_deg=0.000 indices=[]
+path.0.design.tier.1: Star angle_deg=15.000 indices=[6.000, 18.000, 30.000, 42.000, 54.000, 66.000, 78.000, 90.000]
+path.0.design.tier.2: Crown Main angle_deg=34.500 indices=[0.000, 12.000, 24.000, 36.000, 48.000, 60.000, 72.000, 84.000]
+path.0.design.tier.3: Upper Girdle angle_deg=41.000 indices=[95.000, 1.000, 11.000, 13.000, 23.000, 25.000, 35.000, 37.000, 47.000, 49.000, 59.000, 61.000, 71.000, 73.000, 83.000, 85.000]
+path.0.design.tier.4: Girdle angle_deg=90.000 indices=[0.000, 6.000, 12.000, 18.000, 24.000, 30.000, 36.000, 42.000, 48.000, 54.000, 60.000, 66.000, 72.000, 78.000, 84.000, 90.000]
+path.0.design.tier.5: Pavilion Main angle_deg=-41.000 indices=[0.000, 12.000, 24.000, 36.000, 48.000, 60.000, 72.000, 84.000]
+path.0.design.tier.6: Lower Girdle angle_deg=-42.500 indices=[95.000, 1.000, 11.000, 13.000, 23.000, 25.000, 35.000, 37.000, 47.000, 49.000, 59.000, 61.000, 71.000, 73.000, 83.000, 85.000]
+path.0.figure.table_up.brilliance_pct: 56.917
+path.0.figure.table_up.fire_index: 43.828
+path.0.figure.table_up.scintillation_pct: 17.768
+path.0.figure.table_up.windowing_pct: 1.774
+path.0.figure.table_up.extinction_pct: 13.525
+path.0.figure.table_up.doubling_arcmin: 0.000
+path.0.figure.table_up.contrast: 6.241
+path.0.figure.table_up.fire_and_scintillation_measured: true
+path.0.figure.table_up.measured: true
+path.0.figure.pattern.center: lit=100.000 observer=0.000 dark=0.000 zone=[78.455, 0.000, 21.545] evenness=0.376 static=32.584 flip=14.045 grain=0.309 edge=3.132 spread_deg=9.403 virtual_facets=36 overhead_contrast=3.349
+path.0.figure.pattern.mid: lit=85.496 observer=9.924 dark=4.580 zone=[70.155, 5.600, 24.245] evenness=0.659 static=31.298 flip=11.196 grain=0.244 edge=7.411 spread_deg=9.503 virtual_facets=128 overhead_contrast=10.488
+path.0.figure.pattern.rim: lit=80.624 observer=19.376 dark=0.000 zone=[45.625, 36.971, 17.404] evenness=0.756 static=66.815 flip=5.457 grain=0.360 edge=5.371 spread_deg=17.602 virtual_facets=156 overhead_contrast=5.102
+path.0.figure.pattern.face: lit=84.375 observer=14.125 dark=1.500 zone=[57.115, 22.843, 20.042] evenness=0.762 static=51.375 flip=8.292 grain=0.373 edge=5.789 spread_deg=14.062 virtual_facets=264 overhead_contrast=6.626
+path.0.figure.pattern_second_grid.center: lit=99.713 observer=0.000 dark=0.287 zone=[79.338, 0.000, 20.662] evenness=0.381 static=29.799 flip=14.136 grain=0.274 edge=2.908 spread_deg=9.397 virtual_facets=40 overhead_contrast=4.141
+path.0.figure.pattern_second_grid.mid: lit=85.878 observer=9.542 dark=4.580 zone=[69.943, 5.600, 24.457] evenness=0.660 static=30.534 flip=11.355 grain=0.246 edge=6.629 spread_deg=9.346 virtual_facets=128 overhead_contrast=9.642
+path.0.figure.pattern_second_grid.rim: lit=80.631 observer=19.369 dark=0.000 zone=[44.764, 37.838, 17.398] evenness=0.757 static=67.117 flip=5.030 grain=0.363 edge=5.334 spread_deg=17.420 virtual_facets=154 overhead_contrast=5.486
+path.0.figure.pattern_second_grid.face: lit=84.463 observer=13.993 dark=1.544 zone=[56.675, 23.303, 20.021] evenness=0.766 static=50.930 flip=8.121 grain=0.359 edge=5.496 spread_deg=13.974 virtual_facets=274 overhead_contrast=6.549
+path.0.figure.dark_pocket_pct: 0.000
+path.0.figure.small_tilt_windowing_pct: [2.886, 3.499, 5.587, 9.316]
+path.0.figure.tilt_means: brilliance=63.674 windowing=6.488 extinction=8.212
+path.0.figure.tilt_rating_range_deg: 30
+path.0.figure.shape.volumetric_yield: 0.026
+path.0.figure.shape.carat_weight: none
+path.0.figure.shape.depth_pct: 60.388
+path.0.figure.shape.table_width_pct: 57.605
+path.0.figure.shape.crown_height_pct: 12.770
+path.0.figure.shape.pavilion_depth_pct: 41.657
+path.0.figure.shape.girdle_thickness_pct: 0.252 to 0.252
+path.0.figure.shape.facet_count: 73
+path.0.figure.shape.tier_count: 7
+path.0.figure.shape.smallest_facet_area_w2: 0.002
+path.0.figure.shape.smallest_facet_mm: none
 tried.Culet: not_tried=Some(OverBudget) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
 tried.Split: not_tried=Some(OverBudget) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
 tried.Table: not_tried=Some(OverBudget) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
@@ -62,6 +117,6 @@ tried.Pavilion: not_tried=None seeds=4 gate_failures=[GirdleNotLevel=1, Vanished
 tried.BreakFacets: not_tried=Some(NotApplicable) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
 tried.Girdle: not_tried=Some(OptionOff) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
 tried.Merge: not_tried=None seeds=1 gate_failures=[GirdleNotLevel=1] too_sensitive=0 worse=0 shown=0
-tried.Remove: not_tried=None seeds=4 gate_failures=[] too_sensitive=0 worse=4 shown=0
+tried.Remove: not_tried=None seeds=4 gate_failures=[] too_sensitive=0 worse=3 shown=1
 tried.Pair: not_tried=None seeds=2 gate_failures=[] too_sensitive=0 worse=2 shown=0
 tried.Turn: not_tried=None seeds=4 gate_failures=[GirdleNotLevel=1, GirdleThinnestPoint=1] too_sensitive=0 worse=2 shown=0

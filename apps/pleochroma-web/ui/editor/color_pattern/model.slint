@@ -1,0 +1,362 @@
+import { Theme } from "../../components/theme.slint";
+
+// The browser Color Pattern dialog's state, mirroring the desktop window's
+// `models/color_pattern.slint`.
+//
+// Everything it shows is pushed from Rust (`editor::color_pattern`) into this global; the dialog
+// holds only what is typed and a few transient overlay positions (`PatternUi`). Properties the
+// user edits are `in-out` so a control can two-way bind them (a `ComboBox`, a `LineEdit`); Rust
+// still owns the truth and writes them back on every change.
+//
+// The layer sliders (`param_changed`, `size_changed`) take their value as an input and call back
+// only when the user moves them; Rust answers by pushing the value it accepted, and the slider
+// shows that.
+//
+// A callback about a layer takes its id (`PatternZoneRow.id`); `selected_row` is a position, only
+// for drawing.
+
+// One row of the layer list: the base zone or one zone inside it.
+export struct PatternZoneRow {
+    // The layer's own number in this session; the base is 0. It stays with the layer through a
+    // reorder and Undo.
+    id: int,
+    // "Base" or "Zone 1".
+    title: string,
+    // The cutter's name for the zone ("Rim", "Core").
+    name: string,
+    // "3-Sided Prism", or "Everywhere else" for the base.
+    shape: string,
+    // One short line of the key numbers ("3-sided prism \u{b7} 22 % wide").
+    summary: string,
+    // The zone's color (the Along or Alpha color of a pleochroic zone).
+    swatch: color,
+    // The Across or Gamma color; only drawn when `dichroic` is true.
+    swatch_across: color,
+    // The middle (second) color of a three-color zone (unused for the diagonal swatch, kept for
+    // tooltips).
+    swatch_mid: color,
+    // The zone is pleochroic: Along and Across, the first, middle and last directions, or a
+    // pleochroic variant.
+    dichroic: bool,
+    selected: bool,
+    // The session-only eye: the zone is left out of the preview (never stored).
+    hidden: bool,
+    // -1 for the base, else the index into `shape_options` (picks the shape icon).
+    shape_icon: int,
+    // The base zone: locked, no grip, no move or delete.
+    is_base: bool,
+}
+
+// One parameter slider of the selected zone (Advanced mode).
+export struct PatternParamRow {
+    label: string,
+    value: float,
+    min: float,
+    max: float,
+    step: float,
+    // "% of width", "mm" or "\u{b0}" (the readout is `text` followed by this).
+    unit: string,
+    // The value as it is read out ("3.25").
+    text: string,
+    enabled: bool,
+    // One plain sentence: what the number means, or why it is off.
+    hint: string,
+}
+
+// One handle drawn over the main Slice picture. `x` and `y` are fractions (0 to 1) of the
+// preview image's width and height, so the dialog needs no knowledge of the camera.
+export struct PatternHandle {
+    x: float,
+    y: float,
+    // 0 move, 1 size, 2 rotate, 3 other: tells the dialog which shape to draw.
+    kind: int,
+    hovered: bool,
+    // What dragging it changes ("Radius 22 %", "Offset X 3 %"); shown in a chip while hovered.
+    label: string,
+}
+
+// One color tile of the selected card.
+export struct PatternColorTile {
+    // "Color", "Along c", "Across c", "\u{3b1}", "\u{3b2}" or "\u{3b3}".
+    caption: string,
+    color: color,
+    // The `open_picker` slot: 0 the one color, 1 the first direction, 2 the middle, 3 the last.
+    slot: int,
+    // The zone takes this color from a material variant (a click turns it into a custom color).
+    from_variant: bool,
+}
+
+// One material variant offered as a chip in the picker.
+export struct PatternVariantChip {
+    label: string,
+    along: color,
+    across: color,
+}
+
+// One thumbnail of the "Start From" gallery.
+export struct PatternTile {
+    label: string,
+    image: image,
+    // The species' typical zoning (drawn with the amber star).
+    typical: bool,
+    // A preset tile: the stored name of the preset, the stable key a delete addresses.
+    key: string,
+    // A stored preset this build cannot read (damaged, or written by a newer Pleochroma).
+    unreadable: bool,
+    // It ships with the program: it can be picked, not deleted.
+    built_in: bool,
+}
+
+export global ColorPatternModel {
+    // The dialog is mounted while true; Rust sets it when the editor opens or closes.
+    in property <bool> open: false;
+
+    // --- Header ----------------------------------------------------------------------------
+    // The material's name ("Watermelon Tourmaline"), shown in the header.
+    in property <string> title;
+    // The header's second line: the layer count and the pattern axis.
+    in property <string> subtitle;
+    in property <bool> stone_target: false;
+    in property <bool> targets_design: false;
+    in property <bool> design_preview_available: false;
+    // The Advanced controls (zone shape and parameter rows, axis tilt and turn) are shown. Pushed
+    // from `GuideModel.shows_advanced()` of the main window.
+    in property <bool> show_advanced: false;
+    // The pattern differs from what the material dialog holds.
+    in property <bool> dirty: false;
+    // A color is being solved on the worker: the footer says so.
+    in property <bool> solving_colors: false;
+    // The dialog is below 1060 px wide: a narrower layer panel, inset and Edges slider. Set by
+    // Rust from the window width as a plain value; never a binding to the width (a loop).
+    in property <bool> narrow: false;
+    // The header chip: the base color, and the first zone's color.
+    in property <color> header_along: Theme.swatch-empty;
+    in property <color> header_across: Theme.swatch-empty;
+
+    // --- "Start From" gallery ------------------------------------------------------------------
+    in property <bool> gallery_open: false;
+    callback open_gallery();
+    callback close_gallery();
+    // "Typical for Tourmaline"; empty means the gallery has no such section.
+    in property <string> typical_section;
+    in property <[PatternTile]> typical_tiles;
+    in property <[PatternTile]> template_tiles;
+    in property <[PatternTile]> preset_tiles;
+    // Each takes an index into its own tile list. Picking one closes the gallery (Rust).
+    callback typical_picked(int);
+    callback template_picked(int);
+    callback preset_picked(int);
+    // The \u{d7} on a preset tile, with the preset's stored name (`PatternTile.key`).
+    callback preset_delete(string);
+    // The gallery's delete bar: the question about a preset (empty: no bar), whether it offers
+    // Delete (a preset of a newer Pleochroma is only explained), and its buttons.
+    in property <string> preset_delete_prompt;
+    in property <bool> preset_delete_allowed: false;
+    callback preset_delete_confirmed();
+    callback preset_delete_cancelled();
+    // The "Save Current" tile: Rust opens the name field (`preset_naming`) with a suggested name.
+    callback save_preset();
+    in property <bool> preset_naming: false;
+    in-out property <string> preset_name;
+    // The next Save of the unchanged name replaces a stored preset.
+    in property <bool> preset_replaces: false;
+    // The name field was edited.
+    callback preset_name_edited();
+    // Enter, or "Save" beside the field, with the typed name.
+    callback preset_name_committed(string);
+    callback preset_name_cancelled();
+
+    // --- Stage -------------------------------------------------------------------------------
+    // 0 Stone (the design, Path-Traced), 1 Slice, 2 Crystal.
+    in-out property <int> view: 1;
+    callback view_changed(int);
+    in property <image> preview_image;
+    // The other main view, small, bottom right of the stage.
+    in property <image> inset_image;
+    // "Slice 50 % \u{b7} drag to edit" or "Stone".
+    in property <string> inset_caption;
+    // The inset's expand button, or a click on the inset.
+    callback swap_views();
+    // 0 idle, 1 refining (samples are being added), 2 updating (a new pattern is waiting).
+    in property <int> render_state: 0;
+    // The status chip's tooltip: which views show the pattern.
+    in property <string> render_hint;
+    // Why the Stone picture failed, or what it leaves out; empty hides the note on the stage.
+    in property <string> render_notice;
+    // The engine that traces the Stone picture (the status chip's name).
+    in property <string> render_engine: "Path-Traced";
+    // The Slice view's position along the pattern axis, 0 to 1 (the rail beside the picture).
+    in-out property <float> slice_pos: 0.5;
+    callback slice_changed(float);
+    // The size of the main picture area and of the inset picture in logical pixels, written by
+    // the dialog whenever they change. Rust renders at that aspect, so the pictures fill their
+    // areas and the handle fractions below match.
+    in-out property <length> preview_area_width: 0px;
+    in-out property <length> preview_area_height: 0px;
+    in-out property <length> inset_area_width: 0px;
+    in-out property <length> inset_area_height: 0px;
+    // Zone handles over the main Slice picture, in the order Rust draws them.
+    in property <[PatternHandle]> handle_points;
+    // The pointer over the main picture: x and y as fractions of the picture (0 to 1), then 0
+    // down, 1 move, 2 up. Rust picks and drags handles from it, and selects the zone under a
+    // press that misses every handle.
+    callback viewport_pointer(float, float, int);
+    // Where the selected zone's name chip sits, as picture fractions; negative hides it.
+    in property <float> selected_label_x: -1;
+    in property <float> selected_label_y: -1;
+
+    // --- Layers --------------------------------------------------------------------------------
+    // Top layer first, the base last.
+    in property <[PatternZoneRow]> zone_rows;
+    // Index into `zone_rows`.
+    in property <int> selected_row: 0;
+    // "A pattern holds at most 4 zones besides the base." while `can_add_zone` is false.
+    in property <bool> can_add_zone: true;
+    in property <string> add_zone_hint;
+    // "Cylinder", "3-Sided Prism", ... (the order the shape icons follow).
+    in property <[string]> shape_options;
+    callback select_layer(int);
+    // The index into `shape_options` of the shape to add; the new zone goes on top.
+    callback add_zone(int);
+    callback duplicate_layer(int);
+    callback delete_layer(int);
+    // `delta` -1 moves the layer up the list (it covers more), +1 down.
+    callback move_layer(int, int);
+    // Drag and drop: the layer is dropped at the list position given second.
+    callback reorder_layer(int, int);
+    // The eye: leave the zone out of the preview (session only).
+    callback toggle_layer(int);
+    // The layer being renamed (PatternZoneRow.id), or -1, and the name as typed so far.
+    in property <int> rename_id: -1;
+    in-out property <string> rename_text;
+    callback start_rename(int);
+    callback commit_rename();
+    callback cancel_rename();
+    // The layer that is being dragged by its grip (PatternZoneRow.id), or -1. Rust sets it to -1
+    // when that layer is gone.
+    in-out property <int> drag_id: -1;
+    // The layer whose ... menu is open, or -1. Rust sets it to -1 when that layer is gone.
+    in-out property <int> menu_id: -1;
+    // Where the layer of `menu_id` stands now, or -1.
+    in property <int> menu_row: -1;
+    // The ... button of a layer: opens its menu, or closes it when it is open.
+    callback open_menu(int);
+
+    // --- Selected card -----------------------------------------------------------------------------
+    // Shape icons (Advanced). Disabled for the base zone.
+    in-out property <int> shape_index: 0;
+    in property <bool> shape_enabled: false;
+    callback shape_changed(int);
+    // The parameter rows of the shape (Advanced).
+    in property <[PatternParamRow]> param_rows;
+    callback param_changed(int, float);
+    // The one slider of the Simple interface, in percent of the girdle width (or mm when the
+    // pattern is Fixed in mm). `size_enabled` is false for the base zone.
+    in property <float> size_value: 50;
+    // What the slider sets and what its number means.
+    in property <string> size_label: "Size";
+    in property <string> size_hint;
+    in property <float> size_min: 5;
+    in property <float> size_max: 100;
+    in property <float> size_step: 1;
+    in property <string> size_text;
+    in property <bool> size_enabled: false;
+    callback size_changed(float);
+    // One tile per color: one on a cubic or amorphous material, Along c and Across c on a
+    // uniaxial one, \u{3b1}, \u{3b2} and \u{3b3} on a biaxial one.
+    in property <[PatternColorTile]> color_tiles;
+    // "Pleochroic \u{b7} uniaxial".
+    in property <string> rank_text;
+    // "Custom color" first, then the material's variants.
+    in property <[string]> variant_labels;
+    // The variant the zone has; 0 is "Custom color".
+    in-out property <int> variant_index: 0;
+    callback variant_picked(int);
+    // "From Rubellite", under the tiles of a variant zone; empty otherwise.
+    in property <string> variant_caption;
+    // A one-color zone on a pleochroic material: the amber notice and its Convert button.
+    in property <bool> legacy_notice: false;
+    callback convert_legacy();
+    // The validation sentence, amber at the bottom of the selected card; empty when valid.
+    in property <string> message;
+    // Not read by the dialog: the color tiles, `variant_labels` and `variant_caption` replace them.
+    in property <int> color_kind: 0;
+    in property <bool> variants_available: false;
+    in property <string> variant_hint;
+
+    // --- Color picker popover --------------------------------------------------------------------
+    in property <bool> picker_open: false;
+    // The tile slot being edited (the same numbers as `PatternColorTile.slot`).
+    in property <int> picker_slot: 0;
+    // "Along the c-axis".
+    in property <string> picker_title;
+    // The LCh plane at the current hue (chroma to the right, lightness up) and the hue strip.
+    in property <image> picker_plane;
+    in property <image> picker_hue_strip;
+    // Lightness 0 to 100, chroma 0 to 150, hue 0 to 360.
+    in-out property <float> picker_l: 55;
+    in-out property <float> picker_c: 40;
+    in-out property <float> picker_h: 260;
+    in property <string> picker_hex;
+    // The arrow keys on the plane and the hue strip changed L, C or H.
+    callback picker_lch_changed(float, float, float);
+    // The text of field 0 L, 1 C, 2 H or 3 hex was edited, and its Enter or focus loss.
+    callback picker_field_edited(int, string);
+    callback picker_field_committed(int);
+    // Why "Use Color" is off (a typed text does not read; empty: it is on), and which fields.
+    in property <string> picker_problem;
+    in property <[bool]> picker_invalid;
+    // Counted up when the fields must write the picked color again: all four, or the hex one.
+    in property <int> picker_field_reset: 0;
+    in property <int> picker_hex_reset: 0;
+    // Plane: x (chroma) and y (lightness, 0 at the top) as fractions; phase 0 down, 1 move, 2 up.
+    callback picker_plane_pointer(float, float, int);
+    // The hue strip: x as a fraction; phase as above.
+    callback picker_hue_pointer(float, int);
+    // A tile was clicked: open the picker for that slot.
+    callback open_picker(int);
+    in property <[PatternVariantChip]> picker_variants;
+    callback picker_variant_picked(int);
+    // The picked color, and the color the stone shows for it, with one sentence about it.
+    in property <color> picker_result_from: Theme.swatch-empty;
+    in property <color> picker_result_to: Theme.swatch-empty;
+    in property <string> picker_result_text;
+    in property <bool> picker_solving: false;
+    callback picker_applied();
+    callback picker_cancelled();
+
+    // --- Pattern toolbar ----------------------------------------------------------------------------
+    // "Table Normal", "Across", "Across Turned", "Custom".
+    in property <[string]> axis_options;
+    in-out property <int> axis_index: 0;
+    // Tilt and turn in degrees (Advanced); editable when the axis is Custom (index 3).
+    in-out property <float> tilt_deg: 0;
+    in-out property <float> turn_deg: 0;
+    // true: "Scales With Stone"; false: "Fixed in mm".
+    in property <bool> scales_with_stone: true;
+    // Boundary softness: 0 Sharp to 1 Soft.
+    in-out property <float> softness: 0;
+    callback axis_changed(int);
+    callback tilt_turn_changed(float, float);
+    callback scale_mode_changed(bool);
+    callback softness_changed(float);
+
+    // --- Footer and history ---------------------------------------------------------------------------
+    in property <bool> can_undo: false;
+    in property <bool> can_redo: false;
+    callback undo();
+    callback redo();
+    // Close without keeping the edits (Rust asks first when `dirty`).
+    callback cancel();
+    // Cancel was pressed with unsaved edits: the dialog asks "Discard the changes to this
+    // pattern?" in a bar above the footer.
+    in property <bool> confirm_discard: false;
+    callback discard_confirmed();
+    callback discard_declined();
+    // Store the pattern with the material and close the dialog ("Done" or "Save to Material").
+    callback save();
+
+    // --- Worker deliveries ----------------------------------------------------------------------------
+    // A worker thread queued a result and woke the UI thread: Rust runs what was queued.
+    callback drain_inbox();
+}

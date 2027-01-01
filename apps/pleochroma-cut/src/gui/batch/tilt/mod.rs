@@ -12,12 +12,12 @@
 //! `gui::batch::material_choice`, rather than re-deriving them.
 //!
 //! A design's four-axis sweep is far heavier than a preview image, so remote distribution
-//! matters more here.
+//! matters more here. A design without a usable material or index is skipped.
 //!
 //! Lane distribution follows `gui::batch::batch_queue`'s shared `WorkQueue`, as in
 //! `gui::batch::preview` (see its `LiveComputeTarget`, `RemoteOnly` and `Both` modes). The
 //! queue's unit here is one whole design. A single sweep is itself threaded
-//! (`evaluate_full_axis_profile_at_azimuth_finished_threaded`), so the local lanes cap each
+//! (`evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded`), so the local lanes cap each
 //! sweep at `available_parallelism / local_lane_count` threads (at least 1). Lanes times
 //! inner threads never exceeds the cores; the lanes, not the inner threads, spread a
 //! whole-catalogue run across the machine.
@@ -30,45 +30,47 @@
 //! in its scene so the worker sweeps the same stone. The stored fingerprint therefore names
 //! the frosting (`frosting=`): setting or clearing it changes the curves.
 //!
-//! Cancellation is checked before each design any lane claims, and (local path only)
-//! between each design's four axis sweeps in [`engine::sweep::compute_tilt_curves_locally`].
+//! Cancellation wakes parked lanes. A local sweep checks again at the existing pose checkpoints
+//! in `engine::sweep::compute_tilt_curves_locally_with`.
 //! A `catch_unwind` wraps each per-design attempt on every lane, so one bad design counts
 //! as `failed` instead of killing its lane. A design's tilt curves are all-or-nothing:
 //! `TiltPerformanceCurves` needs all four axes to construct. A cancel observed mid-design
-//! therefore abandons that design without saving anything; designs that finished stay saved.
+//! therefore abandons that design without saving anything; designs that finished stay saved. An
+//! abandoned design is counted neither as computed nor as failed: the summary line names it
+//! among the designs that were not reached, and the next run computes it.
 //!
 //! `TILT_CURVES` is a single blocking request/response (unlike `RENDER`'s progressive
-//! `StreamEvent` stream). A remote dispatch checks `cancel` once before sending, then
-//! blocks for the whole round trip, so `tilt_batch_remote_title` can only show the design
-//! a dispatcher started most recently, never a sub-progress fraction.
+//! `StreamEvent` stream). A remote dispatch blocks for the whole round trip, but
+//! a Cancel or the request's one deadline shuts its socket down in any phase (connect, handshake,
+//! send, reply: `gui::batch::remote_phases`), so `tilt_remote_title` can only show the design a
+//! dispatcher started most recently, never a fraction of its sweep.
 //!
-//! Progress is a COMPLETED COUNT (`tilt_batch_design_index`), not a current index, because
-//! local and remote lanes may each be mid-design at once. `tilt_batch_local_active` counts
-//! how many of the `tilt_batch_local_lane_total` local lanes have a design claimed. The
-//! remote side runs several dispatchers too: `tilt_batch_remote_in_flight` counts the
-//! designs on the remote, and `tilt_batch_remote_title` names the design started most
-//! recently.
+//! Progress is a completed count (`tilt_design_index`), not a current index, because several
+//! designs are worked on at once. `tilt_local_active` counts how many of the
+//! `tilt_local_lane_total` local lanes have a design claimed; `tilt_remote_in_flight` counts the
+//! designs on the coordinator, and `tilt_remote_title` names the one started most recently.
 //!
 //! The remote side runs `AppSettings::remote_batch_lanes` dispatchers at once
 //! (`batch_queue::remote_lane_count`), all claiming from the same queue, so a fast remote
 //! is never left waiting on one claim. A design stays all-or-nothing on the remote too: one
-//! dispatcher sends the whole design in one request, so there is nothing to split.
+//! dispatcher sends the whole design in one request, so there is nothing to split. They share
+//! one record of how the coordinator is doing, so five failures in all pause every one of them,
+//! and one design tests the coordinator afterwards.
 //!
-//! Split into [`scan`] (manual missing-curves scan), [`engine`] (per-design resolve,
-//! compute and dispatch, plus the local lane runner), [`remote_lane`] (the remote
-//! dispatcher loop) and [`wiring`] (`spawn_tilt_batch` and `setup_tilt_batch_callbacks`,
-//! the UI glue), the same seams `gui::batch::preview` uses.
+//! Split into [`scan`] (which designs have no current curves), [`sizing`] (how many lanes and
+//! threads a batch gets), [`engine`] (resolving, sweeping and saving one design, and the local
+//! lane), [`remote_lane`] (the dispatchers, which run the loop of `gui::batch::remote_dispatch`)
+//! and [`wiring`] (`spawn_tilt_batch`, the dialog and the callbacks).
 
 mod engine;
 mod remote_lane;
 mod scan;
+mod sizing;
 mod wiring;
 
-pub use engine::{save_tilt_curves_for_entry, tilt_curves_for_stone};
-#[cfg(feature = "ui-harness")]
-pub(in crate::gui) use wiring::note_holders;
-pub(in crate::gui) use wiring::release_window_state;
-pub use wiring::{offer_regeneration, setup_tilt_batch_callbacks};
+pub use engine::{HeldRow, SingleOutcome, compute_saved_design};
+pub(in crate::gui) use wiring::end_single;
+pub use wiring::{offer_regeneration, refresh_filtered_list, setup_tilt_batch_callbacks};
 
 #[cfg(test)]
 mod tests {
@@ -77,35 +79,22 @@ mod tests {
         ASC_MAST, ASC_TEXT, ENTRY_ID, angle_table_planes, angle_table_record, assert_gem_geometry,
         gem_record, has_plane_at, record_with,
     };
-    use pleochroma::{
-        geometry::{GpuFacetPlane, cuts::StandardGemCuts, tool::StoneGeometry},
-        optics::materials::GemMaterial,
-    };
+    use pleochroma::geometry::GpuFacetPlane;
     use pleochroma_vault::{
         db::sqlite::Database,
-        model::{
-            entry::FullDiagramRecord,
-            tilt_curves::{AxisTiltCurves, TILT_CURVE_AXIS_COUNT, TiltPerformanceCurves},
-        },
+        model::entry::FullDiagramRecord,
     };
-    use std::{
-        collections::BTreeSet,
-        sync::{Mutex, atomic::AtomicBool},
-    };
+    use std::{collections::BTreeSet, sync::Mutex};
 
     /// The tilt engine's own geometry step for `full`, plus the ids its batch
     /// context counted as angle-table fallbacks.
     fn tilt_planes(full: &FullDiagramRecord) -> (Option<Vec<GpuFacetPlane>>, BTreeSet<i64>) {
         let db = Mutex::new(Database::new(Some(":memory:")).expect("in-memory database opens"));
         let angle_table_entries = Mutex::new(BTreeSet::new());
-        let ctx = engine::BatchContext {
-            db: &db,
-            material_candidates: &[],
-            custom_materials: &[],
-            angle_table_entries: &angle_table_entries,
-        };
-        let planes =
-            engine::record_planes_with_frosting(&ctx, full).map(|(resolved, _)| resolved.planes);
+        let ctx = engine::BatchContext::for_tests(&db, &angle_table_entries);
+        let planes = engine::record_planes_with_frosting(&ctx, full)
+            .ok()
+            .map(|(resolved, _)| resolved.planes);
         let fallbacks = angle_table_entries
             .into_inner()
             .expect("the fallback set is never poisoned in a test");
@@ -136,7 +125,7 @@ mod tests {
         let full = record_with("design.asc", ASC_TEXT.as_bytes().to_vec());
         let (planes, fallbacks) = tilt_planes(&full);
         let planes = planes.expect("the .asc yields planes");
-        assert!(has_plane_at(&planes, ASC_MAST));
+        assert!(has_plane_at(&planes, f64::from(ASC_MAST)));
         assert_ne!(planes, angle_table_planes(&full));
         assert!(fallbacks.is_empty());
     }
@@ -151,86 +140,14 @@ mod tests {
         assert_eq!(fallbacks, BTreeSet::from([ENTRY_ID]));
     }
 
-    /// A corrupt `.gem` falls back to the angle table without panicking.
+    /// A corrupt `.gem` is not the designed stone (`GeometryFidelity::Approximate`): the sweep
+    /// skips it, without panicking, and does not count it as an angle-table fallback (a
+    /// measurement never runs on a placeholder).
     #[test]
-    fn tilt_batch_falls_back_to_the_angle_table_for_a_corrupt_gem() {
+    fn tilt_batch_skips_a_corrupt_gem_instead_of_sweeping_a_placeholder() {
         let full = record_with("broken.gem", vec![1, 2, 3]);
         let (planes, fallbacks) = tilt_planes(&full);
-        assert_eq!(planes, Some(angle_table_planes(&full)));
-        assert_eq!(fallbacks, BTreeSet::from([ENTRY_ID]));
-    }
-
-    /// The single-design entry point, called through this module's re-export. An already-set
-    /// `cancel` flag returns before the local sweep starts, so the test stays fast while
-    /// still proving the re-exported name resolves and returns a value.
-    #[test]
-    fn tilt_curves_for_stone_honours_an_already_set_cancel_flag() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let cancel = AtomicBool::new(true);
-        assert!(
-            tilt_curves_for_stone(
-                StoneGeometry::planes_only(&planes),
-                &[],
-                &material,
-                None,
-                &cancel,
-                &mut |_| {}
-            )
-            .is_none()
-        );
-    }
-
-    /// Runs the single-design entry point to completion, the call the editor's
-    /// "Compute Tilt Curves" button makes off the UI thread (see
-    /// `setup_batch_tilt_for_open_design_callback`). Asserts a real, non-degenerate curve
-    /// set, not merely `Some` of a default result.
-    #[test]
-    fn tilt_curves_for_stone_computes_a_real_local_sweep_for_the_open_design_path() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let material = GemMaterial::diamond();
-        let cancel = AtomicBool::new(false);
-        let mut steps = 0usize;
-        let curves = tilt_curves_for_stone(
-            StoneGeometry::planes_only(&planes),
-            &[],
-            &material,
-            None,
-            &cancel,
-            &mut |_| {
-                steps += 1;
-            },
-        )
-        .expect("a standard round brilliant must sweep successfully");
-        assert_eq!(steps, 724, "one progress report per raytrace evaluation");
-        assert!(
-            curves
-                .axes
-                .iter()
-                .any(|axis| axis.brilliance_pct.iter().any(|&v| v > 0.0)),
-            "expected at least one nonzero brilliance sample across the swept axes -- \
-             a real sweep, not a degenerate all-zero placeholder"
-        );
-    }
-
-    fn blank_curves() -> TiltPerformanceCurves {
-        let axis = AxisTiltCurves {
-            brilliance_pct: [0.0; pleochroma_vault::model::tilt_curves::TILT_CURVE_POINTS_PER_AXIS],
-            extinction_pct: [0.0; pleochroma_vault::model::tilt_curves::TILT_CURVE_POINTS_PER_AXIS],
-            windowing_pct: [0.0; pleochroma_vault::model::tilt_curves::TILT_CURVE_POINTS_PER_AXIS],
-        };
-        TiltPerformanceCurves {
-            axes: [axis; TILT_CURVE_AXIS_COUNT],
-        }
-    }
-
-    /// `save_tilt_curves_for_entry` must return `false`, not panic, for an `entry_id` with no
-    /// row: `diagram_tilt_curves.entry_id` is a foreign key into `diagram_entries`.
-    #[test]
-    fn save_tilt_curves_for_entry_fails_cleanly_for_a_nonexistent_entry() {
-        let db = Database::new(Some(":memory:")).expect("in-memory database must open");
-        let db = std::sync::Mutex::new(db);
-        let saved = save_tilt_curves_for_entry(&db, 999_999, &blank_curves());
-        assert!(!saved, "no diagram_entries row exists for this id");
+        assert_eq!(planes, None);
+        assert!(fallbacks.is_empty());
     }
 }

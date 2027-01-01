@@ -5,15 +5,19 @@
 //! Toughness, Cleavage) and a one-column details page. This module turns the shared rows into the plain
 //! cells the table draws, keeps the sort and filter state's vocabulary (column and chip
 //! indices), and builds the details page of one material for the stone width of the open
-//! design. A custom material has no gem data in the browser, so its hardness, toughness and
+//! design. A local record may supply the crystal system. Custom hardness, toughness and
 //! cleavage read as not recorded, and the Design settings' facts line reads "No gem data yet".
 
+use crate::custom_material_store::StoredCustomMaterial;
 use pleochroma::optics::materials::GemMaterial;
-use pleochroma_cut_core::material::{MaterialCatalogue, built_in_gem_data};
+use pleochroma_cut_core::material::{
+    MaterialCatalogue, built_in_gem_data, crystal_system_from_name,
+};
 use pleochroma_editor::{
     material_lookup::EditorMaterialLookup,
     material_reference::{
-        Column, DetailContext, Filter, GemFacts, MaterialDetail, ReferenceRow,
+        Column, CustomGemData, DetailContext, DetailProblem, DispersionScale, Filter, GemFacts,
+        MaterialDetail, ReferenceRow,
         facts::{cleavage_warns, toughness_chip_text},
         filter_counts, filter_rows, material_detail_for_variant, reference_rows, sort_rows,
         text::{self, DASH},
@@ -140,9 +144,39 @@ pub struct TableView {
 /// The rows of every material the page knows: the built-ins, then `custom`.
 #[must_use]
 pub fn reference_table(custom: &[GemMaterial]) -> Vec<ReferenceRow> {
+    reference_table_with_records(custom, &[])
+}
+
+/// Only the local library carries a user selection. A design-only snapshot may contain
+/// a rendering fallback, so the browser never derives a system from the live material.
+fn recorded_data(stored: &StoredCustomMaterial) -> Option<CustomGemData> {
+    let system = crystal_system_from_name(stored.record.crystal_system.as_deref()?)?;
+    Some(CustomGemData {
+        crystal_system: Some(system),
+        ..CustomGemData::default()
+    })
+}
+
+pub(crate) fn data_for_name(records: &[StoredCustomMaterial], name: &str) -> Option<CustomGemData> {
+    records
+        .iter()
+        .find(|stored| stored.record.name.eq_ignore_ascii_case(name))
+        .and_then(recorded_data)
+}
+
+/// Reference rows with the local library's recorded crystal systems.
+#[must_use]
+pub fn reference_table_with_records(
+    custom: &[GemMaterial],
+    records: &[StoredCustomMaterial],
+) -> Vec<ReferenceRow> {
     let catalogue = MaterialCatalogue::build(custom);
     let lookup = EditorMaterialLookup::new(custom);
-    reference_rows(&catalogue, &lookup, &[])
+    let data: Vec<_> = records
+        .iter()
+        .filter_map(|stored| Some((stored.record.name.clone(), recorded_data(stored)?)))
+        .collect();
+    reference_rows(&catalogue, &lookup, &data)
 }
 
 /// The Mohs bar's fill of `facts`.
@@ -182,12 +216,18 @@ fn row_view(row: &ReferenceRow) -> TableRowView {
     }
 }
 
-/// The table for `state`: `all` sorted by the state's column, filtered by its chip and search
-/// text, with the chip counts, the subtitle and the footer.
+/// The table for `state`: `all` sorted by the state's column (the Dispersion column by its
+/// B-G figure), filtered by its chip and search text, with the chip counts, the subtitle and
+/// the footer.
 #[must_use]
 pub fn table_view(all: &[ReferenceRow], state: &TableState) -> TableView {
     let mut sorted = all.to_vec();
-    sort_rows(&mut sorted, state.column, state.descending);
+    sort_rows(
+        &mut sorted,
+        state.column,
+        state.descending,
+        DispersionScale::BG,
+    );
     let shown = filter_rows(&sorted, state.filter, &state.query);
     let counts = filter_counts(all);
     let filters = [
@@ -251,19 +291,39 @@ pub fn gem_cleavage_warns_for_name(name: &str) -> bool {
     facts_for_name(name).is_some_and(|facts| cleavage_warns(&facts))
 }
 
-/// The details page of the material `name`. `None` for a name the page does not know.
+/// The details page of the material `name`.
 ///
 /// It shows the color variant `variant_key` (empty for the Material Default), for a stone
 /// `stone_width_mm` wide (0 or less reads as the default 7 mm).
-#[must_use]
+///
+/// # Errors
+///
+/// The [`DetailProblem`] for a name the page does not know or a material without complete
+/// optics.
 pub fn detail(
     name: &str,
     custom: &[GemMaterial],
     stone_width_mm: f64,
     variant_key: &str,
-) -> Option<MaterialDetail> {
+) -> Result<MaterialDetail, DetailProblem> {
+    detail_with_records(name, custom, &[], stone_width_mm, variant_key)
+}
+
+/// The details page with the local library's recorded crystal system, when available.
+///
+/// # Errors
+///
+/// As [`detail`].
+pub fn detail_with_records(
+    name: &str,
+    custom: &[GemMaterial],
+    records: &[StoredCustomMaterial],
+    stone_width_mm: f64,
+    variant_key: &str,
+) -> Result<MaterialDetail, DetailProblem> {
     let lookup = EditorMaterialLookup::new(custom);
     let ctx = DetailContext {
+        custom_gem: data_for_name(records, name),
         stone_width_mm,
         ..DetailContext::default()
     };
@@ -284,7 +344,7 @@ mod tests {
         )]
     }
 
-    /// T-W1: the adapter maps every shared row to a drawn row, counts the chips, and shows a
+    /// The adapter maps every shared row to a drawn row, counts the chips, and shows a
     /// custom material as "Mine" with no gem data.
     #[test]
     fn t_w1_rows_map_the_view_model() {
@@ -323,7 +383,7 @@ mod tests {
         assert_eq!(cell_of("Test Stone").as_deref(), Some(DASH));
     }
 
-    /// T-W1: sorting by hardness runs hardest first, the chip and the search narrow the rows.
+    /// Sorting by hardness runs hardest first, the chip and the search narrow the rows.
     #[test]
     fn t_w1_sort_and_filter() {
         let custom = custom();
@@ -370,7 +430,26 @@ mod tests {
         assert!(found.rows.len() < rows.len());
     }
 
-    /// T-W1: the details page builds for a built-in and a custom material, and not for an
+    /// Sorting by Dispersion follows the B-G figure the table shows.
+    #[test]
+    fn t_w1_dispersion_sorts_by_the_b_g_figure() {
+        let rows = reference_table(&[]);
+        let view = table_view(
+            &rows,
+            &TableState {
+                column: Column::Dispersion,
+                descending: true,
+                ..TableState::default()
+            },
+        );
+        let mut expected = rows;
+        sort_rows(&mut expected, Column::Dispersion, true, DispersionScale::BG);
+        let shown: Vec<&str> = view.rows.iter().map(|row| row.name.as_str()).collect();
+        let expected_names: Vec<&str> = expected.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(shown, expected_names);
+    }
+
+    /// The details page builds for a built-in and a custom material, and not for an
     /// unknown name.
     #[test]
     fn t_w1_detail_maps_the_view_model() {
@@ -385,13 +464,25 @@ mod tests {
         let mine = detail("Test Stone", &custom, 6.0, "").expect("the custom material has a page");
         assert!(mine.is_custom);
         assert!(mine.durability.facts.is_empty());
-        assert!(detail("No Such Material", &custom, 0.0, "").is_none());
+        assert_eq!(
+            detail("No Such Material", &custom, 0.0, "").unwrap_err(),
+            DetailProblem::NotInCatalogue
+        );
+        let mut flat = GemMaterial::new_custom("Flat Biaxial", 1.6, 0.01, 0.013, [0.0; 3]);
+        flat.optical_character =
+            pleochroma::optics::materials::OpticalCharacter::BiaxialPositive;
+        flat.biaxial_delta_beta_alpha = None;
+        assert_eq!(
+            detail_with_records("Flat Biaxial", &[flat], &[], 0.0, "").unwrap_err(),
+            DetailProblem::NoBiaxialSpread
+        );
     }
 
-    /// T-W1: the Gem Data block's summary and the column and chip vocabularies.
+    /// The Gem Data block's summary and the column and chip vocabularies.
     #[test]
     fn t_w1_summary_and_indices() {
         assert!(gem_summary_for_name("Diamond").starts_with("Mohs "));
+        assert_eq!(gem_summary_for_name("Custom RI..."), "");
         assert_eq!(gem_summary_for_name("Custom RI\u{2026}"), "");
         assert_eq!(gem_summary_for_name("(none)"), "");
         assert_eq!(gem_summary_for_name("Test Stone"), NO_GEM_DATA);

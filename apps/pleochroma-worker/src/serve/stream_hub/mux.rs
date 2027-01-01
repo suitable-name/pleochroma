@@ -13,15 +13,9 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Condvar, Mutex, MutexGuard, mpsc},
     time::Duration,
 };
-
-/// How long a blocked submit waits before it looks at its give-up test again.
-const SUBMIT_POLL: Duration = Duration::from_millis(20);
-
-/// How long the pump waits for an item before it looks at the hub's state again.
-pub const PUMP_WAIT: Duration = Duration::from_millis(100);
 
 /// One connection's bounded sub-queue.
 struct Lane<T> {
@@ -213,7 +207,7 @@ struct Queued<P> {
 pub enum Next<P> {
     /// The next item in round-robin order, with its hub id.
     Item(u64, P),
-    /// Nothing arrived within the wait.
+    /// Nothing arrived within the limit given to [`HubCore::next`].
     Idle,
     /// The hub was closed.
     Closed,
@@ -225,6 +219,9 @@ struct State<T, P, O> {
     sinks: HashMap<u64, mpsc::Sender<Delivery<T, O>>>,
     next_conn: u64,
     closed: bool,
+    /// Submits waiting for room (counted only in tests).
+    #[cfg(test)]
+    waiting: usize,
 }
 
 /// The shared state of one hub: the lanes, the router and every connection's delivery sink.
@@ -234,6 +231,44 @@ pub struct HubCore<T, P, O> {
     work: Condvar,
     /// Raised when a lane gained room, a lane went away or the hub closed.
     space: Condvar,
+    /// Raised only when the hub closed; the router waits on it while no stream is open.
+    closing: Condvar,
+    /// The router's one inbox: the stream's outcomes, the end of a stream and the close.
+    events: mpsc::Sender<RouterEvent<O>>,
+    /// The receiving end of [`Self::events`], taken once by the router.
+    router_inbox: Mutex<Option<mpsc::Receiver<RouterEvent<O>>>>,
+}
+
+/// What the router waits for while a stream is open. Everything that can end its wait arrives in
+/// one channel, so the wait has no timeout and the order of the events is the channel's order.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RouterEvent<O> {
+    /// The stream produced this outcome.
+    Outcome(O),
+    /// The stream with this generation ended (its feeder is gone).
+    StreamEnded(u64),
+    /// The hub was closed ([`HubCore::close`]).
+    Closed,
+}
+
+/// Blocks until the next event of the router's inbox. An inbox whose senders are all gone reads
+/// as a close.
+pub fn wait_event<O>(inbox: &mpsc::Receiver<RouterEvent<O>>) -> RouterEvent<O> {
+    inbox.recv().unwrap_or(RouterEvent::Closed)
+}
+
+/// What wakes the submits that wait for room at a hub. [`HubCore`] is the production one; a test
+/// gives a recording one, so the step before it (a pipeline that raised a cancel flag) is
+/// checked without a hub and without a GPU.
+pub trait WakeSubmitters: Send + Sync {
+    /// Makes every waiting submit test its `give_up` again, as [`HubCore::wake_submitters`].
+    fn wake_submitters(&self);
+}
+
+impl<T: Send, P: Send, O: Send> WakeSubmitters for HubCore<T, P, O> {
+    fn wake_submitters(&self) {
+        Self::wake_submitters(self);
+    }
 }
 
 impl<T, P, O> Default for HubCore<T, P, O> {
@@ -246,21 +281,27 @@ impl<T, P, O> HubCore<T, P, O> {
     /// An open hub without connections.
     #[must_use]
     pub fn new() -> Self {
+        let (events, inbox) = mpsc::channel();
         Self {
+            events,
+            router_inbox: Mutex::new(Some(inbox)),
             state: Mutex::new(State {
                 lanes: RoundRobin::new(),
                 router: Router::new(),
                 sinks: HashMap::new(),
                 next_conn: 0,
                 closed: false,
+                #[cfg(test)]
+                waiting: 0,
             }),
             work: Condvar::new(),
             space: Condvar::new(),
+            closing: Condvar::new(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, State<T, P, O>> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::blocks::lock::lock(&self.state)
     }
 
     /// Adds a connection with a lane of `capacity` items; returns its id and the receiver of
@@ -297,7 +338,8 @@ impl<T, P, O> HubCore<T, P, O> {
     /// # Errors
     ///
     /// Hands `body` back when the hub is closed, `conn` is not registered, or `give_up`
-    /// returns true while the lane is still full.
+    /// returns true while the lane is still full. `give_up` is tested only when something
+    /// wakes the wait, so whoever makes it true must call [`Self::wake_submitters`] after.
     pub fn submit(&self, conn: u64, tag: T, body: P, give_up: &dyn Fn() -> bool) -> Result<u64, P> {
         let mut state = self.lock();
         loop {
@@ -310,11 +352,17 @@ impl<T, P, O> HubCore<T, P, O> {
             if give_up() {
                 return Err(body);
             }
-            state = self
-                .space
-                .wait_timeout(state, SUBMIT_POLL)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            // No timeout: a pop, an unregister, the close and [`Self::wake_submitters`] (what a
+            // cancel calls after raising its flag) all notify `space`.
+            #[cfg(test)]
+            {
+                state.waiting += 1;
+            }
+            state = crate::blocks::lock::wait(&self.space, state);
+            #[cfg(test)]
+            {
+                state.waiting -= 1;
+            }
         }
         let id = state.router.insert(conn, tag);
         match state.lanes.push(conn, Queued { id, body }) {
@@ -331,8 +379,27 @@ impl<T, P, O> HubCore<T, P, O> {
         }
     }
 
-    /// The next item in round-robin order, waiting up to `wait` for one.
-    pub fn next(&self, wait: Duration) -> Next<P> {
+    /// Wakes every submit that waits for room, so it tests its `give_up` again. Call it after
+    /// raising whatever `give_up` reads (a cancel flag). It takes the state lock first: a submit
+    /// tests `give_up` and starts waiting without releasing that lock in between, so the wake
+    /// cannot fall into the gap and be lost.
+    pub fn wake_submitters(&self) {
+        drop(self.lock());
+        self.space.notify_all();
+    }
+
+    /// How many submits are waiting for room right now (a test's seam: proof that a wait began
+    /// and that a wake, not a timer, ended it).
+    #[cfg(test)]
+    #[must_use]
+    pub fn waiting_submits(&self) -> usize {
+        self.lock().waiting
+    }
+
+    /// The next item in round-robin order. With `wait` of `None` it blocks until an item is
+    /// queued or the hub closes (both raise the `work` condition, so an idle pump costs no
+    /// wake-ups); with `Some(wait)` it gives up after that long with [`Next::Idle`].
+    pub fn next(&self, wait: Option<Duration>) -> Next<P> {
         let mut state = self.lock();
         loop {
             if state.closed {
@@ -343,15 +410,36 @@ impl<T, P, O> HubCore<T, P, O> {
                 self.space.notify_all();
                 return Next::Item(queued.id, queued.body);
             }
-            let (guard, timeout) = self
-                .work
-                .wait_timeout(state, wait)
-                .unwrap_or_else(PoisonError::into_inner);
+            let Some(wait) = wait else {
+                state = crate::blocks::lock::wait(&self.work, state);
+                continue;
+            };
+            let (guard, timeout) = crate::blocks::lock::wait_timeout(&self.work, state, wait);
             state = guard;
             if timeout.timed_out() && state.lanes.queued() == 0 {
                 return Next::Idle;
             }
         }
+    }
+
+    /// Waits until the hub is closed or `limit` has passed; returns whether it is closed. The
+    /// router's wait while no stream is open: it ends at once on [`Self::close`] instead of
+    /// sleeping a fixed step. It waits on its own condition, so it never takes the wake-up
+    /// that belongs to the pump.
+    #[cfg(any(feature = "gpu", test))]
+    pub fn wait_closed(&self, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        let mut state = self.lock();
+        while !state.closed {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if left.is_zero() {
+                break;
+            }
+            state = crate::blocks::lock::wait_timeout(&self.closing, state, left).0;
+        }
+        state.closed
     }
 
     /// Sends `outcome` to the connection that submitted hub id `id`, with its tag. An item whose
@@ -393,11 +481,27 @@ impl<T, P, O> HubCore<T, P, O> {
         self.lock().closed
     }
 
-    /// Closes the hub: waiting submits and the pump return.
+    /// Closes the hub: waiting submits and the pump return, and the router's inbox gets
+    /// [`RouterEvent::Closed`] behind every event posted before.
     pub fn close(&self) {
         self.lock().closed = true;
         self.work.notify_all();
         self.space.notify_all();
+        self.closing.notify_all();
+        // The inbox may be gone already (the router ended): nobody is left to wake.
+        let _ = self.events.send(RouterEvent::Closed);
+    }
+
+    /// A sender into the router's inbox, for whatever produces its events (the stream's sink).
+    #[must_use]
+    pub fn events(&self) -> mpsc::Sender<RouterEvent<O>> {
+        self.events.clone()
+    }
+
+    /// The router's inbox; `Some` once, for the router.
+    #[must_use]
+    pub fn take_router_inbox(&self) -> Option<mpsc::Receiver<RouterEvent<O>>> {
+        crate::blocks::lock::lock(&self.router_inbox).take()
     }
 }
 
@@ -407,12 +511,13 @@ impl<T, P, O> HubCore<T, P, O> {
 /// at once when the stream cannot take the item, so that the item is still answered.
 pub fn pump<T, P, O>(core: &HubCore<T, P, O>, mut send: impl FnMut(u64, P) -> Result<(), O>) {
     loop {
-        match core.next(PUMP_WAIT) {
+        match core.next(None) {
             Next::Item(id, body) => {
                 if let Err(outcome) = send(id, body) {
                     core.deliver(id, outcome);
                 }
             }
+            // Without a limit the wait ends only with an item or the close.
             Next::Idle => {}
             Next::Closed => return,
         }

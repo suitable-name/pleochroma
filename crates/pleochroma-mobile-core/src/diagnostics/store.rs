@@ -247,7 +247,7 @@ impl LogStore {
     /// Fails when the folder or a file cannot be written.
     pub fn write_sample_logs(&self) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        let day17 = 1_794_873_600_u64; // 2026-11-17 00:00 UTC
+        let day17 = 1_794_873_600_u64; // 17 November 2026, midnight UTC
         let day16 = day17 - 86_400;
         let tracer_head =
             "tracer log, sample\napp version sample\nengine Ray-Traced backend Device GPU\n";

@@ -12,6 +12,7 @@
 mod actions;
 mod apply;
 mod callbacks;
+mod chart_plot;
 mod charts;
 mod close;
 mod dialogs;
@@ -20,38 +21,52 @@ mod hyperparams;
 mod import;
 mod logs;
 mod models;
-mod settings;
+pub mod settings;
 mod update;
 mod worker_handle;
+
+#[cfg(test)]
+mod protocol_tests;
 
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread::JoinHandle,
 };
 
-use slint::{ComponentHandle, ModelRc, VecModel, Weak};
+use slint::{ComponentHandle, LogicalSize, Model, ModelRc, VecModel, Weak};
 
 use self::{
-    charts::ChartStore,
+    charts::{ChartKind, ChartStore, ChartView},
+    dialogs::CheckpointSelection,
     logs::{ERROR, LogStore, utc_time_of_day},
-    settings::{MIN_WINDOW, Settings},
+    settings::{MIN_WINDOW, Settings, SettingsStore},
     worker_handle::{ClosePhase, WorkerHandle},
 };
 use crate::{
-    AppWindow, TrainingController,
+    AppWindow, ChartData, TrainingController,
+    runner::MAX_WORKERS,
     stats::{IterationMetricPoint, TrainingRunStats},
-    trainer_worker::{TrainerCommand, runner::MAX_WORKERS},
+    trainer_worker::{RunRequest, TrainerCommand},
     ui_state::{DesignInfo, ProgressSnapshot, spectrum_text, split_text},
 };
 
 /// Results of background work, delivered to the UI thread through the timer.
 enum UiMessage {
+    DatabaseChosen {
+        request: RunRequest,
+        path: PathBuf,
+        unchanged: bool,
+    },
     /// A run file was read (or failed to).
     ImportLoaded {
         path: PathBuf,
-        result: Result<Box<TrainingRunStats>, String>,
+        result: Result<Arc<TrainingRunStats>, String>,
     },
     /// A new-version check finished (`manual`: the user pressed Check Now).
     UpdateChecked {
@@ -65,6 +80,20 @@ enum UiMessage {
 struct Live {
     snapshot: Option<ProgressSnapshot>,
     point: Option<IterationMetricPoint>,
+    update_loss: Option<crate::stats::observations::LossAvailability>,
+}
+
+/// The canned outcome a test injects for the next file dialog.
+#[cfg(test)]
+#[derive(Default)]
+enum DialogResult {
+    /// No canned result: the real dialog runs.
+    #[default]
+    Missing,
+    /// The dialog was dismissed without a path.
+    Cleared,
+    /// The dialog chose this path.
+    Value(PathBuf),
 }
 
 /// The controller. Cheap to share: every callback holds an `Rc<Gui>`.
@@ -73,13 +102,21 @@ pub struct Gui {
     worker: RefCell<WorkerHandle>,
     logs: RefCell<LogStore>,
     charts: RefCell<ChartStore>,
-    settings: RefCell<Settings>,
+    settings: SettingsStore,
     designs: RefCell<Vec<DesignInfo>>,
     live: RefCell<Live>,
     phase: Cell<ClosePhase>,
+    database: Cell<Option<RunRequest>>,
+    checkpoint: Cell<Option<CheckpointSelection>>,
+    run_pending: Cell<Option<u64>>,
+    serial: Cell<u64>,
     dead: Cell<bool>,
     dialog_busy: Cell<bool>,
-    charts_dirty: Cell<bool>,
+    #[cfg(test)]
+    dialog_result: RefCell<DialogResult>,
+    chart_sizes: Cell<[LogicalSize; 7]>,
+    chart_grid: Rc<VecModel<ChartData>>,
+    import_export: RefCell<Option<JoinHandle<std::io::Result<PathBuf>>>>,
     logs_dirty: Cell<bool>,
     /// The newer release the notice announces.
     update_release: RefCell<Option<pleochroma_update::Release>>,
@@ -94,20 +131,40 @@ pub struct Gui {
 impl Gui {
     /// Builds the controller, seeds the window, starts the worker and wires every callback.
     pub fn install(window: &AppWindow) -> Rc<Self> {
-        let settings = Settings::load();
+        let settings = SettingsStore::new(Settings::load(), settings::settings_path());
+        let worker = WorkerHandle::spawn(settings.clone());
+        let gui = Self::attach(window, settings, worker);
+        gui.send_startup_commands();
+        gui.init_update_check();
+        gui
+    }
+
+    fn attach(window: &AppWindow, settings: SettingsStore, worker: WorkerHandle) -> Rc<Self> {
         let (msg_tx, msg_rx) = channel();
+        let log_filter = settings.snapshot().log_filter;
         let gui = Rc::new(Self {
             window: window.as_weak(),
-            worker: RefCell::new(WorkerHandle::spawn()),
-            logs: RefCell::new(LogStore::new(settings.log_filter)),
+            worker: RefCell::new(worker),
+            logs: RefCell::new(LogStore::new(log_filter)),
             charts: RefCell::new(ChartStore::default()),
-            settings: RefCell::new(settings),
+            settings,
             designs: RefCell::new(Vec::new()),
             live: RefCell::new(Live::default()),
             phase: Cell::new(ClosePhase::Open),
+            database: Cell::new(None),
+            checkpoint: Cell::new(None),
+            run_pending: Cell::new(None),
+            serial: Cell::new(0),
             dead: Cell::new(false),
             dialog_busy: Cell::new(false),
-            charts_dirty: Cell::new(true),
+            #[cfg(test)]
+            dialog_result: RefCell::new(DialogResult::Missing),
+            chart_sizes: Cell::new([LogicalSize::default(); 7]),
+            chart_grid: Rc::new(VecModel::from(vec![
+                ChartData::default();
+                ChartKind::GRID.len()
+            ])),
+            import_export: RefCell::new(None),
             logs_dirty: Cell::new(true),
             update_release: RefCell::new(None),
             update_in_flight: Cell::new(false),
@@ -117,10 +174,8 @@ impl Gui {
         });
         gui.seed_window(window);
         gui.log("INIT", "Pleochroma Trainer started");
-        gui.send_startup_commands();
         gui.wire(window);
         gui.install_close_handler(window);
-        gui.init_update_check();
         gui
     }
 
@@ -133,7 +188,7 @@ impl Gui {
 
     /// Fills the static models and the remembered state before the first frame.
     fn seed_window(&self, window: &AppWindow) {
-        let settings = self.settings.borrow().clone();
+        let settings = self.settings.snapshot();
         if let Some([width, height]) = settings.window_size {
             window.window().set_size(slint::LogicalSize::new(
                 width.max(MIN_WINDOW.0),
@@ -152,6 +207,7 @@ impl Gui {
         c.set_logs(self.logs.borrow().model());
         c.set_log_filter(self.logs.borrow().filter());
         c.set_designs(ModelRc::new(VecModel::from(Vec::new())));
+        c.set_charts(self.chart_grid.clone().into());
         if let Some(mode) = settings.mode {
             c.set_model_mode(mode);
         }
@@ -174,19 +230,50 @@ impl Gui {
 
     /// Brings a fresh worker to the remembered configuration.
     fn send_startup_commands(&self) {
-        let commands = self
-            .settings
-            .borrow()
-            .startup_commands(std::path::Path::exists);
+        let commands = self.settings.snapshot().startup_commands();
         let worker = self.worker.borrow();
         for command in commands {
-            let _ = worker.send(command);
+            let _ = worker.send(command, self.next_serial());
         }
     }
 
-    /// Sends a command; reports through the banner when the worker has ended.
+    fn next_serial(&self) -> u64 {
+        let serial = self.serial.get().wrapping_add(1);
+        self.serial.set(serial);
+        serial
+    }
+
+    fn file_request(&self) -> RunRequest {
+        RunRequest {
+            id: self.next_serial(),
+            generation: self
+                .live
+                .borrow()
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.run_generation),
+        }
+    }
+
+    fn set_file_pending(&self, pending: bool) {
+        self.with_c(|c| c.set_file_pending(pending));
+    }
+
+    fn set_run_pending(&self, pending: Option<u64>) {
+        self.run_pending.set(pending);
+        self.with_c(|c| c.set_run_pending(pending.is_some()));
+    }
+
     fn send(&self, command: TrainerCommand) -> bool {
-        let sent = self.worker.borrow().send(command);
+        if self.phase.get() != ClosePhase::Open || self.database.get().is_some() {
+            return false;
+        }
+        self.send_serial(command, self.next_serial())
+    }
+
+    /// Sends a command; reports through the banner when the worker has ended.
+    fn send_serial(&self, command: TrainerCommand, serial: u64) -> bool {
+        let sent = self.worker.borrow().send(command, serial);
         if !sent {
             self.notify("The trainer is not running. Use Restart Worker.", true);
         }
@@ -216,15 +303,7 @@ impl Gui {
 
     /// Changes the remembered settings and saves them when something changed.
     fn update_settings(&self, change: impl FnOnce(&mut Settings)) {
-        let changed = {
-            let mut settings = self.settings.borrow_mut();
-            let before = settings.clone();
-            change(&mut settings);
-            (*settings != before).then(|| settings.clone())
-        };
-        if let Some(settings) = changed
-            && let Err(error) = settings.save()
-        {
+        if let Err(error) = self.settings.set(change) {
             self.log("WARN", format!("Could not save the settings: {error}"));
         }
     }
@@ -250,14 +329,49 @@ impl Gui {
         self.with_c(|c| c.set_designs(ModelRc::new(VecModel::from(items))));
     }
 
-    /// Redraws the charts for what is on screen.
+    fn set_chart_size(&self, index: i32, width: f32, height: f32) {
+        if let Some(kind) = ChartKind::from_index(index) {
+            let mut sizes = self.chart_sizes.get();
+            sizes[kind.index()] = LogicalSize::new(width, height);
+            self.chart_sizes.set(sizes);
+        }
+    }
+
+    /// The timer coalesces layout and worker changes before touching the visible Slint rows.
     fn refresh_charts(&self) {
-        let (reward, grid) = self.charts.borrow().render();
-        self.with_c(|c| {
-            c.set_reward_chart(reward);
-            c.set_charts(ModelRc::new(VecModel::from(grid)));
-        });
-        self.charts_dirty.set(false);
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let visible = match window.get_chart_tab() {
+            0 => &[ChartKind::Reward][..],
+            1 => &ChartKind::GRID[..],
+            _ => return,
+        };
+        let scale = window.window().scale_factor();
+        let c = window.global::<TrainingController>();
+        let recent = c.get_chart_recent();
+        let sizes = self.chart_sizes.get();
+        for &kind in visible {
+            let size = sizes[kind.index()];
+            let physical = size.to_physical(scale);
+            if physical.width == 0 || physical.height == 0 {
+                continue;
+            }
+            let view = ChartView {
+                logical: (size.width.to_bits(), size.height.to_bits()),
+                physical: (physical.width, physical.height),
+                scale_bits: scale.to_bits(),
+                recent,
+            };
+            let chart = self.charts.borrow_mut().refresh(kind, view);
+            if let Some(chart) = chart {
+                if kind == ChartKind::Reward {
+                    c.set_reward_chart(chart);
+                } else {
+                    self.chart_grid.set_row_data(kind.index() - 1, chart);
+                }
+            }
+        }
     }
 
     /// Pushes the warning and error counts of the console.
@@ -271,11 +385,12 @@ impl Gui {
     }
 
     /// Whether an imported run is on screen.
-    #[expect(
-        clippy::redundant_closure_for_method_calls,
-        reason = "the method path does not satisfy the higher-ranked closure bound of with_c (TrainingController carries a lifetime); the closure does"
-    )]
     fn viewing_import(&self) -> bool {
-        self.with_c(|c| c.get_viewing_import()).unwrap_or(false)
+        self.with_c(viewing_import).unwrap_or(false)
     }
+}
+
+// Each adapter accepts the controller borrowed from the current window upgrade.
+fn viewing_import(controller: &TrainingController<'_>) -> bool {
+    controller.get_viewing_import()
 }

@@ -1,4 +1,4 @@
-//! Tests of the gate (blueprint 3.3): the whole gate on the base against itself, and every step
+//! Tests of the gate: the whole gate on the base against itself, and every step
 //! on hand-made designs where the outcome does not depend on a number the solver decides.
 
 use super::{GIRDLE, PAVILION_MAIN, brilliant_base, diamond, new_pavilion_tier};
@@ -112,7 +112,7 @@ fn the_planes_hash_follows_the_stone() {
     );
     let mut steeper = base.design.clone();
     steeper.tiers[PAVILION_MAIN].angle_deg = -42.0;
-    let other = BaseAnalysis::build(&steeper, &diamond()).expect("the steeper design solves");
+    let other = BaseAnalysis::build(&steeper, &diamond(), None).expect("the steeper design solves");
     assert_ne!(other.planes_hash, base.planes_hash);
 }
 
@@ -188,7 +188,7 @@ fn an_incomplete_orbit_fails_unless_the_base_had_it_too() {
     assert_eq!(failure.tiers, vec![PAVILION_MAIN]);
 
     let gapped_base =
-        BaseAnalysis::build(&gapped, &diamond()).expect("the gapped design still solves");
+        BaseAnalysis::build(&gapped, &diamond(), None).expect("the gapped design still solves");
     assert_eq!(orbit_failure(&gapped_base, &gapped), None);
 }
 
@@ -312,7 +312,7 @@ fn thinned(parent: &BaseAnalysis, ratio: f64) -> Design {
     let (mut low, mut high) = (0.0, 0.05);
     for _ in 0..40 {
         let mid = f64::midpoint(low, high);
-        let now = BaseAnalysis::build(&squeezed(&parent.design, mid), &diamond())
+        let now = BaseAnalysis::build(&squeezed(&parent.design, mid), &diamond(), None)
             .and_then(|built| built.girdle_band)
             .map_or(0.0, |band| band.min_thickness);
         if now < ratio * start {
@@ -375,7 +375,7 @@ fn the_root_guard_wants_a_level_girdle_when_the_root_has_one() {
 fn the_root_guard_catches_a_girdle_thinned_in_two_steps() {
     let root = brilliant_base();
     let first = thinned(&root, 0.85);
-    let first_base = BaseAnalysis::build(&first, &diamond()).expect("the first step solves");
+    let first_base = BaseAnalysis::build(&first, &diamond(), None).expect("the first step solves");
     let second = thinned(&first_base, 0.85);
     let one = check_stone(&root, &first, MoveFamily::Pair, GateRules::default())
         .expect("the first step passes against the root");
@@ -395,7 +395,8 @@ fn the_root_guard_allows_an_outline_change_only_with_a_girdle_move() {
     let root = brilliant_base();
     let mut narrower = root.design.clone();
     narrower.tiers[GIRDLE].constraint = MeetConstraint::ScaleReference(0.999);
-    let own_base = BaseAnalysis::build(&narrower, &diamond()).expect("the narrower design solves");
+    let own_base =
+        BaseAnalysis::build(&narrower, &diamond(), None).expect("the narrower design solves");
     let stone = check_stone(
         &own_base,
         &narrower,
@@ -413,7 +414,7 @@ fn the_root_guard_allows_an_outline_change_only_with_a_girdle_move() {
     );
 }
 
-/// The kinds of failure are numbered by the step of the blueprint they belong to.
+/// The kinds of failure are numbered by the step of the gate they belong to.
 #[test]
 fn a_failure_kind_names_its_step() {
     assert_eq!(GateFailureKind::MoreFloatingTiers.step(), 3);

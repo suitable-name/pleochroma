@@ -13,11 +13,15 @@
 //! anchor does not solve and says so, the verdict offers the Fix a lesson presses, a retarget to
 //! quartz is valid, a search for quartz offers an option, a sweep can reach the pavilion.
 //!
-//! The submodules hold the walks, one file for each file of lessons.
-
+//! The submodules hold the walks, one for each file of lessons, the wording check, the registry
+//! and step-title checks of every lesson together, and the checks of the lesson prose.
+//!
 mod compare;
+mod docs;
+mod lesson_text;
 mod optimize;
 mod paths;
+mod registry;
 mod solve;
 mod tuning;
 
@@ -25,11 +29,13 @@ use super::{solving, solving_events as events};
 use crate::{
     EditorSession,
     guide::{
-        EVENTS, Goal, GoalContext, Group, Guide, GuideCategory, StartingState, goal_met, start,
-        static_guides,
+        Goal, GoalContext, Guide, GuideFacts, HistoryView, InspectorTab, OptimizeView,
+        StartingState, UiFact, goal_met, start,
     },
-    retarget::validity::analyze,
+    loading::naming::name_tokens,
+    view_model::solid_status::status_text_and_is_problem_from_result,
 };
+use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{Design, Edit, MaterialSelection};
 
 /// The session template index of the Standard Round Brilliant.
@@ -38,49 +44,13 @@ const STANDARD: usize = 1;
 /// The session template index of the Rich Teaching Design.
 const RICH: usize = 5;
 
-/// Every solving tutorial, in the order the browser lists them. A new lesson must be added here
-/// and given a walk in the submodule of its file.
-const IDS: [&str; 20] = [
-    "solving-solve",
-    "solving-auto-solve",
-    "solving-status",
-    "solving-verdict",
-    "solving-verdict-fixes",
-    "solving-preform",
-    "solving-yield-carat",
-    "optimizing-deep-solve",
-    "optimizing-optimize",
-    "optimizing-retarget-shift",
-    "optimizing-retarget-optimize",
-    "optimizing-sweep",
-    "solving-history",
-    "solving-variants",
-    "solving-snapshot-compare",
-    "solving-raw-text",
-    "optimizing-sweep-two-tiers",
-    "solving-trials",
-    "optimizing-tune-by-hand",
-    "optimizing-explore-paths",
-];
-
-/// How many of [`IDS`] are listed under Solving. The later lessons fall under Improving a Design,
-/// except those from `HISTORY_START` to `TUNING_START`, which fall under History.
-const SOLVING_COUNT: usize = 7;
-
-/// The position in [`IDS`] where the History, variants and comparing lessons start.
-const HISTORY_START: usize = 12;
-
-/// The position in [`IDS`] where the lessons under Improving a Design again start: the two-tier
-/// sweep, trials, tuning and Design Paths, registered after the comparing lessons.
-const TUNING_START: usize = 16;
-
 /// The editor as a learner has it: the session, the UI events reported during the current step,
 /// whether the last solve closed the stone, the inspector tab, and the variants kept so far.
 struct Sim {
     session: EditorSession,
     events: Vec<String>,
     solved: bool,
-    tab: Option<i32>,
+    facts: GuideFacts,
     variants: Vec<Design>,
 }
 
@@ -136,19 +106,17 @@ impl Sim {
             session,
             events: Vec::new(),
             solved: false,
-            tab: None,
+            facts: GuideFacts::UNKNOWN,
             variants: Vec::new(),
         }
     }
 
     /// Whether `goal` holds in the editor as it is now.
     fn met(&self, goal: &Goal) -> bool {
-        let mut context = GoalContext::new(&self.session.design)
+        let context = GoalContext::new(&self.session.design)
             .solved_closed(self.solved)
-            .events(&self.events);
-        if let Some(tab) = self.tab {
-            context = context.inspector_tab(tab);
-        }
+            .events(&self.events)
+            .facts(&self.facts);
         goal_met(goal, &context)
     }
 
@@ -158,11 +126,7 @@ impl Sim {
             .design
             .tiers
             .iter()
-            .position(|tier| {
-                tier.names()
-                    .iter()
-                    .any(|known| known.trim().eq_ignore_ascii_case(name))
-            })
+            .position(|tier| name_tokens(&tier.name).any(|known| known.eq_ignore_ascii_case(name)))
             .unwrap_or_else(|| panic!("no tier is called {name:?}"))
     }
 
@@ -209,9 +173,11 @@ impl Sim {
         self.events.push(name.to_owned());
     }
 
-    /// A solve lands: the verdict says whether the stone closes.
+    /// A solve lands: the result and the status strip judge the stone as the desktop does.
     fn settle(&mut self) {
-        self.solved = analyze(&self.session.design, false).is_ok();
+        let result = self.session.design.solve();
+        let (_, problem) = status_text_and_is_problem_from_result(&self.session.design, &result);
+        self.solved = result.is_ok() && !problem;
     }
 
     /// The Solve button (or F5): the solve runs, then the desktop reports the press.
@@ -221,9 +187,42 @@ impl Sim {
     }
 
     /// The inspector shows tab `tab`.
-    fn open_tab(&mut self, tab: i32) {
-        self.tab = Some(tab);
+    fn open_tab(&mut self, tab: InspectorTab) {
+        self.facts.inspector_tab = Some(tab);
     }
+
+    /// The History tab shows view `view`.
+    fn open_history_view(&mut self, view: HistoryView) {
+        self.facts.history_view = Some(view);
+    }
+
+    /// The Optimize tab shows view `view`.
+    fn open_optimize_view(&mut self, view: OptimizeView) {
+        self.facts.optimize_view = Some(view);
+    }
+}
+
+/// A step that waits for a History or Optimize view is met by the view the UI reports and by no
+/// other.
+#[test]
+fn a_view_goal_is_met_only_by_the_view_the_ui_reports() {
+    let mut sim = Sim::start(&StartingState::Template(RICH));
+    let history = Goal::All(vec![
+        Goal::InspectorTab(InspectorTab::History),
+        Goal::Ui(UiFact::HistoryView(HistoryView::Trials)),
+    ]);
+    sim.open_tab(InspectorTab::History);
+    assert!(!sim.met(&history), "the view is not known yet");
+    sim.open_history_view(HistoryView::Steps);
+    assert!(!sim.met(&history), "the Steps view is not the Trials view");
+    sim.open_history_view(HistoryView::Trials);
+    assert!(sim.met(&history));
+    let optimize = Goal::Ui(UiFact::OptimizeView(OptimizeView::Tune));
+    assert!(!sim.met(&optimize), "the Optimize view is not known yet");
+    sim.open_optimize_view(OptimizeView::Search);
+    assert!(!sim.met(&optimize), "the Search view is not the Tune view");
+    sim.open_optimize_view(OptimizeView::Tune);
+    assert!(sim.met(&optimize));
 }
 
 /// Every tutorial of the solving files.
@@ -283,157 +282,28 @@ fn walk(id: &str, moves: Vec<Move>) -> Sim {
 }
 
 #[test]
-fn the_solving_tutorials_are_registered_in_order() {
-    let guides = all_guides();
-    let ids: Vec<&str> = guides.iter().map(|guide| guide.id.as_str()).collect();
-    assert_eq!(ids, IDS, "the lessons, in browser order");
-    for (position, guide) in guides.iter().enumerate() {
-        let wanted = if position < SOLVING_COUNT {
-            GuideCategory::Solving
-        } else if (HISTORY_START..TUNING_START).contains(&position) {
-            GuideCategory::History
-        } else {
-            GuideCategory::Optimizing
-        };
+fn settle_reads_solved_as_the_desktop_does() {
+    let cases = [
+        (RICH, None),
+        (STANDARD, None),
+        (RICH, Some(MeetConstraint::MeetExisting)),
+    ];
+    for (card, constraint) in cases {
+        let mut sim = Sim::start(&StartingState::Template(card));
+        if let Some(wanted) = &constraint {
+            let girdle = sim.row("Girdle");
+            sim.apply(Edit::SetConstraint {
+                index: girdle,
+                constraint: wanted.clone(),
+            });
+        }
+        let result = sim.session.design.solve();
+        let (_, problem) = status_text_and_is_problem_from_result(&sim.session.design, &result);
+        sim.settle();
         assert_eq!(
-            guide.category, wanted,
-            "{} is listed under the wrong heading",
-            guide.id
+            sim.solved,
+            result.is_ok() && !problem,
+            "{card:?} {constraint:?}"
         );
-        assert_eq!(guide.problem(), None, "{}", guide.id);
-        assert!(!guide.steps.is_empty(), "{} has no steps", guide.id);
-    }
-    let catalogue = static_guides();
-    for id in IDS {
-        assert_eq!(
-            catalogue.iter().filter(|guide| guide.id == id).count(),
-            1,
-            "{id} is in the catalog exactly once"
-        );
-    }
-}
-
-#[test]
-fn the_catalogue_knows_every_event_the_lessons_report_and_wait_for() {
-    for name in events::ALL {
-        assert!(
-            EVENTS.contains(name),
-            "{name} is missing from catalog::EVENTS"
-        );
-    }
-    let waited_for: Vec<String> = all_guides()
-        .iter()
-        .flat_map(|guide| guide.steps.iter())
-        .flat_map(|step| step.goal.events().into_iter().map(str::to_owned))
-        .collect();
-    for name in &waited_for {
-        assert!(
-            events::ALL.contains(&name.as_str()),
-            "a lesson waits for {name}, which solving_events does not list"
-        );
-    }
-    for name in events::ALL {
-        assert!(
-            waited_for.iter().any(|waited| waited == name),
-            "no lesson waits for {name}: drop it or use it"
-        );
-    }
-}
-
-#[test]
-fn the_lessons_use_only_plain_characters() {
-    // Basic Latin and the degree sign (Latin-1) only: no emoji, no arrows, no typographic quotes.
-    let plain = |text: &str| text.chars().all(|c| c.is_ascii() || c == '\u{b0}');
-    for guide in all_guides() {
-        assert!(plain(&guide.title) && plain(&guide.summary), "{}", guide.id);
-        for step in &guide.steps {
-            let texts = [&step.title, &step.intro, &step.check, &step.why];
-            assert!(
-                texts.iter().all(|text| plain(text)) && step.actions.iter().all(|a| plain(a)),
-                "{}, step {:?} has a character outside plain text",
-                guide.id,
-                step.title
-            );
-        }
-    }
-}
-
-/// The Stone tab's Material list writes the material at once, with no Apply button. So a step
-/// that waits for a material sends the learner to the Stone tab (in its actions and look-for
-/// line), keeps that tab's controls usable, outlines and opens the tab, and is met by the pick
-/// itself. Its text must not mention the Apply Material or Design Settings wording.
-#[test]
-fn a_material_step_sends_the_learner_to_the_stone_tab() {
-    let mut checked = 0;
-    for guide in all_guides() {
-        for step in &guide.steps {
-            let Goal::Material(name) = &step.goal else {
-                continue;
-            };
-            checked += 1;
-            let at = format!("{}, {:?}", guide.id, step.title);
-            assert!(
-                step.actions
-                    .iter()
-                    .any(|action| action.contains("Stone tab of the side panel")),
-                "{at}: the actions never send the learner to the Stone tab"
-            );
-            assert!(
-                step.check.contains("Stone tab"),
-                "{at}: the look-for line does not mention the Stone tab: {:?}",
-                step.check
-            );
-            for line in step.actions.iter().chain([&step.check, &step.why]) {
-                assert!(
-                    !line.contains("Apply Material") && !line.contains("Design Settings"),
-                    "{at}: stale wording about the old Design Settings material block: {line:?}"
-                );
-            }
-            assert!(
-                step.allow.contains(&Group::DesignSettings),
-                "{at}: the Stone tab's material controls are locked"
-            );
-            assert_eq!(
-                step.highlight_target, "stone_tab",
-                "{at}: the step must outline (and open) the Stone tab"
-            );
-            let mut sim = Sim::start(&guide.starting_state);
-            assert!(!sim.met(&step.goal), "{at}: already met");
-            sim.set_material(name);
-            assert!(sim.met(&step.goal), "{at}: the pick must finish it");
-        }
-    }
-    assert!(
-        checked >= 5,
-        "the five Set Material steps were not all found"
-    );
-}
-
-#[test]
-fn every_step_of_every_lesson_says_what_it_does() {
-    for guide in all_guides() {
-        for step in &guide.steps {
-            assert!(
-                !step.intro.trim().is_empty(),
-                "{}: {}",
-                guide.id,
-                step.title
-            );
-            if step.is_manual() {
-                assert!(
-                    !step.actions.is_empty(),
-                    "{}: the reading step {:?} has nothing to read",
-                    guide.id,
-                    step.title
-                );
-            } else {
-                assert!(
-                    !step.check.trim().is_empty() || !step.actions.is_empty(),
-                    "{}: the action step {:?} says nothing",
-                    guide.id,
-                    step.title
-                );
-            }
-        }
     }
 }

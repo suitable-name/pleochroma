@@ -125,7 +125,8 @@ pub struct JobInfo {
     pub expires_unix: Option<i64>,
     /// The PNG's size in bytes, once the job is `Done`.
     pub result_len: Option<u32>,
-    /// Why the job failed, or that a restart re-queued it. Empty when there is nothing to say.
+    /// Why the job failed, that a restart re-queued it, or what a finished Ray-Traced picture
+    /// leaves out. Empty when there is nothing to say.
     pub note: String,
 }
 
@@ -140,7 +141,7 @@ pub struct JobSubmit {
     pub scene: SceneState,
     /// Samples per pixel, from sample 0.
     pub samples: u32,
-    /// The colour space the PNG is tone-mapped into.
+    /// The color space the PNG is tone-mapped into.
     pub color_space: WireColorSpace,
 }
 
@@ -331,14 +332,7 @@ pub fn write_job_asset_with_hash<W: std::io::Write>(
     bytes: &[u8],
     hash: &super::ContentHash,
 ) -> Result<(), super::NetError> {
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-    if len > super::MAX_ASSET_LEN {
-        return Err(framing::FramingError::FrameTooLarge {
-            len,
-            max: super::MAX_ASSET_LEN,
-        }
-        .into());
-    }
+    let len = framing::checked_frame_len(bytes.len(), super::MAX_ASSET_LEN)?;
     let header = AssetHeader {
         content_hash: *hash,
         len,
@@ -348,7 +342,8 @@ pub fn write_job_asset_with_hash<W: std::io::Write>(
     Ok(())
 }
 
-/// Writes `response` as one frame.
+/// Writes `response` as one frame that starts with the job family tag
+/// ([`super::ReplyTag::Job`]).
 ///
 /// # Errors
 ///
@@ -357,7 +352,7 @@ pub fn write_job_response<W: std::io::Write>(
     writer: &mut W,
     response: &JobResponse,
 ) -> Result<(), super::NetError> {
-    super::write_control_message(writer, response)
+    super::write_single_reply(writer, response)
 }
 
 /// Writes a `Result` response for `info` followed by the PNG as one raw frame.
@@ -373,32 +368,29 @@ pub fn write_job_result<W: std::io::Write>(
     info: &JobInfo,
     png: &[u8],
 ) -> Result<(), super::NetError> {
-    let len = u32::try_from(png.len()).unwrap_or(u32::MAX);
-    if len > MAX_JOB_RESULT_LEN {
-        return Err(framing::FramingError::FrameTooLarge {
-            len,
-            max: MAX_JOB_RESULT_LEN,
-        }
-        .into());
-    }
-    let bytes = tagged(JOB_RESULT_INDEX, info)?;
+    framing::checked_frame_len(png.len(), MAX_JOB_RESULT_LEN)?;
+    let mut bytes = tagged(JOB_RESULT_INDEX, info)?;
+    bytes.insert(0, super::ReplyTag::Job.byte());
     super::codec::write_control_frame(writer, &bytes)?;
     framing::write_frame(writer, png)?;
     Ok(())
 }
 
-/// Reads one [`JobResponse`].
+/// Reads one [`JobResponse`]: a frame that starts with the job family tag. A stream event is
+/// [`super::NetError::StrayStreamEvent`], a reply of another family
+/// [`super::NetError::WrongReplyFamily`].
 ///
 /// # Errors
 ///
-/// [`super::NetError`] if reading or decoding fails.
+/// [`super::NetError`] if reading or decoding fails, or the frame is not a job reply.
 pub fn read_job_response<R: std::io::Read>(reader: &mut R) -> Result<JobResponse, super::NetError> {
-    super::read_control_message(reader)
+    super::read_single_reply_frame::<R, JobResponse>(reader)?.into_reply()
 }
 
 /// Why the PNG frame of a [`JobResponse::Result`] could not be used. Each variant says
 /// whether the frame was consumed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum JobResultError {
     /// The response promises no result (`result_len` is `None`). Nothing was read; the stream
     /// is in sync.
@@ -578,7 +570,8 @@ mod tests {
         ];
         for response in responses {
             let mut wire = Vec::new();
-            write_message(&mut wire, &response).unwrap();
+            write_job_response(&mut wire, &response).unwrap();
+            assert_eq!(wire[4], crate::messages::ReplyTag::Job.byte());
             let decoded = read_job_response(&mut std::io::Cursor::new(wire)).unwrap();
             assert_eq!(decoded, response);
         }
@@ -635,6 +628,24 @@ mod tests {
         );
     }
 
+    /// the known-hash job upload carries the given hash as is; a marker that is not the
+    /// content hash shows the bytes were not hashed again.
+    #[test]
+    fn the_known_hash_job_upload_does_not_rehash() {
+        let bytes = b"IXENVMAP and more".to_vec();
+        let marker = [0x5Au8; 32];
+        let mut wire = Vec::new();
+        write_job_asset_with_hash(&mut wire, &bytes, &marker).unwrap();
+        let ClientMessage::Job(request) = read_message(&mut std::io::Cursor::new(wire)).unwrap()
+        else {
+            panic!("expected a Job message");
+        };
+        let JobRequest::PutAsset(header) = *request else {
+            panic!("expected PutAsset");
+        };
+        assert_eq!(header.content_hash, marker);
+    }
+
     #[test]
     fn job_ids_are_owner_scoped_stable_and_hex_round_trips() {
         let token = [0x42; 16];
@@ -679,6 +690,7 @@ mod tests {
         assert!(empty.check_shape().is_err());
     }
 
+    /// the sending side's shape check owns the "no zoned job scene" rule.
     #[test]
     fn a_zoned_scene_is_refused_by_the_shape_check() {
         use pleochroma::optics::{
@@ -696,8 +708,8 @@ mod tests {
         assert!(zoned.check_shape().is_err());
     }
 
-    /// The writers that avoid cloning the request or the info write the bytes the tagged
-    /// message encodes to.
+    /// the writers take a borrow and serialize straight from it (no clone to box the
+    /// request or the info); they write the bytes the tagged message encodes to.
     #[test]
     fn the_unboxed_writers_match_the_tagged_encoding() {
         let request = JobRequest::Submit(Box::new(submit()));
@@ -712,11 +724,12 @@ mod tests {
         let mut direct = Vec::new();
         write_job_result(&mut direct, &done, &png).unwrap();
         let mut boxed = Vec::new();
-        write_message(&mut boxed, &JobResponse::Result(Box::new(done))).unwrap();
+        write_job_response(&mut boxed, &JobResponse::Result(Box::new(done))).unwrap();
         framing::write_frame(&mut boxed, &png).unwrap();
         assert_eq!(direct, boxed);
     }
 
+    /// a result error says whether the PNG frame was consumed.
     #[test]
     fn a_result_error_says_whether_the_frame_was_consumed() {
         let png = vec![0x89, b'P', b'N', b'G'];

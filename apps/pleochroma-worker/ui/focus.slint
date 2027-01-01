@@ -14,6 +14,7 @@ export component ActivateScope inherits FocusScope {
         }
     }
     key-pressed(event) => {
+        if !self.enabled { return reject; }
         if event.text == Key.Space || event.text == Key.Return {
             root.activated();
             return accept;

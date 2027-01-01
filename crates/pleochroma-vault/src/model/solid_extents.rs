@@ -2,12 +2,12 @@
 //!
 //! See `crate::db::sqlite::Database::save_solid_extents_and_hull`/`solid_extents_for`/
 //! `delete_solid_extents` for the storage side and
-//! `crate::db::sqlite::Database::migrate_diagram_solid_extents_table` for why this is a
-//! side table keyed by `entry_id`.
+//! `DIAGRAM_SOLID_EXTENTS_TABLE_SQL` in `crate::db::sqlite::migrations::schema` for why this
+//! is a side table keyed by `entry_id`.
 //!
 //! # Measuring rule
 //!
-//! The scan that fills this cache (in `apps/pleochroma-cut`, not this crate) measures a
+//! The scan that fills this cache (in `pleochroma-cut-core`, not this crate) measures a
 //! design's FACET planes alone, never the preform's: a catalogue `.asc` gets a
 //! deliberately oversized default preform cylinder, so a schedule that does not close on
 //! its own would otherwise measure as a fat cylinder-sized blob with an inflated volume.
@@ -19,7 +19,7 @@
 //!   cuts), so it equals the flat volume for a planar design.
 //! - If they do not close, the row is stored with NULL extents and
 //!   [`SolidExtentsSource::Unbounded`] ("measured, unusable"), so the scan does not retry
-//!   it every run.
+//!   it every run. An incomplete reconstruction leaves the cache empty for that design.
 //! - A design with no design file at all falls back to the synthetic angle-table
 //!   geometry and is stored with [`SolidExtentsSource::AngleTable`]; those extents are
 //!   fabricated, so the planner skips them.
@@ -36,7 +36,7 @@
 /// A design with concave tools is measured from its carved stone: `width_*`, `length_*`
 /// and `height` are those of the convex hull of the carved mesh, and `volume` is the
 /// carved volume. A design without tools is measured from its flat facet stone.
-pub const SOLID_EXTENTS_VERSION: u32 = 5;
+pub const SOLID_EXTENTS_VERSION: u32 = 7;
 
 /// One finished stone's bounding dimensions and volume, in model units.
 ///
@@ -44,7 +44,10 @@ pub const SOLID_EXTENTS_VERSION: u32 = 5;
 /// [`Self::length_caliper`], the rotation-invariant minimum-width bounding rectangle of
 /// the x/z outline (a stone can be dopped at any rotation about its table normal). The
 /// axis-aligned pair is stored too, so that choice can be revisited without a re-scan.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Serde is for the browser's worker messages and measurement cache; the SQLite columns are
+/// unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SolidExtents {
     /// Minimum width of the x/z outline over all rotations about y; `<= length_caliper`.
     pub width_caliper: f64,
@@ -61,7 +64,12 @@ pub struct SolidExtents {
 }
 
 /// Where a design's cached [`SolidExtents`] geometry came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Serde is for the browser's worker messages and measurement cache; the SQLite columns are
+/// unchanged.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SolidExtentsSource {
     /// Measured from the design file's facet planes.
     DesignFile,
@@ -98,7 +106,10 @@ impl SolidExtentsSource {
 
 /// One design's cached extents row, exactly as stored -- the value type of
 /// `crate::db::sqlite::Database::solid_extents_for`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Serde is for the browser's worker messages and measurement cache; the SQLite columns are
+/// unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredSolidExtents {
     /// The measured extents, or `None` for "measured, unusable" (its planes did not
     /// close).
@@ -122,5 +133,32 @@ mod tests {
         }
         assert_eq!(SolidExtentsSource::parse("Design_File"), None);
         assert_eq!(SolidExtentsSource::parse(""), None);
+    }
+
+    #[test]
+    fn stored_extents_round_trip_through_serde() {
+        let stored = StoredSolidExtents {
+            extents: Some(SolidExtents {
+                width_caliper: 1.0,
+                length_caliper: 1.5,
+                width_axis: 1.0,
+                length_axis: 1.5,
+                height: 0.7,
+                volume: 0.9,
+            }),
+            source: SolidExtentsSource::DesignFile,
+        };
+        let text = serde_json::to_string(&stored).expect("serialise the stored extents");
+        let back: StoredSolidExtents =
+            serde_json::from_str(&text).expect("deserialise the stored extents");
+        assert_eq!(back, stored);
+        let unbounded = StoredSolidExtents {
+            extents: None,
+            source: SolidExtentsSource::Unbounded,
+        };
+        let text = serde_json::to_string(&unbounded).expect("serialise the unbounded row");
+        let back: StoredSolidExtents =
+            serde_json::from_str(&text).expect("deserialise the unbounded row");
+        assert_eq!(back, unbounded);
     }
 }

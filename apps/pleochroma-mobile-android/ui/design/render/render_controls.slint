@@ -419,7 +419,7 @@ export component RenderControls inherits Rectangle {
                 }
                 Text {
                     text: RenderModel.engine == 1
-                        ? "Approximate tint and frost. No polarization, double images, haze, zones or rounding. Paths are depth-limited; metrics use their own tracer."
+                        ? "Approximate tint and frost. No polarization, double images, haze or rounding. Paths are depth-limited; metrics use their own tracer."
                         : "";
                     height: RenderModel.engine == 1 ? self.preferred-height : 0px;
                     wrap: word-wrap;

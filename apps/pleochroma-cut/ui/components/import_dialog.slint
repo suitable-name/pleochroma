@@ -1,65 +1,41 @@
 import { Theme } from "../theme.slint";
-import { LibraryModel } from "../models/library.slint";
+import { ImportStage, LibraryModel } from "../models/library.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
 import { IconButton } from "icon_button.slint";
 import { TipButton } from "compact_controls.slint";
 import { ToggleRow } from "toggle_switch.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 
-// "Import" popup for the user's own `.psdd`/`.asc`/`.gem`/`.gcs` files. Picking a file or folder
-// imports it at once: there is no path field and no confirm button. Rust (`pick_asc_file` and
-// `pick_asc_folder`, via `rfd::FileDialog`) picks and imports off the UI thread. Cancelling a
-// native dialog does nothing and the popup stays open. Separate file and folder buttons, since
-// one native dialog cannot offer both.
+// The Import Designs dialog for the user's own `.psdd`/`.asc`/`.gem`/`.gcs` files. Picking a
+// file or folder imports it at once: there is no path field and no confirm button. Rust picks
+// and imports off the UI thread. Cancelling a file dialog does nothing and this dialog stays
+// open. Separate file and folder buttons, since one native dialog cannot offer both.
 //
-// A pick that would replace a catalogue row of the same filename is confirmed by Rust with a
-// native dialog before the import (`confirm_collisions_then` in `gui::library::local::import`).
-// The buttons here do not change for that.
-//
-// Inherits `PopupWindow`: it renders in Slint's popup layer, above everything, so it is
-// instantiated unconditionally and driven by show()/close() (see `header.slint`'s `import_popup`).
-export component ImportDialog inherits PopupWindow {
-    in property <string> result_text: LibraryModel.import_result_text;
-    in property <bool> importing: LibraryModel.is_busy;
-    // True when the import replaced an existing row or some files failed. The popup then stays
-    // open after the import so `result_text` can be read (see `changed importing`).
-    in property <bool> had_collision: LibraryModel.import_should_stay_open;
-    // Progress of the running import, 0.0..1.0, meaningful while `importing`. `import_done` and
-    // `import_total` are the raw file counts (`import_total` is 0 until the first file reports),
-    // shown as "file N / M". Set only in `spawn_import` (`gui::library::local::import::wiring`).
-    in property <int> import_done: LibraryModel.import_done;
-    in property <int> import_total: LibraryModel.import_total;
-    in property <float> import_progress: LibraryModel.import_progress;
+// It is a dialog of the main window, mounted in `global_dialogs.slint` below the questions of
+// the app. A pick that would replace a library design of the same name is asked about by Rust
+// with the write-confirm question, which lies above this dialog. Closing the dialog does not
+// stop an import.
+export component ImportDialog inherits ModalScope {
+    title: "Import Designs";
+    dismissed => { LibraryModel.close_import(); }
 
-    // Whether the NEXT folder pick also walks subfolders. Read when "Choose folder..." is clicked,
+    property <string> result_text: LibraryModel.import_result_text;
+    property <ImportStage> stage: LibraryModel.import_stage;
+    // The raw file counts and the progress 0.0..1.0 of the running import, shown as
+    // "file N / M" (`import_total` is 0 until the import starts).
+    property <int> import_done: LibraryModel.import_done;
+    property <int> import_total: LibraryModel.import_total;
+    property <float> import_progress: LibraryModel.import_progress;
+
+    // Whether the NEXT folder pick also walks subfolders. Read when "Choose Folder..." is clicked,
     // not polled: picking a folder starts the import at once, so this must be set before that
     // click.
     property <bool> recurse_subfolders: false;
 
-    // Not `close-on-click`, which would close the popup on the press of "Choose file..." itself.
-    // Closing is explicit: the × button and Escape.
-    close-policy: PopupClosePolicy.no-auto-close;
-
-    // A `PopupWindow` is modal and takes every click while open. Closing it as the import ends
-    // hands input back to the preview confirm that the import completion opens in `app.slint`;
-    // the toast already carries the summary.
-    changed importing => {
-        if (!self.importing) {
-            // Stay open after a replacement, so the warning in `result_text` can be read.
-            if (!root.had_collision) {
-                root.close();
-            }
-        }
-    }
-
-    // Neither takes nor returns a path: each runs a native picker and, unless cancelled, the
-    // import. `pick_asc_folder` also gets the current `recurse_subfolders`.
-    callback pick_asc_file();
-    pick_asc_file => { LibraryModel.pick_asc_file(); }
-    callback pick_asc_folder(bool);
-    pick_asc_folder(recurse) => { LibraryModel.pick_asc_folder(recurse); }
-
     Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
         width: 420px;
         height: layout.preferred-height + 24px;
         background: Theme.bg-card;
@@ -70,19 +46,7 @@ export component ImportDialog inherits PopupWindow {
         drop-shadow-color: Theme.shadow-medium;
         drop-shadow-offset-y: 6px;
 
-        // Escape closes the panel; an import in progress carries on in the background. The panel
-        // takes focus when built, so Escape works without a click first.
-        FocusScope {
-            width: 100%;
-            height: 100%;
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    root.close();
-                    return accept;
-                }
-                return reject;
-            }
+        Shield {}
 
         layout := VerticalLayout {
             padding: 16px;
@@ -113,12 +77,12 @@ export component ImportDialog inherits PopupWindow {
                     height: 26px;
                     hover_fill: Theme.bg-elevated;
                     tint: Theme.text-muted;
-                    clicked => { root.close(); }
+                    clicked => { LibraryModel.close_import(); }
                 }
             }
 
             Text {
-                text: "Pick a single .psdd, .asc, .gem or .gcs file, or a folder of them -- the import runs immediately.";
+                text: "Pick a .psdd, .asc, .gem or .gcs file, or a folder of them. The import starts at once.";
                 font-size: 11px;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -134,14 +98,15 @@ export component ImportDialog inherits PopupWindow {
                 accessible-role: AccessibleRole.text;
             }
 
-            // Set BEFORE "Choose folder..." is clicked (see `recurse_subfolders`). Placed above the
+            // Set BEFORE "Choose Folder..." is clicked (see `recurse_subfolders`). Placed above the
             // buttons, in the order the user needs them.
             ToggleRow {
                 text: "Include Subfolders (Set This First)";
-                hint: "Also import the designs in the folders inside the one you pick. Turn this on BEFORE you press Choose folder, because the import starts as soon as you pick.";
-                label_color: root.importing ? Theme.text-muted : Theme.text-secondary;
+                hint: "Also import the designs in the folders inside the one you pick. Set this before you press Choose Folder..., because the import starts as soon as you pick.";
+                label_color: LibraryModel.import_blocked == "" ? Theme.text-secondary : Theme.text-muted;
                 checked: root.recurse_subfolders;
-                enabled: !root.importing;
+                enabled: LibraryModel.import_blocked == "";
+                reason: LibraryModel.import_blocked;
                 toggled => { root.recurse_subfolders = !root.recurse_subfolders; }
             }
 
@@ -151,31 +116,47 @@ export component ImportDialog inherits PopupWindow {
                     text: "Choose File...";
                     hint: "Pick one .psdd, .asc, .gem or .gcs file. It is imported as soon as you pick it.";
                     icon: @image-url("../icons/page.svg");
-                    enabled: !root.importing;
-                    clicked => { root.pick_asc_file(); }
+                    enabled: LibraryModel.import_blocked == "";
+                    reason: LibraryModel.import_blocked;
+                    clicked => { LibraryModel.pick_asc_file(); }
                 }
                 TipButton {
                     text: "Choose Folder...";
                     hint: "Pick a folder. Every .psdd, .asc, .gem and .gcs file in it is imported as soon as you pick it.";
                     icon: @image-url("../icons/folder.svg");
-                    enabled: !root.importing;
-                    clicked => { root.pick_asc_folder(root.recurse_subfolders); }
+                    enabled: LibraryModel.import_blocked == "";
+                    reason: LibraryModel.import_blocked;
+                    clicked => { LibraryModel.pick_asc_folder(root.recurse_subfolders); }
                 }
             }
 
-            if root.importing: VerticalLayout {
+            if root.stage != ImportStage.idle: VerticalLayout {
                 spacing: 6px;
-                Text {
-                    text: "Importing...";
-                    font-size: 11px;
-                    font-weight: 600;
-                    color: Theme.accent-amber;
-                    accessible-role: AccessibleRole.text;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.stage == ImportStage.picking ? "Waiting for the file dialog..."
+                            : root.stage == ImportStage.checking ? "Checking the files..."
+                            : root.stage == ImportStage.asking ? "Waiting for your answer..."
+                            : "Importing...";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.accent-amber;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    if root.stage == ImportStage.checking || root.stage == ImportStage.importing: TipButton {
+                        text: LibraryModel.import_stopping ? "Stopping..." : "Cancel";
+                        hint: "Stop the import. Designs that are already in the library stay there.";
+                        enabled: !LibraryModel.import_stopping;
+                        clicked => { LibraryModel.cancel_import(); }
+                    }
                 }
 
                 // Folder imports only: a lone file always reports `1 / 1`, which gives no useful
                 // count and would jump to 100% too fast to read.
-                if root.import_total > 1: VerticalLayout {
+                if root.stage == ImportStage.importing && root.import_total > 1: VerticalLayout {
                     spacing: 4px;
                     HorizontalLayout {
                         alignment: space-between;
@@ -216,14 +197,13 @@ export component ImportDialog inherits PopupWindow {
                 }
             }
 
-            if !root.importing && root.result_text != "": Text {
+            if root.stage == ImportStage.idle && root.result_text != "": Text {
                 text: root.result_text;
                 font-size: 11px;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
                 accessible-role: AccessibleRole.text;
             }
-        }
         }
     }
 }

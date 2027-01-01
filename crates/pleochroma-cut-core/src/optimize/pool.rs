@@ -50,6 +50,18 @@ pub(super) struct PoolEntry {
     pub(super) design: Option<crate::design::Design>,
     /// The state's fast-fidelity score.
     pub(super) score: f32,
+    /// The start of the run the state was seen on, numbered like
+    /// [`OptimizeResult::best_start`](super::OptimizeResult::best_start) (`0` for a
+    /// single-start run).
+    pub(super) start: usize,
+}
+
+impl PoolEntry {
+    /// This entry as seen on start `start`.
+    pub(super) const fn on_start(mut self, start: usize) -> Self {
+        self.start = start;
+        self
+    }
 }
 
 /// The bounded list of best distinct states. A pool with capacity one or less is disabled
@@ -60,6 +72,8 @@ pub(super) struct CandidatePool {
     capacity: usize,
     separation_deg: f64,
     entries: Vec<PoolEntry>,
+    /// The start every state offered from now on is seen on ([`PoolEntry::start`]).
+    start: usize,
 }
 
 /// Whether no angle of `a` and `b` differs by `separation_deg`: the two states are
@@ -123,7 +137,24 @@ impl CandidatePool {
             capacity,
             separation_deg: sanitised_separation(separation_deg),
             entries: Vec::new(),
+            start: 0,
         }
+    }
+
+    /// This pool with every state offered from now on seen on start `start`: a descent that
+    /// continues a pool of earlier starts numbers its own after them.
+    pub(super) const fn offering_on_start(mut self, start: usize) -> Self {
+        self.start = start;
+        self
+    }
+
+    /// This pool with every kept state's start raised by `by`: the states of a descent whose
+    /// starts are numbered after the starts of an earlier one.
+    pub(super) fn shifted_starts(mut self, by: usize) -> Self {
+        for entry in &mut self.entries {
+            entry.start += by;
+        }
+        self
     }
 
     /// Whether this pool keeps anything at all.
@@ -152,6 +183,7 @@ impl CandidatePool {
             angles,
             score,
             design: None,
+            start: self.start,
         });
     }
 
@@ -169,6 +201,7 @@ impl CandidatePool {
                 angles,
                 score,
                 design: Some(design.clone()),
+                start: self.start,
             });
         }
     }
@@ -196,6 +229,7 @@ impl CandidatePool {
             angles,
             score,
             design,
+            start,
         } = offered;
         let separation = self.separation_deg;
         // Every similar entry left has a worse score than this one: evict them all.
@@ -210,6 +244,7 @@ impl CandidatePool {
                 angles,
                 design,
                 score,
+                start,
             },
         );
         kept.truncate(self.capacity);
@@ -266,6 +301,7 @@ impl CandidatePool {
             capacity,
             separation_deg,
             entries,
+            ..
         } = self;
         let mut rivals: Vec<PoolEntry> = entries
             .into_iter()
@@ -292,6 +328,7 @@ impl CandidatePool {
             capacity,
             separation_deg,
             entries,
+            ..
         } = self;
         entries
             .into_iter()
@@ -300,3 +337,6 @@ impl CandidatePool {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

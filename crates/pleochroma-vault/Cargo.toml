@@ -16,14 +16,19 @@ publish = { workspace = true }
 [dependencies]
 anyhow = { workspace = true }
 # Local library only: reads/writes the user's own `.asc` files (see `crate::local`).
-# Keeping this crate's dependency surface to exactly these five is deliberate -- it is
-# the storage layer, and nothing in it should ever reach outside the process.
 pleochroma-formats = { workspace = true }
+# The shared value shapes of a design's lighting (`render_setup::{Backdrop, StonePose}` and
+# `optics::raytracer::MAX_CAMERA_PAN`), stored as JSON by `model::design_lighting::values`.
+# The `serde` feature is the one the render scene types serialize under. Pure Rust, so the
+# browser build (`--no-default-features`) still compiles for wasm32.
+pleochroma = { workspace = true, features = ["serde"] }
 # Optional behind the default `sqlite` feature: only `crate::db` needs it, so a build
 # with `--no-default-features` (the browser build: `model` + `local`) never compiles
 # the C build of bundled SQLite.
 rusqlite = { workspace = true, optional = true }
 serde = { workspace = true }
+# `model::design_lighting::values`: a design lighting row's JSON text (`to_json`/`from_json`).
+serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [features]
@@ -36,14 +41,22 @@ sqlite = ["dep:rusqlite"]
 # `test_designs`: the published designs the workspace's tests use, read from the design library
 # instead of from files in the repository. For tests and examples only; no application turns it on.
 test-designs = ["sqlite"]
+# Writers of rows that only older builds created and this build still reads (the zones of a queued
+# render job, a library file in the old column layout), so tests can set such a library up. For
+# dev-dependencies only; no application turns it on.
+test-legacy-rows = ["sqlite"]
+# Empties what a user saved for himself in a copy of a library, for pictures and videos. Only the
+# desktop app's `ui-harness` feature turns it on.
+library-copy = ["sqlite"]
 
 [dev-dependencies]
-# Tests only: the typed color-recipe round trip (`db::sqlite::tests::materials`) stores a real
-# `ColorRecipe`; the storage layer itself still treats `color_recipe_json` as opaque text.
-pleochroma = { workspace = true }
-serde_json = { workspace = true }
+# Tests only: the `trace` feature lets `db::sqlite::tests::statement_trace` record every statement
+# a reader runs (no new crate; the feature of the dependency the crate already has).
+rusqlite = { workspace = true, features = ["trace"] }
 # Tests only: names the `toml::Table` of a design file's `unknown` catch-all in a test literal.
 toml = { workspace = true }
+# The source-tree rules that `tests/rules/main.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
 
 [lints]
 workspace = true

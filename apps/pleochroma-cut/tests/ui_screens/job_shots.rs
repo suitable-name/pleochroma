@@ -9,14 +9,17 @@
 
 use crate::{
     dialog_shots::{card_shot, wait_component},
-    kit::{Rect, Sc, clickable, find_inherits, press_on, rect_of, sized_shots},
+    frame::{ScreenRect, card_rect, find_inherits, place_rect, rect_of},
+    kit::{Sc, clickable, press_on, sized_shots},
     library_shots::{NEUTRAL_FOLDER, open_tilt},
     nav::FVS,
     support::app::pump,
 };
 use pleochroma_cut::{
-    ExportModel, JobCopyModel, JobEditModel, RenderJobsModel, TiltModel, harness_support,
+    ExportModel, JobCopyModel, JobEditModel, RenderJobsModel, TiltModel, ViewportModel,
+    harness_support,
 };
+use pleochroma_cut_test_support::{screen_rect::Rect, shot_rules::job_view_shown};
 use slint::{ComponentHandle, Model};
 use std::path::PathBuf;
 use uiprobe::screenshot::Shot;
@@ -98,13 +101,13 @@ fn render_jobs_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
         sc.small();
     }
     open_panel(sc);
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(card_rect_of(sc, "RenderJobsPanel")?.crop(&shot))
 }
 
 /// The card of the dialog `component`.
 fn card_rect_of(sc: &Sc<'_, '_>, component: &str) -> Result<Rect, String> {
-    crate::kit::card_rect(&sc.view(), component)
+    card_rect(&sc.view(), component)
 }
 
 sized_shots!(
@@ -171,7 +174,11 @@ fn queue_video(sc: &Sc<'_, '_>) -> Result<bool, String> {
     harness_support::queue_picker_path(dir.clone());
     harness_support::queue_picker_path(dir);
     jobs.invoke_add_tilt_video_job(0);
-    let queued = Sc::wait(90, || jobs.get_rows().iter().any(|row| !row.is_still));
+    let queued = Sc::wait(90, || {
+        jobs.get_rows()
+            .iter()
+            .any(|row| row.kind_text.starts_with("Tilt Video"))
+    });
     harness_support::clear_picker_answers();
     let tilt = ui.global::<TiltModel>();
     if tilt.get_dialog_open() {
@@ -183,35 +190,29 @@ fn queue_video(sc: &Sc<'_, '_>) -> Result<bool, String> {
 
 /// `render_job_edit_video.png`: the Edit Render Job dialog of a tilt video job.
 ///
-/// The video is queued the way a user queues it. When the queue does not take it, the dialog of
-/// a picture is switched to its video form and filled with a typical video; the shot says so.
-fn render_job_edit_video_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+/// The video is queued the way a user queues it (no fabricated video form; when the
+/// queue does not take the video the shot is refused).
+///
+/// # Errors
+///
+/// The queue took no video job, or the dialog does not open.
+fn render_job_edit_video_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    let real = queue_video(sc)?;
-    if !real {
-        sc.note("render_job_edit_video: no video job was queued; the dialog of a picture is shown in its video form");
-        queue_stills(sc, false)?;
+    if !queue_video(sc)? {
+        return Err(
+            "no video job was queued; the dialog is not shown in a form that was filled in by hand"
+                .to_owned(),
+        );
     }
     if small {
         sc.small();
     }
     let jobs = sc.ui().global::<RenderJobsModel>().get_rows();
-    let row = jobs.iter().position(|row| !row.is_still).unwrap_or(0);
+    let row = jobs
+        .iter()
+        .position(|row| row.kind_text.starts_with("Tilt Video"))
+        .ok_or("the queue holds no video row")?;
     edit_dialog(sc, job_id(sc, row)?)?;
-    if !real {
-        let ui = sc.ui();
-        let edit = ui.global::<JobEditModel>();
-        edit.set_is_video(true);
-        edit.set_video_name("Round Brilliant tilt".into());
-        edit.set_start_deg(-90);
-        edit.set_end_deg(90);
-        edit.set_step_deg(1.0);
-        edit.set_axis_0(true);
-        edit.set_axis_2(true);
-        edit.set_overlay_brilliance(true);
-        edit.set_overlay_windowing(true);
-        pump(600);
-    }
     card_shot(sc, "JobEditDialog")
 }
 
@@ -240,9 +241,9 @@ fn render_job_copy_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     // Two materials other than the job's own: the dialog's ticks are owned by Rust.
     let source = copy.get_source_material();
     let names: Vec<String> = copy
-        .get_choice_names()
+        .get_choices()
         .iter()
-        .map(String::from)
+        .map(|row| String::from(row.name))
         .filter(|name| name.as_str() != source.as_str())
         .take(2)
         .collect();
@@ -261,13 +262,13 @@ sized_shots!(
     render_job_copy_at
 );
 
-/// `render_job_view_banner.png`: the picture after Load Job View, with the banner and the side
-/// panel's read-only tier list.
+/// `render_job_view_banner.png`: the picture after Load Job View, traced, with its banner; in
+/// the wide picture the side panel's read-only tier list beside it.
 fn render_job_view_banner_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     queue_stills(sc, false)?;
     if small {
-        sc.small();
+        sc.small_on_picture();
     }
     let ui = sc.ui();
     let jobs = ui.global::<RenderJobsModel>();
@@ -275,12 +276,19 @@ fn render_job_view_banner_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, Strin
     if !Sc::wait(90, || jobs.get_job_view_id() >= 0) {
         return Err("Load Job View did not show the job's view".to_owned());
     }
-    pump(2500);
+    pump(300);
+    let banner = find_inherits(&sc.view(), "JobViewBanner").is_some();
+    job_view_shown(ui.global::<ViewportModel>().get_view_owner(), banner)?;
+    if !small {
+        sc.show_panel(0);
+    }
     let shot = sc.snap_main()?;
     let view = sc.view();
-    let area = find_inherits(&view, "SolidViewportView")
-        .map(|element| Rect::of(&element))
-        .ok_or("the picture is not on screen")?;
+    let area = if small {
+        rect_of(&view, "SolidViewportView")?
+    } else {
+        place_rect(&view)?
+    };
     Ok(area.crop(&shot))
 }
 
@@ -294,7 +302,17 @@ sized_shots!(
 /// Pauses the job in row `row` and lets the row redraw.
 fn pause_row(sc: &Sc<'_, '_>, row: usize) -> Result<(), String> {
     let id = job_id(sc, row)?;
-    sc.ui().global::<RenderJobsModel>().invoke_pause_job(id);
+    let ui = sc.ui();
+    let jobs = ui.global::<RenderJobsModel>();
+    jobs.invoke_pause_job(id);
+    let paused = Sc::wait(30, || {
+        jobs.get_rows()
+            .row_data(row)
+            .is_some_and(|job| job.state_word == "paused")
+    });
+    if !paused {
+        return Err(format!("row {row} did not pause"));
+    }
     pump(800);
     Ok(())
 }
@@ -360,6 +378,6 @@ pub fn render_jobs_640_paused_ray_rows(sc: &mut Sc<'_, '_>) -> Result<Shot, Stri
     sc.small();
     open_panel(sc);
     pause_row(sc, 0)?;
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(rect_of(&sc.view(), "RenderJobsPanel")?.crop(&shot))
 }

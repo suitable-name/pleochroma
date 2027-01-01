@@ -1,0 +1,121 @@
+// The Load View banner over the Render picture: whose view it shows, the notes about it and the
+// two actions, with the desktop's words. Filled by `src/render/jobs/view.rs`.
+import { Theme } from "theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+export global JobViewModel {
+    // The job whose view shows, or -1.
+    in property <int> job-id: -1;
+    in property <string> title;
+    // The design and the material.
+    in property <string> subtitle;
+    in property <[string]> notes;
+    in property <bool> can-update;
+    // Why Update Job from This View is off; "" while it is on.
+    in property <string> update-reason;
+
+    callback back();
+    callback update();
+}
+
+component BannerButton inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    // Whether a press takes the button away.
+    in property <bool> leaves: false;
+    callback clicked();
+
+    height: 28px;
+    min-width: label.preferred-width + 20px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-description: press.said;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+    border-radius: Theme.radius-sm;
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.primary && root.enabled ? Theme.accent-cyan : Theme.border-medium);
+    background: press.has_hover ? Theme.bg-elevated : Theme.bg-input;
+    label := Text {
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: !root.enabled ? Theme.text-muted : (root.primary ? Theme.accent-cyan : Theme.text-primary);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.hint;
+        pressed => {
+            // "Back" takes the banner away; the window keeps its keys.
+            if press.held && root.leaves { AppModel.restore-focus-pulse += 1; }
+            root.clicked();
+        }
+    }
+}
+
+export component JobViewBanner inherits Rectangle {
+    background: Theme.bg-card;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.accent-cyan;
+    height: content.preferred-height;
+
+    TouchArea { }
+
+    content := VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        Text {
+            text: JobViewModel.title;
+            accessible-label: JobViewModel.title;
+            font-size: 12px;
+            font-weight: 700;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+        }
+        if JobViewModel.subtitle != "": Text {
+            text: JobViewModel.subtitle;
+            accessible-label: JobViewModel.subtitle;
+            font-size: 11px;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+        for note in JobViewModel.notes: Text {
+            text: note;
+            accessible-label: "Note: " + note;
+            font-size: 11px;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+        }
+        if JobViewModel.update-reason != "": Text {
+            text: JobViewModel.update-reason;
+            accessible-label: JobViewModel.update-reason;
+            font-size: 11px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+        BannerButton {
+            text: "Back to My View";
+            hint: "Show your own stone and look again.";
+            leaves: true;
+            clicked => { JobViewModel.back(); }
+        }
+        BannerButton {
+            text: "Update Job from This View";
+            hint: "Replace what this job renders with the picture on screen now. The design and the file name stay.";
+            primary: true;
+            enabled: JobViewModel.can-update;
+            clicked => { JobViewModel.update(); }
+        }
+    }
+}

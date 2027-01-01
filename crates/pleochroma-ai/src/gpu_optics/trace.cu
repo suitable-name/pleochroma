@@ -6,8 +6,7 @@ template<bool HAS_TOOLS> __device__ __forceinline__ void trace_one(const float* 
  const unsigned* finishes,int nf,const float* params,const float* poses,int pose_count,
  const float* cells,int cell_count,float* output,unsigned job){
  Mat m=material(params);int modes=m.kind==0?1:2;
- // The interior ray offset: 1e-4 girdle half-widths (params[30]), as StoneArena::offset.
- float offset=1e-4f*params[30];
+ float half_width=params[30];
  unsigned perpose=cell_count*5*modes;if(job>=(unsigned)pose_count*perpose)return;
  int pose=job/perpose,localjob=job%perpose,mode=localjob%modes,sample=(localjob/modes)%5,cell=localjob/(modes*5);
  float* out=output+12*job;for(int j=0;j<12;j++)out[j]=0;
@@ -16,7 +15,7 @@ template<bool HAS_TOOLS> __device__ __forceinline__ void trace_one(const float* 
  V origin=-forward*pp[9]+right*(u*lateral)+up*(vv*lateral);
  float dx=sample==1?0.08f:sample==2?-0.08f:0,dz=sample==3?0.08f:sample==4?-0.08f:0;
  V incoming=norm(forward+right*dx+up*dz);
- Hit entry=intersect<HAS_TOOLS>(planes,np,tools,nt,origin,incoming);if(!entry.found)return;
+ Hit entry=intersect<HAS_TOOLS>(planes,np,tools,nt,origin,incoming,half_width);if(!entry.found)return;
  out[0]=3;V point=origin+incoming*entry.t;float ci=clamp(dot(-incoming,entry.normal),0,1);
  V k=incoming;float index=m.kind==2?m.nb:m.no,et=1;unsigned seed=nf>0?path_seed(point,incoming):0;
  bool anisotropic=m.kind!=0,entry_frost=entry.facet<nf&&finishes[entry.facet]!=0;
@@ -30,11 +29,11 @@ template<bool HAS_TOOLS> __device__ __forceinline__ void trace_one(const float* 
   float ct=anisotropic&&(m.kind==2||mode==1)?clamp(-dot(k,entry.normal),0,1):sqrtf(1-(1/(index*index))*(1.0f-ci*ci));
   et=fresnel(1,index,ci,ct);
  }
- V raydir=anisotropic?travel(m,k,mode):k;point=point+raydir*offset;
+ V raydir=anisotropic?travel(m,k,mode):k;point=point+raydir*ray_offset(point,half_width);
  float path=0;V principal=v(0,0,0);
  for(int bounce=0;bounce<10;bounce++){
   if(anisotropic)index=wave_index(m,k,mode);
-  Hit hit=intersect<HAS_TOOLS>(planes,np,tools,nt,point,raydir);if(!hit.found)return;
+  Hit hit=intersect<HAS_TOOLS>(planes,np,tools,nt,point,raydir,half_width);if(!hit.found)return;
   path+=hit.t;
   if(m.principal){V w;
    if(anisotropic)w=weights(m,k,mode,index);
@@ -45,7 +44,7 @@ template<bool HAS_TOOLS> __device__ __forceinline__ void trace_one(const float* 
   if(hit.facet<nf&&finishes[hit.facet]!=0){
    Frost event=frosted(index,1,co,(index*index)*(1.0f-co*co),-hit.normal,k,seed,bounce+1);
    if(event.crossed){outdir=event.dir;ct=dot(outdir,hit.normal);xt=1;escaping=true;}
-   else {k=event.dir;raydir=anisotropic?travel(m,k,mode):k;point=next+raydir*offset;continue;}
+   else {k=event.dir;raydir=anisotropic?travel(m,k,mode):k;point=next+raydir*ray_offset(next,half_width);continue;}
   }else if(si<1/index){float st=(index*index)*(1.0f-co*co);if(st<=1){ct=sqrtf(1-st);outdir=norm(k*index+hit.normal*(ct-index*co));xt=fresnel(index,1,co,ct);escaping=true;}}
   if(escaping){
    if(hit.normal.y<-0.05f){out[0]=2;return;}
@@ -53,7 +52,7 @@ template<bool HAS_TOOLS> __device__ __forceinline__ void trace_one(const float* 
    out[0]=4;out[1]=et*xt;out[2]=path;out[3]=principal.x;out[4]=principal.y;out[5]=principal.z;
    out[6]=outdir.x;out[7]=outdir.y;out[8]=outdir.z;out[9]=hit.facet;out[10]=ct;out[11]=bounce;return;
   }
-  k=norm(k-hit.normal*(2*co));raydir=anisotropic?travel(m,k,mode):k;point=next+raydir*offset;
+  k=norm(k-hit.normal*(2*co));raydir=anisotropic?travel(m,k,mode):k;point=next+raydir*ray_offset(next,half_width);
  }
 }
 template<bool HAS_TOOLS> __device__ __forceinline__ void trace_pose_tile(const float* planes,int np,const float* tools,int nt,

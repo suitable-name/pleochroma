@@ -44,6 +44,8 @@ fn best_fit_in(model: &RoughModel, with_mesh: bool, hull: &DesignHull) -> (Singl
     (fit, layout)
 }
 
+/// The guarded stone is also checked against the outer faces of the cube (its reach, not
+/// only its centre).
 #[test]
 fn single_fit_avoids_notch() {
     let hull = box_hull(1, 1.0, 1.0, 1.0);

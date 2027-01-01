@@ -1,0 +1,186 @@
+// The controls of a tilt video job alone: the sweep (axes, angles, overlay) and the format.
+
+import { SpinBox } from "std-widgets.slint";
+import { Theme } from "../../../theme.slint";
+import { JobEditModel } from "../../../models/job_edit.slint";
+import { ChipToggle } from "../../chip_toggle.slint";
+import { ToggleRow } from "../../toggle_switch.slint";
+import { TipBox } from "../../tip_box.slint";
+import { TiltStepField, TiltStepChips } from "../../tilt_step.slint";
+import { EditCaption, EditNote, PillRow } from "../job_edit_controls.slint";
+
+export component JobVideoSweep inherits VerticalLayout {
+    property <[string]> axis_labels: ["0° (length)", "45°", "90° (width)", "135°"];
+
+    function axis_on(index: int) -> bool {
+        return index == 0 ? JobEditModel.axis_0 : (index == 1 ? JobEditModel.axis_1 : (index == 2 ? JobEditModel.axis_2 : JobEditModel.axis_3));
+    }
+    function toggle_axis(index: int) {
+        if index == 0 { JobEditModel.axis_0 = !JobEditModel.axis_0; }
+        else if index == 1 { JobEditModel.axis_1 = !JobEditModel.axis_1; }
+        else if index == 2 { JobEditModel.axis_2 = !JobEditModel.axis_2; }
+        else { JobEditModel.axis_3 = !JobEditModel.axis_3; }
+        JobEditModel.edited();
+    }
+
+    spacing: 14px;
+
+    Rectangle { height: 1px; background: Theme.surface-raised; }
+
+    VerticalLayout {
+        spacing: 6px;
+        EditCaption { text: "Axes"; }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            for label[idx] in root.axis_labels: ChipToggle {
+                text: label;
+                hint: "Include this axis in the video. An existing job's axes keep their stored order; newly ticked axes play after them, in the order 0°, 45°, 90°, 135°.";
+                height: 22px;
+                active: root.axis_on(idx);
+                toggled => { root.toggle_axis(idx); }
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 6px;
+        EditCaption { text: "Angle Range & Step"; }
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: "Start (°)"; font-size: 10px; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+                TipBox {
+                    hint: "The tilt angle the sweep starts at, from -90 to 90 degrees.";
+                    SpinBox {
+                        minimum: -90;
+                        maximum: 90;
+                        accessible-label: "Start Angle in Degrees";
+                        accessible-description: "The tilt angle the sweep starts at, from -90 to 90 degrees.";
+                        value <=> JobEditModel.start_deg;
+                        edited(v) => { JobEditModel.edited(); }
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: "End (°)"; font-size: 10px; color: Theme.text-muted; accessible-role: AccessibleRole.text; }
+                TipBox {
+                    hint: "The tilt angle the sweep ends at, from -90 to 90 degrees.";
+                    SpinBox {
+                        minimum: -90;
+                        maximum: 90;
+                        accessible-label: "End Angle in Degrees";
+                        accessible-description: "The tilt angle the sweep ends at, from -90 to 90 degrees.";
+                        value <=> JobEditModel.end_deg;
+                        edited(v) => { JobEditModel.edited(); }
+                    }
+                }
+            }
+            TiltStepField {
+                text <=> JobEditModel.step_text;
+                held <=> JobEditModel.step_held;
+                edited => { JobEditModel.edited(); }
+            }
+        }
+        TiltStepChips {
+            text <=> JobEditModel.step_text;
+            edited => { JobEditModel.edited(); }
+        }
+        if JobEditModel.frames_text != "": Text {
+            text: JobEditModel.frames_text;
+            font-size: 11px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+
+    VerticalLayout {
+        spacing: 6px;
+        EditCaption { text: "Overlay"; }
+        EditNote { text: "The values written onto every frame. None chosen: no values on the frames."; }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            ChipToggle {
+                text: "Brilliance";
+                hint: "Write the brilliance value on each frame.";
+                height: 22px;
+                active: JobEditModel.overlay_brilliance;
+                accent: Theme.accent-cyan;
+                fill: Theme.tint-cyan;
+                toggled => { JobEditModel.overlay_brilliance = !JobEditModel.overlay_brilliance; JobEditModel.edited(); }
+            }
+            ChipToggle {
+                text: "Windowing";
+                hint: "Write the windowing value on each frame.";
+                height: 22px;
+                active: JobEditModel.overlay_windowing;
+                accent: Theme.accent-amber;
+                fill: Theme.tint-amber;
+                toggled => { JobEditModel.overlay_windowing = !JobEditModel.overlay_windowing; JobEditModel.edited(); }
+            }
+            ChipToggle {
+                text: "Extinction";
+                hint: "Write the extinction value on each frame.";
+                height: 22px;
+                active: JobEditModel.overlay_extinction;
+                accent: Theme.chart-extinction;
+                fill: Theme.tint-red;
+                toggled => { JobEditModel.overlay_extinction = !JobEditModel.overlay_extinction; JobEditModel.edited(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            ChipToggle {
+                text: "Tilt Brilliance";
+                hint: "Write the tilt brilliance score of the whole sweep on each frame.";
+                height: 22px;
+                active: JobEditModel.overlay_tilt_brilliance;
+                accent: Theme.accent-purple;
+                fill: Theme.tint-purple;
+                toggled => { JobEditModel.overlay_tilt_brilliance = !JobEditModel.overlay_tilt_brilliance; JobEditModel.edited(); }
+            }
+            ChipToggle {
+                text: "Angle";
+                hint: "Write the tilt angle on each frame.";
+                height: 22px;
+                active: JobEditModel.overlay_angle;
+                accent: Theme.text-primary;
+                fill: Theme.tint-neutral;
+                toggled => { JobEditModel.overlay_angle = !JobEditModel.overlay_angle; JobEditModel.edited(); }
+            }
+        }
+    }
+}
+
+export component JobVideoFormat inherits VerticalLayout {
+    spacing: 14px;
+
+    VerticalLayout {
+        spacing: 6px;
+        EditCaption { text: "Frame Rate"; }
+        PillRow {
+            labels: ["24 fps", "30 fps", "60 fps"];
+            hints: ["Make the video at 24 frames a second, the look of film.", "Make the video at 30 frames a second.", "Make the video at 60 frames a second, the smoothest."];
+            selected: JobEditModel.fps_index;
+            picked(idx) => {
+                JobEditModel.fps_index = idx;
+                JobEditModel.edited();
+            }
+        }
+    }
+    ToggleRow {
+        text: "Keep PNG Frames After Muxing";
+        hint: "Keep the numbered picture files in the video's folder after the video is made. Off deletes them after an MP4 in full size. After a GIF or a smaller MP4 they stay.";
+        label_color: Theme.text-secondary;
+        checked: JobEditModel.keep_frames;
+        toggled => {
+            JobEditModel.keep_frames = !JobEditModel.keep_frames;
+            JobEditModel.edited();
+        }
+    }
+}

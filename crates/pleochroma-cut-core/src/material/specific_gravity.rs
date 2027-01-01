@@ -105,11 +105,13 @@ pub(super) const SG_TABLE: &[(&str, f64, (f64, f64))] = &[
     // whole species) 2.55-2.63 is wider.
     ("Moonstone", 2.58, (2.56, 2.59)),
     // Gem values, not the pure end-member (HoM pyrope 3.582): WM pyrope average 3.74 (WM range
-    // 3.65-3.84); IGS pyrope page 3.65-3.87.
+    // 3.65-3.84); IGS pyrope page 3.65-3.87. The range is the union of the two cited gem ranges
+    // (lowest low, highest high).
     ("Pyrope Garnet", 3.74, (3.65, 3.87)),
     // Gem value, as the Pyrope row: WM almandine "4.09 - 4.31, Average = 4.19"; IGS almandine
-    // page 3.95-4.30. HoM almandine 4.318 is the measured density of the pure end-member (the
-    // density the tracer's almandine host holds), not of a gem.
+    // page 3.95-4.30. The range is the union of the two, as in the Pyrope row: 3.95 (IGS) to
+    // 4.31 (WM). HoM almandine 4.318 is the measured density of the pure end-member (the
+    // density the tracer's almandine host holds), not of a gem; it lies above the range.
     ("Almandine Garnet", 4.19, (3.95, 4.31)),
     // WM spessartine 4.18; IGS spessartite "gems usually 4.12-4.20" (whole species 3.80-4.25);
     // HoM spessartine 4.190.

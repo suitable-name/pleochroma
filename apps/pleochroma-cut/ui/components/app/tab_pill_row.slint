@@ -1,6 +1,7 @@
 import { Theme } from "../../theme.slint";
+import { CommandModel } from "../../models/commands.slint";
 import { GuideModel } from "../../models/guide.slint";
-import { GuideLockTip } from "../guide_lock.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // One segment of the place switcher: a tab, selected or not. `label` is the accessible name (the
 // visible `text` may be shorter on a narrow window).
@@ -8,6 +9,8 @@ component PlaceSeg inherits Rectangle {
     in property <string> text;
     in property <string> label;
     in property <string> hint;
+    // Why the segment is greyed out; shown instead of `hint`.
+    in property <string> reason;
     in property <bool> selected: false;
     in property <bool> enabled: true;
     // The open tutorial step outlines this segment (a cyan, 2px border).
@@ -19,15 +22,16 @@ component PlaceSeg inherits Rectangle {
     width: seg_text.preferred-width + 2 * root.pad;
     border-radius: 7px;
     opacity: root.enabled ? 1.0 : 0.4;
-    background: root.selected ? Theme.bg-elevated : (seg_touch.has-hover && root.enabled ? Theme.bg-card-hover : transparent);
-    border-width: seg_focus.has-focus || root.highlighted ? 2px : 0px;
-    border-color: seg_focus.has-focus ? Theme.accent-cyan-hover : Theme.accent-cyan;
+    background: root.selected ? Theme.bg-elevated : (press.has_hover ? Theme.bg-card-hover : transparent);
+    border-width: press.held || root.highlighted ? 2px : 0px;
+    border-color: press.held ? Theme.accent-cyan-hover : Theme.accent-cyan;
 
     accessible-role: AccessibleRole.tab;
     accessible-label: root.label != "" ? root.label : root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-item-selectable: true;
     accessible-item-selected: root.selected;
+    accessible-checkable: true;
     accessible-checked: root.selected;
     accessible-enabled: root.enabled;
     accessible-action-default => {
@@ -36,16 +40,6 @@ component PlaceSeg inherits Rectangle {
         }
     }
 
-    seg_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) && root.enabled {
-                root.picked();
-                return accept;
-            }
-            return reject;
-        }
-    }
     seg_text := Text {
         x: (parent.width - self.preferred-width) / 2;
         y: 0px;
@@ -57,12 +51,13 @@ component PlaceSeg inherits Rectangle {
         vertical-alignment: center;
         accessible-role: AccessibleRole.none;
     }
-    seg_touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.picked(); }
+        takes_click: true;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.picked(); }
     }
-    GuideLockTip { locked: !root.enabled; }
 }
 
 // The three places of the design as one segment: Design, Cutting Instructions and Files.
@@ -72,9 +67,9 @@ component PlaceSeg inherits Rectangle {
 // `MainWindow`'s copy immediately; the matching `active_tab_changed` callback is forwarded up
 // separately since Rust hooks it directly on `MainWindow`.
 //
-// While the worked-example guide runs, Cutting Instructions and Files follow
-// `GuideModel.allows_view_tabs()`. The Design segment never locks, so the guide can never strand
-// the user away from the place its steps happen in.
+// The places are commands: while the worked-example guide runs, the command table says whether
+// Cutting Instructions and Files can be opened and why not. The Design segment never locks, so
+// the guide can never strand the user away from the place its steps happen in.
 //
 // It sits at the right end of the design header (`detail_header.slint`), so it has a fixed size and
 // never shrinks: the header's title elides instead.
@@ -89,7 +84,7 @@ export component PlacesSegment inherits Rectangle {
     accessible-label: "Places";
 
     in-out property <int> active_tab: 0;
-    callback active_tab_changed(int);
+    callback active_tab_changed();
     // Set by `app.slint` below 1200px: Cutting Instructions and Files & Downloads drop to
     // "Cutting" and "Files", and the segments' side padding shrinks.
     in property <bool> compact: false;
@@ -103,13 +98,13 @@ export component PlacesSegment inherits Rectangle {
 
     function go_tab(tab: int) {
         root.active_tab = tab;
-        root.active_tab_changed(tab);
+        root.active_tab_changed();
     }
 
     places := HorizontalLayout {
         padding: 2px;
         spacing: 2px;
-        PlaceSeg {
+        design_place := PlaceSeg {
             text: "Design";
             hint: "The stone and its design: look at it, light it and change its tiers.";
             selected: root.place == 0;
@@ -117,21 +112,23 @@ export component PlacesSegment inherits Rectangle {
             pad: root.pad;
             picked => { root.go_tab(0); }
         }
-        PlaceSeg {
+        cutting_place := PlaceSeg {
             text: root.compact ? "Cutting" : "Cutting Instructions";
             label: "Cutting Instructions";
             hint: "The step-by-step cutting instructions for this design.";
             selected: root.place == 1;
-            enabled: GuideModel.allows_view_tabs();
+            enabled: CommandModel.can("view.tab_cutting");
+            reason: CommandModel.why_not("view.tab_cutting");
             pad: root.pad;
             picked => { root.go_tab(1); }
         }
-        PlaceSeg {
+        files_place := PlaceSeg {
             text: root.compact ? "Files" : "Files & Downloads";
             label: "Files & Downloads";
             hint: "The files attached to this design, and the files you can make from it.";
             selected: root.place == 2;
-            enabled: GuideModel.allows_view_tabs();
+            enabled: CommandModel.can("view.tab_files");
+            reason: CommandModel.why_not("view.tab_files");
             pad: root.pad;
             picked => { root.go_tab(2); }
         }

@@ -19,14 +19,17 @@ use crate::model::preview::{PreviewMaterialSource, PreviewMaterialState};
 /// (`diagram_previews` without the material size and source, `diagram_tilt_curves` with its
 /// fingerprint), each holding a row per design stored under the fingerprint `fp`. Closed, so
 /// the next `Database::new` runs every migration, this one included.
-fn seed_pre_provenance_db(label: &str) -> std::path::PathBuf {
+///
+/// The designs state a refractive index: without one the open drops the cached results of
+/// an index pick as stand-ins, which is another step than the one tested here.
+fn seed_pre_provenance_db(label: &str) -> super::fixtures::TempDbPath {
     let path = temp_db_path(label);
     seed_pre_migration_db(
         &path,
         &[
-            ("native", "local://native.asc", None, None, None, None, None),
-            ("psdd", "local://psdd.asc", None, None, None, None, None),
-            ("plain", "local://plain.asc", None, None, None, None, None),
+            ("native", "local://native.asc", Some("1.54"), None, None, None, None),
+            ("psdd", "local://psdd.asc", Some("1.54"), None, None, None, None),
+            ("plain", "local://plain.asc", Some("1.54"), None, None, None, None),
         ],
     );
     let conn = Connection::open(&path).unwrap();
@@ -123,6 +126,8 @@ fn assert_columns_before_the_blobs(db: &Database) {
     }
 }
 
+/// The old-shape database is written by hand (not by `Database::new`), and migrating it
+/// adds the provenance columns and keeps every row.
 #[test]
 fn a_database_without_the_provenance_columns_gains_them_and_keeps_every_row() {
     let path = seed_pre_provenance_db("provenance_gains_columns");
@@ -146,7 +151,6 @@ fn a_database_without_the_provenance_columns_gains_them_and_keeps_every_row() {
     }
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 /// Older fingerprints ignored the material and size, which only a native design file can
@@ -168,6 +172,19 @@ fn designs_with_a_design_file_are_marked_outdated_once_and_the_others_are_not() 
         db.entry_ids_missing_previews(|_| "fp".to_string()).unwrap(),
         vec![1, 2]
     );
+    // The migration leaves every row without a figure model, which lists it whatever its
+    // fingerprint; with the model set, the fingerprints alone decide.
+    assert_eq!(
+        db.entry_ids_missing_tilt_curves_with(|_, _| "fp".to_string())
+            .unwrap(),
+        vec![1, 2, 3]
+    );
+    db.conn
+        .execute(
+            "UPDATE diagram_tilt_curves SET figure_model = ?1",
+            [crate::model::tilt_curves::TILT_FIGURE_MODEL],
+        )
+        .unwrap();
     assert_eq!(
         db.entry_ids_missing_tilt_curves_with(|_, _| "fp".to_string())
             .unwrap(),
@@ -193,7 +210,6 @@ fn designs_with_a_design_file_are_marked_outdated_once_and_the_others_are_not() 
     assert_columns_before_the_blobs(&db);
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]

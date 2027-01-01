@@ -2,25 +2,22 @@
 //! Second Axis of a biaxial stone, the material's own default orientation, and the orientation
 //! the stone renders with (what Cutting Mode tells the cutter).
 //!
-//! The rules are the desktop's (`pleochroma_cut_core::crystal_axis`): the design's own setting
-//! beats the material's default, which beats the material's built-in axis. Every edit here is
-//! one undoable `Edit::SetRenderEffects`, like the sliders.
+//! The design's own setting beats the material's default, which beats the material's built-in
+//! axis. What an edit sets and why it is refused are `pleochroma_editor::crystal_axis`, shared
+//! with the desktop and the browser; this module maps the phone's buttons onto it. Every edit
+//! here is one undoable `Edit::SetRenderEffects`, like the sliders.
 
-use glam::DVec3;
-use pleochroma::{
-    geometry::stone_metrics::{caliper_frame, measure_solid_with_vertices},
-    optics::materials::{GemMaterial, OpticalCharacter},
-};
+use pleochroma::optics::materials::OpticalCharacter;
 use pleochroma_cut_core::{
-    AxisPreset, CrystalOrientation, color_presets,
-    crystal_axis::orientation_sentence_for_character, optic_axis_angle_deg, stone_orientation,
-    width_azimuth_deg,
+    AxisPreset, CrystalOrientation, crystal_axis::orientation_sentence_for_character,
+    optic_axis_angle_deg, stone_orientation,
+};
+use pleochroma_editor::{
+    crystal_axis::{self, AxisEditError, has_crystal_axis},
+    stone_orientation::width_azimuth_deg_of_planes,
 };
 
-use super::{
-    materials::resolved_gem,
-    stone::{round6, update_effects},
-};
+use super::{materials::resolved_gem, stone::update_effects};
 use crate::app_state::AppState;
 
 /// One button of the Crystal Axis presets.
@@ -34,11 +31,6 @@ pub struct AxisPresetRow {
 
 /// The number of geometry presets; color-named presets follow them.
 const GEOMETRY_PRESETS: usize = AxisPreset::ALL.len();
-
-/// Whether `gem` has a crystal axis to orient (an isotropic material has none).
-pub(super) fn has_axis(gem: &GemMaterial) -> bool {
-    gem.optical_character != OpticalCharacter::Isotropic
-}
 
 /// The default orientation the design's material brings: a custom material's stored tilt and
 /// azimuth (and its Second Axis, when it has one).
@@ -78,7 +70,7 @@ pub fn axis_optic_angle_deg(state: &AppState) -> Option<f64> {
 /// no axis to describe).
 #[must_use]
 pub fn effective_orientation(state: &AppState) -> Option<CrystalOrientation> {
-    if resolved_gem(state).is_some_and(|gem| !has_axis(&gem)) {
+    if resolved_gem(state).is_some_and(|gem| !has_crystal_axis(&gem)) {
         return None;
     }
     stone_orientation(
@@ -112,39 +104,25 @@ fn design_width_azimuth_deg(state: &AppState) -> Option<f64> {
     let planes = state
         .solve
         .current_planes(state.session.current_generation())?;
-    let converted: Vec<(DVec3, f64)> = planes
-        .iter()
-        .map(|plane| {
-            (
-                DVec3::new(
-                    f64::from(plane.normal[0]),
-                    f64::from(plane.normal[1]),
-                    f64::from(plane.normal[2]),
-                ),
-                -f64::from(plane.d),
-            )
-        })
-        .collect();
-    let (_, vertices) = measure_solid_with_vertices(&converted)?;
-    let outline: Vec<(f64, f64)> = vertices.iter().map(|v| (v.x, v.z)).collect();
-    width_azimuth_deg(caliper_frame(&outline)?.width_dir)
+    width_azimuth_deg_of_planes(planes)
 }
 
 /// The preset buttons of the design's material: the three geometry presets, then the color-named
 /// presets of a trichroic material (Tanzanite, Alexandrite, Andalusite).
 ///
 /// Empty for an isotropic material. The color presets are worked out from the material's
-/// absorption, so ask only when the material changed.
+/// absorption and kept by the document until the material changes.
 #[must_use]
 pub fn axis_preset_rows(state: &AppState) -> Vec<AxisPresetRow> {
-    let Some(gem) = resolved_gem(state).filter(has_axis) else {
+    let Some(gem) = resolved_gem(state).filter(has_crystal_axis) else {
         return Vec::new();
     };
     let geometry = AxisPreset::ALL.into_iter().map(|preset| AxisPresetRow {
         label: preset.label().to_owned(),
         hint: preset.hint().to_owned(),
     });
-    let colors = color_presets(&gem).into_iter().map(|preset| AxisPresetRow {
+    let presets = state.document.color_presets.presets(&gem);
+    let colors = presets.iter().map(|preset| AxisPresetRow {
         label: preset.id.label().to_owned(),
         hint: format!(
             "Sets the crystal axis and the second axis for {}.",
@@ -162,35 +140,21 @@ pub fn axis_preset_rows(state: &AppState) -> Vec<AxisPresetRow> {
 /// A sentence when there is no such preset, the material has no crystal axis, or the design
 /// has to be solved before the width direction is known.
 pub fn apply_axis_preset(state: &mut AppState, index: usize) -> Result<bool, String> {
-    let Some(gem) = resolved_gem(state).filter(has_axis) else {
-        return Err("This material has no crystal axis to orient.".to_owned());
-    };
-    let (tilt, azimuth, second) = if let Some(preset) = AxisPreset::ALL.get(index) {
+    let refused = |error: AxisEditError| error.message().to_owned();
+    let gem = resolved_gem(state)
+        .filter(has_crystal_axis)
+        .ok_or_else(|| refused(AxisEditError::NoAxis))?;
+    let effects = state.session.design.render_effects;
+    let next = if let Some(&preset) = AxisPreset::ALL.get(index) {
         let width = design_width_azimuth_deg(state);
-        let (tilt, azimuth) = preset.angles(width).ok_or_else(|| {
-            "Solve the design first: the width of the stone is not known yet.".to_owned()
-        })?;
-        (tilt, azimuth, None)
+        crystal_axis::with_geometry_preset(&effects, &gem, preset, width)
     } else {
-        let preset = color_presets(&gem)
-            .into_iter()
-            .nth(index.saturating_sub(GEOMETRY_PRESETS))
-            .ok_or_else(|| "That orientation is not available for this material.".to_owned())?;
-        (
-            preset.orientation.axis.tilt_deg(),
-            preset.orientation.axis.azimuth_deg(),
-            preset.orientation.second_turn_deg,
-        )
-    };
-    update_effects(state, |effects| {
-        effects.c_axis_override_enabled = true;
-        effects.c_axis_tilt_deg = round6(tilt);
-        effects.c_axis_azimuth_deg = round6(azimuth);
-        // A geometry preset leaves the Second Axis as it is; a color-named one sets it.
-        if second.is_some() {
-            effects.c_axis_second_azimuth_deg = second.map(round6);
-        }
-    })
+        let presets = state.document.color_presets.presets(&gem);
+        let color = index.saturating_sub(GEOMETRY_PRESETS);
+        crystal_axis::with_color_preset_from(&effects, &gem, &presets, color)
+    }
+    .map_err(refused)?;
+    update_effects(state, |effects| *effects = next)
 }
 
 /// "As Material": switches the design's own Crystal Axis off, so the stone keeps its material's
@@ -200,7 +164,9 @@ pub fn apply_axis_preset(state: &mut AppState, index: usize) -> Result<bool, Str
 ///
 /// The editor's refusal as a sentence.
 pub fn use_material_axis(state: &mut AppState) -> Result<bool, String> {
-    update_effects(state, |effects| effects.c_axis_override_enabled = false)
+    update_effects(state, |effects| {
+        *effects = crystal_axis::as_material(effects);
+    })
 }
 
 /// Sets or clears the Second Axis of a biaxial stone: `turn_deg` (clamped to a half turn)
@@ -208,14 +174,15 @@ pub fn use_material_axis(state: &mut AppState) -> Result<bool, String> {
 ///
 /// # Errors
 ///
-/// The editor's refusal as a sentence.
+/// The editor's refusal as a sentence: no material with a Second Axis, or the editor's own.
 pub fn set_second_axis(state: &mut AppState, on: bool, turn_deg: f32) -> Result<bool, String> {
-    let turn = if turn_deg.is_finite() {
-        turn_deg.clamp(0.0, 180.0)
-    } else {
-        0.0
-    };
-    update_effects(state, |effects| {
-        effects.c_axis_second_azimuth_deg = on.then(|| round6(f64::from(turn)));
-    })
+    let refused = |error: AxisEditError| error.message().to_owned();
+    let gem = resolved_gem(state).ok_or_else(|| refused(AxisEditError::NoAxis))?;
+    let next = crystal_axis::with_second_axis(
+        &state.session.design.render_effects,
+        &gem,
+        on.then(|| f64::from(turn_deg)),
+    )
+    .map_err(refused)?;
+    update_effects(state, |effects| *effects = next)
 }

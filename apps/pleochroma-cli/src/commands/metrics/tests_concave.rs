@@ -17,34 +17,16 @@ fn measured_of(design: &Design, tilt: bool) -> Measured {
         .expect("scoring");
     let analysis = analyze(design);
     let solved = analysis.require_stone(design).expect("a usable stone");
-    measure(
-        design,
-        &analysis,
-        solved,
-        &scoring,
-        CANONICAL_LIGHTING_PRESET,
-        tilt,
-        false,
-    )
-    .expect("measures")
+    measure(design, &analysis, solved, &scoring, tilt, false).expect("measures")
 }
 
-/// Measures `design` under refractive index 1.76 with the Blue-share grid.
+/// Measures `design` under refractive index 1.76 with the lightness grid.
 fn measured_with_grid(design: &Design) -> Measured {
     let scoring = resolve_scoring(design, &Catalogue::default(), Some(&MaterialArg::Ri(1.76)))
         .expect("scoring");
     let analysis = analyze(design);
     let solved = analysis.require_stone(design).expect("a usable stone");
-    measure(
-        design,
-        &analysis,
-        solved,
-        &scoring,
-        CANONICAL_LIGHTING_PRESET,
-        false,
-        true,
-    )
-    .expect("measures")
+    measure(design, &analysis, solved, &scoring, false, true).expect("measures")
 }
 
 /// The five table-up figures as exact bits.
@@ -73,21 +55,18 @@ fn a_flat_design_is_measured_on_exactly_its_planes() {
     let gem = scoring.sized_gem(&design, &planes);
     let environment =
         CANONICAL_LIGHTING_PRESET.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
-    let direct = evaluate_gem_optical_metrics(&planes, &gem, 0.0, TABLE_UP_PITCH, environment);
+    let direct = evaluate_gem_optical_metrics(&planes, &gem, 0.0, FACE_UP_PITCH, environment);
     assert_eq!(table_bits(&measured.table_up), table_bits(&direct));
     assert_eq!(
         measured.table_up.aset, direct.aset,
         "Contrast and the zone shares are the planes-only figures too"
     );
-    let axes = evaluate_all_axes_profiles_geom_threaded(
-        StoneGeometry::planes_only(&planes),
-        &gem,
-        environment,
-        None,
-    );
+    let axes =
+        evaluate_all_axes_profiles_geom_threaded(StoneGeometry::planes_only(&planes), &gem, None);
     // At the default range the tilt averages are the all-tilts mean, as the scoring tools read it.
     let tilt = pleochroma_editor::metric_deltas::average_axis_profiles(&axes);
-    assert_eq!(measured.tilt, Some(tilt));
+    assert!(tilt.is_some(), "a traced stone has a tilt average");
+    assert_eq!(measured.tilt, tilt);
     assert_eq!(measured.tilt_range_deg, 90);
 
     let flat = measure_solid(&design.planes_from_solved(solved)).expect("measures");
@@ -131,7 +110,7 @@ fn a_concave_design_is_measured_with_its_tools() {
         },
         &gem,
         0.0,
-        TABLE_UP_PITCH,
+        FACE_UP_PITCH,
         environment,
     );
     assert_eq!(table_bits(&measured.table_up), table_bits(&carved));
@@ -178,7 +157,7 @@ fn the_zone_shares_and_the_grid_see_the_concave_tools() {
     assert_ne!(carved_aset, shell_aset, "the tools change the zones");
     let grid = carved.aset_grid.expect("the grid was asked for");
     assert_eq!(
-        pattern_contrast(&grid.blue).to_bits(),
+        grid.contrast().to_bits(),
         carved_aset.contrast.to_bits(),
         "the grid is what Contrast is computed from"
     );

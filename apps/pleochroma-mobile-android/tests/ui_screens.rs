@@ -13,6 +13,9 @@
 //!
 //! Arguments that do not start with `-` select shots by name substring.
 //!
+//! With `PLEOCHROMA_SCREENS_LOOK=1` the run takes the pictures of the `look` module instead,
+//! surfaces to look at by eye, into `work/screens/phone`.
+//!
 //! Environment variables:
 //!
 //! - `PLEOCHROMA_SCREENS_OUT`: the output folder (default `<manifest>/../../assets/mobile`).
@@ -46,6 +49,8 @@
 //! starts a virtual X display of its own (`Xvfb`, on the first free number from `:99`), opens
 //! every preview on it and stops it at the end. Without `Xvfb` installed the run stops at once
 //! and says so (Gentoo: `x11-base/xorg-server` with the `xvfb` USE flag).
+
+mod look;
 
 use std::{
     fmt::Write as _,
@@ -486,6 +491,9 @@ struct Outcome {
 }
 
 fn main() -> ExitCode {
+    if let Ok(name) = std::env::var(look::ENV_SHOT) {
+        return look::child(&name);
+    }
     let filters: Vec<String> = std::env::args()
         .skip(1)
         .filter(|arg| !arg.starts_with('-'))
@@ -494,14 +502,22 @@ fn main() -> ExitCode {
         .iter()
         .filter(|shot| filters.is_empty() || filters.iter().any(|f| shot.name.contains(f.as_str())))
         .collect();
-    if selected.is_empty() {
+    if selected.is_empty() && !look::wanted() {
         eprintln!("ui-screens-mobile: no shot matches {filters:?}");
         return ExitCode::FAILURE;
     }
 
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let out = std::env::var_os("PLEOCHROMA_SCREENS_OUT")
-        .map_or_else(|| manifest.join("../../assets/mobile"), PathBuf::from);
+    let out = std::env::var_os("PLEOCHROMA_SCREENS_OUT").map_or_else(
+        || {
+            manifest.join(if look::wanted() {
+                "../../work/screens/phone"
+            } else {
+                "../../assets/mobile"
+            })
+        },
+        PathBuf::from,
+    );
     let scratch = manifest.join("../../target/ui-screens-mobile");
     let seconds = std::env::var("PLEOCHROMA_SCREENS_TIMEOUT")
         .ok()
@@ -547,6 +563,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if look::wanted() {
+        return look::take_all(&filters, &config);
+    }
+
     let mut outcomes = Vec::new();
     for shot in selected {
         let result = take(shot, &config);
@@ -586,7 +606,7 @@ fn take(shot: &Shot, config: &Config) -> Result<(u32, u32), String> {
         let folder = data.join("files").join("library");
         fs::create_dir_all(&folder)
             .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
-        fs::copy(library, folder.join("facet_diagrams.sqlite"))
+        pleochroma_vault::test_designs::snapshot_library(library, &folder.join("facet_diagrams.sqlite"))
             .map_err(|e| format!("cannot copy the library {}: {e}", library.display()))?;
     }
     let raw = config.scratch.join(format!("{}.png", shot.name));

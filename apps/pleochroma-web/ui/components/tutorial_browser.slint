@@ -192,7 +192,7 @@ export component TutorialBrowser inherits Rectangle {
 
     // Wraps the card so Escape closes the browser wherever the focus is inside it. Anything
     // else the search box does not take is left alone, so Tab still moves between controls.
-    FocusScope {
+    card_keys := FocusScope {
         width: min(600px, root.width - 24px);
         height: min(620px, root.height - 24px);
         x: (root.width - self.width) / 2;

@@ -55,6 +55,14 @@ pub struct PreviewConfig {
     pub height: u32,
 }
 
+/// The largest [`StreamConfig::cadence_ms`] a client offers its user.
+///
+/// It is the desktop dialog's upper
+/// bound. A worker's emitter ticks at every cadence up to it (its heartbeat covers the gap, see
+/// the worker's `HEARTBEAT_INTERVAL`), and its regression test runs at this value, so a value the
+/// dialog offers can never be one that does not tick.
+pub const MAX_STREAM_CADENCE_MS: u32 = 5000;
+
 /// Per-request streaming configuration on a [`RenderRequest`].
 ///
 /// Lets each viewer pick its own cadence, and whether to deliver progressively at all, for
@@ -154,7 +162,7 @@ mod tests {
     }
 
     /// A custom material's dispersion curve is part of the `GemMaterial` the scene carries, so a
-    /// remote worker traces the colour play the cutter set, not a built-in's. Every model
+    /// remote worker traces the color play the cutter set, not a built-in's. Every model
     /// (Sellmeier with one or three terms, Cauchy) must survive the wire exactly.
     #[test]
     fn render_request_carries_a_custom_materials_dispersion_model() {

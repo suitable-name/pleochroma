@@ -23,11 +23,8 @@ export component LiveComputePicker inherits VerticalLayout {
     // The merged live transfer, by its index (`RemoteWorkerModel.endpoint.transfer_mode_index`
     // carries the same number): 0 progressive full data, 1 full data when finished, 2 finished
     // pictures.
-    property <string> transfer_name: SettingsModel.live_transfer_index == 2
-        ? "Final picture (finished, denoised frames)"
-        : (SettingsModel.live_transfer_index == 1 ? "Full data, sent when finished" : "Full data, progressive");
+    property <string> transfer_name: RemoteWorkerModel.live_transfer_names[SettingsModel.live_transfer_index];
     property <bool> configured: RemoteWorkerModel.availability.configured;
-    property <string> not_ready: "Needs a remote worker. " + RemoteWorkerModel.availability_reason;
 
     spacing: 6px;
 
@@ -37,10 +34,10 @@ export component LiveComputePicker inherits VerticalLayout {
         dot: root.configured ? Theme.accent-emerald : Theme.text-disabled;
         detail: root.configured
             ? "Set up: " + (SettingsModel.live_compute_target_index == 0 ? "not used for the live view" : "shares the live view")
-            : (RemoteWorkerModel.availability_reason == "" ? "None set up: add a machine" : RemoteWorkerModel.availability_reason);
-        action: root.configured ? "Settings…" : "Set Up…";
+            : "No coordinator is set up";
+        action: root.configured ? "Settings..." : "Set Up...";
         action_label: "Open Remote Settings...";
-        action_hint: "Open the Remote Coordinator dialog (File > Remote Rendering...), where the remote machine is set up and the live transfer is chosen.";
+        action_hint: "Open the Remote Coordinator dialog (File > Remote Rendering...), where the coordinator is set up and the live transfer is chosen.";
         action_clicked => { RemoteWorkerModel.open_dialog(); }
     }
 
@@ -51,7 +48,7 @@ export component LiveComputePicker inherits VerticalLayout {
             label_width: 200px;
             text: "Live view runs on";
             full: "Live Compute";
-            hint: "Live Compute: which computer traces the settled picture in the Design view. Local Only uses this computer,\nRemote Only hands the picture to the remote worker, and Local + Remote uses both.";
+            hint: "Live Compute: which computer traces the settled picture in the Design place. Local Only uses this computer,\nRemote Only hands the picture to the coordinator, and Local + Remote uses both.";
         }
         KitSegmentBar {
             HorizontalLayout {
@@ -77,7 +74,8 @@ export component LiveComputePicker inherits VerticalLayout {
                         x: 0px;
                         width: parent.width;
                         text: "Remote Only";
-                        hint: root.configured ? "Hand the whole live picture to the remote worker." : root.not_ready;
+                        hint: "Hand the whole live picture to the coordinator.";
+                        reason: RemoteWorkerModel.availability_reason;
                         enabled: root.configured;
                         on: SettingsModel.live_compute_target_index == 1;
                         picked => {
@@ -92,7 +90,8 @@ export component LiveComputePicker inherits VerticalLayout {
                         x: 0px;
                         width: parent.width;
                         text: "Local + Remote";
-                        hint: root.configured ? "Trace the live picture on this computer and on the remote worker together." : root.not_ready;
+                        hint: "Trace the live picture on this computer and on the coordinator together.";
+                        reason: RemoteWorkerModel.availability_reason;
                         enabled: root.configured;
                         on: SettingsModel.live_compute_target_index == 2;
                         picked => {
@@ -112,7 +111,7 @@ export component LiveComputePicker inherits VerticalLayout {
         spacing: 10px;
         KitRowName {
             text: "Live Transfer";
-            hint: "Live Transfer: how the remote worker sends its share back while you look at the stone. Progressive shows the picture improving;\nFull Data When Finished waits for the result; Final Picture sends only finished, denoised frames, so your own\ntracing pauses after the handoff. Change it in the Remote Coordinator dialog (File > Remote Rendering...).";
+            hint: "Live Transfer: how the coordinator sends its share back while you look at the stone. Progressive (Full Data) shows the picture improving;\nFull Data, When Finished waits for the result; Final Picture (Denoised) sends only finished, denoised frames, so your own\ncomputer pauses after the handoff. Change it in the Remote Coordinator dialog (File > Remote Rendering...).";
         }
         Text {
             horizontal-stretch: 1;

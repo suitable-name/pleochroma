@@ -4,24 +4,11 @@
 
 use crate::settings::{ExportTransfer, WorkerSettings};
 
-/// Smallest allowed export width or height in pixels. The maxima below stop an accidental
-/// huge value from locking up the machine.
-pub const MIN_EXPORT_DIM: u32 = 16;
-/// Largest allowed export width or height in pixels.
-pub const MAX_EXPORT_DIM: u32 = 8192;
-/// Smallest allowed export samples per pixel.
-pub const MIN_EXPORT_SPP: u32 = 1;
+pub use crate::settings::model::{MAX_EXPORT_BOUNCES, MIN_EXPORT_BOUNCES};
+#[cfg(test)]
+pub use crate::settings::model::{MAX_EXPORT_DIM, MIN_EXPORT_DIM};
 /// Generous on purpose: the cap only stops a typo such as an extra zero.
 pub const MAX_EXPORT_SPP: u32 = 32768;
-
-/// Bounds for the export's max-bounce cap.
-///
-/// The ladder in `export_dialog.slint` is 4/8/12/24/64/128. 128 is the ceiling because
-/// `bounce_cost.rs` found no further image change beyond it. The values are checked even though the
-/// dialog sends only ladder rungs.
-pub const MIN_EXPORT_BOUNCES: u32 = 1;
-/// Largest allowed export bounce count.
-pub const MAX_EXPORT_BOUNCES: u32 = 128;
 
 /// User-chosen parameters of one export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +25,17 @@ pub struct ExportParams {
     pub max_bounces: u32,
 }
 
+/// What this computer traces of an export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPart {
+    /// Nothing: the coordinator does all of it.
+    Nothing,
+    /// Samples of its own, merged here with the coordinator's or alone.
+    Samples,
+    /// A share of a finished picture, uploaded to the coordinator.
+    Share,
+}
+
 /// Which engines an export uses: the "Compute" pill of the export dialog, matching
 /// `export_dialog.slint`'s `compute_target` (0/1/2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +47,24 @@ pub enum ComputeTarget {
 }
 
 impl ComputeTarget {
+    /// What this computer traces when the result travels as `transfer` and the switch
+    /// "this machine renders a share of final pictures" is `contribute_local`. It is the plan:
+    /// an export that falls back to full data under `Both` traces samples here.
+    #[must_use]
+    pub const fn local_part(self, transfer: ExportTransfer, contribute_local: bool) -> LocalPart {
+        match (self, transfer) {
+            (Self::RemoteOnly, _) => LocalPart::Nothing,
+            (Self::LocalOnly, _) | (Self::Both, ExportTransfer::FullData) => LocalPart::Samples,
+            (Self::Both, ExportTransfer::FinalPicture) => {
+                if contribute_local {
+                    LocalPart::Share
+                } else {
+                    LocalPart::Nothing
+                }
+            }
+        }
+    }
+
     /// Whether the export suspends the live viewport. `RemoteOnly` uses no local CPU, GPU or
     /// probe, so the viewport keeps tracing; `LocalOnly` and `Both` share the hardware and
     /// pause it.
@@ -60,7 +76,7 @@ impl ComputeTarget {
     /// Whether a remote lane could take part: `RemoteOnly` always (it traces nothing here),
     /// `Both` only when a worker is configured (without one it renders locally), `LocalOnly`
     /// never.
-    #[cfg(feature = "adaptive-sampling")]
+    #[cfg(any(test, feature = "adaptive-sampling"))]
     #[must_use]
     pub const fn uses_remote(self, worker_configured: bool) -> bool {
         match self {
@@ -85,7 +101,7 @@ pub struct RemoteSelection {
     /// Whether this machine's idle CPU and GPU trace a share of a final-picture export
     /// alongside the remote (`AppSettings::contribute_to_final_picture`). Matters only for
     /// [`ExportTransfer::FinalPicture`] with [`ComputeTarget::Both`]; see
-    /// `worker::final_picture::contribution_allowed`.
+    /// [`ComputeTarget::local_part`].
     pub contribute_local: bool,
 }
 
@@ -122,18 +138,8 @@ pub fn validate_export_params(
     let samples_per_pixel = samples_per_pixel.cast_unsigned();
     let max_bounces = max_bounces.cast_unsigned();
 
-    if width < MIN_EXPORT_DIM || height < MIN_EXPORT_DIM {
-        return Err(format!(
-            "Minimum export size is {MIN_EXPORT_DIM}x{MIN_EXPORT_DIM} px."
-        ));
-    }
-    if width > MAX_EXPORT_DIM || height > MAX_EXPORT_DIM {
-        return Err(format!(
-            "Maximum export size is {MAX_EXPORT_DIM}x{MAX_EXPORT_DIM} px (requested {width}x{height})."
-        ));
-    }
-    if samples_per_pixel < MIN_EXPORT_SPP {
-        return Err("Sample count must be at least 1.".to_string());
+    if let Some(problem) = crate::settings::model::output_size_problem(width, height, false) {
+        return Err(problem);
     }
     if samples_per_pixel > MAX_EXPORT_SPP {
         return Err(format!(
@@ -158,6 +164,34 @@ pub fn validate_export_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_both_with_the_switch_on_contributes_a_share() {
+        use ComputeTarget::{Both, LocalOnly, RemoteOnly};
+        use ExportTransfer::{FinalPicture, FullData};
+
+        let rows = [
+            (LocalOnly, FullData, false, LocalPart::Samples),
+            (LocalOnly, FullData, true, LocalPart::Samples),
+            (LocalOnly, FinalPicture, false, LocalPart::Samples),
+            (LocalOnly, FinalPicture, true, LocalPart::Samples),
+            (RemoteOnly, FullData, false, LocalPart::Nothing),
+            (RemoteOnly, FullData, true, LocalPart::Nothing),
+            (RemoteOnly, FinalPicture, false, LocalPart::Nothing),
+            (RemoteOnly, FinalPicture, true, LocalPart::Nothing),
+            (Both, FullData, false, LocalPart::Samples),
+            (Both, FullData, true, LocalPart::Samples),
+            (Both, FinalPicture, false, LocalPart::Nothing),
+            (Both, FinalPicture, true, LocalPart::Share),
+        ];
+        for (target, transfer, contribute_local, expected) in rows {
+            assert_eq!(
+                target.local_part(transfer, contribute_local),
+                expected,
+                "{target:?} {transfer:?} {contribute_local}"
+            );
+        }
+    }
 
     #[test]
     fn validate_export_params_rejects_zero_and_negative() {
@@ -227,7 +261,7 @@ mod tests {
             validate_export_params(
                 MIN_EXPORT_DIM.cast_signed(),
                 MIN_EXPORT_DIM.cast_signed(),
-                MIN_EXPORT_SPP.cast_signed(),
+                1,
                 MIN_EXPORT_BOUNCES.cast_signed(),
             )
             .is_ok()

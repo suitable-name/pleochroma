@@ -4,9 +4,9 @@
 //! connects once and holds that connection open across many requests.
 //!
 //! Unlike [`crate::bridge::remote::remote_render`], the library protocol is plain
-//! request/response, not streamed -- no poll-loop/timeout-read machinery needed. Both
-//! forms here reuse [`crate::bridge::remote::remote_render::connect_and_handshake`] for the
-//! mutual-TLS connect+`HELLO`/`WELCOME` rather than duplicating it.
+//! request/response, not streamed: a reply is read with one budget that follows the bytes
+//! received (`reply_reader`). Both forms here reuse the dial and `HELLO`/`WELCOME`
+//! of [`crate::bridge::remote::remote_render`] rather than duplicating it.
 //!
 //! # One-shot vs. one held session
 //!
@@ -27,27 +27,26 @@
 //! via `Weak::upgrade_in_event_loop`.
 
 use crate::{
-    bridge::remote::remote_render::{RemoteError, RemoteStream, connect_and_handshake},
+    bridge::{
+        library::reply_reader::{Limits, ReadWait, ReplyReader},
+        remote::remote_render::{
+            RemoteError, RemoteStream, connect_and_handshake, connect_interruptible,
+        },
+    },
     settings::WorkerSettings,
 };
+use pleochroma_library_mirror::MirrorHandle;
 use pleochroma_net::{
     client::{self, ClientError, ConnectionInfo},
+    framing::FramingError,
     library::{LibraryRequest, LibraryResponse},
-    messages,
+    messages::{self, NetError},
 };
 use std::{
     io::{Read, Write},
     sync::{Mutex, PoisonError},
-    time::Duration,
+    time::Instant,
 };
-
-/// A read timeout applied to every [`RemoteStream`] this module holds, set once right
-/// after [`connect_and_handshake`] returns (see [`connect_checked`]). Without it, a
-/// worker that accepted the request and then stopped responding would block
-/// [`send_and_read`] forever. Longer than the stream's `LIVENESS_TIMEOUT` (see
-/// `bridge::remote::remote_render::connection`): a library reply is one large message, not a
-/// stream of ticks.
-const LIBRARY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Everything that can go wrong making one library request against a remote worker.
 #[derive(Debug)]
@@ -64,18 +63,18 @@ pub enum LibraryClientError {
     /// The worker replied [`LibraryResponse::Error`] -- a request-level failure it
     /// could still form a normal reply for. Carries the worker's message.
     WorkerError(String),
+    /// The caller cancelled while the request ran.
+    Cancelled,
 }
 
 impl std::fmt::Display for LibraryClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Connect(e) => write!(f, "{e}"),
-            Self::NoLibraryCapacity => write!(
-                f,
-                "this remote does not serve a design library -- it was started without a library database"
-            ),
+            Self::NoLibraryCapacity => f.write_str("the coordinator shares no design library"),
             Self::Client(e) => write!(f, "{e}"),
             Self::WorkerError(msg) => write!(f, "{msg}"),
+            Self::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -115,17 +114,25 @@ pub fn probe(worker: &WorkerSettings) -> Result<ConnectionInfo, LibraryClientErr
 /// both [`request`]'s one-shot connect and [`LibrarySession`]'s (re)connect step. Unlike
 /// [`probe`], the `Welcome` itself is discarded once checked: neither caller needs
 /// anything from it beyond the capability bit.
-fn connect_checked(worker: &WorkerSettings) -> Result<RemoteStream, LibraryClientError> {
-    let (stream, welcome) = connect_and_handshake(worker).map_err(LibraryClientError::Connect)?;
+///
+/// The dial asks `cancelled` while it waits; a dial that was cancelled is
+/// [`LibraryClientError::Cancelled`], whatever it failed with.
+fn connect_checked(
+    worker: &WorkerSettings,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<RemoteStream, LibraryClientError> {
+    let (stream, welcome) = connect_interruptible(worker, || !cancelled(), &|_| {}).map_err(
+        |error| {
+            if cancelled() {
+                LibraryClientError::Cancelled
+            } else {
+                LibraryClientError::Connect(error)
+            }
+        },
+    )?;
     if !welcome.library {
         return Err(LibraryClientError::NoLibraryCapacity);
     }
-    // `connect_and_handshake` leaves no read timeout set past its own handshake --
-    // `LIBRARY_READ_TIMEOUT` bounds every request/reply read for the life of this stream.
-    stream
-        .sock
-        .set_read_timeout(Some(LIBRARY_READ_TIMEOUT))
-        .map_err(|e| LibraryClientError::Connect(RemoteError::Io(e)))?;
     Ok(stream)
 }
 
@@ -145,8 +152,12 @@ pub fn request(
     worker: &WorkerSettings,
     req: &LibraryRequest,
 ) -> Result<LibraryResponse, LibraryClientError> {
-    let mut stream = connect_checked(worker)?;
-    send_and_read(&mut stream, req)
+    let mut stream = connect_checked(worker, &|| false)?;
+    let limits = Limits {
+        now: &Instant::now,
+        cancelled: &|| false,
+    };
+    send_and_read(&mut stream, req, limits)
 }
 
 /// Writes `req` and reads back exactly one reply, over any `Read + Write`.
@@ -154,28 +165,52 @@ pub fn request(
 /// Generic rather than tied to [`RemoteStream`] specifically so
 /// [`request_with_reconnect`]'s retry decision is unit-testable against an in-memory
 /// duplex buffer standing in for a dropped connection, with no live socket.
-fn send_and_read<S: Read + Write>(
+fn send_and_read<S: Read + Write + ReadWait>(
     stream: &mut S,
     req: &LibraryRequest,
+    limits: Limits<'_>,
 ) -> Result<LibraryResponse, LibraryClientError> {
     client::send_library_request(stream, req)?;
-    let response: LibraryResponse = messages::read_message(stream)?;
+    let response = client::recv_library_response(&mut ReplyReader::new(stream, limits))?;
     match response {
         LibraryResponse::Error(e) => Err(LibraryClientError::WorkerError(e.message)),
         other => Ok(other),
     }
 }
 
-/// Whether `e` means the connection itself is broken -- worth reconnecting for -- as
-/// opposed to a reply the worker formed just fine (`WorkerError`) or a failure
-/// `connect` already reports on its own (`Connect`/`NoLibraryCapacity`).
-/// [`ClientError::Net`] is the transport-level case (malformed frame, dropped socket,
-/// [`LIBRARY_READ_TIMEOUT`] elapsed, timed-out write). Deliberately blunt -- any
-/// [`ClientError::Net`] counts as dead, regardless of the nested error. Treating the
-/// connection as suspect and reconnecting before retrying costs one extra handshake at
-/// worst and is never wrong.
-const fn is_dead_connection(e: &LibraryClientError) -> bool {
-    matches!(e, LibraryClientError::Client(ClientError::Net(_)))
+/// Whether `error` means the connection itself was lost (a dropped socket, a reply that ran
+/// out of its budget, a timed-out write). A reply that is too large, breaks a limit or does not
+/// decode is this reply's fault. A retry sends the whole request again, so it is made only when
+/// the connection itself was lost.
+pub(in crate::bridge::library) const fn connection_lost(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Net(NetError::Framing(
+            FramingError::Io(_) | FramingError::TruncatedFrame
+        ))
+    )
+}
+
+/// One request and its reply on `stream`, which goes into `held` when it is still good.
+///
+/// A good reply and a refusal of the worker keep the stream. Any other error drops it, because
+/// the rest of a reply may still be in it, and is [`LibraryClientError::Cancelled`] when the
+/// caller cancelled.
+fn exchange<S: Read + Write + ReadWait>(
+    held: &mut Option<S>,
+    mut stream: S,
+    req: &LibraryRequest,
+    limits: Limits<'_>,
+) -> Result<LibraryResponse, LibraryClientError> {
+    let result = send_and_read(&mut stream, req, limits);
+    match result {
+        Ok(_) | Err(LibraryClientError::WorkerError(_)) => {
+            *held = Some(stream);
+            result
+        }
+        Err(_) if (limits.cancelled)() => Err(LibraryClientError::Cancelled),
+        Err(_) => result,
+    }
 }
 
 /// The reconnect-on-dead-connection decision [`LibrarySession::request`] applies to its
@@ -183,31 +218,29 @@ const fn is_dead_connection(e: &LibraryClientError) -> bool {
 /// a `connect` closure so the decision is unit-testable against a scripted in-memory
 /// stream, with no live socket.
 ///
-/// `held` starts (or ends up, after a failed request) as `None` -- `connect()` fills
-/// it. [`send_and_read`] is tried against whatever's in `held`; on success that
-/// connection is kept for next time. On an [`is_dead_connection`] failure, `held` is
-/// dropped, `connect()` is called exactly once more, and the same `req` is retried on
-/// the fresh connection. Any other error propagates immediately, with `held` left
-/// `None` after a failed reconnect so the next call starts clean.
-fn request_with_reconnect<S: Read + Write>(
+/// `held` starts (or ends up, after a failed request) as `None` -- `connect()` fills it. The
+/// stream is kept after a good reply and after a refusal of the worker. Only a lost connection
+/// is made again, once, and the request is sent again on it. A request that is already
+/// cancelled connects and sends nothing.
+fn request_with_reconnect<S: Read + Write + ReadWait>(
     held: &mut Option<S>,
     req: &LibraryRequest,
+    limits: Limits<'_>,
     mut connect: impl FnMut() -> Result<S, LibraryClientError>,
 ) -> Result<LibraryResponse, LibraryClientError> {
-    if held.is_none() {
-        *held = Some(connect()?);
+    if (limits.cancelled)() {
+        return Err(LibraryClientError::Cancelled);
     }
-    let stream = held.as_mut().expect("just connected above if it was empty");
-    match send_and_read(stream, req) {
-        Ok(response) => Ok(response),
-        Err(e) if is_dead_connection(&e) => {
-            *held = None;
-            let mut fresh = connect()?;
-            let response = send_and_read(&mut fresh, req)?;
-            *held = Some(fresh);
-            Ok(response)
+    let stream = match held.take() {
+        Some(stream) => stream,
+        None => connect()?,
+    };
+    match exchange(held, stream, req, limits) {
+        Err(LibraryClientError::Client(error)) if connection_lost(&error) => {
+            let fresh = connect()?;
+            exchange(held, fresh, req, limits)
         }
-        Err(e) => Err(e),
+        other => other,
     }
 }
 
@@ -231,12 +264,12 @@ fn request_with_reconnect<S: Read + Write>(
 /// written only after all its network calls succeed, so a reconnect never leaves a half-written
 /// design.
 ///
-/// If the reconnect attempt itself fails, [`Self::request`] returns that error rather
-/// than retrying further: a failure during catalogue enumeration surfaces as
-/// `MirrorOutcome::Failed`; a failure fetching one design is counted in
-/// `MirrorCounts::failed` and left unsynced for the next sync to retry.
+/// If no connection can be made, the sync ends with `MirrorOutcome::Interrupted`; a reply that
+/// is wrong in itself fails its design only.
 pub struct LibrarySession {
     worker: WorkerSettings,
+    /// The cancel flag of the sync: it ends a dial and a transfer.
+    cancel: MirrorHandle,
     /// `None` before the first request, and again immediately after a dead connection
     /// is dropped -- see [`request_with_reconnect`]. Guarded by a [`Mutex`] purely so
     /// [`Self::request`] can take `&self`; nothing here is actually touched from more
@@ -247,9 +280,10 @@ pub struct LibrarySession {
 impl LibrarySession {
     /// Creates an empty instance.
     #[must_use]
-    pub const fn new(worker: WorkerSettings) -> Self {
+    pub const fn new(worker: WorkerSettings, cancel: MirrorHandle) -> Self {
         Self {
             worker,
+            cancel,
             stream: Mutex::new(None),
         }
     }
@@ -266,18 +300,41 @@ impl LibrarySession {
     /// connection did.
     pub fn request(&self, req: &LibraryRequest) -> Result<LibraryResponse, LibraryClientError> {
         let mut guard = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        request_with_reconnect(&mut guard, req, || connect_checked(&self.worker))
+        let cancelled = || self.cancel.is_cancelled();
+        let limits = Limits {
+            now: &Instant::now,
+            cancelled: &cancelled,
+        };
+        request_with_reconnect(&mut guard, req, limits, || {
+            connect_checked(&self.worker, &cancelled)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::remote::scripted_peer::{ScriptedPeer, welcome_as};
+    use pleochroma_net::{
+        framing::write_frame,
+        library::MAX_LIBRARY_REPLY_LEN,
+        messages::Backend,
+        tls::test_pki::loopback_mtls,
+    };
+    use std::{cell::Cell, net::TcpListener, rc::Rc, time::Duration};
+
+    /// The real clock and no cancel.
+    const fn no_limits() -> Limits<'static> {
+        Limits {
+            now: &Instant::now,
+            cancelled: &|| false,
+        }
+    }
 
     #[test]
     fn library_client_error_display_is_human_readable() {
         let e = LibraryClientError::NoLibraryCapacity;
-        assert!(e.to_string().contains("does not serve a design library"));
+        assert_eq!(e.to_string(), "the coordinator shares no design library");
 
         let e = LibraryClientError::WorkerError("bad filter".to_string());
         assert_eq!(e.to_string(), "bad filter");
@@ -322,6 +379,12 @@ mod tests {
         }
     }
 
+    impl ReadWait for FakeStream {
+        fn set_read_wait(&mut self, _wait: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn encoded_response(resp: &LibraryResponse) -> Vec<u8> {
         let mut buf = Vec::new();
         messages::write_message(&mut buf, resp).unwrap();
@@ -338,10 +401,15 @@ mod tests {
         // request against it fails and a reconnect is expected; the SECOND connect hands
         // back a stream with a real, decodable reply queued up.
         let mut held: Option<FakeStream> = Some(FakeStream::dead());
-        let response = request_with_reconnect(&mut held, &LibraryRequest::FilterOptions, || {
-            connect_calls.set(connect_calls.get() + 1);
-            Ok(remaining.pop().expect("only one reconnect expected"))
-        })
+        let response = request_with_reconnect(
+            &mut held,
+            &LibraryRequest::FilterOptions,
+            no_limits(),
+            || {
+                connect_calls.set(connect_calls.get() + 1);
+                Ok(remaining.pop().expect("only one reconnect expected"))
+            },
+        )
         .unwrap();
 
         assert_eq!(response, LibraryResponse::NotFound);
@@ -362,10 +430,15 @@ mod tests {
         let mut held: Option<FakeStream> = None;
         let connect_calls = std::cell::Cell::new(0);
 
-        let response = request_with_reconnect(&mut held, &LibraryRequest::FilterOptions, || {
-            connect_calls.set(connect_calls.get() + 1);
-            Ok(FakeStream::new(good_reply.clone()))
-        })
+        let response = request_with_reconnect(
+            &mut held,
+            &LibraryRequest::FilterOptions,
+            no_limits(),
+            || {
+                connect_calls.set(connect_calls.get() + 1);
+                Ok(FakeStream::new(good_reply.clone()))
+            },
+        )
         .unwrap();
 
         assert_eq!(response, LibraryResponse::NotFound);
@@ -384,10 +457,15 @@ mod tests {
         let mut held = Some(FakeStream::new(error_reply));
         let connect_calls = std::cell::Cell::new(0);
 
-        let result = request_with_reconnect(&mut held, &LibraryRequest::FilterOptions, || {
-            connect_calls.set(connect_calls.get() + 1);
-            Ok::<FakeStream, LibraryClientError>(FakeStream::dead())
-        });
+        let result = request_with_reconnect(
+            &mut held,
+            &LibraryRequest::FilterOptions,
+            no_limits(),
+            || {
+                connect_calls.set(connect_calls.get() + 1);
+                Ok::<FakeStream, LibraryClientError>(FakeStream::dead())
+            },
+        );
 
         assert!(matches!(result, Err(LibraryClientError::WorkerError(_))));
         assert_eq!(
@@ -403,12 +481,17 @@ mod tests {
         let mut held = Some(FakeStream::dead());
         let connect_calls = std::cell::Cell::new(0);
 
-        let result = request_with_reconnect(&mut held, &LibraryRequest::FilterOptions, || {
-            connect_calls.set(connect_calls.get() + 1);
-            Err::<FakeStream, _>(LibraryClientError::Connect(RemoteError::Io(
-                std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
-            )))
-        });
+        let result = request_with_reconnect(
+            &mut held,
+            &LibraryRequest::FilterOptions,
+            no_limits(),
+            || {
+                connect_calls.set(connect_calls.get() + 1);
+                Err::<FakeStream, _>(LibraryClientError::Connect(RemoteError::Io(
+                    std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
+                )))
+            },
+        );
 
         assert!(matches!(result, Err(LibraryClientError::Connect(_))));
         assert_eq!(
@@ -422,11 +505,15 @@ mod tests {
         );
     }
 
-    /// A stream whose every read fails with `TimedOut` -- stands in for a real
-    /// `RemoteStream` once [`LIBRARY_READ_TIMEOUT`] elapses with no reply. Reaches
-    /// `is_dead_connection` wrapped as `ClientError::Net(...)`, already caught by its
-    /// blanket `ClientError::Net(_)` match with no special case needed.
+    /// A stream whose every read fails with `TimedOut` -- stands in for a real `RemoteStream`
+    /// whose peer sends nothing until the reply's budget is used up.
     struct TimingOutStream;
+
+    impl ReadWait for TimingOutStream {
+        fn set_read_wait(&mut self, _wait: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     impl Read for TimingOutStream {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
@@ -451,10 +538,26 @@ mod tests {
         let mut held = Some(TimingOutStream);
         let connect_calls = std::cell::Cell::new(0);
 
-        let result = request_with_reconnect(&mut held, &LibraryRequest::FilterOptions, || {
-            connect_calls.set(connect_calls.get() + 1);
-            Ok::<TimingOutStream, LibraryClientError>(TimingOutStream)
-        });
+        // Every look at the clock is 20 seconds later, so a reply is given up at the second
+        // look and no real time passes.
+        let clock = Cell::new(Instant::now());
+        let now = || {
+            clock.set(clock.get() + Duration::from_secs(20));
+            clock.get()
+        };
+        let limits = Limits {
+            now: &now,
+            cancelled: &|| false,
+        };
+        let result = request_with_reconnect(
+            &mut held,
+            &LibraryRequest::FilterOptions,
+            limits,
+            || {
+                connect_calls.set(connect_calls.get() + 1);
+                Ok::<TimingOutStream, LibraryClientError>(TimingOutStream)
+            },
+        );
 
         assert!(
             matches!(result, Err(LibraryClientError::Client(ClientError::Net(_)))),
@@ -465,6 +568,192 @@ mod tests {
             1,
             "a timed-out read on the held connection must trigger exactly one reconnect \
              attempt, same as any other dead-connection error"
+        );
+    }
+
+    /// One request on a held stream; a connect gives the stream `fresh` makes. Returns the
+    /// result, the connects and whether a stream is held afterwards.
+    fn on_held(
+        held: FakeStream,
+        fresh: impl Fn() -> FakeStream,
+    ) -> (Result<LibraryResponse, LibraryClientError>, u32, bool) {
+        let mut held = Some(held);
+        let connects = Cell::new(0);
+        let result = request_with_reconnect(
+            &mut held,
+            &LibraryRequest::FilterOptions,
+            no_limits(),
+            || {
+                connects.set(connects.get() + 1);
+                Ok(fresh())
+            },
+        );
+        (result, connects.get(), held.is_some())
+    }
+
+    #[test]
+    fn only_a_lost_connection_is_retried() {
+        let not_found = || FakeStream::new(encoded_response(&LibraryResponse::NotFound));
+        let long_name = encoded_response(&LibraryResponse::Attachment {
+            name: "n".repeat(256),
+            content: Vec::new(),
+        });
+        let too_long = (MAX_LIBRARY_REPLY_LEN + 1).to_le_bytes().to_vec();
+        let mut garbled = Vec::new();
+        write_frame(&mut garbled, &[0xff; 8]).unwrap();
+        for wrong in [long_name, too_long, garbled] {
+            let (result, connects, kept) = on_held(FakeStream::new(wrong), not_found);
+            assert!(
+                matches!(result, Err(LibraryClientError::Client(_))),
+                "{result:?}"
+            );
+            assert_eq!((connects, kept), (0, false));
+        }
+        for lost in [FakeStream::new(vec![1, 0]), FakeStream::dead()] {
+            let (result, connects, kept) = on_held(lost, not_found);
+            assert_eq!(result.unwrap(), LibraryResponse::NotFound);
+            assert_eq!((connects, kept), (1, true));
+        }
+        let refusal = || {
+            FakeStream::new(encoded_response(&LibraryResponse::Error(
+                messages::ErrorMsg {
+                    code: 1,
+                    message: "no".to_string(),
+                    request_id: None,
+                },
+            )))
+        };
+        let (result, connects, kept) = on_held(FakeStream::dead(), refusal);
+        assert!(matches!(result, Err(LibraryClientError::WorkerError(_))));
+        assert_eq!((connects, kept), (1, true));
+
+        let (result, connects, kept) = on_held(FakeStream::dead(), FakeStream::dead);
+        assert!(
+            matches!(&result, Err(LibraryClientError::Client(error)) if connection_lost(error)),
+            "{result:?}"
+        );
+        assert_eq!((connects, kept), (1, false));
+    }
+
+    /// A stream that answers nothing and cancels its handle at the third read.
+    struct Blocked {
+        reads: Rc<Cell<u32>>,
+        handle: MirrorHandle,
+    }
+
+    impl Read for Blocked {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            if self.reads.get() == 3 {
+                self.handle.cancel();
+            }
+            Err(std::io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl Write for Blocked {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ReadWait for Blocked {
+        fn set_read_wait(&mut self, _wait: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cancel_ends_a_blocked_reply_and_is_not_retried() {
+        let handle = MirrorHandle::new();
+        let reads = Rc::new(Cell::new(0));
+        let stream = || Blocked {
+            reads: Rc::clone(&reads),
+            handle: handle.clone(),
+        };
+        let started = Instant::now();
+        let now = || started;
+        let cancelled = || handle.is_cancelled();
+        let limits = Limits {
+            now: &now,
+            cancelled: &cancelled,
+        };
+        let connects = Cell::new(0);
+        let connect = || {
+            connects.set(connects.get() + 1);
+            Ok(stream())
+        };
+
+        let mut held = Some(stream());
+        let result =
+            request_with_reconnect(&mut held, &LibraryRequest::FilterOptions, limits, connect);
+        assert!(matches!(result, Err(LibraryClientError::Cancelled)));
+        assert_eq!((reads.get(), connects.get()), (3, 0));
+        assert!(held.is_none());
+
+        let result =
+            request_with_reconnect(&mut held, &LibraryRequest::FilterOptions, limits, connect);
+        assert!(matches!(result, Err(LibraryClientError::Cancelled)));
+        assert_eq!(connects.get(), 0);
+        assert_eq!(LibraryClientError::Cancelled.to_string(), "cancelled");
+    }
+
+    #[test]
+    fn cancel_ends_a_dial_that_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let _server = loopback_mtls(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = |address: String| WorkerSettings {
+            address,
+            cert_dir: dir.path().to_str().unwrap().to_string(),
+            ..WorkerSettings::default()
+        };
+        let silent = at(listener.local_addr().unwrap().to_string());
+        let dial = |worker: &WorkerSettings, cancelled: &dyn Fn() -> bool| {
+            connect_checked(worker, cancelled).map(|_: RemoteStream| ())
+        };
+
+        let asked = Cell::new(0_u32);
+        let hanging = dial(&silent, &|| {
+            asked.set(asked.get() + 1);
+            asked.get() > 5
+        });
+        assert!(
+            matches!(hanging, Err(LibraryClientError::Cancelled)),
+            "{hanging:?}"
+        );
+
+        listener.set_nonblocking(true).unwrap();
+        while listener.accept().is_ok() {}
+        let before = dial(&silent, &|| true);
+        assert!(
+            matches!(before, Err(LibraryClientError::Cancelled)),
+            "{before:?}"
+        );
+        assert!(listener.accept().is_err(), "nothing was dialed");
+
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let refused = dial(&at(closed), &|| false);
+        assert!(
+            matches!(refused, Err(LibraryClientError::Connect(_))),
+            "{refused:?}"
+        );
+
+        let peer = ScriptedPeer::start(
+            |hello| welcome_as(hello, Backend::Cpu { threads: 1 }, false),
+            |_, _| {},
+        );
+        let bare = dial(peer.worker(), &|| false);
+        assert!(
+            matches!(bare, Err(LibraryClientError::NoLibraryCapacity)),
+            "{bare:?}"
         );
     }
 }

@@ -24,11 +24,11 @@ use glam::DVec3;
 use super::{
     ctx::mesh_clearance_mm,
     grid::ShapedGrid,
-    parallel::run_lanes_dynamic,
     rows::{ClipRegion, PartialSolver, caliper_extents},
 };
 use crate::rough_plan::{
     CandidateDesign, FitMesh, Grid, PieceTable, PlanProgress, PlanSettings,
+    parallel::run_lanes_dynamic,
     piece::{ASSIGNMENTS, Norm, min_width_floor, stone_value},
     shape::{BoxState, RoughMesh},
 };
@@ -694,6 +694,21 @@ pub fn build_clipped_table_jobs(
 /// the layout builder uses.
 pub const MESH_SCREEN_SLACK: f64 = 1.0e-9;
 
+/// The scale of a convex piece: the dual scale `dual_k`, except within
+/// [`MESH_SCREEN_SLACK`] of `floor`, where `tableau` (the solver the layout builder places
+/// the stone with) decides, so the table and the builder agree on a stone at the floor.
+fn near_floor_decided(
+    dual_k: f64,
+    floor: f64,
+    tableau: impl FnOnce() -> Option<(f64, [f64; 3])>,
+) -> Option<f64> {
+    if (dual_k - floor).abs() <= floor * MESH_SCREEN_SLACK {
+        tableau().map(|(k, _)| k)
+    } else {
+        Some(dual_k)
+    }
+}
+
 /// Solves the LP for the best pairs of a partial piece's size, in descending order of
 /// their unclipped box value.
 ///
@@ -732,11 +747,7 @@ fn solve_partial_piece(
             // The dual scale decides, except next to the floor: there the tableau solver
             // that places the stone decides, so the table and the layout builder agree.
             None => solver.max_k(region, extents).and_then(|k| {
-                if (k - floor).abs() <= floor * MESH_SCREEN_SLACK {
-                    solver.solve_with(region, extents, None).map(|(k, _)| k)
-                } else {
-                    Some(k)
-                }
+                near_floor_decided(k, floor, || solver.solve_with(region, extents, None))
             }),
             // The mesh rows only shrink the region: a region without a stone of this pair
             // holds none with them.

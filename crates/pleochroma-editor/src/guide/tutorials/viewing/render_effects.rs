@@ -6,32 +6,28 @@
 //! Every lesson starts from the Rich Teaching Design and sets its material in an action step. The
 //! Stone tab's changes are in the design, so the steps wait for them with a [`check`] (see
 //! `effects_common.rs`); the Crystal Axis and a saved material report UI events instead. The
-//! Material Editor covers the guide panel while it is open, so its step carries every instruction
-//! it needs.
+//! guide panel stays on screen beside the open Material Editor. Only a window that is too narrow
+//! for both keeps it under the editor, so the step carries every instruction it needs.
 //!
 //! Choosing a precious opal or a labradorite switches its play-of-color on (the Material list
 //! does that in the same undo step), so the step that shows the switch is a reading step.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "a tutorial is its step text; splitting it would only scatter the wording"
-)]
-
 use super::{
-    VIEWPORT, check,
+    EFFECTS, VIEWPORT, check,
     effects_common::{
-        EFFECTS, cats_eye_chosen, coverage_moved, inclusions_chosen, path_traced, pattern_pinfire,
-        pick_material, range_moved, reseeded, silk_turned,
+        cats_eye_chosen, coverage_moved, inclusions_chosen, pattern_pinfire, range_moved, reseeded,
+        silk_dragged,
     },
-    event,
+    event, path_traced, pick_material,
 };
 use crate::guide::{
     Goal, Group, Guide, GuideCategory, GuideStep, StartingState,
-    tutorials::viewing_events::{CRYSTAL_AXIS_SET_FOR_STONE, CUSTOM_MATERIAL_SAVED},
+    tutorials::viewing_events::{AXIS_CURVE_SAVED, CRYSTAL_AXIS_SET_FOR_STONE},
 };
 
 /// The Stone tab, the Advanced controls and Undo: the Material Editor's Per-Axis Curves switch is
-/// an Advanced control, which the Simple interface hides unless a step unlocks the group.
+/// an Advanced control, which the Simple interface hides for a material without curves unless a
+/// step unlocks the group.
 const CURVES: &[Group] = &[Group::DesignSettings, Group::Advanced, Group::History];
 
 /// The lessons of this file, in browser order.
@@ -40,6 +36,10 @@ pub fn guides() -> Vec<Guide> {
 }
 
 fn silk_sapphire() -> Guide {
+    silk_sapphire_late(silk_sapphire_early())
+}
+
+fn silk_sapphire_early() -> Guide {
     Guide::new(
         "materials-silk-sapphire",
         "Silk in a Sapphire",
@@ -54,7 +54,7 @@ fn silk_sapphire() -> Guide {
         )
         .actions([
             "In corundum (sapphire and ruby) the needles lie flat in the plane across the Crystal Axis, in three directions 60 degrees apart. That is why a star stone shows six rays.",
-            "Inclusions, in the Clarity card of the Stone tab, draws a preset of such needles inside the stone. Density says how many, Sheen how widely they spread the light, and Silk Color what color the light has.",
+            "Inclusions, in the Clarity card of the Stone tab, draws a preset of such needles inside the stone. Density says how many, Sheen how widely they spread the light, and [[Silk Color]] what color the light has.",
             "Silk Turn turns the needles about the Crystal Axis, so the glints land where you want them.",
         ])
         .why("Nothing changes in the design until you choose a preset. None keeps the plain stone.")
@@ -74,8 +74,8 @@ fn silk_sapphire() -> Guide {
             "The needles are placed with respect to the Crystal Axis, so this stone needs one of its own.",
         )
         .actions([
-            "In the Stone tab, open the Crystal Axis card and click Set for This Stone.",
-            "Click Through the Table under the presets, so the axis stands straight up and the needles lie flat in the plane of the table.",
+            "In the Stone tab, open the [[Crystal Axis]] card and click [[Set]] for This Stone.",
+            "Click [[Through the Table]] under the presets, so the axis stands straight up and the needles lie flat in the plane of the table.",
         ])
         .check("Tilt and Azimuth sliders appear under the presets, and the axis reads 0 degrees from the table normal.")
         .why("Without an axis of its own, the stone takes the axis the material has. Both ways show the silk.")
@@ -89,8 +89,8 @@ fn silk_sapphire() -> Guide {
             "A preset is one click.",
         )
         .actions([
-            "In the Stone tab, open the Clarity card and find Inclusions.",
-            "Click Star Silk. Fine Silk and Rutile Silk are the other two presets of a sapphire.",
+            "In the Stone tab, open the [[Clarity]] card and find Inclusions.",
+            "Click [[Star Silk]]. [[Fine Silk]] and [[Rutile Silk]] are the other two presets of a sapphire.",
         ])
         .check("The preset is lit, Density, Silk Turn, Sheen and Silk Color appear under it, and the picture shows glints inside the stone.")
         .why("Star Silk is a thin set of needles that makes a sharp star on a cabochon. The choice is saved with the design and is one step in the history.")
@@ -107,18 +107,22 @@ fn silk_sapphire() -> Guide {
             "Silk Turn turns the needles about the Crystal Axis.",
         )
         .actions([
-            "Click Set Silk Turn, then drag the Silk Turn slider a little. It runs from 0 to 180 degrees.",
+            "Click [[Set Silk Turn]], then drag the Silk Turn slider a little. It runs from 0 to 180 degrees.",
             "Switch Show Silk Directions on to draw the directions of the needles over the stone as lines. It is a view aid and is not saved.",
         ])
         .check("The glints move as you drag, and with Show Silk Directions on, amber lines turn with them.")
         .why("While Silk Turn is not set, the needles follow the stone's Second Axis, if it has one.")
         .goal(
-            check("a Silk Turn set", silk_turned),
-            "Silk Turn set",
+            check("Silk Turn dragged", silk_dragged),
+            "Silk Turn dragged",
         )
         .highlight("stone_tab")
         .allow(EFFECTS),
     )
+}
+
+fn silk_sapphire_late(guide: Guide) -> Guide {
+    guide
     .step(
         GuideStep::new(
             "A Cat's-Eye needs a Second Axis",
@@ -127,8 +131,8 @@ fn silk_sapphire() -> Guide {
         .actions([
             "In the Stone tab, set Material to Chrysoberyl (Yellow).",
             "Under Inclusions, Cat's-Eye Silk is grayed out, with a note that it needs a Second Axis.",
-            "Under Crystal Axis, click Set for This Stone. Under Second Axis, click Set.",
-            "Now click Cat's-Eye Silk.",
+            "Under [[Crystal Axis]], click [[Set]] for This Stone. Under Second Axis, click [[Set]].",
+            "Now click [[Cat's-Eye Silk]].",
         ])
         .check("Cat's-Eye Silk is lit and the picture shows a bright band across the stone, at right angles to the needles.")
         .why("A chrysoberyl is a stone with three different directions. The needles lie along one of them, so the stone has to say which one that is.")
@@ -147,13 +151,17 @@ fn silk_sapphire() -> Guide {
         .actions([
             "A cabochon has one smooth curved top, so the needles throw one star or one band across it.",
             "A faceted stone breaks the picture into flat facets. Each facet shows a bright sheen only when its angle lines up with the needles, so the sheen moves from facet to facet as you turn the stone.",
-            "Click Undo to take back a choice, or None under Inclusions to go back to the plain stone.",
+            "Click [[Undo]] to take back a choice, or [[None]] under Inclusions to go back to the plain stone.",
         ])
         .why("Figures ignore Inclusions, Surface Finish and Play-of-Color. The pictures show silk, the numbers do not. Every control is unlocked again."),
     )
 }
 
 fn opal() -> Guide {
+    opal_late(opal_early())
+}
+
+fn opal_early() -> Guide {
     Guide::new(
         "materials-opal-play-of-color",
         "Opal Play-of-Color",
@@ -167,8 +175,8 @@ fn opal() -> Guide {
             "A precious opal is made of tiny spheres stacked in orderly patches. Each patch reflects one color of light, and the color changes as the stone or the light moves.",
         )
         .actions([
-            "The Play-of-Color card of the Stone tab draws such patches. Pattern sets how large they are: Pinfire is many tiny points, Harlequin medium patches and Broad Flash a few large ones.",
-            "Color Range is the span of colors the patches reflect, Purity how pure each color is, and Coverage how much of the stone flashes.",
+            "The Play-of-Color card of the Stone tab draws such patches. Pattern sets how large they are: Pinfire is many tiny points, Harlequin medium patches and [[Broad Flash]] a few large ones.",
+            "Color Range is the span of colors the patches reflect, Purity how pure each color is, and [[Coverage]] how much of the stone flashes.",
             "The Seed fixes which patches flash. Reseed draws a new arrangement with the same settings.",
         ])
         .why("The card is there for a material that has this structure: the two precious opals and labradorite. Choosing one of them switches it on.")
@@ -188,7 +196,7 @@ fn opal() -> Guide {
             "Choosing a precious opal switches its Play-of-Color on, with the pattern the material usually shows.",
         )
         .actions([
-            "In the Stone tab, open the Play-of-Color card: Show Play-of-Color is on.",
+            "In the Stone tab, open the [[Play-of-Color]] card: Show Play-of-Color is on.",
             "Under the switch are Pattern, Color Range, Purity, Coverage and a Seed number.",
         ])
         .check("Patches of color flash across the stone.")
@@ -202,7 +210,7 @@ fn opal() -> Guide {
             "The pattern decides how big the patches are.",
         )
         .actions([
-            "Under Pattern, click Pinfire.",
+            "Under Pattern, click [[Pinfire]].",
         ])
         .check("Pinfire is lit and the picture breaks into many tiny points of color.")
         .why("Harlequin, the usual pattern of an opal, is made of larger patches. Broad Flash is a few large ones.")
@@ -213,6 +221,10 @@ fn opal() -> Guide {
         .highlight("stone_tab")
         .allow(EFFECTS),
     )
+}
+
+fn opal_late(guide: Guide) -> Guide {
+    guide
     .step(
         GuideStep::new(
             "Move the color range",
@@ -236,7 +248,7 @@ fn opal() -> Guide {
             "Reseed keeps every setting and changes the places.",
         )
         .actions([
-            "Click Reseed, beside the Seed number.",
+            "Click [[Reseed]], beside the Seed number.",
         ])
         .check("The Seed number changes and the patches flash in other places.")
         .why("A Reseed is one step in the history, so Undo brings the old arrangement back. The seed is saved with the design, so it opens the way you left it.")
@@ -301,7 +313,7 @@ fn labradorite() -> Guide {
             "Choosing a labradorite switches its Schiller on, with the pattern the material usually shows.",
         )
         .actions([
-            "In the Stone tab, open the Schiller card: Show Schiller is on.",
+            "In the Stone tab, open the [[Schiller]] card: Show Schiller is on.",
             "Under the switch are Pattern, Color Range, Purity, Coverage and a Seed number.",
         ])
         .check("A flash of color crosses the stone.")
@@ -333,7 +345,7 @@ fn labradorite() -> Guide {
         )
         .actions([
             "Drag the picture to turn the stone. The flash comes and goes as the angle changes.",
-            "Click Reseed to move the flashing patches, and Undo to bring the old arrangement back.",
+            "Click [[Reseed]] to move the flashing patches, and press Ctrl+Z to bring the old arrangement back.",
         ])
         .why("A labradorite is cut so that its best flash faces up through the table. Figures ignore Play-of-Color, so Checks and Compare do not change with the flash. Every control is unlocked again."),
     )
@@ -353,12 +365,11 @@ fn axis_curves() -> Guide {
             "Light in a uniaxial stone splits into two rays. The ordinary ray sees the main refractive-index curve of the material. The extraordinary ray sees another index, and its own dispersion.",
         )
         .actions([
-            "Per-Axis Curves: Simple adds the birefringence to the main curve as one constant, so both rays disperse alike.",
-            "Curves lets you type the Sellmeier or Cauchy coefficients of the extraordinary ray, so each ray has its own fire. A biaxial stone gets an alpha and a gamma curve.",
+            "[[Per-Axis Curves]]: Simple adds the birefringence to the main curve as one constant, so both rays disperse alike.",
+            "Curves lets you type the Sellmeier or [[Cauchy]] coefficients of the extraordinary ray, so each ray has its own fire. A biaxial stone gets an alpha and a gamma curve.",
             "Some built-in materials, such as Sapphire, carry curves of their own. This lesson makes one for a material of your own.",
-            "The switch belongs to the Advanced interface. If the pill at the top left of the window reads Simple, click it to switch to Advanced before you open the Material Editor.",
         ])
-        .why("A curve is traced exactly as typed, on the graphics card and on the processor alike. The switch appears only for a material that is not isotropic.")
+        .why("A curve is traced exactly as typed, on the graphics card and on the processor alike. The switch appears only for a material that is not isotropic. The [[Advanced]] interface shows Per-Axis Curves; Simple hides it.")
         .highlight("stone_tab")
         .allow(CURVES),
     )
@@ -368,16 +379,19 @@ fn axis_curves() -> Guide {
             "The Material Editor opens over the window, so this step carries everything you need.",
         )
         .actions([
-            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1). Click the \u{2026} button on the material card (Material Menu), then New/Edit Material... to open the Material Editor.",
-            "Pick Sapphire in Load Preset Template. It fills in a uniaxial material.",
-            "Type a Material Name that no built-in material uses, for example Tutorial curves.",
-            "Under Per-Axis Curves, click Curves. Curve For reads Extraordinary Ray, and its fields start from a Cauchy fit of the numbers above.",
+            "Open the [[Stone]] tab of the side panel ([[View]] > [[Stone Properties...]], or Ctrl+Alt+1). Click the [[Material Menu]] button (\u{2026}) on the material card, then [[New/Edit Material...]], which opens the Material Editor.",
+            "Pick [[Sapphire]] in [[Load Preset Template]]. It fills in a uniaxial material.",
+            "Type a [[Material Name]] that no built-in material uses, for example Tutorial curves.",
+            "Under [[Per-Axis Curves]], click [[Curves]]. [[Curve For]] reads Extraordinary Ray, and its fields start from a Cauchy fit of the numbers above.",
             "Change one coefficient a little, and read the line under the fields: nd, the spread and the Abbe number of that ray.",
-            "Click Save.",
+            "Click [[Save]].",
         ])
         .check("A toast says Saved custom material with the name you typed.")
-        .why("Save stays disabled while a curve cannot be traced; the red line under the fields says why. A biaxial material needs both of its curves.")
-        .goal(event(CUSTOM_MATERIAL_SAVED), "A custom material saved")
+        .why("Save stays disabled while a curve cannot be traced; the red line under the fields says why. A biaxial material needs both of its curves. The [[Advanced]] interface shows Per-Axis Curves; Simple hides it.")
+        .goal(
+            event(AXIS_CURVE_SAVED),
+            "A material saved with a changed extraordinary curve",
+        )
         .highlight("stone_tab")
         .allow(CURVES),
     )
@@ -387,10 +401,10 @@ fn axis_curves() -> Guide {
             "Saving only adds the material to the lists. The design keeps its own material until you change it.",
         )
         .actions([
-            "In the Stone tab, open the Material drop-down: your material is listed after the built-ins. Pick it.",
-            "To change the curve later, open the Material Editor, pick the material and click Curves again.",
+            "In the Stone tab, open the [[Material]] drop-down: your material is listed after the built-ins. Pick it.",
+            "To change the curve later, open the [[Gem Material Editor]], choose your material and click [[Curves]] again.",
         ])
-        .why("Switching a material back to Simple and saving replaces the extraordinary curve with the constant birefringence."),
+        .why("Switching a material back to Simple and saving replaces the extraordinary curve with the constant birefringence. The [[Curves]] switch is an [[Advanced]] control: the Simple interface shows it only for a material that already has curves."),
     )
     .step(
         GuideStep::new(
@@ -399,7 +413,7 @@ fn axis_curves() -> Guide {
         )
         .actions([
             "Inclusion Families: up to four families of needles or platelets, each with a direction, a density, a color and a width. The Stone tab then shows them as part of the material, and they are edited here, not there.",
-            "Play-of-Color: switch it on, choose whether it imitates an opal or a labradorite, and set the pattern, size, color range, purity and coverage. Reseed draws a new arrangement and Reset To Defaults goes back to the imitated material's.",
+            "Play-of-Color: switch it on, choose whether it imitates an opal or a labradorite, and set the pattern, size, color range, purity and coverage. Reseed draws a new arrangement and [[Reset To Defaults]] goes back to the imitated material's.",
         ])
         .why("Both are saved with the material in your library, so every design that uses it shows them. Every control is unlocked again."),
     )

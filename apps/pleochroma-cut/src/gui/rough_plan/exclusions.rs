@@ -16,11 +16,14 @@ pub(super) use self::jobs::ExclusionWorker;
 use self::jobs::{Answer, Change, Job};
 use super::{
     counts::{is_remote, refresh_counts},
-    format::to_i32,
     host::{Host, on_host},
     saved::{announce, show_error, show_status},
 };
-use crate::{RoughPlanModel, RoughPlanStoneGroup};
+use crate::{RoughPlanModel, RoughPlanStoneGroup, gui::messages::MessageKind};
+use pleochroma_editor::rough_planner::{
+    exclusions::{change_message, display_order},
+    results::to_i32,
+};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,15 +34,9 @@ use std::{
 /// belong to the local library.
 const REMOTE_REFUSAL: &str = "Switch to the local library to change which designs are planned.";
 
-/// Shown after every excluded design was restored.
-const RESTORED_ALL_MESSAGE: &str = "All designs can be planned again.";
-
 /// Shown when a change is asked for while the one before it is still being saved.
-const SAVING_MESSAGE: &str =
+pub(super) const SAVING_MESSAGE: &str =
     "The last change to the excluded designs is still being saved. Try again in a moment.";
-
-/// Shown when the exclusion thread could not be reached.
-const NO_THREAD_MESSAGE: &str = "Could not start a background task for the excluded designs.";
 
 /// Registers the Exclude, Restore and Restore all callbacks on the planner window.
 pub(super) fn setup_callbacks(host: &Rc<Host>) {
@@ -47,21 +44,6 @@ pub(super) fn setup_callbacks(host: &Rc<Host>) {
     model.on_toggle_exclude(|entry_id| on_host(|host| toggle(host, entry_id)));
     model.on_restore_excluded(|entry_id| on_host(|host| restore(host, entry_id)));
     model.on_restore_all_excluded(|| on_host(restore_all));
-}
-
-/// The excluded designs in the order the window lists them: by title without regard to
-/// case, then by id. A design whose id the window's `int` cannot hold is not a library
-/// entry and is left out.
-fn display_order(excluded: &BTreeMap<i64, String>) -> Vec<(i32, &str)> {
-    let mut order: Vec<(&str, i64)> = excluded
-        .iter()
-        .map(|(&id, title)| (title.as_str(), id))
-        .collect();
-    order.sort_by_cached_key(|&(title, id)| (title.to_lowercase(), id));
-    order
-        .into_iter()
-        .filter_map(|(title, id)| i32::try_from(id).ok().map(|id| (id, title)))
-        .collect()
 }
 
 /// Shows `excluded`, the designs the library has marked: the list under the candidate
@@ -83,9 +65,7 @@ fn show_list(host: &Rc<Host>, excluded: BTreeMap<i64, String>) {
 /// when the answer arrives ([`apply_answer`]). On a database error the message is shown then
 /// and the list stays as it was. Never waits for the database.
 pub(super) fn reload(host: &Rc<Host>) {
-    if !host.exclusions.submit(Job::Read) {
-        show_error(host, NO_THREAD_MESSAGE);
-    }
+    host.exclusions.submit(Job::Read);
 }
 
 /// Asks for fresh design counts, unless a plan runs (it has its candidate designs already).
@@ -95,7 +75,7 @@ fn recount(host: &Rc<Host>) {
         return;
     }
     if let Some(main) = host.main.upgrade() {
-        refresh_counts(&main, &host.window, &host.db, &host.source, &host.session);
+        refresh_counts(&main, host);
     }
 }
 
@@ -104,20 +84,6 @@ fn recount(host: &Rc<Host>) {
 pub(super) fn changed(host: &Rc<Host>) {
     reload(host);
     recount(host);
-}
-
-/// The words for the status line and the toast after `change`. An excluded design is
-/// called by the title the library gave it (`listed`, as read after the write); a restored
-/// one is gone from the list, so it is called by the title it had when it was clicked.
-fn change_message(change: &Change, listed: &BTreeMap<i64, String>) -> String {
-    match change {
-        Change::All => RESTORED_ALL_MESSAGE.to_string(),
-        Change::One {
-            id,
-            before,
-            excluded,
-        } => announcement(listed.get(id).unwrap_or(before), *excluded),
-    }
 }
 
 /// Applies what the exclusion thread found: the list as the library holds it after the job
@@ -134,10 +100,7 @@ fn apply_answer(host: &Rc<Host>, answer: Answer) {
     let write_failed = matches!(write, Some(Err(_)));
     match listed {
         Ok(list) => show_list(host, list),
-        Err(message) if !write_failed => show_error(
-            host,
-            &format!("Could not read the excluded designs: {message}"),
-        ),
+        Err(message) if !write_failed => show_error(host, &message),
         Err(_) => {}
     }
     match write {
@@ -146,7 +109,7 @@ fn apply_answer(host: &Rc<Host>, answer: Answer) {
         Some(Ok(change)) => {
             recount(host);
             let message = change_message(&change, &host.session.borrow().excluded);
-            announce(host, &message);
+            announce(host, &message, MessageKind::Success);
         }
     }
 }
@@ -205,9 +168,7 @@ fn request_write(host: &Rc<Host>, ids: Vec<i64>, excluded: bool, change: Change)
         excluded,
         change,
     };
-    if !host.exclusions.submit(job) {
-        show_error(host, NO_THREAD_MESSAGE);
-    }
+    host.exclusions.submit(job);
 }
 
 /// The title to call design `id` by: the library's when it is excluded, else the one the
@@ -217,18 +178,9 @@ fn title_of(host: &Host, id: i64) -> String {
     session
         .excluded
         .get(&id)
-        .or_else(|| session.run.titles.get(&id))
+        .or_else(|| session.run.shown.titles.get(&id))
         .cloned()
         .unwrap_or_else(|| format!("Design #{id}"))
-}
-
-/// What the status line and the toast say after one design was excluded or restored.
-fn announcement(title: &str, excluded: bool) -> String {
-    if excluded {
-        format!("Excluded \"{title}\" from planning. Plan again to see new layouts.")
-    } else {
-        format!("\"{title}\" can be planned again.")
-    }
 }
 
 /// Excludes or restores one design; the answer says so ([`change_message`]).
@@ -280,13 +232,6 @@ fn restore_all(host: &Rc<Host>) {
 mod tests {
     use super::*;
 
-    fn titles(entries: &[(i64, &str)]) -> BTreeMap<i64, String> {
-        entries
-            .iter()
-            .map(|&(id, title)| (id, title.to_string()))
-            .collect()
-    }
-
     fn group(entry_id: i32, excluded: bool) -> RoughPlanStoneGroup {
         RoughPlanStoneGroup {
             entry_id,
@@ -300,68 +245,6 @@ mod tests {
             .filter_map(|index| groups.row_data(index))
             .map(|group| (group.entry_id, group.excluded))
             .collect()
-    }
-
-    #[test]
-    fn the_list_is_ordered_by_title_without_case_then_by_id() {
-        let excluded = titles(&[(7, "round"), (3, "Oval"), (9, "True Cube"), (5, "Oval")]);
-        assert_eq!(
-            display_order(&excluded),
-            vec![(3, "Oval"), (5, "Oval"), (7, "round"), (9, "True Cube")]
-        );
-        assert_eq!(display_order(&BTreeMap::new()), Vec::<(i32, &str)>::new());
-    }
-
-    #[test]
-    fn an_id_beyond_the_window_int_is_left_out_of_the_list() {
-        let beyond = i64::from(i32::MAX) + 1;
-        let excluded = titles(&[(beyond, "Huge"), (2, "Small")]);
-        assert_eq!(display_order(&excluded), vec![(2, "Small")]);
-    }
-
-    #[test]
-    fn the_announcements_name_the_design_and_what_to_do_next() {
-        assert_eq!(
-            announcement("True Cube", true),
-            "Excluded \"True Cube\" from planning. Plan again to see new layouts."
-        );
-        assert_eq!(
-            announcement("True Cube", false),
-            "\"True Cube\" can be planned again."
-        );
-    }
-
-    #[test]
-    fn the_words_after_a_write_name_the_design_by_the_title_the_library_gave_it() {
-        let listed = titles(&[(3, "True Cube")]);
-        let exclude = Change::One {
-            id: 3,
-            before: "Design #3".to_string(),
-            excluded: true,
-        };
-        assert_eq!(
-            change_message(&exclude, &listed),
-            "Excluded \"True Cube\" from planning. Plan again to see new layouts."
-        );
-        // A design the list does not hold is called by the title it had when it was clicked.
-        assert_eq!(
-            change_message(&exclude, &BTreeMap::new()),
-            "Excluded \"Design #3\" from planning. Plan again to see new layouts."
-        );
-        // A restored design has left the list.
-        let restore = Change::One {
-            id: 3,
-            before: "True Cube".to_string(),
-            excluded: false,
-        };
-        assert_eq!(
-            change_message(&restore, &BTreeMap::new()),
-            "\"True Cube\" can be planned again."
-        );
-        assert_eq!(
-            change_message(&Change::All, &listed),
-            "All designs can be planned again."
-        );
     }
 
     #[test]

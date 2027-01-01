@@ -12,11 +12,9 @@
 //! between two types that are both foreign to this crate.
 
 use super::{
+    compat_color::CompatColorMemo,
     design_load::ConcaveTierLoadError,
-    variant_io::{
-        color_variant_from_table, color_variant_to_table, legacy_triple_for_variant,
-        variant_is_current,
-    },
+    variant_io::{color_variant_from_table, color_variant_to_table, variant_is_current},
 };
 use crate::{
     design::{ConcaveTier, ConcaveTool, ConstraintTier, Design, TierId, TierTarget, ToolMotion},
@@ -49,11 +47,18 @@ pub(super) fn native_meet_constraint_from(constraint: &MeetConstraint) -> Native
     }
 }
 
-pub(super) fn meet_constraint_from_native(constraint: NativeMeetConstraint) -> MeetConstraint {
+/// The editor constraint of a saved one, or `None` for a kind a newer build wrote that this
+/// build does not know ([`NativeMeetConstraint`] is `#[non_exhaustive]`). The loader refuses
+/// such a file instead of guessing a constraint: the file is the only copy of what the cutter
+/// authored.
+pub(super) fn meet_constraint_from_native(
+    constraint: NativeMeetConstraint,
+) -> Option<MeetConstraint> {
     match constraint {
-        NativeMeetConstraint::MeetExisting => MeetConstraint::MeetExisting,
-        NativeMeetConstraint::MeetNamed { names } => MeetConstraint::MeetNamed(names),
-        NativeMeetConstraint::ScaleReference { mast } => MeetConstraint::ScaleReference(mast),
+        NativeMeetConstraint::MeetExisting => Some(MeetConstraint::MeetExisting),
+        NativeMeetConstraint::MeetNamed { names } => Some(MeetConstraint::MeetNamed(names)),
+        NativeMeetConstraint::ScaleReference { mast } => Some(MeetConstraint::ScaleReference(mast)),
+        _ => None,
     }
 }
 
@@ -70,17 +75,19 @@ pub(super) const fn native_tier_target_from(target: TierTarget) -> NativeTierTar
     }
 }
 
-/// The inverse of [`native_tier_target_from`].
+/// The inverse of [`native_tier_target_from`]; `None` for a target kind this build does not
+/// know ([`NativeTierTarget`] is `#[non_exhaustive]`), which the loader refuses.
 #[must_use]
-pub(super) const fn tier_target_from_native(target: NativeTierTarget) -> TierTarget {
-    match target {
+pub(super) const fn tier_target_from_native(target: NativeTierTarget) -> Option<TierTarget> {
+    Some(match target {
         NativeTierTarget::DepthMm { mm } => TierTarget::DepthMm(mm),
         NativeTierTarget::GirdleThicknessMm { mm } => TierTarget::GirdleThicknessMm(mm),
         NativeTierTarget::TableWidthMm { mm } => TierTarget::TableWidthMm(mm),
         NativeTierTarget::GirdleThicknessRatio { ratio } => TierTarget::GirdleThicknessRatio(ratio),
         NativeTierTarget::TableWidthRatio { ratio } => TierTarget::TableWidthRatio(ratio),
         NativeTierTarget::CenterPoint => TierTarget::CenterPoint,
-    }
+        _ => return None,
+    })
 }
 
 /// Mirrors a [`PreformShape`] into its on-disk [`NativePreformShape`]. A plane set is
@@ -103,20 +110,41 @@ pub(super) fn native_preform_shape_from(shape: &PreformShape) -> NativePreformSh
 }
 
 /// The inverse of [`native_preform_shape_from`]; the rows come back bit for bit.
-pub(super) fn preform_shape_from_native(shape: &NativePreformShape) -> PreformShape {
-    match shape {
-        NativePreformShape::Block => PreformShape::Block,
-        NativePreformShape::Cylinder { sides } => PreformShape::Cylinder {
+///
+/// # Errors
+///
+/// [`DesignFileError::InvalidField`] for `preform.shape` when the shape is a kind this build
+/// does not know ([`NativePreformShape`] is `#[non_exhaustive]`).
+pub(super) fn preform_shape_from_native(
+    shape: &NativePreformShape,
+) -> Result<PreformShape, DesignFileError> {
+    known_preform_shape(match shape {
+        NativePreformShape::Block => Some(PreformShape::Block),
+        NativePreformShape::Cylinder { sides } => Some(PreformShape::Cylinder {
             sides: usize::try_from(*sides).unwrap_or(usize::MAX),
-        },
-        NativePreformShape::Planes { planes, source } => PreformShape::Planes(Arc::new(PlaneSet {
-            planes: planes
-                .iter()
-                .map(|&[nx, ny, nz, m]| (DVec3::new(nx, ny, nz), m))
-                .collect(),
-            source: source.clone(),
-        })),
-    }
+        }),
+        NativePreformShape::Planes { planes, source } => {
+            Some(PreformShape::Planes(Arc::new(PlaneSet {
+                planes: planes
+                    .iter()
+                    .map(|&[nx, ny, nz, m]| (DVec3::new(nx, ny, nz), m))
+                    .collect(),
+                source: source.clone(),
+            })))
+        }
+        _ => None,
+    })
+}
+
+/// `converted` (what the match of [`preform_shape_from_native`] built), or the
+/// `preform.shape` error when the shape was a kind this build does not know (`None`, F24).
+/// Pulled out so the refusal is tested without such a kind, which cannot be built outside the
+/// format crate.
+pub(super) fn known_preform_shape(
+    converted: Option<PreformShape>,
+) -> Result<PreformShape, DesignFileError> {
+    converted
+        .ok_or_else(|| preform_file_error("a preform shape this build does not know".to_owned()))
 }
 
 /// `y_offset` mirrors [`Design::preform_y_offset`]. It is a design-level anchor that
@@ -154,7 +182,7 @@ const MIN_PLANE_SET_PLANES: usize = 4;
 pub(super) fn preform_spec_from_table(
     table: &PreformTable,
 ) -> Result<PreformSpec, DesignFileError> {
-    let shape = preform_shape_from_native(&table.shape);
+    let shape = preform_shape_from_native(&table.shape)?;
     if let PreformShape::Planes(set) = &shape {
         if set.planes.len() < MIN_PLANE_SET_PLANES {
             return Err(preform_file_error(format!(
@@ -200,8 +228,20 @@ pub(super) fn preform_spec_from_table(
     })
 }
 
+/// Whether a material table holds the legacy triple of a color variant.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LegacyColor<'a> {
+    /// The triple is written (a design file), solved through the document's memo.
+    Solved(&'a CompatColorMemo),
+    /// The triple is left out: the table is an identity, which the variant and host already fix.
+    Omitted,
+}
+
 #[must_use]
-pub(super) fn material_table_from_selection(selection: &MaterialSelection) -> MaterialTable {
+pub(super) fn material_table_from_selection(
+    selection: &MaterialSelection,
+    legacy: LegacyColor<'_>,
+) -> MaterialTable {
     let table = MaterialTable::new(
         selection.name.clone(),
         selection.specific_gravity_override,
@@ -212,10 +252,19 @@ pub(super) fn material_table_from_selection(selection: &MaterialSelection) -> Ma
         // an older build shows: the nearest triple of the variant's own color, not the
         // selection's possibly stale triple or bands. The triple is also recorded in the
         // variant table, so a reader can tell when an older build changed the top-level one.
-        let fallback = legacy_triple_for_variant(choice, selection.name.as_deref());
-        table
-            .with_body_color_override(Some(body_color_to_table(fallback)))
-            .with_color_variant(Some(color_variant_to_table(choice, fallback)))
+        match legacy {
+            LegacyColor::Solved(memo) => {
+                let fallback = memo.triple(choice, selection.name.as_deref());
+                table
+                    .with_body_color_override(Some(body_color_to_table(fallback)))
+                    .with_color_variant(Some(color_variant_to_table(choice, Some(fallback))))
+            }
+            // An identity names the variant and the host, from which the triple follows;
+            // it does not pay the solve.
+            LegacyColor::Omitted => {
+                table.with_color_variant(Some(color_variant_to_table(choice, None)))
+            }
+        }
     } else {
         table
             .with_body_color_override(selection.body_color_override.map(body_color_to_table))
@@ -248,12 +297,8 @@ pub(super) use pleochroma_formats::native::stored_f64;
 ///
 /// A value outside the `f32` range becomes an infinity and one that is not a number stays so;
 /// the readers that take a file's numbers check the result with `is_finite`.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the renderer's material precision; the readers check the narrowed value"
-)]
-pub(super) const fn narrow(value: f64) -> f32 {
-    value as f32
+pub(super) fn narrow(value: f64) -> f32 {
+    pleochroma::cast::f64_to_f32(value)
 }
 
 /// `f32` triple -> the `f64` triple `MaterialTable` stores, each component through its
@@ -343,8 +388,12 @@ fn selection_from_table(
         .map(|text| -> Result<_, DesignFileError> {
             let pattern =
                 crate::material::pattern::decode_pattern(text).map_err(pattern_file_error)?;
-            crate::material::pattern::apply_color_pattern(GemMaterial::diamond(), &pattern, 7.0)
-                .map_err(pattern_file_error)?;
+            crate::material::pattern::apply_color_pattern(
+                GemMaterial::diamond(),
+                &pattern,
+                f64::from(pleochroma::render_setup::PHYSICS_DEFAULT_STONE_WIDTH_MM),
+            )
+            .map_err(pattern_file_error)?;
             Ok(pattern)
         })
         .transpose()?;

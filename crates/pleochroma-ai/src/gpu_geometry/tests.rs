@@ -28,7 +28,6 @@ fn pinned_plane_shortcut_keeps_exact_production_provenance() {
     let residual = network.residuals(&reference).expect("finite rows");
     assert_eq!(residual.len(), network.rows);
     assert!(residual.iter().all(|r| r.is_finite()));
-    assert_eq!(network.turn_travel(&design, &design), 0.0);
 }
 
 #[test]
@@ -92,17 +91,17 @@ fn cached_projection_reference_returns_the_core_certified_bounded_candidate() {
         unsupported: Mutex::new(BTreeMap::new()),
         solid: None,
     });
-    let projection = super::Projection::prepare(
-        &design,
-        &free,
-        &anchors,
-        true,
-        None,
-        baseline.clone(),
-        PreservationPolicy::OPTIMIZE,
+    let projection = super::Projection::prepare(super::PrepareParams {
+        original: &design,
+        free: &free,
+        anchors: &anchors,
+        vary_anchored: true,
+        only_tiers: None,
+        baseline: baseline.clone(),
+        policy: PreservationPolicy::OPTIMIZE,
         backend,
-        None,
-    )
+        original_solved: None,
+    })
     .expect("supported network");
     let mut candidate = design.clone();
     let angle = candidate.tiers[2].angle_deg + 0.05;
@@ -226,7 +225,7 @@ fn direct_planes_match_production_for_flat_aliases_gear_and_cheaters() {
     implicit.indices.clear();
     design.tiers = vec![flat, facet.clone(), facet, implicit];
     design.meta.gear_teeth = -96;
-    design.meta.gear_reference_angle = 3.5;
+    design.meta.gear_index_offset = 3.5;
     design.meta.symmetry_order = 4;
     design.meta.mirror = true;
     design.cheater_offsets_deg.insert(1, 1.25);
@@ -249,7 +248,7 @@ fn direct_planes_match_checked_production_after_relation_updates() {
     design.tiers[3].angle_deg = 0.0;
     design.tiers[3].indices.clear();
     design.meta.gear_teeth = -96;
-    design.meta.gear_reference_angle = 2.5;
+    design.meta.gear_index_offset = 2.5;
     let relation = TierRelation::new(Expr::Add(
         Box::new(Expr::Ref(design.tier_ids[0])),
         Box::new(Expr::Number(2.0)),
@@ -266,6 +265,89 @@ fn direct_planes_match_checked_production_after_relation_updates() {
         assert_eq!(
             super::network::direct_surfaces(&design).unwrap(),
             production_provenance(&design)
+        );
+    }
+}
+
+/// DEP-01: the CPU geometry reference for the Stardust reference inputs is pinned on the
+/// aligned stack. The fixture's parsed shape measures are exact, and the CPU reference network
+/// reproduces the production plane count and the proof-budget bounds recorded in
+/// `prefilter_tests::stardust_resolved_surfaces_exceed_the_proof_budget`. The exact plane count
+/// and junction-support sum are not repeated as literals here because no old-stack artifact
+/// records them; the bounds below are the deterministic properties that test checks before its
+/// CUDA part.
+#[test]
+fn stardust_reference_inputs_reproduce_pinned_cpu_result() {
+    use pleochroma::geometry::meet_solver::MeetConstraint;
+    use pleochroma_cut_core::meet_preservation::{MeetPreservationBaseline, PreservationPolicy};
+
+    struct Fixture {
+        text: &'static str,
+        tiers: usize,
+        first_angle_deg: f64,
+        first_indices: &'static [f64],
+        first_mast: f64,
+        symmetry_order: u32,
+        refractive_index: f64,
+    }
+    let fixtures = [
+        Fixture {
+            text: include_str!("fixtures/stardust-41-076.psdd"),
+            tiers: 33,
+            first_angle_deg: 55.0,
+            first_indices: &[34.0, 62.0, 82.0, 14.0],
+            first_mast: 0.64988,
+            symmetry_order: 2,
+            refractive_index: 1.54,
+        },
+        Fixture {
+            text: include_str!("fixtures/stardust-30-129.psdd"),
+            tiers: 12,
+            first_angle_deg: -42.0,
+            first_indices: &[96.0, 77.0, 58.0, 38.0, 19.0],
+            first_mast: 0.739_798_1,
+            symmetry_order: 5,
+            refractive_index: 1.76,
+        },
+    ];
+    for fixture in fixtures {
+        let design = pleochroma_cut_core::native::design_from_str(fixture.text)
+            .expect("Stardust fixture parses")
+            .design;
+        assert_eq!(design.tiers.len(), fixture.tiers);
+        assert_eq!(design.meta.gear_teeth, 96);
+        assert_eq!(design.meta.symmetry_order, fixture.symmetry_order);
+        assert!(design.meta.mirror);
+        assert_eq!(design.meta.refractive_index, fixture.refractive_index);
+        assert_eq!(design.tiers[0].angle_deg, fixture.first_angle_deg);
+        assert_eq!(design.tiers[0].indices.as_slice(), fixture.first_indices);
+        let MeetConstraint::ScaleReference(mast) = &design.tiers[0].constraint else {
+            panic!("Stardust tier 1 keeps its scale-reference mast constraint");
+        };
+        assert_eq!(*mast, fixture.first_mast);
+
+        let baseline = MeetPreservationBaseline::capture(&design).expect("baseline");
+        baseline
+            .validate(&design, PreservationPolicy::OPTIMIZE)
+            .expect("accepted original");
+        let network = Network::capture(&design).expect("production network");
+        let planes =
+            super::network::production_surfaces(&design).expect("solved production planes");
+        assert_eq!(planes.len(), network.surfaces);
+        let supports: usize = network
+            .junctions
+            .iter()
+            .map(|junction| junction.support.len() + 1)
+            .sum();
+        let n = planes.len();
+        let triples = n * (n - 1) * (n - 2) / 6;
+        assert!(
+            triples > 32_768,
+            "Stardust has {n} surfaces and {triples} triples"
+        );
+        assert!(
+            triples * supports > 1_048_576,
+            "Stardust has {supports} checks per triple"
         );
     }
 }

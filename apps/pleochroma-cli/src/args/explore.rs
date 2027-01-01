@@ -11,7 +11,7 @@ use super::{
 };
 use pleochroma::{color::metrics::PATHS_TILT_RATING_DEFAULT_DEG, geometry::meet_solver::Block};
 use pleochroma_cut_core::explore::{
-    BudgetPreset, DEFAULT_MAX_PATHS, ExploreOptions, MAX_PATHS, MAX_STEPS, MoveFamily,
+    BudgetPreset, DEFAULT_MAX_PATHS, ExploreOptions, MAX_PATHS, MAX_STEPS, MoveFamily, Switch,
     TILT_RATING_WIDE_DEG,
 };
 use pleochroma_editor::optimize_view::parse_seed;
@@ -148,17 +148,24 @@ pub(super) fn parse_explore(args: &[String]) -> Result<Command, String> {
             }
             "--block" => options.block = Some(parse_block(cursor.value("--block")?)?),
             "--keep-outline" => {
-                options.keep_outline = parse_yes_no(word, cursor.value(word)?)?;
+                let on = parse_yes_no(word, cursor.value(word)?)?;
+                options.switches = options.switches.with(Switch::KeepOutline, on);
             }
             "--keep-meets" => {
-                options.keep_meet_points = parse_yes_no(word, cursor.value(word)?)?;
+                let on = parse_yes_no(word, cursor.value(word)?)?;
+                options.switches = options.switches.with(Switch::KeepMeetPoints, on);
             }
-            "--add-facets" => options.add_facets = parse_yes_no(word, cursor.value(word)?)?,
+            "--add-facets" => {
+                let on = parse_yes_no(word, cursor.value(word)?)?;
+                options.switches = options.switches.with(Switch::AddFacets, on);
+            }
             "--remove-merge" => {
-                options.remove_or_merge = parse_yes_no(word, cursor.value(word)?)?;
+                let on = parse_yes_no(word, cursor.value(word)?)?;
+                options.switches = options.switches.with(Switch::RemoveOrMerge, on);
             }
             "--table-crown" => {
-                options.change_table_and_crown = parse_yes_no(word, cursor.value(word)?)?;
+                let on = parse_yes_no(word, cursor.value(word)?)?;
+                options.switches = options.switches.with(Switch::ChangeTableAndCrown, on);
             }
             "--json" => json = true,
             "--csv" => csv = true,

@@ -181,6 +181,7 @@ mod tests {
         }
     }
 
+    /// a saved setting never loads as `auto` because its level was out of range.
     #[test]
     fn a_level_outside_the_spelling_range_displays_as_one_that_parses() {
         for level in [0, 1, 22, 23, 200] {
@@ -190,6 +191,8 @@ mod tests {
         }
     }
 
+    /// the side that sent `HELLO` offers only `Raw` and the `WELCOME`'s family, never
+    /// an encoding the other side did not name.
     #[test]
     fn a_hello_side_sender_is_limited_to_raw_and_the_welcome_family() {
         use PayloadEncoding::{Raw, ShuffleLz4, ShuffleZstd};

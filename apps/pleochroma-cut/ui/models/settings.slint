@@ -2,27 +2,79 @@
 // (`ui/components/parameters_panel/`; whether the panel is open and which tab shows is
 // `ParametersModel`): sample count, resolution, local-preview scale, compute-target
 // split, ray bounces, exposure/light, inclusion scattering, crystal-axis override,
-// girdle finish, edge rounding, physical size, and the HDR environment map.
+// girdle finish, edge rounding, the sentence about the size of a stone that is only viewed,
+// and the HDR environment map.
+// The values of the render settings the Simple interface hides, as the Render tab sends them
+// to `SettingsModel.advanced_in_use`.
+export struct HiddenRenderValues {
+    preview_size: int,
+    preview_spp: int,
+    motion_preview_index: int,
+    live_compute_index: int,
+    contribute_to_final_picture: bool,
+    local_compute_index: int,
+    bounce_index: int,
+    quality_preset_index: int,
+    ray_taps: int,
+    ray_fire: bool,
+    thumbnail_renderer_index: int,
+    thumbnail_backdrop_index: int,
+}
+
+// The values of the Lighting tab the Simple interface hides, as the tab sends them to
+// `SettingsModel.viewer_in_use` and `pose_in_use`. The two whole numbers are the shown values;
+// the two `_counts` say whether the control applies under the light on screen.
+export struct HiddenLightingValues {
+    glare_pct: int,
+    glare_counts: bool,
+    head_shadow_deg: int,
+    head_shadow_counts: bool,
+    tilt_deg: float,
+    turn_deg: float,
+    spin_deg: float,
+}
+
+// The six angles of the Lighting tab's degree boxes.
+export enum LookAngle { light-azimuth, light-elevation, map-rotation, stone-tilt, stone-turn, stone-spin }
+
+// Width and height of a picture in pixels.
+export struct PictureSize { width: int, height: int }
+
 export global SettingsModel {
+    // The value as a degree box shows it, one decimal.
+    pure callback degree_text(float) -> string;
+    // Applies the text typed for an angle: "" or the sentence why not. It shows no message.
+    callback commit_look_angle(LookAngle, string) -> string;
+    // Whether the hidden Viewer block, or the hidden Stone Pose rows, hold a value off its
+    // default (`gui::render::lighting_in_use`).
+    pure callback viewer_in_use(HiddenLightingValues) -> bool;
+    pure callback pose_in_use(HiddenLightingValues) -> bool;
     // Stable library thumbnail choice: 0 Path-Traced, 1 Ray-Traced.
-    in-out property <int> thumbnail_renderer_index: 0;
+    in property <int> thumbnail_renderer_index: 0;
     callback thumbnail_renderer_selected(int);
     // The tray catalogue thumbnails render on, as a backdrop index (1 Grey, 2 White,
     // 3 Black); Grey by default (`AppSettings::thumbnail_backdrop`).
-    in-out property <int> thumbnail_backdrop_index: 1;
+    in property <int> thumbnail_backdrop_index: 1;
     callback thumbnail_backdrop_selected(int);
     in property <int> ray_taps: 8;
     in property <bool> ray_fire: true;
     callback ray_taps_selected(int);
+    // What a choice of Anti-Aliasing does, for the export dialog, Edit Render Job and the Render tab.
+    public pure function anti_aliasing_hint(rays: int) -> string {
+        return rays == 1 ? "One ray per pixel, no smoothing of edges."
+            : rays + " rays at fixed places in every pixel. More rays give smoother edges and take longer.";
+    }
     callback ray_fire_selected(bool);
     // Carries the "Target Samples" slider's EXPONENT (3..=10 => 8..1024 samples), not
     // the sample count -- noise falls as 1/sqrt(N), so a linear control would spend
     // ~97% of its travel above 32 spp where each step barely changes anything visible.
-    // `gui::sample_scale` converts to/from the persisted count. Default 8.0 => 256
-    // samples (`settings::model::DEFAULT_TARGET_SAMPLES`).
+    // `gui::render::sample_scale` (`exponent_to_count`) converts it to the count. Default
+    // 8.0 => 256 samples (`settings::model::DEFAULT_TARGET_SAMPLES`).
     in-out property <float> target_samples_exponent: 8.0;
+    in property <int> target_samples_count: 256;
     // 12 Bounces default -- see the Render tab's pill ladder (4/8/12/24/64/128).
     in-out property <int> bounce_index: 2;
+    in property <int> bounce_count: 12;
     in-out property <float> exposure_val: 1.0;
     // Backdrop pill index: 0 = as lit, 1 = grey, 2 = white (default), 3 = black.
     in-out property <int> backdrop_index: 2;
@@ -70,11 +122,18 @@ export global SettingsModel {
     in property <float> light_elevation_max_deg: 88.8;
     // The one bounce ladder and the sample/thumbnail ranges every picker shares. Fed at
     // startup by `gui::render::parameter_constants` from `settings::model::BOUNCE_LADDER`
-    // and the `*_RANGE` constants; the literals here only matter before that runs, and
-    // later waves bind the pickers to these instead of keeping their own copies.
+    // and the `*_RANGE` constants; the literals here only matter before that runs. Every
+    // picker reads these.
     in property <[int]> bounce_ladder: [4, 8, 12, 24, 64, 128];
+    // The fixed sizes of the still export, by size preset. Fed at startup by
+    // `gui::render::parameter_constants` from `settings::model::STILL_SIZES`; the literals only
+    // matter before that runs.
+    in property <[PictureSize]> still_sizes: [{ width: 1920, height: 1080 }, { width: 3840, height: 2160 }];
     in property <int> live_samples_min_exponent: 3;
     in property <int> live_samples_max_exponent: 10;
+    in property <int> export_min_dimension: 16;
+    in property <int> export_max_dimension: 8192;
+    in property <int> video_min_dimension: 128;
     in property <int> export_samples_min_exponent: 3;
     in property <int> export_samples_max_exponent: 15;
     in property <int> preview_samples_min: 32;
@@ -86,7 +145,7 @@ export global SettingsModel {
     // stone size). This is the coefficient itself (what is persisted and shown); the slider
     // drags `inclusion_position` (0-1), and Rust derives the coefficient from it
     // (`render_setup::inclusion_scale`: `sigma_s = 2 * position^2`, finer at the clean end).
-    in-out property <float> inclusion_sigma_s: 0.0;
+    in property <float> inclusion_sigma_s: 0.0;
     in-out property <float> inclusion_position: 0.0;
     // Crystal-axis orientation override, off ("as cut") by default. `c_axis_tilt_deg`
     // (0-90 from the table normal) and `c_axis_azimuth_deg` (0-360 around the table
@@ -102,13 +161,17 @@ export global SettingsModel {
     in-out property <bool> girdle_frosted: false;
     // Facet edge (meet-point) rounding radius, `0.0`-`0.03`, sharp by default.
     in-out property <float> edge_rounding_radius: 0.0;
-    // Read-only mirror of the open design's girdle diameter (mm), 0 = not set. The design is the
-    // one place the width is edited (Stone tab / Preform tab); this is kept for color zoning.
-    in property <float> stone_width_mm: 0.0;
+    // What the SIZE section says about the width of a library design on the picture. Rust writes
+    // it when the stone on the picture changes.
+    in property <string> library_width_note;
+    // The same for the stone of a render job.
+    in property <string> job_width_note;
 
     // Live render resolution pill index: 0 = 640x480, 1 = 800x600 (default, matches
     // `RenderContext::default()`), 2 = 1280x720, 3 = 1920x1080.
     in-out property <int> resolution_index: 1;
+    in property <int> resolution_width: 800;
+    in property <int> resolution_height: 600;
     // Catalogue preview-thumbnail size (px) and quality (samples per pixel) -- ranges
     // (96-256px, 32-512spp) and defaults (160/256) from `bridge::preview_render`'s
     // measured cost table.
@@ -124,6 +187,12 @@ export global SettingsModel {
     // Live rendering's Local/Remote/Local+Remote choice once the camera settles. `2`
     // (Local+Remote) matches `LiveComputeTarget`'s own `Default`.
     in-out property <int> live_compute_target_index: 2;
+    // What actually traces the live view now (same 0/1/2 as above): the configured choice, but
+    // local without a remote set up, and remote only during a final-picture handoff. Pushed by
+    // Rust every poll tick (`gui::remote::effective_live_compute`).
+    in property <int> live_compute_effective_index: 2;
+    // The sentence naming both when the two differ; empty while they agree.
+    in property <string> live_compute_effective_note: "";
     // The merged live transfer of the remote (read-only here; edited in the Remote
     // Coordinator dialog, where the old "Live stream" and "Live transfer" are one control):
     // 0 = progressive full data (default; float deltas, combined with local samples), 1 = full
@@ -143,48 +212,24 @@ export global SettingsModel {
     // Whether this build has the `gpu` feature -- Rust-driven (`cfg!(feature =
     // "gpu")`), set once at startup, never user-settable.
     in property <bool> gpu_build: false;
-    // Whether this build has the retired `beam` feature -- Rust-driven (`cfg!(feature = "beam")`),
-    // set once at startup, never user-settable. False hides every beam control: the export dialog's
-    // and the tilt video's "Beam Tracing" boxes and the two Preferences switches.
-    in property <bool> beam_build: false;
+    // Whether a graphics card may trace part of the live view: this program's own, or a coordinator's.
+    out property <bool> graphics_card_may_trace: root.live_compute_effective_index != 0
+        || (root.gpu_build && root.local_compute_target_index != 0);
     // Whether this build has the optional `adaptive-sampling` feature -- Rust-driven
     // (`cfg!(feature = "adaptive-sampling")`), set once at startup, never user-settable.
     // False hides the "Adaptive Sampling" boxes of the export dialog and the tilt video.
     in property <bool> adaptive_sampling_build: false;
 
-    // HDR environment map: `env_map_path` is the typed path field's live text;
-    // `env_map_status`/`env_map_loaded` are Rust-driven read-outs.
-    // `gui::mod::apply_loaded_settings` seeds `env_map_path` from the last-loaded path
-    // at startup.
-    in-out property <string> env_map_path: "";
+    // The HDR map row, written by `gui::render::design_lighting::map_line`.
     in property <string> env_map_status: "";
-    // Fires when `env_map_status` changes (every load, clear, reset, saved lighting and design
-    // lighting writes it). Rust answers by setting `ViewportModel.env_map_name`
-    // (`gui::render::camera_lighting::setup_environment_map_callbacks`).
-    callback env_map_status_changed(string);
-    changed env_map_status => { env_map_status_changed(env_map_status); }
     in property <bool> env_map_loaded: false;
-    // HDR environment map: carries the typed path field's text; `pick_hdr_file` below
-    // only fills the field, this is a separate step.
-    callback load_env_map(string);
-    // Native file-open picker for `env_map_path` above. Void, not value-returning:
-    // the dialog runs off the UI thread (`gui::pickers`), so Rust pushes the chosen
-    // path into `env_map_path` itself once the picker completes, rather than this
-    // callback returning it synchronously (see `gui::render::camera_lighting::
-    // setup_environment_map_callbacks`'s own doc comment). A no-op on cancel:
-    // `env_map_path` is simply left unchanged.
-    callback pick_hdr_file(string);
-    callback clear_env_map();
 
-    // `reset_defaults`/`open_performance_graph` are not declared here:
-    // the Design panel's own same-named local function/callback do the
-    // real work directly against this global's other callbacks instead.
     callback target_samples_changed(int);
     // Carries the resolved (width, height) directly; a fixed pill list rather than a
     // slider since Slint never reports an `Image`'s actual on-screen size back to Rust.
     callback resolution_changed(int, int);
-    // Carries the pill's clicked index directly (`gui::mod::local_preview_scale_from_index`
-    // maps it to `LocalPreviewScale`).
+    // Carries the pill's clicked index directly
+    // (`gui::startup_settings::local_preview_scale_from_index` maps it to `LocalPreviewScale`).
     callback local_preview_scale_changed(int);
     // Carries the pill's clicked index directly (`gui::remote::live_compute_target_from_index`).
     callback live_compute_target_changed(int);
@@ -224,20 +269,26 @@ export global SettingsModel {
     callback c_axis_angles_changed(float, float);
     callback girdle_frosted_changed(bool);
     callback edge_rounding_changed(float);
-    callback stone_width_changed(float);
     // Stone tab effects (per design, see `gui::render::stone_effects`). The live handlers above
     // (and this one) only drive the picture; the debounced commit that writes the design is
     // `stone_effects_edited`. `stone_inclusion_edited` carries the slider POSITION (0-1).
     // (The Stone tab's reset is `ParametersModel.reset_stone_effects`, handled in Rust.)
     callback stone_inclusion_edited(float);
+    // Raised after every change of a Stone tab control; the handler decides whether there is
+    // something to commit.
     callback stone_effects_edited();
+    // Commits the Stone tab edit this window has captured but not yet written to the design
+    // (`gui::editor::callbacks::tier_actions::viewport_material`): `0` settled, `1` busy (try
+    // again), `2` refused (the edit was rejected, reported and dropped). The captured edit
+    // belongs to the handler, so each window has its own; without a handler it answers `0`.
+    callback flush_pending_effects() -> int;
 
-    // Whether any control that Simple mode hides is off its default: preview size and
-    // samples, motion preview, live compute, the final-picture share switch, local compute and
-    // the bounce cap, in that order (`gui::render::advanced_in_use`, which answers it and holds
-    // the defaults). The live transfer is per remote and not part of it. The Render tab
-    // shows "Some advanced settings are in use" in Simple mode while this is true.
-    pure callback advanced_in_use(int, int, int, int, bool, int, int) -> bool;
+    // Whether a setting that the Simple interface hides is off its default
+    // (`gui::render::advanced_in_use`, which holds the defaults). The bounce count speaks only
+    // under the Custom quality, because the other three tiles are offered in Simple. The live
+    // transfer is set per remote and is no part of it. The Render tab shows "Some advanced
+    // settings are in use" in the Simple interface while this is true.
+    pure callback advanced_in_use(HiddenRenderValues) -> bool;
 
     // Render & Output tab: the persisted output defaults, as one line each. The Export
     // and Tilt Video dialogs open with these values and write the ones they used back when a run
@@ -246,7 +297,7 @@ export global SettingsModel {
     in property <string> still_output_summary: "";
     in property <string> tilt_output_summary: "";
 
-    // --- R2R ---
+    // --- Quality preset ---
     // The Render tab's quality preset: 0 Draft, 1 Balanced (default), 2 High, 3 Custom. Rust owns
     // it (`settings::model::QualityPreset`): it is pushed at startup and after a tab reset and
     // when a preset is picked. A detail control (Target Samples, Render Resolution, Ray Bounces)

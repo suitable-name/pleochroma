@@ -17,22 +17,17 @@
 // there, and the MIS carry is set by the NEE).
 
 // `bounce_scatter_sample` for a stone without oriented inclusions: Beer-Lambert survival and the
-// scatter decision. Updates stokes and path_pdf; leaves origin, dir and k untouched.
+// scatter decision. Updates `RAY_STOKES` and `RAY_PATH_PDF`; leaves origin, dir and k untouched.
 fn ew_scatter_sample_plain(
     s: ptr<function, BounceRay>,
     h: ptr<function, BounceHit>,
     bounce: u32,
     seed0: u32,
-    alphas: array<f32, 8>,
 ) -> BounceScatterEvent {
-    var local_stokes = (*s).stokes;
-    var local_path_pdf = (*s).path_pdf;
     let sc = maybe_scatter_or_extinguish(
-        alphas, material.scattering_sigma_s, material.scattering_g, (*s).dir, (*h).hit.t,
-        material.absorption_path_scale, seed0, bounce, &local_stokes, &local_path_pdf,
+        material.scattering_sigma_s, material.scattering_g, (*s).dir, (*h).hit.t,
+        material.absorption_path_scale, seed0, bounce,
     );
-    (*s).stokes = local_stokes;
-    (*s).path_pdf = local_path_pdf;
     return BounceScatterEvent(sc.scattered, (*s).origin + sc.t_free * (*s).dir, sc.new_dir, 0u);
 }
 
@@ -52,16 +47,16 @@ fn ew_scatter_commit_plain(
     if (bounce > 4u) {
         var max_intensity: f32 = 0.0;
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            max_intensity = max(max_intensity, max((*s).stokes[k].x, 0.0));
+            max_intensity = max(max_intensity, max(RAY_STOKES[k].x, 0.0));
         }
         let q = clamp(max_intensity, RR_FLOOR, 1.0);
-        let rr_rand = f32(discrete_draw(seed0, bounce, RUSSIAN_ROULETTE_STREAM)) / 4294967295.0;
+        let rr_rand = unit_from_u32(discrete_draw(seed0, bounce, RUSSIAN_ROULETTE_STREAM));
         if (rr_rand > q) {
             return PHASE_TERMINATE;
         }
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            (*s).stokes[k] = (*s).stokes[k] * (1.0 / q);
-            (*s).split_radiance[k] = (*s).split_radiance[k] / q;
+            RAY_STOKES[k] = RAY_STOKES[k] * (1.0 / q);
+            RAY_SPLIT_RADIANCE[k] = RAY_SPLIT_RADIANCE[k] / q;
         }
     }
     return PHASE_END_STEP;
@@ -73,21 +68,20 @@ fn ew_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= ew.chunk_rays) {
         return;
     }
-    let core = ray_core[i];
-    if (core.ray_meta.z != TAG_SCATTER) {
+    let core = &ray_core[i];
+    if ((*core).ray_meta.z != TAG_SCATTER) {
         return;
     }
 
     var s = ew_load(i);
     var h = ew_hit_load(i);
-    let rc = transport_hoist_ray_constants(s.lambdas);
-    let seed0 = core.ray_meta.y;
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
+    let seed0 = (*core).ray_meta.y;
 
     var tag: u32 = TAG_SURFACE;
     if (bounce_scatter_applies(&s)) {
-        var alphas: array<f32, 8> = array<f32, 8>();
-        bounce_scatter_alphas(&s, rc, &alphas);
-        let ev = ew_scatter_sample_plain(&s, &h, ew.bounce, seed0, alphas);
+        segment_alphas(s.k, s.is_extraordinary, rc);
+        let ev = ew_scatter_sample_plain(&s, &h, ew.bounce, seed0);
         if (ev.scattered != 0u) {
             // The plain haze has no structure and no Bragg reflection. With NEE enabled, an HDR
             // scatter event is parked for `ew_nee_hg`.

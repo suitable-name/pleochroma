@@ -109,6 +109,7 @@ pub const fn packed_entry_count(plane_count: usize, tool_count: usize) -> usize 
 #[cfg(test)]
 mod tests {
     use super::{super::ToolSweep, *};
+    use crate::cast::f32_to_u32;
     use glam::Vec3;
 
     fn plane(i: u32) -> GpuFacetPlane {
@@ -167,12 +168,7 @@ mod tests {
                 tool.sweep_kind = sweep;
                 let rec = pack_tool_record(&tool);
                 // The shader reads `u32(v0.x)` and `u32(v0.y)`.
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "exact small non-negative floats, as the shader's `u32(...)` conversion"
-                )]
-                let (k, s) = (rec[0][0] as u32, rec[0][1] as u32);
+                let (k, s) = (f32_to_u32(rec[0][0]), f32_to_u32(rec[0][1]));
                 assert_eq!((k, s), (kind, sweep));
             }
         }
@@ -184,24 +180,14 @@ mod tests {
             let mut tool = ToolPrimitive::ball(Vec3::ZERO, 1.0);
             tool.kind = kind;
             let rec = pack_tool_record(&tool);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the shader's `u32(...)` conversion of the packed float"
-            )]
-            let k = rec[0][0] as u32;
+            let k = f32_to_u32(rec[0][0]);
             assert!(k > 3, "kind {kind} came back as {k}");
         }
         for sweep in [3_u32, (1 << 24) + 1] {
             let mut tool = ToolPrimitive::ball(Vec3::ZERO, 1.0);
             tool.sweep_kind = sweep;
             let rec = pack_tool_record(&tool);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the shader's `u32(...)` conversion of the packed float"
-            )]
-            let s = rec[0][1] as u32;
+            let s = f32_to_u32(rec[0][1]);
             assert!(s > 2, "sweep {sweep} came back as {s}");
         }
     }

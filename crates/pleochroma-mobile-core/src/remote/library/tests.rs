@@ -12,7 +12,10 @@ use pleochroma_library_mirror::{
     browse::DesignFile,
     testing::{FakeTransport, design_summary},
 };
-use pleochroma_net::messages::ErrorMsg;
+use pleochroma_net::{
+    library::MAX_LIBRARY_REPLY_LEN,
+    messages::{self, ErrorMsg},
+};
 use pleochroma_vault::model::frosting::StoredTierFrosting;
 
 use super::*;
@@ -170,10 +173,11 @@ fn a_summary_becomes_a_remote_card() {
     assert!(!card.mine && !card.synced && card.ignored);
 }
 
+/// The bound is the shared `MAX_LIBRARY_REPLY_LEN` of `pleochroma-net`, not a private one.
 #[test]
 fn a_reply_over_the_limit_drops_the_connection() {
     // A length prefix one byte past the limit: refused before any payload is read.
-    let prefix = (MAX_LIBRARY_REPLY + 1).to_le_bytes().to_vec();
+    let prefix = (MAX_LIBRARY_REPLY_LEN + 1).to_le_bytes().to_vec();
     let mut held = Some(FakeStream::from_bytes(prefix));
     let dials = Cell::new(0);
     let result = with_reconnect(
@@ -294,6 +298,26 @@ fn the_answer_deadline_is_reset_per_request() {
         assert_eq!(
             held.as_ref().map(|stream| stream.restarts),
             Some(2 * answered)
+        );
+    }
+}
+
+#[test]
+fn a_phone_session_says_what_its_error_means() {
+    let x = || "x".to_owned();
+    let rows = [
+        (RemoteLibraryError::Unreachable(x()), Failure::Unreachable),
+        (RemoteLibraryError::NoLibrary, Failure::Unreachable),
+        (RemoteLibraryError::Refused(x()), Failure::Unreachable),
+        (RemoteLibraryError::Cancelled, Failure::Unreachable),
+        (RemoteLibraryError::Interrupted(x()), Failure::Dropped),
+        (RemoteLibraryError::Failed(x()), Failure::Request),
+    ];
+    for (error, expected) in rows {
+        assert_eq!(
+            <PhoneLibrarySession<'_> as LibraryTransport>::failure(&error),
+            expected,
+            "{error:?}"
         );
     }
 }

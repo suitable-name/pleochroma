@@ -14,7 +14,7 @@ use crate::rough_plan::{
 fn plan_on(
     input: &PlanInput<'_>,
     piece_cap: Option<usize>,
-    on_progress: &mut dyn FnMut(PlanProgress) -> bool,
+    on_progress: &mut (dyn FnMut(PlanProgress) -> bool + Send),
 ) -> Option<Vec<RoughLayout>> {
     match piece_cap {
         Some(cap) => plan_with_piece_cap(input, cap, on_progress),
@@ -254,6 +254,7 @@ fn the_outline_shapes_have_more_than_100_points_inside_their_design_box() {
     }
 }
 
+/// Whole plans of the four model kinds with large outlines are sane on a small table.
 #[test]
 fn a_three_design_plan_over_the_four_model_kinds_with_large_outlines_is_sane() {
     // Three designs, one of each outline shape (box, octahedron, round). What a plan must
@@ -306,6 +307,8 @@ fn sweep_stops(calls: usize) -> BTreeSet<usize> {
     stops
 }
 
+/// A cancel at any progress call of a whole plan gives `None`; the sweep runs on a small
+/// table so each plan costs a fraction of a default one.
 #[test]
 fn a_cancel_at_any_progress_call_gives_none_for_a_cut_block_and_a_pebble() {
     // Every progress call of a plan is a cancel point, on any grid: the plans of the sweep

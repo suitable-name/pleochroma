@@ -4,12 +4,13 @@ use super::*;
 use crate::retarget::{
     CrownShift,
     anchors::anchored_candidate,
-    build_plan,
-    validity::{KNIFE_EDGE_PERCENT, MIN_GIRDLE_FRACTION, ValidityStatus},
+    test_fixtures::{brilliant, brilliant_at, selection_named, target_at, tier_named},
+    tests::{plan_for, resolved},
+    validity::{KNIFE_EDGE_PERCENT, MIN_GIRDLE_FRACTION, ValidityStatus, analyze},
 };
 use pleochroma::geometry::stone_metrics::{SolidStatus, build_solid_mesh};
 use pleochroma_cut_core::{
-    BuiltinMaterials, ConstraintTier, History, MaterialSelection, PreformSpec, ScheduleMeta,
+    ConstraintTier, History, MaterialSelection, PreformSpec, ScheduleMeta,
     design::{
         girdle_band::{corner_resolution, girdle_walls, wall_thinnest_within},
         hinge::FacetSide,
@@ -20,92 +21,38 @@ use pleochroma_cut_core::{
 /// The travel a retarget's facet turn implies, which the Retarget policy grants.
 mod turn;
 
+mod attempts;
+mod columns;
 mod meets;
-
-fn selection(name: &str) -> MaterialSelection {
-    MaterialSelection {
-        name: Some(name.to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: None,
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    }
-}
-
-fn brilliant() -> Design {
-    let mut design = Design::new(
-        PreformSpec::block(2.0, 1.0, 4.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    );
-    design.material = selection("Diamond");
-    design
-}
+mod relations;
 
 fn check_against_material(
     design: &Design,
-    target: &pleochroma_cut_core::ResolvedMaterial,
+    target: &StoneMaterial,
     crown: CrownShift,
 ) -> (RetargetPlan, RetargetCheck) {
-    let plan = build_plan(design, target, crown, &[]);
-    let current = pleochroma::optics::materials::GemMaterial::diamond();
+    let plan = plan_for(design, target, crown, &[]);
+    let current = resolved(&design.material);
     let inputs = CheckInputs {
         girdle: None,
         design,
         plan: &plan,
         current_gem: Some(&current),
-        lighting: LightingPreset::RingLights,
+        metrics: MetricsRequest::Measure,
     };
     let result = check_retarget(&inputs);
     (plan, result)
 }
 
 fn check(design: &Design, target: &str, crown: CrownShift) -> (RetargetPlan, RetargetCheck) {
-    let target = selection(target).resolve(&BuiltinMaterials);
+    let target = resolved(&selection_named(target));
     check_against_material(design, &target, crown)
 }
 
 /// A check against a bare refractive index (no named material).
 fn check_index(design: &Design, n_d: f64, crown: CrownShift) -> (RetargetPlan, RetargetCheck) {
-    let target = MaterialSelection {
-        name: None,
-        specific_gravity_override: None,
-        refractive_index_override: Some(n_d),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    }
-    .resolve(&BuiltinMaterials);
+    let target = target_at(n_d);
     check_against_material(design, &target, crown)
-}
-
-/// The brilliant as a 1.72 stone: the start of the emerald and sapphire cases.
-fn brilliant_at_172() -> Design {
-    let mut design = brilliant();
-    design.material = MaterialSelection {
-        name: None,
-        specific_gravity_override: None,
-        refractive_index_override: Some(1.72),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    design
-}
-
-fn tier_named(design: &Design, name: &str) -> usize {
-    design
-        .tiers
-        .iter()
-        .position(|tier| tier.name == name)
-        .expect("the tier exists")
 }
 
 fn is_structural_failure(reason: &InvalidReason) -> bool {
@@ -114,6 +61,12 @@ fn is_structural_failure(reason: &InvalidReason) -> bool {
         InvalidReason::GirdleGone
             | InvalidReason::NotClosed
             | InvalidReason::DoesNotSolve(_)
+            | InvalidReason::Solve(_)
+            | InvalidReason::PlaneLimit
+            | InvalidReason::Incomplete(_)
+            | InvalidReason::BaselineUnavailable(_)
+            | InvalidReason::MissingBaseline
+            | InvalidReason::MissingValidation
             | InvalidReason::FlatOffGirdle { .. }
     )
 }
@@ -123,13 +76,11 @@ fn a_same_material_retarget_is_valid_and_changes_no_mast() {
     let design = brilliant();
     let (_, result) = check(&design, "Diamond", CrownShift::default());
     assert_eq!(result.validity.status, ValidityStatus::Valid);
-    for anchor in &result.anchors {
-        assert!(
-            (anchor.new_mast - anchor.old_mast).abs() < 1e-5,
-            "tier {}",
-            anchor.tier_index
-        );
-    }
+    assert_eq!(result.candidate.as_ref(), Some(&design));
+    assert!(
+        result.anchors.is_empty(),
+        "a same-material retarget needs no anchors"
+    );
 }
 
 /// The gate's promise about the girdle's corners, whatever the verdict: the thinnest point
@@ -161,7 +112,7 @@ fn assert_corners_kept(result: &RetargetCheck) {
 
 /// The brilliant with every crown and pavilion facet at the position of a girdle wall, so
 /// each one cuts its wall along a level line: the girdle is as thick between the walls as
-/// anywhere else. A 1.72 stone, like [`brilliant_at_172`].
+/// anywhere else. A 1.72 stone, like [`brilliant_at`].
 fn level_brilliant_at_172() -> Design {
     const WALLS: [f64; 16] = [
         0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0, 78.0, 84.0,
@@ -276,7 +227,7 @@ fn assert_meets_survive_saving(result: &RetargetCheck, applied: &Design) {
 fn the_owners_sapphire_case_keeps_the_table_on_the_crown_side() {
     // n_D 1.72 to 1.7681 with a third of the shift on the crown: the table keeps its angle
     // and stays on the crown side.
-    let design = brilliant_at_172();
+    let design = brilliant_at(1.72);
     let crown = CrownShift {
         fraction: 0.33,
         scale_by_ratio: false,
@@ -330,7 +281,7 @@ fn the_owners_sapphire_case_keeps_the_table_on_the_crown_side() {
     // girdle. (A flat can still appear in `result.anchors`: that is the height refit
     // below, which keeps the table and the culet the size they were.)
     let original = analyze(&design, true).expect("the template solves and closes");
-    let (hinged, hinge_anchors) = anchored_candidate(&design, &plan, &original);
+    let (hinged, hinge_anchors) = anchored_candidate(&design, &plan, &original).unwrap();
     for flat in [table.tier_index, culet] {
         assert!(
             hinge_anchors.iter().all(|anchor| anchor.tier_index != flat),
@@ -390,7 +341,7 @@ fn follow_pavilion_moves_the_table_height_with_the_crown() {
     // The default policy: the crown follows the pavilion's stretch, so the whole stone is
     // the original stretched vertically. The table keeps its angle and its size; its
     // height follows the crown (the refit puts it where the stretched crown has it).
-    let design = brilliant_at_172();
+    let design = brilliant_at(1.72);
     let (plan, result) = check_index(&design, 1.7681, CrownShift::default());
     assert!(plan.crown.follow_pavilion);
     assert_eq!(
@@ -453,9 +404,9 @@ fn follow_pavilion_moves_the_table_height_with_the_crown() {
 
 #[test]
 fn the_owners_emerald_case_keeps_a_live_girdle_and_closes() {
-    // n_D 1.72 to 1.5791 with the crown scaled by the critical-angle ratio: steeper facets at
-    // fixed masts must keep a live girdle.
-    let design = brilliant_at_172();
+    // n_D 1.72 to 1.5791 with the crown scaled by the critical-angle ratio: steeper facets, each
+    // turned about its girdle edge (its mast re-anchored), must keep a live girdle.
+    let design = brilliant_at(1.72);
     let crown = CrownShift {
         fraction: 0.0,
         scale_by_ratio: true,
@@ -503,7 +454,7 @@ fn a_valid_verdict_never_hides_a_pinched_girdle() {
     // Retargets of the 1.72 stone both ways, small and large, crown moved and not: the
     // verdict is valid only when the corners keep their thickness, and refuses with that
     // reason when they do not.
-    let design = brilliant_at_172();
+    let design = brilliant_at(1.72);
     let ratio = CrownShift {
         fraction: 0.0,
         scale_by_ratio: true,
@@ -634,8 +585,8 @@ fn assert_ends_valid(design: &Design, plan: &RetargetPlan, result: &RetargetChec
                 design,
                 plan,
                 current_gem: None,
-                lighting: LightingPreset::RingLights,
                 settings: &settings,
+                checked: None,
             };
             let report = run_search(
                 &inputs,
@@ -656,13 +607,13 @@ fn assert_ends_valid(design: &Design, plan: &RetargetPlan, result: &RetargetChec
 fn the_hinge_keeps_the_girdle_where_the_plain_shift_destroys_it() {
     let design = brilliant();
     let original = analyze(&design, true).unwrap();
-    let target = selection("Quartz").resolve(&BuiltinMaterials);
+    let target = resolved(&selection_named("Quartz"));
     let crown = CrownShift {
         fraction: 0.0,
         scale_by_ratio: true,
         follow_pavilion: false,
     };
-    let plan = build_plan(&design, &target, crown, &[]);
+    let plan = plan_for(&design, &target, crown, &[]);
 
     // The plain shift: angles only, masts left alone.
     let mut shifted = design.clone();
@@ -676,17 +627,22 @@ fn the_hinge_keeps_the_girdle_where_the_plain_shift_destroys_it() {
     );
 
     // The anchored candidate.
-    let current = pleochroma::optics::materials::GemMaterial::diamond();
+    let current = resolved(&design.material);
     let inputs = CheckInputs {
         girdle: None,
         design: &design,
         plan: &plan,
         current_gem: Some(&current),
-        lighting: LightingPreset::RingLights,
+        metrics: MetricsRequest::Measure,
     };
     let result = check_retarget(&inputs);
     assert_ne!(result.anchors, Vec::new());
     // Whatever the verdict, the anchored candidate keeps a live girdle.
+    assert!(
+        result.validity.figures.girdle_now.is_some(),
+        "the anchored candidate keeps a live girdle: {:?}",
+        result.validity.reasons
+    );
     assert!(
         !result.validity.reasons.contains(&InvalidReason::GirdleGone),
         "{:?}",
@@ -711,23 +667,25 @@ fn applying_the_checked_anchors_is_one_undo_step() {
 fn metrics_cover_all_three_columns_when_the_design_names_a_material() {
     let design = brilliant();
     let (_, result) = check(&design, "Sapphire", CrownShift::default());
-    assert!(result.metrics.current_in_current.is_some());
-    assert!(result.metrics.current_in_target.is_some());
-    assert!(result.metrics.retargeted_in_target.is_some());
+    let candidate = result.candidate.as_ref().expect("a shifted design");
+    assert_eq!(
+        result.metrics,
+        columns::expected(&design, candidate, &selection_named("Sapphire"))
+    );
     assert_eq!(result.metrics.cells().len(), 9);
 }
 
 #[test]
 fn without_a_current_material_the_first_column_is_missing() {
     let design = brilliant();
-    let target = selection("Sapphire").resolve(&BuiltinMaterials);
-    let plan = build_plan(&design, &target, CrownShift::default(), &[]);
+    let target = resolved(&selection_named("Sapphire"));
+    let plan = plan_for(&design, &target, CrownShift::default(), &[]);
     let inputs = CheckInputs {
         girdle: None,
         design: &design,
         plan: &plan,
         current_gem: None,
-        lighting: LightingPreset::RingLights,
+        metrics: MetricsRequest::Measure,
     };
     let result = check_retarget(&inputs);
     assert!(result.metrics.current_in_current.is_none());
@@ -741,7 +699,16 @@ fn a_design_that_does_not_solve_is_unchecked_and_cannot_be_applied() {
     for tier in &mut design.tiers {
         tier.constraint = MeetConstraint::MeetExisting;
     }
-    let (_, result) = check(&design, "Sapphire", CrownShift::default());
+    let (plan, result) = check(&design, "Sapphire", CrownShift::default());
+    assert_eq!(result.metrics, RetargetMetrics::default());
+    let skipped = check_retarget(&CheckInputs {
+        girdle: None,
+        design: &design,
+        plan: &plan,
+        current_gem: Some(&resolved(&design.material)),
+        metrics: MetricsRequest::Skip,
+    });
+    assert_eq!(result, skipped);
     assert_eq!(result.validity.status, ValidityStatus::Unchecked);
     assert_eq!(result.anchors, Vec::new());
     assert!(!result.allows_apply());
@@ -751,17 +718,44 @@ fn a_design_that_does_not_solve_is_unchecked_and_cannot_be_applied() {
 #[test]
 fn a_stop_request_abandons_the_check() {
     let design = brilliant();
-    let target = selection("Sapphire").resolve(&BuiltinMaterials);
-    let plan = build_plan(&design, &target, CrownShift::default(), &[]);
+    let target = resolved(&selection_named("Sapphire"));
+    let plan = plan_for(&design, &target, CrownShift::default(), &[]);
     let inputs = CheckInputs {
         girdle: None,
         design: &design,
         plan: &plan,
         current_gem: None,
-        lighting: LightingPreset::RingLights,
+        metrics: MetricsRequest::Measure,
     };
-    assert!(run_check(&inputs, None, &|| true).is_none());
+    for metrics in [MetricsRequest::Measure, MetricsRequest::Skip] {
+        let (check, count) = crate::retarget::metrics::reference::count_columns(|| {
+            run_check(&CheckInputs { metrics, ..inputs }, None, &|| true)
+        });
+        assert!(check.is_none());
+        assert_eq!(count, 0);
+    }
 }
 
-#[path = "tests/cached_analysis.rs"]
+#[test]
+fn a_changed_design_is_not_the_one_the_change_was_checked_against() {
+    let design = brilliant();
+    let (_, result) = check(
+        &design,
+        "Sapphire",
+        CrownShift {
+            fraction: 0.33,
+            scale_by_ratio: false,
+            follow_pavilion: false,
+        },
+    );
+    let mut changed = design.clone();
+    changed.tiers[0].angle_deg += 1.0;
+    assert_eq!(
+        result.validated_edit(&changed),
+        Err("The design is not the one this change was checked against.".to_string())
+    );
+    assert!(result.validated_edit(&design).is_ok());
+}
+
 mod cached_analysis;
+mod stop;

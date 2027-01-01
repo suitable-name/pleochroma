@@ -2,363 +2,50 @@
 //! the detail page, the Simple interface's way in, the pop-out window, the live layers of Optical
 //! Diagnostics, the manual commands' window, the preview bar and the Optimize tab's "Lively" aim.
 //!
-//! At the wide size the four shots of a result (the gallery, the detail page, the preview bar and
-//! the pop-out window) show a real Quick run: `paths_real` puts it on the bench. Every other shot
-//! and every `_640` shot writes rows: the view data of a result is written to `PathsModel` the way
-//! the desktop glue writes it (`gui::editor::explore`), with the words of the blueprint and no
-//! pictures (the cards show their frames). The glue pushes its own state to the model when the mode
-//! changes and when an edit lands, so each of those shots opens the mode first, writes the data
-//! after it, and writes it again until it has stayed.
+//! Every figure on these pictures is real: the shots of a result (the gallery, the detail page,
+//! the preview bar and the pop-out window) show a Quick run, the shot of the look and the one of
+//! the live layers show a look, both of which `paths_real` puts on the bench at both sizes. The
+//! pop-out shots show the program's own window.
 //!
-//! Each shot comes in two sizes, 1440 x 900 and 640 x 480 (the `_640` file), as the blueprint's
-//! section 6.7 says. At 640 x 480 the Design place shows one pane: a shot of the inspector scrolls
-//! the side panel to the inspector's header and shows the whole window.
+//! Each shot comes in two sizes, 1440 x 900 and 640 x 480 (the `_640` file). At 640 x 480 the
+//! Design place shows one pane: a shot of the inspector scrolls the side panel to the
+//! inspector's header and shows the whole window.
 
 use crate::{
-    kit::{Rect, SMALL_SIZE, Sc, click_first, rect_of, size_window, sized_shots},
+    frame::{Pane, ScreenRect, find_inherits, heading},
+    kit::{
+        DOCK_SCROLL, INSPECTOR_SCROLL, SMALL_SIZE, Sc, WIDE_SIZE, click_first, inspector_crop,
+        inspector_shot, size_window, sized_shots,
+    },
     nav::FVS,
     paths_real,
-    support::{ElementHandle, app::pump},
+    support::{app::pump, driving, reach},
 };
 use pleochroma_cut::{
-    EditorModel, OpticalModel, OptimizeModel, PathsBadge, PathsBaseTile, PathsCard, PathsChip,
-    PathsFigureGroup, PathsFigureRow, PathsModel, PathsPictures, PathsRegionBar, PathsRegionSplit,
-    PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow, PathsWindow, PreferencesModel,
-    ViewportModel,
+    EditorModel, OpticalModel, OptimizeModel, PathBuilderModel, PathsModel, PreferencesModel,
+    SolidPreviewModel, SolverState, VerdictModel, ViewportModel, harness_kit::said,
+    harness_privacy::Said, harness_routes::control::Control, harness_support,
 };
-use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, VecModel, platform::WindowEvent};
-use uiprobe::screenshot::Shot;
+use pleochroma_cut_test_support::{
+    screen_rect::Rect,
+    shot_rules::{LiveLayerGeometry, LiveLayerWarning, first_layer, layer_drawn},
+};
+use slint::{ComponentHandle, Model, Rgba8Pixel, SharedPixelBuffer};
+use std::time::Duration;
+use uiprobe::{AccessibleRole, ElementHandle, screenshot::Shot};
 
-/// The wide window of these shots, logical pixels.
-const WIDE: (u32, u32) = (1440, 900);
 /// The place of "Lively" among the Optimize tab's aims (`optimize_view::LIVELY_PRESET_INDEX`).
 const LIVELY_INDEX: i32 = 7;
-/// How often a shot writes its data again while the glue answers with its own state.
-const WRITES: usize = 10;
-/// The least height of the inspector's visible part in a `_640` picture, logical pixels.
-const MIN_INSPECTOR_PX: f32 = 150.0;
-/// How far one wheel turn moves a scroll area, logical pixels.
-const WHEEL_PX: f32 = 100.0;
-/// How many wheel turns a search for a control may take in one scroll area.
-const WHEEL_TURNS: usize = 40;
-/// Room left above the inspector's header when the dock is scrolled to it, logical pixels.
-const HEADER_ROOM: f32 = 8.0;
-/// The scroll area of the Tiers tab's dock (`editor_view.slint`).
-const DOCK_SCROLL: &str = "EditorView::dock_scroll";
-/// The scroll area of the inspector's tab body (`editor_inspector.slint`).
-const INSPECTOR_SCROLL: &str = "EditorInspector::inspector_scroll";
 /// The Simple interface's button below the Optimize button.
-const EXPLORE_BUTTON: &str = "Explore Paths…";
+const EXPLORE_BUTTON: &str = "Explore Paths...";
 /// How long the manual command's first stone may take: the base analysis runs on a worker.
-const OPEN_SECS: u64 = 120;
-
-// ---------------------------------------------------------------------------------------------
-// The data
-// ---------------------------------------------------------------------------------------------
-
-/// A model of `items`.
-fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
-    ModelRc::new(VecModel::from(items))
-}
-
-/// A delta chip: `tone` 0 same, 1 better, 2 worse; `direction` 1 up, -1 down, 0 none.
-fn chip(text: &str, tone: i32, direction: i32) -> PathsChip {
-    PathsChip {
-        text: text.into(),
-        tone,
-        direction,
-        ..Default::default()
-    }
-}
-
-/// A cuttability badge: `tone` 0 neutral, 1 good, 2 warning.
-fn badge(text: &str, tone: i32) -> PathsBadge {
-    PathsBadge {
-        text: text.into(),
-        tone,
-        ..Default::default()
-    }
-}
-
-/// One row of "What the app sees".
-fn weakness(
-    code: &str,
-    sentence: &str,
-    link: &str,
-    layer: i32,
-    reported: bool,
-) -> PathsWeaknessRow {
-    PathsWeaknessRow {
-        code: code.into(),
-        sentence: sentence.into(),
-        tooltip: "Center observer share 26.5 %\nFace share 10.4 %".into(),
-        severity: 0.6,
-        reported_only: reported,
-        link: link.into(),
-        layer,
-    }
-}
-
-/// One path card.
-fn card(
-    id: i32,
-    title: &str,
-    sentence: &str,
-    badges: Vec<PathsBadge>,
-    chips: Vec<PathsChip>,
-) -> PathsCard {
-    PathsCard {
-        id,
-        title: title.into(),
-        addresses: "Addresses: viewer's reflection in the center".into(),
-        sentence: sentence.into(),
-        status_line: "Cuts to meet points; the girdle stays level.".into(),
-        badges: rows(badges),
-        chips: rows(chips),
-        rocked_tilt_deg: 10,
-        ..Default::default()
-    }
-}
-
-/// One step of the detail page's Steps section.
-fn step(phrase: &str, number: i32, chips: Vec<PathsChip>, last: bool) -> PathsStepRow {
-    PathsStepRow {
-        number,
-        phrase: phrase.into(),
-        chips: rows(chips),
-        last,
-    }
-}
-
-/// One row of a figures group.
-fn figure(label: &str, base: &str, path: &str, change: &str, tone: i32) -> PathsFigureRow {
-    PathsFigureRow {
-        label: label.into(),
-        base: base.into(),
-        path: path.into(),
-        change: change.into(),
-        tone,
-        ..Default::default()
-    }
-}
-
-/// The three shares of one region bar.
-const fn split(bright: f32, reflection: f32, dark: f32) -> PathsRegionSplit {
-    PathsRegionSplit {
-        bright,
-        reflection,
-        dark,
-    }
-}
-
-/// The weakness rows: three fired, one reported only.
-fn fill_sensing(model: &PathsModel<'_>) {
-    model.set_has_sensing(true);
-    model.set_weaknesses(rows(vec![
-        weakness(
-            "S1",
-            "About a quarter of the center mirrors the viewer, so it goes dark when you look straight down.",
-            "Show in Live Render",
-            1,
-            false,
-        ),
-        weakness(
-            "S2",
-            "The center returns light from one direction only. It is bright, but there is little contrast between its facets.",
-            "",
-            0,
-            false,
-        ),
-        weakness(
-            "S3",
-            "The center is darker than the rim because the light travels furthest there.",
-            "",
-            0,
-            false,
-        ),
-        weakness("S10", "Depth is 68 % of the width.", "", 0, true),
-    ]));
-}
-
-/// A finished result of three paths, with the base tile and the footer lines.
-fn fill_result(model: &PathsModel<'_>) {
-    fill_sensing(model);
-    model.set_has_base(true);
-    model.set_has_result(true);
-    model.set_base_tile(PathsBaseTile {
-        title: "Your design now".into(),
-        chips: rows(vec![
-            chip("Center reflection 27 %", 0, 0),
-            chip("Brilliance 84.9", 0, 0),
-            chip("Rated tilt, to ±30° 71.2", 0, 0),
-            chip("Center static 11 %", 0, 0),
-        ]),
-        rocked_axis: 0,
-        rocked_tilt_deg: -10,
-    });
-    let mut cards = vec![
-        card(
-            0,
-            "Culet facets",
-            "Adds 5 culet facets at 38.0°: the viewer's reflection in the center shrinks from 27 % to 6 %; the center is static over 41 % instead of 11 %.",
-            vec![
-                badge("Meet-point", 1),
-                badge("Girdle level", 0),
-                badge("+5 facets", 0),
-            ],
-            vec![
-                chip("Center reflection 6 % −21", 1, -1),
-                chip("Brilliance 84.1 −0.8", 0, 0),
-                chip("Rated tilt, to ±30° 71.6 +0.4", 0, 1),
-                chip("Center static 41 % +30", 2, 1),
-            ],
-        ),
-        card(
-            1,
-            "Deeper pavilion",
-            "Deepens the pavilion by 3 %: the viewer's reflection in the center shrinks from 27 % to 19 %.",
-            vec![badge("Meet-point", 1), badge("Same facets", 0)],
-            vec![
-                chip("Center reflection 19 % −8", 1, -1),
-                chip("Brilliance 85.3 +0.4", 0, 1),
-                chip("Rated tilt, to ±30° 69.8 −1.4", 2, -1),
-            ],
-        ),
-        card(
-            2,
-            "Pavilion split, 2 teeth",
-            "Splits the five mains into ten, 2 teeth apart: the center returns light from more directions.",
-            vec![
-                badge("2 tiers without a meet point", 2),
-                badge("+5 facets", 0),
-            ],
-            vec![
-                chip("Center light mix 63 +21", 1, 1),
-                chip("Brilliance 83.7 −1.2", 2, -1),
-            ],
-        ),
-    ];
-    cards[0].steps = 3;
-    model.set_card_pictures(rows(vec![PathsPictures::default(); cards.len()]));
-    model.set_cards(rows(cards));
-    model.set_summary("3 paths · Standard run · figures under the grading tray".into());
-    model.set_rated_tilt("Rated tilt, to ±30°".into());
-    model.set_tried_line(
-        "11 move types, 214 designs tried: 31 could not be cut to meet points, 9 too sensitive to cutting error, 166 worse than your design, 3 shown."
-            .into(),
-    );
-    model.set_tried_rows(rows(vec![
-        PathsTriedRow {
-            family: "Culet facets".into(),
-            tried: true,
-            text: "20 designs tried: 4 could not be cut to meet points, 1 shown".into(),
-        },
-        PathsTriedRow {
-            family: "Girdle facets".into(),
-            tried: false,
-            text: "not tried, Keep the Outline is on".into(),
-        },
-    ]));
-    model.set_selected(0);
-}
-
-/// The result with its gallery open.
-fn fill_gallery(model: &PathsModel<'_>) {
-    fill_result(model);
-    model.set_gallery_open(true);
-}
-
-/// The gallery with the detail page of the first path.
-fn fill_detail(model: &PathsModel<'_>) {
-    fill_gallery(model);
-    model.set_detail_open(true);
-    model.set_detail_counter("1 of 3".into());
-    model.set_detail_has_previous(false);
-    model.set_detail_has_next(true);
-    model.set_detail_groups(rows(vec![
-        PathsFigureGroup {
-            title: "Table up".into(),
-            note: "".into(),
-            measuring: false,
-            rows: rows(vec![
-                figure("Brilliance", "84.9", "84.1", "−0.8", 0),
-                figure("Windowing", "3.1 %", "3.1 %", "same", 0),
-            ]),
-        },
-        PathsFigureGroup {
-            title: "Rated tilt, to ±30°".into(),
-            note: "What this run rated the paths on.".into(),
-            measuring: false,
-            rows: rows(vec![figure("Brilliance", "71.2", "71.6", "+0.4", 0)]),
-        },
-        PathsFigureGroup {
-            title: "Tilt average to ±90°".into(),
-            note: "Your Tilt Average Range in Preferences. Not used to rate the paths.".into(),
-            measuring: true,
-            rows: rows(Vec::new()),
-        },
-    ]));
-    model.set_detail_regions(rows(vec![
-        PathsRegionBar {
-            region: "Center".into(),
-            base: split(73.5, 26.5, 0.0),
-            path: split(94.0, 6.0, 0.0),
-        },
-        PathsRegionBar {
-            region: "Rim".into(),
-            base: split(84.5, 1.5, 14.0),
-            path: split(84.3, 1.5, 14.2),
-        },
-    ]));
-    model.set_detail_sheet(rows(vec![PathsSheetRow {
-        tag: "New".into(),
-        order: 1,
-        code: "P4".into(),
-        name: "Culet".into(),
-        from: "".into(),
-        to: "38.00° 0 16 32 48 64".into(),
-        meets: "Meet P1, P2".into(),
-    }]));
-    model.set_detail_steps(rows(vec![
-        step(
-            "Culet facets",
-            1,
-            vec![chip("Center reflection 6 % −21", 1, -1)],
-            false,
-        ),
-        step(
-            "Smaller table",
-            2,
-            vec![chip("Brilliance 84.1 −0.8", 0, 0)],
-            false,
-        ),
-        step(
-            "Pavilion angles",
-            3,
-            vec![chip("Rated tilt, to ±30° 71.6 +0.4", 0, 1)],
-            true,
-        ),
-    ]));
-    model.set_map_path_label("Culet facets".into());
-}
-
-/// The gallery with the first path previewed.
-fn fill_preview(model: &PathsModel<'_>) {
-    fill_gallery(model);
-    model.set_previewed(0);
-    model.set_previewed_title("Culet facets".into());
-    model.set_preview_alone(true);
-}
-
-/// Whether the model still holds a result.
-fn holds_result(model: &PathsModel<'_>) -> bool {
-    model.get_cards().row_count() > 0
-}
-
-/// Whether the model still holds a sensing result.
-fn holds_sensing(model: &PathsModel<'_>) -> bool {
-    model.get_weaknesses().row_count() > 0
-}
+const COMMAND_SECS: u64 = 120;
+/// How long the look and the layers of Optical Diagnostics may take, in seconds.
+const LAYER_SECS: u64 = 120;
+/// The check box of the first of the two rock layers in the Optical Diagnostics panel.
+const STATIC_LAYER: &str = "Static when rocked layer";
+/// The check box of the other rock layer.
+const REFLECTION_LAYER: &str = "Viewer's reflection layer";
 
 // ---------------------------------------------------------------------------------------------
 // Getting there
@@ -369,12 +56,16 @@ fn size_main(sc: &Sc<'_, '_>, small: bool) {
     if small {
         sc.small();
     } else {
-        size_window(sc.ctx.app.ui(), WIDE);
+        size_window(sc.ctx.app.ui(), WIDE_SIZE);
     }
 }
 
 /// The Optimize tab of the design `FVS`, in the window size of the shot.
-fn optimize_tab(sc: &Sc<'_, '_>, small: bool) -> Result<(), String> {
+///
+/// # Errors
+///
+/// The design does not open.
+pub fn optimize_tab(sc: &Sc<'_, '_>, small: bool) -> Result<(), String> {
     sc.open_in_editor(FVS)?;
     sc.set_inspector_tab(2);
     size_main(sc, small);
@@ -382,109 +73,30 @@ fn optimize_tab(sc: &Sc<'_, '_>, small: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Opens the Paths view (the segment's work): the mode is written and the glue answers.
-fn open_paths(sc: &Sc<'_, '_>) {
-    let ui = sc.ui();
-    let model = ui.global::<PathsModel>();
-    model.set_active(true);
-    model.invoke_mode_changed();
-    pump(500);
-}
-
-/// Writes `fill` to the main window's model until `holds` says it has stayed.
-fn feed(sc: &Sc<'_, '_>, fill: fn(&PathsModel<'_>), holds: fn(&PathsModel<'_>) -> bool) {
-    let ui = sc.ui();
-    let model = ui.global::<PathsModel>();
-    for _ in 0..WRITES {
-        fill(&model);
-        pump(300);
-        if holds(&model) {
-            return;
-        }
-    }
-}
-
-/// The inspector, cropped out of the window.
-fn inspector_shot(sc: &Sc<'_, '_>) -> Result<Shot, String> {
-    let shot = sc.snap_main()?;
-    Ok(rect_of(&sc.view(), "EditorInspector")?.crop(&shot))
-}
-
-/// The main window's size in logical pixels.
-fn window_size(sc: &Sc<'_, '_>) -> (f32, f32) {
-    let ui = sc.ui();
-    let window = ui.window();
-    let size = window.size().to_logical(window.scale_factor());
-    (size.width, size.height)
-}
-
-/// The scroll area `id` of the main window.
-fn area_by_id(sc: &Sc<'_, '_>, id: &str) -> Result<ElementHandle, String> {
-    let view = sc.view();
-    let found = view.root.query_descendants().match_id(id).find_first();
-    found.ok_or_else(|| format!("the scroll area {id} is not on screen"))
-}
-
-/// Turns the mouse wheel by `dy` over `area` (negative: towards the end). The pointer is put on
-/// the area's right edge, under the scroll bar, so that no control of the content takes the wheel.
-fn wheel_over(sc: &Sc<'_, '_>, area: &ElementHandle, dy: f32) {
-    let (width, height) = window_size(sc);
-    let rect = Rect::of(area);
-    let visible = rect.bottom().min(height) - rect.y;
-    let at = LogicalPosition::new(rect.right().min(width) - 5.0, rect.y + visible / 2.0);
-    let ui = sc.ui();
-    let window = ui.window();
-    window.dispatch_event(WindowEvent::PointerMoved { position: at });
-    window.dispatch_event(WindowEvent::PointerScrolled {
-        position: at,
-        delta_x: 0.0,
-        delta_y: dy,
-    });
-    pump(200);
-}
-
 /// Scrolls the dock of the Tiers tab until the inspector's header is at the top of its visible part.
 fn inspector_to_top(sc: &Sc<'_, '_>) -> Result<(), String> {
-    let dock = area_by_id(sc, DOCK_SCROLL)?;
-    let mut last = f32::MAX;
-    for _ in 0..8 {
-        let top = rect_of(&sc.view(), "EditorInspector")?.y;
-        let need = top - Rect::of(&dock).y - HEADER_ROOM;
-        if need <= 1.0 || (last - top).abs() < 0.5 {
-            break;
-        }
-        last = top;
-        wheel_over(sc, &dock, -need);
-    }
+    let ui = sc.ui();
+    let dock = Pane::by_id(&ui, "MainWindow", DOCK_SCROLL)?;
+    dock.bring_to_top("the inspector", |view| find_inherits(view, "EditorInspector"))?;
     Ok(())
 }
 
 /// The whole window with the inspector's first rows under the status strip (the `_640` picture).
 ///
-/// A strip is never a picture: an inspector that shows less than [`MIN_INSPECTOR_PX`] is an error.
+/// A strip is never a picture: an inspector that shows too little is an error.
 fn pane_shot(sc: &Sc<'_, '_>) -> Result<Shot, String> {
     inspector_to_top(sc)?;
-    let inspector = rect_of(&sc.view(), "EditorInspector")?;
-    let dock = Rect::of(&area_by_id(sc, DOCK_SCROLL)?);
-    let (width, height) = window_size(sc);
-    let top = inspector.y.max(dock.y);
-    let visible = inspector.bottom().min(dock.bottom()).min(height) - top;
-    if visible < MIN_INSPECTOR_PX {
-        return Err(format!(
-            "the inspector shows {visible:.0} px of the {width:.0} x {height:.0} window: its \
-             header is at y {:.0} and it is {:.0} px high, the dock spans y {:.0} to {:.0}",
-            inspector.y,
-            inspector.h,
-            dock.y,
-            dock.bottom()
-        ));
-    }
+    inspector_crop(sc)?;
     sc.snap_main()
 }
 
 /// The inspector's shot: the crop of the inspector at the wide size, the whole window with the
 /// inspector's first rows at 640 x 480.
-fn inspector_view(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+///
+/// # Errors
+///
+/// The inspector does not show, or the capture fails.
+pub fn inspector_view(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     if small {
         pane_shot(sc)
     } else {
@@ -495,30 +107,12 @@ fn inspector_view(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
 /// Scrolls the inspector's body, then the dock, until a control labelled `label` is in the tree (a
 /// control scrolled out of a `ScrollView` is not); whether it is.
 fn show_label(sc: &Sc<'_, '_>, label: &str) -> bool {
-    for id in [INSPECTOR_SCROLL, DOCK_SCROLL] {
-        for _ in 0..WHEEL_TURNS {
-            if sc.view().try_find(label).is_some() {
-                return true;
-            }
-            let Ok(area) = area_by_id(sc, id) else {
-                break;
-            };
-            wheel_over(sc, &area, -WHEEL_PX);
-        }
-    }
-    sc.view().try_find(label).is_some()
-}
-
-/// Marks the gestures card ("IN THE VIEW") as seen, so that it is not on the picture.
-///
-/// The model's flag closes a card that was not touched; the callback also writes the settings of
-/// the harness profile, a throw-away copy.
-pub fn hide_gestures(sc: &Sc<'_, '_>) {
     let ui = sc.ui();
-    let viewport = ui.global::<ViewportModel>();
-    viewport.invoke_gestures_seen_set(true);
-    viewport.set_gestures_seen(true);
-    pump(300);
+    let shown_in = |id: &str| {
+        Pane::by_id(&ui, "MainWindow", id)
+            .is_ok_and(|pane| pane.bring_to_top(label, heading(label)).is_ok())
+    };
+    shown_in(INSPECTOR_SCROLL) || shown_in(DOCK_SCROLL) || sc.view().try_find(label).is_some()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -528,7 +122,7 @@ pub fn hide_gestures(sc: &Sc<'_, '_>) {
 /// `paths_1_idle.png`: the Paths view before the first look, in the Advanced interface.
 fn idle_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     optimize_tab(sc, small)?;
-    open_paths(sc);
+    sc.open_paths();
     sc.expand_inspector();
     inspector_view(sc, small)
 }
@@ -540,12 +134,13 @@ sized_shots!(
     idle_at
 );
 
-/// `paths_2_sensed.png`: the Paths view after "Look at This Design": three fired rows and one
-/// reported-only row.
+/// `paths_2_sensed.png`: the Paths view after "Look at This Design", with what the look found.
 fn sensed_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
-    optimize_tab(sc, small)?;
-    open_paths(sc);
-    feed(sc, fill_sensing, holds_sensing);
+    paths_real::create_design(sc)?;
+    size_main(sc, small);
+    sc.set_inspector_tab(2);
+    sc.open_paths();
+    paths_real::look_at_design(sc)?;
     sc.expand_inspector();
     inspector_view(sc, small)
 }
@@ -557,15 +152,19 @@ sized_shots!(
     sensed_at
 );
 
+/// Shrinks the window with a result to 640 x 480 and waits for the pictures at the new size.
+fn shrink_result(sc: &Sc<'_, '_>) -> Result<(), String> {
+    sc.small();
+    let ui = sc.ui();
+    paths_real::wait_for_pictures(sc, &ui.global::<PathsModel>())
+}
+
 /// `paths_3_gallery.png`: the gallery over the 3D view's slot, with the compact list in the
-/// inspector. Wide: a real run; 640: written rows.
-fn gallery_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+/// inspector.
+fn gallery_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+    paths_real::result(sc)?;
     if small {
-        optimize_tab(sc, true)?;
-        open_paths(sc);
-        feed(sc, fill_gallery, holds_result);
-    } else {
-        paths_real::result(sc)?;
+        shrink_result(sc)?;
     }
     sc.snap_main()
 }
@@ -577,16 +176,13 @@ sized_shots!(
     gallery_at
 );
 
-/// `paths_4_detail.png`: the detail page of the first path. Wide: a real run; 640: written rows.
-fn detail_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+/// `paths_4_detail.png`: the detail page of the first path.
+fn detail_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+    paths_real::result(sc)?;
     if small {
-        optimize_tab(sc, true)?;
-        open_paths(sc);
-        feed(sc, fill_detail, holds_result);
-    } else {
-        paths_real::result(sc)?;
-        paths_real::open_detail(sc)?;
+        shrink_result(sc)?;
     }
+    paths_real::open_detail(sc)?;
     sc.snap_main()
 }
 
@@ -597,7 +193,7 @@ sized_shots!(
     detail_at
 );
 
-/// `paths_5_simple.png`: the Simple interface; "Explore Paths…" under the Optimize button opens the
+/// `paths_5_simple.png`: the Simple interface; "Explore Paths..." under the Optimize button opens the
 /// Paths view with its link "‹ Back to Optimize".
 fn simple_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     optimize_tab(sc, small)?;
@@ -612,12 +208,12 @@ fn simple_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     }
     if !show_label(sc, EXPLORE_BUTTON) || !click_first(&sc.view(), EXPLORE_BUTTON) {
         return Err(
-            "the Simple interface's Optimize tab has no \"Explore Paths…\" button".to_owned(),
+            "the Simple interface's Optimize tab has no \"Explore Paths...\" button".to_owned(),
         );
     }
     pump(500);
     if !ui.global::<PathsModel>().get_active() {
-        return Err("the button \"Explore Paths…\" did not open the Paths view".to_owned());
+        return Err("the button \"Explore Paths...\" did not open the Paths view".to_owned());
     }
     inspector_view(sc, small)
 }
@@ -629,27 +225,15 @@ sized_shots!(
     simple_at
 );
 
-/// The written-rows gallery in its own window of 640 x 480.
-fn popout_rows(sc: &Sc<'_, '_>) -> Result<Shot, String> {
-    let window = PathsWindow::new().map_err(|error| error.to_string())?;
-    let model = window.global::<PathsModel>();
-    fill_gallery(&model);
-    model.set_window_advanced(true);
-    window.show().map_err(|error| error.to_string())?;
-    size_window(&window, SMALL_SIZE);
-    let shot = sc.snap_window("PathsWindow", &window);
-    let _ = window.hide();
-    shot
-}
-
-/// `paths_6_popout.png`: the gallery in its own window. Wide: a real run; 640: written rows.
-fn popout_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
-    if small {
-        popout_rows(sc)
+/// `paths_6_popout.png`: the gallery in the program's own window, after a real run at both sizes.
+fn popout_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+    paths_real::result(sc)?;
+    let size = if small {
+        SMALL_SIZE
     } else {
-        paths_real::result(sc)?;
-        paths_real::popout(sc)
-    }
+        paths_real::POPOUT_SIZE
+    };
+    paths_real::popout(sc, size)
 }
 
 sized_shots!(
@@ -659,27 +243,256 @@ sized_shots!(
     popout_at
 );
 
-/// `paths_7_live_layers.png`: the Path-Traced picture with Optical Diagnostics open and the two rock
-/// layers on (the layers draw once a look has landed; the panel's rows and caption show here).
-fn live_layers_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
-    sc.open_in_editor(FVS)?;
-    if small {
-        sc.small_on_picture();
-    } else {
-        size_main(sc, false);
+const fn rock_layer_control(label: &str) -> Control<'_> {
+    Control::named(label)
+        .role(AccessibleRole::Checkbox)
+        .inside_component("OpticalPanel")
+}
+
+/// The live Path-Traced pane must have come up from the Paths action itself.
+fn check_live_pane(sc: &Sc<'_, '_>, small: bool) -> Result<(), String> {
+    let ui = sc.ui();
+    let editor = ui.global::<EditorModel>();
+    let optical = ui.global::<OpticalModel>();
+    let solid = ui.global::<SolidPreviewModel>();
+    let viewport = ui.global::<ViewportModel>();
+    let view = sc.view();
+    let (width, height) = view.size;
+    let pane = editor.get_pane_shown();
+    if ui.get_active_tab() == 0
+        && solid.get_view_mode() == 1
+        && viewport.get_shows_editor_design()
+        && optical.get_panel_open()
+        && (!small || (pane == 0 && (width - 640.0).abs() < 0.5 && (height - 480.0).abs() < 0.5))
+        && find_inherits(&view, "SolidViewportView").is_some()
+    {
+        return Ok(());
     }
-    sc.set_view_mode(1);
-    pump(600);
+    Err(format!(
+        "Paths did not reveal the live design and diagnostics at {width}x{height}: \
+         place {}, pane {pane}, mode {}, own design {}, diagnostics open {}",
+        ui.get_active_tab(),
+        solid.get_view_mode(),
+        viewport.get_shows_editor_design(),
+        optical.get_panel_open(),
+    ))
+}
+
+/// The conditional overlay component, scoped to this viewport rather than the whole window.
+fn live_component(parent: &ElementHandle, name: &str) -> Result<Option<ElementHandle>, String> {
+    let mut found = parent
+        .query_descendants()
+        .match_inherits(name)
+        .find_all()
+        .into_iter();
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(format!("{name} occurs twice in the live-layer shot"));
+    }
+    Ok(first)
+}
+
+fn live_rect(element: &ElementHandle) -> Result<Rect, String> {
+    let opacity = element.computed_opacity();
+    if !opacity.is_finite() || opacity <= 0.0 {
+        return Err(format!(
+            "a live-layer component is mounted but invisible: {:?}",
+            element.type_name()
+        ));
+    }
+    Ok(Rect::of(element))
+}
+
+fn warning_actions(banner: &ElementHandle) -> Result<Vec<(String, Rect)>, String> {
+    banner
+        .query_descendants()
+        .match_accessible_role(AccessibleRole::Button)
+        .find_all()
+        .iter()
+        .map(|button| {
+            let label = button.accessible_label().unwrap_or_default();
+            Ok((label.to_string(), live_rect(button)?))
+        })
+        .collect()
+}
+
+fn live_warning_required(ui: &pleochroma_cut::MainWindow) -> bool {
+    let editor = ui.global::<EditorModel>();
+    let verdict = ui.global::<VerdictModel>();
+    !ui.global::<ViewportModel>().get_view_only()
+        && editor.get_enabled()
+        && !editor.get_solve_running()
+        && !verdict.get_problem_banner_hidden()
+        && (editor.get_solve_state() == SolverState::Failed
+            || (verdict.get_level() == 2 && !verdict.get_stale()))
+}
+
+fn check_live_layer_geometry(sc: &Sc<'_, '_>) -> Result<(), String> {
+    let view = sc.view();
+    let viewport = live_component(&view.root, "SolidViewportView")?
+        .ok_or("SolidViewportView is missing from the live-layer shot")?;
+    let component_rect = |name| {
+        live_component(&viewport, name)?
+            .as_ref()
+            .map(live_rect)
+            .transpose()
+    };
+    let banner = live_component(&viewport, "EditProblemBanner")?;
+    let actions = banner
+        .as_ref()
+        .map(warning_actions)
+        .transpose()?
+        .unwrap_or_default();
+    let warning = if let Some(banner) = &banner {
+        let slot = viewport
+            .query_descendants()
+            .match_id("DesignOverlays::banners")
+            .find_first()
+            .ok_or("the EditProblemBanner has no DesignBanners slot")?;
+        Some(LiveLayerWarning {
+            slot: live_rect(&slot)?,
+            bounds: live_rect(banner)?,
+            actions: &actions,
+        })
+    } else {
+        None
+    };
+    let figures = component_rect("EditFigures")?;
+    let (w, h) = view.size;
+    LiveLayerGeometry {
+        window: Rect { x: 0.0, y: 0.0, w, h },
+        viewport: live_rect(&viewport)?,
+        diagnostics: component_rect("OpticalPanel")?,
+        status: component_rect("StatusPill")?,
+        warning,
+        figures,
+    }
+    .check(live_warning_required(&sc.ui()))
+}
+
+/// Both layer checkboxes must be completely in the scroll viewport together for this shot.
+fn visible_layer_pair(
+    sc: &Sc<'_, '_>,
+    pane: &Pane<'_, pleochroma_cut::MainWindow>,
+    checked: [bool; 2],
+) -> bool {
+    let view = sc.view();
+    [STATIC_LAYER, REFLECTION_LAYER]
+        .into_iter()
+        .zip(checked)
+        .all(|(label, on)| {
+            rock_layer_control(label)
+                .find_all(&view)
+                .first()
+                .is_some_and(|handle| {
+                    let rect = Rect::of(handle);
+                    handle.accessible_checked() == Some(on)
+                        && pane
+                            .visible(rect)
+                            .is_some_and(|part| part.w >= rect.w - 0.5 && part.h >= rect.h - 0.5)
+                })
+        })
+}
+
+/// Presses the remaining real rock-layer checkbox and verifies its effect on the painted map.
+fn switch_on_other_layer(
+    sc: &Sc<'_, '_>,
+    layer: i32,
+    before: &SharedPixelBuffer<Rgba8Pixel>,
+) -> Result<(), String> {
     let ui = sc.ui();
     let optical = ui.global::<OpticalModel>();
-    optical.set_panel_open(true);
-    optical.set_pattern_sensed(true);
-    optical.set_pattern_ready(true);
-    optical.set_viewer_reflection(true);
-    optical.set_static_when_rocked(true);
-    pump(600);
-    hide_gestures(sc);
-    sc.snap_main()
+    let other = if layer == 1 {
+        STATIC_LAYER
+    } else {
+        REFLECTION_LAYER
+    };
+    let scene = harness_support::picture_scenes().ok_or("the live picture has no scene")?;
+    let credit = driving::press(sc.ctx.app, rock_layer_control(other))?;
+    let on = reach(
+        "the repainted pair of rock layers",
+        Duration::from_secs(LAYER_SECS),
+        || {
+            optical.get_viewer_reflection()
+                && optical.get_static_when_rocked()
+                && optical.get_pattern_ready()
+                && harness_support::picture_scenes() == Some(scene)
+                && optical.get_pattern_image().to_rgba8().is_some_and(|after| {
+                    after.width() == before.width()
+                        && after.height() == before.height()
+                        && after.as_bytes() != before.as_bytes()
+                })
+        },
+    );
+    credit.judge(on.is_ok());
+    on
+}
+
+/// `paths_7_live_layers.png`: the Path-Traced picture with both rock layers of Optical
+/// Diagnostics drawn over it.
+fn live_layers_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+    paths_real::create_design(sc)?;
+    size_main(sc, small);
+    sc.set_inspector_tab(2);
+    sc.open_paths();
+    paths_real::look_at_design(sc)?;
+    let ui = sc.ui();
+    let paths = ui.global::<PathsModel>();
+    let row_codes: Vec<i32> = paths.get_weaknesses().iter().map(|row| row.layer).collect();
+    let layer = first_layer(&row_codes)?;
+    // The link sets the view mode itself, so the quality is raised before it.
+    sc.publish_quality();
+    paths.invoke_show_in_live_render(layer);
+    let optical = ui.global::<OpticalModel>();
+    reach(
+        "the layer of the weakness",
+        Duration::from_secs(LAYER_SECS),
+        || {
+            let row_on = if layer == 1 {
+                optical.get_viewer_reflection()
+            } else {
+                optical.get_static_when_rocked()
+            };
+            optical.get_enabled() && optical.get_pattern_sensed() && row_on
+        },
+    )?;
+    check_live_pane(sc, small)?;
+    let pane = Pane::by_id(&ui, "MainWindow", "OpticalPanel::controls-scroll")?;
+    pane.bring_to_top("the check box of the first layer", heading(STATIC_LAYER))?;
+    if !visible_layer_pair(sc, &pane, [layer == 2, layer == 1]) {
+        return Err(
+            "both diagnostics checkboxes must be fully visible with only the link's layer on"
+                .into(),
+        );
+    }
+    sc.wait_live()?;
+    reach("the painted layer of the weakness", Duration::from_secs(LAYER_SECS), || {
+        optical.get_pattern_ready() && optical.get_pattern_image().size().width > 0
+    })?;
+    let first = optical
+        .get_pattern_image()
+        .to_rgba8()
+        .ok_or("the first layer has no RGBA map")?;
+    switch_on_other_layer(sc, layer, &first)?;
+    sc.wait_live()?;
+    let mut drawn = Ok(false);
+    reach("the drawn layers", Duration::from_secs(LAYER_SECS), || {
+        drawn = layer_drawn(
+            optical.get_pattern_sensed(),
+            optical.get_pattern_ready(),
+            optical.get_pattern_image().size().width,
+            &optical.get_pattern_note(),
+        );
+        drawn != Ok(false)
+    })?;
+    drawn?;
+    check_live_pane(sc, small)?;
+    if !visible_layer_pair(sc, &pane, [true, true]) {
+        return Err("both diagnostics checkboxes must stay fully visible and checked".into());
+    }
+    let shot = sc.snap_main()?;
+    check_live_layer_geometry(sc)?;
+    Ok(shot)
 }
 
 sized_shots!(
@@ -692,34 +505,37 @@ sized_shots!(
 /// `paths_8_manual_commands.png`: the window of "Add Culet Facets" over the tier table.
 ///
 /// The command builds the base analysis on a worker, which takes seconds: the shot waits (real
-/// time) until the model holds the command's kind, or says what the app answered instead.
+/// time) until the window holds a stone or a reason, or says what the app answered instead.
 fn manual_commands_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     size_main(sc, small);
-    sc.show_tiers();
+    sc.show_tiers()?;
     pump(400);
-    hide_gestures(sc);
     sc.ctx.app.clear_notice();
     let ui = sc.ui();
-    let editor = ui.global::<EditorModel>();
-    editor.invoke_builder_palette(1, -1);
-    let mut said = String::new();
-    let _ = Sc::wait(OPEN_SECS, || {
-        if editor.get_builder_kind() == 1 {
+    let builder = ui.global::<PathBuilderModel>();
+    builder.invoke_builder_open(1, -1);
+    let mut said: Option<Said> = None;
+    let answered = Sc::wait(COMMAND_SECS, || {
+        if matches!(builder.get_builder_status(), 2 | 3) {
             return true;
         }
-        if ui.get_toast_visible() {
-            said = ui.get_toast_message().to_string();
+        if let Some(text) = said::toast(&ui) {
+            said = Some(text);
             return true;
         }
         false
     });
-    if editor.get_builder_kind() != 1 {
-        return Err(if said.is_empty() {
-            format!("\"Add Culet Facets\" opened no window within {OPEN_SECS} s and said nothing")
-        } else {
-            format!("\"Add Culet Facets\" opened no window; the app said: {said:?}")
-        });
+    if !answered || builder.get_builder_kind() != 1 {
+        return Err(said.map_or_else(
+            || format!("\"Add Culet Facets\" gave no stone and no reason within {COMMAND_SECS} s"),
+            |said| {
+                format!(
+                    "\"Add Culet Facets\" opened no window; the app said: {}",
+                    said.safe(&sc.cfg.private_words)
+                )
+            },
+        ));
     }
     pump(800);
     sc.snap_main()
@@ -732,18 +548,13 @@ sized_shots!(
     manual_commands_at
 );
 
-/// `paths_9_preview_bar.png`: the viewport alone under the bar "Previewing: Culet facets". Wide: a
-/// real run; 640: written rows.
+/// `paths_9_preview_bar.png`: the viewport alone under the preview bar of the first path.
 fn preview_bar_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+    paths_real::result(sc)?;
     if small {
-        optimize_tab(sc, true)?;
-        open_paths(sc);
-        feed(sc, fill_preview, holds_result);
-    } else {
-        paths_real::result(sc)?;
-        paths_real::start_preview(sc)?;
+        shrink_result(sc)?;
     }
-    hide_gestures(sc);
+    paths_real::start_preview(sc)?;
     sc.snap_main()
 }
 

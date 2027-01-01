@@ -1,6 +1,6 @@
 //! Storage for `design_variants`: named copies of a whole design, kept per design UUID.
 //!
-//! See `Database::migrate_design_variants_table`'s doc comment (in `super::migrations`)
+//! See `DESIGN_VARIANTS_TABLE_SQL` (in `super::migrations::schema`)
 //! for the schema and why this is keyed by the design's UUID rather than by `entry_id`,
 //! and `crate::model::design_variant` for the models.
 //!
@@ -15,6 +15,9 @@ use crate::model::{
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
+
+/// The name of this repair in `library_repairs`.
+const PICTURE_REPAIR: &str = "variant_pictures_with_concave_tiers";
 
 /// The columns of a list or load query, in the order [`summary_of`] reads them.
 const SUMMARY_COLUMNS: &str = "variant_id, design_uuid, name, parent_variant_id, created_at, note";
@@ -231,4 +234,102 @@ impl Database {
             .with_context(|| format!("Failed to read the preview of variant {variant_id}"))?;
         Ok(found.flatten())
     }
+
+    /// Whether the stored pictures of concave variants were drawn again in this library.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails.
+    pub fn variant_pictures_checked(&self) -> Result<bool> {
+        Self::repair_done(&self.conn, PICTURE_REPAIR)
+    }
+
+    /// The variants whose design text names concave tiers, with that text, oldest first; empty
+    /// once the repair is recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a query fails.
+    pub fn variants_to_redraw(&self) -> Result<Vec<(i64, String)>> {
+        if self.variant_pictures_checked()? {
+            return Ok(Vec::new());
+        }
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT variant_id, design_text
+                     FROM design_variants
+                     WHERE instr(design_text, 'concave_tiers') > 0
+                     ORDER BY created_at, variant_id",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                }),
+            Vec::new(),
+        )
+        .context("Failed to read the variants whose pictures are to be drawn again")
+    }
+
+    /// Stores the new pictures (`None`: the design has none) and records the repair, in one
+    /// transaction. A variant that was deleted meanwhile is no error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction cannot start or commit, or a write fails.
+    pub fn store_redrawn_variants(&self, pictures: &[(i64, Option<Vec<u8>>)]) -> Result<()> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start storing the variant pictures")?;
+        for (variant_id, picture) in pictures {
+            let thumbnail = picture.as_deref().filter(|bytes| !bytes.is_empty());
+            tx.execute(
+                "UPDATE design_variants SET thumbnail_png = ?1 WHERE variant_id = ?2",
+                params![thumbnail, variant_id],
+            )
+            .with_context(|| format!("Failed to store the preview of variant {variant_id}"))?;
+        }
+        Self::mark_repair_done(&tx, PICTURE_REPAIR)?;
+        tx.commit()
+            .context("Failed to commit the variant pictures")
+    }
+
+    /// The PNG previews of the variants `variant_ids`, read with one query per
+    /// [`THUMBNAIL_BATCH`] ids instead of one per variant. A variant that has no preview, or
+    /// does not exist, is left out. The order follows the library, not `variant_ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a query fails.
+    pub fn variant_thumbnails(&self, variant_ids: &[i64]) -> Result<Vec<(i64, Vec<u8>)>> {
+        let mut found = Vec::new();
+        for batch in variant_ids.chunks(THUMBNAIL_BATCH) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let sql = format!(
+                "SELECT variant_id, thumbnail_png FROM design_variants
+                 WHERE thumbnail_png IS NOT NULL AND variant_id IN ({marks})
+                 ORDER BY variant_id"
+            );
+            // Through the statement cache, like every reader of a side table; the full batches
+            // share one text.
+            let mut statement = self
+                .conn
+                .prepare_cached(&sql)
+                .context("Failed to read the previews of the variants")?;
+            let rows = statement
+                .query_map(rusqlite::params_from_iter(batch.iter()), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .context("Failed to read the previews of the variants")?;
+            for row in rows {
+                found.push(row.context("Failed to read the previews of the variants")?);
+            }
+        }
+        Ok(found)
+    }
 }
+
+/// How many variant ids one query of [`Database::variant_thumbnails`] names (SQLite refuses
+/// more than 999 variables in old builds).
+pub const THUMBNAIL_BATCH: usize = 500;

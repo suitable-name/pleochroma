@@ -10,17 +10,31 @@ use glam::DVec3;
 
 use super::{
     BvhNode, MIN_AREA_FRACTION, MeshError, RAY_DIRECTIONS, WELD_FRACTION,
-    geometry::{bounds_of, index_u32, ray_meets_box, ray_meets_triangle, walk},
+    geometry::{bounds_of, index_u32, ray_meets_box, ray_meets_triangle, saturating_i64, walk},
 };
+
+#[cfg(test)]
+thread_local! {
+    /// The triangles the shell nesting of this thread tested with a ray (a test probe).
+    pub(super) static NESTING_TRIANGLE_TESTS: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
+}
 
 /// The grid-cell coordinate of one point coordinate, measured from the mesh's lowest corner, at
 /// the weld `quantum`.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a point is at most the mesh's size from its lowest corner, which is a bounded number of quanta for a mesh whose size is not astronomically larger than its weld distance; `as` saturates"
-)]
+///
+/// The conversion saturates, as `as` does, so a coordinate astronomically larger than the weld
+/// distance lands in the last cell instead of overflowing.
 fn cell_coordinate(coordinate: f64, quantum: f64) -> i64 {
-    (coordinate / quantum).floor() as i64
+    saturating_i64((coordinate / quantum).floor())
+}
+
+/// The grid cell of `p` in the weld grid whose origin is the mesh's lowest corner `low`: the
+/// distance from the corner is at most the mesh's size, so the cell stays small however far
+/// from the origin the mesh lies.
+pub(super) fn weld_cell(p: DVec3, low: DVec3, quantum: f64) -> [i64; 3] {
+    (p - low).to_array().map(|c| cell_coordinate(c, quantum))
 }
 
 /// The vertices of `tris` welded by proximity, and the triangles over them.
@@ -60,7 +74,7 @@ pub(super) fn weld_within(
             if let Some(&id) = exact.get(&bits) {
                 return id;
             }
-            let cell = (p - low).to_array().map(|c| cell_coordinate(c, quantum));
+            let cell = weld_cell(p, low, quantum);
             let id = near_vertex(&cells, &verts, cell, p, quantum).unwrap_or_else(|| {
                 verts.push(p);
                 let id = index_u32(verts.len() - 1);
@@ -334,6 +348,8 @@ fn enclosing_shells(
             order,
             |node| ray_meets_box(p, inv, node.min, node.max),
             |t| {
+                #[cfg(test)]
+                NESTING_TRIANGLE_TESTS.with(|count| count.set(count.get() + 1));
                 let shell = shell_of[t as usize];
                 if shell != own
                     && ray_meets_triangle(p, dir, tris[t as usize].map(|v| verts[v as usize]))

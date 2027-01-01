@@ -6,28 +6,9 @@
 //! dop arm points at the lap centre, so the scratches run parallel to the girdle, with the
 //! typical sweep. It is edited from the render UI (`gui::render::faceting_machine_ui`).
 
-use pleochroma::optics::raytracer::surface::{FacetingMachine, SweepRange};
+use pleochroma::optics::raytracer::surface::FacetingMachine;
+use pleochroma_editor::surface_finish::{machine_from_values, within_lap};
 use serde::{Deserialize, Serialize};
-use std::sync::{PoisonError, RwLock};
-
-/// The machine in force, set from the settings at startup and whenever the preference changes.
-/// Process-wide, so the library scans, batch renders, exports and headless jobs read it through
-/// [`current_faceting_machine`] without a parameter on every render path.
-static CURRENT: RwLock<FacetingMachine> = RwLock::new(FacetingMachine::DEFAULT);
-
-/// The faceting machine in force: the user's preference, or the default machine before the
-/// settings are loaded.
-#[must_use]
-pub fn current_faceting_machine() -> FacetingMachine {
-    *CURRENT.read().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Makes `setting` the machine in force ([`current_faceting_machine`]) and returns it.
-pub fn set_current_faceting_machine(setting: &FacetingMachineSetting) -> FacetingMachine {
-    let machine = setting.to_machine();
-    *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = machine;
-    machine
-}
 
 /// The faceting machine as it is stored in the settings file.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -72,33 +53,34 @@ impl FacetingMachineSetting {
         *self == Self::default()
     }
 
-    /// The machine the renderer takes. A hand-edited value that is not a number, a lap without a
-    /// radius or a sweep that runs backwards falls back to the default for that part, so a bad
-    /// file never reaches the tracer.
+    /// The setting with its mast and its sweep kept on its lap.
+    #[must_use]
+    pub fn within_lap(self) -> Self {
+        let (mast_distance_mm, [sweep_inner_mm, sweep_outer_mm]) = within_lap(
+            self.lap_radius_mm,
+            self.mast_distance_mm,
+            [self.sweep_inner_mm, self.sweep_outer_mm],
+        );
+        Self {
+            mast_distance_mm,
+            sweep_inner_mm,
+            sweep_outer_mm,
+            ..self
+        }
+    }
+
+    /// The machine the renderer takes, by the rule the browser uses too
+    /// ([`machine_from_values`]): an unusable hand-edited value falls back to the default for
+    /// that part.
     #[must_use]
     pub fn to_machine(self) -> FacetingMachine {
-        let default = FacetingMachine::DEFAULT;
-        let finite_or = |value: f32, fallback: f32| {
-            if value.is_finite() { value } else { fallback }
-        };
-        let lap_radius_mm = finite_or(self.lap_radius_mm, default.lap_radius_mm);
-        let lap_radius_mm = if lap_radius_mm > 0.0 {
-            lap_radius_mm
-        } else {
-            default.lap_radius_mm
-        };
-        let inner = finite_or(self.sweep_inner_mm, default.sweep.inner_mm).max(0.0);
-        let outer = finite_or(self.sweep_outer_mm, default.sweep.outer_mm).max(0.0);
-        FacetingMachine {
-            arm_offset_deg: finite_or(self.arm_offset_deg, default.arm_offset_deg)
-                .clamp(-360.0, 360.0),
-            lap_radius_mm,
-            mast_distance_mm: finite_or(self.mast_distance_mm, default.mast_distance_mm),
-            sweep: SweepRange {
-                inner_mm: inner.min(outer),
-                outer_mm: inner.max(outer),
-            },
-        }
+        machine_from_values(
+            self.arm_offset_deg,
+            self.lap_radius_mm,
+            self.mast_distance_mm,
+            self.sweep_inner_mm,
+            self.sweep_outer_mm,
+        )
     }
 }
 
@@ -132,20 +114,53 @@ mod tests {
         );
     }
 
-    /// The machine in force starts as the default and follows the preference once set. One test
-    /// for both steps: the value is process-wide, so two tests could not run side by side.
     #[test]
-    fn the_machine_in_force_follows_the_preference() {
-        assert_eq!(current_faceting_machine(), FacetingMachine::DEFAULT);
+    fn the_setting_round_trips_through_the_model_numbers_and_back_to_a_machine() {
         let setting = FacetingMachineSetting {
-            arm_offset_deg: 12.0,
-            ..FacetingMachineSetting::default()
+            arm_offset_deg: 12.5,
+            lap_radius_mm: 120.0,
+            mast_distance_mm: 35.0,
+            sweep_inner_mm: 50.0,
+            sweep_outer_mm: 100.0,
         };
-        let machine = set_current_faceting_machine(&setting);
-        assert_eq!(machine.arm_offset_deg.to_bits(), 12.0f32.to_bits());
-        assert_eq!(current_faceting_machine(), machine);
-        set_current_faceting_machine(&FacetingMachineSetting::default());
-        assert_eq!(current_faceting_machine(), FacetingMachine::DEFAULT);
+        let machine = setting.to_machine();
+        assert_eq!(FacetingMachineSetting::from_machine(&machine), setting);
+    }
+
+    #[test]
+    fn a_setting_with_an_unusable_lap_is_left_alone() {
+        let unusable = FacetingMachineSetting {
+            arm_offset_deg: 0.0,
+            lap_radius_mm: -3.0,
+            mast_distance_mm: 80.0,
+            sweep_inner_mm: 40.0,
+            sweep_outer_mm: 90.0,
+        };
+        assert_eq!(unusable.within_lap(), unusable);
+        let machine = unusable.to_machine();
+        assert_eq!(
+            FacetingMachineSetting::from_machine(&machine),
+            FacetingMachineSetting {
+                lap_radius_mm: 100.0,
+                ..unusable
+            }
+        );
+
+        let usable = FacetingMachineSetting {
+            lap_radius_mm: 50.0,
+            ..unusable
+        };
+        assert_eq!(
+            usable.within_lap(),
+            FacetingMachineSetting {
+                mast_distance_mm: 50.0,
+                sweep_inner_mm: 40.0,
+                sweep_outer_mm: 50.0,
+                ..usable
+            }
+        );
+
+        assert!(FacetingMachineSetting::default().within_lap().is_default());
     }
 
     #[test]

@@ -1,6 +1,18 @@
 //! The thumbnail cache kind selected by a frozen batch.
 
-use super::{BatchContext, CacheKind, PREVIEW_MAX_BOUNCES};
+use super::{BatchContext, PREVIEW_MAX_BOUNCES};
+use crate::{bridge::preview_render::CacheKind, gui::batch::stored_materials::StoredMaterials};
+use pleochroma::renderer::engine::EngineSpec;
+
+/// Whether the Ray-Traced renderer cannot draw a design in the library material `name`: it draws no
+/// Physics color data.
+pub(in crate::gui::batch::preview) fn refuses(
+    engine: EngineSpec,
+    materials: &StoredMaterials,
+    name: &str,
+) -> bool {
+    engine.is_ray() && materials.physics_color(name).is_some()
+}
 
 pub(super) const fn cache_kind(ctx: &BatchContext<'_>) -> CacheKind {
     if ctx.solid {
@@ -14,12 +26,14 @@ pub(super) const fn cache_kind(ctx: &BatchContext<'_>) -> CacheKind {
                 size: ctx.preview_size,
                 taps: ray.aa_taps,
                 fire: ray.fire,
+                max_bounces: PREVIEW_MAX_BOUNCES,
             }
         } else {
             CacheKind::RayPreview {
                 size: ctx.preview_size,
                 taps: ray.aa_taps,
                 fire: ray.fire,
+                max_bounces: PREVIEW_MAX_BOUNCES,
             }
         }
     } else {
@@ -31,47 +45,27 @@ pub(super) const fn cache_kind(ctx: &BatchContext<'_>) -> CacheKind {
     }
 }
 
-/// Catalogue materials store emitters beside `GemMaterial`; check before either lane dispatches.
-pub(super) fn refuses_fluorescence(
-    ctx: &BatchContext<'_>,
-    resolved: &crate::gui::editor::CataloguePlanes,
-    chosen: &pleochroma::optics::materials::GemMaterial,
-) -> bool {
-    use pleochroma_cut_core::native::{SnapshotColor, snapshot_color};
-    if resolved
-        .material
-        .as_ref()
-        .is_some_and(|m| m.has_body_color_override() || m.body_color_bands_override.is_some())
-    {
-        return false;
-    }
-    if ctx
-        .custom_materials
-        .iter()
-        .any(|m| m.name.eq_ignore_ascii_case(&chosen.name))
-    {
-        let rows = ctx
-            .db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_custom_materials();
-        let Ok(rows) = rows else {
-            return true;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::batch::test_records::library_with_recolored_glowing_design;
+    use pleochroma::renderer::engine::RenderEngine;
+
+    #[test]
+    fn the_ray_traced_rule_asks_the_engine_and_the_material() {
+        let (db, _) = library_with_recolored_glowing_design();
+        let materials = StoredMaterials::read(&db).expect("the library reads");
+        let ray = EngineSpec {
+            engine: RenderEngine::RayTraced,
+            ..EngineSpec::default()
         };
-        return crate::gui::optics::crystal_optics::custom_material_fluorescence_from_rows(&rows)
-            .iter()
-            .any(|(name, glow)| name.eq_ignore_ascii_case(&chosen.name) && !glow.is_empty());
+        assert!(refuses(ray, &materials, "Glow Ruby"));
+        assert!(refuses(ray, &materials, "GLOW RUBY"));
+        assert!(!refuses(ray, &materials, "Quartz"));
+        assert!(!refuses(EngineSpec::default(), &materials, "Glow Ruby"));
+        assert_eq!(
+            materials.names_with_physics_color().collect::<Vec<_>>(),
+            ["Glow Ruby"]
+        );
     }
-    if pleochroma::optics::materials::GemMaterial::by_name(&chosen.name).is_some() {
-        return false;
-    }
-    resolved
-        .custom_material
-        .as_ref()
-        .is_some_and(|snapshot| match snapshot_color(snapshot) {
-            SnapshotColor::Physics(mode) => !mode
-                .fluorescence(pleochroma::optics::chromophore::ChromophoreCatalogue::global())
-                .is_empty(),
-            _ => false,
-        })
 }

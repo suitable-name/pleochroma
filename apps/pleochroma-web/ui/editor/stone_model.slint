@@ -1,0 +1,272 @@
+// The inspector's Stone tab state, pushed by `src/editor/stone` and edited by `stone_tab.slint`
+// and its color tiles (`stone_color_tiles.slint`).
+// A global is only a Rust type if `app.slint`'s export block names it.
+
+export global StoneModel {
+    // -- The material card ---------------------------------------------------------------
+    // The design material's name ("No material" when the design names none), its crystal family
+    // line, its dispersion and that chip's tooltip (the last three empty without a known
+    // material).
+    in property <string> material-name: "";
+    in property <string> family-text: "";
+    in property <string> dispersion-text: "";
+    in property <string> dispersion-tip: "";
+    // The Material Menu (the "..." button on the card) and the RI Override row are open.
+    in-out property <bool> menu-open: false;
+    in-out property <bool> ri-open: false;
+    // Custom RI... was picked and no index is typed yet.
+    in property <bool> custom-ri-pending;
+    // The design has an index and no material name.
+    in property <bool> custom-ri-set;
+    out property <bool> custom-ri: root.custom-ri-pending || root.custom-ri-set;
+    // The design's color face up; transparent when it is not known.
+    in property <color> design-color;
+    in property <[string]> material-options: [];
+    in property <int> material-index: 0;
+    // The field's text: what is typed, else the design's index. Rust writes it.
+    in-out property <string> ri-text: "";
+    // The design's own index override with four decimals, "" for none.
+    in property <string> design-ri-text: "";
+    // Why the typed index was refused, "" when it was not.
+    in property <string> ri-problem: "";
+    // The design's color tiles (`pleochroma_web_core::design_color::DesignColors`, the keyed
+    // list of `pleochroma_editor::material::color_entries_for_design`): "Material Default", the
+    // material's color variants (built in, then the cutter's saved ones), the generic presets
+    // (one-color materials only), then the last entry "Custom...", which opens the editor. The
+    // list has a different length for every material. `color-swatches`, `color-across` and
+    // `color-tips` hold one entry per row: the face-up color, the color across the crystal
+    // axis of a pleochroic tile (`color-split` is true while that second color differs from the
+    // face-up one) and the tooltip.
+    in property <[string]> color-options: [];
+    in property <[color]> color-swatches: [];
+    in property <[color]> color-across: [];
+    in property <[bool]> color-split: [];
+    in property <[string]> color-tips: [];
+    // The body color can be chosen: false for a zoned material, whose color comes from its
+    // zones (the tiles are grayed out with a note).
+    in property <bool> color-enabled: true;
+    // The design's own girdle width as text ("{mm:.4}", "" when unset), pushed from Rust; the
+    // SIZE section's status sentence reads this, never the scratch text the field shares with
+    // the Preform tab.
+    in property <string> design-width-text: "";
+    // The design keeps a one-color (legacy) color on a pleochroic material: it renders as saved;
+    // "Convert..." opens the editor on it.
+    in property <bool> color-legacy-note: false;
+    // The row of the design's own color. Rust writes it on every refresh; a pick asks with
+    // `color-picked`.
+    in property <int> color-index: 0;
+    // The inline L*C*h color editor under the color tiles ("Custom").
+    in-out property <bool> color-picker-open: false;
+    // Its state: the sliders (CIE L*, C*, h at D65), the solved color's swatches in stones 3, 5
+    // and 10 mm wide and in the stone itself with their captions, the reachability badge.
+    in-out property <float> lch-tone: 55.0;
+    in-out property <float> lch-chroma: 40.0;
+    in-out property <float> lch-hue: 260.0;
+    in property <[color]> lch-swatches: [];
+    in property <[string]> lch-swatch-labels: [];
+    in property <string> lch-badge-text: "";
+    in property <bool> lch-reachable: true;
+    in property <bool> lch-has-solution: false;
+    // One row per direction of the stone (Along / Across the Axis, Alpha / Beta / Gamma); a
+    // one-color stone has none. The sliders edit the active row.
+    in property <[string]> lch-axis-labels: [];
+    in property <[string]> lch-axis-captions: [];
+    in property <[string]> lch-axis-hints: [];
+    in property <[color]> lch-axis-colors: [];
+    in-out property <int> lch-axis-active: 0;
+    // The sliders' color on the screen: where the picker opens.
+    in property <color> lch-edited-color;
+    in property <bool> lch-can-save-variant: false;
+    in-out property <string> lch-variant-name: "";
+    in property <string> effective-ri-text: "";
+    in property <string> critical-angle-text: "";
+    // Where the effective RI came from (`pleochroma_editor::material::ri_source_text`).
+    in property <string> ri-source-text: "";
+    // The inferred-material guess ("Sapphire? (from RI 1.76)"), `""` once a material is
+    // named; the name it would set; the other candidates within tolerance.
+    in property <string> guess-text: "";
+    in property <string> guess-name: "";
+    in property <string> guess-others: "";
+
+    // -- The MATERIAL EFFECTS section ----------------------------------------------------
+    // The design's stone effects, pushed from its render effects: whether the girdle is
+    // frosted, the edge-rounding radius, the inclusion haze coefficient and the haze slider's
+    // position on 0..=1 (`pleochroma::render_setup::inclusion_scale::sigma_s_to_position`).
+    // `edges-folded` and `clarity-folded` are the fold state of the Girdle & Edges and
+    // Clarity cards, both folded at first as on a fresh desktop install; `confirming-reset`
+    // is true after the first press of Reset This Tab while "Reset Stone?" is asked.
+    in-out property <bool> frosted: false;
+    in-out property <float> edge-rounding: 0.0;
+    in property <float> haze-sigma: 0.0;
+    in-out property <float> haze-position: 0.0;
+    in-out property <bool> edges-folded: true;
+    in-out property <bool> clarity-folded: true;
+    in-out property <bool> confirming-reset: false;
+    // The Frosted Girdle switch: apply its value to the design as one undo step.
+    callback frosted-toggled(bool);
+    // The Edge Rounding slider moved during a gesture: apply the radius to the design (one
+    // coalesced undo step for the whole gesture).
+    callback rounding-moved(float);
+    // The Edge Rounding slider was let go: end the gesture and complete its lesson step.
+    callback rounding-released();
+    // The Inclusion Haze slider moved during a gesture: apply its position to the design (one
+    // coalesced undo step for the whole gesture).
+    callback haze-moved(float);
+    // The Inclusion Haze slider was let go: end the gesture and complete its lesson step.
+    callback haze-released();
+    // Confirm on "Reset Stone?": put every stone effect back to off as one undo step.
+    callback reset-confirmed();
+
+    // A Material list row was picked: apply it at once (one undo step).
+    callback material-picked(int);
+    // A body color tile was picked: apply its row at once, one undo step.
+    callback color-picked(int);
+    // A key was typed in the RI Override field: the text waits until it is applied.
+    callback ri-typed(string);
+    // Enter in the RI Override field, or leaving it: apply the typed index.
+    callback ri-accepted();
+    // Escape: the typed text goes, the field shows the design's index again, and a Custom RI
+    // question ends.
+    callback ri-dismissed();
+    // Enter or leaving the SIZE section's Girdle Width field: set the typed width in the
+    // design as one undo step (arithmetic allowed; blank clears it).
+    callback width-entered(string);
+    // The SIZE section's status sentence for the typed scratch text and the design's own
+    // width text (`pleochroma_editor::stone_look::width_status`).
+    pure callback width-status(string, string) -> string;
+    // The editor opened: seed the sliders from the design's color and solve.
+    callback lch-open();
+    // A slider was let go: solve the typed tone / saturation / hue for the design's path
+    // (`solve_body_color`, on the UI thread).
+    callback lch-edited(float, float, float);
+    // The hue/saturation/brightness picker's color: converted to L*C*h and solved.
+    callback lch-picked(color);
+    // Apply Color. True when the press was carried out: the editor closes. False: the reason is
+    // in the message and the editor stays.
+    callback lch-apply() -> bool;
+    // A direction row was picked: the sliders show and edit that row.
+    callback lch-axis-selected(int);
+    // "Save as Variant...": keep the solved colors under the typed name for this material.
+    callback lch-save-variant(string);
+    // "Set Material" on the guess badge: confirms the guessed name as the design's material.
+    callback set-material-from-guess();
+}
+
+// The Stone tab's Crystal Axis card state, pushed by `src/editor/stone/axis.rs` from
+// `pleochroma_web_core::stone_tab::axis_card` (the shared rule in
+// `pleochroma_editor::crystal_axis`). A global is only a Rust type if `app.slint`'s export
+// block names it.
+export global AxisCardModel {
+    // The name of the material the card's axis belongs to; empty when the design's material
+    // resolves to nothing.
+    in property <string> material-name: "";
+    // Whether the material has a crystal axis to orient (false for an isotropic material).
+    in property <bool> axis-available: false;
+    // Whether the material is biaxial (then the Second Axis is part of its orientation).
+    in property <bool> biaxial: false;
+    // For a biaxial material: which principal direction each axis sets, and 2V; else empty.
+    in property <string> biaxial-text: "";
+    // Whether the axis is set for this stone rather than taken from the material.
+    in property <bool> set-for-stone: false;
+    // The Crystal Axis tilt from the table normal, degrees (0 to 90).
+    in-out property <float> tilt: 0.0;
+    // The Crystal Axis azimuth around the table normal, degrees (0 to 360).
+    in-out property <float> azimuth: 0.0;
+    // Whether the Second Axis of a biaxial stone is set, and its turn, degrees (0 to 180).
+    in property <bool> second-set: false;
+    in-out property <float> second-turn: 0.0;
+    // The geometry preset buttons the axis offers, by label and tooltip: Through the Table
+    // and In the Table Plane, then Along the Width while `width-available`.
+    in property <[string]> geometry-labels: [];
+    in property <[string]> geometry-hints: [];
+    // Whether the design's width direction is known (a solved stone), so Along the Width is
+    // offered.
+    in property <bool> width-available: false;
+    // The material's color-named presets by name, with the face-up color each gives.
+    in property <[string]> color-labels: [];
+    in property <[color]> color-swatches: [];
+    // The preset the axis equals: 0 to 2 the geometry presets in button order, 3 and up the
+    // color presets in order, -1 none.
+    in property <int> active-preset: -1;
+    // One plain sentence under the controls (the Second Axis note), "" for none.
+    in property <string> note: "";
+    // Whether the render follows the design ("Linked to Design" on the Render tab).
+    in property <bool> linked: true;
+    // The fold state of the card; folded at first as the other MATERIAL EFFECTS cards are.
+    in-out property <bool> axis-folded: true;
+
+    // "Set for This Stone" (true) or "As Material" (false) was chosen.
+    callback set-for-stone-chosen(bool);
+    // Geometry preset `index` of the geometry buttons was chosen.
+    callback geometry-preset-chosen(int);
+    // Color preset `index` of `color-labels` was chosen.
+    callback color-preset-chosen(int);
+    // The Tilt or Azimuth slider moved to (tilt, azimuth) during a gesture: apply the angles
+    // to the design (one coalesced undo step for the whole gesture).
+    callback angles-moved(float, float);
+    // The Tilt or Azimuth slider was let go: end the gesture.
+    callback angles-released();
+    // The Second Axis "Set" (true) or "Not Set" (false) pill was chosen.
+    callback second-axis-chosen(bool);
+    // The Second Axis Turn slider moved during a gesture.
+    callback second-turn-moved(float);
+    // The Second Axis Turn slider was let go: end the gesture and report the change.
+    callback second-turn-released();
+}
+
+// The Stone tab's Clarity card state: the Inclusions group under the Inclusion Haze row,
+// pushed by `src/editor/stone/clarity.rs` from `pleochroma_web_core::stone_tab::clarity_card`
+// (the shared rule in `pleochroma_editor::inclusions`). A global is only a Rust type if
+// `app.slint`'s export block names it.
+export global ClarityModel {
+    // The inclusion presets the design's material offers, in row order (for a sapphire Fine
+    // Silk, Rutile Silk and Star Silk), and whether each row is blocked: a preset that waits
+    // for a Second Axis set for this stone with the Crystal Axis.
+    in property <[string]> names: [];
+    in property <[bool]> blocked: [];
+    // The preset the design uses, "" for None.
+    in property <string> preset: "";
+    // The preset's density, 0.0 to 1.0; 0.35 is the catalogue strength.
+    in-out property <float> density: 0.35;
+    // Whether the Silk Turn is set about the crystal axis, and the turn in degrees (0 to 180).
+    in-out property <bool> turn-set: false;
+    in-out property <float> turn: 0.0;
+    // The sheen choice: 0 Preset's Own, 1 Soft, 2 Sharp.
+    in-out property <int> sheen: 0;
+    // The silk color choice: 0 Preset's Own, 1 Gray, 2 Slightly Blue, 3 Blue.
+    in-out property <int> silk-color: 0;
+    // One plain sentence under the controls: why a preset waits, that the material has no
+    // preset, or that the saved preset is not one of this material's ("" for none).
+    in property <string> note: "";
+    // A custom material's own inclusion families: how many it carries (0 for a built-in) and
+    // the read-only line naming them ("" for none).
+    in property <int> own-count: 0;
+    in property <string> own-text: "";
+    // Show Silk Directions: draw the inclusion directions over the stone. A view aid: it is
+    // not saved with the design and stays usable while the guide locks design settings.
+    in-out property <bool> show-silk-directions: false;
+    // Whether the render engine is Ray-Traced (engine 1), which does not draw inclusions.
+    in property <bool> ray-traced: false;
+
+    // An inclusion preset row, or "None" (`""`), was clicked: apply the preset as one undo
+    // step (a blocked row changes nothing).
+    callback preset-chosen(string);
+    // The Density slider moved during a gesture: apply its value to the design (one coalesced
+    // undo step for the whole gesture).
+    callback density-moved(float);
+    // The Density slider was let go: end the gesture.
+    callback density-released();
+    // Set Silk Turn changed: apply the switch as one undo step.
+    callback turn-set-toggled(bool);
+    // The Silk Turn slider moved during a gesture: apply its degrees to the design (one
+    // coalesced undo step for the whole gesture).
+    callback turn-moved(float);
+    // The Silk Turn slider was let go: end the gesture.
+    callback turn-released();
+    // A Sheen or Silk Color pill was chosen: apply the choice as one undo step.
+    callback sheen-chosen(int);
+    callback silk-color-chosen(int);
+    // Show Silk Directions changed: show or hide the silk directions over the picture for this
+    // session (not saved).
+    callback show-silk-toggled(bool);
+}

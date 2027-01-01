@@ -1,0 +1,51 @@
+// The colors of the Angle Sweep dialog's figures, shared by the pills, the chart lines and
+// the table header so a figure looks the same everywhere, and the tilt window the sweep
+// scores its tilt averages over.
+import { Theme } from "../../components/theme.slint";
+
+// The tilt window the scoring tools (Optimize, Trials, Angle Sweep, Retarget, Tune) average
+// their tilt term over, always: it never follows a preference. Hints that name a tilt window
+// take the word from here, as the desktop's `models/tilt_windows.slint` does. The browser's
+// tilt figures are read over every tilt, ±90°: `displayed` is the caption form ("to ±90°")
+// and `displayed_plain` the sentence form ("to 90°").
+export global TiltWindows {
+    in property <string> displayed: "to ±90°";
+    in property <string> displayed_plain: "to 90°";
+    out property <string> scored: "±90°";
+}
+
+export global SweepStyle {
+    // The legend flows in columns: 190 px hold "Tilt Extinction 100.00 to 100.00 %" at 9 px.
+    out property <length> legend_column: 190px;
+    out property <length> legend_line: 13px;
+    public pure function legend_columns(room: length) -> int {
+        return Math.max(1, Math.floor(room / root.legend_column));
+    }
+    public pure function legend_height(room: length, entries: int) -> length {
+        return Math.ceil(entries / root.legend_columns(room)) * root.legend_line;
+    }
+
+    // The color of figure `series` (numbered like `pleochroma_editor::sweep::SweepMetric`:
+    // 0 brilliance, 1 windowing, 2 extinction, 3 fire, 4 scintillation, 5 yield, 6..8 the
+    // tilt averages, 9 Contrast, last so the older numbers keep their meaning). Brilliance,
+    // windowing and extinction match the tilt graph.
+    public pure function series_color(series: int) -> color {
+        return series == 0 ? Theme.accent-cyan
+            : series == 1 ? Theme.accent-amber
+            : series == 2 ? Theme.chart-extinction
+            : series == 3 ? Theme.accent-purple
+            : series == 4 ? Theme.accent-emerald
+            : series == 5 ? Theme.text-primary
+            : series == 6 ? Theme.accent-cyan-hover
+            : series == 7 ? Theme.notice-accent
+            : series == 8 ? Theme.accent-ruby
+            : Theme.text-secondary;
+    }
+
+    // Whether figure `series` is drawn dashed (Contrast, 9). It is the neutral light color,
+    // kept apart from Yield's solid light line, and the dash also survives color-blindness.
+    // Rust cuts the line into dashes; the legend chip shows one.
+    public pure function series_dashed(series: int) -> bool {
+        return series == 9;
+    }
+}

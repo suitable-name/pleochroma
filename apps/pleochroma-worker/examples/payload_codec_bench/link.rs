@@ -76,6 +76,16 @@ pub enum Rank {
     Serial,
 }
 
+impl Rank {
+    /// The name `--model` takes.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pipelined => "pipelined",
+            Self::Serial => "serial",
+        }
+    }
+}
+
 /// The record with the smallest time under `rank` on `mbps`, restricted by `floor`.
 pub fn best<'a>(
     records: &[&'a Record],
@@ -113,21 +123,21 @@ pub fn geomean(v: &[f64]) -> f64 {
     (v.iter().map(|x| x.ln()).sum::<f64>() / v.len() as f64).exp()
 }
 
-/// Accumulates every payload candidate's pipelined slowdown over all (set, size) cases.
-fn accumulate(records: &[Record], model: &Model, mbps: f64) -> Acc {
+/// Accumulates every payload candidate's slowdown under `rank` over all (set, size) cases.
+fn accumulate(records: &[Record], model: &Model, mbps: f64, rank: Rank) -> Acc {
     let mut cases: BTreeMap<(&str, usize, usize), Vec<&Record>> = BTreeMap::new();
     for r in records.iter().filter(|r| r.kind == Kind::Payload) {
         cases.entry((r.set, r.width, r.height)).or_default().push(r);
     }
     let mut acc = Acc::new();
     for group in cases.values() {
-        let pipe = |r: &Record| model.timing(r, mbps).pipelined_s();
-        let winner = group.iter().map(|r| pipe(r)).fold(f64::MAX, f64::min);
+        let time = |r: &Record| model.timing(r, mbps).seconds(rank);
+        let winner = group.iter().map(|r| time(r)).fold(f64::MAX, f64::min);
         for r in group {
             let e = acc
                 .entry((r.family, r.level))
                 .or_insert_with(|| (Vec::new(), true));
-            e.0.push(pipe(r) / winner);
+            e.0.push(time(r) / winner);
             e.1 &= model.meets_floor(r);
         }
     }
@@ -176,9 +186,10 @@ fn default_families() -> Vec<&'static str> {
         .collect()
 }
 
-/// The one-line recommendation for `mbps`, plus a plain statement about the default.
-pub fn recommend(records: &[Record], model: &Model, mbps: f64) -> (String, String) {
-    let acc = accumulate(records, model, mbps);
+/// The one-line recommendation for `mbps` ranked under `rank`, plus a plain statement about
+/// the default.
+pub fn recommend(records: &[Record], model: &Model, mbps: f64, rank: Rank) -> (String, String) {
+    let acc = accumulate(records, model, mbps, rank);
     let scores = family_scores(&acc);
     if scores.is_empty() {
         return (
@@ -227,5 +238,66 @@ fn judge(acc: &Acc, scores: &[FamilyScore], order_matches: bool, default_level: 
             "DEFAULT differs: use the list above (default zstd level {default_level} is {pct:.1}% slower than level {})",
             zstd.level
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record of one 1 MB frame: its wire size and its compress and decompress seconds.
+    fn record(
+        family: &'static str,
+        wire_bytes: usize,
+        compress_s: f64,
+        decompress_s: f64,
+    ) -> Record {
+        Record {
+            set: "case",
+            width: 256,
+            height: 256,
+            kind: Kind::Payload,
+            family,
+            level: 0,
+            sent_as: family.to_owned(),
+            raw_bytes: 1_000_000,
+            wire_bytes,
+            compress_s,
+            decompress_s,
+            reps: 1,
+        }
+    }
+
+    fn model() -> Model {
+        Model {
+            links: vec![1000.0],
+            min_compress_mbs: 0.0,
+            cpu_share: 1.0,
+        }
+    }
+
+    /// On 1000 Mbit/s `ShuffleLz4` (2 ms on the wire, 7.5 ms to compress) wins when
+    /// the stages overlap (7.5 ms against 8 ms for `Raw`) and loses when they add up (9.6 ms
+    /// against 8.2 ms), so the recommendation follows the rank it is given.
+    #[test]
+    fn the_recommendation_follows_the_chosen_rank() {
+        let records = [
+            record("Raw", 1_000_000, 0.0001, 0.0001),
+            record("ShuffleLz4", 250_000, 0.0075, 0.0001),
+        ];
+        let (pipelined, _) = recommend(&records, &model(), 1000.0, Rank::Pipelined);
+        let (serial, _) = recommend(&records, &model(), 1000.0, Rank::Serial);
+        assert!(
+            pipelined.starts_with("[PayloadEncoding::ShuffleLz4"),
+            "{pipelined}"
+        );
+        assert!(serial.starts_with("[PayloadEncoding::Raw"), "{serial}");
+    }
+
+    /// The rank names are the ones `--model` takes.
+    #[test]
+    fn the_rank_names_are_the_model_flag_values() {
+        assert_eq!(Rank::Serial.name(), "serial");
+        assert_eq!(Rank::Pipelined.name(), "pipelined");
     }
 }

@@ -1,4 +1,9 @@
-import { DiagramItem, PerformanceFilterRow, PreviewThumbnails, AngleItem, FileItem, DiagramDetailData } from "../types.slint";
+import { DiagramItem, PerformanceFilterRow, PreviewThumbnails, AngleItem, FileItem, DiagramDetailData, MetadataDraft, MetadataField } from "../types.slint";
+import { RemoteWorkerModel } from "remote_worker.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+
+// Where the one pick of the library's import stands.
+export enum ImportStage { idle, picking, checking, asking, importing }
 
 export global LibraryModel {
     in-out property <string> search_text: "";
@@ -7,6 +12,15 @@ export global LibraryModel {
     in property <[string]> gear_options: ["All Gears"];
     in-out property <int> selected_gear_index: 0;
     in property <string> status_message: "Database ready.";
+    // One line per library operation (`gui::library::status`); `status_message` shows the first
+    // non-empty one, so one operation's message never replaces another's.
+    in property <string> list_status: "";
+    in property <string> filtered_set_status: "";
+    in property <string> detail_status: "";
+    in property <string> bootstrap_status: "";
+    // What the filter ranges leave out; shown after the start-up line.
+    in property <string> range_notice: "";
+    in property <string> transfer_status: "";
 
     in property <float> ri_bounds_min: 1.0;
     in property <float> ri_bounds_max: 3.0;
@@ -24,17 +38,40 @@ export global LibraryModel {
     in property <float> facets_bounds_max: 200.0;
     in-out property <float> facets_filter_min: 0.0;
     in-out property <float> facets_filter_max: 200.0;
+    // Whether the cutter set each end of a range himself. An end he
+    // set on the data edge is still a bound (rows with no value drop out); an end nobody
+    // touched is no filter and follows the data bounds when they move. Set by the range
+    // slider on a drag, cleared by Reset; read by `gui::library::search::read_range_filter`.
+    in-out property <bool> ri_min_explicit: false;
+    in-out property <bool> ri_max_explicit: false;
+    in-out property <bool> lw_min_explicit: false;
+    in-out property <bool> lw_max_explicit: false;
+    in-out property <bool> volume_min_explicit: false;
+    in-out property <bool> volume_max_explicit: false;
+    in-out property <bool> facets_min_explicit: false;
+    in-out property <bool> facets_max_explicit: false;
 
     in property <float> ri_material_default: 2.417;
     in-out property <bool> ri_tolerance_enabled: false;
     in-out property <float> ri_tolerance_center: 2.417;
     in-out property <float> ri_tolerance_value: 0.02;
+    // Whether the cutter moved the center. Else RI Match follows the current material when it is turned on.
+    in-out property <bool> ri_center_chosen: false;
+    // `index` inside the library's range; unchanged while no design has a refractive index.
+    public pure function ri_center_for(index: float) -> float {
+        return ri_bounds_max <= 0 ? index : Math.max(ri_bounds_min, Math.min(index, Math.max(ri_bounds_min, ri_bounds_max)));
+    }
+    public function toggle_ri_match() {
+        if (!ri_tolerance_enabled && !ri_center_chosen) { ri_tolerance_center = ri_center_for(ri_material_default); }
+        ri_tolerance_enabled = !ri_tolerance_enabled;
+        filters_changed();
+    }
 
     in-out property <bool> show_ignored: false;
 
     // "My designs" toggle (`filter_panel.slint`): limits the catalogue to the cutter's own
     // imported designs. Set it and call `filters_changed()` to re-search, as `show_ignored`
-    // does; see `gui::library::search::read_local_only`.
+    // does; see `gui::library::search::filters::read_local_only`.
     in-out property <bool> local_only_filter: false;
 
     // Sort selector (`header.slint`'s toolbar) -- index<->`SortOrder` mapping happens
@@ -42,29 +79,90 @@ export global LibraryModel {
     // 0 = catalogue order, 1 = title, 2 = newest, 3 = recently edited.
     in-out property <int> sort_order_index: 0;
 
-    // The tag chip filter. `all_tags` is the whole vocabulary, refreshed by
-    // `sync_tag_vocabulary_to_ui`; `active_tag_filter_name` is the chip narrowing the list
-    // ("" for none). Tags are addressed by name because Slint never sees ids; a name that
-    // no longer resolves is a no-op in Rust.
+    // The tag chip filter. `all_tags` is the whole vocabulary, refreshed with the other filter
+    // choices after every write (`gui::library::diagram_list::choices`);
+    // `active_tag_filter_name` is the chip narrowing the list ("" for none). An active tag is
+    // always one of them. Tags are addressed by name, because Slint never sees their ids.
+    // Filtering by a name that no longer exists is an error on the list's status line, never a
+    // list without the filter. Removing such a tag from a design does nothing.
     in property <[string]> all_tags: [];
     in-out property <string> active_tag_filter_name: "";
     callback add_tag_to_entry(int, string);
     callback remove_tag_from_entry(int, string);
 
-    // The ids a batch import just created, so the list can narrow to "show these N". Set
-    // before the refresh the import triggers (it applies them); set afterwards, it races the
-    // async reload. Cleared by any real search or filter change.
+    // The ids the list is limited to: what an import of several files just created, or the
+    // designs the Rough Planner shows. Set before the refresh that applies them; set
+    // afterwards, it races the async reload. Cleared by any real search or filter change.
     in-out property <[int]> recent_import_filter: [];
     in-out property <string> id_filter_label: "";
 
-    // Keeps the import popup open after completion when the import replaced a row by
-    // filename or had per-file failures, so the report can be read.
-    in property <bool> import_should_stay_open: false;
+    // The Import Designs dialog is on screen. Rust opens it when a pick starts elsewhere and
+    // closes it when an import ends with nothing to read.
+    in-out property <bool> import_open: false;
+    // The one way to close the Import dialog. A result that is on screen was read; one that is still
+    // to come is kept.
+    public function close_import() {
+        if root.import_stage == ImportStage.idle { root.import_result_text = ""; }
+        root.import_open = false;
+    }
 
     in property <[PerformanceFilterRow]> performance_filters: [];
     callback performance_filter_add(PerformanceFilterRow);
     callback performance_filter_remove(int);
     callback performance_filters_clear();
+
+    // The ONE definition of which panel filters exist. The header's
+    // indicator reads `filters_active()`, Reset Filters is `reset_filters()`, and the Rust
+    // `FilterSnapshot` (the search and the regenerate batches) reads the same properties; a
+    // filter is added to all three or to none.
+    public pure function filters_active() -> bool {
+        return Math.abs(ri_filter_min - ri_bounds_min) > 0.0001
+            || Math.abs(ri_filter_max - ri_bounds_max) > 0.0001
+            || Math.abs(lw_filter_min - lw_bounds_min) > 0.0001
+            || Math.abs(lw_filter_max - lw_bounds_max) > 0.0001
+            || Math.abs(volume_filter_min - volume_bounds_min) > 0.0001
+            || Math.abs(volume_filter_max - volume_bounds_max) > 0.0001
+            || Math.abs(facets_filter_min - facets_bounds_min) > 0.0001
+            || Math.abs(facets_filter_max - facets_bounds_max) > 0.0001
+            || ri_min_explicit || ri_max_explicit
+            || lw_min_explicit || lw_max_explicit
+            || volume_min_explicit || volume_max_explicit
+            || facets_min_explicit || facets_max_explicit
+            || ri_tolerance_enabled
+            || show_ignored
+            || local_only_filter
+            || active_tag_filter_name != ""
+            || performance_filters.length > 0;
+    }
+    // Puts every filter `filters_active()` counts back, then asks for a new search. The RI Match
+    // center follows the current material again; its tolerance fits the slider's range.
+    public function reset_filters() {
+        ri_filter_min = ri_bounds_min;
+        ri_filter_max = ri_bounds_max;
+        lw_filter_min = lw_bounds_min;
+        lw_filter_max = lw_bounds_max;
+        volume_filter_min = volume_bounds_min;
+        volume_filter_max = volume_bounds_max;
+        facets_filter_min = facets_bounds_min;
+        facets_filter_max = facets_bounds_max;
+        ri_min_explicit = false;
+        ri_max_explicit = false;
+        lw_min_explicit = false;
+        lw_max_explicit = false;
+        volume_min_explicit = false;
+        volume_max_explicit = false;
+        facets_min_explicit = false;
+        facets_max_explicit = false;
+        ri_tolerance_enabled = false;
+        ri_center_chosen = false;
+        ri_tolerance_center = ri_center_for(ri_material_default);
+        ri_tolerance_value = ri_bounds_max <= 0 ? 0.02 : Math.min(0.02, Math.max(0.001, (ri_bounds_max - ri_bounds_min) / 2));
+        show_ignored = false;
+        local_only_filter = false;
+        active_tag_filter_name = "";
+        performance_filters_clear();
+        filters_changed();
+    }
 
     in property <int> performance_excluded_count: 0;
     callback compute_missing_tilt_curves();
@@ -74,6 +172,8 @@ export global LibraryModel {
     // opens the batch confirm dialog (`preview_batch_dialog.slint`, `tilt_batch_dialog.slint`).
     // See `gui::library::diagram_list::setup_regenerate_filtered_set_callbacks` for the id set;
     // a remote-browsed session refuses rather than act on the wrong catalogue.
+    // Reads the shown library again; search and filters stay.
+    callback reload();
     callback regenerate_previews_for_filtered_set();
     callback regenerate_tilt_curves_for_filtered_set();
     // The Library menu's whole-catalogue counterparts (`gui::batch::regenerate_all`).
@@ -84,18 +184,52 @@ export global LibraryModel {
     callback regenerate_all_previews_and_tilt_curves();
 
     in property <bool> is_busy: false;
+    // A pick of the local import is under way (`is_busy` is shared with other library work).
+    in property <bool> import_running: false;
+    // Where that pick stands.
+    in property <ImportStage> import_stage: ImportStage.idle;
+    // Why no other import can start now; "" when one can.
+    in property <string> import_blocked: "";
+    // Cancel was pressed and the running job has not ended yet.
+    in property <bool> import_stopping: false;
     in property <int> selected_entry_id: -1;
+    in property <int> requested_entry_id: -1;
+    in property <int> guide_load_on_commit: -1;
+    in property <int> source_epoch: 0;
+    in property <int> source_probe_request: 0;
+    in property <int> filter_options_request: 0;
+    in property <int> local_search_request: 0;
+    in property <bool> source_probe_busy: false;
+    // The list's request is running, or the load that will ask for it; there may be nothing to show yet.
+    in property <bool> searching: false;
+    in property <int> detail_request: 0;
+    // The load whose picture the cutter turned down (Back to <name>); a later load has another number.
+    in property <int> declined_detail_request: -1;
+    in property <string> detail_loader_owner: "";
+    // Numbers the selection rests: every selection and every cancel takes a new number, and a
+    // rest that ends under an older number does nothing (`diagram_list::schedule_open_for_editing`).
+    in property <int> selection_rest_request: 0;
+    in property <string> detail_revision: "";
+    in property <bool> detail_geometry_measured: false;
+    in property <bool> detail_geometry_ready: false;
+    in property <bool> detail_geometry_failed: false;
+    // What stands over the Design place while the picture of the chosen design is not there.
+    out property <string> detail_placeholder: root.detail_geometry_failed
+        ? "No preview is available for the current selection." : "Loading design preview...";
+    in property <string> detail_geometry_status: "";
 
     in property <[DiagramItem]> diagram_list: [];
-    in property <int> total_count: 0;
+    // Designs in the local library, the ignored ones too; -1 before it was counted and while a remote
+    // library is shown.
+    in property <int> total_count: -1;
     // The uncapped count of designs matching the active search and filters. Distinct from
-    // `total_count` (the whole catalogue) and `diagram_list.length` (capped at 1000 results).
-    // See `gui::library::search::FetchedDiagramList::matched_count`.
+    // `total_count` (the whole catalogue) and the 1,000 rows shown.
+    // See `gui::library::search::fetch::FetchedDiagramList::matched_count`.
     in property <int> matched_count: 0;
     in property <DiagramDetailData> current_detail;
 
     pure callback get_preview_thumbnails(int, int) -> PreviewThumbnails;
-    in-out property <int> preview_cache_version: 0;
+    in property <int> preview_cache_version: 0;
     callback generate_previews_for_entry(int);
     callback toggle_ignored(int);
     // Flips whether the Rough Planner may use this design (the entry id); the design
@@ -107,32 +241,39 @@ export global LibraryModel {
     in property <int> shape_picker_current_index: -1;
 
     in-out property <bool> metadata_editor_open: false;
+    // The open Edit Design Metadata dialog holds edits. Read when the app closes, and only
+    // while the dialog is open.
+    in-out property <bool> metadata_editor_dirty: false;
+    in property <bool> metadata_editor_busy: false;
+    // The row is being read for the metadata dialog; it opens when the answer is there.
+    in property <bool> metadata_editor_opening: false;
+    in property <DiagramDetailData> metadata_editor_seed;
+    in property <[string]> metadata_editor_shapes: [];
+    in property <int> metadata_editor_shape_index: -1;
+    callback open_metadata_editor();
 
     in property <[AngleItem]> current_angles: [];
     in property <[FileItem]> current_files: [];
-    // Row count per mode over `current_angles`, for the cutting table's All/Pavilion/Crown
-    // pills. Slint cannot count it (no general loops, and a recursive pure function is a
-    // binding loop). `mode` is 0 All, 1 Pavilion, 2 Crown, counted as `CuttingTableView`
-    // shows rows (`AngleItem.side` < 0 pavilion, > 0 crown). Reading `current_angles` inside
-    // the Rust body keeps it reactive.
-    pure callback filtered_row_count(int) -> int;
 
     in-out property <bool> panel_collapsed: false;
     callback panel_collapsed_changed(bool);
 
-    in property <string> import_result_text: "";
+    // What the last import did, until the cutter has read it: closing the dialog while it shows empties it.
+    in-out property <string> import_result_text: "";
     in property <int> import_done: 0;
     in property <int> import_total: 0;
     in property <float> import_progress: 0.0;
 
     callback search_changed(string);
-    callback filter_shape_changed(string);
-    callback filter_gear_changed(string);
+    callback filter_shape_changed();
+    callback filter_gear_changed();
     callback filters_changed();
     callback select_diagram(int);
     callback pick_asc_file();
     callback pick_asc_folder(bool);
-    callback rename_diagram(string);
+    callback cancel_import();
+    // The design's id and its new title.
+    callback rename_diagram(int, string);
     callback set_shape(string);
     callback delete_diagram();
     // Asks, then deletes the design with this entry id (any row, not only the selected
@@ -140,13 +281,70 @@ export global LibraryModel {
     // actions" menus and the Library menu use it (`gui::library::local::organize`).
     callback delete_entry(int, string);
     callback export_asc();
-    // Experimental Gem Cut Studio `.gcs` export of the selected design
+    // Gem Cut Studio `.gcs` export of the selected design
     // (`gui::library::local::export::setup_export_asc_callback`).
     callback export_gcs();
-    callback save_metadata(string, string, string, string, string, string, string, bool, string, string, string, string, string);
+    // Why the header cannot export it, empty when it can.
+    in property <string> asc_export_reason;
+    in property <string> gcs_export_reason;
+    // How many tiers of the selected design are frosted.
+    in property <int> detail_frosted_tiers;
+    callback save_metadata(MetadataDraft);
+    // (field, typed, stored): why it cannot be saved, "" when it can.
+    pure callback metadata_problem(MetadataField, string, string) -> string;
+    // The attachment's `FileItem.id`.
     callback export_file(string);
     callback open_diagram_url(string);
+    // Opens the link of an attached file, named by FileItem.id.
+    callback open_file_link(string);
     callback copy_text(string);
-    callback copy_cutting_table();
-    callback copy_cutting_row(int);
+
+    // Why the selected design cannot be changed or deleted here; "" when it can.
+    out property <string> edit_reason: RemoteWorkerModel.library_is_remote ? "Switch to the local library to edit a design." : "";
+    out property <string> delete_reason: RemoteWorkerModel.library_is_remote ? "Switch to the local library to delete a design." : "";
+
+    // The design the open card menu acts on, copied when the menu opens.
+    in-out property <DiagramItem> menu_entry;
+
+    // The design the arrow keys stand on; -1 for none.
+    in-out property <int> cursor_id: -1;
+    // Moves the cursor by so many rows and returns the row number, or -1 for an empty list.
+    callback move_cursor(int) -> int;
+
+    // The design whose title is being typed, and the text; -1 for none.
+    in-out property <int> renaming_id: -1;
+    in-out property <string> rename_text: "";
+    // Stores the typed title and closes the prompt; nothing without a prompt.
+    public function finish_rename() {
+        let id = renaming_id;
+        let text = rename_text;
+        renaming_id = -1;
+        rename_text = "";
+        if id >= 0 && text != "" && (id != current_detail.id || text != current_detail.title) {
+            rename_diagram(id, text);
+        }
+    }
+
+    // The design that gets a new tag, and the text; -1 for none.
+    in-out property <int> tag_entry_id: -1;
+    in-out property <string> tag_text: "";
+    public function finish_tag() {
+        let id = tag_entry_id;
+        let text = tag_text;
+        tag_entry_id = -1;
+        tag_text = "";
+        if id >= 0 && text != "" {
+            add_tag_to_entry(id, text);
+        }
+    }
+
+    // A removed field tells nobody. The watcher finds the lost keyboard and counts `home_call`
+    // up; while a text field has the keyboard nothing is being lost.
+    property <int> home_call: KeyboardModel.home_call;
+    changed home_call => {
+        if !KeyboardModel.typing() {
+            finish_rename();
+            finish_tag();
+        }
+    }
 }

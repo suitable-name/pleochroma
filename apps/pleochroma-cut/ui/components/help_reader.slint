@@ -1,0 +1,401 @@
+// The page of the manual, with the search results over it: the right half of the help window.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { HelpModel, HelpBlock, HelpSearchHit } from "../models/help.slint";
+import { ScrollKeys } from "scroll_keys.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A heading. When the page is asked to jump to this heading's section
+// (`HelpModel.scroll_section` with `scroll_pending`), a short timer waits until the
+// layout has placed the heading, then reports where it is; the page scrolls there.
+component HelpHeading inherits Rectangle {
+    in property <HelpBlock> block;
+    // The heading's position in the window, reported once it is laid out.
+    callback reveal(length);
+
+    // The timer runs only for the heading a pending jump asks for.
+    Timer {
+        interval: 40ms;
+        running: HelpModel.scroll_pending && HelpModel.scroll_section == root.block.section;
+        triggered => {
+            HelpModel.scroll_pending = false;
+            root.reveal(root.absolute-position.y);
+        }
+    }
+
+    VerticalLayout {
+        padding-top: root.block.level <= 1 ? 4px : (root.block.level == 2 ? 12px : 8px);
+        spacing: 3px;
+
+        Text {
+            text: root.block.plain;
+            font-size: root.block.level <= 1 ? 24px
+                : (root.block.level == 2 ? 18px : (root.block.level == 3 ? 15px : 13px));
+            font-weight: 700;
+            color: root.block.level == 2 ? Theme.accent-cyan : Theme.text-primary;
+            wrap: word-wrap;
+        }
+
+        if root.block.level <= 2: Rectangle {
+            height: 1px;
+            background: Theme.border-subtle;
+        }
+    }
+}
+
+// One block of the page. `block.kind`: 0 paragraph, 1 heading, 2 list item, 3 quote,
+// 4 code, 5 table row, 6 figure, 7 rule.
+component HelpBlockView inherits VerticalLayout {
+    in property <HelpBlock> block;
+    callback link_clicked(string);
+    callback reveal(length);
+
+    if root.block.kind == 0: HorizontalLayout {
+        padding-left: root.block.indent * 20px;
+
+        StyledText {
+            horizontal-stretch: 1;
+            text: root.block.text;
+            default-color: Theme.text-primary;
+            default-font-size: 13px;
+            link-color: Theme.accent-cyan;
+            link-clicked(link) => { root.link_clicked(link); }
+            accessible-role: text;
+            accessible-label: root.block.plain;
+        }
+    }
+
+    if root.block.kind == 1: HelpHeading {
+        block: root.block;
+        reveal(window_y) => { root.reveal(window_y); }
+    }
+
+    if root.block.kind == 2: HorizontalLayout {
+        padding-left: root.block.indent * 20px;
+        spacing: 4px;
+
+        Text {
+            width: 22px;
+            text: root.block.marker;
+            font-size: 13px;
+            color: Theme.accent-cyan;
+            horizontal-alignment: right;
+            vertical-alignment: top;
+        }
+
+        StyledText {
+            horizontal-stretch: 1;
+            text: root.block.text;
+            default-color: Theme.text-primary;
+            default-font-size: 13px;
+            link-color: Theme.accent-cyan;
+            link-clicked(link) => { root.link_clicked(link); }
+            accessible-role: text;
+            accessible-label: root.block.plain;
+        }
+    }
+
+    if root.block.kind == 3: HorizontalLayout {
+        padding-left: root.block.indent * 20px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 3px;
+            border-radius: 1px;
+            background: Theme.accent-cyan;
+        }
+
+        StyledText {
+            horizontal-stretch: 1;
+            text: root.block.text;
+            default-color: Theme.text-secondary;
+            default-font-size: 13px;
+            link-color: Theme.accent-cyan;
+            link-clicked(link) => { root.link_clicked(link); }
+            accessible-role: text;
+            accessible-label: root.block.plain;
+        }
+    }
+
+    if root.block.kind == 4: HorizontalLayout {
+        padding-left: root.block.indent * 20px;
+
+        Rectangle {
+            background: Theme.bg-input;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            VerticalLayout {
+                padding: 8px;
+
+                Text {
+                    text: root.block.plain;
+                    font-family: Theme.font-mono;
+                    font-size: 12px;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    // A table row. Every cell is a Rectangle with no size of its own and a stretch
+    // equal to its column's weight, so the cells share the row in that proportion and
+    // the columns line up from row to row; the row is as high as its tallest cell.
+    // The text sits in a padded layout, not at a fixed x/y, so its wrapped height sets the row
+    // height.
+    if root.block.kind == 5: HorizontalLayout {
+        padding-left: root.block.indent * 20px;
+
+        for cell[column] in root.block.cells: Rectangle {
+            horizontal-stretch: max(root.block.weights[column], 1.0);
+            min-width: 0px;
+            preferred-width: 0px;
+            background: root.block.header ? Theme.bg-elevated : Theme.bg-card;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            VerticalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+
+                StyledText {
+                    text: cell;
+                    default-color: root.block.header ? Theme.accent-cyan : Theme.text-primary;
+                    default-font-size: 12px;
+                    link-color: Theme.accent-cyan;
+                    link-clicked(link) => { root.link_clicked(link); }
+                    accessible-role: text;
+                    accessible-label: root.block.cell_words[column];
+                }
+            }
+        }
+    }
+
+    // A figure: the picture with its caption under it, centered, aspect ratio kept. It is never
+    // drawn larger than its own pixels: the screenshots are 2x captures (the UI at twice its
+    // size), so its natural width is half its pixel width. It is also never wider than the
+    // reading column and never taller than 720 px (a phone-shaped capture would otherwise run
+    // two screens down). A figure the program has no picture for shows the caption alone.
+    if root.block.kind == 6: VerticalLayout {
+        padding-left: root.block.indent * 20px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 5px;
+
+        if root.block.image.width > 0: Rectangle {
+            // The column's width comes from the layout; nothing here feeds back into it.
+            property <length> natural_width: root.block.image.width * 0.5px;
+            property <length> natural_height: root.block.image.height * 0.5px;
+            property <float> fit: min(1.0, min(self.width / self.natural_width, 720px / self.natural_height));
+            height: picture.height;
+
+            picture := Rectangle {
+                x: (parent.width - self.width) / 2;
+                width: parent.natural_width * parent.fit;
+                height: parent.natural_height * parent.fit;
+                background: Theme.bg-input;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+
+                Image {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.block.image;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: root.block.plain;
+                }
+            }
+        }
+
+        if root.block.image.width > 0: Text {
+            text: root.block.plain;
+            font-size: 11px;
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        if root.block.image.width <= 0: Rectangle {
+            background: Theme.bg-input;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            VerticalLayout {
+                padding: 8px;
+
+                Text {
+                    text: root.block.plain + " (figure)";
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    if root.block.kind == 7: Rectangle {
+        height: 1px;
+        background: Theme.border-medium;
+    }
+}
+
+// One search result.
+component HelpHitRow inherits Rectangle {
+    in property <HelpSearchHit> hit;
+
+    border-radius: Theme.radius-sm;
+    border-width: hit_focus.has-focus ? 2px : 1px;
+    border-color: hit_focus.has-focus ? Theme.accent-cyan-hover : Theme.border-subtle;
+    background: hit_touch.has-hover ? Theme.bg-card-hover : Theme.bg-card;
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.hit.section == "" ? root.hit.chapter : root.hit.chapter + ", " + root.hit.section;
+    accessible-description: root.hit.snippet;
+    accessible-action-default => { HelpModel.open_topic(root.hit.topic); }
+
+    // Tab reaches the result; Space and Enter open it.
+    hit_focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                HelpModel.open_topic(root.hit.topic);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 3px;
+
+        Text {
+            text: root.hit.section == "" ? root.hit.chapter : root.hit.chapter + " \u{00B7} " + root.hit.section;
+            font-size: 12px;
+            font-weight: 700;
+            color: Theme.accent-cyan;
+            wrap: word-wrap;
+        }
+
+        if root.hit.snippet != "": Text {
+            text: root.hit.snippet;
+            font-size: 11px;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+    }
+
+    hit_touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { HelpModel.open_topic(root.hit.topic); }
+    }
+    Tooltip { TooltipText { text: @markdown("Open this section of the manual."); } }
+}
+
+// The page, or the search results over it.
+export component HelpReader inherits Rectangle {
+    out property <length> page_y: page.content-y;
+    out property <length> page_height: page.content-height;
+    out property <length> hits_y: hits_view.content-y;
+
+    background: Theme.bg-dark;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    clip: true;
+
+    // A new search shows its best match first.
+    public function results_to_top() {
+        hits_view.content-y = 0px;
+    }
+
+    // While a search shows its results the keys move the results, not the page hidden under them.
+    public function scroll(event: KeyEvent) {
+        if HelpModel.searching {
+            hits_view.content-y = ScrollKeys.target(event, hits_view.content-y, hits_view.content-height, hits_view.visible-height);
+        } else {
+            page.content-y = ScrollKeys.target(event, page.content-y, page.content-height, page.visible-height);
+        }
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        visible: !HelpModel.searching;
+
+        page := ScrollView {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+
+            content_col := VerticalLayout {
+                padding: 14px;
+                spacing: 6px;
+                alignment: start;
+
+                // Hidden, not removed, while a search shows its results: the page keeps its
+                // scroll position.
+                VerticalLayout {
+                    spacing: 6px;
+                    for part in HelpModel.blocks: HelpBlockView {
+                        block: part;
+                        link_clicked(link) => { HelpModel.link_clicked(link); }
+                        // `window_y` is the heading's place in the window; the column's own place
+                        // moves with the scrolling, so their difference is where the heading sits
+                        // in the column.
+                        reveal(window_y) => {
+                            page.content-y = -clamp(
+                                window_y - content_col.absolute-position.y - 14px,
+                                0px,
+                                max(0px, page.content-height - page.visible-height));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        visible: HelpModel.searching;
+
+        hits_view := ScrollView {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 6px;
+                alignment: start;
+
+                Text {
+                    text: HelpModel.search_line();
+                    font-size: 13px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                for entry in HelpModel.hits: help-hit-row-l612 := HelpHitRow {
+                    hit: entry;
+                }
+            }
+        }
+    }
+}

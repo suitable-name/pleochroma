@@ -27,7 +27,7 @@ use glam::{Mat3, Vec3};
 
 use super::body_color::{BodyColor, Illuminant, body_color_transmittance, body_colors};
 use crate::optics::{
-    absorption::{AbsorptionBand, AbsorptionTensor},
+    absorption::{AbsorptionBand, AbsorptionTensor, body_transmittance},
     birefringence::{AbsorptionTensor3, BiaxialIndicatrix, assigned_mode_e_field_uniaxial},
     materials::GemMaterial,
 };
@@ -95,7 +95,7 @@ impl PrincipalFrame {
     pub fn for_pleochroic(material: &GemMaterial) -> Option<Self> {
         material
             .absorption
-            .is_pleochroic
+            .pleochroic()
             .then(|| Self::of_material(material))
     }
 
@@ -148,18 +148,17 @@ impl PrincipalFrame {
     ///
     /// Uniaxial: the ordinary mode has no component along `c`, so `w_c = 0.5 (e_e . c)^2`;
     /// along the optic axis `w_c = 0`.
+    ///
+    /// The mean is `(a + b) * 0.5` with the sum as a named intermediate, not `f32::midpoint`
+    /// (which rounds differently): these weights feed swatches whose pinned crystal-axis hues
+    /// must not move.
     #[must_use]
-    #[expect(
-        clippy::manual_midpoint,
-        reason = "`f32::midpoint` rounds differently from `(a + b) * 0.5`; these weights feed swatches whose pinned crystal-axis hues must not move"
-    )]
     pub fn weights(&self, k_hat: Vec3, index: f32) -> [f32; 3] {
         let (a, b) = self.mode_weights(k_hat, index);
-        [
-            (a[0] + b[0]) * 0.5,
-            (a[1] + b[1]) * 0.5,
-            (a[2] + b[2]) * 0.5,
-        ]
+        let sum_x = a[0] + b[0];
+        let sum_y = a[1] + b[1];
+        let sum_z = a[2] + b[2];
+        [sum_x * 0.5, sum_y * 0.5, sum_z * 0.5]
     }
 
     /// [`Self::weights`] for the face-up wave normal `k = -Y` (the swatch's single path
@@ -177,17 +176,17 @@ impl PrincipalFrame {
     }
 }
 
-/// The three principal absorption coefficients of `tensor` at `lambda_nm`, in the slot order of
-/// the module docs, each clamped to be non-negative: `[o_ray, beta_ray or o_ray, e_ray]`.
+/// The three principal absorption coefficients of `tensor` at `lambda_nm`.
+///
+/// The slots follow the module docs: `[o_ray, beta_ray or o_ray, e_ray]`. Negative coefficients are clamped to
+/// zero and unknown coefficients remain NaN.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "band evaluation takes an f32 wavelength; nanometres are in the normal float range"
-)]
 pub fn principal_alphas(tensor: &AbsorptionTensor, lambda_nm: f64) -> [f64; 3] {
-    let lambda = lambda_nm as f32;
+    // Band evaluation takes an f32 wavelength; nanometres are in the normal float range.
+    let lambda = crate::cast::f64_to_f32(lambda_nm);
     let sum = |bands: &[AbsorptionBand]| -> f64 {
-        f64::from(bands.iter().map(|band| band.evaluate(lambda)).sum::<f32>()).max(0.0)
+        let alpha = bands.iter().map(|band| band.evaluate(lambda)).sum::<f32>();
+        f64::from(if alpha < 0.0 { 0.0 } else { alpha })
     };
     let o = sum(&tensor.o_ray);
     let beta = tensor.beta_ray.as_deref().map_or(o, sum);
@@ -211,7 +210,7 @@ pub fn face_up_body_color(
     path: f64,
     ill: Illuminant,
 ) -> BodyColor {
-    let Some(frame) = frame.filter(|_| tensor.is_pleochroic) else {
+    let Some(frame) = frame.filter(|_| tensor.pleochroic()) else {
         return body_colors(tensor, path, ill).unpolarised;
     };
     let (w_a, w_b) = frame.face_up_mode_weights();
@@ -232,16 +231,12 @@ fn normalised_weights(w: [f32; 3]) -> [f64; 3] {
 }
 
 /// The unpolarised transmittance at `lambda_nm` of `path` of `tensor` for the two modes with
-/// slot weights `w_a` and `w_b`: `0.5 (exp(-d_a) + exp(-d_b))`, each depth `path * (alpha . w)`
-/// clamped at 0.
-#[expect(
-    clippy::manual_midpoint,
-    reason = "`f64::midpoint` rounds differently from `0.5 * (a + b)`; the swatch hues pinned in the crystal-axis presets must not move"
-)]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the depth is plain `a * w + ...`: this module has no GPU twin, and a fused multiply-add is a library call without hardware FMA"
-)]
+/// slot weights `w_a` and `w_b`: `0.5 (exp(-d_a) + exp(-d_b))`, each depth `path * (alpha . w)`.
+/// The same homogeneous absorption rules as the orientation-free swatch apply to each mode.
+///
+/// The mean is `0.5 * (a + b)` with the sum as a named intermediate, not `f64::midpoint` (which
+/// rounds differently): the swatch hues pinned in the crystal-axis presets must not move. The
+/// depth is plain products and sums (this module has no GPU twin; no `mul_add`).
 fn two_mode_transmittance(
     tensor: &AbsorptionTensor,
     w_a: [f64; 3],
@@ -250,12 +245,17 @@ fn two_mode_transmittance(
     lambda_nm: f64,
 ) -> f64 {
     let a = principal_alphas(tensor, lambda_nm);
-    let depth = |w: [f64; 3]| (path * (a[2] * w[2] + (a[1] * w[1] + a[0] * w[0]))).max(0.0);
-    0.5 * ((-depth(w_a)).exp() + (-depth(w_b)).exp())
+    let transmittance = |w: [f64; 3]| {
+        let [term_a, term_b, term_c] =
+            std::array::from_fn(|i| if w[i] == 0.0 { 0.0 } else { a[i] * w[i] });
+        body_transmittance(term_c + (term_b + term_a), path)
+    };
+    let sum = transmittance(w_a) + transmittance(w_b);
+    0.5 * sum
 }
 
 /// The face-up unpolarised transmittance of `tensor` over `path` at one wavelength, for the
-/// two eigenmodes of `frame` at `k = -Y`: the integrand [`face_up_body_color`] colours.
+/// two eigenmodes of `frame` at `k = -Y`: the integrand [`face_up_body_color`] colors.
 #[cfg(test)]
 pub(crate) fn face_up_transmittance_at(
     tensor: &AbsorptionTensor,
@@ -390,6 +390,27 @@ mod tests {
         );
         // The mean-weight shortcut (exp of the mean depth, 0.1353) is not what is returned.
         assert!((t - (-2.0_f64).exp()).abs() > 0.3, "{t}");
+    }
+
+    #[test]
+    fn face_up_transmittance_obeys_depth_limits_for_each_mode() {
+        let tensor = AbsorptionTensor::uniaxial(Vec::new(), vec![flat_band(f32::INFINITY)]);
+        let view_along_axis = PrincipalFrame::uniaxial(Vec3::Y, 1.77, -0.008);
+        let view_across_axis = PrincipalFrame::uniaxial(Vec3::X, 1.77, -0.008);
+        let through = |frame, path| face_up_transmittance_at(&tensor, frame, path, 550.0);
+        // Along the axis both modes avoid the infinite coefficient. Across the axis,
+        // one mode is completely blocked and the other passes at half the total power.
+        assert_eq!(through(&view_along_axis, 2.0), 1.0);
+        assert_eq!(through(&view_across_axis, 2.0), 0.5);
+        assert_eq!(through(&view_across_axis, 0.0), 1.0);
+        assert!(through(&view_along_axis, f64::NAN).is_nan());
+
+        let unknown = AbsorptionTensor::uniaxial(Vec::new(), vec![flat_band(f32::NAN)]);
+        assert_eq!(
+            face_up_transmittance_at(&unknown, &view_along_axis, 2.0, 550.0),
+            1.0
+        );
+        assert!(face_up_transmittance_at(&unknown, &view_across_axis, 2.0, 550.0).is_nan());
     }
 
     #[test]

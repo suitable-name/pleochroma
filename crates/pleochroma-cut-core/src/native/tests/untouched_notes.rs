@@ -67,12 +67,31 @@ fn assert_untouched_import_preserves_notes_on_export(asc_text: &str) {
         assert_eq!(exported.tiers.len(), schedule.tiers.len(), "{label}");
         for (original, exported_tier) in schedule.tiers.iter().zip(&exported.tiers) {
             assert_eq!(
-                exported_tier.notes, original.notes,
+                exported_tier.notes,
+                original.notes,
                 "{label} tier {:?}: an untouched import's G-field text must survive export verbatim",
-                original.name
+                original.name()
             );
         }
     }
+}
+
+/// The native path itself (`design_to_string`, then `design_from_str`) keeps every tier's
+/// `original_notes` and the exported `G` text, with a fixture that needs no design library.
+#[test]
+fn original_notes_survive_the_design_file_without_the_library() {
+    let canonical = super::fixtures::FULLY_CANONICAL_ASC;
+    let schedule = pleochroma_formats::asc::parse_asc(canonical).expect("fixture parses");
+    let design = Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
+    let reopened = reopen(&design).design;
+    for (before, after) in design.tiers.iter().zip(&reopened.tiers) {
+        assert_eq!(
+            before.original_notes, after.original_notes,
+            "{}",
+            before.name
+        );
+    }
+    assert_untouched_import_preserves_notes_on_export(canonical);
 }
 
 #[test]

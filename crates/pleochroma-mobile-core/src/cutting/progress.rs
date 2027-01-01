@@ -63,6 +63,7 @@ struct Inner {
     legacy: Option<PathBuf>,
     marks: BTreeMap<String, String>,
     progress: Progress,
+    upgrade_pending: bool,
 }
 
 /// The done marks of the open design. See the module docs.
@@ -96,6 +97,15 @@ impl ProgressStore {
     /// the marks the design had before it got an id). Binding to the file the store is
     /// already bound to only records the new binding.
     pub(super) fn bind(&self, binding: Binding, key: &str, legacy: Option<&str>) {
+        if key == super::key::UNREADABLE_KEY {
+            // Keep marks local to this binding. Neither the shared file nor the previous
+            // design's marks belong to this design.
+            *self.inner.borrow_mut() = Inner {
+                binding: Some(binding),
+                ..Inner::default()
+            };
+            return;
+        }
         let path = binding.dir.join(format!("{key}.json"));
         let legacy_path = legacy.map(|legacy| binding.dir.join(format!("{legacy}.json")));
         let mut inner = self.inner.borrow_mut();
@@ -114,6 +124,34 @@ impl ProgressStore {
         }
         inner.legacy = legacy_path;
         inner.binding = Some(binding);
+        // Even with the same file, a new generation may match a previously changed mark.
+        inner.upgrade_pending = !inner.marks.is_empty();
+    }
+
+    pub(super) fn upgrade_pending(&self) -> bool {
+        self.inner.borrow().upgrade_pending
+    }
+
+    /// Try once per binding with a current plan. A failed write keeps the original marks
+    /// for the next binding, without retrying on every screen refresh.
+    pub(super) fn upgrade(&self, steps: &[CuttingStep]) {
+        let mut inner = self.inner.borrow_mut();
+        inner.upgrade_pending = false;
+        let changes = inner.progress.upgrade(steps);
+        if changes.is_empty() {
+            return;
+        }
+        let Some(path) = &inner.path else {
+            return;
+        };
+        let mut marks = inner.marks.clone();
+        update_marks(&mut marks, &changes);
+        if let Err(error) = save(path, &marks) {
+            tracing::warn!(%error, path = %path.display(), "the done marks could not be upgraded");
+            return;
+        }
+        inner.marks = marks;
+        inner.progress.apply(&changes);
     }
 
     /// How `step` stands: not done, done, or marked once and changed since.
@@ -186,6 +224,7 @@ impl ProgressStore {
         let mut inner = self.inner.borrow_mut();
         inner.marks.clear();
         inner.progress.clear();
+        inner.upgrade_pending = false;
         for path in inner.path.iter().chain(inner.legacy.iter()) {
             remove_logged(path);
         }
@@ -199,6 +238,7 @@ impl ProgressStore {
             let mut inner = self.inner.borrow_mut();
             inner.marks.clear();
             inner.progress.clear();
+            inner.upgrade_pending = false;
         }
         remove_all(dir)
     }
@@ -207,22 +247,26 @@ impl ProgressStore {
     fn commit(&self, changes: &[MarkChange]) {
         let mut inner = self.inner.borrow_mut();
         inner.progress.apply(changes);
-        for change in changes {
-            match change {
-                MarkChange::Mark { key, signature } => {
-                    inner.marks.insert(key.clone(), signature.clone());
-                }
-                MarkChange::Unmark { key } => {
-                    inner.marks.remove(key);
-                }
-            }
-        }
+        update_marks(&mut inner.marks, changes);
         if let Some(path) = &inner.path {
             if let Err(error) = save(path, &inner.marks) {
                 tracing::warn!(%error, path = %path.display(), "the done marks could not be saved");
             }
         } else {
-            tracing::warn!("done marks changed before the store was bound; not saved");
+            tracing::warn!("no progress file for this design; done marks kept in memory");
+        }
+    }
+}
+
+fn update_marks(marks: &mut BTreeMap<String, String>, changes: &[MarkChange]) {
+    for change in changes {
+        match change {
+            MarkChange::Mark { key, signature } => {
+                marks.insert(key.clone(), signature.clone());
+            }
+            MarkChange::Unmark { key } => {
+                marks.remove(key);
+            }
         }
     }
 }

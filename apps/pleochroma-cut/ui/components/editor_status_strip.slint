@@ -1,7 +1,9 @@
 import { Theme } from "../theme.slint";
-import { EditorModel } from "../models/editor.slint";
+import { EditorModel, SolverState } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
 import { ActivityModel, ActivityItem } from "../models/activity.slint";
+import { LibraryBatchModel } from "../models/library_batch.slint";
+import { LibraryBatchChip } from "library_batch_chip.slint";
 import { StaleBadge } from "stale_badge.slint";
 import { EditorLogPopup } from "editor_log_popup.slint";
 // The overall Good / Check / Problem verdict -- see `models/verdict.slint`.
@@ -13,6 +15,7 @@ import { TouchButton } from "touch_button.slint";
 import { HelpButton } from "help_button.slint";
 import { HelpTopics } from "../models/help.slint";
 import { KitIcon, KitIcons } from "kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One compact chip per `ActivityModel` entry -- an indeterminate pulsing dot
 // or a thin progress bar, the activity's own label, elapsed seconds (derived
@@ -112,17 +115,15 @@ component ActivityChip inherits Rectangle {
     }
 }
 
+// The one message the status strip shows, see `EditorStatusStrip.message`.
+enum StripMessage { solving, problem, deep-solve, warnings, rough-fit, suggestion, solved, nothing }
+
 export component EditorStatusStrip inherits Rectangle {
     height: 26px;
     background: Theme.bg-input;
     border-radius: Theme.radius-sm;
     border-width: 1px;
     border-color: Theme.border-subtle;
-
-    // Bumped on every open of the Details popup and bound into `log_popup.open_pulse`. A
-    // PopupWindow's properties cannot be written from this component's handlers, only bound.
-    // A counter, not a flag, so `changed` fires on every open.
-    property <int> log_open_pulse: 0;
 
     // The window height, bound by `app.slint`. It caps the Details popup. The default is a
     // placeholder.
@@ -141,10 +142,14 @@ export component EditorStatusStrip inherits Rectangle {
     property <bool> saved_shown: EditorModel.last_saved_label != "" && root.width >= 820px;
     property <bool> name_shown: root.width >= 640px;
     property <bool> tight: root.width < 400px;
+    // Several activities (a solve and an Optimize at once) share that room, one chip each, and the
+    // stale marker takes its own width, so a second chip never pushes "Details" off the strip.
     property <length> activity_text_max: root.width < 560px ? 0px
-        : Math.max(60px, Math.min(260px, root.width - 630px - (EditorModel.is_dirty ? 70px : 0px) - (root.saved_shown ? 120px : 0px)));
+        : Math.max(60px, Math.min(260px, (root.width - 630px - (EditorModel.is_dirty ? 70px : 0px) - (root.saved_shown ? 120px : 0px)
+            - ((EditorModel.deep_solve_stale && !EditorModel.deep_solve_running) || (EditorModel.optimize_stale && !EditorModel.optimize_running) ? 90px : 0px))
+            / Math.max(1, ActivityModel.activities.length + (LibraryBatchModel.chip_visible ? 1 : 0))));
 
-    // Every finding of the last pass. The Log's list holds all of them too (flat tiers, concave
+    // Every finding of the last pass. The list in Details holds all of them too (flat tiers, concave
     // tiers and the design as a whole), so the two agree; the larger of the two is kept as a guard.
     property <int> manuf_total: EditorModel.manufacturability_warning_count > EditorModel.manufacturability_warnings.length ? EditorModel.manufacturability_warning_count : EditorModel.manufacturability_warnings.length;
     property <bool> has_manuf: root.manuf_total > 0;
@@ -153,80 +158,85 @@ export component EditorStatusStrip inherits Rectangle {
     property <string> manuf_text: root.manuf_total + (root.manuf_total == 1 ? " manufacturability warning" : " manufacturability warnings")
         + (EditorModel.manufacturability_facet_count > 0 ? (" (" + EditorModel.manufacturability_facet_count + (EditorModel.manufacturability_facet_count == 1 ? " facet)" : " facets)")) : "");
     property <bool> has_preform_warn: EditorModel.preform_fit_warning != "";
-    // Deep Solve counts as a strip message only while it is running or has a status. Its
-    // always-present hint must not count, or it would starve every segment below it. That hint
-    // is a tooltip on the Deep Solve button instead.
-    property <bool> has_deep_solve: EditorModel.deep_solve_running || EditorModel.deep_solve_status != "";
+    // A finished Deep Solve counts while its end belongs to the design on the screen. A running
+    // one has its own activity chip.
+    property <bool> has_deep_solve_verdict: EditorModel.deep_solve_end_is_current && EditorModel.deep_solve_status != "";
     property <bool> has_validation_problem: EditorModel.status_text != "" && EditorModel.status_is_problem;
     property <bool> has_solved_message: EditorModel.status_text != "" && !EditorModel.status_is_problem;
     property <bool> has_material_suggestion: EditorModel.material_suggestion_text != "";
 
-    // Priority order: the solver's own state leads: a running solve, then any real validation
-    // problem (this covers the "Not solved -- click Solve" marker every edit sets, so a stale
-    // preview never reads as current). Advisory findings that never block anything
-    // (manufacturability, rough fit) come next, then the plain "solved" confirmation, then Deep
-    // Solve's in-progress or verdict message, and finally the catalogue material suggestion.
-    //
+    // Priority order: a running solve, then any real validation problem (this covers the "Not
+    // solved -- click Solve" marker every edit sets, so a stale preview never reads as current),
+    // then the verdict of a finished Deep Solve, which the cutter asked for and waited for. The
+    // advisory findings that never block anything (manufacturability, rough fit) come next, then
+    // the catalogue material suggestion, and last the solver's own good message.
+    property <StripMessage> message: EditorModel.solve_running ? StripMessage.solving
+        : root.has_validation_problem ? StripMessage.problem
+        : root.has_deep_solve_verdict ? StripMessage.deep-solve
+        : root.has_manuf ? StripMessage.warnings
+        : root.has_preform_warn ? StripMessage.rough-fit
+        : root.has_material_suggestion ? StripMessage.suggestion
+        : root.has_solved_message ? StripMessage.solved : StripMessage.nothing;
     // While a solve runs, its activity chip (`ActivityChip`, with the label and the elapsed
     // time and a cancel button) already says "Solving... (N tiers) -- Ns", so the message slot
     // stays empty then instead of saying it a second time.
-    property <string> strip_text: EditorModel.solve_running ? (ActivityModel.busy ? "" : EditorModel.status_text)
-        : root.has_validation_problem ? EditorModel.status_text
-        : root.has_manuf ? root.manuf_text
-        : root.has_preform_warn ? EditorModel.preform_fit_warning
-        : root.has_solved_message ? (root.closed_solid ? "Closed solid" : EditorModel.status_text)
-        : root.has_deep_solve ? EditorModel.deep_solve_status
-        : root.has_material_suggestion ? EditorModel.material_suggestion_text
+    property <string> strip_text: root.message == StripMessage.solving ? (ActivityModel.busy ? "" : EditorModel.status_text)
+        : root.message == StripMessage.problem ? EditorModel.status_text
+        : root.message == StripMessage.deep-solve ? EditorModel.deep_solve_status
+        : root.message == StripMessage.warnings ? root.manuf_text
+        : root.message == StripMessage.rough-fit ? EditorModel.preform_fit_warning
+        : root.message == StripMessage.suggestion ? EditorModel.material_suggestion_text
+        : root.message == StripMessage.solved ? (root.closed_solid ? "Closed solid" : EditorModel.status_text)
         : "Nothing to report.";
     // The solved message in short pieces: the solver-state segment already says how many tiers and
     // facets, so a closed solid reads "Closed solid" here and the volume and proportions are in the
     // tooltip and the Details popup.
-    property <bool> closed_solid: EditorModel.tiers.length > 0 && EditorModel.facet_count > 0 && EditorModel.solve_state == "solved";
+    property <bool> closed_solid: EditorModel.tiers.length > 0 && EditorModel.facet_count > 0 && EditorModel.solve_state == SolverState.solved;
     // The text the tooltip and a screen reader get: the strip's text, or the whole message when the
     // strip shortened it.
-    property <string> strip_full_text: root.has_solved_message && !EditorModel.solve_running && !root.has_validation_problem && !root.has_manuf && !root.has_preform_warn && root.closed_solid ? EditorModel.status_text : root.strip_text;
+    property <string> strip_full_text: root.message == StripMessage.solved && root.closed_solid ? EditorModel.status_text : root.strip_text;
 
     // Labels/colors the persistent solver-state segment above, keyed off
     // `EditorModel.solve_state` (set from `gui::editor::view`/
     // `gui::editor::auto_solve`, per that global's own doc comment).
-    property <string> solver_state_label: EditorModel.solve_state == "solving" ? "Solving"
-        : EditorModel.solve_state == "stale" ? "Stale"
-        : EditorModel.solve_state == "failed" ? "Failed"
+    property <string> solver_state_label: EditorModel.solve_state == SolverState.solving ? "Solving"
+        : EditorModel.solve_state == SolverState.stale ? "Stale"
+        : EditorModel.solve_state == SolverState.failed ? "Failed"
         : "Solved";
     // What the state word means, for the tooltip and a screen reader.
-    property <string> solver_state_hint: EditorModel.solve_state == "solving" ? "A solve is running. The tier table and the 3D view update when it finishes."
-        : EditorModel.solve_state == "stale" ? "The design changed since the last solve, so the tier table and the 3D view may be out of date. Press Solve (F5)."
-        : EditorModel.solve_state == "failed" ? "The last solve did not give a valid stone. Details says why."
-        : "The tier table and the 3D view match the design as it is now.";
-    property <color> solver_state_color: EditorModel.solve_state == "solving" ? Theme.accent-amber
-        : EditorModel.solve_state == "stale" ? Theme.accent-amber
-        : EditorModel.solve_state == "failed" ? Theme.accent-ruby
+    property <string> solver_state_hint: EditorModel.solve_state == SolverState.solving ? "A solve is running. The tier table and the picture update when it finishes."
+        : EditorModel.solve_state == SolverState.stale ? "The design changed since the last solve, so the tier table and the picture may be out of date. Press Solve (F5)."
+        : EditorModel.solve_state == SolverState.failed ? "The last solve did not give a valid stone. Details says why."
+        : "The tier table and the picture match the design as it is now.";
+    property <color> solver_state_color: EditorModel.solve_state == SolverState.solving ? Theme.accent-amber
+        : EditorModel.solve_state == SolverState.stale ? Theme.accent-amber
+        : EditorModel.solve_state == SolverState.failed ? Theme.accent-ruby
         : Theme.accent-emerald;
 
-    property <color> strip_color: EditorModel.solve_running ? Theme.accent-amber
-        : root.has_validation_problem ? Theme.accent-ruby
-        : root.has_manuf ? Theme.accent-amber
-        : root.has_preform_warn ? Theme.accent-amber
-        : root.has_solved_message ? Theme.accent-emerald
-        : root.has_deep_solve ? (EditorModel.deep_solve_running ? Theme.accent-amber : (EditorModel.deep_solve_status_is_problem ? Theme.accent-ruby : Theme.accent-emerald))
-        : root.has_material_suggestion ? Theme.accent-cyan
+    property <color> strip_color: root.message == StripMessage.solving ? Theme.accent-amber
+        : root.message == StripMessage.problem ? Theme.accent-ruby
+        : root.message == StripMessage.deep-solve ? (EditorModel.deep_solve_status_is_problem ? Theme.accent-ruby : Theme.accent-emerald)
+        : root.message == StripMessage.warnings ? Theme.accent-amber
+        : root.message == StripMessage.rough-fit ? Theme.accent-amber
+        : root.message == StripMessage.suggestion ? Theme.accent-cyan
+        : root.message == StripMessage.solved ? Theme.accent-emerald
         : Theme.text-muted;
     // The shape of the message's marker, so its meaning is not carried by color alone: a check for a
     // good result, a warning sign for a problem or advice, an info mark for a suggestion; "" is a
     // plain dot (something still running).
-    property <string> strip_icon: EditorModel.solve_running ? ""
-        : root.has_validation_problem ? KitIcons.warn
-        : root.has_manuf ? KitIcons.warn
-        : root.has_preform_warn ? KitIcons.warn
-        : root.has_solved_message ? KitIcons.check
-        : root.has_deep_solve ? (EditorModel.deep_solve_running ? "" : (EditorModel.deep_solve_status_is_problem ? KitIcons.warn : KitIcons.check))
-        : root.has_material_suggestion ? KitIcons.info
+    property <string> strip_icon: root.message == StripMessage.solving ? ""
+        : root.message == StripMessage.problem ? KitIcons.warn
+        : root.message == StripMessage.deep-solve ? (EditorModel.deep_solve_status_is_problem ? KitIcons.warn : KitIcons.check)
+        : root.message == StripMessage.warnings ? KitIcons.warn
+        : root.message == StripMessage.rough-fit ? KitIcons.warn
+        : root.message == StripMessage.suggestion ? KitIcons.info
+        : root.message == StripMessage.solved ? KitIcons.check
         : "";
     // The shape of the solver-state marker: a check when solved, a warning sign when failed, the
     // circular arrow when stale; the pulse dot while it runs.
-    property <string> solver_state_icon: EditorModel.solve_state == "solving" ? ""
-        : EditorModel.solve_state == "stale" ? KitIcons.reset
-        : EditorModel.solve_state == "failed" ? KitIcons.warn
+    property <string> solver_state_icon: EditorModel.solve_state == SolverState.solving ? ""
+        : EditorModel.solve_state == SolverState.stale ? KitIcons.reset
+        : EditorModel.solve_state == SolverState.failed ? KitIcons.warn
         : KitIcons.check;
 
     HorizontalLayout {
@@ -265,7 +275,7 @@ export component EditorStatusStrip inherits Rectangle {
                 accessible-role: AccessibleRole.text;
                 accessible-label: "Solver State: " + root.solver_state_label + ", " + EditorModel.tiers.length + (EditorModel.tiers.length == 1 ? " tier" : " tiers");
                 accessible-description: root.solver_state_hint;
-                Tooltip { text: @markdown("\{root.solver_state_hint}"); }
+                Tooltip { TooltipText { text: @markdown("\{root.solver_state_hint}"); } }
                 solver_state_layout := HorizontalLayout {
                     spacing: 5px;
                     VerticalLayout {
@@ -337,7 +347,7 @@ export component EditorStatusStrip inherits Rectangle {
                 accessible-role: AccessibleRole.text;
                 accessible-label: "Unsaved Changes";
                 accessible-description: "This design has changes that are not saved to its file yet. Save with Ctrl+S.";
-                Tooltip { text: @markdown("This design has changes that are not saved to its file yet. Save with Ctrl+S."); }
+                Tooltip { TooltipText { text: @markdown("This design has changes that are not saved to its file yet. Save with Ctrl+S."); } }
                 // The same vertical padding as `ActivityChip`, so the chips are one height.
                 unsaved_layout := HorizontalLayout {
                     padding-left: 6px;
@@ -368,6 +378,12 @@ export component EditorStatusStrip inherits Rectangle {
             }
         }
 
+        // A library batch whose dialog is hidden (`LibraryBatchModel`); a press shows it again.
+        if LibraryBatchModel.chip_visible: VerticalLayout {
+            alignment: center;
+            LibraryBatchChip { narrow: root.width < 560px; }
+        }
+
         // Marks a stale Deep Solve or Optimize result. Shown regardless of the message chain, so
         // it is never hidden behind an unrelated line. A click opens the Details popup.
         if (EditorModel.deep_solve_stale && !EditorModel.deep_solve_running)
@@ -380,7 +396,7 @@ export component EditorStatusStrip inherits Rectangle {
                 stale_marker_touch := TouchButton {
                     label: "Out-of-Date Deep Solve or Optimize Result";
                     hint: "The last Deep Solve or Optimize result no longer matches the design. Click to open the details.";
-                    clicked => { log_popup.show(); root.log_open_pulse += 1; }
+                    clicked => { log_popup.show(); }
                 }
             }
         }
@@ -413,13 +429,14 @@ export component EditorStatusStrip inherits Rectangle {
                 }
                 saved_touch := TouchButton {
                     label: "Saved: " + EditorModel.last_saved_label;
+                    // Where the last Save wrote. Click to show it in the file manager.
                     hint: "Show the file you saved last in your file manager.";
                     clicked => { EditorModel.reveal_last_saved_path(); }
                 }
             }
         }
 
-        // The message's colour dot; with no message (while a solve's chip speaks for
+        // The message's color dot; with no message (while a solve's chip speaks for
         // itself) a dot alone would mean nothing.
         if root.strip_text != "": VerticalLayout {
             alignment: center;
@@ -456,7 +473,7 @@ export component EditorStatusStrip inherits Rectangle {
             if strip_msg.width >= 24px && root.strip_text != "": strip_msg_touch := TouchButton {
                 label: root.strip_full_text;
                 hint: root.strip_full_text + "\n\nClick to open the details.";
-                clicked => { log_popup.show(); root.log_open_pulse += 1; }
+                clicked => { log_popup.show(); }
             }
         }
 
@@ -482,12 +499,12 @@ export component EditorStatusStrip inherits Rectangle {
                         }
                     }
                 }
-                // Bumping `log_open_pulse` hands keyboard focus to the popup on every open.
                 log_touch := TouchButton {
                     label: "Details";
                     hint: "Open every message about this design in full: the solve result, warnings, Deep Solve and Optimize results, and where it was last saved.";
                     expandable: true;
-                    clicked => { log_popup.show(); root.log_open_pulse += 1; }
+                    expanded: log_popup.is-open;
+                    clicked => { log_popup.show(); }
                 }
             }
         }
@@ -505,7 +522,6 @@ export component EditorStatusStrip inherits Rectangle {
     log_popup := EditorLogPopup {
         x: parent.width - self.width - 12px;
         y: -self.height - 6px;
-        open_pulse: root.log_open_pulse;
         window_height: root.window_height;
     }
 }

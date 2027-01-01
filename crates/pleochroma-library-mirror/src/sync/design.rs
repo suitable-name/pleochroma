@@ -3,7 +3,7 @@
 
 use crate::{
     options::{MirrorContent, MirrorCounts, MirrorOptions},
-    transport::LibraryTransport,
+    transport::{Failure, LibraryTransport},
     wire::frosting_from_wire,
 };
 use pleochroma_net::library::{AngleSettingWire, DesignRecord, LibraryRequest, LibraryResponse};
@@ -15,7 +15,9 @@ use pleochroma_vault::{
     },
     model::{
         angle::AngleSetting, detail::FacetingDiagramDetail, entry::FacetingDiagramEntry,
-        file::AttachedFile, mirror::MirrorState, surface_finish::StoredSurfaceFinish,
+        file::AttachedFile,
+        mirror::{MirrorState, MirroredRow},
+        surface_finish::StoredSurfaceFinish,
     },
 };
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,8 +27,8 @@ use tracing::warn;
 /// save from the guards below, since only the former counts toward
 /// [`MirrorCounts::new_count`]/[`MirrorCounts::updated_count`].
 pub(super) enum SyncedDesign {
-    /// `entry`/`detail`/mirror state were saved (new or updated).
-    Saved,
+    /// `entry`/`detail`/mirror state were saved (new or updated) in this local entry.
+    Saved(i64),
     /// This design's `url` already names a local row this sync has never mirrored --
     /// see [`sync_one_design`]'s own doc comment. Nothing was written locally.
     SkippedLocalConflict,
@@ -40,10 +42,39 @@ pub(super) enum SyncedDesign {
     SkippedTooLarge,
 }
 
+impl SyncedDesign {
+    /// The local entry that was written; `None` when nothing was.
+    pub(super) const fn written(&self) -> Option<i64> {
+        match self {
+            Self::Saved(id) => Some(*id),
+            Self::SkippedLocalConflict | Self::SkippedDeleted | Self::SkippedTooLarge => None,
+        }
+    }
+}
+
+/// Why a design was not copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DesignFailure {
+    /// The design itself: a reply of another kind, an incomplete record or a failed save.
+    Design,
+    /// A request failed: what that says about the next ones, and the transport's words.
+    Transport(Failure, String),
+}
+
+/// The reply to `request`, or what its failure says about the requests after it.
+fn ask<T: LibraryTransport>(
+    transport: &T,
+    request: &LibraryRequest,
+) -> Result<LibraryResponse, DesignFailure> {
+    transport
+        .request(request)
+        .map_err(|error| DesignFailure::Transport(T::failure(&error), error.to_string()))
+}
+
 /// Fetches and saves exactly one design: `FetchDesign`, then every non-oversized
-/// attachment's bytes, then one atomic local `save_design` (entry and detail together)
-/// and `upsert_mirror_state`. All network I/O happens before the first local write, so a failure
-/// partway through never touches the database.
+/// attachment's bytes, then one atomic local save of the row, its frosting, finish and
+/// inclusion choice and its mirror record. All network I/O happens before the first local
+/// write, so a failure partway through never touches the database.
 ///
 /// # The local-row guard: never overwrite a local row
 ///
@@ -61,11 +92,8 @@ pub(super) enum SyncedDesign {
 /// state is read again under the write lock; a tombstone there ends the design with
 /// [`SyncedDesign::SkippedDeleted`] instead of re-creating it.
 ///
-/// `Err(())` on any fetch or save failure. The caller only counts it in [`MirrorCounts::failed`];
-/// the reason is not kept. The design is retried on the next sync.
-///
-/// `is_new` also decides whether an updated design's cached previews, tilt curves, solid extents
-/// and solid hull are dropped after the save, since they describe the old geometry.
+/// `Err` says whether the design or the connection failed; the design is retried on the next
+/// sync.
 pub(super) fn sync_one_design<T: LibraryTransport>(
     db: &Arc<Mutex<Database>>,
     transport: &T,
@@ -74,14 +102,25 @@ pub(super) fn sync_one_design<T: LibraryTransport>(
     summary: &pleochroma_net::library::DesignSummary,
     is_new: bool,
     counts: &mut MirrorCounts,
-) -> Result<SyncedDesign, ()> {
-    let design = match transport.request(&LibraryRequest::FetchDesign {
+) -> Result<SyncedDesign, DesignFailure> {
+    let fetch = LibraryRequest::FetchDesign {
         entry_id: summary.entry_id,
-    }) {
+    };
+    let design = match ask(transport, &fetch)? {
         // The record of another design is the reply to another request: the session is out of
         // step, and saving it would put that design's data under this one's row.
-        Ok(LibraryResponse::Design(d)) if d.entry_id == summary.entry_id => *d,
-        _ => return Err(()),
+        LibraryResponse::Design(d) if d.entry_id == summary.entry_id => *d,
+        // A record with rows left out is never written: saving it would replace the local
+        // design with a part of the remote one.
+        LibraryResponse::IncompleteDesign { record, left_out } => {
+            warn!(
+                "Mirror sync: {} is not copied, the remote record is incomplete: {}",
+                record.url,
+                left_out.join("; ")
+            );
+            return Err(DesignFailure::Design);
+        }
+        _ => return Err(DesignFailure::Design),
     };
 
     if options.skip_designs_over_cap && design_file_exceeds(&design, options.max_attachment_bytes) {
@@ -95,6 +134,21 @@ pub(super) fn sync_one_design<T: LibraryTransport>(
         design_id: design.design_id.clone().unwrap_or_default(),
     };
     let detail = build_detail(&design, attached_files, options.content);
+    // What the design file states beside the rows: the surface finish and the inclusion and
+    // play-of-color choice. Neither has a notation in `.asc` or on the library wire.
+    let surface_finish = attached_surface_finish(&detail);
+    let inclusion_effects = detail
+        .attached_files
+        .iter()
+        .find(|file| is_native_design_name(&file.name))
+        .and_then(|file| inclusion_effects_of_bytes(&file.content));
+    let state = MirrorState {
+        url: design.url.clone(),
+        source_id: source_id.to_string(),
+        summary_version: summary.version,
+        design_version: design.version,
+        deleted_locally: false,
+    };
 
     let db = db.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -114,63 +168,36 @@ pub(super) fn sync_one_design<T: LibraryTransport>(
         return Ok(SyncedDesign::SkippedDeleted);
     }
 
-    // One transaction for entry and detail: a failure between the two must not leave a
-    // detail-less row that the local-row guard above would then skip forever.
-    let Ok(id) = db.save_design(&entry, &detail, source_id) else {
-        return Err(());
+    // One transaction for entry, detail, frosting, finish, inclusion choice and mirror record:
+    // a failure between them must not leave a row without its record, which the local-row guard
+    // above would then skip forever, and a reader must not see the new revision stamp with the
+    // old frosting. The remote is authoritative, so a design that lost its frosting or finish
+    // there loses it here too. A design that existed loses its cached pictures, curves, extents
+    // and hull in that transaction. A failure of any part fails the design, which the next sync
+    // retries.
+    let mirrored = MirroredRow {
+        surface_finish: &surface_finish,
+        inclusion_effects: inclusion_effects.as_deref(),
+        state: &state,
     };
-    // `.asc` cannot state frosting, so the remote's frosting rows are copied beside the
-    // detail: replaced (the remote is authoritative), so a design that lost its frosting
-    // there loses it here too. A failure is logged and does not fail the design: it reads
-    // as unfrosted, and the next sync retries.
-    if let Err(e) = db.set_diagram_frosting(id, &frosting_from_wire(&design.frosting)) {
+    let id = db
+        .save_design_with_frosting(
+        &entry,
+        &detail,
+        &frosting_from_wire(&design.frosting),
+        source_id,
+        Some(&mirrored),
+    )
+    .map_err(|error| {
         warn!(
-            "Mirror sync: failed to store the frosting of entry #{id} ({}): {e}",
+            "Mirror sync: failed to store {} ({error}); leaving it for the next sync",
             design.url
         );
-    }
-    // The surface finish has no notation in `.asc` or on the library wire either, but a design
-    // file among the attachments states it: read from the file the row now holds, and replaced
-    // (the remote is authoritative) so a design that lost its finish there loses it here too. A
-    // failure is logged and does not fail the design, like the frosting.
-    if let Err(e) = db.set_diagram_surface_finish(id, &attached_surface_finish(&detail)) {
-        warn!(
-            "Mirror sync: failed to store the surface finish of entry #{id} ({}): {e}",
-            design.url
-        );
-    }
-    // ... and the inclusion and play-of-color choice, from the same file and with the same rules.
-    let inclusion_effects = detail
-        .attached_files
-        .iter()
-        .find(|file| is_native_design_name(&file.name))
-        .and_then(|file| inclusion_effects_of_bytes(&file.content));
-    if let Err(e) = db.set_diagram_inclusion_effects(id, inclusion_effects.as_deref()) {
-        warn!(
-            "Mirror sync: failed to store the inclusion effects of entry #{id} ({}): {e}",
-            design.url
-        );
-    }
-    // An updated design's detail row was just replaced, so the caches built from its old
-    // geometry (previews, tilt curves, solid extents and the solid hull) are stale and are
-    // dropped in one transaction.
-    if !is_new && let Err(e) = db.invalidate_design_caches(id) {
-        warn!(
-            "Mirror sync: failed to invalidate the stale caches of entry #{id} ({}): {e}",
-            design.url
-        );
-    }
-    // Recorded only after the local write succeeds, so a failed design is retried next sync.
-    let _ = db.upsert_mirror_state(&MirrorState {
-        url: design.url.clone(),
-        source_id: source_id.to_string(),
-        summary_version: summary.version,
-        design_version: design.version,
-        deleted_locally: false,
-    });
+        DesignFailure::Design
+    })?;
     drop(db);
 
-    Ok(SyncedDesign::Saved)
+    Ok(SyncedDesign::Saved(id))
 }
 
 /// The surface finish the first design file among `detail`'s attached files states; empty when
@@ -208,7 +235,7 @@ fn fetch_attachments<T: LibraryTransport>(
     design: &DesignRecord,
     options: MirrorOptions,
     counts: &mut MirrorCounts,
-) -> Result<Vec<AttachedFile>, ()> {
+) -> Result<Vec<AttachedFile>, DesignFailure> {
     let mut attached_files = Vec::with_capacity(design.attachments.len());
     for meta in &design.attachments {
         if options.content == MirrorContent::DesignFilesOnly && !is_design_file_name(&meta.name) {
@@ -219,10 +246,11 @@ fn fetch_attachments<T: LibraryTransport>(
             counts.attachments_skipped_too_large += 1;
             continue;
         }
-        match transport.request(&LibraryRequest::FetchAttachment {
+        let fetch = LibraryRequest::FetchAttachment {
             attachment_id: meta.id,
-        }) {
-            Ok(LibraryResponse::Attachment { name, content }) => {
+        };
+        match ask(transport, &fetch)? {
+            LibraryResponse::Attachment { name, content } => {
                 counts.attachment_bytes_fetched += content.len() as u64;
                 counts.attachments_fetched += 1;
                 attached_files.push(AttachedFile {
@@ -231,12 +259,12 @@ fn fetch_attachments<T: LibraryTransport>(
                     content,
                 });
             }
-            Ok(LibraryResponse::NotFound) => {
+            LibraryResponse::NotFound => {
                 // Vanished server-side between FetchDesign and FetchAttachment -- save
                 // the rest of the design without this one file rather than failing it
                 // outright.
             }
-            _ => return Err(()),
+            _ => return Err(DesignFailure::Design),
         }
     }
     Ok(attached_files)

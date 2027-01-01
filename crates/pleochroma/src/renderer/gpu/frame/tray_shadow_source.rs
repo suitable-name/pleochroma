@@ -42,12 +42,16 @@ fn studio_tray_function(shipped: &str) -> Option<String> {
 const MISS_ANCHOR: &str = "var mis_weight: f32 = 1.0;";
 
 /// The staging line of the generic arm's exit split (once in the shipped megakernel): Rule M is
-/// routed in front of it, in the chromatic-termination branch of `bounce_arm_generic_core`.
+/// routed in front of it, in the chromatic-termination branch of `generic_refract_channels`.
 const GENERIC_EXIT_ANCHOR: &str = "if (is_exit_event && original_stokes_k.x > 0.0) {";
 
 /// The staging line of the uniaxial internal exit's split (once in the shipped megakernel): Rule
-/// M is routed in front of it, in the mismatch branch of `bounce_arm_uni_internal_branches`.
+/// M is routed in front of it, in the mismatch branch of `uni_internal_channels`.
 const UNIAXIAL_EXIT_ANCHOR: &str = "if (original_stokes_i > 0.0) {";
+
+/// The reference-path branch of the crystal channel application (once in the shipped
+/// megakernel): Rule M is routed in front of it, where the CPU's crystal dispatch applies it.
+const CRYSTAL_EXIT_ANCHOR: &str = "} else if (crystal_reference_paths()) {";
 
 /// The line break that ends the line holding `anchor` in `text`: a CRLF when the byte before
 /// the line feed is a carriage return, a bare line feed otherwise (also for a missing anchor,
@@ -78,14 +82,15 @@ pub fn tray_shadow_variant(source: &str) -> Option<String> {
     let miss_newline = line_break_after(&text, MISS_ANCHOR);
     let generic_newline = line_break_after(&text, GENERIC_EXIT_ANCHOR);
     let uniaxial_newline = line_break_after(&text, UNIAXIAL_EXIT_ANCHOR);
+    let crystal_newline = line_break_after(&text, CRYSTAL_EXIT_ANCHOR);
     let miss_route = format!(
         "if (tm_floor_bounce(s, rc, observer, phase_pdf_this_check, phase_dir_this_check)) {{{miss_newline}            return PHASE_END_STEP;{miss_newline}        }}{miss_newline}        {MISS_ANCHOR}"
     );
     // Rule M: a mismatched channel whose own direction, or the hero's, meets the floor is
-    // terminated chromatically (`path_pdf[k] = 0`) in front of the staging of its exit split.
+    // terminated chromatically (`RAY_PATH_PDF[k] = 0`) in front of the staging of its exit split.
     let rule_m = |hero_dir: &str, condition: &str, anchor: &str, newline: &str| {
         format!(
-            "if ({condition}tm_split_blocked(hit_point, {hero_dir}, refr_wave_dir_k)) {{{newline}                    (*s).path_pdf[k] = 0.0;{newline}                    continue;{newline}                }}{newline}                {anchor}"
+            "if ({condition}tm_split_blocked(hit_point, {hero_dir}, refr_wave_dir_k)) {{{newline}                    RAY_PATH_PDF[k] = 0.0;{newline}                    continue;{newline}                }}{newline}                {anchor}"
         )
     };
     let generic_route = rule_m(
@@ -100,10 +105,16 @@ pub fn tray_shadow_variant(source: &str) -> Option<String> {
         UNIAXIAL_EXIT_ANCHOR,
         uniaxial_newline,
     );
+    // The crystal channel application: the same termination as its own branch, in front of the
+    // reference-path branch (both zero the channel's path pdf).
+    let crystal_route = format!(
+        "}} else if (draw.exit_event && tm_split_blocked((*h).hit_point, draw.channel.s, channel.s)) {{{crystal_newline}        RAY_PATH_PDF[k] = 0.0;{crystal_newline}    {CRYSTAL_EXIT_ANCHOR}"
+    );
     for (from, to) in [
         (MISS_ANCHOR, miss_route.as_str()),
         (GENERIC_EXIT_ANCHOR, generic_route.as_str()),
         (UNIAXIAL_EXIT_ANCHOR, uniaxial_route.as_str()),
+        (CRYSTAL_EXIT_ANCHOR, crystal_route.as_str()),
     ] {
         if text.matches(from).count() != 1 {
             return None;
@@ -111,13 +122,19 @@ pub fn tray_shadow_variant(source: &str) -> Option<String> {
         text = text.replacen(from, to, 1);
     }
     for (from, to) in [
+        // The miss loop's one-direction geometry step is dropped: the tray lookup samples the
+        // environment itself, per channel.
         (
-            "sample_environment_with_rig((*s).dir, (*s).lambdas[k], rc.studio_key_dir, rc.studio_fill_dir, rc.studio_sin_lp, observer)",
-            "ts_environment((*s).origin, (*s).dir, (*s).lambdas[k], rc.studio_key_dir, rc.studio_fill_dir, rc.studio_sin_lp, observer)",
+            "sample_environment_geometry((*s).dir, rc.studio_key_dir, rc.studio_fill_dir, rc.studio_sin_lp, observer);",
+            "",
+        ),
+        (
+            "sample_environment_radiance(RAY_LAMBDAS[k])",
+            "ts_environment((*s).origin, (*s).dir, RAY_LAMBDAS[k], rc.studio_key_dir, rc.studio_fill_dir, rc.studio_sin_lp, observer)",
         ),
         (
             "sample_environment_with_rig(dir_k, lambda_k, key_dir, fill_dir, sin_lp, observer)",
-            "ts_environment(hit_point + dir_k * 1e-4, dir_k, lambda_k, key_dir, fill_dir, sin_lp, observer)",
+            "ts_environment(leaf_start, dir_k, lambda_k, key_dir, fill_dir, sin_lp, observer)",
         ),
     ] {
         if text.matches(from).count() != 1 {
@@ -185,6 +202,20 @@ pub fn megakernel_live_source_for(class: u32) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// The tray variant's studio evaluator reads the frame's sky axis from the uniform
+    /// and its tray from the parameter. Fails if the generator declines the shipped function,
+    /// drops the axis or leaves the uniform's backdrop in it.
+    #[test]
+    fn the_tray_function_is_generated_with_the_axis() {
+        let generated = studio_tray_function(SHADER_SRC).expect("the shipped function");
+        assert!(generated.contains("params.sky_axis.xyz,"), "{generated}");
+        assert!(!generated.contains("params.backdrop"), "{generated}");
+        assert!(generated.contains("    tray: f32,"), "{generated}");
+        // The parameter list above the tray is the shipped one.
+        assert!(generated.starts_with("fn ts_studio_environment_tray("));
+        assert!(!generated.contains("sky_axis: vec3<f32>"), "{generated}");
+    }
+
     #[test]
     fn every_shadow_variant_builds_and_routes_each_escape_once() {
         for tables in [false, true] {
@@ -194,12 +225,7 @@ mod tests {
                 // `ts_environment` once more, in the Tray Reflection's floor bounce.
                 let shipped = &source[..source.find("fn ts_reach(").expect("appended unit")];
                 assert_eq!(shipped.matches("ts_environment((*s).origin,").count(), 1);
-                assert_eq!(
-                    shipped
-                        .matches("ts_environment(hit_point + dir_k * 1e-4,")
-                        .count(),
-                    1
-                );
+                assert_eq!(shipped.matches("ts_environment(leaf_start,").count(), 1);
                 assert_eq!(source.matches("let ts_probe = ts_reach();").count(), 1);
                 assert_eq!(source.matches("fn ts_studio_environment_tray(").count(), 1);
             }
@@ -215,10 +241,13 @@ mod tests {
     /// Rule M as routed into the uniaxial internal exit.
     const UNIAXIAL_CALL: &str = "tm_split_blocked(hit_point, hero_refr_dir_i, refr_wave_dir_k)";
     /// Each routed call with the shipped anchor it sits in front of.
-    const ROUTES: [(&str, &str); 3] = [
+    /// Rule M as routed into the crystal channel application.
+    const CRYSTAL_CALL: &str = "tm_split_blocked((*h).hit_point, draw.channel.s, channel.s)";
+    const ROUTES: [(&str, &str); 4] = [
         (MISS_CALL, MISS_ANCHOR),
         (GENERIC_CALL, GENERIC_EXIT_ANCHOR),
         (UNIAXIAL_CALL, UNIAXIAL_EXIT_ANCHOR),
+        (CRYSTAL_CALL, CRYSTAL_EXIT_ANCHOR),
     ];
 
     /// The routed text of the Tray Reflection, each once, in every table and live combination:
@@ -238,8 +267,9 @@ mod tests {
                         "{call} must sit in front of its anchor"
                     );
                 }
-                // The definition and the two arm calls.
-                assert_eq!(source.matches("tm_split_blocked(").count(), 3);
+                // The definition, the two arm calls and the routed crystal channel call
+                // (anchored in `08e2_crystal_bounce.wgsl`).
+                assert_eq!(source.matches("tm_split_blocked(").count(), 4);
                 for name in [
                     "fn tm_floor(",
                     "fn tm_on(",
@@ -255,7 +285,12 @@ mod tests {
 
     #[test]
     fn the_shipped_anchors_of_the_tray_reflection_occur_exactly_once() {
-        let anchors = [MISS_ANCHOR, GENERIC_EXIT_ANCHOR, UNIAXIAL_EXIT_ANCHOR];
+        let anchors = [
+            MISS_ANCHOR,
+            GENERIC_EXIT_ANCHOR,
+            UNIAXIAL_EXIT_ANCHOR,
+            CRYSTAL_EXIT_ANCHOR,
+        ];
         for base in [
             SHADER_SRC,
             tables_source::megakernel_tables_source().expect("tables variant"),

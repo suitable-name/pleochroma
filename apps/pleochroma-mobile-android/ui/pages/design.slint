@@ -50,7 +50,7 @@ import { RetargetModel, RetargetScreen } from "../design/retarget.slint";
 component SolveButton inherits Rectangle {
     // 0 nothing yet, 1 solving, 2 solved, 3 problem or failed, 4 stale.
     property <int> kind: TiersModel.solving ? 1 : TiersModel.status-kind;
-    property <string> state-label: root.kind == 1 ? "Solving\u{2026}" : (root.kind == 2 ? "Solved" : (root.kind == 3 ? "Problem" : (root.kind == 4 ? "Stale" : "Not solved")));
+    property <string> state-label: root.kind == 1 ? "Solving..." : (root.kind == 2 ? "Solved" : (root.kind == 3 ? "Problem" : (root.kind == 4 ? "Stale" : "Not solved")));
     property <bool> call-to-action: root.kind == 0 || root.kind == 4;
 
     width: max(128px, label.preferred-width + 2 * Theme.space-lg + (root.kind == 2 ? 26px : 0px));

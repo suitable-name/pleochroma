@@ -1,6 +1,6 @@
 //! GPU backend tests of GPU-resident adaptive runs (`gpu` feature).
 //!
-//! Like the other hardware tests in this module they skip with a printed note when no adapter is
+//! Like the other hardware tests in this module they skip with a reported skip when no adapter is
 //! present (`PLEOCHROMA_REQUIRE_GPU=1` turns the skip into a failure).
 //!
 //! The contract under test: a resident run adds exactly what the host live pass adds (same
@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use glam::Vec3;
 
 use super::{
-    GpuAccumulate, GpuBackend, GpuSceneRef,
+    GpuAccumulate, GpuBackend, GpuPass, GpuSceneRef,
     tests::{acquire_or_skip, bits},
 };
 use crate::{
@@ -51,7 +51,7 @@ const NOISE_ABS_TOL: f32 = 2.0e-3;
 const NOISE_LOOSE_REL_TOL: f32 = 0.25;
 
 fn camera() -> Camera {
-    Camera::new(0.35, 0.28, 5.0, 18.0)
+    Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera")
 }
 
 const fn frame_len() -> usize {
@@ -64,6 +64,7 @@ const fn gpu_scene<'a>(
     material: &'a GemMaterial,
 ) -> GpuSceneRef<'a> {
     GpuSceneRef {
+        interior_extent: None,
         camera,
         width: FRAME.0,
         height: FRAME.1,
@@ -139,7 +140,7 @@ fn a_resident_run_adds_what_the_host_live_pass_adds() {
         };
         assert_eq!(run.pass(&pass, &never_cancel), GpuAccumulate::Done);
     }
-    let (sum, half_b) = run.finish().expect("the run delivers its sums");
+    let (sum, half_b, _) = run.finish().expect("the run delivers its sums");
     assert_eq!((sum.len(), half_b.len()), (frame_len(), frame_len()));
 
     let scene = gpu_scene(&camera, &planes, &material);
@@ -147,15 +148,18 @@ fn a_resident_run_adds_what_the_host_live_pass_adds() {
     let mut host_half = vec![Vec3::ZERO; frame_len()];
     for &(sample_offset, spp) in &passes {
         let outcome = backend.try_accumulate_geom_surface_live_cancellable(
-            &scene,
-            &[],
-            &SurfaceScene::IDEAL,
-            sample_offset,
-            spp,
+            GpuPass {
+                scene: &scene,
+                tools: &[],
+                surface: &SurfaceScene::IDEAL,
+                sample_offset,
+                spp,
+            },
             &live,
             &mut host_sum,
             &mut host_half,
             &never_cancel,
+            &mut crate::optics::raytracer::FrameSolveReport::default(),
         );
         assert_eq!(outcome, GpuAccumulate::Done);
     }
@@ -219,7 +223,7 @@ fn the_gpu_tile_noise_matches_the_cpu_metric_on_the_same_buffers() {
         let absolute = run
             .tile_errors(&check, 1.0, NoiseMetric::AbsoluteDeltaE)
             .expect("the GPU measures the tiles");
-        let (sum, half_b) = run.finish().expect("the run delivers its sums");
+        let (sum, half_b, _) = run.finish().expect("the run delivers its sums");
 
         for (metric, gpu) in [
             (NoiseMetric::RelativeLstar, &relative),
@@ -387,6 +391,6 @@ fn a_cancelled_pass_ends_the_run() {
     let cancelled = AtomicBool::new(true);
     assert_eq!(run.pass(&pass, &cancelled), GpuAccumulate::Cancelled);
     let never_cancel = AtomicBool::new(false);
-    assert_eq!(run.pass(&pass, &never_cancel), GpuAccumulate::Declined);
+    assert!(run.pass(&pass, &never_cancel).is_declined());
     assert!(run.finish().is_none());
 }

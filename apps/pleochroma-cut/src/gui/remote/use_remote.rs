@@ -14,26 +14,42 @@ use crate::{
 use slint::ComponentHandle;
 use std::sync::{Arc, Mutex};
 
-/// Which render targets keep a paired computer unused.
+/// What runs on this computer only, so that a newly paired computer would stay unused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Excluded {
-    /// The live render runs on this computer only.
-    pub live: bool,
-    /// The still export or the tilt-video export runs on this computer only.
-    pub final_pictures: bool,
+pub(super) enum LocalOnly {
+    /// The live render.
+    Live,
+    /// The still export or the tilt-video export.
+    FinalPictures,
+    /// The live render and at least one export.
+    Both,
+}
+
+impl LocalOnly {
+    /// The question asked about the computer `name`.
+    fn question(self, name: &str) -> String {
+        let what = match self {
+            Self::Live => "The live picture currently runs on this computer only.",
+            Self::FinalPictures => "Final pictures currently run on this computer only.",
+            Self::Both => "The live picture and final pictures currently run on this computer only.",
+        };
+        format!("{what} Turn on {name} as well, so both computers render together?")
+    }
 }
 
 /// The targets that would leave a newly paired computer unused, `None` when it is already used
 /// (every target is `Both` or `Remote only`) and nothing needs asking.
 #[must_use]
-pub(super) fn excluded_targets(settings: &AppSettings) -> Option<Excluded> {
+pub(super) fn excluded_targets(settings: &AppSettings) -> Option<LocalOnly> {
     let live = settings.live_compute_target == LiveComputeTarget::LocalOnly;
     let final_pictures = settings.output.still.compute == TiltVideoCompute::Local
         || settings.tilt_video_compute_target == TiltVideoCompute::Local;
-    (live || final_pictures).then_some(Excluded {
-        live,
-        final_pictures,
-    })
+    match (live, final_pictures) {
+        (true, true) => Some(LocalOnly::Both),
+        (true, false) => Some(LocalOnly::Live),
+        (false, true) => Some(LocalOnly::FinalPictures),
+        (false, false) => None,
+    }
 }
 
 /// Sets every excluded target to `Both`; targets that already include the remote stay.
@@ -57,7 +73,7 @@ pub(super) fn ask_if_unused(ui: &MainWindow, settings: &AppSettings, name: &str)
     };
     let model = ui.global::<RemoteWorkerModel>();
     model.set_use_remote_name(name.into());
-    model.set_use_remote_final_too(excluded.final_pictures);
+    model.set_use_remote_question(excluded.question(name).into());
     model.set_use_remote_prompt_open(true);
 }
 
@@ -87,7 +103,7 @@ pub(super) fn setup_use_remote_callback(
                 // Like the Live Compute pill: an actual change releases a settled remote epoch.
                 let mut ctx = RenderContext::lock(&render_ctx);
                 if ctx.live_compute_target != settings.live_compute_target {
-                    if ctx.remote_active || ctx.live_epoch.is_some() {
+                    if ctx.remote.active || ctx.live_epoch.is_some() {
                         ctx.release_remote();
                     }
                     ctx.live_compute_target = settings.live_compute_target;
@@ -106,6 +122,55 @@ pub(super) fn setup_use_remote_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pleochroma_cut_ui_units::on_ui_thread;
+
+    const PICTURES: &str = "Final pictures currently run on this computer only. Turn on Studio PC \
+                            as well, so both computers render together?";
+
+    #[test]
+    fn the_question_names_only_what_runs_here() {
+        use LiveComputeTarget::{Both, LocalOnly as LiveLocal, RemoteOnly};
+        use TiltVideoCompute::{Both as Shared, Local, Remote};
+        let live_words = "The live picture currently runs on this computer only. Turn on Studio PC \
+                          as well, so both computers render together?";
+        let both_words = "The live picture and final pictures currently run on this computer only. \
+                          Turn on Studio PC as well, so both computers render together?";
+        for (live, still, video, expected) in [
+            (Both, Local, Shared, Some((LocalOnly::FinalPictures, PICTURES))),
+            (Both, Shared, Local, Some((LocalOnly::FinalPictures, PICTURES))),
+            (LiveLocal, Shared, Shared, Some((LocalOnly::Live, live_words))),
+            (LiveLocal, Local, Shared, Some((LocalOnly::Both, both_words))),
+            (RemoteOnly, Remote, Remote, None),
+        ] {
+            let mut s = AppSettings {
+                live_compute_target: live,
+                tilt_video_compute_target: video,
+                ..AppSettings::default()
+            };
+            s.output.still.compute = still;
+            let asked = excluded_targets(&s).map(|what| (what, what.question("Studio PC")));
+            let expected = expected.map(|(what, words)| (what, words.to_owned()));
+            assert_eq!(asked, expected);
+        }
+    }
+
+    #[test]
+    fn the_window_gets_the_sentence_of_its_case() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("a window");
+            let model = ui.global::<RemoteWorkerModel>();
+            let mut s = AppSettings::default();
+            ask_if_unused(&ui, &s, "Studio PC");
+            assert!(!model.get_use_remote_prompt_open());
+            assert_eq!(model.get_use_remote_question(), "");
+
+            s.output.still.compute = TiltVideoCompute::Local;
+            ask_if_unused(&ui, &s, "Studio PC");
+            assert!(model.get_use_remote_prompt_open());
+            assert_eq!(model.get_use_remote_name(), "Studio PC");
+            assert_eq!(model.get_use_remote_question(), PICTURES);
+        });
+    }
 
     #[test]
     fn nothing_is_asked_when_the_defaults_already_use_the_remote() {
@@ -129,13 +194,7 @@ mod tests {
             live_compute_target: LiveComputeTarget::LocalOnly,
             ..AppSettings::default()
         };
-        assert_eq!(
-            excluded_targets(&s),
-            Some(Excluded {
-                live: true,
-                final_pictures: false
-            })
-        );
+        assert_eq!(excluded_targets(&s), Some(LocalOnly::Live));
     }
 
     #[test]
@@ -144,16 +203,10 @@ mod tests {
             tilt_video_compute_target: TiltVideoCompute::Local,
             ..AppSettings::default()
         };
-        assert_eq!(
-            excluded_targets(&s),
-            Some(Excluded {
-                live: false,
-                final_pictures: true
-            })
-        );
+        assert_eq!(excluded_targets(&s), Some(LocalOnly::FinalPictures));
         let mut s = AppSettings::default();
         s.output.still.compute = TiltVideoCompute::Local;
-        assert!(excluded_targets(&s).is_some_and(|e| e.final_pictures));
+        assert_eq!(excluded_targets(&s), Some(LocalOnly::FinalPictures));
     }
 
     #[test]

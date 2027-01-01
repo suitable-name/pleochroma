@@ -1,20 +1,18 @@
-//! Migrations that create a side table for a database that predates it, and the one that
-//! prunes the old tilt-curve columns.
+//! Migrations of side tables that do more than create them, and the one that prunes the old
+//! tilt-curve columns.
 //!
-//! The side tables are `diagram_previews`, tilt curves, solid extents and hull, saved rough
-//! plans, planner exclusions, per-design variants, cutting progress and lighting, render jobs,
-//! RI ranges and tags. Each migration is idempotent, and its SQL text lives in [`super::schema`], shared
-//! verbatim with `create_tables_if_not_exist`.
+//! These are `diagram_previews`, tilt curves, saved rough plans, render jobs and RI ranges: each
+//! adds a column or rebuilds a table an older build left in another shape. A table that only
+//! needs creating has no migration: its one `CREATE TABLE IF NOT EXISTS` text lives in
+//! [`super::schema`] and runs in `create_tables_if_not_exist` on every open.
 
 use super::{
     super::Database,
     helpers::sql_identifier,
     schema::{
-        DESIGN_CUT_PROGRESS_TABLE_SQL, DESIGN_LIGHTING_TABLE_SQL, DESIGN_VARIANTS_TABLE_SQL,
-        DIAGRAM_PLANNER_EXCLUSIONS_TABLE_SQL, DIAGRAM_PREVIEWS_REORDERED_TABLE_SQL,
-        DIAGRAM_PREVIEWS_TABLE_SQL, DIAGRAM_SOLID_EXTENTS_TABLE_SQL, DIAGRAM_SOLID_HULL_TABLE_SQL,
+        DIAGRAM_PREVIEWS_REORDERED_TABLE_SQL, DIAGRAM_PREVIEWS_TABLE_SQL,
         OBSOLETE_TILT_CURVE_AGGREGATE_COLUMNS, RENDER_JOBS_TABLE_SQL, RI_RANGES_TABLE_SQL,
-        SAVED_ROUGH_PLANS_SUMMARY_COLUMN, SAVED_ROUGH_PLANS_TABLE_SQL, TAG_TABLES_SQL,
+        SAVED_ROUGH_PLANS_SUMMARY_COLUMN, SAVED_ROUGH_PLANS_TABLE_SQL,
         diagram_tilt_curves_reordered_table_sql, diagram_tilt_curves_table_sql,
     },
 };
@@ -33,7 +31,7 @@ const PARAMS_FINGERPRINT_COLUMN: &str = "params_fingerprint";
 const PREVIEW_MATERIAL_SOURCE_COLUMN: &str = "preview_material_source";
 
 /// The entry ids whose catalogue row carries a native `.psdd` design file. Only such a
-/// file can name a material or a girdle diameter, which the previews and tilt curves now
+/// file can name a material or a girdle width, which the previews and tilt curves now
 /// follow (see [`Database::migrate_preview_material_provenance`]).
 const DESIGN_FILE_ENTRY_IDS_SQL: &str = "
     SELECT dd.entry_id
@@ -261,7 +259,7 @@ impl Database {
     /// the one it stored before the columns existed.
     ///
     /// A cached result of a design with a native design file follows the material and girdle
-    /// diameter that file names, not the refractive index alone. The cache cannot show which
+    /// width that file names, not the refractive index alone. The cache cannot show which
     /// rows predate that without opening every design file, so the run that adds the columns
     /// clears the stored fingerprint of every design with a native design file (see
     /// `DESIGN_FILE_ENTRY_IDS_SQL`) in both cache tables. Those rows then list as outdated and
@@ -329,56 +327,6 @@ impl Database {
         }
     }
 
-    /// Creates `diagram_solid_extents` for a database created before the Rough Planner
-    /// cached each design's finished-solid extents -- see
-    /// [`Self::save_solid_extents_and_hull`](Database::save_solid_extents_and_hull)/
-    /// [`Self::solid_extents_for`](Database::solid_extents_for).
-    ///
-    /// Keyed by `entry_id`, cascading off `diagram_entries`, for the same reason as
-    /// `diagram_previews`/`diagram_tilt_curves` -- a routine `diagram_details` re-sync
-    /// must not silently discard a measurement that costs a plane solve to redo. A
-    /// geometry change is invalidated explicitly by
-    /// [`Self::delete_solid_extents`](Database::delete_solid_extents), never implicitly.
-    ///
-    /// No BLOB column, so no `__reordered` variant and no
-    /// [`Self::migrate_blob_columns_last`] entry.
-    ///
-    /// Naturally idempotent via `CREATE TABLE IF NOT EXISTS`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if creating the table fails.
-    pub(in crate::db::sqlite) fn migrate_diagram_solid_extents_table(&self) -> Result<()> {
-        self.conn
-            .execute_batch(DIAGRAM_SOLID_EXTENTS_TABLE_SQL)
-            .context("Failed to create diagram_solid_extents table")?;
-        Ok(())
-    }
-
-    /// Creates `diagram_solid_hull` for a database created before the Rough Planner
-    /// cached each design's convex hull vertices -- see
-    /// [`Self::save_solid_extents_and_hull`](Database::save_solid_extents_and_hull)/
-    /// [`Self::solid_hulls_for`](Database::solid_hulls_for).
-    ///
-    /// Keyed by `entry_id`, cascading off `diagram_entries`, for the same reason as
-    /// `diagram_solid_extents` -- a routine `diagram_details` re-sync must not
-    /// silently discard a measurement. Invalidation is coupled with extents in
-    /// [`Self::delete_solid_extents`](Database::delete_solid_extents).
-    ///
-    /// The BLOB column `vertices` sits last per house convention.
-    ///
-    /// Naturally idempotent via `CREATE TABLE IF NOT EXISTS`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if creating the table fails.
-    pub(in crate::db::sqlite) fn migrate_diagram_solid_hull_table(&self) -> Result<()> {
-        self.conn
-            .execute_batch(DIAGRAM_SOLID_HULL_TABLE_SQL)
-            .context("Failed to create diagram_solid_hull table")?;
-        Ok(())
-    }
-
     /// Creates `saved_rough_plans` for a database created before rough plans could be
     /// saved -- see [`Self::list_saved_rough_plans`](Database::list_saved_rough_plans)/
     /// [`Self::get_saved_rough_plan`](Database::get_saved_rough_plan)/
@@ -416,98 +364,6 @@ impl Database {
         Ok(())
     }
 
-    /// Creates `diagram_planner_exclusions` for a database created before the Rough
-    /// Planner could leave single designs out of its candidate set -- see
-    /// [`Self::set_planner_excluded`](Database::set_planner_excluded)/
-    /// [`Self::planner_excluded_ids`](Database::planner_excluded_ids)/
-    /// [`Self::planner_excluded_among`](Database::planner_excluded_among).
-    ///
-    /// Keyed by `entry_id`, cascading off `diagram_entries`, for the same reason as
-    /// `diagram_solid_extents` -- a routine `diagram_details` re-sync must not silently
-    /// clear the mark, and deleting the design leaves no orphaned row. A side table
-    /// rather than a `diagram_entries` column, so toggling the mark never rewrites the
-    /// entry row or its `updated_at`.
-    ///
-    /// No BLOB column, so no `__reordered` variant and no
-    /// [`Self::migrate_blob_columns_last`] entry. Every pre-existing design starts
-    /// unexcluded, which is the only sound reading of a design that predates the table.
-    ///
-    /// Naturally idempotent via `CREATE TABLE IF NOT EXISTS`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if creating the table fails.
-    pub(in crate::db::sqlite) fn migrate_planner_exclusion_table(&self) -> Result<()> {
-        self.conn
-            .execute_batch(DIAGRAM_PLANNER_EXCLUSIONS_TABLE_SQL)
-            .context("Failed to create diagram_planner_exclusions table")?;
-        Ok(())
-    }
-
-    /// Creates `design_variants` (and its `design_uuid` index) for a database created
-    /// before a design could keep saved variants -- see
-    /// [`Self::save_variant`](Database::save_variant)/
-    /// [`Self::list_variants`](Database::list_variants)/
-    /// [`Self::load_variant`](Database::load_variant).
-    ///
-    /// Keyed by the design's UUID, not by `entry_id`, and with no `FOREIGN KEY` to
-    /// `diagram_entries`: a design opened from a file that was never catalogued still
-    /// has a UUID and must be able to keep variants, and deleting a catalogue entry does
-    /// not delete the design file those variants belong to. The only constraint is the
-    /// table's own `parent_variant_id ... ON DELETE SET NULL`.
-    ///
-    /// Adds nothing to an existing table, so every pre-existing design starts with no
-    /// variants. Naturally idempotent via `CREATE ... IF NOT EXISTS`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if creating the table or its index fails.
-    pub(in crate::db::sqlite) fn migrate_design_variants_table(&self) -> Result<()> {
-        self.conn
-            .execute_batch(DESIGN_VARIANTS_TABLE_SQL)
-            .context("Failed to create design_variants table")?;
-        Ok(())
-    }
-
-    /// Creates `design_cut_progress` for a database created before a design could keep
-    /// cutting progress -- see [`Self::mark_step_done`](Database::mark_step_done)/
-    /// [`Self::cut_progress`](Database::cut_progress).
-    ///
-    /// Keyed by the design's UUID and the step key, with no `FOREIGN KEY` to
-    /// `diagram_entries`, for the reasons given on [`Self::migrate_design_variants_table`].
-    /// Every pre-existing design starts with nothing marked done. Naturally idempotent via
-    /// `CREATE TABLE IF NOT EXISTS`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if creating the table fails.
-    pub(in crate::db::sqlite) fn migrate_design_cut_progress_table(&self) -> Result<()> {
-        self.conn
-            .execute_batch(DESIGN_CUT_PROGRESS_TABLE_SQL)
-            .context("Failed to create design_cut_progress table")?;
-        Ok(())
-    }
-
-    /// Creates `design_lighting` for a database created before a design could keep its
-    /// own lighting choice -- see
-    /// [`Self::set_design_lighting`](Database::set_design_lighting)/
-    /// [`Self::design_lighting`](Database::design_lighting).
-    ///
-    /// Keyed by the design's UUID, with no `FOREIGN KEY` to `diagram_entries`, for the
-    /// reasons given on [`Self::migrate_design_variants_table`]. Every pre-existing
-    /// design starts with no stored choice, which readers treat as "use the global
-    /// lighting". Naturally idempotent via `CREATE TABLE IF NOT EXISTS`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if creating the table fails.
-    pub(in crate::db::sqlite) fn migrate_design_lighting_table(&self) -> Result<()> {
-        self.conn
-            .execute_batch(DESIGN_LIGHTING_TABLE_SQL)
-            .context("Failed to create design_lighting table")?;
-        Ok(())
-    }
-
     /// Creates `render_jobs` (and its queue-order index) for a database created before
     /// the desktop app could keep a render queue -- see
     /// [`Self::add_render_job`](Database::add_render_job)/
@@ -533,7 +389,8 @@ impl Database {
         self.conn
             .execute_batch(RENDER_JOBS_TABLE_SQL)
             .context("Failed to create render_jobs table")?;
-        self.add_render_job_revision()
+        self.add_render_job_revision()?;
+        self.move_render_job_revision_before_snapshot()
     }
 
     /// Creates `ri_ranges` for a database created before a design's traced refractive-index
@@ -541,8 +398,7 @@ impl Database {
     /// [`Self::ri_range`](Database::ri_range).
     ///
     /// A side table keyed by `entry_id`, cascading off `diagram_entries`, like
-    /// [`Self::migrate_planner_exclusion_table`]. Every pre-existing design starts with no
-    /// row, which readers treat as "not computed yet". Additive and naturally idempotent via
+    /// `diagram_planner_exclusions`. Every pre-existing design starts with no row, which readers treat as "not computed yet". Additive and naturally idempotent via
     /// `CREATE TABLE IF NOT EXISTS`.
     ///
     /// The `n0_e4` column (the design's own index the range was traced at) is added behind a
@@ -562,28 +418,6 @@ impl Database {
                 .execute_batch("ALTER TABLE ri_ranges ADD COLUMN n0_e4 INTEGER;")
                 .context("Failed to add ri_ranges.n0_e4 column")?;
         }
-        Ok(())
-    }
-
-    /// Creates `tags`/`diagram_tag_links` for a database created before the catalogue had tags.
-    /// The tags are a flat set, deliberately not folders or collections.
-    ///
-    /// A tag is its own row (`tags.name`, unique case-insensitively, so "Competition" and
-    /// "competition" are one tag). Many-to-many attachment needs the join table
-    /// `diagram_tag_links`. Like `diagram_previews`, it is a side table keyed by `entry_id`, so
-    /// `diagram_entries` gains no column. Both `ON DELETE CASCADE`s mean that deleting a design
-    /// or a tag never leaves an orphaned link row.
-    ///
-    /// Naturally idempotent via `CREATE TABLE IF NOT EXISTS`, also created inside
-    /// `create_tables_if_not_exist` so a fresh database already has both tables.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if creating either table fails.
-    pub(in crate::db::sqlite) fn migrate_tag_tables(&self) -> Result<()> {
-        self.conn
-            .execute_batch(TAG_TABLES_SQL)
-            .context("Failed to create tags/diagram_tag_links tables")?;
         Ok(())
     }
 

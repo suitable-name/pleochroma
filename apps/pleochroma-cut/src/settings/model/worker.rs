@@ -52,10 +52,12 @@ impl PreviewScale {
     /// of how small `width`/`height` are.
     #[must_use]
     pub fn resolve(self, width: u32, height: u32) -> (u32, u32) {
-        let pct = self.percent();
-        let w = (width * pct / 100).max(1);
-        let h = (height * pct / 100).max(1);
-        (w, h)
+        let percent = u64::from(self.percent());
+        let scaled = |size| {
+            let pixels = (u64::from(size) * percent / 100).max(1);
+            u32::try_from(pixels).unwrap_or(u32::MAX)
+        };
+        (scaled(width), scaled(height))
     }
 }
 
@@ -90,9 +92,10 @@ impl LocalPreviewScale {
 
 /// Which engine(s) contribute to the live viewport once the camera settles.
 ///
-/// Mirrors `bridge::export_thread::ComputeTarget`, but is a separate type because the
-/// live and export callers live in disjoint module trees. The export dialog's choice is
-/// not an `AppSettings` field; this one is a persisted `AppSettings` field. `Both` is the default;
+/// Mirrors `bridge::export_thread::ComputeTarget`. Its own type, because the live view and
+/// the exports live in separate modules; the export dialog's choice is
+/// `StillOutput::compute`, a `TiltVideoCompute`. This one is a persisted `AppSettings`
+/// field. `Both` is the default;
 /// see [`super::app_settings::DEFAULT_LIVE_COMPUTE_TARGET`] for why that is safe with no worker
 /// configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -129,10 +132,11 @@ pub struct WorkerSettings {
     /// struct trivially TOML-serializable. See [`WorkerSettings::ca_path`] and the
     /// sibling path methods.
     pub cert_dir: String,
-    /// How images are transferred from the worker.
+    /// How images are transferred from the worker: `LiveProgressive` or `FinalOnly`.
     pub transfer_mode: TransferMode,
-    /// This worker's requested cadence, in milliseconds, before clamping to its own
-    /// advertised floor -- see [`WorkerSettings::effective_cadence_ms`].
+    /// This worker's requested cadence, in milliseconds, 1 to 5000
+    /// (`MAX_STREAM_CADENCE_MS`), before clamping to its own advertised floor -- see
+    /// [`WorkerSettings::effective_cadence_ms`].
     pub cadence_ms: u32,
     /// Resolution of the `PREVIEW` stream, see [`PreviewScale`].
     pub preview_scale: PreviewScale,
@@ -231,13 +235,10 @@ impl WorkerSettings {
     }
 }
 
-/// Minimum cadence for [`WorkerSettings::export_stream_config`]: it raises whatever
+/// The least time between two `PROGRESS` messages of an export, in milliseconds. It does not
+/// change the amount of data: an export asks for `FinalOnly`, so the radiance of a chunk is
+/// sent once, at its end.
+///
+/// [`WorkerSettings::export_stream_config`] raises whatever
 /// [`WorkerSettings::effective_cadence_ms`] gives to at least this value.
-///
-/// The live viewport's cadence is tuned for small interactive payloads.
-///
-/// A `FRAME` is always `width * height * 12` bytes, so cadence sets the number of
-/// full-resolution transfers, not their size. At 1920x1080 one `FRAME` is ~24.9 MB and
-/// takes ~1 s to drain over a 200 Mbit/s link, so a 100 ms cadence cannot be reached
-/// anyway. At 2000 ms there are 20x fewer transfers for the same samples.
 pub const EXPORT_CADENCE_MS: u32 = 2000;

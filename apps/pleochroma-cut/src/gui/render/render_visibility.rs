@@ -1,10 +1,10 @@
-//! Decides `RenderContext::tab_visible`: whether the live-rendered image is on screen
+//! Decides `RenderContext::suspend.tab_visible`: whether the live-rendered image is on screen
 //! right now, and therefore whether the tracer (local or remote) should be running.
 //!
 //! The answer combines the outer tab, the picture's view mode, comparison visibility and the
 //! render hold. While Retarget or the inline Optimize comparison is open, the main viewport is
-//! hidden and paused; while an Optimize run, a Deep Solve or an Angle Sweep holds the render, the
-//! tracer stays off too. [`render_is_visible`] is the pure function encoding it. Every writer (the
+//! hidden and paused; while a long run on the design holds the render (`render_hold`), the tracer
+//! stays off too. [`render_is_visible`] is the pure function encoding it. Every writer (the
 //! outer tab signal wired in [`setup_render_visibility_callbacks`], the view-mode callback in
 //! `gui::main_window`, the render hold and the Retarget open/close handlers) recomputes it
 //! through [`recompute_tab_visible`], so no call site's formula can drift from another's.
@@ -12,14 +12,14 @@
 use super::render_hold;
 use crate::{
     CompareModel, MainWindow, RetargetModel, SolidPreviewModel,
-    bridge::render_thread::RenderContext,
+    bridge::render_thread::{PoseHolds, RenderContext},
     gui::{solid_preview::preview_state::SolidPreviewState, view_modes::EditViewMode},
 };
 use slint::ComponentHandle;
 use std::sync::{Arc, Mutex};
 
 /// Whether the live-rendered image is visible anywhere right now. The render thread's
-/// `RenderContext::tab_visible` should be `true` exactly when this is. Pure, so it is
+/// `RenderContext::suspend.tab_visible` should be `true` exactly when this is. Pure, so it is
 /// unit-tested directly.
 ///
 /// The tracer runs only where it can be seen: on the Design place (`active_tab == 0`) in
@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 /// images replace the main viewport, so local and remote tracing pause there. `held` is the
 /// render hold (`render_hold::is_held`): a long action keeps the tracer off.
 #[must_use]
-const fn render_is_visible(
+pub(super) const fn render_is_visible(
     active_tab: i32,
     view_mode: i32,
     modal_compare_open: bool,
@@ -41,15 +41,15 @@ const fn render_is_visible(
     !modal_compare_open && !held && active_tab == 0 && EditViewMode::from_raw(view_mode).is_traced()
 }
 
-/// Reads the current signals off `ui` and writes the result into `render_ctx.tab_visible` and
+/// Reads the current signals off `ui` and writes the result into `render_ctx.suspend.tab_visible` and
 /// the engine of the shown view. Every writer calls this, so the formula lives in one place.
 ///
 /// `pub(in crate::gui)`: `gui::main_window`'s `SolidPreviewModel.on_view_mode_changed` handler
 /// and the render hold call it too.
 ///
-/// Also clears `RenderContext::camera_drag_held` and `RenderContext::pose_drag_held`: a tab or
-/// view-mode switch mid-drag must never leave the preview gate closed or the stone shadow
-/// paused.
+/// Also lets go of every hold, `RenderContext::holds.camera_drag_held` and
+/// `RenderContext::holds.pose`: a tab or view-mode switch mid-drag must never leave the preview
+/// gate closed or the stone shadow paused.
 pub(in crate::gui) fn recompute_tab_visible(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -62,20 +62,25 @@ pub(in crate::gui) fn recompute_tab_visible(
             || ui.global::<CompareModel>().get_optimizer_inline_open(),
         render_hold::is_held(),
     );
-    let mut ctx = RenderContext::lock(render_ctx);
+    apply_view(&mut RenderContext::lock(render_ctx), view_mode, visible);
+    // The same for the progress bar, which stays hidden while a drag is held.
+    crate::bridge::render_thread::progress::set_camera_drag(ui, false);
+    crate::bridge::optical_overlay::wake();
+}
+
+/// Puts the view the window shows into the render context: the engine of `view_mode` (a change
+/// of engine redraws) and whether the picture is on screen.
+pub fn apply_view(ctx: &mut RenderContext, view_mode: i32, visible: bool) {
     let engine = EditViewMode::from_raw(view_mode).engine();
     if ctx.engine.engine != engine {
         ctx.engine.engine = engine;
         ctx.dirty = true;
     }
-    ctx.tab_visible = visible;
+    ctx.suspend.tab_visible = visible;
     // A view switch mid-drag must never leave the preview gate closed (the release
     // may go to a different, now-hidden viewport); the next press re-arms it.
-    ctx.camera_drag_held = false;
-    ctx.pose_drag_held = false;
-    drop(ctx);
-    // The same for the progress bar, which stays hidden while a drag is held.
-    crate::bridge::render_thread::progress::set_camera_drag(ui, false);
+    ctx.holds.camera_drag_held = false;
+    ctx.holds.pose = PoseHolds::default();
 }
 
 /// Wires the outer tab change, one of the signals [`render_is_visible`] combines. The others
@@ -84,11 +89,10 @@ pub(in crate::gui) fn recompute_tab_visible(
 pub(in crate::gui) fn setup_render_visibility_callbacks(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    _preview_state: &Arc<SolidPreviewState>,
 ) {
     let render_ctx_at = render_ctx.clone();
     let ui_weak_at = ui.as_weak();
-    ui.on_active_tab_changed(move |_tab| {
+    ui.on_active_tab_changed(move || {
         if let Some(ui) = ui_weak_at.upgrade() {
             recompute_tab_visible(&ui, &render_ctx_at);
         }
@@ -126,6 +130,94 @@ pub(in crate::gui) fn announce_startup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_timer_rests_while_the_overlay_is_off_or_hidden_and_wakes_with_it() {
+        use crate::{OpticalModel, bridge::optical_overlay};
+        use pleochroma_cut_ui_units::{on_ui_thread, pump};
+
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let ctx = Arc::new(Mutex::new(RenderContext::default()));
+            optical_overlay::setup(&ui, &ctx);
+            let view = |mode| {
+                ui.global::<SolidPreviewModel>().set_view_mode(mode);
+                recompute_tab_visible(&ui, &ctx);
+            };
+            let optical = ui.global::<OpticalModel>();
+
+            assert!(optical_overlay::beat_runs());
+            pump(50);
+            assert!(!optical_overlay::beat_runs());
+
+            view(1);
+            assert!(optical_overlay::beat_runs());
+            pump(50);
+            assert!(!optical_overlay::beat_runs(), "still off");
+
+            optical.set_enabled(true);
+            pump(0);
+            assert!(optical_overlay::beat_runs());
+            pump(50);
+            pump(50);
+            assert!(optical_overlay::beat_runs());
+
+            view(0);
+            pump(50);
+            assert!(!optical_overlay::beat_runs());
+            assert_eq!(
+                optical.get_status().as_str(),
+                "Suspended - Solid Hatching Shows Critical-Angle Risk"
+            );
+
+            view(1);
+            assert!(optical_overlay::beat_runs());
+            pump(50);
+            assert!(optical_overlay::beat_runs());
+
+            optical.set_enabled(false);
+            pump(50);
+            pump(50);
+            assert!(!optical_overlay::beat_runs());
+            assert_eq!(optical.get_status().as_str(), "Off");
+            crate::gui::window_local::release_all();
+        });
+    }
+
+    #[test]
+    fn leaving_the_design_place_pauses_the_picture() {
+        use pleochroma_cut_ui_units::on_ui_thread;
+
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let ctx = Arc::new(Mutex::new(RenderContext::default()));
+            setup_render_visibility_callbacks(&ui, &ctx);
+            ui.global::<SolidPreviewModel>().set_view_mode(1);
+            let visible_at = |tab| {
+                ui.set_active_tab(tab);
+                ui.invoke_active_tab_changed();
+                RenderContext::lock(&ctx).suspend.tab_visible
+            };
+            assert!(!visible_at(2), "another place");
+            assert!(visible_at(0), "the Design place");
+            crate::gui::window_local::release_all();
+        });
+    }
+
+    #[test]
+    fn a_view_switch_lets_go_of_every_gesture() {
+        let mut ctx = RenderContext::default();
+        ctx.holds.camera_drag_held = true;
+        ctx.holds.camera_moving = true;
+        ctx.holds.pose = PoseHolds {
+            slider_held: true,
+            drag_held: true,
+        };
+        apply_view(&mut ctx, 0, true);
+        assert!(!ctx.holds.view_held());
+        assert_eq!(ctx.holds.pose, PoseHolds::default());
+        assert!(ctx.holds.camera_moving);
+    }
 
     #[test]
     fn the_design_place_traces_only_in_path_traced_both_or_ray_traced_mode() {
@@ -172,17 +264,78 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_modal_comparison_restores_the_prior_visibility() {
-        // Path-traced mode: visible, paused while the modal is open, visible again on close.
-        assert!(render_is_visible(0, 1, false, false));
-        assert!(!render_is_visible(0, 1, true, false));
-        assert!(render_is_visible(0, 1, false, false));
+    fn apply_view_switches_the_engine_and_lets_go_of_a_drag() {
+        let mut ctx = RenderContext::default();
+        ctx.holds.camera_drag_held = true;
+        ctx.holds.pose = PoseHolds {
+            slider_held: true,
+            drag_held: true,
+        };
+        ctx.dirty = false;
+        let ray_traced = EditViewMode::from_raw(4).engine();
+        let path_traced = EditViewMode::from_raw(0).engine();
+
+        apply_view(&mut ctx, 4, true);
+        assert_eq!(ctx.engine.engine, ray_traced);
+        assert!(ctx.dirty);
+        assert!(!ctx.holds.camera_drag_held);
+        assert_eq!(ctx.holds.pose, PoseHolds::default());
+        assert!(ctx.suspend.tab_visible);
+
+        ctx.dirty = false;
+        apply_view(&mut ctx, 4, true);
+        assert!(!ctx.dirty, "the same view draws nothing again");
+
+        apply_view(&mut ctx, 0, false);
+        assert_eq!(ctx.engine.engine, path_traced);
+        assert!(ctx.dirty);
+        assert!(!ctx.suspend.tab_visible);
     }
 
     #[test]
-    fn ending_the_hold_restores_the_prior_visibility() {
-        assert!(render_is_visible(0, 4, false, false));
-        assert!(!render_is_visible(0, 4, false, true));
-        assert!(render_is_visible(0, 4, false, false));
+    fn the_picture_is_traced_again_when_what_covered_it_is_gone() {
+        use pleochroma_cut_ui_units::on_ui_thread;
+        use pleochroma_editor::long_jobs::LongJob;
+
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let ctx = Arc::new(Mutex::new(RenderContext::default()));
+            ui.global::<SolidPreviewModel>().set_view_mode(1);
+            ui.set_active_tab(0);
+            render_hold::install(&ctx);
+            let visible = || RenderContext::lock(&ctx).suspend.tab_visible;
+            let traced = |expected: bool, what: &str| {
+                recompute_tab_visible(&ui, &ctx);
+                assert_eq!(visible(), expected, "{what}");
+            };
+            traced(true, "nothing covers the picture");
+
+            ui.global::<RetargetModel>().set_is_open(true);
+            traced(false, "Retarget is open");
+            ui.global::<RetargetModel>().set_is_open(false);
+            traced(true, "Retarget is closed");
+
+            ui.global::<CompareModel>().set_optimizer_inline_open(true);
+            traced(false, "the comparison is open");
+            ui.global::<CompareModel>().set_optimizer_inline_open(false);
+            traced(true, "the comparison is closed");
+
+            ui.set_active_tab(1);
+            traced(false, "another place");
+            ui.set_active_tab(0);
+            traced(true, "the Design place");
+
+            // The hold recomputes the visibility by itself.
+            render_hold::begin(&ui, &ctx, LongJob::Optimize);
+            assert!(!visible(), "a run holds the picture");
+            render_hold::end(&ui, &ctx, LongJob::Optimize);
+            assert!(visible(), "the run has ended");
+
+            ui.global::<SolidPreviewModel>().set_view_mode(3);
+            traced(false, "Diagram mode");
+            ui.global::<SolidPreviewModel>().set_view_mode(1);
+            traced(true, "Path-Traced mode");
+            crate::gui::window_local::release_all();
+        });
     }
 }

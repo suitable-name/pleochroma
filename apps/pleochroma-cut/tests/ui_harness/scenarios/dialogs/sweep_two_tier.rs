@@ -3,15 +3,29 @@
 //! the dialog, handing the keyboard back to the main window. No sweep is run (it solves every
 //! angle pair); the heat map's own checks are in the unit tests of `gui::editor::sweep`.
 
-use super::{click_button, create_template_design, labels_like};
-use crate::support::{Ctx, app::pump};
-use pleochroma_cut::SweepModel;
+use super::labels_like;
+use crate::scenarios::editor::{Card, template_design};
+use crate::support::{Ctx, app::pump, driving};
+use pleochroma_cut::{SweepModel, harness_routes::control::Control};
 use slint::{ComponentHandle, Model};
+
+/// Presses the mode pill `name`; `seen` says whether the dialog then shows what it should.
+fn press_pill(ctx: &mut Ctx<'_>, name: &str, seen: impl Fn() -> bool) -> bool {
+    match driving::press(ctx.app, Control::named(name)) {
+        Ok(credit) => {
+            pump(250);
+            let done = seen();
+            credit.judge(done);
+            done
+        }
+        Err(error) => ctx.expect(false, "sweep-mode-pill", error),
+    }
+}
 
 /// With a template design in the editor: opens the Angle Sweep dialog, switches it to Two
 /// Tiers with the pill, sweeps, and closes it with Esc.
 pub(super) fn dialogs_sweep_two_tiers(ctx: &mut Ctx<'_>) {
-    if !create_template_design(ctx) {
+    if !template_design(ctx, Card::First) {
         return;
     }
     ctx.check_health("template design for the two-tier sweep");
@@ -28,11 +42,17 @@ pub(super) fn dialogs_sweep_two_tiers(ctx: &mut Ctx<'_>) {
         return;
     }
 
-    let view = ctx.app.main_view();
-    let clicked = click_button(&view, &["Two Tiers"]);
-    pump(250);
+    // A press on the mode already shown leaves the typed range alone.
+    sweep.set_from_text("12".into());
+    press_pill(ctx, "One Tier", || sweep.get_mode() == 0);
+    ctx.expect(
+        sweep.get_from_text() == "12",
+        "sweep-same-mode",
+        format!("the range reads {:?}", sweep.get_from_text()),
+    );
+    let switched = press_pill(ctx, "Two Tiers", || sweep.get_mode() == 1);
     if !ctx.expect(
-        clicked.is_some() && sweep.get_mode() == 1,
+        switched,
         "sweep-two-tiers",
         format!(
             "the Two Tiers pill did not switch the dialog to Two Tiers; similar labels: {:?}",
@@ -56,15 +76,13 @@ pub(super) fn dialogs_sweep_two_tiers(ctx: &mut Ctx<'_>) {
     ctx.sweep_main_at_sizes("Angle Sweep, Two Tiers");
 
     // Back to One Tier and to Two Tiers again with the pills: the dialog stays sound.
-    click_button(&ctx.app.main_view(), &["One Tier"]);
-    pump(250);
+    let back = press_pill(ctx, "One Tier", || sweep.get_mode() == 0);
     ctx.expect(
-        sweep.get_mode() == 0,
+        back,
         "sweep-one-tier",
         "the One Tier pill did not switch the dialog back to One Tier",
     );
-    click_button(&ctx.app.main_view(), &["Two Tiers"]);
-    pump(250);
+    press_pill(ctx, "Two Tiers", || sweep.get_mode() == 1);
     ctx.check_health("Angle Sweep switched back and forth");
 
     ctx.press("Escape");

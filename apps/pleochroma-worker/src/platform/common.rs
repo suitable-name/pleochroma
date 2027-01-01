@@ -1,17 +1,20 @@
 //! Shared types and helpers of the platform layer.
 //!
 //! The firewall and network-profile answers, the bounded command runner, the plain-words warning
-//! texts, and the pure parsers for the output of the commands the three operating systems are
-//! asked.
+//! texts and the reading of a port specification. The parsers for the output of the commands the
+//! three operating systems are asked live in `firewall_text.rs` (macOS, Linux) and
+//! `windows_probe.rs` (Windows).
 //!
-//! Everything here is read-only. The parsers are compiled on every platform so their tests run
-//! everywhere; the operating-system files call only the ones they need.
+//! Everything here is read-only.
 
 use std::{
     io::Read,
     process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
+
+use crate::blocks::thread_start::{SystemThreads, ThreadStarter};
 
 /// How long any helper program may run before it is killed and its answer becomes "unknown".
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -47,11 +50,37 @@ pub(crate) struct CmdOutput {
     pub stdout: String,
 }
 
-/// Runs a program with no window and no input, and waits at most `timeout`. A program that
-/// cannot start or runs too long yields `None` (a timed-out program is killed).
+/// Runs a program with no window and no input, and waits at most `timeout`, for the program
+/// and for its output both. A program that cannot start, runs too long or leaves its output
+/// pipe open (a grandchild holds it) yields `None` (a timed-out program is killed).
 pub(crate) fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<CmdOutput> {
+    run_bounded_with(&SystemThreads, program, args, &[], timeout)
+}
+
+/// [`run_bounded`] with environment variables for the program. The values reach it as data, so
+/// nothing in them is read as part of an argument.
+#[cfg(windows)]
+pub(crate) fn run_bounded_env(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, String)],
+    timeout: Duration,
+) -> Option<CmdOutput> {
+    run_bounded_with(&SystemThreads, program, args, env, timeout)
+}
+
+/// [`run_bounded`] with the start of the thread that reads the output as a parameter, so a test
+/// reaches the case where the system refuses it.
+fn run_bounded_with(
+    starter: &impl ThreadStarter,
+    program: &str,
+    args: &[&str],
+    env: &[(&str, String)],
+    timeout: Duration,
+) -> Option<CmdOutput> {
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -62,12 +91,7 @@ pub(crate) fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Op
         cmd.creation_flags(0x0800_0000);
     }
     let mut child = cmd.spawn().ok()?;
-    let mut pipe = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        bytes
-    });
+    let output = start_reader(starter, &mut child)?;
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -84,19 +108,49 @@ pub(crate) fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Op
             }
         }
     };
-    let bytes = reader.join().ok()?;
+    // The program is gone, but a grandchild may still hold the pipe open: the reader then never
+    // ends. Wait for it only for what is left of the timeout, as on the path above.
+    let bytes = output
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?;
     Some(CmdOutput {
         success: status.success(),
         stdout: String::from_utf8_lossy(&bytes).into_owned(),
     })
 }
 
+/// Starts the thread that reads the standard output of `child`; the bytes arrive on the
+/// returned channel when the pipe closes. The thread is never joined, so a pipe that stays open
+/// cannot hold the caller. When the system refuses the thread nothing could read the output, so
+/// the program is killed and reaped and `None` comes back.
+fn start_reader(
+    starter: &impl ThreadStarter,
+    child: &mut std::process::Child,
+) -> Option<mpsc::Receiver<Vec<u8>>> {
+    let mut pipe = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    let spawned = starter.start("command-output", move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        // The caller may have given up; nobody is left to read the bytes then.
+        let _ = sender.send(bytes);
+    });
+    if spawned.is_ok() {
+        Some(receiver)
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+}
+
 /// A helper process that is killed and reaped when this value is dropped. The macOS and Linux
 /// sleep blockers are such processes.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug)]
 pub(crate) struct ChildGuard(pub std::process::Child);
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -106,7 +160,7 @@ impl Drop for ChildGuard {
 
 /// Starts a helper that must keep running, with no window and no input or output. `None` if it
 /// cannot start or has already exited after a short grace period (the tool refused to work).
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn spawn_resident(program: &str, args: &[&str]) -> Option<ChildGuard> {
     let child = Command::new(program)
         .args(args)
@@ -123,6 +177,32 @@ pub(crate) fn spawn_resident(program: &str, args: &[&str]) -> Option<ChildGuard>
     }
 }
 
+/// Whether a port specification of a firewall tool covers `port`.
+///
+/// The specification is `7878`, a range `7878:7881` (`ufw`) or `7878-7881` (`firewalld`,
+/// Windows) or a comma list of those, optionally followed by `/tcp`. Another protocol never
+/// covers; no protocol covers only when `bare_ok` (`ufw` and Windows port filters name none).
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn port_spec_covers(spec: &str, port: u16, bare_ok: bool) -> bool {
+    let (ports, protocol) = match spec.split_once('/') {
+        Some((ports, protocol)) => (ports, Some(protocol)),
+        None => (spec, None),
+    };
+    match protocol {
+        Some("tcp") => {}
+        None if bare_ok => {}
+        _ => return false,
+    }
+    ports.split(',').any(|item| {
+        let item = item.trim();
+        let (low, high) = item.split_once([':', '-']).unwrap_or((item, item));
+        matches!(
+            (low.parse::<u16>(), high.parse::<u16>()),
+            (Ok(low), Ok(high)) if low <= port && port <= high
+        )
+    })
+}
+
 /// The warnings the Overview shows for a firewall and profile reading, in plain words and in the
 /// wording of this operating system.
 ///
@@ -134,9 +214,19 @@ pub fn network_warnings(
     profile: NetworkProfile,
     ports: &[u16],
 ) -> Vec<String> {
+    network_warnings_on(std::env::consts::OS, firewall, profile, ports)
+}
+
+/// [`network_warnings`] in the wording of the system `os` (as [`std::env::consts::OS`] names it).
+fn network_warnings_on(
+    os: &str,
+    firewall: FirewallState,
+    profile: NetworkProfile,
+    ports: &[u16],
+) -> Vec<String> {
     let mut out = Vec::new();
     if profile == NetworkProfile::Public {
-        out.push(if cfg!(windows) {
+        out.push(if os == "windows" {
             "This network is set to Public, so Windows hides this computer from other devices. \
              Set it to Private in Settings, Network & internet."
                 .to_owned()
@@ -147,12 +237,12 @@ pub fn network_warnings(
         });
     }
     if firewall == FirewallState::Blocked {
-        out.push(if cfg!(windows) {
+        out.push(if os == "windows" {
             "Windows Firewall may block other devices. Allow pleochroma-worker on private \
              networks in Windows Security, Firewall & network protection, Allow an app through \
              firewall."
                 .to_owned()
-        } else if cfg!(target_os = "macos") {
+        } else if os == "macos" {
             "The macOS firewall may block other devices. Allow pleochroma-worker in System \
              Settings, Network, Firewall, Options."
                 .to_owned()
@@ -181,422 +271,24 @@ pub const fn firewall_unknown_text() -> &'static str {
      allowed on private networks."
 }
 
-// ---------------------------------------------------------------------------------------------
-// Windows probe: the output of one PowerShell script (see `windows.rs`).
-// ---------------------------------------------------------------------------------------------
-
-/// One inbound firewall rule that names this program.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct WinRule {
-    /// The rule allows (otherwise it blocks).
-    pub allow: bool,
-    /// The rule is switched on.
-    pub enabled: bool,
-    /// The rule is inbound.
-    pub inbound: bool,
-    /// Lowercase profile names: `domain`, `private`, `public`, or `any`.
-    pub profiles: Vec<String>,
-}
-
-/// What the Windows script printed, split into its three kinds of lines.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct WinProbe {
-    /// Lowercase names of the active network categories: `domain`, `private`, `public`.
-    pub categories: Vec<String>,
-    /// Firewall profiles: lowercase name and whether the profile's firewall is on.
-    pub profiles: Vec<(String, bool)>,
-    /// Rules naming this program.
-    pub rules: Vec<WinRule>,
-}
-
-fn is_true(text: &str) -> bool {
-    matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "1")
-}
-
-/// A profile or category word (or its numeric flag) as a lowercase name list.
-fn profile_names(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in text.split(',') {
-        let word = part.trim().to_ascii_lowercase();
-        if word.is_empty() {
-            continue;
-        }
-        if let Ok(flags) = word.parse::<u32>() {
-            // `NetSecurity.Profile` flags: Domain 1, Private 2, Public 4; 0 and "all bits" mean any.
-            if flags == 0 || flags >= 7 {
-                out.push("any".to_owned());
-            } else {
-                for (bit, name) in [(1, "domain"), (2, "private"), (4, "public")] {
-                    if flags & bit != 0 {
-                        out.push(name.to_owned());
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(match word.as_str() {
-            "domainauthenticated" => "domain".to_owned(),
-            "all" => "any".to_owned(),
-            _ => word,
-        });
-    }
-    out
-}
-
-/// A `NetworkCategory` value: the enum name, or its number (Public 0, Private 1, Domain 2).
-fn category_name(text: &str) -> Option<String> {
-    let word = text.trim().to_ascii_lowercase();
-    match word.as_str() {
-        "public" | "0" => Some("public".to_owned()),
-        "private" | "1" => Some("private".to_owned()),
-        "domainauthenticated" | "domain" | "2" => Some("domain".to_owned()),
-        _ => None,
-    }
-}
-
-/// Parses the lines `NET|category`, `FWP|profile|enabled` and `RULE|direction|action|enabled|profile`.
-/// Unknown lines (errors, banners) are skipped.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn parse_windows_probe(text: &str) -> WinProbe {
-    let mut probe = WinProbe::default();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.trim().split('|').collect();
-        match parts.as_slice() {
-            ["NET", category] => {
-                if let Some(name) = category_name(category) {
-                    probe.categories.push(name);
-                }
-            }
-            ["FWP", name, enabled] => {
-                probe
-                    .profiles
-                    .push((name.trim().to_ascii_lowercase(), is_true(enabled)));
-            }
-            ["RULE", direction, action, enabled, profile] => {
-                let direction = direction.trim().to_ascii_lowercase();
-                let action = action.trim().to_ascii_lowercase();
-                probe.rules.push(WinRule {
-                    allow: action == "allow" || action == "2",
-                    enabled: is_true(enabled),
-                    inbound: direction == "inbound" || direction == "1",
-                    profiles: profile_names(profile),
-                });
-            }
-            _ => {}
-        }
-    }
-    probe
-}
-
-/// Turns a Windows probe into the two answers.
-///
-/// Network profile: Private if any active connection is Private or on a domain (a VPN adapter
-/// left on Public does not raise a warning), Public if only Public ones are active, otherwise
-/// unknown. Firewall: off for every active profile means open; an enabled inbound block rule
-/// for an active profile means blocked (Windows lets a block win); an enabled inbound allow
-/// rule means open; with a network but no rule at all, blocked (Windows' inbound default);
-/// without any reading, unknown.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn windows_decide(probe: &WinProbe) -> (FirewallState, NetworkProfile) {
-    let has = |name: &str| probe.categories.iter().any(|c| c == name);
-    let profile = if has("private") || has("domain") {
-        NetworkProfile::Private
-    } else if has("public") {
-        NetworkProfile::Public
-    } else {
-        NetworkProfile::Unknown
-    };
-    if probe.categories.is_empty() && probe.profiles.is_empty() && probe.rules.is_empty() {
-        return (FirewallState::Unknown, profile);
-    }
-    let active = |names: &[String]| {
-        probe.categories.is_empty()
-            || names
-                .iter()
-                .any(|n| n == "any" || probe.categories.contains(n))
-    };
-    let active_profiles: Vec<&(String, bool)> = probe
-        .profiles
-        .iter()
-        .filter(|(name, _)| active(std::slice::from_ref(name)))
-        .collect();
-    if !active_profiles.is_empty() && !active_profiles.iter().any(|(_, on)| *on) {
-        return (FirewallState::Open, profile);
-    }
-    let applying: Vec<&WinRule> = probe
-        .rules
-        .iter()
-        .filter(|r| r.enabled && r.inbound && active(&r.profiles))
-        .collect();
-    let state = if applying.iter().any(|r| !r.allow) {
-        FirewallState::Blocked
-    } else if applying.iter().any(|r| r.allow) {
-        FirewallState::Open
-    } else if probe.categories.is_empty() {
-        FirewallState::Unknown
-    } else {
-        FirewallState::Blocked
-    };
-    (state, profile)
-}
-
-// ---------------------------------------------------------------------------------------------
-// macOS: `socketfilterfw` output.
-// ---------------------------------------------------------------------------------------------
-
-/// The application firewall state from `socketfilterfw --getglobalstate`: `Some(false)` when it
-/// is off, `Some(true)` when on, `None` when the text is not recognized. A "block all" state
-/// (2) counts as on; see [`macos_block_all`].
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn parse_macos_global_state(text: &str) -> Option<bool> {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("disabled") || lower.contains("state = 0") {
-        Some(false)
-    } else if lower.contains("enabled")
-        || lower.contains("state = 1")
-        || lower.contains("state = 2")
-    {
-        Some(true)
-    } else {
-        None
-    }
-}
-
-/// The firewall is in "block all incoming connections" mode (`State = 2`).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn macos_block_all(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("state = 2")
-}
-
-/// The answer of `socketfilterfw --getappblocked <path>`: `Some(true)` blocked, `Some(false)`
-/// allowed, `None` when the program has no entry or the text is not recognized.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn parse_macos_app_blocked(text: &str) -> Option<bool> {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("not part of the firewall") {
-        None
-    } else if lower.contains("is not blocked") || lower.contains("permitted") {
-        Some(false)
-    } else if lower.contains("blocked") {
-        Some(true)
-    } else {
-        None
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Linux: `ufw status` and `firewall-cmd`.
-// ---------------------------------------------------------------------------------------------
-
-/// `ufw status` text against the wanted TCP ports. Inactive is open; active is open when every
-/// port has an ALLOW row, otherwise blocked; anything else (the "you need to be root" error) is
-/// unknown.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_ufw_status(text: &str, ports: &[u16]) -> FirewallState {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("status: inactive") {
-        return FirewallState::Open;
-    }
-    if !lower.contains("status: active") {
-        return FirewallState::Unknown;
-    }
-    let allowed = |port: u16| {
-        let plain = port.to_string();
-        let tcp = format!("{port}/tcp");
-        lower.lines().any(|line| {
-            line.split_whitespace()
-                .next()
-                .is_some_and(|first| first == plain || first == tcp)
-                && line.contains("allow")
-        })
-    };
-    if ports.iter().all(|&p| allowed(p)) {
-        FirewallState::Open
-    } else {
-        FirewallState::Blocked
-    }
-}
-
-/// `firewall-cmd --state` and `--list-ports` against the wanted TCP ports. Not running is
-/// unknown (some other firewall may be in charge); running is open when every port is listed,
-/// otherwise blocked. A service that opens the port without listing it reads as blocked.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_firewalld(state: &str, list_ports: &str, ports: &[u16]) -> FirewallState {
-    if state.trim() != "running" {
-        return FirewallState::Unknown;
-    }
-    let listed = |port: u16| {
-        let tcp = format!("{port}/tcp");
-        list_ports.split_whitespace().any(|t| t == tcp)
-    };
-    if ports.iter().all(|&p| listed(p)) {
-        FirewallState::Open
-    } else {
-        FirewallState::Blocked
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const WIN_PRIVATE_ALLOWED: &str = "NET|Private\r\n\
-        FWP|Domain|True\r\nFWP|Private|True\r\nFWP|Public|True\r\n\
-        RULE|Inbound|Allow|True|Private, Public\r\n";
-
     #[test]
-    fn windows_private_with_allow_rule_is_open() {
-        let probe = parse_windows_probe(WIN_PRIVATE_ALLOWED);
-        assert_eq!(probe.categories, ["private"]);
-        assert_eq!(probe.rules.len(), 1);
-        assert_eq!(
-            windows_decide(&probe),
-            (FirewallState::Open, NetworkProfile::Private)
-        );
-    }
-
-    #[test]
-    fn windows_public_with_rule_only_for_private_is_blocked() {
-        let text = "NET|Public\nFWP|Private|True\nFWP|Public|True\n\
-                    RULE|Inbound|Allow|True|Private\n";
-        assert_eq!(
-            windows_decide(&parse_windows_probe(text)),
-            (FirewallState::Blocked, NetworkProfile::Public)
-        );
-    }
-
-    #[test]
-    fn windows_block_rule_beats_allow_rule() {
-        let text = "NET|Private\nRULE|Inbound|Allow|True|Any\nRULE|Inbound|Block|True|Private\n";
-        assert_eq!(
-            windows_decide(&parse_windows_probe(text)).0,
-            FirewallState::Blocked
-        );
-    }
-
-    #[test]
-    fn windows_disabled_rule_and_outbound_rule_do_not_count() {
-        let text = "NET|Private\nRULE|Inbound|Allow|False|Any\nRULE|Outbound|Allow|True|Any\n";
-        assert_eq!(
-            windows_decide(&parse_windows_probe(text)).0,
-            FirewallState::Blocked
-        );
-    }
-
-    #[test]
-    fn windows_firewall_off_is_open() {
-        let text = "NET|Public\nFWP|Domain|False\nFWP|Private|False\nFWP|Public|False\n";
-        assert_eq!(
-            windows_decide(&parse_windows_probe(text)),
-            (FirewallState::Open, NetworkProfile::Public)
-        );
-    }
-
-    #[test]
-    fn windows_domain_counts_as_private_and_vpn_public_does_not_warn() {
-        let text = "NET|DomainAuthenticated\nNET|Public\nRULE|Inbound|Allow|True|Domain\n";
-        assert_eq!(
-            windows_decide(&parse_windows_probe(text)),
-            (FirewallState::Open, NetworkProfile::Private)
-        );
-    }
-
-    #[test]
-    fn windows_numeric_values_and_noise_lines() {
-        let text = "WARNING: something\nNET|1\nFWP|Private|True\nRULE|1|2|1|0\nERROR|x\n";
-        let probe = parse_windows_probe(text);
-        assert_eq!(probe.categories, ["private"]);
-        assert_eq!(probe.rules[0].profiles, ["any"]);
-        assert_eq!(
-            windows_decide(&probe),
-            (FirewallState::Open, NetworkProfile::Private)
-        );
-    }
-
-    #[test]
-    fn windows_empty_output_is_unknown() {
-        assert_eq!(
-            windows_decide(&parse_windows_probe("")),
-            (FirewallState::Unknown, NetworkProfile::Unknown)
-        );
-    }
-
-    #[test]
-    fn windows_network_without_any_rule_is_blocked() {
-        assert_eq!(
-            windows_decide(&parse_windows_probe("NET|Private\nFWP|Private|True\n")),
-            (FirewallState::Blocked, NetworkProfile::Private)
-        );
-    }
-
-    #[test]
-    fn macos_global_state() {
-        assert_eq!(
-            parse_macos_global_state("Firewall is disabled. (State = 0)"),
-            Some(false)
-        );
-        assert_eq!(
-            parse_macos_global_state("Firewall is enabled. (State = 1)"),
-            Some(true)
-        );
-        assert!(macos_block_all("Firewall is enabled. (State = 2)"));
-        assert_eq!(parse_macos_global_state("garbage"), None);
-    }
-
-    #[test]
-    fn macos_app_blocked() {
-        assert_eq!(
-            parse_macos_app_blocked("The application is not part of the firewall"),
-            None
-        );
-        assert_eq!(
-            parse_macos_app_blocked(
-                "Application at path ( /x ) is not blocked from accepting incoming connections"
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            parse_macos_app_blocked("Incoming connections to this application are blocked"),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn ufw_rows() {
-        let active = "Status: active\n\nTo                         Action      From\n\
-                      --                         ------      ----\n\
-                      7878/tcp                   ALLOW       Anywhere\n\
-                      7879                       ALLOW       Anywhere\n\
-                      7878/tcp (v6)              ALLOW       Anywhere (v6)\n";
-        assert_eq!(parse_ufw_status(active, &[7878, 7879]), FirewallState::Open);
-        assert_eq!(
-            parse_ufw_status(active, &[7878, 7880]),
-            FirewallState::Blocked
-        );
-        assert_eq!(
-            parse_ufw_status("Status: inactive\n", &[7878]),
-            FirewallState::Open
-        );
-        assert_eq!(
-            parse_ufw_status("ERROR: You need to be root to run this script", &[7878]),
-            FirewallState::Unknown
-        );
-    }
-
-    #[test]
-    fn firewalld_ports() {
-        assert_eq!(
-            parse_firewalld("running\n", "7878/tcp 7879/tcp\n", &[7878, 7879]),
-            FirewallState::Open
-        );
-        assert_eq!(
-            parse_firewalld("running\n", "22/tcp\n", &[7878]),
-            FirewallState::Blocked
-        );
-        assert_eq!(
-            parse_firewalld("not running\n", "", &[7878]),
-            FirewallState::Unknown
-        );
+    fn port_specs_cover_single_ports_ranges_and_lists_of_tcp_only() {
+        assert!(port_spec_covers("7878", 7878, true));
+        assert!(!port_spec_covers("7878", 7878, false));
+        assert!(port_spec_covers("7878/tcp", 7878, false));
+        assert!(!port_spec_covers("7878/udp", 7878, true));
+        assert!(port_spec_covers("7878:7881/tcp", 7881, false));
+        assert!(port_spec_covers("7878-7881/tcp", 7879, false));
+        assert!(!port_spec_covers("7878-7881/tcp", 7882, false));
+        assert!(!port_spec_covers("7878-7881/tcp", 7877, false));
+        assert!(port_spec_covers("22,7878-7881", 7880, true));
+        assert!(!port_spec_covers("Any", 7878, true));
+        assert!(!port_spec_covers("78x8", 7878, true));
+        assert!(!port_spec_covers("", 7878, true));
     }
 
     #[test]
@@ -609,13 +301,85 @@ mod tests {
             network_warnings(FirewallState::Unknown, NetworkProfile::Unknown, &[7878]),
             [] as [String; 0]
         );
-        let both = network_warnings(
+        // Each system names its own place to change the setting.
+        for (os, profile_words, firewall_words) in [
+            ("windows", "Network & internet", "Windows Firewall"),
+            ("macos", "private or home network", "The macOS firewall"),
+            ("linux", "private or home network", "TCP ports 7878, 7879"),
+        ] {
+            let both = network_warnings_on(
+                os,
+                FirewallState::Blocked,
+                NetworkProfile::Public,
+                &[7878, 7879],
+            );
+            assert_eq!(both.len(), 2, "{os}");
+            assert!(both[0].contains(profile_words), "{os}: {}", both[0]);
+            assert!(both[1].contains(firewall_words), "{os}: {}", both[1]);
+        }
+        let no_port = network_warnings_on(
+            "linux",
             FirewallState::Blocked,
-            NetworkProfile::Public,
-            &[7878, 7879],
+            NetworkProfile::Private,
+            &[],
         );
-        assert_eq!(both.len(), 2);
-        assert!(both.iter().all(|w| !w.is_empty()));
+        assert_eq!(no_port.len(), 1);
+        assert!(no_port[0].contains("Allow pleochroma-worker"));
+    }
+
+    /// The parsers and text builders of the other systems are compiled for the tests on
+    /// every system, so each system's test run holds them. Fails when one is gated on its own
+    /// system alone.
+    #[test]
+    fn the_parsers_of_every_system_are_compiled_for_the_tests() {
+        let module: Vec<&str> = include_str!("mod.rs").lines().collect();
+        for name in ["mod firewall_text;", "mod run_key;", "mod windows_probe;"] {
+            let at = module.iter().position(|line| *line == name).expect(name);
+            assert!(module[at - 1].ends_with(", test))]"), "{name}");
+        }
+        let parsers = include_str!("firewall_text.rs");
+        for gate in parsers.lines().filter(|line| line.starts_with("#[cfg(")) {
+            assert!(gate.contains("test"), "{gate}");
+        }
+    }
+
+    /// A program that runs for half a minute unless it is killed, with a piped output.
+    fn long_running_child() -> std::process::Child {
+        let (program, args): (&str, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "30", "127.0.0.1"])
+        } else {
+            ("sleep", &["30"])
+        };
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the test program starts")
+    }
+
+    #[test]
+    fn a_refused_reader_thread_kills_and_reaps_the_program() {
+        use crate::blocks::thread_start::RefusingThreads;
+        let mut child = long_running_child();
+        assert!(start_reader(&RefusingThreads::always(), &mut child).is_none());
+        // `wait` inside the call reaped it: a second try finds the finished status.
+        let status = child
+            .try_wait()
+            .expect("status")
+            .expect("the program is gone");
+        assert!(!status.success());
+    }
+
+    #[test]
+    fn a_started_reader_thread_leaves_the_program_running() {
+        let mut child = long_running_child();
+        let reader = start_reader(&SystemThreads, &mut child);
+        assert!(reader.is_some());
+        assert!(child.try_wait().expect("status").is_none());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
@@ -628,5 +392,49 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// A program line that prints `hi` and leaves a grandchild behind that keeps the output
+    /// pipe open for a few seconds after the program itself has exited.
+    fn program_with_a_lingering_grandchild() -> (&'static str, &'static [&'static str]) {
+        if cfg!(windows) {
+            ("cmd", &["/C", "echo hi & start /B ping -n 6 127.0.0.1"])
+        } else {
+            ("sh", &["-c", "sleep 5 & echo hi"])
+        }
+    }
+
+    #[test]
+    fn run_bounded_waits_for_the_output_no_longer_than_the_timeout() {
+        let (program, args) = program_with_a_lingering_grandchild();
+        // The program exits at once; the grandchild holds the pipe. Without a limit on the
+        // reader the call returned `Some` only after the grandchild ended.
+        assert!(run_bounded(program, args, Duration::from_millis(300)).is_none());
+    }
+
+    #[test]
+    fn run_bounded_returns_the_output_of_a_finished_program() {
+        let (program, args): (&str, &[&str]) = if cfg!(windows) {
+            ("cmd", &["/C", "echo hi"])
+        } else {
+            ("sh", &["-c", "echo hi"])
+        };
+        let out = run_bounded(program, args, COMMAND_TIMEOUT).expect("the program runs");
+        assert!(out.success);
+        assert_eq!(out.stdout.trim(), "hi");
+    }
+
+    #[test]
+    fn run_bounded_with_passes_the_environment_as_data() {
+        let value = "it's $x `y`".to_owned();
+        let (program, args): (&str, &[&str]) = if cfg!(windows) {
+            ("cmd", &["/C", "echo %PLEOCHROMA_PROBE_VALUE%"])
+        } else {
+            ("sh", &["-c", "printf '%s' \"$PLEOCHROMA_PROBE_VALUE\""])
+        };
+        let env = [("PLEOCHROMA_PROBE_VALUE", value.clone())];
+        let out = run_bounded_with(&SystemThreads, program, args, &env, COMMAND_TIMEOUT)
+            .expect("the program runs");
+        assert_eq!(out.stdout.trim(), value);
     }
 }

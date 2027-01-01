@@ -1,0 +1,325 @@
+// Edit > Angle Sweep...: try one tier's angle over a range and read the figures off a table
+// and a chart, or two tiers' angles over a grid and read them off a heat map (the mode pills
+// in the header), or take them away as CSV. The state lives in `sweep_model.slint`; the run
+// and the numbers come from `src/editor/sweep` (and the sweep itself from
+// `pleochroma_editor::sweep`). The desktop's `components/sweep_dialog.slint`.
+//
+// Mounted by `app.slint` while `SweepModel.dialog-open`. The dialog's own `FocusScope` takes
+// the keyboard focus when it opens: Escape closes the dialog and stops a running sweep first.
+// The card is sized from the window, never from its content, so a long table cannot raise the
+// window's minimum size. Its controls ask `GuideModel.allows-advanced()`, so a lesson that
+// locks the Advanced tools locks the dialog.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { UserGuideModel } from "../components/user_guide_dialog.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { SweepModel } from "sweep_model.slint";
+import { SweepButton } from "sweep_dialog/sweep_button.slint";
+import { SweepForm } from "sweep_dialog/sweep_form.slint";
+import { SweepChart } from "sweep_dialog/sweep_chart.slint";
+import { SweepTable } from "sweep_dialog/sweep_table.slint";
+import { SweepTwoTierBody, SweepTwoTierFooter, SweepModePills } from "sweep_dialog/sweep_two_tier.slint";
+// The heights of the chart's legend, for the least height of the results, and more for each
+// further line of the legend.
+import { SweepStyle } from "sweep_dialog/sweep_style.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+// A small square button of the header: a glyph and its hint as the tooltip.
+component HeaderButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: press.has_hover ? Theme.surface-raised : Theme.surface-chip;
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : Theme.border-dialog;
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.hint;
+    // The label is the hint already; only a locked button has more to say.
+    accessible-description: root.enabled ? "" : press.said;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    };
+
+    Text {
+        text: root.glyph;
+        font-size: 11px;
+        font-weight: 700;
+        color: Theme.text-muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: GuideModel.locked-hint;
+        pressed => { root.clicked(); }
+    }
+}
+
+export component SweepDialog inherits Rectangle {
+    background: Theme.overlay-backdrop;
+
+    // The card is too narrow for parts side by side (a phone): they stand under each other,
+    // the lines of buttons wrap, and each mode's body scrolls up and down. At this width the
+    // footer of Two Tiers and its map beside the figure choice no longer fit in one row.
+    property <bool> narrow: card.width < 600px;
+    // The width the One Tier chart has: the card less its padding and the room of the scroll bar.
+    property <length> chart_room: card.width - 32px - 14px;
+
+    // A click beside the card closes it only while there is nothing to lose.
+    TouchArea {
+        clicked => {
+            dialog_focus.focus();
+            if SweepModel.nothing-to-lose { SweepModel.close(); }
+        }
+    }
+
+    dialog_focus := FocusScope {
+        // Lies over the backdrop: a press must reach its TouchArea at the first click.
+        focus-on-click: false;
+        width: 100%;
+        height: 100%;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                SweepModel.close();
+                return accept;
+            }
+            // Tab reaches the dialog's own controls; every other key reaches the focused
+            // field, and the global shortcuts are on another scope that lost the focus.
+            return reject;
+        }
+
+        card := Rectangle {
+            width: min(root.width - 48px, 1000px);
+            height: min(root.height - 48px, 800px);
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: Theme.surface-dialog;
+            border-radius: Theme.radius-md;
+            border-width: 1px;
+            border-color: Theme.border-dialog;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: Theme.modal-shadow;
+            clip: true;
+
+            TouchArea {} // Isolate clicks inside the modal.
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                // 1. Header
+                HorizontalLayout {
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Angle Sweep";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if !root.narrow: VerticalLayout {
+                        alignment: center;
+                        SweepModePills {}
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        HeaderButton {
+                            glyph: "?";
+                            hint: "Open the manual page on angle sweeps";
+                            enabled: GuideModel.allows-advanced();
+                            clicked => { UserGuideModel.open = true; }
+                        }
+                        HeaderButton {
+                            glyph: "\u{2715}";
+                            hint: "Close the angle sweep. A sweep that is running is stopped. Escape does the same.";
+                            enabled: GuideModel.allows-advanced();
+                            clicked => { SweepModel.close(); }
+                        }
+                    }
+                }
+
+                // On a narrow card the mode switch has a line of its own under the title.
+                if root.narrow: HorizontalLayout {
+                    alignment: start;
+                    SweepModePills {}
+                }
+
+                Rectangle { height: 1px; background: Theme.surface-raised; }
+
+                if SweepModel.mode == 0: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 10px;
+                    // The form and the results scroll between the fixed header and the fixed
+                    // footer: in a short window the body scrolls and Use This Angle, Copy CSV,
+                    // Save CSV and Close stay in reach. A taller window gives the chart and the
+                    // table the spare height.
+                    ScrollView {
+                        vertical-stretch: 1;
+                        min-height: 80px;
+                        VerticalLayout {
+                            spacing: 10px;
+                            // The scroll bar lies over the right edge: without this room it covers
+                            // the chart's last angle in a short window.
+                            padding-right: 14px;
+                            // 2. The form
+                            SweepForm { narrow: root.narrow; }
+
+                            Rectangle { height: 1px; background: Theme.surface-raised; }
+
+                            // 3. The results
+                            if SweepModel.has-results: VerticalLayout {
+                                vertical-stretch: 1;
+                                // Enough for the chart (its pills, plot, axis, legend and readout)
+                                // and a table of a few rows: below this the body scrolls instead
+                                // of squeezing them.
+                                min-height: (root.narrow ? 560px : 400px)
+                                    + max(0px, SweepStyle.legend_height(root.chart_room, SweepModel.legend.length) - SweepStyle.legend_line);
+                                spacing: 8px;
+                                Text {
+                                    text: SweepModel.result-title;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                    accessible-role: AccessibleRole.text;
+                                }
+                                if SweepModel.stale-text != "": Text {
+                                    text: SweepModel.stale-text;
+                                    font-size: 11px;
+                                    color: Theme.accent-amber;
+                                    wrap: word-wrap;
+                                    accessible-role: AccessibleRole.text;
+                                }
+                                // The chart takes two thirds of the spare height, the table one third.
+                                SweepChart {
+                                    vertical-stretch: 2;
+                                    narrow: root.narrow;
+                                    wide: root.width >= 780px;
+                                    room: root.chart_room;
+                                }
+                                SweepTable { vertical-stretch: 1; min-height: 100px; }
+                            }
+                            if !SweepModel.has-results: Rectangle {
+                                vertical-stretch: 1;
+                                min-height: 80px;
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: SweepModel.running
+                                        ? "Working..."
+                                        : "Pick a tier and a range, then press Run Sweep. Each angle is solved and scored on a copy of the design, so your design is not changed. When the sweep is done, select the angle you like and press Use This Angle.";
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.surface-raised; }
+
+                    // 4. Footer: one row, or (narrow) the status over two buttons a line.
+                    GridLayout {
+                        spacing: 8px;
+                        Text {
+                            row: 0;
+                            col: 0;
+                            colspan: root.narrow ? 2 : 1;
+                            horizontal-stretch: 1;
+                            text: SweepModel.status;
+                            font-size: 11px;
+                            color: Theme.text-secondary;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        SweepButton {
+                            row: root.narrow ? 1 : 0;
+                            col: root.narrow ? 0 : 1;
+                            colspan: root.narrow ? 2 : 1;
+                            text: SweepModel.use-label;
+                            hint: SweepModel.stale-text != ""
+                                ? SweepModel.stale-text
+                                : (SweepModel.selected-usable && !SweepModel.running
+                                    ? "Make the selected angle the tier's angle. It is one change, and Undo takes it back."
+                                    : (SweepModel.running
+                                        ? "Wait for the sweep to finish, or cancel it."
+                                        : SweepModel.use-reason));
+                            primary: true;
+                            enabled: GuideModel.allows-advanced() && SweepModel.selected-usable && !SweepModel.running;
+                            clicked => { SweepModel.use-selected(); }
+                        }
+                        SweepButton {
+                            row: root.narrow ? 2 : 0;
+                            col: root.narrow ? 0 : 2;
+                            text: "Copy CSV";
+                            hint: SweepModel.has-results
+                                ? "Copy the table to the clipboard as comma-separated text, to paste into a spreadsheet."
+                                : "Run a sweep first: there is no table to copy yet.";
+                            enabled: GuideModel.allows-advanced() && SweepModel.has-results;
+                            clicked => { SweepModel.copy-csv(); }
+                        }
+                        SweepButton {
+                            row: root.narrow ? 2 : 0;
+                            col: root.narrow ? 1 : 3;
+                            text: "Save CSV...";
+                            hint: SweepModel.has-results
+                                ? "Save the table as a .csv file that a spreadsheet opens."
+                                : "Run a sweep first: there is no table to save yet.";
+                            enabled: GuideModel.allows-advanced() && SweepModel.has-results;
+                            clicked => { SweepModel.save-csv(); }
+                        }
+                        SweepButton {
+                            row: root.narrow ? 3 : 0;
+                            col: root.narrow ? 0 : 4;
+                            colspan: root.narrow ? 2 : 1;
+                            text: "Close";
+                            hint: "Close the angle sweep. A sweep that is running is stopped. Escape does the same.";
+                            enabled: GuideModel.allows-advanced();
+                            clicked => { SweepModel.close(); }
+                        }
+                    }
+                }
+
+                // The Two Tiers mode: its own form, heat map and footer.
+                if SweepModel.mode == 1: ScrollView {
+                    vertical-stretch: 1;
+                    min-height: 80px;
+                    VerticalLayout {
+                        spacing: 8px;
+                        // The scroll bar lies over the right edge.
+                        padding-right: 14px;
+                        SweepTwoTierBody {
+                            narrow: root.narrow;
+                            body-width: card.width - 32px;
+                            vertical-stretch: 1;
+                        }
+                        // A phone's footer has five lines of buttons: it scrolls with the body,
+                        // or nothing would be left for the map.
+                        if root.narrow: Rectangle { height: 1px; background: Theme.surface-raised; }
+                        if root.narrow: SweepTwoTierFooter { narrow: true; }
+                    }
+                }
+                if SweepModel.mode == 1 && !root.narrow: Rectangle { height: 1px; background: Theme.surface-raised; }
+                if SweepModel.mode == 1 && !root.narrow: SweepTwoTierFooter { }
+            }
+        }
+    }
+}

@@ -1,9 +1,14 @@
 import { PleoPalette } from "palette.slint";
 import { PleoGlass } from "glass.slint";
+import { TooltipText } from "tooltip.slint";
+import { AsetBar, AsetKey } from "figure_zones.slint";
 
 // One figure of the card. `trend`: 1 better, -1 worse, 0 same. `delta` is the text of the change
 // ("" for none); `part` is the bar fill 0..1 on the figure's own scale; `flag` marks a value outside
 // the usual range. `short` is the name the folded line shows ("Bril"); empty uses `name`.
+// A row with an empty `delta` draws no trend mark.
+// An empty `value` is a figure that was not measured: every layout draws
+// `PleoFigureText.missing` for it, without bar, flag or delta, and says "not measured".
 export struct PleoFigure {
     name: string,
     short: string,
@@ -13,6 +18,11 @@ export struct PleoFigure {
     ink: color,
     trend: int,
     flag: bool,
+}
+
+// The sign of a figure that was not measured, for every place that draws one.
+export global PleoFigureText {
+    out property <string> missing: "\u{2014}";
 }
 
 // A 24 x 24 stroked path icon.
@@ -58,34 +68,40 @@ component FigureRow inherits Rectangle {
     // The ratio of `font-base` to the desktop's 11 px; every size scales with it.
     in property <float> k: 1;
     in property <length> font-base: 11px;
+    property <bool> missing: root.figure.value == "";
+    property <bool> flagged: root.figure.flag && !root.missing;
     height: 20px * root.k;
     accessible-role: AccessibleRole.text;
-    accessible-label: root.figure.name + " " + root.figure.value + (root.figure.delta != "" && root.show_deltas ? ", change " + root.figure.delta : "");
-    accessible-description: root.figure.flag ? "outside the usual range" : "";
+    accessible-label: root.missing
+        ? root.figure.name + ", not measured"
+        : root.figure.name + " " + root.figure.value + (root.figure.delta != "" && root.show_deltas ? ", change " + root.figure.delta : "");
+    accessible-description: root.flagged ? "outside the usual range" : "";
     HorizontalLayout {
         spacing: 8px * root.k;
-        Text { width: 82px * root.k; text: root.figure.name; font-size: root.font-base; color: PleoPalette.text-secondary; vertical-alignment: center; overflow: elide; }
+        // "Problem Facets" fits in DejaVu Sans too, which is wider than Segoe UI.
+        Text { width: 86px * root.k; text: root.figure.name; font-size: root.font-base; color: PleoPalette.text-secondary; vertical-alignment: center; overflow: elide; }
         if root.show_bars: VerticalLayout {
             alignment: center;
             Rectangle {
                 width: 60px * root.k;
                 height: 4px * root.k;
                 border-radius: 2px * root.k;
-                background: PleoPalette.border-subtle;
-                Rectangle { x: 0px; width: parent.width * Math.min(Math.max(root.figure.part, 0), 1); height: 100%; border-radius: 2px * root.k; background: root.figure.ink; }
+                // Without a measurement the place stays, so the values keep their column.
+                background: root.missing ? transparent : PleoPalette.border-subtle;
+                if !root.missing: bar_fill := Rectangle { x: 0px; width: parent.width * Math.min(Math.max(root.figure.part, 0), 1); height: 100%; border-radius: 2px * root.k; background: root.figure.ink; }
             }
         }
-        if root.figure.flag: VerticalLayout {
+        if root.flagged: VerticalLayout {
             alignment: center;
             Rectangle { width: 6px * root.k; height: 6px * root.k; border-radius: 3px * root.k; background: PleoPalette.accent-amber; }
         }
-        Text { min-width: 38px * root.k; text: root.figure.value; font-size: root.font-base * 12 / 11; font-weight: 700; color: root.figure.flag ? PleoPalette.accent-amber : PleoPalette.text-primary; horizontal-alignment: right; vertical-alignment: center; }
+        Text { min-width: 38px * root.k; text: root.missing ? PleoFigureText.missing : root.figure.value; font-size: root.font-base * 12 / 11; font-weight: 700; color: root.flagged ? PleoPalette.accent-amber : PleoPalette.text-primary; horizontal-alignment: right; vertical-alignment: center; }
         if root.show_deltas: HorizontalLayout {
             spacing: 3px * root.k;
-            VerticalLayout { alignment: center; TrendMark { trend: root.figure.trend; k: root.k; } }
+            VerticalLayout { alignment: center; TrendMark { visible: !root.missing && root.figure.delta != ""; trend: root.figure.trend; k: root.k; } }
             Text {
                 min-width: 34px * root.k;
-                text: root.figure.delta;
+                text: root.missing ? "" : root.figure.delta;
                 font-size: root.font-base;
                 color: root.figure.trend == 1 ? PleoPalette.accent-emerald : (root.figure.trend == -1 ? PleoPalette.danger : PleoPalette.text-muted);
                 vertical-alignment: center;
@@ -94,45 +110,224 @@ component FigureRow inherits Rectangle {
     }
 }
 
-// The four-part stacked bar of the Zones (ASET-style) block. The shares are percentages of the
-// stone's face in the order red, green, blue, dark.
-component AsetBar inherits Rectangle {
+// What the "Where the light goes" block says. The words and numbers are built in Rust
+// (`pleochroma_editor::rating::figure_readout`); the block only draws them.
+// `unavailable`: no block. `budget`: a light that splits into shares (`shares`, `keys`).
+// `line`: a measured light without a budget (`line`). `ladder` may go with the last two.
+export enum PleoLightState { unavailable, budget, line }
+
+// One legend cell. `kind` is the place of the share: Brilliance 0, Glare 1, Head shadow 2,
+// Leak 3, Dark sky 4, Unresolved 5. `value` is the rounded share without the percent sign.
+export struct PleoLightKey {
+    kind: int,
+    name: string,
+    value: string,
+}
+
+// One cell of "Brilliance by distance": the two halves of its label, its figure and whether
+// it is the angle the card is scored with.
+export struct PleoLightCell {
+    top: string,
+    bottom: string,
+    value: string,
+    marked: bool,
+}
+
+export struct PleoLight {
+    state: PleoLightState,
+    // The six raw shares in percent, in the order of `kind`; the bar fills with them.
+    shares: [float],
+    keys: [PleoLightKey],
+    line: string,
+    ladder: [PleoLightCell],
+}
+
+// The height of the block at the desktop's font base (11 px), so that a host which works out
+// its card's height beforehand and the block itself use one number.
+export global PleoLightSize {
+    // Divider 7 and heading 16; a budget adds the bar 13, its note 14 and 18 a legend row; a
+    // line takes 30; the ladder adds its title 15 and its cells 43.
+    public pure function height(light: PleoLight) -> length {
+        if light.state == PleoLightState.unavailable { return 0px; }
+        return 23px
+            + (light.state == PleoLightState.budget ? 27px + 18px * Math.ceil(light.keys.length / 2) : 30px)
+            + (light.ladder.length >= 5 ? 58px : 0px);
+    }
+
+    // What the block adds to the open card: its height and the card's 3 px gap.
+    public pure function card_extra(light: PleoLight) -> length {
+        return light.state == PleoLightState.unavailable ? 0px : self.height(light) + 3px;
+    }
+}
+
+// The stacked bar of the six shares. Every share takes its part of the width, also one too
+// small for the legend, so the parts fill the bar.
+component LightBar inherits Rectangle {
     in property <[float]> shares;
     in property <float> k: 1;
     property <length> w: self.width;
+    property <float> total: root.shares.length >= 6
+        ? root.shares[0] + root.shares[1] + root.shares[2] + root.shares[3] + root.shares[4] + root.shares[5]
+        : 0;
+    property <length> per: root.total > 0 ? root.w / root.total : 0px;
     height: 8px * root.k;
     border-radius: 4px * root.k;
     clip: true;
     background: PleoPalette.border-subtle;
-    if root.shares.length >= 4: Rectangle { x: 0px; width: root.w * root.shares[0] / 100; height: 100%; background: PleoPalette.aset-red; }
-    if root.shares.length >= 4: Rectangle { x: root.w * root.shares[0] / 100; width: root.w * root.shares[1] / 100; height: 100%; background: PleoPalette.aset-green; }
-    if root.shares.length >= 4: Rectangle { x: root.w * (root.shares[0] + root.shares[1]) / 100; width: root.w * root.shares[2] / 100; height: 100%; background: PleoPalette.aset-blue; }
-    if root.shares.length >= 4: Rectangle { x: root.w * (root.shares[0] + root.shares[1] + root.shares[2]) / 100; width: root.w * root.shares[3] / 100; height: 100%; background: PleoPalette.aset-dark; }
-    // The bar's own 1 px edge, so the Dark segment reads against the card.
+    brilliance_part := Rectangle { x: 0px; width: root.per * root.shares[0]; height: 100%; background: PleoPalette.accent-emerald; }
+    glare_part := Rectangle { x: root.per * root.shares[0]; width: root.per * root.shares[1]; height: 100%; background: PleoPalette.accent-cyan; }
+    head_part := Rectangle { x: root.per * (root.shares[0] + root.shares[1]); width: root.per * root.shares[2]; height: 100%; background: PleoPalette.chart-head-shadow; }
+    leak_part := Rectangle { x: root.per * (root.shares[0] + root.shares[1] + root.shares[2]); width: root.per * root.shares[3]; height: 100%; background: PleoPalette.accent-amber; }
+    dark_sky_part := Rectangle { x: root.per * (root.shares[0] + root.shares[1] + root.shares[2] + root.shares[3]); width: root.per * root.shares[4]; height: 100%; background: PleoPalette.aset-dark; }
+    unresolved_part := Rectangle { x: root.per * (root.shares[0] + root.shares[1] + root.shares[2] + root.shares[3] + root.shares[4]); width: root.per * root.shares[5]; height: 100%; background: PleoPalette.swatch-empty; }
+    // The bar's own 1 px edge, as the Zones bar has.
     Rectangle { border-width: 1px; border-color: PleoPalette.chip-edge; border-radius: 4px * root.k; }
 }
 
-// One legend cell of the zones block: a dot in the zone's color, its name and its share as a bare
-// number (the block's header says "% of the face"). Four cells share the row equally; the
-// accessible label keeps the full reading ("Red 44 %").
-component AsetKey inherits Rectangle {
-    in property <color> ink;
-    in property <string> name;
-    in property <string> value;
-    in property <float> k: 1;
+// "Where the light goes": the bar of the shares with its legend, or the one line of a light
+// without a budget, and "Brilliance by distance". The kit card places it, and a host's
+// popover can place it too.
+export component PleoLightBudget inherits Rectangle {
+    in property <PleoLight> light;
     in property <length> font-base: 11px;
-    horizontal-stretch: 1;
-    height: 18px * root.k;
-    accessible-role: AccessibleRole.text;
-    accessible-label: root.name + " " + root.value + " %";
-    HorizontalLayout {
-        spacing: 3px * root.k;
-        VerticalLayout {
-            alignment: center;
-            Rectangle { width: 6px * root.k; height: 6px * root.k; border-radius: 3px * root.k; background: root.ink; border-width: 1px; border-color: PleoPalette.chip-edge; }
+    // The block lies on a card that is itself a button: a click on the distances is the card's.
+    in property <bool> clickable: false;
+    callback clicked();
+    property <float> k: root.font-base / 11px;
+
+    pure function ink(kind: int) -> color {
+        return kind == 0 ? PleoPalette.accent-emerald
+            : kind == 1 ? PleoPalette.accent-cyan
+            : kind == 2 ? PleoPalette.chart-head-shadow
+            : kind == 3 ? PleoPalette.accent-amber
+            : kind == 4 ? PleoPalette.aset-dark
+            : PleoPalette.swatch-empty;
+    }
+
+    height: PleoLightSize.height(root.light) * root.k;
+    preferred-width: 220px * root.k;
+
+    VerticalLayout {
+        alignment: start;
+        if root.light.state != PleoLightState.unavailable: Rectangle {
+            height: 7px * root.k;
+            Rectangle { y: 3px * root.k; height: 1px; background: PleoPalette.border-subtle; }
         }
-        Text { text: root.name; font-size: root.font-base * 10 / 11; color: PleoPalette.text-secondary; vertical-alignment: center; }
-        Text { text: root.value; font-size: root.font-base; font-weight: 700; color: PleoPalette.text-primary; vertical-alignment: center; }
+        if root.light.state != PleoLightState.unavailable: Text {
+            height: 16px * root.k;
+            text: "Where the light goes";
+            font-size: root.font-base * 10 / 11;
+            font-weight: 700;
+            color: PleoPalette.text-muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.light.state == PleoLightState.budget: VerticalLayout {
+            height: 13px * root.k;
+            padding-top: 2px * root.k;
+            padding-bottom: 3px * root.k;
+            bar := LightBar { shares: root.light.shares; k: root.k; }
+        }
+        if root.light.state == PleoLightState.budget: Text {
+            height: 14px * root.k;
+            text: "% of the light on the face";
+            font-size: root.font-base * 10 / 11;
+            color: PleoPalette.text-muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.light.state == PleoLightState.budget: GridLayout {
+            height: 18px * root.k * Math.ceil(root.light.keys.length / 2);
+            spacing-horizontal: 8px * root.k;
+            spacing-vertical: 0px;
+            for key[i] in root.light.keys: Rectangle {
+                row: Math.floor(i / 2);
+                col: Math.mod(i, 2);
+                horizontal-stretch: 1;
+                height: 18px * root.k;
+                accessible-role: AccessibleRole.text;
+                accessible-label: key.name + " " + key.value + " %";
+                HorizontalLayout {
+                    spacing: 3px * root.k;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle { width: 6px * root.k; height: 6px * root.k; border-radius: 3px * root.k; background: root.ink(key.kind); border-width: 1px; border-color: PleoPalette.chip-edge; }
+                    }
+                    Text { min-width: 0px; text: key.name; font-size: root.font-base * 10 / 11; color: PleoPalette.text-secondary; vertical-alignment: center; overflow: elide; }
+                    Text { text: key.value; font-size: root.font-base; font-weight: 700; color: PleoPalette.text-primary; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+        // Two lines' room: the three figures wrap on a narrow card.
+        if root.light.state == PleoLightState.line: Rectangle {
+            height: 30px * root.k;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.light.line;
+                wrap: word-wrap;
+                font-size: root.font-base;
+                color: PleoPalette.text-primary;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+                accessible-label: root.light.line;
+            }
+        }
+        if root.light.state != PleoLightState.unavailable && root.light.ladder.length >= 5: Text {
+            height: 15px * root.k;
+            text: "Brilliance by distance";
+            font-size: root.font-base * 10 / 11;
+            color: PleoPalette.text-muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.light.state != PleoLightState.unavailable && root.light.ladder.length >= 5: Rectangle {
+            height: 43px * root.k;
+            HorizontalLayout {
+                spacing: 2px * root.k;
+                for cell in root.light.ladder: Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 6px * root.k;
+                    background: cell.marked ? PleoPalette.tint-cyan : transparent;
+                    border-width: cell.marked ? 1px : 0px;
+                    border-color: PleoPalette.accent-cyan;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: cell.top + " " + cell.bottom + " " + cell.value + " %";
+                    accessible-description: cell.marked ? "scored at this angle" : "";
+                    VerticalLayout {
+                        padding: 1px * root.k;
+                        alignment: center;
+                        Text { text: cell.top + "\n" + cell.bottom; font-size: root.font-base * 9 / 11; color: PleoPalette.text-secondary; horizontal-alignment: center; }
+                        Text { text: cell.value; font-size: root.font-base; font-weight: 700; color: PleoPalette.text-primary; horizontal-alignment: center; }
+                    }
+                }
+            }
+            // Keeps the pointer from the card behind, whose own tooltip would open over this one.
+            TouchArea {
+                mouse-cursor: root.clickable ? MouseCursor.pointer : MouseCursor.default;
+                clicked => { root.clicked(); }
+            }
+            Tooltip { TooltipText { text: @markdown("The nearer you look, the more of the room your head hides. A design that drops sharply from left to right takes its light from where your head is."); } }
+        }
+    }
+}
+
+// The sentence under the figures. The wrapper asks for no width, so the sentence wraps to the card and
+// never widens it.
+component FigureNote inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 10px;
+    preferred-width: 0px;
+    height: note_text.preferred-height;
+    note_text := Text {
+        width: parent.width;
+        text: root.text;
+        wrap: word-wrap;
+        font-size: root.font-size;
+        color: PleoPalette.text-muted;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.text;
     }
 }
 
@@ -140,7 +335,21 @@ component AsetKey inherits Rectangle {
 // one line ("Bril 55.7 · Wind 12.1 · Ext 32.2 …") and a chevron. `font-base` is the size of the
 // small text (11 px on the desktop); every other text size and the row sizes scale with it.
 //
-// An optional Zones (ASET-style) block follows the rows when `aset` holds four shares (red, green,
+// An optional line of small text under the title of the open card (`subtitle`) says what the
+// figures were scored under. Empty, it is not drawn and takes no room; a long one elides.
+//
+// A `notice` that is not empty says why there are no figures: the open card draws this one line
+// in place of its figure rows and blocks, the folded card in place of its three figures, and
+// the card copies nothing while it is shown.
+//
+// A `note` that is not empty is one sentence of small muted text under the figure rows (folded,
+// under the line): what the figures wait for, or why something did not run. Empty, it is not
+// drawn and takes no room; a long one wraps to the card's width and does not widen the card.
+//
+// The block "Where the light goes" (`PleoLightBudget`) follows the rows while the host sets
+// `show_light` and `light` has something to say.
+//
+// An optional Zones (ASET-style) block follows that when `aset` holds four shares (red, green,
 // blue, dark, in percent): a stacked bar with a 1 px edge, a legend of four equal cells with bare
 // numbers (`aset_note`, "% of the face", says what they are) and the `aset_split` line under it. An
 // optional "?" button in the header (`show_help`) asks for an explanation through `help()`. Both
@@ -149,18 +358,42 @@ component AsetKey inherits Rectangle {
 // Two more options keep today's layout until they are turned on. `divider_a` and `divider_b` draw a
 // thin divider after the rows with those indexes. `grid` makes the open card a 2 x 3 grid at
 // `grid-width`, for a phone.
+//
+// Where the host has less `room` than the open card takes, the card ends there: its header stays and
+// what is under it scrolls, with the wheel or with Up and Down while the card has the focus. A thin
+// bar at the right edge shows where it stands.
 export component PleoFigures inherits PleoGlass {
     in property <[PleoFigure]> figures;
     in property <string> title;
+    // The line under the title of the open card ("": none). Not `caption_text`, which sits
+    // under a group of rows.
+    in property <string> subtitle: "";
+    // Why the card has no figures ("": it has them).
+    in property <string> notice: "";
+    // One sentence under the figures ("": none).
+    in property <string> note: "";
+    // False while no figure of the card was measured: the card then copies nothing.
+    in property <bool> copy_enabled: true;
+    property <bool> copyable: root.notice == "" && root.copy_enabled;
     in-out property <bool> folded: false;
+    // The host can temporarily keep the card folded without editing the saved choice.
+    in property <string> unfold_reason;
+    out property <bool> showing_folded: root.folded || root.unfold_reason != "";
     in property <bool> show_deltas: false;
     in property <bool> show_bars: true;
     in property <string> action_text;
+    // What the figures mean, shown over the card where no control or block of it has a tooltip of
+    // its own. Off by default: a phone has no pointer.
+    in property <bool> show_tip: false;
+    in property <styled-text> tip;
     in property <length> font-base: 11px;
     // The side of the fold button (22 px on the desktop; a phone passes a 48 px target).
     in property <length> fold-button-size: 22px;
     // The header row's height; 0 keeps the desktop's (20 px open, 28 px folded, scaled).
     in property <length> header-height: 0px;
+    // "Where the light goes", drawn while the host switches it on.
+    in property <PleoLight> light;
+    in property <bool> show_light: false;
     // The Zones (ASET-style) shares in percent: red, green, blue, dark. Empty hides the block.
     in property <[float]> aset: [];
     // The block's right-hand note beside its title ("% of the face").
@@ -183,6 +416,8 @@ export component PleoFigures inherits PleoGlass {
     // folded card (`grid-width`) instead of a tall single column. Off by default.
     in property <bool> grid: false;
     in property <length> grid-width: 330px;
+    // The height the host has for the card; the header and a row are always shown.
+    in property <length> room: 100000px;
     callback fold_toggled(bool);
     callback copy();
     callback action();
@@ -190,37 +425,60 @@ export component PleoFigures inherits PleoGlass {
 
     property <float> k: root.font-base / 11px;
 
-    width: root.grid && !root.folded ? root.grid-width : lay.preferred-width;
-    height: lay.preferred-height;
+    width: root.grid && !root.showing_folded ? root.grid-width : lay.preferred-width;
+    height: min(lay.preferred-height, max(root.room, 64px * root.k));
+    // How much of the card has no room, and how far it is scrolled (0 to minus that).
+    property <length> overflow: max(0px, lay.preferred-height - root.height);
+    property <length> scroll_y: 0px;
+    function scroll_by(distance: length) {
+        root.scroll_y = max(-root.overflow, min(0px, root.scroll_y + distance));
+    }
+    changed overflow => { root.scroll_by(0px); }
     accessible-role: AccessibleRole.button;
-    accessible-enabled: true;
-    accessible-label: "Copy the Face-Up Figures";
-    accessible-description: "Copies the figures to the clipboard";
-    accessible-action-default => { root.copy(); }
+    accessible-enabled: root.copyable;
+    accessible-label: "Copy the Figures";
+    accessible-description: root.notice != "" ? root.notice : (root.copy_enabled ? "Copies the figures to the clipboard" : "No figures to copy");
+    accessible-action-default => {
+        if root.copyable { root.copy(); }
+    }
 
+    // The whole card is a button that takes the keyboard focus.
+    // Focused, its glass edge turns into the kit's cyan focus ring; at rest it is the glass hairline.
+    border-width: copy_fs.has-focus ? 2px : 1px;
+    border-color: copy_fs.has-focus ? PleoPalette.accent-cyan-hover : PleoPalette.glass-edge;
     // Under the other controls: a click anywhere else on the card copies.
-    FocusScope {
+    copy_fs := FocusScope {
+        enabled: root.copyable;
         key-pressed(event) => {
+            // A scope that turns disabled keeps the focus it has, and its keys.
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.copy();
+                return accept;
+            }
+            if root.overflow > 0px && (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                root.scroll_by((event.text == Key.DownArrow ? -46px : 46px) * root.k);
                 return accept;
             }
             return reject;
         }
     }
     TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.copyable;
+        mouse-cursor: root.copyable ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.copy(); }
     }
+    // Before the card's content: the controls and blocks above it keep their own tooltips.
+    if root.show_tip: Tooltip { TooltipText { text: root.tip; } }
     lay := VerticalLayout {
         padding: 10px * root.k;
-        padding-top: (root.folded ? 4px : (root.grid ? 4px : 8px)) * root.k;
-        padding-bottom: (root.folded ? 4px : (root.grid ? 6px : 10px)) * root.k;
+        padding-top: (root.showing_folded ? 4px : (root.grid ? 4px : 8px)) * root.k;
+        padding-bottom: (root.showing_folded ? 4px : (root.grid ? 6px : 10px)) * root.k;
         spacing: 3px * root.k;
         HorizontalLayout {
-            height: root.header-height > 0px ? root.header-height : (root.folded ? 28px : 20px) * root.k;
+            height: root.header-height > 0px ? root.header-height : (root.showing_folded ? 28px : 20px) * root.k;
             spacing: 8px * root.k;
-            if !root.folded: Text {
+            if !root.showing_folded: Text {
                 horizontal-stretch: 1;
                 text: root.title;
                 font-size: root.font-base * 10 / 11;
@@ -229,40 +487,83 @@ export component PleoFigures inherits PleoGlass {
                 color: PleoPalette.text-muted;
                 vertical-alignment: center;
             }
-            if root.folded: HorizontalLayout {
+            if root.showing_folded && root.notice != "": Text {
+                horizontal-stretch: 1;
+                text: root.notice;
+                font-size: root.font-base;
+                color: PleoPalette.text-secondary;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+                accessible-label: root.notice;
+            }
+            if root.showing_folded && root.notice == "": HorizontalLayout {
                 horizontal-stretch: 1;
                 spacing: 6px * root.k;
                 for f[i] in root.figures: HorizontalLayout {
                     spacing: 4px * root.k;
                     if i < 3: Text { max-width: 38px * root.k; text: f.short != "" ? f.short : f.name; font-size: root.font-base; color: PleoPalette.text-muted; vertical-alignment: center; overflow: elide; }
-                    if i < 3: Text { text: f.value; font-size: root.font-base * 12 / 11; font-weight: 700; color: f.flag ? PleoPalette.accent-amber : PleoPalette.text-primary; vertical-alignment: center; }
+                    // The folded value carries its name and, when flagged, the open row's words: a
+                    // flag must not be told by the color alone.
+                    if i < 3: Text {
+                        property <bool> missing: f.value == "";
+                        property <bool> flagged: f.flag && !self.missing;
+                        text: self.missing ? PleoFigureText.missing : f.value;
+                        font-size: root.font-base * 12 / 11;
+                        font-weight: 700;
+                        color: self.flagged ? PleoPalette.accent-amber : PleoPalette.text-primary;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: (f.short != "" ? f.short : f.name) + (self.missing ? ", not measured" : " " + f.value);
+                        accessible-description: self.flagged ? "outside the usual range" : "";
+                    }
                     if i < 2 && i < root.figures.length - 1: Text { text: "·"; font-size: root.font-base * 12 / 11; color: PleoPalette.text-muted; vertical-alignment: center; }
                 }
                 if root.figures.length > 3: Text { text: "…"; font-size: root.font-base * 12 / 11; color: PleoPalette.text-muted; vertical-alignment: center; }
             }
-            if !root.folded && root.action_text != "": Rectangle {
+            if !root.showing_folded && root.action_text != "" && root.notice == "": Rectangle {
                 width: act_text.preferred-width + 8px * root.k;
                 border-radius: 6px * root.k;
                 background: act_touch.has-hover ? PleoPalette.bg-card-hover : transparent;
+                border-width: act_fs.has-focus ? 2px : 0px;
+                border-color: PleoPalette.accent-cyan-hover;
                 accessible-role: AccessibleRole.button;
                 accessible-enabled: true;
                 accessible-label: root.action_text;
                 accessible-action-default => { root.action(); }
+                act_fs := FocusScope {
+                    key-pressed(event) => {
+                        if event.text == Key.Space || event.text == Key.Return {
+                            root.action();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
                 act_text := Text { x: 4px * root.k; height: parent.height; text: root.action_text; font-size: root.font-base; color: PleoPalette.accent-cyan; vertical-alignment: center; }
                 act_touch := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.action(); }
                 }
             }
-            if !root.folded && root.show_help: Rectangle {
+            if !root.showing_folded && root.show_help && root.notice == "": Rectangle {
                 width: 20px * root.k;
                 border-radius: 6px * root.k;
                 background: help_touch.has-hover ? PleoPalette.bg-card-hover : transparent;
+                border-width: help_fs.has-focus ? 2px : 0px;
+                border-color: PleoPalette.accent-cyan-hover;
                 accessible-role: AccessibleRole.button;
                 accessible-enabled: true;
                 accessible-label: "How these figures are measured";
                 accessible-action-default => { root.help(); }
-                Tooltip { text: @markdown("How these figures are measured"); }
+                help_fs := FocusScope {
+                    key-pressed(event) => {
+                        if event.text == Key.Space || event.text == Key.Return {
+                            root.help();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
                 FigIcon {
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
@@ -274,8 +575,9 @@ export component PleoFigures inherits PleoGlass {
                     mouse-cursor: pointer;
                     clicked => { root.help(); }
                 }
+                Tooltip { TooltipText { text: @markdown("How these figures are measured"); } }
             }
-            if !root.folded: VerticalLayout { alignment: center; FigIcon { d: "M8 8 H19 V19 H8 Z M5 16 V5 H16"; size: 13px * root.k; ink: PleoPalette.text-muted; } }
+            if !root.showing_folded && root.copyable: VerticalLayout { alignment: center; FigIcon { d: "M8 8 H19 V19 H8 Z M5 16 V5 H16"; size: 13px * root.k; ink: PleoPalette.text-muted; } }
             Rectangle {
                 width: root.fold-button-size;
                 height: root.fold-button-size;
@@ -284,11 +586,14 @@ export component PleoFigures inherits PleoGlass {
                 border-width: fold_fs.has-focus ? 2px : 0px;
                 border-color: PleoPalette.accent-cyan-hover;
                 accessible-role: AccessibleRole.button;
-                accessible-enabled: true;
-                accessible-label: root.folded ? "Show Figures" : "Fold Figures";
+                accessible-enabled: fold_touch.enabled;
+                accessible-label: root.showing_folded ? "Show Figures" : "Fold Figures";
+                accessible-description: root.unfold_reason;
                 accessible-action-default => { root.toggle-fold(); }
                 fold_fs := FocusScope {
+                    enabled: fold_touch.enabled;
                     key-pressed(event) => {
+                        if !self.enabled { return reject; }
                         if event.text == Key.Space || event.text == Key.Return {
                             root.toggle-fold();
                             return accept;
@@ -299,95 +604,172 @@ export component PleoFigures inherits PleoGlass {
                 FigIcon {
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
-                    d: root.folded ? "M9 6 L15 12 L9 18" : "M6 9 L12 15 L18 9";
+                    d: root.showing_folded ? "M9 6 L15 12 L9 18" : "M6 9 L12 15 L18 9";
                     size: 13px * root.k;
-                    ink: PleoPalette.text-muted;
+                    ink: fold_touch.enabled ? PleoPalette.text-muted : PleoPalette.text-disabled;
                 }
                 fold_touch := TouchArea {
-                    mouse-cursor: pointer;
+                    enabled: root.unfold_reason == "";
+                    mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
                     clicked => { root.toggle-fold(); }
                 }
-            }
-        }
-        if !root.folded && root.grid: GridLayout {
-            spacing-horizontal: 16px * root.k;
-            spacing-vertical: 2px * root.k;
-            padding-bottom: 2px * root.k;
-            for f[i] in root.figures: Rectangle {
-                row: Math.floor(i / 2);
-                col: Math.mod(i, 2);
-                height: 20px * root.k;
-                accessible-role: AccessibleRole.text;
-                accessible-label: f.name + " " + f.value;
-                accessible-description: f.flag ? "outside the usual range" : "";
-                HorizontalLayout {
-                    spacing: 6px * root.k;
-                    Text { horizontal-stretch: 1; min-width: 0px; text: f.name; font-size: root.font-base; color: PleoPalette.text-secondary; vertical-alignment: center; overflow: elide; }
-                    Text { text: f.value; font-size: root.font-base * 12 / 11; font-weight: 700; color: f.flag ? PleoPalette.accent-amber : PleoPalette.text-primary; horizontal-alignment: right; vertical-alignment: center; }
+                if root.unfold_reason != "": Tooltip {
+                    TooltipText { text: @markdown("\{root.unfold_reason}"); }
                 }
             }
         }
-        if !root.folded && !root.grid: VerticalLayout {
-            spacing: 3px * root.k;
-            for f[i] in root.figures: VerticalLayout {
-                spacing: 0px;
-                FigureRow {
-                    figure: f;
-                    show_bars: root.show_bars;
-                    show_deltas: root.show_deltas;
-                    k: root.k;
-                    font-base: root.font-base;
-                }
-                if (i == root.divider_a || i == root.divider_b) && i < root.figures.length - 1: Rectangle {
-                    height: 7px * root.k;
-                    Rectangle { y: 3px * root.k; height: 1px; background: PleoPalette.border-subtle; }
-                }
-                if i == root.caption_after && root.caption_text != "" && i < root.figures.length - 1: Text {
-                    height: 15px * root.k;
-                    text: root.caption_text;
-                    font-size: root.font-base * 10 / 11;
-                    font-weight: 700;
-                    color: PleoPalette.text-muted;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    accessible-role: AccessibleRole.text;
-                }
-            }
-        }
-        if !root.folded && root.aset.length >= 4: Rectangle {
-            height: 7px * root.k;
-            Rectangle { y: 3px * root.k; height: 1px; background: PleoPalette.border-subtle; }
-        }
-        if !root.folded && root.aset.length >= 4: HorizontalLayout {
-            height: 16px * root.k;
-            spacing: 8px * root.k;
-            Text { horizontal-stretch: 1; text: "ZONES (ASET-STYLE)"; font-size: root.font-base * 10 / 11; font-weight: 700; letter-spacing: 0.8px * root.k; color: PleoPalette.text-muted; vertical-alignment: center; }
-            Text { text: root.aset_note; font-size: root.font-base * 10 / 11; color: PleoPalette.text-muted; vertical-alignment: center; }
-        }
-        if !root.folded && root.aset.length >= 4: VerticalLayout {
-            padding-top: 2px * root.k;
-            padding-bottom: 3px * root.k;
-            AsetBar { shares: root.aset; k: root.k; }
-        }
-        if !root.folded && root.aset.length >= 4: HorizontalLayout {
-            height: 18px * root.k;
-            spacing: 10px * root.k;
-            AsetKey { ink: PleoPalette.aset-red; name: "Red"; value: Math.round(root.aset[0]) + ""; k: root.k; font-base: root.font-base; }
-            AsetKey { ink: PleoPalette.aset-green; name: "Green"; value: Math.round(root.aset[1]) + ""; k: root.k; font-base: root.font-base; }
-            AsetKey { ink: PleoPalette.aset-blue; name: "Blue"; value: Math.round(root.aset[2]) + ""; k: root.k; font-base: root.font-base; }
-            AsetKey { ink: PleoPalette.aset-dark; name: "Dark"; value: Math.round(root.aset[3]) + ""; k: root.k; font-base: root.font-base; }
-        }
-        if !root.folded && root.aset.length >= 4 && root.aset_split != "": Text {
-            height: 15px * root.k;
-            text: root.aset_split;
-            font-size: root.font-base * 10 / 11;
-            color: PleoPalette.text-muted;
-            horizontal-alignment: left;
+        if !root.showing_folded && root.notice != "": Text {
+            text: root.notice;
+            font-size: root.font-base;
+            color: PleoPalette.text-secondary;
             vertical-alignment: center;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.notice;
+        }
+        if (root.showing_folded || root.notice != "") && root.note != "": FigureNote { text: root.note; font-size: root.font-base * 10 / 11; }
+        // The rows and the blocks, which scroll where they have no room. Not interactive: a click or a
+        // drag on them reaches the card behind, and only the wheel scrolls.
+        if !root.showing_folded && root.notice == "": body := Rectangle {
+            preferred-width: column.preferred-width;
+            min-width: column.min-width;
+            preferred-height: column.preferred-height;
+            min-height: 0px;
+            Flickable {
+                x: 0px;
+                y: 0px;
+                width: body.width;
+                height: body.height;
+                interactive: false;
+                content-width: self.width;
+                content-height: max(self.height, column.preferred-height);
+                content-y <=> root.scroll_y;
+                column := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: body.width;
+                    height: self.preferred-height;
+                    spacing: 3px * root.k;
+                    // The wrapper gives the line its width: it may widen a narrow card up to 280 px,
+                    // and no further, so a long map name elides.
+                    if root.subtitle != "": Rectangle {
+                        height: 14px * root.k;
+                        preferred-width: min(subtitle_text.preferred-width, 280px * root.k);
+                        subtitle_text := Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: root.subtitle;
+                            font-size: root.font-base * 10 / 11;
+                            color: PleoPalette.text-muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: root.subtitle;
+                        }
+                    }
+                    if root.grid: GridLayout {
+                        spacing-horizontal: 16px * root.k;
+                        spacing-vertical: 2px * root.k;
+                        padding-bottom: 2px * root.k;
+                        for f[i] in root.figures: cell := Rectangle {
+                            row: Math.floor(i / 2);
+                            col: Math.mod(i, 2);
+                            height: 20px * root.k;
+                            property <bool> missing: f.value == "";
+                            property <bool> flagged: f.flag && !self.missing;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: f.name + (self.missing ? ", not measured" : " " + f.value);
+                            accessible-description: self.flagged ? "outside the usual range" : "";
+                            HorizontalLayout {
+                                spacing: 6px * root.k;
+                                Text { horizontal-stretch: 1; min-width: 0px; text: f.name; font-size: root.font-base; color: PleoPalette.text-secondary; vertical-alignment: center; overflow: elide; }
+                                Text { text: cell.missing ? PleoFigureText.missing : f.value; font-size: root.font-base * 12 / 11; font-weight: 700; color: cell.flagged ? PleoPalette.accent-amber : PleoPalette.text-primary; horizontal-alignment: right; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                    if !root.grid: VerticalLayout {
+                        spacing: 3px * root.k;
+                        for f[i] in root.figures: VerticalLayout {
+                            spacing: 0px;
+                            FigureRow {
+                                figure: f;
+                                show_bars: root.show_bars;
+                                show_deltas: root.show_deltas;
+                                k: root.k;
+                                font-base: root.font-base;
+                            }
+                            if (i == root.divider_a || i == root.divider_b) && i < root.figures.length - 1: Rectangle {
+                                height: 7px * root.k;
+                                Rectangle { y: 3px * root.k; height: 1px; background: PleoPalette.border-subtle; }
+                            }
+                            if i == root.caption_after && root.caption_text != "" && i < root.figures.length - 1: Text {
+                                height: 15px * root.k;
+                                text: root.caption_text;
+                                font-size: root.font-base * 10 / 11;
+                                font-weight: 700;
+                                color: PleoPalette.text-muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                accessible-role: AccessibleRole.text;
+                            }
+                        }
+                    }
+                    if root.note != "": FigureNote { text: root.note; font-size: root.font-base * 10 / 11; }
+                    if root.show_light && root.light.state != PleoLightState.unavailable: PleoLightBudget {
+                        light: root.light;
+                        font-base: root.font-base;
+                        clickable: root.copyable;
+                        clicked => {
+                            if root.copyable { root.copy(); }
+                        }
+                    }
+                    if root.aset.length >= 4: Rectangle {
+                        height: 7px * root.k;
+                        Rectangle { y: 3px * root.k; height: 1px; background: PleoPalette.border-subtle; }
+                    }
+                    if root.aset.length >= 4: HorizontalLayout {
+                        height: 16px * root.k;
+                        spacing: 8px * root.k;
+                        Text { horizontal-stretch: 1; text: "ZONES (ASET-STYLE)"; font-size: root.font-base * 10 / 11; font-weight: 700; letter-spacing: 0.8px * root.k; color: PleoPalette.text-muted; vertical-alignment: center; }
+                        Text { text: root.aset_note; font-size: root.font-base * 10 / 11; color: PleoPalette.text-muted; vertical-alignment: center; }
+                    }
+                    if root.aset.length >= 4: VerticalLayout {
+                        padding-top: 2px * root.k;
+                        padding-bottom: 3px * root.k;
+                        AsetBar { shares: root.aset; k: root.k; }
+                    }
+                    if root.aset.length >= 4: HorizontalLayout {
+                        height: 18px * root.k;
+                        spacing: 10px * root.k;
+                        AsetKey { ink: PleoPalette.aset-red; name: "Red"; value: Math.round(root.aset[0]) + ""; k: root.k; font-base: root.font-base; }
+                        AsetKey { ink: PleoPalette.aset-green; name: "Green"; value: Math.round(root.aset[1]) + ""; k: root.k; font-base: root.font-base; }
+                        AsetKey { ink: PleoPalette.aset-blue; name: "Blue"; value: Math.round(root.aset[2]) + ""; k: root.k; font-base: root.font-base; }
+                        AsetKey { ink: PleoPalette.aset-dark; name: "Dark"; value: Math.round(root.aset[3]) + ""; k: root.k; font-base: root.font-base; }
+                    }
+                    if root.aset.length >= 4 && root.aset_split != "": Text {
+                        height: 15px * root.k;
+                        text: root.aset_split;
+                        font-size: root.font-base * 10 / 11;
+                        color: PleoPalette.text-muted;
+                        horizontal-alignment: left;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            // Where the scrolled part stands, in the card's right padding.
+            if root.overflow > 1px: Rectangle {
+                x: parent.width + 4px * root.k;
+                y: (parent.height - self.height) * (-root.scroll_y / root.overflow);
+                width: 3px * root.k;
+                height: max(16px, parent.height * (parent.height / column.preferred-height));
+                border-radius: 1.5px * root.k;
+                background: PleoPalette.text-muted;
+            }
         }
     }
 
     function toggle-fold() {
+        if root.unfold_reason != "" { return; }
+        root.scroll_y = 0px;
         root.folded = !root.folded;
         root.fold_toggled(root.folded);
     }

@@ -1,30 +1,45 @@
 //! The Plan, Cancel and keep-toggle buttons: validating the inputs, choosing the
 //! candidate id source, asking before unsaved results are replaced and handing the work
-//! to the background thread.
+//! to the background thread. The inputs are read once, when the plan really starts.
 
-use super::{CANCELLING_STAGE, IdSource, PlanJob, spawn_worker, state::Screen};
+use super::{
+    CANCELLING_STAGE, IdSource, PlanJob, ResultsSource, RunEnd, Screen, end_run,
+    results::{push_list_facts, show_again},
+    spawn_worker,
+};
 use crate::{
-    RoughPlanModel, RoughPlanResult,
+    RoughPlanModel,
+    gui::library::search::FilterSnapshot,
+    gui::long_jobs::{self, JobSpec},
     gui::rough_plan::{
         axis,
-        base::is_blank,
         counts::{is_remote, refresh_counts},
-        editing,
         format::to_i32,
-        host::Host,
-        inputs::{
-            BAD_CUT_FIELD_MESSAGE, FilterSnapshot, NO_SIZE_MESSAGE, check_skin, current_settings,
-        },
-        mesh_task::{self, MESH_BUSY_MESSAGE},
-        saved::convert::CandidateSource,
+        host::{Host, on_host},
+        inputs::current_settings,
+        mesh_task::{self, BUSY_MESSAGE},
+        saved::{convert::CandidateSource, show_error, show_status},
         session::REMOTE_MESSAGE,
+        settle,
         view,
     },
     plan_limit::{MAX_LIMIT_SECS, parse_limit, store_limit_secs, stored_limit_secs},
 };
-use pleochroma_cut_core::rough_plan::{PlanSettings, RoughModel};
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use pleochroma_cut_core::{
+    rough_plan::{PlacedStone, PlanSettings, RoughModel, job::obeys_time_limit},
+    yield_metrics::carat_weight,
+};
+use pleochroma_editor::{
+    long_jobs::LongJob,
+    rough_planner::{
+        base::plan_refusal,
+        inputs::{check_skin, more_time},
+        saved_texts::rules_for_search,
+    },
+};
+use slint::{ComponentHandle, Model};
 use std::{
+    collections::BTreeMap,
     rc::Rc,
     sync::{
         Arc,
@@ -50,7 +65,7 @@ fn id_source(host: &Host, use_filter: bool) -> Result<IdSource, String> {
         return Ok(IdSource::Library);
     }
     let main = host.main.upgrade().ok_or(NO_MAIN_WINDOW)?;
-    Ok(IdSource::Filter(Box::new(FilterSnapshot::read(&main))))
+    Ok(IdSource::Filter(Box::new(FilterSnapshot::try_capture(&main)?)))
 }
 
 /// What the Plan button plans: a snapshot of the model and the form.
@@ -63,55 +78,58 @@ struct Request {
     time_limit_secs: u32,
 }
 
-/// The scan plan time limit the form holds: parsed when the rough has a mesh (the field is
-/// shown then), the stored one otherwise, so a field that is hidden never refuses a plan.
+/// Whether the next plan obeys the scan plan time limit (the core's rule).
+fn limit_applies(host: &Host) -> bool {
+    let keeps = axis::keeps_stones(host);
+    obeys_time_limit(&host.session.borrow().history.model, keeps)
+}
+
+/// Mirrors [`limit_applies`] into the window, which shows the limit field by it.
+pub(in crate::gui::rough_plan) fn push_limit_field(host: &Host) {
+    let applies = limit_applies(host);
+    host.window
+        .global::<RoughPlanModel>()
+        .set_time_limit_applies(applies);
+}
+
+/// The time limit of a plan: the field's when the limit applies (the field is on screen then), else
+/// the stored one, so a hidden field never refuses a plan.
+///
+/// # Errors
+///
+/// Returns the message for `error_text` when the field applies and is not whole seconds.
+fn limit_from(applies: bool, field: &str, stored: u32) -> Result<u32, String> {
+    if applies { parse_limit(field) } else { Ok(stored) }
+}
+
+/// The time limit the next plan runs with (see [`limit_from`]).
 ///
 /// # Errors
 ///
 /// Returns the message for `error_text` when the shown field is not whole seconds.
-fn read_time_limit(model: &RoughPlanModel<'_>) -> Result<u32, String> {
-    if model.get_locate_possible() {
-        parse_limit(model.get_time_limit_secs().as_str())
-    } else {
-        Ok(stored_limit_secs())
-    }
+fn read_time_limit(host: &Host) -> Result<u32, String> {
+    let applies = limit_applies(host);
+    let field = host.window.global::<RoughPlanModel>().get_time_limit_secs();
+    limit_from(applies, field.as_str(), stored_limit_secs())
 }
 
-/// The scan plan time limit after "Plan Again with More Time": twice `secs`, at most
-/// [`MAX_LIMIT_SECS`]. `0` (no limit) stays `0`, so a plan without a limit is never
-/// stopped by one.
-#[must_use]
-const fn doubled_limit(secs: u32) -> u32 {
-    let doubled = secs.saturating_mul(2);
-    if doubled > MAX_LIMIT_SECS {
-        MAX_LIMIT_SECS
-    } else {
-        doubled
-    }
-}
-
-/// `RoughPlanModel.plan_more_time`: doubles the scan plan time limit of the plan that was
-/// stopped by it, stores the new limit as a plan does, and plans again. Does nothing while a
-/// plan runs or when the shown results were not stopped by the limit.
+/// `RoughPlanModel.plan_more_time`: plans again with twice the limit that stopped the shown
+/// plan. The field and the settings keep the new limit once that plan has started. Does nothing
+/// while a plan runs, for a list that was not stopped and at the largest limit.
 pub(super) fn plan_more_time(host: &Rc<Host>) {
-    let model = host.window.global::<RoughPlanModel>();
-    if model.get_running() || !model.get_stopped_at_limit() {
+    if host.window.global::<RoughPlanModel>().get_running() {
         return;
     }
-    let current = match read_time_limit(&model) {
-        Ok(secs) => secs,
-        Err(message) => {
-            model.set_error_text(message.into());
-            return;
-        }
-    };
-    let more = doubled_limit(current);
-    model.set_time_limit_secs(more.to_string().into());
-    // The plan reads the field of a rough with a mesh and the stored limit of any other.
-    if stored_limit_secs() != more {
-        store_limit_secs(more);
+    let wanted = host
+        .session
+        .borrow()
+        .run
+        .shown
+        .stopped_at_limit
+        .and_then(|secs| more_time(secs, MAX_LIMIT_SECS));
+    if let Some(limit) = wanted {
+        start_plan_with(host, Some(limit));
     }
-    start_plan(host);
 }
 
 /// Fails when one kerf plus the allowance on both sides of a stone is more than the
@@ -135,28 +153,38 @@ fn check_kerf_and_allowance(settings: &PlanSettings, extents: [f64; 3]) -> Resul
     }
 }
 
-/// Reads the model and the form. Whether the model is a valid rough is decided by the
-/// worker, which measures it and says why it is not.
+/// Reads the model and the form. A rough without a size, with a cut field that is not a number,
+/// or the very model the shape worker found no solid of is refused here, before anything is asked
+/// of the cutter. `more_time` is the limit in seconds that takes the place of the field's.
 ///
 /// # Errors
 ///
 /// Returns the message for `error_text`.
-fn read_request(host: &Rc<Host>) -> Result<Request, String> {
-    let (model, bad_field) = {
+fn read_request(host: &Rc<Host>, more_time: Option<u32>) -> Result<Request, String> {
+    let (model, refusal) = {
         let session = host.session.borrow();
-        (session.model.clone(), !session.bad_fields.is_empty())
+        let refusal = plan_refusal(
+            &session.history.model,
+            !session.bad_fields.is_empty(),
+            session.impossible.as_ref(),
+        );
+        (session.history.model.clone(), refusal)
     };
-    if is_blank(&model) {
-        return Err(NO_SIZE_MESSAGE.to_string());
+    if let Some(why) = refusal {
+        return Err(why);
     }
-    if bad_field {
-        return Err(BAD_CUT_FIELD_MESSAGE.to_string());
-    }
-    let (settings, material_name, weighed_ct) = current_settings(host)?;
+    let (settings, material_name, weighed_ct) = current_settings(host).map_err(|problem| {
+        settle::refuse(host, problem.field, &problem.message);
+        problem.message
+    })?;
     let extents = model.base.bounding_box_extents();
     check_skin(&settings, extents)?;
     check_kerf_and_allowance(&settings, extents)?;
-    let time_limit_secs = read_time_limit(&host.window.global::<RoughPlanModel>())?;
+    let time_limit_secs = match more_time {
+        Some(secs) => secs,
+        None => read_time_limit(host)
+            .inspect_err(|message| settle::refuse(host, "time-limit", message))?,
+    };
     Ok(Request {
         model,
         settings,
@@ -168,28 +196,26 @@ fn read_request(host: &Rc<Host>) -> Result<Request, String> {
 
 /// Empties the window's result outputs for a new run and drops what belongs to the
 /// results that were on screen: the loaded-plan banner, the save-name row, the replace
-/// question, the armed "face from view" pick.
-fn clear_outputs(host: &Rc<Host>) {
+/// question, the armed "face from view" pick, the note under the tabs.
+pub(super) fn clear_outputs(host: &Rc<Host>) {
     let model = host.window.global::<RoughPlanModel>();
-    model.set_results(ModelRc::new(VecModel::<RoughPlanResult>::default()));
-    model.set_keep_count(0);
-    model.set_summary("".into());
-    model.set_skipped_count(0);
+    host.result_rows.set_vec(Vec::new());
+    push_list_facts(host);
+    show_status(host, "");
     model.set_expanded_index(-1);
     model.set_selected_result(-1);
     model.set_selected_group(-1);
-    model.set_thumbnails_pending(false);
     model.set_loaded_banner("".into());
     model.set_save_name_open(false);
     model.set_confirm_replace_open(false);
     model.set_confirm_overwrite_open(false);
-    model.set_results_unsaved(false);
     model.set_face_from_view_armed(false);
-    model.set_stopped_at_limit(false);
     model.set_best_so_far_text("".into());
     model.set_progress_fraction(0.0);
     model.set_stage("Preparing...".into());
     model.set_running(true);
+    // The view now says that editing is locked and marks nothing.
+    view::click_meaning_changed(host);
 }
 
 /// The first of `candidates` that is not blank, or an empty string.
@@ -212,75 +238,171 @@ fn blocking_message(model: &RoughPlanModel<'_>, message: &str) -> String {
     ])
 }
 
-/// What Plan was pressed with: the model and form as the window showed them at that
-/// moment, and where the candidate designs come from.
-struct Prepared {
-    request: Request,
-    ids: IdSource,
-    use_filter: bool,
+/// A plan that can start: every input was read at one moment.
+struct Ready {
+    job: PlanJob,
+    /// The Reasons of the locked stones the plan keeps, in the order of the stones.
+    kept_reasons: Vec<String>,
 }
 
-/// Validates everything Plan needs. `Err` is the message for `error_text`.
-fn prepare(host: &Rc<Host>) -> Result<Prepared, String> {
-    let request = read_request(host)?;
+/// The stones locked in the selected result, weighed for a material of `specific_gravity`, and
+/// their Reasons.
+fn kept_stones(
+    host: &Host,
+    specific_gravity: f64,
+) -> Result<(Vec<PlacedStone>, Vec<String>), String> {
+    let mut locked = axis::locked_for_plan(host)?;
+    for stone in &mut locked {
+        stone.carat = carat_weight(stone.volume_mm3, specific_gravity);
+    }
+    Ok((locked, axis::locked_reasons_for_plan(host)))
+}
+
+/// Checks and reads everything a plan needs, with `more_time` as the time limit when set.
+/// `Err` is the message for `error_text`.
+fn prepare(host: &Rc<Host>, more_time: Option<u32>) -> Result<Ready, String> {
+    // The model is not final while a mesh is being read or scaled in the background.
+    if mesh_task::is_busy(host) {
+        return Err(BUSY_MESSAGE.to_string());
+    }
+    // A long run on the design has the processor.
+    if let Some(reason) = long_jobs::refusal(LongJob::RoughPlan) {
+        return Err(reason);
+    }
+    // A plan reads the excluded designs from the library: it waits for a write that is still
+    // being saved.
+    if let Some(message) = plan_blocked_by_saving(host.exclusions.writes_pending()) {
+        return Err(message.to_string());
+    }
+    let model = host.window.global::<RoughPlanModel>();
+    // Whatever the user typed but did not leave yet is part of the model being planned.
+    // An invalid text has shown its own error.
+    if let Err(message) = settle::settle_inputs(host) {
+        return Err(blocking_message(&model, &message));
+    }
+    // An unfinished drag becomes an undo step, so the locked stones are read after it.
+    axis::finish_turn(host);
+    let request = read_request(host, more_time)?;
     if is_remote(&host.source) {
         return Err(REMOTE_MESSAGE.to_string());
     }
-    let use_filter = host.window.global::<RoughPlanModel>().get_use_filter();
-    Ok(Prepared {
-        request,
-        ids: id_source(host, use_filter)?,
-        use_filter,
-    })
+    let use_filter = model.get_use_filter();
+    let ids = id_source(host, use_filter)?;
+    let (locked, kept_reasons) = kept_stones(host, request.settings.specific_gravity)?;
+    let (overrides, source_frame) = {
+        let session = host.session.borrow();
+        // Only the results of a loaded plan name their designs by ids of their own.
+        let unmapped = BTreeMap::new();
+        let statuses = if session.run.shown.source == ResultsSource::Planned {
+            &unmapped
+        } else {
+            &session.run.shown.statuses
+        };
+        (
+            rules_for_search(&session.history.overrides, statuses),
+            session.history.source_frame,
+        )
+    };
+    let job = PlanJob {
+        ids,
+        source_frame,
+        job: pleochroma_cut_core::rough_plan::job::PlanJob {
+            ids: Vec::new(),
+            model: request.model,
+            settings: request.settings,
+            material_name: request.material_name,
+            overrides,
+            locked,
+        },
+        weighed_ct: request.weighed_ct,
+        candidate_source: CandidateSource::from_use_filter(use_filter),
+        time_limit_secs: request.time_limit_secs,
+    };
+    Ok(Ready { job, kept_reasons })
+}
+
+/// What stops a plan while exclusion marks are still being written to the library: a plan
+/// that read the library now would plan with the marks as they were.
+const fn plan_blocked_by_saving(writes_pending: bool) -> Option<&'static str> {
+    if writes_pending {
+        Some(super::super::exclusions::SAVING_MESSAGE)
+    } else {
+        None
+    }
 }
 
 /// `RoughPlanModel.plan` (and "Re-plan"): validates, asks before unsaved results are
 /// replaced, then sets the results aside, marks the window running and hands the work to
 /// a background thread.
 pub(in crate::gui::rough_plan) fn start_plan(host: &Rc<Host>) {
-    let model = host.window.global::<RoughPlanModel>();
-    if model.get_running() {
+    start_plan_with(host, None);
+}
+
+/// [`start_plan`], with `more_time` as the time limit when set. The same checks run before the
+/// question, so the cutter is not asked about a plan that cannot start.
+fn start_plan_with(host: &Rc<Host>, more_time: Option<u32>) {
+    if host.window.global::<RoughPlanModel>().get_running() {
         return;
     }
-    // The model is not final while a mesh is being read or scaled in the background.
-    if mesh_task::is_busy(host) {
-        model.set_error_text(MESH_BUSY_MESSAGE.into());
-        return;
+    show_error(host, "");
+    match prepare(host, more_time) {
+        Err(message) => show_error(host, &message),
+        Ok(ready) if results_at_risk(host) == 0 => launch(host, ready),
+        // What was read here is dropped: the plan is made of what is on screen at the answer.
+        Ok(_) => guard_unsaved_results(host, move |host| plan_now(host, more_time)),
     }
-    model.set_error_text("".into());
-    // A base, material or weight the user typed but did not leave yet is part of the model
-    // being planned. An invalid one has shown its own error.
-    if let Err(message) = editing::commit_pending_base(host) {
-        model.set_error_text(blocking_message(&model, &message).into());
-        return;
+}
+
+/// The answer to the question was Replace: plans what is on screen now.
+fn plan_now(host: &Rc<Host>, more_time: Option<u32>) {
+    if let Some(ready) = ready_now(host, more_time) {
+        launch(host, ready);
     }
-    match prepare(host) {
-        Ok(prepared) => guard_unsaved_results(host, move |host| launch(host, prepared)),
-        Err(message) => model.set_error_text(message.into()),
+}
+
+/// The plan of what is on screen now. `None` while a plan runs, and when nothing can be
+/// planned: the window says why then.
+fn ready_now(host: &Rc<Host>, more_time: Option<u32>) -> Option<Ready> {
+    if host.window.global::<RoughPlanModel>().get_running() {
+        return None;
+    }
+    show_error(host, "");
+    prepare(host, more_time)
+        .map_err(|message| show_error(host, &message))
+        .ok()
+}
+
+/// The number of layouts a new plan would lose: those of a list that no save has covered.
+fn results_at_risk(host: &Host) -> usize {
+    let session = host.session.borrow();
+    if session.run.results_unsaved {
+        session.run.shown.layouts.len()
+    } else {
+        0
     }
 }
 
 /// Runs `proceed` at once when no results that were not saved are on screen. Otherwise
 /// opens the window's replace question (`RoughPlanModel.confirm_replace_open`, with the
 /// number of layouts that would be lost) and runs `proceed` only when the answer is to
-/// replace them; asking again replaces the request that was waiting.
+/// replace them; asking again replaces the request that was waiting. Asking drops a saved
+/// plan that is still being read, so it cannot replace the list under the question. The answer
+/// holds for the list on screen, also when a stone of it was changed meanwhile. A request that
+/// waits holds no copy of the form.
 pub(in crate::gui::rough_plan) fn guard_unsaved_results(
     host: &Rc<Host>,
     proceed: impl FnOnce(&Rc<Host>) + 'static,
 ) {
-    let unsaved = {
-        let session = host.session.borrow();
-        if session.run.results_unsaved {
-            session.run.layouts.len()
-        } else {
-            0
-        }
-    };
+    let unsaved = results_at_risk(host);
     if unsaved == 0 {
         proceed(host);
         return;
     }
-    host.session.borrow_mut().run.pending = Some(Box::new(proceed));
+    {
+        let mut session = host.session.borrow_mut();
+        session.retire_open();
+        session.run.pending = Some(Box::new(proceed));
+    }
     let model = host.window.global::<RoughPlanModel>();
     model.set_confirm_replace_count(to_i32(unsaved));
     model.set_confirm_replace_open(true);
@@ -298,75 +420,101 @@ pub(super) fn answer_replace(host: &Rc<Host>, replace: bool) {
     }
 }
 
-/// Starts the run of `prepared`: the shown results are set aside (a run that ends without
+/// Enters the run in the list of long jobs, with its row on the status strip. The replace
+/// question may have waited meanwhile, so the rule is asked again; `false`: another run stands
+/// in the way, which `error_text` says.
+fn hold_plan_job(host: &Rc<Host>) -> bool {
+    if let Some(reason) = long_jobs::refusal(LongJob::RoughPlan) {
+        host.window
+            .global::<RoughPlanModel>()
+            .set_error_text(reason.into());
+        return false;
+    }
+    // Without the library window there is no list to enter.
+    if let Some(main) = host.main.upgrade() {
+        let cancel = Box::new(|| on_host(cancel_plan));
+        let spec = JobSpec::with_chip(LongJob::RoughPlan, "Rough Plan", cancel);
+        let ticket = long_jobs::enter(&main, spec);
+        host.plan_ticket.replace(Some(ticket));
+    }
+    true
+}
+
+/// Ends the job of the plan that ran, however it ended.
+pub(super) fn end_plan_job(host: &Rc<Host>) {
+    let ticket = host.plan_ticket.borrow_mut().take();
+    if let (Some(ticket), Some(main)) = (ticket, host.main.upgrade()) {
+        ticket.finish(&main);
+    }
+}
+
+/// Starts the run of `ready`: the shown results are set aside (a run that ends without
 /// results gives them back), the outputs are cleared and the worker thread starts.
-fn launch(host: &Rc<Host>, prepared: Prepared) {
+fn launch(host: &Rc<Host>, ready: Ready) {
     let model = host.window.global::<RoughPlanModel>();
-    if model.get_running() {
+    let Ready { job, kept_reasons } = ready;
+    if !hold_plan_job(host) {
         return;
     }
-    let Prepared {
-        request,
-        ids,
-        use_filter,
-    } = prepared;
-
     let cancel = Arc::new(AtomicBool::new(false));
     let screen = Screen::capture(&model);
-    // The stones locked in the selected result stay, and the plan cuts the rest of the rough
-    // around them. The rules come from the session; the stone choices belong to the results
-    // being replaced, so they are dropped.
-    let locked = axis::locked_for_plan(host);
-    let kept_reasons = axis::locked_reasons_for_plan(host);
-    let mut overrides = host.session.borrow().overrides.clone();
-    overrides.stones.clear();
     {
         let mut session = host.session.borrow_mut();
         session.kept_reasons = kept_reasons;
         session.cancel = Some(Arc::clone(&cancel));
-        session.run.begin_run(screen);
+        #[cfg(feature = "ui-harness")]
+        {
+            session.plan_action = Some(crate::harness_support::note_plan_dispatched());
+        }
+        session.begin_result_run(screen);
     }
     clear_outputs(host);
-    view::results_changed(host);
+    view::results_changed(host, -1);
     // The library may have changed since the window counted it.
     if let Some(main) = host.main.upgrade() {
-        refresh_counts(&main, &host.window, &host.db, &host.source, &host.session);
+        refresh_counts(&main, host);
     }
 
-    let job = PlanJob {
-        ids,
-        model: request.model,
-        settings: request.settings,
-        material_name: request.material_name,
-        weighed_ct: request.weighed_ct,
-        candidate_source: CandidateSource::from_use_filter(use_filter),
-        time_limit_secs: request.time_limit_secs,
-        overrides,
-        locked,
-    };
-    if stored_limit_secs() != request.time_limit_secs {
-        store_limit_secs(request.time_limit_secs);
+    // Read from the job: the list with the locked stones is set aside by now.
+    let (limit, obeyed) = (
+        job.time_limit_secs,
+        obeys_time_limit(&job.job.model, !job.job.locked.is_empty()),
+    );
+    match spawn_worker(host.window.as_weak(), Arc::clone(&host.db), job, cancel) {
+        Ok(()) => keep_limit(host, limit, obeyed),
+        Err(e) => {
+            warn!("Rough planner: could not start the worker thread: {e}");
+            end_run(
+                host,
+                RunEnd::Failed(format!("Could not start the planner: {e}")),
+            );
+        }
     }
-    if let Err(e) = spawn_worker(host.window.as_weak(), Arc::clone(&host.db), job, cancel) {
-        warn!("Rough planner: could not start the worker thread: {e}");
-        model.set_running(false);
-        model.set_stage("".into());
-        restore_previous(host);
-        model.set_error_text(format!("Could not start the planner: {e}").into());
+}
+
+/// The plan that just started runs with `secs`: the field says so when the plan obeys the
+/// limit, and the settings keep it.
+fn keep_limit(host: &Host, secs: u32, obeyed: bool) {
+    if !obeyed {
+        return;
+    }
+    let model = host.window.global::<RoughPlanModel>();
+    if parse_limit(model.get_time_limit_secs().as_str()) != Ok(secs) {
+        model.set_time_limit_secs(secs.to_string().into());
+    }
+    if stored_limit_secs() != secs {
+        store_limit_secs(secs);
     }
 }
 
 /// Puts back the results a run that ended without results pushed off the screen. Returns
 /// whether there was anything to put back (`false`: the run had published its own, or none
 /// was set aside).
-pub(super) fn restore_previous(host: &Rc<Host>) -> bool {
+pub(in crate::gui::rough_plan) fn restore_previous(host: &Rc<Host>) -> bool {
     let Some(screen) = host.session.borrow_mut().run.restore_replaced() else {
         return false;
     };
-    let model = host.window.global::<RoughPlanModel>();
-    screen.show(&model);
-    model.set_results_unsaved(host.session.borrow().run.results_unsaved);
-    view::results_changed(host);
+    show_again(host, screen);
     true
 }
 
@@ -412,58 +560,4 @@ pub(super) fn toggle_keep(host: &Rc<Host>, index: i32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn settings(kerf_mm: f64, allowance_mm: f64) -> PlanSettings {
-        PlanSettings {
-            kerf_mm,
-            allowance_mm,
-            ..PlanSettings::default()
-        }
-    }
-
-    #[test]
-    fn a_rough_thinner_than_one_kerf_and_both_allowances_is_refused_with_the_figures() {
-        // Every figure is a sum of powers of two, so the arithmetic is exact:
-        // 0.25 + 2 x 0.375 = 1.0 mm is needed.
-        let ok = check_kerf_and_allowance(&settings(0.25, 0.375), [10.0, 1.0, 8.0]);
-        assert_eq!(ok, Ok(()), "exactly as thick as needed is enough");
-
-        let message = check_kerf_and_allowance(&settings(0.25, 0.375), [10.0, 0.5, 8.0])
-            .expect_err("0.5 mm is too thin");
-        assert!(message.contains("(0.25 mm)"), "kerf: {message}");
-        assert!(message.contains("(0.75 mm)"), "both allowances: {message}");
-        assert!(message.contains("1.00 mm"), "needed: {message}");
-        assert!(message.contains("(0.50 mm)"), "smallest side: {message}");
-    }
-
-    #[test]
-    fn a_block_is_judged_by_its_smallest_side_whichever_axis_that_is() {
-        let settings = settings(1.0, 1.0);
-        for extents in [[2.9, 9.0, 9.0], [9.0, 2.9, 9.0], [9.0, 9.0, 2.9]] {
-            assert!(check_kerf_and_allowance(&settings, extents).is_err());
-        }
-        assert_eq!(check_kerf_and_allowance(&settings, [3.0; 3]), Ok(()));
-    }
-
-    #[test]
-    fn more_time_doubles_the_limit_up_to_the_largest_and_keeps_no_limit() {
-        assert_eq!(doubled_limit(120), 240);
-        assert_eq!(doubled_limit(1), 2);
-        assert_eq!(doubled_limit(0), 0, "no limit stays no limit");
-        assert_eq!(doubled_limit(MAX_LIMIT_SECS / 2), MAX_LIMIT_SECS);
-        assert_eq!(doubled_limit(MAX_LIMIT_SECS), MAX_LIMIT_SECS);
-        assert_eq!(doubled_limit(u32::MAX), MAX_LIMIT_SECS);
-    }
-
-    #[test]
-    fn the_first_non_blank_message_wins_and_nothing_gives_an_empty_one() {
-        assert_eq!(
-            first_message(["Bad weight", "model", "check"]),
-            "Bad weight"
-        );
-        assert_eq!(first_message(["", "  ", "check"]), "check");
-        assert_eq!(first_message(["", "\t", " "]), "");
-    }
-}
+mod tests;

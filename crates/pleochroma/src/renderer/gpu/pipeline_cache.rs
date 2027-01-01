@@ -6,7 +6,7 @@
 //! wgpu still validates shader modules, pipelines and driver cache compatibility.
 use std::{
     cell::Cell,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         OnceLock,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
@@ -14,8 +14,8 @@ use std::{
 };
 
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
-/// Shards the persistent cache did not have, or whose stored blob the driver outgrew: pipelines
-/// this process compiled from source.
+/// Shards the persistent cache did not have, or whose stored blob the driver replaced with other
+/// data: pipelines this process compiled from source.
 static FRESH_COMPILES: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -32,8 +32,8 @@ thread_local! {
 /// compares this number before and after.
 ///
 /// A shard with no usable stored blob is counted before its compile starts; a stored blob the
-/// driver outgrew is counted only when the shard is saved, after its compile; a stored blob the
-/// driver rejected but replaced with data of equal or smaller size is not counted.
+/// driver replaced with different data, of any size, is counted only when the shard is saved,
+/// after its compile; a blob the driver returns unchanged is not counted.
 #[must_use]
 pub fn fresh_compiles() -> u64 {
     FRESH_COMPILES.load(AtomicOrdering::Relaxed)
@@ -56,24 +56,23 @@ fn count_fresh_compile() {
     THREAD_FRESH_COMPILES.with(|count| count.set(count.get() + 1));
 }
 
-/// Whether a shard's driver data says the pipeline was compiled just now: no blob was stored
-/// before (`stored` is `None`: a missing file, or a new adapter or driver folder), or the driver
-/// data grew beyond it (the stored blob was rejected, or the pipeline was not in it).
-#[cfg(not(target_arch = "wasm32"))]
-const fn compiled_fresh(stored: Option<u64>, now: usize) -> bool {
-    match stored {
-        None => true,
-        Some(bytes) => now as u64 > bytes,
-    }
-}
-
-/// Whether the driver data of `now` bytes outgrew the blob `loaded` that `load_blob` handed it.
+/// Whether the driver's `data` replaces the blob `loaded` that `load_blob` handed it: the two
+/// differ in content, whatever their sizes. The driver replaces a blob it rejected or that lacked
+/// the pipeline, so a replaced blob is a pipeline compiled just now.
 ///
-/// `None` is never counted here: a shard without a loadable blob is counted by
+/// `None` is never a replacement here: a shard without a loadable blob is counted by
 /// [`note_missing_blob`] when it loads.
 #[cfg(not(target_arch = "wasm32"))]
-fn outgrown_blob(loaded: Option<&[u8]>, now: usize) -> bool {
-    loaded.is_some_and(|blob| compiled_fresh(Some(blob.len() as u64), now))
+fn replaced_blob(loaded: Option<&[u8]>, data: &[u8]) -> bool {
+    loaded.is_some_and(|blob| blob != data)
+}
+
+/// Counts one fresh compile when `data` replaces the blob `loaded` ([`replaced_blob`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn count_if_replaced(loaded: Option<&[u8]>, data: &[u8]) {
+    if replaced_blob(loaded, data) {
+        count_fresh_compile();
+    }
 }
 
 /// Enables best-effort native pipeline persistence. Call before acquiring devices.
@@ -88,6 +87,20 @@ pub fn configured() -> bool {
     CACHE_DIR.get().is_some()
 }
 
+/// The folder [`set_pipeline_cache_dir`] set, if any.
+pub(crate) fn folder() -> Option<&'static Path> {
+    CACHE_DIR.get().map(PathBuf::as_path)
+}
+
+/// The version text every shard key starts with: it names the linked wgpu (major.minor.patch),
+/// because the blob format belongs to that wgpu, so a cache written by another wgpu is never
+/// offered. A wgpu upgrade changes this text and the folder on purpose.
+const CACHE_KEY_VERSION: &str = "pleochroma-wgpu31.0.1-pipeline-v2-auto-layout-zero-workgroup";
+
+/// The folder of the cache files under the cache directory; it names the wgpu major version.
+#[cfg(not(target_arch = "wasm32"))]
+const CACHE_FOLDER: &str = "wgpu31-v2";
+
 /// Stable shader and override identity, independent of labels or override ordering.
 ///
 /// The version includes the pinned wgpu cache format and our
@@ -101,7 +114,7 @@ pub(crate) fn shard_key(shader: &str, entry: &str, constants: &[(&str, f64)]) ->
             }
         }
     };
-    feed(b"pleochroma-wgpu30.0.1-pipeline-v2-auto-layout-zero-workgroup");
+    feed(CACHE_KEY_VERSION.as_bytes());
     feed(shader.as_bytes());
     feed(entry.as_bytes());
     let mut sorted = constants.to_vec();
@@ -114,11 +127,10 @@ pub(crate) fn shard_key(shader: &str, entry: &str, constants: &[(&str, f64)]) ->
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cache_file(info: &wgpu::AdapterInfo, shard: &str) -> Option<PathBuf> {
-    let dir = CACHE_DIR.get()?;
+fn cache_file(dir: &Path, info: &wgpu::AdapterInfo, shard: &str) -> Option<PathBuf> {
     let adapter = wgpu::util::pipeline_cache_key(info)?;
     Some(
-        dir.join("wgpu30-v2")
+        dir.join(CACHE_FOLDER)
             .join(adapter)
             .join(format!("{shard}.bin")),
     )
@@ -138,12 +150,11 @@ fn read_blob(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn load_blob(info: &wgpu::AdapterInfo, shard: &str) -> Option<Vec<u8>> {
+fn load_blob(path: &Path, shard: &str) -> Option<Vec<u8>> {
     // Bound allocations even if an interrupted external writer changes the file
     // between metadata and read. Cache misses always fall back to compilation.
     const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
-    let path = cache_file(info, shard)?;
-    match read_blob(&path, MAX_BLOB_BYTES) {
+    match read_blob(path, MAX_BLOB_BYTES) {
         Ok(bytes) => {
             tracing::info!(
                 target: crate::diag::TRACER_TARGET,
@@ -165,13 +176,18 @@ pub(crate) fn load_blob(info: &wgpu::AdapterInfo, shard: &str) -> Option<Vec<u8>
 /// Called before the compile, so a job watching [`fresh_compiles`] sees the rise while the
 /// compile runs, not after it.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn note_missing_blob() {
+fn note_missing_blob() {
     count_fresh_compile();
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) const fn load_blob(_info: &wgpu::AdapterInfo, _shard: &str) -> Option<Vec<u8>> {
-    None
+/// Books the outcome of loading a shard's blob: a shard without one (`None`) is one fresh
+/// compile, counted now; a loaded blob counts nothing until the driver replaces it
+/// ([`count_if_replaced`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn note_load_outcome(loaded: Option<&[u8]>) {
+    if loaded.is_none() {
+        note_missing_blob();
+    }
 }
 
 /// How old a `*.tmp` file of a killed writer must be before [`sweep_stale_temporaries`] removes it.
@@ -287,116 +303,169 @@ fn write_if_changed(
     write_atomic(path, data).map(|()| true)
 }
 
-/// Saves the driver's data for one shard. `loaded` is the blob [`load_blob`] returned for it
-/// (`None` when there was none); an unchanged blob is not rewritten.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn persist(
-    cache: &wgpu::PipelineCache,
-    info: &wgpu::AdapterInfo,
-    shard: &str,
-    loaded: Option<&[u8]>,
-) {
-    let Some(path) = cache_file(info, shard) else {
-        return;
-    };
-    let Some(data) = cache.get_data() else {
-        return;
-    };
-    // A shard `load_blob` returned nothing for (no file, or an empty or oversized one) was counted
-    // when it loaded (`note_missing_blob`), before the compile; only a blob the driver was handed
-    // and then outgrew is counted here.
-    if outgrown_blob(loaded, data.len()) {
-        count_fresh_compile();
+/// One pipeline's cache shard during a build: its file, and the blob the file held when the
+/// build began.
+pub(crate) struct Shard {
+    #[cfg(not(target_arch = "wasm32"))]
+    key: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    path: Option<PathBuf>,
+    loaded: Option<Vec<u8>>,
+}
+
+impl Shard {
+    /// The blob to hand the driver.
+    pub(crate) fn loaded(&self) -> Option<&[u8]> {
+        self.loaded.as_deref()
     }
-    match write_if_changed(&path, loaded, &data) {
-        Ok(true) => {
-            tracing::info!(
-                target: crate::diag::TRACER_TARGET,
-                shard,
-                bytes = data.len(),
-                "cache saved"
-            );
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Shard {
+    /// The browser has no cache file.
+    pub(crate) const fn open(_folder: &Path, _info: &wgpu::AdapterInfo, _key: &str) -> Self {
+        Self { loaded: None }
+    }
+
+    /// Nothing to persist in the browser.
+    pub(crate) fn persist(&self, _cache: &wgpu::PipelineCache) {
+        let _ = self.loaded();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Shard {
+    /// Loads the shard `key` below `folder` before its pipeline is built. A shard without a
+    /// usable blob is counted as one fresh compile here, before the compile starts.
+    pub(crate) fn open(folder: &Path, info: &wgpu::AdapterInfo, key: &str) -> Self {
+        Self::at(cache_file(folder, info, key), key)
+    }
+
+    /// [`Self::open`] for the file at `path`.
+    fn at(path: Option<PathBuf>, key: &str) -> Self {
+        let loaded = path.as_deref().and_then(|path| load_blob(path, key));
+        note_load_outcome(loaded.as_deref());
+        Self {
+            key: key.to_owned(),
+            path,
+            loaded,
         }
-        Ok(false) => {
-            tracing::info!(
-                target: crate::diag::TRACER_TARGET,
-                shard,
-                bytes = data.len(),
-                "cache unchanged"
-            );
+    }
+
+    /// Saves the driver's data for this shard after its pipeline was built.
+    pub(crate) fn persist(&self, cache: &wgpu::PipelineCache) {
+        if let Some(data) = cache.get_data() {
+            self.save(&data);
         }
-        Err(error) => {
-            // The first failure is a warning: a cache that cannot be written makes every start
-            // compile the shaders again, which otherwise looks like a slow start and nothing more.
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if WARNED.swap(true, AtomicOrdering::Relaxed) {
-                tracing::debug!(%error, shard, "pipeline cache save skipped");
-            } else {
-                tracing::warn!(
-                    %error,
+    }
+
+    /// Writes `data` unless it is the loaded blob, and counts a replaced blob.
+    fn save(&self, data: &[u8]) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let (shard, loaded) = (self.key.as_str(), self.loaded());
+        // A shard without a loaded blob (no file, or an empty or oversized one) was counted when
+        // it was opened; only a blob the driver was handed and then replaced is counted here.
+        count_if_replaced(loaded, data);
+        match write_if_changed(path, loaded, data) {
+            Ok(true) => {
+                tracing::info!(
+                    target: crate::diag::TRACER_TARGET,
                     shard,
-                    "the GPU pipeline cache cannot be saved; every start compiles the shaders again"
+                    bytes = data.len(),
+                    "cache saved"
                 );
+            }
+            Ok(false) => {
+                tracing::info!(
+                    target: crate::diag::TRACER_TARGET,
+                    shard,
+                    bytes = data.len(),
+                    "cache unchanged"
+                );
+            }
+            Err(error) => {
+                // The first failure is a warning: a cache that cannot be written makes every
+                // start compile the shaders again, which otherwise looks like a slow start and
+                // nothing more.
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if WARNED.swap(true, AtomicOrdering::Relaxed) {
+                    tracing::debug!(%error, shard, "pipeline cache save skipped");
+                } else {
+                    tracing::warn!(
+                        %error,
+                        shard,
+                        "the GPU pipeline cache cannot be saved; every start compiles the shaders \
+                         again"
+                    );
+                }
             }
         }
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) const fn persist(
-    _cache: &wgpu::PipelineCache,
-    _info: &wgpu::AdapterInfo,
-    _shard: &str,
-    _loaded: Option<&[u8]>,
-) {
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod fresh_tests {
-    use super::{compiled_fresh, needs_write, outgrown_blob};
+    use super::{
+        count_if_replaced, fresh_compiles_on_this_thread, needs_write, note_load_outcome,
+        replaced_blob,
+    };
 
-    /// A stored file that `load_blob` rejected (empty or oversized) is counted once, when it
-    /// loads, so the save does not count it again however large the new data is.
+    /// A shard with no stored blob is one fresh compile, counted once when it loads, and a
+    /// loaded blob counts none: a decision that counts a hit, or misses a miss, changes one of the
+    /// exact rises below.
+    #[test]
+    fn a_missing_blob_is_one_fresh_compile() {
+        let before = fresh_compiles_on_this_thread();
+        note_load_outcome(Some(&[7u8; 16]));
+        assert_eq!(fresh_compiles_on_this_thread(), before);
+        note_load_outcome(None);
+        assert_eq!(fresh_compiles_on_this_thread(), before + 1);
+    }
+
+    /// A shard without a loaded blob is counted when it loads, so the save does not count
+    /// it again however large the new data is.
     #[test]
     fn a_shard_without_a_loaded_blob_is_not_counted_again_on_save() {
-        assert!(!outgrown_blob(None, 4096));
-        assert!(!outgrown_blob(Some(&[7u8; 4096]), 4096));
-        assert!(outgrown_blob(Some(&[7u8; 4096]), 4097));
+        assert!(!replaced_blob(None, &[7u8; 4096]));
+        assert!(!replaced_blob(None, &[]));
     }
 
-    #[test]
-    fn a_missing_blob_is_a_fresh_compile() {
-        assert!(compiled_fresh(None, 4096));
-    }
-
+    /// A blob the driver returns unchanged is a cache hit.
     #[test]
     fn an_unchanged_blob_is_a_cache_hit() {
-        assert!(!compiled_fresh(Some(4096), 4096));
-        assert!(!compiled_fresh(Some(4096), 100));
-    }
-
-    #[test]
-    fn a_grown_blob_is_a_fresh_compile() {
-        assert!(compiled_fresh(Some(4096), 4097));
-    }
-
-    #[test]
-    fn skipping_an_unchanged_write_does_not_change_the_fresh_count_decision() {
         let blob = vec![7u8; 4096];
+        assert!(!replaced_blob(Some(blob.as_slice()), &blob));
+    }
+
+    /// A blob replaced by data of any size, larger, equal or smaller, is a fresh compile.
+    #[test]
+    fn a_replaced_blob_of_any_size_is_a_fresh_compile() {
+        let blob = vec![7u8; 4096];
+        assert!(replaced_blob(Some(blob.as_slice()), &[7u8; 4097]));
+        assert!(replaced_blob(Some(blob.as_slice()), &[8u8; 4096]));
+        assert!(replaced_blob(Some(blob.as_slice()), &[7u8; 100]));
+        assert!(replaced_blob(Some(blob.as_slice()), &[]));
+    }
+
+    /// The save counts a replaced blob once and the other cases not at all, and the write
+    /// decision follows the content as well.
+    #[test]
+    fn persist_counts_a_replaced_blob_once() {
+        let blob = vec![7u8; 4096];
+        let before = fresh_compiles_on_this_thread();
+        count_if_replaced(Some(blob.as_slice()), &blob);
+        count_if_replaced(None, &blob);
+        assert_eq!(fresh_compiles_on_this_thread(), before);
+        count_if_replaced(Some(blob.as_slice()), &[8u8; 4096]);
+        assert_eq!(fresh_compiles_on_this_thread(), before + 1);
         assert!(!needs_write(Some(blob.as_slice()), &blob));
-        assert!(!compiled_fresh(Some(blob.len() as u64), blob.len()));
         assert!(needs_write(None, &blob));
-        assert!(compiled_fresh(None, blob.len()));
-        let grown = vec![7u8; 4097];
-        assert!(needs_write(Some(blob.as_slice()), &grown));
-        assert!(compiled_fresh(Some(blob.len() as u64), grown.len()));
-        let same_size = vec![8u8; 4096];
-        assert!(needs_write(Some(blob.as_slice()), &same_size));
-        assert!(!compiled_fresh(Some(blob.len() as u64), same_size.len()));
+        assert!(needs_write(Some(blob.as_slice()), &[8u8; 4096]));
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "pipeline_cache_tests.rs"]
 mod tests;

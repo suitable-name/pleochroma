@@ -35,11 +35,13 @@ use std::fmt;
 /// extremes for -- one column pair per variant (see [`global_extreme_column_name`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PerformanceMetric {
-    /// Light returned to the viewer's eye.
+    /// Brilliance: the share of the energy of the light that enters the stone which returns
+    /// to the viewer's eye.
     Brilliance,
-    /// Dark/blacked-out facets.
+    /// Extinction: the share of the stone's face-up area that is dark.
     Extinction,
-    /// "Fish-eye"/see-through windowing.
+    /// Windowing: the share of the stone's face-up area that is a window, looking through
+    /// the stone ("fish-eye").
     Windowing,
 }
 
@@ -309,6 +311,34 @@ impl PerformanceGlobalExtremes {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// The doc comments of the metrics say what each number is a share of. Fails when
+    /// Brilliance is not stated as an energy share, or the two others not as area shares.
+    #[test]
+    fn the_doc_comments_state_energy_and_area() {
+        let source = include_str!("performance.rs");
+        let body = source
+            .split_once("pub enum PerformanceMetric {")
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .map(|(body, _)| body)
+            .expect("the enum is in this file");
+        // The doc lines of the variant named `name`: those between the variant before it and
+        // its own line.
+        let doc_of = |name: &str| {
+            let line = format!("\n    {name},");
+            let before = body.split_once(&line).expect("the variant").0;
+            before
+                .rsplit_once(",\n")
+                .map_or(before, |(_, doc)| doc)
+                .to_owned()
+        };
+        assert!(doc_of("Brilliance").contains("energy"));
+        for name in ["Extinction", "Windowing"] {
+            let doc = doc_of(name);
+            assert!(doc.contains("area"), "{name}: {doc}");
+            assert!(!doc.contains("energy"), "{name}: {doc}");
+        }
+    }
 
     #[test]
     fn new_accepts_the_full_closed_range() {

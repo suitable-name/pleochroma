@@ -12,8 +12,6 @@
 //! PLEOCHROMA_REQUIRE_GPU=1 cargo test -p pleochroma --features gpu -- gpu_hardware_tests
 //! ```
 
-use std::sync::atomic::Ordering;
-
 use glam::Vec3;
 
 use crate::{
@@ -36,62 +34,104 @@ fn tiny_scene_material() -> GemMaterial {
     GemMaterial::by_name("Spinel").expect("Spinel is a built-in cubic material")
 }
 
-/// An environment map whose texels exceed `max_storage_buffer_binding_size` must decline
-/// cleanly, with [`GpuFrameError::UnsupportedEnvironment`], not panic or hang.
+/// An environment map above the storage binding limit of the device is declined
+/// with [`GpuFrameError::UnsupportedEnvironment`] on every adapter, not skipped for a large
+/// limit.
 ///
-/// The limit comes from the adapter (`GpuContext::acquire_async` raises it above the 128 MiB
-/// WebGPU baseline), so the map is sized from the device: 4096 texels wide and one row more
-/// than fits (`4096*h*16` bytes just over the limit; on a 128 MiB device that is 4096x2049).
-/// A device whose limit would need a map over about 700 MiB of host memory skips the test.
+/// The test runs on a second device whose limit is 1 MiB, so a 512x257 map (2 MiB of texels)
+/// is over it and a 64x33 map is under it, whatever the adapter offers. The cache declines the
+/// big map without an upload, the frame buffers map that to `UnsupportedEnvironment`, the
+/// device stays healthy, and the small map uploads on the same context.
 #[test]
-fn oversized_hdr_environment_is_declined_not_panicked() {
-    let Some(mut renderer) = renderer_or_skip("oversized_hdr_environment_is_declined_not_panicked")
+fn an_hdr_environment_above_the_binding_limit_is_declined_on_every_adapter() {
+    use super::scene_buffers::{FrameSceneBuffers, SceneBufferInputs};
+    use crate::renderer::{
+        buffers::{GpuCameraParams, GpuGemMaterial},
+        env_map_gpu::hdr_env_storage_bytes,
+        gpu::{
+            hdr_env_cache::HdrEnvCache,
+            test_support::{context_or_skip, low_limit_context},
+        },
+    };
+
+    fn inputs<'a>(
+        camera_params: &'a GpuCameraParams,
+        material: &'a GpuGemMaterial,
+        planes: &'a [crate::geometry::GpuFacetPlane],
+        map: &'a EnvironmentMap,
+    ) -> SceneBufferInputs<'a> {
+        SceneBufferInputs {
+            camera_params,
+            material,
+            planes,
+            facet_finishes: &[],
+            environment: EnvironmentSource::hdr(map),
+        }
+    }
+    const LIMIT: u64 = 1 << 20;
+    let Some(ctx) = context_or_skip("an_hdr_environment_above_the_binding_limit_is_declined")
     else {
         return;
     };
-    let max_binding = renderer.ctx.device.limits().max_storage_buffer_binding_size;
-    let width = 4096_usize;
-    let row_bytes = u64::try_from(width).expect("4096 fits u64") * 16;
-    let height = usize::try_from(max_binding / row_bytes + 1).unwrap_or(usize::MAX);
-    // Host memory of the map: 12 bytes per texel (`[f32; 3]`).
-    if height.saturating_mul(width).saturating_mul(12) > 700 * 1024 * 1024 {
-        eprintln!(
-            "oversized_hdr_environment_is_declined_not_panicked: the device binding limit \
-             ({max_binding} bytes) is too large to build an oversized map; skipped"
-        );
-        return;
-    }
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let material = tiny_scene_material();
-    let map = EnvironmentMap::from_rgb(width, height, vec![[0.0, 0.0, 0.0]; width * height])
-        .expect("black texels of the stated size are a self-consistent buffer");
-    let scene = GpuFrameScene {
-        camera: &camera,
-        width: 8,
-        height: 8,
-        planes: &planes,
-        facet_finishes: &[],
-        material: &material,
-        max_bounces: 4,
-        environment: EnvironmentSource::hdr(&map),
+    let low = low_limit_context(&ctx, LIMIT);
+    assert_eq!(low.device.limits().max_storage_buffer_binding_size, LIMIT);
+    let (big_w, big_h, small_w, small_h) = (512_usize, 257_usize, 64_usize, 33_usize);
+    let widest = |w: usize, h: usize| {
+        hdr_env_storage_bytes(w as u64, h as u64)
+            .into_iter()
+            .max()
+            .expect("three buffer sizes")
     };
-    let mut accum = vec![Vec3::ZERO; 64];
-    let result = renderer.accumulate(&scene, 0, 1, &mut accum);
     assert!(
-        matches!(result, Err(GpuFrameError::UnsupportedEnvironment)),
-        "expected UnsupportedEnvironment, got {result:?}"
+        widest(big_w, big_h) > LIMIT,
+        "the big map is over the limit"
     );
-    // Must be a clean, per-call decline -- NOT a poisoned/DeviceLost renderer. A
-    // later call with an in-bounds map on the SAME renderer must still work.
-    let small_map = EnvironmentMap::uniform(1024, 512, [1.0, 1.0, 1.0]);
-    let scene2 = GpuFrameScene {
-        environment: EnvironmentSource::hdr(&small_map),
-        ..scene
+    assert!(widest(small_w, small_h) <= LIMIT, "the small map fits");
+    let big = EnvironmentMap::uniform(big_w, big_h, [1.0; 3]);
+    let small = EnvironmentMap::uniform(small_w, small_h, [1.0; 3]);
+
+    let cache = HdrEnvCache::default();
+    assert!(matches!(
+        cache.map(&low.device, &big),
+        Err(crate::renderer::gpu::hdr_env_cache::HdrError::Unsupported)
+    ));
+    assert_eq!(cache.uploads(), 0, "a declined map is never uploaded");
+    assert!(cache.map(&low.device, &small).is_ok());
+    assert_eq!(cache.uploads(), 1);
+
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
+    let material = tiny_scene_material();
+    let camera_params = GpuCameraParams {
+        origin: camera.origin.to_array(),
+        fov_tan: camera.fov_tan,
+        forward: camera.forward.to_array(),
+        width: 8.0,
+        right: camera.right.to_array(),
+        height: 8.0,
+        up: camera.up.to_array(),
+        num_samples: 1,
     };
-    renderer
-        .accumulate(&scene2, 0, 1, &mut accum)
-        .expect("a 1024x512 HDR map is well within the device's binding limit");
+    let gpu_material = GpuGemMaterial::encode(&material);
+    let planes = [crate::geometry::GpuFacetPlane::new(Vec3::X, -1.0)];
+    let declined = FrameSceneBuffers::ensure(
+        None,
+        &low,
+        &inputs(&camera_params, &gpu_material, &planes, &big),
+    );
+    assert!(
+        matches!(declined, Err(GpuFrameError::UnsupportedEnvironment)),
+        "expected UnsupportedEnvironment, got {:?}",
+        declined.err()
+    );
+    assert_eq!(low.failure(), None, "the decline leaves the device healthy");
+    FrameSceneBuffers::ensure(
+        None,
+        &low,
+        &inputs(&camera_params, &gpu_material, &planes, &small),
+    )
+    .map(drop)
+    .expect("a map under the limit uploads on the same context");
+    assert_eq!(low.failure(), None);
 }
 
 /// The in-bounds counterpart to the oversized-map test above: a 1024x512 map --
@@ -102,7 +142,7 @@ fn in_bounds_hdr_environment_renders() {
     let Some(mut renderer) = renderer_or_skip("in_bounds_hdr_environment_renders") else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = tiny_scene_material();
     let map = EnvironmentMap::uniform(1024, 512, [1.0, 1.0, 1.0]);
@@ -135,7 +175,7 @@ fn an_empty_plane_list_is_declined_and_the_renderer_stays_usable() {
     else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = tiny_scene_material();
     let scene = GpuFrameScene {
@@ -159,13 +199,53 @@ fn an_empty_plane_list_is_declined_and_the_renderer_stays_usable() {
     let mut untouched = vec![Vec3::ZERO; 64];
     let result = renderer.accumulate(&empty, 0, 1, &mut untouched);
     assert!(
-        matches!(result, Err(GpuFrameError::InvalidRequest(_))),
-        "expected InvalidRequest, got {result:?}"
+        matches!(
+            result,
+            Err(GpuFrameError::SceneDeclined(
+                crate::renderer::gpu_backend::GpuSceneDecline::EmptyGeometry
+            ))
+        ),
+        "expected SceneDeclined(EmptyGeometry) (a typed decline), got {result:?}"
     );
     assert!(untouched.iter().all(|v| *v == Vec3::ZERO));
     renderer
         .accumulate(&scene, 0, 1, &mut accum)
         .expect("the renderer is not poisoned by the declined frame");
+}
+
+/// An accumulation buffer of the wrong length is declined as an invalid request before the
+/// turn starts, so it does not poison a healthy renderer, and nothing is written.
+#[test]
+fn a_wrong_accumulation_length_is_declined_before_the_turn_and_the_renderer_stays_usable() {
+    let name =
+        "a_wrong_accumulation_length_is_declined_before_the_turn_and_the_renderer_stays_usable";
+    let Some(mut renderer) = renderer_or_skip(name) else {
+        return;
+    };
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = tiny_scene_material();
+    let scene = GpuFrameScene {
+        camera: &camera,
+        width: 8,
+        height: 8,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 4,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    let mut short = vec![Vec3::ZERO; 63];
+    let result = renderer.accumulate(&scene, 0, 1, &mut short);
+    assert!(
+        matches!(result, Err(GpuFrameError::InvalidRequest(_))),
+        "expected InvalidRequest, got {result:?}"
+    );
+    assert!(short.iter().all(|v| *v == Vec3::ZERO));
+    let mut accum = vec![Vec3::ZERO; 64];
+    renderer
+        .accumulate(&scene, 0, 1, &mut accum)
+        .expect("the renderer is not poisoned by the declined request");
 }
 
 /// Two maps with the same texels but different identities are different uploads: the frame
@@ -177,7 +257,7 @@ fn a_new_environment_map_is_uploaded_even_when_it_replaces_one_in_place() {
     else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = tiny_scene_material();
     let mut map = EnvironmentMap::uniform(32, 16, [0.2, 0.2, 0.2]);
@@ -219,7 +299,7 @@ fn the_hdr_exposure_scales_the_gpu_frame() {
     let Some(mut renderer) = renderer_or_skip("the_hdr_exposure_scales_the_gpu_frame") else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = tiny_scene_material();
     let (map_w, map_h) = (32_usize, 16_usize);
@@ -281,15 +361,15 @@ fn wavefront_1080p_dispatch_does_not_error_as_the_ema_grows() {
         return;
     };
     renderer.set_pipeline_kind(GpuPipelineKind::Wavefront);
-    if renderer.pipeline_kind() != GpuPipelineKind::Wavefront {
-        println!(
-            "skipping wavefront_1080p_dispatch_does_not_error_as_the_ema_grows: this \
-             device cannot bind enough buffers for the wavefront pipeline \
-             (set_pipeline_kind fell back to Megakernel)"
-        );
+    if !crate::renderer::gpu::test_support::able_or_skip(
+        "wavefront_1080p_dispatch_does_not_error_as_the_ema_grows",
+        renderer.pipeline_kind() == GpuPipelineKind::Wavefront,
+        "cannot bind enough buffers for the wavefront pipeline (set_pipeline_kind fell back to \
+         Megakernel)",
+    ) {
         return;
     }
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = tiny_scene_material();
     let (width, height) = (1920u32, 1080u32);
@@ -328,7 +408,7 @@ fn readback_copies_only_the_live_chunk_prefix_after_staging_has_grown() {
     else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = tiny_scene_material();
     let environment = LightingPreset::Daylight.studio(1.0, 0.4, 0.35);
@@ -363,7 +443,8 @@ fn readback_copies_only_the_live_chunk_prefix_after_staging_has_grown() {
         .expect("the small frame renders");
     assert_eq!(
         renderer.xyz_scratch[0].len(),
-        (w * h) as usize * 3,
+        // Three XYZ sums and four lost-light values per pixel.
+        (w * h) as usize * 7,
         "xyz_scratch must hold only the last chunk's live floats, not the staging capacity"
     );
 }
@@ -380,7 +461,7 @@ fn abandon_in_flight_poisons_the_renderer_permanently() {
     };
     renderer.abandon_in_flight();
 
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = tiny_scene_material();
     let scene = GpuFrameScene {
@@ -408,25 +489,24 @@ fn abandon_in_flight_poisons_the_renderer_permanently() {
     );
 }
 
-/// `GpuContext::validation_error_seen`, set directly (standing
+/// An injected device loss (standing
 /// in for a real uncaptured `wgpu::Error` the `on_uncaptured_error` handler would
 /// otherwise have to be provoked to actually observe), turns the very next turn into
 /// [`GpuFrameError::DeviceLost`] -- the mechanism `GpuFrameRenderer::
 /// accumulate_turn_body` uses to convert what would otherwise be a wgpu-panicking
 /// uncaptured error into an ordinary `Err` return.
 #[test]
-fn validation_error_seen_flag_turns_the_next_turn_into_device_lost() {
+fn recorded_loss_turns_the_next_frame_into_device_lost() {
     let Some(mut renderer) =
-        renderer_or_skip("validation_error_seen_flag_turns_the_next_turn_into_device_lost")
+        renderer_or_skip("recorded_loss_turns_the_next_frame_into_device_lost")
     else {
         return;
     };
     renderer
         .ctx
-        .validation_error_seen
-        .store(true, Ordering::Relaxed);
+        .record_test_failure("injected device loss".to_owned());
 
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = tiny_scene_material();
     let scene = GpuFrameScene {
@@ -447,6 +527,88 @@ fn validation_error_seen_flag_turns_the_next_turn_into_device_lost() {
     );
 }
 
+/// A validation or out-of-memory error recorded by the uncaptured-error handler declines
+/// the one request that met it ([`GpuFrameError::Declined`]) and is forgotten; it is not a device
+/// loss, so the renderer renders the next request. A loss text after it stays a loss.
+#[test]
+fn a_recorded_validation_error_declines_one_request_and_keeps_the_device() {
+    use crate::renderer::gpu::context::DECLINED_PREFIX;
+
+    let name = "a_recorded_validation_error_declines_one_request_and_keeps_the_device";
+    let Some(mut renderer) = renderer_or_skip(name) else {
+        return;
+    };
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = tiny_scene_material();
+    let scene = GpuFrameScene {
+        camera: &camera,
+        width: 4,
+        height: 4,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 2,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    let record = |renderer: &super::GpuFrameRenderer, text: String| {
+        renderer.ctx.record_test_failure(text);
+    };
+    let mut accum = vec![Vec3::splat(7.0); 16];
+
+    record(
+        &renderer,
+        format!("{DECLINED_PREFIX}Validation Error: bind group"),
+    );
+    let declined = renderer.accumulate(&scene, 0, 1, &mut accum);
+    assert!(
+        matches!(&declined, Err(GpuFrameError::Declined(text)) if text.contains("bind group")),
+        "expected Declined, got {declined:?}"
+    );
+    // A declined frame leaves the caller's sums as they were.
+    assert!(
+        accum.iter().all(|p| *p == Vec3::splat(7.0)),
+        "accum changed by a declined frame"
+    );
+    assert!(
+        renderer.ctx.failure().is_none(),
+        "the declined error is forgotten"
+    );
+    renderer
+        .accumulate(&scene, 0, 1, &mut accum)
+        .expect("the device and the renderer stay in use after a declined request");
+
+    record(&renderer, format!("{DECLINED_PREFIX}Validation Error: x"));
+    record(&renderer, "device lost (Unknown): reset".to_owned());
+    let lost = renderer.accumulate(&scene, 0, 1, &mut accum);
+    assert!(
+        matches!(lost, Err(GpuFrameError::DeviceLost(_))),
+        "a loss behind the error stays a loss, got {lost:?}"
+    );
+}
+
+/// Three pixels with four tuples each for the CPU and GPU reduction comparison.
+const fn reduction_samples() -> [[f32; 3]; 12] {
+    let nan = f32::NAN;
+    let inf = f32::INFINITY;
+    // 3 pixels x 4 samples. Pixel 0 mixes finite, NaN and Inf samples; pixel 1 is all
+    // finite; pixel 2 is all non-finite (must come out exactly zero, not NaN).
+    [
+        [1.0, 2.0, 3.0],
+        [nan, 1.0, 1.0],
+        [4.0, 5.0, 6.0],
+        [1.0, inf, 1.0],
+        [0.5, 0.25, 0.125],
+        [0.5, 0.25, 0.125],
+        [0.5, 0.25, 0.125],
+        [0.5, 0.25, 0.125],
+        [nan, nan, nan],
+        [-inf, 0.0, 0.0],
+        [0.0, 0.0, inf],
+        [f32::from_bits(0x7fc0_1234), 1.0, 1.0],
+    ]
+}
+
 /// `reduce_xyz_main` applies the shared non-finite rule: a tuple with any NaN/±Inf
 /// component is dropped from its pixel's sum (the caller still counts it), exactly as
 /// its CPU twin `add_finite_sample` does. Dispatches the real `reduce_xyz.wgsl` source
@@ -460,30 +622,14 @@ fn reduce_drops_non_finite_samples_like_its_cpu_twin() {
         return;
     };
     let ctx = &renderer.ctx;
-    let nan = f32::NAN;
-    let inf = f32::INFINITY;
-    // 3 pixels x 4 samples. Pixel 0 mixes finite, NaN and Inf samples; pixel 1 is all
-    // finite; pixel 2 is all non-finite (must come out exactly zero, not NaN).
-    let samples: [[f32; 3]; 12] = [
-        [1.0, 2.0, 3.0],
-        [nan, 1.0, 1.0],
-        [4.0, 5.0, 6.0],
-        [1.0, inf, 1.0],
-        [0.5, 0.25, 0.125],
-        [0.5, 0.25, 0.125],
-        [0.5, 0.25, 0.125],
-        [0.5, 0.25, 0.125],
-        [nan, nan, nan],
-        [-inf, 0.0, 0.0],
-        [0.0, 0.0, inf],
-        [f32::from_bits(0x7fc0_1234), 1.0, 1.0],
-    ];
+    let samples = reduction_samples();
     let (num_pixels, num_samples) = (3u32, 4u32);
 
+    // Exact-sized buffers without a tail.
     let params = super::GpuReduceParams {
         num_pixels,
         num_samples,
-        _pad0: 0,
+        lost_tail: 0,
         _pad1: 0,
     };
     let pipeline = compute::create_compute_pipeline(
@@ -516,13 +662,15 @@ fn reduce_drops_non_finite_samples_like_its_cpu_twin() {
         &pipeline,
         &[(0, &params_buf), (1, &input_buf), (2, &output_buf)],
     );
-    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1));
-    let gpu: Vec<f32> = compute::readback(
-        &ctx.device,
-        &ctx.queue,
-        &output_buf,
-        (num_pixels * 3) as usize,
-    );
+    compute::dispatch_and_wait(&ctx.device, &ctx.queue, &pipeline, &bind_group, (1, 1, 1))
+        .expect("the non finite reduce dispatch finishes");
+    let gpu: Vec<f32> = ctx
+        .checked_readback(
+            &output_buf,
+            (num_pixels * 3) as usize,
+            "gpu_hardware_tests::reduce_non_finite",
+        )
+        .expect("the non finite reduce reads back");
 
     for (pixel, tuples) in samples.chunks(num_samples as usize).enumerate() {
         let mut cpu = Vec3::ZERO;
@@ -580,7 +728,7 @@ fn repeated_turns_with_camera_changes_never_poison_the_renderer() {
         // `RenderContext` on every `moved` event mid-drag.
         let yaw = (turn as f32).mul_add(0.37, 0.1);
         let pitch = (turn as f32).mul_add(0.11, 0.2).clamp(-1.4, 1.4);
-        let camera = Camera::new(yaw, pitch, 5.0, 18.0);
+        let camera = Camera::new(yaw, pitch, 5.0, 18.0).expect("a fixed pose is a valid camera");
         let scene = GpuFrameScene {
             camera: &camera,
             width,
@@ -606,210 +754,14 @@ fn repeated_turns_with_camera_changes_never_poison_the_renderer() {
     }
 }
 
-/// A declined out-of-memory error while the sorted wavefront grew its buffers retires that
-/// engine for the renderer, and the next frame is the plain megakernel's, bit for bit.
-#[test]
-fn an_out_of_memory_decline_retires_the_sorted_engine_and_the_next_frame_matches_plain() {
-    use super::{SortedSwitch, equivalence::pin_plain_megakernel, failure::GrowingEngine};
-    use crate::optics::raytracer::Estimator;
+// The destroyed-device test.
+mod destroyed;
 
-    let name =
-        "an_out_of_memory_decline_retires_the_sorted_engine_and_the_next_frame_matches_plain";
-    let Some(mut victim) = renderer_or_skip(name) else {
-        return;
-    };
-    let Some(mut plain) = renderer_or_skip(name) else {
-        return;
-    };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let material = tiny_scene_material();
-    let scene = GpuFrameScene {
-        camera: &camera,
-        width: 16,
-        height: 16,
-        planes: &planes,
-        facet_finishes: &[],
-        material: &material,
-        max_bounces: 4,
-        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
-    };
-    victim.set_sorted(SortedSwitch::On(super::SortedSettings::with_pool(
-        256 * 1024 * 1024,
-    )));
-    victim.set_stage_ends(Some(Vec::new()));
-    victim.set_estimator(Some(Estimator::Branching));
-    victim.engine_memory.note_growth(GrowingEngine::Sorted);
-    victim.settle_after_error(&GpuFrameError::Declined(
-        "[out of memory] Out of Memory".to_string(),
-    ));
-    assert!(!victim.engine_memory.allows(GrowingEngine::Sorted));
+// The whole-frame decline of an oversized environment map.
+mod oversized_frame;
 
-    pin_plain_megakernel(&mut plain);
-    let render = |renderer: &mut super::GpuFrameRenderer| {
-        let mut accum = vec![Vec3::ZERO; 256];
-        renderer
-            .accumulate(&scene, 0, 2, &mut accum)
-            .expect("the frame renders");
-        accum
-    };
-    let got = render(&mut victim);
-    let want = render(&mut plain);
-    let same = got
-        .iter()
-        .zip(&want)
-        .all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits));
-    assert!(
-        same,
-        "the frame after the retirement differs from the plain megakernel's"
-    );
-}
+// The out-of-memory retirement test.
+mod retire;
 
-/// Warming builds a scene's pipelines up front and changes nothing else: the pipelines held
-/// after an accumulation are the ones held after the warm-up, and the frame is bit for bit the
-/// frame of a renderer that was never warmed (the warm-up advances no sample index).
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn warming_prepares_the_pipelines_and_leaves_the_frame_unchanged() {
-    use super::{TurnRequest, classify_material};
-    use crate::renderer::gpu_backend::GpuWarmFamilies;
-
-    let name = "warming_prepares_the_pipelines_and_leaves_the_frame_unchanged";
-    let Some(mut warmed) = renderer_or_skip(name) else {
-        return;
-    };
-    let Some(mut cold) = renderer_or_skip(name) else {
-        return;
-    };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let material = tiny_scene_material();
-    let (width, height, spp) = (16u32, 16u32, 2u32);
-    let scene = GpuFrameScene {
-        camera: &camera,
-        width,
-        height,
-        planes: &planes,
-        facet_finishes: &[],
-        material: &material,
-        max_bounces: 4,
-        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
-    };
-    let class = classify_material(&material);
-    let request = TurnRequest {
-        scene: &scene,
-        tools: &[],
-        pipeline_class: class,
-        sample_offset: 0,
-        spp,
-        cancel: None,
-        max_chunks: usize::MAX,
-        surface: None,
-        estimator: None,
-    };
-    let families = GpuWarmFamilies {
-        live: true,
-        path_cache: true,
-    };
-    warmed
-        .warm_pipelines(&request, families)
-        .expect("warming a supported scene succeeds");
-    let held = |renderer: &super::GpuFrameRenderer| {
-        renderer.pipelines_specialised.len() + renderer.staged.pipelines.len()
-    };
-    let after_warm = held(&warmed);
-
-    let num_pixels = (width * height) as usize;
-    let mut from_warmed = vec![Vec3::ZERO; num_pixels];
-    warmed
-        .accumulate_via_pipeline(&scene, class, 0, spp, &mut from_warmed, None)
-        .expect("the warmed renderer renders");
-    let mut from_cold = vec![Vec3::ZERO; num_pixels];
-    cold.accumulate_via_pipeline(&scene, class, 0, spp, &mut from_cold, None)
-        .expect("the cold renderer renders");
-
-    assert_eq!(
-        held(&warmed),
-        after_warm,
-        "the first frame still compiled a pipeline after the warm-up"
-    );
-    assert!(
-        from_warmed.iter().any(|v| v.length_squared() > 0.0),
-        "the warmed frame is black"
-    );
-    let same = from_warmed
-        .iter()
-        .zip(&from_cold)
-        .all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits));
-    assert!(same, "warming changed the frame");
-}
-
-/// Diagnostic: the energy a sample escapes with per bounce cap, CPU against GPU.
-///
-/// Both sides of this test run the same estimator, so they agree at every cap (within 0.0002
-/// percent on the server's GPU). The two sides of the scattering furnace anchor do not run the
-/// same estimator (see `SCATTERING_FURNACE_MAX_BOUNCES` in `estimator_check/furnace.rs`).
-///
-/// It renders the lossless scattering furnace stone (`sigma_a == 0`, `sigma_s = 1.2`, `g = 0.4`, a
-/// uniform HDR map of radiance 2.5) on the CPU and on the GPU at bounce caps 1 to 12, over the
-/// same sample indices, and prints per cap the mean Y a sample escapes with on each side, the
-/// step from the cap before, and the relative difference of the GPU from the CPU. A cap at which
-/// the two steps part is where the engines count a path differently. The GPU runs the plain
-/// megakernel with the branching estimator; the CPU side follows the process estimator. The test
-/// asserts only that both sides traced light.
-#[cfg(feature = "gpu-self-test")]
-#[test]
-#[ignore = "diagnostic: prints the escaped energy per bounce cap; run on request"]
-fn the_escaped_energy_per_bounce_cap_of_the_scattering_furnace_cpu_against_gpu() {
-    use crate::renderer::gpu::{estimator_check::furnace_material, hybrid::cpu_accumulate};
-
-    let name = "the_escaped_energy_per_bounce_cap_of_the_scattering_furnace_cpu_against_gpu";
-    let Some(mut renderer) = renderer_or_skip(name) else {
-        return;
-    };
-    super::equivalence::pin_plain_megakernel(&mut renderer);
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let material = furnace_material().with_scattering(1.2, 0.4);
-    let map = EnvironmentMap::uniform(4, 4, [2.5, 2.5, 2.5]);
-    let (width, height, spp) = (32u32, 32u32, 400u32);
-    let pixels = (width * height) as usize;
-    let samples = f64::from(width * height * spp);
-    let escaped = |frame: &[Vec3]| frame.iter().map(|p| f64::from(p.y)).sum::<f64>() / samples;
-
-    println!("cap    cpu mean Y    gpu mean Y      cpu step      gpu step   gpu vs cpu %");
-    let mut previous: Option<(f64, f64)> = None;
-    for max_bounces in 1..=12u32 {
-        let scene = GpuFrameScene {
-            camera: &camera,
-            width,
-            height,
-            planes: &planes,
-            facet_finishes: &[],
-            material: &material,
-            max_bounces,
-            environment: EnvironmentSource::hdr(&map),
-        };
-        let mut cpu = vec![Vec3::ZERO; pixels];
-        cpu_accumulate(&scene, 0, spp, &mut cpu);
-        let mut gpu = vec![Vec3::ZERO; pixels];
-        renderer
-            .accumulate(&scene, 0, spp, &mut gpu)
-            .expect("the scattering furnace stone is GPU-supported");
-        let (cpu_y, gpu_y) = (escaped(&cpu), escaped(&gpu));
-        let (cpu_step, gpu_step) = previous.map_or((cpu_y, gpu_y), |(cpu_before, gpu_before)| {
-            (cpu_y - cpu_before, gpu_y - gpu_before)
-        });
-        let relative = (gpu_y - cpu_y) / cpu_y * 100.0;
-        println!(
-            "{max_bounces:>3} {cpu_y:>13.6} {gpu_y:>13.6} {cpu_step:>13.6} {gpu_step:>13.6} \
-             {relative:>13.4}"
-        );
-        previous = Some((cpu_y, gpu_y));
-    }
-    let (cpu_y, gpu_y) = previous.expect("the loop ran for twelve caps");
-    assert!(
-        cpu_y > 0.0 && gpu_y > 0.0,
-        "both sides must have traced light: cpu {cpu_y}, gpu {gpu_y}"
-    );
-}
+// The warm-up test and the escaped-energy diagnostic.
+mod warm;

@@ -1,33 +1,53 @@
 //! The job executor: one thread renders the queued durable jobs one at a time on this
 //! server's own render lane (`serve --render`).
 //!
-//! A job is traced in slices of a few million pixel-samples, summing the slices (sample
-//! ranges are disjoint and additive, so the picture is the same as a one-shot trace of the
-//! whole range). Between slices the executor reports progress and looks at the cancel flag,
-//! so a cancelled job stops within one slice. The finished sum is tone-mapped and encoded
-//! exactly as the desktop's own still export does it (`tonemap_accumulation`, then
-//! `encode_png_with_icc` for the job's color space), so a server-rendered job and a local
-//! export of the same scene are the same picture.
+//! The picture itself is `render` (the slice loop and its checkpoints); this module is the
+//! loop around it: claim a job while the render lane is on, render it, record how it ended.
 //!
 //! The executor never trusts the world to have stayed as the submission left it: the job
-//! file is re-read and re-validated, and an HDR map that left the asset cache since the
-//! submission fails the job with a sentence instead of lighting it with the studio rig.
+//! file is re-read and re-validated, and the job's HDR map is the one the job itself owns (see
+//! the store's module docs); a map that is nowhere any more fails the job with a sentence
+//! instead of lighting it with the studio rig.
+//!
+//! # The lane
+//!
+//! A job is claimed only while the render lane is on, and that is asked under the store's lock
+//! ([`JobStore::claim_next_while`]), so no job starts after the lane was switched off and the
+//! switch-off has returned (`run_tests::no_job_is_claimed_while_the_lane_is_off`). A job claimed
+//! in the instant before is put back in the queue, not rendered
+//! (`run_tests::a_job_claimed_just_before_the_lane_went_off_is_requeued_not_rendered`).
+//!
+//! # A stop ends a slice, not a job
+//!
+//! When the executor is told to stop (a shutdown) the job in hand ends at its next slice
+//! boundary: its sum so far is saved and it goes back to the queue ([`Outcome::Interrupted`]),
+//! so the next start goes on from there instead of from sample 0
+//! (`run_tests::a_stop_puts_the_running_job_back_in_the_queue_with_its_progress`).
+//!
+//! # A panic ends a job, not the executor
+//!
+//! Everything a job does on the executor thread -- reading the job file, building the stone
+//! and the tray from the peer's planes, tracing, encoding, writing the result and telling the
+//! observer -- runs under one `catch_unwind` per job. A panic fails that job with a plain
+//! sentence, is logged, and the loop goes on with the next job; the job never stays `Running`
+//! (`run_tests::a_panicking_render_fails_that_job_and_the_executor_goes_on`).
 
-use super::store::{JobStore, unix_now};
-use crate::{
-    assets::{self, AssetCache},
-    render_core,
+use super::{
+    render::{
+        Checkpoints, Hooks, Interruption, Outcome, RenderLane, SAVE_EVERY_SLICES, render_job,
+        resolve_hdr,
+    },
+    store::{Checkpoint, JobStore, RenderIdentity, unix_now},
 };
+use crate::assets::{self, AssetCache};
 use glam::Vec3;
-use pleochroma::{
-    color::ColorSpace,
-    render_setup::encode_png_with_icc,
-    renderer::{gpu_backend::GpuBackend, tonemap::tonemap_accumulation},
-};
-use pleochroma_net::scene::HdrEnvironment;
-use pleochroma_render_jobs::{JobColorSpace, JobKind, RenderJobFile};
+use pleochroma::renderer::env_map::EnvironmentMap;
+use pleochroma_net::messages::{JobId, JobPhase, content_hash, job_id_hex};
+use pleochroma_render_jobs::{RenderJobFile, codec::ReadNotes};
 use std::{
-    panic::AssertUnwindSafe,
+    collections::BTreeSet,
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -35,387 +55,309 @@ use std::{
     time::Duration,
 };
 
-/// How long the executor waits for work before it does its housekeeping.
-const HOUSEKEEPING: Duration = Duration::from_secs(30);
-/// Pixel-samples per slice: a few seconds of work on a slow machine.
-const SLICE_PIXEL_SAMPLES: u64 = 4_000_000;
-/// The most samples per pixel in one slice.
-const MAX_SLICE_SAMPLES: u64 = 64;
+/// How long the executor waits for work before it does its housekeeping, and how often it
+/// looks again at a render lane that is off.
+const TICK: Duration = Duration::from_secs(1);
+/// How often a stopping executor tries to save an ending whose write failed.
+const SHUTDOWN_ATTEMPTS: u32 = 3;
+/// What a job that panicked says.
+const PANIC_NOTE: &str = "The server hit an internal error while rendering this job, so the job stopped. Submit it again.";
 
-/// The render lane the executor traces on.
-#[derive(Clone)]
-pub struct RenderLane {
-    /// The process's GPU backend (disabled when the server renders on the CPU only).
-    pub gpu: Arc<GpuBackend>,
-    /// CPU tracer threads (`0` = all cores).
-    pub threads: usize,
-    /// Small-kernel GPU intent, independent of spectral adapter admission.
-    pub prefer_gpu: bool,
-}
-
-/// How one job ended.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// Finished: the PNG.
-    Done(Vec<u8>),
-    /// The owner cancelled it.
-    Cancelled,
-    /// It failed; the sentence says why.
-    Failed(String),
-}
-
-/// Samples per pixel traced per slice for a picture of `width` x `height`.
-fn slice_samples(width: u32, height: u32) -> u32 {
-    let pixels = (u64::from(width) * u64::from(height)).max(1);
-    u32::try_from((SLICE_PIXEL_SAMPLES / pixels).clamp(1, MAX_SLICE_SAMPLES)).unwrap_or(1)
-}
-
-const fn color_space(wire: JobColorSpace) -> ColorSpace {
-    match wire {
-        JobColorSpace::Srgb => ColorSpace::Srgb,
-        JobColorSpace::DisplayP3 => ColorSpace::DisplayP3,
-        JobColorSpace::Rec2020 => ColorSpace::Rec2020,
-    }
-}
-
-/// The decoded map a job's scene names, from the registry or decoded from the asset cache.
-fn resolve_hdr(
-    cache: Option<&AssetCache>,
-    environment: &HdrEnvironment,
-) -> Result<Arc<pleochroma::renderer::env_map::EnvironmentMap>, String> {
-    if let Some(map) = assets::lookup(&environment.content_hash) {
-        return Ok(map);
-    }
-    let bytes = cache
-        .and_then(|cache| cache.get(&environment.content_hash))
-        .ok_or_else(|| {
-            "The HDR map this job was lit with is no longer on the server; submit the job again."
-                .to_owned()
-        })?;
-    assets::decode_and_register(environment, &bytes)
-}
-
-/// Renders `job` to a PNG. `progress` receives the samples per pixel traced so far.
-pub fn render_job(
-    job: &RenderJobFile,
-    lane: &RenderLane,
-    cache: Option<&AssetCache>,
-    cancel: &AtomicBool,
-    progress: &dyn Fn(u32),
-) -> Outcome {
-    let JobKind::Still(still) = &job.kind else {
-        return Outcome::Failed("This server renders still pictures only.".to_owned());
-    };
-    let mut scene = job.scene.clone();
-    scene.engine = job.engine;
-    // The file's color zones ride beside the scene; put them on the material.
-    if scene.material.zoning.is_none() {
-        scene.material.zoning.clone_from(&job.zoning);
-    }
-    if scene.engine.is_ray()
-        && let Err(note) = crate::validate::validate_request(&scene, 0, still.samples_per_pixel)
-    {
-        return Outcome::Failed(note);
-    }
-    // Validated when the job was submitted: the picture is traced from the posed scene.
-    render_core::pose::apply_pose(&mut scene);
-    let scene = &scene;
-    // Held for the whole render: the tracer finds the decoded map in the registry.
-    let _pin = match scene.hdr() {
-        None => None,
-        Some(environment) => match resolve_hdr(cache, environment) {
-            Ok(map) => Some(map),
-            Err(note) => return Outcome::Failed(note),
-        },
-    };
-    // The stone shadow and the tray reflection are resolved once and held for every slice: a
-    // job is a finished picture. A shadow or mirror that cannot be built fails the job with
-    // the reason.
-    let tray = match assets::resolve_tray(scene, None, cancel) {
-        Ok(tray) => tray,
-        Err(assets::TrayStop::Cancelled) => return Outcome::Cancelled,
-        Err(assets::TrayStop::Refused(note)) => return Outcome::Failed(note.to_owned()),
-    };
-    let (width, height) = (scene.width, scene.height);
-    let mut sum = vec![Vec3::ZERO; width as usize * height as usize];
-    let step = slice_samples(width, height);
-    let mut done = 0_u32;
-    while done < still.samples_per_pixel {
-        if cancel.load(Ordering::Acquire) {
-            return Outcome::Cancelled;
-        }
-        let count = step.min(still.samples_per_pixel - done);
-        let traced = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            if scene.engine.is_ray() {
-                let mut out = vec![Vec3::ZERO; width as usize * height as usize];
-                return render_core::whitted::trace(
-                    scene,
-                    tray.view(),
-                    done,
-                    count,
-                    lane.threads,
-                    lane.prefer_gpu,
-                    cancel,
-                    &mut out,
-                )
-                .then_some(out);
-            }
-            render_core::trace_samples_with_gpu_cancellable(
-                &lane.gpu,
-                scene,
-                (done, count),
-                lane.threads,
-                cancel,
-                tray.view(),
-            )
-        }));
-        match traced {
-            Err(_) => {
-                return Outcome::Failed("Internal error while tracing this job.".to_owned());
-            }
-            Ok(None) if !scene.engine.is_ray() || cancel.load(Ordering::Acquire) => {
-                return Outcome::Cancelled;
-            }
-            Ok(None) => {
-                return Outcome::Failed(
-                    "The renderer could not trace this job's complete sample range.".to_owned(),
-                );
-            }
-            Ok(Some(part)) => {
-                for (total, piece) in sum.iter_mut().zip(&part) {
-                    *total += *piece;
-                }
-            }
-        }
-        done += count;
-        progress(done);
-    }
-    let space = color_space(still.color_space);
-    let rgba = tonemap_accumulation(width, height, still.samples_per_pixel, &sum, space);
-    match encode_png_with_icc(&rgba, width, height, space) {
-        Ok(png) => Outcome::Done(png),
-        Err(error) => Outcome::Failed(format!("The picture could not be encoded: {error}")),
-    }
-}
-
-/// Renders one claimed job and records how it ended.
-fn run_one(
+/// The decoded map of job `id`'s scene, held by the caller for the whole render (the tracer
+/// finds it in the registry), or `None` for a scene without an HDR map.
+///
+/// The job's own copy of the map comes first (see the store's module docs): the asset cache
+/// may have evicted its copy while the job waited. A job stored before jobs kept their maps
+/// has no copy and falls back to the cache.
+fn pin_hdr(
     store: &JobStore,
-    lane: &RenderLane,
     cache: Option<&AssetCache>,
-    id: &pleochroma_net::messages::JobId,
+    id: &JobId,
+    job: &RenderJobFile,
+) -> Result<Option<Arc<EnvironmentMap>>, String> {
+    let Some(environment) = job.scene.hdr() else {
+        return Ok(None);
+    };
+    match assets::resolve(environment, || {
+        let bytes = store.load_asset(id)?;
+        (content_hash(&bytes) == environment.content_hash).then_some(bytes)
+    }) {
+        Ok(assets::Resolved::Ready(map)) => return Ok(Some(map)),
+        Ok(assets::Resolved::Missing) => {}
+        Err(note) => return Err(note),
+    }
+    // Missing: no copy of its own, or one whose bytes are not the scene's hash.
+    if store.load_asset(id).is_some() {
+        return Err(
+            "The HDR map stored with this job is damaged; submit the job again.".to_owned(),
+        );
+    }
+    resolve_hdr(cache, environment).map(Some)
+}
+
+/// A job's checkpoints in the store.
+struct StoreCheckpoints<'a> {
+    store: &'a JobStore,
+    id: JobId,
+    /// What the job renders from: a saved sum is gone on from only for these.
+    inputs: RenderIdentity,
+}
+
+impl Checkpoints for StoreCheckpoints<'_> {
+    fn load(&self, size: (u32, u32), samples_total: u32) -> io::Result<Option<Checkpoint>> {
+        self.store
+            .load_checkpoint(&self.id, &self.inputs, size, samples_total)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    "jobs: could not read the checkpoint of job {}: {error}",
+                    job_id_hex(&self.id)
+                );
+            })
+    }
+
+    fn save(
+        &self,
+        size: (u32, u32),
+        done: u32,
+        sum: &[Vec3],
+        lost: &BTreeSet<u32>,
+    ) -> io::Result<()> {
+        self.store
+            .save_checkpoint_losses(&self.id, done, lost)
+            .and_then(|()| {
+                self.store
+                    .save_checkpoint(&self.id, &self.inputs, size, done, sum)
+            })
+            .inspect_err(|error| {
+                tracing::warn!(
+                    "jobs: could not save the checkpoint of job {}: {error}",
+                    job_id_hex(&self.id)
+                );
+            })
+    }
+}
+
+/// What renders one claimed job: the job's id, its file and what the render asks of its
+/// caller. The executor's seam; [`run`] passes the real renderer.
+type Render<'a> = &'a dyn Fn(&JobId, &RenderJobFile, &Hooks<'_>) -> Outcome;
+
+/// The job file of `id` as it renders, what reading it switched off and what a checkpoint of it
+/// belongs to.
+fn prepare(
+    store: &JobStore,
+    id: &JobId,
+) -> Result<(RenderJobFile, ReadNotes, RenderIdentity), String> {
+    let (job, read) = store.load_job(id)?;
+    let inputs = RenderIdentity::of(&job)
+        .map_err(|error| format!("the job could not be identified: {error}"))?;
+    Ok((job, read, inputs))
+}
+
+/// Reads, renders and records one claimed job, and tells the observer that it started; `true`
+/// when its checkpoint cannot be used now, so the executor waits before it takes a job again.
+/// May panic; [`run_one`] guards it.
+fn execute(
+    store: &JobStore,
+    id: &JobId,
     cancel: &AtomicBool,
-    on_change: &dyn Fn(&pleochroma_net::messages::JobId),
-) {
+    stop: &AtomicBool,
+    on_change: &dyn Fn(&JobId),
+    render: Render<'_>,
+) -> bool {
+    let prepared = prepare(store, id);
+    // Settled before the observer is told, so nobody reads the progress of a discarded sum.
+    let blocked = prepared
+        .as_ref()
+        .ok()
+        .and_then(|(_, _, inputs)| store.settle_checkpoint(id, inputs));
     // The job is running now (the store marked it when it handed it over).
-    on_change(id);
-    let job = match store.load_job(id) {
-        Ok(job) => job,
+    notify(on_change, id);
+    let (job, read, inputs) = match prepared {
+        Ok(prepared) => prepared,
         Err(note) => {
             store.finish_failed(id, &note, unix_now());
-            on_change(id);
-            return;
+            return false;
         }
     };
-    let outcome = render_job(&job, lane, cache, cancel, &|done| {
-        store.set_progress(id, done);
-    });
+    if let Some(how) = blocked {
+        store.finish_interrupted(id, how);
+        return true;
+    }
+    let checkpoints = StoreCheckpoints {
+        store,
+        id: *id,
+        inputs,
+    };
+    let progress = |done| store.set_progress(id, done);
+    let hooks = Hooks {
+        cancel,
+        stop,
+        progress: &progress,
+        checkpoints: &checkpoints,
+        save_every: SAVE_EVERY_SLICES,
+    };
+    let outcome = render(id, &job, &hooks);
     let now = unix_now();
     match outcome {
-        Outcome::Done(png) => {
-            if let Err(error) = store.finish_done(id, &png, now) {
-                store.finish_failed(id, &format!("{error:?}"), now);
+        // An `Ok` picture is kept, also when its ending still has to be saved: only an error,
+        // which means nothing was published, fails the job.
+        Outcome::Done(png, note) => {
+            let note = with_tray_note(note, read);
+            if let Err(error) = store.finish_done(id, &png, note, now) {
+                store.finish_failed(id, &error.to_string(), now);
             }
         }
         Outcome::Cancelled => store.finish_cancelled(id, now),
+        Outcome::Interrupted(how) => {
+            store.finish_interrupted(id, how);
+            return matches!(how, Interruption::Unreadable | Interruption::LaterFormat);
+        }
         Outcome::Failed(note) => store.finish_failed(id, &note, now),
     }
-    on_change(id);
+    false
+}
+
+/// `note`, followed by the sentence for a stored tray option the picture was rendered
+/// without: the owner reads it with the finished job.
+fn with_tray_note(note: String, read: ReadNotes) -> String {
+    let options = match (read.shadow_dropped, read.reflection_dropped) {
+        (true, true) => {
+            "Stone Shadow and Tray Reflection were switched off: the Grading tray does not take them."
+        }
+        (true, false) => "Stone Shadow was switched off: the Grading tray does not take it.",
+        (false, true) => "Tray Reflection was switched off: the Grading tray does not take it.",
+        (false, false) => return note,
+    };
+    if note.is_empty() {
+        options.to_owned()
+    } else {
+        format!("{note} {options}")
+    }
+}
+
+/// Tells the observer about job `id`; a panic of the observer is logged and goes no further.
+fn notify(on_change: &dyn Fn(&JobId), id: &JobId) {
+    if catch_unwind(AssertUnwindSafe(|| on_change(id))).is_err() {
+        tracing::error!(
+            "jobs: the job observer panicked on job {}; the executor goes on",
+            job_id_hex(id)
+        );
+    }
+}
+
+/// Renders one claimed job and records how it ended, whatever happens on the way; the answer
+/// of [`execute`].
+fn run_one(
+    store: &JobStore,
+    id: &JobId,
+    flags: (&AtomicBool, &AtomicBool),
+    on_change: &dyn Fn(&JobId),
+    render: Render<'_>,
+) -> bool {
+    let ended = catch_unwind(AssertUnwindSafe(|| {
+        execute(store, id, flags.0, flags.1, on_change, render)
+    }));
+    if ended.is_err() {
+        tracing::error!(
+            "jobs: rendering job {} panicked; the job is failed and the executor goes on",
+            job_id_hex(id)
+        );
+        let still_running = store
+            .describe(id)
+            .is_some_and(|(_, info)| info.phase == JobPhase::Running);
+        if still_running {
+            store.finish_failed(id, PANIC_NOTE, unix_now());
+        }
+    }
+    notify(on_change, id);
+    ended.unwrap_or(false)
 }
 
 /// Runs the executor until `stop` is raised. Blocks; the service runs it on a thread.
 ///
-/// `on_change` is called with a job's id when it starts running and again when it ends, however
-/// it ends (the service tells its observer and drops the cached job list).
+/// `lane` answers the render lane the executor may use now, `None` while the computer's own
+/// lane is switched off (then no job is taken). `on_change` is called with a job's id when it
+/// starts running and again when it ends, however it ends (the service tells its observer and
+/// drops the cached job list).
 pub fn run(
     store: &JobStore,
-    lane: &RenderLane,
+    lane: &dyn Fn() -> Option<RenderLane>,
     cache: Option<&AssetCache>,
     stop: &AtomicBool,
-    on_change: &dyn Fn(&pleochroma_net::messages::JobId),
+    on_change: &dyn Fn(&JobId),
+) {
+    let lane_on = || lane().is_some();
+    run_with(store, stop, on_change, &lane_on, &|id, job, hooks| {
+        let Some(lane) = lane() else {
+            // The lane went off after the claim: the job goes back, it is not rendered.
+            return Outcome::Interrupted(Interruption::NotStarted);
+        };
+        // Held until the render ends: the tracer finds the map in the registry.
+        let _pin = match pin_hdr(store, cache, id, job) {
+            Ok(pin) => pin,
+            Err(note) => return Outcome::Failed(note),
+        };
+        render_job(job, &lane, cache, hooks)
+    });
+}
+
+/// Retries the endings and removals that failed, and tells the observer about the jobs that
+/// ended now.
+fn settle(store: &JobStore, on_change: &dyn Fn(&JobId)) {
+    for id in store.retry_unsaved() {
+        notify(on_change, &id);
+    }
+    store.retry_cleanup();
+}
+
+/// [`run`] with the lane's state and the renderer passed in.
+fn run_with(
+    store: &JobStore,
+    stop: &AtomicBool,
+    on_change: &dyn Fn(&JobId),
+    lane_on: &dyn Fn() -> bool,
+    render: Render<'_>,
 ) {
     while !stop.load(Ordering::Acquire) {
-        if let Some(claim) = store.claim_next(stop, HOUSEKEEPING) {
-            run_one(store, lane, cache, &claim.id, &claim.cancel, on_change);
+        settle(store, on_change);
+        if let Some(claim) = store.claim_next_while(stop, TICK, lane_on) {
+            // The lane may have gone off between the claim and now: nothing starts then.
+            if lane_on() {
+                let unreadable = run_one(
+                    store,
+                    &claim.id,
+                    (claim.cancel.as_ref(), stop),
+                    on_change,
+                    render,
+                );
+                // The job waits again; claiming it at once would only spin.
+                if unreadable && !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(TICK);
+                }
+            } else {
+                store.finish_interrupted(&claim.id, Interruption::NotStarted);
+                notify(on_change, &claim.id);
+            }
         } else {
             let removed = store.purge_expired(unix_now());
             if removed > 0 {
                 tracing::info!("jobs: deleted {removed} expired job(s)");
             }
+            assets::release_idle_maps();
         }
+    }
+    for _ in 0..SHUTDOWN_ATTEMPTS {
+        settle(store, on_change);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{materials::GemMaterial, raytracer::LightingPreset},
-    };
-    use pleochroma_net::{SceneState, scene::SceneEnvironment};
-    use pleochroma_render_jobs::{ComputeChoice, StillJob, TransferChoice};
-
-    fn scene() -> SceneState {
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width: 16,
-            height: 16,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material: GemMaterial::diamond(),
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: pleochroma_net::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
-    }
-
-    fn job(samples: u32, space: JobColorSpace) -> RenderJobFile {
-        RenderJobFile {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            format: 1,
-            token: "00".repeat(16),
-            label: "test".to_owned(),
-            created_at: 0,
-            design: pleochroma_render_jobs::job::DesignInfo::default(),
-            scene: scene(),
-            scene_backdrop_model: pleochroma_render_jobs::job::BACKDROP_MODEL_TRAY,
-            hdr: None,
-            compute: pleochroma_render_jobs::job::JobCompute {
-                target: ComputeChoice::Local,
-                transfer: TransferChoice::FinalPicture,
-                contribute_local: false,
-            },
-            output: "x.png".to_owned(),
-            kind: JobKind::Still(StillJob {
-                samples_per_pixel: samples,
-                color_space: space,
-                preset_label: String::new(),
-                accel: pleochroma::renderer::accel::RenderAccel::default(),
-            }),
-            optical_diagnostics: None,
-            zoning: None,
-        }
-    }
-
-    fn lane() -> RenderLane {
-        RenderLane {
-            prefer_gpu: false,
-            gpu: Arc::new(GpuBackend::disabled()),
-            threads: 2,
-        }
-    }
-
-    #[test]
-    fn a_job_renders_the_same_png_as_a_one_shot_trace() {
-        let job = job(5, JobColorSpace::Srgb);
-        let cancel = AtomicBool::new(false);
-        let steps = std::sync::Mutex::new(Vec::new());
-        let Outcome::Done(png) = render_job(&job, &lane(), None, &cancel, &|done| {
-            steps.lock().unwrap().push(done);
-        }) else {
-            panic!("the job renders");
-        };
-        // 16 x 16 pixels: one slice covers every sample.
-        assert_eq!(steps.into_inner().unwrap(), vec![5]);
-        // The PNG is the tone-mapped one-shot trace of the same range.
-        let sums =
-            render_core::trace_samples_with_gpu(&GpuBackend::disabled(), &job.scene, 0, 5, 2);
-        let rgba = tonemap_accumulation(16, 16, 5, &sums, ColorSpace::Srgb);
-        assert_eq!(
-            png,
-            encode_png_with_icc(&rgba, 16, 16, ColorSpace::Srgb).unwrap()
-        );
-        let decoded = image::load_from_memory(&png).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (16, 16));
-    }
-
-    #[test]
-    fn a_ray_job_uses_the_authoritative_job_engine_instead_of_the_scene_copy() {
-        let mut job = job(4, JobColorSpace::Srgb);
-        job.engine.engine = pleochroma::renderer::engine::RenderEngine::RayTraced;
-        job.engine.ray.aa_taps = 4;
-        job.format = 2;
-        // The scene copy keeps its default engine; the job's engine is the one that counts.
-        let cancel = AtomicBool::new(false);
-        let Outcome::Done(png) = render_job(&job, &lane(), None, &cancel, &|_| {}) else {
-            panic!("the Ray-Traced job renders");
-        };
-        let mut scene = job.scene.clone();
-        scene.engine = job.engine;
-        let sums = render_core::trace_samples(&scene, 0, 4, 1);
-        let rgba = tonemap_accumulation(16, 16, 4, &sums, ColorSpace::Srgb);
-        assert_eq!(
-            png,
-            encode_png_with_icc(&rgba, 16, 16, ColorSpace::Srgb).unwrap()
-        );
-    }
-
-    #[test]
-    fn a_cancelled_job_stops_before_tracing() {
-        let cancel = AtomicBool::new(true);
-        assert_eq!(
-            render_job(
-                &job(4, JobColorSpace::Srgb),
-                &lane(),
-                None,
-                &cancel,
-                &|_| {}
-            ),
-            Outcome::Cancelled
-        );
-    }
-
-    #[test]
-    fn a_job_whose_map_left_the_cache_fails_with_a_sentence_never_a_studio_picture() {
-        let mut job = job(2, JobColorSpace::Srgb);
-        job.scene.environment = SceneEnvironment::Hdr(HdrEnvironment {
-            content_hash: [0xCC; 32],
-            width: 8,
-            height: 4,
-        });
-        let cancel = AtomicBool::new(false);
-        let Outcome::Failed(note) = render_job(&job, &lane(), None, &cancel, &|_| {}) else {
-            panic!("a missing map fails the job");
-        };
-        assert!(note.contains("no longer on the server"), "{note}");
-    }
-
-    #[test]
-    fn slices_cover_small_pictures_in_one_step_and_large_ones_in_single_samples() {
-        assert_eq!(slice_samples(16, 16), 64);
-        assert_eq!(slice_samples(2000, 2000), 1);
-        assert_eq!(slice_samples(1000, 1000), 4);
-        assert_eq!(slice_samples(4096, 4096), 1);
-    }
-}
+mod checkpoint_tests;
+#[cfg(test)]
+mod commit_tests;
+#[cfg(test)]
+mod lost_light_tests;
+#[cfg(test)]
+mod resume_tests;
+#[cfg(test)]
+mod tests;

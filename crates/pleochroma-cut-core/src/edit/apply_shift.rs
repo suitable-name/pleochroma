@@ -1,7 +1,7 @@
 //! Renumbering of the position-keyed side maps ([`Design::cheater_offsets_deg`] and
 //! [`Design::tier_notes`]) when a tier is inserted, removed or moved.
 //!
-//! Split from `apply.rs` so that file stays focused on the edits themselves. The renumbering
+//! Kept beside `apply.rs` so that file stays focused on the edits themselves. The renumbering
 //! itself is written once, over any `BTreeMap<usize, T>`, and each map gets a thin method.
 
 use crate::design::Design;

@@ -1,11 +1,6 @@
 //! The Solid viewport: picking facets, the drag handles, Slice, the Diagram view and the Cut
 //! slider.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "a tutorial is its step text; splitting it would only scatter the wording"
-)]
-
 use super::{
     VIEWPORT, VIEWPORT_TABLE, angle_moved, check, depth_moved, event, index_moved, ray_traced_view,
     rich_untouched,
@@ -35,6 +30,10 @@ pub fn guides() -> Vec<Guide> {
 const START_TIERS: usize = 4;
 
 fn solid_picking() -> Guide {
+    solid_picking_late(solid_picking_early())
+}
+
+fn solid_picking_early() -> Guide {
     Guide::new(
         "viewing-solid-picking",
         "Picking Facets in the Solid View",
@@ -48,7 +47,7 @@ fn solid_picking() -> Guide {
             "The Solid view shows your design as a flat-shaded stone you can point at.",
         )
         .actions([
-            "Choose Solid, Path-Traced, Ray-Traced or Diagram. Solid can stay selected together with either tracer.",
+            "Choose [[Solid]], [[Path-Traced]], [[Ray-Traced]] or [[Diagram]]. Solid can stay selected together with either tracer.",
             "In every 3D view, drag to turn the stone and scroll to zoom.",
         ])
         .why("The Solid view is quick and independent of the light tracer, so it can follow almost every edit.")
@@ -62,7 +61,7 @@ fn solid_picking() -> Guide {
         )
         .actions([
             "Move the pointer over the stone.",
-            "A small panel in the lower-left corner names the tier, its angle, its index, its block (Crown, Pavilion or Girdle) and its margin over the critical angle.",
+            "A small panel in the lower-left corner names the tier, its angle, its index, its block (crown, pavilion or girdle) and its margin over the critical angle.",
         ])
         .why("A positive margin means the facet stays clear of the critical angle for the design's refractive index.")
         .highlight("solid_viewport")
@@ -74,7 +73,7 @@ fn solid_picking() -> Guide {
             "Clicking a facet selects the tier it belongs to.",
         )
         .actions(["Click one of the facets in the ring around the table."])
-        .check("The tier's row is highlighted in the tier list and every facet of that tier is tinted on the stone.")
+        .check("The tier's row is highlighted in the tier table and every facet of that tier is tinted on the stone.")
         .why("You picked one facet, but a tier is a whole ring of them, so the whole ring is selected.")
         .goal(event(FACET_PICKED), "A click on a facet")
         .highlight("solid_viewport")
@@ -85,10 +84,10 @@ fn solid_picking() -> Guide {
             "Pick in another view",
             "Picking works in every view that shows the stone, not only in Solid.",
         )
-        .actions(["Keep Solid selected and click Path-Traced above the stone."])
+        .actions(["Keep Solid selected and click [[Path-Traced]] above the stone."])
         .check("Solid and Path-Traced are both lit, and facet edges are drawn over the traced picture.")
         .why("Selecting Solid with a tracer shows which facet boundary belongs to each highlight. Ray-Traced can be combined with Solid too.")
-        .goal(Goal::ViewMode(2), "Solid with Path-Traced")
+        .goal(Goal::ViewMode(2), "Solid and Path-Traced")
         .highlight("view_modes")
         .allow(VIEWPORT),
     )
@@ -98,17 +97,21 @@ fn solid_picking() -> Guide {
             "Selecting another tier moves the tint to its facets.",
         )
         .actions(["Click a facet that belongs to a different tier."])
-        .check("A different row is highlighted in the tier list.")
+        .check("A different row is highlighted in the tier table.")
         .goal(event(FACET_PICKED), "A click on a facet")
         .highlight("solid_viewport")
         .allow(VIEWPORT),
     )
+}
+
+fn solid_picking_late(guide: Guide) -> Guide {
+    guide
     .step(
         GuideStep::new(
             "Pick from the list instead",
             "Picking also works the other way round: choose the tier first and see where it is.",
         )
-        .actions(["Click a row in the tier list."])
+        .actions(["Click the row of a tier that is not selected in the tier table."])
         .check("The facets of that tier are tinted on the stone.")
         .why("This is the quickest way to find out which facets a row stands for.")
         .goal(event(TIER_SELECTED), "A tier picked in the list")
@@ -120,9 +123,9 @@ fn solid_picking() -> Guide {
             "A Ray-Traced picture",
             "Ray-Traced gives a quick, noise-free picture of the same solved stone.",
         )
-        .actions(["Click Ray-Traced above the stone."])
+        .actions(["Click [[Ray-Traced]] above the stone."])
         .check("Ray-Traced is lit, alone or with Solid still chosen, and the picture shows the stone without waiting for noisy samples to converge.")
-        .why("This is an approximation: one refractive index and averaged color, approximate frost and a bounce limit. It leaves out polarization, doubling, haze, zoning and edge rounding. Metrics and tilt curves keep their own analytic tracer.")
+        .why("This is an approximation: one refractive index and averaged color, approximate frost and a bounce limit. It leaves out polarization, doubling, haze and edge rounding. Metrics and tilt curves keep their own analytic tracer.")
         .goal(ray_traced_view(), "The Ray-Traced view")
         .perform(Perform::ViewMode(4))
         .highlight("view_modes")
@@ -139,6 +142,10 @@ fn solid_picking() -> Guide {
 }
 
 fn drag_handles() -> Guide {
+    drag_handles_late(drag_handles_early())
+}
+
+fn drag_handles_early() -> Guide {
     Guide::new(
         "viewing-drag-handles",
         "Drag Handles",
@@ -166,10 +173,10 @@ fn drag_handles() -> Guide {
             "A tilts the tier: steeper one way, shallower the other.",
         )
         .actions([
-            "Press on A, the cyan circle, and drag it along its line.",
+            "Press on handle A, the cyan circle, and drag it along its line.",
             "Watch the line under the toolbar: it names the tier and its new angle while you drag.",
         ])
-        .check("The tier list shows a new angle for the tier.")
+        .check("The tier table shows a new angle for the tier.")
         .why("The angle stays on its own side of zero, so a crown tier stops at 0 degrees instead of turning into a pavilion tier.")
         .goal(check("a tier is at another angle", angle_moved), "A tier at a new angle")
         .highlight("solid_viewport")
@@ -180,7 +187,7 @@ fn drag_handles() -> Guide {
             "One drag, one undo",
             "However long you dragged, the whole gesture is a single step in the undo history.",
         )
-        .actions(["Press Ctrl+Z, or click Undo."])
+        .actions(["Press Ctrl+Z, or click [[Undo]]."])
         .check("The tier is back at the angle it had before you pressed.")
         .goal(check("the stone is as it started", rich_untouched), "The starting angles back")
         .highlight("solid_viewport")
@@ -192,22 +199,26 @@ fn drag_handles() -> Guide {
             "D moves the tier in or out along its own normal, which changes its depth.",
         )
         .actions([
-            "Press on D, the blue square, and drag it along its line.",
+            "Press on handle D, the blue square, and drag it along its line.",
             "Let go, and read the toast under the picture.",
         ])
-        .check("The tier list shows a new depth (mast) for the tier.")
-        .why("Dragging D pins the tier to the mast you drop it on, replacing whatever it met before. Undo brings that back.")
+        .check("The tier table shows a new depth (mast) for the tier.")
+        .why("Dragging D pins the tier to the mast you drop it on, replacing whatever it met before. Undo brings that back. D is hidden while you look straight at the facet: turn the stone a little and it shows again.")
         .goal(check("a tier is at another depth", depth_moved), "A tier at a new depth")
         .highlight("solid_viewport")
         .allow(VIEWPORT),
     )
+}
+
+fn drag_handles_late(guide: Guide) -> Guide {
+    guide
     .step(
         GuideStep::new(
             "Turn the tier with the index handle",
             "The index handle, marked I, turns the tier round the index wheel, a whole number of teeth at a time.",
         )
         .actions([
-            "Press on I, the amber diamond, and drag it a few teeth round.",
+            "Press on handle I, the amber diamond, and drag it a few teeth round.",
             "The line under the toolbar counts the teeth.",
         ])
         .check("The tier's facets sit at new index positions.")
@@ -222,7 +233,7 @@ fn drag_handles() -> Guide {
             "By default an angle snaps to 0.1 degrees and a depth to 0.01. Snap turns that off, and a free angle still holds to 0.01 degrees.",
         )
         .actions([
-            "Click Snap in the toolbar above the picture. In a narrow view it is in the Show menu under the view pills: click Show, then Snap.",
+            "Click [[Snap]] in the toolbar above the picture. In a narrow view it is in the toolbar's Show menu: click [[Show]], then [[Snap]].",
             "Hold Shift while you drag A or D to move in fine steps instead (0.01 degrees and 0.001).",
         ])
         .check("Snap is no longer lit.")
@@ -236,7 +247,7 @@ fn drag_handles() -> Guide {
             "Switch snapping back on",
             "Free dragging is for fine work; coarse snapping is easier for everything else.",
         )
-        .actions(["Click Snap again, in the toolbar or in the Show menu."])
+        .actions(["Click [[Snap]] again, in the toolbar or in the Show menu of the toolbar."])
         .check("Snap is lit.")
         .goal(event(SNAP_TOGGLED), "Snap clicked")
         .highlight("snap_pill")
@@ -257,6 +268,10 @@ fn drag_handles() -> Guide {
 }
 
 fn slice() -> Guide {
+    slice_late(slice_early())
+}
+
+fn slice_early() -> Guide {
     Guide::new(
         "viewing-slice",
         "Slice: Cut a Facet with the Mouse",
@@ -270,8 +285,8 @@ fn slice() -> Guide {
             "Slice starts a new tier by drawing on the stone instead of typing an angle and an index.",
         )
         .actions([
-            "Make sure the Solid layer is on in the mode segment above the picture (Solid, or Solid together with a tracer).",
-            "Click Slice in the toolbar above the picture (or press S with the stone in focus). In a narrow view it is in the Show menu under the view pills: click Show, then Slice.",
+            "Make sure the Solid button is lit among the view buttons at the top left of the picture ([[Solid]] alone, or [[Solid]] together with a tracer).",
+            "Click [[Slice]] in the toolbar above the picture (or press S with the stone in focus). In a narrow view it is in the toolbar's Show menu: click [[Show]], then [[Slice]].",
         ])
         .check("Slice is lit and the line under the toolbar says what to do.")
         .why("While Slice is on, a left drag draws a line instead of turning the stone. Slice needs the 3D stone, so it is not offered in the Diagram view.")
@@ -288,23 +303,9 @@ fn slice() -> Guide {
             "Press on one side of the stone, drag across its upper part and release.",
             "The part to the right of your drag direction is cut away; three faint ticks mark that side.",
         ])
-        .check("The new tier appears with a green outline and the line under the toolbar gives its angle and index.")
+        .check("The line under the toolbar names the new tier and asks you to drag the depth handle inward: the facet does not touch the stone yet.")
         .why("The plane is snapped to the index wheel and to 0.1 degrees, then placed against the stone. The tier stays provisional: nothing enters the undo history until you keep it.")
         .goal(event(SLICE_DRAWN), "A line drawn on the stone")
-        .highlight("solid_viewport")
-        .allow(VIEWPORT),
-    )
-    .step(
-        GuideStep::new(
-            "Flip the side",
-            "If the cut would take the wrong side, you do not have to draw again.",
-        )
-        .actions([
-            "Click Flip in the strip under the toolbar (or press F).",
-            "Click it again to come back to the first side.",
-        ])
-        .check("The green outline moves to the other side of the stone.")
-        .goal(event(SLICE_FLIPPED), "Flip pressed")
         .highlight("solid_viewport")
         .allow(VIEWPORT),
     )
@@ -325,15 +326,30 @@ fn slice() -> Guide {
     )
     .step(
         GuideStep::new(
+            "Flip the side",
+            "If the cut would take the wrong side, you do not have to draw again.",
+        )
+        .actions(["Click [[Flip]] in the strip under the toolbar (or press F)."])
+        .check("The green outline moves to the other side of the stone.")
+        .why("Click Flip again whenever the cut takes the wrong side.")
+        .goal(event(SLICE_FLIPPED), "Flip pressed")
+        .highlight("solid_viewport")
+        .allow(VIEWPORT),
+    )
+}
+
+fn slice_late(guide: Guide) -> Guide {
+    guide
+    .step(
+        GuideStep::new(
             "Symmetric or single",
             "The Symmetric pill decides how many facets the new tier has.",
         )
         .actions([
-            "Click Symmetric in the strip under the toolbar to turn it off: the cut becomes a single facet.",
-            "Click it again to turn it back on.",
+            "Click [[Symmetric]] in the strip under the toolbar: the cut becomes a single facet.",
         ])
         .check("The Symmetric pill changes between lit and dark.")
-        .why("On, the new tier is cut at every index position the design's symmetry gives it, like any other orbit. Off, it is cut at one position only. The tier keeps its angle and depth when you switch.")
+        .why("Click it again to cut every index position the design's symmetry gives it. Off, it is cut at one position only. The tier keeps its angle and depth when you switch.")
         .goal(event(SLICE_SYMMETRIC_TOGGLED), "Symmetric clicked")
         .highlight("solid_viewport")
         .allow(VIEWPORT),
@@ -343,8 +359,8 @@ fn slice() -> Guide {
             "Keep the facet",
             "Keeping turns the provisional facet into a real tier.",
         )
-        .actions(["Click Keep in the strip under the toolbar (or press Enter)."])
-        .check("A new row appears in the tier list and is selected, and Slice switches off.")
+        .actions(["Click [[Keep]] in the strip under the toolbar (or press Enter)."])
+        .check("A new row appears in the tier table and is selected, and Slice switches off.")
         .why("Keep adds the tier as one undo step. Discard (or Escape) throws it away instead and leaves the design as it was.")
         .goal(Goal::TierCountAtLeast(START_TIERS + 1), "The new tier kept")
         .highlight("solid_viewport")
@@ -355,8 +371,8 @@ fn slice() -> Guide {
             "Undo the new tier",
             "A kept slice is one step in the history.",
         )
-        .actions(["Press Ctrl+Z, or click Undo."])
-        .check("The new row is gone from the tier list.")
+        .actions(["Press Ctrl+Z, or click [[Undo]]."])
+        .check("The new row is gone from the tier table.")
         .goal(
             check("the slice is undone", |ctx| ctx.design.tiers.len() <= START_TIERS),
             "The slice undone",
@@ -386,9 +402,9 @@ fn diagram() -> Guide {
             "Switch to the Diagram",
             "The Diagram draws your design the way a faceting reference diagram does.",
         )
-        .actions(["Click Diagram above the stone."])
+        .actions(["Click [[Diagram]] above the stone."])
         .check("Three flat panels appear: Crown, Pavilion and Profile.")
-        .why("The Diagram does not turn with the camera, and it always shows the finished design: switching to it puts the Cut slider back to Finished.")
+        .why("The Diagram does not turn with the camera, and it always shows the finished design: switching to it puts the Cut To slider back to Finished.")
         .goal(Goal::ViewMode(3), "The Diagram view")
         .highlight("view_modes")
         .allow(VIEWPORT),
@@ -413,7 +429,7 @@ fn diagram() -> Guide {
             "Clicking works as in the Solid view, on the diagram's own layout.",
         )
         .actions(["Click a facet in the Crown panel."])
-        .check("The tier's row is highlighted in the tier list, and its handles A, D and I appear on a panel.")
+        .check("The tier's row is highlighted in the tier table, and its handles A, D and I appear on a panel.")
         .why("The exact facet you click is remembered, so the same facet stays picked when you switch back to the Solid view.")
         .goal(event(FACET_PICKED), "A click on a facet")
         .highlight("solid_viewport")
@@ -425,10 +441,10 @@ fn diagram() -> Guide {
             "The handles work exactly as they do on the stone.",
         )
         .actions([
-            "Press on A and drag it away from the center of the wheel to make the facet steeper, or toward the center to make it shallower.",
+            "Press on handle A and drag it away from the center of the wheel to make the facet steeper, or toward the center to make it shallower.",
             "Hold Shift for fine steps.",
         ])
-        .check("The tier list shows a new angle.")
+        .check("The tier table shows a new angle.")
         .why("D moves the tier in or out and I turns it round the wheel, on the crown and pavilion panels. The Profile panel offers handles only for facets seen exactly side on.")
         .goal(check("a tier is at another angle", angle_moved), "A tier at a new angle")
         .highlight("solid_viewport")
@@ -440,7 +456,7 @@ fn diagram() -> Guide {
             "One panel at a time can fill the whole view.",
         )
         .actions([
-            "Click the Pavilion pill in the toolbar (or double-click a panel).",
+            "Click the [[Pavilion]] pill in the toolbar (or double-click a panel).",
         ])
         .check("The panel fills the view and its pill is lit.")
         .why("Scroll to zoom and drag to pan the diagram; Reset View puts both back.")
@@ -464,19 +480,19 @@ fn diagram() -> Guide {
 fn cut_slider() -> Guide {
     Guide::new(
         "viewing-cut-slider",
-        "The Cut slider",
+        "The Cut To slider",
         "Watch the stone being cut: the rough, the stone after each step and the finished design.",
         GuideCategory::Viewport,
     )
     .starting(StartingState::Template(5))
     .step(
         GuideStep::new(
-            "Find the Cut slider",
-            "The Cut slider shows the stone as it looks after each tier of the cutting steps.",
+            "Find the Cut To slider",
+            "The Cut To slider shows the stone as it looks after each tier of the cutting steps.",
         )
         .actions([
-            "Turn the Solid layer on in the mode segment above the picture: Solid alone, or Solid together with a tracer. A tracer alone hides the slider.",
-            "The slider is at the left end of the toolbar, with a label beside it that reads Finished.",
+            "Turn the Solid layer on among the view buttons at the top left of the picture: [[Solid]] alone, or [[Solid]] together with a tracer. A tracer alone hides the slider.",
+            "The slider is the bar along the bottom edge of the picture, marked CUT TO. The block at its left end reads Finished.",
         ])
         .why("It appears as soon as the design has a tier. The Diagram does not show it, because the Diagram always draws the finished design.")
         .highlight("cut_slider")
@@ -488,7 +504,7 @@ fn cut_slider() -> Guide {
             "All the way to the left is the block before any facet is cut.",
         )
         .actions(["Drag the slider all the way to the left."])
-        .check("The label reads Rough and the stone is the uncut block.")
+        .check("The block at the left reads Rough and the stone is the uncut block.")
         .why("Every position is a whole stone: a step only removes material, so even the rough is a closed solid you can turn and pick.")
         .goal(event(CUT_SLIDER_ROUGH), "The slider at the rough")
         .highlight("cut_slider")
@@ -500,7 +516,7 @@ fn cut_slider() -> Guide {
             "Each step to the right adds one tier.",
         )
         .actions(["Drag the slider one step to the right, then another."])
-        .check("The label names the tier you have just cut and counts the steps, for example After Crown Main (2 of 4).")
+        .check("The block at the left names the tier you have just cut, for example G1. Point at the bar for the full step, for example After G1 (Girdle) (2 of 4).")
         .why("The steps follow the order of the cutting instructions. With a concave tier they follow the order the stone is really cut in.")
         .goal(event(CUT_SLIDER_STEP), "The slider between rough and finished")
         .highlight("cut_slider")
@@ -512,7 +528,7 @@ fn cut_slider() -> Guide {
             "All the way to the right is the whole design.",
         )
         .actions(["Drag the slider all the way to the right."])
-        .check("The label reads Finished.")
+        .check("The block at the left reads Finished.")
         .why("Outside a lesson, the slider's border turns amber whenever it is anywhere but Finished, so you can tell at a glance that you are looking at part of the design. While a lesson highlights the slider, the border is cyan instead.")
         .goal(event(CUT_SLIDER_FINISHED), "The slider at Finished")
         .highlight("cut_slider")

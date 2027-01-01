@@ -4,7 +4,8 @@
 //! [`COORDINATOR_TLS_NAME`](pleochroma_net::tls::COORDINATOR_TLS_NAME) as a DNS name, so
 //! a pairing client verifies it whatever address it dialed. It also lists the current LAN
 //! IPv4 addresses, `localhost`, `127.0.0.1` and any extra names (VPN or DNS) for older clients
-//! and for `join`. [`certificate_names`] decides that list.
+//! and for `join`. [`certificate_names`] decides that list. The extra names have one source, the
+//! settings ([`names`]); a certificate is never built from the one it replaces.
 //!
 //! - [`SwappableCert`] is the `rustls` certificate resolver of the server
 //!   configs; a new certificate replaces the old one without restarting a listener.
@@ -12,7 +13,8 @@
 //!   certificate with the same CA and swaps it in.
 //! - [`migrate_server_certificate`] reissues, on the first start of 0.12.0, a server
 //!   certificate that lacks the fixed name. The CA stays, so paired devices keep working, and
-//!   every name the old certificate listed stays too.
+//!   the operator's names stay too: [`names::configured_extra_names`] takes them from the old
+//!   certificate into the settings once, before the new certificate is built.
 //!
 //! Issuing itself is [`crate::pki::issue_server`]; this module only chooses the names and
 //! moves the result into the running listeners.
@@ -28,13 +30,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod names;
 mod resolver;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_names;
+#[cfg(test)]
+mod tests_pair;
+#[cfg(test)]
+mod tests_refresh;
+#[cfg(test)]
+mod tests_watch;
 pub mod watch;
 
+pub use names::{configured_extra_names, operator_names_in, remember_issued_names};
 pub use resolver::SwappableCert;
-pub use watch::{AddressWatch, CertificateRefresh, CertificateSwap, SwapHook, announcing_hook};
+pub use watch::{
+    AddressWatch, Announcement, AnnouncerFactory, AnnouncerSlot, CertificateRefresh,
+    CertificateSwap, SwapHook, announcing_hook, announcing_slot_hook,
+};
 
 /// The LAN addresses a certificate lists: the physical adapters' addresses, in the order
 /// [`pleochroma_net::netinfo::lan_ipv4`] gave them.
@@ -50,8 +65,15 @@ pub fn certificate_lan_addresses(lan: &[LanAddress]) -> Vec<Ipv4Addr> {
     if physical.is_empty() {
         physical = lan.iter().map(|a| a.addr).collect();
     }
-    physical.dedup();
-    physical
+    // Not `dedup`: it drops only neighbours, and an address that two adapters report need not
+    // sit next to its twin.
+    let mut unique: Vec<Ipv4Addr> = Vec::with_capacity(physical.len());
+    for addr in physical {
+        if !unique.contains(&addr) {
+            unique.push(addr);
+        }
+    }
+    unique
 }
 
 /// The DNS names and IP addresses of a server certificate.
@@ -85,10 +107,6 @@ pub fn certificate_names(lan: &[LanAddress], extra_names: &[String]) -> (Vec<Str
     }
     (hosts, ips)
 }
-
-/// The most DNS names, and the most IP addresses, a reissued certificate carries over from
-/// the one it replaces (stale LAN addresses would otherwise pile up without end).
-const MAX_CARRIED_NAMES: usize = 32;
 
 /// The files of a coordinator's server certificate.
 ///
@@ -129,66 +147,13 @@ impl ServerFiles {
     }
 }
 
-/// How many of the oldest carried names the cap never drops. A certificate lists its names in
-/// the order they were added, so the first ones are the operator's own (`--host`, `--ip`, a VPN
-/// address) and the first LAN addresses; later ones are the stale LAN addresses of networks the
-/// computer has since left.
-const PROTECTED_OLD_NAMES: usize = 8;
-
-/// The DNS names and IP addresses of the certificate at `cert_path`, in the order the
-/// certificate lists them; empty when it is missing or unreadable.
-fn old_names(cert_path: &Path) -> (Vec<String>, Vec<IpAddr>) {
-    let Ok(chain) = tls::load_certs(cert_path) else {
-        return (Vec::new(), Vec::new());
-    };
-    chain
-        .first()
-        .and_then(|leaf| pki::role::subject_alt_names(leaf.as_ref()).ok())
-        .unwrap_or_default()
-}
-
-/// The names a reissued certificate lists: `base` (the fixed names and the operator's extra
-/// ones), then the names `old` carried over, then `current` (this network's addresses).
-///
-/// `base` and `current` are never dropped. The carried names fill what is left under
-/// [`MAX_CARRIED_NAMES`]; when there are more than fit, the first [`PROTECTED_OLD_NAMES`] stay (the
-/// operator's original names) and the rest keep the newest, so the oldest stale LAN addresses
-/// are the ones that go.
-fn carry_capped<T: Clone>(
-    base: Vec<T>,
-    old: Vec<T>,
-    current: Vec<T>,
-    same: fn(&T, &T) -> bool,
-) -> Vec<T> {
-    let mut carried: Vec<T> = Vec::new();
-    for name in old {
-        let known = base
-            .iter()
-            .chain(&current)
-            .chain(&carried)
-            .any(|other| same(other, &name));
-        if !known {
-            carried.push(name);
-        }
-    }
-    let room = MAX_CARRIED_NAMES.saturating_sub(base.len() + current.len());
-    if carried.len() > room {
-        let head = PROTECTED_OLD_NAMES.min(room);
-        let newest_from = carried.len() - (room - head);
-        let mut kept: Vec<T> = carried[..head].to_vec();
-        kept.extend_from_slice(&carried[newest_from..]);
-        carried = kept;
-    }
-    let mut all = base;
-    all.extend(carried);
-    all.extend(current);
-    all
-}
-
 /// Issues the coordinator's server certificate into `files`, signed by the CA in `files.ca_dir`.
 ///
-/// It is issued for the names of [`certificate_names`] plus every name the certificate it
-/// replaces lists (so an operator's `--host`/`--ip` names, VPN addresses and the like survive).
+/// The certificate is derived from one source: the names of [`certificate_names`], which are
+/// the fixed names, `extra_names` (the settings' extra names, see [`configured_extra_names`])
+/// and the addresses the computer has now. Nothing is carried over from the certificate it
+/// replaces, so a name removed from the settings is gone from the next certificate, and the
+/// addresses of networks the computer has left do not pile up.
 ///
 /// # Errors
 ///
@@ -200,38 +165,28 @@ pub fn issue_server_certificate(
     lan: &[LanAddress],
 ) -> Result<(), PkiError> {
     let (hosts, ips) = certificate_names(lan, extra_names);
-    let (old_hosts, old_ips) = old_names(&files.cert);
-    let lan_ips: Vec<IpAddr> = certificate_lan_addresses(lan)
-        .into_iter()
-        .map(IpAddr::V4)
-        .collect();
-    let (current_ips, base_ips): (Vec<IpAddr>, Vec<IpAddr>) =
-        ips.into_iter().partition(|ip| lan_ips.contains(ip));
-    let hosts = carry_capped(hosts, old_hosts, Vec::new(), |a, b| {
-        a.eq_ignore_ascii_case(b)
-    });
-    let ips = carry_capped(base_ips, old_ips, current_ips, |a, b| a == b);
     pki::issue_server_to(&files.ca_dir, &files.cert, &files.key, &hosts, &ips)
 }
 
-/// Whether the DER certificate lists the fixed coordinator name.
+/// Whether the DER certificate lists the fixed coordinator name in its alternative names.
 ///
-/// A DNS name sits in the certificate as plain ASCII, so a byte search is enough here; the
-/// real name check is the TLS handshake.
+/// The name must be a DNS name in the Subject Alternative Name extension (the name in the
+/// subject does not count: a client verifies the extension). A certificate that cannot be parsed lists nothing.
 #[must_use]
 pub fn certificate_has_fixed_name(der: &[u8]) -> bool {
-    contains_bytes(der, tls::COORDINATOR_TLS_NAME.as_bytes())
+    pki::role::subject_alt_names(der).is_ok_and(|(names, _)| {
+        names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(tls::COORDINATOR_TLS_NAME))
+    })
 }
 
-/// Whether the DER certificate lists every address in `ips` (a byte search, like
-/// [`certificate_has_fixed_name`]).
+/// Whether the DER certificate lists every address in `ips` as an IP address in its Subject
+/// Alternative Name extension. A certificate that cannot be parsed lists nothing.
 #[must_use]
 pub fn certificate_lists_addresses(der: &[u8], ips: &[Ipv4Addr]) -> bool {
-    ips.iter().all(|ip| contains_bytes(der, &ip.octets()))
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    pki::role::subject_alt_names(der)
+        .is_ok_and(|(_, listed)| ips.iter().all(|ip| listed.contains(&IpAddr::V4(*ip))))
 }
 
 /// The first start of a version that knows the fixed name: reissues the server certificate in
@@ -239,10 +194,14 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 ///
 /// The new certificate is signed by the same CA, so every paired device (which pins that
 /// CA) keeps working; only the certificate and key files change. Every name the old
-/// certificate listed stays in the new one (see [`issue_server_certificate`]), so a client
-/// that dials `--host` or `--ip` names, or joins over a VPN, still verifies the certificate. A
+/// certificate listed as the operator's own stays in the new one: the caller passes the settings'
+/// names ([`configured_extra_names`], which imports the old certificate's names once), so a
+/// client that dials `--host` or `--ip` names, or joins over a VPN, still verifies the
+/// certificate. A
 /// missing certificate file is not a migration (the wizard or `cert issue-server` creates it)
-/// and returns `false`. Returns `true` when it reissued, after logging one plain line.
+/// and returns `false`. A certificate and key that do not load together (a mismatch, an empty
+/// file) are reissued too whenever the CA key is in `files.ca_dir`. Returns `true` when it
+/// reissued, after logging one plain line.
 ///
 /// # Errors
 ///
@@ -255,6 +214,17 @@ pub fn migrate_server_certificate(
 ) -> Result<bool, PkiError> {
     if !files.cert.exists() {
         return Ok(false);
+    }
+    // A certificate and key that do not load together (a reissue that stopped half way, an empty
+    // file) would stop `serve` at its start: with the CA key at hand, a new pair is issued.
+    if files.ca_dir.join(pki::CA_KEY_FILE).exists()
+        && let Err(problem) = load_certified_key(&files.cert, &files.key)
+    {
+        tracing::warn!(
+            "pleochroma-worker: the server certificate and key do not load together ({problem}) -- issuing a new pair with the same CA"
+        );
+        issue_server_certificate(files, extra_names, lan)?;
+        return Ok(true);
     }
     let chain = tls::load_certs(&files.cert).map_err(|source| PkiError::Certificate {
         path: files.cert.clone(),
@@ -283,6 +253,6 @@ pub fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Certified
     let chain = tls::load_certs(cert_path).map_err(|e| format!("{}: {e}", cert_path.display()))?;
     let key =
         tls::load_private_key(key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
-    CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
+    CertifiedKey::from_der(chain, key, &tls::crypto_provider())
         .map_err(|e| format!("{}: {e}", key_path.display()))
 }

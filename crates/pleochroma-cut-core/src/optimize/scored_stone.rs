@@ -5,7 +5,7 @@ use super::objective::to_gpu_planes;
 use crate::design::Design;
 use glam::DVec3;
 use pleochroma::{
-    color::metrics::FinishedStone,
+    color::metrics::{FinishedStone, StoneOutline},
     geometry::{
         GpuFacetPlane, StoneGeometry, meet_solver::SolvedTier, stone_metrics::SolidMetrics,
         tool::ToolPrimitive,
@@ -25,6 +25,9 @@ pub(super) struct ScoredStone {
     planes: Vec<GpuFacetPlane>,
     tools: Vec<ToolPrimitive>,
     finishes: Vec<FacetFinish>,
+    /// The outline of `planes`, measured once when the stone is built: every score of this
+    /// stone carries it instead of measuring again.
+    outline: StoneOutline,
 }
 
 impl ScoredStone {
@@ -37,6 +40,7 @@ impl ScoredStone {
         let gpu_planes = to_gpu_planes(planes);
         let finishes = design.facet_finishes_from_solved(solved, &gpu_planes);
         Self {
+            outline: StoneOutline::measure(&gpu_planes),
             planes: gpu_planes,
             tools: design.tools_for_scoring(planes),
             finishes,
@@ -53,7 +57,7 @@ impl ScoredStone {
 
     /// The geometry with the facet finishes: what every optimizer score measures.
     pub(super) fn finished(&self) -> FinishedStone<'_> {
-        FinishedStone::new(self.geometry(), &self.finishes)
+        FinishedStone::new(self.geometry(), &self.finishes).with_outline(&self.outline)
     }
 
     /// `flat` (the `measure_solid` of `planes`, the flat arrangement this stone was built
@@ -88,3 +92,9 @@ impl ScoredStone {
             .map_or_else(|| (flat.copied(), false), |carved| (Some(carved), true))
     }
 }
+
+#[cfg(test)]
+mod carve_tests;
+
+#[cfg(test)]
+mod outline_tests;

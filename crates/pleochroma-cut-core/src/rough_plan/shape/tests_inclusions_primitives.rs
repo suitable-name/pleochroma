@@ -99,6 +99,8 @@ fn a_box_primitive_is_exact_and_can_be_turned() {
     );
 }
 
+/// `rotation_deg` is extrinsic x, then y, then z, as documented (glam's `XYZEx`, not
+/// its intrinsic `XYZ`).
 #[test]
 fn turns_about_two_axes_are_extrinsic_in_the_order_x_then_y_then_z() {
     // A 4 x 6 x 8 box turned 90 degrees about x and then 90 degrees about z, both about the

@@ -7,19 +7,48 @@
 //! about a count, a ratio or a row. Building it is pure: no clock, no file, no dialog.
 
 use super::{
+    SheetError, SheetMaterials, check_solve,
     details::SheetDetails,
     summary::{CARAT_CAVEAT, StoneSummary},
 };
 use crate::ri_range::{RiSource, RiStatement, range_text};
-use pleochroma::{
-    geometry::meet_solver::{Block, SolvedTier, classify_blocks},
-    optics::materials::GemMaterial,
+use pleochroma::geometry::{
+    meet_solver::{Block, SolvedTier, classify_blocks},
+    stone_metrics::SolidMetrics,
 };
 use pleochroma_cut_core::{
-    CrystalOrientation, CutSheetRow, CuttingSheet, Design, SolveMismatch, design::TierRef,
-    format_sheet_indices_on_gear,
+    CrystalOrientation, CutSheetRow, CuttingSheet, Design,
+    cutting_sheet::{PreparedDrawing, PreparedSheet},
+    design::TierRef,
+    format_sheet_indices_on_gear, with_typed_note,
 };
 use std::fmt::Write as _;
+
+/// The physical width behind every tool ratio. The calipers set the scale, while
+/// the tool resolver measures across the stone's axes, even on a turned stone.
+fn axis_width_mm(metrics: &SolidMetrics, scale: f64) -> Option<f64> {
+    let width_mm = metrics.width_axis * scale;
+    (width_mm.is_finite() && width_mm > 0.0).then_some(width_mm)
+}
+
+/// Cutting Mode has the sheet rows but no layout. Measure once for the whole plan,
+/// only when it has a tool and a usable scale anchor. The yield estimate can fall
+/// back to the flat stone on a failed carve, which cannot size a tool on the sheet.
+pub fn tool_width_mm(design: &Design, solved: &[SolvedTier]) -> Option<f64> {
+    let girdle_mm = design.girdle_diameter_mm?;
+    if design.concave_tiers.is_empty()
+        || design.tiers.is_empty()
+        || !girdle_mm.is_finite()
+        || girdle_mm <= 0.0
+        || !crate::solve_policy::usable_geometry(design, solved)
+    {
+        return None;
+    }
+    let metrics = design.measure_from_solved_geom(solved).ok()??;
+    let anchor = pleochroma::render_setup::anchor_width_of(&metrics)?;
+    let scale = pleochroma_cut_core::yield_metrics::mm_per_unit(girdle_mm, anchor)?;
+    axis_width_mm(&metrics, scale)
+}
 
 /// The heading a sheet gets when its design has no title.
 pub const UNTITLED_HEADING: &str = "Cutting instructions";
@@ -144,9 +173,9 @@ fn with_table(count: usize, table: usize) -> String {
 
 /// The "Size Data" block: the six ratios a cutter compares against a printed diagram.
 ///
-/// All are over the stone width `W` (the smaller horizontal extent), measured on the closed
-/// solid. `None` prints as `-`: the design does not measure, or has no live girdle to take
-/// crown and pavilion from.
+/// All are over the stone width `W` (the smaller axis-aligned horizontal extent, `width_axis`),
+/// measured on the closed solid. `None` prints as `-`: the design does not measure, or has no
+/// live girdle to take crown and pavilion from.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SizeData {
     /// Length over width.
@@ -165,13 +194,26 @@ pub struct SizeData {
 
 impl SizeData {
     /// Measures `design` from its `solved` masts. All `None` for a design with no tiers (a
-    /// bare preform is not a stone), one that does not close, or a zero width.
+    /// bare preform is not a stone), unusable masts, an open solid or a zero width.
     #[must_use]
     pub fn measure(design: &Design, solved: &[SolvedTier]) -> Self {
-        if design.tiers.is_empty() {
+        if design.tiers.is_empty() || !crate::solve_policy::usable_geometry(design, solved) {
             return Self::default();
         }
-        let Some(metrics) = design.measure_from_solved_geom(solved).ok().flatten() else {
+        Self::from_metrics(
+            design
+                .measure_from_solved_geom(solved)
+                .ok()
+                .flatten()
+                .as_ref(),
+        )
+    }
+
+    /// The six ratios of `metrics` over the axis width `width_axis`. All `None` without metrics
+    /// or for a zero width.
+    #[must_use]
+    pub(super) fn from_metrics(metrics: Option<&SolidMetrics>) -> Self {
+        let Some(metrics) = metrics else {
             return Self::default();
         };
         let width = metrics.width_axis;
@@ -208,29 +250,38 @@ impl SizeData {
     }
 }
 
-/// A number with at most two decimals and no trailing zeros (`6.5`, `12`).
-pub(super) fn trimmed(value: f64) -> String {
-    let text = format!("{value:.2}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
+/// A millimetre figure as every sheet prints it: two decimals with the unit (`6.50 mm`).
+pub(super) fn mm_text(mm: f64) -> String {
+    format!("{mm:.2} mm")
 }
 
-/// The material a "RI" line names in brackets: the design's own material name, else the
-/// nearest built-in species marked with a question mark (a guess, never a fact), else `None`.
-///
-/// Uses the same nearest-index guess as the editor's material badge, so a printed sheet and
-/// the editor never disagree about what is fact and what is guess.
+/// A carat figure: two decimals, three under a tenth of a carat (where two would print a small
+/// stone as `0.02` or `0.01`). The unit is added by the caller.
+pub(super) fn carat_number(carat: f64) -> String {
+    if carat < 0.1 {
+        format!("{carat:.3}")
+    } else {
+        format!("{carat:.2}")
+    }
+}
+
+/// Print the authored name or mark an inferred preset with a question mark.
+/// A typed index alone carries no species. The summary and the RI row share
+/// the editor badge's decision about when an index can suggest a material.
 #[must_use]
 pub(super) fn material_label(design: &Design, n_d: f64) -> Option<String> {
-    if let Some(name) = design.material.name.as_deref() {
-        return Some(name.to_string());
+    use crate::material_lookup::{explicit_name, inferred_material};
+
+    if let Some(name) = explicit_name(&design.material) {
+        return Some(name.to_owned());
     }
-    crate::material_lookup::material_for_refractive_index(n_d).map(|(name, _)| format!("{name}?"))
+    inferred_material(design, n_d).map(|(name, _)| format!("{name}?"))
 }
 
 /// What a Design Data cell prints when there is nothing to print: never a guess.
 pub const NO_VALUE: &str = "-";
 
-/// The line break inside a Design Data value that prints on two lines.
+/// The separator between explicit lines of a Design Data value.
 ///
 /// The HTML sheet writes it as a `<br>`, the text sheet as a line indented under the value, and
 /// the PDF as a second line of the cell at the block's own size.
@@ -245,7 +296,10 @@ pub const LINE_BREAK: char = '\n';
 /// brackets, `(Sapphire 1.768)` for the designer's own range and
 /// `(Pleochroma estimate; Sapphire 1.768)` for the estimate. A material that is only a guess
 /// keeps its question mark (`(Quartz? 1.540)`); with no material it is the index alone.
-fn ri_range_value(design: &Design, n_d: f64, statement: Option<RiStatement>) -> String {
+///
+/// The preview of the RI range row shows the same text on one line.
+#[must_use]
+pub fn ri_range_text(design: &Design, n_d: f64, statement: Option<RiStatement>) -> String {
     let material = material_label(design, n_d);
     let Some(statement) = statement else {
         return material.map_or_else(
@@ -267,22 +321,18 @@ fn ri_range_value(design: &Design, n_d: f64, statement: Option<RiStatement>) -> 
 /// The Design Data rows as `(label, value)`, the template's five rows in its order:
 ///
 /// - RI range: the stated range with its source and the material on a second line, else the
-///   design's own index with its material (`1.540 (Quartz?)`), see `ri_range_value`;
-/// - Size range: `4 - 12.5 mm` when a range is given, else the design's own size (its girdle
-///   diameter, `6.5 mm`), else `-` -- a range is never invented;
+///   design's own index with its material (`1.540 (Quartz?)`), see [`ri_range_text`];
+/// - Size range: the design's own size, its girdle width (`6.50 mm`), else `-`; a girdle width
+///   that is not a finite positive number is not a size and prints `-` too;
 /// - Symmetry: `8-fold, mirror` or `8-fold`;
 /// - Index gear: `96 Index`;
 /// - Shape: the given shape, else `-`.
 fn design_data(design: &Design, n_d: f64, details: &SheetDetails) -> Vec<(String, String)> {
-    let ri = ri_range_value(design, n_d, details.ri_range);
-    let size = details.size_range_mm.map_or_else(
-        || {
-            design
-                .girdle_diameter_mm
-                .map_or_else(|| NO_VALUE.to_string(), |mm| format!("{} mm", trimmed(mm)))
-        },
-        |(small, large)| format!("{} - {} mm", trimmed(small), trimmed(large)),
-    );
+    let ri = ri_range_text(design, n_d, details.ri_range);
+    let size = design
+        .girdle_diameter_mm
+        .filter(|mm| mm.is_finite() && *mm > 0.0)
+        .map_or_else(|| NO_VALUE.to_string(), mm_text);
     let shape = details.shape.trim();
     vec![
         ("RI range".to_string(), ri),
@@ -333,31 +383,22 @@ pub struct SectionLine {
     pub tool: bool,
 }
 
-/// The instruction column of `row` on the template.
+/// The instruction column of `row` on the template, without the tier's name in front.
 ///
-/// It is the meet instruction, with the frosting note [`CutSheetRow::instruction`] adds, but
-/// without the tier's name in front (the template has no name column; the name is printed in
-/// the HTML sheet's mast table).
-///
-/// Superseded by [`template_instruction_on_gear`]; kept until its callers have moved. It lists
-/// a frosted facet at the index wheel's zero as `00`.
-#[must_use]
-pub fn template_instruction(row: &CutSheetRow) -> String {
-    template_instruction_on_gear(row, 0)
-}
-
-/// [`template_instruction`] with the frosted facet list written for a gear of `gear_teeth` teeth.
-///
-/// The list is written as the printed sheet writes the index column on that gear: index 0 is the
-/// tooth count, so the row and its frosted list agree. A gear of zero teeth keeps `00`.
+/// It is the meet instruction with its frosting note ([`CutSheetRow::instruction_on_gear`]),
+/// followed by the tier's typed note ([`with_typed_note`]);
+/// the template has no name column, the name is printed in the HTML sheet's mast table. The
+/// frosted list is written as the printed sheet writes the index column on a gear of
+/// `gear_teeth` teeth: index 0 is the tooth count, so the row and its frosted list agree; a
+/// gear of zero teeth keeps `00`.
 #[must_use]
 pub fn template_instruction_on_gear(row: &CutSheetRow, gear_teeth: u32) -> String {
     let full = row.instruction_on_gear(gear_teeth);
-    let Some(name) = row.descriptive_name() else {
-        return full;
-    };
-    full.strip_prefix(&format!("{name}: "))
-        .map_or_else(|| full.clone(), str::to_string)
+    let unnamed = row
+        .descriptive_name()
+        .and_then(|name| full.strip_prefix(&format!("{name}: ")))
+        .unwrap_or(&full);
+    with_typed_note(unnamed, row.note.as_deref())
 }
 
 /// One [`Block`] per row of `design`'s cutting sheet, in the sheet's own row order.
@@ -387,16 +428,17 @@ pub fn row_blocks(design: &Design) -> Vec<Block> {
 /// Every block of a printed cutting sheet, ready to be written as HTML or text.
 #[derive(Debug, Clone)]
 pub struct SheetLayout {
-    /// The header words and the optional ranges, as supplied.
+    /// The header words and the optional RI range, as supplied.
     pub details: SheetDetails,
     /// Facet Data.
     pub facets: FacetData,
     /// Size Data.
     pub sizes: SizeData,
-    /// Design Data as `(label, value)`: the template's five rows (see `design_data`). A value
-    /// may hold one [`LINE_BREAK`]: the "RI range" row with a stated range prints on two lines.
+    /// Design Data as `(label, value)` pairs for the template's five rows. Fields may contain
+    /// several [`LINE_BREAK`] characters, for example in a supplied shape. The "RI range" row
+    /// with a stated range uses one to separate the range from its source.
     pub design_data: Vec<(String, String)>,
-    /// The girdle diameter and carat estimate lines, as `(label, value)`; empty when the design
+    /// The girdle width and carat estimate lines, as `(label, value)`. Empty when the design
     /// has neither. The text sheet prints them after Design Data; the template itself has no
     /// place for them, and the HTML sheet gives the same figures in [`Self::summary`].
     pub extras: Vec<(String, String)>,
@@ -409,29 +451,37 @@ pub struct SheetLayout {
     pub sheet: CuttingSheet,
     /// The block of each row of [`Self::sheet`].
     pub blocks: Vec<Block>,
-    /// Millimetres per mast unit, when a girdle diameter anchors a scale.
+    /// Millimetres per mast unit, when a girdle width anchors a scale.
     pub mm_per_unit: Option<f64>,
-    /// The design's girdle diameter in millimetres, when set.
+    /// The design's girdle width in millimetres, when set.
     pub girdle_diameter_mm: Option<f64>,
+    /// The axis width of Size Data in millimetres, `width_axis * mm_per_unit`: the width the
+    /// concave tool ratios are taken of. `None` without a girdle width or when the stone
+    /// does not measure.
+    pub axis_width_mm: Option<f64>,
 }
 
 impl SheetLayout {
     /// Builds the layout of `design` from its solved masts.
     ///
-    /// `custom` is the caller's own resolved catalogue materials, consulted for the printed
-    /// refractive index exactly as [`Design::try_cutting_sheet_with`] does.
+    /// `materials` resolves the refractive index, the orientation and the carat estimate:
+    /// the custom catalogue materials supply the printed refractive index, as
+    /// [`Design::try_cutting_sheet_with`] does, and the recorded specific gravities the
+    /// carat estimate, as [`Design::scale_and_carat_from_solved`] does. A per-design
+    /// specific-gravity override still wins.
     ///
     /// # Errors
     ///
-    /// [`SolveMismatch`] when `solved` does not have one entry per tier `design` currently has,
-    /// in the same order (the lengths differ).
+    /// [`SheetError::Solve`] for a length mismatch, [`SheetError::Unresolved`] for unusable
+    /// masts, [`SheetError::Incomplete`] for interrupted flat reconstruction, [`SheetError::Concave`]
+    /// for failed tool placement or carving and [`SheetError::NotClosed`] for an empty carve.
     pub fn build(
         design: &Design,
         solved: &[SolvedTier],
-        custom: &[GemMaterial],
+        materials: SheetMaterials<'_>,
         details: &SheetDetails,
-    ) -> Result<Self, SolveMismatch> {
-        Self::build_with_default(design, solved, custom, None, details)
+    ) -> Result<Self, SheetError> {
+        Self::build_with_default(design, solved, materials, None, details)
     }
 
     /// [`Self::build`] with the stored default orientation of the design's material
@@ -444,31 +494,78 @@ impl SheetLayout {
     pub fn build_with_default(
         design: &Design,
         solved: &[SolvedTier],
-        custom: &[GemMaterial],
+        materials: SheetMaterials<'_>,
         stored_default: Option<CrystalOrientation>,
         details: &SheetDetails,
-    ) -> Result<Self, SolveMismatch> {
-        let sheet = design.try_cutting_sheet_with_default(solved, custom, stored_default)?;
+    ) -> Result<Self, SheetError> {
+        let (layout, drawing) = Self::prepare(design, solved, materials, stored_default, details)?;
+        match drawing.mesh {
+            Ok(None) if !design.concave_tiers.is_empty() => Err(SheetError::NotClosed),
+            Err(error) => Err(SheetError::geometry(design, error)),
+            Ok(_) => Ok(layout),
+        }
+    }
+
+    /// The solve must be usable before any measurements or rows are produced.
+    /// Keep a drawing failure with its own layout so HTML can explain the cause.
+    pub(super) fn prepare(
+        design: &Design,
+        solved: &[SolvedTier],
+        materials: SheetMaterials<'_>,
+        stored_default: Option<CrystalOrientation>,
+        details: &SheetDetails,
+    ) -> Result<(Self, PreparedDrawing), SheetError> {
+        check_solve(design, solved)?;
+        let prepared = design.prepare_cutting_sheet(
+            solved,
+            materials.custom,
+            stored_default,
+            &materials.lookup(),
+        )?;
+        Ok(Self::from_metrics(design, materials, details, prepared))
+    }
+
+    /// Rows, proportions, scale and finished measurements all belong to this mesh.
+    /// A failed carve has only authored values, including in the row instructions.
+    fn from_metrics(
+        design: &Design,
+        materials: SheetMaterials<'_>,
+        details: &SheetDetails,
+        prepared: PreparedSheet,
+    ) -> (Self, PreparedDrawing) {
+        let metrics = prepared.finished.as_ref();
+        let mm_per_unit = prepared.mm_per_unit;
+        let carat_weight = prepared.carat_weight;
+        let sheet = prepared.sheet;
         let blocks = row_blocks(design);
         let facets = FacetData::count(&sheet.rows, &blocks);
-        let yield_report = design.yield_report(solved);
-        let n_d = design.effective_refractive_index_with(custom);
+        let n_d = design.effective_refractive_index_with(materials.custom);
 
         let mut extras = Vec::new();
-        if let Some(mm) = design.girdle_diameter_mm {
-            extras.push(("Girdle width".to_string(), format!("{mm:.3} mm")));
+        let girdle_diameter_mm = design
+            .girdle_diameter_mm
+            .filter(|mm| mm.is_finite() && *mm > 0.0);
+        if let Some(mm) = girdle_diameter_mm {
+            extras.push(("Girdle width".to_string(), mm_text(mm)));
         }
         // The caveat is printed beside the estimate, not only in the docs.
-        if let Some(carat) = yield_report.carat_weight {
+        if let Some(carat) = carat_weight {
             extras.push((
                 "Carat weight (estimate)".to_string(),
-                format!("{carat:.3} ct -- {CARAT_CAVEAT}"),
+                format!("{} ct -- {CARAT_CAVEAT}", carat_number(carat)),
             ));
         }
-        let sizes = SizeData::measure(design, solved);
-        let summary = StoneSummary::build(design, solved, &sizes, n_d, yield_report.carat_weight);
+        let sizes = SizeData::from_metrics(metrics);
+        let axis_width_mm = metrics
+            .zip(mm_per_unit)
+            .and_then(|(metrics, scale)| axis_width_mm(metrics, scale));
+        let mut summary =
+            StoneSummary::from_metrics(design, &sizes, metrics, mm_per_unit, n_d, carat_weight);
+        if let Some(proportions) = &prepared.proportions {
+            summary = summary.with_proportions(proportions, prepared.level.as_ref());
+        }
 
-        Ok(Self {
+        let layout = Self {
             details: details.clone(),
             facets,
             sizes,
@@ -478,9 +575,11 @@ impl SheetLayout {
             gear_teeth: design.meta.gear_teeth_abs(),
             sheet,
             blocks,
-            mm_per_unit: yield_report.mm_per_unit,
+            mm_per_unit,
             girdle_diameter_mm: design.girdle_diameter_mm,
-        })
+            axis_width_mm,
+        };
+        (layout, prepared.drawing)
     }
 
     /// The sheet's heading: the title, else [`UNTITLED_HEADING`].
@@ -632,7 +731,7 @@ impl SheetLayout {
 
         out.push_str("\nDesign Data\n");
         for (label, value) in self.design_data.iter().chain(&self.extras) {
-            // A value on two lines keeps its second line under the first, past the label.
+            // Further lines of the value stay under the first, past the label.
             let indent = " ".repeat(label.chars().count() + 4);
             for (position, text) in value.split(LINE_BREAK).enumerate() {
                 if position == 0 {

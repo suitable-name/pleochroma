@@ -21,6 +21,11 @@
 //! see `renderer::gpu::frame`'s module doc comment for the current picture.) Re-made on
 //! every call, so a declining scene moves only its own samples to the CPU.
 //!
+//! A wrong buffer length is a bug of the caller and never a panic: every accumulate entry checks
+//! that a frame-sized buffer has one entry per pixel before it touches the renderer lock, and
+//! answers [`GpuAccumulate::Refused`] with the typed `SceneError::Buffer` reason, the buffer
+//! untouched. The CPU entries refuse the same buffer with the same typed error.
+//!
 //! # Sample-range additivity
 //!
 //! [`GpuBackend::try_accumulate`] ADDS into the caller's buffer, exactly as the CPU
@@ -81,18 +86,15 @@
 //! material classes simply use their own already-compiled pipelines -- there is no
 //! "current pipeline" to switch.
 //!
-//! Fairness: a batch keeps its turn while no other ticket is queued, with no drain between
-//! chunks or pictures. After every [`turnstile::CHUNKS_PER_TURN`] chunks it checks the
-//! turnstile for a waiting ticket. If one is queued, it drains its in-flight chunk, gives
-//! the turn up and rejoins the back of the queue. An uncontended batch never drains.
-//! `on_done` runs while the turn is held, with the next chunk already queued, so it should
-//! only hand the picture off (for example a channel send).
+//! A batch checks for waiting tickets after every [`turnstile::CHUNKS_PER_TURN`] chunks.
+//! It drains its in-flight chunks when yielding or when ordered callbacks are ready.
+//! Callbacks run after the renderer lock and turn are released, so a callback can render
+//! another picture through this backend.
 //!
-//! Memory: the output ring (R slots of output, reduced-pixel, staging and params buffers; R = 2
-//! unless a stream on the same renderer set it deeper) is sized once for the largest picture and
-//! reused for every picture. Per slot the output buffer is bounded by the chunk byte budget; the
-//! reduced-pixel and staging buffers take `12 B * pixels` each. On the host each picture in
-//! flight has its own `12 B * pixels` scratch (at most R, pooled).
+//! The output ring grows for the next picture when its current capacity is insufficient.
+//! Each slot is bounded by the dispatch budget. Accumulation scratch is bounded by ring
+//! progress and the batch's 512 MiB byte limit. The idle pool holds up to two reusable
+//! buffers, and batches only reuse exact-capacity matches.
 //!
 //! ## Streams: pictures that arrive while the GPU works
 //!
@@ -166,20 +168,28 @@
 //! configurations so a caller needs no `#[cfg]` of its own.
 
 use glam::Vec3;
+
+use super::scene_admission::SceneError;
+#[cfg(feature = "gpu")]
+pub(crate) mod admission;
+#[cfg(feature = "gpu")]
+pub use admission::GpuSceneDecline;
 mod cache;
 #[cfg(test)]
 mod cache_tests;
+pub mod compile_hint;
 mod limits;
 mod tool_routing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod warm_plan;
 pub mod whitted;
 pub use cache::{
-    CacheTier, GpuPathCache, HostSlab, MemoryHints, RAM_SLAB_BYTES, SlabSpan, VRAM_SLAB_BYTES,
-    memory_budget, plan_span,
+    CacheTier, GpuPathCache, HostSlab, MemoryHints, RAM_SLAB_BYTES, SlabCancelled, SlabSpan,
+    SlabWalkError, VRAM_SLAB_BYTES, memory_budget, plan_span,
 };
 pub use limits::{
-    DECLINE_BRAGG_TOO_DENSE, GpuWorkLimits, bragg_density_decline, bragg_exceeds_gpu_cap,
+    DECLINE_BRAGG_TOO_DENSE, GpuWorkLimits, InteriorExtent, bragg_density_decline,
+    bragg_exceeds_gpu_cap,
 };
 pub use tool_routing::{
     GpuRouteDecline, scene_decline_with_tools, scene_decline_with_tray_mirror,
@@ -195,56 +205,121 @@ use crate::{
         fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            Camera, EnvironmentSource, FacetFinish, LightingPreset, surface::SurfaceScene,
+            Camera, EnvironmentSource, FacetFinish, FrameSolveReport, LightingPreset,
+            surface::SurfaceScene,
         },
     },
 };
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 mod backend;
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod backend_state_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod batch_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod cached_length_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod cached_slab_release_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod cached_tests;
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(
+    test,
+    any(feature = "gpu", feature = "stone-shadow"),
+    not(target_arch = "wasm32")
+))]
+pub(crate) mod callback_watchdog;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod decline_reason_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod estimator_tests;
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod live_tests;
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 mod recovery;
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod request_loss_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod resident_tests;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 mod stream;
-#[cfg(not(feature = "gpu"))]
+#[cfg(any(not(feature = "gpu"), target_arch = "wasm32"))]
 mod stub;
-#[cfg(feature = "gpu")]
+#[cfg(all(test, any(not(feature = "gpu"), target_arch = "wasm32")))]
+mod stub_contract_tests;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 mod surface_entry;
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod tests;
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod timed_request_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod tool_tests;
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 mod turnstile;
-#[cfg(all(test, feature = "gpu"))]
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+const MAX_PICTURE_ACCUM_BYTES: usize = 512 * 1024 * 1024;
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+fn resize_budgeted_sums(buffer: &mut Vec<glam::Vec3>, pixels: usize) -> Result<(), &'static str> {
+    use crate::renderer::scene_admission::{SCRATCH_ALLOCATION_FAILED, resize_sums};
+
+    resize_sums(buffer, pixels)?;
+    if buffer.capacity() == pixels {
+        Ok(())
+    } else {
+        Err(SCRATCH_ALLOCATION_FAILED)
+    }
+}
+
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod zoned_fast_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod zoned_grazing_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod zoned_half_space_tests;
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod zoned_tests;
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub use backend::{GpuBackend, GpuResidentRun};
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub use stream::{
-    GpuStream, StreamClosed, StreamConfig, StreamItem, StreamOutcome, StreamStats, StreamSubmitter,
-    StreamUnavailable, TrySubmitError,
+    GpuStream, OutcomeSink, StreamConfig, StreamItem, StreamOutcome, StreamReceiver, StreamStats,
+    StreamSubmitter, StreamUnavailable, TrySubmitError,
 };
-#[cfg(not(feature = "gpu"))]
+#[cfg(any(not(feature = "gpu"), target_arch = "wasm32"))]
 pub use stub::{
-    GpuBackend, GpuResidentRun, GpuStream, StreamClosed, StreamConfig, StreamItem, StreamOutcome,
+    GpuBackend, GpuResidentRun, GpuStream, StreamConfig, StreamItem, StreamOutcome, StreamReceiver,
     StreamStats, StreamSubmitter, StreamUnavailable, TrySubmitError,
 };
+
+/// The timing summary of one GPU request, as the request returns it with its outcome
+/// ([`GpuBackend::try_accumulate_filtered_timed`]).
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use crate::renderer::gpu::timing::PassSummary as RequestTiming;
+
+/// The timing summary of one GPU request: this build has no GPU timing, so no value exists.
+#[cfg(any(not(feature = "gpu"), target_arch = "wasm32"))]
+pub type RequestTiming = std::convert::Infallible;
+
+impl std::fmt::Display for TrySubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Full(_) => "the GPU stream's admission budget is full",
+            Self::TooLarge(_) => "the picture exceeds the GPU stream's accumulation budget",
+            Self::Closed(_) => "the GPU stream is closed",
+        })
+    }
+}
+
+impl std::error::Error for TrySubmitError {}
 
 /// The scene inputs one GPU accumulation call needs.
 ///
 /// Defined in both build configurations, like [`GpuAccumulate`] below, so callers stay
 /// free of `#[cfg]`; the non-`gpu` stand-in just ignores the whole bundle.
-#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub struct GpuSceneRef<'a> {
     /// Camera the frame is rendered from.
     pub camera: &'a Camera,
@@ -271,6 +346,57 @@ pub struct GpuSceneRef<'a> {
     /// collection does not apply the frame runs
     /// [`crate::optics::raytracer::Estimator::Branching`] whatever is asked.
     pub estimator: Option<crate::optics::raytracer::Estimator>,
+    /// The extent of `planes`, measured once by the owner of the scene
+    /// (`InteriorExtent::measure`); `None` lets each check measure. Only read for a material
+    /// with a play-of-color structure.
+    pub interior_extent: Option<InteriorExtent>,
+}
+
+#[cfg(feature = "gpu")]
+impl<'a> GpuSceneRef<'a> {
+    pub(crate) const fn frame(&self) -> crate::renderer::frame_scene::FrameScene<'a> {
+        crate::renderer::frame_scene::FrameScene {
+            camera: self.camera,
+            width: self.width,
+            height: self.height,
+            planes: self.planes,
+            facet_finishes: self.facet_finishes,
+            material: self.material,
+            max_bounces: self.max_bounces,
+            environment: self.environment,
+        }
+    }
+}
+
+/// What one GPU accumulation pass traces: the frame, the stone's tools and surface finish, and
+/// the sample range.
+///
+/// The leading inputs of the `try_accumulate_geom_surface_cancellable` family (the live and cached
+/// entries add their tiles and caches beside it). Defined in both build
+/// configurations, like [`GpuSceneRef`].
+#[derive(Clone, Copy)]
+pub struct GpuPass<'a> {
+    /// The scene to trace.
+    pub scene: &'a GpuSceneRef<'a>,
+    /// Concave tools of the stone (`&[]` for a convex one).
+    pub tools: &'a [ToolPrimitive],
+    /// The stone's surface finish (`SurfaceScene::IDEAL` for a polished one).
+    pub surface: &'a SurfaceScene<'a>,
+    /// Absolute index of the first sample.
+    pub sample_offset: u32,
+    /// Number of samples to trace.
+    pub spp: u32,
+}
+
+/// The output of a picture entry that takes its inputs one by one
+/// ([`GpuBackend::try_accumulate_geom_surface`]).
+///
+/// Defined in both build configurations, like [`GpuSceneRef`].
+pub struct GpuPictureOutput<'a> {
+    /// One summed XYZ per pixel; a finished picture is added to it.
+    pub accum: &'a mut [Vec3],
+    /// What a finished picture lost to failed crystal boundary solves is merged into this.
+    pub lost: &'a mut FrameSolveReport,
 }
 
 /// The pipeline families a shader warm-up builds besides the production ones
@@ -289,13 +415,44 @@ pub struct GpuWarmFamilies {
     pub path_cache: bool,
 }
 
+/// What a preparation of a scene compiles ([`GpuBackend::prepare_geom_surface_cancellable`]).
+///
+/// A scene with an equal key finds its kernels compiled. Its stone, size, camera, lighting and
+/// textures are uploaded by the pass itself. Whoever adds a kernel variant adds it here: two
+/// scenes that a preparation treats differently must never share a key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuPreparationKey {
+    class: u32,
+    bounces: u32,
+}
+
+/// What one shader warm-up step did ([`GpuBackend::warm_pipelines_cancellable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuWarmUp {
+    /// Every kernel the step asks for is built.
+    Built,
+    /// This device never runs such a scene, so there is nothing to build. A final answer.
+    NotNeeded(&'static str),
+    /// A kernel is missing: the device is lost or absent, or the compile was refused.
+    Failed(&'static str),
+    /// `cancel` was raised before the step finished.
+    Cancelled,
+}
+
+impl GpuWarmUp {
+    /// Whether nothing is left to build for the step: `Built` or `NotNeeded`.
+    #[must_use]
+    pub const fn is_settled(self) -> bool {
+        matches!(self, Self::Built | Self::NotNeeded(_))
+    }
+}
+
 /// One picture of a batch: its scene, sample range and its own output buffer.
 ///
 /// The unit of [`GpuBackend::try_accumulate_batch_cancellable`]; `out` receives exactly
 /// what [`GpuBackend::try_accumulate_cancellable`] would have ADDED into its `accum` for
 /// this scene (`first_sample` is the absolute sample offset, `samples` the count).
 /// Defined in both build configurations, like [`GpuSceneRef`].
-#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub struct GpuBatchItem<'a> {
     /// The scene to trace.
     pub scene: GpuSceneRef<'a>,
@@ -318,11 +475,11 @@ pub struct GpuBatchItem<'a> {
 /// GPU a tool list.
 ///
 /// The material must be one the GPU supports, the stone must be convex (no tools), the
-/// material must not fluoresce (`fluorescence` empty) and the lighting must not be a UV
-/// lamp.
+/// material must not fluoresce (`fluorescence` empty) and the lighting must not be a preset
+/// that excites it.
 ///
-/// Fluorescence is single-wavelength CPU transport (`optics::fluorescence`), and the UV
-/// lamps' spectra and the excitation paths below 380 nm exist only on the CPU, so such
+/// Fluorescence is single-wavelength CPU transport (`optics::fluorescence`), and the spectra
+/// of those presets and the excitation paths below 380 nm exist only on the CPU, so such
 /// a scene is traced entirely by the CPU.
 ///
 /// A concave stone is declined here because [`GpuSceneRef`] carries planes only. A caller
@@ -356,50 +513,53 @@ pub fn scene_routes_to_gpu(
 pub enum GpuAccumulate {
     /// Every requested sample was traced and added into `accum`.
     Done,
-    /// The GPU did not produce this request -- same meaning as
-    /// [`GpuBackend::try_accumulate`] returning `false`: `accum` untouched, fall back to
-    /// the CPU tracer for the FULL `spp`. See the module doc's "Declining is normal"
-    /// section; also covers a lost device (see `GpuFrameError::DeviceLost`, the `lost`
-    /// field on the `gpu`-gated `GpuBackend`, and the module doc's "Device loss and
-    /// recovery" section). The guarantee holds however late the decline happens: a
-    /// failure on the last turn of a many-turn request leaves `accum` exactly as it was
-    /// passed in.
-    Declined,
+    /// The GPU did not produce this request; the text is the reason, for the caller's log
+    /// line or notice. Same meaning as [`GpuBackend::try_accumulate`] returning `false`:
+    /// `accum` untouched, fall back to the CPU tracer for the FULL `spp`. See the module
+    /// doc's "Declining is normal" section; also covers a lost device (see
+    /// `GpuFrameError::DeviceLost`, the `lost` field on the `gpu`-gated `GpuBackend`, and
+    /// the module doc's "Device loss and recovery" section). The guarantee holds however
+    /// late the decline happens: a failure on the last turn of a many-turn request leaves
+    /// `accum` exactly as it was passed in.
+    Declined(&'static str),
     /// `cancel` was observed set before every sample was traced.
     ///
     /// `accum` is untouched, however many turns had already run. Either fall back to the
     /// CPU for the full `spp`, or simply stop, exactly as if this call had never been
     /// made.
     Cancelled,
+    /// The request itself is wrong, with the typed reason: an accumulation buffer that is not one
+    /// entry per pixel ([`SceneError::Buffer`]). Unlike [`Self::Declined`] this is the caller's bug,
+    /// not a routing decision: `accum` is untouched and the CPU entries refuse the same request with
+    /// the same error.
+    Refused(SceneError),
 }
 
-/// The fragment-stage parameters of [`GpuBackend::try_beam_fragments`] (beam guide §11.4).
-#[cfg(feature = "beam")]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeamFragmentParams {
-    /// The deepest fragment subdivision (`BeamSettings::max_fragment_levels`).
-    pub max_levels: u32,
-    /// The spectral node count `N_λ` the leaves' node indices refer to.
-    pub n_lambda: u32,
-    /// The smoothness tolerance `τ_L` (`BeamSettings::lighting_tolerance`).
-    pub tolerance: f32,
-}
+impl GpuAccumulate {
+    /// Whether the GPU declined the request.
+    #[must_use]
+    pub const fn is_declined(self) -> bool {
+        matches!(self, Self::Declined(_))
+    }
 
-/// Outcome of [`GpuBackend::try_beam_fragments`].
-///
-/// Defined in both build configurations (like [`GpuAccumulate`]), so callers stay free of `#[cfg]`
-/// beyond the `beam` feature.
-#[cfg(feature = "beam")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GpuBeamFragments {
-    /// Every fragment of the batch was shaded and its pixel sums were added into `out`.
-    Done,
-    /// The GPU did not produce the batch (no device, a lost device, a tile larger than the
-    /// storage binding, a kernel that declined). `out` is untouched; the caller shades the
-    /// batch on the CPU. The text gives the reason for the log.
-    Declined(&'static str),
-    /// `cancel` was observed set: `out` is untouched.
-    Cancelled,
+    /// The reason of a declined or refused request; `None` for `Done` and `Cancelled`.
+    #[must_use]
+    pub const fn decline_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Declined(reason) => Some(reason),
+            Self::Refused(error) => Some(error.message()),
+            Self::Done | Self::Cancelled => None,
+        }
+    }
+
+    /// The typed reason of a refused request; `None` for every other outcome.
+    #[must_use]
+    pub const fn refusal(self) -> Option<SceneError> {
+        match self {
+            Self::Refused(error) => Some(error),
+            Self::Done | Self::Cancelled | Self::Declined(_) => None,
+        }
+    }
 }
 
 /// Which transport kernel a render dispatches every chunk through.
@@ -424,7 +584,7 @@ pub enum GpuPipelineKind {
     Wavefront,
 }
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 impl GpuBackend {
     /// Raises the real lost flag, as a device loss would (test hook).
     ///
@@ -435,15 +595,17 @@ impl GpuBackend {
         self.recovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_loss(std::time::Instant::now());
+            .record_loss(self.clock.now());
         self.lost.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod lost_hook_tests {
     use super::GpuBackend;
 
+    /// The hook raises the real flag, and a backend with no renderer declines recovery
+    /// for that reason (not the cool-down).
     #[test]
     fn the_test_hook_raises_the_real_lost_flag() {
         let backend = GpuBackend::disabled();
@@ -455,9 +617,17 @@ mod lost_hook_tests {
             None,
             "a lost backend claims no adapter"
         );
-        // A backend without a renderer has nothing to re-acquire, so recovery declines. The
-        // cool-down and the attempt budget are tested on `RecoveryPolicy` itself.
+        // A backend without a renderer has nothing to re-acquire, so recovery declines. That is
+        // the reason here, not the cool-down: it still declines once the loss is two cool-downs
+        // old. The cool-down and the attempt budget are tested on `RecoveryPolicy` itself and
+        // through the claim (`a_claim_declines_after_another_attempt_began_inside_the_cool_down`).
         assert!(!backend.try_recover());
+        assert!(backend.is_lost());
+        backend.clock.advance(super::recovery::COOL_DOWN * 2);
+        assert!(
+            !backend.try_recover(),
+            "with no renderer even an expired cool-down recovers nothing"
+        );
         assert!(backend.is_lost());
     }
 }

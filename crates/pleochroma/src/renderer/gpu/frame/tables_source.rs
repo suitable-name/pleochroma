@@ -151,10 +151,7 @@ pub fn event_wavefront_live_generate_source_for(class: u32) -> Option<&'static s
 
 #[cfg(test)]
 mod tests {
-    use naga::{
-        front::wgsl,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
+    use crate::renderer::shader_validation_tests::module_cache::validated;
 
     use super::{
         MEGAKERNEL_ENTRY, event_wavefront_live_generate_source_for,
@@ -173,11 +170,7 @@ mod tests {
 
     /// The `@group(0)` bindings `entry` of `source` reaches, ascending, as naga sees them.
     fn reached_bindings(source: &str, entry: &str) -> Vec<u32> {
-        let module = wgsl::parse_str(source)
-            .unwrap_or_else(|e| panic!("{entry} does not parse: {}", e.emit_to_string(source)));
-        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{entry} does not validate: {}", e.emit_to_string(source)));
+        let (module, info) = &*validated(entry, source);
         let index = module
             .entry_points
             .iter()
@@ -277,8 +270,11 @@ mod tests {
         let plain = reached_bindings(SHADER_SRC, MEGAKERNEL_ENTRY);
         let tabled = reached_bindings(source, MEGAKERNEL_ENTRY);
         assert!(!plain.contains(&OPTICS_TABLES_BINDING));
+        // `reached_bindings` is ascending, and bindings above the table binding (the CIE
+        // tables) may be reached, so the expected list is sorted too.
         let mut expected = plain;
         expected.push(OPTICS_TABLES_BINDING);
+        expected.sort_unstable();
         assert_eq!(tabled, expected);
 
         let live = megakernel_live_tables_source().expect("live variant");
@@ -292,6 +288,7 @@ mod tests {
             );
             let mut expected = plain;
             expected.push(OPTICS_TABLES_BINDING);
+            expected.sort_unstable();
             assert_eq!(tabled, expected, "{kernel:?}");
         }
         let live = event_wavefront_live_generate_tables_source().expect("live variant");

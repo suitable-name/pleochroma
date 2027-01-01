@@ -5,20 +5,16 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::Sender,
-    },
+    sync::mpsc::Sender,
     time::Instant,
 };
 
 use pleochroma_ai::model::{ModelTier, TrainingMode};
 
 use super::{
-    Flow, TrainerCommand, Worker,
-    runner::{
-        Algorithm, CUDA_LABEL, DeviceChoice, GPU_LABEL, Hyperparams, RunConfig, TrainingRunner,
-    },
+    DatabaseOutcome, Flow, QueuedCommand, RunRequest, TrainerCommand, Worker, WorkerSignal,
+    runner::{Algorithm, CUDA_LABEL, DeviceChoice, GPU_LABEL, Hyperparams, RunConfig},
+    transactions::{StagedDatabase, publish_database},
 };
 use crate::{
     dataset::{
@@ -96,35 +92,43 @@ pub(super) fn load_dataset(path: Option<PathBuf>) -> Result<Loaded, String> {
 pub(super) fn open_worker<'a>(
     path: Option<PathBuf>,
     events: &'a Sender<WorkerEvent>,
-    is_active: &'a AtomicBool,
+    signal: &'a WorkerSignal,
     loader: DatasetLoader,
     config: &RunConfig,
+    request: Option<RunRequest>,
 ) -> Option<Worker<'a>> {
     let _ = events.send(WorkerEvent::Busy(Some("Loading the data set…".to_owned())));
     let built = loader(path).and_then(|loaded| {
-        let runner = TrainingRunner::new(config.clone(), loaded.split)
-            .map_err(|e| format!("cannot start: {e}"))?;
-        Ok((loaded.info, runner))
+        let staged = StagedDatabase::build(config, loaded, signal)?;
+        if request.is_some() {
+            publish_database(signal, &staged.info.db_path)?;
+        }
+        Ok(staged)
     });
     let worker = match built {
-        Ok((info, runner)) => {
+        Ok(staged) => {
             let mut worker = Worker {
-                runner,
+                runner: staged.runner,
                 events,
-                is_active,
+                signal,
+                active: false,
+                admission_epoch: 0,
+                database_path: PathBuf::from(&staged.info.db_path),
+                database_pending: None,
+                checkpoint_pending: None,
+                close_saved: false,
                 loader,
-                step_once: false,
-                selected_entry: None,
-                designs: info.designs.clone(),
+                step_once: None,
+                selected_entry: staged.selected.map(|(_, entry)| entry),
+                designs: staged.info.designs.clone(),
                 steps_per_sec: 0.0,
-                rate_start: Instant::now(),
-                rate_steps: 0,
                 history: Vec::new(),
+                published_updates: 0,
                 logs: Vec::new(),
                 weights_dirty: false,
-                run_generation: 0,
+                run_generation: super::next_run_generation(),
             };
-            worker.announce_dataset(info);
+            worker.announce_dataset(staged.info, staged.selected, request);
             Some(worker)
         }
         Err(reason) => {
@@ -132,7 +136,15 @@ pub(super) fn open_worker<'a>(
                 "ERROR",
                 format!("Could not load the data set: {reason}"),
             ));
-            let _ = events.send(WorkerEvent::Dataset(Err(reason)));
+            let event = if let Some(request) = request {
+                WorkerEvent::Database {
+                    request,
+                    result: Err(reason),
+                }
+            } else {
+                WorkerEvent::Dataset(Err(reason))
+            };
+            let _ = events.send(event);
             None
         }
     };
@@ -144,18 +156,22 @@ pub(super) fn open_worker<'a>(
 /// error, file commands are answered with a failure, configuration commands wait in `pending`
 /// for the data set, the rest is ignored with a warning.
 pub(super) fn defer_without_dataset(
-    command: TrainerCommand,
-    pending: &mut Vec<TrainerCommand>,
+    queued: QueuedCommand,
+    pending: &mut Vec<QueuedCommand>,
     events: &Sender<WorkerEvent>,
 ) {
     let log = |level: &str, text: String| {
         let _ = events.send(WorkerEvent::log(level, text));
     };
+    let command = queued.command;
     match command {
-        TrainerCommand::Start | TrainerCommand::StepOnce => log(
-            "ERROR",
-            "Cannot train: no data set is loaded. Choose a database first.".to_owned(),
-        ),
+        TrainerCommand::Start | TrainerCommand::StepOnce | TrainerCommand::Pause => {
+            log(
+                "ERROR",
+                "Cannot train: no data set is loaded. Choose a database first.".to_owned(),
+            );
+            let _ = events.send(WorkerEvent::RunControlAcknowledged(queued.serial));
+        }
         TrainerCommand::SwitchMode(_)
         | TrainerCommand::SwitchTier(_)
         | TrainerCommand::SetTargetMaterial(_)
@@ -163,27 +179,50 @@ pub(super) fn defer_without_dataset(
         | TrainerCommand::ToggleSpectrumMode
         | TrainerCommand::SetHyperparams { .. } => {
             if pending.len() < PENDING_CAP {
-                pending.push(command);
+                pending.push(QueuedCommand { command, ..queued });
             }
         }
-        TrainerCommand::SaveWeights(_) => {
+        TrainerCommand::SaveWeights { .. } => {
             let _ = events.send(WorkerEvent::WeightsSaved(Err(NO_DATASET.to_owned())));
         }
-        TrainerCommand::LoadWeights(_) => {
-            let _ = events.send(WorkerEvent::WeightsLoaded(Err(NO_DATASET.to_owned())));
+        TrainerCommand::PrepareWeights { request, .. } => {
+            let _ = events.send(WorkerEvent::WeightsPrepared {
+                request,
+                result: Err(NO_DATASET.into()),
+            });
+        }
+        TrainerCommand::ResolveWeights {
+            request,
+            load: true,
+        } => {
+            let _ = events.send(WorkerEvent::WeightsLoaded {
+                request,
+                result: Err(NO_DATASET.into()),
+            });
         }
         TrainerCommand::ExportStats(_) => {
             let _ = events.send(WorkerEvent::StatsExported(Err(NO_DATASET.to_owned())));
         }
-        TrainerCommand::Pause
-        | TrainerCommand::Reset
+        TrainerCommand::Reset
         | TrainerCommand::SelectDbDesign(_)
         | TrainerCommand::ToggleDevice => log(
             "WARN",
             format!("Ignored {command:?}: no data set is loaded"),
         ),
-        // The caller consumes these.
-        TrainerCommand::LoadDatabase(_) | TrainerCommand::Shutdown => {}
+        TrainerCommand::PrepareDatabase { request, .. }
+        | TrainerCommand::ResolveDatabase { request, .. } => {
+            let _ = events.send(WorkerEvent::Database {
+                request,
+                result: Err(NO_DATASET.into()),
+            });
+        }
+        TrainerCommand::SaveAndClose { request, .. } => {
+            let _ = events.send(WorkerEvent::CloseSaved {
+                request,
+                result: Err(NO_DATASET.into()),
+            });
+        }
+        TrainerCommand::Shutdown | TrainerCommand::ResolveWeights { load: false, .. } => {}
     }
 }
 
@@ -198,34 +237,38 @@ const fn mode_from_index(index: usize) -> Option<TrainingMode> {
 const REBUILD: &str = "Rebuilding the environments…";
 
 impl Worker<'_> {
-    pub(super) fn handle(&mut self, command: TrainerCommand) -> Flow {
+    pub(super) fn handle(&mut self, queued: QueuedCommand) -> Flow {
+        let QueuedCommand {
+            command,
+            epoch,
+            serial,
+        } = queued;
+        if self.signal.is_shutdown() || matches!(command, TrainerCommand::Shutdown) {
+            return Flow::Stop;
+        }
+        if self.transaction_blocks(&command, serial) {
+            return Flow::Continue;
+        }
         match command {
-            TrainerCommand::Start => {
-                if self.resync_if_failed() {
-                    self.is_active.store(true, Ordering::SeqCst);
-                    self.log("INFO", "Training started");
-                }
-                self.send_snapshot();
-            }
-            TrainerCommand::Pause => {
-                self.is_active.store(false, Ordering::SeqCst);
-                self.log("INFO", "Training paused");
-                self.send_snapshot();
-            }
-            TrainerCommand::StepOnce => {
-                if self.resync_if_failed() {
-                    self.step_once = true;
-                } else {
-                    self.send_snapshot();
-                }
+            TrainerCommand::Start | TrainerCommand::Pause | TrainerCommand::StepOnce => {
+                self.run_control(&command, epoch, serial);
             }
             TrainerCommand::Reset => self.busy(REBUILD, Self::reset),
-            TrainerCommand::SaveWeights(path) => {
-                self.busy("Saving weights…", |w| w.save_weights(&path));
+            TrainerCommand::SaveWeights { request, path } => {
+                if request.generation == Some(self.run_generation) {
+                    self.busy("Saving weights…", |w| w.save_weights(&path));
+                } else {
+                    let _ = self.events.send(WorkerEvent::WeightsSaved(Err(
+                        "The run changed while the save file was being chosen.".into(),
+                    )));
+                }
             }
-            TrainerCommand::LoadWeights(path) => {
-                self.busy("Loading weights…", |w| w.load_weights(&path));
+            TrainerCommand::PrepareWeights { request, path } => {
+                self.busy("Checking checkpoint…", |worker| {
+                    worker.prepare_weights(request, path);
+                });
             }
+            TrainerCommand::ResolveWeights { request, load } => self.resolve_weights(request, load),
             TrainerCommand::ExportStats(path) => {
                 self.busy("Exporting the run…", |w| w.export_stats(&path));
             }
@@ -265,34 +308,42 @@ impl Worker<'_> {
                     clip_epsilon,
                     gae_lambda,
                 };
-                // Only a changed worker count rebuilds the environments.
-                if workers == self.runner.hyperparams().workers {
+                if workers.min(rollout_size) == self.runner.config().effective_workers() {
                     self.set_hyperparams(&hp, updates_per_round);
                 } else {
                     self.busy(REBUILD, |w| w.set_hyperparams(&hp, updates_per_round));
                 }
             }
-            TrainerCommand::LoadDatabase(path) => {
-                self.busy("Loading the data set…", |w| w.load_database(path));
+            TrainerCommand::PrepareDatabase { request, path } => {
+                self.prepare_database(request, path, epoch);
             }
-            TrainerCommand::Shutdown => {
-                self.is_active.store(false, Ordering::SeqCst);
-                return Flow::Stop;
+            TrainerCommand::ResolveDatabase { request, decision } => {
+                self.resolve_database(request, decision);
             }
+            TrainerCommand::SaveAndClose { request, path } => {
+                self.save_and_close(request, &path);
+            }
+            TrainerCommand::Shutdown => return Flow::Stop,
         }
         Flow::Continue
     }
 
     /// Tells the UI about the data set the runner was just built on: the `Dataset` event, the log
     /// lines, the first design as the selected one, the first snapshot and the backend.
-    pub(super) fn announce_dataset(&mut self, info: DatasetInfo) {
+    pub(super) fn announce_dataset(
+        &mut self,
+        info: DatasetInfo,
+        selected: Option<(usize, usize)>,
+        request: Option<RunRequest>,
+    ) {
         let (train, val, test) = (info.train, info.val, info.test);
-        let first = info
-            .designs
-            .iter()
-            .position(|d| d.split != DesignSplit::Skipped);
         let db_path = info.db_path.clone();
-        let _ = self.events.send(WorkerEvent::Dataset(Ok(info)));
+        let initial = if request.is_none() {
+            let _ = self.events.send(WorkerEvent::Dataset(Ok(info)));
+            None
+        } else {
+            Some(info)
+        };
 
         let split = self.runner.split();
         let max_tiers = split.max_tiers;
@@ -337,43 +388,23 @@ impl Worker<'_> {
         );
         self.log("DB", status);
         self.flush_warnings();
-        match first {
-            Some(index) => self.select_db_design(index),
-            None => self.send_snapshot(),
-        }
-        // Tell the GUI which backend it actually got, so the device button never guesses.
         let label = self.runner.device_label().to_owned();
-        let _ = self.events.send(WorkerEvent::DeviceChanged(Ok(label)));
-    }
-
-    /// Replaces the data set and with it the run: same configuration, a freshly initialised
-    /// model. A failed load changes nothing.
-    fn load_database(&mut self, path: Option<PathBuf>) {
-        self.is_active.store(false, Ordering::SeqCst);
-        let rebuilt = (self.loader)(path).and_then(|loaded| {
-            let runner = TrainingRunner::new(self.runner.config().clone(), loaded.split)
-                .map_err(|e| format!("cannot start: {e}"))?;
-            Ok((loaded.info, runner))
-        });
-        match rebuilt {
-            Ok((info, runner)) => {
-                self.runner = runner;
-                self.designs.clone_from(&info.designs);
-                self.selected_entry = None;
-                self.step_once = false;
-                self.weights_dirty = false;
-                self.restart_bookkeeping();
-                self.log(
-                    "MODEL",
-                    "Model re-initialised for the new data set; statistics restarted",
-                );
-                self.announce_dataset(info);
+        if let (Some(request), Some(info)) = (request, initial) {
+            self.database_reply(
+                request,
+                Ok(DatabaseOutcome::Replaced {
+                    info,
+                    snapshot: Box::new(self.snapshot()),
+                    selected: selected.map(|(index, _)| index),
+                    device: label,
+                }),
+            );
+        } else {
+            if let Some((index, entry)) = selected {
+                self.announce_selection(index, entry);
             }
-            Err(reason) => {
-                self.log("ERROR", format!("Could not load the data set: {reason}"));
-                let _ = self.events.send(WorkerEvent::Dataset(Err(reason)));
-                self.send_snapshot();
-            }
+            self.send_snapshot();
+            let _ = self.events.send(WorkerEvent::DeviceChanged(Ok(label)));
         }
     }
 
@@ -382,7 +413,7 @@ impl Worker<'_> {
     /// The GUI keeps no recovery bundle, so starting again re-synchronises instead: fresh
     /// environments, both trainers reloaded from the installed weights (the optimizer moments
     /// start over); statistics and labels stay. Returns whether training may start.
-    fn resync_if_failed(&mut self) -> bool {
+    pub(super) fn resync_if_failed(&mut self) -> bool {
         if !self.runner.needs_resync() {
             return true;
         }
@@ -407,7 +438,16 @@ impl Worker<'_> {
     }
 
     fn reset(&mut self) {
-        self.is_active.store(false, Ordering::SeqCst);
+        self.active = false;
+        if self.runner.has_pending_update() {
+            if let Err(error) = self.runner.drain_update() {
+                self.log(
+                    "WARN",
+                    format!("The previous update failed before reset: {error}"),
+                );
+            }
+            self.publish_updates();
+        }
         match self.runner.reset() {
             Ok(()) => {
                 self.restart_bookkeeping();
@@ -419,35 +459,18 @@ impl Worker<'_> {
         self.send_snapshot();
     }
 
-    fn load_weights(&mut self, path: &str) {
-        let result = self.runner.load_checkpoint(Path::new(path));
-        match &result {
-            Ok(()) => {
-                // The statistics belong to the model: the runner started them over, so the
-                // metric history and rate counters of the replaced model start over too.
-                self.restart_bookkeeping();
-                self.weights_dirty = false;
-                self.log(
-                    "CHECKPOINT",
-                    format!("Loaded weights from {path}; run statistics restarted"),
-                );
-            }
-            Err(e) => self.log("ERROR", format!("Failed to load weights: {e}")),
-        }
-        let _ = self
-            .events
-            .send(WorkerEvent::weights_loaded_outcome(&result, path));
-        self.send_snapshot();
-    }
-
     fn save_weights(&mut self, path: &Path) {
         // An imitation update may still be training; the checkpoint includes it.
+        let started = Instant::now();
         let outcome = self
             .runner
             .sync_update()
-            .and_then(|()| self.runner.save_checkpoint(path))
-            .map(|()| absolute_text(path))
-            .map_err(|e| e.to_string());
+            .map_err(|error| error.to_string())
+            .and_then(|()| self.write_checkpoint(path))
+            .map(|()| absolute_text(path));
+        self.runner
+            .observe_external(crate::stats::observations::Phase::Save, started);
+        self.publish_updates();
         match &outcome {
             Ok(saved) => {
                 self.weights_dirty = false;
@@ -482,35 +505,27 @@ impl Worker<'_> {
         match self.runner.select_record(index) {
             Ok(entry) => {
                 self.selected_entry = Some(entry);
-                let selected = &self.runner.split().entries[entry];
-                let (title, tier_count) = (selected.title.clone(), selected.design.tiers.len());
-                self.log("INSPECTOR", format!("Active design: {title}"));
-                let split = self
-                    .designs
-                    .get(index)
-                    .map_or(DesignSplit::Train, |d| d.split);
-                let _ = self.events.send(WorkerEvent::DesignSelected {
-                    index,
-                    title,
-                    tier_count,
-                    split,
-                });
+                self.announce_selection(index, entry);
             }
             Err(e) => {
-                self.selected_entry = None;
                 self.log("WARN", format!("Cannot select design #{index}: {e}"));
-                if let Some(info) = self.designs.get(index) {
-                    let _ = self.events.send(WorkerEvent::DesignSelected {
-                        index,
-                        title: info.title.clone(),
-                        tier_count: 0,
-                        split: info.split,
-                    });
-                }
             }
         }
         self.flush_warnings();
         self.send_snapshot();
+    }
+
+    fn announce_selection(&mut self, index: usize, entry: usize) {
+        let selected = &self.runner.split().entries[entry];
+        let (title, tier_count) = (selected.title.clone(), selected.design.tiers.len());
+        self.log("INSPECTOR", format!("Inspecting {title}"));
+        let split = DesignSplit::for_entry(self.runner.split(), entry);
+        let _ = self.events.send(WorkerEvent::DesignSelected {
+            index,
+            title,
+            tier_count,
+            split,
+        });
     }
 
     fn set_target_material(&mut self, name: &str) {
@@ -525,14 +540,14 @@ impl Worker<'_> {
     fn toggle_corpus_mode(&mut self) {
         let on = !self.runner.config().corpus_mode;
         match self.runner.set_corpus_mode(on) {
-            Ok(()) => self.log(
+            Ok(()) if on => self.log(
                 "CONFIG",
-                if on {
-                    "Full corpus: the train split is cycled across workers"
-                } else {
-                    "Single stone focus: all workers train on the selected design"
-                },
+                "Full corpus: workers cycle through the train split",
             ),
+            Ok(()) => {
+                let focus = &self.runner.split().entries[self.runner.training_focus()].title;
+                self.log("CONFIG", format!("Single stone focus: {focus}"));
+            }
             Err(e) => self.report_error("Mode change failed", &e),
         }
         self.flush_warnings();
@@ -580,6 +595,15 @@ impl Worker<'_> {
             self.log("WARN", format!("Unknown model mode {index}"));
             return;
         };
+        if self.runner.has_pending_update() {
+            if let Err(error) = self.runner.drain_update() {
+                self.log(
+                    "WARN",
+                    format!("The previous update failed before the mode switch: {error}"),
+                );
+            }
+            self.publish_updates();
+        }
         match self.runner.set_mode(mode) {
             Ok(()) => {
                 self.restart_bookkeeping();
@@ -630,6 +654,7 @@ impl Worker<'_> {
         };
         match self.runner.set_device(target) {
             Ok(label) => {
+                self.invalidate_checkpoint();
                 self.log(
                     "DEVICE",
                     format!("Backend is now {label}; optimizer state restarted"),

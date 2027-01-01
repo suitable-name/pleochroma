@@ -1,16 +1,74 @@
 use super::{
-    opening::Decision,
-    stored::{EXPOSURE_RANGE, FORMAT_VERSION, env_source, known_rig},
+    opening::lookup_from_row,
+    stored::{EXPOSURE_RANGE, FORMAT_VERSION, known_rig},
     *,
 };
-use crate::settings::{
-    SettingsFile,
-    model::{AppSettings, Backdrop},
-};
+use crate::settings::model::{AppSettings, Backdrop};
+use pleochroma_vault::{db::sqlite::Database, model::design_lighting::opening::Decision};
+
+mod lookups;
+mod message_notes;
+mod session;
+
+#[test]
+fn an_hdr_decode_preserves_its_result_or_explains_the_loss() {
+    assert_eq!(decoded_or_why(Ok(Ok(1))), Ok(1));
+    assert_eq!(decoded_or_why::<u8>(Ok(Err("x".into()))), Err("x".into()));
+    for (lost, why) in [
+        (
+            Lost::NotStarted("no".into()),
+            "the program could not start the work",
+        ),
+        (Lost::Panicked, "the file could not be decoded"),
+        (Lost::Closed, "the work was stopped"),
+    ] {
+        assert_eq!(decoded_or_why::<u8>(Err(lost)), Err(why.to_owned()));
+    }
+}
+
+#[test]
+fn a_stale_hdr_decode_loss_keeps_the_newer_path_pending() {
+    use pleochroma_cut_ui_units::{on_ui_thread, pump};
+
+    on_ui_thread(|| {
+        let ui = MainWindow::new().expect("a test window");
+        crate::gui::messages::install(&ui);
+        let message = ui.global::<crate::MessageModel>();
+        let directory = tempfile::tempdir().expect("settings directory");
+        let handles = Handles {
+            render_ctx: Arc::new(Mutex::new(RenderContext::default())),
+            settings_store: Arc::new(SettingsPersister::spawn(
+                directory.path().join("settings.toml"),
+                crate::settings::model::SettingsFile::default(),
+            )),
+        };
+        let normal = capture_normal(&handles);
+        SESSION.with_mut(|session| {
+            session.normal = Some(normal);
+            session.handles = Some(handles);
+        });
+        let delay = u64::try_from(NOTE_DELAY.as_millis()).expect("test delay fits") + 1;
+        let g1 = begin_generation();
+        let d1 = begin_env_decode("a.hdr");
+        let g2 = begin_generation();
+        let d2 = begin_env_decode("b.hdr");
+
+        env_decoded(&ui, "a.hdr", decoded_or_why(Err(Lost::Panicked)), g1, d1);
+        assert_eq!(pending_env_path().as_deref(), Some("b.hdr"));
+        pump(delay);
+        assert_eq!(message.get_text(), "");
+
+        env_decoded(&ui, "b.hdr", decoded_or_why(Err(Lost::Panicked)), g2, d2);
+        assert_eq!(pending_env_path(), None);
+        pump(delay);
+        assert!(message.get_text().contains("the file could not be decoded"));
+        crate::gui::window_local::release_all();
+    });
+}
 
 const DESIGN: &str = "0b9e6a4e-5f1d-4c7a-9a52-1e3f7d8c2b10";
 
-fn tent() -> LightingValues {
+pub(super) fn tent() -> LightingValues {
     LightingValues {
         version: FORMAT_VERSION,
         lighting_rig: "Light tent + black cards".to_string(),
@@ -34,8 +92,8 @@ fn tent() -> LightingValues {
     }
 }
 
-fn memory_db() -> Mutex<Database> {
-    Mutex::new(Database::new(Some(":memory:")).expect("open an in-memory library"))
+fn memory_db() -> Database {
+    Database::new(Some(":memory:")).expect("open an in-memory library")
 }
 
 fn close(a: f32, b: f32) -> bool {
@@ -47,7 +105,7 @@ fn close(a: f32, b: f32) -> bool {
 #[test]
 fn the_stored_values_round_trip_through_json() {
     let values = tent();
-    let json = values.to_json().expect("serialises");
+    let json = values.to_json().expect("serializes");
     assert_eq!(LightingValues::from_json(&json), Ok(values));
 }
 
@@ -121,14 +179,14 @@ fn values_are_limited_like_the_live_controls_and_never_not_a_number() {
 #[test]
 fn the_normal_lighting_is_read_from_the_settings() {
     let mut app = AppSettings::default();
-    let normal = LightingValues::from_app_settings(&app);
+    let normal = lighting_values_from_app_settings(&app);
     assert_eq!(normal.lighting_rig, app.lighting_rig);
     assert!(close(normal.light_yaw_deg, app.light_yaw_deg));
     assert_eq!(normal.env_map_path, None, "no map is stored as no path");
 
     app.env_map_path = "C:/hdr/studio.hdr".to_string();
     app.backdrop = Backdrop::White;
-    let with_map = LightingValues::from_app_settings(&app);
+    let with_map = lighting_values_from_app_settings(&app);
     assert_eq!(with_map.env_map_path.as_deref(), Some("C:/hdr/studio.hdr"));
     assert_eq!(with_map.backdrop, Backdrop::White);
 }
@@ -145,7 +203,7 @@ fn the_live_view_is_captured_from_the_render_context() {
         tray_reflection: 0.04,
         ..RenderContext::default()
     };
-    let values = LightingValues::from_live(&ctx, Some("C:/hdr/studio.hdr".to_string()));
+    let values = from_live(&ctx, Some("C:/hdr/studio.hdr".to_string()));
     assert_eq!(values.tray_reflection.to_bits(), 0.04f32.to_bits());
     assert_eq!(values.lighting_rig, "Light tent + black cards");
     assert!(
@@ -172,9 +230,9 @@ fn a_designs_lighting_never_carries_the_stone_pose() {
         stone_pose: pleochroma::render_setup::StonePose::from_array([90.0, 30.0, 10.0]),
         ..RenderContext::default()
     };
-    let values = LightingValues::from_live(&ctx, None);
+    let values = from_live(&ctx, None);
     assert_eq!(values.stone_pose, None);
-    assert!(!values.to_json().expect("serialises").contains("stone_pose"));
+    assert!(!values.to_json().expect("serializes").contains("stone_pose"));
 }
 
 #[test]
@@ -190,11 +248,12 @@ fn a_path_typed_but_never_loaded_is_not_stored() {
 #[test]
 fn the_summary_says_what_was_saved_in_plain_words() {
     let text = tent().summary();
-    assert!(text.contains("Light tent + black cards"), "{text}");
+    assert!(text.contains("Light Tent + Black Cards"), "{text}");
+    assert_eq!(tent().lighting_rig, "Light tent + black cards");
     assert!(text.contains("120°"), "{text}");
     assert!(text.contains("40°"), "{text}");
     assert!(text.contains("1.50x"), "{text}");
-    assert!(text.contains("HDR environment map"), "{text}");
+    assert!(text.contains("with an HDR map"), "{text}");
     assert!(text.ends_with('.'), "{text}");
 
     let plain = LightingValues {
@@ -243,7 +302,7 @@ fn a_rig_this_build_does_not_have_is_not_known() {
 #[test]
 fn a_stored_row_becomes_a_lookup() {
     assert_eq!(lookup_from_row(None), Lookup::NoRow);
-    let json = tent().to_json().expect("serialises");
+    let json = tent().to_json().expect("serializes");
     assert_eq!(lookup_from_row(Some(&json)), Lookup::Row(tent()));
 
     let gone = LightingValues {
@@ -251,7 +310,7 @@ fn a_stored_row_becomes_a_lookup() {
         ..tent()
     }
     .to_json()
-    .expect("serialises");
+    .expect("serializes");
     assert_eq!(
         lookup_from_row(Some(&gone)),
         Lookup::UnknownRig("Ring flash".to_string())
@@ -333,15 +392,25 @@ fn unusable_lighting_falls_back_to_the_normal_lighting_and_says_so() {
 
 #[test]
 fn the_notes_are_plain_sentences_and_problems_are_warnings() {
+    use super::opening::NoteKind;
+
+    assert_eq!(message_kind(NoteKind::Info), MessageKind::Info);
+    assert_eq!(message_kind(NoteKind::Warning), MessageKind::Warning);
     assert_eq!(
         note_text(&Note::UsingSaved),
-        ("Using this design's saved lighting.".to_string(), "info")
+        (
+            "Using this design's saved lighting.".to_string(),
+            NoteKind::Info
+        )
     );
-    assert_eq!(note_text(&Note::BackToNormal).1, "info");
+    assert_eq!(note_text(&Note::BackToNormal).1, NoteKind::Info);
     let (text, kind) = note_text(&Note::UnknownRig("Ring flash".to_string()));
     assert!(text.contains("Ring flash"), "{text}");
-    assert_eq!(kind, "warning");
-    assert_eq!(note_text(&Note::Unreadable("bad".to_string())).1, "warning");
+    assert_eq!(kind, NoteKind::Warning);
+    assert_eq!(
+        note_text(&Note::Unreadable("bad".to_string())).1,
+        NoteKind::Warning
+    );
 }
 
 #[test]
@@ -353,15 +422,6 @@ fn a_problem_is_reported_once_per_design() {
         &mut told,
         "1c9e6a4e-5f1d-4c7a-9a52-1e3f7d8c2b10"
     ));
-}
-
-#[test]
-fn a_note_never_replaces_a_warning_or_an_error_on_screen() {
-    assert!(may_show_over(false, "error"), "nothing is showing");
-    assert!(may_show_over(true, "info"));
-    assert!(may_show_over(true, "success"));
-    assert!(!may_show_over(true, "warning"));
-    assert!(!may_show_over(true, "error"));
 }
 
 // --- the library ---
@@ -390,12 +450,7 @@ fn saved_lighting_is_read_back_and_forgotten() {
 fn the_row_is_filed_under_the_rig_name_and_the_design() {
     let db = memory_db();
     store_values(&db, DESIGN, &tent(), 5).expect("stores");
-    let row = db
-        .lock()
-        .expect("lock")
-        .design_lighting(DESIGN)
-        .expect("reads")
-        .expect("a row");
+    let row = db.design_lighting(DESIGN).expect("reads").expect("a row");
     assert_eq!(row.preset_name, "Light tent + black cards");
     assert_eq!(row.updated_at, 5);
     // Another design has its own (no) lighting.
@@ -422,9 +477,7 @@ fn a_stored_rig_this_build_lacks_reads_as_unknown() {
 #[test]
 fn a_damaged_row_and_a_bad_design_id_are_reported_not_trusted() {
     let db = memory_db();
-    db.lock()
-        .expect("lock")
-        .set_design_lighting(DESIGN, "Light tent + black cards", "{broken", 1)
+    db.set_design_lighting(DESIGN, "Light tent + black cards", "{broken", 1)
         .expect("the library keeps the text as given");
     assert!(matches!(read_lookup(&db, DESIGN), Lookup::Unreadable(_)));
 
@@ -438,372 +491,15 @@ fn a_damaged_row_and_a_bad_design_id_are_reported_not_trusted() {
 
 // --- the session ---
 
-fn remember_normal() {
-    SESSION.with(|session| {
-        session.borrow_mut().normal = Some(Normal {
+pub(super) fn remember_normal(awaited: Option<&str>) {
+    SESSION.with_mut(|session| {
+        session.normal = Some(Normal {
             values: tent(),
             env_map: None,
-            env_ui: EnvUi {
-                loaded: false,
-                status: String::new(),
-                path_text: String::new(),
-            },
+            env_source: None,
+            map_line: MapLine::Studio,
+            awaited_map: awaited.map(str::to_owned),
+            later: None,
         });
     });
-}
-
-#[test]
-fn choosing_a_named_preset_lets_go_of_the_remembered_normal_lighting() {
-    assert!(
-        !override_active(),
-        "a fresh session shows no design lighting"
-    );
-    remember_normal();
-    assert!(override_active());
-    normal_lighting_chosen();
-    assert!(
-        !override_active(),
-        "the preset is the normal lighting now; nothing is restored over it later"
-    );
-}
-
-#[test]
-fn a_fresh_session_has_no_open_design_and_no_handles() {
-    assert_eq!(open_design(), None);
-    assert!(handles().is_none(), "the hook does nothing before setup");
-}
-
-// --- where the HDR map comes from ---
-
-#[test]
-fn a_map_that_is_loaded_already_is_not_decoded_again() {
-    assert_eq!(
-        env_source(Some("C:/hdr/studio.hdr"), Some("C:/hdr/studio.hdr")),
-        EnvSource::AlreadyLoaded
-    );
-    // The dialog's field may carry blanks at the ends.
-    assert_eq!(
-        env_source(Some(" C:/hdr/studio.hdr"), Some("C:/hdr/studio.hdr  ")),
-        EnvSource::AlreadyLoaded
-    );
-}
-
-#[test]
-fn another_map_or_none_loaded_is_decoded_and_no_map_is_the_studio_rig() {
-    assert_eq!(
-        env_source(Some("C:/hdr/other.hdr"), Some("C:/hdr/studio.hdr")),
-        EnvSource::Decode("C:/hdr/other.hdr".to_string())
-    );
-    assert_eq!(
-        env_source(Some(" C:/hdr/studio.hdr "), None),
-        EnvSource::Decode("C:/hdr/studio.hdr".to_string()),
-        "nothing loaded yet; the path is read as typed, without the blanks"
-    );
-    assert_eq!(env_source(None, None), EnvSource::Studio);
-    assert_eq!(
-        env_source(None, Some("C:/hdr/studio.hdr")),
-        EnvSource::Studio,
-        "the design uses no map, so the loaded one goes"
-    );
-}
-
-#[test]
-fn a_map_typed_but_never_loaded_is_not_taken_for_the_loaded_one() {
-    // `loaded_env_path` hands `env_path_for_capture`'s answer to `env_source`.
-    let loaded = env_path_for_capture(false, "C:/hdr/studio.hdr");
-    assert_eq!(
-        env_source(Some("C:/hdr/studio.hdr"), loaded.as_deref()),
-        EnvSource::Decode("C:/hdr/studio.hdr".to_string())
-    );
-}
-
-// --- answers that arrive late ---
-
-#[test]
-fn an_answer_for_an_earlier_opening_is_dropped() {
-    let first = begin_generation();
-    assert!(generation_is_current(first));
-    let second = begin_generation();
-    assert!(!generation_is_current(first), "another design opened");
-    assert!(generation_is_current(second));
-    assert!(answer_is_current(3, 3));
-    assert!(!answer_is_current(3, 4));
-}
-
-#[test]
-fn choosing_a_named_preset_voids_what_is_on_its_way() {
-    let asked = begin_generation();
-    remember_normal();
-    normal_lighting_chosen();
-    assert!(
-        !generation_is_current(asked),
-        "a map decoded for the design must not land over the preset"
-    );
-    assert!(!override_active());
-}
-
-// --- saving the lighting while a map is still being decoded ---
-
-#[test]
-fn the_map_being_decoded_is_stored_instead_of_the_one_still_on_screen() {
-    let studio = Some("C:/hdr/studio.hdr".to_string());
-    let big = Some("C:/hdr/big.hdr".to_string());
-    // The dialog still shows studio.hdr while big.hdr, the one the lighting names, decodes.
-    assert_eq!(
-        env_path_to_store(Some(" C:/hdr/big.hdr "), true, "C:/hdr/studio.hdr"),
-        big
-    );
-    assert_eq!(
-        env_path_to_store(Some("C:/hdr/big.hdr"), false, ""),
-        big,
-        "no map was loaded before; the one on its way still counts"
-    );
-    // Nothing on its way: the map in use, exactly as before.
-    assert_eq!(env_path_to_store(None, true, " C:/hdr/studio.hdr "), studio);
-    assert_eq!(env_path_to_store(None, false, "C:/hdr/typed.hdr"), None);
-    assert_eq!(env_path_to_store(None, true, "  "), None);
-    // A blank pending path is no path.
-    assert_eq!(
-        env_path_to_store(Some("  "), true, "C:/hdr/studio.hdr"),
-        studio
-    );
-}
-
-#[test]
-fn a_decode_on_its_way_is_remembered_until_something_newer_begins() {
-    assert_eq!(pending_env_path(), None, "a fresh session decodes nothing");
-    set_pending_env_path(Some("C:/hdr/big.hdr".to_string()));
-    assert_eq!(pending_env_path().as_deref(), Some("C:/hdr/big.hdr"));
-
-    // Another design opening voids it: its map is not the one the lighting names any more.
-    begin_generation();
-    assert_eq!(pending_env_path(), None);
-
-    // So does choosing a named lighting preset.
-    set_pending_env_path(Some("C:/hdr/big.hdr".to_string()));
-    remember_normal();
-    normal_lighting_chosen();
-    assert_eq!(pending_env_path(), None);
-
-    // And the decode's own answer clears it.
-    set_pending_env_path(Some("C:/hdr/big.hdr".to_string()));
-    set_pending_env_path(None);
-    assert_eq!(pending_env_path(), None);
-}
-
-// --- the cutter's own map beats a decode on its way ---
-
-#[test]
-fn a_map_the_cutter_loads_while_a_decode_is_on_its_way_is_the_one_that_is_stored() {
-    let opening = begin_generation();
-    let decode = begin_env_decode("C:/hdr/big.hdr");
-    assert_eq!(pending_env_path().as_deref(), Some("C:/hdr/big.hdr"));
-    assert!(env_decode_is_current(decode));
-    // Before the cutter acts, the decode's path wins over the map the dialog still shows.
-    assert_eq!(
-        env_path_to_store(pending_env_path().as_deref(), true, "C:/hdr/small.hdr"),
-        Some("C:/hdr/big.hdr".to_string())
-    );
-
-    // The cutter loads small.hdr through the dialog: the newest choice.
-    env_map_chosen();
-    assert!(
-        !env_decode_is_current(decode),
-        "big.hdr must not land over the map the cutter just loaded"
-    );
-    assert_eq!(pending_env_path(), None);
-    assert_eq!(
-        env_path_to_store(pending_env_path().as_deref(), true, "C:/hdr/small.hdr"),
-        Some("C:/hdr/small.hdr".to_string()),
-        "the stored map is the one the dialog shows"
-    );
-    assert!(
-        generation_is_current(opening),
-        "the rest of the design's lighting, and a lookup still waiting, are not voided"
-    );
-}
-
-#[test]
-fn clearing_the_map_by_hand_voids_a_decode_on_its_way_too() {
-    let decode = begin_env_decode("C:/hdr/big.hdr");
-    env_map_chosen();
-    assert!(!env_decode_is_current(decode));
-    assert_eq!(pending_env_path(), None);
-}
-
-// --- the cutter's own map beats the saved lighting's before its decode starts ---
-
-#[test]
-fn a_map_chosen_by_hand_while_the_lookup_waits_is_not_replaced_by_the_saved_map() {
-    // The design opens and the library is busy: the lookup moves to a thread.
-    let opening = begin_generation();
-    assert!(
-        !map_chosen_since_open(),
-        "nothing chosen yet: the saved lighting's map may be used"
-    );
-
-    // The cutter loads small.hdr through the Lighting tab meanwhile.
-    env_map_chosen();
-    assert!(map_chosen_since_open());
-    assert!(
-        generation_is_current(opening),
-        "the lookup itself still counts: the rest of the saved lighting is applied"
-    );
-
-    // The lookup lands, naming big.hdr: no decode starts, and nothing clears the cutter's map.
-    for wanted in [Some("C:/hdr/big.hdr"), Some("C:/hdr/small.hdr"), None] {
-        assert_eq!(
-            env_source_for_opening(map_chosen_since_open(), wanted, Some("C:/hdr/small.hdr")),
-            EnvSource::ChosenByHand,
-            "saved map {wanted:?}"
-        );
-    }
-    // Nor is a decode of the saved map ever started, so there is nothing to land over it.
-    assert_eq!(pending_env_path(), None);
-}
-
-#[test]
-fn clearing_the_map_by_hand_while_the_lookup_waits_is_kept_too() {
-    begin_generation();
-    env_map_chosen();
-    assert_eq!(
-        env_source_for_opening(map_chosen_since_open(), Some("C:/hdr/big.hdr"), None),
-        EnvSource::ChosenByHand,
-        "the cutter cleared the map; the saved one does not come back"
-    );
-}
-
-#[test]
-fn the_saved_map_is_used_when_the_cutter_chose_none_since_the_opening_began() {
-    begin_generation();
-    assert_eq!(
-        env_source_for_opening(
-            map_chosen_since_open(),
-            Some("C:/hdr/big.hdr"),
-            Some("C:/hdr/small.hdr")
-        ),
-        EnvSource::Decode("C:/hdr/big.hdr".to_string())
-    );
-    assert_eq!(
-        env_source_for_opening(map_chosen_since_open(), None, Some("C:/hdr/small.hdr")),
-        EnvSource::Studio
-    );
-}
-
-#[test]
-fn a_map_chosen_before_the_opening_began_is_not_a_choice_since() {
-    env_map_chosen();
-    begin_generation();
-    assert!(
-        !map_chosen_since_open(),
-        "the earlier choice is what the lighting is applied over"
-    );
-}
-
-#[test]
-fn the_openings_own_decode_is_not_a_choice_of_the_cutters() {
-    begin_generation();
-    begin_env_decode("C:/hdr/big.hdr");
-    assert!(!map_chosen_since_open());
-    env_map_chosen();
-    assert!(map_chosen_since_open());
-}
-
-#[test]
-fn a_newer_decode_outlives_the_answer_of_an_older_one() {
-    let first = begin_env_decode("C:/hdr/first.hdr");
-    let second = begin_env_decode("C:/hdr/second.hdr");
-    assert!(!env_decode_is_current(first), "an older decode is stale");
-    assert!(env_decode_is_current(second));
-    assert_eq!(
-        pending_env_path().as_deref(),
-        Some("C:/hdr/second.hdr"),
-        "the older answer leaves the newer decode's path alone"
-    );
-    // A map chosen after the newer decode began voids that one as well.
-    env_map_chosen();
-    assert!(!env_decode_is_current(second));
-}
-
-// --- reading the library without waiting ---
-
-#[test]
-fn a_busy_library_is_not_waited_for_and_a_free_one_is_read() {
-    let db = memory_db();
-    store_values(&db, DESIGN, &tent(), 1).expect("stores");
-    {
-        let _held = db.lock().expect("lock");
-        assert_eq!(
-            try_read_lookup(&db, DESIGN),
-            None,
-            "busy: the UI thread asks again later instead of waiting"
-        );
-    }
-    assert_eq!(try_read_lookup(&db, DESIGN), Some(Lookup::Row(tent())));
-    assert_eq!(
-        try_read_lookup(&db, "1c9e6a4e-5f1d-4c7a-9a52-1e3f7d8c2b10"),
-        Some(Lookup::NoRow)
-    );
-    assert!(matches!(
-        try_read_lookup(&db, "not-a-uuid"),
-        Some(Lookup::Unreadable(_))
-    ));
-}
-
-// --- the settings file never takes a design's lighting ---
-
-#[test]
-fn values_written_into_the_settings_read_back_the_same() {
-    let mut app = AppSettings::default();
-    tent().write_into(&mut app);
-    assert_eq!(LightingValues::from_app_settings(&app), tent());
-    // No map is stored as an empty path, and reads back as none.
-    LightingValues {
-        env_map_path: None,
-        ..tent()
-    }
-    .write_into(&mut app);
-    assert_eq!(app.env_map_path, "");
-    assert_eq!(LightingValues::from_app_settings(&app).env_map_path, None);
-}
-
-/// While a design's lighting shows, the settings file keeps the normal lighting, even after
-/// the exposure is nudged and the app flushes its settings on close.
-#[test]
-fn light_control_changes_while_a_designs_lighting_shows_never_reach_the_settings_file() {
-    let dir = std::env::temp_dir().join(format!(
-        "pleochroma-cut-design-lighting-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("a temp directory");
-    let path = dir.join("settings.toml");
-    let persister = SettingsPersister::spawn(path.clone(), SettingsFile::default());
-    let normal = LightingValues::from_app_settings(&persister.snapshot().settings);
-
-    // The design's lighting shows: the normal one is pinned over the file's lighting
-    // fields, and the controls (still wired to the settings) write what they show.
-    persister.set_disk_override(Some(normal.disk_pin()));
-    persister.update(|file| tent().write_into(&mut file.settings));
-    persister.update(|file| file.settings.exposure = 2.5);
-    assert_eq!(
-        persister.snapshot().settings.exposure,
-        2.5,
-        "the running app still has what the controls set"
-    );
-
-    // The app closes.
-    persister.flush();
-    let on_disk =
-        LightingValues::from_app_settings(&crate::settings::store::load_or_default(&path).settings);
-    assert_eq!(on_disk, normal, "the next start finds the normal lighting");
-
-    // The lighting ends (another design opens): the in-memory settings are the normal
-    // lighting again and the pin is let go; the file follows them.
-    persister.update(|file| normal.write_into(&mut file.settings));
-    persister.set_disk_override(None);
-    persister.flush();
-    let after =
-        LightingValues::from_app_settings(&crate::settings::store::load_or_default(&path).settings);
-    assert_eq!(after, normal);
-    let _ = std::fs::remove_dir_all(&dir);
 }

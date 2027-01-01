@@ -1,86 +1,48 @@
 //! What the Crystal Axis asks of the planner's 3D view besides its own gizmo (`axis_gizmo`).
 //!
-//! That is redrawing the layouts with the cutter's box poses, showing the rough for a pick, and
-//! building the scenes again after a stone changes.
+//! That is drawing the layouts with the cutter's box poses, showing the rough for a pick, and
+//! building a scene again while a stone is turned by hand.
 //!
 //! A child of the view, so it reaches the view's own scene and selection functions.
 
-use super::{
-    request_render, result_index, select_result, show_fit, show_fit_with, showing_result,
-    start_thumbnails, zoning_view::ColourJob,
-};
-use crate::{
-    RoughPlanModel,
-    gui::{
-        rough_colour::store::PoseChoices,
-        rough_plan::{axis, host::Host},
-    },
+use super::{show_fit_with, showing_result, zoning_view::ColourJob};
+use crate::gui::{
+    rough_colour::store::PoseChoices,
+    rough_plan::{axis, host::Host, run::ShownPlan},
 };
 use pleochroma_cut_core::rough_plan::{RoughLayout, orientation::PlanSettingsOverrides};
-use slint::ComponentHandle;
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 
-/// The pose choices of the colour wizard with the box poses the cutter chose in the planner over
-/// them, for result `layout`: the planner's choice wins for a stone it has a pose for. `None` when
-/// the planner chose no pose in this result (the wizard's choices stand as they are).
+/// The color job of a result of the list `shown` (see `zoning_hooks::colour_job`).
+///
+/// `None` for a plan without a rough color. The job carries no pose: the layout it colors is the
+/// effective one ([`drawn_layout`]), so no stone is turned twice.
 #[must_use]
-fn wizard_poses_with_planner_poses(
-    wizard: &PoseChoices,
-    overrides: &PlanSettingsOverrides,
-    layout: u32,
-) -> Option<PoseChoices> {
-    let own: Vec<(u32, u8)> = overrides
-        .stones
-        .range((layout, 0)..=(layout, u32::MAX))
-        .filter(|(_, choice)| choice.pose != 0)
-        .map(|(&(_, stone), choice)| (stone, choice.pose))
-        .collect();
-    if own.is_empty() {
-        return None;
-    }
-    let mut merged = wizard.clone();
-    for (stone, pose) in own {
-        merged.insert((layout, stone), pose);
-    }
-    Some(merged)
-}
-
-/// The colour job of result `index` (see `zoning_hooks::colour_job`), with the cutter's box poses
-/// of this session applied over the poses the wizard stored: the planner's choice wins on a stone
-/// both chose. `None` for a plan without a rough color.
-#[must_use]
-pub(super) fn colour_job_with_poses(
-    overrides: &PlanSettingsOverrides,
-    index: usize,
-) -> Option<ColourJob> {
-    let mut job = crate::gui::rough_plan::zoning_hooks::colour_job(index)?;
-    if let Some(choices) =
-        wizard_poses_with_planner_poses(&job.inputs.choices, overrides, job.layout_index)
-    {
-        let mut inputs = (*job.inputs).clone();
-        inputs.choices = choices;
-        job.inputs = Arc::new(inputs);
-    }
+pub(super) fn colour_job_for(shown: &ShownPlan) -> Option<ColourJob> {
+    let mut job = crate::gui::rough_plan::zoning_hooks::colour_job(shown)?;
+    job.designs.clone_from(&shown.statuses);
     Some(job)
 }
 
-/// The layout of result `index` as the view draws it: the planner's own with the box poses the
-/// cutter chose applied. A plan with a rough color gets its poses through the color job
-/// ([`colour_job_with_poses`], applied by `zoning_view::prepare`), so they are not applied twice.
+/// The layout of result `index` as the view, the thumbnails and the colors see it: the
+/// effective layout ([`axis::layouts::effective_layout`], the one rule for drawing, scoring,
+/// adoption and metrics). `turning` is the stone being turned by hand, if any: it is drawn as
+/// the layout holds it (the turn is baked in), the other stones keep their poses.
 #[must_use]
 pub(super) fn drawn_layout(
     choices: &PlanSettingsOverrides,
+    wizard: &PoseChoices,
     index: usize,
     layout: &RoughLayout,
-    posed: bool,
+    turning: Option<usize>,
 ) -> RoughLayout {
-    if !posed
-        || choices.stones.is_empty()
-        || crate::gui::rough_plan::zoning_hooks::colour_job(index).is_some()
+    let mut drawn = axis::layouts::effective_layout(layout, index, choices, wizard);
+    if let Some(stone) = turning
+        && let (Some(held), Some(slot)) = (layout.stones.get(stone), drawn.stones.get_mut(stone))
     {
-        return layout.clone();
+        slot.clone_from(held);
     }
-    axis::layouts::posed_layout(layout, index, choices)
+    drawn
 }
 
 /// The rough is shown in place of a result (a pick on the rough needs it).
@@ -90,36 +52,10 @@ pub(in crate::gui::rough_plan) fn show_rough(host: &Rc<Host>) {
     }
 }
 
-/// The stones of the shown result changed (a box pose, a lock): the scene and the thumbnails are
-/// drawn again.
-pub(in crate::gui::rough_plan) fn stones_changed(host: &Rc<Host>) {
-    let count = host.session.borrow().run.layouts.len();
-    let selected = result_index(
-        host.window.global::<RoughPlanModel>().get_selected_result(),
-        count,
-    );
-    if let Some(index) = selected {
-        show_fit(host, index);
-    }
-    start_thumbnails(host);
-}
-
 /// The layout of result `index` changed while a stone is turned by hand: its scene is built again,
 /// from the layout as it is.
 pub(in crate::gui::rough_plan) fn redraw_result(host: &Rc<Host>, index: usize) {
     show_fit_with(host, index, false);
-}
-
-/// Selects result `result` and design row `group` again after the results were shown anew.
-pub(in crate::gui::rough_plan) fn reselect(host: &Rc<Host>, result: i32, group: i32) {
-    select_result(host, result);
-    host.window
-        .global::<RoughPlanModel>()
-        .set_selected_group(group);
-    if !host.session.borrow().view.building {
-        request_render(host);
-    }
-    axis::sync(host);
 }
 
 #[cfg(test)]
@@ -176,8 +112,9 @@ mod tests {
         }
     }
 
+    /// The planner's box poses are drawn, except the pose of the stone the wizard is turning.
     #[test]
-    fn the_box_poses_are_drawn_only_when_asked_for() {
+    fn the_box_poses_are_drawn_except_for_the_stone_being_turned() {
         let mut choices = PlanSettingsOverrides::default();
         choices.set_stone_choice(
             0,
@@ -188,43 +125,54 @@ mod tests {
             },
         );
         let planned = layout();
-        assert_eq!(drawn_layout(&choices, 0, &planned, false), planned);
-        assert_ne!(drawn_layout(&choices, 0, &planned, true), planned);
+        let wizard = PoseChoices::new();
+        assert_eq!(drawn_layout(&choices, &wizard, 0, &planned, Some(0)), planned);
+        assert_ne!(drawn_layout(&choices, &wizard, 0, &planned, None), planned);
         assert_eq!(
-            drawn_layout(&PlanSettingsOverrides::default(), 0, &planned, true),
+            drawn_layout(&PlanSettingsOverrides::default(), &wizard, 0, &planned, None),
             planned
         );
     }
 
+    /// What the view draws is the layout of `effective_layout`, with and without a rough
+    /// color: the wizard's pose stands on a stone only it chose, the planner's pose wins, and a
+    /// stone turned by hand (`posed` false) is drawn as it is.
     #[test]
-    fn the_planners_box_poses_win_over_the_wizards_for_a_plan_with_a_rough_color() {
-        let mut overrides = PlanSettingsOverrides::default();
-        let pose_of = |pose| StoneChoice {
-            pose,
-            ..StoneChoice::default()
-        };
-        overrides.set_stone_choice(0, 1, pose_of(3));
-        overrides.set_stone_choice(0, 2, pose_of(2));
-        overrides.set_stone_choice(1, 0, pose_of(1));
-        // A lock alone chooses no pose.
-        overrides.set_stone_choice(
+    fn the_drawn_layout_is_the_effective_layout_with_the_wizards_poses() {
+        let planned = layout();
+        let wizard = PoseChoices::from([((0, 0), 1)]);
+        let none = PlanSettingsOverrides::default();
+        let by_wizard = drawn_layout(&none, &wizard, 0, &planned, None);
+        assert_ne!(by_wizard, planned, "the wizard's pose 1 turns the stone");
+        assert_eq!(
+            by_wizard,
+            axis::layouts::effective_layout(&planned, 0, &none, &wizard)
+        );
+        assert_eq!(
+            drawn_layout(&none, &wizard, 0, &planned, Some(0)),
+            planned,
+            "the stone being turned is drawn as the layout holds it"
+        );
+        // The other stones keep the wizard's poses while one is turned by hand.
+        let mut two = planned.clone();
+        two.stones.push(planned.stones[0]);
+        let wizard_two = PoseChoices::from([((0, 0), 1), ((0, 1), 1)]);
+        let mid_turn = drawn_layout(&none, &wizard_two, 0, &two, Some(0));
+        assert_eq!(mid_turn.stones[0], two.stones[0]);
+        assert_eq!(mid_turn.stones[1], by_wizard.stones[0]);
+        // The planner's own pose wins on the stone both chose.
+        let mut own = PlanSettingsOverrides::default();
+        own.set_stone_choice(
             0,
-            4,
+            0,
             StoneChoice {
-                locked: true,
+                pose: 2,
                 ..StoneChoice::default()
             },
         );
-        let wizard = PoseChoices::from([((0, 0), 1), ((0, 1), 2), ((2, 0), 3)]);
-        let merged =
-            wizard_poses_with_planner_poses(&wizard, &overrides, 0).expect("a pose chosen");
-        // The wizard's stone stays, the conflict goes to the planner, and the new stone is added;
-        // other results' choices are not touched.
         assert_eq!(
-            merged,
-            PoseChoices::from([((0, 0), 1), ((0, 1), 3), ((0, 2), 2), ((2, 0), 3)])
+            drawn_layout(&own, &wizard, 0, &planned, None),
+            axis::layouts::posed_layout(&planned, 0, &own)
         );
-        // A result the planner chose no pose in keeps the wizard's choices as they are.
-        assert!(wizard_poses_with_planner_poses(&wizard, &overrides, 2).is_none());
     }
 }

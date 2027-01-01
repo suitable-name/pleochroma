@@ -9,22 +9,30 @@
 //! ("Connected for 12 min", "Last seen 3 h ago"), so no time zone is needed.
 
 use crate::{
-    control::{
-        backend::{CoordinatorBackend, CoordinatorStatus, DeviceStatus, PeerRole},
-        status::unix_now,
+    control::backend::{CoordinatorBackend, CoordinatorStatus, DeviceStatus, PeerRole},
+    gui::{
+        app::{ActiveBackend, AppWindow, DeviceRowData, DevicesState},
+        pages,
+        util::{
+            action::{ActionAnswer, run_action},
+            clipboard_thread,
+            rows::sync_rows,
+            shown::ShownCoordinator,
+            text::{ago_at, connected_text, coordinator_now},
+            timer,
+        },
     },
-    gui::app::{ActiveBackend, AppWindow, DeviceRowData, DevicesState},
 };
-use pleochroma_net::tls::fingerprint_from_hex;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use std::{cell::RefCell, rc::Rc, time::Duration};
-
-/// How often the page re-reads the status.
-const REFRESH: Duration = Duration::from_secs(1);
+use pleochroma_net::{
+    admin::status::ClientCertificates,
+    tls::{Fingerprint, fingerprint_from_hex},
+};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::{cell::RefCell, rc::Rc};
 
 thread_local! {
-    /// The refresh timer; a `Timer` stops when dropped, so it lives for the UI thread.
-    static REFRESH_TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    /// The coordinator the page showed at its last refresh.
+    static SHOWN: RefCell<ShownCoordinator> = const { RefCell::new(ShownCoordinator::new()) };
 }
 
 /// Connects the Devices page of `window` to `backend`: shows the current devices at once,
@@ -39,85 +47,111 @@ pub fn wire(window: &AppWindow, backend: &ActiveBackend) {
         let backend = backend.clone();
         move |fingerprint, name| {
             let name = name.trim().to_owned();
-            match parse_fingerprint(&fingerprint) {
-                Ok(fp) => run_action(&weak, &backend, move |b| b.rename(&fp, &name)),
-                Err(reason) => show_result(&weak, &backend, Err(reason)),
-            }
+            start_device_action(
+                &weak,
+                &backend,
+                "devices-rename-device",
+                fingerprint.as_str(),
+                move |b, fp| b.rename(&fp, &name),
+            );
         }
     });
     state.on_remove({
         let weak = window.as_weak();
         let backend = backend.clone();
-        move |fingerprint| match parse_fingerprint(&fingerprint) {
-            Ok(fp) => run_action(&weak, &backend, move |b| b.revoke(&fp)),
-            Err(reason) => show_result(&weak, &backend, Err(reason)),
+        move |fingerprint| {
+            start_device_action(
+                &weak,
+                &backend,
+                "devices-remove-device",
+                fingerprint.as_str(),
+                |b, fp| b.revoke(&fp),
+            );
         }
     });
     state.on_copy_fingerprint({
         let weak = window.as_weak();
-        move |fingerprint| {
-            if let Some(window) = weak.upgrade() {
-                let error = match copy_to_clipboard(&fingerprint) {
-                    Ok(()) => "",
-                    Err(_) => "The fingerprint could not be copied.",
-                };
-                window.global::<DevicesState>().set_error(error.into());
-            }
-        }
+        move |fingerprint| copy_fingerprint(&weak, fingerprint.to_string())
     });
 
     refresh(window, backend, &model);
-    let timer = Timer::default();
-    timer.start(TimerMode::Repeated, REFRESH, {
-        let weak = window.as_weak();
-        let backend = backend.clone();
-        move || {
+    // The one status feed hands the page a snapshot, and only while the page is shown.
+    let weak = window.as_weak();
+    let backend = backend.clone();
+    timer::register_page(
+        pages::DEVICES,
+        Rc::new(move |status: &CoordinatorStatus| {
             if let Some(window) = weak.upgrade() {
-                refresh(&window, &backend, &model);
+                refresh_with(&window, &backend, status, &model);
             }
-        }
-    });
-    REFRESH_TIMER.with(|slot| *slot.borrow_mut() = Some(timer));
+        }),
+    );
 }
 
-/// Runs `action` on the coordinator that is shown, on a helper thread (a remote coordinator
-/// can take seconds to answer), and shows the outcome on the UI thread.
-fn run_action<F>(weak: &slint::Weak<AppWindow>, backend: &ActiveBackend, action: F)
-where
-    F: FnOnce(&dyn CoordinatorBackend) -> Result<(), String> + Send + 'static,
+/// The name of the device `fingerprint` on the page, for the error text of an action; empty
+/// when the device is not listed (any more).
+fn device_name(window: &AppWindow, fingerprint: &str) -> String {
+    window
+        .global::<DevicesState>()
+        .get_devices()
+        .iter()
+        .find(|row| row.fingerprint == fingerprint)
+        .map_or_else(String::new, |row| row.name.to_string())
+}
+
+/// Runs `action` for the device `hex` (a fingerprint a dialog captured when it opened) on the
+/// coordinator that is shown, off the UI thread (a remote coordinator can take seconds to
+/// answer), and shows the outcome when it arrives. An answer from another coordinator than
+/// the one shown by then is dropped.
+fn start_device_action<F>(
+    weak: &slint::Weak<AppWindow>,
+    backend: &ActiveBackend,
+    thread: &'static str,
+    hex: &str,
+    action: F,
+) where
+    F: FnOnce(&dyn CoordinatorBackend, Fingerprint) -> Result<(), String> + Send + 'static,
 {
-    let shown = backend.get();
+    let fingerprint = match parse_fingerprint(hex) {
+        Ok(fingerprint) => fingerprint,
+        Err(reason) => {
+            if let Some(window) = weak.upgrade() {
+                window
+                    .global::<DevicesState>()
+                    .set_error(SharedString::from(reason));
+            }
+            return;
+        }
+    };
+    let target = weak
+        .upgrade()
+        .map_or_else(String::new, |window| device_name(&window, hex));
     let active = backend.clone();
-    let for_thread = weak.clone();
-    let spawned = std::thread::Builder::new()
-        .name("devices-command".to_owned())
-        .spawn(move || {
-            let result = action(shown.as_ref());
-            let _ = for_thread.upgrade_in_event_loop(move |window| {
-                finish_action(&window, &active, result);
-            });
-        });
-    if let Err(e) = spawned {
-        let reason = format!("Could not start the work: {e}");
-        show_result(weak, backend, Err(reason));
-    }
-}
-
-/// Shows an outcome that is already known, on the UI thread.
-fn show_result(weak: &slint::Weak<AppWindow>, backend: &ActiveBackend, result: Result<(), String>) {
-    if let Some(window) = weak.upgrade() {
-        finish_action(&window, backend, result);
-    }
+    run_action(
+        weak,
+        backend,
+        thread,
+        target,
+        move |b| action(b, fingerprint),
+        move |window, answer| finish_action(window, &active, &answer),
+    );
 }
 
 /// Shows the outcome of Rename or Remove access: an error in plain words, or none, and the
-/// new list at once.
-fn finish_action(window: &AppWindow, backend: &ActiveBackend, result: Result<(), String>) {
+/// new list at once. The answer of another coordinator than the one shown now is not shown.
+fn finish_action(window: &AppWindow, backend: &ActiveBackend, answer: &ActionAnswer) {
+    let Some(text) = answer.text_for(backend) else {
+        return;
+    };
     let state = window.global::<DevicesState>();
-    state.set_error(SharedString::from(result.err().unwrap_or_default()));
+    state.set_error(SharedString::from(text));
     // The rows model is the one `wire` put into the page.
     let rows = state.get_devices();
-    if let Some(model) = rows.as_any().downcast_ref::<VecModel<DeviceRowData>>() {
+    // The feed takes the new snapshot off the UI thread; without a feed (a test window) the
+    // page reads it itself.
+    if !timer::refresh_now()
+        && let Some(model) = rows.as_any().downcast_ref::<VecModel<DeviceRowData>>()
+    {
         refresh(window, backend, model);
     }
 }
@@ -129,49 +163,64 @@ fn parse_fingerprint(hex: &str) -> Result<pleochroma_net::tls::Fingerprint, Stri
 
 /// Reads the status and permissions and updates the page state and rows.
 fn refresh(window: &AppWindow, backend: &ActiveBackend, model: &VecModel<DeviceRowData>) {
+    let status = backend.get().status();
+    refresh_with(window, backend, &status, model);
+}
+
+/// [`refresh`] with a status the one feed (or the caller) already took.
+fn refresh_with(
+    window: &AppWindow,
+    backend: &ActiveBackend,
+    status: &CoordinatorStatus,
+    model: &VecModel<DeviceRowData>,
+) {
     let backend = backend.get();
-    let status = backend.status();
     let caps = backend.capabilities();
-    let now = unix_now();
-    let rows = device_rows(&status, now);
+    let now = coordinator_now(status.now);
+    let rows = device_rows(status, now);
     let online = rows.iter().filter(|row| row.online).count();
 
     let state = window.global::<DevicesState>();
+    if SHOWN.with(|shown| shown.borrow_mut().changed(&backend)) {
+        // Another coordinator: an old error or dialog is not about its devices.
+        state.set_error(SharedString::new());
+        state.set_rename_fp(SharedString::new());
+        state.set_remove_fp(SharedString::new());
+    }
+    close_dialogs_of_gone_devices(&state, &rows);
     state.set_heading(heading(rows.len()).into());
     state.set_online_text(if rows.is_empty() {
         SharedString::new()
     } else {
         format!("{online} online now").into()
     });
-    state.set_accept_any_certificate(accepts_any_certificate(&status));
-    state.set_can_rename(caps.rename);
-    state.set_can_remove(caps.revoke);
-    state.set_can_pair(caps.issue_tokens);
-    state.set_denied_reason(if caps.rename && caps.revoke {
+    state.set_accept_any_certificate(accepts_any_certificate(status));
+    state.set_can_rename(caps.rename());
+    state.set_can_remove(caps.revoke());
+    state.set_can_pair(caps.issue_tokens());
+    state.set_denied_reason(if caps.rename() && caps.revoke() {
         SharedString::new()
     } else {
         caps.denied_reason().into()
     });
-    sync_rows(model, rows);
+    sync_rows(model, rows, |row| row.fingerprint.clone());
 }
 
-/// Brings `model` to `rows` without resetting it when only row contents changed, so an open
-/// "..." menu or dialog survives the refresh.
-fn sync_rows(model: &VecModel<DeviceRowData>, rows: Vec<DeviceRowData>) {
-    let same_devices = model.row_count() == rows.len()
-        && rows.iter().enumerate().all(|(i, row)| {
-            model
-                .row_data(i)
-                .is_some_and(|old| old.fingerprint == row.fingerprint)
-        });
-    if same_devices {
-        for (i, row) in rows.into_iter().enumerate() {
-            if model.row_data(i).as_ref() != Some(&row) {
-                model.set_row_data(i, row);
-            }
-        }
-    } else {
-        model.set_vec(rows);
+/// Whether the device `fingerprint` is among `rows`.
+fn is_listed(fingerprint: &str, rows: &[DeviceRowData]) -> bool {
+    rows.iter().any(|row| row.fingerprint == fingerprint)
+}
+
+/// Closes the Rename and Remove access dialogs whose device left the list: they are about the
+/// fingerprint captured when they opened, and that device is gone.
+fn close_dialogs_of_gone_devices(state: &DevicesState<'_>, rows: &[DeviceRowData]) {
+    let rename = state.get_rename_fp();
+    if !rename.is_empty() && !is_listed(rename.as_str(), rows) {
+        state.set_rename_fp(SharedString::new());
+    }
+    let remove = state.get_remove_fp();
+    if !remove.is_empty() && !is_listed(remove.as_str(), rows) {
+        state.set_remove_fp(SharedString::new());
     }
 }
 
@@ -217,12 +266,9 @@ fn heading(count: usize) -> String {
 }
 
 /// Whether the status says every client certificate is accepted (the allowlist is skipped).
-/// The status carries this as a warning text; the page matches on its words.
+/// The status carries this as a typed fact, no longer as a warning text.
 fn accepts_any_certificate(status: &CoordinatorStatus) -> bool {
-    status.warnings.iter().any(|warning| {
-        let lower = warning.to_lowercase();
-        lower.contains("any client certificate") || lower.contains("any certificate")
-    })
+    status.client_certificates == ClientCertificates::AnyAccepted
 }
 
 /// The second line under a name: the platform, with the remote-administration role added.
@@ -253,113 +299,38 @@ fn icon_for(device: &DeviceStatus) -> i32 {
 /// "Connected for 12 min" while online, otherwise when it was last seen.
 fn since_text(device: &DeviceStatus, now: u64) -> String {
     if device.online {
-        return device.connected_since.map_or_else(
-            || "Connected".to_string(),
-            |since| {
-                let seconds = now.saturating_sub(since);
-                if seconds < 60 {
-                    "Connected just now".to_string()
-                } else {
-                    format!("Connected for {}", duration_text(seconds))
-                }
-            },
-        );
+        return connected_text(device.connected_since, now);
     }
     let Some(seen) = device.last_seen else {
         return "Never connected".to_string();
     };
-    let seconds = now.saturating_sub(seen);
-    match seconds {
-        0..=59 => "Last seen just now".to_string(),
-        60..=3599 => format!("Last seen {} min ago", seconds / 60),
-        3600..=86_399 => format!("Last seen {} h ago", seconds / 3600),
-        86_400..=172_799 => "Last seen yesterday".to_string(),
-        _ => format!("Last seen {} days ago", seconds / 86_400),
+    format!("Last seen {}", ago_at(now, seen))
+}
+
+/// Copies the fingerprint on the clipboard thread (the clipboard may wait for another program)
+/// and shows the outcome when it arrives. A fingerprint is public, so the clipboard is fine for it.
+fn copy_fingerprint(weak: &slint::Weak<AppWindow>, fingerprint: String) {
+    let started = clipboard_thread::copy_text(weak, fingerprint, |window, copied| {
+        window
+            .global::<DevicesState>()
+            .set_error(copy_error_text(copied.is_ok()).into());
+    });
+    if started.is_err()
+        && let Some(window) = weak.upgrade()
+    {
+        window
+            .global::<DevicesState>()
+            .set_error(copy_error_text(false).into());
     }
 }
 
-/// A span in plain words: "12 min", "2 h 5 min" or "3 days".
-fn duration_text(seconds: u64) -> String {
-    let minutes = seconds / 60;
-    if minutes < 60 {
-        format!("{minutes} min")
-    } else if minutes < 24 * 60 {
-        let (hours, rest) = (minutes / 60, minutes % 60);
-        if rest == 0 {
-            format!("{hours} h")
-        } else {
-            format!("{hours} h {rest} min")
-        }
+/// The page's error text after a copy: none when it worked.
+const fn copy_error_text(copied: bool) -> &'static str {
+    if copied {
+        ""
     } else {
-        let days = minutes / (24 * 60);
-        format!("{days} {}", if days == 1 { "day" } else { "days" })
+        "The fingerprint could not be copied."
     }
-}
-
-/// The platform's clipboard tool (the same ones the desktop app uses): the text is piped
-/// to its standard input. A fingerprint is public, so the clipboard is fine for it.
-#[cfg(target_os = "windows")]
-const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[("clip", &[])];
-/// See the Windows definition above.
-#[cfg(target_os = "linux")]
-const CLIPBOARD_TOOLS: &[(&str, &[&str])] =
-    &[("xclip", &["-selection", "clipboard"]), ("wl-copy", &[])];
-/// See the Windows definition above.
-#[cfg(target_os = "macos")]
-const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[("pbcopy", &[])];
-/// Platforms without a known clipboard tool: copying reports failure.
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[];
-
-/// Copies `text` to the clipboard with the first tool that works.
-///
-/// # Errors
-///
-/// The last tool's error, or `Unsupported` when the platform has none.
-fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
-    use std::{
-        io::Write as _,
-        process::{Command, Stdio},
-    };
-
-    let mut last = std::io::Error::from(std::io::ErrorKind::Unsupported);
-    for (program, args) in CLIPBOARD_TOOLS {
-        let mut command = Command::new(program);
-        command.args(*args);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt as _;
-            // CREATE_NO_WINDOW: no console flash from the console program `clip`.
-            command.creation_flags(0x0800_0000);
-        }
-        let spawned = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(e) => {
-                last = e;
-                continue;
-            }
-        };
-        // Dropping stdin closes the pipe; the tool exits at end of input.
-        if let Some(mut stdin) = child.stdin.take()
-            && let Err(e) = stdin.write_all(text.as_bytes())
-        {
-            drop(stdin);
-            last = e;
-            let _ = child.wait();
-            continue;
-        }
-        match child.wait() {
-            Ok(status) if status.success() => return Ok(()),
-            Ok(_) => last = std::io::Error::other("the clipboard tool failed"),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
 }
 
 #[cfg(test)]
@@ -453,10 +424,71 @@ mod tests {
             crate::control::backend::CoordinatorState::Running,
         );
         assert!(!accepts_any_certificate(&status));
-        status
-            .warnings
-            .push("Any client certificate is accepted".to_string());
+        status.client_certificates = ClientCertificates::AnyAccepted;
         assert!(accepts_any_certificate(&status));
+    }
+
+    // A dialog is about the fingerprint captured when it opened; it is open only while
+    // that device is listed, however the other rows moved.
+    #[test]
+    fn a_dialog_stays_with_its_device_when_rows_move() {
+        let row = |fp: &str| DeviceRowData {
+            fingerprint: fp.into(),
+            ..DeviceRowData::default()
+        };
+        let before = [row("aa"), row("bb"), row("cc")];
+        assert!(is_listed("cc", &before));
+        // The device in row 0 is removed elsewhere: "cc" moves from row 2 to row 1, and the
+        // dialog about "bb" must not silently turn into one about "cc".
+        let after = [row("bb"), row("cc")];
+        assert!(is_listed("bb", &after) && is_listed("cc", &after));
+        assert!(
+            !is_listed("aa", &after),
+            "a dialog about the removed device must close"
+        );
+        assert!(!is_listed("", &after));
+    }
+
+    // The page's relative times are the shared texts (one source), word for word.
+    #[test]
+    fn the_times_come_from_the_one_source() {
+        use crate::gui::util::text;
+        let mut offline = device(PeerRole::Viewer, "");
+        offline.last_seen = Some(1_000);
+        let mut online = device(PeerRole::Viewer, "");
+        online.online = true;
+        online.connected_since = Some(1_000);
+        for span in [
+            0_u64,
+            59,
+            60,
+            3_599,
+            3_600,
+            86_399,
+            86_400,
+            172_800,
+            40 * 86_400,
+        ] {
+            assert_eq!(
+                since_text(&offline, 1_000 + span),
+                format!("Last seen {}", text::ago(span))
+            );
+            if span >= 60 {
+                assert_eq!(
+                    since_text(&online, 1_000 + span),
+                    format!("Connected for {}", text::duration_text(span))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_worked_leaves_no_error() {
+        assert_eq!(copy_error_text(true), "");
+        assert_eq!(
+            copy_error_text(false),
+            "The fingerprint could not be copied."
+        );
     }
 
     #[test]

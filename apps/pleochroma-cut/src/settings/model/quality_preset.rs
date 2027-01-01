@@ -6,9 +6,9 @@
 //! ([`AppSettings::custom_quality`]), so picking Balanced and then Custom again brings the mix
 //! back. The tab only shows the choice; this file is the one place that knows the numbers.
 //!
-//! The three values keep living where they always did (`AppSettings::target_samples`,
-//! `render_width`/`render_height`, `max_bounces`), so the render loop, the exports and the
-//! remote worker read what they read before. The preset is the persisted choice on top of them.
+//! The three values live in `AppSettings::target_samples`,
+//! `render_width`/`render_height` and `max_bounces`, where the render loop, the exports and the
+//! remote worker read them. The preset is the persisted choice on top of them.
 
 use super::app_settings::AppSettings;
 use serde::{Deserialize, Serialize};
@@ -167,7 +167,7 @@ impl AppSettings {
             QualityPreset::Custom => self.custom_quality,
             fixed => fixed.fixed_values(),
         };
-        if let Some(values) = values {
+        if let Some(values) = values.map(QualityValues::bounded) {
             self.target_samples = values.samples;
             self.render_width = values.width;
             self.render_height = values.height;
@@ -206,6 +206,13 @@ mod tests {
         );
         assert_eq!(d.quality_preset, QualityPreset::Balanced);
         assert_eq!(d.quality_preset_shown(), QualityPreset::Balanced);
+    }
+
+    #[test]
+    fn the_default_quality_is_balanced_with_256_samples() {
+        let said = "`default_quality_shown` of the screenshot run changes with the default";
+        assert_eq!(QualityPreset::default().index(), 1, "{said}");
+        assert_eq!(AppSettings::default().target_samples, 256, "{said}");
     }
 
     #[test]
@@ -291,7 +298,7 @@ mod tests {
             settings,
             ..SettingsFile::default()
         };
-        let text = toml::to_string_pretty(&file).expect("serialises");
+        let text = toml::to_string_pretty(&file).expect("serializes");
         let back: SettingsFile = toml::from_str(&text).expect("parses");
         assert_eq!(back.settings.quality_preset, QualityPreset::Draft);
         assert_eq!(back.settings.custom_quality, file.settings.custom_quality);

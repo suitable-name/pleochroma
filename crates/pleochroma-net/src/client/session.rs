@@ -20,9 +20,7 @@ use super::accumulate::Accumulator;
 use crate::messages::StreamEvent;
 use crate::messages::{self, Cancel, ClientMessage};
 use serde::{Serialize, Serializer};
-#[cfg(feature = "render")]
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
 
 #[cfg(test)]
 mod tests;
@@ -40,10 +38,10 @@ const TILT_CURVES_VARIANT: u32 = 3;
 const FINAL_IMAGE_VARIANT: u32 = 5;
 /// The postcard index of `ClientMessage::RiRangeRequest`.
 #[cfg(feature = "render")]
-const RI_RANGE_VARIANT: u32 = 13;
+const RI_RANGE_VARIANT: u32 = 12;
 /// The postcard index of `ClientMessage::PatternScore`.
 #[cfg(feature = "render")]
-const PATTERN_SCORE_VARIANT: u32 = 14;
+const PATTERN_SCORE_VARIANT: u32 = 13;
 
 /// A request borrowed as the [`ClientMessage`] variant at `index`: serialises to the same
 /// bytes as `ClientMessage::Variant(Box::new(request.clone()))` without the clone.
@@ -134,7 +132,7 @@ pub fn send_render_request_for_peer<W: Write>(
 /// Returns [`ClientError::Net`] if writing fails.
 #[cfg(feature = "render")]
 pub fn send_ping<W: Write>(writer: &mut W, nonce: u64) -> Result<(), ClientError> {
-    messages::write_message(writer, &ClientMessage::Ping { nonce })?;
+    messages::write_control_message(writer, &ClientMessage::Ping { nonce })?;
     Ok(())
 }
 
@@ -247,11 +245,15 @@ pub fn send_contribution_with_link<W: Write>(
     Ok(())
 }
 
-/// Sends a `TILT_CURVES` request -- the client's `-> TiltCurvesRequest(...)`.
+/// Sends a `TILT_CURVES` request -- the client's `-> TiltCurvesRequest(...)` -- to a peer whose
+/// `WELCOME` advertised the zoning capability (`peer_zoning`) or did not.
 ///
 /// Writes `request` as the tagged [`ClientMessage::TiltCurvesRequest`] envelope, the way
-/// [`send_render_request_for_peer`] writes a `RenderRequest`. Only compiled under this crate's
-/// `render` feature -- check `crate::messages::Welcome::tilt_curves` before calling.
+/// [`send_render_request_for_peer`] writes a `RenderRequest`, with the same zoning rule: a zoned
+/// material's zones (`serde(skip)` in the scene) go ahead of it as a `ZoningPayload` under the
+/// request's id, and a zoned material for a peer without the capability is refused before
+/// anything is written (the peer would measure the base material instead). Only compiled under
+/// this crate's `render` feature -- check `crate::messages::Welcome::tilt_curves` before calling.
 ///
 /// The reply is a SINGLE [`crate::messages::TiltCurvesResponse`], read back with
 /// [`recv_tilt_curves_response`], never through the [`StreamEvent`] loop (scoped to `RENDER`'s
@@ -260,16 +262,18 @@ pub fn send_contribution_with_link<W: Write>(
 ///
 /// # Errors
 ///
-/// Returns [`ClientError::Net`] if writing fails.
+/// Returns [`ClientError::PeerLacksZoning`] as above, or [`ClientError::Net`] if writing fails.
 #[cfg(feature = "render")]
-pub fn send_tilt_curves_request<W: Write>(
+pub fn send_tilt_curves_request_for_peer<W: Write>(
     writer: &mut W,
     request: &crate::messages::TiltCurvesRequest,
+    peer_zoning: bool,
 ) -> Result<(), ClientError> {
+    write_zones_first(writer, request.request_id, &request.scene, peer_zoning)?;
     write_tagged(writer, TILT_CURVES_VARIANT, "TiltCurvesRequest", request)
 }
 
-/// Reads the single reply to a [`send_tilt_curves_request`] call.
+/// Reads the single reply to a [`send_tilt_curves_request_for_peer`] call.
 ///
 /// One blocking read of exactly one [`crate::messages::TiltCurvesResponse`]. A plain,
 /// un-epoch-gated read, matching how a [`crate::library::LibraryResponse`] is read:
@@ -283,32 +287,71 @@ pub fn send_tilt_curves_request<W: Write>(
 pub fn recv_tilt_curves_response<R: Read>(
     reader: &mut R,
 ) -> Result<crate::messages::TiltCurvesResponse, ClientError> {
-    Ok(messages::read_control_message(reader)?)
+    read_single_reply(reader)
 }
 
-/// Sends an `RI_RANGE` request -- the client's `-> RiRangeRequest(...)`.
+/// Reads one single-reply message of `T`, decided by its family tag (see
+/// [`crate::messages::single_reply`]).
 ///
-/// Writes `request` as the tagged [`ClientMessage::RiRangeRequest`] envelope, as
-/// [`send_tilt_curves_request`] does for tilt curves. Only compiled under this crate's `render`
-/// feature. The peer must speak the same `PROTOCOL_VERSION` and be render-capable (check
-/// `crate::messages::Welcome::tilt_curves`, which tracks `render.is_some()`). A build from before
-/// the request was added to this version is refused at the handshake by the build-hash check.
+/// A frame that carries `T`'s tag is the reply. The connection-level events a coordinator may
+/// have written to an idle connection since the request was sent, `CAPABILITY_CHANGED` and
+/// `PONG`, belong to the connection, not to any request, so a connection that carried a stream
+/// request earlier may deliver one ahead of the reply: they are skipped. Any other stream event
+/// (a stale `Progress` of an earlier stream request, say) is
+/// [`crate::messages::NetError::StrayStreamEvent`], and a reply of another family is
+/// [`crate::messages::NetError::WrongReplyFamily`]: the connection is out of sync and the
+/// caller drops it.
+///
+/// # Errors
+///
+/// [`ClientError::Net`] if reading fails, a frame is over the control limit, a frame does not
+/// decode, or a frame is neither a `T` nor a connection-level event.
+#[cfg(feature = "render")]
+pub fn read_single_reply<R: Read, T: messages::SingleReply>(
+    reader: &mut R,
+) -> Result<T, ClientError> {
+    loop {
+        match messages::read_single_reply_frame::<R, T>(reader)? {
+            messages::ReplyFrame::Reply(reply) => return Ok(reply),
+            messages::ReplyFrame::Stream(
+                crate::messages::StreamEvent::CapabilityChanged { .. }
+                | crate::messages::StreamEvent::Pong { .. },
+            ) => {}
+            messages::ReplyFrame::Stream(event) => {
+                return Err(messages::stray_stream_event(&event).into());
+            }
+        }
+    }
+}
+
+/// Sends an `RI_RANGE` request to a peer that may or may not speak zoning.
+///
+/// This is the client's `-> RiRangeRequest(...)`, as [`send_tilt_curves_request_for_peer`] does for tilt curves (the
+/// zones of a zoned material go first; a peer without the capability refuses it unsent).
+///
+/// Writes `request` as the tagged [`ClientMessage::RiRangeRequest`] envelope. Only compiled
+/// under this crate's `render` feature. The peer must speak the same `PROTOCOL_VERSION` and be
+/// render-capable (check `crate::messages::Welcome::tilt_curves`, which tracks
+/// `render.is_some()`). A build from before the request was added to this version is refused at
+/// the handshake by the build-hash check.
 ///
 /// The reply is a SINGLE [`crate::messages::RiRangeResponse`], read back with
 /// [`recv_ri_range_response`].
 ///
 /// # Errors
 ///
-/// Returns [`ClientError::Net`] if writing fails.
+/// Returns [`ClientError::PeerLacksZoning`] as above, or [`ClientError::Net`] if writing fails.
 #[cfg(feature = "render")]
-pub fn send_ri_range_request<W: Write>(
+pub fn send_ri_range_request_for_peer<W: Write>(
     writer: &mut W,
     request: &crate::messages::RiRangeRequest,
+    peer_zoning: bool,
 ) -> Result<(), ClientError> {
+    write_zones_first(writer, request.request_id, &request.scene, peer_zoning)?;
     write_tagged(writer, RI_RANGE_VARIANT, "RiRangeRequest", request)
 }
 
-/// Reads the single reply to a [`send_ri_range_request`] call: one blocking read of exactly one
+/// Reads the single reply to a [`send_ri_range_request_for_peer`] call: one blocking read of exactly one
 /// [`crate::messages::RiRangeResponse`], like [`recv_tilt_curves_response`].
 ///
 /// # Errors
@@ -318,31 +361,35 @@ pub fn send_ri_range_request<W: Write>(
 pub fn recv_ri_range_response<R: Read>(
     reader: &mut R,
 ) -> Result<crate::messages::RiRangeResponse, ClientError> {
-    Ok(messages::read_control_message(reader)?)
+    read_single_reply(reader)
 }
 
-/// Sends a `PATTERN_SCORE` request -- the client's `-> PatternScore(...)`.
+/// Sends a `PATTERN_SCORE` request -- the client's `-> PatternScore(...)` -- to a peer that does
+/// or does not speak zoning, as [`send_ri_range_request_for_peer`] does for RI ranges.
 ///
-/// Writes `request` as the tagged [`ClientMessage::PatternScore`] envelope, as
-/// [`send_ri_range_request`] does for RI ranges. Only compiled under this crate's `render`
-/// feature. The peer must speak the same `PROTOCOL_VERSION` and be render-capable (check
-/// `crate::messages::Welcome::tilt_curves`, which tracks `render.is_some()`).
+/// Writes `request` as the tagged [`ClientMessage::PatternScore`] envelope. Only compiled under
+/// this crate's `render` feature. The peer must speak the same `PROTOCOL_VERSION` and be
+/// render-capable (check `crate::messages::Welcome::tilt_curves`, which tracks
+/// `render.is_some()`).
 ///
 /// The reply is a SINGLE [`crate::messages::PatternScoreResponse`], read back with
 /// [`recv_pattern_score_response`].
 ///
 /// # Errors
 ///
-/// Returns [`ClientError::Net`] if writing fails.
+/// Returns [`ClientError::PeerLacksZoning`] for a zoned material and a peer without the
+/// capability, or [`ClientError::Net`] if writing fails.
 #[cfg(feature = "render")]
-pub fn send_pattern_score_request<W: Write>(
+pub fn send_pattern_score_request_for_peer<W: Write>(
     writer: &mut W,
     request: &crate::messages::PatternScoreRequest,
+    peer_zoning: bool,
 ) -> Result<(), ClientError> {
+    write_zones_first(writer, request.request_id, &request.scene, peer_zoning)?;
     write_tagged(writer, PATTERN_SCORE_VARIANT, "PatternScore", request)
 }
 
-/// Reads the single reply to a [`send_pattern_score_request`] call: one blocking read of exactly
+/// Reads the single reply to a [`send_pattern_score_request_for_peer`] call: one blocking read of exactly
 /// one [`crate::messages::PatternScoreResponse`], like [`recv_ri_range_response`].
 ///
 /// # Errors
@@ -352,7 +399,7 @@ pub fn send_pattern_score_request<W: Write>(
 pub fn recv_pattern_score_response<R: Read>(
     reader: &mut R,
 ) -> Result<crate::messages::PatternScoreResponse, ClientError> {
-    Ok(messages::read_control_message(reader)?)
+    read_single_reply(reader)
 }
 
 /// Sends a [`crate::library::LibraryRequest`] -- the client's `-> Library(...)`.
@@ -371,6 +418,31 @@ pub fn send_library_request<W: Write>(
     write_tagged(writer, LIBRARY_VARIANT, "Library", request)
 }
 
+/// Reads the single reply to a [`send_library_request`] call.
+///
+/// One blocking read of exactly one [`crate::library::LibraryResponse`], refused from its length
+/// prefix when the frame is over [`crate::library::MAX_LIBRARY_REPLY_LEN`] (before any of the
+/// body is read or allocated), and checked against [`crate::library::LibraryResponse::validate`]
+/// once decoded.
+///
+/// Always available, regardless of this crate's `render` feature. Every reader of a library
+/// reply goes through it, so the frame bound and the field limits are one rule.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Net`] if reading or decoding fails, the frame is over the bound, or a
+/// field breaks a limit ([`messages::NetError::LimitExceeded`]).
+pub fn recv_library_response<R: Read>(
+    reader: &mut R,
+) -> Result<crate::library::LibraryResponse, ClientError> {
+    let reply: crate::library::LibraryResponse =
+        messages::read_message_bounded(reader, crate::library::MAX_LIBRARY_REPLY_LEN)?;
+    reply
+        .validate()
+        .map_err(messages::NetError::LimitExceeded)?;
+    Ok(reply)
+}
+
 /// Sends a `CANCEL` for `request_id` -- the client's `-> CANCEL`.
 ///
 /// Does not touch any [`Accumulator`]; it naturally stops accepting payload for this
@@ -381,6 +453,6 @@ pub fn send_library_request<W: Write>(
 ///
 /// Returns [`ClientError::Net`] if writing fails.
 pub fn send_cancel<W: Write>(writer: &mut W, request_id: u32) -> Result<(), ClientError> {
-    messages::write_message(writer, &ClientMessage::Cancel(Cancel { request_id }))?;
+    messages::write_control_message(writer, &ClientMessage::Cancel(Cancel { request_id }))?;
     Ok(())
 }

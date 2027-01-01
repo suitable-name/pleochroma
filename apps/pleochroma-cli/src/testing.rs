@@ -4,11 +4,43 @@ use crate::outcome::Outcome;
 use pleochroma_cut_core::{ConstraintTier, Design, MaterialSelection, PreformSpec, ScheduleMeta};
 use pleochroma_editor::templates::gallery_design;
 use pleochroma_vault::test_designs::{self, TestDesign};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
+
+/// The cells of one CSV line, quotes taken off.
+fn csv_fields(line: &str) -> Vec<String> {
+    let (mut fields, mut field, mut quoted) = (Vec::new(), String::new(), false);
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' if quoted && characters.peek() == Some(&'"') => {
+                field.push('"');
+                characters.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => fields.push(std::mem::take(&mut field)),
+            other => field.push(other),
+        }
+    }
+    fields.push(field);
+    fields
+}
+
+/// The lines of a CSV text, each by its column names; every line has every column.
+pub fn csv_table(text: &str) -> Vec<BTreeMap<String, String>> {
+    let mut lines = text.lines();
+    let header = csv_fields(lines.next().expect("a header"));
+    lines
+        .map(|line| {
+            let values = csv_fields(line);
+            assert_eq!(values.len(), header.len(), "{line}");
+            header.iter().cloned().zip(values).collect()
+        })
+        .collect()
+}
 
 /// The standard round brilliant template of the New Design gallery, in diamond.
 pub fn template() -> Design {
-    gallery_design(1)
+    gallery_design(1).expect("the first gallery template is a usable spec")
 }
 
 /// A 1.72 round brilliant with no material name, for the retarget tests: retargeting it to

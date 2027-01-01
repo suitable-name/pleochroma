@@ -1,8 +1,8 @@
 //! The cached finished-solid convex hull vertices stored per design for the Rough Planner.
 //!
 //! See `crate::db::sqlite::Database::save_solid_extents_and_hull`/`solid_hulls_for` for the storage
-//! side and `crate::db::sqlite::Database::migrate_diagram_solid_hull_table` for why this
-//! is a side table keyed by `entry_id`.
+//! side and `DIAGRAM_SOLID_HULL_TABLE_SQL` in `crate::db::sqlite::migrations::schema` for why
+//! this is a side table keyed by `entry_id`.
 //!
 //! Stored in model units, design frame, as measured. The app rotates these vertices into
 //! the caliper frame as needed for fitting.
@@ -52,7 +52,10 @@ impl std::fmt::Display for SolidHullError {
 impl std::error::Error for SolidHullError {}
 
 /// One finished design's convex hull vertices in model units, design frame.
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// Serde is for the browser's worker messages and measurement cache; the SQLite columns are
+/// unchanged.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct SolidHull {
     /// The distinct vertices of the convex hull, in model units, design frame.
     pub vertices: Vec<[f32; 3]>,

@@ -36,8 +36,8 @@ export struct OptimizeCandidateRow {
     extinction_dir: int,
     yield_dir: int,
     // The face-up lightness ("L* 62.3", "-" when not measured), whether it beats the start
-    // (only the figure the run's goal pulls on is judged), and the predicted face-up colour
-    // as the screen shows it. `has_tone` is false when no colour was measured.
+    // (only the figure the run's goal pulls on is judged), and the predicted face-up color
+    // as the screen shows it. `has_tone` is false when no color was measured.
     tone: string,
     tone_dir: int,
     tone_swatch: color,
@@ -49,8 +49,17 @@ export struct OptimizeCandidateRow {
     look_tooltip: string,
 }
 
+// What the last run of Optimize came to.
+export enum OptimizeRunState { none, running, found, no-gain, nothing, stopped, failed }
+
 export global OptimizeModel {
+    // The state of the last run of Optimize; written with the status sentence by one function.
+    in property <OptimizeRunState> run_state: OptimizeRunState.none;
+
     // --- Objective ---
+    // The end of the Yield Weight slider, MAX_YIELD_WEIGHT of the editor crate. Rust sets it
+    // before the window shows.
+    in property <float> max_yield_weight: 1.0;
     // The seven presets, "Lively", then "Custom".
     in property <[string]> preset_labels: [];
     // Position in `preset_labels`; the last entry shows the three weight boxes, the
@@ -58,7 +67,7 @@ export global OptimizeModel {
     in-out property <int> preset_index: 0;
     // One line saying what the chosen preset favours.
     in property <string> preset_description: "";
-    // The size rule or the no-body-colour warning for the face-up colour objective; empty
+    // The size rule or the no-body-color warning for the face-up color objective; empty
     // hides it. Shown only while `tone_active`.
     in property <string> tone_note: "";
     // A tone preset is chosen or the Custom Tone slider is away from zero.
@@ -66,6 +75,9 @@ export global OptimizeModel {
     // The presets the Simple interface lists: `preset_labels` without the last entry,
     // "Custom" (which needs the weight boxes). Same order, so the same positions.
     in property <[string]> simple_preset_labels: [];
+    // The tooltip of each tile, in the order of `preset_labels`; the Simple list has the same
+    // positions.
+    in property <[string]> preset_hints: [];
 
     // --- What may change ---
     // Move tiers that are pinned to a scale value too, turning each about the edge it keeps
@@ -101,35 +113,41 @@ export global OptimizeModel {
     in property <bool> results_stale: false;
     in property <OptimizeCandidateRow> baseline_row;
     in property <[OptimizeCandidateRow]> candidate_rows: [];
-    // The face-up colour of the starting stone and of the picked candidate.
+    // The face-up color of the starting stone and of the picked candidate.
     in property <OptimizeToneSwatches> tone_swatches;
     // The line under the pattern rows of the picked candidate's figures; empty while the rows
     // are not shown.
     in property <string> result_note: "";
+    // Why the list of changed tiers cannot be shown; empty when it can.
+    in property <string> change_note;
     // The sentence of the "Explore Paths" offer after a run that found nothing or little; empty
     // hides the offer box.
     in property <string> paths_offer: "";
     // The picked candidate, or -1 for none (the starting stone).
-    in-out property <int> selected_candidate: -1;
+    in property <int> selected_candidate: -1;
+    // A candidate of this tab is on the stone or being solved for it (the Preview box).
+    in property <bool> previewing: false;
     // How many starting arrangements the search tries, as typed (1 to 32).
     in-out property <string> starts_text: "8";
 
-    // The combo box changed to this position.
+    // The tile at this position was picked.
     callback preset_changed(int);
     // "Vary anchored tiers" was ticked or unticked by the cutter.
-    callback vary_toggled(bool);
+    callback vary_toggled();
     // The angle ranges table was opened or closed.
     callback ranges_toggled(bool);
     // A range field was edited: tier position, minimum text, maximum text.
     callback range_edited(int, string, string);
     // Back to the default ranges.
     callback reset_ranges();
-    // A budget, candidates or polish setting changed, so the time estimate needs redoing.
+    // A setting that the hint, the tone note or the time estimate depends on changed.
     callback settings_edited();
     // A row of the candidate list was clicked; -1 is the starting stone.
     callback select_candidate(int);
     // The "Explore Paths" offer was clicked: open Paths on the same design.
     callback explore_paths_clicked();
+    // 0 Search, 1 Tune, 2 Paths: puts the tab on that view.
+    callback show_view(int);
 
     // Whether a setting the Simple interface hides is not at its default, so the tab can say
     // "Some advanced settings are in use." Arguments, in order: "Vary anchored tiers" ticked,

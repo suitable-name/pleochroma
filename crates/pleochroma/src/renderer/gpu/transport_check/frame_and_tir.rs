@@ -14,8 +14,8 @@ use crate::{
 use glam::Vec3;
 
 use super::{
-    SHADER_SRC, STOKES_SAMPLES, StokesCaseBankConfig, UlpAccumulator, UlpCheckResult,
-    run_stokes_case_bank,
+    InCheck, SHADER_SRC, STOKES_SAMPLES, SelfCheck, StokesCaseBankConfig, UlpAccumulator,
+    UlpCheckResult, run_stokes_case_bank,
 };
 
 // ---------------------------------------------------------------------------------
@@ -101,10 +101,14 @@ fn cpu_frame_rotation(c: &FrameRotationCase) -> [f32; 4] {
 }
 
 /// Runs the frame rotation check against the CPU reference.
-#[must_use]
+///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the bank
+/// when its dispatch or readback fails or the context recorded a GPU failure.
 pub fn run_frame_rotation(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<FrameRotationCase> {
+) -> SelfCheck<UlpCheckResult<FrameRotationCase>> {
     let cases = build_frame_rotation_cases();
     let config = StokesCaseBankConfig {
         entry_point: "frame_rotation_main",
@@ -165,10 +169,13 @@ fn cpu_tir_retardation(c: &TirRetardationCase) -> [f32; 4] {
 }
 
 /// Runs the tir retardation check against the CPU reference.
-#[must_use]
+///
+/// # Errors
+///
+/// As [`run_frame_rotation`].
 pub fn run_tir_retardation(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<TirRetardationCase> {
+) -> SelfCheck<UlpCheckResult<TirRetardationCase>> {
     let cases = build_tir_retardation_cases();
     let config = StokesCaseBankConfig {
         entry_point: "tir_retardation_main",
@@ -256,11 +263,16 @@ fn cpu_signed_psi(c: &SignedPsiCase) -> f32 {
 
 /// Runs the signed psi check against the CPU reference.
 ///
+/// # Errors
+///
+/// As [`run_frame_rotation`].
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_signed_psi(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<SignedPsiCase> {
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
+pub fn run_signed_psi(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<SignedPsiCase>> {
     let cases = build_signed_psi_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -296,8 +308,10 @@ pub fn run_signed_psi(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("frame_and_tir::run_signed_psi")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total, "frame_and_tir::run_signed_psi")?;
 
     let mut acc = UlpAccumulator::new(
         "signed_frame_rotation_psi",
@@ -307,7 +321,7 @@ pub fn run_signed_psi(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
     for (idx, case) in cases.iter().enumerate() {
         acc.record(case, "psi", cpu_signed_psi(case), gpu_out[idx]);
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -389,13 +403,16 @@ fn cpu_tir_phase_delta(c: &TirPhaseDeltaCase) -> f32 {
 
 /// Runs the tir phase delta check against the CPU reference.
 ///
+/// # Errors
+///
+/// As [`run_frame_rotation`].
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_tir_phase_delta(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<TirPhaseDeltaCase> {
+) -> SelfCheck<UlpCheckResult<TirPhaseDeltaCase>> {
     let cases = build_tir_phase_delta_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -431,8 +448,10 @@ pub fn run_tir_phase_delta(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("frame_and_tir::run_tir_phase_delta")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total, "frame_and_tir::run_tir_phase_delta")?;
 
     let mut acc = UlpAccumulator::new(
         "tir_phase_delta",
@@ -448,5 +467,45 @@ pub fn run_tir_phase_delta(
             tir_phase_delta_floor(case),
         );
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wide 2e-3 rad floor of `tir_phase_delta` applies only inside the
+    /// critical-angle zone (a handful of the bank's cases); every other case, the grazing sweep
+    /// included, is compared under the 1e-5 floor, so a phase error of 1e-3 rad away from the
+    /// critical angle fails.
+    #[test]
+    fn the_wide_tir_phase_floor_is_confined_to_the_critical_zone() {
+        let cases = build_tir_phase_delta_cases();
+        let wide: Vec<&TirPhaseDeltaCase> = cases
+            .iter()
+            .filter(|c| tir_phase_delta_floor(c) > TIR_PHASE_DELTA_ABS_FLOOR)
+            .collect();
+        assert!(!wide.is_empty(), "the critical zone is not in the bank");
+        assert!(
+            wide.len() * 10 < cases.len(),
+            "{} of {}",
+            wide.len(),
+            cases.len()
+        );
+        let ordinary = cases
+            .iter()
+            .find(|c| tir_phase_delta_floor(c) <= TIR_PHASE_DELTA_ABS_FLOOR && c.sin_i > 0.99)
+            .expect("the bank holds a TIR case away from the critical angle");
+        let delta = cpu_tir_phase_delta(ordinary);
+        let mut acc =
+            UlpAccumulator::new("tir", TIR_PHASE_DELTA_ULP_BUDGET, TIR_PHASE_DELTA_ABS_FLOOR);
+        acc.record_with_floor(
+            ordinary,
+            "delta",
+            delta,
+            delta + 1e-3,
+            tir_phase_delta_floor(ordinary),
+        );
+        assert!(!acc.finish().passed());
+    }
 }

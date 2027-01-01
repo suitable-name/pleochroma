@@ -1,25 +1,18 @@
 //! Retarget analysis and manufacturing checks, with a mandatory original-meet gate.
 //! Geometry is captured before Shift and retained independently of mutable analyses.
 
-use crate::solve_policy::design_to_gpu_planes_from_solved;
 use glam::DVec3;
-use pleochroma::{
-    geometry::{
-        meet_solver::SolvedTier,
-        stone_metrics::{SolidMesh, SolidStatus, StoneProportions},
-        tool::ToolPrimitive,
-    },
-    optics::raytracer::FacetFinish,
+use pleochroma::geometry::{
+    meet_solver::SolvedTier,
+    stone_metrics::{SolidMesh, SolidStatus, StoneProportions},
 };
 use pleochroma_cut_core::{
     DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, ManufacturabilityWarning,
     check_manufacturability,
     design::{
-        girdle_band::girdle_band_in,
-        hinge::{
-            FacetSide, SolidFacets, TierHinge, solid_facets_in, tier_hinges_in, tier_plane_ranges,
-        },
-        is_girdle_angle, is_horizontal_angle,
+        girdle_band::{corner_resolution, girdle_band_in},
+        hinge::{FacetSide, SolidFacets, TierHinge, solid_facets_in, tier_hinges_in},
+        is_girdle_angle, is_horizontal_angle, tier_plane_ranges_aligned,
     },
 };
 use std::{
@@ -67,11 +60,16 @@ pub struct StoneAnalysis {
     pub preservation:
         Option<std::sync::Arc<pleochroma_cut_core::meet_preservation::MeetPreservationBaseline>>,
     /// Authored state that produced this analysis; never reconstructed from summary figures.
-    pub authored: Option<std::sync::Arc<Design>>,
+    authored: Option<std::sync::Arc<Design>>,
+    /// Shared by clones of one original. Candidate analyses allocate no memo.
+    pub(super) columns: Option<std::sync::Arc<std::sync::Mutex<super::metrics::OriginalColumns>>>,
     /// The solved masts the figures below come from.
     pub solved: Vec<SolvedTier>,
     /// The stone's planes (`planes_from_solved`), as `(normal, offset)`.
     pub planes: Vec<(DVec3, f64)>,
+    /// The closed solid mesh of [`Self::planes`] the figures were measured from, kept so a
+    /// caller that needs the live facets (a fix comparing two stones) does not build it again.
+    pub mesh: std::sync::Arc<SolidMesh>,
     /// Which planes of `planes` each tier contributes, in tier order.
     pub ranges: Vec<Range<usize>>,
     /// The girdle thickness as a percentage of the stone's width, if there is a girdle.
@@ -112,33 +110,10 @@ pub struct StoneAnalysis {
 }
 
 impl StoneAnalysis {
-    /// The concave tools cut out of this stone's [`Self::planes`], resolved from the design
-    /// this analysis measured ([`Self::authored`]) by [`Design::tools_for_scoring`]. Empty for
-    /// a design without concave tiers, for tiers that do not resolve, and for an analysis built
-    /// without its design.
-    ///
-    /// The optical columns are measured on these tools too, so the figures describe the stone
-    /// with its tools and not its flat shell.
+    /// The authored design that produced this analysis.
     #[must_use]
-    pub fn tools(&self) -> Vec<ToolPrimitive> {
-        self.authored
-            .as_ref()
-            .map_or_default(|design| design.tools_for_scoring(&self.planes))
-    }
-
-    /// The finish of each of this stone's facets: `finishes[i]` is the finish of `planes[i]`,
-    /// from the design this analysis measured ([`Self::authored`]) via
-    /// [`Design::facet_finishes_from_solved`]. Empty for a design without a frosted facet, and
-    /// for an analysis built without its design.
-    ///
-    /// Measured together with [`Self::tools`], so the figures describe the frosted stone and
-    /// not a polished one.
-    #[must_use]
-    pub fn finishes(&self) -> Vec<FacetFinish> {
-        self.authored.as_ref().map_or_default(|design| {
-            let gpu_planes = design_to_gpu_planes_from_solved(design, &self.solved);
-            design.facet_finishes_from_solved(&self.solved, &gpu_planes)
-        })
+    pub fn authored(&self) -> Option<&Design> {
+        self.authored.as_deref()
     }
 
     /// This stone with its girdle band thickened by `delta` (in the stone's own units): the
@@ -205,144 +180,11 @@ impl StoneAnalysis {
 /// move when a half of the stone is translated vertically.
 const MIN_VERTICAL_NORMAL: f64 = 1e-9;
 
-/// Why a retargeted design is not acceptable.
-#[derive(Debug, Clone, PartialEq)]
-pub enum InvalidReason {
-    /// A hard original-meet or shape-preservation failure.
-    Preservation(String),
-    /// The design does not solve.
-    DoesNotSolve(String),
-    /// The facets no longer enclose a finite stone.
-    NotClosed,
-    /// The girdle has no facet left.
-    GirdleGone,
-    /// The girdle is much thinner than before.
-    GirdleTooThin {
-        /// The original thickness, percent of the stone's width.
-        was_percent: f64,
-        /// The new thickness, percent of the stone's width.
-        now_percent: f64,
-    },
-    /// The girdle gets too thin at its corners: its thinnest point is much thinner than
-    /// before, or runs to a knife edge. The overall girdle figure can stay exactly as it was.
-    GirdleThinAtCorners {
-        /// The original thinnest point, percent of the stone's width.
-        was_percent: f64,
-        /// The new thinnest point, percent of the stone's width.
-        now_percent: f64,
-    },
-    /// A table or culet ended up on the wrong side of the girdle.
-    FlatOffGirdle {
-        /// The side the flat facet should be on.
-        side: FacetSide,
-    },
-    /// A tier lost every facet.
-    TierLost {
-        /// The tier's name.
-        name: String,
-    },
-    /// A tier lost some of its facets.
-    TierPartlyLost {
-        /// The tier's name.
-        name: String,
-        /// How many facets disappear.
-        lost: usize,
-        /// How many facets the tier has.
-        total: usize,
-    },
-    /// A tier's facets became too small to cut.
-    FacetsTooSmall {
-        /// The tier's name.
-        name: String,
-    },
-    /// A tier that follows a relation cannot follow it once the tiers it reads have moved
-    /// (the result is not a facet angle, or the relations read each other in a loop).
-    RelationFails(String),
-}
+mod reason;
+pub use reason::InvalidReason;
 
-impl InvalidReason {
-    /// The reason as one plain sentence for the dialog.
-    #[must_use]
-    pub fn message(&self) -> String {
-        match self {
-            Self::Preservation(why) => why.clone(),
-            Self::DoesNotSolve(why) => {
-                format!("The retargeted design cannot be solved ({why}).")
-            }
-            Self::NotClosed => "The retargeted facets no longer enclose a stone.".to_string(),
-            Self::GirdleGone => "The girdle disappears.".to_string(),
-            Self::GirdleTooThin {
-                was_percent,
-                now_percent,
-            } => format!(
-                "The girdle gets much thinner: {now_percent:.1} % of the width, was {was_percent:.1} %."
-            ),
-            Self::GirdleThinAtCorners {
-                was_percent,
-                now_percent,
-            } if *now_percent <= KNIFE_EDGE_PERCENT => format!(
-                "The girdle runs to a knife edge at its corners (was {was_percent:.2} % of the width at its thinnest point)."
-            ),
-            Self::GirdleThinAtCorners {
-                was_percent,
-                now_percent,
-            } => format!(
-                "The girdle gets too thin at its corners: {now_percent:.2} % of the width at its thinnest point, was {was_percent:.2} %."
-            ),
-            Self::FlatOffGirdle {
-                side: FacetSide::Crown,
-            } => "The table would sit below the top of the girdle.".to_string(),
-            Self::FlatOffGirdle {
-                side: FacetSide::Pavilion,
-            } => "The culet would sit above the bottom of the girdle.".to_string(),
-            Self::TierLost { name } => format!("{name}: all its facets disappear."),
-            Self::TierPartlyLost { name, lost, total } => {
-                format!("{name}: {lost} of {total} facets disappear.")
-            }
-            Self::FacetsTooSmall { name } => {
-                format!("{name}: its facets become too small to cut.")
-            }
-            Self::RelationFails(why) => format!(
-                "A tier that follows a relation cannot follow it after this change ({}).",
-                why.trim_end_matches('.')
-            ),
-        }
-    }
-}
-
-/// How a retarget's masts were chosen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetargetStrategy {
-    /// Only angles changed: nothing in the design was a pinned mast that could be
-    /// re-anchored (every moving facet re-solves from its meets).
-    AnglesOnly,
-    /// Every pinned facet turns about its girdle corners, so the girdle keeps its outline
-    /// and height.
-    Anchored,
-    /// As [`Self::Anchored`], and the table and culet heights are refitted to keep their size.
-    AnchoredRefit,
-    /// The Optimize search: every crown and pavilion facet may take any angle within the
-    /// range, and turns about its girdle corners, so the girdle stays; the table and culet
-    /// heights are refitted to keep their size.
-    Optimized,
-}
-
-impl RetargetStrategy {
-    /// One sentence for the dialog.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AnglesOnly => "Only the angles change; the facets re-solve from their meets.",
-            Self::Anchored => "Each facet turns about its girdle edge, so the girdle stays.",
-            Self::AnchoredRefit => {
-                "Each facet turns about its girdle edge, and the table and culet heights are refitted to keep their size."
-            }
-            Self::Optimized => {
-                "Each crown and pavilion angle was searched within your range. Every facet turns about its girdle edge, so the girdle stays, and the table and culet heights are refitted to keep their size."
-            }
-        }
-    }
-}
+mod strategy;
+pub use strategy::RetargetStrategy;
 
 /// The overall verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +225,9 @@ pub struct ValidityFigures {
     /// How much the girdle band was thickened to keep its corners, as a percentage of the
     /// original band thickness (the girdle allowance's rung that was used), or `None` when
     /// the girdle keeps its thickness.
+    ///
+    /// The detail line that quotes it describes the thickening alone, not the whole change:
+    /// the angles may have moved the crown-to-pavilion ratio and the flats with them.
     pub girdle_thickened_percent: Option<f64>,
 }
 
@@ -391,7 +236,7 @@ pub struct ValidityFigures {
 pub struct RetargetValidity {
     /// The verdict.
     pub status: ValidityStatus,
-    /// Every reason the candidate is invalid (empty unless `status` is `Invalid`).
+    /// Why the candidate failed or could not be checked. Empty for a valid candidate.
     pub reasons: Vec<InvalidReason>,
     /// Things worth knowing that do not make the candidate invalid.
     pub warnings: Vec<String>,
@@ -401,12 +246,27 @@ pub struct RetargetValidity {
     pub look: Option<pleochroma_cut_core::LookReport>,
     /// The figures behind the verdict line.
     pub figures: ValidityFigures,
-    /// How the masts were chosen.
+    /// The outcome after projection, meet repair and the validity checks.
     pub strategy: RetargetStrategy,
 }
 
-fn percent(value: Option<f64>, decimals: usize) -> String {
-    value.map_or_else(|| "none".to_string(), |v| format!("{v:.decimals$} %"))
+/// One headline clause for a figure pair: `girdle 5.9 % (was 5.9 %)` when both are known,
+/// `no table (was 56 %)` when only the original had the figure, `table 40 % (had none)` when
+/// only the retargeted stone has it, and nothing when neither does.
+fn figure_clause(
+    name: &str,
+    now: Option<f64>,
+    was: Option<f64>,
+    decimals: usize,
+) -> Option<String> {
+    match (now, was) {
+        (Some(now), Some(was)) => Some(format!(
+            "{name} {now:.decimals$} % (was {was:.decimals$} %)"
+        )),
+        (None, Some(was)) => Some(format!("no {name} (was {was:.decimals$} %)")),
+        (Some(now), None) => Some(format!("{name} {now:.decimals$} % (had none)")),
+        (None, None) => None,
+    }
 }
 
 impl RetargetValidity {
@@ -428,20 +288,33 @@ impl RetargetValidity {
             warnings: Vec::new(),
             look: None,
             figures: ValidityFigures::default(),
-            strategy: RetargetStrategy::AnglesOnly,
+            strategy: RetargetStrategy::Failed,
         }
     }
 
     /// The verdict for a candidate [`judge`] returned `reasons` for (empty means valid),
     /// with the girdle and table figures read from `original` and the candidate's own
-    /// analysis.
+    /// analysis. The proposed strategy records whether a refit or optimization ran.
+    /// The verdict describes the differences that survived the check.
     #[must_use]
     pub fn judged(
         original: &StoneAnalysis,
         candidate: &Result<StoneAnalysis, InvalidReason>,
-        reasons: Vec<InvalidReason>,
+        mut reasons: Vec<InvalidReason>,
         strategy: RetargetStrategy,
     ) -> Self {
+        let strategy = if reasons.is_empty() {
+            candidate
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|analysis| strategy.delivered(original, analysis))
+                .unwrap_or_else(|reason| {
+                    reasons.push(reason);
+                    RetargetStrategy::Failed
+                })
+        } else {
+            RetargetStrategy::Failed
+        };
         let now = candidate.as_ref().ok();
         let girdle_now = now.and_then(|analysis| analysis.girdle_percent);
         let thinnest_now = now.and_then(|analysis| analysis.girdle_thinnest_percent);
@@ -494,6 +367,18 @@ impl RetargetValidity {
         self
     }
 
+    /// This verdict with whether every tier that met a point of the original still meets one
+    /// on the stone cut so far ([`super::keep_meets::meets_kept_in`]): a valid verdict of a
+    /// stone that lost a meet carries [`super::keep_meets::MEETS_NOT_KEPT`] as a warning.
+    #[must_use]
+    pub fn with_meets_kept(mut self, kept: bool) -> Self {
+        if !kept && self.status == ValidityStatus::Valid {
+            self.warnings
+                .push(super::keep_meets::MEETS_NOT_KEPT.to_string());
+        }
+        self
+    }
+
     /// `true` when Apply may go ahead: only a valid verdict. An invalid one fails a check, and
     /// an unchecked one has no candidate stone to apply.
     #[must_use]
@@ -501,30 +386,26 @@ impl RetargetValidity {
         self.status == ValidityStatus::Valid
     }
 
-    /// The thinnest-point clause of the headline, `, thinnest point 0.40 % (was 0.25 %)`, or
+    /// The thinnest-point clause of the headline, `thinnest point 0.40 % (was 0.25 %)`, or
     /// nothing when the figures are missing or the thinnest point is no different from the
     /// girdle figure the headline already quotes.
-    fn thinnest_clause(&self) -> String {
+    fn thinnest_clause(&self) -> Option<String> {
         let figures = &self.figures;
         let (Some(now), Some(was)) = (figures.thinnest_now, figures.thinnest_was) else {
-            return String::new();
+            return None;
         };
         let adds_nothing = figures
             .girdle_now
             .is_some_and(|girdle| (girdle - now).abs() <= THINNEST_SHOWN_FROM);
-        if adds_nothing {
-            String::new()
-        } else {
-            format!(", thinnest point {now:.2} % (was {was:.2} %)")
-        }
+        (!adds_nothing).then(|| format!("thinnest point {now:.2} % (was {was:.2} %)"))
     }
 
-    /// The depth clause of the headline, `, depth 61 % (was 58 %)`, or nothing when either
+    /// The depth clause of the headline, `depth 61 % (was 58 %)`, or nothing when either
     /// depth figure is missing.
-    fn depth_clause(&self) -> String {
+    fn depth_clause(&self) -> Option<String> {
         match (self.figures.depth_now, self.figures.depth_was) {
-            (Some(now), Some(was)) => format!(", depth {now:.0} % (was {was:.0} %)"),
-            _ => String::new(),
+            (Some(now), Some(was)) => Some(format!("depth {now:.0} % (was {was:.0} %)")),
+            _ => None,
         }
     }
 
@@ -535,18 +416,32 @@ impl RetargetValidity {
     /// thinnest point 0.40 % (was 0.25 %), table ...`, when that differs from the girdle
     /// figure: the overall figure cannot show a thin corner. The depth clause closes the
     /// line when both depth figures are known, so the cutter sees the silhouette change.
+    ///
+    /// The valid headline is built from the clauses whose figures exist. The girdle and table
+    /// clauses name a figure missing on one side in words: `no table (was 56 %)` when the
+    /// retargeted stone has none, `table 40 % (had none)` when only the original had one. A
+    /// figure missing on both sides drops its clause, as do a missing thinnest point or depth;
+    /// a verdict with no clause at all is just `Valid`.
     #[must_use]
     pub fn headline(&self) -> String {
         match self.status {
-            ValidityStatus::Valid => format!(
-                "Valid: girdle {} (was {}){}, table {} (was {}){}",
-                percent(self.figures.girdle_now, 1),
-                percent(self.figures.girdle_was, 1),
-                self.thinnest_clause(),
-                percent(self.figures.table_now, 0),
-                percent(self.figures.table_was, 0),
-                self.depth_clause(),
-            ),
+            ValidityStatus::Valid => {
+                let figures = &self.figures;
+                let clauses: Vec<String> = [
+                    figure_clause("girdle", figures.girdle_now, figures.girdle_was, 1),
+                    self.thinnest_clause(),
+                    figure_clause("table", figures.table_now, figures.table_was, 0),
+                    self.depth_clause(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if clauses.is_empty() {
+                    "Valid".to_string()
+                } else {
+                    format!("Valid: {}", clauses.join(", "))
+                }
+            }
             ValidityStatus::Invalid => {
                 let first = self
                     .reasons
@@ -558,7 +453,7 @@ impl RetargetValidity {
                 let why = self
                     .reasons
                     .first()
-                    .map_or_else(String::new, InvalidReason::message);
+                    .map_or_else(String::new, |reason| reason.message_for(Subject::Current));
                 format!("Could not check this change. The current design has a problem: {why}")
             }
         }
@@ -567,6 +462,11 @@ impl RetargetValidity {
     /// The reasons after the first, one sentence each (the headline already quotes the
     /// first), then the crown-to-pavilion ratio line when both ratios are known, then the
     /// warnings.
+    ///
+    /// A valid verdict whose girdle band was thickened adds a line about the thickening
+    /// alone: the thickening by itself leaves the plan view, the table and culet size and the
+    /// crown-to-pavilion ratio as they were. The line says nothing about the rest of the
+    /// change, which may have moved the ratio and the flats.
     #[must_use]
     pub fn detail_lines(&self) -> Vec<String> {
         let skip = usize::from(self.status == ValidityStatus::Invalid);
@@ -588,7 +488,7 @@ impl RetargetValidity {
             && let Some(percent) = self.figures.girdle_thickened_percent
         {
             lines.push(format!(
-                "The girdle was thickened by {percent:.0} % so its corners keep their thickness; plan view, table and culet size and crown-to-pavilion ratio are unchanged."
+                "The girdle was thickened by {percent:.0} % so its corners keep their thickness; the thickening by itself leaves the plan view, the table and culet size and the crown-to-pavilion ratio as they were."
             ));
         }
         lines.extend(self.warnings.iter().cloned());
@@ -601,7 +501,13 @@ pub use geometry::polygon_area;
 use geometry::{mean_height, rings_by_plane};
 
 mod analysis;
-pub use analysis::{analyze, analyze_controlled, analyze_solved};
+pub(in crate::retarget) use analysis::analyze_solved_controlled;
+pub use analysis::{AnalysisStop, analyze, analyze_controlled};
+#[cfg(test)]
+pub(in crate::retarget) use analysis::{preparations, solve_runs};
+
+mod message;
+pub use message::Subject;
 
 /// Whether a girdle whose thinnest point was `was_percent` of the width and is now `now_percent`
 /// has thinned out at its corners: it runs to a knife edge, or it is under
@@ -612,36 +518,62 @@ fn thins_out_at_corners(was_percent: f64, now_percent: f64) -> bool {
         && (now_percent <= KNIFE_EDGE_PERCENT || now_percent < MIN_GIRDLE_FRACTION * was_percent)
 }
 
+/// Compares a candidate with the original and returns every reason it is not acceptable,
+/// with the preservation facts of the validation it made.
+///
+/// The facts are `None` when it could not validate: no original network, no authored
+/// candidate, a candidate that did not analyse, or a validation that refused the candidate.
+/// `design` is the original design (for tier names; a retarget never adds or removes
+/// tiers, so the candidate's tier positions are the same). An empty reason list means valid.
+#[must_use]
+pub fn judge_with_facts(
+    design: &Design,
+    original: &StoneAnalysis,
+    candidate: &Result<StoneAnalysis, InvalidReason>,
+) -> (
+    Vec<InvalidReason>,
+    Option<pleochroma_cut_core::meet_preservation::PreservationFacts>,
+) {
+    let candidate = match candidate {
+        Ok(analysis) => analysis,
+        Err(reason) => return (vec![reason.clone()], None),
+    };
+    let mut reasons = Vec::new();
+    let mut facts = None;
+    match (&original.preservation, &candidate.authored) {
+        (Some(baseline), Some(authored)) => {
+            if let Err(error) = crate::session::check_delivered_relations(authored) {
+                reasons.push(InvalidReason::RelationFails(
+                    crate::edit_error_text::materialize_error_text(authored, &error),
+                ));
+            }
+            match baseline.validate(
+                authored,
+                pleochroma_cut_core::meet_preservation::PreservationPolicy::RETARGET,
+            ) {
+                Ok(validated) => facts = Some(validated),
+                Err(error) => reasons.push(InvalidReason::Preservation(error)),
+            }
+        }
+        (None, _) => reasons.push(InvalidReason::MissingBaseline),
+        (Some(_), None) => reasons.push(InvalidReason::MissingValidation),
+    }
+    reasons.extend(stone_reasons(design, original, candidate));
+    (reasons, facts)
+}
+
 /// Compares a candidate with the original and returns every reason it is not acceptable.
 ///
-/// `design` is the original design (for tier names; a retarget never adds or removes
-/// tiers, so the candidate's tier positions are the same). An empty result means valid.
+/// [`judge_with_facts`] without the preservation facts: `design` is the original design (for
+/// tier names; a retarget never adds or removes tiers, so the candidate's tier positions are
+/// the same). An empty result means valid.
 #[must_use]
 pub fn judge(
     design: &Design,
     original: &StoneAnalysis,
     candidate: &Result<StoneAnalysis, InvalidReason>,
 ) -> Vec<InvalidReason> {
-    let candidate = match candidate {
-        Ok(analysis) => analysis,
-        Err(reason) => return vec![reason.clone()],
-    };
-    let mut reasons = Vec::new();
-    match (&original.preservation, &candidate.authored) {
-        (Some(baseline), Some(authored)) => {
-            if let Err(error) = baseline.validate(
-                authored,
-                pleochroma_cut_core::meet_preservation::PreservationPolicy::RETARGET,
-            ) {
-                reasons.push(InvalidReason::Preservation(error.to_string()));
-            }
-        }
-        _ => reasons.push(InvalidReason::Preservation(
-            "Original meet validation is missing; recompute this candidate.".into(),
-        )),
-    }
-    reasons.extend(stone_reasons(design, original, candidate));
-    reasons
+    judge_with_facts(design, original, candidate).0
 }
 
 /// [`judge`] without the meet-preservation check: every reason the finished STONE is not
@@ -660,6 +592,17 @@ pub fn judge_stone(
     match candidate {
         Ok(analysis) => stone_reasons(design, original, analysis),
         Err(reason) => vec![reason.clone()],
+    }
+}
+
+/// How deep a flat's ring lies inside the girdle band, in the stone's own units: positive
+/// inside, negative outside. A crown-side flat (a table) is measured down from the band's
+/// top; a pavilion-side one (a culet) is measured up from its bottom.
+fn depth_inside_band(flat: &FlatRing, band: (f64, f64)) -> f64 {
+    let (low, high) = band;
+    match flat.side {
+        FacetSide::Crown => high - flat.height,
+        FacetSide::Pavilion => flat.height - low,
     }
 }
 
@@ -701,21 +644,26 @@ fn stone_reasons(
         });
     }
 
-    if let Some((low, high)) = candidate.girdle_band {
-        for flat in &original.flats {
+    if let Some(band) = candidate.girdle_band {
+        let tolerance = corner_resolution(&candidate.planes);
+        for was in &original.flats {
             let Some(now) = candidate
                 .flats
                 .iter()
-                .find(|other| other.tier_index == flat.tier_index)
+                .find(|other| other.tier_index == was.tier_index)
             else {
                 continue;
             };
-            let off_side = match flat.side {
-                FacetSide::Crown => now.height <= high,
-                FacetSide::Pavilion => now.height >= low,
-            };
-            if off_side {
-                reasons.push(InvalidReason::FlatOffGirdle { side: flat.side });
+            let inside_now = depth_inside_band(now, band);
+            let inside_was = original
+                .girdle_band
+                .map_or(f64::NEG_INFINITY, |band| depth_inside_band(was, band));
+            if inside_now > tolerance && inside_now > inside_was + tolerance {
+                reasons.push(InvalidReason::FlatOffGirdle {
+                    tier_index: now.tier_index,
+                    tier_id: design.tier_ids.get(now.tier_index).copied(),
+                    side: now.side,
+                });
             }
         }
     }
@@ -731,11 +679,15 @@ fn stone_reasons(
         if was.alive > 0 && now.alive == 0 {
             reported.insert(index);
             reasons.push(InvalidReason::TierLost {
+                tier_index: index,
+                tier_id: design.tier_ids.get(index).copied(),
                 name: name_of(index),
             });
         } else if now.alive < was.alive {
             reported.insert(index);
             reasons.push(InvalidReason::TierPartlyLost {
+                tier_index: index,
+                tier_id: design.tier_ids.get(index).copied(),
                 name: name_of(index),
                 lost: was.alive - now.alive,
                 total: was.total,
@@ -746,6 +698,8 @@ fn stone_reasons(
     for &index in &candidate.undersized {
         if !original.undersized.contains(&index) && !reported.contains(&index) {
             reasons.push(InvalidReason::FacetsTooSmall {
+                tier_index: index,
+                tier_id: design.tier_ids.get(index).copied(),
                 name: name_of(index),
             });
         }

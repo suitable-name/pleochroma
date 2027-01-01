@@ -369,14 +369,14 @@ fn scanned_designs(kind: Kind, rows: usize, designs: usize) -> usize {
     }
 }
 
-/// Prints the `MEASURE VA-6` line of one case.
+/// Prints the `MEASURE text_search` line of one case.
 fn print_case(case: &str, designs: usize, results: [Timed; 4], kind: Kind) {
     let [api, fold_sql, stored, no_notes] = results;
     let scanned = to_f64(scanned_designs(kind, api.1, designs));
     let saved = (fold_sql.0 - stored.0) / fold_sql.0;
     let saved_without_notes = (fold_sql.0 - no_notes.0) / fold_sql.0;
     println!(
-        "MEASURE VA-6 case={case} designs={designs} angle_rows={} result={} api_ms={:.3} \
+        "MEASURE text_search case={case} designs={designs} angle_rows={} result={} api_ms={:.3} \
          fold_sql_ms={:.3} stored_ms={:.3} stored_no_notes_ms={:.3} api_rows_per_ms={:.1} \
          stored_rows_per_ms={:.1} share_saved_by_stored={saved:.2} \
          share_saved_by_stored_no_notes={saved_without_notes:.2}",
@@ -399,7 +399,7 @@ fn measure_library(designs: usize) {
     seed_library(&stored, designs);
     let (fill_ms, bytes) = add_folded_columns(&stored);
     println!(
-        "MEASURE VA-6 case=fill_stored_columns designs={designs} fill_ms={fill_ms:.3} \
+        "MEASURE text_search case=fill_stored_columns designs={designs} fill_ms={fill_ms:.3} \
          folded_bytes={bytes}"
     );
 
@@ -447,7 +447,7 @@ fn measure_library(designs: usize) {
 #[ignore = "timing tool: measures the library text search and its count, with fold() and with stored folded text; run with --release -- --ignored --nocapture"]
 fn timing_text_search_with_and_without_stored_folded_text() {
     println!(
-        "MEASURE VA-6 columns: designs=library size, angle_rows=angle rows (a tenth carry a note), \
+        "MEASURE text_search columns: designs=library size, angle_rows=angle rows (a tenth carry a note), \
          result=rows of the page (at most {SEARCH_RESULT_CAP}) or the count, api_ms=the public call \
          (search_diagrams_display / count_matching_diagrams), fold_sql_ms=the same predicate \
          written by hand on the same database, stored_ms=that predicate on stored folded \

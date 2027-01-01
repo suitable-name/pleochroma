@@ -1,5 +1,10 @@
 # AI representation and action-capacity review
 
+This review describes the 26 October 2026 checkout. For current behavior, see the
+[environment guide](../README.md), [imitation objective and replay](../../../apps/pleochroma-trainer/IMITATION.md)
+and [active revisions](../../../apps/pleochroma-trainer/THROUGHPUT_DIAGNOSTICS.md#active-built-in-revisions).
+
+
 Source review dated 2026-10-26. Scope: `crates/pleochroma-ai` and `apps/pleochroma-trainer`. Other geometry/material sources were read to establish the contract, not edited. No database, training run, build, test, benchmark or Clippy execution was used. This document cannot establish empirical accuracy or GPU numerical parity.
 
 This report supersedes the parameter-count, composed-policy-only, imitation-action-loss and teacher-search descriptions in `training-math-review-2026-10-26.md`. That earlier report remains useful historical analysis of the component objective, projected secants and numerical caveats. Its claims that imitation does not differentiate through `tanh`, and that a zero central derivative necessarily produces no teacher action, no longer describe the updated code.

@@ -4,7 +4,7 @@
 //! Every other public entry point in `renderer::gpu` is a *check*: it renders one
 //! hardcoded scene and reports a verdict. This module is the callable counterpart --
 //! hand it a scene, camera and resolution and get pixels back -- and introduces no
-//! physics of its own. `encode_and_dispatch` is the single buffer-binding/dispatch
+//! physics of its own. `encode_and_dispatch_with_tables` is the single buffer-binding/dispatch
 //! routine, shared with `estimator_check::dispatch_transport`, so the Tier 2/Tier 3
 //! equivalence checks exercise exactly the code this module ships.
 //!
@@ -33,9 +33,9 @@
 //! long that takes a given adapter -- a chunk sized for a fast discrete GPU could take
 //! 2-3s on a slow integrated one, inside Windows' ~2s TDR watchdog window.
 //! [`GpuFrameRenderer::next_chunk_pixels`] sizes each chunk after the first toward
-//! [`TARGET_CHUNK_MS`], from an exponential moving average of ns-per-tuple measured
-//! dispatch-submission to readback-completion (see
-//! [`GpuFrameRenderer::drain_pending_chunk`]). `chunk_budget_bytes` stays a hard
+//! [`TARGET_CHUNK_MS`], from an exponential moving average of ns-per-tuple,
+//! booked from the previous read-back (or the chunk's own submission, when later) to the
+//! chunk's own read-back (see [`GpuFrameRenderer::drain_pending_chunk`]). `chunk_budget_bytes` stays a hard
 //! ceiling this can only shrink below, never exceed. Before any measurement exists,
 //! dispatches use [`FIRST_DISPATCH_MAX_TUPLES`] instead, so a cold adapter's first
 //! chunk alone cannot trip a TDR.
@@ -84,8 +84,9 @@
 //! [`staging_needs_growth`]), mirroring [`GpuFrameRenderer::ensure_capacity`]'s policy
 //! for `outputs`. [`GpuFrameRenderer::dispatch_chunk`] therefore uploads nothing at all
 //! via [`bind_groups::build_chunk_bind_group`]: only `queue.write_buffer`s into
-//! already-allocated buffers. The wasm32 [`GpuFrameRenderer::accumulate_async`] path has no
-//! such overlap and keeps uploading through `bind_groups::build_bind_group`.
+//! already-allocated buffers. The wasm32 [`GpuFrameRenderer::accumulate_async`] path runs on
+//! the same persistent chunk buffers and `bind_groups::build_chunk_bind_group`; it awaits the
+//! map instead of blocking, and has no such overlap.
 //!
 //! # Material-class kernel specialisation
 //!
@@ -101,11 +102,11 @@
 //! equivalence checks make (`classify_material` never returns GENERIC). A session that
 //! renders one or two classes never pays the others' shader-compile cost.
 //!
-//! [`classify_material`] is the single place that decision is made, and MIRRORS (never
-//! duplicates) `renderer::buffers::GpuGemMaterial::encode`'s own
-//! `is_anisotropic`/`has_biaxial_delta` derivation: biaxial takes priority, then
-//! uniaxial (non-cubic with birefringence magnitude above the same 1e-4 threshold
-//! `encode` uses), else isotropic. `accumulate_via_pipeline` lets
+//! [`classify_material`] selects the class using the same rule as
+//! `renderer::buffers::GpuGemMaterial::encode`. A noncubic material with any nonzero
+//! principal-index offset or independent dispersion curves selects a crystal class, with
+//! a biaxial indicatrix selecting biaxial and the other crystal materials selecting
+//! uniaxial. The remaining materials use the isotropic class. `accumulate_via_pipeline` lets
 //! `run_chunk_equivalence`/`run_specialisation_equivalence` force a specific
 //! pipeline for the same material, which is what proves the two agree.
 //!
@@ -133,11 +134,12 @@
 //!   pixel instead, reused unchanged from the remote path.
 //! - **Material routing.** `GemMaterial::gpu_supported` is this crate's routing predicate.
 //!   [`GpuFrameRenderer::accumulate`] declines a material it rejects with
-//!   [`GpuFrameError::UnsupportedMaterial`], so such a material renders on the CPU.
+//!   [`GpuFrameError::SceneDeclined`], so such a material renders on the CPU.
 //!   Every Beer-Lambert/extinction-transmittance site whose CPU twin calls
-//!   `crate::simd::exp_f32x8` -- `apply_absorption` (`absorption.rs`), the achromatic
+//!   `crate::simd::exp_f32x8` -- `apply_absorption_solved` (`absorption.rs`), the achromatic
 //!   scatter/survive branches of `maybe_scatter_or_extinguish`, and
-//!   `nee_contribution_hg_scatter`'s medium transmittance (all in `scattering.rs`) --
+//!   `nee_contribution_hg_scatter`'s medium transmittance (`maybe_scatter_or_extinguish` in
+//!   `scattering/hg.rs`, the NEE function in `scattering/hg_nee.rs`) --
 //!   has a WGSL twin (`exp_poly`, in `transport_physics/04_scattering.wgsl`) that ports
 //!   `exp_f32x8`'s scalar reference op-for-op (same Cody-Waite reduction, same `mul_add`
 //!   placement, same coefficients), not the `exp()` builtin, at each of those call sites in
@@ -168,7 +170,7 @@
 //!   (no-op) on the CPU -- so a hybrid CPU/GPU HDR frame never disagrees by that
 //!   transform's own non-exact-inverse floor (`max|B*A - I| ~= 5.2e-7`), the way it would
 //!   if only one side applied the transform. [`GpuFrameError::UnsupportedEnvironment`] is
-//!   reachable: [`build_hdr_env`] returns it
+//!   reachable: the device's `HdrEnvCache` returns it
 //!   for an HDR map whose texel buffer would exceed the
 //!   device's `max_storage_buffer_binding_size` (see
 //!   [`crate::renderer::env_map_gpu::HdrEnvGpuData::fits_storage_binding`]).
@@ -180,8 +182,8 @@
 //! still the default for every existing caller) dispatches the same per-ray physics
 //! through a different kernel SHAPE: ray state in storage buffers instead of per-thread
 //! locals, one bounce of every still-alive ray as its own dispatch, so a divergent
-//! material no longer keeps a whole warp/wavefront resident through the entire bounce
-//! loop the way the megakernel's single mega-dispatch does. See
+//! material keeps a whole warp/wavefront resident only through one bounce, not through the
+//! entire bounce loop the way the megakernel's single mega-dispatch does. See
 //! `shaders/wavefront_transport.wgsl`'s own header comment for the full kernel sequence
 //! and determinism argument; this section covers the HOST side.
 //!
@@ -212,9 +214,9 @@
 //! no compaction shrinkage this is `max_bounces` times the megakernel's total
 //! register/cache traffic for the same rays, paid as actual VRAM bandwidth instead
 //! of registers -- the trade this pipeline makes is register-pressure
-//! relief in exchange for this bandwidth and the compaction round's
-//! own synchronous host stall (see [`GpuFrameRenderer::run_wavefront_bounce_rounds`]'s
-//! doc comment).
+//! relief in exchange for this bandwidth and the active list's copy between rounds (see
+//! [`GpuFrameRenderer::dispatch_chunk_wavefront`]'s doc comment: the rounds run on the device
+//! without a host wait).
 //!
 //! ## When to prefer which
 //!
@@ -262,33 +264,62 @@
 //! runs twice, the twin rule of `event_wavefront::compare` where two kernels run the same
 //! expressions).
 
-use std::{sync::atomic::AtomicBool, time::Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 use glam::Vec3;
 
-use crate::{geometry::tool::ToolPrimitive, renderer::gpu::GpuAcquireError};
+use crate::renderer::gpu::GpuAcquireError;
 
 mod accumulate;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use accumulate::check_sample_count;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use accumulate::preflight_browser_frame;
 #[cfg(target_arch = "wasm32")]
 mod async_impl;
+// The batch path reads every chunk back with a blocking wait, which the browser cannot run.
+#[cfg(not(target_arch = "wasm32"))]
 mod batch;
 mod bind_groups;
-// The path cache's phase B passes: a child of this module (it needs the renderer's private state),
-// kept beside the phase B kernel source in `renderer/gpu/path_cache/`.
-#[path = "../path_cache/pass.rs"]
+// The path cache's phase B passes: a child of this module (it needs the renderer's private state).
+// The phase B kernel source is in `renderer/gpu/path_cache/`. Native only: the pass waits
+// for every chunk with a blocking read, which the browser cannot run.
+#[cfg(not(target_arch = "wasm32"))]
 mod cached_pass;
 mod dispatch;
+// The wavefront pipeline's blocking chunk dispatch; native only, like the wavefront itself.
+#[cfg(not(target_arch = "wasm32"))]
+mod dispatch_wavefront;
 // The equivalence self-tests: with the feature `gpu-self-test` and in this crate's unit tests.
+#[cfg(test)]
+pub(crate) mod absorption_hoist_tests;
 #[cfg(any(test, feature = "gpu-self-test"))]
 mod equivalence;
+#[cfg(not(target_arch = "wasm32"))]
+mod execution;
+#[cfg(not(target_arch = "wasm32"))]
+pub use execution::{FrameDispatch, FrameExecution, FramePath};
 mod failure;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use failure::FaultedExit;
+mod kernel_patch;
 #[cfg(test)]
 mod legacy_specialisation_tests;
 mod live;
-mod live_source;
+pub(crate) mod live_source;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod lost_light_tests;
+// The browser path's open-frame mark; the unit tests run it on the host.
+#[cfg(any(target_arch = "wasm32", test))]
+mod open_frame;
+#[cfg(not(target_arch = "wasm32"))]
+mod picture_generation;
 mod prepared;
 mod readback;
 mod renderer;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use picture_generation::PictureGeneration;
 mod resident;
 mod scene_buffers;
 mod sorted;
@@ -296,33 +327,64 @@ mod sorted_plan;
 mod specialisation;
 mod staged;
 mod tables_buffer;
-mod tables_source;
+pub(crate) mod tables_source;
 mod tray_shadow_buffer;
 pub(crate) mod tray_shadow_source;
+mod turn_types;
 #[cfg(not(target_arch = "wasm32"))]
 mod warmup;
 mod workload;
 
 #[cfg(test)]
+mod browser_path_pin_tests;
+#[cfg(test)]
+mod chunk_params_tests;
+#[cfg(test)]
+mod clock_guard_tests;
+#[cfg(test)]
+mod doc_pin_tests;
+
+#[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod gpu_hardware_tests;
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod hdr_env_share_tests;
+
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod cache_tests;
+
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod live_hardware_tests;
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod slow_chunk_tests;
+
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod exit_classification_tests;
+
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod tables_hardware_tests;
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod collect_hardware_tests;
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod hdr_rotation_hardware_tests;
 
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod sky_axis_hardware_tests;
+
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
 mod sorted_tests;
+
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod wavefront_round_tests;
+
+#[cfg(all(test, feature = "gpu", not(target_arch = "wasm32")))]
+mod wavefront_device_rounds_tests;
 
 // `GpuPipelineKind` itself is defined in `renderer::gpu_backend`, NOT
 // here, and re-exported -- see that module's own doc comment on why `GpuBackend` exists
@@ -337,41 +399,63 @@ pub(crate) use renderer::{collect_applies, resolve_estimator};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use batch::StreamBound;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use batch::{BatchEvent, BatchState};
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use bind_groups::TransportDispatchArgs;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use cached_pass::GpuPhaseBParams;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use cached_pass::{CachedSlabJob, CachedSlabProgress, SlabGeometry};
+#[cfg(test)]
+pub(in crate::renderer::gpu) use dispatch::build_chunk_params;
 #[cfg(any(test, feature = "gpu-self-test"))]
-pub(crate) use dispatch::encode_and_dispatch;
+pub(crate) use dispatch::encode_and_dispatch_with_tables;
 pub(crate) use dispatch::environment_params;
+#[cfg(any(test, feature = "gpu-self-test"))]
+pub(crate) use dispatch::{FrameParamInputs, frame_params};
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub use equivalence::{
     ChunkEquivalenceResult, PipelineEquivalenceResult, SceneTwinReport, SpecialisationCaseResult,
-    SpecialisationEquivalenceResult, diagnose_event_wavefront, run_chunk_equivalence,
+    SpecialisationEquivalenceResult, SubmittedKey, diagnose_event_wavefront, run_chunk_equivalence,
     run_event_wavefront_equivalence, run_pipeline_equivalence, run_specialisation_equivalence,
     run_wavefront_determinism,
 };
-pub(crate) use live::{GpuReduceLiveParams, LivePass, LiveSums, live_pixel_indices};
+#[cfg(test)]
+pub(crate) use live::live_pixel_indices;
+pub(crate) use live::{GpuReduceLiveParams, try_live_pixel_indices};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use live::{LivePass, LivePixelPlan, LiveSums};
 pub(crate) use live_source::{LIVE_PIXELS_BINDING, LIVE_REDUCE_ENTRY, LIVE_REDUCE_SHADER_SRC};
 pub use prepared::{
-    DECLINE_INVALID, DECLINE_TOO_MANY_TOOLS, DECLINE_UNSUPPORTED, DeclineReason, PreparedPicture,
+    DECLINE_DEVICE_LOST, DECLINE_INVALID, DECLINE_REJECTED, DECLINE_TOO_MANY_TOOLS,
+    DECLINE_UNSUPPORTED, DeclineReason, PreparedPicture, error_reason,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use prepared::nothing_to_build;
 pub(crate) use readback::GpuReduceParams;
 pub use renderer::GpuFrameRenderer;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use resident::ResidentCheck;
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use scene_buffers::TransportOutputs;
-pub(crate) use scene_buffers::{HdrEnvKey, SceneBufferInputs, build_hdr_env, hdr_env_key};
+#[cfg(test)]
+pub(crate) use scene_buffers::build_hdr_env;
+pub(crate) use scene_buffers::{HdrEnvKey, SceneBufferInputs, hdr_env_key};
 pub use sorted_plan::{SortedSettings, SortedSwitch, sorted_requested};
 pub use specialisation::{classify_material, classify_material_with_tables, material_class};
 pub use staged::stage_ends_requested;
 pub(crate) use tables_buffer::{OpticsTablesGpu, tables_supported_by};
+#[cfg(test)]
+pub(crate) use tables_source::megakernel_uses_tables;
 pub(crate) use tables_source::{
     event_wavefront_live_generate_source_for, event_wavefront_source_for,
     event_wavefront_uses_tables,
 };
+pub use turn_types::AccumulateOutcome;
+pub(crate) use turn_types::TurnRequest;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use turn_types::{ChunkCursor, ChunkTurnOutcome};
 pub use workload::TimingKeyMode;
 
 /// `spectral_transport.wgsl` alone is not valid WGSL: the transport physics units must come
@@ -392,6 +476,7 @@ const REDUCE_SHADER_SRC: &str = include_str!("../../shaders/reduce_xyz.wgsl");
 /// [`SHADER_SRC`] is (see that constant's own doc comment and `build.rs`'s own doc
 /// comment on `generate_transport_shaders`). Used only when
 /// [`GpuPipelineKind::Wavefront`] is selected -- see [`GpuFrameRenderer::set_pipeline_kind`].
+#[cfg(not(target_arch = "wasm32"))]
 const WAVEFRONT_SHADER_SRC: &str = include_str!(concat!(
     env!("OUT_DIR"),
     "/wavefront_transport.generated.wgsl"
@@ -416,7 +501,8 @@ const DEBUG_BUFFER_FLOATS: usize = 8;
 /// how many chunks a frame takes, never what a frame can contain.
 pub const CHUNK_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// Target wall-clock duration for one dispatch-to-drain cycle, in milliseconds.
+/// Target wall-clock duration of one chunk, in milliseconds. The time of a chunk is booked
+/// from the previous read-back (or its own submission, when later) to its own read-back.
 ///
 /// [`GpuFrameRenderer::next_chunk_pixels`] sizes every chunk after the first toward this,
 /// from an EMA of measured ns/tuple (see [`GpuFrameRenderer::ns_per_tuple_ema`]) -- a slow
@@ -442,6 +528,7 @@ const FIRST_DISPATCH_MAX_TUPLES: usize = 32_768;
 /// Smoothing factor for [`GpuFrameRenderer::ns_per_tuple_ema`]'s exponential moving
 /// average -- low enough that one unusual dispatch (cold cache, driver hiccup) doesn't
 /// whipsaw the next chunk's size, high enough to track a real throughput change quickly.
+#[cfg(not(target_arch = "wasm32"))]
 const CHUNK_TIMING_EMA_ALPHA: f64 = 0.3;
 
 /// `transport_main`'s declared `@workgroup_size(64)` -- a dispatch of `n` workgroups
@@ -459,7 +546,11 @@ const MAX_WORKGROUPS_PER_DIMENSION: usize = 65_535;
 
 /// Why a GPU frame could not be produced. Every variant is a condition the caller is
 /// expected to handle by falling back to the CPU tracer -- none is a bug.
+///
+/// `#[non_exhaustive]`: a later cause is a new variant, so a caller outside the
+/// crate keeps a fallback arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum GpuFrameError {
     /// No usable adapter or device on this machine. Expected on plenty of systems; see
     /// [`GpuContext::acquire`](crate::renderer::gpu::GpuContext::acquire).
@@ -467,7 +558,7 @@ pub enum GpuFrameError {
     /// The scene's environment cannot be dispatched as-is.
     ///
     /// Every [`EnvironmentSource`] variant has an `env_mode`, `HdrMap` included (see
-    /// [`dispatch::environment_params`]). This is returned when [`scene_buffers::build_hdr_env`]
+    /// [`dispatch::environment_params`]). This is returned when the device's `HdrEnvCache`
     /// declines an HDR map whose texel buffer exceeds the device's
     /// `max_storage_buffer_binding_size` (`HdrEnvGpuData::fits_storage_binding` decides).
     /// Callers fall back to the CPU tracer, which has no such ceiling. See
@@ -480,10 +571,13 @@ pub enum GpuFrameError {
     /// megakernel (`needed` is `MEGAKERNEL_STORAGE_BUFFERS`). WebGPU's baseline is 8;
     /// the adapter offered `available`. The backend declines to the CPU tracer.
     DeviceLimits { needed: u32, available: u32 },
-    /// The scene's material is one [`GemMaterial::gpu_supported`] rejects, such as a zoned
-    /// material or one with more absorption bands than the GPU encoding holds. Carries the
-    /// material's name, for a log line that says which stone.
+    /// The material of a cached (path reuse) pass is one [`GemMaterial::gpu_supported`]
+    /// rejects, such as a zoned stone with a mesh-shell zone or a material with more absorption
+    /// bands than the GPU encoding holds. Carries the material's name, for a log line that says
+    /// which stone. The frame entries decline such a material as [`Self::SceneDeclined`].
     UnsupportedMaterial(String),
+    /// A shared frame or GPU kernel constraint declined this request.
+    SceneDeclined(crate::renderer::gpu_backend::GpuSceneDecline),
     /// The device stopped making forward progress -- a `Device::poll` timeout/error, a
     /// buffer-mapping callback failure, or an unreadable mapped range. Carries a
     /// human-readable message for the caller's log line. Unlike every other variant here,
@@ -506,7 +600,9 @@ pub enum GpuFrameError {
     ///
     /// The legacy wavefront kernels have no live variant, a device may not fit the live pixel
     /// list in one storage binding, and a shader unit may have lost the line the live variant
-    /// patches. Like the other routing declines, the caller traces the pass elsewhere.
+    /// patches. It is also what the blocking frame path answers in a browser, which has neither a
+    /// clock nor a blocking wait (`accumulate_async` is its entry point). Like the other routing
+    /// declines, the caller traces the pass elsewhere.
     LivePassUnavailable(String),
     /// The frame would run exit collection (its own estimator, the renderer's or the process
     /// default), which applies to it, but this renderer runs the legacy bounce wavefront,
@@ -535,6 +631,7 @@ impl std::fmt::Display for GpuFrameError {
                 "the Stone Shadow and the Tray Reflection need the megakernel's tray variant; \
                  rendering on the CPU"
             ),
+            Self::SceneDeclined(reason) => write!(f, "the GPU declined the scene ({reason})"),
             Self::UnsupportedMaterial(name) => write!(
                 f,
                 "{name} is not GPU-supported (GemMaterial::gpu_supported), so it renders on the CPU"
@@ -565,6 +662,12 @@ impl std::fmt::Display for GpuFrameError {
 
 impl std::error::Error for GpuFrameError {}
 
+impl From<crate::renderer::gpu_backend::GpuSceneDecline> for GpuFrameError {
+    fn from(reason: crate::renderer::gpu_backend::GpuSceneDecline) -> Self {
+        Self::SceneDeclined(reason)
+    }
+}
+
 /// Everything the megakernel needs to render a frame.
 ///
 /// A type alias, not a struct of its own: the field-for-field definition lives at
@@ -577,108 +680,6 @@ impl std::error::Error for GpuFrameError {}
 /// the caller assembles the scene once rather than per chunk.
 pub type GpuFrameScene<'a> = crate::renderer::frame_scene::FrameScene<'a>;
 
-/// Outcome of [`GpuFrameRenderer::accumulate_cancellable`].
-///
-/// Lets a caller tell "every requested sample landed in `accum`" apart from "cancelled
-/// before the frame was finished" -- which a plain `bool` cannot, since
-/// [`GpuFrameRenderer::accumulate`]'s `Ok(())`/`Err(GpuFrameError)` shape already means
-/// something else (decline reasons).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccumulateOutcome {
-    /// Every requested sample was traced and summed into `accum`.
-    Done,
-    /// `cancel` was observed set before every chunk finished.
-    ///
-    /// `accum` holds the sums of the chunks that were already drained before the
-    /// cancellation was observed, and nothing from the chunk that was in flight then:
-    /// that chunk is still waited on and read off the GPU -- so double-buffered
-    /// chunk-output state stays consistent for the next call -- but its samples are not
-    /// summed. Pixels are covered by chunks
-    /// in order, so the affected pixels are exactly those of the undrained chunks; a
-    /// caller that needs the buffer left wholly untouched (as
-    /// `renderer::gpu_backend::GpuBackend` promises its own callers) must accumulate into
-    /// a scratch buffer and add it only on [`Self::Done`].
-    Cancelled,
-}
-
-/// Resumable progress through one [`GpuFrameRenderer::accumulate_turn`] request, owned
-/// by the CALLER (`renderer::gpu_backend::GpuBackend`), never by [`GpuFrameRenderer`]
-/// itself -- so several concurrent requests sharing one renderer each keep their OWN
-/// cursor across turns, letting them interleave chunk-batch by chunk-batch. See
-/// `gpu_backend`'s module doc comment for the fairness model this exists for.
-///
-/// `Default` is the start-of-request state: nothing dispatched yet.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ChunkCursor {
-    pub(crate) first_pixel: usize,
-    pub(crate) chunk_index: usize,
-}
-
-/// Outcome of one [`GpuFrameRenderer::accumulate_turn`] call.
-///
-/// Like [`AccumulateOutcome`], but with a third possibility: a turn's chunk budget
-/// (`max_chunks`) can run out with pixels of the SAME request still left to render,
-/// which "done vs. cancelled" cannot express.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChunkTurnOutcome {
-    /// Every requested sample was traced and summed into `accum` -- the whole request
-    /// is finished. Matches [`AccumulateOutcome::Done`].
-    Done,
-    /// `cancel` fired during this turn. Matches [`AccumulateOutcome::Cancelled`]: chunks
-    /// drained earlier stay summed in `accum`, the chunk in flight is not summed.
-    Cancelled,
-    /// This turn's `max_chunks` budget was spent, but pixels remain. Every chunk
-    /// dispatched THIS turn is already summed into `accum` (nothing here is discarded,
-    /// unlike `Cancelled`), and the renderer's one-deep double-buffered pipeline is
-    /// fully drained -- nothing is left in flight, so it is safe for a completely
-    /// different request to take the next turn on this same renderer before this
-    /// request's `cursor` is passed to another [`GpuFrameRenderer::accumulate_turn`]
-    /// call to resume it.
-    MoreWork,
-}
-
-/// Bundles [`GpuFrameRenderer::accumulate_turn`]'s per-REQUEST inputs -- the values that
-/// stay fixed across however many turns it takes to resume one request, as opposed to
-/// `accum`/`cursor`, which a caller mutates turn by turn. Exists purely to bring
-/// `accumulate_turn`'s argument count within clippy's `too_many_arguments` limit, the
-/// same reason [`ChunkFrameState`]/`bind_groups::TransportDispatchArgs` exist.
-///
-/// `renderer::gpu_backend::GpuBackend::try_accumulate_cancellable` builds one of these
-/// once per request (outside its turn-taking loop) and reuses it, unchanged, for every
-/// turn; [`GpuFrameRenderer::accumulate_via_pipeline`] does the same with a fixed
-/// `max_chunks: usize::MAX`.
-pub(crate) struct TurnRequest<'a> {
-    pub(crate) scene: &'a GpuFrameScene<'a>,
-    /// The stone's concave tools (`&[]` for a convex stone): packed after the planes in the
-    /// `planes` binding by [`GpuFrameRenderer::prepare_turn`] (see
-    /// `geometry::tool::pack_planes_and_tools` for the layout). Tool `k` has facet id
-    /// `scene.planes.len() + k`.
-    pub(crate) tools: &'a [ToolPrimitive],
-    /// One of [`material_class`]'s values -- see `scene.material` and
-    /// [`classify_material`].
-    pub(crate) pipeline_class: u32,
-    pub(crate) sample_offset: u32,
-    pub(crate) spp: u32,
-    /// `None` means "never cancel" (every self-test, [`GpuFrameRenderer::accumulate`]).
-    pub(crate) cancel: Option<&'a AtomicBool>,
-    /// How many chunks ONE call to [`GpuFrameRenderer::accumulate_turn`] may dispatch
-    /// before returning control to the caller, regardless of how many pixels remain --
-    /// see [`ChunkTurnOutcome::MoreWork`]. `usize::MAX` (every self-test,
-    /// [`GpuFrameRenderer::accumulate_via_pipeline`]) means "run the whole request in one
-    /// turn"; `renderer::gpu_backend`'s fairness-driven caller uses a small fixed bound
-    /// (`CHUNKS_PER_TURN`) instead.
-    pub(crate) max_chunks: usize,
-    /// The request's own surface finish; `None` uses the renderer's
-    /// ([`GpuFrameRenderer::set_surface_scene`], ideal by default). Carried per request so
-    /// callers that share one renderer never trace each other's surfaces.
-    pub(crate) surface: Option<&'a crate::renderer::buffers::GpuSurfaceScene>,
-    /// The estimator this request asks for; `None` follows the renderer's own choice, else the
-    /// process default (see `GpuFrameRenderer::frame_estimator_for`). A legacy-wavefront renderer
-    /// whose frame would collect (by any of the three) where collection applies declines with
-    /// [`GpuFrameError::LegacyWavefrontCollect`].
-    pub(crate) estimator: Option<crate::optics::raytracer::Estimator>,
-}
-
 /// The per-frame values [`GpuFrameRenderer::dispatch_chunk`] needs but that never change
 /// between chunks of the SAME [`GpuFrameRenderer::accumulate_via_pipeline`] call --
 /// computed once and threaded through by reference, purely so both functions stay under
@@ -688,7 +689,7 @@ pub(crate) struct TurnRequest<'a> {
 /// alongside this state instead of living here, since their bytes never change between
 /// chunks either -- see [`GpuFrameRenderer::accumulate_via_pipeline`].
 pub(crate) struct ChunkFrameState<'a> {
-    pub(crate) scene: &'a GpuFrameScene<'a>,
+    pub(crate) scene: GpuFrameScene<'a>,
     /// Entries in the `planes` binding for this scene: the planes plus the packed tool
     /// records. This, not `scene.planes.len()`, is the bound byte range of `planes` and of
     /// the parallel `facet_finishes` buffer (see [`GpuFrameRenderer::prepare_turn`]).
@@ -722,6 +723,7 @@ pub(crate) struct ChunkFrameState<'a> {
 /// chunk. Bundles [`GpuFrameRenderer::prepare_turn`]'s three outputs purely to keep
 /// `accumulate_turn` under clippy's function-length limit; see that function's own doc
 /// comment for why this setup cannot be skipped on a resumed turn.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct TurnSetup<'a> {
     pub(crate) state: ChunkFrameState<'a>,
     pub(crate) frame_buffers: scene_buffers::FrameSceneBuffers,
@@ -743,6 +745,7 @@ pub(crate) struct ChunkSlotResources<'a> {
 /// One in-flight chunk's readback state, between "dispatch and copy submitted" and
 /// "mapped, read, and summed into `accum`" -- see [`GpuFrameRenderer::accumulate`]'s
 /// pipeline.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PendingChunk {
     /// Index into [`GpuFrameRenderer::staging`] holding this chunk's persistent staging
     /// buffer -- always `chunk_index % ring`, matching `outputs`. The buffer itself lives in
@@ -753,9 +756,9 @@ pub(crate) struct PendingChunk {
     pub(crate) rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     pub(crate) first_pixel: usize,
     pub(crate) pixels_this_chunk: usize,
-    /// Wall-clock time this chunk's dispatch was submitted -- the per-tuple timing
-    /// measurement is `Instant::now()` at [`GpuFrameRenderer::drain_pending_chunk`] minus
-    /// this, covering submit-to-map-completion.
+    /// Wall-clock time this chunk's dispatch was submitted -- the per-tuple timing measurement
+    /// runs from this, or from the previous chunk's read-back when that came later (the chunk
+    /// waited behind it), to the map completion in [`GpuFrameRenderer::drain_pending_chunk`].
     pub(crate) submitted_at: Instant,
     /// Only update timing for the scene that produced this chunk (a batch may have
     /// already prepared its next, differently expensive scene before draining it).

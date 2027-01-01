@@ -36,6 +36,28 @@ pub fn alpha_axis_from_turn(gamma: Vec3, turn_deg: f32) -> Vec3 {
     rotated.normalize_or_zero()
 }
 
+/// The turn in degrees, 0 to 180, that [`alpha_axis_from_turn`] needs for the line `alpha` about
+/// `gamma`.
+///
+/// 0 when `alpha` has no part across `gamma`, and for a zero `gamma`.
+#[must_use]
+pub fn turn_of_alpha_axis(gamma: Vec3, alpha: Vec3) -> f32 {
+    let g = gamma.normalize_or_zero();
+    if g == Vec3::ZERO {
+        return 0.0;
+    }
+    let zero = alpha_axis_from_turn(gamma, 0.0);
+    let across = alpha - g * g.dot(alpha);
+    if across.length_squared() <= 1e-10 {
+        return 0.0;
+    }
+    g.cross(zero)
+        .dot(across)
+        .atan2(zero.dot(across))
+        .to_degrees()
+        .rem_euclid(180.0)
+}
+
 /// The orthonormal frame columns `(alpha, beta, gamma)` for a gamma axis and a requested
 /// alpha direction.
 ///
@@ -129,5 +151,35 @@ impl AbsorptionTensor3 {
             || Self::biaxial(alpha, beta, gamma, gamma_axis),
             |a| Self::biaxial_framed(alpha, beta, gamma, gamma_axis, a),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_is_read_back_from_its_axis() {
+        for gamma in [Vec3::Y, Vec3::X, Vec3::new(1.0, 1.0, 0.5)] {
+            for turn in [0.0_f32, 30.0, 90.0, 135.0, 179.0] {
+                let alpha = alpha_axis_from_turn(gamma, turn);
+                for line in [alpha, -alpha] {
+                    let read = turn_of_alpha_axis(gamma, line);
+                    // The line 0 may read as a value near 180.
+                    let gap = (read - turn).abs();
+                    assert!(
+                        gap.min(180.0 - gap) < 1e-3,
+                        "{gamma:?} at {turn}: {read}"
+                    );
+                }
+            }
+        }
+        for (gamma, alpha) in [
+            (Vec3::Y, Vec3::Y),
+            (Vec3::Y, Vec3::ZERO),
+            (Vec3::ZERO, Vec3::X),
+        ] {
+            assert_eq!(turn_of_alpha_axis(gamma, alpha).to_bits(), 0.0_f32.to_bits());
+        }
     }
 }

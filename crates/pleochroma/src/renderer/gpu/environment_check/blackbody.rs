@@ -1,7 +1,13 @@
 //! `blackbody_spectrum` ULP-budget self-test: [`build_blackbody_cases`]'s
 //! temperature/wavelength sweep plus adversarial points, dispatched by [`run_blackbody`].
 
-use crate::{optics::raytracer::blackbody_spectrum, renderer::gpu::compute};
+use crate::{
+    optics::raytracer::blackbody_spectrum,
+    renderer::gpu::{
+        compute,
+        self_check_error::{InCheck, SelfCheck},
+    },
+};
 
 use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult};
 
@@ -34,12 +40,8 @@ pub fn build_blackbody_cases() -> Vec<BlackbodyCase> {
     let temps = [
         1000.0f32, 1500.0, 2000.0, 3200.0, 5000.0, 6500.0, 6600.0, 8000.0, 10_000.0,
     ];
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the constant (780 - 380) / 15 = 26.67 is positive; truncating to 26 steps is the intent"
-    )]
-    let lambda_steps = ((780.0 - 380.0) / 15.0) as u32;
+    // The constant (780 - 380) / 15 = 26.67 is positive; truncating to 26 steps is the intent.
+    let lambda_steps = crate::cast::f64_to_u32((780.0 - 380.0) / 15.0);
     for step in 0..=lambda_steps {
         let lambda = (step as f32).mul_add(15.0, 380.0);
         for &temp_k in &temps {
@@ -71,12 +73,18 @@ pub fn build_blackbody_cases() -> Vec<BlackbodyCase> {
 
 /// Runs the `blackbody_spectrum` ULP-budget self-test against a live GPU.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc
-/// comment for the same rationale).
-#[must_use]
-pub fn run_blackbody(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<BlackbodyCase> {
+/// On `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc comment for the
+/// same rationale).
+pub fn run_blackbody(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<BlackbodyCase>> {
     let cases = build_blackbody_cases();
     let total = cases.len();
 
@@ -113,8 +121,10 @@ pub fn run_blackbody(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<B
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("environment_check::blackbody")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total, "environment_check::blackbody")?;
 
     let mut acc = UlpAccumulator::new(
         "blackbody_spectrum",
@@ -125,5 +135,5 @@ pub fn run_blackbody(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<B
         let cpu = blackbody_spectrum(case.lambda_nm, case.temp_k);
         acc.record(case, "value", cpu, gpu_out[idx]);
     }
-    acc.finish()
+    Ok(acc.finish())
 }

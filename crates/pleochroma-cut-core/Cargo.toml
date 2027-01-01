@@ -54,7 +54,9 @@ num-bigint = "0.5.1"
 # Warnings for a stone's color pattern that does not apply (`material::selection`). Declared
 # directly, like `rawler` below, so the private workspace that shares this crate by path needs no
 # matching `[workspace.dependencies]` entry; the version is the one the workspace pins.
-tracing = "0.1.44"
+tracing = "0.1.45"
+# The design measuring rule's types (`model::solid_extents`, `model::solid_hull`); model only, never SQLite.
+pleochroma-vault = { path = "../pleochroma-vault", version = "0.13.0", default-features = false }
 
 # The camera RAW decoder is left out of the wasm32 build (the browser app reaches this crate
 # through `pleochroma-web-core`): rawler pulls in `uuid`, which has no randomness source on
@@ -77,7 +79,7 @@ rawler = { version = "=0.8.0", optional = true }
 # dev-dependency only -- never pulled into the library itself, so
 # `pleochroma-cut-core`'s own dependencies are unchanged for every normal build.
 rusqlite = { workspace = true }
-# Benchmark harness for `benches/candidate_eval.rs` (BLD-2).
+# Benchmark harness for `benches/candidate_eval.rs`.
 divan = { workspace = true }
 # The integration tests and examples of this crate reach `Design::concave_fixture` through the
 # feature `test-fixtures`; unit tests get it through `cfg(test)`.
@@ -85,20 +87,20 @@ pleochroma-cut-core = { path = ".", features = ["test-fixtures"] }
 # Published test designs read from the owner's design library at run time (tests, benches and
 # examples skip when it is missing).
 pleochroma-vault = { workspace = true, features = ["test-designs"] }
+# The source-tree rules that `tests/rules/main.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
+# The seam that refuses helper threads (`pleochroma::share_out::refuse_helpers`); only the tests see it.
+pleochroma = { workspace = true, features = ["refuse-helpers"] }
 
 [[bench]]
 name = "candidate_eval"
 harness = false
 
-# Zoning validation (lane V1, plan 2026-10-09 section 10): the synthetic test suite and the
-# performance benchmark.
+# Zoning validation: the synthetic test suite and, as an ignored test, the performance timing
+# tool.
 [[test]]
 name = "zoning_validation"
 path = "tests/zoning_validation/main.rs"
-
-[[example]]
-name = "zoning_bench"
-path = "examples/zoning_bench.rs"
 
 [features]
 default = []

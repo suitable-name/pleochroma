@@ -6,7 +6,7 @@
 use super::{
     super::{
         Database,
-        render_jobs::{ExpectedRow, RenderJobState, UpdatedJob},
+        render_jobs::{ExpectedRow, RenderJobKind, RenderJobState, UpdatedJob},
     },
     fixtures::temp_db_path,
 };
@@ -16,7 +16,8 @@ pub(super) fn in_memory_db() -> Database {
     Database::new(Some(":memory:")).expect("create in-memory db")
 }
 
-pub(super) fn add(db: &Database, kind: &str) -> i64 {
+/// Adds a job of `kind`.
+pub(super) fn add(db: &Database, kind: RenderJobKind) -> i64 {
     db.add_render_job(
         &NewRenderJob {
             kind,
@@ -36,10 +37,10 @@ pub(super) fn meta(db: &Database, id: i64) -> RenderJobMeta {
     db.get_render_job(id).unwrap().expect("job exists").meta
 }
 
-/// A seed for a row that has had no edit yet.
-pub(super) fn expected(state: &str, frames_done: u32) -> ExpectedRow {
+/// A seed for a row that has had no edit yet, in `state`.
+pub(super) fn expected(state: RenderJobState, frames_done: u32) -> ExpectedRow {
     ExpectedRow {
-        state: state.to_string(),
+        state,
         frames_done,
         revision: 0,
     }
@@ -64,7 +65,7 @@ pub(super) fn edit() -> UpdatedJob {
 #[test]
 fn update_writes_the_edit_and_keeps_state_kind_and_progress() {
     let db = in_memory_db();
-    let id = add(&db, "tilt_video");
+    let id = add(&db, RenderJobKind::TiltVideo);
     db.set_render_job_state(id, RenderJobState::Paused, Some("note"), 2_000)
         .unwrap();
     db.set_render_job_progress(id, RenderJobState::Paused, 3, 2_100)
@@ -73,7 +74,7 @@ fn update_writes_the_edit_and_keeps_state_kind_and_progress() {
         .unwrap();
 
     assert!(
-        db.update_render_job_at(id, &expected("paused", 3), &edit(), NOW)
+        db.update_render_job_at(id, &expected(RenderJobState::Paused, 3), &edit(), NOW)
             .unwrap()
     );
 
@@ -85,8 +86,8 @@ fn update_writes_the_edit_and_keeps_state_kind_and_progress() {
     assert_eq!(m.summary, "3840 x 2160 · 128 samples");
     assert_eq!(m.output_path, "C:\\out\\b.png");
     assert_eq!(m.frames_total, 9);
-    assert_eq!(m.kind, "tilt_video", "the kind never changes");
-    assert_eq!(m.state, "paused");
+    assert_eq!(m.kind, RenderJobKind::TiltVideo, "the kind never changes");
+    assert_eq!(m.state, RenderJobState::Paused);
     assert_eq!(m.frames_done, 3);
     assert_eq!(m.error_text.as_deref(), Some("note"));
     assert_eq!(m.result_path.as_deref(), Some("C:\\out\\x"));
@@ -97,11 +98,11 @@ fn update_writes_the_edit_and_keeps_state_kind_and_progress() {
 #[test]
 fn update_returns_false_and_writes_nothing_when_the_state_changed() {
     let db = in_memory_db();
-    let id = add(&db, "still");
+    let id = add(&db, RenderJobKind::Still);
     let before = db.get_render_job(id).unwrap().unwrap();
 
     assert!(
-        !db.update_render_job_at(id, &expected("paused", 0), &edit(), NOW)
+        !db.update_render_job_at(id, &expected(RenderJobState::Paused, 0), &edit(), NOW)
             .unwrap()
     );
     assert_eq!(db.get_render_job(id).unwrap().unwrap(), before);
@@ -110,18 +111,18 @@ fn update_returns_false_and_writes_nothing_when_the_state_changed() {
 #[test]
 fn update_returns_false_when_frames_done_changed() {
     let db = in_memory_db();
-    let id = add(&db, "tilt_video");
+    let id = add(&db, RenderJobKind::TiltVideo);
     db.set_render_job_progress(id, RenderJobState::Queued, 2, 1_500)
         .unwrap();
     let before = db.get_render_job(id).unwrap().unwrap();
 
     assert!(
-        !db.update_render_job_at(id, &expected("queued", 1), &edit(), NOW)
+        !db.update_render_job_at(id, &expected(RenderJobState::Queued, 1), &edit(), NOW)
             .unwrap()
     );
     assert_eq!(db.get_render_job(id).unwrap().unwrap(), before);
     assert!(
-        db.update_render_job_at(id, &expected("queued", 2), &edit(), NOW)
+        db.update_render_job_at(id, &expected(RenderJobState::Queued, 2), &edit(), NOW)
             .unwrap()
     );
 }
@@ -130,7 +131,7 @@ fn update_returns_false_when_frames_done_changed() {
 fn update_of_a_missing_job_is_false() {
     let db = in_memory_db();
     assert!(
-        !db.update_render_job_at(99_999, &expected("queued", 0), &edit(), NOW)
+        !db.update_render_job_at(99_999, &expected(RenderJobState::Queued, 0), &edit(), NOW)
             .unwrap()
     );
 }
@@ -138,7 +139,7 @@ fn update_of_a_missing_job_is_false() {
 #[test]
 fn a_new_state_clears_the_error_and_sets_the_timestamps() {
     let db = in_memory_db();
-    let id = add(&db, "still");
+    let id = add(&db, RenderJobKind::Still);
     db.set_render_job_state(id, RenderJobState::Failed, Some("boom"), 2_000)
         .unwrap();
     let job = UpdatedJob {
@@ -147,11 +148,11 @@ fn a_new_state_clears_the_error_and_sets_the_timestamps() {
     };
 
     assert!(
-        db.update_render_job_at(id, &expected("failed", 0), &job, NOW)
+        db.update_render_job_at(id, &expected(RenderJobState::Failed, 0), &job, NOW)
             .unwrap()
     );
     let m = meta(&db, id);
-    assert_eq!(m.state, "queued");
+    assert_eq!(m.state, RenderJobState::Queued);
     assert_eq!((m.error_text, m.finished_at), (None, None));
 
     let done = UpdatedJob {
@@ -161,14 +162,14 @@ fn a_new_state_clears_the_error_and_sets_the_timestamps() {
     let seed = ExpectedRow::from_meta(&meta(&db, id));
     assert!(db.update_render_job_at(id, &seed, &done, NOW).unwrap());
     let m = meta(&db, id);
-    assert_eq!(m.state, "done");
+    assert_eq!(m.state, RenderJobState::Done);
     assert!(m.finished_at.is_some());
 }
 
 #[test]
 fn reset_progress_zeroes_the_frames_and_clears_result_and_start() {
     let db = in_memory_db();
-    let id = add(&db, "tilt_video");
+    let id = add(&db, RenderJobKind::TiltVideo);
     db.set_render_job_state(id, RenderJobState::Running, None, 2_000)
         .unwrap();
     db.set_render_job_progress(id, RenderJobState::Running, 3, 2_100)
@@ -183,7 +184,7 @@ fn reset_progress_zeroes_the_frames_and_clears_result_and_start() {
     };
 
     assert!(
-        db.update_render_job_at(id, &expected("paused", 3), &job, NOW)
+        db.update_render_job_at(id, &expected(RenderJobState::Paused, 3), &job, NOW)
             .unwrap()
     );
     let m = meta(&db, id);
@@ -194,7 +195,7 @@ fn reset_progress_zeroes_the_frames_and_clears_result_and_start() {
 #[test]
 fn a_done_job_restarts_through_new_state_and_reset_together() {
     let db = in_memory_db();
-    let id = add(&db, "still");
+    let id = add(&db, RenderJobKind::Still);
     db.set_render_job_progress(id, RenderJobState::Queued, 1, 2_000)
         .unwrap();
     db.set_render_job_result(id, RenderJobState::Queued, Some("C:\\out\\a.png"), 2_100)
@@ -208,7 +209,7 @@ fn a_done_job_restarts_through_new_state_and_reset_together() {
     };
 
     assert!(
-        db.update_render_job_at(id, &expected("done", 1), &job, NOW)
+        db.update_render_job_at(id, &expected(RenderJobState::Done, 1), &job, NOW)
             .unwrap()
     );
     let m = meta(&db, id);
@@ -222,7 +223,7 @@ fn a_done_job_restarts_through_new_state_and_reset_together() {
 #[test]
 fn an_empty_label_is_refused_before_the_update() {
     let db = in_memory_db();
-    let id = add(&db, "still");
+    let id = add(&db, RenderJobKind::Still);
     let before = db.get_render_job(id).unwrap().unwrap();
 
     let no_label = UpdatedJob {
@@ -230,7 +231,7 @@ fn an_empty_label_is_refused_before_the_update() {
         ..edit()
     };
     assert!(
-        db.update_render_job_at(id, &expected("queued", 0), &no_label, NOW)
+        db.update_render_job_at(id, &expected(RenderJobState::Queued, 0), &no_label, NOW)
             .is_err()
     );
     assert_eq!(db.get_render_job(id).unwrap().unwrap(), before);
@@ -240,13 +241,13 @@ fn an_empty_label_is_refused_before_the_update() {
 #[test]
 fn update_render_job_at_stamps_the_callers_time() {
     let db = in_memory_db();
-    let id = add(&db, "still");
+    let id = add(&db, RenderJobKind::Still);
     let running = UpdatedJob {
         new_state: Some(RenderJobState::Running),
         ..edit()
     };
     assert!(
-        db.update_render_job_at(id, &expected("queued", 0), &running, 7_000)
+        db.update_render_job_at(id, &expected(RenderJobState::Queued, 0), &running, 7_000)
             .unwrap()
     );
     let m = meta(&db, id);
@@ -272,10 +273,10 @@ fn update_render_job_at_stamps_the_callers_time() {
 #[test]
 fn deleting_jobs_deletes_their_zoning_rows() {
     let db = in_memory_db();
-    let kept = add(&db, "still");
-    let deleted = add(&db, "still");
-    let finished = add(&db, "still");
-    let failed = add(&db, "still");
+    let kept = add(&db, RenderJobKind::Still);
+    let deleted = add(&db, RenderJobKind::Still);
+    let finished = add(&db, RenderJobKind::Still);
+    let failed = add(&db, RenderJobKind::Still);
     db.set_render_job_state(finished, RenderJobState::Done, None, 2_000)
         .unwrap();
     db.set_render_job_state(failed, RenderJobState::Failed, Some("x"), 2_000)
@@ -286,91 +287,63 @@ fn deleting_jobs_deletes_their_zoning_rows() {
 
     assert_eq!(db.delete_render_job(deleted).unwrap(), 1);
     assert_eq!(db.load_render_job_zoning(deleted).unwrap(), None);
-    assert_eq!(db.delete_finished_render_jobs().unwrap(), 1);
+    let rows = [(finished, ExpectedRow::from_meta(&meta(&db, finished)))];
+    assert_eq!(db.delete_render_jobs_at(&rows).unwrap(), [finished]);
     assert_eq!(db.load_render_job_zoning(finished).unwrap(), None);
     assert!(db.load_render_job_zoning(kept).unwrap().is_some());
     assert!(db.load_render_job_zoning(failed).unwrap().is_some());
 }
 
-/// Two windows on one library: a running job the first holds stays running when the second
-/// starts, and is paused once the first lets go of it.
+/// Two windows on one library: the second cannot claim a job while the first holds it, and
+/// can once the first lets go of it.
 #[test]
-fn a_running_job_another_window_holds_is_not_paused() {
+fn a_job_another_window_holds_cannot_be_claimed() {
     let path = temp_db_path("render_job_claim");
     let open = || Database::new(Some(path.to_str().unwrap())).expect("opens");
     let (a, b) = (open(), open());
-    let job = add(&a, "still");
+    let job = add(&a, RenderJobKind::Still);
     let claim = a.claim_render_job(job).unwrap().expect("A claims the job");
-    a.set_render_job_state(job, RenderJobState::Running, None, 2_000)
-        .unwrap();
 
     assert!(
         b.claim_render_job(job).unwrap().is_none(),
         "B cannot take a job A holds"
     );
-    assert_eq!(b.interrupt_running_render_jobs("closed", 3_000).unwrap(), 0);
-    assert_eq!(meta(&a, job).state, "running");
 
     drop(claim);
-    assert_eq!(b.interrupt_running_render_jobs("closed", 4_000).unwrap(), 1);
-    let m = meta(&b, job);
-    assert_eq!(
-        (m.state.as_str(), m.error_text.as_deref(), m.updated_at),
-        ("paused", Some("closed"), 4_000)
-    );
+    assert!(b.claim_render_job(job).unwrap().is_some());
     drop((a, b));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }
 
-/// A lock file a crashed window left behind holds nothing: its job is paused and the file goes.
+/// A lock file a crashed window left behind holds nothing: its job is claimed and the file
+/// goes with the claim.
 #[test]
 fn a_claim_file_left_by_a_crash_is_taken_over_and_removed() {
     let path = temp_db_path("render_job_claim_left");
     let db = Database::new(Some(path.to_str().unwrap())).expect("opens");
-    let job = add(&db, "still");
-    db.set_render_job_state(job, RenderJobState::Running, None, 2_000)
-        .unwrap();
+    let job = add(&db, RenderJobKind::Still);
     let lock = std::path::PathBuf::from(format!("{}.job-{job}.lock", path.display()));
     std::fs::write(&lock, b"").expect("a left-over lock file");
-
-    assert_eq!(
-        db.interrupt_running_render_jobs("closed", 3_000).unwrap(),
-        1
-    );
-    assert_eq!(meta(&db, job).state, "paused");
-    assert!(!lock.exists(), "the claim file goes with the claim");
 
     let claim = db.claim_render_job(job).unwrap().expect("claimed");
     assert!(lock.exists(), "a held claim has its file");
     drop(claim);
     assert!(!lock.exists());
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }
 
 /// A library without a file grants every claim.
 #[test]
 fn a_database_without_a_file_grants_every_claim() {
     let db = in_memory_db();
-    let job = add(&db, "still");
+    let job = add(&db, RenderJobKind::Still);
     let first = db.claim_render_job(job).unwrap();
     let second = db.claim_render_job(job).unwrap();
     assert!(first.is_some() && second.is_some());
-    db.set_render_job_state(job, RenderJobState::Running, None, 2_000)
-        .unwrap();
-    assert_eq!(
-        db.interrupt_running_render_jobs("closed", 3_000).unwrap(),
-        1
-    );
 }
 
 fn still<'a>(label: &'a str, snapshot: &'a str) -> NewRenderJob<'a> {
     NewRenderJob {
-        kind: "still",
+        kind: RenderJobKind::Still,
         label,
         summary: "1920 x 1080 · 1024 samples",
         frames_total: 1,
@@ -396,7 +369,7 @@ fn add_get_and_list_round_trip_every_column() {
     let video = db
         .add_render_job(
             &NewRenderJob {
-                kind: "tilt_video",
+                kind: RenderJobKind::TiltVideo,
                 label: "Bärion · tilt video",
                 summary: "181 frames",
                 frames_total: 181,
@@ -415,10 +388,10 @@ fn add_get_and_list_round_trip_every_column() {
             meta: RenderJobMeta {
                 job_id: video,
                 position: 2,
-                kind: "tilt_video".to_string(),
+                kind: RenderJobKind::TiltVideo,
                 label: "Bärion · tilt video".to_string(),
                 summary: "181 frames".to_string(),
-                state: "queued".to_string(),
+                state: RenderJobState::Queued,
                 frames_done: 0,
                 frames_total: 181,
                 output_path: "C:\\out\\frames".to_string(),
@@ -474,7 +447,7 @@ fn state_changes_set_and_clear_the_timestamps() {
 }
 
 #[test]
-fn progress_result_and_reset() {
+fn progress_and_result_are_stored() {
     let db = in_memory_db();
     let job = db.add_render_job(&still("Alpha", "{}"), 1_000).unwrap();
     db.set_render_job_state(job, RenderJobState::Failed, Some("boom"), 2_000)
@@ -498,22 +471,6 @@ fn progress_result_and_reset() {
     db.set_render_job_result(job, RenderJobState::Failed, None, 6_200)
         .unwrap();
     assert_eq!(meta(&db, job).result_path, None);
-
-    // Reset clears all four fields and keeps the identity columns.
-    db.set_render_job_result(job, RenderJobState::Failed, Some("x.png"), 6_300)
-        .unwrap();
-    assert_eq!(db.reset_render_job(job, 7_000).unwrap(), 1);
-    let m = meta(&db, job);
-    assert_eq!(m.state, "queued");
-    assert_eq!(m.frames_done, 0);
-    assert_eq!(
-        (m.error_text, m.result_path, m.started_at, m.finished_at),
-        (None, None, None, None)
-    );
-    assert_eq!(
-        (m.updated_at, m.created_at, m.label.as_str()),
-        (7_000, 1_000, "Alpha")
-    );
 }
 
 #[test]
@@ -551,7 +508,10 @@ fn reorder_delete_and_clear_finished() {
         .unwrap();
     db.set_render_job_state(failed, RenderJobState::Failed, Some("x"), 9_100)
         .unwrap();
-    assert_eq!(db.delete_finished_render_jobs().unwrap(), 2);
+    let rows: Vec<(i64, ExpectedRow)> = [done, cancelled]
+        .map(|id| (id, ExpectedRow::from_meta(&meta(&db, id))))
+        .to_vec();
+    assert_eq!(db.delete_render_jobs_at(&rows).unwrap(), [done, cancelled]);
     assert_eq!(ids(&db), vec![second, first, failed]);
 }
 
@@ -597,16 +557,11 @@ fn a_missing_id_changes_nothing_and_bad_words_are_refused() {
             .unwrap(),
         0
     );
-    assert_eq!(db.reset_render_job(99_999, 1).unwrap(), 0);
     assert_eq!(db.delete_render_job(99_999).unwrap(), 0);
     db.reorder_render_jobs(&[99_999]).unwrap();
 
-    // Bad words are refused before the statement, and by the CHECK constraint.
-    let movie = NewRenderJob {
-        kind: "movie",
-        ..still("Bad kind", "{}")
-    };
-    assert!(db.add_render_job(&movie, 1).is_err());
+    // An empty label is refused before the statement, a bad state word by the CHECK constraint
+    // (a bad kind cannot be written: the kind is an enum).
     assert!(db.add_render_job(&still("", "{}"), 1).is_err());
     let raw = db.conn.execute(
         "INSERT INTO render_jobs (position, kind, label, state, frames_total, output_path,
@@ -677,37 +632,4 @@ fn the_table_is_created_again_and_keeps_the_library_stamp() {
     assert_eq!(reopened.library_stamp().unwrap(), stamp);
     assert_eq!(reopened.list_render_jobs().unwrap().len(), 1);
     drop(reopened);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
-}
-
-#[test]
-fn interrupting_pauses_the_running_jobs_and_keeps_the_rest() {
-    let db = in_memory_db();
-    let running = db.add_render_job(&still("Running", "{}"), 100).unwrap();
-    let queued = db.add_render_job(&still("Queued", "{}"), 100).unwrap();
-    let done = db.add_render_job(&still("Done", "{}"), 100).unwrap();
-    db.set_render_job_state(running, RenderJobState::Running, None, 200)
-        .unwrap();
-    db.set_render_job_state(done, RenderJobState::Done, None, 200)
-        .unwrap();
-
-    let note = "The app closed while this job was running.";
-    assert_eq!(db.interrupt_running_render_jobs(note, 300).unwrap(), 1);
-
-    let m = meta(&db, running);
-    assert_eq!(m.state, "paused");
-    assert_eq!(m.error_text.as_deref(), Some(note));
-    assert_eq!((m.finished_at, m.updated_at), (None, 300));
-    assert_eq!(m.started_at, Some(200), "the start time is kept");
-    let m = meta(&db, queued);
-    assert_eq!(
-        (m.state.as_str(), m.error_text, m.updated_at),
-        ("queued", None, 100)
-    );
-    let m = meta(&db, done);
-    assert_eq!((m.state.as_str(), m.finished_at), ("done", Some(200)));
-
-    assert_eq!(db.interrupt_running_render_jobs("again", 400).unwrap(), 0);
 }

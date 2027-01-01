@@ -29,9 +29,9 @@
 use std::collections::BTreeMap;
 
 use glam::DVec3;
-use pleochroma::optics::zoning::{Zone, ZoneFrame, ZoneShape, ZonedAbsorption};
+use pleochroma::optics::zoning::{Zone, ZoneFrame, ZoneShape, ZonedAbsorption, axis_reference};
 
-use super::geometry::{axis_reference, gauge, polygon_normals};
+use super::geometry::{gauge, polygon_normals};
 use crate::rough_plan::{
     locate::{Projection, Scene},
     shape::RoughMesh,
@@ -437,28 +437,28 @@ fn shell_triangles(zone: &Zone) -> Vec<[DVec3; 3]> {
     }
 }
 
-/// The segment where the triangle `m` meets the triangle `s`, if it does.
-fn triangle_triangle(m: [DVec3; 3], s: [DVec3; 3]) -> Option<(DVec3, DVec3)> {
-    let cross = (s[1] - s[0]).cross(s[2] - s[0]);
+/// The segment where the triangle `moving` meets the triangle `still`, if it does.
+fn triangle_triangle(moving: [DVec3; 3], still: [DVec3; 3]) -> Option<(DVec3, DVec3)> {
+    let cross = (still[1] - still[0]).cross(still[2] - still[0]);
     let len = cross.length();
     if len < 1e-300 {
         return None;
     }
-    let n = cross / len;
-    let d = n.dot(s[0]);
-    let f = m.map(|p| n.dot(p) - d);
-    let (p0, p1) = crossing_segment(m, f)?;
+    let normal = cross / len;
+    let offset = normal.dot(still[0]);
+    let heights = moving.map(|p| normal.dot(p) - offset);
+    let (p0, p1) = crossing_segment(moving, heights)?;
     let dir = p1 - p0;
     let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
     for i in 0..3 {
-        let a = s[i];
-        let b = s[(i + 1) % 3];
-        let third = s[(i + 2) % 3];
-        let mut inward = n.cross(b - a);
-        if inward.dot(third - a) < 0.0 {
+        let corner = still[i];
+        let next = still[(i + 1) % 3];
+        let third = still[(i + 2) % 3];
+        let mut inward = normal.cross(next - corner);
+        if inward.dot(third - corner) < 0.0 {
             inward = -inward;
         }
-        let num = inward.dot(p0 - a);
+        let num = inward.dot(p0 - corner);
         let den = inward.dot(dir);
         if den.abs() < 1e-300 {
             if num < 0.0 {
@@ -466,11 +466,11 @@ fn triangle_triangle(m: [DVec3; 3], s: [DVec3; 3]) -> Option<(DVec3, DVec3)> {
             }
             continue;
         }
-        let t = -num / den;
+        let param = -num / den;
         if den > 0.0 {
-            t0 = t0.max(t);
+            t0 = t0.max(param);
         } else {
-            t1 = t1.min(t);
+            t1 = t1.min(param);
         }
         if t0 >= t1 {
             return None;
@@ -495,16 +495,11 @@ struct Chain {
 
 type Key = [i64; 3];
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "p / tol is a lattice index of a mesh point (millimeter scale over a tolerance); the saturating cast only matters for non-finite input"
-)]
+/// The lattice index of a mesh point (millimeter scale over a tolerance); the saturating cast of
+/// `glam`'s lane-wise conversion only matters for non-finite input.
 fn quantise(p: DVec3, tol: f64) -> Key {
-    [
-        (p.x / tol).round() as i64,
-        (p.y / tol).round() as i64,
-        (p.z / tol).round() as i64,
-    ]
+    let lane = |v: f64| glam::DVec2::splat((v / tol).round()).as_i64vec2().x;
+    [lane(p.x), lane(p.y), lane(p.z)]
 }
 
 fn walk(
@@ -673,7 +668,7 @@ fn project_trace(
     view: usize,
     front_only: bool,
 ) -> Vec<(Vec<[f64; 2]>, bool)> {
-    let Some(pose) = scene.rig.views.get(view) else {
+    let Some(pose) = scene.rig().views.get(view) else {
         return Vec::new();
     };
     let n = trace.normals.len();
@@ -682,7 +677,7 @@ fn project_trace(
         return Vec::new();
     }
     let pixel = |p: DVec3| {
-        pose.project(scene.alignment.to_rig(p))
+        pose.project(scene.alignment().to_rig(p))
             .map(|v| v.to_array())
     };
     let visible = |i: usize| -> bool {
@@ -694,8 +689,8 @@ fn project_trace(
         if !front_only {
             return true;
         }
-        let mid = scene.alignment.to_rig(a.midpoint(b));
-        let normal = scene.alignment.dir_to_rig(trace.normals[i]);
+        let mid = scene.alignment().to_rig(a.midpoint(b));
+        let normal = scene.alignment().dir_to_rig(trace.normals[i]);
         let direction = match pose.projection {
             Projection::Pinhole { .. } => (mid - pose.position_vec()).normalize_or_zero(),
             Projection::Orthographic { .. } => pose.basis().forward,
@@ -749,8 +744,8 @@ pub fn project_overlay(
     scene: &Scene<'_>,
     options: &OverlayOptions,
 ) -> Vec<ViewOverlay> {
-    let traces = surface_traces(zoned, scene.mesh, options);
-    (0..scene.rig.views.len())
+    let traces = surface_traces(zoned, scene.mesh(), options);
+    (0..scene.rig().views.len())
         .map(|view| {
             let mut polylines = Vec::new();
             for trace in &traces {

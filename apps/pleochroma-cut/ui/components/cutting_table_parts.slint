@@ -1,0 +1,134 @@
+// The parts of the Cutting Instructions page (`cutting_table.slint`): the index chip, the grid of
+// a step's chips and the panel that details the selected step.
+
+import { AngleItem } from "../types.slint";
+import { Theme } from "../theme.slint";
+import { CuttingTableModel, CtWheel } from "../models/cutting_table.slint";
+import { KitBadge, KitButton, KitIcons } from "kit/kit.slint";
+import { CmIndexWheel } from "cutting_mode/index_wheel.slint";
+
+// One index as a small chip. Also drawn by the Design place's read-only tier list
+// (`library_tiers_view.slint`).
+export component CtChip inherits Rectangle {
+    in property <string> text;
+    in property <length> font_size: 13px;
+    height: self.font_size + 13px;
+    width: chip_text.preferred-width + 14px;
+    border-radius: 6px;
+    background: Theme.bg-input;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    chip_text := Text {
+        x: (parent.width - self.width) / 2;
+        width: self.preferred-width;
+        height: parent.height;
+        text: root.text;
+        // Its own label, so a test (and a screen reader) can tell a chip from the index wheel's
+        // number of the same index.
+        accessible-label: "Index Chip " + root.text;
+        font-size: root.font_size;
+        font-weight: 600;
+        color: Theme.text-primary;
+        vertical-alignment: center;
+    }
+}
+
+// The indices of a step as chips that wrap; `plain` as a text where no chip fits or there is none.
+component CtChipGrid inherits Rectangle {
+    in property <string> list;
+    in property <string> plain;
+    in property <length> font_size: 18px;
+    property <[string]> chips: CuttingTableModel.split_indices(root.list);
+    property <int> cols: CuttingTableModel.chip_columns(root.list, root.width, root.font_size);
+    property <length> chip_h: root.font_size + 13px;
+    property <length> chip_w: (root.width - (max(1, root.cols) - 1) * 5px) / max(1, root.cols);
+    height: root.cols > 0
+        ? Math.ceil(root.chips.length / root.cols) * (root.chip_h + 5px) - 5px
+        : plain_text.preferred-height;
+    plain_text := Text {
+        width: 100%;
+        visible: root.cols == 0;
+        text: root.plain;
+        font-size: root.font_size;
+        font-weight: 700;
+        color: Theme.text-primary;
+        wrap: word-wrap;
+        accessible-label: root.cols == 0 ? "Selected Step Index List: " + root.plain : "";
+    }
+    if root.cols > 0: Rectangle {
+        for chip[i] in root.chips: CtChip {
+            x: Math.mod(i, root.cols) * (root.chip_w + 5px);
+            y: Math.floor(i / root.cols) * (root.chip_h + 5px);
+            width: root.chip_w;
+            text: chip;
+            font_size: root.font_size;
+        }
+    }
+}
+
+// The selected step in large type, with its indices, index wheel, notes and tool line.
+export component CtStepPanel inherits VerticalLayout {
+    in property <AngleItem> step;
+    in property <CtWheel> wheel;
+    in property <bool> can_open;
+    in property <string> open_hint;
+    in property <string> open_reason;
+    callback open();
+    callback copy();
+
+    padding: 18px;
+    spacing: 14px;
+    alignment: start;
+
+    HorizontalLayout {
+        spacing: 10px;
+        Text { text: "Step " + (root.step.order_idx + 1); font-size: 13px; color: Theme.text-muted; vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            KitBadge {
+                text: root.step.side < 0 ? "Pavilion" : (root.step.side > 0 ? "Crown" : "Girdle");
+                fill: root.step.side < 0 ? Theme.badge-purple-bg : (root.step.side > 0 ? Theme.accent-cyan-surface : Theme.bg-elevated);
+                ink: root.step.side < 0 ? Theme.badge-purple-text : (root.step.side > 0 ? Theme.accent-cyan : Theme.text-secondary);
+            }
+        }
+    }
+    Text { text: root.step.code; font-size: 34px; font-weight: 800; color: Theme.text-primary; }
+    Text { text: root.step.angle; font-size: 44px; font-weight: 800; color: Theme.accent-amber; }
+    Text { text: "INDICES"; font-size: 11px; font-weight: 700; color: Theme.text-muted; }
+    step_room := CtChipGrid {
+        list: root.step.index_list;
+        plain: root.step.index_val;
+    }
+    if root.wheel.marks.length > 0: HorizontalLayout {
+        alignment: center;
+        CmIndexWheel {
+            width: 200px;
+            height: 200px;
+            description: root.wheel.caption;
+            minor_ticks: root.wheel.minor;
+            major_ticks: root.wheel.major;
+            spokes: root.wheel.spokes;
+            marks: root.wheel.marks;
+            numbers: root.wheel.numbers;
+        }
+    }
+    if root.step.second_line != "": Text { text: root.step.second_line; font-size: 13px; color: Theme.accent-cyan; wrap: word-wrap; }
+    if root.step.notes != "": Text { text: root.step.notes; font-size: 14px; color: Theme.text-secondary; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 8px;
+        KitButton {
+            text: "Open in Design";
+            enabled: root.can_open;
+            hint: root.open_hint;
+            reason: root.open_reason;
+            clicked => { root.open(); }
+        }
+        KitButton {
+            text: "Copy Step";
+            icon: KitIcons.copy;
+            hint: "Copy this step to the clipboard.";
+            clicked => { root.copy(); }
+        }
+    }
+}

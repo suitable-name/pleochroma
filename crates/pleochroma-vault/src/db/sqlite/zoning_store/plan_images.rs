@@ -3,13 +3,10 @@
 //! view or per stone. The module doc of [`super`] says why they have no foreign keys and what a
 //! read-only database answers.
 
-use super::collect_skipping_damaged;
-#[cfg(test)]
-use super::upsert_photo;
 use crate::{
     db::sqlite::{
         Database,
-        preview_axis::{tolerate_missing_table, u32_col},
+        preview_axis::{collect_skipping_damaged, tolerate_missing_table, u32_col},
     },
     model::zoning::{RoughColourPhotoMeta, RoughColourPhotoRow, StonePoseChoiceRow},
 };
@@ -17,22 +14,7 @@ use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 
 impl Database {
-    // ---- rough_colour_photo -------------------------------------------------------------
-
-    /// Stores (inserts or replaces) one working-resolution image of a plan, on its own and
-    /// outside any transaction: the other views and the colour stay as they are. The app stores
-    /// a colour with its photos through [`Self::replace_rough_colour`], which is atomic.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the upsert fails or the image is longer than 64 MiB.
-    #[cfg(test)]
-    pub(in crate::db::sqlite) fn save_rough_colour_photo(
-        &self,
-        row: &RoughColourPhotoRow,
-    ) -> Result<()> {
-        upsert_photo(&self.conn, row)
-    }
+    // ---- rough color photo --------------------------------------------------------------
 
     /// One stored image, bytes included, or `None` when it is not stored.
     ///
@@ -102,29 +84,80 @@ impl Database {
         .context("Failed to read the photo listing")
     }
 
-    /// Removes every stored image of `plan_id`; the colour itself stays.
+    /// The images stored for `plan_id` whose view `wanted` accepts, bytes included, ordered by
+    /// view then kind. One statement serves all of them; a view that is not wanted has nothing
+    /// else of its row read. A wanted row whose stored size or view is out of range is left out
+    /// and logged.
     ///
     /// # Errors
     ///
-    /// Returns an error if the `DELETE` fails.
-    pub fn delete_rough_colour_photos(&self, plan_id: i64) -> Result<usize> {
+    /// Returns an error if the query fails.
+    pub fn rough_colour_photos_where(
+        &self,
+        plan_id: i64,
+        wanted: impl Fn(u32) -> bool,
+    ) -> Result<Vec<RoughColourPhotoRow>> {
         tolerate_missing_table(
-            self.conn.execute(
-                "DELETE FROM rough_colour_photo WHERE plan_id = ?1",
-                params![plan_id],
-            ),
-            0,
+            self.conn
+                .prepare_cached(
+                    "SELECT view, kind, width, height, encoding, data_blob
+                     FROM rough_colour_photo WHERE plan_id = ?1 ORDER BY view, kind",
+                )
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map(params![plan_id], |row| {
+                        let view = u32_col(row, 0)?;
+                        if !wanted(view) {
+                            return Ok(None);
+                        }
+                        Ok(Some(RoughColourPhotoRow {
+                            plan_id,
+                            view,
+                            kind: row.get(1)?,
+                            width: u32_col(row, 2)?,
+                            height: u32_col(row, 3)?,
+                            encoding: row.get(4)?,
+                            data: row.get(5)?,
+                        }))
+                    })?;
+                    collect_skipping_damaged(rows, "photo rows")
+                }),
+            Vec::new(),
         )
-        .with_context(|| format!("Failed to delete the images of plan {plan_id}"))
+        .map(|rows| rows.into_iter().flatten().collect())
+        .context("Failed to read the photos")
+    }
+
+    // ---- best_color_plan ----------------------------------------------------------------
+
+    /// Whether the cutter chose "Best Color" for plan `plan_id`. Stored poses of the color
+    /// wizard say so as well: a library may hold them without this table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a query fails.
+    pub fn plan_best_color(&self, plan_id: i64) -> Result<bool> {
+        let row = tolerate_missing_table(
+            self.conn
+                .query_row(
+                    "SELECT 1 FROM best_color_plan WHERE plan_id = ?1",
+                    params![plan_id],
+                    |_| Ok(()),
+                )
+                .optional(),
+            None,
+        )
+        .with_context(|| format!("Failed to read the stone orientation of plan {plan_id}"))?;
+        Ok(row.is_some() || !self.stone_pose_choices(plan_id)?.is_empty())
     }
 
     // ---- stone_pose_choice --------------------------------------------------------------
 
-    /// Records the pose of one stone of a plan's layout.
+    /// Records the colour wizard's pose of one stone of a plan's layout (its own slot,
+    /// apart from the pose the planner chose for the stone, see `set_stone_choice`).
     ///
     /// Stone `stone_index` of layout `layout_index` of plan `plan_id` uses pose `pose`. Pose `0`
-    /// (the canonical pose) removes the row instead, so an unset stone and a canonical one are
-    /// the same thing.
+    /// (the canonical pose) clears the wizard's pose (and the row when it holds nothing else), so
+    /// an unset stone and a canonical one are the same thing.
     ///
     /// # Errors
     ///
@@ -141,67 +174,44 @@ impl Database {
             // `stone_choice_store`).
             self.reset_stone_pose(plan_id, layout_index, stone_index)?;
         } else {
-            self.conn
-                .execute(
-                    "INSERT INTO stone_pose_choice (plan_id, layout_index, stone_index, pose)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(plan_id, layout_index, stone_index)
-                     DO UPDATE SET pose = excluded.pose",
-                    params![
-                        plan_id,
-                        i64::from(layout_index),
-                        i64::from(stone_index),
-                        i64::from(pose)
-                    ],
-                )
-                .context("Failed to store a stone pose choice")?;
+            self.set_wizard_pose(plan_id, layout_index, stone_index, pose)?;
         }
         Ok(())
     }
 
-    /// The non-canonical pose choices of plan `plan_id`, ordered by layout then stone. A row
-    /// whose stored number is out of range is left out and logged.
+    /// The colour wizard's non-canonical pose choices of plan `plan_id`, ordered by layout then
+    /// stone. A row an older build wrote (no wizard slot, NULL) holds one pose that counts
+    /// as the wizard's too. A row whose stored number is out of range is left out and logged.
     ///
     /// # Errors
     ///
     /// Returns an error if the query fails.
     pub fn stone_pose_choices(&self, plan_id: i64) -> Result<Vec<StonePoseChoiceRow>> {
-        tolerate_missing_table(
-            self.conn
-                .prepare_cached(
-                    "SELECT layout_index, stone_index, pose FROM stone_pose_choice
-                     WHERE plan_id = ?1 AND pose <> 0 ORDER BY layout_index, stone_index",
-                )
-                .and_then(|mut stmt| {
-                    let rows = stmt.query_map(params![plan_id], |row| {
-                        let pose: i64 = row.get(2)?;
-                        Ok(StonePoseChoiceRow {
-                            layout_index: u32_col(row, 0)?,
-                            stone_index: u32_col(row, 1)?,
-                            pose: u8::try_from(pose)
-                                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, pose))?,
-                        })
-                    })?;
-                    collect_skipping_damaged(rows, "pose choice listing")
-                }),
-            Vec::new(),
-        )
-        .context("Failed to read the pose choice listing")
-    }
-
-    /// Removes every pose choice of `plan_id` (all stones back to the canonical pose).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the `DELETE` fails.
-    pub fn clear_stone_pose_choices(&self, plan_id: i64) -> Result<usize> {
-        tolerate_missing_table(
-            self.conn.execute(
-                "DELETE FROM stone_pose_choice WHERE plan_id = ?1",
-                params![plan_id],
+        let list = |sql: &str| -> rusqlite::Result<Vec<StonePoseChoiceRow>> {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            let rows = stmt.query_map(params![plan_id], |row| {
+                let pose: i64 = row.get(2)?;
+                Ok(StonePoseChoiceRow {
+                    layout_index: u32_col(row, 0)?,
+                    stone_index: u32_col(row, 1)?,
+                    pose: u8::try_from(pose)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, pose))?,
+                })
+            })?;
+            collect_skipping_damaged(rows, "pose choice listing")
+        };
+        let current = list(
+            "SELECT layout_index, stone_index, COALESCE(wizard_pose, pose) FROM stone_pose_choice
+             WHERE plan_id = ?1 AND COALESCE(wizard_pose, pose) <> 0
+             ORDER BY layout_index, stone_index",
+        );
+        let rows = match current {
+            Err(_) if self.stone_pose_choice_lacks_wizard_pose() => list(
+                "SELECT layout_index, stone_index, pose FROM stone_pose_choice
+                 WHERE plan_id = ?1 AND pose <> 0 ORDER BY layout_index, stone_index",
             ),
-            0,
-        )
-        .with_context(|| format!("Failed to clear the pose choices of plan {plan_id}"))
+            other => other,
+        };
+        tolerate_missing_table(rows, Vec::new()).context("Failed to read the pose choice listing")
     }
 }

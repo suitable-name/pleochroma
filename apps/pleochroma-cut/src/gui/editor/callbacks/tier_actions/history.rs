@@ -1,6 +1,7 @@
 //! Undo/Redo: the two `History` navigation callbacks, and the refresh every move along
 //! the history (those two and the History tab's jump) ends in.
 
+use crate::gui::messages::MessageKind;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -18,8 +19,8 @@ use crate::{
         editor::{
             state::EditorState,
             view::{
-                SolidLastSolved, refresh_editor_panel_finish_only, refresh_editor_panel_stale,
-                submit_preview_replan,
+                SolidLastSolved, push_printed_proportions, refresh_after_range_change,
+                refresh_editor_panel_finish_only, refresh_editor_panel_stale, submit_preview_replan,
             },
         },
         show_toast,
@@ -27,7 +28,10 @@ use crate::{
     },
 };
 use pleochroma_cut_core::Edit;
-use pleochroma_editor::{EditChange, JumpFailure, JumpOutcome, session::TierIndexMap};
+use pleochroma_editor::{
+    EditChange, HistoryDesignId, JumpFailure, JumpOutcome, scratch::ScratchGroup,
+    session::TierIndexMap,
+};
 
 /// What one move along the history (an Undo, a Redo, or the History tab's jump over any
 /// number of steps) did to the rows of the tier table: the change the session reported
@@ -69,7 +73,7 @@ impl HistoryMove {
 /// (no selection) when the move removed that tier. `selected` below zero is no
 /// selection and stays so.
 #[must_use]
-fn selected_row_after(selected: i32, moved: &HistoryMove) -> i32 {
+pub(in crate::gui::editor) fn selected_row_after(selected: i32, moved: &HistoryMove) -> i32 {
     let Ok(row) = usize::try_from(selected) else {
         return selected;
     };
@@ -108,11 +112,9 @@ fn follow_selection(ui: &MainWindow, moved: &HistoryMove) {
 /// SURVIVED was already re-seeded by the refresh, since its own index did not move and so
 /// raises no `changed`.
 ///
-/// The selected row is only clamped here, which suits an edit that moves no rows (a
-/// replaced schedule, a retarget). A caller that knows how the move renumbered the rows
-/// (Undo, Redo, jump) uses [`refresh_after_renumbering_move`] instead, so the selection
-/// follows its tier.
-pub(in crate::gui::editor) fn refresh_after_history_move(
+/// The selected row is only clamped here. Callers use
+/// [`refresh_after_renumbering_move`], which first makes the selection follow its tier.
+fn refresh_after_history_move(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     preview_state: &Arc<SolidPreviewState>,
@@ -142,48 +144,45 @@ pub(in crate::gui::editor) fn refresh_after_history_move(
     crate::gui::editor::ri_range::field::refresh(ui, state);
 }
 
-/// Whether `edit` is the RI range choice alone: a step that moves no geometry, so its Undo and
-/// Redo need no re-solve and no new preview, and leave a finished solve current.
-const fn is_range_only(edit: &Edit) -> bool {
-    matches!(edit, Edit::SetRiRangeChoice { .. })
-}
-
 /// How an Undo or Redo of the step that replays `edit` refreshes the display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MoveKind {
-    /// The RI range choice alone: see [`refresh_after_range_move`].
-    Range,
+    /// A step that changes neither geometry nor look: the RI range choice, or the printed
+    /// proportions, which are an empty batch. See [`refresh_after_no_look_move`].
+    NoLook,
     /// A finish-only step (`Edit::keeps_masts`): see [`refresh_after_finish_move`].
     Finish,
     /// Anything else: a full refresh, trusting no cached mast.
     General,
 }
 
-/// The [`MoveKind`] of replaying `edit` (what `History::peek_undo` and `peek_redo` return)
-/// against `design`; `None` (nothing to replay) is [`MoveKind::General`].
-fn move_kind(edit: Option<&Edit>, design: &pleochroma_cut_core::Design) -> MoveKind {
+/// The [`MoveKind`] of replaying `edit` (what `History::peek_undo` and `peek_redo` return);
+/// `None` (nothing to replay) is [`MoveKind::General`].
+fn move_kind(edit: Option<&Edit>) -> MoveKind {
     match edit {
-        Some(edit) if is_range_only(edit) => MoveKind::Range,
-        Some(edit) if edit.keeps_masts(design) => MoveKind::Finish,
+        Some(edit) if edit.changes_no_look() => MoveKind::NoLook,
+        Some(edit) if edit.keeps_masts() => MoveKind::Finish,
         _ => MoveKind::General,
     }
 }
 
-/// The [`MoveKind`] of a History-tab jump: [`MoveKind::Finish`] only when it succeeded and
-/// every step it crossed, in either direction, was finish-only
-/// (`JumpOutcome::finish_only`). A jump that stopped on a failed replay, or crossed any
-/// geometry step, is [`MoveKind::General`]. A jump bumps the generation once however many
+/// The [`MoveKind`] of a History-tab jump: [`MoveKind::NoLook`] or [`MoveKind::Finish`] only
+/// when it succeeded and every step it crossed, in either direction, was of that kind
+/// (`JumpOutcome::no_look`, `JumpOutcome::finish_only`). A jump that stopped on a failed
+/// replay, or crossed any geometry step, is [`MoveKind::General`]. A jump bumps the generation once however many
 /// steps it walked, so [`refresh_editor_panel_finish_only`]'s one-generation check holds.
 const fn jump_move_kind(result: &Result<JumpOutcome, JumpFailure>) -> MoveKind {
     match result {
+        Ok(outcome) if outcome.no_look => MoveKind::NoLook,
         Ok(outcome) if outcome.finish_only => MoveKind::Finish,
         _ => MoveKind::General,
     }
 }
 
 /// [`refresh_after_renumbering_move`] for a History-tab jump that ended in `result`: the
-/// selected row follows its tier, then a jump over finish-only steps keeps a solved design
-/// solved ([`refresh_after_finish_move`]), and every other jump refreshes in full.
+/// selected row follows its tier, then a jump over steps without a look
+/// ([`refresh_after_no_look_move`]) or over finish-only steps ([`refresh_after_finish_move`])
+/// keeps a solved design solved, and every other jump refreshes in full.
 pub(in crate::gui::editor) fn refresh_after_jump(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -193,18 +192,36 @@ pub(in crate::gui::editor) fn refresh_after_jump(
     result: &Result<JumpOutcome, JumpFailure>,
     moved: &HistoryMove,
 ) {
-    if jump_move_kind(result) == MoveKind::Finish {
-        follow_selection(ui, moved);
-        refresh_after_finish_move(ui, render_ctx, preview_state, solid_last_solved, state);
-    } else {
-        refresh_after_renumbering_move(
+    match jump_move_kind(result) {
+        MoveKind::NoLook => {
+            follow_selection(ui, moved);
+            // A jump to where the design stands moved nothing: only the panel is refreshed.
+            let has_moved = result.as_ref().is_ok_and(|outcome| outcome.change.is_some());
+            let before = state
+                .design_before_last_change()
+                .filter(|_| has_moved)
+                .cloned();
+            let generation = state.current_generation();
+            if let Some(before) = before {
+                // A jump raises the generation once, however many steps it walked.
+                let generation_before = generation.saturating_sub(1);
+                refresh_after_no_look_move(ui, render_ctx, state, &before, generation_before);
+            } else {
+                refresh_after_range_change(ui, render_ctx, state, generation);
+            }
+        }
+        MoveKind::Finish => {
+            follow_selection(ui, moved);
+            refresh_after_finish_move(ui, render_ctx, preview_state, solid_last_solved, state);
+        }
+        MoveKind::General => refresh_after_renumbering_move(
             ui,
             render_ctx,
             preview_state,
             solid_last_solved,
             state,
             moved,
-        );
+        ),
     }
 }
 
@@ -233,22 +250,26 @@ fn refresh_after_finish_move(
     crate::gui::editor::ri_range::field::refresh(ui, state);
 }
 
-/// What an Undo or Redo of the RI range choice owes the display: the panel without a re-solve,
-/// the Design Settings sheet, and the Undo and Redo state. The solid preview is untouched, since
-/// the range has no look.
+/// What a move over steps without a look (the RI range choice, the printed proportions) owes
+/// the display: the refresh of every change of the choice, the printed chips and the Design
+/// Settings sheet. The solid preview is untouched.
 ///
-/// `generation_before` is the generation the move started from; a Deep Solve verdict or an
-/// Optimize result that was current stays current ([`EditorState::keep_results_current`]). The
-/// panel goes through [`refresh_editor_panel_finish_only`], so a solved design stays solved (as on
-/// the web and mobile apps) and any other state refreshes as stale.
-fn refresh_after_range_move(
+/// `before` and `generation_before` are the design and the generation the move started from. A
+/// Deep Solve verdict or an Optimize result that was current stays current
+/// ([`EditorState::keep_results_current`]), a solved design stays solved, and a running solve
+/// is kept.
+fn refresh_after_no_look_move(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     state: &mut EditorState,
+    before: &HistoryDesignId,
     generation_before: u64,
 ) {
-    state.keep_results_current(generation_before);
-    refresh_editor_panel_finish_only(ui, render_ctx, state);
+    state.keep_results_current(before);
+    refresh_after_range_change(ui, render_ctx, state, generation_before);
+    if state.record_scratch_push().changed(ScratchGroup::Printed) {
+        push_printed_proportions(ui, state.session.printed_proportions().as_ref());
+    }
     crate::gui::editor::ri_range::field::refresh(ui, state);
 }
 
@@ -290,13 +311,16 @@ pub(in crate::gui::editor) fn setup_undo_callback(
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        super::viewport_material::flush_pending_effects_commit();
+        if !crate::gui::editor::drain_pending_edits(&ui) {
+            return;
+        }
         let mut st = state.borrow_mut();
-        let kind = move_kind(st.history.peek_undo(), &st.design);
+        let kind = move_kind(st.history().peek_undo());
+        let before = st.current_design_id();
         let generation_before = st.current_generation();
         match st.undo_mapped() {
-            Ok(Some(_)) if kind == MoveKind::Range => {
-                refresh_after_range_move(&ui, &render_ctx, &mut st, generation_before);
+            Ok(Some(_)) if kind == MoveKind::NoLook => {
+                refresh_after_no_look_move(&ui, &render_ctx, &mut st, &before, generation_before);
             }
             Ok(Some(_)) if kind == MoveKind::Finish => {
                 refresh_after_finish_move(
@@ -318,9 +342,9 @@ pub(in crate::gui::editor) fn setup_undo_callback(
                 );
             }
             Ok(None) => {}
-            // A failed replay is reported, not panicked on: `EditorState::undo` leaves the
+            // A failed replay is reported, not panicked on: `EditorSession::undo` leaves the
             // design and history as it found them.
-            Err(e) => show_toast(&ui, &format!("Undo failed: {e}"), "error"),
+            Err(e) => show_toast(&ui, &format!("Undo failed: {e}"), MessageKind::Error),
         }
     });
 }
@@ -342,13 +366,16 @@ pub(in crate::gui::editor) fn setup_redo_callback(
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        super::viewport_material::flush_pending_effects_commit();
+        if !crate::gui::editor::drain_pending_edits(&ui) {
+            return;
+        }
         let mut st = state.borrow_mut();
-        let kind = move_kind(st.history.peek_redo(), &st.design);
+        let kind = move_kind(st.history().peek_redo());
+        let before = st.current_design_id();
         let generation_before = st.current_generation();
         match st.redo_mapped() {
-            Ok(Some(_)) if kind == MoveKind::Range => {
-                refresh_after_range_move(&ui, &render_ctx, &mut st, generation_before);
+            Ok(Some(_)) if kind == MoveKind::NoLook => {
+                refresh_after_no_look_move(&ui, &render_ctx, &mut st, &before, generation_before);
             }
             Ok(Some(_)) if kind == MoveKind::Finish => {
                 refresh_after_finish_move(
@@ -373,10 +400,13 @@ pub(in crate::gui::editor) fn setup_redo_callback(
             }
             Ok(None) => {}
             // Same recovery as in `setup_undo_callback`.
-            Err(e) => show_toast(&ui, &format!("Redo failed: {e}"), "error"),
+            Err(e) => show_toast(&ui, &format!("Redo failed: {e}"), MessageKind::Error),
         }
     });
 }
+
+#[cfg(test)]
+mod no_look_tests;
 
 #[cfg(test)]
 mod tests {
@@ -404,16 +434,17 @@ mod tests {
             index: 0,
             note: None,
         };
-        assert_eq!(move_kind(Some(&finish), design), MoveKind::Finish);
+        assert_eq!(move_kind(Some(&finish)), MoveKind::Finish);
         let range = Edit::SetRiRangeChoice {
             choice: design.ri_range_choice,
         };
-        assert_eq!(move_kind(Some(&range), design), MoveKind::Range);
+        assert_eq!(move_kind(Some(&range)), MoveKind::NoLook);
+        assert_eq!(move_kind(Some(&Edit::Batch(Vec::new()))), MoveKind::NoLook);
         assert_eq!(
-            move_kind(Some(&Edit::RemoveTier { index: 0 }), design),
+            move_kind(Some(&Edit::RemoveTier { index: 0 })),
             MoveKind::General
         );
-        assert_eq!(move_kind(None, design), MoveKind::General);
+        assert_eq!(move_kind(None), MoveKind::General);
     }
 
     /// An editor holding five pavilion tiers named `P0` to `P4`.
@@ -580,6 +611,13 @@ mod tests {
         let mut state = state_with_five_tiers();
         let mut replaced = pleochroma_cut_core::ScheduleState::of(&state.design);
         replaced.tiers[0].angle_deg = -41.0;
+        // A replaced schedule keeps a tier's row when the tier keeps its id (the
+        // session maps rows by id). A variant that replaces the tier list brings tiers of its
+        // own, so these carry ids no current tier has.
+        replaced.tier_ids = (0..replaced.tiers.len() as u64)
+            .map(|k| pleochroma_cut_core::TierId(1_000 + k))
+            .collect();
+        replaced.next_tier_id = 2_000;
         let (change, renumbering) = state
             .session
             .try_apply_mapped(
@@ -626,24 +664,42 @@ mod tests {
     /// A concave tier's row follows the flat tiers, so a flat tier added above shifts it.
     #[test]
     fn a_concave_row_follows_its_tier_past_the_flat_rows() {
-        let concave = pleochroma_cut_core::Design::concave_fixture()
-            .concave_tiers
-            .remove(0);
+        let groove = |number: usize| {
+            let mut concave = pleochroma_cut_core::Design::concave_fixture()
+                .concave_tiers
+                .remove(0);
+            concave.name = format!("Groove{number}");
+            concave
+        };
         // Four flat tiers and two concave ones (rows 4 and 5); a concave tier is added in
         // front of them, so each concave row moves down by one.
-        let moved = HistoryMove::new(
-            EditChange {
-                generation: 9,
-                tier_count_before: 4,
-                tier_count_after: 4,
-                concave_count_before: 2,
-                concave_count_after: 3,
-            },
-            TierIndexMap::of(&Edit::AddConcaveTier {
-                index: 0,
-                tier: concave,
-            }),
-        );
+        let mut state = EditorState::fresh();
+        for index in 0..4 {
+            state
+                .apply(Edit::AddTier {
+                    index,
+                    tier: tier(&format!("P{index}")),
+                })
+                .expect("a tier adds");
+        }
+        for index in 0..2 {
+            state
+                .apply(Edit::AddConcaveTier {
+                    index,
+                    tier: groove(index + 1),
+                })
+                .expect("a concave tier adds");
+        }
+        let (change, renumbering) = state
+            .try_apply_mapped(
+                Edit::AddConcaveTier {
+                    index: 0,
+                    tier: groove(9),
+                },
+                None,
+            )
+            .expect("the concave tier adds");
+        let moved = HistoryMove::new(change, renumbering);
         assert_eq!(selected_row_after(1, &moved), 1, "a flat row stays");
         assert_eq!(selected_row_after(4, &moved), 5);
         assert_eq!(selected_row_after(5, &moved), 6);

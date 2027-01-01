@@ -23,6 +23,7 @@
 use divan::black_box;
 use glam::{DVec3, Vec3};
 use pleochroma::{
+    cast::f64_to_f32,
     geometry::{
         GpuFacetPlane,
         meet_solver::SolvedTier,
@@ -84,14 +85,14 @@ impl Solved {
         let solved = design.solve().expect("fixture must solve");
         let planes = design.planes_from_solved(&solved);
         // The objective's own conversion (`optimize/objective.rs::to_gpu_planes`).
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the GPU plane precision; plane normals and offsets are in the normal float range"
-        )]
         let gpu_planes = planes
             .iter()
             .map(|&(n, m)| {
-                GpuFacetPlane::new(Vec3::new(n.x as f32, n.y as f32, n.z as f32), -m as f32)
+                GpuFacetPlane::try_new(
+                    Vec3::new(f64_to_f32(n.x), f64_to_f32(n.y), f64_to_f32(n.z)),
+                    f64_to_f32(-m),
+                )
+                .expect("a bench plane is valid")
             })
             .collect();
         Self {
@@ -364,7 +365,7 @@ fn objective_fast_crackotto(bencher: divan::Bencher) {
     });
 }
 
-/// `evaluate_objective` at `Full` (the 724-pose tilt sweep), RBC-445.
+/// `evaluate_objective` at `Full` (the 721-pose tilt sweep), RBC-445.
 #[divan::bench(sample_count = 5)]
 fn objective_full_rbc445(bencher: divan::Bencher) {
     let Some(text) = rbc_445() else {

@@ -6,7 +6,7 @@ use pleochroma_cut_core::explore::{
     WeaknessValue,
 };
 
-/// The name of a move type, as the blueprint's table of moves words it.
+/// The name of a move type, as the table of moves words it.
 pub(super) const fn family_label(family: MoveFamily) -> &'static str {
     match family {
         MoveFamily::Culet => "Culet facets",
@@ -27,7 +27,7 @@ pub(super) const fn family_label(family: MoveFamily) -> &'static str {
 /// The plain name of a weakness.
 pub(super) const fn weakness_label(kind: WeaknessKind) -> &'static str {
     match kind {
-        WeaknessKind::ViewerReflection => "Viewer's reflection in the center",
+        WeaknessKind::ViewerReflection => "Viewer's reflection",
         WeaknessKind::OneNoteCenter => "One-note center",
         WeaknessKind::Static => "Static pattern",
         WeaknessKind::CoarseCenter => "Coarse center",

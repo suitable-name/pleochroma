@@ -1,12 +1,13 @@
 //! The Preform tab's inputs: the rough's shape and size, the girdle Y-offset, the girdle
-//! diameter and the specific-gravity override, and their Apply buttons.
+//! width and the specific-gravity override, and their Apply buttons. The two yield fields
+//! are also applied by every other action.
 //!
 //! Each group is re-seeded from the design only when that group changed
 //! (`pleochroma_editor::scratch`), so an unrelated edit or solve never discards what is
 //! being typed; the Y-offset alone follows the solve, since converting millimetres needs
 //! one.
 
-use super::{PushCtx, finish_no_tier};
+use super::{PushCtx, finish_size};
 use crate::{
     AppWindow, InspectorModel,
     app::{
@@ -19,10 +20,11 @@ use pleochroma_cut_core::{Edit, PreformShape};
 use pleochroma_editor::{
     guide::viewing_events::STONE_WIDTH_SET,
     loading::{parse_preform_form, preform_source_note},
-    material::parse_yield_form,
-    view_model::yield_report::preform_y_offset_mm_text,
+    scratch::ScratchGroup,
+    stone_look::{design_gravity_text, design_width_text, yield_edit},
+    view_model::yield_report::{preform_y_offset_edit, preform_y_offset_mm_text},
 };
-use slint::{ComponentHandle, SharedString};
+use slint::ComponentHandle;
 
 /// The side count of a cylinder preform from the form: fixed, independent of the index gear.
 const FIXED_CYLINDER_PREFORM_SIDES: usize = 96;
@@ -31,7 +33,7 @@ const FIXED_CYLINDER_PREFORM_SIDES: usize = 96;
 pub(super) fn push(pcx: &PushCtx<'_>) {
     let model = pcx.ui.global::<InspectorModel>();
     let design = pcx.design;
-    if pcx.delta.preform {
+    if pcx.delta.changed(ScratchGroup::Preform) {
         let preform = &design.preform;
         // A planned piece shows its bounding box in the Block form; the note under the shape
         // says where it came from (empty for a block or cylinder).
@@ -50,28 +52,19 @@ pub(super) fn push(pcx: &PushCtx<'_>) {
             preform_y_offset_mm_text(design.preform_y_offset, mm_per_unit(pcx)).into(),
         );
     }
-    if pcx.delta.girdle {
-        model.set_girdle_diameter_mm(
-            design
-                .girdle_diameter_mm
-                .map_or_else(String::new, |mm| format!("{mm:.4}"))
-                .into(),
-        );
+    if pcx.delta.changed(ScratchGroup::Girdle) {
+        model.set_girdle_diameter_mm(design_width_text(design.girdle_diameter_mm).into());
         model.set_yield_pending(false);
     }
-    if pcx.delta.material {
+    if pcx.delta.changed(ScratchGroup::Material) {
         model.set_specific_gravity_override(
-            design
-                .material
-                .specific_gravity_override
-                .map_or_else(String::new, |sg| format!("{sg:.4}"))
-                .into(),
+            design_gravity_text(design.material.specific_gravity_override).into(),
         );
         model.set_yield_pending(false);
     }
 }
 
-/// Model units per millimetre of the current solve; `None` without a girdle diameter to
+/// Model units per millimetre of the current solve. Returns `None` without a stone width to
 /// anchor the scale.
 fn mm_per_unit(pcx: &PushCtx<'_>) -> Option<f64> {
     pcx.solved
@@ -110,7 +103,7 @@ fn apply_preform(ctx: &Ctx) {
         let Some(design_state) = app.design.as_mut() else {
             return;
         };
-        y_offset_edit(&design_state.session.design, mm, &y_text).and_then(|y_offset| {
+        preform_y_offset_edit(&design_state.session.design, mm, y_text.as_str()).and_then(|y_offset| {
             let mut edits = vec![Edit::SetPreform { preform }];
             edits.extend(y_offset);
             let edit = if edits.len() == 1 {
@@ -128,85 +121,83 @@ fn apply_preform(ctx: &Ctx) {
     match result {
         Ok(()) => {
             model.set_preform_pending(false);
-            finish_no_tier(ctx);
+            finish_size(ctx);
         }
         Err(message) => show_message(ctx, MessageKind::Error, &message),
     }
 }
 
-/// The `SetPreformYOffset` edit for the typed millimetres, `None` (nothing to apply) when
-/// the field is blank or still shows what the design has.
-fn y_offset_edit(
-    design: &pleochroma_cut_core::Design,
-    mm_per_unit: Option<f64>,
-    typed: &SharedString,
-) -> Result<Option<Edit>, String> {
-    let trimmed = typed.trim();
-    if trimmed.is_empty()
-        || trimmed == preform_y_offset_mm_text(design.preform_y_offset, mm_per_unit)
-    {
-        return Ok(None);
+/// Whether `edit` gives the design a girdle width.
+fn sets_width(edit: &Edit) -> bool {
+    match edit {
+        Edit::SetGirdleDiameterMm { girdle_diameter_mm } => girdle_diameter_mm.is_some(),
+        Edit::Batch(parts) => parts.iter().any(sets_width),
+        _ => false,
     }
-    let mm: f64 = trimmed
-        .parse()
-        .map_err(|_| format!("Y-offset '{trimmed}' is not a number."))?;
-    if !mm.is_finite() {
-        return Err("Y-offset must be a finite number.".to_string());
-    }
-    let mm_per_unit = mm_per_unit.ok_or_else(|| {
-        "Set a girdle width and let the design solve before setting a Y-offset in millimeters."
-            .to_string()
-    })?;
-    Ok(Some(Edit::SetPreformYOffset {
-        y_offset: mm / mm_per_unit,
-    }))
 }
 
-/// Apply Yield Inputs: the girdle diameter and the specific-gravity override, one undo
-/// step.
-fn apply_yield(ctx: &Ctx) {
+/// Apply Yield Inputs records the stone's width and the specific-gravity override in one undo
+/// step. `pressed` records a press of Apply Yield Inputs. A refused input shows its reason on
+/// screen and returns `false`.
+fn put_yield(ctx: &Ctx, pressed: bool) -> bool {
     let Some(ui) = ctx.ui.upgrade() else {
-        return;
+        return true;
     };
     let model = ui.global::<InspectorModel>();
     let girdle = model.get_girdle_diameter_mm();
-    let sg = model.get_specific_gravity_override();
+    let gravity = model.get_specific_gravity_override();
     let result = {
         let mut app = ctx.state.borrow_mut();
         let Some(design_state) = app.design.as_mut() else {
-            return;
+            return true;
         };
-        parse_yield_form(&girdle, 0, &sg, &design_state.session.design.material).and_then(
-            |(girdle_diameter_mm, material)| {
-                design_state
-                    .session
-                    .apply(Edit::Batch(vec![
-                        Edit::SetGirdleDiameterMm { girdle_diameter_mm },
-                        Edit::SetMaterial {
-                            material: Box::new(material),
-                        },
-                    ]))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            },
-        )
+        yield_edit(&design_state.session.design, &girdle, &gravity).and_then(|edit| {
+            let Some(edit) = edit else {
+                return Ok(None);
+            };
+            let width = sets_width(&edit);
+            design_state
+                .session
+                .apply(edit)
+                .map(|_| Some(width))
+                .map_err(|e| e.to_string())
+        })
     };
     match result {
-        Ok(()) => {
+        Ok(applied) => {
             model.set_yield_pending(false);
-            finish_no_tier(ctx);
-            // The stone-effects lesson waits for the girdle diameter (the stone's width).
-            raise(ctx, STONE_WIDTH_SET);
+            if applied.is_some() {
+                finish_size(ctx);
+            }
+            // The stone-effects lesson waits for the stone's width.
+            if pressed || applied == Some(true) {
+                raise(ctx, STONE_WIDTH_SET);
+            }
+            true
         }
-        Err(message) => show_message(ctx, MessageKind::Error, &message),
+        Err(message) => {
+            show_message(ctx, MessageKind::Error, &message);
+            false
+        }
     }
+}
+
+/// Applies the two yield fields without the button. `false`: a text was refused.
+pub fn settle_yield(ctx: &Ctx) -> bool {
+    put_yield(ctx, false)
 }
 
 /// Registers the Preform tab's callbacks.
 pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<InspectorModel>();
     let c = ctx.clone();
-    model.on_apply_preform(move || apply_preform(&c));
+    model.on_apply_preform(move || {
+        if crate::editor::settle_typed(&c) {
+            apply_preform(&c);
+        }
+    });
     let c = ctx.clone();
-    model.on_apply_yield(move || apply_yield(&c));
+    model.on_apply_yield(move || {
+        let _ = put_yield(&c, true);
+    });
 }

@@ -4,11 +4,15 @@ import { Zoning } from "../../models/zoning.slint";
 import { KitIcon, KitIcons, KitIconButton, KitButton, KitBadge, KitSegmentBar } from "../kit/kit.slint";
 import { RoughUi, RoughIcons } from "state.slint";
 import { Metric, HalfSegment, LinkText, FillBar } from "parts.slint";
-import { WrapText } from "fields.slint";
+import { WrapText } from "../kit/kit.slint";
 import { StoneRows, DesignRule } from "stone_rows.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitMenu, KitMenuItem } from "@pleochroma-kit/components/kit/menu.slint";
+import { PopupPlace } from "../../models/popup_place.slint";
 
 // One design of the selected layout: a thumbnail (or a gem icon in the design's color), the count
-// and name, the detail line, what the library check found, and a "..." menu. A click on the card
+// and name, the detail line, what the library check found, the planner exclusion mark, and a
+// "..." menu. A click on the card
 // picks the design (Rust highlights its stones in the view); the name is its own link to the
 // design in the library.
 component DesignCard inherits Rectangle {
@@ -19,8 +23,21 @@ component DesignCard inherits Rectangle {
     callback clicked();
 
     property <bool> link_ok: root.group.linkable && RoughPlanModel.links_enabled;
+
+    function select_library_design() {
+        if root.link_ok {
+            RoughPlanModel.select_design(root.group.entry_id);
+        }
+    }
+
+    // The same for the design the open menu acts on, which is a copy taken when it opened.
+    property <bool> menu_link_ok: RoughUi.menu_design.linkable && RoughPlanModel.links_enabled;
     property <color> status_color: root.group.status_level == 3 ? Theme.danger
         : (root.group.status_level == 2 ? Theme.accent-amber : Theme.accent-cyan);
+    property <string> design_title: root.group.count + " \u{00D7} " + root.group.name;
+    // The detail line and the status as one spoken text.
+    property <string> known: root.group.detail
+        + (root.group.detail != "" && root.group.status != "" ? ". " : "") + root.group.status;
 
     background: root.is_selected ? Theme.bg-elevated : Theme.bg-input;
     border-radius: 9px;
@@ -29,13 +46,13 @@ component DesignCard inherits Rectangle {
     min-height: Math.max(54px, card_lay.preferred-height);
 
     accessible-role: AccessibleRole.list-item;
-    accessible-label: root.group.count + " \u{00D7} " + root.group.name;
-    accessible-description: root.group.status != "" ? root.group.status : root.group.detail;
+    accessible-label: root.design_title;
+    accessible-description: root.known + (root.known != "" && root.group.excluded ? ". " : "")
+        + (root.group.excluded ? "Left out of future plans" : "");
     accessible-item-selectable: true;
     accessible-item-selected: root.is_selected;
     accessible-action-default => { root.clicked(); }
 
-    Tooltip { text: @markdown("Highlight these stones in the 3D view. Click again to clear the highlight."); }
     row_focus := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -51,6 +68,7 @@ component DesignCard inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    Tooltip { TooltipText { text: @markdown("Highlight these stones in the 3D view. Click again to clear the highlight."); } }
 
     card_lay := HorizontalLayout {
         padding-left: 8px;
@@ -96,7 +114,7 @@ component DesignCard inherits Rectangle {
                     x: 0px;
                     width: parent.width;
                     height: parent.height;
-                    text: root.group.count + " \u{00D7} " + root.group.name;
+                    text: root.design_title;
                     font-size: 12px;
                     font-weight: 600;
                     color: name_touch.has-hover && root.link_ok ? Theme.accent-cyan-hover : Theme.text-primary;
@@ -106,18 +124,25 @@ component DesignCard inherits Rectangle {
                 name_touch := TouchArea {
                     enabled: root.link_ok;
                     mouse-cursor: root.link_ok ? pointer : default;
-                    clicked => { RoughPlanModel.select_design(root.group.entry_id); }
+                    clicked => { root.select_library_design(); }
                 }
                 // The design name is a link: Tab reaches it, Space and Enter follow it.
                 name_focus := FocusScope {
+                    // It lies over the link's TouchArea and would take the first click.
+                    focus-on-click: false;
                     enabled: root.link_ok;
                     accessible-role: AccessibleRole.button;
-                    accessible-label: "Show " + root.group.name + " in the Library";
-                    accessible-description: "Select this design in the library list.";
-                    accessible-action-default => { RoughPlanModel.select_design(root.group.entry_id); }
+                    accessible-label: root.design_title + ", Show in Library";
+                    accessible-enabled: root.link_ok;
+                    accessible-description: !RoughPlanModel.links_enabled
+                        ? "Switch to the local library to select this design."
+                        : (root.group.linkable ? "Select this design in the library list."
+                            : "This design is no longer available in the library.");
+                    accessible-action-default => { root.select_library_design(); }
                     key-pressed(event) => {
+                        if !self.enabled { return reject; }
                         if event.text == Key.Space || event.text == Key.Return {
-                            RoughPlanModel.select_design(root.group.entry_id);
+                            root.select_library_design();
                             return accept;
                         }
                         return reject;
@@ -128,12 +153,11 @@ component DesignCard inherits Rectangle {
                     border-color: Theme.accent-cyan-hover;
                     border-radius: 6px;
                 }
-                if root.link_ok: Tooltip { text: @markdown("Select this design in the library list."); }
+                if root.link_ok: Tooltip { TooltipText { text: @markdown("Select this design in the library list."); } }
             }
 
             if root.group.detail != "": Rectangle {
                 height: 15px;
-                Tooltip { text: @markdown("\{root.group.detail}"); }
                 Text {
                     x: 0px;
                     width: parent.width;
@@ -144,20 +168,44 @@ component DesignCard inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                 }
+                // The card's click, taken here: the card's tooltip would open over this one.
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.clicked(); }
+                }
+                Tooltip { TooltipText { text: @markdown("\{root.group.detail}"); } }
             }
 
-            // What the library check found, in full (a tooltip when it is still too long), and
-            // the planner exclusion mark.
-            if root.group.status != "" || root.group.excluded: Rectangle {
+            // What the library check found, in full (a tooltip when it is still too long).
+            if root.group.status != "": Rectangle {
                 height: 15px;
-                Tooltip { text: @markdown("\{root.group.status}"); }
                 Text {
                     x: 0px;
                     width: parent.width;
                     height: parent.height;
-                    text: root.group.status != "" ? root.group.status : "Left out of future plans";
+                    text: root.group.status;
                     font-size: 11px;
-                    color: root.group.status != "" ? root.status_color : Theme.accent-amber;
+                    color: root.status_color;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.clicked(); }
+                }
+                Tooltip { TooltipText { text: @markdown("\{root.group.status}"); } }
+            }
+
+            // The planner exclusion mark. A press on it is the card's.
+            if root.group.excluded: Rectangle {
+                height: 15px;
+                Text {
+                    x: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Left out of future plans";
+                    font-size: 11px;
+                    color: Theme.accent-amber;
                     vertical-alignment: center;
                     overflow: elide;
                 }
@@ -166,22 +214,97 @@ component DesignCard inherits Rectangle {
 
         VerticalLayout {
             alignment: center;
-            KitIconButton {
-                d: KitIcons.more;
-                size: 28px;
-                stroke: 2.6px;
-                label: "Menu of " + root.group.name;
-                hint: "Open in the editor, show in the library, leave out of the planner, or set the orientation rule of this design.";
-                clicked => {
-                    if RoughPlanModel.selected_group != root.group_index {
-                        RoughPlanModel.select_group(root.result_index, root.group_index);
+            Rectangle {
+                width: more.width;
+                height: more.height;
+                more := KitIconButton {
+                    d: KitIcons.more;
+                    size: 28px;
+                    stroke: 2.6px;
+                    label: "Menu of " + root.group.name;
+                    hint: "Open in the editor, show in the library, leave out of the planner, or set the orientation rule of this design.";
+                    clicked => {
+                        if RoughPlanModel.selected_group != root.group_index {
+                            RoughPlanModel.select_group(root.result_index, root.group_index);
+                        }
+                        RoughUi.menu_design = root.group;
+                        RoughUi.menu_result = root.result_index;
+                        RoughUi.menu_design_index = root.group_index;
+                        menu.show();
                     }
-                    RoughUi.menu_kind = 4;
-                    RoughUi.menu_row = root.result_index;
-                    RoughUi.menu_group = root.group_index;
-                    RoughUi.menu_right = true;
-                    RoughUi.menu_x = self.absolute-position.x + self.width;
-                    RoughUi.menu_y = self.absolute-position.y + self.height + 4px;
+                }
+                menu := PopupWindow {
+                    x: more.width - self.width;
+                    y: PopupPlace.offset_y(more.absolute-position.y, more.height, self.height, 4px);
+                    width: 210px;
+                    height: PopupPlace.fit_height(more.absolute-position.y, more.height, entries.wanted_height, 4px);
+                    close-policy: close-on-click-outside;
+
+                    entries := KitMenu {
+                        title: "Design Menu";
+                        close => { menu.close(); }
+
+                        open_entry := KitMenuItem {
+                            text: "Open in Editor";
+                            label: "Open in Editor: " + RoughUi.menu_design.name;
+                            enabled: root.menu_link_ok && !RoughPlanModel.running;
+                            hint: "Open this design in the editor with the piece of rough this stone comes from as its preform, at the stone's real size.";
+                            reason: !root.menu_link_ok ? "Switch to the local library first: this needs the design in the library."
+                                : "Not while a plan is running.";
+                            activated => {
+                                menu.close();
+                                RoughPlanModel.open_in_editor(RoughUi.menu_result, RoughUi.menu_design_index);
+                            }
+                        }
+                        show_entry := KitMenuItem {
+                            text: "Show in Library";
+                            label: "Show in Library: " + RoughUi.menu_design.name;
+                            enabled: root.menu_link_ok;
+                            hint: "Select this design in the library list.";
+                            reason: "Switch to the local library first: this needs the design in the library.";
+                            activated => {
+                                menu.close();
+                                RoughPlanModel.select_design(RoughUi.menu_design.entry_id);
+                            }
+                        }
+                        toggle_entry := KitMenuItem {
+                            text: RoughUi.menu_design.excluded ? "Include in Planner" : "Exclude from Planner";
+                            label: RoughUi.menu_design.excluded
+                                ? "Include in Planner: " + RoughUi.menu_design.name
+                                : "Exclude from Planner: " + RoughUi.menu_design.name;
+                            enabled: root.menu_link_ok && !RoughPlanModel.running;
+                            hint: RoughUi.menu_design.excluded
+                                ? "The planner leaves this design out. Take it back into the planning."
+                                : "Leave this design out of every future plan. You can take it back from the excluded designs in Plan Settings.";
+                            reason: !root.menu_link_ok ? "Switch to the local library first: this needs the design in the library."
+                                : "Not while a plan is running.";
+                            activated => {
+                                menu.close();
+                                RoughPlanModel.toggle_exclude(RoughUi.menu_design.entry_id);
+                            }
+                        }
+                        if Zoning.colour_available: color_entry := KitMenuItem {
+                            text: "Use Color";
+                            label: "Use Color: " + RoughUi.menu_design.name;
+                            enabled: root.menu_link_ok && !RoughPlanModel.running;
+                            hint: "Make a material from the color this stone has in the rough, select it in the editor and set the stone size to the real size of this stone.";
+                            reason: !root.menu_link_ok ? "Switch to the local library first: this needs the design in the library."
+                                : "Not while a plan is running.";
+                            activated => {
+                                menu.close();
+                                Zoning.adopt_colour(RoughUi.menu_result, RoughUi.menu_design_index);
+                            }
+                        }
+                        rule_entry := KitMenuItem {
+                            text: "Orientation Rule...";
+                            enabled: RoughPlanModel.design_rule_entry >= 0;
+                            hint: "Choose how stones of this design sit to the crystal axis, instead of following the plan's rule.";
+                            activated => {
+                                menu.close();
+                                RoughUi.design_rule_id = RoughPlanModel.design_rule_entry;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -195,6 +318,18 @@ component LayoutDetail inherits VerticalLayout {
     in property <int> rank_index;
 
     property <bool> is_expanded: RoughPlanModel.expanded_index == root.rank_index;
+
+    // The rule editor belongs to one design: another design closes it, and so does another
+    // layout, which makes a new detail.
+    property <int> rule_entry: RoughPlanModel.design_rule_entry;
+    changed rule_entry => {
+        if RoughUi.design_rule_id != root.rule_entry {
+            RoughUi.design_rule_id = -1;
+        }
+    }
+    init => {
+        RoughUi.design_rule_id = -1;
+    }
 
     function toggle_cut_plan() {
         if root.is_expanded {
@@ -262,10 +397,19 @@ component LayoutDetail inherits VerticalLayout {
     // All figures of every design, folded away.
     HorizontalLayout {
         alignment: start;
+        spacing: 12px;
         LinkText {
             text: RoughUi.figures_open ? "Hide figures" : "All figures";
             hint: "Show or hide the full table of figures of each design in this layout.";
             clicked => { RoughUi.figures_open = !RoughUi.figures_open; }
+        }
+        LinkText {
+            text: "Show in Library";
+            accessible-label: "Show in Library: Layout " + root.result.rank;
+            enabled: RoughPlanModel.links_enabled;
+            hint: "Narrow the library to the designs of this layout.";
+            reason: "Switch to the local library first: this needs the designs in the library.";
+            clicked => { RoughPlanModel.show_result_in_library(root.rank_index); }
         }
     }
     if RoughUi.figures_open: VerticalLayout {
@@ -293,7 +437,7 @@ component LayoutDetail inherits VerticalLayout {
                     horizontal-stretch: 1;
                     min-width: 0px;
                     height: 16px;
-                    Tooltip { text: @markdown("\{metric.value}"); }
+                    Tooltip { TooltipText { text: @markdown("\{metric.value}"); } }
                     Text {
                         x: 0px;
                         width: parent.width;
@@ -386,14 +530,14 @@ component LayoutDetail inherits VerticalLayout {
         alignment: start;
         LinkText {
             text: RoughUi.stones_open ? "Hide stones" : "Stones (" + RoughPlanModel.stone_rows.length + ")";
-            accessible-label: "Stones and the Crystal Axis";
+            accessible-label: RoughUi.stones_open ? "Hide Stones and the Crystal Axis" : "Stones and the Crystal Axis";
             hint: "Show or hide the stones of this layout with the angle of the crystal axis to each: pose, re-fit, lock, free orientation and a reason.";
             clicked => { RoughUi.stones_open = !RoughUi.stones_open; }
         }
     }
     if RoughPlanModel.stone_rows.length > 0 && RoughUi.stones_open: StoneRows {}
 
-    if RoughUi.design_rule_open && RoughPlanModel.design_rule_entry >= 0: DesignRule {}
+    if RoughUi.design_rule_id >= 0 && RoughUi.design_rule_id == RoughPlanModel.design_rule_entry: DesignRule {}
 }
 
 // One ranked layout of the Layouts list: a row of 46 px (star, rank, weight with a yield bar,
@@ -420,7 +564,7 @@ export component ResultCard inherits Rectangle {
             border-color: Theme.accent-cyan-hover;
 
             accessible-role: AccessibleRole.list-item;
-            accessible-label: "Result " + root.result.rank + ": " + root.result.total_ct + ", yield "
+            accessible-label: "Layout " + root.result.rank + ": " + root.result.total_ct + ", yield "
                 + root.result.yield_pct + ", "
                 + (root.result.stone_count == 1 ? "1 stone" : root.result.stone_count + " stones");
             accessible-description: "Show this layout in the 3D view.";
@@ -428,7 +572,6 @@ export component ResultCard inherits Rectangle {
             accessible-item-selected: root.is_selected;
             accessible-action-default => { RoughPlanModel.select_result(root.rank_index); }
 
-            Tooltip { text: @markdown("Show this layout in the 3D view. Star it to keep it for saving."); }
             head_focus := FocusScope {
                 key-pressed(event) => {
                     if event.text == Key.Space || event.text == Key.Return {
@@ -445,6 +588,7 @@ export component ResultCard inherits Rectangle {
                 mouse-cursor: pointer;
                 clicked => { RoughPlanModel.select_result(root.rank_index); }
             }
+            Tooltip { TooltipText { text: @markdown("Show this layout in the 3D view. Star it to keep it for saving."); } }
 
             HorizontalLayout {
                 padding-left: 4px;
@@ -459,10 +603,10 @@ export component ResultCard inherits Rectangle {
                         icon_size: 16px;
                         stroke: 1.6px;
                         ink: root.result.keep ? Theme.accent-amber : Theme.text-disabled;
-                        label: "Keep Result " + root.result.rank + " for saving";
+                        label: "Star Layout " + root.result.rank;
                         hint: "Star this layout to keep it for saving. Save Starred saves every starred layout.";
                         accessible-role: AccessibleRole.checkbox;
-                        accessible-label: "Keep Result " + root.result.rank + " for saving";
+                        accessible-label: "Star Layout " + root.result.rank;
                         accessible-checkable: true;
                         accessible-checked: root.result.keep;
                         clicked => { RoughPlanModel.toggle_keep(root.rank_index); }
@@ -516,7 +660,6 @@ export component ResultCard inherits Rectangle {
                             min-width: 0px;
                             height: 20px;
                             clip: true;
-                            Tooltip { text: @markdown("\{root.result.label}"); }
                             KitBadge {
                                 x: 0px;
                                 y: 0px;
@@ -524,6 +667,12 @@ export component ResultCard inherits Rectangle {
                                 fill: Theme.badge-purple-bg;
                                 ink: Theme.badge-purple-text;
                             }
+                            // The row's click, taken here: its tooltip would open over this one.
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { RoughPlanModel.select_result(root.rank_index); }
+                            }
+                            Tooltip { TooltipText { text: @markdown("\{root.result.label}"); } }
                         }
                     }
                     HorizontalLayout {

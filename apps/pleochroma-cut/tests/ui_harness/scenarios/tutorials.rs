@@ -14,19 +14,23 @@
 //! `PLEOCHROMA_HARNESS_TUTORIALS` (`all`), `PLEOCHROMA_HARNESS_TUTORIAL_COUNT` (default 5),
 //! `PLEOCHROMA_HARNESS_EXCLUDE` (comma-separated tutorial ids left out, also the two
 //! always-included ones), `PLEOCHROMA_HARNESS_LIBRARY` (path of a `facet_diagrams.sqlite`),
-//! `PLEOCHROMA_HARNESS_BUILD_COUNT` (default 5, at most 8).
+//! `PLEOCHROMA_HARNESS_BUILD_COUNT` (default 5).
 //!
 //! One scenario per tutorial and per design (a fresh app each), so one failure hides no other.
-//! A scenario is a plain `fn`, so the per-tutorial functions are monomorphised from a const
-//! slot number that indexes the selection made at registration.
 
-use super::{Scenario, existing_install};
-use crate::support::{Ctx, app::pump, coverage};
-use pleochroma_cut::{EditorModel, MainWindow, TutorialsModel};
+use super::{Piece, Scenario, existing_install, first_run};
+use crate::support::{Ctx, app::pump, library_designs, wait_real};
+use pleochroma_cut::{
+    EditorModel, MainWindow, TutorialsModel,
+    harness_effects::{
+        judges::lesson_walk::lesson_names,
+        steps::{StepKey, StepProblem, completion_note, lesson_manifest, strict_problems},
+    },
+};
 use pleochroma_editor::{
     guide::{
-        Goal, Guide, GuideCatalog, StartingState, WELCOME_TOUR_ID, WORKED_EXAMPLE_ID,
-        lesson_start_spec,
+        Goal, Guide, GuideCatalog, GuideCategory, StartingState, WELCOME_TOUR_ID,
+        WORKED_EXAMPLE_ID, lesson_start_spec,
     },
     material::gear_index_from_teeth,
 };
@@ -35,18 +39,18 @@ use std::{sync::OnceLock, time::Duration};
 
 mod build;
 mod drive;
+mod folded_toggle;
+mod route_checks;
 mod show_me_where;
 
 use crate::support::library_source;
-use drive::{RunStats, snap, wait_real};
+use drive::{RunStats, snap};
 use library_source::{LibrarySource, configured_source, harness_seed, shuffled};
 
 /// How many built-in tutorials a default run finishes.
 const DEFAULT_TUTORIAL_COUNT: usize = 5;
 /// How many library designs a default run builds.
 const DEFAULT_BUILD_COUNT: usize = 5;
-/// The most library lessons one run can have (the number of `build` slots).
-const MAX_BUILD_SLOTS: usize = 8;
 /// The gallery card the tutorials that need an open design get one from (the Standard Round
 /// Brilliant).
 const OPEN_DESIGN_CARD: i32 = 1;
@@ -56,14 +60,20 @@ const SALT_TUTORIALS: u64 = 1;
 pub const SALT_DESIGNS: u64 = 2;
 /// How long a started tutorial may take to open its first step.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// The geometry of a built-in lesson: the state the lesson starts from.
+const BUILTIN_GEOMETRY: &str = "lesson-start";
 
 /// One library lesson of the run.
+#[derive(Clone)]
 pub struct BuildPlan {
     /// The scenario name.
-    pub name: &'static str,
+    pub name: String,
     /// The fixture design to build (fixture library), or `None` for "the n-th eligible design
     /// of the connected database".
     pub fixture_title: Option<&'static str>,
+    /// Which of the usable designs of a connected library this lesson takes (0 for the first;
+    /// unused for a fixture).
+    pub nth: usize,
 }
 
 /// What a run tests, decided once at registration.
@@ -73,6 +83,20 @@ pub struct Selection {
     pub source: LibrarySource,
     pub builds: Vec<BuildPlan>,
     pub notes: Vec<String>,
+    /// Whether the run asked for every lesson (`PLEOCHROMA_HARNESS_TUTORIALS=all`).
+    pub all: bool,
+    /// The lessons left out on purpose (`PLEOCHROMA_HARNESS_EXCLUDE`).
+    pub excluded: Vec<String>,
+}
+
+/// The lesson ids `PLEOCHROMA_HARNESS_EXCLUDE` names.
+fn excluded_ids() -> Vec<String> {
+    std::env::var("PLEOCHROMA_HARNESS_EXCLUDE")
+        .unwrap_or_default()
+        .split(',')
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .collect()
 }
 
 static SELECTION: OnceLock<Selection> = OnceLock::new();
@@ -82,42 +106,75 @@ pub fn selection() -> &'static Selection {
     SELECTION.get_or_init(make_selection)
 }
 
-/// The scenarios of this file.
-pub fn scenarios() -> Vec<Scenario> {
+/// The pieces of this file.
+pub fn pieces() -> Vec<Piece> {
     let selection = selection();
     println!(
         "ui-harness: tutorials: seed {}; built-in {:?}; library source {:?}",
         selection.seed, selection.tutorials, selection.source
     );
-    let mut all = vec![Scenario {
+    let fixed = vec![Scenario {
         name: "tutorial:show_me_where",
         seed: existing_install,
         run: show_me_where::run,
+    }, Scenario {
+        name: "tutorial:show_me_where_without_a_design",
+        seed: first_run,
+        run: show_me_where::run_without_a_design,
+    }, Scenario {
+        name: "tutorial:show_me_where_from_another_place",
+        seed: existing_install,
+        run: show_me_where::run_from_another_place,
+    }, Scenario {
+        name: "tutorial:a_lesson_brings_up_the_pane_of_its_control",
+        seed: existing_install,
+        run: show_me_where::a_lesson_brings_up_the_pane_of_its_control,
+    }, Scenario {
+        name: "tutorial:a_step_follows_when_the_window_becomes_short",
+        seed: existing_install,
+        run: show_me_where::a_step_follows_when_the_window_becomes_short,
+    }, Scenario {
+        name: "a_lesson_step_points_at_the_folded_toggle",
+        seed: existing_install,
+        run: folded_toggle::run,
+    }, Scenario {
+        name: "build:a_ready_lesson_leaves_a_running_tutorial_alone",
+        seed: existing_install,
+        run: build::a_ready_lesson_leaves_a_running_tutorial_alone,
     }];
-    for (slot, id) in selection.tutorials.iter().enumerate() {
-        if let Some(run) = TUTORIAL_SLOTS.get(slot) {
-            all.push(Scenario {
-                name: leak(format!("tutorial:{id}")),
-                seed: existing_install,
-                run: *run,
-            });
-        }
-    }
-    for (slot, plan) in selection.builds.iter().enumerate() {
-        if let Some(run) = BUILD_SLOTS.get(slot) {
-            all.push(Scenario {
-                name: plan.name,
-                seed: existing_install,
-                run: *run,
-            });
-        }
-    }
+    let mut all: Vec<Piece> = fixed
+        .into_iter()
+        .chain(route_checks::scenarios())
+        .map(Piece::from)
+        .collect();
+    all.extend(lesson_pieces(
+        selection.tutorials.clone(),
+        selection.builds.clone(),
+    ));
     all
 }
 
-/// A name that lives for the whole run (this is a test binary).
-fn leak(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
+/// One piece per built-in lesson and per library lesson, each on a fresh app.
+fn lesson_pieces(tutorials: Vec<String>, builds: Vec<BuildPlan>) -> Vec<Piece> {
+    let build_names: Vec<String> = builds.iter().map(|plan| plan.name.clone()).collect();
+    let mut names = lesson_names(&tutorials, &build_names).into_iter();
+    let mut pieces: Vec<Piece> = tutorials
+        .into_iter()
+        .zip(names.by_ref())
+        .map(|(id, name)| {
+            Piece::new(name, existing_install, move |ctx: &mut Ctx<'_>| {
+                announce(ctx);
+                run_builtin(ctx, &id);
+            })
+        })
+        .collect();
+    pieces.extend(builds.into_iter().zip(names).map(|(plan, name)| {
+        Piece::new(name, existing_install, move |ctx: &mut Ctx<'_>| {
+            announce(ctx);
+            build::run(ctx, &plan);
+        })
+    }));
+    pieces
 }
 
 fn env_count(name: &str, default: usize) -> usize {
@@ -131,13 +188,7 @@ fn env_count(name: &str, default: usize) -> usize {
 fn make_selection() -> Selection {
     let seed = harness_seed();
     let mut notes = Vec::new();
-    let (tutorials, truncated) = pick_tutorials(seed);
-    if truncated > 0 {
-        notes.push(format!(
-            "{truncated} built-in tutorial(s) left out: the harness has {} scenario slots",
-            TUTORIAL_SLOTS.len()
-        ));
-    }
+    let (tutorials, all) = pick_tutorials(seed);
     let (source, source_note) = configured_source();
     notes.extend(source_note);
     let builds = pick_builds(seed, &source);
@@ -147,18 +198,16 @@ fn make_selection() -> Selection {
         source,
         builds,
         notes,
+        all,
+        excluded: excluded_ids(),
     }
 }
 
-/// The built-in tutorials to finish, in catalogue order, and how many did not fit the slots.
-fn pick_tutorials(seed: u64) -> (Vec<String>, usize) {
+/// The built-in tutorials to finish, in catalogue order, and whether the run asked for every
+/// lesson.
+fn pick_tutorials(seed: u64) -> (Vec<String>, bool) {
     let catalog = GuideCatalog::new();
-    let excluded: Vec<String> = std::env::var("PLEOCHROMA_HARNESS_EXCLUDE")
-        .unwrap_or_default()
-        .split(',')
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
-        .collect();
+    let excluded = excluded_ids();
     let ids: Vec<String> = catalog
         .all()
         .iter()
@@ -191,34 +240,34 @@ fn pick_tutorials(seed: u64) -> (Vec<String>, usize) {
     };
     // Run in catalogue order whatever the shuffle did.
     chosen.sort_by_key(|id| ids.iter().position(|known| known == id));
-    let truncated = chosen.len().saturating_sub(TUTORIAL_SLOTS.len());
-    chosen.truncate(TUTORIAL_SLOTS.len());
-    (chosen, truncated)
+    (chosen, all)
 }
 
 /// The library lessons of this run.
 fn pick_builds(seed: u64, source: &LibrarySource) -> Vec<BuildPlan> {
-    let want =
-        env_count("PLEOCHROMA_HARNESS_BUILD_COUNT", DEFAULT_BUILD_COUNT).min(MAX_BUILD_SLOTS);
+    let want = env_count("PLEOCHROMA_HARNESS_BUILD_COUNT", DEFAULT_BUILD_COUNT);
     match source {
         LibrarySource::Fixtures => {
-            let titles: Vec<&'static str> = crate::support::sample_designs()
+            let titles: Vec<&'static str> = library_designs()
                 .iter()
                 .map(|design| design.title)
                 .collect();
             shuffled(titles, seed, SALT_DESIGNS)
                 .into_iter()
                 .take(want)
-                .map(|title| BuildPlan {
-                    name: leak(format!("build:{title}")),
+                .enumerate()
+                .map(|(nth, title)| BuildPlan {
+                    name: format!("build:{title}"),
                     fixture_title: Some(title),
+                    nth,
                 })
                 .collect()
         }
         LibrarySource::Database(_) => (0..want)
-            .map(|n| BuildPlan {
-                name: leak(format!("build:db#{}", n + 1)),
+            .map(|nth| BuildPlan {
+                name: format!("build:db#{}", nth + 1),
                 fixture_title: None,
+                nth,
             })
             .collect(),
     }
@@ -234,163 +283,35 @@ pub fn announce(ctx: &mut Ctx<'_>) {
     for note in &selection.notes {
         ctx.report.note(format!("tutorials: {note}"));
     }
-}
-
-/// A built-in tutorial: started from the browser, finished step by step, recorded as done.
-fn run_tutorial<const SLOT: usize>(ctx: &mut Ctx<'_>) {
-    announce(ctx);
-    if let Some(id) = selection().tutorials.get(SLOT) {
-        run_builtin(ctx, id);
+    // The typed registry (shared with the video harness) must name
+    // only lessons the catalogue has, and an `all` run must cover every one of them.
+    let catalog = GuideCatalog::new();
+    for id in pleochroma_cut::harness_lessons::registered_lesson_ids() {
+        if catalog.get(id).is_none() {
+            ctx.report.add_simple(
+                "-",
+                "tutorial-registry-stale",
+                format!("the lesson registry names {id}, which the catalogue does not have"),
+            );
+        } else if selection.all
+            && !selection.excluded.iter().any(|left| left == id)
+            && !selection.tutorials.iter().any(|run| run == id)
+        {
+            ctx.report.add_simple(
+                "-",
+                "tutorial-coverage",
+                format!("an `all` run does not finish the registered lesson {id}"),
+            );
+        }
+    }
+    if !selection.excluded.is_empty() {
+        ctx.report.note(format!(
+            "tutorials: {} lesson(s) excluded by PLEOCHROMA_HARNESS_EXCLUDE: {:?}",
+            selection.excluded.len(),
+            selection.excluded
+        ));
     }
 }
-
-/// A library design turned into a lesson and finished (see `build`).
-fn run_build<const SLOT: usize>(ctx: &mut Ctx<'_>) {
-    announce(ctx);
-    if let Some(plan) = selection().builds.get(SLOT) {
-        build::run(ctx, SLOT, plan);
-    }
-}
-
-macro_rules! slot_table {
-    ($name:ident, $function:ident, $($slot:literal),+ $(,)?) => {
-        const $name: &[fn(&mut Ctx<'_>)] = &[$($function::<$slot>),+];
-    };
-}
-
-slot_table!(
-    TUTORIAL_SLOTS,
-    run_tutorial,
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    9,
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
-    17,
-    18,
-    19,
-    20,
-    21,
-    22,
-    23,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-    32,
-    33,
-    34,
-    35,
-    36,
-    37,
-    38,
-    39,
-    40,
-    41,
-    42,
-    43,
-    44,
-    45,
-    46,
-    47,
-    48,
-    49,
-    50,
-    51,
-    52,
-    53,
-    54,
-    55,
-    56,
-    57,
-    58,
-    59,
-    60,
-    61,
-    62,
-    63,
-    64,
-    65,
-    66,
-    67,
-    68,
-    69,
-    70,
-    71,
-    72,
-    73,
-    74,
-    75,
-    76,
-    77,
-    78,
-    79,
-    80,
-    81,
-    82,
-    83,
-    84,
-    85,
-    86,
-    87,
-    88,
-    89,
-    90,
-    91,
-    92,
-    93,
-    94,
-    95,
-    96,
-    97,
-    98,
-    99,
-    100,
-    101,
-    102,
-    103,
-    104,
-    105,
-    106,
-    107,
-    108,
-    109,
-    110,
-    111,
-    112,
-    113,
-    114,
-    115,
-    116,
-    117,
-    118,
-    119,
-    120,
-    121,
-    122,
-    123,
-    124,
-    125,
-    126,
-    127,
-);
-slot_table!(BUILD_SLOTS, run_build, 0, 1, 2, 3, 4, 5, 6, 7);
 
 /// Finishes the built-in tutorial `id` and checks it was recorded.
 fn run_builtin(ctx: &mut Ctx<'_>, id: &str) {
@@ -405,6 +326,14 @@ fn run_builtin(ctx: &mut Ctx<'_>, id: &str) {
         );
         return;
     };
+    // The library and planner lessons work on the designs of the library.
+    if matches!(
+        guide.category,
+        GuideCategory::Library | GuideCategory::RoughPlanning
+    ) && !ctx.relaunch_with_library(&library_designs())
+    {
+        return;
+    }
     if !start_builtin(ctx, &scope, guide) {
         return;
     }
@@ -420,8 +349,10 @@ fn run_builtin(ctx: &mut Ctx<'_>, id: &str) {
             ),
         );
     }
-    let stats = drive::drive_guide(ctx, &scope, id, Some(&goals));
-    verify_finished(ctx, &scope, id, &stats);
+    let stats = drive::drive_guide(ctx, &scope, id, BUILTIN_GEOMETRY, Some(&goals));
+    // The request comes from the catalogue, not from what the panel counted.
+    let requested = lesson_manifest(id, BUILTIN_GEOMETRY, guide.steps.len());
+    verify_finished(ctx, &scope, id, &requested, &stats);
 }
 
 /// Opens the browser, checks the guide's row and presses its Start (`TutorialsModel.start`).
@@ -446,9 +377,6 @@ fn start_builtin(ctx: &mut Ctx<'_>, scope: &str, guide: &Guide) -> bool {
         .global::<TutorialsModel>()
         .invoke_open_browser();
     pump(150);
-    if browser_row(ctx.app.ui(), &guide.id).is_some() {
-        coverage::record_callback("TutorialsModel.open_browser");
-    }
     match browser_row(ctx.app.ui(), &guide.id) {
         None => ctx.report.add_simple(
             "MainWindow",
@@ -484,9 +412,7 @@ fn start_builtin(ctx: &mut Ctx<'_>, scope: &str, guide: &Guide) -> bool {
         let s = snap(ctx.app.ui());
         s.open && s.id == guide.id
     });
-    if opened {
-        coverage::record_callback("TutorialsModel.start");
-    } else {
+    if !opened {
         let ui = ctx.app.ui();
         ctx.report.add_simple(
             "MainWindow",
@@ -509,25 +435,49 @@ pub fn browser_row(ui: &MainWindow, id: &str) -> Option<pleochroma_cut::Tutorial
         .find(|row| row.id.as_str() == id)
 }
 
-/// After the last step: the guide is closed, the browser shows the guide as done, and nothing
-/// went wrong on the way.
-pub fn verify_finished(ctx: &mut Ctx<'_>, scope: &str, id: &str, stats: &RunStats) {
+/// After the last step: every requested step was demonstrated (else it is named), the guide is
+/// closed, the browser shows the guide as done, and nothing went wrong on the way.
+pub fn verify_finished(
+    ctx: &mut Ctx<'_>,
+    scope: &str,
+    id: &str,
+    requested: &[StepKey],
+    stats: &RunStats,
+) {
     ctx.report.set_context(scope.to_owned());
     println!(
-        "ui-harness:   {scope}: {} step(s): {} by goal, {} read, {} event(s) raised directly, \
-         {} GAP, {} skipped{}",
+        "ui-harness:   {scope}: {} step(s): {} by goal, {} read, {} done by themselves, \
+         {} without a route, {} skipped{}",
         stats.steps,
         stats.by_goal,
         stats.read,
-        stats.injected,
+        stats.met_on_entry,
         stats.gaps,
         stats.skipped,
         if stats.aborted { ", ABORTED" } else { "" }
     );
     ctx.report.note(format!(
-        "{scope}: {} step(s): {} by goal, {} read, {} event(s) raised directly, {} GAP, {} skipped",
-        stats.steps, stats.by_goal, stats.read, stats.injected, stats.gaps, stats.skipped
+        "{scope}: {} step(s): {} by goal, {} read, {} done by themselves, {} without a route, \
+         {} skipped",
+        stats.steps,
+        stats.by_goal,
+        stats.read,
+        stats.met_on_entry,
+        stats.gaps,
+        stats.skipped
     ));
+    // Reaching the end, or a browser row marked done, is not a
+    // strict completion; an aborted walk still names what it did not demonstrate.
+    report_strict(
+        ctx,
+        scope,
+        &strict_problems(requested, &stats.results),
+        stats.met_on_entry,
+    );
+    for why in &stats.why {
+        ctx.report
+            .add_simple("MainWindow", "tutorial-step-why", why.as_str());
+    }
     if stats.aborted {
         return;
     }
@@ -544,9 +494,6 @@ pub fn verify_finished(ctx: &mut Ctx<'_>, scope: &str, id: &str, stats: &RunStat
         .global::<TutorialsModel>()
         .invoke_open_browser();
     pump(150);
-    if browser_row(ctx.app.ui(), id).is_some() {
-        coverage::record_callback("TutorialsModel.open_browser");
-    }
     match browser_row(ctx.app.ui(), id) {
         Some(row) if row.done => {}
         Some(_) => ctx.report.add_simple(
@@ -565,9 +512,76 @@ pub fn verify_finished(ctx: &mut Ctx<'_>, scope: &str, id: &str, stats: &RunStat
         .global::<TutorialsModel>()
         .invoke_close_browser();
     pump(50);
-    // No assertion precedes this: the browser's closed state is not read back.
-    coverage::record_callback("TutorialsModel.close_browser");
     ctx.check_health(&format!("{scope}: finished"));
+}
+
+/// One finding per kind of problem, naming the steps; a note when the completion is strict.
+fn report_strict(
+    ctx: &mut Ctx<'_>,
+    scope: &str,
+    problems: &[(StepProblem, Option<StepKey>)],
+    met_on_entry: usize,
+) {
+    if problems.is_empty() {
+        ctx.report
+            .note(format!("{scope}: {}", completion_note(met_on_entry)));
+        return;
+    }
+    let kinds = [
+        (
+            StepProblem::Unsupported,
+            "tutorial-unsupported-steps",
+            "without a way to drive them",
+        ),
+        (StepProblem::Failed, "tutorial-failed-steps", "failed"),
+        (
+            StepProblem::AlreadyMet,
+            "tutorial-step-already-met",
+            "done before anybody acted",
+        ),
+        (
+            StepProblem::Missing,
+            "tutorial-missing-steps",
+            "never observed",
+        ),
+        (
+            StepProblem::Repeated,
+            "tutorial-step-manifest",
+            "observed more than once",
+        ),
+        (
+            StepProblem::NotRequested,
+            "tutorial-step-manifest",
+            "observed but not requested",
+        ),
+        (
+            StepProblem::Empty,
+            "tutorial-step-manifest",
+            "a request that names no step",
+        ),
+    ];
+    for (kind, check, what) in kinds {
+        let steps: Vec<String> = problems
+            .iter()
+            .filter(|(found, _)| *found == kind)
+            .map(|(_, key)| {
+                key.as_ref().map_or_else(
+                    || "-".to_owned(),
+                    |key| format!("{} [{}] step {}", key.lesson, key.geometry, key.step + 1),
+                )
+            })
+            .collect();
+        if !steps.is_empty() {
+            ctx.report.add_simple(
+                "MainWindow",
+                check,
+                format!(
+                    "{scope}: not a strict completion, {what}: {}",
+                    steps.join(", ")
+                ),
+            );
+        }
+    }
 }
 
 /// New Design with the gallery card `card`, through the dialog's own Create callback.

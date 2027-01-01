@@ -4,41 +4,50 @@
 //! A shader warm-up ([`GpuBackend::warm_pipelines_cancellable`] over
 //! [`GpuBackend::warm_up_materials`]) does the same for one stand-in scene per material class,
 //! before any real scene asks.
-use super::GpuBackend;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::{
-    geometry::tool::GPU_MAX_TOOL_PRIMITIVES,
-    renderer::{
-        buffers::GpuSurfaceScene,
-        gpu::{GpuFrameScene, frame::TurnRequest},
-    },
-};
+use super::{DECLINE_DEVICE_LOST, DECLINE_NO_ADAPTER, GpuBackend};
 use crate::{
     geometry::tool::ToolPrimitive,
     optics::{materials::GemMaterial, raytracer::surface::SurfaceScene},
     renderer::{
-        gpu::frame::{classify_material, material_class},
-        gpu_backend::{GpuAccumulate, GpuSceneRef, GpuWarmFamilies},
+        buffers::GpuSurfaceScene,
+        gpu::frame::{
+            DECLINE_INVALID, TurnRequest, classify_material, material_class, nothing_to_build,
+        },
+        gpu_backend::{GpuPreparationKey, GpuSceneRef, GpuWarmFamilies, GpuWarmUp},
+        scene_admission::effective_bounces,
     },
 };
-use std::sync::atomic::AtomicBool;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 impl GpuBackend {
+    /// What [`Self::prepare_geom_surface_cancellable`] compiles for `scene`: the class of its
+    /// pipeline (material, optics tables, tray variant) and its bounce limit.
+    #[must_use]
+    pub fn preparation_key(scene: &GpuSceneRef<'_>) -> GpuPreparationKey {
+        let environment = scene.environment;
+        let tray = if environment.tray_shadow().is_some() || environment.tray_mirror().is_some() {
+            material_class::TRAY_SHADOW
+        } else {
+            0
+        };
+        GpuPreparationKey {
+            class: material_class::pipeline_key(classify_material(scene.material) | tray),
+            bounces: effective_bounces(scene.max_bounces),
+        }
+    }
+
     /// Compiles the scene's selected pipeline and uploads its geometry, surfaces and
     /// environment without tracing or changing any accumulation/sample counter.
     ///
     /// Check cancellation before and after the FIFO turn and synchronous compilation.
     /// A preparation worker should retain this backend for subsequent image work.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn prepare_geom_surface_cancellable(
         &self,
         scene: &GpuSceneRef<'_>,
         tools: &[ToolPrimitive],
         surface: &SurfaceScene<'_>,
         cancel: &AtomicBool,
-    ) -> GpuAccumulate {
+    ) -> GpuWarmUp {
         self.warm_pipelines_cancellable(scene, tools, surface, GpuWarmFamilies::default(), cancel)
     }
 
@@ -48,7 +57,9 @@ impl GpuBackend {
     ///
     /// Takes one FIFO turn like any request, so a real request waits for at most one warm-up
     /// step. Cancellation is checked before and after the turn.
-    #[cfg(not(target_arch = "wasm32"))]
+    ///
+    /// [`GpuWarmUp::NotNeeded`] says that this device never runs such a scene;
+    /// [`GpuWarmUp::Failed`] that a kernel is missing.
     pub fn warm_pipelines_cancellable(
         &self,
         scene: &GpuSceneRef<'_>,
@@ -56,48 +67,47 @@ impl GpuBackend {
         surface: &SurfaceScene<'_>,
         families: GpuWarmFamilies,
         cancel: &AtomicBool,
-    ) -> GpuAccumulate {
+    ) -> GpuWarmUp {
         if cancel.load(Ordering::Relaxed) {
-            return GpuAccumulate::Cancelled;
+            return GpuWarmUp::Cancelled;
         }
-        let pixels = u64::from(scene.width) * u64::from(scene.height);
-        if pixels == 0
-            || pixels > u64::from(u32::MAX)
-            || tools.len() > GPU_MAX_TOOL_PRIMITIVES
-            || !self.work_admits(scene, 1)
-        {
-            return GpuAccumulate::Declined;
+        if scene.width == 0 || scene.height == 0 {
+            return GpuWarmUp::Failed(DECLINE_INVALID);
+        }
+        let gpu_scene = scene.frame();
+        let accepted = match super::super::admission::admit(
+            &gpu_scene,
+            tools,
+            *surface,
+            scene.interior_extent.as_ref(),
+        ) {
+            Ok(accepted) => accepted,
+            Err(reason) => return GpuWarmUp::NotNeeded(reason.message()),
+        };
+        if let Some(reason) = self.work_decline(scene, 1) {
+            return GpuWarmUp::NotNeeded(reason);
         }
         if self.lost.load(Ordering::Acquire) && !self.try_recover() {
-            return GpuAccumulate::Declined;
+            return GpuWarmUp::Failed(DECLINE_DEVICE_LOST);
         }
         let Some(mutex) = &self.renderer else {
-            return GpuAccumulate::Declined;
+            return GpuWarmUp::Failed(DECLINE_NO_ADAPTER);
         };
         let ticket = self.turnstile.take_ticket();
         let _turn = self.turnstile.wait_for_turn(ticket);
         if cancel.load(Ordering::Relaxed) {
-            return GpuAccumulate::Cancelled;
+            return GpuWarmUp::Cancelled;
         }
         if self.lost.load(Ordering::Acquire) {
-            return GpuAccumulate::Declined;
+            return GpuWarmUp::Failed(DECLINE_DEVICE_LOST);
         }
         let Some(mut renderer) = self.lock_renderer(mutex) else {
-            return GpuAccumulate::Declined;
+            return GpuWarmUp::Failed(DECLINE_DEVICE_LOST);
         };
         if let Some(limits) = self.configured_limits() {
             renderer.set_chunk_budget_bytes(limits.chunk_budget_bytes);
         }
-        let gpu_scene = GpuFrameScene {
-            camera: scene.camera,
-            width: scene.width,
-            height: scene.height,
-            planes: scene.planes,
-            facet_finishes: scene.facet_finishes,
-            material: scene.material,
-            max_bounces: scene.max_bounces,
-            environment: scene.environment,
-        };
+
         let encoded_surface = GpuSurfaceScene::from_scene(surface);
         let request = TurnRequest {
             scene: &gpu_scene,
@@ -109,26 +119,23 @@ impl GpuBackend {
             max_chunks: 0,
             surface: Some(&encoded_surface),
             estimator: None,
+            interior_extent: accepted.extent,
         };
         let result = renderer.warm_pipelines(&request, families);
-        // The beam fragment kernels compile here too (once per device, through the pipeline
-        // cache), so the first beam batch does not.
-        #[cfg(feature = "beam")]
-        {
-            if result.is_ok() {
-                let _ =
-                    crate::renderer::gpu::beam::fragments::precompile_pipelines(renderer.context());
-            }
-        }
         drop(renderer);
         if let Err(error) = result {
-            self.note_error(error);
-            return GpuAccumulate::Declined;
+            let never_runs = nothing_to_build(&error);
+            let reason = self.note_error(error);
+            return if never_runs {
+                GpuWarmUp::NotNeeded(reason)
+            } else {
+                GpuWarmUp::Failed(reason)
+            };
         }
         if cancel.load(Ordering::Relaxed) {
-            GpuAccumulate::Cancelled
+            GpuWarmUp::Cancelled
         } else {
-            GpuAccumulate::Done
+            GpuWarmUp::Built
         }
     }
 
@@ -137,7 +144,6 @@ impl GpuBackend {
     /// (`gpu::pipeline_cache::set_pipeline_cache_dir`). Without it every start compiles again.
     /// `false` for a disabled or lost backend. Never waits for a render: while the renderer is
     /// busy, the answer is the one last read from it.
-    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn persists_pipelines(&self) -> bool {
         if self.lost.load(Ordering::Acquire) {
@@ -159,7 +165,6 @@ impl GpuBackend {
     /// number before and after a step: a step that raises it built something fresh. Stays `0`
     /// on a device that keeps no driver data, where the caller treats every step as fresh
     /// ([`Self::persists_pipelines`] is `false`).
-    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn fresh_pipeline_compiles() -> u64 {
         crate::renderer::gpu::pipeline_cache::fresh_compiles()
@@ -168,7 +173,6 @@ impl GpuBackend {
     /// The part of [`Self::fresh_pipeline_compiles`] counted on the calling thread
     /// ([`crate::renderer::gpu::pipeline_cache::fresh_compiles_on_this_thread`]): a warm-up step
     /// compares it before and after, exactly even while other threads compile.
-    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn fresh_pipeline_compiles_on_this_thread() -> u64 {
         crate::renderer::gpu::pipeline_cache::fresh_compiles_on_this_thread()
@@ -197,50 +201,120 @@ impl GpuBackend {
         }
         materials
     }
-
-    /// Native background preparation is unavailable on the browser thread.
-    #[cfg(target_arch = "wasm32")]
-    pub const fn prepare_geom_surface_cancellable(
-        &self,
-        _scene: &GpuSceneRef<'_>,
-        _tools: &[ToolPrimitive],
-        _surface: &SurfaceScene<'_>,
-        _cancel: &AtomicBool,
-    ) -> GpuAccumulate {
-        GpuAccumulate::Declined
-    }
-
-    /// Native background preparation is unavailable on the browser thread.
-    #[cfg(target_arch = "wasm32")]
-    pub const fn warm_pipelines_cancellable(
-        &self,
-        _scene: &GpuSceneRef<'_>,
-        _tools: &[ToolPrimitive],
-        _surface: &SurfaceScene<'_>,
-        _families: GpuWarmFamilies,
-        _cancel: &AtomicBool,
-    ) -> GpuAccumulate {
-        GpuAccumulate::Declined
-    }
-
-    /// The browser compiles every pipeline: nothing is counted.
-    #[cfg(target_arch = "wasm32")]
-    #[must_use]
-    pub const fn fresh_pipeline_compiles() -> u64 {
-        0
-    }
-
-    /// The browser keeps no pipelines between page loads.
-    #[cfg(target_arch = "wasm32")]
-    #[must_use]
-    pub const fn persists_pipelines(&self) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane},
+        optics::raytracer::{
+            Camera, DEFAULT_FOV_DEG, EnvironmentSource, LightingPreset, MAX_TRACER_BOUNCES,
+            environment::TrayMirror,
+        },
+    };
+
+    fn scene<'a>(
+        camera: &'a Camera,
+        material: &'a GemMaterial,
+        planes: &'a [GpuFacetPlane],
+        environment: EnvironmentSource<'a>,
+        width: u32,
+        max_bounces: u32,
+    ) -> GpuSceneRef<'a> {
+        GpuSceneRef {
+            camera,
+            width,
+            height: 8,
+            planes,
+            facet_finishes: &[],
+            material,
+            max_bounces,
+            environment,
+            estimator: None,
+            interior_extent: None,
+        }
+    }
+
+    fn key(
+        material: &GemMaterial,
+        planes: &[GpuFacetPlane],
+        environment: EnvironmentSource<'_>,
+        width: u32,
+        max_bounces: u32,
+    ) -> GpuPreparationKey {
+        let camera = Camera::new(0.0, 0.0, 5.0, DEFAULT_FOV_DEG).expect("a valid pose");
+        GpuBackend::preparation_key(&scene(
+            &camera,
+            material,
+            planes,
+            environment,
+            width,
+            max_bounces,
+        ))
+    }
+
+    #[test]
+    fn the_preparation_key_follows_the_kernel_and_nothing_else() {
+        let diamond = GemMaterial::diamond();
+        let brilliant = StandardGemCuts::standard_round_brilliant();
+        let emerald = StandardGemCuts::emerald_cut();
+        let studio = |exposure, yaw| {
+            LightingPreset::RingLights
+                .studio(exposure, yaw, 0.95)
+                .with_backdrop(0.23)
+        };
+        let plain = studio(1.0, 0.85);
+        let base = key(&diamond, &brilliant, plain, 8, 12);
+        assert_eq!(key(&diamond, &brilliant, plain, 16, 12), base);
+        assert_eq!(key(&diamond, &brilliant, studio(2.0, 0.85), 8, 12), base);
+        assert_eq!(key(&diamond, &brilliant, studio(1.0, 1.2), 8, 12), base);
+        assert_eq!(key(&diamond, &emerald, plain, 8, 12), base);
+
+        let mirrored = plain.with_tray_mirror(TrayMirror::new(-0.3, 0.04));
+        let tray = key(&diamond, &brilliant, mirrored, 8, 12);
+        assert_ne!(tray, base);
+        #[cfg(feature = "stone-shadow")]
+        {
+            use crate::{
+                geometry::tool::StoneGeometry,
+                optics::raytracer::environment::tray_shadow::{
+                    TrayShadowInput, TrayShadowQuality, build_tray_shadow,
+                },
+            };
+            let map = build_tray_shadow(
+                &TrayShadowInput {
+                    geom: StoneGeometry {
+                        planes: &brilliant,
+                        tools: &[],
+                    },
+                    material: &diamond,
+                    preset: LightingPreset::RingLights,
+                    yaw: 0.3,
+                    pitch: 0.8,
+                    max_bounces: 1,
+                },
+                TrayShadowQuality::Preview,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .expect("a round brilliant under a ring light carries a shadow");
+            for environment in [
+                plain.with_tray_shadow(Some(&map)),
+                mirrored.with_tray_shadow(Some(&map)),
+            ] {
+                assert_eq!(key(&diamond, &brilliant, environment, 8, 12), tray);
+            }
+        }
+
+        let zircon = GemMaterial::by_name("Zircon").expect("a built-in material");
+        assert_ne!(key(&zircon, &brilliant, plain, 8, 12), base);
+        assert_ne!(key(&diamond, &brilliant, plain, 8, 2), base);
+        assert_eq!(
+            key(&diamond, &brilliant, plain, 8, u32::MAX),
+            key(&diamond, &brilliant, plain, 8, MAX_TRACER_BOUNCES)
+        );
+    }
 
     #[test]
     fn the_warm_up_list_has_one_gpu_material_per_class_with_the_first_one_first() {

@@ -39,6 +39,25 @@ impl PlanesSoA64 {
         }
     }
 
+    /// Creates an empty set with fallible reservation for `cap` planes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an allocation error if the requested capacity is too large or cannot be reserved.
+    pub(crate) fn try_with_capacity(cap: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut packed = Self::default();
+        for axis in [
+            &mut packed.nx,
+            &mut packed.ny,
+            &mut packed.nz,
+            &mut packed.m,
+        ] {
+            axis.try_reserve_exact(cap)?;
+        }
+        packed.owner.try_reserve_exact(cap)?;
+        Ok(packed)
+    }
+
     /// Appends a plane with normal `n` and offset `m`, tagged with its `owner` id.
     pub fn push(&mut self, n: DVec3, m: f64, owner: u32) {
         self.nx.push(n.x);
@@ -321,6 +340,14 @@ fn any_violation_avx512(planes: &PlanesSoA64, v: DVec3, eps: f64) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn soa_reservation_rejects_an_impossible_capacity() {
+        assert!(PlanesSoA64::try_with_capacity(usize::MAX).is_err());
+        let mut planes = PlanesSoA64::try_with_capacity(1).expect("space for one plane");
+        planes.push(DVec3::X, 2.0, BLANK_OWNER);
+        assert!(any_violation(&planes, DVec3::new(3.0, 0.0, 0.0), 0.0));
+    }
+
     fn test_planes64(seed: u64, count: usize) -> PlanesSoA64 {
         // Small deterministic LCG; no external RNG dependency.
         let mut state = seed;
@@ -328,7 +355,7 @@ mod tests {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            (((state >> 33) as f64) / f64::from(u32::MAX)).mul_add(2.0, -1.0)
+            (((state >> 32) as f64) / f64::from(u32::MAX)).mul_add(2.0, -1.0)
         };
         let mut soa = PlanesSoA64::with_capacity(count);
         for i in 0..count {
@@ -342,10 +369,116 @@ mod tests {
         soa
     }
 
+    fn check_every_level(planes: &PlanesSoA64, v: DVec3, eps: f64, expected: Feasibility) {
+        let any = expected != Feasibility::Ok(None);
+        assert_eq!(classify_feasibility_scalar(planes, v, eps), expected);
+        assert_eq!(any_violation_scalar(planes, v, eps), any);
+        assert_eq!(classify_feasibility(planes, v, eps), expected);
+        assert_eq!(any_violation(planes, v, eps), any);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: guarded by runtime detection above.
+                unsafe {
+                    assert_eq!(classify_feasibility_avx2(planes, v, eps), expected);
+                    assert_eq!(any_violation_avx2(planes, v, eps), any);
+                }
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: guarded by runtime detection above.
+                unsafe {
+                    assert_eq!(classify_feasibility_avx512(planes, v, eps), expected);
+                    assert_eq!(any_violation_avx512(planes, v, eps), any);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn known_signed_feasibility_and_boundary_lanes() {
+        let eps = 0.125;
+        let mut outcomes = [0; 3];
+        for signs in 0..8 {
+            let sign = |axis| if signs & (1 << axis) == 0 { -1.0 } else { 1.0 };
+            let v = DVec3::new(sign(0), sign(1), sign(2));
+            let x = DVec3::X * v.x;
+            let y = DVec3::Y * v.y;
+            let mut planes = PlanesSoA64::with_capacity(9);
+            for _ in 0..6 {
+                planes.push(-x, -1.0, BLANK_OWNER);
+            }
+            // Exact boundary and signed misses; lane seven sits at the end of one AVX-512
+            // block and lane eight is the tail at both vector widths.
+            planes.push(x, 1.0 - eps, BLANK_OWNER);
+            planes.push(x, 1.0 + eps, 1);
+            check_every_level(&planes, v, eps, Feasibility::Ok(None));
+            outcomes[0] += 1;
+            planes.push(y, (-2.0_f64).mul_add(eps, 1.0), 2);
+            check_every_level(&planes, v, eps, Feasibility::Ok(Some(2)));
+            outcomes[1] += 1;
+            // Redirect the last comparison to a second already-violated tier.
+            planes.m[7] = (-2.0_f64).mul_add(eps, 1.0);
+            check_every_level(&planes, v, eps, Feasibility::Dead);
+            outcomes[2] += 1;
+        }
+        assert_eq!(outcomes, [8, 8, 8]);
+    }
+
+    /// At the meet solver's residual of 1e-5 every backend keeps a point
+    /// that leaves several planes of one owner and drops it for a second owner or a blank,
+    /// with the planes in full and tail lanes. A backend this CPU lacks is reported.
+    #[test]
+    fn the_solver_residual_boundary_holds_in_full_and_tail_lanes() {
+        #[cfg(target_arch = "x86_64")]
+        for (name, available) in [
+            ("avx2", std::arch::is_x86_feature_detected!("avx2")),
+            ("avx512f", std::arch::is_x86_feature_detected!("avx512f")),
+        ] {
+            if !available {
+                pleochroma_vault::test_designs::report_skip(&format!(
+                    "the_solver_residual_boundary_holds_in_full_and_tail_lanes: this CPU has no \
+                     {name}"
+                ));
+            }
+        }
+        let eps = 1e-5_f64;
+        let mut cases = 0;
+        for (r, beyond) in [
+            (eps.next_down(), false),
+            (eps, false),
+            (eps.next_up(), true),
+        ] {
+            // Slots 0 and 7 are in the first full block, 8 and 10 in the tail.
+            for (first, second) in [(0, 7), (0, 8), (7, 10), (8, 10)] {
+                for (other, owner, both) in [
+                    (DVec3::X, 1, Feasibility::Ok(Some(1))),
+                    (DVec3::Y, 2, Feasibility::Dead),
+                    (DVec3::Z, BLANK_OWNER, Feasibility::Dead),
+                ] {
+                    for (a, b) in [(first, second), (second, first)] {
+                        let mut slots = [(DVec3::X, 10.0, 9_u32); 11];
+                        slots[a] = (DVec3::X, 0.0, 1);
+                        slots[b] = (other, 0.0, owner);
+                        let mut planes = PlanesSoA64::with_capacity(slots.len());
+                        for (normal, offset, id) in slots {
+                            planes.push(normal, offset, id);
+                        }
+                        let expected = if beyond { both } else { Feasibility::Ok(None) };
+                        check_every_level(&planes, DVec3::splat(r), eps, expected);
+                        check_every_level(&planes, DVec3::splat(-1.0), eps, Feasibility::Ok(None));
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 72);
+    }
+
     /// Every dispatch level available on this machine must agree bit-for-bit
     /// with the scalar reference on the feasibility kernels.
     #[test]
     fn feasibility_kernels_match_scalar_bitwise() {
+        let mut octants = [0; 8];
         for seed in 1..12u64 {
             for count in [1usize, 3, 4, 5, 7, 8, 9, 31, 64, 130] {
                 let planes = test_planes64(seed, count);
@@ -356,23 +489,16 @@ mod tests {
                 );
                 let eps = 1e-5;
                 let want = classify_feasibility_scalar(&planes, v, eps);
-                assert_eq!(classify_feasibility(&planes, v, eps), want);
-                let want_any = any_violation_scalar(&planes, v, eps);
-                assert_eq!(any_violation(&planes, v, eps), want_any);
-                #[cfg(target_arch = "x86_64")]
-                {
-                    if std::arch::is_x86_feature_detected!("avx2") {
-                        // SAFETY: guarded by runtime detection above.
-                        unsafe { assert_eq!(classify_feasibility_avx2(&planes, v, eps), want) };
-                        unsafe { assert_eq!(any_violation_avx2(&planes, v, eps), want_any) };
-                    }
-                    if std::arch::is_x86_feature_detected!("avx512f") {
-                        // SAFETY: guarded by runtime detection above.
-                        unsafe { assert_eq!(classify_feasibility_avx512(&planes, v, eps), want) };
-                        unsafe { assert_eq!(any_violation_avx512(&planes, v, eps), want_any) };
-                    }
+                check_every_level(&planes, v, eps, want);
+                for i in 0..planes.len() {
+                    let octant = usize::from(planes.nx[i] > 0.0)
+                        | (usize::from(planes.ny[i] > 0.0) << 1)
+                        | (usize::from(planes.nz[i] > 0.0) << 2);
+                    octants[octant] += 1;
                 }
             }
         }
+        assert_eq!(octants.iter().sum::<usize>(), 11 * 262);
+        assert!(octants.iter().all(|&count| count > 0), "{octants:?}");
     }
 }

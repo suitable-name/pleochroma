@@ -12,13 +12,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
     build::TraceKit,
+    eligibility::PathCacheOff,
     layout::{HEADER_WORDS, RECORD_WORDS, tile_count},
     positions::{BuildSettings, PositionData, build_pixel},
     record::{f16_bits_to_f32, f32_to_f16_bits},
 };
 use crate::{
     optics::raytracer::transport::PreparedMaterial, renderer::frame_scene::FrameScene,
-    simd::PlanesSoA32,
+    share_out::share_out, simd::PlanesSoA32,
 };
 
 /// Mean positions an edge pixel ends with after refinement (`K0` doubling up to `K_MAX`).
@@ -105,22 +106,13 @@ fn fire_milli(residual: f32) -> u64 {
 }
 
 /// A `u64` count as a float; counts here stay far below the 2^53 where the conversion is exact.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "byte and pixel counts are far below 2^53"
-)]
 const fn to_f64(value: u64) -> f64 {
     value as f64
 }
 
 /// A non-negative float, rounded, as a count; saturates instead of wrapping.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is floored at zero first; `as` saturates at the top and maps NaN to 0"
-)]
-const fn to_u64(value: f64) -> u64 {
-    value.round().max(0.0) as u64
+fn to_u64(value: f64) -> u64 {
+    crate::cast::f64_to_u64(value.round().max(0.0))
 }
 
 /// The estimated size of the cache of a frame.
@@ -263,18 +255,17 @@ pub fn probe_step(width: u32, height: u32) -> u32 {
 ///
 /// `plane_soa` must be the intersection arena of `scene.planes` and `prepared` the prepared
 /// form of `scene.material`. Deterministic: the same inputs give the same counts.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns the reason when the material is one the cache does not trace.
 pub fn measure_prepass<'a>(
     scene: &FrameScene<'a>,
     prepared: &PreparedMaterial<'a>,
     plane_soa: &PlanesSoA32,
     settings: &BuildSettings,
-) -> Measurements {
+) -> Result<Measurements, PathCacheOff> {
     let settings = settings.sanitized();
-    let mut measured = Measurements::default();
-    if scene.width == 0 || scene.height == 0 {
-        return measured;
-    }
     let first_level = BuildSettings {
         k_max: settings.k0,
         ..settings
@@ -285,7 +276,11 @@ pub fn measure_prepass<'a>(
         prepared,
         (scene.max_bounces, first_level.cutoff),
         first_level.dispersion_gate,
-    );
+    )?;
+    let mut measured = Measurements::default();
+    if scene.width == 0 || scene.height == 0 {
+        return Ok(measured);
+    }
     let step = probe_step(scene.width, scene.height);
     let columns = scene.width.div_ceil(step);
     let total = columns * scene.height.div_ceil(step);
@@ -293,53 +288,42 @@ pub fn measure_prepass<'a>(
         .map_or(1, std::num::NonZero::get)
         .min(usize::try_from(total.max(1)).unwrap_or(1));
     let next = AtomicU32::new(0);
-    let parts: Vec<Measurements> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut part = Measurements::default();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= total {
-                            break part;
-                        }
-                        // The middle pixel of the lattice cell, clipped to the frame.
-                        let x = ((index % columns) * step + step / 2).min(scene.width - 1);
-                        let y = ((index / columns) * step + step / 2).min(scene.height - 1);
-                        part.add_pixel(&build_pixel(&kit, scene, (x, y), &first_level));
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
+    let parts: Vec<Measurements> = share_out((0..workers).collect(), |_: usize| {
+        let mut part = Measurements::default();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= total {
+                break part;
+            }
+            // The middle pixel of the lattice cell, clipped to the frame.
+            let x = ((index % columns) * step + step / 2).min(scene.width - 1);
+            let y = ((index / columns) * step + step / 2).min(scene.height - 1);
+            part.add_pixel(&build_pixel(&kit, scene, (x, y), &first_level));
+        }
     });
     for part in &parts {
         measured.merge(part);
     }
-    measured
+    Ok(measured)
 }
 
 /// The size estimate of a frame: the pre-pass of [`measure_prepass`] scaled to the full frame with
 /// the default compression ratio.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns the reason when the material is one the cache does not trace.
 pub fn estimate_size<'a>(
     scene: &FrameScene<'a>,
     prepared: &PreparedMaterial<'a>,
     plane_soa: &PlanesSoA32,
     settings: &BuildSettings,
-) -> SizeEstimate {
-    let measured = measure_prepass(scene, prepared, plane_soa, settings);
-    SizeEstimate::from_measurements(
+) -> Result<SizeEstimate, PathCacheOff> {
+    let measured = measure_prepass(scene, prepared, plane_soa, settings)?;
+    Ok(SizeEstimate::from_measurements(
         &measured,
         (scene.width, scene.height),
         settings,
         COMPRESSION_RATIO_DEFAULT,
-    )
+    ))
 }

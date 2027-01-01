@@ -14,6 +14,11 @@
 //! taken (an edge or dust speck inflates a few blocks only), corrected for the median of a
 //! chi-squared variable lying below its mean, and a straight line `a + b m` is fitted through
 //! the bins' (mean of means, median variance) points.
+//!
+//! At most 65,536 blocks of a frame are measured, spread evenly over it (every block of a frame
+//! of up to 4 megapixels), so the memory of the estimate is bounded per frame.
+
+use pleochroma::cast::f64_to_f32;
 
 use super::linear::{LinearImage, PhotometryError, SourceKind};
 
@@ -127,6 +132,109 @@ const fn median_sorted(values: &[f64]) -> f64 {
     }
 }
 
+/// The most blocks of one frame that are measured.
+const MAX_BLOCKS_PER_FRAME: usize = 65_536;
+
+/// Every how many blocks of a frame with `blocks` blocks one is measured, at least 1.
+const fn block_stride(blocks: usize) -> usize {
+    let stride = blocks.div_ceil(MAX_BLOCKS_PER_FRAME);
+    if stride == 0 { 1 } else { stride }
+}
+
+/// The block statistics of the frames of one view, collected one frame at a time.
+#[derive(Debug, Clone)]
+pub(super) struct NoiseSamples {
+    options: NoiseOptions,
+    floor: f64,
+    pairs: [Vec<(f64, f64)>; 3],
+}
+
+impl NoiseSamples {
+    /// No samples yet.
+    ///
+    /// # Errors
+    ///
+    /// [`PhotometryError::Invalid`] for a block smaller than 3 pixels or no bins.
+    pub(super) fn new(options: NoiseOptions) -> Result<Self, PhotometryError> {
+        if options.block < 3 || options.bins == 0 {
+            return Err(PhotometryError::Invalid(
+                "noise block must be at least 3 pixels and bins at least 1".to_owned(),
+            ));
+        }
+        Ok(Self {
+            options,
+            floor: f64::INFINITY,
+            pairs: [Vec::new(), Vec::new(), Vec::new()],
+        })
+    }
+
+    /// Measures the blocks of `frame`.
+    pub(super) fn add(&mut self, frame: &LinearImage) {
+        self.floor = self.floor.min(quantisation_floor(frame.source));
+        let side = self.options.block;
+        let limit = frame.full_scale * self.options.saturation_fraction;
+        let (across, down) = (frame.width / side, frame.height / side);
+        let blocks = across * down;
+        for block in (0..blocks).step_by(block_stride(blocks)) {
+            let (x0, y0) = ((block % across) * side, (block / across) * side);
+            for (channel, pairs) in self.pairs.iter_mut().enumerate() {
+                if let Some(pair) = block_statistics(frame, channel, x0, y0, side, limit) {
+                    pairs.push(pair);
+                }
+            }
+        }
+    }
+
+    /// The noise model of the measured blocks. The order in which the frames came does not
+    /// change it.
+    ///
+    /// # Errors
+    ///
+    /// [`PhotometryError::InsufficientData`] when a channel has fewer than four blocks per bin.
+    pub(super) fn model(self) -> Result<NoiseModel, PhotometryError> {
+        let Self {
+            options,
+            floor,
+            pairs,
+        } = self;
+        let dof = (options.block * options.block) as f64 - 3.0;
+        // The median of chi-squared(k)/k is about (1 - 2/(9k))^3.
+        let median_bias = (1.0 - 2.0 / (9.0 * dof)).powi(3);
+        let mut model = NoiseModel {
+            a: [0.0; 3],
+            b: [0.0; 3],
+        };
+        for (channel, mut pairs) in pairs.into_iter().enumerate() {
+            if pairs.len() < options.bins * 4 {
+                return Err(PhotometryError::InsufficientData(format!(
+                    "{} flat blocks for {} bins in channel {channel}",
+                    pairs.len(),
+                    options.bins
+                )));
+            }
+            pairs.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.1.total_cmp(&r.1)));
+            let mut points: Vec<(f64, f64)> = Vec::with_capacity(options.bins);
+            for bin in 0..options.bins {
+                let start = bin * pairs.len() / options.bins;
+                let end = (bin + 1) * pairs.len() / options.bins;
+                let group = &pairs[start..end];
+                let mean = group.iter().map(|p| p.0).sum::<f64>() / group.len() as f64;
+                let mut variances: Vec<f64> = group.iter().map(|p| p.1).collect();
+                variances.sort_by(f64::total_cmp);
+                points.push((mean, median_sorted(&variances) / median_bias));
+            }
+            let (a, b) = fit_line(&points);
+            // The signal-independent part never falls below the quantisation of the coded
+            // frames: a fit through the origin would otherwise give a zero variance at zero.
+            let a = a.max(floor);
+            // f32 is the noise-model storage precision; the fitted coefficients are small.
+            model.a[channel] = f64_to_f32(a);
+            model.b[channel] = f64_to_f32(b);
+        }
+        Ok(model)
+    }
+}
+
 /// Estimates the noise model from flat frames (white and dark frames, any number, all of one
 /// view's camera settings).
 ///
@@ -142,68 +250,11 @@ pub fn estimate_noise(
     if frames.is_empty() {
         return Err(PhotometryError::NoFrames);
     }
-    if options.block < 3 || options.bins == 0 {
-        return Err(PhotometryError::Invalid(
-            "noise block must be at least 3 pixels and bins at least 1".to_owned(),
-        ));
+    let mut samples = NoiseSamples::new(*options)?;
+    for frame in frames {
+        samples.add(frame);
     }
-    let side = options.block;
-    let dof = (side * side) as f64 - 3.0;
-    // The median of chi-squared(k)/k is about (1 - 2/(9k))^3.
-    let median_bias = (1.0 - 2.0 / (9.0 * dof)).powi(3);
-    let floor = frames
-        .iter()
-        .map(|frame| quantisation_floor(frame.source))
-        .fold(f64::INFINITY, f64::min);
-    let mut model = NoiseModel {
-        a: [0.0; 3],
-        b: [0.0; 3],
-    };
-    for channel in 0..3 {
-        let mut pairs: Vec<(f64, f64)> = Vec::new();
-        for frame in frames {
-            let limit = frame.full_scale * options.saturation_fraction;
-            for by in 0..frame.height / side {
-                for bx in 0..frame.width / side {
-                    if let Some(pair) =
-                        block_statistics(frame, channel, bx * side, by * side, side, limit)
-                    {
-                        pairs.push(pair);
-                    }
-                }
-            }
-        }
-        if pairs.len() < options.bins * 4 {
-            return Err(PhotometryError::InsufficientData(format!(
-                "{} flat blocks for {} bins in channel {channel}",
-                pairs.len(),
-                options.bins
-            )));
-        }
-        pairs.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.1.total_cmp(&r.1)));
-        let mut points: Vec<(f64, f64)> = Vec::with_capacity(options.bins);
-        for bin in 0..options.bins {
-            let start = bin * pairs.len() / options.bins;
-            let end = (bin + 1) * pairs.len() / options.bins;
-            let group = &pairs[start..end];
-            let mean = group.iter().map(|p| p.0).sum::<f64>() / group.len() as f64;
-            let mut variances: Vec<f64> = group.iter().map(|p| p.1).collect();
-            variances.sort_by(f64::total_cmp);
-            points.push((mean, median_sorted(&variances) / median_bias));
-        }
-        let (a, b) = fit_line(&points);
-        // The signal-independent part never falls below the quantisation of the coded
-        // frames: a fit through the origin would otherwise give a zero variance at zero.
-        let a = a.max(floor);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the noise-model storage precision; the fitted coefficients are small"
-        )]
-        let (a_f32, b_f32) = (a as f32, b as f32);
-        model.a[channel] = a_f32;
-        model.b[channel] = b_f32;
-    }
-    Ok(model)
+    samples.model()
 }
 
 /// Least-squares `v = a + b m` with `a, b >= 0`.
@@ -228,4 +279,22 @@ fn fit_line(points: &[(f64, f64)]) -> (f64, f64) {
         return (0.0, through_origin.max(0.0));
     }
     (intercept, slope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NoiseOptions, NoiseSamples, block_stride};
+    use crate::rough_plan::photometry::tests::image_from;
+
+    #[test]
+    fn the_noise_samples_of_a_large_frame_are_bounded() {
+        for (blocks, stride) in [(0, 1), (1, 1), (65_536, 1), (65_537, 2), (703_125, 11)] {
+            assert_eq!(block_stride(blocks), stride, "{blocks} blocks");
+        }
+        let mut samples = NoiseSamples::new(NoiseOptions::default()).expect("good options");
+        samples.add(&image_from(64, 64, |x, _, _| {
+            0.01_f32.mul_add(x as f32, 0.1)
+        }));
+        assert!(samples.pairs.iter().all(|pairs| pairs.len() == 64));
+    }
 }

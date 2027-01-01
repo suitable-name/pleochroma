@@ -2,7 +2,7 @@
 // Full-wave uniaxial Fresnel (Lekner 1991): Tier 2 equivalence checks for
 // `optics::raytracer::uniaxial_fresnel::{entry_solve_pair, internal_solve}` against the
 // `transport_physics.wgsl` mirrors of the same functions. Driven by
-// `renderer::gpu::transport_check::p2_uniaxial_fresnel`.
+// `renderer::gpu::transport_check::uniaxial_fresnel`.
 // ---------------------------------------------------------------------------------
 
 struct EntrySolvePairCase {
@@ -51,12 +51,44 @@ fn entry_solve_pair_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let c = entry_solve_pair_cases[idx];
     let cos_i = clamp(dot(-c.k_hat, c.normal), 0.0, 1.0);
-    let sin_i = sqrt(max(fma(-cos_i, cos_i, 1.0), 0.0));
-    let frame = uniaxial_frame_build(c.k_hat, c.normal, c.c_axis, cos_i, sin_i);
+    let frame = uniaxial_frame_build(c.k_hat, c.normal, c.c_axis, cos_i);
     let inc = entry_incidence_frame(c.n1, frame);
     let pair = entry_solve_pair_with_incidence(inc, c.n1, c.n_o, c.n_e, c.c_axis, frame);
     write_entry_sol(idx * 32u, pair.s_sol);
     write_entry_sol(idx * 32u + 16u, pair.p_sol);
+}
+
+// Direct near-pole geometry and observable probe using the entry test bindings.
+@compute @workgroup_size(64)
+fn uniaxial_pole_frame_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= arrayLength(&entry_solve_pair_cases)) {
+        return;
+    }
+    let c = entry_solve_pair_cases[idx];
+    let frame = uniaxial_frame_build(c.k_hat, c.normal, c.c_axis, clamp(dot(-c.k_hat, c.normal), 0.0, 1.0));
+    let inc = entry_incidence_frame(c.n1, frame);
+    let pair = entry_solve_pair_with_incidence(inc, c.n1, c.n_o, c.n_e, c.c_axis, frame);
+    let roots = uniaxial_q_roots(c.n_o, c.n_e, frame, c.n1 * frame.sin_i);
+    let at = 15u * idx;
+    entry_solve_pair_out[at] = frame.that.x;
+    entry_solve_pair_out[at + 1u] = frame.that.y;
+    entry_solve_pair_out[at + 2u] = frame.that.z;
+    entry_solve_pair_out[at + 3u] = frame.s_axis.x;
+    entry_solve_pair_out[at + 4u] = frame.s_axis.y;
+    entry_solve_pair_out[at + 5u] = frame.s_axis.z;
+    entry_solve_pair_out[at + 6u] = frame.sin_i;
+    entry_solve_pair_out[at + 7u] = frame.alpha;
+    entry_solve_pair_out[at + 8u] = frame.beta;
+    entry_solve_pair_out[at + 9u] = frame.gamma;
+    entry_solve_pair_out[at + 10u] = roots.qo_plus.re;
+    entry_solve_pair_out[at + 11u] = roots.qo_minus.re;
+    entry_solve_pair_out[at + 12u] = roots.qe_plus.re;
+    entry_solve_pair_out[at + 13u] = roots.qe_minus.re;
+    entry_solve_pair_out[at + 14u] = 0.5 * (
+        cplx_norm_sqr(pair.s_sol.r_s) + cplx_norm_sqr(pair.s_sol.r_p)
+        + cplx_norm_sqr(pair.p_sol.r_s) + cplx_norm_sqr(pair.p_sol.r_p)
+    );
 }
 
 struct InternalSolveCase {
@@ -85,8 +117,7 @@ fn internal_solve_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let c = internal_solve_cases[idx];
     let cos_i = clamp(dot(-c.k_hat, c.normal), 0.0, 1.0);
-    let sin_i = sqrt(max(fma(-cos_i, cos_i, 1.0), 0.0));
-    let frame = uniaxial_frame_build(c.k_hat, c.normal, c.c_axis, cos_i, sin_i);
+    let frame = uniaxial_frame_build(c.k_hat, c.normal, c.c_axis, cos_i);
     let sol = internal_solve(c.n_mode_inc, c.n_o, c.n_e, c.c_axis, frame, c.incident_is_ordinary != 0u);
     let base = idx * 19u;
     internal_solve_out[base + 0u] = sol.r_o.re;
@@ -114,7 +145,7 @@ fn internal_solve_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Exit-event spectral splitting: kernel-level equivalence for the three per-channel helpers
 // `compute_channel_transmission`, `compute_uniaxial_exit_transmission` and `narrow_compat`
 // defined in `transport_physics.wgsl`. Driven by
-// `renderer::gpu::transport_check::p6_exit_splitting`. The CPU originals are not
+// `renderer::gpu::transport_check::exit_splitting`. The CPU originals are not
 // importable across modules (`refraction.rs`), so the Rust side carries verbatim copies.
 // ---------------------------------------------------------------------------------
 
@@ -233,21 +264,29 @@ fn narrow_compat_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let c = narrow_compat_cases[idx];
-    let raw_dirs = array<vec4<f32>, 8>(c.dir0, c.dir1, c.dir2, c.dir3, c.dir4, c.dir5, c.dir6, c.dir7);
-    var dirs = array<vec3<f32>, 8>();
-    var dirs_valid: u32 = 0u;
+    EXIT_DIRS[0] = c.dir0.xyz;
+    EXIT_DIRS[1] = c.dir1.xyz;
+    EXIT_DIRS[2] = c.dir2.xyz;
+    EXIT_DIRS[3] = c.dir3.xyz;
+    EXIT_DIRS[4] = c.dir4.xyz;
+    EXIT_DIRS[5] = c.dir5.xyz;
+    EXIT_DIRS[6] = c.dir6.xyz;
+    EXIT_DIRS[7] = c.dir7.xyz;
+    let dirs_valid = u32(c.dir0.w > 0.5)
+        | (u32(c.dir1.w > 0.5) << 1u)
+        | (u32(c.dir2.w > 0.5) << 2u)
+        | (u32(c.dir3.w > 0.5) << 3u)
+        | (u32(c.dir4.w > 0.5) << 4u)
+        | (u32(c.dir5.w > 0.5) << 5u)
+        | (u32(c.dir6.w > 0.5) << 6u)
+        | (u32(c.dir7.w > 0.5) << 7u);
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        dirs[k] = raw_dirs[k].xyz;
-        dirs_valid = dirs_valid | (u32(raw_dirs[k].w > 0.5) << k);
+        RAY_COMPAT[k] = 0xFFu;
     }
-    var compat = array<u32, 8>();
-    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        compat[k] = 0xFFu;
-    }
-    narrow_compat(&compat, dirs, dirs_valid, c.hero_match_mask);
+    narrow_compat(dirs_valid, c.hero_match_mask);
     let base = idx * 8u;
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        narrow_compat_out[base + k] = compat[k];
+        narrow_compat_out[base + k] = RAY_COMPAT[k];
     }
 }
 

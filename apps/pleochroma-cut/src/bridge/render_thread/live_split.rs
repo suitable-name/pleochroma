@@ -13,24 +13,27 @@
 //! `BackendFrame::sample_offset`.
 
 use crate::bridge::sample_cursor::LiveEpoch;
+use pleochroma_dispatch::SampleRange;
 
-/// The `(sample_offset, spp)` local should trace this frame: `local_pre_frame_count`
-/// onward when there is no live epoch, otherwise a claim of up to `spp` samples from
-/// `epoch` (a failed remote chunk's returned remainder first). `None` means the epoch
-/// has nothing for local right now (everything is claimed; a remote chunk may still be
-/// finishing). Pure apart from the claim itself.
+/// The range local should trace this frame (its first sample is `BackendFrame::sample_offset`,
+/// its length the frame's `spp`): `local_pre_frame_count` onward when there is no live epoch,
+/// otherwise a claim of up to `spp` samples from `epoch` (a failed remote chunk's returned
+/// remainder first). `None` means the epoch has nothing for local right now (everything is
+/// claimed; a remote chunk may still be finishing), or that the range would run past the last
+/// sample index. Pure apart from the claim itself.
 #[must_use]
 pub(super) fn local_frame_claim(
     epoch: Option<&LiveEpoch>,
     local_pre_frame_count: u32,
     spp: u32,
-) -> Option<(u32, u32)> {
+) -> Option<SampleRange> {
     if spp == 0 {
         return None;
     }
-    epoch.map_or(Some((local_pre_frame_count, spp)), |epoch| {
-        epoch.claim_local(spp)
-    })
+    epoch.map_or_else(
+        || SampleRange::new(local_pre_frame_count, spp),
+        |epoch| epoch.claim_local(spp),
+    )
 }
 
 /// Whether this frame must RELEASE the remote epoch because it was dispatched for a
@@ -58,7 +61,7 @@ mod tests {
         },
         *,
     };
-    use crate::bridge::remote::live_lane::{ChunkRequest, ChunkVerdict, LiveLane};
+    use crate::bridge::remote::live_lane::{ChunkRequest, ChunkVerdict, DoneOutcome, LiveLane};
     use glam::Vec3;
     use pleochroma::{
         geometry::cuts::StandardGemCuts,
@@ -90,7 +93,8 @@ mod tests {
             DEFAULT_POSE.pitch,
             DEFAULT_POSE.distance,
             DEFAULT_FOV_DEG,
-        );
+        )
+        .expect("the default pose is a valid camera");
         let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
         let frame = BackendFrame {
             width: W,
@@ -104,27 +108,26 @@ mod tests {
             fluorescence: pleochroma::optics::fluorescence::Fluorescence::none(),
             facet_finishes: &[],
             surface: pleochroma::optics::raytracer::surface::SurfaceScene::IDEAL,
+            ray_surface_words: &[],
             material: &material,
             max_bounces: 6,
             environment,
             spp: count,
             sample_offset: start,
+            scene_generation: None,
         };
         let pixels = (W * H) as usize;
         let mut depth = vec![0.0; pixels];
         let mut normal = vec![Vec3::ZERO; pixels];
         let mut facet_id = vec![0; pixels];
-        render_frame_scanlines(
-            &frame,
-            count,
-            start + count,
-            &mut FrameOutputs {
-                accum,
-                depth: &mut depth,
-                normal: &mut normal,
-                facet_id: &mut facet_id,
-            },
-        );
+        let mut outputs = FrameOutputs {
+            accum,
+            depth: &mut depth,
+            normal: &mut normal,
+            facet_id: &mut facet_id,
+        };
+        let (accum, guides) = outputs.split();
+        render_frame_scanlines(&frame, (accum, Some(guides)));
     }
 
     /// The fake worker: traces `[first, first + samples)` into its own buffer and
@@ -156,9 +159,9 @@ mod tests {
 
     /// Local claims and traces frames until the epoch has nothing left for it.
     fn run_local(epoch: &LiveEpoch, local: &mut [Vec3], local_count: &mut u32) {
-        while let Some((start, count)) = local_frame_claim(Some(epoch), *local_count, LOCAL_SPP) {
-            trace(start, count, local);
-            *local_count += count;
+        while let Some(range) = local_frame_claim(Some(epoch), *local_count, LOCAL_SPP) {
+            trace(range.first_sample(), range.samples(), local);
+            *local_count += range.samples();
         }
     }
 
@@ -186,6 +189,7 @@ mod tests {
         let mut lane = LiveLane::new(Arc::clone(&epoch), true);
         let chunk = lane.next_chunk(1, Instant::now()).expect("first chunk");
         assert_eq!((chunk.first_sample, chunk.samples), (0, N));
+        chunk.start();
 
         let mut local = vec![Vec3::ZERO; (W * H) as usize];
         let mut local_count = 0;
@@ -194,7 +198,10 @@ mod tests {
 
         remote_delta(&chunk, 0, 3);
         remote_delta(&chunk, 3, N - 3);
-        lane.chunk_done(1, Instant::now()).expect("chunk in flight");
+        assert!(matches!(
+            lane.chunk_done(1, Instant::now()),
+            Some(DoneOutcome::Merged(_))
+        ));
         assert!(lane.next_chunk(2, Instant::now()).is_none());
 
         let mut merged = local;
@@ -210,6 +217,7 @@ mod tests {
         let epoch = Arc::new(LiveEpoch::new(W, H, 2 * N));
         let mut lane = LiveLane::new(Arc::clone(&epoch), true);
         let chunk = lane.next_chunk(1, Instant::now()).expect("first chunk");
+        chunk.start();
         remote_delta(&chunk, 0, 3);
         assert_eq!(lane.chunk_failed(1), Some(ChunkVerdict::Continue));
 
@@ -265,16 +273,39 @@ mod tests {
         ));
     }
 
+    /// A claim as the `(first_sample, samples)` pair, for short assertions.
+    const fn pair(range: SampleRange) -> (u32, u32) {
+        (range.first_sample(), range.samples())
+    }
+
     #[test]
     fn without_an_epoch_local_continues_from_its_own_count() {
-        assert_eq!(local_frame_claim(None, 12, 4), Some((12, 4)));
+        assert_eq!(local_frame_claim(None, 12, 4).map(pair), Some((12, 4)));
+    }
+
+    /// Without an epoch a frame that would run past the last sample index is no claim, not
+    /// a wrapped or clipped range.
+    #[test]
+    fn without_an_epoch_a_range_past_the_last_sample_index_is_no_claim() {
+        assert_eq!(local_frame_claim(None, u32::MAX - 1, 4), None);
+        assert_eq!(
+            local_frame_claim(None, u32::MAX - 4, 4).map(pair),
+            Some((u32::MAX - 4, 4))
+        );
+        assert_eq!(local_frame_claim(None, 12, 0), None);
     }
 
     #[test]
     fn with_an_epoch_local_claims_from_its_cursor_and_stops_at_the_target() {
         let epoch = LiveEpoch::new(1, 1, 5);
-        assert_eq!(local_frame_claim(Some(&epoch), 0, 4), Some((0, 4)));
-        assert_eq!(local_frame_claim(Some(&epoch), 4, 4), Some((4, 1)));
+        assert_eq!(
+            local_frame_claim(Some(&epoch), 0, 4).map(pair),
+            Some((0, 4))
+        );
+        assert_eq!(
+            local_frame_claim(Some(&epoch), 4, 4).map(pair),
+            Some((4, 1))
+        );
         assert_eq!(local_frame_claim(Some(&epoch), 5, 4), None);
     }
 }

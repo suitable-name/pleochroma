@@ -1,3 +1,4 @@
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 // The RI chart dialog (the "RI Chart..." entry of the material card and the command palette, and
 // the traced chip on the Stone tab), mounted from `components/app/global_dialogs.slint` while
 // `RiChartModel.open`. It has Angle Sweep's look (`components/sweep_dialog.slint`): the same card,
@@ -10,8 +11,9 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { RiChartModel } from "../../models/ri_chart.slint";
 import { IconButton } from "../icon_button.slint";
-import { SweepButton } from "../sweep_dialog/sweep_button.slint";
+import { ActionButton } from "../chip_toggle.slint";
 import { RiChartPlot } from "ri_chart_plot.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One "Works in" chip: the material and its RI. The design's own material is outlined in cyan.
 component WorksChip inherits Rectangle {
@@ -38,12 +40,9 @@ component WorksChip inherits Rectangle {
     }
 }
 
-export component RiChartDialog inherits Rectangle {
-    background: Theme.overlay-backdrop;
-
-    TouchArea {
-        clicked => { RiChartModel.open = false; }
-    }
+export component RiChartDialog inherits ModalScope {
+    title: "RI Chart";
+    dismissed => { RiChartModel.open = false; }
 
     card := Rectangle {
         width: min(root.width - 48px, 1000px);
@@ -56,8 +55,7 @@ export component RiChartDialog inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        // Swallows clicks so they never reach the backdrop's TouchArea.
-        TouchArea {}
+        Shield {}
 
         VerticalLayout {
             padding: 16px;
@@ -151,7 +149,7 @@ export component RiChartDialog inherits Rectangle {
                             wrap: word-wrap;
                             accessible-role: AccessibleRole.text;
                             accessible-description: RiChartModel.more_hint;
-                            Tooltip { text: @markdown("\{RiChartModel.more_hint}"); }
+                            Tooltip { TooltipText { text: @markdown("\{RiChartModel.more_hint}"); } }
                         }
                     }
                     if RiChartModel.ready: Text {
@@ -187,15 +185,20 @@ export component RiChartDialog inherits Rectangle {
                     overflow: elide;
                     vertical-alignment: center;
                 }
-                SweepButton {
+                ActionButton {
+                    font_size: 12px;
+                    weight: 700;
+                    min-width: self.natural_width;
                     text: "Queue Material Check Set";
-                    hint: RiChartModel.can_queue_check_set
-                        ? "Queue still renders of this design in its own material, Quartz and Cubic Zirconia, to compare them by eye."
-                        : "Open a design first: the check set renders the open design.";
+                    hint: "Queue still renders of this design in its own material, Quartz and Cubic Zirconia, to compare them by eye.";
+                    reason: "Open a design first: the check set renders the open design.";
                     enabled: RiChartModel.can_queue_check_set;
                     clicked => { RiChartModel.queue_check_set(); }
                 }
-                SweepButton {
+                ActionButton {
+                    font_size: 12px;
+                    weight: 700;
+                    min-width: self.natural_width;
                     text: "Close";
                     hint: "Close the chart. Escape does the same.";
                     clicked => { RiChartModel.open = false; }

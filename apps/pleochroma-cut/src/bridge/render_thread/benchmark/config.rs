@@ -4,7 +4,10 @@ use crate::settings::model::LocalComputeTarget;
 use anyhow::{Context, Result, bail, ensure};
 use pleochroma::renderer::engine::{EngineSpec, RayOptions, RenderEngine};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
+
+#[cfg(test)]
+mod tests;
 
 pub(super) const HELP: &str = "live_render_bench [options]
   --engines ray|path|both          Default ray
@@ -87,11 +90,23 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Parses the process arguments; `None` after `--help`.
+    ///
+    /// # Errors
+    /// Returns an error for a bad option, value or non-Unicode argument.
+    #[cfg(feature = "render-bench")]
     pub fn parse() -> Result<Option<Self>> {
+        Self::parse_from(std::env::args_os().skip(1))
+    }
+
+    /// Parses `args` (without the program name); a path value may be any `OsString`, every other
+    /// argument must be Unicode and a non-Unicode one is an error naming it.
+    pub fn parse_from(args: impl IntoIterator<Item = OsString>) -> Result<Option<Self>> {
         let mut config = Self::default();
-        let mut args = std::env::args().skip(1);
-        let mut ray_aa = 8;
+        let mut args = args.into_iter();
+        let mut ray_aa: u8 = 8;
         while let Some(flag) = args.next() {
+            let flag = argument_text(flag)?;
             if flag == "--help" || flag == "-h" {
                 print!("{HELP}");
                 return Ok(None);
@@ -104,41 +119,11 @@ impl Config {
                 .next()
                 .with_context(|| format!("missing value for {flag}"))?;
             match flag.as_str() {
-                "--engines" => config.engines = parse_engines(&value)?,
-                "--resolutions" => config.resolutions = parse_resolutions(&value)?,
-                "--path-targets" => {
-                    config.path_targets =
-                        value.split(',').map(str::parse).collect::<Result<_, _>>()?;
-                }
-                "--ray-aa" => ray_aa = value.parse()?,
-                "--backend" => config.backend = parse_backend(&value)?,
-                "--denoise" => {
-                    config.denoise = match value.as_str() {
-                        "on" => vec![true],
-                        "off" => vec![false],
-                        "both" => vec![false, true],
-                        _ => bail!("--denoise must be on, off or both"),
-                    };
-                }
-                "--scenarios" => {
-                    ensure!(
-                        ["cold", "warm", "both"].contains(&value.as_str()),
-                        "invalid scenarios"
-                    );
-                    config.scenarios = value;
-                }
-                "--passes" => config.passes = value.parse()?,
-                "--case-seconds" => config.case_seconds = value.parse()?,
-                "--repeats" => config.repeats = value.parse()?,
-                "--seed" => config.seed = value.parse()?,
-                "--cancel-after-ms" => config.cancel_after_ms = Some(value.parse()?),
-                "--material" => config.material = value,
-                "--max-bounces" => config.max_bounces = value.parse()?,
                 "--design-a" => config.design_a = Some(value.into()),
                 "--design-b" => config.design_b = Some(value.into()),
                 "--json" => config.json = value.into(),
                 "--pipeline-cache-dir" => config.pipeline_cache_dir = Some(value.into()),
-                _ => bail!("unknown option {flag}; use --help"),
+                _ => config.apply_text_option(&flag, argument_text(value)?, &mut ray_aa)?,
             }
         }
         ensure!([1, 4, 8, 16].contains(&ray_aa), "--ray-aa must be 1,4,8,16");
@@ -166,6 +151,53 @@ impl Config {
         }
         Ok(Some(config))
     }
+
+    /// Applies one option whose value is text.
+    fn apply_text_option(&mut self, flag: &str, value: String, ray_aa: &mut u8) -> Result<()> {
+        match flag {
+            "--engines" => self.engines = parse_engines(&value)?,
+            "--resolutions" => self.resolutions = parse_resolutions(&value)?,
+            "--path-targets" => {
+                self.path_targets = value.split(',').map(str::parse).collect::<Result<_, _>>()?;
+            }
+            "--ray-aa" => *ray_aa = value.parse()?,
+            "--backend" => self.backend = parse_backend(&value)?,
+            "--denoise" => {
+                self.denoise = match value.as_str() {
+                    "on" => vec![true],
+                    "off" => vec![false],
+                    "both" => vec![false, true],
+                    _ => bail!("--denoise must be on, off or both"),
+                };
+            }
+            "--scenarios" => {
+                ensure!(
+                    ["cold", "warm", "both"].contains(&value.as_str()),
+                    "invalid scenarios"
+                );
+                self.scenarios = value;
+            }
+            "--passes" => self.passes = value.parse()?,
+            "--case-seconds" => self.case_seconds = value.parse()?,
+            "--repeats" => self.repeats = value.parse()?,
+            "--seed" => self.seed = value.parse()?,
+            "--cancel-after-ms" => self.cancel_after_ms = Some(value.parse()?),
+            "--material" => self.material = value,
+            "--max-bounces" => self.max_bounces = value.parse()?,
+            _ => bail!("unknown option {flag}; use --help"),
+        }
+        Ok(())
+    }
+}
+
+/// `argument` as text; a non-Unicode argument is an error that names it.
+fn argument_text(argument: OsString) -> Result<String> {
+    argument.into_string().map_err(|argument| {
+        anyhow::anyhow!(
+            "argument {} is not valid Unicode",
+            argument.to_string_lossy()
+        )
+    })
 }
 
 fn parse_engines(value: &str) -> Result<Vec<EngineSpec>> {

@@ -6,7 +6,6 @@ use super::*;
 /// lands in `unknown`, so a write keeps the pattern.
 #[derive(serde::Deserialize)]
 struct OlderSnapshot {
-    #[expect(dead_code, reason = "read only to prove the known keys still parse")]
     mean_ri: f64,
     #[serde(flatten, default)]
     unknown: toml::Table,
@@ -33,6 +32,8 @@ fn custom_snapshot_pattern_round_trips_and_an_older_build_keeps_it() {
     let document: toml::Table = text.parse().expect("the file is TOML");
     let custom_table = document["material"]["custom"].clone();
     let older: OlderSnapshot = custom_table.try_into().expect("an older build reads it");
+    // The known keys still parse.
+    assert_eq!(older.mean_ri, snapshot.mean_ri);
     assert_eq!(
         older.unknown.get("pattern").and_then(toml::Value::as_str),
         Some(text_of_pattern.as_str())

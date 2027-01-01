@@ -150,8 +150,8 @@
 #   scripts/pgo-bolt-build.sh --experimental --native        # PGO, host-CPU tier, with the experimental features (names end in -experimental)
 #
 # `--experimental` (off by default) builds the experimental features in as well: each
-# selected app's `experimental` Cargo feature (pleochroma-cut: the physical color editor, beam
-# tracing and adaptive sampling; pleochroma-worker: beam tiles and adaptive live passes; with
+# selected app's `experimental` Cargo feature (pleochroma-cut: the physical color editor
+# and adaptive sampling; pleochroma-worker: adaptive live passes; with
 # `--quick` also pleochroma-cli's bundle). The instrumented and the optimised build get the same
 # feature list, so the profile applies as usual. Everything of an experimental build carries
 # the suffix `-experimental` in its combination name: its build and profile directories, its

@@ -5,13 +5,13 @@ use serde::{Deserialize, Serialize};
 /// override and body color).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DesignMaterialOverrides {
-    /// `MaterialSelection::refractive_index_override`: a flat dispersion at this `n_d`.
+    /// `MaterialSelection::refractive_index_override`: the material's curves moved to this `n_d`.
     pub refractive_index_override: Option<f64>,
     /// `MaterialSelection::body_color_override`: an isotropic body color.
     pub body_color_override: Option<[f32; 3]>,
-    /// `MaterialSelection::body_color_bands_override`: the seven-band body colour of the
+    /// `MaterialSelection::body_color_bands_override`: the seven-band body color of the
     /// path-aware L*C*h editor, rows `[centre_nm, width_nm, amplitude_per_mm]`. Empty is
-    /// "no bands" (the triple above colours the stone); non-empty bands win over the triple.
+    /// "no bands" (the triple above colors the stone); non-empty bands win over the triple.
     /// Wire version 12.
     #[serde(default)]
     pub body_color_bands: Vec<[f32; 3]>,

@@ -42,7 +42,7 @@ export component HistoryScreen inherits Rectangle {
                     clicked => { HistoryModel.preview(index); }
                 }
                 Text {
-                    text: HistoryModel.busy ? "Preparing comparison…" : HistoryModel.comparison;
+                    text: HistoryModel.busy ? "Preparing comparison..." : HistoryModel.comparison;
                     wrap: word-wrap;
                     color: Theme.on-surface;
                 }

@@ -7,6 +7,7 @@ use crate::{
         buffers::GpuBiaxialCurves,
         gpu::{
             compute,
+            self_check_error::{InCheck, SelfCheck},
             transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
         },
     },
@@ -109,9 +110,12 @@ fn build_biaxial_curves_cases() -> Vec<(BiaxialCurvesCase, [f32; 3])> {
         let curves = GpuBiaxialCurves::encode(&material);
         for lambda_nm in LAMBDAS_NM {
             // Expected values come from the CPU twin, never hard-coded.
-            let Some(indicatrix) = material.biaxial_indicatrix(lambda_nm) else {
-                continue;
-            };
+            let indicatrix = material.biaxial_indicatrix(lambda_nm).unwrap_or_else(|| {
+                panic!(
+                    "the curves bank material {} has no biaxial indicatrix at {lambda_nm} nm",
+                    material.name
+                )
+            });
             cases.push((
                 BiaxialCurvesCase {
                     has_curves: curves.types[2],
@@ -136,14 +140,18 @@ fn build_biaxial_curves_cases() -> Vec<(BiaxialCurvesCase, [f32; 3])> {
 
 /// Runs the biaxial principal-index check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches,
-/// or if a built-in material the bank is built from no longer exists.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches, or if
+/// a built-in material the bank is built from no longer exists.
 pub fn run_biaxial_curves(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<BiaxialCurvesCase> {
+) -> SelfCheck<UlpCheckResult<BiaxialCurvesCase>> {
     let built = build_biaxial_curves_cases();
     let cases: Vec<BiaxialCurvesCase> = built.iter().map(|(case, _)| *case).collect();
     let total = cases.len();
@@ -180,8 +188,10 @@ pub fn run_biaxial_curves(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 3);
+    )
+    .in_check("eigenmodes_biaxial::curves")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total * 3, "eigenmodes_biaxial::curves")?;
 
     let mut acc = UlpAccumulator::new(
         "GemMaterial::biaxial_indicatrix (per-axis curves)",
@@ -193,5 +203,22 @@ pub fn run_biaxial_curves(
         acc.record(case, "n_beta", expected[1], gpu_out[idx * 3 + 1]);
         acc.record(case, "n_gamma", expected[2], gpu_out[idx * 3 + 2]);
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every material of the bank contributes a case for every wavelength; none
+    /// is skipped silently (the builder panics for a material without an indicatrix).
+    #[test]
+    fn the_curves_bank_holds_a_case_per_material_and_wavelength() {
+        let materials = curve_test_materials();
+        assert!(materials.len() >= 4, "{} materials", materials.len());
+        assert_eq!(
+            build_biaxial_curves_cases().len(),
+            materials.len() * LAMBDAS_NM.len()
+        );
+    }
 }

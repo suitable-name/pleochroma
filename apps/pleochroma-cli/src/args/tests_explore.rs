@@ -5,7 +5,7 @@ use super::{
     types::{BUDGET_NAMES, FAMILY_NAMES, budget_word, family_word},
 };
 use pleochroma::geometry::meet_solver::Block;
-use pleochroma_cut_core::explore::{BudgetPreset, ExploreOptions, MoveFamily};
+use pleochroma_cut_core::explore::{BudgetPreset, ExploreOptions, MoveFamily, Switch};
 use std::{collections::BTreeSet, path::PathBuf};
 
 fn argv(line: &str) -> Vec<String> {
@@ -200,17 +200,21 @@ fn the_block_is_the_pavilion_or_the_crown() {
 #[test]
 fn each_switch_takes_yes_or_no() {
     let all_on = ExploreOptions::default();
-    assert!(all_on.keep_outline && all_on.keep_meet_points && all_on.add_facets);
+    assert!(
+        all_on.switches.is_on(Switch::KeepOutline)
+            && all_on.switches.is_on(Switch::KeepMeetPoints)
+            && all_on.switches.is_on(Switch::AddFacets)
+    );
     let off = explore(
         "explore a.psdd --keep-outline no --keep-meets no --add-facets no \
          --remove-merge no --table-crown no",
     )
     .options;
-    assert!(!off.keep_outline);
-    assert!(!off.keep_meet_points);
-    assert!(!off.add_facets);
-    assert!(!off.remove_or_merge);
-    assert!(!off.change_table_and_crown);
+    assert!(!off.switches.is_on(Switch::KeepOutline));
+    assert!(!off.switches.is_on(Switch::KeepMeetPoints));
+    assert!(!off.switches.is_on(Switch::AddFacets));
+    assert!(!off.switches.is_on(Switch::RemoveOrMerge));
+    assert!(!off.switches.is_on(Switch::ChangeTableAndCrown));
     let on = explore(
         "explore a.psdd --keep-outline yes --keep-meets YES --add-facets on \
          --remove-merge yes --table-crown yes",

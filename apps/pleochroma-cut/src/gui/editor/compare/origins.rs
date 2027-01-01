@@ -1,105 +1,165 @@
 //! Gathering each origin's two sides on the UI thread, and the "is this still what
-//! you compared?" check "Keep after" runs before handing over to the originating
-//! feature's own Apply handler.
+//! you compared?" check "Apply This Candidate" runs before handing over to the
+//! originating feature's own Apply handler.
 
-use super::session::{CompareOrigin, SideInput, resolve_metrics_material, resolve_side_material};
+use super::session::SideInput;
 use crate::{
     MainWindow,
-    bridge::render_thread::RenderContext,
+    bridge::render_thread::{PhysicsColors, RenderContext},
     gui::editor::{
-        callbacks::{self, RetargetCompareInputs, RetargetKeepGuard},
+        callbacks::{self, RetargetCompareInputs},
         optimize_panel::with_panel,
         state::EditorState,
         view::try_build_optimize_preview_design,
     },
 };
-use pleochroma::optics::materials::GemMaterial;
+use pleochroma::optics::{
+    fluorescence::Fluorescence, materials::GemMaterial, raytracer::surface::FacetingMachine,
+};
 use pleochroma_cut_core::{Design, OptimizeOutcome};
-use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering as AtomicOrdering};
+use pleochroma_editor::{
+    ResultBasis,
+    compare_view::{
+        origins::{
+            CURRENT_DESIGN_LABEL, NO_OPTIMIZE_RESULT, OPTIMIZE_RESULT_STALE, Reference,
+            ReferenceOffer, baseline_label, optimize_candidate_label,
+            pick_before,
+        },
+        session::{CompareOrigin, resolve_side_material},
+    },
+    snapshot::NO_BASELINE,
+};
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// What "Keep after" would commit, captured when the window opened -- compared
-/// against the originating feature's CURRENT pending result by
-/// [`guard_still_matches`] before Keep hands over to that feature's own Apply.
-/// Holds data only; nothing here can apply an edit. Boxed payloads: a proposal or
-/// outcome is large next to the empty `Snapshot` variant.
+/// What "Apply This Candidate" would commit, captured when the comparison opened -- compared
+/// against Optimize's CURRENT pending result by [`guard_still_matches`] before Keep
+/// hands over to Optimize's own Apply. Holds data only; nothing here can apply an edit.
+/// Boxed payload: an outcome is large next to the empty `ViewOnly` variant.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum KeepGuard {
-    /// Retarget's held proposal, its generation and its target material.
-    Retarget(Box<RetargetKeepGuard>),
-    /// Optimize's held outcome and the generation it ran against.
+    /// Optimize's held outcome and its basis.
     Optimize {
         /// The pending outcome.
         outcome: Box<OptimizeOutcome>,
-        /// The design generation the search ran against.
-        generation: u64,
+        /// The designs the search describes.
+        basis: ResultBasis,
     },
-    /// A snapshot comparison -- nothing to keep.
-    Snapshot,
-    /// A comparison of saved variants -- nothing to keep.
-    Variants,
+    /// Any other comparison -- nothing to keep.
+    ViewOnly,
 }
 
-/// One side of a variants comparison, handed over by the Variants view.
+/// The material a stored design brings along, when neither the library nor the open document
+/// has it.
+#[derive(Clone)]
+pub(in crate::gui::editor) struct SideMaterial {
+    /// The material, under the name the side's design selects.
+    pub(in crate::gui::editor) gem: GemMaterial,
+    /// The physics color data the viewport would trace it with.
+    pub(in crate::gui::editor) physics_color: Option<Arc<Fluorescence>>,
+}
+
+/// The design of one side of a pair.
+#[derive(Clone)]
+pub(in crate::gui::editor) enum SideDesign {
+    /// The editor's design, read when the comparison opens.
+    Open,
+    /// A design of its own.
+    Fixed(Arc<Design>),
+}
+
+/// One side of a comparison of two designs.
+#[derive(Clone)]
 pub(in crate::gui::editor) struct VariantSide {
     /// The design to show.
-    pub(in crate::gui::editor) design: Design,
+    pub(in crate::gui::editor) design: SideDesign,
     /// The words over its picture.
     pub(in crate::gui::editor) label: String,
+    /// The material the design brings; `None` when the catalogue has it.
+    pub(in crate::gui::editor) material: Option<SideMaterial>,
 }
 
-/// What the Optimize comparison's before side is measured against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum Reference {
-    /// The live design (the default).
-    #[default]
-    Current,
-    /// The original held before the last Retarget Apply.
-    Original,
+impl VariantSide {
+    /// The editor's design as it is when the comparison opens.
+    pub(in crate::gui::editor) fn open_design() -> Self {
+        Self {
+            design: SideDesign::Open,
+            label: CURRENT_DESIGN_LABEL.to_owned(),
+            material: None,
+        }
+    }
+
+    /// A fixed design whose material the catalogue has.
+    pub(in crate::gui::editor) fn fixed(design: Design, label: String) -> Self {
+        Self::fixed_with(design, label, None)
+    }
+
+    /// Whether this side shows the editor's design.
+    pub(super) const fn is_open(&self) -> bool {
+        matches!(self.design, SideDesign::Open)
+    }
+
+    /// A fixed design that brings `material` along.
+    pub(in crate::gui::editor) fn fixed_with(
+        design: Design,
+        label: String,
+        material: Option<SideMaterial>,
+    ) -> Self {
+        Self {
+            design: SideDesign::Fixed(Arc::new(design)),
+            label,
+            material,
+        }
+    }
 }
 
-impl Reference {
-    /// The picker's entry index.
-    pub(super) const fn index(self) -> i32 {
+/// One side of a request: what to solve, or only the words that stand in its place.
+pub(super) enum RequestSide {
+    /// A side with a design.
+    Present(Box<SideInput>),
+    /// A side that does not exist: nothing is solved, measured or drawn for it.
+    Absent {
+        /// The words in its place.
+        label: String,
+    },
+}
+
+impl RequestSide {
+    /// The header and caption label.
+    pub(super) fn label(&self) -> &str {
         match self {
-            Self::Current => 0,
-            Self::Original => 1,
+            Self::Present(input) => &input.label,
+            Self::Absent { label } => label,
         }
     }
 
-    /// The reference a picker index names (anything but 1 is the current design).
-    pub(super) const fn from_index(index: i32) -> Self {
-        if index == 1 {
-            Self::Original
-        } else {
-            Self::Current
+    /// Whether there is no design for this side.
+    pub(super) const fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent { .. })
+    }
+
+    /// What to solve, `None` for an absent side.
+    pub(super) fn into_input(self) -> Option<SideInput> {
+        match self {
+            Self::Present(input) => Some(*input),
+            Self::Absent { .. } => None,
         }
     }
 }
 
-/// The "Compare against" picker's state for one request: which entry is chosen, and the
-/// original's label when the picker is offered at all (`None` hides it).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct ReferenceOffer {
-    /// The chosen entry.
-    pub(super) selected: Reference,
-    /// The held original's label; `Some` only for Optimize with an original held.
-    pub(super) original_label: Option<String>,
-}
-
-/// The picker's entries: always "Current design", plus the original when one is held.
-#[must_use]
-pub(super) fn reference_options(offer: &ReferenceOffer) -> Vec<String> {
-    let mut options = vec!["Current Design".to_string()];
-    if let Some(label) = &offer.original_label {
-        options.push(format!("Original ({label})"));
+/// `design` resolved against `sources`, or only its words when there is none.
+pub(super) fn request_side(
+    design: Option<Design>,
+    label: String,
+    sources: &SideSources,
+) -> RequestSide {
+    match design {
+        Some(design) => RequestSide::Present(Box::new(side(design, label, sources))),
+        None => RequestSide::Absent { label },
     }
-    options
 }
 
 /// Everything `super::wiring::open_session` needs to open a session.
 pub(super) struct OpenRequest {
-    /// Retarget's Shift check did not deliver preview geometry. Never show a substitute.
-    pub(super) before_unavailable: bool,
     /// The "Compare against" picker (hidden for every origin but Optimize).
     pub(super) reference: ReferenceOffer,
     /// Which feature asked.
@@ -107,51 +167,67 @@ pub(super) struct OpenRequest {
     /// What Keep would commit.
     pub(super) guard: KeepGuard,
     /// The "before" side.
-    pub(super) before: SideInput,
+    pub(super) before: RequestSide,
     /// The "after" side.
-    pub(super) after: SideInput,
+    pub(super) after: RequestSide,
 }
 
-/// The custom-catalogue materials the live viewport resolves against.
-fn custom_materials(render_ctx: &Arc<Mutex<RenderContext>>) -> (Vec<GemMaterial>, Vec<String>) {
+/// What the live viewport resolves a side's material and finish against.
+pub(super) struct SideSources {
+    /// The custom catalogue.
+    pub(super) custom: Arc<Vec<GemMaterial>>,
+    /// The catalogue's physics color data.
+    pub(super) physics_colors: PhysicsColors,
+    /// The user's faceting machine.
+    pub(super) machine: FacetingMachine,
+}
+
+/// The catalogue, its physics color data and the user's machine as the viewport holds them.
+/// Shares the lists; nothing is copied under the lock.
+pub(super) fn side_sources(render_ctx: &Arc<Mutex<RenderContext>>) -> SideSources {
     let ctx = render_ctx.lock().unwrap_or_else(PoisonError::into_inner);
-    let fluorescent = ctx
-        .custom_material_fluorescence
-        .iter()
-        .filter(|(name, glow)| {
-            !glow.is_empty()
-                && ctx
-                    .custom_material_physics
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(name))
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    (ctx.custom_materials.as_ref().clone(), fluorescent)
+    SideSources {
+        custom: Arc::clone(&ctx.custom_materials),
+        physics_colors: ctx.physics_colors(),
+        machine: ctx.faceting_machine,
+    }
 }
 
-/// One side's inputs, its traced material resolved against `custom`.
-fn side(
-    design: Design,
-    label: String,
-    custom: &[GemMaterial],
-    fluorescent: &[String],
-) -> SideInput {
-    let material = resolve_side_material(&design, custom);
-    let metrics_material = resolve_metrics_material(&design, custom);
-    let ray_fluorescent = !design.material.has_body_color_override()
-        && design.material.body_color_bands_override.is_none()
-        && material.as_ref().is_ok_and(|m| {
-            fluorescent
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&m.name))
-        });
+/// One side's inputs, its traced material resolved against `sources`. The physics color data is
+/// the one the viewport would trace that material with.
+pub(super) fn side(design: Design, label: String, sources: &SideSources) -> SideInput {
+    let material = resolve_side_material(&design, &sources.custom);
+    let physics_color = material
+        .as_ref()
+        .ok()
+        .and_then(|material| sources.physics_colors.of(material.name()));
     SideInput {
-        ray_fluorescent,
+        physics_color,
+        machine: sources.machine,
         design,
         label,
         material,
-        metrics_material,
+    }
+}
+
+/// [`side`] for a variants side: a design that brings a material is resolved against that
+/// material alone, one without against the catalogue.
+fn pair_side(
+    design: Design,
+    label: String,
+    material: Option<SideMaterial>,
+    sources: &SideSources,
+) -> SideInput {
+    let Some(own) = material else {
+        return side(design, label, sources);
+    };
+    let material = resolve_side_material(&design, std::slice::from_ref(&own.gem));
+    SideInput {
+        physics_color: own.physics_color,
+        machine: sources.machine,
+        design,
+        label,
+        material,
     }
 }
 
@@ -167,62 +243,18 @@ pub(super) fn retarget_request(
     render_ctx: &Arc<Mutex<RenderContext>>,
 ) -> Result<OpenRequest, String> {
     let inputs: RetargetCompareInputs = callbacks::retarget_compare_inputs(ui, st, render_ctx)?;
-    let (custom, fluorescent) = custom_materials(render_ctx);
-    let mut before = inputs.current;
-    let candidate = inputs.candidate.unwrap_or_else(|| {
-        let mut placeholder = before.clone();
-        placeholder.tiers.clear();
-        placeholder
-    });
-    if inputs.before_unavailable {
-        // Missing sides carry no geometry, so an original-design substitute can never
-        // accidentally be traced, measured, or shown as a Shift result.
-        before.tiers.clear();
-    }
+    let sources = side_sources(render_ctx);
     Ok(OpenRequest {
-        before_unavailable: inputs.before_unavailable,
         reference: ReferenceOffer::default(),
         origin: CompareOrigin::Retarget,
-        guard: inputs.guard.map_or(KeepGuard::Snapshot, |guard| {
-            KeepGuard::Retarget(Box::new(guard))
-        }),
-        before: side(before, inputs.before_label, &custom, &fluorescent),
-        after: side(candidate, inputs.after_label, &custom, &fluorescent),
+        guard: KeepGuard::ViewOnly,
+        before: request_side(inputs.before, inputs.before_label, &sources),
+        after: request_side(inputs.candidate, inputs.after_label, &sources),
     })
 }
 
-/// The before side's design and words, and the picker state: the live design for
-/// [`Reference::Current`], the held original for [`Reference::Original`] -- which falls
-/// back to the live design when no original is held (`original` is `None`). The picker is
-/// offered iff an original is held.
-pub(super) fn pick_before(
-    current: &Design,
-    original: Option<(Design, String)>,
-    wanted: Reference,
-) -> (Design, String, ReferenceOffer) {
-    original.map_or_else(
-        || {
-            (
-                current.clone(),
-                "Current Design".to_string(),
-                ReferenceOffer::default(),
-            )
-        },
-        |(design, label)| {
-            let offer = ReferenceOffer {
-                selected: wanted,
-                original_label: Some(label.clone()),
-            };
-            match wanted {
-                Reference::Original => (design, format!("Original \"{label}\""), offer),
-                Reference::Current => (current.clone(), "Current Design".to_string(), offer),
-            }
-        },
-    )
-}
-
 /// Optimize: before = the live design (or, when picked and held, the original kept by the
-/// last Retarget Apply), after = `build_optimize_preview_design` of the held outcome --
+/// last Retarget Apply), after = `try_build_optimize_preview_design` of the held outcome --
 /// the same candidate the Optimize tab's own Preview shows.
 ///
 /// # Errors
@@ -239,36 +271,31 @@ pub(super) fn optimize_request(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    let (outcome, generation) =
-        pending.ok_or_else(|| "No Optimize result to compare yet.".to_string())?;
-    if generation != st.generation.load(AtomicOrdering::Relaxed) {
-        return Err("The design changed since Optimize ran -- re-run Optimize first.".to_string());
+    let (outcome, basis) = pending.ok_or_else(|| NO_OPTIMIZE_RESULT.to_string())?;
+    if !basis.describes(&st.current_design_id()) {
+        return Err(OPTIMIZE_RESULT_STALE.to_string());
     }
     let candidate = try_build_optimize_preview_design(&st.design, &outcome)?;
-    let (custom, fluorescent) = custom_materials(render_ctx);
+    let sources = side_sources(render_ctx);
     let (before_design, before_label, offer) =
         pick_before(&st.design, callbacks::original_for_compare(), reference);
     // A free run judges each candidate's look; the caption says how this one fared.
-    let after_label = with_panel(|panel| {
+    let look = with_panel(|panel| {
         panel
             .run
             .as_ref()
             .and_then(|run| run.look_label_for(&outcome))
-    })
-    .map_or_else(
-        || "Optimize Candidate".to_string(),
-        |look| format!("Optimize Candidate \u{b7} {look}"),
-    );
+    });
+    let after_label = optimize_candidate_label(look.as_deref());
     Ok(OpenRequest {
-        before_unavailable: false,
         reference: offer,
         origin: CompareOrigin::Optimize,
         guard: KeepGuard::Optimize {
             outcome: Box::new(outcome),
-            generation,
+            basis,
         },
-        before: side(before_design, before_label, &custom, &fluorescent),
-        after: side(candidate, after_label, &custom, &fluorescent),
+        before: RequestSide::Present(Box::new(side(before_design, before_label, &sources))),
+        after: RequestSide::Present(Box::new(side(candidate, after_label, &sources))),
     })
 }
 
@@ -281,75 +308,73 @@ pub(super) fn snapshot_request(
     st: &EditorState,
     render_ctx: &Arc<Mutex<RenderContext>>,
 ) -> Result<OpenRequest, String> {
-    let (snapshot, label) = callbacks::snapshot_for_compare()
-        .ok_or_else(|| "No Baseline set yet -- use Set Baseline first.".to_string())?;
-    let (custom, fluorescent) = custom_materials(render_ctx);
+    let (snapshot, label) =
+        callbacks::snapshot_for_compare().ok_or_else(|| NO_BASELINE.to_string())?;
+    let sources = side_sources(render_ctx);
     Ok(OpenRequest {
-        before_unavailable: false,
         reference: ReferenceOffer::default(),
         origin: CompareOrigin::Snapshot,
-        guard: KeepGuard::Snapshot,
-        before: side(
-            snapshot,
-            format!("Baseline \"{label}\""),
-            &custom,
-            &fluorescent,
-        ),
-        after: side(
+        guard: KeepGuard::ViewOnly,
+        before: RequestSide::Present(Box::new(side(snapshot, baseline_label(&label), &sources))),
+        after: RequestSide::Present(Box::new(side(
             st.design.clone(),
-            "Current Design".to_string(),
-            &custom,
-            &fluorescent,
-        ),
+            CURRENT_DESIGN_LABEL.to_string(),
+            &sources,
+        ))),
     })
 }
 
-/// Variants: `first` on the before side and `second` on the after side. View only.
+/// Variants: the first of `sides` before, the second after; an open side is the design of
+/// `st`. View only.
 pub(super) fn variants_request(
+    st: &EditorState,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    first: VariantSide,
-    second: VariantSide,
+    sides: &[VariantSide; 2],
 ) -> OpenRequest {
-    let (custom, fluorescent) = custom_materials(render_ctx);
+    let sources = side_sources(render_ctx);
+    let input = |part: &VariantSide| {
+        let design = match &part.design {
+            SideDesign::Open => st.design.clone(),
+            SideDesign::Fixed(design) => Design::clone(design),
+        };
+        RequestSide::Present(Box::new(pair_side(
+            design,
+            part.label.clone(),
+            part.material.clone(),
+            &sources,
+        )))
+    };
+    let [first, second] = sides;
     OpenRequest {
-        before_unavailable: false,
         reference: ReferenceOffer::default(),
         origin: CompareOrigin::Variants,
-        guard: KeepGuard::Variants,
-        before: side(first.design, first.label, &custom, &fluorescent),
-        after: side(second.design, second.label, &custom, &fluorescent),
+        guard: KeepGuard::ViewOnly,
+        before: input(first),
+        after: input(second),
     }
 }
 
-/// Whether the originating feature's Apply would still commit exactly what the
-/// window compared -- `false` once the proposal/outcome was rebuilt, consumed,
-/// dropped or went stale while the window was open (and always for a snapshot).
+/// Whether Optimize's Apply would still commit exactly what was compared -- `false` once
+/// the outcome was rebuilt, consumed, dropped or went stale while the comparison was open
+/// (and always for a view-only one).
 #[must_use]
-pub(super) fn guard_still_matches(
-    guard: &KeepGuard,
-    ui: &MainWindow,
-    st: &EditorState,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-) -> bool {
+pub(super) fn guard_still_matches(guard: &KeepGuard, st: &EditorState) -> bool {
     match guard {
-        KeepGuard::Retarget(expected) => {
-            callbacks::current_retarget_guard(ui, st, render_ctx).as_ref() == Some(&**expected)
-        }
         KeepGuard::Optimize {
             outcome,
-            generation,
+            basis,
         } => {
             let pending = st
                 .pending_optimize
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            pending.is_some_and(|(held, held_generation)| {
-                held == **outcome
-                    && held_generation == *generation
-                    && held_generation == st.generation.load(AtomicOrdering::Relaxed)
-            })
+            let now = st.current_design_id();
+            basis.describes(&now)
+                && pending
+                    .as_ref()
+                    .is_some_and(|(held, pending_basis)| **outcome == *held && pending_basis.describes(&now))
         }
-        KeepGuard::Snapshot | KeepGuard::Variants => false,
+        KeepGuard::ViewOnly => false,
     }
 }

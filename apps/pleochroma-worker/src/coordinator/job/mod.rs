@@ -14,16 +14,20 @@
 //! # Small pictures
 //!
 //! A `Batch` request that is little work -- its estimated render time on the fastest
-//! eligible joined worker is under [`JobConfig::whole_image_secs`] (from the rate book),
-//! or, with no rate measured yet, its `pixels * samples` is at most
+//! eligible joined worker is under [`JobConfig::whole_image_secs`] (from that computer's
+//! whole throughput in the load book, else one connection's rate from the rate book), or,
+//! with no rate measured yet, its `pixels * samples` is at most
 //! [`JobConfig::whole_image_pixel_samples`] -- is a **whole-image** job: one lane renders
-//! the whole picture (one chunk once that lane's rate is known) on the fastest idle joined
-//! worker, or on the own lane while none is idle. Splitting a picture that takes
-//! milliseconds would only wait for the slowest lane. Such jobs do not queue in the
+//! the whole picture (one chunk once that lane's rate is known). Splitting a picture that
+//! takes milliseconds would only wait for the slowest lane. The picture goes where it is
+//! expected to be done first (`load::decide`): an idle joined connection, the own lane
+//! (whose pictures share its GPU), or a busy joined computer it then waits for, behind the
+//! pictures that have waited longer. While a speed that choice weighs is not measured yet,
+//! the fastest idle joined worker takes it, else the own lane. Such jobs do not queue in the
 //! viewer's FIFO: one viewer runs up to [`JobConfig::jobs_per_viewer`] of them at once (a
 //! GUI batch keeps several pictures in flight on separate connections), each on its own
 //! worker connection, bounded by the memory budget. The request's log line says
-//! `whole_image` and the lanes it ran on.
+//! `whole_image`, the number of lanes it ran on and on which machines (`on`).
 //!
 //! # What the viewer receives from a job
 //!
@@ -53,15 +57,30 @@
 //! (`--max-job-memory-mib`, default 2 GiB) and are refused past it: the job's own
 //! frame buffers ([`limits::FRAME_BUFFERS_PER_JOB`]), the viewer contribution's and the
 //! HDR map's bytes when it has them, and [`limits::FRAME_BUFFERS_PER_LANE`] frame
-//! buffers for every lane. The lane part is charged once the lanes are checked out; a
-//! job whose lanes do not all fit runs on as many as do and is refused only when not
-//! even one fits (a maximum-size 8K job needs about 2.6 GiB with one lane, so it needs
-//! a raised `--max-job-memory-mib`). Throughput jobs
-//! (`Batch` + `FinalOnly`, and every `FinalImageRequest`) that are not whole-image wait in
-//! their viewer's FIFO: one active job per viewer certificate; whole-image jobs count
-//! against [`JobConfig::jobs_per_viewer`] instead. Interactive requests are exempt (they
-//! are superseded by the next one within a second); so are direct own-lane requests, which
-//! behave exactly like a plain worker's.
+//! buffers for every lane, and the job's own allowance of chunks parked ahead of the merge
+//! frontier ([`limits::parked_bytes`]: one frame per lane plus one). The lane part is charged
+//! once the lanes are checked out; a job whose lanes do not all fit runs on as many as do and
+//! is refused only when not even one fits (a maximum-size 8K job needs about 3.7 GiB with one
+//! lane, so it needs a raised `--max-job-memory-mib`). A job whose frontier chunk stalls
+//! parks only up to its own allowance and then holds its lanes back; it never takes memory
+//! other jobs were promised.
+//!
+//! The per-viewer limit follows what a job takes, not its transfer mode. A job that takes
+//! joined workers and is not a live view (`Batch` with any transfer mode, and every
+//! `FinalImageRequest`) waits in its viewer's FIFO: one active job per viewer certificate;
+//! whole-image jobs count against [`JobConfig::jobs_per_viewer`] instead. A live view
+//! (`Interactive`) that takes workers is not queued: the newest request of a viewer wins and
+//! the coordinator itself ends the older ones ([`supersede`]), whether or not the client
+//! cancels them. Direct own-lane requests are exempt: they behave exactly like a plain
+//! worker's.
+//!
+//! # Waiting for a worker
+//!
+//! A request that finds every worker connection busy waits for its turn; it does not fail
+//! ([`waiting`]). The requests wait in one first-come-first-served queue, the viewer is
+//! heartbeated with `PROGRESS` meanwhile, and a request fails only when no joined worker
+//! can take it at all or it is cancelled. A running job's late-lane feed leaves an idle
+//! connection to a waiting request that could use it.
 //!
 //! # HDR scenes
 //!
@@ -77,7 +96,7 @@
 //! connection, so a GUI export's successive one-shot connections (a fresh `ViewerSession`
 //! per chunk, see `crate::serve::connection::worker`) keep the calibrated rate of each
 //! joined worker instead of re-probing it on every chunk. Keyed by [`WorkerIdentity`] (a
-//! worker's certificate label when it has one, else its ephemeral registration id), so
+//! worker's certificate fingerprint when it has one, else its ephemeral registration id), so
 //! the rate also survives that worker's own reconnects.
 //!
 //! `pleochroma_dispatch::pool::epoch::Epoch::want` sizes each lane's next chunk with
@@ -88,42 +107,87 @@
 //! lane (the coordinator's own GPU, for example) from claiming an oversized last slice
 //! and leaving a fast joined worker idle in `Epoch::claim` for that whole chunk.
 
+mod acquire;
+#[cfg(test)]
+mod admission_bytes_tests;
+mod batches;
+mod config;
+mod errors;
+mod final_image;
+mod finish;
+#[cfg(test)]
+mod lane_books_tests;
+#[cfg(test)]
+mod lane_end_tests;
 mod late;
 mod limits;
+mod load;
+#[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
+mod own_lane_tests;
+mod own_slot;
+mod place;
 mod plan;
 mod producer;
+mod rates;
 mod served;
+#[cfg(test)]
+mod share_refusal_tests;
+#[cfg(test)]
+mod stream_tests;
+mod supersede;
+#[cfg(test)]
+mod viewer_share_tests;
+mod waiting;
+#[cfg(test)]
+mod waiting_tests;
+#[cfg(test)]
+mod whole_image_tests;
+#[cfg(test)]
+mod wiring_tests;
 
-pub use limits::job_bytes;
+pub use config::JobConfig;
+#[cfg(test)]
+use final_image::final_image_preview_config;
+pub use final_image::serve_final_image;
 use limits::{MemoryBudget, ViewerQueues};
+pub use limits::{job_bytes, lane_bytes, parked_bytes};
+pub(in crate::coordinator) use load::{LoadBook, Ticket};
+pub use own_slot::{OwnLaneSlot, OwnLaneState};
 pub use plan::InteractivePin;
 use plan::{Ask, JobPlan, Route, WorkerPick};
+#[cfg(test)]
+pub use rates::WorkerIdentity;
+pub use rates::{LaneKey, RateBook};
+pub(in crate::coordinator) use served::machines_text;
+use supersede::Supersession;
+use waiting::WaitQueue;
 
-use super::{LaneTimeouts, Registry, WorkerInfo};
+use super::{Registry, Router};
 use crate::{
     assets::{AssetCache, HeldAsset},
     cli::ComputeMode,
-    stream_emit::{self, Output, StreamOutcome, StreamSpec, TimeoutRead, TimeoutWrite},
+    stream_emit::{
+        self, FinalEncoder, Output, StreamOutcome, StreamSpec, TimeoutRead, TimeoutWrite, Tonemap,
+    },
     validate,
 };
 use pleochroma::renderer::gpu_backend::GpuBackend;
-use pleochroma_dispatch::{ChunkPolicy, PoolConfig, SampleRange};
+use pleochroma_dispatch::SampleRange;
 use pleochroma_net::messages::{
-    ErrorMsg, FinalImageRequest, NetError, PayloadEncoding, PreviewConfig, RenderCapability,
-    RenderRequest, RequestIntent, StreamConfig, StreamEvent, TransferMode, adaptive::PeerLink,
-    error_codes,
+    ErrorMsg, NetError, PayloadEncoding, RenderCapability, RenderRequest, StreamEvent,
+    adaptive::PeerLink, error_codes,
 };
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     io::{Read, Write},
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU32, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
 /// The coordinator's own render lane (`serve --render`).
+#[derive(Clone)]
 pub struct OwnLaneSetup {
     /// The process's GPU backend (disabled for `--only-cpu`).
     pub gpu: Arc<GpuBackend>,
@@ -133,156 +197,36 @@ pub struct OwnLaneSetup {
     pub compute_mode: ComputeMode,
 }
 
-/// Scheduling knobs of coordinator jobs.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct JobConfig {
-    /// Throughput jobs: `ChunkPolicy::EXPORT` sizing with a coordinator failure schedule
-    /// (see [`Self::default`]).
-    pub batch: PoolConfig,
-    /// Interactive/progressive jobs: `PoolConfig::INTERACTIVE`.
-    pub interactive: PoolConfig,
-    /// How long a job with no own lane waits for an idle worker before failing.
-    pub lane_wait: Duration,
-    /// Joined lanes' liveness deadlines.
-    pub lane: LaneTimeouts,
-    /// How long a `FinalImageRequest`'s reserved viewer range waits for its
-    /// `CONTRIBUTION` once the server's own lanes finish, before the coordinator
-    /// renders that range itself (see `stream_emit::ContributionSlot::await_until`).
-    /// The wait starts only once the server side is done and is extended while an
-    /// upload is in flight, so it only has to absorb the viewer's rate-estimate error.
-    pub contribution_wait: Duration,
-    /// A `Batch` request whose estimated render time on the fastest eligible joined worker
-    /// is below this many seconds is rendered whole, as one chunk on one lane (see the
-    /// module doc comment). `0` never holds. Default
-    /// [`crate::cli::DEFAULT_WHOLE_IMAGE_SECS`].
-    pub whole_image_secs: f64,
-    /// The same decision while no eligible joined worker has a measured rate: whole when
-    /// `width * height * samples` is at most this. Default
-    /// [`crate::cli::DEFAULT_WHOLE_IMAGE_PIXEL_SAMPLES`].
-    pub whole_image_pixel_samples: u64,
-    /// The most whole-image jobs one viewer has running at once (at least 1). Default
-    /// [`crate::cli::DEFAULT_JOBS_PER_VIEWER`].
-    pub jobs_per_viewer: u32,
-}
-
-impl Default for JobConfig {
-    /// `batch` keeps the export's chunk sizing but not its 15-120 s backoff: a joined
-    /// lane re-checks out any idle worker per attempt (and a dropped worker reconnects by
-    /// itself), so a short 1-8 s schedule retiring after 4 failures in a row is enough --
-    /// and a job whose workers are all gone ends with `ALL_WORKERS_LOST` within seconds
-    /// instead of minutes.
-    fn default() -> Self {
-        Self {
-            batch: PoolConfig {
-                policy: ChunkPolicy::EXPORT,
-                pause_after_failures: 1,
-                retire_after_failures: 4,
-                backoff_initial: Duration::from_secs(1),
-                backoff_max: Duration::from_secs(8),
-            },
-            interactive: PoolConfig::INTERACTIVE,
-            lane_wait: Duration::from_secs(30),
-            lane: LaneTimeouts::default(),
-            contribution_wait: stream_emit::DEFAULT_CONTRIBUTION_WAIT,
-            whole_image_secs: crate::cli::DEFAULT_WHOLE_IMAGE_SECS,
-            whole_image_pixel_samples: crate::cli::DEFAULT_WHOLE_IMAGE_PIXEL_SAMPLES,
-            jobs_per_viewer: crate::cli::DEFAULT_JOBS_PER_VIEWER,
-        }
-    }
-}
-
-/// Which lane a rate belongs to.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum LaneKey {
-    /// The own lane.
-    Own,
-    /// A joined worker, by [`WorkerIdentity`].
-    Worker(WorkerIdentity),
-}
-
-impl LaneKey {
-    /// The lane key for a joined worker.
-    ///
-    /// Its certificate label when it has one (the identity that survives reconnects, see
-    /// [`WorkerInfo::label`]), else its ephemeral per-registration id, which lets one connection's
-    /// rate converge but starts over on reconnect.
-    #[must_use]
-    pub fn for_worker(info: &WorkerInfo) -> Self {
-        Self::Worker(
-            info.label
-                .clone()
-                .map_or(WorkerIdentity::Id(info.worker_id), WorkerIdentity::Label),
-        )
-    }
-}
-
-/// A joined worker's identity for [`LaneKey::Worker`]. See [`LaneKey::for_worker`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum WorkerIdentity {
-    /// The worker certificate's label: stable across `join --slots K` and reconnects.
-    Label(String),
-    /// The coordinator-assigned per-registration id: the fallback without a label.
-    Id(u32),
-}
-
-/// Measured lane rates, shared coordinator-wide across every viewer connection.
-///
-/// Kept in [`Coordinator::rates`] so a live view's chunk sizing converges and a GUI
-/// export's successive one-shot connections reuse calibration instead of re-probing.
-///
-/// A `BTreeMap`, not a hash map, purely to keep iteration/debug output deterministic;
-/// lookups are by exact key equality either way.
-///
-/// Stored in PIXEL-samples per second (`rate * pixels`), not plain samples per second
-/// -- a lane's throughput is roughly proportional to the image's pixel count (more
-/// pixels, more rays per sample), so a rate measured on one request's resolution (a
-/// live-view preview, say) read back as-is for a very differently sized later request
-/// (a full batch export) would size that request's chunks from a wildly wrong figure.
-/// Normalising by pixel count at the edges ([`Self::get`]/[`Self::set`]) keeps
-/// the estimate comparable across resolutions.
-#[derive(Debug, Default)]
-pub struct RateBook {
-    rates: BTreeMap<LaneKey, f64>,
-}
-
-impl RateBook {
-    /// The measured rate of `key` for an image of `pixels` pixels, if any: the stored
-    /// pixel-samples/sec figure divided back down to plain samples/sec at this size.
-    #[must_use]
-    pub fn get(&self, key: &LaneKey, pixels: u32) -> Option<f64> {
-        self.rates
-            .get(key)
-            .map(|&pixel_rate| pixel_rate / f64::from(pixels.max(1)))
-    }
-
-    /// The measured rate of joined worker `info` for an image of `pixels` pixels, if
-    /// any.
-    #[must_use]
-    pub fn worker(&self, info: &WorkerInfo, pixels: u32) -> Option<f64> {
-        self.get(&LaneKey::for_worker(info), pixels)
-    }
-
-    /// Records `rate` samples/sec measured on an image of `pixels` pixels for `key`.
-    pub fn set(&mut self, key: LaneKey, pixels: u32, rate: f64) {
-        self.rates.insert(key, rate * f64::from(pixels.max(1)));
-    }
-}
-
 /// The process-wide coordinator state every viewer connection shares.
 pub struct Coordinator {
     registry: Option<Arc<Registry>>,
-    own: Option<OwnLaneSetup>,
+    /// The own lane, switchable while the coordinator runs (see [`OwnLaneSlot`]); shared with
+    /// the batch router.
+    own: Arc<OwnLaneSlot>,
     interactive_workers: u32,
     /// `--pin-interactive-worker` (advanced), see [`InteractivePin`].
     interactive_pin: Option<InteractivePin>,
     budget: MemoryBudget,
     queues: ViewerQueues,
+    /// The requests that have no lane yet and wait for a worker, first come first served.
+    waiting: WaitQueue,
+    /// Which live-view job of each viewer is the newest (the older ones are ended).
+    supersession: Supersession,
     config: Mutex<JobConfig>,
+    /// The 8-bit conversion of every `FINAL_IMAGE` this coordinator writes: [`Tonemap`], the GUI
+    /// export's own, unless a test holds it (see `Self::set_final_encoder`).
+    final_encoder: Mutex<Arc<dyn FinalEncoder>>,
     /// The HDR asset cache every job's map is held through.
     assets: Option<Arc<AssetCache>>,
     /// Every joined worker's (and the own lane's) measured rate, shared by every
     /// viewer connection this process serves -- see [`Self::rates`].
     rates: Arc<Mutex<RateBook>>,
+    /// The whole-image pictures each machine holds and its measured whole throughput (see
+    /// [`load`]).
+    load: Arc<LoadBook>,
+    /// The batch router, when viewers' preview batches are routed over every machine (see
+    /// [`Self::with_batches`]).
+    batches: Option<Arc<Router>>,
 }
 
 impl Coordinator {
@@ -300,14 +244,19 @@ impl Coordinator {
     ) -> Self {
         Self {
             registry,
-            own,
+            own: Arc::new(OwnLaneSlot::new(own)),
             interactive_workers,
             interactive_pin: None,
             budget: MemoryBudget::new(max_job_bytes),
             queues: ViewerQueues::default(),
+            waiting: WaitQueue::default(),
+            supersession: Supersession::default(),
             config: Mutex::new(JobConfig::default()),
+            final_encoder: Mutex::new(Arc::new(Tonemap)),
             assets: None,
             rates: Arc::new(Mutex::new(RateBook::default())),
+            load: Arc::new(LoadBook::default()),
+            batches: None,
         }
     }
 
@@ -366,12 +315,38 @@ impl Coordinator {
     /// The current job scheduling knobs.
     #[must_use]
     pub fn job_config(&self) -> JobConfig {
-        *self.config.lock().unwrap_or_else(PoisonError::into_inner)
+        *crate::blocks::lock::lock(&self.config)
     }
 
     /// Replaces the job scheduling knobs for jobs started from now on.
     pub fn set_job_config(&self, config: JobConfig) {
-        *self.config.lock().unwrap_or_else(PoisonError::into_inner) = config;
+        *crate::blocks::lock::lock(&self.config) = config;
+    }
+
+    /// Changes the job scheduling knobs in one step: `edit` runs on a copy of the knobs under
+    /// the lock, so two changes at once cannot lose each other's fields. Returns whether
+    /// anything changed; an edit that leaves the knobs as they were stores nothing.
+    pub fn update_job_config(&self, edit: impl FnOnce(&mut JobConfig)) -> bool {
+        let mut config = crate::blocks::lock::lock(&self.config);
+        let mut next = *config;
+        edit(&mut next);
+        if next == *config {
+            return false;
+        }
+        *config = next;
+        true
+    }
+
+    /// The conversion a job's `FINAL_IMAGE` goes through.
+    fn final_encoder(&self) -> Arc<dyn FinalEncoder> {
+        Arc::clone(&crate::blocks::lock::lock(&self.final_encoder))
+    }
+
+    /// Replaces the conversion of the `FINAL_IMAGE`s written from now on, so a test can hold it at
+    /// a known point.
+    #[cfg(test)]
+    pub fn set_final_encoder(&self, encoder: Arc<dyn FinalEncoder>) {
+        *crate::blocks::lock::lock(&self.final_encoder) = encoder;
     }
 
     /// The joined-worker registry, if the worker port is open.
@@ -380,10 +355,43 @@ impl Coordinator {
         self.registry.as_ref()
     }
 
-    /// The own lane, with `--render`.
+    /// The own lane as it is now: `Some` while this computer renders with its own lane.
+    ///
+    /// A copy: the lane can be switched while the coordinator runs ([`Self::own_slot`]), so
+    /// each user asks when it needs the lane and keeps what it got.
     #[must_use]
-    pub const fn own(&self) -> Option<&OwnLaneSetup> {
-        self.own.as_ref()
+    pub fn own(&self) -> Option<OwnLaneSetup> {
+        self.own.current()
+    }
+
+    /// The own lane's live setting, for the one place that switches it and for the status.
+    #[must_use]
+    pub const fn own_slot(&self) -> &Arc<OwnLaneSlot> {
+        &self.own
+    }
+
+    /// Makes the own lane one that can be switched on later although it is off now: the batch
+    /// router is made for it, and `idle` is what the lane comes back as.
+    #[must_use]
+    pub fn with_switchable_own_lane(self, idle: OwnLaneSetup) -> Self {
+        self.own.make_switchable(idle);
+        self
+    }
+
+    /// Jobs queued for or holding a viewer's FIFO turn, over every viewer (a test waits on it to
+    /// know a request is parked in its viewer's queue).
+    #[cfg(test)]
+    #[must_use]
+    pub fn queued_jobs(&self) -> usize {
+        self.queues.queued_total()
+    }
+
+    /// Requests parked in the coordinator's first-come-first-served wait for an idle worker (a
+    /// test waits on it to know a request is parked in `acquire_lanes`).
+    #[cfg(test)]
+    #[must_use]
+    pub fn jobs_waiting_for_workers(&self) -> usize {
+        self.waiting.len()
     }
 
     /// The in-flight job memory budget.
@@ -400,6 +408,30 @@ impl Coordinator {
     #[must_use]
     pub const fn rates(&self) -> &Arc<Mutex<RateBook>> {
         &self.rates
+    }
+
+    /// The process-wide load book: the whole-image pictures each machine holds.
+    const fn load(&self) -> &Arc<LoadBook> {
+        &self.load
+    }
+
+    /// Drops what the rate and load books keep for workers that are no longer registered:
+    /// the rates of workers keyed by their per-registration id and the idle machines of
+    /// joined workers. A coordinator without certificates, with workers that
+    /// reconnect often, would otherwise grow both for the life of the process. Called
+    /// when a job starts, so no job scans the books of a registry it did not look at.
+    /// Returns how many entries went.
+    pub fn forget_departed_workers(&self) -> usize {
+        let Some(registry) = &self.registry else {
+            return 0;
+        };
+        let registered: BTreeSet<LaneKey> = registry
+            .workers()
+            .iter()
+            .map(|(info, _)| LaneKey::for_worker(info))
+            .collect();
+        let rates = crate::blocks::lock::lock(&self.rates).forget_departed(&registered);
+        rates + self.load.forget_departed(&registered)
     }
 }
 
@@ -419,8 +451,12 @@ pub struct ViewerSession {
     pub advertised: Option<RenderCapability>,
     /// The own lane's capability, if any (for re-advertising).
     pub own_capability: Option<RenderCapability>,
-    /// The coordinator's process-wide lane rate book (see [`Coordinator::rates`]).
-    pub rates: Arc<Mutex<RateBook>>,
+    /// The own lane's generation when `own_capability` was read (`None`: not known); a later
+    /// generation means the lane changed and the viewer is told.
+    pub own_generation: Option<u64>,
+    /// The time bounds of this connection (the listener's): the streaming write bound of its
+    /// renders and the standing write bound put back after a request.
+    pub timeouts: crate::serve::ConnectionTimeouts,
 }
 
 /// Writes `error` as a stream `ERROR`.
@@ -429,19 +465,33 @@ fn write_error<S: Write>(stream: &mut S, error: ErrorMsg) -> Result<(), NetError
     pleochroma_net::messages::write_stream_event(stream, &StreamEvent::Error(error), None)
 }
 
+/// The `TRACE_PANIC` error of request `request_id`, stamped with it: a viewer that
+/// pipelines requests tells which one it answers.
+fn trace_panic(request_id: u32) -> ErrorMsg {
+    ErrorMsg {
+        code: error_codes::TRACE_PANIC,
+        message: "internal error while tracing this request".to_string(),
+        request_id: Some(request_id),
+    }
+}
+
+/// A planning `refusal` of request `request_id`, stamped with it.
+fn stamped(refusal: ErrorMsg, request_id: u32) -> ErrorMsg {
+    ErrorMsg {
+        request_id: Some(request_id),
+        ..refusal
+    }
+}
+
 /// Sends whatever a stream's outcome still owes the viewer.
-fn report<S: Write>(stream: &mut S, outcome: StreamOutcome) -> Result<(), NetError> {
+fn report<S: Write>(
+    stream: &mut S,
+    outcome: StreamOutcome,
+    request_id: u32,
+) -> Result<(), NetError> {
     match outcome {
         StreamOutcome::Completed => Ok(()),
-        StreamOutcome::TracePanicked => write_error(
-            stream,
-            ErrorMsg {
-                code: error_codes::TRACE_PANIC,
-                message: "internal error while tracing this request".to_string(),
-                // No request id is in scope here; a `Failed` outcome carries its own.
-                request_id: None,
-            },
-        ),
+        StreamOutcome::TracePanicked => write_error(stream, trace_panic(request_id)),
         StreamOutcome::Failed(error) => write_error(stream, error),
     }
 }
@@ -482,7 +532,7 @@ pub fn serve_render<S: Read + Write + TimeoutRead + TimeoutWrite>(
     let ask = Ask {
         intent: request.intent,
         transfer_mode: request.stream.transfer_mode,
-        pixels: request.scene.width * request.scene.height,
+        pixels: producer::scene_pixels(&request.scene),
         samples: request.samples,
         hdr: request.scene.hdr().is_some(),
     };
@@ -497,151 +547,15 @@ pub fn serve_render<S: Read + Write + TimeoutRead + TimeoutWrite>(
     )
 }
 
-/// Serves one `FinalImageRequest`.
-///
-/// The whole range runs as a `Batch` job, then one PNG goes out, tone-mapped for the
-/// requested color space with the GUI export's own `tonemap_accumulation`, per the
-/// reply sequence in `pleochroma_net::messages::final_image`. `asset` as in
-/// [`serve_render`].
-///
-/// # Errors
-///
-/// [`NetError`] for a transport failure on the viewer connection.
-pub fn serve_final_image<S: Read + Write + TimeoutRead + TimeoutWrite>(
-    stream: &mut S,
-    request: &FinalImageRequest,
-    session: &ViewerSession,
-    asset: Option<Arc<HeldAsset>>,
-) -> Result<Option<RenderRequest>, NetError> {
-    let checked = if request.output_matches_scene() {
-        validate::validate_request(&request.scene, request.first_sample, request.samples)
-    } else {
-        Err(format!(
-            "FinalImageRequest output {}x{} must equal the scene's {}x{} (no server-side scaling in v14)",
-            request.width, request.height, request.scene.width, request.scene.height
-        ))
-    };
-    let checked = checked.and_then(|()| {
-        if request.viewer_share_valid() {
-            Ok(())
-        } else {
-            Err(format!(
-                "FinalImageRequest viewer_samples ({}) must be at most half of samples ({})",
-                request.viewer_samples, request.samples
-            ))
-        }
-    });
-    if let Err(message) = checked {
-        write_error(
-            stream,
-            ErrorMsg {
-                code: if request.scene.engine.is_ray() {
-                    error_codes::UNSUPPORTED_REQUEST
-                } else {
-                    error_codes::VALIDATION_FAILED
-                },
-                message,
-                request_id: Some(request.request_id),
-            },
-        )?;
-        return Ok(None);
-    }
-    // The viewer's reserved tail, if any: the server plans only `request.server_samples()`
-    // of the range, and the job's producer thread waits for this slot to fill once its own
-    // lanes finish (see `stream_request` and `producer::run`).
-    let slot = request.reserved_range().map(|(first, samples)| {
-        Arc::new(stream_emit::ContributionSlot::new(
-            SampleRange::new(first, samples),
-            request.width,
-            request.height,
-        ))
-    });
-    // Carried through the emitter as the equivalent FinalOnly request: PROGRESS on a 1 s
-    // cadence, no FRAME; `Output::FinalImage` replaces the final FRAME. A downsampled
-    // PREVIEW is always on, unlike a plain `RenderRequest` (whose `preview` is whatever it
-    // asked for), because a `FinalImageRequest` has no `StreamConfig` to set one on. Without
-    // it a final-picture-only export shows nothing until the whole job completes. See
-    // `final_image_preview_config` for the size, and `stream_emit::emitter::emit::emit_tick`
-    // for the 1%-of-budget gating that keeps the preview from being resent on every tick
-    // between chunk merges.
-    let as_render = RenderRequest {
-        request_id: request.request_id,
-        scene: request.scene.clone(),
-        first_sample: request.first_sample,
-        samples: request.samples,
-        stream: StreamConfig {
-            transfer_mode: TransferMode::FinalOnly,
-            cadence_ms: 1000,
-            preview: Some(final_image_preview_config(request.width, request.height)),
-        },
-        intent: RequestIntent::Batch,
-    };
-    let ask = Ask {
-        intent: RequestIntent::Batch,
-        transfer_mode: TransferMode::FinalOnly,
-        pixels: request.scene.width * request.scene.height,
-        samples: request.server_samples(),
-        hdr: request.scene.hdr().is_some(),
-    };
-    let output = Output::FinalImage(request.color_space.into());
-    stream_request(
-        stream,
-        &as_render,
-        output,
-        ask,
-        session,
-        asset,
-        slot.as_ref(),
-    )
-}
-
-/// Long-edge cap for a `FinalImageRequest` job's forced `PREVIEW`, matching the GUI's
-/// own export-progress thumbnail size (`bridge::export_thread::preview::
-/// PREVIEW_MAX_LONG_EDGE` in `pleochroma-cut`) so a server-forced preview never carries
-/// more resolution than the client would ever draw.
-const FINAL_IMAGE_PREVIEW_MAX_LONG_EDGE: u32 = 360;
-
-/// The downsampled `PREVIEW` size for a `FinalImageRequest` job of `width x height`: the
-/// largest size whose long edge is at most [`FINAL_IMAGE_PREVIEW_MAX_LONG_EDGE`], never
-/// upsampling a request already smaller than the cap. Mirrors
-/// `bridge::export_thread::preview::downsample_preview`'s own scale computation
-/// (`pleochroma-cut`), so the two crates agree on what "the GUI's thumbnail size" means
-/// without sharing code across the client/server boundary.
-#[must_use]
-fn final_image_preview_config(width: u32, height: u32) -> PreviewConfig {
-    let long_edge = width.max(height).max(1);
-    let scale = (f64::from(FINAL_IMAGE_PREVIEW_MAX_LONG_EDGE) / f64::from(long_edge)).min(1.0);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "scale is in 0..=1 so each rounded product is within 0..=its u32 edge"
-    )]
-    let scaled = |edge: u32| ((f64::from(edge) * scale).round() as u32).max(1);
-    PreviewConfig {
-        width: scaled(width),
-        height: scaled(height),
-    }
-}
-
-/// The route as the status words it: "This computer", "2 render computers", "This computer + 1
-/// render computer". The count of joined computers is the number joined now, capped by what the
-/// plan takes.
-fn route_text(coordinator: &Coordinator, route: &Route) -> String {
-    let joined = coordinator
-        .registry()
-        .map_or(0, |registry| registry.workers().len());
+/// The route the status shows before any lane ran: this computer when the plan includes the
+/// own lane, else (a job for joined computers only) that it waits for a render computer: it
+/// is not this computer's work, and no computer can be named before a lane starts. What
+/// actually ran replaces it as soon as the job has lanes (see [`served::LanesRun`]).
+fn planned_route(route: &Route) -> crate::control::renders::RenderRoute {
+    use crate::control::renders::RenderRoute;
     match route {
-        Route::Direct => crate::control::renders::route_text(true, 0),
-        Route::Job(plan) => {
-            let workers = match plan.workers {
-                WorkerPick::None => 0,
-                WorkerPick::All => joined,
-                WorkerPick::Fastest(most) => {
-                    joined.min(usize::try_from(most).unwrap_or(usize::MAX))
-                }
-            };
-            crate::control::renders::route_text(plan.own, workers)
-        }
+        Route::Job(plan) if !plan.own => RenderRoute::waiting(),
+        Route::Direct | Route::Job(_) => RenderRoute::new(true, 0),
     }
 }
 
@@ -678,7 +592,7 @@ fn stream_request<S: Read + Write + TimeoutRead + TimeoutWrite>(
     let mut route = match plan::plan(coordinator, ask) {
         Ok(route) => route,
         Err(refusal) => {
-            write_error(stream, refusal)?;
+            write_error(stream, stamped(refusal, request.request_id))?;
             return Ok(None);
         }
     };
@@ -696,11 +610,12 @@ fn stream_request<S: Read + Write + TimeoutRead + TimeoutWrite>(
         });
     }
     // Who traces it, for the coordinator status's "rendering now" list.
-    crate::control::renders::note_route(&route_text(coordinator, &route));
+    crate::control::renders::note_route(&planned_route(&route));
     // Only the direct route is a plain tracer whose silence means "wedged": a job
     // legitimately waits in its viewer's FIFO or for a joined worker with no sample
     // landing, and its lanes carry their own liveness deadlines.
     let direct = matches!(route, Route::Direct);
+    let encoder = coordinator.final_encoder();
     let spec = StreamSpec {
         request,
         payload_encoding: session.payload_encoding,
@@ -708,49 +623,38 @@ fn stream_request<S: Read + Write + TimeoutRead + TimeoutWrite>(
         output,
         contribution: slot.map(Arc::as_ref),
         stall_timeout: direct.then_some(stream_emit::PRODUCER_STALL_TIMEOUT),
+        // Every job ends with the merger's sum (`finish`); a direct request is traced locally.
+        final_total_supplied: !direct,
+        final_encoder: Some(&*encoder),
     };
-    let lanes_run = Arc::new(AtomicU32::new(0));
-    let (outcome, next) = match (route, coordinator.own.as_ref()) {
-        (Route::Direct, Some(own)) => stream_emit::run_stream_with(
+    // The job's lanes update the render's route text as they start; this is the
+    // connection thread, the one that serves the render.
+    let lanes_run = Arc::new(served::LanesRun::reporting(
+        crate::control::renders::route_sink(),
+    ));
+    let (outcome, next) = match (route, coordinator.own()) {
+        (Route::Direct, Some(own)) => stream_emit::run_stream_timed(
             stream,
             &spec,
+            &session.timeouts,
             stream_emit::local_tracer(request, own.threads, &own.gpu, own.compute_mode),
         )?,
         (Route::Job(plan), _) => {
-            // The memory-budget reservation itself happens inside `producer::run`,
-            // AFTER it waits its turn in the viewer's FIFO (or for a whole-image slot)
-            // -- a job queued behind another one of the same viewer must not hold
-            // budget while it hasn't even started.
-            //
-            // `range` is the SERVER's own share: `request.samples` (the whole range,
-            // used unchanged as the emitter's tone-map/progress divisor) minus however
-            // many samples `slot` reserved for the viewer.
-            let viewer_samples = slot.map_or(0, |s| s.reserved().samples);
-            let job = producer::Job {
-                coordinator: Arc::clone(coordinator),
-                viewer: Arc::clone(&session.viewer),
-                rates: Arc::clone(&session.rates),
-                scene: request.scene.clone(),
-                range: SampleRange::new(request.first_sample, request.samples - viewer_samples),
-                intent: request.intent,
-                plan,
-                asset,
-                // `spec.contribution` (built above) borrows through `slot` for the
-                // emitter's whole run; the job gets its own clone of the same `Arc`.
-                contribution: slot.cloned(),
-                lanes_run: Arc::clone(&lanes_run),
-            };
-            stream_emit::run_stream_with(stream, &spec, move |sink| producer::run(&job, sink))?
+            let job = (plan, asset);
+            match stream_job(stream, &spec, (job, slot), (session, &lanes_run))? {
+                Some(done) => done,
+                None => return Ok(None),
+            }
         }
-        // `plan` only routes Direct with an own lane; every other combination is a
-        // planning bug, not a silent no-op.
+        // `plan` routes Direct only with an own lane; the lane is switched off between the plan
+        // and here, so the request is refused as a coordinator without a lane refuses it.
         (Route::Direct, None) => {
             write_error(
                 stream,
                 ErrorMsg {
                     code: error_codes::NO_RENDER_CAPACITY,
-                    message: "internal error: the coordinator planned a direct route with no own \
-                              render lane"
+                    message: "this computer's own render lane was switched off while the request \
+                              was being planned; ask again"
                         .to_string(),
                     request_id: Some(request.request_id),
                 },
@@ -758,27 +662,111 @@ fn stream_request<S: Read + Write + TimeoutRead + TimeoutWrite>(
             return Ok(None);
         }
     };
-    let how = served::Served::new(route, lanes_run.load(Ordering::Relaxed));
-    served::log(request, ask, how, started.elapsed(), &outcome);
-    report(stream, outcome)?;
+    let how = served::Served::new(route, &lanes_run);
+    served::log(request, ask, &how, started.elapsed(), &outcome);
+    report(stream, outcome, request.request_id)?;
     Ok(next)
+}
+
+/// A job's plan with its held asset, paired with the viewer's contribution slot if it has one.
+type PlanAndSlot<'a> = (
+    (JobPlan, Option<Arc<HeldAsset>>),
+    Option<&'a Arc<stream_emit::ContributionSlot>>,
+);
+
+/// Streams the request of `spec` as a job over the lane pool. `None` when the request was
+/// refused (its error is written), else how the stream ended and the viewer's pipelined next
+/// request.
+///
+/// The memory-budget reservation itself happens inside `producer::run`, AFTER it waits its
+/// turn in the viewer's FIFO (or for a whole-image slot) -- a job queued behind another one
+/// of the same viewer must not hold budget while it hasn't even started.
+fn stream_job<S: Read + Write + TimeoutRead + TimeoutWrite>(
+    stream: &mut S,
+    spec: &StreamSpec<'_>,
+    ((plan, asset), slot): PlanAndSlot<'_>,
+    (session, lanes_run): (&ViewerSession, &Arc<served::LanesRun>),
+) -> Result<Option<(StreamOutcome, Option<RenderRequest>)>, NetError> {
+    let request = spec.request;
+    let coordinator = &session.coordinator;
+    // `range` is the SERVER's own share: `request.samples` (the whole range, used unchanged
+    // as the emitter's tone-map/progress divisor) minus however many samples `slot`
+    // reserved for the viewer.
+    let viewer_samples = slot.map_or(0, |s| s.reserved().samples());
+    let Some(range) = SampleRange::new(request.first_sample, request.samples - viewer_samples)
+    else {
+        // The request was validated on the way in, so this is unreachable; if it ever is
+        // reached the request is refused rather than traced.
+        write_error(
+            stream,
+            ErrorMsg {
+                code: error_codes::VALIDATION_FAILED,
+                message: "the sample range runs past the last sample index".to_string(),
+                request_id: Some(request.request_id),
+            },
+        )?;
+        return Ok(None);
+    };
+    let job = producer::Job {
+        coordinator: Arc::clone(coordinator),
+        viewer: Arc::clone(&session.viewer),
+        // The one book planning reads too: there is no second handle.
+        rates: Arc::clone(coordinator.rates()),
+        scene: request.scene.clone(),
+        range,
+        intent: request.intent,
+        plan,
+        asset,
+        // `spec.contribution` borrows through `slot` for the emitter's whole run; the job
+        // gets its own clone of the same `Arc`.
+        contribution: slot.cloned(),
+        lanes_run: Arc::clone(lanes_run),
+    };
+    stream_emit::run_stream_timed(stream, spec, &session.timeouts, move |sink| {
+        producer::run(&job, sink);
+    })
+    .map(Some)
 }
 
 /// The refusal past the memory budget. The protocol has no dedicated "busy" code, so
 /// `CONNECTION_LIMIT_REACHED` ("this server is at capacity") is used; a viewer treats it
 /// as a failed remote request and falls back to local rendering.
 pub(super) fn over_budget(coordinator: &Coordinator, bytes: u64) -> ErrorMsg {
-    const MIB: u64 = 1024 * 1024;
+    over_budget_text(
+        coordinator,
+        &format!("this job needs {} MiB of in-flight buffers", mib(bytes)),
+    )
+}
+
+/// [`over_budget`] for a job that already holds its base reservation and finds no room for
+/// its first lane: `missing` is only that lane's frames, and the message says "more", so
+/// the figures an operator sizes `--max-job-memory-mib` by do not count the job's own hold
+/// twice.
+pub(super) fn over_budget_for_lane(coordinator: &Coordinator, missing: u64) -> ErrorMsg {
+    over_budget_text(
+        coordinator,
+        &format!(
+            "this job needs {} MiB more of in-flight buffers",
+            mib(missing)
+        ),
+    )
+}
+
+/// MiB, rounded up.
+const fn mib(bytes: u64) -> u64 {
+    bytes.div_ceil(1024 * 1024)
+}
+
+/// The refusal text around `needs`; the emitter stamps the request id on it.
+fn over_budget_text(coordinator: &Coordinator, needs: &str) -> ErrorMsg {
     ErrorMsg {
         code: error_codes::CONNECTION_LIMIT_REACHED,
-        // No request is in scope here; `producer::run`, the one caller, could pass one.
         request_id: None,
         message: format!(
-            "coordinator busy: this job needs {} MiB of in-flight buffers but {} of {} MiB are already in \
-             use (--max-job-memory-mib); try again later",
-            bytes.div_ceil(MIB),
-            coordinator.budget.in_use().div_ceil(MIB),
-            coordinator.budget.cap() / MIB
+            "coordinator busy: {needs} but {} of {} MiB are already in use \
+             (--max-job-memory-mib); try again later",
+            mib(coordinator.budget.in_use()),
+            coordinator.budget.cap() / (1024 * 1024)
         ),
     }
 }

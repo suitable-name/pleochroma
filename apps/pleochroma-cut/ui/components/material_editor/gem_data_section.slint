@@ -1,7 +1,10 @@
 import { ComboBox, LineEdit } from "std-widgets.slint";
+import { TipBox } from "../tip_box.slint";
 import { Theme } from "../../theme.slint";
 import { ViewportModel } from "../../models/viewport.slint";
+import { MaterialRulesModel } from "../../models/material_rules.slint";
 import { FormRow } from "../editor_inspector/form_row.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A text field whose empty hint is drawn dim (Theme.text-disabled), so an unrecorded field never
 // looks like an entry. (The std LineEdit has no placeholder color.)
@@ -9,7 +12,7 @@ component GemField inherits Rectangle {
     in-out property <string> text <=> field.text;
     in property <string> hint;
     in property <string> label;
-    in property <InputType> input-type: InputType.text;
+    in property <string> description;
     horizontal-stretch: 1;
     preferred-width: 0px;
     min-width: 0px;
@@ -20,8 +23,7 @@ component GemField inherits Rectangle {
         width: parent.width;
         height: parent.height;
         accessible-label: root.label;
-        accessible-description: root.hint;
-        input-type: root.input-type;
+        accessible-description: root.description;
     }
     if field.text == "": Text {
         x: 12px;
@@ -33,6 +35,7 @@ component GemField inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
     }
+    Tooltip { TooltipText { text: @markdown("\{root.description}"); } }
 }
 
 // The Gem Data section of the Gem Material Editor: the hardness, toughness, cleavage, fracture,
@@ -41,23 +44,18 @@ component GemField inherits Rectangle {
 // `ViewportModel.gem_data_*`: Rust fills them when the dialog's pre-fill is pushed and reads them
 // when Save runs (`gui::optics::custom_materials::gem_data_form`).
 export component MaterialGemDataSection inherits VerticalLayout {
-    // The care note's limit, the same number Rust enforces.
-    out property <int> care_limit: 200;
-
-    // A Mohs field is blank or a number from 1 to 10.
-    pure function mohs_ok(text: string) -> bool {
-        text == "" || (text.is-float() && text.to-float() >= 1 && text.to-float() <= 10)
-    }
-    property <bool> mohs_from_ok: root.mohs_ok(ViewportModel.gem_data_mohs_from);
-    property <bool> mohs_to_ok: root.mohs_ok(ViewportModel.gem_data_mohs_to);
-    property <bool> care_ok: ViewportModel.gem_data_care.character-count <= root.care_limit;
+    // Why the Mohs fields and the care note cannot be saved (Rust judges), "" when they can.
+    property <string> mohs_from_reason: MaterialRulesModel.mohs_problem(ViewportModel.gem_data_mohs_from);
+    property <string> mohs_to_reason: MaterialRulesModel.mohs_problem(ViewportModel.gem_data_mohs_to);
+    property <string> mohs_reason: root.mohs_from_reason != "" ? root.mohs_from_reason : root.mohs_to_reason;
+    property <string> care_reason: MaterialRulesModel.care_problem(ViewportModel.gem_data_care);
 
     // Save is available while every entry can be stored.
-    out property <bool> save_ok: root.mohs_from_ok && root.mohs_to_ok && root.care_ok && root.sg_ok;
+    out property <bool> save_ok: root.mohs_reason == "" && root.care_reason == "" && root.sg_ok;
     // Why not, in one sentence (shown under the field and in the Save tooltip).
-    out property <string> save_blocked_reason: !root.mohs_from_ok || !root.mohs_to_ok
-        ? "The Mohs hardness must be a number from 1 to 10."
-        : (!root.sg_ok ? "The specific gravity must be a number above 0 and up to 30." : "The care note can be at most 200 characters.");
+    out property <string> save_blocked_reason: root.mohs_reason != ""
+        ? root.mohs_reason
+        : (!root.sg_ok ? root.sg_reason : root.care_reason);
 
     // A text that changes whenever an entry does, for the dialog's unsaved-changes check.
     out property <string> signature: "\{ViewportModel.gem_data_mohs_from}|\{ViewportModel.gem_data_mohs_to}|\{ViewportModel.gem_data_toughness_from}|\{ViewportModel.gem_data_toughness_to}|\{ViewportModel.gem_data_cleavage}|\{ViewportModel.gem_data_fracture}|\{ViewportModel.gem_data_care}|\{ViewportModel.gem_data_source}";
@@ -69,10 +67,6 @@ export component MaterialGemDataSection inherits VerticalLayout {
         || ViewportModel.gem_data_cleavage != "" || ViewportModel.gem_data_fracture != ""
         || ViewportModel.gem_data_care != "" || ViewportModel.gem_data_source != "";
 
-    property <[string]> toughness_words: [
-        "Not recorded", "Very poor", "Poor", "Fair", "Good", "Excellent", "Exceptional"
-    ];
-
     spacing: 8px;
 
     // Specific gravity, a number field (blank = not recorded, 0.0 for Rust). The dialog's `sg_val`
@@ -83,10 +77,13 @@ export component MaterialGemDataSection inherits VerticalLayout {
         return value <= 0.0001 ? "" : "" + Math.round(value * 100.0) / 100.0;
     }
     in-out property <string> sg_text: root.sg_display(root.sg_val);
-    property <bool> sg_ok: root.sg_text == "" || (root.sg_text.is-float() && root.sg_text.to-float() > 0.0 && root.sg_text.to-float() <= 30.0);
+    // Why the typed specific gravity cannot be saved (the shared rule), "" when it can; blank
+    // is "not recorded".
+    out property <string> sg_reason: MaterialRulesModel.gravity_problem(root.sg_text);
+    property <bool> sg_ok: root.sg_reason == "";
     // The number the text stands for; blank and unusable text are 0.0, the "not recorded" sentinel.
     pure function parsed_sg() -> float {
-        return (root.sg_text.is-float() && root.sg_ok) ? root.sg_text.to-float() : 0.0;
+        return MaterialRulesModel.gravity_value(root.sg_text);
     }
     // Only a user edit writes back: the text a stored value displays as (rounded) is not an edit, so
     // loading a material leaves its stored value, and the dialog's unsaved-changes check, untouched.
@@ -139,8 +136,8 @@ export component MaterialGemDataSection inherits VerticalLayout {
         FormRow {
             label: "Mohs";
             tooltip: "The hardness range on the Mohs scale, 1 to 10. Fill only the first field for a single figure.";
-            invalid: !root.mohs_from_ok || !root.mohs_to_ok;
-            error: (!root.mohs_from_ok || !root.mohs_to_ok) ? "The Mohs hardness must be a number from 1 to 10." : "";
+            invalid: root.mohs_reason != "";
+            error: root.mohs_reason;
             label_width: 82px;
             GemField {
                 horizontal-stretch: 1;
@@ -149,6 +146,7 @@ export component MaterialGemDataSection inherits VerticalLayout {
                 text <=> ViewportModel.gem_data_mohs_from;
                 hint: "From";
                 label: "Mohs Hardness From";
+                description: "Enter a single hardness or the lower value of a range.";
             }
             Text {
                 text: "to";
@@ -163,6 +161,7 @@ export component MaterialGemDataSection inherits VerticalLayout {
                 text <=> ViewportModel.gem_data_mohs_to;
                 hint: "To";
                 label: "Mohs Hardness To";
+                description: "Enter the upper value of a hardness range. Leave this blank for a single hardness.";
             }
         }
 
@@ -170,14 +169,17 @@ export component MaterialGemDataSection inherits VerticalLayout {
             label: "Toughness";
             tooltip: "How well the stone resists chipping and breaking, in the GIA words from Very poor to Exceptional. Pick one grade for a single figure.";
             label_width: 82px;
-            ComboBox {
+            toughness_from_tip := TipBox {
+                hint: "Choose how well the stone resists chipping. For a range, pick the lower grade here.";
                 horizontal-stretch: 1;
                 preferred-width: 0px;
                 min-width: 0px;
-                model: root.toughness_words;
-                current-index: ViewportModel.gem_data_toughness_from;
-                accessible-label: "Toughness From";
-                selected(value) => { ViewportModel.gem_data_toughness_from = self.current-index; }
+                ComboBox {
+                    model: MaterialRulesModel.toughness_words;
+                    current-index <=> ViewportModel.gem_data_toughness_from;
+                    accessible-label: "Toughness From";
+                    accessible-description: toughness_from_tip.said;
+                }
             }
             Text {
                 text: "to";
@@ -185,22 +187,25 @@ export component MaterialGemDataSection inherits VerticalLayout {
                 color: Theme.text-muted;
                 vertical-alignment: center;
             }
-            ComboBox {
+            toughness_to_tip := TipBox {
+                hint: "Choose the upper toughness grade. Leave it unrecorded when you have a single grade.";
                 horizontal-stretch: 1;
                 preferred-width: 0px;
                 min-width: 0px;
-                model: root.toughness_words;
-                current-index: ViewportModel.gem_data_toughness_to;
-                accessible-label: "Toughness To";
-                selected(value) => { ViewportModel.gem_data_toughness_to = self.current-index; }
+                ComboBox {
+                    model: MaterialRulesModel.toughness_words;
+                    current-index <=> ViewportModel.gem_data_toughness_to;
+                    accessible-label: "Toughness To";
+                    accessible-description: toughness_to_tip.said;
+                }
             }
         }
 
         FormRow {
-            label: "Specific gravity";
+            label: "Specific Gravity";
             tooltip: "The density of the material compared with water, for example 3.53. It is used to estimate carat weight. Blank means not recorded.";
             invalid: !root.sg_ok;
-            error: !root.sg_ok ? "The specific gravity must be a number above 0 and up to 30." : "";
+            error: root.sg_reason;
             label_width: 82px;
             GemField {
                 width: 110px;
@@ -208,7 +213,7 @@ export component MaterialGemDataSection inherits VerticalLayout {
                 text <=> root.sg_text;
                 hint: "Not recorded";
                 label: "Specific Gravity";
-                input-type: decimal;
+                description: "The density of the material compared with water. This is used to estimate carat weight.";
             }
             Rectangle { horizontal-stretch: 1; }
         }
@@ -221,6 +226,7 @@ export component MaterialGemDataSection inherits VerticalLayout {
                 text <=> ViewportModel.gem_data_cleavage;
                 hint: "Not recorded";
                 label: "Cleavage";
+                description: "Describe how the stone tends to split along planes.";
             }
         }
 
@@ -232,19 +238,21 @@ export component MaterialGemDataSection inherits VerticalLayout {
                 text <=> ViewportModel.gem_data_fracture;
                 hint: "Not recorded";
                 label: "Fracture";
+                description: "Describe the surface the stone leaves when it breaks.";
             }
         }
 
         FormRow {
             label: "Care";
-            tooltip: "A short care note, at most 200 characters.";
-            invalid: !root.care_ok;
-            error: !root.care_ok ? "The care note can be at most 200 characters." : "";
+            tooltip: MaterialRulesModel.care_tooltip;
+            invalid: root.care_reason != "";
+            error: root.care_reason;
             label_width: 82px;
             GemField {
                 text <=> ViewportModel.gem_data_care;
                 hint: "Not recorded";
                 label: "Care";
+                description: MaterialRulesModel.care_tooltip;
             }
         }
 
@@ -256,6 +264,7 @@ export component MaterialGemDataSection inherits VerticalLayout {
                 text <=> ViewportModel.gem_data_source;
                 hint: "Not recorded";
                 label: "Source";
+                description: "Record where these gem data came from.";
             }
         }
     }

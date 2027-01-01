@@ -1,73 +1,13 @@
 //! Camera and geometry self-test GPU structs.
 //!
-//! They are [`CameraUniform`] (the per-frame
-//! camera/render-target uniform), [`GpuCameraParams`] (`optics::raytracer::Camera`'s
+//! They are [`GpuCameraParams`] (`optics::raytracer::Camera`'s
 //! ray-generation basis), [`GpuRay`] (a traced ray), and [`GpuHitRecord`]
 //! (`intersect_polyhedron`'s `Option<HitRecord>` result). Each carries state across the
 //! CPU/GPU boundary for a self-test (`renderer::gpu::{camera_check, polyhedron_check}`)
 //! and gets its own `layout_check` echo test. A vec3 followed by a scalar packs into its 16-byte
 //! slot without a `_pad*` field; the other structs name their padding explicitly.
 
-use crate::optics::raytracer::MAX_TRACER_BOUNCES;
 use core::mem::offset_of;
-
-/// Per-frame camera/render-target uniform.
-///
-/// # Layout
-///
-/// The `mat4x4` and both `vec3` fields start on 16-byte offsets for this field order, so WGSL
-/// inserts no padding. Reordering the fields can break that; the `offset_of!` assertions below
-/// pin the offsets.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct CameraUniform {
-    /// View proj inv.
-    pub view_proj_inv: [f32; 16],
-    /// Camera pos.
-    pub camera_pos: [f32; 3],
-    /// Index of the progressive frame.
-    pub frame_index: u32,
-    /// Screen width.
-    pub screen_width: u32,
-    /// Screen height.
-    pub screen_height: u32,
-    /// Maximum number of internal bounces per path; set it through
-    /// [`CameraUniform::with_max_bounces`], which limits it to [`MAX_TRACER_BOUNCES`].
-    pub max_bounces: u32,
-    /// Gem material id.
-    pub gem_material_id: u32,
-    /// C axis.
-    pub c_axis: [f32; 3],
-    /// Env intensity.
-    pub env_intensity: f32,
-}
-
-impl CameraUniform {
-    /// Returns the uniform with `max_bounces` set to `requested`, limited to
-    /// [`MAX_TRACER_BOUNCES`] as the transport parameters limit it.
-    #[must_use]
-    pub const fn with_max_bounces(mut self, requested: u32) -> Self {
-        self.max_bounces = if requested < MAX_TRACER_BOUNCES {
-            requested
-        } else {
-            MAX_TRACER_BOUNCES
-        };
-        self
-    }
-}
-
-const _: () = {
-    assert!(offset_of!(CameraUniform, view_proj_inv) == 0);
-    assert!(offset_of!(CameraUniform, camera_pos) == 64);
-    assert!(offset_of!(CameraUniform, frame_index) == 76);
-    assert!(offset_of!(CameraUniform, screen_width) == 80);
-    assert!(offset_of!(CameraUniform, screen_height) == 84);
-    assert!(offset_of!(CameraUniform, max_bounces) == 88);
-    assert!(offset_of!(CameraUniform, gem_material_id) == 92);
-    assert!(offset_of!(CameraUniform, c_axis) == 96);
-    assert!(offset_of!(CameraUniform, env_intensity) == 108);
-    assert!(size_of::<CameraUniform>() == 112);
-};
 
 /// The ray-generation basis of `optics::raytracer::Camera`, GPU-encoded: the origin and the
 /// frame axes of a camera pose.

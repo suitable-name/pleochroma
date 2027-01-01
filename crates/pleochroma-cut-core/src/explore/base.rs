@@ -12,9 +12,9 @@ use super::types::{
 };
 use crate::{
     design::{
-        CutMeets, Design, GirdleBand, PickCorner, TierHinge, TierId, TierRef, compute_tier_labels,
-        girdle_band_in, girdle_level::GirdleLevel, is_girdle_angle, tier_hinges_in,
-        tier_plane_ranges,
+        AlignedMasts, CutMeets, Design, GirdleBand, PickCorner, TierHinge, TierId, TierRef,
+        compute_tier_labels, girdle_band_in, girdle_level::GirdleLevel, is_girdle_angle,
+        tier_hinges_in, tier_plane_ranges_aligned,
     },
     manufacturability::{
         DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, ManufacturabilityWarning,
@@ -36,6 +36,7 @@ use std::{
     collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 
 /// Two outline readings of one stone are the same within this, relative to the mast.
@@ -48,7 +49,7 @@ pub struct BaseAnalysis {
     pub design: Design,
     /// Its solve, aligned with `design.tiers`.
     pub solved: Vec<SolvedTier>,
-    /// The plane arrangement of the solved design (`Design::planes_from_solved`).
+    /// The plane arrangement of the solved design (`Design::planes_from_aligned`).
     pub planes: Vec<(DVec3, f64)>,
     /// A hash of the planes as the renderer holds them (`f32`); see [`planes_hash`].
     pub planes_hash: u64,
@@ -79,7 +80,7 @@ pub struct BaseAnalysis {
     /// Per tier, the planes it contributes as a range into [`Self::planes`].
     pub plane_ranges: Vec<Range<usize>>,
     /// Per tier, the corners of the stone cut before it that it can be cut to (the stone's own
-    /// order). Corners with an unnamed tier are in it; H1 skips them.
+    /// order). Corners with an unnamed tier are in it; `depth_candidates` skips them.
     pub corners: Vec<Vec<PickCorner>>,
     /// Per crown or pavilion tier, the pivot of its first live facet on the girdle.
     pub hinges: BTreeMap<usize, TierHinge>,
@@ -94,26 +95,51 @@ pub struct BaseAnalysis {
 }
 
 impl BaseAnalysis {
-    /// Analyses `design` for a run in `material`.
+    /// Analyses `design` for a run in `material`, the carat estimate made at
+    /// `specific_gravity` ([`super::search::ExploreRun::specific_gravity`]).
     ///
     /// `None` when the design does not solve, a tier's solve failed, the solid does not close or
     /// the meet walk cannot run. Costs one solve, one solid, one meet walk and one corner walk, so
     /// a caller with a large design runs it off the UI thread. `sense` is `None`.
     #[must_use]
-    pub fn build(design: &Design, material: &GemMaterial) -> Option<Self> {
-        let solved = design.solve().ok()?;
+    pub fn build(
+        design: &Design,
+        material: &GemMaterial,
+        specific_gravity: Option<f64>,
+    ) -> Option<Self> {
+        Self::build_while(design, material, specific_gravity, &AtomicBool::new(false))
+    }
+
+    /// Builds the same complete analysis, stopping as soon as the caller cancels.
+    #[must_use]
+    pub fn build_while(
+        design: &Design,
+        material: &GemMaterial,
+        specific_gravity: Option<f64>,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
+        let cancelled = || cancel.load(AtomicOrdering::Acquire);
+        let solved = design.solve_while(cancel).ok()?;
         if solved
             .iter()
             .any(|tier| tier.strategy == SolveStrategy::Failed)
         {
             return None;
         }
+        let masts = AlignedMasts::new(design, &solved)?;
         let reading = read_stone(design, &solved)?;
-        let cut_meets = design.cut_meets(&solved)?;
+        if cancelled() {
+            return None;
+        }
+        let walk = design.stone_walk(&solved)?;
+        let cut_meets = walk.cut_meets();
+        if cancelled() {
+            return None;
+        }
         let floating = floating_tiers(&cut_meets, design);
         let girdle_level =
             design.girdle_level_in(&solved, &reading.planes, &reading.mesh, &reading.metrics);
-        let plane_ranges = tier_plane_ranges(design, &solved);
+        let plane_ranges = tier_plane_ranges_aligned(design, &masts);
         let girdle_band = girdle_band_in(design, &plane_ranges, &reading.planes, &reading.mesh);
         let warnings = check_manufacturability_flat_with_geometry(
             design,
@@ -122,14 +148,20 @@ impl BaseAnalysis {
             Some(&reading.metrics),
             DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
         );
-        let yield_report = design.yield_report(&solved);
+        if cancelled() {
+            return None;
+        }
+        let yield_report = design.yield_report_at(&solved, specific_gravity);
         let shape = measure_shape(design, &reading, &plane_ranges, girdle_level.as_ref())
             .with_yield(&yield_report);
-        let corners = design
-            .pick_corners_by_tier(&solved)
-            .unwrap_or_else(|| vec![Vec::new(); design.tiers.len()]);
-        let hinges = tier_hinges_in(design, &solved, &reading.planes, &reading.mesh);
-        Some(Self {
+        let corners = walk.pick_corners_by_tier();
+        drop(walk);
+        let hinges = tier_hinges_in(design, &masts, &reading.planes, &reading.mesh);
+        drop(masts);
+        if cancelled() {
+            return None;
+        }
+        let analysis = Self {
             planes_hash: planes_hash(&reading.planes),
             girdle_thickness: reading.metrics.girdle_thickness,
             outline: outline_of(design, &solved),
@@ -153,7 +185,8 @@ impl BaseAnalysis {
             yield_report,
             material: MaterialFacts::of(material),
             sense: None,
-        })
+        };
+        (!cancelled()).then_some(analysis)
     }
 
     /// This analysis with the sensing result stored.
@@ -182,7 +215,7 @@ impl BaseAnalysis {
     }
 
     /// The corners of the stone cut before `tier` that it can be cut to, unsorted and unfiltered
-    /// (the stone's own order). Empty for an unknown tier. H1 ([`super::helpers::depth_candidates`])
+    /// (the stone's own order). Empty for an unknown tier. [`super::helpers::depth_candidates`]
     /// is the sorted, filtered list.
     #[must_use]
     pub fn corners_of(&self, tier: usize) -> &[PickCorner] {
@@ -215,7 +248,7 @@ impl BaseAnalysis {
 
 /// A solved stone read once: its planes, its closed mesh and its measurements.
 pub(super) struct Reading {
-    /// `Design::planes_from_solved` of the design.
+    /// `Design::planes_from_aligned` of the design.
     pub planes: Vec<(DVec3, f64)>,
     /// The closed solid.
     pub mesh: SolidMesh,
@@ -227,10 +260,8 @@ pub(super) struct Reading {
 ///
 /// `None` when `solved` is not aligned with the tiers or the solid does not close.
 pub(super) fn read_stone(design: &Design, solved: &[SolvedTier]) -> Option<Reading> {
-    if solved.len() != design.tiers.len() {
-        return None;
-    }
-    let planes = design.planes_from_solved(solved);
+    let masts = AlignedMasts::new(design, solved)?;
+    let planes = design.planes_from_aligned(&masts);
     let (SolidStatus::Closed(mesh), Some(metrics)) = build_solid_mesh_and_measure(&planes) else {
         return None;
     };
@@ -268,18 +299,16 @@ pub(super) fn tier_codes(design: &Design) -> Vec<String> {
 }
 
 /// The 32-bit rounding of a plane component, with `-0.0` read as `0.0`.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the renderer holds planes as f32; the hash identifies the stone as it is drawn"
-)]
-const fn rounded_bits(value: f64) -> u32 {
-    let single = value as f32;
+///
+/// The renderer holds planes as `f32`; the hash identifies the stone as it is drawn.
+fn rounded_bits(value: f64) -> u32 {
+    let single = pleochroma::cast::f64_to_f32(value);
     if single == 0.0 { 0 } else { single.to_bits() }
 }
 
 /// A hash of the planes as the renderer holds them: every normal and offset rounded to `f32`.
 ///
-/// The key of the per-run score cache and the witness that an adoption (H2) moves nothing. It uses
+/// The key of the per-run score cache and the witness that an adoption moves nothing. It uses
 /// the hasher with fixed keys, so it is the same on every run of one build; it is never stored.
 #[must_use]
 pub fn planes_hash(planes: &[(DVec3, f64)]) -> u64 {
@@ -367,7 +396,7 @@ pub(super) fn measure_shape(
         crown_height_pct: metrics.crown_height.and_then(percent),
         pavilion_depth_pct: metrics.pavilion_depth.and_then(percent),
         girdle_thickness_pct: level.and_then(|held| {
-            let (thin, thick) = held.thickness_range();
+            let (thin, thick) = held.thickness;
             Some((percent(thin)?, percent(thick)?))
         }),
         facet_count: reading

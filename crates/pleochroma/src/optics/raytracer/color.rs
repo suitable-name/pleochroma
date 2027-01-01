@@ -61,11 +61,38 @@ const fn mis_weighted_radiance(radiance: f32) -> f32 {
 #[inline]
 pub(crate) fn spectral_mis_weight(path_pdf: &[f32; 8], hero_idx: usize) -> f32 {
     let sum_pdf: f32 = path_pdf.iter().sum();
-    if sum_pdf <= 1e-12 {
-        // Should not happen; return the unbiased weight 1 rather than divide 0 by 0.
-        return 1.0;
+    spectral_balance_weight(path_pdf[hero_idx], sum_pdf)
+}
+
+/// Balance weight over the active techniques for a path or exit leaf. A degenerate or unordered
+/// denominator has neutral weight, matching the corresponding WGSL guard. A contributing path
+/// must have a finite supporting family that includes the hero.
+#[inline]
+pub(in crate::optics::raytracer) fn spectral_balance_weight(hero_pdf: f32, family_pdf: f32) -> f32 {
+    if family_pdf > 1e-12 {
+        (NUM_CHANNELS as f32) * hero_pdf / family_pdf
+    } else {
+        1.0
     }
-    (path_pdf.len() as f32) * path_pdf[hero_idx] / sum_pdf
+}
+
+/// Rescales the spectral-MIS densities so the hero's is 1.
+///
+/// Every reader of `path_pdf` forms a ratio of its entries or tests one for zero, so a common
+/// factor changes no weight. The running product itself has no bound: a scatter event
+/// multiplies it by a density per length, and over a long path it leaves the range of `f32`
+/// in either direction. Dividing by the hero's entry once per bounce keeps every entry the
+/// density of its technique relative to the hero's. A hero density that is zero or not finite
+/// leaves the array as it is. The WGSL twin is `normalise_path_densities` in
+/// `shaders/transport_physics/05_nee_env_sampling.wgsl`.
+#[inline]
+pub(crate) fn normalise_path_densities(path_pdf: &mut [f32; NUM_CHANNELS], hero_idx: usize) {
+    let hero = path_pdf[hero_idx];
+    if hero > 0.0 && hero <= f32::MAX {
+        for density in path_pdf {
+            *density /= hero;
+        }
+    }
 }
 
 /// Spectral radiance to CIE XYZ, normalized by the integral of `y_bar`
@@ -115,35 +142,6 @@ pub(crate) fn integrate_collected_to_xyz(
     xyz
 }
 
-/// The beam tracer's spectral integration (beam guide §9.1, §14.4).
-///
-/// The midpoint rule over the fixed node set, `Σ_k w · v_k · c̄(λ_k)` with
-/// `w = (400 / n_lambda) / CIE_1931_Y_INTEGRAL_5NM` and the same CIE tables as
-/// [`integrate_channels_to_xyz`]. `node_values[i]` belongs to node `first_node + i` of
-/// `n_lambda`, at its centre `380 + (node + ½) · 400 / n_lambda`.
-#[cfg(feature = "beam")]
-#[must_use]
-pub fn integrate_nodes_to_xyz(node_values: &[f32], first_node: u32, n_lambda: u32) -> Vec3 {
-    // Node counts are tiny (at most a few hundred), so the casts to `f32` are exact.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "node counts and indices are far below 2^24, exactly representable"
-    )]
-    let (delta, n_first) = (400.0_f32 / n_lambda.max(1) as f32, first_node as f32);
-    let norm_factor = delta / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM;
-    let mut xyz = Vec3::ZERO;
-    for (i, &value) in node_values.iter().enumerate() {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "slot indices are below 2^24, exactly representable"
-        )]
-        let node = n_first + i as f32;
-        let lambda_nm = (node + 0.5).mul_add(delta, 380.0);
-        xyz += cie_1931_cmf(lambda_nm) * (value * norm_factor);
-    }
-    xyz
-}
-
 /// The per-channel-family generalisation of [`integrate_channels_to_xyz`] for exit-event
 /// spectral splitting, where every channel alive at the exit contributes its own radiance.
 ///
@@ -175,12 +173,7 @@ pub(crate) fn integrate_channels_to_xyz_families(
             .filter(|&(j, _)| compat[k] & (1u8 << j) != 0)
             .map(|(_, &p)| p)
             .sum();
-        // Same "should not happen" fallback as `spectral_mis_weight`.
-        let weight_k = if family_pdf <= 1e-12 {
-            1.0
-        } else {
-            (NUM_CHANNELS as f32) * path_pdf[hero_idx] / family_pdf
-        };
+        let weight_k = spectral_balance_weight(path_pdf[hero_idx], family_pdf);
         let weighted_radiance = mis_weighted_radiance(radiance[k]) * weight_k;
         xyz += cmfs[k] * (weighted_radiance * norm_factor);
     }
@@ -325,9 +318,9 @@ pub(super) fn illuminant_white_balance(lighting_preset: LightingPreset) -> Vec3 
     static LIGHT_TENT: std::sync::OnceLock<Vec3> = std::sync::OnceLock::new();
     static ILLUMINANT_A: std::sync::OnceLock<Vec3> = std::sync::OnceLock::new();
 
-    if !lighting_preset.uses_white_balance() {
-        return Vec3::ONE;
-    }
+    // The match is the only place that lists the adapted presets; the test
+    // `illuminant_white_balance_matches_direct_computation_for_all_presets` keeps it in step
+    // with `LightingPreset::uses_white_balance`.
     let cell = match lighting_preset {
         LightingPreset::Incandescent => &INCANDESCENT,
         LightingPreset::RingLights => &RING_LIGHTS,
@@ -355,20 +348,15 @@ pub(super) fn illuminant_white_balance(lighting_preset: LightingPreset) -> Vec3 
 ///
 /// It is applied to luminance only: a per-RGB-channel curve shifts hue on saturated colors.
 #[must_use]
-#[expect(
-    clippy::many_single_char_names,
-    reason = "ACES filmic tonemap (Narkowicz 2015) fit constants, named a..e to match \
-              the canonical y*(a*y+b) / (y*(c*y+d)+e) formula as published everywhere \
-              it's referenced; renaming them would only obscure the connection to the \
-              reference formula for anyone checking this against the source"
-)]
 pub fn aces_tonemap(y: f32) -> f32 {
-    let a = 2.51f32;
-    let b = 0.03f32;
-    let c = 2.43f32;
-    let d = 0.59f32;
-    let e = 0.14f32;
-    (y * a.mul_add(y, b)) / y.mul_add(c.mul_add(y, d), e)
+    // The ACES filmic tonemap (Narkowicz 2015) fit constants of the published formula
+    // `y * (a * y + b) / (y * (c * y + d) + e)`, named for their place in it.
+    let num_slope = 2.51f32;
+    let num_offset = 0.03f32;
+    let den_slope = 2.43f32;
+    let den_offset = 0.59f32;
+    let den_floor = 0.14f32;
+    (y * num_slope.mul_add(y, num_offset)) / y.mul_add(den_slope.mul_add(y, den_offset), den_floor)
 }
 
 /// Converts a CIE XYZ radiance sample to encoded 8-bit RGBA in an arbitrary wide-gamut
@@ -395,7 +383,7 @@ pub fn xyz_to_rgb_in_space(xyz: Vec3, space: crate::color::ColorSpace) -> [u8; 4
 ///
 /// The two curves differ most in deep shadow (about 8.5 of 255 levels near linear x 0.002)
 /// and by under about 1.5 levels for 0.1 to 0.9. The regression test is
-/// `tests/color_tests.rs::
+/// `tests/color_tests/main.rs::
 /// srgb_encode_matches_xyz_to_srgb_gamma_reference_within_the_known_gamma_curve_difference`.
 #[must_use]
 pub fn xyz_to_srgb_gamma(xyz: Vec3) -> [u8; 4] {

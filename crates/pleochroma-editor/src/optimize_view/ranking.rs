@@ -2,17 +2,25 @@
 //! a row of its own, the outcome a selected candidate stands for, and the sentence that
 //! sums a run up.
 
-use super::{OptimizeResultLine, cancelled_note, direction_of, look_badge::LookBadge, polish_note};
-use pleochroma::color::metrics::{FaceUpTone, PatternFigures};
+use super::{
+    OptimizeResultLine, after_evaluations, changes::candidate_change_count, direction_of,
+    look_badge::LookBadge, polish_sentence, score_direction,
+};
+use crate::figure_change::OPTIMIZE_PATTERN_ROW_NOISE_POINTS;
+use pleochroma::{
+    cast::f64_to_f32,
+    color::metrics::{FaceUpTone, PatternFigures},
+};
 use pleochroma_cut_core::{
-    OptimizeCandidate, OptimizeOutcome, OptimizeResult, ToneGoal, optimize::display_score,
+    Design, OptimizeCandidate, OptimizeOutcome, OptimizeResult, ToneGoal, optimize::display_score,
 };
 
 /// One row of the candidate list, every cell already formatted.
 ///
 /// The `*_direction` fields are `1` when the figure is better than the starting stone's,
-/// `-1` when it is worse and `0` when it is the same (or the row is the starting stone
-/// itself), so a front end can colour a cell without parsing the text.
+/// `-1` when it is worse and `0` when both read the same at the precision the cell shows
+/// (or the row is the starting stone itself), so a front end can color a cell without
+/// parsing the text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CandidateLine {
     /// `"Start"` for the starting stone, else the rank: `"1"` is the best candidate.
@@ -27,24 +35,28 @@ pub struct CandidateLine {
     pub extinction: String,
     /// Yield loss, as a percentage; lower is better.
     pub yield_loss: String,
-    /// How many tiers the candidate changes; `"-"` for the starting stone.
+    /// How many tiers applying the candidate changes, relation followers and mast-only
+    /// changes included; `"-"` for the starting stone or a candidate that no longer fits
+    /// the design.
     pub changed: String,
-    /// Direction of the score against the starting stone, judged on the internal loss.
+    /// Direction of the score against the starting stone, judged on the displayed score
+    /// rounded to two decimals; when either loss is off the 0..100 scale, the loss decides.
     pub score_direction: i32,
-    /// Direction of the windowing figure.
+    /// Direction of the windowing figure, judged at the one decimal the cell shows.
     pub windowing_direction: i32,
-    /// Direction of the brilliance figure.
+    /// Direction of the brilliance figure, judged at the one decimal the cell shows.
     pub brilliance_direction: i32,
-    /// Direction of the extinction figure.
+    /// Direction of the extinction figure, judged at the one decimal the cell shows.
     pub extinction_direction: i32,
-    /// Direction of the yield loss figure.
+    /// Direction of the yield loss figure, judged at the one decimal the cell shows.
     pub yield_direction: i32,
     /// The face-up lightness, `"L* 62.3"`; `"-"` when the run did not measure the tone.
     pub tone: String,
-    /// Direction of the tone against the starting stone: judged on L* for a lighter goal and
-    /// on chroma for a deeper one, `0` when the tone was not weighted or for the start row.
+    /// Direction of the tone against the starting stone, judged at one decimal: on L* for a
+    /// lighter goal and on chroma for a deeper one, `0` when the tone was not weighted or
+    /// for the start row.
     pub tone_direction: i32,
-    /// The swatch of the face-up colour, display sRGB; `None` without a tone.
+    /// The swatch of the face-up color, display sRGB; `None` without a tone.
     pub tone_srgb: Option<[u8; 3]>,
     /// Whether the candidate keeps the design's look; `None` for the start row, for a
     /// keep-look run (every candidate keeps it) and until [`super::attach_look_badges`] runs.
@@ -52,7 +64,8 @@ pub struct CandidateLine {
 }
 
 /// The tone cell: `"L* 62.3"`, or `"-"` without a tone.
-fn tone_text(tone: Option<&FaceUpTone>) -> String {
+#[must_use]
+pub fn tone_text(tone: Option<&FaceUpTone>) -> String {
     tone.map_or_else(|| "-".to_string(), |t| format!("L* {:.1}", t.l_star))
 }
 
@@ -80,8 +93,14 @@ pub fn baseline_line(result: &OptimizeResult) -> CandidateLine {
 }
 
 /// The candidate rows of `result`, best first, each compared with the starting stone.
+///
+/// `design` is the design the run started from: the `changed` cell counts every tier
+/// applying the candidate would change, relation followers and mast-only changes
+/// included, and reads `"-"` when the candidate no longer fits that design. Every
+/// direction is judged at the precision its cell shows, so two cells that read the same
+/// figure are never colored as better or worse.
 #[must_use]
-pub fn candidate_lines(result: &OptimizeResult) -> Vec<CandidateLine> {
+pub fn candidate_lines(result: &OptimizeResult, design: &Design) -> Vec<CandidateLine> {
     let before = &result.outcome;
     let tone_direction = |candidate: &OptimizeCandidate| match (
         result.tone_goal,
@@ -89,10 +108,10 @@ pub fn candidate_lines(result: &OptimizeResult) -> Vec<CandidateLine> {
         candidate.tone,
     ) {
         (Some(ToneGoal::Lighter), Some(start), Some(now)) => {
-            direction_of(now.l_star - start.l_star, true)
+            direction_of(start.l_star, now.l_star, 1, true)
         }
         (Some(ToneGoal::Deeper), Some(start), Some(now)) => {
-            direction_of(now.chroma - start.chroma, true)
+            direction_of(start.chroma, now.chroma, 1, true)
         }
         _ => 0,
     };
@@ -107,23 +126,31 @@ pub fn candidate_lines(result: &OptimizeResult) -> Vec<CandidateLine> {
             brilliance: percent(candidate.after.tilt_brilliance_pct),
             extinction: percent(candidate.after.extinction_pct),
             yield_loss: percent(candidate.yield_loss_pct),
-            changed: candidate.changes.len().to_string(),
-            // Judged on the internal loss (lower is better); the cell above shows `100 - loss`.
-            score_direction: direction_of(candidate.score - before.before_score, false),
+            changed: candidate_change_count(design, candidate)
+                .map_or_else(|_| "-".to_string(), |count| count.to_string()),
+            score_direction: score_direction(before.before_score, candidate.score),
             windowing_direction: direction_of(
-                candidate.after.windowing_pct - before.before.windowing_pct,
+                before.before.windowing_pct,
+                candidate.after.windowing_pct,
+                1,
                 false,
             ),
             brilliance_direction: direction_of(
-                candidate.after.tilt_brilliance_pct - before.before.tilt_brilliance_pct,
+                before.before.tilt_brilliance_pct,
+                candidate.after.tilt_brilliance_pct,
+                1,
                 true,
             ),
             extinction_direction: direction_of(
-                candidate.after.extinction_pct - before.before.extinction_pct,
+                before.before.extinction_pct,
+                candidate.after.extinction_pct,
+                1,
                 false,
             ),
             yield_direction: direction_of(
-                candidate.yield_loss_pct - before.before_yield_loss_pct,
+                before.before_yield_loss_pct,
+                candidate.yield_loss_pct,
+                1,
                 false,
             ),
             tone: tone_text(candidate.tone.as_ref()),
@@ -136,53 +163,75 @@ pub fn candidate_lines(result: &OptimizeResult) -> Vec<CandidateLine> {
 
 /// The outcome that selecting `candidate` stands for.
 ///
-/// It is `base` with the candidate's changes and figures in place of the best result's.
-/// This is what the preview, the compare window and the table of changed tiers read, all
-/// of which take an outcome.
+/// It is `base`'s run facts (the starting figures and score, the yield loss, the
+/// evaluation count and the cancellation and polish figures) with the candidate's
+/// changes, figures and provenance in place of the best result's. Every field is copied
+/// on its own, so `base`'s provenance and change list are never cloned; a new field of
+/// [`OptimizeOutcome`] forces the choice here at compile time. This is what the preview,
+/// the compare window and the table of changed tiers read, all of which take an outcome.
 #[must_use]
 pub fn candidate_outcome(base: &OptimizeOutcome, candidate: &OptimizeCandidate) -> OptimizeOutcome {
     OptimizeOutcome {
         provenance: candidate.provenance.clone(),
-        changes: candidate.changes.clone(),
+        before: base.before,
+        before_score: base.before_score,
+        before_yield_loss_pct: base.before_yield_loss_pct,
         after: candidate.after,
         after_score: candidate.score,
         after_yield_loss_pct: candidate.yield_loss_pct,
-        ..base.clone()
+        evaluations: base.evaluations,
+        changes: candidate.changes.clone(),
+        cancelled: base.cancelled,
+        polish_evaluations: base.polish_evaluations,
+        polish_improvement: base.polish_improvement,
     }
 }
 
 /// The sentence above the candidate list: what the run found, in plain words.
 ///
-/// A run that found nothing better says so plainly and says nothing was changed.
-/// `elapsed_secs` is the wall time of the run, when known.
+/// A cancelled run says first that it was stopped: after how many evaluations (or before
+/// its first), how many candidates it kept and how many tiers the best changes, or that
+/// nothing was changed. A finished run that found nothing better says so plainly and says
+/// nothing was changed. A run that found candidates says how many, in how many evaluations
+/// and starts, and how many tiers the best changes, relation followers and mast-only
+/// changes included; its clause says the candidate no longer fits when it cannot be
+/// materialized against `design`. `elapsed_secs` is the wall time of the run, when known.
+///
+/// The sentence is one plain sentence for the cutter: geometry facts, polish figures and
+/// search counters are in [`optimize_run_details`], not in brackets after it.
 #[must_use]
-pub fn optimize_run_status(result: &OptimizeResult, elapsed_secs: Option<f32>) -> String {
+pub fn optimize_run_status(
+    result: &OptimizeResult,
+    design: &Design,
+    elapsed_secs: Option<f32>,
+) -> String {
     let outcome = &result.outcome;
     let time = elapsed_secs.map_or_else(String::new, |secs| format!(", {secs:.1} s"));
-    let geometry = outcome.provenance.as_ref().map_or_else(String::new, |p| {
-        format!(
-            " {} {} projection(s) rejected before optics; {} trial stone(s) reached the quick optics.",
-            p.preservation.summary(),
-            p.diagnostics.rejected,
-            // Phase 4 of `SearchDiagnostics`: a trial that passed the closure, girdle and
-            // manufacturability gates and was scored. Without it a run that found nothing cannot
-            // say whether its trials were refused before the optics or measured and not better.
-            p.diagnostics.phase_calls[4]
-        )
-    });
-    let notes = format!(
-        "{}{}{geometry}",
-        cancelled_note(outcome),
-        polish_note(outcome)
-    );
+    if outcome.cancelled {
+        let stopped = after_evaluations(outcome.evaluations);
+        return result.candidates.first().map_or_else(
+            || format!("Optimize was stopped {stopped}; nothing was changed."),
+            |best| {
+                format!(
+                    "Optimize was stopped {stopped}. It kept {} candidate{}; the best {}.",
+                    result.candidates.len(),
+                    if result.candidates.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    best_change_phrase(result, best, design)
+                )
+            },
+        );
+    }
     match result.candidates.first() {
-        None if outcome.evaluations == 0 => format!(
-            "Nothing could be changed with these settings: no tier was free to move. Check \
-             \"Only Selected Tiers\" and the angle ranges.{notes}"
-        ),
+        None if outcome.evaluations == 0 => "Nothing could be changed with these settings: no \
+             tier was free to move. Check \"Only Selected Tiers\" and the angle ranges."
+            .to_string(),
         None if result.keep_look => format!(
             "No better design keeps this look in {} evaluation{}{}{time}. Turn off Keep the \
-             Design's Look to let Optimize reshape it. No meets were relaxed.{notes}",
+             Design's Look to let Optimize reshape it. No meets were relaxed.",
             outcome.evaluations,
             if outcome.evaluations == 1 { "" } else { "s" },
             starts_note(result, false)
@@ -190,13 +239,13 @@ pub fn optimize_run_status(result: &OptimizeResult, elapsed_secs: Option<f32>) -
         None => format!(
             "No better arrangement found in {} evaluation{}{}{time}. The tiers it was allowed to \
              change produced no better feasible result within this budget, so nothing was changed. \
-             No meets were relaxed.{notes}",
+             No meets were relaxed.",
             outcome.evaluations,
             if outcome.evaluations == 1 { "" } else { "s" },
             starts_note(result, false)
         ),
         Some(best) => format!(
-            "Found {} candidate{} in {} evaluation{}{}{time}. The best changes {} tier{}{}.{notes}",
+            "Found {} candidate{} in {} evaluation{}{}{time}. The best {}.",
             result.candidates.len(),
             if result.candidates.len() == 1 {
                 ""
@@ -206,38 +255,173 @@ pub fn optimize_run_status(result: &OptimizeResult, elapsed_secs: Option<f32>) -
             outcome.evaluations,
             if outcome.evaluations == 1 { "" } else { "s" },
             starts_note(result, true),
-            best.changes.len(),
-            if best.changes.len() == 1 { "" } else { "s" },
-            if result.keep_look {
-                " and keeps the design's look"
-            } else {
-                ""
-            }
+            best_change_phrase(result, best, design)
         ),
     }
+}
+
+/// "changes K tiers" (or "candidate no longer fits this design") for the status sentence:
+/// the count is the best candidate's materialized changed tiers, relation followers and
+/// mast-only changes included, with the keep-look clause when the run searched for a look.
+fn best_change_phrase(
+    result: &OptimizeResult,
+    best: &OptimizeCandidate,
+    design: &Design,
+) -> String {
+    candidate_change_count(design, best).map_or_else(
+        |_| "candidate no longer fits this design".to_string(),
+        |count| {
+            format!(
+                "changes {count} tier{}{}",
+                if count == 1 { "" } else { "s" },
+                if result.keep_look {
+                    " and keeps the design's look"
+                } else {
+                    ""
+                }
+            )
+        },
+    )
+}
+
+/// How a search ended, for the kind of its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnding {
+    /// The run finished and its best candidate scores better than the starting stone.
+    Found,
+    /// The run finished and its best candidate scores no better than the starting stone.
+    NoGain,
+    /// The run finished without a candidate.
+    Nothing,
+    /// The run was stopped before it finished.
+    Stopped,
+}
+
+/// The ending of a run that was `cancelled` or not, kept candidates (`has_candidates`) or
+/// not, and whose best candidate scores better than the start (`best_gains`) or not.
+#[must_use]
+pub const fn run_ending(cancelled: bool, has_candidates: bool, best_gains: bool) -> RunEnding {
+    if cancelled {
+        RunEnding::Stopped
+    } else if !has_candidates {
+        RunEnding::Nothing
+    } else if best_gains {
+        RunEnding::Found
+    } else {
+        RunEnding::NoGain
+    }
+}
+
+/// The status line of a run: `summary` (see [`optimize_run_status`]), led by the warning
+/// that the best candidate should not be applied when it gains nothing.
+#[must_use]
+pub fn run_status(ending: RunEnding, summary: &str) -> String {
+    if ending == RunEnding::NoGain {
+        format!(
+            "The best candidate scores no better than the starting stone, so applying it is \
+             not recommended. {summary}"
+        )
+    } else {
+        summary.to_owned()
+    }
+}
+
+/// The message shown when a run lands, from its `status` line ([`run_status`]).
+#[must_use]
+pub fn run_message(ending: RunEnding, status: &str) -> String {
+    if ending == RunEnding::Found {
+        format!("Optimize finished. {status}")
+    } else {
+        status.to_owned()
+    }
+}
+
+/// "1 tier" or "N tiers".
+fn counted_tiers(tiers: usize) -> String {
+    format!("{tiers} tier{}", if tiers == 1 { "" } else { "s" })
+}
+
+/// The status line after Apply. `picked` is the applied candidate's place in the list
+/// (counted from one) and the length of the list, when known.
+#[must_use]
+pub fn applied_status(picked: Option<(usize, usize)>, tiers: usize) -> String {
+    let changed = counted_tiers(tiers);
+    picked.map_or_else(
+        || format!("Applied: {changed} changed."),
+        |(place, count)| format!("Applied: candidate {place} of {count}, {changed} changed."),
+    )
+}
+
+/// The message shown after Apply changed `tiers` tiers.
+#[must_use]
+pub fn applied_message(tiers: usize) -> String {
+    let noun = if tiers == 1 { "change" } else { "changes" };
+    format!("Applied {tiers} tier {noun} from Optimize.")
+}
+
+/// The run's geometry facts and search counters as short detail lines, one per fact, for
+/// a details view or the log under the status sentence.
+///
+/// The polish sentence comes first when the polish stage ran. With provenance the lines
+/// add what the geometry gate measured on the accepted state (original meets kept, new
+/// boundary points, the largest meet gap at four decimals, in mm or design units) and,
+/// when any rating was attempted, how many trial stones were refused before rating and how
+/// many were rated. Counters that do not survive serialization read as zero and that line
+/// is left out rather than reported as a fact. Empty without polish work and provenance.
+#[must_use]
+pub fn optimize_run_details(result: &OptimizeResult) -> Vec<String> {
+    let outcome = &result.outcome;
+    let mut lines: Vec<String> = polish_sentence(outcome).into_iter().collect();
+    let Some(provenance) = &outcome.provenance else {
+        return lines;
+    };
+    let facts = provenance.preservation;
+    lines.push(format!(
+        "{} original meet{} kept.",
+        facts.original_meets,
+        if facts.original_meets == 1 { "" } else { "s" }
+    ));
+    lines.push(if facts.added_meets == 0 {
+        "No new boundary points.".to_string()
+    } else {
+        format!(
+            "{} new boundary point{}.",
+            facts.added_meets,
+            if facts.added_meets == 1 { "" } else { "s" }
+        )
+    });
+    lines.push(facts.max_residual_mm.map_or_else(
+        || {
+            format!(
+                "Largest meet gap {:.4} design units.",
+                facts.max_residual_units
+            )
+        },
+        |mm| format!("Largest meet gap {mm:.4} mm."),
+    ));
+    // Phase 4 of `SearchDiagnostics` counts the fast-optics ratings; the field is
+    // skipped on the wire, so a deserialized result reads zero for both counters.
+    let refused = provenance.diagnostics.rejected;
+    let rated = provenance.diagnostics.phase_calls[4];
+    if refused + rated > 0 {
+        lines.push(format!(
+            "{refused} trial stone{} refused before rating; {rated} rated.",
+            if refused == 1 { "" } else { "s" }
+        ));
+    }
+    lines
 }
 
 /// The line under the pattern rows of the Optimize result.
 pub const PATTERN_ROWS_NOTE: &str =
     "Pattern rows are rated table up and rocked under the grading tray.";
 
-/// The label of the offer that opens Paths after a flat Optimize run.
-pub const EXPLORE_PATHS_OFFER_LABEL: &str = "Explore Paths";
-
-/// How many rounded points a pattern figure may move and still read "same".
-///
-/// A start value until the owner's calibration sessions.
-const PATTERN_ROW_SAME_BAND_POINTS: f32 = 2.0;
-
 /// The displayed score gain, in points, under which a run counts as a small gain.
-///
-/// A start value until the owner's calibration sessions.
-pub const OFFER_SMALL_GAIN_POINTS: f32 = 0.5;
+const OFFER_SMALL_GAIN_POINTS: f32 = 0.5;
 
-/// The largest angle change, in degrees, under which a run counts as changing nothing.
-///
-/// A start value until the owner's calibration sessions.
-pub const OFFER_SMALL_ANGLE_DEG: f64 = 1.0;
+/// The largest angle change, in degrees, under which a small-gain run's offer says it
+/// changed little instead of only a small gain.
+const OFFER_SMALL_ANGLE_DEG: f64 = 1.0;
 
 /// One pattern row: the figure rounded to whole points, the signed change and a verdict.
 ///
@@ -254,7 +438,7 @@ fn pattern_row(
     let before = before.round();
     let after = after.round();
     let delta = after - before;
-    let direction = if delta.abs() <= PATTERN_ROW_SAME_BAND_POINTS {
+    let direction = if delta.abs() <= f64_to_f32(OPTIMIZE_PATTERN_ROW_NOISE_POINTS) {
         0
     } else if (delta > 0.0) == higher_is_better {
         1
@@ -317,10 +501,16 @@ pub fn pattern_result_rows(
     .collect()
 }
 
-/// The sentence of the "Explore Paths" offer after a run that changed nothing or little, or
-/// `None` when the run found a real gain (and for a cancelled run, which is not finished).
+/// The sentence of the "Explore Paths" offer after a run that found no candidate or a
+/// small gain, or `None` when the run found a real gain (and for a cancelled run, which is
+/// not finished).
 ///
 /// The offer leads to the Paths mode, which tries the structural changes Optimize cannot make.
+/// The checks run in this order: a cancelled run offers nothing; a run with no candidate
+/// says it found no better angles; a best candidate whose displayed gain is at least
+/// `OFFER_SMALL_GAIN_POINTS` is a real result and offers nothing; a gain under that with
+/// no tier moved by `OFFER_SMALL_ANGLE_DEG` or more says the run changed little; any other
+/// small gain says only that it is small.
 #[must_use]
 pub fn explore_paths_offer(result: &OptimizeResult) -> Option<String> {
     if result.outcome.cancelled {
@@ -330,6 +520,10 @@ pub fn explore_paths_offer(result: &OptimizeResult) -> Option<String> {
         return Some("Optimize found no better angles.".to_string());
     };
     let gain = display_score(best.score) - display_score(result.outcome.before_score);
+    if gain >= OFFER_SMALL_GAIN_POINTS {
+        return None;
+    }
+    let gain = gain.max(0.0);
     let largest_deg = best
         .changes
         .iter()
@@ -337,17 +531,15 @@ pub fn explore_paths_offer(result: &OptimizeResult) -> Option<String> {
         .fold(0.0_f64, f64::max);
     if largest_deg < OFFER_SMALL_ANGLE_DEG {
         Some(format!(
-            "Optimize found no better angles: the best candidate changes no tier by more than \
-             {:.1}°.",
-            largest_deg.max(0.1)
-        ))
-    } else if gain < OFFER_SMALL_GAIN_POINTS {
-        Some(format!(
-            "Optimize found only a small gain: {:.2} points.",
-            gain.max(0.0)
+            "Optimize changed little: the best candidate moves no tier by more than {:.1}° and \
+             gains {:.2} points.",
+            largest_deg.max(0.1),
+            gain
         ))
     } else {
-        None
+        Some(format!(
+            "Optimize found only a small gain: {gain:.2} points."
+        ))
     }
 }
 
@@ -370,458 +562,4 @@ fn starts_note(result: &OptimizeResult, with_origin: bool) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{EditorSession, optimize_view::look_badge::attach_look_badges};
-    use pleochroma_cut_core::{AngleChange, LookReport, ObjectiveComponents};
-
-    fn components(windowing: f32, extinction: f32, brilliance: f32) -> ObjectiveComponents {
-        ObjectiveComponents {
-            windowing_pct: windowing,
-            extinction_pct: extinction,
-            tilt_brilliance_pct: brilliance,
-        }
-    }
-
-    fn change(index: usize, from_deg: f64, to_deg: f64) -> AngleChange {
-        AngleChange {
-            index,
-            from_deg,
-            to_deg,
-        }
-    }
-
-    fn candidate(
-        after: ObjectiveComponents,
-        score: f32,
-        yield_loss_pct: f32,
-        changes: Vec<AngleChange>,
-    ) -> OptimizeCandidate {
-        OptimizeCandidate {
-            provenance: None,
-            preservation_baseline: None,
-            changes,
-            mast_changes: Vec::new(),
-            after,
-            score,
-            yield_loss_pct,
-            tone: None,
-            look: None,
-        }
-    }
-
-    fn tone(l_star: f32, chroma: f32) -> FaceUpTone {
-        FaceUpTone {
-            l_star,
-            chroma,
-            srgb: [10, 20, 30],
-            ..FaceUpTone::NONE
-        }
-    }
-
-    /// `sample_result` with tones: the start at L* 50 / C* 20; the best is lighter and
-    /// weaker, the second darker and stronger.
-    fn toned_result(goal: Option<ToneGoal>) -> OptimizeResult {
-        let mut result = sample_result();
-        result.tone_before = Some(tone(50.0, 20.0));
-        result.tone_goal = goal;
-        result.candidates[0].tone = Some(tone(62.3, 15.0));
-        result.candidates[1].tone = Some(tone(40.0, 30.0));
-        result
-    }
-
-    /// A start of 12.5 / 8 / 60 (score 20, yield loss 30) and two candidates: the first
-    /// trades extinction for windowing and brilliance, the second changes nothing but yield.
-    fn sample_result() -> OptimizeResult {
-        let best = candidate(
-            components(9.3, 11.0, 65.0),
-            15.0,
-            25.0,
-            vec![change(3, -40.0, -41.5), change(5, 38.0, 39.0)],
-        );
-        let second = candidate(
-            components(12.5, 8.0, 60.0),
-            19.0,
-            28.0,
-            vec![change(3, -40.0, -40.5)],
-        );
-        OptimizeResult {
-            outcome: OptimizeOutcome {
-                provenance: None,
-                before: components(12.5, 8.0, 60.0),
-                before_score: 20.0,
-                before_yield_loss_pct: 30.0,
-                after: best.after,
-                after_score: best.score,
-                after_yield_loss_pct: best.yield_loss_pct,
-                evaluations: 42,
-                changes: best.changes.clone(),
-                cancelled: false,
-                polish_evaluations: 0,
-                polish_improvement: 0.0,
-            },
-            mast_changes: Vec::new(),
-            candidates: vec![best, second],
-            tone_before: None,
-            tone_goal: None,
-            lighting: pleochroma_cut_core::CANONICAL_LIGHTING_PRESET,
-            starts_run: 1,
-            best_start: 0,
-            keep_look: false,
-        }
-    }
-
-    #[test]
-    fn the_starting_stone_has_a_row_of_its_own() {
-        let line = baseline_line(&sample_result());
-        assert_eq!(line.rank, "Start");
-        assert_eq!(line.tone, "-", "no tone measured shows a dash");
-        assert_eq!(line.tone_srgb, None);
-        assert_eq!(line.score, "80.00", "the loss 20 reads 100 - 20");
-        assert_eq!(line.windowing, "12.5%");
-        assert_eq!(line.brilliance, "60.0%");
-        assert_eq!(line.extinction, "8.0%");
-        assert_eq!(line.yield_loss, "30.0%");
-        assert_eq!(line.changed, "-");
-        assert_eq!(line.score_direction, 0);
-        assert_eq!(line.windowing_direction, 0);
-    }
-
-    #[test]
-    fn a_candidate_row_shows_rank_figures_and_the_number_of_changed_tiers() {
-        let lines = candidate_lines(&sample_result());
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].rank, "1");
-        assert_eq!(lines[0].score, "85.00", "the loss 15 reads 100 - 15");
-        assert_eq!(lines[0].windowing, "9.3%");
-        assert_eq!(lines[0].brilliance, "65.0%");
-        assert_eq!(lines[0].extinction, "11.0%");
-        assert_eq!(lines[0].yield_loss, "25.0%");
-        assert_eq!(lines[0].changed, "2");
-        assert_eq!(lines[1].rank, "2");
-        assert_eq!(lines[1].changed, "1");
-    }
-
-    #[test]
-    fn each_cell_says_whether_it_beats_the_starting_stone() {
-        let lines = candidate_lines(&sample_result());
-        let best = &lines[0];
-        assert_eq!(
-            best.score_direction, 1,
-            "a higher displayed score (a lower loss) is better"
-        );
-        assert_eq!(best.windowing_direction, 1, "less windowing is better");
-        assert_eq!(best.brilliance_direction, 1, "more brilliance is better");
-        assert_eq!(best.extinction_direction, -1, "more extinction is worse");
-        assert_eq!(best.yield_direction, 1, "less yield loss is better");
-
-        let second = &lines[1];
-        assert_eq!(
-            second.windowing_direction, 0,
-            "the same figure is unchanged"
-        );
-        assert_eq!(second.brilliance_direction, 0);
-        assert_eq!(second.extinction_direction, 0);
-        assert_eq!(second.yield_direction, 1);
-    }
-
-    #[test]
-    fn the_tone_cell_shows_lightness_and_the_swatch() {
-        let result = toned_result(None);
-        let start = baseline_line(&result);
-        assert_eq!(start.tone, "L* 50.0");
-        assert_eq!(start.tone_srgb, Some([10, 20, 30]));
-        let lines = candidate_lines(&result);
-        assert_eq!(lines[0].tone, "L* 62.3");
-        assert_eq!(lines[0].tone_srgb, Some([10, 20, 30]));
-        assert_eq!(
-            lines[0].tone_direction, 0,
-            "an unweighted tone is not judged"
-        );
-        assert_eq!(lines[1].tone_direction, 0);
-    }
-
-    #[test]
-    fn the_tone_direction_follows_the_goal() {
-        let lighter = candidate_lines(&toned_result(Some(ToneGoal::Lighter)));
-        assert_eq!(lighter[0].tone_direction, 1, "L* rose");
-        assert_eq!(lighter[1].tone_direction, -1, "L* fell");
-        let deeper = candidate_lines(&toned_result(Some(ToneGoal::Deeper)));
-        assert_eq!(deeper[0].tone_direction, -1, "chroma fell");
-        assert_eq!(deeper[1].tone_direction, 1, "chroma rose");
-    }
-
-    #[test]
-    fn a_run_without_candidates_has_no_rows() {
-        let mut result = sample_result();
-        result.candidates.clear();
-        assert_eq!(candidate_lines(&result), Vec::<CandidateLine>::new());
-    }
-
-    #[test]
-    fn selecting_a_candidate_gives_the_outcome_with_its_changes_and_figures() {
-        let result = sample_result();
-        let outcome = candidate_outcome(&result.outcome, &result.candidates[1]);
-        assert_eq!(outcome.changes, result.candidates[1].changes);
-        assert_eq!(outcome.after, result.candidates[1].after);
-        assert_eq!(outcome.after_score, 19.0);
-        assert_eq!(outcome.after_yield_loss_pct, 28.0);
-        // Everything that describes the start and the run stays.
-        assert_eq!(outcome.before, result.outcome.before);
-        assert_eq!(outcome.before_score, 20.0);
-        assert_eq!(outcome.evaluations, 42);
-    }
-
-    #[test]
-    fn the_best_candidate_is_the_plain_outcome() {
-        let result = sample_result();
-        assert_eq!(
-            candidate_outcome(&result.outcome, &result.candidates[0]),
-            result.outcome
-        );
-    }
-
-    #[test]
-    fn the_status_counts_candidates_and_the_tiers_the_best_changes() {
-        let text = optimize_run_status(&sample_result(), Some(12.34));
-        assert_eq!(
-            text,
-            "Found 2 candidates in 42 evaluations, 12.3 s. The best changes 2 tiers."
-        );
-        assert!(!optimize_run_status(&sample_result(), None).contains(" s."));
-    }
-
-    #[test]
-    fn a_run_with_several_starts_says_how_many_and_where_the_best_came_from() {
-        let mut result = sample_result();
-        result.starts_run = 8;
-        result.best_start = 3;
-        assert_eq!(
-            optimize_run_status(&result, Some(12.34)),
-            "Found 2 candidates in 42 evaluations across 8 starts (the best came from \
-             start 4), 12.3 s. The best changes 2 tiers."
-        );
-        result.candidates.clear();
-        result.outcome.changes.clear();
-        let text = optimize_run_status(&result, None);
-        assert!(
-            text.starts_with("No better arrangement found in 42 evaluations across 8 starts."),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_run_that_found_nothing_better_says_so_plainly() {
-        let mut result = sample_result();
-        result.candidates.clear();
-        result.outcome.changes.clear();
-        let text = optimize_run_status(&result, None);
-        assert!(
-            text.starts_with("No better arrangement found in 42 evaluations."),
-            "{text}"
-        );
-        assert!(text.contains("nothing was changed"), "{text}");
-    }
-
-    #[test]
-    fn a_run_with_no_free_tier_says_nothing_could_move() {
-        let mut result = sample_result();
-        result.candidates.clear();
-        result.outcome.changes.clear();
-        result.outcome.evaluations = 0;
-        let text = optimize_run_status(&result, None);
-        assert!(
-            text.starts_with("Nothing could be changed with these settings"),
-            "{text}"
-        );
-        assert!(text.contains("Only Selected Tiers"), "{text}");
-    }
-
-    #[test]
-    fn the_status_notes_cancellation_and_the_polish_stage() {
-        let mut result = sample_result();
-        result.outcome.cancelled = true;
-        result.outcome.polish_evaluations = 9;
-        result.outcome.polish_improvement = 0.25;
-        let text = optimize_run_status(&result, None);
-        assert!(text.contains("cancelled"), "{text}");
-        assert!(text.contains("polish: +0.25 in 9 evaluations"), "{text}");
-    }
-
-    #[test]
-    fn a_keep_look_run_that_found_nothing_says_how_to_reshape() {
-        let mut result = sample_result();
-        result.keep_look = true;
-        result.candidates.clear();
-        result.outcome.changes.clear();
-        assert_eq!(
-            optimize_run_status(&result, Some(2.0)),
-            "No better design keeps this look in 42 evaluations, 2.0 s. Turn off Keep the \
-             Design's Look to let Optimize reshape it. No meets were relaxed."
-        );
-        result.outcome.evaluations = 0;
-        let text = optimize_run_status(&result, None);
-        assert!(
-            text.starts_with("Nothing could be changed with these settings"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_keep_look_run_that_found_candidates_says_the_look_is_kept() {
-        let mut result = sample_result();
-        result.keep_look = true;
-        assert_eq!(
-            optimize_run_status(&result, Some(12.34)),
-            "Found 2 candidates in 42 evaluations, 12.3 s. The best changes 2 tiers and keeps \
-             the design's look."
-        );
-    }
-
-    fn figures(observer: f32, static_pct: f32, evenness: f32) -> PatternFigures {
-        let mut figures = PatternFigures::default();
-        figures.center.observer_pct = observer;
-        figures.center.static_pct = static_pct;
-        figures.center.zone_evenness = evenness;
-        figures
-    }
-
-    #[test]
-    fn without_figures_there_are_no_pattern_rows() {
-        assert_eq!(
-            pattern_result_rows(None, Some((41.0, 37.0))),
-            [] as [OptimizeResultLine; 0]
-        );
-    }
-
-    #[test]
-    fn the_pattern_rows_compare_before_and_after_with_a_verdict() {
-        let before = figures(27.0, 11.0, 0.42);
-        let after = figures(31.0, 19.0, 0.40);
-        let rows = pattern_result_rows(Some((&before, &after)), Some((41.0, 37.0)));
-        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "Contrast",
-                "Viewer's reflection (center)",
-                "Static area (center)",
-                "Light mix (center)"
-            ]
-        );
-        assert_eq!(rows[0].before, "41");
-        assert_eq!(rows[0].after, "37 (-4, worse)");
-        assert_eq!(rows[0].direction, -1);
-        assert_eq!(rows[1].after, "31 (+4, worse)");
-        assert_eq!(rows[1].direction, -1);
-        assert_eq!(rows[2].after, "19 (+8, worse)");
-        assert_eq!(rows[3].before, "42");
-        assert_eq!(rows[3].after, "40 (-2, same)");
-        assert_eq!(rows[3].direction, 0);
-    }
-
-    #[test]
-    fn a_fall_in_the_reflection_and_the_static_area_reads_better() {
-        let before = figures(27.0, 20.0, 0.42);
-        let after = figures(10.0, 5.0, 0.60);
-        let rows = pattern_result_rows(Some((&before, &after)), None);
-        assert_eq!(rows.len(), 3, "no Contrast row without a Contrast");
-        assert!(rows.iter().all(|row| row.direction == 1), "{rows:?}");
-        assert_eq!(rows[2].after, "60 (+18, better)");
-    }
-
-    #[test]
-    fn a_figure_that_is_not_a_number_leaves_its_row_out() {
-        let before = figures(27.0, 11.0, 0.42);
-        let after = figures(31.0, f32::NAN, 0.40);
-        let rows = pattern_result_rows(Some((&before, &after)), Some((f32::NAN, 37.0)));
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].label, "Viewer's reflection (center)");
-        assert_eq!(rows[1].label, "Light mix (center)");
-    }
-
-    #[test]
-    fn a_run_without_candidates_offers_paths() {
-        let mut result = sample_result();
-        result.candidates.clear();
-        result.outcome.changes.clear();
-        assert_eq!(
-            explore_paths_offer(&result).as_deref(),
-            Some("Optimize found no better angles.")
-        );
-    }
-
-    #[test]
-    fn a_run_that_moved_no_tier_by_a_degree_offers_paths() {
-        let mut result = sample_result();
-        result.candidates.truncate(1);
-        result.candidates[0].changes = vec![change(3, -40.0, -40.05)];
-        assert_eq!(
-            explore_paths_offer(&result).as_deref(),
-            Some(
-                "Optimize found no better angles: the best candidate changes no tier by more \
-                 than 0.1°."
-            )
-        );
-    }
-
-    #[test]
-    fn a_run_with_a_small_gain_offers_paths_and_a_real_gain_does_not() {
-        let mut result = sample_result();
-        // Loss 20 to 19.8: a gain of 0.2 points, with angle changes over a degree.
-        result.candidates[0].score = 19.8;
-        result.candidates[0].changes = vec![change(3, -40.0, -43.0)];
-        let text = explore_paths_offer(&result).expect("a small gain is offered");
-        assert!(
-            text.starts_with("Optimize found only a small gain"),
-            "{text}"
-        );
-        // Loss 20 to 15: five points.
-        result.candidates[0].score = 15.0;
-        assert_eq!(explore_paths_offer(&result), None);
-    }
-
-    #[test]
-    fn a_cancelled_run_offers_nothing() {
-        let mut result = sample_result();
-        result.candidates.clear();
-        result.outcome.cancelled = true;
-        assert_eq!(explore_paths_offer(&result), None);
-    }
-
-    #[test]
-    fn the_candidate_rows_carry_no_badge_until_it_is_attached() {
-        assert!(
-            candidate_lines(&sample_result())
-                .iter()
-                .all(|line| line.look.is_none())
-        );
-    }
-
-    #[test]
-    fn attaching_badges_leaves_none_without_a_report() {
-        let result = sample_result();
-        let design = EditorSession::fresh().design;
-        let mut lines = candidate_lines(&result);
-        attach_look_badges(&mut lines, &result, &design);
-        assert!(lines.iter().all(|line| line.look.is_none()));
-    }
-
-    #[test]
-    fn attaching_badges_fills_the_rows_that_have_a_report() {
-        let mut result = sample_result();
-        result.candidates[1].look = Some(LookReport {
-            kept: true,
-            largest_share_change: None,
-            order_swaps: Vec::new(),
-            shape_limit: None,
-        });
-        let design = EditorSession::fresh().design;
-        let mut lines = candidate_lines(&result);
-        attach_look_badges(&mut lines, &result, &design);
-        assert_eq!(lines[0].look, None);
-        let badge = lines[1].look.as_ref().expect("the second row has a badge");
-        assert!(badge.kept);
-        assert_eq!(badge.label, "Look kept");
-    }
-}
+mod tests;

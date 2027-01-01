@@ -57,13 +57,6 @@ fn hdr_within_limit(map: &EnvironmentMap, storage_limit: u64) -> Result<(), Whit
 ///
 /// Returns [`WhittedGpuError::Declined`] when the HDR map or the stone-shadow upload would
 /// exceed `storage_limit` bytes.
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::match_wildcard_for_single_variants,
-        reason = "the only other variant, Constant, exists under cfg(test) alone"
-    )
-)]
 fn environment_upload(
     env: &WhittedGpuEnv<'_>,
     storage_limit: u64,
@@ -104,8 +97,19 @@ fn environment_upload(
             table.iter().map(|v| [v.x, v.y, v.z, 0.0]).collect(),
             [1024, 1, 0, 0],
         ),
-        _ => (vec![[0.0; 4]], [1, 1, 0, 0]),
+        WhittedGpuEnv::Studio {
+            tray_shadow: None, ..
+        } => (vec![[0.0; 4]], [1, 1, 0, 0]),
+        // The test-only constant environment uploads the same one-texel dummy.
+        #[cfg(test)]
+        WhittedGpuEnv::Constant(_) => dummy_environment_upload(),
     })
+}
+
+/// The one-texel dummy environment of a studio without a tray shadow.
+#[cfg(test)]
+fn dummy_environment_upload() -> EnvironmentUpload {
+    (vec![[0.0; 4]], [1, 1, 0, 0])
 }
 
 /// Per-plane frost RGB plus a frosted-finish flag in the fourth channel.
@@ -233,6 +237,20 @@ impl WhittedGpuRenderer {
         prep: &WhittedPrep<'_>,
     ) -> Result<WhittedGpuScene, WhittedGpuError> {
         self.healthy()?;
+        // Ahead of every upload, in every build: a preparation kept across a turn of the sky
+        // holds the old axis.
+        if !prep.is_for(&scene.environment) {
+            return Err(WhittedGpuError::Declined(
+                "Ray-Traced preparation belongs to another sky axis".into(),
+            ));
+        }
+        // The kernel has no zone tables and would tint a zoned stone by its base zone
+        // alone; the CPU chain renders the zones.
+        if prep.zoned.is_some() {
+            return Err(WhittedGpuError::Declined(
+                "Ray-Traced GPU does not trace color zones".into(),
+            ));
+        }
         let pixels = u64::from(scene.width) * u64::from(scene.height);
         if pixels == 0
             || pixels > u64::from(u32::MAX)
@@ -343,6 +361,9 @@ mod shadow_upload_tests {
         studio_rig::StudioRig,
     };
 
+    /// The stone-shadow upload declines a map over the storage limit (it never
+    /// truncates) and lays the texels out after the one-texel pad in the map's own order, which
+    /// distinct texels make visible: a reordered or dropped texel changes the vector.
     #[test]
     fn shadow_upload_obeys_storage_limit_and_preserves_texel_order() {
         let map = TrayShadowMap::from_parts(
@@ -351,7 +372,12 @@ mod shadow_upload_tests {
             2.0,
             2,
             vec![1.0; 4 * TRAY_SHADOW_BANDS],
-            vec![[0.2, 0.4, 0.6]; 4],
+            vec![
+                [0.1, 0.2, 0.3],
+                [0.4, 0.5, 0.6],
+                [0.7, 0.8, 0.9],
+                [1.0, 1.1, 1.2],
+            ],
             TrayShadowKey(42),
         );
         let rig = StudioRig::new(0.0, 0.5);
@@ -364,6 +390,7 @@ mod shadow_upload_tests {
             backdrop: 0.5,
             tray_shadow: Some(&map),
             tray_mirror: None,
+            sky_axis: glam::Vec3::Y,
         };
         assert!(matches!(
             environment_upload(&env, 79),
@@ -374,10 +401,10 @@ mod shadow_upload_tests {
             texels,
             vec![
                 [0.0; 4],
-                [0.2, 0.4, 0.6, 0.0],
-                [0.2, 0.4, 0.6, 0.0],
-                [0.2, 0.4, 0.6, 0.0],
-                [0.2, 0.4, 0.6, 0.0]
+                [0.1, 0.2, 0.3, 0.0],
+                [0.4, 0.5, 0.6, 0.0],
+                [0.7, 0.8, 0.9, 0.0],
+                [1.0, 1.1, 1.2, 0.0]
             ]
         );
     }

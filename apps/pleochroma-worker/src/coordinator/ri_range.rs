@@ -2,17 +2,15 @@
 //!
 //! It is traced on the own lane when there is one (the plain worker's handler, inline),
 //! otherwise forwarded whole to one idle joined worker and its reply relayed under the viewer's
-//! `request_id`. Same shape as `super::tilt`, which it mirrors; the two share the steps in
-//! `super::forward`.
+//! `request_id`. Same shape as `super::tilt`; the two share the relay in `super::forward`.
 
 use super::{
-    LaneTimeouts, ViewerSession, WorkerHandle,
-    forward::{send_request, wait_for_idle_worker},
-    lanes::{PatientReader, next_worker_request_id},
+    LaneTimeouts, ViewerSession,
+    forward::{SingleRelay, SingleReplyKind, forward_single_reply, reply, wait_for_idle_worker},
 };
 use crate::{
-    serve::{CancelPoll, poll_for_cancel},
-    stream_emit::TimeoutRead,
+    serve::{ConnectionTimeouts, library::LibraryHandle},
+    stream_emit::{TimeoutRead, TimeoutWrite},
     validate,
 };
 use pleochroma_net::messages::{
@@ -25,31 +23,63 @@ use std::{
 };
 
 /// How long an RI range request waits for an idle joined worker. The viewer's reply deadline is
-/// derived from this and [`RI_RANGE_TIMEOUTS`] (`pleochroma_net::messages::ri_range`), so it
+/// derived from this and [`RELAY`]'s timeouts (`pleochroma_net::messages::ri_range`), so it
 /// outlasts the coordinator's own and sees its `ALL_WORKERS_LOST` answer.
 const WORKER_WAIT: Duration = COORDINATOR_WORKER_WAIT;
 
 /// A worker tracing a range sends nothing until its one reply (about 10 s in a release build,
 /// minutes unoptimised), so silence is only judged against the whole computation.
-const RI_RANGE_TIMEOUTS: LaneTimeouts = LaneTimeouts {
-    first_event: COORDINATOR_TRACE_TIMEOUT,
-    liveness: COORDINATOR_TRACE_TIMEOUT,
-    cancel_wait: Duration::from_secs(10),
+const RELAY: SingleRelay = SingleRelay {
+    timeouts: LaneTimeouts {
+        first_event: COORDINATOR_TRACE_TIMEOUT,
+        liveness: COORDINATOR_TRACE_TIMEOUT,
+        cancel_wait: Duration::from_secs(10),
+    },
+    task: "trace the RI range",
+    lost: "the joined worker tracing the RI range",
+    failed: "RI range request failed",
 };
+
+impl SingleReplyKind for RiRangeResponse {
+    fn named_id(&self) -> Option<u32> {
+        match self {
+            Self::Range(result) => Some(result.request_id),
+            Self::Cancelled { request_id } => Some(*request_id),
+            Self::Error(error) => error.request_id,
+        }
+    }
+
+    fn under(self, request_id: u32) -> Result<Self, ErrorMsg> {
+        match self {
+            Self::Range(mut result) => {
+                result.request_id = request_id;
+                Ok(Self::Range(result))
+            }
+            Self::Cancelled { .. } => Ok(Self::Cancelled { request_id }),
+            Self::Error(error) => Err(error),
+        }
+    }
+
+    fn error(error: ErrorMsg) -> Self {
+        Self::Error(error)
+    }
+}
 
 /// Serves one `RiRangeRequest`, on the own lane or a joined worker (see the module doc).
 ///
 /// # Errors
 ///
 /// [`NetError`] for a transport failure on the viewer connection.
-pub fn serve_ri_range<S: Read + Write + TimeoutRead>(
+pub fn serve_ri_range<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     request: &RiRangeRequest,
     session: &ViewerSession,
+    library: Option<&LibraryHandle>,
+    timeouts: &ConnectionTimeouts,
 ) -> Result<(), NetError> {
     let coordinator = &session.coordinator;
     if coordinator.own().is_some() {
-        return crate::serve::handle_ri_range_request(stream, request);
+        return crate::serve::handle_ri_range_request(stream, request, library, timeouts);
     }
     if let Err(message) = validate::validate_scene(&request.scene) {
         return reply(
@@ -59,11 +89,12 @@ pub fn serve_ri_range<S: Read + Write + TimeoutRead>(
                 message,
                 request_id: Some(request.request_id),
             }),
+            timeouts,
         );
     }
     let Some(handle) = coordinator
         .registry()
-        .and_then(|registry| wait_for_idle_worker(registry, WORKER_WAIT))
+        .and_then(|registry| wait_for_idle_worker(registry, WORKER_WAIT, |_| true))
     else {
         return reply(
             stream,
@@ -74,100 +105,67 @@ pub fn serve_ri_range<S: Read + Write + TimeoutRead>(
                     .to_string(),
                 request_id: Some(request.request_id),
             }),
+            timeouts,
         );
     };
-    let result = forward(stream, request, handle);
-    let _ = stream.set_read_timeout(None);
-    result
-}
-
-fn reply<S: Write>(stream: &mut S, response: &RiRangeResponse) -> Result<(), NetError> {
-    pleochroma_net::messages::write_message(stream, response)
-}
-
-/// Sends the request to the worker under a coordinator-local id and relays its reply; a viewer
-/// `CANCEL` (or hang-up) is passed on as the worker's `CANCEL`.
-fn forward<S: Read + Write + TimeoutRead>(
-    stream: &mut S,
-    request: &RiRangeRequest,
-    mut handle: WorkerHandle,
-) -> Result<(), NetError> {
-    let worker_id = handle.info().worker_id;
-    let local_id = next_worker_request_id();
-    // The range belongs to the stone as designed: the pose is not sent on.
-    let mut scene = request.scene.clone();
-    crate::render_core::pose::clear_pose(&mut scene);
-    let message = ClientMessage::RiRangeRequest(Box::new(RiRangeRequest {
-        request_id: local_id,
-        scene,
-        threshold_version: request.threshold_version,
-    }));
-    let mut viewer_gone = false;
-    let outcome = {
-        let conn = handle.stream();
-        send_request(conn, &message).and_then(|()| {
-            let mut reader = PatientReader::new(conn, local_id, RI_RANGE_TIMEOUTS, || {
-                viewer_gone
-                    || match poll_for_cancel(stream, request.request_id) {
-                        Ok(CancelPoll::Pending) => false,
-                        Ok(CancelPoll::Cancelled | CancelPoll::Closed) | Err(_) => {
-                            viewer_gone = true;
-                            true
-                        }
-                    }
-            });
-            pleochroma_net::messages::read_message::<_, RiRangeResponse>(&mut reader)
-                .map_err(|e| e.to_string())
-        })
-    };
-    let response = match outcome {
-        Ok(response) => {
-            let _ = handle.stream().set_timeouts(None, None);
-            drop(handle);
-            relabel(response, request.request_id, worker_id)
-        }
-        Err(why) => {
-            handle.discard(&format!("RI range request failed: {why}"));
-            RiRangeResponse::Error(ErrorMsg {
-                code: error_codes::ALL_WORKERS_LOST,
-                message: format!("the joined worker tracing the RI range was lost ({why})"),
-                request_id: Some(request.request_id),
-            })
-        }
-    };
-    // A viewer that cancelled gets the worker's `Cancelled` (or the range if it finished first);
-    // one that hung up makes the write fail, which is ignored.
-    if viewer_gone {
-        let _ = reply(stream, &response);
-        return Ok(());
-    }
-    reply(stream, &response)
-}
-
-/// The worker's reply under the viewer's `request_id`; a worker `ERROR` is re-worded, never
-/// forwarded verbatim.
-fn relabel(response: RiRangeResponse, request_id: u32, worker_id: u32) -> RiRangeResponse {
-    match response {
-        RiRangeResponse::Range(mut result) => {
-            result.request_id = request_id;
-            RiRangeResponse::Range(result)
-        }
-        RiRangeResponse::Cancelled { .. } => RiRangeResponse::Cancelled { request_id },
-        RiRangeResponse::Error(e) => RiRangeResponse::Error(ErrorMsg {
-            code: e.code,
-            message: format!(
-                "joined worker #{worker_id} could not trace the RI range (worker error code {})",
-                e.code
-            ),
-            request_id: Some(request_id),
-        }),
-    }
+    forward_single_reply::<_, RiRangeResponse>(
+        stream,
+        &RELAY,
+        request.request_id,
+        |local_id| {
+            ClientMessage::RiRangeRequest(Box::new(RiRangeRequest {
+                request_id: local_id,
+                scene: request.scene.clone(),
+                threshold_version: request.threshold_version,
+            }))
+        },
+        handle,
+        library,
+        timeouts,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordinator::forward::relabel;
     use pleochroma_net::messages::RiRangeResult;
+
+    /// Without an own lane and without a joined worker the request is refused at once, under
+    /// the viewer's id. Fails when it is dropped or answered with another code or no id.
+    #[test]
+    fn a_coordinator_without_a_worker_refuses_ri_range() {
+        let session = ViewerSession {
+            coordinator: std::sync::Arc::new(crate::coordinator::Coordinator::new(
+                None,
+                None,
+                0,
+                1 << 30,
+            )),
+            viewer: std::sync::Arc::from("laptop"),
+            payload_encoding: pleochroma_net::messages::PayloadEncoding::Raw,
+            link: None,
+            advertised: None,
+            own_capability: None,
+            own_generation: None,
+            timeouts: ConnectionTimeouts::default(),
+        };
+        let request = RiRangeRequest {
+            request_id: 5,
+            scene: crate::test_support::scene(8, 6),
+            threshold_version: 1,
+        };
+        let mut wire = crate::test_support::wire::EndingWire::new(Vec::new(), None);
+        serve_ri_range(&mut wire, &request, &session, None, &session.timeouts)
+            .expect("the reply is written");
+        let reply: RiRangeResponse =
+            crate::test_support::wire::read_reply(&mut std::io::Cursor::new(wire.out.as_slice()));
+        let RiRangeResponse::Error(error) = reply else {
+            panic!("expected an error, got {reply:?}");
+        };
+        assert_eq!(error.code, error_codes::NO_RENDER_CAPACITY);
+        assert_eq!(error.request_id, Some(5));
+    }
 
     /// A worker's range comes back under the viewer's id with its bounds untouched, and a worker
     /// error keeps its code but is re-worded.
@@ -180,7 +178,7 @@ mod tests {
             threshold_version: 1,
         });
         assert_eq!(
-            relabel(range, 7, 2),
+            relabel(range, 7, 2, RELAY.task),
             RiRangeResponse::Range(RiRangeResult {
                 request_id: 7,
                 n_low: Some(1.63),
@@ -189,7 +187,12 @@ mod tests {
             })
         );
         assert_eq!(
-            relabel(RiRangeResponse::Cancelled { request_id: 900 }, 7, 2),
+            relabel(
+                RiRangeResponse::Cancelled { request_id: 900 },
+                7,
+                2,
+                RELAY.task
+            ),
             RiRangeResponse::Cancelled { request_id: 7 }
         );
         let RiRangeResponse::Error(error) = relabel(
@@ -200,11 +203,17 @@ mod tests {
             }),
             7,
             2,
+            RELAY.task,
         ) else {
             panic!("expected an error");
         };
         assert_eq!(error.code, error_codes::UNSUPPORTED_REQUEST);
         assert_eq!(error.request_id, Some(7));
         assert!(error.message.contains("#2"), "{}", error.message);
+        assert!(
+            error.message.contains("trace the RI range"),
+            "{}",
+            error.message
+        );
     }
 }

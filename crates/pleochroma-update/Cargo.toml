@@ -14,9 +14,13 @@ publish = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# One HTTPS GET with a timeout. `rustls` = rustls on `ring` (already the workspace's crypto
-# provider) with the bundled webpki root certificates, so no system TLS library is needed.
+# One HTTPS GET with a timeout. `rustls` = ureq's own rustls feature, which uses rustls
+# on ring, with the bundled webpki root certificates, so no system TLS library is needed.
 ureq = { workspace = true }
+
+[dev-dependencies]
+# The source-tree rules that `tests/rules.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
 
 [lints]
 workspace = true

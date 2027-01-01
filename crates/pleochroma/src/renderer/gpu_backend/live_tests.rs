@@ -1,5 +1,5 @@
 //! GPU backend tests of adaptive (live-tile) passes (`gpu` feature). Like the tests next door
-//! they skip with a printed note when no adapter is present (`PLEOCHROMA_REQUIRE_GPU=1` turns
+//! they skip with a reported skip when no adapter is present (`PLEOCHROMA_REQUIRE_GPU=1` turns
 //! the skip into a failure).
 //!
 //! The pass contract under test (`renderer::adaptive`): a pass adds the samples
@@ -17,20 +17,22 @@ use std::sync::atomic::AtomicBool;
 use glam::Vec3;
 
 use super::{
-    GpuAccumulate, GpuBackend, GpuSceneRef,
+    GpuAccumulate, GpuBackend, GpuPass, GpuPictureOutput, GpuSceneRef,
+    backend::{DECLINE_FRAME_SIZE, DECLINE_NO_ADAPTER},
     tests::{acquire_or_skip, bits},
 };
 use crate::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::{
-        fluorescence::Fluorescence,
         materials::GemMaterial,
-        raytracer::{Camera, LightingPreset, build_plane_soa, surface::SurfaceScene},
+        raytracer::{
+            Camera, FrameSolveReport, LightingPreset, build_plane_soa, surface::SurfaceScene,
+        },
     },
     renderer::{
         adaptive::LiveTiles,
         cpu_frame::trace_live_tiles_surface,
-        frame_scene::FrameScene,
+        frame_scene::{FrameScene, StoneExtras},
         gpu::{event_wavefront::compare::compare_frames, frame::live_pixel_indices},
     },
 };
@@ -58,7 +60,7 @@ const TILE_TOTAL_REL_TOL: f64 = 0.05;
 const SENTINEL: Vec3 = Vec3::new(7.25, -3.5, 1.0e-3);
 
 fn camera() -> Camera {
-    Camera::new(0.35, 0.28, 5.0, 18.0)
+    Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera")
 }
 
 const fn environment() -> crate::optics::raytracer::EnvironmentSource<'static> {
@@ -71,6 +73,7 @@ const fn gpu_scene<'a>(
     material: &'a GemMaterial,
 ) -> GpuSceneRef<'a> {
     GpuSceneRef {
+        interior_extent: None,
         camera,
         width: FRAME.0,
         height: FRAME.1,
@@ -106,15 +109,18 @@ fn gpu_pass(
     let mut half_b = vec![fill; frame_len()];
     let never_cancel = AtomicBool::new(false);
     let outcome = backend.try_accumulate_geom_surface_live_cancellable(
-        &scene,
-        &[],
-        &SurfaceScene::IDEAL,
-        sample_offset,
-        spp,
+        GpuPass {
+            scene: &scene,
+            tools: &[],
+            surface: &SurfaceScene::IDEAL,
+            sample_offset,
+            spp,
+        },
         live,
         &mut accum,
         &mut half_b,
         &never_cancel,
+        &mut FrameSolveReport::default(),
     );
     (outcome, accum, half_b)
 }
@@ -139,14 +145,17 @@ fn cpu_pass(live: &LiveTiles, (sample_offset, spp): (u32, u32)) -> (Vec<Vec3>, V
     let mut half_b = vec![Vec3::ZERO; frame_len()];
     trace_live_tiles_surface(
         &scene,
-        (&[], Fluorescence::none(), SurfaceScene::IDEAL),
+        StoneExtras::plain(),
         &soa,
         live,
-        sample_offset,
-        spp,
+        crate::renderer::frame_scene::SampleRange {
+            offset: sample_offset,
+            count: spp,
+        },
         &mut sum,
         &mut half_b,
-    );
+    )
+    .expect("a valid frame");
     (sum, half_b)
 }
 
@@ -222,6 +231,57 @@ fn a_gpu_live_pass_matches_the_cpu_twin_on_a_partial_tile_set() {
     assert_tile_totals_close("half B", &live, &gpu_half, &cpu_half);
 }
 
+#[test]
+fn observed_adaptive_pass_counts_only_synchronized_clipped_tiles() {
+    let Some(backend) =
+        acquire_or_skip("observed_adaptive_pass_counts_only_synchronized_clipped_tiles")
+    else {
+        return;
+    };
+    let live = partial_tiles();
+    let camera = camera();
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let scene = gpu_scene(&camera, &planes, &material);
+    let pass = || GpuPass {
+        scene: &scene,
+        tools: &[],
+        surface: &SurfaceScene::IDEAL,
+        sample_offset: 1,
+        spp: 2,
+    };
+    let mut sum = vec![Vec3::ZERO; frame_len()];
+    let mut half = sum.clone();
+    let never_cancel = AtomicBool::new(false);
+    let receipt = backend.try_accumulate_geom_surface_live_observed(
+        pass(),
+        &live,
+        &mut sum,
+        &mut half,
+        &never_cancel,
+        &mut FrameSolveReport::default(),
+    );
+    // The selected tile areas are 16×16, 8×16, 16×4 and 8×4.
+    assert_eq!(receipt, (GpuAccumulate::Done, 960));
+    let (outcome, ordinary_sum, ordinary_half) = gpu_pass(&backend, &live, (1, 2), Vec3::ZERO);
+    assert_eq!(outcome, GpuAccumulate::Done);
+    assert_eq!(bits(&sum), bits(&ordinary_sum));
+    assert_eq!(bits(&half), bits(&ordinary_half));
+
+    let cancel = AtomicBool::new(true);
+    let receipt = backend.try_accumulate_geom_surface_live_observed(
+        pass(),
+        &live,
+        &mut sum,
+        &mut half,
+        &cancel,
+        &mut FrameSolveReport::default(),
+    );
+    assert_eq!(receipt, (GpuAccumulate::Cancelled, 0));
+    assert_eq!(bits(&sum), bits(&ordinary_sum));
+    assert_eq!(bits(&half), bits(&ordinary_half));
+}
+
 /// Pixels outside the live tiles keep their values bit for bit in both buffers, while the live
 /// pixels (including the clipped edge tiles) do receive light.
 #[test]
@@ -283,7 +343,10 @@ fn all_tiles_equal_the_ordinary_accumulation_over_the_same_range() {
         &SurfaceScene::IDEAL,
         offset,
         spp,
-        &mut ordinary
+        &mut GpuPictureOutput {
+            accum: &mut ordinary,
+            lost: &mut FrameSolveReport::default(),
+        },
     ));
     let diff = compare_frames(&live_sum, &ordinary, spp);
     println!("all tiles vs ordinary: {diff:?}");
@@ -392,15 +455,18 @@ fn a_cancelled_live_pass_leaves_the_buffers_untouched() {
     let mut half_b = vec![SENTINEL; frame_len()];
     let cancelled = AtomicBool::new(true);
     let outcome = backend.try_accumulate_geom_surface_live_cancellable(
-        &scene,
-        &[],
-        &SurfaceScene::IDEAL,
-        0,
-        4,
+        GpuPass {
+            scene: &scene,
+            tools: &[],
+            surface: &SurfaceScene::IDEAL,
+            sample_offset: 0,
+            spp: 4,
+        },
         &live,
         &mut accum,
         &mut half_b,
         &cancelled,
+        &mut FrameSolveReport::default(),
     );
     assert_eq!(outcome, GpuAccumulate::Cancelled);
     assert!(accum.iter().chain(&half_b).all(|p| *p == SENTINEL));
@@ -422,7 +488,7 @@ fn empty_and_mismatched_live_tiles_are_handled_without_touching_the_buffers() {
 
     let other_frame = LiveTiles::all(FRAME.0 + 8, FRAME.1, TILE);
     let (outcome, accum, half_b) = gpu_pass(&backend, &other_frame, (0, 4), SENTINEL);
-    assert_eq!(outcome, GpuAccumulate::Declined);
+    assert_eq!(outcome, GpuAccumulate::Declined(DECLINE_FRAME_SIZE));
     assert!(accum.iter().chain(&half_b).all(|p| *p == SENTINEL));
 }
 
@@ -432,6 +498,6 @@ fn a_disabled_backend_declines_a_live_pass() {
     let backend = GpuBackend::disabled();
     let live = partial_tiles();
     let (outcome, accum, half_b) = gpu_pass(&backend, &live, (0, 4), SENTINEL);
-    assert_eq!(outcome, GpuAccumulate::Declined);
+    assert_eq!(outcome, GpuAccumulate::Declined(DECLINE_NO_ADAPTER));
     assert!(accum.iter().chain(&half_b).all(|p| *p == SENTINEL));
 }

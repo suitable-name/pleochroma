@@ -13,21 +13,23 @@ keywords = ["gemstone", "faceting", "wasm", "slint", "rendering"]
 categories = ["wasm", "graphics", "rendering"]
 publish = { workspace = true }
 
-# `cdylib` is what `wasm-bindgen`/`trunk` need; `rlib` lets a native
-# `cargo check -p pleochroma-web` type-check the (empty) native build. See
-# `src/lib.rs` for why everything real is `wasm32`-gated.
+# `cdylib` is what `wasm-bindgen`/`trunk` need; `rlib` is what a native build links: empty
+# without the feature `ui-harness`, the whole app for its page tests with it. See
+# `src/lib.rs`.
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# Every dependency lives under the `wasm32` target section below: every module that
-# uses one is `#[cfg(target_arch = "wasm32")]`, so a native build references none of
-# them and a native `cargo tree -p pleochroma-web` stays empty.
+# Every dependency lives under a target section below. The native ones are all optional and
+# come in with the feature `ui-harness`, so a native build without it references none of
+# them; its unit tests use the three under the native dev-dependencies below.
 [dependencies]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Turns a Rust panic into a readable `console.error` line instead of the browser's
 # opaque "unreachable executed" trap.
 console_error_panic_hook = "0.1.7"
+# `Vec3` for the Color Pattern stage's Crystal Axis (`src/editor/color_pattern/stage.rs`).
+glam = { workspace = true }
 # `GemMaterial` (the render material list) and `LightingPreset` (the lighting list).
 # `hdr` stays on for the HDR environment-map upload the render Workers decode.
 # No `gpu` feature here: the page never compiles a kernel (Chrome's GPU process dies
@@ -38,8 +40,13 @@ pleochroma = { workspace = true, features = ["hdr"] }
 pleochroma-cut-core = { workspace = true }
 # The shared editor session, loaders, templates, cutting sheet and file naming.
 pleochroma-editor = { workspace = true }
+# The list helpers of the windows and the reader of what holds the keyboard.
+pleochroma-ui-kit = { workspace = true, features = ["rows", "keyboard"] }
 # `.asc` decoding/writing (Windows-1252 aware).
 pleochroma-formats = { workspace = true }
+# The job states, commands and rows of the render queue (`src/render/jobs`); without the
+# default `files` feature, which is the desktop's job files.
+pleochroma-render-jobs = { path = "../../crates/pleochroma-render-jobs", version = "0.13.0", default-features = false }
 # The Solid and Diagram tabs (`src/views`): the desktop's own frame pipeline
 # (`preview`), rasterizer and 2D diagram, run on the main thread.
 pleochroma-solid = { workspace = true }
@@ -48,7 +55,7 @@ pleochroma-solid = { workspace = true }
 # on, and a member cannot switch it off. Without it the crate is pure Rust (no C SQLite).
 # Nothing else in this crate's graph may depend on the vault with default features, or Cargo
 # unification turns `sqlite` back on.
-pleochroma-vault = { path = "../../crates/pleochroma-vault", version = "0.12.4", default-features = false }
+pleochroma-vault = { path = "../../crates/pleochroma-vault", version = "0.13.0", default-features = false }
 # The Worker pool (`host::WorkerPool`: render Workers + the solve Worker), the scene
 # spec, display/export pipeline and the persisted settings payload.
 pleochroma-web-core = { workspace = true }
@@ -80,6 +87,8 @@ web-sys = { version = "0.3.107", default-features = false, features = [
     "BeforeUnloadEvent",
     "Blob",
     "BlobPropertyBag",
+    # Copy CSV: `Navigator::clipboard` and `Clipboard::write_text`.
+    "Clipboard",
     "console",
     "Crypto",
     "DataTransfer",
@@ -107,14 +116,89 @@ web-sys = { version = "0.3.107", default-features = false, features = [
     "Node",
     "PageTransitionEvent",
     "Performance",
+    # The glossary fetch: `Window::fetch_with_str` resolves to a `Response` whose `ok()`
+    # and `text()` are read.
+    "Response",
     "Storage",
     "StorageManager",
     "Url",
     "Window",
 ] }
 
+# The app built natively for its page tests (`ui-harness`): the same crates without the
+# browser bindings, Slint with its software renderer instead of winit.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The list helpers of the windows and the reader of what holds the keyboard.
+pleochroma-ui-kit = { workspace = true, features = ["rows", "keyboard"], optional = true }
+# The one-shot channel behind the native `platform`'s replies.
+futures-channel = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+glam = { workspace = true, optional = true }
+pleochroma = { workspace = true, features = ["hdr"], optional = true }
+pleochroma-cut-core = { workspace = true, optional = true }
+pleochroma-editor = { workspace = true, optional = true }
+pleochroma-formats = { workspace = true, optional = true }
+pleochroma-render-jobs = { path = "../../crates/pleochroma-render-jobs", version = "0.13.0", default-features = false, optional = true }
+pleochroma-solid = { workspace = true, optional = true }
+pleochroma-vault = { path = "../../crates/pleochroma-vault", version = "0.13.0", default-features = false, optional = true }
+pleochroma-web-core = { workspace = true, optional = true }
+image = { workspace = true, features = ["hdr", "png"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+slint = { workspace = true, features = [
+    "std",
+    "compat-1-2",
+    "renderer-software",
+], optional = true }
+tracing = { workspace = true, optional = true }
+# The harness's element queries (never its `backend`, which installs one platform per
+# process; a page test installs one per thread).
+uiprobe = { workspace = true, optional = true }
+
+# `EditorSession::from_template` for the tests' fixed designs.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+pleochroma-editor = { workspace = true, features = ["test-fixtures"] }
+
+# The unit tests of single components (`tests/ui_units`).
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+slint = { workspace = true, features = ["std", "compat-1-2"] }
+pleochroma-ui-kit = { workspace = true, features = ["rows"] }
+pleochroma-web-ui-units = { path = "test-support/ui-units" }
+
 [build-dependencies]
 slint-build = { workspace = true }
+# The shared Slint kit and theme (`@pleochroma-kit` imports), as a library path for slint-build.
+pleochroma-ui-kit = { workspace = true }
+
+[features]
+default = []
+# Builds the whole app natively, with `harness`, for the page tests (`tests/page`).
+ui-harness = [
+    "dep:futures-channel",
+    "dep:glam",
+    "dep:image",
+    "dep:pleochroma",
+    "dep:pleochroma-cut-core",
+    "dep:pleochroma-editor",
+    "dep:pleochroma-formats",
+    "dep:pleochroma-render-jobs",
+    "dep:pleochroma-solid",
+    "dep:pleochroma-ui-kit",
+    "dep:pleochroma-vault",
+    "dep:pleochroma-web-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:slint",
+    "dep:tracing",
+    "dep:uiprobe",
+    "pleochroma-web-core/native-host",
+    "pleochroma-web-core/test-fixtures",
+    "pleochroma-editor/test-fixtures",
+]
+
+[[test]]
+name = "page"
+path = "tests/page/main.rs"
+required-features = ["ui-harness"]
 
 [lints]
 workspace = true

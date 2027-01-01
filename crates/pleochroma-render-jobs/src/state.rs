@@ -100,6 +100,65 @@ pub enum StopReason {
     AppClosing,
 }
 
+/// Everything the person asked of a running job, joined: later requests add to earlier ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StopRequest {
+    job: Option<JobStop>,
+    queue: Option<QueueStop>,
+}
+
+/// What becomes of the job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobStop {
+    Pause,
+    Cancel,
+}
+
+/// What becomes of the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueStop {
+    Paused,
+    Closing,
+}
+
+impl StopRequest {
+    /// These requests and `reason`. Cancel stays once asked, and a closing program stays closing.
+    #[must_use]
+    pub const fn with(self, reason: StopReason) -> Self {
+        let job = match (self.job, reason) {
+            (_, StopReason::Cancel) | (Some(JobStop::Cancel), _) => Some(JobStop::Cancel),
+            _ => Some(JobStop::Pause),
+        };
+        let queue = match (self.queue, reason) {
+            (_, StopReason::AppClosing) | (Some(QueueStop::Closing), _) => Some(QueueStop::Closing),
+            (_, StopReason::PauseQueue) | (Some(QueueStop::Paused), _) => Some(QueueStop::Paused),
+            (None, StopReason::Pause | StopReason::Cancel) => None,
+        };
+        Self { job, queue }
+    }
+
+    /// Whether the job was asked to stop.
+    #[must_use]
+    pub const fn is_asked(self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Whether the job was cancelled.
+    #[must_use]
+    pub const fn cancels(self) -> bool {
+        matches!(self.job, Some(JobStop::Cancel))
+    }
+
+    /// Whether the program is closing.
+    #[must_use]
+    pub const fn closing(self) -> bool {
+        matches!(self.queue, Some(QueueStop::Closing))
+    }
+}
+
+/// Why Pause does nothing on a job whose Cancel was accepted.
+pub const BEING_CANCELLED: &str = "This job is being cancelled. Use Restart to render it again.";
+
 /// How a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunEnd {
@@ -201,24 +260,25 @@ pub const fn command_effect(state: JobState, command: JobCommand) -> CommandEffe
 
 /// The state a job is left in after a run.
 #[must_use]
-pub const fn state_after_run(end: RunEnd, stop: Option<StopReason>) -> JobState {
+pub const fn state_after_run(end: RunEnd, stop: StopRequest) -> JobState {
     match end {
         RunEnd::Finished => JobState::Done,
         RunEnd::Failed => JobState::Failed,
-        RunEnd::Stopped => match stop {
-            Some(StopReason::Cancel) => JobState::Cancelled,
-            Some(StopReason::Pause | StopReason::PauseQueue | StopReason::AppClosing) | None => {
+        RunEnd::Stopped => {
+            if stop.cancels() {
+                JobState::Cancelled
+            } else {
                 JobState::Paused
             }
-        },
+        }
     }
 }
 
-/// Whether the queue goes on with the next job after a run that was stopped for `stop`.
+/// Whether the queue goes on with the next job after a run that was asked `stop`.
 /// False only for Pause Queue and a closing app.
 #[must_use]
-pub const fn queue_continues_after(stop: Option<StopReason>) -> bool {
-    !matches!(stop, Some(StopReason::PauseQueue | StopReason::AppClosing))
+pub const fn queue_continues_after(stop: StopRequest) -> bool {
+    stop.queue.is_none()
 }
 
 /// The state a job has when the app starts: a job that was running was interrupted.
@@ -235,48 +295,40 @@ pub const INTERRUPTED_NOTE: &str = "The app closed while this job was running.";
 /// The note kept with a job stopped because the app is closing.
 pub const APP_CLOSING_NOTE: &str = "Stopped when the app closed.";
 
-/// Which buttons a job row shows.
+/// Which buttons a job row shows: what [`Self::shows`] answers for the row's state and place in
+/// the list. Made by [`row_actions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "one visibility flag per job-row button; the fields are independent switches"
-)]
 pub struct RowActions {
-    /// Show Pause.
-    pub pause: bool,
-    /// Show Resume.
-    pub resume: bool,
-    /// Show Restart.
-    pub restart: bool,
-    /// Show Cancel.
-    pub cancel: bool,
-    /// Show Delete.
-    pub delete: bool,
-    /// Show Run Next.
-    pub run_next: bool,
-    /// Show Up.
-    pub move_up: bool,
-    /// Show Down.
-    pub move_down: bool,
+    state: JobState,
+    is_first: bool,
+    is_last: bool,
+}
+
+impl RowActions {
+    /// Whether the row shows the button of `command`: exactly when the command is not refused
+    /// for the row's state. Up is hidden on the first row and Down on the last.
+    #[must_use]
+    pub const fn shows(self, command: JobCommand) -> bool {
+        match command {
+            JobCommand::MoveUp if self.is_first => false,
+            JobCommand::MoveDown if self.is_last => false,
+            _ => applies(self.state, command),
+        }
+    }
 }
 
 const fn applies(state: JobState, command: JobCommand) -> bool {
     !matches!(command_effect(state, command), CommandEffect::Refused(_))
 }
 
-/// The buttons of a row: a button shows exactly when its command is not refused. Up is
-/// hidden on the first row and Down on the last.
+/// The buttons of a row in `state`, `is_first` when it is the first row and `is_last` when it is
+/// the last. See [`RowActions::shows`].
 #[must_use]
 pub const fn row_actions(state: JobState, is_first: bool, is_last: bool) -> RowActions {
     RowActions {
-        pause: applies(state, JobCommand::Pause),
-        resume: applies(state, JobCommand::Resume),
-        restart: applies(state, JobCommand::Restart),
-        cancel: applies(state, JobCommand::Cancel),
-        delete: applies(state, JobCommand::Delete),
-        run_next: applies(state, JobCommand::RunNext),
-        move_up: applies(state, JobCommand::MoveUp) && !is_first,
-        move_down: applies(state, JobCommand::MoveDown) && !is_last,
+        state,
+        is_first,
+        is_last,
     }
 }
 
@@ -418,31 +470,85 @@ mod tests {
     fn after_run_table() {
         use RunEnd::{Failed, Finished, Stopped};
         use StopReason::{AppClosing, Cancel, Pause, PauseQueue};
+        let none = StopRequest::default();
+        let asked = |reason| StopRequest::default().with(reason);
         let stops = [
-            None,
-            Some(Pause),
-            Some(PauseQueue),
-            Some(Cancel),
-            Some(AppClosing),
+            none,
+            asked(Pause),
+            asked(PauseQueue),
+            asked(Cancel),
+            asked(AppClosing),
         ];
         for stop in stops {
             assert_eq!(state_after_run(Finished, stop), JobState::Done);
             assert_eq!(state_after_run(Failed, stop), JobState::Failed);
         }
-        assert_eq!(state_after_run(Stopped, Some(Pause)), JobState::Paused);
-        assert_eq!(state_after_run(Stopped, Some(PauseQueue)), JobState::Paused);
-        assert_eq!(state_after_run(Stopped, Some(Cancel)), JobState::Cancelled);
-        assert_eq!(state_after_run(Stopped, Some(AppClosing)), JobState::Paused);
-        assert_eq!(state_after_run(Stopped, None), JobState::Paused);
+        assert_eq!(state_after_run(Stopped, asked(Pause)), JobState::Paused);
+        assert_eq!(state_after_run(Stopped, asked(PauseQueue)), JobState::Paused);
+        assert_eq!(state_after_run(Stopped, asked(Cancel)), JobState::Cancelled);
+        assert_eq!(state_after_run(Stopped, asked(AppClosing)), JobState::Paused);
+        assert_eq!(state_after_run(Stopped, none), JobState::Paused);
     }
 
     #[test]
     fn the_queue_stops_only_for_pause_queue_and_app_closing() {
-        assert!(queue_continues_after(None));
-        assert!(queue_continues_after(Some(StopReason::Pause)));
-        assert!(queue_continues_after(Some(StopReason::Cancel)));
-        assert!(!queue_continues_after(Some(StopReason::PauseQueue)));
-        assert!(!queue_continues_after(Some(StopReason::AppClosing)));
+        let asked = |reason| StopRequest::default().with(reason);
+        assert!(queue_continues_after(StopRequest::default()));
+        assert!(queue_continues_after(asked(StopReason::Pause)));
+        assert!(queue_continues_after(asked(StopReason::Cancel)));
+        assert!(!queue_continues_after(asked(StopReason::PauseQueue)));
+        assert!(!queue_continues_after(asked(StopReason::AppClosing)));
+    }
+
+    /// What was asked in turn, and what a stopped run then leaves behind.
+    struct Asked {
+        reasons: &'static [StopReason],
+        state: JobState,
+        goes_on: bool,
+        closing: bool,
+    }
+
+    const fn asked_row(
+        reasons: &'static [StopReason],
+        state: JobState,
+        goes_on: bool,
+        closing: bool,
+    ) -> Asked {
+        Asked {
+            reasons,
+            state,
+            goes_on,
+            closing,
+        }
+    }
+
+    #[test]
+    fn a_cancelled_run_stays_cancelled_whatever_is_asked_later() {
+        use JobState::{Cancelled, Paused};
+        use StopReason::{AppClosing, Cancel, Pause, PauseQueue};
+        let cases = [
+            asked_row(&[], Paused, true, false),
+            asked_row(&[Pause], Paused, true, false),
+            asked_row(&[Cancel, Pause], Cancelled, true, false),
+            asked_row(&[Pause, Cancel], Cancelled, true, false),
+            asked_row(&[Cancel, PauseQueue], Cancelled, false, false),
+            asked_row(&[PauseQueue, Cancel], Cancelled, false, false),
+            asked_row(&[Cancel, AppClosing], Cancelled, false, true),
+            asked_row(&[PauseQueue, AppClosing], Paused, false, true),
+            asked_row(&[AppClosing, PauseQueue], Paused, false, true),
+        ];
+        for case in cases {
+            let asked = case
+                .reasons
+                .iter()
+                .fold(StopRequest::default(), |all, &reason| all.with(reason));
+            let what = case.reasons;
+            assert_eq!(state_after_run(RunEnd::Stopped, asked), case.state, "{what:?}");
+            assert_eq!(queue_continues_after(asked), case.goes_on, "{what:?}");
+            assert_eq!(asked.closing(), case.closing, "{what:?}");
+            assert_eq!(asked.is_asked(), !what.is_empty(), "{what:?}");
+            assert_eq!(asked.cancels(), case.state == Cancelled, "{what:?}");
+        }
     }
 
     #[test]
@@ -477,25 +583,41 @@ mod tests {
         for state in STATES {
             let middle = row_actions(state, false, false);
             let want = |command| !matches!(shape(command_effect(state, command)), Want::No);
-            assert_eq!(middle.pause, want(JobCommand::Pause));
-            assert_eq!(middle.resume, want(JobCommand::Resume));
-            assert_eq!(middle.restart, want(JobCommand::Restart));
-            assert_eq!(middle.cancel, want(JobCommand::Cancel));
-            assert_eq!(middle.delete, want(JobCommand::Delete));
-            assert_eq!(middle.run_next, want(JobCommand::RunNext));
-            assert_eq!(middle.move_up, want(JobCommand::MoveUp));
-            assert_eq!(middle.move_down, want(JobCommand::MoveDown));
+            for command in COMMANDS {
+                assert_eq!(
+                    middle.shows(command),
+                    want(command),
+                    "{state:?} + {command:?}"
+                );
+            }
 
             let first = row_actions(state, true, false);
-            assert!(!first.move_up);
-            assert_eq!(first.move_down, middle.move_down);
+            assert!(!first.shows(JobCommand::MoveUp));
+            assert_eq!(
+                first.shows(JobCommand::MoveDown),
+                middle.shows(JobCommand::MoveDown)
+            );
             let last = row_actions(state, false, true);
-            assert!(!last.move_down);
-            assert_eq!(last.move_up, middle.move_up);
+            assert!(!last.shows(JobCommand::MoveDown));
+            assert_eq!(
+                last.shows(JobCommand::MoveUp),
+                middle.shows(JobCommand::MoveUp)
+            );
+            // The place hides only the two move buttons.
+            for command in COMMANDS {
+                if !matches!(command, JobCommand::MoveUp | JobCommand::MoveDown) {
+                    assert_eq!(first.shows(command), middle.shows(command));
+                    assert_eq!(last.shows(command), middle.shows(command));
+                }
+            }
         }
         let running = row_actions(JobState::Running, false, false);
-        assert!(running.pause && running.cancel);
-        assert!(!running.delete && !running.resume && !running.move_up);
+        assert!(running.shows(JobCommand::Pause) && running.shows(JobCommand::Cancel));
+        assert!(
+            !running.shows(JobCommand::Delete)
+                && !running.shows(JobCommand::Resume)
+                && !running.shows(JobCommand::MoveUp)
+        );
     }
 
     #[test]

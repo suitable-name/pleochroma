@@ -174,7 +174,7 @@ impl GemMaterial {
                 // (the face-up path of one model unit over the fitted path), so the stone renders
                 // the measured density.
                 // The sample is a near end-member, so it is Fe-poor.
-                // Swatch L*77 C*72 h 66.
+                // Swatch L*74.8 C*76.9 h 64.7.
                 // Calibration record: docs/chromophores/calibration-records.md#spessartine
                 absorption: spessartine_absorption().scaled(super::FACE_UP_PATH_OVER_FITTED_PATH),
                 c_axis: Vec3::Y,

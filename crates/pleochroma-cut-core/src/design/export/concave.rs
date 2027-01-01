@@ -10,14 +10,24 @@ use core::fmt;
 use glam::DVec3;
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
-    stone_metrics::{SolidMetrics, measure_solid, measure_solid_with_vertices},
+    stone_metrics::{
+        SolidIncompleteReason, SolidMetrics, SolidStatus, measure_solid_checked,
+        measure_solid_with_vertices_checked,
+    },
     tool::{MAX_TOOL_PRIMITIVES, ToolPrimitive},
 };
 
-use super::concave_frame::{
-    ConcaveFrame, dop_frame, primitive_for, stone_width, support_vertex_in, tool_axis, tool_centre,
+use super::{
+    AlignedMasts,
+    concave_frame::{
+        ConcaveFrame, primitive_for, stone_width, support_vertex_in, tool_axis, tool_centre,
+        try_dop_frame,
+    },
 };
-use crate::design::{ConcaveTier, ConcaveTierError, Design, TierRef};
+use crate::design::{ConcaveTier, ConcaveTierError, Design, SolveMismatch, TierRef};
+
+#[cfg(test)]
+mod incomplete_tests;
 
 /// Why a design's concave tiers could not be resolved to tools.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +44,8 @@ pub enum ConcaveResolveError {
     /// The flat stone does not close, so there is no width `W` and no contact
     /// point to measure the tools from.
     NoFlatSolid,
+    /// Reconstruction stopped before tool placement or carved measurement could finish.
+    Incomplete(SolidIncompleteReason),
     /// More placements than the kernel's [`MAX_TOOL_PRIMITIVES`].
     TooManyPlacements {
         /// Placements in the design.
@@ -41,6 +53,14 @@ pub enum ConcaveResolveError {
         /// The ceiling.
         max: usize,
     },
+    /// The mast list does not have one entry per flat tier of the design.
+    Mismatch(SolveMismatch),
+}
+
+impl From<SolveMismatch> for ConcaveResolveError {
+    fn from(e: SolveMismatch) -> Self {
+        Self::Mismatch(e)
+    }
 }
 
 impl fmt::Display for ConcaveResolveError {
@@ -53,10 +73,17 @@ impl fmt::Display for ConcaveResolveError {
                 "the flat facets do not close into a stone, so the concave tools have no \
                  width to be measured against",
             ),
+            Self::Incomplete(reason) => {
+                write!(
+                    f,
+                    "concave geometry reconstruction did not finish ({reason})"
+                )
+            }
             Self::TooManyPlacements { count, max } => write!(
                 f,
                 "{count} concave placements exceed the limit of {max} per stone"
             ),
+            Self::Mismatch(e) => write!(f, "{e}"),
         }
     }
 }
@@ -92,12 +119,10 @@ impl Design {
     /// # Errors
     ///
     /// [`ConcaveResolveError`] when a tier is invalid, the placements exceed
-    /// [`MAX_TOOL_PRIMITIVES`], or the flat stone does not close.
+    /// [`MAX_TOOL_PRIMITIVES`], the arrangement is open, or reconstruction stops early.
     ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::planes_from_solved`] when there are
-    /// concave tiers: `solved` must have one entry per flat tier.
+    /// [`ConcaveResolveError::Mismatch`] when there are concave tiers and `solved` does not
+    /// have one entry per flat tier.
     pub fn concave_tools_from_solved(
         &self,
         solved: &[SolvedTier],
@@ -106,7 +131,8 @@ impl Design {
             return Ok((Vec::new(), Vec::new()));
         }
         self.check_concave_resolvable()?;
-        let planes = self.planes_from_solved(solved);
+        let masts = AlignedMasts::try_new(self, solved)?;
+        let planes = self.planes_from_aligned(&masts);
         self.resolve_concave(&planes, &self.concave_cutting_order())
     }
 
@@ -132,15 +158,39 @@ impl Design {
         self.resolve_concave(planes, &self.concave_cutting_order())
     }
 
+    /// The tools for a flat mesh already prepared with its arrangement vertices.
+    /// Keep the validation order of `concave_tools_from_planes`, including for an
+    /// invalid tier in a design whose flat stone also failed to close.
+    pub(crate) fn concave_tools_in(
+        &self,
+        status: &SolidStatus,
+        measured: Option<&(SolidMetrics, Vec<DVec3>)>,
+    ) -> Result<(Vec<ToolPrimitive>, ToolPlacements), ConcaveResolveError> {
+        if self.concave_tiers.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.check_concave_resolvable()?;
+        if let SolidStatus::Incomplete { reason } = status {
+            return Err(ConcaveResolveError::Incomplete(*reason));
+        }
+        let (metrics, vertices) = measured.ok_or(ConcaveResolveError::NoFlatSolid)?;
+        place_tools(
+            self.concave_frame,
+            metrics,
+            vertices,
+            &self.concave_tiers,
+            &self.concave_cutting_order(),
+            (self.meta.gear_index_offset, self.meta.gear_teeth),
+        )
+    }
+
     /// The tools to measure or draw with `planes` ([`Self::planes_from_solved`]):
     /// [`Self::concave_tools_from_planes`] with a failure read as "no tools".
     ///
-    /// A design whose concave tiers do not resolve (an invalid tier, too many
-    /// placements, a flat stone that does not close) is scored on its flat stone, as
-    /// every display path does (`pleochroma_solid::live_update::display_tools` drops
-    /// unresolved tools the same way): the flat stone is truthful, a half-resolved set
-    /// of tools is not. Empty, without solving or measuring anything, for a design with
-    /// no concave tiers, so a flat design's numbers are unchanged.
+    /// This compatibility helper supplies a flat-only representation after any resolution
+    /// error, including incomplete reconstruction. Use [`Self::concave_tools_from_planes`]
+    /// when a caller must establish that it has finished geometry before measuring or drawing.
+    /// Empty without measuring anything for a design without concave tiers.
     #[must_use]
     pub fn tools_for_scoring(&self, planes: &[(DVec3, f64)]) -> Vec<ToolPrimitive> {
         #[cfg(test)]
@@ -151,7 +201,7 @@ impl Design {
 
     /// Tools of the concave tiers that precede `through` in
     /// [`Self::cutting_order`]: the concave half of "the stone after
-    /// step k" for the tier-cutoff slider. `through` itself is not included, and a
+    /// step k" for the Cut slider. `through` itself is not included, and a
     /// `through` that is not in the order (a stale index) means "every tier",
     /// like [`Self::planes_through_tier`] past the end.
     ///
@@ -163,9 +213,7 @@ impl Design {
     ///
     /// As [`Self::concave_tools_from_solved`].
     ///
-    /// # Panics
-    ///
-    /// As [`Self::concave_tools_from_solved`].
+    /// [`ConcaveResolveError::Mismatch`] as for [`Self::concave_tools_from_solved`].
     pub fn concave_tools_through_tier(
         &self,
         solved: &[SolvedTier],
@@ -184,7 +232,8 @@ impl Design {
                 TierRef::Flat(_) => None,
             })
             .collect();
-        let planes = self.planes_from_solved(solved);
+        let masts = AlignedMasts::try_new(self, solved)?;
+        let planes = self.planes_from_aligned(&masts);
         self.resolve_concave(&planes, &order)
     }
 
@@ -194,21 +243,53 @@ impl Design {
     ///
     /// # Errors
     ///
-    /// As [`Self::concave_tools_from_solved`].
-    ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::planes_from_solved`].
+    /// As [`Self::concave_tools_from_solved`], and [`ConcaveResolveError::Mismatch`] when
+    /// `solved` does not have one entry per flat tier, concave tiers or not.
     pub fn geometry_from_solved(
         &self,
         solved: &[SolvedTier],
     ) -> Result<FlatAndTools, ConcaveResolveError> {
-        let planes = self.planes_from_solved(solved);
+        let masts = AlignedMasts::try_new(self, solved)?;
+        let planes = self.planes_from_aligned(&masts);
         if self.concave_tiers.is_empty() {
             return Ok((planes, Vec::new(), Vec::new()));
         }
         self.check_concave_resolvable()?;
         let (tools, placements) = self.resolve_concave(&planes, &self.concave_cutting_order())?;
+        Ok((planes, tools, placements))
+    }
+
+    /// [`Self::geometry_from_solved`] for a caller that already arranged the flat stone:
+    /// the tools are placed on `flat`, the metrics and the distinct vertices of that stone
+    /// (`None` when it does not measure), so the planes are not arranged a second time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::geometry_from_solved`].
+    pub(crate) fn geometry_on_flat(
+        &self,
+        solved: &[SolvedTier],
+        flat: Option<(&SolidMetrics, &[DVec3])>,
+    ) -> Result<FlatAndTools, ConcaveResolveError> {
+        let masts = AlignedMasts::try_new(self, solved)?;
+        let planes = self.planes_from_aligned(&masts);
+        if self.concave_tiers.is_empty() {
+            return Ok((planes, Vec::new(), Vec::new()));
+        }
+        self.check_concave_resolvable()?;
+        let order = self.concave_cutting_order();
+        if order.is_empty() {
+            return Ok((planes, Vec::new(), Vec::new()));
+        }
+        let (metrics, vertices) = flat.ok_or(ConcaveResolveError::NoFlatSolid)?;
+        let (tools, placements) = place_tools(
+            self.concave_frame,
+            metrics,
+            vertices,
+            &self.concave_tiers,
+            &order,
+            (self.meta.gear_index_offset, self.meta.gear_teeth),
+        )?;
         Ok((planes, tools, placements))
     }
 
@@ -233,17 +314,14 @@ impl Design {
     ///
     /// # Errors
     ///
-    /// [`ConcaveResolveError::Invalid`] or
-    /// [`ConcaveResolveError::TooManyPlacements`].
-    ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::planes_from_solved`].
+    /// [`ConcaveResolveError`] when a tier is invalid, there are too many placements, the mast
+    /// list does not align, or reconstruction is incomplete.
     pub fn facet_geometry_from_solved(
         &self,
         solved: &[SolvedTier],
     ) -> Result<FacetsAndTools, ConcaveResolveError> {
-        let mut planes = self.planes_from_solved(solved);
+        let masts = AlignedMasts::try_new(self, solved)?;
+        let mut planes = self.planes_from_aligned(&masts);
         planes.drain(..self.preform.plane_count().min(planes.len()));
         if self.concave_tiers.is_empty() {
             return Ok((planes, Vec::new()));
@@ -261,18 +339,15 @@ impl Design {
     ///
     /// # Errors
     ///
-    /// As [`Self::concave_tools_from_solved`].
-    ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::planes_from_solved`].
+    /// As [`Self::geometry_from_solved`].
     pub(super) fn carved_measure_from_solved(
         &self,
         solved: &[SolvedTier],
     ) -> Result<Option<SolidMetrics>, ConcaveResolveError> {
-        let planes = self.planes_from_solved(solved);
+        let masts = AlignedMasts::try_new(self, solved)?;
+        let planes = self.planes_from_aligned(&masts);
         if self.concave_tiers.is_empty() {
-            return Ok(measure_solid(&planes));
+            return measure_solid_checked(&planes).map_err(ConcaveResolveError::Incomplete);
         }
         self.check_concave_resolvable()?;
         let resolved = resolve_ordered_measured(
@@ -280,10 +355,14 @@ impl Design {
             &planes,
             &self.concave_tiers,
             &self.concave_cutting_order(),
-            (self.meta.gear_reference_angle, self.meta.gear_teeth),
+            (self.meta.gear_index_offset, self.meta.gear_teeth),
         )?;
-        let flat = resolved.flat.or_else(|| measure_solid(&planes));
-        Ok(Self::carved_metrics(flat, &planes, &resolved.tools))
+        let flat = match resolved.flat {
+            Some(metrics) => Some(metrics),
+            None => measure_solid_checked(&planes).map_err(ConcaveResolveError::Incomplete)?,
+        };
+        Self::carved_metrics_checked(flat, &planes, &resolved.tools)
+            .map_err(ConcaveResolveError::Incomplete)
     }
 
     /// Concave tier positions in cutting order.
@@ -301,7 +380,7 @@ impl Design {
     fn check_concave_resolvable(&self) -> Result<(), ConcaveResolveError> {
         self.validate_concave_tiers()
             .map_err(|(tier, error)| ConcaveResolveError::Invalid { tier, error })?;
-        let count = self.concave_placement_count();
+        let count = distinct_placement_count(&self.concave_tiers, self.meta.gear_teeth);
         if count > MAX_TOOL_PRIMITIVES {
             return Err(ConcaveResolveError::TooManyPlacements {
                 count,
@@ -323,14 +402,14 @@ impl Design {
             planes,
             &self.concave_tiers,
             tiers,
-            (self.meta.gear_reference_angle, self.meta.gear_teeth),
+            (self.meta.gear_index_offset, self.meta.gear_teeth),
         )
     }
 }
 
 /// Emits one primitive per placement of `tiers[order[k]]`, in `order`, against the flat
 /// stone `planes`, in the frame `frame`; `gear` is the index gear's
-/// `(reference angle, tooth count)`.
+/// `(index offset in teeth, tooth count)`.
 ///
 /// The one placement rule: [`Design`]'s resolvers and [`resolve_tiers_on_planes_in`] both
 /// end here, so a tool is the same primitive whichever of them asked.
@@ -375,16 +454,42 @@ fn resolve_ordered_measured(
             flat: None,
         });
     }
-    let (gear_reference_angle, gear_teeth) = gear;
-    let (metrics, vertices) =
-        measure_solid_with_vertices(planes).ok_or(ConcaveResolveError::NoFlatSolid)?;
-    let width = stone_width(&metrics);
+    let (metrics, vertices) = measure_solid_with_vertices_checked(planes)
+        .map_err(ConcaveResolveError::Incomplete)?
+        .ok_or(ConcaveResolveError::NoFlatSolid)?;
+    let (tools, placements) = place_tools(frame_rule, &metrics, &vertices, tiers, order, gear)?;
+    Ok(Resolved {
+        tools,
+        placements,
+        flat: Some(metrics),
+    })
+}
+
+/// Shared placement rule for both the standalone resolver and a measured export.
+/// Use the arrangement's distinct vertices in their original order for support ties.
+fn place_tools(
+    frame_rule: ConcaveFrame,
+    metrics: &SolidMetrics,
+    vertices: &[DVec3],
+    tiers: &[ConcaveTier],
+    order: &[usize],
+    gear: (f64, i32),
+) -> Result<(Vec<ToolPrimitive>, ToolPlacements), ConcaveResolveError> {
+    let (gear_index_offset, gear_teeth) = gear;
+    let width = stone_width(metrics);
 
     let mut tools: Vec<ToolPrimitive> = Vec::new();
     let mut placements = Vec::new();
     for &tier_index in order {
         let tier = &tiers[tier_index];
         for (placement, &index) in tier.indices.iter().enumerate() {
+            let frame = try_dop_frame(tier.angle_deg, index, gear_index_offset, gear_teeth)
+                .map_err(|error| ConcaveResolveError::Invalid {
+                    tier: tier_index,
+                    error: ConcaveTierError::ToolGeometry {
+                        reason: error.to_string(),
+                    },
+                })?;
             // A position that an earlier placement of this tier already holds (0 and the
             // gear are one position) would emit a tool on top of the first one.
             if tier.indices[..placement]
@@ -393,10 +498,7 @@ fn resolve_ordered_measured(
             {
                 continue;
             }
-            // The reference angle is part of the wheel position, as it is for
-            // the flat facets (`StandardGemCuts::index_to_azimuth`).
-            let frame = dop_frame(tier.angle_deg, index, gear_reference_angle, gear_teeth);
-            let c0 = support_vertex_in(frame_rule, &vertices, frame, width)
+            let c0 = support_vertex_in(frame_rule, vertices, frame, width)
                 .ok_or(ConcaveResolveError::NoFlatSolid)?;
             let centre = tool_centre(c0, width, frame, tier.displacement);
             let axis = tool_axis(tier, frame);
@@ -417,15 +519,97 @@ fn resolve_ordered_measured(
             {
                 continue;
             }
+            // The count before the geometry is an estimate of what resolves; the kernel's
+            // ceiling is held by what was emitted.
+            if tools.len() >= MAX_TOOL_PRIMITIVES {
+                return Err(ConcaveResolveError::TooManyPlacements {
+                    count: tools.len() + 1,
+                    max: MAX_TOOL_PRIMITIVES,
+                });
+            }
             tools.push(tool);
             placements.push((tier_index, placement));
         }
     }
-    Ok(Resolved {
-        tools,
-        placements,
-        flat: Some(metrics),
-    })
+    Ok((tools, placements))
+}
+
+#[cfg(test)]
+#[test]
+fn an_unresolvable_placement_is_refused_before_periodic_deduplication() {
+    let planes = [
+        DVec3::X,
+        DVec3::NEG_X,
+        DVec3::Y,
+        DVec3::NEG_Y,
+        DVec3::Z,
+        DVec3::NEG_Z,
+    ]
+    .map(|normal| (normal, 1.0));
+    let design = Design::concave_fixture();
+    let mut tier = design.concave_tiers[0].clone();
+    tier.indices = vec![0.0, 8.0];
+    let valid =
+        resolve_ordered_measured(ConcaveFrame::V1, &planes, &[tier.clone()], &[0], (0.0, 8))
+            .expect("valid periodic duplicates");
+    assert_eq!(valid.tools.len(), 1);
+    assert_eq!(valid.placements, [(0, 0)]);
+
+    tier.indices[1] = 2.0_f64.powi(52);
+    let refused = resolve_ordered_measured(ConcaveFrame::V1, &planes, &[tier], &[0], (0.0, 8));
+    assert!(matches!(
+        refused,
+        Err(ConcaveResolveError::Invalid {
+            tier: 0,
+            error: ConcaveTierError::ToolGeometry { reason },
+        }) if reason.contains("resolvable range")
+    ));
+}
+
+/// How many tools the tiers' placements can resolve to at most, before any geometry: every
+/// tier's wheel positions with the ones that are the same position counted once (`0` and the
+/// gear are one position), as [`resolve_ordered`] emits them. A tier that lists a position
+/// twice must not be refused for the repeats, since they resolve to one tool.
+///
+/// Sorted by position, so a tier with a great many indices is counted in `O(n log n)`.
+fn distinct_placement_count(tiers: &[ConcaveTier], gear_teeth: i32) -> usize {
+    let gear = f64::from(gear_teeth.unsigned_abs());
+    let epsilon = crate::design::frosting::SAME_INDEX_EPSILON;
+    tiers
+        .iter()
+        .map(|tier| {
+            let mut positions: Vec<f64> = tier
+                .indices
+                .iter()
+                .map(|&index| {
+                    if gear > 0.0 {
+                        index.rem_euclid(gear)
+                    } else {
+                        index
+                    }
+                })
+                .collect();
+            positions.sort_by(f64::total_cmp);
+            let mut kept: Vec<f64> = Vec::new();
+            for position in positions {
+                match kept.last() {
+                    Some(&last) if position - last < epsilon => {}
+                    _ => kept.push(position),
+                }
+            }
+            // The last position can sit on the first one across the end of the wheel.
+            let wraps = gear > 0.0
+                && kept.len() > 1
+                && match (kept.first(), kept.last()) {
+                    (Some(&first), Some(&last)) => first + gear - last < epsilon,
+                    _ => false,
+                };
+            if wraps {
+                kept.pop();
+            }
+            kept.len()
+        })
+        .sum()
 }
 
 /// Whether two index-wheel positions are the same: they differ by less than `1e-6` after
@@ -434,17 +618,14 @@ fn same_wheel_position(a: f64, b: f64, gear_teeth: i32) -> bool {
     if gear_teeth == 0 {
         return (a - b).abs() < crate::design::frosting::SAME_INDEX_EPSILON;
     }
-    crate::design::frosting::same_wheel_position(a, b, f64::from(gear_teeth.unsigned_abs()))
+    let teeth = f64::from(gear_teeth.unsigned_abs());
+    crate::design::frosting::same_wheel_position(a.rem_euclid(teeth), b.rem_euclid(teeth), teeth)
 }
 
 /// Whether two tool primitives are the same tool to `f32` rounding: same kind and sweep,
 /// every lane within `1e-5` of the stone width `width` (at least `1e-5` itself).
 fn coincident(a: &ToolPrimitive, b: &ToolPrimitive, width: f64) -> bool {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a tolerance, far inside the f32 range"
-    )]
-    let tolerance = (1e-5 * width.max(1.0)) as f32;
+    let tolerance = super::concave_frame::narrow(1e-5 * width.max(1.0));
     let close =
         |x: &[f32; 4], y: &[f32; 4]| x.iter().zip(y).all(|(p, q)| (p - q).abs() <= tolerance);
     a.kind == b.kind
@@ -469,21 +650,21 @@ fn coincident(a: &ToolPrimitive, b: &ToolPrimitive, width: f64) -> bool {
 ///
 /// # Errors
 ///
-/// [`ConcaveResolveError`]: an invalid tier, too many placements, or a flat stone that
-/// does not close.
+/// [`ConcaveResolveError`] for an invalid tier, too many placements, an open flat stone or
+/// incomplete reconstruction.
 pub fn resolve_tiers_on_planes_in(
     frame: ConcaveFrame,
     planes: &[(DVec3, f64)],
     tiers: &[ConcaveTier],
     gear_teeth: i32,
-    gear_reference_angle: f64,
+    gear_index_offset: f64,
 ) -> Result<(Vec<ToolPrimitive>, ToolPlacements), ConcaveResolveError> {
     for (tier, candidate) in tiers.iter().enumerate() {
         candidate
             .validate(gear_teeth)
             .map_err(|error| ConcaveResolveError::Invalid { tier, error })?;
     }
-    let count: usize = tiers.iter().map(|tier| tier.indices.len()).sum();
+    let count = distinct_placement_count(tiers, gear_teeth);
     if count > MAX_TOOL_PRIMITIVES {
         return Err(ConcaveResolveError::TooManyPlacements {
             count,
@@ -496,6 +677,6 @@ pub fn resolve_tiers_on_planes_in(
         planes,
         tiers,
         &order,
-        (gear_reference_angle, gear_teeth),
+        (gear_index_offset, gear_teeth),
     )
 }

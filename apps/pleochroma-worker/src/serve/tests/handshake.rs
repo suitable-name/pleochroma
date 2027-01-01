@@ -66,8 +66,8 @@ fn handle_connection_refuses_a_mismatched_build_hash() {
 fn handle_connection_accepts_a_matching_build_hash_and_sends_welcome() {
     let mut input = Vec::new();
     pleochroma_net::messages::write_message(&mut input, &handshake::local_hello()).unwrap();
-    // No RenderRequest follows -- the reader hits EOF, which handle_connection
-    // treats as the peer having closed the connection after the handshake.
+    // No RenderRequest follows -- the double has nothing more to read and reports an idle
+    // timeout (a read timeout is always set), which ends the connection after the handshake.
 
     let mut duplex = DuplexHalf::new(input);
     handle_connection(&mut duplex, 1, &test_db()).unwrap();

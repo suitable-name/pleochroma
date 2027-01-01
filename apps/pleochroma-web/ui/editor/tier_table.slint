@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 import { Theme } from "../components/theme.slint";
 import { GuideModel } from "../models/guide_model.slint";
 import { TableStyle } from "tier_table_style.slint";
@@ -20,8 +20,9 @@ import { TierTableRow } from "tier_table_row.slint";
 // duplicates it; F2 edits its angle; Alt+Up / Alt+Down reorder it; Escape clears the
 // selection. Everything else falls through to the window's global shortcuts.
 //
-// Wide rows scroll sideways: the body is one `ScrollView`, and the header (which stays put
-// while the body scrolls vertically) follows its horizontal offset.
+// The body is one `ListView`: only the rows in view exist, all of one height. Wide rows
+// scroll sideways, and the header (which stays put while the body scrolls vertically) follows
+// the horizontal offset.
 export component TierTable inherits Rectangle {
     vertical-stretch: 1;
     min-height: 120px;
@@ -119,6 +120,8 @@ export component TierTable inherits Rectangle {
                         return accept;
                     } else if event.text == Key.F2 {
                         if TierTableModel.selected-index >= 0 && GuideModel.allows-tier-table() {
+                            // The row may be scrolled away: bring it back first.
+                            scroll.content-y = root.scrolled-to-show(TierTableModel.selected-index, scroll.content-y, scroll.visible-height, scroll.content-height);
                             root.inline-edit-target = TierTableModel.selected-index;
                             root.inline-edit-pulse += 1;
                         }
@@ -130,11 +133,11 @@ export component TierTable inherits Rectangle {
                     reject
                 }
 
-                scroll := ScrollView {
-                    VerticalLayout {
-                        spacing: 2px;
-                        for row in TierTableModel.rows: TierTableRow {
-                            item: row;
+                scroll := ListView {
+                    for tier in TierTableModel.rows: Rectangle {
+                        height: root.pitch;
+                        TierTableRow {
+                            item: tier;
                             table-focused: root.table-focused;
                             select-mode: TierTableModel.select-mode;
                             inline-edit-target: root.inline-edit-target;

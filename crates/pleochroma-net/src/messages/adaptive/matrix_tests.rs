@@ -48,6 +48,19 @@ fn the_benchmark_sizes_land_in_their_classes() {
     }
 }
 
+/// the header of the generated matrix names the tier ladder, the size
+/// classes and that every payload cell ends in `Raw`. Fails when a regeneration changes one.
+#[test]
+fn the_matrix_header_states_what_the_table_holds() {
+    let ladder = BandwidthTier::all().map(|tier| tier.mbps().to_bits());
+    assert_eq!(
+        ladder,
+        [50.0_f64, 100.0, 300.0, 1000.0, 2500.0, 10000.0].map(f64::to_bits)
+    );
+    size_classes_split_at_one_and_sixteen_mebibytes();
+    every_cell_is_a_nonempty_list_ending_in_raw_without_repeats();
+}
+
 #[test]
 fn every_cell_is_a_nonempty_list_ending_in_raw_without_repeats() {
     let matrix = EncodingMatrix::GENERATED;

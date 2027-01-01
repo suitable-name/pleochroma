@@ -3,6 +3,7 @@ import { SettingsModel } from "../../models/settings.slint";
 import { TiltModel } from "../../models/tilt.slint";
 import { RemoteWorkerModel } from "../../models/remote_worker.slint";
 import { GuideModel } from "../../models/guide.slint";
+import { AdvancedNoteText } from "../advanced_note.slint";
 import { ResolutionPicker } from "../settings_dialog/resolution_picker.slint";
 import { MotionPreviewPicker } from "../settings_dialog/motion_preview_picker.slint";
 import { LiveComputePicker } from "../settings_dialog/live_compute_picker.slint";
@@ -10,12 +11,14 @@ import { LocalComputePicker } from "../settings_dialog/local_compute_picker.slin
 import { BouncesPicker } from "../settings_dialog/bounces_picker.slint";
 import { ExportModel } from "../../models/export.slint";
 import { SliderRow } from "parts.slint";
-import { KitCard, KitFillSegments, KitFoldCard, KitIcons, KitInlineSlider, KitSection, KitSwitchRow } from "../kit/kit.slint";
+import { KitCard, KitFillSegments, KitFoldCard, KitIcons, KitSection } from "../kit/kit.slint";
+import { StoneSlider, StoneSwitchRow } from "../kit/stone.slint";
 import { KitQualityTile, KitRowName, KitSummaryRow } from "../kit/r2r.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The Design panel's Render tab: the technical render options. One quality choice up top (the
 // presets Draft, Balanced, High and Custom), the details folded under it, compute as status rows,
-// what the export dialogs start from and the library thumbnails. The pickers read and write
+// what the export dialogs start from and the library's preview images. The pickers read and write
 // `SettingsModel`.
 //
 // Nothing here keeps its own copy of a Rust-owned constant: the bounce ladder and every sample
@@ -23,37 +26,48 @@ import { KitQualityTile, KitRowName, KitSummaryRow } from "../kit/r2r.slint";
 // `settings::model::output_settings`), the remote choices read the one remote-availability
 // value (`RemoteWorkerModel.availability`), the presets and what Custom remembers are Rust's
 // (`settings::model::QualityPreset`), and "Reset This Tab" is a Rust call. The tilt curve is not
-// on this tab: the viewports' Tilt Curve buttons open it.
+// on this tab: the viewports' Tilt Chart buttons open it.
 //
 // Simple mode (`GuideModel.shows_advanced()`) keeps the presets, target samples, resolution,
 // denoise and the exports rows, and hides whole cards (Compute, Ray-Traced View, Library
-// Thumbnails) and the motion preview and bounces rows. A hidden control keeps its value and still
+// Preview Images) and the motion preview and bounces rows. A hidden control keeps its value and still
 // applies; the tab says so when one is off its default.
 export component RenderOutputTab inherits VerticalLayout {
-    // Rounded exponent driving the displayed sample count: `SliderBase` only snaps to `step` on
-    // arrow-key nudges, not on pointer drag, so the rounding happens here.
-    property <int> sample_exponent: Math.round(SettingsModel.target_samples_exponent);
-    property <int> target_samples_count: Math.round(Math.pow(2.0, root.sample_exponent));
+    property <int> target_samples_count: SettingsModel.target_samples_count;
     property <string> preset_name: ["Draft", "Balanced", "High", "Custom"][SettingsModel.quality_preset_index];
-    property <string> resolution_name: ["640 × 480", "800 × 600", "1280 × 720", "1920 × 1080"][SettingsModel.resolution_index];
-    property <bool> remote_in_use: RemoteWorkerModel.availability.configured && SettingsModel.live_compute_target_index != 0;
-    // Remote Only with a remote set up: this computer does not trace the live view, so the Compute
+    property <string> resolution_name: SettingsModel.resolution_width + " × " + SettingsModel.resolution_height;
+    // What serves the live view now (`live_compute_effective_index`), not the configured choice:
+    // a final-picture handoff or a missing remote changes it, and the note below says so.
+    property <bool> remote_in_use: RemoteWorkerModel.availability.configured && SettingsModel.live_compute_effective_index != 0;
+    // Remote only with a remote set up: this computer does not trace the live view, so the Compute
     // card leaves out its own engine settings.
-    property <bool> local_in_use: !(RemoteWorkerModel.availability.configured && SettingsModel.live_compute_target_index == 1);
+    property <bool> local_in_use: !(RemoteWorkerModel.availability.configured && SettingsModel.live_compute_effective_index == 1);
     property <string> engine_name: SettingsModel.gpu_build
         ? ["CPU", "CPU + GPU", "GPU"][SettingsModel.local_compute_target_index]
         : "CPU";
+    // The words of the library picture buttons, which the card's summary repeats.
+    property <[string]> renderer_names: ["Path-Traced", "Ray-Traced"];
+    property <[string]> backdrop_names: ["White", "Gray", "Black"];
+    // Backdrop indices are White 2, Gray 1, Black 3; any other shows as Gray, the choice the
+    // settings fall back to.
+    property <int> backdrop_place: SettingsModel.thumbnail_backdrop_index == 2 ? 0 : (SettingsModel.thumbnail_backdrop_index == 3 ? 2 : 1);
 
     // Simple mode hides some controls that are off their defaults: say so (see the callback's
     // own comment in `models/settings.slint`).
-    property <bool> advanced_note_visible: (!GuideModel.shows_advanced() && SettingsModel.advanced_in_use(
-        Math.round(SettingsModel.preview_size_val),
-        Math.round(SettingsModel.preview_spp_val),
-        SettingsModel.local_preview_scale_index,
-        SettingsModel.live_compute_target_index,
-        SettingsModel.contribute_to_final_picture,
-        SettingsModel.local_compute_target_index,
-        SettingsModel.bounce_index)) || (!GuideModel.shows_advanced() && (SettingsModel.ray_taps != 8 || !SettingsModel.ray_fire || SettingsModel.thumbnail_renderer_index != 0 || SettingsModel.thumbnail_backdrop_index != 1));
+    property <bool> advanced_note_visible: !GuideModel.shows_advanced() && SettingsModel.advanced_in_use({
+        preview_size: Math.round(SettingsModel.preview_size_val),
+        preview_spp: Math.round(SettingsModel.preview_spp_val),
+        motion_preview_index: SettingsModel.local_preview_scale_index,
+        live_compute_index: SettingsModel.live_compute_target_index,
+        contribute_to_final_picture: SettingsModel.contribute_to_final_picture,
+        local_compute_index: SettingsModel.local_compute_target_index,
+        bounce_index: SettingsModel.bounce_index,
+        quality_preset_index: SettingsModel.quality_preset_index,
+        ray_taps: SettingsModel.ray_taps,
+        ray_fire: SettingsModel.ray_fire,
+        thumbnail_renderer_index: SettingsModel.thumbnail_renderer_index,
+        thumbnail_backdrop_index: SettingsModel.thumbnail_backdrop_index,
+    });
 
     spacing: 14px;
     // Rows keep their own height when the tab is shorter than the panel (see `StoneTab`).
@@ -67,13 +81,13 @@ export component RenderOutputTab inherits VerticalLayout {
         border-color: Theme.notice-accent;
         height: advanced_note.preferred-height + 12px;
         accessible-role: AccessibleRole.text;
-        accessible-label: "Some advanced settings are in use. Switch to Advanced to see them.";
-        Tooltip { text: @markdown("Simple mode hides some render settings (preview size and\nsamples, motion preview, compute choices, ray bounces).\nOne of them is not at its default. It still applies.\nSwitch to Advanced in the header to see and change it."); }
+        accessible-label: AdvancedNoteText.sentence;
+        Tooltip { TooltipText { text: @markdown("The Simple interface hides some render settings (preview size and samples, preview renderer and backdrop, motion preview, compute choices, Ray-Traced smoothing and Fire, a custom bounce count). One of them is not at its default. It still applies. Switch to Advanced in the header to see and change it."); } }
         advanced_note := Text {
             x: 8px;
             y: 6px;
             width: parent.width - 16px;
-            text: "Some advanced settings are in use. Switch to Advanced to see them.";
+            text: AdvancedNoteText.sentence;
             font-size: 11px;
             color: Theme.notice-text;
             wrap: word-wrap;
@@ -128,7 +142,7 @@ export component RenderOutputTab inherits VerticalLayout {
         }
     }
     Text {
-        text: root.target_samples_count + " samples · " + root.resolution_name + " · " + SettingsModel.bounce_ladder[SettingsModel.bounce_index] + " bounces" + (RemoteWorkerModel.denoise_enabled ? " · denoised" : "");
+        text: root.target_samples_count + " samples · " + root.resolution_name + " · " + SettingsModel.bounce_count + " bounces" + (RemoteWorkerModel.denoise_enabled ? " · denoised" : "");
         font-size: 11px;
         color: Theme.text-secondary;
         horizontal-alignment: center;
@@ -142,26 +156,20 @@ export component RenderOutputTab inherits VerticalLayout {
         summary: root.preset_name;
         open: true;
 
-        // Target Samples moves in powers of two -- noise falls as 1/sqrt(N), so a linear 8..1024
-        // control would spend ~97% of its travel above 32 spp where each step barely changes
-        // anything visible. The slider drags the EXPONENT (3..=10); `sample_exponent` /
-        // `target_samples_count` above derive the count. The exponent range is Rust's
-        // (`LIVE_SAMPLES_EXPONENT_RANGE`). It stays a continuous control, so a saved 384 shows.
-        Rectangle {
-            height: 30px;
-            KitInlineSlider {
-                label: "Target Samples";
-                value_text: root.target_samples_count + "";
-                minimum: SettingsModel.live_samples_min_exponent;
-                maximum: SettingsModel.live_samples_max_exponent;
-                step: 1;
-                value <=> SettingsModel.target_samples_exponent;
-                moved(val) => {
-                    SettingsModel.quality_preset_index = 3;
-                    SettingsModel.target_samples_changed(Math.round(val));
-                }
+        // The slider edits powers of two. The label shows the actual saved count, including
+        // custom counts between rungs, until the slider is moved.
+        StoneSlider {
+            label: "Target Samples";
+            hint: "Target Samples: how many light paths are traced for every pixel\nbefore the picture counts as finished. More samples mean less\ngrain and a longer wait; each step doubles the number.";
+            value_text: root.target_samples_count + "";
+            minimum: SettingsModel.live_samples_min_exponent;
+            maximum: SettingsModel.live_samples_max_exponent;
+            step: 1;
+            value <=> SettingsModel.target_samples_exponent;
+            moved(val) => {
+                SettingsModel.quality_preset_index = 3;
+                SettingsModel.target_samples_changed(Math.round(val));
             }
-            Tooltip { text: @markdown("Target Samples: how many light paths are traced for every pixel\nbefore the picture counts as finished. More samples mean less\ngrain and a longer wait; each step doubles the number."); }
         }
 
         // Render Resolution: a fixed list rather than a slider -- see `resolution_index`.
@@ -177,14 +185,11 @@ export component RenderOutputTab inherits VerticalLayout {
         // Denoise live view: the same app-wide switch as the remote denoise row
         // (`AppSettings::denoise_enabled`), bound to `RemoteWorkerModel.denoise_enabled` and the
         // `denoise_toggled` callback, so the two rows always agree.
-        Rectangle {
-            height: 30px;
-            KitSwitchRow {
-                label: "Denoise Live View";
-                on: RemoteWorkerModel.denoise_enabled;
-                toggled => { RemoteWorkerModel.denoise_toggled(!RemoteWorkerModel.denoise_enabled); }
-            }
-            Tooltip { text: @markdown("Denoise live view: smooth the grain out of the live picture\nwhile it builds up. Turn off to see the raw samples."); }
+        StoneSwitchRow {
+            label: "Denoise Live View";
+            hint: "Denoise live view: smooth the grain out of the live picture\nwhile it builds up. Turn off to see the raw samples.";
+            on: RemoteWorkerModel.denoise_enabled;
+            toggled => { RemoteWorkerModel.denoise_toggled(!RemoteWorkerModel.denoise_enabled); }
         }
     }
 
@@ -200,6 +205,13 @@ export component RenderOutputTab inherits VerticalLayout {
             : "Remote only";
 
         LiveComputePicker { }
+        if SettingsModel.live_compute_effective_note != "": Text {
+            text: SettingsModel.live_compute_effective_note;
+            font-size: 11px;
+            color: Theme.notice-text;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
         if root.local_in_use: Rectangle { height: 1px; background: Theme.border-subtle; }
         if root.local_in_use: KitSummaryRow {
             icon: KitIcons.cpu;
@@ -222,7 +234,7 @@ export component RenderOutputTab inherits VerticalLayout {
             KitRowName {
                 text: "Smoothing";
                 full: "Anti-Aliasing";
-                hint: "How many fixed sample positions per pixel the Ray-Traced\nview averages; Off uses one ray through the pixel center.";
+                hint: "How many fixed sample positions per pixel the Ray-Traced view averages; Off uses one ray through the pixel center.";
             }
             Rectangle {
                 horizontal-stretch: 1;
@@ -231,20 +243,17 @@ export component RenderOutputTab inherits VerticalLayout {
                     width: 100%;
                     height: 100%;
                     labels: ["Off", "4×", "8×", "16×"];
+                    hints: [SettingsModel.anti_aliasing_hint(1), SettingsModel.anti_aliasing_hint(4), SettingsModel.anti_aliasing_hint(8), SettingsModel.anti_aliasing_hint(16)];
                     picked: SettingsModel.ray_taps == 1 ? 0 : (SettingsModel.ray_taps == 4 ? 1 : (SettingsModel.ray_taps == 16 ? 3 : 2));
                     selected(idx) => { SettingsModel.ray_taps_selected([1, 4, 8, 16][idx]); }
                 }
-                Tooltip { text: @markdown("Ray-Traced Anti-Aliasing: how many fixed taps per pixel the view averages.\nOff uses one ray through the pixel center."); }
             }
         }
-        Rectangle {
-            height: 30px;
-            KitSwitchRow {
-                label: "Fire";
-                on: SettingsModel.ray_fire;
-                toggled => { SettingsModel.ray_fire_selected(!SettingsModel.ray_fire); }
-            }
-            Tooltip { text: @markdown("Separate three color rays using the material's dispersion."); }
+        StoneSwitchRow {
+            label: "Fire";
+            hint: "Separate three color rays using the material's dispersion.";
+            on: SettingsModel.ray_fire;
+            toggled => { SettingsModel.ray_fire_selected(!SettingsModel.ray_fire); }
         }
         Rectangle {
             height: ray_note.preferred-height + 4px;
@@ -252,7 +261,7 @@ export component RenderOutputTab inherits VerticalLayout {
                 x: 0px;
                 y: 2px;
                 width: parent.width;
-                text: "Ray-Traced tints by the material's spectrum in 10 nm bands and uses approximate frost; it omits polarization, double refraction, haze, zoning, edge rounding and paths beyond the bounce cap. Metrics and diagnostics use their own tracer.";
+                text: "Ray-Traced tints by the material's spectrum in 10 nm bands and uses approximate frost; it omits polarization, double refraction, haze, edge rounding and paths beyond the bounce cap. Metrics and diagnostics use their own tracer.";
                 wrap: word-wrap;
                 font-size: 11px;
                 color: Theme.text-muted;
@@ -275,22 +284,30 @@ export component RenderOutputTab inherits VerticalLayout {
                 icon: KitIcons.image;
                 label: "Still Picture";
                 detail: SettingsModel.still_output_summary;
-                action: "Export…";
+                action: "Export...";
                 action_label: "Open Export Dialog...";
                 action_hint: "Open the Export dialog to change the still-picture settings.";
-                action_clicked => { ExportModel.is_open = true; }
+                // The same gate as File > Export and its shortcut (`GuideModel.allows_file_ops`).
+                action_enabled: GuideModel.allows_file_ops();
+                action_clicked => {
+                    if GuideModel.allows_file_ops() {
+                        ExportModel.is_open = true;
+                    }
+                }
             }
             Rectangle { height: 1px; background: Theme.border-subtle; }
             KitSummaryRow {
                 icon: KitIcons.film;
                 label: "Tilt Video";
                 detail: SettingsModel.tilt_output_summary;
-                action: "Tilt…";
+                action: "Tilt...";
                 action_label: "Open Tilt Video...";
                 action_hint: "Open the Tilt Performance dialog, where the tilt\nvideo is exported, to change its settings.";
+                // The same gate as the Tilt Chart menu entry (`GuideModel.allows_advanced`).
+                action_enabled: GuideModel.allows_advanced();
                 action_clicked => {
-                    if !TiltModel.dialog_open {
-                        TiltModel.toggle_dialog();
+                    if GuideModel.allows_advanced() {
+                        TiltModel.open_dialog();
                     }
                 }
             }
@@ -303,23 +320,23 @@ export component RenderOutputTab inherits VerticalLayout {
         overflow: elide;
     }
 
-    // --- Library thumbnails ------------------------------------------------------------------
-    // Catalogue preview thumbnails: renderer, tray, size and quality. Plain linear sliders (not
+    // --- Library preview images --------------------------------------------------------------
+    // The library's preview images: renderer, tray, size and quality. Plain linear sliders (not
     // the samples-exponent's drag-then-round idiom) since both ranges are narrow enough for a
     // linear drag to stay fine-grained; the ranges are Rust's (`PREVIEW_SIZE_RANGE`,
     // `PREVIEW_SAMPLES_RANGE`). Advanced.
     if GuideModel.shows_advanced(): KitFoldCard {
         icon: KitIcons.library;
-        label: "Library Thumbnails";
-        summary: (SettingsModel.thumbnail_renderer_index == 0 ? "Path-traced" : "Ray-traced") + " · " + (SettingsModel.thumbnail_backdrop_index == 2 ? "white" : (SettingsModel.thumbnail_backdrop_index == 3 ? "black" : "gray"));
+        label: "Library Preview Images";
+        summary: root.renderer_names[SettingsModel.thumbnail_renderer_index] + " · " + root.backdrop_names[root.backdrop_place];
 
         HorizontalLayout {
             height: 32px;
             spacing: 10px;
             KitRowName {
                 text: "Renderer";
-                full: "Thumbnail Renderer";
-                hint: "Changing the thumbnail renderer marks existing\npictures outdated once; regenerate them to use this\nchoice. Ray-Traced uses eight fixed taps with Fire.";
+                full: "Preview Renderer";
+                hint: "Changing the renderer marks the existing preview images outdated once; regenerate them to use this choice. Ray-Traced uses eight rays per pixel with Fire.";
             }
             Rectangle {
                 horizontal-stretch: 1;
@@ -327,11 +344,11 @@ export component RenderOutputTab inherits VerticalLayout {
                 KitFillSegments {
                     width: 100%;
                     height: 100%;
-                    labels: ["Path-Traced", "Ray-Traced"];
+                    labels: root.renderer_names;
                     picked: SettingsModel.thumbnail_renderer_index;
                     selected(idx) => { SettingsModel.thumbnail_renderer_selected(idx); }
                 }
-                Tooltip { text: @markdown("Changing the thumbnail renderer marks existing\npictures outdated once; regenerate them to use this\nchoice. Ray-Traced uses eight fixed taps with Fire."); }
+                Tooltip { TooltipText { text: @markdown("Changing the renderer marks the existing preview images outdated once; regenerate them to use this choice. Ray-Traced uses eight rays per pixel with Fire."); } }
             }
         }
         HorizontalLayout {
@@ -339,8 +356,8 @@ export component RenderOutputTab inherits VerticalLayout {
             spacing: 10px;
             KitRowName {
                 text: "Backdrop";
-                full: "Thumbnail Backdrop";
-                hint: "The tray the catalog pictures are drawn on. Gray\nsets colorless stones apart from their background;\nchanging it marks existing pictures outdated once.";
+                full: "Preview Backdrop";
+                hint: "The tray the library's preview images are drawn on. Gray\nsets colorless stones apart from their background;\nchanging it marks existing pictures outdated once.";
             }
             Rectangle {
                 horizontal-stretch: 1;
@@ -349,16 +366,16 @@ export component RenderOutputTab inherits VerticalLayout {
                 KitFillSegments {
                     width: 100%;
                     height: 100%;
-                    labels: ["White", "Gray", "Black"];
-                    picked: SettingsModel.thumbnail_backdrop_index == 2 ? 0 : (SettingsModel.thumbnail_backdrop_index == 1 ? 1 : 2);
+                    labels: root.backdrop_names;
+                    picked: root.backdrop_place;
                     selected(idx) => { SettingsModel.thumbnail_backdrop_selected([2, 1, 3][idx]); }
                 }
-                Tooltip { text: @markdown("The tray the catalog pictures are drawn on. Gray\nsets colorless stones apart from their background;\nchanging it marks existing pictures outdated once."); }
+                Tooltip { TooltipText { text: @markdown("The tray the library's preview images are drawn on. Gray\nsets colorless stones apart from their background;\nchanging it marks existing pictures outdated once."); } }
             }
         }
         SliderRow {
             text: "Preview Image Size";
-            hint: "Preview Image Size: the width of the small pictures\nthe catalog draws for each design, in pixels. Larger\npictures are sharper and take longer to draw.";
+            hint: "Preview Image Size: the width of the small pictures\nthe library draws for each design, in pixels. Larger\npictures are sharper and take longer to draw.";
             value_text: Math.round(SettingsModel.preview_size_val) + "px";
             minimum: SettingsModel.preview_size_min;
             maximum: SettingsModel.preview_size_max;
@@ -368,7 +385,7 @@ export component RenderOutputTab inherits VerticalLayout {
         }
         if SettingsModel.thumbnail_renderer_index == 0: SliderRow {
             text: "Preview Samples";
-            hint: "Preview Samples: how many light paths are traced for each pixel of a\ncatalog picture. More samples mean less grain and a slower batch.";
+            hint: "Preview Samples: how many light paths are traced for each pixel of a\npreview image. More samples mean less grain and a slower batch.";
             value_text: Math.round(SettingsModel.preview_spp_val) + "";
             minimum: SettingsModel.preview_samples_min;
             maximum: SettingsModel.preview_samples_max;

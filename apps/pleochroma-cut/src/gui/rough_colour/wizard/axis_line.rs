@@ -11,7 +11,7 @@ use pleochroma_cut_core::rough_plan::{
     photometry::WorkingGrid,
 };
 
-/// The colour the axis line is drawn in.
+/// The color the axis line is drawn in.
 pub const AXIS_COLOUR: [u8; 3] = [255, 255, 255];
 
 /// The axis of the rough as a two-point polyline in the working pixels of one view.
@@ -43,20 +43,8 @@ pub fn axis_polyline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::rough_colour::wizard::test_fixtures::one_view_rig;
     use glam::DVec3;
-    use pleochroma_cut_core::rough_plan::locate::{Projection, ViewPose};
-
-    fn rig() -> RigProfile {
-        let front = ViewPose::look_at(
-            "front",
-            DVec3::new(0.0, 0.0, 100.0),
-            DVec3::ZERO,
-            DVec3::Y,
-            Projection::Orthographic { px_per_mm: 10.0 },
-            [200, 200],
-        );
-        RigProfile::new("test", vec![front], 1.76)
-    }
 
     fn axis() -> AxisLine {
         AxisLine {
@@ -75,7 +63,8 @@ mod tests {
             origin: [50.0, 40.0],
             scale: 2.0,
         };
-        let line = axis_polyline(&rig(), &Rigid::IDENTITY, 0, &axis(), &grid).expect("projects");
+        let line = axis_polyline(&one_view_rig(), &Rigid::IDENTITY, 0, &axis(), &grid)
+            .expect("projects");
         assert_eq!(line.len(), 2);
         // The camera looks along -z with y up: +x lies to the right of the image centre
         // (100, 100), 50 px away; in working pixels (x - 50) / 2, (y - 40) / 2.
@@ -99,6 +88,6 @@ mod tests {
             origin: [0.0, 0.0],
             scale: 1.0,
         };
-        assert!(axis_polyline(&rig(), &Rigid::IDENTITY, 3, &axis(), &grid).is_none());
+        assert!(axis_polyline(&one_view_rig(), &Rigid::IDENTITY, 3, &axis(), &grid).is_none());
     }
 }

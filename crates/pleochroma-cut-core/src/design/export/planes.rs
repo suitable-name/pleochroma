@@ -1,18 +1,18 @@
 //! The full plane arrangement a [`Design`] bounds ([`Design::planes`] and
 //! siblings), the solid it meshes to ([`Design::status`]/[`Design::measure`]),
-//! and the cheater/azimuth-offset rotation ([`apply_cheater_offsets`]) that
-//! keeps every production plane consumer agreeing with the cut sheet.
+//! and the cheater/azimuth-offset rotation ([`cheater_rotation`]) that
+//! keeps every production plane consumer agreeing with the cut sheet. Every plane list
+//! here, the partial ones included, is read from [`Design::planes_with_provenance`]'s one
+//! construction, so none of them can drift from it in order or in a bit.
 
-use super::{ConcaveResolveError, ToolPlacements};
+use super::{AlignedMasts, ConcaveResolveError, ToolPlacements, provenance::ProvenancedPlane};
 use crate::design::{Design, DesignSolveError, SolveMismatch, TierRef};
 use glam::DVec3;
 use pleochroma::geometry::{
-    GpuFacetPlane,
-    cuts::StandardGemCuts,
     meet_solver::SolvedTier,
     stone_metrics::{
-        SolidMetrics, SolidStatus, build_solid_mesh, build_solid_mesh_geom, measure_solid,
-        mesh_volume,
+        SolidIncompleteReason, SolidMetrics, SolidStatus, build_solid_mesh, build_solid_mesh_geom,
+        measure_solid, mesh_volume,
     },
     tool::ToolPrimitive,
 };
@@ -23,7 +23,7 @@ impl Design {
     /// plane set (shifted by [`Self::preform_y_offset`] -- see
     /// [`crate::preform::PreformSpec::planes_offset`]), plus one plane per facet
     /// the schedule's tiers describe (via [`Self::to_asc_schedule`] then
-    /// [`StandardGemCuts::from_asc_schedule`], the same production path a real
+    /// [`pleochroma::geometry::cuts::StandardGemCuts::from_asc_schedule`], the same production path a real
     /// `.asc` file's recorded masts go through).
     ///
     /// Plane order is preform planes first, then schedule planes in tier order.
@@ -32,14 +32,27 @@ impl Design {
     ///
     /// Propagates [`Self::solve`]'s error: no scale is invented to build a plane set.
     pub fn planes(&self) -> Result<Vec<(DVec3, f64)>, DesignSolveError> {
-        let solved = self.solve()?;
-        Ok(self.planes_from_solved(&solved))
+        let masts = self.solve_aligned()?;
+        Ok(self.planes_from_aligned(&masts))
     }
 
-    /// [`Self::planes`]'s arrangement-building half, taking an already-solved mast
-    /// list instead of solving `self` again -- see
-    /// [`Self::to_asc_schedule_from_solved`] for why this exists and its (inherited)
-    /// panic contract.
+    /// [`Self::planes`]'s arrangement-building half, taking masts already proven to belong to
+    /// this design: no solve, and no panic on a length mismatch (the proof is the type).
+    ///
+    /// This is the form every production caller uses. It is [`Self::planes_with_provenance`]
+    /// without the provenance, bit for bit.
+    #[must_use]
+    pub fn planes_from_aligned(&self, masts: &AlignedMasts<'_>) -> Vec<(DVec3, f64)> {
+        self.planes_with_provenance(masts).into_halfspaces()
+    }
+
+    /// [`Self::planes_from_aligned`] for a mast list not proven aligned. For tests and the
+    /// `pleochroma-ai` crate only: production code builds an [`AlignedMasts`]
+    /// ([`AlignedMasts::try_new`]) and reports a mismatch through its own error path.
+    ///
+    /// # Panics
+    ///
+    /// When `solved` does not have one entry per tier (see [`Self::to_asc_schedule_from_solved`]).
     #[must_use]
     pub fn planes_from_solved(&self, solved: &[SolvedTier]) -> Vec<(DVec3, f64)> {
         self.planes_and_schedule_from_solved(solved).0
@@ -56,21 +69,19 @@ impl Design {
         &self,
         solved: &[SolvedTier],
     ) -> (Vec<(DVec3, f64)>, AscSchedule) {
-        let schedule = self.to_asc_schedule_from_solved(solved);
+        let schedule = self.geometry_schedule_from_solved(solved);
         (self.planes_from_schedule(&schedule), schedule)
     }
 
     /// The arrangement [`Self::planes_from_solved`] gives, from the schedule it builds: the
     /// preform's planes, then the schedule's facet planes with the cheater offsets applied.
     /// `schedule` must be this design's own ([`Self::to_asc_schedule_from_solved`]).
+    ///
+    /// One construction with [`Self::planes_with_provenance`]: this is its planes without the
+    /// provenance, so the two cannot differ in order or in a bit.
     pub(crate) fn planes_from_schedule(&self, schedule: &AscSchedule) -> Vec<(DVec3, f64)> {
-        let mut planes = self.preform.planes_offset(self.preform_y_offset);
-        let facet_planes: Vec<(DVec3, f64)> = StandardGemCuts::from_asc_schedule(schedule)
-            .into_iter()
-            .map(GpuFacetPlane::to_halfspace_f64)
-            .collect();
-        planes.extend(apply_cheater_offsets(self, schedule, facet_planes));
-        planes
+        self.planes_with_provenance_from_schedule(schedule)
+            .into_halfspaces()
     }
 
     /// The solid this design currently bounds, or which planes are keeping it from
@@ -105,21 +116,22 @@ impl Design {
     /// [`Self::status`]'s concave twin for an already-solved design: the mesh of
     /// the flat stone minus every concave tool ([`build_solid_mesh_geom`]).
     /// Identical to `build_solid_mesh(&self.planes_from_solved(solved))` when the
-    /// design has no concave tiers.
+    /// design has no concave tiers. A reconstruction refusal is returned as
+    /// [`SolidStatus::Incomplete`], including when it stops tool placement.
     ///
     /// # Errors
     ///
-    /// [`ConcaveResolveError`] when the concave tiers cannot be resolved.
-    ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::planes_from_solved`].
+    /// [`ConcaveResolveError`] when the concave tiers cannot be resolved for another reason or
+    /// when `solved` does not have one entry per tier.
     pub fn status_from_solved_geom(
         &self,
         solved: &[SolvedTier],
     ) -> Result<SolidStatus, ConcaveResolveError> {
-        let (planes, tools, _) = self.geometry_from_solved(solved)?;
-        Ok(build_solid_mesh_geom(&planes, &tools))
+        match self.geometry_from_solved(solved) {
+            Ok((planes, tools, _)) => Ok(build_solid_mesh_geom(&planes, &tools)),
+            Err(ConcaveResolveError::Incomplete(reason)) => Ok(SolidStatus::Incomplete { reason }),
+            Err(error) => Err(error),
+        }
     }
 
     /// [`Self::measure`]'s concave twin for an already-solved design: the flat
@@ -129,16 +141,12 @@ impl Design {
     /// flat stone. Equal to `measure_solid` of the planes when the design has no concave
     /// tiers.
     ///
-    /// `Ok(None)` when the flat stone is not a closed solid, or when the tools
-    /// remove all of it.
+    /// `Ok(None)` when a planar stone is open or when tools remove all the material.
     ///
     /// # Errors
     ///
-    /// [`ConcaveResolveError`] when the concave tiers cannot be resolved.
-    ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::planes_from_solved`].
+    /// [`ConcaveResolveError`] for unresolved concave tiers (including an open flat stone),
+    /// an unmatched mast list or incomplete reconstruction.
     pub fn measure_from_solved_geom(
         &self,
         solved: &[SolvedTier],
@@ -151,23 +159,42 @@ impl Design {
     /// Every yield and carat figure reads this carved measure
     /// ([`Self::measure_from_solved_geom`] is this on a design's own geometry).
     ///
-    /// With no tools this is `flat` itself, bit for bit, and without touching the
-    /// mesh. `None` when `flat` is `None`, or when the tools leave no closed stone.
+    /// With no tools this is `flat` itself. This compatibility helper returns `None` if
+    /// the carve cannot finish. Use [`Self::carved_metrics_checked`] to retain that reason.
     #[must_use]
     pub fn carved_metrics(
         flat: Option<SolidMetrics>,
         planes: &[(DVec3, f64)],
         tools: &[ToolPrimitive],
     ) -> Option<SolidMetrics> {
+        Self::carved_metrics_checked(flat, planes, tools)
+            .ok()
+            .flatten()
+    }
+
+    /// Measures the carved stone's volume, preserving a reconstruction refusal.
+    ///
+    /// Without tools this returns `flat` unchanged. With tools and completed geometry, the
+    /// returned volume is from the carved mesh, or `None` when the stone does not close.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolidIncompleteReason`] when reconstruction stops before classification.
+    pub fn carved_metrics_checked(
+        flat: Option<SolidMetrics>,
+        planes: &[(DVec3, f64)],
+        tools: &[ToolPrimitive],
+    ) -> Result<Option<SolidMetrics>, SolidIncompleteReason> {
         if tools.is_empty() {
-            return flat;
+            return Ok(flat);
         }
         match build_solid_mesh_geom(planes, tools) {
-            SolidStatus::Closed(mesh) => flat.map(|metrics| SolidMetrics {
+            SolidStatus::Closed(mesh) => Ok(flat.map(|metrics| SolidMetrics {
                 volume: mesh_volume(&mesh),
                 ..metrics
-            }),
-            _ => None,
+            })),
+            SolidStatus::Incomplete { reason } => Err(reason),
+            SolidStatus::Unbounded { .. } | SolidStatus::Degenerate { .. } => Ok(None),
         }
     }
 
@@ -215,32 +242,27 @@ impl Design {
         // and panic in a debug build. Saturating gives that caller exactly what it
         // asked for, since the `min` below clamps to the real tier count anyway.
         let cutoff = through_tier.saturating_add(1).min(self.tiers.len());
-        let full_schedule = self.try_to_asc_schedule_from_solved(solved)?;
-        // Cheater offsets are resolved against the FULL (untruncated) schedule --
-        // `apply_cheater_offsets` locates each tier's own facet-plane slice via
-        // `facet_plane_boundaries(&full_schedule)`, which a truncated schedule
-        // would misalign for every tier after the cutoff. The facet count through
-        // `cutoff` is derived separately so the final arrangement still only
-        // contains the first `cutoff` tiers' (rotated) planes.
-        let mut planes = self.preform.planes_offset(self.preform_y_offset);
-        let facet_planes: Vec<(DVec3, f64)> = StandardGemCuts::from_asc_schedule(&full_schedule)
-            .into_iter()
-            .map(GpuFacetPlane::to_halfspace_f64)
-            .collect();
-        // The same count as building the schedule cut at `cutoff`: dedup only drops a plane
-        // for an earlier one, so every prefix count is one entry of the boundary list.
-        let facet_count_through_cutoff = if cutoff == full_schedule.tiers.len() {
-            facet_planes.len()
-        } else {
-            crate::manufacturability::facet_plane_boundaries(&full_schedule)
-                .get(cutoff - 1)
-                .copied()
-                .unwrap_or(facet_planes.len())
-        };
-        let mut rotated = apply_cheater_offsets(self, &full_schedule, facet_planes);
-        rotated.truncate(facet_count_through_cutoff);
-        planes.extend(rotated);
-        Ok(planes)
+        // The arrangement of the FULL (untruncated) schedule, as the finished stone has it,
+        // keeping the preform's planes and the planes the first `cutoff` tiers own: dedup
+        // only drops a plane for an earlier one, so those are a prefix of the full list and
+        // every plane is the one the finished stone draws.
+        let schedule = self.try_geometry_schedule_from_solved(solved)?;
+        Ok(self.planes_of_tiers_where(&schedule, |tier| tier < cutoff))
+    }
+
+    /// The preform's planes and the planes of every tier `shown` accepts, in the order and
+    /// bits of [`Self::planes_with_provenance`] (one construction, then filtered by owner).
+    fn planes_of_tiers_where(
+        &self,
+        schedule: &AscSchedule,
+        shown: impl Fn(usize) -> bool,
+    ) -> Vec<(DVec3, f64)> {
+        self.planes_with_provenance_from_schedule(schedule)
+            .as_slice()
+            .iter()
+            .filter(|plane| plane.cut().is_none_or(|cut| shown(cut.tier)))
+            .map(ProvenancedPlane::halfspace)
+            .collect()
     }
 
     /// The tiers the Cut slider walks, in the order they are cut: [`Self::cutting_order`], the
@@ -280,23 +302,12 @@ impl Design {
         solved: &[SolvedTier],
         visible: &[bool],
     ) -> Result<Vec<(DVec3, f64)>, SolveMismatch> {
-        let schedule = self.try_to_asc_schedule_from_solved(solved)?;
-        let facet_planes: Vec<(DVec3, f64)> = StandardGemCuts::from_asc_schedule(&schedule)
-            .into_iter()
-            .map(GpuFacetPlane::to_halfspace_f64)
-            .collect();
-        let rotated = apply_cheater_offsets(self, &schedule, facet_planes);
-        let boundaries = crate::manufacturability::facet_plane_boundaries(&schedule);
-        let mut planes = self.preform.planes_offset(self.preform_y_offset);
-        let mut start = 0usize;
-        for (tier, &end) in boundaries.iter().enumerate() {
-            let end = end.min(rotated.len()).max(start);
-            if visible.get(tier).copied().unwrap_or(true) {
-                planes.extend_from_slice(&rotated[start..end]);
-            }
-            start = end;
-        }
-        Ok(planes)
+        let schedule = self.try_geometry_schedule_from_solved(solved)?;
+        Ok(
+            self.planes_of_tiers_where(&schedule, |tier| {
+                visible.get(tier).copied().unwrap_or(true)
+            }),
+        )
     }
 
     /// The plane arrangement of the stone after its first `steps` of
@@ -382,6 +393,25 @@ impl Design {
     /// contribution starts) or an index past the end of the arrangement --
     /// both mean "not a schedule-tier facet", not an error.
     ///
+    /// The form every production caller uses: the masts are proven aligned, so there is no
+    /// panic.
+    #[must_use]
+    pub fn tier_for_plane_index_aligned(
+        &self,
+        masts: &AlignedMasts<'_>,
+        plane_index: usize,
+    ) -> Option<usize> {
+        if plane_index < self.preform.plane_count() {
+            return None;
+        }
+        crate::design::hinge::tier_plane_ranges_aligned(self, masts)
+            .iter()
+            .position(|range| range.contains(&plane_index))
+    }
+
+    /// [`Self::tier_for_plane_index_aligned`] for a mast list not proven aligned. For tests and
+    /// the `pleochroma-ai` crate only: production code builds an [`AlignedMasts`].
+    ///
     /// # Panics
     ///
     /// Same alignment contract as [`Self::planes_from_solved`]: `solved` must
@@ -397,20 +427,20 @@ impl Design {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 impl Design {
     /// How many times the calling thread has solved a design so far, through
     /// [`Design::solve`], [`Design::solve_with`] or the `resolve_dirty` pair: the test-only
     /// witness the optimizer's "a certified candidate is not solved again" tests difference.
-    pub(crate) fn solve_call_count() -> usize {
+    /// Available in this crate's tests and with the `test-fixtures` feature (the cut app's
+    /// Save and Export tests count solves per geometry).
+    pub fn solve_call_count() -> usize {
         crate::design::solve::SOLVE_CALLS.with(std::cell::Cell::get)
     }
 }
 
-/// Rotates each tier's own slice of `facet_planes` (in
-/// [`StandardGemCuts::from_asc_schedule`]'s order, i.e. NOT including the
-/// preform's own planes) about the vertical axis by that tier's
-/// [`Design::cheater_offset_deg`], if any -- the geometric half of a
+/// The rotation about the vertical axis that turns each plane of tier `tier` by that tier's
+/// [`Design::cheater_offset_deg`], `None` for no offset -- the geometric half of a
 /// "cheater"/azimuth-offset annotation. Without it the offset would print on the cut
 /// sheet but be ignored by the solid. Rotating here keeps every consumer of these
 /// planes (`design_to_gpu_planes`, the facet map, the manufacturability checks) in
@@ -420,7 +450,7 @@ impl Design {
 ///
 /// A positive `offset_deg` moves a tier's facet(s) toward HIGHER index numbers:
 /// each facet's azimuth `phi` (see
-/// [`StandardGemCuts::index_to_azimuth`], `2 pi (index + reference) / gear`)
+/// [`pleochroma::geometry::cuts::StandardGemCuts::index_to_azimuth`], `2 pi (index + reference) / gear`)
 /// becomes `phi + offset_deg`, the same direction as the index shift
 /// `Design::to_asc_schedule_from_solved_with_cheater_offsets` bakes into the
 /// exported `.asc` indices. Facet normals are `(sin(theta) cos(phi), +-cos(theta),
@@ -434,39 +464,15 @@ impl Design {
 /// (rotation preserves distance from the axis), so only each plane's normal
 /// moves.
 ///
-/// Tiers whose plane count does not match `indices.len().max(1)` (the rare
-/// dedup case [`facet_plane_boundaries`]'s own doc comment describes) still
-/// rotate correctly: the boundaries are read from the SAME schedule the caller
-/// built `facet_planes` from, so a tier's slice is always the boundary-derived
-/// range, never a re-derived `indices.len()`.
-fn apply_cheater_offsets(
-    design: &Design,
-    schedule: &AscSchedule,
-    mut facet_planes: Vec<(DVec3, f64)>,
-) -> Vec<(DVec3, f64)> {
-    if design.cheater_offsets_deg.is_empty() {
-        return facet_planes;
-    }
-    let boundaries = crate::manufacturability::facet_plane_boundaries(schedule);
-    let mut prev = 0usize;
-    for (tier_index, &end) in boundaries.iter().enumerate() {
-        let end = end.min(facet_planes.len());
-        if let Some(offset_deg) = design.cheater_offset_deg(tier_index)
-            && offset_deg != 0.0
-            && prev < end
-        {
-            // Negated: `from_rotation_y(a)` maps azimuth `phi` to `phi - a`, and a
-            // positive offset must move the facet to `phi + offset` (see above).
-            let rotation = glam::DMat3::from_rotation_y(-offset_deg.to_radians());
-            for plane in &mut facet_planes[prev..end] {
-                plane.0 = rotation * plane.0;
-            }
-        }
-        prev = end;
-    }
-    facet_planes
+/// The one place the rotation is built: [`Design::planes_with_provenance`] turns the planes
+/// of a tier with it and decides which planes repeat an earlier one on the turned normals,
+/// so two tiers that differ only by their offsets both keep their planes.
+pub(super) fn cheater_rotation(design: &Design, tier: usize) -> Option<glam::DMat3> {
+    let offset_deg = design.cheater_offset_deg(tier)?;
+    // Negated: `from_rotation_y(a)` maps azimuth `phi` to `phi - a`, and a positive offset
+    // must move the facet to `phi + offset` (see above).
+    (offset_deg != 0.0).then(|| glam::DMat3::from_rotation_y(-offset_deg.to_radians()))
 }
 
 #[cfg(test)]
-#[path = "planes_steps_tests.rs"]
 mod steps_tests;

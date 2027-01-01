@@ -4,23 +4,26 @@ use crate::{
     debug_log::{self, debug_check, debug_check_with},
     director::{Film, snap},
     pacing,
-    perform_inputs::FIELD_PAUSE,
-    routes::trace_running,
+    settle_rules::{
+        LastTouch, SettleMark, blank_tier_form, entry_left, girdle_preset_form, last_touch,
+        omitted_field_changed, supplied_tier_mismatch,
+    },
     support::app::pump,
     targets,
 };
-use pleochroma_cut::{EditorModel, GuideModel, TemplateGalleryModel};
-use pleochroma_cut_core::{FreshDesignSpec, PreformShape, design::ConcaveTier};
-use pleochroma_editor::{
-    guide::{Perform, TierEntry},
-    loading::{ConcaveTierFormFields, concave_tier_form_fields},
-    material::gear_index_from_teeth,
+use pleochroma_cut::{
+    EditorModel, GuideModel, PathsModel, SolidPreviewModel, TuneModel, VariantsModel,
+    harness_lessons::film_command::FilmCommand, harness_support,
 };
-use row_helpers::tier_row_values;
+use pleochroma_editor::{
+    guide::{HistoryView, OptimizeView, Perform, TierEntry},
+    view_model::row_format::{TierForm, tier_form_fields},
+};
 use slint::{ComponentHandle, Model};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-#[path = "perform_route_rows.rs"]
+mod concave;
+mod new_design;
 mod row_helpers;
 
 impl Film<'_> {
@@ -32,6 +35,8 @@ impl Film<'_> {
         label: &str,
     ) -> Result<(), String> {
         self.perform_n = n;
+        let before = self.settlement_start();
+        let previous_mode = self.ui.global::<SolidPreviewModel>().get_view_mode();
         if let Some(recipe) = perform {
             self.drive_perform(recipe)?;
         } else {
@@ -39,15 +44,20 @@ impl Film<'_> {
                 "{label}: no authored filmed action; GuideModel.go_on is forbidden"
             ));
         }
-        self.wait_after_perform(n, label)
+        self.wait_after_perform(n, label, before, previous_mode)
     }
 
-    fn wait_after_perform(&mut self, n: usize, label: &str) -> Result<(), String> {
+    fn wait_after_perform(
+        &mut self,
+        n: usize,
+        label: &str,
+        before: SettleMark,
+        previous_mode: i32,
+    ) -> Result<(), String> {
         let ui = self.ui;
         pump(40);
-        let mut gave_up_at: Option<Instant> = None;
         let mut question = false;
-        let met = pacing::wait_lapse(&mut self.rec, pacing::STEP_TIMEOUT, || {
+        let met = self.rec.wait_while_recording(pacing::STEP_TIMEOUT, || {
             let s = snap(ui);
             if !s.at(n) || s.done {
                 return true;
@@ -55,10 +65,6 @@ impl Film<'_> {
             if ui.global::<EditorModel>().get_unsaved_dialog_open() {
                 question = true;
                 return true;
-            }
-            if s.failed && !s.busy {
-                let since = *gave_up_at.get_or_insert_with(Instant::now);
-                return since.elapsed() >= pacing::GIVE_UP_GRACE;
             }
             false
         })?;
@@ -80,19 +86,14 @@ impl Film<'_> {
                     r.constraint_text.as_str()
                 )
             });
-            let why = if gave_up_at.is_some() {
-                "the recipe ran, gave up and the goal was never met"
-            } else {
-                "the goal was not met in time"
-            };
             return Err(format!(
-                "{label}: {why} (tiers={count}, row0={first:?}, form_err={err:?}, waiting={:?})",
+                "{label}: the goal was not met in time (tiers={count}, row0={first:?}, form_err={err:?}, waiting={:?})",
                 ui.global::<GuideModel>().get_current().waiting
             ));
         }
-        let hold = if trace_running(ui) {
-            let _ = pacing::wait_real(pacing::RENDER_CAP, || !trace_running(ui));
-            pump(300);
+        let hold = if self.settle_performed_trace(before, previous_mode)
+            .map_err(|why| format!("{label}: {why}"))?
+        {
             pacing::RENDER_HOLD
         } else {
             pacing::RESULT_HOLD
@@ -112,18 +113,28 @@ impl Film<'_> {
                 spec,
             } => self.film_new_design(*template_index, spec),
             Perform::Tier(entry) => self.film_tier(entry),
-            Perform::ConcaveTier { edit, tier } => self.film_concave_tier(edit.as_deref(), tier),
+            Perform::TierAction(action) => {
+                if let Some(problem) = perform.problem() {
+                    return Err(problem);
+                }
+                self.film_tier_action(action)
+            }
+            Perform::AddConcaveTier(tier) => self.film_add_concave_tier(tier),
+            Perform::EditConcaveTier { tier, change } => self.film_edit_concave_tier(tier, change),
             Perform::SelectTier(name) => self.film_select_tier(name).map(|_| ()),
             Perform::Steps(series) => self.film_steps(series),
             Perform::MirrorTier { tier, suffix } => self.film_mirror_tier(tier, suffix),
             Perform::ClearRelation(tier) => self.film_clear_relation(tier),
             Perform::TierNote { tier, text } => self.film_tier_note(tier, text),
             Perform::CheaterOffset { tier, text } => self.film_cheater_offset(tier, text),
+            Perform::GearIndexOffset(text) => self.film_gear_index_offset(text),
             Perform::PickMeetCorner(tier) => self.film_pick_meet_corner(tier),
             Perform::Material(name) => self.film_material(name),
             Perform::Yield { girdle_diameter_mm } => self.film_yield(*girdle_diameter_mm),
             Perform::ViewMode(mode) => self.film_view_mode(*mode),
-            Perform::InspectorTab(tab) => self.film_inspector_tab(*tab),
+            Perform::InspectorTab(tab) => self.film_inspector_tab(tab.index()),
+            Perform::OptimizeView(view) => self.film_optimize_view(*view),
+            Perform::HistoryView(view) => self.film_history_view(*view),
             // The Auto-Solve lesson's step says not to press Solve: the video waits for the solve
             // the edit armed.
             Perform::Command(id)
@@ -132,7 +143,11 @@ impl Film<'_> {
             {
                 self.wait_for_auto_solve()
             }
-            Perform::Command(id) => self.film_command(id),
+            Perform::Command(id) => {
+                let command = FilmCommand::by_id(id)
+                    .ok_or_else(|| format!("no filmed command for {id:?}"))?;
+                self.film_command(command)
+            }
             Perform::Sequence(parts) => {
                 for part in parts {
                     self.drive_perform(part)?;
@@ -143,211 +158,106 @@ impl Film<'_> {
         }
     }
 
+    /// The Optimize tab with `view` picked through its Search, Tune or Paths segment.
+    fn film_optimize_view(&mut self, view: OptimizeView) -> Result<(), String> {
+        if self.ui.global::<EditorModel>().get_inspector_tab() != 2 {
+            self.film_inspector_tab(2)?;
+        }
+        let label = match view {
+            OptimizeView::Search => "Search",
+            OptimizeView::Tune => "Tune",
+            OptimizeView::Paths => "Paths",
+        };
+        self.press_label(label)?;
+        let ui = self.ui;
+        let picked = pacing::wait_real(pacing::STEP_TIMEOUT, || match view {
+            OptimizeView::Search => {
+                !ui.global::<TuneModel>().get_active() && !ui.global::<PathsModel>().get_active()
+            }
+            OptimizeView::Tune => {
+                ui.global::<TuneModel>().get_active() && !ui.global::<PathsModel>().get_active()
+            }
+            OptimizeView::Paths => ui.global::<PathsModel>().get_active(),
+        });
+        if !picked {
+            return Err(format!(
+                "the {label} segment did not pick the {view:?} view"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The History tab with `view` picked through its Steps, Trials or Variants segment.
+    fn film_history_view(&mut self, view: HistoryView) -> Result<(), String> {
+        if self.ui.global::<EditorModel>().get_inspector_tab() != 4 {
+            self.film_inspector_tab(4)?;
+        }
+        let (label, index) = match view {
+            HistoryView::Steps => ("Steps", 0),
+            HistoryView::Trials => ("Trials", 2),
+            HistoryView::Variants => ("Variants", 1),
+        };
+        self.press_label(label)?;
+        let ui = self.ui;
+        let picked = pacing::wait_real(pacing::STEP_TIMEOUT, || {
+            ui.global::<VariantsModel>().get_view() == index
+        });
+        if !picked {
+            return Err(format!(
+                "the {label} segment did not pick the {view:?} view"
+            ));
+        }
+        Ok(())
+    }
+
     /// Waits for the solve the last edit armed to run by itself and finish the step, shown as a
-    /// time-lapse. Only when auto-solve did not start in time (it switches itself off for a slow
-    /// design, which the step allows for) is Solve pressed.
+    /// time-lapse. Nothing is pressed: a solve that does not come fails the lesson.
     fn wait_for_auto_solve(&mut self) -> Result<(), String> {
         debug_log::route("auto-solve: waiting for the solve to start by itself, no Solve press");
         let ui = self.ui;
         let n = self.perform_n;
-        let solved = pacing::wait_lapse(&mut self.rec, Duration::from_secs(10), || {
+        let solved = self.rec.wait_while_recording(Duration::from_secs(10), || {
             let s = snap(ui);
             !s.at(n) || s.done
         })?;
         if solved {
             return Ok(());
         }
-        debug_log::route("auto-solve did not solve in 10 s: pressing Solve, as the step allows");
-        self.film_command(pleochroma_editor::guide::CMD_SOLVE)
-    }
-
-    /// Picks entry `wanted` of the list (combo box) labelled `label`, which reads `current` now.
-    ///
-    /// The list is looked up by its role: its caption carries the same label and comes first in
-    /// the tree, and a click on the caption opens nothing. The keys go up to the top of the list
-    /// and then down to the entry, so they are right whether the list opens on the current
-    /// choice or on its first entry.
-    fn choose_in_list(&mut self, label: &str, current: i32, wanted: i32) -> Result<(), String> {
-        let list =
-            targets::role_label(&self.view(), label, uiprobe::AccessibleRole::Combobox, None)
-                .ok_or_else(|| format!("the {label} list is missing"))?;
-        self.click_and_invoke(&list)?;
-        for (key, times) in [("Up", current), ("Down", wanted)] {
-            for _ in 0..times.max(0) {
-                self.rec
-                    .press_keys(self.ui.window(), key)
-                    .map_err(|e| format!("{label} {key}: {e:?}"))?;
-            }
-        }
-        self.rec
-            .press_keys(self.ui.window(), "Return")
-            .map_err(|e| format!("{label} Return: {e:?}"))?;
-        pump(60);
-        Ok(())
-    }
-
-    /// Films the New Design dialog: opens it, fills the Empty or Template form and clicks Create.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one linear route through the New Design dialog"
-    )]
-    fn film_new_design(
-        &mut self,
-        template_index: i32,
-        spec: &FreshDesignSpec,
-    ) -> Result<(), String> {
-        if !self.ui.global::<EditorModel>().get_new_dialog_open() {
-            let file = targets::file_button(&self.view()).ok_or("File menu is missing")?;
-            self.click_and_invoke(&file)?;
-            pump(100);
-            self.rec.hold(pacing::MENU_HOLD)?;
-            let item = targets::menu_item(&self.view(), "New Design...")
-                .ok_or("New Design menu item is missing")?;
-            self.click_and_invoke(&item)?;
-            pump(150);
-            if !self.ui.global::<EditorModel>().get_new_dialog_open() {
-                return Err("New Design menu click did not open the dialog".into());
-            }
-            self.rec.hold(pacing::STAGE_HOLD)?;
-        }
-
-        if template_index == 0 {
-            let empty_card = targets::run_label_start(&self.view(), "Empty")
-                .or_else(|| targets::run_label_start(&self.view(), "Blank"))
-                .ok_or("Empty design card is missing")?;
-            self.click_and_invoke(&empty_card)?;
-            let picked = self.ui.global::<EditorModel>().get_new_template_index();
-            debug_check("template index after the Empty card", &0, &picked);
-            if picked != 0 {
-                return Err("Empty card did not select the empty template".into());
-            }
-            pump(80);
-            self.rec.hold(FIELD_PAUSE)?;
-
-            let shape_index = match spec.preform.shape {
-                PreformShape::Block | PreformShape::Planes(_) => 0,
-                PreformShape::Cylinder { .. } => 1,
-            };
-            let current_shape_index = self
-                .ui
-                .global::<EditorModel>()
-                .get_new_preform_shape_index();
-            if current_shape_index != shape_index {
-                self.choose_in_list("Preform Shape", current_shape_index, shape_index)?;
-                let picked = self
-                    .ui
-                    .global::<EditorModel>()
-                    .get_new_preform_shape_index();
-                debug_check("preform shape after its list", &shape_index, &picked);
-                if picked != shape_index {
-                    return Err(format!(
-                        "the Preform Shape list reads entry {picked}, not {shape_index}"
-                    ));
-                }
-            }
-            pump(60);
-            self.rec.hold(FIELD_PAUSE)?;
-
-            let ed = self.ui.global::<EditorModel>();
-            for (cur, val, label) in [
-                (
-                    ed.get_new_preform_half_width().to_string(),
-                    spec.preform.half_width.to_string(),
-                    "Half-Width of the Rough",
-                ),
-                (
-                    ed.get_new_preform_length_over_width().to_string(),
-                    spec.preform.length_over_width.to_string(),
-                    "Length over Width of the Rough",
-                ),
-                (
-                    ed.get_new_preform_depth().to_string(),
-                    spec.preform.depth.to_string(),
-                    "Depth of the Rough",
-                ),
-            ] {
-                if cur != val {
-                    let spot = targets::text_input(&self.view(), label)
-                        .ok_or_else(|| format!("New Design field {label:?} is missing"))?;
-                    self.click_and_type(&spot, &val)?;
-                }
-            }
-            let gear_index = gear_index_from_teeth(spec.gear_teeth);
-            if ed.get_new_gear_index() != gear_index {
-                self.choose_in_list("Index Gear", ed.get_new_gear_index(), gear_index)?;
-                let picked = ed.get_new_gear_index();
-                debug_check("gear after its list", &gear_index, &picked);
-                if picked != gear_index {
-                    return Err(format!(
-                        "the Index Gear list reads entry {picked}, not {gear_index}"
-                    ));
-                }
-            }
-            if gear_index == 6 {
-                let custom = spec.gear_teeth.to_string();
-                let spot = targets::text_input(&self.view(), "Teeth on the Custom Gear")
-                    .ok_or("Custom Gear teeth input is missing")?;
-                self.click_and_type(&spot, &custom)?;
-            }
-            let sym = spec.symmetry_order.to_string();
-            if self
-                .ui
-                .global::<EditorModel>()
-                .get_new_symmetry_order_text()
-                .as_str()
-                != sym
-            {
-                let spot = targets::text_input(&self.view(), "Symmetry Order")
-                    .ok_or("Symmetry Order input is missing")?;
-                self.click_and_type(&spot, &sym)?;
-            }
-            if ed.get_new_mirror() != spec.mirror {
-                let mirror = targets::run_label(&self.view(), "Mirror")
-                    .ok_or("Mirror checkbox is missing")?;
-                self.click_and_invoke(&mirror)?;
-            }
-            pump(60);
-        } else {
-            let gallery = self.ui.global::<TemplateGalleryModel>();
-            let card = gallery
-                .get_shapes()
-                .iter()
-                .chain(gallery.get_variants().iter())
-                .chain(gallery.get_blank().iter())
-                .find(|card| card.template_index == template_index)
-                .ok_or_else(|| format!("template card {template_index} is not in the gallery"))?;
-            let label = if card.shape.is_empty() {
-                card.name.to_string()
-            } else {
-                format!("{}, {}", card.name, card.shape)
-            };
-            let spot = targets::run_label(&self.view(), &label)
-                .ok_or_else(|| format!("template card {label:?} is not visible"))?;
-            self.click_and_invoke(&spot)?;
-            let picked = self.ui.global::<EditorModel>().get_new_template_index();
-            debug_check("template index after the card", &template_index, &picked);
-            if picked != template_index {
-                return Err(format!(
-                    "template card click did not select {template_index}"
-                ));
-            }
-            pump(80);
-            self.rec.hold(FIELD_PAUSE)?;
-        }
-
-        let create_btn =
-            targets::run_label(&self.view(), "Create").ok_or("Create button is missing")?;
-        self.click_and_invoke(&create_btn)?;
-        pump(100);
-        if self.ui.global::<EditorModel>().get_new_dialog_open() {
-            return Err("Create click left the New Design dialog open".into());
-        }
-        Ok(())
+        let budget = ui.global::<EditorModel>().get_auto_solve_budget_ms();
+        Err(format!(
+            "auto-solve did not solve the edit by itself within 10 s, and the step says not to press Solve \
+             (Auto-Solve time {budget} ms)"
+        ))
     }
 
     /// Films adding or editing a flat tier through the Tier inspector.
-    #[expect(clippy::too_many_lines, reason = "one filmed route step by step")]
     pub(crate) fn film_tier(&mut self, entry: &TierEntry) -> Result<(), String> {
+        self.film_tier_from(entry, false)
+    }
+
+    /// Adds a girdle the way the lesson names: + Add Tier, the preset button, the name, the
+    /// indices, Add.
+    pub(crate) fn film_girdle_by_preset(&mut self, entry: &TierEntry) -> Result<(), String> {
+        self.film_tier_from(entry, true)
+    }
+
+    /// Presses the Girdle Facet Preset of the blank Tier form. The Angle field is not read back:
+    /// it can be scrolled out of the form, and the check after Add compares the whole entry.
+    fn press_girdle_preset(&mut self) -> Result<(), String> {
+        let preset = self
+            .inspector_form_control(
+                "Girdle Facet Preset (90\u{b0}, Scale = 1)",
+                uiprobe::AccessibleRole::Button,
+            )?
+            .ok_or("the Girdle Facet Preset button is missing")?;
+        self.click_and_invoke(&preset)?;
+        pump(40);
+        self.rec.hold(pacing::FIELD_PAUSE)
+    }
+
+    /// Films the Tier form for `entry`, typing only what the form does not show yet; `preset`
+    /// fills the blank form with the Girdle Facet Preset first.
+    fn film_tier_from(&mut self, entry: &TierEntry, preset: bool) -> Result<(), String> {
         let editor = self.ui.global::<EditorModel>();
         if editor.get_inspector_collapsed() {
             let header = targets::run_label(&self.view(), "INSPECTOR")
@@ -400,9 +310,32 @@ impl Film<'_> {
                 return Err("+ Add Tier did not open a fresh form".into());
             }
             pump(80);
-            self.rec.hold(FIELD_PAUSE)?;
+            self.rec.hold(pacing::FIELD_PAUSE)?;
         }
 
+        // Counted and read before the first key: a field applies as soon as it is left.
+        let tiers_before = editor.get_tiers().row_count();
+        // What the form shows before anything is typed: the preset, the picked row, or blank.
+        let shown = if preset {
+            self.press_girdle_preset()?;
+            girdle_preset_form()
+        } else if let (Some(at), Some(tier)) = (edit_pos, entry.edit.as_deref()) {
+            let design = harness_support::editor_design()
+                .ok_or_else(|| format!("{tier}: the editor has no live design"))?;
+            usize::try_from(at)
+                .ok()
+                .and_then(|row| tier_form_fields(&design, row))
+                .ok_or_else(|| format!("{tier}: row {at} holds no flat tier"))?
+        } else {
+            blank_tier_form()
+        };
+        let left = entry_left(entry, &shown);
+        self.fill_tier_fields(&left)?;
+        self.commit_and_check_tier(entry, edit_pos, &shown, tiers_before, last_touch(&left))
+    }
+
+    /// Types the fields `entry` supplies into the open Tier form.
+    fn fill_tier_fields(&mut self, entry: &TierEntry) -> Result<(), String> {
         if let Some(angle) = &entry.angle {
             let spot = self
                 .input_spot("Angle in Degrees")?
@@ -427,15 +360,26 @@ impl Film<'_> {
                 .ok_or_else(|| "required Index Positions field is missing".to_owned())?;
             self.click_and_type(&spot, indices)?;
         }
+        Ok(())
+    }
 
-        let tiers_before = editor.get_tiers().row_count();
-        let row_before = edit_pos.and_then(|at| tier_row_values(self.ui, at));
+    /// Commits the Tier form and checks the tier count, the committed tier of the design and that
+    /// no field the entry omits changed. `edit_pos` is the edited tier row, `None` for an added
+    /// tier; `before` and `tiers_before` are what stood before the first key.
+    fn commit_and_check_tier(
+        &mut self,
+        entry: &TierEntry,
+        edit_pos: Option<i32>,
+        before: &TierForm,
+        tiers_before: usize,
+        last: LastTouch,
+    ) -> Result<(), String> {
+        let editor = self.ui.global::<EditorModel>();
         let label = if edit_pos.is_some() {
-            "Save Tier"
+            "Edit Tier"
         } else {
             "Add Tier"
         };
-        let before_commit = editor.get_tiers().row_count();
         let wanted_edit_index = edit_pos.unwrap_or(-1);
         let edited = editor.get_selected_tier_index();
         debug_check(
@@ -445,35 +389,54 @@ impl Film<'_> {
         );
         if edited != wanted_edit_index {
             return Err(format!(
-                "{label}: wrong form selection before commit: expected edited_index={wanted_edit_index}, actual={}, before_count={before_commit}",
+                "{label}: wrong form selection before commit: expected edited_index={wanted_edit_index}, actual={}, before_count={tiers_before}",
                 editor.get_selected_tier_index()
             ));
         }
-        row_helpers::commit_tier_form(self, label, edit_pos.is_none(), tiers_before)?;
+        row_helpers::commit_tier_form(self, label, edit_pos.is_none(), tiers_before, last)?;
         let wanted_count = tiers_before + usize::from(edit_pos.is_none());
         let counted = editor.get_tiers().row_count();
         debug_check("tier count after the commit", &wanted_count, &counted);
         if counted != wanted_count {
             return Err(format!(
-                "{label}: unexpected tier count: before={before_commit}, after={}, edit_index={:?}, form_error={:?}, guide_waiting={:?}",
+                "{label}: unexpected tier count: before={tiers_before}, after={}, edit_index={:?}, form_error={:?}, guide_waiting={:?}",
                 editor.get_tiers().row_count(),
                 editor.get_selected_tier_index(),
                 editor.get_tier_form_error(),
                 self.ui.global::<GuideModel>().get_current().waiting
             ));
         }
-        if let Some(pos) = edit_pos {
-            let after = tier_row_values(self.ui, pos)
-                .ok_or_else(|| format!("{label}: edited row {pos} disappeared"))?;
-            if let Some(before) = row_before
-                && ((entry.name.is_none() && before.0 != after.0)
-                    || (entry.angle.is_none() && before.1 != after.1)
-                    || (entry.indices.is_none() && before.2 != after.2)
-                    || (entry.meets.is_none() && (before.3 != after.3 || before.4 != after.4)))
-            {
-                return Err(format!(
-                    "{label}: an omitted field changed: before={before:?}, after={after:?}"
-                ));
+        // The committed tier is the edited row, or for an add the last flat tier of the design.
+        let design = harness_support::editor_design()
+            .ok_or_else(|| format!("{label}: the editor has no live design"))?;
+        let row = edit_pos
+            .map_or_else(
+                || design.tiers.len().checked_sub(1),
+                |at| usize::try_from(at).ok(),
+            )
+            .ok_or_else(|| format!("{label}: the committed tier has no row"))?;
+        let mut mismatch = None;
+        pacing::wait_real(Duration::from_millis(1200), || {
+            mismatch = harness_support::editor_design().map_or_else(
+                || Some("the editor has no live design".to_owned()),
+                |design| supplied_tier_mismatch(entry, &design, row),
+            );
+            mismatch.is_none()
+        });
+        if let Some(why) = mismatch {
+            return Err(self.cfg.safe_text(
+                &format!("{label}: a supplied field did not commit: {why}"),
+                "the committed tier",
+            ));
+        }
+        if edit_pos.is_some() {
+            let after = harness_support::editor_design()
+                .and_then(|design| tier_form_fields(&design, row))
+                .ok_or_else(|| format!("{label}: edited row {row} disappeared"))?;
+            if let Some(why) = omitted_field_changed(entry, before, &after) {
+                return Err(self
+                    .cfg
+                    .safe_text(&format!("{label}: {why}"), "the committed tier"));
             }
         }
         if !editor.get_tier_form_error().is_empty() {
@@ -482,41 +445,61 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Films the second half of "Add Anchor": the Tier form it opened gets `scale` typed into its
-    /// Exact Scale Value field, and the tier is saved.
-    pub(crate) fn save_exact_scale(&mut self, scale: &str) -> Result<(), String> {
-        row_helpers::type_scale_and_save(self, scale)
-    }
-
     /// Films choosing the Meets kind `kind` in the Tier form and typing its value `text`.
     fn film_tier_meets(&mut self, kind: i32, text: &str) -> Result<(), String> {
-        let label = match kind {
-            0 => "Unspecified Vertex",
-            1 => "Named Facet(s)",
-            2 => "Exact Scale Value",
-            3 => "Cut to Depth (mm)",
-            4 => "Girdle Thickness (mm)",
-            5 => "Table Width (mm)",
-            6 => "Center Point",
+        let (millimeter_label, percent_label) = match kind {
+            0 => ("Unspecified Vertex", None),
+            1 => ("Named Facet(s)", None),
+            2 => ("Exact Scale Value", None),
+            3 => ("Cut to Depth (mm)", None),
+            4 => ("Girdle Thickness (mm)", Some("Girdle Thickness (%)")),
+            5 => ("Table Width (mm)", Some("Table Width (%)")),
+            6 => ("Center Point", None),
             _ => return Err(format!("unknown Meets option {kind}")),
         };
-        // Meets is a segment group: each segment is a radio button with the full name.
-        let segment = self
-            .inspector_form_control(label, uiprobe::AccessibleRole::RadioButton)?
-            .ok_or_else(|| format!("Meets segment {label:?} is not visible"))?;
+        let radio = uiprobe::AccessibleRole::RadioButton;
+        let mut label = millimeter_label;
+        let segment = if let Some(control) = self.inspector_form_control(label, radio)? {
+            control
+        } else {
+            label =
+                percent_label.ok_or_else(|| format!("Meets segment {label:?} is not visible"))?;
+            self.inspector_form_control(label, radio)?
+                .ok_or_else(|| format!("Meets segment {label:?} is not visible"))?
+        };
         self.click_and_invoke(&segment)?;
-        pump(80);
-        let picked = segment
-            .handle
-            .as_ref()
-            .and_then(uiprobe::ElementHandle::accessible_checked);
+        if percent_label.is_some() && !text.is_empty() {
+            let unit = self
+                .inspector_form_control("Millimeters", radio)?
+                .ok_or("the Millimeters unit is not visible")?;
+            if unit
+                .handle
+                .as_ref()
+                .and_then(uiprobe::ElementHandle::accessible_checked)
+                != Some(true)
+            {
+                self.click_and_invoke(&unit)?;
+                let checked = self
+                    .inspector_form_control("Millimeters", radio)?
+                    .and_then(|spot| spot.handle)
+                    .and_then(|handle| handle.accessible_checked());
+                if checked != Some(true) {
+                    return Err("the Millimeters unit was not selected".into());
+                }
+            }
+            label = millimeter_label;
+        }
+        let picked = self
+            .inspector_form_control(label, radio)?
+            .and_then(|spot| spot.handle)
+            .and_then(|handle| handle.accessible_checked());
         debug_check_with("Meets selection", &true, &picked, picked == Some(true));
         if picked != Some(true) {
             return Err(format!(
-                "Meets segment {label:?} was clicked but does not read as picked ({picked:?})"
+                "Meets segment {label:?} does not read as picked ({picked:?})"
             ));
         }
-        self.rec.hold(FIELD_PAUSE)?;
+        self.rec.hold(pacing::FIELD_PAUSE)?;
 
         if kind != 0 && !text.is_empty() {
             let value_label = match kind {
@@ -529,10 +512,10 @@ impl Film<'_> {
                 .input_spot(value_label)?
                 .ok_or_else(|| format!("Meets kind {kind}: {value_label} field is missing"))?;
             self.click_and_type(&spot, text)?;
-            let after = segment
-                .handle
-                .as_ref()
-                .and_then(uiprobe::ElementHandle::accessible_checked);
+            let after = self
+                .inspector_form_control(label, radio)?
+                .and_then(|spot| spot.handle)
+                .and_then(|handle| handle.accessible_checked());
             if after != Some(true) {
                 return Err(format!(
                     "Meets selection changed while typing {value_label}: {label:?} reads {after:?}"
@@ -550,179 +533,5 @@ impl Film<'_> {
     /// Films selecting a tier row by its fully visible name text center.
     pub(crate) fn film_select_tier(&mut self, name: &str) -> Result<i32, String> {
         row_helpers::click_tier_row(self, name)
-    }
-
-    /// Opens the Tool Shape combo of the concave tier form and picks the tool coded `tool`
-    /// (CYL, CON, CIR, DSC or SPH) with the keys.
-    fn choose_concave_tool(&mut self, tool: &str) -> Result<(), String> {
-        const TOOLS: [&str; 5] = [
-            "Cylinder (CYL)",
-            "Cone (CON)",
-            "Circle (CIR)",
-            "Disc (DSC)",
-            "Sphere (SPH)",
-        ];
-        let tool_index = match tool {
-            "CYL" => 0,
-            "CON" => 1,
-            "CIR" => 2,
-            "DSC" => 3,
-            "SPH" => 4,
-            _ => return Err(format!("unknown concave tool {tool:?}")),
-        };
-        // The tiles sit under `if concave_loaded`, so they exist only once the concave form has
-        // loaded after the click that chose it; wait for the group to be there and enabled.
-        let ready = pacing::wait_real(Duration::from_secs(3), || {
-            self.inspector_label_state("Tool Shape") == Some(true)
-        });
-        let ed = self.ui.global::<EditorModel>();
-        let expected = TOOLS[tool_index];
-        // Each tool is a tile that reads as a radio button with the tool's full name.
-        let Some(tile) =
-            self.inspector_form_control(expected, uiprobe::AccessibleRole::RadioButton)?
-        else {
-            let why = if ready {
-                "present but not revealed by scrolling"
-            } else {
-                "never loaded in 3 s"
-            };
-            return Err(format!(
-                "concave tool tile {expected:?} is missing ({why}): inspector tab {}, concave \
-                 mode {}, selected row {}, locked hint {:?}, inspector: [{}]",
-                ed.get_inspector_tab(),
-                ed.get_inspector_concave_mode(),
-                ed.get_selected_tier_index(),
-                self.ui.global::<GuideModel>().get_locked_hint(),
-                self.inspector_dump()
-            ));
-        };
-        self.click_and_invoke(&tile)?;
-        pump(40);
-        let picked = tile
-            .handle
-            .as_ref()
-            .and_then(uiprobe::ElementHandle::accessible_checked);
-        debug_check("Tool Shape selection", &Some(true), &picked);
-        if picked != Some(true) {
-            return Err(format!(
-                "Tool Shape tile {expected:?} was clicked but reads as {picked:?}"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Films adding or editing a concave tier in `ConcaveFormTab`.
-    fn film_concave_tier(&mut self, edit: Option<&str>, tier: &ConcaveTier) -> Result<(), String> {
-        let editor = self.ui.global::<EditorModel>();
-        if editor.get_inspector_collapsed() {
-            let header = targets::run_label(&self.view(), "INSPECTOR")
-                .ok_or("Inspector header is missing")?;
-            self.click_and_invoke(&header)?;
-        }
-        if editor.get_inspector_tab() != 0 {
-            self.film_inspector_tab(0)?;
-        }
-        if editor.get_tier_table_collapsed() {
-            let header = targets::run_label_start(&self.view(), "TIERS (")
-                .ok_or("Tiers header is missing")?;
-            self.click_and_invoke(&header)?;
-        }
-        pump(60);
-
-        if let Some(name) = edit {
-            self.film_select_tier(name)?;
-        } else {
-            // Concave Tier is an item of the Add Tier menu, which the chevron beside Add Tier
-            // opens.
-            let btn = self.add_tier_menu_item("+ Add Concave Tier")?;
-            self.click_and_invoke(&btn)?;
-            pump(80);
-            self.rec.hold(FIELD_PAUSE)?;
-        }
-
-        let ConcaveTierFormFields {
-            name,
-            angle_deg,
-            indices,
-            instructions,
-            tool,
-            tool_azimuth_deg,
-            x,
-            y,
-            z,
-            diameter_ratio,
-            tool_angle_deg,
-            reciprocating,
-        } = concave_tier_form_fields(tier);
-
-        self.choose_concave_tool(&tool)?;
-
-        for (label, val) in [
-            ("Facet Name", name.as_str()),
-            ("Angle in Degrees", angle_deg.as_str()),
-            ("Index Positions", indices.as_str()),
-            ("Cutting Instructions", instructions.as_str()),
-            ("Tool Azimuth in Degrees", tool_azimuth_deg.as_str()),
-            ("Tool Displacement X", x.as_str()),
-            ("Tool Displacement Y", y.as_str()),
-            ("Tool Displacement Z", z.as_str()),
-            ("Tool Diameter over Stone Width", diameter_ratio.as_str()),
-            ("Tool Included Angle in Degrees", tool_angle_deg.as_str()),
-        ] {
-            if !val.is_empty() {
-                let spot = self
-                    .input_spot(label)?
-                    .ok_or_else(|| format!("concave field {label:?} is missing"))?;
-                self.click_and_type(&spot, val)?;
-            }
-        }
-
-        // Stroke is a two-segment choice: "One Way" or "Back and Forth" (radio buttons).
-        let wanted = if reciprocating {
-            "Back and Forth"
-        } else {
-            "One Way"
-        };
-        let motion = self
-            .inspector_form_control(wanted, uiprobe::AccessibleRole::RadioButton)?
-            .ok_or("the Stroke segment is missing")?;
-        let checked = motion
-            .handle
-            .as_ref()
-            .and_then(uiprobe::ElementHandle::accessible_checked)
-            .ok_or("the Stroke segment has no checked-state readback")?;
-        if !checked {
-            self.click_and_invoke(&motion)?;
-        }
-        let motion_now = motion
-            .handle
-            .as_ref()
-            .and_then(uiprobe::ElementHandle::accessible_checked);
-        debug_check("Stroke segment checked", &Some(true), &motion_now);
-        if motion_now != Some(true) {
-            return Err("the Stroke click did not set the requested motion".into());
-        }
-
-        // The Add / Save button now sits at the end of the form (it scrolls with it).
-        let commit_label = if edit.is_some() {
-            "Save Concave Tier"
-        } else {
-            "Add Concave Tier"
-        };
-        let commit = self
-            .inspector_form_control(commit_label, uiprobe::AccessibleRole::Button)?
-            .ok_or_else(|| format!("concave form commit button {commit_label:?} is missing"))?;
-
-        self.click_and_invoke(&commit)?;
-        pump(80);
-        // The picture after the step shows the true end of the form (its last line and the spacer
-        // above the pinned button), not wherever the last field lookup left it. Cosmetic, so a
-        // form that cannot scroll any more is not an error.
-        if let Err(reason) = self.scroll_inspector(-3000.0) {
-            debug_log::route(&format!(
-                "no scroll to the end of the concave form: {reason}"
-            ));
-        }
-        Ok(())
     }
 }

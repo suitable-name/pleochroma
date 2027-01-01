@@ -5,42 +5,50 @@
 //! it. A tier moved by a drag handle is the session call the handle ends in (`set_tier_angle`,
 //! `pin_tier_mast`, `rotate_tier_indices`), a kept slice is an added tier, and what happens only
 //! on screen (a facet clicked, a file exported, the glossary opened) is the event the desktop
-//! reports. Before the action the step's goal must be unmet, so no step can complete by itself,
+//! reports. On each step entry the walk puts the step's stage in place, as the desktop does:
+//! the stage's view mode, when it names one, becomes the reported view mode before the goal is
+//! checked. Before the action the step's goal must be unmet, so no step can complete by itself,
 //! and after it the goal must be met. A reading step has no action and must be a manual one.
 //!
-//! The submodules hold the walks, grouped by the lesson file they play.
+//! The submodules hold the walks, grouped by the lesson file they play; the optical lesson's
+//! walk sits in `render.rs` with the other picture lessons. The registry checks of all lessons
+//! together live in `registry.rs`.
 
+mod ametrine;
 mod app;
 mod color_variants;
 mod crystal_axis;
 mod library;
 mod output;
 mod planner;
+mod registry;
 mod render;
 mod render_effects;
 mod render_jobs;
-mod rough_color;
 mod solid;
 mod stone_effects;
 
+use self::registry::{PATH_STEPS, RAY_STEPS};
 use super::{viewing, viewing_events};
 use crate::{
     EditorSession,
     guide::{
-        EVENTS, Goal, GoalContext, Group, Guide, GuideCategory, GuideStep, HIGHLIGHT_TARGETS,
-        Perform, StartingState, goal_met, start, static_guides,
+        ALL_GROUPS, EVENTS, Goal, GoalContext, Group, Guide, GuideCategory, GuideFacts, GuideStep,
+        HIGHLIGHT_TARGETS, Perform, StartingState, build_this_design::plan_lesson_tier, goal_met,
+        stage_for, start, static_guides,
     },
-    loading::{TierFormFields, parse_tier_form},
+    loading::naming::name_tokens,
     templates::template_spec,
-    tier_save::other_tier_names_excluding,
+    tier_save::TierFormInput,
 };
-use pleochroma_cut_core::Edit;
+use pleochroma_cut_core::{Edit, MaterialSelection};
 use std::{collections::BTreeSet, time::Duration};
 
-/// Every viewing, output, library and app tutorial, in the order the browser lists them.
+/// Every viewing, output, library and app tutorial, in registration order. The browser groups
+/// them by `guide::curriculum`.
 ///
 /// A new lesson must be added here and given a walk in the submodule of its file.
-const IDS: [&str; 54] = [
+const IDS: [&str; 52] = [
     "viewing-solid-picking",
     "viewing-drag-handles",
     "viewing-slice",
@@ -71,8 +79,6 @@ const IDS: [&str; 54] = [
     "library-planner-results",
     "library-planner-saved-plans",
     "library-planner-open-in-editor",
-    "library-rough-color-wizard",
-    "library-rough-color-in-planner",
     "viewing-ametrine",
     "materials-orient-sapphire",
     "materials-tourmaline-axis-in-table",
@@ -98,11 +104,13 @@ const IDS: [&str; 54] = [
 ];
 
 /// The editor as a learner has it: the session, the UI events reported during the current step,
-/// the Solid viewport's view mode, and a clock that moves on with every drag.
+/// the current UI reports, and a clock that moves on with every drag.
 struct Sim {
     session: EditorSession,
     events: Vec<String>,
-    view_mode: Option<i32>,
+    /// The current UI reports. The view mode is `None` until the learner or the step's stage
+    /// sets it.
+    reports: GuideFacts,
     clock: Duration,
 }
 
@@ -142,7 +150,8 @@ fn template_session(card: usize) -> EditorSession {
 /// The view mode after a click on the Path-Traced pill, as `SolidPreviewModel.toggle_path` in
 /// `solid_preview.slint` computes it.
 ///
-/// Modes: 0 Solid, 1 Path, 2 Solid + Path, 3 Diagram, 4 Ray, 5 Solid + Ray.
+/// Modes: 0 Solid, 1 Path-Traced, 2 Solid and Path-Traced, 3 Diagram, 4 Ray-Traced,
+/// 5 Solid and Ray-Traced.
 const fn toggle_path(mode: i32) -> i32 {
     let combined = mode == 2 || mode == 5;
     let solid_selected = mode == 0 || combined;
@@ -178,22 +187,23 @@ impl Sim {
             StartingState::Template(card) => template_session(*card),
             // A lesson that works with whatever is open is played over the Rich Teaching Design.
             StartingState::CurrentDesign | StartingState::RequiresOpenDesign => template_session(5),
-            other => panic!("the viewing tutorials do not start from {other:?}"),
+            StartingState::NewEmpty => {
+                panic!("the viewing tutorials do not start from NewEmpty")
+            }
         };
         Self {
             session,
             events: Vec::new(),
-            view_mode: None,
+            reports: GuideFacts::UNKNOWN,
             clock: Duration::ZERO,
         }
     }
 
     /// Whether `goal` holds in the editor as it is now.
     fn met(&self, goal: &Goal) -> bool {
-        let mut context = GoalContext::new(&self.session.design).events(&self.events);
-        if let Some(mode) = self.view_mode {
-            context = context.view_mode(mode);
-        }
+        let context = GoalContext::new(&self.session.design)
+            .events(&self.events)
+            .facts(&self.reports);
         goal_met(goal, &context)
     }
 
@@ -202,22 +212,28 @@ impl Sim {
         self.events.push(name.to_owned());
     }
 
-    /// The Solid viewport is in view mode `mode`.
-    fn show(&mut self, mode: i32) {
-        self.view_mode = Some(mode);
+    /// The UI reports new current facts: `f` changes them.
+    fn set_fact(&mut self, f: impl FnOnce(&mut GuideFacts)) {
+        f(&mut self.reports);
     }
 
-    /// The learner clicks the Path-Traced pill. The pills are toggles
+    /// The Solid viewport is in view mode `mode`. A walk calls this on each step entry with the
+    /// view mode the step's stage sets, as the desktop does.
+    fn show(&mut self, mode: i32) {
+        self.reports.view_mode = Some(mode);
+    }
+
+    /// The learner clicks the Path-Traced button. The view buttons are toggles
     /// (`SolidPreviewModel.toggle_path`), so the click acts on the mode the previous steps left,
     /// which is Solid when nothing set another.
     fn click_path(&mut self) {
-        self.view_mode = Some(toggle_path(self.view_mode.unwrap_or(0)));
+        self.show(toggle_path(self.reports.view_mode.unwrap_or(0)));
     }
 
-    /// The learner clicks the Ray-Traced pill (`SolidPreviewModel.toggle_ray`), see
+    /// The learner clicks the Ray-Traced button (`SolidPreviewModel.toggle_ray`), see
     /// [`Self::click_path`].
     fn click_ray(&mut self) {
-        self.view_mode = Some(toggle_ray(self.view_mode.unwrap_or(0)));
+        self.show(toggle_ray(self.reports.view_mode.unwrap_or(0)));
     }
 
     /// The row of the tier called `name`.
@@ -226,7 +242,7 @@ impl Sim {
             .design
             .tiers
             .iter()
-            .position(|tier| tier.names().iter().any(|known| known.trim() == name))
+            .position(|tier| name_tokens(&tier.name).any(|known| known == name))
             .unwrap_or_else(|| panic!("no tier is called {name:?}"))
     }
 
@@ -268,23 +284,28 @@ impl Sim {
 
     /// Keeps a sliced facet: adds a tier called `name` meeting the Girdle at `degrees`.
     fn keep_slice(&mut self, name: &str, degrees: f64) {
-        let design = &self.session.design;
-        let tier = parse_tier_form(TierFormFields {
+        let input = TierFormInput {
+            index: -1,
             angle: &degrees.to_string(),
             constraint_kind: 1,
             constraint_text: "Girdle",
             name,
             indices: "0, 12, 24, 36, 48, 60, 72, 84",
-            gear_teeth_abs: design.meta.gear_teeth_abs(),
-            imported_meet: None,
-            original_notes: None,
-            other_tier_names: other_tier_names_excluding(design, -1),
-        })
-        .unwrap_or_else(|message| panic!("the tier form is refused: {message}"));
-        let index = design.tiers.len();
+        };
+        let (_, edit) = plan_lesson_tier(&self.session.design, input)
+            .unwrap_or_else(|message| panic!("the tier form is refused: {message}"));
+        self.session.apply(edit).expect("the tier is added");
+    }
+
+    /// Sets the design's material to `name`, as the Stone tab's Material list does.
+    fn set_material(&mut self, name: &str) {
+        let mut material = MaterialSelection::none();
+        material.name = Some(name.to_owned());
         self.session
-            .apply(Edit::AddTier { index, tier })
-            .expect("the tier is added");
+            .apply(Edit::SetMaterial {
+                material: Box::new(material),
+            })
+            .expect("the material is set");
     }
 
     /// Ctrl+Z.
@@ -306,7 +327,23 @@ fn guide_named(id: &str) -> Guide {
 
 /// Plays the tutorial `id`: one move for each of its steps. Returns the editor as the lesson
 /// leaves it, for a test that wants to look at the result.
+///
+/// Like the desktop, the walk puts the step's stage in place on entry: when [`stage_for`]'s
+/// `solid_view_mode` is `Some`, the step starts in that view mode.
 fn walk(id: &str, moves: Vec<Move>) -> Sim {
+    walk_starting_in(id, moves, None)
+}
+
+/// Plays the tutorial `id` with the viewport already in view mode `view_mode` when the lesson
+/// starts, for a learner who left another lesson in that view. Each step still applies its stage
+/// on entry, see [`walk`].
+fn walk_from(id: &str, moves: Vec<Move>, view_mode: i32) -> Sim {
+    walk_starting_in(id, moves, Some(view_mode))
+}
+
+/// The body of [`walk`] and [`walk_from`]: the view mode starts as `start_mode` when one is
+/// given, and each step's stage replaces it on entry when the stage names a view mode.
+fn walk_starting_in(id: &str, moves: Vec<Move>, start_mode: Option<i32>) -> Sim {
     let guide = guide_named(id);
     assert_eq!(guide.problem(), None, "{id} is not fit to run");
     assert_eq!(
@@ -315,10 +352,17 @@ fn walk(id: &str, moves: Vec<Move>) -> Sim {
         "{id} needs one move for each of its steps"
     );
     let mut sim = Sim::start(&guide.starting_state);
+    if let Some(mode) = start_mode {
+        sim.show(mode);
+    }
     for (number, (step, play)) in guide.steps.iter().zip(moves).enumerate() {
         let at = number + 1;
         // Events belong to the step they happened in.
         sim.events.clear();
+        // The desktop applies the step's stage on entry, before the goal is checked.
+        if let Some(mode) = stage_for(&guide, number).solid_view_mode {
+            sim.show(mode);
+        }
         match play {
             Move::Read => assert!(
                 step.is_manual(),
@@ -353,8 +397,17 @@ fn play_action(id: &str, at: usize, step: &GuideStep, sim: &mut Sim, play: impl 
 }
 
 /// Events the desktop reports although no viewing lesson waits for them: `show_design_picture`
-/// raises this one whenever the Design place is shown with the picture as it was.
-const REPORTED_FOR_NO_LESSON: &[&str] = &[viewing_events::LIVE_RENDER_OPENED];
+/// raises `LIVE_RENDER_OPENED` whenever the Design place is shown with the picture as it was,
+/// the two color-named presets of other materials, Strongest Color Change and Best Green
+/// Face-Up, are raised when chosen although no lesson teaches them, and `LIBRARY_FILTERED` is
+/// raised for a tag, chip, RI Match or Tilt Performance change that no desktop lesson waits
+/// for (the browser's "Tag and chips" step waits for it).
+const REPORTED_FOR_NO_LESSON: &[&str] = &[
+    viewing_events::LIVE_RENDER_OPENED,
+    viewing_events::LIBRARY_FILTERED,
+    viewing_events::CRYSTAL_AXIS_STRONGEST_CHANGE_CHOSEN,
+    viewing_events::CRYSTAL_AXIS_BEST_GREEN_CHOSEN,
+];
 
 /// The event names every goal of `guides` waits for.
 fn waited_for(guides: &[Guide]) -> BTreeSet<String> {
@@ -490,9 +543,22 @@ fn a_step_that_needs_an_advanced_control_unlocks_the_advanced_group() {
         viewing_events::INTERFACE_MODE_CHANGED,
         viewing_events::HIGH_CONTRAST_CHANGED,
         viewing_events::UI_SCALE_CHANGED,
-        viewing_events::LARGE_HANDLES_CHANGED,
+        viewing_events::PREFERENCES_CLOSED,
     ];
-    let mut checked = 0;
+    // Every step that waits for one of those controls, by lesson and step title.
+    let expected: BTreeSet<(String, String)> = [
+        ("output-cutting-mode", "Open it and mark a step"),
+        ("output-export-gcs", "Export it"),
+        ("prefs-high-contrast", "Switch it on"),
+        ("prefs-interface-mode", "Switch back"),
+        ("prefs-interface-mode", "Switch the interface"),
+        ("prefs-interface-scale", "Choose a scale"),
+        ("prefs-larger-handles", "Switch it on"),
+    ]
+    .into_iter()
+    .map(|(id, title)| (id.to_owned(), title.to_owned()))
+    .collect();
+    let mut found = BTreeSet::new();
     for guide in viewing::guides() {
         for step in &guide.steps {
             if step
@@ -501,7 +567,7 @@ fn a_step_that_needs_an_advanced_control_unlocks_the_advanced_group() {
                 .iter()
                 .any(|name| advanced_events.contains(name))
             {
-                checked += 1;
+                found.insert((guide.id.clone(), step.title.clone()));
                 assert!(
                     step.allow.contains(&Group::Advanced),
                     "{}, {:?}: Simple mode would hide the control this step needs",
@@ -511,11 +577,14 @@ fn a_step_that_needs_an_advanced_control_unlocks_the_advanced_group() {
             }
         }
     }
-    assert_eq!(checked, 7, "the steps that wait for an advanced control");
+    assert_eq!(
+        found, expected,
+        "the steps that wait for an advanced control"
+    );
 }
 
 #[test]
-fn the_pills_toggle_as_the_solid_preview_model_does() {
+fn the_view_buttons_toggle_as_the_solid_preview_model_does() {
     // From Solid a tracer pill adds the tracer to the solid layer; it does not replace it.
     assert_eq!(toggle_path(0), 2);
     assert_eq!(toggle_ray(0), 5);
@@ -534,16 +603,16 @@ fn the_pills_toggle_as_the_solid_preview_model_does() {
 fn a_click_on_a_traced_pill_from_solid_finishes_every_look_at_the_view_step() {
     // Every "Click Path-Traced / Ray-Traced" step must accept what the click produces from Solid
     // (Solid + the tracer), and the recipe Next plays must meet the goal as well.
-    let (mut path_steps, mut ray_steps) = (0, 0);
+    let (mut path_steps, mut ray_steps) = (BTreeSet::new(), BTreeSet::new());
     for guide in viewing::guides() {
         for step in &guide.steps {
             let ray = match step.waiting.as_str() {
                 "The Path-Traced view" => {
-                    path_steps += 1;
+                    path_steps.insert(guide.id.clone());
                     false
                 }
                 "The Ray-Traced view" => {
-                    ray_steps += 1;
+                    ray_steps.insert(guide.id.clone());
                     true
                 }
                 _ => continue,
@@ -562,7 +631,7 @@ fn a_click_on_a_traced_pill_from_solid_finishes_every_look_at_the_view_step() {
                 "{}, {:?}: the click from Solid does not meet the goal (mode {:?})",
                 guide.id,
                 step.title,
-                sim.view_mode
+                sim.reports.view_mode
             );
             let mut alone = Sim::start(&guide.starting_state);
             alone.show(lone);
@@ -576,17 +645,136 @@ fn a_click_on_a_traced_pill_from_solid_finishes_every_look_at_the_view_step() {
             );
         }
     }
-    assert!(path_steps >= 10, "found {path_steps} Path-Traced steps");
-    assert_eq!(ray_steps, 1, "the Solid lesson's one Ray-Traced step");
+    assert_eq!(
+        path_steps,
+        PATH_STEPS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect::<BTreeSet<_>>(),
+        "the lessons with a Path-Traced step"
+    );
+    assert_eq!(
+        ray_steps,
+        RAY_STEPS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect::<BTreeSet<_>>(),
+        "the lessons with a Ray-Traced step"
+    );
 }
 
 #[test]
-fn the_lessons_that_start_from_a_card_use_the_rich_teaching_design() {
+fn each_viewing_lesson_uses_its_intended_template() {
     for guide in viewing::guides() {
-        if let StartingState::Template(card) = guide.starting_state {
+        if guide.id == "materials-tourmaline-axis-in-table" {
+            assert_eq!(guide.starting_state, StartingState::Template(8));
+        } else if let StartingState::Template(card) = guide.starting_state {
             assert_eq!(card, 5, "{} starts from card {card}", guide.id);
         }
     }
     let spec = template_spec(5).expect("the template exists");
     assert_eq!(spec.name, "Rich Teaching Design");
+}
+
+#[test]
+fn a_step_that_says_every_control_is_unlocked_locks_nothing() {
+    let mut checked = 0;
+    for guide in static_guides() {
+        for step in &guide.steps {
+            let says_unlocked = step.why.contains("Every control is unlocked again")
+                || step.intro.contains("Every control is unlocked again")
+                || step
+                    .actions
+                    .iter()
+                    .any(|action| action.contains("Every control is unlocked again"));
+            if says_unlocked {
+                checked += 1;
+                assert_eq!(
+                    step.allow.as_slice(),
+                    ALL_GROUPS,
+                    "{} / {:?} says every control is unlocked again",
+                    guide.id,
+                    step.title
+                );
+            }
+        }
+    }
+    assert!(
+        checked >= 30,
+        "found only {checked} steps that say every control is unlocked again"
+    );
+}
+
+#[test]
+fn no_lesson_teaches_or_names_a_photo_feature() {
+    for guide in static_guides() {
+        assert!(
+            !guide.id.starts_with("library-rough-color"),
+            "{} teaches a photo feature",
+            guide.id
+        );
+        for step in &guide.steps {
+            let texts = [&step.title, &step.intro, &step.check, &step.why]
+                .into_iter()
+                .chain(step.actions.iter());
+            for text in texts {
+                for phrase in ["Rough Color", "from Photos", "Locate Inclusion"] {
+                    assert!(
+                        !text.contains(phrase),
+                        "{} / {:?} names a photo feature: {text:?}",
+                        guide.id,
+                        step.title
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_view_buttons_have_one_name_in_every_lesson() {
+    let mut checked = 0;
+    for guide in static_guides() {
+        for step in &guide.steps {
+            let texts = [&step.title, &step.intro, &step.check, &step.why]
+                .into_iter()
+                .chain(step.actions.iter());
+            for text in texts {
+                checked += 1;
+                for phrase in ["mode segment", "view pills", "row of view pills"] {
+                    assert!(
+                        !text.contains(phrase),
+                        "{} / {:?} calls the view buttons {phrase:?}: {text}",
+                        guide.id,
+                        step.title
+                    );
+                }
+            }
+        }
+    }
+    assert!(checked >= 300, "found only {checked} lesson texts");
+    let click = "Click Path-Traced among the view buttons at the top left of the picture";
+    let mut path_steps = BTreeSet::new();
+    for guide in viewing::guides() {
+        for step in &guide.steps {
+            if step.waiting == "The Path-Traced view" {
+                path_steps.insert(guide.id.clone());
+                assert!(
+                    step.actions.iter().any(|action| action.starts_with(click)),
+                    "{} / {:?}: every Path-Traced step clicks the view button by one name: {:?}",
+                    guide.id,
+                    step.title,
+                    step.actions
+                );
+            }
+        }
+    }
+    assert_eq!(
+        path_steps,
+        PATH_STEPS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect::<BTreeSet<_>>(),
+        "the lessons with a Path-Traced step"
+    );
 }

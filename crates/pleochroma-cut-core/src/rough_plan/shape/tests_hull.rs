@@ -182,6 +182,7 @@ fn flat_and_non_finite_points_are_refused() {
     assert_eq!(import_hull(&bad), Err(HullError::NotFinite));
 }
 
+/// An empty or too short point list is an error, not an index panic.
 #[test]
 fn fewer_than_four_points_are_refused_without_a_panic() {
     assert_eq!(import_hull(&[]), Err(HullError::Flat));
@@ -195,6 +196,7 @@ fn fewer_than_four_points_are_refused_without_a_panic() {
     assert!(import_mesh(&[DVec3::ZERO, DVec3::X, DVec3::Y], &[]).is_err());
 }
 
+/// A vertex no face uses is no part of a convex rough, so it cannot widen its hull.
 #[test]
 fn a_stray_vertex_that_no_face_uses_does_not_change_a_convex_rough() {
     let (points, tris) = parse_obj(CUBE_OBJ);
@@ -214,6 +216,8 @@ fn a_stray_vertex_that_no_face_uses_does_not_change_a_convex_rough() {
     assert_eq!(strayed.to_halfspaces(true).expect("planes").len(), 6);
 }
 
+/// A large cloud on a curved surface is refused with its face count (the mechanism, the
+/// quickhull route, is pinned in `hull/quick.rs`).
 #[test]
 fn a_large_cloud_on_a_curved_surface_is_refused_quickly() {
     // 50,000 points on a sphere: the hull has about 100,000 faces. The refusal comes from the
@@ -234,6 +238,8 @@ fn a_large_cloud_on_a_curved_surface_is_refused_quickly() {
     ));
 }
 
+/// A hull base or model that cannot be scaled is refused as a whole, not returned with
+/// the old base beside scaled cuts.
 #[test]
 fn a_hull_that_cannot_be_scaled_is_not_scaled_in_part() {
     let base = import_hull(&box_points(2.0, 3.0, 4.0, DVec3::ZERO)).expect("hull");
@@ -263,6 +269,8 @@ fn a_hull_that_cannot_be_scaled_is_not_scaled_in_part() {
     assert_eq!(block.try_scaled(0.0), None);
 }
 
+/// The volumes of a mesh rough are bit for bit the same whatever order its cuts are
+/// listed in.
 #[test]
 fn the_volume_of_a_mesh_rough_does_not_depend_on_the_order_of_its_cuts() {
     let (points, tris) = parse_obj(C_SHAPE_OBJ);

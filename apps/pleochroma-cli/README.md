@@ -20,7 +20,7 @@ extension. Every command that takes a design takes several: see [Several designs
 | `info` | Name, gear, symmetry, preform (shape, size and offset), material and the tier list; a tier cut to a picked corner ends its meet column with the corner's three facets. Under the material it prints the Gem Data (hardness, toughness, cleavage, fracture, specific gravity, care, sources); see [Materials](#materials). Does not solve. |
 | `materials` | The optics and the gem data of the built-in materials: a table of all of them, or the details of one (optics, colors as hex, variants, effects, durability, sources). Also writes the manual's material tables as Markdown. See [Materials](#materials). |
 | `solve` | Solves every tier, checks that the facets enclose a stone, lists the manufacturability warnings. `--out` saves the design as `.psdd` (this converts `.asc`, `.gem` and `.gcs`). |
-| `metrics` | Table-up windowing, brilliance, extinction, fire, scintillation, Contrast and the zone shares, the proportions and the yield. `--tilt` also averages the tilt performance; `--aset-grid` also prints the grid Contrast is computed from; `--pattern` adds the figures of the face pattern by region. See [Contrast and the zone shares](#contrast-and-the-zone-shares) and [Pattern figures](#pattern-figures). |
+| `metrics` | Table-up windowing, brilliance, extinction, fire, scintillation, Contrast and the zone shares, the proportions and the yield. `--tilt` also averages the tilt performance; `--aset-grid` also prints the grid Contrast is computed from; `--pattern` adds the figures of the face pattern by region. See [Figures of metrics](#figures-of-metrics), [Contrast and the zone shares](#contrast-and-the-zone-shares) and [Pattern figures](#pattern-figures). |
 | `validate` | The warnings and the overall Good, Check or Problem verdict of the editor's status strip. |
 | `optimize` | The Optimize tab's search on the design's own material. Lists ranked candidates; `--out` saves the best. |
 | `explore` | Design Paths: different, cuttable ways to continue a design (tiers added, split, merged or removed, the table and crown, turned index sets), as text, JSON or CSV. Takes one design and changes none. See [Design Paths](#design-paths). |
@@ -76,6 +76,12 @@ use (GemCAD's format needs it): in JSON a pavilion angle is negative, and every 
 `from_deg`, `to_deg` and `current_deg` is signed. A difference (a change or a margin) is a
 difference and keeps its sign in both.
 
+**The gear index offset.** `info` prints the index wheel's offset in teeth and as the angle it
+turns the wheel by: `96 teeth, index offset 3 teeth (11.25 degrees)`. The angle is
+`360 * offset / teeth`. In `--json` the stored value is `gear_index_offset_teeth` and the angle
+is `gear_reference_angle_deg`; a gear with no teeth has no angle, so that key is `null` and the
+text line prints the offset alone.
+
 `export --date TEXT` sets the date that the `.html` or `.pdf` cutting sheet prints beside the
 designer (for example `--date "October 2026"`). Without it no date is printed, so the sheet is the
 same every time.
@@ -109,7 +115,7 @@ Material:  Topaz (n 1.6272)
 |---|---|
 | `--json` | JSON instead of text, with the full citation and address of every source. |
 | `--csv` | The table as CSV. |
-| `--markdown TABLE` | One of the manual's tables as Markdown: `optics` and `gem-data` (Appendix C), `built-in` (the materials chapter), `sources` (every source with its address, and the notes where sources differ). |
+| `--markdown TABLE` | One of the manual's tables as Markdown: `optics` (dispersion to four places) and `gem-data` (Appendix C), `built-in` (the materials chapter), `sources` (every source with its address, and the notes where sources differ). |
 | `--sort COLUMN`, `--desc` | Order the table by `name`, `system`, `optic`, `ri`, `birefringence`, `dispersion`, `sg`, `hardness`, `toughness` or `cleavage`; `--desc` puts the largest first. Missing values come last. |
 | `--filter KIND` | `natural`, `synthetic`, `glass`, `custom` (the `--db` library's own materials) or `all`. |
 | `--dispersion bg` or `fc` | The dispersion shown: `bg` (default) is n at 430.8 nm minus n at 686.7 nm, the figure gem references print; `fc` is n at 486.1 nm minus n at 656.3 nm, the figure the Material Editor takes. Both come from the material's index curve. |
@@ -200,8 +206,9 @@ pleochroma-cli retarget round.psdd cushion.psdd --material Sapphire --out-dir sa
   `--db`, or one the design file carries itself.
 - `--ri N` is a bare refractive index (above 1, at most 5): a flat, non-dispersive material.
 - With neither flag, a command that scores uses the design's own material. A design with none
-  is scored with its refractive index as a flat material and the report says so (the Optimize
-  tab does the same). An unknown `--material` is a command-line mistake and ends with exit
+  is scored as the built-in material the refractive index its file records matches and the report
+  says so; when none matches, the command stops and asks for `--material` or `--ri` (the
+  Optimize tab does the same). An unknown `--material` is a command-line mistake and ends with exit
   code 1. A material the design itself names that neither the built-ins, `--db` nor the file's
   own snapshot hold is refused with exit code 2. Neither falls back silently.
 - When a saved `.psdd` file names a custom material of the `--db` library (for example
@@ -209,12 +216,13 @@ pleochroma-cli retarget round.psdd cushion.psdd --material Sapphire --out-dir sa
   (`[material.custom]`), as the desktop's Save does, so the file opens without `--db`.
 - `--db FILE` is a design library (`facet_diagrams.sqlite`). It is opened **read-only**; the
   CLI never writes to it.
-- `--lighting NAME` is the light the score is taken under: `daylight`, `incandescent`, `ring`,
+- `--lighting NAME` (`metrics` only) is a second light to look at the stone under. No rating
+  follows it: every rated figure stays under the grading tray, and the text and JSON reports add
+  the block "In this light" (see [Figures of metrics](#figures-of-metrics)). The names are
+  `daylight`, `incandescent`, `ring`,
   `spotlight`, `iso` (or `grading`: the grading tray, the default), `tent`, `dome` (sky only, no sun),
   `sun` (sky plus a real 0.27° sun, about 82 % of the light), `tray` (the white tray lit from below, even walls), `shop`, `window`,
-  `illuminant-a` (2856 K) or `aset` (contrast view: green 0-45°, red 45-75°, blue 75-90°, black below the horizon). Brilliance under a Studio rig (`daylight`, `incandescent`, `ring`,
-  `spotlight`, `illuminant-a`) is measured against that rig's own lamps; the grading tray gives
-  the standard figure.
+  `illuminant-a` (2856 K) or `aset` (contrast view: green 0-45°, red 45-75°, blue 75-90°, black below the horizon).
 
 ## Exit codes
 
@@ -234,6 +242,16 @@ With several designs each design is its own command: see [Several designs](#seve
 Each file that is written is noted on standard error (`wrote FILE`). Reports go to standard
 output; notes and errors go to standard error.
 
+A `.psdd` file can hold a value this build cannot use (a damaged refractive index range, an
+unreadable meet pick, a material curve it cannot read, an attachment of an unknown kind and the
+like). Every command that opens the file says each on standard error, as `note: FILE: ...`;
+standard output is the same with or without these lines. A file the command writes can lack such a
+value.
+
+A file saved as a draft, and what the converter of a `.gem` or `.gcs` file had to assume, stand in
+a command's report under `Notes`. `export` and `census` print no such report and say them on
+standard error in the same `note: FILE: ...` form.
+
 ## Output
 
 Text, `--json` and `--csv` output are deterministic: the same command on the same files prints
@@ -243,11 +261,14 @@ Only the thread count of a sweep depends on the machine: it sizes its worker poo
 processor count, but every row is a pure function of its angle and the rows come back in angle
 order (flattest first).
 
-Before a command runs, the tool asks GitHub (at most 2 s) whether a newer Pleochroma release
-exists; only then it prints one line to standard error, `info: Pleochroma 0.7.3 is available
-(this is 0.7.2): <release page>`. Standard output is never touched, and up to date, offline or
-any other failure prints nothing. `--no-update-check` (anywhere on the command line) or the
-environment variable `PLEOCHROMA_NO_UPDATE_CHECK` (any value) skips the check.
+At most once every 24 hours a command asks GitHub whether a newer Pleochroma release exists, on
+a thread of its own (at most 2 s) that the command never waits for, and remembers the answer in
+`update-check.json` (in `%LOCALAPPDATA%\pleochroma`, `$XDG_STATE_HOME/pleochroma` or
+`~/.local/state/pleochroma`). When a newer release is known, the command prints one line to
+standard error when it ends, `info: Pleochroma 0.7.3 is available (this is 0.7.2): <release
+page>`. Standard output is never touched, and up to date, offline or any other failure prints
+nothing. `--no-update-check` (anywhere on the command line) or the environment variable
+`PLEOCHROMA_NO_UPDATE_CHECK` (any value) skips the check.
 
 GPU builds on Linux apply the same Mesa RADV workaround as the desktop app and the worker. Mesa's
 RADV driver (the open AMD Vulkan driver) mis-schedules the GPU kernel, so some zoned stones (opal)
@@ -260,21 +281,8 @@ AMD GPU on the `amdgpu` kernel driver, so NVIDIA and Intel machines are left alo
 `ACO_DEBUG` you set yourself is always left alone. Builds without the `gpu` feature accept and
 ignore the option.
 
-`metrics --json` keys: `table_up_brilliance_pct`, `table_up_windowing_pct`,
-`table_up_extinction_pct`, `table_up_fire_index`, `table_up_scintillation_pct`,
-`table_up_contrast`, `table_up_aset_red_pct`, `table_up_aset_green_pct`,
-`table_up_aset_blue_pct`, `table_up_aset_dark_pct`, `table_up_aset_leak_pct` and
-`table_up_aset_lost_pct`, with `tilt_*` keys added by `--tilt`, then `table_pct_of_width`,
-`crown_pct_of_width`, `pavilion_pct_of_width`, `girdle_pct_of_width`,
-`girdle_line_pct_of_width`, `total_depth_pct_of_width`, `length_to_width`,
-`volume_over_width_cubed`, `yield_pct`, `facets`, `tiers` and `warnings`. `--csv` is one header
-line and one row with the same names, in that order except that the figures added later come
-LAST, in this order: `girdle_line_pct_of_width`, `table_up_contrast`, `table_up_aset_red_pct`,
-`table_up_aset_green_pct`, `table_up_aset_blue_pct`, `table_up_aset_dark_pct`,
-`table_up_aset_leak_pct` and `table_up_aset_lost_pct` (so a script that reads the columns by
-position keeps working). The text report prints the girdle line under Proportions as "Girdle
-line, of width", after "Girdle thickness, of width", and Contrast and the zones right after
-Scintillation.
+The keys, columns and units of `metrics` are listed under
+[Figures of metrics](#figures-of-metrics).
 
 The two girdle figures read the girdle in two places:
 
@@ -291,57 +299,220 @@ The two girdle figures read the girdle in two places:
   text when the stone has no girdle line: no girdle tier, or no crown or pavilion facet reaching
   the girdle faces.
 
+## Figures of metrics
+
+The rated figures are measured under the grading tray: an even dome of light that stays with the
+viewer, and a head of 16 degrees with a soft edge. `lighting` in the report is always `iso`
+(the grading tray) and `table_up_rating` always `standard`, whatever `--lighting` says. Every
+report names the model of its figures, `figure_model`. `--json` puts the figures in `figures`
+with sorted keys; `figure_model` and `tilt_range_deg` are keys of the report itself. A figure
+the stone has no value for is `null` in JSON, empty in CSV and `n/a` in text.
+
+### Rated figures
+
+The rows are in the order of the CSV columns, which follow `design`, `material`,
+`refractive_index` and `lighting`. The `tilt_*` keys and `tilt_motion` need `--tilt`, and
+`tilt_range_deg` needs `--tilt-range`. `--pattern` puts its columns before `tilt_range_deg`
+(see [Pattern figures](#pattern-figures)). Percentages have two decimals.
+
+| Text label | Key | Unit | Meaning |
+|---|---|---|---|
+| Brilliance | `table_up_brilliance_pct` | percent | Light that comes back to the viewer through the stone, table up. |
+| Windowing | `table_up_windowing_pct` | percent | Share of the face that is see-through: half or more of a spot's light goes out of the back. |
+| Extinction | `table_up_extinction_pct` | percent | Share of the face that reads dark and is not a window. |
+| Fire | `table_up_fire_index` | percent | Light that comes back able to show a spectral color under a small lamp, in percent of the light that falls on the face; 0 to Brilliance. |
+| Scintillation | `table_up_scintillation_pct` | percent | Mean swing in lightness of a spot when the stone is rocked by 3 degrees. |
+| Brilliance | `tilt_brilliance_pct` | percent | Mean of the rated tilt curves. |
+| Windowing | `tilt_windowing_pct` | percent | Mean of the rated tilt curves. |
+| Extinction | `tilt_extinction_pct` | percent | Mean of the rated tilt curves. |
+| Table, of width | `table_pct_of_width` | percent | Table width. |
+| Crown height, of width | `crown_pct_of_width` | percent | Crown height. |
+| Pavilion depth, of width | `pavilion_pct_of_width` | percent | Pavilion depth. |
+| Girdle thickness, of width | `girdle_pct_of_width` | percent | Full height of the girdle faces. |
+| Total depth, of width | `total_depth_pct_of_width` | percent | Total depth. |
+| Length to width | `length_to_width` | ratio | Length divided by width. |
+| Volume over width cubed | `volume_over_width_cubed` | ratio | Volume divided by the cube of the width. |
+| Yield, of the rough | `yield_pct` | percent | Volume of the stone against the rough. |
+| Facets | `facets` | count | Number of facets. |
+| Tiers | `tiers` | count | Number of tiers. |
+| Warnings | `warnings` | count | Number of manufacturability warnings. |
+| Girdle line, of width | `girdle_line_pct_of_width` | percent | Thinnest thickness at the girdle line. |
+| Contrast | `table_up_contrast` | 0 to 100 | See [Contrast and the zone shares](#contrast-and-the-zone-shares). |
+| Zone red, 45-75 deg | `table_up_aset_red_pct` | percent | Share of the face in the red zone. |
+| Zone green, 0-45 deg | `table_up_aset_green_pct` | percent | Share of the face in the green zone. |
+| Zone blue, 75-90 deg | `table_up_aset_blue_pct` | percent | Share of the face in the blue zone. |
+| Zone dark | `table_up_aset_dark_pct` | percent | Leak plus lost. |
+| Zone dark: leak | `table_up_aset_leak_pct` | percent | The main path of a spot leaves through the pavilion. |
+| Zone dark: lost | `table_up_aset_lost_pct` | percent | Too much of a spot's light is not followed to an exit. |
+| - | `tilt_range_deg` | degrees | The range of `--tilt-range`. |
+| - | `figure_model` | number | The model of every figure of the report. |
+| Glare | `table_up_glare_pct` | percent | Light the outside of the stone reflects to the viewer. |
+| Head shadow | `table_up_head_shadow_pct` | percent | Light the viewer's head blocks. |
+| Leak | `table_up_leak_pct` | percent | Light that goes out of the back. |
+| Dark sky | `table_up_dark_sky_pct` | percent | Light that leaves toward a dark part of the sky. |
+| Unresolved | `table_up_unresolved_pct` | percent | Light that is not followed to its exit. |
+| Lit face | `table_up_lit_pct` | percent | Share of the face that is lit; with Windowing and Extinction it makes 100. |
+| Extinct by the head | `table_up_extinct_by_head_pct` | percent | Share of the face that is dark because of the head. |
+| No head | `table_up_brilliance_no_head_pct` | percent | Brilliance without a head. |
+| Head 10 deg | `table_up_brilliance_head_10_pct` | percent | Brilliance with a head of 10 degrees. |
+| Head 23 deg | `table_up_brilliance_head_23_pct` | percent | Brilliance with a head of 23 degrees. |
+| Head 30 deg | `table_up_brilliance_head_30_pct` | percent | Brilliance with a head of 30 degrees. |
+| Windowing from 10 % | `tilt_to_window_state` | word | `crossed`, `never` (no tilt up to 90 degrees) or `unavailable`. Needs `--tilt`. |
+| Tilt to window, degrees | `tilt_to_window_deg` | degrees | The smallest tilt at which 10 % of the face windows; empty unless the state is `crossed`. Needs `--tilt`. |
+| Tilt motion | `tilt_motion` | word | `rocked`: the light and the head stay with the viewer. |
+| Table-up figures rated under | `table_up_rating` | word | Always `standard`. |
+| Fire not judged | `table_up_fire_unpaired_pct` | percent | Light whose colors leave through different facets; the Fire figure leaves it out. For comparison only: it feeds no score. |
+| Mean color spread | `table_up_fire_spread_deg` | degrees | The mean angle between the blue and the red of the light that comes back. For comparison only: it feeds no score. |
+| Rock difference | `table_up_rock_difference` | 0 to 100 | How differently the face looks between two views 6 degrees apart; higher looks more glittering. For comparison only: it feeds no score. |
+
+### In this light
+
+With a `--lighting` other than the grading tray the text and JSON reports add the figures as the
+app's view card reads them in that light: the block "In this light", in JSON `in_this_light` with
+`lighting` (the preset's name) and `figures`. 100 % is a sheet of white paper in the same light.
+A light that gives white paper none reads "No light in this view to measure." The CSV has no
+columns for them.
+
+| Text label | Key | Unit | Meaning |
+|---|---|---|---|
+| Lighting | `light_lighting` | word | The preset. |
+| Head shadow, degrees | `light_head_deg` | degrees | The head of that light; empty where its picture has none. |
+| Brilliance | `light_brilliance_pct` | percent | As above, in that light. |
+| Fire | `light_fire_index` | percent | As above, in that light. |
+| Scintillation | `light_scintillation_pct` | percent | As above, in that light. |
+| Windowing | `light_windowing_pct` | percent | As above, in that light. |
+| Extinction | `light_extinction_pct` | percent | As above, in that light. |
+| Contrast | `light_contrast` | 0 to 100 | As above, in that light. |
+
+### Chosen sky
+
+`--sky standard|walk-around|even-dome|fading-dome|mid-dome`, `--head DEG` (0 or 3 to 88,
+default 16) and `--hard-head` add the figures under that sky and head. They are diagnostics and
+move no rated figure. `standard` is the rated dome, `walk-around` the dome that turns with the
+stone, `even-dome` the light of the standard for comparing other heads, `fading-dome` fades
+toward the horizon and `mid-dome` is brightest at 45 degrees. `--head` or `--hard-head` without
+`--sky` means `standard`. A hard head edge needs `even-dome`, `fading-dome` or `mid-dome`. In
+JSON they are `sky_diagnostic` (`sky`, `head_deg`, `head_edge`, `figures` and with `--tilt`
+`tilt_curve`). In CSV they follow the rated figures.
+
+| Text label | Key | Unit | Meaning |
+|---|---|---|---|
+| Sky | `sky` | word | The sky. |
+| Head, degrees | `sky_head_deg` | degrees | The head's angle. |
+| Head edge | `sky_head_edge` | word | `soft` or `hard`. |
+| Brilliance | `sky_brilliance_pct` | percent | Brilliance under this sky. |
+| Glare | `sky_glare_pct` | percent | Glare. |
+| Brightness | `sky_brightness_pct` | percent | Brilliance plus Glare. |
+| Head shadow | `sky_head_shadow_pct` | percent | Head shadow. |
+| Leak | `sky_leak_pct` | percent | Leak. |
+| Dark sky | `sky_dark_sky_pct` | percent | Dark sky. |
+| Unresolved | `sky_unresolved_pct` | percent | Unresolved. |
+| Windowing | `sky_windowing_pct` | percent | Windowing. |
+| Extinction | `sky_extinction_pct` | percent | Extinction. |
+| Lit face | `sky_lit_pct` | percent | Lit face. |
+| Extinct by the head | `sky_extinct_by_head_pct` | percent | Extinct by the head. |
+| Contrast | `sky_contrast` | 0 to 100 | Contrast. |
+| Fire | `sky_fire_index` | percent | Fire. |
+| Scintillation | `sky_scintillation_pct` | percent | Scintillation. |
+| Rock difference | `sky_rock_difference` | 0 to 100 | Mean lightness difference between the two opposite rock poses. |
+| Brightness, tilt average | `sky_tilt_brightness_pct` | percent | Needs `--tilt`. |
+
+With `--tilt` the CSV also has `sky_tilt_curve_tilt_deg` (the tilts) and, for each axis at 0,
+45, 90 and 135 degrees, `sky_tilt_curve_<axis>_rated_brilliance_pct`,
+`sky_tilt_curve_<axis>_rated_windowing_pct`, `sky_tilt_curve_<axis>_rated_extinction_pct` and
+`sky_tilt_curve_<axis>_sky_brightness_pct`; each cell holds the whole curve, `;` between values.
+
+### Precision
+
+`--precision` compares every figure with the same figure on the grid shifted by half a cell, on
+grids of 24 and 48 spots across. The lights are `standard`, `sky` (with `--sky`) and a
+`--lighting` other than `grading` or `aset`, by its own name (table up only). `--tilt` adds the
+means and largest differences over the tilts (`standard` and `sky`), `--pattern` the two pattern
+grids, the dark pocket (on 64 spots across and on the 40 a search screens with) and, for a
+colored stone, the lightness of the three regions (40). In JSON the entries are the array `precision`; in CSV there is one line per comparison, with
+the whole row of figures before these columns (the JSON keys are the names without
+`precision_`). Values have four decimals; an absent one is empty.
+
+| Column | Meaning |
+|---|---|
+| `precision_figure` | The figure's name, for example `fire_index`. |
+| `precision_unit` | `percent`, `score` (0 to 100), `arcmin`, `L*` or `value`. |
+| `precision_light` | `standard`, `sky` or the lighting's name. |
+| `precision_grid` | Spots across: 24 or 48; 64 for the pattern figures; 40 for the screening dark pocket and the region lightness. |
+| `precision_value` | The value on the grid. |
+| `precision_shifted_value` | The value on the shifted grid. |
+| `precision_abs_difference` | The difference of the two, without sign. |
+| `precision_sample_kind` | `cells`, `poses` or empty. |
+| `precision_samples` | The samples of the grid. |
+| `precision_shifted_samples` | The samples of the shifted grid. |
+| `precision_common_samples` | The samples both have. |
+| `precision_status` | `compared`, `missing_reference`, `no_common_hits`, `not_measured` or `absent`. |
+
+### Range of refractive indices
+
+With `--ri-range --csv` the report is the table of the range instead, with the columns `design`,
+`material`, `refractive_index`, `lighting`, `ri_low`, `ri_high`, `high_bound_calibrated`, `row`,
+`n`, `windowing_table_up_pct`, `windowing_tilt_pct`, `brilliance_tilt_pct`,
+`extinction_tilt_pct` and `figure_model`.
+
+### Refused combinations
+
+These end with exit code 1 and these words:
+
+- `--tilt-range needs --tilt`
+- `--aset-grid prints into the text report: leave out --json and --csv`
+- `give one of --json and --csv, not both`
+- `--hard-head needs --sky even-dome, fading-dome or mid-dome: the standard sky is one of this program's own motions, and no figure of those has a hard head edge` (the same for `walk-around`)
+- `with --ri-range, --csv is the table of the range: leave out --sky, --head, --hard-head and --precision`
+
 ## Contrast and the zone shares
 
 The table-up figures of `metrics` include the zone shares of the face-up view and one Contrast
-figure. They come from the same ray pass as Brilliance and Windowing: the stone is seen from
-straight above through an 18 x 18 grid of spots (180 of them inside the stone's disc), up to
-five eye directions each, traced at 589 nm. They do not depend on `--lighting`.
+figure, both read from the 48 x 48 grid of spots of the table-up view (the stone seen from
+straight above; only the spots on the stone count), traced at 589 nm. The zones do not depend on
+`--lighting`, and neither does the rated Contrast.
 
-| Text label | JSON key | Meaning |
-|---|---|---|
-| `Zone red, 45-75 deg` | `table_up_aset_red_pct` | Percent of the stone's face whose light leaves 45-75 degrees above the girdle plane. |
-| `Zone green, 0-45 deg` | `table_up_aset_green_pct` | The same, 0-45 degrees. |
-| `Zone blue, 75-90 deg` | `table_up_aset_blue_pct` | The same, 75-90 degrees (where the viewer's head is). |
-| `Zone dark` | `table_up_aset_dark_pct` | Leak plus lost. |
-| `Zone dark: leak` | `table_up_aset_leak_pct` | Out through the pavilion: the same rays as Windowing, so equal to it. |
-| `Zone dark: lost` | `table_up_aset_lost_pct` | No exit within 10 bounces, or out sideways. Not an ASET zone. |
-| `Contrast` | `table_up_contrast` | 0 to 100, see below. |
-
-Red, green, blue, leak and lost add up to 100 percent (the rare rays that fit none are in
-none). The zone edges are the Contrast view's lighting, blended across 43.4 to 46.6 degrees and
-71.1 to 80.4 degrees: Pleochroma's own smoothing of the sharp 45 and 75 degree limits, so the
-shares can differ slightly from a count with hard edges. Only leak corresponds to ASET leakage.
+The zones sort each spot by its main path: the strongest path of light through the stone there
+(the reflection off the surface does not count). Elevations are measured above the plane across
+the line of sight, so the center of the view is 90 degrees; table up, that plane is the girdle
+plane. Red, green and blue are the zones of the Contrast View (ASET-Style) lighting, nominally
+green 0 to 45, red 45 to 75 and blue 75 to 90 degrees. The lighting blends the two edges from
+43.4 to 46.6 and from 71.1 to 80.4 degrees (Pleochroma's own smoothing of the sharp limits), so
+the shares can differ slightly from a count with hard edges. Zone dark is leak (the main path
+leaves through the pavilion, or below the plane) plus lost (the spot has no such path, or more
+of its light is not followed to an exit than the path carries). Red, green, blue, leak and lost
+add up to 100 percent. Only leak corresponds to ASET leakage, and it is not the Windowing
+figure, which counts the spots that send half or more of their light out of the back.
 
 Contrast is Pleochroma's own measure, not an AGS or GIA figure (they describe contrast in words,
-not with a formula). Call `b` the Blue share of a spot (0 to 1, the share of its rays that leave
-in the blue zone). Then
+not with a formula). Call `l` the lightness of a spot: the CIE lightness L* of all the light the
+eye gets from it, the surface reflection included, divided by 100, with white as 1. Then
 
 ```
-Contrast = 100 x mean over neighbouring spot pairs of |b(spot) - b(neighbour)|
+Contrast = 100 x mean over neighboring spot pairs of |l(spot) - l(neighbor)|
 ```
 
-over the left-right and up-down neighbours that are both on the stone (328 pairs on a full
-disc; 0 when there is none). It is 0 for a stone with no blue, with all blue, or with one smooth
-blue patch, and high where the shadow is broken up finely. A high value means finely broken-up
-shadow, not a better grade. Blue next to Dark counts as an edge too; read Zone dark and
-Windowing beside it.
+over the left-right and up-down neighbors that are both on the stone (0 when there is none). It
+is 0 for an evenly bright or evenly dark face and 100 for a checkerboard of black and white
+spots. A higher value means a more finely broken pattern of bright and dark, not a better grade.
 
-`--aset-grid` (text report only; it is refused with `--json` and `--csv`) prints the Blue share
-of every spot in percent, so the figure can be recomputed by hand: 18 rows from the top of the
-view down, 18 columns from left to right, `.` for a spot off the stone, then a line giving the
-number of pairs and the Contrast that the printed shares add up to (the shares are printed with
-one decimal, so a hand sum agrees to about a tenth of a point).
+`--aset-grid` (text report only; it is refused with `--json` and `--csv`) prints the lightness of
+every spot in percent, so the figure can be recomputed by hand: 48 rows from the top of the view
+down, 48 columns from left to right, `.` for a spot off the stone, then a line giving the number
+of pairs and the Contrast of the grid. The values are printed with one decimal, so the mean
+difference of neighboring printed values agrees with Contrast to about a tenth of a point. With
+`--sky` the grid is that of the chosen sky.
 
 ```
-Blue-zone (ASET-style) share per spot, percent (18 x 18, as seen face-up; '.' = off the stone):
+Lightness per cell, percent (48 x 48, as seen face-up; '.' = off the stone):
      .     .     .     .     .   0.0  20.0 ...
 ...
 Contrast = 100 x mean |difference| over the 328 left-right and up-down pairs = 27.31
 ```
 
 `sweep` lists Contrast with its other figures (table, JSON key `contrast`); in its CSV the
-`contrast` column and the six zone columns (`aset_red_pct` and the others) follow `notes`.
+`contrast` column and the six zone columns (`aset_red_pct` and the others) follow `notes`, and
+`figure_model`, the number of the model the figures were computed with, is the last column.
 
 ASET is a registered trademark of the Gemological Institute of America, Inc. (GIA). Pleochroma is
 not affiliated with or endorsed by GIA or the American Gem Society.
@@ -352,9 +523,10 @@ not affiliated with or endorsed by GIA or the American Gem Society.
 reads (the manual's Chapter 31). They come from one stack of 13 poses on a 64 x 64 grid of points
 fixed to the stone: table up, then the stone rocked 2, 4 and 6 degrees about two axes, both ways.
 The face is split into thirds by distance from the center: `center`, `mid` and `rim`, plus the
-whole `face`. The pattern follows `--lighting`, which defaults to the grading tray; the app's
-Paths ratings always use the grading tray. It takes a few seconds. The figures depend on the grid, so
-compare them between designs on one grid. Without the flag the output is unchanged.
+whole `face`. The pattern, the windowing at small tilts and the region lightness are all
+measured under the grading tray whatever `--lighting` says, as the app's Paths ratings are.
+The figures depend on the grid, so compare them between designs on one grid. Without the flag
+the output is unchanged.
 
 With `--csv` the figures are appended as columns, after the figures that come first and before
 `tilt_range_deg`; `--json` adds them to `figures`; the text report prints them in blocks of
@@ -408,8 +580,9 @@ the CSV is still the RI table, so the pattern figures are in the text and JSON r
 - `--seed N` is the search seed (default 0): the same inputs give the same result.
 - `--candidates N` is how many ranked candidates to keep, 1 to 5 (default 3).
 - `--vary-anchored` turns pinned (scale-reference) tiers about their girdle edges too. It is
-  on by default when every tier is pinned, as in the tab.
-- Without `--lighting` the search scores under the grading tray (see above).
+  on by default when every tier is pinned, as in the tab. The table and the culet are never
+  turned; with it on, their depth can follow the meets. The girdle stays.
+- The search scores under the grading tray; there is no `--lighting`.
 - The Score column is 0 (worst) to 100 (best): higher is better. `--json` keeps `score` as the
   search's own loss (lower is better) in `start` and in every candidate, and adds
   `display_score`, `100 - score` clamped to 0 to 100, which is the number the table prints.
@@ -499,8 +672,8 @@ vanish.
   margin it had if that was less), and the crown follows. A material with a higher index
   needs no angle to move: the report lists no changed tier and the saved file differs in its
   material only. `--mode optimize` runs a search
-  around it (`--range`, `--budget`, `--seed`, `--preset`). Every option is refitted so the
-  table and culet keep their size. By default the search keeps the design's look: it only
+  around it (`--range`, `--budget`, `--seed`, `--preset`). The table and culet
+  heights move with the new angles, so that every facet keeps the corners it met. By default the search keeps the design's look: it only
   accepts stones in which every facet row keeps its share of the crown, pavilion or girdle
   within a fifth and the rows keep their order of steepness, and it scores every option with
   a penalty for drifting from the design's table size and crown-to-pavilion ratio. When the
@@ -512,7 +685,9 @@ vanish.
   then, it runs without the first limit and a note says so; `--no-keep-look` drops all of it.
   A changed look is named in the verdict's details either way (`verdict.look` of the JSON
   report is `kept` or `changed`, `search.look_start` tells whether the options come from the
-  second start and `search.look_fallback` whether the run without the limit was needed).
+  second start, `search.look_fallback` whether the run without the limit was needed and
+  `search.whole_start` whether they come from the second start at the whole change of the
+  critical angle, which a Shift that moves the pavilion only part of the way also tries).
   `--range DEG` is how far either side of each angle the search may move (above 0 and at
   most 45, default 6), `--budget N` its evaluations (default 300) and `--preset NAME` what it
   favours (default `balanced`, the names are those of `optimize`).
@@ -620,7 +795,7 @@ pleochroma-cli census --templates --targets sapphire --modes optimize --budget 1
   `score_after`), the pavilion angle in the design, the plan and the result (`pavilion_deg`,
   `pavilion_plan_deg`, `pavilion_after_deg`), and the look of a Valid row's result (`look_status`, `look_share_ratio`,
   `look_share_change`, `look_share_tier`, `look_order_swaps`, `look_order_inversion_deg`,
-  `look_shape`, `look_shape_ratio`, `look_options`, `look_options_kept`, `look_fallback`, `look_start`). `--timings` adds `t_capture_ms`, `t_projection_ms`, `t_solve_ms`,
+  `look_shape`, `look_shape_ratio`, `look_options`, `look_options_kept`, `look_fallback`, `look_start`, `whole_start`). `--timings` adds `t_capture_ms`, `t_projection_ms`, `t_solve_ms`,
   `t_validate_ms`, `t_fast_ms`, `t_full_ms`, `iterations` and `rejected`; they are the only
   columns that differ from run to run.
 - `reach_fallbacks_upper_bound` counts every tier whose inward reach could not be read, turned
@@ -652,7 +827,7 @@ pleochroma-cli census --templates --targets sapphire --modes optimize --budget 1
   that junction lies from the point where the original's three best-conditioned facets cross in
   the stone, and `probe_gate_row_ppm` the original junction's largest row there.
   `probe_min_edge_ppm` is the shortest edge of the design's network in that state.
-- `gemcad_version` and `mast_decimals` describe the schedule (five decimals for GemCad 4.x,
+- `gemcad_version` and `mast_decimals` describe the `.asc` text (five decimals for GemCad 4.x,
   eight for GemCad 5; empty for a `.psdd` file). `faces`, `valence` (`2E/V`) and `split_ratio`
   (`V/(F-2)`: 1 when every junction is a four-facet meet, 2 when every meet is split into
   three-facet ones) describe the captured network, and `max_slack_ppm` is how far the design
@@ -692,7 +867,9 @@ pleochroma-cli census --templates --targets sapphire --modes optimize --budget 1
   that the search ran again without the look gate (`look_fallback`, 1 or 0), and whether its
   options come from a second start, the largest part of the Shift change that keeps the look,
   because the stone it started from changes the look and it found none that keeps it
-  (`look_start`, 1 or 0). The search holds its results to the shares and the order; the Shift
+  (`look_start`, 1 or 0), and whether its options come from the second start at the whole
+  change of the critical angle, which a Shift that moves the pavilion only part of the way
+  also tries (`whole_start`, 1 or 0). The search holds its results to the shares and the order; the Shift
   result is only measured.
 - The CSV starts with `# census_version = 9` and ends with the percentile tables as `#` comment
   lines (nearest-rank 50th, 90th, 95th and 100th percentile of each excess over the rows whose
@@ -714,7 +891,7 @@ pleochroma-cli census --templates --targets sapphire --modes optimize --budget 1
 The desktop app collects still exports and tilt videos as render jobs (File > Render Jobs...).
 A job is a frozen description of one picture or one video, stored as a `*.job.json` file. These
 two commands render such a file with the **same engine the app runs**, so the result is the one
-the app would have made, and a remote worker is used through the app's own client. Unlike the
+the app would have made, and a coordinator is used through the app's own client. Unlike the
 other commands they write their pictures themselves.
 
 ```
@@ -732,16 +909,17 @@ ENGINE OPTIONS
   --contribute-local           with --transfer final: this computer renders a share too
 
 PICTURE OPTIONS
-  --material NAME              the job's stone in another built-in material, at the job's stone
+  --material NAME              the job's stone in another built-in material, at the job's girdle
                                width
-  --color-pattern NAME         the stone in a typical color pattern of its material
-                               (hexagonal-banding, watermelon, ...), not with --color-variant
+  --color-pattern NAME         the stone in a typical color pattern of its material; only its
+                               color changes (hexagonal-banding, watermelon, ...), not with
+                               --color-variant
   --color-variant KEY          the job's material in a built-in color variant (ruby.thai or thai),
-                               at the job's stone width
+                               at the job's girdle width
   --highlights whiten|keep-color
                                over-bright colors keep their hue and saturation and are dimmed
                                (keep-color, default) or turn paler (whiten); whiten with a
-                               remote worker needs --transfer full
+                               coordinator needs --transfer full
   --stone-shadow on|off        override the job's Stone Shadow (`render` and `tilt-video`); needs a
                                studio light with a backdrop
   --tray-reflection PERCENT    override the job's Tray Reflection (`render` and `tilt-video`), the
@@ -764,8 +942,8 @@ PICTURE OPTIONS
   zones makes it format 5, a turned HDR map format 6, an off-centre camera format 7 and a stone
   pose format 8). The map
   is computed at Final
-  quality before the first sample; the path cache (and beam tracing, in a `beam` build) cannot
-  serve a stone with the shadow, so it renders without them and a note says why.
+  quality before the first sample; the path cache cannot serve a stone with the shadow, so it
+  renders without it and a note says why.
 - `--tray-reflection PERCENT` sets the job's Tray Reflection: the surface's head-on reflectance
   `R0` in percent, from 0 (off) to 100 (a mirror), as on the app's slider; the job stores the
   fraction (`4` is stored as `0.04`). About 4 looks like black acrylic or glass on the Black
@@ -773,9 +951,8 @@ PICTURE OPTIONS
   value is above 0 (format 5 when the stone has color zones, format 6 with a turned HDR map,
   format 7 with an off-centre camera, format 8 with a stone pose),
   so an older reader refuses the file. It works together with the Stone
-  Shadow. The path cache and beam tracing (in a build with the `beam` feature) cannot serve it
-  ("Path cache off: the tray reflection needs paths the cache does not keep." and "Beam tracing
-  off: the tray reflection is traced without beams."), and with the Spectral GPU renderer, where
+  Shadow. The path cache cannot serve it ("Path cache off: the tray reflection needs paths the
+  cache does not keep."), and with the Spectral GPU renderer, where
   the graphics card cannot run it the stone is traced on the processor ("Tray reflection is
   traced on the CPU on this graphics card."); Ray-Traced GPU rendering always runs it. Without a studio
   light with a backdrop the message is "Tray reflection needs a studio light with a
@@ -787,36 +964,34 @@ PICTURE OPTIONS
   pose of `0,0,0` leaves the job as it was. Not for `tilt-video`. A value that is not two or three
   numbers is refused: "--stone-pose takes TILT,TURN or TILT,TURN,SPIN in degrees".
 - A run renders with exit collection, the estimator of the apps. `--path-cache`,
-  `--persist-cache` or any `--beam*` flag make that run render with the branching estimator,
-  which they need, with one note on standard error ("Estimator: branching for this run (the path
-  cache and beam tracing need it)."). A stone with concave cuts or a ground or rough surface
-  renders with branching on every engine. A remote worker renders with the estimator the run
+  `--persist-cache` make that run render with the branching estimator, which they need, with
+  one note on standard error ("Estimator: branching for this run (the path cache needs
+  it)."). A stone with concave cuts or a ground or rough surface
+  renders with branching on every engine. A coordinator renders with the estimator the run
   sends, so `--remote` is allowed with either. With exit collection, adaptive sampling has a
   default minimum of 64 samples per pixel (without `--min-spp`).
-- Under exit collection the job's own path cache (and its beams, in a `beam` build) is dropped
-  with the note "Path cache off: exit collection, the default estimator, does not use it." (and,
-  in a `beam` build, "Beam tracing off: exit collection, the default estimator, does not use
-  it.").
+- Under exit collection the job's own path cache is dropped with the note "Path cache off: exit
+  collection, the default estimator, does not use it.".
 - The estimator is part of the job's token. When the run's estimator differs from the one the
   job file records, the token changes, so a tilt video folder made with the other estimator is
   refused with a message that names the change: a folder made with exit collection is resumed by
-  a run without `--path-cache`, `--persist-cache` and the `--beam` flags, and `--restart` starts
-  either folder again.
+  a run without `--path-cache` and `--persist-cache`, and `--restart` starts either folder
+  again.
 - Format 5: the stone's color zones travel in the file. `render` and `tilt-video` use them
-  as written; `--material`, `--color-variant`, `--color-pattern` and
-  `--engine ray` (the Ray-Traced engine renders the base color) drop the file's zones, and the
-  job's format follows.
+  as written; `--material`, `--color-variant` and `--color-pattern` drop the file's zones, and
+  the job's format follows.
 - Format 6: the job is lit by a turned HDR map (the map's rotation, or its "Turns with the
   Camera" switch, is set); the orientation travels in the file and a reader that knows only
   format 5 refuses it. A job with an unturned map has no orientation key and keeps its format.
+- Format 10: a Ray-Traced job with color zones; older readers refuse it.
 
 - `--out` is for `render` only; `--out-dir` and `--restart` are for `tilt-video` only. Another
   command's flag is exit code 1 and names the command.
 - A job file of the other kind is exit code 1: run a still with `render` and a video with
   `tilt-video`.
-- The remote worker and the engines of this computer are machine settings, so they are not in
+- The coordinator and the engines of this computer are machine settings, so they are not in
   the job: give them with the flags. `--compute remote` and `--compute both` need `--remote`.
-- A tilt video queued with Compute "Remote only" (or run with `--compute remote`) traces nothing
+- A tilt video queued with Compute **Remote Only** (or run with `--compute remote`) traces nothing
   on this computer: it only receives and saves the frames and encodes the video. If the remote
   is missing or drops, the run stops with an error (exit code 5) rather than tracing locally;
   run it again and it continues from the frames already written.
@@ -826,18 +1001,14 @@ PICTURE OPTIONS
   A build with the `gpu` feature keeps the graphics card's compiled shaders in the `pleochroma`
   folder of your user cache folder (the folder the desktop app and the worker use), so only the
   first GPU render pays for compiling them; the cache only speeds up the start.
-- Beam tracing is retired and stays in the code as an optional build feature:
-  `cargo build -p pleochroma-cli --features beam` adds `--beam`, `--keep-beams` and the
-  `--beam-*` flags (see `render --help` of such a build). Without it those flags are unknown
-  words, and a job whose own beam setting asks for beams renders without them, with a note on
-  standard error.
 - Adaptive sampling is an optional build feature, off by default:
   `cargo build -p pleochroma-cli --features adaptive-sampling` adds `--adaptive`,
   `--target-noise`, `--min-spp`, `--noise-metric` and `--gpu-convergence` (see `render --help`
   of such a build). Without it those flags are unknown words (exit code 1), the help pages name
   none of them, and a job whose own `accel.adaptive` asks for it renders at the job's samples per
   pixel, with the note "Adaptive sampling off: this build has no adaptive sampling." on standard
-  error. The `beam` feature includes it.
+  error. Such a run can be shared with a coordinator whose build has the feature too
+  (`--compute both` or `remote`).
 - Relative paths in the job (the output, the HDR map) are taken against the folder of the job
   file. A still never overwrites a file: a taken name gets ` (2)`.
 - A video resumes by default. Frames that this job wrote to its folder are kept and only the
@@ -852,12 +1023,12 @@ PICTURE OPTIONS
 - **Exit codes.** 0 done; 1 the command line is wrong; 2 the job file cannot be used (not a job
   file, a newer format, invalid values, an HDR map that is missing or changed, a frame folder
   that belongs to another job); 3 a file could not be read or written; 5 the render failed or
-  was stopped (no reachable remote worker, a remote failure, a frame failure).
+  was stopped (no reachable coordinator, a remote failure, a frame failure).
 - **Scripts.** The app's Render Jobs window exports the unfinished jobs as `run-render-jobs.ps1`
   and `run-render-jobs.sh` beside a `jobs` folder of job files. The scripts call
-  `pleochroma-cli render` and `pleochroma-cli tilt-video` once per job, with `--local`,
-  `--remote` and `--cert-dir` set from variables at the top of the script. Set `PLEOCHROMA_CLI`
-  to the program's full path when it is not on the `PATH`.
+  `pleochroma-cli render` and `pleochroma-cli tilt-video` once per job, with `--local` and
+  `--compute`, and with `--remote` and `--cert-dir` when a coordinator is set at the top of the
+  script. Set `PLEOCHROMA_CLI` to the program's full path when it is not on the `PATH`.
 
 The binary links the desktop app's library, so it is larger than the other commands need, but
 it never opens a window.
@@ -883,20 +1054,15 @@ it never opens a window.
 - `solve --out`, `export` and `metrics` refuse a design that does not close (exit code 2).
   `validate` instead reports a design that does not solve as a Problem (exit code 4).
 - `--vary-anchored` is switched on automatically when every tier is pinned, as in the tab.
-- `.asc` is written from the editor's export schedule with the formats writer, so it has the
+- `.asc` is written from the editor's export, with the formats writer, so it has the
   CRLF line ends the desktop's Export writes, and the cutting-sheet HTML by the shared document
   builder. The desktop's Export additionally stamps library-entry footnotes, which a headless
   run has no entry for.
 - `sweep --csv` writes the editor's CSV, with its CRLF line ends.
-- `.gcs` export is experimental, as in the editor. It follows the published Gem Cut Studio 1.1
-  file description (manual pp. 58-61) and the files Gem Cut Studio writes, and this program
-  reads it back to the same tiers, angles, names and index positions (the tests write and read
-  back every time); it has not been opened in Gem Cut Studio itself. The one open question is
-  a design whose facet positions are not mirrored about index 0 (a design with no mirror
-  symmetry, or a chiral one): the side rule of the file puts a crown facet and a pavilion facet
-  of the same index at mirrored positions, where GemCAD's own files put them at the same
-  position, and only Gem Cut Studio can say which it expects. Check such a file there before
-  relying on it.
+- `.gcs` is written from the same cutting instructions as `.asc`, to the published Gem Cut Studio
+  1.1 file description (manual pp. 58-61). The tests read a written file back to the same tiers,
+  angles, names and index positions. Frosted tiers and facets are kept; a concave tier is written
+  as footnotes only, because the format has no record for it.
 
 ## Library use
 
@@ -909,6 +1075,10 @@ A command line with several designs is one `Outcome` too: the reports together, 
 designs that worked, and the first failure's exit code. `census` takes its designs itself
 (`--templates`, `--fixtures`, files, `--db`), so it is not a batch; it streams one progress line
 per design to standard error through `dispatch_streaming`.
+
+## Licenses
+
+`pleochroma-cli --licenses` prints the license of this program and the SIL Open Font License of the Noto Sans font that draws the text in pictures; the font license is also the file `crates/pleochroma-text/fonts/OFL.txt`.
 
 ## Tests
 
@@ -924,5 +1094,3 @@ The adaptive sampling tests compile only with `--features adaptive-sampling` (th
 with `--all-features`); a build without it has its own tests for the unknown flags, the help
 pages and the note.
 
-The beam tests compile only with `RUSTFLAGS="--cfg beam_tests"` and `--features beam` (not even
-`--all-features` runs them); run them on request with `bash scripts/run_beam_tests.sh` (step 06).

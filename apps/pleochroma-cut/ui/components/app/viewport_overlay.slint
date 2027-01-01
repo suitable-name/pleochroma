@@ -5,8 +5,8 @@ import { ViewportModel } from "../../models/viewport.slint";
 import { EmptyState } from "../empty_state.slint";
 import { TouchButton } from "../touch_button.slint";
 
-// Everything `app.slint` draws over the design viewport, in both the wide
-// and the narrow layout -- one component so the two copies cannot drift apart.
+// The cards over the design viewport. The picture (`SolidViewportView`) mounts them, once, and
+// hands them its toolbar's height.
 //
 // - No design installed yet (`EditorModel.has_design` is still `false` and the picture's owner is
 //   the placeholder, `ViewportModel.view_owner` 0: only the startup placeholder exists): the
@@ -18,32 +18,44 @@ import { TouchButton } from "../touch_button.slint";
 //   viewport instead, so the preform render stays visible and the next step is one
 //   click away. The tier table carries its own matching "No tiers yet" line.
 //
-// The hint is positioned with explicit `x`/`y`, so none of its layout constraints
+// Both are positioned with explicit `x`/`y`, so none of their layout constraints
 // reach the viewport's own cell (see `app.slint`'s "Sizing notes", rule 1).
 export component EditorViewportOverlay inherits Rectangle {
-    in property <[string]> recent_native_files: [];
     callback open_recent(string);
 
-    // The viewport toolbar's rows (`SolidViewportToolbar.top_height`: 92px in two rows, 136px in
-    // three below 600px of width) plus a 12px gap. The card grid and the "no tiers yet" callout
-    // start below them, so the toolbar stays visible and never sits under either.
-    property <length> toolbar_inset: (root.width < 600px ? 136px : 92px) + 12px;
+    // The height of the viewport toolbar's rows (`SolidViewportToolbar.top_height`).
+    in property <length> toolbar_height;
+    // The rows plus a 12px gap. The card grid and the "no tiers yet" callout start below them,
+    // so the toolbar stays visible and never sits under either.
+    property <length> toolbar_inset: root.toolbar_height + 12px;
+    in property <length> callout_clearance;
+    in property <length> bottom_row_top: root.height;
+    // Leave room for any figures, banner and manipulation hint above this callout.
+    property <length> hint_top: max(root.toolbar_inset + 40px, root.callout_clearance);
+    // The gestures card of the mouse button (`SolidViewportToolbar`): its right edge, 0 while it is
+    // closed, and its top edge.
+    in property <length> gestures_right: 0px;
+    in property <length> gestures_top: 0px;
+    // In a small view the card reaches the hint's place (at most 420px in the middle, 36px high).
+    // The hint waits then; the tier table says the same.
+    property <bool> hint_waits: root.gestures_right + 8px > (root.width - min(root.width - 32px, 420px)) / 2
+        && root.gestures_top < root.hint_top + 44px;
 
-    if EditorModel.enabled && !EditorModel.has_design && ViewportModel.view_owner == 0: EmptyState {
+    if EditorModel.enabled && !EditorModel.has_design && ViewportModel.view_owner == 0: start_cards := EmptyState {
         x: 0px;
         y: root.toolbar_inset;
         width: 100%;
         height: max(0px, root.height - root.toolbar_inset);
-        recent_native_files: root.recent_native_files;
         open_recent(path) => { root.open_recent(path); }
     }
 
-    if EditorModel.enabled && EditorModel.has_design && EditorModel.tiers.length == 0 && ViewportModel.view_owner != 2 && ViewportModel.view_owner != 3: Rectangle {
+    if EditorModel.enabled && EditorModel.has_design && EditorModel.tiers.length == 0 && ViewportModel.view_owner != 2 && ViewportModel.view_owner != 3 && !root.hint_waits: no_tiers := Rectangle {
         x: (root.width - self.width) / 2;
-        // Starts below the toolbar's pill rows, so it never covers them, and below the folded
-        // figures card (Bril./Wind./Ext., about 36px under the pills' 8px gap).
-        y: root.toolbar_inset + 40px;
-        width: min(root.width - 32px, hint_row.preferred-width);
+        y: root.hint_top;
+        // The tier table still gives this advice when the viewport has no room above its controls.
+        visible: self.y + self.height + 4px <= root.bottom_row_top;
+        // Never wider than the 420 px `hint_waits` counts on; a wider font elides the sentence.
+        width: min(root.width - 32px, hint_row.preferred-width, 420px);
         height: hint_row.preferred-height;
         background: Theme.popup-surface;
         border-radius: Theme.radius-md;
@@ -84,17 +96,14 @@ export component EditorViewportOverlay inherits Rectangle {
                 }
                 // Same Add-mode entry the tier table's own "+ Add Tier" button uses. This card
                 // sits in the 3D view: in the short one-pane layout the Tier form is in the
-                // other pane, which `show_tier_form` brings up.
+                // other pane, which `begin_new_tier` brings up.
                 add_touch := TouchButton {
                     enabled: GuideModel.allows_tier_form();
                     label: "Add Tier";
                     hint: GuideModel.allows_tier_form()
                         ? "Open the Tier tab to write the first tier: the girdle."
                         : GuideModel.locked_hint;
-                    clicked => {
-                        EditorModel.selected_tier_index = -1;
-                        EditorModel.show_tier_form();
-                    }
+                    clicked => { EditorModel.begin_new_tier(false); }
                 }
             }
         }

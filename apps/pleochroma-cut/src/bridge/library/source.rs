@@ -8,20 +8,16 @@
 //! synchronous, already-open `rusqlite::Connection`; a remote call is a blocking
 //! network round trip that must never run on the UI thread), so a closed enum fits.
 //!
-//! # Local stays synchronous and unchanged; remote is always backgrounded
+//! # Where the calls run
 //!
-//! [`LibrarySource::Local`] is a thin marker: callers call
-//! `pleochroma_vault::db::sqlite::Database` directly, synchronously.
+//! [`LibrarySource::Local`] is a thin marker: the local library is asked through
+//! `pleochroma_vault::db::sqlite::Database`.
 //!
-//! [`LibrarySource::Remote`] calls are network I/O and must run off the UI thread.
-//! [`spawn_library_request`] is the one place that does this: it runs the blocking
-//! request on its own `thread::spawn` worker and marshals the result back to the Slint
-//! event loop via `Weak::upgrade_in_event_loop`. Every UI entry point that can switch
-//! to a remote source goes through this, never a direct blocking call from a callback.
+//! [`LibrarySource::Remote`] calls are network I/O and run off the UI thread: the list, its
+//! filter options and the other browse requests go through `gui::library::remote::ask_remote`,
+//! a design's record through the detail loader.
 
-use crate::{bridge::library::client as library_client, settings::WorkerSettings};
-use pleochroma_net::library::{LibraryRequest, LibraryResponse};
-use slint::{ComponentHandle, Weak};
+use crate::settings::WorkerSettings;
 
 /// Where the viewer's library UI is currently reading designs from.
 ///
@@ -70,85 +66,9 @@ impl LibrarySource {
     }
 }
 
-/// Runs one [`LibraryRequest`] against `worker` on a background thread and delivers the
-/// result to `on_done` on the Slint event loop. Remote calls never block a UI callback.
-pub fn spawn_library_request<T, F>(
-    ui_weak: Weak<T>,
-    worker: WorkerSettings,
-    req: LibraryRequest,
-    on_done: F,
-) where
-    T: ComponentHandle + 'static,
-    F: FnOnce(&T, Result<LibraryResponse, library_client::LibraryClientError>) + Send + 'static,
-{
-    spawn_library_request_prepared(
-        ui_weak,
-        worker,
-        req,
-        |_| (),
-        move |ui, result, ()| on_done(ui, result),
-    );
-}
-
-/// [`spawn_library_request`] with a `prepare` stage: `prepare` runs on the request thread
-/// right after the reply arrives, borrowing it, and its product is handed to `on_done`
-/// beside the reply on the Slint event loop.
-///
-/// For work derived from the reply that does not need the UI (geometry reconstruction,
-/// parsing), so the event-loop callback only applies results instead of computing them.
-/// It adds no thread and no queue: the same one thread per request runs `prepare`.
-/// `on_done` still runs after `prepare`, so a staleness guard in `on_done` is checked
-/// after the prepared work, never before it.
-pub fn spawn_library_request_prepared<T, P, Prep, Done>(
-    ui_weak: Weak<T>,
-    worker: WorkerSettings,
-    req: LibraryRequest,
-    prepare: Prep,
-    on_done: Done,
-) where
-    T: ComponentHandle + 'static,
-    P: Send + 'static,
-    Prep:
-        FnOnce(&Result<LibraryResponse, library_client::LibraryClientError>) -> P + Send + 'static,
-    Done:
-        FnOnce(&T, Result<LibraryResponse, library_client::LibraryClientError>, P) + Send + 'static,
-{
-    std::thread::spawn(move || {
-        let (result, prepared) = run_request(|| library_client::request(&worker, &req), prepare);
-        let _ = ui_weak.upgrade_in_event_loop(move |ui| on_done(&ui, result, prepared));
-    });
-}
-
-/// Runs `request`, then `prepare` over its result: the ordering
-/// [`spawn_library_request_prepared`] gives its request thread, with no network or UI in
-/// it so it can be tested directly.
-fn run_request<R, P>(request: impl FnOnce() -> R, prepare: impl FnOnce(&R) -> P) -> (R, P) {
-    let result = request();
-    let prepared = prepare(&result);
-    (result, prepared)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prepare_runs_after_the_request_and_sees_its_reply() {
-        let log = std::cell::RefCell::new(Vec::new());
-        let (reply, prepared) = run_request(
-            || {
-                log.borrow_mut().push("request");
-                41
-            },
-            |reply: &i32| {
-                log.borrow_mut().push("prepare");
-                reply + 1
-            },
-        );
-        assert_eq!(reply, 41);
-        assert_eq!(prepared, 42, "prepare saw the reply the request returned");
-        assert_eq!(*log.borrow(), ["request", "prepare"]);
-    }
 
     #[test]
     fn default_source_is_local() {

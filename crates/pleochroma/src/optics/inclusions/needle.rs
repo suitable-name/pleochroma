@@ -50,13 +50,12 @@ pub fn needle_s_density(xi: f32, s: f32, beta: f32) -> f32 {
 
 /// The wrapped Cauchy density in the azimuth `phi` (radians, `0` forward), given `cos(phi)`.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-)]
 pub fn wrapped_cauchy_density(cos_phi: f32, rho: f32) -> f32 {
     let rho = rho.clamp(0.0, MAX_RHO);
-    (1.0 - rho * rho) / (2.0 * PI * (1.0 + rho * rho - 2.0 * rho * cos_phi))
+    // Named intermediates keep the operation order of the WGSL twin and the pinned goldens.
+    let rho_sq = rho * rho;
+    let cross = 2.0 * rho * cos_phi;
+    (1.0 - rho_sq) / (2.0 * PI * (1.0 + rho_sq - cross))
 }
 
 /// The unit vector `u` the azimuth is measured from: the component of `w_i` perpendicular to
@@ -75,31 +74,28 @@ fn azimuth_origin(w_i: Vec3, t: Vec3) -> Vec3 {
 /// direction `w_i` (both unit), from two uniform `[0, 1)` randoms: `u1` picks `s` and `u2` the
 /// azimuth.
 #[must_use]
-#[expect(
-    clippy::many_single_char_names,
-    reason = "s, a, u, v, t are the names of the needle-cone sampling derivation"
-)]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-)]
-pub fn needle_sample(w_i: Vec3, t: Vec3, beta: f32, rho: f32, u1: f32, u2: f32) -> Vec3 {
-    let xi = w_i.dot(t).clamp(-1.0, 1.0);
-    let s = if beta <= 0.0 {
+pub fn needle_sample(w_i: Vec3, axis: Vec3, beta: f32, rho: f32, u1: f32, u2: f32) -> Vec3 {
+    // `tilt` is the cosine to the needle axis; `origin` and `side` span the azimuth plane.
+    // Named intermediates keep the operation order of the WGSL twin and the pinned goldens.
+    let xi = w_i.dot(axis).clamp(-1.0, 1.0);
+    let tilt = if beta <= 0.0 {
         xi
     } else {
         let (mass, lo) = truncation(xi, beta);
-        let v = (lo + u1 * mass).clamp(1e-7, 1.0 - 1.2e-7);
-        (xi + beta * (v / (1.0 - v)).ln()).clamp(-1.0, 1.0)
+        let spread = u1 * mass;
+        let logistic = (lo + spread).clamp(1e-7, 1.0 - 1.2e-7);
+        let shift = beta * (logistic / (1.0 - logistic)).ln();
+        (xi + shift).clamp(-1.0, 1.0)
     };
     let rho = rho.clamp(0.0, MAX_RHO);
-    let a = (1.0 - rho) / (1.0 + rho);
-    let phi = 2.0 * (a * (PI * (u2.clamp(1e-6, 1.0 - 1e-6) - 0.5)).tan()).atan();
-    let u = azimuth_origin(w_i, t);
-    let v = t.cross(u);
+    let scale = (1.0 - rho) / (1.0 + rho);
+    let phi = 2.0 * (scale * (PI * (u2.clamp(1e-6, 1.0 - 1e-6) - 0.5)).tan()).atan();
+    let origin = azimuth_origin(w_i, axis);
+    let side = axis.cross(origin);
     let (sin_phi, cos_phi) = phi.sin_cos();
-    let radial = (1.0 - s * s).max(0.0).sqrt();
-    (t * s + (u * cos_phi + v * sin_phi) * radial).normalize_or_zero()
+    let tilt_sq = tilt * tilt;
+    let radial = (1.0 - tilt_sq).max(0.0).sqrt();
+    (axis * tilt + (origin * cos_phi + side * sin_phi) * radial).normalize_or_zero()
 }
 
 /// The density, per steradian, with which [`needle_sample`] returns `w_o`.

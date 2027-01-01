@@ -1,6 +1,6 @@
 [package]
 name = "pleochroma-ai"
-version = "0.12.4"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Suitable-Name"]
@@ -11,6 +11,9 @@ description = "Reinforcement learning environments, neural policy models, and in
 [features]
 default = []
 cuda = ["burn/cuda", "dep:cudarc"]
+
+[lints]
+workspace = true
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -32,9 +35,10 @@ pleochroma-cut-core = { path = "../pleochroma-cut-core" }
 pleochroma-editor = { path = "../pleochroma-editor" }
 glam = "=0.34.1"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = "1.0.151"
+serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
 rayon = "1.12.0"
-burn = { version = "0.22.0", features = ["autodiff", "flex", "wgpu"] }
+# Both standalone lockfiles use this Burn release; see the trainer's numerical drift check.
+burn = { version = "=0.22.1", features = ["autodiff", "flex", "wgpu"] }
 cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "fallback-dynamic-loading", "cuda-version-from-build-system", "fallback-latest"] }
 
 [dev-dependencies]
@@ -44,6 +48,10 @@ pleochroma-cut-core = { path = "../pleochroma-cut-core", features = ["test-fixtu
 
 [[bench]]
 name = "env_step"
+harness = false
+
+[[bench]]
+name = "observation_packing"
 harness = false
 
 # The optical-throughput probe drives native CUDA services, so it must not be built by

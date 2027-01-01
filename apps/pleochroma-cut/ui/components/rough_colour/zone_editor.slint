@@ -1,0 +1,113 @@
+import { Theme } from "../../theme.slint";
+import { RoughPill, RoughField } from "../rough_planner/fields.slint";
+import { SelectRow } from "../select_row.slint";
+import { FollowField } from "../follow_controls.slint";
+import { StepTitle, Note } from "parts.slint";
+import { ZoneListRow, ParamEditRow } from "types.slint";
+
+// The zones of the Fit step: the list, the shapes to add, the numbers of the selected zone, the
+// softness of the boundaries and the rounds of a refinement.
+export component ZoneEditor inherits VerticalLayout {
+    in property <[ZoneListRow]> zone_rows;
+    in property <[ParamEditRow]> param_rows;
+    in property <[string]> shape_names;
+    in property <string> iterations_hint;
+    in property <bool> busy;
+    in-out property <string> softness_text;
+    in-out property <string> iterations_text;
+
+    callback select_zone(int);
+    callback remove_zone(int);
+    callback undo_zone_edit();
+    callback add_zone(int);
+    // What a parameter box holds, on every key.
+    callback param_edited(int, string);
+    // Enter in a number field, or the field was left.
+    callback typed_committed();
+    callback toggle_lock(int);
+
+    property <string> busy_reason: "A step is running. Wait for it or press Cancel.";
+
+    spacing: 6px;
+
+    StepTitle { text: "ZONES"; }
+    // Choosing a zone changes nothing a step reads, so the rows stay on while one runs.
+    for zone[i] in root.zone_rows: HorizontalLayout {
+        spacing: 6px;
+        SelectRow {
+            title: zone.title;
+            detail: zone.summary;
+            hint: i == 0 ? "The color everywhere outside the zones. It has no numbers." : "Edit this zone's numbers.";
+            selected: zone.selected;
+            picked => { root.select_zone(i); }
+        }
+        if i > 0: VerticalLayout {
+            alignment: center;
+            RoughPill { text: "Remove"; hint: "Take this zone out."; enabled: !root.busy; reason: root.busy_reason; clicked => { root.remove_zone(i); } }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        RoughPill {
+            text: "Undo Zone Edit";
+            hint: "Take back the last change to the zones. Dragging a handle in the rough view counts as one change.";
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => { root.undo_zone_edit(); }
+        }
+        Note { text: "Drag the handles of the selected zone in the Rough Planner's 3D view."; }
+    }
+    Note { text: "Add a Zone:"; }
+    HorizontalLayout {
+        spacing: 4px;
+        for name[k] in root.shape_names: rough-pill-shape := RoughPill {
+            text: name;
+            hint: "Add a " + name + " zone in the middle of the rough, then edit it below.";
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => { root.add_zone(k); }
+        }
+    }
+    for param[r] in root.param_rows: HorizontalLayout {
+        spacing: 6px;
+        Text { width: 110px; text: param.name; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; }
+        FollowField {
+            width: 90px;
+            value: param.value;
+            label: param.name;
+            hint: param.hint + " Press Enter, or leave the field, to apply it.";
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            edited(t) => { root.param_edited(r, t); }
+            committed(t) => { root.typed_committed(); }
+        }
+        rough-pill-locked := RoughPill {
+            text: param.locked ? "Locked" : "Lock";
+            hint: "A locked parameter stays where it is when the geometry is refined.";
+            choice: true;
+            active: param.locked;
+            enabled: !root.busy;
+            reason: root.busy_reason;
+            clicked => { root.toggle_lock(r); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        RoughField {
+            label: "Softness (mm)";
+            hint: "The width of the blend across every zone boundary. 0 is a sharp boundary.";
+            editable: !root.busy;
+            reason: root.busy_reason;
+            value <=> root.softness_text;
+            committed => { root.typed_committed(); }
+        }
+        RoughField {
+            label: "Refinement Iterations";
+            hint: root.iterations_hint;
+            editable: !root.busy;
+            reason: root.busy_reason;
+            value <=> root.iterations_text;
+            committed => { root.typed_committed(); }
+        }
+    }
+}

@@ -131,6 +131,7 @@ mod tests {
         assert_eq!(orientation_sentence(&a), orientation_sentence(&b));
     }
 
+    /// A biaxial stone's axis is the gamma direction, not the c axis.
     #[test]
     fn a_biaxial_stones_axis_is_the_gamma_direction_not_the_c_axis() {
         let turned = CrystalOrientation::from_angles(40.0, 120.0, Some(37.0));
@@ -161,6 +162,7 @@ mod tests {
         assert!(indexed.contains("toward azimuth 120\u{b0} (index 32)."));
     }
 
+    /// An azimuth from 359.5 and a turn from 179.5 are said as 0, never "360" or "180".
     #[test]
     fn an_angle_that_rounds_up_to_a_full_turn_is_said_as_zero() {
         let almost = CrystalOrientation::from_angles(40.0, 359.6, Some(179.7));
@@ -168,5 +170,9 @@ mod tests {
         assert!(text.contains("toward azimuth 0\u{b0}."), "{text}");
         assert!(text.contains("turned 0\u{b0} about it."), "{text}");
         assert!(!text.contains("360") && !text.contains("180"), "{text}");
+        assert_eq!(whole_degrees(359.5, 360.0), 0.0);
+        assert_eq!(whole_degrees(179.5, 180.0), 0.0);
+        assert_eq!(whole_degrees(359.4, 360.0), 359.0);
+        assert_eq!(whole_degrees(179.4, 180.0), 179.0);
     }
 }

@@ -1,0 +1,590 @@
+// Render jobs: the pictures queued in this browser, the window that lists them with its queue
+// controls and row menu, and the header's chip. Filled and driven by `src/render/jobs.rs`.
+import { Button, CheckBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { JobEditPage } from "still_job_edit.slint";
+
+// One job of the list (`pleochroma_render_jobs::rows::RowView`).
+export struct StillJobRow {
+    id: int,
+    label: string,
+    kind: string,
+    state: string,
+    summary: string,
+    // 0 to 1, or -1 for no bar.
+    progress: float,
+    progress-text: string,
+    error: string,
+    // The row's one big button: 0 none, 1 Pause, 2 Resume, 4 Restart.
+    primary: int,
+    show-cancel: bool,
+    can-run-next: bool,
+    can-move-up: bool,
+    can-move-down: bool,
+    can-restart: bool,
+    can-cancel: bool,
+    can-delete: bool,
+    can-duplicate: bool,
+    can-copy: bool,
+    can-edit: bool,
+    can-load-view: bool,
+}
+
+export struct StillMaterialChoice {
+    name: string,
+    chosen: bool,
+}
+
+export global StillJobsModel {
+    in-out property <bool> open: false;
+    in property <[StillJobRow]> rows;
+    // Raised when a row swaps one of its buttons for another.
+    in-out property <int> keys-pulse;
+    // The job whose row button has the keyboard, or -1. The dialog leaves the keys with it.
+    in-out property <int> held-job: -1;
+    // "1 running · 2 waiting".
+    in property <string> queue-status;
+    // Another tab renders the queue, or the list could not be read; "" otherwise.
+    in property <string> notice;
+    in property <bool> queue-running;
+    in property <bool> can-start;
+    in property <bool> job-running;
+    in property <bool> stop-after;
+    in property <bool> can-clear;
+    in property <bool> chip-visible;
+    in property <string> chip-text;
+    // 0 to 1 while a job renders, else -1.
+    in property <float> chip-progress: -1;
+
+    // The row menu: 0 closed, 1 actions, 2 Edit... (`StillEditModel`), 3 Copy to Materials,
+    // 4 "Render this job again?". It acts on the job it was opened on, whatever the list does
+    // meanwhile.
+    in-out property <int> menu-mode: 0;
+    in-out property <StillJobRow> menu-row;
+    in property <[StillMaterialChoice]> materials;
+    in property <int> chosen-materials;
+
+    callback add-to-queue();
+    callback open-window();
+    callback close-window();
+    callback start-queue();
+    callback pause-queue();
+    callback toggle-stop-after();
+    callback clear-finished();
+    // (job id, command): 0 pause, 1 resume, 2 restart, 3 cancel, 4 delete, 5 run next,
+    // 6 move up, 7 move down.
+    callback command(int, int);
+    callback open-menu(int);
+    callback close-menu();
+    callback duplicate();
+    callback open-edit();
+    callback open-copy();
+    callback toggle-material(int);
+    callback apply-copies();
+    callback update-from-view();
+    callback load-view();
+    // Answers "Render this job again?" with yes.
+    callback confirm-render-again();
+}
+
+// A button with the guided lesson's outline around it.
+component Outlined inherits Rectangle {
+    in property <bool> on: false;
+    border-width: root.on ? 2px : 0px;
+    border-color: Theme.accent-cyan;
+    border-radius: Theme.radius-sm;
+    HorizontalLayout {
+        padding: 2px;
+        @children
+    }
+}
+
+// The header's chip: what the queue is doing; opens the list.
+export component JobsChip inherits Rectangle {
+    min-width: label.preferred-width + 20px;
+    height: 26px;
+    accessible-role: button;
+    accessible-label: StillJobsModel.chip-text;
+    accessible-description: press.said;
+    accessible-action-default => { StillJobsModel.open-window(); }
+    border-radius: Theme.radius-sm;
+    background: press.has_hover ? Theme.bg-elevated : Theme.bg-input;
+    border-width: press.held || GuideModel.highlight-target == "render_jobs_chip" ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (GuideModel.highlight-target == "render_jobs_chip" || StillJobsModel.chip-progress >= 0
+        ? Theme.accent-cyan : Theme.border-subtle);
+    label := Text {
+        text: StillJobsModel.chip-text;
+        font-size: 11px;
+        font-weight: 500;
+        color: StillJobsModel.chip-progress >= 0 ? Theme.accent-cyan : Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if StillJobsModel.chip-progress >= 0: Rectangle {
+        x: 0;
+        y: parent.height - self.height;
+        height: 2px;
+        width: parent.width * Math.max(0, Math.min(1, StillJobsModel.chip-progress));
+        background: Theme.accent-cyan;
+    }
+    press := KitPress {
+        hint: "Show the still render jobs.";
+        pressed => { StillJobsModel.open-window(); }
+    }
+}
+
+component JobRow inherits Rectangle {
+    in property <StillJobRow> job;
+    // Pause, Resume, Restart and Cancel take each other's place: the button that comes takes the
+    // keyboard when the one that went held it. With none coming, the dialog takes it back.
+    property <bool> primary-held;
+    property <bool> cancel-held;
+    property <int> primary-shown: root.job.primary;
+    property <bool> cancel-shown: root.job.show-cancel;
+    property <bool> has-primary: root.job.primary == 1 || root.job.primary == 2 || root.job.primary == 4;
+    property <bool> any-held: root.primary-held || root.cancel-held;
+    changed any-held => {
+        if self.any-held {
+            StillJobsModel.held-job = root.job.id;
+        } else if StillJobsModel.held-job == root.job.id {
+            StillJobsModel.held-job = -1;
+        }
+    }
+    changed primary-shown => {
+        if self.primary-held && !self.has-primary {
+            self.primary-held = false;
+            StillJobsModel.keys-pulse += 1;
+        }
+    }
+    changed cancel-shown => {
+        if !self.cancel-shown && self.cancel-held && !self.has-primary {
+            self.cancel-held = false;
+            StillJobsModel.keys-pulse += 1;
+        }
+    }
+
+    background: Theme.bg-input;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    accessible-role: list-item;
+    accessible-label: "Job " + root.job.id + ": " + root.job.label + ", " + root.job.state + ". "
+        + root.job.progress-text + " " + root.job.error;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "" + root.job.id;
+                font-size: 11px;
+                color: Theme.text-muted;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.job.label;
+                overflow: elide;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: root.job.state;
+                font-size: 11px;
+                color: Theme.accent-cyan;
+            }
+        }
+        if root.job.summary != "": Text {
+            text: root.job.kind + " \u{b7} " + root.job.summary;
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+        if root.job.progress >= 0: Rectangle {
+            height: 6px;
+            background: Theme.bg-card;
+            border-radius: 3px;
+            clip: true;
+            Rectangle {
+                x: 0;
+                width: parent.width * Math.max(0, Math.min(1, root.job.progress));
+                background: Theme.accent-cyan;
+                border-radius: 3px;
+            }
+        }
+        if root.job.progress-text != "": Text {
+            text: root.job.progress-text;
+            font-size: 11px;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+        if root.job.error != "": Text {
+            text: root.job.error;
+            font-size: 11px;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: end;
+            if root.job.primary == 1: Button {
+                text: "Pause";
+                accessible-label: "Pause job " + root.job.id;
+                clicked => { StillJobsModel.command(root.job.id, 0); }
+                init => {
+                    if root.primary-held || (root.cancel-held && !root.job.show-cancel) {
+                        root.cancel-held = false;
+                        self.focus();
+                        // A focus taken during creation runs no change handler.
+                        root.primary-held = true;
+                    }
+                }
+                changed has-focus => { root.primary-held = self.has-focus; }
+            }
+            if root.job.primary == 2: Outlined {
+                on: GuideModel.highlight-target == "job_resume_button";
+                Button {
+                    text: "Resume";
+                    accessible-label: "Resume job " + root.job.id;
+                    clicked => { StillJobsModel.command(root.job.id, 1); }
+                    init => {
+                        if root.primary-held || (root.cancel-held && !root.job.show-cancel) {
+                            root.cancel-held = false;
+                            self.focus();
+                            root.primary-held = true;
+                        }
+                    }
+                    changed has-focus => { root.primary-held = self.has-focus; }
+                }
+            }
+            if root.job.primary == 4: Button {
+                text: "Restart";
+                accessible-label: "Restart job " + root.job.id;
+                clicked => { StillJobsModel.command(root.job.id, 2); }
+                init => {
+                    if root.primary-held || (root.cancel-held && !root.job.show-cancel) {
+                        root.cancel-held = false;
+                        self.focus();
+                        // A focus taken during creation runs no change handler.
+                        root.primary-held = true;
+                    }
+                }
+                changed has-focus => { root.primary-held = self.has-focus; }
+            }
+            if root.job.show-cancel: Button {
+                text: "Cancel";
+                accessible-label: "Cancel job " + root.job.id;
+                clicked => { StillJobsModel.command(root.job.id, 3); }
+                changed has-focus => { root.cancel-held = self.has-focus; }
+            }
+            Button {
+                text: "...";
+                accessible-label: "More actions for job " + root.job.id;
+                clicked => { StillJobsModel.open-menu(root.job.id); }
+            }
+        }
+    }
+}
+
+// The row menu and its sub-pages, over the list.
+component JobMenu inherits Rectangle {
+    background: Theme.overlay-backdrop;
+    TouchArea {
+        clicked => { StillJobsModel.close-menu(); }
+    }
+
+    Rectangle {
+        width: min(280px, root.width - 16px);
+        height: min(content.preferred-height, root.height - 16px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.bg-card;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-medium;
+        TouchArea { }
+
+        // The page of a small window scrolls.
+        ScrollView {
+        content-width: self.visible-width;
+        content := VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+
+            Text {
+                text: StillJobsModel.menu-mode == 4 ? "Render this job again?" : StillJobsModel.menu-row.label;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+
+            if StillJobsModel.menu-mode == 1: VerticalLayout {
+                spacing: 4px;
+                Button {
+                    text: "Run Next";
+                    accessible-label: "Run job " + StillJobsModel.menu-row.id + " next";
+                    enabled: StillJobsModel.menu-row.can-run-next;
+                    clicked => { StillJobsModel.command(StillJobsModel.menu-row.id, 5); }
+                }
+                Button {
+                    text: "Move Up";
+                    accessible-label: "Move job " + StillJobsModel.menu-row.id + " up";
+                    enabled: StillJobsModel.menu-row.can-move-up;
+                    clicked => { StillJobsModel.command(StillJobsModel.menu-row.id, 6); }
+                }
+                Button {
+                    text: "Move Down";
+                    accessible-label: "Move job " + StillJobsModel.menu-row.id + " down";
+                    enabled: StillJobsModel.menu-row.can-move-down;
+                    clicked => { StillJobsModel.command(StillJobsModel.menu-row.id, 7); }
+                }
+                Button {
+                    text: "Duplicate";
+                    accessible-label: "Duplicate job " + StillJobsModel.menu-row.id;
+                    enabled: StillJobsModel.menu-row.can-duplicate;
+                    clicked => { StillJobsModel.duplicate(); }
+                }
+                Button {
+                    text: "Copy to Materials...";
+                    accessible-label: "Copy job " + StillJobsModel.menu-row.id + " to materials";
+                    enabled: StillJobsModel.menu-row.can-copy;
+                    clicked => { StillJobsModel.open-copy(); }
+                }
+                Button {
+                    text: "Edit...";
+                    accessible-label: "Edit job " + StillJobsModel.menu-row.id;
+                    enabled: StillJobsModel.menu-row.can-edit;
+                    clicked => { StillJobsModel.open-edit(); }
+                }
+                Button {
+                    text: "Update from View";
+                    accessible-label: "Update job " + StillJobsModel.menu-row.id + " from view";
+                    enabled: StillJobsModel.menu-row.can-edit;
+                    clicked => { StillJobsModel.update-from-view(); }
+                }
+                Button {
+                    text: "Load View";
+                    accessible-label: "Load view of job " + StillJobsModel.menu-row.id;
+                    enabled: StillJobsModel.menu-row.can-load-view;
+                    clicked => { StillJobsModel.load-view(); }
+                }
+                Button {
+                    text: "Restart";
+                    accessible-label: "Restart job " + StillJobsModel.menu-row.id + " from the menu";
+                    enabled: StillJobsModel.menu-row.can-restart;
+                    clicked => { StillJobsModel.command(StillJobsModel.menu-row.id, 2); }
+                }
+                Button {
+                    text: "Cancel Job";
+                    accessible-label: "Cancel job " + StillJobsModel.menu-row.id + " from the menu";
+                    enabled: StillJobsModel.menu-row.can-cancel;
+                    clicked => { StillJobsModel.command(StillJobsModel.menu-row.id, 3); }
+                }
+                Button {
+                    text: "Delete";
+                    accessible-label: "Delete job " + StillJobsModel.menu-row.id;
+                    enabled: StillJobsModel.menu-row.can-delete;
+                    clicked => { StillJobsModel.command(StillJobsModel.menu-row.id, 4); }
+                }
+                Button {
+                    text: "Close Menu";
+                    clicked => { StillJobsModel.close-menu(); }
+                }
+            }
+
+            if StillJobsModel.menu-mode == 2: JobEditPage {
+                job-number: "" + StillJobsModel.menu-row.id;
+                back => { StillJobsModel.close-menu(); }
+            }
+
+            if StillJobsModel.menu-mode == 3: VerticalLayout {
+                spacing: 6px;
+                ScrollView {
+                    height: 220px;
+                    VerticalLayout {
+                        alignment: start;
+                        for choice[index] in StillJobsModel.materials: CheckBox {
+                            text: choice.name;
+                            checked: choice.chosen;
+                            toggled => { StillJobsModel.toggle-material(index); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+                    Button {
+                        text: "Back";
+                        clicked => { StillJobsModel.close-menu(); }
+                    }
+                    Button {
+                        text: "Copy to Selected Materials";
+                        primary: true;
+                        enabled: StillJobsModel.chosen-materials > 0;
+                        clicked => { StillJobsModel.apply-copies(); }
+                    }
+                }
+            }
+
+            if StillJobsModel.menu-mode == 4: HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+                Button {
+                    text: "Keep Job";
+                    clicked => { StillJobsModel.close-menu(); }
+                }
+                Button {
+                    text: "Render Again";
+                    primary: true;
+                    clicked => { StillJobsModel.confirm-render-again(); }
+                }
+            }
+        }
+        }
+    }
+}
+
+// File > Render Jobs...: covers the window.
+export component StillJobsDialog inherits Rectangle {
+    background: Theme.overlay-backdrop;
+
+    TouchArea { }
+
+    FocusScope {
+        init => { self.focus(); }
+        // A closed menu page, a started or paused queue and a changed list take buttons and
+        // fields away: the window takes the keys back, so that Escape stays alive.
+        property <int> menu-shown: StillJobsModel.menu-mode;
+        property <bool> queue-shown: StillJobsModel.queue-running;
+        property <int> rows-shown: StillJobsModel.rows.length;
+        property <int> pulse-shown: StillJobsModel.keys-pulse;
+        changed pulse-shown => {
+            StillJobsModel.held-job = -1;
+            if StillJobsModel.menu-mode == 0 { self.focus(); }
+        }
+        changed menu-shown => { if self.menu-shown == 0 { self.focus(); } }
+        // A row button that has the keyboard hands it to the button replacing it, which is
+        // built after this handler runs.
+        changed queue-shown => { if StillJobsModel.menu-mode == 0 && StillJobsModel.held-job < 0 { self.focus(); } }
+        changed rows-shown => {
+            StillJobsModel.held-job = -1;
+            if StillJobsModel.menu-mode == 0 { self.focus(); }
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if StillJobsModel.menu-mode > 0 {
+                    StillJobsModel.close-menu();
+                } else {
+                    StillJobsModel.close-window();
+                }
+                return accept;
+            } else if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            accept
+        }
+
+    // Inside the scope, so that Escape reaches it from a focused button too.
+    Rectangle {
+        width: min(560px, root.width - 32px);
+        height: min(600px, root.height - 40px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.bg-card;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-medium;
+        drop-shadow-blur: 20px;
+        drop-shadow-color: Theme.toast-shadow;
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+
+            Text {
+                text: "Render Jobs";
+                font-size: 14px;
+                font-weight: 700;
+                color: Theme.text-primary;
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                if !StillJobsModel.queue-running: Outlined {
+                    on: GuideModel.highlight-target == "start_queue_button";
+                    Button {
+                        text: "Start Queue";
+                        primary: true;
+                        enabled: StillJobsModel.can-start;
+                        clicked => { StillJobsModel.start-queue(); }
+                    }
+                }
+                if StillJobsModel.queue-running: Outlined {
+                    on: GuideModel.highlight-target == "pause_queue_button";
+                    Button {
+                        text: "Pause Queue";
+                        clicked => { StillJobsModel.pause-queue(); }
+                    }
+                }
+                if StillJobsModel.queue-running && StillJobsModel.job-running: Outlined {
+                    Button {
+                        text: StillJobsModel.stop-after ? "Keep Queue Going" : "Stop After This Job";
+                        clicked => { StillJobsModel.toggle-stop-after(); }
+                    }
+                }
+                Outlined {
+                    Button {
+                        text: "Clear Finished";
+                        enabled: StillJobsModel.can-clear;
+                        clicked => { StillJobsModel.clear-finished(); }
+                    }
+                }
+            }
+            if StillJobsModel.queue-status != "": Text {
+                text: StillJobsModel.queue-status;
+                font-size: 11px;
+                color: Theme.text-muted;
+            }
+            if StillJobsModel.notice != "": Text {
+                text: StillJobsModel.notice;
+                font-size: 11px;
+                color: Theme.accent-cyan;
+                wrap: word-wrap;
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    if StillJobsModel.rows.length == 0: Text {
+                        text: "No render jobs. File > Export PNG, then Add to Queue.";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
+                    for job in StillJobsModel.rows: JobRow {
+                        job: job;
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                Button {
+                    text: "Close";
+                    clicked => { StillJobsModel.close-window(); }
+                }
+            }
+        }
+
+        if StillJobsModel.menu-mode > 0: JobMenu {
+            width: 100%;
+            height: 100%;
+        }
+    }
+    }
+}

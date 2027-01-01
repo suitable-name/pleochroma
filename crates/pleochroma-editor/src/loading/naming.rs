@@ -1,22 +1,36 @@
-//! Auto-names for brand-new tiers (the desktop's Save Tier, the mouse-driven slice
-//! tool) and the names generated tiers (Duplicate, Mirror, Generate steps) get.
+//! Auto-names for brand-new tiers created from the Tier form or the slice tool, and names
+//! for tiers made through Duplicate, Mirror, or Generate Steps.
 //!
-//! A `MeetNamed` constraint binds to the FIRST tier bearing a name, so two tiers that
-//! share a name (even one token of a `/`-joined multi-name) silently redirect every
-//! reference to the later one. Every generator here therefore checks candidates with
-//! [`name_collides`].
+//! The solver binds a name to the first matching tier. A later tier that shares
+//! even one token of a slash-delimited name can become unreachable. Every
+//! generator checks its candidates with [`name_collides`].
 
-use pleochroma_cut_core::is_girdle_angle;
+use pleochroma_cut_core::{Design, is_girdle_angle, is_horizontal_angle};
 use pleochroma_formats::asc::asc_safe_tier_name;
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// The suffix a mirrored tier's name gets when the caller supplies none (or only
 /// whitespace).
 const DEFAULT_MIRROR_SUFFIX: &str = "'";
 
-/// The `/`-separated name tokens of `name` -- the tokens `ConstraintTier::names` yields --
-/// with empty ones dropped.
-fn name_tokens(name: &str) -> impl Iterator<Item = &str> {
-    name.split('/').filter(|token| !token.is_empty())
+/// Read legacy slash-delimited names without changing stored spelling or interior spaces.
+pub(crate) fn name_tokens(name: &str) -> impl Iterator<Item = &str> {
+    name.split('/')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+/// Let the core expression parser resolve the form's trimmed aliases against the
+/// original tier IDs. Only a design with padded or empty tokens needs a copy.
+pub(crate) fn expression_design(design: &Design) -> Cow<'_, Design> {
+    let mut view = Cow::Borrowed(design);
+    for (index, tier) in design.tiers.iter().enumerate() {
+        let name = &tier.name;
+        if !name.is_empty() && name.split('/').ne(name_tokens(name)) {
+            view.to_mut().tiers[index].name = name_tokens(name).collect::<Vec<_>>().join("/");
+        }
+    }
+    view
 }
 
 /// `text` as one whitespace-free name token: whitespace runs become `_` (the form a
@@ -56,10 +70,13 @@ pub fn unique_mirror_name(
     mirrored_angle_deg: f64,
     existing_names: &[String],
 ) -> String {
-    let tokens: Vec<String> = name_tokens(source_name)
-        .map(name_token)
-        .filter(|token| !token.is_empty())
-        .collect();
+    let mut tokens = Vec::new();
+    for token in name_tokens(source_name).map(name_token) {
+        // Distinct spellings may collapse to one token during ASC conversion.
+        if !token.is_empty() && !name_collides(&token, &tokens) {
+            tokens.push(token);
+        }
+    }
     if tokens.is_empty() {
         return next_free_block_name(mirrored_angle_deg, existing_names);
     }
@@ -69,7 +86,7 @@ pub fn unique_mirror_name(
     } else {
         suffix
     };
-    let mut n: u32 = 1;
+    let mut n = 1_usize;
     loop {
         let counter = if n == 1 { String::new() } else { n.to_string() };
         let candidate = tokens
@@ -96,7 +113,7 @@ pub fn unique_mirror_name(
 pub fn series_names(prefix: &str, angles_deg: &[f64], existing_names: &[String]) -> Vec<String> {
     let prefix = name_token(prefix);
     let mut taken: Vec<String> = existing_names.to_vec();
-    let mut next: u32 = 1;
+    let mut next = 1_usize;
     let mut names = Vec::with_capacity(angles_deg.len());
     for &angle_deg in angles_deg {
         let name = if prefix.is_empty() {
@@ -118,28 +135,33 @@ pub fn series_names(prefix: &str, angles_deg: &[f64], existing_names: &[String])
 
 /// The auto-name for a brand-new tier saved with a blank Name field.
 ///
-/// An empty name can never become a `MeetNamed` target (`ConstraintTier::names()` returns
-/// nothing for it), so an unnamed tier would stay un-meetable.
-///
-/// The block letter is `G` for a girdle tier (`|angle|` at 90 degrees), `P` for a pavilion
-/// tier (negative angle) and `C` for a crown tier (non-negative angle). The girdle test is
-/// [`pleochroma_cut_core::is_girdle_angle`] (the solver's `|cos(theta)| <= 1e-6`), so a tier named `G1`
-/// is classified as a girdle there too. The crown/pavilion split is simplified: it only
-/// picks a default name the cutter can retype, without reproducing that module's
-/// unsigned-zero side rule. A collision with `existing_names` ([`name_collides`]) counts up
-/// (`G1`, `G2`, ...; `C1`, `C2`, ...).
+/// A horizontal tier gets the descriptive name `Table` or `Culet` according to
+/// the sign of its angle, including signed zero. This stored name is separate
+/// from the computed row code. Girdle, pavilion and crown names start at
+/// `G1`, `P1` and `C1`. Every block counts up from 2 after a collision.
 #[must_use]
 pub fn next_free_block_name(angle_deg: f64, existing_names: &[String]) -> String {
-    let letter = if is_girdle_angle(angle_deg) {
-        'G'
+    let horizontal = is_horizontal_angle(angle_deg);
+    let stem = if horizontal {
+        if angle_deg.is_sign_negative() {
+            "Culet"
+        } else {
+            "Table"
+        }
+    } else if is_girdle_angle(angle_deg) {
+        "G"
     } else if angle_deg.is_sign_negative() {
-        'P'
+        "P"
     } else {
-        'C'
+        "C"
     };
-    let mut n: u32 = 1;
+    let mut n = 1_usize;
     loop {
-        let candidate = format!("{letter}{n}");
+        let candidate = if horizontal && n == 1 {
+            stem.to_owned()
+        } else {
+            format!("{stem}{n}")
+        };
         if !name_collides(&candidate, existing_names) {
             return candidate;
         }
@@ -147,41 +169,48 @@ pub fn next_free_block_name(angle_deg: f64, existing_names: &[String]) -> String
     }
 }
 
-/// The tier list's Duplicate name: never collides with `existing_names`.
+/// Suffix each name token with the next free ` (N)`.
 ///
-/// Counts up a `" (N)"` suffix (`"P1 (2)"`, `"P1 (3)"`, ...).
-///
-/// A duplicate must not share a name: `MeetNameResolver::name_match`
-/// (`pleochroma::geometry::meet_solver::names`) binds a `MeetNamed` reference to the FIRST
-/// tier bearing it, so a copy with the same name would steal the references meant for the
-/// original.
-///
-/// [`split_duplicate_suffix`] first removes a trailing `" (N)"` from the source, so
-/// duplicating "P1 (2)" gives "P1 (3)", not "P1 (2) (2)". An empty source name falls back
-/// to the base "Tier", since an empty name can never be a meet target.
+/// Numbering starts one past the highest counter read by
+/// [`split_duplicate_suffix`], or at 2. Tokens with the same base take consecutive numbers. [`name_collides`]
+/// checks the whole candidate against every occupied token. Returns `None`
+/// for an unnamed source or if the entire counter range is occupied.
 #[must_use]
-pub fn unique_duplicate_name(source_name: &str, existing_names: &[String]) -> String {
-    let (base, source_number) = split_duplicate_suffix(source_name.trim());
-    let base = if base.is_empty() { "Tier" } else { base };
-    // One past the source's OWN number when it already carries one, so this
-    // holds to its documented contract on its own terms rather than relying on
-    // the caller's list happening to contain the source tier: duplicating
-    // "P1 (2)" gives "P1 (3)" even against an empty list. `checked_add` falls
-    // back to 2 for the (unreachable by duplicating, but typeable by hand)
-    // number that cannot be counted past.
-    let mut n: u32 = source_number
-        .and_then(|number| number.checked_add(1))
-        .unwrap_or(2);
-    loop {
-        let candidate = format!("{base} ({n})");
-        if !existing_names
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&candidate))
-        {
-            return candidate;
-        }
-        n += 1;
+pub fn unique_duplicate_name(source_name: &str, existing_names: &[String]) -> Option<String> {
+    let mut counts = BTreeMap::new();
+    let mut tokens = Vec::new();
+    let mut highest = 1;
+    for name in name_tokens(source_name) {
+        let (base, number) = split_duplicate_suffix(name);
+        highest = highest.max(number.unwrap_or(1));
+        let offset = counts.entry(base.to_ascii_lowercase()).or_insert(0_u32);
+        tokens.push((base, *offset));
+        *offset = offset.checked_add(1)?;
     }
+    if tokens.is_empty() {
+        return None;
+    }
+    duplicate_counters(highest).find_map(|n| {
+        let mut names = Vec::with_capacity(tokens.len());
+        for &(base, offset) in &tokens {
+            let next = n.checked_add(offset)?;
+            let name = format!("{base} ({next})");
+            // After wrapping, even a lower counter can belong to the source.
+            if n <= highest && name_tokens(source_name).any(|s| s.eq_ignore_ascii_case(&name)) {
+                return None;
+            }
+            names.push(name);
+        }
+        let candidate = names.join("/");
+        (!name_collides(&candidate, existing_names)).then_some(candidate)
+    })
+}
+
+/// A manually typed counter may be at or just below the limit. Try every
+/// representable counter once, wrapping back to 2 after the maximum.
+pub(crate) fn duplicate_counters(highest: u32) -> impl Iterator<Item = u32> {
+    let start = highest.max(1).checked_add(1).unwrap_or(2);
+    (start..=u32::MAX).chain(2..start)
 }
 
 /// Splits `name` into its base portion and a trailing `" (N)"` counter.
@@ -209,12 +238,66 @@ pub fn split_duplicate_suffix(name: &str) -> (&str, Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        name_collides, next_free_block_name, series_names, split_duplicate_suffix,
+        name_collides, name_tokens, next_free_block_name, series_names, split_duplicate_suffix,
         unique_duplicate_name, unique_mirror_name,
     };
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn names_are_trimmed_and_never_empty() {
+        assert_eq!(name_tokens(" P1 / P2 /").collect::<Vec<_>>(), ["P1", "P2"]);
+        assert_eq!(name_tokens("/").next(), None);
+        assert_eq!(name_tokens(" /  / ").next(), None);
+        assert_eq!(
+            name_tokens(" Main Cut / / p2 /").collect::<Vec<_>>(),
+            ["Main Cut", "p2"]
+        );
+        assert!(name_collides("P2", &names(&["P1 / P2"])));
+        assert!(name_collides(" / P2 / ", &names(&["p2"])));
+        assert!(name_collides(
+            " / main cut / ",
+            &names(&["X / Main Cut / "])
+        ));
+        assert!(!name_collides(" / / ", &names(&[" / "])));
+    }
+
+    #[test]
+    fn expression_lookups_borrow_clean_names_and_trim_only_the_copy() {
+        let mut design = crate::test_support::brilliant_session().design;
+        for tier in &mut design.tiers {
+            tier.name.clear();
+        }
+        design.tiers[0].name = "C1/Main Cut".into();
+        assert!(matches!(
+            super::expression_design(&design),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        design.tiers[0].name = " C1 /  / Main Cut / ".into();
+        design.tiers[1].name = " / / ".into();
+        let view = super::expression_design(&design);
+        assert_eq!(view.tiers[0].name, "C1/Main Cut");
+        assert_eq!(view.tiers[1].name, "");
+        assert_eq!(view.tier_ids, design.tier_ids);
+        assert_eq!(design.tiers[0].name, " C1 /  / Main Cut / ");
+        assert_eq!(design.tiers[1].name, " / / ");
+    }
+
+    #[test]
+    fn padded_source_names_reserve_their_tokens_without_changing_the_tier() {
+        let mut session = crate::test_support::brilliant_session();
+        let tier = &mut session.design.tiers[0];
+        tier.name = " p1 / Main Cut / ".to_owned();
+        let existing = vec![tier.name.clone(), " Other / P1' ".to_owned()];
+        assert_eq!(next_free_block_name(-40.0, &existing), "P2");
+        assert_eq!(
+            unique_mirror_name(&tier.name, "'", 40.0, &existing),
+            "p1'2/Main_Cut'2"
+        );
+        assert_eq!(tier.name, " p1 / Main Cut / ");
     }
 
     #[test]
@@ -292,19 +375,25 @@ mod tests {
 
     #[test]
     fn unique_duplicate_name_starts_at_2_when_nothing_collides() {
-        assert_eq!(unique_duplicate_name("P1", &[]), "P1 (2)");
+        assert_eq!(unique_duplicate_name("P1", &[]).as_deref(), Some("P1 (2)"));
     }
 
     #[test]
     fn unique_duplicate_name_skips_names_already_in_use() {
         let existing = vec!["P1".to_string(), "P1 (2)".to_string(), "P1 (3)".to_string()];
-        assert_eq!(unique_duplicate_name("P1", &existing), "P1 (4)");
+        assert_eq!(
+            unique_duplicate_name("P1", &existing).as_deref(),
+            Some("P1 (4)")
+        );
     }
 
     #[test]
     fn unique_duplicate_name_collision_check_is_case_insensitive() {
         let existing = vec!["p1 (2)".to_string()];
-        assert_eq!(unique_duplicate_name("P1", &existing), "P1 (3)");
+        assert_eq!(
+            unique_duplicate_name("P1", &existing).as_deref(),
+            Some("P1 (3)")
+        );
     }
 
     #[test]
@@ -312,12 +401,18 @@ mod tests {
         // The empty `existing_names` is the point: this has to hold on the
         // function's own terms, not only because the real caller passes a list
         // that contains the source tier (which would make "P1 (2)" collide).
-        assert_eq!(unique_duplicate_name("P1 (2)", &[]), "P1 (3)");
+        assert_eq!(
+            unique_duplicate_name("P1 (2)", &[]).as_deref(),
+            Some("P1 (3)")
+        );
     }
 
     #[test]
     fn unique_duplicate_name_continues_from_a_high_source_number() {
-        assert_eq!(unique_duplicate_name("P1 (9)", &[]), "P1 (10)");
+        assert_eq!(
+            unique_duplicate_name("P1 (9)", &[]).as_deref(),
+            Some("P1 (10)")
+        );
     }
 
     #[test]
@@ -325,12 +420,65 @@ mod tests {
         // Not reachable by duplicating, but a cutter can type any name they
         // like -- this must still produce something, never loop or panic.
         let huge = format!("P1 ({})", u128::from(u32::MAX) + 1);
-        assert_eq!(unique_duplicate_name(&huge, &[]), format!("{huge} (2)"));
+        assert_eq!(
+            unique_duplicate_name(&huge, &[]),
+            Some(format!("{huge} (2)"))
+        );
     }
 
     #[test]
-    fn unique_duplicate_name_falls_back_to_tier_for_an_unnamed_source() {
-        assert_eq!(unique_duplicate_name("", &[]), "Tier (2)");
+    fn unique_duplicate_name_needs_a_name_token() {
+        for name in ["", " ", "/", " / / "] {
+            assert_eq!(unique_duplicate_name(name, &[]), None);
+        }
+    }
+
+    #[test]
+    fn unique_duplicate_name_suffixes_every_name_of_a_multi_name() {
+        for (used, expected) in [
+            (names(&["P1/P2"]), "P1 (2)/P2 (2)"),
+            (names(&["P1/P2", "p2 (2)"]), "P1 (3)/P2 (3)"),
+        ] {
+            assert_eq!(
+                unique_duplicate_name("P1/P2", &used).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn duplicating_a_multi_name_tier_suffixes_every_name() {
+        assert_eq!(
+            unique_duplicate_name(" P1 (7) / Main Cut / P2 (3) / ", &[]).as_deref(),
+            Some("P1 (8)/Main Cut (8)/P2 (8)")
+        );
+        assert_eq!(
+            unique_duplicate_name("X/x (3)/Y", &[]).as_deref(),
+            Some("X (4)/x (5)/Y (4)")
+        );
+        assert_eq!(unique_mirror_name("A B/a_b/C", "'", 41.0, &[]), "A_B'/C'");
+    }
+
+    #[test]
+    fn a_duplicate_name_is_tested_token_by_token() {
+        let existing = names(&[" Other / p1 (2) / ", "X/P2 (3)"]);
+        assert_eq!(
+            unique_duplicate_name("P1/P2", &existing).as_deref(),
+            Some("P1 (4)/P2 (4)")
+        );
+        let wrapped = format!("P1 ({})/P2 (2)", u32::MAX);
+        assert_eq!(
+            unique_duplicate_name(&wrapped, &[]).as_deref(),
+            Some("P1 (3)/P2 (3)")
+        );
+        for counter in [u32::MAX - 1, u32::MAX] {
+            let source = format!("P1 ({counter})");
+            let occupied = vec![format!("P1 ({})", u32::MAX), "X/p1 (2)".to_owned()];
+            assert_eq!(
+                unique_duplicate_name(&source, &occupied).as_deref(),
+                Some("P1 (3)")
+            );
+        }
     }
 
     #[test]
@@ -358,8 +506,35 @@ mod tests {
     }
 
     #[test]
-    fn next_free_block_name_treats_non_negative_zero_as_crown() {
-        assert_eq!(next_free_block_name(0.0, &[]), "C1");
+    fn a_blank_flat_tier_is_named_table_or_culet() {
+        assert_eq!(next_free_block_name(0.0, &[]), "Table");
+        assert_eq!(next_free_block_name(-0.0, &[]), "Culet");
+        assert_eq!(next_free_block_name(0.0, &names(&["table"])), "Table2");
+        assert_eq!(
+            next_free_block_name(-0.0, &names(&["Culet", "Culet2"])),
+            "Culet3"
+        );
+        assert_eq!(next_free_block_name(45.0, &[]), "C1");
+        assert_eq!(
+            next_free_block_name(0.0, &names(&["X / TABLE", " Table2 /Table3 "])),
+            "Table4"
+        );
+        for angle in [1e-12, 1e-7, 1e-5, 1e-4, 0.01] {
+            let horizontal = super::is_horizontal_angle(angle);
+            assert_eq!(
+                next_free_block_name(angle, &[]),
+                if horizontal { "Table" } else { "C1" }
+            );
+            assert_eq!(
+                next_free_block_name(-angle, &[]),
+                if horizontal { "Culet" } else { "P1" }
+            );
+        }
+    }
+
+    #[test]
+    fn an_unnamed_table_mirrors_to_a_culet() {
+        assert_eq!(unique_mirror_name("", "'", -0.0, &[]), "Culet");
     }
 
     #[test]

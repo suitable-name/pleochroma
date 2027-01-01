@@ -28,10 +28,15 @@
 //! loads per page. So `DesignSummary::design_version` and `DesignRecord::version` are
 //! instead one revision token ([`version_hash::revision_token`]): a hash of the design's
 //! url and `diagram_entries.updated_at`, the stamp every write that replaces or edits a
-//! design bumps. It costs one primary-key lookup per row ([`convert::stamp_design_versions`])
-//! and is a version token, not a content hash -- it says "changed since I fetched", not
-//! what changed. A `FetchDesign` reads the stamp before loading the record, so a
-//! concurrent edit can only make the token older than the content it came with.
+//! design bumps. It costs no query of its own: the list statement selects the stamp and the
+//! concave tier count with the rest of each row, so a reply is one snapshot. It is a version
+//! token, not a content hash -- it says "changed since I fetched", not what changed. A
+//! `FetchDesign` reads the stamp, the record, the preview material and the concave counts inside
+//! one read transaction (`Database::read_design_snapshot`), so the token always belongs to the
+//! content it came with. Every write that changes what a `DesignRecord` carries (the design, its
+//! frosting, its preview material) moves the stamp in the same transaction as the data (see
+//! `Database::save_design_with_frosting`, `set_diagram_frosting`, `set_preview_material`), so a
+//! token taken before such a write never validates after it.
 //!
 //! # Module layout
 //!
@@ -44,7 +49,7 @@
 //!   fields of `DesignSummary`/`DesignRecord`.
 
 use pleochroma_net::library::{LibraryRequest, LibraryResponse};
-use pleochroma_vault::db::sqlite::Database;
+use pleochroma_vault::db::sqlite::{Database, SEARCH_RESULT_CAP};
 
 mod convert;
 mod handle;
@@ -53,13 +58,15 @@ mod handlers;
 mod tests;
 mod version_hash;
 
-use version_hash::Revision;
-
 pub use handle::LibraryHandle;
 pub use handlers::{LIBRARY_ERROR_CODE, LIBRARY_VALIDATION_ERROR_CODE};
 
 /// Handles one [`LibraryRequest`] against `db`, producing exactly one [`LibraryResponse`].
 /// See the module doc comment.
+///
+/// The reply is checked against [`LibraryResponse::validate`] before it is returned: a reply
+/// over a limit (a client refuses it) is logged in full and answered with the generic
+/// [`LibraryResponse::Error`] (code [`LIBRARY_ERROR_CODE`]), so the connection stays usable.
 #[must_use]
 pub fn handle_request(request: &LibraryRequest, db: &Database) -> LibraryResponse {
     if let Err(message) = request.validate() {
@@ -69,6 +76,18 @@ pub fn handle_request(request: &LibraryRequest, db: &Database) -> LibraryRespons
             request_id: None,
         });
     }
+    let response = dispatch(request, db);
+    match response.validate() {
+        Ok(()) => response,
+        Err(reason) => {
+            tracing::warn!("library reply refused before it was written: {reason}");
+            handlers::server_error()
+        }
+    }
+}
+
+/// Routes one validated request to its handler.
+fn dispatch(request: &LibraryRequest, db: &Database) -> LibraryResponse {
     match request {
         LibraryRequest::Search {
             query,
@@ -77,26 +96,19 @@ pub fn handle_request(request: &LibraryRequest, db: &Database) -> LibraryRespons
             range,
             order,
             tag_filter,
-        } => stamp_search_reply(
-            handlers::search(
-                db,
-                query,
-                shape_filter,
-                gear_filter,
-                range,
-                *order,
-                tag_filter.as_deref(),
-            ),
+        } => handlers::search(
             db,
+            query,
+            shape_filter,
+            gear_filter,
+            range,
+            *order,
+            tag_filter.as_deref(),
         ),
         LibraryRequest::FilterOptions => handlers::filter_options(db),
         LibraryRequest::FetchDesign { entry_id } => fetch_design(db, *entry_id),
         LibraryRequest::FetchAttachment { attachment_id } => {
-            match db.get_attachment_content(*attachment_id) {
-                Ok(Some((name, content))) => LibraryResponse::Attachment { name, content },
-                Ok(None) => LibraryResponse::NotFound,
-                Err(e) => handlers::db_error("get_attachment_content", &e),
-            }
+            handlers::fetch_attachment(db, *attachment_id)
         }
         LibraryRequest::SearchPage {
             query,
@@ -105,17 +117,17 @@ pub fn handle_request(request: &LibraryRequest, db: &Database) -> LibraryRespons
             range,
             cursor,
             tag_filter,
-        } => stamp_search_reply(
-            handlers::search_page(
-                db,
-                query,
-                shape_filter,
-                gear_filter,
-                range,
-                *cursor,
-                tag_filter.as_deref(),
-            ),
+        } => handlers::search_page(
             db,
+            query,
+            shape_filter,
+            gear_filter,
+            range,
+            handlers::PageWindow {
+                cursor: *cursor,
+                limit: SEARCH_RESULT_CAP,
+            },
+            tag_filter.as_deref(),
         ),
         LibraryRequest::FetchDesignSource { entry_id } => handlers::design_source(db, *entry_id),
         LibraryRequest::FetchDesignNative { entry_id } => handlers::design_native(db, *entry_id),
@@ -125,38 +137,13 @@ pub fn handle_request(request: &LibraryRequest, db: &Database) -> LibraryRespons
 /// Handles [`LibraryRequest::FetchDesign`]: the full record of `entry_id`, or
 /// [`LibraryResponse::NotFound`].
 fn fetch_design(db: &Database, entry_id: i64) -> LibraryResponse {
-    // Read before the record so an edit landing in between leaves the record's token
-    // older than its content (one extra re-fetch), never newer (a missed edit).
-    let revision = Revision::read(db, entry_id);
-    match db.get_diagram_full_meta(entry_id) {
-        Ok(Some(meta)) => {
-            // `get_preview_material` reads only the `preview_material` column,
-            // never the two cached preview PNGs `get_preview_images` would also
-            // load and decode just to discard here (see that method's own doc
-            // comment). A failed lookup degrades to `None` rather than failing the
-            // whole fetch; worst case is the re-render offer not appearing.
-            let preview_material = db.get_preview_material(entry_id).ok().flatten();
-            LibraryResponse::Design(Box::new(convert::to_record(
-                &meta,
-                preview_material,
-                revision,
-                convert::concave_counts(db, entry_id),
-            )))
-        }
+    // The record, its stamp, its preview material and its concave counts come from ONE read
+    // transaction, so the token always belongs to the content it is sent with. A failed preview
+    // material or counts lookup degrades to `None` / planar rather than failing the whole fetch;
+    // worst case is the re-render offer not appearing.
+    match db.read_design_snapshot(entry_id) {
+        Ok(Some(snapshot)) => convert::design_reply(snapshot),
         Ok(None) => LibraryResponse::NotFound,
-        Err(e) => handlers::db_error("get_diagram_full_meta", &e),
+        Err(e) => handlers::db_error("read_design_snapshot", &e),
     }
-}
-
-/// Fills `DesignSummary::design_version` on the rows of a search reply (the handlers
-/// build the rows without the revision stamp); any other reply passes through unchanged.
-fn stamp_search_reply(mut response: LibraryResponse, db: &Database) -> LibraryResponse {
-    match &mut response {
-        LibraryResponse::SearchResults { items, .. } => convert::stamp_design_versions(items, db),
-        LibraryResponse::SearchResultsPage { results, .. } => {
-            convert::stamp_design_versions(results, db);
-        }
-        _ => {}
-    }
-    response
 }

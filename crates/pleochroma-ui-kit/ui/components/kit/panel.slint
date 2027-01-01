@@ -2,6 +2,7 @@ import { Theme } from "../../theme.slint";
 import { KitIcon, KitIcons } from "icons.slint";
 import { KitSegmentBar, KitSegment } from "parts.slint";
 import { KitSlider } from "inputs.slint";
+import { TooltipText } from "../../shared/tooltip.slint";
 
 // Panel parts shared by the Parameters panel and the viewports: section title, card, folding
 // card, one-line slider, switch, chip, fill-width segments and a labelled row.
@@ -155,6 +156,8 @@ export component KitInlineSlider inherits HorizontalLayout {
     in property <float> step: 0.01;
     in property <bool> enabled: true;
     in property <string> note;
+    // What the slider does, said to a screen reader; the row around it draws the tooltip.
+    in property <string> hint;
     callback moved(float);
     // The slider was let go; `moved` carries the live values.
     callback released(float);
@@ -178,6 +181,8 @@ export component KitInlineSlider inherits HorizontalLayout {
     if root.enabled || root.note == "": KitSlider {
         horizontal-stretch: 1;
         label: root.label;
+        hint: root.hint;
+        show_hint: false;
         minimum: root.minimum;
         maximum: root.maximum;
         step: root.step;
@@ -203,6 +208,8 @@ export component KitSwitch inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label;
     in property <string> hint;
+    // false: the row around it draws the tooltip; a screen reader still gets `hint`.
+    in property <bool> show_hint: true;
     callback toggled();
 
     width: 34px;
@@ -222,11 +229,10 @@ export component KitSwitch inherits Rectangle {
             root.toggled();
         }
     }
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     sw_fs := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
+            if root.enabled && (event.text == Key.Space || event.text == Key.Return) {
                 root.toggled();
                 return accept;
             }
@@ -247,6 +253,7 @@ export component KitSwitch inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.toggled(); }
     }
+    if root.show_hint && root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // A one-line switch row with an optional reason chip when it does not apply. The label is the
@@ -256,6 +263,8 @@ export component KitSwitchRow inherits HorizontalLayout {
     in property <bool> on;
     in property <bool> enabled: true;
     in property <string> reason;
+    // What the switch does, said to a screen reader; the row around it draws the tooltip.
+    in property <string> hint;
     callback toggled();
 
     height: 30px;
@@ -277,7 +286,8 @@ export component KitSwitchRow inherits HorizontalLayout {
             on: root.on;
             enabled: root.enabled;
             label: root.label;
-            hint: root.reason;
+            hint: root.reason != "" ? root.reason : root.hint;
+            show_hint: root.hint == "";
             toggled => { root.toggled(); }
         }
     }
@@ -287,6 +297,8 @@ export component KitSwitchRow inherits HorizontalLayout {
 // cannot hold a property and a callback of one name, so the callback is `selected(int)`.
 export component KitFillSegments inherits KitSegmentBar {
     in property <[string]> labels;
+    // What each segment does, in the order of `labels`; may be empty.
+    in property <[string]> hints;
     in property <int> picked;
     in property <bool> enabled: true;
     callback selected(int);
@@ -302,6 +314,7 @@ export component KitFillSegments inherits KitSegmentBar {
                 x: 0px;
                 width: parent.width;
                 text: name;
+                hint: root.hints[i];
                 on: i == root.picked;
                 enabled: root.enabled;
                 picked => { root.selected(i); }

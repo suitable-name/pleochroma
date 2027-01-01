@@ -23,8 +23,16 @@ use pleochroma_vault::{
 /// Values are written with plain `f64::to_string()`. The ratio and volume columns are
 /// REAL-affinity, so SQLite normalises the text whatever its decimal places.
 pub fn apply_measured_metadata(detail: &mut FacetingDiagramDetail) {
+    measure_flat(detail);
+    if let Err(error) = apply_concave_rows(detail) {
+        tracing::warn!("Import: {error}");
+    }
+}
+
+/// The measurement alone, over the flat rows: the hook of
+/// `pleochroma_vault::local::import_bytes` that runs right after the parse.
+pub(super) fn measure_flat(detail: &mut FacetingDiagramDetail) {
     pleochroma_vault::local::apply_measured_metadata(detail, &mut FlatPlanes::default());
-    apply_concave_rows(detail);
 }
 
 /// Records a design file's concave tiers on `detail`.
@@ -32,25 +40,39 @@ pub fn apply_measured_metadata(detail: &mut FacetingDiagramDetail) {
 /// Each tier becomes one tool-carrying row in the angle table, and the `concave_tiers` and
 /// `concave_facets` counts are set. The tiers are read from the `.psdd` attachment, the design of
 /// record, so every writer records the same thing. A design without tiers ends with no tool rows
-/// and both counts `0`. This runs after the measurement, which must see only the flat rows.
-pub fn apply_concave_rows(detail: &mut FacetingDiagramDetail) {
+/// and both counts `0`. Runs after every attachment is in place and after the measurement,
+/// which must see only the flat rows.
+///
+/// The import passes this to `pleochroma_vault::local::import_bytes` as the hook that runs
+/// after the attachments, whose `Err` becomes a warning of the file, so it reaches the import
+/// summary instead of only the log.
+///
+/// # Errors
+///
+/// A design file that is not UTF-8 text or does not parse: the tiers are then not recorded, and
+/// the sentence says so.
+pub(in crate::gui::library) fn apply_concave_rows(detail: &mut FacetingDiagramDetail) -> Result<(), String> {
     detail.angle_settings_table.retain(|row| row.tool.is_none());
     detail.concave_tiers = 0;
     detail.concave_facets = 0;
     let Some(position) = pleochroma_vault::local::native_design_attachment_position(
         detail.attached_files.iter().map(|f| f.name.as_str()),
     ) else {
-        return;
+        return Ok(());
     };
     let Ok(text) = std::str::from_utf8(&detail.attached_files[position].content) else {
-        return;
+        return Err("the design file is not UTF-8 text; no concave tiers recorded".to_owned());
     };
-    // A planar file (the usual case) skips the full load.
-    if !text.contains("[[concave_tiers]]") {
-        return;
-    }
-    let Ok(loaded) = pleochroma_cut_core::native::design_from_str(text) else {
-        return;
+    // The native structure is parsed once and decides: the TOML spellings of a table
+    // (`[[ concave_tiers ]]`, an inline array) are all read, and a planar design simply
+    // has no tiers. A file that does not parse is reported, not mistaken for a planar one.
+    let loaded = match pleochroma_cut_core::native::design_from_str(text) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            return Err(format!(
+                "the design file does not parse; no concave tiers recorded: {error}"
+            ));
+        }
     };
     let first = detail.angle_settings_table.len();
     for (i, tier) in loaded.design.concave_tiers.iter().enumerate() {
@@ -69,9 +91,10 @@ pub fn apply_concave_rows(detail: &mut FacetingDiagramDetail) {
     }
     detail.concave_tiers =
         u32::try_from(loaded.design.concave_tiers.len()).expect("tier count fits u32");
+    Ok(())
 }
 
-/// The desktop's [`SolidSource`]: the viewport's reconstructed planes over the flat rows,
+/// The desktop's [`pleochroma_vault::local::SolidSource`]: the viewport's reconstructed planes over the flat rows,
 /// measured with `stone_metrics::measure_solid`.
 #[derive(Default)]
 struct FlatPlanes {
@@ -92,6 +115,9 @@ impl SolidSource for FlatPlanes {
                 notes: a.notes.clone(),
             })
             .collect();
+        if facet_specs.is_empty() {
+            return None;
+        }
         self.planes = reconstruct_planes(None, detail.index_gear.as_deref(), &facet_specs);
         let dvec_planes: Vec<(DVec3, f64)> = self
             .planes

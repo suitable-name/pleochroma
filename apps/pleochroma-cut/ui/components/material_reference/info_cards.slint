@@ -1,7 +1,9 @@
 import { Theme } from "../../theme.slint";
 import { KitButton, KitChip } from "../kit/kit.slint";
 import { MaterialReferenceModel } from "../../models/material_reference.slint";
-import { WrapText, RefCard, RefDataRow, RefStyle } from "common.slint";
+import { RefCard, RefDataRow } from "common.slint";
+import { WrapText } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The text cards of the Material Details page.
 
@@ -58,7 +60,7 @@ export component DurabilityCard inherits RefCard {
                 text: MaterialReferenceModel.weight_line;
                 font-size: 12px;
                 font-weight: 500;
-                ink: Theme.text-primary;
+                text_color: Theme.text-primary;
                 
             }
         }
@@ -68,7 +70,7 @@ export component DurabilityCard inherits RefCard {
                 horizontal-stretch: 1;
                 text: MaterialReferenceModel.weight_basis;
                 font-size: 10px;
-                ink: Theme.text-muted;
+                text_color: Theme.text-muted;
                 
             }
         }
@@ -79,7 +81,7 @@ export component DurabilityCard inherits RefCard {
                 text: MaterialReferenceModel.weight_design;
                 font-size: 11px;
                 font-weight: 600;
-                ink: Theme.accent-cyan;
+                text_color: Theme.accent-cyan;
                 
             }
         }
@@ -87,7 +89,7 @@ export component DurabilityCard inherits RefCard {
     if MaterialReferenceModel.durability_notes != "": WrapText {
         text: MaterialReferenceModel.durability_notes;
         font-size: 10px;
-        ink: Theme.accent-amber;
+        text_color: Theme.accent-amber;
         
     }
     if MaterialReferenceModel.care != "": HorizontalLayout {
@@ -103,7 +105,7 @@ export component DurabilityCard inherits RefCard {
             horizontal-stretch: 1;
             text: MaterialReferenceModel.care;
             font-size: 12px;
-            ink: Theme.text-primary;
+            text_color: Theme.text-primary;
             
         }
     }
@@ -116,12 +118,12 @@ export component SourcesCard inherits RefCard {
     WrapText {
         text: MaterialReferenceModel.sources;
         font-size: 11px;
-        ink: Theme.text-muted;
+        text_color: Theme.text-muted;
     }
     for group in MaterialReferenceModel.source_groups: VerticalLayout {
         spacing: 2px;
         Text { text: group.label; font-size: 11px; font-weight: 700; color: Theme.text-secondary; }
-        WrapText { text: group.value; font-size: 11px; ink: Theme.text-muted; }
+        WrapText { text: group.value; font-size: 11px; text_color: Theme.text-muted; }
     }
 }
 
@@ -146,7 +148,7 @@ component ColorSwatchCell inherits Rectangle {
         height: 5px;
         border-radius: 3px;
         background: Theme.accent-amber;
-        Tooltip { text: @markdown("This color is outside the sRGB range and is shown clipped to it."); }
+        Tooltip { TooltipText { text: @markdown("This color is outside the sRGB range and is shown clipped to it."); } }
     }
 }
 
@@ -173,7 +175,7 @@ export component ColorsCard inherits RefCard {
                 }
                 Rectangle {
                     width: 104px;
-                    Tooltip { text: @markdown("A 3200 K lamp."); }
+                    Tooltip { TooltipText { text: @markdown("A 3200 K lamp."); } }
                     Text {
                         width: 100%;
                         text: "Incandescent";
@@ -213,7 +215,7 @@ export component ColorsCard inherits RefCard {
             min-width: 120px;
             text: MaterialReferenceModel.color_note;
             font-size: 11px;
-            ink: Theme.text-secondary;
+            text_color: Theme.text-secondary;
         }
     }
 }
@@ -230,8 +232,8 @@ component VariantItem inherits Rectangle {
     height: 46px;
     border-radius: Theme.radius-md;
     background: touch.has-hover ? Theme.bg-card-hover : Theme.surface-sunken;
-    border-width: root.selected ? 2px : 1px;
-    border-color: root.selected ? Theme.accent-cyan : Theme.border-dialog;
+    border-width: root.selected || keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Theme.accent-cyan-hover : (root.selected ? Theme.accent-cyan : Theme.border-dialog);
     accessible-role: AccessibleRole.radio-button;
     accessible-label: root.label + (root.estimated ? ", estimated" : "");
     accessible-description: root.source_line;
@@ -241,7 +243,22 @@ component VariantItem inherits Rectangle {
 
     touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            keys.focus();
+            root.clicked();
+        }
+    }
+    // Tab reaches the row, Return or Space picks the variant.
+    keys := FocusScope {
+        // Lies over `touch`: a press must reach it at the first click.
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
     }
     HorizontalLayout {
         padding-left: 12px;
@@ -284,13 +301,13 @@ export component VariantsCard inherits RefCard {
 
     VerticalLayout {
         spacing: 6px;
-        for v[i] in MaterialReferenceModel.variant_rows: VariantItem {
+        for v in MaterialReferenceModel.variant_rows: VariantItem {
             label: v.label;
             swatch: v.swatch;
             source_line: v.source;
             estimated: v.estimated;
-            selected: i == MaterialReferenceModel.selected_variant;
-            clicked => { MaterialReferenceModel.variant_selected(i); }
+            selected: v.key == MaterialReferenceModel.selected_variant;
+            clicked => { MaterialReferenceModel.variant_selected(v.key); }
         }
     }
     HorizontalLayout {
@@ -299,10 +316,10 @@ export component VariantsCard inherits RefCard {
             horizontal-stretch: 1;
             text: "Click a variant to see its spectrum and colors here.";
             font-size: 10px;
-            ink: Theme.text-muted;
+            text_color: Theme.text-muted;
             
         }
-        if MaterialReferenceModel.can_use_for_design && MaterialReferenceModel.selected_variant > 0: KitButton {
+        if MaterialReferenceModel.can_use_for_design && !MaterialReferenceModel.variant_is_own_color: KitButton {
             text: "Use for Design";
             kind: 1;
             h: 28px;
@@ -319,7 +336,7 @@ export component EffectsCard inherits RefCard {
     WrapText {
         text: MaterialReferenceModel.effects_summary;
         font-size: 12px;
-        ink: Theme.text-secondary;
+        text_color: Theme.text-secondary;
         
     }
 }

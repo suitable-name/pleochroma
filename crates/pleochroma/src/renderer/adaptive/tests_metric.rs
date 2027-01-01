@@ -4,10 +4,17 @@ use glam::Vec3;
 
 use super::{
     LiveTiles, NoiseMetric,
-    metric::{L_FLOOR, TileMeasure, live_tile_noises, pixel_error, tile_measure, tile_noise},
+    metric::{
+        L_FLOOR, TileMeasure, live_tile_noises, pixel_error, pixel_error_under_rule, tile_measure,
+        tile_noise,
+    },
 };
 use crate::{
-    color::body_color::{delta_e_2000, srgb_to_lab},
+    color::{
+        HighlightRule,
+        body_color::{delta_e_2000, srgb_to_lab},
+        highlight_rule,
+    },
     renderer::tonemap::{tonemap_pixel, tonemap_pixel_unquantized},
 };
 
@@ -94,6 +101,22 @@ fn the_threaded_check_equals_the_serial_loop_bit_for_bit() {
             assert_eq!(a.to_bits(), b.to_bits(), "tile slot {slot}: {a} vs {b}");
         }
     }
+}
+
+#[test]
+fn a_refused_helper_changes_no_result() {
+    let (width, height, tile) = (512_u32, 512_u32, 16_u32);
+    let (sum, half) = noisy_buffers(width * height, 4);
+    let live = LiveTiles::all(width, height, tile);
+    let run = || {
+        let noises = live_tile_noises(&sum, &half, &live, (4, 2), 1.0, NoiseMetric::RelativeLstar);
+        noises.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let expected = run();
+    let refused = crate::share_out::refuse_helpers(0);
+    assert_eq!(run(), expected);
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    assert_eq!(refused.refused(), usize::from(cores >= 2));
 }
 
 #[test]
@@ -265,4 +288,28 @@ fn the_half_buffer_error_falls_with_the_square_root_of_the_samples() {
     );
     // Both look at the same mean lightness.
     assert!((small.mean_lightness - large.mean_lightness).abs() < 3.0);
+}
+
+/// The metric judges noise under the process-wide highlight rule (documented in
+/// `metric.rs`): the public entry is exactly the explicit-rule entry under `highlight_rule()`,
+/// and the two rules do give different errors for bright saturated halves, so the dependence is
+/// real. The global is read, never set, so no other test is disturbed.
+#[test]
+fn the_metric_follows_the_highlight_rule() {
+    let mean_a = Vec3::new(4.0, 2.0, 0.1);
+    let mean_b = Vec3::new(5.0, 2.5, 0.12);
+    let half_b = mean_b;
+    let total = mean_a + mean_b;
+    let under = |rule| pixel_error_under_rule(total, half_b, (2, 1), 1.0, rule);
+    let kept = under(HighlightRule::KeepColor).expect("both halves");
+    let whitened = under(HighlightRule::Whiten).expect("both halves");
+    assert_ne!(
+        kept.0.to_bits(),
+        whitened.0.to_bits(),
+        "{kept:?} {whitened:?}"
+    );
+    let public = pixel_error(total, half_b, 2, 1, 1.0).expect("both halves");
+    let global = under(highlight_rule()).expect("both halves");
+    assert_eq!(public.0.to_bits(), global.0.to_bits());
+    assert_eq!(public.1.to_bits(), global.1.to_bits());
 }

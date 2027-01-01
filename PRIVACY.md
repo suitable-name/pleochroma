@@ -3,7 +3,7 @@
 Effective date: 16 November 2026
 
 This policy covers the Pleochroma desktop application ("the app"), published by
-suitable-name. The app is a gemstone faceting design and rendering program. It is open source
+Niklas Gussek. The app is a gemstone faceting design and rendering program. It is open source
 under the MIT License; its source code is at https://github.com/suitable-name/pleochroma.
 
 ## Summary

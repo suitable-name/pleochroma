@@ -1,7 +1,9 @@
 //! Cost identity and bounded growth for adaptive GPU dispatches.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{
     geometry::plane::GpuFacetPlane,
     optics::raytracer::{EnvironmentSource, Estimator},
@@ -9,11 +11,12 @@ use crate::{
     renderer::buffers::GpuGemMaterial,
 };
 
-use super::{
-    GpuPipelineKind, TurnRequest, dispatch::blend_ns_per_tuple, renderer::GpuFrameRenderer,
-};
+use super::renderer::GpuFrameRenderer;
+#[cfg(not(target_arch = "wasm32"))]
+use super::{GpuPipelineKind, TurnRequest, dispatch::blend_ns_per_tuple};
 
 /// How many scenes' chunk timings the renderer remembers besides the current one.
+#[cfg(not(target_arch = "wasm32"))]
 const TIMING_MEMORY_SLOTS: usize = 3;
 
 /// Which identity keys the chunk timing of a renderer.
@@ -32,6 +35,9 @@ pub enum TimingKeyMode {
 }
 
 /// The chunk timing of one cost identity: the estimate, the last measured chunk, and whose it is.
+///
+/// Native only: the web build keeps no chunk timing.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct TimingState {
     /// Nanoseconds per (pixel, sample) tuple, `None` before the first measurement.
@@ -44,6 +50,7 @@ pub(super) struct TimingState {
     pub(super) owner: Option<u64>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TimingState {
     /// This state as seen by the picture `owner`.
     ///
@@ -94,8 +101,13 @@ impl TimingState {
 }
 
 /// The chunk timing of a scene the renderer served before its current one.
+///
+/// Native only: the web build keeps no chunk timing.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct TimingMemory {
+    /// The scene key the timing belongs to.
     key: u64,
+    /// The timing of that scene.
     state: TimingState,
 }
 
@@ -103,6 +115,7 @@ pub(super) struct TimingMemory {
 ///
 /// Camera motion and sample offset deliberately reuse measurements; the bounded
 /// growth and short target duration limit how much one cheap view can overpredict.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn workload_key(
     request: &TurnRequest<'_>,
     pipeline: GpuPipelineKind,
@@ -115,7 +128,7 @@ pub(super) fn workload_key(
     (
         scene.width,
         scene.height,
-        scene.max_bounces,
+        crate::renderer::scene_admission::effective_bounces(scene.max_bounces),
         request.pipeline_class,
     )
         .hash(&mut hash);
@@ -137,6 +150,9 @@ pub(super) fn workload_key(
             backdrop,
             surface_glare,
             head_shadow_deg,
+            // A value of the uniform: it changes no pipeline and no buffer, so it is not part
+            // of the workload.
+            sky_axis: _,
             tray_shadow,
             tray_mirror,
         } => {
@@ -171,6 +187,7 @@ pub(super) fn workload_key(
 ///
 /// Everything else about the environment (exposure, angles, backdrop, the preset's color) only
 /// moves the cost a little and is left out of the coarse key.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CoarseEnvironment {
     /// An HDR map (light sampling) rather than a studio rig.
@@ -183,6 +200,7 @@ pub(super) struct CoarseEnvironment {
     tray_mirror: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CoarseEnvironment {
     /// The cost-relevant facts of `environment`.
     pub(super) const fn of(environment: EnvironmentSource<'_>) -> Self {
@@ -209,6 +227,7 @@ impl CoarseEnvironment {
 }
 
 /// Everything [`coarse_workload_key`] reads, owned or borrowed from a prepared picture.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct CoarseKeyInputs<'a> {
     /// Frame width in pixels.
     pub(super) width: u32,
@@ -242,6 +261,7 @@ pub(super) struct CoarseKeyInputs<'a> {
 /// the material class value, the kernel family, the estimator, inclusions, scattering, zoning,
 /// absorption, edge rounding, "any facet finish", tools, the plane count's power-of-two bucket,
 /// HDR against studio light, the studio rig model, the tray shadow and the tray mirror.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn coarse_workload_key(inputs: &CoarseKeyInputs<'_>) -> u64 {
     let material = inputs.material;
     let inclusions = material.inclusions.header[0] != 0 || material.inclusions.header[1] != 0;
@@ -286,7 +306,7 @@ pub(super) fn coarse_workload_key(inputs: &CoarseKeyInputs<'_>) -> u64 {
 
 impl GpuFrameRenderer {
     /// Chooses which identity keys the chunk timing of every LATER picture: [`TimingKeyMode::Fine`]
-    /// (the default, today's key) or [`TimingKeyMode::Coarse`] (the stream's cost classes).
+    /// (the default, the full scene key) or [`TimingKeyMode::Coarse`] (the stream's cost classes).
     ///
     /// Switching forgets every timing, since the two modes' keys are not comparable. Call it
     /// between pictures.
@@ -300,6 +320,7 @@ impl GpuFrameRenderer {
         self.measured_chunk_tuples = None;
         self.timing_owner = None;
         self.timing_inherited = false;
+        #[cfg(not(target_arch = "wasm32"))]
         self.timing_memory.clear();
     }
 
@@ -324,7 +345,8 @@ impl GpuFrameRenderer {
     /// frame asks for is part of the identity (the top bit of the key).
     ///
     /// Under the coarse key a new picture of an already timed cost class keeps the timing but
-    /// starts at half a chunk (see [`TimingState::for_picture`]).
+    /// starts at half a chunk (see [`TimingState::for_picture`]). Native only.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn note_workload(
         &mut self,
         request: &TurnRequest<'_>,
@@ -341,7 +363,9 @@ impl GpuFrameRenderer {
             TimingKeyMode::Coarse => coarse_workload_key(&CoarseKeyInputs {
                 width: request.scene.width,
                 height: request.scene.height,
-                max_bounces: request.scene.max_bounces,
+                max_bounces: crate::renderer::scene_admission::effective_bounces(
+                    request.scene.max_bounces,
+                ),
                 pipeline_class: request.pipeline_class,
                 pipeline: self.pipeline_kind,
                 estimator,
@@ -375,6 +399,11 @@ impl GpuFrameRenderer {
     /// Books a measured chunk with the scene that produced it (`chunk_key`, the picture
     /// `chunk_owner`): the live estimate when that is still the scene prepared last, otherwise the
     /// remembered slot of that scene. A chunk of a scene nobody remembers any more is dropped.
+    ///
+    /// When a chunk wait outran the first bound since the last booking, the estimate that sized
+    /// the chunk is forgotten instead and the measurement, which holds the wait, is not blended.
+    /// Native only.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn record_chunk_timing(
         &mut self,
         chunk_key: Option<u64>,
@@ -382,6 +411,12 @@ impl GpuFrameRenderer {
         tuples: usize,
         ns_per_tuple: f64,
     ) {
+        if self.slow_chunk.take_outran() {
+            self.ns_per_tuple_ema = None;
+            self.measured_chunk_tuples = None;
+            self.timing_inherited = false;
+            return;
+        }
         let mut live = TimingState {
             ns_per_tuple_ema: self.ns_per_tuple_ema,
             measured_chunk_tuples: self.measured_chunk_tuples,
@@ -403,6 +438,7 @@ impl GpuFrameRenderer {
 
     /// Grow at most twice the last completed chunk's tuple count. A background-only
     /// first chunk must not immediately expand into a full-frame heavy stone dispatch.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn growth_limited_pixels(&self, spp: u32, budget: usize) -> usize {
         growth_limited_pixels(self.measured_chunk_tuples, spp, budget)
     }
@@ -413,6 +449,7 @@ impl GpuFrameRenderer {
 ///
 /// A changed scene stores the old timing in `memory` and recalls the new scene's, if remembered;
 /// then the picture takes the state over ([`TimingState::for_picture`]).
+#[cfg(not(target_arch = "wasm32"))]
 fn switch_workload(
     live: TimingState,
     last_key: Option<u64>,
@@ -442,6 +479,7 @@ fn switch_workload(
 ///
 /// `chunk` is the chunk's scene key and owning picture. It goes to `live` when its key is
 /// `live_key`, else to the slot of `memory` with that key (none: dropped).
+#[cfg(not(target_arch = "wasm32"))]
 fn route_measurement(
     live: &mut TimingState,
     live_key: Option<u64>,
@@ -460,6 +498,7 @@ fn route_measurement(
 
 /// Stores `entry` as the most recent memory, replacing an older one of the same scene and
 /// dropping the oldest beyond [`TIMING_MEMORY_SLOTS`].
+#[cfg(not(target_arch = "wasm32"))]
 fn remember_timing(memory: &mut Vec<TimingMemory>, entry: TimingMemory) {
     memory.retain(|older| older.key != entry.key);
     memory.push(entry);
@@ -469,11 +508,13 @@ fn remember_timing(memory: &mut Vec<TimingMemory>, entry: TimingMemory) {
 }
 
 /// Takes the memory of the scene `key` out of `memory`, if it holds one.
+#[cfg(not(target_arch = "wasm32"))]
 fn recall_timing(memory: &mut Vec<TimingMemory>, key: u64) -> Option<TimingMemory> {
     let index = memory.iter().position(|entry| entry.key == key)?;
     Some(memory.remove(index))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn growth_limited_pixels(measured: Option<usize>, spp: u32, budget: usize) -> usize {
     measured.map_or(budget, |tuples| {
         budget.min((tuples.saturating_mul(2) / (spp as usize).max(1)).max(1))
@@ -481,410 +522,7 @@ fn growth_limited_pixels(measured: Option<usize>, spp: u32, budget: usize) -> us
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        CoarseEnvironment, CoarseKeyInputs, TIMING_MEMORY_SLOTS, TimingMemory, TimingState,
-        coarse_workload_key, growth_limited_pixels, recall_timing, remember_timing,
-        route_measurement, switch_workload, workload_key,
-    };
-    use crate::{
-        optics::{
-            materials::GemMaterial,
-            raytracer::{Camera, EnvironmentSource, Estimator, LightingPreset},
-        },
-        renderer::{
-            buffers::GpuGemMaterial,
-            env_map::{EnvRotation, EnvironmentMap},
-            gpu::frame::{GpuFrameRenderer, GpuFrameScene, GpuPipelineKind, TurnRequest},
-        },
-    };
+mod coarse_tests;
 
-    fn key(
-        scene: &GpuFrameScene<'_>,
-        material: &GpuGemMaterial,
-        finishes: &[u32],
-        pipeline: GpuPipelineKind,
-    ) -> u64 {
-        let request = TurnRequest {
-            scene,
-            tools: &[],
-            pipeline_class: 1,
-            sample_offset: 0,
-            spp: 1,
-            cancel: None,
-            max_chunks: 1,
-            surface: None,
-            estimator: None,
-        };
-        workload_key(&request, pipeline, scene.planes, material, finishes)
-    }
-
-    #[test]
-    fn unchanged_geometry_does_not_hide_cost_changes() {
-        let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-        let gem = GemMaterial::diamond();
-        let encoded = GpuGemMaterial::encode(&gem);
-        let mut scene = GpuFrameScene {
-            camera: &camera,
-            width: 64,
-            height: 64,
-            planes: &[],
-            facet_finishes: &[],
-            material: &gem,
-            max_bounces: 8,
-            environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
-        };
-        let baseline = key(&scene, &encoded, &[0], GpuPipelineKind::Megakernel);
-        scene.max_bounces = 64;
-        assert_ne!(
-            baseline,
-            key(&scene, &encoded, &[0], GpuPipelineKind::Megakernel)
-        );
-        scene.max_bounces = 8;
-        let mut anisotropic = encoded;
-        anisotropic.crystal_system = encoded.crystal_system + 1;
-        assert_ne!(
-            baseline,
-            key(&scene, &anisotropic, &[0], GpuPipelineKind::Megakernel)
-        );
-        assert_ne!(
-            baseline,
-            key(&scene, &encoded, &[1], GpuPipelineKind::Megakernel)
-        );
-        assert_ne!(
-            baseline,
-            key(&scene, &encoded, &[0], GpuPipelineKind::Wavefront)
-        );
-        scene.environment = LightingPreset::Daylight.studio(1.0, 0.8, 0.35);
-        assert_ne!(
-            baseline,
-            key(&scene, &encoded, &[0], GpuPipelineKind::Megakernel)
-        );
-    }
-
-    #[test]
-    fn distinct_maps_get_distinct_keys_even_with_equal_content() {
-        fn scene_with<'a>(
-            camera: &'a Camera,
-            gem: &'a GemMaterial,
-            map: &'a EnvironmentMap,
-        ) -> GpuFrameScene<'a> {
-            GpuFrameScene {
-                camera,
-                width: 64,
-                height: 64,
-                planes: &[],
-                facet_finishes: &[],
-                material: gem,
-                max_bounces: 8,
-                environment: EnvironmentSource::HdrMap {
-                    map,
-                    exposure: 1.0,
-                    rotation: EnvRotation::IDENTITY,
-                },
-            }
-        }
-        let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-        let gem = GemMaterial::diamond();
-        let encoded = GpuGemMaterial::encode(&gem);
-        let first = EnvironmentMap::uniform(4, 2, [1.0, 1.0, 1.0]);
-        let second = EnvironmentMap::uniform(4, 2, [1.0, 1.0, 1.0]);
-        assert_ne!(first.id(), second.id());
-        let scene_with = |map| scene_with(&camera, &gem, map);
-        assert_ne!(
-            key(
-                &scene_with(&first),
-                &encoded,
-                &[0],
-                GpuPipelineKind::Megakernel
-            ),
-            key(
-                &scene_with(&second),
-                &encoded,
-                &[0],
-                GpuPipelineKind::Megakernel
-            )
-        );
-    }
-
-    fn entry(key: u64, tuples: usize) -> TimingMemory {
-        TimingMemory {
-            key,
-            state: TimingState {
-                ns_per_tuple_ema: Some(key as f64),
-                measured_chunk_tuples: Some(tuples),
-                inherited: false,
-                owner: Some(key),
-            },
-        }
-    }
-
-    #[test]
-    fn scenes_that_take_turns_keep_their_own_timing() {
-        let mut memory = Vec::new();
-        remember_timing(&mut memory, entry(1, 100));
-        remember_timing(&mut memory, entry(2, 200));
-        let recalled = recall_timing(&mut memory, 1).expect("scene 1 was remembered");
-        assert_eq!(recalled.state.measured_chunk_tuples, Some(100));
-        assert!(recall_timing(&mut memory, 1).is_none(), "taken out once");
-        assert!(recall_timing(&mut memory, 9).is_none());
-        // The oldest memory is dropped beyond the slots.
-        for key in 10..=(10 + TIMING_MEMORY_SLOTS as u64) {
-            remember_timing(&mut memory, entry(key, 1));
-        }
-        assert_eq!(memory.len(), TIMING_MEMORY_SLOTS);
-        assert!(recall_timing(&mut memory, 2).is_none());
-    }
-
-    #[test]
-    fn growth_uses_completed_work_and_respects_smaller_budgets() {
-        assert_eq!(growth_limited_pixels(None, 8, 100_000), 100_000);
-        assert_eq!(growth_limited_pixels(Some(32_768), 8, 100_000), 8_192);
-        assert_eq!(growth_limited_pixels(Some(32_768), 8, 100), 100);
-        assert_eq!(growth_limited_pixels(Some(1), 8, 100), 1);
-    }
-
-    #[test]
-    fn a_stale_chunk_updates_its_memory_slot_not_the_live_estimate() {
-        // Scene 7 is live; the chunk that just drained was dispatched for scene 5, whose timing
-        // sits in the memory.
-        let mut live = TimingState {
-            ns_per_tuple_ema: Some(100.0),
-            measured_chunk_tuples: Some(1_000),
-            inherited: false,
-            owner: Some(7),
-        };
-        let before = live;
-        let mut memory = vec![entry(5, 50)];
-        route_measurement(
-            &mut live,
-            Some(7),
-            &mut memory,
-            (Some(5), Some(5)),
-            4_000,
-            300.0,
-        );
-        assert_eq!(live, before, "the live estimate is untouched");
-        assert_eq!(memory[0].state.measured_chunk_tuples, Some(4_000));
-        assert!(
-            memory[0]
-                .state
-                .ns_per_tuple_ema
-                .is_some_and(|ns| ns > 5.0 && ns < 300.0),
-            "the slot blends the measurement into its own estimate"
-        );
-        // A chunk of a scene nobody remembers is dropped.
-        route_measurement(&mut live, Some(7), &mut memory, (Some(99), None), 1, 1.0);
-        assert_eq!(live, before);
-        assert_eq!(memory.len(), 1);
-        // A chunk of the live scene updates the live estimate.
-        route_measurement(
-            &mut live,
-            Some(7),
-            &mut memory,
-            (Some(7), Some(7)),
-            2_000,
-            100.0,
-        );
-        assert_eq!(live.measured_chunk_tuples, Some(2_000));
-    }
-
-    fn inputs<'a>(
-        material: &'a GpuGemMaterial,
-        finishes: &'a [u32],
-        environment: CoarseEnvironment,
-    ) -> CoarseKeyInputs<'a> {
-        CoarseKeyInputs {
-            width: 160,
-            height: 160,
-            max_bounces: 8,
-            pipeline_class: 1,
-            pipeline: GpuPipelineKind::Megakernel,
-            estimator: Estimator::Branching,
-            material,
-            finishes,
-            tool_count: 0,
-            plane_count: 57,
-            environment,
-        }
-    }
-
-    fn studio() -> CoarseEnvironment {
-        CoarseEnvironment::of(LightingPreset::Daylight.studio(1.0, 0.4, 0.35))
-    }
-
-    #[test]
-    fn coarse_key_changes_with_every_kept_cost_bit() {
-        let base = GpuGemMaterial::encode(&GemMaterial::diamond());
-        let base_key = coarse_workload_key(&inputs(&base, &[0], studio()));
-        let mut inclusions = base;
-        inclusions.inclusions.header[0] = 1;
-        let mut scattering = base;
-        scattering.scattering_sigma_s = 0.5;
-        let mut zoned = base;
-        zoned.zones.header.zone_count = 2;
-        let mut absorbing = base;
-        absorbing.o_ray_band_count = 1;
-        for (name, material) in [
-            ("inclusions", inclusions),
-            ("scattering", scattering),
-            ("zoning", zoned),
-            ("absorption", absorbing),
-        ] {
-            assert_ne!(
-                base_key,
-                coarse_workload_key(&inputs(&material, &[0], studio())),
-                "{name} is a cost class"
-            );
-        }
-        let hdr = CoarseEnvironment {
-            hdr: true,
-            ..studio()
-        };
-        let shadow = CoarseEnvironment {
-            tray_shadow: true,
-            ..studio()
-        };
-        let mirror = CoarseEnvironment {
-            tray_mirror: true,
-            ..studio()
-        };
-        for (name, environment) in [
-            ("hdr", hdr),
-            ("tray shadow", shadow),
-            ("tray mirror", mirror),
-        ] {
-            assert_ne!(
-                base_key,
-                coarse_workload_key(&inputs(&base, &[0], environment)),
-                "{name} is a cost class"
-            );
-        }
-        let mut collected = inputs(&base, &[0], studio());
-        collected.estimator = Estimator::ExitCollection;
-        assert_ne!(base_key, coarse_workload_key(&collected));
-        let mut wavefront = inputs(&base, &[0], studio());
-        wavefront.pipeline = GpuPipelineKind::Wavefront;
-        assert_ne!(base_key, coarse_workload_key(&wavefront));
-        let mut bounces = inputs(&base, &[0], studio());
-        bounces.max_bounces = 64;
-        assert_ne!(base_key, coarse_workload_key(&bounces));
-        let mut sized = inputs(&base, &[0], studio());
-        sized.width = 320;
-        assert_ne!(base_key, coarse_workload_key(&sized));
-    }
-
-    #[test]
-    fn coarse_key_ignores_planes_colors_and_exact_constants() {
-        let base = GpuGemMaterial::encode(&GemMaterial::diamond());
-        let base_key = coarse_workload_key(&inputs(&base, &[0], studio()));
-        // Another cut with a similar facet count.
-        let mut other_cut = inputs(&base, &[0], studio());
-        other_cut.plane_count = 60;
-        assert_eq!(base_key, coarse_workload_key(&other_cut));
-        // Another lighting color and angle of the same rig.
-        let other_light = CoarseEnvironment::of(LightingPreset::Daylight.studio(1.7, 0.9, 0.1));
-        assert_eq!(
-            base_key,
-            coarse_workload_key(&inputs(&base, &[0], other_light))
-        );
-        // Another strength of the same scattering and absorption classes.
-        let mut weak = base;
-        weak.scattering_sigma_s = 0.2;
-        weak.o_ray_band_count = 1;
-        let mut strong = base;
-        strong.scattering_sigma_s = 0.9;
-        strong.scattering_g = 0.4;
-        strong.o_ray_band_count = 3;
-        strong.absorption_path_scale = 2.0;
-        assert_eq!(
-            coarse_workload_key(&inputs(&weak, &[0], studio())),
-            coarse_workload_key(&inputs(&strong, &[0], studio()))
-        );
-        // A different finish word is the same class as long as some finish exists.
-        assert_eq!(
-            coarse_workload_key(&inputs(&base, &[1], studio())),
-            coarse_workload_key(&inputs(&base, &[3], studio()))
-        );
-    }
-
-    #[test]
-    fn a_new_picture_of_a_timed_class_starts_at_half_a_chunk() {
-        let budget = 10_000_000;
-        let spp = 4;
-        let num_pixels = 10_000_000;
-        let predicted = |state: TimingState| {
-            GpuFrameRenderer::next_chunk_pixels(state.ns_per_tuple_ema, budget, spp, num_pixels)
-                .min(growth_limited_pixels(
-                    state.measured_chunk_tuples,
-                    spp,
-                    budget,
-                ))
-        };
-        // Picture 1 measured a chunk of 125_000 pixels at 100 ns per tuple.
-        let measured = TimingState {
-            ns_per_tuple_ema: Some(100.0),
-            measured_chunk_tuples: Some(500_000),
-            inherited: false,
-            owner: Some(1),
-        };
-        let full = predicted(measured);
-        assert_eq!(full, 125_000);
-        // Picture 2 of the same coarse class takes the timing over.
-        let seeded = measured.for_picture(Some(2));
-        assert!(seeded.inherited);
-        assert_eq!(predicted(seeded), full / 2);
-        // Asking again for the same picture changes nothing.
-        assert_eq!(seeded.for_picture(Some(2)), seeded);
-        // A chunk that picture 1 still had in flight is not picture 2's own measurement.
-        assert_eq!(seeded.absorb(Some(1), 500_000, 100.0), seeded);
-        // Its own first chunk (the half chunk) replaces the seed; growth is at most 2x.
-        let own = seeded.absorb(Some(2), 250_000, 100.0);
-        assert!(!own.inherited);
-        assert_eq!(own.ns_per_tuple_ema, Some(100.0));
-        assert!(growth_limited_pixels(own.measured_chunk_tuples, spp, budget) <= 2 * (full / 2));
-    }
-
-    #[test]
-    fn a_key_without_timing_keeps_the_full_budget_rule() {
-        let cold = TimingState::default().for_picture(Some(3));
-        assert!(!cold.inherited);
-        assert_eq!(cold.owner, Some(3));
-        assert_eq!(
-            growth_limited_pixels(cold.measured_chunk_tuples, 4, 1_000),
-            1_000
-        );
-        // Through the key switch as well: a new coarse key recalls nothing and starts cold.
-        let mut memory = vec![entry(1, 100)];
-        let state = switch_workload(TimingState::default(), None, &mut memory, 42, 42);
-        assert_eq!(state.measured_chunk_tuples, None);
-        assert!(!state.inherited);
-    }
-
-    #[test]
-    fn switching_scenes_recalls_the_slot_and_seeds_only_for_another_picture() {
-        let mut memory = Vec::new();
-        let first = TimingState {
-            ns_per_tuple_ema: Some(80.0),
-            measured_chunk_tuples: Some(400),
-            inherited: false,
-            owner: Some(10),
-        };
-        // Same coarse key 1, another picture 11: seeded.
-        let seeded = switch_workload(first, Some(1), &mut memory, 1, 11);
-        assert!(seeded.inherited);
-        assert_eq!(seeded.measured_chunk_tuples, Some(200));
-        // Move to key 2 (the picture 11 timing is remembered under key 1): a new key starts
-        // cold. Moving back with picture 11 recalls its own slot unchanged.
-        let other = switch_workload(seeded, Some(1), &mut memory, 2, 12);
-        assert_eq!(
-            other,
-            TimingState {
-                owner: Some(12),
-                ..TimingState::default()
-            }
-        );
-        let back = switch_workload(other, Some(2), &mut memory, 1, 11);
-        assert_eq!(back, seeded, "the same picture continues from its own slot");
-    }
-}
+#[cfg(test)]
+mod tests;

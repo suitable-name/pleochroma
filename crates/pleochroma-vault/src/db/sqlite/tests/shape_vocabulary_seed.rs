@@ -43,5 +43,24 @@ fn shape_vocabulary_seed_writes_only_what_is_missing() {
     assert_eq!(order, i64::try_from(oval).unwrap());
 
     drop(db);
-    let _ = std::fs::remove_file(&path);
+}
+
+/// Opening a library that is already complete writes nothing, so it needs no write lock.
+/// Another connection holds the write lock while the library is opened with the 5 s busy timeout
+/// of [`Database::new`]: any step that begins a write transaction on every open (the design-file
+/// side-table passes and the inclusion-effects text pass did) fails the open here.
+#[test]
+fn opening_a_complete_library_takes_no_write_lock() {
+    let path = temp_db_path("open_complete_no_write_lock");
+    drop(Database::new(Some(path.to_str().unwrap())).expect("create the library"));
+
+    let holder = Connection::open(&path).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let reopened = Database::new(Some(path.to_str().unwrap()));
+    holder.execute_batch("ROLLBACK;").unwrap();
+    drop(holder);
+
+    let db = reopened.expect("a complete library opens while another connection holds the lock");
+    assert_eq!(db.get_total_count().unwrap(), 0);
+    drop(db);
 }

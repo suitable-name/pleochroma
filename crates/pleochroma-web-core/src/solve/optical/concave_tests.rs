@@ -205,9 +205,8 @@ fn a_change_of_tools_alone_is_another_job() {
     );
 }
 
-/// The Tilt sweep of a concave stone is `evaluate_all_axes_profiles_geom` with the tools under
-/// the tilt standard (`canonical_environment`, not the scene's lighting), bit for bit, and
-/// differs from the flat stone's sweep.
+/// The Tilt sweep of a concave stone is `evaluate_all_axes_profiles_geom` with the tools, which
+/// takes no lighting, bit for bit, and differs from the flat stone's sweep.
 #[test]
 fn the_tilt_sweep_scores_the_stone_with_its_tools() {
     let s = stone();
@@ -226,7 +225,6 @@ fn the_tilt_sweep_scores_the_stone_with_its_tools() {
             tools: &s.tools,
         },
         &bare,
-        canonical_environment(),
     );
     assert_eq!(carved.axes.len(), direct.len());
     for (axis, want) in carved.axes.iter().zip(&direct) {
@@ -278,10 +276,10 @@ fn solve_message(job_id: u64, request: SolveRequest) -> ToWorker {
 
 fn metrics_reply(reply: Option<FromWorker>) -> MetricsResultData {
     match reply {
-        Some(FromWorker::SolveResult {
-            response: SolveResponse::Metrics(m),
-            ..
-        }) => m,
+        Some(FromWorker::SolveResult { response, .. }) => match *response {
+            SolveResponse::Metrics(m) => m,
+            other => panic!("expected a metrics result, got {other:?}"),
+        },
         other => panic!("expected a metrics result, got {other:?}"),
     }
 }

@@ -41,16 +41,31 @@ fn wt_observer_visibility(d: vec3<f32>, observer: vec3<f32>, shadow: vec2<f32>) 
     return 1.0 - wt_smoothstep_f32(shadow.x, shadow.y, dot(d, observer));
 }
 
+// `rig::horizon_blend_cos`: the blend of a direction whose cosine to the zenith is `c`.
+fn wt_horizon_blend_cos(c: f32) -> f32 {
+    return wt_smoothstep_f32(-0.05, 0.05, c);
+}
+
 fn wt_horizon_blend(d: vec3<f32>) -> f32 {
-    return wt_smoothstep_f32(-0.05, 0.05, d.y);
+    return wt_horizon_blend_cos(d.y);
+}
+
+// `rig::height_about`: the height of `d` above the horizon of the sky about `axis`. Over the
+// table it is `d.y` itself, as on the CPU: a `dot` with (0, 1, 0) would turn a -0.0 into +0.0
+// and a non-finite `d.x` or `d.z` into NaN.
+fn wt_height_about(d: vec3<f32>, axis: vec3<f32>) -> f32 {
+    if (all(axis == vec3<f32>(0.0, 1.0, 0.0))) {
+        return d.y;
+    }
+    return dot(d, axis);
 }
 
 // `tray` is the backdrop tray radiance at exposure 1 (`EnvironmentSource::Studio::backdrop`,
 // uploaded in `values.z`; 0 = As Lit, the preset's own ground). The `tray > 0.0` branches
 // mirror the CPU `_tray` expressions (and the transport units' twins) operation for
 // operation; the As Lit expressions are untouched.
-fn wt_sample_iso_hemisphere(d: vec3<f32>, spec_power: f32, exposure: f32, observer: vec3<f32>, shadow: vec2<f32>, tray: f32) -> f32 {
-    let horizon = wt_horizon_blend(d);
+fn wt_sample_iso_hemisphere(d: vec3<f32>, spec_power: f32, exposure: f32, observer: vec3<f32>, shadow: vec2<f32>, tray: f32, axis: vec3<f32>) -> f32 {
+    let horizon = wt_horizon_blend_cos(wt_height_about(d, axis));
     let vis = wt_observer_visibility(d, observer, shadow);
     if (tray > 0.0) {
         // Lit tray below the horizon: `fma((1 - h) * vis, tray, h * vis)`.
@@ -97,7 +112,7 @@ const wt_SUN_RADIANCE: f32 = 40000.0;
 
 // `rig::sun_radiance_factor`.
 fn wt_daylight_sun_factor(key_dir: vec3<f32>) -> f32 {
-    return wt_SUN_RADIANCE * wt_horizon_blend(key_dir);
+    return wt_SUN_RADIANCE * wt_smoothstep_f32(0.0, 0.05, key_dir.y);
 }
 
 fn wt_daylight_sun_radiance(
@@ -235,13 +250,14 @@ fn wt_studio_dispatch(
     tent: vec4<f32>,
     tent_flat: f32,
     tray: f32,
+    axis: vec3<f32>,
 ) -> f32 {
     // Model 4 (ASET) never reaches this function in the Ray-Traced unit: its environment is the
     // CPU-built 1024-row table (`wt.modes.y == 1`), which the CPU builds from the tray-aware
     // lookup, so the tray needs no shader arithmetic here.
     switch (model) {
         case 1u: {
-            return wt_sample_iso_hemisphere(d, spec_power, exposure, observer, shadow, tray);
+            return wt_sample_iso_hemisphere(d, spec_power, exposure, observer, shadow, tray, axis);
         }
         case 2u: {
             return wt_sample_light_tent(d, spec_power, spot_mult, exposure, key_dir, fill_dir, observer, shadow, tent, tent_flat, tray);
